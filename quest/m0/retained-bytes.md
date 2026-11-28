@@ -23,7 +23,7 @@ Verify on the built `swole`:
 
 - `swole sim`, `quick`, and `bench` on a fixture target report `retained_bytes` in the table, `--report`, and `--out`; `swole sim` run twice, from two checkouts at different paths, gives identical values; `swole sim <base>` shows a retained-bytes change the fixture introduces.
 - Mixed versions: a `<base>` whose harness predates this reads as having no `retained_bytes`, not as a failure.
-- On moq, with swole patched in: `backing` returning its cache and `viewers` declaring `items`, run under `swole sim` and `swole bench`, report retained bytes matching `BACKING_ALLOCS=1` and `viewers`' printed table from moq's last Criterion revision for the same cases, any difference explained by the definition the Waiting decision picks.
+- On moq, with swole patched in: `backing`, which returns its cache, and `viewers` declaring `items`, run under `swole sim` and `swole bench` (Cargo's `-p` and `--bench` after `--`), report retained bytes matching `BACKING_ALLOCS=1` and `viewers`' printed table from moq's last Criterion revision for the same workloads, any difference explained by the definition the Waiting decision picks. The migrated `backing` keeps every group, so it compares only against Criterion's keep-all cases; retention after evicting groups stays unverified until moq restores those cases.
 - `swole bench` on macOS (mini over SSH) reports it from the inserted interposer.
 
 ## Hosts
