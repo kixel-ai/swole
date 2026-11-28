@@ -577,9 +577,6 @@ fn cases<'a>(
 			cases.insert(name, case);
 		}
 	}
-	if cases.is_empty() {
-		return Err("no function is marked #[bench]".to_owned());
-	}
 	Ok(cases)
 }
 
@@ -1485,7 +1482,8 @@ mod tests {
 			cases(&nothing_processed).err().unwrap(),
 			"benches/a.rs::f[0]: its bytes is not a positive count, which each call must process"
 		);
-		assert_eq!(cases(&[]).err().unwrap(), "no function is marked #[bench]");
+		// A target whose benchmarks are all compiled out, such as on another OS, lists none.
+		assert!(cases(&[]).unwrap().is_empty());
 	}
 
 	#[test]

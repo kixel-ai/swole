@@ -1132,6 +1132,83 @@ fn compares_a_selection_only_one_side_has() {
 	assert!(err.contains("neither HEAD nor the working tree has -p c"), "{err}");
 }
 
+/// A target that lists no benchmark, its `#[bench]`es all compiled out or a plain `main` as
+/// Criterion's before a rewrite, adds none and is named, on either side of a compare; a run
+/// left with no benchmark still fails.
+#[test]
+fn counts_a_target_that_lists_no_benchmark_as_none() {
+	let repo = scratch("empty-targets");
+	let cache = scratch("empty-targets-cache");
+	git(&repo, &["init", "--quiet"]);
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("Cargo.toml"),
+		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n",
+	)
+	.unwrap();
+	package(&repo, "a", "x", &[]);
+	let real = std::fs::read_to_string(repo.join("a/benches/x.rs")).unwrap();
+	let manifest = repo.join("a/Cargo.toml");
+	let mut toml = std::fs::read_to_string(&manifest).unwrap();
+	toml.push_str("\n[[bench]]\nname = \"none\"\nharness = false\n");
+	std::fs::write(&manifest, toml).unwrap();
+	std::fs::write(
+		repo.join("a/benches/none.rs"),
+		"#[cfg(any())]\n#[swole::bench]\nfn gone() {}\n\nfn main() {\n\tswole::main();\n}\n",
+	)
+	.unwrap();
+	// The base's `x` is a plain `main`, as a Criterion target's that prints nothing swole reads.
+	std::fs::write(repo.join("a/benches/x.rs"), "fn main() {}\n").unwrap();
+	git(&repo, &["add", "."]);
+	git(&repo, &["commit", "--quiet", "-m", "base"]);
+	std::fs::write(repo.join("a/benches/x.rs"), real).unwrap();
+	let run = |args: &[&str]| {
+		Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(args)
+			.current_dir(&repo)
+			.env("XDG_CACHE_HOME", &cache)
+			.env(
+				"CARGO_TARGET_DIR",
+				Path::new(env!("CARGO_TARGET_TMPDIR")).join("empty-targets-target"),
+			)
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.output()
+			.unwrap()
+	};
+	let named = |err: &str, target: &str| err.contains(&format!("benchmark target {target} lists no benchmark"));
+
+	let out = run(&["sim"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert!(named(&err, "none"), "{err}");
+	assert!(String::from_utf8_lossy(&out.stdout).contains("| a/benches/x.rs::spin |"));
+
+	// Both of the base's targets list none, so its benchmark is the head's alone.
+	let out = run(&["sim", "HEAD"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert!(named(&err, "x") && named(&err, "none"), "{err}");
+	let table = String::from_utf8(out.stdout).unwrap();
+	let row = table.lines().find(|row| row.starts_with("| a/benches/x.rs::spin |"));
+	assert!(row.is_some_and(|row| row.ends_with("| added |")), "{table}");
+
+	// A run of only targets that list none, alone or compared, measured nothing.
+	for args in [
+		&["sim", "--", "--bench", "none"][..],
+		&["sim", "HEAD", "--", "--bench", "none"],
+	] {
+		let out = run(args);
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success(), "{args:?}");
+		assert!(err.contains("no benchmark ran"), "{args:?}: {err}");
+	}
+}
+
 #[cfg(target_env = "gnu")]
 #[test]
 fn detects_c11_threads_and_uncounted_or_late_workers() {

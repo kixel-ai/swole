@@ -212,39 +212,24 @@ fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> {
 	Ok(launches)
 }
 
-/// What a workspace may lack and still list its benchmarks.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Lacking {
-	/// Nothing: it has a benchmark target, and each runs a benchmark, as a run's must.
-	Nothing,
-	/// Any benchmark target, as a compare's base before the first.
-	Targets,
-	/// As `Targets`, and any benchmark a target of CodSpeed's crates runs, when CodSpeed skips
-	/// each it has, as one of only `iter_custom`'s: a time's base from before a rewrite to the
-	/// harness, whose CodSpeed benchmarks time as none anyway.
-	Counted,
-}
-
 /// How to build a workspace's benchmarks.
 pub struct Build<'a> {
 	/// What to pass `cargo bench`.
 	pub args: &'a [String],
-	/// What the workspace may lack and still list its benchmarks.
-	pub lacking: Lacking,
 	/// Flags rustc takes after the profile's own, beside the cfg CodSpeed's crates take.
 	pub rustflags: &'a [&'a str],
 }
 
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
-/// benchmarks each runs as a job, one benchmark a process, failing on what it may not lack.
+/// benchmarks each runs as a job, one benchmark a process. A target that lists none, such as
+/// one whose benchmarks are all compiled out on this host, adds none, and is named on stderr:
+/// whoever measures the jobs fails a run left with no benchmark.
 pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
-	let (args, lacking) = (how.args, how.lacking);
+	let args = how.args;
 	let root = codspeed_root(&workspace_root(dir, args)?)?;
 	let targets = build(dir, args, how.rustflags)?;
 	if targets.is_empty() {
-		if lacking == Lacking::Nothing {
-			return Err("cargo built no benchmark target".to_owned());
-		}
+		eprintln!("swole: cargo built no benchmark target");
 		return Ok(Vec::new());
 	}
 	// Every target lists its benchmarks at once: each runs them natively, far faster than
@@ -263,24 +248,17 @@ pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
 	let mut jobs = Vec::new();
 	for ((target, launch), listed) in targets.iter().zip(listed) {
 		let Some((harness, names)) = listed? else {
-			return Err(format!(
-				"benchmark target {} ran no benchmark through swole, nor through CodSpeed's \
-				 compatibility crates, built with --cfg=codspeed (which a config's target rustflags would drop): \
-				 leave it out with cargo's --bench",
+			eprintln!(
+				"swole: benchmark target {} lists no benchmark through swole or CodSpeed's crates, so adds none",
 				target.name
-			));
+			);
+			continue;
 		};
 		if names.is_empty() {
 			// Only a CodSpeed target that skipped each benchmark lists none.
-			if lacking != Lacking::Counted {
-				return Err(format!(
-					"benchmark target {} has only benchmarks CodSpeed's crates skip, such as iter_custom's, \
-					 which nothing counts: write them with swole, or leave the target out with cargo's --bench",
-					target.name
-				));
-			}
 			eprintln!(
-				"swole: benchmark target {} has only benchmarks CodSpeed's crates skip, so it times as none",
+				"swole: benchmark target {} has only benchmarks CodSpeed's crates skip, such as iter_custom's, \
+				 so adds none",
 				target.name
 			);
 		}
