@@ -93,6 +93,7 @@ const RUSAGE: &str = "swole rusage ";
 
 /// What a timed run prints before the nanoseconds of wall clock its `swole rusage` line covers,
 /// which an older swole reads as the benchmark's own output.
+#[cfg(all(unix, target_pointer_width = "64"))]
 const WALL: &str = "swole wall ";
 
 /// What a run swole measures prints before the name of a benchmark beside which the process had
@@ -297,6 +298,12 @@ fn run() -> Result<(), String> {
 		if reaches == Some(false) {
 			record(format_args!("{ALLOCS}bypassed {name}"))?;
 		}
+		// Elsewhere no allocation interposer counts, so its counts are uninhabited.
+		#[cfg(not(unix))]
+		if let Some(never) = watch.allocs {
+			match never {}
+		}
+		#[cfg(unix)]
 		if let Some(allocs) = watch.allocs {
 			record(format_args!(
 				"{ALLOCS}{} {} {} {name}",
@@ -938,6 +945,7 @@ pub mod __private {
 	}
 
 	/// Whether a timed part starts and stops the perf events swole opened to profile it.
+	#[cfg(target_os = "linux")]
 	pub(crate) static PROFILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 	/// Starts or stops the events a profile samples with, when it runs.
