@@ -59,8 +59,10 @@ the environment, or a `--config`,
 fails the run before anything builds: set `RUSTFLAGS` to the flags the build needs instead.
 Each target lists its benchmarks by running once natively, then each benchmark runs alone in
 its own Valgrind process, through the harness's `SWOLE_BENCH` or CodSpeed's
-`CODSPEED_ISOLATED_BENCHMARK`. A target that runs no benchmark through either fails the run,
-as does one that runs some through both: leave it out with `--bench`.
+`CODSPEED_ISOLATED_BENCHMARK`. A target that runs no benchmark through either, such as one whose
+`#[bench]`es are all compiled out on the host, a plain `main`, or one of CodSpeed's whose every benchmark
+CodSpeed skips, such as one of only `iter_custom`'s, adds none, and swole names it on stderr; a run
+left with no benchmark at all fails. One that runs some through both fails the run: leave it out with `--bench`.
 It builds them with `cargo bench`, with itself as the targets' runner, which records how Cargo
 launches each target, its directory and whole environment (`[env]`, `CARGO_MANIFEST_DIR`,
 the library path), instead of running it; every listing and count launches the target the
@@ -448,9 +450,8 @@ small is one a pair of processes cannot tell. Each side's time is its own sample
 is the median of each pair's ratio, head over base, with a 95% confidence interval from the
 order statistics around it, whatever the ratios' distribution, printed as a Markdown
 table. A benchmark only one side has times alone, as added or removed, and a base's benchmarks
-of CodSpeed's crates time as none, as does a base's target of CodSpeed's crates whose every
-benchmark CodSpeed skips, such as one of only `iter_custom`'s, so a base from before a rewrite
-to the harness still has its head's times reported. A base builds into its worktree's own
+of CodSpeed's crates time as none, as does a target that lists none, as [What it counts](#what-it-counts)
+says, so a base from before a rewrite to the harness still has its head's times reported. A base builds into its worktree's own
 `target/`, in place of any target directory the run names. Each side builds only the Cargo
 selectors its own revision has, as [compare](#compare) selects them, the working tree's from its
 files whether committed or not, so a `-p` or `--bench` naming a new or removed package or target
