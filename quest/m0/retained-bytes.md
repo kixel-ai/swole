@@ -8,6 +8,8 @@ The first consumer is moq: its move from Criterion to swole ([moq-dev/moq#9854](
 
 ## Plan
 
+Decided 2026-11-28 (maintainer, `/quest-run`): ✅ `retained_bytes` is the call's net heap change: bytes it allocated minus every byte it freed, blocks from setup included, so a setup structure the call regrows counts only its growth, and negative when a call frees more than it keeps; the allocation pass's interposer tracks every block from load (rejected: only the call's own blocks still live at return, which counts a regrown setup `Vec` or map in full).
+
 Decided 2026-11-28 (maintainer, `/quest-run`): ✅ plan this beside [counts a benchmark records itself](/quest/m0/recorded-counters.md) (rejected: a `swole::untimed` region inside a call, which only moq-json `window::push` wanted and which `sim` cannot exclude exactly).
 
 Recommendations for the implementer:
@@ -23,19 +25,13 @@ Verify on the built `swole`:
 
 - `swole sim`, `quick`, and `bench` on a fixture target report `retained_bytes` in the table, `--report`, and `--out`; `swole sim` run twice, from two checkouts at different paths, gives identical values; `swole sim <base>` shows a retained-bytes change the fixture introduces.
 - Mixed versions: a `<base>` whose harness predates this reads as having no `retained_bytes`, not as a failure.
-- On moq, with swole patched in: `backing`, which returns its cache, and `viewers` declaring `items`, run under `swole sim` and `swole bench` (Cargo's `-p` and `--bench` after `--`), report retained bytes matching `BACKING_ALLOCS=1` and `viewers`' printed table from moq's last Criterion revision for the same workloads, any difference explained by the definition the Waiting decision picks. The migrated `backing` keeps every group, so it compares only against Criterion's keep-all cases; retention after evicting groups stays unverified until moq restores those cases.
+- On moq, with swole patched in: `backing`, which returns its cache, and `viewers` declaring `items`, run under `swole sim` and `swole bench` (Cargo's `-p` and `--bench` after `--`), report retained bytes matching `BACKING_ALLOCS=1` and `viewers`' printed table from moq's last Criterion revision for the same workloads. The migrated `backing` keeps every group, so it compares only against Criterion's keep-all cases; retention after evicting groups stays unverified until moq restores those cases.
 - `swole bench` on macOS (mini over SSH) reports it from the inserted interposer.
 
 ## Hosts
 
 - linux - `sim`, `quick`, and `bench` interpose glibc's allocator only on x86_64 Linux
 - macos - `bench` inserts an interposer of libSystem's allocator there
-
-## Waiting
-
-- Maintainer: Should `retained_bytes` be the call's net heap change, or only the bytes of blocks the call itself allocated that are still live at return? The interposer today tracks only blocks allocated inside the window, which `peak_live_bytes` uses; moq's five benches each measured the net change with a counting `#[global_allocator]`.
-  - Net change (Recommended) - bytes the call allocated minus every byte it freed, blocks from setup included, as all five moq benches measured; a setup structure the call regrows counts only its growth; negative when a call frees more than it keeps, as one that consumes its input; the allocation pass's interposer tracks every block from load instead of only the window's, costing that pass's setup a table insert per allocation and no other pass anything
-  - Own allocations only - the bytes of blocks the call allocated still live at return, a read of what the interposer already tracks; never negative, but a setup `Vec` or map the call regrows counts in full, so `viewers`' origin rehashing its map would read as the whole new table
 
 ## Related
 
