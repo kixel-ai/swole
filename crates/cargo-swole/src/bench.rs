@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::Number;
 
-use crate::cargo::Lacking;
 use crate::compare::Checkout;
 use crate::fingerprint::Native;
 use crate::{Job, Measure, Mode, Options, SAMPLES, cargo, metrics, missing, perf, work};
@@ -153,7 +152,6 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 				&checkout.dir,
 				&cargo::Build {
 					args: &cargo,
-					lacking: Lacking::Counted,
 					rustflags: SYMBOLS,
 				},
 			)?;
@@ -180,17 +178,10 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let after = match head {
 		Some(cargo) => {
 			eprintln!("swole: building the working tree");
-			// With a base, the head may have no benchmark target left, its base's all removed.
-			let lacking = if before.is_some() {
-				Lacking::Targets
-			} else {
-				Lacking::Nothing
-			};
 			by_name(cargo::jobs(
 				Path::new("."),
 				&cargo::Build {
 					args: &cargo,
-					lacking,
 					rustflags: SYMBOLS,
 				},
 			)?)

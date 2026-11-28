@@ -11,7 +11,7 @@ Decided 2026-11-27 (rind maintainer, reviewing [kixel-ai/rind#1141](https://gith
 Recommendations for the implementer:
 
 - Remove the empty check in `crates/swole/src/lib.rs`'s `cases`, and its test, and say in `crates/swole/README.md` that empty args mean no cases.
-- A target whose benchmarks all have empty args still fails, since a target that measures nothing is the run swole cannot trust; reword `no function is marked #[bench]` for that case so it names the empty args.
+- A target whose benchmarks all have empty args lists none, which swole names and counts as none, as it already does a target with no `#[bench]` (decided 2026-11-28 for moq's macOS and io_uring-less hosts); a run left with no benchmark still fails.
 - A name `--benchmarks` gives that a host's empty args removed is still a missing name: `bench` fails on it, and `quick` and `sim` tolerate it only under `--allow-missing`, as today.
 
 ## Related
