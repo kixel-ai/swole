@@ -73,6 +73,9 @@ nix run github:kixel-ai/swole -- bench         # each one timed, with every coun
 nix run github:kixel-ai/swole -- bench main    # each one timed beside main's
 ```
 
+A target whose `#[bench]` functions are all compiled out, such as Linux-only ones on macOS, runs
+none, and swole names it and measures the other targets.
+
 ## What a benchmark is
 
 A function, its body the only thing counted or timed. A count calls it once; a time calls it

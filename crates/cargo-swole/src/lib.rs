@@ -666,11 +666,6 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 			dir,
 			&cargo::Build {
 				args: &options.cargo,
-				lacking: if strict {
-					cargo::Lacking::Nothing
-				} else {
-					cargo::Lacking::Targets
-				},
 				rustflags: &[],
 			},
 		)?
