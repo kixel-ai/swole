@@ -128,6 +128,8 @@ impl Throughput {
 				("alloc_count", "allocations", false) => "allocations/item",
 				("alloc_bytes" | crate::heap::RETAINED_BYTES, "bytes", true) => "bytes/byte",
 				("alloc_bytes" | crate::heap::RETAINED_BYTES, "bytes", false) => "bytes/item",
+				(_, crate::recorded::UNIT, true) => "count/byte",
+				(_, crate::recorded::UNIT, false) => "count/item",
 				_ => continue,
 			};
 			let mut derived = Measure::new(&format!("{}/{per}", measure.name), measure.value / amount, unit);
@@ -201,6 +203,10 @@ impl File {
 			}
 			for (series, unit, found) in crate::heap::series(details, &allocs) {
 				units.insert(series.clone(), unit);
+				measures.insert(series, Point::of(found)?);
+			}
+			for (series, found) in crate::recorded::series(details, &env.label(&counts.fingerprint)) {
+				units.insert(series.clone(), crate::recorded::UNIT);
 				measures.insert(series, Point::of(found)?);
 			}
 			values.insert(name.clone(), measures);
@@ -601,7 +607,7 @@ pub fn shown(value: f64, unit: &str) -> String {
 	};
 	match unit {
 		// A measure whose name says what it counts, such as `LLC MPKI:u`.
-		"events" | "instructions" | "cycles" | "instructions/cycle" | "ratio" | "MPKI" => number,
+		"events" | "instructions" | "cycles" | "instructions/cycle" | "ratio" | "MPKI" | "count" => number,
 		"%" => format!("{value:.2}%"),
 		"bytes/s" => rate(value, 1024.0, &["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"]),
 		"items/s" => rate(
@@ -713,16 +719,33 @@ impl Pick {
 	}
 }
 
+/// A measure's change from a paired timing, rather than from its sides' medians, and whether it
+/// held.
+pub struct Paired {
+	pub change: String,
+	pub held: bool,
+}
+
+impl Paired {
+	/// A throughput's change from its paired timing, `rate` over one.
+	pub fn rate(rate: f64) -> Self {
+		Self {
+			change: format!("{:+.2}%", rate * 100.0),
+			held: rate.abs() < 0.00005,
+		}
+	}
+}
+
 /// Each measure of the benchmarks `pick` names beyond its headline, a row each, as a Markdown
-/// table: with `before`, the base's beside the head's, and the change, which for a benchmark
-/// `paired` names is its `throughput`'s from its paired timing, rather than from its sides'
+/// table: with `before`, the base's beside the head's, and the change, which for a measure of a
+/// benchmark `paired` names is the one its paired timing gives, rather than from its sides'
 /// medians, and a percentage's in points; empty when no benchmark has any. A measure whose unit
 /// differs by side, as a rate in bytes on one and items on the other, takes a row a side. Unless
 /// `pick` takes every row, one that held is left out, and a note says what else is.
 pub fn details(
 	before: Option<&BTreeMap<String, Vec<Measure>>>,
 	after: &BTreeMap<String, Vec<Measure>>,
-	paired: &BTreeMap<String, f64>,
+	paired: &BTreeMap<String, BTreeMap<String, Paired>>,
 	pick: &Pick,
 ) -> String {
 	let (mut rows, mut held_rows) = (String::new(), 0usize);
@@ -761,16 +784,16 @@ pub fn details(
 			};
 			match base {
 				Some(base) => {
-					let rate = (measure == "throughput").then(|| paired.get(name)).flatten();
+					let paired = paired.get(name).and_then(|measures| measures.get(measure));
 					let change = match (find(base, measure, unit), find(head, measure, unit)) {
 						(Some(b), Some(a)) => {
-							if !pick.every_row && rate.map_or(held(b, a), |rate| rate.abs() < 0.00005) {
+							if !pick.every_row && paired.map_or(held(b, a), |paired| paired.held) {
 								held_rows += 1;
 								continue;
 							}
-							match rate {
-								// A paired rate's change is the one its pairing gives.
-								Some(rate) => format!("{:+.2}%", rate * 100.0),
+							match paired {
+								// A paired measure's change is the one its pairing gives.
+								Some(paired) => paired.change.clone(),
 								None if unit == "%" => points((b.value, b.spread), (a.value, a.spread)),
 								None if crate::heap::signed(measure) => {
 									difference((b.value, b.spread), (a.value, a.spread))
@@ -1019,7 +1042,10 @@ mod tests {
 			details(
 				Some(&base),
 				&head,
-				&BTreeMap::from([("b".to_owned(), 0.25)]),
+				&BTreeMap::from([(
+					"b".to_owned(),
+					BTreeMap::from([("throughput".to_owned(), Paired::rate(0.25))])
+				)]),
 				&every(&["a", "b"])
 			),
 			"\n| benchmark | measure | base | head | change |\n|---|---|---:|---:|---:|\n\
@@ -1190,6 +1216,31 @@ mod tests {
 			json!({ "value": 64, "lower_value": 32, "upper_value": 64 })
 		);
 		assert_eq!(json["samples"][0]["metrics"]["b"].as_object().unwrap().len(), 2);
+	}
+
+	#[test]
+	fn names_a_recorded_count_as_the_headline_beside_it() {
+		let mut counts = counts(&[("a", 10)]);
+		let name = "x".repeat(28);
+		counts
+			.details
+			.get_mut("a")
+			.unwrap()
+			.push(Measure::new(&name, 3.0, crate::recorded::UNIT));
+		// A benchmark that read a variable, on the longest architecture's fingerprint.
+		counts.fingerprint = "aarch64-0123456789ab".to_owned();
+		let env = crate::inputs::Env {
+			run: BTreeMap::from([("A".to_owned(), BTreeSet::from([None]))]),
+			..Default::default()
+		};
+		let label = env.label(&counts.fingerprint);
+		counts.env.insert("a".to_owned(), env);
+		let json: Value = serde_json::from_str(&File::counts(&counts, &sim()).unwrap().json().unwrap()).unwrap();
+		let series = format!("{name} ({label})");
+		// The longest name a counter takes fits Kixel Quest's measure name.
+		assert_eq!(series.chars().count(), MEASURE_LIMIT);
+		assert_eq!(json["units"][&series], "count");
+		assert_eq!(json["samples"][0]["metrics"]["a"][&series], json!({ "value": 3 }));
 	}
 
 	#[test]
