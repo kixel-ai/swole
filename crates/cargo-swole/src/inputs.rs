@@ -300,16 +300,17 @@ fn dep_info(output: &Path) -> PathBuf {
 		.file_name()
 		.map(|name| name.to_string_lossy())
 		.unwrap_or_default();
-	// Cargo reports a build script by the name it links it to, `build-script-build`, beside
-	// rustc's own output, named by the hash its directory ends in.
-	if name == "build-script-build"
+	// Cargo reports a build script by the name it links it to, `build-script-<stem>` for its
+	// source's stem, such as `build`, beside rustc's own output, named by the hash its directory
+	// ends in.
+	if let Some(stem) = name.strip_prefix("build-script-")
 		&& let Some((_, hash)) = output
 			.parent()
 			.and_then(Path::file_name)
 			.and_then(|dir| dir.to_str())
 			.and_then(|dir| dir.rsplit_once('-'))
 	{
-		return output.with_file_name(format!("build_script_build-{hash}.d"));
+		return output.with_file_name(format!("build_script_{}-{hash}.d", stem.replace('-', "_")));
 	}
 	let stem = match name.rsplit_once('.') {
 		Some((stem, "rlib" | "rmeta" | "so" | "a" | "dylib")) => stem.strip_prefix("lib").unwrap_or(stem),
@@ -410,6 +411,7 @@ mod tests {
 				"/t/build/foo-bar-0a/build-script-build",
 				"/t/build/foo-bar-0a/build_script_build-0a.d",
 			),
+			("/t/build/foo-0a/build-script-main", "/t/build/foo-0a/build_script_main-0a.d"),
 		] {
 			assert_eq!(dep_info(Path::new(output)), Path::new(dep), "{output}");
 		}
