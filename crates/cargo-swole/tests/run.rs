@@ -1331,11 +1331,11 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	let cache = scratch("env-cache");
 	reader(&repo);
 	reader(&moved);
-	let run = |dir: &Path, vars: &[(&str, &str)], args: &[&str]| {
+	let run = |mode: &str, dir: &Path, vars: &[(&str, &str)], args: &[&str]| {
 		let report = dir.join("report.json");
 		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
 		command
-			.args(["sim", "--report"])
+			.args([mode, "--report"])
 			.arg(&report)
 			.args(args)
 			.current_dir(dir)
@@ -1358,7 +1358,7 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 		(out, report)
 	};
 	let hashes = |dir: &Path, vars: &[(&str, &str)]| {
-		let (out, report) = run(dir, vars, &["--", "--bench", "e"]);
+		let (out, report) = run("sim", dir, vars, &["--", "--bench", "e"]);
 		let report = report.unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(&out.stderr)));
 		let hash = |name: &str| report["benchmarks"][format!("a/benches/e.rs::{name}")]["env"].clone();
 		(hash("branch"), hash("file"), hash("plain"), report)
@@ -1402,19 +1402,24 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	let (b, f, p, report) = hashes(&moved, &[]);
 	assert_eq!((b, f, p), (branch, file, plain), "{report:#}");
 
-	// A read inside a count fails it, naming each.
-	let (out, _) = run(&repo, &[("ENVFP_INSIDE", "1")], &["--", "--bench", "inside"]);
-	let err = String::from_utf8_lossy(&out.stderr);
-	assert!(!out.status.success(), "{err}");
-	assert!(
-		err.contains("a/benches/inside.rs::variable: its measured call read the environment variable ENVFP_INSIDE"),
-		"{err}"
-	);
-	assert!(
-		err.contains("a/benches/inside.rs::path: its measured call called statx on /envfp-inside"),
-		"{err}"
-	);
-	assert!(!err.contains("inside.rs::once: its measured call"), "{err}");
+	// A read inside a count fails it, naming each, natively too where perf counters are allowed.
+	for mode in ["sim", "quick"] {
+		let (out, _) = run(mode, &repo, &[("ENVFP_INSIDE", "1")], &["--", "--bench", "inside"]);
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success(), "{mode}: {err}");
+		if mode == "quick" && err.contains("quick counts with perf counters, and") {
+			continue;
+		}
+		assert!(
+			err.contains("a/benches/inside.rs::variable: its measured call read the environment variable ENVFP_INSIDE"),
+			"{mode}: {err}"
+		);
+		assert!(
+			err.contains("a/benches/inside.rs::path: its measured call called statx on /envfp-inside"),
+			"{mode}: {err}"
+		);
+		assert!(!err.contains("inside.rs::once: its measured call"), "{mode}: {err}");
+	}
 }
 
 #[test]
