@@ -827,6 +827,25 @@ and the breakdown's frontend bound, where it counts one, grown past its spread,
 `likely code alignment`: the same code at other addresses, as an unrelated change can shift it.
 A sampled measure counts only past its spread, a side counted once past its one value.
 
+## Scaling
+
+A benchmark whose `#[bench(args = [..])]` are positive numbers, such as `[100, 1_000, 10_000]`, is a
+sweep when it has at least three distinct sizes and the largest is ten times the least. After
+the details, swole fits each sweep's instructions, estimated cycles (`sim`), allocations
+(`alloc_count`), and under `bench` wall-clock time to its size `n` as a constant beside `O(1)`,
+`O(log n)`, `O(n)`, `O(n log n)`, or `O(n²)` growth, by least squares on relative error, and
+prints the class. BIC chooses the class, and the simplest one within 2 of the best wins, so noise
+does not make a curve steeper. A count that varies between runs, and every time, is
+sampled (`~`), and fits against 5% of noise rather than 1%. A measure that is zero at any size
+has no class, since no ratio of it is defined.
+
+With `<base>`, only the sweeps whose class changed print, as `O(n) → O(n²)` marked `regressed`
+or `improved`, and a note counts those that held, so a change that left every size within its
+noise still shows a loop that went from linear to quadratic. Each side fits the sizes both ran,
+so a changed list of args does not move a class by itself. The class is a fit of a few sizes, not
+a proof: sizes under a hundred, or a sweep of one order of magnitude, can fit a neighbor of the
+true class.
+
 ## Inspect
 
 `swole inspect <benchmark> [<base>] [-- <cargo bench args>]` says where one benchmark's simulated
