@@ -50,7 +50,7 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 	};
 	let head = head.ok_or("the working tree has nothing the cargo args select")?;
 	eprintln!("swole: building the working tree");
-	let (name, after) = measure(Path::new("."), &head, &query)?;
+	let (name, after) = measure(Path::new("."), &head, Name::Part(&query))?;
 	let before = match (&checkout, before) {
 		(Some(checkout), Some(cargo)) => {
 			eprintln!(
@@ -59,7 +59,7 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 				checkout.short(),
 				checkout.dir.display()
 			);
-			Some(measure(&checkout.dir, &cargo, &name)?.1)
+			Some(measure(&checkout.dir, &cargo, Name::Whole(&name))?.1)
 		}
 		(Some(checkout), None) => {
 			return Err(format!(
@@ -98,11 +98,20 @@ fn disassembler() -> Result<(), String> {
 	}
 }
 
-/// The only job named `query`, or else the only one whose name holds it.
-fn pick(jobs: Vec<Job>, query: &str, tree: &Path) -> Result<Job, String> {
+/// A benchmark by the name a user typed, which may be part of one, or by a name already resolved.
+#[derive(Clone, Copy)]
+enum Name<'a> {
+	Part(&'a str),
+	Whole(&'a str),
+}
+
+/// The only job named `query`, or for a part of a name, else the only one whose name holds it.
+fn pick(jobs: Vec<Job>, name: Name, tree: &Path) -> Result<Job, String> {
+	let (Name::Part(query) | Name::Whole(query)) = name;
 	let mut jobs: Vec<Job> = jobs.into_iter().filter(|job| job.expect.is_some()).collect();
 	let holds: Vec<usize> = (0..jobs.len())
 		.filter(|&i| jobs[i].expect.as_deref().is_some_and(|name| name.contains(query)))
+		.filter(|_| matches!(name, Name::Part(_)))
 		.collect();
 	let exact = jobs.iter().position(|job| job.expect.as_deref() == Some(query));
 	match (exact, holds.as_slice()) {
@@ -139,7 +148,7 @@ struct Side {
 }
 
 /// Builds the benchmarks in `dir`, and profiles the one `query` names, returning its name.
-fn measure(dir: &Path, cargo: &[String], query: &str) -> Result<(String, Side), String> {
+fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), String> {
 	let dir = dir
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
@@ -1379,6 +1388,35 @@ mod tests {
 		// Too unlike anything to be the same code.
 		assert_eq!(mutual(&[vec![0.4]]), []);
 		assert_eq!(mutual(&[]), []);
+	}
+
+	#[test]
+	fn picks_a_resolved_name_only_whole() {
+		let jobs = || {
+			["a.rs::sum_wide", "a.rs::mean"]
+				.map(|name| Job {
+					label: name.to_owned(),
+					command: Command::new("true"),
+					expect: Some(name.to_owned()),
+					codspeed: false,
+					build: Default::default(),
+				})
+				.into()
+		};
+		let tree = Path::new("base");
+		// What a user types may be part of one name.
+		assert_eq!(
+			pick(jobs(), Name::Part("sum"), tree).map(|job| job.label).as_deref(),
+			Ok("a.rs::sum_wide")
+		);
+		// A name the head resolved is not a part of another benchmark's on the base.
+		assert!(pick(jobs(), Name::Whole("a.rs::sum"), tree).is_err_and(|e| e.contains("no benchmark a.rs::sum")));
+		assert_eq!(
+			pick(jobs(), Name::Whole("a.rs::mean"), tree)
+				.map(|job| job.label)
+				.as_deref(),
+			Ok("a.rs::mean")
+		);
 	}
 
 	#[test]
