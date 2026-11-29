@@ -183,6 +183,12 @@ fn run() -> Result<(), String> {
 			if only.is_some() || timed {
 				return Err(format!("{LIST} lists every benchmark, and {ONLY} and {TIME} run one"));
 			}
+			if let Some(key) = [PROFILE, COUNTERS, INHERIT, ITERATIONS, HEAP]
+				.into_iter()
+				.find(|&key| std::env::var_os(key).is_some())
+			{
+				return Err(format!("{LIST} runs no benchmark, which {key} measures"));
+			}
 			// `cases` has already evaluated every benchmark's args and checked each name.
 			let mut out = std::io::stdout().lock();
 			for name in cases.keys() {

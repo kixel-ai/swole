@@ -2,7 +2,8 @@
 //! compatibility crates.
 //!
 //! A harness target runs each benchmark once, printing `swole ran <name>` after it, or
-//! with `SWOLE_BENCH` set to a name, that benchmark alone.
+//! with `SWOLE_BENCH` set to a name, that benchmark alone. With `SWOLE_LIST=1` it prints each
+//! `swole ran <name>` without running any, so only CodSpeed's crates run to list.
 //!
 //! Built with `--cfg codspeed`, as `cargo codspeed build` builds them, a target of CodSpeed's
 //! crates runs each benchmark once around CodSpeed's instrument hooks, printing
