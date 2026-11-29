@@ -235,10 +235,18 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 	let throughput = match &options.throughput {
 		Some((unit, amount)) => {
 			let unit = proc_macro2::Ident::new(unit, proc_macro2::Span::call_site());
-			// A closure whose parameter has no type learns it from the helper's signature; anything
-			// else is called directly, which lets its argument deref-coerce, as `str::len` takes a `&&str`.
-			let untyped = matches!(amount, Expr::Closure(closure)
-				if closure.inputs.iter().any(|input| !matches!(input, syn::Pat::Type(_))));
+			// A closure with a parameter of no type, or `_`, learns it from the helper's signature;
+			// anything else is called directly, which coerces the cloned argument, such as a `&&str`
+			// to the `&str` that `str::len` takes.
+			let mut closure = amount;
+			while let Expr::Paren(inner) = closure {
+				closure = &inner.expr;
+			}
+			let untyped = matches!(closure, Expr::Closure(closure)
+				if closure.inputs.iter().any(|input| match input {
+					syn::Pat::Type(typed) => matches!(*typed.ty, Type::Infer(_)),
+					_ => true,
+				}));
 			let amount = match &options.args {
 				Some(_) if untyped => quote!(#h::amount(&#arg, #amount)),
 				Some(_) => quote!((#amount)(::core::clone::Clone::clone(&#arg))),
