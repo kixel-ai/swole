@@ -487,6 +487,15 @@ impl Counts {
 		Some(measures)
 	}
 
+	/// The label `name`'s series carry: the host's fingerprint, and the hash of the variables it
+	/// read when it read any.
+	pub(crate) fn label(&self, name: &str) -> String {
+		match self.env.get(name) {
+			Some(env) => env.label(&self.fingerprint),
+			None => self.fingerprint.clone(),
+		}
+	}
+
 	/// Every measure of each counted benchmark, as a table shows them below the headline counts.
 	pub(crate) fn shown(&self) -> BTreeMap<String, Vec<Measure>> {
 		self.counts
@@ -890,6 +899,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 			counts.functions.insert(found.name, found.functions);
 		}
 	}
+	let mut unpinned = Vec::new();
 	for (name, taken) in samples {
 		let details: Vec<Vec<Measure>> = taken.iter().map(|(_, details)| details.clone()).collect();
 		let mut details = median(&details).map_err(|err| format!("{name}: {err}"))?;
@@ -907,11 +917,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 			// a sampled count's spread already stands for what moves it.
 			if taken.len() == 1 && !trace.measured.is_empty() {
 				let reads: Vec<&str> = trace.measured.iter().map(String::as_str).collect();
-				return Err(format!(
-					"{name}: its measured call {}, whose cost moves with the host's environment and files, so its \
-					 count would not repeat: make the read in its setup, or before the call",
-					reads.join(", and ")
-				));
+				unpinned.push(format!("{name}: its measured call {}", reads.join(", and ")));
 			}
 			counts.files.insert(name.clone(), trace.files(dir));
 			counts.env.insert(
@@ -923,6 +929,13 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 			);
 		}
 		counts.counts.insert(name, taken[taken.len() / 2]);
+	}
+	if !unpinned.is_empty() {
+		return Err(format!(
+			"{}\nwhose cost moves with the host's environment and files, so an exact count would not repeat: make each \
+			 read in the benchmark's setup, which no count includes",
+			unpinned.join("\n")
+		));
 	}
 	if let Some(wanted) = &options.benchmarks {
 		if strict {
@@ -1381,7 +1394,13 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 			values.push(reading.values.clone());
 			first.get_or_insert(reading);
 		}
-		break (values, first.expect("a host that counts has a pass"), libcs, throughput, trace);
+		break (
+			values,
+			first.expect("a host that counts has a pass"),
+			libcs,
+			throughput,
+			trace,
+		);
 	};
 	let libc = fingerprint::require_single_libc(
 		libcs.iter().map(|(label, libc)| (label.as_str(), libc.as_deref())),

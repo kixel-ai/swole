@@ -717,6 +717,17 @@ fn table(before: &Counts, after: &Counts) -> Result<(String, Vec<(String, bool)>
 	let mut rows = Vec::new();
 	for name in names {
 		let (rank, impact, change, cause) = match (before.counts.get(name), after.counts.get(name)) {
+			// A benchmark that reads other variables on one side counts in another series, whose
+			// change is shown but no verdict.
+			(Some(&b), Some(&a)) if before.label(name) != after.label(name) => {
+				let change = metrics::change(side(before, b, name), side(after, a, name));
+				(
+					metrics::Rank::OneSide,
+					0.0,
+					format!("{change}, environment changed"),
+					None,
+				)
+			}
 			(Some(&b), Some(&a)) => {
 				let (b_side, a_side) = (side(before, b, name), side(after, a, name));
 				// Sim's estimated cycles are a headline too, which a change of misses alone moves.
@@ -863,6 +874,8 @@ mod tests {
 			details: BTreeMap::new(),
 			functions: BTreeMap::new(),
 			throughput: BTreeMap::new(),
+			env: BTreeMap::new(),
+			files: BTreeMap::new(),
 		}
 	}
 

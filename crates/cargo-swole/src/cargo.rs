@@ -689,11 +689,7 @@ pub fn manifest_path(args: &[String]) -> Option<&str> {
 /// returns each with how Cargo launches it: `cargo bench` runs each through this executable as
 /// its runner, which records the launch rather than running it. And each variable the build read,
 /// as [`inputs::Units::env`] names it.
-fn build(
-	dir: &Path,
-	args: &[String],
-	rustflags: &[&str],
-) -> Result<(Vec<(Target, Launch)>, BTreeSet<String>), String> {
+fn build(dir: &Path, args: &[String], rustflags: &[&str]) -> Result<Built, String> {
 	let exe = crate::perf::helper()?;
 	let exe = exe.to_str().ok_or("swole's own path is not UTF-8")?;
 	// A launch's environment holds whatever secrets the caller exported, so it goes to a
@@ -844,6 +840,9 @@ fn bench(message: &Value) -> Result<Option<Target>, String> {
 	let executable = PathBuf::from(field(&message["executable"], "an executable")?);
 	Ok(Some(Target { name, executable }))
 }
+
+/// The benchmark targets a build made, each with how Cargo launches it, and the variables it read.
+type Built = (Vec<(Target, Launch)>, BTreeSet<String>);
 
 /// What `target` is written with and the benchmarks it runs, as it names them when nothing
 /// measures it, or `None` when it ran none.

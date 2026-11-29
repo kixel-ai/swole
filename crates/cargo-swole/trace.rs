@@ -135,11 +135,26 @@ fn fnv(hash: &mut u64, bytes: &[u8]) {
 
 const FNV: u64 = 0xcbf2_9ce4_8422_2325;
 
+// Nothing here may panic: a panic's formatting pulls in code of core's that needs
+// `rust_eh_personality`, which this library, linking no std, lacks. Every index is checked.
+
+/// Copies what of `src` fits into `dst`.
+fn copy(dst: &mut [u8], src: &[u8]) {
+	for (dst, src) in dst.iter_mut().zip(src) {
+		*dst = *src;
+	}
+}
+
+/// The little-endian number in the `N` bytes of `bytes` at `at`.
+fn le<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+	bytes.get(at..at.checked_add(N)?)?.try_into().ok()
+}
+
 impl Recorder {
 	/// The record at `at`, less its length.
-	fn at(&self, at: usize) -> &[u8] {
-		let len = u32::from_le_bytes(self.arena[at..at + 4].try_into().expect("four bytes")) as usize;
-		&self.arena[at + 4..at + 4 + len]
+	fn at(&self, at: usize) -> Option<&[u8]> {
+		let len = u32::from_le_bytes(le(&self.arena, at)?) as usize;
+		self.arena.get(at + 4..at + 4 + len)
 	}
 
 	/// Adds the record `parts` make, joined, unless an equal one is there.
@@ -150,38 +165,51 @@ impl Recorder {
 			fnv(&mut hash, part);
 			len += part.len();
 		}
+		if self.len + 1 > SLOTS / 4 * 3 {
+			self.full = true;
+			return;
+		}
 		let mut slot = hash as usize & (SLOTS - 1);
 		loop {
-			let at = self.slots[slot];
+			let Some(&at) = self.slots.get(slot) else {
+				self.full = true;
+				return;
+			};
 			if at == 0 {
 				break;
 			}
-			let record = self.at(at as usize - 1);
+			let record = self.at(at as usize - 1).unwrap_or_default();
 			if record.len() == len && {
 				let mut rest = record;
-				parts.iter().all(|part| {
-					let (head, tail) = rest.split_at(part.len());
-					rest = tail;
-					head == *part
+				parts.iter().all(|part| match rest.split_at_checked(part.len()) {
+					Some((head, tail)) => {
+						rest = tail;
+						head == *part
+					}
+					None => false,
 				})
 			} {
 				return;
 			}
 			slot = (slot + 1) & (SLOTS - 1);
 		}
-		if self.len + 1 > SLOTS / 4 * 3 || self.used + 4 + len > ARENA {
+		let at = self.used;
+		let Some(room) = self.arena.get_mut(at..at + 4 + len) else {
 			self.full = true;
 			return;
-		}
-		let at = self.used;
-		self.arena[at..at + 4].copy_from_slice(&(len as u32).to_le_bytes());
-		let mut end = at + 4;
+		};
+		let Some((head, mut rest)) = room.split_at_mut_checked(4) else {
+			return;
+		};
+		copy(head, &(len as u32).to_le_bytes());
 		for part in parts {
-			self.arena[end..end + part.len()].copy_from_slice(part);
-			end += part.len();
+			copy(rest, part);
+			rest = rest.get_mut(part.len()..).unwrap_or_default();
 		}
-		self.used = end;
-		self.slots[slot] = at as u32 + 1;
+		self.used = at + 4 + len;
+		if let Some(slot) = self.slots.get_mut(slot) {
+			*slot = at as u32 + 1;
+		}
 		self.len += 1;
 	}
 }
@@ -224,29 +252,39 @@ fn record(call: Call, result: i32, subject: &[&[u8]], detail: &[u8]) {
 	let header = [MEASURING.load(Relaxed) as u8, call as u8];
 	let result = result.to_le_bytes();
 	let mut parts: [&[u8]; 8] = [&header, &result, b"", b"", b"", b"", b"\0", detail];
-	parts[2..2 + subject.len()].copy_from_slice(subject);
+	for (part, piece) in parts.iter_mut().skip(2).take(4).zip(subject) {
+		*part = piece;
+	}
 	locked(|recorder| recorder.add(&parts));
 }
 
 /// The path of the descriptor `fd`, into `buf`, or `None` when the kernel names none.
 fn fd_path(fd: c_int, buf: &mut [u8; PATH_MAX]) -> Option<&[u8]> {
 	let mut link = *b"/proc/self/fd/\0\0\0\0\0\0\0\0\0\0\0\0";
-	let mut digits = [0u8; 11];
-	let mut n = fd as u32;
+	let mut digits = [0u8; 10];
+	let digits = decimal(fd as u32, &mut digits);
+	copy(link.get_mut(14..).unwrap_or_default(), digits);
+	let read = real_readlink();
+	// SAFETY: `link` is NUL-terminated, and `buf` holds PATH_MAX writable bytes.
+	let len = unsafe { read(link.as_ptr().cast(), buf.as_mut_ptr().cast(), PATH_MAX) };
+	if fd < 0 || len <= 0 {
+		return None;
+	}
+	buf.get(..len as usize)
+}
+
+/// `n`'s decimal digits, written to the end of `digits`.
+fn decimal(mut n: u32, digits: &mut [u8; 10]) -> &[u8] {
 	let mut i = digits.len();
-	loop {
+	while let Some(digit) = i.checked_sub(1).and_then(|at| digits.get_mut(at)) {
+		*digit = b'0' + (n % 10) as u8;
 		i -= 1;
-		digits[i] = b'0' + (n % 10) as u8;
 		n /= 10;
 		if n == 0 {
 			break;
 		}
 	}
-	link[14..14 + digits.len() - i].copy_from_slice(&digits[i..]);
-	let read = real_readlink();
-	// SAFETY: `link` is NUL-terminated, and `buf` holds PATH_MAX writable bytes.
-	let len = unsafe { read(link.as_ptr().cast(), buf.as_mut_ptr().cast(), PATH_MAX) };
-	(fd >= 0 && len > 0).then(|| &buf[..len as usize])
+	digits.get(i..).unwrap_or_default()
 }
 
 /// Records `call`'s read of `path`, relative to `dir` when not absolute: the process's working
@@ -386,7 +424,7 @@ pub fn init() {
 	if dir.len() + 32 > PATH_MAX {
 		super::refuse(b"swole preload: SWOLE_INPUTS names a directory too long to write in\n\0");
 	}
-	out[..dir.len()].copy_from_slice(dir);
+	copy(out, dir);
 }
 
 // Environment lookups: a variable's name, and whether it was set, with its value's hash, taken at
@@ -613,9 +651,9 @@ impl Out {
 	fn flush(&mut self) {
 		let write = real_write();
 		let mut at = 0;
-		while at < self.len && !self.failed {
-			// SAFETY: `buf[at..len]` is written.
-			let n = unsafe { write(self.fd, self.buf[at..].as_ptr().cast(), self.len - at) };
+		while let Some(rest) = self.buf.get(at..self.len).filter(|rest| !rest.is_empty() && !self.failed) {
+			// SAFETY: `rest` is written.
+			let n = unsafe { write(self.fd, rest.as_ptr().cast(), rest.len()) };
 			if n <= 0 {
 				self.failed = true;
 			} else {
@@ -627,11 +665,13 @@ impl Out {
 
 	fn put(&mut self, bytes: &[u8]) {
 		for &byte in bytes {
-			if self.len == self.buf.len() {
+			if self.len >= self.buf.len() {
 				self.flush();
 			}
-			self.buf[self.len] = byte;
-			self.len += 1;
+			if let Some(at) = self.buf.get_mut(self.len) {
+				*at = byte;
+				self.len += 1;
+			}
 		}
 	}
 
@@ -652,23 +692,12 @@ impl Out {
 			self.put(b"-");
 		}
 		let mut digits = [0u8; 10];
-		let mut n = n.unsigned_abs();
-		let mut i = digits.len();
-		loop {
-			i -= 1;
-			digits[i] = b'0' + (n % 10) as u8;
-			n /= 10;
-			if n == 0 {
-				break;
-			}
-		}
-		let digits = digits;
-		self.put(&digits[i..]);
+		self.put(decimal(n.unsigned_abs(), &mut digits));
 	}
 }
 
 fn hex(nibble: u8) -> u8 {
-	b"0123456789abcdef"[nibble as usize]
+	b"0123456789abcdef".get(nibble as usize).copied().unwrap_or(b'?')
 }
 
 /// Writes the trace to `inputs.<pid>` in the directory `SWOLE_INPUTS` named, a line a record:
@@ -690,7 +719,7 @@ extern "C" fn flush() {
 		return;
 	}
 	let mut path = [0u8; PATH_MAX];
-	path[..dir_len].copy_from_slice(&out[..dir_len]);
+	copy(&mut path, out);
 	let mut file = Out {
 		fd: -1,
 		buf: [0; 4096],
@@ -700,7 +729,8 @@ extern "C" fn flush() {
 	file.put(b"/inputs.");
 	// SAFETY: getpid takes nothing.
 	file.number(unsafe { getpid() });
-	path[dir_len..dir_len + file.len].copy_from_slice(&file.buf[..file.len]);
+	// init left room for the name and its NUL.
+	copy(path.get_mut(dir_len..).unwrap_or_default(), file.buf.get(..file.len).unwrap_or_default());
 	file.len = 0;
 	let saved = errno();
 	// SAFETY: `path` is NUL-terminated, within PATH_MAX by init's check.
@@ -712,23 +742,27 @@ extern "C" fn flush() {
 	locked(|recorder| {
 		let mut at = 0;
 		while at < recorder.used {
-			let record = recorder.at(at);
+			let Some(record) = recorder.at(at) else { break };
 			at += 4 + record.len();
-			let (header, rest) = record.split_at(6);
-			let result = i32::from_le_bytes(header[2..6].try_into().expect("four bytes"));
-			let call = header[1] as usize;
+			let (Some([phase, call]), Some(result)) = (le::<2>(record, 0), le::<4>(record, 2)) else {
+				break;
+			};
+			let result = i32::from_le_bytes(result);
+			let call = call as usize;
+			let rest = record.get(6..).unwrap_or_default();
 			let split = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-			let (subject, detail) = (&rest[..split], rest.get(split + 1..).unwrap_or(b""));
-			file.put(if header[0] != 0 { b"measured " } else { b"setup " });
-			file.put(NAMES[call]);
+			let (subject, detail) = rest.split_at_checked(split).unwrap_or((rest, b""));
+			let detail = detail.get(1..).unwrap_or_default();
+			file.put(if phase != 0 { b"measured " } else { b"setup " });
+			file.put(NAMES.get(call).copied().unwrap_or(b"?"));
 			file.put(b" ");
 			file.number(result);
 			file.put(b" ");
 			file.escaped(subject);
 			if call <= Call::SecureGetenv as usize {
-				if detail.len() == 8 {
+				if let Some(hash) = le::<8>(detail, 0) {
 					file.put(b" ");
-					let hash = u64::from_le_bytes(detail.try_into().expect("eight bytes"));
+					let hash = u64::from_le_bytes(hash);
 					for shift in (0..16).rev() {
 						file.put(&[hex((hash >> (shift * 4)) as u8 & 15)]);
 					}

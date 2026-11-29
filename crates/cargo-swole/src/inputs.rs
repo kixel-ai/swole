@@ -18,11 +18,11 @@ pub const DIR: &str = "SWOLE_INPUTS";
 /// What one benchmark's processes read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Trace {
-	/// Each variable looked up outside a measured call, by name, with its value's hash, or `None`
-	/// when unset: those the harness or its launch sets left out.
+	/// Each variable looked up, by name, with its value's hash, or `None` when unset: those the
+	/// harness or its launch sets left out.
 	pub env: BTreeMap<String, Option<String>>,
-	/// Each path read outside a measured call, by call, with what it found: `<call> <errno> <path>`,
-	/// and a link's target after it. A process's look at itself, under `/proc/self`, is left out.
+	/// Each path read, by call, with what it found: `<call> <errno> <path>`, and a link's target
+	/// after it. A process's look at itself, under `/proc/self`, is left out.
 	pub files: BTreeSet<String>,
 	/// Each read a measured call made, as a run that fails names it.
 	pub measured: BTreeSet<String>,
@@ -96,13 +96,16 @@ impl Trace {
 				_ => return Err(format!("its trace holds a line swole cannot read: {line}")),
 			};
 			let env = call == "getenv" || call == "secure_getenv";
+			// A read in a measured call fails an exact count, but a sampled one keeps it, as a read
+			// its count depends on like any other.
 			if measured {
 				self.measured.insert(if env {
 					format!("read the environment variable {subject}")
 				} else {
 					format!("called {call} on {subject}")
 				});
-			} else if env {
+			}
+			if env {
 				if !launched(&subject) {
 					let value = (result == "1").then(|| detail.unwrap_or_default());
 					self.env.insert(subject, value);
@@ -164,10 +167,12 @@ impl Trace {
 		let root = format!("{}/", root.display());
 		self.files
 			.iter()
-			.map(|entry| match entry.split_once(' ').and_then(|(_, rest)| rest.split_once(' ')) {
-				Some((_, path)) if path.starts_with(&root) => entry.replacen(&root, "", 1),
-				_ => entry.clone(),
-			})
+			.map(
+				|entry| match entry.split_once(' ').and_then(|(_, rest)| rest.split_once(' ')) {
+					Some((_, path)) if path.starts_with(&root) => entry.replacen(&root, "", 1),
+					_ => entry.clone(),
+				},
+			)
 			.collect()
 	}
 }
@@ -287,7 +292,21 @@ impl Units {
 /// Where rustc wrote the dep-info of the unit whose first output is `output`: beside it, named as
 /// it is less a library's `lib` and the extension.
 fn dep_info(output: &Path) -> PathBuf {
-	let name = output.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+	let name = output
+		.file_name()
+		.map(|name| name.to_string_lossy())
+		.unwrap_or_default();
+	// Cargo reports a build script by the name it links it to, `build-script-build`, beside
+	// rustc's own output, named by the hash its directory ends in.
+	if name == "build-script-build"
+		&& let Some((_, hash)) = output
+			.parent()
+			.and_then(Path::file_name)
+			.and_then(|dir| dir.to_str())
+			.and_then(|dir| dir.rsplit_once('-'))
+	{
+		return output.with_file_name(format!("build_script_build-{hash}.d"));
+	}
 	let stem = match name.rsplit_once('.') {
 		Some((stem, "rlib" | "rmeta" | "so" | "a" | "dylib")) => stem.strip_prefix("lib").unwrap_or(stem),
 		Some((stem, "exe" | "dll" | "wasm")) => stem,
@@ -321,13 +340,19 @@ mod tests {
 		assert_eq!(
 			trace.env,
 			BTreeMap::from([
+				("HOME".to_owned(), None),
 				("OPENSSL_ia32cap".to_owned(), Some("00000000000000ff".to_owned())),
 				("RUST_MIN_STACK".to_owned(), None),
 			])
 		);
 		assert_eq!(
 			trace.files(Path::new("/work")),
-			["open 0 fixtures/a b.bin", "readlink 0 link -> target", "statx 2 missing"]
+			[
+				"open 0 fixtures/a b.bin",
+				"readlink 0 link -> target",
+				"stat 0 /etc/hosts",
+				"statx 2 missing"
+			]
 		);
 		assert_eq!(
 			trace.measured,
@@ -363,7 +388,11 @@ mod tests {
 			.map(|env| env.hash().unwrap())
 			.collect();
 		assert_eq!(hashes.len(), 5);
-		assert!(set(None).label("x86_64-0123456789ab").starts_with("x86_64-0123456789ab env "));
+		assert!(
+			set(None)
+				.label("x86_64-0123456789ab")
+				.starts_with("x86_64-0123456789ab env ")
+		);
 	}
 
 	#[test]
@@ -373,7 +402,10 @@ mod tests {
 			("/t/deps/libfoo-0a.rmeta", "/t/deps/foo-0a.d"),
 			("/t/deps/libmacro-0a.so", "/t/deps/macro-0a.d"),
 			("/t/deps/fixture-0a", "/t/deps/fixture-0a.d"),
-			("/t/build/foo-0a/build_script_build-0a", "/t/build/foo-0a/build_script_build-0a.d"),
+			(
+				"/t/build/foo-bar-0a/build-script-build",
+				"/t/build/foo-bar-0a/build_script_build-0a.d",
+			),
 		] {
 			assert_eq!(dep_info(Path::new(output)), Path::new(dep), "{output}");
 		}
