@@ -256,7 +256,13 @@ fn times_each_harness_benchmark() {
 			assert!((0.1..10.0).contains(&clock), "{alone}");
 			assert!(alone.get("estimated clock:u").is_none(), "{alone}");
 		} else if pass(&["cycles:u"]) {
-			assert_eq!(alone["estimated clock:u"]["unit"], "GHz", "{alone}");
+			// The estimate divides by user time, so it is withheld when a sample's may have been zero.
+			let user = &alone["user time"];
+			if user.get("lower").unwrap_or(&user["value"]).as_f64().unwrap() > 0.0 {
+				assert_eq!(alone["estimated clock:u"]["unit"], "GHz", "{alone}");
+			} else {
+				assert!(alone.get("estimated clock:u").is_none(), "{alone}");
+			}
 		}
 		if pass(&["slots:u"]) || pass(&["topdown-retiring:u"]) {
 			// A call eight times `alone`'s, whose window's edges, where each event of a group is
