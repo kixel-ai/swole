@@ -15,6 +15,8 @@ As of `pipeline-v1.0.1`, the pipeline can't do this for swole:
 
 Don't stub Windows out to satisfy the pipeline: that would ship an attested archive that only prints an error.
 
+Recommendation, once crabx skips targets a crate rules out: give `cargo-swole` a `compile_error!` on targets it cannot build, such as `cfg(not(unix))` for Windows, naming what it needs. Linux targets where only `bench` runs, such as aarch64 or musl, still build and ship, and their `sim` and `quick` keep failing loudly at run time, as they do today.
+
 ## Waiting
 
-- kixel-ai/crabx: a tagged pipeline release whose archives bundle license notices, whose callers can limit a crate to a list of targets, and which holds `crabx-dry-run.yml` (first planned for `pipeline-v1.1.0`); check with `git ls-remote --tags https://github.com/kixel-ai/crabx 'pipeline-v*'` and that release's `pipeline/README.md`.
+- kixel-ai/crabx: a tagged pipeline release whose archives bundle license notices, which skips a target a crate rules out with its own target-gated `compile_error!` (planned in crabx 2026-11-29, rather than a per-crate target list in the caller's config), and which holds `crabx-dry-run.yml` (first planned for `pipeline-v1.1.0`); check with `git ls-remote --tags https://github.com/kixel-ai/crabx 'pipeline-v*'` and that release's `pipeline/README.md`.
