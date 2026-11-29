@@ -210,13 +210,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 			let dir = Path::new(".")
 				.canonicalize()
 				.map_err(|e| format!("cannot resolve the working directory: {e}"))?;
-			let names = cargo::names(
-				&dir,
-				&cargo::Build {
-					args: cargo,
-					rustflags: &[],
-				},
-			)?;
+			let names = cargo::names(&dir, &cargo::Build { args: cargo })?;
 			// A listing that finds none fails as a run that measures none does.
 			if names.is_empty() {
 				return Err("no benchmark to list".to_owned());
@@ -632,7 +626,8 @@ pub(crate) fn threaded(counts: &Counts) -> String {
 
 /// The Valgrind every count and the fingerprint's probe run under: Callgrind, counting only
 /// what the hooks bracket, following each exec, so a program a shell or `just` execs is
-/// measured, leaving the exit code the program's, and simulating caches and branches. It reads
+/// measured, leaving the exit code the program's, and simulating caches and branches, naming each
+/// function outright in its profile, which no order of its dump can leave unnamed. It reads
 /// no options from a `.valgrindrc` or `VALGRIND_OPTS`, which the fingerprint never sees.
 fn valgrind() -> Result<Command, String> {
 	let mut command = Command::new(valgrind_path()?);
@@ -642,6 +637,7 @@ fn valgrind() -> Result<Command, String> {
 		"--instr-atstart=no",
 		"--trace-children=yes",
 		"--dump-line=no",
+		"--compress-strings=no",
 	]);
 	command.args(callgrind::SIMULATION);
 	Ok(command)
@@ -691,13 +687,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	let preload = preload::install()?;
 	fits(&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?)?;
 	let mut jobs = if options.programs.is_empty() {
-		cargo::jobs(
-			dir,
-			&cargo::Build {
-				args: &options.cargo,
-				rustflags: &[],
-			},
-		)?
+		cargo::jobs(dir, &cargo::Build { args: &options.cargo })?
 	} else {
 		if let Some(build) = &options.build {
 			eprintln!("swole: {build}");
