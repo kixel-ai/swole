@@ -355,7 +355,7 @@ pub fn report(profile: &Profile) -> serde_json::Value {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{Ring, arm, hand};
+pub use linux::{Ring, arm, hand, watch};
 
 #[cfg(test)]
 mod tests {
@@ -524,8 +524,9 @@ mod linux {
 	use super::Samples;
 	use crate::perf::Sampling;
 
-	/// Pages of each CPU's ring buffer past its header page: 256 KiB, some 8,000 samples, a third of a
-	/// second of one CPU's at 6 GHz, within the half MiB a CPU the kernel lets any user lock.
+	/// Pages of each CPU's ring buffer past its header page: 256 KiB, some 8,000 samples, within the
+	/// half MiB a CPU the kernel lets any user lock. A reader woken at a quarter of it has the rest
+	/// to fill, a third of a second of one CPU's samples at 6 GHz, before a ring is full.
 	const PAGES: usize = 64;
 
 	/// The most descriptors one message hands over, well under the kernel's 253.
@@ -696,6 +697,67 @@ mod linux {
 		}
 	}
 
+	/// What `run` returns, run on a thread of its own while this one calls `read` each time one of
+	/// the ring buffers whose descriptors are `fds` passes its watermark, and once more as `run`
+	/// returns.
+	pub fn watch<T: Send>(
+		fds: &[i32],
+		run: impl FnOnce() -> T + Send,
+		mut read: impl FnMut() -> Result<(), String>,
+	) -> Result<T, String> {
+		let (wake, done) = std::io::pipe().map_err(|e| format!("cannot open a pipe: {e}"))?;
+		std::thread::scope(|scope| {
+			// Its end of the pipe closes as it returns, which wakes the reader one last time.
+			let worker = scope.spawn(move || {
+				let out = run();
+				drop(done);
+				out
+			});
+			let mut polled: Vec<PollFd> = fds
+				.iter()
+				.copied()
+				.chain([wake.as_raw_fd()])
+				.map(|fd| PollFd {
+					fd,
+					events: POLLIN,
+					revents: 0,
+				})
+				.collect();
+			loop {
+				// SAFETY: `polled` holds `polled.len()` entries the call writes the events of.
+				if unsafe { poll(polled.as_mut_ptr(), polled.len() as u64, -1) } < 0 {
+					let err = std::io::Error::last_os_error();
+					if err.kind() == std::io::ErrorKind::Interrupted {
+						continue;
+					}
+					return Err(format!("cannot wait on ring buffers: {err}"));
+				}
+				read()?;
+				let (rings, wake) = polled.split_at(polled.len() - 1);
+				if rings.iter().any(|fd| fd.revents & (POLLERR | POLLHUP | POLLNVAL) != 0) {
+					return Err("a ring buffer closed while it was read".to_owned());
+				}
+				if wake[0].revents != 0 {
+					break;
+				}
+			}
+			Ok(worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+		})
+	}
+
+	/// `struct pollfd`.
+	#[repr(C)]
+	struct PollFd {
+		fd: i32,
+		events: i16,
+		revents: i16,
+	}
+
+	const POLLIN: i16 = 0x1;
+	const POLLERR: i16 = 0x8;
+	const POLLHUP: i16 = 0x10;
+	const POLLNVAL: i16 = 0x20;
+
 	/// The ring buffers of a process's sampling events, one each.
 	pub struct Rings {
 		rings: Vec<Ring>,
@@ -704,13 +766,20 @@ mod linux {
 	}
 
 	impl Rings {
-		/// Every sample of the process since the last drain.
-		pub fn drain(&mut self) -> Result<Samples, String> {
+		/// What `run` returns, and every sample of the process taken meanwhile, read as each ring
+		/// fills past its watermark, so a call of any length fits in rings sized for the locked
+		/// memory a user may have. A ring still fills, and counts in [`Samples::filled`], when the
+		/// reader falls behind.
+		pub fn during<T: Send>(&mut self, run: impl FnOnce() -> T + Send) -> Result<(T, Samples), String> {
+			let fds: Vec<i32> = self.rings.iter().map(|ring| ring.fd().as_raw_fd()).collect();
 			let mut samples = Samples::default();
-			for ring in &mut self.rings {
-				ring.drain(self.pid, &mut samples)?;
-			}
-			Ok(samples)
+			let out = watch(&fds, run, || {
+				for ring in &mut self.rings {
+					ring.drain(self.pid, &mut samples)?;
+				}
+				Ok(())
+			})?;
+			Ok((out, samples))
 		}
 	}
 
@@ -946,7 +1015,89 @@ mod linux {
 		fn sendmsg(socket: i32, message: *const MsgHdr, flags: i32) -> isize;
 		fn recvmsg(socket: i32, message: *mut MsgHdr, flags: i32) -> isize;
 		fn sysconf(name: i32) -> i64;
+		fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
 		fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
 		fn munmap(addr: *mut c_void, len: usize) -> i32;
+	}
+
+	#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+	mod tests {
+		use std::time::{Duration, Instant};
+
+		use super::*;
+		use crate::perf::{
+			Attr, EXCLUDE_HV, EXCLUDE_KERNEL, PERF_SAMPLE_IP, PERF_SAMPLE_PERIOD, PERF_SAMPLE_TID, PERF_TYPE_SOFTWARE,
+			WAKE_AT, WATERMARK,
+		};
+
+		/// The software CPU clock's sampling period in nanoseconds: short enough that a second of
+		/// one thread holds more samples than a ring does, long enough not to throttle.
+		const PERIOD: u64 = 100_000;
+
+		const SYS_PERF_EVENT_OPEN: i64 = if cfg!(target_arch = "x86_64") { 298 } else { 241 };
+
+		unsafe extern "C" {
+			fn syscall(number: i64, ...) -> i64;
+			fn gettid() -> i32;
+		}
+
+		#[test]
+		fn reads_a_call_that_takes_more_samples_than_a_ring_holds() {
+			// A thread that waits to spin, which a clock of its own samples while it runs: the kernel
+			// maps no ring of an event that follows threads started later. It outlives the call, as
+			// a ring hangs up on a thread that exits.
+			let (tid, id) = std::sync::mpsc::channel();
+			let (go, wait) = std::sync::mpsc::channel::<()>();
+			let (spun, done) = std::sync::mpsc::channel::<()>();
+			let spinner = std::thread::spawn(move || {
+				// SAFETY: asks the calling thread's ID alone.
+				tid.send(unsafe { gettid() }).unwrap();
+				wait.recv().unwrap();
+				// Spun to the clock, so the call takes the time however fast the CPU is.
+				let until = Instant::now() + Duration::from_millis(1200);
+				while Instant::now() < until {
+					std::hint::spin_loop();
+				}
+				spun.send(()).unwrap();
+				// Until the test drops `go`.
+				let _ = wait.recv();
+			});
+			let attr = Attr {
+				kind: PERF_TYPE_SOFTWARE,
+				size: size_of::<Attr>() as u32,
+				sample_period: PERIOD,
+				sample_type: PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_PERIOD,
+				flags: EXCLUDE_KERNEL | EXCLUDE_HV | WATERMARK,
+				wakeup_events: WAKE_AT,
+				..Attr::default()
+			};
+			// SAFETY: `attr` is a `perf_event_attr` of the size it states, read during the call.
+			let fd = unsafe { syscall(SYS_PERF_EVENT_OPEN, &raw const attr, id.recv().unwrap(), -1i32, -1i32, 0u64) };
+			assert!(fd >= 0, "a software clock samples the process's own threads: {}", std::io::Error::last_os_error());
+			// SAFETY: the kernel returned a new descriptor, which nothing else owns.
+			let ring = Ring::map(unsafe { OwnedFd::from_raw_fd(fd as i32) }).unwrap();
+			let capacity = ring.size / MOST_RECORD;
+			let mut rings = Rings {
+				rings: vec![ring],
+				pid: std::process::id(),
+			};
+			let (_, samples) = rings
+				.during({
+					let go = go.clone();
+					move || {
+						go.send(()).unwrap();
+						done.recv().unwrap();
+					}
+				})
+				.unwrap();
+			drop(go);
+			spinner.join().unwrap();
+			assert!(
+				samples.count() > capacity as u64,
+				"{} samples against a ring of {capacity}",
+				samples.count()
+			);
+			assert_eq!((samples.lost, samples.filled), (0, 0));
+		}
 	}
 }
