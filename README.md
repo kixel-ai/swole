@@ -81,7 +81,8 @@ cannot be shown confined to packages: the root `Cargo.toml`, a `Cargo.lock`, a C
 other file outside every package that no earlier build is known to read. Files that hold tooling and
 no code select nothing: anything under a dot directory at the repository's top (`.github/`,
 `.config/`), `quest/`, a top-level document, and a Markdown file outside every package. A change that reaches no benchmark
-measures none, exits successfully, and writes no `--out` or `--report`.
+measures none and exits successfully, unless `--out` or `--report` asks for a file, which a
+benchmark must fill, when it measures the whole suite.
 
 A sim run records each benchmark's footprint, the source files its profile shows it executing, under
 `~/.cache/swole/footprints`, and a later scoped run starts first the selected benchmarks whose footprint

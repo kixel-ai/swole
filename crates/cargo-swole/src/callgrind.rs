@@ -221,7 +221,13 @@ impl Reader {
 			// Only to learn the object an ID stands for, since a callee's first mention names it.
 			named(&mut self.objects, spec, what)?;
 		} else if let Some(spec) = line.strip_prefix("fn=") {
-			let name = named(&mut self.names, spec, what)?;
+			// Callgrind's ID 0 is a function it has no name for, such as one that started the
+			// instrumentation, which a profile with line tables writes as a bare `fn=(0)`.
+			let name = if spec.trim() == "(0)" && !self.names.contains_key(&0) {
+				"???".to_owned()
+			} else {
+				named(&mut self.names, spec, what)?
+			};
 			// A recursion level is a function of its own to Callgrind, `name'2`.
 			let name = match name.rsplit_once('\'') {
 				Some((base, level)) if !level.is_empty() && level.bytes().all(|b| b.is_ascii_digit()) => {
@@ -566,6 +572,13 @@ mod tests {
 		let found = parse(&text, "p").unwrap();
 		let files: Vec<&str> = found[0].files.iter().map(String::as_str).collect();
 		assert_eq!(files, ["callee.rs", "f.rs", "inlined.rs"]);
+	}
+
+	#[test]
+	fn names_the_function_callgrind_gives_id_0_without_a_name() {
+		let found = parse(&functions("fn=(0)\n0 3\n\nfn=(1) g\n0 1\n", "4"), "p").unwrap();
+		assert_eq!(self_of(&found, "bench", "???")[0], 3);
+		assert_eq!(self_of(&found, "bench", "g")[0], 1);
 	}
 
 	#[test]
