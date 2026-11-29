@@ -573,8 +573,8 @@ fn serve(
 			out,
 			"{throughput}{libc_line}{threaded_line}{used}{recorded}\n{SAMPLE}{nanos}\n"
 		)
-			.and_then(|()| out.flush())
-			.map_err(|e| format!("cannot write a sample: {e}"))?;
+		.and_then(|()| out.flush())
+		.map_err(|e| format!("cannot write a sample: {e}"))?;
 	}
 	// An add after the last sample, such as from a thread that outlived its call.
 	recorded::check().map_err(|err| format!("{name}: {err}"))
@@ -1743,7 +1743,10 @@ mod tests {
 		// What each call processes comes once, before the first sample.
 		let rest = out.strip_prefix("\nswole throughput bytes 8 a\n").unwrap();
 		assert!(!rest.contains(THROUGHPUT), "{out}");
-		let lines: Vec<&str> = rest.lines().filter(|line| !line.is_empty() && !line.starts_with(RECORDED)).collect();
+		let lines: Vec<&str> = rest
+			.lines()
+			.filter(|line| !line.is_empty() && !line.starts_with(RECORDED))
+			.collect();
 		#[cfg(all(unix, target_pointer_width = "64"))]
 		{
 			// What the process used over each sample comes first, so an older swole reads it as the
@@ -1768,7 +1771,10 @@ mod tests {
 			)
 			.unwrap();
 			let out = String::from_utf8(out).unwrap();
-			let lines: Vec<&str> = out.lines().filter(|line| !line.is_empty() && !line.starts_with(RECORDED)).collect();
+			let lines: Vec<&str> = out
+				.lines()
+				.filter(|line| !line.is_empty() && !line.starts_with(RECORDED))
+				.collect();
 			assert_eq!(lines.len(), 3, "{out}");
 			assert!(lines[0].starts_with(RUSAGE), "{out}");
 			let wall: u64 = lines[1].strip_prefix(WALL).unwrap().parse().unwrap();
@@ -1788,12 +1794,7 @@ mod tests {
 	fn records_what_each_measured_call_or_sample_added() {
 		let _serial = serial();
 		recorded::forgive();
-		let mut sampler = kept(
-			0u64,
-			|_: &mut u64| TURNS.add(3),
-			step(|_: &mut u64| {}),
-			None,
-		);
+		let mut sampler = kept(0u64, |_: &mut u64| TURNS.add(3), step(|_: &mut u64| {}), None);
 		recorded::reset();
 		sampler.count(&Meter::new("a", None, false, false).unwrap(), 1);
 		assert!(recorded::values().contains(&("test_turns", 3)));
@@ -1819,7 +1820,11 @@ mod tests {
 		});
 		let mut out = Vec::new();
 		serve("a", sampler, String::new(), "5\n".as_bytes(), &mut out, false).unwrap();
-		assert!(String::from_utf8(out).unwrap().contains("swole recorded 5 test_turns a"));
+		assert!(
+			String::from_utf8(out)
+				.unwrap()
+				.contains("swole recorded 5 test_turns a")
+		);
 	}
 
 	#[test]
@@ -1830,7 +1835,12 @@ mod tests {
 		static LATE: Counter = Counter::new("test_late");
 		let _serial = serial();
 		let outside = |name: &str, err: String| {
-			assert!(err.contains(&format!("swole::Counter {name} was added to while no call was measured")), "{err}");
+			assert!(
+				err.contains(&format!(
+					"swole::Counter {name} was added to while no call was measured"
+				)),
+				"{err}"
+			);
 			recorded::forgive();
 		};
 		recorded::forgive();

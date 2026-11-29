@@ -282,130 +282,130 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 				.as_ref()
 				.map(|spread| spread.cpus.clone())
 				.or_else(|| exclusive.clone());
-			let (timed, iterations, used, timed_threaded, declared, own, cpus, inherits, recorded, recorded_changes) = match (
-				&base, &head,
-			) {
-				(Some(base), Some(head)) => {
-					let spawn = |cpus: Option<&[usize]>| -> Result<(Process, Process), String> {
-						Ok((
-							Process::spawn(base, cpus, preload.as_deref(), &dir.join("base"))?,
-							Process::spawn(head, cpus, preload.as_deref(), &dir.join("head"))?,
-						))
-					};
-					let mut cpus = first;
-					let (mut base, mut head) = spawn(cpus.as_deref())?;
-					if narrow(
-						spreading.as_ref(),
-						reservation.as_ref(),
-						&name,
-						widen || base.threaded || head.threaded,
-					) {
-						// Both reaped, even when one fails, before the spread is released, so no other
-						// run times beside either.
-						let finished = base.finish();
-						finished.and(head.finish())?;
-						spreading = None;
-						cpus = exclusive.clone();
-						(base, head) = spawn(cpus.as_deref())?;
+			let (timed, iterations, used, timed_threaded, declared, own, cpus, inherits, recorded, recorded_changes) =
+				match (&base, &head) {
+					(Some(base), Some(head)) => {
+						let spawn = |cpus: Option<&[usize]>| -> Result<(Process, Process), String> {
+							Ok((
+								Process::spawn(base, cpus, preload.as_deref(), &dir.join("base"))?,
+								Process::spawn(head, cpus, preload.as_deref(), &dir.join("head"))?,
+							))
+						};
+						let mut cpus = first;
+						let (mut base, mut head) = spawn(cpus.as_deref())?;
+						if narrow(
+							spreading.as_ref(),
+							reservation.as_ref(),
+							&name,
+							widen || base.threaded || head.threaded,
+						) {
+							// Both reaped, even when one fails, before the spread is released, so no other
+							// run times beside either.
+							let finished = base.finish();
+							finished.and(head.finish())?;
+							spreading = None;
+							cpus = exclusive.clone();
+							(base, head) = spawn(cpus.as_deref())?;
+						}
+						let (iterations, pairs) = paired(&mut base, &mut head, &mut coin)?;
+						let base_threaded = base.threaded || pairs.iter().any(|(b, _)| b.threaded);
+						let head_threaded = head.threaded || pairs.iter().any(|(_, h)| h.threaded);
+						libcs.push((format!("{name} (base)"), base.libc.take()));
+						libcs.push((format!("{name} (head)"), head.libc.take()));
+						let declared = [base.throughput, head.throughput];
+						let own = [base.own_timer, head.own_timer];
+						let inherits = [base.inherits, head.inherits];
+						base.finish()?;
+						head.finish()?;
+						let nanos: Vec<(u64, u64)> = pairs.iter().map(|(b, h)| (b.nanos, h.nanos)).collect();
+						let base_used = usage(pairs.iter().map(|(b, _)| b), iterations);
+						let head_used = usage(pairs.iter().map(|(_, h)| h), iterations);
+						let timed = Times::pairs(iterations, &nanos).map_err(|err| format!("{name}: {err}"))?;
+						let recorded = [
+							crate::recorded::side(pairs.iter().map(|(b, _)| &b.recorded), iterations),
+							crate::recorded::side(pairs.iter().map(|(_, h)| &h.recorded), iterations),
+						];
+						let totals: Vec<_> = pairs.iter().map(|(b, h)| (&b.recorded, &h.recorded)).collect();
+						let recorded_changes = crate::recorded::paired(&totals, iterations);
+						(
+							timed,
+							iterations,
+							[base_used, head_used],
+							[base_threaded, head_threaded],
+							declared,
+							own,
+							cpus,
+							inherits,
+							recorded,
+							recorded_changes,
+						)
 					}
-					let (iterations, pairs) = paired(&mut base, &mut head, &mut coin)?;
-					let base_threaded = base.threaded || pairs.iter().any(|(b, _)| b.threaded);
-					let head_threaded = head.threaded || pairs.iter().any(|(_, h)| h.threaded);
-					libcs.push((format!("{name} (base)"), base.libc.take()));
-					libcs.push((format!("{name} (head)"), head.libc.take()));
-					let declared = [base.throughput, head.throughput];
-					let own = [base.own_timer, head.own_timer];
-					let inherits = [base.inherits, head.inherits];
-					base.finish()?;
-					head.finish()?;
-					let nanos: Vec<(u64, u64)> = pairs.iter().map(|(b, h)| (b.nanos, h.nanos)).collect();
-					let base_used = usage(pairs.iter().map(|(b, _)| b), iterations);
-					let head_used = usage(pairs.iter().map(|(_, h)| h), iterations);
-					let timed = Times::pairs(iterations, &nanos).map_err(|err| format!("{name}: {err}"))?;
-					let recorded = [
-						crate::recorded::side(pairs.iter().map(|(b, _)| &b.recorded), iterations),
-						crate::recorded::side(pairs.iter().map(|(_, h)| &h.recorded), iterations),
-					];
-					let totals: Vec<_> = pairs.iter().map(|(b, h)| (&b.recorded, &h.recorded)).collect();
-					let recorded_changes = crate::recorded::paired(&totals, iterations);
-					(
-						timed,
-						iterations,
-						[base_used, head_used],
-						[base_threaded, head_threaded],
-						declared,
-						own,
-						cpus,
-						inherits,
-						recorded,
-						recorded_changes,
-					)
-				}
-				(base, head) => {
-					let (side, job) = match (base, head) {
-						(Some(base), None) => (Which::Base, base),
-						(None, Some(head)) => (Which::Head, head),
-						_ => unreachable!("every name is one side's"),
-					};
-					let mut cpus = first;
-					let mut process = Process::spawn(job, cpus.as_deref(), preload.as_deref(), &dir.join(side.name()))?;
-					if narrow(
-						spreading.as_ref(),
-						reservation.as_ref(),
-						&name,
-						widen || process.threaded,
-					) {
+					(base, head) => {
+						let (side, job) = match (base, head) {
+							(Some(base), None) => (Which::Base, base),
+							(None, Some(head)) => (Which::Head, head),
+							_ => unreachable!("every name is one side's"),
+						};
+						let mut cpus = first;
+						let mut process =
+							Process::spawn(job, cpus.as_deref(), preload.as_deref(), &dir.join(side.name()))?;
+						if narrow(
+							spreading.as_ref(),
+							reservation.as_ref(),
+							&name,
+							widen || process.threaded,
+						) {
+							process.finish()?;
+							// Released once the wide process has exited, so no other run times beside it.
+							spreading = None;
+							cpus = exclusive.clone();
+							process = Process::spawn(job, cpus.as_deref(), preload.as_deref(), &dir.join(side.name()))?;
+						}
+						let (iterations, samples) = alone(&mut process)?;
+						let side_threaded = process.threaded || samples.iter().any(|sample| sample.threaded);
+						libcs.push((name.clone(), process.libc.take()));
+						let declared = process.throughput;
+						let own_timer = process.own_timer;
+						let inherits = process.inherits;
 						process.finish()?;
-						// Released once the wide process has exited, so no other run times beside it.
-						spreading = None;
-						cpus = exclusive.clone();
-						process = Process::spawn(job, cpus.as_deref(), preload.as_deref(), &dir.join(side.name()))?;
+						let nanos: Vec<u64> = samples.iter().map(|sample| sample.nanos).collect();
+						let timed = Times::alone(side, iterations, &nanos).map_err(|err| format!("{name}: {err}"))?;
+						let used = usage(samples.iter(), iterations);
+						let recorded = crate::recorded::side(samples.iter().map(|sample| &sample.recorded), iterations);
+						(
+							timed,
+							iterations,
+							if side == Which::Base {
+								[used, None]
+							} else {
+								[None, used]
+							},
+							if side == Which::Base {
+								[side_threaded, false]
+							} else {
+								[false, side_threaded]
+							},
+							if side == Which::Base {
+								[declared, None]
+							} else {
+								[None, declared]
+							},
+							if side == Which::Base {
+								[own_timer, false]
+							} else {
+								[false, own_timer]
+							},
+							cpus,
+							[inherits; 2],
+							if side == Which::Base {
+								[recorded, Vec::new()]
+							} else {
+								[Vec::new(), recorded]
+							},
+							BTreeMap::new(),
+						)
 					}
-					let (iterations, samples) = alone(&mut process)?;
-					let side_threaded = process.threaded || samples.iter().any(|sample| sample.threaded);
-					libcs.push((name.clone(), process.libc.take()));
-					let declared = process.throughput;
-					let own_timer = process.own_timer;
-					let inherits = process.inherits;
-					process.finish()?;
-					let nanos: Vec<u64> = samples.iter().map(|sample| sample.nanos).collect();
-					let timed = Times::alone(side, iterations, &nanos).map_err(|err| format!("{name}: {err}"))?;
-					let used = usage(samples.iter(), iterations);
-					let recorded = crate::recorded::side(samples.iter().map(|sample| &sample.recorded), iterations);
-					(
-						timed,
-						iterations,
-						if side == Which::Base {
-							[used, None]
-						} else {
-							[None, used]
-						},
-						if side == Which::Base {
-							[side_threaded, false]
-						} else {
-							[false, side_threaded]
-						},
-						if side == Which::Base {
-							[declared, None]
-						} else {
-							[None, declared]
-						},
-						if side == Which::Base {
-							[own_timer, false]
-						} else {
-							[false, own_timer]
-						},
-						cpus,
-						[inherits; 2],
-						if side == Which::Base {
-							[recorded, Vec::new()]
-						} else {
-							[Vec::new(), recorded]
-						},
-						BTreeMap::new(),
-					)
-				}
-			};
+				};
 			let timed_threaded = [timed_threaded[0] || saw_worker[0], timed_threaded[1] || saw_worker[1]];
 			let mut watched = true;
 			for (i, (side, job)) in [(Which::Base, &base), (Which::Head, &head)].into_iter().enumerate() {
@@ -564,10 +564,10 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			&& !own.contains(&true)
 			&& let Some(scale) = head.scale(base)
 		{
-			changes
-				.entry(name.clone())
-				.or_default()
-				.insert("throughput".to_owned(), metrics::Paired::rate(scale / ratio.value - 1.0));
+			changes.entry(name.clone()).or_default().insert(
+				"throughput".to_owned(),
+				metrics::Paired::rate(scale / ratio.value - 1.0),
+			);
 		}
 		for (counter, change) in recorded_changes {
 			changes.entry(name.clone()).or_default().insert(counter, change);

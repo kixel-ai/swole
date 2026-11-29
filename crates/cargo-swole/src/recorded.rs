@@ -26,10 +26,7 @@ pub fn record(rest: &str) -> Result<(u64, &str, &str), String> {
 		return Err(malformed());
 	};
 	let value = value.parse().map_err(|_| malformed())?;
-	let named = !counter.is_empty()
-		&& counter
-			.bytes()
-			.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'));
+	let named = !counter.is_empty() && counter.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'));
 	if !named || name.is_empty() {
 		return Err(malformed());
 	}
@@ -199,7 +196,11 @@ mod tests {
 			[Measure::new("turns", 3.0, UNIT), Measure::new("passes", 0.0, UNIT)]
 		);
 		assert_eq!(recorded["c"], [Measure::new("turns", 7.0, UNIT)]);
-		assert!(parse("swole recorded 1 turns a\nswole recorded 2 turns a\n").unwrap_err().contains("twice"));
+		assert!(
+			parse("swole recorded 1 turns a\nswole recorded 2 turns a\n")
+				.unwrap_err()
+				.contains("twice")
+		);
 		for bad in ["x turns a", "1 Turns a", "1 turns", "1  a", "-1 turns a"] {
 			assert!(parse(&format!("{RECORDED}{bad}\n")).is_err(), "{bad}");
 		}
@@ -208,9 +209,16 @@ mod tests {
 	#[test]
 	fn runs_read_a_missing_counter_as_zero_and_disagree_as_a_spread() {
 		let run = |values: &[(&str, f64)]| -> Vec<Measure> {
-			values.iter().map(|&(name, value)| Measure::new(name, value, UNIT)).collect()
+			values
+				.iter()
+				.map(|&(name, value)| Measure::new(name, value, UNIT))
+				.collect()
 		};
-		let measures = runs(&[run(&[("a", 2.0), ("b", 5.0)]), run(&[("a", 2.0)]), run(&[("a", 2.0), ("b", 4.0)])]);
+		let measures = runs(&[
+			run(&[("a", 2.0), ("b", 5.0)]),
+			run(&[("a", 2.0)]),
+			run(&[("a", 2.0), ("b", 4.0)]),
+		]);
 		assert_eq!(measures[0], Measure::new("a", 2.0, UNIT));
 		assert_eq!(
 			measures[1],
