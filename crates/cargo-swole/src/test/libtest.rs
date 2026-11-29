@@ -53,6 +53,8 @@ pub struct Parser {
 	pub captured: BTreeMap<String, String>,
 	/// The last of everything the process printed.
 	pub tail: Vec<u8>,
+	/// The last summary any libtest run on stdout printed.
+	pub summary: Option<String>,
 }
 
 impl Parser {
@@ -117,6 +119,7 @@ impl Parser {
 			events.push(Event::Running);
 		} else if summary(&plain(line)) {
 			self.pending = self.enclosing.pop().flatten();
+			self.summary = Some(plain(line));
 			events.push(Event::Summary);
 		} else if let Some(rest) = line.strip_prefix("test ")
 			&& let Some((name, outcome)) = rest.split_once(" ... ")

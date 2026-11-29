@@ -120,6 +120,22 @@ mod tests {
 	}
 
 	#[test]
+	fn j_runs_a_child_that_dies() {
+		// Its child, the binary run again on the same stdout, dies mid-test without closing its run,
+		// as a test that checks a signal's default action does.
+		if std::env::var_os("FX_DYING").is_some() {
+			abort();
+		}
+		let status = std::process::Command::new(std::env::current_exe().unwrap())
+			.args(["--exact", "tests::j_runs_a_child_that_dies", "--test-threads=1"])
+			.env("FX_DYING", "1")
+			.status()
+			.unwrap();
+		use std::os::unix::process::ExitStatusExt;
+		assert_eq!(status.signal(), Some(6));
+	}
+
+	#[test]
 	fn z_aborts_late() {
 		if std::env::var_os("FX_LATE").is_some() {
 			abort();
@@ -218,9 +234,10 @@ fn names_each_broken_test_and_runs_the_rest() {
 		failed.contains("printed before failing") && failed.contains("boom"),
 		"{text}"
 	);
-	// a_passes, d_dirties, h_runs_itself, i_shows_progress, z_aborts_late, the integration test,
+	// a_passes, d_dirties, h_runs_itself, i_shows_progress, j_runs_a_child_that_dies (its result
+	// hidden by its child's run, then told by its run alone), z_aborts_late, the integration test,
 	// and the custom harness, run whole.
-	assert!(text.contains("swole: 7 passed, 4 failed, 1 ignored in "), "{text}");
+	assert!(text.contains("swole: 8 passed, 4 failed, 1 ignored in "), "{text}");
 	// The hung test's child, and the one its run alone left, died with it.
 	let pids = std::fs::read_to_string(&pids).unwrap();
 	assert_eq!(pids.lines().count(), 2, "{pids}");
@@ -270,6 +287,16 @@ fn lints_before_testing() {
 	let unlinted = self::text(&out);
 	assert!(out.status.success(), "{unlinted}");
 	assert!(!unlinted.contains("needless_return"), "{unlinted}");
+	// Only the ignored tests, beside the custom harness, which runs whole; and the host's alias.
+	let out = swole(&dir, &["--no-clippy", "--ignored", "--", "--target", "host-tuple"])
+		.output()
+		.unwrap();
+	let ignored = self::text(&out);
+	assert!(out.status.success(), "{ignored}");
+	assert!(
+		ignored.contains("swole: 2 passed, 0 failed, 0 ignored in "),
+		"{ignored}"
+	);
 	// A filter that names nothing fails rather than passing having run nothing.
 	let out = swole(&dir, &["--no-clippy", "no_such_test"]).output().unwrap();
 	assert!(!out.status.success());
@@ -305,7 +332,9 @@ fn chains_the_configured_runner_and_signals_through_it() {
 	// Installed under a path with a space, which a string runner cannot hold.
 	let installed_at = dir.join("with space/swole");
 	std::fs::create_dir_all(installed_at.parent().unwrap()).unwrap();
-	std::fs::copy(env!("CARGO_BIN_EXE_swole"), &installed_at).unwrap();
+	// Linked rather than copied: a copy's write descriptor, inherited by a child another test
+	// thread forks, makes running it fail with ETXTBSY.
+	std::fs::hard_link(env!("CARGO_BIN_EXE_swole"), &installed_at).unwrap();
 	let out = installed(
 		&installed_at,
 		&dir.join("src"),
@@ -365,7 +394,7 @@ fn runs_each_binary_through_cross_with_init() {
 	let text = text(&out);
 	assert!(!out.status.success(), "{text}");
 	assert!(failure(&text, "tests::f_fails").contains("boom"), "{text}");
-	assert!(text.contains("swole: 10 passed, 1 failed, 1 ignored in "), "{text}");
+	assert!(text.contains("swole: 11 passed, 1 failed, 1 ignored in "), "{text}");
 	let log = std::fs::read_to_string(&log).unwrap();
 	let (build, runs) = log.split_once('\n').unwrap();
 	assert!(build.starts_with("opts=[] test --no-run "), "{log}");
