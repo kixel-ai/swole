@@ -8,7 +8,7 @@ The first consumer is moq-uring's `worker_request_reply` bench, in its `worker_t
 
 ## Plan
 
-Decided 2026-11-28 (maintainer, `/quest-run`): ✅ plan this beside [the heap a call still holds](/quest/m0/retained-bytes.md) (rejected: a `swole::untimed` region inside a call, which only moq-json `window::push` wanted and which `sim` cannot exclude exactly).
+Decided 2026-11-28 (maintainer, `/quest-run`): ✅ plan this beside the heap a call still holds (`retained_bytes`) (rejected: a `swole::untimed` region inside a call, which only moq-json `window::push` wanted and which `sim` cannot exclude exactly).
 
 Recommendations for the implementer:
 
@@ -32,7 +32,3 @@ Verify on the built `swole`:
 
 - linux - `sim` and `quick` run only there, and moq-uring needs io_uring
 - macos - `bench` runs the harness there, so the API must build and record on it
-
-## Related
-
-- [Report the heap a call still holds when it returns](/quest/m0/retained-bytes.md) - the other measure moq's move from Criterion lost

@@ -219,6 +219,13 @@ extern "C" fn init() {
 	// SAFETY: glibc's own registration, which pthread_atfork wraps; this library is never
 	// unloaded, so it names no DSO.
 	unsafe { __register_atfork(None, None, Some(loaded), core::ptr::null_mut()) };
+	#[cfg(not(threads))]
+	{
+		trace::init();
+		trace::prime();
+		// SAFETY: as above.
+		unsafe { __register_atfork(None, None, Some(trace::forked), core::ptr::null_mut()) };
+	}
 }
 
 #[used]
@@ -810,6 +817,10 @@ pub unsafe extern "C" fn thrd_create(
 	made
 }
 
+// What the process reads of its host, for every library that pins its clock and randomness.
+#[cfg(not(threads))]
+mod trace;
+
 // Heap allocations: built with `--cfg heap`, the library also counts the allocations the process
 // makes while the harness's meter has it count, for swole's allocation pass alone, so no other
 // pass carries these hooks' instructions.
@@ -1015,8 +1026,7 @@ mod heap {
 		let moved = unsafe { (real.realloc)(ptr, size) };
 		// glibc frees a block resized to nothing, returning null; a failed resize leaves the block
 		// as it was.
-		resized(ptr, old, !moved.is_null() || size == 0);
-		allocated(moved, size);
+		resized(old, !moved.is_null() || size == 0, moved, size);
 		moved
 	}
 
