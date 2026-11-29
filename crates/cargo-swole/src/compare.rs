@@ -75,9 +75,7 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 		after.host = before.host.clone();
 	}
 	let (rendered, order) = table(&before, &after)?;
-	if mode == Mode::Quick {
-		eprintln!("swole: fingerprint {}", after.fingerprint);
-	}
+	eprintln!("swole: fingerprint {}", after.fingerprint);
 	print!("{rendered}");
 	let mut threaded = Counts::none(&counter);
 	threaded.threaded = before.threaded.union(&after.threaded).cloned().collect();

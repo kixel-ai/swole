@@ -177,9 +177,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 			(_, None) => {
 				let counter = Counter::new(mode)?;
 				let counts = measure(Path::new("."), &options, &counter, true)?;
-				if mode == Mode::Quick {
-					eprintln!("swole: fingerprint {}", counts.fingerprint);
-				}
+				eprintln!("swole: fingerprint {}", counts.fingerprint);
 				print!("{}", metrics::table(&counts));
 				print!("{}", threaded(&counts));
 				let pick = metrics::Pick::new(
@@ -374,6 +372,9 @@ pub(crate) struct Job {
 	expect: Option<String>,
 	/// Whether it runs a benchmark of CodSpeed's crates, which only Valgrind counts.
 	codspeed: bool,
+	/// The rustflags the host gave its build, which its count depends on, none for a program
+	/// built elsewhere.
+	rustflags: Vec<String>,
 }
 
 impl Job {
@@ -494,7 +495,8 @@ pub(crate) struct Counter {
 }
 
 enum CounterKind {
-	Valgrind,
+	/// Counts under Valgrind, whose fingerprint is as probed, before any build gave rustflags.
+	Valgrind(Box<Fingerprint>),
 	Perf {
 		native: Box<Native>,
 		pmu: perf::Pmu,
@@ -508,13 +510,11 @@ impl Counter {
 		let counter = match mode {
 			Mode::Sim => {
 				let fingerprint = Fingerprint::probe()?;
-				let counter = Self {
-					kind: CounterKind::Valgrind,
+				Self {
 					fingerprint: fingerprint.label(),
 					host: fingerprint.describe(),
-				};
-				eprintln!("swole: fingerprint {}", counter.fingerprint);
-				counter
+					kind: CounterKind::Valgrind(Box::new(fingerprint)),
+				}
 			}
 			Mode::Quick => {
 				let native = Native::probe(mode)?;
@@ -537,12 +537,26 @@ impl Counter {
 		Ok(counter)
 	}
 
+	/// The fingerprint and its inputs, a line each, of counts of benchmarks built with `rustflags`.
+	pub(crate) fn labeled(&self, rustflags: &[String]) -> (String, String) {
+		match &self.kind {
+			CounterKind::Valgrind(fingerprint) => {
+				let fingerprint = fingerprint.with_rustflags(rustflags);
+				(fingerprint.label(), fingerprint.describe())
+			}
+			CounterKind::Perf { native, .. } => {
+				let native = native.with_rustflags(rustflags);
+				(native.label(), native.describe())
+			}
+		}
+	}
+
 	/// The measures `metrics.json` holds, a series each, each by the name a count's details give it
 	/// and the name and unit `metrics.json` gives it under `fingerprint`: instructions in user space,
 	/// natively, or Valgrind's, which are user space's too, beside its estimated cycles.
 	pub(crate) fn series(&self, fingerprint: &str) -> Vec<(&'static str, String, &'static str)> {
 		match self.kind {
-			CounterKind::Valgrind => vec![
+			CounterKind::Valgrind(_) => vec![
 				("instructions", format!("instructions ({fingerprint})"), "instructions"),
 				(
 					callgrind::ESTIMATED,
@@ -561,7 +575,7 @@ impl Counter {
 	/// The mode that counts so.
 	pub(crate) fn mode(&self) -> Mode {
 		match self.kind {
-			CounterKind::Valgrind => Mode::Sim,
+			CounterKind::Valgrind(_) => Mode::Sim,
 			CounterKind::Perf { .. } => Mode::Quick,
 		}
 	}
@@ -708,6 +722,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 				command: shell(program, dir),
 				expect: None,
 				codspeed: false,
+				rustflags: Vec::new(),
 			})
 			.collect()
 	};
@@ -729,7 +744,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	}
 	let parallel = options.jobs.unwrap_or_else(|| match &counter.kind {
 		CounterKind::Perf { pmu, .. } => pmu.cpus.len(),
-		CounterKind::Valgrind => std::thread::available_parallelism().map_or(1, usize::from),
+		CounterKind::Valgrind(_) => std::thread::available_parallelism().map_or(1, usize::from),
 	});
 	let work = work(dir)?;
 	let all: Vec<&Job> = jobs.iter().collect();
@@ -748,6 +763,9 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		false,
 	)?;
 	let mut counts = Counts::none(counter);
+	// Every job has the build's flags, and with no job nothing counts under a fingerprint.
+	let rustflags = jobs.first().map(|job| job.rustflags.clone()).unwrap_or_default();
+	(counts.fingerprint, counts.host) = counter.labeled(&rustflags);
 	// Each count's benchmark and loaded libc, every round's, which one fingerprint must cover.
 	let mut libcs: Vec<(String, Option<String>)> = first
 		.iter()
@@ -775,7 +793,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	// Under Valgrind, so does one whose threads swole cannot see: CodSpeed's, a program's,
 	// whose harness no `SWOLE_BENCH` watches, and one whose harness is too old to say.
 	// Each job repeated, with the names its first round measured.
-	let valgrind = matches!(counter.kind, CounterKind::Valgrind);
+	let valgrind = matches!(counter.kind, CounterKind::Valgrind(_));
 	let again: Vec<(&Job, Vec<&String>)> = jobs
 		.iter()
 		.zip(&first)
@@ -845,7 +863,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		&& let Some(bench_libc) =
 			fingerprint::require_single_libc(libcs.iter().map(|(name, libc)| (name.as_str(), libc.as_deref())), true)?
 	{
-		let resolved = native.with_libc(Some(bench_libc));
+		let resolved = native.with_rustflags(&rustflags).with_libc(Some(bench_libc));
 		counts.fingerprint = resolved.label();
 		counts.host = resolved.describe();
 	}
@@ -1029,7 +1047,7 @@ fn run(
 						let started = Instant::now();
 						let dir = work.join(index.to_string());
 						let mut result = match &counter.kind {
-							CounterKind::Valgrind => one(job, &dir, preload),
+							CounterKind::Valgrind(_) => one(job, &dir, preload),
 							CounterKind::Perf { pmu, passes, .. } => native(job, &dir, preload, pmu, passes, threaded),
 						};
 						// A harness job measures its one benchmark, whose allocations its own pass counts.
@@ -1042,7 +1060,7 @@ fn run(
 								padded: true,
 								cpus: match &counter.kind {
 									CounterKind::Perf { pmu, .. } => Some(&pmu.cpus),
-									CounterKind::Valgrind => None,
+									CounterKind::Valgrind(_) => None,
 								},
 							};
 							match heap::measure(job, pass, found.throughput, &dir) {

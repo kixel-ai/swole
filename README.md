@@ -222,19 +222,23 @@ and a binary that picks a path by CPU feature, such as glibc's string functions 
 runtime detection, counts differently on another; so can another Valgrind, and glibc's
 tunables, which mask features under the same CPU; so can another preload, whose code runs
 inside a count and whose seed and clock steer it; so can another simulated cache, and another
-cycle model moves the estimated cycles. So each run fingerprints its environment:
+cycle model moves the estimated cycles; so can the rustflags the host gives the build, such as
+`-C target-cpu=native` in `~/.cargo/config.toml`. So each run fingerprints its environment:
 the architecture, every CPUID leaf a probe reads under the same Valgrind, `GLIBC_TUNABLES` as
-the benchmarks inherit it, `valgrind --version`, the preload's bytes, and the
-[simulation](#simulated-cycles)'s options and cycle model, hashed into a label such as
+the benchmarks inherit it, `valgrind --version`, the preload's bytes, the
+[simulation](#simulated-cycles)'s options and cycle model, and the rustflags the environment or
+Cargo's configuration gave the build, merged as above and not swole's own (a build given none
+has the label of the host alone), hashed into a label such as
 `x86_64-3059cd1d9e65`. The measure every count records names it, `instructions
 (x86_64-3059cd1d9e65)` and `estimated cycles (x86_64-3059cd1d9e65)`, so counts from two environments never share a Kixel Quest series, and
 a hardware change starts a new series instead of reading as a regression. `swole
-fingerprint sim` prints the label on stdout and its inputs on stderr.
+fingerprint sim` prints the host's label on stdout and its inputs on stderr, and a run prints
+the label its counts carry, which adds the build's rustflags, on stderr.
 
 A native measure, `quick`'s count or `bench`'s time, follows the host's own CPU, and the
 counters it reads follow what the host lets swole count. So `quick` and `bench` fingerprint the
 architecture, the CPU's model as `/proc/cpuinfo` or macOS's `machdep.cpu.brand_string` names
-it, how many CPUs the run may use, and everything the [capability probe](#capabilities) finds:
+it, how many CPUs the run may use, the build's rustflags as above, and everything the [capability probe](#capabilities) finds:
 `kernel.perf_event_paranoid`, whether swole holds `CAP_PERFMON`, the PMUs the kernel lists, the
 core PMU and its counters, and the passes the probe packed them into; on Linux, the mapped libc
 image (by ELF build ID) loaded by the benchmark processes (refusing runs that mix libc builds or
