@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::cargo::Members;
-use crate::compare::{Arg, git, parse};
+use crate::compare::{Arg, git, parse, select};
 use crate::fingerprint::Fnv;
 use crate::{Options, cache};
 
@@ -379,9 +379,9 @@ fn scoped(args: &[Arg], packages: &BTreeSet<String>) -> Vec<String> {
 /// What the files changed since the base can affect, when a run keeps to them.
 #[derive(Clone)]
 pub struct Changed {
-	/// The repository's top directory.
-	top: PathBuf,
-	/// The changed files, relative to it.
+	/// The Git directory the repository's worktrees share, which its footprints are kept by.
+	common: PathBuf,
+	/// The changed files, relative to the repository's top directory.
 	paths: BTreeSet<PathBuf>,
 }
 
@@ -435,7 +435,7 @@ pub(crate) fn apply(options: &mut Options) -> Result<bool, String> {
 		affected(&members, &top, &paths, &includes(&members))
 	};
 	options.changed = Some(Changed {
-		top,
+		common: common(dir)?,
 		paths: paths.clone(),
 	});
 	match affected {
@@ -469,18 +469,41 @@ pub(crate) fn apply(options: &mut Options) -> Result<bool, String> {
 				},
 			);
 			if chosen.is_empty() {
-				return Ok(false);
+				return Ok(nothing(options));
 			}
-			options.cargo = scoped(&args, &chosen);
+			// A `--bench` or `--features pkg/f` the chosen packages lack builds without it, and a
+			// selection left with nothing measures nothing, as a compare's side does.
+			let selection = select(&parse(&scoped(&args, &chosen))?, &members)?;
+			for lacked in &selection.lacks {
+				eprintln!("swole: scope: the packages chosen have no {lacked}, so build without it");
+			}
+			let Some(cargo) = selection.args else {
+				return Ok(nothing(options));
+			};
+			options.cargo = cargo;
 			Ok(true)
 		}
 	}
 }
 
-/// Where the benchmarks' footprints of the repository at `top` are kept.
-fn footprints(top: &Path) -> Result<PathBuf, String> {
+/// Whether a change that reaches no benchmark leaves anything to measure. A task that declares a
+/// `metrics.json` fails without one, and none is valid with no benchmark in it, so a run asked for
+/// a file measures the whole suite instead.
+fn nothing(options: &Options) -> bool {
+	let file = options.out.is_some() || options.report.is_some();
+	if file {
+		eprintln!(
+			"swole: scope: no benchmark is affected, but --out and --report need a benchmark: measuring them all"
+		);
+	}
+	file
+}
+
+/// Where the benchmarks' footprints of the repository whose Git directory is `common` are kept: one
+/// for every worktree of a clone, since a footprint names files by their path from the top.
+fn footprints(common: &Path) -> Result<PathBuf, String> {
 	let mut repository = Fnv::default();
-	repository.write(&top.to_string_lossy());
+	repository.write(&common.to_string_lossy());
 	let dir = cache()?.join("footprints").join(format!("{:016x}", repository.0));
 	std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	Ok(dir)
@@ -499,8 +522,11 @@ pub(crate) fn record<'a>(
 	dir: &Path,
 	footprints: impl Iterator<Item = (&'a str, &'a BTreeSet<String>)>,
 ) -> Result<(), String> {
-	let top = top(dir)?;
-	let store = self::footprints(&top)?;
+	// Outside a repository nothing changes by Git, so there is no order to record.
+	let (Ok(top), Ok(common)) = (top(dir), common(dir)) else {
+		return Ok(());
+	};
+	let store = self::footprints(&common)?;
 	for (name, files) in footprints {
 		save(&store, &top, name, files)?;
 	}
@@ -516,6 +542,14 @@ fn save(store: &Path, top: &Path, name: &str, files: &BTreeSet<String>) -> Resul
 	// Beside the name, so a hash collision never reads as another benchmark's.
 	let text = format!("{name}\n{}\n", relative.join("\n"));
 	std::fs::write(footprint(store, name), text).map_err(|e| format!("cannot record {name}'s footprint: {e}"))
+}
+
+/// The Git directory the worktrees of the repository holding `dir` share, canonical.
+fn common(dir: &Path) -> Result<PathBuf, String> {
+	let common = git(dir, &["rev-parse", "--git-common-dir"])?;
+	dir.join(&common)
+		.canonicalize()
+		.map_err(|e| format!("cannot resolve {common}: {e}"))
 }
 
 /// The top directory of the repository holding `dir`, canonical.
@@ -538,7 +572,7 @@ impl Changed {
 
 	/// Where the footprints of this change's repository are.
 	pub(crate) fn store(&self) -> Result<PathBuf, String> {
-		footprints(&self.top)
+		footprints(&self.common)
 	}
 }
 
@@ -784,7 +818,7 @@ mod tests {
 		.unwrap();
 		save(&store, top, "b", &files(&["/w/crates/two/src/lib.rs"])).unwrap();
 		let changed = Changed {
-			top: top.to_owned(),
+			common: store.clone(),
 			paths: BTreeSet::from([PathBuf::from("crates/one/src/lib.rs")]),
 		};
 		assert!(changed.ran(&store, "a"));

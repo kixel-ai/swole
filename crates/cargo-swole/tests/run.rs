@@ -1384,3 +1384,97 @@ fn main() { swole::main(); }
 		"{entry}"
 	);
 }
+
+/// A repository with one package, `a`, whose benchmark target holds `hot`, which calls the
+/// library, and `cold`, which does not, committed as the base. The library's file is the one `hot`'s
+/// footprint holds and `cold`'s does not.
+fn hot_and_cold(name: &str) -> std::path::PathBuf {
+	let repo = scratch(name);
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("Cargo.toml"),
+		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n",
+	)
+	.unwrap();
+	package(&repo, "a", "x", &[]);
+	std::fs::write(repo.join("a/src/lib.rs"), codec(1)).unwrap();
+	// `cold` sorts before `hot`, so only the footprint puts `hot` first.
+	std::fs::write(
+		repo.join("a/benches/x.rs"),
+		"#[swole::bench]\nfn hot() -> u64 {\n\ta::encode(std::hint::black_box(1000))\n}\n\n\
+		 #[swole::bench]\nfn cold() -> u64 {\n\t(0..1000u64).map(std::hint::black_box).sum()\n}\n\n\
+		 fn main() {\n\tswole::main();\n}\n",
+	)
+	.unwrap();
+	repo
+}
+
+#[test]
+fn starts_first_the_benchmarks_that_ran_a_changed_file_and_counts_the_same() {
+	let repo = hot_and_cold("scope-order");
+	let cache = scratch("scope-order-cache");
+	git(&repo, &["init", "--quiet"]);
+	git(&repo, &["add", "."]);
+	git(&repo, &["commit", "--quiet", "-m", "base"]);
+	let run = |args: &[&str], out: &str| {
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.arg("sim")
+			.args(args)
+			.args(["--jobs", "1", "--out", out])
+			.current_dir(&repo)
+			.env("XDG_CACHE_HOME", &cache)
+			.env(
+				"CARGO_TARGET_DIR",
+				Path::new(env!("CARGO_TARGET_TMPDIR")).join("scope-order-target"),
+			)
+			.env("CARGO_NET_OFFLINE", "true")
+			// A profile without debug info names no file, so no footprint.
+			.env("CARGO_PROFILE_BENCH_DEBUG", "line-tables-only")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.output()
+			.unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		String::from_utf8(out.stderr).unwrap()
+	};
+	// The whole workspace records each footprint, `cold` first as they sort.
+	let first = run(&["--all"], "first.json");
+	assert!(first.find("::cold").unwrap() < first.find("::hot").unwrap(), "{first}");
+	// A change to the library `hot` ran, though not to any other file, starts `hot` first.
+	std::fs::write(repo.join("a/src/lib.rs"), format!("{}\n// changed\n", codec(1))).unwrap();
+	let second = run(&["--since", "HEAD"], "second.json");
+	assert!(
+		second.contains("1 of 2 selected benchmarks ran a changed file last time"),
+		"{second}"
+	);
+	let started = |err: &str, name: &str| err.find(&format!("[1/2] a/benches/x.rs::{name}")).is_some();
+	assert!(started(&second, "hot") && !started(&second, "cold"), "{second}");
+	// Starting in another order moves no count.
+	let counts = |file: &str| {
+		let metrics: serde_json::Value =
+			serde_json::from_str(&std::fs::read_to_string(repo.join(file)).unwrap()).unwrap();
+		metrics["samples"][0]["metrics"].clone()
+	};
+	assert_eq!(counts("first.json"), counts("second.json"));
+}
+
+#[test]
+fn counts_the_whole_workspace_outside_a_repository() {
+	let repo = hot_and_cold("scope-no-git");
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["sim", "--all", "--jobs", "1"])
+		.current_dir(&repo)
+		.env("XDG_CACHE_HOME", scratch("scope-no-git-cache"))
+		.env(
+			"CARGO_TARGET_DIR",
+			Path::new(env!("CARGO_TARGET_TMPDIR")).join("scope-no-git-target"),
+		)
+		.env("CARGO_NET_OFFLINE", "true")
+		.env_remove("GITHUB_STEP_SUMMARY")
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}

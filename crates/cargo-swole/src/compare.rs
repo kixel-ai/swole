@@ -293,17 +293,17 @@ pub(crate) fn parse(args: &[String]) -> Result<Vec<Arg>, String> {
 
 /// What one side builds: the Cargo args, or none when it has nothing they select, and what of
 /// the selection it lacks.
-struct Selection {
-	args: Option<Vec<String>>,
+pub(crate) struct Selection {
+	pub(crate) args: Option<Vec<String>>,
 	/// Each `-p name`, `--bench name`, and `feature package/feature` the side lacks.
-	lacks: BTreeSet<String>,
+	pub(crate) lacks: BTreeSet<String>,
 }
 
 /// The Cargo `args` for a side whose workspace has `members`: each package, benchmark target,
 /// and package's feature it lacks is left out, and a selection left with no package or no
 /// target selects nothing. It refuses a `package/feature` under resolver 1, which applies it to
 /// the current package too, so the side could count it where the other does not.
-fn select(args: &[Arg], members: &Members) -> Result<Selection, String> {
+pub(crate) fn select(args: &[Arg], members: &Members) -> Result<Selection, String> {
 	if members.legacy
 		&& let Some(feature) = args.iter().find_map(|arg| match arg {
 			Arg::Features(list) => list.iter().find(|feature| feature.contains('/')),

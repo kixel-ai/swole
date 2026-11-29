@@ -59,10 +59,11 @@ impl Fixture {
 			("two", "shared = { path = \"../shared\" }\n"),
 			("solo", ""),
 		] {
-			let bench = if package == "shared" {
-				""
-			} else {
-				"\n[[bench]]\nname = \"b\"\nharness = false\n"
+			let bench = match package {
+				"shared" => "",
+				// One bench target only it has.
+				"one" => "\n[[bench]]\nname = \"b\"\nharness = false\n\n[[bench]]\nname = \"only\"\nharness = false\n",
+				_ => "\n[[bench]]\nname = \"b\"\nharness = false\n",
 			};
 			write(
 				&root,
@@ -77,6 +78,7 @@ impl Fixture {
 			}
 		}
 		write(&root, "one/src/setup.rs", "pub fn fixture() {}\n");
+		write(&root, "one/benches/only.rs", "fn main() {}\n");
 		let bin = root.join("bin");
 		write(
 			&bin,
@@ -165,18 +167,19 @@ fn an_edit_builds_only_the_packages_it_reaches() {
 }
 
 #[test]
-fn a_change_no_benchmark_reaches_builds_nothing() {
+fn a_change_no_benchmark_reaches_builds_nothing_unless_a_file_is_asked_for() {
 	let fixture = Fixture::new("scope-nothing");
 	write(&fixture.root, "README.md", "changed\n");
-	let (out, asked) = fixture.sim(&["--since", "HEAD", "--out", "metrics.json"]);
+	let (out, asked) = fixture.sim(&["--since", "HEAD"]);
 	assert_eq!(asked, None);
-	assert!(!fixture.root.join("metrics.json").exists());
-	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-	assert!(
-		String::from_utf8_lossy(&out.stderr).contains("0 of 3 benchmark targets"),
-		"{}",
-		String::from_utf8_lossy(&out.stderr)
-	);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert!(err.contains("0 of 4 benchmark targets"), "{err}");
+	// A metrics.json is written from a benchmark, so one asked for runs them all.
+	let (out, asked) = fixture.sim(&["--since", "HEAD", "--out", "metrics.json"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(err.contains("measuring them all"), "{err}");
+	assert!(!asked.unwrap().contains(&"-p".to_owned()));
 }
 
 #[test]
@@ -205,4 +208,19 @@ fn a_branch_without_a_base_fails_before_cargo_runs() {
 		// Not even a metadata query.
 		assert!(!fixture.record.with_extension("calls").exists());
 	}
+}
+
+#[test]
+fn a_named_bench_target_the_chosen_packages_lack_is_left_out() {
+	let fixture = Fixture::new("scope-bench");
+	// `only` is `one`'s: an edit to `solo` leaves nothing that has it, so nothing builds.
+	write(&fixture.root, "solo/src/lib.rs", "pub fn f() {}\n");
+	let (out, asked) = fixture.sim(&["--since", "HEAD", "--", "--bench", "only"]);
+	assert_eq!(asked, None);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	// An edit to `one` builds it, and the target.
+	write(&fixture.root, "one/src/lib.rs", "pub fn f() {}\n");
+	let (_, asked) = fixture.sim(&["--since", "HEAD", "--", "--bench", "only"]);
+	let asked = asked.unwrap().join(" ");
+	assert!(asked.contains("-p one") && asked.ends_with("--bench only"), "{asked}");
 }

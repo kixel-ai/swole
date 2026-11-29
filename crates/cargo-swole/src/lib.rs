@@ -189,7 +189,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 				// A change no benchmark reaches measures none, so there is no file to write, where
 				// a run asked for benchmarks that measures none fails.
 				if !scope::apply(&mut options)? {
-					eprintln!("swole: nothing to measure, so any --out or --report is not written");
+					eprintln!("swole: nothing to measure");
 					return Ok(());
 				}
 				let counter = Counter::new(mode)?;
