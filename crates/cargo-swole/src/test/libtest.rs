@@ -71,8 +71,9 @@ impl Parser {
 				self.line.push(byte);
 			}
 		}
-		// libtest ends a start line only when its test ends.
+		// libtest ends a start line only when its test ends. Captured output is not its own.
 		if self.started.is_none()
+			&& !self.failures
 			&& let Some(name) = String::from_utf8_lossy(&self.line)
 				.strip_prefix("test ")
 				.and_then(|rest| rest.split_once(" ... "))
@@ -268,6 +269,11 @@ mod tests {
 			parser.feed(b"test c ... ok\n"),
 			[started("c"), finished("c", Status::Ok)]
 		);
+		// A captured line read in part, as a test's own start line would be, starts nothing.
+		let mut parser = Parser::default();
+		parser.feed(b"test b ... ok\ntest a ... FAILED\n\nfailures:\n\n---- a stdout ----\n");
+		assert_eq!(parser.feed(b"test b ... booting"), []);
+		assert_eq!(parser.feed(b"\n"), []);
 		// Output past the bound is cut to it, at a character.
 		let mut parser = Parser::default();
 		let long = "é".repeat(MAX_KEPT);
