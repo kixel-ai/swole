@@ -53,7 +53,7 @@
               "nixpkgs moved Valgrind to ${pkgs.valgrind.version}: bump the version flake.nix pins for swole"
               pkgs.valgrind;
           # The runner, both of its binaries, with its Valgrind on Linux, the one place it
-          # counts; it times anywhere.
+          # counts, and the binutils `swole inspect` disassembles with; it times anywhere.
           cargo-swole =
             (pkgs.makeRustPlatform {
               cargo = toolchain;
@@ -79,7 +79,7 @@
                 nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
                 postInstall = lib.optionalString linux ''
                   for bin in swole cargo-swole; do
-                    wrapProgram $out/bin/$bin --prefix PATH : ${valgrind}/bin
+                    wrapProgram $out/bin/$bin --prefix PATH : ${valgrind}/bin:${pkgs.binutils}/bin
                   done
                 '';
                 # The tests run Valgrind: `just test` runs them.
@@ -114,8 +114,11 @@
                 taplo
                 nixfmt
               ]
-              # The tests count under its Valgrind.
-              ++ lib.optional linux valgrind;
+              # The tests count under its Valgrind, and `swole inspect` disassembles with objdump.
+              ++ lib.optionals linux [
+                valgrind
+                binutils
+              ];
           };
           formatter = pkgs.nixfmt;
           checks.quest-tree = pkgs.runCommand "quest-tree" { nativeBuildInputs = [ quest-cli ]; } ''

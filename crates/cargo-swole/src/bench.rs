@@ -237,6 +237,8 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let mut times = BTreeMap::new();
 	// Each benchmark's other measures, by side: the base's, then the head's.
 	let mut details: [BTreeMap<String, Vec<Measure>>; 2] = Default::default();
+	// The size of the code each benchmark's executable holds, by side, which `--report` records.
+	let mut texts: [BTreeMap<String, u64>; 2] = Default::default();
 	// Each paired benchmark's throughput change, from its paired timing.
 	let mut rates = BTreeMap::new();
 	// The benchmarks beside which another thread ran, on either side, whose counters, when the
@@ -392,6 +394,9 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			let mut watched = true;
 			for (i, (side, job)) in [(Which::Base, &base), (Which::Head, &head)].into_iter().enumerate() {
 				let Some(job) = job else { continue };
+				if let Some(text) = crate::inspect::text(job) {
+					texts[i].insert(name.clone(), text);
+				}
 				if timed_threaded[i] {
 					threaded.insert(name.clone());
 					saw_worker[i] = true;
@@ -606,7 +611,16 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		eprintln!("swole: wrote {}", out.display());
 	}
 	if let Some(path) = &options.report {
-		report(&times, &details, &seen, &profiles, &host, &native.describe(), sha).write(path)?;
+		report(
+			&times,
+			&details,
+			&texts,
+			&seen,
+			&profiles,
+			(&host, &native.describe()),
+			sha,
+		)
+		.write(path)?;
 		eprintln!("swole: wrote {}", path.display());
 	}
 	Ok(())
@@ -616,7 +630,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 /// names inlined functions by, which leave the code it times as it is, kept whatever its Cargo
 /// profile strips. As flags rather than the profile's settings, they leave what Cargo tells build
 /// scripts of the profile, such as `DEBUG`, as it is.
-const SYMBOLS: &[&str] = &["-Cdebuginfo=limited", "-Cstrip=none"];
+pub(crate) const SYMBOLS: &[&str] = &["-Cdebuginfo=limited", "-Cstrip=none"];
 
 /// Whether `name`'s processes, started on `spreading`, narrow to the reserved CPU, since no other
 /// thread ran beside its first call; one that ran one keeps the spread, as one CPU would serialize
@@ -1498,12 +1512,14 @@ fn file(
 fn report(
 	times: &BTreeMap<String, Times>,
 	details: &[BTreeMap<String, Vec<Measure>>; 2],
+	// The size of the code each benchmark's executable holds, by side.
+	texts: &[BTreeMap<String, u64>; 2],
 	// Whether another thread ran beside each benchmark, where that is known.
 	seen: &BTreeMap<String, bool>,
 	// Each changed benchmark's profile, by side.
 	profiles: &BTreeMap<String, [crate::profile::Profile; 2]>,
-	host: &str,
-	describe: &str,
+	// The fingerprint, and the host that describes it.
+	(host, describe): (&str, &str),
 	base: Option<&str>,
 ) -> metrics::Report {
 	let mut benchmarks = BTreeMap::new();
@@ -1514,6 +1530,9 @@ fn report(
 			let mut measures = vec![Measure::new("time", time, UNIT)];
 			measures.extend(details[i].get(name).cloned().unwrap_or_default());
 			entry.insert(side.to_owned(), metrics::side(&measures));
+		}
+		if let Some(text) = metrics::text_bytes(texts[0].get(name), texts[1].get(name)) {
+			entry.insert("text_bytes".to_owned(), text);
 		}
 		if let Some(&threaded) = seen.get(name) {
 			entry.insert("threaded".to_owned(), threaded.into());

@@ -361,6 +361,9 @@ pub fn report(counts: &Counts, base: Option<&Counts>, counter: &Counter, sha: Op
 		}
 		// Known only where a side saw another thread, or every side watched: a count sampled but
 		// never seen threaded is one swole could not watch.
+		if let Some(text) = text_bytes(base.and_then(|base| base.text.get(name)), counts.text.get(name)) {
+			entry.insert("text_bytes".to_owned(), text);
+		}
 		let threaded = counts.threaded.contains(name) || base.is_some_and(|base| base.threaded.contains(name));
 		let unwatched = |side: &Counts| side.spread.contains_key(name) && !side.threaded.contains(name);
 		if threaded || !(unwatched(counts) || base.is_some_and(unwatched)) {
@@ -369,6 +372,18 @@ pub fn report(counts: &Counts, base: Option<&Counts>, counter: &Counter, sha: Op
 		benchmarks.insert(name.clone(), entry);
 	}
 	Report::new(counter.mode(), &counts.fingerprint, &counts.host, sha, benchmarks)
+}
+
+/// The size in bytes of the `.text` of the executable a benchmark ran on each side, as a report
+/// holds it, or none when neither side has one.
+pub fn text_bytes(base: Option<&u64>, head: Option<&u64>) -> Option<Value> {
+	let mut sides = Map::new();
+	for (side, bytes) in [("base", base), ("head", head)] {
+		if let Some(bytes) = bytes {
+			sides.insert(side.to_owned(), (*bytes).into());
+		}
+	}
+	(!sides.is_empty()).then_some(Value::Object(sides))
 }
 
 /// A measure's value as JSON: a whole number as one, else five significant digits, more than any
@@ -773,6 +788,7 @@ mod tests {
 				.collect(),
 			functions: Default::default(),
 			throughput: Default::default(),
+			text: Default::default(),
 		}
 	}
 
