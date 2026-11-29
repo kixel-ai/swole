@@ -3,7 +3,7 @@
 //! A test's own writes to its file descriptors share the pipe, so a start line may end in other
 //! output, with the result on a line of its own after it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Most output kept for one test's failure, or for a process's tail: a test that prints without
 /// bound cannot make the runner hold it all.
@@ -51,6 +51,10 @@ pub struct Parser {
 	section: Option<String>,
 	/// Each failed test's captured output, as libtest printed it after the tests.
 	pub captured: BTreeMap<String, String>,
+	/// Whether libtest is listing its failed tests' names, after their captured output.
+	listing: bool,
+	/// The tests libtest listed failed.
+	pub listed: BTreeSet<String>,
 	/// The last of everything the process printed.
 	pub tail: Vec<u8>,
 	/// The last summary any libtest run on stdout printed.
@@ -93,11 +97,21 @@ impl Parser {
 			events.push(Event::Granted);
 			return;
 		}
+		if self.listing {
+			match line.strip_prefix("    ") {
+				Some(name) => {
+					self.listed.insert(name.to_owned());
+					return;
+				}
+				None => self.listing = false,
+			}
+		}
 		if self.failures {
 			if line == "failures:" {
 				// The list of names that ends the captured output.
 				self.failures = false;
 				self.section = None;
+				self.listing = true;
 			} else if let Some(name) = line.strip_prefix("---- ").and_then(|l| l.strip_suffix(" stdout ----")) {
 				self.section = Some(name.to_owned());
 				self.captured.insert(name.to_owned(), String::new());
@@ -267,6 +281,7 @@ mod tests {
 		parser.feed(out.as_bytes());
 		assert_eq!(parser.captured["a"], "thread 'a' panicked\nboom\n\n");
 		assert_eq!(parser.captured["b"], "bad\n\n\n");
+		assert_eq!(parser.listed, BTreeSet::from(["a".to_owned(), "b".to_owned()]));
 		// A test output line that merely reads `failures:` before the summary changes nothing.
 		assert_eq!(
 			parser.feed(b"test c ... ok\n"),

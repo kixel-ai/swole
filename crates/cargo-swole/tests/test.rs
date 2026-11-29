@@ -126,6 +126,10 @@ mod tests {
 		if std::env::var_os("FX_DYING").is_some() {
 			abort();
 		}
+		// Fails after its child dies, hidden by it, though its harness lists it failed.
+		if std::env::var_os("FX_HIDDEN_FAIL").is_some() {
+			assert!(!DIRTY.load(Ordering::SeqCst), "an earlier test left DIRTY set");
+		}
 		let status = std::process::Command::new(std::env::current_exe().unwrap())
 			.args(["--exact", "tests::j_runs_a_child_that_dies", "--test-threads=1"])
 			.env("FX_DYING", "1")
@@ -265,6 +269,31 @@ fn recovers_a_failures_output_a_later_crash_lost() {
 	);
 	assert!(failure(&text, "tests::h_runs_itself").contains("crashed"), "{text}");
 	assert!(failure(&text, "tests::z_aborts_late").contains("crashed"), "{text}");
+}
+
+#[test]
+fn tells_what_a_test_whose_child_hid_its_result_did() {
+	let dir = fixture("swole-test-hidden", "");
+	// j_runs_a_child_that_dies passes, hidden by its dying child, and z_aborts_late aborts after it
+	// in the same process: the abort is z's alone.
+	let out = swole(&dir, &["--no-clippy", "--jobs", "1", "j_runs", "z_aborts_late"])
+		.env("FX_LATE", "1")
+		.output()
+		.unwrap();
+	let text = text(&out);
+	assert!(!out.status.success(), "{text}");
+	assert!(failure(&text, "tests::z_aborts_late").contains("crashed"), "{text}");
+	assert!(text.contains("swole: 1 passed, 1 failed, 0 ignored in "), "{text}");
+	// After d_dirties, it fails, hidden, and passes alone: still a failure, from shared state.
+	let out = swole(&dir, &["--no-clippy", "--jobs", "1", "d_dirties", "j_runs"])
+		.env("FX_HIDDEN_FAIL", "1")
+		.output()
+		.unwrap();
+	let text = self::text(&out);
+	assert!(!out.status.success(), "{text}");
+	let hidden = failure(&text, "tests::j_runs_a_child_that_dies");
+	assert!(hidden.contains("it passes alone, so a test before it"), "{text}");
+	assert!(text.contains("swole: 1 passed, 1 failed, 0 ignored in "), "{text}");
 }
 
 #[test]
