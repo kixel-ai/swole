@@ -1798,6 +1798,7 @@ mod tests {
 
 	/// Options a user's `VALGRIND_OPTS` or `.valgrindrc` hold would move a count the fingerprint
 	/// never sees, so Valgrind reads none of them: a log file they name is never written.
+	#[cfg(target_os = "linux")]
 	#[test]
 	fn valgrind_reads_no_options_from_its_environment_or_directory() {
 		let dir = std::env::temp_dir().join(format!("swole-valgrindrc-{}", std::process::id()));
