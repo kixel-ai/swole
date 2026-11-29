@@ -852,7 +852,7 @@ mod tests {
 
 	fn sim() -> Counter {
 		Counter {
-			kind: crate::CounterKind::Valgrind,
+			kind: crate::CounterKind::Valgrind(Box::new(crate::fingerprint::Fingerprint::example())),
 			fingerprint: String::new(),
 			host: String::new(),
 		}
@@ -1019,7 +1019,7 @@ mod tests {
 		let mut counts = counts(&[("a", 300), ("b", 10)]);
 		counts.throughput.insert("a".to_owned(), Throughput::Bytes(3));
 		let counter = Counter {
-			kind: crate::CounterKind::Valgrind,
+			kind: crate::CounterKind::Valgrind(Box::new(crate::fingerprint::Fingerprint::example())),
 			fingerprint: counts.fingerprint.clone(),
 			host: String::new(),
 		};

@@ -276,13 +276,16 @@ impl Flags {
 ///
 /// Every flag goes in `CARGO_ENCODED_RUSTFLAGS`, which splits on `\x1f` instead of spaces, since
 /// a path with a space would otherwise split a remap in two.
+///
+/// Returns the flags the host gave the build (the ones that are not `flags`), which can move a
+/// count and so enter its fingerprint.
 pub(crate) fn rustflags(
 	cargo: &mut Command,
 	dir: &Path,
 	args: &[String],
 	env: &BTreeMap<String, String>,
 	flags: &Flags,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
 	let existing: Vec<String> = if let Some(existing) = env.get("CARGO_ENCODED_RUSTFLAGS") {
 		existing
 			.split('\x1f')
@@ -300,8 +303,8 @@ pub(crate) fn rustflags(
 	} else {
 		config_rustflags(dir, args, env)?
 	};
-	cargo.env("CARGO_ENCODED_RUSTFLAGS", flags.around(existing).join("\x1f"));
-	Ok(())
+	cargo.env("CARGO_ENCODED_RUSTFLAGS", flags.around(existing.clone()).join("\x1f"));
+	Ok(existing)
 }
 
 /// How to build a workspace's benchmarks.
@@ -318,18 +321,30 @@ struct Listed {
 	names: Vec<String>,
 }
 
+/// What [`discover`] found.
+struct Discovered {
+	root: PathBuf,
+	listed: Vec<Listed>,
+	/// The rustflags the host gave the build, which the benchmarks' counts depend on.
+	rustflags: Vec<String>,
+}
+
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
 /// benchmarks each has, with the workspace's root. A target that lists none, such as one whose
 /// benchmarks are all compiled out on this host, is left out, and named on stderr: whoever
 /// measures the jobs fails a run left with no benchmark.
-fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>), String> {
+fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 	let args = how.args;
 	let workspace = workspace_root(dir, args)?;
 	let root = codspeed_root(&workspace)?;
-	let targets = build(dir, args, &workspace)?;
+	let (targets, rustflags) = build(dir, args, &workspace)?;
 	if targets.is_empty() {
 		eprintln!("swole: cargo built no benchmark target");
-		return Ok((root, Vec::new()));
+		return Ok(Discovered {
+			root,
+			listed: Vec::new(),
+			rustflags,
+		});
 	}
 	// Every target lists its benchmarks at once: a harness target only evaluates their args,
 	// and one of CodSpeed's crates runs each natively, far faster than under Valgrind.
@@ -373,13 +388,21 @@ fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>), String> {
 			names,
 		});
 	}
-	Ok((root, found))
+	Ok(Discovered {
+		root,
+		listed: found,
+		rustflags,
+	})
 }
 
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
 /// benchmarks each has as a job, one benchmark a process.
 pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
-	let (root, listed) = discover(dir, how)?;
+	let Discovered {
+		root,
+		listed,
+		rustflags,
+	} = discover(dir, how)?;
 	let mut jobs = Vec::new();
 	for Listed {
 		target,
@@ -396,6 +419,7 @@ pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
 				command,
 				expect: Some(name),
 				codspeed: harness == Harness::CodSpeed,
+				rustflags: rustflags.clone(),
 			});
 		}
 	}
@@ -405,8 +429,11 @@ pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and names the
 /// benchmarks they have, sorted, without running any but CodSpeed's crates'.
 pub fn names(dir: &Path, how: &Build) -> Result<Vec<String>, String> {
-	let (_, listed) = discover(dir, how)?;
-	let mut names: Vec<String> = listed.into_iter().flat_map(|listed| listed.names).collect();
+	let mut names: Vec<String> = discover(dir, how)?
+		.listed
+		.into_iter()
+		.flat_map(|listed| listed.names)
+		.collect();
 	names.sort();
 	Ok(names)
 }
@@ -985,10 +1012,13 @@ pub fn manifest_path(args: &[String]) -> Option<&str> {
 	None
 }
 
+/// The benchmark targets a build made, each with how Cargo launches it.
+type Targets = Vec<(Target, Launch)>;
+
 /// Builds every benchmark target with CodSpeed's cfg, as `cargo codspeed build` does, and
 /// returns each with how Cargo launches it: `cargo bench` runs each through this executable as
 /// its runner, which records the launch rather than running it.
-fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Vec<(Target, Launch)>, String> {
+fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<(Targets, Vec<String>), String> {
 	let exe = crate::perf::helper()?;
 	let exe = exe.to_str().ok_or("swole's own path is not UTF-8")?;
 	// A launch's environment holds whatever secrets the caller exported, so it goes to a
@@ -1027,7 +1057,7 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Vec<(Target, L
 		fallback: remap(workspace)?,
 		last: FLAGS.iter().map(|flag| (*flag).to_owned()).collect(),
 	};
-	rustflags(&mut cargo, dir, args, &env, &flags)?;
+	let rustflags = rustflags(&mut cargo, dir, args, &env, &flags)?;
 	eprintln!("swole: building benchmarks in {}", dir.display());
 	let mut child = cargo.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
 	let stdout = child.stdout.take().expect("stdout is piped");
@@ -1068,7 +1098,7 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Vec<(Target, L
 			);
 		}
 	}
-	built
+	let targets = built
 		.into_iter()
 		.map(|target| {
 			let launch = launches.remove(&target.executable).ok_or(format!(
@@ -1092,7 +1122,8 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Vec<(Target, L
 			}
 			Ok((target, launch))
 		})
-		.collect()
+		.collect::<Result<Vec<_>, String>>()?;
+	Ok((targets, rustflags))
 }
 
 /// The benchmark target a cargo message reports built, if it reports one.
@@ -1614,22 +1645,27 @@ mod tests {
 		};
 		let set = |env: &[(&str, &str)]| {
 			let mut cargo = Command::new("cargo");
-			rustflags(&mut cargo, &fixture.dir(), &[], &fixture.env(env), &flags).unwrap();
+			let given = rustflags(&mut cargo, &fixture.dir(), &[], &fixture.env(env), &flags).unwrap();
 			let (_, value) = cargo
 				.get_envs()
 				.find(|(key, _)| *key == "CARGO_ENCODED_RUSTFLAGS")
 				.unwrap();
-			value.unwrap().to_str().unwrap().to_owned()
+			(value.unwrap().to_str().unwrap().to_owned(), given)
 		};
+		let (set_flags, given) = set(&[]);
 		assert_eq!(
-			set(&[]),
+			set_flags,
 			"--remap-path-prefix=/w/p=/workspace\x1f-Ctarget-cpu=native\x1f--remap-path-prefix=/w=/src\x1f-Cdebuginfo=limited"
 		);
+		// What the host gave, which the fingerprint holds, is none of swole's own.
+		assert_eq!(given, ["-Ctarget-cpu=native", "--remap-path-prefix=/w=/src"]);
 		// Cargo ignores its configuration where the environment sets rustflags, so swole does too.
+		let (set_flags, given) = set(&[("RUSTFLAGS", "--cfg=env")]);
 		assert_eq!(
-			set(&[("RUSTFLAGS", "--cfg=env")]),
+			set_flags,
 			"--remap-path-prefix=/w/p=/workspace\x1f--cfg=env\x1f-Cdebuginfo=limited"
 		);
+		assert_eq!(given, ["--cfg=env"]);
 	}
 
 	#[test]

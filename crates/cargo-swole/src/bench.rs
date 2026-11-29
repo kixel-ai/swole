@@ -186,6 +186,12 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			job.label
 		));
 	}
+	// The working tree's build gives the series its fingerprint; a base built with other flags is timed beside it.
+	let rustflags = after
+		.values()
+		.next()
+		.map(|job| job.rustflags.clone())
+		.unwrap_or_default();
 	let empty = BTreeMap::new();
 	let mut names: BTreeSet<String> = before
 		.as_ref()
@@ -556,6 +562,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		Some(bench_libc) => native.with_libc(Some(bench_libc)),
 		None => native,
 	};
+	let native = native.with_rustflags(&rustflags);
 	let host = native.label();
 	eprintln!("swole: fingerprint {host}");
 	let paired = checkout.is_some();
@@ -1843,6 +1850,7 @@ mod tests {
 			command,
 			expect: None,
 			codspeed: false,
+			rustflags: Vec::new(),
 		};
 		let mut process = Process::spawn(&job, None, None, &dir).unwrap();
 		assert_eq!(process.sample(7).unwrap().nanos, 7);
