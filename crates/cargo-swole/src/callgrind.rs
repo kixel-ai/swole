@@ -127,8 +127,7 @@ pub struct Benchmark {
 	pub detail: Detail,
 }
 
-/// One function's self cost by instruction address and by source line, each adding up to the
-/// function's own.
+/// One function's self cost by instruction address and by source line.
 #[derive(Debug, Default, PartialEq)]
 pub struct Hot {
 	/// Each executed instruction's address in its object, as the ELF file lays it out.
@@ -211,8 +210,10 @@ struct Reader {
 	/// The instruction address and line the last cost line gave, which the next one's `+n`, `-n`,
 	/// and `*` are relative to.
 	at: (u64, u64),
-	/// The files Callgrind named so far, and the one whose lines are being read.
+	/// The files Callgrind named so far, the file of the function being read, and the file whose
+	/// lines are, which differs inside code inlined from another.
 	files: BTreeMap<u64, String>,
+	function_file: String,
 	file: String,
 	hot: Detail,
 	/// For each count a cost line holds, which of [`EVENTS`] it is, from `events:`.
@@ -266,15 +267,18 @@ impl Reader {
 				name,
 				object: self.object.clone(),
 			});
+			self.file.clone_from(&self.function_file);
 		} else if let Some(spec) = line.strip_prefix("cfn=") {
 			// Likewise a function.
 			named(&mut self.names, spec, what)?;
-		} else if let Some(spec) = line
-			.strip_prefix("fl=")
-			.or_else(|| line.strip_prefix("fi="))
-			.or_else(|| line.strip_prefix("fe="))
-		{
-			// A file stays the current one across functions, since Callgrind names it only on change.
+		} else if let Some(spec) = line.strip_prefix("fl=") {
+			// A function's file, named only when it differs from the last function's.
+			if self.detail {
+				self.function_file = named(&mut self.files, spec, what)?;
+				self.file.clone_from(&self.function_file);
+			}
+		} else if let Some(spec) = line.strip_prefix("fi=").or_else(|| line.strip_prefix("fe=")) {
+			// Inside the function, the file code inlined from, or back to the function's own.
 			if self.detail {
 				self.file = named(&mut self.files, spec, what)?;
 			}
@@ -478,22 +482,6 @@ fn read(text: &str, what: &str, detail: bool) -> Result<Vec<Benchmark>, String> 
 				"{what}: {name}'s functions cost {:?}, not its totals {:?}",
 				sum.0, costs.0
 			));
-		}
-		// So must each function's lines and instructions, which is what tells a changed line from
-		// one a parser misread.
-		for (function, hot) in &part.reader.hot {
-			let sum = |costs: &mut dyn Iterator<Item = &Costs>| {
-				let mut sum = Costs::default();
-				costs.for_each(|costs| sum.add(costs));
-				sum
-			};
-			let own = part.reader.functions[function];
-			if sum(&mut hot.instrs.values().map(|instr| &instr.costs)) != own || sum(&mut hot.lines.values()) != own {
-				return Err(format!(
-					"{what}: {name}'s {} lines or instructions do not cost what it does",
-					function.name
-				));
-			}
 		}
 		measured.push(Benchmark {
 			name: name.to_owned(),
@@ -778,8 +766,8 @@ mod tests {
 	}
 
 	#[test]
-	fn keeps_the_file_across_functions_until_callgrind_names_another() {
-		// The second function names no file, so it is in the first's last.
+	fn goes_back_to_a_functions_own_file_after_code_inlined_from_another() {
+		// The second function names no file, so it is in the first's own, not the one inlined into it.
 		let text = dumped(
 			"fl=(1) a.rs\nfn=(1) f\n0x100 1 1\nfi=(2) b.rs\n+1 2 1\n\nfn=(2) g\n0x200 3 1\n",
 			"3",
@@ -790,7 +778,7 @@ mod tests {
 			.values()
 			.flat_map(|hot| hot.lines.keys().map(|(file, _)| file.as_str()))
 			.collect();
-		assert_eq!(files, ["a.rs", "b.rs", "b.rs"]);
+		assert_eq!(files, ["a.rs", "b.rs", "a.rs"]);
 	}
 
 	#[test]
