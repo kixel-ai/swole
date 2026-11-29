@@ -323,25 +323,29 @@ fn resolved(
 	env: &BTreeMap<String, String>,
 	flags: &[String],
 ) -> Result<Vec<String>, String> {
+	// `rustc` takes `-C target_cpu` for `-C target-cpu`.
+	let flag = |flag: &String| flag.replace('_', "-");
 	if !flags
 		.iter()
+		.map(flag)
 		.any(|flag| flag.contains("target-cpu") || flag.contains("target-feature"))
 	{
 		return Ok(Vec::new());
 	}
-	let target = build_target(dir, args, env, &config(dir, args, env)?)?;
+	let config = config(dir, args, env)?;
+	let target = build_target(dir, args, env, &config)?;
 	let mut probe = vec!["--print", "cfg", "--target", &target];
 	probe.extend(flags.iter().map(String::as_str));
-	let mut resolved: Vec<String> = rustc(dir, env, &probe)?
+	let mut resolved: Vec<String> = rustc(dir, env, &config, &probe)?
 		.lines()
 		.filter(|line| line.starts_with("target_feature="))
 		.map(str::to_owned)
 		.collect();
 	resolved.sort();
-	if flags.iter().any(|flag| flag.contains("target-cpu=native")) {
+	if flags.iter().map(flag).any(|flag| flag.contains("target-cpu=native")) {
 		// `native - Select the CPU of the current host (currently znver4).`
 		probe[1] = "target-cpus";
-		let cpus = rustc(dir, env, &probe)?;
+		let cpus = rustc(dir, env, &config, &probe)?;
 		let cpu = cpus
 			.lines()
 			.find_map(|line| line.split("(currently ").nth(1)?.strip_suffix(").")?.into())
@@ -936,7 +940,7 @@ fn config_rustflags(dir: &Path, args: &[String], env: &BTreeMap<String, String>)
 	let first = merge(&layers, &target, None)?;
 	let mut probe = vec!["--print", "cfg", "--target", &target];
 	probe.extend(first.iter().map(String::as_str));
-	let cfgs = rustc(dir, env, &probe)?
+	let cfgs = rustc(dir, env, &config, &probe)?
 		.lines()
 		.map(|line| {
 			line.parse::<Cfg>()
@@ -1097,14 +1101,22 @@ fn build_target(
 			Some(_) => return Err("build.target is not a string or a list of strings".to_owned()),
 		}
 	}
+	// Cargo's `host-tuple` names the host's triple.
+	let host = || {
+		let version = rustc(dir, env, config, &["-vV"])?;
+		let host = version.lines().find_map(|line| line.strip_prefix("host: "));
+		host.map(str::to_owned)
+			.ok_or_else(|| "rustc -vV names no host".to_owned())
+	};
+	for target in &mut targets {
+		if target == "host-tuple" {
+			*target = host()?;
+		}
+	}
+	targets.sort();
 	targets.dedup();
 	match targets.as_slice() {
-		[] => {
-			let version = rustc(dir, env, &["-vV"])?;
-			let host = version.lines().find_map(|line| line.strip_prefix("host: "));
-			host.map(str::to_owned)
-				.ok_or_else(|| "rustc -vV names no host".to_owned())
-		}
+		[] => host(),
 		[target] => Ok(target.clone()),
 		_ => Err(format!(
 			"the build is for {} targets, each with rustflags of its own that swole would not merge: build for one",
@@ -1113,9 +1125,35 @@ fn build_target(
 	}
 }
 
-/// What `rustc` prints on stdout for `args`, run in `dir` as Cargo would, as `RUSTC` names it.
-fn rustc(dir: &Path, env: &BTreeMap<String, String>, args: &[&str]) -> Result<String, String> {
-	let rustc = env.get("RUSTC").map_or("rustc", String::as_str);
+/// The compiler Cargo builds with, in its precedence: `RUSTC`, a `--config`'s `build.rustc`,
+/// `CARGO_BUILD_RUSTC`, a config file's `build.rustc`, then `rustc` on the `PATH`.
+fn rustc_program(env: &BTreeMap<String, String>, config: &Config) -> Result<String, String> {
+	let configured = |sources: &[Source]| {
+		sources
+			.iter()
+			.rev()
+			.find_map(|source| source.table.get("build")?.get("rustc")?.as_str().map(str::to_owned))
+	};
+	let program = env
+		.get("RUSTC")
+		.cloned()
+		.or_else(|| configured(&config.cli))
+		.or_else(|| env.get("CARGO_BUILD_RUSTC").cloned())
+		.or_else(|| configured(&config.files))
+		.unwrap_or_else(|| "rustc".to_owned());
+	// Cargo reads a relative path with a separator from the config file's directory, which swole
+	// does not track.
+	if program.contains('/') && !Path::new(&program).is_absolute() && !env.contains_key("RUSTC") {
+		return Err(format!(
+			"the compiler {program} is a relative path, which swole does not resolve: make it absolute"
+		));
+	}
+	Ok(program)
+}
+
+/// What the compiler Cargo builds with prints on stdout for `args`, run in `dir`.
+fn rustc(dir: &Path, env: &BTreeMap<String, String>, config: &Config, args: &[&str]) -> Result<String, String> {
+	let rustc = &rustc_program(env, config)?;
 	let output = Command::new(rustc)
 		.args(args)
 		.current_dir(dir)
@@ -1933,10 +1971,31 @@ mod tests {
 		// A flag that selects neither runs no `rustc`: this one cannot run.
 		let mut env = fixture.env(&[("RUSTC", "/nonexistent/rustc"), ("RUSTFLAGS", "--cfg=a")]);
 		assert!(given(&env).resolved.is_empty());
+		// The compiler is the one Cargo builds with: `CARGO_BUILD_RUSTC` where `RUSTC` is unset, and
+		// `-C target_cpu` is `-C target-cpu`.
+		env = fake_rustc(&fixture, "skylake", &["avx2"]);
+		let program = env.remove("RUSTC").unwrap();
+		env.insert("CARGO_BUILD_RUSTC".to_owned(), program);
+		env.insert("RUSTFLAGS".to_owned(), "-C target_cpu=native".to_owned());
+		assert_eq!(given(&env).resolved, ["target-cpu=skylake", "target_feature=\"avx2\""]);
 		// An explicit CPU resolves its features but not the host's CPU, which it does not use.
 		env = fake_rustc(&fixture, "skylake", &["avx2"]);
 		env.insert("RUSTFLAGS".to_owned(), "-Ctarget-feature=+avx2".to_owned());
 		assert_eq!(given(&env).resolved, ["target_feature=\"avx2\""]);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn expands_the_host_tuple_alias() {
+		let fixture = Fixture::new(&[]);
+		let env = fake_rustc(&fixture, "skylake", &[]);
+		let args = |target: &str| vec!["--target".to_owned(), target.to_owned()];
+		let config = config(&fixture.dir(), &args("host-tuple"), &env).unwrap();
+		let target = build_target(&fixture.dir(), &args("host-tuple"), &env, &config).unwrap();
+		assert_eq!(target, "x86_64-unknown-linux-gnu");
+		// The alias and the triple it names are one target.
+		let both = [args("host-tuple"), args("x86_64-unknown-linux-gnu")].concat();
+		assert_eq!(build_target(&fixture.dir(), &both, &env, &config).unwrap(), target);
 	}
 
 	#[test]
