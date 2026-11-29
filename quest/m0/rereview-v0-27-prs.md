@@ -31,15 +31,22 @@ repositories scoped by the `quest` versions used during the `0/1/2` window.
 
 Repository window:
 
-- `quest` versions observed in `kixel-ai/swole`: `v0.28.0` (#9), `v0.28.1` (#11), `v0.29.0` (#24).
-- Sole lower bound: `2026-11-25T07:34:04Z` (when `kixel-ai/quest#882` merged and hosts began adopting the flat policy; first repo bump was `v0.28.0` in #9).
-- Volume snapshot at filing: 18 non-bot PRs merged since `v0.27.0`.
+- `quest` versions observed in `kixel-ai/swole`: `v0.28.0` ([#9](https://github.com/kixel-ai/swole/pull/9)), `v0.28.1` ([#11](https://github.com/kixel-ai/swole/pull/11)), `v0.29.0` ([#24](https://github.com/kixel-ai/swole/pull/24)).
+- Lower bound: `2026-11-25T07:34:04Z` (when `kixel-ai/quest#882` merged and hosts began adopting the flat policy; first repo bump was `v0.28.0` in #9).
+- Upper bound: `2026-11-27T22:58:19Z`, when [#32](https://github.com/kixel-ai/swole/pull/32) (`chore: bump quest to v0.30.0`, commit `ce152bd`) merged.
+- Volume in the window: 18 non-bot PRs ([#3](https://github.com/kixel-ai/swole/pull/3), #5-#8, #12, #14-#19, #21-#23, #25, #28, #30).
 - Known `passed with no local reviewer` PRs include #28, #30.
 
 Steps:
 
-1. Enumerate every non-bot PR merged in `kixel-ai/swole` starting at
-   `2026-11-25T07:34:04Z` (when `kixel-ai/quest#882` merged and hosts began adopting the flat policy; first repo bump was `v0.28.0` in #9) and continuing through `chore: bump quest to v0.30.0` and the last confirmed reviewer-host upgrade to `v0.30.0` (classifying PRs near both transitions by their recorded review runs). At cutover, also record every open PR carrying reviews from any in-scope flat-policy pin (`556d816002` or `v0.27.0`–`v0.29.0`) and keep it on the audit list through merge until recorded reviews verified to cover the merged diff satisfy every required seat and effort of its final `v0.30.0` rung.
+1. Enumerate every non-bot PR merged in `kixel-ai/swole` from
+   the window's lower bound through its upper bound, then also every non-bot PR
+   merged after it whose recorded reviews ran under an in-scope flat-policy pin
+   (`556d816002` or `v0.27.0`–`v0.29.0`), since a PR open at the bump kept
+   its earlier reviews. Classify PRs near either bound by their recorded review
+   runs, and keep a PR on the audit list until recorded reviews verified to
+   cover the merged diff satisfy every required seat and effort of its
+   `v0.30.0` rung.
 2. For each enumerated PR, apply `v0.30.0`'s risk rules to its merged diff
    (including the rule that any change adding or editing lines under `quest/`
    is at least `medium`, even if historically classified `low` before
@@ -73,7 +80,3 @@ Steps:
    originating PR under `## Plan`. Put `## Caused by` in the body of every
    merged PR that lands a fix (both direct fixes and fixes for follow-up
    quests), where Quest's breakage tracker reads it.
-
-## Waiting
-
-- kixel-ai/quest: `v0.30.0` (the 7-rung reviewer ladder from https://github.com/kixel-ai/quest/pull/957) is published, this repository has merged `chore: bump quest to v0.30.0`, and every reviewer host's installed `quest` binary is confirmed at `>= v0.30.0`. Check `flake.lock` and `quest --version` on each reviewer host.
