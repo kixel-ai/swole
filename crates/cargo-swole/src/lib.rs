@@ -2,9 +2,6 @@
 //! under stock Valgrind, simulating its caches and branches (`sim`), one process a job, in parallel, and times each by wall clock with
 //! every counter the host allows (`bench`), alone or beside a base commit's.
 
-// Nothing but its stub `main` builds elsewhere, so no Windows check has to hold the rest.
-#![cfg(unix)]
-
 mod attribution;
 mod bench;
 mod callgrind;

@@ -1,10 +1,9 @@
 name: Release
 
 # Publishes swole-macros, swole, and cargo-swole when main carries a version crates.io lacks,
-# in dependency order, then crabx's pipeline attaches attested cargo-swole binaries to its
-# release. Every step skips what is already published, so the next push, schedule, or dispatch
-# finishes what a failed run left. Tags made with GITHUB_TOKEN start no workflow, hence no tag
-# trigger.
+# in dependency order. Every step skips what is already published, so the next push, schedule,
+# or dispatch finishes what a failed run left; re-running a failed job instead reuses the plan
+# of crates it found missing, so it cannot.
 on:
   push:
     branches: [main]
@@ -93,14 +92,3 @@ jobs:
         run: |
           read -ra packages <<< "$PACKAGES"
           cargo publish --locked --no-verify "${packages[@]}"
-
-  # Also runs when no version was new, to backfill archives a failed run left. Only cargo-swole
-  # has binaries; the pipeline skips the library crates.
-  binaries:
-    needs: crate
-    if: ${{ !cancelled() && !failure() }}
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    uses: kixel-ai/crabx/.github/workflows/crabx.yml@b206ab0a5a2ca06abfc4672d1a61b182b51fc6f3 # pipeline-v1.0.1
