@@ -5,7 +5,9 @@
 //! `Client Request: <name>` and whose `totals:` line holds its cost. CodSpeed's instrument
 //! hooks also dump a `Metadata: ...` part, and Valgrind dumps once more as the program ends.
 //! Each part also lists the cost of every function that ran, which attribute a change to where it
-//! happened, and the calls each made, which name where its allocations came from.
+//! happened, by names Callgrind writes outright (`--compress-strings=no`): with debuginfo, some
+//! orders it dumps functions in leave an abbreviated name's first mention unnamed. Each part also
+//! lists the calls each function made, which name where its allocations came from.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -150,28 +152,6 @@ fn object(path: &str) -> String {
 	}
 }
 
-/// A name written as `(id) name`, `(id)` for one named before, or ` name` outright, which Callgrind
-/// numbers per kind of name in `table`.
-fn named(table: &mut BTreeMap<u64, String>, spec: &str, what: &str) -> Result<String, String> {
-	let spec = spec.trim_start();
-	let Some(rest) = spec.strip_prefix('(') else {
-		return Ok(spec.to_owned());
-	};
-	let (id, name) = rest
-		.split_once(')')
-		.ok_or_else(|| format!("{what}: {spec} is not a name"))?;
-	let id: u64 = id.parse().map_err(|_| format!("{what}: {spec} is not a name"))?;
-	let name = name.trim_start();
-	if name.is_empty() {
-		return table
-			.get(&id)
-			.cloned()
-			.ok_or_else(|| format!("{what}: ({id}) is used before it is named"));
-	}
-	table.insert(id, name.to_owned());
-	Ok(name.to_owned())
-}
-
 /// `name` without the recursion level Callgrind suffixes it with, `name'2`.
 fn level(name: &str) -> &str {
 	match name.rsplit_once('\'') {
@@ -213,9 +193,8 @@ fn callers<'a>(context: &'a str, known: &BTreeSet<&str>) -> Vec<&'a str> {
 /// Reads a part's cost lines into the self cost of each function.
 #[derive(Default)]
 struct Reader {
-	/// The functions and objects Callgrind named so far, by the ID it abbreviates each later mention to.
-	names: BTreeMap<u64, String>,
-	objects: BTreeMap<u64, String>,
+	/// Every function Callgrind named, by its name with its callers.
+	names: BTreeSet<String>,
 	/// The object whose functions are being read.
 	object: String,
 	/// How many positions lead a cost line (`line`, or `instr line`), from `positions:`.
@@ -258,12 +237,10 @@ impl Reader {
 				.map(|name| EVENTS.iter().position(|(event, _)| *event == name))
 				.collect();
 		} else if let Some(spec) = line.strip_prefix("ob=") {
-			self.object = object(&named(&mut self.objects, spec, what)?);
-		} else if let Some(spec) = line.strip_prefix("cob=") {
-			// Only to learn the object an ID stands for, since a callee's first mention names it.
-			named(&mut self.objects, spec, what)?;
+			self.object = object(spec.trim_start());
 		} else if let Some(spec) = line.strip_prefix("fn=") {
-			let name = named(&mut self.names, spec, what)?;
+			let name = spec.trim_start().to_owned();
+			self.names.insert(name.clone());
 			self.declared.insert(name.clone(), self.object.clone());
 			// An allocating function is a function of its own to Callgrind for each of its callers'
 			// stacks, `malloc'caller'caller`, and a recursion level for each level, `name'2`.
@@ -276,8 +253,9 @@ impl Reader {
 				object: self.object.clone(),
 			});
 		} else if let Some(spec) = line.strip_prefix("cfn=") {
-			// Likewise a function.
-			self.callee = Some(named(&mut self.names, spec, what)?);
+			let name = spec.trim_start().to_owned();
+			self.names.insert(name.clone());
+			self.callee = Some(name);
 		} else if let Some(rest) = line.strip_prefix("calls=") {
 			self.call = true;
 			let callee = self
@@ -329,7 +307,7 @@ impl Reader {
 		// swallow theirs.
 		let known: BTreeSet<&str> = self
 			.names
-			.values()
+			.iter()
 			.map(String::as_str)
 			.filter(|name| {
 				name.split_once('\'')
@@ -396,7 +374,7 @@ pub fn parse(text: &str, what: &str) -> Result<Vec<Benchmark>, String> {
 	// `(`, or a `key=` such as `fn=`.
 	for line in lines {
 		if line.starts_with("part:") {
-			// Each part names its functions afresh, since a dump stands alone.
+			// Each part is read afresh, since a dump stands alone.
 			parts.push(Part {
 				trigger: None,
 				events,
@@ -505,8 +483,8 @@ mod tests {
 	fn part(number: u32, trigger: &str, totals: &str) -> String {
 		format!(
 			"part: {number}\n\ndesc: I1 cache: 32768 B, 64 B, 8-way associative\ndesc: Timerange: Basic block 0 - 9\n\
-			 desc: Trigger: {trigger}\n\npositions: line\n{EVENTS_LINE}\nsummary: 0\n\nob=(1) /bench\nfl=(1) ???\n\
-			 fn=(1) main\n0 {totals}\n\ntotals: {totals}\n"
+			 desc: Trigger: {trigger}\n\npositions: line\n{EVENTS_LINE}\nsummary: 0\n\nob=/bench\nfl=???\n\
+			 fn=main\n0 {totals}\n\ntotals: {totals}\n"
 		)
 	}
 
@@ -540,7 +518,7 @@ mod tests {
 		// Named in another order than Callgrind writes them, before the first part.
 		let text = format!(
 			"{HEADER}events: Bim Bi Bcm Bc DLmw DLmr ILmr D1mw D1mr I1mr Dw Dr Ir\npart: 1\n\
-			 desc: Trigger: Client Request: a\npositions: line\nfn=(1) f\n0 13 12 11 10 9 8 7 6 5 4 3 2 1000\n\ntotals: 13 12 11 10 9 8 7 6 5 4 3 2 1000\n"
+			 desc: Trigger: Client Request: a\npositions: line\nfn=f\n0 13 12 11 10 9 8 7 6 5 4 3 2 1000\n\ntotals: 13 12 11 10 9 8 7 6 5 4 3 2 1000\n"
 		);
 		let [Benchmark { name, costs, .. }] = parse(&text, "p").unwrap().try_into().unwrap();
 		assert_eq!(name, "a");
@@ -612,11 +590,11 @@ mod tests {
 		assert!(parse(&text, "p").unwrap_err().contains("without a trigger"));
 	}
 
-	/// A part's body of `fn`s, with Callgrind's compressed names and cost lines, then its totals.
+	/// A part's body of `fn`s and cost lines, then its totals.
 	fn functions(body: &str, totals: &str) -> String {
 		format!(
 			"{HEADER}positions: line\n{EVENTS_LINE}\npart: 1\ndesc: Trigger: Client Request: a\n\n\
-			 ob=(1) /out/bench-0123456789abcdef\nfl=(1) f.rs\n{body}\ntotals: {totals}\n"
+			 ob=/out/bench-0123456789abcdef\nfl=f.rs\n{body}\ntotals: {totals}\n"
 		)
 	}
 
@@ -641,12 +619,12 @@ mod tests {
 
 	#[test]
 	fn reads_each_functions_self_cost_by_name_not_its_calls() {
-		// `(2)` is named by the call that first mentions it, and `calls=`'s line is the callee's
-		// inclusive cost, which `main` does not own. `fi=` and `fe=` switch files without
-		// changing function; `*`, `+1` and `-1` are compressed positions.
+		// `calls=`'s line is the callee's inclusive cost, which `main` does not own. `fi=` and
+		// `fe=` switch files without changing function; `*`, `+1` and `-1` are compressed
+		// positions.
 		let text = functions(
-			"fn=(1) main\n0 10 1\ncfn=(2) helper\ncalls=3 0\n0 600 60\n+1 5 1\nfi=(2) inlined.rs\n-1 7\nfe=(1)\n*\n\n\
-			 fn=(2)\n3 100 20\n\nfn=(1)\n4 1 0\n",
+			"fn=main\n0 10 1\ncfn=helper\ncalls=3 0\n0 600 60\n+1 5 1\nfi=inlined.rs\n-1 7\nfe=f.rs\n*\n\n\
+			 fn=helper\n3 100 20\n\nfn=main\n4 1 0\n",
 			"123 22",
 		);
 		let found = parse(&text, "p").unwrap();
@@ -658,19 +636,19 @@ mod tests {
 
 	#[test]
 	fn merges_recursion_levels_and_skips_positions_beyond_line() {
-		let text = functions("fn=(1) f'2\n1 10\n\nfn=(2) f\n1 5\n\nfn=(3) g'x\n1 1\n", "16");
+		let text = functions("fn=f'2\n1 10\n\nfn=f\n1 5\n\nfn=g'x\n1 1\n", "16");
 		let found = parse(&text, "p").unwrap();
 		assert_eq!(names(&found[0]), [("f", "bench"), ("g'x", "bench")]);
 		assert_eq!(self_of(&found, "bench", "f"), [15, 0]);
 		// `positions: instr line`.
-		let text = functions("fn=(1) f\n0x1000 3 7 2\n", "7 2").replace("positions: line", "positions: instr line");
+		let text = functions("fn=f\n0x1000 3 7 2\n", "7 2").replace("positions: line", "positions: instr line");
 		assert_eq!(self_of(&parse(&text, "p").unwrap(), "bench", "f"), [7, 2]);
 	}
 
 	#[test]
 	fn keeps_same_named_functions_of_different_objects_apart() {
 		let text = functions(
-			"fn=(1) decode\n0 5\n\nob=(2) /lib/libother.so.1\nfn=(1)\n0 7\ncob=(3) /lib/libc.so.6\ncfn=(3) memcpy\ncalls=1 0\n0 90\n\nob=(3)\nfn=(3)\n0 4\n",
+			"fn=decode\n0 5\n\nob=/lib/libother.so.1\nfn=decode\n0 7\ncob=/lib/libc.so.6\ncfn=memcpy\ncalls=1 0\n0 90\n\nob=/lib/libc.so.6\nfn=memcpy\n0 4\n",
 			"16",
 		);
 		let found = parse(&text, "p").unwrap();
@@ -694,17 +672,17 @@ mod tests {
 	}
 
 	#[test]
-	fn names_each_parts_functions_afresh_and_ignores_a_terminations_oddities() {
+	fn reads_each_part_alone_and_ignores_a_terminations_oddities() {
 		let one = |number: u32, trigger: &str, body: &str, totals: &str| {
 			format!(
 				"part: {number}\ndesc: Trigger: {trigger}\npositions: line\n{EVENTS_LINE}\n{body}\ntotals: {totals}\n"
 			)
 		};
 		let text = profile(&[
-			one(1, "Client Request: a", "fn=(1) a\n0 4\n", "4"),
-			// This part reuses ID 1 for another function, and the next is unreadable.
-			one(2, "Client Request: b", "fn=(1) b\n0 5\n", "5"),
-			one(3, "Program termination", "fn=(9)\n0 5\n", "5"),
+			one(1, "Client Request: a", "fn=a\n0 4\n", "4"),
+			one(2, "Client Request: b", "fn=b\n0 5\n", "5"),
+			// A cost before any function, which only a benchmark's part cares to read.
+			one(3, "Program termination", "0 5\n", "5"),
 		]);
 		let found = parse(&text, "p").unwrap();
 		assert_eq!(names(&found[0]), [("a", "")]);
@@ -717,11 +695,12 @@ mod tests {
 		// caller's name holding a `'` and one a recursion level; and a `malloc` that `realloc` makes,
 		// which is `realloc`'s allocation.
 		let text = functions(
-			"fn=(1) a::fill\n0 10\ncob=(2) /lib/libc.so.6\ncfn=(3) malloc'__rustc::__rust_alloc'a::fill\ncalls=2 0\n0 50\n\
-			 cob=(2)\ncfn=(4) realloc'<&'_ a::X as a::T>::f'a::rec'2'a::rec\ncalls=1 0\n0 30\n\
-			 fn=(5) <&'_ a::X as a::T>::f\n0 1\nfn=(6) a::rec'2\n0 1\nfn=(7) a::rec\n0 1\nfn=(8) __rustc::__rust_alloc\n0 1\n\
-			 ob=(2)\nfn=(3)\n0 40\nfn=(4)\n0 20\ncfn=(9) malloc'realloc'<&'_ a::X as a::T>::f'a::rec'2'a::rec\ncalls=1 0\n0 10\n\
-			 fn=(9)\n0 10\n",
+			"fn=a::fill\n0 10\ncob=/lib/libc.so.6\ncfn=malloc'__rustc::__rust_alloc'a::fill\ncalls=2 0\n0 50\n\
+			 cob=/lib/libc.so.6\ncfn=realloc'<&'_ a::X as a::T>::f'a::rec'2'a::rec\ncalls=1 0\n0 30\n\
+			 fn=<&'_ a::X as a::T>::f\n0 1\nfn=a::rec'2\n0 1\nfn=a::rec\n0 1\nfn=__rustc::__rust_alloc\n0 1\n\
+			 ob=/lib/libc.so.6\nfn=malloc'__rustc::__rust_alloc'a::fill\n0 40\nfn=realloc'<&'_ a::X as a::T>::f'a::rec'2'a::rec\n0 20\n\
+			 cfn=malloc'realloc'<&'_ a::X as a::T>::f'a::rec'2'a::rec\ncalls=1 0\n0 10\n\
+			 fn=malloc'realloc'<&'_ a::X as a::T>::f'a::rec'2'a::rec\n0 10\n",
 			"84",
 		);
 		let found = parse(&text, "p").unwrap();
@@ -755,19 +734,26 @@ mod tests {
 		assert_eq!(self_of(&found, "libc.so.6", "realloc"), [20, 0]);
 		assert_eq!(self_of(&found, "bench", "a::rec"), [2, 0]);
 		// A `malloc` named in the benchmark's own object is not glibc's.
-		let text = functions("fn=(1) f\n0 1\ncfn=(2) malloc'f\ncalls=1 0\n0 3\nfn=(2)\n0 3\n", "4");
+		let text = functions("fn=f\n0 1\ncfn=malloc'f\ncalls=1 0\n0 3\nfn=malloc'f\n0 3\n", "4");
 		assert!(parse(&text, "p").unwrap()[0].stacks.is_empty());
 	}
 
 	#[test]
+	fn keeps_a_name_that_starts_with_a_parenthesis() {
+		let text = functions("fn=(anonymous namespace)::f\n0 4\n", "4");
+		assert_eq!(
+			names(&parse(&text, "p").unwrap()[0]),
+			[("(anonymous namespace)::f", "bench")]
+		);
+	}
+
+	#[test]
 	fn refuses_functions_that_do_not_add_up_to_the_totals() {
-		let err = parse(&functions("fn=(1) f\n0 3\n", "4"), "p").unwrap_err();
+		let err = parse(&functions("fn=f\n0 3\n", "4"), "p").unwrap_err();
 		assert!(err.contains("functions cost"), "{err}");
-		let err = parse(&functions("fn=(1)\n0 4\n", "4"), "p").unwrap_err();
-		assert!(err.contains("before it is named"), "{err}");
 		let err = parse(&functions("0 4\n", "4"), "p").unwrap_err();
 		assert!(err.contains("before any function"), "{err}");
-		let err = parse(&functions("fn=(1) f\n0 x\n", "4"), "p").unwrap_err();
+		let err = parse(&functions("fn=f\n0 x\n", "4"), "p").unwrap_err();
 		assert!(err.contains("not a count"), "{err}");
 	}
 }
