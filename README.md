@@ -657,9 +657,11 @@ glibc, and Rust's standard library, whose generic helpers count as the code that
 the function it called toward the allocator: `` `a::fill` → `<alloc::raw_vec::RawVec<u64>>::grow_one` ``.
 A `#[global_allocator]`'s own code, under Rust's allocation shim, counts as the allocator's. A call
 one allocating function makes to another, as `realloc` of no block makes to `malloc`, is the outer
-call's allocation, so the sites partition the allocations as the allocation pass counts them; for a
-call no other thread ran beside, sim fails the run when they do not add up to its `alloc_count`. A
-sampled benchmark's sites are its first run's. `--report` writes every site of each side under the
+call's allocation, so the sites partition the allocations as the allocation pass counts them. For a
+call no other thread ran beside, a benchmark whose sites do not add up to its `alloc_count`, as one
+whose allocation failed, which Callgrind sees as a call and the pass does not count, names no
+sites, and swole says so on stderr; its counts stand. A sampled benchmark's sites are its first
+run's. `--report` writes every site of each side under the
 benchmark's `alloc_sites`, the most allocations first (`function`, `calling`, `allocations`), and a
 `<base>` compare prints, below the functions behind each change, the three to five sites whose
 allocations moved a benchmark's most its way, as it picks [functions](#compare). Sites count calls,

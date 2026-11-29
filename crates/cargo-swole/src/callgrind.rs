@@ -359,11 +359,16 @@ impl Reader {
 			} else {
 				chain.extend(callers(context, &known));
 			}
-			// A call one allocating function makes to another is the outer call's allocation.
-			if sites::ENTRIES.contains(&chain[1]) {
+			let stack: Vec<Frame> = chain.into_iter().map(frame).collect();
+			// A call one allocating function makes to another, as through glibc's helpers between
+			// them, is the outer call's allocation.
+			if stack[1..]
+				.iter()
+				.take_while(|frame| frame.system)
+				.any(|frame| sites::ENTRIES.contains(&frame.name.as_str()))
+			{
 				continue;
 			}
-			let stack = chain.into_iter().map(frame).collect();
 			*stacks.entry(stack).or_default() += calls;
 		}
 		stacks

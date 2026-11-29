@@ -114,8 +114,9 @@ pub fn sites(before: &Counts, after: &Counts, names: &[String]) -> String {
 		{
 			if out.is_empty() {
 				out.push_str(
-					"\nSites behind each allocation change, each the first function outside the allocator and Rust's \
-					 standard library and what it called, up to five for each benchmark:\n\n\
+					"\nSites behind each allocation change, each the first function on the allocation's stack in the \
+					 workspace's own crates, else outside the allocator and Rust's standard library, and what it \
+					 called, up to five for each benchmark:\n\n\
 					 | benchmark | site | base | head | change (of benchmark) |\n\
 					 |---|---|---:|---:|---:|\n",
 				);
