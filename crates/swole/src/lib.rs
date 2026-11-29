@@ -18,6 +18,10 @@ const ONLY: &str = "SWOLE_BENCH";
 /// iteration count a line of stdin holds.
 const TIME: &str = "SWOLE_TIME";
 
+/// The variable that, set to `1`, has the harness print the name of each benchmark, as a run
+/// does after one, without setting any up or calling it.
+const LIST: &str = "SWOLE_LIST";
+
 /// What a run prints after each benchmark, before its name, which swole lists them by.
 const RAN: &str = "swole ran ";
 
@@ -31,6 +35,22 @@ const OWN_TIMER: &str = "swole timer own ";
 
 /// What a timed run prints, alone on a line, before each sample's nanoseconds.
 const SAMPLE: &str = "swole sample ";
+
+/// The variable that, set to `1` beside `SWOLE_TIME`, has the harness start every perf event
+/// swole opened on the process as its clock starts and stop them as it stops, so a profile samples
+/// what the time holds alone.
+const PROFILE: &str = "SWOLE_PROFILE";
+
+/// What a timed run prints before its first sample, when it profiles as `SWOLE_PROFILE` asks,
+/// with what its clock brackets: `sample`, a sample's calls at once, `call`, each call alone, or
+/// `own`, each run of a benchmark that times itself; one too old to prints nothing.
+const PROFILES: &str = "swole profiles ";
+
+/// What a timed run prints, alone on a line, after `PROFILES`, when the harness's clock starts
+/// before a profile's events and stops after them, so all they record lies within its time; one
+/// too old to prints nothing. A line of its own, so a runner that predates it still reads
+/// `PROFILES` alone.
+const INSIDE: &str = "swole profile inside clock";
 
 /// How many times a benchmark that times itself runs its work, as a loop takes it:
 /// `for _ in iterations`.
@@ -81,6 +101,11 @@ const COUNTED_CALLS: u64 = 64;
 /// calls, or over each sample's, from `getrusage`.
 const RUSAGE: &str = "swole rusage ";
 
+/// What a timed run prints before the nanoseconds of wall clock its `swole rusage` line covers,
+/// which an older swole reads as the benchmark's own output.
+#[cfg(all(unix, target_pointer_width = "64"))]
+const WALL: &str = "swole wall ";
+
 /// What a run swole measures prints before the name of a benchmark beside which the process had
 /// another thread.
 const THREADED: &str = "swole threaded ";
@@ -118,7 +143,7 @@ mod macos;
 
 /// Runs every benchmark the program's `#[bench]` functions declare, or only the one
 /// `SWOLE_BENCH` names, each counted alone under Valgrind and once natively, or timed when
-/// `SWOLE_TIME` is set. Call it from a benchmark target's `main`.
+/// `SWOLE_TIME` is set; with `SWOLE_LIST=1`, only lists them. Call it from a benchmark target's `main`.
 pub fn main() {
 	if let Err(err) = run() {
 		eprintln!("swole: {err}");
@@ -152,6 +177,30 @@ fn run() -> Result<(), String> {
 		Some(value) if value == "1" => true,
 		Some(value) => return Err(format!("{TIME} is {}, not 1", value.to_string_lossy())),
 	};
+	match std::env::var_os(LIST) {
+		None => {}
+		Some(value) if value == "1" => {
+			if only.is_some() || timed {
+				return Err(format!("{LIST} lists every benchmark, and {ONLY} and {TIME} run one"));
+			}
+			if let Some(key) = [PROFILE, COUNTERS, INHERIT, ITERATIONS, HEAP]
+				.into_iter()
+				.find(|&key| std::env::var_os(key).is_some())
+			{
+				return Err(format!("{LIST} runs no benchmark, which {key} measures"));
+			}
+			// `cases` has already evaluated every benchmark's args and checked each name.
+			let mut out = std::io::stdout().lock();
+			// On a fresh line, as a record always starts, since a target's own output may not
+			// have ended one.
+			writeln!(out).map_err(|e| format!("cannot write to stdout: {e}"))?;
+			for name in cases.keys() {
+				writeln!(out, "{RAN}{name}").map_err(|e| format!("cannot write to stdout: {e}"))?;
+			}
+			return Ok(());
+		}
+		Some(value) => return Err(format!("{LIST} is {}, not 1", value.to_string_lossy())),
+	}
 	// What swole runs, it watches: whether other threads ran, and natively, what it used.
 	let watched = only.is_some();
 	if let Some(only) = only {
@@ -161,6 +210,17 @@ fn run() -> Result<(), String> {
 		cases = BTreeMap::from([(only, case)]);
 	} else if timed {
 		return Err(format!("{TIME} times one benchmark, which {ONLY} names"));
+	}
+	let profiled = match std::env::var_os(PROFILE) {
+		None => false,
+		Some(value) if value == "1" && timed => true,
+		Some(value) if value == "1" => {
+			return Err(format!("{PROFILE} profiles what {TIME} times, which it does not set"));
+		}
+		Some(value) => return Err(format!("{PROFILE} is {}, not 1", value.to_string_lossy())),
+	};
+	if profiled {
+		profiling()?;
 	}
 	if timed {
 		let (name, case) = cases.pop_first().expect("one case is left");
@@ -174,14 +234,15 @@ fn run() -> Result<(), String> {
 			};
 			Some(format!("\n{THROUGHPUT}{} {n} {name}{own}", throughput.unit))
 		});
-		return serve(
-			&name,
-			sampler,
-			throughput.unwrap_or_default(),
-			std::io::stdin().lock(),
-			std::io::stdout(),
-			true,
-		);
+		let mut first = throughput.unwrap_or_default();
+		if profiled {
+			first.push_str(&format!("\n{PROFILES}{}", sampler.window()));
+			// A benchmark that times itself has no clock of the harness's to start them inside.
+			if !sampler.self_timed() {
+				first.push_str(&format!("\n{INSIDE}"));
+			}
+		}
+		return serve(&name, sampler, first, std::io::stdin().lock(), std::io::stdout(), true);
 	}
 	let counters = split(COUNTERS)?;
 	let every_thread = match std::env::var_os(INHERIT) {
@@ -275,6 +336,12 @@ fn run() -> Result<(), String> {
 		if reaches == Some(false) {
 			record(format_args!("{ALLOCS}bypassed {name}"))?;
 		}
+		// Elsewhere no allocation interposer counts, so its counts are uninhabited.
+		#[cfg(not(unix))]
+		if let Some(never) = watch.allocs {
+			match never {}
+		}
+		#[cfg(unix)]
 		if let Some(allocs) = watch.allocs {
 			record(format_args!(
 				"{ALLOCS}{} {} {} {name}",
@@ -315,6 +382,19 @@ fn open((hardware, software): (usize, usize), every_thread: bool) -> Result<Coun
 		));
 	}
 	Counters::inherited(hardware, software, every_thread)
+}
+
+/// Has the timed parts start and stop the perf events swole opened, where there are any.
+#[cfg(target_os = "linux")]
+fn profiling() -> Result<(), String> {
+	__private::PROFILING.store(true, std::sync::atomic::Ordering::Relaxed);
+	Ok(())
+}
+
+/// Elsewhere swole opens none.
+#[cfg(not(target_os = "linux"))]
+fn profiling() -> Result<(), String> {
+	Err(format!("{PROFILE}: perf events are Linux's"))
 }
 
 /// The allocation interposer's controls, which swole preloaded.
@@ -423,15 +503,24 @@ fn serve(
 		let before_live = watch_threads && !reported_threaded && threads()? > 1;
 		let before_started = (watch_threads && !reported_threaded).then(started).flatten();
 		#[cfg(all(unix, target_pointer_width = "64"))]
-		let start = rusage::Usage::now();
+		let (window, start) = (std::time::Instant::now(), rusage::Usage::now());
 		let nanos = sampler.time(iterations);
-		// What the process used goes before the sample's line, which an older swole waits for,
-		// reading what precedes it as the benchmark's own output.
+		// What the process used, and over how long, goes before the sample's line, which an older
+		// swole waits for, reading what precedes it as the benchmark's own output.
 		#[cfg(all(unix, target_pointer_width = "64"))]
 		let used = {
+			// Both ends together, so no delay between them counts in one and not the other.
+			let (end, wall) = (rusage::Usage::now(), window.elapsed());
 			let mut used = rusage::Usage::default();
-			rusage::Usage::now().add_since(start, &mut used);
-			format!("\n{RUSAGE}{}", used.fields())
+			end.add_since(start, &mut used);
+			// The wall clock only where one clock times the whole sample: a step, setup, or drop
+			// between calls, or a benchmark's own timer, leaves the sample wider than its time, so
+			// how busy the sample kept the CPUs would not explain that time.
+			if sampler.window() == "sample" {
+				format!("\n{RUSAGE}{}\n{WALL}{}", used.fields(), wall.as_nanos())
+			} else {
+				format!("\n{RUSAGE}{}", used.fields())
+			}
 		};
 		#[cfg(not(all(unix, target_pointer_width = "64")))]
 		let used = "";
@@ -486,11 +575,8 @@ fn cases<'a>(
 	let mut cases = BTreeMap::new();
 	for bench in benches {
 		let base = bench.base();
-		let each = (bench.cases)();
-		if each.is_empty() {
-			return Err(format!("{base} has no args"));
-		}
-		for case in each {
+		// Empty args, such as a row the host lacks, are no cases.
+		for case in (bench.cases)() {
 			let name = match &case.arg {
 				Some(arg) => format!("{base}[{arg}]"),
 				None => base.clone(),
@@ -515,9 +601,6 @@ fn cases<'a>(
 			}
 			cases.insert(name, case);
 		}
-	}
-	if cases.is_empty() {
-		return Err("no function is marked #[bench]".to_owned());
 	}
 	Ok(cases)
 }
@@ -608,6 +691,8 @@ pub mod __private {
 		fn self_timed(&self) -> bool {
 			false
 		}
+		/// What its clock brackets, as a profile says: `sample`, `call`, or `own`.
+		fn window(&self) -> &'static str;
 	}
 
 	/// A deterministic, phase-free subset of `iterations` calls: every call when `iterations <=
@@ -891,6 +976,60 @@ pub mod __private {
 		}
 	}
 
+	/// Whether a timed part starts and stops the perf events swole opened to profile it.
+	#[cfg(target_os = "linux")]
+	pub(crate) static PROFILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+	/// Whether a profile's events run, which a sample checks once, so its timed parts are timed
+	/// as they would be without.
+	fn profiling() -> bool {
+		#[cfg(target_os = "linux")]
+		return PROFILING.load(std::sync::atomic::Ordering::Relaxed);
+		#[cfg(not(target_os = "linux"))]
+		false
+	}
+
+	/// Starts or stops the events a profile samples with, when it runs.
+	#[inline(always)]
+	fn profile(on: bool) {
+		#[cfg(target_os = "linux")]
+		if profiling() {
+			crate::perf::toggle(on);
+		}
+		#[cfg(not(target_os = "linux"))]
+		let _ = on;
+	}
+
+	/// Starts the clock around a timed part, then, when `PROFILED`, a profile's events, so all
+	/// they record lies within the time.
+	#[inline(always)]
+	fn clock<const PROFILED: bool>() -> Instant {
+		let start = Instant::now();
+		if PROFILED {
+			profile(true);
+		}
+		start
+	}
+
+	/// What the timed part `start` began took, after stopping a profile's events when `PROFILED`.
+	#[inline(always)]
+	fn since<const PROFILED: bool>(start: Instant) -> Duration {
+		if PROFILED {
+			profile(false);
+		}
+		start.elapsed()
+	}
+
+	/// What a benchmark that times itself returns, with a profile's events running around it,
+	/// which cannot start with its clock.
+	#[inline(always)]
+	fn own(call: impl FnOnce() -> Duration) -> u64 {
+		profile(true);
+		let elapsed = call();
+		profile(false);
+		nanos(elapsed)
+	}
+
 	/// The nanoseconds in `elapsed`, as a sample reports them.
 	fn nanos(elapsed: Duration) -> u64 {
 		u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
@@ -951,16 +1090,31 @@ pub mod __private {
 			calls
 		}
 
+		fn window(&self) -> &'static str {
+			if self.batched::<I, O>() { "sample" } else { "call" }
+		}
+
 		fn time(&mut self, iterations: u64) -> u64 {
+			if profiling() {
+				self.timed::<true>(iterations)
+			} else {
+				self.timed::<false>(iterations)
+			}
+		}
+	}
+
+	impl<I, O, M: FnMut() -> I, F: FnMut(I) -> O> Fresh<M, F> {
+		/// Times `iterations` calls, starting and stopping a profile's events when `PROFILED`.
+		fn timed<const PROFILED: bool>(&mut self, iterations: u64) -> u64 {
 			if self.batched::<I, O>() {
 				// Clones with nothing to drop, so one clock around every call, the clones built
 				// before it and their vector freed after it.
 				let mut inputs: Vec<I> = (0..iterations).map(|_| (self.make)()).collect();
-				let start = Instant::now();
+				let start = clock::<PROFILED>();
 				for input in inputs.drain(..) {
 					black_box((self.call)(input));
 				}
-				let elapsed = start.elapsed();
+				let elapsed = since::<PROFILED>(start);
 				drop(inputs);
 				return nanos(elapsed);
 			}
@@ -970,9 +1124,9 @@ pub mod __private {
 			let mut total = Duration::ZERO;
 			for _ in 0..iterations {
 				let input = (self.make)();
-				let start = Instant::now();
+				let start = clock::<PROFILED>();
 				let output = black_box((self.call)(input));
-				total += start.elapsed();
+				total += since::<PROFILED>(start);
 				drop(output);
 			}
 			nanos(total)
@@ -1017,14 +1171,33 @@ pub mod __private {
 			calls
 		}
 
+		fn window(&self) -> &'static str {
+			if self.before.is_none() && self.after.is_none() && !std::mem::needs_drop::<O>() {
+				"sample"
+			} else {
+				"call"
+			}
+		}
+
 		fn time(&mut self, iterations: u64) -> u64 {
+			if profiling() {
+				self.timed::<true>(iterations)
+			} else {
+				self.timed::<false>(iterations)
+			}
+		}
+	}
+
+	impl<I, O, F: FnMut(&mut I) -> O> Kept<I, F> {
+		/// Times `iterations` calls, starting and stopping a profile's events when `PROFILED`.
+		fn timed<const PROFILED: bool>(&mut self, iterations: u64) -> u64 {
 			if self.before.is_none() && self.after.is_none() && !std::mem::needs_drop::<O>() {
 				// No step and nothing to drop, so one clock around every call.
-				let start = Instant::now();
+				let start = clock::<PROFILED>();
 				for _ in 0..iterations {
 					black_box((self.call)(&mut self.input));
 				}
-				return nanos(start.elapsed());
+				return nanos(since::<PROFILED>(start));
 			}
 			// A step or a drop between calls, so a clock around each call: no output, such as a
 			// lock's guard, is still held when the next call runs.
@@ -1033,9 +1206,9 @@ pub mod __private {
 				if let Some(before) = &mut self.before {
 					before(&mut self.input);
 				}
-				let start = Instant::now();
+				let start = clock::<PROFILED>();
 				let output = black_box((self.call)(&mut self.input));
-				total += start.elapsed();
+				total += since::<PROFILED>(start);
 				drop(output);
 				if let Some(after) = &mut self.after {
 					after(&mut self.input);
@@ -1064,11 +1237,15 @@ pub mod __private {
 
 		fn time(&mut self, iterations: u64) -> u64 {
 			let input = (self.make)();
-			nanos((self.call)(input, Iterations(iterations)))
+			own(|| (self.call)(input, Iterations(iterations)))
 		}
 
 		fn self_timed(&self) -> bool {
 			true
+		}
+
+		fn window(&self) -> &'static str {
+			"own"
 		}
 	}
 
@@ -1089,11 +1266,15 @@ pub mod __private {
 		}
 
 		fn time(&mut self, iterations: u64) -> u64 {
-			nanos((self.call)(&mut self.input, Iterations(iterations)))
+			own(|| (self.call)(&mut self.input, Iterations(iterations)))
 		}
 
 		fn self_timed(&self) -> bool {
 			true
+		}
+
+		fn window(&self) -> &'static str {
+			"own"
 		}
 	}
 
@@ -1314,7 +1495,7 @@ mod tests {
 			name: "f",
 			cases: || each(Vec::<u8>::new(), |_| (None, nothing)),
 		}];
-		assert_eq!(cases(&empty).err().unwrap(), "benches/a.rs::f has no args");
+		assert!(cases(&empty).unwrap().is_empty());
 		// A count each call processes must be positive and fit a u64.
 		let nothing_processed = [Bench {
 			file: "benches/a.rs",
@@ -1326,7 +1507,8 @@ mod tests {
 			cases(&nothing_processed).err().unwrap(),
 			"benches/a.rs::f[0]: its bytes is not a positive count, which each call must process"
 		);
-		assert_eq!(cases(&[]).err().unwrap(), "no function is marked #[bench]");
+		// A target whose benchmarks are all compiled out, such as on another OS, lists none.
+		assert!(cases(&[]).unwrap().is_empty());
 	}
 
 	#[test]
@@ -1504,15 +1686,33 @@ mod tests {
 		let lines: Vec<&str> = rest.lines().filter(|line| !line.is_empty()).collect();
 		#[cfg(all(unix, target_pointer_width = "64"))]
 		{
+			// What the process used over each sample comes first, so an older swole reads it as the
+			// benchmark's own output; a benchmark's own timer covers less than the sample, so no
+			// wall clock comes with it.
 			assert_eq!(lines.len(), 4, "{out}");
 			assert_eq!([lines[1], lines[3]], ["swole sample 10", "swole sample 40"]);
-			// What the process used over each sample comes first, so an older swole reads it as the
-			// benchmark's own output.
 			for usage in [lines[0], lines[2]] {
 				let fields = usage.strip_prefix(RUSAGE).unwrap().split(' ');
 				let fields: Vec<u64> = fields.map(|n| n.parse().unwrap()).collect();
 				assert_eq!(fields.len(), 7, "{usage}");
 			}
+			// One clock around the whole sample says over how long.
+			let mut out = Vec::new();
+			serve(
+				"a",
+				kept((), |_| (), None, None),
+				String::new(),
+				"1\n".as_bytes(),
+				&mut out,
+				false,
+			)
+			.unwrap();
+			let out = String::from_utf8(out).unwrap();
+			let lines: Vec<&str> = out.lines().filter(|line| !line.is_empty()).collect();
+			assert_eq!(lines.len(), 3, "{out}");
+			assert!(lines[0].starts_with(RUSAGE), "{out}");
+			let wall: u64 = lines[1].strip_prefix(WALL).unwrap().parse().unwrap();
+			assert!(wall > 0, "{out}");
 		}
 		#[cfg(not(all(unix, target_pointer_width = "64")))]
 		assert_eq!(lines, ["swole sample 10", "swole sample 40"]);
