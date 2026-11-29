@@ -218,7 +218,9 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	// needs no privilege, so they keep the host's clock and randomness as its times do.
 	let heap = crate::heap::library(false)?;
 	if heap.is_none() {
-		eprintln!("swole: no allocation counts, since swole's allocation interposer is x86_64 Linux's");
+		eprintln!(
+			"swole: no allocation counts, since swole's allocation interposer runs on x86_64 Linux and macOS alone"
+		);
 	}
 	let work = work(Path::new("."))?;
 	let mut coin = Coin::seeded();
