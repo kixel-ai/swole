@@ -121,8 +121,10 @@ struct Side {
 	/// The repository's top, which the sources' paths are within.
 	top: PathBuf,
 	benchmark: Benchmark,
-	/// Whether another thread ran beside the benchmark, which Valgrind counts too.
+	/// Whether another thread ran beside the benchmark, which Valgrind counts too, and whether its
+	/// harness says, as CodSpeed's and older ones do not.
 	threaded: bool,
+	watched: bool,
 	/// The benchmark's own executable, which holds the code that disassembles.
 	elf: Elf,
 	/// What functions of that executable are called in the profile.
@@ -155,7 +157,8 @@ fn measure(dir: &Path, cargo: &[String], query: &str) -> Result<(String, Side), 
 		.into_iter()
 		.find(|benchmark| benchmark.name == name)
 		.ok_or(format!("{name} measured nothing"))?;
-	let threaded = crate::perf::threads(&profiled.stdout).get(&name) == Some(&true);
+	let threads = crate::perf::threads(&profiled.stdout);
+	let (threaded, watched) = (threads.get(&name) == Some(&true), threads.contains_key(&name));
 	let top = Command::new("git")
 		.args(["rev-parse", "--show-toplevel"])
 		.current_dir(&dir)
@@ -169,6 +172,7 @@ fn measure(dir: &Path, cargo: &[String], query: &str) -> Result<(String, Side), 
 		top,
 		benchmark,
 		threaded,
+		watched,
 		object: crate::callgrind::object(exe.to_str().ok_or("an executable's path is not UTF-8")?),
 		elf,
 	};
@@ -178,7 +182,7 @@ fn measure(dir: &Path, cargo: &[String], query: &str) -> Result<(String, Side), 
 		.detail
 		.values()
 		.flat_map(|hot| &hot.lines)
-		.filter(|((file, _), _)| file != "???")
+		.filter(|((file, _), _)| file != UNKNOWN)
 		.map(|(_, costs)| costs.ir())
 		.sum();
 	if known == 0 {
@@ -193,8 +197,8 @@ fn measure(dir: &Path, cargo: &[String], query: &str) -> Result<(String, Side), 
 /// An executable's function symbols and `.text`.
 struct Elf {
 	path: PathBuf,
-	/// Each function symbol's address, size, and demangled name, by address.
-	symbols: Vec<(u64, u64, String)>,
+	/// Each function symbol's address and size, by address.
+	symbols: Vec<(u64, u64)>,
 	/// The size of the `.text` section, all the code.
 	text: u64,
 }
@@ -204,16 +208,10 @@ impl Elf {
 		use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 		let data = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
 		let file = object::File::parse(&*data).map_err(|e| format!("{} is not an executable: {e}", path.display()))?;
-		let mut symbols: Vec<(u64, u64, String)> = file
+		let mut symbols: Vec<(u64, u64)> = file
 			.symbols()
 			.filter(|symbol| symbol.kind() == object::SymbolKind::Text && symbol.size() > 0)
-			.filter_map(|symbol| {
-				Some((
-					symbol.address(),
-					symbol.size(),
-					crate::profile::demangle(symbol.name().ok()?),
-				))
-			})
+			.map(|symbol| (symbol.address(), symbol.size()))
 			.collect();
 		symbols.sort();
 		let text = file.section_by_name(".text").map_or(0, |section| section.size());
@@ -226,8 +224,8 @@ impl Elf {
 
 	/// The symbol whose bytes hold `address`: its address and size.
 	fn symbol(&self, address: u64) -> Option<(u64, u64)> {
-		let i = self.symbols.partition_point(|&(start, _, _)| start <= address);
-		let &(start, size, _) = self.symbols.get(i.checked_sub(1)?)?;
+		let i = self.symbols.partition_point(|&(start, _)| start <= address);
+		let &(start, size) = self.symbols.get(i.checked_sub(1)?)?;
 		(address < start + size).then_some((start, size))
 	}
 }
@@ -246,47 +244,81 @@ impl Texts {
 		let path = Path::new(job.command.get_program());
 		*self.0.entry(path.to_owned()).or_insert_with(|| {
 			use object::{Object as _, ObjectSection as _};
-			let data = std::fs::read(path).ok()?;
-			let file = object::File::parse(&*data).ok()?;
+			// Reads the headers and not the whole file, which a build with debug info makes large.
+			let cache = object::read::ReadCache::new(std::fs::File::open(path).ok()?);
+			let file = object::File::parse(&cache).ok()?;
 			Some(file.section_by_name(".text")?.size())
 		})
 	}
 }
 
-/// One function of a profile: its self cost, and where its code is when it is the executable's.
+/// One function of a profile, or one of its copies in the executable: the self cost of the code at
+/// one symbol, and where it is when it is the executable's.
 struct Spot<'a> {
 	function: &'a Function,
+	/// Which copy of the function this is, the hottest first: a generic function monomorphized
+	/// more than once is one function to a profile and several symbols to the executable.
+	copy: usize,
 	costs: Costs,
 	hot: &'a Hot,
-	/// The function's symbol in the executable: its address and size.
+	/// The symbol the code is in: its address and size.
 	symbol: Option<(u64, u64)>,
 }
 
+impl Spot<'_> {
+	/// The function's name, and which copy it is when there is another.
+	fn name(&self) -> String {
+		match self.copy {
+			0 => self.function.name.clone(),
+			copy => format!("{} (copy {})", self.function.name, copy + 1),
+		}
+	}
+}
+
 impl Side {
-	/// Each function that ran, the most cycles first, ties by name.
+	/// Each function that ran, a spot for each symbol of the executable it ran in, the most cycles
+	/// first, ties by name.
 	fn spots(&self) -> Vec<Spot<'_>> {
-		let mut spots: Vec<Spot> = self
-			.benchmark
-			.functions
-			.iter()
-			.filter_map(|(function, &costs)| {
-				let hot = self.benchmark.detail.get(function)?;
-				let symbol = (function.object == self.object)
-					.then(|| hot.instrs.keys().next().and_then(|&at| self.elf.symbol(at)))
-					.flatten();
-				Some(Spot {
+		let mut spots = Vec::new();
+		for (function, hot) in &self.benchmark.detail {
+			let Some(&whole) = self.benchmark.functions.get(function) else {
+				continue;
+			};
+			if function.object != self.object {
+				spots.push(Spot {
 					function,
+					copy: 0,
+					costs: whole,
+					hot,
+					symbol: None,
+				});
+				continue;
+			}
+			let mut copies: BTreeMap<Option<(u64, u64)>, Costs> = BTreeMap::new();
+			for (&at, instr) in &hot.instrs {
+				copies.entry(self.elf.symbol(at)).or_default().add(&instr.costs);
+			}
+			let mut copies: Vec<Spot> = copies
+				.into_iter()
+				.map(|(symbol, costs)| Spot {
+					function,
+					copy: 0,
 					costs,
 					hot,
 					symbol,
 				})
-			})
-			.collect();
+				.collect();
+			copies.sort_by_key(|spot| std::cmp::Reverse(spot.costs.cycles()));
+			for (copy, spot) in copies.iter_mut().enumerate() {
+				spot.copy = copy;
+			}
+			spots.extend(copies);
+		}
 		spots.sort_by(|a, b| {
 			b.costs
 				.cycles()
 				.cmp(&a.costs.cycles())
-				.then_with(|| a.function.cmp(b.function))
+				.then_with(|| (a.function, a.copy).cmp(&(b.function, b.copy)))
 		});
 		spots
 	}
@@ -294,8 +326,8 @@ impl Side {
 	/// What `path` is called in the tables: within the repository, or under Rust's library or
 	/// a registry's crate, so a base's worktree and the working tree name a file alike.
 	fn shown(&self, path: &str) -> String {
-		if let Some(rest) = path.strip_prefix(self.top.to_str().unwrap_or_default()) {
-			return rest.trim_start_matches('/').to_owned();
+		if let Ok(rest) = Path::new(path).strip_prefix(&self.top) {
+			return rest.to_string_lossy().into_owned();
 		}
 		if let Some((_, rest)) = path.split_once("/lib/rustlib/src/rust/") {
 			return rest.to_owned();
@@ -310,20 +342,30 @@ impl Side {
 	}
 
 	/// Each source line's cost, summed over functions that share it, by shown path and line, with
-	/// the file as the profile names it and the first function that ran it.
+	/// the file as the profile names it; code with no source location is left out.
 	fn lines(&self) -> BTreeMap<(String, u64), Line<'_>> {
 		let mut lines: BTreeMap<(String, u64), Line> = BTreeMap::new();
-		for (function, hot) in &self.benchmark.detail {
-			for ((file, line), costs) in &hot.lines {
+		for hot in self.benchmark.detail.values() {
+			for ((file, line), costs) in hot.lines.iter().filter(|((file, _), _)| file != UNKNOWN) {
 				let entry = lines.entry((self.shown(file), *line)).or_insert_with(|| Line {
 					costs: Costs::default(),
 					file,
-					function: &function.name,
 				});
 				entry.costs.add(costs);
 			}
 		}
 		lines
+	}
+
+	/// The cost of code Callgrind knows no source file of, such as a library without debug info.
+	fn unlocated(&self) -> Costs {
+		let mut sum = Costs::default();
+		for ((file, _), costs) in self.benchmark.detail.values().flat_map(|hot| &hot.lines) {
+			if file == UNKNOWN {
+				sum.add(costs);
+			}
+		}
+		sum
 	}
 
 	/// The source text of line `line` of the file at `path`, trimmed, or nothing when it cannot be read.
@@ -347,8 +389,10 @@ impl Side {
 struct Line<'a> {
 	costs: Costs,
 	file: &'a str,
-	function: &'a str,
 }
+
+/// What Callgrind names the file of code with no debug info.
+const UNKNOWN: &str = "???";
 
 /// `value` with a comma between each three digits.
 fn group(value: u64) -> String {
@@ -386,9 +430,14 @@ fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String
 		moved(base.map(|base| base.benchmark.costs.cycles()), cycles),
 		moved(base.map(|base| base.benchmark.costs.ir()), instructions)
 	);
-	if head.threaded || base.is_some_and(|base| base.threaded) {
+	let sides: Vec<&Side> = std::iter::once(head).chain(base).collect();
+	if sides.iter().any(|side| side.threaded) {
 		out.push_str(
 			"Another thread ran beside the benchmark, whose work Valgrind counts too: these costs can move between runs.\n\n",
+		);
+	} else if sides.iter().any(|side| !side.watched) {
+		out.push_str(
+			"The benchmark's harness does not say whether another thread ran beside it, so these costs, from one run, may move between runs.\n\n",
 		);
 	}
 	let mut cache: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
@@ -397,13 +446,25 @@ fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String
 		out.push_str("\nLines compare by number, so lines the change moved read as changed.\n");
 	}
 	source(&mut out, base, head, &mut cache);
+	let (now, was) = (head.unlocated(), base.map(Side::unlocated));
+	if now.ir() > 0 || was.is_some_and(|was| was.ir() > 0) {
+		let _ = writeln!(
+			out,
+			"\nCode with no known source file, such as a library's, cost {} cycles and {} instructions, \
+			 which no line above counts.",
+			moved(was.map(|was| was.cycles()), now.cycles()),
+			moved(was.map(|was| was.ir()), now.ir()),
+		);
+	}
 	let spots = head.spots();
 	let base_spots = base.map(Side::spots);
 	for spot in spots.iter().filter(|spot| spot.symbol.is_some()).take(DISASSEMBLED) {
 		let after = disassemble(head, spot)?;
-		let before = base_spots
-			.as_ref()
-			.and_then(|spots| spots.iter().find(|other| other.function == spot.function));
+		let before = base_spots.as_ref().and_then(|spots| {
+			spots
+				.iter()
+				.find(|other| (other.function, other.copy) == (spot.function, spot.copy) && other.symbol.is_some())
+		});
 		match (base, before) {
 			(Some(base), Some(before)) => {
 				let was = disassemble(base, before)?;
@@ -420,56 +481,54 @@ fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String
 
 /// Tables the hottest functions, by self cost, with each one's code size.
 fn functions(out: &mut String, base: Option<&Side>, head: &Side) {
+	type Key<'a> = (&'a Function, usize);
+	fn index<'a>(spots: &'a [Spot<'a>]) -> BTreeMap<Key<'a>, &'a Spot<'a>> {
+		spots.iter().map(|spot| ((spot.function, spot.copy), spot)).collect()
+	}
 	let spots = head.spots();
 	let base_spots = base.map(Side::spots);
-	let find = |spots: &[Spot], function: &Function| -> Option<(Costs, Option<u64>)> {
-		spots
-			.iter()
-			.find(|spot| spot.function == function)
-			.map(|spot| (spot.costs, spot.symbol.map(|(_, size)| size)))
-	};
-	// The hottest of either side.
-	let mut rows: Vec<&Function> = spots.iter().map(|spot| spot.function).collect();
-	if let Some(base_spots) = &base_spots {
-		for spot in base_spots.iter().take(FUNCTIONS) {
-			if !rows.contains(&spot.function) {
-				rows.push(spot.function);
-			}
+	let (now, was) = (index(&spots), base_spots.as_deref().map(index));
+	// The hottest of either side, which `spots` already sorts.
+	let mut rows: Vec<Key> = spots
+		.iter()
+		.take(FUNCTIONS)
+		.map(|spot| (spot.function, spot.copy))
+		.collect();
+	for spot in base_spots.iter().flatten().take(FUNCTIONS) {
+		let key = (spot.function, spot.copy);
+		if !rows.contains(&key) {
+			rows.push(key);
 		}
 	}
-	let cycles_of = |function: &Function| {
-		let head = find(&spots, function).map_or(0, |(costs, _)| costs.cycles());
-		let base = base_spots
-			.as_ref()
-			.and_then(|spots| find(spots, function))
-			.map_or(0, |(costs, _)| costs.cycles());
-		head.max(base)
+	let cycles_of = |key: &Key| {
+		let of = |index: &BTreeMap<Key, &Spot>| index.get(key).map_or(0, |spot| spot.costs.cycles());
+		of(&now).max(was.as_ref().map_or(0, of))
 	};
-	rows.sort_by_key(|function| std::cmp::Reverse(cycles_of(function)));
+	rows.sort_by_key(|key| std::cmp::Reverse(cycles_of(key)));
 	rows.truncate(FUNCTIONS);
 	let _ = writeln!(
 		out,
 		"Hottest functions by self cost, and their code size in the benchmark's executable:\n\n\
 		 | function | cycles | instructions | code bytes |\n|---|---:|---:|---:|"
 	);
-	for function in rows {
-		let now = find(&spots, function);
-		let was = base_spots.as_ref().and_then(|spots| find(spots, function));
-		let side = |pick: &dyn Fn((Costs, Option<u64>)) -> Option<u64>| -> String {
-			match (was.and_then(pick), now.and_then(pick)) {
+	for key in rows {
+		let (is, was) = (now.get(&key), was.as_ref().and_then(|was| was.get(&key)));
+		let side = |pick: &dyn Fn(&Spot) -> Option<u64>| -> String {
+			match (was.and_then(|spot| pick(spot)), is.and_then(|spot| pick(spot))) {
 				(was, Some(now)) if base.is_some() => moved(was, now),
 				(Some(was), None) => format!("{} → gone", group(was)),
 				(_, Some(now)) => group(now),
 				(None, None) => "n/a".to_owned(),
 			}
 		};
+		let name = is.or(was).map_or(String::new(), |spot| spot.name());
 		let _ = writeln!(
 			out,
 			"| {} | {} | {} | {} |",
-			function.name.replace('|', "\\|"),
-			side(&|(costs, _)| Some(costs.cycles())),
-			side(&|(costs, _)| Some(costs.ir())),
-			side(&|(_, size)| size),
+			name.replace('|', "\\|"),
+			side(&|spot| Some(spot.costs.cycles())),
+			side(&|spot| Some(spot.costs.ir())),
+			side(&|spot| spot.symbol.map(|(_, size)| size)),
 		);
 	}
 	let text = |side: &Side| side.elf.text;
@@ -510,13 +569,9 @@ fn source(out: &mut String, base: Option<&Side>, head: &Side, cache: &mut BTreeM
 	);
 	for key in keys {
 		let (file, line) = key;
-		// Where the line is, and what is there: its file's text, or for code with none, its function.
+		// Where the line is, and what is there.
 		let found = now.get(key).or_else(|| was.as_ref().and_then(|was| was.get(key)));
-		let text = match found {
-			Some(found) if file == "???" => format!("in {}", found.function),
-			Some(found) => Side::source(cache, found.file, *line),
-			None => String::new(),
-		};
+		let text = found.map_or(String::new(), |found| Side::source(cache, found.file, *line));
 		let show = |pick: fn(&Costs) -> u64| {
 			let of = |lines: &Lines| lines.get(key).map_or(0, |line| pick(&line.costs));
 			match &was {
@@ -571,6 +626,19 @@ fn disassemble(side: &Side, spot: &Spot) -> Result<Vec<Insn>, String> {
 	if insns.is_empty() {
 		return Err(format!("{OBJDUMP} listed no instruction at {start:#x}"));
 	}
+	// Every instruction the profile costs is one the disassembly has, or one of them was misread.
+	let ran: u64 = insns
+		.iter()
+		.filter_map(|insn| spot.hot.instrs.get(&insn.address))
+		.map(|instr| instr.costs.ir())
+		.sum();
+	if ran != spot.costs.ir() {
+		return Err(format!(
+			"the profile of {} ran {} instructions at addresses {OBJDUMP} lists {ran} of",
+			spot.name(),
+			spot.costs.ir()
+		));
+	}
 	Ok(insns)
 }
 
@@ -583,27 +651,44 @@ fn shown(text: &str) -> String {
 	}
 }
 
-/// An instruction as the same instruction reads wherever it sits: its absolute targets and
-/// symbols removed, which a function's moving shifts.
+/// The symbol objdump names in `text`, `<name+0x10>` as `name`, which another build moves the
+/// offset of but not the name.
+fn symbol(text: &str) -> Option<&str> {
+	let (start, end) = (text.find('<')?, text.rfind('>')?);
+	let name = text.get(start + 1..end)?;
+	Some(match name.rsplit_once("+0x") {
+		Some((name, offset)) if offset.bytes().all(|b| b.is_ascii_hexdigit()) => name,
+		_ => name,
+	})
+}
+
+/// An instruction as the same instruction reads wherever it sits: its absolute addresses and
+/// displacements removed, which a function's moving shifts, but the functions it calls and the
+/// symbols it loads kept, which a change of either is.
 fn normal(text: &str) -> String {
-	let text = text.split(['#', '<']).next().unwrap_or(text).trim_end();
-	let mut parts = text.splitn(2, char::is_whitespace);
+	let (body, comment) = text.split_once('#').unwrap_or((text, ""));
+	let body = body.trim_end();
+	let operands = body.split(" <").next().unwrap_or(body).trim_end();
+	let mut parts = operands.splitn(2, char::is_whitespace);
 	let mnemonic = parts.next().unwrap_or_default();
-	let operands = parts.next().unwrap_or_default().trim();
-	// A branch's or call's target is a bare address.
-	let target = !operands.is_empty() && operands.chars().all(|c| c.is_ascii_hexdigit());
-	if target {
-		return format!("{mnemonic} <target>");
+	let rest = parts.next().unwrap_or_default().trim();
+	// A branch's or call's target is a bare address, a place in this function when it names none.
+	if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_hexdigit()) {
+		return format!("{mnemonic} <{}>", symbol(body).unwrap_or("here"));
 	}
 	// A displacement from the instruction pointer moves with whatever the function moved past.
-	match text.find("(%rip)") {
+	let operands = match operands.find("(%rip)") {
 		Some(end) => {
-			let start = text[..end]
+			let start = operands[..end]
 				.rfind(|c: char| !(c.is_ascii_hexdigit() || c == 'x' || c == '-'))
 				.map_or(0, |at| at + 1);
-			format!("{}{}", &text[..start], &text[end..])
+			format!("{}{}", &operands[..start], &operands[end..])
 		}
-		None => text.to_owned(),
+		None => operands.to_owned(),
+	};
+	match symbol(comment) {
+		Some(name) => format!("{operands} # <{name}>"),
+		None => operands,
 	}
 }
 
@@ -619,7 +704,7 @@ fn listing(out: &mut String, side: &Side, spot: &Spot, insns: Vec<Insn>, new: bo
 	let _ = writeln!(
 		out,
 		"\n{} ({} code bytes{}):\n\n```",
-		spot.function.name,
+		spot.name(),
 		group(size),
 		if new { ", new" } else { "" }
 	);
@@ -724,7 +809,7 @@ fn diff(
 	let _ = writeln!(
 		out,
 		"\n{}: {} code bytes, {} instructions, {} cycles",
-		spot.function.name,
+		spot.name(),
 		moved(Some(sizes(base_spot)), sizes(spot)),
 		moved(Some(before.len() as u64), after.len() as u64),
 		moved(Some(base_spot.costs.cycles()), spot.costs.cycles()),
@@ -801,20 +886,30 @@ mod tests {
 
 	#[test]
 	fn reads_an_instruction_alike_wherever_it_sits() {
-		assert_eq!(normal("jmp    1c4a0 <loops::sum+0xb0>"), "jmp <target>");
-		assert_eq!(normal("call   1d400 <__rust_alloc>"), "call <target>");
-		assert_eq!(normal("jne    1c4a0"), "jne <target>");
+		// A place in the function has no name; a callee keeps its own, less any offset.
+		assert_eq!(normal("jmp    1c4a0 <loops::sum+0xb0>"), "jmp <loops::sum>");
+		assert_eq!(normal("jne    1c4a0"), "jne <here>");
+		assert_eq!(normal("call   1d400 <__rust_alloc>"), "call <__rust_alloc>");
+		assert_ne!(normal("call   1d400 <a::grow>"), normal("call   1e200 <b::sort>"));
+		assert_eq!(normal("call   1d400 <a::grow>"), normal("call   1f990 <a::grow>"));
+		// A load keeps the symbol it reads, but not where it is or how far.
 		assert_eq!(
+			normal("lea    0x2f6e(%rip),%rax        # 4f3a0 <x+0x10>"),
+			"lea    (%rip),%rax # <x>"
+		);
+		assert_ne!(
 			normal("lea    0x2f6e(%rip),%rax        # 4f3a0 <x>"),
-			"lea    (%rip),%rax"
+			normal("lea    0x2f6e(%rip),%rax        # 4f3a0 <y>")
 		);
 		assert_eq!(normal("movdqa -0x157fc(%rip),%xmm0"), "movdqa (%rip),%xmm0");
-		assert_eq!(normal("call   *0x562f5(%rip)"), "call   *(%rip)");
+		assert_eq!(
+			normal("call   *0x562f5(%rip)        # 726f0 <_DYNAMIC+0x250>"),
+			"call   *(%rip) # <_DYNAMIC>"
+		);
 		assert_eq!(normal("mov    %rax,%rbx"), "mov    %rax,%rbx");
 		assert_eq!(normal("ret"), "ret");
 		// An immediate is no target.
 		assert_eq!(normal("mov    $0xdead,%eax"), "mov    $0xdead,%eax");
-		// But a bare `add` of hex digits would read as one: objdump prints no such operand.
 		assert_eq!(normal("nop"), "nop");
 	}
 
@@ -841,11 +936,7 @@ mod tests {
 	fn finds_the_symbol_holding_an_address() {
 		let elf = Elf {
 			path: PathBuf::new(),
-			symbols: vec![
-				(0x100, 0x20, "a".into()),
-				(0x120, 0x10, "b".into()),
-				(0x200, 0x8, "c".into()),
-			],
+			symbols: vec![(0x100, 0x20), (0x120, 0x10), (0x200, 0x8)],
 			text: 0,
 		};
 		assert_eq!(elf.symbol(0x100), Some((0x100, 0x20)));
@@ -866,5 +957,55 @@ mod tests {
 		assert!(arguments(&args(&[])).is_err());
 		assert!(arguments(&args(&["--out", "x"])).is_err());
 		assert!(arguments(&args(&["a", "b", "c"])).is_err());
+	}
+
+	#[test]
+	fn splits_a_function_monomorphized_twice_into_a_spot_each() {
+		use crate::callgrind::Instr;
+		let function = Function {
+			name: "fold".to_owned(),
+			object: "bench".to_owned(),
+		};
+		let ir = |n: u64| {
+			let mut costs = Costs::default();
+			costs.0[0] = n;
+			costs
+		};
+		let instr = |n: u64| Instr {
+			costs: ir(n),
+			at: ("a.rs".to_owned(), 1),
+		};
+		// Two copies at 0x100 and 0x200, the later hotter; one more address in no symbol.
+		let hot = Hot {
+			instrs: [(0x100, instr(5)), (0x204, instr(9)), (0x900, instr(1))].into(),
+			lines: BTreeMap::new(),
+		};
+		let side = Side {
+			top: PathBuf::new(),
+			benchmark: Benchmark {
+				name: "b".to_owned(),
+				costs: ir(15),
+				functions: [(function.clone(), ir(15))].into(),
+				detail: [(function, hot)].into(),
+			},
+			threaded: false,
+			watched: true,
+			elf: Elf {
+				path: PathBuf::new(),
+				symbols: vec![(0x100, 0x20), (0x200, 0x20)],
+				text: 0,
+			},
+			object: "bench".to_owned(),
+		};
+		let spots = side.spots();
+		let seen: Vec<_> = spots
+			.iter()
+			.map(|spot| (spot.copy, spot.symbol, spot.costs.ir()))
+			.collect();
+		assert_eq!(
+			seen,
+			[(0, Some((0x200, 0x20)), 9), (1, Some((0x100, 0x20)), 5), (2, None, 1)]
+		);
+		assert_eq!(spots[1].name(), "fold (copy 2)");
 	}
 }
