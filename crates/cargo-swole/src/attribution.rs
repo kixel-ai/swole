@@ -1,11 +1,13 @@
 //! Where a benchmark's change happened: the functions whose own cost moved most, from the
-//! per-function costs of the Callgrind profiles sim already reads.
+//! per-function costs of the Callgrind profiles sim already reads, and the sites whose
+//! allocations moved its allocations most.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use crate::Counts;
 use crate::callgrind::{Costs, Function, Functions};
+use crate::sites::Site;
 
 /// The most functions shown for one measure of one benchmark.
 const MOST: usize = 5;
@@ -77,6 +79,93 @@ pub fn table(before: &Counts, after: &Counts, names: &[String]) -> String {
 	out
 }
 
+/// For each of `names`, in their order, that both sides found the allocation sites of and whose
+/// allocations changed, the sites whose allocations moved them most, a Markdown table; empty when
+/// no benchmark has any.
+///
+/// The sites partition a benchmark's allocations, as the allocation pass counted them for a call
+/// no other thread ran beside. A sampled benchmark is marked, since its sites, from its first
+/// run alone, may move with the scheduler against the median.
+pub fn sites(before: &Counts, after: &Counts, names: &[String]) -> String {
+	let mut out = String::new();
+	for name in names {
+		let (Some(base), Some(head)) = (before.sites.get(name), after.sites.get(name)) else {
+			continue;
+		};
+		let sampled = |counts: &Counts| {
+			counts.details.get(name).is_some_and(|details| {
+				details
+					.iter()
+					.any(|measure| measure.name == "alloc_count" && measure.spread.is_some())
+			})
+		};
+		let shown = name.replace('|', "\\|");
+		let shown = if sampled(before) || sampled(after) {
+			format!("{shown} (first run)")
+		} else {
+			shown
+		};
+		let was: u64 = base.values().sum();
+		for Row {
+			function,
+			before,
+			after,
+		} in shifted(base, head)
+		{
+			if out.is_empty() {
+				out.push_str(
+					"\nSites behind each allocation change, each the first function on the allocation's stack in the \
+					 workspace's own crates, else outside the allocator and Rust's standard library, and what it \
+					 called, up to five for each benchmark:\n\n\
+					 | benchmark | site | base | head | change (of benchmark) |\n\
+					 |---|---|---:|---:|---:|\n",
+				);
+			}
+			let change = after as i128 - before as i128;
+			let share = if was == 0 {
+				String::new()
+			} else {
+				format!(" ({:+.2}%)", change as f64 / was as f64 * 100.0)
+			};
+			writeln!(out, "| {shown} | {function} | {before} | {after} | {change:+}{share} |")
+				.expect("a String takes every write");
+		}
+	}
+	out
+}
+
+/// What a row of a table names, among every one either side has.
+pub trait Label: Ord {
+	/// Its name in Markdown, escaped for a cell.
+	fn label(&self, all: &BTreeSet<&Self>) -> String;
+}
+
+impl Label for Function {
+	/// Its name in backticks, with its object when another object defines the same name.
+	fn label(&self, all: &BTreeSet<&Self>) -> String {
+		let ambiguous = all
+			.iter()
+			.any(|other| other.name == self.name && other.object != self.object);
+		let name = if ambiguous {
+			format!("{} ({})", self.name, self.object)
+		} else {
+			self.name.clone()
+		};
+		format!("`{}`", name.replace('|', "\\|"))
+	}
+}
+
+impl Label for Site {
+	/// Its function, then what it called, each in backticks.
+	fn label(&self, _: &BTreeSet<&Self>) -> String {
+		format!(
+			"`{}` → `{}`",
+			self.function.replace('|', "\\|"),
+			self.calling.replace('|', "\\|")
+		)
+	}
+}
+
 /// A cost a function's row reports: sim's exact counts, or bench's sampled cycles a call.
 pub trait Cost: Copy + PartialOrd + std::iter::Sum + std::ops::Add<Output = Self> {
 	/// How far apart `self` and `other` are.
@@ -95,11 +184,11 @@ impl Cost for f64 {
 	}
 }
 
-/// A function behind a benchmark's change, as its table row names it, with its base and head cost.
+/// A function or site behind a benchmark's change, as its table row names it, with its base and
+/// head cost.
 #[derive(Debug, PartialEq)]
 pub struct Row<C> {
-	/// Its name in backticks, escaped for a Markdown cell, with its object when another object
-	/// defines the same name, and marked when one side lacks it entirely.
+	/// Its [`Label`], marked when one side lacks it entirely.
 	pub function: String,
 	pub before: C,
 	pub after: C,
@@ -109,13 +198,12 @@ pub struct Row<C> {
 /// at least [`LEAST`] and at most [`MOST`], and past the least only until they explain the
 /// majority of the benchmark's change. Empty when the benchmark's cost, its functions' added,
 /// did not move.
-pub fn shifted<C: Cost>(base: &BTreeMap<Function, C>, head: &BTreeMap<Function, C>) -> Vec<Row<C>> {
+pub fn shifted<K: Label, C: Cost>(base: &BTreeMap<K, C>, head: &BTreeMap<K, C>) -> Vec<Row<C>> {
 	let (was, now): (C, C) = (base.values().copied().sum(), head.values().copied().sum());
-	let names: BTreeSet<&Function> = base.keys().chain(head.keys()).collect();
+	let names: BTreeSet<&K> = base.keys().chain(head.keys()).collect();
 	let zero = was.gap(was);
-	let value =
-		|functions: &BTreeMap<Function, C>, function: &Function| functions.get(function).copied().unwrap_or(zero);
-	let mut moved: Vec<(&Function, C, C)> = names
+	let value = |functions: &BTreeMap<K, C>, function: &K| functions.get(function).copied().unwrap_or(zero);
+	let mut moved: Vec<(&K, C, C)> = names
 		.iter()
 		.map(|&function| (function, value(base, function), value(head, function)))
 		// What moved with the benchmark; a function that moved against it only offset some.
@@ -147,17 +235,8 @@ pub fn shifted<C: Cost>(base: &BTreeMap<Function, C>, head: &BTreeMap<Function, 
 			(_, false) => " (not in head)",
 			_ => "",
 		};
-		// A name two objects define is shown with its object, to tell them apart.
-		let ambiguous = names
-			.iter()
-			.any(|other| other.name == function.name && other.object != function.object);
-		let name = if ambiguous {
-			format!("{} ({})", function.name, function.object)
-		} else {
-			function.name.clone()
-		};
 		shown.push(Row {
-			function: format!("`{}`{kind}", name.replace('|', "\\|")),
+			function: format!("{}{kind}", function.label(&names)),
 			before,
 			after,
 		});
@@ -205,7 +284,10 @@ mod tests {
 			details: BTreeMap::new(),
 			throughput: BTreeMap::new(),
 			text: BTreeMap::new(),
+			env: BTreeMap::new(),
+			files: BTreeMap::new(),
 			functions: BTreeMap::from([("bench".to_owned(), functions(costs))]),
+			sites: BTreeMap::new(),
 		};
 		(counter(base), counter(head))
 	}
@@ -278,5 +360,51 @@ mod tests {
 		let table = table(&before, &after, &every(&before));
 		assert!(table.contains("| bench (first run) |"), "{table}");
 		assert!(!table.contains("| other"), "{table}");
+	}
+
+	/// A benchmark's sites, each `function>calling` with its allocations.
+	fn located(sites: &[(&str, u64)]) -> crate::sites::Sites {
+		sites
+			.iter()
+			.map(|(site, allocations)| {
+				let (function, calling) = site.split_once('>').unwrap();
+				let site = Site {
+					function: function.to_owned(),
+					calling: calling.to_owned(),
+				};
+				(site, *allocations)
+			})
+			.collect()
+	}
+
+	#[test]
+	fn names_the_sites_behind_an_allocation_change_and_marks_a_sampled_one() {
+		let (mut before, mut after) = sides(&[("a", 1)], &[("a", 1)]);
+		before
+			.sites
+			.insert("bench".to_owned(), located(&[("a::fill>push", 8), ("a::keep>new", 2)]));
+		after.sites.insert(
+			"bench".to_owned(),
+			located(&[("a::fill>push", 8), ("a::keep>new", 5), ("a::copy>clone", 1)]),
+		);
+		let table = sites(&before, &after, &every(&before));
+		assert!(
+			table.contains("| bench | `a::keep` → `new` | 2 | 5 | +3 (+30.00%) |"),
+			"{table}"
+		);
+		assert!(
+			table.contains("| bench | `a::copy` → `clone` (not in base) | 0 | 1 | +1 (+10.00%) |"),
+			"{table}"
+		);
+		assert!(!table.contains("a::fill"), "{table}");
+		// The sites of a sampled benchmark's are its first run's.
+		let mut sampled = crate::Measure::new("alloc_count", 10.0, "allocations");
+		sampled.spread = Some((9.0, 11.0));
+		after.details.insert("bench".to_owned(), vec![sampled]);
+		assert!(sites(&before, &after, &every(&before)).contains("| bench (first run) |"));
+		// Unchanged, or found on one side alone, prints nothing.
+		assert_eq!(sites(&before, &before, &every(&before)), "");
+		after.sites.clear();
+		assert_eq!(sites(&before, &after, &every(&before)), "");
 	}
 }

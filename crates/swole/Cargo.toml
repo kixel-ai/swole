@@ -5,12 +5,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-# A git dependency until first publish.
-publish = false
+keywords = ["benchmark", "valgrind", "callgrind", "perf"]
+categories = ["development-tools::profiling"]
 
 [dependencies]
 inventory = "0.3.25"
-swole-macros = { path = "../swole-macros" }
+# Pinned exactly: the attribute expands to the harness's private items, which no semver covers.
+swole-macros = { version = "=0.1.0", path = "../swole-macros" }
 
 [[bench]]
 name = "fixture"

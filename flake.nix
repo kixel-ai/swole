@@ -61,7 +61,7 @@
             }).buildRustPackage
               {
                 pname = "cargo-swole";
-                version = "0.0.0";
+                version = (lib.importTOML ./Cargo.toml).workspace.package.version;
                 src = lib.fileset.toSource {
                   root = ./.;
                   fileset = lib.fileset.unions [
