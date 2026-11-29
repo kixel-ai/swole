@@ -5,7 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
+# Its own docs are a line; the harness's say what the attribute takes.
+readme = "../swole/README.md"
+keywords = ["benchmark"]
+categories = ["development-tools::profiling"]
 
 [lib]
 proc-macro = true
