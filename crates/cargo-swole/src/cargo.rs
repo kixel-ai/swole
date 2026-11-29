@@ -307,37 +307,44 @@ pub(crate) fn rustflags(
 	cargo.env("CARGO_ENCODED_RUSTFLAGS", flags.around(existing.clone()).join("\x1f"));
 	let resolved = resolved(dir, args, env, &existing)?;
 	Ok(HostFlags {
-		flags: without_workspace_remaps(&existing),
+		flags: without_workspace_remaps(&existing, &flags.fallback),
 		resolved,
 	})
 }
 
-/// `flags` less the remaps of a checkout's path to [`WORKSPACE`], which mbx gives where it is on:
-/// they build the bytes swole's own remap does, so a host with one and a host without, or two
-/// checkouts at different paths, share a fingerprint.
-fn without_workspace_remaps(flags: &[String]) -> Vec<String> {
+/// `flags` less the remaps that repeat one of swole's own `fallback`, which mbx gives for the
+/// workspace root where it is on: they build the bytes swole's does, so a host with one and a host
+/// without, or two checkouts at different paths, share a fingerprint. A repeat stays once another
+/// remap precedes it, since rustc takes the last remap that matches a path and the repeat would
+/// override that one where swole's own, first, does not. Any other remap stays, a relative one
+/// such as `benches=${workspace}` included, which can change what `file!()` records.
+fn without_workspace_remaps(flags: &[String], fallback: &[String]) -> Vec<String> {
 	const REMAP: &str = "--remap-path-prefix";
-	let to_workspace = |value: &str| value.ends_with(&format!("={WORKSPACE}"));
+	let own: Vec<&str> = fallback
+		.iter()
+		.filter_map(|flag| flag.strip_prefix(REMAP)?.strip_prefix('='))
+		.collect();
 	let mut kept = Vec::new();
+	let mut other = false;
 	let mut rest = flags.iter();
 	while let Some(flag) = rest.next() {
-		if flag
-			.strip_prefix(REMAP)
-			.and_then(|value| value.strip_prefix('='))
-			.is_some_and(to_workspace)
-		{
-			continue;
-		}
-		if flag == REMAP {
+		let (value, second) = if flag == REMAP {
 			let value = rest.next();
-			if value.is_some_and(|value| to_workspace(value)) {
-				continue;
-			}
+			(value.map(String::as_str), value)
+		} else {
+			(flag.strip_prefix(REMAP).and_then(|value| value.strip_prefix('=')), None)
+		};
+		let Some(value) = value else {
 			kept.push(flag.clone());
-			kept.extend(value.cloned());
+			kept.extend(second.cloned());
+			continue;
+		};
+		if !other && own.contains(&value) {
 			continue;
 		}
+		other = true;
 		kept.push(flag.clone());
+		kept.extend(second.cloned());
 	}
 	kept
 }
@@ -1145,22 +1152,24 @@ fn build_target(
 			Some(_) => return Err("build.target is not a string or a list of strings".to_owned()),
 		}
 	}
-	// Cargo's `host-tuple` names the host's triple.
-	let host = || {
-		let version = rustc(dir, env, config, &["-vV"])?;
-		let host = version.lines().find_map(|line| line.strip_prefix("host: "));
-		host.map(str::to_owned)
-			.ok_or_else(|| "rustc -vV names no host".to_owned())
+	let host = |program: &Path, version: Result<String, String>| {
+		let host = version?
+			.lines()
+			.find_map(|line| line.strip_prefix("host: ").map(str::to_owned));
+		host.ok_or_else(|| format!("{} -vV names no host", program.display()))
 	};
+	// Cargo's `host-tuple` names its own host's triple, which is `cargo -vV`'s.
 	for target in &mut targets {
 		if target == "host-tuple" {
-			*target = host()?;
+			let cargo = PathBuf::from(env.get("CARGO").map_or("cargo", String::as_str));
+			*target = host(&cargo, command(&cargo, dir, &["-vV"]))?;
 		}
 	}
 	targets.sort();
 	targets.dedup();
 	match targets.as_slice() {
-		[] => host(),
+		// What the compiler builds for, absent a target.
+		[] => host(&rustc_program(dir, env, config), rustc(dir, env, config, &["-vV"])),
 		[target] => Ok(target.clone()),
 		_ => Err(format!(
 			"the build is for {} targets, each with rustflags of its own that swole would not merge: build for one",
@@ -1199,22 +1208,26 @@ fn rustc_program(dir: &Path, env: &BTreeMap<String, String>, config: &Config) ->
 
 /// What the compiler Cargo builds with prints on stdout for `args`, run in `dir`.
 fn rustc(dir: &Path, env: &BTreeMap<String, String>, config: &Config, args: &[&str]) -> Result<String, String> {
-	let rustc = &rustc_program(dir, env, config);
-	let output = Command::new(rustc)
+	command(&rustc_program(dir, env, config), dir, args)
+}
+
+/// What `program` prints on stdout for `args`, run in `dir`.
+fn command(program: &Path, dir: &Path, args: &[&str]) -> Result<String, String> {
+	let output = Command::new(program)
 		.args(args)
 		.current_dir(dir)
 		.output()
-		.map_err(|e| format!("cannot run {}: {e}", rustc.display()))?;
+		.map_err(|e| format!("cannot run {}: {e}", program.display()))?;
 	if !output.status.success() {
 		return Err(format!(
 			"{} {} failed ({}): {}",
-			rustc.display(),
+			program.display(),
 			args.join(" "),
 			output.status,
 			String::from_utf8_lossy(&output.stderr).trim()
 		));
 	}
-	String::from_utf8(output.stdout).map_err(|_| format!("{} printed output not UTF-8", rustc.display()))
+	String::from_utf8(output.stdout).map_err(|_| format!("{} printed output not UTF-8", program.display()))
 }
 
 /// The manifest Cargo args select, when they name one.
@@ -2039,26 +2052,35 @@ mod tests {
 	}
 
 	#[test]
-	fn leaves_the_remaps_of_a_checkout_out_of_the_hosts_flags() {
+	fn leaves_the_remaps_of_the_workspace_root_out_of_the_hosts_flags() {
 		let flags = |flags: &[&str]| flags.iter().map(|flag| (*flag).to_owned()).collect::<Vec<_>>();
-		let kept = without_workspace_remaps(&flags(&[
-			"--remap-path-prefix=/home/a/moq=${workspace}",
-			"-Ctarget-cpu=native",
-			"--remap-path-prefix",
-			"/home/a/moq=${workspace}",
-			"--remap-path-prefix=/home/a/moq=/src",
-			"--remap-path-prefix",
-			"/home/a/moq=/other",
-		]));
+		let own = flags(&["--remap-path-prefix=/home/a/moq=${workspace}"]);
+		let without = |given: &[&str]| without_workspace_remaps(&flags(given), &own);
+		// The root's own remap, in either form, is swole's repeated.
 		assert_eq!(
-			kept,
-			flags(&[
+			without(&[
+				"--remap-path-prefix=/home/a/moq=${workspace}",
 				"-Ctarget-cpu=native",
-				"--remap-path-prefix=/home/a/moq=/src",
 				"--remap-path-prefix",
-				"/home/a/moq=/other"
-			])
+				"/home/a/moq=${workspace}",
+			]),
+			flags(&["-Ctarget-cpu=native"])
 		);
+		// A relative source can change what `file!()` records, and another checkout's path is no
+		// repeat of this one's.
+		let kept = [
+			"--remap-path-prefix=benches=${workspace}",
+			"--remap-path-prefix",
+			"/home/b/moq=${workspace}",
+			"--remap-path-prefix=/home/a/moq=/src",
+		];
+		assert_eq!(without(&kept), flags(&kept));
+		// Once another remap precedes it, a repeat would override that one, so it stays.
+		let after = [
+			"--remap-path-prefix=/home/a/moq/sub=/x",
+			"--remap-path-prefix=/home/a/moq=${workspace}",
+		];
+		assert_eq!(without(&after), flags(&after));
 	}
 
 	#[test]
@@ -2097,16 +2119,24 @@ mod tests {
 
 	#[cfg(unix)]
 	#[test]
-	fn expands_the_host_tuple_alias() {
+	fn expands_the_host_tuple_alias_as_cargo_does() {
+		use std::os::unix::fs::PermissionsExt;
 		let fixture = Fixture::new(&[]);
-		let env = fake_rustc(&fixture, "skylake", &[]);
+		let mut env = fake_rustc(&fixture, "skylake", &[]);
+		// A Cargo whose host is not its compiler's: the alias is Cargo's.
+		let cargo = fixture.root.join("cargo");
+		std::fs::write(&cargo, "#!/bin/sh\necho 'host: i686-unknown-linux-gnu'\n").unwrap();
+		std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+		env.insert("CARGO".to_owned(), cargo.to_str().unwrap().to_owned());
 		let args = |target: &str| vec!["--target".to_owned(), target.to_owned()];
 		let config = config(&fixture.dir(), &args("host-tuple"), &env).unwrap();
-		let target = build_target(&fixture.dir(), &args("host-tuple"), &env, &config).unwrap();
-		assert_eq!(target, "x86_64-unknown-linux-gnu");
+		let target = |args: &[String]| build_target(&fixture.dir(), args, &env, &config).unwrap();
+		assert_eq!(target(&args("host-tuple")), "i686-unknown-linux-gnu");
+		// With no target, the build is for the compiler's host.
+		assert_eq!(target(&[]), "x86_64-unknown-linux-gnu");
 		// The alias and the triple it names are one target.
-		let both = [args("host-tuple"), args("x86_64-unknown-linux-gnu")].concat();
-		assert_eq!(build_target(&fixture.dir(), &both, &env, &config).unwrap(), target);
+		let both = [args("host-tuple"), args("i686-unknown-linux-gnu")].concat();
+		assert_eq!(target(&both), "i686-unknown-linux-gnu");
 	}
 
 	#[test]
