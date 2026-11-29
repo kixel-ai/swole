@@ -2,11 +2,10 @@
 # whole.sh <variant>: compresses a fixed input with bzip2 under a tool, instrumented throughout.
 set -euo pipefail
 T=$(cd "$(dirname "$0")/.." && pwd)
-VG=/nix/store/bi3mnvps3yr4ir0jbd5vikqc4vra76xv-valgrind-3.27.1/bin/valgrind
-Q=/nix/store/1qhvxs4f9a2vwpmniz8jfs1l6hyadwcl-qemu-11.1.2/bin/qemu-x86_64
+# VG, Q, and BZIP2, as setup.sh resolved them.
+source "$T/spike/paths"
 D=$T/dl-dr/DynamoRIO-Linux-11.3.0-1
 SIM=(--cache-sim=yes --branch-sim=yes --I1=32768,8,64 --D1=32768,8,64 --LL=8388608,16,64)
-BZIP2=$(cat "$T/spike/bzip2.path")
 case $1 in
   native) set -- ;;
   vg-none) set -- $VG -q --vgdb=no --tool=none ;;
