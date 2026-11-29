@@ -95,6 +95,7 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 		)
 	);
 	print!("{}", crate::attribution::table(&before, &after, pick.names()));
+	print!("{}", crate::attribution::sites(&before, &after, pick.names()));
 	if let Some(report) = &options.report {
 		metrics::report(&after, Some(&before), &counter, Some(&sha)).write(report)?;
 		eprintln!("swole: wrote {}", report.display());
@@ -749,6 +750,11 @@ fn table(before: &Counts, after: &Counts) -> Result<(String, Vec<(String, bool)>
 					}
 				}
 				let impact = if moved { moved_impact } else { held_impact };
+				// Both sides count under one environment, so their counts compare, but a benchmark
+				// that reads other variables on one side counts in another series.
+				if before.label(name) != after.label(name) {
+					change += ", environment changed";
+				}
 				let cause = regressed
 					.then(|| crate::diagnose::cause(base.get(name)?, head.get(name)?, None))
 					.flatten();
@@ -862,8 +868,11 @@ mod tests {
 			threaded: BTreeSet::new(),
 			details: BTreeMap::new(),
 			functions: BTreeMap::new(),
+			sites: BTreeMap::new(),
 			throughput: BTreeMap::new(),
 			text: BTreeMap::new(),
+			env: BTreeMap::new(),
+			files: BTreeMap::new(),
 		}
 	}
 

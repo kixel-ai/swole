@@ -141,13 +141,7 @@ fn measure(dir: &Path, cargo: &[String], query: &str) -> Result<(String, Side), 
 	let dir = dir
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-	let jobs = cargo::jobs(
-		&dir,
-		&cargo::Build {
-			args: cargo,
-			rustflags: crate::bench::SYMBOLS,
-		},
-	)?;
+	let jobs = cargo::jobs(&dir, &cargo::Build { args: cargo })?;
 	let job = pick(jobs, query, &dir)?;
 	let name = job.expect.clone().expect("a picked job names its benchmark");
 	let exe = PathBuf::from(job.command.get_program());
@@ -164,15 +158,8 @@ fn measure(dir: &Path, cargo: &[String], query: &str) -> Result<(String, Side), 
 		.ok_or(format!("{name} measured nothing"))?;
 	let threads = crate::perf::threads(&profiled.stdout);
 	let (threaded, watched) = (threads.get(&name) == Some(&true), threads.contains_key(&name));
-	let top = Command::new("git")
-		.args(["rev-parse", "--show-toplevel"])
-		.current_dir(&dir)
-		.output()
-		.ok()
-		.filter(|out| out.status.success())
-		.map_or(dir.clone(), |out| {
-			PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
-		});
+	// A build records the workspace as a placeholder, which its sources are read through.
+	let top = cargo::workspace_root(&dir, cargo)?;
 	let side = Side {
 		top,
 		benchmark,
@@ -338,8 +325,8 @@ impl Side {
 	/// What `path` is called in the tables: within the repository, or under Rust's library or
 	/// a registry's crate, so a base's worktree and the working tree name a file alike.
 	fn shown(&self, path: &str) -> String {
-		if let Ok(rest) = Path::new(path).strip_prefix(&self.top) {
-			return rest.to_string_lossy().into_owned();
+		if let Some(rest) = path.strip_prefix(cargo::WORKSPACE) {
+			return rest.trim_start_matches('/').to_owned();
 		}
 		if let Some((_, rest)) = path.split_once("/lib/rustlib/src/rust/") {
 			return rest.to_owned();
@@ -380,10 +367,15 @@ impl Side {
 		sum
 	}
 
-	/// The source text of line `line` of the file at `path`, trimmed, or nothing when it cannot be read.
-	fn source(cache: &mut BTreeMap<String, Option<Vec<String>>>, path: &str, line: u64) -> String {
+	/// The source text of line `line` of the file the profile names `file`, trimmed, or nothing when
+	/// it cannot be read.
+	fn source(&self, cache: &mut BTreeMap<String, Option<Vec<String>>>, file: &str, line: u64) -> String {
+		let path = match file.strip_prefix(cargo::WORKSPACE) {
+			Some(rest) => format!("{}{rest}", self.top.display()),
+			None => file.to_owned(),
+		};
 		let text = cache
-			.entry(path.to_owned())
+			.entry(path.clone())
 			.or_insert_with(|| Some(std::fs::read_to_string(path).ok()?.lines().map(str::to_owned).collect()));
 		let text = text
 			.as_ref()
@@ -754,8 +746,11 @@ fn source(out: &mut String, base: Option<&Side>, head: &Side, cache: &mut BTreeM
 	for key in keys {
 		let (file, line) = key;
 		// Where the line is, and what is there.
-		let found = now.get(key).or_else(|| was.as_ref().and_then(|was| was.get(key)));
-		let text = found.map_or(String::new(), |found| Side::source(cache, found.file, *line));
+		let found = match now.get(key) {
+			Some(found) => Some((head, found)),
+			None => base.zip(was.as_ref().and_then(|was| was.get(key))),
+		};
+		let text = found.map_or(String::new(), |(side, found)| side.source(cache, found.file, *line));
 		let show = |pick: fn(&Costs) -> u64| {
 			let of = |lines: &Lines| lines.get(key).map_or(0, |line| pick(&line.costs));
 			match &was {
@@ -1220,6 +1215,7 @@ mod tests {
 				name: "b".to_owned(),
 				costs: ir(15),
 				functions: [(function.clone(), ir(15))].into(),
+				stacks: Default::default(),
 				detail: [(function, hot)].into(),
 			},
 			threaded: false,
@@ -1321,6 +1317,7 @@ mod tests {
 				name: "b".to_owned(),
 				costs: ir(12),
 				functions: [(function.clone(), ir(12))].into(),
+				stacks: Default::default(),
 				detail: [(function, hot)].into(),
 			},
 			threaded: false,

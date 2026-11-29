@@ -1,10 +1,11 @@
 //! Heap allocation counts, shared by each library that interposes the allocator: what the
-//! allocations made while the harness's meter has them count add up to, and the most bytes they
-//! held at once. Each library's own glue forwards each call to the allocator and reports it here.
+//! allocations made while the harness's meter has them count add up to, the most bytes they held
+//! at once, and the call's net change to the heap, frees of blocks from before it included. Each
+//! library's own glue forwards each call to the allocator and reports it here.
 
 use core::cell::UnsafeCell;
 use core::ffi::{c_int, c_void};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use core::sync::atomic::{AtomicBool, Ordering::*};
 
 use super::refuse;
 
@@ -13,12 +14,10 @@ struct Shared<T>(UnsafeCell<T>);
 // SAFETY: TABLE, the one user, is reached only under LOCK.
 unsafe impl<T> Sync for Shared<T> {}
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static COUNT: AtomicU64 = AtomicU64::new(0);
-static BYTES: AtomicU64 = AtomicU64::new(0);
-
-/// Each block allocated while counting and not yet freed, by address, with its size, so a
-/// free subtracts from the live bytes only what counting added: an open-addressed table in
+/// Each block allocated since the library loaded and not yet freed, by address, with its size and
+/// the window it was allocated in, so a free during a window subtracts its size from the call's
+/// net change, and from the live bytes only what the window added; and the counts, kept with the
+/// blocks under one lock so no thread sees one moved without another. An open-addressed table in
 /// pages of its own, so it never allocates through the allocator it watches.
 struct Table {
 	slots: *mut Slot,
@@ -27,12 +26,17 @@ struct Table {
 	len: usize,
 	/// Slots of removed blocks, which a probe passes over.
 	removed: usize,
-	/// The bytes the blocks hold, and the most they held at once, kept with the blocks under one
-	/// lock so no thread sees one moved without the other.
+	/// Whether the harness's meter has the table count.
+	counting: bool,
+	/// The window's allocations and their bytes.
+	count: u64,
+	bytes: u64,
+	/// The bytes the window's own blocks hold, and the most they held at once.
 	live: u64,
 	peak: u64,
-	/// How many times the harness started counting, so a `realloc` that spans a start leaves the
-	/// new window's counts alone.
+	/// The bytes the window allocated less every byte it freed, its blocks or older ones.
+	retained: i64,
+	/// How many times the harness started counting: the window a block was allocated in.
 	generation: u64,
 }
 
@@ -42,12 +46,14 @@ struct Slot {
 	/// The block's address, or [`EMPTY`] or [`REMOVED`].
 	at: usize,
 	size: u64,
+	/// The [`Table::generation`] it was allocated in.
+	generation: u64,
 }
 
 const EMPTY: usize = 0;
 const REMOVED: usize = 1;
 
-static TABLE: Shared<Table> = Shared(UnsafeCell::new(Table::new(0)));
+static TABLE: Shared<Table> = Shared(UnsafeCell::new(Table::new()));
 static LOCK: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" {
@@ -76,15 +82,19 @@ fn locked<R>(f: impl FnOnce(&mut Table) -> R) -> R {
 }
 
 impl Table {
-	const fn new(generation: u64) -> Self {
+	const fn new() -> Self {
 		Table {
 			slots: core::ptr::null_mut(),
 			capacity: 0,
 			len: 0,
 			removed: 0,
+			counting: false,
+			count: 0,
+			bytes: 0,
 			live: 0,
 			peak: 0,
-			generation,
+			retained: 0,
+			generation: 0,
 		}
 	}
 
@@ -100,7 +110,8 @@ impl Table {
 		unsafe { &mut *self.slots.add(i & (self.capacity - 1)) }
 	}
 
-	fn insert(&mut self, at: usize, size: u64) {
+	fn insert(&mut self, block: Slot) {
+		let at = block.at;
 		if (self.len + self.removed + 1) * 2 > self.capacity {
 			self.grow();
 		}
@@ -112,7 +123,7 @@ impl Table {
 		}
 		let slot = self.slot(i);
 		let was = slot.at;
-		*slot = Slot { at, size };
+		*slot = block;
 		if was == REMOVED {
 			self.removed -= 1;
 		}
@@ -121,7 +132,7 @@ impl Table {
 		}
 	}
 
-	fn remove(&mut self, at: usize) -> Option<u64> {
+	fn remove(&mut self, at: usize) -> Option<Slot> {
 		if self.capacity == 0 {
 			return None;
 		}
@@ -134,11 +145,11 @@ impl Table {
 			}
 		}
 		let slot = self.slot(i);
+		let block = *slot;
 		slot.at = REMOVED;
-		let size = slot.size;
 		self.len -= 1;
 		self.removed += 1;
-		Some(size)
+		Some(block)
 	}
 
 	/// Rehashes into twice as many slots as the live blocks need, dropping removed ones.
@@ -159,119 +170,130 @@ impl Table {
 		if slots == MAP_FAILED {
 			refuse(b"swole preload: cannot map the table of live allocations\n\0");
 		}
-		let mut old = core::mem::replace(
-			self,
-			Table {
-				slots: slots.cast(),
-				capacity,
-				..Table::new(self.generation)
-			},
-		);
-		self.live = old.live;
-		self.peak = old.peak;
-		for i in 0..old.capacity {
-			let slot = *old.slot(i);
+		let (old, old_capacity) = (self.slots, self.capacity);
+		self.slots = slots.cast();
+		self.capacity = capacity;
+		self.len = 0;
+		self.removed = 0;
+		for i in 0..old_capacity {
+			// SAFETY: the old mapping holds `old_capacity` slots, unmapped only below.
+			let slot = unsafe { *old.add(i) };
 			if slot.at > REMOVED {
-				self.insert(slot.at, slot.size);
+				self.insert(slot);
 			}
 		}
-		old.unmap();
+		if old_capacity > 0 {
+			// SAFETY: the old mapping, which nothing reaches once replaced.
+			unsafe { munmap(old.cast(), old_capacity * core::mem::size_of::<Slot>()) };
+		}
 	}
 
-	fn unmap(&mut self) {
-		if self.capacity > 0 {
-			// SAFETY: the table's own mapping, which nothing reaches once replaced.
-			unsafe { munmap(self.slots.cast(), self.capacity * core::mem::size_of::<Slot>()) };
+	/// Whether `block` is the open window's own.
+	fn owns(&self, block: &Slot) -> bool {
+		self.counting && block.generation == self.generation
+	}
+
+	/// Tracks a block of `size` bytes the allocator returned at `ptr`, counting it while counting.
+	fn track(&mut self, ptr: *mut c_void, size: usize) {
+		if ptr.is_null() {
+			return;
+		}
+		let size = size as u64;
+		self.insert(Slot {
+			at: ptr as usize,
+			size,
+			generation: self.generation,
+		});
+		if self.counting {
+			self.count += 1;
+			self.bytes += size;
+			self.live += size;
+			self.peak = self.peak.max(self.live);
+			self.retained += size as i64;
+		}
+	}
+
+	/// Counts the free of `block`, which the table no longer holds.
+	fn release(&mut self, block: &Slot) {
+		if self.owns(block) {
+			self.live -= block.size;
+		}
+		if self.counting {
+			self.retained -= block.size as i64;
 		}
 	}
 }
 
-/// Counts a block of `size` bytes allocated at `ptr`, when counting and it was allocated.
+/// Tracks a block of `size` bytes allocated at `ptr`, if it was, and counts it while counting.
 pub fn allocated(ptr: *mut c_void, size: usize) {
-	if ptr.is_null() || !COUNTING.load(Relaxed) {
+	if ptr.is_null() {
 		return;
 	}
-	COUNT.fetch_add(1, Relaxed);
-	BYTES.fetch_add(size as u64, Relaxed);
-	locked(|table| {
-		table.insert(ptr as usize, size as u64);
-		table.live += size as u64;
-		table.peak = table.peak.max(table.live);
-	});
+	locked(|table| table.track(ptr, size));
 }
 
-/// Uncounts the block at `ptr`, when counting allocated it, before the allocator frees it: once
-/// freed, another thread may be handed the same address.
+/// Untracks the block at `ptr`, counting its free while counting, before the allocator frees it:
+/// once freed, another thread may be handed the same address. A block the table never held, as
+/// one from before the library loaded, has no size to count.
 pub fn freed(ptr: *mut c_void) {
-	if ptr.is_null() || !COUNTING.load(Relaxed) {
+	if ptr.is_null() {
 		return;
 	}
 	locked(|table| {
-		if let Some(size) = table.remove(ptr as usize) {
-			table.live -= size;
+		if let Some(block) = table.remove(ptr as usize) {
+			table.release(&block);
 		}
 	});
 }
 
-/// A block a `realloc` is resizing, which counting allocated: no longer in the table, whose
-/// address the allocator may hand out again once it frees it, but its bytes still live.
-pub struct Resizing {
-	size: u64,
-	generation: u64,
-}
+/// A block a `realloc` is resizing: no longer in the table, whose address the allocator may hand
+/// out again once it frees it, but its bytes still live.
+pub struct Resizing(Slot);
 
 /// Takes the block at `ptr` out of the table before a `realloc` resizes it, its bytes counted live
 /// until [`resized`] says whether the allocator freed it.
 pub fn resizing(ptr: *mut c_void) -> Option<Resizing> {
-	if ptr.is_null() || !COUNTING.load(Relaxed) {
+	if ptr.is_null() {
 		return None;
 	}
-	locked(|table| {
-		let size = table.remove(ptr as usize)?;
-		Some(Resizing {
-			size,
-			generation: table.generation,
-		})
-	})
+	locked(|table| table.remove(ptr as usize).map(Resizing))
 }
 
-/// Settles the block at `ptr` that [`resizing`] took out: its bytes no longer live when the
-/// allocator `released` it, as a resize that succeeded did, else back in the table.
-pub fn resized(ptr: *mut c_void, resizing: Option<Resizing>, released: bool) {
-	let Some(Resizing { size, generation }) = resizing else {
-		return;
-	};
+/// Settles a `realloc` under one lock, so a window never opens or closes between its halves: the
+/// block that [`resizing`] took out, freed when the allocator `released` it, as a resize that
+/// succeeded did, else back in the table as it was; and the block of `size` bytes it returned at
+/// `moved`, if any.
+pub fn resized(resizing: Option<Resizing>, released: bool, moved: *mut c_void, size: usize) {
 	locked(|table| {
-		// The harness started counting again since, so the block is not this window's.
-		if table.generation != generation {
-			return;
+		if let Some(Resizing(block)) = resizing {
+			if released {
+				table.release(&block);
+			} else {
+				table.insert(block);
+			}
 		}
-		if released {
-			table.live -= size;
-		} else {
-			table.insert(ptr as usize, size);
-		}
+		table.track(moved, size);
 	});
 }
 
 /// Zeroes the counts and starts counting, which the harness's meter calls as its window opens.
 #[unsafe(no_mangle)]
 pub extern "C" fn swole_heap_start() {
-	COUNTING.store(false, Relaxed);
 	locked(|table| {
-		table.unmap();
-		*table = Table::new(table.generation + 1);
+		table.generation += 1;
+		table.counting = true;
+		table.count = 0;
+		table.bytes = 0;
+		table.live = 0;
+		table.peak = 0;
+		table.retained = 0;
 	});
-	for count in [&COUNT, &BYTES] {
-		count.store(0, Relaxed);
-	}
-	COUNTING.store(true, SeqCst);
 }
 
 /// Stops counting, which the meter calls as its window closes.
 #[unsafe(no_mangle)]
 pub extern "C" fn swole_heap_stop() {
-	COUNTING.store(false, SeqCst);
+	locked(|table| table.counting = false);
 }
 
 /// Writes the allocations counted, their bytes, and the most bytes live at once to `out`.
@@ -281,9 +303,17 @@ pub extern "C" fn swole_heap_stop() {
 /// `out` holds three writable `u64`s.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn swole_heap_read(out: *mut u64) {
-	let peak = locked(|table| table.peak);
-	for (i, count) in [COUNT.load(SeqCst), BYTES.load(SeqCst), peak].into_iter().enumerate() {
+	let counts = locked(|table| [table.count, table.bytes, table.peak]);
+	for (i, count) in counts.into_iter().enumerate() {
 		// SAFETY: the caller hands three.
 		unsafe { out.add(i).write(count) };
 	}
+}
+
+/// The last window's net change to the heap: the bytes it allocated less every byte it freed, so a
+/// call that frees more than it keeps reads negative. A symbol of its own, since the harness owns
+/// the buffer [`swole_heap_read`] fills, and one that predates this would hold no fourth count.
+#[unsafe(no_mangle)]
+pub extern "C" fn swole_heap_retained() -> i64 {
+	locked(|table| table.retained)
 }
