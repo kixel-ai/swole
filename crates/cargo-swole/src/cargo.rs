@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-use crate::Job;
+use crate::{Job, inputs};
 
 /// The cfg CodSpeed's compatibility crates take to run each benchmark once around its hooks.
 const CFG: &str = "--cfg=codspeed";
@@ -326,14 +326,14 @@ struct Listed {
 /// benchmarks each has, with the workspace's root. A target that lists none, such as one whose
 /// benchmarks are all compiled out on this host, is left out, and named on stderr: whoever
 /// measures the jobs fails a run left with no benchmark.
-fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>), String> {
+fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>, BTreeSet<String>), String> {
 	let args = how.args;
 	let workspace = workspace_root(dir, args)?;
 	let root = codspeed_root(&workspace)?;
-	let targets = build(dir, args, &workspace)?;
+	let (targets, read) = build(dir, args, &workspace)?;
 	if targets.is_empty() {
 		eprintln!("swole: cargo built no benchmark target");
-		return Ok((root, Vec::new()));
+		return Ok((root, Vec::new(), read));
 	}
 	// Every target lists its benchmarks at once: a harness target only evaluates their args,
 	// and one of CodSpeed's crates runs each natively, far faster than under Valgrind.
@@ -377,13 +377,13 @@ fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>), String> {
 			names,
 		});
 	}
-	Ok((root, found))
+	Ok((root, found, read))
 }
 
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
 /// benchmarks each has as a job, one benchmark a process.
 pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
-	let (root, listed) = discover(dir, how)?;
+	let (root, listed, read) = discover(dir, how)?;
 	let mut jobs = Vec::new();
 	for Listed {
 		target,
@@ -400,6 +400,9 @@ pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
 				command,
 				expect: Some(name),
 				codspeed: harness == Harness::CodSpeed,
+				// Cargo's messages carry no unit's dependencies, so every variable the build read
+				// is each benchmark's.
+				build: read.clone(),
 			});
 		}
 	}
@@ -409,7 +412,7 @@ pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and names the
 /// benchmarks they have, sorted, without running any but CodSpeed's crates'.
 pub fn names(dir: &Path, how: &Build) -> Result<Vec<String>, String> {
-	let (_, listed) = discover(dir, how)?;
+	let (_, listed, _) = discover(dir, how)?;
 	let mut names: Vec<String> = listed.into_iter().flat_map(|listed| listed.names).collect();
 	names.sort();
 	Ok(names)
@@ -604,12 +607,15 @@ fn codspeed_root(root: &Path) -> Result<PathBuf, String> {
 
 /// A setting [`configured`] looks for.
 #[derive(Clone, Copy)]
-enum Key {
+enum Key<'a> {
 	/// Rustflags, anywhere Cargo takes them.
 	Rustflags,
 	/// A runner, for any target: which targets a build is for follows Cargo's own precedence
 	/// across every config source, so any is refused rather than that re-implemented.
 	Runner,
+	/// An `[env]` entry for any of these variables, which Cargo gives build scripts by its own
+	/// precedence and options (`force`, `relative`), refused rather than re-implemented.
+	Env(&'a BTreeSet<String>),
 }
 
 /// Where Cargo's configuration sets `key`, if anywhere: its environment `env`, a `--config`
@@ -624,6 +630,7 @@ fn configured(dir: &Path, args: &[String], env: &BTreeMap<String, String>, key: 
 						&& name.ends_with("_RUSTFLAGS"))
 			}
 			Key::Runner => name.starts_with("CARGO_TARGET_") && name.ends_with("_RUNNER"),
+			Key::Env(_) => false,
 		};
 		if found {
 			return Ok(Some(format!("the environment's {name}")));
@@ -725,6 +732,16 @@ fn config_table(
 			build || host || per("target", "rustflags") || per("host", "rustflags")
 		}
 		Key::Runner => per("target", "runner"),
+		Key::Env(names) => {
+			let set = table
+				.get("env")
+				.and_then(toml::Value::as_table)
+				.and_then(|env| env.keys().find(|name| names.contains(*name)));
+			if let Some(name) = set {
+				return Ok(Some(format!("{source}'s [env] {name}")));
+			}
+			false
+		}
 	};
 	if found {
 		return Ok(Some(source.to_owned()));
@@ -774,8 +791,9 @@ pub fn manifest_path(args: &[String]) -> Option<&str> {
 
 /// Builds every benchmark target with CodSpeed's cfg, as `cargo codspeed build` does, and
 /// returns each with how Cargo launches it: `cargo bench` runs each through this executable as
-/// its runner, which records the launch rather than running it.
-fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Vec<(Target, Launch)>, String> {
+/// its runner, which records the launch rather than running it. And each variable the build read,
+/// as [`inputs::Units::env`] names it.
+fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String> {
 	let exe = crate::perf::helper()?;
 	let exe = exe.to_str().ok_or("swole's own path is not UTF-8")?;
 	// A launch's environment holds whatever secrets the caller exported, so it goes to a
@@ -818,12 +836,14 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Vec<(Target, L
 	eprintln!("swole: building benchmarks in {}", dir.display());
 	let mut child = cargo.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
 	let stdout = child.stdout.take().expect("stdout is piped");
+	let mut units = inputs::Units::default();
 	let built = (|| {
 		let mut targets = Vec::new();
 		for line in BufReader::new(stdout).lines() {
 			let line = line.map_err(|e| format!("cannot read cargo's output: {e}"))?;
 			let message: Value =
 				serde_json::from_str(&line).map_err(|e| format!("cargo printed a line not JSON ({e}): {line}"))?;
+			units.note(&message)?;
 			if let Some(target) = bench(&message)? {
 				targets.push(target);
 			}
@@ -855,7 +875,15 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Vec<(Target, L
 			);
 		}
 	}
-	built
+	let reruns = units.reruns()?;
+	if let Some(source) = configured(dir, args, &env, Key::Env(&reruns))? {
+		return Err(format!(
+			"{source} sets a variable a build script reruns on, whose value swole cannot tell from Cargo's \
+			 configuration: export it instead, so swole hashes it into each benchmark's series"
+		));
+	}
+	let read = units.env(&env, &reruns)?;
+	let built = built
 		.into_iter()
 		.map(|target| {
 			let launch = launches.remove(&target.executable).ok_or(format!(
@@ -879,7 +907,8 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Vec<(Target, L
 			}
 			Ok((target, launch))
 		})
-		.collect()
+		.collect::<Result<_, String>>()?;
+	Ok((built, read))
 }
 
 /// The benchmark target a cargo message reports built, if it reports one.
@@ -903,6 +932,9 @@ fn bench(message: &Value) -> Result<Option<Target>, String> {
 	let executable = PathBuf::from(field(&message["executable"], "an executable")?);
 	Ok(Some(Target { name, executable }))
 }
+
+/// The benchmark targets a build made, each with how Cargo launches it, and the variables it read.
+type Built = (Vec<(Target, Launch)>, BTreeSet<String>);
 
 /// What `target` is written with and the benchmarks it runs, as it names them when nothing
 /// measures it, or `None` when it ran none.
@@ -1135,6 +1167,17 @@ mod tests {
 		let key = "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER";
 		let found = runner(&BTreeMap::from([(key.to_owned(), "w".to_owned())]));
 		assert_eq!(found, Some(format!("the environment's {key}")));
+		std::fs::remove_file(&config).unwrap();
+
+		// An `[env]` entry for a variable a build script reruns on, and only such a one.
+		let reruns = BTreeSet::from(["AWS_LC_SYS_NO_JITTER_ENTROPY".to_owned()]);
+		let env_set = |text: &str| {
+			std::fs::write(&config, text).unwrap();
+			configured(&inner, &[], &env, Key::Env(&reruns)).unwrap()
+		};
+		let found = env_set("[env]\nAWS_LC_SYS_NO_JITTER_ENTROPY = { value = \"1\", force = true }\n").unwrap();
+		assert!(found.ends_with("'s [env] AWS_LC_SYS_NO_JITTER_ENTROPY"), "{found}");
+		assert_eq!(env_set("[env]\nUNREAD = \"1\"\n"), None);
 		std::fs::remove_file(&config).unwrap();
 
 		// An include cycle is refused rather than followed forever.

@@ -463,13 +463,26 @@ fn counts_allocations_as_a_global_allocator_does() {
 		.find(|(series, _)| series.starts_with("alloc_count ("))
 		.unwrap();
 	assert_eq!(unit, "allocations");
-	let fingerprint = series.strip_prefix("alloc_count (").unwrap().strip_suffix(')').unwrap();
+	let fingerprint = series.strip_prefix("alloc_count (").unwrap().split(' ').next().unwrap();
 	assert!(
 		fingerprint.starts_with(&format!("{}+", report["fingerprint"].as_str().unwrap())),
 		"{fingerprint}"
 	);
+	// Each benchmark's series also carry the hash of the variables it read, which one that starts
+	// a thread does where its setup reads none.
 	let point = |name: &str| {
-		metrics["samples"][0]["metrics"][format!("{file}{name}")][format!("peak_live_bytes ({fingerprint})")].clone()
+		let measures = metrics["samples"][0]["metrics"][format!("{file}{name}")]
+			.as_object()
+			.unwrap();
+		let (series, point) = measures
+			.iter()
+			.find(|(series, _)| series.starts_with("peak_live_bytes ("))
+			.unwrap();
+		assert!(
+			series.starts_with(&format!("peak_live_bytes ({fingerprint}")),
+			"{series}"
+		);
+		point.clone()
 	};
 	assert!(point("vec").get("lower_value").is_none(), "{}", point("vec"));
 	assert!(point("spawned").get("lower_value").is_some(), "{}", point("spawned"));
@@ -790,7 +803,7 @@ fn counts_with_perf_counters_what_valgrind_does() {
 	let again = table(&harness(&["quick", "--benchmarks", list]).stdout);
 	assert_eq!(perf.keys().collect::<Vec<_>>(), again.keys().collect::<Vec<_>>());
 	let short = perf.values().filter(|&&count| count < 5000).count();
-	assert_eq!(short, 11, "{perf:?}");
+	assert_eq!(short, 12, "{perf:?}");
 	for (name, &count) in &perf {
 		let other = again[name];
 		if count < 5000 {
@@ -1206,6 +1219,226 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 		let err = String::from_utf8_lossy(&out.stderr);
 		assert!(!out.status.success(), "{args:?}");
 		assert!(err.contains("no benchmark ran"), "{args:?}: {err}");
+	}
+}
+
+/// A workspace whose benchmarks read the environment and a file: `branch` runs as many
+/// iterations as a variable read in its setup and one compiled in with `option_env!` have bytes,
+/// `file` reads a fixture in its setup, and `plain` reads nothing of its own but a path its build
+/// script made; its build script reruns on `ENVFP_BUILD`. Its `inside` target reads a variable and
+/// stats a path inside each call, and reads a variable inside its first call alone.
+fn reader(repo: &Path) {
+	let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../swole");
+	std::fs::create_dir_all(repo.join("a/benches")).unwrap();
+	std::fs::create_dir_all(repo.join("a/src")).unwrap();
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("Cargo.toml"),
+		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n",
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("a/Cargo.toml"),
+		format!(
+			"[package]\nname = \"a\"\nedition = \"2024\"\n\n[dev-dependencies]\nswole = {{ path = {harness:?} }}\n\n\
+			 [[bench]]\nname = \"e\"\nharness = false\n\n[[bench]]\nname = \"inside\"\nharness = false\n"
+		),
+	)
+	.unwrap();
+	std::fs::write(repo.join("a/src/lib.rs"), "").unwrap();
+	std::fs::write(repo.join("a/fixture.bin"), [7u8; 64]).unwrap();
+	std::fs::write(
+		repo.join("a/build.rs"),
+		"fn main() {\n\tprintln!(\"cargo::rerun-if-env-changed=ENVFP_BUILD\");\n\t\
+		 let out = std::env::var(\"OUT_DIR\").unwrap();\n\tprintln!(\"cargo::rustc-env=ENVFP_GEN={out}/gen\");\n}\n",
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("a/benches/e.rs"),
+		r#"use std::hint::black_box;
+
+fn iterations() -> u64 {
+	let read = std::env::var("ENVFP_RUN").map_or(0, |value| value.len() as u64);
+	1000 + read + option_env!("ENVFP_MACRO").map_or(0, |value| value.len() as u64)
+}
+
+#[swole::bench(setup = iterations)]
+fn branch(n: &u64) -> u64 {
+	(0..*n).map(black_box).sum()
+}
+
+fn fixture() -> Vec<u8> {
+	// Relative to the package, where Cargo runs a benchmark, so no build names the checkout.
+	std::fs::read("fixture.bin").unwrap()
+}
+
+#[swole::bench(setup = fixture)]
+fn file(data: &Vec<u8>) -> u64 {
+	data.iter().map(|&b| black_box(u64::from(b))).sum()
+}
+
+/// A path its build script made, which names where the checkout is.
+const GENERATED: &str = env!("ENVFP_GEN");
+
+#[swole::bench]
+fn plain() -> u64 {
+	(0..1000u64).map(black_box).sum::<u64>() + black_box(GENERATED.len() as u64 & 0)
+}
+
+fn main() {
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("a/benches/inside.rs"),
+		r#"#[swole::bench]
+fn variable() -> bool {
+	std::env::var_os("ENVFP_INSIDE").is_some()
+}
+
+static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Reads the variable on its first call alone, as a library's lazy setup does, which the
+/// uncounted call before the count absorbs.
+#[swole::bench]
+fn once() -> bool {
+	*ONCE.get_or_init(|| std::env::var_os("ENVFP_INSIDE").is_some())
+}
+
+#[swole::bench]
+fn path() -> bool {
+	std::path::Path::new("/envfp-inside").exists()
+}
+
+fn main() {
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
+}
+
+#[test]
+fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() {
+	let repo = scratch("env");
+	// The same workspace at a longer path, which must hash the same.
+	let moved = scratch("env-moved-somewhere-longer");
+	let cache = scratch("env-cache");
+	reader(&repo);
+	reader(&moved);
+	let run = |mode: &str, dir: &Path, vars: &[(&str, &str)], args: &[&str]| {
+		let report = dir.join("report.json");
+		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		command
+			.args([mode, "--report"])
+			.arg(&report)
+			.args(args)
+			.current_dir(dir)
+			.env("XDG_CACHE_HOME", &cache)
+			.env(
+				"CARGO_TARGET_DIR",
+				Path::new(env!("CARGO_TARGET_TMPDIR")).join("env-target"),
+			)
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("GITHUB_STEP_SUMMARY");
+		for name in ["ENVFP_RUN", "ENVFP_MACRO", "ENVFP_BUILD", "ENVFP_INSIDE"] {
+			command.env_remove(name);
+		}
+		command.envs(vars.iter().copied());
+		let out = command.output().unwrap();
+		let report = out
+			.status
+			.success()
+			.then(|| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&report).unwrap()).unwrap());
+		(out, report)
+	};
+	let hashes = |dir: &Path, vars: &[(&str, &str)]| {
+		let (out, report) = run("sim", dir, vars, &["--", "--bench", "e"]);
+		let report = report.unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+		let hash = |name: &str| report["benchmarks"][format!("a/benches/e.rs::{name}")]["env"].clone();
+		(hash("branch"), hash("file"), hash("plain"), report)
+	};
+	let (branch, file, plain, base) = hashes(&repo, &[]);
+	let report = &base;
+	// Every benchmark of the build reads what its build read, unset.
+	assert!(plain.is_string(), "{report:#}");
+	let entry = &report["benchmarks"]["a/benches/e.rs::branch"];
+	assert_eq!(entry["variables"], serde_json::json!(["ENVFP_RUN"]), "{report:#}");
+	let built = entry["build_variables"].as_array().unwrap();
+	for name in ["ENVFP_BUILD", "ENVFP_MACRO"] {
+		assert!(built.contains(&name.into()), "{report:#}");
+	}
+	// The fixture's read, relative to the workspace, and nothing of the harness's own.
+	let files = &report["benchmarks"]["a/benches/e.rs::file"]["files"];
+	assert!(
+		files
+			.as_array()
+			.is_some_and(|files| files.contains(&"open 0 a/fixture.bin flags=0x80000".into())),
+		"{report:#}"
+	);
+	assert!(
+		report["benchmarks"]["a/benches/e.rs::plain"]["files"].is_null(),
+		"{report:#}"
+	);
+	assert!(
+		report["benchmarks"]["a/benches/e.rs::plain"]["variables"].is_null(),
+		"{report:#}"
+	);
+
+	// A value the setup reads moves only its benchmark's hash; a variable none reads moves none.
+	let (b, f, p, report) = hashes(&repo, &[("ENVFP_RUN", "abc"), ("USER", "envfp"), ("ENVFP_UNREAD", "1")]);
+	assert_ne!(b, branch, "{report:#}");
+	assert_eq!((&f, &p), (&file, &plain), "{report:#}");
+	// What the build reads moves every benchmark it built.
+	for vars in [[("ENVFP_BUILD", "1")], [("ENVFP_MACRO", "1")]] {
+		let (b, f, p, report) = hashes(&repo, &vars);
+		assert!(b != branch && f != file && p != plain, "{vars:?}: {report:#}");
+	}
+	// Where the checkout is moves nothing, the counts included, though the inputs directory the
+	// launch names sits under it.
+	let (b, f, p, report) = hashes(&moved, &[]);
+	assert_eq!((b, f, p), (branch.clone(), file.clone(), plain.clone()), "{report:#}");
+	for name in ["branch", "file", "plain"] {
+		let head = |report: &serde_json::Value| report["benchmarks"][format!("a/benches/e.rs::{name}")]["head"].clone();
+		assert_eq!(head(&report), head(&base), "{name}");
+	}
+
+	// A read inside a count fails it, naming each, natively too where perf counters are allowed.
+	for mode in ["sim", "quick"] {
+		let (out, _) = run(mode, &repo, &[("ENVFP_INSIDE", "1")], &["--", "--bench", "inside"]);
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success(), "{mode}: {err}");
+		if mode == "quick" && err.contains("quick counts with perf counters, and") {
+			continue;
+		}
+		assert!(
+			err.contains("a/benches/inside.rs::variable: its measured call read the environment variable ENVFP_INSIDE"),
+			"{mode}: {err}"
+		);
+		assert!(
+			err.contains("a/benches/inside.rs::path: its measured call called statx on /envfp-inside"),
+			"{mode}: {err}"
+		);
+		assert!(!err.contains("inside.rs::once: its measured call"), "{mode}: {err}");
+	}
+	// Natively, the benchmarks read what they read under Valgrind, and swole's own `LD_PRELOAD`,
+	// which the harness looks up, enters no hash.
+	let (out, report) = run("quick", &repo, &[], &["--", "--bench", "e"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	if !err.contains("quick counts with perf counters, and") {
+		let report = report.unwrap_or_else(|| panic!("{err}"));
+		let hash = |name: &str| report["benchmarks"][format!("a/benches/e.rs::{name}")]["env"].clone();
+		assert_eq!(
+			(hash("branch"), hash("file"), hash("plain")),
+			(branch, file, plain),
+			"{report:#}"
+		);
 	}
 }
 
