@@ -9,15 +9,19 @@ pub struct Hooks {
 	start: extern "C" fn(),
 	stop: extern "C" fn(),
 	read: unsafe extern "C" fn(*mut u64),
+	/// The window's net change to the heap, from an interposer new enough to keep it.
+	retained: Option<extern "C" fn() -> i64>,
 }
 
-/// What the interposer counted over a window: allocations, their bytes, and the most bytes the
-/// window's own allocations held at once.
+/// What the interposer counted over a window: allocations, their bytes, the most bytes the
+/// window's own allocations held at once, and, when it keeps it, the bytes the window allocated
+/// less every byte it freed.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Counted {
 	pub count: u64,
 	pub bytes: u64,
 	pub peak: u64,
+	pub retained: Option<i64>,
 }
 
 #[cfg(target_os = "linux")]
@@ -47,12 +51,14 @@ impl Hooks {
 		let start = find(c"swole_heap_start").ok_or_else(missing)?;
 		let stop = find(c"swole_heap_stop").ok_or_else(missing)?;
 		let read = find(c"swole_heap_read").ok_or_else(missing)?;
+		let retained = find(c"swole_heap_retained");
 		// SAFETY: the interposer defines each as a function of this signature.
 		unsafe {
 			Ok(Self {
 				start: std::mem::transmute::<*mut c_void, extern "C" fn()>(start),
 				stop: std::mem::transmute::<*mut c_void, extern "C" fn()>(stop),
 				read: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut u64)>(read),
+				retained: retained.map(|f| std::mem::transmute::<*mut c_void, extern "C" fn() -> i64>(f)),
 			})
 		}
 	}
@@ -75,7 +81,12 @@ impl Hooks {
 		// SAFETY: `out` holds the three counts the interposer writes.
 		unsafe { (self.read)(out.as_mut_ptr()) };
 		let [count, bytes, peak] = out;
-		Counted { count, bytes, peak }
+		Counted {
+			count,
+			bytes,
+			peak,
+			retained: self.retained.map(|retained| retained()),
+		}
 	}
 
 	/// Whether an allocation through the program's global allocator reaches the interposer: one

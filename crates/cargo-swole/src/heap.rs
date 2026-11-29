@@ -20,13 +20,31 @@ const ALLOCS: &str = "swole allocs ";
 /// the interposer.
 const BYPASSED: &str = "bypassed ";
 
-/// The measures, a call's allocations, their bytes, and the most bytes the call's own
-/// allocations held at once, each with its unit.
-pub const MEASURES: [(&str, &str); 3] = [
+/// What a harness target prints before the bytes a call allocated less every byte it freed, and
+/// the benchmark's name; one that predates it prints none.
+const RETAINED: &str = "swole retained ";
+
+/// The measures, a call's allocations, their bytes, the most bytes the call's own allocations held
+/// at once, and the heap it still holds when it returns, each with its unit.
+pub const MEASURES: [(&str, &str); 4] = [
 	("alloc_count", "allocations"),
 	("alloc_bytes", "bytes"),
 	("peak_live_bytes", "bytes"),
+	(RETAINED_BYTES, "bytes"),
 ];
+
+/// The call's net change to the heap, which may be negative, so a change of it is its signed
+/// difference in bytes, never a percentage.
+pub const RETAINED_BYTES: &str = "retained_bytes";
+
+/// Whether `measure`, such as `retained_bytes/item`, derives from [`RETAINED_BYTES`].
+pub fn signed(measure: &str) -> bool {
+	measure.split('/').next() == Some(RETAINED_BYTES)
+}
+
+/// One run's counts: the allocations, their bytes, the most bytes live at once, and the net change
+/// to the heap, from a harness new enough to print it.
+type Run = ([u64; 3], Option<i64>);
 
 /// What a benchmark's allocation pass found.
 #[derive(Debug, PartialEq)]
@@ -101,9 +119,8 @@ pub fn measure(
 /// What a harness target said of a benchmark's allocations.
 #[derive(Debug, PartialEq)]
 enum Record {
-	/// The allocations, their bytes, and the most bytes live at once, and whether another thread
-	/// ran beside the call.
-	Counted([u64; 3], bool),
+	/// The run's counts, and whether another thread ran beside the call.
+	Counted(Run, bool),
 	/// Its global allocator never reaches the interposer.
 	Bypassed,
 }
@@ -176,6 +193,19 @@ fn once(
 /// What a harness target's `stdout` says the interposer counted of `name`, or `None` without a
 /// record, as from a harness too old to count; whether another thread ran is left for the caller.
 fn parse(stdout: &str, name: &str) -> Result<Option<Record>, String> {
+	let mut retained = None;
+	for rest in stdout.lines().filter_map(|line| line.strip_prefix(RETAINED)) {
+		let (value, of) = rest
+			.split_once(' ')
+			.and_then(|(value, of)| Some((value.parse::<i64>().ok()?, of)))
+			.ok_or_else(|| format!("a harness target printed {RETAINED}{rest}, which no harness prints"))?;
+		if of != name {
+			return Err(format!("counted the retained bytes of {of}, not {name}"));
+		}
+		if retained.replace(value).is_some() {
+			return Err(format!("counted {name}'s retained bytes twice"));
+		}
+	}
 	let mut found = None;
 	for rest in stdout.lines().filter_map(|line| line.strip_prefix(ALLOCS)) {
 		let malformed = || format!("a harness target printed {ALLOCS}{rest}, which no harness prints");
@@ -185,7 +215,10 @@ fn parse(stdout: &str, name: &str) -> Result<Option<Record>, String> {
 				let mut fields = rest.splitn(4, ' ');
 				let mut value = || fields.next().and_then(|n| n.parse::<u64>().ok()).ok_or_else(malformed);
 				let counted = [value()?, value()?, value()?];
-				(Record::Counted(counted, false), fields.next().ok_or_else(malformed)?)
+				(
+					Record::Counted((counted, None), false),
+					fields.next().ok_or_else(malformed)?,
+				)
 			}
 		};
 		if of != name {
@@ -195,23 +228,34 @@ fn parse(stdout: &str, name: &str) -> Result<Option<Record>, String> {
 			return Err(format!("counted {name}'s allocations twice"));
 		}
 	}
+	match &mut found {
+		Some(Record::Counted((_, slot), _)) => *slot = retained,
+		_ if retained.is_some() => return Err(format!("counted {name}'s retained bytes but not its allocations")),
+		_ => {}
+	}
 	Ok(found)
 }
 
 /// Each of [`MEASURES`] over `runs`: the one run's, or the median of several, with their least and
-/// most.
-fn measures(runs: &[[u64; 3]]) -> Vec<Measure> {
+/// most; `retained_bytes` only when every run has it, as they do from one harness.
+fn measures(runs: &[Run]) -> Vec<Measure> {
 	MEASURES
 		.iter()
 		.enumerate()
-		.map(|(i, (name, unit))| {
-			let mut values: Vec<u64> = runs.iter().map(|run| run[i]).collect();
-			values.sort_unstable();
-			let mut measure = Measure::new(name, values[values.len() / 2] as f64, unit);
+		.filter_map(|(i, (name, unit))| {
+			let mut values = runs
+				.iter()
+				.map(|(counts, retained)| match counts.get(i) {
+					Some(&count) => Some(count as f64),
+					None => retained.map(|retained| retained as f64),
+				})
+				.collect::<Option<Vec<f64>>>()?;
+			values.sort_unstable_by(f64::total_cmp);
+			let mut measure = Measure::new(name, values[values.len() / 2], unit);
 			if values.len() > 1 {
-				measure.spread = Some((values[0] as f64, values[values.len() - 1] as f64));
+				measure.spread = Some((values[0], values[values.len() - 1]));
 			}
-			measure
+			Some(measure)
 		})
 		.collect()
 }
@@ -268,7 +312,15 @@ mod tests {
 	#[test]
 	fn parses_the_one_record_of_its_benchmark() {
 		let out = "noise\nswole alone a\nswole allocs 3 96 64 a\nswole ran a\n";
-		assert_eq!(parse(out, "a").unwrap(), Some(Record::Counted([3, 96, 64], false)));
+		assert_eq!(
+			parse(out, "a").unwrap(),
+			Some(Record::Counted(([3, 96, 64], None), false))
+		);
+		// Retained bytes, signed, on a line of their own, before or after the counts.
+		assert_eq!(
+			parse("swole retained -32 a b\nswole allocs 3 96 64 a b\n", "a b").unwrap(),
+			Some(Record::Counted(([3, 96, 64], Some(-32)), false))
+		);
 		assert_eq!(
 			parse("swole allocs bypassed a b\n", "a b").unwrap(),
 			Some(Record::Bypassed)
@@ -284,6 +336,11 @@ mod tests {
 			"swole allocs 3 96 a\n",
 			"swole allocs x 1 2 a\n",
 			"swole allocs 1 2 3\n",
+			"swole allocs 1 2 3 a\nswole retained x a\n",
+			"swole allocs 1 2 3 a\nswole retained 1 b\n",
+			"swole allocs 1 2 3 a\nswole retained 1 a\nswole retained 1 a\n",
+			"swole retained 1 a\n",
+			"swole allocs bypassed a\nswole retained 1 a\n",
 		] {
 			assert!(parse(bad, "a").is_err(), "{bad}");
 		}
@@ -291,25 +348,34 @@ mod tests {
 
 	#[test]
 	fn one_run_is_exact_and_several_are_their_median_and_spread() {
-		let exact = measures(&[[3, 96, 64]]);
-		assert_eq!(exact.iter().map(|m| m.value).collect::<Vec<_>>(), [3.0, 96.0, 64.0]);
+		let exact = measures(&[([3, 96, 64], Some(-8))]);
+		assert_eq!(
+			exact.iter().map(|m| m.value).collect::<Vec<_>>(),
+			[3.0, 96.0, 64.0, -8.0]
+		);
 		assert!(exact.iter().all(|m| m.spread.is_none()));
-		let sampled = measures(&[[5, 10, 8], [3, 30, 4], [4, 20, 6]]);
+		// From a harness that predates retained bytes, the other three alone.
+		assert_eq!(measures(&[([3, 96, 64], None)]).len(), 3);
+		let sampled = measures(&[([5, 10, 8], Some(-4)), ([3, 30, 4], Some(16)), ([4, 20, 6], Some(2))]);
 		assert_eq!(sampled[0].value, 4.0);
 		assert_eq!(sampled[0].spread, Some((3.0, 5.0)));
 		assert_eq!(sampled[1].spread, Some((10.0, 30.0)));
 		assert_eq!(sampled[2].value, 6.0);
+		assert_eq!(sampled[3].value, 2.0);
+		assert_eq!(sampled[3].spread, Some((-4.0, 16.0)));
 	}
 
 	#[test]
 	fn labels_each_measure_and_adds_churn() {
-		let mut measures = measures(&[[2, 300, 100]]);
+		let mut measures = measures(&[([2, 300, 100], Some(-50))]);
 		measures.push(Measure::new("time", 1.0, "ns"));
 		let mut side = crate::metrics::side(&measures);
 		let Value::Object(side) = &mut side else { unreachable!() };
 		label(&measures, side);
 		assert_eq!(side["alloc_count"]["pass"], "allocation");
 		assert_eq!(side["peak_live_bytes"]["sampled"], false);
+		assert_eq!(side["retained_bytes"]["value"], -50);
+		assert_eq!(side["retained_bytes"]["pass"], "allocation");
 		assert_eq!(side["alloc_churn"]["value"], 3);
 		assert!(side["time"].get("pass").is_none());
 	}
