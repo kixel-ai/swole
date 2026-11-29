@@ -204,6 +204,48 @@ still move with that path's length. A path a build compiles in, such as a panic'
 dependency outside the workspace, is the build's to keep fixed across checkouts; a compare
 counts both its sides from one directory, so it never moves between them.
 
+## What a benchmark reads
+
+A count also follows the variables a benchmark reads, and the files: rind's aws-lc picks its
+code by `OPENSSL_ia32cap`, and a build script that reruns on a variable can build another
+library. Hashing the host's whole environment would give every host its own series, since `PATH`,
+`HOME`, and the user differ; clearing it would break a benchmark that reads a variable on
+purpose. So swole hashes what each benchmark reads:
+
+- at run time, each variable its processes look up through glibc's `getenv` or
+  `secure_getenv`, set or not, by its value's hash, which the [preload](#randomness-and-the-clock)
+  records as the lookup returns and writes out as the process exits;
+- and at build time, each variable `env!` or `option_env!` read in any unit the build compiled,
+  as rustc's dep-info records it, and each a build script reruns on
+  (`cargo::rerun-if-env-changed`, or `cargo:`), set or not, found from the units Cargo's JSON
+  messages report. Those messages say nothing of which unit another depends on, so every
+  variable the build read is every benchmark's.
+
+The variables swole's harness reads, and those Cargo sets for a build or a launch (`SWOLE_`,
+`CODSPEED_`, `CARGO_`, and `OUT_DIR`), which name where the checkout is, are left out. A
+benchmark that read any has its series name the hash beside the fingerprint, such as
+`instructions (x86_64-3059cd1d9e65 env 1a2b3c4d)`, so one whose variable takes another value, or
+that starts reading one, counts in a series of its own while every other keeps its own, and a
+compare shows its change with `environment changed` and no verdict. `--report` names each
+benchmark's hash (`env`, and `base_env` when the base's differs), the variables it read
+(`variables`, and `build_variables` by name alone, since a value may be a secret), and each
+path it read (`files`), relative to the directory swole runs in when under it.
+
+The preload records each path a process opens, stats, lists, or resolves (`open`, `openat`,
+`fopen`, `opendir`, `fdopendir`, `stat`, `lstat`, `fstatat`, `statx`, `readlink`,
+`readlinkat`, `access`, `faccessat`, and `realpath`, with their `64` and fortified forms), with
+the error it found, if any, and a link's target; a process's look at itself, under
+`/proc/self`, is left out. A read inside a measured call costs instructions that move with the
+host: glibc's `getenv` scans the environment in order, so another variable before it moves the
+count, and a file's contents are the host's. So an exact count whose call reads a variable or a
+path fails the run, naming each read: read it in the benchmark's setup, which no count
+includes. A count other threads ran beside is already sampled, its spread standing for what
+moves it, so its reads only enter its hash, as `std::thread::spawn`'s first lookup of
+`RUST_MIN_STACK` does. CodSpeed's crates tell the preload nothing of their calls, so only the
+hash covers theirs. Code that walks `environ` itself, or reaches a file through glibc's own
+internal calls (`getaddrinfo`'s read of `/etc/hosts`, `realpath`'s lookups) or a raw `syscall`,
+escapes the trace, as it escapes the preload's clock.
+
 ## Fingerprints
 
 Counts compare only within one environment. Valgrind presents a CPU derived from the host's,
@@ -218,7 +260,8 @@ the benchmarks inherit it, `valgrind --version`, the preload's bytes, and the
 `x86_64-3059cd1d9e65`. The measure every count records names it, `instructions
 (x86_64-3059cd1d9e65)` and `estimated cycles (x86_64-3059cd1d9e65)`, so counts from two environments never share a Kixel Quest series, and
 a hardware change starts a new series instead of reading as a regression. `swole
-fingerprint sim` prints the label on stdout and its inputs on stderr.
+fingerprint sim` prints the label on stdout and its inputs on stderr. Beside it, each
+benchmark's series carry the hash of [what it reads](#what-a-benchmark-reads).
 
 A native measure, `quick`'s count or `bench`'s time, follows the host's own CPU, and the
 counters it reads follow what the host lets swole count. So `quick` and `bench` fingerprint the
@@ -643,7 +686,8 @@ benchmark on stderr. A static executable, which loads no interposer, fails the p
 
 `--out` holds the three as `alloc_count (<fingerprint>+<interposer>)` and the rest, the mode's
 fingerprint followed by a hash of the interposer that counted them, since a change to how it
-counts can move them, beside the headline for each benchmark that has them, a sampled one's with its `lower_value` and `upper_value`.
+counts can move them, and the hash of [what the benchmark reads](#what-a-benchmark-reads) when it
+reads any, beside the headline for each benchmark that has them, a sampled one's with its `lower_value` and `upper_value`.
 `--report` marks each as the allocation pass's (`"pass":"allocation"`) and says whether it is
 `sampled`, and adds `alloc_churn`, the bytes a call allocated for each byte of its peak.
 

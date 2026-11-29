@@ -8,8 +8,8 @@
 //! library's hash, and every series with it.
 //!
 //! Only glibc's entry points are seen: code that walks `environ` itself, or reaches a file through
-//! glibc's own internal calls (`fopen`'s open, `realpath`'s readlinks, `getaddrinfo`'s files) or a
-//! raw `syscall`, escapes it.
+//! glibc's own internal calls (`getaddrinfo`'s read of `/etc/hosts`, `realpath`'s lookups) or a raw
+//! `syscall`, escapes it.
 
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_uint, c_void};

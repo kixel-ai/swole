@@ -184,6 +184,11 @@ the body, its call, and the requests' own few dozen instructions at most. A prog
 The requests are x86_64's and aarch64's; elsewhere the harness requests nothing, and
 swole fails a job that measured no benchmark.
 
+Under swole's preload, it tells the preload when each counted call starts and ends, through
+the preload's `swole_measuring`, so swole fails an exact count whose call
+[reads a variable or a file](../../README.md#what-a-benchmark-reads): read it in the benchmark's
+setup instead.
+
 Run by swole, it prints `swole threaded <name>` for a case beside which the process had another
 thread: one there when its call started or ended, or, under swole's preload or its macOS
 interposer, one its call started;
