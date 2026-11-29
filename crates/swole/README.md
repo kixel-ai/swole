@@ -157,8 +157,10 @@ under `bench` the add is in the time and under `sim` in the instructions, alike 
 
 The benchmark fails, naming the counter, on a second counter of a name another took, and on an add
 while no call is measured: in setup, a `before` or `after` step, between samples, in the drop of
-what the call returned, or from a thread that outlived its call. A worker's count is best
-gathered by the call itself, such as from the worker's stats before and after it.
+what the call returned, or from a thread that outlived its call. swole sees whether a call is
+being measured, not which: a late add that lands while a later call is measured counts toward that
+call, so a worker's count is best gathered by the call itself, such as from the worker's stats
+before and after it.
 
 ## Names
 

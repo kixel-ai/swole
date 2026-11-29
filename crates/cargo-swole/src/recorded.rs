@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::Measure;
 use crate::bench::Estimate;
-use crate::metrics::Paired;
+use crate::metrics::{Paired, Throughput};
 
 /// The unit of a recorded count, which no measure of swole's own takes.
 pub const UNIT: &str = "count";
@@ -30,7 +30,21 @@ pub fn record(rest: &str) -> Result<(u64, &str, &str), String> {
 	if !named || name.is_empty() {
 		return Err(malformed());
 	}
+	// Here as well as in `distinct`, so bench fails before it times a benchmark it would refuse.
+	if reserved(counter) {
+		return Err(taken(name, counter));
+	}
 	Ok((value, counter, name))
+}
+
+/// Whether `counter` is a name a measure of swole's takes in some mode.
+fn reserved(counter: &str) -> bool {
+	RESERVED.contains(&counter) || crate::heap::MEASURES.iter().any(|(name, _)| *name == counter)
+}
+
+/// Why the benchmark `name`'s counter `counter` fails.
+fn taken(name: &str, counter: &str) -> String {
+	format!("{name}: its swole::Counter {counter} takes the name of a measure swole reports: rename it")
 }
 
 /// Each benchmark's recorded counts as a counted harness target's `stdout` prints them, one
@@ -79,17 +93,13 @@ pub fn distinct(name: &str, measures: &[Measure]) -> Result<(), String> {
 		if measure.unit != UNIT {
 			continue;
 		}
-		let taken = RESERVED.contains(&measure.name.as_str())
-			|| crate::heap::MEASURES.iter().any(|(name, _)| *name == measure.name)
+		let taken_here = reserved(&measure.name)
 			|| measures
 				.iter()
 				.enumerate()
 				.any(|(j, other)| i != j && other.name == measure.name);
-		if taken {
-			return Err(format!(
-				"{name}: its swole::Counter {} takes the name of a measure swole reports: rename it",
-				measure.name
-			));
+		if taken_here {
+			return Err(taken(name, &measure.name));
 		}
 	}
 	Ok(())
@@ -144,43 +154,60 @@ pub fn side<'a>(samples: impl Iterator<Item = &'a Totals> + Clone, iterations: u
 		.collect()
 }
 
-/// The change of each counter both sides recorded over `pairs`, the base's first, as times pair:
+/// The change of each counter both sides recorded over `pairs`, the base's first, as times pair,
+/// and, when each side's `throughput` declares the same unit, of its share of a byte or an item:
 /// the median of each pair's head over base with its 95% interval, or, where a base sample counted
-/// none, the change of the sides' medians, with no interval.
-pub fn paired(pairs: &[(&Totals, &Totals)], iterations: u64) -> BTreeMap<String, Paired> {
+/// none, the change of the sides' medians, marked within or beyond their intervals.
+pub fn paired(
+	pairs: &[(&Totals, &Totals)],
+	iterations: u64,
+	throughput: [Option<Throughput>; 2],
+) -> BTreeMap<String, Paired> {
 	let base = per_call(pairs.iter().map(|(base, _)| *base), iterations);
 	let head = per_call(pairs.iter().map(|(_, head)| *head), iterations);
+	// What each side's call processes, when both count the same unit, as its derived rows name it.
+	let per = match throughput {
+		[Some(Throughput::Bytes(b)), Some(Throughput::Bytes(h))] => Some(("byte", b, h)),
+		[Some(Throughput::Items(b)), Some(Throughput::Items(h))] => Some(("item", b, h)),
+		_ => None,
+	};
 	let mut changes = BTreeMap::new();
 	for (name, base) in base {
 		let Some(head) = head.get(name) else { continue };
-		let paired = if base.iter().all(|&b| b > 0.0) {
-			// In logs, so a pair twice as many weighs as one half as many.
-			let ratios = base.iter().zip(head).map(|(b, h)| (h / b).ln()).collect();
-			let ratio = Estimate::median(ratios).map(f64::exp);
-			let percent = |ratio: f64| format!("{:+.2}%", (ratio - 1.0) * 100.0);
-			Paired {
-				change: format!(
-					"{} ({} to {})",
-					percent(ratio.value),
-					percent(ratio.lower),
-					percent(ratio.upper)
-				),
-				held: ratio.lower <= 1.0 && 1.0 <= ratio.upper,
-			}
-		} else {
-			let (base, head) = (Estimate::median(base).value, Estimate::median(head.clone()).value);
-			Paired {
-				change: crate::metrics::change((base, None), (head, None)),
-				held: if base == 0.0 {
-					head == 0.0
-				} else {
-					((head - base) / base).abs() < 0.00005
-				},
-			}
-		};
-		changes.insert(name.to_owned(), paired);
+		changes.insert(name.to_owned(), change(&base, head));
+		if let Some((per, b, h)) = per {
+			let shares =
+				|values: &[f64], amount: u64| -> Vec<f64> { values.iter().map(|v| v / amount as f64).collect() };
+			changes.insert(format!("{name}/{per}"), change(&shares(&base, b), &shares(head, h)));
+		}
 	}
 	changes
+}
+
+/// The paired change from `base` to `head`, a value each pair, as [`paired`] gives it.
+fn change(base: &[f64], head: &[f64]) -> Paired {
+	if base.iter().all(|&b| b > 0.0) {
+		// In logs, so a pair twice as many weighs as one half as many.
+		let ratios = base.iter().zip(head).map(|(b, h)| (h / b).ln()).collect();
+		let ratio = Estimate::median(ratios).map(f64::exp);
+		let percent = |ratio: f64| format!("{:+.2}%", (ratio - 1.0) * 100.0);
+		return Paired {
+			change: format!(
+				"{} ({} to {})",
+				percent(ratio.value),
+				percent(ratio.lower),
+				percent(ratio.upper)
+			),
+			held: ratio.lower <= 1.0 && 1.0 <= ratio.upper,
+		};
+	}
+	// A ratio of none has no value, so the sides' medians compare, each within its interval.
+	let (base, head) = (Estimate::median(base.to_vec()), Estimate::median(head.to_vec()));
+	let (b, h) = ((base.lower, base.upper), (head.lower, head.upper));
+	Paired {
+		change: crate::metrics::change((base.value, Some(b)), (head.value, Some(h))),
+		held: crate::metrics::overlap(b, h),
+	}
 }
 
 #[cfg(test)]
@@ -238,6 +265,9 @@ mod tests {
 		// Taken in another mode, or outside the measures, though not among these.
 		for name in ["time", "instructions", "alloc_count", "alloc_churn"] {
 			assert!(distinct("a", &[Measure::new(name, 1.0, UNIT)]).is_err(), "{name}");
+			// Refused as its line is read, before any measure is taken beside it.
+			let err = parse(&format!("{RECORDED}1 {name} a\n")).unwrap_err();
+			assert!(err.contains(&format!("swole::Counter {name} takes")), "{err}");
 		}
 	}
 
@@ -255,12 +285,17 @@ mod tests {
 			.map(|_| totals(&[("turns", 20), ("steady", 4), ("rare", 4), ("new", 2)]))
 			.collect();
 		let pairs: Vec<(&Totals, &Totals)> = base.iter().zip(&head).collect();
-		let changes = paired(&pairs, 2);
+		let changes = paired(&pairs, 2, [Some(Throughput::Items(2)), Some(Throughput::Items(4))]);
 		assert_eq!(changes["turns"].change, "+100.00% (+100.00% to +100.00%)");
 		assert!(!changes["turns"].held);
 		assert!(changes["steady"].held);
-		// Medians of 1 per call on the base and 2 on the head, with no interval.
-		assert_eq!(changes["rare"].change, "+100.00%");
+		// Medians of 1 per call on the base and 2 on the head, marked against their intervals; the
+		// base's holds zero, so the change is absolute.
+		assert_eq!(changes["rare"].change, "~+1 (+0 to +2) (within spread)");
+		assert!(changes["rare"].held);
+		// A share of an item pairs too: twice the turns over twice the items held.
+		assert_eq!(changes["turns/item"].change, "+0.00% (+0.00% to +0.00%)");
+		assert!(changes["turns/item"].held);
 		assert!(!changes.contains_key("new"));
 
 		let measures = side(head.iter(), 2);

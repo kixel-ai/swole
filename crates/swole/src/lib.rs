@@ -576,7 +576,9 @@ fn serve(
 		.and_then(|()| out.flush())
 		.map_err(|e| format!("cannot write a sample: {e}"))?;
 	}
-	// An add after the last sample, such as from a thread that outlived its call.
+	// An add after the last sample, such as from a thread that outlived its call or the drop of the
+	// input the sampler kept.
+	drop(sampler);
 	recorded::check().map_err(|err| format!("{name}: {err}"))
 }
 
@@ -1858,6 +1860,18 @@ mod tests {
 		let sampler = kept((), |_: &mut ()| (), step(|_: &mut ()| STEP.add(1)), None);
 		let err = serve("a", sampler, String::new(), "1\n".as_bytes(), Vec::new(), false).unwrap_err();
 		outside("test_step", err);
+
+		// In the drop of the input a sampler kept, after the last sample.
+		static DROPPED: Counter = Counter::new("test_dropped");
+		struct Adds;
+		impl Drop for Adds {
+			fn drop(&mut self) {
+				DROPPED.add(1);
+			}
+		}
+		let sampler = kept(Adds, |_: &mut Adds| (), None, None);
+		let err = serve("a", sampler, String::new(), "1\n".as_bytes(), Vec::new(), false).unwrap_err();
+		outside("test_dropped", err);
 
 		// Between samples, which no call covers.
 		let mut sampler = nothing();

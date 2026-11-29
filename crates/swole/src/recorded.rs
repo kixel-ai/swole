@@ -25,7 +25,8 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 ///
 /// An add fails the benchmark, naming the counter, when no call is being measured: in setup, a
 /// `before` or `after` step, between samples, or from a thread that outlived its call. So does a
-/// second counter of a name another already took.
+/// second counter of a name another already took. A late add that lands while a later call is
+/// measured counts toward that call, so gather a worker's count in the call itself.
 pub struct Counter {
 	name: &'static str,
 	count: AtomicU64,
