@@ -130,6 +130,7 @@ same host. It is not worth a backend while QEMU is no faster and its counts are 
 
 ## Reproduce
 
-The prototype plugins and the scripts that drove these runs are in
-[this commit](https://github.com/kixel-ai/swole/tree/COMMIT/docs/sim-backends), from the PR that
-recorded this verdict. They hardcode the Nix store paths of the versions above.
+The prototype plugins and the scripts that drove these runs are kept out of the tree, in
+[the commit that recorded this verdict](https://github.com/kixel-ai/swole/tree/5b7c2464bbda1640df2c4235ec27bbfe18010132/docs/sim-backends).
+`setup.sh` there lays out what the others expect. They hardcode the Nix store paths of the
+versions above.
