@@ -1,0 +1,381 @@
+//! What a counted benchmark read of its host: the environment variables its process looked up
+//! and the paths it read, as swole's preload traced them (trace.rs), and the variables its build
+//! read, as Cargo reported the units it compiled. The variables enter the benchmark's environment
+//! hash, which its series carry beside the host's fingerprint, so a benchmark that reads another
+//! value counts in a series of its own while every other keeps its own. A read a measured call
+//! made fails an exact count, whose cost then moves with the host.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use crate::fingerprint::Fnv;
+
+/// The variable naming the directory the preload writes each process's trace to.
+pub const DIR: &str = "SWOLE_INPUTS";
+
+/// What one benchmark's processes read.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Trace {
+	/// Each variable looked up outside a measured call, by name, with its value's hash, or `None`
+	/// when unset: those the harness or its launch sets left out.
+	pub env: BTreeMap<String, Option<String>>,
+	/// Each path read outside a measured call, by call, with what it found: `<call> <errno> <path>`,
+	/// and a link's target after it. A process's look at itself, under `/proc/self`, is left out.
+	pub files: BTreeSet<String>,
+	/// Each read a measured call made, as a run that fails names it.
+	pub measured: BTreeSet<String>,
+}
+
+/// Whether a variable is one swole's harness, its launch, or Cargo's sets for the process,
+/// describing the run or the checkout rather than the host: `CARGO_MANIFEST_DIR` names where the
+/// checkout is, which no series may.
+fn launched(name: &str) -> bool {
+	["SWOLE_", "CODSPEED_", "CARGO_"]
+		.iter()
+		.any(|prefix| name.starts_with(prefix))
+}
+
+/// Whether `path` is the process's look at itself, as the harness's thread count is, not a read
+/// of the host.
+fn own(path: &str) -> bool {
+	path.starts_with("/proc/self/") || path.starts_with("/proc/thread-self/")
+}
+
+/// A field as the preload escapes it, every byte but printable ASCII as `\xNN`.
+fn unescape(field: &str) -> Result<String, String> {
+	let mut out = Vec::with_capacity(field.len());
+	let mut bytes = field.bytes();
+	while let Some(byte) = bytes.next() {
+		if byte != b'\\' {
+			out.push(byte);
+			continue;
+		}
+		let digits: Vec<u8> = bytes.by_ref().skip(1).take(2).collect();
+		let digits = std::str::from_utf8(&digits).ok();
+		out.push(
+			digits
+				.and_then(|digits| u8::from_str_radix(digits, 16).ok())
+				.ok_or(format!("{field} escapes a byte wrongly"))?,
+		);
+	}
+	Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+impl Trace {
+	/// Adds what one process's trace, `text`, recorded.
+	fn parse(&mut self, text: &str) -> Result<(), String> {
+		let mut ended = false;
+		for line in text.lines() {
+			match line {
+				"end" => {
+					ended = true;
+					continue;
+				}
+				"full" => {
+					return Err(
+						"it read more distinct variables and paths than swole's preload records, so its trace is partial"
+							.to_owned(),
+					);
+				}
+				_ if ended => return Err(format!("its trace goes on after its end: {line}")),
+				_ => {}
+			}
+			let mut fields = line.split(' ');
+			let (Some(phase), Some(call), Some(result), Some(subject)) =
+				(fields.next(), fields.next(), fields.next(), fields.next())
+			else {
+				return Err(format!("its trace holds a line swole cannot read: {line}"));
+			};
+			let detail = fields.next().map(unescape).transpose()?;
+			let subject = unescape(subject)?;
+			let measured = match phase {
+				"setup" => false,
+				"measured" => true,
+				_ => return Err(format!("its trace holds a line swole cannot read: {line}")),
+			};
+			let env = call == "getenv" || call == "secure_getenv";
+			if measured {
+				self.measured.insert(if env {
+					format!("read the environment variable {subject}")
+				} else {
+					format!("called {call} on {subject}")
+				});
+			} else if env {
+				if !launched(&subject) {
+					let value = (result == "1").then(|| detail.unwrap_or_default());
+					self.env.insert(subject, value);
+				}
+			} else if !own(&subject) {
+				let mut entry = format!("{call} {result} {subject}");
+				if let Some(target) = detail {
+					entry = format!("{entry} -> {target}");
+				}
+				self.files.insert(entry);
+			}
+		}
+		if !ended {
+			return Err("its trace ends early: the process exited without running its library destructors".to_owned());
+		}
+		Ok(())
+	}
+
+	/// What the processes of a job whose output is in `dir` read, each process's trace an
+	/// `inputs.<pid>` file, requiring one from each process of `pids`, which measured.
+	pub fn read(dir: &Path, pids: &[&str], label: &str) -> Result<Self, String> {
+		let mut trace = Self::default();
+		let mut found = BTreeSet::new();
+		let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+		for entry in entries {
+			let path = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?.path();
+			let Some(pid) = path
+				.file_name()
+				.and_then(|name| name.to_str())
+				.and_then(|name| name.strip_prefix("inputs."))
+			else {
+				continue;
+			};
+			let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+			trace
+				.parse(&text)
+				.map_err(|err| format!("{label}: process {pid}: {err}; its output is in {}", dir.display()))?;
+			found.insert(pid.to_owned());
+		}
+		if let Some(pid) = pids.iter().find(|pid| !found.contains(**pid)) {
+			return Err(format!(
+				"{label} measured a benchmark in process {pid}, which left no trace of what it read: it exited \
+				 without running its library destructors, as `_exit` or a crash does; its output is in {}",
+				dir.display()
+			));
+		}
+		Ok(trace)
+	}
+
+	/// Adds what `other`, another count of the same benchmark, read.
+	pub fn extend(&mut self, other: &Trace) {
+		self.env.extend(other.env.clone());
+		self.files.extend(other.files.iter().cloned());
+		self.measured.extend(other.measured.iter().cloned());
+	}
+
+	/// Each path read, relative to `root` when under it.
+	pub fn files(&self, root: &Path) -> Vec<String> {
+		let root = format!("{}/", root.display());
+		self.files
+			.iter()
+			.map(|entry| match entry.split_once(' ').and_then(|(_, rest)| rest.split_once(' ')) {
+				Some((_, path)) if path.starts_with(&root) => entry.replacen(&root, "", 1),
+				_ => entry.clone(),
+			})
+			.collect()
+	}
+}
+
+/// The variables a benchmark's count depends on, beside the host's fingerprint.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Env {
+	/// Each variable its process looked up, with its value's hash, or `None` when unset.
+	pub run: BTreeMap<String, Option<String>>,
+	/// Each variable its build read, as `NAME=value`, or `NAME` when unset.
+	pub build: BTreeSet<String>,
+}
+
+impl Env {
+	/// The variables' hash, eight hex digits, or `None` when the benchmark read none, whose series
+	/// then carry the host's fingerprint alone.
+	pub fn hash(&self) -> Option<String> {
+		if self.run.is_empty() && self.build.is_empty() {
+			return None;
+		}
+		let mut hash = Fnv::default();
+		for (name, value) in &self.run {
+			hash.write("run");
+			hash.write(name);
+			hash.write(value.as_deref().unwrap_or("unset"));
+		}
+		for line in &self.build {
+			hash.write("build");
+			hash.write(line);
+		}
+		Some(format!("{:08x}", hash.0 >> 32))
+	}
+
+	/// `fingerprint`, with the hash when the benchmark read any variable: the label its series
+	/// carry.
+	pub fn label(&self, fingerprint: &str) -> String {
+		match self.hash() {
+			Some(hash) => format!("{fingerprint} env {hash}"),
+			None => fingerprint.to_owned(),
+		}
+	}
+}
+
+/// The compilation units a Cargo build reported, whose dep-info and build scripts' output name
+/// the variables the build read.
+#[derive(Default)]
+pub struct Units {
+	/// Each unit's dep-info, rustc's `.d` beside its first output.
+	deps: BTreeSet<PathBuf>,
+	/// Each build script's output, Cargo's `output` beside its `OUT_DIR`.
+	scripts: BTreeSet<PathBuf>,
+}
+
+impl Units {
+	/// Notes the unit a message of `cargo --message-format=json` reports, if any.
+	pub fn note(&mut self, message: &Value) -> Result<(), String> {
+		match message["reason"].as_str() {
+			Some("compiler-artifact") => {
+				let filenames = message["filenames"]
+					.as_array()
+					.ok_or("cargo reported an artifact without filenames")?;
+				let first = filenames
+					.first()
+					.and_then(Value::as_str)
+					.ok_or("cargo reported an artifact without filenames")?;
+				self.deps.insert(dep_info(Path::new(first)));
+			}
+			Some("build-script-executed") => {
+				let out = message["out_dir"]
+					.as_str()
+					.ok_or("cargo reported a build script run without its OUT_DIR")?;
+				let out = Path::new(out);
+				self.scripts.insert(out.parent().unwrap_or(out).join("output"));
+			}
+			_ => {}
+		}
+		Ok(())
+	}
+
+	/// Each variable the units read, as `NAME=value` or `NAME` when unset: those rustc recorded
+	/// `env!` and `option_env!` reading, and those each build script told Cargo it reruns on,
+	/// at their values in `env`, the environment Cargo built in. Those Cargo sets for each unit,
+	/// which name where the checkout is, are left out.
+	pub fn env(&self, env: &BTreeMap<String, String>) -> Result<BTreeSet<String>, String> {
+		let mut read = BTreeSet::new();
+		for path in &self.deps {
+			let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+			for line in text.lines() {
+				let Some(dep) = line.strip_prefix("# env-dep:") else {
+					continue;
+				};
+				let name = dep.split_once('=').map_or(dep, |(name, _)| name);
+				if !launched(name) && name != "OUT_DIR" {
+					read.insert(dep.to_owned());
+				}
+			}
+		}
+		for path in &self.scripts {
+			let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+			for line in text.lines() {
+				let Some(name) = line
+					.strip_prefix("cargo::rerun-if-env-changed=")
+					.or_else(|| line.strip_prefix("cargo:rerun-if-env-changed="))
+				else {
+					continue;
+				};
+				read.insert(match env.get(name) {
+					Some(value) => format!("{name}={value}"),
+					None => name.to_owned(),
+				});
+			}
+		}
+		Ok(read)
+	}
+}
+
+/// Where rustc wrote the dep-info of the unit whose first output is `output`: beside it, named as
+/// it is less a library's `lib` and the extension.
+fn dep_info(output: &Path) -> PathBuf {
+	let name = output.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+	let stem = match name.rsplit_once('.') {
+		Some((stem, "rlib" | "rmeta" | "so" | "a" | "dylib")) => stem.strip_prefix("lib").unwrap_or(stem),
+		Some((stem, "exe" | "dll" | "wasm")) => stem,
+		_ => &name,
+	};
+	output.with_file_name(format!("{stem}.d"))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn reads_a_trace_leaving_out_the_harness_and_the_process_itself() {
+		let mut trace = Trace::default();
+		trace
+			.parse(
+				"setup getenv 1 SWOLE_BENCH 0000000000000001\n\
+				 setup getenv 1 CARGO_MANIFEST_DIR 0000000000000002\n\
+				 setup getenv 1 OPENSSL_ia32cap 00000000000000ff\n\
+				 setup getenv 0 RUST_MIN_STACK\n\
+				 setup opendir 0 /proc/self/task\n\
+				 setup open 0 /work/fixtures/a\\x20b.bin\n\
+				 setup statx 2 /work/missing\n\
+				 setup readlink 0 /work/link target\n\
+				 measured getenv 0 HOME\n\
+				 measured stat 0 /etc/hosts\n\
+				 end\n",
+			)
+			.unwrap();
+		assert_eq!(
+			trace.env,
+			BTreeMap::from([
+				("OPENSSL_ia32cap".to_owned(), Some("00000000000000ff".to_owned())),
+				("RUST_MIN_STACK".to_owned(), None),
+			])
+		);
+		assert_eq!(
+			trace.files(Path::new("/work")),
+			["open 0 fixtures/a b.bin", "readlink 0 link -> target", "statx 2 missing"]
+		);
+		assert_eq!(
+			trace.measured,
+			BTreeSet::from([
+				"called stat on /etc/hosts".to_owned(),
+				"read the environment variable HOME".to_owned()
+			])
+		);
+	}
+
+	#[test]
+	fn refuses_a_partial_trace() {
+		assert!(Trace::default().parse("setup getenv 0 A\n").is_err());
+		assert!(Trace::default().parse("setup getenv 0 A\nfull\n").is_err());
+		assert!(Trace::default().parse("setup getenv\nend\n").is_err());
+	}
+
+	#[test]
+	fn the_hash_follows_each_variable_and_value_and_is_none_without_any() {
+		let none = Env::default();
+		assert_eq!(none.hash(), None);
+		assert_eq!(none.label("x86_64-0123456789ab"), "x86_64-0123456789ab");
+		let set = |value: Option<&str>| Env {
+			run: BTreeMap::from([("A".to_owned(), value.map(str::to_owned))]),
+			build: BTreeSet::new(),
+		};
+		let built = |line: &str| Env {
+			run: BTreeMap::new(),
+			build: BTreeSet::from([line.to_owned()]),
+		};
+		let hashes: BTreeSet<String> = [set(None), set(Some("1")), set(Some("2")), built("A"), built("A=1")]
+			.iter()
+			.map(|env| env.hash().unwrap())
+			.collect();
+		assert_eq!(hashes.len(), 5);
+		assert!(set(None).label("x86_64-0123456789ab").starts_with("x86_64-0123456789ab env "));
+	}
+
+	#[test]
+	fn finds_each_units_dep_info() {
+		for (output, dep) in [
+			("/t/deps/libfoo-0a.rlib", "/t/deps/foo-0a.d"),
+			("/t/deps/libfoo-0a.rmeta", "/t/deps/foo-0a.d"),
+			("/t/deps/libmacro-0a.so", "/t/deps/macro-0a.d"),
+			("/t/deps/fixture-0a", "/t/deps/fixture-0a.d"),
+			("/t/build/foo-0a/build_script_build-0a", "/t/build/foo-0a/build_script_build-0a.d"),
+		] {
+			assert_eq!(dep_info(Path::new(output)), Path::new(dep), "{output}");
+		}
+	}
+}

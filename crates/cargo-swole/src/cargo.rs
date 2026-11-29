@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-use crate::Job;
+use crate::{Job, inputs};
 
 /// The cfg CodSpeed's compatibility crates take to run each benchmark once around its hooks.
 const CFG: &str = "--cfg=codspeed";
@@ -237,13 +237,13 @@ struct Listed {
 /// benchmarks each has, with the workspace's root. A target that lists none, such as one whose
 /// benchmarks are all compiled out on this host, is left out, and named on stderr: whoever
 /// measures the jobs fails a run left with no benchmark.
-fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>), String> {
+fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>, BTreeSet<String>), String> {
 	let args = how.args;
 	let root = codspeed_root(&workspace_root(dir, args)?)?;
-	let targets = build(dir, args, how.rustflags)?;
+	let (targets, read) = build(dir, args, how.rustflags)?;
 	if targets.is_empty() {
 		eprintln!("swole: cargo built no benchmark target");
-		return Ok((root, Vec::new()));
+		return Ok((root, Vec::new(), read));
 	}
 	// Every target lists its benchmarks at once: a harness target only evaluates their args,
 	// and one of CodSpeed's crates runs each natively, far faster than under Valgrind.
@@ -287,13 +287,13 @@ fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>), String> {
 			names,
 		});
 	}
-	Ok((root, found))
+	Ok((root, found, read))
 }
 
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
 /// benchmarks each has as a job, one benchmark a process.
 pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
-	let (root, listed) = discover(dir, how)?;
+	let (root, listed, read) = discover(dir, how)?;
 	let mut jobs = Vec::new();
 	for Listed {
 		target,
@@ -310,6 +310,9 @@ pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
 				command,
 				expect: Some(name),
 				codspeed: harness == Harness::CodSpeed,
+				// Cargo's messages carry no unit's dependencies, so every variable the build read
+				// is each benchmark's.
+				build: read.clone(),
 			});
 		}
 	}
@@ -319,7 +322,7 @@ pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and names the
 /// benchmarks they have, sorted, without running any but CodSpeed's crates'.
 pub fn names(dir: &Path, how: &Build) -> Result<Vec<String>, String> {
-	let (_, listed) = discover(dir, how)?;
+	let (_, listed, _) = discover(dir, how)?;
 	let mut names: Vec<String> = listed.into_iter().flat_map(|listed| listed.names).collect();
 	names.sort();
 	Ok(names)
@@ -684,8 +687,13 @@ pub fn manifest_path(args: &[String]) -> Option<&str> {
 
 /// Builds every benchmark target with CodSpeed's cfg, as `cargo codspeed build` does, and
 /// returns each with how Cargo launches it: `cargo bench` runs each through this executable as
-/// its runner, which records the launch rather than running it.
-fn build(dir: &Path, args: &[String], rustflags: &[&str]) -> Result<Vec<(Target, Launch)>, String> {
+/// its runner, which records the launch rather than running it. And each variable the build read,
+/// as [`inputs::Units::env`] names it.
+fn build(
+	dir: &Path,
+	args: &[String],
+	rustflags: &[&str],
+) -> Result<(Vec<(Target, Launch)>, BTreeSet<String>), String> {
 	let exe = crate::perf::helper()?;
 	let exe = exe.to_str().ok_or("swole's own path is not UTF-8")?;
 	// A launch's environment holds whatever secrets the caller exported, so it goes to a
@@ -747,12 +755,14 @@ fn build(dir: &Path, args: &[String], rustflags: &[&str]) -> Result<Vec<(Target,
 	eprintln!("swole: building benchmarks in {}", dir.display());
 	let mut child = cargo.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
 	let stdout = child.stdout.take().expect("stdout is piped");
+	let mut units = inputs::Units::default();
 	let built = (|| {
 		let mut targets = Vec::new();
 		for line in BufReader::new(stdout).lines() {
 			let line = line.map_err(|e| format!("cannot read cargo's output: {e}"))?;
 			let message: Value =
 				serde_json::from_str(&line).map_err(|e| format!("cargo printed a line not JSON ({e}): {line}"))?;
+			units.note(&message)?;
 			if let Some(target) = bench(&message)? {
 				targets.push(target);
 			}
@@ -784,7 +794,8 @@ fn build(dir: &Path, args: &[String], rustflags: &[&str]) -> Result<Vec<(Target,
 			);
 		}
 	}
-	built
+	let read = units.env(&env)?;
+	let built = built
 		.into_iter()
 		.map(|target| {
 			let launch = launches.remove(&target.executable).ok_or(format!(
@@ -808,7 +819,8 @@ fn build(dir: &Path, args: &[String], rustflags: &[&str]) -> Result<Vec<(Target,
 			}
 			Ok((target, launch))
 		})
-		.collect()
+		.collect::<Result<_, String>>()?;
+	Ok((built, read))
 }
 
 /// The benchmark target a cargo message reports built, if it reports one.
