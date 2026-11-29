@@ -677,10 +677,16 @@ fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result
 		.get("CARGO_HOME")
 		.map(PathBuf::from)
 		.or_else(|| env.get("HOME").map(|home| Path::new(home).join(".cargo")));
-	let dirs: Vec<PathBuf> = dir.ancestors().map(|dir| dir.join(".cargo")).chain(home).collect();
+	let dirs: Vec<PathBuf> = dir.ancestors().map(|dir| dir.join(".cargo")).collect();
+	// The nearer a directory is to the build's, the higher its precedence; Cargo's home is lowest,
+	// and read once: where it is also one of the directories, as `~/.cargo` is for a workspace
+	// under `~`, it keeps that place.
+	let home = home.filter(|home| {
+		let home = home.canonicalize().unwrap_or_else(|_| home.clone());
+		!dirs.iter().any(|dir| dir.canonicalize().is_ok_and(|dir| dir == home))
+	});
 	let mut files = Vec::new();
-	// The nearer a directory is to the build's, the higher its precedence; Cargo's home is lowest.
-	for cargo in dirs.into_iter().rev() {
+	for cargo in home.into_iter().chain(dirs.into_iter().rev()) {
 		// Where both are, Cargo reads `config` alone.
 		let Some(path) = ["config", "config.toml"]
 			.into_iter()
@@ -844,6 +850,14 @@ fn config_rustflags(dir: &Path, args: &[String], env: &BTreeMap<String, String>)
 /// all, then `build.rustflags`. Each tier's lists join across layers instead of the higher
 /// replacing the lower.
 fn merge(layers: &[&Source], target: &str, cfgs: Option<&[Cfg]>) -> Result<Vec<String>, String> {
+	// Cargo keys a custom target's tables by its file's stem.
+	let target_key = match target.strip_suffix(".json") {
+		Some(path) => Path::new(path)
+			.file_name()
+			.and_then(|name| name.to_str())
+			.unwrap_or(target),
+		None => target,
+	};
 	let mut build = Vec::new();
 	let mut triple = Vec::new();
 	let mut by_cfg: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -857,7 +871,7 @@ fn merge(layers: &[&Source], target: &str, cfgs: Option<&[Cfg]>) -> Result<Vec<S
 			let Some(value) = table.get("rustflags") else {
 				continue;
 			};
-			if key == target {
+			if key == target_key {
 				triple.extend(list(value)?);
 			} else if cfgs.is_some_and(|cfgs| CfgExpr::matches_key(key, cfgs)) {
 				by_cfg.entry(key).or_default().extend(list(value)?);
@@ -1570,6 +1584,17 @@ mod tests {
 	}
 
 	#[test]
+	fn reads_cargos_home_once_where_it_is_a_parent_of_the_build() {
+		// `~/.cargo` for a workspace under `~`: the home is also an ancestor's `.cargo`.
+		let files = [("ws/.cargo/config.toml", "[build]\nrustflags = [\"--cfg=m_home\"]\n")];
+		let fixture = Fixture::new(&files);
+		let home = fixture.root.join("ws/.cargo");
+		let env = fixture.env(&[("CARGO_HOME", home.to_str().unwrap())]);
+		assert_eq!(fixture.cargo_cfgs(&env, &[]), ["--cfg=m_home"]);
+		assert_eq!(fixture.swole_cfgs(&env, &[]), ["--cfg=m_home"]);
+	}
+
+	#[test]
 	fn an_empty_target_entry_leaves_the_build_flags() {
 		let host = Command::new("rustc").arg("-vV").output().unwrap().stdout;
 		let host = String::from_utf8(host).unwrap();
@@ -1587,6 +1612,8 @@ mod tests {
 		);
 	}
 
+	// `+avx2` is x86's: another architecture's rustc would ignore it, and select no cfg.
+	#[cfg(target_arch = "x86_64")]
 	#[test]
 	fn evaluates_a_cfg_key_against_the_cfgs_the_flags_without_one_change() {
 		let host = Command::new("rustc").arg("-vV").output().unwrap().stdout;

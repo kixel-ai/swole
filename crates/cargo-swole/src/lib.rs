@@ -419,7 +419,11 @@ impl Measure {
 
 /// Each benchmark's headline count under one fingerprint, and every other measure of it.
 pub(crate) struct Counts {
+	/// The label of the counts' series: the environment's, and the build's rustflags.
 	pub fingerprint: String,
+	/// The label without the build's rustflags, which two trees' counts must share to compare:
+	/// the series of the tree under test names them, whichever the other was built with.
+	pub environment: String,
 	/// The fingerprint's inputs, a line each, reflecting the benchmark process's loaded libc.
 	pub host: String,
 	/// The median of a benchmark's samples, or its one count.
@@ -442,6 +446,7 @@ impl Counts {
 	pub(crate) fn none(counter: &Counter) -> Self {
 		Self {
 			fingerprint: counter.fingerprint.clone(),
+			environment: counter.fingerprint.clone(),
 			host: counter.host.clone(),
 			counts: BTreeMap::new(),
 			spread: BTreeMap::new(),
@@ -863,7 +868,9 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		&& let Some(bench_libc) =
 			fingerprint::require_single_libc(libcs.iter().map(|(name, libc)| (name.as_str(), libc.as_deref())), true)?
 	{
-		let resolved = native.with_rustflags(&rustflags).with_libc(Some(bench_libc));
+		let resolved = native.with_libc(Some(bench_libc));
+		counts.environment = resolved.label();
+		let resolved = resolved.with_rustflags(&rustflags);
 		counts.fingerprint = resolved.label();
 		counts.host = resolved.describe();
 	}

@@ -198,6 +198,7 @@ mod tests {
 	fn sides(base: &[(&str, u64)], head: &[(&str, u64)]) -> (Counts, Counts) {
 		let counter = |costs: &[(&str, u64)]| Counts {
 			fingerprint: String::new(),
+			environment: String::new(),
 			host: String::new(),
 			counts: BTreeMap::new(),
 			spread: BTreeMap::new(),
