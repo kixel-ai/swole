@@ -27,6 +27,10 @@ pub struct Trace {
 	pub files: BTreeSet<String>,
 	/// Each read a measured call made, as a run that fails names it.
 	pub measured: BTreeSet<String>,
+	/// The value each process that measured first read each variable with, which the merged
+	/// `env` cannot tell apart when helpers read other values: those the harness or its launch
+	/// sets left out.
+	pub first: BTreeMap<String, BTreeSet<Option<String>>>,
 	/// Whether every process that measured said when it measured a call, which a harness too old
 	/// never does.
 	pub window: bool,
@@ -143,6 +147,10 @@ impl Trace {
 			if env {
 				if !launched(&subject) {
 					let value = (result == "1").then(|| detail.unwrap_or_default());
+					// A process's trace lists its reads in the order it first made them.
+					self.first
+						.entry(subject.clone())
+						.or_insert_with(|| BTreeSet::from([value.clone()]));
 					self.env.entry(subject).or_default().insert(value);
 				}
 			} else if !own(&subject) {
@@ -190,6 +198,13 @@ impl Trace {
 			if one.window {
 				windowed.insert(pid.to_owned());
 			}
+			// Only a process that measured supplies the values its count started from.
+			let first = std::mem::take(&mut one.first);
+			if pids.contains(&pid) {
+				for (name, values) in first {
+					trace.first.entry(name).or_default().extend(values);
+				}
+			}
 			trace.extend(&one);
 			found.insert(pid.to_owned());
 		}
@@ -209,6 +224,12 @@ impl Trace {
 	pub fn extend(&mut self, other: &Trace) {
 		for (name, values) in &other.env {
 			self.env.entry(name.clone()).or_default().extend(values.iter().cloned());
+		}
+		for (name, values) in &other.first {
+			self.first
+				.entry(name.clone())
+				.or_default()
+				.extend(values.iter().cloned());
 		}
 		self.files.extend(other.files.iter().cloned());
 		self.measured.extend(other.measured.iter().cloned());
@@ -251,6 +272,8 @@ impl Trace {
 pub struct Env {
 	/// Each variable its process looked up, with each value's hash it had, or `None` when unset.
 	pub run: BTreeMap<String, BTreeSet<Option<String>>>,
+	/// The value each process that measured first read each variable with, of those in `run`.
+	pub first: BTreeMap<String, BTreeSet<Option<String>>>,
 	/// Each variable its build read, as `NAME=value`, or `NAME` when unset.
 	pub build: BTreeSet<String>,
 }
@@ -265,6 +288,13 @@ impl Env {
 		let mut hash = Fnv::default();
 		for (name, values) in &self.run {
 			hash.write("run");
+			hash.write(name);
+			for value in values {
+				hash.write(value.as_deref().unwrap_or("unset"));
+			}
+		}
+		for (name, values) in &self.first {
+			hash.write("first");
 			hash.write(name);
 			for value in values {
 				hash.write(value.as_deref().unwrap_or("unset"));
@@ -364,7 +394,7 @@ impl Units {
 		for path in &self.scripts {
 			let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
 			for line in text.lines() {
-				// Cargo trims each line and value, so a name with spaces around it is the same name.
+				// Cargo trims each line, so a name with spaces after it is the same name.
 				let line = line.trim();
 				let Some(name) = line
 					.strip_prefix("cargo::rerun-if-env-changed=")
@@ -372,7 +402,6 @@ impl Units {
 				else {
 					continue;
 				};
-				let name = name.trim();
 				if !scripted(name) {
 					names.insert(name.to_owned());
 				}
@@ -449,8 +478,7 @@ fn dep_info(output: &Path) -> PathBuf {
 fn copied_from(output: &Path, dirs: &BTreeSet<PathBuf>) -> Result<PathBuf, String> {
 	use std::os::unix::fs::MetadataExt;
 	let meta = std::fs::metadata(output).map_err(|e| format!("cannot read {}: {e}", output.display()))?;
-	let bytes = std::fs::read(output).map_err(|e| format!("cannot read {}: {e}", output.display()))?;
-	let mut same = Vec::new();
+	let mut sized = Vec::new();
 	let examples = dirs.iter().filter_map(|dir| Some(dir.parent()?.join("examples")));
 	for dir in dirs.iter().cloned().chain(examples) {
 		let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -468,11 +496,16 @@ fn copied_from(output: &Path, dirs: &BTreeSet<PathBuf>) -> Result<PathBuf, Strin
 			if (found.dev(), found.ino()) == (meta.dev(), meta.ino()) {
 				return Ok(path);
 			}
-			if found.len() == meta.len()
-				&& std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))? == bytes
-			{
-				same.push(path);
+			if found.len() == meta.len() {
+				sized.push(path);
 			}
+		}
+	}
+	// Cargo copied it rather than linking it: compared only once no file is the same one.
+	let mut same = Vec::new();
+	for path in sized {
+		if same_bytes(output, &path)? {
+			same.push(path);
 		}
 	}
 	match <[PathBuf; 1]>::try_from(same) {
@@ -487,6 +520,37 @@ fn copied_from(output: &Path, dirs: &BTreeSet<PathBuf>) -> Result<PathBuf, Strin
 				.collect::<Vec<_>>()
 				.join(", ")
 		)),
+	}
+}
+
+/// Whether the files at `a` and `b` hold the same bytes, read a block at a time, so a large
+/// binary is never held whole.
+fn same_bytes(a: &Path, b: &Path) -> Result<bool, String> {
+	use std::io::Read;
+	let open = |path: &Path| std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()));
+	// Fills `buf` from `file` as far as it goes, returning how much it filled.
+	let fill = |file: &mut std::fs::File, buf: &mut [u8], path: &Path| -> Result<usize, String> {
+		let mut filled = 0;
+		while filled < buf.len() {
+			match file.read(&mut buf[filled..]) {
+				Ok(0) => break,
+				Ok(n) => filled += n,
+				Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+				Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+			}
+		}
+		Ok(filled)
+	};
+	let (mut x, mut y) = (open(a)?, open(b)?);
+	let (mut xs, mut ys) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+	loop {
+		let (n, m) = (fill(&mut x, &mut xs, a)?, fill(&mut y, &mut ys, b)?);
+		if xs[..n] != ys[..m] {
+			return Ok(false);
+		}
+		if n == 0 {
+			return Ok(true);
+		}
 	}
 }
 
@@ -535,6 +599,9 @@ mod tests {
 			])
 		);
 		assert!(trace.window);
+		// RUST_LOG was first read unset, then set.
+		assert_eq!(trace.first["RUST_LOG"], BTreeSet::from([None]));
+		assert!(!trace.first.contains_key("LD_PRELOAD"));
 		assert_eq!(
 			trace.files(Path::new("/work")),
 			[
@@ -566,6 +633,16 @@ mod tests {
 		assert!(Trace::read(&dir, &["1"], "a").unwrap().window);
 		assert!(!Trace::read(&dir, &["2"], "a").unwrap().window);
 		assert!(!Trace::read(&dir, &["1", "2"], "a").unwrap().window);
+		// The value a measuring process started from, not a helper's.
+		std::fs::write(
+			dir.join("inputs.1"),
+			"setup getenv 1 0 L 0000000000000001\nsetup getenv 1 0 L 0000000000000002\nwindow\nend\n",
+		)
+		.unwrap();
+		std::fs::write(dir.join("inputs.2"), "setup getenv 1 0 L 0000000000000002\nend\n").unwrap();
+		let trace = Trace::read(&dir, &["1"], "a").unwrap();
+		assert_eq!(trace.first["L"], BTreeSet::from([Some("0000000000000001".to_owned())]));
+		assert_eq!(trace.env["L"].len(), 2);
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
@@ -592,12 +669,20 @@ mod tests {
 		assert_eq!(none.label("x86_64-0123456789ab"), "x86_64-0123456789ab");
 		let set = |value: Option<&str>| Env {
 			run: BTreeMap::from([("A".to_owned(), BTreeSet::from([value.map(str::to_owned)]))]),
-			build: BTreeSet::new(),
+			..Env::default()
 		};
 		let built = |line: &str| Env {
-			run: BTreeMap::new(),
 			build: BTreeSet::from([line.to_owned()]),
+			..Env::default()
 		};
+		// The same values read, from another start.
+		let both = BTreeSet::from([Some("1".to_owned()), Some("2".to_owned())]);
+		let started = |value: &str| Env {
+			run: BTreeMap::from([("A".to_owned(), both.clone())]),
+			first: BTreeMap::from([("A".to_owned(), BTreeSet::from([Some(value.to_owned())]))]),
+			..Env::default()
+		};
+		assert_ne!(started("1").hash(), started("2").hash());
 		let hashes: BTreeSet<String> = [set(None), set(Some("1")), set(Some("2")), built("A"), built("A=1")]
 			.iter()
 			.map(|env| env.hash().unwrap())
@@ -654,6 +739,14 @@ mod tests {
 		std::fs::write(dir.join("build/examples/demo-0a"), "example").unwrap();
 		std::fs::hard_link(dir.join("build/examples/demo-0a"), dir.join("demo")).unwrap();
 		assert_eq!(found("demo").unwrap(), dir.join("build/examples/demo-0a.d"));
+		// Compared a block at a time: past the first block, equal, or not at the last byte.
+		let mut big = vec![7u8; 200_000];
+		std::fs::write(dir.join("big-a"), &big).unwrap();
+		std::fs::write(dir.join("big-b"), &big).unwrap();
+		assert!(same_bytes(&dir.join("big-a"), &dir.join("big-b")).unwrap());
+		*big.last_mut().unwrap() = 8;
+		std::fs::write(dir.join("big-b"), &big).unwrap();
+		assert!(!same_bytes(&dir.join("big-a"), &dir.join("big-b")).unwrap());
 		std::fs::write(dir.join("unlinked"), "nothing like it").unwrap();
 		assert!(found("unlinked").is_err());
 		std::fs::remove_dir_all(&dir).unwrap();
