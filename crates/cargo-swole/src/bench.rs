@@ -836,15 +836,15 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Option<(String, bool
 			return Ok(None);
 		}
 		// A sample to warm up, as timing's calibration does, which the profile drops with setup's.
-		process.sample(how.iterations)?;
-		drop(rings.drain()?);
+		rings.during(|| process.sample(how.iterations))?.0?;
 		let started = Instant::now();
 		let mut calls = 0;
 		let mut samples = crate::profile::Samples::default();
 		while timed(calls, how.call) < PROFILED && started.elapsed() < PROFILE_WALL {
-			process.sample(how.iterations)?;
+			let (sample, taken) = rings.during(|| process.sample(how.iterations))?;
+			sample?;
 			calls += how.iterations;
-			samples.add(rings.drain()?);
+			samples.add(taken);
 		}
 		let path = format!("/proc/{}/maps", process.child.id());
 		let maps = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
@@ -858,10 +858,11 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Option<(String, bool
 				job.label, samples.lost, samples.throttled
 			));
 		}
-		// A ring that filled may have dropped samples the kernel had no later room to say it dropped.
+		// A ring that filled, though read as it filled, may have dropped samples the kernel had no
+		// later room to say it dropped.
 		if samples.filled > 0 {
 			return Err(format!(
-				"{}: a sample of {} calls filled a CPU's ring buffer while profiling it, so its profile may miss cycles",
+				"{}: a sample of {} calls filled a CPU's ring buffer faster than swole read it while profiling it, so its profile may miss cycles",
 				job.label, how.iterations
 			));
 		}
