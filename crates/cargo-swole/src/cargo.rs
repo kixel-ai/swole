@@ -850,21 +850,22 @@ fn config_rustflags(dir: &Path, args: &[String], env: &BTreeMap<String, String>)
 /// all, then `build.rustflags`. Each tier's lists join across layers instead of the higher
 /// replacing the lower.
 fn merge(layers: &[&Source], target: &str, cfgs: Option<&[Cfg]>) -> Result<Vec<String>, String> {
-	// Cargo keys a custom target's tables by its file's stem.
-	let target_key = match target.strip_suffix(".json") {
-		Some(path) => Path::new(path)
-			.file_name()
-			.and_then(|name| name.to_str())
-			.unwrap_or(target),
-		None => target,
-	};
+	let target_key = target_key(target);
 	let mut build = Vec::new();
 	let mut triple = Vec::new();
 	let mut by_cfg: BTreeMap<&str, Vec<String>> = BTreeMap::new();
 	for layer in layers {
-		let list = |value: &toml::Value| flag_list(value).map_err(|e| format!("{} {e}", layer.name));
+		// A list joins the flags of the sources below it, but a string replaces them.
+		let set = |flags: &mut Vec<String>, value: &toml::Value| -> Result<(), String> {
+			let given = flag_list(value).map_err(|e| format!("{} {e}", layer.name))?;
+			if value.is_str() {
+				flags.clear();
+			}
+			flags.extend(given);
+			Ok(())
+		};
 		if let Some(value) = layer.table.get("build").and_then(|build| build.get("rustflags")) {
-			build.extend(list(value)?);
+			set(&mut build, value)?;
 		}
 		let tables = layer.table.get("target").and_then(toml::Value::as_table);
 		for (key, table) in tables.into_iter().flatten() {
@@ -872,14 +873,26 @@ fn merge(layers: &[&Source], target: &str, cfgs: Option<&[Cfg]>) -> Result<Vec<S
 				continue;
 			};
 			if key == target_key {
-				triple.extend(list(value)?);
+				set(&mut triple, value)?;
 			} else if cfgs.is_some_and(|cfgs| CfgExpr::matches_key(key, cfgs)) {
-				by_cfg.entry(key).or_default().extend(list(value)?);
+				set(by_cfg.entry(key).or_default(), value)?;
 			}
 		}
 	}
 	let target: Vec<String> = triple.into_iter().chain(by_cfg.into_values().flatten()).collect();
 	Ok(if target.is_empty() { build } else { target })
+}
+
+/// What Cargo's configuration and environment name a target by: a custom target's file stem,
+/// else the target.
+fn target_key(target: &str) -> &str {
+	match target.strip_suffix(".json") {
+		Some(path) => Path::new(path)
+			.file_name()
+			.and_then(|name| name.to_str())
+			.unwrap_or(target),
+		None => target,
+	}
 }
 
 /// A rustflags value: a list of flags, or a string of them split on whitespace.
@@ -901,6 +914,7 @@ fn flag_list(value: &toml::Value) -> Result<Vec<String>, String> {
 /// The environment's Cargo configuration for a build for `target`, as a config source: its
 /// `CARGO_BUILD_RUSTFLAGS`, `CARGO_BUILD_TARGET`, and `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`.
 fn env_source(env: &BTreeMap<String, String>, target: &str) -> Source {
+	let target = target_key(target);
 	let flags = |name: &str| {
 		env.get(name).map(|flags| {
 			toml::Value::Array(
@@ -1592,6 +1606,33 @@ mod tests {
 		let env = fixture.env(&[("CARGO_HOME", home.to_str().unwrap())]);
 		assert_eq!(fixture.cargo_cfgs(&env, &[]), ["--cfg=m_home"]);
 		assert_eq!(fixture.swole_cfgs(&env, &[]), ["--cfg=m_home"]);
+	}
+
+	#[test]
+	fn a_string_of_flags_replaces_a_lower_sources_where_a_list_joins() {
+		let files = [
+			(
+				"home/config.toml",
+				"[build]\nrustflags = \"--cfg=m_home --cfg=m_home2\"\n",
+			),
+			(
+				"ws/crate/.cargo/config.toml",
+				"[build]\nrustflags = \"--cfg=m_crate\"\n",
+			),
+		];
+		agrees_with_cargo(&files, &[], &[], &["--cfg=m_crate"]);
+	}
+
+	#[test]
+	fn keys_a_custom_target_by_its_stem() {
+		let file = Source {
+			name: "a file".to_owned(),
+			table: "[target.custom]\nrustflags = [\"--cfg=a\"]\n".parse().unwrap(),
+		};
+		let vars = BTreeMap::from([("CARGO_TARGET_CUSTOM_RUSTFLAGS".to_owned(), "--cfg=b".to_owned())]);
+		let target = "targets/custom.json";
+		let flags = merge(&[&file, &env_source(&vars, target)], target, Some(&[])).unwrap();
+		assert_eq!(flags, ["--cfg=a", "--cfg=b"]);
 	}
 
 	#[test]
