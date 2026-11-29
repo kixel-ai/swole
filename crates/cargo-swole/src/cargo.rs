@@ -677,9 +677,8 @@ fn configured(
 						&& name.ends_with("_RUSTFLAGS"))
 			}
 			Key::Runner => name.starts_with("CARGO_TARGET_") && name.ends_with("_RUNNER"),
-			Key::StringRunner(_) => false,
-			Key::Env(_) => false,
-			Key::Target => name == "CARGO_BUILD_TARGET",
+			// Only config files and `--config` are looked through for these.
+			Key::StringRunner(_) | Key::Env(_) | Key::Target => false,
 		};
 		if found {
 			return Ok(Some(format!("the environment's {name}")));

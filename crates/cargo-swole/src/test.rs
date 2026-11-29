@@ -38,6 +38,7 @@ options:
   --jobs <n>        how many batches run at once (default: every core)
   --no-clippy       build without clippy-driver's lints
   --allow-warnings  let a build that warns run its tests
+  --ignored         run only the tests marked #[ignore], such as those needing hardware
   --cross           build and run through cross, whose containers get --init so a signal
                     reaches the test (needs --target)";
 
@@ -48,6 +49,8 @@ struct Options {
 	jobs: Option<usize>,
 	clippy: bool,
 	allow_warnings: bool,
+	/// Whether to run only the ignored tests, as libtest's `--ignored`.
+	ignored: bool,
 	cross: bool,
 	cargo: Vec<String>,
 }
@@ -60,6 +63,7 @@ impl Options {
 			jobs: None,
 			clippy: true,
 			allow_warnings: false,
+			ignored: false,
 			cross: false,
 			cargo: Vec::new(),
 		};
@@ -79,6 +83,7 @@ impl Options {
 				}
 				"--no-clippy" => options.clippy = false,
 				"--allow-warnings" => options.allow_warnings = true,
+				"--ignored" => options.ignored = true,
 				"--cross" => options.cross = true,
 				"--" => options.cargo = args.by_ref().cloned().collect(),
 				_ if arg.starts_with('-') => return Err(format!("unknown argument {arg}\n\n{USAGE}")),
@@ -614,17 +619,30 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 			"{source} sets build.target, which swole cannot read there: pass --target"
 		));
 	}
+	let host = config
+		.host_triple()
+		.map_err(|e| format!("cannot tell the host's target: {e}"))?
+		.to_owned();
+	// Cargo reads `host-tuple` as the host's, which the library takes literally.
+	let named = targets(&options.cargo)
+		.into_iter()
+		.map(|triple| if triple == "host-tuple" { host.clone() } else { triple });
 	let triples: Vec<String> = config
-		.build_target_for_config(targets(&options.cargo))
+		.build_target_for_config(named)
 		.map_err(|e| format!("cannot tell which targets the build is for: {e}"))?
 		.iter()
 		.map(|target| target.triple().to_owned())
 		.collect();
+	// Cargo builds and runs a proc-macro's tests for the host, through the host's runner.
+	let mut launched = triples.clone();
+	if !launched.contains(&host) {
+		launched.push(host);
+	}
 	let shared = shared_args(options, &config)?;
 	let mut manifests = BTreeMap::new();
 	eprintln!("swole: building tests in {}", dir.display());
 	if options.cross {
-		return cross(options, &config, &triples, &shared, &mut manifests);
+		return cross(options, &config, &triples, &launched, &shared, &mut manifests);
 	}
 	let captures = cargo::Captures::create()?;
 	let helper = crate::perf::helper()?;
@@ -635,7 +653,7 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 		.collect();
 	let mut command = Command::new("cargo");
 	command.args(["test", "--message-format=json-render-diagnostics"]);
-	for triple in &triples {
+	for triple in &launched {
 		// The triple's own key on the command line wins over the environment's and every config
 		// file's, string, array, or `cfg`, and only this Cargo reads it, not one a build script
 		// runs. It takes the type a config file gives the key, since Cargo merges the two.
@@ -683,7 +701,7 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 	let built = artifacts(command)?;
 	let mut launches = cargo::launches(&captures.0)?;
 	let mut runners: BTreeMap<String, Vec<OsString>> = BTreeMap::new();
-	for triple in &triples {
+	for triple in &launched {
 		let runner = config
 			.runner(triple.as_str())
 			.map_err(|e| format!("cannot read {triple}'s runner: {e}"))?
@@ -708,7 +726,7 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 			));
 		}
 		let triple = launch.target.ok_or(format!("cargo launched {label} for no target"))?;
-		if triples.len() > 1 {
+		if launched.len() > 1 {
 			label = format!("{label} ({triple})");
 		}
 		binaries.push(Binary {
@@ -718,7 +736,7 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 				executable: artifact.executable,
 				runner: runners[&triple].clone(),
 				dir: launch.dir,
-				env: launch.env,
+				env: without_mbx_session(launch.env)?,
 			},
 		});
 	}
@@ -727,11 +745,12 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 
 /// Builds the tests through `cross`, and returns how to launch each test binary: a `cross test`
 /// of the whole build, whose runner runs only that binary, so each launch selects the packages
-/// and features the build did.
+/// and features the build did. `launched` adds the host, whose runner a proc-macro's tests take.
 fn cross(
 	options: &Options,
 	config: &cargo_config2::Config,
 	triples: &[String],
+	launched: &[String],
 	shared: &[String],
 	manifests: &mut BTreeMap<PathBuf, toml::Table>,
 ) -> Result<Vec<Binary>, String> {
@@ -763,7 +782,7 @@ fn cross(
 			.chain(shared.iter().cloned())
 			.chain(options.cargo.iter().cloned())
 			.collect();
-		for triple in triples {
+		for triple in launched {
 			// The runner cross's image sets, which the triple's key here replaces, is still in
 			// the environment, so the script chains it, word-split as Cargo splits it.
 			let variable = runner_variable(triple);
@@ -784,6 +803,52 @@ fn cross(
 	Ok(binaries)
 }
 
+/// A launch's environment as the caller gave it, without the build session mbx's Cargo shim
+/// overlays, which has closed by the time the test runs: as mbx itself launches `cargo run`
+/// (`application_environment` in mbx's `cli/launch.rs`), restoring each value it overwrote,
+/// keeping Cargo's own `CARGO`, and putting the caller's PATH back behind what Cargo added.
+fn without_mbx_session(mut env: BTreeMap<String, String>) -> Result<BTreeMap<String, String>, String> {
+	let Some(restore) = env.remove("MBX_SESSION_RESTORE") else {
+		return Ok(env);
+	};
+	let utf8 = |value: OsString| {
+		value
+			.into_string()
+			.map_err(|value| format!("mbx restores {} to a value not UTF-8", value.to_string_lossy()))
+	};
+	let bad = |e| format!("cannot read mbx's MBX_SESSION_RESTORE: {e}");
+	let restore: Vec<(OsString, Option<OsString>)> = serde_json::from_str(&restore).map_err(bad)?;
+	let build: Option<OsString> = match env.get("MBX_SESSION_PATH") {
+		Some(path) => serde_json::from_str(path).map_err(|e| format!("cannot read mbx's MBX_SESSION_PATH: {e}"))?,
+		None => None,
+	};
+	let cargo = env.get("CARGO").cloned();
+	let launch = env.get("PATH").cloned();
+	for (name, value) in restore {
+		let name = utf8(name)?;
+		match value {
+			Some(value) => env.insert(name, utf8(value)?),
+			None => env.remove(&name),
+		};
+	}
+	env.remove("MBX_LAUNCH_CAPTURE");
+	env.remove("MBX_LAUNCH_FORWARD");
+	if let Some(cargo) = cargo {
+		env.insert("CARGO".to_owned(), cargo);
+	}
+	if let (Some(build), Some(launch)) = (build, launch) {
+		let build: Vec<PathBuf> = std::env::split_paths(&build).collect();
+		let mut paths: Vec<PathBuf> = std::env::split_paths(&launch).collect();
+		if paths.ends_with(&build) {
+			paths.truncate(paths.len() - build.len());
+			paths.extend(std::env::split_paths(env.get("PATH").map_or("", String::as_str)));
+			let path = std::env::join_paths(paths).map_err(|e| format!("cannot restore the caller's PATH: {e}"))?;
+			env.insert("PATH".to_owned(), utf8(path)?);
+		}
+	}
+	Ok(env)
+}
+
 /// The environment variable that sets `triple`'s runner.
 fn runner_variable(triple: &str) -> String {
 	format!("CARGO_TARGET_{}_RUNNER", triple.to_uppercase().replace(['-', '.'], "_"))
@@ -799,7 +864,10 @@ fn list(run: &Run, binary: &Binary) -> Result<Vec<String>, String> {
 	if !binary.libtest {
 		return Ok(vec![binary.label.clone()]);
 	}
-	let args = ["--list", "--format", "terse"].map(str::to_owned);
+	let mut args = ["--list", "--format", "terse"].map(str::to_owned).to_vec();
+	if run.options.ignored {
+		args.push("--ignored".to_owned());
+	}
 	let mut child = process::spawn(run.command(binary, &args, false))?;
 	let deadline = Instant::now() + run.options.timeout;
 	let mut out = Vec::new();
@@ -886,6 +954,8 @@ struct Failure {
 	alone: Option<bool>,
 	/// Whether libtest reported it failed but a later crash or hang lost its output.
 	lost: bool,
+	/// Whether a libtest run it started hid its result, which its run alone decides.
+	hidden: bool,
 }
 
 impl Failure {
@@ -947,6 +1017,12 @@ struct Attempt {
 }
 
 impl Attempt {
+	/// Whether a libtest run the running test started may have hidden its result: libtest exited
+	/// as it does once its tests ran, passing or failing, with that test still unreported.
+	fn hidden(&self) -> bool {
+		self.nested && !self.timed_out && matches!(self.status.code(), Some(0 | 101))
+	}
+
 	/// The last the process printed, without mbx's grant.
 	fn tail(&self) -> String {
 		let out = String::from_utf8_lossy(&self.parser.tail).replacen(&format!("{}\n", libtest::GRANTED), "", 1);
@@ -964,6 +1040,7 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 		// plain, though a runner may give the test a terminal.
 		["--test-threads=1", "--format=pretty", "--color=never", "--exact"]
 			.into_iter()
+			.chain(run.options.ignored.then_some("--ignored"))
 			.map(str::to_owned)
 			.chain(tests.iter().cloned())
 			.collect()
@@ -1014,9 +1091,10 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 						}
 						Event::Summary => depth = depth.saturating_sub(1),
 						// Only a test asked for, from this binary's own run, while none runs. A test
-						// a nested run hides runs again in a fresh process.
+						// a nested run hides runs again in a fresh process. Once the bound ran out, the
+						// test that ran past it keeps its verdict, whatever it prints while it dies.
 						Event::Started(name) => {
-							if running.is_none() && depth <= 1 && tests.contains(&name) {
+							if !timed_out && running.is_none() && depth <= 1 && tests.contains(&name) {
 								running = Some((name, now));
 								nested = false;
 								mark = now;
@@ -1025,8 +1103,8 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 						// A nested run's result for the same name is not this test's, which may still
 						// fail, crash, or hang after it.
 						Event::Finished(name, status) => {
-							if depth <= 1
-								&& let Some((test, start)) = &running
+							if !timed_out
+								&& depth <= 1 && let Some((test, start)) = &running
 								&& *test == name
 							{
 								results.push((name, status, now - *start));
@@ -1050,6 +1128,18 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 			process::Next::Done(status) => break status,
 		}
 	};
+	// A test that ran its own binary, whose run never closed, hides its result among that run's.
+	// Run alone, the outer run's summary, its last, and its exit status still tell it.
+	if let [only] = tests
+		&& nested
+		&& !timed_out
+		&& let Some((name, start)) = &running
+		&& name == only
+		&& let Some(alone) = parser.summary.as_deref().and_then(|summary| alone(summary, status))
+	{
+		results.push((name.clone(), alone, start.elapsed()));
+		running = None;
+	}
 	Ok(Attempt {
 		results,
 		running: running.map(|(name, start)| (name, start.elapsed())),
@@ -1060,6 +1150,17 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 		parser,
 		errors,
 	})
+}
+
+/// The result a libtest run of one test sums up as `summary` and exits with `status`, if they agree.
+fn alone(summary: &str, status: ExitStatus) -> Option<Status> {
+	if summary.starts_with("test result: ok. 1 passed; 0 failed;") && status.success() {
+		Some(Status::Ok)
+	} else if summary.starts_with("test result: FAILED. 0 passed; 1 failed;") && status.code() == Some(101) {
+		Some(Status::Failed)
+	} else {
+		None
+	}
 }
 
 /// Runs a batch: `tests` of `binary`, its `index`, in as many processes as crashes and hangs
@@ -1076,6 +1177,7 @@ fn run_batch(run: &Run, binary: &Binary, index: usize, tests: &[String]) -> Resu
 			output,
 			alone: None,
 			lost: false,
+			hidden: false,
 		}),
 		time,
 	};
@@ -1133,15 +1235,20 @@ fn run_batch(run: &Run, binary: &Binary, index: usize, tests: &[String]) -> Resu
 		if let Some((name, time)) = &attempt.running {
 			let why = if attempt.timed_out {
 				format!("ran past {timeout}, so it was killed")
-			} else if attempt.nested && attempt.status.success() {
+			} else if attempt.hidden() {
 				// A nested run that never closed leaves the test's own result line looking like that
-				// run's.
-				"libtest's result for it was lost among the output of a libtest run it started that never finished: capture that run's stdout".to_owned()
+				// run's; its run alone tells it.
+				"libtest's result for it was lost among the output of a libtest run it started that never finished"
+					.to_owned()
 			} else {
 				format!("crashed: {}", process::describe(attempt.status))
 			};
 			done.insert(name.clone());
-			outcomes.push((failed(name, why, attempt.tail(), *time), !attempt.results.is_empty()));
+			let mut outcome = failed(name, why, attempt.tail(), *time);
+			if let Verdict::Failed(failure) = &mut outcome.verdict {
+				failure.hidden = attempt.hidden() && remaining.len() > 1;
+			}
+			outcomes.push((outcome, !attempt.results.is_empty()));
 		}
 		remaining.retain(|name| !done.contains(name));
 		if remaining.is_empty() {
@@ -1180,10 +1287,43 @@ fn run_batch(run: &Run, binary: &Binary, index: usize, tests: &[String]) -> Resu
 	let mut finished = Vec::new();
 	for (mut outcome, preceded) in outcomes {
 		if let Verdict::Failed(failure) = &mut outcome.verdict
-			&& (preceded || failure.lost)
+			&& (preceded || failure.lost || failure.hidden)
 			&& !outcome.test.is_empty()
 		{
 			let alone = attempt(run, binary, std::slice::from_ref(&outcome.test))?;
+			if failure.hidden {
+				let result = alone.results.iter().find(|(name, ..)| *name == outcome.test);
+				match result {
+					Some((_, Status::Ok, time)) => {
+						finished.push(Outcome {
+							verdict: Verdict::Passed,
+							time: *time,
+							..outcome
+						});
+						continue;
+					}
+					Some((_, Status::Ignored, time)) => {
+						finished.push(Outcome {
+							verdict: Verdict::Ignored,
+							time: *time,
+							..outcome
+						});
+						continue;
+					}
+					Some((_, Status::Failed, _)) => {
+						failure.why = "failed".to_owned();
+						failure.output = alone
+							.parser
+							.captured
+							.get(&outcome.test)
+							.cloned()
+							.unwrap_or_else(|| alone.tail());
+					}
+					None => failure.output = alone.tail(),
+				}
+				finished.push(outcome);
+				continue;
+			}
 			let passed = !alone.timed_out
 				&& alone.status.success()
 				&& alone
@@ -1211,6 +1351,70 @@ mod tests {
 
 	fn args(list: &[&str]) -> Vec<String> {
 		list.iter().map(|s| (*s).to_owned()).collect()
+	}
+
+	#[test]
+	fn tells_a_hidden_result_from_its_run_alone() {
+		use std::os::unix::process::ExitStatusExt;
+		let (ok, failed, crashed) = (
+			ExitStatus::from_raw(0),
+			ExitStatus::from_raw(101 << 8),
+			ExitStatus::from_raw(6),
+		);
+		let passed = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out";
+		let lost = "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out";
+		assert_eq!(alone(passed, ok), Some(Status::Ok));
+		assert_eq!(alone(lost, failed), Some(Status::Failed));
+		// A summary and an exit that disagree, or a run of more than the one test, tell nothing.
+		assert_eq!(alone(passed, failed), None);
+		assert_eq!(alone(passed, crashed), None);
+		assert_eq!(alone(lost, ok), None);
+		assert_eq!(alone("test result: ok. 2 passed; 0 failed;", ok), None);
+	}
+
+	#[test]
+	fn restores_the_environment_mbx_overlaid() {
+		let env = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+			pairs
+				.iter()
+				.map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+				.collect()
+		};
+		let os = |text: &str| serde_json::json!({ "Unix": text.as_bytes() });
+		let restore = serde_json::json!([
+			[os("MBX_SOCKET"), null],
+			[os("RUSTC_WRAPPER"), os("/caller/wrapper")],
+			[os("PATH"), os("/caller/bin")],
+			[os("CARGO"), null],
+			[os("MBX_SESSION_PATH"), null],
+			[os("MBX_SESSION_RESTORE"), null],
+		]);
+		let restored = without_mbx_session(env(&[
+			("MBX_SESSION_RESTORE", &restore.to_string()),
+			(
+				"MBX_SESSION_PATH",
+				&serde_json::json!(os("/shim:/build/bin")).to_string(),
+			),
+			("MBX_SOCKET", "/tmp/session.sock"),
+			("RUSTC_WRAPPER", "/session/mbx-rustc"),
+			("CARGO", "/toolchain/cargo"),
+			("PATH", "/cargo/added:/shim:/build/bin"),
+			("CARGO_MANIFEST_DIR", "/w"),
+		]))
+		.unwrap();
+		// Cargo's own additions stay ahead of the caller's PATH, and its CARGO stays.
+		assert_eq!(
+			restored,
+			env(&[
+				("RUSTC_WRAPPER", "/caller/wrapper"),
+				("CARGO", "/toolchain/cargo"),
+				("PATH", "/cargo/added:/caller/bin"),
+				("CARGO_MANIFEST_DIR", "/w"),
+			])
+		);
+		// Without mbx's overlay, the environment stands.
+		let plain = env(&[("MBX_SOCKET", "/mine"), ("PATH", "/bin")]);
+		assert_eq!(without_mbx_session(plain.clone()).unwrap(), plain);
 	}
 
 	#[test]
