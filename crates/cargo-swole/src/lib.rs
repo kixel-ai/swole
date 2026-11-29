@@ -221,7 +221,11 @@ fn cli(args: &[String]) -> Result<(), String> {
 			if names.is_empty() {
 				return Err("no benchmark to list".to_owned());
 			}
-			print!("{}", names.iter().map(|name| format!("{name}\n")).collect::<String>());
+			use std::io::Write;
+			let mut out = std::io::stdout().lock();
+			for name in names {
+				writeln!(out, "{name}").map_err(|e| format!("cannot write to stdout: {e}"))?;
+			}
 			Ok(())
 		}
 		"fingerprint" => {
@@ -972,7 +976,8 @@ fn report(absent: &[&str]) -> Result<(), String> {
 /// `sh -c command` in `dir`.
 fn shell(command: &str, dir: &Path) -> Command {
 	let mut sh = Command::new("sh");
-	sh.arg("-c").arg(command).current_dir(dir);
+	// A program lists nothing, so a `SWOLE_LIST` in the caller's environment must not reach it.
+	sh.arg("-c").arg(command).current_dir(dir).env_remove("SWOLE_LIST");
 	sh
 }
 

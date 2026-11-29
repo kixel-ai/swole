@@ -1249,6 +1249,24 @@ fn lists_benchmarks_without_running_a_setup_or_a_call() {
 		String::from_utf8(out.stdout).unwrap(),
 		"a/benches/x.rs::plain\na/benches/x.rs::sized[1]\na/benches/x.rs::sized[2]\n"
 	);
+	// A job lists the same way, so its failure is the measured run's, not the listing's.
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["sim", "--", "-p", "a"])
+		.current_dir(&repo)
+		.env(
+			"CARGO_TARGET_DIR",
+			Path::new(env!("CARGO_TARGET_TMPDIR")).join("list-target"),
+		)
+		.env("CARGO_NET_OFFLINE", "true")
+		.env_remove("GITHUB_STEP_SUMMARY")
+		.output()
+		.unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success(), "{err}");
+	assert!(
+		err.contains("failed under Valgrind") && !err.contains("failed listing"),
+		"{err}"
+	);
 }
 
 #[cfg(target_env = "gnu")]
