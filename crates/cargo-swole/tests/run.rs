@@ -1,6 +1,6 @@
 //! swole end to end, under the Valgrind on PATH: this test binary is also the program it
-//! counts, which brackets each benchmark with Callgrind's client requests as CodSpeed's
-//! instrument hooks do.
+//! counts, before libtest starts, which brackets each benchmark with Callgrind's client requests
+//! as CodSpeed's instrument hooks do.
 
 // Valgrind, and the fingerprint, are x86_64 Linux's here.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -50,9 +50,11 @@ unsafe extern "C" {
 /// more, as many as std's random `HashMap` seed and the clock choose. One whose name starts
 /// with `abstimer` first arms a timer at an absolute time, repeating every 2^64 ns and more,
 /// which the kernel takes though the span overflows a count of nanoseconds. One whose name
-/// starts with `cwd` runs as many more as its working directory's path has bytes.
-#[test]
-#[ignore = "the program the other tests count"]
+/// starts with `cwd` runs as many more as its working directory's path has bytes. One whose name
+/// starts with `seq` or `stride` instead reads that many words of a 1 MiB buffer, one after
+/// another or a cache line apart, and one whose name starts with `sorted` or `shuffled` branches
+/// on that many bits, about half of them set, all set first or in a fixed pseudorandom order, so each
+/// pair runs the same instructions but for its caches' or branch predictor's hits.
 fn fixture() {
 	let Ok(list) = std::env::var(FIXTURE) else { return };
 	for bench in list.split(',').filter(|bench| !bench.is_empty()) {
@@ -89,17 +91,63 @@ fn fixture() {
 			};
 			assert_eq!(armed, 0, "the kernel takes the setting");
 		}
+		let words = vec![1u64; 1 << 17];
+		let step = std::hint::black_box(if name.starts_with("stride") { 8 } else { 1 });
+		// xorshift64's top bit, from a fixed seed.
+		let mut state = 0x9e37_79b9_7f4a_7c15u64;
+		let mut bits: Vec<u8> = (0..iterations)
+			.map(|_| {
+				state ^= state << 13;
+				state ^= state >> 7;
+				state ^= state << 17;
+				(state >> 63) as u8
+			})
+			.collect();
+		if name.starts_with("sorted") {
+			bits.sort_unstable_by(|a, b| b.cmp(a));
+		}
+		// Read before counting starts: comparing names counts as their addresses fall.
+		let reads = name.starts_with("seq") || name.starts_with("stride");
+		let branches = name.starts_with("sorted") || name.starts_with("shuffled");
 		request(ZERO_STATS, 0);
 		request(START_INSTRUMENTATION, 0);
 		let mut sum = 0u64;
-		for i in 0..iterations {
-			sum = std::hint::black_box(sum.wrapping_add(i));
+		if reads {
+			for i in 0..iterations as usize {
+				sum = sum.wrapping_add(words[(i * step) & (words.len() - 1)]);
+			}
+		} else if branches {
+			for &bit in &bits {
+				if std::hint::black_box(bit) != 0 {
+					sum = std::hint::black_box(sum + 1);
+				}
+			}
+		} else {
+			for i in 0..iterations {
+				sum = std::hint::black_box(sum.wrapping_add(i));
+			}
 		}
+		std::hint::black_box(sum);
 		request(STOP_INSTRUMENTATION, 0);
 		let name = std::ffi::CString::new(name).expect("no NUL");
 		request(DUMP_STATS_AT, name.as_ptr() as u64);
 	}
 }
+
+/// Runs the fixture, then exits, before libtest's `main` when `FIXTURE` is set, so its benchmarks
+/// run alone: libtest runs even one test on a thread of its own, beside a main thread that may
+/// still be on its way to waiting for it when a benchmark starts, and Callgrind counts both.
+#[used]
+#[unsafe(link_section = ".init_array")]
+static FIXTURE_FIRST: extern "C" fn() = {
+	extern "C" fn first() {
+		if std::env::var_os(FIXTURE).is_some() {
+			fixture();
+			std::process::exit(0);
+		}
+	}
+	first
+};
 
 /// The shell command that runs the fixture as a program counting `benches`, launched through
 /// the command `wrap`, if any.
@@ -107,7 +155,7 @@ fn program(benches: &str, wrap: &str) -> String {
 	let me = std::env::current_exe().unwrap();
 	// Quoted for the shell, which may otherwise split the path.
 	let me = me.to_str().unwrap().replace('\'', r"'\''");
-	format!("{FIXTURE}={benches} {wrap} '{me}' --exact fixture --ignored --test-threads=1 -q")
+	format!("{FIXTURE}={benches} {wrap} '{me}'")
 }
 
 /// swole, run in `dir` with `args`, counting the fixture as its one program, launched
@@ -143,10 +191,13 @@ fn counts_each_benchmark_a_program_brackets() {
 	let metrics: serde_json::Value =
 		serde_json::from_str(&std::fs::read_to_string(dir.join("metrics.json")).unwrap()).unwrap();
 	let units = metrics["units"].as_object().unwrap();
-	assert_eq!(units.len(), 1);
-	let (measure, unit) = units.iter().next().unwrap();
+	assert_eq!(units.len(), 2);
+	let (measure, unit) = units.iter().find(|(name, _)| name.starts_with("instructions")).unwrap();
 	assert_eq!(unit, "instructions");
 	assert!(measure.starts_with("instructions (x86_64-"), "{measure}");
+	let (cycles, unit) = units.iter().find(|(name, _)| name.starts_with("estimated")).unwrap();
+	assert_eq!(unit, "cycles");
+	assert_eq!(cycles, &measure.replace("instructions", "estimated cycles"));
 	let count = |name: &str| {
 		metrics["samples"][0]["metrics"][name][measure]["value"]
 			.as_u64()
@@ -164,6 +215,76 @@ fn counts_each_benchmark_a_program_brackets() {
 		std::fs::read(dir.join("metrics.json")).unwrap(),
 		std::fs::read(dir.join("again.json")).unwrap()
 	);
+}
+
+/// Callgrind's cache and branch simulation tells apart what its instructions alone cannot: a pair
+/// of benchmarks that run the same instructions, but miss the cache or mispredict a branch on
+/// every iteration in one and seldom in the other, and estimates the cycles each takes, the same
+/// in every sample and every run.
+#[test]
+fn simulates_caches_and_branches_exactly() {
+	let dir = scratch("simulated");
+	const N: f64 = 10_000.0;
+	let benches = "seq=10000,stride=10000,sorted=10000,shuffled=10000";
+	let report = |name: &str| {
+		let out = bench(&dir, benches, "", &["--report", name]);
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		std::fs::read_to_string(dir.join(name)).unwrap()
+	};
+	let text = report("one.json");
+	exact(&text);
+	let again = report("two.json");
+	exact(&again);
+	assert_eq!(text, again, "a second run counts otherwise");
+	let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+	assert!(
+		report["host"].as_array().unwrap().iter().any(|line| line
+			.as_str()
+			.unwrap()
+			.starts_with("simulation: --cache-sim=yes --branch-sim=yes --I1=")),
+		"{}",
+		report["host"]
+	);
+	let value = |bench: &str, measure: &str| {
+		report["benchmarks"][bench]["head"][measure]["value"]
+			.as_f64()
+			.unwrap_or_else(|| panic!("{bench} has no {measure}: {report}"))
+	};
+	let near = |a: f64, b: f64| (a - b).abs() / b < 0.01;
+	for (fast, slow, event) in [
+		("seq", "stride", "D1 read misses"),
+		("sorted", "shuffled", "conditional mispredicts"),
+	] {
+		let ir = (value(fast, "instructions"), value(slow, "instructions"));
+		assert!(near(ir.0, ir.1), "{fast} {slow}: {ir:?} instructions");
+		let missed = (value(fast, event), value(slow, event));
+		assert!(
+			missed.0 < N / 7.0 && missed.1 > N / 3.0,
+			"{fast} {slow}: {missed:?} {event}"
+		);
+		let cycles = (value(fast, "estimated cycles"), value(slow, "estimated cycles"));
+		// A debug build's dozens of instructions an iteration dilute what a miss adds.
+		assert!(cycles.1 > 1.1 * cycles.0, "{fast} {slow}: {cycles:?} estimated cycles");
+	}
+}
+
+/// Fails unless every sample of every benchmark in the sim report `text` counted the same, each
+/// measure's least and most its value: the fixture runs no other thread, but swole cannot watch a
+/// program's threads, so it samples each benchmark, and one divergent sample fails here within a
+/// run rather than only when two runs disagree.
+fn exact(text: &str) {
+	let report: serde_json::Value = serde_json::from_str(text).unwrap();
+	assert_eq!(report["mode"], "sim", "{text}");
+	let benchmarks = report["benchmarks"].as_object().unwrap();
+	assert!(!benchmarks.is_empty(), "{text}");
+	for (bench, entry) in benchmarks {
+		let head = entry["head"].as_object().unwrap_or_else(|| panic!("{bench}: {entry}"));
+		for (measure, measured) in head {
+			assert!(measured["value"].is_number(), "{bench} {measure}: {measured}");
+			assert_eq!(measured["lower"], measured["value"], "{bench} {measure}: {measured}");
+			assert_eq!(measured["upper"], measured["value"], "{bench} {measure}: {measured}");
+		}
+	}
 }
 
 #[test]
@@ -245,25 +366,190 @@ fn fails_on_a_program_that_measures_nothing() {
 /// swole, run in this workspace with `args` on the harness's fixture benchmark target,
 /// built in a target directory of its own, since this test's build holds the workspace's.
 fn harness(args: &[&str]) -> Output {
-	Command::new(env!("CARGO_BIN_EXE_swole"))
+	target("fixture", args).output().unwrap()
+}
+
+/// swole, run in this workspace with `args` on the harness's benchmark target `bench`.
+fn target(bench: &str, args: &[&str]) -> Command {
+	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	command
 		.args(args)
-		.args(["--", "-p", "swole", "--bench", "fixture"])
+		.args(["--", "-p", "swole", "--bench", bench])
 		.current_dir(env!("CARGO_MANIFEST_DIR"))
+		// Never a scratch directory's name: scratch empties its directory, which would delete
+		// the binaries a concurrent test is running.
 		.env(
 			"CARGO_TARGET_DIR",
-			Path::new(env!("CARGO_TARGET_TMPDIR")).join("harness"),
+			Path::new(env!("CARGO_TARGET_TMPDIR")).join("harness-target"),
 		)
-		.env_remove("GITHUB_STEP_SUMMARY")
-		.output()
+		.env_remove("GITHUB_STEP_SUMMARY");
+	command
+}
+
+/// Each of a benchmark's allocation measures in a report's side: its value, and whether it is
+/// sampled, its least and most beside it.
+fn allocs(side: &serde_json::Value) -> ([u64; 3], bool) {
+	let mut values = [0; 3];
+	let mut sampled = None;
+	for (i, name) in ["alloc_count", "alloc_bytes", "peak_live_bytes"]
+		.into_iter()
+		.enumerate()
+	{
+		let measure = &side[name];
+		assert_eq!(measure["pass"], "allocation", "{name}: {side}");
+		values[i] = measure["value"].as_u64().unwrap_or_else(|| panic!("{name}: {side}"));
+		let this = measure["sampled"].as_bool().unwrap();
+		assert_eq!(this, measure.get("lower").is_some(), "{name}: {side}");
+		assert_eq!(*sampled.get_or_insert(this), this, "{side}");
+	}
+	(values, sampled.unwrap())
+}
+
+/// The interposer counts what a counting `#[global_allocator]` does on every single-threaded
+/// workload, exactly; a call beside another thread, even one that never allocates, is sampled;
+/// and an allocator that never reaches malloc has no counts rather than none.
+#[test]
+fn counts_allocations_as_a_global_allocator_does() {
+	let dir = scratch("allocs");
+	let report = dir.join("report.json");
+	let metrics = dir.join("metrics.json");
+	let out = target(
+		"allocs",
+		&[
+			"sim",
+			"--report",
+			report.to_str().unwrap(),
+			"--out",
+			metrics.to_str().unwrap(),
+		],
+	)
+	.env("SWOLE_TEST_ALLOCS", &dir)
+	.output()
+	.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+	let file = "crates/swole/benches/allocs.rs::";
+	let side = |name: &str| report["benchmarks"][format!("{file}{name}")]["head"].clone();
+	for name in ["vec", "boxes", "string", "aligned"] {
+		let counted: Vec<u64> = std::fs::read_to_string(dir.join(name))
+			.unwrap()
+			.split(' ')
+			.map(|n| n.parse().unwrap())
+			.collect();
+		let (values, sampled) = allocs(&side(name));
+		assert!(!sampled, "{name}");
+		assert_eq!(
+			values.as_slice(),
+			counted,
+			"{name}: the interposer against the global allocator"
+		);
+		assert!(values[0] > 0, "{name}");
+	}
+	for name in ["spawned", "beside"] {
+		assert!(allocs(&side(name)).1, "{name}");
+	}
+	// The CLI marks a sampled measure, and metrics.json holds each, with its spread when sampled.
+	let table = String::from_utf8_lossy(&out.stdout);
+	assert!(
+		table.contains(&format!("| {file}beside | alloc_count | ~1 allocations (")),
+		"{table}"
+	);
+	let metrics: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(metrics).unwrap()).unwrap();
+	// Named by the run's fingerprint and the interposer's hash.
+	let (series, unit) = metrics["units"]
+		.as_object()
 		.unwrap()
+		.iter()
+		.find(|(series, _)| series.starts_with("alloc_count ("))
+		.unwrap();
+	assert_eq!(unit, "allocations");
+	let fingerprint = series.strip_prefix("alloc_count (").unwrap().strip_suffix(')').unwrap();
+	assert!(
+		fingerprint.starts_with(&format!("{}+", report["fingerprint"].as_str().unwrap())),
+		"{fingerprint}"
+	);
+	let point = |name: &str| {
+		metrics["samples"][0]["metrics"][format!("{file}{name}")][format!("peak_live_bytes ({fingerprint})")].clone()
+	};
+	assert!(point("vec").get("lower_value").is_none(), "{}", point("vec"));
+	assert!(point("spawned").get("lower_value").is_some(), "{}", point("spawned"));
+
+	let report = dir.join("bypass.json");
+	let out = target("bypass", &["sim", "--report", report.to_str().unwrap()])
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(err.contains("never reaches swole's allocation interposer"), "{err}");
+	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+	let head = &report["benchmarks"]["crates/swole/benches/bypass.rs::bumped"]["head"];
+	assert!(
+		head["instructions"].is_object() && head.get("alloc_count").is_none(),
+		"{head}"
+	);
 }
 
 #[test]
 fn counts_each_harness_benchmark_alone_without_its_setup() {
 	let dir = scratch("harness");
 	let metrics = dir.join("metrics.json");
-	let out = harness(&["sim", "--out", metrics.to_str().unwrap()]);
+	let report = dir.join("report.json");
+	let out = harness(&[
+		"sim",
+		"--out",
+		metrics.to_str().unwrap(),
+		"--report",
+		report.to_str().unwrap(),
+		"--all-details",
+	]);
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	// A benchmark that declares what each call processes reports its instructions per byte or item,
+	// but no rate, since sim measures no native time; one that declares none, neither.
+	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(report).unwrap()).unwrap();
+	assert_eq!(report["schema_version"], 1);
+	let head = |name: &str| report["benchmarks"][format!("crates/swole/benches/fixture.rs::{name}")]["head"].clone();
+	for (name, per, amount) in [("sized[2000]", "byte", 2000.0), ("alone", "item", 1000.0)] {
+		let head = head(name);
+		let instructions = head["instructions"]["value"].as_f64().unwrap();
+		let derived = &head[format!("instructions/{per}")];
+		assert_eq!(derived["unit"], format!("instructions/{per}"), "{name}: {head}");
+		let ratio = derived["value"].as_f64().unwrap() * amount / instructions;
+		assert!((ratio - 1.0).abs() < 1e-3, "{name}: {head}");
+		assert!(head.get("throughput").is_none(), "{name}: {head}");
+		// So does every other count and the call's allocations, but not the most it held at once.
+		assert_eq!(
+			head[format!("estimated cycles/{per}")]["unit"],
+			format!("cycles/{per}"),
+			"{name}: {head}"
+		);
+		assert_eq!(
+			head[format!("data reads/{per}")]["unit"],
+			format!("events/{per}"),
+			"{name}: {head}"
+		);
+		if head.get("alloc_count").is_some() {
+			assert_eq!(
+				head[format!("alloc_count/{per}")]["unit"],
+				format!("allocations/{per}"),
+				"{name}: {head}"
+			);
+			assert!(head.get(format!("peak_live_bytes/{per}")).is_none(), "{name}: {head}");
+		}
+	}
+	let borrowed = head("borrowed");
+	assert!(
+		borrowed
+			.as_object()
+			.unwrap()
+			.keys()
+			.all(|key| !key.ends_with("/byte") && !key.ends_with("/item")),
+		"{borrowed}"
+	);
+	let table = String::from_utf8_lossy(&out.stdout);
+	assert!(
+		table.contains("| crates/swole/benches/fixture.rs::sized[2000] | instructions/byte | "),
+		"{table}"
+	);
 	let metrics: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(metrics).unwrap()).unwrap();
 	let metrics = metrics["samples"][0]["metrics"].as_object().unwrap();
 	let file = "crates/swole/benches/fixture.rs::";
@@ -293,7 +579,11 @@ fn counts_each_harness_benchmark_alone_without_its_setup() {
 	);
 	let count = |name: &str| {
 		let measures = metrics[&format!("{file}{name}")].as_object().unwrap();
-		measures.values().next().unwrap()["value"].as_u64().unwrap()
+		let (_, instructions) = measures
+			.iter()
+			.find(|(measure, _)| measure.starts_with("instructions ("))
+			.unwrap();
+		instructions["value"].as_u64().unwrap()
 	};
 	let alone = count("alone");
 	assert!(alone > 1000, "{alone}");
@@ -362,15 +652,33 @@ fn counts_each_harness_benchmark_alone_without_its_setup() {
 
 /// Each count and name of the table `run` prints.
 fn table(stdout: &[u8]) -> std::collections::BTreeMap<String, u64> {
+	rows(stdout).map(|(name, count, _)| (name, count)).collect()
+}
+
+/// Each name of the table `run` prints whose count is sampled (`~`).
+fn sampled(stdout: &[u8]) -> Vec<String> {
+	rows(stdout)
+		.filter(|(_, _, sampled)| *sampled)
+		.map(|(name, _, _)| name)
+		.collect()
+}
+
+/// Each row of the table `run` prints: its name, count, and whether the count is sampled.
+fn rows(stdout: &[u8]) -> impl Iterator<Item = (String, u64, bool)> {
 	String::from_utf8_lossy(stdout)
 		.lines()
 		.map_while(|line| {
 			let (count, rest) = line.trim_start().split_once("  ")?;
 			// A sampled count's least and most follow its name.
 			let name = rest.split("  ").next()?;
-			Some((name.to_owned(), count.parse().ok()?))
+			let (count, sampled) = match count.strip_prefix('~') {
+				Some(count) => (count, true),
+				None => (count, false),
+			};
+			Some((name.to_owned(), count.parse().ok()?, sampled))
 		})
-		.collect()
+		.collect::<Vec<_>>()
+		.into_iter()
 }
 
 /// The fixture's benchmarks that run another thread.
@@ -401,38 +709,57 @@ fn single_threaded(dir: &Path) -> PathBuf {
 	list
 }
 
-/// On a host that exposes perf counters, they count what Valgrind does on the calling thread,
-/// and fail a benchmark that runs another; on one that exposes none, as a hosted CI runner, the
-/// run fails, saying so.
+/// On a host that exposes perf counters, they count what Valgrind does: the calling thread's
+/// exactly, read in user space, for a benchmark that runs no other thread, and every thread's,
+/// sampled, with counters each inherits, for one that does. On one that exposes none, as a hosted
+/// CI runner, the run fails, saying so.
 #[test]
 fn counts_with_perf_counters_what_valgrind_does() {
 	let dir = scratch("quick-single");
 	let file = "crates/swole/benches/fixture.rs::";
-	// Each alone, since a host with one PMU CPU runs one job at a time and stops at a failure.
-	for name in THREADED {
-		let list = dir.join("threaded");
-		std::fs::write(&list, format!("{file}{name}\n")).unwrap();
-		let out = harness(&["quick", "--benchmarks", list.to_str().unwrap()]);
-		let err = String::from_utf8_lossy(&out.stderr);
-		assert!(!out.status.success(), "{err}");
-		if err.contains("quick counts with perf counters, and") {
-			return;
-		}
-		assert!(
-			err.contains(&format!("{file}{name}: another thread ran beside a counted call"))
-				&& err.contains("count it with sim"),
-			"{name}: {err}"
-		);
+	let report = dir.join("report.json");
+	let out = harness(&["quick", "--report", report.to_str().unwrap()]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	if !out.status.success() && err.contains("quick counts with perf counters, and") {
+		return;
 	}
-	let list = single_threaded(&dir);
-	let list = list.to_str().unwrap();
-	let out = harness(&["quick", "--benchmarks", list]);
-	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-	let perf = table(&out.stdout);
-	let sim = harness(&["sim", "--benchmarks", list]);
+	assert!(out.status.success(), "{err}");
+	// Each counter's share of a byte, of a benchmark that declares its bytes.
+	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(report).unwrap()).unwrap();
+	let head = &report["benchmarks"][format!("{file}sized[2000]")]["head"];
+	let instructions = head["instructions:u"]["value"].as_f64().unwrap();
+	let per_byte = head["instructions:u/byte"]["value"].as_f64().unwrap();
+	assert!((per_byte * 2000.0 / instructions - 1.0).abs() < 1e-3, "{head}");
+	assert!(head.get("throughput").is_none(), "{head}");
+	let all = table(&out.stdout);
+	let sim = harness(&["sim"]);
 	assert!(sim.status.success(), "{}", String::from_utf8_lossy(&sim.stderr));
 	let valgrind = table(&sim.stdout);
-	assert_eq!(perf.keys().collect::<Vec<_>>(), valgrind.keys().collect::<Vec<_>>());
+	assert_eq!(all.keys().collect::<Vec<_>>(), valgrind.keys().collect::<Vec<_>>());
+	assert_eq!(all.len(), 18);
+	// The threaded ones alone are sampled, each counting the other thread's spins as Valgrind
+	// does, within what the scheduler and the thread's start move.
+	let threaded: Vec<String> = THREADED.iter().map(|name| format!("{file}{name}")).collect();
+	assert_eq!(sampled(&out.stdout), threaded);
+	assert!(
+		out.stdout.windows(b"(~)".len()).any(|window| window == b"(~)"),
+		"{}",
+		String::from_utf8_lossy(&out.stdout)
+	);
+	for name in &threaded {
+		let (count, under) = (all[name], valgrind[name]);
+		let ratio = count as f64 / under as f64;
+		assert!(
+			(0.97..1.03).contains(&ratio),
+			"{name}: {count} natively, {under} under Valgrind"
+		);
+	}
+	assert!(all[&format!("{file}handed")] > 400_000, "{all:?}");
+	assert!(all[&format!("{file}spawned[100000]")] > 400_000, "{all:?}");
+	let list = single_threaded(&dir);
+	let list = list.to_str().unwrap();
+	let perf: std::collections::BTreeMap<String, u64> =
+		all.into_iter().filter(|(name, _)| !threaded.contains(name)).collect();
 	assert_eq!(perf.len(), 15);
 	for (name, &count) in &perf {
 		// The same instructions, but for each bracket's own few dozen.
@@ -534,15 +861,17 @@ fn compares_a_base_with_every_change_in_the_working_tree_from_one_directory() {
 	let cache = scratch("compare-cache");
 	git(&repo, &["init", "--quiet"]);
 	std::fs::write(repo.join("a.list"), "cwd=1000,a=1000,").unwrap();
-	std::fs::write(repo.join("d.list"), "d=100,").unwrap();
+	// Each side's list takes as many bytes, since the shell exports it past swole's padding: a
+	// longer one moves the fixture's stack, and with it the cache lines its counts miss on.
+	std::fs::write(repo.join("d.list"), "d=10000,").unwrap();
 	std::fs::write(repo.join(".gitignore"), "Cargo.lock\n").unwrap();
 	git(&repo, &["add", "."]);
 	git(&repo, &["commit", "--quiet", "-m", "base"]);
 	// Changed but unstaged, staged only, untracked, and deleted.
 	std::fs::write(repo.join("a.list"), "cwd=1000,a=2000,").unwrap();
-	std::fs::write(repo.join("c.list"), "c=300,").unwrap();
+	std::fs::write(repo.join("c.list"), "c=3,").unwrap();
 	git(&repo, &["add", "c.list"]);
-	std::fs::write(repo.join("b.list"), "b=500,").unwrap();
+	std::fs::write(repo.join("b.list"), "b=5,").unwrap();
 	std::fs::remove_file(repo.join("d.list")).unwrap();
 	let status = git(&repo, &["status", "--porcelain"]);
 	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
@@ -560,12 +889,14 @@ fn compares_a_base_with_every_change_in_the_working_tree_from_one_directory() {
 			.lines()
 			.find(|row| row.starts_with(&format!("| {name} |")))
 			.unwrap_or_else(|| panic!("no {name} in {table}"));
-		row.rsplit('|').nth(1).unwrap().trim().to_owned()
+		// The change, before any likely cause.
+		row.split('|').nth(4).unwrap().trim().to_owned()
 	};
-	// Both sides count from one working directory, whose path is in the count.
-	assert_eq!(change("cwd"), "+0.00%");
+	// Both sides count from one working directory, whose path is in the count. A program's
+	// threads swole cannot see, so each count is sampled, and compares by its spread.
+	assert_eq!(change("cwd"), "~+0.00% (within spread)");
 	let a = change("a");
-	assert!(a.starts_with('+') && a != "+0.00%", "{table}");
+	assert!(a.starts_with('+') && a.ends_with("(beyond spread)"), "{table}");
 	assert_eq!(change("b"), "added");
 	assert_eq!(change("c"), "added");
 	assert_eq!(change("d"), "removed");
@@ -598,6 +929,79 @@ fn package(repo: &Path, name: &str, bench: &str, needs: &[&str]) {
 		 fn main() {\n\tswole::main();\n}\n",
 	)
 	.unwrap();
+}
+
+/// The library of a package whose benchmark calls `encode` and `decode`, the second spending
+/// `rounds` on each call, neither inlined.
+fn codec(rounds: u64) -> String {
+	format!(
+		"#[inline(never)]\npub fn encode(n: u64) -> u64 {{\n\t(0..n).fold(0, |a, b| std::hint::black_box(a ^ b))\n}}\n\n\
+		 #[inline(never)]\npub fn decode(n: u64) -> u64 {{\n\t(0..n * {rounds}).fold(0, |a, b| std::hint::black_box(a + b))\n}}\n"
+	)
+}
+
+#[test]
+fn names_the_function_whose_work_changed_beside_each_changed_benchmark() {
+	let repo = scratch("compare-functions");
+	let cache = scratch("compare-functions-cache");
+	git(&repo, &["init", "--quiet"]);
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("Cargo.toml"),
+		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n",
+	)
+	.unwrap();
+	package(&repo, "a", "x", &[]);
+	std::fs::write(repo.join("a/src/lib.rs"), codec(1)).unwrap();
+	std::fs::write(
+		repo.join("a/benches/x.rs"),
+		"#[swole::bench]\nfn codec() -> u64 {\n\ta::encode(std::hint::black_box(1000)) + a::decode(std::hint::black_box(1000))\n}\n\n\
+		 #[swole::bench]\nfn steady() -> u64 {\n\ta::encode(std::hint::black_box(1000))\n}\n\n\
+		 fn main() {\n\tswole::main();\n}\n",
+	)
+	.unwrap();
+	git(&repo, &["add", "."]);
+	git(&repo, &["commit", "--quiet", "-m", "base"]);
+	// Only `decode` does more, in a file of the same size, edited as soon as it was committed.
+	std::fs::write(repo.join("a/src/lib.rs"), codec(3)).unwrap();
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["sim", "HEAD"])
+		.current_dir(&repo)
+		.env("XDG_CACHE_HOME", &cache)
+		.env(
+			"CARGO_TARGET_DIR",
+			Path::new(env!("CARGO_TARGET_TMPDIR")).join("compare-functions-target"),
+		)
+		.env("CARGO_NET_OFFLINE", "true")
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let stdout = String::from_utf8(out.stdout).unwrap();
+	let (_, shifted) = stdout
+		.split_once("Functions behind each change")
+		.unwrap_or_else(|| panic!("{stdout}"));
+	let rows = |measure: &str| -> Vec<&str> {
+		shifted
+			.lines()
+			.filter(|row| row.contains(&format!("| {measure} |")))
+			.collect()
+	};
+	// Only `decode` ran more instructions, and the unchanged benchmark has none to attribute. A
+	// cache measure may name more: moving `decode`'s code can move where `encode`'s lands.
+	for measure in ["instructions", "estimated cycles", "data reads"] {
+		let rows = rows(measure);
+		assert!(
+			rows.first()
+				.is_some_and(|row| row.contains("| a/benches/x.rs::codec |") && row.contains("`a::decode`")),
+			"{measure}: {shifted}"
+		);
+	}
+	let instructions = rows("instructions");
+	assert_eq!(instructions.len(), 1, "{shifted}");
 }
 
 #[test]
@@ -667,7 +1071,7 @@ fn compares_a_selection_only_one_side_has() {
 	assert!(out.status.success(), "{err}");
 	assert!(err.contains("HEAD has nothing the cargo args select"), "{err}");
 	let table = String::from_utf8(out.stdout).unwrap();
-	assert_eq!(table.lines().count(), 3, "{table}");
+	assert_eq!(table.lines().take_while(|line| !line.is_empty()).count(), 3, "{table}");
 	assert!(row(&table, "b").ends_with("| added |"), "{table}");
 
 	// So does a manifest only the head has.
@@ -676,7 +1080,7 @@ fn compares_a_selection_only_one_side_has() {
 	assert!(out.status.success(), "{err}");
 	assert!(err.contains("HEAD has no --manifest-path b/Cargo.toml"), "{err}");
 	let table = String::from_utf8(out.stdout).unwrap();
-	assert_eq!(table.lines().count(), 3, "{table}");
+	assert_eq!(table.lines().take_while(|line| !line.is_empty()).count(), 3, "{table}");
 	assert!(row(&table, "b").ends_with("| added |"), "{table}");
 
 	// So does the directory of a package only the head has, even once a run left the head's
@@ -686,7 +1090,7 @@ fn compares_a_selection_only_one_side_has() {
 		let err = String::from_utf8_lossy(&out.stderr);
 		assert!(out.status.success(), "{err}");
 		let table = String::from_utf8(out.stdout).unwrap();
-		assert_eq!(table.lines().count(), 3, "{table}");
+		assert_eq!(table.lines().take_while(|line| !line.is_empty()).count(), 3, "{table}");
 		assert!(row(&table, "b").ends_with("| added |"), "{table}");
 	}
 
@@ -726,6 +1130,83 @@ fn compares_a_selection_only_one_side_has() {
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(!out.status.success());
 	assert!(err.contains("neither HEAD nor the working tree has -p c"), "{err}");
+}
+
+/// A target that lists no benchmark, its `#[bench]`es all compiled out or a plain `main` as
+/// Criterion's before a rewrite, adds none and is named, on either side of a compare; a run
+/// left with no benchmark still fails.
+#[test]
+fn counts_a_target_that_lists_no_benchmark_as_none() {
+	let repo = scratch("empty-targets");
+	let cache = scratch("empty-targets-cache");
+	git(&repo, &["init", "--quiet"]);
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("Cargo.toml"),
+		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n",
+	)
+	.unwrap();
+	package(&repo, "a", "x", &[]);
+	let real = std::fs::read_to_string(repo.join("a/benches/x.rs")).unwrap();
+	let manifest = repo.join("a/Cargo.toml");
+	let mut toml = std::fs::read_to_string(&manifest).unwrap();
+	toml.push_str("\n[[bench]]\nname = \"none\"\nharness = false\n");
+	std::fs::write(&manifest, toml).unwrap();
+	std::fs::write(
+		repo.join("a/benches/none.rs"),
+		"#[cfg(any())]\n#[swole::bench]\nfn gone() {}\n\nfn main() {\n\tswole::main();\n}\n",
+	)
+	.unwrap();
+	// The base's `x` is a plain `main`, as a Criterion target's that prints nothing swole reads.
+	std::fs::write(repo.join("a/benches/x.rs"), "fn main() {}\n").unwrap();
+	git(&repo, &["add", "."]);
+	git(&repo, &["commit", "--quiet", "-m", "base"]);
+	std::fs::write(repo.join("a/benches/x.rs"), real).unwrap();
+	let run = |args: &[&str]| {
+		Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(args)
+			.current_dir(&repo)
+			.env("XDG_CACHE_HOME", &cache)
+			.env(
+				"CARGO_TARGET_DIR",
+				Path::new(env!("CARGO_TARGET_TMPDIR")).join("empty-targets-target"),
+			)
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.output()
+			.unwrap()
+	};
+	let named = |err: &str, target: &str| err.contains(&format!("benchmark target {target} lists no benchmark"));
+
+	let out = run(&["sim"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert!(named(&err, "none"), "{err}");
+	assert!(String::from_utf8_lossy(&out.stdout).contains("| a/benches/x.rs::spin |"));
+
+	// Both of the base's targets list none, so its benchmark is the head's alone.
+	let out = run(&["sim", "HEAD"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert!(named(&err, "x") && named(&err, "none"), "{err}");
+	let table = String::from_utf8(out.stdout).unwrap();
+	let row = table.lines().find(|row| row.starts_with("| a/benches/x.rs::spin |"));
+	assert!(row.is_some_and(|row| row.ends_with("| added |")), "{table}");
+
+	// A run of only targets that list none, alone or compared, measured nothing.
+	for args in [
+		&["sim", "--", "--bench", "none"][..],
+		&["sim", "HEAD", "--", "--bench", "none"],
+	] {
+		let out = run(args);
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success(), "{args:?}");
+		assert!(err.contains("no benchmark ran"), "{args:?}: {err}");
+	}
 }
 
 #[cfg(target_env = "gnu")]
@@ -805,14 +1286,12 @@ fn main() { swole::main(); }
 	std::fs::write(&list, "benches/workers.rs::c11_worker\n").unwrap();
 	let out = run_swole(&["quick", "--benchmarks", list.to_str().unwrap()]);
 	let err = String::from_utf8_lossy(&out.stderr);
-	assert!(!out.status.success(), "{err}");
-	if err.contains("quick counts with perf counters, and") {
+	if !out.status.success() && err.contains("quick counts with perf counters, and") {
 		return;
 	}
-	assert!(
-		err.contains("benches/workers.rs::c11_worker: another thread ran beside a counted call"),
-		"{err}"
-	);
+	assert!(out.status.success(), "{err}");
+	// A C11 thread is seen too, so the count is every thread's, sampled.
+	assert_eq!(sampled(&out.stdout), ["benches/workers.rs::c11_worker"]);
 
 	let late = dir.join("late");
 	std::fs::write(&late, "benches/workers.rs::late_worker\n").unwrap();
@@ -834,7 +1313,12 @@ fn main() { swole::main(); }
 			.is_some_and(|line| line.starts_with("libc: ") && line.contains("build-id "))),
 		"{host:?}"
 	);
+	// Seen only by the timed samples, so every counter pass counts every thread, sampled.
 	let entry = &report["benchmarks"]["benches/workers.rs::late_worker"];
 	assert_eq!(entry["threaded"], true, "{entry}");
-	assert!(entry["head"].get("instructions:u").is_none(), "{entry}");
+	let instructions = &entry["head"]["instructions:u"];
+	assert!(
+		instructions["lower"].is_number() && instructions["upper"].is_number(),
+		"{entry}"
+	);
 }

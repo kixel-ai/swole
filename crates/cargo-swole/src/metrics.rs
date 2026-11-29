@@ -15,10 +15,133 @@ const NAME_LIMIT: usize = 1024;
 /// The longest measure name Kixel Quest takes, in characters.
 const MEASURE_LIMIT: usize = 64;
 
-/// A `metrics.json`: one measure, in one unit, of each sample's benchmarks.
+/// The version of `--report`'s JSON, which changes only when a field changes meaning or goes;
+/// a new field keeps it.
+const SCHEMA_VERSION: u64 = 1;
+
+/// What a harness target prints before what each call of a benchmark processes.
+pub const THROUGHPUT: &str = "swole throughput ";
+
+/// What each call of a benchmark processes, as its `#[bench(bytes = ..)]` or `items` declares.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Throughput {
+	Bytes(u64),
+	Items(u64),
+}
+
+impl Throughput {
+	/// What the harness prints after `swole throughput `: `bytes` or `items`, then how many.
+	fn parse(unit: &str, amount: &str) -> Option<Self> {
+		let amount = amount.parse().ok().filter(|&n| n > 0)?;
+		match unit {
+			"bytes" => Some(Self::Bytes(amount)),
+			"items" => Some(Self::Items(amount)),
+			_ => None,
+		}
+	}
+
+	/// Each benchmark's throughput as a harness target's `stdout` declares it, a
+	/// `swole throughput <bytes|items> <n> <name>` line each, failing on one no harness prints,
+	/// or two that disagree.
+	pub fn declared(stdout: &str) -> Result<BTreeMap<String, Self>, String> {
+		let mut declared = BTreeMap::new();
+		for rest in stdout.lines().filter_map(|line| line.strip_prefix(THROUGHPUT)) {
+			let (name, throughput) = Self::record(rest)?;
+			Self::agree(&mut declared, name, throughput)?;
+		}
+		Ok(declared)
+	}
+
+	/// The benchmark and throughput a `swole throughput ` line declares after its prefix.
+	pub fn record(rest: &str) -> Result<(&str, Self), String> {
+		let malformed = || format!("a harness target printed {THROUGHPUT}{rest}, which no harness prints");
+		let mut fields = rest.splitn(3, ' ');
+		let (Some(unit), Some(amount), Some(name)) = (fields.next(), fields.next(), fields.next()) else {
+			return Err(malformed());
+		};
+		if name.is_empty() {
+			return Err(malformed());
+		}
+		Ok((name, Self::parse(unit, amount).ok_or_else(malformed)?))
+	}
+
+	/// Records `throughput` as `name`'s in `declared`, failing if it already holds another.
+	pub fn agree(declared: &mut BTreeMap<String, Self>, name: &str, throughput: Self) -> Result<(), String> {
+		match declared.insert(name.to_owned(), throughput) {
+			Some(other) if other != throughput => {
+				Err(format!("{name} declared two throughputs, {other:?} and {throughput:?}"))
+			}
+			_ => Ok(()),
+		}
+	}
+
+	/// How many times what `base`'s calls each process this one's do, when both count the same
+	/// unit.
+	pub fn scale(self, base: Self) -> Option<f64> {
+		match (self, base) {
+			(Self::Bytes(_), Self::Bytes(_)) | (Self::Items(_), Self::Items(_)) => Some(self.amount() / base.amount()),
+			_ => None,
+		}
+	}
+
+	/// How many bytes or items each call processes.
+	fn amount(self) -> f64 {
+		match self {
+			Self::Bytes(n) | Self::Items(n) => n as f64,
+		}
+	}
+
+	/// What derives from a call's `measures`: each count's share of a byte or an item, its
+	/// allocations' too, and from its native wall-clock `time`, how many it processes a second,
+	/// each with the spread of what it derives from. A count or time the run did not measure
+	/// derives nothing.
+	pub fn measures(self, measures: &[Measure]) -> Vec<Measure> {
+		let bytes = matches!(self, Self::Bytes(_));
+		let (per, of) = if bytes {
+			("byte", "bytes/s")
+		} else {
+			("item", "items/s")
+		};
+		let amount = self.amount();
+		let mut out = Vec::new();
+		for measure in measures {
+			let unit = match (measure.name.as_str(), measure.unit, bytes) {
+				("time", "ns", _) => {
+					if measure.value > 0.0 && measure.spread.is_none_or(|(least, _)| least > 0.0) {
+						let mut rate = Measure::new("throughput", amount * 1e9 / measure.value, of);
+						rate.spread = measure
+							.spread
+							.map(|(least, most)| (amount * 1e9 / most, amount * 1e9 / least));
+						out.push(rate);
+					}
+					continue;
+				}
+				// A call's allocations sum over it as a count does; the most it held at once does not.
+				(_, "instructions", true) => "instructions/byte",
+				(_, "instructions", false) => "instructions/item",
+				(_, "cycles", true) => "cycles/byte",
+				(_, "cycles", false) => "cycles/item",
+				(_, "events", true) => "events/byte",
+				(_, "events", false) => "events/item",
+				// A call's allocations sum over it as a count does; the most it held at once does not.
+				("alloc_count", "allocations", true) => "allocations/byte",
+				("alloc_count", "allocations", false) => "allocations/item",
+				("alloc_bytes", "bytes", true) => "bytes/byte",
+				("alloc_bytes", "bytes", false) => "bytes/item",
+				_ => continue,
+			};
+			let mut derived = Measure::new(&format!("{}/{per}", measure.name), measure.value / amount, unit);
+			derived.spread = measure.spread.map(|(least, most)| (least / amount, most / amount));
+			out.push(derived);
+		}
+		out
+	}
+}
+
+/// A `metrics.json`: a few measures, each in its unit, of each sample's benchmarks.
 pub struct File {
-	pub measure: String,
-	pub unit: &'static str,
+	/// Each measure's unit, by its name.
+	pub units: BTreeMap<String, &'static str>,
 	pub samples: Vec<Sample>,
 }
 
@@ -26,14 +149,27 @@ pub struct File {
 pub struct Sample {
 	/// The commit's full ID, when it is not the run's.
 	pub commit: Option<String>,
-	/// Each benchmark's value.
-	pub values: BTreeMap<String, Point>,
+	/// Each benchmark's value of each measure, by the measure's name.
+	pub values: BTreeMap<String, BTreeMap<String, Point>>,
 }
 
 /// One benchmark's value, and the least and most of its samples, when it took several.
 pub struct Point {
 	pub value: Number,
 	pub spread: Option<(Number, Number)>,
+}
+
+impl Point {
+	/// A count's point: its value, and the least and most of its samples when it took several.
+	pub fn of(measure: &Measure) -> Result<Self, String> {
+		Ok(Self {
+			value: whole(measure.value)?,
+			spread: measure
+				.spread
+				.map(|(least, most)| Ok::<_, String>((whole(least)?, whole(most)?)))
+				.transpose()?,
+		})
+	}
 }
 
 impl From<Number> for Point {
@@ -43,51 +179,62 @@ impl From<Number> for Point {
 }
 
 impl File {
-	/// `counts` as one sample of the run's own commit, `measure` per benchmark.
-	pub fn counts(counts: &Counts, measure: String) -> Self {
-		let values = counts
-			.counts
-			.iter()
-			.map(|(name, &count)| {
-				let spread = counts
-					.spread
-					.get(name)
-					.map(|&(least, most)| (least.into(), most.into()));
-				(
-					name.clone(),
-					Point {
-						value: count.into(),
-						spread,
-					},
-				)
-			})
-			.collect();
-		Self {
-			measure,
-			unit: "instructions",
-			samples: vec![Sample { commit: None, values }],
+	/// `counts` as one sample of the run's own commit: each series `counter` writes, of each
+	/// benchmark, and its allocations, when it has them.
+	pub fn counts(counts: &Counts, counter: &Counter) -> Result<Self, String> {
+		let series = counter.series(&counts.fingerprint);
+		let mut units = BTreeMap::new();
+		let allocs = crate::heap::fingerprint(&counts.fingerprint, true);
+		let mut values = BTreeMap::new();
+		for (name, details) in &counts.details {
+			let mut measures = BTreeMap::new();
+			for (detail, measure, _) in &series {
+				let found = details
+					.iter()
+					.find(|found| found.name == *detail)
+					.ok_or_else(|| format!("{name} has no {detail}"))?;
+				measures.insert(measure.clone(), Point::of(found)?);
+			}
+			for (series, unit, found) in crate::heap::series(details, &allocs) {
+				units.insert(series.clone(), unit);
+				measures.insert(series, Point::of(found)?);
+			}
+			values.insert(name.clone(), measures);
 		}
+		units.extend(series.into_iter().map(|(_, measure, unit)| (measure, unit)));
+		Ok(Self {
+			units,
+			samples: vec![Sample { commit: None, values }],
+		})
 	}
 
 	/// The file's JSON, refusing what Kixel Quest would.
 	pub fn json(&self) -> Result<String, String> {
-		let measure = &self.measure;
-		if measure.chars().count() > MEASURE_LIMIT {
-			return Err(format!("the measure {measure} is longer than Kixel Quest takes"));
+		for measure in self.units.keys() {
+			if measure.chars().count() > MEASURE_LIMIT {
+				return Err(format!("the measure {measure} is longer than Kixel Quest takes"));
+			}
 		}
 		let mut samples = Vec::new();
 		for sample in &self.samples {
 			let mut metrics = Map::new();
-			for (name, point) in &sample.values {
+			for (name, points) in &sample.values {
 				if name.is_empty() || name.chars().count() > NAME_LIMIT || name.chars().any(char::is_control) {
 					return Err(format!("Kixel Quest takes no benchmark named {name:?}"));
 				}
-				let mut value = json!({ "value": point.value });
-				if let Some((lower, upper)) = &point.spread {
-					value["lower_value"] = lower.clone().into();
-					value["upper_value"] = upper.clone().into();
+				let mut measures = Map::new();
+				for (measure, point) in points {
+					if !self.units.contains_key(measure) {
+						return Err(format!("{name}'s measure {measure} has no unit"));
+					}
+					let mut value = json!({ "value": point.value });
+					if let Some((lower, upper)) = &point.spread {
+						value["lower_value"] = lower.clone().into();
+						value["upper_value"] = upper.clone().into();
+					}
+					measures.insert(measure.clone(), value);
 				}
-				metrics.insert(name.clone(), json!({ measure: value }));
+				metrics.insert(name.clone(), Value::Object(measures));
 			}
 			if metrics.is_empty() {
 				continue;
@@ -102,7 +249,7 @@ impl File {
 		if samples.is_empty() {
 			return Err("no benchmark to write".to_owned());
 		}
-		let file = json!({ "units": { measure: self.unit }, "samples": samples });
+		let file = json!({ "units": self.units, "samples": samples });
 		let text = format!("{file}\n");
 		if text.len() > LIMIT {
 			return Err(format!(
@@ -117,6 +264,14 @@ impl File {
 	pub fn write(&self, path: &Path) -> Result<(), String> {
 		write(path, &self.json()?)
 	}
+}
+
+/// A count, which is whole, as a JSON number.
+fn whole(value: f64) -> Result<Number, String> {
+	if value.fract() != 0.0 || !(0.0..9e15).contains(&value) {
+		return Err(format!("{value} is not a count"));
+	}
+	Ok((value as u64).into())
 }
 
 /// Writes `text` at `path`, creating its directory.
@@ -141,6 +296,7 @@ impl Report {
 		benchmarks: BTreeMap<String, Map<String, Value>>,
 	) -> Self {
 		let mut report = json!({
+			"schema_version": SCHEMA_VERSION,
 			"mode": mode.name(),
 			"fingerprint": fingerprint,
 			"host": host.lines().collect::<Vec<_>>(),
@@ -158,36 +314,37 @@ impl Report {
 	}
 }
 
-/// Each measure of `measures` as a report holds it: its value and unit by name.
+/// Each measure of `measures` as a report holds it: its value and unit by name, and the least and
+/// most of its samples when it took several.
 pub fn side(measures: &[Measure]) -> Value {
 	let mut side = Map::new();
 	for measure in measures {
-		side.insert(
-			measure.name.clone(),
-			json!({ "value": number(measure.value), "unit": measure.unit }),
-		);
+		let value = match measure.spread {
+			None => json!({ "value": number(measure.value), "unit": measure.unit }),
+			Some((least, most)) => {
+				// One rule for all three, which rounding keeps in order, so the bounds hold the median.
+				let exact = [least, measure.value, most]
+					.iter()
+					.all(|v| v.fract() == 0.0 && v.abs() < 9e15);
+				let number = |value: f64| if exact { number(value) } else { rounded(value) };
+				json!({
+					"value": number(measure.value),
+					"unit": measure.unit,
+					"lower": number(least),
+					"upper": number(most),
+				})
+			}
+		};
+		side.insert(measure.name.clone(), value);
 	}
+	crate::heap::label(measures, &mut side);
 	Value::Object(side)
 }
 
 /// The report of a count, quick's or sim's, of the working tree, against `base`'s counts, from the
 /// commit `sha`, when given.
 pub fn report(counts: &Counts, base: Option<&Counts>, counter: &Counter, sha: Option<&str>) -> Report {
-	let headline = |counts: &Counts, name: &str| -> Option<Vec<Measure>> {
-		let count = *counts.counts.get(name)?;
-		Some(match counts.details.get(name) {
-			Some(details) => details.clone(),
-			None => vec![Measure::new("instructions", count as f64, "instructions")],
-		})
-	};
-	let point = |counts: &Counts, name: &str| -> Option<Value> {
-		let mut side = side(&headline(counts, name)?);
-		if let Some(&(least, most)) = counts.spread.get(name) {
-			side["instructions"]["lower"] = least.into();
-			side["instructions"]["upper"] = most.into();
-		}
-		Some(side)
-	};
+	let point = |counts: &Counts, name: &str| -> Option<Value> { Some(side(&counts.measures(name)?)) };
 	let names: BTreeSet<&String> = counts
 		.counts
 		.keys()
@@ -220,16 +377,31 @@ pub fn number(value: f64) -> Value {
 	if value.fract() == 0.0 && value.abs() < 9e15 {
 		return (value as i64).into();
 	}
+	rounded(value)
+}
+
+/// `value` to five significant digits, which keeps any values in order, whole or not.
+fn rounded(value: f64) -> Value {
 	let rounded: f64 = format!("{value:.4e}").parse().expect("a float reads back");
 	Number::from_f64(rounded).map_or(Value::Null, Value::Number)
 }
 
 /// Each benchmark's count, a line each, with the least and most of its samples when it took more
-/// than one.
+/// than one, marked sampled (`~`).
 pub fn table(counts: &Counts) -> String {
-	let width = counts.counts.values().map(|n| n.to_string().len()).max().unwrap_or(0);
+	let shown = |name: &String, count: &u64| match counts.spread.get(name) {
+		Some(_) => format!("{SAMPLED}{count}"),
+		None => count.to_string(),
+	};
+	let width = counts
+		.counts
+		.iter()
+		.map(|(name, count)| shown(name, count).chars().count())
+		.max()
+		.unwrap_or(0);
 	let mut out = String::new();
 	for (name, count) in &counts.counts {
+		let count = shown(name, count);
 		match counts.spread.get(name) {
 			Some((least, most)) => writeln!(out, "{count:>width$}  {name}  ({least} to {most})"),
 			None => writeln!(out, "{count:>width$}  {name}"),
@@ -239,72 +411,339 @@ pub fn table(counts: &Counts) -> String {
 	out
 }
 
+/// What marks a value sampled, the median of counts another thread or the scheduler moves, rather
+/// than one exact count.
+pub const SAMPLED: &str = "~";
+
+/// A change from `base` to `head`, each a value and the least and most of its samples when
+/// sampled, as a table shows it: from an exact base of zero, the absolute change, and from a
+/// sampled base whose spread holds zero, that and the least and most its spreads allow. A sampled value moves within its
+/// samples' spread, so the change between two says whether their spreads overlap; with one side's
+/// spread alone, it gives no verdict and is marked sampled.
+pub fn change(
+	(base, base_spread): (f64, Option<(f64, f64)>),
+	(head, head_spread): (f64, Option<(f64, f64)>),
+) -> String {
+	// A base that may be zero has no percentage change, only an absolute one.
+	let maybe_zero = base == 0.0 || base_spread.is_some_and(|(least, most)| least <= 0.0 && 0.0 <= most);
+	let change = if !maybe_zero {
+		format!("{:+.2}%", (head - base) / base * 100.0)
+	} else if base_spread.is_some() || head_spread.is_some() {
+		// No percentage grows from zero, but a sampled zero still moves by some amount.
+		let (base_least, base_most) = base_spread.unwrap_or((base, base));
+		let (head_least, head_most) = head_spread.unwrap_or((head, head));
+		format!(
+			"{} ({} to {})",
+			signed(head - base),
+			signed(head_least - base_most),
+			signed(head_most - base_least)
+		)
+	} else {
+		signed(head - base)
+	};
+	verdict(change, base_spread, head_spread)
+}
+
+/// A change from `base` to `head` in percentage points, as a table shows a percentage's.
+fn points((base, base_spread): (f64, Option<(f64, f64)>), (head, head_spread): (f64, Option<(f64, f64)>)) -> String {
+	verdict(format!("{:+.2} pp", head - base), base_spread, head_spread)
+}
+
+/// `change` between two sides with the spreads given, marked sampled, and between two sampled
+/// sides, whether their spreads overlap.
+fn verdict(change: String, base_spread: Option<(f64, f64)>, head_spread: Option<(f64, f64)>) -> String {
+	match (base_spread, head_spread) {
+		(None, None) => change,
+		(Some(base), Some(head)) => {
+			if overlap(base, head) {
+				format!("{SAMPLED}{change} (within spread)")
+			} else {
+				format!("{change} (beyond spread)")
+			}
+		}
+		_ => format!("{SAMPLED}{change}"),
+	}
+}
+
+/// Whether two sampled values' spreads overlap, so neither tells them apart.
+pub fn overlap((base_least, base_most): (f64, f64), (head_least, head_most): (f64, f64)) -> bool {
+	head_least <= base_most && base_least <= head_most
+}
+
+/// Whether a measure held from `base` to `head`, its unit `unit`: two sampled values within their
+/// spreads, or any other pair whose change a table shows as none.
+fn held(base: &Measure, head: &Measure) -> bool {
+	if let (Some(base), Some(head)) = (base.spread, head.spread) {
+		return overlap(base, head);
+	}
+	let delta = (head.value - base.value).abs();
+	match head.unit {
+		"%" => delta < 0.005,
+		_ if base.value == 0.0 => delta == 0.0,
+		_ => delta / base.value.abs() < 0.00005,
+	}
+}
+
+/// `value` with its sign, whole when it is, else to three decimals.
+fn signed(value: f64) -> String {
+	if value.fract() == 0.0 {
+		format!("{value:+}")
+	} else {
+		format!("{value:+.3}")
+	}
+}
+
 /// A measure's value as a table shows it, in its unit.
 pub fn shown(value: f64, unit: &str) -> String {
-	let number = if value.fract() == 0.0 {
+	// A ratio reads alike whole or not.
+	let ratio = matches!(unit, "ratio" | "MPKI" | "CPUs" | "GHz" | "instructions/cycle");
+	let number = if ratio && value.abs() < 100.0 {
+		format!("{value:.3}")
+	} else if value.fract() == 0.0 {
 		format!("{value}")
 	} else if value.abs() >= 100.0 {
 		format!("{value:.1}")
+	} else if value != 0.0 && value.abs() < 0.001 {
+		// A per-byte count of a large input, which fixed decimals would show as zero.
+		format!("{value:.2e}")
 	} else {
 		format!("{value:.3}")
 	};
 	match unit {
-		"events" | "instructions" | "instructions/cycle" => number,
+		// A measure whose name says what it counts, such as `LLC MPKI:u`.
+		"events" | "instructions" | "cycles" | "instructions/cycle" | "ratio" | "MPKI" => number,
+		"%" => format!("{value:.2}%"),
+		"bytes/s" => rate(value, 1024.0, &["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"]),
+		"items/s" => rate(
+			value,
+			1000.0,
+			&["items/s", "K items/s", "M items/s", "G items/s", "T items/s"],
+		),
 		unit => format!("{number} {unit}"),
 	}
 }
 
-/// Every measure of each benchmark beyond its headline, a row each, as a Markdown table: with
-/// `before`, the base's beside the head's, and the change; empty when no benchmark has any.
-pub fn details(before: Option<&BTreeMap<String, Vec<Measure>>>, after: &BTreeMap<String, Vec<Measure>>) -> String {
-	if after.is_empty() && before.is_none_or(BTreeMap::is_empty) {
-		return String::new();
+/// A rate `value` in the largest of `units`, each `step` times the last, it reaches.
+fn rate(mut value: f64, step: f64, units: &[&str]) -> String {
+	let mut unit = 0;
+	while value >= step && unit + 1 < units.len() {
+		value /= step;
+		unit += 1;
 	}
-	let mut out = match before {
-		Some(_) => String::from("\n| benchmark | measure | base | head | change |\n|---|---|---:|---:|---:|\n"),
-		None => String::from("\n| benchmark | measure | value |\n|---|---|---:|\n"),
+	format!("{value:.2} {}", units[unit])
+}
+
+/// Where a headline table's row sorts: the moved first, then each benchmark one side has, then
+/// those that held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Rank {
+	Moved,
+	OneSide,
+	Held,
+}
+
+/// A headline table's row: its benchmark, its cells after the name, where it sorts, how far it
+/// moved, and why it likely regressed, when its measures say.
+pub struct Row<'a> {
+	pub name: &'a String,
+	pub cells: String,
+	pub rank: Rank,
+	pub impact: f64,
+	pub cause: Option<String>,
+}
+
+/// A headline table of `rows` under the cells `header` names and `align`s, the largest changes
+/// first within each rank, with a `likely cause` column when any row has one; and each benchmark
+/// in that order, with whether it moved or one side has it.
+pub fn headline(header: &str, align: &str, mut rows: Vec<Row>) -> (String, Vec<(String, bool)>) {
+	rows.sort_by(|a, b| {
+		a.rank
+			.cmp(&b.rank)
+			.then(b.impact.total_cmp(&a.impact))
+			.then(a.name.cmp(b.name))
+	});
+	let causes = rows.iter().any(|row| row.cause.is_some());
+	let mut out = format!("| benchmark | {header} |");
+	out += &if causes {
+		format!(" likely cause |\n|---|{align}|---|\n")
+	} else {
+		format!("\n|---|{align}|\n")
 	};
-	let names: BTreeSet<&String> = after
-		.keys()
-		.chain(before.into_iter().flat_map(BTreeMap::keys))
+	for row in &rows {
+		// A `|` in a name would split its cell.
+		write!(out, "| {} | {} |", row.name.replace('|', "\\|"), row.cells).expect("a String takes every write");
+		if causes {
+			write!(out, " {} |", row.cause.as_deref().unwrap_or_default()).expect("a String takes every write");
+		}
+		out.push('\n');
+	}
+	let order = rows
+		.into_iter()
+		.map(|row| (row.name.clone(), row.rank != Rank::Held))
 		.collect();
-	for name in names {
+	(out, order)
+}
+
+/// How many benchmarks a suite may hold for its details to print every one's: a larger one's
+/// print only those whose headline moved.
+const SMALL: usize = 10;
+
+/// Which benchmarks a details table prints, in the order the headline's table shows them, and
+/// whether every row of each or only those that moved.
+pub struct Pick {
+	names: Vec<String>,
+	every_row: bool,
+	/// How many benchmarks it leaves out, and why.
+	left_out: (usize, &'static str),
+}
+
+impl Pick {
+	/// The benchmarks it picks, in their table's order.
+	pub fn names(&self) -> &[String] {
+		&self.names
+	}
+
+	/// From each benchmark in the order a table shows it and whether its headline moved: with
+	/// `all`, every one and every row; else every one in a suite of at most [`SMALL`], or the moved
+	/// alone, each with only the rows that moved.
+	pub fn new(order: Vec<(String, bool)>, all: bool, paired: bool) -> Self {
+		let total = order.len();
+		let every = all || total <= SMALL;
+		let names: Vec<String> = order
+			.into_iter()
+			.filter(|(_, moved)| every || *moved)
+			.map(|(name, _)| name)
+			.collect();
+		let why = if paired { " whose headline held" } else { "" };
+		Self {
+			left_out: (total - names.len(), why),
+			names,
+			every_row: all,
+		}
+	}
+}
+
+/// Each measure of the benchmarks `pick` names beyond its headline, a row each, as a Markdown
+/// table: with `before`, the base's beside the head's, and the change, which for a benchmark
+/// `paired` names is its `throughput`'s from its paired timing, rather than from its sides'
+/// medians, and a percentage's in points; empty when no benchmark has any. A measure whose unit
+/// differs by side, as a rate in bytes on one and items on the other, takes a row a side. Unless
+/// `pick` takes every row, one that held is left out, and a note says what else is.
+pub fn details(
+	before: Option<&BTreeMap<String, Vec<Measure>>>,
+	after: &BTreeMap<String, Vec<Measure>>,
+	paired: &BTreeMap<String, f64>,
+	pick: &Pick,
+) -> String {
+	let (mut rows, mut held_rows) = (String::new(), 0usize);
+	for name in &pick.names {
 		// A `|` in a name would split its cell.
 		let shown_name = name.replace('|', "\\|");
 		let head = after.get(name).map(Vec::as_slice).unwrap_or_default();
 		let base = before.and_then(|before| before.get(name)).map(Vec::as_slice);
 		let mut measures: Vec<(&str, &'static str)> = Vec::new();
 		for measure in head.iter().chain(base.unwrap_or_default()) {
-			if !measures.iter().any(|(name, _)| *name == measure.name) {
+			if !measures
+				.iter()
+				.any(|&(name, unit)| name == measure.name && unit == measure.unit)
+			{
 				measures.push((&measure.name, measure.unit));
 			}
 		}
 		for (measure, unit) in measures {
-			let find = |side: &[Measure]| side.iter().find(|m| m.name == measure).map(|m| m.value);
-			let cell = |value: Option<f64>| value.map_or("-".to_owned(), |value| shown(value, unit));
+			fn find<'a>(side: &'a [Measure], name: &str, unit: &str) -> Option<&'a Measure> {
+				side.iter().find(|m| m.name == name && m.unit == unit)
+			}
+			// A sampled measure, the median of its samples, is marked as one.
+			let cell = |found: Option<&Measure>| match found {
+				Some(Measure {
+					value,
+					spread: Some((least, most)),
+					..
+				}) => format!(
+					"{SAMPLED}{} ({} to {})",
+					shown(*value, unit),
+					shown(*least, unit),
+					shown(*most, unit)
+				),
+				Some(found) => shown(found.value, unit),
+				None => "-".to_owned(),
+			};
 			match base {
 				Some(base) => {
-					let change = match (find(base), find(head)) {
-						(Some(b), Some(a)) if b != 0.0 => format!("{:+.2}%", (a - b) / b * 100.0),
-						(Some(_), Some(_)) => String::new(),
+					let rate = (measure == "throughput").then(|| paired.get(name)).flatten();
+					let change = match (find(base, measure, unit), find(head, measure, unit)) {
+						(Some(b), Some(a)) => {
+							if !pick.every_row && rate.map_or(held(b, a), |rate| rate.abs() < 0.00005) {
+								held_rows += 1;
+								continue;
+							}
+							match rate {
+								// A paired rate's change is the one its pairing gives.
+								Some(rate) => format!("{:+.2}%", rate * 100.0),
+								None if unit == "%" => points((b.value, b.spread), (a.value, a.spread)),
+								None => change((b.value, b.spread), (a.value, a.spread)),
+							}
+						}
 						(None, Some(_)) => "added".to_owned(),
 						(Some(_), None) => "removed".to_owned(),
 						(None, None) => unreachable!("every measure comes from one side"),
 					};
 					writeln!(
-						out,
+						rows,
 						"| {shown_name} | {measure} | {} | {} | {change} |",
-						cell(find(base)),
-						cell(find(head))
+						cell(find(base, measure, unit)),
+						cell(find(head, measure, unit))
 					)
 				}
 				None if before.is_some() => {
-					writeln!(out, "| {shown_name} | {measure} | - | {} | added |", cell(find(head)))
+					writeln!(
+						rows,
+						"| {shown_name} | {measure} | - | {} | added |",
+						cell(find(head, measure, unit))
+					)
 				}
-				None => writeln!(out, "| {shown_name} | {measure} | {} |", cell(find(head))),
+				None => writeln!(
+					rows,
+					"| {shown_name} | {measure} | {} |",
+					cell(find(head, measure, unit))
+				),
 			}
 			.expect("a String takes every write");
 		}
+	}
+	let mut out = String::new();
+	if !rows.is_empty() {
+		out += match before {
+			Some(_) => "\n| benchmark | measure | base | head | change |\n|---|---|---:|---:|---:|\n",
+			None => "\n| benchmark | measure | value |\n|---|---|---:|\n",
+		};
+		out += &rows;
+	}
+	let (left_out, why) = pick.left_out;
+	let measures = |n: usize| {
+		if n == 1 {
+			"1 measure".to_owned()
+		} else {
+			format!("{n} measures")
+		}
+	};
+	let omitted = match (left_out, held_rows) {
+		(0, 0) => None,
+		(0, rows) => Some(format!("{} that held", measures(rows))),
+		(benchmarks, 0) => Some(format!("The other measures of {benchmarks} benchmarks{why}")),
+		(benchmarks, rows) => Some(format!(
+			"The other measures of {benchmarks} benchmarks{why}, and {} that held,",
+			measures(rows)
+		)),
+	};
+	if let Some(omitted) = omitted {
+		writeln!(
+			out,
+			"\n{omitted} {} left out: --all-details prints them, and --report writes them.",
+			if (left_out, held_rows) == (0, 1) { "is" } else { "are" }
+		)
+		.expect("a String takes every write");
 	}
 	out
 }
@@ -313,31 +752,147 @@ pub fn details(before: Option<&BTreeMap<String, Vec<Measure>>>, after: &BTreeMap
 mod tests {
 	use super::*;
 
+	/// Sim's counts of each named benchmark: its instructions, and three times as many cycles.
 	fn counts(names: &[(&str, u64)]) -> Counts {
+		let details = |ir: u64| {
+			vec![
+				Measure::new("instructions", ir as f64, "instructions"),
+				Measure::new(crate::callgrind::ESTIMATED, 3.0 * ir as f64, "cycles"),
+				Measure::new("data reads", 1.0, "events"),
+			]
+		};
 		Counts {
 			fingerprint: "x86_64-0123456789ab".to_owned(),
 			host: String::new(),
 			counts: names.iter().map(|(name, ir)| ((*name).to_owned(), *ir)).collect(),
 			spread: Default::default(),
 			threaded: Default::default(),
-			details: Default::default(),
+			details: names
+				.iter()
+				.map(|(name, ir)| ((*name).to_owned(), details(*ir)))
+				.collect(),
+			functions: Default::default(),
+			throughput: Default::default(),
 		}
 	}
 
-	fn measure() -> String {
-		"instructions (x86_64-0123456789ab)".to_owned()
+	/// Every row of each of `names`, in their order.
+	fn every(names: &[&str]) -> Pick {
+		Pick::new(
+			names.iter().map(|name| ((*name).to_owned(), true)).collect(),
+			true,
+			true,
+		)
 	}
 
 	#[test]
-	fn writes_one_sample_with_the_fingerprint_in_the_measure() {
+	fn prints_only_what_moved_in_a_large_suite() {
+		let side = |cycles: f64, percent: f64| {
+			vec![
+				Measure::new("cycles:u", cycles, "events"),
+				Measure::new("user time", 1.5, "ns"),
+				Measure::new("topdown retiring", percent, "%"),
+			]
+		};
+		let names: Vec<String> = (0..12).map(|i| format!("b{i:02}")).collect();
+		let base: BTreeMap<String, Vec<Measure>> = names.iter().map(|name| (name.clone(), side(100.0, 40.0))).collect();
+		let mut head = base.clone();
+		head.insert("b07".to_owned(), side(150.0, 42.5));
+		// The table's order, the moved first; a large suite prints the moved alone, each row that held
+		// left out, and a percentage's change in points.
+		let order = |moved: &str| {
+			std::iter::once((moved.to_owned(), true))
+				.chain(
+					names
+						.iter()
+						.filter(|name| *name != moved)
+						.map(|name| (name.clone(), false)),
+				)
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(
+			details(
+				Some(&base),
+				&head,
+				&BTreeMap::new(),
+				&Pick::new(order("b07"), false, true)
+			),
+			"\n| benchmark | measure | base | head | change |\n|---|---|---:|---:|---:|\n\
+			 | b07 | cycles:u | 100 | 150 | +50.00% |\n| b07 | topdown retiring | 40.00% | 42.50% | +2.50 pp |\n\
+			 \nThe other measures of 11 benchmarks whose headline held, and 1 measure that held, are left out: \
+			 --all-details prints them, and --report writes them.\n"
+		);
+		// Every row of every one with --all-details.
+		let all = details(
+			Some(&base),
+			&head,
+			&BTreeMap::new(),
+			&Pick::new(order("b07"), true, true),
+		);
+		assert_eq!(all.lines().count(), 3 + 12 * 3, "{all}");
+		assert!(!all.contains("left out"), "{all}");
+		// A small suite prints every benchmark, but still only the rows that moved.
+		let few: BTreeMap<String, Vec<Measure>> = base.iter().take(3).map(|(k, v)| (k.clone(), v.clone())).collect();
+		let mut moved = few.clone();
+		moved.insert("b01".to_owned(), side(100.0, 41.0));
+		let order = few.keys().map(|name| (name.clone(), false)).collect();
+		assert_eq!(
+			details(Some(&few), &moved, &BTreeMap::new(), &Pick::new(order, false, true)),
+			"\n| benchmark | measure | base | head | change |\n|---|---|---:|---:|---:|\n\
+			 | b01 | topdown retiring | 40.00% | 41.00% | +1.00 pp |\n\
+			 \n8 measures that held are left out: --all-details prints them, and --report writes them.\n"
+		);
+		// Without a base, a large suite prints no details, and says so.
+		let order = names.iter().map(|name| (name.clone(), false)).collect();
+		assert_eq!(
+			details(None, &head, &BTreeMap::new(), &Pick::new(order, false, false)),
+			"\nThe other measures of 12 benchmarks are left out: --all-details prints them, and --report writes them.\n"
+		);
+	}
+
+	fn sim() -> Counter {
+		Counter {
+			kind: crate::CounterKind::Valgrind,
+			fingerprint: String::new(),
+			host: String::new(),
+		}
+	}
+
+	#[test]
+	fn writes_one_sample_of_each_series_with_the_fingerprint_in_the_measure() {
 		let mut counts = counts(&[("b::two", 20), ("a::one", 10)]);
-		counts.spread.insert("b::two".to_owned(), (18, 25));
-		let text = File::counts(&counts, measure()).json().unwrap();
+		let two = counts.details.get_mut("b::two").unwrap();
+		two[0].spread = Some((18.0, 25.0));
+		two[1].spread = Some((54.0, 75.0));
+		let text = File::counts(&counts, &sim()).unwrap().json().unwrap();
 		assert_eq!(
 			text,
-			"{\"samples\":[{\"metrics\":{\"a::one\":{\"instructions (x86_64-0123456789ab)\":{\"value\":10}},\
-			 \"b::two\":{\"instructions (x86_64-0123456789ab)\":{\"lower_value\":18,\"upper_value\":25,\"value\":20}}}}],\
-			 \"units\":{\"instructions (x86_64-0123456789ab)\":\"instructions\"}}\n"
+			"{\"samples\":[{\"metrics\":{\"a::one\":{\"estimated cycles (x86_64-0123456789ab)\":{\"value\":30},\
+			 \"instructions (x86_64-0123456789ab)\":{\"value\":10}},\
+			 \"b::two\":{\"estimated cycles (x86_64-0123456789ab)\":{\"lower_value\":54,\"upper_value\":75,\"value\":60},\
+			 \"instructions (x86_64-0123456789ab)\":{\"lower_value\":18,\"upper_value\":25,\"value\":20}}}}],\
+			 \"units\":{\"estimated cycles (x86_64-0123456789ab)\":\"cycles\",\
+			 \"instructions (x86_64-0123456789ab)\":\"instructions\"}}\n"
+		);
+	}
+
+	#[test]
+	fn reports_and_tables_each_measures_spread() {
+		let mut counts = counts(&[("a", 10)]);
+		counts.details.get_mut("a").unwrap()[1].spread = Some((27.0, 33.0));
+		assert_eq!(
+			details(None, &counts.details, &BTreeMap::new(), &every(&["a"])),
+			"\n| benchmark | measure | value |\n|---|---|---:|\n| a | instructions | 10 |\n\
+			 | a | estimated cycles | ~30 (27 to 33) |\n| a | data reads | 1 |\n"
+		);
+		let report = report(&counts, None, &sim(), None);
+		assert_eq!(
+			report.0["benchmarks"]["a"]["head"]["estimated cycles"],
+			json!({ "value": 30, "unit": "cycles", "lower": 27, "upper": 33 })
+		);
+		assert_eq!(
+			report.0["benchmarks"]["a"]["head"]["data reads"],
+			json!({ "value": 1, "unit": "events" })
 		);
 	}
 
@@ -352,17 +907,209 @@ mod tests {
 		let base = BTreeMap::from([("a".to_owned(), side(100.0)), ("gone".to_owned(), side(1.0))]);
 		let head = BTreeMap::from([("a".to_owned(), side(150.0))]);
 		assert_eq!(
-			details(Some(&base), &head),
+			details(Some(&base), &head, &BTreeMap::new(), &every(&["a", "gone"])),
 			"\n| benchmark | measure | base | head | change |\n|---|---|---:|---:|---:|\n\
 			 | a | cycles:u | 100 | 150 | +50.00% |\n| a | user time | 1.500 ns | 1.500 ns | +0.00% |\n\
 			 | gone | cycles:u | 1 | - | removed |\n| gone | user time | 1.500 ns | - | removed |\n"
 		);
-		assert_eq!(details(None, &BTreeMap::new()), "");
+		assert_eq!(details(None, &BTreeMap::new(), &BTreeMap::new(), &every(&[])), "");
+		// A rate in bytes on one side and items on the other takes a row each, with no change; a
+		// paired rate's change is the one its pairing gives.
+		let rate = |unit| vec![Measure::new("throughput", 10.0, unit)];
+		let base = BTreeMap::from([("a".to_owned(), rate("items/s")), ("b".to_owned(), rate("bytes/s"))]);
+		let head = BTreeMap::from([("a".to_owned(), rate("bytes/s")), ("b".to_owned(), rate("bytes/s"))]);
+		assert_eq!(
+			details(
+				Some(&base),
+				&head,
+				&BTreeMap::from([("b".to_owned(), 0.25)]),
+				&every(&["a", "b"])
+			),
+			"\n| benchmark | measure | base | head | change |\n|---|---|---:|---:|---:|\n\
+			 | a | throughput | - | 10.00 B/s | added |\n| a | throughput | 10.00 items/s | - | removed |\n\
+			 | b | throughput | 10.00 B/s | 10.00 B/s | +25.00% |\n"
+		);
+
+		// A sampled measure's change compares against both sides' spreads, and with one side's
+		// alone, has no verdict.
+		let sampled = |value: f64, spread: Option<(f64, f64)>| {
+			let mut measure = Measure::new("alloc_count", value, "allocations");
+			measure.spread = spread;
+			BTreeMap::from([("a".to_owned(), vec![measure])])
+		};
+		let change = |base, head| {
+			details(Some(&base), &head, &BTreeMap::new(), &every(&["a"]))
+				.lines()
+				.last()
+				.unwrap()
+				.to_owned()
+		};
+		assert_eq!(
+			change(sampled(10.0, Some((8.0, 12.0))), sampled(11.0, Some((11.0, 13.0)))),
+			"| a | alloc_count | ~10 allocations (8 allocations to 12 allocations) | ~11 allocations (11 allocations to \
+			 13 allocations) | ~+10.00% (within spread) |"
+		);
+		assert!(
+			change(sampled(10.0, Some((8.0, 12.0))), sampled(20.0, Some((19.0, 21.0))))
+				.ends_with("| +100.00% (beyond spread) |")
+		);
+		assert!(change(sampled(10.0, None), sampled(20.0, Some((19.0, 21.0)))).ends_with("| ~+100.00% |"));
+		assert!(change(sampled(10.0, None), sampled(20.0, None)).ends_with("| +100.00% |"));
+	}
+
+	#[test]
+	fn derives_each_measured_count_per_byte_and_the_rate_from_native_time() {
+		let measures = [
+			Measure::new("time", 500.0, "ns"),
+			Measure::new("user time", 400.0, "ns"),
+			Measure::new("instructions:u", 4096.0, "events"),
+			Measure::new("IPC:u", 2.0, "instructions/cycle"),
+			Measure::new("max RSS", 1.0, "bytes"),
+		];
+		assert_eq!(
+			Throughput::Bytes(1024).measures(&measures),
+			[
+				Measure::new("throughput", 2048e6, "bytes/s"),
+				Measure::new("instructions:u/byte", 4.0, "events/byte"),
+			]
+		);
+		// sim's counts have no time, so no rate.
+		let counted = [
+			Measure::new("instructions", 300.0, "instructions"),
+			Measure::new("estimated cycles", 600.0, "cycles"),
+		];
+		assert_eq!(
+			Throughput::Items(3).measures(&counted),
+			[
+				Measure::new("instructions/item", 100.0, "instructions/item"),
+				Measure::new("estimated cycles/item", 200.0, "cycles/item"),
+			]
+		);
+		// A call's allocations derive as its counts do, each with its samples' spread; the most it
+		// held at once derives nothing.
+		let mut allocs = Measure::new("alloc_count", 8.0, "allocations");
+		allocs.spread = Some((4.0, 12.0));
+		let mut expected = Measure::new("alloc_count/item", 2.0, "allocations/item");
+		expected.spread = Some((1.0, 3.0));
+		assert_eq!(
+			Throughput::Items(4).measures(&[allocs, Measure::new("peak_live_bytes", 64.0, "bytes")]),
+			[expected]
+		);
+		let declared =
+			Throughput::declared("own\nswole throughput bytes 8 a[1 2]\nswole throughput bytes 8 a[1 2]\n").unwrap();
+		assert_eq!(declared, BTreeMap::from([("a[1 2]".to_owned(), Throughput::Bytes(8))]));
+		let two = Throughput::declared("swole throughput bytes 8 a\nswole throughput items 8 a\n");
+		assert!(two.unwrap_err().contains("two throughputs"));
+		for bad in ["bytes 0 a", "bits 8 a", "bytes -1 a", "bytes 8", "bytes 8 "] {
+			let err = Throughput::declared(&format!("swole throughput {bad}\n")).unwrap_err();
+			assert!(err.contains("which no harness prints"), "{bad}: {err}");
+		}
+		assert_eq!(Throughput::parse("bytes", "0"), None);
+		assert_eq!(Throughput::parse("items", "7"), Some(Throughput::Items(7)));
+		assert_eq!(shown(2048e6, "bytes/s"), "1.91 GiB/s");
+		assert_eq!(shown(12.0, "bytes/s"), "12.00 B/s");
+		assert_eq!(shown(1.5e6, "items/s"), "1.50 M items/s");
+		assert_eq!(shown(4.0, "events/byte"), "4 events/byte");
+		assert_eq!(shown(1.0 / 16384.0, "allocations/byte"), "6.10e-5 allocations/byte");
+		assert_eq!(shown(0.0, "allocations/byte"), "0 allocations/byte");
+	}
+
+	#[test]
+	fn reports_its_schema_version_and_each_derived_measure() {
+		let mut counts = counts(&[("a", 300), ("b", 10)]);
+		counts.throughput.insert("a".to_owned(), Throughput::Bytes(3));
+		let counter = Counter {
+			kind: crate::CounterKind::Valgrind,
+			fingerprint: counts.fingerprint.clone(),
+			host: String::new(),
+		};
+		let Report(report) = report(&counts, None, &counter, None);
+		assert_eq!(report["schema_version"], 1);
+		assert_eq!(
+			report["benchmarks"]["a"]["head"]["instructions/byte"],
+			json!({ "value": 100, "unit": "instructions/byte" })
+		);
+		assert!(report["benchmarks"]["b"]["head"].get("instructions/byte").is_none());
+		assert!(report["benchmarks"]["a"]["head"]["estimated cycles/byte"].is_object());
+		assert!(report["benchmarks"]["a"]["head"]["data reads/byte"].is_object());
+	}
+
+	#[test]
+	fn writes_allocations_beside_the_headline_where_a_benchmark_has_them() {
+		let mut counts = counts(&[("a", 10), ("b", 20)]);
+		let mut peak = Measure::new("peak_live_bytes", 64.0, "bytes");
+		peak.spread = Some((32.0, 64.0));
+		counts
+			.details
+			.get_mut("a")
+			.unwrap()
+			.extend([Measure::new("alloc_count", 2.0, "allocations"), peak]);
+		let json: Value = serde_json::from_str(&File::counts(&counts, &sim()).unwrap().json().unwrap()).unwrap();
+		let fp = crate::heap::fingerprint("x86_64-0123456789ab", true);
+		assert_eq!(json["units"][format!("alloc_count ({fp})")], "allocations");
+		assert_eq!(json["units"][format!("peak_live_bytes ({fp})")], "bytes");
+		assert!(json["units"].get(format!("alloc_bytes ({fp})")).is_none());
+		let a = &json["samples"][0]["metrics"]["a"];
+		assert_eq!(a[format!("alloc_count ({fp})")], json!({ "value": 2 }));
+		assert_eq!(
+			a[format!("peak_live_bytes ({fp})")],
+			json!({ "value": 64, "lower_value": 32, "upper_value": 64 })
+		);
+		assert_eq!(json["samples"][0]["metrics"]["b"].as_object().unwrap().len(), 2);
+	}
+
+	#[test]
+	fn marks_a_sampled_value_and_compares_it_by_its_spread() {
+		let mut sampled = counts(&[("a", 10), ("b", 200)]);
+		sampled.spread.insert("b".to_owned(), (190, 210));
+		assert_eq!(table(&sampled), "  10  a\n~200  b  (190 to 210)\n");
+		assert_eq!(change((100.0, None), (150.0, None)), "+50.00%");
+		assert_eq!(change((100.0, Some((90.0, 110.0))), (150.0, None)), "~+50.00%");
+		assert_eq!(
+			change((100.0, Some((90.0, 110.0))), (105.0, Some((95.0, 115.0)))),
+			"~+5.00% (within spread)"
+		);
+		assert_eq!(
+			change((100.0, Some((90.0, 110.0))), (150.0, Some((140.0, 160.0)))),
+			"+50.00% (beyond spread)"
+		);
+		assert_eq!(change((0.0, Some((0.0, 1.0))), (2.0, None)), "~+2 (+1 to +2)");
+		assert_eq!(
+			change((0.0, Some((0.0, 1.0))), (2.0, Some((2.0, 3.0)))),
+			"+2 (+1 to +3) (beyond spread)"
+		);
+		assert_eq!(change((0.0, None), (2.0, None)), "+2");
+		assert_eq!(change((0.0, None), (0.5, None)), "+0.500");
+		assert_eq!(
+			change((1.0, Some((0.0, 2.0))), (2.0, Some((1.0, 3.0)))),
+			"~+1 (-1 to +3) (within spread)"
+		);
+		// A report gives each measure's spread, or with none to hold it, the count's.
+		sampled.details.remove("b");
+		let report = report(&sampled, None, &sim(), None);
+		assert_eq!(
+			report.0["benchmarks"]["b"]["head"]["instructions"],
+			json!({ "value": 200, "unit": "instructions", "lower": 190, "upper": 210 })
+		);
+		// Rounded to five digits, by one rule, the bounds still hold the median.
+		for (median, least, most) in [
+			(408_648.5, 408_648.0, 408_649.0),
+			(408_641.5, 408_641.0, 408_642.0),
+			(408_649.0, 408_648.6, 408_649.6),
+		] {
+			let side = side(&[Measure {
+				spread: Some((least, most)),
+				..Measure::new("instructions:u", median, "events")
+			}]);
+			let [value, lower, upper] =
+				["value", "lower", "upper"].map(|key| side["instructions:u"][key].as_f64().unwrap());
+			assert!(lower <= value && value <= upper, "{side}");
+		}
 	}
 
 	#[test]
 	fn refuses_what_kixel_quest_would() {
-		let json = |counts: &Counts| File::counts(counts, measure()).json();
+		let json = |counts: &Counts| File::counts(counts, &sim())?.json();
 		assert!(json(&counts(&[])).is_err());
 		assert!(json(&counts(&[("a\nb", 1)])).is_err());
 		assert!(json(&counts(&[("", 1)])).is_err());
@@ -371,25 +1118,25 @@ mod tests {
 		let names: Vec<String> = (0..20_000)
 			.map(|i| format!("benches/a/very/long/path.rs::group::case[{i}]"))
 			.collect();
-		let many: Vec<(&str, u64)> = names.iter().map(|name| (name.as_str(), u64::MAX)).collect();
+		let many: Vec<(&str, u64)> = names.iter().map(|name| (name.as_str(), 1 << 50)).collect();
 		assert!(json(&counts(&many)).unwrap_err().contains("over the"));
 	}
 
 	#[test]
 	fn writes_another_commits_sample() {
-		let value = |value: f64| Number::from_f64(value).unwrap();
+		let measure = "time (aarch64-0123456789ab)";
+		let value = |value: f64| BTreeMap::from([(measure.to_owned(), Number::from_f64(value).unwrap().into())]);
 		let base = "a".repeat(40);
 		let file = File {
-			measure: "time (aarch64-0123456789ab)".to_owned(),
-			unit: "ns",
+			units: BTreeMap::from([(measure.to_owned(), "ns")]),
 			samples: vec![
 				Sample {
 					commit: Some(base.clone()),
-					values: BTreeMap::from([("a".to_owned(), value(2.5).into())]),
+					values: BTreeMap::from([("a".to_owned(), value(2.5))]),
 				},
 				Sample {
 					commit: None,
-					values: BTreeMap::from([("a".to_owned(), value(2.0).into())]),
+					values: BTreeMap::from([("a".to_owned(), value(2.0))]),
 				},
 				Sample {
 					commit: Some("b".repeat(40)),

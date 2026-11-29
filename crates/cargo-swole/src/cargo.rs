@@ -96,9 +96,11 @@ impl Launch {
 			.current_dir(&self.dir)
 			.envs(&self.env)
 			.env_remove(HARNESS_TIME)
+			.env_remove("SWOLE_PROFILE")
 			.env("CODSPEED_CARGO_WORKSPACE_ROOT", root)
 			// Only a native count sets them, on a job whose counters swole opened.
 			.env_remove(crate::perf::COUNTERS)
+			.env_remove(crate::perf::INHERIT)
 			.env_remove(crate::perf::ITERATIONS);
 		command
 	}
@@ -210,29 +212,24 @@ fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> {
 	Ok(launches)
 }
 
-/// What a workspace may lack and still list its benchmarks.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Lacking {
-	/// Nothing: it has a benchmark target, and each runs a benchmark, as a run's must.
-	Nothing,
-	/// Any benchmark target, as a compare's base before the first.
-	Targets,
-	/// As `Targets`, and any benchmark a target of CodSpeed's crates runs, when CodSpeed skips
-	/// each it has, as one of only `iter_custom`'s: a time's base from before a rewrite to the
-	/// harness, whose CodSpeed benchmarks time as none anyway.
-	Counted,
+/// How to build a workspace's benchmarks.
+pub struct Build<'a> {
+	/// What to pass `cargo bench`.
+	pub args: &'a [String],
+	/// Flags rustc takes after the profile's own, beside the cfg CodSpeed's crates take.
+	pub rustflags: &'a [&'a str],
 }
 
-/// Builds the benchmark targets of the workspace in `dir`, passing `args` to `cargo bench`,
-/// and lists the benchmarks each runs as a job, one benchmark a process, failing on what it
-/// may not be `lacking`.
-pub fn jobs(dir: &Path, args: &[String], lacking: Lacking) -> Result<Vec<Job>, String> {
+/// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
+/// benchmarks each runs as a job, one benchmark a process. A target that lists none, such as
+/// one whose benchmarks are all compiled out on this host, adds none, and is named on stderr:
+/// whoever measures the jobs fails a run left with no benchmark.
+pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
+	let args = how.args;
 	let root = codspeed_root(&workspace_root(dir, args)?)?;
-	let targets = build(dir, args)?;
+	let targets = build(dir, args, how.rustflags)?;
 	if targets.is_empty() {
-		if lacking == Lacking::Nothing {
-			return Err("cargo built no benchmark target".to_owned());
-		}
+		eprintln!("swole: cargo built no benchmark target");
 		return Ok(Vec::new());
 	}
 	// Every target lists its benchmarks at once: each runs them natively, far faster than
@@ -251,24 +248,17 @@ pub fn jobs(dir: &Path, args: &[String], lacking: Lacking) -> Result<Vec<Job>, S
 	let mut jobs = Vec::new();
 	for ((target, launch), listed) in targets.iter().zip(listed) {
 		let Some((harness, names)) = listed? else {
-			return Err(format!(
-				"benchmark target {} ran no benchmark through swole, nor through CodSpeed's \
-				 compatibility crates, built with --cfg=codspeed (which a config's target rustflags would drop): \
-				 leave it out with cargo's --bench",
+			eprintln!(
+				"swole: benchmark target {} lists no benchmark through swole or CodSpeed's crates, so adds none",
 				target.name
-			));
+			);
+			continue;
 		};
 		if names.is_empty() {
 			// Only a CodSpeed target that skipped each benchmark lists none.
-			if lacking != Lacking::Counted {
-				return Err(format!(
-					"benchmark target {} has only benchmarks CodSpeed's crates skip, such as iter_custom's, \
-					 which nothing counts: write them with swole, or leave the target out with cargo's --bench",
-					target.name
-				));
-			}
 			eprintln!(
-				"swole: benchmark target {} has only benchmarks CodSpeed's crates skip, so it times as none",
+				"swole: benchmark target {} has only benchmarks CodSpeed's crates skip, such as iter_custom's, \
+				 so adds none",
 				target.name
 			);
 		}
@@ -649,7 +639,7 @@ pub fn manifest_path(args: &[String]) -> Option<&str> {
 /// Builds every benchmark target with CodSpeed's cfg, as `cargo codspeed build` does, and
 /// returns each with how Cargo launches it: `cargo bench` runs each through this executable as
 /// its runner, which records the launch rather than running it.
-fn build(dir: &Path, args: &[String]) -> Result<Vec<(Target, Launch)>, String> {
+fn build(dir: &Path, args: &[String], rustflags: &[&str]) -> Result<Vec<(Target, Launch)>, String> {
 	let exe = crate::perf::helper()?;
 	let exe = exe.to_str().ok_or("swole's own path is not UTF-8")?;
 	// A launch's environment holds whatever secrets the caller exported, so it goes to a
@@ -687,15 +677,18 @@ fn build(dir: &Path, args: &[String]) -> Result<Vec<(Target, Launch)>, String> {
 	// Cargo takes one source of rustflags and ignores the rest, so the cfg joins the flags the
 	// environment sets, or else is the only flags there are: a config that sets its own is
 	// refused before anything builds, rather than one source silently replacing another.
+	// Rustc takes the last of a codegen flag given twice, so these follow the profile's.
+	let ours: Vec<&str> = std::iter::once(CFG).chain(rustflags.iter().copied()).collect();
 	if let Ok(flags) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
+		let ours = ours.join("\x1f");
 		let flags = if flags.is_empty() {
-			CFG.to_owned()
+			ours
 		} else {
-			format!("{flags}\x1f{CFG}")
+			format!("{flags}\x1f{ours}")
 		};
 		cargo.env("CARGO_ENCODED_RUSTFLAGS", flags);
 	} else if let Ok(flags) = std::env::var("RUSTFLAGS") {
-		cargo.env("RUSTFLAGS", format!("{flags} {CFG}"));
+		cargo.env("RUSTFLAGS", format!("{flags} {}", ours.join(" ")));
 	} else {
 		if let Some(source) = configured(dir, args, &env, Key::Rustflags)? {
 			return Err(format!(
@@ -703,7 +696,7 @@ fn build(dir: &Path, args: &[String]) -> Result<Vec<(Target, Launch)>, String> {
 				 set RUSTFLAGS to the flags the build needs, and swole adds the cfg to them"
 			));
 		}
-		cargo.env("CARGO_ENCODED_RUSTFLAGS", CFG);
+		cargo.env("CARGO_ENCODED_RUSTFLAGS", ours.join("\x1f"));
 	}
 	eprintln!("swole: building benchmarks in {}", dir.display());
 	let mut child = cargo.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
