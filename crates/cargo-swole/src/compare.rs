@@ -216,7 +216,7 @@ fn retarget(args: &[String], target: &str) -> Vec<String> {
 
 /// A Cargo argument as compare's selection reads it.
 #[derive(Debug, PartialEq)]
-enum Arg {
+pub(crate) enum Arg {
 	/// `-p`'s or `--package`'s package name.
 	Package(String),
 	/// `--bench`'s target name.
@@ -232,7 +232,7 @@ enum Arg {
 /// Reads the Cargo `args` before their `--`, refusing a package or benchmark target the selection
 /// cannot resolve by its name alone, such as `name@1.0` or a glob, rather than passing it to a side
 /// that may lack it.
-fn parse(args: &[String]) -> Result<Vec<Arg>, String> {
+pub(crate) fn parse(args: &[String]) -> Result<Vec<Arg>, String> {
 	let mut out = Vec::new();
 	let mut args = args.iter();
 	while let Some(arg) = args.next() {
@@ -250,7 +250,7 @@ fn parse(args: &[String]) -> Result<Vec<Arg>, String> {
 					.filter(|value| !value.starts_with('-'))
 					.cloned()
 					.map(Some)
-					.ok_or(format!("compare needs {arg} to name its value"));
+					.ok_or(format!("swole needs {arg} to name its value"));
 			}
 			if let Some(value) = arg.strip_prefix(long).and_then(|rest| rest.strip_prefix('=')) {
 				return Ok(Some(value.to_owned()));
@@ -267,7 +267,7 @@ fn parse(args: &[String]) -> Result<Vec<Arg>, String> {
 				Ok(name)
 			} else {
 				Err(format!(
-					"compare selects each side's {what} by name, and cannot resolve {name:?}: name each one"
+					"swole selects {what} by name, and cannot resolve {name:?}: name each one"
 				))
 			}
 		};
@@ -664,7 +664,7 @@ fn checkout(top: &Path, tree: &Path, sha: &str) -> Result<(), String> {
 }
 
 /// Runs git in `dir`, returning its trimmed stdout.
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 	let out = Command::new("git")
 		.args(args)
 		.current_dir(dir)
@@ -1061,6 +1061,7 @@ mod tests {
 				.into_iter()
 				.map(|(name, dependency)| (name.to_owned(), BTreeSet::from([dependency.to_owned()])))
 				.collect(),
+			..Default::default()
 		};
 		let select = |args: &[&str]| select(&parse(&strings(args)).unwrap(), &members).unwrap();
 
