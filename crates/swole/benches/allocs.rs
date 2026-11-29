@@ -201,12 +201,15 @@ fn aligned() -> (usize, Counted) {
 }
 
 /// A vector its setup built, kept across calls, which the call grows past its capacity by a
-/// `realloc`: it keeps only the growth.
+/// `realloc`: it keeps only the growth. Emptied again, its capacity kept, so later calls grow
+/// nothing.
 #[bench(setup = room)]
 fn grown(kept: &mut Vec<u64>) -> (usize, Counted) {
 	counted("grown", || {
 		kept.extend(0..100);
-		kept.len()
+		let len = kept.len();
+		kept.clear();
+		len
 	})
 }
 

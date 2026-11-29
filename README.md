@@ -617,17 +617,20 @@ never lowers; and `retained_bytes`, the heap the call still holds when it return
 value included: the bytes it allocated less every byte it freed, blocks from its setup included,
 so a setup structure the call regrows counts only its growth, and a call that frees more than it
 keeps, such as one that drops its input, reads negative. A benchmark that defers its frees, as
-an epoch-based collector does, flushes them inside the call for them to count. They count in a pass of their own, one process that sets the benchmark up and
-calls it once under an interposer of glibc's allocator (`malloc`, `calloc`, `realloc`,
-`reallocarray`, `free`, `posix_memalign`, `aligned_alloc`, `memalign`, `valloc`, `pvalloc`), which
-the harness has count only between the same requests that bracket a count, so neither setup nor
-the call's output's drop counts; it tracks every block from the start of the process, so a free
-during the call knows the size of a block from before it. A `realloc` counts as an allocation of its new size and a free of
-the old block. No other pass loads the interposer, so its hooks' instructions are in no count,
-cycle, or time. Beside `quick` and `sim`, the pass runs under the [preload](#randomness-and-the-clock)'s
+an epoch-based collector does, flushes them inside the call for them to count. They count in a
+pass of their own, one process that sets the benchmark up and calls it once under an interposer
+of glibc's allocator (`malloc`, `calloc`, `realloc`, `reallocarray`, `free`, `posix_memalign`,
+`aligned_alloc`, `memalign`, `valloc`, `pvalloc`), which the harness has count only between the
+same requests that bracket a count, so neither setup nor the call's output's drop counts; it
+tracks every block it hands out from the start of the process, so a free during the call knows
+the size of a block from before it, though not of one the loader allocated before the interposer
+found the allocator. A `realloc` counts as an allocation of its new size and a free of the old
+block. No other pass loads the interposer, so its hooks' instructions are in no count, cycle, or
+time. Beside `quick` and `sim`, the pass runs under the [preload](#randomness-and-the-clock)'s
 randomness and clock and a padded launch, as their counts do; beside `bench`, under the host's,
 as its times do. On macOS, `bench` inserts an interposer of libSystem's allocator with
-`DYLD_INSERT_LIBRARIES`; elsewhere but x86_64 Linux, a run has no allocation counts, and says so.
+`DYLD_INSERT_LIBRARIES`; elsewhere but x86_64 Linux, a run has no allocation counts, and says
+so.
 
 A call no other thread ran beside, as the harness [watches](crates/swole/README.md#how-it-runs),
 counts exactly, the same on every run, but for one whose allocations follow an input the host

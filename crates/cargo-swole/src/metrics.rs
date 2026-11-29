@@ -499,10 +499,13 @@ fn held(base: &Measure, head: &Measure) -> bool {
 	}
 }
 
-/// `value` with its sign, whole when it is, else to three decimals.
+/// `value` with its sign, whole when it is, else to three decimals, or in scientific notation when
+/// three decimals would show it as zero.
 fn signed(value: f64) -> String {
 	if value.fract() == 0.0 {
 		format!("{value:+}")
+	} else if value.abs() < 0.0005 {
+		format!("{value:+.2e}")
 	} else {
 		format!("{value:+.3}")
 	}
@@ -987,6 +990,14 @@ mod tests {
 		);
 		assert!(change(retained(-100.0, None), retained(100.0, None)).ends_with("| +200 |"));
 		assert!(change(retained(1000.0, None), retained(1001.0, None)).ends_with("| +1 |"));
+		// A per-item change too small for three decimals still shows.
+		let per_item = |value: f64| {
+			BTreeMap::from([(
+				"a".to_owned(),
+				vec![Measure::new("retained_bytes/item", value, "bytes/item")],
+			)])
+		};
+		assert!(change(per_item(0.0064), per_item(0.0068)).ends_with("| +4.00e-4 |"));
 		assert!(
 			change(retained(-8.0, Some((-16.0, 0.0))), retained(8.0, Some((4.0, 12.0))))
 				.ends_with("| +16 (+4 to +28) (beyond spread) |")

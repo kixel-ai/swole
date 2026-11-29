@@ -193,6 +193,26 @@ impl Table {
 		self.counting && block.generation == self.generation
 	}
 
+	/// Tracks a block of `size` bytes the allocator returned at `ptr`, counting it while counting.
+	fn track(&mut self, ptr: *mut c_void, size: usize) {
+		if ptr.is_null() {
+			return;
+		}
+		let size = size as u64;
+		self.insert(Slot {
+			at: ptr as usize,
+			size,
+			generation: self.generation,
+		});
+		if self.counting {
+			self.count += 1;
+			self.bytes += size;
+			self.live += size;
+			self.peak = self.peak.max(self.live);
+			self.retained += size as i64;
+		}
+	}
+
 	/// Counts the free of `block`, which the table no longer holds.
 	fn release(&mut self, block: &Slot) {
 		if self.owns(block) {
@@ -209,21 +229,7 @@ pub fn allocated(ptr: *mut c_void, size: usize) {
 	if ptr.is_null() {
 		return;
 	}
-	let size = size as u64;
-	locked(|table| {
-		table.insert(Slot {
-			at: ptr as usize,
-			size,
-			generation: table.generation,
-		});
-		if table.counting {
-			table.count += 1;
-			table.bytes += size;
-			table.live += size;
-			table.peak = table.peak.max(table.live);
-			table.retained += size as i64;
-		}
-	});
+	locked(|table| table.track(ptr, size));
 }
 
 /// Untracks the block at `ptr`, counting its free while counting, before the allocator frees it:
@@ -253,18 +259,20 @@ pub fn resizing(ptr: *mut c_void) -> Option<Resizing> {
 	locked(|table| table.remove(ptr as usize).map(Resizing))
 }
 
-/// Settles the block that [`resizing`] took out: freed, counting as the table counts now, when the
-/// allocator `released` it, as a resize that succeeded did, else back in the table as it was.
-pub fn resized(resizing: Option<Resizing>, released: bool) {
-	let Some(Resizing(block)) = resizing else {
-		return;
-	};
+/// Settles a `realloc` under one lock, so a window never opens or closes between its halves: the
+/// block that [`resizing`] took out, freed when the allocator `released` it, as a resize that
+/// succeeded did, else back in the table as it was; and the block of `size` bytes it returned at
+/// `moved`, if any.
+pub fn resized(resizing: Option<Resizing>, released: bool, moved: *mut c_void, size: usize) {
 	locked(|table| {
-		if released {
-			table.release(&block);
-		} else {
-			table.insert(block);
+		if let Some(Resizing(block)) = resizing {
+			if released {
+				table.release(&block);
+			} else {
+				table.insert(block);
+			}
 		}
+		table.track(moved, size);
 	});
 }
 
