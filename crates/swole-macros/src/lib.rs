@@ -235,7 +235,20 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 	let throughput = match &options.throughput {
 		Some((unit, amount)) => {
 			let unit = proc_macro2::Ident::new(unit, proc_macro2::Span::call_site());
+			// A closure with a parameter of no type, or `_`, learns it from the helper's signature;
+			// anything else is called directly, which coerces the cloned argument, such as a `&&str`
+			// to the `&str` that `str::len` takes.
+			let mut closure = amount;
+			while let Expr::Paren(inner) = closure {
+				closure = &inner.expr;
+			}
+			let untyped = matches!(closure, Expr::Closure(closure)
+			if closure.inputs.iter().any(|input| match input {
+				syn::Pat::Type(typed) => matches!(*typed.ty, Type::Infer(_)),
+				_ => true,
+			}));
 			let amount = match &options.args {
+				Some(_) if untyped => quote!(#h::amount(&#arg, #amount)),
 				Some(_) => quote!((#amount)(::core::clone::Clone::clone(&#arg))),
 				None => quote!(#amount),
 			};
@@ -411,9 +424,17 @@ mod tests {
 		let each = expands("args = [1, 2], items = | n | n * 2, setup = s", "fn f(x: &X) {}");
 		assert!(
 			each.contains(&format!(
-				"| arg | (:: core :: option :: Option :: Some ({h} items ((| n | n * 2) (:: core :: clone :: Clone :: clone (& arg)))) , move ||"
+				"| arg | (:: core :: option :: Option :: Some ({h} items ({h} amount (& arg , | n | n * 2))) , move ||"
 			)),
 			"{each}"
+		);
+		// A path or a typed closure is called directly, so its argument can deref-coerce.
+		let path = expands("args = &WORDS, bytes = str::len", "fn f(s: &str) {}");
+		assert!(
+			path.contains(&format!(
+				"{h} bytes ((str :: len) (:: core :: clone :: Clone :: clone (& arg)))"
+			)),
+			"{path}"
 		);
 	}
 
