@@ -184,8 +184,10 @@ after it, starting its records on a fresh line, as the benchmark's own output ma
 and before that `swole throughput <bytes|items> <n> <name>` for one that declares it, and
 `swole recorded <value> <counter> <name>` for each [counter](#recorded-counts) the call added to. Natively the requests are instructions that do nothing, so `cargo bench` and
 `cargo test --benches` run each case once as a check. With `SWOLE_BENCH` set to a name, it
-runs that benchmark alone, which swole sets on each job. With `SWOLE_LIST=1` it prints each
-`swole ran <name>` without setting up or calling any, as `swole list` reads them. It takes no arguments but
+runs that benchmark alone, which swole sets on each job. With `SWOLE_LIST=1` it prints
+`swole version <version>`, its crate's, then each
+`swole ran <name>` without setting up or calling any, as `swole list` reads them. Under either,
+it runs only when `SWOLE_VERSION` names its own version, as swole of the same release sets it. It takes no arguments but
 Cargo's own `--bench` and `--quiet`; swole's `--benchmarks` chooses benchmarks.
 
 With `SWOLE_TIME=1` as well, it sets that benchmark up and then times it, a sample for
