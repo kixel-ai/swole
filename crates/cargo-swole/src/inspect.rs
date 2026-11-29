@@ -456,7 +456,17 @@ fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String
 	let spots = head.spots();
 	let base_spots = base.map(Side::spots);
 	let pairs = match (base, &base_spots) {
-		(Some(base), Some(base_spots)) => pairs(base, base_spots, head, &spots)?,
+		(Some(base), Some(base_spots)) => {
+			// What the report shows: its hottest functions on either side, and what it disassembles.
+			let shown: BTreeSet<&Function> = spots
+				.iter()
+				.take(FUNCTIONS)
+				.chain(base_spots.iter().take(FUNCTIONS))
+				.chain(spots.iter().filter(|spot| spot.symbol.is_some()).take(DISASSEMBLED))
+				.map(|spot| spot.function)
+				.collect();
+			pairs(base, base_spots, head, &spots, &shown)?
+		}
 		_ => Pairs::new(),
 	};
 	functions(&mut out, base, head, &pairs);
@@ -533,12 +543,15 @@ type Pairs<'a> = BTreeMap<(&'a Function, usize), usize>;
 /// the same function. Of several copies, a head copy and a base copy are paired only when each
 /// is the other's single closest in code, by the instructions they share, and at least
 /// [`RESEMBLANCE`] alike: ties, and copies past [`COPIES`], stay unpaired, since a copy's heat or
-/// first-found order cannot say which code it is.
+/// first-found order cannot say which code it is. Only the functions `shown` are paired this way,
+/// since each pairing disassembles; the rest of the several-copy ones stay unpaired, and they are
+/// not in the report.
 fn pairs<'a>(
 	base: &Side,
 	base_spots: &'a [Spot<'a>],
 	head: &Side,
 	head_spots: &'a [Spot<'a>],
+	shown: &BTreeSet<&Function>,
 ) -> Result<Pairs<'a>, String> {
 	let mut by_function: BTreeMap<&Function, (Vec<&Spot>, Vec<&Spot>)> = BTreeMap::new();
 	for spot in base_spots {
@@ -551,6 +564,10 @@ fn pairs<'a>(
 	for (function, (was, is)) in by_function {
 		if let ([was], [is]) = (&was[..], &is[..]) {
 			pairs.insert((function, is.copy), was.copy);
+			continue;
+		}
+		// Only a function the report shows is worth disassembling to pair, and only one both sides run.
+		if was.is_empty() || is.is_empty() || !shown.contains(function) {
 			continue;
 		}
 		// Each side's hottest copies that have code, whose spots are sorted hottest first.
@@ -671,11 +688,21 @@ fn functions(out: &mut String, base: Option<&Side>, head: &Side, pairs: &Pairs) 
 	);
 	for row in rows {
 		let side = |pick: &dyn Fn(&Spot) -> Option<u64>| -> String {
-			match (row.was.and_then(pick), row.is.and_then(pick)) {
-				(was, Some(now)) if base.is_some() && row.was.is_some() => moved(was, now),
-				(Some(was), None) => format!("{} (base, {})", group(was), row.missing),
-				(_, Some(now)) if base.is_some() => format!("{} (head, {})", group(now), row.missing),
-				(_, Some(now)) => group(now),
+			match (row.was, row.is) {
+				// A pair, either side of which may have no size to give.
+				(Some(was), Some(is)) => match (pick(was), pick(is)) {
+					(Some(was), Some(now)) => moved(Some(was), now),
+					(Some(was), None) => format!("{} → n/a", group(was)),
+					(None, Some(now)) => format!("n/a → {}", group(now)),
+					(None, None) => "n/a".to_owned(),
+				},
+				(Some(was), None) => pick(was).map_or("n/a".to_owned(), |was| {
+					format!("{} (base, {})", group(was), row.missing)
+				}),
+				(None, Some(is)) if base.is_some() => pick(is).map_or("n/a".to_owned(), |now| {
+					format!("{} (head, {})", group(now), row.missing)
+				}),
+				(None, Some(is)) => pick(is).map_or("n/a".to_owned(), group),
 				(None, None) => "n/a".to_owned(),
 			}
 		};
