@@ -1850,7 +1850,7 @@ mod tests {
 			command,
 			expect: None,
 			codspeed: false,
-			rustflags: Vec::new(),
+			rustflags: crate::fingerprint::HostFlags::default(),
 		};
 		let mut process = Process::spawn(&job, None, None, &dir).unwrap();
 		assert_eq!(process.sample(7).unwrap().nanos, 7);
