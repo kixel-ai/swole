@@ -40,7 +40,7 @@ const CAP: Duration = Duration::from_secs(3);
 const MIN_SAMPLES: usize = 10;
 
 /// How tight a median's interval must be to stop the samples, as half its width in logs, which is
-/// about a fraction of the median: 2%, a change under which a gate has no use for.
+/// about a fraction of the median: 2%, below which a change is too small to gate on.
 const TIGHT: f64 = 0.02;
 
 /// How many times the samples are checked: at `MIN_SAMPLES` and at each doubling of that after.
