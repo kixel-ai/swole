@@ -1258,6 +1258,8 @@ fn lists_benchmarks_without_running_a_setup_or_a_call() {
 			Path::new(env!("CARGO_TARGET_TMPDIR")).join("list-target"),
 		)
 		.env("CARGO_NET_OFFLINE", "true")
+		// mbx's own remap of the workspace, where a host turns it on, names it differently.
+		.env_remove("MBX_SHARE_WORKSPACE_ROOT")
 		.env_remove("GITHUB_STEP_SUMMARY")
 		.output()
 		.unwrap();
@@ -1405,6 +1407,8 @@ fn swole(dir: &Path, args: &[&str]) -> Output {
 		.args(args)
 		.current_dir(dir)
 		.env("CARGO_NET_OFFLINE", "true")
+		// mbx's own remap of the workspace, where a host turns it on, names it differently.
+		.env_remove("MBX_SHARE_WORKSPACE_ROOT")
 		.env_remove("GITHUB_STEP_SUMMARY")
 		.output()
 		.unwrap()
