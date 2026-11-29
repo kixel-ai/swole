@@ -168,7 +168,7 @@ on a debug build's loop of 20 million loads and stores.
 Callgrind stays the simulator because no alternative beats it by enough. A prototype QEMU TCG
 plugin measured slower than Callgrind on moq's benchmarks, and a DynamoRIO client is estimated
 at about 3 times as fast at best. Both would count at addresses the host kernel picks, so their
-misses would stop repeating across hosts. [docs/sim-backends.md](docs/sim-backends.md) records the
+misses would stop repeating across hosts. [docs/sim-backends.md](https://github.com/kixel-ai/swole/blob/main/docs/sim-backends.md) records the
 numbers.
 
 ## Randomness and the clock
