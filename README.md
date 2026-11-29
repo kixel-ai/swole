@@ -37,6 +37,7 @@ swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] 
 swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
 swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
 swole inspect <benchmark> [<base>] [-- <cargo bench args>]
+swole bisect <good> <bad> [--mode quick|sim] [--benchmarks <file>] [--jobs <n>] [-- <cargo bench args>]
 swole list [-- <cargo bench args>]   # each benchmark's name a line, as --benchmarks reads them, none run
 swole fingerprint sim|quick|bench
 ```
@@ -858,6 +859,27 @@ beside it says its costs can move.
 Every `--report` of `sim`, `quick`, and `bench` also records `text_bytes`, the size of the
 `.text` of the executable each benchmark ran in, by side, read after the run, so a regression
 in code size shows without inspecting.
+
+## Bisect
+
+`swole bisect <good> <bad>` finds the first commit that regressed a benchmark, in one command. It
+counts `<good>` and `<bad>` with every benchmark (or those `--benchmarks` lists), picks the one
+whose count rose most past its spread, and halves the commits between them on `<bad>`'s
+first-parent history, counting only that benchmark at each midpoint. A midpoint within a quarter of
+the gap of either count takes that side's; one in the middle half fails the run, since a
+regression spread over several commits has no first one. It prints the first bad commit and a table
+of every commit it counted.
+
+Each step checks its commit out in [compare](#compare)'s cached worktree under `~/.cache/swole`,
+so the caller's working tree, index, and stash are untouched and the build products of one step
+serve the next: a step recompiles what its commit changed, not the workspace. It counts as `sim`,
+exact across hosts that share a fingerprint, unless `--mode quick` asks for the faster native
+count. `bench` is refused, since a wall clock is too noisy to halve a span by.
+
+It fails, naming the commit, when a midpoint does not build, lacks the benchmark, or counts under
+another fingerprint, and when `<good>` is not on `<bad>`'s first-parent history or `<bad>` counts no
+more than `<good>`. It reads `--benchmarks` as every command does, a file of names, and takes
+neither `--out`, `--report`, nor `--allow-missing`.
 
 ## Output
 
