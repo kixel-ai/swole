@@ -21,8 +21,9 @@ pub struct Trace {
 	/// Each variable looked up, by name, with its value's hash, or `None` when unset: those the
 	/// harness or its launch sets left out.
 	pub env: BTreeMap<String, Option<String>>,
-	/// Each path read, by call, with what it found: `<call> <errno> <path>`, and a link's target
-	/// after it. A process's look at itself, under `/proc/self`, is left out.
+	/// Each path read, by call, with what it found: `<call> <errno> <path>`, then a link's target
+	/// (`-> <target>`), `fopen`'s mode (`mode=<mode>`), and the call's flags or mode
+	/// (`flags=<hex>`) when not 0. A process's look at itself, under `/proc/self`, is left out.
 	pub files: BTreeSet<String>,
 	/// Each read a measured call made, as a run that fails names it.
 	pub measured: BTreeSet<String>,
@@ -35,6 +36,12 @@ fn launched(name: &str) -> bool {
 	["SWOLE_", "CODSPEED_", "CARGO_"]
 		.iter()
 		.any(|prefix| name.starts_with(prefix))
+}
+
+/// Whether Cargo sets a variable for the build, as the launch's are, or names where the build
+/// writes, as `OUT_DIR` does.
+fn built(name: &str) -> bool {
+	launched(name) || name == "OUT_DIR"
 }
 
 /// Whether `path` is the process's look at itself, as the harness's thread count is, not a read
@@ -83,9 +90,13 @@ impl Trace {
 				_ => {}
 			}
 			let mut fields = line.split(' ');
-			let (Some(phase), Some(call), Some(result), Some(subject)) =
-				(fields.next(), fields.next(), fields.next(), fields.next())
-			else {
+			let (Some(phase), Some(call), Some(result), Some(flags), Some(subject)) = (
+				fields.next(),
+				fields.next(),
+				fields.next(),
+				fields.next(),
+				fields.next(),
+			) else {
 				return Err(format!("its trace holds a line swole cannot read: {line}"));
 			};
 			let detail = fields.next().map(unescape).transpose()?;
@@ -112,8 +123,16 @@ impl Trace {
 				}
 			} else if !own(&subject) {
 				let mut entry = format!("{call} {result} {subject}");
-				if let Some(target) = detail {
-					entry = format!("{entry} -> {target}");
+				match detail {
+					Some(target) if call.starts_with("readlink") => entry += &format!(" -> {target}"),
+					Some(mode) => entry += &format!(" mode={mode}"),
+					None => {}
+				}
+				let flags: i32 = flags
+					.parse()
+					.map_err(|_| format!("its trace holds a line swole cannot read: {line}"))?;
+				if flags != 0 {
+					entry += &format!(" flags={flags:#x}");
 				}
 				self.files.insert(entry);
 			}
@@ -220,15 +239,19 @@ impl Env {
 /// the variables the build read.
 #[derive(Default)]
 pub struct Units {
-	/// Each unit's dep-info, rustc's `.d` beside its first output.
-	deps: BTreeSet<PathBuf>,
+	/// Each unit's dep-info, rustc's `.d` beside its first output, with its package.
+	deps: BTreeSet<(String, PathBuf)>,
 	/// Each build script's output, Cargo's `output` beside its `OUT_DIR`.
 	scripts: BTreeSet<PathBuf>,
+	/// The variables each package's build script set for its units (`cargo::rustc-env`), which
+	/// are the build's own, such as a path under its `OUT_DIR`.
+	set: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Units {
 	/// Notes the unit a message of `cargo --message-format=json` reports, if any.
 	pub fn note(&mut self, message: &Value) -> Result<(), String> {
+		let package = message["package_id"].as_str().unwrap_or_default().to_owned();
 		match message["reason"].as_str() {
 			Some("compiler-artifact") => {
 				let filenames = message["filenames"]
@@ -238,7 +261,7 @@ impl Units {
 					.first()
 					.and_then(Value::as_str)
 					.ok_or("cargo reported an artifact without filenames")?;
-				self.deps.insert(dep_info(Path::new(first)));
+				self.deps.insert((package, dep_info(Path::new(first))));
 			}
 			Some("build-script-executed") => {
 				let out = message["out_dir"]
@@ -246,6 +269,11 @@ impl Units {
 					.ok_or("cargo reported a build script run without its OUT_DIR")?;
 				let out = Path::new(out);
 				self.scripts.insert(out.parent().unwrap_or(out).join("output"));
+				let set = message["env"]
+					.as_array()
+					.ok_or("cargo reported a build script run without the variables it set")?;
+				let names = set.iter().filter_map(|pair| pair.get(0)?.as_str().map(str::to_owned));
+				self.set.entry(package).or_default().extend(names);
 			}
 			_ => {}
 		}
@@ -255,17 +283,19 @@ impl Units {
 	/// Each variable the units read, as `NAME=value` or `NAME` when unset: those rustc recorded
 	/// `env!` and `option_env!` reading, and those each build script told Cargo it reruns on,
 	/// at their values in `env`, the environment Cargo built in. Those Cargo sets for each unit,
-	/// which name where the checkout is, are left out.
+	/// and those a build script sets for its own package's, which name where the checkout is or
+	/// what the build made, are left out.
 	pub fn env(&self, env: &BTreeMap<String, String>) -> Result<BTreeSet<String>, String> {
 		let mut read = BTreeSet::new();
-		for path in &self.deps {
+		for (package, path) in &self.deps {
+			let set = self.set.get(package);
 			let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
 			for line in text.lines() {
 				let Some(dep) = line.strip_prefix("# env-dep:") else {
 					continue;
 				};
 				let name = dep.split_once('=').map_or(dep, |(name, _)| name);
-				if !launched(name) && name != "OUT_DIR" {
+				if !built(name) && !set.is_some_and(|set| set.contains(name)) {
 					read.insert(dep.to_owned());
 				}
 			}
@@ -279,8 +309,8 @@ impl Units {
 				else {
 					continue;
 				};
-				// Cargo sets its own for each script, such as `CARGO_CFG_*` and `CARGO_FEATURE_*`.
-				if launched(name) {
+				// Cargo sets its own for each script, such as `CARGO_CFG_*` and `OUT_DIR`.
+				if built(name) {
 					continue;
 				}
 				read.insert(match env.get(name) {
@@ -329,16 +359,17 @@ mod tests {
 		let mut trace = Trace::default();
 		trace
 			.parse(
-				"setup getenv 1 SWOLE_BENCH 0000000000000001\n\
-				 setup getenv 1 CARGO_MANIFEST_DIR 0000000000000002\n\
-				 setup getenv 1 OPENSSL_ia32cap 00000000000000ff\n\
-				 setup getenv 0 RUST_MIN_STACK\n\
-				 setup opendir 0 /proc/self/task\n\
-				 setup open 0 /work/fixtures/a\\x20b.bin\n\
-				 setup statx 2 /work/missing\n\
-				 setup readlink 0 /work/link target\n\
-				 measured getenv 0 HOME\n\
-				 measured stat 0 /etc/hosts\n\
+				"setup getenv 1 0 SWOLE_BENCH 0000000000000001\n\
+				 setup getenv 1 0 CARGO_MANIFEST_DIR 0000000000000002\n\
+				 setup getenv 1 0 OPENSSL_ia32cap 00000000000000ff\n\
+				 setup getenv 0 0 RUST_MIN_STACK\n\
+				 setup opendir 0 0 /proc/self/task\n\
+				 setup open 0 524288 /work/fixtures/a\\x20b.bin\n\
+				 setup fopen 0 0 /work/conf r\n\
+				 setup statx 2 0 /work/missing\n\
+				 setup readlink 0 0 /work/link target\n\
+				 measured getenv 0 0 HOME\n\
+				 measured stat 0 0 /etc/hosts\n\
 				 end\n",
 			)
 			.unwrap();
@@ -353,7 +384,8 @@ mod tests {
 		assert_eq!(
 			trace.files(Path::new("/work")),
 			[
-				"open 0 fixtures/a b.bin",
+				"fopen 0 conf mode=r",
+				"open 0 fixtures/a b.bin flags=0x80000",
 				"readlink 0 link -> target",
 				"stat 0 /etc/hosts",
 				"statx 2 missing"
@@ -370,8 +402,8 @@ mod tests {
 
 	#[test]
 	fn refuses_a_partial_trace() {
-		assert!(Trace::default().parse("setup getenv 0 A\n").is_err());
-		assert!(Trace::default().parse("setup getenv 0 A\nfull\n").is_err());
+		assert!(Trace::default().parse("setup getenv 0 0 A\n").is_err());
+		assert!(Trace::default().parse("setup getenv 0 0 A\nfull\n").is_err());
 		assert!(Trace::default().parse("setup getenv\nend\n").is_err());
 	}
 
@@ -411,7 +443,10 @@ mod tests {
 				"/t/build/foo-bar-0a/build-script-build",
 				"/t/build/foo-bar-0a/build_script_build-0a.d",
 			),
-			("/t/build/foo-0a/build-script-main", "/t/build/foo-0a/build_script_main-0a.d"),
+			(
+				"/t/build/foo-0a/build-script-main",
+				"/t/build/foo-0a/build_script_main-0a.d",
+			),
 		] {
 			assert_eq!(dep_info(Path::new(output)), Path::new(dep), "{output}");
 		}

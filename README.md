@@ -225,8 +225,9 @@ The variables swole's harness reads, and those Cargo sets for a build or a launc
 `CODSPEED_`, `CARGO_`, and `OUT_DIR`), which name where the checkout is, are left out. A
 benchmark that read any has its series name the hash beside the fingerprint, such as
 `instructions (x86_64-3059cd1d9e65 env 1a2b3c4d)`, so one whose variable takes another value, or
-that starts reading one, counts in a series of its own while every other keeps its own, and a
-compare shows its change with `environment changed` and no verdict. `--report` names each
+that starts reading one, counts in a series of its own while every other keeps its own. A
+compare counts both sides under one environment, so it still ranks such a change, marked
+`environment changed`. `--report` names each
 benchmark's hash (`env`, and `base_env` when the base's differs), the variables it read
 (`variables`, and `build_variables` by name alone, since a value may be a secret), and each
 path it read (`files`), relative to the directory swole runs in when under it.
@@ -239,7 +240,10 @@ the error it found, if any, and a link's target; a process's look at itself, und
 host: glibc's `getenv` scans the environment in order, so another variable before it moves the
 count, and a file's contents are the host's. So an exact count whose call reads a variable or a
 path fails the run, naming each read: read it in the benchmark's setup, which no count
-includes. A count other threads ran beside is already sampled, its spread standing for what
+includes. A count's call follows one the harness does not count, so a read a library makes once
+a process, as aws-lc's first draw of randomness stats `/dev/sysgenid`, lands outside it. A path
+read outside a count enters no hash: `--report` names it, but a host where it holds something
+else, or nothing, still counts in the same series. A count other threads ran beside is already sampled, its spread standing for what
 moves it, so its reads only enter its hash, as `std::thread::spawn`'s first lookup of
 `RUST_MIN_STACK` does. CodSpeed's crates tell the preload nothing of their calls, so only the
 hash covers theirs. Code that walks `environ` itself, or reaches a file through glibc's own
@@ -660,7 +664,7 @@ Every mode counts each benchmark of swole's harness's heap allocations: `alloc_c
 allocations a call makes; `alloc_bytes`, the bytes they ask for; and `peak_live_bytes`, the most
 bytes the call's own allocations hold at once, which a free of a block allocated before the call
 never lowers. They count in a pass of their own, one process that sets the benchmark up and
-calls it once under an interposer of glibc's allocator (`malloc`, `calloc`, `realloc`,
+calls it twice, as a count does, under an interposer of glibc's allocator (`malloc`, `calloc`, `realloc`,
 `reallocarray`, `free`, `posix_memalign`, `aligned_alloc`, `memalign`, `valloc`, `pvalloc`), which
 the harness has count only between the same requests that bracket a count, so neither setup nor
 the call's output's drop counts. A `realloc` counts as an allocation of its new size and a free of

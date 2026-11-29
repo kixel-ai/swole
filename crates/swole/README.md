@@ -78,8 +78,9 @@ whose args all come out empty, runs none, and swole names it and measures the ot
 
 ## What a benchmark is
 
-A function, its body the only thing counted or timed. A count calls it once; a time calls it
-many times, in samples of as many calls as fill a millisecond. It takes one input at most:
+A function, its body the only thing counted or timed. A count calls it twice and counts the
+second, so what it does once a process, such as a library's lazy setup, stays out; a time calls
+it many times, in samples of as many calls as fill a millisecond. It takes one input at most:
 
 - With neither key, none.
 - `args = <expr>`, an expression a `for` loop takes, such as an array or a `const`, declares
@@ -213,7 +214,7 @@ harness that can. It
 then prints a `swole rusage` line of what the process used over the call and
 `swole counted <value>... <name>`, each counter's value in the order swole opened them, before
 `swole ran <name>`. The benchmark itself needs no privilege: swole opens the counters with its
-own. `swole quick` sets no `SWOLE_ITERATIONS` (counting one call without warm-up). `swole bench` sets
+own. `swole quick` sets no `SWOLE_ITERATIONS` (counting one call after a single uncounted one). `swole bench` sets
 both `SWOLE_COUNTERS` and `SWOLE_ITERATIONS`: the harness first replays the uncounted calls `bench`
 warms it up with before timing, one call and then batches doubled from one up to that many, then
 calls it that many times, counting a deterministic stratified subset of up to 64 of those calls
@@ -223,8 +224,8 @@ counts cover, or a benchmark that times itself once, for that many iterations. S
 
 With `SWOLE_HEAP=1`, under the allocation interposer swole preloads (or on macOS, inserts), it
 first allocates once through the program's global allocator to see that the interposer counts
-it, then sets the case up and calls it once, the interposer counting only from just before the
-call to just after it, and prints `swole allocs <allocations> <bytes> <peak bytes> <name>`, or
+it, then sets the case up and calls it twice, the interposer counting only from just before the
+second call to just after it, and prints `swole allocs <allocations> <bytes> <peak bytes> <name>`, or
 `swole allocs bypassed <name>` when that first allocation never reached the interposer. Without
 the interposer, as in a static executable, it fails. See the
 [README](../../README.md#allocations).

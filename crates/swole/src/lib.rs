@@ -289,6 +289,12 @@ fn run() -> Result<(), String> {
 			meter.heap = heap;
 		}
 		let mut sampler = (case.build)();
+		// Run by swole, a count of one call follows one call it does not count, so what a
+		// benchmark does once a process, such as a library's lazy setup reading the environment
+		// or probing a file, lands outside the count, as it would outside a timed sample.
+		if watched && warm.is_none() {
+			sampler.time(1);
+		}
 		if warm.is_some() {
 			// Counted as bench times it: after the samples that warm it up, uncounted, one call
 			// that waits out its setup, then batches doubled from one up to the iterations.
