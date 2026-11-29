@@ -227,6 +227,9 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let mut times = BTreeMap::new();
 	// Each benchmark's other measures, by side: the base's, then the head's.
 	let mut details: [BTreeMap<String, Vec<Measure>>; 2] = Default::default();
+	// The size of the code each benchmark's executable holds, by side, which `--report` records.
+	let mut texts: [BTreeMap<String, u64>; 2] = Default::default();
+	let mut sizes: [crate::inspect::Texts; 2] = Default::default();
 	// Each paired benchmark's changes its paired timing gives, by measure: each recorded count's,
 	// and its throughput's.
 	let mut changes: BTreeMap<String, BTreeMap<String, metrics::Paired>> = BTreeMap::new();
@@ -388,6 +391,9 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			let mut watched = true;
 			for (i, (side, job)) in [(Which::Base, &base), (Which::Head, &head)].into_iter().enumerate() {
 				let Some(job) = job else { continue };
+				if let Some(text) = sizes[i].of(job) {
+					texts[i].insert(name.clone(), text);
+				}
 				if timed_threaded[i] {
 					threaded.insert(name.clone());
 					saw_worker[i] = true;
@@ -607,7 +613,16 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		eprintln!("swole: wrote {}", out.display());
 	}
 	if let Some(path) = &options.report {
-		report(&times, &details, &seen, &profiles, &host, &native.describe(), sha).write(path)?;
+		report(
+			&times,
+			&details,
+			&texts,
+			&seen,
+			&profiles,
+			(&host, &native.describe()),
+			sha,
+		)
+		.write(path)?;
 		eprintln!("swole: wrote {}", path.display());
 	}
 	Ok(())
@@ -1518,12 +1533,14 @@ fn file(
 fn report(
 	times: &BTreeMap<String, Times>,
 	details: &[BTreeMap<String, Vec<Measure>>; 2],
+	// The size of the code each benchmark's executable holds, by side.
+	texts: &[BTreeMap<String, u64>; 2],
 	// Whether another thread ran beside each benchmark, where that is known.
 	seen: &BTreeMap<String, bool>,
 	// Each changed benchmark's profile, by side.
 	profiles: &BTreeMap<String, [crate::profile::Profile; 2]>,
-	host: &str,
-	describe: &str,
+	// The fingerprint, and the host that describes it.
+	(host, describe): (&str, &str),
 	base: Option<&str>,
 ) -> metrics::Report {
 	let mut benchmarks = BTreeMap::new();
@@ -1534,6 +1551,9 @@ fn report(
 			let mut measures = vec![Measure::new("time", time, UNIT)];
 			measures.extend(details[i].get(name).cloned().unwrap_or_default());
 			entry.insert(side.to_owned(), metrics::side(&measures));
+		}
+		if let Some(text) = metrics::text_bytes(texts[0].get(name), texts[1].get(name)) {
+			entry.insert("text_bytes".to_owned(), text);
 		}
 		if let Some(&threaded) = seen.get(name) {
 			entry.insert("threaded".to_owned(), threaded.into());
