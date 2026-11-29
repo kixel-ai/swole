@@ -18,6 +18,10 @@ const ONLY: &str = "SWOLE_BENCH";
 /// iteration count a line of stdin holds.
 const TIME: &str = "SWOLE_TIME";
 
+/// The variable that, set to `1`, has the harness print the name of each benchmark, as a run
+/// does after one, without setting any up or calling it.
+const LIST: &str = "SWOLE_LIST";
+
 /// What a run prints after each benchmark, before its name, which swole lists them by.
 const RAN: &str = "swole ran ";
 
@@ -139,7 +143,7 @@ mod macos;
 
 /// Runs every benchmark the program's `#[bench]` functions declare, or only the one
 /// `SWOLE_BENCH` names, each counted alone under Valgrind and once natively, or timed when
-/// `SWOLE_TIME` is set. Call it from a benchmark target's `main`.
+/// `SWOLE_TIME` is set; with `SWOLE_LIST=1`, only lists them. Call it from a benchmark target's `main`.
 pub fn main() {
 	if let Err(err) = run() {
 		eprintln!("swole: {err}");
@@ -173,6 +177,21 @@ fn run() -> Result<(), String> {
 		Some(value) if value == "1" => true,
 		Some(value) => return Err(format!("{TIME} is {}, not 1", value.to_string_lossy())),
 	};
+	match std::env::var_os(LIST) {
+		None => {}
+		Some(value) if value == "1" => {
+			if only.is_some() || timed {
+				return Err(format!("{LIST} lists every benchmark, and {ONLY} and {TIME} run one"));
+			}
+			// `cases` has already evaluated every benchmark's args and checked each name.
+			let mut out = std::io::stdout().lock();
+			for name in cases.keys() {
+				writeln!(out, "{RAN}{name}").map_err(|e| format!("cannot write to stdout: {e}"))?;
+			}
+			return Ok(());
+		}
+		Some(value) => return Err(format!("{LIST} is {}, not 1", value.to_string_lossy())),
+	}
 	// What swole runs, it watches: whether other threads ran, and natively, what it used.
 	let watched = only.is_some();
 	if let Some(only) = only {
