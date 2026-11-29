@@ -944,8 +944,9 @@ impl Attempt {
 /// Runs `tests` of `binary` in one process, one at a time, each under the bound.
 fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, String> {
 	let args: Vec<String> = if binary.libtest {
-		// Pretty, whatever `--quiet` a Cargo under cross passes on, since it names each test.
-		["--test-threads=1", "--format=pretty", "--exact"]
+		// Pretty, whatever `--quiet` a Cargo under cross passes on, since it names each test, and
+		// plain, though a runner may give the test a terminal.
+		["--test-threads=1", "--format=pretty", "--color=never", "--exact"]
 			.into_iter()
 			.map(str::to_owned)
 			.chain(tests.iter().cloned())
