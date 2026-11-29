@@ -71,7 +71,7 @@ a setup or a call (`SWOLE_LIST=1`, which a harness from before it ignores, runni
 instead), one of CodSpeed's crates by running each once natively. Then each benchmark runs alone in
 its own Valgrind process, through the harness's `SWOLE_BENCH` or CodSpeed's
 `CODSPEED_ISOLATED_BENCHMARK`. A target that runs no benchmark through either, such as one whose
-`#[bench]`es are all compiled out on the host, a plain `main`, or one of CodSpeed's whose every benchmark
+`#[bench]`es are all compiled out on the host or have empty args, a plain `main`, or one of CodSpeed's whose every benchmark
 CodSpeed skips, such as one of only `iter_custom`'s, adds none, and swole names it on stderr; a run
 left with no benchmark at all fails. One that runs some through both fails the run: leave it out with `--bench`.
 It builds them with `cargo bench`, with itself as the targets' runner, which records how Cargo

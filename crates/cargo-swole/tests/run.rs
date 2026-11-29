@@ -1132,7 +1132,7 @@ fn compares_a_selection_only_one_side_has() {
 	assert!(err.contains("neither HEAD nor the working tree has -p c"), "{err}");
 }
 
-/// A target that lists no benchmark, its `#[bench]`es all compiled out or a plain `main` as
+/// A target that lists no benchmark, its `#[bench]`es all compiled out or of empty args, or a plain `main` as
 /// Criterion's before a rewrite, adds none and is named, on either side of a compare; a run
 /// left with no benchmark still fails.
 #[test]
@@ -1158,7 +1158,7 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 	std::fs::write(&manifest, toml).unwrap();
 	std::fs::write(
 		repo.join("a/benches/none.rs"),
-		"#[cfg(any())]\n#[swole::bench]\nfn gone() {}\n\nfn main() {\n\tswole::main();\n}\n",
+		"#[cfg(any())]\n#[swole::bench]\nfn gone() {}\n\n#[swole::bench(args = Vec::<u32>::new())]\nfn absent(_: u32) {}\n\nfn main() {\n\tswole::main();\n}\n",
 	)
 	.unwrap();
 	// The base's `x` is a plain `main`, as a Criterion target's that prints nothing swole reads.
