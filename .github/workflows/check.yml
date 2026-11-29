@@ -9,8 +9,8 @@ on:
 permissions:
   contents: read
 
-# Runs coalesce: one in progress finishes, so a breakage stays on the commit that caused it, and
-# a newer push replaces a pending one.
+# Runs coalesce: one in progress finishes instead of leaving its commit unchecked, and a newer push
+# replaces a pending one, so a burst of landings checks only the latest.
 concurrency:
   group: check-${{ github.ref }}
 
