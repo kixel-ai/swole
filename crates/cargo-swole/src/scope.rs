@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::cargo::Members;
-use crate::compare::{Arg, git, parse, select};
+use crate::compare::{Arg, git, parse};
 use crate::fingerprint::Fnv;
 use crate::{Options, cache};
 
@@ -49,12 +49,13 @@ fn base(dir: &Path, since: Option<&str>, pinned: Option<&str>) -> Result<Base, S
 	}
 	if let Some(rev) = pinned {
 		return Ok(Base {
-			label: format!("{} ({QUEST_BASE})", &rev[..12.min(rev.len())]),
+			label: format!("{} ({QUEST_BASE})", rev.get(..12).unwrap_or(rev)),
 			sha: commit(rev).map_err(|err| format!("{QUEST_BASE}: {err}"))?,
 		});
 	}
-	let (label, upstream) = upstream(dir)?;
-	let sha = git(dir, &["merge-base", "HEAD", &upstream])
+	let label = upstream(dir)?;
+	// `@{upstream}`, not its short name, which a local branch of the same name would shadow.
+	let sha = git(dir, &["merge-base", "HEAD", "@{upstream}"])
 		.map_err(|_| format!("HEAD and its upstream {label} share no history: pass --since <rev>, or --all"))?;
 	Ok(Base {
 		label: format!("{label} (upstream)"),
@@ -68,7 +69,7 @@ const WAYS: &str = "set the branch's upstream to the integration branch it will 
 
 /// The branch's configured upstream, as the name to show and the ref to diff against, refusing
 /// one that is the branch's own pushed copy.
-fn upstream(dir: &Path) -> Result<(String, String), String> {
+fn upstream(dir: &Path) -> Result<String, String> {
 	let config = |key: String| {
 		git(dir, &["config", "--get", &key])
 			.ok()
@@ -103,12 +104,12 @@ fn upstream(dir: &Path) -> Result<(String, String), String> {
 				 is unpushed and drop the commits before it: track the branch it merges into with \
 				 `git branch --set-upstream-to=<remote>/<integration branch>` and push with \
 				 `git config branch.{branch}.pushRemote {remote}` or `git push {remote} HEAD:refs/heads/{branch}`. \
-				 Otherwise pass --since <rev>, or --all for the whole workspace (for a long-lived branch such as \
-				 release)"
+				 If {name} is the remote's default branch, `git remote set-head {remote} -a` says so. Otherwise \
+				 pass --since <rev>, or --all for the whole workspace (for a long-lived branch such as release)"
 			));
 		}
 	}
-	Ok((label.clone(), label))
+	Ok(label)
 }
 
 /// The files under the repository at `top` that differ between `base` and the working tree,
@@ -169,17 +170,30 @@ fn inert(path: &Path) -> bool {
 	first.starts_with('.') || first == "quest"
 }
 
+/// What earlier builds showed each package reads beyond its own directory.
+#[derive(Default)]
+struct Inputs {
+	/// Each file a build read, with the packages it was a build of.
+	read: BTreeMap<PathBuf, BTreeSet<String>>,
+	/// The packages some build of which left dep-info, so whose inputs are all in `read`.
+	seen: BTreeSet<String>,
+}
+
 /// The workspace members whose benchmarks the `changed` files, relative to the repository at
-/// `top`, can move: those a file lies under or an earlier build of `includes` read it into, and
+/// `top`, can move: those a file lies under or an earlier build of `inputs` read it into, and
 /// everything that depends on them. Whatever a change might reach that no package confines, such
-/// as the root manifest, the lockfile, a build script, or a file no package owns, reaches all.
+/// as the root manifest, the lockfile, a build script, or a file no package owns, reaches all, and
+/// so does any change while a package of `candidates` has no earlier build to show it reads
+/// nothing of it.
 fn affected(
 	members: &Members,
 	top: &Path,
 	changed: &BTreeSet<PathBuf>,
-	includes: &BTreeMap<PathBuf, BTreeSet<String>>,
+	inputs: &Inputs,
+	candidates: &BTreeSet<String>,
 ) -> Affected {
 	let mut hit = BTreeSet::new();
+	let mut code = false;
 	for path in changed {
 		let file = top.join(path);
 		let name = file.file_name().and_then(|name| name.to_str()).unwrap_or_default();
@@ -211,17 +225,12 @@ fn affected(
 				"is in {package}, a procedural macro, which runs in other builds"
 			));
 		}
-		let included = includes.get(&file);
+		let included = inputs.read.get(&file);
 		hit.extend(included.into_iter().flatten().cloned());
-		// The deepest package whose directory holds it.
-		let owner = members
-			.packages
-			.iter()
-			.filter(|(_, package)| file.starts_with(&package.dir))
-			.max_by_key(|(_, package)| package.dir.components().count());
-		match owner {
+		code |= included.is_some() || !inert(path);
+		match deepest(members, &file) {
 			_ if inert(path) => {}
-			Some((package, _)) => {
+			Some(package) => {
 				hit.insert(package.clone());
 			}
 			None if included.is_some() || file.extension().is_some_and(|extension| extension == "md") => {}
@@ -243,57 +252,122 @@ fn affected(
 			}
 		}
 	}
+	if code
+		&& let Some(blind) = candidates
+			.iter()
+			.find(|name| !hit.contains(*name) && !inputs.seen.contains(*name))
+	{
+		return Affected::All(format!(
+			"no earlier build of {blind} shows what it reads, so a change elsewhere may reach it (any full run records it)"
+		));
+	}
 	Affected::Packages(hit)
 }
 
-/// The files each package's earlier builds read, by path, from the dep-info files Cargo leaves
-/// under the target directory, which list every `include_str!`, `#[path]` and module file
-/// rustc read: what lets a file outside a package, or in another one, select the package without
-/// a blind full run. A package never built has none, so only where its files lie selects it.
-fn includes(members: &Members) -> BTreeMap<PathBuf, BTreeSet<String>> {
-	let mut found: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
-	let mut deps = Vec::new();
-	// `target/<profile>/deps`, and `target/<triple>/<profile>/deps` when cross-compiled.
+/// The files each package's earlier builds read, from what Cargo leaves under the target
+/// directory: dep-info, which lists every `include_str!`, `#[path]` and module file rustc read, and
+/// a build script's `rerun-if-changed` lines. That lets a file outside a package, or in another
+/// one, select the package that reads it without a blind full run.
+fn inputs(members: &Members) -> Inputs {
+	let mut found = Inputs::default();
+	let mut units = Vec::new();
+	let mut scripts = Vec::new();
+	// `target/<profile>/`, and `target/<triple>/<profile>/` when cross-compiled.
 	for first in std::fs::read_dir(&members.target).into_iter().flatten().flatten() {
-		deps.push(first.path().join("deps"));
-		for second in std::fs::read_dir(first.path()).into_iter().flatten().flatten() {
-			deps.push(second.path().join("deps"));
+		for dir in std::iter::once(first.path()).chain(
+			std::fs::read_dir(first.path())
+				.into_iter()
+				.flatten()
+				.flatten()
+				.map(|entry| entry.path()),
+		) {
+			units.extend(std::fs::read_dir(dir.join("deps")).into_iter().flatten().flatten());
+			scripts.extend(std::fs::read_dir(dir.join("build")).into_iter().flatten().flatten());
 		}
 	}
-	for dir in deps {
-		for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-			let path = entry.path();
-			if path.extension().is_none_or(|extension| extension != "d") {
-				continue;
+	for entry in units {
+		let path = entry.path();
+		if path.extension().is_none_or(|extension| extension != "d") {
+			continue;
+		}
+		let Ok(file) = std::fs::File::open(&path) else {
+			continue;
+		};
+		let mut line = String::new();
+		if BufReader::new(file).read_line(&mut line).is_err() {
+			continue;
+		}
+		let inputs: Vec<PathBuf> = dependencies(&line)
+			.into_iter()
+			.map(|input| normalize(&members.root.join(input)))
+			.collect();
+		// The package the unit built: the deepest one its root source file, the first input, lies in.
+		let Some(owner) = inputs.first().and_then(|root| deepest(members, root)) else {
+			continue;
+		};
+		found.seen.insert(owner.clone());
+		for input in inputs {
+			if input.starts_with(&members.root) {
+				found.read.entry(input).or_default().insert(owner.clone());
 			}
-			let Ok(file) = std::fs::File::open(&path) else {
-				continue;
-			};
-			let mut line = String::new();
-			if BufReader::new(file).read_line(&mut line).is_err() {
-				continue;
-			}
-			let inputs: Vec<PathBuf> = dependencies(&line)
-				.into_iter()
-				.map(|input| members.root.join(input))
-				.collect();
-			// The package the unit built: the one its root source file, the first input, lies in.
-			let Some((owner, _)) = inputs.first().and_then(|root| {
-				members
-					.packages
-					.iter()
-					.find(|(_, package)| root.starts_with(&package.dir))
-			}) else {
-				continue;
-			};
-			for input in inputs {
-				if input.starts_with(&members.root) {
-					found.entry(input).or_default().insert(owner.clone());
-				}
+		}
+	}
+	// A build script's output, `build/<package>-<hash>/output`, names what it reads relative to its package.
+	for entry in scripts {
+		let Some(name) = entry
+			.file_name()
+			.to_str()
+			.and_then(|name| name.rsplit_once('-'))
+			.map(|(name, _)| name.to_owned())
+		else {
+			continue;
+		};
+		let Some(package) = members.packages.get(&name) else {
+			continue;
+		};
+		let Ok(output) = std::fs::read_to_string(entry.path().join("output")) else {
+			continue;
+		};
+		for line in output.lines() {
+			if let Some(input) = line
+				.strip_prefix("cargo:rerun-if-changed=")
+				.or_else(|| line.strip_prefix("cargo::rerun-if-changed="))
+			{
+				found
+					.read
+					.entry(normalize(&package.dir.join(input)))
+					.or_default()
+					.insert(name.clone());
 			}
 		}
 	}
 	found
+}
+
+/// The deepest package whose directory holds `file`.
+fn deepest<'a>(members: &'a Members, file: &Path) -> Option<&'a String> {
+	members
+		.packages
+		.iter()
+		.filter(|(_, package)| file.starts_with(&package.dir))
+		.max_by_key(|(_, package)| package.dir.components().count())
+		.map(|(name, _)| name)
+}
+
+/// `path` with its `.` and `..` resolved by name, as rustc writes an input it reached through them.
+fn normalize(path: &Path) -> PathBuf {
+	use std::path::Component;
+	let mut out = PathBuf::new();
+	for part in path.components() {
+		match part {
+			Component::CurDir => {}
+			Component::ParentDir => {
+				out.pop();
+			}
+			part => out.push(part),
+		}
+	}
+	out
 }
 
 /// The inputs a Makefile-style dep-info line lists after its target, `a b\ c`.
@@ -353,29 +427,6 @@ fn built(args: &[Arg], members: &Members) -> BTreeSet<String> {
 	}
 }
 
-/// The Cargo `args` with the package selection replaced by `-p` each of `packages`.
-fn scoped(args: &[Arg], packages: &BTreeSet<String>) -> Vec<String> {
-	let mut out: Vec<String> = packages
-		.iter()
-		.flat_map(|name| ["-p".to_owned(), name.clone()])
-		.collect();
-	let mut dashes = false;
-	for arg in args {
-		match arg {
-			Arg::Package(_) | Arg::Exclude(_) => {}
-			Arg::Other(arg) if !dashes && ["--workspace", "--all"].contains(&arg.as_str()) => {}
-			Arg::Other(arg) => {
-				dashes |= arg == "--";
-				out.push(arg.clone());
-			}
-			Arg::Bench(name) => out.extend(["--bench".to_owned(), name.clone()]),
-			Arg::Features(list) if !list.is_empty() => out.extend(["--features".to_owned(), list.join(",")]),
-			Arg::Features(_) => {}
-		}
-	}
-	out
-}
-
 /// What the files changed since the base can affect, when a run keeps to them.
 #[derive(Clone)]
 pub struct Changed {
@@ -385,9 +436,11 @@ pub struct Changed {
 	paths: BTreeSet<PathBuf>,
 }
 
-/// Narrows the Cargo args of a plain `quick` or `sim` to the packages the change since its Git base
-/// can affect, saying the base and the scope on stderr before anything builds, and records the
-/// change in `options` for footprint ordering. Returns whether anything is left to measure.
+/// Narrows a plain `quick` or `sim` to the benchmark targets the change since its Git base can
+/// affect, saying the base and the scope on stderr before anything builds, and records the change in
+/// `options` for footprint ordering. Cargo still builds everything its args select, since it
+/// resolves features across what it builds; only the targets that run are narrowed. Returns whether
+/// anything is left to measure.
 pub(crate) fn apply(options: &mut Options) -> Result<bool, String> {
 	if options.all {
 		eprintln!("swole: scope: the whole workspace (--all)");
@@ -407,80 +460,90 @@ pub(crate) fn apply(options: &mut Options) -> Result<bool, String> {
 		.map_err(|e| format!("cannot resolve {top}: {e}"))?;
 	let base = base(dir, options.since.as_deref(), pinned.as_deref())?;
 	eprintln!("swole: base: {}", base.describe());
-	let paths = changed(&top, &base.sha)?;
+	let mut paths = changed(&top, &base.sha)?;
+	// What an earlier run wrote is no change to the code it measured.
+	let here = std::env::current_dir()
+		.and_then(|here| here.canonicalize())
+		.map_err(|e| format!("cannot resolve the working directory: {e}"))?;
+	for written in [&options.out, &options.report].into_iter().flatten() {
+		if let Ok(path) = here.join(written).strip_prefix(&top) {
+			paths.remove(path);
+		}
+	}
 	if paths.is_empty() {
 		eprintln!("swole: scope: the whole suite, since nothing differs from the base");
 		return Ok(true);
 	}
-	let members = crate::cargo::members(dir, &options.cargo)?;
-	let args = parse(&options.cargo)?;
-	let built = built(&args, &members);
-	// Only a package with a benchmark target builds one.
-	let with: BTreeSet<&String> = built
-		.iter()
-		.filter(|name| members.benches.get(*name).is_some_and(|targets| !targets.is_empty()))
-		.collect();
-	let targets = |names: &mut dyn Iterator<Item = &String>| -> usize {
-		names
-			.map(|name| members.benches.get(name).map_or(0, BTreeSet::len))
-			.sum()
-	};
-	let legacy_features = members.legacy
-		&& args
-			.iter()
-			.any(|arg| matches!(arg, Arg::Features(list) if !list.is_empty()));
-	let affected = if legacy_features {
-		Affected::All("--features under Cargo's resolver 1 apply to the current package too".to_owned())
-	} else {
-		affected(&members, &top, &paths, &includes(&members))
-	};
 	options.changed = Some(Changed {
 		common: common(dir)?,
 		paths: paths.clone(),
 	});
-	match affected {
+	let members = crate::cargo::members(dir, &options.cargo)?;
+	// A selector it cannot resolve by name, such as `-p 'moq-*'`, Cargo alone can.
+	let args = match parse(&options.cargo) {
+		Ok(args) => args,
+		Err(why) => {
+			eprintln!("swole: scope: the whole suite: {why}");
+			return Ok(true);
+		}
+	};
+	// The benchmark targets Cargo builds, by package; a `--bench` names which.
+	let named: BTreeSet<&str> = args
+		.iter()
+		.filter_map(|arg| match arg {
+			Arg::Bench(name) => Some(name.as_str()),
+			_ => None,
+		})
+		.collect();
+	let targets: BTreeMap<String, Vec<PathBuf>> = built(&args, &members)
+		.into_iter()
+		.filter_map(|name| {
+			let sources: Vec<PathBuf> = members.packages[&name]
+				.benches
+				.iter()
+				.filter(|(target, _)| named.is_empty() || named.contains(target.as_str()))
+				.map(|(_, src)| src.clone())
+				.collect();
+			(!sources.is_empty()).then_some((name, sources))
+		})
+		.collect();
+	let candidates: BTreeSet<String> = targets.keys().cloned().collect();
+	match affected(&members, &top, &paths, &inputs(&members), &candidates) {
 		Affected::All(why) => {
 			eprintln!("swole: scope: the whole suite: {why}");
 			Ok(true)
 		}
 		Affected::Packages(hit) => {
-			let chosen: BTreeSet<String> = with
-				.iter()
-				.filter(|name| hit.contains(**name))
-				.map(|name| (*name).clone())
-				.collect();
-			let (picked, total) = (targets(&mut chosen.iter()), targets(&mut with.iter().copied()));
+			let chosen: BTreeSet<&String> = targets.keys().filter(|name| hit.contains(*name)).collect();
+			let count = |names: &mut dyn Iterator<Item = &Vec<PathBuf>>| names.map(Vec::len).sum::<usize>();
+			let (picked, total) = (
+				count(&mut chosen.iter().map(|name| &targets[*name])),
+				count(&mut targets.values()),
+			);
+			let plural = |count: usize| if count == 1 { "" } else { "s" };
 			eprintln!(
-				"swole: scope: {} of {} benchmark target{} in {} of {} package{} reach a change in {} changed file{}; \
+				"swole: scope: {picked} of {total} benchmark target{} in {} of {} package{} reach {} changed file{}; \
 				 {} skipped by the package graph{}",
-				picked,
-				total,
-				if total == 1 { "" } else { "s" },
+				plural(total),
 				chosen.len(),
-				with.len(),
-				if with.len() == 1 { "" } else { "s" },
+				targets.len(),
+				plural(targets.len()),
 				paths.len(),
-				if paths.len() == 1 { "" } else { "s" },
+				plural(paths.len()),
 				total - picked,
 				if chosen.is_empty() {
 					String::new()
 				} else {
-					format!(": {}", chosen.iter().map(String::as_str).collect::<Vec<_>>().join(", "))
+					format!(
+						": {}",
+						chosen.iter().map(|name| name.as_str()).collect::<Vec<_>>().join(", ")
+					)
 				},
 			);
 			if chosen.is_empty() {
 				return Ok(nothing(options));
 			}
-			// A `--bench` or `--features pkg/f` the chosen packages lack builds without it, and a
-			// selection left with nothing measures nothing, as a compare's side does.
-			let selection = select(&parse(&scoped(&args, &chosen))?, &members)?;
-			for lacked in &selection.lacks {
-				eprintln!("swole: scope: the packages chosen have no {lacked}, so build without it");
-			}
-			let Some(cargo) = selection.args else {
-				return Ok(nothing(options));
-			};
-			options.cargo = cargo;
+			options.only = Some(chosen.iter().flat_map(|name| targets[*name].iter().cloned()).collect());
 			Ok(true)
 		}
 	}
@@ -736,7 +799,11 @@ mod tests {
 
 	fn hit(paths: &[&str], includes: &BTreeMap<PathBuf, BTreeSet<String>>) -> Affected {
 		let changed = paths.iter().map(PathBuf::from).collect();
-		affected(&members(), Path::new("/w"), &changed, includes)
+		let inputs = Inputs {
+			read: includes.clone(),
+			seen: BTreeSet::new(),
+		};
+		affected(&members(), Path::new("/w"), &changed, &inputs, &BTreeSet::new())
 	}
 
 	fn packages(names: &[&str]) -> Affected {
@@ -794,11 +861,45 @@ mod tests {
 	}
 
 	#[test]
+	fn a_package_no_build_has_shown_to_read_nothing_of_a_change_leaves_the_whole_suite() {
+		let changed = BTreeSet::from([PathBuf::from("crates/solo/src/lib.rs")]);
+		let candidates = BTreeSet::from(["solo".to_owned(), "two".to_owned()]);
+		let mut inputs = Inputs::default();
+		let run = |inputs: &Inputs, changed: &BTreeSet<PathBuf>| {
+			affected(&members(), Path::new("/w"), changed, inputs, &candidates)
+		};
+		// `two` has no dep-info, so may `#[path]` the file `solo` holds.
+		assert!(matches!(run(&inputs, &changed), Affected::All(why) if why.contains("no earlier build of two")));
+		inputs.seen.insert("two".to_owned());
+		assert_eq!(run(&inputs, &changed), packages(&["solo"]));
+		// A document that holds no code leaves the benchmarks as they were.
+		inputs.seen.clear();
+		assert_eq!(
+			run(&inputs, &BTreeSet::from([PathBuf::from("README.md")])),
+			packages(&[])
+		);
+	}
+
+	#[test]
+	fn normalizes_the_dots_of_an_input_rustc_reached_through_them() {
+		assert_eq!(
+			normalize(Path::new("/w/crates/one/src/../../shared/./data.json")),
+			Path::new("/w/crates/shared/data.json")
+		);
+	}
+
+	#[test]
 	fn a_procedural_macro_reaches_everything() {
 		let mut members = members();
 		members.packages.get_mut("solo").unwrap().proc_macro = true;
 		let changed = BTreeSet::from([PathBuf::from("crates/solo/src/lib.rs")]);
-		let all = affected(&members, Path::new("/w"), &changed, &BTreeMap::new());
+		let all = affected(
+			&members,
+			Path::new("/w"),
+			&changed,
+			&Inputs::default(),
+			&BTreeSet::new(),
+		);
 		assert!(matches!(all, Affected::All(why) if why.contains("procedural macro")));
 	}
 
@@ -855,24 +956,6 @@ mod tests {
 		assert_eq!(
 			names(&args(&["--workspace", "--exclude", "top"])),
 			["one", "shared", "solo", "two"]
-		);
-		let chosen = BTreeSet::from(["two".to_owned()]);
-		assert_eq!(
-			scoped(
-				&args(&[
-					"--workspace",
-					"-p",
-					"one",
-					"--bench",
-					"b",
-					"--features",
-					"x,y",
-					"--",
-					"--all"
-				]),
-				&chosen
-			),
-			["-p", "two", "--bench", "b", "--features", "x,y", "--", "--all"]
 		);
 	}
 }

@@ -79,6 +79,8 @@ impl Harness {
 struct Target {
 	name: String,
 	executable: PathBuf,
+	/// The target's root source file, as Cargo names it.
+	src: PathBuf,
 }
 
 /// How Cargo launches a benchmark target: its directory and its whole environment, with
@@ -223,6 +225,10 @@ pub struct Build<'a> {
 	pub args: &'a [String],
 	/// Flags rustc takes after the profile's own, beside the cfg CodSpeed's crates take.
 	pub rustflags: &'a [&'a str],
+	/// The root source files of the only benchmark targets to list and run, when given. Cargo
+	/// builds every target `args` select all the same, since it resolves the features of what it
+	/// builds together, and a subset would count a dependency built with other features.
+	pub only: Option<&'a BTreeSet<PathBuf>>,
 }
 
 /// A benchmark target that lists benchmarks, and what it is written with.
@@ -240,7 +246,10 @@ struct Listed {
 fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>), String> {
 	let args = how.args;
 	let root = codspeed_root(&workspace_root(dir, args)?)?;
-	let targets = build(dir, args, how.rustflags)?;
+	let mut targets = build(dir, args, how.rustflags)?;
+	if let Some(only) = how.only {
+		targets.retain(|(target, _)| only.contains(&target.src));
+	}
 	if targets.is_empty() {
 		eprintln!("swole: cargo built no benchmark target");
 		return Ok((root, Vec::new()));
@@ -373,6 +382,8 @@ pub struct Package {
 	pub build_script: Option<PathBuf>,
 	/// Whether it is a procedural macro, which runs in the build of every package using it.
 	pub proc_macro: bool,
+	/// Each benchmark target by name, with its root source file as Cargo names it.
+	pub benches: BTreeMap<String, PathBuf>,
 }
 
 /// The members of the workspace the build `args` select from `dir`.
@@ -511,6 +522,14 @@ pub fn members(dir: &Path, args: &[String]) -> Result<Members, String> {
 				uses,
 				build_script,
 				proc_macro: kind("proc-macro").next().is_some(),
+				benches: kind("bench")
+					.filter_map(|target| {
+						Some((
+							target["name"].as_str()?.to_owned(),
+							PathBuf::from(target["src_path"].as_str()?),
+						))
+					})
+					.collect(),
 			},
 		);
 		benches.insert(name.to_owned(), targets);
@@ -903,7 +922,8 @@ fn bench(message: &Value) -> Result<Option<Target>, String> {
 	};
 	let name = field(&message["target"]["name"], "a name")?;
 	let executable = PathBuf::from(field(&message["executable"], "an executable")?);
-	Ok(Some(Target { name, executable }))
+	let src = PathBuf::from(field(&message["target"]["src_path"], "a source file")?);
+	Ok(Some(Target { name, executable, src }))
 }
 
 /// What `target` is written with and the benchmarks it runs, as it names them when nothing
@@ -1132,11 +1152,12 @@ mod tests {
 		let message = serde_json::json!({
 			"reason": "compiler-artifact",
 			"manifest_path": "/w/rs/net/Cargo.toml",
-			"target": {"name": "varint", "kind": ["bench"]},
+			"target": {"name": "varint", "kind": ["bench"], "src_path": "/w/rs/net/benches/varint.rs"},
 			"executable": "/w/target/release/deps/varint-0123",
 		});
 		let target = bench(&message).unwrap().unwrap();
 		assert_eq!(target.name, "varint");
+		assert_eq!(target.src, Path::new("/w/rs/net/benches/varint.rs"));
 		assert_eq!(target.executable, Path::new("/w/target/release/deps/varint-0123"));
 	}
 

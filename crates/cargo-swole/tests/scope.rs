@@ -79,6 +79,15 @@ impl Fixture {
 		}
 		write(&root, "one/src/setup.rs", "pub fn fixture() {}\n");
 		write(&root, "one/benches/only.rs", "fn main() {}\n");
+		// What an earlier build leaves: each benchmark package's dep-info, naming the files it read.
+		for package in ["one", "two", "solo"] {
+			let deps = root.join("target/debug/deps");
+			write(
+				&deps,
+				&format!("b-{package}.d"),
+				&format!("/x/b: {package}/benches/b.rs {package}/src/lib.rs\n"),
+			);
+		}
 		let bin = root.join("bin");
 		write(
 			&bin,
@@ -119,21 +128,27 @@ impl Fixture {
 		(out, asked)
 	}
 
-	/// The packages `cargo bench` was asked to build after `edit` changed the tree, or `None` for all of them.
+	/// The packages the scope chose after `edit` changed the tree, or `None` for the whole suite.
 	fn after(&self, edit: impl Fn(&Path)) -> Option<Vec<String>> {
 		git(&self.root, &["reset", "-q", "--hard"]);
-		git(&self.root, &["clean", "-qfd"]);
+		git(&self.root, &["clean", "-qfd", "-e", "target"]);
 		edit(&self.root);
 		let (out, asked) = self.sim(&["--since", "HEAD"]);
-		let asked = asked.expect("sim asked for no build");
 		let stderr = String::from_utf8_lossy(&out.stderr);
 		assert!(stderr.contains("swole: base: HEAD (--since), merge base "), "{stderr}");
-		let packages: Vec<String> = asked
-			.windows(2)
-			.filter(|pair| pair[0] == "-p")
-			.map(|pair| pair[1].clone())
-			.collect();
-		(!packages.is_empty()).then_some(packages)
+		// The whole suite builds as it was asked, with every target of it listed and run.
+		let (_, scope) = stderr.split_once("swole: scope: ").expect("sim named no scope");
+		let scope = scope.lines().next().unwrap();
+		assert!(asked.is_some() || scope.contains("0 of"), "{scope}");
+		if scope.starts_with("the whole") {
+			return None;
+		}
+		Some(
+			scope
+				.split_once("skipped by the package graph: ")
+				.map(|(_, names)| names.split(", ").map(str::to_owned).collect())
+				.unwrap_or_default(),
+		)
 	}
 }
 
@@ -179,7 +194,7 @@ fn a_change_no_benchmark_reaches_builds_nothing_unless_a_file_is_asked_for() {
 	let (out, asked) = fixture.sim(&["--since", "HEAD", "--out", "metrics.json"]);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(err.contains("measuring them all"), "{err}");
-	assert!(!asked.unwrap().contains(&"-p".to_owned()));
+	assert!(asked.is_some());
 }
 
 #[test]
@@ -188,7 +203,7 @@ fn all_builds_the_whole_workspace_and_names_the_scope() {
 	write(&fixture.root, "solo/src/lib.rs", "pub fn f() {}\n");
 	let (out, asked) = fixture.sim(&["--all"]);
 	assert!(String::from_utf8_lossy(&out.stderr).contains("scope: the whole workspace (--all)"));
-	assert!(!asked.unwrap().contains(&"-p".to_owned()));
+	assert!(asked.is_some());
 }
 
 #[test]
@@ -218,9 +233,29 @@ fn a_named_bench_target_the_chosen_packages_lack_is_left_out() {
 	let (out, asked) = fixture.sim(&["--since", "HEAD", "--", "--bench", "only"]);
 	assert_eq!(asked, None);
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-	// An edit to `one` builds it, and the target.
+	// An edit to `one` runs it, though Cargo builds as it was asked.
 	write(&fixture.root, "one/src/lib.rs", "pub fn f() {}\n");
-	let (_, asked) = fixture.sim(&["--since", "HEAD", "--", "--bench", "only"]);
-	let asked = asked.unwrap().join(" ");
-	assert!(asked.contains("-p one") && asked.ends_with("--bench only"), "{asked}");
+	let (out, asked) = fixture.sim(&["--since", "HEAD", "--", "--bench", "only"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(err.contains("1 of 1 benchmark target in 1 of 1 package"), "{err}");
+	assert!(asked.unwrap().join(" ").ends_with("--bench only"));
+}
+
+#[test]
+fn without_an_earlier_build_a_change_in_one_package_may_reach_another() {
+	let fixture = Fixture::new("scope-cold");
+	std::fs::remove_dir_all(fixture.root.join("target")).unwrap();
+	write(&fixture.root, "solo/src/lib.rs", "pub fn f() {}\n");
+	let (out, _) = fixture.sim(&["--since", "HEAD"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(err.contains("the whole suite: no earlier build of"), "{err}");
+}
+
+#[test]
+fn a_file_an_earlier_run_wrote_is_no_change() {
+	let fixture = Fixture::new("scope-out");
+	write(&fixture.root, "metrics.json", "{}\n");
+	let (out, _) = fixture.sim(&["--since", "HEAD", "--out", "metrics.json"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(err.contains("nothing differs from the base"), "{err}");
 }
