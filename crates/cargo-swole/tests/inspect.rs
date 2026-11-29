@@ -147,6 +147,27 @@ fn names_the_lines_instructions_and_code_a_change_moved() {
 		"{diff}"
 	);
 
+	// A compare builds both sides where the other did, so each side's code size is read as it
+	// ran: the branch grows what the base's `.text` held.
+	let report = dir.join("report.json");
+	let compared = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["sim", "HEAD", "--report", report.to_str().unwrap()])
+		.current_dir(&repo)
+		.env("XDG_CACHE_HOME", &cache)
+		.env("CARGO_TARGET_DIR", &target_dir)
+		.env("CARGO_NET_OFFLINE", "true")
+		.output()
+		.unwrap();
+	assert!(
+		compared.status.success(),
+		"{}",
+		String::from_utf8_lossy(&compared.stderr)
+	);
+	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+	let text = &report["benchmarks"]["benches/loops.rs::sum"]["text_bytes"];
+	let (base, head) = (text["base"].as_u64().unwrap(), text["head"].as_u64().unwrap());
+	assert!(head > base, "{text}");
+
 	// A benchmark that is none fails, and names what it could be.
 	let none = inspect(&repo, &cache, &target_dir, &["nothing"]);
 	assert!(!none.status.success());
