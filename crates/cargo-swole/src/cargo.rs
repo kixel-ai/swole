@@ -2,7 +2,8 @@
 //! compatibility crates.
 //!
 //! A harness target runs each benchmark once, printing `swole ran <name>` after it, or
-//! with `SWOLE_BENCH` set to a name, that benchmark alone.
+//! with `SWOLE_BENCH` set to a name, that benchmark alone. With `SWOLE_LIST=1` it prints each
+//! `swole ran <name>` without running any, so only CodSpeed's crates run to list.
 //!
 //! Built with `--cfg codspeed`, as `cargo codspeed build` builds them, a target of CodSpeed's
 //! crates runs each benchmark once around CodSpeed's instrument hooks, printing
@@ -38,6 +39,9 @@ const HARNESS_ONLY: &str = "SWOLE_BENCH";
 /// The variable that has a harness target time the benchmark `SWOLE_BENCH` names, which a launch
 /// sets only to time.
 pub const HARNESS_TIME: &str = "SWOLE_TIME";
+
+/// The variable that has a harness target print its benchmarks' names without running any.
+const HARNESS_LIST: &str = "SWOLE_LIST";
 
 /// What a target of CodSpeed's crates prints for each benchmark it ran unmeasured.
 const CODSPEED_CHECKED: &str = "Checked: ";
@@ -96,6 +100,7 @@ impl Launch {
 			.current_dir(&self.dir)
 			.envs(&self.env)
 			.env_remove(HARNESS_TIME)
+			.env_remove(HARNESS_LIST)
 			.env_remove("SWOLE_PROFILE")
 			.env("CODSPEED_CARGO_WORKSPACE_ROOT", root)
 			// Only a native count sets them, on a job whose counters swole opened.
@@ -220,20 +225,28 @@ pub struct Build<'a> {
 	pub rustflags: &'a [&'a str],
 }
 
+/// A benchmark target that lists benchmarks, and what it is written with.
+struct Listed {
+	target: Target,
+	launch: Launch,
+	harness: Harness,
+	names: Vec<String>,
+}
+
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
-/// benchmarks each runs as a job, one benchmark a process. A target that lists none, such as
-/// one whose benchmarks are all compiled out on this host, adds none, and is named on stderr:
-/// whoever measures the jobs fails a run left with no benchmark.
-pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
+/// benchmarks each has, with the workspace's root. A target that lists none, such as one whose
+/// benchmarks are all compiled out on this host, is left out, and named on stderr: whoever
+/// measures the jobs fails a run left with no benchmark.
+fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>), String> {
 	let args = how.args;
 	let root = codspeed_root(&workspace_root(dir, args)?)?;
 	let targets = build(dir, args, how.rustflags)?;
 	if targets.is_empty() {
 		eprintln!("swole: cargo built no benchmark target");
-		return Ok(Vec::new());
+		return Ok((root, Vec::new()));
 	}
-	// Every target lists its benchmarks at once: each runs them natively, far faster than
-	// under Valgrind.
+	// Every target lists its benchmarks at once: a harness target only evaluates their args,
+	// and one of CodSpeed's crates runs each natively, far faster than under Valgrind.
 	let listed = std::thread::scope(|scope| {
 		let handles: Vec<_> = targets
 			.iter()
@@ -245,8 +258,8 @@ pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
 			.collect::<Vec<_>>()
 	});
 	let mut seen = BTreeSet::new();
-	let mut jobs = Vec::new();
-	for ((target, launch), listed) in targets.iter().zip(listed) {
+	let mut found = Vec::new();
+	for ((target, launch), listed) in targets.into_iter().zip(listed) {
 		let Some((harness, names)) = listed? else {
 			eprintln!(
 				"swole: benchmark target {} lists no benchmark through swole or CodSpeed's crates, so adds none",
@@ -262,10 +275,34 @@ pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
 				target.name
 			);
 		}
-		for name in names {
+		for name in &names {
 			if !seen.insert(name.clone()) {
 				return Err(format!("two benchmarks are named {name}"));
 			}
+		}
+		found.push(Listed {
+			target,
+			launch,
+			harness,
+			names,
+		});
+	}
+	Ok((root, found))
+}
+
+/// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
+/// benchmarks each has as a job, one benchmark a process.
+pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
+	let (root, listed) = discover(dir, how)?;
+	let mut jobs = Vec::new();
+	for Listed {
+		target,
+		launch,
+		harness,
+		names,
+	} in listed
+	{
+		for name in names {
 			let mut command = launch.command(&target.executable, &root);
 			command.env(harness.only(), &name);
 			jobs.push(Job {
@@ -277,6 +314,15 @@ pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
 		}
 	}
 	Ok(jobs)
+}
+
+/// Builds the benchmark targets of the workspace in `dir` as `how` says, and names the
+/// benchmarks they have, sorted, without running any but CodSpeed's crates'.
+pub fn names(dir: &Path, how: &Build) -> Result<Vec<String>, String> {
+	let (_, listed) = discover(dir, how)?;
+	let mut names: Vec<String> = listed.into_iter().flat_map(|listed| listed.names).collect();
+	names.sort();
+	Ok(names)
 }
 
 /// The root of the workspace in `dir`, which CodSpeed's crates name each benchmark's file
@@ -793,6 +839,9 @@ fn list(target: &Target, launch: &Launch, root: &Path) -> Result<Option<(Harness
 	let out = launch
 		.command(&target.executable, root)
 		.env("CODSPEED_PROCESS_ISOLATION", "false")
+		// A harness target lists without running any benchmark; a target of CodSpeed's crates
+		// ignores it, and runs each once, which its listing is.
+		.env(HARNESS_LIST, "1")
 		.env_remove(CODSPEED_ONLY)
 		.env_remove(HARNESS_ONLY)
 		.stdin(Stdio::null())

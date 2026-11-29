@@ -1209,6 +1209,66 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 	}
 }
 
+#[test]
+fn lists_benchmarks_without_running_a_setup_or_a_call() {
+	let repo = scratch("list");
+	git(&repo, &["init", "--quiet"]);
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("Cargo.toml"),
+		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n",
+	)
+	.unwrap();
+	package(&repo, "a", "x", &[]);
+	// Neither the setup nor the call can run, so a listing that ran either would fail.
+	std::fs::write(
+		repo.join("a/benches/x.rs"),
+		"fn boom(_: u64) -> u64 { panic!(\"set up\") }\n\n\
+		 #[swole::bench(args = [1, 2], setup = boom)]\nfn sized(_: u64) {}\n\n\
+		 #[swole::bench]\nfn plain() { panic!(\"called\") }\n\n\
+		 fn main() {\n\tswole::main();\n}\n",
+	)
+	.unwrap();
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["list", "--", "-p", "a"])
+		.current_dir(&repo)
+		.env(
+			"CARGO_TARGET_DIR",
+			Path::new(env!("CARGO_TARGET_TMPDIR")).join("list-target"),
+		)
+		.env("CARGO_NET_OFFLINE", "true")
+		.output()
+		.unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert_eq!(
+		String::from_utf8(out.stdout).unwrap(),
+		"a/benches/x.rs::plain\na/benches/x.rs::sized[1]\na/benches/x.rs::sized[2]\n"
+	);
+	// A job lists the same way, so its failure is the measured run's, not the listing's.
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["sim", "--", "-p", "a"])
+		.current_dir(&repo)
+		.env(
+			"CARGO_TARGET_DIR",
+			Path::new(env!("CARGO_TARGET_TMPDIR")).join("list-target"),
+		)
+		.env("CARGO_NET_OFFLINE", "true")
+		.env_remove("GITHUB_STEP_SUMMARY")
+		.output()
+		.unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success(), "{err}");
+	assert!(
+		err.contains("failed under Valgrind") && !err.contains("failed listing"),
+		"{err}"
+	);
+}
+
 #[cfg(target_env = "gnu")]
 #[test]
 fn detects_c11_threads_and_uncounted_or_late_workers() {
