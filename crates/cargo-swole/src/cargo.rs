@@ -567,9 +567,11 @@ fn configured(
 	let dir = dir
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+	// As Cargo finds its home: an empty CARGO_HOME is unset, and a relative one is from `dir`.
 	let home = env
 		.get("CARGO_HOME")
-		.map(PathBuf::from)
+		.filter(|home| !home.is_empty())
+		.map(|home| dir.join(home))
 		.or_else(|| env.get("HOME").map(|home| Path::new(home).join(".cargo")));
 	let dirs = dir.ancestors().map(|dir| dir.join(".cargo")).chain(home);
 	for cargo in dirs {
@@ -1047,7 +1049,18 @@ mod tests {
 		std::fs::write(home.join("config.toml"), "[build]\nrustflags = []\n").unwrap();
 		let found = configured_rustflags(&inner, &[]).unwrap();
 		assert!(found.unwrap().ends_with("home/config.toml"));
-		std::fs::remove_file(home.join("config.toml")).unwrap();
+		// An empty CARGO_HOME is unset, so the home is HOME's `.cargo`.
+		std::fs::create_dir_all(root.join(".cargo")).unwrap();
+		let empty = BTreeMap::from([
+			("CARGO_HOME".to_owned(), String::new()),
+			("HOME".to_owned(), home.to_str().unwrap().to_owned()),
+		]);
+		assert_eq!(configured(&inner, &[], &empty, Key::Rustflags).unwrap(), None);
+		std::fs::create_dir_all(home.join(".cargo")).unwrap();
+		std::fs::rename(home.join("config.toml"), home.join(".cargo/config.toml")).unwrap();
+		let found = configured(&inner, &[], &empty, Key::Rustflags).unwrap();
+		assert!(found.unwrap().ends_with("home/.cargo/config.toml"));
+		std::fs::remove_dir_all(home.join(".cargo")).unwrap();
 
 		// The environment's keys.
 		for key in [
