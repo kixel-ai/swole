@@ -346,9 +346,16 @@ fn a_target_belongs_to_the_package_cargo_built_it_for() {
 fn a_file_only_a_build_script_reads_selects_its_package() {
 	let fixture = Fixture::new("scope-script");
 	write(&fixture.root, "tools/helper.rs", "pub fn f() {}\n");
+	// A build script under a name of its own.
+	let manifest = std::fs::read_to_string(fixture.root.join("one/Cargo.toml")).unwrap();
 	write(
 		&fixture.root,
-		"one/build.rs",
+		"one/Cargo.toml",
+		&manifest.replace("edition = \"2024\"", "edition = \"2024\"\nbuild = \"configure.rs\""),
+	);
+	write(
+		&fixture.root,
+		"one/configure.rs",
 		"#[path = \"../tools/helper.rs\"]\nmod helper;\nfn main() {\n\thelper::f();\n}\n",
 	);
 	git(&fixture.root, &["add", "-A"]);
