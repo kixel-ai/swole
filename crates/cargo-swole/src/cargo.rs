@@ -527,18 +527,26 @@ fn codspeed_root(root: &Path) -> Result<PathBuf, String> {
 
 /// A setting [`configured`] looks for.
 #[derive(Clone, Copy)]
-pub(crate) enum Key {
+pub(crate) enum Key<'a> {
 	/// Rustflags, anywhere Cargo takes them.
 	Rustflags,
 	/// A runner, for any target: which targets a build is for follows Cargo's own precedence
 	/// across every config source, so any is refused rather than that re-implemented.
 	Runner,
+	/// A string runner for this triple in a config file, which a `--config` array for the same
+	/// key cannot merge with; the environment's never conflicts.
+	StringRunner(&'a str),
 }
 
 /// Where Cargo's configuration sets `key`, if anywhere: its environment `env`, a `--config`
 /// among `args`, or the config file it reads from `dir` up, or from Cargo's home, following
 /// each file's `include`s.
-fn configured(dir: &Path, args: &[String], env: &BTreeMap<String, String>, key: Key) -> Result<Option<String>, String> {
+fn configured(
+	dir: &Path,
+	args: &[String],
+	env: &BTreeMap<String, String>,
+	key: Key<'_>,
+) -> Result<Option<String>, String> {
 	for name in env.keys() {
 		let found = match key {
 			Key::Rustflags => {
@@ -547,6 +555,7 @@ fn configured(dir: &Path, args: &[String], env: &BTreeMap<String, String>, key: 
 						&& name.ends_with("_RUSTFLAGS"))
 			}
 			Key::Runner => name.starts_with("CARGO_TARGET_") && name.ends_with("_RUNNER"),
+			Key::StringRunner(_) => false,
 		};
 		if found {
 			return Ok(Some(format!("the environment's {name}")));
@@ -579,8 +588,14 @@ fn configured(dir: &Path, args: &[String], env: &BTreeMap<String, String>, key: 
 	Ok(None)
 }
 
+/// Whether a config file Cargo reads from `dir` sets `triple`'s runner as a string, which only
+/// a string `--config` for the same key overrides.
+pub(crate) fn string_runner(dir: &Path, env: &BTreeMap<String, String>, triple: &str) -> Result<bool, String> {
+	Ok(configured(dir, &[], env, Key::StringRunner(triple))?.is_some())
+}
+
 /// Which `--config` among Cargo's `args`, run from `dir`, sets `key`, if any.
-pub(crate) fn configured_cli(dir: &Path, args: &[String], key: Key) -> Result<Option<String>, String> {
+pub(crate) fn configured_cli(dir: &Path, args: &[String], key: Key<'_>) -> Result<Option<String>, String> {
 	let dir = dir
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
@@ -616,7 +631,7 @@ pub(crate) fn configured_cli(dir: &Path, args: &[String], key: Key) -> Result<Op
 
 /// Where the config file at `path`, or one it includes, sets `key`, if anywhere.
 /// `including` holds the files whose includes led here, so a cycle fails instead of recursing.
-fn config_file(path: &Path, key: Key, including: &mut Vec<PathBuf>) -> Result<Option<String>, String> {
+fn config_file(path: &Path, key: Key<'_>, including: &mut Vec<PathBuf>) -> Result<Option<String>, String> {
 	let canonical = path
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
@@ -638,7 +653,7 @@ fn config_file(path: &Path, key: Key, including: &mut Vec<PathBuf>) -> Result<Op
 /// includes relative to `base`.
 fn config_table(
 	table: &toml::Table,
-	key: Key,
+	key: Key<'_>,
 	base: &Path,
 	source: &str,
 	including: &mut Vec<PathBuf>,
@@ -659,6 +674,11 @@ fn config_table(
 			build || host || per("target", "rustflags") || per("host", "rustflags")
 		}
 		Key::Runner => per("target", "runner"),
+		Key::StringRunner(triple) => table
+			.get("target")
+			.and_then(|targets| targets.get(triple))
+			.and_then(|target| target.get("runner"))
+			.is_some_and(toml::Value::is_str),
 	};
 	if found {
 		return Ok(Some(source.to_owned()));
@@ -1038,6 +1058,14 @@ mod tests {
 			let found = configured(&inner, &[], &env, Key::Rustflags).unwrap();
 			assert_eq!(found, Some(format!("the environment's {key}")));
 		}
+
+		// A string runner for one triple, whose type a `--config` override must match.
+		std::fs::write(&config, "[target.x86_64-unknown-linux-gnu]\nrunner = \"wrap\"\n").unwrap();
+		assert!(string_runner(&inner, &env, "x86_64-unknown-linux-gnu").unwrap());
+		assert!(!string_runner(&inner, &env, "aarch64-unknown-linux-gnu").unwrap());
+		std::fs::write(&config, "[target.x86_64-unknown-linux-gnu]\nrunner = [\"wrap\"]\n").unwrap();
+		assert!(!string_runner(&inner, &env, "x86_64-unknown-linux-gnu").unwrap());
+		std::fs::remove_file(&config).unwrap();
 
 		// A runner, for any target.
 		let runner = |env: &BTreeMap<String, String>| configured(&inner, &[], env, Key::Runner).unwrap();

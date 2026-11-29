@@ -616,27 +616,39 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 		return cross(options, &config, &triples, &shared, &mut manifests);
 	}
 	let captures = cargo::Captures::create()?;
-	// Cargo splits a runner the environment sets on whitespace, so swole is named through a link
-	// in the private capture directory rather than by its own path.
-	let link = captures.0.join("swole");
+	// Named `swole-capture` in the private capture directory, so a runner Cargo splits on
+	// whitespace finds it through `PATH` whatever that directory's path holds.
+	let link = captures.0.join(CAPTURE_LINK);
 	std::os::unix::fs::symlink(crate::perf::helper()?, &link)
 		.map_err(|e| format!("cannot link {}: {e}", link.display()))?;
 	let link = link.to_str().ok_or("the temporary directory's path is not UTF-8")?;
-	if link.contains(char::is_whitespace) {
-		return Err(format!(
-			"the temporary directory's path {link} holds whitespace, which Cargo would split"
-		));
-	}
+	let env: BTreeMap<String, String> = std::env::vars().collect();
+	let path = std::env::join_paths(
+		std::iter::once(captures.0.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+	)
+	.map_err(|e| format!("cannot add the capture directory to PATH: {e}"))?;
 	let mut command = Command::new("cargo");
 	command.args(["test", "--message-format=json-render-diagnostics"]);
-	let mut variables = Vec::new();
 	for triple in &triples {
-		// The environment's runner wins over every config file's, string, array, or `cfg`, so
-		// swole's records each launch, and the configured one is chained when the tests run.
-		let variable = runner_variable(triple);
-		command.env(&variable, format!("{link} {} --target {triple}", cargo::CAPTURE));
-		variables.push(variable);
+		// The triple's own key on the command line wins over the environment's and every config
+		// file's, string, array, or `cfg`, and only this Cargo reads it, not one a build script
+		// runs. It takes the type a config file gives the key, since Cargo merges the two.
+		let runner = if cargo::string_runner(&absolute, &env, triple)? {
+			toml::Value::from(format!("{CAPTURE_LINK} {} --target {triple}", cargo::CAPTURE))
+		} else {
+			toml::Value::Array(
+				[link, cargo::CAPTURE, "--target", triple]
+					.into_iter()
+					.map(toml::Value::from)
+					.collect(),
+			)
+		};
+		command.args([
+			"--config",
+			&format!("target.{}.runner={runner}", toml::Value::from(triple.as_str())),
+		]);
 	}
+	command.env("PATH", path);
 	command
 		.args(&shared)
 		.args(&options.cargo)
@@ -670,14 +682,12 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 			));
 		}
 		let triple = launch.target.ok_or(format!("cargo launched {label} for no target"))?;
-		// A test that runs Cargo finds the caller's runner, not swole's capturing one.
+		// The caller's PATH, without the capture directory.
 		let mut env = launch.env;
-		for variable in &variables {
-			match std::env::var(variable) {
-				Ok(value) => env.insert(variable.clone(), value),
-				Err(_) => env.remove(variable),
-			};
-		}
+		match std::env::var("PATH") {
+			Ok(path) => env.insert("PATH".to_owned(), path),
+			Err(_) => env.remove("PATH"),
+		};
 		if triples.len() > 1 {
 			label = format!("{label} ({triple})");
 		}
@@ -753,6 +763,9 @@ fn cross(
 	}
 	Ok(binaries)
 }
+
+/// The name swole's capturing runner goes by in the capture directory.
+const CAPTURE_LINK: &str = "swole-capture";
 
 /// The environment variable that sets `triple`'s runner.
 fn runner_variable(triple: &str) -> String {
@@ -849,6 +862,8 @@ struct Failure {
 	output: String,
 	/// When it failed after other tests in its process, whether it passed alone.
 	alone: Option<bool>,
+	/// Whether libtest reported it failed but a later crash or hang lost its output.
+	lost: bool,
 }
 
 impl Failure {
@@ -936,10 +951,13 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 	// Until mbx grants a core, the wait is its, not the binary's.
 	let mut granted = run.mbx.is_none();
 	let mut mark = Instant::now();
-	let mut running: Option<(String, Instant)> = None;
+	// The test running, with when it started and the result printed for it while a harness it
+	// ran was still open, which stands only if its own libtest never reports it.
+	let mut running: Option<(String, Instant, Option<Status>)> = None;
 	let mut results: Vec<(String, Status, Duration)> = Vec::new();
-	// Whether the last result may still be replaced: no test started since it ended.
-	let mut last_open = false;
+	// How many libtest runs are open on stdout: this binary's, and those of children a test ran,
+	// such as the binary itself run again, whose lines are not this run's.
+	let mut depth = 0usize;
 	let mut errors = Vec::new();
 	let mut timed_out = false;
 	let status = loop {
@@ -963,28 +981,31 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 							mark = now;
 						}
 						Event::Running => {
+							depth += 1;
 							if running.is_none() {
 								mark = now;
 							}
 						}
-						// Only a test asked for, while none runs: a child the test ran, such as the
-						// binary itself run again, prints lines of its own.
+						Event::Summary => depth = depth.saturating_sub(1),
+						// Only a test asked for, from this binary's own run, while none runs. A test
+						// a nested run hides runs again in a fresh process.
 						Event::Started(name) => {
-							if running.is_none() && tests.contains(&name) {
-								running = Some((name, now));
-								last_open = false;
+							if running.is_none() && depth <= 1 && tests.contains(&name) {
+								running = Some((name, now, None));
 								mark = now;
 							}
 						}
 						Event::Finished(name, status) => {
-							if running.as_ref().is_some_and(|(running, _)| *running == name) {
-								let (name, start) = running.take().expect("a test runs");
-								results.push((name, status, now - start));
-								last_open = true;
+							if let Some((test, start, tentative)) = &mut running
+								&& *test == name
+							{
 								mark = now;
-							} else if last_open && let Some(last) = results.last_mut().filter(|last| last.0 == name) {
-								// The test's own result, after the same-named one its child printed.
-								last.1 = status;
+								if depth <= 1 {
+									results.push((name, status, now - *start));
+									running = None;
+								} else {
+									*tentative = Some(status);
+								}
 							}
 						}
 					}
@@ -1003,9 +1024,15 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 			process::Next::Done(status) => break status,
 		}
 	};
+	// A result printed while a nested run never closed, as when a child aborts as its test
+	// expects, is the test's own.
+	if let Some((name, start, Some(status))) = &running {
+		results.push((name.clone(), *status, start.elapsed()));
+		running = None;
+	}
 	Ok(Attempt {
 		results,
-		running: running.map(|(name, start)| (name, start.elapsed())),
+		running: running.map(|(name, start, _)| (name, start.elapsed())),
 		timed_out,
 		status,
 		elapsed: start.elapsed(),
@@ -1027,6 +1054,7 @@ fn run_batch(run: &Run, binary: &Binary, index: usize, tests: &[String]) -> Resu
 			why,
 			output,
 			alone: None,
+			lost: false,
 		}),
 		time,
 	};
@@ -1060,15 +1088,12 @@ fn run_batch(run: &Run, binary: &Binary, index: usize, tests: &[String]) -> Resu
 				Status::Ok => Verdict::Passed,
 				Status::Ignored => Verdict::Ignored,
 				Status::Failed => {
-					outcomes.push((
-						failed(
-							name,
-							"failed".to_owned(),
-							attempt.parser.captured.get(name).cloned().unwrap_or_default(),
-							*time,
-						),
-						position > 0,
-					));
+					let captured = attempt.parser.captured.get(name);
+					let mut outcome = failed(name, "failed".to_owned(), captured.cloned().unwrap_or_default(), *time);
+					if let Verdict::Failed(failure) = &mut outcome.verdict {
+						failure.lost = captured.is_none();
+					}
+					outcomes.push((outcome, position > 0));
 					continue;
 				}
 			};
@@ -1130,7 +1155,7 @@ fn run_batch(run: &Run, binary: &Binary, index: usize, tests: &[String]) -> Resu
 	let mut finished = Vec::new();
 	for (mut outcome, preceded) in outcomes {
 		if let Verdict::Failed(failure) = &mut outcome.verdict
-			&& (preceded || failure.output.is_empty())
+			&& (preceded || failure.lost)
 			&& !outcome.test.is_empty()
 		{
 			let alone = attempt(run, binary, std::slice::from_ref(&outcome.test))?;
@@ -1143,7 +1168,7 @@ fn run_batch(run: &Run, binary: &Binary, index: usize, tests: &[String]) -> Resu
 			if preceded {
 				failure.alone = Some(passed);
 			}
-			if failure.output.is_empty() {
+			if failure.lost {
 				failure.output = match alone.parser.captured.get(&outcome.test) {
 					Some(captured) => format!("(from its run alone)\n{captured}"),
 					None => format!("(from its run alone)\n{}", alone.tail()),

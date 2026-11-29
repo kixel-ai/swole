@@ -36,8 +36,9 @@ fn abort() -> ! {
 			fn prctl(option: i32, ...) -> i32;
 		}
 		const PR_SET_DUMPABLE: i32 = 4;
-		// SAFETY: takes integers alone.
-		unsafe { prctl(PR_SET_DUMPABLE, 0) };
+		let zero: std::ffi::c_ulong = 0;
+		// SAFETY: takes unsigned longs alone.
+		unsafe { prctl(PR_SET_DUMPABLE, zero, zero, zero, zero) };
 	}
 	std::process::abort()
 }
@@ -99,7 +100,7 @@ mod tests {
 		// Its child prints libtest's lines, its own result among them, into the same stdout.
 		if std::env::var_os("FX_CHILD").is_none() {
 			let status = std::process::Command::new(std::env::current_exe().unwrap())
-				.args(["--exact", "tests::h_runs_itself", "--test-threads=1"])
+				.args(["--exact", "tests::h_runs_itself", "tests::i_shows_progress", "--test-threads=1"])
 				.env("FX_CHILD", "1")
 				.status()
 				.unwrap();
