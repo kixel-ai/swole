@@ -27,7 +27,8 @@ pub struct Trace {
 	pub files: BTreeSet<String>,
 	/// Each read a measured call made, as a run that fails names it.
 	pub measured: BTreeSet<String>,
-	/// Whether the harness said when it measured a call, which one too old to never does.
+	/// Whether every process that measured said when it measured a call, which a harness too old
+	/// never does.
 	pub window: bool,
 }
 
@@ -44,7 +45,8 @@ fn launched(name: &str) -> bool {
 }
 
 /// Whether Cargo gives each build script a variable, at a value of its own rather than the
-/// caller's, as cc's `provided_by_cargo` lists them.
+/// caller's, as cc's `provided_by_cargo` lists them, but `RUSTC_LINKER`, which a script
+/// inherits from the caller when no linker is configured. A wrapper builds what rustc would.
 fn scripted(name: &str) -> bool {
 	launched(name)
 		|| [
@@ -54,7 +56,6 @@ fn scripted(name: &str) -> bool {
 			"OPT_LEVEL",
 			"PROFILE",
 			"RUSTC",
-			"RUSTC_LINKER",
 			"RUSTC_WORKSPACE_WRAPPER",
 			"RUSTC_WRAPPER",
 			"RUSTDOC",
@@ -171,6 +172,7 @@ impl Trace {
 	pub fn read(dir: &Path, pids: &[&str], label: &str) -> Result<Self, String> {
 		let mut trace = Self::default();
 		let mut found = BTreeSet::new();
+		let mut windowed = BTreeSet::new();
 		let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
 		for entry in entries {
 			let path = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?.path();
@@ -182,11 +184,17 @@ impl Trace {
 				continue;
 			};
 			let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-			trace
-				.parse(&text)
+			let mut one = Self::default();
+			one.parse(&text)
 				.map_err(|err| format!("{label}: process {pid}: {err}; its output is in {}", dir.display()))?;
+			if one.window {
+				windowed.insert(pid.to_owned());
+			}
+			trace.extend(&one);
 			found.insert(pid.to_owned());
 		}
+		// Only the processes that measured say so, not another the job ran beside them.
+		trace.window = !pids.is_empty() && pids.iter().all(|pid| windowed.contains(*pid));
 		if let Some(pid) = pids.iter().find(|pid| !found.contains(**pid)) {
 			return Err(format!(
 				"{label} measured a benchmark in process {pid}, which left no trace of what it read: it exited \
@@ -204,43 +212,35 @@ impl Trace {
 		}
 		self.files.extend(other.files.iter().cloned());
 		self.measured.extend(other.measured.iter().cloned());
-		self.window |= other.window;
+		self.window &= other.window;
 	}
 
 	/// Each path read, and a link's target, relative to `root` when it or under it.
 	pub fn files(&self, root: &Path) -> Vec<String> {
 		let root = root.display().to_string();
-		let relative = |path: &str| -> String {
-			match path.strip_prefix(&root) {
-				Some("") => ".".to_owned(),
+		// `text` with `root` at its start made relative, where it ends a path there: a path
+		// holds spaces, so it may end at one, at a `/`, or at the end.
+		let relative = |text: &str| -> String {
+			match text.strip_prefix(&root) {
+				Some(rest) if rest.is_empty() || rest.starts_with(' ') => format!(".{rest}"),
 				Some(rest) if rest.starts_with('/') => rest[1..].to_owned(),
-				_ => path.to_owned(),
+				_ => text.to_owned(),
 			}
 		};
 		self.files
 			.iter()
 			.map(|entry| {
+				// The call and its result hold no space; the path and what follows it may.
 				let mut fields = entry.splitn(3, ' ');
 				let (Some(call), Some(result), Some(rest)) = (fields.next(), fields.next(), fields.next()) else {
 					return entry.clone();
 				};
-				// The path, then its target, mode, or flags, each after a space, which the preload
-				// escapes within a path.
-				let (path, tail) = rest.split_once(' ').unwrap_or((rest, ""));
-				let tail = match tail.strip_prefix("-> ") {
-					Some(target) => {
-						let (target, flags) = target.split_once(' ').unwrap_or((target, ""));
-						let flags = if flags.is_empty() {
-							String::new()
-						} else {
-							format!(" {flags}")
-						};
-						format!("-> {}{flags}", relative(target))
-					}
-					None => tail.to_owned(),
+				let rest = relative(rest);
+				let rest = match rest.split_once(" -> ") {
+					Some((link, target)) => format!("{link} -> {}", relative(target)),
+					None => rest,
 				};
-				let tail = if tail.is_empty() { tail } else { format!(" {tail}") };
-				format!("{call} {result} {}{tail}", relative(path))
+				format!("{call} {result} {rest}")
 			})
 			.collect()
 	}
@@ -298,6 +298,11 @@ pub struct Units {
 	/// The variables each package's build script set for its units (`cargo::rustc-env`), which
 	/// are the build's own, such as a path under its `OUT_DIR`.
 	set: BTreeMap<String, BTreeSet<String>>,
+	/// Each output Cargo copied up out of rustc's directory, with its package, as it reports a
+	/// binary or a dynamic library, found among `dirs` once the build is done.
+	copied: BTreeSet<(String, PathBuf)>,
+	/// Each directory rustc wrote a unit to, under Cargo's build directory, wherever that is.
+	dirs: BTreeSet<PathBuf>,
 }
 
 impl Units {
@@ -313,7 +318,27 @@ impl Units {
 					.first()
 					.and_then(Value::as_str)
 					.ok_or("cargo reported an artifact without filenames")?;
-				self.deps.insert((package, dep_info(Path::new(first))?));
+				for name in filenames.iter().filter_map(Value::as_str) {
+					if let Some(dir) = Path::new(name).parent()
+						&& dir.file_name().is_some_and(|dir| dir == "deps")
+					{
+						self.dirs.insert(dir.to_owned());
+					}
+				}
+				let first = Path::new(first);
+				let rustcs = first
+					.parent()
+					.and_then(Path::file_name)
+					.is_some_and(|dir| dir == "deps")
+					|| first
+						.file_name()
+						.and_then(|name| name.to_str())
+						.is_some_and(|name| name.starts_with("build-script-"));
+				if rustcs {
+					self.deps.insert((package, dep_info(first)));
+				} else {
+					self.copied.insert((package, first.to_owned()));
+				}
 			}
 			Some("build-script-executed") => {
 				let out = message["out_dir"]
@@ -339,12 +364,15 @@ impl Units {
 		for path in &self.scripts {
 			let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
 			for line in text.lines() {
+				// Cargo trims each line and value, so a name with spaces around it is the same name.
+				let line = line.trim();
 				let Some(name) = line
 					.strip_prefix("cargo::rerun-if-env-changed=")
 					.or_else(|| line.strip_prefix("cargo:rerun-if-env-changed="))
 				else {
 					continue;
 				};
+				let name = name.trim();
 				if !scripted(name) {
 					names.insert(name.to_owned());
 				}
@@ -360,7 +388,11 @@ impl Units {
 	/// made, are left out.
 	pub fn env(&self, env: &BTreeMap<String, String>, reruns: &BTreeSet<String>) -> Result<BTreeSet<String>, String> {
 		let mut read = BTreeSet::new();
-		for (package, path) in &self.deps {
+		let mut deps = self.deps.clone();
+		for (package, output) in &self.copied {
+			deps.insert((package.clone(), dep_info(&copied_from(output, &self.dirs)?)));
+		}
+		for (package, path) in &deps {
 			let set = self.set.get(package);
 			let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
 			for line in text.lines() {
@@ -383,25 +415,9 @@ impl Units {
 	}
 }
 
-/// Where rustc wrote the dep-info of the unit whose first output is `output`: beside it, named as
-/// it is less a library's `lib` and the extension. Cargo reports a binary or dynamic library by
-/// the link it makes to it outside `deps`, whose own dep-info lists no variable, so that one is
-/// followed to rustc's output in `deps`, the file it links.
-fn dep_info(output: &Path) -> Result<PathBuf, String> {
-	let in_deps = output
-		.parent()
-		.and_then(Path::file_name)
-		.is_some_and(|dir| dir == "deps");
-	let is_script = output
-		.file_name()
-		.and_then(|name| name.to_str())
-		.is_some_and(|name| name.starts_with("build-script-"));
-	let linked = if in_deps || is_script {
-		None
-	} else {
-		Some(linked(output)?)
-	};
-	let output = linked.as_deref().unwrap_or(output);
+/// Where rustc wrote the dep-info of the unit whose output, in its own directory, is `output`:
+/// beside it, named as it is less a library's `lib` and the extension.
+fn dep_info(output: &Path) -> PathBuf {
 	let name = output
 		.file_name()
 		.map(|name| name.to_string_lossy())
@@ -416,49 +432,62 @@ fn dep_info(output: &Path) -> Result<PathBuf, String> {
 			.and_then(|dir| dir.to_str())
 			.and_then(|dir| dir.rsplit_once('-'))
 	{
-		return Ok(output.with_file_name(format!("build_script_{}-{hash}.d", stem.replace('-', "_"))));
+		return output.with_file_name(format!("build_script_{}-{hash}.d", stem.replace('-', "_")));
 	}
 	let stem = match name.rsplit_once('.') {
 		Some((stem, "rlib" | "rmeta" | "so" | "a" | "dylib")) => stem.strip_prefix("lib").unwrap_or(stem),
 		Some((stem, "exe" | "dll" | "wasm")) => stem,
 		_ => &name,
 	};
-	Ok(output.with_file_name(format!("{stem}.d")))
+	output.with_file_name(format!("{stem}.d"))
 }
 
-/// The output of rustc's that `output` is a hard link to, as Cargo links each output it copies
-/// up: in `deps` beside it, or beside it for an example.
-fn linked(output: &Path) -> Result<PathBuf, String> {
+/// rustc's output that Cargo copied up to `output`, from one of `dirs` or the `examples` beside
+/// it: the file it hard-links, or, where Cargo copied it across filesystems, the one file of the
+/// same bytes. rustc names it by the crate, with `_` for `-`, and a library's may carry no hash,
+/// so no name is assumed.
+fn copied_from(output: &Path, dirs: &BTreeSet<PathBuf>) -> Result<PathBuf, String> {
 	use std::os::unix::fs::MetadataExt;
 	let meta = std::fs::metadata(output).map_err(|e| format!("cannot read {}: {e}", output.display()))?;
-	let parent = output.parent().unwrap_or(output);
-	let deps = if parent.file_name().is_some_and(|dir| dir == "examples") {
-		parent.to_owned()
-	} else {
-		parent.join("deps")
-	};
-	let stem = output
-		.file_stem()
-		.map(|name| format!("{}-", name.to_string_lossy()))
-		.unwrap_or_default();
-	let entries = std::fs::read_dir(&deps).map_err(|e| format!("cannot read {}: {e}", deps.display()))?;
-	for entry in entries {
-		let entry = entry.map_err(|e| format!("cannot read {}: {e}", deps.display()))?;
-		if !entry.file_name().to_string_lossy().starts_with(&stem) {
+	let bytes = std::fs::read(output).map_err(|e| format!("cannot read {}: {e}", output.display()))?;
+	let mut same = Vec::new();
+	let examples = dirs.iter().filter_map(|dir| Some(dir.parent()?.join("examples")));
+	for dir in dirs.iter().cloned().chain(examples) {
+		let Ok(entries) = std::fs::read_dir(&dir) else {
 			continue;
-		}
-		let found = entry
-			.metadata()
-			.map_err(|e| format!("cannot read {}: {e}", entry.path().display()))?;
-		if (found.dev(), found.ino()) == (meta.dev(), meta.ino()) {
-			return Ok(entry.path());
+		};
+		for entry in entries {
+			let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+			let path = entry.path();
+			let found = entry
+				.metadata()
+				.map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+			if !found.is_file() || path == output {
+				continue;
+			}
+			if (found.dev(), found.ino()) == (meta.dev(), meta.ino()) {
+				return Ok(path);
+			}
+			if found.len() == meta.len()
+				&& std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))? == bytes
+			{
+				same.push(path);
+			}
 		}
 	}
-	Err(format!(
-		"cargo reported {}, which links no output of rustc's in {}, so swole cannot read the variables its build read",
-		output.display(),
-		deps.display()
-	))
+	match <[PathBuf; 1]>::try_from(same) {
+		Ok([path]) => Ok(path),
+		Err(same) => Err(format!(
+			"cargo reported {}, which {} of rustc's outputs in {} hold, so swole cannot read the variables its \
+			 build read",
+			output.display(),
+			if same.is_empty() { "none" } else { "several" },
+			dirs.iter()
+				.map(|dir| dir.display().to_string())
+				.collect::<Vec<_>>()
+				.join(", ")
+		)),
+	}
 }
 
 #[cfg(test)]
@@ -527,6 +556,29 @@ mod tests {
 	}
 
 	#[test]
+	fn takes_the_window_only_from_the_processes_that_measured() {
+		let exe = std::env::current_exe().unwrap();
+		let dir = exe.with_file_name(format!("swole-window-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join("inputs.1"), "window\nend\n").unwrap();
+		std::fs::write(dir.join("inputs.2"), "end\n").unwrap();
+		assert!(Trace::read(&dir, &["1"], "a").unwrap().window);
+		assert!(!Trace::read(&dir, &["2"], "a").unwrap().window);
+		assert!(!Trace::read(&dir, &["1", "2"], "a").unwrap().window);
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn makes_paths_relative_under_a_root_with_spaces() {
+		let mut trace = Trace::default();
+		trace
+			.parse("setup open 0 0 /my\\x20work/a\\x20b\nsetup readlink 0 0 /my\\x20work/l /my\\x20work\nend\n")
+			.unwrap();
+		assert_eq!(trace.files(Path::new("/my work")), ["open 0 a b", "readlink 0 l -> ."]);
+	}
+
+	#[test]
 	fn refuses_a_partial_trace() {
 		assert!(Trace::default().parse("setup getenv 0 0 A\n").is_err());
 		assert!(Trace::default().parse("setup getenv 0 0 A\nfull\n").is_err());
@@ -574,24 +626,36 @@ mod tests {
 				"/t/build/foo-0a/build_script_main-0a.d",
 			),
 		] {
-			assert_eq!(dep_info(Path::new(output)).unwrap(), Path::new(dep), "{output}");
+			assert_eq!(dep_info(Path::new(output)), Path::new(dep), "{output}");
 		}
 	}
 
 	#[test]
-	fn follows_an_output_cargo_copied_up_to_the_one_in_deps() {
+	fn follows_an_output_cargo_copied_up_to_the_one_rustc_wrote() {
 		// Beside the test's own executable, in the build's target directory.
 		let exe = std::env::current_exe().unwrap();
 		let dir = exe.with_file_name(format!("swole-uplift-{}", std::process::id()));
 		let _ = std::fs::remove_dir_all(&dir);
-		std::fs::create_dir_all(dir.join("deps")).unwrap();
-		std::fs::write(dir.join("deps/libfoo-0a.so"), "new").unwrap();
-		// An older build's, which the link no longer names.
-		std::fs::write(dir.join("deps/libfoo-0b.so"), "old").unwrap();
-		std::fs::hard_link(dir.join("deps/libfoo-0a.so"), dir.join("libfoo.so")).unwrap();
-		std::fs::write(dir.join("unlinked"), "").unwrap();
-		assert_eq!(dep_info(&dir.join("libfoo.so")).unwrap(), dir.join("deps/foo-0a.d"));
-		assert!(dep_info(&dir.join("unlinked")).is_err());
+		let deps = dir.join("build/deps");
+		std::fs::create_dir_all(&deps).unwrap();
+		std::fs::create_dir_all(dir.join("build/examples")).unwrap();
+		let dirs = BTreeSet::from([deps.clone()]);
+		let found = |output: &str| copied_from(&dir.join(output), &dirs).map(|path| dep_info(&path));
+		// A hyphenated binary, which rustc names with `_`, beside an older build's.
+		std::fs::write(deps.join("my_tool-0a"), "new").unwrap();
+		std::fs::write(deps.join("my_tool-0b"), "old").unwrap();
+		std::fs::hard_link(deps.join("my_tool-0a"), dir.join("my-tool")).unwrap();
+		assert_eq!(found("my-tool").unwrap(), deps.join("my_tool-0a.d"));
+		// A path dylib, which carries no hash, copied across filesystems rather than linked.
+		std::fs::write(deps.join("libfoo.so"), "dylib").unwrap();
+		std::fs::write(dir.join("libfoo.so"), "dylib").unwrap();
+		assert_eq!(found("libfoo.so").unwrap(), deps.join("foo.d"));
+		// An example, which rustc writes beside the deps directory.
+		std::fs::write(dir.join("build/examples/demo-0a"), "example").unwrap();
+		std::fs::hard_link(dir.join("build/examples/demo-0a"), dir.join("demo")).unwrap();
+		assert_eq!(found("demo").unwrap(), dir.join("build/examples/demo-0a.d"));
+		std::fs::write(dir.join("unlinked"), "nothing like it").unwrap();
+		assert!(found("unlinked").is_err());
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 }
