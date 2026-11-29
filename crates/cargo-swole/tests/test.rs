@@ -105,6 +105,10 @@ mod tests {
 				.status()
 				.unwrap();
 			assert!(status.success());
+			// Dies after its child's run closed with its name passing.
+			if std::env::var_os("FX_LATE").is_some() {
+				abort();
+			}
 		}
 	}
 
@@ -227,8 +231,9 @@ fn names_each_broken_test_and_runs_the_rest() {
 #[test]
 fn recovers_a_failures_output_a_later_crash_lost() {
 	let dir = fixture("swole-test-lost", "");
-	// f_fails fails, then z_aborts_late aborts in the same process before libtest prints f's output.
-	let out = swole(&dir, &["--jobs", "1", "f_fails", "z_aborts_late"])
+	// f_fails fails, then h_runs_itself aborts in the same process before libtest prints f's
+	// output, after a child printed h_runs_itself passing, and z_aborts_late aborts in the next.
+	let out = swole(&dir, &["--jobs", "1", "f_fails", "h_runs_itself", "z_aborts_late"])
 		.env("FX_FAIL", "1")
 		.env("FX_LATE", "1")
 		.output()
@@ -240,6 +245,7 @@ fn recovers_a_failures_output_a_later_crash_lost() {
 		failed.contains("(from its run alone)") && failed.contains("boom"),
 		"{text}"
 	);
+	assert!(failure(&text, "tests::h_runs_itself").contains("crashed"), "{text}");
 	assert!(failure(&text, "tests::z_aborts_late").contains("crashed"), "{text}");
 }
 

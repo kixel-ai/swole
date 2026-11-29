@@ -107,9 +107,9 @@ impl Parser {
 		}
 		if line == "failures:" {
 			self.failures = true;
-		} else if line.starts_with("running ") && (line.ends_with(" tests") || line.ends_with(" test")) {
+		} else if header(line) {
 			events.push(Event::Running);
-		} else if line.starts_with("test result: ") {
+		} else if line.starts_with("test result: ok. ") || line.starts_with("test result: FAILED. ") {
 			events.push(Event::Summary);
 		} else if let Some(rest) = line.strip_prefix("test ")
 			&& let Some((name, outcome)) = rest.split_once(" ... ")
@@ -128,6 +128,13 @@ impl Parser {
 			events.push(Event::Finished(name, status));
 		}
 	}
+}
+
+/// Whether `line` is libtest's `running N tests`, which a runner's own output may resemble.
+fn header(line: &str) -> bool {
+	line.strip_prefix("running ")
+		.and_then(|rest| rest.strip_suffix(" tests").or_else(|| rest.strip_suffix(" test")))
+		.is_some_and(|count| !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// A test's name, without the mode libtest prints after a `#[should_panic]` test's.
@@ -222,6 +229,21 @@ mod tests {
 		assert_eq!(
 			parser.feed(b"test c ... ok\n"),
 			[started("c"), finished("c", Status::Ok)]
+		);
+	}
+
+	#[test]
+	fn knows_libtests_header_from_a_runners_output() {
+		let mut parser = Parser::default();
+		assert_eq!(
+			parser.feed(
+				b"running integration tests
+running  tests
+running 12 tests
+running 1 test
+"
+			),
+			[Event::Running, Event::Running]
 		);
 	}
 
