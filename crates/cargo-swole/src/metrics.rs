@@ -182,11 +182,15 @@ impl File {
 	/// `counts` as one sample of the run's own commit: each series `counter` writes, of each
 	/// benchmark, and its allocations, when it has them.
 	pub fn counts(counts: &Counts, counter: &Counter) -> Result<Self, String> {
-		let series = counter.series(&counts.fingerprint);
 		let mut units = BTreeMap::new();
 		let allocs = crate::heap::fingerprint(&counts.fingerprint, true);
 		let mut values = BTreeMap::new();
 		for (name, details) in &counts.details {
+			// Each benchmark's series carry the hash of the variables it read beside the host's.
+			let env = counts.env.get(name).cloned().unwrap_or_default();
+			let series = counter.series(&env.label(&counts.fingerprint));
+			units.extend(series.iter().map(|(_, measure, unit)| (measure.clone(), *unit)));
+			let allocs = env.label(&allocs);
 			let mut measures = BTreeMap::new();
 			for (detail, measure, _) in &series {
 				let found = details
@@ -201,7 +205,6 @@ impl File {
 			}
 			values.insert(name.clone(), measures);
 		}
-		units.extend(series.into_iter().map(|(_, measure, unit)| (measure, unit)));
 		Ok(Self {
 			units,
 			samples: vec![Sample { commit: None, values }],
@@ -359,6 +362,7 @@ pub fn report(counts: &Counts, base: Option<&Counts>, counter: &Counter, sha: Op
 		if let Some(head) = point(counts, name) {
 			entry.insert("head".to_owned(), head);
 		}
+		inputs(&mut entry, counts, base, name);
 		// Known only where a side saw another thread, or every side watched: a count sampled but
 		// never seen threaded is one swole could not watch.
 		let threaded = counts.threaded.contains(name) || base.is_some_and(|base| base.threaded.contains(name));
@@ -369,6 +373,48 @@ pub fn report(counts: &Counts, base: Option<&Counts>, counter: &Counter, sha: Op
 		benchmarks.insert(name.clone(), entry);
 	}
 	Report::new(counter.mode(), &counts.fingerprint, &counts.host, sha, benchmarks)
+}
+
+/// What `name` read of its host into its report `entry`: the head's, or the base's when the head
+/// lacks it, with the base's hash beside when the two differ.
+fn inputs(entry: &mut Map<String, Value>, head: &Counts, base: Option<&Counts>, name: &str) {
+	let side = if head.counts.contains_key(name) {
+		head
+	} else {
+		match base {
+			Some(base) => base,
+			None => return,
+		}
+	};
+	let env = side.env.get(name).cloned().unwrap_or_default();
+	entry.insert("env".to_owned(), env.hash().into());
+	if let Some(base) = base.filter(|base| base.counts.contains_key(name) && !std::ptr::eq(*base, side)) {
+		let before = base.env.get(name).cloned().unwrap_or_default();
+		if before != env {
+			entry.insert("base_env".to_owned(), before.hash().into());
+		}
+	}
+	if !env.run.is_empty() {
+		entry.insert(
+			"variables".to_owned(),
+			env.run.keys().cloned().collect::<Vec<_>>().into(),
+		);
+	}
+	if !env.build.is_empty() {
+		// Names alone: a value may be a secret.
+		let names: BTreeSet<&str> = env
+			.build
+			.iter()
+			.map(|line| line.split_once('=').map_or(line.as_str(), |(name, _)| name))
+			.collect();
+		entry.insert(
+			"build_variables".to_owned(),
+			names.into_iter().collect::<Vec<_>>().into(),
+		);
+	}
+	if let Some(files) = side.files.get(name).filter(|files| !files.is_empty()) {
+		entry.insert("files".to_owned(), files.clone().into());
+	}
 }
 
 /// A measure's value as JSON: a whole number as one, else five significant digits, more than any
@@ -773,6 +819,8 @@ mod tests {
 				.collect(),
 			functions: Default::default(),
 			throughput: Default::default(),
+			env: Default::default(),
+			files: Default::default(),
 		}
 	}
 
