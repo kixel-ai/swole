@@ -232,7 +232,10 @@ fn simulates_caches_and_branches_exactly() {
 		std::fs::read_to_string(dir.join(name)).unwrap()
 	};
 	let text = report("one.json");
-	assert_eq!(text, report("two.json"), "a second run counts otherwise");
+	exact(&text);
+	let again = report("two.json");
+	exact(&again);
+	assert_eq!(text, again, "a second run counts otherwise");
 	let report: serde_json::Value = serde_json::from_str(&text).unwrap();
 	assert!(
 		report["host"].as_array().unwrap().iter().any(|line| line
@@ -243,11 +246,7 @@ fn simulates_caches_and_branches_exactly() {
 		report["host"]
 	);
 	let value = |bench: &str, measure: &str| {
-		let measured = &report["benchmarks"][bench]["head"][measure];
-		// A program's benchmarks count five times, each the same.
-		assert_eq!(measured["lower"], measured["upper"], "{bench} {measure}: {measured}");
-		assert_eq!(measured["lower"], measured["value"], "{bench} {measure}: {measured}");
-		measured["value"]
+		report["benchmarks"][bench]["head"][measure]["value"]
 			.as_f64()
 			.unwrap_or_else(|| panic!("{bench} has no {measure}: {report}"))
 	};
@@ -266,6 +265,25 @@ fn simulates_caches_and_branches_exactly() {
 		let cycles = (value(fast, "estimated cycles"), value(slow, "estimated cycles"));
 		// A debug build's dozens of instructions an iteration dilute what a miss adds.
 		assert!(cycles.1 > 1.1 * cycles.0, "{fast} {slow}: {cycles:?} estimated cycles");
+	}
+}
+
+/// Fails unless every sample of every benchmark in the sim report `text` counted the same, each
+/// measure's least and most its value: the fixture runs no other thread, but swole cannot watch a
+/// program's threads, so it samples each benchmark, and one divergent sample fails here within a
+/// run rather than only when two runs disagree.
+fn exact(text: &str) {
+	let report: serde_json::Value = serde_json::from_str(text).unwrap();
+	assert_eq!(report["mode"], "sim", "{text}");
+	let benchmarks = report["benchmarks"].as_object().unwrap();
+	assert!(!benchmarks.is_empty(), "{text}");
+	for (bench, entry) in benchmarks {
+		let head = entry["head"].as_object().unwrap_or_else(|| panic!("{bench}: {entry}"));
+		for (measure, measured) in head {
+			assert!(measured["value"].is_number(), "{bench} {measure}: {measured}");
+			assert_eq!(measured["lower"], measured["value"], "{bench} {measure}: {measured}");
+			assert_eq!(measured["upper"], measured["value"], "{bench} {measure}: {measured}");
+		}
 	}
 }
 
@@ -358,9 +376,11 @@ fn target(bench: &str, args: &[&str]) -> Command {
 		.args(args)
 		.args(["--", "-p", "swole", "--bench", bench])
 		.current_dir(env!("CARGO_MANIFEST_DIR"))
+		// Never a scratch directory's name: scratch empties its directory, which would delete
+		// the binaries a concurrent test is running.
 		.env(
 			"CARGO_TARGET_DIR",
-			Path::new(env!("CARGO_TARGET_TMPDIR")).join("harness"),
+			Path::new(env!("CARGO_TARGET_TMPDIR")).join("harness-target"),
 		)
 		.env_remove("GITHUB_STEP_SUMMARY");
 	command
@@ -480,6 +500,7 @@ fn counts_each_harness_benchmark_alone_without_its_setup() {
 		metrics.to_str().unwrap(),
 		"--report",
 		report.to_str().unwrap(),
+		"--all-details",
 	]);
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	// A benchmark that declares what each call processes reports its instructions per byte or item,
@@ -840,15 +861,17 @@ fn compares_a_base_with_every_change_in_the_working_tree_from_one_directory() {
 	let cache = scratch("compare-cache");
 	git(&repo, &["init", "--quiet"]);
 	std::fs::write(repo.join("a.list"), "cwd=1000,a=1000,").unwrap();
-	std::fs::write(repo.join("d.list"), "d=100,").unwrap();
+	// Each side's list takes as many bytes, since the shell exports it past swole's padding: a
+	// longer one moves the fixture's stack, and with it the cache lines its counts miss on.
+	std::fs::write(repo.join("d.list"), "d=10000,").unwrap();
 	std::fs::write(repo.join(".gitignore"), "Cargo.lock\n").unwrap();
 	git(&repo, &["add", "."]);
 	git(&repo, &["commit", "--quiet", "-m", "base"]);
 	// Changed but unstaged, staged only, untracked, and deleted.
 	std::fs::write(repo.join("a.list"), "cwd=1000,a=2000,").unwrap();
-	std::fs::write(repo.join("c.list"), "c=300,").unwrap();
+	std::fs::write(repo.join("c.list"), "c=3,").unwrap();
 	git(&repo, &["add", "c.list"]);
-	std::fs::write(repo.join("b.list"), "b=500,").unwrap();
+	std::fs::write(repo.join("b.list"), "b=5,").unwrap();
 	std::fs::remove_file(repo.join("d.list")).unwrap();
 	let status = git(&repo, &["status", "--porcelain"]);
 	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
@@ -866,7 +889,8 @@ fn compares_a_base_with_every_change_in_the_working_tree_from_one_directory() {
 			.lines()
 			.find(|row| row.starts_with(&format!("| {name} |")))
 			.unwrap_or_else(|| panic!("no {name} in {table}"));
-		row.rsplit('|').nth(1).unwrap().trim().to_owned()
+		// The change, before any likely cause.
+		row.split('|').nth(4).unwrap().trim().to_owned()
 	};
 	// Both sides count from one working directory, whose path is in the count. A program's
 	// threads swole cannot see, so each count is sampled, and compares by its spread.
@@ -1108,6 +1132,143 @@ fn compares_a_selection_only_one_side_has() {
 	assert!(err.contains("neither HEAD nor the working tree has -p c"), "{err}");
 }
 
+/// A target that lists no benchmark, its `#[bench]`es all compiled out or of empty args, or a plain `main` as
+/// Criterion's before a rewrite, adds none and is named, on either side of a compare; a run
+/// left with no benchmark still fails.
+#[test]
+fn counts_a_target_that_lists_no_benchmark_as_none() {
+	let repo = scratch("empty-targets");
+	let cache = scratch("empty-targets-cache");
+	git(&repo, &["init", "--quiet"]);
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("Cargo.toml"),
+		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n",
+	)
+	.unwrap();
+	package(&repo, "a", "x", &[]);
+	let real = std::fs::read_to_string(repo.join("a/benches/x.rs")).unwrap();
+	let manifest = repo.join("a/Cargo.toml");
+	let mut toml = std::fs::read_to_string(&manifest).unwrap();
+	toml.push_str("\n[[bench]]\nname = \"none\"\nharness = false\n");
+	std::fs::write(&manifest, toml).unwrap();
+	std::fs::write(
+		repo.join("a/benches/none.rs"),
+		"#[cfg(any())]\n#[swole::bench]\nfn gone() {}\n\n#[swole::bench(args = Vec::<u32>::new())]\nfn absent(_: u32) {}\n\nfn main() {\n\tswole::main();\n}\n",
+	)
+	.unwrap();
+	// The base's `x` is a plain `main`, as a Criterion target's that prints nothing swole reads.
+	std::fs::write(repo.join("a/benches/x.rs"), "fn main() {}\n").unwrap();
+	git(&repo, &["add", "."]);
+	git(&repo, &["commit", "--quiet", "-m", "base"]);
+	std::fs::write(repo.join("a/benches/x.rs"), real).unwrap();
+	let run = |args: &[&str]| {
+		Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(args)
+			.current_dir(&repo)
+			.env("XDG_CACHE_HOME", &cache)
+			.env(
+				"CARGO_TARGET_DIR",
+				Path::new(env!("CARGO_TARGET_TMPDIR")).join("empty-targets-target"),
+			)
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.output()
+			.unwrap()
+	};
+	let named = |err: &str, target: &str| err.contains(&format!("benchmark target {target} lists no benchmark"));
+
+	let out = run(&["sim"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert!(named(&err, "none"), "{err}");
+	assert!(String::from_utf8_lossy(&out.stdout).contains("| a/benches/x.rs::spin |"));
+
+	// Both of the base's targets list none, so its benchmark is the head's alone.
+	let out = run(&["sim", "HEAD"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert!(named(&err, "x") && named(&err, "none"), "{err}");
+	let table = String::from_utf8(out.stdout).unwrap();
+	let row = table.lines().find(|row| row.starts_with("| a/benches/x.rs::spin |"));
+	assert!(row.is_some_and(|row| row.ends_with("| added |")), "{table}");
+
+	// A run of only targets that list none, alone or compared, measured nothing.
+	for args in [
+		&["sim", "--", "--bench", "none"][..],
+		&["sim", "HEAD", "--", "--bench", "none"],
+	] {
+		let out = run(args);
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success(), "{args:?}");
+		assert!(err.contains("no benchmark ran"), "{args:?}: {err}");
+	}
+}
+
+#[test]
+fn lists_benchmarks_without_running_a_setup_or_a_call() {
+	let repo = scratch("list");
+	git(&repo, &["init", "--quiet"]);
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("Cargo.toml"),
+		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n",
+	)
+	.unwrap();
+	package(&repo, "a", "x", &[]);
+	// Neither the setup nor the call can run, so a listing that ran either would fail.
+	std::fs::write(
+		repo.join("a/benches/x.rs"),
+		"fn boom(_: u64) -> u64 { panic!(\"set up\") }\n\n\
+		 #[swole::bench(args = [1, 2], setup = boom)]\nfn sized(_: u64) {}\n\n\
+		 #[swole::bench]\nfn plain() { panic!(\"called\") }\n\n\
+		 fn main() {\n\tswole::main();\n}\n",
+	)
+	.unwrap();
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["list", "--", "-p", "a"])
+		.current_dir(&repo)
+		.env(
+			"CARGO_TARGET_DIR",
+			Path::new(env!("CARGO_TARGET_TMPDIR")).join("list-target"),
+		)
+		.env("CARGO_NET_OFFLINE", "true")
+		.output()
+		.unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert_eq!(
+		String::from_utf8(out.stdout).unwrap(),
+		"a/benches/x.rs::plain\na/benches/x.rs::sized[1]\na/benches/x.rs::sized[2]\n"
+	);
+	// A job lists the same way, so its failure is the measured run's, not the listing's.
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["sim", "--", "-p", "a"])
+		.current_dir(&repo)
+		.env(
+			"CARGO_TARGET_DIR",
+			Path::new(env!("CARGO_TARGET_TMPDIR")).join("list-target"),
+		)
+		.env("CARGO_NET_OFFLINE", "true")
+		.env_remove("GITHUB_STEP_SUMMARY")
+		.output()
+		.unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success(), "{err}");
+	assert!(
+		err.contains("failed under Valgrind") && !err.contains("failed listing"),
+		"{err}"
+	);
+}
+
 #[cfg(target_env = "gnu")]
 #[test]
 fn detects_c11_threads_and_uncounted_or_late_workers() {
@@ -1220,4 +1381,128 @@ fn main() { swole::main(); }
 		instructions["lower"].is_number() && instructions["upper"].is_number(),
 		"{entry}"
 	);
+}
+
+/// A workspace at `dir` of one package, `a`, whose benchmark target `x` is built where its
+/// profile asks for no debuginfo.
+fn checkout(dir: &Path) {
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		dir.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		dir.join("Cargo.toml"),
+		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n\n[profile.bench]\ndebug = false\nstrip = true\n",
+	)
+	.unwrap();
+	package(dir, "a", "x", &[]);
+}
+
+/// swole in the checkout `dir` with `args`, offline.
+fn swole(dir: &Path, args: &[&str]) -> Output {
+	Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(args)
+		.current_dir(dir)
+		.env("CARGO_NET_OFFLINE", "true")
+		.env_remove("GITHUB_STEP_SUMMARY")
+		.output()
+		.unwrap()
+}
+
+/// The benchmark target `x`'s executable in the checkout `dir`.
+fn executable(dir: &Path) -> PathBuf {
+	let found: Vec<_> = std::fs::read_dir(dir.join("target/release/deps"))
+		.unwrap()
+		.map(|entry| entry.unwrap().path())
+		.filter(|path| {
+			path.extension().is_none()
+				&& path
+					.file_name()
+					.is_some_and(|name| name.to_string_lossy().starts_with("x-"))
+		})
+		.collect();
+	assert_eq!(found.len(), 1, "{found:?}");
+	found.into_iter().next().unwrap()
+}
+
+/// Every mode builds the benchmarks the same way, and the build records the workspace as
+/// `${workspace}`: switching modes recompiles nothing, and two checkouts at paths of different
+/// lengths build the same binary and count the same, whatever the profile asks for debuginfo.
+#[test]
+fn builds_one_binary_for_every_mode_whatever_the_checkout_path() {
+	let (first, second) = (
+		scratch("unified-a"),
+		scratch("unified-with-a-much-longer-checkout-path"),
+	);
+	let mut counts = Vec::new();
+	for dir in [&first, &second] {
+		checkout(dir);
+		let metrics = dir.join("metrics.json");
+		let out = swole(dir, &["sim", "--out", metrics.to_str().unwrap()]);
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		assert!(String::from_utf8_lossy(&out.stderr).contains("Compiling a "));
+		let metrics: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(metrics).unwrap()).unwrap();
+		counts.push(metrics["samples"][0]["metrics"].clone());
+	}
+	assert_eq!(counts[0], counts[1]);
+	assert_eq!(
+		std::fs::read(executable(&first)).unwrap(),
+		std::fs::read(executable(&second)).unwrap()
+	);
+	let bytes = std::fs::read(executable(&first)).unwrap();
+	let has = |needle: &str| bytes.windows(needle.len()).any(|window| window == needle.as_bytes());
+	assert!(has("${workspace}"));
+	assert!(!has(first.to_str().unwrap()));
+	// The line tables and the symbols stay where the profile asks for neither.
+	use object::Object;
+	let file = object::File::parse(&*bytes).unwrap();
+	assert!(file.section_by_name(".debug_line").is_some());
+	assert!(file.symbols().next().is_some());
+
+	// Callgrind names the benchmark's source file in what it dumps.
+	let profile = first.join("callgrind");
+	let status = Command::new("valgrind")
+		.args([
+			"--tool=callgrind",
+			"--instr-atstart=no",
+			"--dump-line=no",
+			"--compress-strings=no",
+		])
+		.arg(format!("--callgrind-out-file={}.%p", profile.display()))
+		.arg(executable(&first))
+		.env("SWOLE_BENCH", "a/benches/x.rs::spin")
+		.output()
+		.unwrap();
+	assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+	let dumped: String = std::fs::read_dir(&first)
+		.unwrap()
+		.map(|entry| entry.unwrap().path())
+		.filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("callgrind."))
+		.map(|path| std::fs::read_to_string(path).unwrap())
+		.collect();
+	assert!(dumped.contains("fl=${workspace}/a/benches/x.rs"), "{dumped}");
+
+	// Timing builds the same flags, and so does counting natively where the host can.
+	let out = swole(&first, &["bench"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	assert!(
+		!String::from_utf8_lossy(&out.stderr).contains("Compiling "),
+		"{}",
+		String::from_utf8_lossy(&out.stderr)
+	);
+	let out = swole(&first, &["quick"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	if out.status.success() {
+		assert!(!err.contains("Compiling "), "{err}");
+	} else {
+		assert!(err.contains("quick counts with perf counters, and"), "{err}");
+	}
+	let out = swole(&first, &["sim"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	assert!(!String::from_utf8_lossy(&out.stderr).contains("Compiling "));
+	// So does listing.
+	let out = swole(&first, &["list"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	assert!(!String::from_utf8_lossy(&out.stderr).contains("Compiling "));
 }
