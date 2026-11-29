@@ -567,12 +567,18 @@ fn configured(
 	let dir = dir
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-	// As Cargo finds its home: an empty CARGO_HOME is unset, and a relative one is from `dir`.
+	// As Cargo finds its home: an empty CARGO_HOME is unset, a relative one is from `dir`, and
+	// without HOME it is the account's.
 	let home = env
 		.get("CARGO_HOME")
 		.filter(|home| !home.is_empty())
 		.map(|home| dir.join(home))
-		.or_else(|| env.get("HOME").map(|home| Path::new(home).join(".cargo")));
+		.or_else(|| {
+			env.get("HOME")
+				.map(PathBuf::from)
+				.or_else(std::env::home_dir)
+				.map(|home| home.join(".cargo"))
+		});
 	let dirs = dir.ancestors().map(|dir| dir.join(".cargo")).chain(home);
 	for cargo in dirs {
 		// Where both are, Cargo reads `config` alone.

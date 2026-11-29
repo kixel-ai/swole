@@ -616,39 +616,30 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 		return cross(options, &config, &triples, &shared, &mut manifests);
 	}
 	let captures = cargo::Captures::create()?;
-	let link = captures.0.join(CAPTURE_LINK);
-	std::os::unix::fs::symlink(crate::perf::helper()?, &link)
-		.map_err(|e| format!("cannot link {}: {e}", link.display()))?;
-	let link = link.to_str().ok_or("the temporary directory's path is not UTF-8")?;
+	let helper = crate::perf::helper()?;
+	let helper = helper.to_str().ok_or("swole's own path is not UTF-8")?;
 	// Only the variables Cargo's config is found by matter, and none of them may be other than UTF-8.
 	let env: BTreeMap<String, String> = std::env::vars_os()
 		.filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
 		.collect();
 	let mut command = Command::new("cargo");
 	command.args(["test", "--message-format=json-render-diagnostics"]);
-	// The PATH Cargo is given, when a string runner needs it to find the capture helper.
-	let mut path = None;
 	for triple in &triples {
 		// The triple's own key on the command line wins over the environment's and every config
 		// file's, string, array, or `cfg`, and only this Cargo reads it, not one a build script
 		// runs. It takes the type a config file gives the key, since Cargo merges the two.
 		let runner = if cargo::string_runner(&absolute, &env, triple)? {
-			// Cargo splits a string on whitespace, which the capture directory's path may hold, so
-			// the helper is found through PATH by its name alone.
-			if path.is_none() {
-				let joined = std::env::join_paths(
-					std::iter::once(captures.0.clone())
-						.chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
-				)
-				.map_err(|e| {
-					format!("cannot add the capture directory to PATH, which {triple}'s string runner needs: {e}")
-				})?;
-				path = Some(joined);
+			// Cargo splits a string on whitespace, and finding swole by name would depend on the
+			// PATH Cargo's `[env]` may set.
+			if helper.contains(char::is_whitespace) {
+				return Err(format!(
+					"a config file sets {triple}'s runner as a string, which swole's path, {helper}, cannot go in: it holds whitespace"
+				));
 			}
-			toml::Value::from(format!("{CAPTURE_LINK} {} --target {triple}", cargo::CAPTURE))
+			toml::Value::from(format!("{helper} {} --target {triple}", cargo::CAPTURE))
 		} else {
 			toml::Value::Array(
-				[link, cargo::CAPTURE, "--target", triple]
+				[helper, cargo::CAPTURE, "--target", triple]
 					.into_iter()
 					.map(toml::Value::from)
 					.collect(),
@@ -658,9 +649,6 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 			"--config",
 			&format!("target.{}.runner={runner}", toml::Value::from(triple.as_str())),
 		]);
-	}
-	if let Some(path) = &path {
-		command.env("PATH", path);
 	}
 	command
 		.args(&shared)
@@ -695,16 +683,6 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 			));
 		}
 		let triple = launch.target.ok_or(format!("cargo launched {label} for no target"))?;
-		// The caller's PATH where swole's reached the test, not one Cargo's `[env]` set.
-		let mut env = launch.env;
-		if let Some(path) = &path
-			&& env.get("PATH").map(String::as_str) == path.to_str()
-		{
-			match std::env::var("PATH") {
-				Ok(path) => env.insert("PATH".to_owned(), path),
-				Err(_) => env.remove("PATH"),
-			};
-		}
 		if triples.len() > 1 {
 			label = format!("{label} ({triple})");
 		}
@@ -715,7 +693,7 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 				executable: artifact.executable,
 				runner: runners[&triple].clone(),
 				dir: launch.dir,
-				env,
+				env: launch.env,
 			},
 		});
 	}
@@ -780,9 +758,6 @@ fn cross(
 	}
 	Ok(binaries)
 }
-
-/// The name swole's capturing runner goes by in the capture directory.
-const CAPTURE_LINK: &str = "swole-capture";
 
 /// The environment variable that sets `triple`'s runner.
 fn runner_variable(triple: &str) -> String {
@@ -928,8 +903,9 @@ struct Attempt {
 	results: Vec<(String, Status, Duration)>,
 	/// The test running when the process ended or hung, with how long it ran.
 	running: Option<(String, Duration)>,
-	/// Whether a libtest run a test started on stdout never finished.
-	unclosed: bool,
+	/// Whether a libtest run the running test started opened on stdout, which may have hidden
+	/// its result.
+	nested: bool,
 	/// Whether the bound ran out.
 	timed_out: bool,
 	status: ExitStatus,
@@ -975,6 +951,7 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 	// How many libtest runs are open on stdout: this binary's, and those of children a test ran,
 	// such as the binary itself run again, whose lines are not this run's.
 	let mut depth = 0usize;
+	let mut nested = false;
 	let mut errors = Vec::new();
 	let mut timed_out = false;
 	let status = loop {
@@ -999,8 +976,9 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 						}
 						Event::Running => {
 							depth += 1;
-							if running.is_none() {
-								mark = now;
+							match running {
+								None => mark = now,
+								Some(_) => nested = depth > 1,
 							}
 						}
 						Event::Summary => depth = depth.saturating_sub(1),
@@ -1009,6 +987,7 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 						Event::Started(name) => {
 							if running.is_none() && depth <= 1 && tests.contains(&name) {
 								running = Some((name, now));
+								nested = false;
 								mark = now;
 							}
 						}
@@ -1043,7 +1022,7 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 	Ok(Attempt {
 		results,
 		running: running.map(|(name, start)| (name, start.elapsed())),
-		unclosed: depth > 1,
+		nested,
 		timed_out,
 		status,
 		elapsed: start.elapsed(),
@@ -1123,11 +1102,10 @@ fn run_batch(run: &Run, binary: &Binary, index: usize, tests: &[String]) -> Resu
 		if let Some((name, time)) = &attempt.running {
 			let why = if attempt.timed_out {
 				format!("ran past {timeout}, so it was killed")
-			} else if attempt.unclosed && attempt.status.success() {
-				// Its result came, if at all, among a run that never ended, which a result's line
-				// cannot be told apart from: a test should capture a libtest it runs.
-				"libtest's result for it was lost in the output of a libtest run it started, which never finished"
-					.to_owned()
+			} else if attempt.nested && attempt.status.success() {
+				// A nested run that never closed leaves the test's own result line looking like that
+				// run's.
+				"libtest's result for it was lost among the output of a libtest run it started that never finished: capture that run's stdout".to_owned()
 			} else {
 				format!("crashed: {}", process::describe(attempt.status))
 			};

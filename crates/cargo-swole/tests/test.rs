@@ -283,7 +283,7 @@ fn chains_the_configured_runner_and_signals_through_it() {
 	// A runner that passes SIGTERM on, as `simctl spawn` does.
 	std::fs::write(
 		&runner,
-		"#!/bin/sh\necho \"launch $*\" >> \"$FX_LOG\"\n\"$@\" &\nchild=$!\ntrap 'echo TERM >> \"$FX_LOG\"; kill -TERM $child' TERM\nwait $child\nstatus=$?\nwait $child 2>/dev/null\nexit $status\n",
+		"#!/bin/sh\necho \"launch $*\" >> \"$FX_LOG\"\necho \"path $PATH\" >> \"$FX_LOG\"\n\"$@\" &\nchild=$!\ntrap 'echo TERM >> \"$FX_LOG\"; kill -TERM $child' TERM\nwait $child\nstatus=$?\nwait $child 2>/dev/null\nexit $status\n",
 	)
 	.unwrap();
 	use std::os::unix::fs::PermissionsExt;
@@ -292,11 +292,16 @@ fn chains_the_configured_runner_and_signals_through_it() {
 	let host = String::from_utf8(rustc.stdout).unwrap();
 	let host = host.lines().find_map(|line| line.strip_prefix("host: ")).unwrap();
 	// A string, which an array swole set on the command line could not merge with, read from a
-	// directory below the workspace's root, as Cargo reads it.
+	// directory below the workspace's root, as Cargo reads it, beside a PATH Cargo forces on what
+	// it runs, which the test gets.
+	let path = format!("{}:/swole-forced", std::env::var("PATH").unwrap());
 	std::fs::create_dir_all(dir.join(".cargo")).unwrap();
 	std::fs::write(
 		dir.join(".cargo/config.toml"),
-		format!("[target.{host}]\nrunner = {:?}\n", runner.to_str().unwrap()),
+		format!(
+			"[target.{host}]\nrunner = {:?}\n\n[env]\nPATH = {{ value = {path:?}, force = true }}\n",
+			runner.to_str().unwrap()
+		),
 	)
 	.unwrap();
 	let out = swole(&dir.join("src"), &["--timeout", "2s", "a_passes", "b_hangs"])
@@ -314,6 +319,7 @@ fn chains_the_configured_runner_and_signals_through_it() {
 		log.contains(" --test-threads=1 --format=pretty --exact tests::a_passes\n"),
 		"{log}"
 	);
+	assert!(log.contains(&format!("path {path}\n")), "{log}");
 	assert!(
 		log.lines().any(|line| line == "TERM"),
 		"the runner never got SIGTERM:\n{log}"

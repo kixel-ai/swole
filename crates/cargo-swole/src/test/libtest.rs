@@ -63,7 +63,7 @@ impl Parser {
 		let mut events = Vec::new();
 		for &byte in bytes {
 			if byte == b'\n' {
-				let line = String::from_utf8_lossy(&std::mem::take(&mut self.line)).into_owned();
+				let line = plain(&std::mem::take(&mut self.line));
 				self.complete(line.trim_end_matches('\r'), &mut events);
 			} else if self.line.len() < MAX_KEPT {
 				self.line.push(byte);
@@ -71,7 +71,7 @@ impl Parser {
 		}
 		// libtest ends a start line only when its test ends.
 		if self.started.is_none()
-			&& let Some(name) = String::from_utf8_lossy(&self.line)
+			&& let Some(name) = plain(&self.line)
 				.strip_prefix("test ")
 				.and_then(|rest| rest.strip_suffix(" ... "))
 				.map(unmode)
@@ -128,6 +128,22 @@ impl Parser {
 			events.push(Event::Finished(name, status));
 		}
 	}
+}
+
+/// `line` as text, without the color a libtest run with `--color=always` adds: a test may run
+/// one into the same stdout.
+fn plain(line: &[u8]) -> String {
+	let mut text = Vec::with_capacity(line.len());
+	let mut bytes = line.iter();
+	while let Some(&byte) = bytes.next() {
+		if byte == 0x1b && bytes.as_slice().first() == Some(&b'[') {
+			// A control sequence runs to its final byte.
+			bytes.by_ref().skip(1).find(|byte| (0x40..=0x7e).contains(*byte));
+		} else {
+			text.push(byte);
+		}
+	}
+	String::from_utf8_lossy(&text).into_owned()
 }
 
 /// Whether `line` is libtest's `running N tests`, which a runner's own output may resemble.
@@ -244,6 +260,21 @@ running 1 test
 "
 			),
 			[Event::Running, Event::Running]
+		);
+	}
+
+	#[test]
+	fn reads_a_colored_run() {
+		let mut parser = Parser::default();
+		assert_eq!(
+			parser.feed(
+				b"running 1 test
+test a ... [32mok[0m
+
+test result: [32mok[0m. 1 passed
+"
+			),
+			[Event::Running, started("a"), finished("a", Status::Ok), Event::Summary]
 		);
 	}
 
