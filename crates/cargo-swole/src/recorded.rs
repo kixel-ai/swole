@@ -13,9 +13,10 @@ pub const UNIT: &str = "count";
 /// What a harness target prints before a recorded value, the counter's name, and the benchmark's.
 pub const RECORDED: &str = "swole recorded ";
 
-/// The names of measures swole reports outside a benchmark's measures, such as bench's time and
-/// the report's allocation churn, or in only some modes, which a counter takes in none.
-const RESERVED: [&str; 3] = ["time", "throughput", "alloc_churn"];
+/// The names a counter could take of measures swole reports in some mode, or outside a benchmark's
+/// measures, such as bench's time and the report's allocation churn, so a name one mode takes
+/// fails in all of them: every other measure's name holds a character no counter's may.
+const RESERVED: [&str; 4] = ["instructions", "time", "throughput", "alloc_churn"];
 
 /// The value, counter, and benchmark a `swole recorded ` line holds after its prefix.
 pub fn record(rest: &str) -> Result<(u64, &str, &str), String> {
@@ -82,6 +83,7 @@ pub fn distinct(name: &str, measures: &[Measure]) -> Result<(), String> {
 			continue;
 		}
 		let taken = RESERVED.contains(&measure.name.as_str())
+			|| crate::heap::MEASURES.iter().any(|(name, _)| *name == measure.name)
 			|| measures
 				.iter()
 				.enumerate()
@@ -225,7 +227,10 @@ mod tests {
 		assert!(distinct("a", &[ours.clone(), Measure::new("turns", 1.0, UNIT)]).is_ok());
 		let err = distinct("a", &[ours, Measure::new("instructions", 1.0, UNIT)]).unwrap_err();
 		assert!(err.contains("swole::Counter instructions"), "{err}");
-		assert!(distinct("a", &[Measure::new("time", 1.0, UNIT)]).is_err());
+		// Taken in another mode, or outside the measures, though not among these.
+		for name in ["time", "instructions", "alloc_count", "alloc_churn"] {
+			assert!(distinct("a", &[Measure::new(name, 1.0, UNIT)]).is_err(), "{name}");
+		}
 	}
 
 	#[test]

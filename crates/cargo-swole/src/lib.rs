@@ -1361,6 +1361,8 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 		details.extend(usage.measures(1));
 	}
 	details.extend(recorded::runs(&runs));
+	// Before any median, which takes a measure by its name, could merge a counter with swole's own.
+	recorded::distinct(label, &details)?;
 	Ok(vec![Found {
 		name: first.name,
 		count,
@@ -1438,10 +1440,13 @@ fn one(job: &Job, dir: &Path, preload: &Path) -> Measured {
 			let pid = name["callgrind.".len()..].split('.').next().unwrap_or_default();
 			preload::check(dir, pid, label)?;
 		}
-		measured.extend(found.into_iter().map(|benchmark| {
+		for benchmark in found {
 			let mut details = benchmark.costs.measures();
 			details.extend(recorded.remove(&benchmark.name).unwrap_or_default());
-			Found {
+			// Before any median, which takes a measure by its name, could merge a counter with
+			// swole's own.
+			recorded::distinct(&benchmark.name, &details)?;
+			measured.push(Found {
 				threaded: threads.get(&benchmark.name) == Some(&true),
 				watched: threads.contains_key(&benchmark.name),
 				throughput: declared.get(&benchmark.name).copied(),
@@ -1451,8 +1456,8 @@ fn one(job: &Job, dir: &Path, preload: &Path) -> Measured {
 				details,
 				allocs: None,
 				functions: benchmark.functions,
-			}
-		}));
+			});
+		}
 	}
 	match &job.expect {
 		Some(name) => match measured.as_slice() {
