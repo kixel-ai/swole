@@ -221,12 +221,12 @@ fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> {
 /// and debuginfo do not move with the path.
 const WORKSPACE: &str = "/workspace";
 
-/// The rustc flags every benchmark of every mode builds with, so one build serves them all: the
-/// cfg CodSpeed's crates take, and the symbols and debuginfo a profile names inlined functions
-/// by (`line-tables-only` drops the function entries that hold an inlined frame's name), which
-/// leave the code it times as it is, kept whatever its Cargo profile strips. As flags rather than
-/// the profile's settings, they leave what Cargo tells build scripts of the profile, such as
-/// `DEBUG`, as it is.
+/// The rustc flags every benchmark of every mode builds with after the environment's, so one
+/// build serves them all: the cfg CodSpeed's crates take, and the symbols and debuginfo a profile
+/// names inlined functions by (`line-tables-only` drops the function entries that hold an inlined
+/// frame's name), which leave the code it times as it is, kept whatever its Cargo profile strips
+/// and the environment sets. As flags rather than the profile's settings, they leave what Cargo
+/// tells build scripts of the profile, such as `DEBUG`, as it is.
 const FLAGS: &[&str] = &[CFG, "-Cdebuginfo=limited", "-Cstrip=none"];
 
 /// The flags that record the workspace at `root` as [`WORKSPACE`] in everything rustc writes, so
@@ -248,30 +248,51 @@ pub(crate) fn remap(root: &Path) -> Result<Vec<String>, String> {
 	Ok(flags)
 }
 
-/// Gives `cargo` the rustflags `ours`, after those the environment sets: Cargo takes one source
+/// The rustflags a build gives Cargo, around those the environment sets.
+pub(crate) struct Flags {
+	/// Flags before the environment's, which they give way to: rustc takes the last remap that
+	/// matches a path, so a remap here is only a default the caller's own overrides.
+	pub fallback: Vec<String>,
+	/// Flags after the environment's, which they override: rustc takes the last of a codegen flag
+	/// given twice.
+	pub last: Vec<String>,
+}
+
+impl Flags {
+	/// The flags in the order rustc reads them, around the environment's `env`.
+	fn around(&self, env: Vec<String>) -> Vec<String> {
+		[self.fallback.clone(), env, self.last.clone()].concat()
+	}
+}
+
+/// Gives `cargo` the rustflags `flags` around those the environment sets: Cargo takes one source
 /// of rustflags and ignores the rest, so they join the environment's, or else are the only flags
 /// there are. A config that sets its own is refused before anything builds, rather than one
-/// source silently replacing another. Rustc takes the last of a codegen flag given twice, so
-/// these follow the profile's. A remap of a directory the environment's flags already remap is
-/// left out, so the caller's choice of name stands.
+/// source silently replacing another.
 ///
-/// Every flag goes in `CARGO_ENCODED_RUSTFLAGS`, which splits on `\x1f` instead of whitespace,
-/// since a path with a space would otherwise split a remap in two.
+/// Every flag goes in `CARGO_ENCODED_RUSTFLAGS`, which splits on `\x1f` instead of spaces, since
+/// a path with a space would otherwise split a remap in two.
 pub(crate) fn rustflags(
 	cargo: &mut Command,
 	dir: &Path,
 	args: &[String],
 	env: &BTreeMap<String, String>,
-	ours: &[String],
+	flags: &Flags,
 ) -> Result<(), String> {
-	let flags: Vec<String> = if let Ok(flags) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
-		flags
+	let existing: Vec<String> = if let Ok(existing) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
+		existing
 			.split('\x1f')
 			.filter(|flag| !flag.is_empty())
 			.map(str::to_owned)
 			.collect()
-	} else if let Ok(flags) = std::env::var("RUSTFLAGS") {
-		flags.split_whitespace().map(str::to_owned).collect()
+	} else if let Ok(existing) = std::env::var("RUSTFLAGS") {
+		// As Cargo splits it: on spaces only, so a tab or newline inside a flag stays in it.
+		existing
+			.split(' ')
+			.map(str::trim)
+			.filter(|flag| !flag.is_empty())
+			.map(str::to_owned)
+			.collect()
 	} else {
 		if let Some(source) = configured(dir, args, env, Key::Rustflags)? {
 			return Err(format!(
@@ -281,44 +302,8 @@ pub(crate) fn rustflags(
 		}
 		Vec::new()
 	};
-	cargo.env("CARGO_ENCODED_RUSTFLAGS", append(flags, ours).join("\x1f"));
+	cargo.env("CARGO_ENCODED_RUSTFLAGS", flags.around(existing).join("\x1f"));
 	Ok(())
-}
-
-/// `flags` followed by `ours`, less each remap of a directory `flags` already remap.
-fn append(mut flags: Vec<String>, ours: &[String]) -> Vec<String> {
-	let remapped = remapped(&flags);
-	flags.extend(
-		ours.iter()
-			.filter(|flag| remap_from(flag).is_none_or(|from| !remapped.contains(&from)))
-			.cloned(),
-	);
-	flags
-}
-
-/// What a `--remap-path-prefix=<from>=<to>` flag remaps, if it is one.
-fn remap_from(flag: &str) -> Option<String> {
-	let (from, _) = flag.strip_prefix("--remap-path-prefix=")?.rsplit_once('=')?;
-	Some(from.to_owned())
-}
-
-/// What `flags` remap, in either form rustc takes: `--remap-path-prefix=<from>=<to>` or the two
-/// arguments `--remap-path-prefix <from>=<to>`.
-fn remapped(flags: &[String]) -> BTreeSet<String> {
-	let mut from = BTreeSet::new();
-	let mut flags = flags.iter();
-	while let Some(flag) = flags.next() {
-		let flag = if flag == "--remap-path-prefix" {
-			match flags.next() {
-				Some(value) => format!("--remap-path-prefix={value}"),
-				None => break,
-			}
-		} else {
-			flag.clone()
-		};
-		from.extend(remap_from(&flag));
-	}
-	from
 }
 
 /// How to build a workspace's benchmarks.
@@ -823,9 +808,11 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Vec<(Target, L
 		cargo.arg("--benches");
 	}
 	cargo.args(args).current_dir(dir).stdout(Stdio::piped());
-	let mut ours: Vec<String> = FLAGS.iter().map(|flag| (*flag).to_owned()).collect();
-	ours.extend(remap(workspace)?);
-	rustflags(&mut cargo, dir, args, &env, &ours)?;
+	let flags = Flags {
+		fallback: remap(workspace)?,
+		last: FLAGS.iter().map(|flag| (*flag).to_owned()).collect(),
+	};
+	rustflags(&mut cargo, dir, args, &env, &flags)?;
 	eprintln!("swole: building benchmarks in {}", dir.display());
 	let mut child = cargo.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
 	let stdout = child.stdout.take().expect("stdout is piped");
@@ -984,30 +971,21 @@ mod tests {
 	}
 
 	#[test]
-	fn leaves_out_a_remap_the_flags_already_make() {
-		let ours = |flags: &[&str]| flags.iter().map(|f| (*f).to_owned()).collect::<Vec<_>>();
-		let remap = ours(&["--remap-path-prefix=/w=/workspace", "--remap-path-prefix=/x=/workspace"]);
-		let extra = ours(&["-Cstrip=none"]);
-		let both = [remap.clone(), extra.clone()].concat();
-		// Neither form of the caller's remap of `/w` is repeated, and `/x` stays.
-		for existing in [
-			ours(&["--remap-path-prefix=/w=/src"]),
-			ours(&["--remap-path-prefix", "/w=/src"]),
-		] {
-			let merged = append(existing.clone(), &both);
-			assert_eq!(
-				merged,
-				[existing, ours(&["--remap-path-prefix=/x=/workspace", "-Cstrip=none"])].concat()
-			);
-		}
-		// A path with an `=` is remapped from all of it, to the last `=`'s right.
+	fn orders_flags_so_the_callers_remaps_win_and_swoles_codegen_does() {
+		let strings = |flags: &[&str]| flags.iter().map(|f| (*f).to_owned()).collect::<Vec<_>>();
+		let flags = Flags {
+			fallback: strings(&["--remap-path-prefix=/w/p=/workspace"]),
+			last: strings(&["-Cdebuginfo=limited"]),
+		};
 		assert_eq!(
-			remapped(&ours(&["--remap-path-prefix=/a=b=/c"])),
-			BTreeSet::from(["/a=b".to_owned()])
+			flags.around(strings(&["--remap-path-prefix=/w=/src", "-Cdebuginfo=2"])),
+			strings(&[
+				"--remap-path-prefix=/w/p=/workspace",
+				"--remap-path-prefix=/w=/src",
+				"-Cdebuginfo=2",
+				"-Cdebuginfo=limited"
+			])
 		);
-		// Other flags, even ones that look alike, stand.
-		let merged = append(ours(&["--cfg=x", "--remap-path-prefix"]), &both);
-		assert_eq!(merged, [ours(&["--cfg=x", "--remap-path-prefix"]), both].concat());
 	}
 
 	#[test]
