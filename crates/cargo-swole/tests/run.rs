@@ -527,6 +527,78 @@ fn counts_allocations_as_a_global_allocator_does() {
 	);
 }
 
+/// A benchmark's recorded counts, through each of a count's outputs: the table, `--report`, and
+/// `--out`, exact for a call alone and sampled for one another thread adds to, under sim, and
+/// under quick on a host that exposes perf counters.
+#[test]
+fn carries_recorded_counts_through_sim_and_quick() {
+	let dir = scratch("recorded");
+	let file = "crates/swole/benches/recorded.rs::";
+	for mode in ["sim", "quick"] {
+		let metrics = dir.join(format!("{mode}.json"));
+		let report = dir.join(format!("{mode}-report.json"));
+		let out = target(
+			"recorded",
+			&[
+				mode,
+				"--out",
+				metrics.to_str().unwrap(),
+				"--report",
+				report.to_str().unwrap(),
+				"--all-details",
+			],
+		)
+		.output()
+		.unwrap();
+		let err = String::from_utf8_lossy(&out.stderr);
+		if mode == "quick" && !out.status.success() && err.contains("quick counts with perf counters, and") {
+			continue;
+		}
+		assert!(out.status.success(), "{mode}: {err}");
+		let table = String::from_utf8(out.stdout).unwrap();
+		assert!(
+			table.contains(&format!("| {file}steady | turns | 3 |\n")),
+			"{mode}: {table}"
+		);
+		assert!(
+			table.contains(&format!("| {file}steady | turns/item | 0.750 count/item |\n")),
+			"{mode}: {table}"
+		);
+		let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(report).unwrap()).unwrap();
+		let head = |name: &str| report["benchmarks"][format!("{file}{name}")]["head"].clone();
+		assert_eq!(
+			head("steady")["turns"],
+			serde_json::json!({ "value": 3, "unit": "count" }),
+			"{mode}"
+		);
+		assert_eq!(head("steady")["passes"]["value"], 2, "{mode}");
+		assert_eq!(head("steady")["turns/item"]["value"], 0.75, "{mode}");
+		// Another thread ran, so the count is the median of several, each the same.
+		assert_eq!(
+			head("threaded")["worker_adds"],
+			serde_json::json!({ "value": 5, "unit": "count", "lower": 5, "upper": 5 }),
+			"{mode}"
+		);
+		assert!(head("steady").get("worker_adds").is_none(), "{mode}");
+		let metrics: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(metrics).unwrap()).unwrap();
+		let units = metrics["units"].as_object().unwrap();
+		let turns = units.keys().find(|name| name.starts_with("turns (")).unwrap();
+		assert_eq!(units[turns], "count");
+		let values = &metrics["samples"][0]["metrics"];
+		assert_eq!(
+			values[format!("{file}steady")][turns],
+			serde_json::json!({ "value": 3 }),
+			"{mode}"
+		);
+		let adds = units.keys().find(|name| name.starts_with("worker_adds (")).unwrap();
+		assert_eq!(
+			values[format!("{file}threaded")][adds],
+			serde_json::json!({ "value": 5, "lower_value": 5, "upper_value": 5 }),
+			"{mode}"
+		);
+	}
+}
+
 #[test]
 fn counts_each_harness_benchmark_alone_without_its_setup() {
 	let dir = scratch("harness");
@@ -973,9 +1045,10 @@ fn package(repo: &Path, name: &str, bench: &str, needs: &[&str]) {
 /// `rounds` on each call, neither inlined.
 fn codec(rounds: u64) -> String {
 	format!(
-		"#[inline(never)]\npub fn encode(n: u64) -> u64 {{\n\t(0..n).fold(0, |a, b| std::hint::black_box(a ^ b))\n}}\n\n\
-		 #[inline(never)]\npub fn decode(n: u64) -> u64 {{\n\t(0..n * {rounds}).fold(0, |a, b| std::hint::black_box(a + b))\n}}\n\n\
-		 #[inline(never)]\npub fn keep(n: u64) -> Vec<Box<u64>> {{\n\t(0..n * {rounds}).map(Box::new).collect()\n}}\n"
+		"pub const ROUNDS: u64 = {rounds};\n\n\
+		 #[inline(never)]\npub fn encode(n: u64) -> u64 {{\n\t(0..n).fold(0, |a, b| std::hint::black_box(a ^ b))\n}}\n\n\
+		 #[inline(never)]\npub fn decode(n: u64) -> u64 {{\n\t(0..n * ROUNDS).fold(0, |a, b| std::hint::black_box(a + b))\n}}\n\n\
+		 #[inline(never)]\npub fn keep(n: u64) -> Vec<Box<u64>> {{\n\t(0..n * ROUNDS).map(Box::new).collect()\n}}\n"
 	)
 }
 
@@ -998,7 +1071,8 @@ fn names_the_function_whose_work_changed_beside_each_changed_benchmark() {
 	std::fs::write(repo.join("a/src/lib.rs"), codec(1)).unwrap();
 	std::fs::write(
 		repo.join("a/benches/x.rs"),
-		"#[swole::bench]\nfn codec() -> u64 {\n\ta::encode(std::hint::black_box(1000)) + a::decode(std::hint::black_box(1000))\n}\n\n\
+		"static ROUNDS: swole::Counter = swole::Counter::new(\"rounds\");\n\n\
+		 #[swole::bench]\nfn codec() -> u64 {\n\tROUNDS.add(a::ROUNDS);\n\ta::encode(std::hint::black_box(1000)) + a::decode(std::hint::black_box(1000))\n}\n\n\
 		 #[swole::bench]\nfn steady() -> u64 {\n\ta::encode(std::hint::black_box(1000))\n}\n\n\
 		 #[swole::bench]\nfn kept() -> Vec<Box<u64>> {\n\ta::keep(std::hint::black_box(2))\n}\n\n\
 		 fn main() {\n\tswole::main();\n}\n",
@@ -1040,6 +1114,11 @@ fn names_the_function_whose_work_changed_beside_each_changed_benchmark() {
 		);
 	}
 	assert_eq!(rows("instructions").len(), 1, "{shifted}");
+	// What the benchmark recorded compares as any other measure does.
+	assert!(
+		stdout.contains("| a/benches/x.rs::codec | rounds | 1 | 3 | +200.00% |\n"),
+		"{stdout}"
+	);
 	assert!(
 		!shifted.contains("| a/benches/x.rs::steady | instructions |"),
 		"{shifted}"

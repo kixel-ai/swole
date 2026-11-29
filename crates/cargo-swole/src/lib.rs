@@ -57,6 +57,7 @@ mod offcpu;
 mod perf;
 mod preload;
 mod profile;
+mod recorded;
 mod sites;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -991,11 +992,15 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	if strict && counts.counts.is_empty() {
 		return Err("no benchmark ran".to_owned());
 	}
+	for name in counts.counts.keys() {
+		recorded::distinct(name, &counts.measures(name).unwrap_or_default())?;
+	}
 	Ok(counts)
 }
 
 /// Each measure of a benchmark's `samples`, the median of its values, with their least and most
-/// when it took more than one, so a measure the scheduler moves reads as its spread, not one draw.
+/// when it took more than one, or when a sample is itself a spread, such as quick's recorded counts
+/// whose passes disagreed, so a measure that moves reads as its spread, not one draw.
 /// A ratio of counters a sample may leave undefined, as a top-down split when neither of its pair
 /// counted, is kept only when every sample defines it; any other measure every sample must have.
 pub(crate) fn median(samples: &[Vec<Measure>]) -> Result<Vec<Measure>, String> {
@@ -1008,18 +1013,29 @@ pub(crate) fn median(samples: &[Vec<Measure>]) -> Result<Vec<Measure>, String> {
 	let mut measures = Vec::new();
 	'measure: for (name, unit) in names {
 		let mut values = Vec::with_capacity(samples.len());
+		// The least and most any sample held, its own spread included.
+		let mut bounds: Option<(f64, f64)> = None;
 		for details in samples {
 			match details.iter().find(|other| other.name == name) {
-				Some(other) => values.push(other.value),
+				Some(other) => {
+					values.push(other.value);
+					if let Some((least, most)) = other.spread {
+						bounds = Some(bounds.map_or((least, most), |(l, m)| (l.min(least), m.max(most))));
+					}
+				}
+				// A counter registers at its first add, so a run that never added to it lacks it.
+				None if unit == recorded::UNIT => values.push(0.0),
 				None if perf::derived(name) => continue 'measure,
 				None => return Err(format!("a sample lacks its {name}")),
 			}
 		}
 		values.sort_by(f64::total_cmp);
 		let mut median = Measure::new(name, values[values.len() / 2], unit);
-		if values.len() > 1 {
-			median.spread = Some((values[0], values[values.len() - 1]));
-		}
+		let (least, most) = (values[0], values[values.len() - 1]);
+		median.spread = match bounds {
+			Some((l, m)) => Some((least.min(l), most.max(m))),
+			None => (values.len() > 1).then_some((least, most)),
+		};
 		measures.push(median);
 	}
 	Ok(measures)
@@ -1345,10 +1361,12 @@ pub(crate) fn environment(
 fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf::Pass], threaded: bool) -> Measured {
 	let label = &job.label;
 	let mut every_thread = threaded;
-	let (values, first, libcs, throughput, trace) = 'count: loop {
+	let (values, first, libcs, throughput, runs, trace) = 'count: loop {
 		// Each pass's process read what the first did, so their traces join, starting from the first's.
 		let mut trace: Option<inputs::Trace> = None;
 		let mut values = Vec::new();
+		// Each pass's recorded counts, a process of its own counting the same call.
+		let mut runs = Vec::new();
 		let mut libcs: Vec<(String, Option<String>)> = Vec::new();
 		let mut first: Option<perf::Reading> = None;
 		let mut throughput = None;
@@ -1400,6 +1418,13 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 				}
 				Some(_) => {}
 			}
+			let mut recorded = recorded::parse(&text).map_err(|err| format!("{label}: {err}"))?;
+			runs.push(
+				job.expect
+					.as_ref()
+					.and_then(|name| recorded.remove(name))
+					.unwrap_or_default(),
+			);
 			let mut readings = perf::readings(&text, pass.len()).map_err(|err| format!("{label}: {err}"))?;
 			let reading = match (&job.expect, readings.len()) {
 				(Some(name), 1) if readings[0].name == *name => readings.remove(0),
@@ -1450,6 +1475,7 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 			first.expect("a host that counts has a pass"),
 			libcs,
 			throughput,
+			runs,
 			trace.expect("a host that counts has a pass"),
 		);
 	};
@@ -1467,6 +1493,9 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 	if let Some(usage) = first.usage {
 		details.extend(usage.measures(1));
 	}
+	details.extend(recorded::runs(&runs));
+	// Before any median, which takes a measure by its name, could merge a counter with swole's own.
+	recorded::distinct(label, &details)?;
 	Ok(vec![Found {
 		name: first.name,
 		count,
@@ -1517,13 +1546,15 @@ fn one(job: &Job, dir: &Path, preload: &Path) -> Measured {
 	let status = valgrind.status().map_err(|e| format!("cannot run valgrind: {e}"))?;
 	if !status.success() {
 		return Err(format!(
-			"{label} failed under Valgrind ({status}); its output is in {}",
+			"{label} failed under Valgrind ({status}){}; its output is in {}",
+			reason(&dir.join("stderr")),
 			dir.display()
 		));
 	}
 	let stdout = printed(&dir.join("stdout"))?;
 	let threads = perf::threads(&stdout);
 	let declared = metrics::Throughput::declared(&stdout).map_err(|err| format!("{label}: {err}"))?;
+	let mut recorded = recorded::parse(&stdout).map_err(|err| format!("{label}: {err}"))?;
 	let mut measured = Vec::new();
 	let mut entries: Vec<_> = std::fs::read_dir(dir)
 		.map_err(|e| format!("cannot read {}: {e}", dir.display()))?
@@ -1548,19 +1579,26 @@ fn one(job: &Job, dir: &Path, preload: &Path) -> Measured {
 			preload::check(dir, pid, label)?;
 			pids.push(pid.to_owned());
 		}
-		measured.extend(found.into_iter().map(|benchmark| Found {
-			threaded: threads.get(&benchmark.name) == Some(&true),
-			watched: threads.contains_key(&benchmark.name),
-			throughput: declared.get(&benchmark.name).copied(),
-			name: benchmark.name,
-			count: benchmark.costs.ir(),
-			libc: None,
-			details: benchmark.costs.measures(),
-			allocs: None,
-			functions: benchmark.functions,
-			stacks: benchmark.stacks,
-			inputs: inputs::Trace::default(),
-		}));
+		for benchmark in found {
+			let mut details = benchmark.costs.measures();
+			details.extend(recorded.remove(&benchmark.name).unwrap_or_default());
+			// Before any median, which takes a measure by its name, could merge a counter with
+			// swole's own.
+			recorded::distinct(&benchmark.name, &details)?;
+			measured.push(Found {
+				threaded: threads.get(&benchmark.name) == Some(&true),
+				watched: threads.contains_key(&benchmark.name),
+				throughput: declared.get(&benchmark.name).copied(),
+				name: benchmark.name,
+				count: benchmark.costs.ir(),
+				libc: None,
+				details,
+				allocs: None,
+				functions: benchmark.functions,
+				stacks: benchmark.stacks,
+				inputs: inputs::Trace::default(),
+			});
+		}
 	}
 	// Every process of the job read what its benchmarks depend on, a shell's as a program's.
 	let pids: Vec<&str> = pids.iter().map(String::as_str).collect();
@@ -1581,6 +1619,11 @@ fn one(job: &Job, dir: &Path, preload: &Path) -> Measured {
 		},
 		None if measured.is_empty() => return Err(format!("{label} measured no benchmark")),
 		None => {}
+	}
+	if let Some(name) = recorded.keys().next() {
+		return Err(format!(
+			"{label} recorded counts of {name}, which Valgrind counted nothing of"
+		));
 	}
 	Ok(measured)
 }
@@ -1612,6 +1655,17 @@ mod tests {
 			assert_eq!(measures[0].spread, Some((1.0, 3.0)));
 		}
 		assert!(median(&[vec![counter(1.0), split(5.0)], vec![split(6.0)]]).is_err());
+		// A lone sample that is itself a spread, as quick's passes that disagreed on a recorded
+		// count give, stays one, and widens a median of several.
+		let spread = |value, spread| Measure {
+			spread,
+			..Measure::new("turns", value, recorded::UNIT)
+		};
+		let lone = median(&[vec![spread(5.0, Some((3.0, 5.0)))]]).unwrap();
+		assert_eq!(lone[0].spread, Some((3.0, 5.0)));
+		let several = median(&[vec![spread(5.0, Some((3.0, 5.0)))], vec![spread(4.0, None)]]).unwrap();
+		assert_eq!(several[0].spread, Some((3.0, 5.0)));
+		assert_eq!(median(&[vec![spread(5.0, None)]]).unwrap()[0].spread, None);
 	}
 
 	#[test]
