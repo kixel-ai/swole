@@ -256,7 +256,8 @@ fn times_each_harness_benchmark() {
 			assert!((0.1..10.0).contains(&clock), "{alone}");
 			assert!(alone.get("estimated clock:u").is_none(), "{alone}");
 		} else if pass(&["cycles:u"]) {
-			// The estimate divides by user time, so it is withheld when a sample's may have been zero.
+			// User time is counted in scheduler ticks, so on a loaded host a sample can see none,
+			// and a clock over a user time that may be zero is unbounded, so none is estimated.
 			let user = &alone["user time"];
 			if user.get("lower").unwrap_or(&user["value"]).as_f64().unwrap() > 0.0 {
 				assert_eq!(alone["estimated clock:u"]["unit"], "GHz", "{alone}");
