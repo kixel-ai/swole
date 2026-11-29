@@ -175,22 +175,23 @@ fn inert(path: &Path) -> bool {
 struct Inputs {
 	/// Each file a build read, with the packages it was a build of.
 	read: BTreeMap<PathBuf, BTreeSet<String>>,
-	/// The packages some build of which left dep-info, so whose inputs are all in `read`.
-	seen: BTreeSet<String>,
+	/// The benchmark targets, by root source file, some build of which left dep-info, so whose inputs
+	/// are all in `read`.
+	seen: BTreeSet<PathBuf>,
 }
 
 /// The workspace members whose benchmarks the `changed` files, relative to the repository at
 /// `top`, can move: those a file lies under or an earlier build of `inputs` read it into, and
 /// everything that depends on them. Whatever a change might reach that no package confines, such
 /// as the root manifest, the lockfile, a build script, or a file no package owns, reaches all, and
-/// so does any change while a package of `candidates` has no earlier build to show it reads
-/// nothing of it.
+/// so does any change while a benchmark target of `candidates`, by package, has no earlier build
+/// to show it reads nothing of it.
 fn affected(
 	members: &Members,
 	top: &Path,
 	changed: &BTreeSet<PathBuf>,
 	inputs: &Inputs,
-	candidates: &BTreeSet<String>,
+	candidates: &BTreeMap<String, Vec<PathBuf>>,
 ) -> Affected {
 	let mut hit = BTreeSet::new();
 	let mut code = false;
@@ -225,15 +226,20 @@ fn affected(
 				"is in {package}, a procedural macro, which runs in other builds"
 			));
 		}
-		let included = inputs.read.get(&file);
-		hit.extend(included.into_iter().flatten().cloned());
-		code |= included.is_some() || !inert(path);
+		// What reads a file, or a directory above it, which a `rerun-if-changed` may watch.
+		let included: Vec<&String> = file
+			.ancestors()
+			.filter_map(|ancestor| inputs.read.get(ancestor))
+			.flatten()
+			.collect();
+		hit.extend(included.iter().map(|name| (*name).clone()));
+		code |= !included.is_empty() || !inert(path);
 		match deepest(members, &file) {
 			_ if inert(path) => {}
 			Some(package) => {
 				hit.insert(package.clone());
 			}
-			None if included.is_some() || file.extension().is_some_and(|extension| extension == "md") => {}
+			None if !included.is_empty() || file.extension().is_some_and(|extension| extension == "md") => {}
 			None => return all("is outside every package, and no earlier build is known to read it".to_owned()),
 		}
 	}
@@ -253,12 +259,11 @@ fn affected(
 		}
 	}
 	if code
-		&& let Some(blind) = candidates
-			.iter()
-			.find(|name| !hit.contains(*name) && !inputs.seen.contains(*name))
-	{
+		&& let Some((name, _)) = candidates.iter().find(|(name, sources)| {
+			!hit.contains(*name) && sources.iter().any(|src| !inputs.seen.contains(&normalize(src)))
+		}) {
 		return Affected::All(format!(
-			"no earlier build of {blind} shows what it reads, so a change elsewhere may reach it (any full run records it)"
+			"no earlier build of a benchmark of {name} shows what it reads, so a change elsewhere may reach it (any full run records it)"
 		));
 	}
 	Affected::Packages(hit)
@@ -305,7 +310,15 @@ fn inputs(members: &Members) -> Inputs {
 		let Some(owner) = inputs.first().and_then(|root| deepest(members, root)) else {
 			continue;
 		};
-		found.seen.insert(owner.clone());
+		// Only a benchmark target's own build lists what it reads.
+		if let Some(root) = inputs.first()
+			&& members.packages[owner]
+				.benches
+				.values()
+				.any(|src| normalize(src) == *root)
+		{
+			found.seen.insert(root.clone());
+		}
 		for input in inputs {
 			if input.starts_with(&members.root) {
 				found.read.entry(input).or_default().insert(owner.clone());
@@ -466,7 +479,11 @@ pub(crate) fn apply(options: &mut Options) -> Result<bool, String> {
 		.and_then(|here| here.canonicalize())
 		.map_err(|e| format!("cannot resolve the working directory: {e}"))?;
 	for written in [&options.out, &options.report].into_iter().flatten() {
-		if let Ok(path) = here.join(written).strip_prefix(&top) {
+		// Only a file Git does not track: a checked-in one may be an input.
+		if let Ok(path) = here.join(written).strip_prefix(&top)
+			&& let Some(name) = path.to_str()
+			&& git(&top, &["ls-files", "--error-unmatch", "--", name]).is_err()
+		{
 			paths.remove(path);
 		}
 	}
@@ -488,10 +505,18 @@ pub(crate) fn apply(options: &mut Options) -> Result<bool, String> {
 		}
 	};
 	// The benchmark targets Cargo builds, by package; a `--bench` names which.
+	let dashes = args
+		.iter()
+		.position(|arg| *arg == Arg::Other("--".to_owned()))
+		.unwrap_or(args.len());
+	let every = args[..dashes]
+		.iter()
+		.any(|arg| matches!(arg, Arg::Other(flag) if ["--benches", "--all-targets"].contains(&flag.as_str())));
+	// Cargo builds every target when asked for all of them, whatever `--bench` names beside.
 	let named: BTreeSet<&str> = args
 		.iter()
 		.filter_map(|arg| match arg {
-			Arg::Bench(name) => Some(name.as_str()),
+			Arg::Bench(name) if !every => Some(name.as_str()),
 			_ => None,
 		})
 		.collect();
@@ -507,8 +532,7 @@ pub(crate) fn apply(options: &mut Options) -> Result<bool, String> {
 			(!sources.is_empty()).then_some((name, sources))
 		})
 		.collect();
-	let candidates: BTreeSet<String> = targets.keys().cloned().collect();
-	match affected(&members, &top, &paths, &inputs(&members), &candidates) {
+	match affected(&members, &top, &paths, &inputs(&members), &targets) {
 		Affected::All(why) => {
 			eprintln!("swole: scope: the whole suite: {why}");
 			Ok(true)
@@ -803,7 +827,7 @@ mod tests {
 			read: includes.clone(),
 			seen: BTreeSet::new(),
 		};
-		affected(&members(), Path::new("/w"), &changed, &inputs, &BTreeSet::new())
+		affected(&members(), Path::new("/w"), &changed, &inputs, &BTreeMap::new())
 	}
 
 	fn packages(names: &[&str]) -> Affected {
@@ -861,22 +885,36 @@ mod tests {
 	}
 
 	#[test]
-	fn a_package_no_build_has_shown_to_read_nothing_of_a_change_leaves_the_whole_suite() {
+	fn a_benchmark_no_build_has_shown_to_read_nothing_of_a_change_leaves_the_whole_suite() {
 		let changed = BTreeSet::from([PathBuf::from("crates/solo/src/lib.rs")]);
-		let candidates = BTreeSet::from(["solo".to_owned(), "two".to_owned()]);
+		let src = PathBuf::from("/w/crates/two/benches/b.rs");
+		let candidates = BTreeMap::from([
+			("solo".to_owned(), vec![PathBuf::from("/w/crates/solo/benches/b.rs")]),
+			("two".to_owned(), vec![src.clone()]),
+		]);
 		let mut inputs = Inputs::default();
+		inputs.seen.insert(PathBuf::from("/w/crates/solo/benches/b.rs"));
 		let run = |inputs: &Inputs, changed: &BTreeSet<PathBuf>| {
 			affected(&members(), Path::new("/w"), changed, inputs, &candidates)
 		};
-		// `two` has no dep-info, so may `#[path]` the file `solo` holds.
-		assert!(matches!(run(&inputs, &changed), Affected::All(why) if why.contains("no earlier build of two")));
-		inputs.seen.insert("two".to_owned());
+		// `two`'s benchmark has no dep-info, so may `#[path]` the file `solo` holds.
+		assert!(matches!(run(&inputs, &changed), Affected::All(why) if why.contains("benchmark of two")));
+		inputs.seen.insert(src);
 		assert_eq!(run(&inputs, &changed), packages(&["solo"]));
 		// A document that holds no code leaves the benchmarks as they were.
 		inputs.seen.clear();
 		assert_eq!(
 			run(&inputs, &BTreeSet::from([PathBuf::from("README.md")])),
 			packages(&[])
+		);
+	}
+
+	#[test]
+	fn a_directory_a_build_script_watches_covers_what_is_under_it() {
+		let includes = BTreeMap::from([(PathBuf::from("/w/shared/assets"), BTreeSet::from(["solo".to_owned()]))]);
+		assert_eq!(
+			hit(&["shared/assets/table.bin"], &includes),
+			packages(&["one", "shared", "solo", "two"])
 		);
 	}
 
@@ -898,7 +936,7 @@ mod tests {
 			Path::new("/w"),
 			&changed,
 			&Inputs::default(),
-			&BTreeSet::new(),
+			&BTreeMap::new(),
 		);
 		assert!(matches!(all, Affected::All(why) if why.contains("procedural macro")));
 	}

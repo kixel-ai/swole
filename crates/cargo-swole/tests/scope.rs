@@ -80,12 +80,12 @@ impl Fixture {
 		write(&root, "one/src/setup.rs", "pub fn fixture() {}\n");
 		write(&root, "one/benches/only.rs", "fn main() {}\n");
 		// What an earlier build leaves: each benchmark package's dep-info, naming the files it read.
-		for package in ["one", "two", "solo"] {
+		for (package, bench) in [("one", "b"), ("one", "only"), ("two", "b"), ("solo", "b")] {
 			let deps = root.join("target/debug/deps");
 			write(
 				&deps,
-				&format!("b-{package}.d"),
-				&format!("/x/b: {package}/benches/b.rs {package}/src/lib.rs\n"),
+				&format!("{bench}-{package}.d"),
+				&format!("/x/b: {package}/benches/{bench}.rs {package}/src/lib.rs\n"),
 			);
 		}
 		let bin = root.join("bin");
@@ -258,4 +258,16 @@ fn a_file_an_earlier_run_wrote_is_no_change() {
 	let (out, _) = fixture.sim(&["--since", "HEAD", "--out", "metrics.json"]);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(err.contains("nothing differs from the base"), "{err}");
+}
+
+#[test]
+fn a_tracked_file_named_as_the_output_is_still_a_change() {
+	let fixture = Fixture::new("scope-out-tracked");
+	write(&fixture.root, "metrics.json", "{}\n");
+	git(&fixture.root, &["add", "-f", "metrics.json"]);
+	git(&fixture.root, &["commit", "-qm", "metrics"]);
+	write(&fixture.root, "metrics.json", "{\"a\":1}\n");
+	let (out, _) = fixture.sim(&["--since", "HEAD", "--out", "metrics.json"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!err.contains("nothing differs from the base"), "{err}");
 }
