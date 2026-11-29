@@ -690,6 +690,12 @@ pub mod __private {
 		}
 	}
 
+	/// Calls `amount` with a clone of a case's argument, which gives a closure such as `|s| s.len()`
+	/// its parameter's type, as calling the closure directly would not.
+	pub fn amount<A: Clone, N>(arg: &A, amount: impl FnOnce(A) -> N) -> N {
+		amount(arg.clone())
+	}
+
 	inventory::collect!(Bench);
 
 	impl Bench {
