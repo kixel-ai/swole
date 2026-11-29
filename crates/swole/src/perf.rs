@@ -685,3 +685,45 @@ fn read(fd: &OwnedFd) -> Result<u64, String> {
 	}
 	Ok(count)
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::io::Write;
+
+	/// A descriptor that reads as a counter's `[count, enabled, running]`, or `bytes` short of them.
+	fn counter(bytes: &[u8]) -> OwnedFd {
+		let (reader, mut writer) = std::io::pipe().unwrap();
+		writer.write_all(bytes).unwrap();
+		reader.into()
+	}
+
+	fn record(count: u64, enabled: u64, running: u64) -> Vec<u8> {
+		[count, enabled, running]
+			.into_iter()
+			.flat_map(u64::to_ne_bytes)
+			.collect()
+	}
+
+	#[test]
+	fn a_counter_that_counted_the_whole_time_is_read() {
+		assert_eq!(read(&counter(&record(1234, 500, 500))), Ok(1234));
+	}
+
+	#[test]
+	fn a_multiplexed_counter_fails_the_run_instead_of_scaling() {
+		// Ran part of the time it was enabled, as one shared among more events than the PMU holds.
+		let err = read(&counter(&record(1234, 500, 499))).unwrap_err();
+		assert!(
+			err.contains("multiplexed") && err.contains("499 ns of the 500 ns"),
+			"{err}"
+		);
+		// On a CPU of another PMU, so it ran none of it.
+		assert!(read(&counter(&record(0, 500, 0))).is_err());
+	}
+
+	#[test]
+	fn a_short_read_fails() {
+		assert!(read(&counter(&record(1, 2, 2)[..16])).is_err());
+	}
+}

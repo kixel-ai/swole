@@ -1795,4 +1795,37 @@ mod tests {
 		assert!(Options::parse(&args(&["--program", "a"]), Mode::Bench, false).is_err());
 		assert!(Options::parse(&args(&["--jobs", "2"]), Mode::Bench, false).is_err());
 	}
+
+	/// Options a user's `VALGRIND_OPTS` or `.valgrindrc` hold would move a count the fingerprint
+	/// never sees, so Valgrind reads none of them: a log file they name is never written.
+	#[test]
+	fn valgrind_reads_no_options_from_its_environment_or_directory() {
+		let dir = std::env::temp_dir().join(format!("swole-valgrindrc-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(
+			dir.join(".valgrindrc"),
+			format!("--log-file={}\n", dir.join("rc.log").display()),
+		)
+		.unwrap();
+		let output = valgrind(Dump::Function)
+			.unwrap()
+			.arg("true")
+			.current_dir(&dir)
+			.env("VALGRIND_OPTS", format!("--log-file={}", dir.join("env.log").display()))
+			.output()
+			.unwrap();
+		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+		// It did run Callgrind, which writes a profile into its directory.
+		let written: Vec<_> = std::fs::read_dir(&dir)
+			.unwrap()
+			.map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+			.collect();
+		assert!(
+			written.iter().any(|name| name.starts_with("callgrind.out")),
+			"{written:?}"
+		);
+		assert!(!written.iter().any(|name| name.ends_with(".log")), "{written:?}");
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
 }
