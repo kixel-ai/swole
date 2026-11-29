@@ -20,6 +20,7 @@ use cargo_platform::{Cfg, CfgExpr};
 use serde_json::Value;
 
 use crate::Job;
+use crate::fingerprint::HostFlags;
 
 /// The cfg CodSpeed's compatibility crates take to run each benchmark once around its hooks.
 const CFG: &str = "--cfg=codspeed";
@@ -278,14 +279,14 @@ impl Flags {
 /// a path with a space would otherwise split a remap in two.
 ///
 /// Returns the flags the host gave the build (the ones that are not `flags`), which can move a
-/// count and so enter its fingerprint.
+/// count and so enter its fingerprint, with what `rustc` resolves them to.
 pub(crate) fn rustflags(
 	cargo: &mut Command,
 	dir: &Path,
 	args: &[String],
 	env: &BTreeMap<String, String>,
 	flags: &Flags,
-) -> Result<Vec<String>, String> {
+) -> Result<HostFlags, String> {
 	let existing: Vec<String> = if let Some(existing) = env.get("CARGO_ENCODED_RUSTFLAGS") {
 		existing
 			.split('\x1f')
@@ -304,7 +305,50 @@ pub(crate) fn rustflags(
 		config_rustflags(dir, args, env)?
 	};
 	cargo.env("CARGO_ENCODED_RUSTFLAGS", flags.around(existing.clone()).join("\x1f"));
-	Ok(existing)
+	let resolved = resolved(dir, args, env, &existing)?;
+	Ok(HostFlags {
+		flags: existing,
+		resolved,
+	})
+}
+
+/// What `rustc` makes of host-given `flags` that a count can depend on but the flags' text does
+/// not say: the target features it enables and, for `-C target-cpu=native`, the CPU it names,
+/// both read from the real CPU, which Valgrind's CPUID (the fingerprint's `cpu`) only partly
+/// presents (no AVX-512, for one). `rustc` runs outside Valgrind, as the build does; none run
+/// unless a flag sets a `target-cpu` or `target-feature`.
+fn resolved(
+	dir: &Path,
+	args: &[String],
+	env: &BTreeMap<String, String>,
+	flags: &[String],
+) -> Result<Vec<String>, String> {
+	if !flags
+		.iter()
+		.any(|flag| flag.contains("target-cpu") || flag.contains("target-feature"))
+	{
+		return Ok(Vec::new());
+	}
+	let target = build_target(dir, args, env, &config(dir, args, env)?)?;
+	let mut probe = vec!["--print", "cfg", "--target", &target];
+	probe.extend(flags.iter().map(String::as_str));
+	let mut resolved: Vec<String> = rustc(dir, env, &probe)?
+		.lines()
+		.filter(|line| line.starts_with("target_feature="))
+		.map(str::to_owned)
+		.collect();
+	resolved.sort();
+	if flags.iter().any(|flag| flag.contains("target-cpu=native")) {
+		// `native - Select the CPU of the current host (currently znver4).`
+		probe[1] = "target-cpus";
+		let cpus = rustc(dir, env, &probe)?;
+		let cpu = cpus
+			.lines()
+			.find_map(|line| line.split("(currently ").nth(1)?.strip_suffix(").")?.into())
+			.ok_or("rustc --print target-cpus names no CPU for native")?;
+		resolved.insert(0, format!("target-cpu={cpu}"));
+	}
+	Ok(resolved)
 }
 
 /// How to build a workspace's benchmarks.
@@ -326,7 +370,7 @@ struct Discovered {
 	root: PathBuf,
 	listed: Vec<Listed>,
 	/// The rustflags the host gave the build, which the benchmarks' counts depend on.
-	rustflags: Vec<String>,
+	rustflags: HostFlags,
 }
 
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
@@ -1058,7 +1102,7 @@ type Targets = Vec<(Target, Launch)>;
 /// Builds every benchmark target with CodSpeed's cfg, as `cargo codspeed build` does, and
 /// returns each with how Cargo launches it: `cargo bench` runs each through this executable as
 /// its runner, which records the launch rather than running it.
-fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<(Targets, Vec<String>), String> {
+fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<(Targets, HostFlags), String> {
 	let exe = crate::perf::helper()?;
 	let exe = exe.to_str().ok_or("swole's own path is not UTF-8")?;
 	// A launch's environment holds whatever secrets the caller exported, so it goes to a
@@ -1750,14 +1794,73 @@ mod tests {
 			"--remap-path-prefix=/w/p=/workspace\x1f-Ctarget-cpu=native\x1f--remap-path-prefix=/w=/src\x1f-Cdebuginfo=limited"
 		);
 		// What the host gave, which the fingerprint holds, is none of swole's own.
-		assert_eq!(given, ["-Ctarget-cpu=native", "--remap-path-prefix=/w=/src"]);
+		assert_eq!(given.flags, ["-Ctarget-cpu=native", "--remap-path-prefix=/w=/src"]);
 		// Cargo ignores its configuration where the environment sets rustflags, so swole does too.
 		let (set_flags, given) = set(&[("RUSTFLAGS", "--cfg=env")]);
 		assert_eq!(
 			set_flags,
 			"--remap-path-prefix=/w/p=/workspace\x1f--cfg=env\x1f-Cdebuginfo=limited"
 		);
-		assert_eq!(given, ["--cfg=env"]);
+		assert_eq!(given.flags, ["--cfg=env"]);
+		assert!(given.resolved.is_empty());
+	}
+
+	/// A `RUSTC` that prints the CPU and target features in `features` beside it, as a host whose
+	/// real CPU has them would.
+	#[cfg(unix)]
+	fn fake_rustc(fixture: &Fixture, cpu: &str, features: &[&str]) -> BTreeMap<String, String> {
+		use std::os::unix::fs::PermissionsExt;
+		let script = fixture.root.join("rustc");
+		let cfg: String = features
+			.iter()
+			.map(|f| format!("echo 'target_feature=\"{f}\"'\n"))
+			.collect();
+		let text = format!(
+			"#!/bin/sh\ncase \"$*\" in\n*-vV*) echo 'host: x86_64-unknown-linux-gnu';;\n\
+			 *target-cpus*) echo '    native - Select the CPU of the current host (currently {cpu}).';;\n\
+			 *'--print cfg'*) echo 'unix'\n{cfg};;\nesac\n"
+		);
+		std::fs::write(&script, text).unwrap();
+		std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+		fixture.env(&[
+			("RUSTC", script.to_str().unwrap()),
+			("RUSTFLAGS", "-Ctarget-cpu=native"),
+		])
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn resolves_the_features_a_flag_selects_against_the_real_cpu() {
+		let fixture = Fixture::new(&[]);
+		let flags = Flags {
+			fallback: Vec::new(),
+			last: Vec::new(),
+		};
+		let given = |env: &BTreeMap<String, String>| {
+			rustflags(&mut Command::new("cargo"), &fixture.dir(), &[], env, &flags).unwrap()
+		};
+		// One flag, two hosts: the same text resolves to what each one's CPU has.
+		let avx512 = given(&fake_rustc(&fixture, "icelake-server", &["avx2", "avx512f"]));
+		let avx2 = given(&fake_rustc(&fixture, "skylake", &["avx2"]));
+		assert_eq!(avx512.flags, avx2.flags);
+		assert_eq!(
+			avx512.resolved,
+			[
+				"target-cpu=icelake-server",
+				"target_feature=\"avx2\"",
+				"target_feature=\"avx512f\""
+			]
+		);
+		assert_eq!(avx2.resolved, ["target-cpu=skylake", "target_feature=\"avx2\""]);
+		let label = |flags: &HostFlags| crate::fingerprint::Fingerprint::example().with_rustflags(flags).label();
+		assert_ne!(label(&avx512), label(&avx2));
+		// A flag that selects neither runs no `rustc`: this one cannot run.
+		let mut env = fixture.env(&[("RUSTC", "/nonexistent/rustc"), ("RUSTFLAGS", "--cfg=a")]);
+		assert!(given(&env).resolved.is_empty());
+		// An explicit CPU resolves its features but not the host's CPU, which it does not use.
+		env = fake_rustc(&fixture, "skylake", &["avx2"]);
+		env.insert("RUSTFLAGS".to_owned(), "-Ctarget-feature=+avx2".to_owned());
+		assert_eq!(given(&env).resolved, ["target_feature=\"avx2\""]);
 	}
 
 	#[test]

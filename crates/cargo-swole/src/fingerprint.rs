@@ -6,10 +6,21 @@
 //! features under the same CPU, and the preload every count runs with, whose code runs inside
 //! what is counted, and the cache and branch simulation and the cycle model its estimated
 //! cycles come from. So do the rustflags a benchmark was built with, whichever file or variable
-//! on this host they came from, which can pick instructions (`-C target-cpu=native`). Each count
+//! on this host they came from, which can pick instructions (`-C target-cpu=native`), and the
+//! CPU and target features `rustc` resolves them to from the real CPU. Each count
 //! names the fingerprint of all of them, so counts from two environments never share a series.
 
 use std::process::Command;
+
+/// The rustflags the host gave a build, and what `rustc` resolves them to on this host.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HostFlags {
+	pub flags: Vec<String>,
+	/// The CPU `-C target-cpu=native` names and the target features `rustc` enables for the
+	/// flags, which `rustc` reads from the real CPU, where a count sees only what Valgrind
+	/// presents of it. Empty unless the flags set a `target-cpu` or `target-feature`.
+	pub resolved: Vec<String>,
+}
 
 /// The inputs of a fingerprint, and its label.
 #[derive(Clone)]
@@ -27,7 +38,7 @@ pub struct Fingerprint {
 	pub simulation: String,
 	/// The rustflags the host gives the benchmarks' build, the environment's or Cargo's
 	/// configuration's: known only once they are built, so empty when probed.
-	pub rustflags: Vec<String>,
+	pub rustflags: HostFlags,
 }
 
 impl Fingerprint {
@@ -55,14 +66,14 @@ impl Fingerprint {
 			cpu,
 			preload: crate::preload::hash(),
 			simulation: simulation(),
-			rustflags: Vec::new(),
+			rustflags: HostFlags::default(),
 		})
 	}
 
 	/// This fingerprint with the rustflags a build was given.
-	pub fn with_rustflags(&self, rustflags: &[String]) -> Self {
+	pub fn with_rustflags(&self, rustflags: &HostFlags) -> Self {
 		Self {
-			rustflags: rustflags.to_vec(),
+			rustflags: rustflags.clone(),
 			..self.clone()
 		}
 	}
@@ -94,7 +105,7 @@ impl Fingerprint {
 		hash.write(&self.preload);
 		hash.write(&self.simulation);
 		// Only when set, so the label of a build with none is the host's alone.
-		if !self.rustflags.is_empty() {
+		if !self.rustflags.flags.is_empty() {
 			hash.write(&rustflags_line(&self.rustflags));
 		}
 		format!("{}-{:012x}", self.arch, hash.0 >> 16)
@@ -112,25 +123,31 @@ impl Fingerprint {
 			cpu: "00000000.0 0000000d 756e6547 6c65746e 49656e69\n".to_owned(),
 			preload: "0123456789ab".to_owned(),
 			simulation: simulation(),
-			rustflags: Vec::new(),
+			rustflags: HostFlags::default(),
 		}
 	}
 }
 
-/// The rustflags a build was given, as a line of a fingerprint's description, or nothing when
-/// it was given none.
-fn rustflags_line(rustflags: &[String]) -> String {
-	if rustflags.is_empty() {
+/// The rustflags a build was given and what `rustc` resolved them to, as lines of a
+/// fingerprint's description, or nothing when it was given none.
+fn rustflags_line(rustflags: &HostFlags) -> String {
+	// A flag with a space in it would read as two, so each is quoted as Debug quotes it.
+	let quoted = |items: &[String]| {
+		items
+			.iter()
+			.map(|item| format!("{item:?}"))
+			.collect::<Vec<_>>()
+			.join(" ")
+	};
+	if rustflags.flags.is_empty() {
 		String::new()
+	} else if rustflags.resolved.is_empty() {
+		format!("rustflags: {}\n", quoted(&rustflags.flags))
 	} else {
-		// A flag with a space in it would read as two, so each is quoted as Debug quotes it.
 		format!(
-			"rustflags: {}\n",
-			rustflags
-				.iter()
-				.map(|flag| format!("{flag:?}"))
-				.collect::<Vec<_>>()
-				.join(" ")
+			"rustflags: {}\nresolved: {}\n",
+			quoted(&rustflags.flags),
+			quoted(&rustflags.resolved)
 		)
 	}
 }
@@ -168,7 +185,7 @@ pub struct Native {
 	/// The cpufreq governor of the core a bench times on, once it holds one.
 	pub governor: Option<String>,
 	/// The rustflags the host gives the benchmarks' build, known only once they are built.
-	pub rustflags: Vec<String>,
+	pub rustflags: HostFlags,
 }
 
 impl Native {
@@ -185,14 +202,14 @@ impl Native {
 			tunables: std::env::var("GLIBC_TUNABLES").ok(),
 			preload: (mode == crate::Mode::Quick).then(crate::preload::hash),
 			governor: None,
-			rustflags: Vec::new(),
+			rustflags: HostFlags::default(),
 		})
 	}
 
 	/// Returns a copy of this host description with the rustflags a build was given.
-	pub fn with_rustflags(&self, rustflags: &[String]) -> Self {
+	pub fn with_rustflags(&self, rustflags: &HostFlags) -> Self {
 		Self {
-			rustflags: rustflags.to_vec(),
+			rustflags: rustflags.clone(),
 			..self.clone()
 		}
 	}
@@ -628,6 +645,14 @@ mod tests {
 		Fingerprint::example()
 	}
 
+	fn given(flags: &[&str], resolved: &[&str]) -> HostFlags {
+		let owned = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
+		HostFlags {
+			flags: owned(flags),
+			resolved: owned(resolved),
+		}
+	}
+
 	#[test]
 	fn the_label_names_the_architecture_and_is_stable() {
 		let label = fingerprint().label();
@@ -651,14 +676,24 @@ mod tests {
 		preload.preload = "ba9876543210".to_owned();
 		let mut simulated = fingerprint();
 		simulated.simulation = simulation().replace("--LL=8388608", "--LL=16777216");
-		let flags = |flags: &[&str]| {
-			fingerprint().with_rustflags(&flags.iter().map(|flag| (*flag).to_owned()).collect::<Vec<_>>())
-		};
+		let flags = |flags: &[&str]| fingerprint().with_rustflags(&given(flags, &[]));
 		let native = flags(&["-Ctarget-cpu=native"]);
 		let other_flags = flags(&["-Ctarget-cpu=skylake"]);
 		let split = flags(&["-C", "target-cpu=native"]);
 		let spaced = flags(&["-Ctarget-cpu=native -Cdebuginfo=0"]);
 		let unspaced = flags(&["-Ctarget-cpu=native", "-Cdebuginfo=0"]);
+		// The same flags resolve differently on a host whose real CPU has other features, which
+		// Valgrind's CPUID can hide.
+		let resolved = |features: &[&str]| fingerprint().with_rustflags(&given(&["-Ctarget-cpu=native"], features));
+		let avx512 = resolved(&["target-cpu=icelake-server", "target_feature=\"avx512f\""]);
+		let avx2 = resolved(&["target-cpu=icelake-server", "target_feature=\"avx2\""]);
+		assert_ne!(avx512.label(), avx2.label());
+		assert_ne!(avx512.label(), native.label());
+		assert_eq!(
+			avx512.label(),
+			resolved(&["target-cpu=icelake-server", "target_feature=\"avx512f\""]).label()
+		);
+		assert!(avx512.describe().contains("resolved: \"target-cpu=icelake-server\" "));
 		assert_ne!(spaced.label(), unspaced.label());
 		for changed in [
 			tuned,
@@ -670,6 +705,7 @@ mod tests {
 			other_flags,
 			split,
 			spaced,
+			avx512,
 		] {
 			assert_ne!(changed.label(), base);
 		}
@@ -691,8 +727,7 @@ mod tests {
 	#[test]
 	fn native_fingerprint_includes_rustflags() {
 		let host = Native::probe(crate::Mode::Quick).unwrap();
-		let flags =
-			|flags: &[&str]| host.with_rustflags(&flags.iter().map(|flag| (*flag).to_owned()).collect::<Vec<_>>());
+		let flags = |flags: &[&str]| host.with_rustflags(&given(flags, &[]));
 		let native = flags(&["-Ctarget-cpu=native"]);
 		assert_ne!(native.label(), host.label());
 		assert_ne!(native.label(), flags(&["-Ctarget-cpu=skylake"]).label());

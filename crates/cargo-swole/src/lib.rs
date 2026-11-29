@@ -374,7 +374,7 @@ pub(crate) struct Job {
 	codspeed: bool,
 	/// The rustflags the host gave its build, which its count depends on, none for a program
 	/// built elsewhere.
-	rustflags: Vec<String>,
+	rustflags: fingerprint::HostFlags,
 }
 
 impl Job {
@@ -543,7 +543,7 @@ impl Counter {
 	}
 
 	/// The fingerprint and its inputs, a line each, of counts of benchmarks built with `rustflags`.
-	pub(crate) fn labeled(&self, rustflags: &[String]) -> (String, String) {
+	pub(crate) fn labeled(&self, rustflags: &fingerprint::HostFlags) -> (String, String) {
 		match &self.kind {
 			CounterKind::Valgrind(fingerprint) => {
 				let fingerprint = fingerprint.with_rustflags(rustflags);
@@ -727,7 +727,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 				command: shell(program, dir),
 				expect: None,
 				codspeed: false,
-				rustflags: Vec::new(),
+				rustflags: fingerprint::HostFlags::default(),
 			})
 			.collect()
 	};
