@@ -40,13 +40,18 @@ Repository window:
 Steps:
 
 1. Enumerate every non-bot PR merged in `kixel-ai/swole` from
-   the window's lower bound through its upper bound, then also every non-bot PR
-   merged after it whose recorded reviews ran under an in-scope flat-policy pin
-   (`556d816002` or `v0.27.0`–`v0.29.0`), since a PR open at the bump kept
-   its earlier reviews. Classify PRs near either bound by their recorded review
-   runs, and keep a PR on the audit list until recorded reviews verified to
-   cover the merged diff satisfy every required seat and effort of its
-   `v0.30.0` rung.
+   the window's lower bound through its upper bound. Then also take every
+   non-bot PR merged after it that shows a flat-policy review: a recorded
+   outcome only the flat policy produces, such as `passed with no local
+   reviewer`, or a review run under an in-scope pin (`556d816002` or
+   `v0.27.0`–`v0.29.0`). A review record omits the Quest version, so a review
+   from a stale dev shell shows only through its outcome; where neither the
+   pin nor the outcome settles it, check the merged diff's coverage against
+   its rung. Record every PR still open that carries such a review as a
+   candidate, and check its merged diff when it lands, so none escapes by
+   merging after the enumeration. Keep a PR on the audit list until recorded
+   reviews verified to cover the merged diff satisfy every required seat and
+   effort of its `v0.30.0` rung.
 2. For each enumerated PR, apply `v0.30.0`'s risk rules to its merged diff
    (including the rule that any change adding or editing lines under `quest/`
    is at least `medium`, even if historically classified `low` before
