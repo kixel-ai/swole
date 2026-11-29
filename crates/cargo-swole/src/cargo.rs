@@ -307,9 +307,39 @@ pub(crate) fn rustflags(
 	cargo.env("CARGO_ENCODED_RUSTFLAGS", flags.around(existing.clone()).join("\x1f"));
 	let resolved = resolved(dir, args, env, &existing)?;
 	Ok(HostFlags {
-		flags: existing,
+		flags: without_workspace_remaps(&existing),
 		resolved,
 	})
+}
+
+/// `flags` less the remaps of a checkout's path to [`WORKSPACE`], which mbx gives where it is on:
+/// they build the bytes swole's own remap does, so a host with one and a host without, or two
+/// checkouts at different paths, share a fingerprint.
+fn without_workspace_remaps(flags: &[String]) -> Vec<String> {
+	const REMAP: &str = "--remap-path-prefix";
+	let to_workspace = |value: &str| value.ends_with(&format!("={WORKSPACE}"));
+	let mut kept = Vec::new();
+	let mut rest = flags.iter();
+	while let Some(flag) = rest.next() {
+		if flag
+			.strip_prefix(REMAP)
+			.and_then(|value| value.strip_prefix('='))
+			.is_some_and(to_workspace)
+		{
+			continue;
+		}
+		if flag == REMAP {
+			let value = rest.next();
+			if value.is_some_and(|value| to_workspace(value)) {
+				continue;
+			}
+			kept.push(flag.clone());
+			kept.extend(value.cloned());
+			continue;
+		}
+		kept.push(flag.clone());
+	}
+	kept
 }
 
 /// What `rustc` makes of host-given `flags` that a count can depend on but the flags' text does
@@ -323,12 +353,15 @@ fn resolved(
 	env: &BTreeMap<String, String>,
 	flags: &[String],
 ) -> Result<Vec<String>, String> {
-	// `rustc` takes `-C target_cpu` for `-C target-cpu`.
-	let flag = |flag: &String| flag.replace('_', "-");
+	// `rustc` takes `-C target_cpu` for `-C target-cpu`: only the option's name is normalized.
+	let option = |flag: &String| {
+		let (name, value) = flag.split_once('=').unwrap_or((flag, ""));
+		(name.replace('_', "-"), value.to_owned())
+	};
 	if !flags
 		.iter()
-		.map(flag)
-		.any(|flag| flag.contains("target-cpu") || flag.contains("target-feature"))
+		.map(option)
+		.any(|(name, _)| name.ends_with("target-cpu") || name.ends_with("target-feature"))
 	{
 		return Ok(Vec::new());
 	}
@@ -342,7 +375,11 @@ fn resolved(
 		.map(str::to_owned)
 		.collect();
 	resolved.sort();
-	if flags.iter().map(flag).any(|flag| flag.contains("target-cpu=native")) {
+	if flags
+		.iter()
+		.map(option)
+		.any(|(name, value)| name.ends_with("target-cpu") && value == "native")
+	{
 		// `native - Select the CPU of the current host (currently znver4).`
 		probe[1] = "target-cpus";
 		let cpus = rustc(dir, env, &config, &probe)?;
@@ -712,6 +749,9 @@ struct Source {
 	table: toml::Table,
 	/// Whether it is the environment's, whose lists a TOML string does not replace.
 	env: bool,
+	/// What a relative path in it is relative to: a config file's `.cargo` directory's parent,
+	/// else the build directory.
+	root: PathBuf,
 }
 
 /// Cargo's configuration for a build, each list lowest precedence first.
@@ -753,6 +793,8 @@ fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result
 				.parse()
 				.map_err(|e| format!("cannot parse --config {config}: {e}"))?;
 			add_table(table, &dir, format!("--config {config}"), &mut cli, &mut Vec::new())?;
+			// An inline `--config` has no directory of its own: its paths are the build directory's.
+			cli.last_mut().expect("add_table pushed it").root = dir.clone();
 		}
 	}
 	let home = env
@@ -839,6 +881,7 @@ fn add_table(
 		name,
 		table,
 		env: false,
+		root: base.parent().unwrap_or(base).to_owned(),
 	});
 	Ok(())
 }
@@ -1058,6 +1101,7 @@ fn env_source(env: &BTreeMap<String, String>, target: &str) -> Source {
 		name: "the environment".to_owned(),
 		table,
 		env: true,
+		root: PathBuf::new(),
 	}
 }
 
@@ -1126,48 +1170,51 @@ fn build_target(
 }
 
 /// The compiler Cargo builds with, in its precedence: `RUSTC`, a `--config`'s `build.rustc`,
-/// `CARGO_BUILD_RUSTC`, a config file's `build.rustc`, then `rustc` on the `PATH`.
-fn rustc_program(env: &BTreeMap<String, String>, config: &Config) -> Result<String, String> {
+/// `CARGO_BUILD_RUSTC`, a config file's `build.rustc`, then `rustc` on the `PATH`. A path with a
+/// separator is relative to the build directory `dir`, or where a config file sets it, to that
+/// file's `.cargo` directory's parent, as in Cargo.
+fn rustc_program(dir: &Path, env: &BTreeMap<String, String>, config: &Config) -> PathBuf {
 	let configured = |sources: &[Source]| {
-		sources
-			.iter()
-			.rev()
-			.find_map(|source| source.table.get("build")?.get("rustc")?.as_str().map(str::to_owned))
+		sources.iter().rev().find_map(|source| {
+			let value = source.table.get("build")?.get("rustc")?.as_str()?;
+			Some((value.to_owned(), source.root.clone()))
+		})
 	};
-	let program = env
+	let (program, root) = env
 		.get("RUSTC")
-		.cloned()
+		.map(|program| (program.clone(), dir.to_owned()))
 		.or_else(|| configured(&config.cli))
-		.or_else(|| env.get("CARGO_BUILD_RUSTC").cloned())
+		.or_else(|| {
+			env.get("CARGO_BUILD_RUSTC")
+				.map(|program| (program.clone(), dir.to_owned()))
+		})
 		.or_else(|| configured(&config.files))
-		.unwrap_or_else(|| "rustc".to_owned());
-	// Cargo reads a relative path with a separator from the config file's directory, which swole
-	// does not track.
-	if program.contains('/') && !Path::new(&program).is_absolute() && !env.contains_key("RUSTC") {
-		return Err(format!(
-			"the compiler {program} is a relative path, which swole does not resolve: make it absolute"
-		));
+		.unwrap_or_else(|| ("rustc".to_owned(), dir.to_owned()));
+	if program.contains('/') {
+		root.join(program)
+	} else {
+		PathBuf::from(program)
 	}
-	Ok(program)
 }
 
 /// What the compiler Cargo builds with prints on stdout for `args`, run in `dir`.
 fn rustc(dir: &Path, env: &BTreeMap<String, String>, config: &Config, args: &[&str]) -> Result<String, String> {
-	let rustc = &rustc_program(env, config)?;
+	let rustc = &rustc_program(dir, env, config);
 	let output = Command::new(rustc)
 		.args(args)
 		.current_dir(dir)
 		.output()
-		.map_err(|e| format!("cannot run {rustc}: {e}"))?;
+		.map_err(|e| format!("cannot run {}: {e}", rustc.display()))?;
 	if !output.status.success() {
 		return Err(format!(
-			"{rustc} {} failed ({}): {}",
+			"{} {} failed ({}): {}",
+			rustc.display(),
 			args.join(" "),
 			output.status,
 			String::from_utf8_lossy(&output.stderr).trim()
 		));
 	}
-	String::from_utf8(output.stdout).map_err(|_| format!("{rustc} printed output not UTF-8"))
+	String::from_utf8(output.stdout).map_err(|_| format!("{} printed output not UTF-8", rustc.display()))
 }
 
 /// The manifest Cargo args select, when they name one.
@@ -1798,6 +1845,7 @@ mod tests {
 		let file = Source {
 			name: "a file".to_owned(),
 			env: false,
+			root: PathBuf::new(),
 			table: "[target.custom]\nrustflags = [\"--cfg=a\"]\n".parse().unwrap(),
 		};
 		let vars = BTreeMap::from([("CARGO_TARGET_CUSTOM_RUSTFLAGS".to_owned(), "--cfg=b".to_owned())]);
@@ -1978,10 +2026,73 @@ mod tests {
 		env.insert("CARGO_BUILD_RUSTC".to_owned(), program);
 		env.insert("RUSTFLAGS".to_owned(), "-C target_cpu=native".to_owned());
 		assert_eq!(given(&env).resolved, ["target-cpu=skylake", "target_feature=\"avx2\""]);
+		// Only an option's name is read: a path that spells one is no option.
+		env = fixture.env(&[
+			("RUSTC", "/nonexistent/rustc"),
+			("RUSTFLAGS", "--remap-path-prefix=/work/target_cpu=native"),
+		]);
+		assert!(given(&env).resolved.is_empty());
 		// An explicit CPU resolves its features but not the host's CPU, which it does not use.
 		env = fake_rustc(&fixture, "skylake", &["avx2"]);
 		env.insert("RUSTFLAGS".to_owned(), "-Ctarget-feature=+avx2".to_owned());
 		assert_eq!(given(&env).resolved, ["target_feature=\"avx2\""]);
+	}
+
+	#[test]
+	fn leaves_the_remaps_of_a_checkout_out_of_the_hosts_flags() {
+		let flags = |flags: &[&str]| flags.iter().map(|flag| (*flag).to_owned()).collect::<Vec<_>>();
+		let kept = without_workspace_remaps(&flags(&[
+			"--remap-path-prefix=/home/a/moq=${workspace}",
+			"-Ctarget-cpu=native",
+			"--remap-path-prefix",
+			"/home/a/moq=${workspace}",
+			"--remap-path-prefix=/home/a/moq=/src",
+			"--remap-path-prefix",
+			"/home/a/moq=/other",
+		]));
+		assert_eq!(
+			kept,
+			flags(&[
+				"-Ctarget-cpu=native",
+				"--remap-path-prefix=/home/a/moq=/src",
+				"--remap-path-prefix",
+				"/home/a/moq=/other"
+			])
+		);
+	}
+
+	#[test]
+	fn finds_the_compiler_as_cargo_does() {
+		let fixture = Fixture::new(&[
+			("ws/.cargo/config.toml", "[build]\nrustc = \"tools/file\"\n"),
+			("ws/crate/.cargo/config.toml", "[build]\nrustc = \"tools/near\"\n"),
+		]);
+		let dir = fixture.dir();
+		let path = |env: &BTreeMap<String, String>, args: &[&str]| {
+			let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+			rustc_program(&dir, env, &config(&dir, &args, env).unwrap())
+		};
+		let ws = fixture.root.join("ws");
+		// A file's relative path is the parent of its `.cargo`'s, the nearest file's first.
+		assert_eq!(path(&fixture.env(&[]), &[]), dir.join("tools/near"));
+		std::fs::remove_file(dir.join(".cargo/config.toml")).unwrap();
+		assert_eq!(path(&fixture.env(&[]), &[]), ws.join("tools/file"));
+		// `CARGO_BUILD_RUSTC` beats a file's, a `--config`'s beats it, and `RUSTC` beats both; the
+		// environment's and an inline `--config`'s paths are the build directory's.
+		let env = fixture.env(&[("CARGO_BUILD_RUSTC", "./env")]);
+		assert_eq!(path(&env, &[]), dir.join("./env"));
+		assert_eq!(
+			path(&env, &["--config", "build.rustc='cli/rustc'"]),
+			dir.join("cli/rustc")
+		);
+		let env = fixture.env(&[("CARGO_BUILD_RUSTC", "./env"), ("RUSTC", "/abs/rustc")]);
+		assert_eq!(
+			path(&env, &["--config", "build.rustc='cli/rustc'"]),
+			PathBuf::from("/abs/rustc")
+		);
+		// A bare name is looked up on the `PATH`.
+		std::fs::remove_file(ws.join(".cargo/config.toml")).unwrap();
+		assert_eq!(path(&fixture.env(&[]), &[]), PathBuf::from("rustc"));
 	}
 
 	#[cfg(unix)]

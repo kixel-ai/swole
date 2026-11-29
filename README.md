@@ -287,7 +287,8 @@ cycle model moves the estimated cycles; so can the rustflags the host gives the 
 the architecture, every CPUID leaf a probe reads under the same Valgrind, `GLIBC_TUNABLES` as
 the benchmarks inherit it, `valgrind --version`, the preload's bytes, the
 [simulation](#simulated-cycles)'s options and cycle model, and the rustflags the environment or
-Cargo's configuration gave the build, merged as above and not swole's own, and where they set a
+Cargo's configuration gave the build, merged as above and not swole's own (nor mbx's remap of
+a checkout's path to `${workspace}`, which builds the bytes swole's does), and where they set a
 `target-cpu` or `target-feature`, what `rustc` resolves them to (the CPU `native` names and the
 target features enabled), since `rustc` reads the real CPU where Valgrind's CPUID hides some of
 it, AVX-512 for one (a build given no rustflags
