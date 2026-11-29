@@ -94,6 +94,7 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 			&pick,
 		)
 	);
+	print!("{}", crate::scaling::table(Some(&before.shown()), &after.shown()));
 	print!("{}", crate::attribution::table(&before, &after, pick.names()));
 	print!("{}", crate::attribution::sites(&before, &after, pick.names()));
 	if let Some(report) = &options.report {

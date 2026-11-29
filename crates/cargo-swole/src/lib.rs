@@ -59,6 +59,7 @@ mod perf;
 mod preload;
 mod profile;
 mod recorded;
+mod scaling;
 mod sites;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -197,6 +198,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 					false,
 				);
 				print!("{}", metrics::details(None, &counts.shown(), &BTreeMap::new(), &pick));
+				print!("{}", scaling::table(None, &counts.shown()));
 				if let Some(out) = &options.out {
 					metrics::File::counts(&counts, &counter)?.write(out)?;
 					eprintln!("swole: wrote {}", out.display());

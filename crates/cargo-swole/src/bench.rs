@@ -604,6 +604,23 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		"{}",
 		metrics::details(paired.then_some(base_details), head_details, &changes, &pick)
 	);
+	// Each side's measures with its wall-clock time, which a sweep's scaling fits beside them.
+	let timed = |side: usize| {
+		let mut measures = details[side].clone();
+		for (name, times) in &times {
+			if let Some(time) = [times.base(), times.head()][side] {
+				measures
+					.entry(name.clone())
+					.or_default()
+					.push(Measure::new("time", time, UNIT));
+			}
+		}
+		measures
+	};
+	print!(
+		"{}",
+		crate::scaling::table(paired.then(|| timed(0)).as_ref(), &timed(1))
+	);
 	if let Some(sampling) = &sampling {
 		print!("{}", crate::profile::table(&profiles, pick.names(), sampling));
 	}
