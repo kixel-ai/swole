@@ -1,0 +1,805 @@
+//! Reuse of a benchmark's earlier count, for `quick` and `sim`, when nothing it depended on moved.
+//!
+//! One record per benchmark, under swole's cache, holds its measured result with everything the
+//! result depended on: the runner, the mode's fingerprint, the executable and the libraries it
+//! loads, its launch (arguments, working directory, the variables swole's harness, Cargo and
+//! CodSpeed set), and each input its processes traced (inputs.rs) as it was observed: every
+//! variable's value, every file's contents, listing, or metadata, every path's absence. A
+//! lookup recomputes all of it, and any difference, or any input it cannot observe, measures the
+//! benchmark fresh and says why.
+//!
+//! What escapes is what the preload escapes (trace.rs): a program that walks `environ` itself,
+//! or a library it `dlopen`s. A result that could move is never stored: a benchmark with other
+//! threads, or one that read anything in a measured call, is sampled fresh each run.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::hash::{DefaultHasher, Hasher};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+
+use serde_json::{Map, Value, json};
+
+use crate::{Counter, Found, Job, Measure, callgrind, heap, inputs, metrics};
+
+/// A 128-bit hash with no dependency, stable for one build of the runner, whose own hash heads
+/// every record, so another build never reads this one's.
+struct Digest(DefaultHasher, DefaultHasher);
+
+impl Digest {
+	fn new() -> Self {
+		let mut second = DefaultHasher::new();
+		second.write(b"swole");
+		Self(DefaultHasher::new(), second)
+	}
+
+	fn write(&mut self, bytes: &[u8]) {
+		self.0.write(bytes);
+		self.1.write(bytes);
+	}
+
+	/// `field`, then its length, so no two lists of fields collide by where one ends.
+	fn field(&mut self, field: &[u8]) {
+		self.write(field);
+		self.write(&(field.len() as u64).to_le_bytes());
+	}
+
+	fn finish(self) -> String {
+		format!("{:016x}{:016x}", self.0.finish(), self.1.finish())
+	}
+}
+
+fn digest(bytes: &[u8]) -> String {
+	let mut hash = Digest::new();
+	hash.field(bytes);
+	hash.finish()
+}
+
+/// The hash of the file at `path`'s contents, read a block at a time.
+fn hash_file(path: &Path) -> std::io::Result<String> {
+	use std::io::Read;
+	let mut file = std::fs::File::open(path)?;
+	let mut hash = Digest::new();
+	let mut block = vec![0u8; 1 << 16];
+	loop {
+		match file.read(&mut block) {
+			Ok(0) => return Ok(hash.finish()),
+			Ok(n) => hash.write(&block[..n]),
+			Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+			Err(e) => return Err(e),
+		}
+	}
+}
+
+/// The variable whose value `env` holds as a hash, or `unset`.
+fn value(env: &BTreeMap<OsString, OsString>, name: &str) -> String {
+	env.get(OsStr::new(name))
+		.map_or_else(|| "unset".to_owned(), |value| digest(value.as_bytes()))
+}
+
+/// How a lookup ended, when it did not reuse a result.
+pub(crate) enum Lookup {
+	/// The job is not one a result is kept for: a program, or CodSpeed's.
+	Skip,
+	/// A result, as its job would measure it.
+	Hit(Vec<Found>),
+	/// Measure it, and keep the result under the plan, when there is one: why it missed.
+	Fresh(Why, Option<Plan>),
+}
+
+/// Why a job was measured rather than reused.
+pub(crate) enum Why {
+	/// No record: the first run of it.
+	New,
+	/// A record whose input differs, or that no observation can check.
+	Changed(String),
+}
+
+/// What a job's result is kept under, and what it depended on, as the lookup found them.
+pub(crate) struct Plan {
+	file: PathBuf,
+	parts: BTreeMap<String, String>,
+	/// The job's environment, less its padding, whose variables a trace names.
+	env: BTreeMap<OsString, OsString>,
+}
+
+/// What the runner reuses results with: where records are kept, and what is common to every job.
+pub(crate) struct Reuse {
+	dir: PathBuf,
+	/// The mode the records are of.
+	mode: &'static str,
+	/// What every job's result depends on, whatever the job: the runner, the mode's fingerprint,
+	/// the allocation pass's library, and the CPUs it may use.
+	common: BTreeMap<String, String>,
+	/// Each executable's hash, and each library list's, by path, so a build's many benchmarks
+	/// read each once.
+	binaries: Mutex<BTreeMap<PathBuf, Result<String, String>>>,
+	libraries: Mutex<BTreeMap<PathBuf, Result<String, String>>>,
+}
+
+/// The variables a launch sets that describe the run, not the host: those swole's harness,
+/// Cargo, and CodSpeed set, which no trace names, so a result is keyed on them instead. What
+/// differs per run, a trace's directory and the launch's padding, and what the fingerprint holds,
+/// the preload, is left out.
+fn launched(name: &str) -> bool {
+	inputs::launched(name)
+		&& name != inputs::DIR
+		&& name != "LD_PRELOAD"
+		&& !name.starts_with(crate::PAD)
+		&& name != crate::perf::COUNTERS
+		&& name != crate::perf::INHERIT
+		&& name != crate::perf::ITERATIONS
+}
+
+impl Reuse {
+	/// The reuse for a run counting with `counter`, or none when `--no-cache` says so or the host
+	/// cannot observe what a result depends on.
+	pub(crate) fn new(counter: &Counter, no_cache: bool) -> Result<Option<Self>, String> {
+		if no_cache || !cfg!(target_os = "linux") {
+			return Ok(None);
+		}
+		let exe = std::env::current_exe().map_err(|e| format!("cannot find swole's own executable: {e}"))?;
+		let mut common = BTreeMap::new();
+		common.insert(
+			"runner".to_owned(),
+			hash_file(&exe).map_err(|e| format!("cannot read {}: {e}", exe.display()))?,
+		);
+		common.insert(
+			"fingerprint".to_owned(),
+			format!("{} {}", counter.mode().name(), counter.fingerprint),
+		);
+		common.insert("allocation library".to_owned(), crate::preload::heap_hash(true));
+		// sched_getaffinity is no read the trace sees, and sim's fingerprint holds no CPU count.
+		common.insert(
+			"CPUs".to_owned(),
+			std::thread::available_parallelism().map_or(0, usize::from).to_string(),
+		);
+		let dir = crate::cache()?.join("results");
+		std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+		Ok(Some(Self {
+			dir,
+			mode: counter.mode().name(),
+			common,
+			binaries: Mutex::default(),
+			libraries: Mutex::default(),
+		}))
+	}
+
+	/// The hash of the executable at `path`, and of the libraries it loads.
+	fn code(&self, path: &Path, env: &BTreeMap<OsString, OsString>) -> (Result<String, String>, Result<String, String>) {
+		let binary = self
+			.binaries
+			.lock()
+			.expect("the memo's lock is never poisoned")
+			.entry(path.to_owned())
+			.or_insert_with(|| hash_file(path).map_err(|e| format!("cannot read {}: {e}", path.display())))
+			.clone();
+		let libraries = self
+			.libraries
+			.lock()
+			.expect("the memo's lock is never poisoned")
+			.entry(path.to_owned())
+			.or_insert_with(|| libraries(path, env))
+			.clone();
+		(binary, libraries)
+	}
+
+	/// The record of `job`'s benchmark if it holds, or the plan for a fresh measure.
+	pub(crate) fn lookup(&self, job: &Job, preload: &Path) -> Result<Lookup, String> {
+		let Some(name) = job.expect.as_ref().filter(|_| !job.codspeed) else {
+			return Ok(Lookup::Skip);
+		};
+		let command = job.command();
+		// Whatever the run would refuse, a reused result is refused too.
+		let mut env = crate::environment(&command, preload, &job.label, true)?;
+		env.retain(|key, _| !key.as_bytes().starts_with(crate::PAD.as_bytes()));
+		let program = Path::new(command.get_program());
+		let args: Vec<&OsStr> = command.get_args().collect();
+		let cwd = command.get_current_dir().map(Path::to_owned).unwrap_or_default();
+		let (binary, libraries) = self.code(program, &env);
+		let mut parts = self.common.clone();
+		parts.insert("executable".to_owned(), binary?);
+		let mut launch = Digest::new();
+		launch.field(program.as_os_str().as_bytes());
+		for arg in &args {
+			launch.field(arg.as_bytes());
+		}
+		parts.insert("launch".to_owned(), launch.finish());
+		parts.insert("working directory".to_owned(), digest(cwd.as_os_str().as_bytes()));
+		let mut set = Digest::new();
+		for (key, value) in env.iter().filter(|(key, _)| launched(&key.to_string_lossy())) {
+			set.field(key.as_bytes());
+			set.field(value.as_bytes());
+		}
+		parts.insert("harness, Cargo, and CodSpeed variables".to_owned(), set.finish());
+		let mut which = Digest::new();
+		which.field(self.mode.as_bytes());
+		which.field(program.as_os_str().as_bytes());
+		which.field(cwd.as_os_str().as_bytes());
+		which.field(name.as_bytes());
+		let file = self.dir.join(format!("{}.json", which.finish()));
+		let libraries = match libraries {
+			Ok(libraries) => libraries,
+			// An executable whose libraries cannot be listed has no code identity to check.
+			Err(why) => {
+				return Ok(Lookup::Fresh(Why::Changed(why), None));
+			}
+		};
+		parts.insert("loaded libraries".to_owned(), libraries);
+		let plan = Plan { file, parts, env };
+		let text = match std::fs::read_to_string(&plan.file) {
+			Ok(text) => text,
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Lookup::Fresh(Why::New, Some(plan))),
+			Err(e) => return Err(format!("cannot read {}: {e}", plan.file.display())),
+		};
+		let record: Value = serde_json::from_str(&text)
+			.map_err(|e| format!("{} is not a record swole wrote: {e}; delete it", plan.file.display()))?;
+		let malformed = |what: &str| format!("{} holds a malformed {what}; delete it", plan.file.display());
+		// A record of another runner is not read further.
+		if record["runner"].as_str() != Some(&self.common["runner"]) {
+			return Ok(Lookup::Fresh(Why::Changed("swole itself changed".to_owned()), Some(plan)));
+		}
+		let kept = record["parts"].as_object().ok_or_else(|| malformed("record"))?;
+		for (part, now) in &plan.parts {
+			if kept.get(part).and_then(Value::as_str) != Some(now) {
+				return Ok(Lookup::Fresh(Why::Changed(format!("{part} changed")), Some(plan)));
+			}
+		}
+		for (name, was) in record["env"].as_object().ok_or_else(|| malformed("record"))? {
+			if was.as_str() != Some(&value(&plan.env, name)) {
+				return Ok(Lookup::Fresh(
+					Why::Changed(format!("the variable {name} changed")),
+					Some(plan),
+				));
+			}
+		}
+		for pair in record["files"].as_array().ok_or_else(|| malformed("record"))? {
+			let (Some(entry), Some(was)) = (pair[0].as_str(), pair[1].as_str()) else {
+				return Err(malformed("record"));
+			};
+			let entry = Entry::parse(entry).ok_or_else(|| malformed("record"))?;
+			match entry.observe() {
+				Ok(now) if now == was => {}
+				Ok(_) => {
+					return Ok(Lookup::Fresh(Why::Changed(format!("{} changed", entry.path)), Some(plan)));
+				}
+				Err(why) => return Ok(Lookup::Fresh(Why::Changed(why), Some(plan))),
+			}
+		}
+		let found = decode(&record["found"]).map_err(|why| format!("{}: {why}; delete it", plan.file.display()))?;
+		Ok(Lookup::Hit(vec![found]))
+	}
+
+	/// What to keep of `found`, measured fresh under `plan`, or why it cannot be kept: it
+	/// could move, or an input it read cannot be observed again.
+	pub(crate) fn prepare(&self, plan: &Plan, found: &Found) -> Result<Prepared, String> {
+		if found.threaded || !found.watched {
+			return Err("other threads may have run beside it".to_owned());
+		}
+		let trace = &found.inputs;
+		if !trace.window || !trace.measured.is_empty() {
+			return Err("it read the host in a measured call".to_owned());
+		}
+		let mut env = Map::new();
+		for name in trace.env.keys() {
+			env.insert(name.clone(), value(&plan.env, name).into());
+		}
+		let mut files = Vec::new();
+		for line in &trace.files {
+			let entry = Entry::parse(line).ok_or(format!("it read a path swole cannot parse: {line}"))?;
+			let seen = entry.observe()?;
+			// What the process found must still hold, or the file moved while it ran.
+			let found = if entry.errno == 0 {
+				!seen.starts_with("error ")
+			} else {
+				seen == format!("error {}", entry.errno)
+			};
+			if !found {
+				return Err(format!("{} changed while it ran", entry.path));
+			}
+			files.push(json!([line, seen]));
+		}
+		let record = json!({
+			"runner": self.common["runner"],
+			"parts": plan.parts,
+			"env": env,
+			"files": files,
+			"found": encode(found)?,
+		});
+		Ok(Prepared {
+			file: plan.file.clone(),
+			text: record.to_string(),
+		})
+	}
+
+	/// Keeps `prepared`, replacing the benchmark's earlier record.
+	pub(crate) fn keep(&self, prepared: &Prepared) -> Result<(), String> {
+		// Written aside, then renamed, so a run beside this one never reads a partial record.
+		let partial = prepared.file.with_extension(format!("json.{}", std::process::id()));
+		std::fs::write(&partial, &prepared.text).map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
+		std::fs::rename(&partial, &prepared.file).map_err(|e| format!("cannot write {}: {e}", prepared.file.display()))
+	}
+}
+
+/// A result ready to keep.
+pub(crate) struct Prepared {
+	file: PathBuf,
+	text: String,
+}
+
+/// The hash of every library `program` loads, each by path and contents, as the dynamic loader
+/// lists them for `env`, which a load the trace cannot see (ld.so's own) would otherwise escape.
+fn libraries(program: &Path, env: &BTreeMap<OsString, OsString>) -> Result<String, String> {
+	let mut command = Command::new(program);
+	command
+		.env_clear()
+		.envs(env)
+		.env_remove("LD_PRELOAD")
+		.env("LD_TRACE_LOADED_OBJECTS", "1")
+		.stdin(std::process::Stdio::null());
+	let out = command
+		.output()
+		.map_err(|e| format!("cannot list the libraries of {}: {e}", program.display()))?;
+	if !out.status.success() {
+		return Err(format!(
+			"the loader could not list the libraries of {} ({})",
+			program.display(),
+			out.status
+		));
+	}
+	let mut paths = BTreeSet::new();
+	for line in String::from_utf8_lossy(&out.stdout).lines() {
+		// `name => /path (0x..)`, `/path (0x..)` for the loader, and `name (0x..)` for the vdso,
+		// which the kernel maps.
+		let target = line.split_once(" => ").map_or(line, |(_, target)| target).trim();
+		if target.starts_with("not found") {
+			return Err(format!("{} loads {}, which the loader cannot find", program.display(), line.trim()));
+		}
+		if let Some(path) = target.split(" (0x").next().filter(|path| path.starts_with('/')) {
+			paths.insert(path.to_owned());
+		}
+	}
+	let mut hash = Digest::new();
+	for path in paths {
+		hash.field(path.as_bytes());
+		let file = hash_file(Path::new(&path)).map_err(|e| format!("cannot read {path}: {e}"))?;
+		hash.field(file.as_bytes());
+	}
+	Ok(hash.finish())
+}
+
+const O_CREAT: i32 = 0o100;
+const O_TRUNC: i32 = 0o1000;
+const O_PATH: i32 = 0o10_000_000;
+const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+
+/// One path a trace names (inputs.rs), as it recorded it.
+struct Entry {
+	call: String,
+	errno: i32,
+	path: String,
+	mode: Option<String>,
+	flags: i32,
+}
+
+/// What an entry's call asks of the path.
+enum Look {
+	/// Its contents.
+	Contents,
+	/// Its type, permissions, owner, and for a file its size and modification time.
+	Metadata { follow: bool },
+	/// Its members.
+	Members,
+	/// A link's target.
+	Link,
+	/// Where it resolves.
+	Resolved,
+}
+
+impl Entry {
+	/// The entry `<call> <errno> <path>` with the trailing `-> <target>`, `mode=<m>`, and
+	/// `flags=<hex>` inputs.rs adds.
+	fn parse(line: &str) -> Option<Self> {
+		let mut fields = line.splitn(3, ' ');
+		let (call, errno, rest) = (fields.next()?, fields.next()?, fields.next()?);
+		let (rest, flags) = match rest.rsplit_once(" flags=0x") {
+			Some((rest, hex)) => (rest, u32::from_str_radix(hex, 16).ok()? as i32),
+			None => (rest, 0),
+		};
+		let (path, mode) = if call.starts_with("readlink") {
+			(rest.split_once(" -> ")?.0, None)
+		} else if call == "fopen" {
+			let (path, mode) = rest.rsplit_once(" mode=")?;
+			(path, Some(mode.to_owned()))
+		} else {
+			(rest, None)
+		};
+		Some(Self {
+			call: call.to_owned(),
+			errno: errno.parse().ok()?,
+			path: path.to_owned(),
+			mode,
+			flags,
+		})
+	}
+
+	/// What the call looks at, or why no observation can stand for it.
+	fn look(&self) -> Result<Look, String> {
+		let at = &self.path;
+		Ok(match self.call.as_str() {
+			"open" | "openat" if self.flags & O_PATH != 0 => Look::Metadata { follow: true },
+			"open" | "openat" if self.flags & (0o3 | O_CREAT | O_TRUNC) == 0 => Look::Contents,
+			"fopen" if self.mode.as_deref().is_some_and(|mode| !mode.contains(['w', 'a', '+'])) => Look::Contents,
+			"open" | "openat" | "fopen" => return Err(format!("{at} was opened for writing")),
+			"opendir" | "fdopendir" | "readdir" | "getdents64" => Look::Members,
+			"lstat" => Look::Metadata { follow: false },
+			"stat" | "access" => Look::Metadata { follow: true },
+			"fstatat" | "statx" | "faccessat" => Look::Metadata {
+				follow: self.flags & AT_SYMLINK_NOFOLLOW == 0,
+			},
+			"readlink" | "readlinkat" => Look::Link,
+			"realpath" => Look::Resolved,
+			call => return Err(format!("{at} was read by {call}, which swole cannot observe again")),
+		})
+	}
+
+	/// What the path holds now, as one line: `error <errno>` when the call would fail, or what it
+	/// would read. Fails when that is nothing swole can check, such as a device's output.
+	fn observe(&self) -> Result<String, String> {
+		let path = Path::new(&self.path);
+		if !path.is_absolute() {
+			return Err(format!("{} is a path swole could not resolve", self.path));
+		}
+		let look = self.look()?;
+		let read = |e: std::io::Error| format!("cannot read {}: {e}", self.path);
+		let failed = |e: &std::io::Error| format!("error {}", e.raw_os_error().unwrap_or(-1));
+		let meta = match look {
+			Look::Metadata { follow: false } | Look::Link => std::fs::symlink_metadata(path),
+			_ => std::fs::metadata(path),
+		};
+		let meta = match meta {
+			Ok(meta) => meta,
+			Err(e) => return Ok(failed(&e)),
+		};
+		match look {
+			Look::Contents if meta.is_file() => match hash_file(path) {
+				Ok(hash) => Ok(format!("file {hash}")),
+				Err(e) if e.raw_os_error().is_some() => Ok(failed(&e)),
+				Err(e) => Err(read(e)),
+			},
+			Look::Contents if !meta.is_dir() => Err(format!("{} is not a regular file", self.path)),
+			Look::Contents | Look::Members => match std::fs::read_dir(path) {
+				Ok(dir) => {
+					let mut members = Vec::new();
+					for member in dir {
+						let member = member.map_err(read)?;
+						let kind = member.file_type().map_err(read)?;
+						members.push((member.file_name(), format!("{kind:?}")));
+					}
+					members.sort();
+					let mut hash = Digest::new();
+					for (name, kind) in members {
+						hash.field(name.as_bytes());
+						hash.field(kind.as_bytes());
+					}
+					Ok(format!("members {}", hash.finish()))
+				}
+				Err(e) => Ok(failed(&e)),
+			},
+			Look::Metadata { .. } => {
+				let kind = meta.file_type();
+				let mut seen = format!("{kind:?} {:o} {} {}", meta.mode(), meta.uid(), meta.gid());
+				if !kind.is_dir() && !kind.is_char_device() && !kind.is_block_device() {
+					seen += &format!(" {} {}.{}", meta.size(), meta.mtime(), meta.mtime_nsec());
+				}
+				Ok(seen)
+			}
+			Look::Link => match std::fs::read_link(path) {
+				Ok(target) => Ok(format!("link {}", digest(target.as_os_str().as_bytes()))),
+				Err(e) => Ok(failed(&e)),
+			},
+			Look::Resolved => match std::fs::canonicalize(path) {
+				Ok(real) => Ok(format!("real {}", digest(real.as_os_str().as_bytes()))),
+				Err(e) => Ok(failed(&e)),
+			},
+		}
+	}
+}
+
+/// The unit a record names, as the one `'static` string every measure holds. The few a run makes
+/// are kept for good.
+fn unit(name: &str) -> &'static str {
+	static UNITS: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+	let mut units = UNITS.lock().expect("the units' lock is never poisoned");
+	match units.get(name) {
+		Some(unit) => unit,
+		None => {
+			let unit: &'static str = Box::leak(name.to_owned().into_boxed_str());
+			units.insert(unit);
+			unit
+		}
+	}
+}
+
+fn measures(measures: &[Measure]) -> Result<Value, String> {
+	measures
+		.iter()
+		.map(|measure| {
+			let finite = |value: f64| value.is_finite().then_some(value);
+			Ok(json!({
+				"name": measure.name,
+				"value": finite(measure.value).ok_or(format!("{} is not finite", measure.name))?,
+				"unit": measure.unit,
+				"spread": match measure.spread {
+					Some((least, most)) => json!([
+						finite(least).ok_or(format!("{} is not finite", measure.name))?,
+						finite(most).ok_or(format!("{} is not finite", measure.name))?
+					]),
+					None => Value::Null,
+				},
+			}))
+		})
+		.collect::<Result<Vec<_>, String>>()
+		.map(Value::Array)
+}
+
+fn unmeasures(value: &Value) -> Result<Vec<Measure>, String> {
+	let bad = || "a measure is malformed".to_owned();
+	value
+		.as_array()
+		.ok_or_else(bad)?
+		.iter()
+		.map(|measure| {
+			let spread = match &measure["spread"] {
+				Value::Null => None,
+				pair => Some((
+					pair[0].as_f64().ok_or_else(bad)?,
+					pair[1].as_f64().ok_or_else(bad)?,
+				)),
+			};
+			Ok(Measure {
+				name: measure["name"].as_str().ok_or_else(bad)?.to_owned(),
+				value: measure["value"].as_f64().ok_or_else(bad)?,
+				unit: unit(measure["unit"].as_str().ok_or_else(bad)?),
+				spread,
+			})
+		})
+		.collect()
+}
+
+fn encode(found: &Found) -> Result<Value, String> {
+	let functions: Vec<Value> = found
+		.functions
+		.iter()
+		.map(|(function, costs)| json!([function.name, function.object, costs.0]))
+		.collect();
+	let allocs = match &found.allocs {
+		None => Value::Null,
+		Some(heap::Allocs::Counted(counted)) => json!({ "counted": measures(counted)? }),
+		Some(heap::Allocs::Bypassed) => json!("bypassed"),
+		Some(heap::Allocs::Unwatched) => json!("unwatched"),
+	};
+	let trace = &found.inputs;
+	let values = |map: &BTreeMap<String, BTreeSet<Option<String>>>| -> Value {
+		map.iter().map(|(name, values)| (name.clone(), json!(values))).collect::<Map<_, _>>().into()
+	};
+	Ok(json!({
+		"name": found.name,
+		"count": found.count,
+		"libc": found.libc,
+		"details": measures(&found.details)?,
+		"throughput": match found.throughput {
+			None => Value::Null,
+			Some(metrics::Throughput::Bytes(n)) => json!(["bytes", n]),
+			Some(metrics::Throughput::Items(n)) => json!(["items", n]),
+		},
+		"allocs": allocs,
+		"functions": functions,
+		"env": values(&trace.env),
+		"first": values(&trace.first),
+		"files": trace.files,
+	}))
+}
+
+fn decode(value: &Value) -> Result<Found, String> {
+	let bad = |what: &str| format!("a malformed {what}");
+	let values = |value: &Value| -> Result<BTreeMap<String, BTreeSet<Option<String>>>, String> {
+		value
+			.as_object()
+			.ok_or_else(|| bad("variable list"))?
+			.iter()
+			.map(|(name, values)| {
+				let values = serde_json::from_value(values.clone()).map_err(|_| bad("variable value"))?;
+				Ok((name.clone(), values))
+			})
+			.collect()
+	};
+	let mut functions = callgrind::Functions::new();
+	for function in value["functions"].as_array().ok_or_else(|| bad("function list"))? {
+		let costs: Vec<u64> = serde_json::from_value(function[2].clone()).map_err(|_| bad("function cost"))?;
+		functions.insert(
+			callgrind::Function {
+				name: function[0].as_str().ok_or_else(|| bad("function"))?.to_owned(),
+				object: function[1].as_str().ok_or_else(|| bad("function"))?.to_owned(),
+			},
+			callgrind::Costs(costs.try_into().map_err(|_| bad("function cost"))?),
+		);
+	}
+	let allocs = match &value["allocs"] {
+		Value::Null => None,
+		Value::String(kind) if kind == "bypassed" => Some(heap::Allocs::Bypassed),
+		Value::String(kind) if kind == "unwatched" => Some(heap::Allocs::Unwatched),
+		counted => Some(heap::Allocs::Counted(unmeasures(&counted["counted"])?)),
+	};
+	let throughput = match &value["throughput"] {
+		Value::Null => None,
+		pair => match (pair[0].as_str(), pair[1].as_u64()) {
+			(Some("bytes"), Some(n)) => Some(metrics::Throughput::Bytes(n)),
+			(Some("items"), Some(n)) => Some(metrics::Throughput::Items(n)),
+			_ => return Err(bad("throughput")),
+		},
+	};
+	let files: BTreeSet<String> = serde_json::from_value(value["files"].clone()).map_err(|_| bad("file list"))?;
+	Ok(Found {
+		name: value["name"].as_str().ok_or_else(|| bad("name"))?.to_owned(),
+		count: value["count"].as_u64().ok_or_else(|| bad("count"))?,
+		threaded: false,
+		watched: true,
+		libc: value["libc"].as_str().map(str::to_owned),
+		details: unmeasures(&value["details"])?,
+		throughput,
+		allocs,
+		functions,
+		inputs: inputs::Trace {
+			env: values(&value["env"])?,
+			first: values(&value["first"])?,
+			files,
+			measured: BTreeSet::new(),
+			window: true,
+		},
+	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn entry(line: &str) -> Entry {
+		Entry::parse(line).unwrap()
+	}
+
+	fn temp(name: &str) -> PathBuf {
+		let exe = std::env::current_exe().unwrap();
+		let dir = exe.with_file_name(format!("swole-reuse-{name}-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		dir
+	}
+
+	#[test]
+	fn parses_each_suffix_a_trace_adds() {
+		let link = entry("readlink 0 /a b -> c/d -> e");
+		assert_eq!((link.call.as_str(), link.path.as_str()), ("readlink", "/a b"));
+		let open = entry("open 2 /a flags=0x80000");
+		assert_eq!((open.errno, open.flags, open.path.as_str()), (2, 0x80000, "/a"));
+		let fopen = entry("fopen 0 /a mode=rb");
+		assert_eq!((fopen.path.as_str(), fopen.mode.as_deref()), ("/a", Some("rb")));
+		assert!(Entry::parse("open").is_none());
+		assert!(Entry::parse("open x /a").is_none());
+	}
+
+	#[test]
+	fn observes_what_a_read_depends_on_and_notices_each_change() {
+		let dir = temp("observe");
+		let file = dir.join("fixture");
+		let at = |line: String| entry(&line).observe();
+		let open = format!("open 0 {} flags=0x80000", file.display());
+		let missing = format!("statx 2 {}", file.display());
+		let stat = format!("stat 0 {}", file.display());
+		let list = format!("opendir 0 {}", dir.display());
+		// A path that is missing stays missing until it exists.
+		assert_eq!(at(missing.clone()).unwrap(), "error 2");
+		assert_eq!(at(open.clone()).unwrap(), "error 2");
+		let empty = at(list.clone()).unwrap();
+		std::fs::write(&file, "one").unwrap();
+		assert_ne!(at(missing).unwrap(), "error 2");
+		let one = (at(open.clone()).unwrap(), at(stat.clone()).unwrap());
+		assert_ne!(at(list.clone()).unwrap(), empty);
+		// Contents, and metadata with them, follow the file.
+		std::fs::write(&file, "two").unwrap();
+		assert_ne!(at(open.clone()).unwrap(), one.0);
+		std::fs::write(&file, "one").unwrap();
+		assert_eq!(at(open.clone()).unwrap(), one.0);
+		// A listing follows names, not contents.
+		let listed = at(list.clone()).unwrap();
+		std::fs::write(&file, "three").unwrap();
+		assert_eq!(at(list).unwrap(), listed);
+		// A link's target.
+		let link = dir.join("link");
+		std::os::unix::fs::symlink("a", &link).unwrap();
+		let target = at(format!("readlink 0 {} -> a", link.display())).unwrap();
+		std::fs::remove_file(&link).unwrap();
+		std::os::unix::fs::symlink("b", &link).unwrap();
+		assert_ne!(at(format!("readlink 0 {} -> a", link.display())).unwrap(), target);
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn refuses_what_it_cannot_observe_again() {
+		for line in [
+			"open 0 /tmp/x flags=0x41",
+			"fopen 0 /tmp/x mode=w",
+			"fopen 0 /tmp/x mode=r+",
+			"open 0 /dev/null",
+			"open 0 relative/path",
+			"open 0 ?",
+			"recvfrom 0 /tmp/x",
+		] {
+			assert!(entry(line).observe().is_err(), "{line}");
+		}
+		assert!(entry("open 0 /dev/null flags=0x80000").observe().is_err());
+	}
+
+	#[test]
+	fn a_record_round_trips_exactly() {
+		let found = Found {
+			name: "a::b[1 2]".to_owned(),
+			count: 1234,
+			threaded: false,
+			watched: true,
+			libc: Some("static".to_owned()),
+			details: vec![
+				Measure::new("instructions", 1234.0, "instructions"),
+				Measure {
+					spread: Some((0.1, 0.3)),
+					..Measure::new("x", 0.2, "%")
+				},
+			],
+			throughput: Some(metrics::Throughput::Items(7)),
+			allocs: Some(heap::Allocs::Counted(vec![Measure::new("alloc_count", 3.0, "allocations")])),
+			functions: callgrind::Functions::from([(
+				callgrind::Function {
+					name: "f".to_owned(),
+					object: "o".to_owned(),
+				},
+				callgrind::Costs([1; callgrind::EVENTS.len()]),
+			)]),
+			inputs: inputs::Trace {
+				env: BTreeMap::from([("A".to_owned(), BTreeSet::from([None, Some("x".to_owned())]))]),
+				first: BTreeMap::from([("A".to_owned(), BTreeSet::from([None]))]),
+				files: BTreeSet::from(["stat 0 /etc".to_owned()]),
+				measured: BTreeSet::new(),
+				window: true,
+			},
+		};
+		let back = decode(&encode(&found).unwrap()).unwrap();
+		assert_eq!(encode(&back).unwrap(), encode(&found).unwrap());
+		assert_eq!((back.count, back.details.len(), back.functions.len()), (1234, 2, 1));
+		assert_eq!(back.details[1].spread, Some((0.1, 0.3)));
+		assert_eq!(back.allocs, found.allocs);
+		assert_eq!(back.throughput, found.throughput);
+		let mut nan = found;
+		nan.details[0].value = f64::NAN;
+		assert!(encode(&nan).is_err());
+	}
+
+	#[test]
+	fn a_variable_is_its_value_or_unset() {
+		let env = BTreeMap::from([(OsString::from("A"), OsString::from("1"))]);
+		assert_eq!(value(&env, "B"), "unset");
+		assert_ne!(value(&env, "A"), value(&BTreeMap::from([("A".into(), "2".into())]), "A"));
+		assert_ne!(value(&env, "A"), "unset");
+	}
+
+	#[test]
+	fn lists_the_libraries_a_program_loads() {
+		let exe = std::env::current_exe().unwrap();
+		let env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+		// The test binary is dynamically linked, with libc at least; a program that is no ELF has none.
+		assert!(libraries(&exe, &env).is_ok());
+		assert!(libraries(Path::new("/nonexistent/program"), &env).is_err());
+	}
+}
