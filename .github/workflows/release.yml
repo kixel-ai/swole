@@ -1,14 +1,12 @@
 name: Release
 
-# Publishes swole-macros, swole, and cargo-swole when main carries a version crates.io lacks,
-# in dependency order. Every step skips what is already published, so the next push, schedule,
-# or dispatch finishes what a failed run left; re-running a failed job instead reuses the plan
-# of crates it found missing, so it cannot.
+# Publishes swole-macros, swole, and cargo-swole when the dispatched ref carries a version
+# crates.io lacks, in dependency order; the crates-io environment refuses any ref but main.
+# Dispatch only, since crates.io creates a crate only from a person's first publish, and until
+# then every run fails plan. Every step skips what is already published, so a new dispatch
+# finishes what a failed run left; re-running a failed job instead reuses the plan of crates it
+# found missing, so it cannot.
 on:
-  push:
-    branches: [main]
-  schedule:
-    - cron: '17 6 * * *'
   workflow_dispatch:
 
 permissions:

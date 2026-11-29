@@ -10,9 +10,9 @@ Decided 2026-11-25 (maintainer, `/quest-plan` in kixel-ai/rust2):
 
 - ✅ Publish `swole-macros`, `swole`, and `cargo-swole` to crates.io under `MIT OR Apache-2.0` (rejected: git/Nix pin only with no crates.io publish; single combined crate).
 
-The crates' metadata, `release.yml`, and the `crates-io` environment (deployable from `main` alone) are in place, and `cargo publish --dry-run --locked --workspace` passes. Until crates.io holds all three crates, each `Release` run fails its plan job, saying the first publish is manual.
+The crates' metadata, `release.yml`, and the `crates-io` environment (deployable from `main` alone) are in place, and `cargo publish --dry-run --locked --workspace` passes. `release.yml` runs only when dispatched, since until crates.io holds all three crates each run fails its plan job, saying the first publish is manual.
 
-Once the maintainer's steps below are done, check that a dispatched `Release` run on `main` succeeds and publishes nothing, then add a follow-up quest for the maintainer to try and announce swole.
+Once the maintainer's steps below are done, check that a dispatched `Release` run on `main` succeeds and publishes nothing. Then add `push: branches: [main]` to `release.yml`'s triggers, and update CONTRIBUTING's Releasing section to match, so a release publishes when its version bump lands without anyone dispatching it. Finally, add a follow-up quest for the maintainer to try and announce swole.
 
 ## Waiting
 
