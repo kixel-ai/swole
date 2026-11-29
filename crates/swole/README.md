@@ -73,8 +73,8 @@ nix run github:kixel-ai/swole -- bench         # each one timed, with every coun
 nix run github:kixel-ai/swole -- bench main    # each one timed beside main's
 ```
 
-A target whose `#[bench]` functions are all compiled out, such as Linux-only ones on macOS, runs
-none, and swole names it and measures the other targets.
+A target whose `#[bench]` functions are all compiled out, such as Linux-only ones on macOS, or
+whose args all come out empty, runs none, and swole names it and measures the other targets.
 
 ## What a benchmark is
 
@@ -87,7 +87,8 @@ many times, in samples of as many calls as fill a millisecond. It takes one inpu
   function takes the argument itself, moved in: each call a clone of it, so it must be
   `Clone`. The expression is evaluated once, so an iterable of unstable order, such as a
   `HashSet`, still runs each case the argument it is named for; its items must own what they
-  hold, or borrow only from statics.
+  hold, or borrow only from statics. Args that come out empty are no cases, so a benchmark
+  drops a row its build or host lacks by returning none.
 - `setup = <path>` names a function that builds the benchmark's input before the count or the
   clock starts, taking the case's argument when there are args. The benchmark takes the input
   by `&`, `&mut`, or by value, as its parameter's type says. Borrowed, the input is built once

@@ -17,5 +17,4 @@ Recommendations for the implementer:
 
 ## Related
 
-- [A benchmark with empty args lists nothing](/quest/m0/empty-args.md) - rind's rows a host lacks list as nothing once args may be empty
 - [Diff-scoped benchmark selection](/quest/m0/diff-selection.md) - selects among the benchmarks a listing finds
