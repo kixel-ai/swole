@@ -37,7 +37,7 @@ fn read(path: &Path) -> (String, Value) {
 		.map(|name| name.split(" (").next().unwrap())
 		.collect();
 	assert!(
-		others.is_empty() || others == ["alloc_bytes", "alloc_count", "peak_live_bytes"],
+		others.is_empty() || others == ["alloc_bytes", "alloc_count", "peak_live_bytes", "retained_bytes"],
 		"{others:?}"
 	);
 	assert_eq!(unit, "ns");
@@ -184,6 +184,7 @@ fn times_each_harness_benchmark() {
 	)) {
 		assert_eq!(head("alone")["alloc_count"]["value"], 0);
 		assert_eq!(head("alone")["alloc_count"]["sampled"], false);
+		assert_eq!(head("alone")["retained_bytes"]["value"], 0);
 		for name in THREADED {
 			assert_eq!(head(name)["alloc_bytes"]["sampled"], true, "{name}");
 		}
