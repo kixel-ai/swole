@@ -159,6 +159,8 @@ fn forward(mut reader: std::io::PipeReader, sender: SyncSender<Message>, wrap: f
 /// are read from, stays apart from its stderr, where a test's children write progress that
 /// would otherwise split them.
 pub fn spawn(mut command: Command) -> Result<Child, String> {
+	// No group starts once a signal is ending swole, which could outlive the watcher's sweep.
+	yield_to_interrupt();
 	static INSTALL: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
 	INSTALL.get_or_init(watch_signals).clone()?;
 	let pipe = || std::io::pipe().map_err(|e| format!("cannot open a pipe: {e}"));
@@ -250,6 +252,13 @@ impl Child {
 				Ok(Message::Error(bytes)) => return Ok(Next::Error(bytes)),
 				Ok(Message::Closed) => self.closed += 1,
 				Ok(Message::Exited) => {
+					// A wrapper such as `simctl spawn` or cross's docker client may exit on SIGTERM
+					// while what it passed the signal to still winds down, so its group keeps the
+					// grace: the watcher's while swole is interrupted, else the bound's.
+					yield_to_interrupt();
+					if let Some(kill) = self.kill {
+						std::thread::sleep(kill.saturating_duration_since(Instant::now()));
+					}
 					// Whatever it left behind in its group dies with it.
 					self.signal(SIGKILL);
 					let status = self.child.wait().map_err(|e| format!("cannot wait for a test: {e}"))?;
