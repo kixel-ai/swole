@@ -70,7 +70,7 @@ sets it); for another long-lived branch, such as `release`, pass `--all` or `--s
 parent branch, and diffs against where it forked from it.
 
 The changed files are those that differ between the base and the working tree, untracked ones included
-(except an untracked `--out` or `--report` file an earlier run wrote), a rename counting as the removal and the
+(except the `--out` or `--report` file this run names, when it is untracked), a rename counting as the removal and the
 addition. Each maps to the workspace package whose directory holds it, to the packages the build it just made
 read it into (the dep-info of each benchmark target and dependency that build produced, which names every
 `include_str!` and `#[path]` file, and a build script's `rerun-if-changed` lines, found from Cargo's own
@@ -82,12 +82,14 @@ across what it builds and a subset could count a dependency built differently; o
 narrowed, after the build. So a change that reaches no benchmark still builds before it measures none.
 
 The whole suite runs, with the reason printed, when nothing differs from the base, or when a change
-cannot be shown confined to packages: the root `Cargo.toml`, a `Cargo.lock`, a Cargo config, a
-`rust-toolchain`, a build script or procedural-macro crate, a selector Cargo alone resolves (`-p 'moq-*'`),
+cannot be shown confined to packages: any `Cargo.toml` or `Cargo.lock` (Cargo unifies features across the workspace, so a member's manifest can change how another's
+dependencies compile), a Cargo config, a `rust-toolchain`, a build script or procedural-macro crate, a build that
+produced no benchmark target (which then fails as `--all` does),
 any other file outside every package that the build did not read (a directory a build script watches does
 not count, since another package's benchmark may read a file under it at run time), and any change while a
 benchmark target's own source is not among the files its build read. A benchmark target the build did not
-produce is one Cargo disabled, such as by `required-features`, and is left out. Files that
+produce is one Cargo disabled, such as by `required-features`, and is left out. A target belongs to the package
+Cargo built it for, wherever its source lies. Files outside every package that
 hold tooling and no code select nothing: anything under a dot directory at the repository's top (`.github/`,
 `.config/`), `quest/`, a top-level document, and a Markdown file outside every package. A change that reaches
 no benchmark measures none and exits successfully, unless `--out` or `--report` asks for a file, which a

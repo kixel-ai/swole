@@ -321,3 +321,52 @@ fn a_target_cargo_disabled_does_not_make_every_run_the_whole_suite() {
 		Some(vec!["solo".to_owned()])
 	);
 }
+
+#[test]
+fn a_target_belongs_to_the_package_cargo_built_it_for() {
+	let fixture = Fixture::new("scope-owner");
+	let manifest = std::fs::read_to_string(fixture.root.join("two/Cargo.toml")).unwrap();
+	// `two` has a benchmark whose source lies in `solo`'s directory.
+	write(
+		&fixture.root,
+		"two/Cargo.toml",
+		&format!("{manifest}\n[[bench]]\nname = \"far\"\npath = \"../solo/benches/far.rs\"\nharness = false\n"),
+	);
+	write(&fixture.root, "solo/benches/far.rs", BENCH);
+	git(&fixture.root, &["add", "-A"]);
+	git(&fixture.root, &["commit", "-qm", "far"]);
+	write(&fixture.root, "two/src/lib.rs", "pub fn f() {}\n");
+	let out = fixture.sim(&[]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert!(err.contains("2 of 6 benchmark targets in 1 of 3 packages"), "{err}");
+}
+
+#[test]
+fn a_file_only_a_build_script_reads_selects_its_package() {
+	let fixture = Fixture::new("scope-script");
+	write(&fixture.root, "tools/helper.rs", "pub fn f() {}\n");
+	write(
+		&fixture.root,
+		"one/build.rs",
+		"#[path = \"../tools/helper.rs\"]\nmod helper;\nfn main() {\n\thelper::f();\n}\n",
+	);
+	git(&fixture.root, &["add", "-A"]);
+	git(&fixture.root, &["commit", "-qm", "script"]);
+	assert_eq!(
+		fixture.after(|root| write(root, "tools/helper.rs", "pub fn f() { let _ = 1; }\n")),
+		Some(vec!["one".to_owned()])
+	);
+}
+
+#[test]
+fn a_manifest_change_runs_the_whole_suite() {
+	let fixture = Fixture::new("scope-manifest");
+	assert_eq!(
+		fixture.after(|root| {
+			let manifest = std::fs::read_to_string(root.join("solo/Cargo.toml")).unwrap();
+			write(root, "solo/Cargo.toml", &format!("{manifest}\n[features]\nx = []\n"));
+		}),
+		None
+	);
+}

@@ -201,15 +201,17 @@ fn affected(
 		let file = top.join(path);
 		let name = file.file_name().and_then(|name| name.to_str()).unwrap_or_default();
 		let all = |why: String| Affected::All(format!("{} {why}", path.display()));
-		if file == members.root.join("Cargo.toml") {
-			return all("is the workspace's root manifest".to_owned());
+		// Any manifest can change how every member's dependencies compile, since Cargo unifies
+		// features across the workspace, so none confines a change to its own package.
+		if ["Cargo.toml", "Cargo.lock"].contains(&name) {
+			return all("is a Cargo manifest or lockfile, which can change how any package builds".to_owned());
 		}
 		let config = ["config", "config.toml"].contains(&name)
 			&& file
 				.parent()
 				.and_then(Path::file_name)
 				.is_some_and(|dir| dir == ".cargo");
-		if ["Cargo.lock", "rust-toolchain", "rust-toolchain.toml"].contains(&name) || config {
+		if ["rust-toolchain", "rust-toolchain.toml"].contains(&name) || config {
 			return all("configures every build".to_owned());
 		}
 		if let Some((package, _)) = members
@@ -235,14 +237,14 @@ fn affected(
 			.flatten()
 			.collect();
 		hit.extend(included.iter().map(|name| (*name).clone()));
-		code |= !included.is_empty() || !inert(path);
+		code |= !included.is_empty() || !inert(path) || deepest(members, &file).is_some();
 		// A directory watch says who rebuilds on it, not who reads a file under it at run time.
 		let read = inputs.read.contains_key(&file);
 		match deepest(members, &file) {
-			_ if inert(path) => {}
 			Some(package) => {
 				hit.insert(package.clone());
 			}
+			None if inert(path) => {}
 			None if read || file.extension().is_some_and(|extension| extension == "md") => {}
 			None => return all("is outside every package, and no earlier build is known to read it".to_owned()),
 		}
@@ -280,7 +282,7 @@ fn affected(
 /// package, or in another one, select the package that reads it without a blind full run.
 fn inputs(members: &Members, units: &Units) -> Inputs {
 	let mut found = Inputs::default();
-	for path in &units.dep_info {
+	for (path, manifest) in &units.dep_info {
 		let Ok(file) = std::fs::File::open(path) else {
 			continue;
 		};
@@ -297,8 +299,8 @@ fn inputs(members: &Members, units: &Units) -> Inputs {
 		};
 		// A unit's root source file is the first input, so a benchmark target's is its own.
 		found.seen.insert(root.clone());
-		// The package the unit built: the deepest one its root source file lies in.
-		let Some(owner) = deepest(members, root) else {
+		// The package Cargo built the unit for, whichever directory its source lies in.
+		let Some(owner) = deepest(members, manifest) else {
 			continue;
 		};
 		for input in &inputs {
@@ -463,17 +465,22 @@ impl Changed {
 	pub(crate) fn narrow(&self, built: &Built, options: &Options) -> Narrowed {
 		let members = &self.members;
 		let mut targets: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
-		for src in built.sources() {
-			match deepest(members, &normalize(src)) {
+		for (src, package) in built.sources() {
+			match deepest(members, package) {
 				Some(package) => targets.entry(package.clone()).or_default().push(src.to_owned()),
 				None => {
 					eprintln!(
-						"swole: scope: the whole suite: {} is a benchmark target outside every package",
+						"swole: scope: the whole suite: {} is a benchmark target of a package outside the workspace",
 						src.display()
 					);
 					return Narrowed::All;
 				}
 			}
+		}
+		if targets.is_empty() {
+			// So the run fails as one with `--all` does, rather than passing with nothing measured.
+			eprintln!("swole: scope: the whole suite: the build produced no benchmark target");
+			return Narrowed::All;
 		}
 		let inputs = inputs(members, &built.units);
 		match affected(members, &self.top, &self.paths, &inputs, &targets) {
@@ -815,8 +822,8 @@ mod tests {
 			hit(&["README.md", "quest/m0/a.md", ".github/ci.yml"], &none),
 			packages(&[])
 		);
-		// A member's own manifest is its own.
-		assert_eq!(hit(&["crates/solo/Cargo.toml"], &none), packages(&["solo"]));
+		// A member's manifest too, since it can change how another member's dependencies compile.
+		assert!(matches!(hit(&["crates/solo/Cargo.toml"], &none), Affected::All(_)));
 	}
 
 	#[test]
