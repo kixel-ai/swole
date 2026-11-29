@@ -757,15 +757,16 @@ fn configured_runner(dir: &Path, args: &[String], env: &BTreeMap<String, String>
 /// from its `target.<triple>.rustflags` and `target.<cfg>.rustflags`, else its `build.rustflags`
 /// (see [`merge`]). A source that overrides another's list is joined after it, in Cargo's
 /// precedence: the config files, then the environment's `CARGO_BUILD_RUSTFLAGS` and
-/// `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`, then each `--config`.
+/// `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`, then each `--config`. Where nothing sets any, there are
+/// none, and nothing else is read.
 ///
-/// The one thing Cargo does that this does not is evaluate a `cfg()` key against the cfgs
-/// that `-C target-feature` in rustflags changes, which Cargo itself does not either.
+/// A `cfg()` key matches the cfgs rustc prints given the flags that need no cfg to select them,
+/// as Cargo probes them: a triple's or `build.rustflags` of `-Ctarget-feature=+avx2` makes
+/// `target.'cfg(target_feature = "avx2")'` match, but a cfg key's own flags change none that
+/// another cfg key sees.
 fn config_rustflags(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
 	let config = config(dir, args, env)?;
-	let target = build_target(dir, args, env, &config)?;
-	let environment = env_source(env, &target);
-	let layers: Vec<&Source> = config.files.iter().chain([&environment]).chain(&config.cli).collect();
+	let sources = || config.files.iter().chain(&config.cli);
 	// The unstable `host` config sets flags for build scripts, which swole would not merge.
 	if let Some(name) = env
 		.keys()
@@ -775,31 +776,47 @@ fn config_rustflags(dir: &Path, args: &[String], env: &BTreeMap<String, String>)
 			"the environment's {name} sets host rustflags, which swole does not merge"
 		));
 	}
-	if let Some(layer) = layers.iter().find(|layer| {
-		let host = layer.table.get("host").and_then(toml::Value::as_table);
-		host.is_some_and(|host| host.contains_key("rustflags")) || sets_per(&layer.table, "host", "rustflags")
+	if let Some(source) = sources().find(|source| {
+		let host = source.table.get("host").and_then(toml::Value::as_table);
+		host.is_some_and(|host| host.contains_key("rustflags")) || sets_per(&source.table, "host", "rustflags")
 	}) {
 		return Err(format!(
 			"{} sets host rustflags, which swole does not merge",
-			layer.name
+			source.name
 		));
 	}
-	let cfgs = rustc(dir, env, &["--print", "cfg", "--target", &target])?
+	let sets = env.keys().any(|name| {
+		name == "CARGO_BUILD_RUSTFLAGS" || (name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS"))
+	}) || sources().any(|source| {
+		let build = source.table.get("build");
+		build.is_some_and(|build| build.get("rustflags").is_some()) || sets_per(&source.table, "target", "rustflags")
+	});
+	if !sets {
+		return Ok(Vec::new());
+	}
+	let target = build_target(dir, args, env, &config)?;
+	let environment = env_source(env, &target);
+	let layers: Vec<&Source> = config.files.iter().chain([&environment]).chain(&config.cli).collect();
+	let first = merge(&layers, &target, None)?;
+	let mut probe = vec!["--print", "cfg", "--target", &target];
+	probe.extend(first.iter().map(String::as_str));
+	let cfgs = rustc(dir, env, &probe)?
 		.lines()
 		.map(|line| {
 			line.parse::<Cfg>()
 				.map_err(|e| format!("cannot parse the cfg {line} rustc printed: {e}"))
 		})
 		.collect::<Result<Vec<_>, _>>()?;
-	merge(&layers, &target, &cfgs)
+	merge(&layers, &target, Some(&cfgs))
 }
 
-/// The rustflags `layers`, lowest precedence first, give a build for `target`, whose `cfgs` rustc
-/// printed. Cargo takes one tier of them: every `target.<triple>.rustflags` and every
-/// `target.<cfg>.rustflags` whose cfg `target` matches, the triple's first, then the cfgs' in the
-/// order of their keys, joined, unless that is no flags at all, then `build.rustflags`.
-/// Each tier's lists join across layers instead of the higher replacing the lower.
-fn merge(layers: &[&Source], target: &str, cfgs: &[Cfg]) -> Result<Vec<String>, String> {
+/// The rustflags `layers`, lowest precedence first, give a build for `target`, whose `cfgs`
+/// rustc printed, or no cfg key's where `cfgs` is none. Cargo takes one tier of them: every
+/// `target.<triple>.rustflags` and every `target.<cfg>.rustflags` whose cfg matches, the
+/// triple's first, then the cfgs' in the order of their keys, joined, unless that is no flags at
+/// all, then `build.rustflags`. Each tier's lists join across layers instead of the higher
+/// replacing the lower.
+fn merge(layers: &[&Source], target: &str, cfgs: Option<&[Cfg]>) -> Result<Vec<String>, String> {
 	let mut build = Vec::new();
 	let mut triple = Vec::new();
 	let mut by_cfg: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -815,7 +832,7 @@ fn merge(layers: &[&Source], target: &str, cfgs: &[Cfg]) -> Result<Vec<String>, 
 			};
 			if key == target {
 				triple.extend(list(value)?);
-			} else if CfgExpr::matches_key(key, cfgs) {
+			} else if cfgs.is_some_and(|cfgs| CfgExpr::matches_key(key, cfgs)) {
 				by_cfg.entry(key).or_default().extend(list(value)?);
 			}
 		}
@@ -1540,6 +1557,25 @@ mod tests {
 	}
 
 	#[test]
+	fn evaluates_a_cfg_key_against_the_cfgs_the_flags_without_one_change() {
+		let host = Command::new("rustc").arg("-vV").output().unwrap().stdout;
+		let host = String::from_utf8(host).unwrap();
+		let host = host
+			.lines()
+			.find_map(|line| line.strip_prefix("host: "))
+			.unwrap()
+			.to_owned();
+		// The triple's `-Ctarget-feature` selects the first cfg key, but what that one adds is
+		// not seen by the second: Cargo probes the cfgs once.
+		let config = format!(
+			"[target.{host}]\nrustflags = [\"-Ctarget-feature=+avx2\"]\n\
+			 [target.'cfg(target_feature=\"avx2\")']\nrustflags = [\"-Ctarget-feature=+bmi2\", \"--cfg=m_avx2\"]\n\
+			 [target.'cfg(target_feature=\"bmi2\")']\nrustflags = [\"--cfg=m_bmi2\"]\n"
+		);
+		agrees_with_cargo(&[("ws/crate/.cargo/config.toml", &config)], &[], &[], &["--cfg=m_avx2"]);
+	}
+
+	#[test]
 	fn refuses_flags_it_would_not_merge() {
 		let fixture = Fixture::new(&[("ws/.cargo/config.toml", "[host]\nrustflags = []\n")]);
 		let err = config_rustflags(&fixture.dir(), &[], &fixture.env(&[])).unwrap_err();
@@ -1556,6 +1592,12 @@ mod tests {
 			"--target=x86_64-unknown-linux-gnu",
 		]
 		.map(str::to_owned);
+		// Nothing sets rustflags, so no target's are wanted and the build is none of swole's concern.
+		assert_eq!(
+			config_rustflags(&fixture.dir(), &args, &fixture.env(&[])).unwrap(),
+			Vec::<String>::new()
+		);
+		let fixture = Fixture::new(&[("ws/.cargo/config.toml", "[build]\nrustflags = []\n")]);
 		let err = config_rustflags(&fixture.dir(), &args, &fixture.env(&[])).unwrap_err();
 		assert!(err.contains("2 targets"), "{err}");
 	}
