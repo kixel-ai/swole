@@ -1344,7 +1344,13 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 			values.push(reading.values.clone());
 			first.get_or_insert(reading);
 		}
-		break (values, first.expect("a host that counts has a pass"), libcs, throughput, runs);
+		break (
+			values,
+			first.expect("a host that counts has a pass"),
+			libcs,
+			throughput,
+			runs,
+		);
 	};
 	let libc = fingerprint::require_single_libc(
 		libcs.iter().map(|(label, libc)| (label.as_str(), libc.as_deref())),
@@ -1474,7 +1480,9 @@ fn one(job: &Job, dir: &Path, preload: &Path) -> Measured {
 		None => {}
 	}
 	if let Some(name) = recorded.keys().next() {
-		return Err(format!("{label} recorded counts of {name}, which Valgrind counted nothing of"));
+		return Err(format!(
+			"{label} recorded counts of {name}, which Valgrind counted nothing of"
+		));
 	}
 	Ok(measured)
 }

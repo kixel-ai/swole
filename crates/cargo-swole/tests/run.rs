@@ -518,11 +518,21 @@ fn carries_recorded_counts_through_sim_and_quick() {
 		}
 		assert!(out.status.success(), "{mode}: {err}");
 		let table = String::from_utf8(out.stdout).unwrap();
-		assert!(table.contains(&format!("| {file}steady | turns | 3 |\n")), "{mode}: {table}");
-		assert!(table.contains(&format!("| {file}steady | turns/item | 0.750 count/item |\n")), "{mode}: {table}");
+		assert!(
+			table.contains(&format!("| {file}steady | turns | 3 |\n")),
+			"{mode}: {table}"
+		);
+		assert!(
+			table.contains(&format!("| {file}steady | turns/item | 0.750 count/item |\n")),
+			"{mode}: {table}"
+		);
 		let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(report).unwrap()).unwrap();
 		let head = |name: &str| report["benchmarks"][format!("{file}{name}")]["head"].clone();
-		assert_eq!(head("steady")["turns"], serde_json::json!({ "value": 3, "unit": "count" }), "{mode}");
+		assert_eq!(
+			head("steady")["turns"],
+			serde_json::json!({ "value": 3, "unit": "count" }),
+			"{mode}"
+		);
 		assert_eq!(head("steady")["passes"]["value"], 2, "{mode}");
 		assert_eq!(head("steady")["turns/item"]["value"], 0.75, "{mode}");
 		// Another thread ran, so the count is the median of several, each the same.
@@ -537,7 +547,11 @@ fn carries_recorded_counts_through_sim_and_quick() {
 		let turns = units.keys().find(|name| name.starts_with("turns (")).unwrap();
 		assert_eq!(units[turns], "count");
 		let values = &metrics["samples"][0]["metrics"];
-		assert_eq!(values[format!("{file}steady")][turns], serde_json::json!({ "value": 3 }), "{mode}");
+		assert_eq!(
+			values[format!("{file}steady")][turns],
+			serde_json::json!({ "value": 3 }),
+			"{mode}"
+		);
 		let adds = units.keys().find(|name| name.starts_with("worker_adds (")).unwrap();
 		assert_eq!(
 			values[format!("{file}threaded")][adds],

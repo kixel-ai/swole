@@ -434,12 +434,19 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	// What `work` recorded pairs as its time does, each pair's ratio exact, and reaches `--out` as a
 	// count a call, with its interval.
 	assert!(
-		table.contains("| benches/spin.rs::work | spins | ~1000 (1000 to 1000) | ~2000 (2000 to 2000) | +100.00% (+100.00% to +100.00%) |\n"),
+		table.contains(
+			"| benches/spin.rs::work | spins | ~1000 (1000 to 1000) | ~2000 (2000 to 2000) | +100.00% (+100.00% to +100.00%) |\n"
+		),
 		"{table}"
 	);
 	let spins = |sample: &Value| {
 		let metrics = sample["metrics"]["benches/spin.rs::work"].as_object().unwrap();
-		metrics.iter().find(|(name, _)| name.starts_with("spins (")).unwrap().1.clone()
+		metrics
+			.iter()
+			.find(|(name, _)| name.starts_with("spins ("))
+			.unwrap()
+			.1
+			.clone()
 	};
 	let head = spins(&samples[1]);
 	for field in ["value", "lower_value", "upper_value"] {
