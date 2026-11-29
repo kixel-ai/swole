@@ -5,8 +5,7 @@ default:
     @just --list
 
 # Lint the crates, the workflows, the flake, and the quest tree.
-check:
-    cargo clippy --locked --workspace --all-targets -- -D warnings
+check: clippy
     cargo fmt --all --check
     cargo shear
     cargo sort --workspace --check --no-format
@@ -17,6 +16,11 @@ check:
     taplo format --check
     nixfmt --check flake.nix
     quest check
+
+# Lint the Rust code, the one lint that differs on each host, as CI's macOS job runs it.
+clippy:
+    # Cargo prints, without failing on them, the warnings of the libraries build.rs compiles.
+    cargo clippy --locked --workspace --all-targets -- -D warnings 2>&1 | tee /dev/stderr | { ! grep '^warning'; } > /dev/null
 
 # Run the tests, which count under the dev shell's Valgrind, and the harness's fixture once natively.
 test *args:
