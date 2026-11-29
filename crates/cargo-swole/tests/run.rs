@@ -1501,4 +1501,8 @@ fn builds_one_binary_for_every_mode_whatever_the_checkout_path() {
 	let out = swole(&first, &["sim"]);
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	assert!(!String::from_utf8_lossy(&out.stderr).contains("Compiling "));
+	// So does listing.
+	let out = swole(&first, &["list"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	assert!(!String::from_utf8_lossy(&out.stderr).contains("Compiling "));
 }
