@@ -876,9 +876,10 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		}
 		counts.counts.insert(name, taken[taken.len() / 2]);
 	}
+	let mut sizes = inspect::Texts::default();
 	counts.text = jobs
 		.iter()
-		.filter_map(|job| Some((job.expect.clone()?, inspect::text(job)?)))
+		.filter_map(|job| Some((job.expect.clone()?, sizes.of(job)?)))
 		.filter(|(name, _)| counts.counts.contains_key(name))
 		.collect();
 	if let Some(wanted) = &options.benchmarks {

@@ -232,19 +232,25 @@ impl Elf {
 	}
 }
 
-/// The size of the `.text` of the executable `job` runs, all its code, or none for a job that is no
-/// ELF file, such as a `--program`'s shell command. Read after a run, so it never touches a count.
-pub fn text(job: &Job) -> Option<u64> {
-	// A target's benchmarks share one executable, which is read once.
-	static SEEN: std::sync::Mutex<BTreeMap<PathBuf, Option<u64>>> = std::sync::Mutex::new(BTreeMap::new());
-	let path = Path::new(job.command.get_program());
-	let mut seen = SEEN.lock().expect("the lock is never poisoned");
-	*seen.entry(path.to_owned()).or_insert_with(|| {
-		use object::{Object as _, ObjectSection as _};
-		let data = std::fs::read(path).ok()?;
-		let file = object::File::parse(&*data).ok()?;
-		Some(file.section_by_name(".text")?.size())
-	})
+/// The size of the `.text` of each executable a set of jobs runs, read once each: a target's
+/// benchmarks share one. A set is of one build, since a later build may replace an executable at
+/// the same path.
+#[derive(Default)]
+pub struct Texts(BTreeMap<PathBuf, Option<u64>>);
+
+impl Texts {
+	/// The size of the `.text` of the executable `job` runs, all its code, or none for a job that is
+	/// no ELF file, such as a `--program`'s shell command. Read after a run, so it never touches
+	/// a count.
+	pub fn of(&mut self, job: &Job) -> Option<u64> {
+		let path = Path::new(job.command.get_program());
+		*self.0.entry(path.to_owned()).or_insert_with(|| {
+			use object::{Object as _, ObjectSection as _};
+			let data = std::fs::read(path).ok()?;
+			let file = object::File::parse(&*data).ok()?;
+			Some(file.section_by_name(".text")?.size())
+		})
+	}
 }
 
 /// One function of a profile: its self cost, and where its code is when it is the executable's.

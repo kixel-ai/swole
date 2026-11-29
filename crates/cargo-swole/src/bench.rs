@@ -239,6 +239,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let mut details: [BTreeMap<String, Vec<Measure>>; 2] = Default::default();
 	// The size of the code each benchmark's executable holds, by side, which `--report` records.
 	let mut texts: [BTreeMap<String, u64>; 2] = Default::default();
+	let mut sizes: [crate::inspect::Texts; 2] = Default::default();
 	// Each paired benchmark's throughput change, from its paired timing.
 	let mut rates = BTreeMap::new();
 	// The benchmarks beside which another thread ran, on either side, whose counters, when the
@@ -394,7 +395,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			let mut watched = true;
 			for (i, (side, job)) in [(Which::Base, &base), (Which::Head, &head)].into_iter().enumerate() {
 				let Some(job) = job else { continue };
-				if let Some(text) = crate::inspect::text(job) {
+				if let Some(text) = sizes[i].of(job) {
 					texts[i].insert(name.clone(), text);
 				}
 				if timed_threaded[i] {
