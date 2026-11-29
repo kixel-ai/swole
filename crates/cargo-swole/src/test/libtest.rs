@@ -27,6 +27,8 @@ pub enum Event {
 	Granted,
 	/// libtest started, after the binary's start-up.
 	Running,
+	/// libtest summed up its run, its last line.
+	Summary,
 	/// A test started.
 	Started(String),
 	/// A test ended.
@@ -107,6 +109,8 @@ impl Parser {
 			self.failures = true;
 		} else if line.starts_with("running ") && (line.ends_with(" tests") || line.ends_with(" test")) {
 			events.push(Event::Running);
+		} else if line.starts_with("test result: ") {
+			events.push(Event::Summary);
 		} else if let Some(rest) = line.strip_prefix("test ")
 			&& let Some((name, outcome)) = rest.split_once(" ... ")
 		{
