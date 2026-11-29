@@ -388,16 +388,16 @@ fn target(bench: &str, args: &[&str]) -> Command {
 
 /// Each of a benchmark's allocation measures in a report's side: its value, and whether it is
 /// sampled, its least and most beside it.
-fn allocs(side: &serde_json::Value) -> ([u64; 3], bool) {
-	let mut values = [0; 3];
+fn allocs(side: &serde_json::Value) -> ([i64; 4], bool) {
+	let mut values = [0; 4];
 	let mut sampled = None;
-	for (i, name) in ["alloc_count", "alloc_bytes", "peak_live_bytes"]
+	for (i, name) in ["alloc_count", "alloc_bytes", "peak_live_bytes", "retained_bytes"]
 		.into_iter()
 		.enumerate()
 	{
 		let measure = &side[name];
 		assert_eq!(measure["pass"], "allocation", "{name}: {side}");
-		values[i] = measure["value"].as_u64().unwrap_or_else(|| panic!("{name}: {side}"));
+		values[i] = measure["value"].as_i64().unwrap_or_else(|| panic!("{name}: {side}"));
 		let this = measure["sampled"].as_bool().unwrap();
 		assert_eq!(this, measure.get("lower").is_some(), "{name}: {side}");
 		assert_eq!(*sampled.get_or_insert(this), this, "{side}");
@@ -406,8 +406,9 @@ fn allocs(side: &serde_json::Value) -> ([u64; 3], bool) {
 }
 
 /// The interposer counts what a counting `#[global_allocator]` does on every single-threaded
-/// workload, exactly; a call beside another thread, even one that never allocates, is sampled;
-/// and an allocator that never reaches malloc has no counts rather than none.
+/// workload, exactly, its heap kept across blocks from before the call too; a call beside another
+/// thread, even one that never allocates, is sampled; and an allocator that never reaches malloc
+/// has no counts rather than none.
 #[test]
 fn counts_allocations_as_a_global_allocator_does() {
 	let dir = scratch("allocs");
@@ -430,8 +431,8 @@ fn counts_allocations_as_a_global_allocator_does() {
 	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
 	let file = "crates/swole/benches/allocs.rs::";
 	let side = |name: &str| report["benchmarks"][format!("{file}{name}")]["head"].clone();
-	for name in ["vec", "boxes", "string", "aligned"] {
-		let counted: Vec<u64> = std::fs::read_to_string(dir.join(name))
+	for name in ["vec", "boxes", "string", "aligned", "grown", "dropped", "warmed"] {
+		let counted: Vec<i64> = std::fs::read_to_string(dir.join(name))
 			.unwrap()
 			.split(' ')
 			.map(|n| n.parse().unwrap())
@@ -443,8 +444,32 @@ fn counts_allocations_as_a_global_allocator_does() {
 			counted,
 			"{name}: the interposer against the global allocator"
 		);
-		assert!(values[0] > 0, "{name}");
 	}
+	// The setup's vector the call regrows keeps only its growth, 64 u64s to 128, and the input
+	// the call drops leaves it holding less than before.
+	assert_eq!(allocs(&side("grown")).0[3], (128 - 64) * 8);
+	assert_eq!(allocs(&side("dropped")).0[3], 100 - 4096);
+	// The kept vector the first, uncounted call grew has room by the counted one.
+	assert_eq!(allocs(&side("warmed")).0, [0; 4]);
+	for name in ["vec", "boxes", "string", "aligned", "grown", "dropped"] {
+		let count = allocs(&side(name)).0[0];
+		assert!(count > 0, "{name}");
+		// Sim names where they came from: the benchmark itself, past the global allocator that
+		// counts them, and the sites add up to the count.
+		let sites = report["benchmarks"][format!("{file}{name}")]["alloc_sites"]["head"]
+			.as_array()
+			.unwrap_or_else(|| panic!("{name}: {report}"))
+			.clone();
+		let sited: i64 = sites.iter().map(|site| site["allocations"].as_i64().unwrap()).sum();
+		assert_eq!(sited, count, "{name}: {sites:?}");
+		assert!(
+			sites.iter().all(|site| site["function"] == format!("allocs::{name}")),
+			"{name}: {sites:?}"
+		);
+	}
+	let string = &report["benchmarks"][format!("{file}string")]["alloc_sites"]["head"][0];
+	assert_eq!(string["calling"], "alloc::fmt::format::format_inner", "{string}");
+	assert_eq!(string["allocations"], 200, "{string}");
 	for name in ["spawned", "beside"] {
 		assert!(allocs(&side(name)).1, "{name}");
 	}
@@ -463,13 +488,26 @@ fn counts_allocations_as_a_global_allocator_does() {
 		.find(|(series, _)| series.starts_with("alloc_count ("))
 		.unwrap();
 	assert_eq!(unit, "allocations");
-	let fingerprint = series.strip_prefix("alloc_count (").unwrap().strip_suffix(')').unwrap();
+	let fingerprint = series.strip_prefix("alloc_count (").unwrap().split(' ').next().unwrap();
 	assert!(
 		fingerprint.starts_with(&format!("{}+", report["fingerprint"].as_str().unwrap())),
 		"{fingerprint}"
 	);
+	// Each benchmark's series also carry the hash of the variables it read, which one that starts
+	// a thread does where its setup reads none.
 	let point = |name: &str| {
-		metrics["samples"][0]["metrics"][format!("{file}{name}")][format!("peak_live_bytes ({fingerprint})")].clone()
+		let measures = metrics["samples"][0]["metrics"][format!("{file}{name}")]
+			.as_object()
+			.unwrap();
+		let (series, point) = measures
+			.iter()
+			.find(|(series, _)| series.starts_with("peak_live_bytes ("))
+			.unwrap();
+		assert!(
+			series.starts_with(&format!("peak_live_bytes ({fingerprint}")),
+			"{series}"
+		);
+		point.clone()
 	};
 	assert!(point("vec").get("lower_value").is_none(), "{}", point("vec"));
 	assert!(point("spawned").get("lower_value").is_some(), "{}", point("spawned"));
@@ -862,7 +900,7 @@ fn counts_with_perf_counters_what_valgrind_does() {
 	let again = table(&harness(&["quick", "--benchmarks", list]).stdout);
 	assert_eq!(perf.keys().collect::<Vec<_>>(), again.keys().collect::<Vec<_>>());
 	let short = perf.values().filter(|&&count| count < 5000).count();
-	assert_eq!(short, 11, "{perf:?}");
+	assert_eq!(short, 12, "{perf:?}");
 	for (name, &count) in &perf {
 		let other = again[name];
 		if count < 5000 {
@@ -1009,7 +1047,8 @@ fn codec(rounds: u64) -> String {
 	format!(
 		"pub const ROUNDS: u64 = {rounds};\n\n\
 		 #[inline(never)]\npub fn encode(n: u64) -> u64 {{\n\t(0..n).fold(0, |a, b| std::hint::black_box(a ^ b))\n}}\n\n\
-		 #[inline(never)]\npub fn decode(n: u64) -> u64 {{\n\t(0..n * ROUNDS).fold(0, |a, b| std::hint::black_box(a + b))\n}}\n"
+		 #[inline(never)]\npub fn decode(n: u64) -> u64 {{\n\t(0..n * ROUNDS).fold(0, |a, b| std::hint::black_box(a + b))\n}}\n\n\
+		 #[inline(never)]\npub fn keep(n: u64) -> Vec<Box<u64>> {{\n\t(0..n * ROUNDS).map(Box::new).collect()\n}}\n"
 	)
 }
 
@@ -1035,6 +1074,7 @@ fn names_the_function_whose_work_changed_beside_each_changed_benchmark() {
 		"static ROUNDS: swole::Counter = swole::Counter::new(\"rounds\");\n\n\
 		 #[swole::bench]\nfn codec() -> u64 {\n\tROUNDS.add(a::ROUNDS);\n\ta::encode(std::hint::black_box(1000)) + a::decode(std::hint::black_box(1000))\n}\n\n\
 		 #[swole::bench]\nfn steady() -> u64 {\n\ta::encode(std::hint::black_box(1000))\n}\n\n\
+		 #[swole::bench]\nfn kept() -> Vec<Box<u64>> {\n\ta::keep(std::hint::black_box(2))\n}\n\n\
 		 fn main() {\n\tswole::main();\n}\n",
 	)
 	.unwrap();
@@ -1061,7 +1101,7 @@ fn names_the_function_whose_work_changed_beside_each_changed_benchmark() {
 	let rows = |measure: &str| -> Vec<&str> {
 		shifted
 			.lines()
-			.filter(|row| row.contains(&format!("| {measure} |")))
+			.filter(|row| row.starts_with("| a/benches/x.rs::codec |") && row.contains(&format!("| {measure} |")))
 			.collect()
 	};
 	// Only `decode` ran more instructions, and the unchanged benchmark has none to attribute. A
@@ -1069,17 +1109,30 @@ fn names_the_function_whose_work_changed_beside_each_changed_benchmark() {
 	for measure in ["instructions", "estimated cycles", "data reads"] {
 		let rows = rows(measure);
 		assert!(
-			rows.first()
-				.is_some_and(|row| row.contains("| a/benches/x.rs::codec |") && row.contains("`a::decode`")),
+			rows.first().is_some_and(|row| row.contains("`a::decode`")),
 			"{measure}: {shifted}"
 		);
 	}
-	let instructions = rows("instructions");
-	assert_eq!(instructions.len(), 1, "{shifted}");
+	assert_eq!(rows("instructions").len(), 1, "{shifted}");
 	// What the benchmark recorded compares as any other measure does.
 	assert!(
 		stdout.contains("| a/benches/x.rs::codec | rounds | 1 | 3 | +200.00% |\n"),
 		"{stdout}"
+	);
+	assert!(
+		!shifted.contains("| a/benches/x.rs::steady | instructions |"),
+		"{shifted}"
+	);
+	// `keep` allocates four boxes more, beside the one `Vec` it collects them into, all through
+	// Rust's allocation shim, and the sites name it.
+	let (_, sites) = stdout
+		.split_once("Sites behind each allocation change")
+		.unwrap_or_else(|| panic!("{stdout}"));
+	let rows: Vec<&str> = sites.lines().filter(|row| row.starts_with("| a/")).collect();
+	assert_eq!(rows.len(), 1, "{sites}");
+	assert!(
+		rows[0].starts_with("| a/benches/x.rs::kept | `a::keep` → `") && rows[0].ends_with("| 3 | 7 | +4 (+133.33%) |"),
+		"{sites}"
 	);
 }
 
@@ -1211,7 +1264,7 @@ fn compares_a_selection_only_one_side_has() {
 	assert!(err.contains("neither HEAD nor the working tree has -p c"), "{err}");
 }
 
-/// A target that lists no benchmark, its `#[bench]`es all compiled out or a plain `main` as
+/// A target that lists no benchmark, its `#[bench]`es all compiled out or of empty args, or a plain `main` as
 /// Criterion's before a rewrite, adds none and is named, on either side of a compare; a run
 /// left with no benchmark still fails.
 #[test]
@@ -1237,7 +1290,7 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 	std::fs::write(&manifest, toml).unwrap();
 	std::fs::write(
 		repo.join("a/benches/none.rs"),
-		"#[cfg(any())]\n#[swole::bench]\nfn gone() {}\n\nfn main() {\n\tswole::main();\n}\n",
+		"#[cfg(any())]\n#[swole::bench]\nfn gone() {}\n\n#[swole::bench(args = Vec::<u32>::new())]\nfn absent(_: u32) {}\n\nfn main() {\n\tswole::main();\n}\n",
 	)
 	.unwrap();
 	// The base's `x` is a plain `main`, as a Criterion target's that prints nothing swole reads.
@@ -1285,6 +1338,226 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 		let err = String::from_utf8_lossy(&out.stderr);
 		assert!(!out.status.success(), "{args:?}");
 		assert!(err.contains("no benchmark ran"), "{args:?}: {err}");
+	}
+}
+
+/// A workspace whose benchmarks read the environment and a file: `branch` runs as many
+/// iterations as a variable read in its setup and one compiled in with `option_env!` have bytes,
+/// `file` reads a fixture in its setup, and `plain` reads nothing of its own but a path its build
+/// script made; its build script reruns on `ENVFP_BUILD`. Its `inside` target reads a variable and
+/// stats a path inside each call, and reads a variable inside its first call alone.
+fn reader(repo: &Path) {
+	let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../swole");
+	std::fs::create_dir_all(repo.join("a/benches")).unwrap();
+	std::fs::create_dir_all(repo.join("a/src")).unwrap();
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("Cargo.toml"),
+		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n",
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("a/Cargo.toml"),
+		format!(
+			"[package]\nname = \"a\"\nedition = \"2024\"\n\n[dev-dependencies]\nswole = {{ path = {harness:?} }}\n\n\
+			 [[bench]]\nname = \"e\"\nharness = false\n\n[[bench]]\nname = \"inside\"\nharness = false\n"
+		),
+	)
+	.unwrap();
+	std::fs::write(repo.join("a/src/lib.rs"), "").unwrap();
+	std::fs::write(repo.join("a/fixture.bin"), [7u8; 64]).unwrap();
+	std::fs::write(
+		repo.join("a/build.rs"),
+		"fn main() {\n\tprintln!(\"cargo::rerun-if-env-changed=ENVFP_BUILD\");\n\t\
+		 let out = std::env::var(\"OUT_DIR\").unwrap();\n\tprintln!(\"cargo::rustc-env=ENVFP_GEN={out}/gen\");\n}\n",
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("a/benches/e.rs"),
+		r#"use std::hint::black_box;
+
+fn iterations() -> u64 {
+	let read = std::env::var("ENVFP_RUN").map_or(0, |value| value.len() as u64);
+	1000 + read + option_env!("ENVFP_MACRO").map_or(0, |value| value.len() as u64)
+}
+
+#[swole::bench(setup = iterations)]
+fn branch(n: &u64) -> u64 {
+	(0..*n).map(black_box).sum()
+}
+
+fn fixture() -> Vec<u8> {
+	// Relative to the package, where Cargo runs a benchmark, so no build names the checkout.
+	std::fs::read("fixture.bin").unwrap()
+}
+
+#[swole::bench(setup = fixture)]
+fn file(data: &Vec<u8>) -> u64 {
+	data.iter().map(|&b| black_box(u64::from(b))).sum()
+}
+
+/// A path its build script made, which names where the checkout is.
+const GENERATED: &str = env!("ENVFP_GEN");
+
+#[swole::bench]
+fn plain() -> u64 {
+	(0..1000u64).map(black_box).sum::<u64>() + black_box(GENERATED.len() as u64 & 0)
+}
+
+fn main() {
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("a/benches/inside.rs"),
+		r#"#[swole::bench]
+fn variable() -> bool {
+	std::env::var_os("ENVFP_INSIDE").is_some()
+}
+
+static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Reads the variable on its first call alone, as a library's lazy setup does, which the
+/// uncounted call before the count absorbs.
+#[swole::bench]
+fn once() -> bool {
+	*ONCE.get_or_init(|| std::env::var_os("ENVFP_INSIDE").is_some())
+}
+
+#[swole::bench]
+fn path() -> bool {
+	std::path::Path::new("/envfp-inside").exists()
+}
+
+fn main() {
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
+}
+
+#[test]
+fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() {
+	let repo = scratch("env");
+	// The same workspace at a longer path, which must hash the same.
+	let moved = scratch("env-moved-somewhere-longer");
+	let cache = scratch("env-cache");
+	reader(&repo);
+	reader(&moved);
+	let run = |mode: &str, dir: &Path, vars: &[(&str, &str)], args: &[&str]| {
+		let report = dir.join("report.json");
+		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		command
+			.args([mode, "--report"])
+			.arg(&report)
+			.args(args)
+			.current_dir(dir)
+			.env("XDG_CACHE_HOME", &cache)
+			.env(
+				"CARGO_TARGET_DIR",
+				Path::new(env!("CARGO_TARGET_TMPDIR")).join("env-target"),
+			)
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("GITHUB_STEP_SUMMARY");
+		for name in ["ENVFP_RUN", "ENVFP_MACRO", "ENVFP_BUILD", "ENVFP_INSIDE"] {
+			command.env_remove(name);
+		}
+		command.envs(vars.iter().copied());
+		let out = command.output().unwrap();
+		let report = out
+			.status
+			.success()
+			.then(|| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&report).unwrap()).unwrap());
+		(out, report)
+	};
+	let hashes = |dir: &Path, vars: &[(&str, &str)]| {
+		let (out, report) = run("sim", dir, vars, &["--", "--bench", "e"]);
+		let report = report.unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+		let hash = |name: &str| report["benchmarks"][format!("a/benches/e.rs::{name}")]["env"].clone();
+		(hash("branch"), hash("file"), hash("plain"), report)
+	};
+	let (branch, file, plain, base) = hashes(&repo, &[]);
+	let report = &base;
+	// Every benchmark of the build reads what its build read, unset.
+	assert!(plain.is_string(), "{report:#}");
+	let entry = &report["benchmarks"]["a/benches/e.rs::branch"];
+	assert_eq!(entry["variables"], serde_json::json!(["ENVFP_RUN"]), "{report:#}");
+	let built = entry["build_variables"].as_array().unwrap();
+	for name in ["ENVFP_BUILD", "ENVFP_MACRO"] {
+		assert!(built.contains(&name.into()), "{report:#}");
+	}
+	// The fixture's read, relative to the workspace, and nothing of the harness's own.
+	let files = &report["benchmarks"]["a/benches/e.rs::file"]["files"];
+	assert!(
+		files
+			.as_array()
+			.is_some_and(|files| files.contains(&"open 0 a/fixture.bin flags=0x80000".into())),
+		"{report:#}"
+	);
+	assert!(
+		report["benchmarks"]["a/benches/e.rs::plain"]["files"].is_null(),
+		"{report:#}"
+	);
+	assert!(
+		report["benchmarks"]["a/benches/e.rs::plain"]["variables"].is_null(),
+		"{report:#}"
+	);
+
+	// A value the setup reads moves only its benchmark's hash; a variable none reads moves none.
+	let (b, f, p, report) = hashes(&repo, &[("ENVFP_RUN", "abc"), ("USER", "envfp"), ("ENVFP_UNREAD", "1")]);
+	assert_ne!(b, branch, "{report:#}");
+	assert_eq!((&f, &p), (&file, &plain), "{report:#}");
+	// What the build reads moves every benchmark it built.
+	for vars in [[("ENVFP_BUILD", "1")], [("ENVFP_MACRO", "1")]] {
+		let (b, f, p, report) = hashes(&repo, &vars);
+		assert!(b != branch && f != file && p != plain, "{vars:?}: {report:#}");
+	}
+	// Where the checkout is moves nothing, the counts included, though the inputs directory the
+	// launch names sits under it.
+	let (b, f, p, report) = hashes(&moved, &[]);
+	assert_eq!((b, f, p), (branch.clone(), file.clone(), plain.clone()), "{report:#}");
+	for name in ["branch", "file", "plain"] {
+		let head = |report: &serde_json::Value| report["benchmarks"][format!("a/benches/e.rs::{name}")]["head"].clone();
+		assert_eq!(head(&report), head(&base), "{name}");
+	}
+
+	// A read inside a count fails it, naming each, natively too where perf counters are allowed.
+	for mode in ["sim", "quick"] {
+		let (out, _) = run(mode, &repo, &[("ENVFP_INSIDE", "1")], &["--", "--bench", "inside"]);
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success(), "{mode}: {err}");
+		if mode == "quick" && err.contains("quick counts with perf counters, and") {
+			continue;
+		}
+		assert!(
+			err.contains("a/benches/inside.rs::variable: its measured call read the environment variable ENVFP_INSIDE"),
+			"{mode}: {err}"
+		);
+		assert!(
+			err.contains("a/benches/inside.rs::path: its measured call called statx on /envfp-inside"),
+			"{mode}: {err}"
+		);
+		assert!(!err.contains("inside.rs::once: its measured call"), "{mode}: {err}");
+	}
+	// Natively, the benchmarks read what they read under Valgrind, and swole's own `LD_PRELOAD`,
+	// which the harness looks up, enters no hash.
+	let (out, report) = run("quick", &repo, &[], &["--", "--bench", "e"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	if !err.contains("quick counts with perf counters, and") {
+		let report = report.unwrap_or_else(|| panic!("{err}"));
+		let hash = |name: &str| report["benchmarks"][format!("a/benches/e.rs::{name}")]["env"].clone();
+		assert_eq!(
+			(hash("branch"), hash("file"), hash("plain")),
+			(branch, file, plain),
+			"{report:#}"
+		);
 	}
 }
 
@@ -1460,4 +1733,128 @@ fn main() { swole::main(); }
 		instructions["lower"].is_number() && instructions["upper"].is_number(),
 		"{entry}"
 	);
+}
+
+/// A workspace at `dir` of one package, `a`, whose benchmark target `x` is built where its
+/// profile asks for no debuginfo.
+fn checkout(dir: &Path) {
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		dir.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		dir.join("Cargo.toml"),
+		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n\n[profile.bench]\ndebug = false\nstrip = true\n",
+	)
+	.unwrap();
+	package(dir, "a", "x", &[]);
+}
+
+/// swole in the checkout `dir` with `args`, offline.
+fn swole(dir: &Path, args: &[&str]) -> Output {
+	Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(args)
+		.current_dir(dir)
+		.env("CARGO_NET_OFFLINE", "true")
+		.env_remove("GITHUB_STEP_SUMMARY")
+		.output()
+		.unwrap()
+}
+
+/// The benchmark target `x`'s executable in the checkout `dir`.
+fn executable(dir: &Path) -> PathBuf {
+	let found: Vec<_> = std::fs::read_dir(dir.join("target/release/deps"))
+		.unwrap()
+		.map(|entry| entry.unwrap().path())
+		.filter(|path| {
+			path.extension().is_none()
+				&& path
+					.file_name()
+					.is_some_and(|name| name.to_string_lossy().starts_with("x-"))
+		})
+		.collect();
+	assert_eq!(found.len(), 1, "{found:?}");
+	found.into_iter().next().unwrap()
+}
+
+/// Every mode builds the benchmarks the same way, and the build records the workspace as
+/// `${workspace}`: switching modes recompiles nothing, and two checkouts at paths of different
+/// lengths build the same binary and count the same, whatever the profile asks for debuginfo.
+#[test]
+fn builds_one_binary_for_every_mode_whatever_the_checkout_path() {
+	let (first, second) = (
+		scratch("unified-a"),
+		scratch("unified-with-a-much-longer-checkout-path"),
+	);
+	let mut counts = Vec::new();
+	for dir in [&first, &second] {
+		checkout(dir);
+		let metrics = dir.join("metrics.json");
+		let out = swole(dir, &["sim", "--out", metrics.to_str().unwrap()]);
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		assert!(String::from_utf8_lossy(&out.stderr).contains("Compiling a "));
+		let metrics: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(metrics).unwrap()).unwrap();
+		counts.push(metrics["samples"][0]["metrics"].clone());
+	}
+	assert_eq!(counts[0], counts[1]);
+	assert_eq!(
+		std::fs::read(executable(&first)).unwrap(),
+		std::fs::read(executable(&second)).unwrap()
+	);
+	let bytes = std::fs::read(executable(&first)).unwrap();
+	let has = |needle: &str| bytes.windows(needle.len()).any(|window| window == needle.as_bytes());
+	assert!(has("${workspace}"));
+	assert!(!has(first.to_str().unwrap()));
+	// The line tables and the symbols stay where the profile asks for neither.
+	use object::Object;
+	let file = object::File::parse(&*bytes).unwrap();
+	assert!(file.section_by_name(".debug_line").is_some());
+	assert!(file.symbols().next().is_some());
+
+	// Callgrind names the benchmark's source file in what it dumps.
+	let profile = first.join("callgrind");
+	let status = Command::new("valgrind")
+		.args([
+			"--tool=callgrind",
+			"--instr-atstart=no",
+			"--dump-line=no",
+			"--compress-strings=no",
+		])
+		.arg(format!("--callgrind-out-file={}.%p", profile.display()))
+		.arg(executable(&first))
+		.env("SWOLE_BENCH", "a/benches/x.rs::spin")
+		.output()
+		.unwrap();
+	assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+	let dumped: String = std::fs::read_dir(&first)
+		.unwrap()
+		.map(|entry| entry.unwrap().path())
+		.filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("callgrind."))
+		.map(|path| std::fs::read_to_string(path).unwrap())
+		.collect();
+	assert!(dumped.contains("fl=${workspace}/a/benches/x.rs"), "{dumped}");
+
+	// Timing builds the same flags, and so does counting natively where the host can.
+	let out = swole(&first, &["bench"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	assert!(
+		!String::from_utf8_lossy(&out.stderr).contains("Compiling "),
+		"{}",
+		String::from_utf8_lossy(&out.stderr)
+	);
+	let out = swole(&first, &["quick"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	if out.status.success() {
+		assert!(!err.contains("Compiling "), "{err}");
+	} else {
+		assert!(err.contains("quick counts with perf counters, and"), "{err}");
+	}
+	let out = swole(&first, &["sim"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	assert!(!String::from_utf8_lossy(&out.stderr).contains("Compiling "));
+	// So does listing.
+	let out = swole(&first, &["list"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	assert!(!String::from_utf8_lossy(&out.stderr).contains("Compiling "));
 }

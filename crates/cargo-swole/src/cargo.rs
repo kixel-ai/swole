@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-use crate::Job;
+use crate::{Job, inputs};
 
 /// The cfg CodSpeed's compatibility crates take to run each benchmark once around its hooks.
 const CFG: &str = "--cfg=codspeed";
@@ -217,12 +217,101 @@ fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> {
 	Ok(launches)
 }
 
+/// Where the workspace's path is recorded as, whichever checkout built it, so a binary's bytes
+/// and debuginfo do not move with the path. It is the name mbx's own remap of the workspace root
+/// gives it, which comes after ours where a host turns that on, so a host with it and one without
+/// build the same bytes.
+const WORKSPACE: &str = "${workspace}";
+
+/// The rustc flags every benchmark of every mode builds with after the environment's, so one
+/// build serves them all: the cfg CodSpeed's crates take, and the symbols and debuginfo a profile
+/// names inlined functions by (`line-tables-only` drops the function entries that hold an inlined
+/// frame's name), which leave the code it times as it is, kept whatever its Cargo profile strips
+/// and the environment sets. As flags rather than the profile's settings, they leave what Cargo
+/// tells build scripts of the profile, such as `DEBUG`, as it is.
+const FLAGS: &[&str] = &[CFG, "-Cdebuginfo=limited", "-Cstrip=none"];
+
+/// The flags that record the workspace at `root` as [`WORKSPACE`] in everything rustc writes, so
+/// binaries built from two checkout paths are the same bytes: one for the path Cargo names it by
+/// and one for its canonical path, where they differ. Paths outside the workspace, such as a
+/// registry's under Cargo's home, and what a build script bakes in with `env!`, stay as they are.
+pub(crate) fn remap(root: &Path) -> Result<Vec<String>, String> {
+	let canonical = root
+		.canonicalize()
+		.map_err(|e| format!("cannot resolve {}: {e}", root.display()))?;
+	let mut flags = Vec::new();
+	for path in [root, canonical.as_path()] {
+		let path = path.to_str().ok_or("the workspace's path is not UTF-8")?;
+		let flag = format!("--remap-path-prefix={path}={WORKSPACE}");
+		if !flags.contains(&flag) {
+			flags.push(flag);
+		}
+	}
+	Ok(flags)
+}
+
+/// The rustflags a build gives Cargo, around those the environment sets.
+pub(crate) struct Flags {
+	/// Flags before the environment's, which they give way to: rustc takes the last remap that
+	/// matches a path, so a remap here is only a default the caller's own overrides.
+	pub fallback: Vec<String>,
+	/// Flags after the environment's, which they override: rustc takes the last of a codegen flag
+	/// given twice.
+	pub last: Vec<String>,
+}
+
+impl Flags {
+	/// The flags in the order rustc reads them, around the environment's `env`.
+	fn around(&self, env: Vec<String>) -> Vec<String> {
+		[self.fallback.clone(), env, self.last.clone()].concat()
+	}
+}
+
+/// Gives `cargo` the rustflags `flags` around those the environment sets: Cargo takes one source
+/// of rustflags and ignores the rest, so they join the environment's, or else are the only flags
+/// there are. A config that sets its own is refused before anything builds, rather than one
+/// source silently replacing another.
+///
+/// Every flag goes in `CARGO_ENCODED_RUSTFLAGS`, which splits on `\x1f` instead of spaces, since
+/// a path with a space would otherwise split a remap in two.
+pub(crate) fn rustflags(
+	cargo: &mut Command,
+	dir: &Path,
+	args: &[String],
+	env: &BTreeMap<String, String>,
+	flags: &Flags,
+) -> Result<(), String> {
+	let existing: Vec<String> = if let Ok(existing) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
+		existing
+			.split('\x1f')
+			.filter(|flag| !flag.is_empty())
+			.map(str::to_owned)
+			.collect()
+	} else if let Ok(existing) = std::env::var("RUSTFLAGS") {
+		// As Cargo splits it: on spaces only, so a tab or newline inside a flag stays in it.
+		existing
+			.split(' ')
+			.map(str::trim)
+			.filter(|flag| !flag.is_empty())
+			.map(str::to_owned)
+			.collect()
+	} else {
+		if let Some(source) = configured(dir, args, env, Key::Rustflags)? {
+			return Err(format!(
+				"{source} sets rustflags, which the flags swole builds with would replace or be replaced by: \
+				 set RUSTFLAGS to the flags the build needs, and swole adds its own to them"
+			));
+		}
+		Vec::new()
+	};
+	cargo.env("CARGO_ENCODED_RUSTFLAGS", flags.around(existing).join("\x1f"));
+	Ok(())
+}
+
 /// How to build a workspace's benchmarks.
 pub struct Build<'a> {
 	/// What to pass `cargo bench`.
 	pub args: &'a [String],
-	/// Flags rustc takes after the profile's own, beside the cfg CodSpeed's crates take.
-	pub rustflags: &'a [&'a str],
 }
 
 /// A benchmark target that lists benchmarks, and what it is written with.
@@ -237,13 +326,14 @@ struct Listed {
 /// benchmarks each has, with the workspace's root. A target that lists none, such as one whose
 /// benchmarks are all compiled out on this host, is left out, and named on stderr: whoever
 /// measures the jobs fails a run left with no benchmark.
-fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>), String> {
+fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>, BTreeSet<String>), String> {
 	let args = how.args;
-	let root = codspeed_root(&workspace_root(dir, args)?)?;
-	let targets = build(dir, args, how.rustflags)?;
+	let workspace = workspace_root(dir, args)?;
+	let root = codspeed_root(&workspace)?;
+	let (targets, read) = build(dir, args, &workspace)?;
 	if targets.is_empty() {
 		eprintln!("swole: cargo built no benchmark target");
-		return Ok((root, Vec::new()));
+		return Ok((root, Vec::new(), read));
 	}
 	// Every target lists its benchmarks at once: a harness target only evaluates their args,
 	// and one of CodSpeed's crates runs each natively, far faster than under Valgrind.
@@ -287,13 +377,13 @@ fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>), String> {
 			names,
 		});
 	}
-	Ok((root, found))
+	Ok((root, found, read))
 }
 
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
 /// benchmarks each has as a job, one benchmark a process.
 pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
-	let (root, listed) = discover(dir, how)?;
+	let (root, listed, read) = discover(dir, how)?;
 	let mut jobs = Vec::new();
 	for Listed {
 		target,
@@ -310,6 +400,9 @@ pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
 				command,
 				expect: Some(name),
 				codspeed: harness == Harness::CodSpeed,
+				// Cargo's messages carry no unit's dependencies, so every variable the build read
+				// is each benchmark's.
+				build: read.clone(),
 			});
 		}
 	}
@@ -319,7 +412,7 @@ pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and names the
 /// benchmarks they have, sorted, without running any but CodSpeed's crates'.
 pub fn names(dir: &Path, how: &Build) -> Result<Vec<String>, String> {
-	let (_, listed) = discover(dir, how)?;
+	let (_, listed, _) = discover(dir, how)?;
 	let mut names: Vec<String> = listed.into_iter().flat_map(|listed| listed.names).collect();
 	names.sort();
 	Ok(names)
@@ -462,6 +555,30 @@ pub fn members(dir: &Path, args: &[String]) -> Result<Members, String> {
 	})
 }
 
+/// The crates of the workspace the build `args` select from `dir`, as rustc names them in its
+/// symbols: each target of each member, a `-` in its name a `_`.
+pub fn crates(dir: &Path, args: &[String]) -> Result<BTreeSet<String>, String> {
+	let out = workspace(dir, args, &["metadata", "--format-version", "1", "--no-deps"])?;
+	let metadata: Value =
+		serde_json::from_slice(&out).map_err(|e| format!("cargo metadata printed something not JSON: {e}"))?;
+	let mut crates = BTreeSet::new();
+	for package in metadata["packages"]
+		.as_array()
+		.ok_or("cargo metadata listed no packages")?
+	{
+		for target in package["targets"]
+			.as_array()
+			.ok_or("cargo metadata listed a package without targets")?
+		{
+			let name = target["name"]
+				.as_str()
+				.ok_or("cargo metadata listed a target without a name")?;
+			crates.insert(name.replace('-', "_"));
+		}
+	}
+	Ok(crates)
+}
+
 /// The stdout of `cargo <command>` on the workspace the build `args` select from `dir`: their
 /// manifest, and their configs, since a config may move the workspace.
 fn workspace(dir: &Path, args: &[String], command: &[&str]) -> Result<Vec<u8>, String> {
@@ -514,12 +631,15 @@ fn codspeed_root(root: &Path) -> Result<PathBuf, String> {
 
 /// A setting [`configured`] looks for.
 #[derive(Clone, Copy)]
-enum Key {
+enum Key<'a> {
 	/// Rustflags, anywhere Cargo takes them.
 	Rustflags,
 	/// A runner, for any target: which targets a build is for follows Cargo's own precedence
 	/// across every config source, so any is refused rather than that re-implemented.
 	Runner,
+	/// An `[env]` entry for any of these variables, which Cargo gives build scripts by its own
+	/// precedence and options (`force`, `relative`), refused rather than re-implemented.
+	Env(&'a BTreeSet<String>),
 }
 
 /// Where Cargo's configuration sets `key`, if anywhere: its environment `env`, a `--config`
@@ -534,6 +654,7 @@ fn configured(dir: &Path, args: &[String], env: &BTreeMap<String, String>, key: 
 						&& name.ends_with("_RUSTFLAGS"))
 			}
 			Key::Runner => name.starts_with("CARGO_TARGET_") && name.ends_with("_RUNNER"),
+			Key::Env(_) => false,
 		};
 		if found {
 			return Ok(Some(format!("the environment's {name}")));
@@ -635,6 +756,16 @@ fn config_table(
 			build || host || per("target", "rustflags") || per("host", "rustflags")
 		}
 		Key::Runner => per("target", "runner"),
+		Key::Env(names) => {
+			let set = table
+				.get("env")
+				.and_then(toml::Value::as_table)
+				.and_then(|env| env.keys().find(|name| names.contains(*name)));
+			if let Some(name) = set {
+				return Ok(Some(format!("{source}'s [env] {name}")));
+			}
+			false
+		}
 	};
 	if found {
 		return Ok(Some(source.to_owned()));
@@ -684,8 +815,9 @@ pub fn manifest_path(args: &[String]) -> Option<&str> {
 
 /// Builds every benchmark target with CodSpeed's cfg, as `cargo codspeed build` does, and
 /// returns each with how Cargo launches it: `cargo bench` runs each through this executable as
-/// its runner, which records the launch rather than running it.
-fn build(dir: &Path, args: &[String], rustflags: &[&str]) -> Result<Vec<(Target, Launch)>, String> {
+/// its runner, which records the launch rather than running it. And each variable the build read,
+/// as [`inputs::Units::env`] names it.
+fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String> {
 	let exe = crate::perf::helper()?;
 	let exe = exe.to_str().ok_or("swole's own path is not UTF-8")?;
 	// A launch's environment holds whatever secrets the caller exported, so it goes to a
@@ -720,39 +852,22 @@ fn build(dir: &Path, args: &[String], rustflags: &[&str]) -> Result<Vec<(Target,
 		cargo.arg("--benches");
 	}
 	cargo.args(args).current_dir(dir).stdout(Stdio::piped());
-	// Cargo takes one source of rustflags and ignores the rest, so the cfg joins the flags the
-	// environment sets, or else is the only flags there are: a config that sets its own is
-	// refused before anything builds, rather than one source silently replacing another.
-	// Rustc takes the last of a codegen flag given twice, so these follow the profile's.
-	let ours: Vec<&str> = std::iter::once(CFG).chain(rustflags.iter().copied()).collect();
-	if let Ok(flags) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
-		let ours = ours.join("\x1f");
-		let flags = if flags.is_empty() {
-			ours
-		} else {
-			format!("{flags}\x1f{ours}")
-		};
-		cargo.env("CARGO_ENCODED_RUSTFLAGS", flags);
-	} else if let Ok(flags) = std::env::var("RUSTFLAGS") {
-		cargo.env("RUSTFLAGS", format!("{flags} {}", ours.join(" ")));
-	} else {
-		if let Some(source) = configured(dir, args, &env, Key::Rustflags)? {
-			return Err(format!(
-				"{source} sets rustflags, which the cfg CodSpeed's crates take would replace or be replaced by: \
-				 set RUSTFLAGS to the flags the build needs, and swole adds the cfg to them"
-			));
-		}
-		cargo.env("CARGO_ENCODED_RUSTFLAGS", ours.join("\x1f"));
-	}
+	let flags = Flags {
+		fallback: remap(workspace)?,
+		last: FLAGS.iter().map(|flag| (*flag).to_owned()).collect(),
+	};
+	rustflags(&mut cargo, dir, args, &env, &flags)?;
 	eprintln!("swole: building benchmarks in {}", dir.display());
 	let mut child = cargo.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
 	let stdout = child.stdout.take().expect("stdout is piped");
+	let mut units = inputs::Units::default();
 	let built = (|| {
 		let mut targets = Vec::new();
 		for line in BufReader::new(stdout).lines() {
 			let line = line.map_err(|e| format!("cannot read cargo's output: {e}"))?;
 			let message: Value =
 				serde_json::from_str(&line).map_err(|e| format!("cargo printed a line not JSON ({e}): {line}"))?;
+			units.note(&message)?;
 			if let Some(target) = bench(&message)? {
 				targets.push(target);
 			}
@@ -784,7 +899,15 @@ fn build(dir: &Path, args: &[String], rustflags: &[&str]) -> Result<Vec<(Target,
 			);
 		}
 	}
-	built
+	let reruns = units.reruns()?;
+	if let Some(source) = configured(dir, args, &env, Key::Env(&reruns))? {
+		return Err(format!(
+			"{source} sets a variable a build script reruns on, whose value swole cannot tell from Cargo's \
+			 configuration: export it instead, so swole hashes it into each benchmark's series"
+		));
+	}
+	let read = units.env(&env, &reruns)?;
+	let built = built
 		.into_iter()
 		.map(|target| {
 			let launch = launches.remove(&target.executable).ok_or(format!(
@@ -808,7 +931,8 @@ fn build(dir: &Path, args: &[String], rustflags: &[&str]) -> Result<Vec<(Target,
 			}
 			Ok((target, launch))
 		})
-		.collect()
+		.collect::<Result<_, String>>()?;
+	Ok((built, read))
 }
 
 /// The benchmark target a cargo message reports built, if it reports one.
@@ -832,6 +956,9 @@ fn bench(message: &Value) -> Result<Option<Target>, String> {
 	let executable = PathBuf::from(field(&message["executable"], "an executable")?);
 	Ok(Some(Target { name, executable }))
 }
+
+/// The benchmark targets a build made, each with how Cargo launches it, and the variables it read.
+type Built = (Vec<(Target, Launch)>, BTreeSet<String>);
 
 /// What `target` is written with and the benchmarks it runs, as it names them when nothing
 /// measures it, or `None` when it ran none.
@@ -885,6 +1012,39 @@ fn ran(stdout: &str) -> Result<Option<(Harness, Vec<String>)>, String> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn remaps_the_workspace_by_each_path_it_goes_by() {
+		let dir = std::env::temp_dir().join(format!("swole-remap-{}", std::process::id()));
+		let real = dir.join("a real dir");
+		std::fs::create_dir_all(&real).unwrap();
+		let link = dir.join("link");
+		std::os::unix::fs::symlink(&real, &link).unwrap();
+		let canonical = real.canonicalize().unwrap();
+		let flag = |path: &Path| format!("--remap-path-prefix={}={WORKSPACE}", path.display());
+		assert_eq!(remap(&link).unwrap(), [flag(&link), flag(&canonical)]);
+		assert_eq!(remap(&canonical).unwrap(), [flag(&canonical)]);
+		assert!(remap(&dir.join("gone")).is_err());
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn orders_flags_so_the_callers_remaps_win_and_swoles_codegen_does() {
+		let strings = |flags: &[&str]| flags.iter().map(|f| (*f).to_owned()).collect::<Vec<_>>();
+		let flags = Flags {
+			fallback: strings(&["--remap-path-prefix=/w/p=/workspace"]),
+			last: strings(&["-Cdebuginfo=limited"]),
+		};
+		assert_eq!(
+			flags.around(strings(&["--remap-path-prefix=/w=/src", "-Cdebuginfo=2"])),
+			strings(&[
+				"--remap-path-prefix=/w/p=/workspace",
+				"--remap-path-prefix=/w=/src",
+				"-Cdebuginfo=2",
+				"-Cdebuginfo=limited"
+			])
+		);
+	}
 
 	#[test]
 	fn lists_each_benchmark_a_target_ran() {
@@ -1031,6 +1191,17 @@ mod tests {
 		let key = "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER";
 		let found = runner(&BTreeMap::from([(key.to_owned(), "w".to_owned())]));
 		assert_eq!(found, Some(format!("the environment's {key}")));
+		std::fs::remove_file(&config).unwrap();
+
+		// An `[env]` entry for a variable a build script reruns on, and only such a one.
+		let reruns = BTreeSet::from(["AWS_LC_SYS_NO_JITTER_ENTROPY".to_owned()]);
+		let env_set = |text: &str| {
+			std::fs::write(&config, text).unwrap();
+			configured(&inner, &[], &env, Key::Env(&reruns)).unwrap()
+		};
+		let found = env_set("[env]\nAWS_LC_SYS_NO_JITTER_ENTROPY = { value = \"1\", force = true }\n").unwrap();
+		assert!(found.ends_with("'s [env] AWS_LC_SYS_NO_JITTER_ENTROPY"), "{found}");
+		assert_eq!(env_set("[env]\nUNREAD = \"1\"\n"), None);
 		std::fs::remove_file(&config).unwrap();
 
 		// An include cycle is refused rather than followed forever.
