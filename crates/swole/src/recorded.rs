@@ -46,9 +46,10 @@ impl Counter {
 		if bytes.is_empty() {
 			panic!("a swole::Counter's name is empty");
 		}
-		// So the name, with a fingerprint after it, fits a measure name Kixel Quest takes.
+		// So the name, with a fingerprint and an environment's hash after it, fits a measure name
+		// Kixel Quest takes.
 		if bytes.len() > MAX_NAME {
-			panic!("a swole::Counter's name is longer than 32 bytes");
+			panic!("a swole::Counter's name is longer than 28 bytes");
 		}
 		let mut i = 0;
 		while i < bytes.len() {
@@ -106,7 +107,7 @@ impl Counter {
 }
 
 /// The longest name a counter takes.
-const MAX_NAME: usize = 32;
+const MAX_NAME: usize = 28;
 
 /// The last counter registered, which links to the rest.
 static HEAD: AtomicPtr<Counter> = AtomicPtr::new(std::ptr::null_mut());

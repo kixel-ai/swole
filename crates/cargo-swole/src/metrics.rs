@@ -205,7 +205,7 @@ impl File {
 				units.insert(series.clone(), unit);
 				measures.insert(series, Point::of(found)?);
 			}
-			for (series, found) in crate::recorded::series(details, &counts.fingerprint) {
+			for (series, found) in crate::recorded::series(details, &env.label(&counts.fingerprint)) {
 				units.insert(series.clone(), crate::recorded::UNIT);
 				measures.insert(series, Point::of(found)?);
 			}
@@ -1200,6 +1200,31 @@ mod tests {
 			json!({ "value": 64, "lower_value": 32, "upper_value": 64 })
 		);
 		assert_eq!(json["samples"][0]["metrics"]["b"].as_object().unwrap().len(), 2);
+	}
+
+	#[test]
+	fn names_a_recorded_count_as_the_headline_beside_it() {
+		let mut counts = counts(&[("a", 10)]);
+		let name = "x".repeat(28);
+		counts
+			.details
+			.get_mut("a")
+			.unwrap()
+			.push(Measure::new(&name, 3.0, crate::recorded::UNIT));
+		// A benchmark that read a variable, on the longest architecture's fingerprint.
+		counts.fingerprint = "aarch64-0123456789ab".to_owned();
+		let env = crate::inputs::Env {
+			run: BTreeMap::from([("A".to_owned(), BTreeSet::from([None]))]),
+			..Default::default()
+		};
+		let label = env.label(&counts.fingerprint);
+		counts.env.insert("a".to_owned(), env);
+		let json: Value = serde_json::from_str(&File::counts(&counts, &sim()).unwrap().json().unwrap()).unwrap();
+		let series = format!("{name} ({label})");
+		// The longest name a counter takes fits Kixel Quest's measure name.
+		assert_eq!(series.chars().count(), MEASURE_LIMIT);
+		assert_eq!(json["units"][&series], "count");
+		assert_eq!(json["samples"][0]["metrics"]["a"][&series], json!({ "value": 3 }));
 	}
 
 	#[test]

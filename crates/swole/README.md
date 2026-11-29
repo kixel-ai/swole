@@ -151,7 +151,7 @@ fn request_reply() {
 swole reports what each call added under the counter's name, unit `count`, beside its own
 measures, and as zero in a call of the benchmark that never added to it; see
 [Recorded counts](../../README.md#recorded-counts) for how each mode reads them. A name takes
-`[a-z0-9_]` alone, up to 32 bytes, which the static checks as it compiles, and no name a measure
+`[a-z0-9_]` alone, up to 28 bytes, which the static checks as it compiles, and no name a measure
 of swole's takes, such as `instructions` or `alloc_count`, which fails the run. An add is an
 atomic add, and the first links the counter into the harness's list, lock-free, so recording
 allocates nothing and costs a few nanoseconds; add once a call rather than in a hot loop, since
