@@ -1258,8 +1258,6 @@ fn lists_benchmarks_without_running_a_setup_or_a_call() {
 			Path::new(env!("CARGO_TARGET_TMPDIR")).join("list-target"),
 		)
 		.env("CARGO_NET_OFFLINE", "true")
-		// mbx's own remap of the workspace, where a host turns it on, names it differently.
-		.env_remove("MBX_SHARE_WORKSPACE_ROOT")
 		.env_remove("GITHUB_STEP_SUMMARY")
 		.output()
 		.unwrap();
@@ -1407,8 +1405,6 @@ fn swole(dir: &Path, args: &[&str]) -> Output {
 		.args(args)
 		.current_dir(dir)
 		.env("CARGO_NET_OFFLINE", "true")
-		// mbx's own remap of the workspace, where a host turns it on, names it differently.
-		.env_remove("MBX_SHARE_WORKSPACE_ROOT")
 		.env_remove("GITHUB_STEP_SUMMARY")
 		.output()
 		.unwrap()
@@ -1431,7 +1427,7 @@ fn executable(dir: &Path) -> PathBuf {
 }
 
 /// Every mode builds the benchmarks the same way, and the build records the workspace as
-/// `/workspace`: switching modes recompiles nothing, and two checkouts at paths of different
+/// `${workspace}`: switching modes recompiles nothing, and two checkouts at paths of different
 /// lengths build the same binary and count the same, whatever the profile asks for debuginfo.
 #[test]
 fn builds_one_binary_for_every_mode_whatever_the_checkout_path() {
@@ -1456,7 +1452,7 @@ fn builds_one_binary_for_every_mode_whatever_the_checkout_path() {
 	);
 	let bytes = std::fs::read(executable(&first)).unwrap();
 	let has = |needle: &str| bytes.windows(needle.len()).any(|window| window == needle.as_bytes());
-	assert!(has("/workspace"));
+	assert!(has("${workspace}"));
 	assert!(!has(first.to_str().unwrap()));
 	// The line tables and the symbols stay where the profile asks for neither.
 	use object::Object;
@@ -1485,7 +1481,7 @@ fn builds_one_binary_for_every_mode_whatever_the_checkout_path() {
 		.filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("callgrind."))
 		.map(|path| std::fs::read_to_string(path).unwrap())
 		.collect();
-	assert!(dumped.contains("fl=/workspace/a/benches/x.rs"), "{dumped}");
+	assert!(dumped.contains("fl=${workspace}/a/benches/x.rs"), "{dumped}");
 
 	// Timing builds the same flags, and so does counting natively where the host can.
 	let out = swole(&first, &["bench"]);

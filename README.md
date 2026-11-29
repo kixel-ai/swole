@@ -53,15 +53,14 @@ or with CodSpeed's compatibility crates (`codspeed-criterion-compat` 6); `quick`
 measure only swole's. It builds them once
 with `--cfg codspeed`, which CodSpeed's crates take, as `cargo codspeed build` does, passing any arguments after `--` to Cargo, such as `-p moq-net --bench
 varint`. Every mode builds with the same flags, so switching between them recompiles
-nothing: `--remap-path-prefix=<workspace>=/workspace`, so a binary's bytes and debuginfo do not
+nothing: `--remap-path-prefix=<workspace>=${workspace}`, so a binary's bytes and debuginfo do not
 move with the checkout's path (a path outside the workspace, such as a registry's under Cargo's
 home, and one a build script bakes in with `env!`, still do), then the environment's rustflags,
 which a remap of their own overrides, then the cfg and `-Cdebuginfo=limited -Cstrip=none`, which
 keep the symbols and line tables `sim` and `bench` attribute costs by whatever the Cargo profile
 or the environment strips, and so override the environment's own `-Cdebuginfo` and `-Cstrip`.
-Under [mbx](https://github.com/kixel-ai/mbx) with `share_workspace_root`, its own remap of the
-workspace comes last and names it `${workspace}` instead: still the same in every checkout, but
-not the same as a host without it. Cargo takes rustflags from one source and ignores the rest, so
+The name is the one mbx's `share_workspace_root` gives the workspace, so a host with it and one
+without build the same bytes. Cargo takes rustflags from one source and ignores the rest, so
 these join `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` when the environment sets them, and are
 otherwise the only flags. A Cargo config that sets its own, `build.rustflags` or a
 `target.*.rustflags` (or the unstable `host` config's) in a config file or one it includes,
