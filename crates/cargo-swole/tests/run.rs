@@ -372,8 +372,10 @@ fn harness(args: &[&str]) -> Output {
 /// swole, run in this workspace with `args` on the harness's benchmark target `bench`.
 fn target(bench: &str, args: &[&str]) -> Command {
 	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	// Fresh each time: these tests prove what a count repeats, which a reused one would not.
 	command
 		.args(args)
+		.arg("--no-cache")
 		.args(["--", "-p", "swole", "--bench", bench])
 		.current_dir(env!("CARGO_MANIFEST_DIR"))
 		// Never a scratch directory's name: scratch empties its directory, which would delete
@@ -1336,7 +1338,7 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 		let report = dir.join("report.json");
 		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
 		command
-			.args([mode, "--report"])
+			.args([mode, "--no-cache", "--report"])
 			.arg(&report)
 			.args(args)
 			.current_dir(dir)
@@ -1565,8 +1567,11 @@ fn main() { swole::main(); }
 	.unwrap();
 
 	let run_swole = |args: &[&str]| {
-		Command::new(env!("CARGO_BIN_EXE_swole"))
-			.args(args)
+		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		// Bench never reuses a result; quick's are fresh here, as every count a test proves repeats.
+		command.args(&args[..1]).args((args[0] != "bench").then_some("--no-cache"));
+		command
+			.args(&args[1..])
 			.current_dir(&repo)
 			.env("XDG_CACHE_HOME", dir.join("cache"))
 			.env("CARGO_TARGET_DIR", dir.join("target"))
@@ -1634,8 +1639,14 @@ fn checkout(dir: &Path) {
 
 /// swole in the checkout `dir` with `args`, offline.
 fn swole(dir: &Path, args: &[&str]) -> Output {
-	Command::new(env!("CARGO_BIN_EXE_swole"))
-		.args(args)
+	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	// A count is fresh unless a test says otherwise, since these prove what one repeats.
+	command.arg(args[0]);
+	if matches!(args[0], "quick" | "sim") {
+		command.arg("--no-cache");
+	}
+	command
+		.args(&args[1..])
 		.current_dir(dir)
 		.env("CARGO_NET_OFFLINE", "true")
 		.env_remove("GITHUB_STEP_SUMMARY")
@@ -1738,4 +1749,188 @@ fn builds_one_binary_for_every_mode_whatever_the_checkout_path() {
 	let out = swole(&first, &["list"]);
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	assert!(!String::from_utf8_lossy(&out.stderr).contains("Compiling "));
+}
+
+/// swole in `repo` in `mode`, keeping its results under `cache`, with `vars` set and each variable
+/// the workspace reads otherwise unset, measuring the benchmarks `names` lists, and writing its
+/// report to `report`. Its stdout, its stderr, and its report.
+fn reusing(
+	repo: &Path,
+	cache: &Path,
+	mode: &str,
+	vars: &[(&str, &str)],
+	args: &[&str],
+	names: &[&str],
+) -> (String, String, String) {
+	let list = repo.join("names");
+	std::fs::write(&list, names.join("\n")).unwrap();
+	let report = repo.join("report.json");
+	let _ = std::fs::remove_file(&report);
+	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	command
+		.arg(mode)
+		.args(["--benchmarks"])
+		.arg(&list)
+		.arg("--report")
+		.arg(&report)
+		.args(args)
+		.args(["--", "--bench", "e", "--bench", "more"])
+		.current_dir(repo)
+		.env("XDG_CACHE_HOME", cache)
+		.env("CARGO_TARGET_DIR", Path::new(env!("CARGO_TARGET_TMPDIR")).join("reuse-target"))
+		.env("CARGO_NET_OFFLINE", "true")
+		.env_remove("GITHUB_STEP_SUMMARY")
+		.env_remove("GLIBC_TUNABLES");
+	for name in ["ENVFP_RUN", "ENVFP_MACRO", "ENVFP_BUILD", "ENVFP_INSIDE"] {
+		command.env_remove(name);
+	}
+	command.envs(vars.iter().copied());
+	let out = command.output().unwrap();
+	let err = String::from_utf8_lossy(&out.stderr).into_owned();
+	assert!(out.status.success(), "{err}");
+	(
+		String::from_utf8(out.stdout).unwrap(),
+		err,
+		std::fs::read_to_string(&report).unwrap(),
+	)
+}
+
+/// How many benchmarks a run says it reused, and measured fresh.
+fn reuse_line(err: &str) -> &str {
+	err.lines()
+		.find_map(|line| line.strip_prefix("swole: reused "))
+		.unwrap_or_else(|| panic!("{err}"))
+}
+
+#[test]
+fn reuses_a_count_until_an_input_it_depends_on_moves() {
+	let repo = scratch("reuse");
+	let cache = scratch("reuse-cache");
+	reader(&repo);
+	let manifest = repo.join("a/Cargo.toml");
+	let text = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(&manifest, text + "\n[[bench]]\nname = \"more\"\nharness = false\n").unwrap();
+	std::fs::write(
+		repo.join("a/benches/more.rs"),
+		r#"fn missing() -> bool {
+	std::path::Path::new("absent.bin").exists()
+}
+
+#[swole::bench(setup = missing)]
+fn absent(found: &bool) -> bool {
+	std::hint::black_box(*found)
+}
+
+#[swole::bench]
+fn threads() -> u64 {
+	std::thread::spawn(|| 1u64).join().unwrap()
+}
+
+fn main() {
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
+	let names = [
+		"a/benches/e.rs::branch",
+		"a/benches/e.rs::file",
+		"a/benches/e.rs::plain",
+		"a/benches/more.rs::absent",
+	];
+	let sim = |vars: &[(&str, &str)], args: &[&str]| reusing(&repo, &cache, "sim", vars, args, &names);
+
+	// The first run measures all four; the next reuses all four, without a Valgrind run, and
+	// prints what a fresh run does.
+	let (cold, err, cold_report) = sim(&[], &[]);
+	assert!(reuse_line(&err).starts_with("0 of 4"), "{err}");
+	let (warm, err, warm_report) = sim(&[], &[]);
+	assert!(reuse_line(&err).starts_with("4 of 4"), "{err}");
+	assert!(!err.contains("swole: [1/"), "{err}");
+	let (fresh, err, fresh_report) = sim(&[], &["--no-cache"]);
+	assert!(!err.contains("reused"), "{err}");
+	assert_eq!((&warm, &warm_report), (&cold, &cold_report));
+	assert_eq!((&warm, &warm_report), (&fresh, &fresh_report));
+
+	// --no-cache neither reads nor writes: with no record, it leaves none.
+	std::fs::remove_dir_all(cache.join("swole/results")).unwrap();
+	sim(&[], &["--no-cache"]);
+	assert!(!cache.join("swole/results").exists() || std::fs::read_dir(cache.join("swole/results")).unwrap().count() == 0);
+	let (_, err, _) = sim(&[], &[]);
+	assert!(reuse_line(&err).starts_with("0 of 4"), "{err}");
+
+	// A variable a setup read moves only that benchmark; one nothing reads moves none.
+	let (_, err, _) = sim(&[("ENVFP_RUN", "abc"), ("ENVFP_UNREAD", "1")], &[]);
+	assert!(reuse_line(&err).contains("3 of 4") && err.contains("the variable ENVFP_RUN changed"), "{err}");
+	// A file's contents, and a path that was missing.
+	std::fs::write(repo.join("a/fixture.bin"), [8u8; 64]).unwrap();
+	std::fs::write(repo.join("a/absent.bin"), "").unwrap();
+	let (_, err, _) = sim(&[], &[]);
+	// The earlier run's variable is gone from this one, so that benchmark's result moved again.
+	assert!(reuse_line(&err).starts_with("1 of 4"), "{err}");
+	assert!(err.contains("fixture.bin changed") && err.contains("absent.bin changed"), "{err}");
+	// A variable the build read that leaves its executable as it was leaves each count, though the
+	// series' label names it, as it does when the count is measured fresh.
+	let (_, err, built) = sim(&[("ENVFP_BUILD", "1")], &[]);
+	assert!(reuse_line(&err).starts_with("4 of 4"), "{err}");
+	assert_ne!(built, cold_report);
+	// One that changes the executable moves every benchmark of its target.
+	let (_, err, _) = sim(&[("ENVFP_MACRO", "1")], &[]);
+	assert!(reuse_line(&err).starts_with("1 of 4") && err.contains("executable changed"), "{err}");
+	// The environment a count is comparable within, as the fingerprint holds it.
+	sim(&[], &[]);
+	let (_, err, _) = sim(&[("GLIBC_TUNABLES", "glibc.malloc.tcache_count=1")], &[]);
+	assert!(reuse_line(&err).starts_with("0 of 4") && err.contains("fingerprint changed"), "{err}");
+	// A rebuilt executable.
+	sim(&[], &[]);
+	let source = repo.join("a/benches/e.rs");
+	let text = std::fs::read_to_string(&source).unwrap();
+	std::fs::write(&source, text.replace("0..1000u64", "0..1001u64")).unwrap();
+	let (_, err, _) = sim(&[], &[]);
+	assert!(reuse_line(&err).contains("1 of 4") && err.contains("executable changed"), "{err}");
+
+	// Other threads move a count, so it is sampled fresh each run, never reused.
+	let sampled = |args: &[&str]| reusing(&repo, &cache, "sim", &[], args, &["a/benches/more.rs::threads"]);
+	sampled(&[]);
+	let (_, err, _) = sampled(&[]);
+	assert!(reuse_line(&err).starts_with("0 of 1"), "{err}");
+}
+
+#[test]
+fn reuses_a_native_count_too() {
+	let repo = scratch("reuse-quick");
+	let cache = scratch("reuse-quick-cache");
+	reader(&repo);
+	let manifest = repo.join("a/Cargo.toml");
+	let text = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(&manifest, text + "\n[[bench]]\nname = \"more\"\nharness = false\n").unwrap();
+	std::fs::write(repo.join("a/benches/more.rs"), "fn main() {}\n").unwrap();
+	let list = repo.join("names");
+	std::fs::write(&list, "a/benches/e.rs::plain\n").unwrap();
+	let quick = || {
+		Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(["quick", "--benchmarks"])
+			.arg(&list)
+			.args(["--", "--bench", "e"])
+			.current_dir(&repo)
+			.env("XDG_CACHE_HOME", &cache)
+			.env("CARGO_TARGET_DIR", Path::new(env!("CARGO_TARGET_TMPDIR")).join("reuse-quick-target"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.output()
+			.unwrap()
+	};
+	let cold = quick();
+	let err = String::from_utf8_lossy(&cold.stderr);
+	if !cold.status.success() && err.contains("quick counts with perf counters, and") {
+		return;
+	}
+	assert!(cold.status.success(), "{err}");
+	assert!(reuse_line(&err).starts_with("0 of 1"), "{err}");
+	let warm = quick();
+	let err = String::from_utf8_lossy(&warm.stderr);
+	assert!(warm.status.success(), "{err}");
+	assert!(reuse_line(&err).starts_with("1 of 1"), "{err}");
+	// The count it prints is the one it measured.
+	assert_eq!(warm.stdout, cold.stdout);
 }

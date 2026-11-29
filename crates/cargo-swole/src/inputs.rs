@@ -40,7 +40,7 @@ pub struct Trace {
 /// build, describing the run or the checkout rather than the host: `CARGO_MANIFEST_DIR` and
 /// `OUT_DIR` name where the checkout is, which no series may, and `LD_PRELOAD` names swole's own
 /// library, whose hash the fingerprint already holds.
-fn launched(name: &str) -> bool {
+pub(crate) fn launched(name: &str) -> bool {
 	["SWOLE_", "CODSPEED_", "CARGO_"]
 		.iter()
 		.any(|prefix| name.starts_with(prefix))
