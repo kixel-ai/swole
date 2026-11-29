@@ -10,7 +10,7 @@ The first consumer is moq: its move from Criterion to swole ([moq-dev/moq#9854](
 
 Decided 2026-11-28 (maintainer, `/quest-run`): ✅ `retained_bytes` is the call's net heap change: bytes it allocated minus every byte it freed, blocks from setup included, so a setup structure the call regrows counts only its growth, and negative when a call frees more than it keeps; the allocation pass's interposer tracks every block from load (rejected: only the call's own blocks still live at return, which counts a regrown setup `Vec` or map in full).
 
-Decided 2026-11-28 (maintainer, `/quest-run`): ✅ plan this beside [counts a benchmark records itself](/quest/m0/recorded-counters.md) (rejected: a `swole::untimed` region inside a call, which only moq-json `window::push` wanted and which `sim` cannot exclude exactly).
+Decided 2026-11-28 (maintainer, `/quest-run`): ✅ plan this beside counts a benchmark records itself (`swole::Counter`) (rejected: a `swole::untimed` region inside a call, which only moq-json `window::push` wanted and which `sim` cannot exclude exactly).
 
 Recommendations for the implementer:
 
