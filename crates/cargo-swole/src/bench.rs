@@ -1861,6 +1861,7 @@ mod tests {
 			command,
 			expect: None,
 			codspeed: false,
+			build: Default::default(),
 		};
 		let mut process = Process::spawn(&job, None, None, &dir).unwrap();
 		assert_eq!(process.sample(7).unwrap().nanos, 7);

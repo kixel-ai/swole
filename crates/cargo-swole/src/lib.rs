@@ -43,6 +43,7 @@ mod cores {
 }
 mod fingerprint;
 mod heap;
+mod inputs;
 mod metrics;
 #[cfg_attr(
 	not(target_os = "linux"),
@@ -380,6 +381,8 @@ pub(crate) struct Job {
 	expect: Option<String>,
 	/// Whether it runs a benchmark of CodSpeed's crates, which only Valgrind counts.
 	codspeed: bool,
+	/// Each variable its build read, as [`inputs::Units::env`] names it.
+	build: BTreeSet<String>,
 }
 
 impl Job {
@@ -440,6 +443,11 @@ pub(crate) struct Counts {
 	pub functions: BTreeMap<String, callgrind::Functions>,
 	/// What each call processes, of each benchmark that declares it.
 	pub throughput: BTreeMap<String, metrics::Throughput>,
+	/// The variables each benchmark's count depends on, which its series carry the hash of.
+	pub env: BTreeMap<String, inputs::Env>,
+	/// Each path each benchmark's processes read outside its measured calls, relative to the
+	/// directory swole counted in when under it.
+	pub files: BTreeMap<String, Vec<String>>,
 }
 
 impl Counts {
@@ -454,6 +462,8 @@ impl Counts {
 			details: BTreeMap::new(),
 			functions: BTreeMap::new(),
 			throughput: BTreeMap::new(),
+			env: BTreeMap::new(),
+			files: BTreeMap::new(),
 		}
 	}
 
@@ -718,6 +728,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 				command: shell(program, dir),
 				expect: None,
 				codspeed: false,
+				build: BTreeSet::new(),
 			})
 			.collect()
 	};
@@ -766,6 +777,13 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		.collect();
 	// Each benchmark's samples: its count, and its details.
 	let mut samples: BTreeMap<String, Vec<(u64, Vec<Measure>)>> = BTreeMap::new();
+	// What each benchmark read, at run time over every round, and as its job was built.
+	let mut read: BTreeMap<String, (inputs::Trace, &BTreeSet<String>)> = BTreeMap::new();
+	for (job, found) in jobs.iter().zip(&first) {
+		for found in found {
+			read.insert(found.name.clone(), (found.inputs.clone(), &job.build));
+		}
+	}
 	for found in first.iter().flatten() {
 		if found.threaded {
 			counts.threaded.insert(found.name.clone());
@@ -845,6 +863,9 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 			if found.threaded {
 				counts.threaded.insert(found.name.clone());
 			}
+			if let Some((trace, _)) = read.get_mut(&found.name) {
+				trace.extend(&found.inputs);
+			}
 			samples
 				.entry(found.name.clone())
 				.or_default()
@@ -881,6 +902,26 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		if taken.len() > 1 {
 			counts.spread.insert(name.clone(), (taken[0], taken[taken.len() - 1]));
 		}
+		if let Some((trace, build)) = read.remove(&name) {
+			// A count taken once is exact, which a read whose cost moves with the host would belie;
+			// a sampled count's spread already stands for what moves it.
+			if taken.len() == 1 && !trace.measured.is_empty() {
+				let reads: Vec<&str> = trace.measured.iter().map(String::as_str).collect();
+				return Err(format!(
+					"{name}: its measured call {}, whose cost moves with the host's environment and files, so its \
+					 count would not repeat: make the read in its setup, or before the call",
+					reads.join(", and ")
+				));
+			}
+			counts.files.insert(name.clone(), trace.files(dir));
+			counts.env.insert(
+				name.clone(),
+				inputs::Env {
+					run: trace.env,
+					build: build.clone(),
+				},
+			);
+		}
 		counts.counts.insert(name, taken[taken.len() / 2]);
 	}
 	if let Some(wanted) = &options.benchmarks {
@@ -896,6 +937,8 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		counts.details.retain(|name, _| wanted.contains(name));
 		counts.functions.retain(|name, _| wanted.contains(name));
 		counts.throughput.retain(|name, _| wanted.contains(name));
+		counts.env.retain(|name, _| wanted.contains(name));
+		counts.files.retain(|name, _| wanted.contains(name));
 	}
 	if strict && counts.counts.is_empty() {
 		return Err("no benchmark ran".to_owned());
@@ -1191,6 +1234,8 @@ struct Found {
 	allocs: Option<heap::Allocs>,
 	/// The self cost of each function that ran, when Callgrind profiled it.
 	functions: callgrind::Functions,
+	/// What its processes read of the host.
+	inputs: inputs::Trace,
 }
 
 /// What one job measured, or why it failed.
@@ -1241,7 +1286,8 @@ pub(crate) fn environment(
 fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf::Pass], threaded: bool) -> Measured {
 	let label = &job.label;
 	let mut every_thread = threaded;
-	let (values, first, libcs, throughput) = 'count: loop {
+	let (values, first, libcs, throughput, trace) = 'count: loop {
+		let mut trace = inputs::Trace::default();
 		let mut values = Vec::new();
 		let mut libcs: Vec<(String, Option<String>)> = Vec::new();
 		let mut first: Option<perf::Reading> = None;
@@ -1264,6 +1310,8 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 					every_thread,
 				},
 			);
+			// Set before the launch is padded, which then takes up whatever length the path has.
+			command.env(inputs::DIR, &dir);
 			let env = environment(&command, preload, label, true)?;
 			command
 				.env_clear()
@@ -1271,7 +1319,10 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 				.stdin(std::process::Stdio::null())
 				.stdout(stdout)
 				.stderr(stderr);
-			let status = command.status().map_err(|e| format!("cannot run {label}: {e}"))?;
+			let mut child = command.spawn().map_err(|e| format!("cannot run {label}: {e}"))?;
+			// Counters open in the child before it execs the benchmark, which keeps its process.
+			let pid = child.id().to_string();
+			let status = child.wait().map_err(|e| format!("cannot run {label}: {e}"))?;
 			if !status.success() {
 				return Err(format!(
 					"{label} failed ({status}){}; its output is in {}",
@@ -1326,10 +1377,11 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 				.map(fingerprint::validate_libc_record)
 				.transpose()?;
 			libcs.push((label.clone(), verified));
+			trace.extend(&inputs::Trace::read(&dir, &[&pid], label)?);
 			values.push(reading.values.clone());
 			first.get_or_insert(reading);
 		}
-		break (values, first.expect("a host that counts has a pass"), libcs, throughput);
+		break (values, first.expect("a host that counts has a pass"), libcs, throughput, trace);
 	};
 	let libc = fingerprint::require_single_libc(
 		libcs.iter().map(|(label, libc)| (label.as_str(), libc.as_deref())),
@@ -1356,6 +1408,7 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 		throughput: throughput.flatten(),
 		allocs: None,
 		functions: callgrind::Functions::new(),
+		inputs: trace,
 	}])
 }
 
@@ -1363,7 +1416,9 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 /// and output in `dir`, and reads what it measured.
 fn one(job: &Job, dir: &Path, preload: &Path) -> Measured {
 	let label = &job.label;
-	let command = job.command();
+	let mut command = job.command();
+	// Set before the launch is padded, which then takes up whatever length the path has.
+	command.env(inputs::DIR, dir);
 	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	let file = |name: &str| {
 		std::fs::File::create(dir.join(name)).map_err(|e| format!("cannot create {}: {e}", dir.join(name).display()))
@@ -1405,6 +1460,7 @@ fn one(job: &Job, dir: &Path, preload: &Path) -> Measured {
 		.collect::<Result<_, _>>()
 		.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
 	entries.sort();
+	let mut pids = Vec::new();
 	for path in entries {
 		if !path
 			.file_name()
@@ -1419,6 +1475,7 @@ fn one(job: &Job, dir: &Path, preload: &Path) -> Measured {
 			let name = path.file_name().expect("listed").to_string_lossy();
 			let pid = name["callgrind.".len()..].split('.').next().unwrap_or_default();
 			preload::check(dir, pid, label)?;
+			pids.push(pid.to_owned());
 		}
 		measured.extend(found.into_iter().map(|benchmark| Found {
 			threaded: threads.get(&benchmark.name) == Some(&true),
@@ -1430,7 +1487,14 @@ fn one(job: &Job, dir: &Path, preload: &Path) -> Measured {
 			details: benchmark.costs.measures(),
 			allocs: None,
 			functions: benchmark.functions,
+			inputs: inputs::Trace::default(),
 		}));
+	}
+	// Every process of the job read what its benchmarks depend on, a shell's as a program's.
+	let pids: Vec<&str> = pids.iter().map(String::as_str).collect();
+	let trace = inputs::Trace::read(dir, &pids, label)?;
+	for found in &mut measured {
+		found.inputs = trace.clone();
 	}
 	match &job.expect {
 		Some(name) => match measured.as_slice() {

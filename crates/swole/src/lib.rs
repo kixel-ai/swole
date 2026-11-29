@@ -443,6 +443,15 @@ fn started() -> Option<u64> {
 	None
 }
 
+/// Tells swole's preload whether a measured call runs, where there is one.
+#[inline(always)]
+fn measuring(on: bool) {
+	#[cfg(target_os = "linux")]
+	perf::measuring(on);
+	#[cfg(not(target_os = "linux"))]
+	let _ = on;
+}
+
 /// How many threads the process has, as far as the harness can tell.
 fn threads() -> Result<usize, String> {
 	#[cfg(target_os = "linux")]
@@ -828,6 +837,8 @@ pub mod __private {
 			if let Some(watch) = &self.watch {
 				watch.borrow_mut().before();
 			}
+			// After the meter's own look at the process's threads, which is no read of the call's.
+			crate::measuring(true);
 			crate::valgrind::request(crate::valgrind::ZERO_STATS, 0);
 			crate::valgrind::request(crate::valgrind::START_INSTRUMENTATION, 0);
 			#[cfg(target_os = "linux")]
@@ -855,6 +866,7 @@ pub mod __private {
 			}
 			crate::valgrind::request(crate::valgrind::STOP_INSTRUMENTATION, 0);
 			crate::valgrind::request(crate::valgrind::DUMP_STATS_AT, self.name.as_ptr() as usize);
+			crate::measuring(false);
 			if let Some(watch) = &self.watch {
 				watch.borrow_mut().after();
 			}
