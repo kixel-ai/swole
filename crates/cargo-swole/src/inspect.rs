@@ -328,6 +328,10 @@ impl Side {
 		if let Some(rest) = path.strip_prefix(cargo::WORKSPACE) {
 			return rest.trim_start_matches('/').to_owned();
 		}
+		// C code built with debuginfo records an absolute path, which a remap of rustc's does not reach.
+		if let Ok(rest) = Path::new(path).strip_prefix(&self.top) {
+			return rest.to_string_lossy().into_owned();
+		}
 		if let Some((_, rest)) = path.split_once("/lib/rustlib/src/rust/") {
 			return rest.to_owned();
 		}
@@ -1351,5 +1355,38 @@ mod tests {
 		// Too unlike anything to be the same code.
 		assert_eq!(mutual(&[vec![0.4]]), []);
 		assert_eq!(mutual(&[]), []);
+	}
+
+	#[test]
+	fn names_a_source_alike_in_every_checkout() {
+		let ir = {
+			let mut costs = Costs::default();
+			costs.0[0] = 1;
+			costs
+		};
+		let side = |top: &str| Side {
+			top: PathBuf::from(top),
+			benchmark: Benchmark {
+				name: "b".to_owned(),
+				costs: ir,
+				functions: BTreeMap::new(),
+				stacks: Default::default(),
+				detail: BTreeMap::new(),
+			},
+			threaded: false,
+			watched: true,
+			elf: Elf {
+				path: PathBuf::new(),
+				symbols: Vec::new(),
+				text: 0,
+			},
+			object: String::new(),
+		};
+		let (base, head) = (side("/cache/worktree"), side("/home/me/repo"));
+		assert_eq!(base.shown("${workspace}/src/a.c"), "src/a.c");
+		assert_eq!(base.shown("/cache/worktree/src/a.c"), "src/a.c");
+		assert_eq!(head.shown("/home/me/repo/src/a.c"), "src/a.c");
+		// Whole path components only.
+		assert_eq!(head.shown("/home/me/repo-utils/a.c"), "/home/me/repo-utils/a.c");
 	}
 }
