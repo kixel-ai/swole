@@ -5,9 +5,9 @@ use std::io::Read;
 use std::os::fd::IntoRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How long a process has between SIGTERM and SIGKILL, and how long its output may stay open
@@ -126,9 +126,13 @@ enum Message {
 pub struct Child {
 	child: std::process::Child,
 	slot: usize,
-	messages: Receiver<Message>,
-	/// Whether the process exited, which [`Message::Exited`] may still be queued behind output for.
-	exited: Arc<AtomicBool>,
+	/// What the process did, each when it was seen, so a bound is judged by when it happened
+	/// rather than by when the runner got to it.
+	messages: Receiver<(Instant, Message)>,
+	/// The next of them, taken but not yet handled.
+	queued: Option<(Instant, Message)>,
+	/// When the process exited, which [`Message::Exited`] may still be queued behind output for.
+	exited: Arc<OnceLock<Instant>>,
 	status: Option<ExitStatus>,
 	/// How many of stdout and stderr closed.
 	closed: usize,
@@ -139,14 +143,14 @@ pub struct Child {
 }
 
 /// Sends each read of `reader` as `wrap` makes it, then [`Message::Closed`].
-fn forward(mut reader: std::io::PipeReader, sender: SyncSender<Message>, wrap: fn(Vec<u8>) -> Message) {
+fn forward(mut reader: std::io::PipeReader, sender: SyncSender<(Instant, Message)>, wrap: fn(Vec<u8>) -> Message) {
 	std::thread::spawn(move || {
 		let mut buffer = vec![0; 64 * 1024];
 		loop {
 			match reader.read(&mut buffer) {
 				Ok(0) => break,
 				Ok(n) => {
-					if sender.send(wrap(buffer[..n].to_vec())).is_err() {
+					if sender.send((Instant::now(), wrap(buffer[..n].to_vec()))).is_err() {
 						return;
 					}
 				}
@@ -154,7 +158,7 @@ fn forward(mut reader: std::io::PipeReader, sender: SyncSender<Message>, wrap: f
 				Err(_) => break,
 			}
 		}
-		let _ = sender.send(Message::Closed);
+		let _ = sender.send((Instant::now(), Message::Closed));
 	});
 }
 
@@ -195,7 +199,7 @@ pub fn spawn(mut command: Command) -> Result<Child, String> {
 	let (sender, messages) = std::sync::mpsc::sync_channel(QUEUED);
 	forward(out, sender.clone(), Message::Output);
 	forward(err, sender.clone(), Message::Error);
-	let exited = Arc::new(AtomicBool::new(false));
+	let exited = Arc::new(OnceLock::new());
 	let observed = exited.clone();
 	std::thread::spawn(move || {
 		// Waits without reaping, so the group stays the process's until its stragglers are killed.
@@ -209,13 +213,15 @@ pub fn spawn(mut command: Command) -> Result<Child, String> {
 				break;
 			}
 		}
-		observed.store(true, Ordering::SeqCst);
-		let _ = sender.send(Message::Exited);
+		let now = Instant::now();
+		let _ = observed.set(now);
+		let _ = sender.send((now, Message::Exited));
 	});
 	Ok(Child {
 		child,
 		slot,
 		messages,
+		queued: None,
 		exited,
 		status: None,
 		closed: 0,
@@ -241,26 +247,43 @@ impl Child {
 			{
 				return Ok(Next::Done(status));
 			}
+			if self.queued.is_none() {
+				match self.messages.try_recv() {
+					Ok(queued) => self.queued = Some(queued),
+					Err(TryRecvError::Empty) => {}
+					Err(TryRecvError::Disconnected) => return Err("lost track of a test process".to_owned()),
+				}
+			}
 			if self.status.is_none() {
+				// As of the next thing the process did, or of now when it did nothing since.
+				let at = self.queued.as_ref().map_or(now, |(at, _)| *at);
 				match self.kill {
-					// One that exited in time is not timed out by its output still being read.
-					None if now >= deadline && !self.exited.load(Ordering::SeqCst) => return Ok(Next::Timeout),
+					None if timed_out(at, self.exited.get().copied(), deadline) => return Ok(Next::Timeout),
 					Some(kill) if now >= kill => self.signal(SIGKILL),
 					_ => {}
 				}
 			}
-			let until = match (self.status, self.kill) {
-				(Some(_), _) => self.drain.expect("an exited process drains"),
-				(None, Some(kill)) if now < kill => kill,
-				(None, Some(_)) => now + GRACE,
-				(None, None) if self.exited.load(Ordering::SeqCst) => now + GRACE,
-				(None, None) => deadline,
+			let Some((_, message)) = self.queued.take() else {
+				let until = match (self.status, self.kill) {
+					(Some(_), _) => self.drain.expect("an exited process drains"),
+					(None, Some(kill)) if now < kill => kill,
+					(None, Some(_)) => now + GRACE,
+					// It exited in time, and its exit is on the way.
+					(None, None) if self.exited.get().is_some() => now + GRACE,
+					(None, None) => deadline,
+				};
+				match self.messages.recv_timeout(until.saturating_duration_since(now)) {
+					Ok(queued) => self.queued = Some(queued),
+					Err(RecvTimeoutError::Timeout) => {}
+					Err(RecvTimeoutError::Disconnected) => return Err("lost track of a test process".to_owned()),
+				}
+				continue;
 			};
-			match self.messages.recv_timeout(until.saturating_duration_since(now)) {
-				Ok(Message::Output(bytes)) => return Ok(Next::Output(bytes)),
-				Ok(Message::Error(bytes)) => return Ok(Next::Error(bytes)),
-				Ok(Message::Closed) => self.closed += 1,
-				Ok(Message::Exited) => {
+			match message {
+				Message::Output(bytes) => return Ok(Next::Output(bytes)),
+				Message::Error(bytes) => return Ok(Next::Error(bytes)),
+				Message::Closed => self.closed += 1,
+				Message::Exited => {
 					// A wrapper such as `simctl spawn` or cross's docker client may exit on SIGTERM
 					// while what it passed the signal to still winds down, so its group keeps the
 					// grace: the watcher's while swole is interrupted, else the bound's.
@@ -275,10 +298,6 @@ impl Child {
 					self.status = Some(status);
 					self.drain = Some(Instant::now() + GRACE);
 				}
-				Err(RecvTimeoutError::Timeout) => {}
-				Err(RecvTimeoutError::Disconnected) => {
-					return Err("lost track of a test process".to_owned());
-				}
 			}
 		}
 	}
@@ -291,6 +310,13 @@ impl Child {
 			self.kill = Some(Instant::now() + GRACE);
 		}
 	}
+}
+
+/// Whether a process ran past `deadline`, judged `at` the next thing it did: an exit before the
+/// deadline is in time however late the runner reads it, and output read before the deadline may
+/// still move it, as a test that started there gets its own.
+fn timed_out(at: Instant, exited: Option<Instant>, deadline: Instant) -> bool {
+	at >= deadline && !exited.is_some_and(|exited| exited < deadline)
 }
 
 impl Drop for Child {
@@ -332,4 +358,26 @@ fn signal_name(signal: i32) -> Option<&'static str> {
 		15 => "SIGTERM",
 		_ => return None,
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn judges_a_timeout_by_when_the_process_acted() {
+		let deadline = Instant::now() + Duration::from_secs(10);
+		let before = deadline - Duration::from_secs(1);
+		let after = deadline + Duration::from_secs(1);
+		// Still running with nothing queued, or printing, past the deadline.
+		assert!(timed_out(after, None, deadline));
+		// Output from before the deadline is read first, however late.
+		assert!(!timed_out(before, None, deadline));
+		assert!(!timed_out(before, Some(after), deadline));
+		// An exit in time, read late, behind output read late.
+		assert!(!timed_out(after, Some(before), deadline));
+		// An exit past the deadline, even with the runner only now reading it.
+		assert!(timed_out(after, Some(after), deadline));
+		assert!(timed_out(deadline, Some(deadline), deadline));
+	}
 }
