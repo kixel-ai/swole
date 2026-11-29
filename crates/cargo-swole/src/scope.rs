@@ -9,8 +9,8 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::cargo::Members;
-use crate::compare::{Arg, git, parse};
+use crate::cargo::{Built, Members, Units};
+use crate::compare::git;
 use crate::fingerprint::Fnv;
 use crate::{Options, cache};
 
@@ -178,8 +178,7 @@ fn inert(path: &Path) -> bool {
 struct Inputs {
 	/// Each file a build read, with the packages it was a build of.
 	read: BTreeMap<PathBuf, BTreeSet<String>>,
-	/// The benchmark targets, by root source file, some build of which left dep-info, so whose inputs
-	/// are all in `read`.
+	/// The root source files of the units whose dep-info was read, so whose inputs are all in `read`.
 	seen: BTreeSet<PathBuf>,
 }
 
@@ -274,33 +273,15 @@ fn affected(
 	Affected::Packages(hit)
 }
 
-/// The files each package's earlier builds read, from what Cargo leaves under the target
-/// directory: dep-info, which lists every `include_str!`, `#[path]` and module file rustc read, and
-/// a build script's `rerun-if-changed` lines. That lets a file outside a package, or in another
-/// one, select the package that reads it without a blind full run.
-fn inputs(members: &Members) -> Inputs {
+/// The files the units of the build just made read, from what Cargo reported it wrote or reused for
+/// them: dep-info, which lists every `include_str!`, `#[path]` and module file rustc read, and a
+/// build script's `rerun-if-changed` lines. This build's own, never what an earlier one left, so
+/// they are of exactly the features, profile, and target it built. That lets a file outside a
+/// package, or in another one, select the package that reads it without a blind full run.
+fn inputs(members: &Members, units: &Units) -> Inputs {
 	let mut found = Inputs::default();
-	let mut units = Vec::new();
-	let mut scripts = Vec::new();
-	// `target/<profile>/`, and `target/<triple>/<profile>/` when cross-compiled.
-	for first in std::fs::read_dir(&members.target).into_iter().flatten().flatten() {
-		for dir in std::iter::once(first.path()).chain(
-			std::fs::read_dir(first.path())
-				.into_iter()
-				.flatten()
-				.flatten()
-				.map(|entry| entry.path()),
-		) {
-			units.extend(std::fs::read_dir(dir.join("deps")).into_iter().flatten().flatten());
-			scripts.extend(std::fs::read_dir(dir.join("build")).into_iter().flatten().flatten());
-		}
-	}
-	for entry in units {
-		let path = entry.path();
-		if path.extension().is_none_or(|extension| extension != "d") {
-			continue;
-		}
-		let Ok(file) = std::fs::File::open(&path) else {
+	for path in &units.dep_info {
+		let Ok(file) = std::fs::File::open(path) else {
 			continue;
 		};
 		let mut line = String::new();
@@ -311,30 +292,27 @@ fn inputs(members: &Members) -> Inputs {
 			.into_iter()
 			.map(|input| normalize(&members.root.join(input)))
 			.collect();
-		// The package the unit built: the deepest one its root source file, the first input, lies in.
-		let Some(owner) = inputs.first().and_then(|root| deepest(members, root)) else {
+		let Some(root) = inputs.first() else {
 			continue;
 		};
-		// Only a benchmark target's own build lists what it reads.
-		if let Some(root) = inputs.first()
-			&& members.packages[owner]
-				.benches
-				.values()
-				.any(|src| normalize(src) == *root)
-		{
-			found.seen.insert(root.clone());
-		}
-		for input in inputs {
+		// A unit's root source file is the first input, so a benchmark target's is its own.
+		found.seen.insert(root.clone());
+		// The package the unit built: the deepest one its root source file lies in.
+		let Some(owner) = deepest(members, root) else {
+			continue;
+		};
+		for input in &inputs {
 			if input.starts_with(&members.root) {
-				found.read.entry(input).or_default().insert(owner.clone());
+				found.read.entry(input.clone()).or_default().insert(owner.clone());
 			}
 		}
 	}
 	// A build script's output, `build/<package>-<hash>/output`, names what it reads relative to its package.
-	for entry in scripts {
-		let Some(name) = entry
-			.file_name()
-			.to_str()
+	for path in &units.outputs {
+		let Some(name) = path
+			.parent()
+			.and_then(Path::file_name)
+			.and_then(|name| name.to_str())
 			.and_then(|name| name.rsplit_once('-'))
 			.map(|(name, _)| name.to_owned())
 		else {
@@ -343,7 +321,7 @@ fn inputs(members: &Members) -> Inputs {
 		let Some(package) = members.packages.get(&name) else {
 			continue;
 		};
-		let Ok(output) = std::fs::read_to_string(entry.path().join("output")) else {
+		let Ok(output) = std::fs::read_to_string(path) else {
 			continue;
 		};
 		for line in output.lines() {
@@ -410,63 +388,40 @@ fn dependencies(line: &str) -> Vec<String> {
 	out
 }
 
-/// The packages the Cargo `args` build, by name, as Cargo reads them: every member but those
-/// excluded under `--workspace`, which overrides `-p`, else those `-p` names, else the default ones.
-fn built(args: &[Arg], members: &Members) -> BTreeSet<String> {
-	let mut dashes = false;
-	let (mut whole, mut named, mut excluded) = (false, BTreeSet::new(), BTreeSet::new());
-	for arg in args {
-		match arg {
-			Arg::Other(arg) if arg == "--" => dashes = true,
-			Arg::Other(arg) if !dashes && ["--workspace", "--all"].contains(&arg.as_str()) => whole = true,
-			Arg::Package(name) => {
-				named.insert(name.clone());
-			}
-			Arg::Exclude(name) => {
-				excluded.insert(name.clone());
-			}
-			_ => {}
-		}
-	}
-	if whole {
-		members
-			.packages
-			.keys()
-			.filter(|name| !excluded.contains(*name))
-			.cloned()
-			.collect()
-	} else if !named.is_empty() {
-		named
-			.into_iter()
-			.filter(|name| members.packages.contains_key(name))
-			.collect()
-	} else {
-		members.default.clone()
-	}
-}
-
 /// What the files changed since the base can affect, when a run keeps to them.
 #[derive(Clone)]
 pub struct Changed {
 	/// The Git directory the repository's worktrees share, which its footprints are kept by.
 	common: PathBuf,
-	/// The changed files, relative to the repository's top directory.
+	/// The repository's top directory.
+	top: PathBuf,
+	/// The changed files, relative to the top directory.
 	paths: BTreeSet<PathBuf>,
+	/// The workspace the run builds.
+	members: Members,
 }
 
-/// Narrows a plain `quick` or `sim` to the benchmark targets the change since its Git base can
-/// affect, saying the base and the scope on stderr before anything builds, and records the change in
-/// `options` for footprint ordering. Cargo still builds everything its args select, since it
-/// resolves features across what it builds; only the targets that run are narrowed. Returns whether
-/// anything is left to measure.
-pub(crate) fn apply(options: &mut Options) -> Result<bool, String> {
+/// Which benchmark targets of a build a scoped run runs.
+pub(crate) enum Narrowed {
+	/// Every target the build produced.
+	All,
+	/// Only these, by root source file.
+	Only(BTreeSet<PathBuf>),
+	/// None: the change reaches no benchmark.
+	Nothing,
+}
+
+/// Finds the change since the Git base of a plain `quick` or `sim`, saying the base on stderr before
+/// anything builds, and keeps it in `options.changed` for [`Changed::narrow`] and footprint ordering.
+/// It runs no Cargo command before the base resolves, so a branch with none fails at once.
+pub(crate) fn apply(options: &mut Options) -> Result<(), String> {
 	if options.all {
 		eprintln!("swole: scope: the whole workspace (--all)");
-		return Ok(true);
+		return Ok(());
 	}
 	// A named benchmark or program is asked for as it is, wherever it lies.
 	if options.benchmarks.is_some() || !options.programs.is_empty() {
-		return Ok(true);
+		return Ok(());
 	}
 	let dir = Path::new(".");
 	let pinned = std::env::var(QUEST_BASE).ok().filter(|rev| !rev.is_empty());
@@ -490,101 +445,78 @@ pub(crate) fn apply(options: &mut Options) -> Result<bool, String> {
 	let paths = changed(&top, &base.sha, &written)?;
 	if paths.is_empty() {
 		eprintln!("swole: scope: the whole suite, since nothing differs from the base");
-		return Ok(true);
+		return Ok(());
 	}
 	options.changed = Some(Changed {
 		common: common(dir)?,
-		paths: paths.clone(),
+		top,
+		paths,
+		members: crate::cargo::members(dir, &options.cargo)?,
 	});
-	let members = crate::cargo::members(dir, &options.cargo)?;
-	// A selector it cannot resolve by name, such as `-p 'moq-*'`, Cargo alone can.
-	let args = match parse(&options.cargo) {
-		Ok(args) => args,
-		Err(why) => {
-			eprintln!("swole: scope: the whole suite: {why}");
-			return Ok(true);
-		}
-	};
-	// The benchmark targets Cargo builds, by package; a `--bench` names which.
-	let dashes = args
-		.iter()
-		.position(|arg| *arg == Arg::Other("--".to_owned()))
-		.unwrap_or(args.len());
-	let every = args[..dashes]
-		.iter()
-		.any(|arg| matches!(arg, Arg::Other(flag) if ["--benches", "--all-targets"].contains(&flag.as_str())));
-	// Cargo builds every target when asked for all of them, whatever `--bench` names beside.
-	let named: BTreeSet<&str> = args
-		.iter()
-		.filter_map(|arg| match arg {
-			Arg::Bench(name) if !every => Some(name.as_str()),
-			_ => None,
-		})
-		.collect();
-	let targets: BTreeMap<String, Vec<PathBuf>> = built(&args, &members)
-		.into_iter()
-		.filter_map(|name| {
-			let sources: Vec<PathBuf> = members.packages[&name]
-				.benches
-				.iter()
-				.filter(|(target, _)| named.is_empty() || named.contains(target.as_str()))
-				.map(|(_, src)| src.clone())
-				.collect();
-			(!sources.is_empty()).then_some((name, sources))
-		})
-		.collect();
-	// A build of this configuration says which targets Cargo enabled, and its dep-info alone shows
-	// what they read under these features; another build's dep-info shows only what to add.
-	let mut inputs = inputs(&members);
-	let mut targets = targets;
-	// With the rustflags `measure` builds with, which name the same build.
-	match built_before(&members.root, &options.cargo, &[]) {
-		Some(built) => {
-			for sources in targets.values_mut() {
-				sources.retain(|src| built.contains(&normalize(src)));
+	Ok(())
+}
+
+impl Changed {
+	/// Which targets of `built` the change reaches, saying so on stderr before any runs. Cargo has
+	/// built everything its args select, since it resolves features across what it builds, so the
+	/// targets it produced are the enabled ones and the dep-info it reported is of exactly this build.
+	pub(crate) fn narrow(&self, built: &Built, options: &Options) -> Narrowed {
+		let members = &self.members;
+		let mut targets: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+		for src in built.sources() {
+			match deepest(members, &normalize(src)) {
+				Some(package) => targets.entry(package.clone()).or_default().push(src.to_owned()),
+				None => {
+					eprintln!(
+						"swole: scope: the whole suite: {} is a benchmark target outside every package",
+						src.display()
+					);
+					return Narrowed::All;
+				}
 			}
-			targets.retain(|_, sources| !sources.is_empty());
-			inputs.seen.retain(|src| built.contains(src));
 		}
-		None => inputs.seen.clear(),
-	}
-	match affected(&members, &top, &paths, &inputs, &targets) {
-		Affected::All(why) => {
-			eprintln!("swole: scope: the whole suite: {why}");
-			Ok(true)
-		}
-		Affected::Packages(hit) => {
-			let chosen: BTreeSet<&String> = targets.keys().filter(|name| hit.contains(*name)).collect();
-			let count = |names: &mut dyn Iterator<Item = &Vec<PathBuf>>| names.map(Vec::len).sum::<usize>();
-			let (picked, total) = (
-				count(&mut chosen.iter().map(|name| &targets[*name])),
-				count(&mut targets.values()),
-			);
-			let plural = |count: usize| if count == 1 { "" } else { "s" };
-			eprintln!(
-				"swole: scope: {picked} of {total} benchmark target{} in {} of {} package{} reach {} changed file{}; \
-				 {} skipped by the package graph{}",
-				plural(total),
-				chosen.len(),
-				targets.len(),
-				plural(targets.len()),
-				paths.len(),
-				plural(paths.len()),
-				total - picked,
+		let inputs = inputs(members, &built.units);
+		match affected(members, &self.top, &self.paths, &inputs, &targets) {
+			Affected::All(why) => {
+				eprintln!("swole: scope: the whole suite: {why}");
+				Narrowed::All
+			}
+			Affected::Packages(hit) => {
+				let chosen: BTreeSet<&String> = targets.keys().filter(|name| hit.contains(*name)).collect();
+				let count = |names: &mut dyn Iterator<Item = &Vec<PathBuf>>| names.map(Vec::len).sum::<usize>();
+				let (picked, total) = (
+					count(&mut chosen.iter().map(|name| &targets[*name])),
+					count(&mut targets.values()),
+				);
+				let plural = |count: usize| if count == 1 { "" } else { "s" };
+				eprintln!(
+					"swole: scope: {picked} of {total} benchmark target{} in {} of {} package{} reach {} changed file{}; \
+					 {} skipped by the package graph{}",
+					plural(total),
+					chosen.len(),
+					targets.len(),
+					plural(targets.len()),
+					self.paths.len(),
+					plural(self.paths.len()),
+					total - picked,
+					if chosen.is_empty() {
+						String::new()
+					} else {
+						format!(
+							"; running {}",
+							chosen.iter().map(|name| name.as_str()).collect::<Vec<_>>().join(", ")
+						)
+					},
+				);
 				if chosen.is_empty() {
-					String::new()
-				} else {
-					format!(
-						": {}",
-						chosen.iter().map(|name| name.as_str()).collect::<Vec<_>>().join(", ")
-					)
-				},
-			);
-			if chosen.is_empty() {
-				return Ok(nothing(options));
+					return if nothing(options) {
+						Narrowed::All
+					} else {
+						Narrowed::Nothing
+					};
+				}
+				Narrowed::Only(chosen.iter().flat_map(|name| targets[*name].iter().cloned()).collect())
 			}
-			options.only = Some(chosen.iter().flat_map(|name| targets[*name].iter().cloned()).collect());
-			Ok(true)
 		}
 	}
 }
@@ -600,62 +532,6 @@ fn nothing(options: &Options) -> bool {
 		);
 	}
 	file
-}
-
-/// Names a build configuration: its Cargo args, rustflags, and the environment Cargo and rustc
-/// read, so two builds that share it build the same units, features included.
-fn configuration(args: &[String], rustflags: &[&str]) -> String {
-	let mut key = Fnv::default();
-	for arg in args {
-		key.write(arg);
-	}
-	key.write("rustflags");
-	for flag in rustflags {
-		key.write(flag);
-	}
-	let mut env: Vec<(String, String)> = std::env::vars()
-		.filter(|(name, _)| name.starts_with("CARGO") || name.starts_with("RUST"))
-		.collect();
-	env.sort();
-	for (name, value) in env {
-		key.write(&name);
-		key.write(&value);
-	}
-	format!("{:016x}", key.0)
-}
-
-/// The file that lists the benchmark targets a build of the workspace at `root` in `configuration`
-/// built.
-fn ledger(root: &Path, configuration: &str) -> Result<PathBuf, String> {
-	let mut workspace = Fnv::default();
-	workspace.write(&root.to_string_lossy());
-	let dir = cache()?.join("builds").join(format!("{:016x}", workspace.0));
-	std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-	Ok(dir.join(configuration))
-}
-
-/// Records the benchmark targets, by root source file, that building the workspace at `root` with
-/// Cargo `args` and `rustflags` built: a target it leaves out is one Cargo disabled, such as by
-/// `required-features`, and one it lists left dep-info that shows what it reads under exactly
-/// these features.
-pub(crate) fn record_built<'a>(
-	root: &Path,
-	args: &[String],
-	rustflags: &[&str],
-	sources: impl Iterator<Item = &'a Path>,
-) -> Result<(), String> {
-	let file = ledger(root, &configuration(args, rustflags))?;
-	let text: Vec<String> = sources
-		.map(|src| normalize(src).to_string_lossy().into_owned())
-		.collect();
-	std::fs::write(&file, text.join("\n")).map_err(|e| format!("cannot record the build in {}: {e}", file.display()))
-}
-
-/// The benchmark targets an earlier build in this configuration built, when there was one.
-fn built_before(root: &Path, args: &[String], rustflags: &[&str]) -> Option<BTreeSet<PathBuf>> {
-	let file = ledger(root, &configuration(args, rustflags)).ok()?;
-	let text = std::fs::read_to_string(file).ok()?;
-	Some(text.lines().map(PathBuf::from).collect())
 }
 
 /// Where the benchmarks' footprints of the repository whose Git directory is `common` are kept: one
@@ -1030,6 +906,8 @@ mod tests {
 		save(&store, top, "b", &files(&["/w/crates/two/src/lib.rs"])).unwrap();
 		let changed = Changed {
 			common: store.clone(),
+			top: top.to_owned(),
+			members: Members::default(),
 			paths: BTreeSet::from([PathBuf::from("crates/one/src/lib.rs")]),
 		};
 		assert!(changed.ran(&store, "a"));
@@ -1050,22 +928,5 @@ mod tests {
 			["a/b.rs", "c d.rs", "Cargo.toml"]
 		);
 		assert!(dependencies("no rule\n").is_empty());
-	}
-
-	fn args(args: &[&str]) -> Vec<Arg> {
-		parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>()).unwrap()
-	}
-
-	#[test]
-	fn the_selection_keeps_to_what_the_cargo_args_build() {
-		let mut members = members();
-		members.default = BTreeSet::from(["one".to_owned(), "solo".to_owned()]);
-		let names = |args: &[Arg]| built(args, &members).into_iter().collect::<Vec<_>>();
-		assert_eq!(names(&args(&[])), ["one", "solo"]);
-		assert_eq!(names(&args(&["-p", "two", "-p", "nope"])), ["two"]);
-		assert_eq!(
-			names(&args(&["--workspace", "--exclude", "top"])),
-			["one", "shared", "solo", "two"]
-		);
 	}
 }

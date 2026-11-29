@@ -153,7 +153,6 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 				&cargo::Build {
 					args: &cargo,
 					rustflags: SYMBOLS,
-					only: None,
 				},
 			)?;
 			// A base from before a rewrite to swole has only CodSpeed's benchmarks,
@@ -184,7 +183,6 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 				&cargo::Build {
 					args: &cargo,
 					rustflags: SYMBOLS,
-					only: None,
 				},
 			)?)
 		}
