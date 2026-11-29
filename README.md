@@ -359,6 +359,31 @@ package.
 Another compare of the same repository waits, on a lock beside the worktree, until this one
 has counted both sides.
 
+### Noise floors
+
+A `sim` count that is not sampled repeats exactly, and a sampled one carries the spread of its
+runs, so `sim` judges a change by those. `quick`'s counts are one native run each, whose
+instructions an interrupt moves by one or two and whose time, misses, and memory move with the
+host's load, so `swole quick <base>` learns how far two counts of the same code differ, for each
+benchmark and measure on this host's fingerprint, and judges each change against it instead of a
+fixed percentage. After it counts the working tree it counts it again, seven more times for a
+benchmark it has learned nothing about and once more otherwise, and records, for each measure,
+the most two of those counts differed by, as a fraction of the pair's mean and as a count. A
+measure that repeated exactly has a floor of zero, and any change in it moves the benchmark.
+Each change beside a floor says how it compares: `+6.66% (1.3× noise)` beyond it, `(within
+noise)` inside it, or `(exact)` from a floor of zero, and a change within its floor held,
+whichever of the headline or the details table it is in. A measure a run sampled has its own
+spread and learns no floor.
+
+The floors are one file for each fingerprint under `~/.cache/swole/noise` (or
+`$XDG_CACHE_HOME`), holding for each measure the spread of its newest groups of counts until
+they hold 28 pairs, and at most the newest 16,384 benchmarks, so later runs add to the first
+rather than replace it, and old code's noise ages out. A floor is the largest spread seen, so it
+shrinks only as old groups age out. Delete the file to learn again. `--report` records each
+benchmark's learned floors as `noise`: each measure's `relative` spread and `absolute` one.
+`bench` judges its timing by its own paired intervals, and a `sim` or `bench` compare learns no
+floors.
+
 ## Quick
 
 `swole quick`, an agent's local spot-check, counts each benchmark of

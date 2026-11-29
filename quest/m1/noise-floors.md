@@ -1,8 +1,8 @@
-# [M] Learned A/A noise floors per host
+# [S] Learned A/A noise floors for bench
 
 ## Goal
 
-`swole` measures each benchmark against itself (A/A) per host fingerprint, records each benchmark's empirical spread per metric, and reports each `<base>` comparison's changes relative to that benchmark's measured noise floor (signal-to-noise ratio / outside A/A band) instead of fixed percentage thresholds.
+`swole bench <base>` reports each paired timing change beside the floor of the same benchmark's head against itself (A/A) on this host's fingerprint, so a change inside what two timings of identical code differ by, such as the layout and process effects a paired interval within one run does not span, is never reported as moved. `swole quick <base>` already learns and reports its own floors ([README](/README.md#noise-floors)).
 
 ## Plan
 
@@ -12,5 +12,6 @@ Decided 2026-11-25 (maintainer, `/quest-plan` in kixel-ai/rust2):
 
 Recommendations for the implementer:
 
-- Provide a self-calibration command (e.g. `swole calibrate` or periodic A/A runs stored by host fingerprint) that runs each benchmark against itself across repeat pairs/runs and stores robust spread estimates (MAD / 95th percentile A/A delta) per benchmark and metric.
-- In `<base>` comparison tables and `metrics.json`, annotate each change with whether it exceeds the benchmark's host noise floor (e.g. `4.2× noise`), treating a metric as zero-noise (flagged on any non-zero move) only for a benchmark whose A/A runs reproduced it exactly, such as a single-threaded `sim` `Ir` or allocation count with fixed inputs; a benchmark whose A/A runs vary, such as one with random input, uses its measured floor like every other metric.
+- Reuse `crates/cargo-swole/src/noise.rs`: its store, group, and verdict types take any measure's repeated draws; `bench` records each A/A run's paired ratio's spread as a group of its own, and judges a change by the larger of its interval and the floor.
+- Time the head against a second process of the same executable with the existing `paired` machinery, once per benchmark with no floor yet and once more otherwise, after [adaptive stopping](/quest/m1/adaptive-bench.md) and [the spread floor](/quest/m1/bench-spread-floor.md) settle `bench`'s per-benchmark loop.
+- Annotate `bench`'s table and `--report` as `quick`'s are, and decide, with the maintainer, whether `metrics.json` (Kixel Quest's schema, bounded to 1 MiB) carries any floor.
