@@ -462,6 +462,30 @@ pub fn members(dir: &Path, args: &[String]) -> Result<Members, String> {
 	})
 }
 
+/// The crates of the workspace the build `args` select from `dir`, as rustc names them in its
+/// symbols: each target of each member, a `-` in its name a `_`.
+pub fn crates(dir: &Path, args: &[String]) -> Result<BTreeSet<String>, String> {
+	let out = workspace(dir, args, &["metadata", "--format-version", "1", "--no-deps"])?;
+	let metadata: Value =
+		serde_json::from_slice(&out).map_err(|e| format!("cargo metadata printed something not JSON: {e}"))?;
+	let mut crates = BTreeSet::new();
+	for package in metadata["packages"]
+		.as_array()
+		.ok_or("cargo metadata listed no packages")?
+	{
+		for target in package["targets"]
+			.as_array()
+			.ok_or("cargo metadata listed a package without targets")?
+		{
+			let name = target["name"]
+				.as_str()
+				.ok_or("cargo metadata listed a target without a name")?;
+			crates.insert(name.replace('-', "_"));
+		}
+	}
+	Ok(crates)
+}
+
 /// The stdout of `cargo <command>` on the workspace the build `args` select from `dir`: their
 /// manifest, and their configs, since a config may move the workspace.
 fn workspace(dir: &Path, args: &[String], command: &[&str]) -> Result<Vec<u8>, String> {

@@ -444,7 +444,22 @@ fn counts_allocations_as_a_global_allocator_does() {
 			"{name}: the interposer against the global allocator"
 		);
 		assert!(values[0] > 0, "{name}");
+		// Sim names where they came from: the benchmark itself, past the global allocator that
+		// counts them, and the sites add up to the count.
+		let sites = report["benchmarks"][format!("{file}{name}")]["alloc_sites"]["head"]
+			.as_array()
+			.unwrap_or_else(|| panic!("{name}: {report}"))
+			.clone();
+		let sited: u64 = sites.iter().map(|site| site["allocations"].as_u64().unwrap()).sum();
+		assert_eq!(sited, values[0], "{name}: {sites:?}");
+		assert!(
+			sites.iter().all(|site| site["function"] == format!("allocs::{name}")),
+			"{name}: {sites:?}"
+		);
 	}
+	let string = &report["benchmarks"][format!("{file}string")]["alloc_sites"]["head"][0];
+	assert_eq!(string["calling"], "alloc::fmt::format::format_inner", "{string}");
+	assert_eq!(string["allocations"], 200, "{string}");
 	for name in ["spawned", "beside"] {
 		assert!(allocs(&side(name)).1, "{name}");
 	}
@@ -936,7 +951,8 @@ fn package(repo: &Path, name: &str, bench: &str, needs: &[&str]) {
 fn codec(rounds: u64) -> String {
 	format!(
 		"#[inline(never)]\npub fn encode(n: u64) -> u64 {{\n\t(0..n).fold(0, |a, b| std::hint::black_box(a ^ b))\n}}\n\n\
-		 #[inline(never)]\npub fn decode(n: u64) -> u64 {{\n\t(0..n * {rounds}).fold(0, |a, b| std::hint::black_box(a + b))\n}}\n"
+		 #[inline(never)]\npub fn decode(n: u64) -> u64 {{\n\t(0..n * {rounds}).fold(0, |a, b| std::hint::black_box(a + b))\n}}\n\n\
+		 #[inline(never)]\npub fn keep(n: u64) -> Vec<Box<u64>> {{\n\t(0..n * {rounds}).map(Box::new).collect()\n}}\n"
 	)
 }
 
@@ -961,6 +977,7 @@ fn names_the_function_whose_work_changed_beside_each_changed_benchmark() {
 		repo.join("a/benches/x.rs"),
 		"#[swole::bench]\nfn codec() -> u64 {\n\ta::encode(std::hint::black_box(1000)) + a::decode(std::hint::black_box(1000))\n}\n\n\
 		 #[swole::bench]\nfn steady() -> u64 {\n\ta::encode(std::hint::black_box(1000))\n}\n\n\
+		 #[swole::bench]\nfn kept() -> Vec<Box<u64>> {\n\ta::keep(std::hint::black_box(2))\n}\n\n\
 		 fn main() {\n\tswole::main();\n}\n",
 	)
 	.unwrap();
@@ -987,7 +1004,7 @@ fn names_the_function_whose_work_changed_beside_each_changed_benchmark() {
 	let rows = |measure: &str| -> Vec<&str> {
 		shifted
 			.lines()
-			.filter(|row| row.contains(&format!("| {measure} |")))
+			.filter(|row| row.starts_with("| a/benches/x.rs::codec |") && row.contains(&format!("| {measure} |")))
 			.collect()
 	};
 	// Only `decode` ran more instructions, and the unchanged benchmark has none to attribute. A
@@ -995,13 +1012,22 @@ fn names_the_function_whose_work_changed_beside_each_changed_benchmark() {
 	for measure in ["instructions", "estimated cycles", "data reads"] {
 		let rows = rows(measure);
 		assert!(
-			rows.first()
-				.is_some_and(|row| row.contains("| a/benches/x.rs::codec |") && row.contains("`a::decode`")),
+			rows.first().is_some_and(|row| row.contains("`a::decode`")),
 			"{measure}: {shifted}"
 		);
 	}
-	let instructions = rows("instructions");
-	assert_eq!(instructions.len(), 1, "{shifted}");
+	assert_eq!(rows("instructions").len(), 1, "{shifted}");
+	// `keep` allocates four boxes more, beside the one `Vec` it collects them into, all through
+	// Rust's allocation shim, and the sites name it.
+	let (_, sites) = stdout
+		.split_once("Sites behind each allocation change")
+		.unwrap_or_else(|| panic!("{stdout}"));
+	let rows: Vec<&str> = sites.lines().filter(|row| row.starts_with("| a/")).collect();
+	assert_eq!(rows.len(), 1, "{sites}");
+	assert!(
+		rows[0].starts_with("| a/benches/x.rs::kept | `a::keep` → `") && rows[0].ends_with("| 3 | 7 | +4 (+133.33%) |"),
+		"{sites}"
+	);
 }
 
 #[test]

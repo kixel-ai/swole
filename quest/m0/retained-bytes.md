@@ -33,7 +33,3 @@ Verify on the built `swole`:
 
 - linux - `sim`, `quick`, and `bench` interpose glibc's allocator only on x86_64 Linux
 - macos - `bench` inserts an interposer of libSystem's allocator there
-
-## Related
-
-- [Name where a benchmark's allocations come from](/quest/m0/alloc-attribution.md) - names the call sites behind the same allocation pass's counts
