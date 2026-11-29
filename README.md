@@ -61,11 +61,14 @@ keep the symbols and line tables `sim` and `bench` attribute costs by whatever t
 or the environment strips, and so override the environment's own `-Cdebuginfo` and `-Cstrip`.
 The name is the one mbx's `share_workspace_root` gives the workspace, so a host with it and one
 without build the same bytes. Cargo takes rustflags from one source and ignores the rest, so
-these join `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` when the environment sets them, and are
-otherwise the only flags. A Cargo config that sets its own, `build.rustflags` or a
-`target.*.rustflags` (or the unstable `host` config's) in a config file or one it includes,
-the environment, or a `--config`,
-fails the run before anything builds: set `RUSTFLAGS` to the flags the build needs instead.
+these join the first that sets any: `CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS`, or else what Cargo's
+configuration gives the build's target, merged as Cargo does: every `target.<triple>.rustflags`
+and matching `target.'cfg(..)'.rustflags` (the triple's, then the cfgs' in key order), else
+`build.rustflags`, each list joined across the config files from Cargo's home up, their includes,
+the environment's `CARGO_BUILD_RUSTFLAGS` and `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`, and each
+`--config`. A configured `-C link-arg=-fuse-ld=mold` passes through, whole. The target is
+`--target`, `build.target`, or the host's, and a build for more than one is refused, as is the
+unstable `host` config's rustflags, which swole would not merge. Where nothing sets rustflags, these are the only flags.
 Each target lists its benchmarks first: a harness target by evaluating their args without running
 a setup or a call (`SWOLE_LIST=1`, which a harness from before it ignores, running each once
 instead), one of CodSpeed's crates by running each once natively. Then each benchmark runs alone in
