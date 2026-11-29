@@ -77,6 +77,33 @@ mod tests {
 	#[test]
 	#[ignore]
 	fn g_ignored() {}
+
+	#[test]
+	fn h_runs_itself() {
+		// Its child prints libtest's lines, its own result among them, into the same stdout.
+		if std::env::var_os("FX_CHILD").is_none() {
+			let status = std::process::Command::new(std::env::current_exe().unwrap())
+				.args(["--exact", "tests::h_runs_itself", "--test-threads=1"])
+				.env("FX_CHILD", "1")
+				.status()
+				.unwrap();
+			assert!(status.success());
+		}
+	}
+
+	#[test]
+	fn i_shows_progress() {
+		// A child's progress, unended, on the stderr the test shares.
+		let status = std::process::Command::new("sh").args(["-c", "printf 50%% >&2"]).status().unwrap();
+		assert!(status.success());
+	}
+
+	#[test]
+	fn z_aborts_late() {
+		if std::env::var_os("FX_LATE").is_some() {
+			std::process::abort();
+		}
+	}
 }
 "#;
 
@@ -169,14 +196,34 @@ fn names_each_broken_test_and_runs_the_rest() {
 		failed.contains("printed before failing") && failed.contains("boom"),
 		"{text}"
 	);
-	// a_passes, d_dirties, the integration test, and the custom harness, run whole.
-	assert!(text.contains("swole: 4 passed, 4 failed, 1 ignored in "), "{text}");
+	// a_passes, d_dirties, h_runs_itself, i_shows_progress, z_aborts_late, the integration test,
+	// and the custom harness, run whole.
+	assert!(text.contains("swole: 7 passed, 4 failed, 1 ignored in "), "{text}");
 	// The hung test's child, and the one its run alone left, died with it.
 	let pids = std::fs::read_to_string(&pids).unwrap();
 	assert_eq!(pids.lines().count(), 2, "{pids}");
 	for pid in pids.lines() {
 		assert!(!alive(pid), "the hung test's child {pid} outlived it");
 	}
+}
+
+#[test]
+fn recovers_a_failures_output_a_later_crash_lost() {
+	let dir = fixture("swole-test-lost", "");
+	// f_fails fails, then z_aborts_late aborts in the same process before libtest prints f's output.
+	let out = swole(&dir, &["--jobs", "1", "f_fails", "z_aborts_late"])
+		.env("FX_FAIL", "1")
+		.env("FX_LATE", "1")
+		.output()
+		.unwrap();
+	let text = text(&out);
+	assert!(!out.status.success(), "{text}");
+	let failed = failure(&text, "tests::f_fails");
+	assert!(
+		failed.contains("(from its run alone)") && failed.contains("boom"),
+		"{text}"
+	);
+	assert!(failure(&text, "tests::z_aborts_late").contains("crashed"), "{text}");
 }
 
 #[test]
@@ -221,9 +268,15 @@ fn chains_the_configured_runner_and_signals_through_it() {
 	let rustc = Command::new("rustc").arg("-vV").output().unwrap();
 	let host = String::from_utf8(rustc.stdout).unwrap();
 	let host = host.lines().find_map(|line| line.strip_prefix("host: ")).unwrap();
-	let variable = format!("CARGO_TARGET_{}_RUNNER", host.to_uppercase().replace('-', "_"));
-	let out = swole(&dir, &["--timeout", "2s", "a_passes", "b_hangs"])
-		.env(variable, &runner)
+	// A string, which an array swole set on the command line could not merge with, read from a
+	// directory below the workspace's root, as Cargo reads it.
+	std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+	std::fs::write(
+		dir.join(".cargo/config.toml"),
+		format!("[target.{host}]\nrunner = {:?}\n", runner.to_str().unwrap()),
+	)
+	.unwrap();
+	let out = swole(&dir.join("src"), &["--timeout", "2s", "a_passes", "b_hangs"])
 		.env("FX_LOG", &log)
 		.env("FX_PIDS", dir.join("pids"))
 		.output()
@@ -234,7 +287,10 @@ fn chains_the_configured_runner_and_signals_through_it() {
 	assert!(text.contains("1 passed, 1 failed"), "{text}");
 	let log = std::fs::read_to_string(&log).unwrap();
 	assert!(log.contains(" --list --format terse\n"), "{log}");
-	assert!(log.contains(" --test-threads=1 --exact tests::a_passes\n"), "{log}");
+	assert!(
+		log.contains(" --test-threads=1 --format=pretty --exact tests::a_passes\n"),
+		"{log}"
+	);
 	assert!(
 		log.lines().any(|line| line == "TERM"),
 		"the runner never got SIGTERM:\n{log}"
@@ -274,7 +330,7 @@ fn runs_each_binary_through_cross_with_init() {
 	let text = text(&out);
 	assert!(!out.status.success(), "{text}");
 	assert!(failure(&text, "tests::f_fails").contains("boom"), "{text}");
-	assert!(text.contains("swole: 7 passed, 1 failed, 1 ignored in "), "{text}");
+	assert!(text.contains("swole: 10 passed, 1 failed, 1 ignored in "), "{text}");
 	let log = std::fs::read_to_string(&log).unwrap();
 	let (build, runs) = log.split_once('\n').unwrap();
 	assert!(build.starts_with("opts=[] test --no-run "), "{log}");

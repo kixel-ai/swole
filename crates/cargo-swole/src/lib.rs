@@ -674,21 +674,22 @@ pub(crate) fn cache() -> Result<PathBuf, String> {
 /// the same one even when a job's environment sets another `PATH`.
 pub(crate) fn valgrind_path() -> Result<&'static Path, String> {
 	static PATH: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
-	PATH.get_or_init(|| {
-		use std::os::unix::fs::PermissionsExt;
-		let path = std::env::var_os("PATH").unwrap_or_default();
-		std::env::split_paths(&path)
-			.map(|dir| dir.join("valgrind"))
-			.find(|file| {
-				file.metadata()
-					.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-			})
-			.ok_or_else(|| "valgrind is not on PATH".to_owned())
-			// Absolute, since jobs run in directories of their own.
-			.and_then(|file| std::path::absolute(&file).map_err(|e| format!("cannot resolve {}: {e}", file.display())))
-	})
-	.as_deref()
-	.map_err(Clone::clone)
+	PATH.get_or_init(|| which("valgrind").ok_or_else(|| "valgrind is not on PATH".to_owned()))
+		.as_deref()
+		.map_err(Clone::clone)
+}
+
+/// The executable `program` that `PATH` finds, if any: absolute, since what runs it may run in a
+/// directory of its own.
+pub(crate) fn which(program: &str) -> Option<PathBuf> {
+	use std::os::unix::fs::PermissionsExt;
+	std::env::split_paths(&std::env::var_os("PATH")?)
+		.map(|dir| dir.join(program))
+		.find(|file| {
+			file.metadata()
+				.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+		})
+		.and_then(|file| std::path::absolute(file).ok())
 }
 
 /// Counts the benchmarks in `dir` with `counter`: builds them, then runs each job. When

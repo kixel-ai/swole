@@ -116,11 +116,14 @@ fn duration(text: &str) -> Result<Duration, String> {
 	let duration = match unit {
 		"ms" => Duration::from_millis(number),
 		"s" => Duration::from_secs(number),
-		"m" => Duration::from_secs(number * 60),
+		"m" => Duration::from_secs(number.checked_mul(60).ok_or_else(bad)?),
 		_ => return Err(bad()),
 	};
 	if duration.is_zero() {
 		return Err(format!("--timeout {text} leaves a test no time"));
+	}
+	if Instant::now().checked_add(duration).is_none() {
+		return Err(format!("--timeout {text} is longer than this host's clock can count"));
 	}
 	Ok(duration)
 }
@@ -214,15 +217,6 @@ impl Run<'_> {
 		match &binary.launch {
 			Launch::Native { env, .. } => {
 				command.env_clear().envs(env);
-				// Each would change what libtest prints, which says which test runs.
-				for name in [
-					"RUST_TEST_NOCAPTURE",
-					"RUST_TEST_THREADS",
-					"RUST_TEST_SHUFFLE",
-					"RUST_TEST_SHUFFLE_SEED",
-				] {
-					command.env_remove(name);
-				}
 			}
 			Launch::Cross { .. } => {
 				// A container's first process is otherwise a shell that ignores SIGTERM.
@@ -231,6 +225,15 @@ impl Run<'_> {
 					command.env("CROSS_CONTAINER_OPTS", format!("{opts} --init").trim_start());
 				}
 			}
+		}
+		// Each would change what libtest prints, which says which test runs.
+		for name in [
+			"RUST_TEST_NOCAPTURE",
+			"RUST_TEST_THREADS",
+			"RUST_TEST_SHUFFLE",
+			"RUST_TEST_SHUFFLE_SEED",
+		] {
+			command.env_remove(name);
 		}
 		command
 	}
@@ -328,6 +331,7 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		}
 		drop(sender);
 		for result in receiver {
+			process::yield_to_interrupt();
 			for outcome in result? {
 				if let Verdict::Failed(failure) = &outcome.verdict {
 					print!("{}", failure.show(&binaries[outcome.binary].label, &outcome));
@@ -337,6 +341,7 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		}
 		Ok(())
 	})?;
+	process::yield_to_interrupt();
 	let count = |want: fn(&Verdict) -> bool| outcomes.iter().filter(|o| want(&o.verdict)).count();
 	let failed = count(|v| matches!(v, Verdict::Failed(_)));
 	println!(
@@ -393,12 +398,12 @@ fn parallel<T: Sync, R: Send>(jobs: usize, items: &[T], work: impl Fn(&T) -> R +
 }
 
 /// mbx's path, when its scheduler paces test binaries and this process is not already inside a
-/// reservation of its.
+/// reservation of its, as `mbx reserve` marks what it runs with `MBX_SCHED_DISABLE`.
 fn mbx() -> Option<PathBuf> {
 	if std::env::var_os("MBX_SCHED_DISABLE").is_some() {
 		return None;
 	}
-	let mbx = find("mbx")?;
+	let mbx = crate::which("mbx")?;
 	let on = |key: &str| {
 		Command::new(&mbx)
 			.args(["settings", "get", key])
@@ -407,13 +412,6 @@ fn mbx() -> Option<PathBuf> {
 			.is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"true")
 	};
 	(on("scheduler.enabled") && on("scheduler.tests")).then_some(mbx)
-}
-
-/// Where `PATH` finds `program`, if it does.
-fn find(program: &str) -> Option<PathBuf> {
-	std::env::split_paths(&std::env::var_os("PATH")?)
-		.map(|dir| dir.join(program))
-		.find(|path| path.is_file())
 }
 
 /// The clippy-driver beside the toolchain's rustc, or else on `PATH`.
@@ -428,7 +426,7 @@ fn clippy_driver(config: &cargo_config2::Config) -> Result<PathBuf, String> {
 	if out.status.success() && beside.is_file() {
 		return Ok(beside);
 	}
-	find("clippy-driver").ok_or_else(|| {
+	crate::which("clippy-driver").ok_or_else(|| {
 		"swole test lints with clippy-driver, which this toolchain lacks: add clippy to it, or pass --no-clippy"
 			.to_owned()
 	})
@@ -593,8 +591,12 @@ fn artifacts(mut cargo: Command) -> Result<Vec<Artifact>, String> {
 
 /// Builds the tests of the workspace in `dir`, and returns how to launch each test binary.
 fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
-	let config =
-		cargo_config2::Config::load_with_cwd(dir).map_err(|e| format!("cannot read Cargo's configuration: {e}"))?;
+	// From the absolute directory, so the library walks up to every config Cargo reads.
+	let absolute = dir
+		.canonicalize()
+		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+	let config = cargo_config2::Config::load_with_cwd(&absolute)
+		.map_err(|e| format!("cannot read Cargo's configuration: {e}"))?;
 	// Cargo's configuration as a library reads it misses `--config`, which would decide the runner.
 	if let Some(source) = cargo::configured_cli(dir, &options.cargo, cargo::Key::Runner)? {
 		return Err(format!(
@@ -613,24 +615,27 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 	if options.cross {
 		return cross(options, &config, &triples, &shared, &mut manifests);
 	}
-	let exe = crate::perf::helper()?;
-	let exe = exe.to_str().ok_or("swole's own path is not UTF-8")?;
 	let captures = cargo::Captures::create()?;
+	// Cargo splits a runner the environment sets on whitespace, so swole is named through a link
+	// in the private capture directory rather than by its own path.
+	let link = captures.0.join("swole");
+	std::os::unix::fs::symlink(crate::perf::helper()?, &link)
+		.map_err(|e| format!("cannot link {}: {e}", link.display()))?;
+	let link = link.to_str().ok_or("the temporary directory's path is not UTF-8")?;
+	if link.contains(char::is_whitespace) {
+		return Err(format!(
+			"the temporary directory's path {link} holds whitespace, which Cargo would split"
+		));
+	}
 	let mut command = Command::new("cargo");
 	command.args(["test", "--message-format=json-render-diagnostics"]);
+	let mut variables = Vec::new();
 	for triple in &triples {
-		// The triple's own key wins over any `cfg` runner, so swole's records each launch and the
-		// configured one is chained when the tests run.
-		let runner = toml::Value::Array(
-			[exe, cargo::CAPTURE, "--target", triple]
-				.into_iter()
-				.map(toml::Value::from)
-				.collect(),
-		);
-		command.args([
-			"--config",
-			&format!("target.{}.runner={runner}", toml::Value::from(triple.as_str())),
-		]);
+		// The environment's runner wins over every config file's, string, array, or `cfg`, so
+		// swole's records each launch, and the configured one is chained when the tests run.
+		let variable = runner_variable(triple);
+		command.env(&variable, format!("{link} {} --target {triple}", cargo::CAPTURE));
+		variables.push(variable);
 	}
 	command
 		.args(&shared)
@@ -665,6 +670,14 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 			));
 		}
 		let triple = launch.target.ok_or(format!("cargo launched {label} for no target"))?;
+		// A test that runs Cargo finds the caller's runner, not swole's capturing one.
+		let mut env = launch.env;
+		for variable in &variables {
+			match std::env::var(variable) {
+				Ok(value) => env.insert(variable.clone(), value),
+				Err(_) => env.remove(variable),
+			};
+		}
 		if triples.len() > 1 {
 			label = format!("{label} ({triple})");
 		}
@@ -675,7 +688,7 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 				executable: artifact.executable,
 				runner: runners[&triple].clone(),
 				dir: launch.dir,
-				env: launch.env,
+				env,
 			},
 		});
 	}
@@ -723,7 +736,7 @@ fn cross(
 		for triple in triples {
 			// The runner cross's image sets, which the triple's key here replaces, is still in
 			// the environment, so the script chains it, word-split as Cargo splits it.
-			let variable = format!("CARGO_TARGET_{}_RUNNER", triple.to_uppercase().replace(['-', '.'], "_"));
+			let variable = runner_variable(triple);
 			let script = format!(
 				"case \"$1\" in {}) ;; *) exit 0 ;; esac; exec ${{{variable}}} \"$@\"",
 				quote(executable)
@@ -741,6 +754,11 @@ fn cross(
 	Ok(binaries)
 }
 
+/// The environment variable that sets `triple`'s runner.
+fn runner_variable(triple: &str) -> String {
+	format!("CARGO_TARGET_{}_RUNNER", triple.to_uppercase().replace(['-', '.'], "_"))
+}
+
 /// `text` quoted for a POSIX shell.
 fn quote(text: &str) -> String {
 	format!("'{}'", text.replace('\'', "'\\''"))
@@ -755,9 +773,11 @@ fn list(run: &Run, binary: &Binary) -> Result<Vec<String>, String> {
 	let mut child = process::spawn(run.command(binary, &args, false))?;
 	let deadline = Instant::now() + run.options.timeout;
 	let mut out = Vec::new();
+	let mut err = Vec::new();
 	let status = loop {
 		match child.next(deadline)? {
 			process::Next::Output(bytes) => out.extend(bytes),
+			process::Next::Error(bytes) => err.extend(bytes),
 			process::Next::Timeout => child.terminate(),
 			process::Next::Done(status) => break status,
 		}
@@ -770,9 +790,10 @@ fn list(run: &Run, binary: &Binary) -> Result<Vec<String>, String> {
 			process::describe(status)
 		};
 		return Err(format!(
-			"test binary {} failed listing its tests ({why}):\n{}",
+			"test binary {} failed listing its tests ({why}):\n{}{}",
 			binary.label,
-			indent(&out)
+			indent(&out),
+			indent(&String::from_utf8_lossy(&err))
 		));
 	}
 	Ok(libtest::listed(&out))
@@ -881,19 +902,26 @@ struct Attempt {
 	/// How long the process ran.
 	elapsed: Duration,
 	parser: Parser,
+	/// The last the process wrote to stderr.
+	errors: Vec<u8>,
 }
 
 impl Attempt {
 	/// The last the process printed, without mbx's grant.
 	fn tail(&self) -> String {
-		String::from_utf8_lossy(&self.parser.tail).replacen(&format!("{}\n", libtest::GRANTED), "", 1)
+		let out = String::from_utf8_lossy(&self.parser.tail).replacen(&format!("{}\n", libtest::GRANTED), "", 1);
+		match self.errors.is_empty() {
+			true => out,
+			false => format!("{out}\nstderr:\n{}", String::from_utf8_lossy(&self.errors)),
+		}
 	}
 }
 
 /// Runs `tests` of `binary` in one process, one at a time, each under the bound.
 fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, String> {
 	let args: Vec<String> = if binary.libtest {
-		["--test-threads=1", "--exact"]
+		// Pretty, whatever `--quiet` a Cargo under cross passes on, since it names each test.
+		["--test-threads=1", "--format=pretty", "--exact"]
 			.into_iter()
 			.map(str::to_owned)
 			.chain(tests.iter().cloned())
@@ -909,7 +937,10 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 	let mut granted = run.mbx.is_none();
 	let mut mark = Instant::now();
 	let mut running: Option<(String, Instant)> = None;
-	let mut results = Vec::new();
+	let mut results: Vec<(String, Status, Duration)> = Vec::new();
+	// Whether the last result may still be replaced: no test started since it ended.
+	let mut last_open = false;
+	let mut errors = Vec::new();
 	let mut timed_out = false;
 	let status = loop {
 		// No bound while waiting for mbx: a day stands in for none.
@@ -926,19 +957,43 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 					if !binary.libtest && event != Event::Granted {
 						continue;
 					}
-					mark = now;
 					match event {
-						Event::Granted => granted = true,
-						Event::Running => {}
-						Event::Started(name) => running = Some((name, now)),
+						Event::Granted => {
+							granted = true;
+							mark = now;
+						}
+						Event::Running => {
+							if running.is_none() {
+								mark = now;
+							}
+						}
+						// Only a test asked for, while none runs: a child the test ran, such as the
+						// binary itself run again, prints lines of its own.
+						Event::Started(name) => {
+							if running.is_none() && tests.contains(&name) {
+								running = Some((name, now));
+								last_open = false;
+								mark = now;
+							}
+						}
 						Event::Finished(name, status) => {
-							let time = running
-								.take()
-								.filter(|(running, _)| *running == name)
-								.map_or(Duration::ZERO, |(_, start)| now - start);
-							results.push((name, status, time));
+							if running.as_ref().is_some_and(|(running, _)| *running == name) {
+								let (name, start) = running.take().expect("a test runs");
+								results.push((name, status, now - start));
+								last_open = true;
+								mark = now;
+							} else if last_open && let Some(last) = results.last_mut().filter(|last| last.0 == name) {
+								// The test's own result, after the same-named one its child printed.
+								last.1 = status;
+							}
 						}
 					}
+				}
+			}
+			process::Next::Error(bytes) => {
+				errors.extend(bytes);
+				if errors.len() > libtest::MAX_KEPT {
+					errors.drain(..errors.len() - libtest::MAX_KEPT);
 				}
 			}
 			process::Next::Timeout => {
@@ -955,6 +1010,7 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 		status,
 		elapsed: start.elapsed(),
 		parser,
+		errors,
 	})
 }
 
@@ -998,12 +1054,8 @@ fn run_batch(run: &Run, binary: &Binary, index: usize, tests: &[String]) -> Resu
 		}
 		let mut done: BTreeSet<String> = BTreeSet::new();
 		for (position, (name, status, time)) in attempt.results.iter().enumerate() {
-			if !remaining.contains(name) || !done.insert(name.clone()) {
-				return Err(format!(
-					"test binary {} reported test {name}, which it was not asked to run",
-					binary.label
-				));
-			}
+			// The attempt credits each asked test once.
+			done.insert(name.clone());
 			let verdict = match status {
 				Status::Ok => Verdict::Passed,
 				Status::Ignored => Verdict::Ignored,
@@ -1038,12 +1090,7 @@ fn run_batch(run: &Run, binary: &Binary, index: usize, tests: &[String]) -> Resu
 			} else {
 				format!("crashed: {}", process::describe(attempt.status))
 			};
-			if !remaining.contains(name) || !done.insert(name.clone()) {
-				return Err(format!(
-					"test binary {} ran test {name}, which it was not asked to run",
-					binary.label
-				));
-			}
+			done.insert(name.clone());
 			outcomes.push((failed(name, why, attempt.tail(), *time), !attempt.results.is_empty()));
 		}
 		remaining.retain(|name| !done.contains(name));
@@ -1078,11 +1125,12 @@ fn run_batch(run: &Run, binary: &Binary, index: usize, tests: &[String]) -> Resu
 			}
 		}
 	}
-	// A failure after other tests in its process reruns alone, to tell whether it broke itself.
+	// A failure after other tests in its process reruns alone, to tell whether it broke itself,
+	// as does one whose output a later crash or hang lost before libtest printed it.
 	let mut finished = Vec::new();
 	for (mut outcome, preceded) in outcomes {
 		if let Verdict::Failed(failure) = &mut outcome.verdict
-			&& preceded
+			&& (preceded || failure.output.is_empty())
 			&& !outcome.test.is_empty()
 		{
 			let alone = attempt(run, binary, std::slice::from_ref(&outcome.test))?;
@@ -1092,7 +1140,15 @@ fn run_batch(run: &Run, binary: &Binary, index: usize, tests: &[String]) -> Resu
 					.results
 					.iter()
 					.any(|(name, status, _)| *name == outcome.test && *status == Status::Ok);
-			failure.alone = Some(passed);
+			if preceded {
+				failure.alone = Some(passed);
+			}
+			if failure.output.is_empty() {
+				failure.output = match alone.parser.captured.get(&outcome.test) {
+					Some(captured) => format!("(from its run alone)\n{captured}"),
+					None => format!("(from its run alone)\n{}", alone.tail()),
+				};
+			}
 		}
 		finished.push(outcome);
 	}
@@ -1112,7 +1168,16 @@ mod tests {
 		assert_eq!(duration("500ms").unwrap(), Duration::from_millis(500));
 		assert_eq!(duration("60s").unwrap(), Duration::from_secs(60));
 		assert_eq!(duration("5m").unwrap(), Duration::from_secs(300));
-		for bad in ["60", "s", "1.5s", "0s", "-1s", "2h"] {
+		for bad in [
+			"60",
+			"s",
+			"1.5s",
+			"0s",
+			"-1s",
+			"2h",
+			"999999999999999999m",
+			"18446744073709551615s",
+		] {
 			assert!(duration(bad).is_err(), "{bad}");
 		}
 	}

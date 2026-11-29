@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 /// Most output kept for one test's failure, or for a process's tail: a test that prints without
 /// bound cannot make the runner hold it all.
-const MAX_KEPT: usize = 1024 * 1024;
+pub const MAX_KEPT: usize = 1024 * 1024;
 
 /// The line [`super::GRANTED`] prints once mbx grants a batch its core.
 pub const GRANTED: &str = "\u{1}swole: granted\u{1}";
