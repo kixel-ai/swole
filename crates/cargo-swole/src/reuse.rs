@@ -20,6 +20,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Map, Value, json};
 
@@ -85,17 +86,10 @@ pub(crate) enum Lookup {
 	/// The job is not one a result is kept for: a program, or CodSpeed's.
 	Skip,
 	/// A result, as its job would measure it.
-	Hit(Vec<Found>),
-	/// Measure it, and keep the result under the plan, when there is one: why it missed.
-	Fresh(Why, Option<Plan>),
-}
-
-/// Why a job was measured rather than reused.
-pub(crate) enum Why {
-	/// No record: the first run of it.
-	New,
-	/// A record whose input differs, or that no observation can check.
-	Changed(String),
+	Hit(Box<Found>),
+	/// Measure it, and keep the result under the plan, when there is one: why it missed, which is
+	/// the first input that differs or that no observation can check.
+	Fresh(String, Option<Plan>),
 }
 
 /// What a job's result is kept under, and what it depended on, as the lookup found them.
@@ -133,13 +127,20 @@ pub(crate) struct Reuse {
 	dir: PathBuf,
 	/// The mode the records are of.
 	mode: &'static str,
+	/// The side of a compare they are of, which shares its path with the other's.
+	slot: &'static str,
 	/// What every job's result depends on, whatever the job: the runner, the mode's fingerprint,
 	/// the allocation pass's library, and the CPUs it may use.
 	common: BTreeMap<String, String>,
 	/// Each executable's hash, and each library list's, by path, so a build's many benchmarks
 	/// read each once.
 	binaries: Mutex<BTreeMap<PathBuf, Result<String, String>>>,
-	libraries: Mutex<BTreeMap<PathBuf, Result<String, String>>>,
+	libraries: Mutex<BTreeMap<(PathBuf, PathBuf), Result<String, String>>>,
+	/// What each recorded input looked like, by its entry, so the many benchmarks that read one
+	/// dataset observe it once. Only a lookup uses it: a kept result is observed after its run.
+	observed: Mutex<BTreeMap<String, Result<String, String>>>,
+	/// When the run began, before which every input a result is kept for must have been written.
+	started: SystemTime,
 }
 
 /// The variables a launch sets that describe the run, not the host: those swole's harness,
@@ -159,8 +160,8 @@ fn launched(name: &str) -> bool {
 impl Reuse {
 	/// The reuse for a run counting with `counter`, or none when `--no-cache` says so or the host
 	/// cannot observe what a result depends on.
-	pub(crate) fn new(counter: &Counter, no_cache: bool) -> Result<Option<Self>, String> {
-		if no_cache || !cfg!(target_os = "linux") {
+	pub(crate) fn new(counter: &Counter, options: &crate::Options) -> Result<Option<Self>, String> {
+		if options.no_cache || !cfg!(target_os = "linux") {
 			return Ok(None);
 		}
 		let exe = std::env::current_exe().map_err(|e| format!("cannot find swole's own executable: {e}"))?;
@@ -174,6 +175,21 @@ impl Reuse {
 			format!("{} {}", counter.mode().name(), counter.fingerprint),
 		);
 		common.insert("allocation library".to_owned(), crate::preload::heap_hash(true));
+		if counter.mode() == crate::Mode::Sim {
+			// The fingerprint holds Valgrind's version; another install of it may load other tools and
+			// preloads, which sit beside the launcher.
+			let valgrind = crate::valgrind_path()?
+				.canonicalize()
+				.map_err(|e| format!("cannot resolve valgrind: {e}"))?;
+			common.insert(
+				"valgrind".to_owned(),
+				format!(
+					"{} {}",
+					valgrind.display(),
+					hash_file(&valgrind).map_err(|e| format!("cannot read {}: {e}", valgrind.display()))?
+				),
+			);
+		}
 		// sched_getaffinity is no read the trace sees, and sim's fingerprint holds no CPU count.
 		common.insert(
 			"CPUs".to_owned(),
@@ -185,9 +201,12 @@ impl Reuse {
 		Ok(Some(Self {
 			dir,
 			mode: counter.mode().name(),
+			slot: options.slot,
 			common,
 			binaries: Mutex::default(),
 			libraries: Mutex::default(),
+			observed: Mutex::default(),
+			started: SystemTime::now(),
 		}))
 	}
 
@@ -195,6 +214,7 @@ impl Reuse {
 	fn code(
 		&self,
 		path: &Path,
+		cwd: &Path,
 		env: &BTreeMap<OsString, OsString>,
 	) -> (Result<String, String>, Result<String, String>) {
 		let binary = self
@@ -208,8 +228,8 @@ impl Reuse {
 			.libraries
 			.lock()
 			.expect("the memo's lock is never poisoned")
-			.entry(path.to_owned())
-			.or_insert_with(|| libraries(path, env))
+			.entry((path.to_owned(), cwd.to_owned()))
+			.or_insert_with(|| libraries(path, cwd, env))
 			.clone();
 		(binary, libraries)
 	}
@@ -226,7 +246,7 @@ impl Reuse {
 		let program = Path::new(command.get_program());
 		let args: Vec<&OsStr> = command.get_args().collect();
 		let cwd = command.get_current_dir().map(Path::to_owned).unwrap_or_default();
-		let (binary, libraries) = self.code(program, &env);
+		let (binary, libraries) = self.code(program, &cwd, &env);
 		let mut parts = self.common.clone();
 		parts.insert("executable".to_owned(), binary?);
 		let mut launch = Digest::new();
@@ -235,7 +255,6 @@ impl Reuse {
 			launch.field(arg.as_bytes());
 		}
 		parts.insert("launch".to_owned(), launch.finish());
-		parts.insert("working directory".to_owned(), digest(cwd.as_os_str().as_bytes()));
 		let mut set = Digest::new();
 		for (key, value) in env.iter().filter(|(key, _)| launched(&key.to_string_lossy())) {
 			set.field(key.as_bytes());
@@ -244,6 +263,7 @@ impl Reuse {
 		parts.insert("harness, Cargo, and CodSpeed variables".to_owned(), set.finish());
 		let mut which = Digest::new();
 		which.field(self.mode.as_bytes());
+		which.field(self.slot.as_bytes());
 		which.field(program.as_os_str().as_bytes());
 		which.field(cwd.as_os_str().as_bytes());
 		which.field(name.as_bytes());
@@ -254,7 +274,7 @@ impl Reuse {
 			Ok(libraries) => libraries,
 			// An executable whose libraries cannot be listed has no code identity to check.
 			Err(why) => {
-				return Ok(Lookup::Fresh(Why::Changed(why), None));
+				return Ok(Lookup::Fresh(why, None));
 			}
 		};
 		parts.insert("loaded libraries".to_owned(), libraries);
@@ -266,7 +286,9 @@ impl Reuse {
 		};
 		let text = match std::fs::read_to_string(&plan.file) {
 			Ok(text) => text,
-			Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Lookup::Fresh(Why::New, Some(plan))),
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+				return Ok(Lookup::Fresh("no kept result".to_owned(), Some(plan)));
+			}
 			Err(e) => return Err(format!("cannot read {}: {e}", plan.file.display())),
 		};
 		let record: Value = serde_json::from_str(&text)
@@ -274,43 +296,42 @@ impl Reuse {
 		let malformed = |what: &str| format!("{} holds a malformed {what}; delete it", plan.file.display());
 		// A record of another runner is not read further.
 		if record["runner"].as_str() != Some(&self.common["runner"]) {
-			return Ok(Lookup::Fresh(
-				Why::Changed("swole itself changed".to_owned()),
-				Some(plan),
-			));
+			return Ok(Lookup::Fresh("swole itself changed".to_owned(), Some(plan)));
 		}
 		let kept = record["parts"].as_object().ok_or_else(|| malformed("record"))?;
 		for (part, now) in &plan.parts {
 			if kept.get(part).and_then(Value::as_str) != Some(now) {
-				return Ok(Lookup::Fresh(Why::Changed(format!("{part} changed")), Some(plan)));
+				return Ok(Lookup::Fresh(format!("{part} changed"), Some(plan)));
 			}
 		}
 		for (name, was) in record["env"].as_object().ok_or_else(|| malformed("record"))? {
 			if was.as_str() != Some(&value(&plan.env, name)) {
-				return Ok(Lookup::Fresh(
-					Why::Changed(format!("the variable {name} changed")),
-					Some(plan),
-				));
+				return Ok(Lookup::Fresh(format!("the variable {name} changed"), Some(plan)));
 			}
 		}
 		for pair in record["files"].as_array().ok_or_else(|| malformed("record"))? {
 			let (Some(entry), Some(was)) = (pair[0].as_str(), pair[1].as_str()) else {
 				return Err(malformed("record"));
 			};
-			let entry = Entry::parse(entry).ok_or_else(|| malformed("record"))?;
-			match entry.observe() {
+			let line = entry;
+			let entry = Entry::parse(line).ok_or_else(|| malformed("record"))?;
+			let now = self
+				.observed
+				.lock()
+				.expect("the memo's lock is never poisoned")
+				.entry(line.to_owned())
+				.or_insert_with(|| entry.observe())
+				.clone();
+			match now {
 				Ok(now) if now == was => {}
 				Ok(_) => {
-					return Ok(Lookup::Fresh(
-						Why::Changed(format!("{} changed", entry.path)),
-						Some(plan),
-					));
+					return Ok(Lookup::Fresh(format!("{} changed", entry.path), Some(plan)));
 				}
-				Err(why) => return Ok(Lookup::Fresh(Why::Changed(why), Some(plan))),
+				Err(why) => return Ok(Lookup::Fresh(why, Some(plan))),
 			}
 		}
 		let found = decode(&record["found"]).map_err(|why| format!("{}: {why}; delete it", plan.file.display()))?;
-		Ok(Lookup::Hit(vec![found]))
+		Ok(Lookup::Hit(Box::new(found)))
 	}
 
 	/// What to keep of `found`, measured fresh under `plan`, or why it cannot be kept: it
@@ -322,6 +343,13 @@ impl Reuse {
 		let trace = &found.inputs;
 		if !trace.window || !trace.measured.is_empty() {
 			return Err("it read the host in a measured call".to_owned());
+		}
+		// A child's executable and libraries are in no key, and what it prints is no input a trace holds.
+		if trace.processes != 1 {
+			return Err(format!(
+				"{} processes ran, and only the benchmark's own are checked",
+				trace.processes
+			));
 		}
 		let mut env = Map::new();
 		for name in trace.env.keys() {
@@ -339,6 +367,16 @@ impl Reuse {
 			};
 			if !found {
 				return Err(format!("{} changed while it ran", entry.path));
+			}
+			// Observed only now, so an input written since the run began may not be what it read. The
+			// filesystem stamps a write with a clock that lags a few milliseconds.
+			if entry.errno == 0
+				&& std::fs::metadata(&entry.path)
+					.or_else(|_| std::fs::symlink_metadata(&entry.path))
+					.and_then(|meta| meta.modified())
+					.is_ok_and(|modified| modified + Duration::from_millis(50) >= self.started)
+			{
+				return Err(format!("{} was written as the run began", entry.path));
 			}
 			files.push(json!([line, seen]));
 		}
@@ -362,8 +400,11 @@ impl Reuse {
 		std::fs::create_dir_all(place).map_err(|e| format!("cannot create {}: {e}", place.display()))?;
 		let whose = place.join(WHERE);
 		if !whose.exists() {
-			std::fs::write(&whose, prepared.cwd.as_os_str().as_bytes())
-				.map_err(|e| format!("cannot write {}: {e}", whose.display()))?;
+			// Renamed into place, so a prune beside this never reads half a path.
+			let partial = place.join(format!("where.{}", std::process::id()));
+			std::fs::write(&partial, prepared.cwd.as_os_str().as_bytes())
+				.map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
+			std::fs::rename(&partial, &whose).map_err(|e| format!("cannot write {}: {e}", whose.display()))?;
 		}
 		// Written aside, then renamed, so a run beside this one never reads a partial record.
 		let partial = prepared.file.with_extension(format!("json.{}", std::process::id()));
@@ -381,9 +422,26 @@ pub(crate) struct Prepared {
 
 /// The hash of every library `program` loads, each by path and contents, as the dynamic loader
 /// lists them for `env`, which a load the trace cannot see (ld.so's own) would otherwise escape.
-fn libraries(program: &Path, env: &BTreeMap<OsString, OsString>) -> Result<String, String> {
+fn libraries(program: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> Result<String, String> {
+	// Only a glibc loader lists instead of running: any other, or none, would run the benchmark.
+	match interpreter(program)? {
+		None => return Ok(digest(b"static")),
+		Some(loader)
+			if Path::new(&loader)
+				.file_name()
+				.is_some_and(|name| name.as_bytes().starts_with(b"ld-linux")) => {}
+		Some(loader) => {
+			return Err(format!(
+				"{} runs under {loader}, whose libraries swole cannot list",
+				program.display()
+			));
+		}
+	}
 	let mut command = Command::new(program);
+	// Where the benchmark runs, which a relative library path of the environment or the executable
+	// resolves against.
 	command
+		.current_dir(cwd)
 		.env_clear()
 		.envs(env)
 		.env_remove("LD_PRELOAD")
@@ -424,7 +482,50 @@ fn libraries(program: &Path, env: &BTreeMap<OsString, OsString>) -> Result<Strin
 	Ok(hash.finish())
 }
 
+/// The dynamic loader an ELF64 executable names, or none when it is static.
+fn interpreter(path: &Path) -> Result<Option<String>, String> {
+	use std::os::unix::fs::FileExt;
+	let bad = || format!("{} is not an x86-64 ELF executable", path.display());
+	let read = |e: std::io::Error| format!("cannot read {}: {e}", path.display());
+	let file = std::fs::File::open(path).map_err(read)?;
+	let mut header = [0u8; 64];
+	file.read_exact_at(&mut header, 0).map_err(|_| bad())?;
+	// ELF, 64-bit, little-endian.
+	if header[..4] != *b"\x7fELF" || header[4] != 2 || header[5] != 1 {
+		return Err(bad());
+	}
+	let le = |at: usize, len: usize| {
+		header[at..at + len]
+			.iter()
+			.rev()
+			.fold(0u64, |n, &b| n << 8 | u64::from(b))
+	};
+	let (offset, size, count) = (le(32, 8), le(54, 2), le(56, 2));
+	for i in 0..count {
+		let mut entry = [0u8; 56];
+		if size < 56 {
+			return Err(bad());
+		}
+		file.read_exact_at(&mut entry, offset + i * size).map_err(|_| bad())?;
+		let field = |at: usize, len: usize| {
+			entry[at..at + len]
+				.iter()
+				.rev()
+				.fold(0u64, |n, &b| n << 8 | u64::from(b))
+		};
+		// PT_INTERP
+		if field(0, 4) == 3 {
+			let mut name = vec![0u8; field(32, 8).min(4096) as usize];
+			file.read_exact_at(&mut name, field(8, 8)).map_err(|_| bad())?;
+			name.retain(|&b| b != 0);
+			return Ok(Some(String::from_utf8_lossy(&name).into_owned()));
+		}
+	}
+	Ok(None)
+}
+
 const O_CREAT: i32 = 0o100;
+const O_NOFOLLOW: i32 = 0o400_000;
 const O_TRUNC: i32 = 0o1000;
 const O_PATH: i32 = 0o10_000_000;
 const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
@@ -463,7 +564,8 @@ impl Entry {
 			None => (rest, 0),
 		};
 		let (path, mode) = if call.starts_with("readlink") {
-			(rest.split_once(" -> ")?.0, None)
+			// A failed call found no target.
+			(rest.split_once(" -> ").map_or(rest, |(path, _)| path), None)
 		} else if call == "fopen" {
 			let (path, mode) = rest.rsplit_once(" mode=")?;
 			(path, Some(mode.to_owned()))
@@ -509,14 +611,20 @@ impl Entry {
 		let look = self.look()?;
 		let read = |e: std::io::Error| format!("cannot read {}: {e}", self.path);
 		let failed = |e: &std::io::Error| format!("error {}", e.raw_os_error().unwrap_or(-1));
+		let nofollow = matches!(look, Look::Contents) && self.flags & O_NOFOLLOW != 0;
 		let meta = match look {
 			Look::Metadata { follow: false } | Look::Link => std::fs::symlink_metadata(path),
+			_ if nofollow => std::fs::symlink_metadata(path),
 			_ => std::fs::metadata(path),
 		};
 		let meta = match meta {
 			Ok(meta) => meta,
 			Err(e) => return Ok(failed(&e)),
 		};
+		// ELOOP, as an open that refuses to follow a link fails.
+		if nofollow && meta.file_type().is_symlink() {
+			return Ok("error 40".to_owned());
+		}
 		match look {
 			Look::Contents if meta.is_file() => match hash_file(path) {
 				Ok(hash) => Ok(format!("file {hash}")),
@@ -526,13 +634,13 @@ impl Entry {
 			Look::Contents if !meta.is_dir() => Err(format!("{} is not a regular file", self.path)),
 			Look::Contents | Look::Members => match std::fs::read_dir(path) {
 				Ok(dir) => {
+					// In the order the directory yields them, which a setup that takes the first may depend on.
 					let mut members = Vec::new();
 					for member in dir {
 						let member = member.map_err(read)?;
 						let kind = member.file_type().map_err(read)?;
 						members.push((member.file_name(), format!("{kind:?}")));
 					}
-					members.sort();
 					let mut hash = Digest::new();
 					for (name, kind) in members {
 						hash.field(name.as_bytes());
@@ -737,6 +845,7 @@ fn decode(value: &Value) -> Result<Found, String> {
 			files,
 			measured: BTreeSet::new(),
 			window: true,
+			processes: 1,
 		},
 	})
 }
@@ -868,6 +977,7 @@ mod tests {
 				files: BTreeSet::from(["stat 0 /etc".to_owned()]),
 				measured: BTreeSet::new(),
 				window: true,
+				processes: 1,
 			},
 		};
 		let back = decode(&encode(&found).unwrap()).unwrap();
@@ -920,7 +1030,14 @@ mod tests {
 		let exe = std::env::current_exe().unwrap();
 		let env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
 		// The test binary is dynamically linked, with libc at least; a program that is no ELF has none.
-		assert!(libraries(&exe, &env).is_ok());
-		assert!(libraries(Path::new("/nonexistent/program"), &env).is_err());
+		assert!(libraries(&exe, Path::new("/"), &env).is_ok());
+		assert!(libraries(Path::new("/nonexistent/program"), Path::new("/"), &env).is_err());
+		// A loader is named, and a file that is no executable names none.
+		assert!(
+			interpreter(&exe)
+				.unwrap()
+				.is_some_and(|loader| loader.contains("ld-linux"))
+		);
+		assert!(interpreter(Path::new("/etc/hostname")).is_err());
 	}
 }

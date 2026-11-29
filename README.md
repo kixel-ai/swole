@@ -330,10 +330,11 @@ changed` or `the variable X changed`. A result depends on:
   path that was missing.
 
 What swole cannot observe again is never kept: a path opened for writing, a device or other file
-that is not a regular one, a path the trace could not resolve, a read by a call it does not know.
-A benchmark beside which other threads ran, or that read anything in a measured call, is
-sampled fresh on every run. What the trace misses, a program walking `environ` itself or
-a library it `dlopen`s, the reuse misses too, as `sim`'s exactness does.
+that is not a regular one, a path the trace could not resolve, a read by a call it does not know,
+an input written as the run began, a setup that ran a child process. A benchmark beside which
+other threads ran, or that read anything in a measured call, is sampled fresh on every run. What
+the trace misses, a program walking `environ` itself, a library it `dlopen`s, and what the
+allocation pass alone reads, the reuse misses too, as `sim`'s exactness does.
 
 A result in `quick` is the one measured earlier, native counters and all; reuse it when that
 suffices and pass `--no-cache` when a fresh count is the point. `--no-cache` reads and writes no

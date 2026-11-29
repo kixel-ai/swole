@@ -34,6 +34,8 @@ pub struct Trace {
 	/// Whether every process that measured said when it measured a call, which a harness too old
 	/// never does.
 	pub window: bool,
+	/// How many processes left a trace, the most any one count of the benchmark had.
+	pub processes: usize,
 }
 
 /// Whether a variable is one swole's harness, its launch, or Cargo's sets for the process or its
@@ -210,6 +212,7 @@ impl Trace {
 		}
 		// Only the processes that measured say so, not another the job ran beside them.
 		trace.window = !pids.is_empty() && pids.iter().all(|pid| windowed.contains(*pid));
+		trace.processes = found.len();
 		if let Some(pid) = pids.iter().find(|pid| !found.contains(**pid)) {
 			return Err(format!(
 				"{label} measured a benchmark in process {pid}, which left no trace of what it read: it exited \
@@ -234,6 +237,7 @@ impl Trace {
 		self.files.extend(other.files.iter().cloned());
 		self.measured.extend(other.measured.iter().cloned());
 		self.window &= other.window;
+		self.processes = self.processes.max(other.processes);
 	}
 
 	/// Each path read, and a link's target, relative to `root` when it or under it.

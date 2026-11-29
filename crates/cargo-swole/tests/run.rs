@@ -1945,6 +1945,15 @@ fn absent(found: &bool) -> bool {
 	std::hint::black_box(*found)
 }
 
+fn child() -> bool {
+	std::process::Command::new("true").status().unwrap().success()
+}
+
+#[swole::bench(setup = child)]
+fn spawned(ok: &bool) -> bool {
+	std::hint::black_box(*ok)
+}
+
 #[swole::bench]
 fn threads() -> u64 {
 	std::thread::spawn(|| 1u64).join().unwrap()
@@ -2028,6 +2037,15 @@ fn main() {
 		"{err}"
 	);
 
+	// A child process of the setup has code and output no key holds, so nothing is kept.
+	let spawned = |args: &[&str]| reusing(&repo, &cache, "sim", &[], args, &["a/benches/more.rs::spawned"]);
+	spawned(&[]);
+	let (_, err, _) = spawned(&[]);
+	assert!(
+		reuse_line(&err).starts_with("0 of 1") && err.contains("processes ran"),
+		"{err}"
+	);
+
 	// Other threads move a count, so it is sampled fresh each run, never reused.
 	let sampled = |args: &[&str]| reusing(&repo, &cache, "sim", &[], args, &["a/benches/more.rs::threads"]);
 	sampled(&[]);
@@ -2075,4 +2093,40 @@ fn reuses_a_native_count_too() {
 	assert!(reuse_line(&err).starts_with("1 of 1"), "{err}");
 	// The count it prints is the one it measured.
 	assert_eq!(warm.stdout, cold.stdout);
+}
+
+#[test]
+fn a_compare_keeps_each_sides_results_apart() {
+	let repo = scratch("reuse-compare");
+	let cache = scratch("reuse-compare-cache");
+	reader(&repo);
+	git(&repo, &["init", "--quiet"]);
+	git(&repo, &["add", "-A"]);
+	git(&repo, &["commit", "--quiet", "-m", "base"]);
+	// The working tree differs from the base in one benchmark's executable.
+	let source = repo.join("a/benches/e.rs");
+	let text = std::fs::read_to_string(&source).unwrap();
+	std::fs::write(&source, text.replace("0..1000u64", "0..1001u64")).unwrap();
+	let compare = || {
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(["sim", "HEAD", "--", "--bench", "e"])
+			.current_dir(&repo)
+			.env("XDG_CACHE_HOME", &cache)
+			.env(
+				"CARGO_TARGET_DIR",
+				Path::new(env!("CARGO_TARGET_TMPDIR")).join("reuse-compare-target"),
+			)
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.output()
+			.unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		(out.stdout, String::from_utf8(out.stderr).unwrap())
+	};
+	let (cold, err) = compare();
+	assert!(!err.contains("swole: reused 3"), "{err}");
+	// Both sides, built in one worktree at one path, hit on the next run, which prints the same.
+	let (warm, err) = compare();
+	assert_eq!(err.matches("swole: reused 3 of 3").count(), 2, "{err}");
+	assert_eq!(warm, cold);
 }
