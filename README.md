@@ -747,8 +747,7 @@ run's. `--report` writes every site of each side under the
 benchmark's `alloc_sites`, the most allocations first (`function`, `calling`, `allocations`), and a
 `<base>` compare prints, below the functions behind each change, the three to five sites whose
 allocations moved a benchmark's most its way, as it picks [functions](#compare). Sites count calls,
-not bytes, since Callgrind sees no call's arguments. A build that strips its symbols, as a release
-profile's `strip = "symbols"`, leaves Callgrind only addresses to name them by.
+not bytes, since Callgrind sees no call's arguments.
 
 ## Diagnostics
 
