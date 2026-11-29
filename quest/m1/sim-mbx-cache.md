@@ -2,7 +2,7 @@
 
 ## Goal
 
-Exact `swole sim` results (instruction and simulated cache/branch event counts, estimated cycles, and Callgrind per-function attribution and footprints) are shared across hosts over Tailscale via `mbx-cache` v1 using the same HTTP client as `swole test`, keyed by `binary_hash`, the `sim` environment fingerprint, and traced setup inputs, turning `swole sim <base>` base-side measurements and merge-queue reruns into 0-Valgrind hits.
+Exact `swole sim` results (instruction and simulated cache/branch event counts, estimated cycles, and Callgrind per-function attribution) are shared across hosts over Tailscale via `mbx-cache` v1 using the same HTTP client as `swole test`, keyed by `binary_hash`, the `sim` environment fingerprint, and traced setup inputs, turning `swole sim <base>` base-side measurements and merge-queue reruns into 0-Valgrind hits.
 
 ## Plan
 
@@ -15,7 +15,7 @@ Decided 2026-11-28 (maintainer, `/quest-plan`):
 Recommendations for the implementer:
 
 - Reuse the shared `mbx-cache` v1 HTTP client built for [swole test caching](/quest/m1/test/mbx-cache.md) (`MBX_REMOTE_URL`, `MBX_REMOTE_TOKEN_FILE`, `MBX_REMOTE_NAMESPACE`, `MBX_HTTP_RETRIES`, `MBX_REMOTE_TRUST_WRITES`, failing soft on unreachable Tailscale peers).
-- Store exact counts, all 13 simulated events, estimated cycles, Callgrind per-function attribution, and executed source-file/function footprints in the cached action result so remote hits satisfy `swole sim`, `swole sim <base>`, `--out`, `--report`, and footprint ordering without invoking Valgrind.
+- Store exact counts, all 13 simulated events, estimated cycles, and Callgrind per-function attribution in the cached action result so remote hits satisfy `swole sim`, `swole sim <base>`, `--out`, and `--report` without invoking Valgrind.
 - Index commit/package-level exact `sim` candidate manifests in two stages (matching `mbx`'s manifest model so a fresh worktree can discover candidates before building or tracing):
   1. Pre-run primary manifest key (computable without building or tracing): `blake3("swole-sim-pkg-v1" || package_source_closure || lockfile || toolchain_id || normalized_effective_rustflags || linker || profile || resolved_features || sim_host_fingerprint)`, normalizing the local workspace source path inside `--remap-path-prefix=<workspace>=<dest>` (while preserving destination and flag order) so different checkout paths share the same key.
   2. Candidate validation: fetch the candidate manifest entries from `mbx-cache`; each candidate records the benchmark's observed build/runtime environment variables by name and keyed digest (distinguishing unset from empty, never uploading raw environment values, with the verification key held only by authorized runners/clients) and traced setup inputs (workspace-relative fixture digests, canonical sorted directory memberships, and missing-path `ENOENT` observations). Validate those recorded observations against the current environment and workspace locally, and reuse the concrete action result (with 0 builds and 0 Valgrind invocations) only on an exact match.
@@ -25,7 +25,3 @@ Recommendations for the implementer:
 
 - [Reuse verified local sim and quick results](/quest/m0/sim-result-reuse.md) - defines exact `sim` cache keys, local reuse, and input validation
 - [Cross-host content-addressed test-result caching via mbx-cache](/quest/m1/test/mbx-cache.md) - provides the shared `mbx-cache` v1 HTTP client and manifest schema
-
-## Related
-
-- [Diff-scoped benchmark selection and Callgrind footprint ordering](/quest/m0/diff-selection.md) - consumes cached Callgrind footprints for ordering
