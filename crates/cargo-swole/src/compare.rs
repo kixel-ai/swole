@@ -95,6 +95,7 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 		)
 	);
 	print!("{}", crate::attribution::table(&before, &after, pick.names()));
+	print!("{}", crate::attribution::sites(&before, &after, pick.names()));
 	if let Some(report) = &options.report {
 		metrics::report(&after, Some(&before), &counter, Some(&sha)).write(report)?;
 		eprintln!("swole: wrote {}", report.display());
@@ -862,6 +863,7 @@ mod tests {
 			threaded: BTreeSet::new(),
 			details: BTreeMap::new(),
 			functions: BTreeMap::new(),
+			sites: BTreeMap::new(),
 			throughput: BTreeMap::new(),
 		}
 	}

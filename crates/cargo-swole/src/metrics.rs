@@ -359,6 +359,17 @@ pub fn report(counts: &Counts, base: Option<&Counts>, counter: &Counter, sha: Op
 		if let Some(head) = point(counts, name) {
 			entry.insert("head".to_owned(), head);
 		}
+		let sites = |side: &Counts| side.sites.get(name).map(crate::sites::report);
+		let mut found = Map::new();
+		if let Some(base) = base.and_then(sites) {
+			found.insert("base".to_owned(), base);
+		}
+		if let Some(head) = sites(counts) {
+			found.insert("head".to_owned(), head);
+		}
+		if !found.is_empty() {
+			entry.insert("alloc_sites".to_owned(), Value::Object(found));
+		}
 		// Known only where a side saw another thread, or every side watched: a count sampled but
 		// never seen threaded is one swole could not watch.
 		let threaded = counts.threaded.contains(name) || base.is_some_and(|base| base.threaded.contains(name));
@@ -772,6 +783,7 @@ mod tests {
 				.map(|(name, ir)| ((*name).to_owned(), details(*ir)))
 				.collect(),
 			functions: Default::default(),
+			sites: Default::default(),
 			throughput: Default::default(),
 		}
 	}

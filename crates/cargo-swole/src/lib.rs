@@ -56,6 +56,7 @@ mod offcpu;
 mod perf;
 mod preload;
 mod profile;
+mod sites;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -438,6 +439,9 @@ pub(crate) struct Counts {
 	pub details: BTreeMap<String, Vec<Measure>>,
 	/// The self cost of each function in a benchmark's first run, from sim's Callgrind profiles.
 	pub functions: BTreeMap<String, callgrind::Functions>,
+	/// Where the allocations of a benchmark's first run came from, from sim's Callgrind profiles,
+	/// of each benchmark with allocation counts.
+	pub sites: BTreeMap<String, sites::Sites>,
 	/// What each call processes, of each benchmark that declares it.
 	pub throughput: BTreeMap<String, metrics::Throughput>,
 }
@@ -453,6 +457,7 @@ impl Counts {
 			threaded: BTreeSet::new(),
 			details: BTreeMap::new(),
 			functions: BTreeMap::new(),
+			sites: BTreeMap::new(),
 			throughput: BTreeMap::new(),
 		}
 	}
@@ -644,6 +649,7 @@ fn valgrind() -> Result<Command, String> {
 		"--dump-line=no",
 	]);
 	command.args(callgrind::SIMULATION);
+	command.args(sites::options());
 	Ok(command)
 }
 
@@ -861,8 +867,34 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	}
 	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
 	let mut allocs: BTreeMap<String, Vec<Measure>> = BTreeMap::new();
+	// The crates of the workspace's own code, which a site of its allocations names first.
+	let own = if valgrind && options.programs.is_empty() {
+		cargo::crates(dir, &options.cargo)?
+	} else {
+		BTreeSet::new()
+	};
 	for found in first.into_iter().flatten() {
 		if let Some(heap::Allocs::Counted(measures)) = found.allocs {
+			// Where a call's allocations came from must add up to what the allocation pass counted
+			// of the same call, as a count no other thread moved repeats.
+			if valgrind
+				&& let Some(count) = measures.iter().find(|measure| measure.name == "alloc_count")
+				&& count.spread.is_none()
+			{
+				let sited: u64 = found.stacks.values().sum();
+				if sited as f64 != count.value {
+					return Err(format!(
+						"{}: Callgrind saw {sited} calls into glibc's allocator, but the allocation pass counted {} \
+						 allocations of the same call",
+						found.name, count.value
+					));
+				}
+			}
+			if valgrind {
+				counts
+					.sites
+					.insert(found.name.clone(), sites::sites(&found.stacks, &own));
+			}
 			allocs.insert(found.name.clone(), measures);
 		}
 		if !found.functions.is_empty() {
@@ -895,6 +927,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		counts.threaded.retain(|name| wanted.contains(name));
 		counts.details.retain(|name, _| wanted.contains(name));
 		counts.functions.retain(|name, _| wanted.contains(name));
+		counts.sites.retain(|name, _| wanted.contains(name));
 		counts.throughput.retain(|name, _| wanted.contains(name));
 	}
 	if strict && counts.counts.is_empty() {
@@ -1191,6 +1224,8 @@ struct Found {
 	allocs: Option<heap::Allocs>,
 	/// The self cost of each function that ran, when Callgrind profiled it.
 	functions: callgrind::Functions,
+	/// The stacks its allocations came from, when Callgrind profiled it.
+	stacks: sites::Stacks,
 }
 
 /// What one job measured, or why it failed.
@@ -1356,6 +1391,7 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 		throughput: throughput.flatten(),
 		allocs: None,
 		functions: callgrind::Functions::new(),
+		stacks: sites::Stacks::new(),
 	}])
 }
 
@@ -1430,6 +1466,7 @@ fn one(job: &Job, dir: &Path, preload: &Path) -> Measured {
 			details: benchmark.costs.measures(),
 			allocs: None,
 			functions: benchmark.functions,
+			stacks: benchmark.stacks,
 		}));
 	}
 	match &job.expect {
