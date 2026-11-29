@@ -327,7 +327,7 @@ the change says whether their spreads overlap (`within spread`) or not (`beyond 
 one side's spread alone, it is marked `~` and gives no verdict. `sim` then names, for each measure of each
 benchmark the details print, in their order, the three to five functions whose own cost moved it most, from the Callgrind profiles it already reads
 (the first run's, marked when the benchmark counts more than once), with a function one side's profile lacks
-marked. `swole bench <base>` builds both sides in the same worktree and times
+marked, and then the [sites](#sites) behind each allocation change. `swole bench <base>` builds both sides in the same worktree and times
 them [paired](#bench). One directory
 counts both sides, so a path the build compiles in, such as a panic's location, is the same in
 each and moves neither count. The worktree sits outside the repository, so no
@@ -728,6 +728,26 @@ counts can move them, and the hash of [what the benchmark reads](#what-a-benchma
 reads any, beside the headline for each benchmark that has them, a sampled one's with its `lower_value` and `upper_value`.
 `--report` marks each as the allocation pass's (`"pass":"allocation"`) and says whether it is
 `sampled`, and adds `alloc_churn`, the bytes a call allocated for each byte of its peak.
+
+### Sites
+
+`sim` also names where each benchmark's allocations come from, from the Callgrind profiles it
+already reads: Callgrind names each call into glibc's allocating functions by up to 40 callers on
+its stack (`--separate-callers`, which moves no count, so no fingerprint), and an allocation's
+site is the first of them in the workspace's own crates, else the first outside the allocator,
+glibc, and Rust's standard library, whose generic helpers count as the code that called them, with
+the function it called toward the allocator: `` `a::fill` → `<alloc::raw_vec::RawVec<u64>>::grow_one` ``.
+A `#[global_allocator]`'s own code, under Rust's allocation shim, counts as the allocator's. A call
+one allocating function makes to another, as `realloc` of no block makes to `malloc`, is the outer
+call's allocation, so the sites partition the allocations as the allocation pass counts them. For a
+call no other thread ran beside, a benchmark whose sites do not add up to its `alloc_count`, as one
+whose allocation failed, which Callgrind sees as a call and the pass does not count, names no
+sites, and swole says so on stderr; its counts stand. A sampled benchmark's sites are its first
+run's. `--report` writes every site of each side under the
+benchmark's `alloc_sites`, the most allocations first (`function`, `calling`, `allocations`), and a
+`<base>` compare prints, below the functions behind each change, the three to five sites whose
+allocations moved a benchmark's most its way, as it picks [functions](#compare). Sites count calls,
+not bytes, since Callgrind sees no call's arguments.
 
 ## Diagnostics
 
