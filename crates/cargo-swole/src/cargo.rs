@@ -218,8 +218,10 @@ fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> {
 }
 
 /// Where the workspace's path is recorded as, whichever checkout built it, so a binary's bytes
-/// and debuginfo do not move with the path.
-const WORKSPACE: &str = "/workspace";
+/// and debuginfo do not move with the path. It is the name mbx's own remap of the workspace root
+/// gives it, which comes after ours where a host turns that on, so a host with it and one without
+/// build the same bytes.
+const WORKSPACE: &str = "${workspace}";
 
 /// The rustc flags every benchmark of every mode builds with after the environment's, so one
 /// build serves them all: the cfg CodSpeed's crates take, and the symbols and debuginfo a profile
