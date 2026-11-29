@@ -1017,6 +1017,10 @@ fn names_the_function_whose_work_changed_beside_each_changed_benchmark() {
 		);
 	}
 	assert_eq!(rows("instructions").len(), 1, "{shifted}");
+	assert!(
+		!shifted.contains("| a/benches/x.rs::steady | instructions |"),
+		"{shifted}"
+	);
 	// `keep` allocates four boxes more, beside the one `Vec` it collects them into, all through
 	// Rust's allocation shim, and the sites name it.
 	let (_, sites) = stdout

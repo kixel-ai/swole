@@ -56,8 +56,9 @@ pub struct Frame {
 impl Frame {
 	/// The function `name` in the object Callgrind calls `object`, its file name.
 	pub fn new(name: &str, object: &str) -> Self {
-		let system = object.starts_with("libc.so")
+		let system = libc(object)
 			|| object.starts_with("ld-linux")
+			|| object.starts_with("ld-") && object.ends_with(".so")
 			|| object.starts_with("preload-")
 			|| object == "???";
 		Self {
@@ -100,7 +101,27 @@ pub fn report(sites: &Sites) -> serde_json::Value {
 
 /// Whether `name` is one of glibc's allocating functions in `object`, glibc's.
 pub fn entry(name: &str, object: &str) -> bool {
-	ENTRIES.contains(&name) && object.starts_with("libc.so")
+	ENTRIES.contains(&name) && libc(object)
+}
+
+/// Whether `object` is glibc: `libc.so.6`, or before 2.34, `libc-2.31.so`.
+fn libc(object: &str) -> bool {
+	object.starts_with("libc.so") || object.starts_with("libc-") && object.ends_with(".so")
+}
+
+/// The sites of `stacks`, given the crates the workspace's own code is in, when they add up to
+/// `counted`, the allocation pass's count of the same call, or with no exact count to check them
+/// by, as a sampled call's; else why not, such as a call that failed to allocate, which Callgrind
+/// sees and the allocation pass does not count.
+pub fn checked(stacks: &Stacks, own: &BTreeSet<String>, counted: Option<u64>) -> Result<Sites, String> {
+	let sited: u64 = stacks.values().sum();
+	match counted {
+		Some(counted) if counted != sited => Err(format!(
+			"Callgrind saw {sited} calls into glibc's allocator, but the allocation pass counted {counted} allocations \
+			 of the same call"
+		)),
+		_ => Ok(sites(stacks, own)),
+	}
 }
 
 /// The sites of `stacks`, given the crates the workspace's own code is in, as rustc names them.
@@ -231,6 +252,16 @@ fn crates(name: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn checks_sites_against_the_allocation_pass() {
+		let stacks = Stacks::from([(vec![Frame::new("malloc", "libc.so.6"), Frame::new("a::f", "bench")], 2)]);
+		let own = BTreeSet::new();
+		assert_eq!(checked(&stacks, &own, Some(2)).unwrap().values().sum::<u64>(), 2);
+		assert_eq!(checked(&stacks, &own, None).unwrap().len(), 1);
+		let err = checked(&stacks, &own, Some(1)).unwrap_err();
+		assert!(err.contains("saw 2 calls") && err.contains("counted 1"), "{err}");
+	}
 
 	#[test]
 	fn tells_the_standard_library_from_other_crates() {
@@ -373,6 +404,9 @@ mod tests {
 			site_of(&["malloc", "__rustc::__rust_alloc"]),
 			pair("__rustc::__rust_alloc", "malloc")
 		);
+		// A loader before glibc 2.34 is the system's too.
+		assert!(Frame::new("_dl_allocate_tls", "ld-2.31.so").system);
+		assert!(entry("malloc", "libc-2.31.so") && !entry("malloc", "bench"));
 		// The same site's stacks add up.
 		let stacks = Stacks::from([
 			(vec![Frame::new("malloc", "libc.so.6"), Frame::new("a::f", "bench")], 2),

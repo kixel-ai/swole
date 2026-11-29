@@ -875,25 +875,20 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	};
 	for found in first.into_iter().flatten() {
 		if let Some(heap::Allocs::Counted(measures)) = found.allocs {
-			// Where a call's allocations came from must add up to what the allocation pass counted
-			// of the same call, as a count no other thread moved repeats.
-			if valgrind
-				&& let Some(count) = measures.iter().find(|measure| measure.name == "alloc_count")
-				&& count.spread.is_none()
-			{
-				let sited: u64 = found.stacks.values().sum();
-				if sited as f64 != count.value {
-					return Err(format!(
-						"{}: Callgrind saw {sited} calls into glibc's allocator, but the allocation pass counted {} \
-						 allocations of the same call",
-						found.name, count.value
-					));
-				}
-			}
+			// Where a call's allocations came from must add up to what the allocation pass counted of
+			// the same call, as a count no other thread moved repeats; sites that do not are left out,
+			// and the counts, measured apart from them, stand.
 			if valgrind {
-				counts
-					.sites
-					.insert(found.name.clone(), sites::sites(&found.stacks, &own));
+				let counted = measures
+					.iter()
+					.find(|measure| measure.name == "alloc_count" && measure.spread.is_none())
+					.map(|measure| measure.value as u64);
+				match sites::checked(&found.stacks, &own, counted) {
+					Ok(sites) => {
+						counts.sites.insert(found.name.clone(), sites);
+					}
+					Err(why) => eprintln!("swole: {}: {why}, so it names no allocation sites", found.name),
+				}
 			}
 			allocs.insert(found.name.clone(), measures);
 		}
