@@ -249,8 +249,10 @@ impl Reader {
 			// Only to learn the file an ID stands for, since a callee's first mention names it.
 			named(&mut self.sources, spec, what)?;
 		} else if let Some(spec) = line.strip_prefix("cfn=") {
-			// Likewise a function.
-			named(&mut self.names, spec, what)?;
+			// Likewise a function, though ID 0 may stay unnamed, as for `fn=`.
+			if spec.trim() != "(0)" || self.names.contains_key(&0) {
+				named(&mut self.names, spec, what)?;
+			}
 		} else if line.starts_with("calls=") {
 			self.call = true;
 		} else if line.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '*')) {
@@ -579,6 +581,12 @@ mod tests {
 		let found = parse(&functions("fn=(0)\n0 3\n\nfn=(1) g\n0 1\n", "4"), "p").unwrap();
 		assert_eq!(self_of(&found, "bench", "???")[0], 3);
 		assert_eq!(self_of(&found, "bench", "g")[0], 1);
+	}
+
+	#[test]
+	fn calls_the_function_callgrind_gives_id_0_without_a_name() {
+		let found = parse(&functions("fn=(1) f\n0 1\ncfn=(0)\ncalls=1 0\n0 2\n\n", "1"), "p").unwrap();
+		assert_eq!(self_of(&found, "bench", "f")[0], 1);
 	}
 
 	#[test]

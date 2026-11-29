@@ -216,7 +216,7 @@ fn retarget(args: &[String], target: &str) -> Vec<String> {
 
 /// A Cargo argument as compare's selection reads it.
 #[derive(Debug, PartialEq)]
-pub(crate) enum Arg {
+enum Arg {
 	/// `-p`'s or `--package`'s package name.
 	Package(String),
 	/// `--bench`'s target name.
@@ -232,7 +232,7 @@ pub(crate) enum Arg {
 /// Reads the Cargo `args` before their `--`, refusing a package or benchmark target the selection
 /// cannot resolve by its name alone, such as `name@1.0` or a glob, rather than passing it to a side
 /// that may lack it.
-pub(crate) fn parse(args: &[String]) -> Result<Vec<Arg>, String> {
+fn parse(args: &[String]) -> Result<Vec<Arg>, String> {
 	let mut out = Vec::new();
 	let mut args = args.iter();
 	while let Some(arg) = args.next() {
@@ -250,7 +250,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Vec<Arg>, String> {
 					.filter(|value| !value.starts_with('-'))
 					.cloned()
 					.map(Some)
-					.ok_or(format!("swole needs {arg} to name its value"));
+					.ok_or(format!("compare needs {arg} to name its value"));
 			}
 			if let Some(value) = arg.strip_prefix(long).and_then(|rest| rest.strip_prefix('=')) {
 				return Ok(Some(value.to_owned()));
@@ -267,7 +267,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Vec<Arg>, String> {
 				Ok(name)
 			} else {
 				Err(format!(
-					"swole selects {what} by name, and cannot resolve {name:?}: name each one"
+					"compare selects each side's {what} by name, and cannot resolve {name:?}: name each one"
 				))
 			}
 		};
@@ -293,17 +293,17 @@ pub(crate) fn parse(args: &[String]) -> Result<Vec<Arg>, String> {
 
 /// What one side builds: the Cargo args, or none when it has nothing they select, and what of
 /// the selection it lacks.
-pub(crate) struct Selection {
-	pub(crate) args: Option<Vec<String>>,
+struct Selection {
+	args: Option<Vec<String>>,
 	/// Each `-p name`, `--bench name`, and `feature package/feature` the side lacks.
-	pub(crate) lacks: BTreeSet<String>,
+	lacks: BTreeSet<String>,
 }
 
 /// The Cargo `args` for a side whose workspace has `members`: each package, benchmark target,
 /// and package's feature it lacks is left out, and a selection left with no package or no
 /// target selects nothing. It refuses a `package/feature` under resolver 1, which applies it to
 /// the current package too, so the side could count it where the other does not.
-pub(crate) fn select(args: &[Arg], members: &Members) -> Result<Selection, String> {
+fn select(args: &[Arg], members: &Members) -> Result<Selection, String> {
 	if members.legacy
 		&& let Some(feature) = args.iter().find_map(|arg| match arg {
 			Arg::Features(list) => list.iter().find(|feature| feature.contains('/')),

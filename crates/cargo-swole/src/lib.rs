@@ -188,12 +188,11 @@ fn cli(args: &[String]) -> Result<(), String> {
 				// Before the host probes or Cargo runs, so a run with no base fails at once.
 				scope::apply(&mut options)?;
 				let counter = Counter::new(mode)?;
-				let counts = measure(Path::new("."), &options, &counter, true)?;
 				// A change no benchmark reaches measured none, so there is no file to write, where a
 				// run asked for benchmarks that measures none fails.
-				if options.changed.is_some() && counts.counts.is_empty() {
+				let Some(counts) = measure_scoped(Path::new("."), &options, &counter, true)? else {
 					return Ok(());
-				}
+				};
 				if mode == Mode::Quick {
 					eprintln!("swole: fingerprint {}", counts.fingerprint);
 				}
@@ -731,6 +730,17 @@ pub(crate) fn valgrind_path() -> Result<&'static Path, String> {
 /// Counts the benchmarks in `dir` with `counter`: builds them, then runs each job. When
 /// `strict`, a wanted benchmark `dir` lacks fails it; a compare checks that across both trees.
 pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: bool) -> Result<Counts, String> {
+	// Only a scoped run, which a compare is not, has a change that reaches no benchmark.
+	measure_scoped(dir, options, counter, strict)?.ok_or_else(|| "no benchmark ran".to_owned())
+}
+
+/// [`measure`], or `None` when the change a scoped run keeps to reaches no benchmark.
+pub(crate) fn measure_scoped(
+	dir: &Path,
+	options: &Options,
+	counter: &Counter,
+	strict: bool,
+) -> Result<Option<Counts>, String> {
 	// Absolute, since each job runs in a directory of its own choosing.
 	let dir = &dir
 		.canonicalize()
@@ -748,7 +758,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		let only = match options.changed.as_ref().map(|changed| changed.narrow(&built, options)) {
 			Some(scope::Narrowed::Nothing) => {
 				eprintln!("swole: nothing to measure");
-				return Ok(Counts::none(counter));
+				return Ok(None);
 			}
 			Some(scope::Narrowed::Only(only)) => Some(only),
 			Some(scope::Narrowed::All) | None => None,
@@ -989,7 +999,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	if strict && counts.counts.is_empty() {
 		return Err("no benchmark ran".to_owned());
 	}
-	Ok(counts)
+	Ok(Some(counts))
 }
 
 /// Each measure of a benchmark's `samples`, the median of its values, with their least and most

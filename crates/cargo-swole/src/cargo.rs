@@ -81,6 +81,8 @@ struct Target {
 	executable: PathBuf,
 	/// The target's root source file, as Cargo names it.
 	src: PathBuf,
+	/// The directory of the manifest of the package Cargo built it for, which its source file may lie outside.
+	package: PathBuf,
 }
 
 /// How Cargo launches a benchmark target: its directory and its whole environment, with
@@ -246,8 +248,9 @@ pub struct Built {
 /// The files this build's units left that say what they read, by the paths Cargo reported.
 #[derive(Default)]
 pub struct Units {
-	/// Each unit's dep-info, which lists every source file rustc read.
-	pub dep_info: Vec<PathBuf>,
+	/// Each unit's dep-info, which lists every source file rustc read, with the directory of the
+	/// manifest of the package the unit built.
+	pub dep_info: Vec<(PathBuf, PathBuf)>,
 	/// Each build script's output, which holds its `rerun-if-changed` lines.
 	pub outputs: Vec<PathBuf>,
 }
@@ -257,29 +260,48 @@ impl Units {
 	fn read(&mut self, message: &Value) {
 		match message["reason"].as_str() {
 			Some("compiler-artifact") => {
-				let library = message["target"]["kind"].as_array().into_iter().flatten().any(|kind| {
-					kind.as_str().is_some_and(|kind| {
-						["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"].contains(&kind)
-					})
-				});
-				let deps = message["filenames"]
+				let kinds: Vec<&str> = message["target"]["kind"]
 					.as_array()
 					.into_iter()
 					.flatten()
 					.filter_map(Value::as_str)
-					.map(Path::new)
-					.find(|file| file.parent().and_then(Path::file_name).is_some_and(|dir| dir == "deps"));
-				if let Some(file) = deps
-					&& let Some(name) =
-						if library { file.file_stem() } else { file.file_name() }.and_then(|name| name.to_str())
+					.collect();
+				let library = kinds
+					.iter()
+					.any(|kind| ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"].contains(kind));
+				let manifest = message["manifest_path"].as_str().map(Path::new).and_then(Path::parent);
+				let files = message["filenames"]
+					.as_array()
+					.into_iter()
+					.flatten()
+					.filter_map(Value::as_str);
+				let dep_info = if kinds.contains(&"custom-build") {
+					// A compiled build script is the one unit that lies outside `deps/`: its file is
+					// `build/<package>-<hash>/build-script-build`, beside `build_script_build-<hash>.d`.
+					files.map(Path::new).find_map(|file| {
+						let dir = file.parent()?;
+						let hash = dir.file_name()?.to_str()?.rsplit_once('-')?.1;
+						Some(dir.join(format!("build_script_build-{hash}.d")))
+					})
+				} else {
+					files.map(Path::new).find_map(|file| {
+						if file.parent()?.file_name()? != "deps" {
+							return None;
+						}
+						// A library's file is `lib<name>-<hash>.rlib`; its dep-info is `<name>-<hash>.d`.
+						let name = if library {
+							let stem = file.file_stem()?.to_str()?;
+							stem.strip_prefix("lib").unwrap_or(stem)
+						} else {
+							file.file_name()?.to_str()?
+						};
+						Some(file.with_file_name(format!("{name}.d")))
+					})
+				};
+				if let Some(dep_info) = dep_info
+					&& let Some(manifest) = manifest
 				{
-					// A library's file is `lib<name>-<hash>.rlib`; its dep-info is `<name>-<hash>.d`.
-					let name = if library {
-						name.strip_prefix("lib").unwrap_or(name)
-					} else {
-						name
-					};
-					self.dep_info.push(file.with_file_name(format!("{name}.d")));
+					self.dep_info.push((dep_info, manifest.to_owned()));
 				}
 			}
 			Some("build-script-executed") => {
@@ -293,9 +315,13 @@ impl Units {
 }
 
 impl Built {
-	/// The root source file of each benchmark target this build produced.
-	pub fn sources(&self) -> Vec<&Path> {
-		self.targets.iter().map(|(target, _)| target.src.as_path()).collect()
+	/// The root source file of each benchmark target this build produced, with the directory of the
+	/// package it was built for.
+	pub fn sources(&self) -> Vec<(&Path, &Path)> {
+		self.targets
+			.iter()
+			.map(|(target, _)| (target.src.as_path(), target.package.as_path()))
+			.collect()
 	}
 }
 
@@ -987,7 +1013,14 @@ fn bench(message: &Value) -> Result<Option<Target>, String> {
 	let name = field(&message["target"]["name"], "a name")?;
 	let executable = PathBuf::from(field(&message["executable"], "an executable")?);
 	let src = PathBuf::from(field(&message["target"]["src_path"], "a source file")?);
-	Ok(Some(Target { name, executable, src }))
+	let manifest = PathBuf::from(field(&message["manifest_path"], "a manifest")?);
+	let package = manifest.parent().map(Path::to_owned).unwrap_or_default();
+	Ok(Some(Target {
+		name,
+		executable,
+		src,
+		package,
+	}))
 }
 
 /// What `target` is written with and the benchmarks it runs, as it names them when nothing
@@ -1229,12 +1262,14 @@ mod tests {
 	fn reads_the_dep_info_and_outputs_of_the_units_a_build_made() {
 		let mut units = Units::default();
 		for message in [
-			serde_json::json!({"reason": "compiler-artifact", "target": {"kind": ["lib"]},
+			serde_json::json!({"reason": "compiler-artifact", "manifest_path": "/w/net/Cargo.toml", "target": {"kind": ["lib"]},
 				"filenames": ["/t/release/deps/libnet-aa.rlib", "/t/release/deps/libnet-aa.rmeta"]}),
-			serde_json::json!({"reason": "compiler-artifact", "target": {"kind": ["proc-macro"]},
+			serde_json::json!({"reason": "compiler-artifact", "manifest_path": "/w/derive/Cargo.toml", "target": {"kind": ["proc-macro"]},
 				"filenames": ["/t/release/deps/libderive-bb.so"]}),
-			serde_json::json!({"reason": "compiler-artifact", "target": {"kind": ["bench"]},
+			serde_json::json!({"reason": "compiler-artifact", "manifest_path": "/w/net/Cargo.toml", "target": {"kind": ["bench"]},
 				"filenames": ["/t/release/deps/varint-cc"], "executable": "/t/release/deps/varint-cc"}),
+			serde_json::json!({"reason": "compiler-artifact", "manifest_path": "/w/net/Cargo.toml", "target": {"kind": ["custom-build"]},
+				"filenames": ["/t/release/build/net-ee/build-script-build"]}),
 			serde_json::json!({"reason": "build-script-executed", "out_dir": "/t/release/build/net-dd/out"}),
 			serde_json::json!({"reason": "build-finished", "success": true}),
 		] {
@@ -1243,11 +1278,12 @@ mod tests {
 		assert_eq!(
 			units.dep_info,
 			[
-				"/t/release/deps/net-aa.d",
-				"/t/release/deps/derive-bb.d",
-				"/t/release/deps/varint-cc.d"
+				("/t/release/deps/net-aa.d", "/w/net"),
+				("/t/release/deps/derive-bb.d", "/w/derive"),
+				("/t/release/deps/varint-cc.d", "/w/net"),
+				("/t/release/build/net-ee/build_script_build-ee.d", "/w/net"),
 			]
-			.map(PathBuf::from)
+			.map(|(file, package)| (PathBuf::from(file), PathBuf::from(package)))
 		);
 		assert_eq!(units.outputs, [PathBuf::from("/t/release/build/net-dd/output")]);
 	}
