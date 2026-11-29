@@ -2,7 +2,7 @@
 
 ## Goal
 
-`swole` (`kixel-ai/swole`) is a configless Rust benchmark tool (`swole` harness + `cargo-swole` CLI) whose single compiled binary serves three distinct roles: `swole quick` for fast local spot-checks across whole workspaces, `swole sim` for deterministic cross-host merge gating with simulated cycles and per-function attribution (replacing CodSpeed), and `swole bench` for paired hardware validation with full host counters and root-cause diagnostics, so developers and agents both catch regressions and immediately see why code is slow, published on crates.io.
+`swole` (`kixel-ai/swole`) is a configless Rust benchmark tool (`swole` harness + `cargo-swole` CLI) whose single compiled binary serves three distinct roles: `swole quick` for fast local spot-checks of the benchmarks a change reaches (`--all` for whole workspaces), `swole sim` for deterministic cross-host merge gating with simulated cycles and per-function attribution (replacing CodSpeed), and `swole bench` for paired hardware validation with full host counters and root-cause diagnostics, so developers and agents both catch regressions and immediately see why code is slow, published on crates.io.
 
 Non-goals: per-benchmark configuration knobs; delaying `moq`'s and `rind`'s CodSpeed removal; chasing cross-host bit-exactness in `quick` or `bench` (`sim` alone owns cross-host exact repeatability); full randomized stack/env layout across paired samples (Mytkowicz/Stabilizer) and a macOS `kpc` privileged helper (dropped until a consumer hits them; macOS gets paired wall-clock, `rusage`, and `preload` heap allocation counters).
 

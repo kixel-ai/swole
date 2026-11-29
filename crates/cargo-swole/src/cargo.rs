@@ -472,11 +472,15 @@ pub fn members(dir: &Path, args: &[String]) -> Result<Members, String> {
 			})
 			.collect::<Result<_, String>>()?;
 		let kind = |wanted: &'static str| {
-			package["targets"].as_array().into_iter().flatten().filter(move |target| {
-				target["kind"]
-					.as_array()
-					.is_some_and(|kinds| kinds.iter().any(|kind| kind == wanted))
-			})
+			package["targets"]
+				.as_array()
+				.into_iter()
+				.flatten()
+				.filter(move |target| {
+					target["kind"]
+						.as_array()
+						.is_some_and(|kinds| kinds.iter().any(|kind| kind == wanted))
+				})
 		};
 		let manifest = package["manifest_path"]
 			.as_str()
@@ -485,7 +489,10 @@ pub fn members(dir: &Path, args: &[String]) -> Result<Members, String> {
 			.parent()
 			.ok_or(format!("package {name}'s manifest has no directory"))?
 			.to_owned();
-		let build_script = match kind("custom-build").next().and_then(|target| target["src_path"].as_str()) {
+		let build_script = match kind("custom-build")
+			.next()
+			.and_then(|target| target["src_path"].as_str())
+		{
 			Some(path) => Some(resolve(path)?),
 			None => None,
 		};

@@ -25,7 +25,3 @@ Recommendations for the implementer:
 
 - [Reuse verified local sim and quick results](/quest/m0/sim-result-reuse.md) - defines exact `sim` cache keys, local reuse, and input validation
 - [Cross-host content-addressed test-result caching via mbx-cache](/quest/m1/test/mbx-cache.md) - provides the shared `mbx-cache` v1 HTTP client and manifest schema
-
-## Related
-
-- [Diff-scoped benchmark selection and Callgrind footprint ordering](/quest/m0/diff-selection.md) - consumes cached Callgrind footprints for ordering

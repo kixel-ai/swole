@@ -8,7 +8,7 @@
 
 Settled in [/quest/m1/test/README.md](/quest/m1/test/README.md): strictly configless CLI (ignore `.config/nextest.toml`, no `swole.toml`), sharded `--test-threads=1` batches across parallel binaries, fused `clippy-driver` + `CARGO_BUILD_WARNINGS=deny` by default, zero retries, immediate + final failure output, skipping `bench` targets by default, and full support for foreign target runners and `cross`.
 
-✅ Plain `swole test` uses the automatic base resolution (including rejecting a same-name `@{upstream}`), status line, and explicit full-workspace escape in [the shared selection plan](/quest/m0/diff-selection.md). A Git diff identifies affected packages. Within scope, reuse hermetic passes automatically (rejected: requiring `--changed` or a since-last-run flag). Test cold, warm, and fixture-only changes with the same command.
+✅ Plain `swole test` uses the automatic base resolution (including rejecting a same-name `@{upstream}`), status line, and explicit full-workspace escape that `swole sim` and `quick` ship (`crates/cargo-swole/src/scope.rs`, the README's `## Scope`). A Git diff identifies affected packages. Within scope, reuse hermetic passes automatically (rejected: requiring `--changed` or a since-last-run flag). Test cold, warm, and fixture-only changes with the same command.
 
 Decided 2026-11-28 (maintainer, `/quest-plan`, revising [kixel-ai/swole#48](https://github.com/kixel-ai/swole/pull/48)):
 
@@ -25,7 +25,3 @@ Recommendations for the implementer:
 - Cooperate with `mbx`'s host-wide scheduler permit pool when present (`mbx` sets `[scheduler] tests = true` / `mbx reserve`), and respect `--jobs <n>`.
 - Keep `crates/swole` untouched and benchmark-only, and verify benchmark `preload.so` hashes are unchanged.
 - Verify on `swole`'s own workspace and a fixture workspace covering: a hanging test killed at `--timeout 2s` naming the exact test with zero leftover child processes, a crashing (`abort`) test whose remaining batch siblings still run, a state-leaking pair flagged via solo re-run, `--clippy` failing on a lint warning before test execution and `--allow-warnings` / `--no-clippy` relaxing it, and a mock target runner script verifying chaining and signal forwarding.
-
-## Related
-
-- [Diff-scoped benchmark selection](/quest/m0/diff-selection.md) - conservative `cargo metadata` affected-package selection shared by plain `swole test`

@@ -417,6 +417,7 @@ fn counts_allocations_as_a_global_allocator_does() {
 		"allocs",
 		&[
 			"sim",
+			"--all",
 			"--report",
 			report.to_str().unwrap(),
 			"--out",
@@ -475,7 +476,7 @@ fn counts_allocations_as_a_global_allocator_does() {
 	assert!(point("spawned").get("lower_value").is_some(), "{}", point("spawned"));
 
 	let report = dir.join("bypass.json");
-	let out = target("bypass", &["sim", "--report", report.to_str().unwrap()])
+	let out = target("bypass", &["sim", "--all", "--report", report.to_str().unwrap()])
 		.output()
 		.unwrap();
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -496,6 +497,7 @@ fn counts_each_harness_benchmark_alone_without_its_setup() {
 	let report = dir.join("report.json");
 	let out = harness(&[
 		"sim",
+		"--all",
 		"--out",
 		metrics.to_str().unwrap(),
 		"--report",
@@ -718,7 +720,7 @@ fn counts_with_perf_counters_what_valgrind_does() {
 	let dir = scratch("quick-single");
 	let file = "crates/swole/benches/fixture.rs::";
 	let report = dir.join("report.json");
-	let out = harness(&["quick", "--report", report.to_str().unwrap()]);
+	let out = harness(&["quick", "--all", "--report", report.to_str().unwrap()]);
 	let err = String::from_utf8_lossy(&out.stderr);
 	if !out.status.success() && err.contains("quick counts with perf counters, and") {
 		return;
@@ -732,7 +734,7 @@ fn counts_with_perf_counters_what_valgrind_does() {
 	assert!((per_byte * 2000.0 / instructions - 1.0).abs() < 1e-3, "{head}");
 	assert!(head.get("throughput").is_none(), "{head}");
 	let all = table(&out.stdout);
-	let sim = harness(&["sim"]);
+	let sim = harness(&["sim", "--all"]);
 	assert!(sim.status.success(), "{}", String::from_utf8_lossy(&sim.stderr));
 	let valgrind = table(&sim.stdout);
 	assert_eq!(all.keys().collect::<Vec<_>>(), valgrind.keys().collect::<Vec<_>>());
@@ -1182,7 +1184,7 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 	};
 	let named = |err: &str, target: &str| err.contains(&format!("benchmark target {target} lists no benchmark"));
 
-	let out = run(&["sim"]);
+	let out = run(&["sim", "--all"]);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(out.status.success(), "{err}");
 	assert!(named(&err, "none"), "{err}");
@@ -1199,7 +1201,7 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 
 	// A run of only targets that list none, alone or compared, measured nothing.
 	for args in [
-		&["sim", "--", "--bench", "none"][..],
+		&["sim", "--all", "--", "--bench", "none"][..],
 		&["sim", "HEAD", "--", "--bench", "none"],
 	] {
 		let out = run(args);
@@ -1251,7 +1253,7 @@ fn lists_benchmarks_without_running_a_setup_or_a_call() {
 	);
 	// A job lists the same way, so its failure is the measured run's, not the listing's.
 	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
-		.args(["sim", "--", "-p", "a"])
+		.args(["sim", "--all", "--", "-p", "a"])
 		.current_dir(&repo)
 		.env(
 			"CARGO_TARGET_DIR",

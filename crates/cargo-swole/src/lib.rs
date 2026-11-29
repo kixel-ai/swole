@@ -87,7 +87,16 @@ Benchmarks are the Cargo workspace's, written with swole's harness, or for sim, 
 compatibility crates, unless --program names them. list builds them and prints each one's
 name a line, as --benchmarks reads them, without running any.
 
+A plain quick or sim, with no <base>, --benchmarks, or --program, measures only the benchmarks
+the change since its Git base can affect: --since's revision, else the merge queue's QUEST_BASE,
+else the branch's upstream (not its own pushed copy), and prints the base and the scope before
+building. With no base, or with nothing the change reaches, it fails or measures none; --all
+measures the whole workspace.
+
 options:
+  --all                the whole workspace, not only what the change since the base affects
+                       (quick and sim, no <base>)
+  --since <rev>        measure what the change since <rev>'s merge base with HEAD affects
   --benchmarks <file>  measure only the benchmarks it names, one a line; any it names that no
                        benchmark has fails the run
   --allow-missing      with --benchmarks, report each name no benchmark has and measure the
@@ -177,13 +186,14 @@ fn cli(args: &[String]) -> Result<(), String> {
 			(_, Some(base)) => compare::compare(base, &options, mode),
 			(_, None) => {
 				// Before the host probes or Cargo runs, so a run with no base fails at once.
-				let selected = scope::apply(&mut options)?;
+				// A change no benchmark reaches measures none, so there is no file to write, where
+				// a run asked for benchmarks that measures none fails.
+				if !scope::apply(&mut options)? {
+					eprintln!("swole: nothing to measure, so any --out or --report is not written");
+					return Ok(());
+				}
 				let counter = Counter::new(mode)?;
-				let counts = if selected {
-					measure(Path::new("."), &options, &counter, true)?
-				} else {
-					Counts::none(&counter)
-				};
+				let counts = measure(Path::new("."), &options, &counter, true)?;
 				if mode == Mode::Quick {
 					eprintln!("swole: fingerprint {}", counts.fingerprint);
 				}
@@ -367,12 +377,18 @@ impl Options {
 		if (options.all || options.since.is_some()) && (base || mode == Mode::Bench) {
 			return Err(format!(
 				"{} measures the whole workspace{}: --all and --since scope a plain quick or sim",
-				if base { format!("{name} <base>") } else { name.to_owned() },
+				if base {
+					format!("{name} <base>")
+				} else {
+					name.to_owned()
+				},
 				if base { ", compared with <base>" } else { "" },
 			));
 		}
 		if options.since.is_some() && (options.benchmarks.is_some() || !options.programs.is_empty()) {
-			return Err("--benchmarks and --program name what to measure, wherever it lies: --since scopes the rest".to_owned());
+			return Err(
+				"--benchmarks and --program name what to measure, wherever it lies: --since scopes the rest".to_owned(),
+			);
 		}
 		if mode == Mode::Bench && options.jobs.is_some() {
 			return Err(

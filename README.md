@@ -33,8 +33,8 @@ Three crates:
 ```bash
 nix run github:kixel-ai/swole -- sim --out metrics.json   # or, without Nix:
 cargo install --locked --git https://github.com/kixel-ai/swole cargo-swole   # Valgrind from PATH
-swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
-swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
+swole sim [<base>] [--all | --since <rev>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
+swole quick [<base>] [--all | --since <rev>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
 swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
 swole list [-- <cargo bench args>]   # each benchmark's name a line, as --benchmarks reads them, none run
 swole fingerprint sim|quick|bench
@@ -45,6 +45,49 @@ each change, as [Compare](#compare) says; `--out` is then `bench`'s alone, and `
 none's.
 
 `cargo swole <command>` is the same as `swole <command>`.
+
+## Scope
+
+A plain `swole sim` or `swole quick` (no `<base>`, no `--benchmarks`, no `--program`) measures only the
+benchmarks the change since its Git base can affect; `bench` and `<base>` keep the full workspace,
+and `--all` asks for it from the others. Before Cargo runs, it prints the base it used on stderr:
+
+```text
+swole: base: origin/main (upstream), merge base a1b2c3d4e5f6
+swole: scope: 31 of 88 benchmark targets in 10 of 22 packages reach a change in 9 changed files; 57 skipped by the package graph: moq-audio, ...
+```
+
+The base is, in order, `--since <rev>`, the commit a merge queue pins in `QUEST_BASE` (which `quest run` exports),
+then the merge base of `HEAD` and the current branch's configured upstream. A run with none of them
+fails before Cargo, saying how to set the upstream, pass `--since`, or pass `--all`. So does a
+branch whose upstream is its own pushed copy (`origin/<branch>` after `git push -u`), since each push
+would shrink the diff to what is unpushed: track the branch it merges into
+(`git branch --set-upstream-to=origin/main`) and push through `branch.<name>.pushRemote` or an explicit
+refspec. The one same-name upstream it accepts is the remote's default branch (`main` tracking
+`origin/main`, by `refs/remotes/origin/HEAD`); for another long-lived branch, such as `release`, pass `--all`
+or `--since`. A stack tracks its parent branch, and diffs against where it forked from it.
+
+The changed files are those that differ between the base and the working tree, untracked ones
+included, a rename counting as the removal and the addition. Each maps to the workspace package whose
+directory holds it, to the packages an earlier build read it into (the dep-info Cargo leaves under `target/`, which names every
+`include_str!` and `#[path]` file), and from there to every package that depends on one of them, through
+normal, dev, and build dependencies. The selection is a package's benchmark targets, so an edit to
+a helper only a benchmark's untimed setup runs still selects the benchmark that calls it. It keeps to the
+packages your `-p`, `--workspace`, and `--exclude` select.
+
+The whole suite runs, with the reason printed, when nothing differs from the base, or when a change
+cannot be shown confined to packages: the root `Cargo.toml`, a `Cargo.lock`, a Cargo config, a
+`rust-toolchain`, a build script or procedural-macro crate, `--features` under resolver 1, and any
+other file outside every package that no earlier build is known to read. Files that hold tooling and
+no code select nothing: anything under a dot directory at the repository's top (`.github/`,
+`.config/`), `quest/`, a top-level document, and a Markdown file outside every package. A change that reaches no benchmark
+measures none, exits successfully, and writes no `--out` or `--report`.
+
+A sim run records each benchmark's footprint, the source files its profile shows it executing, under
+`~/.cache/swole/footprints`, and a later scoped run starts first the selected benchmarks whose footprint
+holds a changed file, saying how many on stderr. That moves only the order jobs start in, no count and no table. A
+profile names files only when the build has debug info, which a `bench` profile without it
+lacks, so the order holds nothing until the profile has it.
 
 ## What it counts
 
