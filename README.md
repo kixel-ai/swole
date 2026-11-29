@@ -68,8 +68,11 @@ otherwise the only flags. A Cargo config that sets its own, `build.rustflags` or
 the environment, or a `--config`,
 fails the run before anything builds: set `RUSTFLAGS` to the flags the build needs instead.
 Each target lists its benchmarks first: a harness target by evaluating their args without running
-a setup or a call (`SWOLE_LIST=1`, which a harness from before it ignores, running each once
-instead), one of CodSpeed's crates by running each once natively. Then each benchmark runs alone in
+a setup or a call (`SWOLE_LIST=1`), one of CodSpeed's crates by running each once natively.
+swole runs a harness target only when the `swole` it was built with, whose version its listing
+prints, comes from swole's own release, and the harness refuses a swole of any other, which passes
+its version in `SWOLE_VERSION`: either fails before measuring anything, naming both versions and
+how to align them, since what the two say to each other changes in any release. Then each benchmark runs alone in
 its own Valgrind process, through the harness's `SWOLE_BENCH` or CodSpeed's
 `CODSPEED_ISOLATED_BENCHMARK`. A target that runs no benchmark through either, such as one whose
 `#[bench]`es are all compiled out on the host or have empty args, a plain `main`, or one of CodSpeed's whose every benchmark
