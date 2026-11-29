@@ -453,7 +453,13 @@ fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String
 		);
 	}
 	let mut cache: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
-	functions(&mut out, base, head);
+	let spots = head.spots();
+	let base_spots = base.map(Side::spots);
+	let pairs = match (base, &base_spots) {
+		(Some(base), Some(base_spots)) => pairs(base, base_spots, head, &spots)?,
+		_ => Pairs::new(),
+	};
+	functions(&mut out, base, head, &pairs);
 	if base.is_some() {
 		out.push_str("\nLines compare by number, so lines the change moved read as changed.\n");
 	}
@@ -468,17 +474,30 @@ fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String
 			moved(was.map(|was| was.ir()), now.ir()),
 		);
 	}
-	let spots = head.spots();
-	let base_spots = base.map(Side::spots);
 	for spot in spots.iter().filter(|spot| spot.symbol.is_some()).take(DISASSEMBLED) {
 		let after = disassemble(head, spot)?;
-		let before = match (base, &base_spots) {
-			(Some(base), Some(base_spots)) => counterpart(base, base_spots, &spots, spot, &after)?,
-			_ => None,
-		};
-		match (base, before) {
-			(Some(base), Some((before, was))) => diff(&mut out, (base, before, was), (head, spot, after)),
-			_ => listing(&mut out, head, spot, after, base.is_some()),
+		let pair = base_spots.as_ref().and_then(|base_spots| {
+			let copy = pairs.get(&(spot.function, spot.copy))?;
+			base_spots
+				.iter()
+				.find(|other| other.function == spot.function && other.copy == *copy && other.symbol.is_some())
+		});
+		match (base, pair) {
+			(Some(base), Some(before)) => {
+				let was = disassemble(base, before)?;
+				diff(&mut out, (base, before, was), (head, spot, after));
+			}
+			(Some(_), None) => {
+				let runs = base_spots.iter().flatten().any(|other| other.function == spot.function);
+				listing(
+					&mut out,
+					head,
+					spot,
+					after,
+					if runs { ", no counterpart in the base" } else { ", new" },
+				);
+			}
+			(None, _) => listing(&mut out, head, spot, after, ""),
 		}
 	}
 	if spots.iter().all(|spot| spot.symbol.is_none()) {
@@ -487,112 +506,156 @@ fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String
 	Ok(out)
 }
 
-/// The base's copy of `spot`, the head's, and its disassembly, when there is one: the only copy of
-/// its function either side has, else the one whose instructions most resemble `after`, which a
-/// copy's heat cannot tell, and none when none is near enough to be the same code.
-fn counterpart<'a>(
-	base: &Side,
-	base_spots: &'a [Spot<'a>],
-	head_spots: &[Spot],
-	spot: &Spot,
-	after: &[Insn],
-) -> Result<Option<(&'a Spot<'a>, Vec<Insn>)>, String> {
-	let copies = |spots: &'a [Spot<'a>], function: &Function| -> Vec<&'a Spot<'a>> {
-		spots
-			.iter()
-			.filter(|other| other.function == function && other.symbol.is_some())
-			.collect()
+/// The pairs of a base copy and a head copy, by their indexes in `scores[base][head]`, that are each
+/// the other's single greatest score, and at least [`RESEMBLANCE`]: one to one, with ties unpaired.
+fn mutual(scores: &[Vec<f64>]) -> Vec<(usize, usize)> {
+	// The index of the single greatest of `scores`, when it is at least `RESEMBLANCE`.
+	let closest = |scores: &[f64]| -> Option<usize> {
+		let (best, most) = scores.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1))?;
+		let alone = scores.iter().enumerate().all(|(i, &score)| i == best || score < most);
+		(alone && most >= RESEMBLANCE).then_some(best)
 	};
-	let candidates = copies(base_spots, spot.function);
-	let head_copies = head_spots
-		.iter()
-		.filter(|other| other.function == spot.function && other.symbol.is_some())
-		.count();
-	if let [only] = candidates[..]
-		&& head_copies == 1
-	{
-		return Ok(Some((only, disassemble(base, only)?)));
-	}
-	let wanted = normals(after);
-	let mut best: Option<(f64, &Spot, Vec<Insn>)> = None;
-	for candidate in candidates.into_iter().take(COPIES) {
-		let was = disassemble(base, candidate)?;
-		if was.len() > DIFFED || after.len() > DIFFED {
-			continue;
-		}
-		let same = lcs(&normals(&was), &wanted)
-			.iter()
-			.filter(|step| matches!(step, Step::Same(..)))
-			.count();
-		let resemblance = 2.0 * same as f64 / (was.len() + after.len()) as f64;
-		if best.as_ref().is_none_or(|(most, ..)| resemblance > *most) {
-			best = Some((resemblance, candidate, was));
-		}
-	}
-	Ok(best
-		.filter(|(resemblance, ..)| *resemblance >= RESEMBLANCE)
-		.map(|(_, candidate, was)| (candidate, was)))
+	let heads = scores.first().map_or(0, Vec::len);
+	(0..heads)
+		.filter_map(|h| {
+			let column: Vec<f64> = scores.iter().map(|row| row[h]).collect();
+			let b = closest(&column)?;
+			(closest(&scores[b]) == Some(h)).then_some((b, h))
+		})
+		.collect()
 }
 
-/// Tables the hottest functions, by self cost, with each one's code size.
-///
-/// A function a side has one copy of in the executable is the same function on the other; one
-/// with several copies on either side is not paired, since a copy's heat says nothing of which
-/// code it is, so each side's copies are rows of their own.
-fn functions(out: &mut String, base: Option<&Side>, head: &Side) {
+/// Which copy of each function on the base's side is the same code as each copy on the head's,
+/// by function and head copy.
+type Pairs<'a> = BTreeMap<(&'a Function, usize), usize>;
+
+/// Pairs each function's copies across sides, one to one. A function with one spot on each side is
+/// the same function. Of several copies, a head copy and a base copy are paired only when each
+/// is the other's single closest in code, by the instructions they share, and at least
+/// [`RESEMBLANCE`] alike: ties, and copies past [`COPIES`], stay unpaired, since a copy's heat or
+/// first-found order cannot say which code it is.
+fn pairs<'a>(
+	base: &Side,
+	base_spots: &'a [Spot<'a>],
+	head: &Side,
+	head_spots: &'a [Spot<'a>],
+) -> Result<Pairs<'a>, String> {
+	let mut by_function: BTreeMap<&Function, (Vec<&Spot>, Vec<&Spot>)> = BTreeMap::new();
+	for spot in base_spots {
+		by_function.entry(spot.function).or_default().0.push(spot);
+	}
+	for spot in head_spots {
+		by_function.entry(spot.function).or_default().1.push(spot);
+	}
+	let mut pairs = Pairs::new();
+	for (function, (was, is)) in by_function {
+		if let ([was], [is]) = (&was[..], &is[..]) {
+			pairs.insert((function, is.copy), was.copy);
+			continue;
+		}
+		// Each side's hottest copies that have code, whose spots are sorted hottest first.
+		let tried = |side: &Side, spots: &[&'a Spot<'a>]| -> Result<Vec<(usize, Vec<String>)>, String> {
+			let mut tried = Vec::new();
+			for spot in spots.iter().filter(|spot| spot.symbol.is_some()).take(COPIES) {
+				let insns = disassemble(side, spot)?;
+				tried.push((
+					spot.copy,
+					if insns.len() > DIFFED {
+						Vec::new()
+					} else {
+						normal_of(&insns)
+					},
+				));
+			}
+			Ok(tried)
+		};
+		let (was, is) = (tried(base, &was)?, tried(head, &is)?);
+		let resemblance = |a: &[String], b: &[String]| -> f64 {
+			if a.is_empty() || b.is_empty() {
+				return 0.0;
+			}
+			let same = lcs(a, b).iter().filter(|step| matches!(step, Step::Same(..))).count();
+			2.0 * same as f64 / (a.len() + b.len()) as f64
+		};
+		let scores: Vec<Vec<f64>> = was
+			.iter()
+			.map(|(_, was)| is.iter().map(|(_, is)| resemblance(was, is)).collect())
+			.collect();
+		for (b, h) in mutual(&scores) {
+			pairs.insert((function, is[h].0), was[b].0);
+		}
+	}
+	Ok(pairs)
+}
+
+/// Tables the hottest functions, by self cost, with each one's code size. A copy with no
+/// counterpart on the other side is a row of its own, marked as unpaired when the other side still
+/// runs the function, and as new or gone only when it does not.
+fn functions(out: &mut String, base: Option<&Side>, head: &Side, pairs: &Pairs) {
 	struct Row<'a> {
 		label: String,
 		was: Option<&'a Spot<'a>>,
 		is: Option<&'a Spot<'a>>,
+		/// What a side with no value says: none, `gone`, `new`, or `unpaired`.
+		missing: &'static str,
 	}
 	let spots = head.spots();
 	let base_spots = base.map(Side::spots).unwrap_or_default();
 	let mut by_function: BTreeMap<&Function, (Vec<&Spot>, Vec<&Spot>)> = BTreeMap::new();
-	for spot in &spots {
-		by_function.entry(spot.function).or_default().1.push(spot);
-	}
 	for spot in &base_spots {
 		by_function.entry(spot.function).or_default().0.push(spot);
 	}
+	for spot in &spots {
+		by_function.entry(spot.function).or_default().1.push(spot);
+	}
 	let mut rows: Vec<Row> = Vec::new();
 	for (function, (was, is)) in by_function {
-		match (&was[..], &is[..]) {
-			([was], [is]) => rows.push(Row {
-				label: is.name(),
-				was: Some(was),
-				is: Some(is),
-			}),
-			(was, is) if !was.is_empty() && !is.is_empty() => {
-				for (side, spots) in [("base", was), ("head", is)] {
-					for spot in spots {
-						let label = format!("{} ({side} copy {})", function.name, spot.copy + 1);
-						rows.push(match side {
-							"base" => Row {
-								label,
-								was: Some(spot),
-								is: None,
-							},
-							_ => Row {
-								label,
-								was: None,
-								is: Some(spot),
-							},
-						});
-					}
-				}
-			}
-			(was, is) => {
-				rows.extend(was.iter().map(|spot| Row {
+		let both = !was.is_empty() && !is.is_empty();
+		let mut taken = BTreeSet::new();
+		for spot in &is {
+			let pair = pairs
+				.get(&(function, spot.copy))
+				.and_then(|&copy| was.iter().find(|other| other.copy == copy));
+			if let Some(pair) = pair {
+				taken.insert(pair.copy);
+				rows.push(Row {
 					label: spot.name(),
-					was: Some(spot),
-					is: None,
-				}));
-				rows.extend(is.iter().map(|spot| Row {
+					was: Some(pair),
+					is: Some(spot),
+					missing: "",
+				});
+			} else if both {
+				rows.push(Row {
+					label: format!("{} (head copy {})", function.name, spot.copy + 1),
+					was: None,
+					is: Some(spot),
+					missing: "unpaired",
+				});
+			} else {
+				rows.push(Row {
 					label: spot.name(),
 					was: None,
 					is: Some(spot),
-				}));
+					missing: "new",
+				});
 			}
+		}
+		for spot in was.iter().filter(|spot| !taken.contains(&spot.copy)) {
+			rows.push(if both {
+				Row {
+					label: format!("{} (base copy {})", function.name, spot.copy + 1),
+					was: Some(spot),
+					is: None,
+					missing: "unpaired",
+				}
+			} else {
+				Row {
+					label: spot.name(),
+					was: Some(spot),
+					is: None,
+					missing: "gone",
+				}
+			});
 		}
 	}
 	let cycles = |spot: Option<&Spot>| spot.map_or(0, |spot| spot.costs.cycles());
@@ -609,8 +672,9 @@ fn functions(out: &mut String, base: Option<&Side>, head: &Side) {
 	for row in rows {
 		let side = |pick: &dyn Fn(&Spot) -> Option<u64>| -> String {
 			match (row.was.and_then(pick), row.is.and_then(pick)) {
-				(was, Some(now)) if base.is_some() => moved(was, now),
-				(Some(was), None) => format!("{} → gone", group(was)),
+				(was, Some(now)) if base.is_some() && row.was.is_some() => moved(was, now),
+				(Some(was), None) => format!("{} (base, {})", group(was), row.missing),
+				(_, Some(now)) if base.is_some() => format!("{} (head, {})", group(now), row.missing),
 				(_, Some(now)) => group(now),
 				(None, None) => "n/a".to_owned(),
 			}
@@ -796,23 +860,32 @@ fn target(text: &str) -> Option<u64> {
 		.flatten()
 }
 
-/// Each instruction as [`normal`] reads it, where a branch within the function names the
-/// instruction it lands on rather than where it is, so a branch retargeted reads as changed and one
-/// whose target only moved does not.
-fn normals(insns: &[Insn]) -> Vec<String> {
-	let first: Vec<String> = insns.iter().map(|insn| normal(&insn.text)).collect();
-	let at: BTreeMap<u64, usize> = insns.iter().enumerate().map(|(i, insn)| (insn.address, i)).collect();
-	insns
+/// The instruction a branch within the function lands on, by its index in `insns`.
+fn landing(insns: &[Insn], i: usize) -> Option<usize> {
+	let address = target(&insns[i].text)?;
+	insns.iter().position(|insn| insn.address == address)
+}
+
+/// `steps` with each pair of equal branches to places in the function turned into a
+/// [`Step::Retargeted`] unless the alignment pairs where they land: a branch's destination is
+/// the instruction at its index in the aligned sequences, which no text of it could name uniquely.
+fn settle(steps: Vec<Step>, before: &[Insn], after: &[Insn]) -> Vec<Step> {
+	let aligned: BTreeMap<usize, usize> = steps
 		.iter()
-		.zip(&first)
-		.map(|(insn, text)| {
-			match (
-				text.strip_suffix(" <here>"),
-				target(&insn.text).and_then(|address| at.get(&address)),
-			) {
-				(Some(mnemonic), Some(&i)) => format!("{mnemonic} <@ {}>", first[i]),
-				_ => text.clone(),
-			}
+		.filter_map(|step| match step {
+			Step::Same(i, j) => Some((*i, *j)),
+			_ => None,
+		})
+		.collect();
+	steps
+		.into_iter()
+		.map(|step| match step {
+			Step::Same(i, j) => match (landing(before, i), landing(after, j)) {
+				(None, None) => step,
+				(Some(was), Some(now)) if aligned.get(&was) == Some(&now) => step,
+				_ => Step::Retargeted(i, j),
+			},
+			step => step,
 		})
 		.collect()
 }
@@ -827,15 +900,9 @@ fn costs<'a>(spot: &Spot<'a>, insns: &[Insn]) -> Vec<Option<&'a Instr>> {
 
 /// `spot`'s executed instructions with the cycles each cost, address order, the hottest
 /// [`LISTED`] when more ran, and where in the source each is.
-fn listing(out: &mut String, side: &Side, spot: &Spot, insns: Vec<Insn>, new: bool) {
+fn listing(out: &mut String, side: &Side, spot: &Spot, insns: Vec<Insn>, note: &str) {
 	let size = spot.symbol.map_or(0, |(_, size)| size);
-	let _ = writeln!(
-		out,
-		"\n{} ({} code bytes{}):\n\n```",
-		spot.name(),
-		group(size),
-		if new { ", new" } else { "" }
-	);
+	let _ = writeln!(out, "\n{} ({} code bytes{note}):\n\n```", spot.name(), group(size),);
 	let costs = costs(spot, &insns);
 	let mut executed: Vec<usize> = (0..insns.len()).filter(|&i| costs[i].is_some()).collect();
 	if executed.len() > LISTED {
@@ -885,10 +952,17 @@ fn listing(out: &mut String, side: &Side, spot: &Spot, insns: Vec<Insn>, new: bo
 	out.push_str("```\n");
 }
 
+/// Each instruction as [`normal`] reads it.
+fn normal_of(insns: &[Insn]) -> Vec<String> {
+	insns.iter().map(|insn| normal(&insn.text)).collect()
+}
+
 /// What one step of turning one disassembly into another does.
 #[derive(Debug, PartialEq)]
 enum Step {
 	Same(usize, usize),
+	/// A pair of equal instructions that are branches to code the alignment does not pair.
+	Retargeted(usize, usize),
 	Del(usize),
 	Add(usize),
 }
@@ -946,7 +1020,7 @@ fn diff(
 		let _ = writeln!(out, "Too many instructions to diff: more than {DIFFED} on a side.");
 		return;
 	}
-	let steps = lcs(&normals(&before), &normals(&after));
+	let steps = settle(lcs(&normal_of(&before), &normal_of(&after)), &before, &after);
 	if steps.iter().all(|step| matches!(step, Step::Same(..))) {
 		out.push_str("The instructions are the same.\n");
 		return;
@@ -955,27 +1029,33 @@ fn diff(
 	out.push_str("\n```diff\n");
 	let (mut same, mut changed) = (0, 0);
 	for step in steps {
-		let (mark, insn, instr, side) = match step {
+		let shown: Vec<_> = match step {
 			Step::Same(..) => {
 				same += 1;
 				continue;
 			}
-			Step::Del(i) => ('-', &before[i], was[i], base),
-			Step::Add(j) => ('+', &after[j], now[j], head),
+			Step::Del(i) => vec![('-', &before[i], was[i], base, "")],
+			Step::Add(j) => vec![('+', &after[j], now[j], head, "")],
+			Step::Retargeted(i, j) => vec![
+				('-', &before[i], was[i], base, ", branches elsewhere than the head's"),
+				('+', &after[j], now[j], head, ", branches elsewhere than the base's"),
+			],
 		};
 		if same > 0 {
 			let _ = writeln!(out, "  … {same} unchanged instruction(s)");
 			same = 0;
 		}
-		let note = instr.map_or("not run".to_owned(), |instr| {
-			format!(
-				"{} cycles, {}:{}",
-				group(instr.costs.cycles()),
-				side.shown(&instr.at.0),
-				instr.at.1
-			)
-		});
-		let _ = writeln!(out, "{mark} {}  ; {note}", insn.text);
+		for (mark, insn, instr, side, why) in shown {
+			let note = instr.map_or("not run".to_owned(), |instr| {
+				format!(
+					"{} cycles, {}:{}",
+					group(instr.costs.cycles()),
+					side.shown(&instr.at.0),
+					instr.at.1
+				)
+			});
+			let _ = writeln!(out, "{mark} {}  ; {note}{why}", insn.text);
+		}
 		changed += 1;
 		if changed == LISTED {
 			let _ = writeln!(out, "… more changes follow, which this lists no further");
@@ -1146,20 +1226,25 @@ mod tests {
 	}
 
 	#[test]
-	fn reads_a_branch_by_the_instruction_it_lands_on() {
+	fn reads_a_branch_by_where_the_alignment_lands_it() {
+		let settled =
+			|before: &[Insn], after: &[Insn]| settle(lcs(&normal_of(before), &normal_of(after)), before, after);
+		let retargeted = |steps: &[Step]| steps.iter().filter(|step| matches!(step, Step::Retargeted(..))).count();
 		let base = insns(&[
 			(0x10, "cmp    %rax,%rbx"),
 			(0x13, "jne    18"),
 			(0x15, "inc    %rax"),
 			(0x18, "ret"),
 		]);
-		// Retargeted to the `inc`; the same jump after code is added ahead of both targets.
-		let retargeted = insns(&[
+		// The same jump, retargeted to the `inc`.
+		let moved_to = insns(&[
 			(0x10, "cmp    %rax,%rbx"),
 			(0x13, "jne    15"),
 			(0x15, "inc    %rax"),
 			(0x18, "ret"),
 		]);
+		assert_eq!(retargeted(&settled(&base, &moved_to)), 1);
+		// The same jump after code is added ahead of both: its target moved with it.
 		let shifted = insns(&[
 			(0x10, "nop"),
 			(0x11, "cmp    %rax,%rbx"),
@@ -1167,9 +1252,19 @@ mod tests {
 			(0x16, "inc    %rax"),
 			(0x19, "ret"),
 		]);
-		assert_ne!(normals(&base), normals(&retargeted));
-		assert_eq!(normals(&base)[1..], normals(&shifted)[2..]);
-		assert_eq!(normals(&base)[1], "jne <@ ret>");
+		assert_eq!(retargeted(&settled(&base, &shifted)), 0);
+		// Two blocks that start alike: only where the jump lands tells them apart.
+		let blocks = |to: u64| {
+			insns(&[
+				(0x10, &*format!("jne    {to:x}")),
+				(0x12, "mov    %rax,%rbx"),
+				(0x14, "add    %rax,%rcx"),
+				(0x16, "mov    %rax,%rbx"),
+				(0x18, "sub    %rax,%rcx"),
+			])
+		};
+		assert_eq!(retargeted(&settled(&blocks(0x12), &blocks(0x16))), 1);
+		assert_eq!(retargeted(&settled(&blocks(0x12), &blocks(0x12))), 0);
 	}
 
 	#[test]
@@ -1219,5 +1314,18 @@ mod tests {
 			owned,
 			[(Some((0x120, 0x10)), vec![0x124]), (Some((0x100, 0x40)), vec![0x104])]
 		);
+	}
+
+	#[test]
+	fn pairs_copies_one_to_one_and_leaves_ties_and_strangers_unpaired() {
+		// Each is the other's closest: paired, whatever order they are in.
+		assert_eq!(mutual(&[vec![0.1, 0.9], vec![0.8, 0.2]]), [(1, 0), (0, 1)]);
+		// Two head copies equally alike one base copy: neither pairs with it.
+		assert_eq!(mutual(&[vec![0.9, 0.9]]), []);
+		// Two head copies, the nearer taking the base copy, leaves the other without one.
+		assert_eq!(mutual(&[vec![0.9, 0.7]]), [(0, 0)]);
+		// Too unlike anything to be the same code.
+		assert_eq!(mutual(&[vec![0.4]]), []);
+		assert_eq!(mutual(&[]), []);
 	}
 }
