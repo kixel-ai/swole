@@ -15,7 +15,7 @@ As of `pipeline-v1.0.1`, the pipeline can't do this for swole:
 
 Don't stub Windows out to satisfy the pipeline: that would ship an attested archive that only prints an error.
 
-Recommendation, once crabx skips targets a crate rules out: give `cargo-swole` a `compile_error!` on targets it cannot build, such as `cfg(not(unix))` for Windows, naming what it needs. Linux targets where only `bench` runs, such as aarch64 or musl, still build and ship, and their `sim` and `quick` keep failing loudly at run time, as they do today.
+Recommendation, once crabx skips targets a crate rules out: on each target `cargo-swole` cannot serve, its build must fail with nothing but its own `compile_error!` naming what it needs, or crabx will not skip it. On Windows, that means gating the library's and binary's Unix-only code behind `cfg(unix)` so the `compile_error!` is the only diagnostic. Rule out every target where an advertised mode cannot run, such as x86_64 musl, where `bench` fails once the perf probe succeeds. Ship a target only when every mode swole promises for that host runs there.
 
 ## Waiting
 
