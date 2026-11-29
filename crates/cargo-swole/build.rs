@@ -17,7 +17,7 @@ const LIBRARIES: [(&str, &[&str]); 4] = [
 ];
 
 fn main() {
-	for source in ["preload.rs", "allocs.rs", "interpose.rs"] {
+	for source in ["preload.rs", "allocs.rs", "trace.rs", "interpose.rs"] {
 		println!("cargo::rerun-if-changed={source}");
 	}
 	let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
