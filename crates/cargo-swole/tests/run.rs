@@ -1900,9 +1900,7 @@ fn main() {
 	// --no-cache neither reads nor writes: with no record, it leaves none.
 	std::fs::remove_dir_all(cache.join("swole/results")).unwrap();
 	sim(&[], &["--no-cache"]);
-	assert!(
-		!cache.join("swole/results").exists() || std::fs::read_dir(cache.join("swole/results")).unwrap().count() == 0
-	);
+	assert!(!cache.join("swole/results").exists());
 	let (_, err, _) = sim(&[], &[]);
 	assert!(reuse_line(&err).starts_with("0 of 4"), "{err}");
 
