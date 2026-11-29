@@ -33,7 +33,7 @@ fn frames(size: usize) -> Vec<Frame> {
 	(0..100).map(|_| Frame::zeroed(size)).collect()
 }
 
-#[bench(args = [100, 16384], setup = frames)]
+#[bench(args = [100, 16384], setup = frames, bytes = |size| 100 * size)]
 fn write(frames: Vec<Frame>) {
 	for frame in frames {
 		sink(frame);
@@ -73,6 +73,9 @@ nix run github:kixel-ai/swole -- bench         # each one timed, with every coun
 nix run github:kixel-ai/swole -- bench main    # each one timed beside main's
 ```
 
+A target whose `#[bench]` functions are all compiled out, such as Linux-only ones on macOS, runs
+none, and swole names it and measures the other targets.
+
 ## What a benchmark is
 
 A function, its body the only thing counted or timed. A count calls it once; a time calls it
@@ -91,6 +94,20 @@ many times, in samples of as many calls as fill a millisecond. It takes one inpu
   and kept across every call, so a `&mut` benchmark sees what the calls before it left;
   moved in, each call gets one of its own, built just before it outside the clock, and drops
   it where the benchmark does, so only one is live at a time.
+
+## Throughput
+
+A benchmark may declare what each call processes, for swole to divide its measures by:
+`bytes = <expr>` or `items = <expr>`, one of them, once. Without args it is the count, any
+integer; with args, a function of the case's argument, such as a closure `|n| n` or a path,
+called with a clone of it as `setup` is, so each case scales by its own. A count that is zero,
+negative, or over a `u64` fails the run, since such a call processes nothing to divide by.
+swole then reports each count its mode measured per byte or item, such as `instructions/byte`
+and `estimated cycles/byte` under `sim` and each perf counter's under `quick` and `bench`, the
+allocations and allocated bytes per byte or item where swole counts them, and under `bench`, which alone
+times natively, a `throughput` in `bytes/s` or `items/s` over its calls' wall clock; a benchmark that times itself
+returns a time that may not be one, so it gets the per-byte or per-item counts and no rate. A benchmark that declares neither
+reports as it would without.
 
 A borrowed input may take steps between calls that neither the count nor the clock sees:
 `before = <path>` names a function run on it before each call, and `after = <path>` one run
@@ -130,17 +147,31 @@ does.
 
 `swole::main()` runs every benchmark once, sorted by name, setting up each case
 and bracketing its call with Callgrind's client requests, then prints `swole ran <name>`
-after it, starting its records on a fresh line, as the benchmark's own output may not have ended one. Natively the requests are instructions that do nothing, so `cargo bench` and
+after it, starting its records on a fresh line, as the benchmark's own output may not have ended one,
+and before that `swole throughput <bytes|items> <n> <name>` for one that declares it. Natively the requests are instructions that do nothing, so `cargo bench` and
 `cargo test --benches` run each case once as a check. With `SWOLE_BENCH` set to a name, it
 runs that benchmark alone, which swole sets on each job. It takes no arguments but
 Cargo's own `--bench` and `--quiet`; swole's `--benchmarks` chooses benchmarks.
 
 With `SWOLE_TIME=1` as well, it sets that benchmark up and then times it, a sample for
-each iteration count a line of stdin holds, printing `swole sample <nanoseconds>` on a
-line of its own after each, until stdin ends, after a `swole rusage` line of what the process
+each iteration count a line of stdin holds, printing its `swole throughput` line, if any, before
+the first, and `swole sample <nanoseconds>` on a
+line of its own after each, until stdin ends; on 64-bit Unix, after a `swole rusage` line of what the process
 used over the sample: user and system CPU nanoseconds, peak resident bytes, minor and major page
-faults, and voluntary and involuntary context switches. swole drives it so, and reads a
+faults, and voluntary and involuntary context switches, and, when one clock times the whole
+sample, with no step, setup, or drop between calls, a `swole wall <nanoseconds>` line of the wall
+clock that covers. swole drives it so, and reads a
 benchmark's own output on stdout around its samples.
+
+With `SWOLE_PROFILE=1` beside `SWOLE_TIME`, on Linux, it starts every perf event swole opened on
+the process with a `prctl` just after its clock starts and stops them just before the clock stops,
+around the calls of a sample or each call its clock brackets alone, so all they record lies within
+the time, or around each call of a benchmark that times itself. Before its first sample it prints
+`swole profiles <window>`, then, unless the benchmark times itself, `swole profile inside clock`
+alone on a line, so swole samples or traces what a time holds and nothing else, and knows a
+harness too old to: one that toggled the events outside its clock has no trace. The window says
+what its clock brackets: `sample`, a sample's calls at once, `call`, each call alone, or `own`,
+each run of a benchmark that times itself, whose calls may hold work its time leaves out.
 
 Under Valgrind with `--instr-atstart=no`, as swole runs it, each case's count is
 everything its call executes on every thread, between `ZERO_STATS` and
@@ -152,22 +183,41 @@ The requests are x86_64's and aarch64's; elsewhere the harness requests nothing,
 swole fails a job that measured no benchmark.
 
 Run by swole, it prints `swole threaded <name>` for a case beside which the process had another
-thread: one there when its call started or ended, or, under swole's preload, one its call started;
+thread: one there when its call started or ended, or, under swole's preload or its macOS
+interposer, one its call started;
 and `swole alone <name>` for any other, so swole counts a case again under Valgrind when a harness
 too old to watch says neither.
 
 With `SWOLE_COUNTERS` set to how many Linux perf counters swole opened on the process before it
-ran the target, as `<hardware>+<software>`, it starts them all after the case's setup and reads
-each hardware one in user space with `rdpmc`, then reads them again after its call and stops
-them, so a count holds no system call. It counts only under swole's preload, or its build that counts threads alone, whose thread count
-tells swole whether another thread, whose work the counters cannot see, ran beside a call. It
+ran the target, as `<rdpmc>+<read>`, it starts them all after the case's setup and reads the
+first `<rdpmc>` in user space with `rdpmc`, then reads those again after its call and stops them
+all, so a count `rdpmc` reads holds no system call. It reads each of the rest once with `read()`
+after the last call, which holds what it counted from each system call that started it to the one
+that stopped it, a little wider than the calls. swole passes
+its software counters, and every counter of a pass `rdpmc` cannot read, such as Intel's top-down
+metrics, as `read()`'s. It counts only under swole's preload, or its build that counts threads alone, whose thread count
+tells swole whether another thread, whose work the counters cannot see, ran beside a call. For
+such a case, which it reads no counters of, swole counts again with `SWOLE_INHERIT=1` beside
+`SWOLE_COUNTERS`: counters every thread inherits, which the kernel maps no page for, so the harness
+starts and stops them around each call with the same `prctl`s, reads none in user space, and
+reads each once after the last call with `read()`, every thread's count summed. Measured natively
+on Linux, it prints `swole inherits` beside its `swole libc` line, so swole asks that only of a
+harness that can. It
 then prints a `swole rusage` line of what the process used over the call and
 `swole counted <value>... <name>`, each counter's value in the order swole opened them, before
 `swole ran <name>`. The benchmark itself needs no privilege: swole opens the counters with its
-own. `swole quick` sets `SWOLE_COUNTERS` alone (counting one call without warm-up). `swole bench` sets
+own. `swole quick` sets no `SWOLE_ITERATIONS` (counting one call without warm-up). `swole bench` sets
 both `SWOLE_COUNTERS` and `SWOLE_ITERATIONS`: the harness first replays the uncounted calls `bench`
 warms it up with before timing, one call and then batches doubled from one up to that many, then
 calls it that many times, counting a deterministic stratified subset of up to 64 of those calls
 (while watching every call for worker threads), and prints `swole calls <n> <name>`, how many its
 counts cover, or a benchmark that times itself once, for that many iterations. See the
 [README](../../README.md#quick).
+
+With `SWOLE_HEAP=1`, under the allocation interposer swole preloads (or on macOS, inserts), it
+first allocates once through the program's global allocator to see that the interposer counts
+it, then sets the case up and calls it once, the interposer counting only from just before the
+call to just after it, and prints `swole allocs <allocations> <bytes> <peak bytes> <name>`, or
+`swole allocs bypassed <name>` when that first allocation never reached the interposer. Without
+the interposer, as in a static executable, it fails. See the
+[README](../../README.md#allocations).

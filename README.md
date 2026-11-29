@@ -4,7 +4,8 @@ Measures each benchmark in one of three modes over the same compiled benchmark t
 writes the measures as Kixel Quest's `metrics.json`, or compares a base commit with the working
 tree:
 
-- `swole sim`, what gates a merge, counts its instructions under stock Valgrind, one Valgrind process a job, in
+- `swole sim`, what gates a merge, counts its instructions and [simulates](#simulated-cycles) its caches and
+  branches under stock Valgrind, one Valgrind process a job, in
   parallel across the host's cores, the same on any x86_64 Linux host that shares its
   [fingerprint](#fingerprints): hosted CI, a self-hosted runner, or an agent's own, with no
   third-party service in the loop. It replaces CodSpeed's runner over the benchmarks as they are
@@ -16,6 +17,9 @@ tree:
 - `swole bench`, what gates a release, [times](#bench) them by wall clock on any Linux or macOS host, alone or paired
   with a base commit's, beside what each process used and every perf counter the host's
   [capabilities](#capabilities) allow.
+
+Each mode also counts each harness benchmark's [heap allocations](#allocations), with no
+privilege, in a pass of its own.
 
 Benchmarks are plain `#[bench]` functions written with [its harness](crates/swole/README.md),
 or for `sim`, CodSpeed's compatibility crates.
@@ -55,8 +59,10 @@ the environment, or a `--config`,
 fails the run before anything builds: set `RUSTFLAGS` to the flags the build needs instead.
 Each target lists its benchmarks by running once natively, then each benchmark runs alone in
 its own Valgrind process, through the harness's `SWOLE_BENCH` or CodSpeed's
-`CODSPEED_ISOLATED_BENCHMARK`. A target that runs no benchmark through either fails the run,
-as does one that runs some through both: leave it out with `--bench`.
+`CODSPEED_ISOLATED_BENCHMARK`. A target that runs no benchmark through either, such as one whose
+`#[bench]`es are all compiled out on the host, a plain `main`, or one of CodSpeed's whose every benchmark
+CodSpeed skips, such as one of only `iter_custom`'s, adds none, and swole names it on stderr; a run
+left with no benchmark at all fails. One that runs some through both fails the run: leave it out with `--bench`.
 It builds them with `cargo bench`, with itself as the targets' runner, which records how Cargo
 launches each target, its directory and whole environment (`[env]`, `CARGO_MANIFEST_DIR`,
 the library path), instead of running it; every listing and count launches the target the
@@ -78,7 +84,8 @@ this way.
 Each benchmark is the Callgrind dump its hooks name after it, between `ZERO_STATS` and
 `START_INSTRUMENTATION` before it and `STOP_INSTRUMENTATION` and `DUMP_STATS_AT` after it,
 with Valgrind's `--instr-atstart=no`, so nothing outside a benchmark counts. Its count is the
-dump's `totals` in `Ir`, instructions executed, on every thread. The run fails on a dump with
+dump's `totals` in `Ir`, instructions executed, on every thread, beside its
+[simulated cycles](#simulated-cycles). The run fails on a dump with
 an unknown trigger, a benchmark without `totals` or with zero instructions, two benchmarks of
 one name, a job that fails, and a name `--benchmarks` lists that no benchmark has, so a
 bisect step never reads a suspect it could not count as clean. With `--allow-missing`, `sim` or `quick`
@@ -96,7 +103,9 @@ A harness benchmark beside which the process had another thread, one there when 
 started or ended, or one its call started, which the [preload](#randomness-and-the-clock) sees
 even when it is gone by the call's end, counts what that thread ran meanwhile, which the
 scheduler decides. So `sim` counts each such benchmark's job five times in all, and records the
-median of the five, with their least and most beside it in the table and as `lower_value` and
+median of the five, with their least and most beside it, marked sampled (`~`): for every measure, its instructions,
+cache misses, branch mispredicts, and estimated cycles alike, in the tables and as `lower` and
+`upper` in `--report`, and for the instructions and estimated cycles, as `lower_value` and
 `upper_value` in `metrics.json`. So does every benchmark whose threads swole cannot see: those of
 CodSpeed's crates and of a `--program`, whose harness runs every benchmark in one process, and of
 a harness too old to say. A harness benchmark that ran alone counts once: under the preload's
@@ -108,6 +117,42 @@ fork knows, leaves an `unknown callgrind client request` warning in the job's Va
 under `target/swole/jobs-*`, beside its profiles and output. Each run takes a directory of
 its own there, so runs in one tree never read each other's profiles, and removes it when it
 succeeds; a failed run keeps it and names it.
+
+## Simulated cycles
+
+An instruction count misses what costs a real core most: data laid out so it misses the cache,
+and branches it cannot predict. So every count also runs Callgrind's cache and branch simulation
+(`--cache-sim=yes --branch-sim=yes`), with its caches sized outright, as CodSpeed's runner sizes
+them, rather than from the host's CPUID: a 32 KiB, 8-way first level for instructions
+(`--I1=32768,8,64`) and one for data (`--D1=32768,8,64`), and an 8 MiB, 16-way last level
+(`--LL=8388608,16,64`), each of 64-byte lines. Valgrind runs with `--command-line-only=yes`, so a
+`.valgrindrc` or `VALGRIND_OPTS`, which could turn on its hardware prefetch model, never changes a
+count behind the fingerprint's back. Each benchmark reports Callgrind's every event:
+
+| event | measure |
+|---|---|
+| `Ir` | instructions |
+| `Dr`, `Dw` | data reads, data writes |
+| `I1mr`, `D1mr`, `D1mw` | I1 misses, D1 read misses, D1 write misses |
+| `ILmr`, `DLmr`, `DLmw` | LL instruction misses, LL read misses, LL write misses |
+| `Bc`, `Bcm` | conditional branches, conditional mispredicts |
+| `Bi`, `Bim` | indirect branches, indirect mispredicts |
+
+and from them, its estimated cycles: a cycle an instruction, 10 more for each first-level miss,
+which the last level serves, 100 more for each last-level miss, which memory serves, and 20 more
+for each mispredicted branch, whose work the core throws away:
+
+```text
+estimated cycles = Ir + 10 (I1mr + D1mr + D1mw) + 100 (ILmr + DLmr + DLmw) + 20 (Bcm + Bim)
+```
+
+The weights are KCachegrind's classic cycle estimate's, which CodSpeed's documentation describes
+too, plus a mispredict's typical penalty. They model no real core, so a change of a few percent
+says where to look rather than what a host will time: `bench` times. But the simulation is
+deterministic, so a benchmark that runs alone repeats its every event exactly, as it does its
+instructions, and two layouts or branch patterns that run the same instructions part clearly.
+Simulating takes Callgrind two to three times as long as counting alone: 2.2 times, 5.5 s to 12.3 s,
+on a debug build's loop of 20 million loads and stores.
 
 ## Randomness and the clock
 
@@ -162,13 +207,15 @@ Counts compare only within one environment. Valgrind presents a CPU derived from
 and a binary that picks a path by CPU feature, such as glibc's string functions or Rust's
 runtime detection, counts differently on another; so can another Valgrind, and glibc's
 tunables, which mask features under the same CPU; so can another preload, whose code runs
-inside a count and whose seed and clock steer it. So each run fingerprints its environment:
+inside a count and whose seed and clock steer it; so can another simulated cache, and another
+cycle model moves the estimated cycles. So each run fingerprints its environment:
 the architecture, every CPUID leaf a probe reads under the same Valgrind, `GLIBC_TUNABLES` as
-the benchmarks inherit it, `valgrind --version`, and the preload's bytes, hashed into a label such as
+the benchmarks inherit it, `valgrind --version`, the preload's bytes, and the
+[simulation](#simulated-cycles)'s options and cycle model, hashed into a label such as
 `x86_64-3059cd1d9e65`. The measure every count records names it, `instructions
-(x86_64-3059cd1d9e65)`, so counts from two environments never share a Kixel Quest series, and
+(x86_64-3059cd1d9e65)` and `estimated cycles (x86_64-3059cd1d9e65)`, so counts from two environments never share a Kixel Quest series, and
 a hardware change starts a new series instead of reading as a regression. `swole
-fingerprint sim` prints the label, then its inputs on stderr.
+fingerprint sim` prints the label on stdout and its inputs on stderr.
 
 A native measure, `quick`'s count or `bench`'s time, follows the host's own CPU, and the
 counters it reads follow what the host lets swole count. So `quick` and `bench` fingerprint the
@@ -178,11 +225,12 @@ it, how many CPUs the run may use, and everything the [capability probe](#capabi
 core PMU and its counters, and the passes the probe packed them into; on Linux, the mapped libc
 image (by ELF build ID) loaded by the benchmark processes (refusing runs that mix libc builds or
 leave a process's libc unverified) and `GLIBC_TUNABLES`, which pick glibc's string and memory
-routines; and for `quick`, the preload. `swole fingerprint quick` and `swole fingerprint bench`
-run a standalone host probe using the runner's own libc, printing that probe's label and inputs
-on stderr; when a workspace's benchmark targets load a different libc (such as a Nix-packaged
-runner running benchmarks built in a project dev shell), `quick` and `bench` fingerprint the
-benchmark's mapped libc instead, so look up a measurement series by the fingerprint printed by
+routines; for `quick`, the preload; and for `bench`, the cpufreq governor of the
+[core](#cores) it times on. `swole fingerprint quick` and `swole fingerprint bench`
+run a standalone host probe using the runner's own libc and leasing no core, printing that probe's
+label on stdout and its inputs on stderr; when a workspace's benchmark targets load a different libc (such as a
+Nix-packaged runner running benchmarks built in a project dev shell), `quick` and `bench`
+fingerprint the benchmark's mapped libc instead, and `bench` the governor it found, so look up a measurement series by the fingerprint printed by
 the run or recorded in `--out` / `--report`.
 
 Valgrind 3.27.1 on x86_64 presents one fixed Intel CPU, not the host's: an AMD Ryzen 9 9950X
@@ -196,8 +244,18 @@ version moves too, since a new Valgrind can count differently and starts new ser
 
 `swole sim <base>` and `swole quick <base>` count `<base>` and the working tree in one worktree kept under
 `~/.cache/swole` (or `$XDG_CACHE_HOME`), each from the directory there that matches where
-it runs, and print a Markdown table of each benchmark's base, head, and change, then, for `quick`, one
-of every other measure. `swole bench <base>` builds both sides in the same worktree and times
+it runs, and print a Markdown table of each benchmark's base, head, and change, the largest
+changes first, then the benchmarks one side has, then those that held, with the [likely
+cause](#diagnostics) beside each regression; then one of every other measure that moved: for
+`sim`, each [simulated event](#simulated-cycles) and the estimated cycles, whose change moves a
+benchmark as its instructions' does, the headline's change naming it (`+0.00%, cycles +4.26%`)
+whenever it moved. A
+sampled (`~`) value compares by its spread, never as one exact count: between two sampled values,
+the change says whether their spreads overlap (`within spread`) or not (`beyond spread`), and with
+one side's spread alone, it is marked `~` and gives no verdict. `sim` then names, for each measure of each
+benchmark the details print, in their order, the three to five functions whose own cost moved it most, from the Callgrind profiles it already reads
+(the first run's, marked when the benchmark counts more than once), with a function one side's profile lacks
+marked. `swole bench <base>` builds both sides in the same worktree and times
 them [paired](#bench). One directory
 counts both sides, so a path the build compiles in, such as a panic's location, is the same in
 each and moves neither count. The worktree sits outside the repository, so no
@@ -258,9 +316,21 @@ reads them again right after the call, before stopping them, so the system calls
 stop counting stay out of a count, which holds the call and the reads' own few dozen instructions,
 the same for every call. A counter that did not run the whole time it was enabled fails the run
 rather than be scaled up: another user of the host's counters multiplexed it, or the thread left
-the PMU's cores. The kernel maps no page for a counter a process's threads inherit, so a benchmark
-beside which the process had another thread fails `quick`, naming it, since `sim` counts every
-thread, and keeps only its time in `bench`. Run under Valgrind, the same benchmark counts within those few dozen instructions.
+the PMU's cores. Run under Valgrind, the same benchmark counts within those few dozen instructions.
+
+Those counters see the calling thread alone, and the kernel maps no page for a counter a process's
+threads inherit, so once a pass sees another thread beside a call, as the
+[harness](crates/swole/README.md) tells, the benchmark counts again with counters every thread
+inherits: swole opens them with perf's `inherit`, the harness starts and stops them around
+each call with the same `prctl`s, and reads each once after the last call with `read()`, which sums
+every thread's count, a thread gone by then among them. What the other threads run while a call
+does is the scheduler's, so like `sim`, `quick` counts such a job five times, and records the
+median of the five, with their least and most, marked sampled (`~`). Each count also holds the
+`prctl`s' own few dozen user-space instructions, a fixed cost, the same in every pass. A threaded
+benchmark counts within a few percent of Valgrind's every-thread count: the fixture's `handed`, a
+worker its setup started spinning 100,000 times, counts 406,045 natively against Valgrind's
+402,995 on an AMD Ryzen 9 9950X. A benchmark that runs no other thread keeps the exact, calling-thread
+path.
 So `quick` is exact for a call far shorter than the timer's tick, where an interrupt is
 unlikely, and `sim` is the mode that repeats exactly: each hardware interrupt that lands during a
 call, the tick's or a device's, adds an instruction and a branch to its count, as x86's counters
@@ -278,12 +348,13 @@ job will, on a thread pinned to the PMU's CPUs, with swole's own privileges, so 
 what each job gets; the native [fingerprint](#fingerprints) holds all of it.
 
 - Tier L2, `perf_event_paranoid` at most 2: user-space instructions, cycles and instructions a
-  cycle, branches and mispredicts, L1 data and instruction, last-level, and data and instruction
-  TLB misses, the top-down breakdown's first level where the PMU exports it (retiring, bad
-  speculation, frontend and backend bound) where it counts them as events, rather than as Intel's
-  top-down metrics, which a read in user space gets as fractions, frontend and backend stall
-  cycles where the PMU counts them, and the kernel's `page-faults` taken in user space. The
-  thread's time on a CPU, `task-clock`, is left out: the reads would count in it.
+  cycle, reference cycles (`ref-cycles`, cycles at the core's base frequency: Intel's fixed
+  counter, or AMD's from Zen 4 on; `bench` alone), each ring's three in one group where the PMU
+  fits them, a ratio derived only from counters it counted together, branches and mispredicts, L1
+  data and instruction, last-level, and data and instruction TLB misses, the
+  [top-down breakdown](#diagnostics), frontend and backend stall cycles where the PMU counts them,
+  and the kernel's `page-faults` taken in user space. The thread's time on a CPU, `task-clock`, is
+  left out: the reads would count in it.
 - Tier L1, `perf_event_paranoid` at most 1 or `CAP_PERFMON`: each hardware counter in the kernel
   as well (`:k` beside `:u`), so a syscall's or `io_uring`'s cost shows apart from user space's,
   `page-faults` in both, and `context-switches` and `cpu-migrations`, which the scheduler counts
@@ -294,9 +365,15 @@ what each job gets; the native [fingerprint](#fingerprints) holds all of it.
   count holds the reads' few dozen user-space instructions once a sample rather than once a
   call.
   `quick` counts user space alone at any tier.
+- Tier L-1, `perf_event_paranoid` at most -1 or `CAP_PERFMON`, on x86_64, and the kernel's
+  syscall and scheduler tracepoints readable under tracefs, outside a nested PID namespace such as
+  a container's, whose thread IDs a wakeup's record does not use: `bench` traces where each benchmark's threads
+  [wait off the CPU](#off-cpu-waits), printing that it does or why it cannot.
 - No tier, above 2 without `CAP_PERFMON`, or a host without a PMU, or one that does not let a
   process read its counters in user space (`cap_user_rdpmc` off), or a CPU other than x86_64, or
-  macOS: `bench` times by wall clock with rusage alone, saying why, and `quick` fails.
+  macOS: `bench` times by wall clock with rusage alone, saying why, and `quick` fails. A Linux
+  host without a usable PMU still traces off-CPU waits where it grants the L-1 row's privilege
+  and tracefs.
 
 A PMU holds only so many counters at once, and the kernel shares more among them by turns,
 scaling each up by a guess. swole never lets it: the probe packs the counters into groups that
@@ -331,6 +408,17 @@ security.wrappers.swole = {
 A `swole` given the capability itself runs its helpers through the `cargo-swole` installed beside
 it, since Valgrind refuses an executable that holds capabilities.
 
+A [trace of off-CPU waits](#off-cpu-waits) also reads the IDs of the syscall and scheduler tracepoints it opens
+from tracefs, which most distributions mount for root alone, and which no capability opens.
+Grant a group read access when mounting it, by its numeric ID, as the kernel's
+[perf security](https://docs.kernel.org/admin-guide/perf-security.html) guide does:
+
+```bash
+sudo mount -o remount,gid=10,mode=0750 /sys/kernel/tracing   # now, for group 10 (wheel)
+# /etc/fstab, at boot:
+# tracefs  /sys/kernel/tracing  tracefs  gid=10,mode=0750  0 0
+```
+
 glibc starts a program that holds a capability in its secure mode, which drops `LD_LIBRARY_PATH`,
 `GLIBC_TUNABLES`, and the loader's other variables from its environment, so a granted swole and
 everything it runs never see them. A count's fingerprint reads the environment swole sees, so it
@@ -362,9 +450,8 @@ small is one a pair of processes cannot tell. Each side's time is its own sample
 is the median of each pair's ratio, head over base, with a 95% confidence interval from the
 order statistics around it, whatever the ratios' distribution, printed as a Markdown
 table. A benchmark only one side has times alone, as added or removed, and a base's benchmarks
-of CodSpeed's crates time as none, as does a base's target of CodSpeed's crates whose every
-benchmark CodSpeed skips, such as one of only `iter_custom`'s, so a base from before a rewrite
-to the harness still has its head's times reported. A base builds into its worktree's own
+of CodSpeed's crates time as none, as does a target that lists none, as [What it counts](#what-it-counts)
+says, so a base from before a rewrite to the harness still has its head's times reported. A base builds into its worktree's own
 `target/`, in place of any target directory the run names. Each side builds only the Cargo
 selectors its own revision has, as [compare](#compare) selects them, the working tree's from its
 files whether committed or not, so a `-p` or `--bench` naming a new or removed package or target
@@ -381,31 +468,255 @@ Beside each time, `bench` reports what the process used over its samples, from `
 Linux and macOS: user and system CPU time, minor and major page faults, and voluntary and
 involuntary context switches, each a call's share, and the process's peak resident memory.
 Each covers a sample's whole, steps and inputs built between calls included, which the clock
-leaves out. Where the host has perf counters, `bench` pins both the timing and counting processes
-to the probed core PMU's CPUs so times and counters measure the same cores on hybrid hosts, and
-counts each side's benchmark with every counter the [probe](#capabilities) found, one process for
+leaves out. Where the host has perf counters, `bench` times and counts on the same
+[core](#cores), and counts each side's benchmark with every counter the [probe](#capabilities) found, one process for
 each pass, each calling the benchmark as many times as a sample did and counting a deterministic
 stratified subset of up to 64 of those calls (the same calls in every pass and on both sides), a
 counter's share of a call. Both the timing and counter processes run under the preload built to
 count the threads a process starts and nothing else (without 1 MiB stack padding), so their clock
 and randomness stay the host's while detecting even short-lived workers spawned and joined inside a
-timed sample or counter pass: such a benchmark keeps its time but has no counters, which read
-the calling thread alone, and a note under the table names it. A table after the times
-prints every measure of each benchmark, beside the base's and its change when paired, and
-`--report` writes them all. A side whose harness predates counters, as a base from before an
-upgrade, says so and has none; one whose harness predates rusage has none of that.
+timed sample or counter pass. Such a benchmark counts every thread, [as `quick`](#quick) counts a
+threaded one: its counter passes open counters every thread inherits, when its timed samples saw
+another thread, or once a pass of the calling thread's counters sees one, and run five times, each
+measure the median of the five with their least and most, marked sampled (`~`) in the table, as
+`lower` and `upper` in `--report`, and compared by their spread, and a note under the table names
+it. Each `:k` count of such a benchmark also holds the kernel's own work to start and stop counting,
+which no read in user space keeps out: some 10,000 instructions a call on an AMD Ryzen 9 9950X, 18,000
+on an Intel E-core, and more with each other thread alive. swole leaves it in rather than subtract a
+floor, which would take the other threads' kernel work with it. A table after the times
+prints every measure of each benchmark that moved, beside the base's and its change when paired,
+with the [ratios they derive](#diagnostics), as [Output](#output) says, and `--report` writes
+them all. A side whose harness predates counters, as a base from before an
+upgrade, says so and has none, as does a threaded benchmark whose harness predates counting every
+thread; one whose harness predates rusage has none of that.
+
+### Functions
+
+When a paired benchmark's time changes, its interval leaving out no change, `swole bench <base>`
+compares each side's sampled CPU cycles by function: a threaded benchmark can finish sooner on
+more cycles, so the functions it names are where its cycles moved, not always its time. On the CPUs its times took, it runs each side once more, in a
+timed process of its own, over a quarter second of calls, sampling `cycles:pp`: precise cycles,
+which the kernel takes with AMD's IBS op or Intel's PEBS, every 250,007 cycles, some 20,000
+times a second, each sample at the instruction its cycles end on. It samples each of those CPUs
+whole and keeps the process's samples alone, since an event each thread inherited would start its
+period afresh with every thread and miss a worker that lives shorter than one. The harness starts
+the sampling as its clock starts and stops it as the clock stops, so setup, steps, and inputs
+built between calls stay out of a profile as they stay out of a time, and neither the times nor
+the counters share a process with it. swole resolves each sample's instruction pointer against
+the executable or library mapped there, by the symbols and line tables `bench` builds every
+benchmark with (rustc's `-Cdebuginfo=limited -Cstrip=none`, after its Cargo profile's own flags,
+which leave both the code it times and what Cargo tells build scripts as they are), and names the
+innermost function inlined there that is not Rust's standard library's, whose generic helpers
+count as the code that called them; a sample in the kernel counts as `[kernel]`. A table under
+the measures prints the three to five functions whose sampled self cycles a call (`~`), on every
+thread, moved the benchmark's cycles most its way, past three only until they explain the
+majority of that change, and `--report` writes every function of each side under the
+benchmark's `functions`. A sample the kernel dropped, a stretch it stopped sampling, or a ring
+buffer that filled fails the run, since the other functions would claim its cycles. A benchmark
+that times itself names no functions, since its calls may hold work its time leaves out, nor does
+one whose two sides' clocks bracket unlike windows, such as a sample's calls in one and each call
+alone in the other, or whose harnesses differ in whether sampling starts inside the clock's reads,
+as a base from before swole started it there does.
+
+Sampling needs a PMU that takes precise samples, which a VM's often lacks, and, since it samples
+whole CPUs, `perf_event_paranoid` at most 0 or `CAP_PERFMON`, as [Privileges](#privileges)
+grants; a paired run without them says why and names no functions, as does a side whose harness
+predates profiling.
+
+### Off-CPU waits
+
+Where the host allows it, `bench` measures where each side's threads wait off the CPU, a call's
+share summed over every thread of the process, beside its time and `CPUs busy`. On the CPUs its
+times took, it runs each side once more, in a timed process of its own, over a tenth of a second
+of calls, recording each of the process's context switches and, by the kernel's
+`syscalls:sys_enter_futex` and `sys_exit_futex` tracepoints, its futex calls, and by
+`sched:sched_wakeup`, when each of its threads was woken, whatever woke it. As a
+[profile](#functions) does, it records each of those CPUs whole and keeps the process's records
+alone, since events every thread inherited would cost each thread the benchmark starts hundreds of
+microseconds, and the harness starts and stops them with its clock, so setup, steps, and inputs
+built between calls wait in none of them, and neither the times nor the counters share a process
+with it. The harness starts the events just after its clock starts and stops them just before the
+clock stops, and the window opens as its start of the events returns and closes as its stop begins,
+so it lies within the time, and what other CPUs record before the stop reaches them stays out. Each wait a thread began
+inside it counts until it ends or the window does, so a worker parked since before the window,
+waiting for work that never came, counts nothing, nor does a thread's last switch as it exits,
+which names no thread once Linux reaps it, though a block as it tears down counts:
+
+- `blocked time`: off the CPU, waiting on something, as a sleep, I/O, or a futex, until woken;
+- `runnable time`: off the CPU while runnable, waiting for one, as when the scheduler preempted
+  the thread or has yet to run it once woken, so a loaded CPU's delay counts in no futex or lock
+  wait. A wakeup another CPU than the traced ones records goes unseen, and its wait stays blocked;
+- `futex wait time`: the blocked time inside a futex call that waits, as a parked worker's or a
+  lock's;
+- `lock wait time`: the futex wait time at a call that takes a lock. swole resolves each call's
+  site and its caller, through libc's `syscall` wrapper, against the mapped executable and
+  libraries, as a profile's samples are resolved, and takes a site for a lock where a function
+  inlined there or holding it is std's `Mutex::lock_contended` or `RwLock`'s `read_contended` or
+  `write_contended`, glibc's `lll_lock_wait` or a `pthread_mutex_*lock` or
+  `pthread_rwlock_*(rd|wr)lock`, or the futex operation takes a priority-inheriting lock. A lock
+  of its own futex, as parking_lot's, counts as a futex wait alone, as does a wait on a futex
+  shared between processes that no traced wakeup ended, since another process may have woken it
+  on a CPU swole does not trace.
+
+Each is sampled, between the least and most one sample's calls waited. Samples grow from one call,
+doubling while one takes under 10 ms, to as many calls as a timed sample, and swole reads the rings
+while a sample runs, each time one holds 64 KiB. A sample whose events lost a record, as each
+counts, which a burst of other processes' records on its CPUs can cause as well as its own, counts
+nothing, and no later sample takes as many calls; a side left with no sample fails the run. A
+trace counts its losses from Linux 6.0 on. A
+benchmark that times itself has none, since its calls may hold waits its time leaves out, as does a
+side whose harness predates starting its events inside its clock's reads. A sample whose records
+miss one of its clock's windows, as when the benchmark moves its thread off the CPUs swole traces,
+fails the run. A trace needs the host's tier L-1, as
+[Capabilities](#capabilities) says, and its tracepoints' IDs from tracefs, as
+[Privileges](#privileges) grants; a run without them says why and has no waits.
+
+### Cores
+
+On Linux, `bench` leases one physical core once its builds are done and times every benchmark
+process that runs no other thread on that core's first hardware thread swole may run on, so a sample never migrates and a pair's two sides
+run on one core. The lease is an advisory lock on a file in `/dev/shm/swole`, shared by every
+user, which the run releases and the kernel drops however the run ends: no other `swole bench` uses any hardware
+thread of the core meanwhile, so concurrent runs take disjoint cores and never contend through an
+SMT sibling. A run takes the last free core, leaving the first, where the kernel does most of its
+own work, for last, and when other runs hold them all, waits until any one frees. On a hybrid Intel host it
+takes a performance core, counted by the `cpu_core` PMU, while `quick` counts on the PMU of the
+most CPUs. Each benchmark starts on the run's core and every other core no other run leases, so
+one that checks at setup that it may use the host's CPUs can, and narrows to the one CPU, in a new
+process, once its first call runs no other thread. One whose first call does would have its
+threads serialized on one CPU, so it keeps those cores until it is counted, and the run says so;
+its counter passes run there too, and count every thread, as above. One whose threads start only
+later is timed and counted again on them.
+
+The lease keeps other `swole bench` runs off the core, not the host's other processes, which
+the run says unless the kernel excludes the CPU from scheduler load balancing (`isolcpus`, listed in
+`/sys/devices/system/cpu/isolated`); even then a task pinned there may still run on it.
+
+Where swole may write the core's cpufreq policy, and the policy sets no CPU outside the core, a
+run switches the core to the `performance` governor, recording what it changed first in a journal
+beside the lease that only its user may write, and restores the governor and energy preference
+when it exits or a SIGINT, SIGTERM, or SIGHUP ends it; the next run of that user to lease the core
+restores what a run killed outright left. Elsewhere
+it times under the host's governor and says why. Either way the governor it times under enters
+the [fingerprint](#fingerprints), so times under two governors never share a series. sysfs
+attributes take a group and mode, so a host grants its benchmarking group the governors and
+energy preferences at boot:
+
+```bash
+# /etc/tmpfiles.d/swole-cpufreq.conf
+z /sys/devices/system/cpu/cpufreq/policy*/scaling_governor               0664 root wheel -
+z /sys/devices/system/cpu/cpufreq/policy*/energy_performance_preference  0664 root wheel -
+```
+
+## Allocations
+
+Every mode counts each benchmark of swole's harness's heap allocations: `alloc_count`, the
+allocations a call makes; `alloc_bytes`, the bytes they ask for; and `peak_live_bytes`, the most
+bytes the call's own allocations hold at once, which a free of a block allocated before the call
+never lowers. They count in a pass of their own, one process that sets the benchmark up and
+calls it once under an interposer of glibc's allocator (`malloc`, `calloc`, `realloc`,
+`reallocarray`, `free`, `posix_memalign`, `aligned_alloc`, `memalign`, `valloc`, `pvalloc`), which
+the harness has count only between the same requests that bracket a count, so neither setup nor
+the call's output's drop counts. A `realloc` counts as an allocation of its new size and a free of
+the old block. No other pass loads the interposer, so its hooks' instructions are in no count,
+cycle, or time. Beside `quick` and `sim`, the pass runs under the [preload](#randomness-and-the-clock)'s
+randomness and clock and a padded launch, as their counts do; beside `bench`, under the host's,
+as its times do. On macOS, `bench` inserts an interposer of libSystem's allocator with
+`DYLD_INSERT_LIBRARIES`; elsewhere but x86_64 Linux, a run has no allocation counts, and says so.
+
+A call no other thread ran beside, as the harness [watches](crates/swole/README.md#how-it-runs),
+counts exactly, the same on every run, but for one whose allocations follow an input the host
+decides. One beside which another thread ran, even one that never allocates, is sampled: the
+interposer counts every thread's allocations and cannot tell whose each was, so the pass runs
+five times and each measure is the median of the five, with their least and most, marked `~` in
+the tables. A compare's change of a sampled measure says whether it is within the spread of the
+two sides' samples or beyond it, and with one side's spread alone, nothing more than its `~`.
+
+A benchmark whose global allocator never reaches glibc's `malloc`, as a `#[global_allocator]`
+that maps memory of its own or a static allocator that defines `malloc` in the executable does,
+has no allocation counts rather than counts of none: the harness first allocates through the
+global allocator under the interposer and, when it sees nothing, says so, and swole names the
+benchmark on stderr. A static executable, which loads no interposer, fails the pass.
+
+`--out` holds the three as `alloc_count (<fingerprint>+<interposer>)` and the rest, the mode's
+fingerprint followed by a hash of the interposer that counted them, since a change to how it
+counts can move them, beside the headline for each benchmark that has them, a sampled one's with its `lower_value` and `upper_value`.
+`--report` marks each as the allocation pass's (`"pass":"allocation"`) and says whether it is
+`sampled`, and adds `alloc_churn`, the bytes a call allocated for each byte of its peak.
+
+## Diagnostics
+
+Beside each measure a run takes, swole derives the ratios that say why a benchmark runs as it
+does, each where the run took what it divides, into the details table and `--report`:
+
+- misses per thousand instructions (`MPKI`): natively the L1 data and instruction, last-level,
+  and data and instruction TLB misses and the branch mispredicts, in each ring (`L1d MPKI:u`),
+  and under `sim` the simulated L1 instruction and data, last-level, and branch misses
+  (`LL MPKI`);
+- the branch miss rate, mispredicts over branches;
+- the kernel's share of the instructions, where tier L1 counts both rings, and under `bench` of
+  the CPU time, from rusage;
+- under `bench`, where one clock times each whole sample, `CPUs busy`: the process's average CPU
+  occupancy, the CPU time it used, user and system, over its samples' wall clock, as the harness
+  measures both, sampled between the least
+  and most one sample was, since the scheduler moves it. Under one, the process was off the CPU,
+  as on a lock or I/O, or when the host ran something else; over one, it ran threads in parallel,
+  any of the process's beside the benchmark's own included;
+- `cycles/ref-cycles` in each ring, counted in one group over one window, which falls as the core
+  throttles and rises with turbo; or, where the PMU counts no reference cycles, under `bench`, an
+  `estimated clock:u` in GHz, the counted cycles over the timed process's user time, which also
+  holds what a sample ran between calls;
+- the top-down breakdown under `bench`, each a percentage of the dispatch slots: the first level's
+  retiring, bad speculation, frontend bound, and backend bound, and the second level's split of
+  each, heavy and light operations, branch mispredicts and machine clears, fetch latency and
+  bandwidth, and memory and core bound. Intel's performance cores count it as `slots` and its
+  top-down metrics, which `rdpmc` would read as fractions, so the harness reads that pass with
+  `read()` alone, marked `(read)` in the probe's passes; Intel's E-cores count the first level as
+  events, divided by their sum; AMD's Zen 4 and 5 export none of it, so swole opens the events
+  perf's own metrics divide (`de_no_dispatch_per_slot.*`, `ex_ret_ops`, and the rest, by perf's
+  names), the slots six or eight a cycle, and the SMT sibling's share where the PMU has a counter
+  to spare. The breakdown counts user space alone, and splits each AMD first-level share as a
+  pair counted together divides it.
+
+A ratio of a sampled measure is sampled, its spread the widest its inputs' allow. A percentage's
+change shows in points (`pp`).
+
+A paired `bench`'s regression, a slowdown whose whole interval lies above no change, and a
+compare's, a headline count, or `sim`'s estimated cycles, grown past its spread, names its likely cause in a column beside it, from the
+first two of these its measures show, each citing the measure on both sides: `throttled`
+(`cycles/ref-cycles:u` fell 2%; never the estimated clock alone), `off-CPU` (`CPUs busy` lost 0.1 and
+ended under 0.9), named, where a [trace](#off-cpu-waits) split it, for the narrowest wait that
+gained half or more of the off-CPU time a call gained, `lock contention`, `futex wait`, `blocked`,
+or `runnable`, citing it beside `CPUs busy`, `more instructions` (1% more), `memory-bound` (the last-level, L1 data, or data
+TLB MPKI grew by a quarter and 0.1, or the breakdown's memory bound gained 3 points), else
+`backend-bound` (its backend bound did), `branch mispredicts` (its miss rate, MPKI, or share),
+else `bad speculation`, `frontend-bound`, `kernel` (its share gained 5 points), and for a time that
+moved 1 to 3% with its instructions, branches, and some MPKI counted on both sides the same,
+and the breakdown's frontend bound, where it counts one, grown past its spread,
+`likely code alignment`: the same code at other addresses, as an unrelated change can shift it.
+A sampled measure counts only past its spread, a side counted once past its one value.
 
 ## Output
 
-`--out` writes one measure of each benchmark, its headline, so a run of a large workspace stays
-well within the 1 MiB Kixel Quest reads. `sim --out` and `quick --out` write one sample of the
-run's commit, `quick`'s measure `instructions:u (...)`, and a benchmark counted several times,
-its median with the least and most of its samples:
+stdout keeps a large suite's results short: each headline table prints every benchmark, sorted
+by its change, and the details table after it prints every other measure only of the benchmarks
+that moved (or one side has), and of each, only the rows that moved, with a note of what it
+left out; a suite of at most ten benchmarks prints every one, and `--all-details` every row of
+every one. A run without a base moves nothing, so a suite of more than ten prints no details,
+and says so. `--report` holds them all. A change from an exact zero shows the absolute change, as
+`+3`, rather than a percentage of none.
+
+`--out` writes only the headline measures of each benchmark, so a run of a large workspace stays
+well within the 1 MiB Kixel Quest reads, and fails a run that would not. `sim --out` and
+`quick --out` write one sample of the run's commit: `sim`'s instructions and estimated cycles,
+`quick`'s `instructions:u (...)`, and for a benchmark counted several times, each measure's median
+with the least and most of its samples:
 
 ```json
-{"samples":[{"metrics":{"benches/varint.rs::varint::encode[1]":{"instructions (x86_64-3059cd1d9e65)":{"value":12345}},
-                        "benches/pool.rs::spawn":{"instructions (x86_64-3059cd1d9e65)":{"value":402614,"lower_value":402137,"upper_value":403005}}}}],
- "units":{"instructions (x86_64-3059cd1d9e65)":"instructions"}}
+{"samples":[{"metrics":{"benches/varint.rs::varint::encode[1]":{"estimated cycles (x86_64-3059cd1d9e65)":{"value":15467},"instructions (x86_64-3059cd1d9e65)":{"value":12345}},
+                        "benches/pool.rs::spawn":{"estimated cycles (x86_64-3059cd1d9e65)":{"value":512330,"lower_value":509914,"upper_value":515102},
+                                                  "instructions (x86_64-3059cd1d9e65)":{"value":402614,"lower_value":402137,"upper_value":403005}}}}],
+ "units":{"estimated cycles (x86_64-3059cd1d9e65)":"cycles","instructions (x86_64-3059cd1d9e65)":"instructions"}}
 ```
 
 `bench --out` writes the working tree's times as the run's own sample, and with a base, the
@@ -417,18 +728,28 @@ base's as a sample naming its commit:
  "units":{"time (x86_64-1a2b3c4d5e6f)":"ns"}}
 ```
 
-`--report <file>` writes every measure of every benchmark, by side, as JSON: the mode, the
+`--report <file>` writes every measure of every benchmark, by side, as JSON: its
+`schema_version`, the mode, the
 fingerprint and its inputs, the base's commit when there is one, and for each benchmark, each
-side's measures by name, each a `value` and a `unit` (a call's share, for `bench`), whether
-another thread ran beside it, and for a paired `bench`, the change and its interval:
+side's measures by name, each a `value` and a `unit` (a call's share, for `bench`), and for one
+counted several times, the `lower` and `upper` of its samples, for `sim` every
+[simulated event](#simulated-cycles) and the estimated cycles, whether
+another thread ran beside it, and for a paired `bench`, the change and its interval. A benchmark
+that declares its [throughput](crates/swole/README.md#throughput) has each count and its
+allocations' per byte or item beside it, such as `estimated cycles/byte` or `instructions:u/byte`,
+and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchmark that times itself, whose returned time is not wall clock:
 
 ```json
-{"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"base":"<the base's full commit ID>",
+{"schema_version":1,"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"base":"<the base's full commit ID>",
  "benchmarks":{"benches/varint.rs::encode[300]":{
    "base":{"time":{"value":20.3,"unit":"ns"},"instructions:u":{"value":81.0,"unit":"events"},"user time":{"value":20.1,"unit":"ns"}},
    "head":{"time":{"value":19.2,"unit":"ns"},"instructions:u":{"value":77.0,"unit":"events"},"user time":{"value":19.0,"unit":"ns"}},
    "change":{"value":0.9458,"lower":0.9412,"upper":0.9501,"unit":"head/base"}}}}
 ```
+
+`schema_version` is 1, and moves only when a field it holds changes meaning or goes away: a
+reader that knows its version reads every field it knows the same way, and ignores one it does
+not, which a new measure or field may add without moving it.
 
 A benchmark's name is the one its hooks dump, which for CodSpeed's crates is the file
 relative to the repository, then its group, function, and parameter: the same name CodSpeed
