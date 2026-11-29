@@ -32,7 +32,7 @@ Three crates:
 
 ```bash
 nix run github:kixel-ai/swole -- sim --out metrics.json   # or, without Nix:
-cargo install --locked --git https://github.com/kixel-ai/swole cargo-swole   # Valgrind from PATH
+cargo install --locked cargo-swole   # Valgrind from PATH
 swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
 swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
 swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]

@@ -7,7 +7,7 @@ benchmark written for it needs neither Criterion nor CodSpeed's crates.
 
 ```toml
 [dev-dependencies]
-swole = { git = "https://github.com/kixel-ai/swole" }
+swole = "0.1"
 
 [[bench]]
 name = "varint"
