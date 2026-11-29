@@ -8,4 +8,5 @@ The runner keeps no path for a swole harness from another release, since it now 
 
 - Each record a harness prints "so a runner that predates it ignores it" and each branch for "a harness too old to say" (about 30 comments across `cargo-swole/src` and the harness, such as `swole inherits`, `swole alone`, `swole profile inside clock`, and `heap.rs`'s pass from a harness too old to count) assumed the two could differ. Delete those that only an older swole harness reaches, and keep those CodSpeed's crates or an unwatched program still reach.
 - Records whose only purpose was telling an old harness apart (such as `swole alone` beside `swole threaded`, or `swole inherits`) can collapse to one form on both sides at once, since they now ship together.
+- Rewrite the README's promises for a side whose harness predates a feature (Bench, Off-CPU waits, Allocations' `retained_bytes`, Recorded counts), which the Compare section now flags as describing cross-release runs that no longer happen.
 - Prove `sim`'s repeatability with the tests, as AGENTS.md requires.
