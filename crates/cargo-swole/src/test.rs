@@ -630,13 +630,27 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 		// runs. It takes the type a config file gives the key, since Cargo merges the two.
 		let runner = if cargo::string_runner(&absolute, &env, triple)? {
 			// Cargo splits a string on whitespace, and finding swole by name would depend on the
-			// PATH Cargo's `[env]` may set.
-			if helper.contains(char::is_whitespace) {
-				return Err(format!(
-					"a config file sets {triple}'s runner as a string, which swole's path, {helper}, cannot go in: it holds whitespace"
-				));
-			}
-			toml::Value::from(format!("{helper} {} --target {triple}", cargo::CAPTURE))
+			// PATH Cargo's `[env]` may set, so it goes by an absolute path without whitespace.
+			let named = match helper.contains(char::is_whitespace) {
+				false => helper.to_owned(),
+				true => {
+					let link = captures.0.join("swole");
+					if !link.exists() {
+						std::os::unix::fs::symlink(helper, &link)
+							.map_err(|e| format!("cannot link {}: {e}", link.display()))?;
+					}
+					match link.to_str() {
+						Some(link) if !link.contains(char::is_whitespace) => link.to_owned(),
+						_ => {
+							return Err(format!(
+								"a config file sets {triple}'s runner as a string, which neither swole's path, {helper}, nor the temporary directory's, {}, can go in: both hold whitespace",
+								captures.0.display()
+							));
+						}
+					}
+				}
+			};
+			toml::Value::from(format!("{named} {} --target {triple}", cargo::CAPTURE))
 		} else {
 			toml::Value::Array(
 				[helper, cargo::CAPTURE, "--target", triple]

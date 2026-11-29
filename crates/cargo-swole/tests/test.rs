@@ -151,7 +151,12 @@ fn fixture(name: &str, extra: &str) -> PathBuf {
 
 /// `swole test` in `dir` with `args`, outside any mbx reservation.
 fn swole(dir: &Path, args: &[&str]) -> Command {
-	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	installed(Path::new(env!("CARGO_BIN_EXE_swole")), dir, args)
+}
+
+/// `swole test` run from `program`, a copy of swole.
+fn installed(program: &Path, dir: &Path, args: &[&str]) -> Command {
+	let mut command = Command::new(program);
 	command
 		.arg("test")
 		.args(args)
@@ -304,11 +309,19 @@ fn chains_the_configured_runner_and_signals_through_it() {
 		),
 	)
 	.unwrap();
-	let out = swole(&dir.join("src"), &["--timeout", "2s", "a_passes", "b_hangs"])
-		.env("FX_LOG", &log)
-		.env("FX_PIDS", dir.join("pids"))
-		.output()
-		.unwrap();
+	// Installed under a path with a space, which a string runner cannot hold.
+	let installed_at = dir.join("with space/swole");
+	std::fs::create_dir_all(installed_at.parent().unwrap()).unwrap();
+	std::fs::copy(env!("CARGO_BIN_EXE_swole"), &installed_at).unwrap();
+	let out = installed(
+		&installed_at,
+		&dir.join("src"),
+		&["--timeout", "2s", "a_passes", "b_hangs"],
+	)
+	.env("FX_LOG", &log)
+	.env("FX_PIDS", dir.join("pids"))
+	.output()
+	.unwrap();
 	let text = text(&out);
 	assert!(!out.status.success(), "{text}");
 	assert!(failure(&text, "tests::b_hangs").contains("ran past 2s"), "{text}");
