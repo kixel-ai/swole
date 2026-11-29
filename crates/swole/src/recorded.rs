@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 /// # fn main() {}
 /// ```
 ///
-/// swole reports what each call added, a counter the call never added to as zero, under the
-/// counter's name and the unit `count`. Its name takes only `[a-z0-9_]`, which a static checks
+/// swole reports what each call added under the counter's name and the unit `count`, as zero in
+/// a call of the benchmark that never added to it. Its name takes only `[a-z0-9_]`, which a static checks
 /// as it compiles:
 ///
 /// ```compile_fail
@@ -29,6 +29,9 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 pub struct Counter {
 	name: &'static str,
 	count: AtomicU64,
+	/// Whether an add touched it since [`reset`], so a benchmark reports only the counters it adds
+	/// to, never another's that the same process ran before it.
+	touched: AtomicBool,
 	/// Whether an add has claimed the counter's registration, which happens once.
 	claimed: AtomicBool,
 	/// The counter registered before it, in the list `HEAD` starts.
@@ -56,6 +59,7 @@ impl Counter {
 		Self {
 			name,
 			count: AtomicU64::new(0),
+			touched: AtomicBool::new(false),
 			claimed: AtomicBool::new(false),
 			next: AtomicPtr::new(std::ptr::null_mut()),
 		}
@@ -71,6 +75,10 @@ impl Counter {
 			misuse(Misuse::Outside, self);
 		}
 		self.count.fetch_add(n, Ordering::Relaxed);
+		// Read first, so threads adding at once share the line rather than each writing it.
+		if !self.touched.load(Ordering::Relaxed) {
+			self.touched.store(true, Ordering::Relaxed);
+		}
 	}
 
 	/// Links the counter into the list the harness reports, at its first add, refusing a second
@@ -159,12 +167,14 @@ pub(crate) fn close() {
 pub(crate) fn reset() {
 	for counter in each() {
 		counter.count.store(0, Ordering::Relaxed);
+		counter.touched.store(false, Ordering::Relaxed);
 	}
 }
 
-/// Each registered counter's name and what it counted since [`reset`], by name.
+/// Each counter added to since [`reset`], by name, and what it counted.
 pub(crate) fn values() -> Vec<(&'static str, u64)> {
 	let mut values: Vec<_> = each()
+		.filter(|counter| counter.touched.load(Ordering::Relaxed))
 		.map(|counter| (counter.name, counter.count.load(Ordering::Relaxed)))
 		.collect();
 	values.sort_unstable();
