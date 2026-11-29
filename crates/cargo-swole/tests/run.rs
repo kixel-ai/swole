@@ -1272,7 +1272,8 @@ fn branch(n: &u64) -> u64 {
 }
 
 fn fixture() -> Vec<u8> {
-	std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/fixture.bin")).unwrap()
+	// Relative to the package, where Cargo runs a benchmark, so no build names the checkout.
+	std::fs::read("fixture.bin").unwrap()
 }
 
 #[swole::bench(setup = fixture)]
@@ -1363,7 +1364,8 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 		let hash = |name: &str| report["benchmarks"][format!("a/benches/e.rs::{name}")]["env"].clone();
 		(hash("branch"), hash("file"), hash("plain"), report)
 	};
-	let (branch, file, plain, report) = hashes(&repo, &[]);
+	let (branch, file, plain, base) = hashes(&repo, &[]);
+	let report = &base;
 	// Every benchmark of the build reads what its build read, unset.
 	assert!(plain.is_string(), "{report:#}");
 	let entry = &report["benchmarks"]["a/benches/e.rs::branch"];
@@ -1398,9 +1400,14 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 		let (b, f, p, report) = hashes(&repo, &vars);
 		assert!(b != branch && f != file && p != plain, "{vars:?}: {report:#}");
 	}
-	// Where the checkout is moves nothing.
+	// Where the checkout is moves nothing, the counts included, though the inputs directory the
+	// launch names sits under it.
 	let (b, f, p, report) = hashes(&moved, &[]);
 	assert_eq!((b, f, p), (branch, file, plain), "{report:#}");
+	for name in ["branch", "file", "plain"] {
+		let head = |report: &serde_json::Value| report["benchmarks"][format!("a/benches/e.rs::{name}")]["head"].clone();
+		assert_eq!(head(&report), head(&base), "{name}");
+	}
 
 	// A read inside a count fails it, naming each, natively too where perf counters are allowed.
 	for mode in ["sim", "quick"] {
