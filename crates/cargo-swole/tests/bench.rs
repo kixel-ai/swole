@@ -255,7 +255,9 @@ fn times_each_harness_benchmark() {
 			let clock = alone["cycles/ref-cycles:u"]["value"].as_f64().unwrap();
 			assert!((0.1..10.0).contains(&clock), "{alone}");
 			assert!(alone.get("estimated clock:u").is_none(), "{alone}");
-		} else if pass(&["cycles:u"]) {
+		} else if pass(&["cycles:u"]) && alone["user time"]["lower"].as_f64().is_some_and(|lower| lower > 0.0) {
+			// A clock over a user time whose spread reaches zero is withheld, which a sub-microsecond
+			// call's user time does whenever one sample reads none.
 			assert_eq!(alone["estimated clock:u"]["unit"], "GHz", "{alone}");
 		}
 		if pass(&["slots:u"]) || pass(&["topdown-retiring:u"]) {
