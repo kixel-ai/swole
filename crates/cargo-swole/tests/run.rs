@@ -1403,7 +1403,7 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	// Where the checkout is moves nothing, the counts included, though the inputs directory the
 	// launch names sits under it.
 	let (b, f, p, report) = hashes(&moved, &[]);
-	assert_eq!((b, f, p), (branch, file, plain), "{report:#}");
+	assert_eq!((b, f, p), (branch.clone(), file.clone(), plain.clone()), "{report:#}");
 	for name in ["branch", "file", "plain"] {
 		let head = |report: &serde_json::Value| report["benchmarks"][format!("a/benches/e.rs::{name}")]["head"].clone();
 		assert_eq!(head(&report), head(&base), "{name}");
@@ -1426,6 +1426,19 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 			"{mode}: {err}"
 		);
 		assert!(!err.contains("inside.rs::once: its measured call"), "{mode}: {err}");
+	}
+	// Natively, the benchmarks read what they read under Valgrind, and swole's own `LD_PRELOAD`,
+	// which the harness looks up, enters no hash.
+	let (out, report) = run("quick", &repo, &[], &["--", "--bench", "e"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	if !err.contains("quick counts with perf counters, and") {
+		let report = report.unwrap_or_else(|| panic!("{err}"));
+		let hash = |name: &str| report["benchmarks"][format!("a/benches/e.rs::{name}")]["env"].clone();
+		assert_eq!(
+			(hash("branch"), hash("file"), hash("plain")),
+			(branch, file, plain),
+			"{report:#}"
+		);
 	}
 }
 

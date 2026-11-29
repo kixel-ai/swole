@@ -362,9 +362,9 @@ pub fn report(counts: &Counts, base: Option<&Counts>, counter: &Counter, sha: Op
 		if let Some(head) = point(counts, name) {
 			entry.insert("head".to_owned(), head);
 		}
+		inputs(&mut entry, counts, base, name);
 		// Known only where a side saw another thread, or every side watched: a count sampled but
 		// never seen threaded is one swole could not watch.
-		inputs(&mut entry, counts, base, name);
 		let threaded = counts.threaded.contains(name) || base.is_some_and(|base| base.threaded.contains(name));
 		let unwatched = |side: &Counts| side.spread.contains_key(name) && !side.threaded.contains(name);
 		if threaded || !(unwatched(counts) || base.is_some_and(unwatched)) {

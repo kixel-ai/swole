@@ -82,11 +82,17 @@ const NAMES: [&[u8]; 18] = [
 /// Whether the harness has a call measured, as it says through [`swole_measuring`].
 static MEASURING: AtomicBool = AtomicBool::new(false);
 
+/// Whether the harness ever had a call measured, which a harness too old to say never does.
+static MEASURED: AtomicBool = AtomicBool::new(false);
+
 /// Marks the reads that follow as made inside a measured call, or no longer; the harness calls it
 /// around each call it counts, outside the count.
 #[unsafe(no_mangle)]
 pub extern "C" fn swole_measuring(on: bool) {
 	MEASURING.store(on, Relaxed);
+	if on {
+		MEASURED.store(true, Relaxed);
+	}
 }
 
 struct Shared<T>(UnsafeCell<T>);
@@ -165,10 +171,6 @@ impl Recorder {
 			fnv(&mut hash, part);
 			len += part.len();
 		}
-		if self.len + 1 > SLOTS / 4 * 3 {
-			self.full = true;
-			return;
-		}
 		let mut slot = hash as usize & (SLOTS - 1);
 		loop {
 			let Some(&at) = self.slots.get(slot) else {
@@ -192,6 +194,11 @@ impl Recorder {
 				return;
 			}
 			slot = (slot + 1) & (SLOTS - 1);
+		}
+		// Checked once the record is known to be new, so a repeat never fills the recorder.
+		if self.len + 1 > SLOTS / 4 * 3 {
+			self.full = true;
+			return;
 		}
 		let at = self.used;
 		let Some(room) = self.arena.get_mut(at..at + 4 + len) else {
@@ -332,10 +339,17 @@ macro_rules! reals {
 			real!($name $(@ $version)?: $ty)
 		}
 	)*
-		/// Finds every function this module forwards to, as the library loads, so a first lookup
-		/// never lands in a measured call.
+		/// Finds every function this module forwards to that libc defines, as the library loads, so
+		/// a first lookup never lands in a measured call. One an older libc lacks, such as `stat`
+		/// before glibc 2.33, no program it runs can call, so its interposer never runs.
 		pub fn prime() {
-			$(let _ = $fn();)*
+			$({
+				let name: *const c_char = concat!($name, "\0").as_ptr().cast();
+				// SAFETY: the name is NUL-terminated, and RTLD_NEXT is a handle dlsym takes.
+				if !unsafe { real!(@find name $(, $version)?) }.is_null() {
+					let _ = $fn();
+				}
+			})*
 		}
 	};
 }
@@ -729,8 +743,8 @@ fn hex(nibble: u8) -> u8 {
 ///
 /// Each line is the phase, the call, what it returned (whether a variable was set, or the error a
 /// path's call failed with, or 0), the call's flags or mode (`open`'s `O_*`, `fstatat`'s
-/// `AT_*`, `access`'s), the subject, and any detail. A trace that did not fit ends `full`
-/// instead.
+/// `AT_*`, `access`'s), the subject, and any detail. A `window` line before the last says the
+/// harness measured a call, and a trace that did not fit ends `full` instead of `end`.
 extern "C" fn flush() {
 	// SAFETY: written only by the constructor.
 	let out = unsafe { &*OUT.0.get() };
@@ -796,6 +810,9 @@ extern "C" fn flush() {
 				file.escaped(detail);
 			}
 			file.put(b"\n");
+		}
+		if MEASURED.load(Relaxed) {
+			file.put(b"window\n");
 		}
 		file.put(if recorder.full { b"full\n" } else { b"end\n" });
 	});

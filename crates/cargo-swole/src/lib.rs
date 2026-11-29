@@ -777,10 +777,10 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	// Each benchmark's samples: its count, and its details.
 	let mut samples: BTreeMap<String, Vec<(u64, Vec<Measure>)>> = BTreeMap::new();
 	// What each benchmark read, at run time over every round, and as its job was built.
-	let mut read: BTreeMap<String, (inputs::Trace, &BTreeSet<String>)> = BTreeMap::new();
+	let mut read: BTreeMap<String, (inputs::Trace, &Job)> = BTreeMap::new();
 	for (job, found) in jobs.iter().zip(&first) {
 		for found in found {
-			read.insert(found.name.clone(), (found.inputs.clone(), &job.build));
+			read.insert(found.name.clone(), (found.inputs.clone(), job));
 		}
 	}
 	for found in first.iter().flatten() {
@@ -890,6 +890,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		}
 	}
 	let mut unpinned = Vec::new();
+	let mut unwatched = Vec::new();
 	for (name, taken) in samples {
 		let details: Vec<Vec<Measure>> = taken.iter().map(|(_, details)| details.clone()).collect();
 		let mut details = median(&details).map_err(|err| format!("{name}: {err}"))?;
@@ -902,13 +903,20 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		if taken.len() > 1 {
 			counts.spread.insert(name.clone(), (taken[0], taken[taken.len() - 1]));
 		}
-		if let Some((trace, build)) = read.remove(&name) {
+		if let Some((trace, job)) = read.remove(&name) {
 			// A count taken once is exact, which a read whose cost moves with the host would belie;
 			// a sampled count's spread already stands for what moves it.
 			if taken.len() == 1 && !trace.measured.is_empty() {
 				let reads: Vec<&str> = trace.measured.iter().map(String::as_str).collect();
 				unpinned.push(format!("{name}: its measured call {}", reads.join(", and ")));
 			}
+			// swole's harness says when it measures, so the trace can tell a read inside the count;
+			// one too old to say would pass every read as setup's.
+			let harness = job.expect.is_some() && !job.codspeed;
+			if taken.len() == 1 && harness && !trace.window {
+				unwatched.push(name.clone());
+			}
+			let build = &job.build;
 			counts.files.insert(name.clone(), trace.files(dir));
 			counts.env.insert(
 				name.clone(),
@@ -919,6 +927,14 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 			);
 		}
 		counts.counts.insert(name, taken[taken.len() / 2]);
+	}
+	if !unwatched.is_empty() {
+		return Err(format!(
+			"{}\nnever said which call it measured, as a swole harness older than the runner does, so swole cannot \
+			 tell whether its count read the environment or files: update the swole dev-dependency to the runner's \
+			 version",
+			unwatched.join("\n")
+		));
 	}
 	if !unpinned.is_empty() {
 		return Err(format!(

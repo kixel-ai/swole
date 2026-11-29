@@ -18,30 +18,49 @@ pub const DIR: &str = "SWOLE_INPUTS";
 /// What one benchmark's processes read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Trace {
-	/// Each variable looked up, by name, with its value's hash, or `None` when unset: those the
-	/// harness or its launch sets left out.
-	pub env: BTreeMap<String, Option<String>>,
+	/// Each variable looked up, by name, with each value's hash it had, or `None` when unset: those
+	/// the harness or its launch sets left out.
+	pub env: BTreeMap<String, BTreeSet<Option<String>>>,
 	/// Each path read, by call, with what it found: `<call> <errno> <path>`, then a link's target
 	/// (`-> <target>`), `fopen`'s mode (`mode=<mode>`), and the call's flags or mode
 	/// (`flags=<hex>`) when not 0. A process's look at itself, under `/proc/self`, is left out.
 	pub files: BTreeSet<String>,
 	/// Each read a measured call made, as a run that fails names it.
 	pub measured: BTreeSet<String>,
+	/// Whether the harness said when it measured a call, which one too old to never does.
+	pub window: bool,
 }
 
-/// Whether a variable is one swole's harness, its launch, or Cargo's sets for the process,
-/// describing the run or the checkout rather than the host: `CARGO_MANIFEST_DIR` names where the
-/// checkout is, which no series may.
+/// Whether a variable is one swole's harness, its launch, or Cargo's sets for the process or its
+/// build, describing the run or the checkout rather than the host: `CARGO_MANIFEST_DIR` and
+/// `OUT_DIR` name where the checkout is, which no series may, and `LD_PRELOAD` names swole's own
+/// library, whose hash the fingerprint already holds.
 fn launched(name: &str) -> bool {
 	["SWOLE_", "CODSPEED_", "CARGO_"]
 		.iter()
 		.any(|prefix| name.starts_with(prefix))
+		|| name == "OUT_DIR"
+		|| name == "LD_PRELOAD"
 }
 
-/// Whether Cargo sets a variable for the build, as the launch's are, or names where the build
-/// writes, as `OUT_DIR` does.
-fn built(name: &str) -> bool {
-	launched(name) || name == "OUT_DIR"
+/// Whether Cargo gives each build script a variable, at a value of its own rather than the
+/// caller's, as cc's `provided_by_cargo` lists them.
+fn scripted(name: &str) -> bool {
+	launched(name)
+		|| [
+			"DEBUG",
+			"HOST",
+			"NUM_JOBS",
+			"OPT_LEVEL",
+			"PROFILE",
+			"RUSTC",
+			"RUSTC_LINKER",
+			"RUSTC_WORKSPACE_WRAPPER",
+			"RUSTC_WRAPPER",
+			"RUSTDOC",
+			"TARGET",
+		]
+		.contains(&name)
 }
 
 /// Whether `path` is the process's look at itself, as the harness's thread count is, not a read
@@ -76,6 +95,10 @@ impl Trace {
 		let mut ended = false;
 		for line in text.lines() {
 			match line {
+				"window" if !ended => {
+					self.window = true;
+					continue;
+				}
 				"end" => {
 					ended = true;
 					continue;
@@ -119,7 +142,7 @@ impl Trace {
 			if env {
 				if !launched(&subject) {
 					let value = (result == "1").then(|| detail.unwrap_or_default());
-					self.env.insert(subject, value);
+					self.env.entry(subject).or_default().insert(value);
 				}
 			} else if !own(&subject) {
 				let mut entry = format!("{call} {result} {subject}");
@@ -176,22 +199,49 @@ impl Trace {
 
 	/// Adds what `other`, another count of the same benchmark, read.
 	pub fn extend(&mut self, other: &Trace) {
-		self.env.extend(other.env.clone());
+		for (name, values) in &other.env {
+			self.env.entry(name.clone()).or_default().extend(values.iter().cloned());
+		}
 		self.files.extend(other.files.iter().cloned());
 		self.measured.extend(other.measured.iter().cloned());
+		self.window |= other.window;
 	}
 
-	/// Each path read, relative to `root` when under it.
+	/// Each path read, and a link's target, relative to `root` when it or under it.
 	pub fn files(&self, root: &Path) -> Vec<String> {
-		let root = format!("{}/", root.display());
+		let root = root.display().to_string();
+		let relative = |path: &str| -> String {
+			match path.strip_prefix(&root) {
+				Some("") => ".".to_owned(),
+				Some(rest) if rest.starts_with('/') => rest[1..].to_owned(),
+				_ => path.to_owned(),
+			}
+		};
 		self.files
 			.iter()
-			.map(
-				|entry| match entry.split_once(' ').and_then(|(_, rest)| rest.split_once(' ')) {
-					Some((_, path)) if path.starts_with(&root) => entry.replacen(&root, "", 1),
-					_ => entry.clone(),
-				},
-			)
+			.map(|entry| {
+				let mut fields = entry.splitn(3, ' ');
+				let (Some(call), Some(result), Some(rest)) = (fields.next(), fields.next(), fields.next()) else {
+					return entry.clone();
+				};
+				// The path, then its target, mode, or flags, each after a space, which the preload
+				// escapes within a path.
+				let (path, tail) = rest.split_once(' ').unwrap_or((rest, ""));
+				let tail = match tail.strip_prefix("-> ") {
+					Some(target) => {
+						let (target, flags) = target.split_once(' ').unwrap_or((target, ""));
+						let flags = if flags.is_empty() {
+							String::new()
+						} else {
+							format!(" {flags}")
+						};
+						format!("-> {}{flags}", relative(target))
+					}
+					None => tail.to_owned(),
+				};
+				let tail = if tail.is_empty() { tail } else { format!(" {tail}") };
+				format!("{call} {result} {}{tail}", relative(path))
+			})
 			.collect()
 	}
 }
@@ -199,8 +249,8 @@ impl Trace {
 /// The variables a benchmark's count depends on, beside the host's fingerprint.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Env {
-	/// Each variable its process looked up, with its value's hash, or `None` when unset.
-	pub run: BTreeMap<String, Option<String>>,
+	/// Each variable its process looked up, with each value's hash it had, or `None` when unset.
+	pub run: BTreeMap<String, BTreeSet<Option<String>>>,
 	/// Each variable its build read, as `NAME=value`, or `NAME` when unset.
 	pub build: BTreeSet<String>,
 }
@@ -213,10 +263,12 @@ impl Env {
 			return None;
 		}
 		let mut hash = Fnv::default();
-		for (name, value) in &self.run {
+		for (name, values) in &self.run {
 			hash.write("run");
 			hash.write(name);
-			hash.write(value.as_deref().unwrap_or("unset"));
+			for value in values {
+				hash.write(value.as_deref().unwrap_or("unset"));
+			}
 		}
 		for line in &self.build {
 			hash.write("build");
@@ -261,7 +313,7 @@ impl Units {
 					.first()
 					.and_then(Value::as_str)
 					.ok_or("cargo reported an artifact without filenames")?;
-				self.deps.insert((package, dep_info(Path::new(first))));
+				self.deps.insert((package, dep_info(Path::new(first))?));
 			}
 			Some("build-script-executed") => {
 				let out = message["out_dir"]
@@ -280,26 +332,10 @@ impl Units {
 		Ok(())
 	}
 
-	/// Each variable the units read, as `NAME=value` or `NAME` when unset: those rustc recorded
-	/// `env!` and `option_env!` reading, and those each build script told Cargo it reruns on,
-	/// at their values in `env`, the environment Cargo built in. Those Cargo sets for each unit,
-	/// and those a build script sets for its own package's, which name where the checkout is or
-	/// what the build made, are left out.
-	pub fn env(&self, env: &BTreeMap<String, String>) -> Result<BTreeSet<String>, String> {
-		let mut read = BTreeSet::new();
-		for (package, path) in &self.deps {
-			let set = self.set.get(package);
-			let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-			for line in text.lines() {
-				let Some(dep) = line.strip_prefix("# env-dep:") else {
-					continue;
-				};
-				let name = dep.split_once('=').map_or(dep, |(name, _)| name);
-				if !built(name) && !set.is_some_and(|set| set.contains(name)) {
-					read.insert(dep.to_owned());
-				}
-			}
-		}
+	/// Each variable a build script told Cargo it reruns on, but those Cargo gives every script
+	/// itself, such as `CARGO_CFG_*`, `OUT_DIR`, and `TARGET`.
+	pub fn reruns(&self) -> Result<BTreeSet<String>, String> {
+		let mut names = BTreeSet::new();
 		for path in &self.scripts {
 			let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
 			for line in text.lines() {
@@ -309,23 +345,63 @@ impl Units {
 				else {
 					continue;
 				};
-				// Cargo sets its own for each script, such as `CARGO_CFG_*` and `OUT_DIR`.
-				if built(name) {
-					continue;
+				if !scripted(name) {
+					names.insert(name.to_owned());
 				}
-				read.insert(match env.get(name) {
-					Some(value) => format!("{name}={value}"),
-					None => name.to_owned(),
-				});
 			}
+		}
+		Ok(names)
+	}
+
+	/// Each variable the units read, as `NAME=value` or `NAME` when unset: those rustc recorded
+	/// `env!` and `option_env!` reading, and `reruns`, those the build scripts rerun on, at their
+	/// values in `env`, the environment Cargo built in. Those Cargo sets for each unit, and those a
+	/// build script sets for its own package's, which name where the checkout is or what the build
+	/// made, are left out.
+	pub fn env(&self, env: &BTreeMap<String, String>, reruns: &BTreeSet<String>) -> Result<BTreeSet<String>, String> {
+		let mut read = BTreeSet::new();
+		for (package, path) in &self.deps {
+			let set = self.set.get(package);
+			let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+			for line in text.lines() {
+				let Some(dep) = line.strip_prefix("# env-dep:") else {
+					continue;
+				};
+				let name = dep.split_once('=').map_or(dep, |(name, _)| name);
+				if !launched(name) && !set.is_some_and(|set| set.contains(name)) {
+					read.insert(dep.to_owned());
+				}
+			}
+		}
+		for name in reruns {
+			read.insert(match env.get(name) {
+				Some(value) => format!("{name}={value}"),
+				None => name.clone(),
+			});
 		}
 		Ok(read)
 	}
 }
 
 /// Where rustc wrote the dep-info of the unit whose first output is `output`: beside it, named as
-/// it is less a library's `lib` and the extension.
-fn dep_info(output: &Path) -> PathBuf {
+/// it is less a library's `lib` and the extension. Cargo reports a binary or dynamic library by
+/// the link it makes to it outside `deps`, whose own dep-info lists no variable, so that one is
+/// followed to rustc's output in `deps`, the file it links.
+fn dep_info(output: &Path) -> Result<PathBuf, String> {
+	let in_deps = output
+		.parent()
+		.and_then(Path::file_name)
+		.is_some_and(|dir| dir == "deps");
+	let is_script = output
+		.file_name()
+		.and_then(|name| name.to_str())
+		.is_some_and(|name| name.starts_with("build-script-"));
+	let linked = if in_deps || is_script {
+		None
+	} else {
+		Some(linked(output)?)
+	};
+	let output = linked.as_deref().unwrap_or(output);
 	let name = output
 		.file_name()
 		.map(|name| name.to_string_lossy())
@@ -340,14 +416,49 @@ fn dep_info(output: &Path) -> PathBuf {
 			.and_then(|dir| dir.to_str())
 			.and_then(|dir| dir.rsplit_once('-'))
 	{
-		return output.with_file_name(format!("build_script_{}-{hash}.d", stem.replace('-', "_")));
+		return Ok(output.with_file_name(format!("build_script_{}-{hash}.d", stem.replace('-', "_"))));
 	}
 	let stem = match name.rsplit_once('.') {
 		Some((stem, "rlib" | "rmeta" | "so" | "a" | "dylib")) => stem.strip_prefix("lib").unwrap_or(stem),
 		Some((stem, "exe" | "dll" | "wasm")) => stem,
 		_ => &name,
 	};
-	output.with_file_name(format!("{stem}.d"))
+	Ok(output.with_file_name(format!("{stem}.d")))
+}
+
+/// The output of rustc's that `output` is a hard link to, as Cargo links each output it copies
+/// up: in `deps` beside it, or beside it for an example.
+fn linked(output: &Path) -> Result<PathBuf, String> {
+	use std::os::unix::fs::MetadataExt;
+	let meta = std::fs::metadata(output).map_err(|e| format!("cannot read {}: {e}", output.display()))?;
+	let parent = output.parent().unwrap_or(output);
+	let deps = if parent.file_name().is_some_and(|dir| dir == "examples") {
+		parent.to_owned()
+	} else {
+		parent.join("deps")
+	};
+	let stem = output
+		.file_stem()
+		.map(|name| format!("{}-", name.to_string_lossy()))
+		.unwrap_or_default();
+	let entries = std::fs::read_dir(&deps).map_err(|e| format!("cannot read {}: {e}", deps.display()))?;
+	for entry in entries {
+		let entry = entry.map_err(|e| format!("cannot read {}: {e}", deps.display()))?;
+		if !entry.file_name().to_string_lossy().starts_with(&stem) {
+			continue;
+		}
+		let found = entry
+			.metadata()
+			.map_err(|e| format!("cannot read {}: {e}", entry.path().display()))?;
+		if (found.dev(), found.ino()) == (meta.dev(), meta.ino()) {
+			return Ok(entry.path());
+		}
+	}
+	Err(format!(
+		"cargo reported {}, which links no output of rustc's in {}, so swole cannot read the variables its build read",
+		output.display(),
+		deps.display()
+	))
 }
 
 #[cfg(test)]
@@ -367,25 +478,40 @@ mod tests {
 				 setup open 0 524288 /work/fixtures/a\\x20b.bin\n\
 				 setup fopen 0 0 /work/conf r\n\
 				 setup statx 2 0 /work/missing\n\
-				 setup readlink 0 0 /work/link target\n\
+				 setup readlink 0 0 /work/link /work/target\n\
+				 setup opendir 0 0 /work\n\
+				 setup getenv 1 0 LD_PRELOAD 0000000000000003\n\
+				 setup getenv 1 0 OUT_DIR 0000000000000004\n\
+				 setup getenv 0 0 RUST_LOG\n\
+				 setup getenv 1 0 RUST_LOG 0000000000000005\n\
 				 measured getenv 0 0 HOME\n\
 				 measured stat 0 0 /etc/hosts\n\
+				 window\n\
 				 end\n",
 			)
 			.unwrap();
 		assert_eq!(
 			trace.env,
 			BTreeMap::from([
-				("HOME".to_owned(), None),
-				("OPENSSL_ia32cap".to_owned(), Some("00000000000000ff".to_owned())),
-				("RUST_MIN_STACK".to_owned(), None),
+				("HOME".to_owned(), BTreeSet::from([None])),
+				(
+					"OPENSSL_ia32cap".to_owned(),
+					BTreeSet::from([Some("00000000000000ff".to_owned())])
+				),
+				(
+					"RUST_LOG".to_owned(),
+					BTreeSet::from([None, Some("0000000000000005".to_owned())])
+				),
+				("RUST_MIN_STACK".to_owned(), BTreeSet::from([None])),
 			])
 		);
+		assert!(trace.window);
 		assert_eq!(
 			trace.files(Path::new("/work")),
 			[
 				"fopen 0 conf mode=r",
 				"open 0 fixtures/a b.bin flags=0x80000",
+				"opendir 0 .",
 				"readlink 0 link -> target",
 				"stat 0 /etc/hosts",
 				"statx 2 missing"
@@ -413,7 +539,7 @@ mod tests {
 		assert_eq!(none.hash(), None);
 		assert_eq!(none.label("x86_64-0123456789ab"), "x86_64-0123456789ab");
 		let set = |value: Option<&str>| Env {
-			run: BTreeMap::from([("A".to_owned(), value.map(str::to_owned))]),
+			run: BTreeMap::from([("A".to_owned(), BTreeSet::from([value.map(str::to_owned)]))]),
 			build: BTreeSet::new(),
 		};
 		let built = |line: &str| Env {
@@ -448,7 +574,24 @@ mod tests {
 				"/t/build/foo-0a/build_script_main-0a.d",
 			),
 		] {
-			assert_eq!(dep_info(Path::new(output)), Path::new(dep), "{output}");
+			assert_eq!(dep_info(Path::new(output)).unwrap(), Path::new(dep), "{output}");
 		}
+	}
+
+	#[test]
+	fn follows_an_output_cargo_copied_up_to_the_one_in_deps() {
+		// Beside the test's own executable, in the build's target directory.
+		let exe = std::env::current_exe().unwrap();
+		let dir = exe.with_file_name(format!("swole-uplift-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(dir.join("deps")).unwrap();
+		std::fs::write(dir.join("deps/libfoo-0a.so"), "new").unwrap();
+		// An older build's, which the link no longer names.
+		std::fs::write(dir.join("deps/libfoo-0b.so"), "old").unwrap();
+		std::fs::hard_link(dir.join("deps/libfoo-0a.so"), dir.join("libfoo.so")).unwrap();
+		std::fs::write(dir.join("unlinked"), "").unwrap();
+		assert_eq!(dep_info(&dir.join("libfoo.so")).unwrap(), dir.join("deps/foo-0a.d"));
+		assert!(dep_info(&dir.join("unlinked")).is_err());
+		std::fs::remove_dir_all(&dir).unwrap();
 	}
 }
