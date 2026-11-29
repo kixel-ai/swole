@@ -749,6 +749,11 @@ fn table(before: &Counts, after: &Counts) -> Result<(String, Vec<(String, bool)>
 					}
 				}
 				let impact = if moved { moved_impact } else { held_impact };
+				// Both sides count under one environment, so their counts compare, but a benchmark
+				// that reads other variables on one side counts in another series.
+				if before.label(name) != after.label(name) {
+					change += ", environment changed";
+				}
 				let cause = regressed
 					.then(|| crate::diagnose::cause(base.get(name)?, head.get(name)?, None))
 					.flatten();
@@ -863,6 +868,8 @@ mod tests {
 			details: BTreeMap::new(),
 			functions: BTreeMap::new(),
 			throughput: BTreeMap::new(),
+			env: BTreeMap::new(),
+			files: BTreeMap::new(),
 		}
 	}
 

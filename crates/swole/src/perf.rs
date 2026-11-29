@@ -407,6 +407,26 @@ pub fn started() -> Option<u64> {
 	started.map(|f| f())
 }
 
+/// Tells swole's preload whether a measured call runs, so it marks the environment and filesystem
+/// reads it sees meanwhile as the call's; without the preload, or with the one that only counts
+/// threads, there is none to tell.
+pub fn measuring(on: bool) {
+	static MEASURING: std::sync::OnceLock<Option<extern "C" fn(bool)>> = std::sync::OnceLock::new();
+	let measuring = *MEASURING.get_or_init(|| {
+		// SAFETY: the name is a C string; RTLD_DEFAULT searches every loaded library.
+		let symbol = unsafe { dlsym(RTLD_DEFAULT, c"swole_measuring".as_ptr()) };
+		if symbol.is_null() {
+			None
+		} else {
+			// SAFETY: the preload defines the symbol as a function of this signature.
+			Some(unsafe { std::mem::transmute::<*mut std::ffi::c_void, extern "C" fn(bool)>(symbol) })
+		}
+	});
+	if let Some(measuring) = measuring {
+		measuring(on);
+	}
+}
+
 /// How many threads the process has now.
 pub fn threads() -> Result<usize, String> {
 	let tasks = std::fs::read_dir("/proc/self/task").map_err(|e| format!("cannot list /proc/self/task: {e}"))?;
