@@ -126,8 +126,8 @@ impl Throughput {
 				// A call's allocations sum over it as a count does; the most it held at once does not.
 				("alloc_count", "allocations", true) => "allocations/byte",
 				("alloc_count", "allocations", false) => "allocations/item",
-				("alloc_bytes", "bytes", true) => "bytes/byte",
-				("alloc_bytes", "bytes", false) => "bytes/item",
+				("alloc_bytes" | crate::heap::RETAINED_BYTES, "bytes", true) => "bytes/byte",
+				("alloc_bytes" | crate::heap::RETAINED_BYTES, "bytes", false) => "bytes/item",
 				_ => continue,
 			};
 			let mut derived = Measure::new(&format!("{}/{per}", measure.name), measure.value / amount, unit);
@@ -182,11 +182,15 @@ impl File {
 	/// `counts` as one sample of the run's own commit: each series `counter` writes, of each
 	/// benchmark, and its allocations, when it has them.
 	pub fn counts(counts: &Counts, counter: &Counter) -> Result<Self, String> {
-		let series = counter.series(&counts.fingerprint);
 		let mut units = BTreeMap::new();
 		let allocs = crate::heap::fingerprint(&counts.fingerprint, true);
 		let mut values = BTreeMap::new();
 		for (name, details) in &counts.details {
+			// Each benchmark's series carry the hash of the variables it read beside the host's.
+			let env = counts.env.get(name).cloned().unwrap_or_default();
+			let series = counter.series(&env.label(&counts.fingerprint));
+			units.extend(series.iter().map(|(_, measure, unit)| (measure.clone(), *unit)));
+			let allocs = env.label(&allocs);
 			let mut measures = BTreeMap::new();
 			for (detail, measure, _) in &series {
 				let found = details
@@ -201,7 +205,6 @@ impl File {
 			}
 			values.insert(name.clone(), measures);
 		}
-		units.extend(series.into_iter().map(|(_, measure, unit)| (measure, unit)));
 		Ok(Self {
 			units,
 			samples: vec![Sample { commit: None, values }],
@@ -266,12 +269,13 @@ impl File {
 	}
 }
 
-/// A count, which is whole, as a JSON number.
+/// A count, which is whole, as a JSON number: negative only for a net change, as
+/// `retained_bytes`.
 fn whole(value: f64) -> Result<Number, String> {
-	if value.fract() != 0.0 || !(0.0..9e15).contains(&value) {
+	if value.fract() != 0.0 || value.abs() >= 9e15 {
 		return Err(format!("{value} is not a count"));
 	}
-	Ok((value as u64).into())
+	Ok((value as i64).into())
 }
 
 /// Writes `text` at `path`, creating its directory.
@@ -359,6 +363,18 @@ pub fn report(counts: &Counts, base: Option<&Counts>, counter: &Counter, sha: Op
 		if let Some(head) = point(counts, name) {
 			entry.insert("head".to_owned(), head);
 		}
+		let sites = |side: &Counts| side.sites.get(name).map(crate::sites::report);
+		let mut found = Map::new();
+		if let Some(base) = base.and_then(sites) {
+			found.insert("base".to_owned(), base);
+		}
+		if let Some(head) = sites(counts) {
+			found.insert("head".to_owned(), head);
+		}
+		if !found.is_empty() {
+			entry.insert("alloc_sites".to_owned(), Value::Object(found));
+		}
+		inputs(&mut entry, counts, base, name);
 		// Known only where a side saw another thread, or every side watched: a count sampled but
 		// never seen threaded is one swole could not watch.
 		let threaded = counts.threaded.contains(name) || base.is_some_and(|base| base.threaded.contains(name));
@@ -369,6 +385,48 @@ pub fn report(counts: &Counts, base: Option<&Counts>, counter: &Counter, sha: Op
 		benchmarks.insert(name.clone(), entry);
 	}
 	Report::new(counter.mode(), &counts.fingerprint, &counts.host, sha, benchmarks)
+}
+
+/// What `name` read of its host into its report `entry`: the head's, or the base's when the head
+/// lacks it, with the base's hash beside when the two differ.
+fn inputs(entry: &mut Map<String, Value>, head: &Counts, base: Option<&Counts>, name: &str) {
+	let side = if head.counts.contains_key(name) {
+		head
+	} else {
+		match base {
+			Some(base) => base,
+			None => return,
+		}
+	};
+	let env = side.env.get(name).cloned().unwrap_or_default();
+	entry.insert("env".to_owned(), env.hash().into());
+	if let Some(base) = base.filter(|base| base.counts.contains_key(name) && !std::ptr::eq(*base, side)) {
+		let before = base.env.get(name).cloned().unwrap_or_default();
+		if before != env {
+			entry.insert("base_env".to_owned(), before.hash().into());
+		}
+	}
+	if !env.run.is_empty() {
+		entry.insert(
+			"variables".to_owned(),
+			env.run.keys().cloned().collect::<Vec<_>>().into(),
+		);
+	}
+	if !env.build.is_empty() {
+		// Names alone: a value may be a secret.
+		let names: BTreeSet<&str> = env
+			.build
+			.iter()
+			.map(|line| line.split_once('=').map_or(line.as_str(), |(name, _)| name))
+			.collect();
+		entry.insert(
+			"build_variables".to_owned(),
+			names.into_iter().collect::<Vec<_>>().into(),
+		);
+	}
+	if let Some(files) = side.files.get(name).filter(|files| !files.is_empty()) {
+		entry.insert("files".to_owned(), files.clone().into());
+	}
 }
 
 /// A measure's value as JSON: a whole number as one, else five significant digits, more than any
@@ -426,10 +484,24 @@ pub fn change(
 ) -> String {
 	// A base that may be zero has no percentage change, only an absolute one.
 	let maybe_zero = base == 0.0 || base_spread.is_some_and(|(least, most)| least <= 0.0 && 0.0 <= most);
-	let change = if !maybe_zero {
-		format!("{:+.2}%", (head - base) / base * 100.0)
-	} else if base_spread.is_some() || head_spread.is_some() {
-		// No percentage grows from zero, but a sampled zero still moves by some amount.
+	if !maybe_zero {
+		return verdict(
+			format!("{:+.2}%", (head - base) / base * 100.0),
+			base_spread,
+			head_spread,
+		);
+	}
+	difference((base, base_spread), (head, head_spread))
+}
+
+/// A change from `base` to `head` as their difference, as a table shows a change from zero, or of
+/// a measure that may be negative, whose percentage would read backwards: with a spread on either
+/// side, the least and most its spreads allow.
+fn difference(
+	(base, base_spread): (f64, Option<(f64, f64)>),
+	(head, head_spread): (f64, Option<(f64, f64)>),
+) -> String {
+	let change = if base_spread.is_some() || head_spread.is_some() {
 		let (base_least, base_most) = base_spread.unwrap_or((base, base));
 		let (head_least, head_most) = head_spread.unwrap_or((head, head));
 		format!(
@@ -479,15 +551,18 @@ fn held(base: &Measure, head: &Measure) -> bool {
 	let delta = (head.value - base.value).abs();
 	match head.unit {
 		"%" => delta < 0.005,
-		_ if base.value == 0.0 => delta == 0.0,
+		_ if base.value == 0.0 || crate::heap::signed(&head.name) => delta == 0.0,
 		_ => delta / base.value.abs() < 0.00005,
 	}
 }
 
-/// `value` with its sign, whole when it is, else to three decimals.
+/// `value` with its sign, whole when it is, else to three decimals, or in scientific notation when
+/// three decimals would show it as zero.
 fn signed(value: f64) -> String {
 	if value.fract() == 0.0 {
 		format!("{value:+}")
+	} else if value.abs() < 0.0005 {
+		format!("{value:+.2e}")
 	} else {
 		format!("{value:+.3}")
 	}
@@ -682,6 +757,9 @@ pub fn details(
 								// A paired rate's change is the one its pairing gives.
 								Some(rate) => format!("{:+.2}%", rate * 100.0),
 								None if unit == "%" => points((b.value, b.spread), (a.value, a.spread)),
+								None if crate::heap::signed(measure) => {
+									difference((b.value, b.spread), (a.value, a.spread))
+								}
 								None => change((b.value, b.spread), (a.value, a.spread)),
 							}
 						}
@@ -773,7 +851,10 @@ mod tests {
 				.map(|(name, ir)| ((*name).to_owned(), details(*ir)))
 				.collect(),
 			functions: Default::default(),
+			sites: Default::default(),
 			throughput: Default::default(),
+			env: Default::default(),
+			files: Default::default(),
 		}
 	}
 
@@ -956,6 +1037,39 @@ mod tests {
 		);
 		assert!(change(sampled(10.0, None), sampled(20.0, Some((19.0, 21.0)))).ends_with("| ~+100.00% |"));
 		assert!(change(sampled(10.0, None), sampled(20.0, None)).ends_with("| +100.00% |"));
+
+		// Retained bytes, which may be negative, change by their signed difference in bytes,
+		// never a percentage, which across or below zero reads backwards.
+		let retained = |value: f64, spread: Option<(f64, f64)>| {
+			let mut measure = Measure::new("retained_bytes", value, "bytes");
+			measure.spread = spread;
+			BTreeMap::from([("a".to_owned(), vec![measure])])
+		};
+		assert_eq!(
+			change(retained(-1024.0, None), retained(-512.0, None)),
+			"| a | retained_bytes | -1024 bytes | -512 bytes | +512 |"
+		);
+		assert!(change(retained(-100.0, None), retained(100.0, None)).ends_with("| +200 |"));
+		assert!(change(retained(1000.0, None), retained(1001.0, None)).ends_with("| +1 |"));
+		// A per-item change too small for three decimals still shows.
+		let per_item = |value: f64| {
+			BTreeMap::from([(
+				"a".to_owned(),
+				vec![Measure::new("retained_bytes/item", value, "bytes/item")],
+			)])
+		};
+		assert!(change(per_item(0.0064), per_item(0.0068)).ends_with("| +4.00e-4 |"));
+		assert!(
+			change(retained(-8.0, Some((-16.0, 0.0))), retained(8.0, Some((4.0, 12.0))))
+				.ends_with("| +16 (+4 to +28) (beyond spread) |")
+		);
+		// One that held is left out, but any byte it moved is not.
+		let moved = |base, head| {
+			let pick = Pick::new(vec![("a".to_owned(), true)], false, false);
+			details(Some(&base), &head, &BTreeMap::new(), &pick).contains("retained_bytes")
+		};
+		assert!(moved(retained(1e6, None), retained(1e6 + 1.0, None)));
+		assert!(!moved(retained(-1e6, None), retained(-1e6, None)));
 	}
 
 	#[test]
@@ -993,8 +1107,12 @@ mod tests {
 		let mut expected = Measure::new("alloc_count/item", 2.0, "allocations/item");
 		expected.spread = Some((1.0, 3.0));
 		assert_eq!(
-			Throughput::Items(4).measures(&[allocs, Measure::new("peak_live_bytes", 64.0, "bytes")]),
-			[expected]
+			Throughput::Items(4).measures(&[
+				allocs,
+				Measure::new("peak_live_bytes", 64.0, "bytes"),
+				Measure::new("retained_bytes", -64.0, "bytes"),
+			]),
+			[expected, Measure::new("retained_bytes/item", -16.0, "bytes/item")]
 		);
 		let declared =
 			Throughput::declared("own\nswole throughput bytes 8 a[1 2]\nswole throughput bytes 8 a[1 2]\n").unwrap();

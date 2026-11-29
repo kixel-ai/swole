@@ -19,8 +19,8 @@ use std::process::{Command, Stdio};
 use cargo_platform::{Cfg, CfgExpr};
 use serde_json::Value;
 
-use crate::Job;
 use crate::fingerprint::HostFlags;
+use crate::{Job, inputs};
 
 /// The cfg CodSpeed's compatibility crates take to run each benchmark once around its hooks.
 const CFG: &str = "--cfg=codspeed";
@@ -369,6 +369,8 @@ struct Listed {
 struct Discovered {
 	root: PathBuf,
 	listed: Vec<Listed>,
+	/// Each variable the build read, as [`inputs::Units::env`] names it.
+	read: BTreeSet<String>,
 	/// The rustflags the host gave the build, which the benchmarks' counts depend on.
 	rustflags: HostFlags,
 }
@@ -381,12 +383,13 @@ fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 	let args = how.args;
 	let workspace = workspace_root(dir, args)?;
 	let root = codspeed_root(&workspace)?;
-	let (targets, rustflags) = build(dir, args, &workspace)?;
+	let (targets, read, rustflags) = build(dir, args, &workspace)?;
 	if targets.is_empty() {
 		eprintln!("swole: cargo built no benchmark target");
 		return Ok(Discovered {
 			root,
 			listed: Vec::new(),
+			read,
 			rustflags,
 		});
 	}
@@ -435,6 +438,7 @@ fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 	Ok(Discovered {
 		root,
 		listed: found,
+		read,
 		rustflags,
 	})
 }
@@ -445,6 +449,7 @@ pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
 	let Discovered {
 		root,
 		listed,
+		read,
 		rustflags,
 	} = discover(dir, how)?;
 	let mut jobs = Vec::new();
@@ -463,6 +468,9 @@ pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
 				command,
 				expect: Some(name),
 				codspeed: harness == Harness::CodSpeed,
+				// Cargo's messages carry no unit's dependencies, so every variable the build read
+				// is each benchmark's.
+				build: read.clone(),
 				rustflags: rustflags.clone(),
 			});
 		}
@@ -617,6 +625,30 @@ pub fn members(dir: &Path, args: &[String]) -> Result<Members, String> {
 		dependencies,
 		legacy,
 	})
+}
+
+/// The crates of the workspace the build `args` select from `dir`, as rustc names them in its
+/// symbols: each target of each member, a `-` in its name a `_`.
+pub fn crates(dir: &Path, args: &[String]) -> Result<BTreeSet<String>, String> {
+	let out = workspace(dir, args, &["metadata", "--format-version", "1", "--no-deps"])?;
+	let metadata: Value =
+		serde_json::from_slice(&out).map_err(|e| format!("cargo metadata printed something not JSON: {e}"))?;
+	let mut crates = BTreeSet::new();
+	for package in metadata["packages"]
+		.as_array()
+		.ok_or("cargo metadata listed no packages")?
+	{
+		for target in package["targets"]
+			.as_array()
+			.ok_or("cargo metadata listed a package without targets")?
+		{
+			let name = target["name"]
+				.as_str()
+				.ok_or("cargo metadata listed a target without a name")?;
+			crates.insert(name.replace('-', "_"));
+		}
+	}
+	Ok(crates)
 }
 
 /// The stdout of `cargo <command>` on the workspace the build `args` select from `dir`: their
@@ -814,6 +846,27 @@ fn sets_per(table: &toml::Table, name: &str, key: &str) -> bool {
 		.get(name)
 		.and_then(toml::Value::as_table)
 		.is_some_and(|tables| tables.values().any(|table| table.get(key).is_some()))
+}
+
+/// Where Cargo's configuration sets an `[env]` entry for any of `names`, which Cargo gives build
+/// scripts by its own precedence and options (`force`, `relative`), refused rather than
+/// re-implemented.
+fn configured_env(
+	dir: &Path,
+	args: &[String],
+	env: &BTreeMap<String, String>,
+	names: &BTreeSet<String>,
+) -> Result<Option<String>, String> {
+	let config = config(dir, args, env)?;
+	Ok(config.files.iter().chain(&config.cli).find_map(|source| {
+		let set = source
+			.table
+			.get("env")
+			.and_then(toml::Value::as_table)?
+			.keys()
+			.find(|name| names.contains(*name))?;
+		Some(format!("{}'s [env] {set}", source.name))
+	}))
 }
 
 /// Where Cargo's configuration sets a runner, for any target, if anywhere: which targets a build
@@ -1096,13 +1149,11 @@ pub fn manifest_path(args: &[String]) -> Option<&str> {
 	None
 }
 
-/// The benchmark targets a build made, each with how Cargo launches it.
-type Targets = Vec<(Target, Launch)>;
-
 /// Builds every benchmark target with CodSpeed's cfg, as `cargo codspeed build` does, and
 /// returns each with how Cargo launches it: `cargo bench` runs each through this executable as
-/// its runner, which records the launch rather than running it.
-fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<(Targets, HostFlags), String> {
+/// its runner, which records the launch rather than running it. And each variable the build read,
+/// as [`inputs::Units::env`] names it, and the rustflags the host gave it.
+fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String> {
 	let exe = crate::perf::helper()?;
 	let exe = exe.to_str().ok_or("swole's own path is not UTF-8")?;
 	// A launch's environment holds whatever secrets the caller exported, so it goes to a
@@ -1145,12 +1196,14 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<(Targets, Host
 	eprintln!("swole: building benchmarks in {}", dir.display());
 	let mut child = cargo.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
 	let stdout = child.stdout.take().expect("stdout is piped");
+	let mut units = inputs::Units::default();
 	let built = (|| {
 		let mut targets = Vec::new();
 		for line in BufReader::new(stdout).lines() {
 			let line = line.map_err(|e| format!("cannot read cargo's output: {e}"))?;
 			let message: Value =
 				serde_json::from_str(&line).map_err(|e| format!("cargo printed a line not JSON ({e}): {line}"))?;
+			units.note(&message)?;
 			if let Some(target) = bench(&message)? {
 				targets.push(target);
 			}
@@ -1182,7 +1235,15 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<(Targets, Host
 			);
 		}
 	}
-	let targets = built
+	let reruns = units.reruns()?;
+	if let Some(source) = configured_env(dir, args, &env, &reruns)? {
+		return Err(format!(
+			"{source} sets a variable a build script reruns on, whose value swole cannot tell from Cargo's \
+			 configuration: export it instead, so swole hashes it into each benchmark's series"
+		));
+	}
+	let read = units.env(&env, &reruns)?;
+	let built = built
 		.into_iter()
 		.map(|target| {
 			let launch = launches.remove(&target.executable).ok_or(format!(
@@ -1206,8 +1267,8 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<(Targets, Host
 			}
 			Ok((target, launch))
 		})
-		.collect::<Result<Vec<_>, String>>()?;
-	Ok((targets, rustflags))
+		.collect::<Result<_, String>>()?;
+	Ok((built, read, rustflags))
 }
 
 /// The benchmark target a cargo message reports built, if it reports one.
@@ -1231,6 +1292,10 @@ fn bench(message: &Value) -> Result<Option<Target>, String> {
 	let executable = PathBuf::from(field(&message["executable"], "an executable")?);
 	Ok(Some(Target { name, executable }))
 }
+
+/// The benchmark targets a build made, each with how Cargo launches it, the variables it read,
+/// and the rustflags the host gave it.
+type Built = (Vec<(Target, Launch)>, BTreeSet<String>, HostFlags);
 
 /// What `target` is written with and the benchmarks it runs, as it names them when nothing
 /// measures it, or `None` when it ran none.
@@ -1437,6 +1502,17 @@ mod tests {
 		let key = "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER";
 		let found = runner(&BTreeMap::from([(key.to_owned(), "w".to_owned())]));
 		assert_eq!(found, Some(format!("the environment's {key}")));
+		std::fs::remove_file(&config).unwrap();
+
+		// An `[env]` entry for a variable a build script reruns on, and only such a one.
+		let reruns = BTreeSet::from(["AWS_LC_SYS_NO_JITTER_ENTROPY".to_owned()]);
+		let env_set = |text: &str| {
+			std::fs::write(&config, text).unwrap();
+			configured_env(&inner, &[], &env, &reruns).unwrap()
+		};
+		let found = env_set("[env]\nAWS_LC_SYS_NO_JITTER_ENTROPY = { value = \"1\", force = true }\n").unwrap();
+		assert!(found.ends_with("'s [env] AWS_LC_SYS_NO_JITTER_ENTROPY"), "{found}");
+		assert_eq!(env_set("[env]\nUNREAD = \"1\"\n"), None);
 		std::fs::remove_file(&config).unwrap();
 
 		// An include cycle is refused rather than followed forever.
