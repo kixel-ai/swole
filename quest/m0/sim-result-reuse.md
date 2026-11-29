@@ -14,10 +14,6 @@ Plain `swole sim` and `swole quick` reuse a previous local result for a selected
 - Validate executable and loaded code identity, launch options, the mode fingerprint, and all setup inputs and runtime fixtures recorded by `preload.so` (including missing-path observations and directory memberships). Cache complete successful results only. Treat the two sides of a comparison independently and require all data requested by the caller, including Callgrind attribution and footprints when applicable.
 - Report reuse and fresh measurements alongside the selected scope. Preserve output and error semantics on a hit. Verify a warm exact `sim` hit and a warm single-threaded `quick` hit against fresh runs, a miss on changed inputs or fingerprint, `--no-cache` bypass, and fresh sampling for threaded cases. Measure Callgrind/perf launches and end-to-end time on repeated runs.
 
-## Required
-
-- [Unify build flags and workspace path remapping](/quest/m0/unified-build-flags.md) - produces path-reproducible benchmark binaries across worktrees and modes
-
 ## Related
 
 - [Diff-scoped benchmark selection and Callgrind footprint ordering](/quest/m0/diff-selection.md) - selects the benchmarks whose results are needed

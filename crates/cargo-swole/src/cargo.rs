@@ -217,12 +217,101 @@ fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> {
 	Ok(launches)
 }
 
+/// Where the workspace's path is recorded as, whichever checkout built it, so a binary's bytes
+/// and debuginfo do not move with the path. It is the name mbx's own remap of the workspace root
+/// gives it, which comes after ours where a host turns that on, so a host with it and one without
+/// build the same bytes.
+const WORKSPACE: &str = "${workspace}";
+
+/// The rustc flags every benchmark of every mode builds with after the environment's, so one
+/// build serves them all: the cfg CodSpeed's crates take, and the symbols and debuginfo a profile
+/// names inlined functions by (`line-tables-only` drops the function entries that hold an inlined
+/// frame's name), which leave the code it times as it is, kept whatever its Cargo profile strips
+/// and the environment sets. As flags rather than the profile's settings, they leave what Cargo
+/// tells build scripts of the profile, such as `DEBUG`, as it is.
+const FLAGS: &[&str] = &[CFG, "-Cdebuginfo=limited", "-Cstrip=none"];
+
+/// The flags that record the workspace at `root` as [`WORKSPACE`] in everything rustc writes, so
+/// binaries built from two checkout paths are the same bytes: one for the path Cargo names it by
+/// and one for its canonical path, where they differ. Paths outside the workspace, such as a
+/// registry's under Cargo's home, and what a build script bakes in with `env!`, stay as they are.
+pub(crate) fn remap(root: &Path) -> Result<Vec<String>, String> {
+	let canonical = root
+		.canonicalize()
+		.map_err(|e| format!("cannot resolve {}: {e}", root.display()))?;
+	let mut flags = Vec::new();
+	for path in [root, canonical.as_path()] {
+		let path = path.to_str().ok_or("the workspace's path is not UTF-8")?;
+		let flag = format!("--remap-path-prefix={path}={WORKSPACE}");
+		if !flags.contains(&flag) {
+			flags.push(flag);
+		}
+	}
+	Ok(flags)
+}
+
+/// The rustflags a build gives Cargo, around those the environment sets.
+pub(crate) struct Flags {
+	/// Flags before the environment's, which they give way to: rustc takes the last remap that
+	/// matches a path, so a remap here is only a default the caller's own overrides.
+	pub fallback: Vec<String>,
+	/// Flags after the environment's, which they override: rustc takes the last of a codegen flag
+	/// given twice.
+	pub last: Vec<String>,
+}
+
+impl Flags {
+	/// The flags in the order rustc reads them, around the environment's `env`.
+	fn around(&self, env: Vec<String>) -> Vec<String> {
+		[self.fallback.clone(), env, self.last.clone()].concat()
+	}
+}
+
+/// Gives `cargo` the rustflags `flags` around those the environment sets: Cargo takes one source
+/// of rustflags and ignores the rest, so they join the environment's, or else are the only flags
+/// there are. A config that sets its own is refused before anything builds, rather than one
+/// source silently replacing another.
+///
+/// Every flag goes in `CARGO_ENCODED_RUSTFLAGS`, which splits on `\x1f` instead of spaces, since
+/// a path with a space would otherwise split a remap in two.
+pub(crate) fn rustflags(
+	cargo: &mut Command,
+	dir: &Path,
+	args: &[String],
+	env: &BTreeMap<String, String>,
+	flags: &Flags,
+) -> Result<(), String> {
+	let existing: Vec<String> = if let Ok(existing) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
+		existing
+			.split('\x1f')
+			.filter(|flag| !flag.is_empty())
+			.map(str::to_owned)
+			.collect()
+	} else if let Ok(existing) = std::env::var("RUSTFLAGS") {
+		// As Cargo splits it: on spaces only, so a tab or newline inside a flag stays in it.
+		existing
+			.split(' ')
+			.map(str::trim)
+			.filter(|flag| !flag.is_empty())
+			.map(str::to_owned)
+			.collect()
+	} else {
+		if let Some(source) = configured(dir, args, env, Key::Rustflags)? {
+			return Err(format!(
+				"{source} sets rustflags, which the flags swole builds with would replace or be replaced by: \
+				 set RUSTFLAGS to the flags the build needs, and swole adds its own to them"
+			));
+		}
+		Vec::new()
+	};
+	cargo.env("CARGO_ENCODED_RUSTFLAGS", flags.around(existing).join("\x1f"));
+	Ok(())
+}
+
 /// How to build a workspace's benchmarks.
 pub struct Build<'a> {
 	/// What to pass `cargo bench`.
 	pub args: &'a [String],
-	/// Flags rustc takes after the profile's own, beside the cfg CodSpeed's crates take.
-	pub rustflags: &'a [&'a str],
 }
 
 /// A benchmark target that lists benchmarks, and what it is written with.
@@ -239,8 +328,9 @@ struct Listed {
 /// measures the jobs fails a run left with no benchmark.
 fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>, BTreeSet<String>), String> {
 	let args = how.args;
-	let root = codspeed_root(&workspace_root(dir, args)?)?;
-	let (targets, read) = build(dir, args, how.rustflags)?;
+	let workspace = workspace_root(dir, args)?;
+	let root = codspeed_root(&workspace)?;
+	let (targets, read) = build(dir, args, &workspace)?;
 	if targets.is_empty() {
 		eprintln!("swole: cargo built no benchmark target");
 		return Ok((root, Vec::new(), read));
@@ -689,7 +779,7 @@ pub fn manifest_path(args: &[String]) -> Option<&str> {
 /// returns each with how Cargo launches it: `cargo bench` runs each through this executable as
 /// its runner, which records the launch rather than running it. And each variable the build read,
 /// as [`inputs::Units::env`] names it.
-fn build(dir: &Path, args: &[String], rustflags: &[&str]) -> Result<Built, String> {
+fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String> {
 	let exe = crate::perf::helper()?;
 	let exe = exe.to_str().ok_or("swole's own path is not UTF-8")?;
 	// A launch's environment holds whatever secrets the caller exported, so it goes to a
@@ -724,30 +814,11 @@ fn build(dir: &Path, args: &[String], rustflags: &[&str]) -> Result<Built, Strin
 		cargo.arg("--benches");
 	}
 	cargo.args(args).current_dir(dir).stdout(Stdio::piped());
-	// Cargo takes one source of rustflags and ignores the rest, so the cfg joins the flags the
-	// environment sets, or else is the only flags there are: a config that sets its own is
-	// refused before anything builds, rather than one source silently replacing another.
-	// Rustc takes the last of a codegen flag given twice, so these follow the profile's.
-	let ours: Vec<&str> = std::iter::once(CFG).chain(rustflags.iter().copied()).collect();
-	if let Ok(flags) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
-		let ours = ours.join("\x1f");
-		let flags = if flags.is_empty() {
-			ours
-		} else {
-			format!("{flags}\x1f{ours}")
-		};
-		cargo.env("CARGO_ENCODED_RUSTFLAGS", flags);
-	} else if let Ok(flags) = std::env::var("RUSTFLAGS") {
-		cargo.env("RUSTFLAGS", format!("{flags} {}", ours.join(" ")));
-	} else {
-		if let Some(source) = configured(dir, args, &env, Key::Rustflags)? {
-			return Err(format!(
-				"{source} sets rustflags, which the cfg CodSpeed's crates take would replace or be replaced by: \
-				 set RUSTFLAGS to the flags the build needs, and swole adds the cfg to them"
-			));
-		}
-		cargo.env("CARGO_ENCODED_RUSTFLAGS", ours.join("\x1f"));
-	}
+	let flags = Flags {
+		fallback: remap(workspace)?,
+		last: FLAGS.iter().map(|flag| (*flag).to_owned()).collect(),
+	};
+	rustflags(&mut cargo, dir, args, &env, &flags)?;
 	eprintln!("swole: building benchmarks in {}", dir.display());
 	let mut child = cargo.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
 	let stdout = child.stdout.take().expect("stdout is piped");
@@ -896,6 +967,39 @@ fn ran(stdout: &str) -> Result<Option<(Harness, Vec<String>)>, String> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn remaps_the_workspace_by_each_path_it_goes_by() {
+		let dir = std::env::temp_dir().join(format!("swole-remap-{}", std::process::id()));
+		let real = dir.join("a real dir");
+		std::fs::create_dir_all(&real).unwrap();
+		let link = dir.join("link");
+		std::os::unix::fs::symlink(&real, &link).unwrap();
+		let canonical = real.canonicalize().unwrap();
+		let flag = |path: &Path| format!("--remap-path-prefix={}={WORKSPACE}", path.display());
+		assert_eq!(remap(&link).unwrap(), [flag(&link), flag(&canonical)]);
+		assert_eq!(remap(&canonical).unwrap(), [flag(&canonical)]);
+		assert!(remap(&dir.join("gone")).is_err());
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn orders_flags_so_the_callers_remaps_win_and_swoles_codegen_does() {
+		let strings = |flags: &[&str]| flags.iter().map(|f| (*f).to_owned()).collect::<Vec<_>>();
+		let flags = Flags {
+			fallback: strings(&["--remap-path-prefix=/w/p=/workspace"]),
+			last: strings(&["-Cdebuginfo=limited"]),
+		};
+		assert_eq!(
+			flags.around(strings(&["--remap-path-prefix=/w=/src", "-Cdebuginfo=2"])),
+			strings(&[
+				"--remap-path-prefix=/w/p=/workspace",
+				"--remap-path-prefix=/w=/src",
+				"-Cdebuginfo=2",
+				"-Cdebuginfo=limited"
+			])
+		);
+	}
 
 	#[test]
 	fn lists_each_benchmark_a_target_ran() {
