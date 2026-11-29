@@ -148,13 +148,15 @@ pub(crate) struct Reuse {
 /// differs per run, a trace's directory and the launch's padding, and what the fingerprint holds,
 /// the preload, is left out.
 fn launched(name: &str) -> bool {
-	inputs::launched(name)
-		&& name != inputs::DIR
-		&& name != "LD_PRELOAD"
-		&& !name.starts_with(crate::PAD)
-		&& name != crate::perf::COUNTERS
-		&& name != crate::perf::INHERIT
-		&& name != crate::perf::ITERATIONS
+	// Valgrind's own tool directory, which the stack's layout depends on.
+	name == "VALGRIND_LIB"
+		|| inputs::launched(name)
+			&& name != inputs::DIR
+			&& name != "LD_PRELOAD"
+			&& !name.starts_with(crate::PAD)
+			&& name != crate::perf::COUNTERS
+			&& name != crate::perf::INHERIT
+			&& name != crate::perf::ITERATIONS
 }
 
 impl Reuse {
@@ -334,6 +336,20 @@ impl Reuse {
 		Ok(Lookup::Hit(Box::new(found)))
 	}
 
+	/// Whether the path, or the link's own target or itself, was written or changed since the run
+	/// began, or cannot be told. A link switched to another file is the link's own change.
+	fn recent(&self, path: &Path) -> bool {
+		let since = |meta: std::io::Result<std::fs::Metadata>| {
+			let Ok(meta) = meta else { return false };
+			let changed =
+				|secs: i64, nanos: i64| SystemTime::UNIX_EPOCH + Duration::new(secs.max(0) as u64, nanos as u32);
+			let last = changed(meta.mtime(), meta.mtime_nsec()).max(changed(meta.ctime(), meta.ctime_nsec()));
+			// The filesystem stamps a write with a clock that lags a few milliseconds.
+			last + Duration::from_millis(50) >= self.started
+		};
+		since(std::fs::symlink_metadata(path)) || since(std::fs::metadata(path))
+	}
+
 	/// What to keep of `found`, measured fresh under `plan`, or why it cannot be kept: it
 	/// could move, or an input it read cannot be observed again.
 	pub(crate) fn prepare(&self, plan: &Plan, found: &Found) -> Result<Prepared, String> {
@@ -370,12 +386,7 @@ impl Reuse {
 			}
 			// Observed only now, so an input written since the run began may not be what it read. The
 			// filesystem stamps a write with a clock that lags a few milliseconds.
-			if entry.errno == 0
-				&& std::fs::metadata(&entry.path)
-					.or_else(|_| std::fs::symlink_metadata(&entry.path))
-					.and_then(|meta| meta.modified())
-					.is_ok_and(|modified| modified + Duration::from_millis(50) >= self.started)
-			{
+			if entry.errno == 0 && self.recent(Path::new(&entry.path)) {
 				return Err(format!("{} was written as the run began", entry.path));
 			}
 			files.push(json!([line, seen]));
@@ -469,8 +480,10 @@ fn libraries(program: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> 
 				line.trim()
 			));
 		}
-		if let Some(path) = target.split(" (0x").next().filter(|path| path.starts_with('/')) {
-			paths.insert(path.to_owned());
+		// A relative one, from a relative `RUNPATH` or `LD_LIBRARY_PATH`, is where the benchmark runs;
+		// the vdso's name has no directory.
+		if let Some(path) = target.split(" (0x").next().filter(|path| path.contains('/')) {
+			paths.insert(cwd.join(path).display().to_string());
 		}
 	}
 	let mut hash = Digest::new();
@@ -1025,6 +1038,7 @@ mod tests {
 		std::fs::remove_dir_all(&alive).unwrap();
 	}
 
+	#[cfg(target_os = "linux")]
 	#[test]
 	fn lists_the_libraries_a_program_loads() {
 		let exe = std::env::current_exe().unwrap();
