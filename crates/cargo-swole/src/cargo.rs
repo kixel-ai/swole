@@ -181,6 +181,10 @@ pub(crate) fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> 
 	let mut launches = BTreeMap::new();
 	for entry in std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))? {
 		let path = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?.path();
+		// Each launch is a JSON file; `swole test` also links swole itself here.
+		if path.extension().is_none_or(|extension| extension != "json") {
+			continue;
+		}
 		let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
 		let value: Value = serde_json::from_str(&text).map_err(|e| format!("cannot parse {}: {e}", path.display()))?;
 		let field = |name: &str| {

@@ -1,17 +1,22 @@
-//! A test process in a process group of its own, with its stdout and stderr on one pipe, so a
-//! bound that runs out kills everything it started, and nothing it started outlives it.
+//! A test process in a process group of its own, so a bound that runs out kills everything it
+//! started, and nothing it started outlives it.
 
 use std::io::Read;
+use std::os::fd::IntoRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
 /// How long a process has between SIGTERM and SIGKILL, and how long its output may stay open
 /// once it exits. SIGTERM comes first because a runner such as `simctl spawn` passes it on to
 /// the test, but dies to SIGKILL and leaves the test running.
 const GRACE: Duration = Duration::from_secs(1);
+
+/// How many reads of output may wait to be handled, so a process that prints without end waits
+/// for the runner rather than filling its memory.
+const QUEUED: usize = 64;
 
 const SIGHUP: i32 = 1;
 const SIGINT: i32 = 2;
@@ -31,32 +36,78 @@ unsafe extern "C" {
 	fn waitid(idtype: i32, id: u32, info: *mut [u64; 16], options: i32) -> i32;
 	fn signal(signum: i32, handler: usize) -> usize;
 	fn raise(signum: i32) -> i32;
+	fn write(fd: i32, buf: *const u8, count: usize) -> isize;
 }
 
-/// The process groups running now, which a signal that ends swole kills first: they are not
-/// in swole's own group, so the terminal's SIGINT never reaches them.
+/// The process groups running now, which a signal that ends swole stops first: they are not in
+/// swole's own group, so the terminal's SIGINT never reaches them.
 static GROUPS: [AtomicI32; 4096] = [const { AtomicI32::new(0) }; 4096];
 
-/// Kills every group running, then dies of `signum` as swole would have.
+/// Whether a signal is ending swole, so what its tests did since is no result.
+static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Waits for swole to die of the signal ending it, if one is, rather than report the tests it
+/// stopped as failures.
+pub fn yield_to_interrupt() {
+	while INTERRUPTED.load(Ordering::SeqCst) {
+		std::thread::park();
+	}
+}
+
+/// The pipe the handler wakes the watcher through.
+static WAKE: AtomicI32 = AtomicI32::new(-1);
+
+/// Wakes the watcher with `signum`, the only thing a handler can safely do.
 extern "C" fn handle(signum: i32) {
+	let byte = signum as u8;
+	// SAFETY: write is async-signal-safe, and the buffer is one byte.
+	unsafe { write(WAKE.load(Ordering::SeqCst), &byte, 1) };
+}
+
+/// Sends every running group `signal`.
+fn signal_groups(signal: i32) {
 	for group in &GROUPS {
 		let pid = group.load(Ordering::SeqCst);
 		if pid > 0 {
-			// SAFETY: kill is async-signal-safe.
-			unsafe { kill(-pid, SIGKILL) };
+			// SAFETY: signals a group swole started.
+			unsafe { kill(-pid, signal) };
 		}
 	}
-	// SAFETY: signal and raise are async-signal-safe.
-	unsafe {
-		signal(signum, SIG_DFL);
-		raise(signum);
+}
+
+/// Has a signal that ends swole give each running group SIGTERM, then SIGKILL after the grace,
+/// before swole dies of it as it would have.
+fn watch_signals() -> Result<(), String> {
+	let (mut reader, writer) = std::io::pipe().map_err(|e| format!("cannot open a pipe: {e}"))?;
+	WAKE.store(writer.into_raw_fd(), Ordering::SeqCst);
+	std::thread::spawn(move || {
+		let mut byte = [0u8];
+		if reader.read_exact(&mut byte).is_err() {
+			return;
+		}
+		INTERRUPTED.store(true, Ordering::SeqCst);
+		signal_groups(SIGTERM);
+		std::thread::sleep(GRACE);
+		signal_groups(SIGKILL);
+		// SAFETY: restores the default action, then raises the signal that woke the watcher.
+		unsafe {
+			signal(i32::from(byte[0]), SIG_DFL);
+			raise(i32::from(byte[0]));
+		}
+	});
+	for signum in [SIGHUP, SIGINT, SIGTERM] {
+		// SAFETY: the handler makes only an async-signal-safe call.
+		unsafe { signal(signum, handle as extern "C" fn(i32) as usize) };
 	}
+	Ok(())
 }
 
 /// What a process did next.
 pub enum Next {
-	/// It printed this.
+	/// It wrote this to stdout.
 	Output(Vec<u8>),
+	/// It wrote this to stderr.
+	Error(Vec<u8>),
 	/// The deadline passed with it still running.
 	Timeout,
 	/// It exited, and everything it started is gone.
@@ -65,6 +116,7 @@ pub enum Next {
 
 enum Message {
 	Output(Vec<u8>),
+	Error(Vec<u8>),
 	Closed,
 	Exited,
 }
@@ -75,28 +127,46 @@ pub struct Child {
 	slot: usize,
 	messages: Receiver<Message>,
 	status: Option<ExitStatus>,
-	closed: bool,
+	/// How many of stdout and stderr closed.
+	closed: usize,
 	/// When output stops being waited for, once the process exited.
 	drain: Option<Instant>,
 	/// When the group gets SIGKILL, once it got SIGTERM.
 	kill: Option<Instant>,
 }
 
-/// Starts `command` in a group of its own, its stdin empty and its stdout and stderr one pipe.
-pub fn spawn(mut command: Command) -> Result<Child, String> {
-	static INSTALL: std::sync::Once = std::sync::Once::new();
-	INSTALL.call_once(|| {
-		for signum in [SIGHUP, SIGINT, SIGTERM] {
-			// SAFETY: the handler makes only async-signal-safe calls.
-			unsafe { signal(signum, handle as extern "C" fn(i32) as usize) };
+/// Sends each read of `reader` as `wrap` makes it, then [`Message::Closed`].
+fn forward(mut reader: std::io::PipeReader, sender: SyncSender<Message>, wrap: fn(Vec<u8>) -> Message) {
+	std::thread::spawn(move || {
+		let mut buffer = vec![0; 64 * 1024];
+		loop {
+			match reader.read(&mut buffer) {
+				Ok(0) => break,
+				Ok(n) => {
+					if sender.send(wrap(buffer[..n].to_vec())).is_err() {
+						return;
+					}
+				}
+				Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+				Err(_) => break,
+			}
 		}
+		let _ = sender.send(Message::Closed);
 	});
-	let (mut reader, writer) = std::io::pipe().map_err(|e| format!("cannot open a pipe: {e}"))?;
-	let copy = writer.try_clone().map_err(|e| format!("cannot open a pipe: {e}"))?;
+}
+
+/// Starts `command` in a group of its own, its stdin empty. Its stdout, which libtest's lines
+/// are read from, stays apart from its stderr, where a test's children write progress that
+/// would otherwise split them.
+pub fn spawn(mut command: Command) -> Result<Child, String> {
+	static INSTALL: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+	INSTALL.get_or_init(watch_signals).clone()?;
+	let pipe = || std::io::pipe().map_err(|e| format!("cannot open a pipe: {e}"));
+	let ((out, out_writer), (err, err_writer)) = (pipe()?, pipe()?);
 	command
 		.stdin(Stdio::null())
-		.stdout(copy)
-		.stderr(writer)
+		.stdout(out_writer)
+		.stderr(err_writer)
 		.process_group(0);
 	let slot = GROUPS
 		.iter()
@@ -113,28 +183,13 @@ pub fn spawn(mut command: Command) -> Result<Child, String> {
 			return Err(format!("cannot run {:?}: {e}", command.get_program()));
 		}
 	};
-	// The command holds the pipe's write ends, which would keep it open after the process exits.
+	// The command holds the pipes' write ends, which would keep them open after the process exits.
 	drop(command);
 	let pid = child.id();
 	GROUPS[slot].store(pid as i32, Ordering::SeqCst);
-	let (sender, messages) = std::sync::mpsc::channel();
-	let output: Sender<Message> = sender.clone();
-	std::thread::spawn(move || {
-		let mut buffer = vec![0; 64 * 1024];
-		loop {
-			match reader.read(&mut buffer) {
-				Ok(0) => break,
-				Ok(n) => {
-					if output.send(Message::Output(buffer[..n].to_vec())).is_err() {
-						return;
-					}
-				}
-				Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-				Err(_) => break,
-			}
-		}
-		let _ = output.send(Message::Closed);
-	});
+	let (sender, messages) = std::sync::mpsc::sync_channel(QUEUED);
+	forward(out, sender.clone(), Message::Output);
+	forward(err, sender.clone(), Message::Error);
 	std::thread::spawn(move || {
 		// Waits without reaping, so the group stays the process's until its stragglers are killed.
 		let mut info = [0u64; 16];
@@ -154,7 +209,7 @@ pub fn spawn(mut command: Command) -> Result<Child, String> {
 		slot,
 		messages,
 		status: None,
-		closed: false,
+		closed: 0,
 		drain: None,
 		kill: None,
 	})
@@ -166,21 +221,23 @@ impl Child {
 		unsafe { kill(-(self.child.id() as i32), signal) };
 	}
 
-	/// What the process does next, or [`Next::Timeout`] once `deadline` passes while it runs.
-	/// A process that was terminated or exited gets its own bounds instead.
+	/// What the process does next, or [`Next::Timeout`] once `deadline` passes while it runs,
+	/// even while it keeps printing. A process that was terminated or exited gets its own bounds
+	/// instead.
 	pub fn next(&mut self, deadline: Instant) -> Result<Next, String> {
 		loop {
 			let now = Instant::now();
 			if let Some(status) = self.status
-				&& (self.closed || self.drain.is_some_and(|drain| now >= drain))
+				&& (self.closed == 2 || self.drain.is_some_and(|drain| now >= drain))
 			{
 				return Ok(Next::Done(status));
 			}
-			if self.status.is_none()
-				&& let Some(kill) = self.kill
-				&& now >= kill
-			{
-				self.signal(SIGKILL);
+			if self.status.is_none() {
+				match self.kill {
+					None if now >= deadline => return Ok(Next::Timeout),
+					Some(kill) if now >= kill => self.signal(SIGKILL),
+					_ => {}
+				}
 			}
 			let until = match (self.status, self.kill) {
 				(Some(_), _) => self.drain.expect("an exited process drains"),
@@ -190,7 +247,8 @@ impl Child {
 			};
 			match self.messages.recv_timeout(until.saturating_duration_since(now)) {
 				Ok(Message::Output(bytes)) => return Ok(Next::Output(bytes)),
-				Ok(Message::Closed) => self.closed = true,
+				Ok(Message::Error(bytes)) => return Ok(Next::Error(bytes)),
+				Ok(Message::Closed) => self.closed += 1,
 				Ok(Message::Exited) => {
 					// Whatever it left behind in its group dies with it.
 					self.signal(SIGKILL);
@@ -199,11 +257,7 @@ impl Child {
 					self.status = Some(status);
 					self.drain = Some(Instant::now() + GRACE);
 				}
-				Err(RecvTimeoutError::Timeout) => {
-					if self.status.is_none() && self.kill.is_none() && Instant::now() >= deadline {
-						return Ok(Next::Timeout);
-					}
-				}
+				Err(RecvTimeoutError::Timeout) => {}
 				Err(RecvTimeoutError::Disconnected) => {
 					return Err("lost track of a test process".to_owned());
 				}
