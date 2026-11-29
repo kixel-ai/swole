@@ -125,6 +125,11 @@ const HEAP: &str = "SWOLE_HEAP";
 /// global allocator never reaches the interposer.
 const ALLOCS: &str = "swole allocs ";
 
+/// What a count of heap allocations prints, beside [`ALLOCS`], before the bytes the call allocated
+/// less every byte it freed, and the benchmark's name, when the interposer keeps them: a line of
+/// its own, since a name may hold spaces, so a runner that predates it ignores it.
+const RETAINED: &str = "swole retained ";
+
 #[cfg(target_os = "linux")]
 mod perf;
 
@@ -319,6 +324,9 @@ fn run() -> Result<(), String> {
 				"{ALLOCS}{} {} {} {name}",
 				allocs.count, allocs.bytes, allocs.peak
 			))?;
+			if let Some(retained) = allocs.retained {
+				record(format_args!("{RETAINED}{retained} {name}"))?;
+			}
 		}
 		if let Some(values) = watch.counted {
 			let values: Vec<String> = values.iter().map(u64::to_string).collect();

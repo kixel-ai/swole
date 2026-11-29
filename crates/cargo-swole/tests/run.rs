@@ -388,16 +388,16 @@ fn target(bench: &str, args: &[&str]) -> Command {
 
 /// Each of a benchmark's allocation measures in a report's side: its value, and whether it is
 /// sampled, its least and most beside it.
-fn allocs(side: &serde_json::Value) -> ([u64; 3], bool) {
-	let mut values = [0; 3];
+fn allocs(side: &serde_json::Value) -> ([i64; 4], bool) {
+	let mut values = [0; 4];
 	let mut sampled = None;
-	for (i, name) in ["alloc_count", "alloc_bytes", "peak_live_bytes"]
+	for (i, name) in ["alloc_count", "alloc_bytes", "peak_live_bytes", "retained_bytes"]
 		.into_iter()
 		.enumerate()
 	{
 		let measure = &side[name];
 		assert_eq!(measure["pass"], "allocation", "{name}: {side}");
-		values[i] = measure["value"].as_u64().unwrap_or_else(|| panic!("{name}: {side}"));
+		values[i] = measure["value"].as_i64().unwrap_or_else(|| panic!("{name}: {side}"));
 		let this = measure["sampled"].as_bool().unwrap();
 		assert_eq!(this, measure.get("lower").is_some(), "{name}: {side}");
 		assert_eq!(*sampled.get_or_insert(this), this, "{side}");
@@ -406,8 +406,9 @@ fn allocs(side: &serde_json::Value) -> ([u64; 3], bool) {
 }
 
 /// The interposer counts what a counting `#[global_allocator]` does on every single-threaded
-/// workload, exactly; a call beside another thread, even one that never allocates, is sampled;
-/// and an allocator that never reaches malloc has no counts rather than none.
+/// workload, exactly, its heap kept across blocks from before the call too; a call beside another
+/// thread, even one that never allocates, is sampled; and an allocator that never reaches malloc
+/// has no counts rather than none.
 #[test]
 fn counts_allocations_as_a_global_allocator_does() {
 	let dir = scratch("allocs");
@@ -430,8 +431,8 @@ fn counts_allocations_as_a_global_allocator_does() {
 	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
 	let file = "crates/swole/benches/allocs.rs::";
 	let side = |name: &str| report["benchmarks"][format!("{file}{name}")]["head"].clone();
-	for name in ["vec", "boxes", "string", "aligned"] {
-		let counted: Vec<u64> = std::fs::read_to_string(dir.join(name))
+	for name in ["vec", "boxes", "string", "aligned", "grown", "dropped"] {
+		let counted: Vec<i64> = std::fs::read_to_string(dir.join(name))
 			.unwrap()
 			.split(' ')
 			.map(|n| n.parse().unwrap())
@@ -445,6 +446,10 @@ fn counts_allocations_as_a_global_allocator_does() {
 		);
 		assert!(values[0] > 0, "{name}");
 	}
+	// The setup's vector the call regrows keeps only its growth, 64 u64s to 128, and the input
+	// the call drops leaves it holding less than before.
+	assert_eq!(allocs(&side("grown")).0[3], (128 - 64) * 8);
+	assert_eq!(allocs(&side("dropped")).0[3], 100 - 4096);
 	for name in ["spawned", "beside"] {
 		assert!(allocs(&side(name)).1, "{name}");
 	}
