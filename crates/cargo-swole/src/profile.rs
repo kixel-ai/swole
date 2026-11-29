@@ -1022,7 +1022,7 @@ mod linux {
 
 	#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 	mod tests {
-		use std::time::{Duration, Instant};
+		use std::time::Duration;
 
 		use super::*;
 		use crate::perf::{
@@ -1031,14 +1031,25 @@ mod linux {
 		};
 
 		/// The software CPU clock's sampling period in nanoseconds: short enough that a second of
-		/// one thread holds more samples than a ring does, long enough not to throttle.
-		const PERIOD: u64 = 100_000;
+		/// one thread holds more samples than a ring does, though the kernel throttles samples
+		/// this fast, and more so on a busy host.
+		const PERIOD: u64 = 20_000;
 
 		const SYS_PERF_EVENT_OPEN: i64 = if cfg!(target_arch = "x86_64") { 298 } else { 241 };
 
 		unsafe extern "C" {
 			fn syscall(number: i64, ...) -> i64;
 			fn gettid() -> i32;
+			fn clock_gettime(clock: i32, time: *mut [i64; 2]) -> i32;
+		}
+
+		/// The calling thread's CPU time so far.
+		fn cpu_time() -> Duration {
+			const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+			let mut time = [0; 2];
+			// SAFETY: writes the two words of a `timespec`.
+			assert_eq!(unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut time) }, 0);
+			Duration::new(time[0] as u64, time[1] as u32)
 		}
 
 		#[test]
@@ -1053,9 +1064,9 @@ mod linux {
 				// SAFETY: asks the calling thread's ID alone.
 				tid.send(unsafe { gettid() }).unwrap();
 				wait.recv().unwrap();
-				// Spun to the clock, so the call takes the time however fast the CPU is.
-				let until = Instant::now() + Duration::from_millis(1200);
-				while Instant::now() < until {
+				// Spun to this thread's CPU time, which the clock samples, so a busy host that runs it
+				// less takes longer, not fewer samples.
+				while cpu_time() < Duration::from_millis(1200) {
 					std::hint::spin_loop();
 				}
 				spun.send(()).unwrap();
@@ -1072,8 +1083,21 @@ mod linux {
 				..Attr::default()
 			};
 			// SAFETY: `attr` is a `perf_event_attr` of the size it states, read during the call.
-			let fd = unsafe { syscall(SYS_PERF_EVENT_OPEN, &raw const attr, id.recv().unwrap(), -1i32, -1i32, 0u64) };
-			assert!(fd >= 0, "a software clock samples the process's own threads: {}", std::io::Error::last_os_error());
+			let fd = unsafe {
+				syscall(
+					SYS_PERF_EVENT_OPEN,
+					&raw const attr,
+					id.recv().unwrap(),
+					-1i32,
+					-1i32,
+					0u64,
+				)
+			};
+			assert!(
+				fd >= 0,
+				"a software clock samples the process's own threads: {}",
+				std::io::Error::last_os_error()
+			);
 			// SAFETY: the kernel returned a new descriptor, which nothing else owns.
 			let ring = Ring::map(unsafe { OwnedFd::from_raw_fd(fd as i32) }).unwrap();
 			let capacity = ring.size / MOST_RECORD;

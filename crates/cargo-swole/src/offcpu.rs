@@ -239,8 +239,8 @@ impl Tracing {
 	#[cfg(target_os = "linux")]
 	pub fn open(&self, cpu: i32, fds: &mut [i32]) -> std::io::Result<()> {
 		use crate::perf::{
-			Attr, DISABLED, EXCLUDE_HV, EXCLUDE_KERNEL, PERF_SAMPLE_IP, PERF_SAMPLE_TID, PERF_TYPE_SOFTWARE, WAKE_AT, WATERMARK,
-			traced,
+			Attr, DISABLED, EXCLUDE_HV, EXCLUDE_KERNEL, PERF_SAMPLE_IP, PERF_SAMPLE_TID, PERF_TYPE_SOFTWARE, WAKE_AT,
+			WATERMARK, traced,
 		};
 		// Each event stopped until the harness's clock starts it, on one clock across CPUs, its
 		// records naming their thread and time; a system call's tracepoint takes its user space's
