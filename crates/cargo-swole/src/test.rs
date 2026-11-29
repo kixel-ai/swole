@@ -416,7 +416,10 @@ fn mbx() -> Option<PathBuf> {
 
 /// The clippy-driver beside the toolchain's rustc, or else on `PATH`.
 fn clippy_driver(config: &cargo_config2::Config) -> Result<PathBuf, String> {
-	let out = Command::new(&config.rustc().path)
+	// Under a wrapper, the path is the wrapper's and the compiler is its first argument.
+	let rustc = config.rustc();
+	let out = Command::new(&rustc.path)
+		.args(&rustc.args)
 		.args(["--print", "sysroot"])
 		.stderr(Stdio::inherit())
 		.output()
@@ -601,6 +604,14 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 	if let Some(source) = cargo::configured_cli(dir, &options.cargo, cargo::Key::Runner)? {
 		return Err(format!(
 			"{source} sets a runner, which swole would not chain: set it in a config file or CARGO_TARGET_<TRIPLE>_RUNNER"
+		));
+	}
+	// Nor `build.target`, which would decide the triples the capturing runner is set for.
+	if targets(&options.cargo).is_empty()
+		&& let Some(source) = cargo::configured_cli(dir, &options.cargo, cargo::Key::Target)?
+	{
+		return Err(format!(
+			"{source} sets build.target, which swole cannot read there: pass --target"
 		));
 	}
 	let triples: Vec<String> = config
@@ -793,17 +804,22 @@ fn list(run: &Run, binary: &Binary) -> Result<Vec<String>, String> {
 	let deadline = Instant::now() + run.options.timeout;
 	let mut out = Vec::new();
 	let mut err = Vec::new();
+	// A runner may exit zero once terminated, which lists only part of the tests.
+	let mut timed_out = false;
 	let status = loop {
 		match child.next(deadline)? {
 			process::Next::Output(bytes) => out.extend(bytes),
 			process::Next::Error(bytes) => err.extend(bytes),
-			process::Next::Timeout => child.terminate(),
+			process::Next::Timeout => {
+				timed_out = true;
+				child.terminate();
+			}
 			process::Next::Done(status) => break status,
 		}
 	};
 	let out = String::from_utf8_lossy(&out);
-	if !status.success() {
-		let why = if Instant::now() >= deadline {
+	if timed_out || !status.success() {
+		let why = if timed_out {
 			format!("ran past {}", seconds(run.options.timeout))
 		} else {
 			process::describe(status)

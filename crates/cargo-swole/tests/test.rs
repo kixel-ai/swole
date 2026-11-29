@@ -183,14 +183,10 @@ fn failure<'a>(text: &'a str, name: &str) -> &'a str {
 	&rest[..rest.find("\nFAIL ").unwrap_or(rest.len())]
 }
 
-/// Whether the process `pid` still runs.
+/// Whether the process `pid` still runs: a zombie its new parent has yet to reap is stopped.
 fn alive(pid: &str) -> bool {
-	Command::new("kill")
-		.args(["-0", pid])
-		.stderr(std::process::Stdio::null())
-		.status()
-		.unwrap()
-		.success()
+	let out = Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+	out.status.success() && !out.stdout.trim_ascii().starts_with(b"Z")
 }
 
 #[test]
@@ -303,10 +299,7 @@ fn chains_the_configured_runner_and_signals_through_it() {
 	std::fs::create_dir_all(dir.join(".cargo")).unwrap();
 	std::fs::write(
 		dir.join(".cargo/config.toml"),
-		format!(
-			"[target.{host}]\nrunner = {:?}\n\n[env]\nPATH = {{ value = {path:?}, force = true }}\n",
-			runner.to_str().unwrap()
-		),
+		format!("[target.{host}]\nrunner = \"./runner.sh\"\n\n[env]\nPATH = {{ value = {path:?}, force = true }}\n"),
 	)
 	.unwrap();
 	// Installed under a path with a space, which a string runner cannot hold.
