@@ -329,7 +329,7 @@ fn chains_the_configured_runner_and_signals_through_it() {
 	let log = std::fs::read_to_string(&log).unwrap();
 	assert!(log.contains(" --list --format terse\n"), "{log}");
 	assert!(
-		log.contains(" --test-threads=1 --format=pretty --exact tests::a_passes\n"),
+		log.contains(" --test-threads=1 --format=pretty --color=never --exact tests::a_passes\n"),
 		"{log}"
 	);
 	assert!(log.contains(&format!("path {path}\n")), "{log}");

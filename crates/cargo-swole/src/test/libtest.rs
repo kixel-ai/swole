@@ -43,6 +43,8 @@ pub struct Parser {
 	started: Option<String>,
 	/// The test whose start line ended in other output, so its result comes on a line of its own.
 	pending: Option<String>,
+	/// Each enclosing libtest run's pending test, while a run a test started prints its own.
+	enclosing: Vec<Option<String>>,
 	/// Whether libtest is printing its failures' captured output.
 	failures: bool,
 	/// The failed test whose captured output is being read.
@@ -108,8 +110,10 @@ impl Parser {
 		if line == "failures:" {
 			self.failures = true;
 		} else if header(&plain(line)) {
+			self.enclosing.push(self.pending.take());
 			events.push(Event::Running);
 		} else if summary(&plain(line)) {
+			self.pending = self.enclosing.pop().flatten();
 			events.push(Event::Summary);
 		} else if let Some(rest) = line.strip_prefix("test ")
 			&& let Some((name, outcome)) = rest.split_once(" ... ")
@@ -278,6 +282,20 @@ running 1 test
 			[Event::Running, started("a"), Event::Summary]
 		);
 		// The test's own result, uncolored, as swole's runs print.
+		assert_eq!(parser.feed(b"ok\n"), [finished("a", Status::Ok)]);
+	}
+
+	#[test]
+	fn keeps_a_pending_test_through_a_run_it_started() {
+		let mut parser = Parser::default();
+		parser.feed(b"running 1 test\n");
+		assert_eq!(parser.feed(b"test a ... "), [started("a")]);
+		// The test's child, another test of the binary, colored, leaving its own result unread.
+		assert_eq!(
+			parser
+				.feed(b"\nrunning 1 test\ntest b ... \x1b[32mok\x1b[0m\n\ntest result: \x1b[32mok\x1b[0m. 1 passed\n"),
+			[Event::Running, started("b"), Event::Summary]
+		);
 		assert_eq!(parser.feed(b"ok\n"), [finished("a", Status::Ok)]);
 	}
 
