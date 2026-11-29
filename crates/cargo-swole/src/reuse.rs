@@ -23,7 +23,7 @@ use std::sync::Mutex;
 
 use serde_json::{Map, Value, json};
 
-use crate::{Counter, Found, Job, Measure, callgrind, heap, inputs, metrics};
+use crate::{Counter, Found, Job, Measure, callgrind, heap, inputs, metrics, sites};
 
 /// A 128-bit hash with no dependency, stable for one build of the runner, whose own hash heads
 /// every record, so another build never reads this one's.
@@ -169,7 +169,11 @@ impl Reuse {
 	}
 
 	/// The hash of the executable at `path`, and of the libraries it loads.
-	fn code(&self, path: &Path, env: &BTreeMap<OsString, OsString>) -> (Result<String, String>, Result<String, String>) {
+	fn code(
+		&self,
+		path: &Path,
+		env: &BTreeMap<OsString, OsString>,
+	) -> (Result<String, String>, Result<String, String>) {
 		let binary = self
 			.binaries
 			.lock()
@@ -240,7 +244,10 @@ impl Reuse {
 		let malformed = |what: &str| format!("{} holds a malformed {what}; delete it", plan.file.display());
 		// A record of another runner is not read further.
 		if record["runner"].as_str() != Some(&self.common["runner"]) {
-			return Ok(Lookup::Fresh(Why::Changed("swole itself changed".to_owned()), Some(plan)));
+			return Ok(Lookup::Fresh(
+				Why::Changed("swole itself changed".to_owned()),
+				Some(plan),
+			));
 		}
 		let kept = record["parts"].as_object().ok_or_else(|| malformed("record"))?;
 		for (part, now) in &plan.parts {
@@ -264,7 +271,10 @@ impl Reuse {
 			match entry.observe() {
 				Ok(now) if now == was => {}
 				Ok(_) => {
-					return Ok(Lookup::Fresh(Why::Changed(format!("{} changed", entry.path)), Some(plan)));
+					return Ok(Lookup::Fresh(
+						Why::Changed(format!("{} changed", entry.path)),
+						Some(plan),
+					));
 				}
 				Err(why) => return Ok(Lookup::Fresh(Why::Changed(why), Some(plan))),
 			}
@@ -356,7 +366,11 @@ fn libraries(program: &Path, env: &BTreeMap<OsString, OsString>) -> Result<Strin
 		// which the kernel maps.
 		let target = line.split_once(" => ").map_or(line, |(_, target)| target).trim();
 		if target.starts_with("not found") {
-			return Err(format!("{} loads {}, which the loader cannot find", program.display(), line.trim()));
+			return Err(format!(
+				"{} loads {}, which the loader cannot find",
+				program.display(),
+				line.trim()
+			));
 		}
 		if let Some(path) = target.split(" (0x").next().filter(|path| path.starts_with('/')) {
 			paths.insert(path.to_owned());
@@ -555,10 +569,7 @@ fn unmeasures(value: &Value) -> Result<Vec<Measure>, String> {
 		.map(|measure| {
 			let spread = match &measure["spread"] {
 				Value::Null => None,
-				pair => Some((
-					pair[0].as_f64().ok_or_else(bad)?,
-					pair[1].as_f64().ok_or_else(bad)?,
-				)),
+				pair => Some((pair[0].as_f64().ok_or_else(bad)?, pair[1].as_f64().ok_or_else(bad)?)),
 			};
 			Ok(Measure {
 				name: measure["name"].as_str().ok_or_else(bad)?.to_owned(),
@@ -576,6 +587,14 @@ fn encode(found: &Found) -> Result<Value, String> {
 		.iter()
 		.map(|(function, costs)| json!([function.name, function.object, costs.0]))
 		.collect();
+	let stacks: Vec<Value> = found
+		.stacks
+		.iter()
+		.map(|(stack, count)| {
+			let frames: Vec<Value> = stack.iter().map(|frame| json!([frame.name, frame.system])).collect();
+			json!([frames, count])
+		})
+		.collect();
 	let allocs = match &found.allocs {
 		None => Value::Null,
 		Some(heap::Allocs::Counted(counted)) => json!({ "counted": measures(counted)? }),
@@ -584,7 +603,10 @@ fn encode(found: &Found) -> Result<Value, String> {
 	};
 	let trace = &found.inputs;
 	let values = |map: &BTreeMap<String, BTreeSet<Option<String>>>| -> Value {
-		map.iter().map(|(name, values)| (name.clone(), json!(values))).collect::<Map<_, _>>().into()
+		map.iter()
+			.map(|(name, values)| (name.clone(), json!(values)))
+			.collect::<Map<_, _>>()
+			.into()
 	};
 	Ok(json!({
 		"name": found.name,
@@ -598,6 +620,7 @@ fn encode(found: &Found) -> Result<Value, String> {
 		},
 		"allocs": allocs,
 		"functions": functions,
+		"stacks": stacks,
 		"env": values(&trace.env),
 		"first": values(&trace.first),
 		"files": trace.files,
@@ -628,6 +651,21 @@ fn decode(value: &Value) -> Result<Found, String> {
 			callgrind::Costs(costs.try_into().map_err(|_| bad("function cost"))?),
 		);
 	}
+	let mut stacks = sites::Stacks::new();
+	for stack in value["stacks"].as_array().ok_or_else(|| bad("stack list"))? {
+		let frames = stack[0]
+			.as_array()
+			.ok_or_else(|| bad("stack"))?
+			.iter()
+			.map(|frame| {
+				Ok(sites::Frame {
+					name: frame[0].as_str().ok_or_else(|| bad("stack frame"))?.to_owned(),
+					system: frame[1].as_bool().ok_or_else(|| bad("stack frame"))?,
+				})
+			})
+			.collect::<Result<Vec<_>, String>>()?;
+		stacks.insert(frames, stack[1].as_u64().ok_or_else(|| bad("stack count"))?);
+	}
 	let allocs = match &value["allocs"] {
 		Value::Null => None,
 		Value::String(kind) if kind == "bypassed" => Some(heap::Allocs::Bypassed),
@@ -653,6 +691,7 @@ fn decode(value: &Value) -> Result<Found, String> {
 		throughput,
 		allocs,
 		functions,
+		stacks,
 		inputs: inputs::Trace {
 			env: values(&value["env"])?,
 			first: values(&value["first"])?,
@@ -759,13 +798,30 @@ mod tests {
 				},
 			],
 			throughput: Some(metrics::Throughput::Items(7)),
-			allocs: Some(heap::Allocs::Counted(vec![Measure::new("alloc_count", 3.0, "allocations")])),
+			allocs: Some(heap::Allocs::Counted(vec![Measure::new(
+				"alloc_count",
+				3.0,
+				"allocations",
+			)])),
 			functions: callgrind::Functions::from([(
 				callgrind::Function {
 					name: "f".to_owned(),
 					object: "o".to_owned(),
 				},
 				callgrind::Costs([1; callgrind::EVENTS.len()]),
+			)]),
+			stacks: sites::Stacks::from([(
+				vec![
+					sites::Frame {
+						name: "alloc".to_owned(),
+						system: true,
+					},
+					sites::Frame {
+						name: "caller".to_owned(),
+						system: false,
+					},
+				],
+				4,
 			)]),
 			inputs: inputs::Trace {
 				env: BTreeMap::from([("A".to_owned(), BTreeSet::from([None, Some("x".to_owned())]))]),
@@ -778,6 +834,7 @@ mod tests {
 		let back = decode(&encode(&found).unwrap()).unwrap();
 		assert_eq!(encode(&back).unwrap(), encode(&found).unwrap());
 		assert_eq!((back.count, back.details.len(), back.functions.len()), (1234, 2, 1));
+		assert_eq!(back.stacks, found.stacks);
 		assert_eq!(back.details[1].spread, Some((0.1, 0.3)));
 		assert_eq!(back.allocs, found.allocs);
 		assert_eq!(back.throughput, found.throughput);
@@ -790,7 +847,10 @@ mod tests {
 	fn a_variable_is_its_value_or_unset() {
 		let env = BTreeMap::from([(OsString::from("A"), OsString::from("1"))]);
 		assert_eq!(value(&env, "B"), "unset");
-		assert_ne!(value(&env, "A"), value(&BTreeMap::from([("A".into(), "2".into())]), "A"));
+		assert_ne!(
+			value(&env, "A"),
+			value(&BTreeMap::from([("A".into(), "2".into())]), "A")
+		);
 		assert_ne!(value(&env, "A"), "unset");
 	}
 
