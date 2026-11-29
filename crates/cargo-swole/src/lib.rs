@@ -285,6 +285,9 @@ pub(crate) struct Options {
 	jobs: Option<usize>,
 	/// Whether to measure every benchmark fresh and keep no result.
 	no_cache: bool,
+	/// Which side of a compare this counts, `base` or `head`, since both build in one worktree and
+	/// share a path, and so keep results apart; empty for a count of one tree.
+	slot: &'static str,
 	build: Option<String>,
 	programs: Vec<String>,
 	cargo: Vec<String>,
@@ -300,6 +303,7 @@ impl Options {
 			all_details: false,
 			jobs: None,
 			no_cache: false,
+			slot: "",
 			build: None,
 			programs: Vec::new(),
 			cargo: Vec::new(),
@@ -772,19 +776,15 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	let work = work(dir)?;
 	// A benchmark whose result was kept, and whose every input is as it was, is not measured:
 	// the rest are, and keep their results once the run is whole.
-	let reuse = reuse::Reuse::new(counter, options.no_cache)?;
+	let reuse = reuse::Reuse::new(counter, options)?;
 	let mut reused: Vec<Option<Found>> = Vec::new();
 	let mut plans: Vec<Option<reuse::Plan>> = Vec::new();
 	let mut why: BTreeMap<String, Vec<String>> = BTreeMap::new();
 	let mut unkept: BTreeMap<String, Vec<String>> = BTreeMap::new();
 	for job in &jobs {
 		let (hit, plan) = match reuse.as_ref().map(|reuse| reuse.lookup(job, &preload)).transpose()? {
-			Some(reuse::Lookup::Hit(mut found)) => (found.pop(), None),
+			Some(reuse::Lookup::Hit(found)) => (Some(*found), None),
 			Some(reuse::Lookup::Fresh(because, plan)) => {
-				let because = match because {
-					reuse::Why::New => "no kept result".to_owned(),
-					reuse::Why::Changed(because) => because,
-				};
 				why.entry(because).or_default().push(job.label.clone());
 				(None, plan)
 			}
@@ -1081,7 +1081,11 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	}
 	if let Some(reuse) = &reuse {
 		for prepared in &kept {
-			reuse.keep(prepared)?;
+			// The measurements stand whether or not they are kept: a full disk costs only the next
+			// run's reuse.
+			if let Err(why) = reuse.keep(prepared) {
+				eprintln!("swole: kept no result: {why}");
+			}
 		}
 	}
 	Ok(counts)
