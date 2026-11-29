@@ -279,6 +279,10 @@ impl Units {
 				else {
 					continue;
 				};
+				// Cargo sets its own for each script, such as `CARGO_CFG_*` and `CARGO_FEATURE_*`.
+				if launched(name) {
+					continue;
+				}
 				read.insert(match env.get(name) {
 					Some(value) => format!("{name}={value}"),
 					None => name.to_owned(),
