@@ -36,6 +36,7 @@ cargo install --locked --git https://github.com/kixel-ai/swole cargo-swole   # V
 swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
 swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
 swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
+swole list [-- <cargo bench args>]   # each benchmark's name a line, as --benchmarks reads them, none run
 swole fingerprint sim|quick|bench
 ```
 
@@ -57,10 +58,12 @@ otherwise the only flags. A Cargo config that sets its own, `build.rustflags` or
 `target.*.rustflags` (or the unstable `host` config's) in a config file or one it includes,
 the environment, or a `--config`,
 fails the run before anything builds: set `RUSTFLAGS` to the flags the build needs instead.
-Each target lists its benchmarks by running once natively, then each benchmark runs alone in
+Each target lists its benchmarks first: a harness target by evaluating their args without running
+a setup or a call (`SWOLE_LIST=1`, which a harness from before it ignores, running each once
+instead), one of CodSpeed's crates by running each once natively. Then each benchmark runs alone in
 its own Valgrind process, through the harness's `SWOLE_BENCH` or CodSpeed's
 `CODSPEED_ISOLATED_BENCHMARK`. A target that runs no benchmark through either, such as one whose
-`#[bench]`es are all compiled out on the host, a plain `main`, or one of CodSpeed's whose every benchmark
+`#[bench]`es are all compiled out on the host or have empty args, a plain `main`, or one of CodSpeed's whose every benchmark
 CodSpeed skips, such as one of only `iter_custom`'s, adds none, and swole names it on stderr; a run
 left with no benchmark at all fails. One that runs some through both fails the run: leave it out with `--bench`.
 It builds them with `cargo bench`, with itself as the targets' runner, which records how Cargo

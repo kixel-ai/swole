@@ -74,6 +74,7 @@ const USAGE: &str = "\
 usage: swole quick [<base>] [options] [-- cargo bench args...]
        swole sim [<base>] [options] [-- cargo bench args...]
        swole bench [<base>] [options] [-- cargo bench args...]
+       swole list [-- cargo bench args...]
        swole fingerprint quick|sim|bench
 
 quick counts each benchmark once, natively, with this host's perf counters; sim counts each
@@ -82,7 +83,8 @@ with every perf counter this host allows. With <base>, a commit, each measures <
 a worktree of its own under ~/.cache/swole, and prints each change.
 
 Benchmarks are the Cargo workspace's, written with swole's harness, or for sim, CodSpeed's
-compatibility crates, unless --program names them.
+compatibility crates, unless --program names them. list builds them and prints each one's
+name a line, as --benchmarks reads them, without running any.
 
 options:
   --benchmarks <file>  measure only the benchmarks it names, one a line; any it names that no
@@ -199,6 +201,33 @@ fn cli(args: &[String]) -> Result<(), String> {
 		};
 	}
 	match command.as_str() {
+		"list" => {
+			let cargo = match rest.split_first() {
+				None => &[][..],
+				Some((dashes, cargo)) if dashes == "--" => cargo,
+				Some(_) => return Err(USAGE.to_owned()),
+			};
+			let dir = Path::new(".")
+				.canonicalize()
+				.map_err(|e| format!("cannot resolve the working directory: {e}"))?;
+			let names = cargo::names(
+				&dir,
+				&cargo::Build {
+					args: cargo,
+					rustflags: &[],
+				},
+			)?;
+			// A listing that finds none fails as a run that measures none does.
+			if names.is_empty() {
+				return Err("no benchmark to list".to_owned());
+			}
+			use std::io::Write;
+			let mut out = std::io::stdout().lock();
+			for name in names {
+				writeln!(out, "{name}").map_err(|e| format!("cannot write to stdout: {e}"))?;
+			}
+			Ok(())
+		}
 		"fingerprint" => {
 			let [mode] = rest else {
 				return Err(USAGE.to_owned());
@@ -947,7 +976,8 @@ fn report(absent: &[&str]) -> Result<(), String> {
 /// `sh -c command` in `dir`.
 fn shell(command: &str, dir: &Path) -> Command {
 	let mut sh = Command::new("sh");
-	sh.arg("-c").arg(command).current_dir(dir);
+	// A program lists nothing, so a `SWOLE_LIST` in the caller's environment must not reach it.
+	sh.arg("-c").arg(command).current_dir(dir).env_remove("SWOLE_LIST");
 	sh
 }
 

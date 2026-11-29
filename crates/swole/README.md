@@ -73,8 +73,8 @@ nix run github:kixel-ai/swole -- bench         # each one timed, with every coun
 nix run github:kixel-ai/swole -- bench main    # each one timed beside main's
 ```
 
-A target whose `#[bench]` functions are all compiled out, such as Linux-only ones on macOS, runs
-none, and swole names it and measures the other targets.
+A target whose `#[bench]` functions are all compiled out, such as Linux-only ones on macOS, or
+whose args all come out empty, runs none, and swole names it and measures the other targets.
 
 ## What a benchmark is
 
@@ -87,7 +87,8 @@ many times, in samples of as many calls as fill a millisecond. It takes one inpu
   function takes the argument itself, moved in: each call a clone of it, so it must be
   `Clone`. The expression is evaluated once, so an iterable of unstable order, such as a
   `HashSet`, still runs each case the argument it is named for; its items must own what they
-  hold, or borrow only from statics.
+  hold, or borrow only from statics. Args that come out empty are no cases, so a benchmark
+  drops a row its build or host lacks by returning none.
 - `setup = <path>` names a function that builds the benchmark's input before the count or the
   clock starts, taking the case's argument when there are args. The benchmark takes the input
   by `&`, `&mut`, or by value, as its parameter's type says. Borrowed, the input is built once
@@ -150,7 +151,8 @@ and bracketing its call with Callgrind's client requests, then prints `swole ran
 after it, starting its records on a fresh line, as the benchmark's own output may not have ended one,
 and before that `swole throughput <bytes|items> <n> <name>` for one that declares it. Natively the requests are instructions that do nothing, so `cargo bench` and
 `cargo test --benches` run each case once as a check. With `SWOLE_BENCH` set to a name, it
-runs that benchmark alone, which swole sets on each job. It takes no arguments but
+runs that benchmark alone, which swole sets on each job. With `SWOLE_LIST=1` it prints each
+`swole ran <name>` without setting up or calling any, as `swole list` reads them. It takes no arguments but
 Cargo's own `--bench` and `--quiet`; swole's `--benchmarks` chooses benchmarks.
 
 With `SWOLE_TIME=1` as well, it sets that benchmark up and then times it, a sample for
