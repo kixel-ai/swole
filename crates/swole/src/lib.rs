@@ -191,6 +191,9 @@ fn run() -> Result<(), String> {
 			}
 			// `cases` has already evaluated every benchmark's args and checked each name.
 			let mut out = std::io::stdout().lock();
+			// On a fresh line, as a record always starts, since a target's own output may not
+			// have ended one.
+			writeln!(out).map_err(|e| format!("cannot write to stdout: {e}"))?;
 			for name in cases.keys() {
 				writeln!(out, "{RAN}{name}").map_err(|e| format!("cannot write to stdout: {e}"))?;
 			}
