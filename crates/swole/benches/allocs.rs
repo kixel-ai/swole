@@ -5,12 +5,13 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::UnsafeCell;
 use std::hint::black_box;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 
 use swole::bench;
 
-/// System's allocator, counting what it allocates while [`COUNTING`], and the most bytes those
-/// allocations held at once: the interposer's measures, from inside the program.
+/// System's allocator, counting what it allocates while [`COUNTING`], the most bytes those
+/// allocations held at once, and the bytes allocated less every byte freed, a block from before
+/// counting too: the interposer's measures, from inside the program.
 struct Counting;
 
 static COUNTING: AtomicBool = AtomicBool::new(false);
@@ -18,6 +19,7 @@ static COUNT: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
 static LIVE: AtomicU64 = AtomicU64::new(0);
 static PEAK: AtomicU64 = AtomicU64::new(0);
+static RETAINED: AtomicI64 = AtomicI64::new(0);
 
 /// The blocks allocated while counting, so a free subtracts only theirs: few, since only a
 /// single-threaded body records, so a list without allocating is enough.
@@ -36,6 +38,7 @@ fn allocated(ptr: *mut u8, size: usize) {
 	BYTES.fetch_add(size as u64, Relaxed);
 	let live = LIVE.fetch_add(size as u64, Relaxed) + size as u64;
 	PEAK.fetch_max(live, Relaxed);
+	RETAINED.fetch_add(size as i64, Relaxed);
 	// SAFETY: see `Blocks`.
 	let blocks = unsafe { &mut *BLOCKS.0.get() };
 	let free = blocks
@@ -45,10 +48,13 @@ fn allocated(ptr: *mut u8, size: usize) {
 	*free = (ptr as usize, size as u64);
 }
 
-fn freed(ptr: *mut u8) {
+/// Uncounts the block of `size` bytes at `ptr`: from the bytes kept, whenever it was allocated,
+/// and from those live, if counting allocated it.
+fn freed(ptr: *mut u8, size: usize) {
 	if !COUNTING.load(Relaxed) {
 		return;
 	}
+	RETAINED.fetch_sub(size as i64, Relaxed);
 	// SAFETY: see `Blocks`.
 	let blocks = unsafe { &mut *BLOCKS.0.get() };
 	if let Some(block) = blocks.iter_mut().find(|(at, _)| *at == ptr as usize) {
@@ -74,7 +80,7 @@ unsafe impl GlobalAlloc for Counting {
 	}
 
 	unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-		freed(ptr);
+		freed(ptr, layout.size());
 		// SAFETY: the caller's block and layout.
 		unsafe { System.dealloc(ptr, layout) }
 	}
@@ -83,7 +89,7 @@ unsafe impl GlobalAlloc for Counting {
 		// SAFETY: the caller's block, layout, and size.
 		let moved = unsafe { System.realloc(ptr, layout, size) };
 		if !moved.is_null() {
-			freed(ptr);
+			freed(ptr, layout.size());
 			allocated(moved, size);
 		}
 		moved
@@ -97,6 +103,7 @@ static ALLOCATOR: Counting = Counting;
 struct Counted {
 	name: &'static str,
 	counts: [u64; 3],
+	retained: i64,
 }
 
 impl Drop for Counted {
@@ -104,7 +111,7 @@ impl Drop for Counted {
 		if let Some(dir) = std::env::var_os("SWOLE_TEST_ALLOCS") {
 			let [count, bytes, peak] = self.counts;
 			let path = std::path::Path::new(&dir).join(self.name);
-			std::fs::write(path, format!("{count} {bytes} {peak}")).unwrap();
+			std::fs::write(path, format!("{count} {bytes} {peak} {}", self.retained)).unwrap();
 		}
 	}
 }
@@ -114,13 +121,15 @@ fn counted<T>(name: &'static str, body: impl FnOnce() -> T) -> (T, Counted) {
 	for count in [&COUNT, &BYTES, &LIVE, &PEAK] {
 		count.store(0, Relaxed);
 	}
+	RETAINED.store(0, Relaxed);
 	// SAFETY: see `Blocks`.
 	unsafe { (*BLOCKS.0.get()).fill((0, 0)) };
 	COUNTING.store(true, Relaxed);
 	let out = body();
 	COUNTING.store(false, Relaxed);
 	let counts = [COUNT.load(Relaxed), BYTES.load(Relaxed), PEAK.load(Relaxed)];
-	(out, Counted { name, counts })
+	let retained = RETAINED.load(Relaxed);
+	(out, Counted { name, counts, retained })
 }
 
 /// A vector grown a push at a time, reallocating as it doubles, and freed.
@@ -189,6 +198,47 @@ fn aligned() -> (usize, Counted) {
 		black_box(&page.0[0]);
 		first + zeroed.len()
 	})
+}
+
+/// A vector its setup built, moved in, which the call grows past its capacity by a `realloc` and
+/// returns: it keeps only the growth, its setup's block freed in the call.
+#[bench(setup = room)]
+fn grown(mut kept: Vec<u64>) -> (Vec<u64>, Counted) {
+	counted("grown", move || {
+		kept.extend(0..100);
+		kept
+	})
+}
+
+fn room() -> Vec<u64> {
+	Vec::with_capacity(64)
+}
+
+/// A vector its setup built, kept across calls, which only the first call, uncounted, grows: the
+/// counted call holds nothing more when it returns. Emptied again, its capacity kept.
+#[bench(setup = room)]
+fn warmed(kept: &mut Vec<u64>) -> (usize, Counted) {
+	counted("warmed", || {
+		kept.extend(0..100);
+		let len = kept.len();
+		kept.clear();
+		len
+	})
+}
+
+/// An input its setup built, moved in and dropped by the call beside a smaller one it returns, so
+/// the call ends holding less than it started with: a negative count.
+#[bench(setup = input)]
+fn dropped(input: Vec<u8>) -> (Vec<u8>, Counted) {
+	counted("dropped", move || {
+		let kept = input[..100].to_vec();
+		drop(input);
+		kept
+	})
+}
+
+fn input() -> Vec<u8> {
+	vec![7; 4096]
 }
 
 /// Allocations on another thread, which make the count a sample.
