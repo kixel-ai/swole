@@ -210,13 +210,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 			let dir = Path::new(".")
 				.canonicalize()
 				.map_err(|e| format!("cannot resolve the working directory: {e}"))?;
-			let names = cargo::names(
-				&dir,
-				&cargo::Build {
-					args: cargo,
-					rustflags: &[],
-				},
-			)?;
+			let names = cargo::names(&dir, &cargo::Build { args: cargo })?;
 			// A listing that finds none fails as a run that measures none does.
 			if names.is_empty() {
 				return Err("no benchmark to list".to_owned());
