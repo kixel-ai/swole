@@ -46,6 +46,7 @@ mod heap;
 mod inputs;
 mod inspect;
 mod metrics;
+mod noise;
 #[cfg_attr(
 	not(target_os = "linux"),
 	allow(dead_code, reason = "elsewhere it only says the host traces nothing")
@@ -202,7 +203,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 					eprintln!("swole: wrote {}", out.display());
 				}
 				if let Some(report) = &options.report {
-					metrics::report(&counts, None, &counter, None).write(report)?;
+					metrics::report(&counts, None, &counter, None, None).write(report)?;
 					eprintln!("swole: wrote {}", report.display());
 				}
 				Ok(())
