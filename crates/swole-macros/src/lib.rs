@@ -243,10 +243,10 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 				closure = &inner.expr;
 			}
 			let untyped = matches!(closure, Expr::Closure(closure)
-				if closure.inputs.iter().any(|input| match input {
-					syn::Pat::Type(typed) => matches!(*typed.ty, Type::Infer(_)),
-					_ => true,
-				}));
+			if closure.inputs.iter().any(|input| match input {
+				syn::Pat::Type(typed) => matches!(*typed.ty, Type::Infer(_)),
+				_ => true,
+			}));
 			let amount = match &options.args {
 				Some(_) if untyped => quote!(#h::amount(&#arg, #amount)),
 				Some(_) => quote!((#amount)(::core::clone::Clone::clone(&#arg))),
