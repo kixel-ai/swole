@@ -647,6 +647,28 @@ counts can move them, beside the headline for each benchmark that has them, a sa
 `--report` marks each as the allocation pass's (`"pass":"allocation"`) and says whether it is
 `sampled`, and adds `alloc_churn`, the bytes a call allocated for each byte of its peak.
 
+## Recorded counts
+
+A benchmark's own [counts](crates/swole/README.md#recorded-counts), such as worker turns, come
+beside swole's measures in every mode, unit `count`, and divide by a declared
+[throughput](crates/swole/README.md#throughput) as other counts do, such as `turns/item`. They
+enter no fingerprint: they are the benchmark's output, as its instructions are.
+
+- `sim` reads them from the Callgrind run. A call alone repeats exactly under the preload, so its
+  counts are exact; one beside which another thread ran counts five times, each the median of the
+  five with their least and most (`~`), as its instructions are.
+- `quick` reads them from its counting call, in each pass's process: exact when the passes agree,
+  else their median with their least and most.
+- `bench` reads each timed sample's total over its calls, a call's share each, and reports each
+  side's median with its 95% interval, never as exact, since native counts can move. A paired run
+  pairs them as it pairs times: the change is the median of each pair's head over base with its
+  interval, or, where a base sample counted none, the change of the medians with no interval.
+
+A counter that registers only on some path, at its first add, counts as zero in each run or sample
+of that side that lacks it. A side whose harness predates recorded counts has none, so a compare
+shows the other's as `added`. `--out` holds each as `<counter> (<fingerprint>)` beside the headline,
+unit `count`, a sampled one's or `bench`'s with its `lower_value` and `upper_value`.
+
 ## Diagnostics
 
 Beside each measure a run takes, swole derives the ratios that say why a benchmark runs as it
