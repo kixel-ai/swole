@@ -75,8 +75,8 @@ impl Parser {
 		if self.started.is_none()
 			&& let Some(name) = String::from_utf8_lossy(&self.line)
 				.strip_prefix("test ")
-				.and_then(|rest| rest.strip_suffix(" ... "))
-				.map(unmode)
+				.and_then(|rest| rest.split_once(" ... "))
+				.map(|(name, _)| unmode(name))
 		{
 			self.started = Some(name.to_owned());
 			events.push(Event::Started(name.to_owned()));
@@ -101,7 +101,9 @@ impl Parser {
 			} else if let Some(name) = &self.section {
 				let kept = self.captured.get_mut(name).expect("a section has its entry");
 				if kept.len() < MAX_KEPT {
-					kept.push_str(line);
+					// What fits beside the newline, cut at a character.
+					let room = MAX_KEPT - kept.len() - 1;
+					kept.push_str(&line[..line.floor_char_boundary(room)]);
 					kept.push('\n');
 				}
 			}
@@ -155,8 +157,16 @@ fn summary(line: &str) -> bool {
 	line.starts_with("test result: ok. ") || line.starts_with("test result: FAILED. ")
 }
 
-/// Whether `line` is libtest's `running N tests`, which a runner's own output may resemble.
+/// Whether `line` is libtest's `running N tests`, with the seed a shuffled run adds, which a
+/// runner's own output may resemble.
 fn header(line: &str) -> bool {
+	let line = match line
+		.strip_suffix(')')
+		.and_then(|rest| rest.rsplit_once(" (shuffle seed: "))
+	{
+		Some((rest, seed)) if !seed.is_empty() && seed.bytes().all(|byte| byte.is_ascii_digit()) => rest,
+		_ => line,
+	};
 	line.strip_prefix("running ")
 		.and_then(|rest| rest.strip_suffix(" tests").or_else(|| rest.strip_suffix(" test")))
 		.is_some_and(|count| !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit()))
@@ -241,6 +251,9 @@ mod tests {
 		);
 		// A lone `ok` with no test pending is output, not a result.
 		assert_eq!(parser.feed(b"ok\n"), []);
+		// The start line and unended output in one read, from a test that then hangs.
+		assert_eq!(parser.feed(b"test c ... booting"), [started("c")]);
+		assert_eq!(parser.feed(b"\nok\n"), [finished("c", Status::Ok)]);
 	}
 
 	#[test]
@@ -255,6 +268,12 @@ mod tests {
 			parser.feed(b"test c ... ok\n"),
 			[started("c"), finished("c", Status::Ok)]
 		);
+		// Output past the bound is cut to it, at a character.
+		let mut parser = Parser::default();
+		let long = "é".repeat(MAX_KEPT);
+		parser.feed(format!("test a ... FAILED\n\nfailures:\n\n---- a stdout ----\nx\n{long}\n{long}\n").as_bytes());
+		let kept = &parser.captured["a"];
+		assert!(kept.len() <= MAX_KEPT && kept.len() > MAX_KEPT - 4, "{}", kept.len());
 	}
 
 	#[test]
@@ -266,9 +285,11 @@ mod tests {
 running  tests
 running 12 tests
 running 1 test
+running 2 tests (shuffle seed: 7)
+running 2 tests (shuffle seed: )
 "
 			),
-			[Event::Running, Event::Running]
+			[Event::Running, Event::Running, Event::Running]
 		);
 	}
 

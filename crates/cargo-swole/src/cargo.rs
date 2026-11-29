@@ -632,6 +632,8 @@ pub(crate) enum Key<'a> {
 	/// An `[env]` entry for any of these variables, which Cargo gives build scripts by its own
 	/// precedence and options (`force`, `relative`), refused rather than re-implemented.
 	Env(&'a BTreeSet<String>),
+	/// The `build.target` the build is for.
+	Target,
 }
 
 /// Where Cargo's configuration sets `key`, if anywhere: its environment `env`, a `--config`
@@ -653,6 +655,7 @@ fn configured(
 			Key::Runner => name.starts_with("CARGO_TARGET_") && name.ends_with("_RUNNER"),
 			Key::StringRunner(_) => false,
 			Key::Env(_) => false,
+			Key::Target => name == "CARGO_BUILD_TARGET",
 		};
 		if found {
 			return Ok(Some(format!("the environment's {name}")));
@@ -779,6 +782,7 @@ fn config_table(
 			build || host || per("target", "rustflags") || per("host", "rustflags")
 		}
 		Key::Runner => per("target", "runner"),
+		Key::Target => table.get("build").and_then(|build| build.get("target")).is_some(),
 		Key::StringRunner(triple) => table
 			.get("target")
 			.and_then(|targets| targets.get(triple))

@@ -5,7 +5,8 @@ use std::io::Read;
 use std::os::fd::IntoRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
@@ -126,6 +127,8 @@ pub struct Child {
 	child: std::process::Child,
 	slot: usize,
 	messages: Receiver<Message>,
+	/// Whether the process exited, which [`Message::Exited`] may still be queued behind output for.
+	exited: Arc<AtomicBool>,
 	status: Option<ExitStatus>,
 	/// How many of stdout and stderr closed.
 	closed: usize,
@@ -192,6 +195,8 @@ pub fn spawn(mut command: Command) -> Result<Child, String> {
 	let (sender, messages) = std::sync::mpsc::sync_channel(QUEUED);
 	forward(out, sender.clone(), Message::Output);
 	forward(err, sender.clone(), Message::Error);
+	let exited = Arc::new(AtomicBool::new(false));
+	let observed = exited.clone();
 	std::thread::spawn(move || {
 		// Waits without reaping, so the group stays the process's until its stragglers are killed.
 		let mut info = [0u64; 16];
@@ -204,12 +209,14 @@ pub fn spawn(mut command: Command) -> Result<Child, String> {
 				break;
 			}
 		}
+		observed.store(true, Ordering::SeqCst);
 		let _ = sender.send(Message::Exited);
 	});
 	Ok(Child {
 		child,
 		slot,
 		messages,
+		exited,
 		status: None,
 		closed: 0,
 		drain: None,
@@ -236,7 +243,8 @@ impl Child {
 			}
 			if self.status.is_none() {
 				match self.kill {
-					None if now >= deadline => return Ok(Next::Timeout),
+					// One that exited in time is not timed out by its output still being read.
+					None if now >= deadline && !self.exited.load(Ordering::SeqCst) => return Ok(Next::Timeout),
 					Some(kill) if now >= kill => self.signal(SIGKILL),
 					_ => {}
 				}
@@ -245,6 +253,7 @@ impl Child {
 				(Some(_), _) => self.drain.expect("an exited process drains"),
 				(None, Some(kill)) if now < kill => kill,
 				(None, Some(_)) => now + GRACE,
+				(None, None) if self.exited.load(Ordering::SeqCst) => now + GRACE,
 				(None, None) => deadline,
 			};
 			match self.messages.recv_timeout(until.saturating_duration_since(now)) {
