@@ -22,8 +22,12 @@ check:
 test *args:
     cargo test --locked --workspace --all-targets {{ args }}
 
+# Run the doc tests, whose `compile_fail` proves a counter's name is checked as it compiles.
+doc:
+    cargo test --locked --workspace --doc
+
 # Run what CI runs: lint, then test.
-ci: check test
+ci: check test doc
 
 # Run swole from the development checkout: `just run sim --out metrics.json`.
 run *args:
