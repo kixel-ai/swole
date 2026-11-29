@@ -56,6 +56,7 @@ mod offcpu;
 mod perf;
 mod preload;
 mod profile;
+mod recorded;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -900,6 +901,9 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	if strict && counts.counts.is_empty() {
 		return Err("no benchmark ran".to_owned());
 	}
+	for name in counts.counts.keys() {
+		recorded::distinct(name, &counts.measures(name).unwrap_or_default())?;
+	}
 	Ok(counts)
 }
 
@@ -920,6 +924,8 @@ pub(crate) fn median(samples: &[Vec<Measure>]) -> Result<Vec<Measure>, String> {
 		for details in samples {
 			match details.iter().find(|other| other.name == name) {
 				Some(other) => values.push(other.value),
+				// A counter registers at its first add, so a run that never added to it lacks it.
+				None if unit == recorded::UNIT => values.push(0.0),
 				None if perf::derived(name) => continue 'measure,
 				None => return Err(format!("a sample lacks its {name}")),
 			}
@@ -1241,8 +1247,10 @@ pub(crate) fn environment(
 fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf::Pass], threaded: bool) -> Measured {
 	let label = &job.label;
 	let mut every_thread = threaded;
-	let (values, first, libcs, throughput) = 'count: loop {
+	let (values, first, libcs, throughput, runs) = 'count: loop {
 		let mut values = Vec::new();
+		// Each pass's recorded counts, a process of its own counting the same call.
+		let mut runs = Vec::new();
 		let mut libcs: Vec<(String, Option<String>)> = Vec::new();
 		let mut first: Option<perf::Reading> = None;
 		let mut throughput = None;
@@ -1289,6 +1297,13 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 				}
 				Some(_) => {}
 			}
+			let mut recorded = recorded::parse(&text).map_err(|err| format!("{label}: {err}"))?;
+			runs.push(
+				job.expect
+					.as_ref()
+					.and_then(|name| recorded.remove(name))
+					.unwrap_or_default(),
+			);
 			let mut readings = perf::readings(&text, pass.len()).map_err(|err| format!("{label}: {err}"))?;
 			let reading = match (&job.expect, readings.len()) {
 				(Some(name), 1) if readings[0].name == *name => readings.remove(0),
@@ -1329,7 +1344,7 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 			values.push(reading.values.clone());
 			first.get_or_insert(reading);
 		}
-		break (values, first.expect("a host that counts has a pass"), libcs, throughput);
+		break (values, first.expect("a host that counts has a pass"), libcs, throughput, runs);
 	};
 	let libc = fingerprint::require_single_libc(
 		libcs.iter().map(|(label, libc)| (label.as_str(), libc.as_deref())),
@@ -1345,6 +1360,7 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 	if let Some(usage) = first.usage {
 		details.extend(usage.measures(1));
 	}
+	details.extend(recorded::runs(&runs));
 	Ok(vec![Found {
 		name: first.name,
 		count,
@@ -1391,13 +1407,15 @@ fn one(job: &Job, dir: &Path, preload: &Path) -> Measured {
 	let status = valgrind.status().map_err(|e| format!("cannot run valgrind: {e}"))?;
 	if !status.success() {
 		return Err(format!(
-			"{label} failed under Valgrind ({status}); its output is in {}",
+			"{label} failed under Valgrind ({status}){}; its output is in {}",
+			reason(&dir.join("stderr")),
 			dir.display()
 		));
 	}
 	let stdout = printed(&dir.join("stdout"))?;
 	let threads = perf::threads(&stdout);
 	let declared = metrics::Throughput::declared(&stdout).map_err(|err| format!("{label}: {err}"))?;
+	let mut recorded = recorded::parse(&stdout).map_err(|err| format!("{label}: {err}"))?;
 	let mut measured = Vec::new();
 	let mut entries: Vec<_> = std::fs::read_dir(dir)
 		.map_err(|e| format!("cannot read {}: {e}", dir.display()))?
@@ -1420,16 +1438,20 @@ fn one(job: &Job, dir: &Path, preload: &Path) -> Measured {
 			let pid = name["callgrind.".len()..].split('.').next().unwrap_or_default();
 			preload::check(dir, pid, label)?;
 		}
-		measured.extend(found.into_iter().map(|benchmark| Found {
-			threaded: threads.get(&benchmark.name) == Some(&true),
-			watched: threads.contains_key(&benchmark.name),
-			throughput: declared.get(&benchmark.name).copied(),
-			name: benchmark.name,
-			count: benchmark.costs.ir(),
-			libc: None,
-			details: benchmark.costs.measures(),
-			allocs: None,
-			functions: benchmark.functions,
+		measured.extend(found.into_iter().map(|benchmark| {
+			let mut details = benchmark.costs.measures();
+			details.extend(recorded.remove(&benchmark.name).unwrap_or_default());
+			Found {
+				threaded: threads.get(&benchmark.name) == Some(&true),
+				watched: threads.contains_key(&benchmark.name),
+				throughput: declared.get(&benchmark.name).copied(),
+				name: benchmark.name,
+				count: benchmark.costs.ir(),
+				libc: None,
+				details,
+				allocs: None,
+				functions: benchmark.functions,
+			}
 		}));
 	}
 	match &job.expect {
@@ -1445,6 +1467,9 @@ fn one(job: &Job, dir: &Path, preload: &Path) -> Measured {
 		},
 		None if measured.is_empty() => return Err(format!("{label} measured no benchmark")),
 		None => {}
+	}
+	if let Some(name) = recorded.keys().next() {
+		return Err(format!("{label} recorded counts of {name}, which Valgrind counted nothing of"));
 	}
 	Ok(measured)
 }

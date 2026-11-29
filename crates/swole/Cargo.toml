@@ -26,5 +26,10 @@ harness = false
 name = "bypass"
 harness = false
 
+# Counts benchmarks record themselves.
+[[bench]]
+name = "recorded"
+harness = false
+
 [lints]
 workspace = true
