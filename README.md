@@ -768,9 +768,11 @@ enter no fingerprint: they are the benchmark's output, as its instructions are.
   the medians, marked within or beyond their intervals.
 
 The harness prints only the counters a call or sample added to, so a counter added to only on some
-path counts as zero in each run or sample of that side that lacks it. A side whose harness predates recorded counts has none, so a compare
-shows the other's as `added`. `--out` holds each as `<counter> (<fingerprint>)` beside the headline,
-unit `count`, a sampled one's or `bench`'s with its `lower_value` and `upper_value`.
+path counts as zero in each run or sample of that side that lacks it. A side whose harness
+predates recorded counts has none, so a compare shows the other's as `added`. `--out` holds each
+as `<counter> (<fingerprint>)` beside the headline, with the
+[environment's hash](#what-a-benchmark-reads) where the headline's has it, unit `count`, a sampled
+one's or `bench`'s with its `lower_value` and `upper_value`.
 
 ## Diagnostics
 

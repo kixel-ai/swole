@@ -1929,12 +1929,12 @@ mod tests {
 
 	#[test]
 	fn a_counter_takes_only_a_short_lowercase_name() {
-		for bad in ["", "Turns", "worker-turns", "worker turns", "é", &"a".repeat(33)] {
+		for bad in ["", "Turns", "worker-turns", "worker turns", "é", &"a".repeat(29)] {
 			let name: &'static str = Box::leak(bad.to_owned().into_boxed_str());
 			assert!(std::panic::catch_unwind(|| Counter::new(name)).is_err(), "{bad:?}");
 		}
 		let _ = Counter::new("worker_turns_2");
-		let _ = Counter::new("a".repeat(32).leak());
+		let _ = Counter::new("a".repeat(28).leak());
 	}
 
 	#[test]
