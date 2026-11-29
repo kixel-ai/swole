@@ -282,13 +282,17 @@ tunables, which mask features under the same CPU; so can another preload, whose 
 inside a count and whose seed and clock steer it; so can another simulated cache, and another
 cycle model moves the estimated cycles. So each run fingerprints its environment:
 the architecture, every CPUID leaf a probe reads under the same Valgrind, `GLIBC_TUNABLES` as
-the benchmarks inherit it, `valgrind --version`, the preload's bytes, and the
+the benchmarks inherit it, the benchmark processes' mapped libc (by ELF build ID),
+`valgrind --version`, the library directory Valgrind adds to the guest's
+`LD_PRELOAD`, the preload's bytes, and the
 [simulation](#simulated-cycles)'s options and cycle model, hashed into a label such as
 `x86_64-3059cd1d9e65`. The measure every count records names it, `instructions
 (x86_64-3059cd1d9e65)` and `estimated cycles (x86_64-3059cd1d9e65)`, so counts from two environments never share a Kixel Quest series, and
 a hardware change starts a new series instead of reading as a regression. `swole
-fingerprint sim` prints the label on stdout and its inputs on stderr. Beside it, each
-benchmark's series carry the hash of [what it reads](#what-a-benchmark-reads).
+fingerprint sim` prints the label for the probe's libc on stdout and its inputs on stderr.
+A measurement checks that its processes used the probed Valgrind library directory and
+loaded a single libc build, and prints the fingerprint for that build after counting.
+Each benchmark's series also carries the hash of [what it reads](#what-a-benchmark-reads).
 
 A native measure, `quick`'s count or `bench`'s time, follows the host's own CPU, and the
 counters it reads follow what the host lets swole count. So `quick` and `bench` fingerprint the
@@ -307,8 +311,8 @@ fingerprint the benchmark's mapped libc instead, and `bench` the governor it fou
 the run or recorded in `--out` / `--report`.
 
 Valgrind 3.27.1 on x86_64 presents one fixed Intel CPU, not the host's: an AMD Ryzen 9 9950X
-reads `GenuineIntel` family 6 model 0x3c, Haswell, through it. So hosts that support the
-same features share a fingerprint.
+reads `GenuineIntel` family 6 model 0x3c, Haswell, through it. Hosts that support the
+same features share a fingerprint when the other inputs match.
 
 The flake pins Valgrind: a nixpkgs bump that moves it fails evaluation until `flake.nix`'s
 version moves too, since a new Valgrind can count differently and starts new series.
