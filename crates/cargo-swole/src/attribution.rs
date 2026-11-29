@@ -204,6 +204,8 @@ mod tests {
 			threaded: BTreeSet::new(),
 			details: BTreeMap::new(),
 			throughput: BTreeMap::new(),
+			env: BTreeMap::new(),
+			files: BTreeMap::new(),
 			functions: BTreeMap::from([("bench".to_owned(), functions(costs))]),
 		};
 		(counter(base), counter(head))

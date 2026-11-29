@@ -289,6 +289,13 @@ fn run() -> Result<(), String> {
 			meter.heap = heap;
 		}
 		let mut sampler = (case.build)();
+		// Run by swole, a count of one call follows one call it does not count, so what a
+		// benchmark does once a process, such as a library's lazy setup reading the environment
+		// or probing a file, lands outside the count, as it would outside a timed sample. A
+		// borrowed input stays kept across both, as it does across `bench`'s uncounted calls.
+		if watched && warm.is_none() {
+			sampler.time(1);
+		}
 		if warm.is_some() {
 			// Counted as bench times it: after the samples that warm it up, uncounted, one call
 			// that waits out its setup, then batches doubled from one up to the iterations.
@@ -441,6 +448,15 @@ fn started() -> Option<u64> {
 	return macos::started();
 	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 	None
+}
+
+/// Tells swole's preload whether a measured call runs, where there is one.
+#[inline(always)]
+fn measuring(on: bool) {
+	#[cfg(target_os = "linux")]
+	perf::measuring(on);
+	#[cfg(not(target_os = "linux"))]
+	let _ = on;
 }
 
 /// How many threads the process has, as far as the harness can tell.
@@ -828,6 +844,8 @@ pub mod __private {
 			if let Some(watch) = &self.watch {
 				watch.borrow_mut().before();
 			}
+			// After the meter's own look at the process's threads, which is no read of the call's.
+			crate::measuring(true);
 			crate::valgrind::request(crate::valgrind::ZERO_STATS, 0);
 			crate::valgrind::request(crate::valgrind::START_INSTRUMENTATION, 0);
 			#[cfg(target_os = "linux")]
@@ -855,6 +873,7 @@ pub mod __private {
 			}
 			crate::valgrind::request(crate::valgrind::STOP_INSTRUMENTATION, 0);
 			crate::valgrind::request(crate::valgrind::DUMP_STATS_AT, self.name.as_ptr() as usize);
+			crate::measuring(false);
 			if let Some(watch) = &self.watch {
 				watch.borrow_mut().after();
 			}
