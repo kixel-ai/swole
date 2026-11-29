@@ -228,7 +228,8 @@ the architecture, every CPUID leaf a probe reads under the same Valgrind, `GLIBC
 the benchmarks inherit it, `valgrind --version`, the preload's bytes, the
 [simulation](#simulated-cycles)'s options and cycle model, and the rustflags the environment or
 Cargo's configuration gave the build, merged as above and not swole's own (a build given none
-has the label of the host alone), hashed into a label such as
+has the label of the host alone; a program built outside swole with `--build` is given none,
+since swole never sees its flags), hashed into a label such as
 `x86_64-3059cd1d9e65`. The measure every count records names it, `instructions
 (x86_64-3059cd1d9e65)` and `estimated cycles (x86_64-3059cd1d9e65)`, so counts from two environments never share a Kixel Quest series, and
 a hardware change starts a new series instead of reading as a regression. `swole
