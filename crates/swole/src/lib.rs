@@ -11,6 +11,10 @@ use std::io::{BufRead, Write};
 /// what each call processes. See the README for what each passes the function.
 pub use swole_macros::bench;
 
+pub use recorded::Counter;
+
+mod recorded;
+
 /// The variable naming the one benchmark a run counts or times, which swole sets on each job.
 const ONLY: &str = "SWOLE_BENCH";
 
@@ -51,6 +55,10 @@ const PROFILES: &str = "swole profiles ";
 /// too old to prints nothing. A line of its own, so a runner that predates it still reads
 /// `PROFILES` alone.
 const INSIDE: &str = "swole profile inside clock";
+
+/// What a run prints before a value a benchmark's [`Counter`] recorded over a call, or over a
+/// sample's calls, the counter's name, and the benchmark's name, a line for each counter added to.
+const RECORDED: &str = "swole recorded ";
 
 /// How many times a benchmark that times itself runs its work, as a loop takes it:
 /// `for _ in iterations`.
@@ -314,8 +322,11 @@ fn run() -> Result<(), String> {
 				batch *= 2;
 			}
 		}
+		recorded::reset();
 		let calls = sampler.count(&meter, iterations);
+		let values = recorded::values();
 		drop(sampler);
+		recorded::check().map_err(|err| format!("{name}: {err}"))?;
 		let watch = meter.finish().map_err(|err| format!("{name}: {err}"))?;
 		// The records start on a fresh line, as a benchmark's own output may not have ended one,
 		// so a record never runs into it; the rest follow the first, all under one lock, so a
@@ -370,6 +381,12 @@ fn run() -> Result<(), String> {
 			}
 			record(format_args!("{COUNTED}{} {name}", values.join(" ")))?;
 		}
+		// A count over iterations is bench's counter pass, which reads no recorded counts.
+		if warm.is_none() {
+			for (counter, value) in values {
+				record(format_args!("{RECORDED}{value} {counter} {name}"))?;
+			}
+		}
 		// What each call processes is a measurement's input, not listing noise, so `--quiet` keeps
 		// it. `cases` refused any amount but a positive one.
 		if let Some(__private::Throughput { unit, amount: Some(n) }) = &case.throughput {
@@ -379,7 +396,8 @@ fn run() -> Result<(), String> {
 			record(format_args!("{RAN}{name}"))?;
 		}
 	}
-	Ok(())
+	// An add after the last case, such as from a thread that outlived its call.
+	recorded::check()
 }
 
 /// The `hardware` and `software` perf counters swole opened on this process, which with
@@ -528,7 +546,10 @@ fn serve(
 		let before_started = (watch_threads && !reported_threaded).then(started).flatten();
 		#[cfg(all(unix, target_pointer_width = "64"))]
 		let (window, start) = (std::time::Instant::now(), rusage::Usage::now());
+		recorded::reset();
 		let nanos = sampler.time(iterations);
+		let values = recorded::values();
+		recorded::check().map_err(|err| format!("{name}: {err}"))?;
 		// What the process used, and over how long, goes before the sample's line, which an older
 		// swole waits for, reading what precedes it as the benchmark's own output.
 		#[cfg(all(unix, target_pointer_width = "64"))]
@@ -566,13 +587,23 @@ fn serve(
 		} else {
 			String::new()
 		};
+		let recorded: String = values
+			.into_iter()
+			.map(|(counter, value)| format!("\n{RECORDED}{value} {counter} {name}"))
+			.collect();
 		// One write, which takes stdout's lock once, so a thread the benchmark left printing
 		// cannot write between the records.
-		write!(out, "{throughput}{libc_line}{threaded_line}{used}\n{SAMPLE}{nanos}\n")
-			.and_then(|()| out.flush())
-			.map_err(|e| format!("cannot write a sample: {e}"))?;
+		write!(
+			out,
+			"{throughput}{libc_line}{threaded_line}{used}{recorded}\n{SAMPLE}{nanos}\n"
+		)
+		.and_then(|()| out.flush())
+		.map_err(|e| format!("cannot write a sample: {e}"))?;
 	}
-	Ok(())
+	// An add after the last sample, such as from a thread that outlived its call or the drop of the
+	// input the sampler kept.
+	drop(sampler);
+	recorded::check().map_err(|err| format!("{name}: {err}"))
 }
 
 /// The counts of hardware and software counters the variable `key` holds as
@@ -688,6 +719,12 @@ pub mod __private {
 			unit: "items",
 			amount: n.try_into().ok(),
 		}
+	}
+
+	/// Calls `amount` with a clone of a case's argument, which gives a closure such as `|s| s.len()`
+	/// its parameter's type, as calling the closure directly would not.
+	pub fn amount<A: Clone, N>(arg: &A, amount: impl FnOnce(A) -> N) -> N {
+		amount(arg.clone())
 	}
 
 	inventory::collect!(Bench);
@@ -849,6 +886,7 @@ pub mod __private {
 		/// Zeroes the counts and starts counting.
 		#[inline(always)]
 		pub fn start(&self) {
+			crate::recorded::open();
 			if let Some(watch) = &self.watch {
 				watch.borrow_mut().before();
 			}
@@ -885,6 +923,7 @@ pub mod __private {
 			if let Some(watch) = &self.watch {
 				watch.borrow_mut().after();
 			}
+			crate::recorded::close();
 		}
 
 		/// Watches an uncounted call (skipped by stratified sampling) for worker threads without
@@ -892,10 +931,10 @@ pub mod __private {
 		#[inline(always)]
 		pub(crate) fn uncounted<R>(&self, f: impl FnOnce() -> R) -> R {
 			let Some(watch) = &self.watch else {
-				return f();
+				return measured(f);
 			};
 			let before = watch.borrow_mut().begin_uncounted();
-			let out = f();
+			let out = measured(f);
 			watch.borrow_mut().end_uncounted(before);
 			out
 		}
@@ -1031,6 +1070,7 @@ pub mod __private {
 	/// they record lies within the time.
 	#[inline(always)]
 	fn clock<const PROFILED: bool>() -> Instant {
+		crate::recorded::open();
 		let start = Instant::now();
 		if PROFILED {
 			profile(true);
@@ -1044,17 +1084,30 @@ pub mod __private {
 		if PROFILED {
 			profile(false);
 		}
-		start.elapsed()
+		let elapsed = start.elapsed();
+		crate::recorded::close();
+		elapsed
 	}
 
 	/// What a benchmark that times itself returns, with a profile's events running around it,
 	/// which cannot start with its clock.
 	#[inline(always)]
 	fn own(call: impl FnOnce() -> Duration) -> u64 {
+		crate::recorded::open();
 		profile(true);
 		let elapsed = call();
 		profile(false);
+		crate::recorded::close();
 		nanos(elapsed)
+	}
+
+	/// Calls `f` as a measured call, whose [`crate::Counter`] adds count, outside any clock or count.
+	#[inline(always)]
+	fn measured<R>(f: impl FnOnce() -> R) -> R {
+		crate::recorded::open();
+		let out = f();
+		crate::recorded::close();
+		out
 	}
 
 	/// The nanoseconds in `elapsed`, as a sample reports them.
@@ -1463,6 +1516,13 @@ mod tests {
 		fresh(|| (), |()| ())
 	}
 
+	/// Holds every test that measures a call, since whether one is measured, and the counters
+	/// registered, are the process's.
+	fn serial() -> std::sync::MutexGuard<'static, ()> {
+		static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+		SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+	}
+
 	fn bench(module: &'static str, name: &'static str) -> Bench {
 		Bench {
 			file: "benches/a.rs",
@@ -1566,6 +1626,7 @@ mod tests {
 
 	#[test]
 	fn a_fresh_input_is_built_for_every_call_before_any_runs() {
+		let _serial = serial();
 		let log = Log::default();
 		let (made, called) = (log.clone(), log.clone());
 		let mut sampler = fresh(
@@ -1611,6 +1672,7 @@ mod tests {
 
 	#[test]
 	fn a_count_over_iterations_runs_them_all_with_stratified_phase_free_picks() {
+		let _serial = serial();
 		let calls = Rc::new(RefCell::new(0u64));
 		let made = calls.clone();
 		let mut sampler = fresh(|| 1u64, move |n: u64| *made.borrow_mut() += n);
@@ -1639,6 +1701,7 @@ mod tests {
 
 	#[test]
 	fn a_kept_input_takes_its_steps_around_each_call() {
+		let _serial = serial();
 		let log = Log::default();
 		let (before, after, called) = (log.clone(), log.clone(), log.clone());
 		let mut sampler = kept(
@@ -1680,6 +1743,7 @@ mod tests {
 
 	#[test]
 	fn a_benchmark_that_times_itself_reports_its_own_time() {
+		let _serial = serial();
 		let mut sampler = kept_timed(0u64, |runs: &mut u64, iterations: Iterations| {
 			*runs += 1;
 			Duration::from_nanos(iterations.into_iter().map(|i| i + 1).sum())
@@ -1700,6 +1764,7 @@ mod tests {
 
 	#[test]
 	fn serves_a_sample_for_each_line() {
+		let _serial = serial();
 		let mut out = Vec::new();
 		let sampler = kept_timed((), |_: &mut (), iterations: Iterations| {
 			Duration::from_nanos(10 * iterations.get())
@@ -1710,7 +1775,10 @@ mod tests {
 		// What each call processes comes once, before the first sample.
 		let rest = out.strip_prefix("\nswole throughput bytes 8 a\n").unwrap();
 		assert!(!rest.contains(THROUGHPUT), "{out}");
-		let lines: Vec<&str> = rest.lines().filter(|line| !line.is_empty()).collect();
+		let lines: Vec<&str> = rest
+			.lines()
+			.filter(|line| !line.is_empty() && !line.starts_with(RECORDED))
+			.collect();
 		#[cfg(all(unix, target_pointer_width = "64"))]
 		{
 			// What the process used over each sample comes first, so an older swole reads it as the
@@ -1735,7 +1803,10 @@ mod tests {
 			)
 			.unwrap();
 			let out = String::from_utf8(out).unwrap();
-			let lines: Vec<&str> = out.lines().filter(|line| !line.is_empty()).collect();
+			let lines: Vec<&str> = out
+				.lines()
+				.filter(|line| !line.is_empty() && !line.starts_with(RECORDED))
+				.collect();
 			assert_eq!(lines.len(), 3, "{out}");
 			assert!(lines[0].starts_with(RUSAGE), "{out}");
 			let wall: u64 = lines[1].strip_prefix(WALL).unwrap().parse().unwrap();
@@ -1747,5 +1818,149 @@ mod tests {
 			let err = serve("a", nothing(), String::new(), bad.as_bytes(), Vec::new(), false).unwrap_err();
 			assert!(err.contains("cannot sample"), "{bad:?}: {err}");
 		}
+	}
+
+	static TURNS: Counter = Counter::new("test_turns");
+
+	#[test]
+	fn records_what_each_measured_call_or_sample_added() {
+		let _serial = serial();
+		recorded::forgive();
+		let mut sampler = kept(0u64, |_: &mut u64| TURNS.add(3), step(|_: &mut u64| {}), None);
+		recorded::reset();
+		sampler.count(&Meter::new("a", None, false, false).unwrap(), 1);
+		assert!(recorded::values().contains(&("test_turns", 3)));
+		// A counter registered before, but added to by no call since, is no later benchmark's.
+		recorded::reset();
+		nothing().count(&Meter::new("b", None, false, false).unwrap(), 1);
+		assert!(!recorded::values().iter().any(|(name, _)| *name == "test_turns"));
+		// Counted over every call, measured or not, as a count over iterations runs them.
+		recorded::reset();
+		sampler.count(&Meter::new("a", None, false, false).unwrap(), 100);
+		assert!(recorded::values().contains(&("test_turns", 300)));
+		recorded::check().unwrap();
+
+		// A sample's line holds its calls' total, before the sample's own.
+		let mut out = Vec::new();
+		serve("a", sampler, String::new(), "2\n4\n".as_bytes(), &mut out, false).unwrap();
+		let out = String::from_utf8(out).unwrap();
+		let recorded: Vec<&str> = out.lines().filter(|line| line.starts_with(RECORDED)).collect();
+		assert!(recorded.contains(&"swole recorded 6 test_turns a"), "{out}");
+		assert!(recorded.contains(&"swole recorded 12 test_turns a"), "{out}");
+		let at = |needle: &str| out.find(needle).unwrap();
+		assert!(at("swole recorded 6 ") < at("swole sample "), "{out}");
+		// A benchmark that times itself records over its own iterations.
+		let sampler = kept_timed((), |_: &mut (), iterations: Iterations| {
+			TURNS.add(iterations.get());
+			Duration::from_nanos(1)
+		});
+		let mut out = Vec::new();
+		serve("a", sampler, String::new(), "5\n".as_bytes(), &mut out, false).unwrap();
+		assert!(
+			String::from_utf8(out)
+				.unwrap()
+				.contains("swole recorded 5 test_turns a")
+		);
+	}
+
+	#[test]
+	fn an_add_outside_a_measured_call_fails_naming_its_counter() {
+		static SETUP: Counter = Counter::new("test_setup");
+		static STEP: Counter = Counter::new("test_step");
+		static BETWEEN: Counter = Counter::new("test_between");
+		static LATE: Counter = Counter::new("test_late");
+		let _serial = serial();
+		let outside = |name: &str, err: String| {
+			assert!(
+				err.contains(&format!(
+					"swole::Counter {name} was added to while no call was measured"
+				)),
+				"{err}"
+			);
+			recorded::forgive();
+		};
+		recorded::forgive();
+
+		// In setup, which runs just before each call.
+		let sampler = fresh(|| SETUP.add(1), |()| ());
+		let err = serve("a", sampler, String::new(), "1\n".as_bytes(), Vec::new(), false).unwrap_err();
+		outside("test_setup", err);
+
+		// In a step between calls.
+		let sampler = kept((), |_: &mut ()| (), step(|_: &mut ()| STEP.add(1)), None);
+		let err = serve("a", sampler, String::new(), "1\n".as_bytes(), Vec::new(), false).unwrap_err();
+		outside("test_step", err);
+
+		// In the drop of the input a sampler kept, after the last sample.
+		static DROPPED: Counter = Counter::new("test_dropped");
+		struct Adds;
+		impl Drop for Adds {
+			fn drop(&mut self) {
+				DROPPED.add(1);
+			}
+		}
+		let sampler = kept(Adds, |_: &mut Adds| (), None, None);
+		let err = serve("a", sampler, String::new(), "1\n".as_bytes(), Vec::new(), false).unwrap_err();
+		outside("test_dropped", err);
+
+		// Between samples, which no call covers.
+		let mut sampler = nothing();
+		sampler.time(1);
+		BETWEEN.add(1);
+		sampler.time(1);
+		outside("test_between", recorded::check().unwrap_err());
+
+		// From a thread its call started, which adds once the call has returned.
+		let (go, wait) = std::sync::mpsc::channel::<()>();
+		let worker = Rc::new(RefCell::new(None));
+		let spawned = worker.clone();
+		let mut sampler = kept(
+			Some(wait),
+			move |wait: &mut Option<std::sync::mpsc::Receiver<()>>| {
+				let wait = wait.take().unwrap();
+				*spawned.borrow_mut() = Some(std::thread::spawn(move || {
+					wait.recv().unwrap();
+					LATE.add(1);
+				}));
+			},
+			None,
+			None,
+		);
+		sampler.count(&Meter::new("a", None, false, false).unwrap(), 1);
+		recorded::check().unwrap();
+		go.send(()).unwrap();
+		worker.borrow_mut().take().unwrap().join().unwrap();
+		outside("test_late", recorded::check().unwrap_err());
+	}
+
+	#[test]
+	fn a_counter_takes_only_a_short_lowercase_name() {
+		for bad in ["", "Turns", "worker-turns", "worker turns", "é", &"a".repeat(29)] {
+			let name: &'static str = Box::leak(bad.to_owned().into_boxed_str());
+			assert!(std::panic::catch_unwind(|| Counter::new(name)).is_err(), "{bad:?}");
+		}
+		let _ = Counter::new("worker_turns_2");
+		let _ = Counter::new("a".repeat(28).leak());
+	}
+
+	#[test]
+	fn two_counters_of_one_name_fail() {
+		static FIRST: Counter = Counter::new("test_twice");
+		static SECOND: Counter = Counter::new("test_twice");
+		let _serial = serial();
+		recorded::forgive();
+		let mut sampler = fresh(
+			|| (),
+			|()| {
+				FIRST.add(1);
+				SECOND.add(1);
+			},
+		);
+		sampler.count(&Meter::new("a", None, false, false).unwrap(), 1);
+		assert_eq!(
+			recorded::check().unwrap_err(),
+			"two swole::Counters are named test_twice"
+		);
+		recorded::forgive();
 	}
 }

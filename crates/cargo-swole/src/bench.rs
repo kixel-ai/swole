@@ -227,8 +227,9 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let mut times = BTreeMap::new();
 	// Each benchmark's other measures, by side: the base's, then the head's.
 	let mut details: [BTreeMap<String, Vec<Measure>>; 2] = Default::default();
-	// Each paired benchmark's throughput change, from its paired timing.
-	let mut rates = BTreeMap::new();
+	// Each paired benchmark's changes its paired timing gives, by measure: each recorded count's,
+	// and its throughput's.
+	let mut changes: BTreeMap<String, BTreeMap<String, metrics::Paired>> = BTreeMap::new();
 	// The benchmarks beside which another thread ran, on either side, whose counters, when the
 	// host has them, every thread inherited.
 	let mut threaded = std::collections::BTreeSet::new();
@@ -308,6 +309,11 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					let nanos: Vec<(u64, u64)> = pairs.iter().map(|(b, h)| (b.nanos, h.nanos)).collect();
 					let base_used = usage(pairs.iter().map(|(b, _)| b), iterations);
 					let head_used = usage(pairs.iter().map(|(_, h)| h), iterations);
+					// What each side recorded, beside what it used, and how each count changed by pair.
+					let base_used = recorded(base_used, pairs.iter().map(|(b, _)| b), iterations);
+					let head_used = recorded(head_used, pairs.iter().map(|(_, h)| h), iterations);
+					let totals: Vec<_> = pairs.iter().map(|(b, h)| (&b.recorded, &h.recorded)).collect();
+					changes.insert(name.clone(), crate::recorded::paired(&totals, iterations, declared));
 					let timed = Times::pairs(iterations, &nanos).map_err(|err| format!("{name}: {err}"))?;
 					(
 						timed,
@@ -349,7 +355,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					process.finish()?;
 					let nanos: Vec<u64> = samples.iter().map(|sample| sample.nanos).collect();
 					let timed = Times::alone(side, iterations, &nanos).map_err(|err| format!("{name}: {err}"))?;
-					let used = usage(samples.iter(), iterations);
+					let used = recorded(usage(samples.iter(), iterations), samples.iter(), iterations);
 					(
 						timed,
 						iterations,
@@ -473,6 +479,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 				}
 				let derived = crate::diagnose::derive(&measures, true);
 				measures.extend(derived);
+				crate::recorded::distinct(&name, &measures)?;
 				if !measures.is_empty() {
 					details[i].insert(name.clone(), measures);
 				}
@@ -484,6 +491,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 				for side in &mut details {
 					side.remove(&name);
 				}
+				changes.remove(&name);
 				libcs.truncate(libcs_before);
 				continue;
 			}
@@ -534,7 +542,10 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			&& !own.contains(&true)
 			&& let Some(scale) = head.scale(base)
 		{
-			rates.insert(name.clone(), scale / ratio.value - 1.0);
+			changes.entry(name.clone()).or_default().insert(
+				"throughput".to_owned(),
+				metrics::Paired::rate(scale / ratio.value - 1.0),
+			);
 		}
 		if threaded.contains(&name) {
 			seen.insert(name.clone(), true);
@@ -585,7 +596,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let pick = metrics::Pick::new(order, options.all_details, paired);
 	print!(
 		"{}",
-		metrics::details(paired.then_some(base_details), head_details, &rates, &pick)
+		metrics::details(paired.then_some(base_details), head_details, &changes, &pick)
 	);
 	if let Some(sampling) = &sampling {
 		print!("{}", crate::profile::table(&profiles, pick.names(), sampling));
@@ -665,6 +676,20 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 	// Over the harness's own wall clock, which none of swole's requests and replies add to.
 	measures.extend(windows.and_then(crate::diagnose::busy));
 	Some(measures)
+}
+
+/// What a side `used` over its timed `samples`, with what its benchmark recorded over them beside
+/// it, a call's share of each.
+fn recorded<'a>(
+	used: Option<Vec<Measure>>,
+	samples: impl Iterator<Item = &'a Sample> + Clone,
+	iterations: u64,
+) -> Option<Vec<Measure>> {
+	let recorded = crate::recorded::side(samples.map(|sample| &sample.recorded), iterations);
+	if recorded.is_empty() {
+		return used;
+	}
+	Some(used.into_iter().flatten().chain(recorded).collect())
 }
 
 /// What counting a benchmark found.
@@ -1101,7 +1126,7 @@ fn by_name(jobs: Vec<Job>) -> BTreeMap<String, Job> {
 }
 
 /// One sample of one side.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Sample {
 	/// What the benchmark's timed part took.
 	nanos: u64,
@@ -1112,6 +1137,8 @@ struct Sample {
 	window: Option<Duration>,
 	/// Whether the timing process observed another thread alive during this sample.
 	threaded: bool,
+	/// What each of the benchmark's counters recorded over the sample's calls.
+	recorded: crate::recorded::Totals,
 }
 
 /// A benchmark set up in a process of one side, which runs a sample when asked.
@@ -1197,17 +1224,17 @@ impl Coin {
 
 /// A median and a 95% confidence interval around it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Estimate {
-	value: f64,
-	lower: f64,
-	upper: f64,
+pub(crate) struct Estimate {
+	pub value: f64,
+	pub lower: f64,
+	pub upper: f64,
 }
 
 impl Estimate {
 	/// The median of `values` and a distribution-free 95% interval around it: the order statistics
 	/// that a binomial count of values below the median puts it between, which a few samples a
 	/// spike of load stretched cannot move.
-	fn median(mut values: Vec<f64>) -> Self {
+	pub(crate) fn median(mut values: Vec<f64>) -> Self {
 		values.sort_by(f64::total_cmp);
 		let n = values.len();
 		let value = if n % 2 == 1 {
@@ -1223,7 +1250,7 @@ impl Estimate {
 		}
 	}
 
-	fn map(self, f: impl Fn(f64) -> f64) -> Self {
+	pub(crate) fn map(self, f: impl Fn(f64) -> f64) -> Self {
 		Self {
 			value: f(self.value),
 			lower: f(self.lower),
@@ -1459,6 +1486,15 @@ fn file(
 				units.insert(series.clone(), unit);
 				measures.insert(series, metrics::Point::of(found)?);
 			}
+			// A count a call, a sample's total over its calls, which need not be whole.
+			for (series, found) in crate::recorded::series(allocs, host) {
+				units.insert(series.clone(), crate::recorded::UNIT);
+				let point = metrics::Point {
+					value: number(found.value),
+					spread: found.spread.map(|(lower, upper)| (number(lower), number(upper))),
+				};
+				measures.insert(series, point);
+			}
 			values.insert(name.clone(), measures);
 		}
 		Ok(values)
@@ -1630,8 +1666,9 @@ impl Process {
 			Err(e) => format!("cannot wait for it: {e}"),
 		};
 		format!(
-			"{} stopped timing ({status}); its output is in {}",
+			"{} stopped timing ({status}){}; its output is in {}",
 			self.label,
+			crate::reason(&self.dir.join("stderr")),
 			self.dir.display()
 		)
 	}
@@ -1652,7 +1689,11 @@ impl Process {
 		std::io::copy(&mut stdout, &mut log).map_err(|e| format!("cannot keep {label}'s output: {e}"))?;
 		let status = child.wait().map_err(|e| format!("cannot wait for {label}: {e}"))?;
 		if !status.success() {
-			return Err(format!("{label} failed ({status}); its output is in {}", dir.display()));
+			return Err(format!(
+				"{label} failed ({status}){}; its output is in {}",
+				crate::reason(&dir.join("stderr")),
+				dir.display()
+			));
 		}
 		Ok(())
 	}
@@ -1672,6 +1713,7 @@ impl Side for Process {
 		let mut usage = None;
 		let mut window = None;
 		let mut threaded = false;
+		let mut recorded = Vec::new();
 		loop {
 			line.clear();
 			match self.stdout.read_until(b'\n', &mut line) {
@@ -1705,6 +1747,7 @@ impl Side for Process {
 					usage: usage.take(),
 					window: window.take(),
 					threaded,
+					recorded,
 				});
 			}
 			if let Some(nanos) = line
@@ -1716,6 +1759,19 @@ impl Side for Process {
 					.and_then(|nanos| nanos.parse().ok())
 					.ok_or_else(|| format!("{} printed {WINDOW}{}", self.label, String::from_utf8_lossy(nanos)))?;
 				window = Some(Duration::from_nanos(nanos));
+				continue;
+			}
+			if let Some(rest) = line
+				.strip_prefix(crate::recorded::RECORDED.as_bytes())
+				.and_then(|rest| rest.strip_suffix(b"\n"))
+			{
+				let rest = String::from_utf8_lossy(rest);
+				let (value, counter, name) =
+					crate::recorded::record(&rest).map_err(|err| format!("{}: {err}", self.label))?;
+				if name != self.label || recorded.iter().any(|(of, _)| of == counter) {
+					return Err(format!("{}: recorded {rest}", self.label));
+				}
+				recorded.push((counter.to_owned(), value));
 				continue;
 			}
 			if let Some(fields) = line
@@ -1828,6 +1884,7 @@ mod tests {
 				usage: None,
 				window: None,
 				threaded: false,
+				recorded: Vec::new(),
 			})
 		}
 	}
