@@ -23,4 +23,4 @@ Recommendations for the implementer:
 
 ## Related
 
-- [Diff-scoped benchmark selection](/quest/m0/diff-selection.md) - conservative `cargo metadata` affected-package selection that `swole test --changed <base>` can share
+- [Diff-scoped benchmark selection](/quest/m0/diff-selection.md) - conservative `cargo metadata` affected-package selection shared by plain `swole test`
