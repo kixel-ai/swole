@@ -56,7 +56,7 @@ impl Fingerprint {
 			"valgrind --version",
 		)?;
 		let exe = crate::perf::helper()?;
-		let mut probe = crate::valgrind()?;
+		let mut probe = crate::valgrind(crate::Dump::Function)?;
 		probe.arg("--callgrind-out-file=/dev/null").arg(exe).arg(crate::PROBE);
 		let cpu = output(&mut probe, "the CPU probe under Valgrind")?;
 		Ok(Self {
