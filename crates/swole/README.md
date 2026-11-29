@@ -66,9 +66,9 @@ fn main() {
 
 ```bash
 cargo bench                                    # each benchmark once, natively
-nix run github:kixel-ai/swole -- sim           # each one counted under Valgrind
+nix run github:kixel-ai/swole -- sim --all     # each one counted under Valgrind
 nix run github:kixel-ai/swole -- sim main      # each one's change from main
-nix run github:kixel-ai/swole -- quick         # each one counted with this host's perf counters
+nix run github:kixel-ai/swole -- quick --all   # each one counted with this host's perf counters
 nix run github:kixel-ai/swole -- bench         # each one timed, with every counter
 nix run github:kixel-ai/swole -- bench main    # each one timed beside main's
 ```

@@ -87,7 +87,7 @@ Benchmarks are the Cargo workspace's, written with swole's harness, or for sim, 
 compatibility crates, unless --program names them. list builds them and prints each one's
 name a line, as --benchmarks reads them, without running any.
 
-A plain quick or sim, with no <base>, --benchmarks, or --program, measures only the benchmarks
+A plain quick or sim, with no <base>, --benchmarks, or --program, runs only the benchmarks
 the change since its Git base can affect: --since's revision, else the merge queue's QUEST_BASE,
 else the branch's upstream (not its own pushed copy), and prints the base and the scope before
 building. With no base, or with nothing the change reaches, it fails or measures none; --all
@@ -232,6 +232,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 				&cargo::Build {
 					args: cargo,
 					rustflags: &[],
+					only: None,
 				},
 			)?;
 			// A listing that finds none fails as a run that measures none does.
@@ -308,6 +309,8 @@ pub(crate) struct Options {
 	since: Option<String>,
 	/// The files the change since the base touched, once a plain run found them.
 	changed: Option<scope::Changed>,
+	/// The only benchmark targets, by root source file, that run, when a scoped run narrowed them.
+	only: Option<BTreeSet<PathBuf>>,
 }
 
 impl Options {
@@ -325,6 +328,7 @@ impl Options {
 			all: false,
 			since: None,
 			changed: None,
+			only: None,
 		};
 		let mut args = args.iter();
 		while let Some(arg) = args.next() {
@@ -743,6 +747,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 			&cargo::Build {
 				args: &options.cargo,
 				rustflags: &[],
+				only: options.only.as_ref(),
 			},
 		)?
 	} else {
@@ -929,14 +934,17 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	// What a later run orders by, from a count that is a plain run's: a compare's two sides
 	// count in a worktree of their own, whose files no later change names.
 	if strict && matches!(counter.kind, CounterKind::Valgrind) && options.programs.is_empty() {
-		scope::record(
+		// Advisory, so a failure to keep one leaves the measurement it follows whole.
+		if let Err(err) = scope::record(
 			dir,
 			first
 				.iter()
 				.flatten()
 				.filter(|found| !found.files.is_empty())
 				.map(|found| (found.name.as_str(), &found.files)),
-		)?;
+		) {
+			eprintln!("swole: warning: {err}");
+		}
 	}
 	for found in first.into_iter().flatten() {
 		if let Some(heap::Allocs::Counted(measures)) = found.allocs {
