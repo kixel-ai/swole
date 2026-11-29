@@ -1012,9 +1012,12 @@ fn ran(stdout: &str) -> Result<Option<(Harness, Vec<String>)>, String> {
 	match (harness.is_empty(), is_codspeed) {
 		(true, false) => Ok(None),
 		(false, false) => {
+			// The last, which the harness prints right before its names, after any line of a
+			// benchmark's own as its args evaluate.
 			same_release(
 				stdout
 					.lines()
+					.rev()
 					.find_map(|line| line.strip_prefix(HARNESS_LISTED_VERSION)),
 			)?;
 			Ok(Some((Harness::Swole, harness)))
@@ -1106,6 +1109,9 @@ mod tests {
 		let old = ran("swole ran benches/a.rs::f\n").unwrap_err();
 		assert!(old.contains("predates"), "{old}");
 		let other = ran("swole version 0.0.1\nswole ran benches/a.rs::f\n").unwrap_err();
+		// A benchmark's own line that looks like the record comes before the harness's.
+		let own = format!("swole version 0.0.1{version}swole ran benches/a.rs::f\n");
+		assert!(ran(&own).is_ok());
 		assert!(other.contains("--version 0.0.1"), "{other}");
 	}
 
