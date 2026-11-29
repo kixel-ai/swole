@@ -323,7 +323,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					let base_used = recorded(base_used, pairs.iter().map(|(b, _)| b), iterations);
 					let head_used = recorded(head_used, pairs.iter().map(|(_, h)| h), iterations);
 					let totals: Vec<_> = pairs.iter().map(|(b, h)| (&b.recorded, &h.recorded)).collect();
-					changes.insert(name.clone(), crate::recorded::paired(&totals, iterations));
+					changes.insert(name.clone(), crate::recorded::paired(&totals, iterations, declared));
 					let timed = Times::pairs(iterations, &nanos).map_err(|err| format!("{name}: {err}"))?;
 					(
 						timed,

@@ -908,7 +908,8 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 }
 
 /// Each measure of a benchmark's `samples`, the median of its values, with their least and most
-/// when it took more than one, so a measure the scheduler moves reads as its spread, not one draw.
+/// when it took more than one, or when a sample is itself a spread, such as quick's recorded counts
+/// whose passes disagreed, so a measure that moves reads as its spread, not one draw.
 /// A ratio of counters a sample may leave undefined, as a top-down split when neither of its pair
 /// counted, is kept only when every sample defines it; any other measure every sample must have.
 pub(crate) fn median(samples: &[Vec<Measure>]) -> Result<Vec<Measure>, String> {
@@ -921,9 +922,16 @@ pub(crate) fn median(samples: &[Vec<Measure>]) -> Result<Vec<Measure>, String> {
 	let mut measures = Vec::new();
 	'measure: for (name, unit) in names {
 		let mut values = Vec::with_capacity(samples.len());
+		// The least and most any sample held, its own spread included.
+		let mut bounds: Option<(f64, f64)> = None;
 		for details in samples {
 			match details.iter().find(|other| other.name == name) {
-				Some(other) => values.push(other.value),
+				Some(other) => {
+					values.push(other.value);
+					if let Some((least, most)) = other.spread {
+						bounds = Some(bounds.map_or((least, most), |(l, m)| (l.min(least), m.max(most))));
+					}
+				}
 				// A counter registers at its first add, so a run that never added to it lacks it.
 				None if unit == recorded::UNIT => values.push(0.0),
 				None if perf::derived(name) => continue 'measure,
@@ -932,9 +940,11 @@ pub(crate) fn median(samples: &[Vec<Measure>]) -> Result<Vec<Measure>, String> {
 		}
 		values.sort_by(f64::total_cmp);
 		let mut median = Measure::new(name, values[values.len() / 2], unit);
-		if values.len() > 1 {
-			median.spread = Some((values[0], values[values.len() - 1]));
-		}
+		let (least, most) = (values[0], values[values.len() - 1]);
+		median.spread = match bounds {
+			Some((l, m)) => Some((least.min(l), most.max(m))),
+			None => (values.len() > 1).then_some((least, most)),
+		};
 		measures.push(median);
 	}
 	Ok(measures)
@@ -1514,6 +1524,17 @@ mod tests {
 			assert_eq!(measures[0].spread, Some((1.0, 3.0)));
 		}
 		assert!(median(&[vec![counter(1.0), split(5.0)], vec![split(6.0)]]).is_err());
+		// A lone sample that is itself a spread, as quick's passes that disagreed on a recorded
+		// count give, stays one, and widens a median of several.
+		let spread = |value, spread| Measure {
+			spread,
+			..Measure::new("turns", value, recorded::UNIT)
+		};
+		let lone = median(&[vec![spread(5.0, Some((3.0, 5.0)))]]).unwrap();
+		assert_eq!(lone[0].spread, Some((3.0, 5.0)));
+		let several = median(&[vec![spread(5.0, Some((3.0, 5.0)))], vec![spread(4.0, None)]]).unwrap();
+		assert_eq!(several[0].spread, Some((3.0, 5.0)));
+		assert_eq!(median(&[vec![spread(5.0, None)]]).unwrap()[0].spread, None);
 	}
 
 	#[test]

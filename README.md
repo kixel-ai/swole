@@ -658,11 +658,12 @@ enter no fingerprint: they are the benchmark's output, as its instructions are.
   counts are exact; one beside which another thread ran counts five times, each the median of the
   five with their least and most (`~`), as its instructions are.
 - `quick` reads them from its counting call, in each pass's process: exact when the passes agree,
-  else their median with their least and most.
+  else their median with their least and most (`~`).
 - `bench` reads each timed sample's total over its calls, a call's share each, and reports each
   side's median with its 95% interval, never as exact, since native counts can move. A paired run
-  pairs them as it pairs times: the change is the median of each pair's head over base with its
-  interval, or, where a base sample counted none, the change of the medians with no interval.
+  pairs them, and their shares of a byte or an item, as it pairs times: the change is the median of
+  each pair's head over base with its interval, or, where a base sample counted none, the change of
+  the medians, marked within or beyond their intervals.
 
 The harness prints only the counters a call or sample added to, so a counter added to only on some
 path counts as zero in each run or sample of that side that lacks it. A side whose harness predates recorded counts has none, so a compare
