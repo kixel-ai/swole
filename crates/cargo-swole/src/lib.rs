@@ -922,6 +922,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 				name.clone(),
 				inputs::Env {
 					run: trace.env,
+					first: trace.first,
 					build: build.clone(),
 				},
 			);
