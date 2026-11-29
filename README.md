@@ -778,6 +778,31 @@ benchmark's `alloc_sites`, the most allocations first (`function`, `calling`, `a
 allocations moved a benchmark's most its way, as it picks [functions](#compare). Sites count calls,
 not bytes, since Callgrind sees no call's arguments.
 
+## Recorded counts
+
+A benchmark's own [counts](crates/swole/README.md#recorded-counts), such as worker turns, come
+beside swole's measures in every mode, unit `count`, and divide by a declared
+[throughput](crates/swole/README.md#throughput) as other counts do, such as `turns/item`. They
+enter no fingerprint: they are the benchmark's output, as its instructions are.
+
+- `sim` reads them from the Callgrind run. A call alone repeats exactly under the preload, so its
+  counts are exact; one beside which another thread ran counts five times, each the median of the
+  five with their least and most (`~`), as its instructions are.
+- `quick` reads them from its counting call, in each pass's process: exact when the passes agree,
+  else their median with their least and most (`~`).
+- `bench` reads each timed sample's total over its calls, a call's share each, and reports each
+  side's median with its 95% interval, never as exact, since native counts can move. A paired run
+  pairs them, and their shares of a byte or an item, as it pairs times: the change is the median of
+  each pair's head over base with its interval, or, where a base sample counted none, the change of
+  the medians, marked within or beyond their intervals.
+
+The harness prints only the counters a call or sample added to, so a counter added to only on some
+path counts as zero in each run or sample of that side that lacks it. A side whose harness
+predates recorded counts has none, so a compare shows the other's as `added`. `--out` holds each
+as `<counter> (<fingerprint>)` beside the headline, with the
+[environment's hash](#what-a-benchmark-reads) where the headline's has it, unit `count`, a sampled
+one's or `bench`'s with its `lower_value` and `upper_value`.
+
 ## Diagnostics
 
 Beside each measure a run takes, swole derives the ratios that say why a benchmark runs as it
