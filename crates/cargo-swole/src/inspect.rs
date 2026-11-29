@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::callgrind::{Benchmark, Costs, Function, Hot};
+use crate::callgrind::{Benchmark, Costs, Function, Instr};
 use crate::compare::Checkout;
 use crate::{Dump, Job, Mode, Options, cargo};
 
@@ -22,6 +22,11 @@ const LINES: usize = 10;
 /// either side's function a diff compares, since its table grows with their product.
 const LISTED: usize = 120;
 const DIFFED: usize = 4000;
+
+/// The most copies of a function that are tried against one of the other side's, and how much of
+/// the two a copy's instructions must share to be the same code.
+const COPIES: usize = 8;
+const RESEMBLANCE: f64 = 0.5;
 
 /// What `swole inspect` runs to disassemble, which binutils ships.
 const OBJDUMP: &str = "objdump";
@@ -260,7 +265,8 @@ struct Spot<'a> {
 	/// more than once is one function to a profile and several symbols to the executable.
 	copy: usize,
 	costs: Costs,
-	hot: &'a Hot,
+	/// The instructions that ran at this symbol, which a symbol nested inside another keeps from it.
+	instrs: BTreeMap<u64, &'a Instr>,
 	/// The symbol the code is in: its address and size.
 	symbol: Option<(u64, u64)>,
 }
@@ -289,23 +295,29 @@ impl Side {
 					function,
 					copy: 0,
 					costs: whole,
-					hot,
+					instrs: hot.instrs.iter().map(|(&at, instr)| (at, instr)).collect(),
 					symbol: None,
 				});
 				continue;
 			}
-			let mut copies: BTreeMap<Option<(u64, u64)>, Costs> = BTreeMap::new();
+			// Each instruction belongs to the innermost symbol holding it, which grouping, the
+			// disassembly's check, and its annotations all go by.
+			let mut copies: BTreeMap<Option<(u64, u64)>, BTreeMap<u64, &Instr>> = BTreeMap::new();
 			for (&at, instr) in &hot.instrs {
-				copies.entry(self.elf.symbol(at)).or_default().add(&instr.costs);
+				copies.entry(self.elf.symbol(at)).or_default().insert(at, instr);
 			}
 			let mut copies: Vec<Spot> = copies
 				.into_iter()
-				.map(|(symbol, costs)| Spot {
-					function,
-					copy: 0,
-					costs,
-					hot,
-					symbol,
+				.map(|(symbol, instrs)| {
+					let mut costs = Costs::default();
+					instrs.values().for_each(|instr| costs.add(&instr.costs));
+					Spot {
+						function,
+						copy: 0,
+						costs,
+						instrs,
+						symbol,
+					}
 				})
 				.collect();
 			copies.sort_by_key(|spot| std::cmp::Reverse(spot.costs.cycles()));
@@ -460,16 +472,12 @@ fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String
 	let base_spots = base.map(Side::spots);
 	for spot in spots.iter().filter(|spot| spot.symbol.is_some()).take(DISASSEMBLED) {
 		let after = disassemble(head, spot)?;
-		let before = base_spots.as_ref().and_then(|spots| {
-			spots
-				.iter()
-				.find(|other| (other.function, other.copy) == (spot.function, spot.copy) && other.symbol.is_some())
-		});
+		let before = match (base, &base_spots) {
+			(Some(base), Some(base_spots)) => counterpart(base, base_spots, &spots, spot, &after)?,
+			_ => None,
+		};
 		match (base, before) {
-			(Some(base), Some(before)) => {
-				let was = disassemble(base, before)?;
-				diff(&mut out, (base, before, was), (head, spot, after));
-			}
+			(Some(base), Some((before, was))) => diff(&mut out, (base, before, was), (head, spot, after)),
 			_ => listing(&mut out, head, spot, after, base.is_some()),
 		}
 	}
@@ -479,53 +487,138 @@ fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String
 	Ok(out)
 }
 
-/// Tables the hottest functions, by self cost, with each one's code size.
-fn functions(out: &mut String, base: Option<&Side>, head: &Side) {
-	type Key<'a> = (&'a Function, usize);
-	fn index<'a>(spots: &'a [Spot<'a>]) -> BTreeMap<Key<'a>, &'a Spot<'a>> {
-		spots.iter().map(|spot| ((spot.function, spot.copy), spot)).collect()
-	}
-	let spots = head.spots();
-	let base_spots = base.map(Side::spots);
-	let (now, was) = (index(&spots), base_spots.as_deref().map(index));
-	// The hottest of either side, which `spots` already sorts.
-	let mut rows: Vec<Key> = spots
+/// The base's copy of `spot`, the head's, and its disassembly, when there is one: the only copy of
+/// its function either side has, else the one whose instructions most resemble `after`, which a
+/// copy's heat cannot tell, and none when none is near enough to be the same code.
+fn counterpart<'a>(
+	base: &Side,
+	base_spots: &'a [Spot<'a>],
+	head_spots: &[Spot],
+	spot: &Spot,
+	after: &[Insn],
+) -> Result<Option<(&'a Spot<'a>, Vec<Insn>)>, String> {
+	let copies = |spots: &'a [Spot<'a>], function: &Function| -> Vec<&'a Spot<'a>> {
+		spots
+			.iter()
+			.filter(|other| other.function == function && other.symbol.is_some())
+			.collect()
+	};
+	let candidates = copies(base_spots, spot.function);
+	let head_copies = head_spots
 		.iter()
-		.take(FUNCTIONS)
-		.map(|spot| (spot.function, spot.copy))
-		.collect();
-	for spot in base_spots.iter().flatten().take(FUNCTIONS) {
-		let key = (spot.function, spot.copy);
-		if !rows.contains(&key) {
-			rows.push(key);
+		.filter(|other| other.function == spot.function && other.symbol.is_some())
+		.count();
+	if let [only] = candidates[..]
+		&& head_copies == 1
+	{
+		return Ok(Some((only, disassemble(base, only)?)));
+	}
+	let wanted = normals(after);
+	let mut best: Option<(f64, &Spot, Vec<Insn>)> = None;
+	for candidate in candidates.into_iter().take(COPIES) {
+		let was = disassemble(base, candidate)?;
+		if was.len() > DIFFED || after.len() > DIFFED {
+			continue;
+		}
+		let same = lcs(&normals(&was), &wanted)
+			.iter()
+			.filter(|step| matches!(step, Step::Same(..)))
+			.count();
+		let resemblance = 2.0 * same as f64 / (was.len() + after.len()) as f64;
+		if best.as_ref().is_none_or(|(most, ..)| resemblance > *most) {
+			best = Some((resemblance, candidate, was));
 		}
 	}
-	let cycles_of = |key: &Key| {
-		let of = |index: &BTreeMap<Key, &Spot>| index.get(key).map_or(0, |spot| spot.costs.cycles());
-		of(&now).max(was.as_ref().map_or(0, of))
-	};
-	rows.sort_by_key(|key| std::cmp::Reverse(cycles_of(key)));
+	Ok(best
+		.filter(|(resemblance, ..)| *resemblance >= RESEMBLANCE)
+		.map(|(_, candidate, was)| (candidate, was)))
+}
+
+/// Tables the hottest functions, by self cost, with each one's code size.
+///
+/// A function a side has one copy of in the executable is the same function on the other; one
+/// with several copies on either side is not paired, since a copy's heat says nothing of which
+/// code it is, so each side's copies are rows of their own.
+fn functions(out: &mut String, base: Option<&Side>, head: &Side) {
+	struct Row<'a> {
+		label: String,
+		was: Option<&'a Spot<'a>>,
+		is: Option<&'a Spot<'a>>,
+	}
+	let spots = head.spots();
+	let base_spots = base.map(Side::spots).unwrap_or_default();
+	let mut by_function: BTreeMap<&Function, (Vec<&Spot>, Vec<&Spot>)> = BTreeMap::new();
+	for spot in &spots {
+		by_function.entry(spot.function).or_default().1.push(spot);
+	}
+	for spot in &base_spots {
+		by_function.entry(spot.function).or_default().0.push(spot);
+	}
+	let mut rows: Vec<Row> = Vec::new();
+	for (function, (was, is)) in by_function {
+		match (&was[..], &is[..]) {
+			([was], [is]) => rows.push(Row {
+				label: is.name(),
+				was: Some(was),
+				is: Some(is),
+			}),
+			(was, is) if !was.is_empty() && !is.is_empty() => {
+				for (side, spots) in [("base", was), ("head", is)] {
+					for spot in spots {
+						let label = format!("{} ({side} copy {})", function.name, spot.copy + 1);
+						rows.push(match side {
+							"base" => Row {
+								label,
+								was: Some(spot),
+								is: None,
+							},
+							_ => Row {
+								label,
+								was: None,
+								is: Some(spot),
+							},
+						});
+					}
+				}
+			}
+			(was, is) => {
+				rows.extend(was.iter().map(|spot| Row {
+					label: spot.name(),
+					was: Some(spot),
+					is: None,
+				}));
+				rows.extend(is.iter().map(|spot| Row {
+					label: spot.name(),
+					was: None,
+					is: Some(spot),
+				}));
+			}
+		}
+	}
+	let cycles = |spot: Option<&Spot>| spot.map_or(0, |spot| spot.costs.cycles());
+	rows.sort_by(|a, b| {
+		let heat = |row: &Row| cycles(row.is).max(cycles(row.was));
+		heat(b).cmp(&heat(a)).then_with(|| a.label.cmp(&b.label))
+	});
 	rows.truncate(FUNCTIONS);
 	let _ = writeln!(
 		out,
 		"Hottest functions by self cost, and their code size in the benchmark's executable:\n\n\
 		 | function | cycles | instructions | code bytes |\n|---|---:|---:|---:|"
 	);
-	for key in rows {
-		let (is, was) = (now.get(&key), was.as_ref().and_then(|was| was.get(&key)));
+	for row in rows {
 		let side = |pick: &dyn Fn(&Spot) -> Option<u64>| -> String {
-			match (was.and_then(|spot| pick(spot)), is.and_then(|spot| pick(spot))) {
+			match (row.was.and_then(pick), row.is.and_then(pick)) {
 				(was, Some(now)) if base.is_some() => moved(was, now),
 				(Some(was), None) => format!("{} → gone", group(was)),
 				(_, Some(now)) => group(now),
 				(None, None) => "n/a".to_owned(),
 			}
 		};
-		let name = is.or(was).map_or(String::new(), |spot| spot.name());
 		let _ = writeln!(
 			out,
 			"| {} | {} | {} | {} |",
-			name.replace('|', "\\|"),
+			row.label.replace('|', "\\|"),
 			side(&|spot| Some(spot.costs.cycles())),
 			side(&|spot| Some(spot.costs.ir())),
 			side(&|spot| spot.symbol.map(|(_, size)| size)),
@@ -629,7 +722,7 @@ fn disassemble(side: &Side, spot: &Spot) -> Result<Vec<Insn>, String> {
 	// Every instruction the profile costs is one the disassembly has, or one of them was misread.
 	let ran: u64 = insns
 		.iter()
-		.filter_map(|insn| spot.hot.instrs.get(&insn.address))
+		.filter_map(|insn| spot.instrs.get(&insn.address))
 		.map(|instr| instr.costs.ir())
 		.sum();
 	if ran != spot.costs.ir() {
@@ -692,9 +785,44 @@ fn normal(text: &str) -> String {
 	}
 }
 
+/// The address a branch's or call's bare target operand names.
+fn target(text: &str) -> Option<u64> {
+	let body = text.split(['#', '<']).next()?;
+	let operand = body.split_whitespace().nth(1)?;
+	operand
+		.chars()
+		.all(|c| c.is_ascii_hexdigit())
+		.then(|| u64::from_str_radix(operand, 16).ok())
+		.flatten()
+}
+
+/// Each instruction as [`normal`] reads it, where a branch within the function names the
+/// instruction it lands on rather than where it is, so a branch retargeted reads as changed and one
+/// whose target only moved does not.
+fn normals(insns: &[Insn]) -> Vec<String> {
+	let first: Vec<String> = insns.iter().map(|insn| normal(&insn.text)).collect();
+	let at: BTreeMap<u64, usize> = insns.iter().enumerate().map(|(i, insn)| (insn.address, i)).collect();
+	insns
+		.iter()
+		.zip(&first)
+		.map(|(insn, text)| {
+			match (
+				text.strip_suffix(" <here>"),
+				target(&insn.text).and_then(|address| at.get(&address)),
+			) {
+				(Some(mnemonic), Some(&i)) => format!("{mnemonic} <@ {}>", first[i]),
+				_ => text.clone(),
+			}
+		})
+		.collect()
+}
+
 /// What `spot` cost each instruction of the disassembly `insns`, as its profile has it.
-fn costs<'a>(spot: &'a Spot, insns: &[Insn]) -> Vec<Option<&'a crate::callgrind::Instr>> {
-	insns.iter().map(|insn| spot.hot.instrs.get(&insn.address)).collect()
+fn costs<'a>(spot: &Spot<'a>, insns: &[Insn]) -> Vec<Option<&'a Instr>> {
+	insns
+		.iter()
+		.map(|insn| spot.instrs.get(&insn.address).copied())
+		.collect()
 }
 
 /// `spot`'s executed instructions with the cycles each cost, address order, the hottest
@@ -818,8 +946,7 @@ fn diff(
 		let _ = writeln!(out, "Too many instructions to diff: more than {DIFFED} on a side.");
 		return;
 	}
-	let normal_of = |insns: &[Insn]| insns.iter().map(|insn| normal(&insn.text)).collect::<Vec<_>>();
-	let steps = lcs(&normal_of(&before), &normal_of(&after));
+	let steps = lcs(&normals(&before), &normals(&after));
 	if steps.iter().all(|step| matches!(step, Step::Same(..))) {
 		out.push_str("The instructions are the same.\n");
 		return;
@@ -961,7 +1088,7 @@ mod tests {
 
 	#[test]
 	fn splits_a_function_monomorphized_twice_into_a_spot_each() {
-		use crate::callgrind::Instr;
+		use crate::callgrind::Hot;
 		let function = Function {
 			name: "fold".to_owned(),
 			object: "bench".to_owned(),
@@ -1007,5 +1134,90 @@ mod tests {
 			[(0, Some((0x200, 0x20)), 9), (1, Some((0x100, 0x20)), 5), (2, None, 1)]
 		);
 		assert_eq!(spots[1].name(), "fold (copy 2)");
+	}
+
+	fn insns(list: &[(u64, &str)]) -> Vec<Insn> {
+		list.iter()
+			.map(|&(address, text)| Insn {
+				address,
+				text: text.to_owned(),
+			})
+			.collect()
+	}
+
+	#[test]
+	fn reads_a_branch_by_the_instruction_it_lands_on() {
+		let base = insns(&[
+			(0x10, "cmp    %rax,%rbx"),
+			(0x13, "jne    18"),
+			(0x15, "inc    %rax"),
+			(0x18, "ret"),
+		]);
+		// Retargeted to the `inc`; the same jump after code is added ahead of both targets.
+		let retargeted = insns(&[
+			(0x10, "cmp    %rax,%rbx"),
+			(0x13, "jne    15"),
+			(0x15, "inc    %rax"),
+			(0x18, "ret"),
+		]);
+		let shifted = insns(&[
+			(0x10, "nop"),
+			(0x11, "cmp    %rax,%rbx"),
+			(0x14, "jne    19"),
+			(0x16, "inc    %rax"),
+			(0x19, "ret"),
+		]);
+		assert_ne!(normals(&base), normals(&retargeted));
+		assert_eq!(normals(&base)[1..], normals(&shifted)[2..]);
+		assert_eq!(normals(&base)[1], "jne <@ ret>");
+	}
+
+	#[test]
+	fn keeps_the_instructions_of_a_symbol_nested_in_another_with_the_inner_one() {
+		use crate::callgrind::Hot;
+		let function = Function {
+			name: "f".to_owned(),
+			object: "bench".to_owned(),
+		};
+		let ir = |n: u64| {
+			let mut costs = Costs::default();
+			costs.0[0] = n;
+			costs
+		};
+		let instr = |n: u64| Instr {
+			costs: ir(n),
+			at: ("a.rs".to_owned(), 1),
+		};
+		// An alternate entry at 0x120, sized inside the symbol at 0x100.
+		let hot = Hot {
+			instrs: [(0x104, instr(5)), (0x124, instr(7))].into(),
+			lines: BTreeMap::new(),
+		};
+		let side = Side {
+			top: PathBuf::new(),
+			benchmark: Benchmark {
+				name: "b".to_owned(),
+				costs: ir(12),
+				functions: [(function.clone(), ir(12))].into(),
+				detail: [(function, hot)].into(),
+			},
+			threaded: false,
+			watched: true,
+			elf: Elf {
+				path: PathBuf::new(),
+				symbols: vec![(0x100, 0x40), (0x120, 0x10)],
+				text: 0,
+			},
+			object: "bench".to_owned(),
+		};
+		let spots = side.spots();
+		let owned: Vec<_> = spots
+			.iter()
+			.map(|spot| (spot.symbol, spot.instrs.keys().copied().collect()))
+			.collect();
+		assert_eq!(
+			owned,
+			[(Some((0x120, 0x10)), vec![0x124]), (Some((0x100, 0x40)), vec![0x104])]
+		);
 	}
 }
