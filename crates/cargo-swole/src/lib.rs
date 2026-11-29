@@ -1285,6 +1285,15 @@ pub(crate) fn environment(
 	// First, so its randomness and clock stand in front of any other preload's.
 	let mut preloads = preload.as_os_str().to_owned();
 	if let Some(others) = env.get(OsStr::new(PRELOAD)).filter(|others| !others.is_empty()) {
+		// A padded launch counts exactly, and another library could replace a function a count
+		// runs without any input the fingerprint holds.
+		if padded {
+			return Err(format!(
+				"{label}: {PRELOAD} loads {} beside swole's preload, which would run inside an exact count the \
+				 fingerprint does not describe: unset it",
+				others.to_string_lossy()
+			));
+		}
 		preloads.push(":");
 		preloads.push(others);
 	}
@@ -1306,7 +1315,8 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 	let label = &job.label;
 	let mut every_thread = threaded;
 	let (values, first, libcs, throughput, trace) = 'count: loop {
-		let mut trace = inputs::Trace::default();
+		// Each pass's process read what the first did, so their traces join, starting from the first's.
+		let mut trace: Option<inputs::Trace> = None;
 		let mut values = Vec::new();
 		let mut libcs: Vec<(String, Option<String>)> = Vec::new();
 		let mut first: Option<perf::Reading> = None;
@@ -1396,7 +1406,11 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 				.map(fingerprint::validate_libc_record)
 				.transpose()?;
 			libcs.push((label.clone(), verified));
-			trace.extend(&inputs::Trace::read(&dir, &[&pid], label)?);
+			let read = inputs::Trace::read(&dir, &[&pid], label)?;
+			match &mut trace {
+				Some(trace) => trace.extend(&read),
+				None => trace = Some(read),
+			}
 			values.push(reading.values.clone());
 			first.get_or_insert(reading);
 		}
@@ -1405,7 +1419,7 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 			first.expect("a host that counts has a pass"),
 			libcs,
 			throughput,
-			trace,
+			trace.expect("a host that counts has a pass"),
 		);
 	};
 	let libc = fingerprint::require_single_libc(

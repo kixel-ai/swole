@@ -256,7 +256,8 @@ path fails the run, naming each read: read it in the benchmark's setup, which no
 includes. A count's call follows one the harness does not count, so a
 read a library makes once a process, as aws-lc's first draw of randomness stats
 `/dev/sysgenid`, lands outside it. A harness too old to say which call it measures fails an
-exact count, since its reads would all pass as setup's. A path
+exact count, since its reads would all pass as setup's, and so does another library in
+`LD_PRELOAD`, which could replace a function a count runs. A path
 read outside a count enters no hash: `--report` names it, but a host where it holds something
 else, or nothing, still counts in the same series. A count other threads ran beside is already sampled, its spread standing for what
 moves it, so its reads only enter its hash, as `std::thread::spawn`'s first lookup of
