@@ -186,14 +186,14 @@ fn cli(args: &[String]) -> Result<(), String> {
 			(_, Some(base)) => compare::compare(base, &options, mode),
 			(_, None) => {
 				// Before the host probes or Cargo runs, so a run with no base fails at once.
-				// A change no benchmark reaches measures none, so there is no file to write, where
-				// a run asked for benchmarks that measures none fails.
-				if !scope::apply(&mut options)? {
-					eprintln!("swole: nothing to measure");
-					return Ok(());
-				}
+				scope::apply(&mut options)?;
 				let counter = Counter::new(mode)?;
 				let counts = measure(Path::new("."), &options, &counter, true)?;
+				// A change no benchmark reaches measured none, so there is no file to write, where a
+				// run asked for benchmarks that measures none fails.
+				if options.changed.is_some() && counts.counts.is_empty() {
+					return Ok(());
+				}
 				if mode == Mode::Quick {
 					eprintln!("swole: fingerprint {}", counts.fingerprint);
 				}
@@ -232,7 +232,6 @@ fn cli(args: &[String]) -> Result<(), String> {
 				&cargo::Build {
 					args: cargo,
 					rustflags: &[],
-					only: None,
 				},
 			)?;
 			// A listing that finds none fails as a run that measures none does.
@@ -309,8 +308,6 @@ pub(crate) struct Options {
 	since: Option<String>,
 	/// The files the change since the base touched, once a plain run found them.
 	changed: Option<scope::Changed>,
-	/// The only benchmark targets, by root source file, that run, when a scoped run narrowed them.
-	only: Option<BTreeSet<PathBuf>>,
 }
 
 impl Options {
@@ -328,7 +325,6 @@ impl Options {
 			all: false,
 			since: None,
 			changed: None,
-			only: None,
 		};
 		let mut args = args.iter();
 		while let Some(arg) = args.next() {
@@ -742,14 +738,22 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	let preload = preload::install()?;
 	fits(&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?)?;
 	let mut jobs = if options.programs.is_empty() {
-		cargo::jobs(
+		let built = cargo::build_all(
 			dir,
 			&cargo::Build {
 				args: &options.cargo,
 				rustflags: &[],
-				only: options.only.as_ref(),
 			},
-		)?
+		)?;
+		let only = match options.changed.as_ref().map(|changed| changed.narrow(&built, options)) {
+			Some(scope::Narrowed::Nothing) => {
+				eprintln!("swole: nothing to measure");
+				return Ok(Counts::none(counter));
+			}
+			Some(scope::Narrowed::Only(only)) => Some(only),
+			Some(scope::Narrowed::All) | None => None,
+		};
+		cargo::jobs_of(built, only.as_ref())?
 	} else {
 		if let Some(build) = &options.build {
 			eprintln!("swole: {build}");

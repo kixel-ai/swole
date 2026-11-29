@@ -1,6 +1,6 @@
-//! Which benchmarks a plain `sim` builds after an edit, end to end up to the build: a fixture
-//! workspace in a scratch repository, and a `cargo` that answers metadata queries as the real one
-//! does but records the `cargo bench` it is asked for, and fails it, so nothing is measured.
+//! Which benchmarks a plain `sim` runs after an edit, end to end: a fixture workspace in a scratch
+//! repository, built by the real Cargo into one shared target directory, and measured by the real
+//! `sim`. One test puts a `cargo` that fails any build on the path, for what must happen before it.
 
 // The sim counter probes Valgrind, which is x86_64 Linux's here.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -42,7 +42,6 @@ const BENCH: &str = "#[swole::bench]\nfn spin() -> u64 {\n\t(0..1000u64).map(std
 /// nothing; `one`'s benchmark calls a helper that only its untimed setup runs.
 struct Fixture {
 	root: PathBuf,
-	record: PathBuf,
 }
 
 impl Fixture {
@@ -90,38 +89,16 @@ impl Fixture {
 		}
 		write(&root, "one/src/setup.rs", "pub fn fixture() {}\n");
 		write(&root, "one/benches/only.rs", BENCH);
-		let bin = root.join("bin");
-		write(
-			&bin,
-			"cargo",
-			"#!/bin/sh\necho \"$1\" >> \"$SWOLE_RECORD.calls\"\nif [ \"$1\" = bench ]; then printf '%s\\n' \"$@\" > \"$SWOLE_RECORD\"; exit 1; fi\nexec \"$REAL_CARGO\" \"$@\"\n",
-		);
-		use std::os::unix::fs::PermissionsExt;
-		std::fs::set_permissions(bin.join("cargo"), std::fs::Permissions::from_mode(0o755)).unwrap();
 		git(&root, &["init", "-q", "--initial-branch=main"]);
-		write(&root, ".gitignore", "bin\nrecord*\ntarget\ncache\n");
+		write(&root, ".gitignore", "target\ncache\n");
 		git(&root, &["add", "."]);
 		git(&root, &["commit", "-qm", "fixture"]);
-		let record = root.join("record");
-		let fixture = Self { root, record };
-		fixture.warm(&[]);
+		let fixture = Self { root };
+		fixture.warm();
 		// Cargo resolved the fixture's own packages into the lockfile.
 		git(&fixture.root, &["add", "Cargo.lock"]);
 		git(&fixture.root, &["commit", "-qm", "lock"]);
 		fixture
-	}
-
-	/// An earlier full run with the Cargo `args`, which leaves each target's dep-info and the
-	/// record of what that build built.
-	fn warm(&self, cargo: &[&str]) {
-		let out = self
-			.command("sim")
-			.args(["--all", "--jobs", "1", "--"])
-			.args(cargo)
-			.current_dir(&self.root)
-			.output()
-			.unwrap();
-		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	}
 
 	/// swole, in the environment every run of the fixture shares, which names one build.
@@ -136,32 +113,24 @@ impl Fixture {
 			)
 			.env("CARGO_NET_OFFLINE", "true")
 			.env_remove("GITHUB_STEP_SUMMARY")
-			.env_remove("QUEST_BASE");
+			.env_remove("QUEST_BASE")
+			.current_dir(&self.root);
 		command
 	}
 
-	/// Runs `swole sim --since HEAD`, and returns what it and the `cargo bench` it asked for said.
-	fn sim(&self, args: &[&str]) -> (Output, Option<Vec<String>>) {
-		let _ = std::fs::remove_file(&self.record);
-		let _ = std::fs::remove_file(self.record.with_extension("calls"));
-		let path = format!("{}:{}", self.root.join("bin").display(), std::env::var("PATH").unwrap());
-		let out = self
-			.command("sim")
+	/// A full run, which leaves the shared target directory built for the runs after it.
+	fn warm(&self) {
+		let out = self.command("sim").args(["--all", "--jobs", "1"]).output().unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	}
+
+	/// Runs `swole sim --since HEAD` with the `args` after it.
+	fn sim(&self, args: &[&str]) -> Output {
+		self.command("sim")
+			.args(["--since", "HEAD", "--jobs", "1"])
 			.args(args)
-			.current_dir(&self.root)
-			.env("PATH", path)
-			.env(
-				"REAL_CARGO",
-				std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()),
-			)
-			.env("SWOLE_RECORD", &self.record)
-			.env_remove("QUEST_BASE")
 			.output()
-			.unwrap();
-		let asked = std::fs::read_to_string(&self.record)
-			.ok()
-			.map(|text| text.lines().map(str::to_owned).collect());
-		(out, asked)
+			.unwrap()
 	}
 
 	/// The packages the scope chose after `edit` changed the tree, or `None` for the whole suite.
@@ -169,19 +138,18 @@ impl Fixture {
 		git(&self.root, &["reset", "-q", "--hard"]);
 		git(&self.root, &["clean", "-qfd", "-e", "target"]);
 		edit(&self.root);
-		let (out, asked) = self.sim(&["--since", "HEAD"]);
+		let out = self.sim(&[]);
 		let stderr = String::from_utf8_lossy(&out.stderr);
+		assert!(out.status.success(), "{stderr}");
 		assert!(stderr.contains("swole: base: HEAD (--since), merge base "), "{stderr}");
-		// The whole suite builds as it was asked, with every target of it listed and run.
 		let (_, scope) = stderr.split_once("swole: scope: ").expect("sim named no scope");
 		let scope = scope.lines().next().unwrap();
-		assert!(asked.is_some() || scope.contains("0 of"), "{scope}");
 		if scope.starts_with("the whole") {
 			return None;
 		}
 		Some(
 			scope
-				.split_once("skipped by the package graph: ")
+				.split_once("; running ")
 				.map(|(_, names)| names.split(", ").map(str::to_owned).collect())
 				.unwrap_or_default(),
 		)
@@ -189,7 +157,7 @@ impl Fixture {
 }
 
 #[test]
-fn an_edit_builds_only_the_packages_it_reaches() {
+fn an_edit_runs_only_the_packages_it_reaches() {
 	let fixture = Fixture::new("scope-fixture");
 	// An independent package runs alone.
 	assert_eq!(
@@ -208,7 +176,7 @@ fn an_edit_builds_only_the_packages_it_reaches() {
 	);
 	// A file Git does not track yet, such as a new benchmark Cargo discovers.
 	assert_eq!(
-		fixture.after(|root| write(root, "two/benches/new.rs", "fn main() {}\n")),
+		fixture.after(|root| write(root, "two/benches/new.rs", BENCH)),
 		Some(vec!["two".to_owned()])
 	);
 	// A change nothing confines runs the whole suite, as does no change.
@@ -218,82 +186,100 @@ fn an_edit_builds_only_the_packages_it_reaches() {
 }
 
 #[test]
-fn a_change_no_benchmark_reaches_builds_nothing_unless_a_file_is_asked_for() {
-	let fixture = Fixture::new("scope-nothing");
-	write(&fixture.root, "README.md", "changed\n");
-	let (out, asked) = fixture.sim(&["--since", "HEAD"]);
-	assert_eq!(asked, None);
-	let err = String::from_utf8_lossy(&out.stderr);
-	assert!(out.status.success(), "{err}");
-	assert!(err.contains("0 of 4 benchmark targets"), "{err}");
-	// A metrics.json is written from a benchmark, so one asked for runs them all.
-	let (out, asked) = fixture.sim(&["--since", "HEAD", "--out", "metrics.json"]);
-	let err = String::from_utf8_lossy(&out.stderr);
-	assert!(err.contains("measuring them all"), "{err}");
-	assert!(asked.is_some());
+fn a_run_measures_the_benchmarks_of_the_packages_it_names_and_no_others() {
+	let fixture = Fixture::new("scope-measured");
+	write(&fixture.root, "solo/src/lib.rs", "pub fn f() {}\n");
+	let out = fixture.sim(&[]);
+	let stdout = String::from_utf8_lossy(&out.stdout);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	assert!(stdout.contains("solo/benches/"), "{stdout}");
+	assert!(
+		!stdout.contains("one/benches/") && !stdout.contains("two/benches/"),
+		"{stdout}"
+	);
 }
 
 #[test]
-fn all_builds_the_whole_workspace_and_names_the_scope() {
+fn a_change_no_benchmark_reaches_measures_nothing_unless_a_file_is_asked_for() {
+	let fixture = Fixture::new("scope-nothing");
+	write(&fixture.root, "README.md", "changed\n");
+	let out = fixture.sim(&[]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert!(err.contains("0 of 4 benchmark targets"), "{err}");
+	assert!(err.contains("nothing to measure"), "{err}");
+	// A metrics.json is written from a benchmark, so one asked for runs them all.
+	let out = fixture.sim(&["--out", "metrics.json"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert!(err.contains("measuring them all"), "{err}");
+	assert!(fixture.root.join("metrics.json").exists());
+}
+
+#[test]
+fn all_runs_the_whole_workspace_and_names_the_scope() {
 	let fixture = Fixture::new("scope-all");
 	write(&fixture.root, "solo/src/lib.rs", "pub fn f() {}\n");
-	let (out, asked) = fixture.sim(&["--all"]);
+	let out = fixture.command("sim").args(["--all", "--jobs", "1"]).output().unwrap();
 	assert!(String::from_utf8_lossy(&out.stderr).contains("scope: the whole workspace (--all)"));
-	assert!(asked.is_some());
+	let stdout = String::from_utf8_lossy(&out.stdout);
+	assert!(
+		stdout.contains("one/benches/") && stdout.contains("two/benches/") && stdout.contains("solo/benches/"),
+		"{stdout}"
+	);
 }
 
 #[test]
 fn a_branch_without_a_base_fails_before_cargo_runs() {
 	let fixture = Fixture::new("scope-no-base");
+	// A `cargo` that records each call and fails it.
+	let bin = fixture.root.join("bin");
+	write(&bin, "cargo", "#!/bin/sh\necho \"$1\" >> \"$SWOLE_CALLS\"\nexit 1\n");
+	use std::os::unix::fs::PermissionsExt;
+	std::fs::set_permissions(bin.join("cargo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+	let calls = fixture.root.join("calls");
+	let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
 	// No upstream, and then one that does not exist here.
 	for setup in [&[][..], &["config", "branch.main.remote", "origin"][..]] {
 		if !setup.is_empty() {
 			git(&fixture.root, setup);
 			git(&fixture.root, &["config", "branch.main.merge", "refs/heads/main"]);
 		}
-		let (out, asked) = fixture.sim(&[]);
+		let out = fixture
+			.command("sim")
+			.env("PATH", &path)
+			.env("SWOLE_CALLS", &calls)
+			.output()
+			.unwrap();
 		let stderr = String::from_utf8_lossy(&out.stderr);
 		assert!(!out.status.success());
 		assert!(stderr.contains("--all") && stderr.contains("--since"), "{stderr}");
-		assert_eq!(asked, None);
 		// Not even a metadata query.
-		assert!(!fixture.record.with_extension("calls").exists());
+		assert!(!calls.exists());
 	}
 }
 
 #[test]
 fn a_named_bench_target_the_chosen_packages_lack_is_left_out() {
 	let fixture = Fixture::new("scope-bench");
-	// The build the runs below share: a record of another one's says nothing of it.
-	fixture.warm(&["--bench", "only"]);
-	// `only` is `one`'s: an edit to `solo` leaves nothing that has it, so nothing builds.
+	// `only` is `one`'s: an edit to `solo` leaves nothing that has it, so nothing runs.
 	write(&fixture.root, "solo/src/lib.rs", "pub fn f() {}\n");
-	let (out, asked) = fixture.sim(&["--since", "HEAD", "--", "--bench", "only"]);
-	assert_eq!(asked, None);
-	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let out = fixture.sim(&["--", "--bench", "only"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert!(err.contains("0 of 1 benchmark target"), "{err}");
 	// An edit to `one` runs it, though Cargo builds as it was asked.
 	write(&fixture.root, "one/src/lib.rs", "pub fn f() {}\n");
-	let (out, asked) = fixture.sim(&["--since", "HEAD", "--", "--bench", "only"]);
+	let out = fixture.sim(&["--", "--bench", "only"]);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(err.contains("1 of 1 benchmark target in 1 of 1 package"), "{err}");
-	assert!(asked.unwrap().join(" ").ends_with("--bench only"));
-}
-
-#[test]
-fn without_an_earlier_build_a_change_in_one_package_may_reach_another() {
-	let fixture = Fixture::new("scope-cold");
-	std::fs::remove_dir_all(fixture.root.join("cache")).unwrap();
-	write(&fixture.root, "solo/src/lib.rs", "pub fn f() {}\n");
-	let (out, _) = fixture.sim(&["--since", "HEAD"]);
-	let err = String::from_utf8_lossy(&out.stderr);
-	assert!(err.contains("the whole suite: no earlier build of"), "{err}");
 }
 
 #[test]
 fn a_file_an_earlier_run_wrote_is_no_change() {
 	let fixture = Fixture::new("scope-out");
 	write(&fixture.root, "metrics.json", "{}\n");
-	let (out, _) = fixture.sim(&["--since", "HEAD", "--out", "metrics.json"]);
+	let out = fixture.sim(&["--out", "metrics.json"]);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(err.contains("nothing differs from the base"), "{err}");
 }
@@ -305,7 +291,7 @@ fn a_tracked_file_named_as_the_output_is_still_a_change() {
 	git(&fixture.root, &["add", "-f", "metrics.json"]);
 	git(&fixture.root, &["commit", "-qm", "metrics"]);
 	write(&fixture.root, "metrics.json", "{\"a\":1}\n");
-	let (out, _) = fixture.sim(&["--since", "HEAD", "--out", "metrics.json"]);
+	let out = fixture.sim(&["--out", "metrics.json"]);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(!err.contains("nothing differs from the base"), "{err}");
 }
@@ -314,17 +300,6 @@ fn a_tracked_file_named_as_the_output_is_still_a_change() {
 fn a_directory_watch_does_not_confine_a_file_outside_every_package() {
 	let fixture = Fixture::new("scope-watch");
 	assert_eq!(fixture.after(|root| write(root, "fixtures/table.bin", "x")), None);
-}
-
-#[test]
-fn a_build_of_other_features_shows_nothing_of_this_ones() {
-	let fixture = Fixture::new("scope-features");
-	write(&fixture.root, "solo/src/lib.rs", "pub fn f() {}\n");
-	// The fixture was built without `--features`, so its dep-info shows nothing under them.
-	let (out, asked) = fixture.sim(&["--since", "HEAD", "--", "--features", "solo/x"]);
-	let err = String::from_utf8_lossy(&out.stderr);
-	assert!(err.contains("the whole suite: no earlier build of"), "{err}");
-	assert!(asked.is_some());
 }
 
 #[test]
@@ -341,7 +316,6 @@ fn a_target_cargo_disabled_does_not_make_every_run_the_whole_suite() {
 	write(&fixture.root, "two/benches/gpu.rs", BENCH);
 	git(&fixture.root, &["add", "-A"]);
 	git(&fixture.root, &["commit", "-qm", "gpu"]);
-	fixture.warm(&[]);
 	assert_eq!(
 		fixture.after(|root| write(root, "solo/src/lib.rs", "pub fn f() {}\n")),
 		Some(vec!["solo".to_owned()])

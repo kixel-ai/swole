@@ -225,10 +225,6 @@ pub struct Build<'a> {
 	pub args: &'a [String],
 	/// Flags rustc takes after the profile's own, beside the cfg CodSpeed's crates take.
 	pub rustflags: &'a [&'a str],
-	/// The root source files of the only benchmark targets to list and run, when given. Cargo
-	/// builds every target `args` select all the same, since it resolves the features of what it
-	/// builds together, and a subset would count a dependency built with other features.
-	pub only: Option<&'a BTreeSet<PathBuf>>,
 }
 
 /// A benchmark target that lists benchmarks, and what it is written with.
@@ -239,26 +235,90 @@ struct Listed {
 	names: Vec<String>,
 }
 
+/// What one `cargo bench` build of a workspace's benchmark targets produced.
+pub struct Built {
+	root: PathBuf,
+	targets: Vec<(Target, Launch)>,
+	/// The dep-info and build script outputs of every unit this build compiled or reused.
+	pub units: Units,
+}
+
+/// The files this build's units left that say what they read, by the paths Cargo reported.
+#[derive(Default)]
+pub struct Units {
+	/// Each unit's dep-info, which lists every source file rustc read.
+	pub dep_info: Vec<PathBuf>,
+	/// Each build script's output, which holds its `rerun-if-changed` lines.
+	pub outputs: Vec<PathBuf>,
+}
+
+impl Units {
+	/// Notes the unit a cargo `message` reports built, or the build script it reports run.
+	fn read(&mut self, message: &Value) {
+		match message["reason"].as_str() {
+			Some("compiler-artifact") => {
+				let library = message["target"]["kind"].as_array().into_iter().flatten().any(|kind| {
+					kind.as_str().is_some_and(|kind| {
+						["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"].contains(&kind)
+					})
+				});
+				let deps = message["filenames"]
+					.as_array()
+					.into_iter()
+					.flatten()
+					.filter_map(Value::as_str)
+					.map(Path::new)
+					.find(|file| file.parent().and_then(Path::file_name).is_some_and(|dir| dir == "deps"));
+				if let Some(file) = deps
+					&& let Some(name) =
+						if library { file.file_stem() } else { file.file_name() }.and_then(|name| name.to_str())
+				{
+					// A library's file is `lib<name>-<hash>.rlib`; its dep-info is `<name>-<hash>.d`.
+					let name = if library {
+						name.strip_prefix("lib").unwrap_or(name)
+					} else {
+						name
+					};
+					self.dep_info.push(file.with_file_name(format!("{name}.d")));
+				}
+			}
+			Some("build-script-executed") => {
+				if let Some(dir) = message["out_dir"].as_str().and_then(|out| Path::new(out).parent()) {
+					self.outputs.push(dir.join("output"));
+				}
+			}
+			_ => {}
+		}
+	}
+}
+
+impl Built {
+	/// The root source file of each benchmark target this build produced.
+	pub fn sources(&self) -> Vec<&Path> {
+		self.targets.iter().map(|(target, _)| target.src.as_path()).collect()
+	}
+}
+
+/// Builds the benchmark targets of the workspace in `dir` as `how` says.
+pub fn build_all(dir: &Path, how: &Build) -> Result<Built, String> {
+	let root = codspeed_root(&workspace_root(dir, how.args)?)?;
+	let (targets, units) = build(dir, how.args, how.rustflags)?;
+	Ok(Built { root, targets, units })
+}
+
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
 /// benchmarks each has, with the workspace's root. A target that lists none, such as one whose
 /// benchmarks are all compiled out on this host, is left out, and named on stderr: whoever
 /// measures the jobs fails a run left with no benchmark.
 fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>), String> {
-	let args = how.args;
-	let workspace = workspace_root(dir, args)?;
-	let root = codspeed_root(&workspace)?;
-	let mut targets = build(dir, args, how.rustflags)?;
-	// What a scoped run later needs to trust this build's dep-info for these features.
-	if let Ok(workspace) = workspace.canonicalize()
-		&& let Err(err) = crate::scope::record_built(
-			&workspace,
-			args,
-			how.rustflags,
-			targets.iter().map(|(target, _)| target.src.as_path()),
-		) {
-		eprintln!("swole: warning: {err}");
-	}
-	if let Some(only) = how.only {
+	list_built(build_all(dir, how)?, None)
+}
+
+/// Lists the benchmarks of the targets `built` holds, only those of `only`, by root source file,
+/// when given.
+fn list_built(built: Built, only: Option<&BTreeSet<PathBuf>>) -> Result<(PathBuf, Vec<Listed>), String> {
+	let Built { root, mut targets, .. } = built;
+	if let Some(only) = only {
 		targets.retain(|(target, _)| only.contains(&target.src));
 	}
 	if targets.is_empty() {
@@ -313,7 +373,13 @@ fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>), String> {
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
 /// benchmarks each has as a job, one benchmark a process.
 pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
-	let (root, listed) = discover(dir, how)?;
+	jobs_of(build_all(dir, how)?, None)
+}
+
+/// The jobs of the benchmarks of the targets `built` holds, only those of `only`, by root source
+/// file, when given.
+pub fn jobs_of(built: Built, only: Option<&BTreeSet<PathBuf>>) -> Result<Vec<Job>, String> {
+	let (root, listed) = list_built(built, only)?;
 	let mut jobs = Vec::new();
 	for Listed {
 		target,
@@ -362,7 +428,7 @@ fn workspace_root(dir: &Path, args: &[String]) -> Result<PathBuf, String> {
 }
 
 /// The members of a workspace, as a build selects among them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Members {
 	/// Each member by name, with the names of its benchmark targets.
 	pub benches: BTreeMap<String, BTreeSet<String>>,
@@ -377,13 +443,12 @@ pub struct Members {
 	pub legacy: bool,
 	/// Each member by name, with what a change under it can reach.
 	pub packages: BTreeMap<String, Package>,
-	/// The workspace's root directory, and where Cargo builds into.
+	/// The workspace's root directory.
 	pub root: PathBuf,
-	pub target: PathBuf,
 }
 
 /// A workspace member, as a change to a file selects benchmarks by it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Package {
 	/// Its directory.
 	pub dir: PathBuf,
@@ -393,8 +458,6 @@ pub struct Package {
 	pub build_script: Option<PathBuf>,
 	/// Whether it is a procedural macro, which runs in the build of every package using it.
 	pub proc_macro: bool,
-	/// Each benchmark target by name, with its root source file as Cargo names it.
-	pub benches: BTreeMap<String, PathBuf>,
 }
 
 /// The members of the workspace the build `args` select from `dir`.
@@ -533,14 +596,6 @@ pub fn members(dir: &Path, args: &[String]) -> Result<Members, String> {
 				uses,
 				build_script,
 				proc_macro: kind("proc-macro").next().is_some(),
-				benches: kind("bench")
-					.filter_map(|target| {
-						Some((
-							target["name"].as_str()?.to_owned(),
-							PathBuf::from(target["src_path"].as_str()?),
-						))
-					})
-					.collect(),
 			},
 		);
 		benches.insert(name.to_owned(), targets);
@@ -557,11 +612,6 @@ pub fn members(dir: &Path, args: &[String]) -> Result<Members, String> {
 				.as_str()
 				.ok_or("cargo metadata named no workspace root")?,
 		)?,
-		target: PathBuf::from(
-			metadata["target_directory"]
-				.as_str()
-				.ok_or("cargo metadata named no target directory")?,
-		),
 	})
 }
 
@@ -788,7 +838,7 @@ pub fn manifest_path(args: &[String]) -> Option<&str> {
 /// Builds every benchmark target with CodSpeed's cfg, as `cargo codspeed build` does, and
 /// returns each with how Cargo launches it: `cargo bench` runs each through this executable as
 /// its runner, which records the launch rather than running it.
-fn build(dir: &Path, args: &[String], rustflags: &[&str]) -> Result<Vec<(Target, Launch)>, String> {
+fn build(dir: &Path, args: &[String], rustflags: &[&str]) -> Result<(Vec<(Target, Launch)>, Units), String> {
 	let exe = crate::perf::helper()?;
 	let exe = exe.to_str().ok_or("swole's own path is not UTF-8")?;
 	// A launch's environment holds whatever secrets the caller exported, so it goes to a
@@ -852,17 +902,19 @@ fn build(dir: &Path, args: &[String], rustflags: &[&str]) -> Result<Vec<(Target,
 	let stdout = child.stdout.take().expect("stdout is piped");
 	let built = (|| {
 		let mut targets = Vec::new();
+		let mut units = Units::default();
 		for line in BufReader::new(stdout).lines() {
 			let line = line.map_err(|e| format!("cannot read cargo's output: {e}"))?;
 			let message: Value =
 				serde_json::from_str(&line).map_err(|e| format!("cargo printed a line not JSON ({e}): {line}"))?;
+			units.read(&message);
 			if let Some(target) = bench(&message)? {
 				targets.push(target);
 			}
 		}
-		Ok::<_, String>(targets)
+		Ok::<_, String>((targets, units))
 	})();
-	let built = match built {
+	let (built, units) = match built {
 		Ok(built) => built,
 		Err(err) => {
 			// Stop the build rather than leave it writing the target directory the next step uses.
@@ -887,7 +939,7 @@ fn build(dir: &Path, args: &[String], rustflags: &[&str]) -> Result<Vec<(Target,
 			);
 		}
 	}
-	built
+	let targets: Result<Vec<_>, String> = built
 		.into_iter()
 		.map(|target| {
 			let launch = launches.remove(&target.executable).ok_or(format!(
@@ -911,7 +963,8 @@ fn build(dir: &Path, args: &[String], rustflags: &[&str]) -> Result<Vec<(Target,
 			}
 			Ok((target, launch))
 		})
-		.collect()
+		.collect();
+	Ok((targets?, units))
 }
 
 /// The benchmark target a cargo message reports built, if it reports one.
@@ -1170,6 +1223,33 @@ mod tests {
 		assert_eq!(target.name, "varint");
 		assert_eq!(target.src, Path::new("/w/rs/net/benches/varint.rs"));
 		assert_eq!(target.executable, Path::new("/w/target/release/deps/varint-0123"));
+	}
+
+	#[test]
+	fn reads_the_dep_info_and_outputs_of_the_units_a_build_made() {
+		let mut units = Units::default();
+		for message in [
+			serde_json::json!({"reason": "compiler-artifact", "target": {"kind": ["lib"]},
+				"filenames": ["/t/release/deps/libnet-aa.rlib", "/t/release/deps/libnet-aa.rmeta"]}),
+			serde_json::json!({"reason": "compiler-artifact", "target": {"kind": ["proc-macro"]},
+				"filenames": ["/t/release/deps/libderive-bb.so"]}),
+			serde_json::json!({"reason": "compiler-artifact", "target": {"kind": ["bench"]},
+				"filenames": ["/t/release/deps/varint-cc"], "executable": "/t/release/deps/varint-cc"}),
+			serde_json::json!({"reason": "build-script-executed", "out_dir": "/t/release/build/net-dd/out"}),
+			serde_json::json!({"reason": "build-finished", "success": true}),
+		] {
+			units.read(&message);
+		}
+		assert_eq!(
+			units.dep_info,
+			[
+				"/t/release/deps/net-aa.d",
+				"/t/release/deps/derive-bb.d",
+				"/t/release/deps/varint-cc.d"
+			]
+			.map(PathBuf::from)
+		);
+		assert_eq!(units.outputs, [PathBuf::from("/t/release/build/net-dd/output")]);
 	}
 
 	#[test]
