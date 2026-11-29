@@ -123,8 +123,10 @@ fn pick(jobs: Vec<Job>, query: &str, tree: &Path) -> Result<Job, String> {
 
 /// Everything one side's profile gives.
 struct Side {
-	/// The repository's top, which the sources' paths are within.
-	top: PathBuf,
+	/// The Cargo workspace's root, which a build records as a placeholder, and the git
+	/// repository's top, which a source outside the workspace's remap, such as C's, is named by.
+	workspace: PathBuf,
+	repo: PathBuf,
 	benchmark: Benchmark,
 	/// Whether another thread ran beside the benchmark, which Valgrind counts too, and whether its
 	/// harness says, as CodSpeed's and older ones do not.
@@ -159,9 +161,26 @@ fn measure(dir: &Path, cargo: &[String], query: &str) -> Result<(String, Side), 
 	let threads = crate::perf::threads(&profiled.stdout);
 	let (threaded, watched) = (threads.get(&name) == Some(&true), threads.contains_key(&name));
 	// A build records the workspace as a placeholder, which its sources are read through.
-	let top = cargo::workspace_root(&dir, cargo)?;
+	let workspace = cargo::workspace_root(&dir, cargo)?
+		.canonicalize()
+		.map_err(|e| format!("cannot resolve the workspace's root: {e}"))?;
+	// The repository holds the workspace, which may be a directory of it; outside one, the workspace is it.
+	let repo = Command::new("git")
+		.args(["rev-parse", "--show-toplevel"])
+		.current_dir(&workspace)
+		.output()
+		.ok()
+		.filter(|out| out.status.success())
+		.and_then(|out| {
+			PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
+				.canonicalize()
+				.ok()
+		})
+		.filter(|repo| workspace.starts_with(repo))
+		.unwrap_or_else(|| workspace.clone());
 	let side = Side {
-		top,
+		workspace,
+		repo,
 		benchmark,
 		threaded,
 		watched,
@@ -322,14 +341,17 @@ impl Side {
 		spots
 	}
 
-	/// What `path` is called in the tables: within the repository, or under Rust's library or
+	/// What `path` is called in the tables: relative to the repository, or under Rust's library or
 	/// a registry's crate, so a base's worktree and the working tree name a file alike.
 	fn shown(&self, path: &str) -> String {
-		if let Some(rest) = path.strip_prefix(cargo::WORKSPACE) {
-			return rest.trim_start_matches('/').to_owned();
-		}
-		// C code built with debuginfo records an absolute path, which a remap of rustc's does not reach.
-		if let Ok(rest) = Path::new(path).strip_prefix(&self.top) {
+		// Relative to the repository, whichever way the file is named: through the workspace
+		// placeholder, or by an absolute path a remap of rustc's does not reach, as C code built
+		// with debuginfo records.
+		let real = match path.strip_prefix(cargo::WORKSPACE) {
+			Some(rest) => self.workspace.join(rest.trim_start_matches('/')),
+			None => PathBuf::from(path),
+		};
+		if let Ok(rest) = real.strip_prefix(&self.repo) {
 			return rest.to_string_lossy().into_owned();
 		}
 		if let Some((_, rest)) = path.split_once("/lib/rustlib/src/rust/") {
@@ -375,7 +397,7 @@ impl Side {
 	/// it cannot be read.
 	fn source(&self, cache: &mut BTreeMap<String, Option<Vec<String>>>, file: &str, line: u64) -> String {
 		let path = match file.strip_prefix(cargo::WORKSPACE) {
-			Some(rest) => format!("{}{rest}", self.top.display()),
+			Some(rest) => format!("{}{rest}", self.workspace.display()),
 			None => file.to_owned(),
 		};
 		let text = cache
@@ -1214,7 +1236,8 @@ mod tests {
 			lines: BTreeMap::new(),
 		};
 		let side = Side {
-			top: PathBuf::new(),
+			workspace: PathBuf::new(),
+			repo: PathBuf::new(),
 			benchmark: Benchmark {
 				name: "b".to_owned(),
 				costs: ir(15),
@@ -1316,7 +1339,8 @@ mod tests {
 			lines: BTreeMap::new(),
 		};
 		let side = Side {
-			top: PathBuf::new(),
+			workspace: PathBuf::new(),
+			repo: PathBuf::new(),
 			benchmark: Benchmark {
 				name: "b".to_owned(),
 				costs: ir(12),
@@ -1364,8 +1388,9 @@ mod tests {
 			costs.0[0] = 1;
 			costs
 		};
-		let side = |top: &str| Side {
-			top: PathBuf::from(top),
+		let side = |workspace: &str, repo: &str| Side {
+			workspace: PathBuf::from(workspace),
+			repo: PathBuf::from(repo),
 			benchmark: Benchmark {
 				name: "b".to_owned(),
 				costs: ir,
@@ -1382,10 +1407,21 @@ mod tests {
 			},
 			object: String::new(),
 		};
-		let (base, head) = (side("/cache/worktree"), side("/home/me/repo"));
-		assert_eq!(base.shown("${workspace}/src/a.c"), "src/a.c");
-		assert_eq!(base.shown("/cache/worktree/src/a.c"), "src/a.c");
-		assert_eq!(head.shown("/home/me/repo/src/a.c"), "src/a.c");
+		// The base's worktree and the working tree, each a repository whose workspace is its `rs/`.
+		let (base, head) = (
+			side("/cache/worktree/rs", "/cache/worktree"),
+			side("/home/me/repo/rs", "/home/me/repo"),
+		);
+		// A file of the workspace by its placeholder, and one outside the workspace's remap, such as
+		// C a build script compiled in the repository beside it, read alike on both sides.
+		for side in [&base, &head] {
+			assert_eq!(side.shown("${workspace}/src/a.rs"), "rs/src/a.rs");
+			assert_eq!(
+				side.shown(&format!("{}/src/a.rs", side.workspace.display())),
+				"rs/src/a.rs"
+			);
+			assert_eq!(side.shown(&format!("{}/native/b.c", side.repo.display())), "native/b.c");
+		}
 		// Whole path components only.
 		assert_eq!(head.shown("/home/me/repo-utils/a.c"), "/home/me/repo-utils/a.c");
 	}
