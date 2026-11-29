@@ -8,6 +8,8 @@ Hermetic passing test batches run under `swole test` are cached locally in `~/.c
 
 Settled in [/quest/m1/test/README.md](/quest/m1/test/README.md): cross-host caching is a v1 requirement, speaking `mbx-cache` v1 `task` action results (`/v1/action-results`, `/v1/blobs`) and `/v1/action-manifests` directly, auto-tracing opened workspace files and enumerated directories into action manifests, never writing to the cache when `--no-sandbox`, `--real-time`, foreign runners, or outside-workspace reads are active, and exposing `--no-cache` to bypass lookup and upload.
 
+✅ Look up compatible passing batches on ordinary test runs. A local probe changed two passing tests to failures with Cargo reporting the executable fresh: one read an edited fixture and one checked for an absent file that had since appeared. Record missing-path observations and invalidate a hit when the path appears. Exercise both cases without rebuilding the binary. Bypass reuse when input tracking is incomplete.
+
 Recommendations for the implementer:
 
 - First inspect `mbx-cache`'s live `GET /v1/capabilities` and `task` schema v1 validator (against `http://127.0.0.1:8339` or `jdx/mr-boxington-cache`'s spec) before writing client code. If `mbx-cache`'s strict `task` validator rejects test action-result payloads for a reason that cannot be cleanly satisfied without hacks, stop and surface that finding to the maintainer rather than working around it.
