@@ -115,7 +115,8 @@ fn upstream(dir: &Path) -> Result<String, String> {
 /// The files under the repository at `top` that differ between `base` and the working tree,
 /// untracked ones included, which a plain `git diff <base>` leaves out, as paths relative to `top`.
 /// A renamed file counts as the one removed and the one added, so a package it left is changed too.
-fn changed(top: &Path, base: &str) -> Result<BTreeSet<PathBuf>, String> {
+/// An untracked file in `written`, one an earlier run wrote, is no change; the base's diff is whole.
+fn changed(top: &Path, base: &str, written: &BTreeSet<PathBuf>) -> Result<BTreeSet<PathBuf>, String> {
 	let mut paths = BTreeSet::new();
 	for args in [
 		&["diff", "--name-only", "-z", "--no-renames", base][..],
@@ -135,11 +136,13 @@ fn changed(top: &Path, base: &str) -> Result<BTreeSet<PathBuf>, String> {
 			));
 		}
 		use std::os::unix::ffi::OsStrExt;
+		let untracked = args[0] == "ls-files";
 		paths.extend(
 			out.stdout
 				.split(|&byte| byte == 0)
 				.filter(|path| !path.is_empty())
-				.map(|path| PathBuf::from(std::ffi::OsStr::from_bytes(path))),
+				.map(|path| PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+				.filter(|path| !(untracked && written.contains(path))),
 		);
 	}
 	Ok(paths)
@@ -234,12 +237,14 @@ fn affected(
 			.collect();
 		hit.extend(included.iter().map(|name| (*name).clone()));
 		code |= !included.is_empty() || !inert(path);
+		// A directory watch says who rebuilds on it, not who reads a file under it at run time.
+		let read = inputs.read.contains_key(&file);
 		match deepest(members, &file) {
 			_ if inert(path) => {}
 			Some(package) => {
 				hit.insert(package.clone());
 			}
-			None if !included.is_empty() || file.extension().is_some_and(|extension| extension == "md") => {}
+			None if read || file.extension().is_some_and(|extension| extension == "md") => {}
 			None => return all("is outside every package, and no earlier build is known to read it".to_owned()),
 		}
 	}
@@ -473,20 +478,16 @@ pub(crate) fn apply(options: &mut Options) -> Result<bool, String> {
 		.map_err(|e| format!("cannot resolve {top}: {e}"))?;
 	let base = base(dir, options.since.as_deref(), pinned.as_deref())?;
 	eprintln!("swole: base: {}", base.describe());
-	let mut paths = changed(&top, &base.sha)?;
 	// What an earlier run wrote is no change to the code it measured.
 	let here = std::env::current_dir()
 		.and_then(|here| here.canonicalize())
 		.map_err(|e| format!("cannot resolve the working directory: {e}"))?;
-	for written in [&options.out, &options.report].into_iter().flatten() {
-		// Only a file Git does not track: a checked-in one may be an input.
-		if let Ok(path) = here.join(written).strip_prefix(&top)
-			&& let Some(name) = path.to_str()
-			&& git(&top, &["ls-files", "--error-unmatch", "--", name]).is_err()
-		{
-			paths.remove(path);
-		}
-	}
+	let written: BTreeSet<PathBuf> = [&options.out, &options.report]
+		.into_iter()
+		.flatten()
+		.filter_map(|file| Some(here.join(file).strip_prefix(&top).ok()?.to_owned()))
+		.collect();
+	let paths = changed(&top, &base.sha, &written)?;
 	if paths.is_empty() {
 		eprintln!("swole: scope: the whole suite, since nothing differs from the base");
 		return Ok(true);
@@ -532,7 +533,22 @@ pub(crate) fn apply(options: &mut Options) -> Result<bool, String> {
 			(!sources.is_empty()).then_some((name, sources))
 		})
 		.collect();
-	match affected(&members, &top, &paths, &inputs(&members), &targets) {
+	// A build of this configuration says which targets Cargo enabled, and its dep-info alone shows
+	// what they read under these features; another build's dep-info shows only what to add.
+	let mut inputs = inputs(&members);
+	let mut targets = targets;
+	// With the rustflags `measure` builds with, which name the same build.
+	match built_before(&members.root, &options.cargo, &[]) {
+		Some(built) => {
+			for sources in targets.values_mut() {
+				sources.retain(|src| built.contains(&normalize(src)));
+			}
+			targets.retain(|_, sources| !sources.is_empty());
+			inputs.seen.retain(|src| built.contains(src));
+		}
+		None => inputs.seen.clear(),
+	}
+	match affected(&members, &top, &paths, &inputs, &targets) {
 		Affected::All(why) => {
 			eprintln!("swole: scope: the whole suite: {why}");
 			Ok(true)
@@ -584,6 +600,62 @@ fn nothing(options: &Options) -> bool {
 		);
 	}
 	file
+}
+
+/// Names a build configuration: its Cargo args, rustflags, and the environment Cargo and rustc
+/// read, so two builds that share it build the same units, features included.
+fn configuration(args: &[String], rustflags: &[&str]) -> String {
+	let mut key = Fnv::default();
+	for arg in args {
+		key.write(arg);
+	}
+	key.write("rustflags");
+	for flag in rustflags {
+		key.write(flag);
+	}
+	let mut env: Vec<(String, String)> = std::env::vars()
+		.filter(|(name, _)| name.starts_with("CARGO") || name.starts_with("RUST"))
+		.collect();
+	env.sort();
+	for (name, value) in env {
+		key.write(&name);
+		key.write(&value);
+	}
+	format!("{:016x}", key.0)
+}
+
+/// The file that lists the benchmark targets a build of the workspace at `root` in `configuration`
+/// built.
+fn ledger(root: &Path, configuration: &str) -> Result<PathBuf, String> {
+	let mut workspace = Fnv::default();
+	workspace.write(&root.to_string_lossy());
+	let dir = cache()?.join("builds").join(format!("{:016x}", workspace.0));
+	std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+	Ok(dir.join(configuration))
+}
+
+/// Records the benchmark targets, by root source file, that building the workspace at `root` with
+/// Cargo `args` and `rustflags` built: a target it leaves out is one Cargo disabled, such as by
+/// `required-features`, and one it lists left dep-info that shows what it reads under exactly
+/// these features.
+pub(crate) fn record_built<'a>(
+	root: &Path,
+	args: &[String],
+	rustflags: &[&str],
+	sources: impl Iterator<Item = &'a Path>,
+) -> Result<(), String> {
+	let file = ledger(root, &configuration(args, rustflags))?;
+	let text: Vec<String> = sources
+		.map(|src| normalize(src).to_string_lossy().into_owned())
+		.collect();
+	std::fs::write(&file, text.join("\n")).map_err(|e| format!("cannot record the build in {}: {e}", file.display()))
+}
+
+/// The benchmark targets an earlier build in this configuration built, when there was one.
+fn built_before(root: &Path, args: &[String], rustflags: &[&str]) -> Option<BTreeSet<PathBuf>> {
+	let file = ledger(root, &configuration(args, rustflags)).ok()?;
+	let text = std::fs::read_to_string(file).ok()?;
+	Some(text.lines().map(PathBuf::from).collect())
 }
 
 /// Where the benchmarks' footprints of the repository whose Git directory is `common` are kept: one
@@ -747,7 +819,7 @@ mod tests {
 		assert_eq!(base.label, "parent (upstream)");
 		assert_eq!(base.sha, parent);
 		assert_eq!(
-			changed(&work.canonicalize().unwrap(), &base.sha).unwrap(),
+			changed(&work.canonicalize().unwrap(), &base.sha, &BTreeSet::new()).unwrap(),
 			BTreeSet::from([PathBuf::from("c.txt")])
 		);
 	}
@@ -795,7 +867,7 @@ mod tests {
 		std::fs::write(work.join("untracked.rs"), "").unwrap();
 		std::fs::write(work.join(".gitignore"), "ignored\n").unwrap();
 		std::fs::write(work.join("ignored"), "").unwrap();
-		let paths = changed(&work.canonicalize().unwrap(), &base).unwrap();
+		let paths = changed(&work.canonicalize().unwrap(), &base, &BTreeSet::new()).unwrap();
 		let paths: Vec<_> = paths.iter().map(|path| path.to_str().unwrap()).collect();
 		assert_eq!(paths, [".gitignore", "a.txt", "d/old.txt", "new.txt", "untracked.rs"]);
 	}

@@ -35,6 +35,9 @@ fn git(root: &Path, args: &[&str]) {
 	);
 }
 
+/// A benchmark target that runs one call.
+const BENCH: &str = "#[swole::bench]\nfn spin() -> u64 {\n\t(0..1000u64).map(std::hint::black_box).sum()\n}\n\nfn main() {\n\tswole::main();\n}\n";
+
 /// Two independent packages and a shared one, `one` and `two` using `shared`, and `solo` using
 /// nothing; `one`'s benchmark calls a helper that only its untimed setup runs.
 struct Fixture {
@@ -53,6 +56,13 @@ impl Fixture {
 			"[workspace]\nmembers = [\"shared\", \"one\", \"two\", \"solo\"]\nresolver = \"2\"\n",
 		);
 		write(&root, "README.md", "fixture\n");
+		let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../swole");
+		// The runner's own lockfile, so the workspace resolves the harness's dependencies offline.
+		std::fs::copy(
+			Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+			root.join("Cargo.lock"),
+		)
+		.unwrap();
 		for (package, uses) in [
 			("shared", ""),
 			("one", "shared = { path = \"../shared\" }\n"),
@@ -69,25 +79,17 @@ impl Fixture {
 				&root,
 				&format!("{package}/Cargo.toml"),
 				&format!(
-					"[package]\nname = \"{package}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\n{uses}{bench}"
+					"[package]\nname = \"{package}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\n{uses}\n\
+					 [dev-dependencies]\nswole = {{ path = {harness:?} }}\n{bench}"
 				),
 			);
 			write(&root, &format!("{package}/src/lib.rs"), "");
 			if package != "shared" {
-				write(&root, &format!("{package}/benches/b.rs"), "fn main() {}\n");
+				write(&root, &format!("{package}/benches/b.rs"), BENCH);
 			}
 		}
 		write(&root, "one/src/setup.rs", "pub fn fixture() {}\n");
-		write(&root, "one/benches/only.rs", "fn main() {}\n");
-		// What an earlier build leaves: each benchmark package's dep-info, naming the files it read.
-		for (package, bench) in [("one", "b"), ("one", "only"), ("two", "b"), ("solo", "b")] {
-			let deps = root.join("target/debug/deps");
-			write(
-				&deps,
-				&format!("{bench}-{package}.d"),
-				&format!("/x/b: {package}/benches/{bench}.rs {package}/src/lib.rs\n"),
-			);
-		}
+		write(&root, "one/benches/only.rs", BENCH);
 		let bin = root.join("bin");
 		write(
 			&bin,
@@ -97,11 +99,45 @@ impl Fixture {
 		use std::os::unix::fs::PermissionsExt;
 		std::fs::set_permissions(bin.join("cargo"), std::fs::Permissions::from_mode(0o755)).unwrap();
 		git(&root, &["init", "-q", "--initial-branch=main"]);
-		write(&root, ".gitignore", "bin\nrecord*\ntarget\n");
+		write(&root, ".gitignore", "bin\nrecord*\ntarget\ncache\n");
 		git(&root, &["add", "."]);
 		git(&root, &["commit", "-qm", "fixture"]);
 		let record = root.join("record");
-		Self { root, record }
+		let fixture = Self { root, record };
+		fixture.warm(&[]);
+		// Cargo resolved the fixture's own packages into the lockfile.
+		git(&fixture.root, &["add", "Cargo.lock"]);
+		git(&fixture.root, &["commit", "-qm", "lock"]);
+		fixture
+	}
+
+	/// An earlier full run with the Cargo `args`, which leaves each target's dep-info and the
+	/// record of what that build built.
+	fn warm(&self, cargo: &[&str]) {
+		let out = self
+			.command("sim")
+			.args(["--all", "--jobs", "1", "--"])
+			.args(cargo)
+			.current_dir(&self.root)
+			.output()
+			.unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	}
+
+	/// swole, in the environment every run of the fixture shares, which names one build.
+	fn command(&self, mode: &str) -> Command {
+		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		command
+			.arg(mode)
+			.env("XDG_CACHE_HOME", self.root.join("cache"))
+			.env(
+				"CARGO_TARGET_DIR",
+				Path::new(env!("CARGO_TARGET_TMPDIR")).join("scope-fixture-target"),
+			)
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.env_remove("QUEST_BASE");
+		command
 	}
 
 	/// Runs `swole sim --since HEAD`, and returns what it and the `cargo bench` it asked for said.
@@ -109,8 +145,8 @@ impl Fixture {
 		let _ = std::fs::remove_file(&self.record);
 		let _ = std::fs::remove_file(self.record.with_extension("calls"));
 		let path = format!("{}:{}", self.root.join("bin").display(), std::env::var("PATH").unwrap());
-		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
-			.arg("sim")
+		let out = self
+			.command("sim")
 			.args(args)
 			.current_dir(&self.root)
 			.env("PATH", path)
@@ -228,6 +264,8 @@ fn a_branch_without_a_base_fails_before_cargo_runs() {
 #[test]
 fn a_named_bench_target_the_chosen_packages_lack_is_left_out() {
 	let fixture = Fixture::new("scope-bench");
+	// The build the runs below share: a record of another one's says nothing of it.
+	fixture.warm(&["--bench", "only"]);
 	// `only` is `one`'s: an edit to `solo` leaves nothing that has it, so nothing builds.
 	write(&fixture.root, "solo/src/lib.rs", "pub fn f() {}\n");
 	let (out, asked) = fixture.sim(&["--since", "HEAD", "--", "--bench", "only"]);
@@ -244,7 +282,7 @@ fn a_named_bench_target_the_chosen_packages_lack_is_left_out() {
 #[test]
 fn without_an_earlier_build_a_change_in_one_package_may_reach_another() {
 	let fixture = Fixture::new("scope-cold");
-	std::fs::remove_dir_all(fixture.root.join("target")).unwrap();
+	std::fs::remove_dir_all(fixture.root.join("cache")).unwrap();
 	write(&fixture.root, "solo/src/lib.rs", "pub fn f() {}\n");
 	let (out, _) = fixture.sim(&["--since", "HEAD"]);
 	let err = String::from_utf8_lossy(&out.stderr);
@@ -270,4 +308,42 @@ fn a_tracked_file_named_as_the_output_is_still_a_change() {
 	let (out, _) = fixture.sim(&["--since", "HEAD", "--out", "metrics.json"]);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(!err.contains("nothing differs from the base"), "{err}");
+}
+
+#[test]
+fn a_directory_watch_does_not_confine_a_file_outside_every_package() {
+	let fixture = Fixture::new("scope-watch");
+	assert_eq!(fixture.after(|root| write(root, "fixtures/table.bin", "x")), None);
+}
+
+#[test]
+fn a_build_of_other_features_shows_nothing_of_this_ones() {
+	let fixture = Fixture::new("scope-features");
+	write(&fixture.root, "solo/src/lib.rs", "pub fn f() {}\n");
+	// The fixture was built without `--features`, so its dep-info shows nothing under them.
+	let (out, asked) = fixture.sim(&["--since", "HEAD", "--", "--features", "solo/x"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(err.contains("the whole suite: no earlier build of"), "{err}");
+	assert!(asked.is_some());
+}
+
+#[test]
+fn a_target_cargo_disabled_does_not_make_every_run_the_whole_suite() {
+	let fixture = Fixture::new("scope-disabled");
+	let manifest = std::fs::read_to_string(fixture.root.join("two/Cargo.toml")).unwrap();
+	write(
+		&fixture.root,
+		"two/Cargo.toml",
+		&format!(
+			"{manifest}\n[features]\ngpu = []\n\n[[bench]]\nname = \"gpu\"\nharness = false\nrequired-features = [\"gpu\"]\n"
+		),
+	);
+	write(&fixture.root, "two/benches/gpu.rs", BENCH);
+	git(&fixture.root, &["add", "-A"]);
+	git(&fixture.root, &["commit", "-qm", "gpu"]);
+	fixture.warm(&[]);
+	assert_eq!(
+		fixture.after(|root| write(root, "solo/src/lib.rs", "pub fn f() {}\n")),
+		Some(vec!["solo".to_owned()])
+	);
 }

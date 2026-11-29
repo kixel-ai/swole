@@ -70,7 +70,7 @@ sets it); for another long-lived branch, such as `release`, pass `--all` or `--s
 parent branch, and diffs against where it forked from it.
 
 The changed files are those that differ between the base and the working tree, untracked ones included
-(except the `--out` and `--report` files an earlier run wrote), a rename counting as the removal and the
+(except an untracked `--out` or `--report` file an earlier run wrote), a rename counting as the removal and the
 addition. Each maps to the workspace package whose directory holds it, to the packages an earlier build read
 it into (the dep-info Cargo leaves under `target/`, which names every `include_str!` and `#[path]` file, and
 a build script's `rerun-if-changed` lines), and from there to every package that depends on one of them,
@@ -83,8 +83,12 @@ narrowed.
 The whole suite runs, with the reason printed, when nothing differs from the base, or when a change
 cannot be shown confined to packages: the root `Cargo.toml`, a `Cargo.lock`, a Cargo config, a
 `rust-toolchain`, a build script or procedural-macro crate, a selector Cargo alone resolves (`-p 'moq-*'`),
-any other file outside every package that no earlier build read, and any change while a benchmark package
-has no earlier build to show what it reads (a first run in a fresh checkout is full, and records it). Files that
+any other file outside every package that no earlier build read (a directory a build script watches does not
+count, since another package's benchmark may read a file under it at run time), and any change while a
+benchmark target has no earlier build of the same configuration, same Cargo args, features, and
+`CARGO*`/`RUST*` environment, to show what it reads: a first run in a fresh checkout, or with other args, is
+full, and records what it built under `~/.cache/swole/builds`. A target that record lacks is one Cargo
+disabled, such as by `required-features`, and is left out. Files that
 hold tooling and no code select nothing: anything under a dot directory at the repository's top (`.github/`,
 `.config/`), `quest/`, a top-level document, and a Markdown file outside every package. A change that reaches
 no benchmark measures none and exits successfully, unless `--out` or `--report` asks for a file, which a

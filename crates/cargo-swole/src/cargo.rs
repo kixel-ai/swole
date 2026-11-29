@@ -245,8 +245,19 @@ struct Listed {
 /// measures the jobs fails a run left with no benchmark.
 fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>), String> {
 	let args = how.args;
-	let root = codspeed_root(&workspace_root(dir, args)?)?;
+	let workspace = workspace_root(dir, args)?;
+	let root = codspeed_root(&workspace)?;
 	let mut targets = build(dir, args, how.rustflags)?;
+	// What a scoped run later needs to trust this build's dep-info for these features.
+	if let Ok(workspace) = workspace.canonicalize()
+		&& let Err(err) = crate::scope::record_built(
+			&workspace,
+			args,
+			how.rustflags,
+			targets.iter().map(|(target, _)| target.src.as_path()),
+		) {
+		eprintln!("swole: warning: {err}");
+	}
 	if let Some(only) = how.only {
 		targets.retain(|(target, _)| only.contains(&target.src));
 	}
