@@ -377,3 +377,45 @@ fn a_manifest_change_runs_the_whole_suite() {
 		None
 	);
 }
+
+#[test]
+fn a_metrics_file_an_earlier_run_wrote_is_no_change_to_a_later_run() {
+	let fixture = Fixture::new("scope-earlier-out");
+	write(&fixture.root, "solo/src/lib.rs", "pub fn f() {}\n");
+	// The untracked file this run leaves, which no later run's `--out` names.
+	let out = fixture
+		.command("sim")
+		.args(["--all", "--jobs", "1", "--out", "metrics.json"])
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	assert!(fixture.root.join("metrics.json").exists());
+	let out = fixture.sim(&[]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(err.contains("; running solo"), "{err}");
+}
+
+#[test]
+fn a_library_named_with_a_lib_prefix_does_not_widen_a_run() {
+	let fixture = Fixture::new("scope-libname");
+	// `--all-targets` builds each library's test executable, which has no extension.
+	write(&fixture.root, "libcodec/src/lib.rs", "");
+	write(
+		&fixture.root,
+		"libcodec/Cargo.toml",
+		"[package]\nname = \"libcodec\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+	);
+	let manifest = std::fs::read_to_string(fixture.root.join("Cargo.toml")).unwrap();
+	write(
+		&fixture.root,
+		"Cargo.toml",
+		&manifest.replace("\"solo\"]", "\"solo\", \"libcodec\"]"),
+	);
+	git(&fixture.root, &["add", "-A"]);
+	git(&fixture.root, &["commit", "-qm", "libcodec"]);
+	write(&fixture.root, "solo/src/lib.rs", "pub fn f() {}\n");
+	let out = fixture.sim(&["--", "--all-targets"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert!(err.contains("; running solo"), "{err}");
+}

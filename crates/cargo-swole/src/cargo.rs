@@ -266,40 +266,36 @@ impl Units {
 					.flatten()
 					.filter_map(Value::as_str)
 					.collect();
-				let library = kinds
-					.iter()
-					.any(|kind| ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"].contains(kind));
 				let manifest = message["manifest_path"].as_str().map(Path::new).and_then(Path::parent);
 				let files = message["filenames"]
 					.as_array()
 					.into_iter()
 					.flatten()
 					.filter_map(Value::as_str);
-				let dep_info = if kinds.contains(&"custom-build") {
-					// A compiled build script is the one unit that lies outside `deps/`: its file is
-					// `build/<package>-<hash>/<target name>`, beside `<crate name>-<hash>.d`, where the
-					// target is `build-script-<file stem>` and its crate name has underscores.
-					let name = message["target"]["name"].as_str().map(|name| name.replace('-', "_"));
-					files.map(Path::new).find_map(|file| {
-						let dir = file.parent()?;
-						let hash = dir.file_name()?.to_str()?.rsplit_once('-')?.1;
-						Some(dir.join(format!("{}-{hash}.d", name.as_ref()?)))
-					})
-				} else {
-					files.map(Path::new).find_map(|file| {
-						if file.parent()?.file_name()? != "deps" {
-							return None;
-						}
-						// A library's file is `lib<name>-<hash>.rlib`; its dep-info is `<name>-<hash>.d`.
-						let name = if library {
-							let stem = file.file_stem()?.to_str()?;
-							stem.strip_prefix("lib").unwrap_or(stem)
-						} else {
-							file.file_name()?.to_str()?
-						};
-						Some(file.with_file_name(format!("{name}.d")))
-					})
-				};
+				// Each name comes from the artifact's own file, whatever the target's kind or name.
+				let dep_info = files.map(Path::new).find_map(|file| {
+					let name = file.file_name()?.to_str()?;
+					let (stem, extension) = match name.rsplit_once('.') {
+						Some((stem, extension)) => (stem, Some(extension)),
+						None => (name, None),
+					};
+					if kinds.contains(&"custom-build") {
+						// A compiled build script's file is `build/<package>-<hash>/build-script-<stem>`,
+						// beside `build_script_<stem>-<hash>.d`.
+						let hash = file.parent()?.file_name()?.to_str()?.rsplit_once('-')?.1;
+						return Some(file.with_file_name(format!("{}-{hash}.d", stem.replace('-', "_"))));
+					}
+					if file.parent()?.file_name()? != "deps" {
+						return None;
+					}
+					// A library's file is `lib<name>-<hash>.rlib`, and its dep-info `<name>-<hash>.d`; an
+					// executable has no extension and no prefix to strip, even when its crate is named `libcodec`.
+					let stem = match extension {
+						Some("rlib" | "rmeta" | "so" | "dylib" | "a") => stem.strip_prefix("lib").unwrap_or(stem),
+						_ => name,
+					};
+					Some(file.with_file_name(format!("{stem}.d")))
+				});
 				if let Some(dep_info) = dep_info
 					&& let Some(manifest) = manifest
 				{
@@ -1266,6 +1262,12 @@ mod tests {
 		for message in [
 			serde_json::json!({"reason": "compiler-artifact", "manifest_path": "/w/net/Cargo.toml", "target": {"kind": ["lib"]},
 				"filenames": ["/t/release/deps/libnet-aa.rlib", "/t/release/deps/libnet-aa.rmeta"]}),
+			// A crate named `libcodec`: its library keeps one `lib`, and its test executable, with
+			// no extension, keeps its whole name.
+			serde_json::json!({"reason": "compiler-artifact", "manifest_path": "/w/codec/Cargo.toml", "target": {"kind": ["lib"]},
+				"filenames": ["/t/release/deps/liblibcodec-ff.rlib"]}),
+			serde_json::json!({"reason": "compiler-artifact", "manifest_path": "/w/codec/Cargo.toml", "target": {"kind": ["lib"]},
+				"filenames": ["/t/release/deps/libcodec-gg"], "executable": "/t/release/deps/libcodec-gg"}),
 			serde_json::json!({"reason": "compiler-artifact", "manifest_path": "/w/derive/Cargo.toml", "target": {"kind": ["proc-macro"]},
 				"filenames": ["/t/release/deps/libderive-bb.so"]}),
 			serde_json::json!({"reason": "compiler-artifact", "manifest_path": "/w/net/Cargo.toml", "target": {"kind": ["bench"]},
@@ -1281,6 +1283,8 @@ mod tests {
 			units.dep_info,
 			[
 				("/t/release/deps/net-aa.d", "/w/net"),
+				("/t/release/deps/libcodec-ff.d", "/w/codec"),
+				("/t/release/deps/libcodec-gg.d", "/w/codec"),
 				("/t/release/deps/derive-bb.d", "/w/derive"),
 				("/t/release/deps/varint-cc.d", "/w/net"),
 				("/t/release/build/net-ee/build_script_configure-ee.d", "/w/net"),
