@@ -7,7 +7,7 @@ benchmark written for it needs neither Criterion nor CodSpeed's crates.
 
 ```toml
 [dev-dependencies]
-swole = { git = "https://github.com/kixel-ai/swole" }
+swole = "0.1"
 
 [[bench]]
 name = "varint"
@@ -106,7 +106,7 @@ called with a clone of it as `setup` is, so each case scales by its own. A count
 negative, or over a `u64` fails the run, since such a call processes nothing to divide by.
 swole then reports each count its mode measured per byte or item, such as `instructions/byte`
 and `estimated cycles/byte` under `sim` and each perf counter's under `quick` and `bench`, the
-allocations and allocated bytes per byte or item where swole counts them, and under `bench`, which alone
+allocations, allocated bytes, and retained bytes per byte or item where swole counts them, and under `bench`, which alone
 times natively, a `throughput` in `bytes/s` or `items/s` over its calls' wall clock; a benchmark that times itself
 returns a time that may not be one, so it gets the per-byte or per-item counts and no rate. A benchmark that declares neither
 reports as it would without.
@@ -225,7 +225,9 @@ counts cover, or a benchmark that times itself once, for that many iterations. S
 With `SWOLE_HEAP=1`, under the allocation interposer swole preloads (or on macOS, inserts), it
 first allocates once through the program's global allocator to see that the interposer counts
 it, then sets the case up and calls it twice, the interposer counting only from just before the
-second call to just after it, and prints `swole allocs <allocations> <bytes> <peak bytes> <name>`, or
-`swole allocs bypassed <name>` when that first allocation never reached the interposer. Without
+second call to just after it, and prints `swole allocs <allocations> <bytes> <peak bytes> <name>`
+and, from an interposer that keeps it, `swole retained <bytes> <name>`, the bytes the second call
+allocated less every byte it freed, which may be negative; or `swole allocs bypassed <name>` when
+that first allocation never reached the interposer. Without
 the interposer, as in a static executable, it fails. See the
 [README](../../README.md#allocations).

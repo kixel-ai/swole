@@ -6,9 +6,12 @@
 //! hooks also dump a `Metadata: ...` part, and Valgrind dumps once more as the program ends.
 //! Each part also lists the cost of every function that ran, which attribute a change to where it
 //! happened, by names Callgrind writes outright (`--compress-strings=no`): with debuginfo, some
-//! orders it dumps functions in leave an abbreviated name's first mention unnamed.
+//! orders it dumps functions in leave an abbreviated name's first mention unnamed. Each part also
+//! lists the calls each function made, which name where its allocations came from.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::sites::{self, Frame, Stacks};
 
 /// What a `desc: Trigger:` line names a dump that measures nothing.
 const TERMINATION: &str = "Program termination";
@@ -116,13 +119,14 @@ impl Costs {
 	}
 }
 
-/// What a benchmark's part of one profile measured: its totals, and the self cost of each
-/// function that ran, by name, which add up to them.
+/// What a benchmark's part of one profile measured: its totals, the self cost of each
+/// function that ran, by name, which add up to them, and the stacks its allocations came from.
 #[derive(Debug, PartialEq)]
 pub struct Benchmark {
 	pub name: String,
 	pub costs: Costs,
 	pub functions: Functions,
+	pub stacks: Stacks,
 }
 
 /// A function a profile names: its demangled name, and the object that defines it, so two
@@ -148,9 +152,49 @@ fn object(path: &str) -> String {
 	}
 }
 
+/// `name` without the recursion level Callgrind suffixes it with, `name'2`.
+fn level(name: &str) -> &str {
+	match name.rsplit_once('\'') {
+		Some((base, level)) if !level.is_empty() && level.bytes().all(|b| b.is_ascii_digit()) => base,
+		_ => name,
+	}
+}
+
+/// The callers, innermost first, Callgrind names a call by after its function, `fn'caller'caller`,
+/// each as `known` names it, since a name may hold a `'` of its own, and without its recursion level.
+fn callers<'a>(context: &'a str, known: &BTreeSet<&str>) -> Vec<&'a str> {
+	let pieces: Vec<(usize, &str)> = context
+		.split('\'')
+		.scan(0, |at, piece| {
+			let start = *at;
+			*at += piece.len() + 1;
+			Some((start, piece))
+		})
+		.collect();
+	let mut callers = Vec::new();
+	let mut i = 0;
+	while i < pieces.len() {
+		let start = pieces[i].0;
+		// The most pieces that make a name Callgrind gave, else the one.
+		let end = (i + 1..=pieces.len())
+			.rev()
+			.find(|&end| {
+				let (last, piece) = pieces[end - 1];
+				known.contains(&context[start..last + piece.len()])
+			})
+			.unwrap_or(i + 1);
+		let (last, piece) = pieces[end - 1];
+		callers.push(level(&context[start..last + piece.len()]));
+		i = end;
+	}
+	callers
+}
+
 /// Reads a part's cost lines into the self cost of each function.
 #[derive(Default)]
 struct Reader {
+	/// Every function Callgrind named, by its name with its callers.
+	names: BTreeSet<String>,
 	/// The object whose functions are being read.
 	object: String,
 	/// How many positions lead a cost line (`line`, or `instr line`), from `positions:`.
@@ -161,6 +205,13 @@ struct Reader {
 	current: Option<Function>,
 	/// Whether the next cost line is a call's inclusive cost, which is not the caller's own.
 	call: bool,
+	/// The function the next call calls, as Callgrind names it.
+	callee: Option<String>,
+	/// The object of each function as Callgrind names it, its callers included.
+	declared: BTreeMap<String, String>,
+	/// How many times each function calls each of glibc's allocating functions, by its name with
+	/// its callers, and the caller's.
+	allocating: BTreeMap<(String, String), u64>,
 	functions: Functions,
 	/// Why the part's lines did not read, reported only if the part measures a benchmark, since
 	/// the dump of a program's end is no concern of ours.
@@ -189,19 +240,39 @@ impl Reader {
 			self.object = object(spec.trim_start());
 		} else if let Some(spec) = line.strip_prefix("fn=") {
 			let name = spec.trim_start().to_owned();
-			// A recursion level is a function of its own to Callgrind, `name'2`.
-			let name = match name.rsplit_once('\'') {
-				Some((base, level)) if !level.is_empty() && level.bytes().all(|b| b.is_ascii_digit()) => {
-					base.to_owned()
-				}
-				_ => name,
+			self.names.insert(name.clone());
+			self.declared.insert(name.clone(), self.object.clone());
+			// An allocating function is a function of its own to Callgrind for each of its callers'
+			// stacks, `malloc'caller'caller`, and a recursion level for each level, `name'2`.
+			let name = match name.split_once('\'') {
+				Some((base, _)) if sites::ENTRIES.contains(&base) => base.to_owned(),
+				_ => level(&name).to_owned(),
 			};
 			self.current = Some(Function {
 				name,
 				object: self.object.clone(),
 			});
-		} else if line.starts_with("calls=") {
+		} else if let Some(spec) = line.strip_prefix("cfn=") {
+			let name = spec.trim_start().to_owned();
+			self.names.insert(name.clone());
+			self.callee = Some(name);
+		} else if let Some(rest) = line.strip_prefix("calls=") {
 			self.call = true;
+			let callee = self
+				.callee
+				.take()
+				.ok_or_else(|| format!("{what} has a call without a callee: {line}"))?;
+			if sites::ENTRIES.contains(&callee.split('\'').next().unwrap_or_default()) {
+				let Some(caller) = &self.current else {
+					return Err(format!("{what} has a call before any function: {line}"));
+				};
+				let count = rest
+					.split_whitespace()
+					.next()
+					.and_then(|count| count.parse::<u64>().ok())
+					.ok_or_else(|| format!("{what}: {line} is not a call"))?;
+				*self.allocating.entry((callee, caller.name.clone())).or_default() += count;
+			}
 		} else if line.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '*')) {
 			// A cost line is its positions, then a count of each event; Callgrind drops trailing zeros.
 			if std::mem::take(&mut self.call) {
@@ -225,6 +296,60 @@ impl Reader {
 			self.functions.entry(function.clone()).or_default().add(&costs);
 		}
 		Ok(())
+	}
+}
+
+impl Reader {
+	/// How many allocations each stack made, from the calls into glibc's allocating functions,
+	/// each named by its callers.
+	fn stacks(&self) -> Stacks {
+		// A caller is never an allocating function's name with its own callers, which would
+		// swallow theirs.
+		let known: BTreeSet<&str> = self
+			.names
+			.iter()
+			.map(String::as_str)
+			.filter(|name| {
+				name.split_once('\'')
+					.is_none_or(|(base, _)| !sites::ENTRIES.contains(&base))
+			})
+			.collect();
+		let objects: BTreeMap<&str, &str> = self
+			.functions
+			.keys()
+			.map(|function| (function.name.as_str(), function.object.as_str()))
+			.collect();
+		let frame = |name: &str| Frame::new(name, objects.get(name).copied().unwrap_or_default());
+		let mut stacks = Stacks::new();
+		for ((callee, caller), &calls) in &self.allocating {
+			let (entry, context) = callee.split_once('\'').unwrap_or((callee, ""));
+			if !self
+				.declared
+				.get(callee)
+				.is_some_and(|object| sites::entry(entry, object))
+			{
+				continue;
+			}
+			let mut chain = vec![entry];
+			// Without its callers' stack, its caller alone.
+			if context.is_empty() {
+				chain.push(caller);
+			} else {
+				chain.extend(callers(context, &known));
+			}
+			let stack: Vec<Frame> = chain.into_iter().map(frame).collect();
+			// A call one allocating function makes to another, as through glibc's helpers between
+			// them, is the outer call's allocation.
+			if stack[1..]
+				.iter()
+				.take_while(|frame| frame.system)
+				.any(|frame| sites::ENTRIES.contains(&frame.name.as_str()))
+			{
+				continue;
+			}
+			*stacks.entry(stack).or_default() += calls;
+		}
+		stacks
 	}
 }
 
@@ -339,6 +464,7 @@ pub fn parse(text: &str, what: &str) -> Result<Vec<Benchmark>, String> {
 		measured.push(Benchmark {
 			name: name.to_owned(),
 			costs,
+			stacks: part.reader.stacks(),
 			functions: part.reader.functions,
 		});
 	}
@@ -561,6 +687,55 @@ mod tests {
 		let found = parse(&text, "p").unwrap();
 		assert_eq!(names(&found[0]), [("a", "")]);
 		assert_eq!(names(&found[1]), [("b", "")]);
+	}
+
+	#[test]
+	fn names_each_allocating_calls_stack_by_its_callers() {
+		// glibc's `malloc` and `realloc`, each a function of its own for each stack of callers, one
+		// caller's name holding a `'` and one a recursion level; and a `malloc` that `realloc` makes,
+		// which is `realloc`'s allocation.
+		let text = functions(
+			"fn=a::fill\n0 10\ncob=/lib/libc.so.6\ncfn=malloc'__rustc::__rust_alloc'a::fill\ncalls=2 0\n0 50\n\
+			 cob=/lib/libc.so.6\ncfn=realloc'<&'_ a::X as a::T>::f'a::rec'2'a::rec\ncalls=1 0\n0 30\n\
+			 fn=<&'_ a::X as a::T>::f\n0 1\nfn=a::rec'2\n0 1\nfn=a::rec\n0 1\nfn=__rustc::__rust_alloc\n0 1\n\
+			 ob=/lib/libc.so.6\nfn=malloc'__rustc::__rust_alloc'a::fill\n0 40\nfn=realloc'<&'_ a::X as a::T>::f'a::rec'2'a::rec\n0 20\n\
+			 cfn=malloc'realloc'<&'_ a::X as a::T>::f'a::rec'2'a::rec\ncalls=1 0\n0 10\n\
+			 fn=malloc'realloc'<&'_ a::X as a::T>::f'a::rec'2'a::rec\n0 10\n",
+			"84",
+		);
+		let found = parse(&text, "p").unwrap();
+		let stack = |frames: &[(&str, &str)]| -> Vec<Frame> {
+			frames.iter().map(|(name, object)| Frame::new(name, object)).collect()
+		};
+		assert_eq!(
+			found[0].stacks,
+			Stacks::from([
+				(
+					stack(&[
+						("malloc", "libc.so.6"),
+						("__rustc::__rust_alloc", "bench"),
+						("a::fill", "bench")
+					]),
+					2
+				),
+				(
+					stack(&[
+						("realloc", "libc.so.6"),
+						("<&'_ a::X as a::T>::f", "bench"),
+						("a::rec", "bench"),
+						("a::rec", "bench")
+					]),
+					1
+				),
+			])
+		);
+		// Each allocating function's stacks merge into it, as recursion levels do.
+		assert_eq!(self_of(&found, "libc.so.6", "malloc"), [50, 0]);
+		assert_eq!(self_of(&found, "libc.so.6", "realloc"), [20, 0]);
+		assert_eq!(self_of(&found, "bench", "a::rec"), [2, 0]);
+		// A `malloc` named in the benchmark's own object is not glibc's.
+		let text = functions("fn=f\n0 1\ncfn=malloc'f\ncalls=1 0\n0 3\nfn=malloc'f\n0 3\n", "4");
+		assert!(parse(&text, "p").unwrap()[0].stacks.is_empty());
 	}
 
 	#[test]

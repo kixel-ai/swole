@@ -6,8 +6,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-# Installed through the flake, or with `cargo install --git`, until first publish.
-publish = false
+keywords = ["benchmark", "valgrind", "callgrind", "perf", "cargo"]
+categories = ["development-tools::cargo-plugins", "development-tools::profiling"]
 
 # Compiled by build.rs as separate preloaded libraries, not through a `mod`.
 [package.metadata.cargo-shear]
