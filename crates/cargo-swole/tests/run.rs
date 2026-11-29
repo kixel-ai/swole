@@ -803,7 +803,7 @@ fn counts_with_perf_counters_what_valgrind_does() {
 	let again = table(&harness(&["quick", "--benchmarks", list]).stdout);
 	assert_eq!(perf.keys().collect::<Vec<_>>(), again.keys().collect::<Vec<_>>());
 	let short = perf.values().filter(|&&count| count < 5000).count();
-	assert_eq!(short, 11, "{perf:?}");
+	assert_eq!(short, 12, "{perf:?}");
 	for (name, &count) in &perf {
 		let other = again[name];
 		if count < 5000 {
@@ -1224,8 +1224,9 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 
 /// A workspace whose benchmarks read the environment and a file: `branch` runs as many
 /// iterations as a variable read in its setup and one compiled in with `option_env!` have bytes,
-/// `file` reads a fixture in its setup, and `plain` reads nothing of its own; its build script
-/// reruns on `ENVFP_BUILD`. Its `inside` target reads a variable and stats a path inside its calls.
+/// `file` reads a fixture in its setup, and `plain` reads nothing of its own but a path its build
+/// script made; its build script reruns on `ENVFP_BUILD`. Its `inside` target reads a variable and
+/// stats a path inside each call, and reads a variable inside its first call alone.
 fn reader(repo: &Path) {
 	let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../swole");
 	std::fs::create_dir_all(repo.join("a/benches")).unwrap();
@@ -1252,7 +1253,8 @@ fn reader(repo: &Path) {
 	std::fs::write(repo.join("a/fixture.bin"), [7u8; 64]).unwrap();
 	std::fs::write(
 		repo.join("a/build.rs"),
-		"fn main() {\n\tprintln!(\"cargo::rerun-if-env-changed=ENVFP_BUILD\");\n}\n",
+		"fn main() {\n\tprintln!(\"cargo::rerun-if-env-changed=ENVFP_BUILD\");\n\t\
+		 let out = std::env::var(\"OUT_DIR\").unwrap();\n\tprintln!(\"cargo::rustc-env=ENVFP_GEN={out}/gen\");\n}\n",
 	)
 	.unwrap();
 	std::fs::write(
@@ -1278,9 +1280,12 @@ fn file(data: &Vec<u8>) -> u64 {
 	data.iter().map(|&b| black_box(u64::from(b))).sum()
 }
 
+/// A path its build script made, which names where the checkout is.
+const GENERATED: &str = env!("ENVFP_GEN");
+
 #[swole::bench]
 fn plain() -> u64 {
-	(0..1000u64).map(black_box).sum()
+	(0..1000u64).map(black_box).sum::<u64>() + black_box(GENERATED.len() as u64 & 0)
 }
 
 fn main() {
@@ -1294,6 +1299,15 @@ fn main() {
 		r#"#[swole::bench]
 fn variable() -> bool {
 	std::env::var_os("ENVFP_INSIDE").is_some()
+}
+
+static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Reads the variable on its first call alone, as a library's lazy setup does, which the
+/// uncounted call before the count absorbs.
+#[swole::bench]
+fn once() -> bool {
+	*ONCE.get_or_init(|| std::env::var_os("ENVFP_INSIDE").is_some())
 }
 
 #[swole::bench]
@@ -1363,7 +1377,7 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	assert!(
 		files
 			.as_array()
-			.is_some_and(|files| files.contains(&"open 0 a/fixture.bin".into())),
+			.is_some_and(|files| files.contains(&"open 0 a/fixture.bin flags=0x80000".into())),
 		"{report:#}"
 	);
 	assert!(
@@ -1400,6 +1414,7 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 		err.contains("a/benches/inside.rs::path: its measured call called statx on /envfp-inside"),
 		"{err}"
 	);
+	assert!(!err.contains("inside.rs::once: its measured call"), "{err}");
 }
 
 #[test]
