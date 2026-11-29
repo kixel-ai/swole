@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 ///
 /// #[swole::bench]
 /// fn turns() {
-/// 	TURNS.add(3);
+///     TURNS.add(3);
 /// }
 /// # fn main() {}
 /// ```
