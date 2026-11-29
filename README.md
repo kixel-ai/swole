@@ -51,8 +51,14 @@ none's.
 or with CodSpeed's compatibility crates (`codspeed-criterion-compat` 6); `quick` and `bench`
 measure only swole's. It builds them once
 with `--cfg codspeed`, which CodSpeed's crates take, as `cargo codspeed build` does, passing any arguments after `--` to Cargo, such as `-p moq-net --bench
-varint`. Cargo takes rustflags from one source and ignores the rest, so the cfg
-joins `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` when the environment sets them, and is
+varint`. Every mode builds with the same flags, so switching between them recompiles
+nothing: the cfg, `-Cdebuginfo=limited -Cstrip=none`, which keep the symbols and line tables that
+`sim` and `bench` attribute costs by whatever the Cargo profile strips, and
+`--remap-path-prefix=<workspace>=/workspace`, so a binary's bytes and debuginfo do not move with
+the checkout's path (a path outside the workspace, such as a registry's under Cargo's home, and
+one a build script bakes in with `env!`, still do). A remap of the workspace in `RUSTFLAGS` is
+kept instead of swole's. Cargo takes rustflags from one source and ignores the rest, so these
+join `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` when the environment sets them, and are
 otherwise the only flags. A Cargo config that sets its own, `build.rustflags` or a
 `target.*.rustflags` (or the unstable `host` config's) in a config file or one it includes,
 the environment, or a `--config`,
@@ -503,8 +509,8 @@ period afresh with every thread and miss a worker that lives shorter than one. T
 the sampling as its clock starts and stops it as the clock stops, so setup, steps, and inputs
 built between calls stay out of a profile as they stay out of a time, and neither the times nor
 the counters share a process with it. swole resolves each sample's instruction pointer against
-the executable or library mapped there, by the symbols and line tables `bench` builds every
-benchmark with (rustc's `-Cdebuginfo=limited -Cstrip=none`, after its Cargo profile's own flags,
+the executable or library mapped there, by the symbols and line tables every mode builds
+benchmarks with (rustc's `-Cdebuginfo=limited -Cstrip=none`, after its Cargo profile's own flags,
 which leave both the code it times and what Cargo tells build scripts as they are), and names the
 innermost function inlined there that is not Rust's standard library's, whose generic helpers
 count as the code that called them; a sample in the kernel counts as `[kernel]`. A table under

@@ -15,7 +15,6 @@ Plain `swole sim` and `swole quick` reuse a previous local result for a selected
 
 ## Required
 
-- [Unify build flags and workspace path remapping](/quest/m0/unified-build-flags.md) - produces path-reproducible benchmark binaries across worktrees and modes
 - [Fingerprint the environment a sim count reads](/quest/m0/env-fingerprint.md) - delivers the single `m0` preload bump tracing both env and filesystem inputs
 
 ## Related

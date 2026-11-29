@@ -217,11 +217,12 @@ fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> {
 const WORKSPACE: &str = "/workspace";
 
 /// The rustc flags every benchmark of every mode builds with, so one build serves them all: the
-/// symbols and line tables a profile names inlined functions by, which leave the code it times as
-/// it is, kept whatever its Cargo profile strips, and the cfg CodSpeed's crates take. As flags
-/// rather than the profile's settings, they leave what Cargo tells build scripts of the profile,
-/// such as `DEBUG`, as it is.
-const FLAGS: &[&str] = &[CFG, "-Cdebuginfo=line-tables-only", "-Cstrip=none"];
+/// cfg CodSpeed's crates take, and the symbols and debuginfo a profile names inlined functions
+/// by (`line-tables-only` drops the function entries that hold an inlined frame's name), which
+/// leave the code it times as it is, kept whatever its Cargo profile strips. As flags rather than
+/// the profile's settings, they leave what Cargo tells build scripts of the profile, such as
+/// `DEBUG`, as it is.
+const FLAGS: &[&str] = &[CFG, "-Cdebuginfo=limited", "-Cstrip=none"];
 
 /// The flags that record the workspace at `root` as [`WORKSPACE`] in everything rustc writes, so
 /// binaries built from two checkout paths are the same bytes: one for the path Cargo names it by
