@@ -23,6 +23,7 @@ Recommendations for the implementer:
 - Run each batch in its own process group. On timeout or abnormal exit (SIGABRT/SIGSEGV), report the exact test name, send SIGTERM then SIGKILL after a short grace period, and automatically launch a fresh process for the remaining tests in that batch so one crash or hang never drops later tests.
 - When a test fails inside a multi-test batch, re-run that single test alone once solely for diagnosis: if it passes solo, still fail the run and label it a shared-state leak rather than hiding the failure as a retry.
 - Cooperate with `mbx`'s host-wide scheduler permit pool when present (`mbx` sets `[scheduler] tests = true` / `mbx reserve`), and respect `--jobs <n>`.
+- Build through `cargo::rustflags` and `cargo::remap` in `crates/cargo-swole/src/cargo.rs` (swole's unified flags minus the CodSpeed cfg and debuginfo: a `Flags` whose `fallback` is `remap` alone) so test binaries from any checkout path are the same bytes.
 - Keep `crates/swole` untouched and benchmark-only, and verify benchmark `preload.so` hashes are unchanged.
 - Verify on `swole`'s own workspace and a fixture workspace covering: a hanging test killed at `--timeout 2s` naming the exact test with zero leftover child processes, a crashing (`abort`) test whose remaining batch siblings still run, a state-leaking pair flagged via solo re-run, `--clippy` failing on a lint warning before test execution and `--allow-warnings` / `--no-clippy` relaxing it, and a mock target runner script verifying chaining and signal forwarding.
 

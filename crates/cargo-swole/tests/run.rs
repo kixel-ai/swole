@@ -1382,3 +1382,127 @@ fn main() { swole::main(); }
 		"{entry}"
 	);
 }
+
+/// A workspace at `dir` of one package, `a`, whose benchmark target `x` is built where its
+/// profile asks for no debuginfo.
+fn checkout(dir: &Path) {
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		dir.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		dir.join("Cargo.toml"),
+		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n\n[profile.bench]\ndebug = false\nstrip = true\n",
+	)
+	.unwrap();
+	package(dir, "a", "x", &[]);
+}
+
+/// swole in the checkout `dir` with `args`, offline.
+fn swole(dir: &Path, args: &[&str]) -> Output {
+	Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(args)
+		.current_dir(dir)
+		.env("CARGO_NET_OFFLINE", "true")
+		.env_remove("GITHUB_STEP_SUMMARY")
+		.output()
+		.unwrap()
+}
+
+/// The benchmark target `x`'s executable in the checkout `dir`.
+fn executable(dir: &Path) -> PathBuf {
+	let found: Vec<_> = std::fs::read_dir(dir.join("target/release/deps"))
+		.unwrap()
+		.map(|entry| entry.unwrap().path())
+		.filter(|path| {
+			path.extension().is_none()
+				&& path
+					.file_name()
+					.is_some_and(|name| name.to_string_lossy().starts_with("x-"))
+		})
+		.collect();
+	assert_eq!(found.len(), 1, "{found:?}");
+	found.into_iter().next().unwrap()
+}
+
+/// Every mode builds the benchmarks the same way, and the build records the workspace as
+/// `${workspace}`: switching modes recompiles nothing, and two checkouts at paths of different
+/// lengths build the same binary and count the same, whatever the profile asks for debuginfo.
+#[test]
+fn builds_one_binary_for_every_mode_whatever_the_checkout_path() {
+	let (first, second) = (
+		scratch("unified-a"),
+		scratch("unified-with-a-much-longer-checkout-path"),
+	);
+	let mut counts = Vec::new();
+	for dir in [&first, &second] {
+		checkout(dir);
+		let metrics = dir.join("metrics.json");
+		let out = swole(dir, &["sim", "--out", metrics.to_str().unwrap()]);
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		assert!(String::from_utf8_lossy(&out.stderr).contains("Compiling a "));
+		let metrics: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(metrics).unwrap()).unwrap();
+		counts.push(metrics["samples"][0]["metrics"].clone());
+	}
+	assert_eq!(counts[0], counts[1]);
+	assert_eq!(
+		std::fs::read(executable(&first)).unwrap(),
+		std::fs::read(executable(&second)).unwrap()
+	);
+	let bytes = std::fs::read(executable(&first)).unwrap();
+	let has = |needle: &str| bytes.windows(needle.len()).any(|window| window == needle.as_bytes());
+	assert!(has("${workspace}"));
+	assert!(!has(first.to_str().unwrap()));
+	// The line tables and the symbols stay where the profile asks for neither.
+	use object::Object;
+	let file = object::File::parse(&*bytes).unwrap();
+	assert!(file.section_by_name(".debug_line").is_some());
+	assert!(file.symbols().next().is_some());
+
+	// Callgrind names the benchmark's source file in what it dumps.
+	let profile = first.join("callgrind");
+	let status = Command::new("valgrind")
+		.args([
+			"--tool=callgrind",
+			"--instr-atstart=no",
+			"--dump-line=no",
+			"--compress-strings=no",
+		])
+		.arg(format!("--callgrind-out-file={}.%p", profile.display()))
+		.arg(executable(&first))
+		.env("SWOLE_BENCH", "a/benches/x.rs::spin")
+		.output()
+		.unwrap();
+	assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+	let dumped: String = std::fs::read_dir(&first)
+		.unwrap()
+		.map(|entry| entry.unwrap().path())
+		.filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("callgrind."))
+		.map(|path| std::fs::read_to_string(path).unwrap())
+		.collect();
+	assert!(dumped.contains("fl=${workspace}/a/benches/x.rs"), "{dumped}");
+
+	// Timing builds the same flags, and so does counting natively where the host can.
+	let out = swole(&first, &["bench"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	assert!(
+		!String::from_utf8_lossy(&out.stderr).contains("Compiling "),
+		"{}",
+		String::from_utf8_lossy(&out.stderr)
+	);
+	let out = swole(&first, &["quick"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	if out.status.success() {
+		assert!(!err.contains("Compiling "), "{err}");
+	} else {
+		assert!(err.contains("quick counts with perf counters, and"), "{err}");
+	}
+	let out = swole(&first, &["sim"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	assert!(!String::from_utf8_lossy(&out.stderr).contains("Compiling "));
+	// So does listing.
+	let out = swole(&first, &["list"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	assert!(!String::from_utf8_lossy(&out.stderr).contains("Compiling "));
+}
