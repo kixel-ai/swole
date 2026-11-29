@@ -148,13 +148,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 				checkout.short(),
 				checkout.dir.display()
 			);
-			let jobs = cargo::jobs(
-				&checkout.dir,
-				&cargo::Build {
-					args: &cargo,
-					rustflags: SYMBOLS,
-				},
-			)?;
+			let jobs = cargo::jobs(&checkout.dir, &cargo::Build { args: &cargo })?;
 			// A base from before a rewrite to swole has only CodSpeed's benchmarks,
 			// which a time leaves out, so every benchmark of the head times alone.
 			let (codspeed, jobs): (Vec<Job>, Vec<Job>) = jobs.into_iter().partition(|job| job.codspeed);
@@ -178,13 +172,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let after = match head {
 		Some(cargo) => {
 			eprintln!("swole: building the working tree");
-			by_name(cargo::jobs(
-				Path::new("."),
-				&cargo::Build {
-					args: &cargo,
-					rustflags: SYMBOLS,
-				},
-			)?)
+			by_name(cargo::jobs(Path::new("."), &cargo::Build { args: &cargo })?)
 		}
 		None => {
 			eprintln!("swole: the working tree has nothing the cargo args select, so times none");
@@ -613,12 +601,6 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	}
 	Ok(())
 }
-
-/// The rustc flags each benchmark builds with in `bench`: the symbols and line tables a profile
-/// names inlined functions by, which leave the code it times as it is, kept whatever its Cargo
-/// profile strips. As flags rather than the profile's settings, they leave what Cargo tells build
-/// scripts of the profile, such as `DEBUG`, as it is.
-const SYMBOLS: &[&str] = &["-Cdebuginfo=limited", "-Cstrip=none"];
 
 /// Whether `name`'s processes, started on `spreading`, narrow to the reserved CPU, since no other
 /// thread ran beside its first call; one that ran one keeps the spread, as one CPU would serialize
@@ -1863,6 +1845,7 @@ mod tests {
 			command,
 			expect: None,
 			codspeed: false,
+			build: Default::default(),
 		};
 		let mut process = Process::spawn(&job, None, None, &dir).unwrap();
 		assert_eq!(process.sample(7).unwrap().nanos, 7);

@@ -200,21 +200,30 @@ fn aligned() -> (usize, Counted) {
 	})
 }
 
-/// A vector its setup built, kept across calls, which the call grows past its capacity by a
-/// `realloc`: it keeps only the growth. Emptied again, its capacity kept, so later calls grow
-/// nothing.
+/// A vector its setup built, moved in, which the call grows past its capacity by a `realloc` and
+/// returns: it keeps only the growth, its setup's block freed in the call.
 #[bench(setup = room)]
-fn grown(kept: &mut Vec<u64>) -> (usize, Counted) {
-	counted("grown", || {
+fn grown(mut kept: Vec<u64>) -> (Vec<u64>, Counted) {
+	counted("grown", move || {
 		kept.extend(0..100);
-		let len = kept.len();
-		kept.clear();
-		len
+		kept
 	})
 }
 
 fn room() -> Vec<u64> {
 	Vec::with_capacity(64)
+}
+
+/// A vector its setup built, kept across calls, which only the first call, uncounted, grows: the
+/// counted call holds nothing more when it returns. Emptied again, its capacity kept.
+#[bench(setup = room)]
+fn warmed(kept: &mut Vec<u64>) -> (usize, Counted) {
+	counted("warmed", || {
+		kept.extend(0..100);
+		let len = kept.len();
+		kept.clear();
+		len
+	})
 }
 
 /// An input its setup built, moved in and dropped by the call beside a smaller one it returns, so

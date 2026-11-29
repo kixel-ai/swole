@@ -18,6 +18,10 @@ const ONLY: &str = "SWOLE_BENCH";
 /// iteration count a line of stdin holds.
 const TIME: &str = "SWOLE_TIME";
 
+/// The variable that, set to `1`, has the harness print the name of each benchmark, as a run
+/// does after one, without setting any up or calling it.
+const LIST: &str = "SWOLE_LIST";
+
 /// What a run prints after each benchmark, before its name, which swole lists them by.
 const RAN: &str = "swole ran ";
 
@@ -144,7 +148,7 @@ mod macos;
 
 /// Runs every benchmark the program's `#[bench]` functions declare, or only the one
 /// `SWOLE_BENCH` names, each counted alone under Valgrind and once natively, or timed when
-/// `SWOLE_TIME` is set. Call it from a benchmark target's `main`.
+/// `SWOLE_TIME` is set; with `SWOLE_LIST=1`, only lists them. Call it from a benchmark target's `main`.
 pub fn main() {
 	if let Err(err) = run() {
 		eprintln!("swole: {err}");
@@ -178,6 +182,30 @@ fn run() -> Result<(), String> {
 		Some(value) if value == "1" => true,
 		Some(value) => return Err(format!("{TIME} is {}, not 1", value.to_string_lossy())),
 	};
+	match std::env::var_os(LIST) {
+		None => {}
+		Some(value) if value == "1" => {
+			if only.is_some() || timed {
+				return Err(format!("{LIST} lists every benchmark, and {ONLY} and {TIME} run one"));
+			}
+			if let Some(key) = [PROFILE, COUNTERS, INHERIT, ITERATIONS, HEAP]
+				.into_iter()
+				.find(|&key| std::env::var_os(key).is_some())
+			{
+				return Err(format!("{LIST} runs no benchmark, which {key} measures"));
+			}
+			// `cases` has already evaluated every benchmark's args and checked each name.
+			let mut out = std::io::stdout().lock();
+			// On a fresh line, as a record always starts, since a target's own output may not
+			// have ended one.
+			writeln!(out).map_err(|e| format!("cannot write to stdout: {e}"))?;
+			for name in cases.keys() {
+				writeln!(out, "{RAN}{name}").map_err(|e| format!("cannot write to stdout: {e}"))?;
+			}
+			return Ok(());
+		}
+		Some(value) => return Err(format!("{LIST} is {}, not 1", value.to_string_lossy())),
+	}
 	// What swole runs, it watches: whether other threads ran, and natively, what it used.
 	let watched = only.is_some();
 	if let Some(only) = only {
@@ -266,6 +294,13 @@ fn run() -> Result<(), String> {
 			meter.heap = heap;
 		}
 		let mut sampler = (case.build)();
+		// Run by swole, a count of one call follows one call it does not count, so what a
+		// benchmark does once a process, such as a library's lazy setup reading the environment
+		// or probing a file, lands outside the count, as it would outside a timed sample. A
+		// borrowed input stays kept across both, as it does across `bench`'s uncounted calls.
+		if watched && warm.is_none() {
+			sampler.time(1);
+		}
 		if warm.is_some() {
 			// Counted as bench times it: after the samples that warm it up, uncounted, one call
 			// that waits out its setup, then batches doubled from one up to the iterations.
@@ -423,6 +458,15 @@ fn started() -> Option<u64> {
 	None
 }
 
+/// Tells swole's preload whether a measured call runs, where there is one.
+#[inline(always)]
+fn measuring(on: bool) {
+	#[cfg(target_os = "linux")]
+	perf::measuring(on);
+	#[cfg(not(target_os = "linux"))]
+	let _ = on;
+}
+
 /// How many threads the process has, as far as the harness can tell.
 fn threads() -> Result<usize, String> {
 	#[cfg(target_os = "linux")]
@@ -555,11 +599,8 @@ fn cases<'a>(
 	let mut cases = BTreeMap::new();
 	for bench in benches {
 		let base = bench.base();
-		let each = (bench.cases)();
-		if each.is_empty() {
-			return Err(format!("{base} has no args"));
-		}
-		for case in each {
+		// Empty args, such as a row the host lacks, are no cases.
+		for case in (bench.cases)() {
 			let name = match &case.arg {
 				Some(arg) => format!("{base}[{arg}]"),
 				None => base.clone(),
@@ -811,6 +852,8 @@ pub mod __private {
 			if let Some(watch) = &self.watch {
 				watch.borrow_mut().before();
 			}
+			// After the meter's own look at the process's threads, which is no read of the call's.
+			crate::measuring(true);
 			crate::valgrind::request(crate::valgrind::ZERO_STATS, 0);
 			crate::valgrind::request(crate::valgrind::START_INSTRUMENTATION, 0);
 			#[cfg(target_os = "linux")]
@@ -838,6 +881,7 @@ pub mod __private {
 			}
 			crate::valgrind::request(crate::valgrind::STOP_INSTRUMENTATION, 0);
 			crate::valgrind::request(crate::valgrind::DUMP_STATS_AT, self.name.as_ptr() as usize);
+			crate::measuring(false);
 			if let Some(watch) = &self.watch {
 				watch.borrow_mut().after();
 			}
@@ -1478,7 +1522,7 @@ mod tests {
 			name: "f",
 			cases: || each(Vec::<u8>::new(), |_| (None, nothing)),
 		}];
-		assert_eq!(cases(&empty).err().unwrap(), "benches/a.rs::f has no args");
+		assert!(cases(&empty).unwrap().is_empty());
 		// A count each call processes must be positive and fit a u64.
 		let nothing_processed = [Bench {
 			file: "benches/a.rs",

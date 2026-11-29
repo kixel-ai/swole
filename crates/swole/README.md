@@ -73,13 +73,14 @@ nix run github:kixel-ai/swole -- bench         # each one timed, with every coun
 nix run github:kixel-ai/swole -- bench main    # each one timed beside main's
 ```
 
-A target whose `#[bench]` functions are all compiled out, such as Linux-only ones on macOS, runs
-none, and swole names it and measures the other targets.
+A target whose `#[bench]` functions are all compiled out, such as Linux-only ones on macOS, or
+whose args all come out empty, runs none, and swole names it and measures the other targets.
 
 ## What a benchmark is
 
-A function, its body the only thing counted or timed. A count calls it once; a time calls it
-many times, in samples of as many calls as fill a millisecond. It takes one input at most:
+A function, its body the only thing counted or timed. A count calls it twice and counts the
+second, so what it does once a process, such as a library's lazy setup, stays out; a time calls
+it many times, in samples of as many calls as fill a millisecond. It takes one input at most:
 
 - With neither key, none.
 - `args = <expr>`, an expression a `for` loop takes, such as an array or a `const`, declares
@@ -87,7 +88,8 @@ many times, in samples of as many calls as fill a millisecond. It takes one inpu
   function takes the argument itself, moved in: each call a clone of it, so it must be
   `Clone`. The expression is evaluated once, so an iterable of unstable order, such as a
   `HashSet`, still runs each case the argument it is named for; its items must own what they
-  hold, or borrow only from statics.
+  hold, or borrow only from statics. Args that come out empty are no cases, so a benchmark
+  drops a row its build or host lacks by returning none.
 - `setup = <path>` names a function that builds the benchmark's input before the count or the
   clock starts, taking the case's argument when there are args. The benchmark takes the input
   by `&`, `&mut`, or by value, as its parameter's type says. Borrowed, the input is built once
@@ -150,7 +152,8 @@ and bracketing its call with Callgrind's client requests, then prints `swole ran
 after it, starting its records on a fresh line, as the benchmark's own output may not have ended one,
 and before that `swole throughput <bytes|items> <n> <name>` for one that declares it. Natively the requests are instructions that do nothing, so `cargo bench` and
 `cargo test --benches` run each case once as a check. With `SWOLE_BENCH` set to a name, it
-runs that benchmark alone, which swole sets on each job. It takes no arguments but
+runs that benchmark alone, which swole sets on each job. With `SWOLE_LIST=1` it prints each
+`swole ran <name>` without setting up or calling any, as `swole list` reads them. It takes no arguments but
 Cargo's own `--bench` and `--quiet`; swole's `--benchmarks` chooses benchmarks.
 
 With `SWOLE_TIME=1` as well, it sets that benchmark up and then times it, a sample for
@@ -182,6 +185,11 @@ the body, its call, and the requests' own few dozen instructions at most. A prog
 The requests are x86_64's and aarch64's; elsewhere the harness requests nothing, and
 swole fails a job that measured no benchmark.
 
+Under swole's preload, it tells the preload when each counted call starts and ends, through
+the preload's `swole_measuring`, so swole fails an exact count whose call
+[reads a variable or a file](../../README.md#what-a-benchmark-reads): read it in the benchmark's
+setup instead.
+
 Run by swole, it prints `swole threaded <name>` for a case beside which the process had another
 thread: one there when its call started or ended, or, under swole's preload or its macOS
 interposer, one its call started;
@@ -206,7 +214,7 @@ harness that can. It
 then prints a `swole rusage` line of what the process used over the call and
 `swole counted <value>... <name>`, each counter's value in the order swole opened them, before
 `swole ran <name>`. The benchmark itself needs no privilege: swole opens the counters with its
-own. `swole quick` sets no `SWOLE_ITERATIONS` (counting one call without warm-up). `swole bench` sets
+own. `swole quick` sets no `SWOLE_ITERATIONS` (counting one call after a single uncounted one). `swole bench` sets
 both `SWOLE_COUNTERS` and `SWOLE_ITERATIONS`: the harness first replays the uncounted calls `bench`
 warms it up with before timing, one call and then batches doubled from one up to that many, then
 calls it that many times, counting a deterministic stratified subset of up to 64 of those calls
@@ -216,10 +224,10 @@ counts cover, or a benchmark that times itself once, for that many iterations. S
 
 With `SWOLE_HEAP=1`, under the allocation interposer swole preloads (or on macOS, inserts), it
 first allocates once through the program's global allocator to see that the interposer counts
-it, then sets the case up and calls it once, the interposer counting only from just before the
-call to just after it, and prints `swole allocs <allocations> <bytes> <peak bytes> <name>` and,
-from an interposer that keeps it, `swole retained <bytes> <name>`, the bytes the call allocated
-less every byte it freed, which may be negative; or `swole allocs bypassed <name>` when that
-first allocation never reached the interposer. Without
+it, then sets the case up and calls it twice, the interposer counting only from just before the
+second call to just after it, and prints `swole allocs <allocations> <bytes> <peak bytes> <name>`
+and, from an interposer that keeps it, `swole retained <bytes> <name>`, the bytes the second call
+allocated less every byte it freed, which may be negative; or `swole allocs bypassed <name>` when
+that first allocation never reached the interposer. Without
 the interposer, as in a static executable, it fails. See the
 [README](../../README.md#allocations).

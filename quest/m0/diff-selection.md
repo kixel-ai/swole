@@ -30,5 +30,4 @@ Recommendations for the implementer:
 
 ## Related
 
-- [Unify build flags and workspace path remapping](/quest/m0/unified-build-flags.md) - ensures Callgrind emits `fl=` source-file paths even when profiles set `debug = false`
 - [Reuse verified local sim and quick results](/quest/m0/sim-result-reuse.md) - reuses verified local exact `sim` and single-threaded `quick` results within the selected scope
