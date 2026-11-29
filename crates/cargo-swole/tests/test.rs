@@ -26,6 +26,22 @@ pub fn add(a: i32, b: i32) -> i32 {
 	a + b
 }
 
+/// Aborts without a core dump, which a host's core handler, such as apport, can hold the
+/// process for seconds writing.
+#[cfg(test)]
+fn abort() -> ! {
+	#[cfg(target_os = "linux")]
+	{
+		unsafe extern "C" {
+			fn prctl(option: i32, ...) -> i32;
+		}
+		const PR_SET_DUMPABLE: i32 = 4;
+		// SAFETY: takes integers alone.
+		unsafe { prctl(PR_SET_DUMPABLE, 0) };
+	}
+	std::process::abort()
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -52,7 +68,7 @@ mod tests {
 	#[test]
 	fn c_aborts() {
 		if std::env::var_os("FX_ABORT").is_some() {
-			std::process::abort();
+			abort();
 		}
 	}
 
@@ -101,7 +117,7 @@ mod tests {
 	#[test]
 	fn z_aborts_late() {
 		if std::env::var_os("FX_LATE").is_some() {
-			std::process::abort();
+			abort();
 		}
 	}
 }
