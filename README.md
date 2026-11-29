@@ -221,16 +221,20 @@ library. Hashing the host's whole environment would give every host its own seri
 purpose. So swole hashes what each benchmark reads:
 
 - at run time, each variable its processes look up through glibc's `getenv` or
-  `secure_getenv`, set or not, by its value's hash, which the [preload](#randomness-and-the-clock)
+  `secure_getenv`, set or not, by the hash of each value it had, which the [preload](#randomness-and-the-clock)
   records as the lookup returns and writes out as the process exits;
 - and at build time, each variable `env!` or `option_env!` read in any unit the build compiled,
   as rustc's dep-info records it, and each a build script reruns on
   (`cargo::rerun-if-env-changed`, or `cargo:`), set or not, found from the units Cargo's JSON
   messages report. Those messages say nothing of which unit another depends on, so every
-  variable the build read is every benchmark's.
+  variable the build read is every benchmark's. A Cargo config's `[env]` setting one a build
+  script reruns on fails the build, since Cargo's precedence decides what the script saw:
+  export it instead.
 
-The variables swole's harness reads, and those Cargo sets for a build or a launch (`SWOLE_`,
-`CODSPEED_`, `CARGO_`, and `OUT_DIR`), which name where the checkout is, are left out. A
+The variables swole's harness or launch sets, and those Cargo sets for a build or a launch
+(`SWOLE_`, `CODSPEED_`, `CARGO_`, `OUT_DIR`, `LD_PRELOAD`, and the `TARGET`, `PROFILE`, and the
+like it gives each build script), which name where the checkout is or how Cargo built it, are
+left out. A
 benchmark that read any has its series name the hash beside the fingerprint, such as
 `instructions (x86_64-3059cd1d9e65 env 1a2b3c4d)`, so one whose variable takes another value, or
 that starts reading one, counts in a series of its own while every other keeps its own. A
@@ -243,13 +247,16 @@ path it read (`files`), relative to the directory swole runs in when under it.
 The preload records each path a process opens, stats, lists, or resolves (`open`, `openat`,
 `fopen`, `opendir`, `fdopendir`, `stat`, `lstat`, `fstatat`, `statx`, `readlink`,
 `readlinkat`, `access`, `faccessat`, and `realpath`, with their `64` and fortified forms), with
-the error it found, if any, and a link's target; a process's look at itself, under
+the error it found, if any, and a link's target, relative to the directory swole runs in when
+under it; a process's look at itself, under
 `/proc/self`, is left out. A read inside a measured call costs instructions that move with the
 host: glibc's `getenv` scans the environment in order, so another variable before it moves the
 count, and a file's contents are the host's. So an exact count whose call reads a variable or a
 path fails the run, naming each read: read it in the benchmark's setup, which no count
-includes. A count's call follows one the harness does not count, so a read a library makes once
-a process, as aws-lc's first draw of randomness stats `/dev/sysgenid`, lands outside it. A path
+includes. A count's call follows one the harness does not count, so a
+read a library makes once a process, as aws-lc's first draw of randomness stats
+`/dev/sysgenid`, lands outside it. A harness too old to say which call it measures fails an
+exact count, since its reads would all pass as setup's. A path
 read outside a count enters no hash: `--report` names it, but a host where it holds something
 else, or nothing, still counts in the same series. A count other threads ran beside is already sampled, its spread standing for what
 moves it, so its reads only enter its hash, as `std::thread::spawn`'s first lookup of

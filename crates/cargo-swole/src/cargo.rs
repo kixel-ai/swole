@@ -607,12 +607,15 @@ fn codspeed_root(root: &Path) -> Result<PathBuf, String> {
 
 /// A setting [`configured`] looks for.
 #[derive(Clone, Copy)]
-enum Key {
+enum Key<'a> {
 	/// Rustflags, anywhere Cargo takes them.
 	Rustflags,
 	/// A runner, for any target: which targets a build is for follows Cargo's own precedence
 	/// across every config source, so any is refused rather than that re-implemented.
 	Runner,
+	/// An `[env]` entry for any of these variables, which Cargo gives build scripts by its own
+	/// precedence and options (`force`, `relative`), refused rather than re-implemented.
+	Env(&'a BTreeSet<String>),
 }
 
 /// Where Cargo's configuration sets `key`, if anywhere: its environment `env`, a `--config`
@@ -627,6 +630,7 @@ fn configured(dir: &Path, args: &[String], env: &BTreeMap<String, String>, key: 
 						&& name.ends_with("_RUSTFLAGS"))
 			}
 			Key::Runner => name.starts_with("CARGO_TARGET_") && name.ends_with("_RUNNER"),
+			Key::Env(_) => false,
 		};
 		if found {
 			return Ok(Some(format!("the environment's {name}")));
@@ -728,6 +732,16 @@ fn config_table(
 			build || host || per("target", "rustflags") || per("host", "rustflags")
 		}
 		Key::Runner => per("target", "runner"),
+		Key::Env(names) => {
+			let set = table
+				.get("env")
+				.and_then(toml::Value::as_table)
+				.and_then(|env| env.keys().find(|name| names.contains(*name)));
+			if let Some(name) = set {
+				return Ok(Some(format!("{source}'s [env] {name}")));
+			}
+			false
+		}
 	};
 	if found {
 		return Ok(Some(source.to_owned()));
@@ -861,7 +875,14 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String>
 			);
 		}
 	}
-	let read = units.env(&env)?;
+	let reruns = units.reruns()?;
+	if let Some(source) = configured(dir, args, &env, Key::Env(&reruns))? {
+		return Err(format!(
+			"{source} sets a variable a build script reruns on, whose value swole cannot tell from Cargo's \
+			 configuration: export it instead, so swole hashes it into each benchmark's series"
+		));
+	}
+	let read = units.env(&env, &reruns)?;
 	let built = built
 		.into_iter()
 		.map(|target| {
@@ -1146,6 +1167,17 @@ mod tests {
 		let key = "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER";
 		let found = runner(&BTreeMap::from([(key.to_owned(), "w".to_owned())]));
 		assert_eq!(found, Some(format!("the environment's {key}")));
+		std::fs::remove_file(&config).unwrap();
+
+		// An `[env]` entry for a variable a build script reruns on, and only such a one.
+		let reruns = BTreeSet::from(["AWS_LC_SYS_NO_JITTER_ENTROPY".to_owned()]);
+		let env_set = |text: &str| {
+			std::fs::write(&config, text).unwrap();
+			configured(&inner, &[], &env, Key::Env(&reruns)).unwrap()
+		};
+		let found = env_set("[env]\nAWS_LC_SYS_NO_JITTER_ENTROPY = { value = \"1\", force = true }\n").unwrap();
+		assert!(found.ends_with("'s [env] AWS_LC_SYS_NO_JITTER_ENTROPY"), "{found}");
+		assert_eq!(env_set("[env]\nUNREAD = \"1\"\n"), None);
 		std::fs::remove_file(&config).unwrap();
 
 		// An include cycle is refused rather than followed forever.
