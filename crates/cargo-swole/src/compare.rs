@@ -870,6 +870,7 @@ mod tests {
 			functions: BTreeMap::new(),
 			sites: BTreeMap::new(),
 			throughput: BTreeMap::new(),
+			text: BTreeMap::new(),
 			env: BTreeMap::new(),
 			files: BTreeMap::new(),
 		}
