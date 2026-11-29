@@ -20,5 +20,4 @@ Plain `swole sim` and `swole quick` reuse a previous local result for a selected
 
 ## Related
 
-- [Diff-scoped benchmark selection and Callgrind footprint ordering](/quest/m0/diff-selection.md) - selects the benchmarks whose results are needed
 - [Cross-host exact sim result caching via mbx-cache](/quest/m1/sim-mbx-cache.md) - shares exact `sim` results across hosts in `m1`

@@ -555,6 +555,20 @@ mod tests {
 	}
 
 	#[test]
+	fn reads_the_files_a_benchmark_executed_through_callgrinds_name_ids() {
+		// `f.rs` is named by `fl=`, `inlined.rs` by `fi=` and again by `fe=`'s ID; a callee's `cfi=`
+		// only names `callee.rs`, which its own `fl=` later runs; Callgrind names no file `???`.
+		let text = functions(
+			"fn=(1) main\n0 10\nfi=(2) inlined.rs\n1 5\nfe=(1)\n2 1\ncfi=(3) callee.rs\ncfn=(2) c\ncalls=1 0\n3 9\n\n\
+			 fl=(3)\nfn=(2)\n4 9\n\nfl=(4) ???\nfn=(3) unknown\n0 1\n",
+			"26",
+		);
+		let found = parse(&text, "p").unwrap();
+		let files: Vec<&str> = found[0].files.iter().map(String::as_str).collect();
+		assert_eq!(files, ["callee.rs", "f.rs", "inlined.rs"]);
+	}
+
+	#[test]
 	fn merges_recursion_levels_and_skips_positions_beyond_line() {
 		let text = functions("fn=(1) f'2\n1 10\n\nfn=(2) f\n1 5\n\nfn=(3) g'x\n1 1\n", "16");
 		let found = parse(&text, "p").unwrap();

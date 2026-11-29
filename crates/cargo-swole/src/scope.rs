@@ -69,7 +69,11 @@ const WAYS: &str = "set the branch's upstream to the integration branch it will 
 /// The branch's configured upstream, as the name to show and the ref to diff against, refusing
 /// one that is the branch's own pushed copy.
 fn upstream(dir: &Path) -> Result<(String, String), String> {
-	let config = |key: String| git(dir, &["config", "--get", &key]).ok().filter(|value| !value.is_empty());
+	let config = |key: String| {
+		git(dir, &["config", "--get", &key])
+			.ok()
+			.filter(|value| !value.is_empty())
+	};
 	let Ok(branch) = git(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]) else {
 		return Err(format!("HEAD is detached, so it has no upstream: {WAYS}"));
 	};
@@ -79,13 +83,20 @@ fn upstream(dir: &Path) -> Result<(String, String), String> {
 	) else {
 		return Err(format!("branch {branch} has no upstream: {WAYS}"));
 	};
-	let label = git(dir, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])
-		.map_err(|_| format!("branch {branch}'s upstream {remote}/{merge} does not exist here: {WAYS}"))?;
+	let label = git(
+		dir,
+		&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+	)
+	.map_err(|_| format!("branch {branch}'s upstream {remote}/{merge} does not exist here: {WAYS}"))?;
 	// A remote of `.` is a local branch, the parent of a stack.
 	let name = merge.strip_prefix("refs/heads/").unwrap_or(&merge);
 	if remote != "." && name == branch {
 		// The remote's default branch is the one integration branch a branch of its own name tracks.
-		let default = git(dir, &["symbolic-ref", "--quiet", &format!("refs/remotes/{remote}/HEAD")]).ok();
+		let default = git(
+			dir,
+			&["symbolic-ref", "--quiet", &format!("refs/remotes/{remote}/HEAD")],
+		)
+		.ok();
 		if default.as_deref() != Some(&format!("refs/remotes/{remote}/{name}")) {
 			return Err(format!(
 				"branch {branch} tracks {label}, its own pushed copy, so every push would shrink the diff to what \
@@ -142,22 +153,32 @@ enum Affected {
 	Packages(BTreeSet<String>),
 }
 
-/// Files no build reads unless a prior build's dep-info says so, since they hold no code: the
-/// repository's automation, its quests, and the documents at its top.
+/// Files no build reads unless a prior build's dep-info says so, since they hold tooling, not
+/// code: everything under a dot directory at the repository's top, such as `.github/` or
+/// `.config/nextest.toml` (a Cargo config, `.cargo/config.toml`, is taken first), its quests, and
+/// the documents and licenses at its top. A Markdown file outside every package is inert too.
 fn inert(path: &Path) -> bool {
 	let mut parts = path.components();
-	let first = parts.next().and_then(|part| part.as_os_str().to_str()).unwrap_or_default();
+	let first = parts
+		.next()
+		.and_then(|part| part.as_os_str().to_str())
+		.unwrap_or_default();
 	if parts.next().is_none() {
-		return first == ".gitignore" || first.starts_with("LICENSE") || first.ends_with(".md");
+		return first.starts_with('.') || first.starts_with("LICENSE") || first.ends_with(".md");
 	}
-	matches!(first, ".github" | ".githooks" | ".claude" | "quest")
+	first.starts_with('.') || first == "quest"
 }
 
 /// The workspace members whose benchmarks the `changed` files, relative to the repository at
 /// `top`, can move: those a file lies under or an earlier build of `includes` read it into, and
 /// everything that depends on them. Whatever a change might reach that no package confines, such
 /// as the root manifest, the lockfile, a build script, or a file no package owns, reaches all.
-fn affected(members: &Members, top: &Path, changed: &BTreeSet<PathBuf>, includes: &BTreeMap<PathBuf, BTreeSet<String>>) -> Affected {
+fn affected(
+	members: &Members,
+	top: &Path,
+	changed: &BTreeSet<PathBuf>,
+	includes: &BTreeMap<PathBuf, BTreeSet<String>>,
+) -> Affected {
 	let mut hit = BTreeSet::new();
 	for path in changed {
 		let file = top.join(path);
@@ -166,9 +187,12 @@ fn affected(members: &Members, top: &Path, changed: &BTreeSet<PathBuf>, includes
 		if file == members.root.join("Cargo.toml") {
 			return all("is the workspace's root manifest".to_owned());
 		}
-		if ["Cargo.lock", "rust-toolchain", "rust-toolchain.toml"].contains(&name)
-			|| file.components().any(|part| part.as_os_str() == ".cargo")
-		{
+		let config = ["config", "config.toml"].contains(&name)
+			&& file
+				.parent()
+				.and_then(Path::file_name)
+				.is_some_and(|dir| dir == ".cargo");
+		if ["Cargo.lock", "rust-toolchain", "rust-toolchain.toml"].contains(&name) || config {
 			return all("configures every build".to_owned());
 		}
 		if let Some((package, _)) = members
@@ -183,7 +207,9 @@ fn affected(members: &Members, top: &Path, changed: &BTreeSet<PathBuf>, includes
 			.iter()
 			.find(|(_, package)| package.proc_macro && file.starts_with(&package.dir))
 		{
-			return all(format!("is in {package}, a procedural macro, which runs in other builds"));
+			return all(format!(
+				"is in {package}, a procedural macro, which runs in other builds"
+			));
 		}
 		let included = includes.get(&file);
 		hit.extend(included.into_iter().flatten().cloned());
@@ -198,7 +224,7 @@ fn affected(members: &Members, top: &Path, changed: &BTreeSet<PathBuf>, includes
 			Some((package, _)) => {
 				hit.insert(package.clone());
 			}
-			None if included.is_some() => {}
+			None if included.is_some() || file.extension().is_some_and(|extension| extension == "md") => {}
 			None => return all("is outside every package, and no earlier build is known to read it".to_owned()),
 		}
 	}
@@ -252,10 +278,12 @@ fn includes(members: &Members) -> BTreeMap<PathBuf, BTreeSet<String>> {
 				.map(|input| members.root.join(input))
 				.collect();
 			// The package the unit built: the one its root source file, the first input, lies in.
-			let Some((owner, _)) = inputs
-				.first()
-				.and_then(|root| members.packages.iter().find(|(_, package)| root.starts_with(&package.dir)))
-			else {
+			let Some((owner, _)) = inputs.first().and_then(|root| {
+				members
+					.packages
+					.iter()
+					.find(|(_, package)| root.starts_with(&package.dir))
+			}) else {
 				continue;
 			};
 			for input in inputs {
@@ -309,9 +337,17 @@ fn built(args: &[Arg], members: &Members) -> BTreeSet<String> {
 		}
 	}
 	if whole {
-		members.packages.keys().filter(|name| !excluded.contains(*name)).cloned().collect()
+		members
+			.packages
+			.keys()
+			.filter(|name| !excluded.contains(*name))
+			.cloned()
+			.collect()
 	} else if !named.is_empty() {
-		named.into_iter().filter(|name| members.packages.contains_key(name)).collect()
+		named
+			.into_iter()
+			.filter(|name| members.packages.contains_key(name))
+			.collect()
 	} else {
 		members.default.clone()
 	}
@@ -319,7 +355,10 @@ fn built(args: &[Arg], members: &Members) -> BTreeSet<String> {
 
 /// The Cargo `args` with the package selection replaced by `-p` each of `packages`.
 fn scoped(args: &[Arg], packages: &BTreeSet<String>) -> Vec<String> {
-	let mut out: Vec<String> = packages.iter().flat_map(|name| ["-p".to_owned(), name.clone()]).collect();
+	let mut out: Vec<String> = packages
+		.iter()
+		.flat_map(|name| ["-p".to_owned(), name.clone()])
+		.collect();
 	let mut dashes = false;
 	for arg in args {
 		match arg {
@@ -360,8 +399,9 @@ pub(crate) fn apply(options: &mut Options) -> Result<bool, String> {
 	}
 	let dir = Path::new(".");
 	let pinned = std::env::var(QUEST_BASE).ok().filter(|rev| !rev.is_empty());
-	let top = git(dir, &["rev-parse", "--show-toplevel"])
-		.map_err(|_| format!("this is not a Git repository, so it has no base to diff: pass --all for the whole workspace"))?;
+	let top = git(dir, &["rev-parse", "--show-toplevel"]).map_err(|_| {
+		"this is not a Git repository, so it has no base to diff: pass --all for the whole workspace".to_owned()
+	})?;
 	let top = Path::new(&top)
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {top}: {e}"))?;
@@ -381,22 +421,34 @@ pub(crate) fn apply(options: &mut Options) -> Result<bool, String> {
 		.filter(|name| members.benches.get(*name).is_some_and(|targets| !targets.is_empty()))
 		.collect();
 	let targets = |names: &mut dyn Iterator<Item = &String>| -> usize {
-		names.map(|name| members.benches.get(name).map_or(0, BTreeSet::len)).sum()
+		names
+			.map(|name| members.benches.get(name).map_or(0, BTreeSet::len))
+			.sum()
 	};
-	let legacy_features = members.legacy && args.iter().any(|arg| matches!(arg, Arg::Features(list) if !list.is_empty()));
+	let legacy_features = members.legacy
+		&& args
+			.iter()
+			.any(|arg| matches!(arg, Arg::Features(list) if !list.is_empty()));
 	let affected = if legacy_features {
 		Affected::All("--features under Cargo's resolver 1 apply to the current package too".to_owned())
 	} else {
 		affected(&members, &top, &paths, &includes(&members))
 	};
-	options.changed = Some(Changed { top, paths: paths.clone() });
+	options.changed = Some(Changed {
+		top,
+		paths: paths.clone(),
+	});
 	match affected {
 		Affected::All(why) => {
 			eprintln!("swole: scope: the whole suite: {why}");
 			Ok(true)
 		}
 		Affected::Packages(hit) => {
-			let chosen: BTreeSet<String> = with.iter().filter(|name| hit.contains(**name)).map(|name| (*name).clone()).collect();
+			let chosen: BTreeSet<String> = with
+				.iter()
+				.filter(|name| hit.contains(**name))
+				.map(|name| (*name).clone())
+				.collect();
 			let (picked, total) = (targets(&mut chosen.iter()), targets(&mut with.iter().copied()));
 			eprintln!(
 				"swole: scope: {} of {} benchmark target{} in {} of {} package{} reach a change in {} changed file{}; \
@@ -496,12 +548,23 @@ mod tests {
 
 	fn run(dir: &Path, args: &[&str]) -> String {
 		let out = Command::new("git")
-			.args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+			.args([
+				"-c",
+				"user.name=t",
+				"-c",
+				"user.email=t@t",
+				"-c",
+				"commit.gpgsign=false",
+			])
 			.args(args)
 			.current_dir(dir)
 			.output()
 			.unwrap();
-		assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+		assert!(
+			out.status.success(),
+			"git {args:?}: {}",
+			String::from_utf8_lossy(&out.stderr)
+		);
 		String::from_utf8(out.stdout).unwrap().trim().to_owned()
 	}
 
@@ -537,7 +600,10 @@ mod tests {
 		run(&work, &["switch", "-qc", "feature"]);
 		run(&work, &["push", "-q", "-u", "origin", "feature"]);
 		let err = base(&work, None, None).unwrap_err();
-		assert!(err.contains("its own pushed copy") && err.contains("pushRemote"), "{err}");
+		assert!(
+			err.contains("its own pushed copy") && err.contains("pushRemote"),
+			"{err}"
+		);
 		// What a user does instead: track the integration branch, push elsewhere.
 		run(&work, &["branch", "-q", "--set-upstream-to=origin/main"]);
 		run(&work, &["config", "branch.feature.pushRemote", "origin"]);
@@ -585,7 +651,10 @@ mod tests {
 		let first = run(&work, &["rev-parse", "HEAD~1"]);
 		// Neither needs an upstream.
 		let since = base(&work, Some("main"), Some("nonsense")).unwrap();
-		assert_eq!((since.label.as_str(), since.sha.as_str()), ("main (--since)", first.as_str()));
+		assert_eq!(
+			(since.label.as_str(), since.sha.as_str()),
+			("main (--since)", first.as_str())
+		);
 		let pinned = base(&work, None, Some(&first)).unwrap();
 		assert_eq!(pinned.sha, first);
 		assert!(base(&work, Some("nope"), None).unwrap_err().contains("not a commit"));
@@ -657,11 +726,22 @@ mod tests {
 	#[test]
 	fn a_file_no_package_confines_reaches_everything() {
 		let none = BTreeMap::new();
-		for path in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", "fixtures/x.json", "shared/build.rs"] {
+		for path in [
+			"Cargo.toml",
+			"Cargo.lock",
+			"rust-toolchain.toml",
+			".cargo/config.toml",
+			"fixtures/x.json",
+			"shared/build.rs",
+			"solo/.cargo/config.toml",
+		] {
 			assert!(matches!(hit(&[path], &none), Affected::All(_)), "{path}");
 		}
 		// A document, or the repository's automation, reaches none.
-		assert_eq!(hit(&["README.md", "quest/m0/a.md", ".github/ci.yml"], &none), packages(&[]));
+		assert_eq!(
+			hit(&["README.md", "quest/m0/a.md", ".github/ci.yml"], &none),
+			packages(&[])
+		);
 		// A member's own manifest is its own.
 		assert_eq!(hit(&["crates/solo/Cargo.toml"], &none), packages(&["solo"]));
 	}
@@ -695,7 +775,13 @@ mod tests {
 		let files = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
 		let top = Path::new("/w");
 		// A file outside the repository is not kept.
-		save(&store, top, "a", &files(&["/w/crates/one/src/lib.rs", "/rustc/x/core/src/lib.rs"])).unwrap();
+		save(
+			&store,
+			top,
+			"a",
+			&files(&["/w/crates/one/src/lib.rs", "/rustc/x/core/src/lib.rs"]),
+		)
+		.unwrap();
 		save(&store, top, "b", &files(&["/w/crates/two/src/lib.rs"])).unwrap();
 		let changed = Changed {
 			top: top.to_owned(),
@@ -704,7 +790,11 @@ mod tests {
 		assert!(changed.ran(&store, "a"));
 		assert!(!changed.ran(&store, "b"));
 		assert!(!changed.ran(&store, "never ran"));
-		assert!(!std::fs::read_to_string(footprint(&store, "a")).unwrap().contains("rustc"));
+		assert!(
+			!std::fs::read_to_string(footprint(&store, "a"))
+				.unwrap()
+				.contains("rustc")
+		);
 		std::fs::remove_dir_all(&store).unwrap();
 	}
 
@@ -728,10 +818,26 @@ mod tests {
 		let names = |args: &[Arg]| built(args, &members).into_iter().collect::<Vec<_>>();
 		assert_eq!(names(&args(&[])), ["one", "solo"]);
 		assert_eq!(names(&args(&["-p", "two", "-p", "nope"])), ["two"]);
-		assert_eq!(names(&args(&["--workspace", "--exclude", "top"])), ["one", "shared", "solo", "two"]);
+		assert_eq!(
+			names(&args(&["--workspace", "--exclude", "top"])),
+			["one", "shared", "solo", "two"]
+		);
 		let chosen = BTreeSet::from(["two".to_owned()]);
 		assert_eq!(
-			scoped(&args(&["--workspace", "-p", "one", "--bench", "b", "--features", "x,y", "--", "--all"]), &chosen),
+			scoped(
+				&args(&[
+					"--workspace",
+					"-p",
+					"one",
+					"--bench",
+					"b",
+					"--features",
+					"x,y",
+					"--",
+					"--all"
+				]),
+				&chosen
+			),
 			["-p", "two", "--bench", "b", "--features", "x,y", "--", "--all"]
 		);
 	}

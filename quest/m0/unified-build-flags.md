@@ -24,6 +24,5 @@ Recommendations for the implementer:
 ## Related
 
 - [Fast linker support and Cargo config rustflags merging](/quest/m0/fast-linker.md) - merges Cargo config rustflags and enables bundled `rust-lld` where not defaulted in the same build helper
-- [Diff-scoped benchmark selection and Callgrind footprint ordering](/quest/m0/diff-selection.md) - relies on Callgrind `fl=` source-file paths
 - [Reuse verified local sim and quick results](/quest/m0/sim-result-reuse.md) - relies on path-reproducible `binary_hash` across worktrees
 - [Cross-host content-addressed test-result caching via mbx-cache](/quest/m1/test/mbx-cache.md) - relies on path-reproducible `binary_hash` across worktrees and hosts
