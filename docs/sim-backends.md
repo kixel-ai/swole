@@ -6,13 +6,15 @@ repeatability, the cache and branch simulation, and per-function attribution. **
 for both.** Neither reaches 3 times on the processes `sim` actually runs, and both would give up
 the cross-host exactness that only `sim` promises.
 
-- **QEMU TCG** translates code no faster than Valgrind's core does. A minimal plugin that does
-  what `sim` needs ran 1.4 times faster than Callgrind only when every instruction was
-  instrumented, and 1.2 to 1.7 times *slower* on moq's benchmark processes.
+- **QEMU TCG** starts faster than Valgrind but translates code no faster than Valgrind's core,
+  so on moq's benchmark processes it is no faster. A minimal plugin that does what `sim` needs
+  ran 1.4 times faster than Callgrind when every instruction was instrumented, 1.3 times faster
+  on swole's tiny fixture, and 1.2 to 1.7 times *slower* on moq's benchmark processes.
 - **DynamoRIO** runs uninstrumented code about 3 times faster than Valgrind's core. But its stock
-  cache simulator is 14 times slower than Callgrind, and the simulation work alone caps a custom
-  client at about 2 times on instrumented work and 3 times on moq's short processes, before the
-  client spends anything on dispatch, symbols, or output. DynamoRIO is not in nixpkgs, and its
+  cache simulator is 14 times slower than Callgrind. No custom client was built: adding the QEMU
+  prototype's simulation cost to DynamoRIO's client-free times estimates a port of it at about 2
+  times on instrumented work and 3 times on moq's short processes, before the client spends
+  anything on dispatch, symbols, or output. DynamoRIO is not in nixpkgs, and its
   last stable release is 11.3.0 from January 2025.
 - **Both** run the program at the addresses the host kernel picks, so their simulated misses move
   with ASLR and the kernel's mmap layout. Valgrind places the program itself.
@@ -31,6 +33,8 @@ target's benchmarks take today.
   the minimum of 5 to 10 `hyperfine -N` runs, with one warm-up.
 - Valgrind 3.27.1 (the dev shell's), run with swole's options: `--tool=callgrind
   --instr-atstart=no --cache-sim=yes --branch-sim=yes` and the pinned `--I1`, `--D1`, and `--LL`.
+  Every tool was invoked directly, without the preload that pins randomness and time or the
+  launch padding `sim` adds, so these are timings, not `sim`'s exact counts.
 - QEMU 11.1.2 from nixpkgs (`qemu-x86_64`, which loads plugins). Its contrib `cache` plugin,
   built from the same source, used the same geometry.
 - DynamoRIO 11.3.0-1, from the release tarball. `drcachesim` used the same geometry.
@@ -64,7 +68,9 @@ is no faster (199 ms). The prototype is slower than Callgrind because QEMU plugi
 translation time: the 160M unbracketed instructions still pay for their callbacks, while
 Valgrind's `--instr-atstart=no` leaves them uninstrumented. A plugin that flushed and retranslated
 on every start and stop (`qemu_plugin_reset`) could at best reach plain QEMU's speed, which is
-Valgrind's.
+Valgrind's. On swole's fixture, whose process is nearly all start-up, QEMU's shorter start-up
+wins (34 ms against 106 ms), but a real benchmark target's own start-up runs at translation
+speed, as moq's do.
 
 ## Instrumented throughout
 
@@ -85,9 +91,10 @@ Valgrind's.
 | DynamoRIO `inscount` sample | 265 ms | |
 | DynamoRIO `drcachesim` (online) | 59.5 s | 14× slower |
 
-The prototype spends 1.94 s (3.07 minus the floor's 1.13) inside its callbacks, simulating about
-1.3 billion events at roughly 1.5 ns each. Any backend that simulates Callgrind's events one by
-one does that work. With no instrumentation cost at all, DynamoRIO would take 123 ms plus 1.94 s,
+The prototype spends about 1.94 s more than the floor (3.07 against 1.13 s), simulating about
+1.3 billion events at roughly 1.5 ns each. A backend that simulates Callgrind's events one by one
+the way the prototype does pays about that. With no instrumentation cost at all, a DynamoRIO port
+of it would take 123 ms plus 1.94 s,
 which is 2.1 times faster than Callgrind. On moq's short processes, DynamoRIO's 64 to 73 ms plus
 the bracketed instructions at 2.2 ns each (up to 16 ms) is 2.8 to 3.1 times faster. That is the
 ceiling before dispatch, symbols, and output, and it sits at the bottom of the target.
@@ -105,8 +112,8 @@ ceiling before dispatch, symbols, and output, and it sits at the bottom of the t
   22% (writes) of Callgrind's, and its mispredicts within 9%.
 - **QEMU's counts move with the host's address layout.** With ASLR on, repeated runs of moq's
   `bounded[10000]` differed by one conditional mispredict (19,917 against 19,918). Under
-  `setarch -R` they repeated exactly, but D1 read misses moved from 42,351 to 42,705 and Ir by 8,
-  because the layout itself had changed. QEMU's `-R`, which reserves the guest's address space so
+  `setarch -R` they repeated exactly, but their D1 read misses differed from the ASLR-on runs'
+  (42,705 against 42,351), and Ir by 8, because the layout itself had changed. QEMU's `-R`, which reserves the guest's address space so
   QEMU places mappings itself, fails for x86_64 guests ("Cannot allocate vsyscall page"). An exact
   QEMU count would need ASLR off, plus the host kernel's mmap layout (kernel version, stack
   rlimit) in the fingerprint, or a patched QEMU. DynamoRIO also runs the program at addresses the
@@ -116,9 +123,9 @@ ceiling before dispatch, symbols, and output, and it sits at the bottom of the t
 
 | criterion | Callgrind (today) | QEMU TCG plugin | DynamoRIO client |
 |---|---|---|---|
-| Speed on `sim`'s processes | 1 | 0.6 to 0.8× measured; at most about 1× | at most about 2.8 to 3.1× (estimated ceiling) |
-| Speed, instrumented throughout | 1 | 1.38× measured | at most about 2.1× (estimated ceiling) |
-| Exact across runs and hosts | yes, the layout is Valgrind's own | ASLR off, and the kernel's layout fingerprinted | the same as QEMU |
+| Speed on moq's benchmark processes | 1 | 0.6 to 0.8× measured; at most about 1× | at most about 2.8 to 3.1× (estimated) |
+| Speed, instrumented throughout | 1 | 1.38× measured | at most about 2.1× (estimated) |
+| Exact across runs and hosts | yes for `sim`'s single-threaded counts (pinned inputs, padded launch, matching fingerprint); the layout is Valgrind's own | ASLR off, and the kernel's layout fingerprinted | the same as QEMU |
 | Cache and branch simulation | built in | to write and maintain | `drcachesim` is 14× slower and has no branch predictor; otherwise to write |
 | Per-function self cost (what swole reads) | DWARF names, every object | ELF symbols of the executable and the loader only; libc unnamed | `drsyms` can do it; to write |
 | Another architecture on this host | no | yes: `qemu-aarch64` runs aarch64 code on x86_64 (not measured; the request decoding is x86_64-only) | no |
@@ -130,7 +137,7 @@ same host. It is not worth a backend while QEMU is no faster and its counts are 
 
 ## Reproduce
 
-The prototype plugins and the scripts that drove these runs are kept out of the tree, in
-[the commit that recorded this verdict](https://github.com/kixel-ai/swole/tree/5b7c2464bbda1640df2c4235ec27bbfe18010132/docs/sim-backends).
-`setup.sh` there lays out what the others expect. They hardcode the Nix store paths of the
-versions above.
+The prototype plugins and the scripts that drove these runs are kept out of the tree, at the
+[`spike/fast-sim` tag](https://github.com/kixel-ai/swole/tree/spike/fast-sim/docs/sim-backends).
+`setup.sh` there pins the nixpkgs revision measured, builds the plugins, and lays out what the
+others expect.

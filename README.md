@@ -165,10 +165,10 @@ instructions, and two layouts or branch patterns that run the same instructions 
 Simulating takes Callgrind two to three times as long as counting alone: 2.2 times, 5.5 s to 12.3 s,
 on a debug build's loop of 20 million loads and stores.
 
-Callgrind stays the simulator because nothing measured beats it by enough. A QEMU TCG plugin
-and a DynamoRIO client, measured against it on moq's benchmarks, would at best run `sim` from as
-fast to 3 times as fast, and both would count at addresses the host kernel picks, so their misses
-would stop repeating across hosts. [docs/sim-backends.md](docs/sim-backends.md) records the
+Callgrind stays the simulator because no alternative beats it by enough. A prototype QEMU TCG
+plugin measured slower than Callgrind on moq's benchmarks, and a DynamoRIO client is estimated
+at about 3 times as fast at best. Both would count at addresses the host kernel picks, so their
+misses would stop repeating across hosts. [docs/sim-backends.md](docs/sim-backends.md) records the
 numbers.
 
 ## Randomness and the clock
