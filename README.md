@@ -36,6 +36,7 @@ cargo install --locked --git https://github.com/kixel-ai/swole cargo-swole   # V
 swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
 swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
 swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
+swole inspect <benchmark> [<base>] [-- <cargo bench args>]
 swole fingerprint sim|quick|bench
 ```
 
@@ -695,6 +696,38 @@ moved 1 to 3% with its instructions, branches, and some MPKI counted on both sid
 and the breakdown's frontend bound, where it counts one, grown past its spread,
 `likely code alignment`: the same code at other addresses, as an unrelated change can shift it.
 A sampled measure counts only past its spread, a side counted once past its one value.
+
+## Inspect
+
+`swole inspect <benchmark> [<base>] [-- <cargo bench args>]` says where one benchmark's simulated
+cost falls inside its hot functions, so a missed vectorization, an inlining change, a bounds
+check, or bloated code reads off one command. It builds the benchmarks with symbols and line
+tables, like `bench`, and runs the one named, a whole name or any part that names only one,
+under the `sim` Valgrind with Callgrind dumping every source line and instruction
+(`--dump-line=yes --dump-instr=yes`); `sim` itself leaves both off, so bulk counts stay fast.
+It is Linux's, like `sim`, and disassembles with `objdump`, which the flake's wrapper and dev
+shell carry. It prints:
+
+- the benchmark's estimated cycles and instructions, and the hottest functions by self cost, each
+  with the byte size of its symbol in the benchmark's executable, and that executable's whole
+  `.text`;
+- the source lines whose cost is greatest, each with its text;
+- the disassembly of the three hottest functions of the benchmark's own executable, each executed
+  instruction with the instructions and cycles it cost and its source line, the hottest 120 when
+  more ran.
+
+With `<base>`, a commit, it profiles `<base>` in compare's worktree too, and instead prints each
+count, symbol size, and `.text` as base → head, the source lines whose cost moved most, and for
+each hot function both sides have, a diff of its disassembly: each instruction only one side
+has, with its cycles and source line. Instructions compare by their text, less absolute
+addresses and displacements from the instruction pointer, which a function's moving shifts, so
+only a changed instruction reads as changed; source lines compare by file and number, so a line
+the change moved reads as changed. A run counts once, so a benchmark that ran another thread
+beside it says its costs can move.
+
+Every `--report` of `sim`, `quick`, and `bench` also records `text_bytes`, the size of the
+`.text` of the executable each benchmark ran in, by side, read after the run, so a regression
+in code size shows without inspecting.
 
 ## Output
 

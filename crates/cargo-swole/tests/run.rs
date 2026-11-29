@@ -487,6 +487,12 @@ fn counts_allocations_as_a_global_allocator_does() {
 		head["instructions"].is_object() && head.get("alloc_count").is_none(),
 		"{head}"
 	);
+	// The code of the executable the benchmark ran in, read after the run.
+	let text = &report["benchmarks"]["crates/swole/benches/bypass.rs::bumped"]["text_bytes"];
+	assert!(
+		text["head"].as_u64().unwrap() > 10_000 && text.get("base").is_none(),
+		"{text}"
+	);
 }
 
 #[test]

@@ -5,7 +5,8 @@
 //! `Client Request: <name>` and whose `totals:` line holds its cost. CodSpeed's instrument
 //! hooks also dump a `Metadata: ...` part, and Valgrind dumps once more as the program ends.
 //! Each part also lists the cost of every function that ran, which attribute a change to where it
-//! happened.
+//! happened. A profile dumped by line and instruction, as `swole inspect` asks, also costs each
+//! source line and instruction address of each function.
 
 use std::collections::BTreeMap;
 
@@ -122,7 +123,30 @@ pub struct Benchmark {
 	pub name: String,
 	pub costs: Costs,
 	pub functions: Functions,
+	/// Where inside each function that cost fell, when the profile was dumped by line and instruction.
+	pub detail: Detail,
 }
+
+/// One function's self cost by instruction address and by source line, each adding up to the
+/// function's own.
+#[derive(Debug, Default, PartialEq)]
+pub struct Hot {
+	/// Each executed instruction's address in its object, as the ELF file lays it out.
+	pub instrs: BTreeMap<u64, Instr>,
+	/// Each source line's file and line, `0` for code with no line.
+	pub lines: BTreeMap<(String, u64), Costs>,
+}
+
+/// What an instruction cost, and the source line it came from.
+#[derive(Debug, Default, PartialEq)]
+pub struct Instr {
+	pub costs: Costs,
+	/// The file and line, as [`Hot::lines`] keys them.
+	pub at: (String, u64),
+}
+
+/// The [`Hot`] of each function that ran.
+pub type Detail = BTreeMap<Function, Hot>;
 
 /// A function a profile names: its demangled name, and the object that defines it, so two
 /// static functions of one name in different libraries stay apart.
@@ -139,7 +163,7 @@ pub type Functions = BTreeMap<Function, Costs>;
 
 /// What `path`'s object is called across builds: its file name without a trailing `-` and 16
 /// hex digits.
-fn object(path: &str) -> String {
+pub(crate) fn object(path: &str) -> String {
 	let file = path.rsplit('/').next().unwrap_or(path);
 	match file.rsplit_once('-') {
 		Some((stem, hash)) if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => stem.to_owned(),
@@ -179,6 +203,18 @@ struct Reader {
 	object: String,
 	/// How many positions lead a cost line (`line`, or `instr line`), from `positions:`.
 	positions: Option<usize>,
+	/// Whether to cost each function's lines and instructions too.
+	detail: bool,
+	/// Which of a cost line's positions is the instruction address and which the line, from `positions:`.
+	instr: Option<usize>,
+	line: Option<usize>,
+	/// The instruction address and line the last cost line gave, which the next one's `+n`, `-n`,
+	/// and `*` are relative to.
+	at: (u64, u64),
+	/// The files Callgrind named so far, and the one whose lines are being read.
+	files: BTreeMap<u64, String>,
+	file: String,
+	hot: Detail,
 	/// For each count a cost line holds, which of [`EVENTS`] it is, from `events:`.
 	columns: Vec<Option<usize>>,
 	/// The function whose cost lines are being read.
@@ -203,7 +239,10 @@ impl Reader {
 
 	fn read(&mut self, line: &str, what: &str) -> Result<(), String> {
 		if let Some(list) = line.strip_prefix("positions:") {
-			self.positions = Some(list.split_whitespace().count());
+			let list: Vec<&str> = list.split_whitespace().collect();
+			self.positions = Some(list.len());
+			self.instr = list.iter().position(|kind| *kind == "instr");
+			self.line = list.iter().position(|kind| *kind == "line");
 		} else if let Some(list) = line.strip_prefix("events:") {
 			self.columns = list
 				.split_whitespace()
@@ -230,16 +269,36 @@ impl Reader {
 		} else if let Some(spec) = line.strip_prefix("cfn=") {
 			// Likewise a function.
 			named(&mut self.names, spec, what)?;
+		} else if let Some(spec) = line
+			.strip_prefix("fl=")
+			.or_else(|| line.strip_prefix("fi="))
+			.or_else(|| line.strip_prefix("fe="))
+		{
+			// A file stays the current one across functions, since Callgrind names it only on change.
+			if self.detail {
+				self.file = named(&mut self.files, spec, what)?;
+			}
+		} else if let Some(spec) = line.strip_prefix("cfi=").or_else(|| line.strip_prefix("cfl=")) {
+			if self.detail {
+				named(&mut self.files, spec, what)?;
+			}
 		} else if line.starts_with("calls=") {
 			self.call = true;
 		} else if line.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '*')) {
 			// A cost line is its positions, then a count of each event; Callgrind drops trailing zeros.
-			if std::mem::take(&mut self.call) {
-				return Ok(());
-			}
 			let Some(positions) = self.positions else {
 				return Err(format!("{what} has a cost before its positions: {line}"));
 			};
+			// A call's cost line is where the call is, so it moves the position even though it is
+			// not the caller's own cost.
+			let at = if self.detail {
+				Some(self.locate(line, what)?)
+			} else {
+				None
+			};
+			if std::mem::take(&mut self.call) {
+				return Ok(());
+			}
 			let Some(function) = &self.current else {
 				return Err(format!("{what} has a cost before any function: {line}"));
 			};
@@ -253,14 +312,65 @@ impl Reader {
 				}
 			}
 			self.functions.entry(function.clone()).or_default().add(&costs);
+			if let Some((instr, source)) = at {
+				let hot = self.hot.entry(function.clone()).or_default();
+				hot.instrs
+					.entry(instr)
+					.or_insert_with(|| Instr {
+						costs: Costs::default(),
+						at: (self.file.clone(), source),
+					})
+					.costs
+					.add(&costs);
+				hot.lines.entry((self.file.clone(), source)).or_default().add(&costs);
+			}
 		}
 		Ok(())
+	}
+
+	/// The instruction address and source line a cost line is at, decoding Callgrind's compression
+	/// of each against the last: `*` is the same, `+n` and `-n` move it, and else it is absolute,
+	/// in decimal or `0x` hex.
+	fn locate(&mut self, line: &str, what: &str) -> Result<(u64, u64), String> {
+		let (Some(instr), Some(source)) = (self.instr, self.line) else {
+			return Err(format!(
+				"{what} is not dumped by instruction and line, which swole inspect asks Callgrind for"
+			));
+		};
+		let tokens: Vec<&str> = line.split_whitespace().collect();
+		let position = |index: usize, last: u64| -> Result<u64, String> {
+			let token = tokens.get(index).ok_or(format!("{what}: {line} has no position"))?;
+			let bad = || format!("{what}: {token} is not a position");
+			let number = |digits: &str| digits.parse::<u64>().map_err(|_| bad());
+			match *token {
+				"*" => Ok(last),
+				_ if token.starts_with('+') => last.checked_add(number(&token[1..])?).ok_or_else(bad),
+				_ if token.starts_with('-') => last.checked_sub(number(&token[1..])?).ok_or_else(bad),
+				_ => match token.strip_prefix("0x") {
+					Some(hex) => u64::from_str_radix(hex, 16).map_err(|_| bad()),
+					None => number(token),
+				},
+			}
+		};
+		let at = (position(instr, self.at.0)?, position(source, self.at.1)?);
+		self.at = at;
+		Ok(at)
 	}
 }
 
 /// Each benchmark one Callgrind profile measured, by name, with its count of each of [`EVENTS`]
 /// and each function's share of them. `what` names the profile in errors.
 pub fn parse(text: &str, what: &str) -> Result<Vec<Benchmark>, String> {
+	read(text, what, false)
+}
+
+/// What [`parse`] reads, and for each function the cost of each of its source lines and
+/// instructions too, from a profile dumped by both.
+pub fn parse_detailed(text: &str, what: &str) -> Result<Vec<Benchmark>, String> {
+	read(text, what, true)
+}
+
+fn read(text: &str, what: &str, detail: bool) -> Result<Vec<Benchmark>, String> {
 	let mut lines = text.lines();
 	if lines.next() != Some("# callgrind format") {
 		return Err(format!("{what} is not a Callgrind profile"));
@@ -286,6 +396,9 @@ pub fn parse(text: &str, what: &str) -> Result<Vec<Benchmark>, String> {
 				totals: None,
 				reader: Reader {
 					positions: header.positions,
+					instr: header.instr,
+					line: header.line,
+					detail,
 					columns: header.columns.clone(),
 					..Reader::default()
 				},
@@ -366,10 +479,27 @@ pub fn parse(text: &str, what: &str) -> Result<Vec<Benchmark>, String> {
 				sum.0, costs.0
 			));
 		}
+		// So must each function's lines and instructions, which is what tells a changed line from
+		// one a parser misread.
+		for (function, hot) in &part.reader.hot {
+			let sum = |costs: &mut dyn Iterator<Item = &Costs>| {
+				let mut sum = Costs::default();
+				costs.for_each(|costs| sum.add(costs));
+				sum
+			};
+			let own = part.reader.functions[function];
+			if sum(&mut hot.instrs.values().map(|instr| &instr.costs)) != own || sum(&mut hot.lines.values()) != own {
+				return Err(format!(
+					"{what}: {name}'s {} lines or instructions do not cost what it does",
+					function.name
+				));
+			}
+		}
 		measured.push(Benchmark {
 			name: name.to_owned(),
 			costs,
 			functions: part.reader.functions,
+			detail: part.reader.hot,
 		});
 	}
 	Ok(measured)
@@ -603,5 +733,80 @@ mod tests {
 		assert!(err.contains("before any function"), "{err}");
 		let err = parse(&functions("fn=(1) f\n0 x\n", "4"), "p").unwrap_err();
 		assert!(err.contains("not a count"), "{err}");
+	}
+
+	/// A part dumped by instruction and line, whose positions are compressed as Callgrind does.
+	fn dumped(body: &str, totals: &str) -> String {
+		format!(
+			"{HEADER}{EVENTS_LINE}\npart: 1\ndesc: Trigger: Client Request: a\npositions: instr line\n\n\
+			 ob=(1) /out/bench-0123456789abcdef\n{body}\ntotals: {totals}\n"
+		)
+	}
+
+	fn hot(found: &[Benchmark]) -> &Hot {
+		found[0].detail.values().next().expect("one function ran")
+	}
+
+	#[test]
+	fn reads_each_instruction_and_line_through_callgrinds_position_compression() {
+		// Absolute hex then decimal, `+n` and `-n`, `*` for the same; a call's cost line is
+		// where the call is, which moves the position, and `fi=`/`fe=` switch file mid-function.
+		let text = dumped(
+			"fl=(1) a.rs\nfn=(1) f\n0x100 10 1\n+4 * 2\ncfn=(2) g\ncalls=1 0x200 0\n* * 50\n+3 +2 4\n\
+			 fi=(2) b.rs\n-3 7 8\nfe=(1)\n+1 -2 16\n",
+			"31",
+		);
+		let found = parse_detailed(&text, "p").unwrap();
+		let hot = hot(&found);
+		let instrs: Vec<(u64, u64)> = hot.instrs.iter().map(|(at, instr)| (*at, instr.costs.ir())).collect();
+		assert_eq!(instrs, [(0x100, 1), (0x104, 10), (0x105, 16), (0x107, 4)]);
+		assert_eq!(hot.instrs[&0x104].at, ("a.rs".to_owned(), 10));
+		let lines: Vec<((&str, u64), u64)> = hot
+			.lines
+			.iter()
+			.map(|((file, line), costs)| ((file.as_str(), *line), costs.ir()))
+			.collect();
+		assert_eq!(
+			lines,
+			[
+				(("a.rs", 5), 16),
+				(("a.rs", 10), 3),
+				(("a.rs", 12), 4),
+				(("b.rs", 7), 8)
+			]
+		);
+	}
+
+	#[test]
+	fn keeps_the_file_across_functions_until_callgrind_names_another() {
+		// The second function names no file, so it is in the first's last.
+		let text = dumped(
+			"fl=(1) a.rs\nfn=(1) f\n0x100 1 1\nfi=(2) b.rs\n+1 2 1\n\nfn=(2) g\n0x200 3 1\n",
+			"3",
+		);
+		let found = parse_detailed(&text, "p").unwrap();
+		let files: Vec<&str> = found[0]
+			.detail
+			.values()
+			.flat_map(|hot| hot.lines.keys().map(|(file, _)| file.as_str()))
+			.collect();
+		assert_eq!(files, ["a.rs", "b.rs", "b.rs"]);
+	}
+
+	#[test]
+	fn a_function_level_read_leaves_its_lines_and_instructions_unread() {
+		let text = dumped("fl=(1) a.rs\nfn=(1) f\n0x100 1 5\n", "5");
+		assert!(parse(&text, "p").unwrap()[0].detail.is_empty());
+	}
+
+	#[test]
+	fn refuses_a_detailed_read_of_a_profile_dumped_by_function_alone() {
+		let text = functions("fn=(1) f\n0 4\n", "4");
+		let err = parse_detailed(&text, "p").unwrap_err();
+		assert!(err.contains("not dumped by instruction and line"), "{err}");
+		let text = dumped("fn=(1) f\n0x100 x 4\n", "4");
+		assert!(parse_detailed(&text, "p").unwrap_err().contains("not a position"));
+		let text = dumped("fn=(1) f\n0x100 1 4\n-999 * 1\n", "5");
+		assert!(parse_detailed(&text, "p").unwrap_err().contains("not a position"));
 	}
 }
