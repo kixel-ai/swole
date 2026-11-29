@@ -239,10 +239,13 @@ fn affected(
 			.flatten()
 			.collect();
 		hit.extend(included.iter().map(|name| (*name).clone()));
-		code |= !included.is_empty() || !inert(path) || deepest(members, &file).is_some();
+		// A package that is the repository's top holds its documents and tooling, which are no source
+		// of it, so only a package below the top owns what `inert` names.
+		let owner = deepest(members, &file).filter(|name| !(inert(path) && members.packages[*name].dir == top));
+		code |= !included.is_empty() || !inert(path) || owner.is_some();
 		// A directory watch says who rebuilds on it, not who reads a file under it at run time.
 		let read = inputs.read.contains_key(&file);
-		match deepest(members, &file) {
+		match owner {
 			Some(package) => {
 				hit.insert(package.clone());
 			}
@@ -446,18 +449,20 @@ pub(crate) fn apply(options: &mut Options) -> Result<(), String> {
 	let here = std::env::current_dir()
 		.and_then(|here| here.canonicalize())
 		.map_err(|e| format!("cannot resolve the working directory: {e}"))?;
-	let written: BTreeSet<PathBuf> = [&options.out, &options.report]
+	let mut written: BTreeSet<PathBuf> = [&options.out, &options.report]
 		.into_iter()
 		.flatten()
 		.filter_map(|file| Some(here.join(file).strip_prefix(&top).ok()?.to_owned()))
 		.collect();
+	let common = common(dir)?;
+	written.extend(wrote_before(&common));
 	let paths = changed(&top, &base.sha, &written)?;
 	if paths.is_empty() {
 		eprintln!("swole: scope: the whole suite, since nothing differs from the base");
 		return Ok(());
 	}
 	options.changed = Some(Changed {
-		common: common(dir)?,
+		common,
 		top,
 		paths,
 		members: crate::cargo::members(dir, &options.cargo)?,
@@ -556,6 +561,43 @@ fn footprints(common: &Path) -> Result<PathBuf, String> {
 	let dir = cache()?.join("footprints").join(format!("{:016x}", repository.0));
 	std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	Ok(dir)
+}
+
+/// The file in a repository's store that names the files swole wrote there, by path from its top.
+const WRITTEN: &str = "written";
+
+/// The files of the repository whose Git directory is `common` that swole wrote, by path from its top:
+/// the metrics and report files a run asked for, which show as untracked files after it.
+fn wrote_before(common: &Path) -> BTreeSet<PathBuf> {
+	footprints(common)
+		.ok()
+		.and_then(|store| std::fs::read_to_string(store.join(WRITTEN)).ok())
+		.map(|text| text.lines().map(PathBuf::from).collect())
+		.unwrap_or_default()
+}
+
+/// Notes that swole wrote `file`, so a later scoped run takes it, untracked, for no change to what
+/// it measured. A file outside a repository changes nothing by Git, so there is nothing to note.
+pub(crate) fn wrote(file: &Path) -> Result<(), String> {
+	let Ok(file) = file.canonicalize() else {
+		return Ok(());
+	};
+	let Some(dir) = file.parent() else {
+		return Ok(());
+	};
+	let (Ok(top), Ok(common)) = (top(dir), common(dir)) else {
+		return Ok(());
+	};
+	let Ok(relative) = file.strip_prefix(&top) else {
+		return Ok(());
+	};
+	let mut written = wrote_before(&common);
+	if written.insert(relative.to_owned()) {
+		let text: Vec<String> = written.iter().map(|path| path.to_string_lossy().into_owned()).collect();
+		let path = footprints(&common)?.join(WRITTEN);
+		std::fs::write(&path, text.join("\n") + "\n").map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+	}
+	Ok(())
 }
 
 /// The file a benchmark's footprint is kept in, under `dir`.
@@ -832,6 +874,31 @@ mod tests {
 		);
 		// A member's manifest too, since it can change how another member's dependencies compile.
 		assert!(matches!(hit(&["crates/solo/Cargo.toml"], &none), Affected::All(_)));
+	}
+
+	#[test]
+	fn a_package_at_the_top_owns_no_document_or_tooling() {
+		let mut members = members();
+		members.packages.insert(
+			"root".to_owned(),
+			crate::cargo::Package {
+				dir: PathBuf::from("/w"),
+				..Default::default()
+			},
+		);
+		let hit = |paths: &[&str]| {
+			let changed = paths.iter().map(PathBuf::from).collect();
+			affected(
+				&members,
+				Path::new("/w"),
+				&changed,
+				&Inputs::default(),
+				&BTreeMap::new(),
+			)
+		};
+		assert_eq!(hit(&["README.md", ".github/ci.yml", "quest/m0/a.md"]), packages(&[]));
+		// Its source is its own.
+		assert_eq!(hit(&["src/lib.rs"]), packages(&["root"]));
 	}
 
 	#[test]

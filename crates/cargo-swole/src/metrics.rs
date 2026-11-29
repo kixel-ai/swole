@@ -279,7 +279,12 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
 	if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
 		std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	}
-	std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
+	std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+	// Advisory: it only keeps a later scoped run from taking this file for a change.
+	if let Err(err) = crate::scope::wrote(path) {
+		eprintln!("swole: warning: {err}");
+	}
+	Ok(())
 }
 
 /// Every measure of every benchmark a run took, as JSON: what `--report` writes.
