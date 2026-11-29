@@ -147,7 +147,7 @@ fn request_reply() {
 ```
 
 swole reports what each call added under the counter's name, unit `count`, beside its own
-measures, a counter the call never added to as zero; see
+measures, and as zero in a call of the benchmark that never added to it; see
 [Recorded counts](../../README.md#recorded-counts) for how each mode reads them. A name takes
 `[a-z0-9_]` alone, up to 32 bytes, which the static checks as it compiles, and no name a measure
 of swole's takes, such as `instructions` or `alloc_count`, which fails the run. An add is an
@@ -178,7 +178,7 @@ does.
 and bracketing its call with Callgrind's client requests, then prints `swole ran <name>`
 after it, starting its records on a fresh line, as the benchmark's own output may not have ended one,
 and before that `swole throughput <bytes|items> <n> <name>` for one that declares it, and
-`swole recorded <value> <counter> <name>` for each [counter](#recorded-counts) registered. Natively the requests are instructions that do nothing, so `cargo bench` and
+`swole recorded <value> <counter> <name>` for each [counter](#recorded-counts) the call added to. Natively the requests are instructions that do nothing, so `cargo bench` and
 `cargo test --benches` run each case once as a check. With `SWOLE_BENCH` set to a name, it
 runs that benchmark alone, which swole sets on each job. With `SWOLE_LIST=1` it prints each
 `swole ran <name>` without setting up or calling any, as `swole list` reads them. It takes no arguments but
@@ -191,7 +191,7 @@ line of its own after each, until stdin ends; on 64-bit Unix, after a `swole rus
 used over the sample: user and system CPU nanoseconds, peak resident bytes, minor and major page
 faults, and voluntary and involuntary context switches, and, when one clock times the whole
 sample, with no step, setup, or drop between calls, a `swole wall <nanoseconds>` line of the wall
-clock that covers, and a `swole recorded` line of each counter's total over the sample's calls.
+clock that covers, and a `swole recorded` line of each counter's total over the sample's calls that added to it.
 swole drives it so, and reads a
 benchmark's own output on stdout around its samples.
 

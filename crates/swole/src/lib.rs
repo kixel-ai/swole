@@ -57,7 +57,7 @@ const PROFILES: &str = "swole profiles ";
 const INSIDE: &str = "swole profile inside clock";
 
 /// What a run prints before a value a benchmark's [`Counter`] recorded over a call, or over a
-/// sample's calls, the counter's name, and the benchmark's name, a line for each counter.
+/// sample's calls, the counter's name, and the benchmark's name, a line for each counter added to.
 const RECORDED: &str = "swole recorded ";
 
 /// How many times a benchmark that times itself runs its work, as a loop takes it:
@@ -1798,6 +1798,10 @@ mod tests {
 		recorded::reset();
 		sampler.count(&Meter::new("a", None, false, false).unwrap(), 1);
 		assert!(recorded::values().contains(&("test_turns", 3)));
+		// A counter registered before, but added to by no call since, is no later benchmark's.
+		recorded::reset();
+		nothing().count(&Meter::new("b", None, false, false).unwrap(), 1);
+		assert!(!recorded::values().iter().any(|(name, _)| *name == "test_turns"));
 		// Counted over every call, measured or not, as a count over iterations runs them.
 		recorded::reset();
 		sampler.count(&Meter::new("a", None, false, false).unwrap(), 100);

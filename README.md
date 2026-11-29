@@ -664,8 +664,8 @@ enter no fingerprint: they are the benchmark's output, as its instructions are.
   pairs them as it pairs times: the change is the median of each pair's head over base with its
   interval, or, where a base sample counted none, the change of the medians with no interval.
 
-A counter that registers only on some path, at its first add, counts as zero in each run or sample
-of that side that lacks it. A side whose harness predates recorded counts has none, so a compare
+The harness prints only the counters a call or sample added to, so a counter added to only on some
+path counts as zero in each run or sample of that side that lacks it. A side whose harness predates recorded counts has none, so a compare
 shows the other's as `added`. `--out` holds each as `<counter> (<fingerprint>)` beside the headline,
 unit `count`, a sampled one's or `bench`'s with its `lower_value` and `upper_value`.
 
