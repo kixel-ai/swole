@@ -236,7 +236,7 @@ fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
 		Some((unit, amount)) => {
 			let unit = proc_macro2::Ident::new(unit, proc_macro2::Span::call_site());
 			let amount = match &options.args {
-				Some(_) => quote!((#amount)(::core::clone::Clone::clone(&#arg))),
+				Some(_) => quote!(#h::amount(&#arg, #amount)),
 				None => quote!(#amount),
 			};
 			quote!(::core::option::Option::Some(#h::#unit(#amount)))
@@ -411,7 +411,7 @@ mod tests {
 		let each = expands("args = [1, 2], items = | n | n * 2, setup = s", "fn f(x: &X) {}");
 		assert!(
 			each.contains(&format!(
-				"| arg | (:: core :: option :: Option :: Some ({h} items ((| n | n * 2) (:: core :: clone :: Clone :: clone (& arg)))) , move ||"
+				"| arg | (:: core :: option :: Option :: Some ({h} items ({h} amount (& arg , | n | n * 2))) , move ||"
 			)),
 			"{each}"
 		);
