@@ -180,6 +180,8 @@ struct Inputs {
 	read: BTreeMap<PathBuf, BTreeSet<String>>,
 	/// The root source files of the units whose dep-info was read, so whose inputs are all in `read`.
 	seen: BTreeSet<PathBuf>,
+	/// A unit whose dep-info the build reported but could not be read, which leaves what it read unknown.
+	missing: Option<PathBuf>,
 }
 
 /// The workspace members whose benchmarks the `changed` files, relative to the repository at
@@ -264,6 +266,12 @@ fn affected(
 			}
 		}
 	}
+	if code && let Some(missing) = &inputs.missing {
+		return Affected::All(format!(
+			"the build reported dep-info it left unreadable ({}), so what its unit reads is unknown",
+			missing.display()
+		));
+	}
 	if code
 		&& let Some((name, _)) = candidates.iter().find(|(name, sources)| {
 			!hit.contains(*name) && sources.iter().any(|src| !inputs.seen.contains(&normalize(src)))
@@ -283,11 +291,10 @@ fn affected(
 fn inputs(members: &Members, units: &Units) -> Inputs {
 	let mut found = Inputs::default();
 	for (path, manifest) in &units.dep_info {
-		let Ok(file) = std::fs::File::open(path) else {
-			continue;
-		};
 		let mut line = String::new();
-		if BufReader::new(file).read_line(&mut line).is_err() {
+		let read = std::fs::File::open(path).and_then(|file| BufReader::new(file).read_line(&mut line));
+		if read.is_err() {
+			found.missing.get_or_insert_with(|| path.clone());
 			continue;
 		}
 		let inputs: Vec<PathBuf> = dependencies(&line)
@@ -781,6 +788,7 @@ mod tests {
 		let inputs = Inputs {
 			read: includes.clone(),
 			seen: BTreeSet::new(),
+			..Default::default()
 		};
 		affected(&members(), Path::new("/w"), &changed, &inputs, &BTreeMap::new())
 	}
@@ -824,6 +832,18 @@ mod tests {
 		);
 		// A member's manifest too, since it can change how another member's dependencies compile.
 		assert!(matches!(hit(&["crates/solo/Cargo.toml"], &none), Affected::All(_)));
+	}
+
+	#[test]
+	fn dep_info_the_build_reported_but_left_unreadable_is_unknown_input() {
+		let units = Units {
+			dep_info: vec![(PathBuf::from("/nonexistent/a.d"), PathBuf::from("/w/a"))],
+			..Default::default()
+		};
+		assert_eq!(
+			inputs(&Members::default(), &units).missing,
+			Some(PathBuf::from("/nonexistent/a.d"))
+		);
 	}
 
 	#[test]

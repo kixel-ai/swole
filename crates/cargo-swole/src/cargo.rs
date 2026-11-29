@@ -277,11 +277,13 @@ impl Units {
 					.filter_map(Value::as_str);
 				let dep_info = if kinds.contains(&"custom-build") {
 					// A compiled build script is the one unit that lies outside `deps/`: its file is
-					// `build/<package>-<hash>/build-script-build`, beside `build_script_build-<hash>.d`.
+					// `build/<package>-<hash>/<target name>`, beside `<crate name>-<hash>.d`, where the
+					// target is `build-script-<file stem>` and its crate name has underscores.
+					let name = message["target"]["name"].as_str().map(|name| name.replace('-', "_"));
 					files.map(Path::new).find_map(|file| {
 						let dir = file.parent()?;
 						let hash = dir.file_name()?.to_str()?.rsplit_once('-')?.1;
-						Some(dir.join(format!("build_script_build-{hash}.d")))
+						Some(dir.join(format!("{}-{hash}.d", name.as_ref()?)))
 					})
 				} else {
 					files.map(Path::new).find_map(|file| {
@@ -1268,8 +1270,8 @@ mod tests {
 				"filenames": ["/t/release/deps/libderive-bb.so"]}),
 			serde_json::json!({"reason": "compiler-artifact", "manifest_path": "/w/net/Cargo.toml", "target": {"kind": ["bench"]},
 				"filenames": ["/t/release/deps/varint-cc"], "executable": "/t/release/deps/varint-cc"}),
-			serde_json::json!({"reason": "compiler-artifact", "manifest_path": "/w/net/Cargo.toml", "target": {"kind": ["custom-build"]},
-				"filenames": ["/t/release/build/net-ee/build-script-build"]}),
+			serde_json::json!({"reason": "compiler-artifact", "manifest_path": "/w/net/Cargo.toml", "target": {"name": "build-script-configure", "kind": ["custom-build"]},
+				"filenames": ["/t/release/build/net-ee/build-script-configure"]}),
 			serde_json::json!({"reason": "build-script-executed", "out_dir": "/t/release/build/net-dd/out"}),
 			serde_json::json!({"reason": "build-finished", "success": true}),
 		] {
@@ -1281,7 +1283,7 @@ mod tests {
 				("/t/release/deps/net-aa.d", "/w/net"),
 				("/t/release/deps/derive-bb.d", "/w/derive"),
 				("/t/release/deps/varint-cc.d", "/w/net"),
-				("/t/release/build/net-ee/build_script_build-ee.d", "/w/net"),
+				("/t/release/build/net-ee/build_script_configure-ee.d", "/w/net"),
 			]
 			.map(|(file, package)| (PathBuf::from(file), PathBuf::from(package)))
 		);
