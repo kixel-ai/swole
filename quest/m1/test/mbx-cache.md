@@ -36,7 +36,6 @@ Recommendations for the implementer:
 ## Required
 
 - [Unify build flags and workspace path remapping](/quest/m0/unified-build-flags.md) - ensures workspace path remapping across `swole test` so `binary_hash` matches across worktrees
-- [Core swole test runner](/quest/m1/test/runner.md) - runs the sharded test batches whose pass results are cached
 - [Hermetic sandbox and strict test preload](/quest/m1/test/sandbox-and-time.md) - enforces hermeticity and provides `test-preload.so` to trace opened workspace files
 
 ## Related

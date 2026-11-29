@@ -1,0 +1,286 @@
+//! `swole test` end to end, on a fixture workspace whose tests hang, crash, fail, and leak state.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const MANIFEST: &str = r#"[package]
+name = "fx"
+edition = "2024"
+
+[workspace]
+
+[[test]]
+name = "custom"
+harness = false
+"#;
+
+/// Tests that misbehave when their variable is set: one hangs, leaving a child in its group
+/// whose pid it appends to `FX_PIDS`, one aborts, one fails, and one passes only alone.
+const LIB: &str = r#"#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(test)]
+static DIRTY: AtomicBool = AtomicBool::new(false);
+
+pub fn add(a: i32, b: i32) -> i32 {
+	a + b
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_passes() {
+		assert_eq!(add(1, 2), 3);
+	}
+
+	#[test]
+	fn b_hangs() {
+		if let Some(pids) = std::env::var_os("FX_PIDS") {
+			let child = std::process::Command::new("sleep").arg("1000").spawn().unwrap();
+			use std::io::Write;
+			let mut file = std::fs::OpenOptions::new().append(true).create(true).open(pids).unwrap();
+			writeln!(file, "{}", child.id()).unwrap();
+			std::mem::forget(child);
+			loop {
+				std::thread::park();
+			}
+		}
+	}
+
+	#[test]
+	fn c_aborts() {
+		if std::env::var_os("FX_ABORT").is_some() {
+			std::process::abort();
+		}
+	}
+
+	#[test]
+	fn d_dirties() {
+		DIRTY.store(true, Ordering::SeqCst);
+	}
+
+	#[test]
+	fn e_needs_clean() {
+		assert!(!DIRTY.load(Ordering::SeqCst), "an earlier test left DIRTY set");
+	}
+
+	#[test]
+	fn f_fails() {
+		if std::env::var_os("FX_FAIL").is_some() {
+			println!("printed before failing");
+			panic!("boom");
+		}
+	}
+
+	#[test]
+	#[ignore]
+	fn g_ignored() {}
+}
+"#;
+
+/// A fresh fixture workspace named `name`, with `extra` appended to its library.
+fn fixture(name: &str, extra: &str) -> PathBuf {
+	let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+	let _ = std::fs::remove_dir_all(&dir);
+	std::fs::create_dir_all(dir.join("src")).unwrap();
+	std::fs::create_dir_all(dir.join("tests")).unwrap();
+	std::fs::write(dir.join("Cargo.toml"), MANIFEST).unwrap();
+	std::fs::write(dir.join("src/lib.rs"), format!("{LIB}{extra}")).unwrap();
+	std::fs::write(
+		dir.join("tests/it.rs"),
+		"#[test]\nfn integration() {\n\tassert_eq!(fx::add(2, 2), 4);\n}\n",
+	)
+	.unwrap();
+	std::fs::write(
+		dir.join("tests/custom.rs"),
+		"fn main() {\n\tprintln!(\"custom harness ran\");\n}\n",
+	)
+	.unwrap();
+	dir
+}
+
+/// `swole test` in `dir` with `args`, outside any mbx reservation.
+fn swole(dir: &Path, args: &[&str]) -> Command {
+	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	command
+		.arg("test")
+		.args(args)
+		.current_dir(dir)
+		.env("MBX_SCHED_DISABLE", "1")
+		.env_remove("CARGO_TARGET_DIR");
+	command
+}
+
+fn text(out: &Output) -> String {
+	format!(
+		"{}{}",
+		String::from_utf8_lossy(&out.stdout),
+		String::from_utf8_lossy(&out.stderr)
+	)
+}
+
+/// The block swole prints for the failed test `name`, from its `FAIL` line to the next.
+fn failure<'a>(text: &'a str, name: &str) -> &'a str {
+	let start = text
+		.find(&format!("] fx {name}: "))
+		.unwrap_or_else(|| panic!("no failure of {name}:\n{text}"));
+	let rest = &text[start..];
+	&rest[..rest.find("\nFAIL ").unwrap_or(rest.len())]
+}
+
+/// Whether the process `pid` still runs.
+fn alive(pid: &str) -> bool {
+	Command::new("kill")
+		.args(["-0", pid])
+		.stderr(std::process::Stdio::null())
+		.status()
+		.unwrap()
+		.success()
+}
+
+#[test]
+fn names_each_broken_test_and_runs_the_rest() {
+	let dir = fixture("swole-test-broken", "");
+	let pids = dir.join("pids");
+	// One batch a binary, so the leaking pair shares a process.
+	let out = swole(&dir, &["--timeout", "2s", "--jobs", "1"])
+		.env("FX_PIDS", &pids)
+		.env("FX_ABORT", "1")
+		.env("FX_FAIL", "1")
+		.output()
+		.unwrap();
+	let text = text(&out);
+	assert!(!out.status.success(), "{text}");
+	assert!(
+		failure(&text, "tests::b_hangs").contains("ran past 2s, so it was killed"),
+		"{text}"
+	);
+	// A test after the crash still ran, in a fresh process.
+	let aborted = failure(&text, "tests::c_aborts");
+	assert!(aborted.contains("crashed: signal 6 (SIGABRT)"), "{text}");
+	let leaked = failure(&text, "tests::e_needs_clean");
+	assert!(leaked.contains("it passes alone, so a test before it"), "{text}");
+	assert!(leaked.contains("an earlier test left DIRTY set"), "{text}");
+	let failed = failure(&text, "tests::f_fails");
+	assert!(failed.contains("it fails alone too"), "{text}");
+	assert!(
+		failed.contains("printed before failing") && failed.contains("boom"),
+		"{text}"
+	);
+	// a_passes, d_dirties, the integration test, and the custom harness, run whole.
+	assert!(text.contains("swole: 4 passed, 4 failed, 1 ignored in "), "{text}");
+	// The hung test's child, and the one its run alone left, died with it.
+	let pids = std::fs::read_to_string(&pids).unwrap();
+	assert_eq!(pids.lines().count(), 2, "{pids}");
+	for pid in pids.lines() {
+		assert!(!alive(pid), "the hung test's child {pid} outlived it");
+	}
+}
+
+#[test]
+fn lints_before_testing() {
+	let dir = fixture("swole-test-lints", "\npub fn one() -> i32 {\n\treturn 1;\n}\n");
+	let out = swole(&dir, &[]).output().unwrap();
+	let text = text(&out);
+	assert!(!out.status.success(), "{text}");
+	assert!(text.contains("needless_return"), "{text}");
+	assert!(!text.contains("swole: running"), "{text}");
+	// Clippy's warning passes when warnings are allowed, and goes unreported without clippy.
+	let out = swole(&dir, &["--allow-warnings", "a_passes"]).output().unwrap();
+	let allowed = self::text(&out);
+	assert!(out.status.success(), "{allowed}");
+	assert!(
+		allowed.contains("needless_return") && allowed.contains("1 passed"),
+		"{allowed}"
+	);
+	let out = swole(&dir, &["--no-clippy", "a_passes"]).output().unwrap();
+	let unlinted = self::text(&out);
+	assert!(out.status.success(), "{unlinted}");
+	assert!(!unlinted.contains("needless_return"), "{unlinted}");
+	// A filter that names nothing fails rather than passing having run nothing.
+	let out = swole(&dir, &["--no-clippy", "no_such_test"]).output().unwrap();
+	assert!(!out.status.success());
+	assert!(self::text(&out).contains("no test's name contains no_such_test"));
+}
+
+#[test]
+fn chains_the_configured_runner_and_signals_through_it() {
+	let dir = fixture("swole-test-runner", "");
+	let log = dir.join("runner.log");
+	let runner = dir.join("runner.sh");
+	// A runner that passes SIGTERM on, as `simctl spawn` does.
+	std::fs::write(
+		&runner,
+		"#!/bin/sh\necho \"launch $*\" >> \"$FX_LOG\"\n\"$@\" &\nchild=$!\ntrap 'echo TERM >> \"$FX_LOG\"; kill -TERM $child' TERM\nwait $child\nstatus=$?\nwait $child 2>/dev/null\nexit $status\n",
+	)
+	.unwrap();
+	use std::os::unix::fs::PermissionsExt;
+	std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+	let rustc = Command::new("rustc").arg("-vV").output().unwrap();
+	let host = String::from_utf8(rustc.stdout).unwrap();
+	let host = host.lines().find_map(|line| line.strip_prefix("host: ")).unwrap();
+	let variable = format!("CARGO_TARGET_{}_RUNNER", host.to_uppercase().replace('-', "_"));
+	let out = swole(&dir, &["--timeout", "2s", "a_passes", "b_hangs"])
+		.env(variable, &runner)
+		.env("FX_LOG", &log)
+		.env("FX_PIDS", dir.join("pids"))
+		.output()
+		.unwrap();
+	let text = text(&out);
+	assert!(!out.status.success(), "{text}");
+	assert!(failure(&text, "tests::b_hangs").contains("ran past 2s"), "{text}");
+	assert!(text.contains("1 passed, 1 failed"), "{text}");
+	let log = std::fs::read_to_string(&log).unwrap();
+	assert!(log.contains(" --list --format terse\n"), "{log}");
+	assert!(log.contains(" --test-threads=1 --exact tests::a_passes\n"), "{log}");
+	assert!(
+		log.lines().any(|line| line == "TERM"),
+		"the runner never got SIGTERM:\n{log}"
+	);
+}
+
+#[test]
+fn runs_each_binary_through_cross_with_init() {
+	let dir = fixture("swole-test-cross", "");
+	// cross runs Cargo in a container; this one runs it here, recording what it was given.
+	let bin = dir.join("bin");
+	std::fs::create_dir_all(&bin).unwrap();
+	std::fs::write(
+		bin.join("cross"),
+		"#!/bin/sh\necho \"opts=[$CROSS_CONTAINER_OPTS] $*\" >> \"$FX_LOG\"\nexec cargo \"$@\"\n",
+	)
+	.unwrap();
+	use std::os::unix::fs::PermissionsExt;
+	std::fs::set_permissions(bin.join("cross"), std::fs::Permissions::from_mode(0o755)).unwrap();
+	let rustc = Command::new("rustc").arg("-vV").output().unwrap();
+	let host = String::from_utf8(rustc.stdout).unwrap();
+	let host = host
+		.lines()
+		.find_map(|line| line.strip_prefix("host: "))
+		.unwrap()
+		.to_owned();
+	let path =
+		std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())))
+			.unwrap();
+	let log = dir.join("cross.log");
+	let out = swole(&dir, &["--cross", "--no-clippy", "--", "--target", &host])
+		.env("PATH", path)
+		.env("FX_LOG", &log)
+		.env("FX_FAIL", "1")
+		.output()
+		.unwrap();
+	let text = text(&out);
+	assert!(!out.status.success(), "{text}");
+	assert!(failure(&text, "tests::f_fails").contains("boom"), "{text}");
+	assert!(text.contains("swole: 7 passed, 1 failed, 1 ignored in "), "{text}");
+	let log = std::fs::read_to_string(&log).unwrap();
+	let (build, runs) = log.split_once('\n').unwrap();
+	assert!(build.starts_with("opts=[] test --no-run "), "{log}");
+	// Each list and batch runs in a container whose first process passes signals on.
+	assert!(
+		runs.lines().all(|line| line.starts_with("opts=[--init] test ")),
+		"{log}"
+	);
+}

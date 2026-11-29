@@ -27,7 +27,7 @@ const CFG: &str = "--cfg=codspeed";
 pub const CAPTURE: &str = "__capture";
 
 /// Where the capturing runner writes each launch, set on the `cargo bench` it runs under.
-const CAPTURE_DIR: &str = "SWOLE_CAPTURE";
+pub(crate) const CAPTURE_DIR: &str = "SWOLE_CAPTURE";
 
 /// What a harness target prints after each benchmark it ran, before the benchmark's name.
 const HARNESS_RAN: &str = "swole ran ";
@@ -81,10 +81,12 @@ struct Target {
 /// `[env]`, `CARGO_MANIFEST_DIR`, and the library path Cargo sets. Its arguments are kept
 /// only to check they are Cargo's own, which neither harness takes.
 #[derive(Clone)]
-struct Launch {
-	args: Vec<String>,
-	dir: PathBuf,
-	env: BTreeMap<String, String>,
+pub(crate) struct Launch {
+	pub(crate) args: Vec<String>,
+	pub(crate) dir: PathBuf,
+	pub(crate) env: BTreeMap<String, String>,
+	/// The target triple the runner was configured for, when the build named it.
+	pub(crate) target: Option<String>,
 }
 
 impl Launch {
@@ -106,9 +108,14 @@ impl Launch {
 	}
 }
 
-/// Runs as `cargo bench`'s runner: records the target it is handed, as JSON in the directory
-/// `CAPTURE_DIR` names, and exits without running it.
+/// Runs as `cargo bench`'s or `cargo test`'s runner: records the target it is handed, as JSON in
+/// the directory `CAPTURE_DIR` names, and exits without running it. A leading `--target <triple>`
+/// names the triple the runner was configured for.
 pub fn capture(args: &[String]) -> Result<(), String> {
+	let (target, args) = match args {
+		[flag, triple, rest @ ..] if flag == "--target" => (Some(triple.as_str()), rest),
+		_ => (None, args),
+	};
 	let (executable, args) = args
 		.split_first()
 		.ok_or("the capturing runner takes the target to launch")?;
@@ -128,6 +135,7 @@ pub fn capture(args: &[String]) -> Result<(), String> {
 		"args": args,
 		"dir": dir.to_str().ok_or("the target's directory is not UTF-8")?,
 		"env": env,
+		"target": target,
 	});
 	let path = Path::new(&out).join(format!("{}.json", std::process::id()));
 	use std::io::Write;
@@ -142,10 +150,10 @@ pub fn capture(args: &[String]) -> Result<(), String> {
 }
 
 /// A private directory for the capturing runner's launches, removed when dropped.
-struct Captures(PathBuf);
+pub(crate) struct Captures(pub(crate) PathBuf);
 
 impl Captures {
-	fn create() -> Result<Self, String> {
+	pub(crate) fn create() -> Result<Self, String> {
 		use std::os::unix::fs::DirBuilderExt;
 		let dir = std::env::temp_dir().join(format!("swole-launches-{}", std::process::id()));
 		// A directory already there may be another user's, so it is never reused.
@@ -164,7 +172,7 @@ impl Drop for Captures {
 }
 
 /// The launches the capturing runner recorded in `dir`, by executable.
-fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> {
+pub(crate) fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> {
 	let mut launches = BTreeMap::new();
 	for entry in std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))? {
 		let path = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?.path();
@@ -206,6 +214,7 @@ fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> {
 				args,
 				dir: field("dir")?,
 				env,
+				target: value["target"].as_str().map(str::to_owned),
 			},
 		);
 	}
@@ -468,7 +477,7 @@ fn codspeed_root(root: &Path) -> Result<PathBuf, String> {
 
 /// A setting [`configured`] looks for.
 #[derive(Clone, Copy)]
-enum Key {
+pub(crate) enum Key {
 	/// Rustflags, anywhere Cargo takes them.
 	Rustflags,
 	/// A runner, for any target: which targets a build is for follows Cargo's own precedence
@@ -493,6 +502,35 @@ fn configured(dir: &Path, args: &[String], env: &BTreeMap<String, String>, key: 
 			return Ok(Some(format!("the environment's {name}")));
 		}
 	}
+	if let Some(found) = configured_cli(dir, args, key)? {
+		return Ok(Some(found));
+	}
+	let dir = dir
+		.canonicalize()
+		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+	let home = env
+		.get("CARGO_HOME")
+		.map(PathBuf::from)
+		.or_else(|| env.get("HOME").map(|home| Path::new(home).join(".cargo")));
+	let dirs = dir.ancestors().map(|dir| dir.join(".cargo")).chain(home);
+	for cargo in dirs {
+		// Where both are, Cargo reads `config` alone.
+		let Some(path) = ["config", "config.toml"]
+			.into_iter()
+			.map(|name| cargo.join(name))
+			.find(|path| path.is_file())
+		else {
+			continue;
+		};
+		if let Some(found) = config_file(&path, key, &mut Vec::new())? {
+			return Ok(Some(found));
+		}
+	}
+	Ok(None)
+}
+
+/// Which `--config` among Cargo's `args`, run from `dir`, sets `key`, if any.
+pub(crate) fn configured_cli(dir: &Path, args: &[String], key: Key) -> Result<Option<String>, String> {
 	let dir = dir
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
@@ -521,24 +559,6 @@ fn configured(dir: &Path, args: &[String], env: &BTreeMap<String, String>, key: 
 		};
 		if found.is_some() {
 			return Ok(found);
-		}
-	}
-	let home = env
-		.get("CARGO_HOME")
-		.map(PathBuf::from)
-		.or_else(|| env.get("HOME").map(|home| Path::new(home).join(".cargo")));
-	let dirs = dir.ancestors().map(|dir| dir.join(".cargo")).chain(home);
-	for cargo in dirs {
-		// Where both are, Cargo reads `config` alone.
-		let Some(path) = ["config", "config.toml"]
-			.into_iter()
-			.map(|name| cargo.join(name))
-			.find(|path| path.is_file())
-		else {
-			continue;
-		};
-		if let Some(found) = config_file(&path, key, &mut Vec::new())? {
-			return Ok(Some(found));
 		}
 	}
 	Ok(None)

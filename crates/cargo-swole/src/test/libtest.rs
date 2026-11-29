@@ -1,0 +1,238 @@
+//! Reads a stock libtest binary's output, run with `--test-threads=1`: it prints `test NAME ... `
+//! as each test starts and the result when it ends, so the test running at any moment is known.
+//! A test's own writes to its file descriptors share the pipe, so a start line may end in other
+//! output, with the result on a line of its own after it.
+
+use std::collections::BTreeMap;
+
+/// Most output kept for one test's failure, or for a process's tail: a test that prints without
+/// bound cannot make the runner hold it all.
+const MAX_KEPT: usize = 1024 * 1024;
+
+/// The line [`super::GRANTED`] prints once mbx grants a batch its core.
+pub const GRANTED: &str = "\u{1}swole: granted\u{1}";
+
+/// How a test that ran ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Status {
+	Ok,
+	Failed,
+	Ignored,
+}
+
+/// What a line of output says happened.
+#[derive(Debug, PartialEq)]
+pub enum Event {
+	/// mbx granted the batch its core, so the binary starts now.
+	Granted,
+	/// libtest started, after the binary's start-up.
+	Running,
+	/// A test started.
+	Started(String),
+	/// A test ended.
+	Finished(String, Status),
+}
+
+/// The state of one process's output.
+#[derive(Default)]
+pub struct Parser {
+	line: Vec<u8>,
+	/// The test whose start line is the partial line, already reported started.
+	started: Option<String>,
+	/// The test whose start line ended in other output, so its result comes on a line of its own.
+	pending: Option<String>,
+	/// Whether libtest is printing its failures' captured output.
+	failures: bool,
+	/// The failed test whose captured output is being read.
+	section: Option<String>,
+	/// Each failed test's captured output, as libtest printed it after the tests.
+	pub captured: BTreeMap<String, String>,
+	/// The last of everything the process printed.
+	pub tail: Vec<u8>,
+}
+
+impl Parser {
+	/// Reads `bytes` the process printed, returning what they say happened, in order.
+	pub fn feed(&mut self, bytes: &[u8]) -> Vec<Event> {
+		self.tail.extend_from_slice(bytes);
+		if self.tail.len() > MAX_KEPT {
+			self.tail.drain(..self.tail.len() - MAX_KEPT);
+		}
+		let mut events = Vec::new();
+		for &byte in bytes {
+			if byte == b'\n' {
+				let line = String::from_utf8_lossy(&std::mem::take(&mut self.line)).into_owned();
+				self.complete(line.trim_end_matches('\r'), &mut events);
+			} else if self.line.len() < MAX_KEPT {
+				self.line.push(byte);
+			}
+		}
+		// libtest ends a start line only when its test ends.
+		if self.started.is_none()
+			&& let Some(name) = String::from_utf8_lossy(&self.line)
+				.strip_prefix("test ")
+				.and_then(|rest| rest.strip_suffix(" ... "))
+				.map(unmode)
+		{
+			self.started = Some(name.to_owned());
+			events.push(Event::Started(name.to_owned()));
+		}
+		events
+	}
+
+	fn complete(&mut self, line: &str, events: &mut Vec<Event>) {
+		let started = self.started.take();
+		if line == GRANTED {
+			events.push(Event::Granted);
+			return;
+		}
+		if self.failures {
+			if line == "failures:" {
+				// The list of names that ends the captured output.
+				self.failures = false;
+				self.section = None;
+			} else if let Some(name) = line.strip_prefix("---- ").and_then(|l| l.strip_suffix(" stdout ----")) {
+				self.section = Some(name.to_owned());
+				self.captured.insert(name.to_owned(), String::new());
+			} else if let Some(name) = &self.section {
+				let kept = self.captured.get_mut(name).expect("a section has its entry");
+				if kept.len() < MAX_KEPT {
+					kept.push_str(line);
+					kept.push('\n');
+				}
+			}
+			return;
+		}
+		if line == "failures:" {
+			self.failures = true;
+		} else if line.starts_with("running ") && (line.ends_with(" tests") || line.ends_with(" test")) {
+			events.push(Event::Running);
+		} else if let Some(rest) = line.strip_prefix("test ")
+			&& let Some((name, outcome)) = rest.split_once(" ... ")
+		{
+			let name = unmode(name);
+			if started.as_deref() != Some(name) {
+				events.push(Event::Started(name.to_owned()));
+			}
+			match status(outcome) {
+				Some(status) => events.push(Event::Finished(name.to_owned(), status)),
+				None => self.pending = Some(name.to_owned()),
+			}
+		} else if let Some(status) = status(line)
+			&& let Some(name) = self.pending.take()
+		{
+			events.push(Event::Finished(name, status));
+		}
+	}
+}
+
+/// A test's name, without the mode libtest prints after a `#[should_panic]` test's.
+fn unmode(name: &str) -> &str {
+	name.strip_suffix(" - should panic").unwrap_or(name)
+}
+
+/// The status a libtest result names, if `text` is one.
+fn status(text: &str) -> Option<Status> {
+	match text {
+		"ok" => Some(Status::Ok),
+		"FAILED" => Some(Status::Failed),
+		_ if text == "ignored" || text.starts_with("ignored, ") => Some(Status::Ignored),
+		_ => None,
+	}
+}
+
+/// The tests `binary --list --format terse` printed, in order.
+pub fn listed(stdout: &str) -> Vec<String> {
+	stdout
+		.lines()
+		.filter_map(|line| line.trim_end_matches('\r').strip_suffix(": test"))
+		.map(str::to_owned)
+		.collect()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn started(name: &str) -> Event {
+		Event::Started(name.to_owned())
+	}
+
+	fn finished(name: &str, status: Status) -> Event {
+		Event::Finished(name.to_owned(), status)
+	}
+
+	#[test]
+	fn tells_each_test_as_it_starts_and_ends() {
+		let mut parser = Parser::default();
+		assert_eq!(
+			parser.feed(b"\nrunning 3 tests\ntest a::b ... "),
+			[Event::Running, started("a::b")]
+		);
+		assert_eq!(parser.feed(b"ok\ntest c "), [finished("a::b", Status::Ok)]);
+		assert_eq!(parser.feed(b"... "), [started("c")]);
+		assert_eq!(
+			parser.feed(b"ignored, slow\ntest d ... FAILED\n"),
+			[
+				finished("c", Status::Ignored),
+				started("d"),
+				finished("d", Status::Failed)
+			]
+		);
+	}
+
+	#[test]
+	fn names_a_should_panic_test_as_it_was_listed() {
+		let mut parser = Parser::default();
+		assert_eq!(parser.feed(b"test a - should panic ... "), [started("a")]);
+		assert_eq!(
+			parser.feed(b"ok\ntest b - should panic ... FAILED\n"),
+			[finished("a", Status::Ok), started("b"), finished("b", Status::Failed)]
+		);
+	}
+
+	#[test]
+	fn reads_a_result_after_a_tests_own_output() {
+		let mut parser = Parser::default();
+		assert_eq!(parser.feed(b"test a ... "), [started("a")]);
+		// A child the test ran wrote straight to the pipe, ending the start line.
+		assert_eq!(parser.feed(b"hello\nworld\n"), []);
+		assert_eq!(parser.feed(b"FAILED\n"), [finished("a", Status::Failed)]);
+		// The start line and the output in one read.
+		assert_eq!(
+			parser.feed(b"test b ... noise\nok\n"),
+			[started("b"), finished("b", Status::Ok)]
+		);
+		// A lone `ok` with no test pending is output, not a result.
+		assert_eq!(parser.feed(b"ok\n"), []);
+	}
+
+	#[test]
+	fn keeps_each_failures_captured_output() {
+		let mut parser = Parser::default();
+		let out = "test a ... FAILED\ntest b ... FAILED\n\nfailures:\n\n---- a stdout ----\nthread 'a' panicked\nboom\n\n---- b stdout ----\nbad\n\n\nfailures:\n    a\n    b\n\ntest result: FAILED. 0 passed; 2 failed\n";
+		parser.feed(out.as_bytes());
+		assert_eq!(parser.captured["a"], "thread 'a' panicked\nboom\n\n");
+		assert_eq!(parser.captured["b"], "bad\n\n\n");
+		// A test output line that merely reads `failures:` before the summary changes nothing.
+		assert_eq!(
+			parser.feed(b"test c ... ok\n"),
+			[started("c"), finished("c", Status::Ok)]
+		);
+	}
+
+	#[test]
+	fn knows_when_mbx_granted_the_core() {
+		let mut parser = Parser::default();
+		assert_eq!(
+			parser.feed(format!("{GRANTED}\nrunning 1 test\n").as_bytes()),
+			[Event::Granted, Event::Running]
+		);
+	}
+
+	#[test]
+	fn lists_only_tests() {
+		let out = "a::b: test\nc: bench\nnoise\nd: test\r\n";
+		assert_eq!(listed(out), ["a::b", "d"]);
+	}
+}

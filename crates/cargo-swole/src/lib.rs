@@ -56,6 +56,7 @@ mod offcpu;
 mod perf;
 mod preload;
 mod profile;
+mod test;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -74,11 +75,13 @@ const USAGE: &str = "\
 usage: swole quick [<base>] [options] [-- cargo bench args...]
        swole sim [<base>] [options] [-- cargo bench args...]
        swole bench [<base>] [options] [-- cargo bench args...]
+       swole test [<filter>...] [options] [-- cargo test args...]
        swole fingerprint quick|sim|bench
 
 quick counts each benchmark once, natively, with this host's perf counters; sim counts each
 under Valgrind, the same on any host that shares its fingerprint; bench times each by wall clock,
-with every perf counter this host allows. With <base>, a commit, each measures <base> too, in
+with every perf counter this host allows; test runs the workspace's tests (swole test --help).
+With <base>, a commit, each measures <base> too, in
 a worktree of its own under ~/.cache/swole, and prints each change.
 
 Benchmarks are the Cargo workspace's, written with swole's harness, or for sim, CodSpeed's
@@ -111,6 +114,12 @@ pub fn main() -> ExitCode {
 	if args.first().map(String::as_str) == Some(PROBE) {
 		print!("{}", fingerprint::cpu());
 		return ExitCode::SUCCESS;
+	}
+	if args.first().map(String::as_str) == Some(test::GRANTED) {
+		// Returns only when it could not become the batch.
+		let err = test::granted(&args[1..]).unwrap_err();
+		eprintln!("swole: {err}");
+		return ExitCode::FAILURE;
 	}
 	if args.first().map(String::as_str) == Some(cargo::CAPTURE) {
 		return match cargo::capture(&args[1..]) {
@@ -199,6 +208,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 		};
 	}
 	match command.as_str() {
+		"test" => test::test(rest),
 		"fingerprint" => {
 			let [mode] = rest else {
 				return Err(USAGE.to_owned());
