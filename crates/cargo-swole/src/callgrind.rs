@@ -7,7 +7,7 @@
 //! Each part also lists the cost of every function that ran, which attribute a change to where it
 //! happened.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What a `desc: Trigger:` line names a dump that measures nothing.
 const TERMINATION: &str = "Program termination";
@@ -122,6 +122,8 @@ pub struct Benchmark {
 	pub name: String,
 	pub costs: Costs,
 	pub functions: Functions,
+	/// The source files it executed, as the profile names them: its footprint.
+	pub files: BTreeSet<String>,
 }
 
 /// A function a profile names: its demangled name, and the object that defines it, so two
@@ -175,6 +177,10 @@ struct Reader {
 	/// The functions and objects Callgrind named so far, by the ID it abbreviates each later mention to.
 	names: BTreeMap<u64, String>,
 	objects: BTreeMap<u64, String>,
+	/// Likewise the files, which `fl=`, `fi=`, `fe=` and their callees' share the IDs of.
+	sources: BTreeMap<u64, String>,
+	/// The files cost lines were read under.
+	files: BTreeSet<String>,
 	/// The object whose functions are being read.
 	object: String,
 	/// How many positions lead a cost line (`line`, or `instr line`), from `positions:`.
@@ -227,6 +233,15 @@ impl Reader {
 				name,
 				object: self.object.clone(),
 			});
+		} else if let Some(spec) = ["fl=", "fi=", "fe="].iter().find_map(|key| line.strip_prefix(key)) {
+			let file = named(&mut self.sources, spec, what)?;
+			// Without debug info Callgrind has no file to name.
+			if file != "???" {
+				self.files.insert(file);
+			}
+		} else if let Some(spec) = ["cfl=", "cfi="].iter().find_map(|key| line.strip_prefix(key)) {
+			// Only to learn the file an ID stands for, since a callee's first mention names it.
+			named(&mut self.sources, spec, what)?;
 		} else if let Some(spec) = line.strip_prefix("cfn=") {
 			// Likewise a function.
 			named(&mut self.names, spec, what)?;
@@ -370,6 +385,7 @@ pub fn parse(text: &str, what: &str) -> Result<Vec<Benchmark>, String> {
 			name: name.to_owned(),
 			costs,
 			functions: part.reader.functions,
+			files: part.reader.files,
 		});
 	}
 	Ok(measured)

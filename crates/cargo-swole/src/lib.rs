@@ -56,6 +56,7 @@ mod offcpu;
 mod perf;
 mod preload;
 mod profile;
+mod scope;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -170,13 +171,19 @@ fn cli(args: &[String]) -> Result<(), String> {
 			Some((base, rest)) if !base.starts_with('-') => (Some(base.as_str()), rest),
 			_ => (None, rest),
 		};
-		let options = Options::parse(rest, mode, base.is_some())?;
+		let mut options = Options::parse(rest, mode, base.is_some())?;
 		return match (mode, base) {
 			(Mode::Bench, base) => bench::bench(base, &options),
 			(_, Some(base)) => compare::compare(base, &options, mode),
 			(_, None) => {
+				// Before the host probes or Cargo runs, so a run with no base fails at once.
+				let selected = scope::apply(&mut options)?;
 				let counter = Counter::new(mode)?;
-				let counts = measure(Path::new("."), &options, &counter, true)?;
+				let counts = if selected {
+					measure(Path::new("."), &options, &counter, true)?
+				} else {
+					Counts::none(&counter)
+				};
 				if mode == Mode::Quick {
 					eprintln!("swole: fingerprint {}", counts.fingerprint);
 				}
@@ -285,6 +292,12 @@ pub(crate) struct Options {
 	build: Option<String>,
 	programs: Vec<String>,
 	cargo: Vec<String>,
+	/// Whether to measure the whole workspace, not only what the change since the Git base reaches.
+	all: bool,
+	/// The revision the change is measured from, instead of the merge queue's base or the upstream's.
+	since: Option<String>,
+	/// The files the change since the base touched, once a plain run found them.
+	changed: Option<scope::Changed>,
 }
 
 impl Options {
@@ -299,6 +312,9 @@ impl Options {
 			build: None,
 			programs: Vec::new(),
 			cargo: Vec::new(),
+			all: false,
+			since: None,
+			changed: None,
 		};
 		let mut args = args.iter();
 		while let Some(arg) = args.next() {
@@ -324,6 +340,8 @@ impl Options {
 				}
 				"--build" => options.build = Some(value()?.clone()),
 				"--program" => options.programs.push(value()?.clone()),
+				"--all" => options.all = true,
+				"--since" => options.since = Some(value()?.clone()),
 				"--" => options.cargo = args.by_ref().cloned().collect(),
 				_ => return Err(format!("unknown argument {arg}\n\n{USAGE}")),
 			}
@@ -342,6 +360,19 @@ impl Options {
 			return Err(format!(
 				"{name} measures a Cargo workspace's benchmarks of swole's harness: --program is sim's"
 			));
+		}
+		if options.all && options.since.is_some() {
+			return Err("--all measures the whole workspace and --since scopes it to a change: give one".to_owned());
+		}
+		if (options.all || options.since.is_some()) && (base || mode == Mode::Bench) {
+			return Err(format!(
+				"{} measures the whole workspace{}: --all and --since scope a plain quick or sim",
+				if base { format!("{name} <base>") } else { name.to_owned() },
+				if base { ", compared with <base>" } else { "" },
+			));
+		}
+		if options.since.is_some() && (options.benchmarks.is_some() || !options.programs.is_empty()) {
+			return Err("--benchmarks and --program name what to measure, wherever it lies: --since scopes the rest".to_owned());
 		}
 		if mode == Mode::Bench && options.jobs.is_some() {
 			return Err(
@@ -737,6 +768,24 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		// whichever it holds.
 		jobs.retain(|job| job.expect.as_ref().is_none_or(|name| wanted.contains(name)));
 	}
+	// A benchmark that ran a changed file last time runs first, since a regression there shows
+	// soonest; the order moves no count and no table.
+	if let Some(changed) = &options.changed {
+		let store = changed.store()?;
+		let ran: Vec<bool> = jobs
+			.iter()
+			.map(|job| job.expect.as_ref().is_some_and(|name| changed.ran(&store, name)))
+			.collect();
+		let hits = ran.iter().filter(|ran| **ran).count();
+		eprintln!(
+			"swole: footprints: {hits} of {} selected benchmarks ran a changed file last time{}",
+			jobs.len(),
+			if hits == 0 { "" } else { ", so run first" }
+		);
+		let mut ordered: Vec<(bool, Job)> = ran.into_iter().zip(jobs).collect();
+		ordered.sort_by_key(|(ran, _)| !ran);
+		jobs = ordered.into_iter().map(|(_, job)| job).collect();
+	}
 	let parallel = options.jobs.unwrap_or_else(|| match &counter.kind {
 		CounterKind::Perf { pmu, .. } => pmu.cpus.len(),
 		CounterKind::Valgrind => std::thread::available_parallelism().map_or(1, usize::from),
@@ -861,6 +910,18 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	}
 	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
 	let mut allocs: BTreeMap<String, Vec<Measure>> = BTreeMap::new();
+	// What a later run orders by, from a count that is a plain run's: a compare's two sides
+	// count in a worktree of their own, whose files no later change names.
+	if strict && matches!(counter.kind, CounterKind::Valgrind) && options.programs.is_empty() {
+		scope::record(
+			dir,
+			first
+				.iter()
+				.flatten()
+				.filter(|found| !found.files.is_empty())
+				.map(|found| (found.name.as_str(), &found.files)),
+		)?;
+	}
 	for found in first.into_iter().flatten() {
 		if let Some(heap::Allocs::Counted(measures)) = found.allocs {
 			allocs.insert(found.name.clone(), measures);
@@ -1191,6 +1252,8 @@ struct Found {
 	allocs: Option<heap::Allocs>,
 	/// The self cost of each function that ran, when Callgrind profiled it.
 	functions: callgrind::Functions,
+	/// The source files it executed, when Callgrind profiled it.
+	files: BTreeSet<String>,
 }
 
 /// What one job measured, or why it failed.
@@ -1356,6 +1419,7 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 		throughput: throughput.flatten(),
 		allocs: None,
 		functions: callgrind::Functions::new(),
+		files: BTreeSet::new(),
 	}])
 }
 
@@ -1430,6 +1494,7 @@ fn one(job: &Job, dir: &Path, preload: &Path) -> Measured {
 			details: benchmark.costs.measures(),
 			allocs: None,
 			functions: benchmark.functions,
+			files: benchmark.files,
 		}));
 	}
 	match &job.expect {

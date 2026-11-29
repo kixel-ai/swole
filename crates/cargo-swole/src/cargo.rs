@@ -355,6 +355,24 @@ pub struct Members {
 	/// Whether the workspace uses Cargo's resolver 1, which applies `--features` to the current
 	/// package too.
 	pub legacy: bool,
+	/// Each member by name, with what a change under it can reach.
+	pub packages: BTreeMap<String, Package>,
+	/// The workspace's root directory, and where Cargo builds into.
+	pub root: PathBuf,
+	pub target: PathBuf,
+}
+
+/// A workspace member, as a change to a file selects benchmarks by it.
+#[derive(Default)]
+pub struct Package {
+	/// Its directory.
+	pub dir: PathBuf,
+	/// The members it depends on, of any kind, by their names.
+	pub uses: BTreeSet<String>,
+	/// Its build script, when it has one.
+	pub build_script: Option<PathBuf>,
+	/// Whether it is a procedural macro, which runs in the build of every package using it.
+	pub proc_macro: bool,
 }
 
 /// The members of the workspace the build `args` select from `dir`.
@@ -419,6 +437,8 @@ pub fn members(dir: &Path, args: &[String]) -> Result<Members, String> {
 		None => package(&root)?.is_none_or(|package| matches!(package["edition"].as_str(), Some("2015" | "2018"))),
 	};
 	let (mut benches, mut dependencies) = (BTreeMap::new(), BTreeMap::new());
+	let members: BTreeSet<&str> = packages.iter().filter_map(|package| package["name"].as_str()).collect();
+	let mut described = BTreeMap::new();
 	for package in packages {
 		let name = package["name"]
 			.as_str()
@@ -451,6 +471,41 @@ pub fn members(dir: &Path, args: &[String]) -> Result<Members, String> {
 					.ok_or(format!("cargo metadata listed a dependency of {name} without a name"))
 			})
 			.collect::<Result<_, String>>()?;
+		let kind = |wanted: &'static str| {
+			package["targets"].as_array().into_iter().flatten().filter(move |target| {
+				target["kind"]
+					.as_array()
+					.is_some_and(|kinds| kinds.iter().any(|kind| kind == wanted))
+			})
+		};
+		let manifest = package["manifest_path"]
+			.as_str()
+			.ok_or(format!("cargo metadata listed package {name} without a manifest"))?;
+		let dir = resolve(manifest)?
+			.parent()
+			.ok_or(format!("package {name}'s manifest has no directory"))?
+			.to_owned();
+		let build_script = match kind("custom-build").next().and_then(|target| target["src_path"].as_str()) {
+			Some(path) => Some(resolve(path)?),
+			None => None,
+		};
+		let uses = package["dependencies"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.filter_map(|dependency| dependency["name"].as_str())
+			.filter(|dependency| members.contains(dependency))
+			.map(str::to_owned)
+			.collect();
+		described.insert(
+			name.to_owned(),
+			Package {
+				dir,
+				uses,
+				build_script,
+				proc_macro: kind("proc-macro").next().is_some(),
+			},
+		);
 		benches.insert(name.to_owned(), targets);
 		dependencies.insert(name.to_owned(), named);
 	}
@@ -459,6 +514,17 @@ pub fn members(dir: &Path, args: &[String]) -> Result<Members, String> {
 		default,
 		dependencies,
 		legacy,
+		packages: described,
+		root: resolve(
+			metadata["workspace_root"]
+				.as_str()
+				.ok_or("cargo metadata named no workspace root")?,
+		)?,
+		target: PathBuf::from(
+			metadata["target_directory"]
+				.as_str()
+				.ok_or("cargo metadata named no target directory")?,
+		),
 	})
 }
 
