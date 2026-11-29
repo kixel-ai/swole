@@ -33,8 +33,8 @@ Three crates:
 ```bash
 nix run github:kixel-ai/swole -- sim --out metrics.json   # or, without Nix:
 cargo install --locked cargo-swole   # Valgrind from PATH
-swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
-swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
+swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
+swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
 swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
 swole list [-- <cargo bench args>]   # each benchmark's name a line, as --benchmarks reads them, none run
 swole fingerprint sim|quick|bench
@@ -311,6 +311,35 @@ same features share a fingerprint.
 
 The flake pins Valgrind: a nixpkgs bump that moves it fails evaluation until `flake.nix`'s
 version moves too, since a new Valgrind can count differently and starts new series.
+
+## Reuse
+
+`sim` and `quick` keep each benchmark's result under `~/.cache/swole/results`, one record per
+benchmark and checkout, and reuse it on the next run, measuring nothing, when everything the
+result depended on is as it was; the run says `reused N of M` and each benchmark it did not
+reuse, with why: `no kept result`, or the first input that differs, such as `executable
+changed` or `the variable X changed`. A result depends on:
+
+- swole itself and the mode's [fingerprint](#fingerprints), and how many CPUs it may use;
+- the benchmark's executable, and the contents of every library the dynamic loader lists for it;
+- its launch: arguments, working directory, and the variables swole's harness, Cargo, and
+  CodSpeed set, which [what a benchmark reads](#what-a-benchmark-reads) leaves out of its trace;
+- everything its processes read in setup, traced as that section says, as observed again: each
+  variable's value, a file's contents, a directory's members, a path's metadata (type,
+  permissions, owner, and for a file its size and modification time), a link's target, and a
+  path that was missing.
+
+What swole cannot observe again is never kept: a path opened for writing, a device or other file
+that is not a regular one, a path the trace could not resolve, a read by a call it does not know.
+A benchmark beside which other threads ran, or that read anything in a measured call, is
+sampled fresh on every run. What the trace misses, a program walking `environ` itself or
+a library it `dlopen`s, the reuse misses too, as `sim`'s exactness does.
+
+A result in `quick` is the one measured earlier, native counters and all; reuse it when that
+suffices and pass `--no-cache` when a fresh count is the point. `--no-cache` reads and writes no
+result and never relaxes a check: `sim` still fails a measured read. `bench` never reuses a
+result, and rejects the flag. A record is replaced by the benchmark's next result, so the
+cache holds at most one per benchmark and checkout; delete `~/.cache/swole/results` to clear it.
 
 ## Compare
 

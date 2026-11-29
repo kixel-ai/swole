@@ -101,9 +101,31 @@ pub(crate) enum Why {
 /// What a job's result is kept under, and what it depended on, as the lookup found them.
 pub(crate) struct Plan {
 	file: PathBuf,
+	/// The directory the benchmark runs in, which its records are kept for.
+	cwd: PathBuf,
 	parts: BTreeMap<String, String>,
 	/// The job's environment, less its padding, whose variables a trace names.
 	env: BTreeMap<OsString, OsString>,
+}
+
+/// The file in each directory of records that names the working directory they are for.
+const WHERE: &str = "where";
+
+/// Removes each directory of records whose working directory is gone, as a deleted checkout's.
+fn prune(dir: &Path) -> Result<(), String> {
+	let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+	for entry in entries {
+		let place = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?.path();
+		// A directory with no such file is one a run beside this is still writing.
+		let gone = std::fs::read(place.join(WHERE)).is_ok_and(|cwd| !Path::new(OsStr::from_bytes(&cwd)).exists());
+		if gone
+			&& let Err(e) = std::fs::remove_dir_all(&place)
+			&& e.kind() != std::io::ErrorKind::NotFound
+		{
+			return Err(format!("cannot remove {}: {e}", place.display()));
+		}
+	}
+	Ok(())
 }
 
 /// What the runner reuses results with: where records are kept, and what is common to every job.
@@ -159,6 +181,7 @@ impl Reuse {
 		);
 		let dir = crate::cache()?.join("results");
 		std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+		prune(&dir)?;
 		Ok(Some(Self {
 			dir,
 			mode: counter.mode().name(),
@@ -224,7 +247,9 @@ impl Reuse {
 		which.field(program.as_os_str().as_bytes());
 		which.field(cwd.as_os_str().as_bytes());
 		which.field(name.as_bytes());
-		let file = self.dir.join(format!("{}.json", which.finish()));
+		// A directory for each working directory, so a record of a checkout that is gone goes with it.
+		let place = self.dir.join(digest(cwd.as_os_str().as_bytes()));
+		let file = place.join(format!("{}.json", which.finish()));
 		let libraries = match libraries {
 			Ok(libraries) => libraries,
 			// An executable whose libraries cannot be listed has no code identity to check.
@@ -233,7 +258,12 @@ impl Reuse {
 			}
 		};
 		parts.insert("loaded libraries".to_owned(), libraries);
-		let plan = Plan { file, parts, env };
+		let plan = Plan {
+			file,
+			cwd: cwd.clone(),
+			parts,
+			env,
+		};
 		let text = match std::fs::read_to_string(&plan.file) {
 			Ok(text) => text,
 			Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Lookup::Fresh(Why::New, Some(plan))),
@@ -321,12 +351,20 @@ impl Reuse {
 		});
 		Ok(Prepared {
 			file: plan.file.clone(),
+			cwd: plan.cwd.clone(),
 			text: record.to_string(),
 		})
 	}
 
 	/// Keeps `prepared`, replacing the benchmark's earlier record.
 	pub(crate) fn keep(&self, prepared: &Prepared) -> Result<(), String> {
+		let place = prepared.file.parent().expect("a record is in a directory");
+		std::fs::create_dir_all(place).map_err(|e| format!("cannot create {}: {e}", place.display()))?;
+		let whose = place.join(WHERE);
+		if !whose.exists() {
+			std::fs::write(&whose, prepared.cwd.as_os_str().as_bytes())
+				.map_err(|e| format!("cannot write {}: {e}", whose.display()))?;
+		}
 		// Written aside, then renamed, so a run beside this one never reads a partial record.
 		let partial = prepared.file.with_extension(format!("json.{}", std::process::id()));
 		std::fs::write(&partial, &prepared.text).map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
@@ -337,6 +375,7 @@ impl Reuse {
 /// A result ready to keep.
 pub(crate) struct Prepared {
 	file: PathBuf,
+	cwd: PathBuf,
 	text: String,
 }
 
@@ -852,6 +891,28 @@ mod tests {
 			value(&BTreeMap::from([("A".into(), "2".into())]), "A")
 		);
 		assert_ne!(value(&env, "A"), "unset");
+	}
+
+	#[test]
+	fn prunes_the_records_of_a_checkout_that_is_gone() {
+		let dir = temp("prune");
+		let alive = temp("prune-alive");
+		for (name, whose) in [
+			("gone", Some(dir.join("deleted"))),
+			("alive", Some(alive.clone())),
+			("writing", None),
+		] {
+			std::fs::create_dir_all(dir.join(name)).unwrap();
+			std::fs::write(dir.join(name).join("a.json"), "{}").unwrap();
+			if let Some(whose) = whose {
+				std::fs::write(dir.join(name).join(WHERE), whose.as_os_str().as_bytes()).unwrap();
+			}
+		}
+		prune(&dir).unwrap();
+		assert!(!dir.join("gone").exists());
+		assert!(dir.join("alive/a.json").exists() && dir.join("writing/a.json").exists());
+		std::fs::remove_dir_all(&dir).unwrap();
+		std::fs::remove_dir_all(&alive).unwrap();
 	}
 
 	#[test]
