@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use crate::Measure;
-use crate::bench::Estimate;
+use crate::bench::{ALPHA, Estimate};
 use crate::metrics::{Paired, Throughput};
 
 /// The unit of a recorded count, which no measure of swole's own takes.
@@ -140,12 +140,12 @@ fn per_call<'a>(samples: impl Iterator<Item = &'a Totals> + Clone, iterations: u
 }
 
 /// One side's recorded counts a call over its timed `samples`, each the median of the samples
-/// with its 95% interval, since native counts can move.
+/// with its interval at [`ALPHA`], since native counts can move.
 pub fn side<'a>(samples: impl Iterator<Item = &'a Totals> + Clone, iterations: u64) -> Vec<Measure> {
 	per_call(samples, iterations)
 		.into_iter()
 		.map(|(name, values)| {
-			let estimate = Estimate::median(values);
+			let estimate = Estimate::median(values, ALPHA);
 			Measure {
 				spread: Some((estimate.lower, estimate.upper)),
 				..Measure::new(name, estimate.value, UNIT)
@@ -156,7 +156,7 @@ pub fn side<'a>(samples: impl Iterator<Item = &'a Totals> + Clone, iterations: u
 
 /// The change of each counter both sides recorded over `pairs`, the base's first, as times pair,
 /// and, when each side's `throughput` declares the same unit, of its share of a byte or an item:
-/// the median of each pair's head over base with its 95% interval, or, where a base sample counted
+/// the median of each pair's head over base with its interval at [`ALPHA`], or, where a base sample counted
 /// none, the change of the sides' medians, marked within or beyond their intervals.
 pub fn paired(
 	pairs: &[(&Totals, &Totals)],
@@ -189,7 +189,7 @@ fn change(base: &[f64], head: &[f64]) -> Paired {
 	if base.iter().all(|&b| b > 0.0) {
 		// In logs, so a pair twice as many weighs as one half as many.
 		let ratios = base.iter().zip(head).map(|(b, h)| (h / b).ln()).collect();
-		let ratio = Estimate::median(ratios).map(f64::exp);
+		let ratio = Estimate::median(ratios, ALPHA).map(f64::exp);
 		let percent = |ratio: f64| format!("{:+.2}%", (ratio - 1.0) * 100.0);
 		return Paired {
 			change: format!(
@@ -202,7 +202,10 @@ fn change(base: &[f64], head: &[f64]) -> Paired {
 		};
 	}
 	// A ratio of none has no value, so the sides' medians compare, each within its interval.
-	let (base, head) = (Estimate::median(base.to_vec()), Estimate::median(head.to_vec()));
+	let (base, head) = (
+		Estimate::median(base.to_vec(), ALPHA),
+		Estimate::median(head.to_vec(), ALPHA),
+	);
 	let (b, h) = ((base.lower, base.upper), (head.lower, head.upper));
 	Paired {
 		change: crate::metrics::change((base.value, Some(b)), (head.value, Some(h))),

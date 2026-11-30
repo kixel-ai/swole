@@ -239,7 +239,8 @@ impl Tracing {
 	#[cfg(target_os = "linux")]
 	pub fn open(&self, cpu: i32, fds: &mut [i32]) -> std::io::Result<()> {
 		use crate::perf::{
-			Attr, DISABLED, EXCLUDE_HV, EXCLUDE_KERNEL, PERF_SAMPLE_IP, PERF_SAMPLE_TID, PERF_TYPE_SOFTWARE, traced,
+			Attr, DISABLED, EXCLUDE_HV, EXCLUDE_KERNEL, PERF_SAMPLE_IP, PERF_SAMPLE_TID, PERF_TYPE_SOFTWARE, WAKE_AT,
+			WATERMARK, traced,
 		};
 		// Each event stopped until the harness's clock starts it, on one clock across CPUs, its
 		// records naming their thread and time; a system call's tracepoint takes its user space's
@@ -614,7 +615,7 @@ mod linux {
 
 	use super::{Drained, MOST_RECORD, Parsed, Tracing};
 	use crate::perf::redirect;
-	use crate::profile::Ring;
+	use crate::profile::{Ring, watch};
 
 	/// The ring buffers of a process's trace, one a CPU, and every event they hold the records of.
 	pub struct Rings {
@@ -655,43 +656,9 @@ mod linux {
 		/// CPUs: they are read while it runs, as a ring fills past its watermark, so a sample's
 		/// records need not fit in them at once.
 		pub fn during<T: Send>(&mut self, run: impl FnOnce() -> T + Send) -> Result<(T, Drained), String> {
-			let (wake, done) = std::io::pipe().map_err(|e| format!("cannot open a pipe: {e}"))?;
 			let mut drained = Drained::default();
-			let out = std::thread::scope(|scope| -> Result<T, String> {
-				// Its end of the pipe closes as it returns, which wakes the reader one last time.
-				let worker = scope.spawn(move || {
-					let out = run();
-					drop(done);
-					out
-				});
-				let mut fds: Vec<PollFd> = (self.rings.iter().map(|ring| ring.fd().as_raw_fd()))
-					.chain([wake.as_raw_fd()])
-					.map(|fd| PollFd {
-						fd,
-						events: POLLIN,
-						revents: 0,
-					})
-					.collect();
-				loop {
-					// SAFETY: `fds` holds `fds.len()` entries the call writes the events of.
-					if unsafe { poll(fds.as_mut_ptr(), fds.len() as u64, -1) } < 0 {
-						let err = std::io::Error::last_os_error();
-						if err.kind() == std::io::ErrorKind::Interrupted {
-							continue;
-						}
-						return Err(format!("cannot wait on a trace's ring buffers: {err}"));
-					}
-					self.read(&mut drained)?;
-					let (rings, wake) = fds.split_at(fds.len() - 1);
-					if rings.iter().any(|fd| fd.revents & (POLLERR | POLLHUP | POLLNVAL) != 0) {
-						return Err("a trace's ring buffer closed while it was read".to_owned());
-					}
-					if wake[0].revents != 0 {
-						break;
-					}
-				}
-				Ok(worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-			})?;
+			let fds: Vec<i32> = self.rings.iter().map(|ring| ring.fd().as_raw_fd()).collect();
+			let out = watch("a trace's", &fds, run, || self.read(&mut drained))?;
 			let lost = self.lost()?;
 			drained.lost = lost - self.lost;
 			self.lost = lost;
@@ -735,21 +702,7 @@ mod linux {
 		}
 	}
 
-	/// `struct pollfd`.
-	#[repr(C)]
-	struct PollFd {
-		fd: i32,
-		events: i16,
-		revents: i16,
-	}
-
-	const POLLIN: i16 = 0x1;
-	const POLLERR: i16 = 0x8;
-	const POLLHUP: i16 = 0x10;
-	const POLLNVAL: i16 = 0x20;
-
 	unsafe extern "C" {
-		fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
 		#[link_name = "read"]
 		fn read_fd(fd: i32, buf: *mut u8, count: usize) -> isize;
 	}
@@ -761,9 +714,6 @@ const USE_CLOCKID: u64 = 1 << 25;
 const CONTEXT_SWITCH: u64 = 1 << 26;
 /// Records of each thread's start and exit.
 const TASK: u64 = 1 << 13;
-/// Wakes a reader by the bytes its ring holds, `wakeup_events` being their count.
-const WATERMARK: u64 = 1 << 14;
-const WAKE_AT: u32 = 64 << 10;
 const PERF_TYPE_TRACEPOINT: u32 = 2;
 /// The software event that counts nothing, which carries a trace's context switches.
 const PERF_COUNT_SW_DUMMY: u64 = 9;
