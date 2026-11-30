@@ -484,7 +484,10 @@ fn holder(dir: &Path, first: usize) -> Holder {
 	let Ok(len) = std::os::unix::fs::FileExt::read_at(&marker, &mut buf, 0) else {
 		return Holder::Running;
 	};
-	let Some(list) = String::from_utf8_lossy(&buf[..len]).split_once(';').map(|(list, _)| list.to_owned()) else {
+	let Some(list) = String::from_utf8_lossy(&buf[..len])
+		.split_once(';')
+		.map(|(list, _)| list.to_owned())
+	else {
 		return Holder::Running;
 	};
 	list.split_whitespace()
