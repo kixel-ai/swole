@@ -151,15 +151,17 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 		Some(floors) => pick.noise(std::rc::Rc::clone(floors)),
 		None => pick,
 	};
+	let (base_shown, head_shown) = (before.shown(), after.shown());
 	print!(
 		"{}",
 		metrics::details(
-			Some(&before.shown()),
-			&after.shown(),
+			Some(&base_shown),
+			&head_shown,
 			&std::collections::BTreeMap::new(),
 			&pick,
 		)
 	);
+	print!("{}", crate::scaling::table(Some(&base_shown), &head_shown));
 	print!("{}", crate::attribution::table(&before, &after, pick.names()));
 	print!("{}", crate::attribution::sites(&before, &after, pick.names()));
 	if let Some(report) = &options.report {
