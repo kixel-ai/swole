@@ -76,18 +76,26 @@ impl Lease {
 	/// first threads are `eligible`, until the marker drops. The list is written before the lock,
 	/// so a run that sees the lock reads it whole.
 	fn wait(dir: &Path, core: &[usize], eligible: &[usize]) -> Result<Self, String> {
-		let failed = |e: std::io::Error| format!("cannot mark core {} waiting: {e}", core[0]);
-		let mut file = open(dir, core, "wait")?;
-		file.set_len(0).map_err(failed)?;
-		let list: Vec<String> = eligible.iter().map(usize::to_string).collect();
-		file.write_all(list.join(" ").as_bytes()).map_err(failed)?;
-		if !setlk(&file, F_WRLCK).map_err(failed)? {
+		let wait = Self(open(dir, core, "wait")?);
+		wait.publish(core, eligible)?;
+		if !setlk(&wait.0, F_WRLCK).map_err(|e| format!("cannot mark core {} waiting: {e}", core[0]))? {
 			return Err(format!(
 				"another run marks core {} waiting, which only its lease's holder does",
 				core[0]
 			));
 		}
-		Ok(Self(file))
+		Ok(wait)
+	}
+
+	/// Replaces the cores a marker lists, which the length's trim after the write keeps whole.
+	fn publish(&self, core: &[usize], eligible: &[usize]) -> Result<(), String> {
+		use std::os::unix::fs::FileExt;
+		let list: Vec<String> = eligible.iter().map(usize::to_string).collect();
+		let list = list.join(" ");
+		self.0
+			.write_all_at(list.as_bytes(), 0)
+			.and_then(|()| self.0.set_len(list.len() as u64))
+			.map_err(|e| format!("cannot mark core {} waiting: {e}", core[0]))
 	}
 }
 
@@ -147,13 +155,9 @@ impl Reservation {
 		let mut joined: Vec<usize> = Vec::new();
 		let mut skipped: Vec<usize> = Vec::new();
 		let mut waiting: Option<Lease> = None;
-		// The cores this run may spread over beyond its own, as the first threads it marks.
-		let eligible: Vec<usize> = self
-			.cores
-			.iter()
-			.filter(|core| **core != self.core)
-			.map(|core| core[0])
-			.collect();
+		// The first threads of the cores this run may still spread over beyond its own, which its
+		// marker lists.
+		let mut eligible: Vec<usize> = Vec::new();
 		// Whether the last pass found this run the last of a cycle of waiters.
 		let mut stalled = false;
 		let mut pause = Duration::from_millis(10);
@@ -188,6 +192,18 @@ impl Reservation {
 			if spread.cpus.len() >= 2 || self.candidates.len() < 2 || !held {
 				return Ok(spread);
 			}
+			let now: Vec<usize> = self
+				.cores
+				.iter()
+				.map(|core| core[0])
+				.filter(|first| *first != self.core[0] && !skipped.contains(first))
+				.collect();
+			if let Some(waiting) = &waiting
+				&& now != eligible
+			{
+				waiting.publish(&self.core, &now)?;
+			}
+			eligible = now;
 			if waiting.is_none() {
 				eprintln!(
 					"swole: other swole runs lease every other core swole may time on, so waiting for one to \
@@ -506,6 +522,14 @@ fn cycle(dir: &Path, me: usize, eligible: &[usize]) -> Vec<usize> {
 		.into_iter()
 		.filter(|first| reach(*first).contains(&me))
 		.collect();
+	// One that waits on a core outside it gets out when that cycle breaks, which its own runs do.
+	let sink = waiters
+		.iter()
+		.filter(|(first, _)| cycle.contains(first))
+		.all(|(_, list)| list.iter().all(|core| cycle.contains(core)));
+	if !sink {
+		return Vec::new();
+	}
 	cycle.sort_unstable();
 	cycle
 }
@@ -522,7 +546,19 @@ fn open(dir: &Path, core: &[usize], kind: &str) -> Result<File, String> {
 	let failed = |e: std::io::Error| format!("cannot open {}: {e}", path.display());
 	loop {
 		match File::options().read(true).write(true).open(&path) {
-			Ok(file) => return Ok(file),
+			Ok(file) => {
+				// The directory's owner may put a link in a file's place, which a write must not follow.
+				use std::os::unix::fs::MetadataExt;
+				let same = std::fs::symlink_metadata(&path).and_then(|link| {
+					file.metadata()
+						.map(|meta| link.is_file() && (link.dev(), link.ino()) == (meta.dev(), meta.ino()))
+				});
+				return match same {
+					Ok(true) => Ok(file),
+					Ok(false) => Err(format!("{} is no file swole leased", path.display())),
+					Err(e) => Err(failed(e)),
+				};
+			}
 			Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
 			Err(e) => return Err(failed(e)),
 		}
@@ -1013,6 +1049,58 @@ mod tests {
 		assert_eq!(cycle(&leases, 1, &[0]), [0, 1]);
 		// A free core is a way out.
 		assert_eq!(cycle(&leases, 1, &[0, 3]), Vec::<usize>::new());
+	}
+
+	#[test]
+	fn a_cycle_that_waits_on_another_waits_for_that_to_break() {
+		let dir = scratch("cycle-sink");
+		let leases = dir.join("leases");
+		shared(&leases).unwrap();
+		// Cores 0 and 1 wait for each other, core 2 for either of 1 and 3, and core 3 for core 2.
+		let _held = [
+			hold(&leases, 0, Some(&[1])),
+			hold(&leases, 1, Some(&[0])),
+			hold(&leases, 2, Some(&[1, 3])),
+			hold(&leases, 3, Some(&[2])),
+		];
+		assert_eq!(cycle(&leases, 1, &[0]), [0, 1]);
+		assert_eq!(cycle(&leases, 3, &[2]), Vec::<usize>::new());
+		assert_eq!(cycle(&leases, 2, &[1, 3]), Vec::<usize>::new());
+	}
+
+	#[test]
+	fn a_spread_does_not_wait_on_a_core_it_skipped() {
+		let _arms = ARMS.lock().unwrap();
+		let dir = scratch("spread-skipped-cycle");
+		let sys = sys(&dir, 3, 1, "powersave");
+		let leases = dir.join("leases");
+		shared(&leases).unwrap();
+		// A run on core 1 waits for core 2, which the run on core 2 holds and waits on core 1 for.
+		let _one = hold(&leases, 1, Some(&[2]));
+		let two = reserve_in(&sys, &leases, &[0, 1, 2]).unwrap();
+		assert_eq!(two.cpu, 2);
+		// Core 0 is free, but its journal names a policy this run's sysfs view lacks.
+		std::fs::write(
+			leases.join("core0.restore"),
+			"/sys/devices/system/cpu/cpufreq/policy9/scaling_governor\tpowersave\n",
+		)
+		.unwrap();
+		let err = two.spread().err().unwrap();
+		assert!(err.contains("core 2 is the last of them"), "{err}");
+	}
+
+	#[test]
+	fn a_marker_that_is_a_link_is_never_written_through() {
+		let dir = scratch("marker-link");
+		let leases = dir.join("leases");
+		shared(&leases).unwrap();
+		let target = dir.join("unrelated");
+		std::fs::write(&target, "keep").unwrap();
+		std::os::unix::fs::symlink(&target, leases.join("core1.wait")).unwrap();
+		let _lease = Lease::take(&leases, &[1]).unwrap().unwrap();
+		let err = Lease::wait(&leases, &[1], &[0]).err().unwrap();
+		assert!(err.contains("no file swole leased"), "{err}");
+		assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
 	}
 
 	#[test]
