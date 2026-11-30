@@ -1166,11 +1166,12 @@ fn build_target(
 			.find_map(|line| line.strip_prefix("host: ").map(str::to_owned));
 		host.ok_or_else(|| format!("{} -vV names no host", program.display()))
 	};
-	// Cargo's `host-tuple` names its own host's triple, which is `cargo -vV`'s.
+	// Cargo's `host-tuple` names its own host's triple, which is `cargo -vV`'s: the `cargo` on
+	// the `PATH`, the one the build runs, not whatever `CARGO` names.
 	for target in &mut targets {
 		if target == "host-tuple" {
-			let cargo = PathBuf::from(env.get("CARGO").map_or("cargo", String::as_str));
-			*target = host(&cargo, command(&cargo, dir, &["-vV"]))?;
+			let cargo = PathBuf::from("cargo");
+			*target = host(&cargo, command(&cargo, dir, env, &["-vV"]))?;
 		}
 	}
 	targets.sort();
@@ -1216,12 +1217,16 @@ fn rustc_program(dir: &Path, env: &BTreeMap<String, String>, config: &Config) ->
 
 /// What the compiler Cargo builds with prints on stdout for `args`, run in `dir`.
 fn rustc(dir: &Path, env: &BTreeMap<String, String>, config: &Config, args: &[&str]) -> Result<String, String> {
-	command(&rustc_program(dir, env, config), dir, args)
+	command(&rustc_program(dir, env, config), dir, env, args)
 }
 
-/// What `program` prints on stdout for `args`, run in `dir`.
-fn command(program: &Path, dir: &Path, args: &[&str]) -> Result<String, String> {
-	let output = Command::new(program)
+/// What `program` prints on stdout for `args`, run in `dir`, looked up on `env`'s `PATH`.
+fn command(program: &Path, dir: &Path, env: &BTreeMap<String, String>, args: &[&str]) -> Result<String, String> {
+	let mut command = Command::new(program);
+	if let Some(path) = env.get("PATH") {
+		command.env("PATH", path);
+	}
+	let output = command
 		.args(args)
 		.current_dir(dir)
 		.output()
@@ -2170,11 +2175,18 @@ mod tests {
 		use std::os::unix::fs::PermissionsExt;
 		let fixture = Fixture::new(&[]);
 		let mut env = fake_rustc(&fixture, "skylake", &[]);
-		// A Cargo whose host is not its compiler's: the alias is Cargo's.
-		let cargo = fixture.root.join("cargo");
+		// A Cargo whose host is not its compiler's: the alias is the `cargo` on the `PATH`'s, the
+		// one the build runs, and not the one `CARGO` names.
+		let bin = fixture.root.join("bin");
+		std::fs::create_dir(&bin).unwrap();
+		let cargo = bin.join("cargo");
 		std::fs::write(&cargo, "#!/bin/sh\necho 'host: i686-unknown-linux-gnu'\n").unwrap();
 		std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
-		env.insert("CARGO".to_owned(), cargo.to_str().unwrap().to_owned());
+		env.insert("PATH".to_owned(), bin.to_str().unwrap().to_owned());
+		let other = fixture.root.join("other-cargo");
+		std::fs::write(&other, "#!/bin/sh\necho 'host: aarch64-unknown-linux-gnu'\n").unwrap();
+		std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+		env.insert("CARGO".to_owned(), other.to_str().unwrap().to_owned());
 		let args = |target: &str| vec!["--target".to_owned(), target.to_owned()];
 		let config = config(&fixture.dir(), &args("host-tuple"), &env).unwrap();
 		let target = |args: &[String]| build_target(&fixture.dir(), args, &env, &config).unwrap();
