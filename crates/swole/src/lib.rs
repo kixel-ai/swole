@@ -94,9 +94,8 @@ impl IntoIterator for Iterations {
 	}
 }
 
-/// The variable that, set to how many perf counters swole opened on the process before it ran
-/// the target, as `<rdpmc>+<read>`, has the one benchmark `SWOLE_BENCH` names count
-/// its calls with them, and print what they counted.
+/// The counter counts for `SWOLE_BENCH`, in `<rdpmc>+<read>` order for a pass without inheritance.
+/// Inherited passes read the sum of both groups with `read()`.
 const COUNTERS: &str = "SWOLE_COUNTERS";
 
 /// The variable that, set to `1` beside `SWOLE_COUNTERS`, says every thread of the process
@@ -430,9 +429,9 @@ fn same_release(runner: Option<std::ffi::OsString>) -> Result<(), String> {
 	};
 	Err(format!(
 		"this benchmark target was built with swole's harness {harness}, but {runner} runs it, and the two \
-		 must come from the same release: install the runner it was built for with `cargo install cargo-swole \
-		 --version {harness}`, or change the workspace's `swole` requirement to the runner's version \
-		 (`cargo update -p swole` cannot move an exact pin)"
+		 must come from the same release. For Git builds, use the same revision for both. For registry \
+		 builds, install the matching runner with `cargo install cargo-swole --version {harness}` or change \
+		 the workspace's `swole` requirement to the runner's version (`cargo update -p swole` cannot move an exact pin)"
 	))
 }
 
