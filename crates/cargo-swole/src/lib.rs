@@ -403,6 +403,12 @@ pub(crate) struct Job {
 }
 
 impl Job {
+	/// Whether swole's harness runs it with `SWOLE_BENCH` naming its benchmark, which then says
+	/// whether another thread ran beside it: CodSpeed's crates and a program say nothing.
+	pub(crate) fn watched(&self) -> bool {
+		self.expect.is_some() && !self.codspeed
+	}
+
 	/// A new command that launches the job as its own does, so a job can run more than once.
 	pub(crate) fn command(&self) -> Command {
 		let mut command = Command::new(self.command.get_program());
@@ -855,16 +861,13 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	}
 	// A job beside whose benchmarks other threads ran counts again, its samples' spread
 	// standing for what the scheduler moves: natively, with counters every thread inherits.
-	// Under Valgrind, so does one whose threads swole cannot see: CodSpeed's, a program's,
-	// whose harness no `SWOLE_BENCH` watches, and one whose harness is too old to say.
+	// Under Valgrind, so does one whose threads swole cannot see: CodSpeed's, and a program's,
+	// whose harness no `SWOLE_BENCH` watches.
 	// Each job repeated, with the names its first round measured.
 	let again: Vec<(&Job, Vec<&String>)> = jobs
 		.iter()
 		.zip(&first)
-		.filter(|(job, found)| {
-			found.iter().any(|found| found.threaded)
-				|| valgrind && (job.codspeed || job.expect.is_none() || found.iter().any(|found| !found.watched))
-		})
+		.filter(|(job, found)| found.iter().any(|found| found.threaded) || valgrind && !job.watched())
 		.map(|(job, found)| {
 			let mut names: Vec<&String> = found.iter().map(|found| &found.name).collect();
 			names.sort_unstable();
@@ -993,9 +996,8 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 				unpinned.push(format!("{name}: its measured call {}", reads.join(", and ")));
 			}
 			// swole's harness says when it measures, so the trace can tell a read inside the count;
-			// one too old to say would pass every read as setup's.
-			let harness = job.expect.is_some() && !job.codspeed;
-			if taken.len() == 1 && harness && !trace.window {
+			// without that every read would pass as setup's.
+			if taken.len() == 1 && job.watched() && !trace.window {
 				unwatched.push(name.clone());
 			}
 			let build = &job.build;
@@ -1019,9 +1021,8 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		.collect();
 	if !unwatched.is_empty() {
 		return Err(format!(
-			"{}\nnever said which call it measured, as a swole harness older than the runner does, so swole cannot \
-			 tell whether its count read the environment or files: update the swole dev-dependency to the runner's \
-			 version",
+			"{}\nnever said which call it measured, so swole cannot tell whether its count read the environment or \
+			 files",
 			unwatched.join("\n")
 		));
 	}
@@ -1347,8 +1348,6 @@ struct Found {
 	count: u64,
 	/// Whether the process had another thread beside it.
 	threaded: bool,
-	/// Whether its harness said whether it had, as one too old to watch does not.
-	watched: bool,
 	/// The loaded libc identity reported by the benchmark process on Linux.
 	libc: Option<String>,
 	/// Every measure of it, its count's among them.
@@ -1491,7 +1490,7 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 				(Some(name), 1) if readings[0].name == *name => readings.remove(0),
 				(_, 0) => {
 					return Err(format!(
-						"{label} printed no perf count: its swole harness is older than quick; its output is in {}",
+						"{label} printed no perf count; its output is in {}",
 						dir.display()
 					));
 				}
@@ -1505,14 +1504,7 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 				}
 			};
 			// The calling thread's counters missed the other thread, so every pass counts again,
-			// with counters every thread inherits, which a harness too old to says it cannot.
-			if reading.threaded && !every_thread && !reading.inherits {
-				return Err(format!(
-					"{}: another thread ran beside a counted call, whose work the calling thread's counters miss, and its \
-					 swole harness is too old to count every thread: upgrade it, or count it with sim",
-					reading.name
-				));
-			}
+			// with counters every thread inherits.
 			if reading.threaded && !every_thread {
 				every_thread = true;
 				continue 'count;
@@ -1562,7 +1554,6 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 		count,
 		// Counted by every thread once one ran, so sampled however this run went.
 		threaded: every_thread,
-		watched: true,
 		libc,
 		details,
 		throughput: throughput.flatten(),
@@ -1700,8 +1691,7 @@ fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str) -> Measured {
 		// swole's own.
 		recorded::distinct(&benchmark.name, &details)?;
 		measured.push(Found {
-			threaded: threads.get(&benchmark.name) == Some(&true),
-			watched: threads.contains_key(&benchmark.name),
+			threaded: threads.contains(&benchmark.name),
 			throughput: declared.get(&benchmark.name).copied(),
 			name: benchmark.name,
 			count: benchmark.costs.ir(),

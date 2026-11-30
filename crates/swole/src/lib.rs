@@ -55,14 +55,9 @@ const PROFILE: &str = "SWOLE_PROFILE";
 
 /// What a timed run prints before its first sample, when it profiles as `SWOLE_PROFILE` asks,
 /// with what its clock brackets: `sample`, a sample's calls at once, `call`, each call alone, or
-/// `own`, each run of a benchmark that times itself; one too old to prints nothing.
+/// `own`, each run of a benchmark that times itself. Every window but `own` starts the events
+/// inside the harness's clock and stops them there, so what they record lies within its time.
 const PROFILES: &str = "swole profiles ";
-
-/// What a timed run prints, alone on a line, after `PROFILES`, when the harness's clock starts
-/// before a profile's events and stops after them, so all they record lies within its time; one
-/// too old to prints nothing. A line of its own, so a runner that predates it still reads
-/// `PROFILES` alone.
-const INSIDE: &str = "swole profile inside clock";
 
 /// What a run prints before a value a benchmark's [`Counter`] recorded over a call, or over a
 /// sample's calls, the counter's name, and the benchmark's name, a line for each counter added to.
@@ -117,25 +112,17 @@ const COUNTED_CALLS: u64 = 64;
 /// calls, or over each sample's, from `getrusage`.
 const RUSAGE: &str = "swole rusage ";
 
-/// What a timed run prints before the nanoseconds of wall clock its `swole rusage` line covers,
-/// which an older swole reads as the benchmark's own output.
+/// What a timed run prints before the nanoseconds of wall clock its `swole rusage` line covers.
 #[cfg(all(unix, target_pointer_width = "64"))]
 const WALL: &str = "swole wall ";
 
 /// What a run swole measures prints before the name of a benchmark beside which the process had
-/// another thread.
+/// another thread; a benchmark it names none for ran alone.
 const THREADED: &str = "swole threaded ";
-
-/// What a run swole measures prints before the name of a benchmark beside which the process had
-/// no other thread, so swole tells a harness that watched from one too old to.
-const ALONE: &str = "swole alone ";
 
 /// What a run swole measures natively prints before the benchmark process's loaded libc identity.
 const LIBC: &str = "swole libc ";
 
-/// What a run swole measures natively prints, alone on a line, to say it counts with counters
-/// every thread inherits when `SWOLE_INHERIT` asks, so swole never asks a harness too old to.
-const INHERITS: &str = "swole inherits";
 /// The variable that, set to `1`, has the one benchmark `SWOLE_BENCH` names call once with swole's
 /// allocation interposer counting over the call, and print what it counted.
 const HEAP: &str = "SWOLE_HEAP";
@@ -147,7 +134,7 @@ const ALLOCS: &str = "swole allocs ";
 
 /// What a count of heap allocations prints, beside [`ALLOCS`], before the bytes the call allocated
 /// less every byte it freed, and the benchmark's name, when the interposer keeps them: a line of
-/// its own, since a name may hold spaces, so a runner that predates it ignores it.
+/// its own, since a name may hold spaces.
 const RETAINED: &str = "swole retained ";
 
 #[cfg(target_os = "linux")]
@@ -265,10 +252,6 @@ fn run() -> Result<(), String> {
 		let mut first = throughput.unwrap_or_default();
 		if profiled {
 			first.push_str(&format!("\n{PROFILES}{}", sampler.window()));
-			// A benchmark that times itself has no clock of the harness's to start them inside.
-			if !sampler.self_timed() {
-				first.push_str(&format!("\n{INSIDE}"));
-			}
 		}
 		return serve(&name, sampler, first, std::io::stdin().lock(), std::io::stdout(), true);
 	}
@@ -361,12 +344,9 @@ fn run() -> Result<(), String> {
 		};
 		if counting && let Some(libc) = libc()? {
 			record(format_args!("{LIBC}{libc}"))?;
-			record(format_args!("{INHERITS}"))?;
 		}
-		match watch.threaded {
-			Some(true) => record(format_args!("{THREADED}{name}"))?,
-			Some(false) => record(format_args!("{ALONE}{name}"))?,
-			None => {}
+		if watch.threaded == Some(true) {
+			record(format_args!("{THREADED}{name}"))?;
 		}
 		if let Some(usage) = watch.usage {
 			record(format_args!("{RUSAGE}{usage}"))?;
@@ -385,9 +365,7 @@ fn run() -> Result<(), String> {
 				"{ALLOCS}{} {} {} {name}",
 				allocs.count, allocs.bytes, allocs.peak
 			))?;
-			if let Some(retained) = allocs.retained {
-				record(format_args!("{RETAINED}{retained} {name}"))?;
-			}
+			record(format_args!("{RETAINED}{} {name}", allocs.retained))?;
 		}
 		if let Some(values) = watch.counted {
 			let values: Vec<String> = values.iter().map(u64::to_string).collect();
@@ -591,8 +569,8 @@ fn serve(
 		let nanos = sampler.time(iterations);
 		let values = recorded::values();
 		recorded::check().map_err(|err| format!("{name}: {err}"))?;
-		// What the process used, and over how long, goes before the sample's line, which an older
-		// swole waits for, reading what precedes it as the benchmark's own output.
+		// What the process used, and over how long, goes before the sample's line, which ends what
+		// the runner reads of a sample.
 		#[cfg(all(unix, target_pointer_width = "64"))]
 		let used = {
 			// Both ends together, so no delay between them counts in one and not the other.
@@ -613,7 +591,7 @@ fn serve(
 		let throughput = std::mem::take(&mut throughput);
 		let libc_line = if watch_threads && !reported_libc {
 			reported_libc = true;
-			libc()?.map_or_else(String::new, |libc| format!("\n{LIBC}{libc}\n{INHERITS}"))
+			libc()?.map_or_else(String::new, |libc| format!("\n{LIBC}{libc}"))
 		} else {
 			String::new()
 		};
@@ -1835,9 +1813,8 @@ mod tests {
 			.collect();
 		#[cfg(all(unix, target_pointer_width = "64"))]
 		{
-			// What the process used over each sample comes first, so an older swole reads it as the
-			// benchmark's own output; a benchmark's own timer covers less than the sample, so no
-			// wall clock comes with it.
+			// What the process used over each sample comes before its line; a benchmark's own timer
+			// covers less than the sample, so no wall clock comes with it.
 			assert_eq!(lines.len(), 4, "{out}");
 			assert_eq!([lines[1], lines[3]], ["swole sample 10", "swole sample 40"]);
 			for usage in [lines[0], lines[2]] {

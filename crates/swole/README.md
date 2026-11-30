@@ -205,11 +205,10 @@ With `SWOLE_PROFILE=1` beside `SWOLE_TIME`, on Linux, it starts every perf event
 the process with a `prctl` just after its clock starts and stops them just before the clock stops,
 around the calls of a sample or each call its clock brackets alone, so all they record lies within
 the time, or around each call of a benchmark that times itself. Before its first sample it prints
-`swole profiles <window>`, then, unless the benchmark times itself, `swole profile inside clock`
-alone on a line, so swole samples or traces what a time holds and nothing else, and knows a
-harness too old to: one that toggled the events outside its clock has no trace. The window says
-what its clock brackets: `sample`, a sample's calls at once, `call`, each call alone, or `own`,
-each run of a benchmark that times itself, whose calls may hold work its time leaves out.
+`swole profiles <window>`, so swole samples or traces what a time holds and nothing else. The
+window says what its clock brackets: `sample`, a sample's calls at once, `call`, each call alone,
+or `own`, each run of a benchmark that times itself, whose calls may hold work its time leaves
+out, so swole names no functions or waits for it.
 
 Under Valgrind with `--instr-atstart=no`, as swole runs it, each case's count is
 everything its call executes on every thread, between `ZERO_STATS` and
@@ -227,9 +226,9 @@ setup instead.
 
 Run by swole, it prints `swole threaded <name>` for a case beside which the process had another
 thread: one there when its call started or ended, or, under swole's preload or its macOS
-interposer, one its call started;
-and `swole alone <name>` for any other, so swole counts a case again under Valgrind when a harness
-too old to watch says neither.
+interposer, one its call started. A case it names no thread for ran alone, so swole counts a case
+again under Valgrind only when it names one, or when the program is CodSpeed's or a `--program`,
+whose threads swole cannot see.
 
 With `SWOLE_COUNTERS` set to how many Linux perf counters swole opened on the process before it
 ran the target, as `<rdpmc>+<read>`, it starts them all after the case's setup and reads the
@@ -244,9 +243,7 @@ such a case, which it reads no counters of, swole counts again with `SWOLE_INHER
 `SWOLE_COUNTERS`: counters every thread inherits, which the kernel maps no page for, so the harness
 starts and stops them around each call with the same `prctl`s, reads none in user space, and
 reads each once after the last call with `read()`, every thread's count summed. Measured natively
-on Linux, it prints `swole inherits` beside its `swole libc` line, so swole asks that only of a
-harness that can. It
-then prints a `swole rusage` line of what the process used over the call and
+on Linux, it prints its `swole libc` line first. It then prints a `swole rusage` line of what the process used over the call and
 `swole counted <value>... <name>`, each counter's value in the order swole opened them, before
 `swole ran <name>`. The benchmark itself needs no privilege: swole opens the counters with its
 own. `swole quick` sets no `SWOLE_ITERATIONS` (counting one call after a single uncounted one). `swole bench` sets
