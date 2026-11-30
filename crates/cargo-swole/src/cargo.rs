@@ -1095,9 +1095,10 @@ fn same_release(harness: Option<&str>) -> Result<(), String> {
 		),
 	};
 	Err(format!(
-		"it was built with {harness} but swole {runner} runs it, and the two must come from the same release: \
-		 change the workspace's `swole` requirement to \"={runner}\" (`cargo update -p swole` cannot move an exact \
-		 pin), or install the runner it was built for with `cargo install cargo-swole --version {install}`"
+		"it was built with {harness} but swole {runner} runs it, and the two must come from the same release. \
+		 For Git builds, use the same revision for both. For registry builds, change the workspace's `swole` \
+		 requirement to \"={runner}\" (`cargo update -p swole` cannot move an exact pin) or install the matching \
+		 runner with `cargo install cargo-swole --version {install}`"
 	))
 }
 
