@@ -10,12 +10,9 @@ const PROC_PIDTASKINFO: c_int = 4;
 const TASKINFO: usize = 96;
 const THREADNUM: usize = 84;
 
-const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
-
 unsafe extern "C" {
 	fn getpid() -> c_int;
 	fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *mut c_void, size: c_int) -> c_int;
-	fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
 }
 
 /// How many threads the process has now.
@@ -39,16 +36,4 @@ pub fn threads() -> Result<usize, String> {
 	}
 	let threads = i32::from_ne_bytes(info[THREADNUM..THREADNUM + 4].try_into().expect("four bytes"));
 	Ok(threads.max(1) as usize)
-}
-
-/// How many threads swole's interposer saw the process start, or `None` without it.
-pub fn started() -> Option<u64> {
-	static STARTED: std::sync::OnceLock<Option<extern "C" fn() -> u64>> = std::sync::OnceLock::new();
-	let started = *STARTED.get_or_init(|| {
-		// SAFETY: the name is a C string; RTLD_DEFAULT searches every loaded image.
-		let symbol = unsafe { dlsym(RTLD_DEFAULT, c"swole_threads_started".as_ptr()) };
-		// SAFETY: the interposer defines the symbol as a function of this signature.
-		(!symbol.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, extern "C" fn() -> u64>(symbol) })
-	});
-	started.map(|f| f())
 }
