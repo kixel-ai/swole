@@ -751,24 +751,68 @@ pub(crate) fn cache() -> Result<PathBuf, String> {
 }
 
 /// Valgrind on swole's own `PATH`, found once, so the fingerprint and every count run
-/// the same one even when a job's environment sets another `PATH`.
+/// the same one even when a job's environment sets another `PATH`. Fails unless it is
+/// new enough, so no launch can skip the check.
 pub(crate) fn valgrind_path() -> Result<&'static Path, String> {
-	static PATH: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
-	PATH.get_or_init(|| {
-		use std::os::unix::fs::PermissionsExt;
-		let path = std::env::var_os("PATH").unwrap_or_default();
-		std::env::split_paths(&path)
-			.map(|dir| dir.join("valgrind"))
-			.find(|file| {
-				file.metadata()
-					.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-			})
-			.ok_or_else(|| "valgrind is not on PATH".to_owned())
+	found_valgrind().map(|(path, _)| path.as_path())
+}
+
+/// What the Valgrind [`valgrind_path`] names prints for `--version`, trimmed.
+pub(crate) fn valgrind_version() -> Result<&'static str, String> {
+	found_valgrind().map(|(_, version)| version.as_str())
+}
+
+fn found_valgrind() -> Result<&'static (PathBuf, String), String> {
+	static VALGRIND: std::sync::OnceLock<Result<(PathBuf, String), String>> = std::sync::OnceLock::new();
+	VALGRIND
+		.get_or_init(|| {
+			use std::os::unix::fs::PermissionsExt;
+			let path = std::env::var_os("PATH").unwrap_or_default();
+			let file = std::env::split_paths(&path)
+				.map(|dir| dir.join("valgrind"))
+				.find(|file| {
+					file.metadata()
+						.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+				})
+				.ok_or_else(|| "valgrind is not on PATH".to_owned())?;
 			// Absolute, since jobs run in directories of their own.
-			.and_then(|file| std::path::absolute(&file).map_err(|e| format!("cannot resolve {}: {e}", file.display())))
-	})
-	.as_deref()
-	.map_err(Clone::clone)
+			let file = std::path::absolute(&file).map_err(|e| format!("cannot resolve {}: {e}", file.display()))?;
+			let out = Command::new(&file)
+				.arg("--version")
+				.output()
+				.map_err(|e| format!("cannot run {} --version: {e}", file.display()))?;
+			if !out.status.success() {
+				return Err(format!(
+					"{} --version failed ({}): {}",
+					file.display(),
+					out.status,
+					String::from_utf8_lossy(&out.stderr)
+				));
+			}
+			let version = String::from_utf8(out.stdout)
+				.map_err(|_| format!("{} --version printed something not UTF-8", file.display()))?
+				.trim()
+				.to_owned();
+			supported(&version)?;
+			Ok((file, version))
+		})
+		.as_ref()
+		.map_err(Clone::clone)
+}
+
+/// Fails with what to do unless `version`, as `valgrind --version` prints it, is 3.20 or later,
+/// which added the `--enable-debuginfod` option every launch passes.
+fn supported(version: &str) -> Result<(), String> {
+	let found = version.strip_prefix("valgrind-").and_then(|v| {
+		let mut parts = v.split('.').map(|part| part.parse::<u32>().ok());
+		Some((parts.next()??, parts.next()??))
+	});
+	match found {
+		Some(found) if found >= (3, 20) => Ok(()),
+		_ => Err(format!(
+			"{version} is not supported: swole needs Valgrind 3.20 or later; install a newer one on PATH"
+		)),
+	}
 }
 
 /// Counts the benchmarks in `dir` with `counter`: builds them, then runs each job. When
@@ -1844,6 +1888,16 @@ fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str) -> Measured {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn needs_the_valgrind_that_turns_debuginfod_off() {
+		for old in ["valgrind-3.18.1", "valgrind-3.19.0", "valgrind", ""] {
+			assert!(supported(old).unwrap_err().contains("3.20 or later"), "{old}");
+		}
+		for new in ["valgrind-3.20.0", "valgrind-3.27.1", "valgrind-4.0.0.SVN"] {
+			supported(new).unwrap();
+		}
+	}
 
 	#[test]
 	fn a_ratio_some_sample_leaves_undefined_drops_but_a_counter_fails() {
