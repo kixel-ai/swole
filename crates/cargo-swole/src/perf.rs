@@ -14,7 +14,7 @@ use std::path::Path;
 /// The variable that tells a harness target how many counters swole opened on it.
 pub const COUNTERS: &str = "SWOLE_COUNTERS";
 
-/// The variable that has a harness target call its benchmark this many times, each call counted.
+/// The post-warm-up iteration count. The `swole calls` record gives the number the counters cover.
 pub const ITERATIONS: &str = "SWOLE_ITERATIONS";
 
 /// The variable that tells a harness target every thread inherits the counters swole opened.

@@ -51,6 +51,7 @@ mod heap;
 mod inputs;
 mod inspect;
 mod metrics;
+mod noise;
 #[cfg_attr(
 	not(target_os = "linux"),
 	allow(dead_code, reason = "elsewhere it only says the host traces nothing")
@@ -91,10 +92,11 @@ usage: swole quick [<base>] [options] [-- cargo bench args...]
        swole list [-- cargo bench args...]
        swole fingerprint quick|sim|bench
 
-quick counts each benchmark once, natively, with this host's perf counters; sim counts each
-under Valgrind, the same on any host that shares its fingerprint; bench times each by wall clock,
-with every perf counter this host allows. With <base>, a commit, each measures <base> too, in
-a worktree of its own under ~/.cache/swole, and prints each change.
+quick counts each benchmark once, natively, with this host's perf counters, and with <base>
+again to learn its noise; sim counts each under Valgrind, the same on any host that shares its
+fingerprint; bench times each by wall clock, with every perf counter this host allows. With
+<base>, a commit, each measures <base> too, in a worktree of its own under ~/.cache/swole, and
+prints each change.
 
 inspect runs one benchmark under Valgrind (Linux, with objdump) and prints its hottest source
 lines and functions, each function's code size, and annotated disassembly, or with <base> what
@@ -107,7 +109,7 @@ says quick. It assumes the history crosses from good to bad once.
 
 Benchmarks are the Cargo workspace's, written with swole's harness, or for sim, CodSpeed's
 compatibility crates, unless --program names them. list builds them and prints each one's
-name a line, as --benchmarks reads them, without running any.
+name a line, as --benchmarks reads them. CodSpeed targets run their benchmarks to list them.
 
 options:
   --benchmarks <file>  measure only the benchmarks it names, one a line; any it names that no
@@ -116,7 +118,7 @@ options:
                        rest, failing only when none is there, as a bisect step needs (no <base>)
   --out <file>         write the headline measures as Kixel Quest's metrics.json: instructions
                        for quick, instructions and estimated cycles for sim, time for bench,
-                       each beside its heap allocations (sim and quick: no <base>)
+                       with heap allocations and recorded counts (sim and quick: no <base>)
   --report <file>      write every measure of every benchmark as JSON
   --no-cache           measure every benchmark fresh, and keep nothing (quick and sim reuse a
                        result whose executable, libraries, launch, and everything its processes
@@ -218,7 +220,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 					eprintln!("swole: wrote {}", out.display());
 				}
 				if let Some(report) = &options.report {
-					metrics::report(&counts, None, &counter, None).write(report)?;
+					metrics::report(&counts, None, &counter, None, None).write(report)?;
 					eprintln!("swole: wrote {}", report.display());
 				}
 				Ok(())
@@ -470,6 +472,8 @@ pub(crate) struct Counts {
 	pub spread: BTreeMap<String, (u64, u64)>,
 	/// The benchmarks beside which the process had other threads.
 	pub threaded: BTreeSet<String>,
+	/// The benchmarks whose count is a kept result of an earlier run, not measured by this one.
+	pub reused: BTreeSet<String>,
 	/// Every measure of each benchmark, the headline's among them, each the median of its samples
 	/// with their least and most when it took several.
 	pub details: BTreeMap<String, Vec<Measure>>,
@@ -498,6 +502,7 @@ impl Counts {
 			counts: BTreeMap::new(),
 			spread: BTreeMap::new(),
 			threaded: BTreeSet::new(),
+			reused: BTreeSet::new(),
 			details: BTreeMap::new(),
 			functions: BTreeMap::new(),
 			sites: BTreeMap::new(),
@@ -820,14 +825,19 @@ fn supported(version: &str) -> Result<(), String> {
 /// Counts the benchmarks in `dir` with `counter`: builds them, then runs each job. When
 /// `strict`, a wanted benchmark `dir` lacks fails it; a compare checks that across both trees.
 pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: bool) -> Result<Counts, String> {
+	let (dir, jobs) = prepare(dir, options, counter)?;
+	measure_jobs(&dir, &jobs, options, counter, strict)
+}
+
+/// The jobs of the benchmarks in `dir`: builds them and lists what each runs, for
+/// [`measure_jobs`] to count as often as it is asked, without building or listing them again.
+pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Result<(PathBuf, Vec<Job>), String> {
 	// Absolute, since each job runs in a directory of its own choosing.
-	let dir = &dir
+	let dir = dir
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-	let valgrind = matches!(counter.kind, CounterKind::Valgrind(_));
-	let preload = if valgrind { preload::sim()? } else { preload::install()? };
-	fits(&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?)?;
-	let mut jobs = if options.programs.is_empty() {
+	let dir = &dir;
+	let jobs = if options.programs.is_empty() {
 		cargo::jobs(dir, &cargo::Build { args: &options.cargo })?
 	} else {
 		if let Some(build) = &options.build {
@@ -859,6 +869,22 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 			job.label
 		));
 	}
+	Ok((dir.clone(), jobs))
+}
+
+/// Counts the benchmarks of `jobs`, from [`prepare`] in `dir`, that `options` wants. When
+/// `strict`, a wanted benchmark none has fails it.
+pub(crate) fn measure_jobs(
+	dir: &Path,
+	jobs: &[Job],
+	options: &Options,
+	counter: &Counter,
+	strict: bool,
+) -> Result<Counts, String> {
+	let valgrind = matches!(counter.kind, CounterKind::Valgrind(_));
+	let preload = if valgrind { preload::sim()? } else { preload::install()? };
+	fits(&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?)?;
+	let mut jobs: Vec<&Job> = jobs.iter().collect();
 	if let Some(wanted) = &options.benchmarks {
 		// Where every job names its benchmark, a name none has fails before any runs.
 		if strict && jobs.iter().all(|job| job.expect.is_some()) {
@@ -904,7 +930,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		.iter()
 		.zip(&reused)
 		.filter(|(_, hit)| hit.is_none())
-		.map(|(job, _)| job)
+		.map(|(job, _)| *job)
 		.collect();
 	// The first round also counts each harness benchmark's allocations, in a pass of its own
 	// beside its count, with the same randomness and clock.
@@ -925,8 +951,10 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	let mut first: Vec<Vec<Found>> = Vec::new();
 	// What to keep of each fresh result, once every check of the run passes.
 	let mut kept: Vec<reuse::Prepared> = Vec::new();
+	let mut reused_names: BTreeSet<String> = BTreeSet::new();
 	for (hit, plan) in reused.iter_mut().zip(plans) {
 		if let Some(hit) = hit.take() {
+			reused_names.insert(hit.name.clone());
 			first.push(vec![hit]);
 			continue;
 		}
@@ -959,6 +987,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		}
 	}
 	let mut counts = Counts::none(counter);
+	counts.reused = reused_names;
 	// Each count's benchmark and loaded libc, every round's, which one fingerprint must cover.
 	let mut libcs: Vec<(String, Option<String>)> = first
 		.iter()
@@ -1003,7 +1032,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		.map(|(job, found)| {
 			let mut names: Vec<&String> = found.iter().map(|found| &found.name).collect();
 			names.sort_unstable();
-			(job, names)
+			(*job, names)
 		})
 		.collect();
 	let repeated: Vec<&Job> = again.iter().map(|(job, _)| *job).collect();
