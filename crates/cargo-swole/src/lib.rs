@@ -419,6 +419,8 @@ pub(crate) struct Job {
 	codspeed: bool,
 	/// Each variable its build read, as [`inputs::Units::env`] names it.
 	build: BTreeSet<String>,
+	/// Each directory whose paths belong to the checkout or the build, not the host.
+	owned: BTreeSet<PathBuf>,
 	/// The rustflags the host gave its build, which its count depends on, none for a program
 	/// built elsewhere.
 	rustflags: fingerprint::HostFlags,
@@ -889,6 +891,7 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 				expect: None,
 				codspeed: false,
 				build: BTreeSet::new(),
+				owned: BTreeSet::new(),
 				rustflags: fingerprint::HostFlags::default(),
 			})
 			.collect()
@@ -1196,13 +1199,18 @@ pub(crate) fn measure_jobs(
 				unwatched.push(name.clone());
 			}
 			let build = &job.build;
+			let outside: Vec<&Path> = std::iter::once(dir)
+				.chain(job.owned.iter().map(PathBuf::as_path))
+				.collect();
 			counts.files.insert(name.clone(), trace.files(dir));
+			let host = trace.host(&outside);
 			counts.env.insert(
 				name.clone(),
 				inputs::Env {
 					run: trace.env,
 					first: trace.first,
 					build: build.clone(),
+					host,
 				},
 			);
 		}
