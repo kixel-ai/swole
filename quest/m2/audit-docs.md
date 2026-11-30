@@ -19,4 +19,4 @@ Run the `docs` audit: `quest audit docs` prints what it checks, what each findin
 
 ## Required
 
-- [After m0](/quest/m1/README.md) - runs once per milestone
+- [m1](/quest/m1/README.md) - runs once per milestone
