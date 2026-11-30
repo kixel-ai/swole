@@ -64,12 +64,16 @@ or the environment strips, and so override the environment's own `-Cdebuginfo` a
 The name is the one mbx's `share_workspace_root` gives the workspace, so a host with it and one
 without build the same bytes. Cargo takes rustflags from one source and ignores the rest, so
 these join the first that sets any: `CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS`, or else what Cargo's
-configuration gives the build's target, merged as Cargo does: every `target.<triple>.rustflags`
-and matching `target.'cfg(..)'.rustflags` (the triple's, then the cfgs' in key order), else
-`build.rustflags`, each list joined across the config files from Cargo's home up, their includes,
-the environment's `CARGO_BUILD_RUSTFLAGS` and `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`, and each
-`--config`. A configured `-C link-arg=-fuse-ld=mold` passes through, whole. The target is
-`--target`, `build.target`, or the host's, and a build for more than one is refused, as is the
+configuration gives the build, which swole asks Cargo for rather than merging itself: where a
+config file, `CARGO_BUILD_RUSTFLAGS`, or `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` sets rustflags, one
+`cargo check` of a throwaway crate in the build directory, with the build's `--config`s and
+`--target`s, reports what Cargo hands its build script for each target (its `CARGO_ENCODED_RUSTFLAGS`,
+`CARGO_CFG_TARGET_FEATURE`, and `RUSTC`), so the files, their includes, `cfg()` keys, the
+environment's keys, `build.target`, and each `--config` resolve as Cargo resolves them, whichever
+Cargo the toolchain pins. It costs a fraction of a second (0.1 to 0.4 s measured), only where rustflags are set. A configured
+`-C link-arg=-fuse-ld=mold` passes through, whole, and the crate's build script links with the
+flags the real build's own would, so a flag Cargo cannot build with fails the probe as it fails
+the build. A build whose targets get different flags is refused, since one set goes to every target, as is the
 unstable `host` config's rustflags, which swole would not merge. Where nothing sets rustflags, these are the only flags.
 Each target lists its benchmarks first: a harness target by evaluating their args without running
 a setup or a call (`SWOLE_LIST=1`), one of CodSpeed's crates by running each once natively.
@@ -294,7 +298,7 @@ the benchmarks inherit it, the benchmark processes' mapped libc (by ELF build ID
 `valgrind --version`, the library directory Valgrind adds to the guest's
 `LD_PRELOAD`, the preload's bytes, the
 [simulation](#simulated-cycles)'s options and cycle model, and the rustflags the environment or
-Cargo's configuration gave the build, merged as above and not swole's own (nor mbx's remap of
+Cargo's configuration gave the build, as above and not swole's own (nor mbx's remap of
 a checkout's path to `${workspace}`, which builds the bytes swole's does), and where they set a
 `target-cpu` or `target-feature`, what `rustc` resolves them to (the CPU `native` names and the
 target features enabled), since `rustc` reads the real CPU where Valgrind's CPUID hides some of

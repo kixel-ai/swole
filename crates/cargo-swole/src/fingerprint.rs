@@ -550,7 +550,8 @@ mod tests {
 		let unspaced = flags(&["-Ctarget-cpu=native", "-Cdebuginfo=0"]);
 		// The same flags resolve differently on a host whose real CPU has other features, which
 		// Valgrind's CPUID can hide.
-		let resolved = |features: &[&str]| Fingerprint::fixture().with_rustflags(&given(&["-Ctarget-cpu=native"], features));
+		let resolved =
+			|features: &[&str]| Fingerprint::fixture().with_rustflags(&given(&["-Ctarget-cpu=native"], features));
 		let avx512 = resolved(&["target-cpu=icelake-server", "target_feature=\"avx512f\""]);
 		let avx2 = resolved(&["target-cpu=icelake-server", "target_feature=\"avx2\""]);
 		assert_ne!(avx512.label(), avx2.label());
