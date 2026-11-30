@@ -23,6 +23,6 @@ The admin bypass of `main`'s rulesets is for emergencies.
 # Releasing
 
 A release is a PR that bumps `version` in the workspace's `Cargo.toml` and the exact `swole-macros` pin in `crates/swole/Cargo.toml` with it.
-Once it lands, dispatch `.github/workflows/release.yml` on `main` (`gh workflow run release.yml --ref main`), which publishes `swole-macros`, `swole`, and `cargo-swole` at that version to crates.io.
-Every run skips what is already published, so to finish a failed release, dispatch a new run rather than re-running its failed jobs, which reuse the old run's list of crates to publish.
+Once it lands, `.github/workflows/release.yml` runs on that push to `main` and publishes `swole-macros`, `swole`, and `cargo-swole` at that version to crates.io; a push that bumps nothing publishes nothing.
+Every run skips what is already published, so to finish a failed release, dispatch a new run (`gh workflow run release.yml --ref main`) rather than re-running its failed jobs, which reuse the old run's list of crates to publish.
 crates.io trusts only that workflow, in its `crates-io` environment, which only `main` may deploy to.

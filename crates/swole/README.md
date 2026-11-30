@@ -6,13 +6,13 @@ parallel, and times by wall clock, alone or paired with a base commit's, for Kix
 benchmark written for it needs neither Criterion nor CodSpeed's crates.
 
 Add this to `Cargo.toml` and put the Rust code below in `benches/example.rs`. Use a runner and
-harness from the same release. For Git builds, use the revision in the
-[runner installation example](../../README.md). Update both revisions when upgrading. The
-runner's version check compares crate versions, so two Git revisions sharing a version can pass it.
+harness from the same release: install the [runner](../../README.md) with
+`cargo install --locked cargo-swole`, and upgrade both together. It refuses a harness whose
+version differs from its own.
 
 ```toml
 [dev-dependencies]
-swole = { git = "https://github.com/kixel-ai/swole", rev = "aabc67aa5cbdac7328ecf593c1334d0b02b3bb0f" }
+swole = "0.1"
 
 [[bench]]
 name = "example"
