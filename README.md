@@ -507,7 +507,7 @@ inputs built between calls take far longer. A benchmark takes samples after a fi
 median per call, which the samples a preemption spoiled cannot move. It stops them
 once the interval around that median is tight, within about 2% either way, checked after 10
 samples and each doubling of them, but not before they have taken 100 ms, nor after they have taken
-3 s, nor with fewer than ten. It reports no interval: load that slows many samples in a row makes them no
+3 s, nor with fewer than ten, and a benchmark whose first ten take a second stops there. It reports no interval: load that slows many samples in a row makes them no
 independent evidence of it, so one would look far tighter than a repeat run bears out. A target
 written with CodSpeed's crates fails the run: only a count measures those. The run's processes are neither padded nor shimmed for randomness or time, so their randomness,
 clock, and addresses are the host's own.
@@ -768,7 +768,7 @@ enter no fingerprint: they are the benchmark's output, as its instructions are.
 - `quick` reads them from its counting call, in each pass's process: exact when the passes agree,
   else their median with their least and most (`~`).
 - `bench` reads each timed sample's total over its calls, a call's share each, and reports each
-  side's median with its 95% interval, never as exact, since native counts can move. A paired run
+  side's median with its interval, never as exact, since native counts can move. A paired run
   pairs them, and their shares of a byte or an item, as it pairs times: the change is the median of
   each pair's head over base with its interval, or, where a base sample counted none, the change of
   the medians, marked within or beyond their intervals.
