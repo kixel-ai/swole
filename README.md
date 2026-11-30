@@ -11,9 +11,7 @@ tree:
   third-party service in the loop. It replaces CodSpeed's runner over the benchmarks as they are
   written for it.
 - `swole quick`, an agent's local spot-check, counts them [natively](#quick), once each, with
-  the host's Linux perf counters, 20 to 50 times faster, comparable only on hosts like this one,
-  and exact for a call far shorter than the timer's tick, where an interrupt is unlikely; `sim`
-  is the mode that repeats exactly.
+  the host's Linux perf counters, 20 to 50 times faster, and comparable only on hosts like this one.
 - `swole bench`, what gates a release, [times](#bench) them by wall clock on any Linux or macOS host, alone or paired
   with a base commit's, beside what each process used and every perf counter the host's
   [capabilities](#capabilities) allow.
@@ -31,10 +29,27 @@ Three crates:
 - `cargo-swole`, the runner, installed as both `swole` and `cargo swole`.
 
 ```bash
-nix run github:kixel-ai/swole -- sim --out metrics.json   # or, without Nix:
+rev=aabc67aa5cbdac7328ecf593c1334d0b02b3bb0f
+nix run "github:kixel-ai/swole/$rev" -- sim --out metrics.json
+# Install from the Git repository if using Cargo directly:
+cargo install --locked --git https://github.com/kixel-ai/swole --rev "$rev" cargo-swole
+```
+
+Use the same Git revision for the runner and the harness. The version check compares crate
+versions, so two Git revisions sharing a version can pass it. Run
+`nix shell "github:kixel-ai/swole/$rev"` to put the pinned runner on `PATH` for the harness
+examples. With a Cargo install, put Valgrind on `PATH` for `sim` and `inspect`, and `objdump`
+for `inspect`.
+
+The first line below is the registry install command for after the first crates.io release.
+The commands that follow show usage with swole harness targets. CodSpeed targets execute their
+benchmarks during discovery, including `swole list`. Run `swole --help` for the installed
+runner's full command and option list.
+
+```text
 cargo install --locked cargo-swole   # Valgrind from PATH
-swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
-swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
+swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
+swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
 swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
 swole inspect <benchmark> [<base>] [-- <cargo bench args>]
 swole bisect <good> <bad> [--mode quick|sim] [--benchmarks <file>] [--jobs <n>] [-- <cargo bench args>]
@@ -321,6 +336,39 @@ same features share a fingerprint when the other inputs match.
 The flake pins Valgrind: a nixpkgs bump that moves it fails evaluation until `flake.nix`'s
 version moves too, since a new Valgrind can count differently and starts new series.
 
+## Reuse
+
+`sim` and `quick` keep each benchmark's result under `~/.cache/swole/results`, one record per
+benchmark and checkout, and reuse it on the next run, measuring nothing, when everything the
+result depended on is as it was; the run says `reused N of M` and, for the rest, how many
+each reason holds back: `no kept result`, or the first input that differs, such as `executable
+changed` or `the variable X changed`. A result depends on:
+
+- swole itself and the mode's [fingerprint](#fingerprints), Valgrind's launcher, `callgrind`
+  tool and preload for `sim`, and how many CPUs it may use;
+- the benchmark's executable, and the contents of every library the dynamic loader lists for it;
+- its launch: arguments, working directory, and the variables swole's harness, Cargo, and
+  CodSpeed set, which [what a benchmark reads](#what-a-benchmark-reads) leaves out of its trace;
+- everything its processes read in setup, traced as that section says, as observed again: each
+  variable's value, a file's contents, a directory's members, a path's metadata (type,
+  permissions, owner, and for a file its size and modification time), a link's target, and a
+  path that was missing.
+
+What swole cannot observe again is never kept: a path opened for writing, a device or other file
+that is not a regular one, a path the trace could not resolve, a read by a call it does not know,
+an input written as the run began, a setup that started a process or opened a socket (the
+preload records `fork`, `posix_spawn`, `system`, `popen`, and `socket`, so a child that loads no
+preload counts too). A benchmark beside which other threads ran, or that read anything in a
+measured call, is sampled fresh on every run. What the trace misses, a program walking `environ`
+itself, a library it `dlopen`s, a process started by `vfork`, `clone`, or a raw system call, and
+what the allocation pass alone reads, the reuse misses too, as `sim`'s exactness does.
+
+A result in `quick` is the one measured earlier, native counters and all; reuse it when that
+suffices and pass `--no-cache` when a fresh count is the point. `--no-cache` reads and writes no
+result and never relaxes a check: `sim` still fails a measured read. `bench` never reuses a
+result, and rejects the flag. A record is replaced by the benchmark's next result, so the
+cache holds at most one per benchmark and checkout; delete `~/.cache/swole/results` to clear it.
+
 ## Compare
 
 `swole sim <base>` and `swole quick <base>` count `<base>` and the working tree in one worktree kept under
@@ -413,11 +461,10 @@ median of the five, with their least and most, marked sampled (`~`). Each count 
 `prctl`s' own few dozen user-space instructions, a fixed cost, the same in every pass. A threaded
 benchmark counts within a few percent of Valgrind's every-thread count: the fixture's `handed`, a
 worker its setup started spinning 100,000 times, counts 406,045 natively against Valgrind's
-402,995 on an AMD Ryzen 9 9950X. A benchmark that runs no other thread keeps the exact, calling-thread
-path.
-So `quick` is exact for a call far shorter than the timer's tick, where an interrupt is
-unlikely, and `sim` is the mode that repeats exactly: each hardware interrupt that lands during a
-call, the tick's or a device's, adds an instruction and a branch to its count, as x86's counters
+402,995 on an AMD Ryzen 9 9950X. A benchmark that runs no other thread keeps the calling-thread
+path. A call much shorter than the timer's tick usually counts the same on each run. Only
+`sim` guarantees repeatability for exact counts with matching fingerprints. Each hardware
+interrupt that lands during a call adds an instruction and a branch to its count, as x86's counters
 count the return to user space, so a call's count moves with how many interrupts it took, which
 a longer call takes more often. On one host, an Intel Core Ultra 7 270K Plus at `CONFIG_HZ=1000`, a 10 ms
 loop counted 2 to 7 over its 40,000,092 across 15 runs.
@@ -550,8 +597,8 @@ The base's worktree stays locked until the last benchmark is timed.
 
 Times compare only on one kind of host, so the measure every time records names the native
 [fingerprint](#fingerprints), `time (x86_64-1a2b3c4d5e6f)`, in `ns` a call, so times from two
-kinds of CPU never share a Kixel Quest series. Instruction counts need no pairing, since load
-never moves them: timing is for what counts miss, such as syscalls, I/O, and contention.
+kinds of CPU never share a Kixel Quest series. Pairing can cancel load common to both samples.
+Timing includes time spent on syscalls, I/O, and contention.
 
 Beside each time, `bench` reports what the process used over its samples, from `getrusage` on
 Linux and macOS: user and system CPU time, minor and major page faults, and voluntary and
@@ -817,7 +864,8 @@ does, each where the run took what it divides, into the details table and `--rep
 - `cycles/ref-cycles` in each ring, counted in one group over one window, which falls as the core
   throttles and rises with turbo; or, where the PMU counts no reference cycles, under `bench`, an
   `estimated clock:u` in GHz, the counted cycles over the timed process's user time, which also
-  holds what a sample ran between calls;
+  holds what a sample ran between calls. The estimate requires the user-time range to stay
+  above zero.
 - the top-down breakdown under `bench`, each a percentage of the dispatch slots: the first level's
   retiring, bad speculation, frontend bound, and backend bound, and the second level's split of
   each, heavy and light operations, branch mispredicts and machine clears, fetch latency and
@@ -847,6 +895,30 @@ moved 1 to 3% with its instructions, branches, and some MPKI counted on both sid
 and the breakdown's frontend bound, where it counts one, grown past its spread,
 `likely code alignment`: the same code at other addresses, as an unrelated change can shift it.
 A sampled measure counts only past its spread, a side counted once past its one value.
+
+## Scaling
+
+A benchmark whose `#[bench(args = [..])]` are positive numbers, such as `[100, 1_000, 10_000]`, or
+byte sizes such as `32B` and `16KB`, is a sweep when it has at least three distinct sizes and the
+largest is ten times the least. Every numeric argument reads as a size, so a sweep of thread
+counts or seeds gets a class too, and means little. After the details, swole fits each sweep's
+instructions, estimated cycles (`sim`), allocations (`alloc_count`), and under `bench` wall-clock
+time to its size `n` as a constant beside `O(1)`, `O(log n)`, `O(n)`, `O(n log n)`, or `O(n²)`
+growth, by least squares on relative error, and prints the class. BIC chooses the class, and the
+simplest one within 2 of the best wins, so noise does not make a curve steeper. A count that
+varies between runs, and every wall-clock time, is sampled (`~`), and fits against 5% of noise
+rather than 1%. A measure that is zero at any size has no class, since no ratio of it is defined,
+and neither has a time a benchmark returns itself.
+
+With `<base>`, only the sweeps whose class changed print, as `O(n) → O(n²)` marked `regressed`
+or `improved`, so a change that left every size within its noise still shows a loop that went
+from linear to quadratic; a note counts the measures that held and the sweeps whose sizes no
+longer overlap enough to compare. Both sides fit the sizes both ran, against the noise of the
+noisier, so neither a changed list of args nor a side that turned exact or sampled moves a class by
+itself. A class changes only when no one growth curve, with a fixed cost of its own on each side,
+explains both sides within the noise, so a fixed setup cost that grew or shrank is no change. A count that drops by one constant across a
+step in sizes, which no one curve reproduces, still shows as a change. The class is a fit of a few sizes, not a proof: sizes under a hundred, or
+a sweep of one order of magnitude, can fit a neighbor of the true class.
 
 ## Inspect
 
@@ -916,8 +988,8 @@ every one. A run without a base moves nothing, so a suite of more than ten print
 and says so. `--report` holds them all. A change from an exact zero shows the absolute change, as
 `+3`, rather than a percentage of none.
 
-`--out` writes only the headline measures of each benchmark, so a run of a large workspace stays
-well within the 1 MiB Kixel Quest reads, and fails a run that would not. `sim --out` and
+`--out` writes each benchmark's headline measures, available heap allocation measures, and
+recorded counts. It fails if the file would exceed the 1 MiB Kixel Quest reads. `sim --out` and
 `quick --out` write one sample of the run's commit: `sim`'s instructions and estimated cycles,
 `quick`'s `instructions:u (...)`, and for a benchmark counted several times, each measure's median
 with the least and most of its samples:

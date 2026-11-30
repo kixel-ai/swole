@@ -9,7 +9,7 @@
 //!
 //! Only glibc's entry points are seen: code that walks `environ` itself, or reaches a file through
 //! glibc's own internal calls (`getaddrinfo`'s read of `/etc/hosts`, `realpath`'s lookups) or a raw
-//! `syscall`, escapes it.
+//! `syscall` (`vfork`, `clone`, `execve` included), escapes it.
 
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_uint, c_void};
@@ -55,10 +55,15 @@ enum Call {
 	Access,
 	Faccessat,
 	Realpath,
+	Fork,
+	Spawn,
+	System,
+	Popen,
+	Socket,
 }
 
 /// The name each [`Call`] goes by in the trace.
-const NAMES: [&[u8]; 18] = [
+const NAMES: [&[u8]; 23] = [
 	b"getenv",
 	b"secure_getenv",
 	b"open",
@@ -77,6 +82,11 @@ const NAMES: [&[u8]; 18] = [
 	b"access",
 	b"faccessat",
 	b"realpath",
+	b"fork",
+	b"posix_spawn",
+	b"system",
+	b"popen",
+	b"socket",
 ];
 
 /// Whether the harness has a call measured, as it says through [`swole_measuring`].
@@ -256,7 +266,12 @@ unsafe fn bytes<'a>(s: *const c_char) -> &'a [u8] {
 /// Records the read `call` made of `subject`, with `flags`, the call's own, and what it found:
 /// `result`, and `detail`, such as a value's hash or a link's target.
 fn record(call: Call, result: i32, flags: c_int, subject: &[&[u8]], detail: &[u8]) {
-	let header = [MEASURING.load(Relaxed) as u8, call as u8];
+	record_in(MEASURING.load(Relaxed), call, result, flags, subject, detail);
+}
+
+/// As [`record`], for a call made while the harness has a call measured, or not.
+fn record_in(measured: bool, call: Call, result: i32, flags: c_int, subject: &[&[u8]], detail: &[u8]) {
+	let header = [measured as u8, call as u8];
 	let result = result.to_le_bytes();
 	let flags = flags.to_le_bytes();
 	let mut parts: [&[u8]; 9] = [&header, &result, &flags, b"", b"", b"", b"", b"\0", detail];
@@ -378,6 +393,18 @@ type Realpath = unsafe extern "C" fn(*const c_char, *mut c_char) -> *mut c_char;
 type Getcwd = unsafe extern "C" fn(*mut c_char, usize) -> *mut c_char;
 type Write = unsafe extern "C" fn(c_int, *const c_void, usize) -> isize;
 type Close = unsafe extern "C" fn(c_int) -> c_int;
+type Fork = unsafe extern "C" fn() -> c_int;
+type PosixSpawn = unsafe extern "C" fn(
+	*mut c_int,
+	*const c_char,
+	*const c_void,
+	*const c_void,
+	*const *mut c_char,
+	*const *mut c_char,
+) -> c_int;
+type System = unsafe extern "C" fn(*const c_char) -> c_int;
+type Popen = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_void;
+type Socket = unsafe extern "C" fn(c_int, c_int, c_int) -> c_int;
 
 reals! {
 	real_getenv = "getenv": Getenv;
@@ -420,6 +447,12 @@ reals! {
 	real_getcwd = "getcwd": Getcwd;
 	real_write = "write": Write;
 	real_close = "close": Close;
+	real_fork = "fork": Fork;
+	real_posix_spawn = "posix_spawn": PosixSpawn;
+	real_posix_spawnp = "posix_spawnp": PosixSpawn;
+	real_system = "system": System;
+	real_popen = "popen": Popen;
+	real_socket = "socket": Socket;
 }
 
 /// Copies `SWOLE_INPUTS` aside as the library loads, before the process can change its
@@ -582,6 +615,73 @@ stat_at! {
 	__fxstatat(ver: c_int, dir: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) = real_fxstatat, Fstatat, dir, path, flags;
 	__fxstatat64(ver: c_int, dir: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) = real_fxstatat64, Fstatat, dir, path, flags;
 	statx(dir: c_int, path: *const c_char, flags: c_int, mask: c_uint, buf: *mut c_void) = real_statx, Statx, dir, path, flags;
+}
+
+// Other processes and connections: what a child prints or a peer sends is no file this trace
+// holds, and a child that loads no preload (a static binary, a cleared environment) leaves no
+// trace of its own, so the parent records that it started one. The subject is `/`, since the
+// call has no path; swole refuses to keep a result that depended on one.
+
+/// Records that a process or a connection was started. Never as a measured read: it takes no
+/// input in, so only swole's reuse refuses it, and a benchmark that makes a socket still counts.
+fn started(call: Call) {
+	record_in(false, call, 0, 0, &[b"/"], b"");
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fork() -> c_int {
+	started(Call::Fork);
+	// SAFETY: fork takes nothing.
+	unsafe { real_fork()() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn posix_spawn(
+	pid: *mut c_int,
+	path: *const c_char,
+	actions: *const c_void,
+	attrs: *const c_void,
+	argv: *const *mut c_char,
+	envp: *const *mut c_char,
+) -> c_int {
+	started(Call::Spawn);
+	// SAFETY: the caller's arguments, as it passed them.
+	unsafe { real_posix_spawn()(pid, path, actions, attrs, argv, envp) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn posix_spawnp(
+	pid: *mut c_int,
+	file: *const c_char,
+	actions: *const c_void,
+	attrs: *const c_void,
+	argv: *const *mut c_char,
+	envp: *const *mut c_char,
+) -> c_int {
+	started(Call::Spawn);
+	// SAFETY: the caller's arguments, as it passed them.
+	unsafe { real_posix_spawnp()(pid, file, actions, attrs, argv, envp) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn system(command: *const c_char) -> c_int {
+	started(Call::System);
+	// SAFETY: the caller's argument, as it passed it.
+	unsafe { real_system()(command) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popen(command: *const c_char, mode: *const c_char) -> *mut c_void {
+	started(Call::Popen);
+	// SAFETY: the caller's arguments, as it passed them.
+	unsafe { real_popen()(command, mode) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int {
+	started(Call::Socket);
+	// SAFETY: the caller's arguments, as it passed them.
+	unsafe { real_socket()(domain, kind, protocol) }
 }
 
 /// A link's target, as `readlink` wrote `len` bytes of it to `buf`, or nothing when it failed.
