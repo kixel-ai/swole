@@ -1019,7 +1019,7 @@ fn trace(job: &Job, how: Tracing, dir: &Path) -> Result<Vec<Measure>, String> {
 	}
 }
 
-/// What one count of every pass found.
+/// What one round of passes, with extra samples for top-down counters, found.
 enum Passes {
 	/// Each counter's share of a call, and the benchmark's libc.
 	Measures(Vec<Measure>, Option<String>),
@@ -1040,11 +1040,10 @@ fn passes(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path, every_thread:
 		throughput,
 		..
 	} = how;
-	let sample_topdown = !every_thread && perf.passes.iter().any(perf::Pass::has_topdown);
 	let mut values: Vec<Vec<_>> = Vec::with_capacity(perf.passes.len());
 	let mut libcs: Vec<(String, Option<String>)> = Vec::new();
 	let passes = perf.passes.iter().enumerate().flat_map(|(i, pass)| {
-		let samples = if sample_topdown && pass.has_topdown() {
+		let samples = if !every_thread && pass.has_topdown() {
 			SAMPLES
 		} else {
 			1
@@ -1146,29 +1145,7 @@ fn passes(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path, every_thread:
 		libcs.iter().map(|(label, libc)| (label.as_str(), libc.as_deref())),
 		cfg!(target_os = "linux"),
 	)?;
-	// Only the top-down inputs have subsequent reads. The other counts come from round zero.
-	let measures_at = |round: usize| {
-		perf::measures(
-			&perf.passes,
-			values.iter().map(|samples| &samples[round.min(samples.len() - 1)]),
-		)
-	};
-	let mut measures = measures_at(0);
-	if sample_topdown {
-		let shares = |measures: Vec<Measure>| {
-			measures
-				.into_iter()
-				.filter(|measure| perf::topdown_share(&measure.name))
-				.collect()
-		};
-		let (first, mut others): (Vec<_>, Vec<_>) = measures
-			.into_iter()
-			.partition(|measure| perf::topdown_share(&measure.name));
-		let mut rounds = vec![first];
-		rounds.extend((1..SAMPLES).map(|round| shares(measures_at(round))));
-		others.extend(crate::summarize(&rounds).map_err(|err| format!("{}: {err}", job.label))?);
-		measures = others;
-	}
+	let measures = perf::sampled_measures(&perf.passes, &values).map_err(|err| format!("{}: {err}", job.label))?;
 	Ok(Passes::Measures(measures, libc))
 }
 
