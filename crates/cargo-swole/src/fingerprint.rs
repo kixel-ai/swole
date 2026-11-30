@@ -328,8 +328,7 @@ pub fn require_single_libc<'a>(
 			}
 			None if required => {
 				return Err(format!(
-					"{label} did not report its mapped libc identity (its swole harness may predate libc verification), \
-					 so swole cannot verify its fingerprint"
+					"{label} did not report its mapped libc identity, so swole cannot verify its fingerprint"
 				));
 			}
 			None => {}

@@ -3,6 +3,11 @@
 //!
 //! [swole]: https://github.com/kixel-ai/swole
 
+// Check the copyable README examples with the rest of the doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 
@@ -55,14 +60,9 @@ const PROFILE: &str = "SWOLE_PROFILE";
 
 /// What a timed run prints before its first sample, when it profiles as `SWOLE_PROFILE` asks,
 /// with what its clock brackets: `sample`, a sample's calls at once, `call`, each call alone, or
-/// `own`, each run of a benchmark that times itself; one too old to prints nothing.
+/// `own`, each run of a benchmark that times itself. Every window but `own` starts the events
+/// inside the harness's clock and stops them there, so what they record lies within its time.
 const PROFILES: &str = "swole profiles ";
-
-/// What a timed run prints, alone on a line, after `PROFILES`, when the harness's clock starts
-/// before a profile's events and stops after them, so all they record lies within its time; one
-/// too old to prints nothing. A line of its own, so a runner that predates it still reads
-/// `PROFILES` alone.
-const INSIDE: &str = "swole profile inside clock";
 
 /// What a run prints before a value a benchmark's [`Counter`] recorded over a call, or over a
 /// sample's calls, the counter's name, and the benchmark's name, a line for each counter added to.
@@ -89,17 +89,16 @@ impl IntoIterator for Iterations {
 	}
 }
 
-/// The variable that, set to how many perf counters swole opened on the process before it ran
-/// the target, as `<hardware>+<software>`, has the one benchmark `SWOLE_BENCH` names count
-/// its calls with them, and print what they counted.
+/// The counter counts for `SWOLE_BENCH`, in `<rdpmc>+<read>` order for a pass without inheritance.
+/// Inherited passes read the sum of both groups with `read()`.
 const COUNTERS: &str = "SWOLE_COUNTERS";
 
 /// The variable that, set to `1` beside `SWOLE_COUNTERS`, says every thread of the process
 /// inherits the counters swole opened, which `read()` alone then reads: a threaded benchmark's.
 const INHERIT: &str = "SWOLE_INHERIT";
 
-/// The variable that, beside `SWOLE_COUNTERS`, has the benchmark called this many times, each
-/// call counted, after the uncounted calls bench warms it up with, rather than once.
+/// How many calls follow the warm-up when set alongside `SWOLE_COUNTERS`. For a benchmark that
+/// times itself, this is the iteration count for its one measured call.
 const ITERATIONS: &str = "SWOLE_ITERATIONS";
 
 /// What a count with perf counters prints before each counter's value, in the order swole opened
@@ -117,25 +116,17 @@ const COUNTED_CALLS: u64 = 64;
 /// calls, or over each sample's, from `getrusage`.
 const RUSAGE: &str = "swole rusage ";
 
-/// What a timed run prints before the nanoseconds of wall clock its `swole rusage` line covers,
-/// which an older swole reads as the benchmark's own output.
+/// What a timed run prints before the nanoseconds of wall clock its `swole rusage` line covers.
 #[cfg(all(unix, target_pointer_width = "64"))]
 const WALL: &str = "swole wall ";
 
 /// What a run swole measures prints before the name of a benchmark beside which the process had
-/// another thread.
+/// another thread; a benchmark it names none for ran alone.
 const THREADED: &str = "swole threaded ";
-
-/// What a run swole measures prints before the name of a benchmark beside which the process had
-/// no other thread, so swole tells a harness that watched from one too old to.
-const ALONE: &str = "swole alone ";
 
 /// What a run swole measures natively prints before the benchmark process's loaded libc identity.
 const LIBC: &str = "swole libc ";
 
-/// What a run swole measures natively prints, alone on a line, to say it counts with counters
-/// every thread inherits when `SWOLE_INHERIT` asks, so swole never asks a harness too old to.
-const INHERITS: &str = "swole inherits";
 /// The variable that, set to `1`, has the one benchmark `SWOLE_BENCH` names call once with swole's
 /// allocation interposer counting over the call, and print what it counted.
 const HEAP: &str = "SWOLE_HEAP";
@@ -146,8 +137,8 @@ const HEAP: &str = "SWOLE_HEAP";
 const ALLOCS: &str = "swole allocs ";
 
 /// What a count of heap allocations prints, beside [`ALLOCS`], before the bytes the call allocated
-/// less every byte it freed, and the benchmark's name, when the interposer keeps them: a line of
-/// its own, since a name may hold spaces, so a runner that predates it ignores it.
+/// less every byte it freed, and the benchmark's name: a line of its own, since a name may hold
+/// spaces.
 const RETAINED: &str = "swole retained ";
 
 #[cfg(target_os = "linux")]
@@ -265,10 +256,6 @@ fn run() -> Result<(), String> {
 		let mut first = throughput.unwrap_or_default();
 		if profiled {
 			first.push_str(&format!("\n{PROFILES}{}", sampler.window()));
-			// A benchmark that times itself has no clock of the harness's to start them inside.
-			if !sampler.self_timed() {
-				first.push_str(&format!("\n{INSIDE}"));
-			}
 		}
 		return serve(&name, sampler, first, std::io::stdin().lock(), std::io::stdout(), true);
 	}
@@ -361,12 +348,9 @@ fn run() -> Result<(), String> {
 		};
 		if counting && let Some(libc) = libc()? {
 			record(format_args!("{LIBC}{libc}"))?;
-			record(format_args!("{INHERITS}"))?;
 		}
-		match watch.threaded {
-			Some(true) => record(format_args!("{THREADED}{name}"))?,
-			Some(false) => record(format_args!("{ALONE}{name}"))?,
-			None => {}
+		if watch.threaded == Some(true) {
+			record(format_args!("{THREADED}{name}"))?;
 		}
 		if let Some(usage) = watch.usage {
 			record(format_args!("{RUSAGE}{usage}"))?;
@@ -385,9 +369,7 @@ fn run() -> Result<(), String> {
 				"{ALLOCS}{} {} {} {name}",
 				allocs.count, allocs.bytes, allocs.peak
 			))?;
-			if let Some(retained) = allocs.retained {
-				record(format_args!("{RETAINED}{retained} {name}"))?;
-			}
+			record(format_args!("{RETAINED}{} {name}", allocs.retained))?;
 		}
 		if let Some(values) = watch.counted {
 			let values: Vec<String> = values.iter().map(u64::to_string).collect();
@@ -418,21 +400,30 @@ fn run() -> Result<(), String> {
 /// Fails unless `runner`, the version the runner passed in `SWOLE_VERSION`, is this harness's own.
 fn same_release(runner: Option<std::ffi::OsString>) -> Result<(), String> {
 	let harness = env!("CARGO_PKG_VERSION");
-	let runner = match runner {
+	let (runner, pin) = match runner {
 		Some(runner) if runner == harness => return Ok(()),
-		Some(runner) => format!("swole {}", runner.to_string_lossy()),
-		None => "a swole that predates the check, which sets no SWOLE_VERSION,".to_owned(),
+		Some(runner) => {
+			let runner = runner.to_string_lossy();
+			// A bare version is a compatible range that keeps the locked harness, so only `=` moves it.
+			let pin = format!(
+				" or change the workspace's `swole` requirement to \"={runner}\" (`cargo update -p swole` cannot \
+				 move an exact pin)"
+			);
+			(format!("swole {runner}"), pin)
+		}
+		None => (
+			"a swole that predates the check, which sets no SWOLE_VERSION,".to_owned(),
+			String::new(),
+		),
 	};
 	Err(format!(
 		"this benchmark target was built with swole's harness {harness}, but {runner} runs it, and the two \
-		 must come from the same release: install the runner it was built for with `cargo install cargo-swole \
-		 --version {harness}`, or change the workspace's `swole` requirement to the runner's version \
-		 (`cargo update -p swole` cannot move an exact pin)"
+		 must come from the same release. For Git builds, use the same revision for both. For registry \
+		 builds, install the matching runner with `cargo install cargo-swole --version {harness}`{pin}"
 	))
 }
 
-/// The `hardware` and `software` perf counters swole opened on this process, which with
-/// `every_thread` every thread inherits.
+/// Opens the harness's readers for the counters swole passed, in `rdpmc` and `read` groups.
 #[cfg(target_os = "linux")]
 fn open((hardware, software): (usize, usize), every_thread: bool) -> Result<Counters, String> {
 	perf::preloaded()?;
@@ -591,8 +582,8 @@ fn serve(
 		let nanos = sampler.time(iterations);
 		let values = recorded::values();
 		recorded::check().map_err(|err| format!("{name}: {err}"))?;
-		// What the process used, and over how long, goes before the sample's line, which an older
-		// swole waits for, reading what precedes it as the benchmark's own output.
+		// What the process used, and over how long, goes before the sample's line, which ends what
+		// the runner reads of a sample.
 		#[cfg(all(unix, target_pointer_width = "64"))]
 		let used = {
 			// Both ends together, so no delay between them counts in one and not the other.
@@ -613,7 +604,7 @@ fn serve(
 		let throughput = std::mem::take(&mut throughput);
 		let libc_line = if watch_threads && !reported_libc {
 			reported_libc = true;
-			libc()?.map_or_else(String::new, |libc| format!("\n{LIBC}{libc}\n{INHERITS}"))
+			libc()?.map_or_else(String::new, |libc| format!("\n{LIBC}{libc}"))
 		} else {
 			String::new()
 		};
@@ -647,8 +638,7 @@ fn serve(
 	recorded::check().map_err(|err| format!("{name}: {err}"))
 }
 
-/// The counts of hardware and software counters the variable `key` holds as
-/// `<hardware>+<software>`, when set, at least one counter in all.
+/// The counts of `rdpmc` and `read` counters in `key` as `<rdpmc>+<read>`, with at least one in all.
 fn split(key: &str) -> Result<Option<(usize, usize)>, String> {
 	let value = match std::env::var(key) {
 		Ok(value) => value,
@@ -660,7 +650,7 @@ fn split(key: &str) -> Result<Option<(usize, usize)>, String> {
 		.and_then(|(hardware, software)| Some((hardware.parse().ok()?, software.parse().ok()?)))
 		.filter(|&(hardware, software): &(usize, usize)| hardware + software > 0)
 		.map(Some)
-		.ok_or(format!("{key} is {value}, not <hardware>+<software> counters"))
+		.ok_or(format!("{key} is {value}, expected <rdpmc>+<read> counters"))
 }
 
 /// Each case of `benches` by its name. Every benchmark's args are evaluated here, once, and
@@ -1558,12 +1548,14 @@ mod tests {
 		assert!(same_release(Some(env!("CARGO_PKG_VERSION").into())).is_ok());
 		let other = same_release(Some("0.0.1".into())).unwrap_err();
 		assert!(other.contains("swole 0.0.1 runs it"), "{other}");
+		assert!(other.contains("\"=0.0.1\""), "{other}");
 		assert!(
 			other.contains(&format!("--version {}", env!("CARGO_PKG_VERSION"))),
 			"{other}"
 		);
 		let old = same_release(None).unwrap_err();
 		assert!(old.contains("predates"), "{old}");
+		assert!(!old.contains("requirement"), "{old}");
 	}
 
 	fn nothing() -> Box<dyn Sampler> {
@@ -1835,9 +1827,8 @@ mod tests {
 			.collect();
 		#[cfg(all(unix, target_pointer_width = "64"))]
 		{
-			// What the process used over each sample comes first, so an older swole reads it as the
-			// benchmark's own output; a benchmark's own timer covers less than the sample, so no
-			// wall clock comes with it.
+			// What the process used over each sample comes before its line; a benchmark's own timer
+			// covers less than the sample, so no wall clock comes with it.
 			assert_eq!(lines.len(), 4, "{out}");
 			assert_eq!([lines[1], lines[3]], ["swole sample 10", "swole sample 40"]);
 			for usage in [lines[0], lines[2]] {

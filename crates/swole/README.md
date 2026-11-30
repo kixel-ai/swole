@@ -5,17 +5,23 @@ instructions under Valgrind or with the host's perf counters, each alone in its 
 parallel, and times by wall clock, alone or paired with a base commit's, for Kixel Quest's `metrics.json` or a local compare. A
 benchmark written for it needs neither Criterion nor CodSpeed's crates.
 
+Add this to `Cargo.toml` and put the Rust code below in `benches/example.rs`. Use a runner and
+harness from the same release. For Git builds, use the revision in the
+[runner installation example](../../README.md). Update both revisions when upgrading. The
+runner's version check compares crate versions, so two Git revisions sharing a version can pass it.
+
 ```toml
 [dev-dependencies]
-swole = "0.1"
+swole = { git = "https://github.com/kixel-ai/swole", rev = "aabc67aa5cbdac7328ecf593c1334d0b02b3bb0f" }
 
 [[bench]]
-name = "varint"
+name = "example"
 harness = false
 ```
 
 ```rust
-use std::time::Duration;
+use std::hint::black_box;
+use std::time::{Duration, Instant};
 
 use swole::{Iterations, bench};
 
@@ -25,38 +31,39 @@ fn empty() -> Vec<u8> {
 }
 
 #[bench(args = [1, 300, 70000])]
-fn encode(n: u64) -> Vec<u8> {
-	varint::encode(n)
+fn encode(n: u64) -> [u8; 8] {
+	n.to_le_bytes()
 }
 
-fn frames(size: usize) -> Vec<Frame> {
-	(0..100).map(|_| Frame::zeroed(size)).collect()
+fn frames(size: usize) -> Vec<Vec<u8>> {
+	vec![vec![0; size]; 100]
 }
 
 #[bench(args = [100, 16384], setup = frames, bytes = |size| 100 * size)]
-fn write(frames: Vec<Frame>) {
+fn fill(frames: &mut [Vec<u8>]) {
 	for frame in frames {
-		sink(frame);
+		frame.fill(1);
 	}
 }
 
-fn relay() -> Relay {
-	Relay::with_paths(10_000)
+fn buffer() -> Vec<u8> {
+	Vec::with_capacity(1024)
 }
 
-#[bench(setup = relay, before = Relay::touch)]
-fn tick(relay: &mut Relay) -> Bytes {
-	relay.tick()
+#[bench(setup = buffer, before = Vec::clear)]
+fn append(buffer: &mut Vec<u8>) {
+	buffer.extend_from_slice(b"payload");
 }
 
 #[bench]
-fn busy(iterations: Iterations) -> Duration {
-	let mut pair = Pair::connected();
-	let start = pair.server.busy();
+fn checksum(iterations: Iterations) -> Duration {
+	let payload = [1_u8; 1024];
+	let start = Instant::now();
 	for _ in iterations {
-		pair.exchange();
+		let sum: u64 = black_box(&payload).iter().map(|&byte| u64::from(byte)).sum();
+		black_box(sum);
 	}
-	pair.server.busy() - start
+	start.elapsed()
 }
 
 fn main() {
@@ -64,13 +71,15 @@ fn main() {
 }
 ```
 
+Run the example with the matching runner on `PATH`.
+
 ```bash
-cargo bench                                    # each benchmark once, natively
-nix run github:kixel-ai/swole -- sim           # each one counted under Valgrind
-nix run github:kixel-ai/swole -- sim main      # each one's change from main
-nix run github:kixel-ai/swole -- quick         # each one counted with this host's perf counters
-nix run github:kixel-ai/swole -- bench         # each one timed, with every counter
-nix run github:kixel-ai/swole -- bench main    # each one timed beside main's
+cargo bench         # each benchmark once, natively
+swole sim           # each one counted under Valgrind
+swole sim main      # each one's change from main
+swole quick         # each one counted with this host's perf counters
+swole bench         # each one timed, with every counter
+swole bench main    # each one timed beside main's
 ```
 
 A target whose `#[bench]` functions are all compiled out, such as Linux-only ones on macOS, or
@@ -142,9 +151,8 @@ A benchmark may count something of its own, such as how many worker turns a call
 static TURNS: swole::Counter = swole::Counter::new("worker_turns");
 
 #[swole::bench]
-fn request_reply() {
-	let stats = run_round();
-	TURNS.add(stats.turns);
+fn turns() {
+	TURNS.add(3);
 }
 ```
 
@@ -205,11 +213,10 @@ With `SWOLE_PROFILE=1` beside `SWOLE_TIME`, on Linux, it starts every perf event
 the process with a `prctl` just after its clock starts and stops them just before the clock stops,
 around the calls of a sample or each call its clock brackets alone, so all they record lies within
 the time, or around each call of a benchmark that times itself. Before its first sample it prints
-`swole profiles <window>`, then, unless the benchmark times itself, `swole profile inside clock`
-alone on a line, so swole samples or traces what a time holds and nothing else, and knows a
-harness too old to: one that toggled the events outside its clock has no trace. The window says
-what its clock brackets: `sample`, a sample's calls at once, `call`, each call alone, or `own`,
-each run of a benchmark that times itself, whose calls may hold work its time leaves out.
+`swole profiles <window>`, so swole samples or traces what a time holds and nothing else. The
+window says what its clock brackets: `sample`, a sample's calls at once, `call`, each call alone,
+or `own`, each run of a benchmark that times itself, whose calls may hold work its time leaves
+out, so swole names no functions or waits for it.
 
 Under Valgrind with `--instr-atstart=no`, as swole runs it, each case's count is
 everything its call executes on every thread, between `ZERO_STATS` and
@@ -227,12 +234,13 @@ setup instead.
 
 Run by swole, it prints `swole threaded <name>` for a case beside which the process had another
 thread: one there when its call started or ended, or, under swole's preload or its macOS
-interposer, one its call started;
-and `swole alone <name>` for any other, so swole counts a case again under Valgrind when a harness
-too old to watch says neither.
+interposer, one its call started. A case it names no thread for ran alone, so swole counts a case
+again under Valgrind only when it names one, or when the program is CodSpeed's or a `--program`,
+whose threads swole cannot see.
 
 With `SWOLE_COUNTERS` set to how many Linux perf counters swole opened on the process before it
-ran the target, as `<rdpmc>+<read>`, it starts them all after the case's setup and reads the
+ran the target, as `<rdpmc>+<read>` for a pass without inheritance, it starts them all after the
+case's setup and reads the
 first `<rdpmc>` in user space with `rdpmc`, then reads those again after its call and stops them
 all, so a count `rdpmc` reads holds no system call. It reads each of the rest once with `read()`
 after the last call, which holds what it counted from each system call that started it to the one
@@ -241,11 +249,10 @@ its software counters, and every counter of a pass `rdpmc` cannot read, such as 
 metrics, as `read()`'s. It counts only under swole's preload, or its build that counts threads alone, whose thread count
 tells swole whether another thread, whose work the counters cannot see, ran beside a call. For
 such a case, which it reads no counters of, swole counts again with `SWOLE_INHERIT=1` beside
-`SWOLE_COUNTERS`: counters every thread inherits, which the kernel maps no page for, so the harness
-starts and stops them around each call with the same `prctl`s, reads none in user space, and
-reads each once after the last call with `read()`, every thread's count summed. Measured natively
-on Linux, it prints `swole inherits` beside its `swole libc` line, so swole asks that only of a
-harness that can. It
+`SWOLE_COUNTERS`: counters every thread inherits, which the kernel maps no page for. The harness
+uses the sum of both fields as the number of counters to read. It starts and stops them around
+each call with the same `prctl`s and reads each once after the last call with `read()`, every
+thread's count summed. Measured natively on Linux, it prints its `swole libc` line first. It
 then prints a `swole rusage` line of what the process used over the call and
 `swole counted <value>... <name>`, each counter's value in the order swole opened them, before
 `swole ran <name>`. The benchmark itself needs no privilege: swole opens the counters with its
@@ -261,7 +268,7 @@ With `SWOLE_HEAP=1`, under the allocation interposer swole preloads (or on macOS
 first allocates once through the program's global allocator to see that the interposer counts
 it, then sets the case up and calls it twice, the interposer counting only from just before the
 second call to just after it, and prints `swole allocs <allocations> <bytes> <peak bytes> <name>`
-and, from an interposer that keeps it, `swole retained <bytes> <name>`, the bytes the second call
+and `swole retained <bytes> <name>`, the bytes the second call
 allocated less every byte it freed, which may be negative; or `swole allocs bypassed <name>` when
 that first allocation never reached the interposer. Without
 the interposer, as in a static executable, it fails. See the
