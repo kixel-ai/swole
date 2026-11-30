@@ -1971,6 +1971,11 @@ fn unseen(ok: &bool) -> bool {
 }
 
 #[swole::bench]
+fn socketed() -> bool {
+	std::os::unix::net::UnixDatagram::unbound().is_ok()
+}
+
+#[swole::bench]
 fn threads() -> u64 {
 	std::thread::spawn(|| 1u64).join().unwrap()
 }
@@ -2071,6 +2076,13 @@ fn main() {
 		reuse_line(&err).starts_with("0 of 1") && err.contains("whose output swole cannot"),
 		"{err}"
 	);
+
+	// A socket made in a measured call reads nothing in, so the benchmark counts, and is not kept.
+	let socketed = |args: &[&str]| reusing(&repo, &cache, "sim", &[], args, &["a/benches/more.rs::socketed"]);
+	socketed(&["--no-cache"]);
+	socketed(&[]);
+	let (_, err, _) = socketed(&[]);
+	assert!(reuse_line(&err).starts_with("0 of 1"), "{err}");
 
 	// Other threads move a count, so it is sampled fresh each run, never reused.
 	let sampled = |args: &[&str]| reusing(&repo, &cache, "sim", &[], args, &["a/benches/more.rs::threads"]);
