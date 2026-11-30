@@ -76,12 +76,11 @@ impl Group {
 		self.high / SCALE <= at && at <= self.low * SCALE
 	}
 
-	/// Adds `other`'s counts, if the scales that both judge overlap, so the larger spread still
-	/// stands only where every count that had a part in it does: the larger spread, the least and
-	/// most of both means.
+	/// Adds `other`'s counts, if the means of all of them stay within [`SCALE`] of one another, so
+	/// the group still judges the scale of each: the larger spread, the least and most of both means.
 	fn merge(&mut self, other: Self) -> bool {
 		let (low, high) = (self.low.min(other.low), self.high.max(other.high));
-		if (low == 0.0) != (high == 0.0) || (high != 0.0 && high / SCALE > low * SCALE) {
+		if (low == 0.0) != (high == 0.0) || (high != 0.0 && high > low * SCALE) {
 			return false;
 		}
 		self.absolute = self.absolute.max(other.absolute);
@@ -586,15 +585,23 @@ mod tests {
 	#[test]
 	fn a_merged_spread_stands_only_where_every_count_of_it_does() {
 		let mut floors = Floors::default();
-		// A pair at a thousand with a spread of 60, then steady pairs at five hundred.
+		// A pair at a thousand with a spread of 60, then steady pairs at six hundred.
 		floors.record(&draws("b", &[1000.0, 1060.0, 1000.0, 1060.0, 1000.0]));
 		for _ in 0..3 {
-			floors.record(&draws("b", &[500.0, 500.0, 500.0]));
+			floors.record(&draws("b", &[600.0, 600.0, 600.0]));
 		}
 		assert_eq!(floors.benchmarks["b"].measures[HEADLINE].len(), 1);
 		assert_eq!(floors.floor("b", HEADLINE, 600.0), Some(60.0));
-		assert_eq!(floors.floor("b", HEADLINE, 310.0), None);
-		assert_eq!(floors.floor("b", HEADLINE, 2100.0), None);
+		assert_eq!(floors.floor("b", HEADLINE, 1000.0), Some(60.0));
+		assert_eq!(floors.floor("b", HEADLINE, 400.0), None);
+		assert_eq!(floors.floor("b", HEADLINE, 1300.0), None);
+		// Counts of a scale more than twice from them stay a group of their own, which judges its own.
+		for _ in 0..10 {
+			floors.record(&draws("b", &[250.0, 250.0]));
+		}
+		assert_eq!(floors.floor("b", HEADLINE, 250.0), Some(0.0));
+		assert_eq!(floors.floor("b", HEADLINE, 600.0), Some(60.0));
+		assert_eq!(floors.benchmarks["b"].measures[HEADLINE].len(), 2);
 	}
 
 	#[test]
