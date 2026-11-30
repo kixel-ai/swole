@@ -8,7 +8,7 @@ Exact `swole sim` results (instruction and simulated cache/branch event counts, 
 
 Decided 2026-11-28 (maintainer, `/quest-plan`):
 
-- ✅ Keep local exact `sim` and single-threaded `quick` reuse in `m0` ([sim-result-reuse.md](/quest/m0/sim-result-reuse.md)), and add cross-host `mbx-cache` sharing for exact `sim` in `m1` reusing `swole test`'s `mbx-cache` v1 HTTP client so `m0` (`0.1.0` publish) is not delayed (rejected: shipping remote `mbx-cache` for `sim` directly in `m0`; keeping `sim` local-only).
+- ✅ Keep local exact `sim` and single-threaded `quick` reuse in `m0` (shipped: [Reuse](/README.md#reuse), `crates/cargo-swole/src/reuse.rs`, whose record's keyed parts and observations are what this uploads), and add cross-host `mbx-cache` sharing for exact `sim` in `m1` reusing `swole test`'s `mbx-cache` v1 HTTP client so `m0` (`0.1.0` publish) is not delayed (rejected: shipping remote `mbx-cache` for `sim` directly in `m0`; keeping `sim` local-only).
 - `swole quick` stays local-only because native perf counters depend on exact host CPU/PMU state and hardware interrupt variation.
 - Keep threaded/sampled (`~`) `sim` benchmarks out of `mbx-cache` reads and writes, and honor `--no-cache` to bypass both lookup and upload.
 
@@ -23,5 +23,4 @@ Recommendations for the implementer:
 
 ## Required
 
-- [Reuse verified local sim and quick results](/quest/m0/sim-result-reuse.md) - defines exact `sim` cache keys, local reuse, and input validation
 - [Cross-host content-addressed test-result caching via mbx-cache](/quest/m1/test/mbx-cache.md) - provides the shared `mbx-cache` v1 HTTP client and manifest schema
