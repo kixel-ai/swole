@@ -10,8 +10,9 @@ tree:
   [fingerprint](#fingerprints): hosted CI, a self-hosted runner, or an agent's own, with no
   third-party service in the loop. It replaces CodSpeed's runner over the benchmarks as they are
   written for it.
-- `swole quick`, an agent's local spot-check, counts them [natively](#quick), once each, with
-  the host's Linux perf counters, 20 to 50 times faster, and comparable only on hosts like this one.
+- `swole quick`, an agent's local spot-check, counts them [natively](#quick), once each (and with
+  `<base>`, again for each [noise floor](#noise-floors)), with the host's Linux perf counters, 20 to
+  50 times faster, and comparable only on hosts like this one.
 - `swole bench`, what gates a release, [times](#bench) them by wall clock on any Linux or macOS host, alone or paired
   with a base commit's, beside what each process used and every perf counter the host's
   [capabilities](#capabilities) allow.
@@ -443,6 +444,40 @@ fails, as does one compare cannot resolve by name alone, such as `name@1.0` or a
 package.
 Another compare of the same repository waits, on a lock beside the worktree, until this one
 has counted both sides.
+
+### Noise floors
+
+A `sim` count that is not sampled repeats exactly, and a sampled one carries the spread of its
+runs, so `sim` judges a change by those. `quick`'s counts are one native run each, whose
+instructions an interrupt moves by one or two and whose time, misses, and memory move with the
+host's load, so `swole quick <base>` learns how far two counts of the same code differ, for each
+benchmark and measure of this repository on this host's fingerprint (and, for a benchmark that
+reads variables of its environment, under the same variables), and judges each change against it
+instead of a fixed percentage. After it counts the working tree it counts it again: once more
+for each benchmark whose count is not sampled, and seven more times for those with no floor yet,
+only those; the recounts always measure fresh. A kept result of the working tree (see [Reuse](#reuse)) is judged by its floor as a measured count is, and counts again only when some perf counter event it counted exactly (`cycles:u`, say) has no floor at its value, and then all eight counts are fresh, since the kept count is of an earlier run's. For each measure it records the most two of those counts differed by and their mean.
+A floor judges a change only when the mean of its two counts is within twice or half of every
+count that learned it, which are the working tree's, since the spread of a count of a few
+instructions says nothing of one in the thousands: a floor learned at 500 judges changes whose
+mean is 250 to 1,000, and a larger change, or one of a benchmark that counted in another series
+on each side, has none; a benchmark whose count changed scale relearns a floor on the next run. Each change beside a floor says how it compares, at the mean of the two counts,
+so it reads the same either way round: `+6.66% (1.3× noise)` beyond it, `(within noise)` inside
+it, or `(no noise observed)` from a floor of zero, where the counts repeated exactly and any
+change moves the benchmark. A change within its floor held, whichever of the headline or the
+details table it is in, a benchmark whose instructions held but whose other perf counter event moved beyond
+its floor prints its details, and a likely cause is read only from what moved. A measure a run
+sampled has its own spread and learns no floor.
+
+The floors are one file for each repository (every worktree of a clone shares it, under a lock)
+and fingerprint under `~/.cache/swole/noise` (or `$XDG_CACHE_HOME`), holding for each measure
+a few groups of counts, of one scale each, the newest to 28 pairs, and at most the most recently
+counted benchmarks that fit in 8 MiB, so later runs add to the first rather than replace it, and
+old code's noise ages out. A floor is the largest spread seen among the groups that judge it, so
+it shrinks only as old groups age out. Delete the file to learn again. `--report` records each
+benchmark's groups as `noise`, by measure: the `absolute` spread, the `mean_least` and
+`mean_most` of the counts that had it, and their `pairs`.
+`bench` judges its timing by its own paired intervals, and a `sim` or `bench` compare learns no
+floors.
 
 ## Quick
 
@@ -1042,7 +1077,8 @@ fingerprint and its inputs, the base's commit when there is one, and for each be
 side's measures by name, each a `value` and a `unit` (a call's share, for `bench`), and for one
 counted several times, the `lower` and `upper` of its samples, for `sim` every
 [simulated event](#simulated-cycles) and the estimated cycles, whether
-another thread ran beside it, the `text_bytes` of the executable it ran in by side, and for a paired
+another thread ran beside it, the `text_bytes` of the executable it ran in by side, for `quick`
+compares each measure's learned [noise floors](#noise-floors) as `noise`, and for a paired
 `bench`, the change and its interval. A benchmark
 that declares its [throughput](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#throughput) has each count and its
 allocations' per byte or item beside it, such as `estimated cycles/byte` or `instructions:u/byte`,
