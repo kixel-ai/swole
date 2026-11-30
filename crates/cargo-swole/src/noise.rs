@@ -116,11 +116,12 @@ pub struct Verdict {
 	pub note: Option<String>,
 }
 
-/// Whether `measure` is a perf counter event, such as `cycles:u`: the measures whose floors decide
-/// when a kept count recounts and which benchmarks print details, since a time, switch, fault, or
-/// ratio flips between zero and nonzero with the host's load, and no recount can calibrate it.
-fn event(measure: &str) -> bool {
-	measure.ends_with(":u")
+/// Whether `measure` is a perf counter event, such as `cycles:u`, not a ratio derived from them:
+/// the measures whose floors decide when a kept count recounts and which benchmarks print details,
+/// since a time, switch, fault, or ratio flips between zero and nonzero with the host's load, and
+/// no recount can calibrate it.
+fn event(measure: &Measure) -> bool {
+	measure.unit == "events" && measure.name.ends_with(":u")
 }
 
 /// What `side` reads for a recorded counter `other` has and it lacks: zero, when the benchmark ran
@@ -317,7 +318,7 @@ impl Floors {
 	fn calibrated(&self, name: &str, measures: &[Measure]) -> bool {
 		measures
 			.iter()
-			.filter(|measure| measure.spread.is_none() && event(&measure.name))
+			.filter(|measure| measure.spread.is_none() && event(measure))
 			.all(|measure| self.floor(name, &measure.name, measure.value).is_some())
 	}
 
@@ -505,7 +506,7 @@ impl Floors {
 	/// Whether any perf counter event of `name` moved beyond its floor from `base` to `head`.
 	pub fn moved(&self, name: &str, base: &[Measure], head: &[Measure]) -> bool {
 		self.verdicts(name, base, head)
-			.any(|(measure, verdict)| event(&measure.name) && verdict.moved)
+			.any(|(measure, verdict)| event(measure) && verdict.moved)
 	}
 
 	/// `head` with each measure that changed within its floor held at `base`'s value, so a likely
@@ -749,6 +750,25 @@ mod tests {
 			Measure::new("user time", 0.0, "ns"),
 		];
 		assert!(drawn(&headline, &counted(time.to_vec(), true), &fresh).is_none());
+	}
+
+	#[test]
+	fn a_ratio_of_events_is_no_event() {
+		let ratio = |value: f64| Measure::new("branch miss rate:u", value, "%");
+		let mut floors = Floors::default();
+		floors.record(&BTreeMap::from([("b".to_owned(), vec![vec![ratio(1.0)]; FIRST])]));
+		// A floor for the ratio alone moves no benchmark, and a kept head without one still skips.
+		assert!(
+			floors
+				.verdicts("b", &[ratio(1.0)], &[ratio(2.0)])
+				.any(|(_, verdict)| verdict.moved)
+		);
+		assert!(!floors.moved("b", &[ratio(1.0)], &[ratio(2.0)]));
+		let headline = Measure::new(HEADLINE, 1000.0, "events");
+		let mut held = Floors::default();
+		held.record(&BTreeMap::from([("b".to_owned(), vec![vec![headline.clone()]; FIRST])]));
+		let kept = counted(vec![headline.clone(), ratio(1.0)], true);
+		assert!(drawn(&held, &kept, &[headline, ratio(1.0)]).is_none());
 	}
 
 	#[test]
