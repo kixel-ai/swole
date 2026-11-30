@@ -6,7 +6,7 @@ Each `cargo-swole` release on crates.io gets attested prebuilt binaries, which c
 
 ## Plan
 
-Call crabx's release pipeline from `release.yml` the way crabx's own `release.yml` does: a `check` job runs `crabx-dry-run.yml`, `crate` needs it, and a `binaries` job runs `crabx.yml` after `crate`, pinned to the same pipeline release.
+Call crabx's release pipeline from `release.yml` the way crabx's own `release.yml` does: a `check` job runs `crabx-dry-run.yml`, the `release` job (release-plz) needs it, and a `binaries` job runs `crabx.yml` after `release`, pinned to the same pipeline release.
 
 As of `pipeline-v1.0.1`, the pipeline can't do this for swole:
 
