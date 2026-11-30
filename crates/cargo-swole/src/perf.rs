@@ -211,7 +211,8 @@ impl Sampling {
 				config: u64::from(pmu.extended) << PERF_PMU_TYPE_SHIFT,
 				sample_period: PERIOD,
 				sample_type: PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_PERIOD,
-				flags: DISABLED | PRECISE,
+				flags: DISABLED | PRECISE | WATERMARK,
+				wakeup_events: WAKE_AT,
 				..Attr::default()
 			},
 		};
@@ -1444,6 +1445,11 @@ const PERF_PMU_TYPE_SHIFT: u32 = 32;
 const PERF_FORMAT_TOTAL_TIME_ENABLED: u64 = 1;
 const PERF_FORMAT_TOTAL_TIME_RUNNING: u64 = 2;
 pub(crate) const DISABLED: u64 = 1 << 0;
+/// Wakes a reader by the bytes its ring holds, `wakeup_events` being their count.
+pub(crate) const WATERMARK: u64 = 1 << 14;
+/// The bytes a ring holds before it wakes its reader: a quarter of a profile's ring, which a
+/// reader polling it empties well before the rest fills.
+pub(crate) const WAKE_AT: u32 = 64 << 10;
 /// `inherit`: every thread and child the task starts from then on counts a copy of the event.
 pub(crate) const INHERIT_THREADS: u64 = 1 << 1;
 const EXCLUDE_USER: u64 = 1 << 4;
@@ -1540,7 +1546,7 @@ pub(crate) fn traced(attr: &Attr, cpu: i32) -> std::io::Result<i32> {
 
 /// `perf_event_open(2)`, making the system call alone, as between fork and exec.
 #[cfg(target_os = "linux")]
-fn perf_event_open(attr: &Attr, pid: i32, cpu: i32, group: i32, flags: u64) -> std::io::Result<i32> {
+pub(crate) fn perf_event_open(attr: &Attr, pid: i32, cpu: i32, group: i32, flags: u64) -> std::io::Result<i32> {
 	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 	{
 		// SAFETY: `attr` is a `perf_event_attr` of the size it states, read during the call.
