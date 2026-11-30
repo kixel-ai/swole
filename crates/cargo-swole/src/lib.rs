@@ -880,14 +880,14 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	let mut first: Vec<Vec<Found>> = Vec::new();
 	// What to keep of each fresh result, once every check of the run passes.
 	let mut kept: Vec<reuse::Prepared> = Vec::new();
-	for (hit, plan) in reused.iter_mut().zip(plans) {
+	for ((hit, plan), job) in reused.iter_mut().zip(plans).zip(&jobs) {
 		if let Some(hit) = hit.take() {
 			first.push(vec![hit]);
 			continue;
 		}
 		let found = measured.next().expect("run measured each job it was given");
 		if let (Some(reuse), Some(plan), [one]) = (&reuse, plan, found.as_slice()) {
-			match reuse.prepare(&plan, one) {
+			match reuse.prepare(&plan, job, one) {
 				Ok(prepared) => kept.push(prepared),
 				Err(because) => unkept.entry(because).or_default().push(one.name.clone()),
 			}
