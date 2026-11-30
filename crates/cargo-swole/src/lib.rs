@@ -83,7 +83,8 @@ usage: swole quick [<base>] [options] [-- cargo bench args...]
        swole list [-- cargo bench args...]
        swole fingerprint quick|sim|bench
 
-quick counts each benchmark once, natively, with this host's perf counters; sim counts each
+quick counts each benchmark once, natively, with this host's perf counters, and with <base>
+again to learn its noise; sim counts each
 under Valgrind, the same on any host that shares its fingerprint; bench times each by wall clock,
 with every perf counter this host allows. With <base>, a commit, each measures <base> too, in
 a worktree of its own under ~/.cache/swole, and prints each change.

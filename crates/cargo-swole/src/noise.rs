@@ -26,21 +26,25 @@ const PAIRS: u64 = 5;
 /// first group's alone, so later pairs of the same code add to it and older code's age out.
 const WINDOW: u64 = 28;
 
-/// How many benchmarks a host's store keeps, the least recently counted dropped first.
-const BENCHMARKS: usize = 1 << 14;
+/// The most a store file may hold, which a run reads whole: a save keeps the most recently counted
+/// benchmarks that fit in half of it.
+const LIMIT: usize = 1 << 24;
 
-/// The most a store file may hold, which a run reads whole.
-const LIMIT: u64 = 1 << 26;
+/// How far a count may stray from the mean of the group that learned its floor before the floor
+/// stops following it: a group's spread says how a count of that size varies, such as a few
+/// interrupts' instructions, which a count of another size varies by as much, and a count of the
+/// same size by the same fraction, so the floor scales with the count only within this factor.
+const SCALE: f64 = 2.0;
 
 /// The format of a store file, which a change to what it holds bumps.
 const VERSION: u64 = 1;
 
-/// How far one group's counts of the same code differed: the most any two of them did, as a
-/// fraction of the pair's mean and as a count, and how many pairs it had.
+/// How far one group's counts of the same code differed: the most any two of them did, the mean
+/// of the counts, and how many pairs they made.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Group {
-	relative: f64,
 	absolute: f64,
+	mean: f64,
 	pairs: u64,
 }
 
@@ -48,20 +52,25 @@ impl Group {
 	/// The spread of `counts`, of one benchmark's measure across the run's passes.
 	fn new(counts: &[f64]) -> Option<Self> {
 		let mut group = Self {
-			relative: 0.0,
 			absolute: 0.0,
+			mean: counts.iter().map(|count| count.abs()).sum::<f64>() / counts.len() as f64,
 			pairs: 0,
 		};
 		for (index, a) in counts.iter().enumerate() {
 			for b in &counts[index + 1..] {
-				let diff = (a - b).abs();
-				let mean = (a.abs() + b.abs()) / 2.0;
-				group.absolute = group.absolute.max(diff);
-				group.relative = group.relative.max(if mean > 0.0 { diff / mean } else { 0.0 });
+				group.absolute = group.absolute.max((a - b).abs());
 				group.pairs += 1;
 			}
 		}
 		(group.pairs > 0).then_some(group)
+	}
+
+	/// How far two counts differ when the first is `at`.
+	fn floor(&self, at: f64) -> f64 {
+		if self.mean == 0.0 || at == 0.0 {
+			return self.absolute;
+		}
+		self.absolute * (at.abs() / self.mean).clamp(1.0 / SCALE, SCALE)
 	}
 }
 
@@ -81,24 +90,29 @@ pub struct Verdict {
 	pub note: Option<String>,
 }
 
-/// The noise floors of one host fingerprint's benchmarks.
+/// The noise floors of one repository's benchmarks on one host fingerprint.
 #[derive(Clone, Default)]
 pub struct Floors {
 	path: PathBuf,
 	fingerprint: String,
+	repo: String,
 	run: u64,
 	benchmarks: BTreeMap<String, Entry>,
 }
 
 impl Floors {
-	/// The store of `fingerprint`, empty when no run has learned any.
-	fn open(fingerprint: &str) -> Result<Self, String> {
+	/// The store of the repository `repo`, whose clones and worktrees share it, on `fingerprint`,
+	/// empty when no run has learned any: another repository's benchmark of the same name has its
+	/// own noise.
+	fn open(fingerprint: &str, repo: &str) -> Result<Self, String> {
 		let mut hash = Fnv::default();
 		hash.write(fingerprint);
+		hash.write(repo);
 		let path = crate::cache()?.join("noise").join(format!("{:016x}.json", hash.0));
 		let mut floors = Self {
 			path,
 			fingerprint: fingerprint.to_owned(),
+			repo: repo.to_owned(),
 			..Self::default()
 		};
 		let file = match std::fs::File::open(&floors.path) {
@@ -116,12 +130,12 @@ impl Floors {
 			.metadata()
 			.map_err(|e| format!("cannot read {}: {e}", floors.path.display()))?
 			.len();
-		if size > LIMIT {
+		if size > LIMIT as u64 {
 			return Err(fail("larger than any store swole writes"));
 		}
 		let value: Value = serde_json::from_reader(file).map_err(|e| fail(&format!("not a store ({e})")))?;
-		if value["version"] != VERSION || value["fingerprint"] != fingerprint {
-			return Err(fail("another version's or fingerprint's"));
+		if value["version"] != VERSION || value["fingerprint"] != fingerprint || value["repo"] != repo {
+			return Err(fail("another version's, fingerprint's, or repository's"));
 		}
 		let parsed = parse(&value).ok_or_else(|| fail("malformed"))?;
 		(floors.run, floors.benchmarks) = parsed;
@@ -130,14 +144,25 @@ impl Floors {
 
 	/// Counts the working tree again, as `again` does, as often as the benchmarks `head` counted
 	/// need to learn how much two counts of the same code differ, records each measure's spread
-	/// across its draws, and returns the floors of this host. A measure sampled on any pass has its
-	/// samples' spread as its own, so it learns none.
-	pub(crate) fn learn(head: &Counts, mut again: impl FnMut() -> Result<Counts, String>) -> Result<Self, String> {
-		let before = Self::open(&head.fingerprint)?;
-		if head.counts.is_empty() {
+	/// across its draws, and returns the floors of the repository `repo` on this host. A measure
+	/// sampled on any pass has its samples' spread as its own, so it learns none.
+	pub(crate) fn learn(
+		head: &Counts,
+		repo: &str,
+		mut again: impl FnMut() -> Result<Counts, String>,
+	) -> Result<Self, String> {
+		let before = Self::open(&head.fingerprint, repo)?;
+		// A benchmark whose headline is sampled is judged by its samples' spread, which no floor beside it
+		// would change.
+		let exact: Vec<&String> = head
+			.counts
+			.keys()
+			.filter(|name| !head.spread.contains_key(*name))
+			.collect();
+		if exact.is_empty() {
 			return Ok(before);
 		}
-		let wanted = if head.counts.keys().all(|name| before.calibrated(name)) {
+		let wanted = if exact.iter().all(|name| before.calibrated(name)) {
 			AGAIN
 		} else {
 			FIRST
@@ -161,7 +186,7 @@ impl Floors {
 			passes.push(shown);
 		}
 		// Read again now, since other runs of this host learn while this one counts.
-		let mut floors = Self::open(&head.fingerprint)?;
+		let mut floors = Self::open(&head.fingerprint, repo)?;
 		floors.record(&passes);
 		floors.save()?;
 		Ok(floors)
@@ -205,18 +230,23 @@ impl Floors {
 				}
 			}
 		}
-		if self.benchmarks.len() > BENCHMARKS {
-			let mut lasts: Vec<u64> = self.benchmarks.values().map(|entry| entry.last).collect();
-			lasts.sort_unstable();
-			let cutoff = lasts[self.benchmarks.len() - BENCHMARKS];
-			self.benchmarks.retain(|_, entry| entry.last >= cutoff);
-		}
 	}
 
 	/// Writes the store whole at its path, through a file of its own, so a run reading it never
 	/// sees half of one.
 	fn save(&self) -> Result<(), String> {
-		let benchmarks: Map<String, Value> = self
+		let text = self.encode(LIMIT / 2);
+		let dir = self.path.parent().expect("a store lives in a directory");
+		std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+		let partial = self.path.with_extension(format!("{}.partial", std::process::id()));
+		std::fs::write(&partial, text).map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
+		std::fs::rename(&partial, &self.path).map_err(|e| format!("cannot write {}: {e}", self.path.display()))
+	}
+
+	/// The store as JSON of at most about `limit` bytes, the most recently counted benchmarks first
+	/// kept, so a host that counts more benchmarks than fit forgets the longest unseen.
+	fn encode(&self, limit: usize) -> String {
+		let mut entries: Vec<(&String, &Entry, String)> = self
 			.benchmarks
 			.iter()
 			.map(|(name, entry)| {
@@ -226,25 +256,33 @@ impl Floors {
 					.map(|(measure, groups)| {
 						let groups: Vec<Value> = groups
 							.iter()
-							.map(|group| json!([group.relative, group.absolute, group.pairs]))
+							.map(|group| json!([group.absolute, group.mean, group.pairs]))
 							.collect();
 						(measure.clone(), groups.into())
 					})
 					.collect();
-				(name.clone(), json!({ "last": entry.last, "measures": measures }))
+				let text = json!({ "last": entry.last, "measures": measures }).to_string();
+				(name, entry, text)
 			})
 			.collect();
-		let text = json!({
+		entries.sort_by(|a, b| b.1.last.cmp(&a.1.last).then(a.0.cmp(b.0)));
+		let mut size = 0;
+		let kept: Map<String, Value> = entries
+			.into_iter()
+			.take_while(|(name, _, text)| {
+				size += name.len() + text.len();
+				size <= limit
+			})
+			.map(|(name, _, text)| (name.clone(), serde_json::from_str(&text).expect("it was just written")))
+			.collect();
+		json!({
 			"version": VERSION,
 			"fingerprint": self.fingerprint,
+			"repo": self.repo,
 			"run": self.run,
-			"benchmarks": benchmarks,
-		});
-		let dir = self.path.parent().expect("a store lives in a directory");
-		std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-		let partial = self.path.with_extension(format!("{}.partial", std::process::id()));
-		std::fs::write(&partial, text.to_string()).map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
-		std::fs::rename(&partial, &self.path).map_err(|e| format!("cannot write {}: {e}", self.path.display()))
+			"benchmarks": kept,
+		})
+		.to_string()
 	}
 
 	/// How far two counts of `measure` of the benchmark `name` differ when the first is `at`, the
@@ -254,14 +292,7 @@ impl Floors {
 		if groups.iter().map(|group| group.pairs).sum::<u64>() < PAIRS {
 			return None;
 		}
-		Some(groups.iter().fold(0.0, |floor: f64, group| {
-			// A count of zero has no relative spread, only an absolute one.
-			floor.max(if at == 0.0 {
-				group.absolute
-			} else {
-				group.relative * at.abs()
-			})
-		}))
+		Some(groups.iter().fold(0.0, |floor: f64, group| floor.max(group.floor(at))))
 	}
 
 	/// What a change of `measure` of `name` from `base` to `head` says against the floor, when
@@ -289,8 +320,8 @@ impl Floors {
 		})
 	}
 
-	/// What a report records of the floors of the benchmark `name`: each measure's spread as a
-	/// fraction of its count and as a count, the most any recent group saw.
+	/// What a report records of the floors of the benchmark `name`: each measure's most two counts of
+	/// the same code differed by, and the mean of the counts that did, the most any recent group saw.
 	pub fn report(&self, name: &str) -> Option<Value> {
 		let measures: Map<String, Value> = self
 			.benchmarks
@@ -303,8 +334,8 @@ impl Floors {
 				(
 					measure.clone(),
 					json!({
-						"relative": crate::metrics::number(most(|g| g.relative)),
 						"absolute": crate::metrics::number(most(|g| g.absolute)),
+						"mean": crate::metrics::number(most(|g| g.mean)),
 					}),
 				)
 			})
@@ -323,12 +354,12 @@ fn parse(value: &Value) -> Option<(u64, BTreeMap<String, Entry>)> {
 				.as_array()?
 				.iter()
 				.map(|group| {
-					let [relative, absolute, pairs] = group.as_array()?.as_slice() else {
+					let [absolute, mean, pairs] = group.as_array()?.as_slice() else {
 						return None;
 					};
 					Some(Group {
-						relative: relative.as_f64().filter(|v| *v >= 0.0)?,
 						absolute: absolute.as_f64().filter(|v| *v >= 0.0)?,
+						mean: mean.as_f64().filter(|v| *v >= 0.0)?,
 						pairs: pairs.as_u64()?,
 					})
 				})
@@ -373,7 +404,7 @@ mod tests {
 		// No two differ by more than 8 of some 1000.
 		let floors = floors(&[1000.0, 1001.0, 1002.0, 1003.0, 1004.0, 1005.0, 1006.0, 1008.0]);
 		let floor = floors.floor("b", HEADLINE, 2000.0).unwrap();
-		assert!((floor - 2000.0 * 8.0 / 1004.0).abs() < 0.1, "{floor}");
+		assert!((floor - 2000.0 * 8.0 / 1004.0).abs() < 0.2, "{floor}");
 		let small = floors.verdict("b", HEADLINE, 2000.0, 2000.0 + floor / 2.0).unwrap();
 		assert_eq!((small.moved, small.note.as_deref()), (false, Some("within noise")));
 		let big = floors.verdict("b", HEADLINE, 2000.0, 2000.0 + floor * 4.2).unwrap();
@@ -414,12 +445,34 @@ mod tests {
 		}
 		// The noisy group aged out.
 		assert_eq!(floors.floor("b", HEADLINE, 7.0), Some(0.0));
+	}
+
+	#[test]
+	fn a_save_keeps_the_newest_benchmarks_that_fit() {
+		let mut floors = Floors::default();
 		let pass = |name: &str| BTreeMap::from([(name.to_owned(), vec![Measure::new(HEADLINE, 7.0, "events")])]);
-		for index in 0..BENCHMARKS + 1 {
-			floors.record(&[pass(&index.to_string()), pass(&index.to_string())]);
+		for index in 0..20 {
+			floors.record(&[pass(&format!("b{index:02}")), pass(&format!("b{index:02}"))]);
 		}
-		assert_eq!(floors.benchmarks.len(), BENCHMARKS);
-		assert!(!floors.benchmarks.contains_key("b"));
+		let whole: Value = serde_json::from_str(&floors.encode(usize::MAX)).unwrap();
+		assert_eq!(whole["benchmarks"].as_object().unwrap().len(), 20);
+		let small: Value = serde_json::from_str(&floors.encode(400)).unwrap();
+		let names: Vec<&String> = small["benchmarks"].as_object().unwrap().keys().collect();
+		assert!(names.len() > 1 && names.len() < 20, "{names:?}");
+		// Each run counts one, and the newest are the last.
+		assert!(names.contains(&&"b19".to_owned()) && !names.contains(&&"b00".to_owned()));
+	}
+
+	#[test]
+	fn a_floor_follows_a_count_only_within_the_scale_it_learned() {
+		// Mostly zero beside a rare two: its floor of two does not grow with a count in the thousands.
+		let floors = floors(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0]);
+		assert!(floors.floor("b", HEADLINE, 5000.0).unwrap() <= 4.0);
+		assert!(floors.verdict("b", HEADLINE, 5000.0, 12000.0).unwrap().moved);
+		// A count of a thousand with spread eight grows to twice that by a count of twice its size.
+		let floors = self::floors(&[1000.0, 1008.0, 1000.0, 1000.0, 1000.0]);
+		assert!((floors.floor("b", HEADLINE, 2000.0).unwrap() - 16.0).abs() < 0.2);
+		assert!((floors.floor("b", HEADLINE, 100000.0).unwrap() - 16.0).abs() < 0.2);
 	}
 
 	#[test]

@@ -10,7 +10,8 @@ tree:
   [fingerprint](#fingerprints): hosted CI, a self-hosted runner, or an agent's own, with no
   third-party service in the loop. It replaces CodSpeed's runner over the benchmarks as they are
   written for it.
-- `swole quick`, an agent's local spot-check, counts them [natively](#quick), once each, with
+- `swole quick`, an agent's local spot-check, counts them [natively](#quick), once each (and with
+  `<base>`, again for each [noise floor](#noise-floors)), with
   the host's Linux perf counters, 20 to 50 times faster, comparable only on hosts like this one,
   and exact for a call far shorter than the timer's tick, where an interrupt is unlikely; `sim`
   is the mode that repeats exactly.
@@ -365,22 +366,25 @@ A `sim` count that is not sampled repeats exactly, and a sampled one carries the
 runs, so `sim` judges a change by those. `quick`'s counts are one native run each, whose
 instructions an interrupt moves by one or two and whose time, misses, and memory move with the
 host's load, so `swole quick <base>` learns how far two counts of the same code differ, for each
-benchmark and measure on this host's fingerprint, and judges each change against it instead of a
-fixed percentage. After it counts the working tree it counts it again, seven more times for a
-benchmark it has learned nothing about and once more otherwise, and records, for each measure,
-the most two of those counts differed by, as a fraction of the pair's mean and as a count. A
-measure that repeated exactly has a floor of zero, and any change in it moves the benchmark.
+benchmark and measure of this repository on this host's fingerprint, and judges each change
+against it instead of a fixed percentage. After it counts the working tree it counts it again,
+seven more times when a benchmark whose count is not sampled has no floor yet and once more
+otherwise, and records, for each measure, the most two of those counts differed by and their mean.
+A measure that repeated exactly has a floor of zero, and any change in it moves the benchmark.
+A floor follows a count up to twice or down to half the size of the counts that learned it, and
+no further, since the spread of a count of a few instructions says nothing of one in the thousands.
 Each change beside a floor says how it compares: `+6.66% (1.3× noise)` beyond it, `(within
 noise)` inside it, or `(exact)` from a floor of zero, and a change within its floor held,
 whichever of the headline or the details table it is in. A measure a run sampled has its own
 spread and learns no floor.
 
-The floors are one file for each fingerprint under `~/.cache/swole/noise` (or
-`$XDG_CACHE_HOME`), holding for each measure the spread of its newest groups of counts until
-they hold 28 pairs, and at most the newest 16,384 benchmarks, so later runs add to the first
-rather than replace it, and old code's noise ages out. A floor is the largest spread seen, so it
-shrinks only as old groups age out. Delete the file to learn again. `--report` records each
-benchmark's learned floors as `noise`: each measure's `relative` spread and `absolute` one.
+The floors are one file for each repository (every worktree of a clone shares it) and
+fingerprint under `~/.cache/swole/noise` (or `$XDG_CACHE_HOME`), holding for each measure its
+newest groups of counts until they hold 28 pairs, and at most the most recently counted
+benchmarks that fit in 8 MiB, so later runs add to the first rather than replace it, and old
+code's noise ages out. A floor is the largest spread seen, so it shrinks only as old groups age
+out. Delete the file to learn again. `--report` records each benchmark's learned floors as
+`noise`: each measure's `absolute` spread and the `mean` of the counts that had it.
 `bench` judges its timing by its own paired intervals, and a `sim` or `bench` compare learns no
 floors.
 
