@@ -219,7 +219,6 @@ fn times_each_harness_benchmark() {
 			"\nOther threads ran beside {}, so bench counted every thread",
 			THREADED.map(|name| format!("{file}{name}")).join(", ")
 		)));
-		assert!(head("alone")["instructions:u"].get("lower").is_none());
 		// A call of `alone` spins a thousand times, some four thousand instructions, as Valgrind
 		// counts it, and as many calls of a counter pass share them.
 		let instructions = head("alone")["instructions:u"]["value"].as_f64().unwrap();
@@ -268,6 +267,12 @@ fn times_each_harness_benchmark() {
 		if pass(&["slots:u"]) || pass(&["topdown-retiring:u"]) {
 			// A long call makes the breakdown's window edges a small part of what it measures.
 			let long = head("unstable[8000]");
+			let raw = if pass(&["slots:u"]) {
+				"slots:u"
+			} else {
+				"topdown-retiring:u"
+			};
+			assert!(long.get(raw).is_some(), "{long}");
 			let first = [
 				"retiring",
 				"bad speculation",
@@ -292,8 +297,8 @@ fn times_each_harness_benchmark() {
 			let amd = host.iter().any(|line| line.contains("de_no_dispatch_per_slot"));
 			let least = if amd && !pass(&[smt]) { 0.0 } else { 90.0 };
 			assert!((least..=100.5).contains(&total), "{total}: {long}");
-			for share in first {
-				if let Some(measure) = long.get(format!("topdown {share}")) {
+			for name in std::iter::once(raw.to_owned()).chain(first.map(|share| format!("topdown {share}"))) {
+				if let Some(measure) = long.get(name) {
 					let value = measure["value"].as_f64().unwrap();
 					let lower = measure["lower"].as_f64().unwrap();
 					let upper = measure["upper"].as_f64().unwrap();

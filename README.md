@@ -561,10 +561,12 @@ count the threads a process starts and nothing else (without 1 MiB stack padding
 and randomness stay the host's while detecting even short-lived workers spawned and joined inside a
 timed sample or counter pass. Such a benchmark counts every thread, [as `quick`](#quick) counts a
 threaded one: its counter passes open counters every thread inherits, when its timed samples saw
-another thread, or once a pass of the calling thread's counters sees one, and run five times, each
-measure the median of the five with their least and most, marked sampled (`~`) in the table, as
-`lower` and `upper` in `--report`, and compared by their spread, and a note under the table names
-it. Each `:k` count of such a benchmark also holds the kernel's own work to start and stop counting,
+another thread, or once a pass of the calling thread's counters sees one, and run five times.
+Counters and same-group ratios use the median of the five with their least and most, marked
+sampled (`~`) in the table and as `lower` and `upper` in `--report`. Paired results compare
+their spreads, and a note under the table names the threaded benchmarks. The
+[top-down percentages](#diagnostics) use the mean. Each `:k` count of such a benchmark also holds
+the kernel's own work to start and stop counting,
 which no read in user space keeps out: some 10,000 instructions a call on an AMD Ryzen 9 9950X, 18,000
 on an Intel E-core, and more with each other thread alive. swole leaves it in rather than subtract a
 floor, which would take the other threads' kernel work with it. A table after the times
@@ -820,10 +822,12 @@ does, each where the run took what it divides, into the details table and `--rep
   It uses six or eight slots a cycle and includes the SMT sibling's share where the PMU has a
   counter to spare. If the counted categories disagree with the budget at the window edges,
   swole divides by the greater of the slots and the accounted total. The breakdown counts user
-  space alone and splits each AMD first-level share using a pair counted together.
+  space alone and splits each AMD first-level share using a pair counted together. On AMD the
+  fetch latency estimate scales with the same slot budget as frontend bound.
   Top-down percentages average five rounds, marked sampled (`~`) with the least and most
   observed. Each round divides its own slots, and single-threaded benchmarks repeat only the
-  passes that feed the breakdown.
+  passes that feed the breakdown. Counters and same-group ratios from those passes also show
+  their observed range.
 
 A ratio of a sampled measure is sampled, its spread the widest its inputs' allow. A percentage's
 change shows in points (`pp`).

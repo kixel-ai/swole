@@ -8,6 +8,7 @@
 //! stops, and reads them. The probe opens the same counters with the same privileges, so what it
 //! finds is what each job gets.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -1124,10 +1125,13 @@ impl Usage {
 	}
 }
 
+/// A pass's raw counts and the number of calls they cover.
+type PassCounts = (Vec<u64>, u64);
+
 /// Each counter `passes` read, a call's share over each pass's calls, then what derives from
 /// counters that ran in the same group, over the same window: instructions a cycle and cycles a
 /// reference cycle in each ring, and the top-down breakdown.
-pub fn measures<'a>(passes: &[Pass], values: impl IntoIterator<Item = &'a (Vec<u64>, u64)>) -> Vec<crate::Measure> {
+pub fn measures<'a>(passes: &[Pass], values: impl IntoIterator<Item = &'a PassCounts>) -> Vec<crate::Measure> {
 	// Each group's events by name, a call's share of each, its scale applied.
 	let groups: Vec<Vec<(&str, f64)>> = passes
 		.iter()
@@ -1174,6 +1178,36 @@ pub fn measures<'a>(passes: &[Pass], values: impl IntoIterator<Item = &'a (Vec<u
 	}
 	out.extend(breakdown(&together));
 	out
+}
+
+/// Summarizes the passes that ran more than once and keeps one reading for the other passes.
+pub fn sampled_measures(passes: &[Pass], values: &[Vec<PassCounts>]) -> Result<Vec<crate::Measure>, String> {
+	let rounds = values.iter().map(Vec::len).max().unwrap_or(1);
+	let measures_at = |round| {
+		measures(
+			passes,
+			values.iter().map(|samples| samples.get(round).unwrap_or(&samples[0])),
+		)
+	};
+	if rounds == 1 {
+		return Ok(measures_at(0));
+	}
+
+	// A single pass gives its raw counters and same-group ratios. The breakdown may need
+	// inputs from several passes, so compute its shares from the full set for each round.
+	let repeated: BTreeSet<_> = passes
+		.iter()
+		.zip(values)
+		.filter(|(_, samples)| samples.len() > 1)
+		.flat_map(|(pass, samples)| measures(std::slice::from_ref(pass), &samples[..1]))
+		.map(|measure| measure.name)
+		.collect();
+	let sampled = |measure: &crate::Measure| topdown_share(&measure.name) || repeated.contains(&measure.name);
+	let (first, mut single): (Vec<_>, Vec<_>) = measures_at(0).into_iter().partition(sampled);
+	let mut samples = vec![first];
+	samples.extend((1..rounds).map(|round| measures_at(round).into_iter().filter(sampled).collect()));
+	single.extend(crate::summarize(&samples)?);
+	Ok(single)
 }
 
 /// Whether `name` is a ratio `measures` derives, which a count leaves out where its denominator
@@ -1281,11 +1315,11 @@ fn breakdown(together: &Together) -> Vec<crate::Measure> {
 		{
 			split(&mut out, LEVEL_TWO[0], r, r * microcode / retired);
 		}
-		// Cycles no op came from the frontend at all, every slot of each, are its latency.
+		// Fully idle cycles give a fraction of the physical slots. Scale it like its parent.
 		if let Some([cycles, idle]) = together.find([CYCLES, FRONTEND_IDLE])
 			&& cycles > 0.0
 		{
-			split(&mut out, LEVEL_TWO[2], f, idle / cycles);
+			split(&mut out, LEVEL_TWO[2], f, (idle / cycles) * (slots / total));
 		}
 		if let Some([mispredicts, resyncs]) = together.find([MISPREDICTS, RESYNCS])
 			&& mispredicts + resyncs > 0.0
@@ -2032,15 +2066,24 @@ mod tests {
 			]],
 			read: false,
 		};
+		let frontend = Pass {
+			groups: vec![vec![own(CYCLES, 1), own(FRONTEND_IDLE, 1)]],
+			read: false,
+		};
 		// Scale the 1,000 accounted slots into the 800 physical slots proportionally.
 		assert_eq!(
-			percentages(std::slice::from_ref(&first), &[(vec![100, 300, 200, 400, 300, 100], 1)]),
+			percentages(
+				&[first.clone(), frontend],
+				&[(vec![100, 300, 200, 400, 300, 100], 1), (vec![100, 25], 1)],
+			),
 			named(&[
 				("topdown retiring", 30.0),
 				("topdown bad speculation", 10.0),
 				("topdown frontend bound", 30.0),
 				("topdown backend bound", 20.0),
 				("topdown SMT contention", 10.0),
+				("topdown fetch latency", 20.0),
+				("topdown fetch bandwidth", 10.0),
 			])
 		);
 		// Cap spill-in retirement at the dispatches and leave the sibling's slots unaccounted.
@@ -2054,6 +2097,33 @@ mod tests {
 				("topdown backend bound", 10.0),
 			])
 		);
+	}
+
+	#[test]
+	fn only_repeated_passes_give_counter_spreads() {
+		let repeated = Pass {
+			groups: vec![vec![own("instructions:u", 1), own("cycles:u", 1)]],
+			read: false,
+		};
+		let single = Pass {
+			groups: vec![vec![own("branches:u", 1)]],
+			read: false,
+		};
+		let measures = sampled_measures(
+			&[repeated, single],
+			&[
+				vec![(vec![18, 18], 2), (vec![90, 30], 3), (vec![20, 10], 1)],
+				vec![(vec![66], 3)],
+			],
+		)
+		.unwrap();
+		let reading = |name| {
+			let measure = measures.iter().find(|measure| measure.name == name).unwrap();
+			(measure.value, measure.spread)
+		};
+		assert_eq!(reading("instructions:u"), (20.0, Some((9.0, 30.0))));
+		assert_eq!(reading("IPC:u"), (2.0, Some((1.0, 3.0))));
+		assert_eq!(reading("branches:u"), (22.0, None));
 	}
 
 	#[test]
