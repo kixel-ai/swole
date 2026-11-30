@@ -13,7 +13,3 @@ A `sim` count whose code path depends on what a host path holds or whether it ex
 ## Hosts
 
 - linux - `sim` runs under Valgrind on Linux x86_64
-
-## Related
-
-- [Reuse verified local sim and quick results](/quest/m0/sim-result-reuse.md) - validates the same traced paths, with their contents, before reusing a result
