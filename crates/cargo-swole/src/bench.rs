@@ -207,6 +207,12 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			job.label
 		));
 	}
+	// The working tree's build gives the series its fingerprint; a base built with other flags is timed beside it.
+	let rustflags = after
+		.values()
+		.next()
+		.map(|job| job.rustflags.clone())
+		.unwrap_or_default();
 	let empty = BTreeMap::new();
 	let mut names: BTreeSet<String> = before
 		.as_ref()
@@ -575,6 +581,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		Some(bench_libc) => native.with_libc(Some(bench_libc)),
 		None => native,
 	};
+	let native = native.with_rustflags(&rustflags);
 	let host = native.label();
 	eprintln!("swole: fingerprint {host}");
 	let paired = checkout.is_some();
@@ -785,7 +792,7 @@ fn count(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path) -> Result<(Cou
 		libcs.iter().map(|(label, libc)| (label.as_str(), libc.as_deref())),
 		cfg!(target_os = "linux"),
 	)?;
-	let measures = crate::median(&rounds).map_err(|err| format!("{}: {err}", job.label))?;
+	let measures = crate::summarize(&rounds).map_err(|err| format!("{}: {err}", job.label))?;
 	Ok((
 		Counted {
 			measures,
@@ -1010,7 +1017,7 @@ fn trace(job: &Job, how: Tracing, dir: &Path) -> Result<Vec<Measure>, String> {
 	}
 }
 
-/// What one count of every pass found.
+/// What one round of passes, with extra samples for top-down counters, found.
 enum Passes {
 	/// Each counter's share of a call, and the benchmark's libc.
 	Measures(Vec<Measure>, Option<String>),
@@ -1018,8 +1025,8 @@ enum Passes {
 	Threaded,
 }
 
-/// Counts `job`'s benchmark once with each of `perf`'s passes as `how` says, in a process of its
-/// own for each, its output under `dir`, with counters every thread inherits when `every_thread`.
+/// Counts each pass in its own process under `dir`. A single-threaded count repeats only the
+/// passes needed for the top-down spread. The caller repeats inherited counts as whole rounds.
 fn passes(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path, every_thread: bool) -> Result<Passes, String> {
 	let Counting {
 		cpus,
@@ -1028,10 +1035,24 @@ fn passes(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path, every_thread:
 		throughput,
 		..
 	} = how;
-	let mut values = Vec::new();
+	let mut values: Vec<Vec<_>> = Vec::with_capacity(perf.passes.len());
 	let mut libcs: Vec<(String, Option<String>)> = Vec::new();
-	for (i, pass) in perf.passes.iter().enumerate() {
+	let passes = perf.passes.iter().enumerate().flat_map(|(i, pass)| {
+		let samples = if !every_thread && pass.has_topdown() {
+			SAMPLES
+		} else {
+			1
+		};
+		(0..samples).map(move |round| (i, pass, round))
+	});
+	for (i, pass, round) in passes {
 		let dir = dir.join(format!("pass-{}", i + 1));
+		let dir = if round == 0 {
+			values.push(Vec::new());
+			dir
+		} else {
+			dir.join(format!("sample-{}", round + 1))
+		};
 		std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 		let file = |name: &str| {
 			std::fs::File::create(dir.join(name))
@@ -1104,7 +1125,7 @@ fn passes(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path, every_thread:
 						dir.display()
 					)
 				})?;
-				values.push((reading.values.clone(), calls));
+				values[i].push((reading.values.clone(), calls));
 			}
 			_ => {
 				return Err(format!(
@@ -1119,7 +1140,8 @@ fn passes(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path, every_thread:
 		libcs.iter().map(|(label, libc)| (label.as_str(), libc.as_deref())),
 		cfg!(target_os = "linux"),
 	)?;
-	Ok(Passes::Measures(perf::measures(&perf.passes, &values), libc))
+	let measures = perf::sampled_measures(&perf.passes, &values).map_err(|err| format!("{}: {err}", job.label))?;
+	Ok(Passes::Measures(measures, libc))
 }
 
 /// Jobs by the benchmark each runs.
@@ -1937,6 +1959,8 @@ mod tests {
 			expect: None,
 			codspeed: false,
 			build: Default::default(),
+			owned: Default::default(),
+			rustflags: Default::default(),
 		};
 		let mut process = Process::spawn(&job, None, None, &dir).unwrap();
 		assert_eq!(process.sample(7).unwrap().nanos, 7);

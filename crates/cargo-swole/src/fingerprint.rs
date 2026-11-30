@@ -5,14 +5,26 @@
 //! differently on another. So does another Valgrind, and glibc's tunables, which can mask
 //! features under the same CPU, and the preload every count runs with, whose code runs inside
 //! what is counted, and the cache and branch simulation and the cycle model its estimated
-//! cycles come from. Each count names the fingerprint of all of them, so counts from two
-//! environments never share a series.
+//! cycles come from. So do the rustflags a benchmark was built with, whichever file or variable
+//! on this host they came from, which can pick instructions (`-C target-cpu=native`), and the
+//! CPU and target features `rustc` resolves them to from the real CPU. Each count
+//! names the fingerprint of all of them, so counts from two environments never share a series.
 
 use std::process::Command;
 
 #[cfg(target_os = "linux")]
 #[path = "../mapped_libc.rs"]
 mod mapped_libc;
+
+/// The rustflags the host gave a build, and what `rustc` resolves them to on this host.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HostFlags {
+	pub flags: Vec<String>,
+	/// The CPU `-C target-cpu=native` names and the target features `rustc` enables for the
+	/// flags, which `rustc` reads from the real CPU, where a count sees only what Valgrind
+	/// presents of it. Empty unless the flags set a `target-cpu` or `target-feature`.
+	pub resolved: Vec<String>,
+}
 
 /// The inputs of a fingerprint, and its label.
 #[derive(Clone)]
@@ -32,6 +44,9 @@ pub struct Fingerprint {
 	pub preload: String,
 	/// The simulated caches and branch predictor, and the cycles estimated from them.
 	pub simulation: String,
+	/// The rustflags the host gives the benchmarks' build, the environment's or Cargo's
+	/// configuration's: known only once they are built, so empty when probed.
+	pub rustflags: HostFlags,
 }
 
 impl Fingerprint {
@@ -44,10 +59,7 @@ impl Fingerprint {
 				"{arch} is not supported: only x86_64's CPU, as Valgrind presents it, is fingerprinted"
 			));
 		}
-		let version = output(
-			Command::new(crate::valgrind_path()?).arg("--version"),
-			"valgrind --version",
-		)?;
+		let version = crate::valgrind_version()?;
 		let exe = crate::perf::helper()?;
 		let mut probe = crate::valgrind(crate::Dump::Function)?;
 		crate::resolve_valgrind_lib(&mut probe)?;
@@ -64,14 +76,23 @@ impl Fingerprint {
 			String::from_utf8(out.stdout).map_err(|_| "the CPU probe under Valgrind printed something not UTF-8")?;
 		Ok(Self {
 			arch,
-			valgrind: version.trim().to_owned(),
+			valgrind: version.to_owned(),
 			valgrind_dir: loader.valgrind,
 			libc: loader.libc,
 			tunables: std::env::var("GLIBC_TUNABLES").ok(),
 			cpu,
 			preload: crate::preload::sim_hash(),
 			simulation: simulation(),
+			rustflags: HostFlags::default(),
 		})
+	}
+
+	/// This fingerprint with the rustflags a build was given.
+	pub fn with_rustflags(&self, rustflags: &HostFlags) -> Self {
+		Self {
+			rustflags: rustflags.clone(),
+			..self.clone()
+		}
 	}
 
 	/// Uses the libc recorded by the benchmarks in place of the probe's own.
@@ -84,7 +105,7 @@ impl Fingerprint {
 	/// Every input, a line each, but the CPU's, a line a leaf.
 	pub fn describe(&self) -> String {
 		format!(
-			"arch: {}\nvalgrind: {}\nvalgrind library directory: {}\nlibc: {}\nGLIBC_TUNABLES: {}\npreload: {}\nsimulation: {}\ncpu:\n{}",
+			"arch: {}\nvalgrind: {}\nvalgrind library directory: {}\nlibc: {}\nGLIBC_TUNABLES: {}\npreload: {}\nsimulation: {}\n{}cpu:\n{}",
 			self.arch,
 			self.valgrind,
 			self.valgrind_dir,
@@ -92,6 +113,7 @@ impl Fingerprint {
 			self.tunables.as_deref().unwrap_or("(unset)"),
 			self.preload,
 			self.simulation,
+			rustflags_line(&self.rustflags),
 			self.cpu
 		)
 	}
@@ -110,7 +132,35 @@ impl Fingerprint {
 		hash.write(&self.cpu);
 		hash.write(&self.preload);
 		hash.write(&self.simulation);
+		// Only when set, so the label of a build with none is the host's alone.
+		if !self.rustflags.flags.is_empty() {
+			hash.write(&rustflags_line(&self.rustflags));
+		}
 		format!("{}-{:012x}", self.arch, hash.0 >> 16)
+	}
+}
+
+/// The rustflags a build was given and what `rustc` resolved them to, as lines of a
+/// fingerprint's description, or nothing when it was given none.
+fn rustflags_line(rustflags: &HostFlags) -> String {
+	// A flag with a space in it would read as two, so each is quoted as Debug quotes it.
+	let quoted = |items: &[String]| {
+		items
+			.iter()
+			.map(|item| format!("{item:?}"))
+			.collect::<Vec<_>>()
+			.join(" ")
+	};
+	if rustflags.flags.is_empty() {
+		String::new()
+	} else if rustflags.resolved.is_empty() {
+		format!("rustflags: {}\n", quoted(&rustflags.flags))
+	} else {
+		format!(
+			"rustflags: {}\nresolved: {}\n",
+			quoted(&rustflags.flags),
+			quoted(&rustflags.resolved)
+		)
 	}
 }
 
@@ -146,6 +196,8 @@ pub struct Native {
 	pub preload: Option<String>,
 	/// The cpufreq governor of the core a bench times on, once it holds one.
 	pub governor: Option<String>,
+	/// The rustflags the host gives the benchmarks' build, known only once they are built.
+	pub rustflags: HostFlags,
 }
 
 impl Native {
@@ -162,7 +214,16 @@ impl Native {
 			tunables: std::env::var("GLIBC_TUNABLES").ok(),
 			preload: (mode == crate::Mode::Quick).then(crate::preload::hash),
 			governor: None,
+			rustflags: HostFlags::default(),
 		})
+	}
+
+	/// Returns a copy of this host description with the rustflags a build was given.
+	pub fn with_rustflags(&self, rustflags: &HostFlags) -> Self {
+		Self {
+			rustflags: rustflags.clone(),
+			..self.clone()
+		}
 	}
 
 	/// Returns a copy of this host description using the loaded libc reported by the benchmarks.
@@ -196,6 +257,7 @@ GLIBC_TUNABLES: {}
 "
 			));
 		}
+		out.push_str(&rustflags_line(&self.rustflags));
 		out.push_str(&format!("model:\n{}", self.model));
 		out
 	}
@@ -332,12 +394,6 @@ fn model() -> Result<String, String> {
 	Err("swole names CPUs on Linux and macOS alone".to_owned())
 }
 
-/// Runs `command`, returning its stdout, or failing with its stderr.
-fn output(command: &mut Command, what: &str) -> Result<String, String> {
-	let out = run(command, what)?;
-	String::from_utf8(out.stdout).map_err(|_| format!("{what} printed something not UTF-8"))
-}
-
 fn run(command: &mut Command, what: &str) -> Result<std::process::Output, String> {
 	let out = command.output().map_err(|e| format!("cannot run {what}: {e}"))?;
 	if !out.status.success() {
@@ -432,6 +488,7 @@ impl Fingerprint {
 			cpu: "00000000.0 0000000d 756e6547 6c65746e 49656e69\n".to_owned(),
 			preload: "0123456789ab".to_owned(),
 			simulation: simulation(),
+			rustflags: HostFlags::default(),
 		}
 	}
 }
@@ -439,6 +496,14 @@ impl Fingerprint {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	fn given(flags: &[&str], resolved: &[&str]) -> HostFlags {
+		let owned = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
+		HostFlags {
+			flags: owned(flags),
+			resolved: owned(resolved),
+		}
+	}
 
 	#[test]
 	fn the_label_names_the_architecture_and_is_stable() {
@@ -467,7 +532,40 @@ mod tests {
 		preload.preload = "ba9876543210".to_owned();
 		let mut simulated = Fingerprint::fixture();
 		simulated.simulation = simulation().replace("--LL=8388608", "--LL=16777216");
-		for changed in [tuned, other, relocated, libc, cpu, preload, simulated] {
+		let flags = |flags: &[&str]| Fingerprint::fixture().with_rustflags(&given(flags, &[]));
+		let native = flags(&["-Ctarget-cpu=native"]);
+		let other_flags = flags(&["-Ctarget-cpu=skylake"]);
+		let split = flags(&["-C", "target-cpu=native"]);
+		let spaced = flags(&["-Ctarget-cpu=native -Cdebuginfo=0"]);
+		let unspaced = flags(&["-Ctarget-cpu=native", "-Cdebuginfo=0"]);
+		// The same flags resolve differently on a host whose real CPU has other features, which
+		// Valgrind's CPUID can hide.
+		let resolved =
+			|features: &[&str]| Fingerprint::fixture().with_rustflags(&given(&["-Ctarget-cpu=native"], features));
+		let avx512 = resolved(&["target-cpu=icelake-server", "target_feature=\"avx512f\""]);
+		let avx2 = resolved(&["target-cpu=icelake-server", "target_feature=\"avx2\""]);
+		assert_ne!(avx512.label(), avx2.label());
+		assert_ne!(avx512.label(), native.label());
+		assert_eq!(
+			avx512.label(),
+			resolved(&["target-cpu=icelake-server", "target_feature=\"avx512f\""]).label()
+		);
+		assert!(avx512.describe().contains("resolved: \"target-cpu=icelake-server\" "));
+		assert_ne!(spaced.label(), unspaced.label());
+		for changed in [
+			tuned,
+			other,
+			relocated,
+			libc,
+			cpu,
+			preload,
+			simulated,
+			native,
+			other_flags,
+			split,
+			spaced,
+			avx512,
+		] {
 			assert_ne!(changed.label(), base);
 		}
 	}
@@ -482,6 +580,18 @@ mod tests {
 		a.libc = Some("glibc 2.39 (build-id 000000000001)".to_owned());
 		b.libc = Some("glibc 2.40 (build-id 000000000002)".to_owned());
 		assert_ne!(a.label(), b.label());
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn native_fingerprint_includes_rustflags() {
+		let host = Native::probe(crate::Mode::Quick).unwrap();
+		let flags = |flags: &[&str]| host.with_rustflags(&given(flags, &[]));
+		let native = flags(&["-Ctarget-cpu=native"]);
+		assert_ne!(native.label(), host.label());
+		assert_ne!(native.label(), flags(&["-Ctarget-cpu=skylake"]).label());
+		assert!(native.describe().contains("rustflags: \"-Ctarget-cpu=native\"\n"));
+		assert_eq!(flags(&[]).label(), host.label());
 	}
 
 	#[test]
