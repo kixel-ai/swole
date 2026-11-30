@@ -1306,8 +1306,7 @@ fn run(
 						};
 						// A harness job measures its one benchmark, whose allocations its own pass counts.
 						if let (Ok([found]), Some(heap)) = (result.as_deref_mut(), preloads.heap)
-							&& job.expect.is_some()
-							&& !job.codspeed
+							&& job.watched()
 						{
 							let pass = heap::Pass {
 								library: heap,
