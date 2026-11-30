@@ -150,13 +150,16 @@ pub fn bisect(args: &[String]) -> Result<(), String> {
 	};
 	let before = step(0, &options)?;
 	let after = step(last, &options)?;
-	if before.fingerprint != after.fingerprint {
+	// The host's own fingerprint: a commit that changes the repository's rustflags is what a
+	// bisect looks for, as it is what `compare` measures, so the rustflags a build was given
+	// label the series without keeping two counts apart.
+	if before.environment != after.environment {
 		return Err(format!(
 			"{} counted under fingerprint {} and {} under {}: their counts do not compare",
 			describe(&chain[0])?,
-			before.fingerprint,
+			before.environment,
 			describe(&chain[last])?,
-			after.fingerprint
+			after.environment
 		));
 	}
 	let Candidate {
@@ -173,10 +176,10 @@ pub fn bisect(args: &[String]) -> Result<(), String> {
 	let probe = |index: usize| -> Result<(Reading, Option<Class>), String> {
 		let counts = step(index, &only)?;
 		let label = describe(&chain[index])?;
-		if counts.fingerprint != before.fingerprint {
+		if counts.environment != before.environment {
 			return Err(format!(
 				"{label} counted under fingerprint {} and {good} under {}: their counts do not compare",
-				counts.fingerprint, before.fingerprint
+				counts.environment, before.environment
 			));
 		}
 		let reading = kind
