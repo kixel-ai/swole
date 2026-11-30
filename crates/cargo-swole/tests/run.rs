@@ -8,6 +8,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod common;
+use common::scratch;
+
 /// The benchmarks the fixture runs, `name=iterations` comma-separated, when it is the program.
 const FIXTURE: &str = "SWOLE_FIXTURE";
 
@@ -176,13 +179,6 @@ fn command(dir: &Path, benches: &str, wrap: &str, args: &[&str]) -> Command {
 	command
 }
 
-fn scratch(name: &str) -> std::path::PathBuf {
-	let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-	let _ = std::fs::remove_dir_all(&dir);
-	std::fs::create_dir_all(&dir).unwrap();
-	dir
-}
-
 #[test]
 fn counts_each_benchmark_a_program_brackets() {
 	let dir = scratch("counts");
@@ -214,6 +210,54 @@ fn counts_each_benchmark_a_program_brackets() {
 	assert_eq!(
 		std::fs::read(dir.join("metrics.json")).unwrap(),
 		std::fs::read(dir.join("again.json")).unwrap()
+	);
+}
+
+#[test]
+fn fingerprints_the_loader_of_a_measured_process() {
+	// getcwd resolves the target directory's symlinks when the runner makes a path absolute.
+	let scratch = scratch("sim-loader");
+	let dir = scratch.canonicalize().unwrap();
+	let report = |library: Option<&Path>| {
+		let mut sim = command(&dir, "a=1000", "", &["--report", "report.json"]);
+		if let Some(library) = library {
+			sim.env("VALGRIND_LIB", library);
+		}
+		let out = sim.output().unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let report: serde_json::Value =
+			serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+		assert!(String::from_utf8_lossy(&out.stderr).contains(&format!(
+			"swole: fingerprint {}\n",
+			report["fingerprint"].as_str().unwrap()
+		)));
+		report
+	};
+	let field = |report: &serde_json::Value, field: &str| {
+		report["host"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find_map(|line| line.as_str().unwrap().strip_prefix(field))
+			.unwrap()
+			.to_owned()
+	};
+	let ordinary = report(None);
+	let libc = field(&ordinary, "libc: ");
+	assert!(libc.starts_with("glibc ") && libc.contains(" (build-id "), "{libc}");
+	let original = field(&ordinary, "valgrind library directory: ");
+	let relocated = dir.join("relocated%valgrind");
+	std::os::unix::fs::symlink(original, &relocated).unwrap();
+	let moved = report(Some(&relocated));
+	assert_eq!(field(&moved, "libc: "), libc);
+	assert_eq!(
+		field(&moved, "valgrind library directory: "),
+		relocated.to_str().unwrap()
+	);
+	assert_ne!(ordinary["fingerprint"], moved["fingerprint"]);
+	assert_eq!(
+		report(Some(Path::new("relocated%valgrind")))["fingerprint"],
+		moved["fingerprint"]
 	);
 }
 
@@ -1807,16 +1851,31 @@ fn builds_one_binary_for_every_mode_whatever_the_checkout_path() {
 		scratch("unified-with-a-much-longer-checkout-path"),
 	);
 	let mut counts = Vec::new();
+	let mut fingerprints = Vec::new();
 	for dir in [&first, &second] {
 		checkout(dir);
 		let metrics = dir.join("metrics.json");
-		let out = swole(dir, &["sim", "--out", metrics.to_str().unwrap()]);
+		let report = dir.join("report.json");
+		let out = swole(
+			dir,
+			&[
+				"sim",
+				"--out",
+				metrics.to_str().unwrap(),
+				"--report",
+				report.to_str().unwrap(),
+			],
+		);
 		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 		assert!(String::from_utf8_lossy(&out.stderr).contains("Compiling a "));
 		let metrics: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(metrics).unwrap()).unwrap();
 		counts.push(metrics["samples"][0]["metrics"].clone());
+		let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+		assert!(report["fingerprint"].is_string());
+		fingerprints.push(report["fingerprint"].clone());
 	}
 	assert_eq!(counts[0], counts[1]);
+	assert_eq!(fingerprints[0], fingerprints[1]);
 	assert_eq!(
 		std::fs::read(executable(&first)).unwrap(),
 		std::fs::read(executable(&second)).unwrap()
