@@ -699,8 +699,9 @@ mod linux {
 
 	/// What `run` returns, run on a thread of its own while this one calls `read` each time one of
 	/// the ring buffers whose descriptors are `fds` passes its watermark, and once more as `run`
-	/// returns.
+	/// returns. `whose` names the rings in its errors, as "a profile's".
 	pub fn watch<T: Send>(
+		whose: &str,
 		fds: &[i32],
 		run: impl FnOnce() -> T + Send,
 		mut read: impl FnMut() -> Result<(), String>,
@@ -730,12 +731,12 @@ mod linux {
 					if err.kind() == std::io::ErrorKind::Interrupted {
 						continue;
 					}
-					return Err(format!("cannot wait on ring buffers: {err}"));
+					return Err(format!("cannot wait on {whose} ring buffers: {err}"));
 				}
 				read()?;
 				let (rings, wake) = polled.split_at(polled.len() - 1);
 				if rings.iter().any(|fd| fd.revents & (POLLERR | POLLHUP | POLLNVAL) != 0) {
-					return Err("a ring buffer closed while it was read".to_owned());
+					return Err(format!("{whose} ring buffer closed while it was read"));
 				}
 				if wake[0].revents != 0 {
 					break;
@@ -773,7 +774,7 @@ mod linux {
 		pub fn during<T: Send>(&mut self, run: impl FnOnce() -> T + Send) -> Result<(T, Samples), String> {
 			let fds: Vec<i32> = self.rings.iter().map(|ring| ring.fd().as_raw_fd()).collect();
 			let mut samples = Samples::default();
-			let out = watch(&fds, run, || {
+			let out = watch("a profile's", &fds, run, || {
 				for ring in &mut self.rings {
 					ring.drain(self.pid, &mut samples)?;
 				}
