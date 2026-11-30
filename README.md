@@ -878,7 +878,7 @@ so the caller's working tree, index, and stash are untouched and the build produ
 serve the next: a step recompiles what its commit changed, not the workspace. It counts as `sim`,
 exact across hosts that share a fingerprint, unless `--mode quick` asks for the faster native
 count, which takes each reading once; `quick` therefore counts the culprit and its predecessor a
-second time, and fails unless both count as they did. `bench` is refused, since a wall clock is too
+second time, shows the range of both counts, and fails unless both count as they did. `bench` is refused, since a wall clock is too
 noisy to halve a span by.
 
 It fails, naming the commit, when a midpoint does not build, lacks the benchmark, or counts under
