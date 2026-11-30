@@ -701,7 +701,7 @@ pub struct Pick {
 	/// How many benchmarks it leaves out, and why.
 	left_out: (usize, &'static str),
 	/// The noise floors each measure's change is judged by, where learned.
-	noise: Option<crate::noise::Floors>,
+	noise: Option<std::rc::Rc<crate::noise::Floors>>,
 }
 
 impl Pick {
@@ -732,7 +732,7 @@ impl Pick {
 
 	/// The same benchmarks, each measure's change judged by `floors` where they know it, instead of
 	/// by a fixed threshold.
-	pub fn noise(mut self, floors: crate::noise::Floors) -> Self {
+	pub fn noise(mut self, floors: std::rc::Rc<crate::noise::Floors>) -> Self {
 		self.noise = Some(floors);
 		self
 	}

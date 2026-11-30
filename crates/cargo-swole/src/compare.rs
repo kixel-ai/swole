@@ -62,9 +62,12 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 	// exactly, or carry their own spread.
 	let floors = if mode == Mode::Quick {
 		eprintln!("swole: counting the working tree again, for how much two counts of it differ");
-		Some(noise::Floors::learn(&after, || {
+		// Whose benchmarks they are: every worktree and no other clone of the repository shares it.
+		let repo = git(&top, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+		let floors = noise::Floors::learn(&after, &repo, || {
 			count(&dir, &both, &counter, &head_picked, "the working tree")
-		})?)
+		})?;
+		Some(std::rc::Rc::new(floors))
 	} else {
 		None
 	};
@@ -85,7 +88,7 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 		after.fingerprint = before.fingerprint.clone();
 		after.host = before.host.clone();
 	}
-	let (rendered, order) = table(&before, &after, floors.as_ref())?;
+	let (rendered, order) = table(&before, &after, floors.as_deref())?;
 	if mode == Mode::Quick {
 		eprintln!("swole: fingerprint {}", after.fingerprint);
 	}
@@ -96,8 +99,8 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 	print!("{}", crate::threaded(&threaded));
 	// The functions behind each change follow the details, of the same benchmarks in their order.
 	let pick = metrics::Pick::new(order, options.all_details, true);
-	let pick = match floors.clone() {
-		Some(floors) => pick.noise(floors),
+	let pick = match &floors {
+		Some(floors) => pick.noise(std::rc::Rc::clone(floors)),
 		None => pick,
 	};
 	print!(
@@ -112,7 +115,7 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 	print!("{}", crate::attribution::table(&before, &after, pick.names()));
 	print!("{}", crate::attribution::sites(&before, &after, pick.names()));
 	if let Some(report) = &options.report {
-		metrics::report(&after, Some(&before), &counter, Some(&sha), floors.as_ref()).write(report)?;
+		metrics::report(&after, Some(&before), &counter, Some(&sha), floors.as_deref()).write(report)?;
 		eprintln!("swole: wrote {}", report.display());
 	}
 	Ok(())
