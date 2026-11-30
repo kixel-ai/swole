@@ -2032,21 +2032,28 @@ mod tests {
 			]],
 			read: false,
 		};
-		let totals = |pass, counts| {
-			let measures = measures(&[pass], &[(counts, 1)]);
-			let shares = measures.iter().filter(|measure| topdown_share(&measure.name));
-			let count = shares.clone().count();
-			let total = shares.map(|measure| measure.value).sum::<f64>();
-			(count, total)
-		};
-		// Retirement can spill in from before the window and the categories can exceed slots.
-		let (count, total) = totals(first.clone(), vec![100, 240, 160, 400, 430, 80]);
-		assert_eq!(count, 5);
-		assert!((total - 100.0).abs() < 1e-12);
-		// With a counter fewer, the missing sibling's slots stay out of the displayed shares.
+		// Scale the 1,000 accounted slots into the 800 physical slots proportionally.
+		assert_eq!(
+			percentages(std::slice::from_ref(&first), &[(vec![100, 300, 200, 400, 300, 100], 1)]),
+			named(&[
+				("topdown retiring", 30.0),
+				("topdown bad speculation", 10.0),
+				("topdown frontend bound", 30.0),
+				("topdown backend bound", 20.0),
+				("topdown SMT contention", 10.0),
+			])
+		);
+		// Cap spill-in retirement at the dispatches and leave the sibling's slots unaccounted.
 		first.groups[0].pop();
-		let (count, total) = totals(first, vec![100, 240, 80, 400, 430]);
-		assert_eq!((count, total), (4, 90.0));
+		assert_eq!(
+			percentages(&[first], &[(vec![100, 240, 80, 400, 430], 1)]),
+			named(&[
+				("topdown retiring", 50.0),
+				("topdown bad speculation", 0.0),
+				("topdown frontend bound", 30.0),
+				("topdown backend bound", 10.0),
+			])
+		);
 	}
 
 	#[test]
