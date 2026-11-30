@@ -439,7 +439,7 @@ fn open((hardware, software): (usize, usize), every_thread: bool) -> Result<Coun
 	// Counters of the calling thread alone miss another thread, so swole must learn of every
 	// other thread a call starts, even one gone by its end, which only the preload's count tells;
 	// counters every thread inherits count it, and the record that one ran marks the count sampled.
-	if perf::started().is_none() {
+	if started().is_none() {
 		return Err(format!(
 			"{COUNTERS} counts only under swole's preload, whose thread count tells whether another thread ran beside \
 			 a call"
@@ -497,13 +497,23 @@ fn open(_: (usize, usize), _: bool) -> Result<Counters, String> {
 #[cfg(target_os = "linux")]
 use perf::Counters;
 
-/// How many threads swole's preload saw the process start, when it loaded.
+/// How many threads swole's preload, or on macOS its interposer, saw the process start, when it
+/// loaded: a thread a case starts and joins within its call is gone before the case's end can list
+/// it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn started() -> Option<u64> {
-	#[cfg(target_os = "linux")]
-	return perf::started();
-	#[cfg(target_os = "macos")]
-	return macos::started();
-	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	static STARTED: std::sync::OnceLock<Option<extern "C" fn() -> u64>> = std::sync::OnceLock::new();
+	let started = *STARTED.get_or_init(|| {
+		// SAFETY: the preload and the interposer define the symbol as a function of this signature.
+		heap::find(c"swole_threads_started")
+			.map(|symbol| unsafe { std::mem::transmute::<*mut std::ffi::c_void, extern "C" fn() -> u64>(symbol) })
+	});
+	started.map(|f| f())
+}
+
+/// Elsewhere swole preloads nothing.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn started() -> Option<u64> {
 	None
 }
 
@@ -703,7 +713,7 @@ pub mod __private {
 	pub use core::hint::black_box;
 	pub use inventory;
 
-	pub use crate::Iterations;
+	use crate::Iterations;
 
 	/// One `#[bench]` function, registered at link time.
 	pub struct Bench {

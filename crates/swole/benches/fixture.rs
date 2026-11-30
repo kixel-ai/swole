@@ -68,7 +68,7 @@ fn borrowed(heavy: &Heavy) -> u64 {
 	spin(1000) + heavy.0[0]
 }
 
-/// The arguments `generic` takes, borrowed as `&&str`, which its call coerces to `&str`.
+/// The arguments `word` takes, borrowed as `&&str`, which its call coerces to `&str`.
 const WORDS: [&str; 1] = ["word"];
 
 /// A setup whose argument's type only the benchmark's parameter decides.

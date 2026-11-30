@@ -16,7 +16,6 @@ pub struct Hooks {
 /// What the interposer counted over a window: allocations, their bytes, the most bytes the
 /// window's own allocations held at once, and, when it keeps it, the bytes the window allocated
 /// less every byte it freed.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Counted {
 	pub count: u64,
 	pub bytes: u64,
@@ -33,8 +32,8 @@ unsafe extern "C" {
 	fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
 }
 
-/// The function `name` some loaded library defines, if any.
-fn find(name: &CStr) -> Option<*mut c_void> {
+/// The function `name` some loaded library, such as swole's preload or interposer, defines, if any.
+pub(crate) fn find(name: &CStr) -> Option<*mut c_void> {
 	// SAFETY: the name is a C string; RTLD_DEFAULT searches every loaded library.
 	let found = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) };
 	(!found.is_null()).then_some(found)
