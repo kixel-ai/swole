@@ -59,10 +59,7 @@ impl Fingerprint {
 				"{arch} is not supported: only x86_64's CPU, as Valgrind presents it, is fingerprinted"
 			));
 		}
-		let version = output(
-			Command::new(crate::valgrind_path()?).arg("--version"),
-			"valgrind --version",
-		)?;
+		let version = crate::valgrind_version()?;
 		let exe = crate::perf::helper()?;
 		let mut probe = crate::valgrind(crate::Dump::Function)?;
 		crate::resolve_valgrind_lib(&mut probe)?;
@@ -79,7 +76,7 @@ impl Fingerprint {
 			String::from_utf8(out.stdout).map_err(|_| "the CPU probe under Valgrind printed something not UTF-8")?;
 		Ok(Self {
 			arch,
-			valgrind: version.trim().to_owned(),
+			valgrind: version.to_owned(),
 			valgrind_dir: loader.valgrind,
 			libc: loader.libc,
 			tunables: std::env::var("GLIBC_TUNABLES").ok(),
@@ -395,12 +392,6 @@ fn model() -> Result<String, String> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn model() -> Result<String, String> {
 	Err("swole names CPUs on Linux and macOS alone".to_owned())
-}
-
-/// Runs `command`, returning its stdout, or failing with its stderr.
-fn output(command: &mut Command, what: &str) -> Result<String, String> {
-	let out = run(command, what)?;
-	String::from_utf8(out.stdout).map_err(|_| format!("{what} printed something not UTF-8"))
 }
 
 fn run(command: &mut Command, what: &str) -> Result<std::process::Output, String> {
