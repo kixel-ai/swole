@@ -264,6 +264,10 @@ purpose. So swole hashes what each benchmark reads:
   variable the build read is every benchmark's. A Cargo config's `[env]` setting one a build
   script reruns on fails the build, since Cargo's precedence decides what the script saw:
   export it instead.
+- and at run time, each path the host owns that its processes open, stat, list, or resolve, by the
+  call, the error it found, and a link's target, so a library that checks for a path before it
+  picks a code path, such as aws-lc enabling its snapshot-safety check when `/dev/sysgenid`
+  exists, counts in a series of its own on a host where the path differs.
 
 The variables swole's harness or launch sets, and those Cargo sets for a build or a launch
 (`SWOLE_`, `CODSPEED_`, `CARGO_`, `OUT_DIR`, `LD_PRELOAD`, and the `TARGET`, `PROFILE`, and the
@@ -276,7 +280,22 @@ compare counts both sides under one environment, so it still ranks such a change
 `environment changed`. `--report` names each
 benchmark's hash (`env`, and `base_env` when the base's differs), the variables it read
 (`variables`, and `build_variables` by name alone, since a value may be a secret), and each
-path it read (`files`), relative to the directory swole runs in when under it.
+path it read (`files`), relative to the directory swole runs in when under it. The paths that
+enter the hash are among them: those not under the directory or the build, nor left out below.
+
+The path hash has three limits, each a read that can change a count while the hash stays put:
+
+- the temporary directories (`/tmp`, `/var/tmp`, `/dev/shm`, and `$TMPDIR`) are left out whole,
+  since a setup names its scratch files afresh each run and the preload cannot tell those from
+  a host marker there, so a setup that picks its workload by a host-made file such as
+  `/dev/shm/feed-ready` is not told apart;
+- a path with a `..` is named where it lands, so a host-managed link that redirects a probe into the
+  checkout, as `/opt/bench/current/../feature.toml` through a `current` link that switches
+  between two checkout directories, leaves the hash when the landing is the checkout's;
+- and a `..` after a directory that is gone is taken as spelled, so with only `/srv/app/cpu`
+  installed, a probe of `/srv/app/cpu/../bench.conf` and one of `/srv/app/gpu/../bench.conf` both
+  hash as `/srv/app/bench.conf`, and swapping which backend is installed swaps their results
+  unseen.
 
 The preload records each path a process opens, stats, lists, or resolves (`open`, `openat`,
 `fopen`, `opendir`, `fdopendir`, `stat`, `lstat`, `fstatat`, `statx`, `readlink`,
@@ -292,8 +311,15 @@ read a library makes once a process, as aws-lc's first draw of randomness stats
 `/dev/sysgenid`, lands outside it. A harness that never says which call it measures fails an
 exact count, since its reads would all pass as setup's, and so does another library in
 `LD_PRELOAD`, which could replace a function a count runs. A path
-read outside a count enters no hash: `--report` names it, but a host where it holds something
-else, or nothing, still counts in the same series. A count other threads ran beside is already sampled, its spread standing for what
+the host owns, read outside a count, enters the hash by its call, the error it found, and a link's
+target, never its contents: a host that has `/dev/sysgenid` where another has none counts in a
+series of its own, while `/proc/cpuinfo`'s clock speeds, which move run to run, move nothing. Left
+out are the checkout and what the build wrote, which name where the build is, and what the launch
+picked, which another host with the same shell would not share: the Nix store, another process's
+`/proc/<pid>`, and the cgroup hierarchy `std::thread::available_parallelism` reads `cpu.max`
+under. A link's target in the Nix store or the build is left off its entry, as `/etc`'s links into
+the store change with each system generation. A path's contents are the host's, so a setup that
+branches on them counts differently under the same hash, as a variable's value does not. A count other threads ran beside is already sampled, its spread standing for what
 moves it, so its reads only enter its hash, as `std::thread::spawn`'s first lookup of
 `RUST_MIN_STACK` does. CodSpeed's crates tell the preload nothing of their calls, so only the
 hash covers theirs. Code that walks `environ` itself, or reaches a file through glibc's own
