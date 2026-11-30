@@ -34,6 +34,9 @@ const LIMIT: usize = 1 << 24;
 /// learned at one count says nothing of a count far larger, where more varies, or far smaller.
 const SCALE: f64 = 2.0;
 
+/// How many groups of different scales a measure keeps.
+const GROUPS: usize = 6;
+
 /// The format of a store file, which a change to what it holds bumps.
 const VERSION: u64 = 1;
 
@@ -76,13 +79,20 @@ impl Group {
 		self.high / SCALE <= at && at <= self.low * SCALE
 	}
 
-	/// Adds `other`'s counts, if the means of all of them stay within [`SCALE`] of one another, so
-	/// the group still judges the scale of each: the larger spread, the least and most of both means.
-	fn merge(&mut self, other: Self) -> bool {
+	/// Whether the means of all the counts of both stay within [`SCALE`] of one another, so one
+	/// group could judge the scale of each.
+	fn joins(&self, other: &Self) -> bool {
 		let (low, high) = (self.low.min(other.low), self.high.max(other.high));
-		if (low == 0.0) != (high == 0.0) || (high != 0.0 && high > low * SCALE) {
+		(low == 0.0) == (high == 0.0) && (high == 0.0 || high <= low * SCALE)
+	}
+
+	/// Adds `other`'s counts, if they [join](Self::joins): the larger spread, the least and most of
+	/// both means.
+	fn merge(&mut self, other: Self) -> bool {
+		if !self.joins(&other) {
 			return false;
 		}
+		let (low, high) = (self.low.min(other.low), self.high.max(other.high));
 		self.absolute = self.absolute.max(other.absolute);
 		(self.low, self.high) = (low, high);
 		self.pairs += other.pairs;
@@ -305,20 +315,25 @@ impl Floors {
 			let key = self.series.get(name).cloned().unwrap_or_else(|| name.clone());
 			let entry = self.benchmarks.entry(key).or_default();
 			entry.last = self.run;
-			for measure in &passes[0] {
+			// A recorded counter registers at its first add, so a count that never added to it lacks it.
+			let mut names: BTreeMap<&str, &str> = BTreeMap::new();
+			for measure in passes.iter().flatten() {
+				names.insert(&measure.name, measure.unit);
+			}
+			for (measure, unit) in names {
 				let counts: Option<Vec<f64>> = passes
 					.iter()
-					.map(|pass| {
-						pass.iter()
-							.find(|found| found.name == measure.name)
+					.map(|pass| match pass.iter().find(|found| found.name == measure) {
+						Some(found) => Some(found)
 							.filter(|found| found.spread.is_none())
-							.map(|found| found.value)
+							.map(|found| found.value),
+						None => (unit == crate::recorded::UNIT).then_some(0.0),
 					})
 					.collect();
 				let Some(group) = counts.as_deref().and_then(Group::new) else {
 					continue;
 				};
-				let groups = entry.measures.entry(measure.name.clone()).or_default();
+				let groups = entry.measures.entry(measure.to_owned()).or_default();
 				// Pairs of one scale pile into the newest group until it holds a window's, so a
 				// measure keeps few groups.
 				let merged = groups
@@ -327,8 +342,21 @@ impl Floors {
 				if !merged {
 					groups.push(group);
 				}
-				while groups.len() > 1 && groups[1..].iter().map(|group| group.pairs).sum::<u64>() >= WINDOW {
-					groups.remove(0);
+				// A scale keeps its newest window of pairs, and a measure its newest few scales, so a run
+				// at one scale never forgets what another taught.
+				let newest = *groups.last().expect("a group was just pushed or merged");
+				let mut pairs = 0;
+				for index in (0..groups.len()).rev() {
+					if groups[index].joins(&newest) {
+						if pairs >= WINDOW {
+							groups.remove(index);
+						} else {
+							pairs += groups[index].pairs;
+						}
+					}
+				}
+				if groups.len() > GROUPS {
+					groups.drain(..groups.len() - GROUPS);
 				}
 			}
 		}
@@ -591,6 +619,21 @@ mod tests {
 	}
 
 	#[test]
+	fn a_recorded_counter_a_count_never_added_to_is_zero() {
+		let counter = |value: f64| Measure::new("alloc", value, crate::recorded::UNIT);
+		let mut floors = Floors::default();
+		let mut passes = vec![vec![counter(2.0)], vec![]];
+		passes.extend(vec![vec![counter(2.0)]; 4]);
+		floors.record(&BTreeMap::from([("b".to_owned(), passes)]));
+		assert_eq!(floors.floor("b", "alloc", 2.0), Some(2.0));
+		// Another measure missing from a count has no floor.
+		let mut other = vec![vec![Measure::new("cycles:u", 2.0, "events")], vec![]];
+		other.extend(vec![vec![Measure::new("cycles:u", 2.0, "events")]; 4]);
+		floors.record(&BTreeMap::from([("b".to_owned(), other)]));
+		assert_eq!(floors.floor("b", "cycles:u", 2.0), None);
+	}
+
+	#[test]
 	fn a_kept_head_that_needs_a_floor_draws_all_eight_fresh() {
 		// The kept count is of an earlier run's code, so it is no draw beside the recounts.
 		let stale = [Measure::new(HEADLINE, 9000.0, "events")];
@@ -725,14 +768,21 @@ mod tests {
 	fn keeps_a_few_groups_of_the_newest_pairs() {
 		let mut floors = floors(&[1.0, 1000.0, 1.0, 1.0, 1.0]);
 		assert_eq!(floors.floor("b", HEADLINE, 400.0), Some(999.0));
-		// A pair at a time of the same scale piles into one group, and the first ages out once the
-		// rest hold a window.
+		// A pair at a time of the same scale piles into one group, which ages out its own scale's
+		// older ones once they hold a window, and no other scale's.
 		for _ in 0..WINDOW + 3 {
 			floors.record(&draws("b", &[7.0, 7.0]));
 		}
 		assert_eq!(floors.floor("b", HEADLINE, 7.0), Some(0.0));
 		assert!(floors.benchmarks["b"].measures[HEADLINE].len() <= 3);
-		assert_eq!(floors.floor("b", HEADLINE, 400.0), None);
+		assert_eq!(floors.floor("b", HEADLINE, 400.0), Some(999.0));
+		// A measure keeps its newest few scales.
+		for scale in 0..GROUPS + 2 {
+			let at = 10f64.powi(scale as i32 + 1);
+			floors.record(&draws("b", &[at; 4]));
+		}
+		assert_eq!(floors.benchmarks["b"].measures[HEADLINE].len(), GROUPS);
+		assert_eq!(floors.floor("b", HEADLINE, 7.0), None);
 	}
 
 	#[test]
