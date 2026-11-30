@@ -43,6 +43,9 @@ const SEED: u64 = 0x7275_7374_3262_656e;
 /// process that measured a benchmark.
 const MARKER: &[u8] = b"swole preload: deterministic randomness and clock\n\0";
 
+#[cfg(sim)]
+mod mapped_libc;
+
 const CLOCK_REALTIME: c_int = 0;
 const CLOCK_MONOTONIC: c_int = 1;
 const CLOCK_PROCESS_CPUTIME_ID: c_int = 2;
@@ -200,6 +203,70 @@ fn log(line: &[u8]) {
 /// Logs [`MARKER`].
 extern "C" fn loaded() {
 	log(MARKER);
+	#[cfg(sim)]
+	loader::record();
+}
+
+#[cfg(sim)]
+mod loader {
+	use core::cell::UnsafeCell;
+	use core::ffi::CStr;
+
+	struct Line {
+		buf: [u8; 8192],
+		len: usize,
+	}
+
+	impl Line {
+		fn write(&mut self, bytes: &[u8]) -> bool {
+			bytes.iter().copied().all(|byte| {
+				// The Valgrind client request treats this line as a printf format.
+				(byte != b'%' || self.push(byte)) && self.push(byte)
+			})
+		}
+
+		fn push(&mut self, byte: u8) -> bool {
+			let Some(slot) = self.buf.get_mut(self.len) else { return false };
+			*slot = byte;
+			self.len += 1;
+			true
+		}
+	}
+
+	struct Loader(UnsafeCell<Line>);
+	// SAFETY: the constructor writes once before installing the fork handler.
+	unsafe impl Sync for Loader {}
+	static LOADER: Loader = Loader(UnsafeCell::new(Line { buf: [0; 8192], len: 0 }));
+
+	pub fn init(paths: &CStr) {
+		let core = paths.to_bytes().split(|byte| matches!(byte, b':' | b' ')).next().unwrap_or_default();
+		// Valgrind prepends this path to the guest's LD_PRELOAD. Keep the spelling
+		// that occupies the guest stack, including any symlinks.
+		let Some(dir) = core.strip_suffix(b"/vgpreload_core-amd64-linux.so") else {
+			return;
+		};
+		if !dir.starts_with(b"/") || dir.iter().any(|byte| matches!(byte, b'\n' | b'\r')) {
+			return;
+		}
+		// SAFETY: only the constructor writes this before any fork can read it.
+		let line = unsafe { &mut *LOADER.0.get() };
+		if !(line.write(b"swole loader: ")
+			&& super::mapped_libc::read(&mut |part| line.write(part)).is_ok()
+			&& line.push(b'\t')
+			&& line.write(dir)
+			&& line.write(b"\n\0"))
+		{
+			line.len = 0;
+		}
+	}
+
+	pub fn record() {
+		// SAFETY: immutable after initialization, including in a forked child.
+		let line = unsafe { &*LOADER.0.get() };
+		if let Some(record) = line.buf.get(..line.len).filter(|record| !record.is_empty()) {
+			super::log(record);
+		}
+	}
 }
 
 /// Logs why the process cannot go on under this library's clock, then aborts it, so the job
@@ -213,6 +280,15 @@ fn refuse(line: &[u8]) -> ! {
 /// Logs [`MARKER`] now and in every child a `fork` makes without an `exec`, which Valgrind logs
 /// apart but which runs no constructor of its own.
 extern "C" fn init() {
+	#[cfg(sim)]
+	{
+		let getenv = real!(fn getenv: unsafe extern "C" fn(*const c_char) -> *mut c_char);
+		// SAFETY: the name is a C string and any result is readable during this constructor.
+		let paths = unsafe { getenv(c"LD_PRELOAD".as_ptr()) };
+		if !paths.is_null() {
+			loader::init(unsafe { core::ffi::CStr::from_ptr(paths) });
+		}
+	}
 	loaded();
 	create();
 	let _ = thrd_create_real();
