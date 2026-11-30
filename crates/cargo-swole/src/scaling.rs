@@ -63,12 +63,13 @@ impl Class {
 	}
 }
 
-/// The least class that fits `points`, each a size and the measure at it, as `a + b·growth(n)`
-/// with neither term negative, or none when they are not a sweep: fewer than three distinct sizes,
-/// less than a tenfold span of them, or a measure that is not positive. Fits relative error, so
-/// the largest size does not decide it alone, and chooses by BIC, with errors under `floor` taken
-/// as noise.
-fn fit(points: &[(f64, f64)], floor: f64) -> Option<Class> {
+/// What each class scored on `points`, each a size and the measure at it, as `a + b·growth(n)`
+/// with neither term negative: its BIC, and its growth, `b` scaled to the largest size, in the
+/// measure's own units. A class whose best fit shrinks has no score, and a constant no growth.
+/// None when they are not a sweep: fewer than three distinct sizes, less than a tenfold span of
+/// them, or a measure that is not positive. Fits relative error, so the largest size does not
+/// decide it alone, with errors under `floor` taken as noise.
+fn scores(points: &[(f64, f64)], floor: f64) -> Option<Vec<(Class, f64, f64)>> {
 	let (least, most) = points.iter().fold((f64::INFINITY, 0.0f64), |(least, most), &(n, _)| {
 		(least.min(n), most.max(n))
 	});
@@ -77,44 +78,74 @@ fn fit(points: &[(f64, f64)], floor: f64) -> Option<Class> {
 		return None;
 	}
 	let m = points.len() as f64;
-	let scores = Class::ALL.iter().filter_map(|&class| {
-		// Weighted so each residual is relative to its measure: minimize Σ(1 − (a + b·g)/y)².
-		let top = points.iter().map(|&(n, _)| class.growth(n)).fold(0.0, f64::max);
-		let (mut su, mut sv, mut suu, mut suv, mut svv) = (0.0, 0.0, 0.0, 0.0, 0.0);
-		for &(n, y) in points {
-			let (u, v) = (1.0 / y, if top > 0.0 { class.growth(n) / top / y } else { 0.0 });
-			(su, sv, suu, suv, svv) = (su + u, sv + v, suu + u * u, suv + u * v, svv + v * v);
-		}
-		let (a, b, free) = if class == Class::Constant {
-			(su / suu, 0.0, 1.0)
-		} else {
-			let det = suu * svv - suv * suv;
-			if det <= 1e-12 * suu * svv {
-				return None;
-			}
-			let (a, b) = ((su * svv - sv * suv) / det, (suu * sv - suv * su) / det);
-			if a < 0.0 { (0.0, sv / svv, 1.0) } else { (a, b, 2.0) }
-		};
-		// A shrinking curve is the constant's, or none of these.
-		if class != Class::Constant && b <= 0.0 {
-			return None;
-		}
-		let rss: f64 = points
+	Some(
+		Class::ALL
 			.iter()
-			.map(|&(n, y)| {
-				let v = if top > 0.0 { class.growth(n) / top } else { 0.0 };
-				(1.0 - (a + b * v) / y).powi(2)
+			.filter_map(|&class| {
+				// Weighted so each residual is relative to its measure: minimize Σ(1 − (a + b·g)/y)².
+				let top = points.iter().map(|&(n, _)| class.growth(n)).fold(0.0, f64::max);
+				let (mut su, mut sv, mut suu, mut suv, mut svv) = (0.0, 0.0, 0.0, 0.0, 0.0);
+				for &(n, y) in points {
+					let (u, v) = (1.0 / y, if top > 0.0 { class.growth(n) / top / y } else { 0.0 });
+					(su, sv, suu, suv, svv) = (su + u, sv + v, suu + u * u, suv + u * v, svv + v * v);
+				}
+				let (a, b, free) = if class == Class::Constant {
+					(su / suu, 0.0, 1.0)
+				} else {
+					let det = suu * svv - suv * suv;
+					if det <= 1e-12 * suu * svv {
+						return None;
+					}
+					let (a, b) = ((su * svv - sv * suv) / det, (suu * sv - suv * su) / det);
+					if a < 0.0 { (0.0, sv / svv, 1.0) } else { (a, b, 2.0) }
+				};
+				// A shrinking curve is the constant's, or none of these.
+				if class != Class::Constant && b <= 0.0 {
+					return None;
+				}
+				let rss: f64 = points
+					.iter()
+					.map(|&(n, y)| {
+						let v = if top > 0.0 { class.growth(n) / top } else { 0.0 };
+						(1.0 - (a + b * v) / y).powi(2)
+					})
+					.sum();
+				Some((class, m * (rss / m).max(floor * floor).ln() + free * m.ln(), b))
 			})
-			.sum();
-		Some((class, m * (rss / m).max(floor * floor).ln() + free * m.ln()))
-	});
-	let scores: Vec<(Class, f64)> = scores.collect();
-	let best = scores.iter().map(|&(_, bic)| bic).fold(f64::INFINITY, f64::min);
-	// The simplest class within the margin of the best, since the classes run from the simplest.
+			.collect(),
+	)
+}
+
+/// The least class that fits `points`, as `scores` says: the simplest within the margin of the
+/// best, since the classes run from the simplest.
+fn fit(points: &[(f64, f64)], floor: f64) -> Option<Class> {
+	let scores = scores(points, floor)?;
+	let best = scores.iter().map(|&(_, bic, _)| bic).fold(f64::INFINITY, f64::min);
 	scores
 		.into_iter()
-		.find(|&(_, bic)| bic <= best + MARGIN)
-		.map(|(class, _)| class)
+		.find(|&(_, bic, _)| bic <= best + MARGIN)
+		.map(|(class, _, _)| class)
+}
+
+/// What `class` adds to the measure of `points` at their largest size, in its units; none for a
+/// class they do not grow as.
+fn growth(points: &[(f64, f64)], floor: f64, class: Class) -> f64 {
+	scores(points, floor)
+		.and_then(|scores| scores.into_iter().find(|&(found, ..)| found == class))
+		.map_or(0.0, |(.., b)| b)
+}
+
+/// Whether a change from `before`'s class to `after`'s moves the measure: the greater class adds
+/// more at the largest size to the side that has it than the other side's curve has of it, by
+/// more than the noise. A fixed cost that grew or shrank moves a fit between the constant and
+/// a class by itself, which each side's own class would call a change.
+fn moved(before: &[(f64, f64)], after: &[(f64, f64)], floor: f64, (b, a): (Class, Class)) -> bool {
+	let (greater, more, less) = if a > b { (a, after, before) } else { (b, before, after) };
+	let top = more
+		.iter()
+		.fold((0.0f64, 0.0f64), |top, &(n, y)| if n > top.0 { (n, y) } else { top })
+		.1;
+	growth(more, floor, greater) - growth(less, floor, greater) > floor * top
 }
 
 /// The measures a sweep fits, as the name each is shown by and the names a benchmark may count
@@ -132,10 +163,23 @@ type Sweep<'a> = (&'a str, &'static str);
 /// What one side measured of each sweep: each size, the measure at it, and whether it is sampled.
 type Sides<'a> = BTreeMap<Sweep<'a>, BTreeMap<u64, (f64, bool)>>;
 
-/// The benchmark `name` and its size, from `name[size]`, when the size is a positive number.
+/// The benchmark `name` and its size, from `name[size]`, when the size is a positive number, or
+/// one with a byte unit, `32B` or `16KB`, which reads as the bytes it is.
 fn size(name: &str) -> Option<(&str, f64)> {
 	let (base, rest) = name.strip_suffix(']')?.rsplit_once('[')?;
-	let n: f64 = rest.parse().ok()?;
+	let (number, unit) = [
+		("GiB", 1u64 << 30),
+		("MiB", 1 << 20),
+		("KiB", 1 << 10),
+		("GB", 1 << 30),
+		("MB", 1 << 20),
+		("KB", 1 << 10),
+		("B", 1),
+	]
+	.into_iter()
+	.find_map(|(suffix, bytes)| Some((rest.strip_suffix(suffix)?, bytes as f64)))
+	.unwrap_or((rest, 1.0));
+	let n = number.parse::<f64>().ok()? * unit;
 	(n > 0.0 && n.is_finite()).then_some((base, n))
 }
 
@@ -157,36 +201,44 @@ fn sweeps<'a>(measures: &'a BTreeMap<String, Vec<Measure>>) -> Sides<'a> {
 	out
 }
 
-/// The class of the sweep in `sides` at the sizes in `only`, or every one when none, and whether
-/// it is sampled.
-fn classify(sides: &BTreeMap<u64, (f64, bool)>, only: Option<&BTreeSet<u64>>) -> Option<(Class, bool)> {
-	let kept: Vec<(&u64, &(f64, bool))> = sides
+/// The points of the sweep in `sides` at the sizes in `only`, or every one when none, and
+/// whether any is sampled.
+fn points(sides: &BTreeMap<u64, (f64, bool)>, only: Option<&BTreeSet<u64>>) -> (Vec<(f64, f64)>, bool) {
+	let kept: Vec<_> = sides
 		.iter()
 		.filter(|(n, _)| only.is_none_or(|only| only.contains(n)))
 		.collect();
 	let sampled = kept.iter().any(|(_, (_, sampled))| *sampled);
-	let points: Vec<(f64, f64)> = kept.iter().map(|(n, (y, _))| (f64::from_bits(**n), *y)).collect();
-	fit(&points, if sampled { SAMPLED } else { EXACT }).map(|class| (class, sampled))
+	(
+		kept.iter().map(|(n, (y, _))| (f64::from_bits(**n), *y)).collect(),
+		sampled,
+	)
 }
 
-fn shown((class, sampled): (Class, bool)) -> String {
+fn noise(sampled: bool) -> f64 {
+	if sampled { SAMPLED } else { EXACT }
+}
+
+fn shown(class: Class, sampled: bool) -> String {
 	format!("{}{}", if sampled { crate::metrics::SAMPLED } else { "" }, class.name())
 }
 
 /// Each sweep of numeric `args` cases in `after`, with the class its measures fit, as a Markdown
 /// table; with `before`, the base's, only those whose class changed, at the sizes both counted,
-/// and a note of how many held theirs. Empty when no benchmark sweeps.
+/// both against the noise of the noisier, and a note of how many held theirs or share too few
+/// sizes to compare. Every numeric argument reads as a size. Empty when no benchmark sweeps.
 pub fn table(before: Option<&BTreeMap<String, Vec<Measure>>>, after: &BTreeMap<String, Vec<Measure>>) -> String {
 	let head = sweeps(after);
 	let Some(before) = before else {
 		let mut rows = String::new();
 		for ((name, measure), sides) in &head {
-			if let Some(class) = classify(sides, None) {
+			let (points, sampled) = points(sides, None);
+			if let Some(class) = fit(&points, noise(sampled)) {
 				writeln!(
 					rows,
 					"| {} | {measure} | {} | {} |",
 					name.replace('|', "\\|"),
-					shown(class),
+					shown(class, sampled),
 					sides.len()
 				)
 				.expect("a String takes every write");
@@ -199,27 +251,39 @@ pub fn table(before: Option<&BTreeMap<String, Vec<Measure>>>, after: &BTreeMap<S
 		};
 	};
 	let base = sweeps(before);
-	let (mut rows, mut held) = (String::new(), 0usize);
+	let (mut rows, mut held, mut apart) = (String::new(), BTreeSet::new(), 0usize);
+	let mut held_measures = 0usize;
 	for ((name, measure), after) in &head {
 		let Some(before) = base.get(&(*name, *measure)) else {
 			continue;
 		};
 		// The sizes both ran, so a changed argument list does not change the class by itself.
 		let common: BTreeSet<u64> = before.keys().filter(|n| after.contains_key(n)).copied().collect();
-		let (Some(b), Some(a)) = (classify(before, Some(&common)), classify(after, Some(&common))) else {
+		let ((b_points, b_sampled), (a_points, a_sampled)) =
+			(points(before, Some(&common)), points(after, Some(&common)));
+		// One noise floor for both, so a side that turned exact or sampled is no change by itself.
+		let sampled = b_sampled || a_sampled;
+		let floor = noise(sampled);
+		let (Some(b), Some(a)) = (fit(&b_points, floor), fit(&a_points, floor)) else {
+			// Each fits alone, but their sizes no longer overlap enough to compare.
+			let (alone_b, alone_a) = (points(before, None), points(after, None));
+			if fit(&alone_b.0, noise(alone_b.1)).is_some() && fit(&alone_a.0, noise(alone_a.1)).is_some() {
+				apart += 1;
+			}
 			continue;
 		};
-		if a.0 == b.0 {
-			held += 1;
+		if a == b || !moved(&b_points, &a_points, floor, (b, a)) {
+			held.insert(*name);
+			held_measures += 1;
 			continue;
 		}
-		let verdict = if a.0 > b.0 { "regressed" } else { "improved" };
+		let verdict = if a > b { "regressed" } else { "improved" };
 		writeln!(
 			rows,
 			"| {} | {measure} | {} → {} | {verdict} |",
 			name.replace('|', "\\|"),
-			shown(b),
-			shown(a)
+			shown(b, sampled),
+			shown(a, sampled)
 		)
 		.expect("a String takes every write");
 	}
@@ -228,13 +292,29 @@ pub fn table(before: Option<&BTreeMap<String, Vec<Measure>>>, after: &BTreeMap<S
 		write!(out, "\n| benchmark | measure | scaling | |\n|---|---|---|---|\n{rows}")
 			.expect("a String takes every write");
 	}
-	if held > 0 {
-		let note = if held == 1 {
-			"1 sweep"
+	let plural = |n: usize, one: &str| {
+		if n == 1 {
+			format!("{n} {one}")
 		} else {
-			&format!("{held} sweeps")
-		};
-		write!(out, "\n{note} of numeric args held their complexity class.\n").expect("a String takes every write");
+			format!("{n} {one}s")
+		}
+	};
+	if held_measures > 0 {
+		write!(
+			out,
+			"\n{} of {} of numeric args held their complexity class.\n",
+			plural(held_measures, "measure"),
+			plural(held.len(), "sweep"),
+		)
+		.expect("a String takes every write");
+	}
+	if apart > 0 {
+		write!(
+			out,
+			"\n{} share too few sizes with the base to compare.\n",
+			plural(apart, "sweep")
+		)
+		.expect("a String takes every write");
 	}
 	out
 }
@@ -350,7 +430,7 @@ mod tests {
 		);
 		assert!(!out.contains("sort |"), "{out}");
 		assert!(
-			out.contains("1 sweep of numeric args held their complexity class."),
+			out.contains("1 measure of 1 sweep of numeric args held their complexity class."),
 			"{out}"
 		);
 		let better = table(Some(&after), &before);
@@ -368,7 +448,7 @@ mod tests {
 		after.extend(measures(&[("scan[100000]", 500.0 + 100_000.0)], "instructions"));
 		assert_eq!(
 			table(Some(&before), &after),
-			"\n1 sweep of numeric args held their complexity class.\n"
+			"\n1 measure of 1 sweep of numeric args held their complexity class.\n"
 		);
 	}
 
@@ -384,5 +464,84 @@ mod tests {
 		// Wall-clock is sampled by its nature.
 		assert!(out.contains("| walk | time | ~O(n²) | 3 |"), "{out}");
 		assert_eq!(table(None, &BTreeMap::new()), "");
+	}
+
+	/// A sweep of `base` at `sizes`, each `fixed` plus `slope` per size, as a benchmark with setup
+	/// of its own has.
+	fn line(base: &str, sizes: &[f64], fixed: f64, slope: f64) -> BTreeMap<String, Vec<Measure>> {
+		let cases: Vec<(String, f64)> = sizes
+			.iter()
+			.map(|&n| (format!("{base}[{n}]"), fixed + slope * n))
+			.collect();
+		measures(
+			&cases.iter().map(|(case, y)| (case.as_str(), *y)).collect::<Vec<_>>(),
+			"instructions",
+		)
+	}
+
+	#[test]
+	fn a_fixed_cost_that_moved_is_no_class_change() {
+		let sizes = [100.0, 1_000.0, 10_000.0];
+		// Under the noise, the base's growth is a flat line, and without its setup the head's is not.
+		let (heavy, light) = (line("scan", &sizes, 1e6, 1.0), line("scan", &sizes, 500.0, 1.0));
+		assert_eq!(
+			fit(
+				&[
+					(100.0, 1e6 + 100.0),
+					(1_000.0, 1e6 + 1_000.0),
+					(10_000.0, 1e6 + 10_000.0)
+				],
+				EXACT
+			),
+			Some(Class::Constant)
+		);
+		for (base, head) in [(&heavy, &light), (&light, &heavy)] {
+			assert_eq!(
+				table(Some(base), head),
+				"\n1 measure of 1 sweep of numeric args held their complexity class.\n"
+			);
+		}
+		// A curve that goes from flat to growing is one.
+		let flat = line("scan", &sizes, 1e6, 0.0);
+		let out = table(Some(&flat), &line("scan", &sizes, 500.0, 100.0));
+		assert!(
+			out.contains("| scan | instructions | O(1) → O(n) | regressed |"),
+			"{out}"
+		);
+	}
+
+	#[test]
+	fn compares_against_the_noise_of_the_noisier_side() {
+		// Counts a few percent apart are exact on one side and sampled on the other, with no change.
+		let sizes = [100.0, 1_000.0, 10_000.0];
+		let exact = line("scan", &sizes, 100.0, 0.001);
+		let mut sampled = exact.clone();
+		for measures in sampled.values_mut() {
+			measures[0].spread = Some((measures[0].value * 0.9, measures[0].value * 1.1));
+		}
+		for (base, head) in [(&exact, &sampled), (&sampled, &exact)] {
+			assert!(!table(Some(base), head).contains("regressed"));
+			assert!(!table(Some(base), head).contains("improved"));
+		}
+	}
+
+	#[test]
+	fn says_when_a_sweep_shares_too_few_sizes_with_its_base() {
+		let before = line("scan", &[100.0, 1_000.0, 10_000.0], 0.0, 1.0);
+		let after = line("scan", &[128.0, 2_048.0, 16_384.0], 0.0, 1.0);
+		assert_eq!(
+			table(Some(&before), &after),
+			"\n1 sweep share too few sizes with the base to compare.\n"
+		);
+	}
+
+	#[test]
+	fn reads_a_byte_unit_as_the_bytes_it_is() {
+		assert_eq!(size("sha[32B]"), Some(("sha", 32.0)));
+		assert_eq!(size("sha[16KB]"), Some(("sha", 16_384.0)));
+		assert_eq!(size("sha[2MiB]"), Some(("sha", 2_097_152.0)));
+		assert_eq!(size("sha[B]"), None);
+		assert_eq!(size("sha[-3]"), None);
+		assert_eq!(size("sha"), None);
 	}
 }

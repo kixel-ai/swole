@@ -148,7 +148,7 @@ fn fits_each_sweeps_class_and_flags_a_scan_that_turned_quadratic() {
 		"{out}"
 	);
 	assert!(
-		out.contains("4 sweeps of numeric args held their complexity class."),
+		out.contains("4 measures of 2 sweeps of numeric args held their complexity class."),
 		"{out}"
 	);
 }

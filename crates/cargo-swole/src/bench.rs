@@ -227,6 +227,8 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let mut times = BTreeMap::new();
 	// Each benchmark's other measures, by side: the base's, then the head's.
 	let mut details: [BTreeMap<String, Vec<Measure>>; 2] = Default::default();
+	// The benchmarks each side returned its own time of, which is no wall-clock time to fit.
+	let mut own_timed: [BTreeSet<String>; 2] = Default::default();
 	// The size of the code each benchmark's executable holds, by side, which `--report` records.
 	let mut texts: [BTreeMap<String, u64>; 2] = Default::default();
 	let mut sizes: [crate::inspect::Texts; 2] = Default::default();
@@ -542,6 +544,11 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			}
 			break (timed, declared, own, watched);
 		};
+		for (own, timed) in own.iter().zip(&mut own_timed) {
+			if *own {
+				timed.insert(name.clone());
+			}
+		}
 		// A paired rate changes as the work each call does over the paired time ratio, which the
 		// time's own change is, rather than as its sides' medians do.
 		if let (Times::Both { ratio, .. }, [Some(base), Some(head)]) = (&timed, declared)
@@ -607,7 +614,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	// Each side's measures with its wall-clock time, which a sweep's scaling fits beside them.
 	let timed = |side: usize| {
 		let mut measures = details[side].clone();
-		for (name, times) in &times {
+		for (name, times) in times.iter().filter(|(name, _)| !own_timed[side].contains(*name)) {
 			if let Some(time) = [times.base(), times.head()][side] {
 				measures
 					.entry(name.clone())
