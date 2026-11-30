@@ -47,7 +47,7 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 	);
 	let picked = pick(&dir, &both, &args, base)?;
 	// A wanted benchmark may be new at the head or gone from it, but must be on one side.
-	let mut before = count(&dir, &both, &counter, &picked, base)?;
+	let mut before = count(&dir, &both, &counter, &picked, base, "base")?;
 	checkout(&top, &tree, &head)?;
 	eprintln!(
 		"swole: counting the working tree ({}) in {}",
@@ -56,7 +56,7 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 	);
 	let head_picked = pick(&dir, &both, &args, "the working tree")?;
 	neither(base, &picked, &head_picked)?;
-	let mut after = count(&dir, &both, &counter, &head_picked, "the working tree")?;
+	let mut after = count(&dir, &both, &counter, &head_picked, "the working tree", "head")?;
 	drop(lock);
 	if let Some(wanted) = &options.benchmarks {
 		missing(wanted, |name| {
@@ -468,6 +468,7 @@ fn count(
 	counter: &Counter,
 	selection: &Selection,
 	side: &str,
+	slot: &'static str,
 ) -> Result<Counts, String> {
 	let Some(args) = &selection.args else {
 		eprintln!("swole: {side} has nothing the cargo args select, so counts none");
@@ -475,6 +476,7 @@ fn count(
 	};
 	let mut options = options.clone();
 	options.cargo = args.clone();
+	options.slot = slot;
 	measure(dir, &options, counter, false)
 }
 
@@ -665,7 +667,7 @@ fn checkout(top: &Path, tree: &Path, sha: &str) -> Result<(), String> {
 }
 
 /// Runs git in `dir`, returning its trimmed stdout.
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 	let out = Command::new("git")
 		.args(args)
 		.current_dir(dir)
