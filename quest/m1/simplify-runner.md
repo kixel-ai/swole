@@ -54,4 +54,3 @@ The audit left these alone because PRs that were open then edit the same files. 
 ## Required
 
 - [Fast linker](/quest/m0/fast-linker.md) - edits bench, cargo, compare, fingerprint, inspect, lib, and metrics
-- [Sim result reuse](/quest/m0/sim-result-reuse.md) - edits compare, inputs, and lib
