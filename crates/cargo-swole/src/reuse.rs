@@ -122,17 +122,36 @@ fn prune(dir: &Path) -> Result<(), String> {
 	Ok(())
 }
 
-/// The directory Valgrind loads its tools and preloads from: `VALGRIND_LIB`, or where its launcher
-/// was built to look, beside it.
-fn valgrind_lib(launcher: &Path) -> Option<PathBuf> {
-	if let Some(lib) = std::env::var_os("VALGRIND_LIB") {
-		return Some(PathBuf::from(lib));
+/// The directory a job's Valgrind loads its tool and preloads from: its `VALGRIND_LIB`, or where
+/// the launcher was built to look.
+fn tool_dir(launcher: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> Result<PathBuf, String> {
+	Ok(match env.get(OsStr::new("VALGRIND_LIB")) {
+		Some(lib) => cwd.join(lib),
+		None => {
+			let prefix = launcher.parent().and_then(Path::parent);
+			["libexec/valgrind", "lib/valgrind"]
+				.iter()
+				.filter_map(|dir| prefix.map(|prefix| prefix.join(dir)))
+				.find(|dir| dir.join("callgrind-amd64-linux").is_file())
+				.ok_or("cannot find valgrind's tool directory")?
+		}
+	})
+}
+
+/// The hash of the tool that counts and the preload that runs beside it, which a rebuild in place
+/// changes without changing the launcher, its version, or any path.
+fn tools(lib: &Path) -> Result<String, String> {
+	let mut hashes = Digest::new();
+	for name in ["callgrind-amd64-linux", "vgpreload_core-amd64-linux.so"] {
+		let file = lib.join(name);
+		hashes.field(file.as_os_str().as_bytes());
+		hashes.field(
+			hash_file(&file)
+				.map_err(|e| format!("cannot read {}: {e}", file.display()))?
+				.as_bytes(),
+		);
 	}
-	let prefix = launcher.parent()?.parent()?;
-	["libexec/valgrind", "lib/valgrind"]
-		.iter()
-		.map(|dir| prefix.join(dir))
-		.find(|dir| dir.join("callgrind-amd64-linux").is_file())
+	Ok(hashes.finish())
 }
 
 /// What the runner reuses results with: where records are kept, and what is common to every job.
@@ -145,6 +164,10 @@ pub(crate) struct Reuse {
 	/// What every job's result depends on, whatever the job: the runner, the mode's fingerprint,
 	/// the allocation pass's library, and the CPUs it may use.
 	common: BTreeMap<String, String>,
+	/// Valgrind's launcher, whose tool directory each job's `VALGRIND_LIB` may name instead, and
+	/// the hash of each directory's tool and preload, by path.
+	launcher: Option<PathBuf>,
+	tools: Mutex<BTreeMap<PathBuf, Result<String, String>>>,
 	/// Each executable's hash, and each library list's, by path, so a build's many benchmarks
 	/// read each once.
 	binaries: Mutex<BTreeMap<PathBuf, Result<String, String>>>,
@@ -181,6 +204,7 @@ impl Reuse {
 		}
 		let exe = std::env::current_exe().map_err(|e| format!("cannot find swole's own executable: {e}"))?;
 		let mut common = BTreeMap::new();
+		let mut launcher = None;
 		common.insert(
 			"runner".to_owned(),
 			hash_file(&exe).map_err(|e| format!("cannot read {}: {e}", exe.display()))?,
@@ -196,31 +220,15 @@ impl Reuse {
 			let valgrind = crate::valgrind_path()?
 				.canonicalize()
 				.map_err(|e| format!("cannot resolve valgrind: {e}"))?;
-			// The tool that counts and the preload that runs beside it, which a rebuild in the same
-			// directory changes without changing the launcher, its version, or any path.
-			let Some(lib) = valgrind_lib(&valgrind) else {
-				eprintln!("swole: results are not reused: cannot find valgrind's tool directory");
-				return Ok(None);
-			};
-			let mut tools = String::new();
-			for name in ["callgrind-amd64-linux", "vgpreload_core-amd64-linux.so"] {
-				let file = lib.join(name);
-				match hash_file(&file) {
-					Ok(hash) => tools += &format!(" {} {hash}", file.display()),
-					Err(e) => {
-						eprintln!("swole: results are not reused: cannot read {}: {e}", file.display());
-						return Ok(None);
-					}
-				}
-			}
 			common.insert(
 				"valgrind".to_owned(),
 				format!(
-					"{} {}{tools}",
+					"{} {}",
 					valgrind.display(),
 					hash_file(&valgrind).map_err(|e| format!("cannot read {}: {e}", valgrind.display()))?
 				),
 			);
+			launcher = Some(valgrind);
 		}
 		// sched_getaffinity is no read the trace sees, and sim's fingerprint holds no CPU count.
 		common.insert(
@@ -241,6 +249,8 @@ impl Reuse {
 			mode: counter.mode().name(),
 			slot: options.slot,
 			common,
+			launcher,
+			tools: Mutex::default(),
 			binaries: Mutex::default(),
 			libraries: Mutex::default(),
 			observed: Mutex::default(),
@@ -286,6 +296,23 @@ impl Reuse {
 		let cwd = command.get_current_dir().map(Path::to_owned).unwrap_or_default();
 		let (binary, libraries) = self.code(program, &cwd, &env);
 		let mut parts = self.common.clone();
+		if let Some(launcher) = &self.launcher {
+			let lib = match tool_dir(launcher, &cwd, &env) {
+				Ok(lib) => lib,
+				Err(why) => return Ok(Lookup::Fresh(why, None)),
+			};
+			let hash = self
+				.tools
+				.lock()
+				.expect("the memo's lock is never poisoned")
+				.entry(lib.clone())
+				.or_insert_with(|| tools(&lib))
+				.clone();
+			match hash {
+				Ok(hash) => parts.insert("valgrind tools".to_owned(), hash),
+				Err(why) => return Ok(Lookup::Fresh(why, None)),
+			};
+		}
 		parts.insert("executable".to_owned(), binary?);
 		let mut launch = Digest::new();
 		launch.field(program.as_os_str().as_bytes());

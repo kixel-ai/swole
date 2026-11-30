@@ -266,7 +266,12 @@ unsafe fn bytes<'a>(s: *const c_char) -> &'a [u8] {
 /// Records the read `call` made of `subject`, with `flags`, the call's own, and what it found:
 /// `result`, and `detail`, such as a value's hash or a link's target.
 fn record(call: Call, result: i32, flags: c_int, subject: &[&[u8]], detail: &[u8]) {
-	let header = [MEASURING.load(Relaxed) as u8, call as u8];
+	record_in(MEASURING.load(Relaxed), call, result, flags, subject, detail);
+}
+
+/// As [`record`], for a call made while the harness has a call measured, or not.
+fn record_in(measured: bool, call: Call, result: i32, flags: c_int, subject: &[&[u8]], detail: &[u8]) {
+	let header = [measured as u8, call as u8];
 	let result = result.to_le_bytes();
 	let flags = flags.to_le_bytes();
 	let mut parts: [&[u8]; 9] = [&header, &result, &flags, b"", b"", b"", b"", b"\0", detail];
@@ -617,9 +622,10 @@ stat_at! {
 // trace of its own, so the parent records that it started one. The subject is `/`, since the
 // call has no path; swole refuses to keep a result that depended on one.
 
-/// Records that a process or a connection was started.
+/// Records that a process or a connection was started. Never as a measured read: it takes no
+/// input in, so only swole's reuse refuses it, and a benchmark that makes a socket still counts.
 fn started(call: Call) {
-	record(call, 0, 0, &[b"/"], b"");
+	record_in(false, call, 0, 0, &[b"/"], b"");
 }
 
 #[unsafe(no_mangle)]
