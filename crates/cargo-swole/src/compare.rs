@@ -64,8 +64,10 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 		eprintln!("swole: counting the working tree again, for how much two counts of it differ");
 		// Whose benchmarks they are: every worktree and no other clone of the repository shares it.
 		let repo = git(&top, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
-		let floors = noise::Floors::learn(&after, &repo, || {
-			count(&dir, &both, &counter, &head_picked, "the working tree")
+		let floors = noise::Floors::learn(&after, &repo, |names| {
+			let mut options = both.clone();
+			options.benchmarks = Some(names.clone());
+			count(&dir, &options, &counter, &head_picked, "the working tree")
 		})?;
 		Some(std::rc::Rc::new(floors))
 	} else {
@@ -89,9 +91,25 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 		after.host = before.host.clone();
 	}
 	let (rendered, order) = table(&before, &after, floors.as_deref())?;
-	if mode == Mode::Quick {
-		eprintln!("swole: fingerprint {}", after.fingerprint);
-	}
+	// A benchmark whose instructions held but whose other measure moved beyond its floor still prints
+	// its details.
+	let order = match &floors {
+		Some(floors) => {
+			let (base, head) = (before.shown(), after.shown());
+			order
+				.into_iter()
+				.map(|(name, moved)| {
+					let beyond = base
+						.get(&name)
+						.zip(head.get(&name))
+						.is_some_and(|(base, head)| floors.moved(&name, base, head));
+					(name, moved || beyond)
+				})
+				.collect()
+		}
+		None => order,
+	};
+	eprintln!("swole: fingerprint {}", after.fingerprint);
 	print!("{rendered}");
 	let mut threaded = Counts::none(&counter);
 	threaded.threaded = before.threaded.union(&after.threaded).cloned().collect();
@@ -788,7 +806,13 @@ fn table(
 					change += ", environment changed";
 				}
 				let cause = regressed
-					.then(|| crate::diagnose::cause(base.get(name)?, head.get(name)?, None))
+					.then(|| {
+						let (base, head) = (base.get(name)?, head.get(name)?);
+						match floors {
+							Some(floors) => crate::diagnose::cause(base, &floors.settle(name, base, head), None),
+							None => crate::diagnose::cause(base, head, None),
+						}
+					})
 					.flatten();
 				(
 					if moved {

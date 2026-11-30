@@ -1005,7 +1005,7 @@ mod tests {
 
 	fn sim() -> Counter {
 		Counter {
-			kind: crate::CounterKind::Valgrind,
+			kind: crate::CounterKind::Valgrind(Box::new(crate::Fingerprint::fixture())),
 			fingerprint: String::new(),
 			host: String::new(),
 		}
@@ -1211,11 +1211,7 @@ mod tests {
 	fn reports_its_schema_version_and_each_derived_measure() {
 		let mut counts = counts(&[("a", 300), ("b", 10)]);
 		counts.throughput.insert("a".to_owned(), Throughput::Bytes(3));
-		let counter = Counter {
-			kind: crate::CounterKind::Valgrind,
-			fingerprint: counts.fingerprint.clone(),
-			host: String::new(),
-		};
+		let counter = sim();
 		let Report(report) = report(&counts, None, &counter, None, None);
 		assert_eq!(report["schema_version"], 1);
 		assert_eq!(
