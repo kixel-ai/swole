@@ -866,7 +866,7 @@ in code size shows without inspecting.
 counts `<good>` and `<bad>` with every benchmark (or those `--benchmarks` lists), picks the headline
 that rose most past the spreads of both sides, a benchmark's instructions or, under `sim`, its
 estimated cycles, and halves the commits between them on `<bad>`'s first-parent history, counting
-only that benchmark at each midpoint. A midpoint within a quarter of the gap of either reading takes
+only that benchmark at each midpoint. A midpoint within a quarter of the gap between the two sides' samples of either takes
 that side; one in the middle half, or whose samples reach into the other side's, fails the run,
 since a regression spread over several commits, or lost in noise, has no first one. The search
 assumes one good-to-bad transition: a regression, its revert, and its reintroduction can name the
