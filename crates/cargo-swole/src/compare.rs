@@ -663,7 +663,7 @@ fn checkout(top: &Path, tree: &Path, sha: &str) -> Result<(), String> {
 }
 
 /// Runs git in `dir`, returning its trimmed stdout.
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 	let out = Command::new("git")
 		.args(args)
 		.current_dir(dir)
