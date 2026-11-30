@@ -2,13 +2,11 @@
 //! under stock Valgrind, simulating its caches and branches (`sim`), one process a job, in parallel, and times each by wall clock with
 //! every counter the host allows (`bench`), alone or beside a base commit's.
 
-// Much of the runner, such as perf counters, profiles, and traces, is Linux's alone.
-#![cfg_attr(
-	not(target_os = "linux"),
-	allow(dead_code, reason = "the Linux lint finds what is dead everywhere")
-)]
-
 mod attribution;
+#[cfg_attr(
+	not(target_os = "linux"),
+	allow(dead_code, reason = "elsewhere it neither profiles nor traces")
+)]
 mod bench;
 mod callgrind;
 mod cargo;
@@ -52,9 +50,18 @@ mod heap;
 mod inputs;
 mod inspect;
 mod metrics;
+#[cfg_attr(
+	not(target_os = "linux"),
+	allow(dead_code, reason = "elsewhere it only says the host traces nothing")
+)]
 mod offcpu;
+#[cfg_attr(
+	not(target_os = "linux"),
+	allow(dead_code, reason = "elsewhere it only says the host has no perf counters")
+)]
 mod perf;
 mod preload;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "elsewhere nothing profiles"))]
 mod profile;
 mod recorded;
 mod sites;

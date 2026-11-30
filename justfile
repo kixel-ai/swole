@@ -20,7 +20,7 @@ check: clippy
 # Lint the Rust code, the one lint that differs on each host, as CI's macOS job runs it.
 clippy:
     # Cargo prints, without failing on them, the warnings of the libraries build.rs compiles.
-    cargo clippy --locked --workspace --all-targets -- -D warnings 2>&1 | tee /dev/stderr | { ! grep '^warning'; } > /dev/null
+    cargo clippy --color=never --locked --workspace --all-targets -- -D warnings 2>&1 | awk '{ print > "/dev/stderr" } /^warning: cargo-swole@/ { found = 1 } END { exit found }'
 
 # Run the tests, which count under the dev shell's Valgrind, and the harness's fixture once natively.
 test *args:
