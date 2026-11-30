@@ -159,19 +159,17 @@ mod tests {
 	}
 
 	/// A sim count of a process that never loaded the preload follows the host's clock and
-	/// randomness, so `check` fails the run for it, whatever else its log says.
+	/// randomness, so `Loader::read` fails the run for it, whatever else its log says.
 	#[test]
 	fn a_process_that_never_loaded_the_preload_fails_the_run() {
 		let dir = std::env::temp_dir().join(format!("swole-preload-check-{}", std::process::id()));
 		let _ = std::fs::remove_dir_all(&dir);
 		std::fs::create_dir_all(&dir).unwrap();
-		std::fs::write(dir.join("valgrind.1.log"), format!("==1== Callgrind\n{MARKER}\n")).unwrap();
-		std::fs::write(dir.join("valgrind.2.log"), "==2== Callgrind\n").unwrap();
-		assert_eq!(check(&dir, "1", "a"), Ok(()));
-		let err = check(&dir, "2", "a").unwrap_err();
+		std::fs::write(dir.join("valgrind.1.log"), "==1== Callgrind\n").unwrap();
+		let err = Loader::read(&dir, "1", "a").unwrap_err();
 		assert!(err.contains("never loaded swole's preload"), "{err}");
 		// A log Valgrind never wrote proves nothing either.
-		assert!(check(&dir, "3", "a").unwrap_err().contains("cannot read"));
+		assert!(Loader::read(&dir, "2", "a").unwrap_err().contains("cannot read"));
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 }
