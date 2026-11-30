@@ -415,6 +415,8 @@ pub(crate) struct Job {
 	codspeed: bool,
 	/// Each variable its build read, as [`inputs::Units::env`] names it.
 	build: BTreeSet<String>,
+	/// Each directory its build wrote under, whose paths are no host's.
+	outputs: BTreeSet<PathBuf>,
 }
 
 impl Job {
@@ -799,6 +801,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 				expect: None,
 				codspeed: false,
 				build: BTreeSet::new(),
+				outputs: BTreeSet::new(),
 			})
 			.collect()
 	};
@@ -1083,13 +1086,18 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 				unwatched.push(name.clone());
 			}
 			let build = &job.build;
+			let outside: Vec<&Path> = std::iter::once(dir.as_path())
+				.chain(job.outputs.iter().map(PathBuf::as_path))
+				.collect();
 			counts.files.insert(name.clone(), trace.files(dir));
+			let host = trace.host(&outside);
 			counts.env.insert(
 				name.clone(),
 				inputs::Env {
 					run: trace.env,
 					first: trace.first,
 					build: build.clone(),
+					host,
 				},
 			);
 		}
