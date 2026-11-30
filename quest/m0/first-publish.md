@@ -14,6 +14,8 @@ The crates' metadata, `release.yml`, and the `crates-io` environment (deployable
 
 Once the maintainer's steps below are done, check that a dispatched `Release` run on `main` succeeds and publishes nothing. Then add `push: branches: [main]` to `release.yml`'s triggers, and update CONTRIBUTING's Releasing section to match, so a release publishes when its version bump lands without anyone dispatching it. Finally, add a follow-up quest for the maintainer to try and announce swole.
 
+After the crates reach the registry, use `cargo install --locked cargo-swole` in the root README and a registry dependency in the harness README. Verify that the published runner and the harness version Cargo resolves from the example agree.
+
 ## Waiting
 
 - Maintainer (PC): publish `0.1.0` by hand once this quest's `release.yml` is on `main`: from a clean checkout of that `main` commit, run `cargo publish --locked --workspace`, which publishes `swole-macros`, `swole`, then `cargo-swole` (crates.io creates a crate only from a human's token, which no agent holds). Check https://crates.io/crates/swole, https://crates.io/crates/swole-macros, and https://crates.io/crates/cargo-swole.
