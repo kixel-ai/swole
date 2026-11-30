@@ -338,7 +338,9 @@ fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>, Read), Str
 	let args = how.args;
 	let workspace = workspace_root(dir, args)?;
 	let root = codspeed_root(&workspace)?;
-	let (targets, read) = build(dir, args, &workspace)?;
+	let (targets, mut read) = build(dir, args, &workspace)?;
+	read.owned
+		.insert(workspace.canonicalize().unwrap_or_else(|_| workspace.clone()));
 	if targets.is_empty() {
 		eprintln!("swole: cargo built no benchmark target");
 		return Ok((root, Vec::new(), read));
@@ -411,7 +413,7 @@ pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
 				// Cargo's messages carry no unit's dependencies, so every variable the build read
 				// is each benchmark's.
 				build: read.env.clone(),
-				outputs: read.outputs.clone(),
+				owned: read.owned.clone(),
 			});
 		}
 	}
@@ -917,7 +919,7 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String>
 	}
 	let read = Read {
 		env: units.env(&env, &reruns)?,
-		outputs: units.outputs(),
+		owned: units.outputs(),
 	};
 	let built = built
 		.into_iter()
@@ -977,8 +979,10 @@ type Built = (Vec<(Target, Launch)>, Read);
 struct Read {
 	/// Each variable it read, as [`inputs::Units::env`] names it.
 	env: BTreeSet<String>,
-	/// Each directory it wrote its output under, as [`inputs::Units::outputs`] names it.
-	outputs: BTreeSet<PathBuf>,
+	/// Each directory whose paths belong to the checkout or the build, not the host: the
+	/// workspace's root, whichever directory swole runs in, and what [`inputs::Units::outputs`]
+	/// names.
+	owned: BTreeSet<PathBuf>,
 }
 
 /// What `target` is written with and the benchmarks it runs, as it names them when nothing
