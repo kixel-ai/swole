@@ -59,7 +59,7 @@ pub struct Parser {
 	pub captured: BTreeMap<String, String>,
 	/// Whether libtest is listing its failed tests' names, after their captured output.
 	listing: bool,
-	/// The tests libtest listed failed.
+	/// The tests the last libtest run to list its failures listed.
 	pub listed: BTreeSet<String>,
 	/// The last of everything the process printed.
 	pub tail: Vec<u8>,
@@ -120,10 +120,12 @@ impl Parser {
 		}
 		if self.failures {
 			if line == "failures:" {
-				// The list of names that ends the captured output.
+				// The list of names that ends the captured output. libtest prints its own last,
+				// just before its summary, so it replaces any a closed nested run printed.
 				self.failures = false;
 				self.section = None;
 				self.listing = true;
+				self.listed.clear();
 			} else if let Some(name) = line.strip_prefix("---- ").and_then(|l| l.strip_suffix(" stdout ----")) {
 				self.section = Some(name.to_owned());
 				self.captured.insert(name.to_owned(), String::new());
@@ -294,6 +296,11 @@ mod tests {
 		assert_eq!(parser.captured["a"], "thread 'a' panicked\nboom\n\n");
 		assert_eq!(parser.captured["b"], "bad\n\n\n");
 		assert_eq!(parser.listed, BTreeSet::from(["a".to_owned(), "b".to_owned()]));
+		// A later run's list, such as the outer harness's after a nested one's, replaces it.
+		parser.feed(
+			b"\nfailures:\n\n---- c stdout ----\nbad\n\nfailures:\n    c\n\ntest result: FAILED. 1 passed; 1 failed\n",
+		);
+		assert_eq!(parser.listed, BTreeSet::from(["c".to_owned()]));
 		// A test's own `failures:`, while it runs, opens no captured output.
 		let mut running = Parser::default();
 		assert_eq!(running.feed(b"test a ... "), [started("a")]);

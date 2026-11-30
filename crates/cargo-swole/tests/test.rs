@@ -338,6 +338,13 @@ mod tests_late {
 	}
 
 	#[test]
+	fn o_prints_a_cross_exit_then_fails() {
+		// What `--cross`'s runner prints once a binary exited zero, in a native run's output.
+		println!("\u{1}swole: exited 0\u{1}");
+		panic!("failed after printing an exit");
+	}
+
+	#[test]
 	fn n_prints_progress() {
 		// A child's progress, unended, on the stdout libtest then ends this test's line on.
 		let status = std::process::Command::new("sh").args(["-c", "printf 50%%"]).status().unwrap();
@@ -375,6 +382,13 @@ fn trusts_the_exit_over_what_a_hidden_run_printed() {
 	let (passed, text) = run(&["j_runs", "m_slow", "n_prints"]);
 	assert!(passed, "{text}");
 	assert!(text.contains("swole: 6 passed, 0 failed, 0 ignored in "), "{text}");
+	// Only cross's runner says how a binary ended.
+	let (passed, text) = run(&["a_passes", "o_prints_a_cross_exit"]);
+	assert!(!passed, "{text}");
+	assert!(
+		failure(&text, "tests_late::o_prints_a_cross_exit_then_fails").contains("failed after printing an exit"),
+		"{text}"
+	);
 }
 
 #[test]
