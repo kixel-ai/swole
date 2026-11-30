@@ -13,7 +13,7 @@ Decided 2026-11-25 (maintainer, `/quest-plan` in kixel-ai/rust2):
 Decided 2026-11-29 (maintainer, [kixel-ai/swole#77](https://github.com/kixel-ai/swole/pull/77)):
 
 - ✅ `quick`'s floors judge a change only against groups within `SCALE` of the pair's mean, on that mean (rejected: plain absolute spread; a scaled floor with the reviewer's fixes; `/quest-advise`).
-- ✅ `bench`'s A/A floors are this quest, which waits for [adaptive stopping](/quest/m1/adaptive-bench.md) and [the spread floor](/quest/m1/bench-spread-floor.md) (rejected: landing them in #77).
+- ✅ `bench`'s A/A floors are this quest, which waits for [the spread floor](/quest/m1/bench-spread-floor.md) and joins the adaptive stopping of [kixel-ai/swole#73](https://github.com/kixel-ai/swole/pull/73), now landed (rejected: landing them in #77).
 - ✅ Floors stay out of `metrics.json`, and live in `--report` (rejected: a floor beside each headline sample).
 
 Recommendations for the implementer:
@@ -24,5 +24,4 @@ Recommendations for the implementer:
 
 ## Required
 
-- [Adaptive early-stopping budget for swole bench](/quest/m1/adaptive-bench.md) - rewrites `bench`'s per-benchmark loop an A/A pair joins
-- [Start a benchmark on more than one CPU while other runs lease the rest](/quest/m1/bench-spread-floor.md) - the other rewrite of that loop
+- [Start a benchmark on more than one CPU while other runs lease the rest](/quest/m1/bench-spread-floor.md) - rewrites `bench`'s per-benchmark loop an A/A pair joins
