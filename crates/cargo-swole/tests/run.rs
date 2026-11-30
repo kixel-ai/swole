@@ -792,7 +792,7 @@ fn counts_each_harness_benchmark_alone_without_its_setup() {
 			"sized[4000]",
 			"slept",
 			"spawned[100000]",
-			"spawned[1000]",
+			"spawned[10000]",
 			"stepped",
 			"timed",
 			"unstable[1000]",
@@ -905,7 +905,7 @@ fn rows(stdout: &[u8]) -> impl Iterator<Item = (String, u64, bool)> {
 }
 
 /// The fixture's benchmarks that run another thread.
-const THREADED: [&str; 3] = ["handed", "spawned[100000]", "spawned[1000]"];
+const THREADED: [&str; 3] = ["handed", "spawned[100000]", "spawned[10000]"];
 
 /// A file naming each of the fixture's benchmarks that runs no other thread, one a line.
 fn single_threaded(dir: &Path) -> PathBuf {
