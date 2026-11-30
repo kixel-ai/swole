@@ -1961,6 +1961,15 @@ fn spawned(ok: &bool) -> bool {
 	std::hint::black_box(*ok)
 }
 
+fn cleared() -> bool {
+	std::process::Command::new("true").env_clear().status().unwrap().success()
+}
+
+#[swole::bench(setup = cleared)]
+fn unseen(ok: &bool) -> bool {
+	std::hint::black_box(*ok)
+}
+
 #[swole::bench]
 fn threads() -> u64 {
 	std::thread::spawn(|| 1u64).join().unwrap()
@@ -2050,6 +2059,16 @@ fn main() {
 	let (_, err, _) = spawned(&[]);
 	assert!(
 		reuse_line(&err).starts_with("0 of 1") && err.contains("processes ran"),
+		"{err}"
+	);
+
+	// So does one that loads no preload, which leaves no trace of its own: the parent's call to
+	// start it is what says it ran.
+	let unseen = |args: &[&str]| reusing(&repo, &cache, "sim", &[], args, &["a/benches/more.rs::unseen"]);
+	unseen(&[]);
+	let (_, err, _) = unseen(&[]);
+	assert!(
+		reuse_line(&err).starts_with("0 of 1") && err.contains("whose output swole cannot"),
 		"{err}"
 	);
 

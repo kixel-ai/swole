@@ -320,11 +320,12 @@ version moves too, since a new Valgrind can count differently and starts new ser
 
 `sim` and `quick` keep each benchmark's result under `~/.cache/swole/results`, one record per
 benchmark and checkout, and reuse it on the next run, measuring nothing, when everything the
-result depended on is as it was; the run says `reused N of M` and each benchmark it did not
-reuse, with why: `no kept result`, or the first input that differs, such as `executable
+result depended on is as it was; the run says `reused N of M` and, for the rest, how many
+each reason holds back: `no kept result`, or the first input that differs, such as `executable
 changed` or `the variable X changed`. A result depends on:
 
-- swole itself and the mode's [fingerprint](#fingerprints), and how many CPUs it may use;
+- swole itself and the mode's [fingerprint](#fingerprints), Valgrind's launcher, `callgrind`
+  tool and preload for `sim`, and how many CPUs it may use;
 - the benchmark's executable, and the contents of every library the dynamic loader lists for it;
 - its launch: arguments, working directory, and the variables swole's harness, Cargo, and
   CodSpeed set, which [what a benchmark reads](#what-a-benchmark-reads) leaves out of its trace;
@@ -335,10 +336,12 @@ changed` or `the variable X changed`. A result depends on:
 
 What swole cannot observe again is never kept: a path opened for writing, a device or other file
 that is not a regular one, a path the trace could not resolve, a read by a call it does not know,
-an input written as the run began, a setup that ran a child process. A benchmark beside which
-other threads ran, or that read anything in a measured call, is sampled fresh on every run. What
-the trace misses, a program walking `environ` itself, a library it `dlopen`s, and what the
-allocation pass alone reads, the reuse misses too, as `sim`'s exactness does.
+an input written as the run began, a setup that started a process or opened a socket (the
+preload records `fork`, `posix_spawn`, `system`, `popen`, and `socket`, so a child that loads no
+preload counts too). A benchmark beside which other threads ran, or that read anything in a
+measured call, is sampled fresh on every run. What the trace misses, a program walking `environ`
+itself, a library it `dlopen`s, a process started by `vfork`, `clone`, or a raw system call, and
+what the allocation pass alone reads, the reuse misses too, as `sim`'s exactness does.
 
 A result in `quick` is the one measured earlier, native counters and all; reuse it when that
 suffices and pass `--no-cache` when a fresh count is the point. `--no-cache` reads and writes no
