@@ -6,11 +6,4 @@
 
 ## Plan
 
-The table shipped first, and a new `--report` field is a schema change, so this waits on the maintainer's call on its shape.
-
-## Waiting
-
-- Maintainer: where do the classes go in `--report`?
-  - A new top-level `scaling` object keyed by benchmark and measure (Recommended) - a new field keeps `SCHEMA_VERSION`, and reads apart from per-benchmark measures
-  - A `scaling` entry in each case's measures - repeats a sweep's class on every size's case
-  - Leave the report as it is - the table alone shows it
+Decided 2026-11-29 (maintainer, on the scaling PR): ✅ a new top-level `scaling` object in `--report`, keyed by benchmark and measure, which keeps `SCHEMA_VERSION` as a new field does (rejected: leaving the shape to the implementer; dropping). The table shipped first.

@@ -127,10 +127,11 @@ fn fit(points: &[(f64, f64)], floor: f64) -> Option<Class> {
 		.map(|(class, _, _)| class)
 }
 
-/// Whether one curve of `class`, with a fixed cost of its own on each side, explains both
-/// sweeps within `floor` of relative error: the same per-size cost, so a change between their
-/// classes is a fixed cost that grew or shrank, which moves a fit between the constant and a class
-/// by itself, and no change of scaling. Neither a fixed cost nor the growth may be negative.
+/// Whether one curve of `class`, with a fixed cost of its own on each side, explains each sweep
+/// within `floor` of relative error: the same per-size cost, so a change between their classes is a
+/// fixed cost that grew or shrank, which moves a fit between the constant and a class by itself,
+/// and no change of scaling. Neither a fixed cost nor the growth may be negative, so the fit is
+/// the best of those that leave either fixed cost at zero.
 fn shared(before: &[(f64, f64)], after: &[(f64, f64)], floor: f64, class: Class) -> bool {
 	let top = before
 		.iter()
@@ -140,37 +141,43 @@ fn shared(before: &[(f64, f64)], after: &[(f64, f64)], floor: f64, class: Class)
 	if top <= 0.0 {
 		return false;
 	}
-	// Minimize Σ(1 − (a_side + b·g)/y)², the sides' fixed costs `a` solved out of the normal equations.
+	let shape = |n: f64| class.growth(n) / top;
+	// Minimize Σ(1 − (a_side + b·g)/y)², each free fixed cost `a` solved out of the normal equations.
 	let sums = |points: &[(f64, f64)]| {
 		points.iter().fold((0.0, 0.0, 0.0, 0.0), |(uu, uv, u, v), &(n, y)| {
-			let (iu, iv) = (1.0 / y, class.growth(n) / top / y);
+			let (iu, iv) = (1.0 / y, shape(n) / y);
 			(uu + iu * iu, uv + iu * iv, u + iu, v + iv)
 		})
 	};
-	let ((s0, t0, r0, v0), (s1, t1, r1, v1)) = (sums(before), sums(after));
-	let vv: f64 = before
-		.iter()
-		.chain(after)
-		.map(|&(n, y)| (class.growth(n) / top / y).powi(2))
-		.sum();
-	let denom = vv - t0 * t0 / s0 - t1 * t1 / s1;
-	if denom <= 1e-12 * vv {
-		return false;
-	}
-	let b = (v0 + v1 - t0 * r0 / s0 - t1 * r1 / s1) / denom;
-	let (a0, a1) = ((r0 - t0 * b) / s0, (r1 - t1 * b) / s1);
-	if b <= 0.0 || a0 < 0.0 || a1 < 0.0 {
-		return false;
-	}
-	let rss: f64 = [(before, a0), (after, a1)]
-		.iter()
-		.flat_map(|&(points, a)| {
-			points
-				.iter()
-				.map(move |&(n, y)| (1.0 - (a + b * class.growth(n) / top) / y).powi(2))
+	let sides = [(before, sums(before)), (after, sums(after))];
+	let vv: f64 = before.iter().chain(after).map(|&(n, y)| (shape(n) / y).powi(2)).sum();
+	let error = |points: &[(f64, f64)], a: f64, b: f64| {
+		let rss: f64 = points
+			.iter()
+			.map(|&(n, y)| (1.0 - (a + b * shape(n)) / y).powi(2))
+			.sum();
+		(rss / points.len() as f64).sqrt()
+	};
+	[[true, true], [true, false], [false, true], [false, false]]
+		.into_iter()
+		.any(|free| {
+			let (mut num, mut denom) = (sides[0].1.3 + sides[1].1.3, vv);
+			for ((_, (s, t, r, _)), free) in sides.iter().zip(free) {
+				if free {
+					(num, denom) = (num - t * r / s, denom - t * t / s);
+				}
+			}
+			if denom <= 1e-12 * vv {
+				return false;
+			}
+			let b = num / denom;
+			let a = |side: usize| {
+				let (_, (s, t, r, _)) = sides[side];
+				if free[side] { (r - t * b) / s } else { 0.0 }
+			};
+			let (a0, a1) = (a(0), a(1));
+			b > 0.0 && a0 >= 0.0 && a1 >= 0.0 && error(before, a0, b) <= floor && error(after, a1, b) <= floor
 		})
-		.sum();
-	(rss / (before.len() + after.len()) as f64).sqrt() <= floor
 }
 
 /// The measures a sweep fits, as the name each is shown by and the names a benchmark may count
@@ -552,6 +559,37 @@ mod tests {
 		let out = table(Some(&linear), &quadratic);
 		assert!(
 			out.contains("| scan | instructions | O(n) → O(n²) | regressed |"),
+			"{out}"
+		);
+	}
+
+	#[test]
+	fn a_fixed_cost_removed_whole_is_no_change() {
+		// The head's count is below the sizes by one, so the shared fit needs no fixed cost on it.
+		let sizes = [200.0, 2_000.0, 20_000.0];
+		let (heavy, bare) = (line("scan", &sizes, 2e6, 1.0), line("scan", &sizes, -1.0, 1.0));
+		assert_eq!(
+			table(Some(&heavy), &bare),
+			"\n1 measure of 1 sweep of numeric args held their complexity class.\n"
+		);
+	}
+
+	#[test]
+	fn a_sweep_one_curve_fits_only_by_pooling_both_is_a_change() {
+		// Flat at 100,000, against 400,000 and a little more at each doubling: the base fits the
+		// shared curve and the head does not, though the pooled error stays under the floor.
+		let cases = |fixed: f64, step: f64| {
+			let rows: Vec<(String, f64)> = (7..=14)
+				.map(|k| (format!("scan[{}]", (1u32 << k) - 1), fixed + step * f64::from(k - 7)))
+				.collect();
+			measures(
+				&rows.iter().map(|(c, y)| (c.as_str(), *y)).collect::<Vec<_>>(),
+				"instructions",
+			)
+		};
+		let out = table(Some(&cases(1e5, 0.0)), &cases(4e5, 2_400.0));
+		assert!(
+			out.contains("| scan | instructions | O(1) → O(log n) | regressed |"),
 			"{out}"
 		);
 	}
