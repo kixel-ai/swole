@@ -47,7 +47,7 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 	);
 	let picked = pick(&dir, &both, &args, base)?;
 	// A wanted benchmark may be new at the head or gone from it, but must be on one side.
-	let mut before = count(&dir, &both, &counter, &picked, base)?;
+	let mut before = count(&dir, &both, &counter, &picked, base, "base")?;
 	checkout(&top, &tree, &head)?;
 	eprintln!(
 		"swole: counting the working tree ({}) in {}",
@@ -61,6 +61,7 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 		Some(args) => {
 			let mut options = both.clone();
 			options.cargo = args.clone();
+			options.slot = "head";
 			let (counted, jobs) = crate::prepare(&dir, &options, &counter)?;
 			Some((options, counted, jobs))
 		}
@@ -86,6 +87,9 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 				.expect("a tree that counted a benchmark has its jobs");
 			let mut options = options.clone();
 			options.benchmarks = Some(names.clone());
+			// A kept result would repeat the first count exactly and learn no noise, and a recount is
+			// one of many, which is no result to keep.
+			options.no_cache = true;
 			crate::measure_jobs(counted, jobs, &options, &counter, false)
 		})?;
 		// A benchmark that counted in another series on each side has no floor for either.
@@ -530,6 +534,7 @@ fn count(
 	counter: &Counter,
 	selection: &Selection,
 	side: &str,
+	slot: &'static str,
 ) -> Result<Counts, String> {
 	let Some(args) = &selection.args else {
 		eprintln!("swole: {side} has nothing the cargo args select, so counts none");
@@ -537,6 +542,7 @@ fn count(
 	};
 	let mut options = options.clone();
 	options.cargo = args.clone();
+	options.slot = slot;
 	measure(dir, &options, counter, false)
 }
 
@@ -727,7 +733,7 @@ fn checkout(top: &Path, tree: &Path, sha: &str) -> Result<(), String> {
 }
 
 /// Runs git in `dir`, returning its trimmed stdout.
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 	let out = Command::new("git")
 		.args(args)
 		.current_dir(dir)
