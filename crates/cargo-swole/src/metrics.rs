@@ -804,7 +804,22 @@ pub fn details(
 			match base {
 				Some(base) => {
 					let paired = paired.get(name).and_then(|measures| measures.get(measure));
-					let change = match (find(base, measure, unit), find(head, measure, unit)) {
+					// A recorded counter a side never added to reads zero there, when the benchmark ran.
+					let counterpart = |side: &[Measure], other: Option<&Measure>| {
+						other.and_then(|other| {
+							crate::noise::zero(side, other).map(|value| Measure {
+								value,
+								spread: None,
+								..other.clone()
+							})
+						})
+					};
+					let (found_base, found_head) = (find(base, measure, unit), find(head, measure, unit));
+					let (zero_base, zero_head) = (
+						counterpart(base, found_head).filter(|_| found_base.is_none()),
+						counterpart(head, found_base).filter(|_| found_head.is_none()),
+					);
+					let change = match (found_base.or(zero_base.as_ref()), found_head.or(zero_head.as_ref())) {
 						(Some(b), Some(a)) => {
 							// An exact count the benchmark's floor judges, in place of a fixed threshold.
 							let noise = pick

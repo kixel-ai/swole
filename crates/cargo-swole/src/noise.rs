@@ -116,6 +116,12 @@ pub struct Verdict {
 	pub note: Option<String>,
 }
 
+/// What `side` reads for a recorded counter `other` has and it lacks: zero, when the benchmark ran
+/// on `side`, since a counter registers at its first add.
+pub fn zero(side: &[Measure], other: &Measure) -> Option<f64> {
+	(other.unit == crate::recorded::UNIT && !side.is_empty()).then_some(0.0)
+}
+
 /// Each benchmark's measures as each count of the same code gave them.
 type Draws = BTreeMap<String, Vec<Vec<Measure>>>;
 
@@ -139,6 +145,7 @@ impl Floors {
 	/// own noise.
 	fn open(fingerprint: &str, repo: &str) -> Result<Self, String> {
 		let mut hash = Fnv::default();
+		hash.write(&VERSION.to_string());
 		hash.write(fingerprint);
 		hash.write(repo);
 		let path = crate::cache()?.join("noise").join(format!("{:016x}.json", hash.0));
@@ -336,15 +343,17 @@ impl Floors {
 				let groups = entry.measures.entry(measure.to_owned()).or_default();
 				// Pairs of one scale pile into the newest group until it holds a window's, so a
 				// measure keeps few groups.
-				let merged = groups
-					.last_mut()
-					.is_some_and(|last| last.pairs < WINDOW && last.merge(group));
-				if !merged {
-					groups.push(group);
-				}
+				let at = groups.iter().rposition(|last| last.joins(&group));
+				let at = match at {
+					Some(at) if groups[at].pairs < WINDOW && groups[at].merge(group) => at,
+					_ => {
+						groups.push(group);
+						groups.len() - 1
+					}
+				};
 				// A scale keeps its newest window of pairs, and a measure its newest few scales, so a run
 				// at one scale never forgets what another taught.
-				let newest = *groups.last().expect("a group was just pushed or merged");
+				let newest = groups[at];
 				let mut pairs = 0;
 				for index in (0..groups.len()).rev() {
 					if groups[index].joins(&newest) {
@@ -454,22 +463,34 @@ impl Floors {
 		})
 	}
 
-	/// The verdict of each measure `head` has beside one of `base`'s, where both are exact and
-	/// the benchmark `name` has a floor for it.
+	/// The verdict of each measure either side has, where both are exact and the benchmark `name`
+	/// has a floor for it. A recorded counter one side never added to counts as zero there, when
+	/// both sides ran the benchmark.
 	fn verdicts<'a>(
 		&'a self,
 		name: &'a str,
 		base: &'a [Measure],
 		head: &'a [Measure],
 	) -> impl Iterator<Item = (&'a Measure, Verdict)> + 'a {
-		head.iter().filter_map(move |after| {
-			let before = base
-				.iter()
-				.find(|before| before.name == after.name && before.unit == after.unit)?;
-			if before.spread.is_some() || after.spread.is_some() {
+		let find = |side: &'a [Measure], measure: &Measure| {
+			side.iter()
+				.find(|found| found.name == measure.name && found.unit == measure.unit)
+		};
+		// Each measure of the head, then each only the base has.
+		let only_base = base.iter().filter(move |measure| find(head, measure).is_none());
+		head.iter().chain(only_base).filter_map(move |measure| {
+			let (before, after) = (find(base, measure), find(head, measure));
+			if before.is_some_and(|before| before.spread.is_some()) || after.is_some_and(|after| after.spread.is_some())
+			{
 				return None;
 			}
-			Some((after, self.verdict(name, &after.name, before.value, after.value)?))
+			let (before, after) = match (before, after) {
+				(Some(before), Some(after)) => (before.value, after.value),
+				(None, Some(after)) => (zero(base, after)?, after.value),
+				(Some(before), None) => (before.value, zero(head, before)?),
+				(None, None) => return None,
+			};
+			Some((measure, self.verdict(name, &measure.name, before, after)?))
 		})
 	}
 
@@ -631,6 +652,32 @@ mod tests {
 		other.extend(vec![vec![Measure::new("cycles:u", 2.0, "events")]; 4]);
 		floors.record(&BTreeMap::from([("b".to_owned(), other)]));
 		assert_eq!(floors.floor("b", "cycles:u", 2.0), None);
+	}
+
+	#[test]
+	fn alternating_scales_keep_the_floor_each_learned() {
+		let mut floors = floors(&[1000.0; 8]);
+		floors.record(&draws("b", &[3000.0; 8]));
+		for _ in 0..GROUPS {
+			floors.record(&draws("b", &[1000.0, 1000.0]));
+			floors.record(&draws("b", &[3000.0, 3000.0]));
+		}
+		assert_eq!(floors.floor("b", HEADLINE, 1000.0), Some(0.0));
+		assert_eq!(floors.floor("b", HEADLINE, 3000.0), Some(0.0));
+	}
+
+	#[test]
+	fn a_recorded_counter_one_side_never_added_to_is_judged_against_zero() {
+		let counter = |value: f64| vec![Measure::new("misses", value, crate::recorded::UNIT)];
+		let mut floors = Floors::default();
+		floors.record(&BTreeMap::from([("b".to_owned(), vec![counter(2.0); 8])]));
+		floors.record(&BTreeMap::from([("b".to_owned(), vec![counter(0.0); 8])]));
+		// The base never added to it, and the head did twice, within the floor of a head that always did.
+		let (base, head) = (vec![Measure::new(HEADLINE, 1.0, "events")], counter(2.0));
+		assert!(floors.moved("b", &base, &head));
+		assert!(floors.moved("b", &head, &base));
+		// A benchmark one side did not run is no change of the counter.
+		assert!(!floors.moved("b", &[], &head));
 	}
 
 	#[test]
