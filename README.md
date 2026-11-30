@@ -73,7 +73,7 @@ environment's keys, `build.target`, and each `--config` resolve as Cargo resolve
 Cargo the toolchain pins. It costs a fraction of a second (0.1 to 0.4 s measured), only where rustflags are set. A configured
 `-C link-arg=-fuse-ld=mold` passes through, whole, and the crate's build script links with the
 flags the real build's own would, so a flag Cargo cannot build with fails the probe as it fails
-the build. A build whose targets get different flags is refused, since one set goes to every target, as is the
+the build. The probe links its build script with those flags from a scratch directory, so a flag that names a file relative to the workspace (`-C link-arg=./extra.o`) fails it where the build would not; give such a path absolutely. An `@file` of rustflags is refused, since the fingerprint cannot see inside it. A build whose targets get different flags is refused, since one set goes to every target, as is the
 unstable `host` config's rustflags, which swole would not merge. Where nothing sets rustflags, these are the only flags.
 Each target lists its benchmarks first: a harness target by evaluating their args without running
 a setup or a call (`SWOLE_LIST=1`), one of CodSpeed's crates by running each once natively.
@@ -946,7 +946,7 @@ second time, shows the range of both counts, and fails unless both count as they
 noisy to halve a span by.
 
 It fails, naming the commit, when a midpoint does not build, lacks the benchmark, or counts under
-another fingerprint, and when `<good>` and `<bad>` count under two, `<good>` is not on `<bad>`'s
+another host's fingerprint (the rustflags a commit gives its build do not count, as in [compare](#compare)), and when `<good>` and `<bad>` count under two, `<good>` is not on `<bad>`'s
 first-parent history, or `<bad>` counts no more than `<good>`. It reads `--benchmarks` as every
 command does, a file of names, and takes neither `--out`, `--report`, nor `--allow-missing`.
 
