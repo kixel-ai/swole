@@ -358,7 +358,7 @@ and every untracked one Git does not ignore. An ignored file the caller has, suc
 `.env`, is on neither side. An ignored one a build leaves in the worktree stays for the next
 side, but for a `Cargo.lock` the side's commit does not track, which is removed before each side
 builds, so each resolves its own dependencies. A submodule with uncommitted changes fails the run, since the snapshot holds
-only its commit. A clean working tree counts `HEAD` itself. It refuses two fingerprints. A side
+only its commit. A clean working tree counts `HEAD` itself. It refuses two sides whose environment fingerprints differ (the host's); the rustflags a build was given label the series and may differ between sides, since a change to a repository's rustflags is what the comparison measures. A side
 with no benchmark at all, as a base before the first, counts as none. An
 absolute `--manifest-path` in the repository counts the same manifest in the base's worktree,
 and one outside it is refused, since both sides would count it.
