@@ -25,7 +25,7 @@ fn main() {
 	let target = std::env::var("TARGET").expect("Cargo sets TARGET");
 	let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
 	let build = |name: &str, source: &str, args: &[&str]| {
-		let status = Command::new(&rustc)
+		let output = Command::new(&rustc)
 			.args([
 				"--crate-type=cdylib",
 				"--crate-name=swole_preload",
@@ -33,6 +33,7 @@ fn main() {
 				"-Cpanic=abort",
 				"-Copt-level=3",
 				"-Cstrip=debuginfo",
+				"--error-format=short",
 				"--target",
 				&target,
 			])
@@ -40,9 +41,19 @@ fn main() {
 			.arg("-o")
 			.arg(out.join(name))
 			.arg(source)
-			.status()
+			.output()
 			.expect("rustc runs");
-		assert!(status.success(), "building {source} as {name} failed ({status})");
+		let stderr = String::from_utf8_lossy(&output.stderr);
+		assert!(
+			output.status.success(),
+			"building {source} as {name} failed ({}):\n{stderr}",
+			output.status
+		);
+		// Cargo hides a build script's output, and shows its warnings only in swole's own
+		// workspace, where `just check` fails on them.
+		for line in stderr.lines().filter(|line| !line.ends_with("emitted")) {
+			println!("cargo::warning={name}: {line}");
+		}
 	};
 	let empty = |name: &str| std::fs::write(out.join(name), []).expect("OUT_DIR is writable");
 	match target.as_str() {

@@ -3,6 +3,10 @@
 //! every counter the host allows (`bench`), alone or beside a base commit's.
 
 mod attribution;
+#[cfg_attr(
+	not(target_os = "linux"),
+	allow(dead_code, reason = "elsewhere it neither profiles nor traces")
+)]
 mod bench;
 mod callgrind;
 mod cargo;
@@ -57,6 +61,7 @@ mod offcpu;
 )]
 mod perf;
 mod preload;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "elsewhere nothing profiles"))]
 mod profile;
 mod recorded;
 mod sites;
