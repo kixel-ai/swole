@@ -419,6 +419,9 @@ pub(crate) struct Job {
 	codspeed: bool,
 	/// Each variable its build read, as [`inputs::Units::env`] names it.
 	build: BTreeSet<String>,
+	/// The rustflags the host gave its build, which its count depends on, none for a program
+	/// built elsewhere.
+	rustflags: fingerprint::HostFlags,
 }
 
 impl Job {
@@ -469,7 +472,11 @@ impl Measure {
 
 /// Each benchmark's headline count under one fingerprint, and every other measure of it.
 pub(crate) struct Counts {
+	/// The label of the counts' series: the environment's, and the build's rustflags.
 	pub fingerprint: String,
+	/// The label without the build's rustflags, which two trees' counts must share to compare:
+	/// the series of the tree under test names them, whichever the other was built with.
+	pub environment: String,
 	/// The fingerprint's inputs, a line each, reflecting the benchmark process's loaded libc.
 	pub host: String,
 	/// The median of a benchmark's samples, or its one count.
@@ -504,6 +511,7 @@ impl Counts {
 	pub(crate) fn none(counter: &Counter) -> Self {
 		Self {
 			fingerprint: counter.fingerprint.clone(),
+			environment: counter.fingerprint.clone(),
 			host: counter.host.clone(),
 			counts: BTreeMap::new(),
 			spread: BTreeMap::new(),
@@ -571,6 +579,7 @@ pub(crate) struct Counter {
 }
 
 enum CounterKind {
+	/// Counts under Valgrind, whose fingerprint is as probed, before any build gave rustflags.
 	Valgrind(Box<Fingerprint>),
 	Perf {
 		native: Box<Native>,
@@ -610,6 +619,20 @@ impl Counter {
 			Mode::Bench => unreachable!("bench times rather than counts"),
 		};
 		Ok(counter)
+	}
+
+	/// The fingerprint and its inputs, a line each, of counts of benchmarks built with `rustflags`.
+	pub(crate) fn labeled(&self, rustflags: &fingerprint::HostFlags) -> (String, String) {
+		match &self.kind {
+			CounterKind::Valgrind(fingerprint) => {
+				let fingerprint = fingerprint.with_rustflags(rustflags);
+				(fingerprint.label(), fingerprint.describe())
+			}
+			CounterKind::Perf { native, .. } => {
+				let native = native.with_rustflags(rustflags);
+				(native.label(), native.describe())
+			}
+		}
 	}
 
 	/// The measures `metrics.json` holds, a series each, each by the name a count's details give it
@@ -866,6 +889,7 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 				expect: None,
 				codspeed: false,
 				build: BTreeSet::new(),
+				rustflags: fingerprint::HostFlags::default(),
 			})
 			.collect()
 	};
@@ -994,6 +1018,9 @@ pub(crate) fn measure_jobs(
 	}
 	let mut counts = Counts::none(counter);
 	counts.reused = reused_names;
+	// Every job has the build's flags, and with no job nothing counts under a fingerprint.
+	let rustflags = jobs.first().map(|job| job.rustflags.clone()).unwrap_or_default();
+	(counts.fingerprint, counts.host) = counter.labeled(&rustflags);
 	// Each count's benchmark and loaded libc, every round's, which one fingerprint must cover.
 	let mut libcs: Vec<(String, Option<String>)> = first
 		.iter()
@@ -1096,16 +1123,20 @@ pub(crate) fn measure_jobs(
 	if let Some(bench_libc) =
 		fingerprint::require_single_libc(libcs.iter().map(|(name, libc)| (name.as_str(), libc.as_deref())), true)?
 	{
-		(counts.fingerprint, counts.host) = match &counter.kind {
+		let (environment, resolved) = match &counter.kind {
 			CounterKind::Valgrind(probe) => {
-				let resolved = probe.with_libc(bench_libc);
-				(resolved.label(), resolved.describe())
+				let environment = probe.with_libc(bench_libc);
+				let resolved = environment.with_rustflags(&rustflags);
+				(environment.label(), (resolved.label(), resolved.describe()))
 			}
 			CounterKind::Perf { native, .. } => {
-				let resolved = native.with_libc(Some(bench_libc));
-				(resolved.label(), resolved.describe())
+				let environment = native.with_libc(Some(bench_libc));
+				let resolved = environment.with_rustflags(&rustflags);
+				(environment.label(), (resolved.label(), resolved.describe()))
 			}
 		};
+		counts.environment = environment;
+		(counts.fingerprint, counts.host) = resolved;
 	}
 	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
 	let mut allocs: BTreeMap<String, Vec<Measure>> = BTreeMap::new();
