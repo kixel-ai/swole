@@ -1430,13 +1430,17 @@ fn reader(repo: &Path) {
 	.unwrap();
 	std::fs::write(repo.join("a/src/lib.rs"), "").unwrap();
 	std::fs::write(repo.join("a/fixture.bin"), [7u8; 64]).unwrap();
+	std::fs::write(repo.join("root.txt"), "root").unwrap();
 	std::fs::write(repo.join("a/host-path.txt"), host_path().to_str().unwrap()).unwrap();
 	std::fs::write(
 		repo.join("a/benches/host.rs"),
 		r#"use std::hint::black_box;
 
-/// Whether the host has the path the checkout names, which no checkout holds.
+/// Whether the host has the path the checkout names, which no checkout holds. The workspace's
+/// own file, above the package, is the checkout's too, wherever swole runs.
 fn probe() -> bool {
+	let package = std::env::current_dir().unwrap();
+	std::fs::read(package.parent().unwrap().join("root.txt")).unwrap();
 	let path = std::fs::read_to_string("host-path.txt").unwrap();
 	std::path::Path::new(path.trim()).exists()
 }
@@ -1623,6 +1627,8 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	let (missing, files) = host(&repo);
 	assert!(missing.is_string(), "{files:#}");
 	assert_eq!(host(&moved).0, missing);
+	// Run from the package, the workspace's root is still the checkout's.
+	assert_eq!(host(&repo.join("a")).0, missing);
 	std::fs::write(&probe, "a").unwrap();
 	let (present, files) = host(&repo);
 	assert_ne!(present, missing, "{files:#}");

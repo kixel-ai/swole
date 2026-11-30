@@ -1400,7 +1400,7 @@ mod tests {
 					expect: Some(name.to_owned()),
 					codspeed: false,
 					build: Default::default(),
-					outputs: Default::default(),
+					owned: Default::default(),
 				})
 				.into()
 		};
