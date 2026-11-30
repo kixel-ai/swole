@@ -139,8 +139,8 @@ median of the five, with their least and most beside it, marked sampled (`~`): f
 cache misses, branch mispredicts, and estimated cycles alike, in the tables and as `lower` and
 `upper` in `--report`, and for the instructions and estimated cycles, as `lower_value` and
 `upper_value` in `metrics.json`. So does every benchmark whose threads swole cannot see: those of
-CodSpeed's crates and of a `--program`, whose harness runs every benchmark in one process, and of
-a harness too old to say. A harness benchmark that ran alone counts once: under the preload's
+CodSpeed's crates and of a `--program`, whose harness runs every benchmark in one process.
+A harness benchmark that ran alone counts once: under the preload's
 randomness and clock it repeats exactly, but for an input the host decides, such as the order a
 directory lists its entries in, which no repeat on one host would show.
 
@@ -301,7 +301,7 @@ count, and a file's contents are the host's. So an exact count whose call reads 
 path fails the run, naming each read: read it in the benchmark's setup, which no count
 includes. A count's call follows one the harness does not count, so a
 read a library makes once a process, as aws-lc's first draw of randomness stats
-`/dev/sysgenid`, lands outside it. A harness too old to say which call it measures fails an
+`/dev/sysgenid`, lands outside it. A harness that never says which call it measures fails an
 exact count, since its reads would all pass as setup's, and so does another library in
 `LD_PRELOAD`, which could replace a function a count runs. A path
 the host owns, read outside a count, enters the hash by its call, the error it found, and a link's
@@ -414,8 +414,7 @@ benchmark the details print, in their order, the three to five functions whose o
 marked, and then the [sites](#sites) behind each allocation change. `swole bench <base>` builds both sides in the same worktree and times
 them [paired](#bench). Both sides' harness targets must resolve `swole` to the runner's own
 release, as [What it counts](#what-it-counts) requires, so a base from before a `swole` upgrade
-fails the run; the notes below on a side whose harness predates a feature describe a runner and
-harness that once ran across releases. One directory
+fails the run. One directory
 counts both sides, so a path the build compiles in, such as a panic's location, is the same in
 each and moves neither count. The worktree sits outside the repository, so no
 `.cargo/config.toml` but each side's own configures its build, and is kept so its build stays
@@ -683,9 +682,7 @@ on an Intel E-core, and more with each other thread alive. swole leaves it in ra
 floor, which would take the other threads' kernel work with it. A table after the times
 prints every measure of each benchmark that moved, beside the base's and its change when paired,
 with the [ratios they derive](#diagnostics), as [Output](#output) says, and `--report` writes
-them all. A side whose harness predates counters, as a base from before an
-upgrade, says so and has none, as does a threaded benchmark whose harness predates counting every
-thread; one whose harness predates rusage has none of that.
+them all.
 
 ### Functions
 
@@ -712,13 +709,11 @@ benchmark's `functions`. A sample the kernel dropped, a stretch it stopped sampl
 buffer that filled fails the run, since the other functions would claim its cycles. A benchmark
 that times itself names no functions, since its calls may hold work its time leaves out, nor does
 one whose two sides' clocks bracket unlike windows, such as a sample's calls in one and each call
-alone in the other, or whose harnesses differ in whether sampling starts inside the clock's reads,
-as a base from before swole started it there does.
+alone in the other.
 
 Sampling needs a PMU that takes precise samples, which a VM's often lacks, and, since it samples
 whole CPUs, `perf_event_paranoid` at most 0 or `CAP_PERFMON`, as [Privileges](#privileges)
-grants; a paired run without them says why and names no functions, as does a side whose harness
-predates profiling.
+grants; a paired run without them says why and names no functions.
 
 ### Off-CPU waits
 
@@ -761,8 +756,7 @@ while a sample runs, each time one holds 64 KiB. A sample whose events lost a re
 counts, which a burst of other processes' records on its CPUs can cause as well as its own, counts
 nothing, and no later sample takes as many calls; a side left with no sample fails the run. A
 trace counts its losses from Linux 6.0 on. A
-benchmark that times itself has none, since its calls may hold waits its time leaves out, as does a
-side whose harness predates starting its events inside its clock's reads. A sample whose records
+benchmark that times itself has none, since its calls may hold waits its time leaves out. A sample whose records
 miss one of its clock's windows, as when the benchmark moves its thread off the CPUs swole traces,
 fails the run. A trace needs the host's tier L-1, as
 [Capabilities](#capabilities) says, and its tracepoints' IDs from tracefs, as
@@ -843,8 +837,7 @@ five times and each measure is the median of the five, with their least and most
 the tables. A compare's change of a sampled measure says whether it is within the spread of the
 two sides' samples or beyond it, and with one side's spread alone, nothing more than its `~`.
 A change of `retained_bytes` is its signed difference in bytes, never a percentage, which from a
-base at or below zero would read backwards. A `<base>` whose harness predates `retained_bytes`
-has none, and its row reads as added.
+base at or below zero would read backwards.
 
 A benchmark whose global allocator never reaches glibc's `malloc`, as a `#[global_allocator]`
 that maps memory of its own or a static allocator that defines `malloc` in the executable does,
@@ -898,8 +891,7 @@ enter no fingerprint: they are the benchmark's output, as its instructions are.
   the medians, marked within or beyond their intervals.
 
 The harness prints only the counters a call or sample added to, so a counter added to only on some
-path counts as zero in each run or sample of that side that lacks it. A side whose harness
-predates recorded counts has none, so a compare shows the other's as `added`. `--out` holds each
+path counts as zero in each run or sample of that side that lacks it. `--out` holds each
 as `<counter> (<fingerprint>)` beside the headline, with the
 [environment's hash](#what-a-benchmark-reads) where the headline's has it, unit `count`, a sampled
 one's or `bench`'s with its `lower_value` and `upper_value`.
