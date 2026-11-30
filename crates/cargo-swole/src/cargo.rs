@@ -29,7 +29,7 @@ const CFG: &str = "--cfg=codspeed";
 pub const CAPTURE: &str = "__capture";
 
 /// Where the capturing runner writes each launch, set on the `cargo bench` it runs under.
-const CAPTURE_DIR: &str = "SWOLE_CAPTURE";
+pub(crate) const CAPTURE_DIR: &str = "SWOLE_CAPTURE";
 
 /// What a harness target prints after each benchmark it ran, before the benchmark's name.
 const HARNESS_RAN: &str = "swole ran ";
@@ -93,10 +93,12 @@ struct Target {
 /// `[env]`, `CARGO_MANIFEST_DIR`, and the library path Cargo sets. Its arguments are kept
 /// only to check they are Cargo's own, which neither harness takes.
 #[derive(Clone)]
-struct Launch {
-	args: Vec<String>,
-	dir: PathBuf,
-	env: BTreeMap<String, String>,
+pub(crate) struct Launch {
+	pub(crate) args: Vec<String>,
+	pub(crate) dir: PathBuf,
+	pub(crate) env: BTreeMap<String, String>,
+	/// The target triple the runner was configured for, when the build named it.
+	pub(crate) target: Option<String>,
 }
 
 impl Launch {
@@ -120,9 +122,14 @@ impl Launch {
 	}
 }
 
-/// Runs as `cargo bench`'s runner: records the target it is handed, as JSON in the directory
-/// `CAPTURE_DIR` names, and exits without running it.
+/// Runs as `cargo bench`'s or `cargo test`'s runner: records the target it is handed, as JSON in
+/// the directory `CAPTURE_DIR` names, and exits without running it. A leading `--target <triple>`
+/// names the triple the runner was configured for.
 pub fn capture(args: &[String]) -> Result<(), String> {
+	let (target, args) = match args {
+		[flag, triple, rest @ ..] if flag == "--target" => (Some(triple.as_str()), rest),
+		_ => (None, args),
+	};
 	let (executable, args) = args
 		.split_first()
 		.ok_or("the capturing runner takes the target to launch")?;
@@ -142,6 +149,7 @@ pub fn capture(args: &[String]) -> Result<(), String> {
 		"args": args,
 		"dir": dir.to_str().ok_or("the target's directory is not UTF-8")?,
 		"env": env,
+		"target": target,
 	});
 	let path = Path::new(&out).join(format!("{}.json", std::process::id()));
 	use std::io::Write;
@@ -157,10 +165,10 @@ pub fn capture(args: &[String]) -> Result<(), String> {
 
 /// A private directory, for the capturing runner's launches or a probe's crate, removed when
 /// dropped.
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
-	fn create() -> Result<Self, String> {
+	pub(crate) fn create() -> Result<Self, String> {
 		use std::os::unix::fs::DirBuilderExt;
 		static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 		let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -181,10 +189,14 @@ impl Drop for Scratch {
 }
 
 /// The launches the capturing runner recorded in `dir`, by executable.
-fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> {
+pub(crate) fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> {
 	let mut launches = BTreeMap::new();
 	for entry in std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))? {
 		let path = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?.path();
+		// Each launch is a JSON file; `swole test` also links swole itself here.
+		if path.extension().is_none_or(|extension| extension != "json") {
+			continue;
+		}
 		let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
 		let value: Value = serde_json::from_str(&text).map_err(|e| format!("cannot parse {}: {e}", path.display()))?;
 		let field = |name: &str| {
@@ -223,6 +235,7 @@ fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> {
 				args,
 				dir: field("dir")?,
 				env,
+				target: value["target"].as_str().map(str::to_owned),
 			},
 		);
 	}
@@ -986,11 +999,18 @@ fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result
 			add_table(table, &dir, format!("--config {config}"), &mut cli, &mut Vec::new())?;
 		}
 	}
+	// As Cargo finds its home: an empty CARGO_HOME is unset, a relative one is from `dir`, since
+	// Cargo runs there, and without HOME it is the account's.
 	let home = env
 		.get("CARGO_HOME")
-		// Cargo runs in `dir`, so a relative home is there.
+		.filter(|home| !home.is_empty())
 		.map(|home| dir.join(home))
-		.or_else(|| env.get("HOME").map(|home| Path::new(home).join(".cargo")));
+		.or_else(|| {
+			env.get("HOME")
+				.map(PathBuf::from)
+				.or_else(std::env::home_dir)
+				.map(|home| home.join(".cargo"))
+		});
 	let dirs: Vec<PathBuf> = dir.ancestors().map(|dir| dir.join(".cargo")).collect();
 	// The nearer a directory is to the build's, the higher its precedence; Cargo's home is lowest,
 	// and read once: where it is also one of the directories, as `~/.cargo` is for a workspace
@@ -1119,6 +1139,46 @@ fn configured_runner(dir: &Path, args: &[String], env: &BTreeMap<String, String>
 		.chain(config.files.iter().rev())
 		.find(|source| sets_per(&source.table, "target", "runner"))
 		.map(|source| source.name.clone()))
+}
+
+/// A setting [`configured_cli`] looks for.
+#[derive(Clone, Copy)]
+pub(crate) enum Setting {
+	/// A runner, for any target.
+	Runner,
+	/// The `build.target` the build is for.
+	Target,
+}
+
+/// Which `--config` among Cargo's `args`, run from `dir`, sets `setting`, if any: what
+/// cargo-config2, reading the files and the environment, cannot see.
+pub(crate) fn configured_cli(dir: &Path, args: &[String], setting: Setting) -> Result<Option<String>, String> {
+	let config = config(dir, args, &BTreeMap::new())?;
+	Ok(config
+		.cli
+		.iter()
+		.rev()
+		.find(|source| match setting {
+			Setting::Runner => sets_per(&source.table, "target", "runner"),
+			Setting::Target => source
+				.table
+				.get("build")
+				.is_some_and(|build| build.get("target").is_some()),
+		})
+		.map(|source| source.name.clone()))
+}
+
+/// Whether the config file Cargo reads from `dir` that decides `triple`'s runner sets it as a
+/// string, which only a string `--config` for the same key overrides; the environment's never
+/// conflicts.
+pub(crate) fn string_runner(dir: &Path, env: &BTreeMap<String, String>, triple: &str) -> Result<bool, String> {
+	let config = config(dir, &[], env)?;
+	Ok(config
+		.files
+		.iter()
+		.rev()
+		.find_map(|source| source.table.get("target")?.get(triple)?.get("runner"))
+		.is_some_and(toml::Value::is_str))
 }
 
 /// Whether Cargo's configuration or environment sets rustflags for a build of `args` in `dir`,
@@ -1591,7 +1651,35 @@ mod tests {
 		std::fs::write(home.join("config.toml"), "[target.x]\nrunner = \"w\"\n").unwrap();
 		let found = configured_runner(&inner, &[], &env).unwrap();
 		assert!(found.unwrap().ends_with("home/config.toml"));
-		std::fs::remove_file(home.join("config.toml")).unwrap();
+		// An empty CARGO_HOME is unset, so the home is HOME's `.cargo`.
+		let empty = BTreeMap::from([
+			("CARGO_HOME".to_owned(), String::new()),
+			("HOME".to_owned(), home.to_str().unwrap().to_owned()),
+		]);
+		assert_eq!(configured_runner(&inner, &[], &empty).unwrap(), None);
+		std::fs::create_dir_all(home.join(".cargo")).unwrap();
+		std::fs::rename(home.join("config.toml"), home.join(".cargo/config.toml")).unwrap();
+		let found = configured_runner(&inner, &[], &empty).unwrap();
+		assert!(found.unwrap().ends_with("home/.cargo/config.toml"));
+		std::fs::remove_dir_all(home.join(".cargo")).unwrap();
+
+		// A string runner for one triple, whose type a `--config` override must match, as the
+		// nearest file that sets it gives it.
+		std::fs::write(&config, "[target.x86_64-unknown-linux-gnu]\nrunner = \"wrap\"\n").unwrap();
+		assert!(string_runner(&inner, &env, "x86_64-unknown-linux-gnu").unwrap());
+		assert!(!string_runner(&inner, &env, "aarch64-unknown-linux-gnu").unwrap());
+		std::fs::write(&config, "[target.x86_64-unknown-linux-gnu]\nrunner = [\"wrap\"]\n").unwrap();
+		assert!(!string_runner(&inner, &env, "x86_64-unknown-linux-gnu").unwrap());
+		std::fs::remove_file(&config).unwrap();
+
+		// Only a `--config` is what cargo-config2 cannot see.
+		std::fs::write(&config, "[build]\ntarget = \"x\"\n").unwrap();
+		assert_eq!(configured_cli(&inner, &[], Setting::Target).unwrap(), None);
+		let found = configured_cli(&inner, &args(&["--config", "build.target='x'"]), Setting::Target).unwrap();
+		assert_eq!(found.as_deref(), Some("--config build.target='x'"));
+		let found = configured_cli(&inner, &args(&["--config", "target.x.runner='w'"]), Setting::Runner).unwrap();
+		assert_eq!(found.as_deref(), Some("--config target.x.runner='w'"));
+		std::fs::remove_file(&config).unwrap();
 
 		// A runner from the environment, for any target.
 		let runner = |env: &BTreeMap<String, String>| configured_runner(&inner, &[], env).unwrap();

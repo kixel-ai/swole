@@ -69,6 +69,7 @@ mod recorded;
 mod reuse;
 mod scaling;
 mod sites;
+mod test;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -90,13 +91,14 @@ usage: swole quick [<base>] [options] [-- cargo bench args...]
        swole inspect <benchmark> [<base>] [-- cargo bench args...]
        swole bisect <good> <bad> [--mode quick|sim] [options] [-- cargo bench args...]
        swole list [-- cargo bench args...]
+       swole test [<filter>...] [options] [-- cargo test args...]
        swole fingerprint quick|sim|bench
 
 quick counts each benchmark once, natively, with this host's perf counters, and with <base>
 again to learn its noise; sim counts each under Valgrind, the same on any host that shares its
 fingerprint; bench times each by wall clock, with every perf counter this host allows. With
 <base>, a commit, each measures <base> too, in a worktree of its own under ~/.cache/swole, and
-prints each change.
+prints each change. test runs the workspace's tests instead (swole test --help).
 
 inspect runs one benchmark under Valgrind (Linux, with objdump) and prints its hottest source
 lines and functions, each function's code size, and annotated disassembly, or with <base> what
@@ -141,6 +143,15 @@ pub fn main() -> ExitCode {
 	if args.first().map(String::as_str) == Some(PROBE) {
 		print!("{}", fingerprint::cpu());
 		return ExitCode::SUCCESS;
+	}
+	if args.first().map(String::as_str) == Some(test::GRANTED) {
+		// Returns only when it could not become the batch, which, like any program swole runs,
+		// gets none of the capabilities a wrapper raised.
+		let err = perf::drop_ambient()
+			.and_then(|()| test::granted(&args[1..]))
+			.unwrap_err();
+		eprintln!("swole: {err}");
+		return ExitCode::FAILURE;
 	}
 	if args.first().map(String::as_str) == Some(cargo::CAPTURE) {
 		return match cargo::capture(&args[1..]) {
@@ -228,6 +239,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 		};
 	}
 	match command.as_str() {
+		"test" => test::test(rest),
 		"inspect" => inspect::inspect(rest),
 		"bisect" => bisect::bisect(rest),
 		"list" => {
@@ -851,6 +863,19 @@ fn supported(version: &str) -> Result<(), String> {
 			"{version} is not supported: swole needs Valgrind 3.20 or later; install a newer one on PATH"
 		)),
 	}
+}
+
+/// The executable `program` that `PATH` finds, if any: absolute, since what runs it may run in a
+/// directory of its own.
+pub(crate) fn which(program: &str) -> Option<PathBuf> {
+	use std::os::unix::fs::PermissionsExt;
+	std::env::split_paths(&std::env::var_os("PATH")?)
+		.map(|dir| dir.join(program))
+		.find(|file| {
+			file.metadata()
+				.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+		})
+		.and_then(|file| std::path::absolute(file).ok())
 }
 
 /// Counts the benchmarks in `dir` with `counter`: builds them, then runs each job. When
