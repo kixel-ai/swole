@@ -219,7 +219,8 @@ fn counts_each_benchmark_a_program_brackets() {
 
 #[test]
 fn fingerprints_the_loader_of_a_measured_process() {
-	let dir = scratch("sim-loader");
+	// getcwd resolves the target directory's symlinks when the runner makes a path absolute.
+	let dir = scratch("sim-loader").canonicalize().unwrap();
 	let report = |library: Option<&Path>| {
 		let mut sim = command(&dir, "a=1000", "", &["--report", "report.json"]);
 		if let Some(library) = library {
@@ -257,6 +258,10 @@ fn fingerprints_the_loader_of_a_measured_process() {
 		relocated.to_str().unwrap()
 	);
 	assert_ne!(ordinary["fingerprint"], moved["fingerprint"]);
+	assert_eq!(
+		report(Some(Path::new("relocated%valgrind")))["fingerprint"],
+		moved["fingerprint"]
+	);
 }
 
 /// Callgrind's cache and branch simulation tells apart what its instructions alone cannot: a pair

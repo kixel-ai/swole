@@ -690,6 +690,20 @@ fn valgrind(detail: Dump) -> Result<Command, String> {
 	Ok(command)
 }
 
+/// Resolves a relative Valgrind library override before a job changes directory.
+fn resolve_valgrind_lib(command: &mut Command) -> Result<(), String> {
+	const KEY: &str = "VALGRIND_LIB";
+	let dir = match command.get_envs().find(|(name, _)| *name == KEY) {
+		Some((_, dir)) => dir.map(OsStr::to_os_string),
+		None => std::env::var_os(KEY),
+	};
+	if let Some(dir) = dir.filter(|dir| !dir.is_empty() && Path::new(dir).is_relative()) {
+		let cwd = std::env::current_dir().map_err(|err| format!("cannot resolve {KEY}: {err}"))?;
+		command.env(KEY, cwd.join(dir));
+	}
+	Ok(())
+}
+
 /// swole's directory in the user's cache, created when missing, as a canonical path.
 pub(crate) fn cache() -> Result<PathBuf, String> {
 	let cache = std::env::var_os("XDG_CACHE_HOME")
@@ -1560,6 +1574,7 @@ struct Profiled {
 fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump) -> Result<Profiled, String> {
 	let label = &job.label;
 	let mut command = job.command();
+	resolve_valgrind_lib(&mut command)?;
 	// Set before the launch is padded, which then takes up whatever length the path has.
 	command.env(inputs::DIR, dir);
 	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -1657,7 +1672,7 @@ fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str) -> Measured {
 		&& loader.valgrind != valgrind_dir
 	{
 		return Err(format!(
-			"{label}: Valgrind used library directory {:?}, but the CPU probe used {valgrind_dir:?}; set VALGRIND_LIB in the runner's environment",
+			"{label}: Valgrind used library directory {:?}, but the CPU probe used {valgrind_dir:?}; check VALGRIND_LIB for the job and the runner",
 			loader.valgrind
 		));
 	}

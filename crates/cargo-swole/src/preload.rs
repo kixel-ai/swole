@@ -153,7 +153,7 @@ mod tests {
 	#[test]
 	fn the_library_logs_the_marker() {
 		assert!(
-			LIBRARY.windows(MARKER.len()).any(|window| window == MARKER.as_bytes()),
+			SIM.windows(MARKER.len()).any(|window| window == MARKER.as_bytes()),
 			"preload.rs's MARKER is not {MARKER:?}"
 		);
 	}

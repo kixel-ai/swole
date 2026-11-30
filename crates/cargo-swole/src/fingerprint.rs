@@ -50,6 +50,7 @@ impl Fingerprint {
 		)?;
 		let exe = crate::perf::helper()?;
 		let mut probe = crate::valgrind(crate::Dump::Function)?;
+		crate::resolve_valgrind_lib(&mut probe)?;
 		let probe = probe
 			.arg("--callgrind-out-file=/dev/null")
 			.arg(exe)
