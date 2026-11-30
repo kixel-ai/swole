@@ -133,6 +133,37 @@ folded into its caller. A function that is async, unsafe, generic, or a method, 
 more than that one input, fails to compile, saying why: an async benchmark builds its runtime
 in setup, or in a `static` when its input is moved in, and blocks on its future inside it.
 
+## Recorded counts
+
+A benchmark may count something of its own, such as how many worker turns a call took, with a
+`swole::Counter`: a static it declares and adds to inside its call.
+
+```rust
+static TURNS: swole::Counter = swole::Counter::new("worker_turns");
+
+#[swole::bench]
+fn request_reply() {
+	let stats = run_round();
+	TURNS.add(stats.turns);
+}
+```
+
+swole reports what each call added under the counter's name, unit `count`, beside its own
+measures, and as zero in a call of the benchmark that never added to it; see
+[Recorded counts](../../README.md#recorded-counts) for how each mode reads them. A name takes
+`[a-z0-9_]` alone, up to 28 bytes, which the static checks as it compiles, and no name a measure
+of swole's takes, such as `instructions` or `alloc_count`, which fails the run. An add is an
+atomic add, and the first links the counter into the harness's list, lock-free, so recording
+allocates nothing and costs a few nanoseconds; add once a call rather than in a hot loop, since
+under `bench` the add is in the time and under `sim` in the instructions, alike on both sides.
+
+The benchmark fails, naming the counter, on a second counter of a name another took, and on an add
+while no call is measured: in setup, a `before` or `after` step, between samples, in the drop of
+what the call returned, or from a thread that outlived its call. swole sees whether a call is
+being measured, not which: a late add that lands while a later call is measured counts toward that
+call, so a worker's count is best gathered by the call itself, such as from the worker's stats
+before and after it.
+
 ## Names
 
 A benchmark is named by its file, relative to the workspace root, then its module path within
@@ -150,10 +181,13 @@ does.
 `swole::main()` runs every benchmark once, sorted by name, setting up each case
 and bracketing its call with Callgrind's client requests, then prints `swole ran <name>`
 after it, starting its records on a fresh line, as the benchmark's own output may not have ended one,
-and before that `swole throughput <bytes|items> <n> <name>` for one that declares it. Natively the requests are instructions that do nothing, so `cargo bench` and
+and before that `swole throughput <bytes|items> <n> <name>` for one that declares it, and
+`swole recorded <value> <counter> <name>` for each [counter](#recorded-counts) the call added to. Natively the requests are instructions that do nothing, so `cargo bench` and
 `cargo test --benches` run each case once as a check. With `SWOLE_BENCH` set to a name, it
-runs that benchmark alone, which swole sets on each job. With `SWOLE_LIST=1` it prints each
-`swole ran <name>` without setting up or calling any, as `swole list` reads them. It takes no arguments but
+runs that benchmark alone, which swole sets on each job. With `SWOLE_LIST=1` it prints
+`swole version <version>`, its crate's, then each
+`swole ran <name>` without setting up or calling any, as `swole list` reads them. Under either,
+it runs only when `SWOLE_VERSION` names its own version, as swole of the same release sets it. It takes no arguments but
 Cargo's own `--bench` and `--quiet`; swole's `--benchmarks` chooses benchmarks.
 
 With `SWOLE_TIME=1` as well, it sets that benchmark up and then times it, a sample for
@@ -163,7 +197,8 @@ line of its own after each, until stdin ends; on 64-bit Unix, after a `swole rus
 used over the sample: user and system CPU nanoseconds, peak resident bytes, minor and major page
 faults, and voluntary and involuntary context switches, and, when one clock times the whole
 sample, with no step, setup, or drop between calls, a `swole wall <nanoseconds>` line of the wall
-clock that covers. swole drives it so, and reads a
+clock that covers, and a `swole recorded` line of each counter's total over the sample's calls that added to it.
+swole drives it so, and reads a
 benchmark's own output on stdout around its samples.
 
 With `SWOLE_PROFILE=1` beside `SWOLE_TIME`, on Linux, it starts every perf event swole opened on
