@@ -26,6 +26,14 @@ const TIME: &str = "SWOLE_TIME";
 /// does after one, without setting any up or calling it.
 const LIST: &str = "SWOLE_LIST";
 
+/// The variable holding the runner's crate version, which a run it drives must share: the
+/// protocol between them is private, and changes in any release.
+const VERSION: &str = "SWOLE_VERSION";
+
+/// What a listing prints first, before the harness's crate version, which the runner requires
+/// to equal its own.
+const LISTED_VERSION: &str = "swole version ";
+
 /// What a run prints after each benchmark, before its name, which swole lists them by.
 const RAN: &str = "swole ran ";
 
@@ -179,6 +187,11 @@ fn run() -> Result<(), String> {
 			}
 		}
 	}
+	// A runner drives a run with `SWOLE_LIST` or `SWOLE_BENCH`, which every release of it sets;
+	// `cargo bench` sets neither, and runs the harness alone.
+	if std::env::var_os(LIST).is_some() || std::env::var_os(ONLY).is_some() {
+		same_release(std::env::var_os(VERSION))?;
+	}
 	let mut cases = cases(inventory::iter::<__private::Bench>)?;
 	let only = match std::env::var(ONLY) {
 		Ok(only) => Some(only),
@@ -207,6 +220,8 @@ fn run() -> Result<(), String> {
 			// On a fresh line, as a record always starts, since a target's own output may not
 			// have ended one.
 			writeln!(out).map_err(|e| format!("cannot write to stdout: {e}"))?;
+			writeln!(out, "{LISTED_VERSION}{}", env!("CARGO_PKG_VERSION"))
+				.map_err(|e| format!("cannot write to stdout: {e}"))?;
 			for name in cases.keys() {
 				writeln!(out, "{RAN}{name}").map_err(|e| format!("cannot write to stdout: {e}"))?;
 			}
@@ -400,6 +415,22 @@ fn run() -> Result<(), String> {
 	recorded::check()
 }
 
+/// Fails unless `runner`, the version the runner passed in `SWOLE_VERSION`, is this harness's own.
+fn same_release(runner: Option<std::ffi::OsString>) -> Result<(), String> {
+	let harness = env!("CARGO_PKG_VERSION");
+	let runner = match runner {
+		Some(runner) if runner == harness => return Ok(()),
+		Some(runner) => format!("swole {}", runner.to_string_lossy()),
+		None => "a swole that predates the check, which sets no SWOLE_VERSION,".to_owned(),
+	};
+	Err(format!(
+		"this benchmark target was built with swole's harness {harness}, but {runner} runs it, and the two \
+		 must come from the same release: install the runner it was built for with `cargo install cargo-swole \
+		 --version {harness}`, or change the workspace's `swole` requirement to the runner's version \
+		 (`cargo update -p swole` cannot move an exact pin)"
+	))
+}
+
 /// The `hardware` and `software` perf counters swole opened on this process, which with
 /// `every_thread` every thread inherits.
 #[cfg(target_os = "linux")]
@@ -408,7 +439,7 @@ fn open((hardware, software): (usize, usize), every_thread: bool) -> Result<Coun
 	// Counters of the calling thread alone miss another thread, so swole must learn of every
 	// other thread a call starts, even one gone by its end, which only the preload's count tells;
 	// counters every thread inherits count it, and the record that one ran marks the count sampled.
-	if perf::started().is_none() {
+	if started().is_none() {
 		return Err(format!(
 			"{COUNTERS} counts only under swole's preload, whose thread count tells whether another thread ran beside \
 			 a call"
@@ -466,13 +497,23 @@ fn open(_: (usize, usize), _: bool) -> Result<Counters, String> {
 #[cfg(target_os = "linux")]
 use perf::Counters;
 
-/// How many threads swole's preload saw the process start, when it loaded.
+/// How many threads swole's preload, or on macOS its interposer, saw the process start, when it
+/// loaded: a thread a case starts and joins within its call is gone before the case's end can list
+/// it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn started() -> Option<u64> {
-	#[cfg(target_os = "linux")]
-	return perf::started();
-	#[cfg(target_os = "macos")]
-	return macos::started();
-	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	static STARTED: std::sync::OnceLock<Option<extern "C" fn() -> u64>> = std::sync::OnceLock::new();
+	let started = *STARTED.get_or_init(|| {
+		// SAFETY: the preload and the interposer define the symbol as a function of this signature.
+		heap::find(c"swole_threads_started")
+			.map(|symbol| unsafe { std::mem::transmute::<*mut std::ffi::c_void, extern "C" fn() -> u64>(symbol) })
+	});
+	started.map(|f| f())
+}
+
+/// Elsewhere swole preloads nothing.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn started() -> Option<u64> {
 	None
 }
 
@@ -672,7 +713,7 @@ pub mod __private {
 	pub use core::hint::black_box;
 	pub use inventory;
 
-	pub use crate::Iterations;
+	use crate::Iterations;
 
 	/// One `#[bench]` function, registered at link time.
 	pub struct Bench {
@@ -1511,6 +1552,19 @@ mod tests {
 		Bench, Meter, Sampler, cloned, each, fresh, fresh_timed, kept, kept_timed, relative, single, step,
 	};
 	use super::*;
+
+	#[test]
+	fn runs_only_for_a_runner_of_its_own_release() {
+		assert!(same_release(Some(env!("CARGO_PKG_VERSION").into())).is_ok());
+		let other = same_release(Some("0.0.1".into())).unwrap_err();
+		assert!(other.contains("swole 0.0.1 runs it"), "{other}");
+		assert!(
+			other.contains(&format!("--version {}", env!("CARGO_PKG_VERSION"))),
+			"{other}"
+		);
+		let old = same_release(None).unwrap_err();
+		assert!(old.contains("predates"), "{old}");
+	}
 
 	fn nothing() -> Box<dyn Sampler> {
 		fresh(|| (), |()| ())
