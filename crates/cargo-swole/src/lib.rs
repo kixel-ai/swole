@@ -3,7 +3,12 @@
 //! every counter the host allows (`bench`), alone or beside a base commit's.
 
 mod attribution;
+#[cfg_attr(
+	not(target_os = "linux"),
+	allow(dead_code, reason = "elsewhere it neither profiles nor traces")
+)]
 mod bench;
+mod bisect;
 mod callgrind;
 mod cargo;
 mod compare;
@@ -44,6 +49,7 @@ mod cores {
 mod fingerprint;
 mod heap;
 mod inputs;
+mod inspect;
 mod metrics;
 #[cfg_attr(
 	not(target_os = "linux"),
@@ -56,7 +62,10 @@ mod offcpu;
 )]
 mod perf;
 mod preload;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "elsewhere nothing profiles"))]
 mod profile;
+mod recorded;
+mod reuse;
 mod sites;
 mod test;
 
@@ -77,6 +86,8 @@ const USAGE: &str = "\
 usage: swole quick [<base>] [options] [-- cargo bench args...]
        swole sim [<base>] [options] [-- cargo bench args...]
        swole bench [<base>] [options] [-- cargo bench args...]
+       swole inspect <benchmark> [<base>] [-- cargo bench args...]
+       swole bisect <good> <bad> [--mode quick|sim] [options] [-- cargo bench args...]
        swole list [-- cargo bench args...]
        swole test [<filter>...] [options] [-- cargo test args...]
        swole fingerprint quick|sim|bench
@@ -86,6 +97,15 @@ under Valgrind, the same on any host that shares its fingerprint; bench times ea
 with every perf counter this host allows. With <base>, a commit, each measures <base> too, in
 a worktree of its own under ~/.cache/swole, and prints each change. test runs the workspace's
 tests instead (swole test --help).
+
+inspect runs one benchmark under Valgrind (Linux, with objdump) and prints its hottest source
+lines and functions, each function's code size, and annotated disassembly, or with <base> what
+changed from it. <benchmark> is a name, or any part of one that names only one.
+
+bisect finds the first commit on <bad>'s first-parent history after <good> that counts as <bad>
+does, for the headline that rose most between them (or of the benchmarks --benchmarks names), in
+one cached worktree whose build products stay warm between steps, counting as sim unless --mode
+says quick. It assumes the history crosses from good to bad once.
 
 Benchmarks are the Cargo workspace's, written with swole's harness, or for sim, CodSpeed's
 compatibility crates, unless --program names them. list builds them and prints each one's
@@ -100,6 +120,9 @@ options:
                        for quick, instructions and estimated cycles for sim, time for bench,
                        each beside its heap allocations (sim and quick: no <base>)
   --report <file>      write every measure of every benchmark as JSON
+  --no-cache           measure every benchmark fresh, and keep nothing (quick and sim reuse a
+                       result whose executable, libraries, launch, and everything its processes
+                       read are as they were)
   --all-details        print every measure of every benchmark, not only those that moved in a
                        suite of more than 10 (without a base, none moved)
   --jobs <n>           how many jobs run at once (default: every core, or for quick, every core
@@ -188,9 +211,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 			(_, None) => {
 				let counter = Counter::new(mode)?;
 				let counts = measure(Path::new("."), &options, &counter, true)?;
-				if mode == Mode::Quick {
-					eprintln!("swole: fingerprint {}", counts.fingerprint);
-				}
+				eprintln!("swole: fingerprint {}", counts.fingerprint);
 				print!("{}", metrics::table(&counts));
 				print!("{}", threaded(&counts));
 				let pick = metrics::Pick::new(
@@ -213,6 +234,8 @@ fn cli(args: &[String]) -> Result<(), String> {
 	}
 	match command.as_str() {
 		"test" => test::test(rest),
+		"inspect" => inspect::inspect(rest),
+		"bisect" => bisect::bisect(rest),
 		"list" => {
 			let cargo = match rest.split_first() {
 				None => &[][..],
@@ -244,6 +267,9 @@ fn cli(args: &[String]) -> Result<(), String> {
 					let fingerprint = Fingerprint::probe()?;
 					println!("{}", fingerprint.label());
 					eprint!("{}", fingerprint.describe());
+					eprintln!(
+						"note: host probe uses the mapped libc of swole's probe; sim fingerprints the benchmark's"
+					);
 				}
 				Mode::Quick | Mode::Bench => {
 					let native = Native::probe(mode)?;
@@ -288,6 +314,11 @@ pub(crate) struct Options {
 	all_details: bool,
 	/// How many jobs run at once, when given.
 	jobs: Option<usize>,
+	/// Whether to measure every benchmark fresh and keep no result.
+	no_cache: bool,
+	/// Which side of a compare this counts, `base` or `head`, since both build in one worktree and
+	/// share a path, and so keep results apart; empty for a count of one tree.
+	slot: &'static str,
 	build: Option<String>,
 	programs: Vec<String>,
 	cargo: Vec<String>,
@@ -302,6 +333,8 @@ impl Options {
 			report: None,
 			all_details: false,
 			jobs: None,
+			no_cache: false,
+			slot: "",
 			build: None,
 			programs: Vec::new(),
 			cargo: Vec::new(),
@@ -319,6 +352,7 @@ impl Options {
 				"--out" => options.out = Some(PathBuf::from(value()?)),
 				"--report" => options.report = Some(PathBuf::from(value()?)),
 				"--all-details" => options.all_details = true,
+				"--no-cache" => options.no_cache = true,
 				"--jobs" => {
 					let jobs = value()?;
 					options.jobs = Some(
@@ -354,6 +388,9 @@ impl Options {
 				"bench runs one benchmark at a time, so a time is never another's load: --jobs is quick's and sim's"
 					.to_owned(),
 			);
+		}
+		if mode == Mode::Bench && options.no_cache {
+			return Err("bench never reuses a result: --no-cache is quick's and sim's".to_owned());
 		}
 		if base && mode != Mode::Bench && options.out.is_some() {
 			return Err(format!("{name} <base> writes no metrics.json: --out is for one tree's"));
@@ -451,6 +488,8 @@ pub(crate) struct Counts {
 	pub sites: BTreeMap<String, sites::Sites>,
 	/// What each call processes, of each benchmark that declares it.
 	pub throughput: BTreeMap<String, metrics::Throughput>,
+	/// The size of the `.text` of the executable each benchmark runs, which `--report` records.
+	pub text: BTreeMap<String, u64>,
 	/// The variables each benchmark's count depends on, which its series carry the hash of.
 	pub env: BTreeMap<String, inputs::Env>,
 	/// Each path each benchmark's processes read outside its measured calls, relative to the
@@ -471,6 +510,7 @@ impl Counts {
 			functions: BTreeMap::new(),
 			sites: BTreeMap::new(),
 			throughput: BTreeMap::new(),
+			text: BTreeMap::new(),
 			env: BTreeMap::new(),
 			files: BTreeMap::new(),
 		}
@@ -528,7 +568,7 @@ pub(crate) struct Counter {
 }
 
 enum CounterKind {
-	Valgrind,
+	Valgrind(Box<Fingerprint>),
 	Perf {
 		native: Box<Native>,
 		pmu: perf::Pmu,
@@ -542,13 +582,11 @@ impl Counter {
 		let counter = match mode {
 			Mode::Sim => {
 				let fingerprint = Fingerprint::probe()?;
-				let counter = Self {
-					kind: CounterKind::Valgrind,
+				Self {
 					fingerprint: fingerprint.label(),
 					host: fingerprint.describe(),
-				};
-				eprintln!("swole: fingerprint {}", counter.fingerprint);
-				counter
+					kind: CounterKind::Valgrind(Box::new(fingerprint)),
+				}
 			}
 			Mode::Quick => {
 				let native = Native::probe(mode)?;
@@ -576,7 +614,7 @@ impl Counter {
 	/// natively, or Valgrind's, which are user space's too, beside its estimated cycles.
 	pub(crate) fn series(&self, fingerprint: &str) -> Vec<(&'static str, String, &'static str)> {
 		match self.kind {
-			CounterKind::Valgrind => vec![
+			CounterKind::Valgrind(_) => vec![
 				("instructions", format!("instructions ({fingerprint})"), "instructions"),
 				(
 					callgrind::ESTIMATED,
@@ -595,7 +633,7 @@ impl Counter {
 	/// The mode that counts so.
 	pub(crate) fn mode(&self) -> Mode {
 		match self.kind {
-			CounterKind::Valgrind => Mode::Sim,
+			CounterKind::Valgrind(_) => Mode::Sim,
 			CounterKind::Perf { .. } => Mode::Quick,
 		}
 	}
@@ -658,24 +696,50 @@ pub(crate) fn threaded(counts: &Counts) -> String {
 	out
 }
 
+/// How finely a profile costs what ran.
+#[derive(Clone, Copy)]
+pub(crate) enum Dump {
+	/// Each function alone, which is all a count and the fingerprint's probe read.
+	Function,
+	/// Each source line and instruction too, which `swole inspect` reads.
+	Instruction,
+}
+
 /// The Valgrind every count and the fingerprint's probe run under: Callgrind, counting only
 /// what the hooks bracket, following each exec, so a program a shell or `just` execs is
 /// measured, leaving the exit code the program's, and simulating caches and branches, naming each
 /// function outright in its profile, which no order of its dump can leave unnamed. It reads
 /// no options from a `.valgrindrc` or `VALGRIND_OPTS`, which the fingerprint never sees.
-fn valgrind() -> Result<Command, String> {
+fn valgrind(detail: Dump) -> Result<Command, String> {
 	let mut command = Command::new(valgrind_path()?);
 	command.args([
 		"--command-line-only=yes",
 		"--tool=callgrind",
 		"--instr-atstart=no",
 		"--trace-children=yes",
-		"--dump-line=no",
 		"--compress-strings=no",
 	]);
+	command.args(match detail {
+		Dump::Function => &["--dump-line=no"][..],
+		Dump::Instruction => &["--dump-line=yes", "--dump-instr=yes"],
+	});
 	command.args(callgrind::SIMULATION);
 	command.args(sites::options());
 	Ok(command)
+}
+
+/// Resolves a relative Valgrind library override before a job changes directory.
+fn resolve_valgrind_lib(command: &mut Command) -> Result<(), String> {
+	const KEY: &str = "VALGRIND_LIB";
+	let dir = match command.get_envs().find(|(name, _)| *name == KEY) {
+		Some((_, dir)) => dir.map(OsStr::to_os_string),
+		None => std::env::var_os(KEY),
+	};
+	if let Some(dir) = dir.filter(|dir| !dir.is_empty() && Path::new(dir).is_relative()) {
+		let cwd = std::env::current_dir().map_err(|err| format!("cannot resolve {KEY}: {err}"))?;
+		command.env(KEY, cwd.join(dir));
+	}
+	Ok(())
 }
 
 /// swole's directory in the user's cache, created when missing, as a canonical path.
@@ -720,7 +784,8 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	let dir = &dir
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-	let preload = preload::install()?;
+	let valgrind = matches!(counter.kind, CounterKind::Valgrind(_));
+	let preload = if valgrind { preload::sim()? } else { preload::install()? };
 	fits(&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?)?;
 	let mut jobs = if options.programs.is_empty() {
 		cargo::jobs(dir, &cargo::Build { args: &options.cargo })?
@@ -766,15 +831,46 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	}
 	let parallel = options.jobs.unwrap_or_else(|| match &counter.kind {
 		CounterKind::Perf { pmu, .. } => pmu.cpus.len(),
-		CounterKind::Valgrind => std::thread::available_parallelism().map_or(1, usize::from),
+		CounterKind::Valgrind(_) => std::thread::available_parallelism().map_or(1, usize::from),
 	});
 	let work = work(dir)?;
-	let all: Vec<&Job> = jobs.iter().collect();
+	// A benchmark whose result was kept, and whose every input is as it was, is not measured:
+	// the rest are, and keep their results once the run is whole.
+	let reuse = reuse::Reuse::new(counter, options)?;
+	let mut reused: Vec<Option<Found>> = Vec::new();
+	let mut plans: Vec<Option<reuse::Plan>> = Vec::new();
+	let mut why: BTreeMap<String, Vec<String>> = BTreeMap::new();
+	let mut unkept: BTreeMap<String, Vec<String>> = BTreeMap::new();
+	for job in &jobs {
+		let (hit, plan) = match reuse.as_ref().map(|reuse| reuse.lookup(job, &preload)).transpose()? {
+			Some(reuse::Lookup::Hit(found)) => (Some(*found), None),
+			Some(reuse::Lookup::Fresh(because, plan)) => {
+				why.entry(because).or_default().push(job.label.clone());
+				(None, plan)
+			}
+			Some(reuse::Lookup::Skip) | None => (None, None),
+		};
+		if let Some(found) = &hit {
+			eprintln!(
+				"swole: [reused] {}: 1 benchmark(s), {} instructions",
+				job.label, found.count
+			);
+		}
+		reused.push(hit);
+		plans.push(plan);
+	}
+	let reused_count = reused.iter().flatten().count();
+	let todo: Vec<&Job> = jobs
+		.iter()
+		.zip(&reused)
+		.filter(|(_, hit)| hit.is_none())
+		.map(|(job, _)| job)
+		.collect();
 	// The first round also counts each harness benchmark's allocations, in a pass of its own
 	// beside its count, with the same randomness and clock.
 	let heap = heap::library(true)?;
-	let first = run(
-		&all,
+	let mut measured = run(
+		&todo,
 		&work.join("1"),
 		Preloads {
 			count: &preload,
@@ -783,7 +879,45 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		parallel,
 		counter,
 		false,
-	)?;
+	)?
+	.into_iter();
+	// What each job measured, reused or fresh, in the jobs' order.
+	let mut first: Vec<Vec<Found>> = Vec::new();
+	// What to keep of each fresh result, once every check of the run passes.
+	let mut kept: Vec<reuse::Prepared> = Vec::new();
+	for (hit, plan) in reused.iter_mut().zip(plans) {
+		if let Some(hit) = hit.take() {
+			first.push(vec![hit]);
+			continue;
+		}
+		let found = measured.next().expect("run measured each job it was given");
+		if let (Some(reuse), Some(plan), [one]) = (&reuse, plan, found.as_slice()) {
+			match reuse.prepare(&plan, one) {
+				Ok(prepared) => kept.push(prepared),
+				Err(because) => unkept.entry(because).or_default().push(one.name.clone()),
+			}
+		}
+		first.push(found);
+	}
+	if reuse.is_some() {
+		let fresh: Vec<String> = why
+			.iter()
+			.map(|(because, labels)| format!("{} ({because})", labels.len()))
+			.collect();
+		eprintln!(
+			"swole: reused {reused_count} of {} benchmark(s){}",
+			jobs.len(),
+			if fresh.is_empty() {
+				String::new()
+			} else {
+				format!(", measured the rest fresh: {}", fresh.join(", "))
+			}
+		);
+		// Each reason once, with how many it holds back, since a threaded suite holds back many.
+		for (because, names) in &unkept {
+			eprintln!("swole: kept no result of {} benchmark(s): {because}", names.len());
+		}
+	}
 	let mut counts = Counts::none(counter);
 	// Each count's benchmark and loaded libc, every round's, which one fingerprint must cover.
 	let mut libcs: Vec<(String, Option<String>)> = first
@@ -819,7 +953,6 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	// Under Valgrind, so does one whose threads swole cannot see: CodSpeed's, a program's,
 	// whose harness no `SWOLE_BENCH` watches, and one whose harness is too old to say.
 	// Each job repeated, with the names its first round measured.
-	let valgrind = matches!(counter.kind, CounterKind::Valgrind);
 	let again: Vec<(&Job, Vec<&String>)> = jobs
 		.iter()
 		.zip(&first)
@@ -888,13 +1021,19 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 				.push((found.count, found.details.clone()));
 		}
 	}
-	if let CounterKind::Perf { native, .. } = &counter.kind
-		&& let Some(bench_libc) =
-			fingerprint::require_single_libc(libcs.iter().map(|(name, libc)| (name.as_str(), libc.as_deref())), true)?
+	if let Some(bench_libc) =
+		fingerprint::require_single_libc(libcs.iter().map(|(name, libc)| (name.as_str(), libc.as_deref())), true)?
 	{
-		let resolved = native.with_libc(Some(bench_libc));
-		counts.fingerprint = resolved.label();
-		counts.host = resolved.describe();
+		(counts.fingerprint, counts.host) = match &counter.kind {
+			CounterKind::Valgrind(probe) => {
+				let resolved = probe.with_libc(bench_libc);
+				(resolved.label(), resolved.describe())
+			}
+			CounterKind::Perf { native, .. } => {
+				let resolved = native.with_libc(Some(bench_libc));
+				(resolved.label(), resolved.describe())
+			}
+		};
 	}
 	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
 	let mut allocs: BTreeMap<String, Vec<Measure>> = BTreeMap::new();
@@ -967,6 +1106,12 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		}
 		counts.counts.insert(name, taken[taken.len() / 2]);
 	}
+	let mut sizes = inspect::Texts::default();
+	counts.text = jobs
+		.iter()
+		.filter_map(|job| Some((job.expect.clone()?, sizes.of(job)?)))
+		.filter(|(name, _)| counts.counts.contains_key(name))
+		.collect();
 	if !unwatched.is_empty() {
 		return Err(format!(
 			"{}\nnever said which call it measured, as a swole harness older than the runner does, so swole cannot \
@@ -996,17 +1141,31 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		counts.functions.retain(|name, _| wanted.contains(name));
 		counts.sites.retain(|name, _| wanted.contains(name));
 		counts.throughput.retain(|name, _| wanted.contains(name));
+		counts.text.retain(|name, _| wanted.contains(name));
 		counts.env.retain(|name, _| wanted.contains(name));
 		counts.files.retain(|name, _| wanted.contains(name));
 	}
 	if strict && counts.counts.is_empty() {
 		return Err("no benchmark ran".to_owned());
 	}
+	for name in counts.counts.keys() {
+		recorded::distinct(name, &counts.measures(name).unwrap_or_default())?;
+	}
+	if let Some(reuse) = &reuse {
+		for prepared in &kept {
+			// The measurements stand whether or not they are kept: a full disk costs only the next
+			// run's reuse.
+			if let Err(why) = reuse.keep(prepared) {
+				eprintln!("swole: kept no result: {why}");
+			}
+		}
+	}
 	Ok(counts)
 }
 
 /// Each measure of a benchmark's `samples`, the median of its values, with their least and most
-/// when it took more than one, so a measure the scheduler moves reads as its spread, not one draw.
+/// when it took more than one, or when a sample is itself a spread, such as quick's recorded counts
+/// whose passes disagreed, so a measure that moves reads as its spread, not one draw.
 /// A ratio of counters a sample may leave undefined, as a top-down split when neither of its pair
 /// counted, is kept only when every sample defines it; any other measure every sample must have.
 pub(crate) fn median(samples: &[Vec<Measure>]) -> Result<Vec<Measure>, String> {
@@ -1019,18 +1178,29 @@ pub(crate) fn median(samples: &[Vec<Measure>]) -> Result<Vec<Measure>, String> {
 	let mut measures = Vec::new();
 	'measure: for (name, unit) in names {
 		let mut values = Vec::with_capacity(samples.len());
+		// The least and most any sample held, its own spread included.
+		let mut bounds: Option<(f64, f64)> = None;
 		for details in samples {
 			match details.iter().find(|other| other.name == name) {
-				Some(other) => values.push(other.value),
+				Some(other) => {
+					values.push(other.value);
+					if let Some((least, most)) = other.spread {
+						bounds = Some(bounds.map_or((least, most), |(l, m)| (l.min(least), m.max(most))));
+					}
+				}
+				// A counter registers at its first add, so a run that never added to it lacks it.
+				None if unit == recorded::UNIT => values.push(0.0),
 				None if perf::derived(name) => continue 'measure,
 				None => return Err(format!("a sample lacks its {name}")),
 			}
 		}
 		values.sort_by(f64::total_cmp);
 		let mut median = Measure::new(name, values[values.len() / 2], unit);
-		if values.len() > 1 {
-			median.spread = Some((values[0], values[values.len() - 1]));
-		}
+		let (least, most) = (values[0], values[values.len() - 1]);
+		median.spread = match bounds {
+			Some((l, m)) => Some((least.min(l), most.max(m))),
+			None => (values.len() > 1).then_some((least, most)),
+		};
 		measures.push(median);
 	}
 	Ok(measures)
@@ -1141,7 +1311,7 @@ fn run(
 						let started = Instant::now();
 						let dir = work.join(index.to_string());
 						let mut result = match &counter.kind {
-							CounterKind::Valgrind => one(job, &dir, preload),
+							CounterKind::Valgrind(probe) => one(job, &dir, preload, &probe.valgrind_dir),
 							CounterKind::Perf { pmu, passes, .. } => native(job, &dir, preload, pmu, passes, threaded),
 						};
 						// A harness job measures its one benchmark, whose allocations its own pass counts.
@@ -1154,7 +1324,7 @@ fn run(
 								padded: true,
 								cpus: match &counter.kind {
 									CounterKind::Perf { pmu, .. } => Some(&pmu.cpus),
-									CounterKind::Valgrind => None,
+									CounterKind::Valgrind(_) => None,
 								},
 							};
 							match heap::measure(job, pass, found.throughput, &dir) {
@@ -1356,10 +1526,12 @@ pub(crate) fn environment(
 fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf::Pass], threaded: bool) -> Measured {
 	let label = &job.label;
 	let mut every_thread = threaded;
-	let (values, first, libcs, throughput, trace) = 'count: loop {
+	let (values, first, libcs, throughput, runs, trace) = 'count: loop {
 		// Each pass's process read what the first did, so their traces join, starting from the first's.
 		let mut trace: Option<inputs::Trace> = None;
 		let mut values = Vec::new();
+		// Each pass's recorded counts, a process of its own counting the same call.
+		let mut runs = Vec::new();
 		let mut libcs: Vec<(String, Option<String>)> = Vec::new();
 		let mut first: Option<perf::Reading> = None;
 		let mut throughput = None;
@@ -1411,6 +1583,13 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 				}
 				Some(_) => {}
 			}
+			let mut recorded = recorded::parse(&text).map_err(|err| format!("{label}: {err}"))?;
+			runs.push(
+				job.expect
+					.as_ref()
+					.and_then(|name| recorded.remove(name))
+					.unwrap_or_default(),
+			);
 			let mut readings = perf::readings(&text, pass.len()).map_err(|err| format!("{label}: {err}"))?;
 			let reading = match (&job.expect, readings.len()) {
 				(Some(name), 1) if readings[0].name == *name => readings.remove(0),
@@ -1461,6 +1640,7 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 			first.expect("a host that counts has a pass"),
 			libcs,
 			throughput,
+			runs,
 			trace.expect("a host that counts has a pass"),
 		);
 	};
@@ -1478,6 +1658,9 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 	if let Some(usage) = first.usage {
 		details.extend(usage.measures(1));
 	}
+	details.extend(recorded::runs(&runs));
+	// Before any median, which takes a measure by its name, could merge a counter with swole's own.
+	recorded::distinct(label, &details)?;
 	Ok(vec![Found {
 		name: first.name,
 		count,
@@ -1494,11 +1677,21 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 	}])
 }
 
-/// Runs one job under Valgrind with the library at `preload` in every process, its profiles
-/// and output in `dir`, and reads what it measured.
-fn one(job: &Job, dir: &Path, preload: &Path) -> Measured {
+/// What one job's run under Valgrind printed and profiled.
+struct Profiled {
+	stdout: String,
+	benchmarks: Vec<callgrind::Benchmark>,
+	/// The processes that measured a benchmark.
+	pids: Vec<String>,
+	loader: Option<preload::Loader>,
+}
+
+/// Runs one job under Valgrind with the library at `preload` in every process, its profiles and
+/// output in `dir`, and reads what it profiled, as finely as `detail` says.
+fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump) -> Result<Profiled, String> {
 	let label = &job.label;
 	let mut command = job.command();
+	resolve_valgrind_lib(&mut command)?;
 	// Set before the launch is padded, which then takes up whatever length the path has.
 	command.env(inputs::DIR, dir);
 	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -1507,7 +1700,7 @@ fn one(job: &Job, dir: &Path, preload: &Path) -> Measured {
 	};
 	// Valgrind expands every `%` in a file name, so one in the directory's stands for itself.
 	let escaped = dir.to_str().ok_or("a job's directory is not UTF-8")?.replace('%', "%%");
-	let mut valgrind = valgrind()?;
+	let mut valgrind = valgrind(detail)?;
 	valgrind
 		.arg(format!("--callgrind-out-file={escaped}/callgrind.%p"))
 		.arg(format!("--log-file={escaped}/valgrind.%p.log"))
@@ -1528,14 +1721,13 @@ fn one(job: &Job, dir: &Path, preload: &Path) -> Measured {
 	let status = valgrind.status().map_err(|e| format!("cannot run valgrind: {e}"))?;
 	if !status.success() {
 		return Err(format!(
-			"{label} failed under Valgrind ({status}); its output is in {}",
+			"{label} failed under Valgrind ({status}){}; its output is in {}",
+			reason(&dir.join("stderr")),
 			dir.display()
 		));
 	}
 	let stdout = printed(&dir.join("stdout"))?;
-	let threads = perf::threads(&stdout);
-	let declared = metrics::Throughput::declared(&stdout).map_err(|err| format!("{label}: {err}"))?;
-	let mut measured = Vec::new();
+	let mut benchmarks = Vec::new();
 	let mut entries: Vec<_> = std::fs::read_dir(dir)
 		.map_err(|e| format!("cannot read {}: {e}", dir.display()))?
 		.map(|entry| entry.map(|entry| entry.path()))
@@ -1543,6 +1735,7 @@ fn one(job: &Job, dir: &Path, preload: &Path) -> Measured {
 		.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
 	entries.sort();
 	let mut pids = Vec::new();
+	let mut loader = None;
 	for path in entries {
 		if !path
 			.file_name()
@@ -1551,27 +1744,78 @@ fn one(job: &Job, dir: &Path, preload: &Path) -> Measured {
 			continue;
 		}
 		let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-		let found = callgrind::parse(&text, &path.display().to_string())?;
+		let what = path.display().to_string();
+		let found = match detail {
+			Dump::Function => callgrind::parse(&text, &what)?,
+			Dump::Instruction => callgrind::parse_detailed(&text, &what)?,
+		};
 		if !found.is_empty() {
 			// `callgrind.<pid>`, then `.<n>` for each dump after the first.
 			let name = path.file_name().expect("listed").to_string_lossy();
 			let pid = name["callgrind.".len()..].split('.').next().unwrap_or_default();
-			preload::check(dir, pid, label)?;
-			pids.push(pid.to_owned());
+			if !pids.iter().any(|seen| seen == pid) {
+				let loaded = preload::Loader::read(dir, pid, label)?;
+				if let Some(first) = &loader
+					&& first != &loaded
+				{
+					return Err(format!(
+						"{label} measured processes with different loaders ({first:?}, {loaded:?})"
+					));
+				}
+				loader = Some(loaded);
+				pids.push(pid.to_owned());
+			}
 		}
-		measured.extend(found.into_iter().map(|benchmark| Found {
+		benchmarks.extend(found);
+	}
+	Ok(Profiled {
+		stdout,
+		benchmarks,
+		pids,
+		loader,
+	})
+}
+
+/// Runs one job under Valgrind, as [`profile`] does, and reads what it measured.
+fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str) -> Measured {
+	let label = &job.label;
+	let Profiled {
+		stdout,
+		benchmarks,
+		pids,
+		loader,
+	} = profile(job, dir, preload, Dump::Function)?;
+	if let Some(loader) = &loader
+		&& loader.valgrind != valgrind_dir
+	{
+		return Err(format!(
+			"{label}: Valgrind used library directory {:?}, but the CPU probe used {valgrind_dir:?}; check VALGRIND_LIB for the job and the runner",
+			loader.valgrind
+		));
+	}
+	let threads = perf::threads(&stdout);
+	let declared = metrics::Throughput::declared(&stdout).map_err(|err| format!("{label}: {err}"))?;
+	let mut recorded = recorded::parse(&stdout).map_err(|err| format!("{label}: {err}"))?;
+	let mut measured = Vec::new();
+	for benchmark in benchmarks {
+		let mut details = benchmark.costs.measures();
+		details.extend(recorded.remove(&benchmark.name).unwrap_or_default());
+		// Before any median, which takes a measure by its name, could merge a counter with
+		// swole's own.
+		recorded::distinct(&benchmark.name, &details)?;
+		measured.push(Found {
 			threaded: threads.get(&benchmark.name) == Some(&true),
 			watched: threads.contains_key(&benchmark.name),
 			throughput: declared.get(&benchmark.name).copied(),
 			name: benchmark.name,
 			count: benchmark.costs.ir(),
-			libc: None,
-			details: benchmark.costs.measures(),
+			libc: loader.as_ref().map(|loader| loader.libc.clone()),
+			details,
 			allocs: None,
 			functions: benchmark.functions,
 			stacks: benchmark.stacks,
 			inputs: inputs::Trace::default(),
-		}));
+		});
 	}
 	// Every process of the job read what its benchmarks depend on, a shell's as a program's.
 	let pids: Vec<&str> = pids.iter().map(String::as_str).collect();
@@ -1592,6 +1836,11 @@ fn one(job: &Job, dir: &Path, preload: &Path) -> Measured {
 		},
 		None if measured.is_empty() => return Err(format!("{label} measured no benchmark")),
 		None => {}
+	}
+	if let Some(name) = recorded.keys().next() {
+		return Err(format!(
+			"{label} recorded counts of {name}, which Valgrind counted nothing of"
+		));
 	}
 	Ok(measured)
 }
@@ -1623,6 +1872,17 @@ mod tests {
 			assert_eq!(measures[0].spread, Some((1.0, 3.0)));
 		}
 		assert!(median(&[vec![counter(1.0), split(5.0)], vec![split(6.0)]]).is_err());
+		// A lone sample that is itself a spread, as quick's passes that disagreed on a recorded
+		// count give, stays one, and widens a median of several.
+		let spread = |value, spread| Measure {
+			spread,
+			..Measure::new("turns", value, recorded::UNIT)
+		};
+		let lone = median(&[vec![spread(5.0, Some((3.0, 5.0)))]]).unwrap();
+		assert_eq!(lone[0].spread, Some((3.0, 5.0)));
+		let several = median(&[vec![spread(5.0, Some((3.0, 5.0)))], vec![spread(4.0, None)]]).unwrap();
+		assert_eq!(several[0].spread, Some((3.0, 5.0)));
+		assert_eq!(median(&[vec![spread(5.0, None)]]).unwrap()[0].spread, None);
 	}
 
 	#[test]

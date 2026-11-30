@@ -4,17 +4,13 @@
 
 #![cfg(unix)]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 
-use serde_json::Value;
+mod common;
+use common::scratch;
 
-fn scratch(name: &str) -> PathBuf {
-	let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-	let _ = std::fs::remove_dir_all(&dir);
-	std::fs::create_dir_all(&dir).unwrap();
-	dir
-}
+use serde_json::Value;
 
 fn succeeded(out: &Output) {
 	assert!(
@@ -36,6 +32,7 @@ fn read(path: &Path) -> (String, Value) {
 		.filter(|name| *name != measure)
 		.map(|name| name.split(" (").next().unwrap())
 		.collect();
+	let others: Vec<&str> = others.into_iter().filter(|name| *name != "spins").collect();
 	assert!(
 		others.is_empty() || others == ["alloc_bytes", "alloc_count", "peak_live_bytes", "retained_bytes"],
 		"{others:?}"
@@ -255,7 +252,14 @@ fn times_each_harness_benchmark() {
 			assert!((0.1..10.0).contains(&clock), "{alone}");
 			assert!(alone.get("estimated clock:u").is_none(), "{alone}");
 		} else if pass(&["cycles:u"]) {
-			assert_eq!(alone["estimated clock:u"]["unit"], "GHz", "{alone}");
+			// User time is counted in scheduler ticks, so on a loaded host a sample can see none,
+			// and a clock over a user time that may be zero is unbounded, so none is estimated.
+			let user = &alone["user time"];
+			if user.get("lower").unwrap_or(&user["value"]).as_f64().unwrap() > 0.0 {
+				assert_eq!(alone["estimated clock:u"]["unit"], "GHz", "{alone}");
+			} else {
+				assert!(alone.get("estimated clock:u").is_none(), "{alone}");
+			}
 		}
 		if pass(&["slots:u"]) || pass(&["topdown-retiring:u"]) {
 			// A call eight times `alone`'s, whose window's edges, where each event of a group is
@@ -314,14 +318,15 @@ fn times_each_harness_benchmark() {
 	}
 }
 
-/// A benchmark target spinning `work` times in `work`, a thousand in `same`, and with `extra`,
-/// a benchmark of that name.
+/// A benchmark target spinning `work` times in `work`, which records its spins, a thousand in
+/// `same`, and with `extra`, a benchmark of that name.
 fn spins(work: u64, extra: &str) -> String {
 	format!(
 		"use std::hint::black_box;\n\
 		 use swole::bench;\n\
 		 fn spin(n: u64) -> u64 {{ let mut sum = 0u64; for i in 0..n {{ sum = black_box(sum.wrapping_add(i)); }} sum }}\n\
-		 #[bench] fn work() -> u64 {{ spin({work}) }}\n\
+		 static SPINS: swole::Counter = swole::Counter::new(\"spins\");\n\
+		 #[bench] fn work() -> u64 {{ SPINS.add({work}); spin({work}) }}\n\
 		 #[bench] fn same() -> u64 {{ spin(1000) }}\n\
 		 #[bench] fn {extra}() -> u64 {{ spin(1000) }}\n\
 		 fn main() {{ swole::main(); }}\n"
@@ -430,6 +435,28 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		.parse()
 		.unwrap();
 	assert!(change > 50.0, "{table}");
+	// What `work` recorded pairs as its time does, each pair's ratio exact, and reaches `--out` as a
+	// count a call, with its interval.
+	assert!(
+		table.contains(
+			"| benches/spin.rs::work | spins | ~1000 (1000 to 1000) | ~2000 (2000 to 2000) | +100.00% (+100.00% to +100.00%) |\n"
+		),
+		"{table}"
+	);
+	let spins = |sample: &Value| {
+		let metrics = sample["metrics"]["benches/spin.rs::work"].as_object().unwrap();
+		metrics
+			.iter()
+			.find(|(name, _)| name.starts_with("spins ("))
+			.unwrap()
+			.1
+			.clone()
+	};
+	let head = spins(&samples[1]);
+	for field in ["value", "lower_value", "upper_value"] {
+		assert_eq!(head[field].as_f64(), Some(2000.0), "{head}");
+	}
+	assert_eq!(spins(&samples[0])["value"].as_f64(), Some(1000.0));
 	// On a host that samples precise cycles, the function whose spins doubled leads those behind
 	// the change, inlined though it is, by the symbols and line tables bench builds with.
 	if String::from_utf8_lossy(&out.stderr).contains("swole: sampling each changed benchmark with cycles:pp") {

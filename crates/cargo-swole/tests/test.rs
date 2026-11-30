@@ -1,7 +1,11 @@
 //! `swole test` end to end, on a fixture workspace whose tests hang, crash, fail, and leak state.
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::Path;
 use std::process::{Command, Output};
+
+use common::{Scratch, scratch};
 
 const MANIFEST: &str = r#"[package]
 name = "fx"
@@ -149,9 +153,8 @@ mod tests {
 "#;
 
 /// A fresh fixture workspace named `name`, with `extra` appended to its library.
-fn fixture(name: &str, extra: &str) -> PathBuf {
-	let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-	let _ = std::fs::remove_dir_all(&dir);
+fn fixture(name: &str, extra: &str) -> Scratch {
+	let dir = scratch(name);
 	std::fs::create_dir_all(dir.join("src")).unwrap();
 	std::fs::create_dir_all(dir.join("tests")).unwrap();
 	std::fs::write(dir.join("Cargo.toml"), MANIFEST).unwrap();
