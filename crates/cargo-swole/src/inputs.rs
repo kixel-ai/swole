@@ -31,8 +31,8 @@ pub struct Trace {
 	/// `env` cannot tell apart when helpers read other values: those the harness or its launch
 	/// sets left out.
 	pub first: BTreeMap<String, BTreeSet<Option<String>>>,
-	/// Whether every process that measured said when it measured a call, which a harness too old
-	/// never does.
+	/// Whether every process that measured said when it measured a call, which CodSpeed's crates
+	/// and a program never do.
 	pub window: bool,
 }
 
