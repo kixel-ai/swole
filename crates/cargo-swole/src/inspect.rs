@@ -157,7 +157,7 @@ fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), 
 	let name = job.expect.clone().expect("a picked job names its benchmark");
 	let exe = PathBuf::from(job.command.get_program());
 	let elf = Elf::load(&exe)?;
-	let preload = crate::preload::install()?;
+	let preload = crate::preload::sim()?;
 	let work = crate::work(&dir)?;
 	eprintln!("swole: profiling {name} by line and instruction");
 	let profiled = crate::profile(&job, &work.join("0"), &preload, Dump::Instruction)?;
