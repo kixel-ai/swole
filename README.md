@@ -514,9 +514,11 @@ records the tunables as unset.
 benchmark of swole's harness by wall clock, one at a time, each in its own process, which
 sets it up once and then runs a sample for each request: as many calls as fill a millisecond of
 its timed part, found by doubling from one, or of 50 ms of the whole sample, when steps or
-inputs built between calls take far longer. A benchmark takes samples for a second, and ten at
-least, after a first call that waits out its setup, and its time is their median per call, which the samples a preemption
-spoiled cannot move. It has no interval: load that slows many samples in a row makes them no
+inputs built between calls take far longer. A benchmark takes samples after a first call that waits out its setup, and its time is their
+median per call, which the samples a preemption spoiled cannot move. It stops them
+once the interval around that median is tight, within about 2% either way, checked after 10
+samples and each doubling of them, but not before they have taken 100 ms, nor after they have taken
+3 s, nor with fewer than ten, and a benchmark whose first ten take a second stops there. It reports no interval: load that slows many samples in a row makes them no
 independent evidence of it, so one would look far tighter than a repeat run bears out. A target
 written with CodSpeed's crates fails the run: only a count measures those. The run's processes are neither padded nor shimmed for randomness or time, so their randomness,
 clock, and addresses are the host's own.
@@ -533,7 +535,10 @@ a percent, by where each lands in memory and on the CPU, which no interval holds
 small is one a pair of processes cannot tell. Each side's time is its own samples' median, and the change
 is the median of each pair's ratio, head over base, with a 95% confidence interval from the
 order statistics around it, whatever the ratios' distribution, printed as a Markdown
-table. A benchmark only one side has times alone, as added or removed, and a base's benchmarks
+table. The pairs stop once that interval leaves out no change or is within about 2% either way,
+under the same checks, floor, and cap, and the interval is computed at the significance the
+5% leaves each of nine looks, so that the interval at whichever look stops them still holds the
+change with 95% confidence, as one checked after every pair would not. A benchmark only one side has times alone, as added or removed, and a base's benchmarks
 of CodSpeed's crates time as none, as does a target that lists none, as [What it counts](#what-it-counts)
 says, so a base from before a rewrite to the harness still has its head's times reported. A base builds into its worktree's own
 `target/`, in place of any target directory the run names. Each side builds only the Cargo
@@ -774,7 +779,7 @@ enter no fingerprint: they are the benchmark's output, as its instructions are.
 - `quick` reads them from its counting call, in each pass's process: exact when the passes agree,
   else their median with their least and most (`~`).
 - `bench` reads each timed sample's total over its calls, a call's share each, and reports each
-  side's median with its 95% interval, never as exact, since native counts can move. A paired run
+  side's median with its interval, never as exact, since native counts can move. A paired run
   pairs them, and their shares of a byte or an item, as it pairs times: the change is the median of
   each pair's head over base with its interval, or, where a base sample counted none, the change of
   the medians, marked within or beyond their intervals.
