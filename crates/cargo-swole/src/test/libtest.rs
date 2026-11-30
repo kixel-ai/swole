@@ -57,8 +57,6 @@ pub struct Parser {
 	pub listed: BTreeSet<String>,
 	/// The last of everything the process printed.
 	pub tail: Vec<u8>,
-	/// The last summary any libtest run on stdout printed.
-	pub summary: Option<String>,
 }
 
 impl Parser {
@@ -126,14 +124,14 @@ impl Parser {
 			}
 			return;
 		}
-		if line == "failures:" {
+		// libtest prints its failures once no test runs, so while one does, the line is its own.
+		if line == "failures:" && self.pending.is_none() {
 			self.failures = true;
 		} else if header(&plain(line)) {
 			self.enclosing.push(self.pending.take());
 			events.push(Event::Running);
 		} else if summary(&plain(line)) {
 			self.pending = self.enclosing.pop().flatten();
-			self.summary = Some(plain(line));
 			events.push(Event::Summary);
 		} else if let Some(rest) = line.strip_prefix("test ")
 			&& let Some((name, outcome)) = rest.split_once(" ... ")
@@ -282,6 +280,14 @@ mod tests {
 		assert_eq!(parser.captured["a"], "thread 'a' panicked\nboom\n\n");
 		assert_eq!(parser.captured["b"], "bad\n\n\n");
 		assert_eq!(parser.listed, BTreeSet::from(["a".to_owned(), "b".to_owned()]));
+		// A test's own `failures:`, while it runs, opens no captured output.
+		let mut running = Parser::default();
+		assert_eq!(running.feed(b"test a ... "), [started("a")]);
+		assert_eq!(running.feed(b"progress\nfailures:\nok\n"), [finished("a", Status::Ok)]);
+		assert_eq!(
+			running.feed(b"test b ... ok\n"),
+			[started("b"), finished("b", Status::Ok)]
+		);
 		// A test output line that merely reads `failures:` before the summary changes nothing.
 		assert_eq!(
 			parser.feed(b"test c ... ok\n"),

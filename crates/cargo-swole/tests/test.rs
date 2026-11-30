@@ -299,6 +299,84 @@ fn tells_what_a_test_whose_child_hid_its_result_did() {
 	assert!(text.contains("swole: 1 passed, 1 failed, 0 ignored in "), "{text}");
 }
 
+/// Tests that run after `tests::j_runs_a_child_that_dies`, hidden behind its dying child's run.
+const LATE: &str = r#"
+#[cfg(test)]
+mod tests_late {
+	use std::sync::atomic::Ordering;
+
+	#[test]
+	fn k_needs_clean() {
+		assert!(!crate::DIRTY.load(Ordering::SeqCst), "an earlier test left DIRTY set");
+	}
+
+	#[test]
+	fn l_aborts_if_dirty() {
+		if crate::DIRTY.load(Ordering::SeqCst) {
+			crate::abort();
+		}
+	}
+
+	#[test]
+	fn m_slow_1() {
+		std::thread::sleep(std::time::Duration::from_millis(700));
+	}
+
+	#[test]
+	fn m_slow_2() {
+		std::thread::sleep(std::time::Duration::from_millis(700));
+	}
+
+	#[test]
+	fn m_slow_3() {
+		std::thread::sleep(std::time::Duration::from_millis(700));
+	}
+
+	#[test]
+	fn m_slow_4() {
+		std::thread::sleep(std::time::Duration::from_millis(700));
+	}
+
+	#[test]
+	fn n_prints_progress() {
+		// A child's progress, unended, on the stdout libtest then ends this test's line on.
+		let status = std::process::Command::new("sh").args(["-c", "printf 50%%"]).status().unwrap();
+		assert!(status.success());
+	}
+}
+"#;
+
+#[test]
+fn trusts_the_exit_over_what_a_hidden_run_printed() {
+	let dir = fixture("swole-test-trust", LATE);
+	let run = |filters: &[&str]| {
+		let mut args = vec!["--no-clippy", "--jobs", "1", "--timeout", "2s"];
+		args.extend(filters);
+		let out = swole(&dir, &args).output().unwrap();
+		(out.status.success(), text(&out))
+	};
+	// After d_dirties, a test hidden behind j's dying child fails: its harness lists it, and it
+	// passes alone, so shared state broke it.
+	let (passed, text) = run(&["d_dirties", "j_runs", "k_needs_clean"]);
+	assert!(!passed, "{text}");
+	let leaked = failure(&text, "tests_late::k_needs_clean");
+	assert!(leaked.contains("it passes alone, so a test before it"), "{text}");
+	assert!(text.contains("swole: 2 passed, 1 failed, 0 ignored in "), "{text}");
+	// One aborts there instead: each passes alone, yet the batch's crash still fails the run.
+	let (passed, text) = run(&["d_dirties", "j_runs", "l_aborts_if_dirty"]);
+	assert!(!passed, "{text}");
+	assert!(
+		text.contains("] fx: its process exited with signal 6 (SIGABRT) while one of tests::j_runs_a_child_that_dies, tests_late::l_aborts_if_dirty ran"),
+		"{text}"
+	);
+	assert!(text.contains("swole: 3 passed, 1 failed, 0 ignored in "), "{text}");
+	// Tests hidden behind it that outlast the bound together, each within it, pass, as does a test
+	// whose result a child's output joined.
+	let (passed, text) = run(&["j_runs", "m_slow", "n_prints"]);
+	assert!(passed, "{text}");
+	assert!(text.contains("swole: 6 passed, 0 failed, 0 ignored in "), "{text}");
+}
+
 #[test]
 fn lints_before_testing() {
 	let dir = fixture("swole-test-lints", "\npub fn one() -> i32 {\n\treturn 1;\n}\n");
@@ -401,7 +479,8 @@ fn runs_each_binary_through_cross_with_init() {
 	std::fs::create_dir_all(&bin).unwrap();
 	std::fs::write(
 		bin.join("cross"),
-		"#!/bin/sh\necho \"opts=[$CROSS_CONTAINER_OPTS] $*\" >> \"$FX_LOG\"\nexec cargo \"$@\"\n",
+		// Its build reports each manifest under `/project`, where cross 0.2.5 mounts the workspace.
+		"#!/usr/bin/env bash\nset -o pipefail\necho \"opts=[$CROSS_CONTAINER_OPTS] $*\" >> \"$FX_LOG\"\ncase \" $* \" in\n*\" --no-run \"*) cargo \"$@\" | sed \"s#\\\"manifest_path\\\":\\\"$(pwd -P)#\\\"manifest_path\\\":\\\"/project#g\" ;;\n*) exec cargo \"$@\" ;;\nesac\n",
 	)
 	.unwrap();
 	use std::os::unix::fs::PermissionsExt;
@@ -417,12 +496,16 @@ fn runs_each_binary_through_cross_with_init() {
 		std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())))
 			.unwrap();
 	let log = dir.join("cross.log");
-	let out = swole(&dir, &["--cross", "--no-clippy", "--", "--target", &host])
-		.env("PATH", path)
-		.env("FX_LOG", &log)
-		.env("FX_FAIL", "1")
-		.output()
-		.unwrap();
+	// Two batches, so d_dirties and e_needs_clean never share a process.
+	let out = swole(
+		&dir,
+		&["--cross", "--no-clippy", "--jobs", "2", "--", "--target", &host],
+	)
+	.env("PATH", path)
+	.env("FX_LOG", &log)
+	.env("FX_FAIL", "1")
+	.output()
+	.unwrap();
 	let text = text(&out);
 	assert!(!out.status.success(), "{text}");
 	assert!(failure(&text, "tests::f_fails").contains("boom"), "{text}");
