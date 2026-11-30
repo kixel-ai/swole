@@ -5,17 +5,22 @@ instructions under Valgrind or with the host's perf counters, each alone in its 
 parallel, and times by wall clock, alone or paired with a base commit's, for Kixel Quest's `metrics.json` or a local compare. A
 benchmark written for it needs neither Criterion nor CodSpeed's crates.
 
+Add this to `Cargo.toml` and put the Rust code below in `benches/example.rs`. Use a runner and
+harness from the same release. To pin a Git checkout, set `rev` in the dependency and give
+`cargo install --git` the same `--rev`.
+
 ```toml
 [dev-dependencies]
-swole = "0.1"
+swole = { git = "https://github.com/kixel-ai/swole" }
 
 [[bench]]
-name = "varint"
+name = "example"
 harness = false
 ```
 
 ```rust
-use std::time::Duration;
+use std::hint::black_box;
+use std::time::{Duration, Instant};
 
 use swole::{Iterations, bench};
 
@@ -25,38 +30,39 @@ fn empty() -> Vec<u8> {
 }
 
 #[bench(args = [1, 300, 70000])]
-fn encode(n: u64) -> Vec<u8> {
-	varint::encode(n)
+fn encode(n: u64) -> [u8; 8] {
+	n.to_le_bytes()
 }
 
-fn frames(size: usize) -> Vec<Frame> {
-	(0..100).map(|_| Frame::zeroed(size)).collect()
+fn frames(size: usize) -> Vec<Vec<u8>> {
+	vec![vec![0; size]; 100]
 }
 
 #[bench(args = [100, 16384], setup = frames, bytes = |size| 100 * size)]
-fn write(frames: Vec<Frame>) {
+fn fill(frames: &mut [Vec<u8>]) {
 	for frame in frames {
-		sink(frame);
+		frame.fill(1);
 	}
 }
 
-fn relay() -> Relay {
-	Relay::with_paths(10_000)
+fn buffer() -> Vec<u8> {
+	Vec::with_capacity(1024)
 }
 
-#[bench(setup = relay, before = Relay::touch)]
-fn tick(relay: &mut Relay) -> Bytes {
-	relay.tick()
+#[bench(setup = buffer, before = Vec::clear)]
+fn append(buffer: &mut Vec<u8>) {
+	buffer.extend_from_slice(b"payload");
 }
 
 #[bench]
-fn busy(iterations: Iterations) -> Duration {
-	let mut pair = Pair::connected();
-	let start = pair.server.busy();
+fn checksum(iterations: Iterations) -> Duration {
+	let payload = [1_u8; 1024];
+	let start = Instant::now();
 	for _ in iterations {
-		pair.exchange();
+		let sum: u64 = black_box(&payload).iter().map(|&byte| u64::from(byte)).sum();
+		black_box(sum);
 	}
-	pair.server.busy() - start
+	start.elapsed()
 }
 
 fn main() {
@@ -142,9 +148,8 @@ A benchmark may count something of its own, such as how many worker turns a call
 static TURNS: swole::Counter = swole::Counter::new("worker_turns");
 
 #[swole::bench]
-fn request_reply() {
-	let stats = run_round();
-	TURNS.add(stats.turns);
+fn turns() {
+	TURNS.add(3);
 }
 ```
 
