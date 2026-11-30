@@ -311,8 +311,8 @@ pub unsafe extern "C" fn swole_heap_read(out: *mut u64) {
 }
 
 /// The last window's net change to the heap: the bytes it allocated less every byte it freed, so a
-/// call that frees more than it keeps reads negative. A symbol of its own, since the harness owns
-/// the buffer [`swole_heap_read`] fills, and one that predates this would hold no fourth count.
+/// call that frees more than it keeps reads negative. A symbol of its own, since the buffer
+/// [`swole_heap_read`] fills, which the harness owns, holds three counts.
 #[unsafe(no_mangle)]
 pub extern "C" fn swole_heap_retained() -> i64 {
 	locked(|table| table.retained)
