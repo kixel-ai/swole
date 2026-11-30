@@ -26,7 +26,7 @@ pub struct Trace {
 	pub env: BTreeMap<String, BTreeSet<Option<String>>>,
 	/// Each path read, by call, with what it found: `<call> <errno> <path>`, then a link's target
 	/// (`-> <target>`), `fopen`'s mode (`mode=<mode>`), and the call's flags or mode
-	/// (`flags=<hex>`) when not 0. A process's look at itself, under `/proc/self`, is left out.
+	/// (`flags=<hex>`) when not 0. A process's look under `/proc/self/` at itself is left out.
 	pub files: BTreeSet<String>,
 	/// Each read a measured call made, as a run that fails names it.
 	pub measured: BTreeSet<String>,
@@ -73,13 +73,28 @@ fn scripted(name: &str) -> bool {
 		.contains(&name)
 }
 
-/// Whether `path` is the process's look at itself, as the harness's thread count is, not a read
-/// of the host.
+/// Whether `path` is under the process's look at itself, as the harness's thread count is, not a
+/// read of the host.
 fn own(path: &str) -> bool {
-	["/proc/self", "/proc/thread-self"].iter().any(|own| {
-		path.strip_prefix(own)
-			.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-	})
+	path.starts_with("/proc/self/") || path.starts_with("/proc/thread-self/")
+}
+
+/// Where `path` lands, with each `..` taken from the directory the path reached so far, as the
+/// host resolves it through any link, so a path is judged and named where it lands. A directory
+/// that is gone is taken as spelled.
+fn landing(path: &str) -> PathBuf {
+	let mut clean = PathBuf::new();
+	for part in Path::new(path).components() {
+		if part == Component::ParentDir {
+			if let Ok(real) = clean.canonicalize() {
+				clean = real;
+			}
+			clean.pop();
+		} else {
+			clean.push(part);
+		}
+	}
+	clean
 }
 
 /// Whether `path` belongs to the run or the build, not the host, so no series may name it: the
@@ -268,18 +283,7 @@ impl Trace {
 	/// out are paths under `outside`, the checkout and what the build wrote, and those the launch
 	/// picked (`launch_path`), which another host with the same shell would not share.
 	pub fn host(&self, outside: &[&Path]) -> BTreeSet<String> {
-		// A path reaching its directory by `..` is judged where it lands, not where it starts.
-		let ours = |path: &str| {
-			let mut clean = PathBuf::new();
-			for part in Path::new(path).components() {
-				if part == Component::ParentDir {
-					clean.pop();
-				} else {
-					clean.push(part);
-				}
-			}
-			launch_path(&clean) || outside.iter().any(|root| clean.starts_with(root))
-		};
+		let ours = |path: &Path| launch_path(path) || outside.iter().any(|root| path.starts_with(root));
 		self.files
 			.iter()
 			.filter_map(|line| {
@@ -288,19 +292,30 @@ impl Trace {
 					return Some(line.clone());
 				};
 				// A call that stands for a process or a socket, not a path, which only reuse refuses.
-				if ours(&entry.path)
+				// A path reaching its directory by `..` is judged and named where it lands, not where it
+				// starts, so sibling checkouts reading `../x` read the same path.
+				let path = if entry.path.split('/').any(|part| part == "..") {
+					landing(&entry.path)
+				} else {
+					PathBuf::from(&entry.path)
+				};
+				// Nor is the process's own `/proc/self` link, whose target is its pid. Reuse still
+				// sees it in `files`.
+				if ours(&path)
+					|| path == Path::new("/proc/self")
+					|| path == Path::new("/proc/thread-self")
 					|| ["fork", "posix_spawn", "posix_spawnp", "system", "popen", "socket"]
 						.contains(&entry.call.as_str())
 				{
 					return None;
 				}
-				let mut host = format!("{} {} {}", entry.call, entry.errno, entry.path);
+				let mut host = format!("{} {} {}", entry.call, entry.errno, path.display());
 				// A target the shell or the build owns moves with them, as `/etc`'s links into the Nix
 				// store do with each generation.
 				if let Some(target) = entry.target.filter(|target| {
 					// A relative target is relative to its link's directory.
 					let linked = Path::new(&entry.path).parent().unwrap_or(Path::new("/")).join(target);
-					!ours(&linked.to_string_lossy())
+					!ours(&landing(&linked.to_string_lossy()))
 				}) {
 					host += &format!(" -> {target}");
 				}
@@ -788,6 +803,24 @@ mod tests {
 		] {
 			assert_eq!(host(line).hash(), None, "{line}");
 		}
+		// Sibling checkouts reading `../x` read the same path, which is named where it lands.
+		assert!(host("setup statx 2 0 /work/one/../bench.conf\n").hash().is_some());
+		assert_eq!(
+			host("setup statx 2 0 /work/one/../bench.conf\n"),
+			host("setup statx 2 0 /work/two/../bench.conf\n")
+		);
+		// A `..` follows the directory a link reaches, as the host does.
+		let scratch = std::env::temp_dir().join(format!("swole-landing-{}", std::process::id()));
+		std::fs::create_dir_all(scratch.join("mnt/shared")).unwrap();
+		std::os::unix::fs::symlink(scratch.join("mnt/shared"), scratch.join("shared")).unwrap();
+		let landed = landing(&format!("{}/shared/../repo/x", scratch.display()));
+		let real = scratch.canonicalize().unwrap();
+		std::fs::remove_dir_all(&scratch).unwrap();
+		assert_eq!(landed, real.join("mnt/repo/x"));
+		// A look at `/proc/self` stays in the reads reuse watches, though no series names it.
+		let mut trace = Trace::default();
+		trace.parse("setup readlink 0 0 /proc/self 4242\nend\n").unwrap();
+		assert!(trace.files.iter().any(|line| line.starts_with("readlink 0 /proc/self")));
 		// A relative link target into the store is dropped as an absolute one is.
 		assert_eq!(
 			host("setup readlink 0 0 /etc/static ../nix/store/abc-etc/etc\n"),
