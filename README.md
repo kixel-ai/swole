@@ -813,12 +813,17 @@ does, each where the run took what it divides, into the details table and `--rep
   each, heavy and light operations, branch mispredicts and machine clears, fetch latency and
   bandwidth, and memory and core bound. Intel's performance cores count it as `slots` and its
   top-down metrics, which `rdpmc` would read as fractions, so the harness reads that pass with
-  `read()` alone, marked `(read)` in the probe's passes; Intel's E-cores count the first level as
-  events, divided by their sum; AMD's Zen 4 and 5 export none of it, so swole opens the events
-  perf's own metrics divide (`de_no_dispatch_per_slot.*`, `ex_ret_ops`, and the rest, by perf's
-  names), the slots six or eight a cycle, and the SMT sibling's share where the PMU has a counter
-  to spare. The breakdown counts user space alone, and splits each AMD first-level share as a
-  pair counted together divides it.
+  `read()` alone, marked `(read)` in the probe's passes. Intel's shares divide the first-level
+  events by their sum, as perf does, so rounding the performance cores' hardware fractions
+  cannot make the shares exceed the slots. On AMD Zen 4 and 5, swole counts the events perf's own
+  metrics divide (`de_no_dispatch_per_slot.*`, `ex_ret_ops`, and the rest, by perf's names).
+  It uses six or eight slots a cycle and includes the SMT sibling's share where the PMU has a
+  counter to spare. If the counted categories disagree with the budget at the window edges,
+  swole divides by the greater of the slots and the accounted total. The breakdown counts user
+  space alone and splits each AMD first-level share using a pair counted together.
+  Top-down percentages average five rounds, marked sampled (`~`) with the least and most
+  observed. Each round divides its own slots, and single-threaded benchmarks repeat only the
+  passes that feed the breakdown.
 
 A ratio of a sampled measure is sampled, its spread the widest its inputs' allow. A percentage's
 change shows in points (`pp`).

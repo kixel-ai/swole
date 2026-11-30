@@ -769,7 +769,7 @@ fn count(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path) -> Result<(Cou
 		libcs.iter().map(|(label, libc)| (label.as_str(), libc.as_deref())),
 		cfg!(target_os = "linux"),
 	)?;
-	let measures = crate::median(&rounds).map_err(|err| format!("{}: {err}", job.label))?;
+	let measures = crate::summarize(&rounds).map_err(|err| format!("{}: {err}", job.label))?;
 	Ok((
 		Counted::Measures {
 			measures,
@@ -1030,8 +1030,8 @@ enum Passes {
 	Unwatched,
 }
 
-/// Counts `job`'s benchmark once with each of `perf`'s passes as `how` says, in a process of its
-/// own for each, its output under `dir`, with counters every thread inherits when `every_thread`.
+/// Counts each pass in its own process under `dir`. A single-threaded count repeats only the
+/// passes needed for the top-down spread. The caller repeats inherited counts as whole rounds.
 fn passes(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path, every_thread: bool) -> Result<Passes, String> {
 	let Counting {
 		cpus,
@@ -1040,10 +1040,25 @@ fn passes(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path, every_thread:
 		throughput,
 		..
 	} = how;
-	let mut values = Vec::new();
+	let sample_topdown = !every_thread && perf.passes.iter().any(perf::Pass::has_topdown);
+	let mut values: Vec<Vec<_>> = Vec::with_capacity(perf.passes.len());
 	let mut libcs: Vec<(String, Option<String>)> = Vec::new();
-	for (i, pass) in perf.passes.iter().enumerate() {
+	let passes = perf.passes.iter().enumerate().flat_map(|(i, pass)| {
+		let samples = if sample_topdown && pass.has_topdown() {
+			SAMPLES
+		} else {
+			1
+		};
+		(0..samples).map(move |round| (i, pass, round))
+	});
+	for (i, pass, round) in passes {
 		let dir = dir.join(format!("pass-{}", i + 1));
+		let dir = if round == 0 {
+			values.push(Vec::new());
+			dir
+		} else {
+			dir.join(format!("sample-{}", round + 1))
+		};
 		std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 		let file = |name: &str| {
 			std::fs::File::create(dir.join(name))
@@ -1116,7 +1131,7 @@ fn passes(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path, every_thread:
 				}
 				// Over the calls the harness counted (stratified over the sample's iterations), or
 				// `iterations` for a harness too old to emit `swole calls`.
-				values.push((reading.values.clone(), reading.calls.unwrap_or(iterations)));
+				values[i].push((reading.values.clone(), reading.calls.unwrap_or(iterations)));
 			}
 			_ => {
 				return Err(format!(
@@ -1131,7 +1146,30 @@ fn passes(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path, every_thread:
 		libcs.iter().map(|(label, libc)| (label.as_str(), libc.as_deref())),
 		cfg!(target_os = "linux"),
 	)?;
-	Ok(Passes::Measures(perf::measures(&perf.passes, &values), libc))
+	// Only the top-down inputs have subsequent reads. The other counts come from round zero.
+	let measures_at = |round: usize| {
+		perf::measures(
+			&perf.passes,
+			values.iter().map(|samples| &samples[round.min(samples.len() - 1)]),
+		)
+	};
+	let mut measures = measures_at(0);
+	if sample_topdown {
+		let shares = |measures: Vec<Measure>| {
+			measures
+				.into_iter()
+				.filter(|measure| perf::topdown_share(&measure.name))
+				.collect()
+		};
+		let (first, mut others): (Vec<_>, Vec<_>) = measures
+			.into_iter()
+			.partition(|measure| perf::topdown_share(&measure.name));
+		let mut rounds = vec![first];
+		rounds.extend((1..SAMPLES).map(|round| shares(measures_at(round))));
+		others.extend(crate::summarize(&rounds).map_err(|err| format!("{}: {err}", job.label))?);
+		measures = others;
+	}
+	Ok(Passes::Measures(measures, libc))
 }
 
 /// Jobs by the benchmark each runs.

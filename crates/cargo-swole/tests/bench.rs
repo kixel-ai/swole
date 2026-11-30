@@ -266,8 +266,7 @@ fn times_each_harness_benchmark() {
 			}
 		}
 		if pass(&["slots:u"]) || pass(&["topdown-retiring:u"]) {
-			// A call eight times `alone`'s, whose window's edges, where each event of a group is
-			// read a few cycles apart, move its shares a tenth as much: up to 1% on `alone`'s.
+			// A long call makes the breakdown's window edges a small part of what it measures.
 			let long = head("unstable[8000]");
 			let first = [
 				"retiring",
@@ -293,6 +292,14 @@ fn times_each_harness_benchmark() {
 			let amd = host.iter().any(|line| line.contains("de_no_dispatch_per_slot"));
 			let least = if amd && !pass(&[smt]) { 0.0 } else { 90.0 };
 			assert!((least..=100.5).contains(&total), "{total}: {long}");
+			for share in first {
+				if let Some(measure) = long.get(format!("topdown {share}")) {
+					let value = measure["value"].as_f64().unwrap();
+					let lower = measure["lower"].as_f64().unwrap();
+					let upper = measure["upper"].as_f64().unwrap();
+					assert!(lower <= value && value <= upper, "{measure}");
+				}
+			}
 		}
 		// And each counter per byte, cycles among them where the host counts them.
 		let sized = head("sized[2000]");
