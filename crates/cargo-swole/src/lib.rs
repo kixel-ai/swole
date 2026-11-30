@@ -708,6 +708,11 @@ fn valgrind(detail: Dump) -> Result<Command, String> {
 		"--instr-atstart=no",
 		"--trace-children=yes",
 		"--compress-strings=no",
+		// Valgrind otherwise runs the host's `debuginfod-find` for each binary's debug info when
+		// `DEBUGINFOD_URLS` is set: a process `--trace-children` runs under the preload, so what
+		// libdebuginfod, OpenSSL and systemd read would enter every benchmark's environment hash,
+		// and the launch would depend on the network. The variable itself stays the benchmark's.
+		"--enable-debuginfod=no",
 	]);
 	command.args(match detail {
 		Dump::Function => &["--dump-line=no"][..],
@@ -717,12 +722,6 @@ fn valgrind(detail: Dump) -> Result<Command, String> {
 	command.args(sites::options());
 	Ok(command)
 }
-
-/// The variable that makes Valgrind run the host's `debuginfod-find` for each binary's debug info:
-/// a process `--trace-children` runs under the preload, so a host that sets it would enter every
-/// benchmark's environment hash with what libdebuginfod, OpenSSL and systemd read, and its launch
-/// would depend on the network. Every Valgrind launch removes it.
-const DEBUGINFOD: &str = "DEBUGINFOD_URLS";
 
 /// Resolves a relative Valgrind library override before a job changes directory.
 fn resolve_valgrind_lib(command: &mut Command) -> Result<(), String> {
@@ -1689,7 +1688,6 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump) -> Result<Profil
 	resolve_valgrind_lib(&mut command)?;
 	// Set before the launch is padded, which then takes up whatever length the path has.
 	command.env(inputs::DIR, dir);
-	command.env_remove(DEBUGINFOD);
 	// A `--program`'s shell inherits swole's environment, whose counter settings are a native count's.
 	// Removed before the launch is padded, which they would otherwise leave shorter than it was sized.
 	command
