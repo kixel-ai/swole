@@ -79,7 +79,7 @@ fn fixture(args: &[&std::ffi::OsStr]) -> Output {
 
 /// The fixture's benchmarks that run another thread, which counters every thread inherits count,
 /// sampled, rather than ones read in user space.
-const THREADED: [&str; 3] = ["handed", "spawned[100000]", "spawned[1000]"];
+const THREADED: [&str; 3] = ["handed", "spawned[100000]", "spawned[10000]"];
 
 #[test]
 fn times_each_harness_benchmark() {
@@ -114,7 +114,7 @@ fn times_each_harness_benchmark() {
 			"sized[4000]",
 			"slept",
 			"spawned[100000]",
-			"spawned[1000]",
+			"spawned[10000]",
 			"stepped",
 			"timed",
 			"unstable[1000]",
