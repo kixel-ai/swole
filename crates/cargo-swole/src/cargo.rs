@@ -334,7 +334,7 @@ struct Listed {
 /// benchmarks each has, with the workspace's root. A target that lists none, such as one whose
 /// benchmarks are all compiled out on this host, is left out, and named on stderr: whoever
 /// measures the jobs fails a run left with no benchmark.
-fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>, BTreeSet<String>), String> {
+fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>, Read), String> {
 	let args = how.args;
 	let workspace = workspace_root(dir, args)?;
 	let root = codspeed_root(&workspace)?;
@@ -410,7 +410,8 @@ pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
 				codspeed: harness == Harness::CodSpeed,
 				// Cargo's messages carry no unit's dependencies, so every variable the build read
 				// is each benchmark's.
-				build: read.clone(),
+				build: read.env.clone(),
+				outputs: read.outputs.clone(),
 			});
 		}
 	}
@@ -914,7 +915,10 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String>
 			 configuration: export it instead, so swole hashes it into each benchmark's series"
 		));
 	}
-	let read = units.env(&env, &reruns)?;
+	let read = Read {
+		env: units.env(&env, &reruns)?,
+		outputs: units.outputs(),
+	};
 	let built = built
 		.into_iter()
 		.map(|target| {
@@ -966,7 +970,16 @@ fn bench(message: &Value) -> Result<Option<Target>, String> {
 }
 
 /// The benchmark targets a build made, each with how Cargo launches it, and the variables it read.
-type Built = (Vec<(Target, Launch)>, BTreeSet<String>);
+type Built = (Vec<(Target, Launch)>, Read);
+
+/// What a build read and wrote.
+#[derive(Clone, Default)]
+struct Read {
+	/// Each variable it read, as [`inputs::Units::env`] names it.
+	env: BTreeSet<String>,
+	/// Each directory it wrote its output under, as [`inputs::Units::outputs`] names it.
+	outputs: BTreeSet<PathBuf>,
+}
 
 /// What `target` is written with and the benchmarks it runs, as it names them when nothing
 /// measures it, or `None` when it ran none.
