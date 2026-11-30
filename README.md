@@ -863,23 +863,28 @@ in code size shows without inspecting.
 ## Bisect
 
 `swole bisect <good> <bad>` finds the first commit that regressed a benchmark, in one command. It
-counts `<good>` and `<bad>` with every benchmark (or those `--benchmarks` lists), picks the one
-whose count rose most past its spread, and halves the commits between them on `<bad>`'s
-first-parent history, counting only that benchmark at each midpoint. A midpoint within a quarter of
-the gap of either count takes that side's; one in the middle half fails the run, since a
-regression spread over several commits has no first one. It prints the first bad commit and a table
-of every commit it counted.
+counts `<good>` and `<bad>` with every benchmark (or those `--benchmarks` lists), picks the headline
+that rose most past the spreads of both sides, a benchmark's instructions or, under `sim`, its
+estimated cycles, and halves the commits between them on `<bad>`'s first-parent history, counting
+only that benchmark at each midpoint. A midpoint within a quarter of the gap of either reading takes
+that side; one in the middle half, or whose samples reach into the other side's, fails the run,
+since a regression spread over several commits, or lost in noise, has no first one. The search
+assumes one good-to-bad transition: a regression, its revert, and its reintroduction can name the
+reintroduction. It prints the first bad commit and a table of every commit it counted, a sampled
+reading with its range.
 
 Each step checks its commit out in [compare](#compare)'s cached worktree under `~/.cache/swole`,
 so the caller's working tree, index, and stash are untouched and the build products of one step
 serve the next: a step recompiles what its commit changed, not the workspace. It counts as `sim`,
 exact across hosts that share a fingerprint, unless `--mode quick` asks for the faster native
-count. `bench` is refused, since a wall clock is too noisy to halve a span by.
+count, which takes each reading once; `quick` therefore counts the culprit and its predecessor a
+second time, and fails unless both count as they did. `bench` is refused, since a wall clock is too
+noisy to halve a span by.
 
 It fails, naming the commit, when a midpoint does not build, lacks the benchmark, or counts under
-another fingerprint, and when `<good>` is not on `<bad>`'s first-parent history or `<bad>` counts no
-more than `<good>`. It reads `--benchmarks` as every command does, a file of names, and takes
-neither `--out`, `--report`, nor `--allow-missing`.
+another fingerprint, and when `<good>` and `<bad>` count under two, `<good>` is not on `<bad>`'s
+first-parent history, or `<bad>` counts no more than `<good>`. It reads `--benchmarks` as every
+command does, a file of names, and takes neither `--out`, `--report`, nor `--allow-missing`.
 
 ## Output
 
