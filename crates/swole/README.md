@@ -5,17 +5,23 @@ instructions under Valgrind or with the host's perf counters, each alone in its 
 parallel, and times by wall clock, alone or paired with a base commit's, for Kixel Quest's `metrics.json` or a local compare. A
 benchmark written for it needs neither Criterion nor CodSpeed's crates.
 
+Add this to `Cargo.toml` and put the Rust code below in `benches/example.rs`. Use a runner and
+harness from the same release. For Git builds, use the revision in the
+[runner installation example](../../README.md). Update both revisions when upgrading. The
+runner's version check compares crate versions, so two Git revisions sharing a version can pass it.
+
 ```toml
 [dev-dependencies]
-swole = "0.1"
+swole = { git = "https://github.com/kixel-ai/swole", rev = "aabc67aa5cbdac7328ecf593c1334d0b02b3bb0f" }
 
 [[bench]]
-name = "varint"
+name = "example"
 harness = false
 ```
 
 ```rust
-use std::time::Duration;
+use std::hint::black_box;
+use std::time::{Duration, Instant};
 
 use swole::{Iterations, bench};
 
@@ -25,38 +31,39 @@ fn empty() -> Vec<u8> {
 }
 
 #[bench(args = [1, 300, 70000])]
-fn encode(n: u64) -> Vec<u8> {
-	varint::encode(n)
+fn encode(n: u64) -> [u8; 8] {
+	n.to_le_bytes()
 }
 
-fn frames(size: usize) -> Vec<Frame> {
-	(0..100).map(|_| Frame::zeroed(size)).collect()
+fn frames(size: usize) -> Vec<Vec<u8>> {
+	vec![vec![0; size]; 100]
 }
 
 #[bench(args = [100, 16384], setup = frames, bytes = |size| 100 * size)]
-fn write(frames: Vec<Frame>) {
+fn fill(frames: &mut [Vec<u8>]) {
 	for frame in frames {
-		sink(frame);
+		frame.fill(1);
 	}
 }
 
-fn relay() -> Relay {
-	Relay::with_paths(10_000)
+fn buffer() -> Vec<u8> {
+	Vec::with_capacity(1024)
 }
 
-#[bench(setup = relay, before = Relay::touch)]
-fn tick(relay: &mut Relay) -> Bytes {
-	relay.tick()
+#[bench(setup = buffer, before = Vec::clear)]
+fn append(buffer: &mut Vec<u8>) {
+	buffer.extend_from_slice(b"payload");
 }
 
 #[bench]
-fn busy(iterations: Iterations) -> Duration {
-	let mut pair = Pair::connected();
-	let start = pair.server.busy();
+fn checksum(iterations: Iterations) -> Duration {
+	let payload = [1_u8; 1024];
+	let start = Instant::now();
 	for _ in iterations {
-		pair.exchange();
+		let sum: u64 = black_box(&payload).iter().map(|&byte| u64::from(byte)).sum();
+		black_box(sum);
 	}
-	pair.server.busy() - start
+	start.elapsed()
 }
 
 fn main() {
@@ -64,13 +71,15 @@ fn main() {
 }
 ```
 
+Run the example with the matching runner on `PATH`.
+
 ```bash
-cargo bench                                    # each benchmark once, natively
-nix run github:kixel-ai/swole -- sim           # each one counted under Valgrind
-nix run github:kixel-ai/swole -- sim main      # each one's change from main
-nix run github:kixel-ai/swole -- quick         # each one counted with this host's perf counters
-nix run github:kixel-ai/swole -- bench         # each one timed, with every counter
-nix run github:kixel-ai/swole -- bench main    # each one timed beside main's
+cargo bench         # each benchmark once, natively
+swole sim           # each one counted under Valgrind
+swole sim main      # each one's change from main
+swole quick         # each one counted with this host's perf counters
+swole bench         # each one timed, with every counter
+swole bench main    # each one timed beside main's
 ```
 
 A target whose `#[bench]` functions are all compiled out, such as Linux-only ones on macOS, or
@@ -142,9 +151,8 @@ A benchmark may count something of its own, such as how many worker turns a call
 static TURNS: swole::Counter = swole::Counter::new("worker_turns");
 
 #[swole::bench]
-fn request_reply() {
-	let stats = run_round();
-	TURNS.add(stats.turns);
+fn turns() {
+	TURNS.add(3);
 }
 ```
 
@@ -232,7 +240,8 @@ and `swole alone <name>` for any other, so swole counts a case again under Valgr
 too old to watch says neither.
 
 With `SWOLE_COUNTERS` set to how many Linux perf counters swole opened on the process before it
-ran the target, as `<rdpmc>+<read>`, it starts them all after the case's setup and reads the
+ran the target, as `<rdpmc>+<read>` for a pass without inheritance, it starts them all after the
+case's setup and reads the
 first `<rdpmc>` in user space with `rdpmc`, then reads those again after its call and stops them
 all, so a count `rdpmc` reads holds no system call. It reads each of the rest once with `read()`
 after the last call, which holds what it counted from each system call that started it to the one
@@ -241,9 +250,10 @@ its software counters, and every counter of a pass `rdpmc` cannot read, such as 
 metrics, as `read()`'s. It counts only under swole's preload, or its build that counts threads alone, whose thread count
 tells swole whether another thread, whose work the counters cannot see, ran beside a call. For
 such a case, which it reads no counters of, swole counts again with `SWOLE_INHERIT=1` beside
-`SWOLE_COUNTERS`: counters every thread inherits, which the kernel maps no page for, so the harness
-starts and stops them around each call with the same `prctl`s, reads none in user space, and
-reads each once after the last call with `read()`, every thread's count summed. Measured natively
+`SWOLE_COUNTERS`: counters every thread inherits, which the kernel maps no page for. The harness
+uses the sum of both fields as the number of counters to read. It starts and stops them around
+each call with the same `prctl`s and reads each once after the last call with `read()`, every
+thread's count summed. Measured natively
 on Linux, it prints `swole inherits` beside its `swole libc` line, so swole asks that only of a
 harness that can. It
 then prints a `swole rusage` line of what the process used over the call and
