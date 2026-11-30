@@ -281,6 +281,7 @@ mod tests {
 			counts: BTreeMap::new(),
 			spread: BTreeMap::new(),
 			threaded: BTreeSet::new(),
+			reused: BTreeSet::new(),
 			details: BTreeMap::new(),
 			throughput: BTreeMap::new(),
 			text: BTreeMap::new(),
