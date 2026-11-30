@@ -12,7 +12,7 @@ runner's version check compares crate versions, so two Git revisions sharing a v
 
 ```toml
 [dev-dependencies]
-swole = { git = "https://github.com/kixel-ai/swole", rev = "40320d4f29c9a363c503524388b19044f1ca1186" }
+swole = { git = "https://github.com/kixel-ai/swole", rev = "aabc67aa5cbdac7328ecf593c1334d0b02b3bb0f" }
 
 [[bench]]
 name = "example"

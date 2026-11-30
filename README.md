@@ -29,7 +29,7 @@ Three crates:
 - `cargo-swole`, the runner, installed as both `swole` and `cargo swole`.
 
 ```bash
-rev=40320d4f29c9a363c503524388b19044f1ca1186
+rev=aabc67aa5cbdac7328ecf593c1334d0b02b3bb0f
 nix run "github:kixel-ai/swole/$rev" -- sim --out metrics.json
 # Install from the Git repository if using Cargo directly:
 cargo install --locked --git https://github.com/kixel-ai/swole --rev "$rev" cargo-swole
