@@ -599,8 +599,8 @@ struct Listed {
 struct Discovered {
 	root: PathBuf,
 	listed: Vec<Listed>,
-	/// Each variable the build read, as [`inputs::Units::env`] names it.
-	read: BTreeSet<String>,
+	/// What the build read and wrote.
+	read: Read,
 	/// The rustflags the host gave the build, which the benchmarks' counts depend on.
 	rustflags: HostFlags,
 }
@@ -613,7 +613,13 @@ fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 	let args = how.args;
 	let workspace = workspace_root(dir, args)?;
 	let root = codspeed_root(&workspace)?;
-	let (targets, read, rustflags) = build(dir, args, &workspace)?;
+	let (targets, mut read, rustflags) = build(dir, args, &workspace)?;
+	let canonical = workspace.canonicalize().unwrap_or_else(|_| workspace.clone());
+	// The whole checkout, not only the workspace: a nested one reads its repository's fixtures.
+	if let Some(repo) = canonical.ancestors().find(|dir| dir.join(".git").exists()) {
+		read.owned.insert(repo.to_owned());
+	}
+	read.owned.insert(canonical);
 	if targets.is_empty() {
 		eprintln!("swole: cargo built no benchmark target");
 		return Ok(Discovered {
@@ -700,7 +706,8 @@ pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
 				codspeed: harness == Harness::CodSpeed,
 				// Cargo's messages carry no unit's dependencies, so every variable the build read
 				// is each benchmark's.
-				build: read.clone(),
+				build: read.env.clone(),
+				owned: read.owned.clone(),
 				rustflags: rustflags.clone(),
 			});
 		}
@@ -1279,7 +1286,10 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String>
 			 configuration: export it instead, so swole hashes it into each benchmark's series"
 		));
 	}
-	let read = units.env(&env, &reruns)?;
+	let read = Read {
+		env: units.env(&env, &reruns)?,
+		owned: units.outputs(),
+	};
 	let built = built
 		.into_iter()
 		.map(|target| {
@@ -1330,9 +1340,20 @@ fn bench(message: &Value) -> Result<Option<Target>, String> {
 	Ok(Some(Target { name, executable }))
 }
 
-/// The benchmark targets a build made, each with how Cargo launches it, the variables it read,
+/// The benchmark targets a build made, each with how Cargo launches it, what it read and wrote,
 /// and the rustflags the host gave it.
-type Built = (Vec<(Target, Launch)>, BTreeSet<String>, HostFlags);
+type Built = (Vec<(Target, Launch)>, Read, HostFlags);
+
+/// What a build read and wrote.
+#[derive(Clone, Default)]
+struct Read {
+	/// Each variable it read, as [`inputs::Units::env`] names it.
+	env: BTreeSet<String>,
+	/// Each directory whose paths belong to the checkout or the build, not the host: the
+	/// workspace's root, whichever directory swole runs in, and what [`inputs::Units::outputs`]
+	/// names.
+	owned: BTreeSet<PathBuf>,
+}
 
 /// What `target` is written with and the benchmarks it runs, as it names them when nothing
 /// measures it, or `None` when it ran none.

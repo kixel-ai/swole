@@ -613,10 +613,12 @@ const O_PATH: i32 = 0o10_000_000;
 const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
 
 /// One path a trace names (inputs.rs), as it recorded it.
-struct Entry {
-	call: String,
-	errno: i32,
-	path: String,
+pub(crate) struct Entry {
+	pub call: String,
+	pub errno: i32,
+	pub path: String,
+	/// A link's target, when `readlink` found one.
+	pub target: Option<String>,
 	mode: Option<String>,
 	flags: i32,
 }
@@ -638,26 +640,30 @@ enum Look {
 impl Entry {
 	/// The entry `<call> <errno> <path>` with the trailing `-> <target>`, `mode=<m>`, and
 	/// `flags=<hex>` inputs.rs adds.
-	fn parse(line: &str) -> Option<Self> {
+	pub(crate) fn parse(line: &str) -> Option<Self> {
 		let mut fields = line.splitn(3, ' ');
 		let (call, errno, rest) = (fields.next()?, fields.next()?, fields.next()?);
 		let (rest, flags) = match rest.rsplit_once(" flags=0x") {
 			Some((rest, hex)) => (rest, u32::from_str_radix(hex, 16).ok()? as i32),
 			None => (rest, 0),
 		};
-		let (path, mode) = if call.starts_with("readlink") {
+		let (path, target, mode) = if call.starts_with("readlink") {
 			// A failed call found no target.
-			(rest.split_once(" -> ").map_or(rest, |(path, _)| path), None)
+			match rest.split_once(" -> ") {
+				Some((path, target)) => (path, Some(target.to_owned()), None),
+				None => (rest, None, None),
+			}
 		} else if call == "fopen" {
 			let (path, mode) = rest.rsplit_once(" mode=")?;
-			(path, Some(mode.to_owned()))
+			(path, None, Some(mode.to_owned()))
 		} else {
-			(rest, None)
+			(rest, None, None)
 		};
 		Some(Self {
 			call: call.to_owned(),
 			errno: errno.parse().ok()?,
 			path: path.to_owned(),
+			target,
 			mode,
 			flags,
 		})

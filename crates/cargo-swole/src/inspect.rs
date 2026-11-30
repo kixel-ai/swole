@@ -1401,6 +1401,7 @@ mod tests {
 					codspeed: false,
 					rustflags: Default::default(),
 					build: Default::default(),
+					owned: Default::default(),
 				})
 				.into()
 		};
