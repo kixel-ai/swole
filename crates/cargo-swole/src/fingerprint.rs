@@ -55,7 +55,8 @@ impl Fingerprint {
 			.arg("--callgrind-out-file=/dev/null")
 			.arg(exe)
 			.arg(crate::PROBE)
-			.env("LD_PRELOAD", crate::preload::sim()?);
+			.env("LD_PRELOAD", crate::preload::sim()?)
+			.env_remove(crate::DEBUGINFOD);
 		let out = run(probe, "the CPU probe under Valgrind")?;
 		let log = std::str::from_utf8(&out.stderr).map_err(|_| "the CPU probe's Valgrind log is not UTF-8")?;
 		let loader =

@@ -703,6 +703,12 @@ fn valgrind(detail: Dump) -> Result<Command, String> {
 	Ok(command)
 }
 
+/// The variable that makes Valgrind run the host's `debuginfod-find` for each binary's debug info:
+/// a process `--trace-children` runs under the preload, so a host that sets it would enter every
+/// benchmark's environment hash with what libdebuginfod, OpenSSL and systemd read, and its launch
+/// would depend on the network. Every Valgrind launch removes it.
+const DEBUGINFOD: &str = "DEBUGINFOD_URLS";
+
 /// Resolves a relative Valgrind library override before a job changes directory.
 fn resolve_valgrind_lib(command: &mut Command) -> Result<(), String> {
 	const KEY: &str = "VALGRIND_LIB";
@@ -1590,11 +1596,13 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump) -> Result<Profil
 	resolve_valgrind_lib(&mut command)?;
 	// Set before the launch is padded, which then takes up whatever length the path has.
 	command.env(inputs::DIR, dir);
-	// With it set, Valgrind runs the host's `debuginfod-find` for the binary's debug info, a process
-	// that `--trace-children` runs under the preload, so a host that sets it enters every benchmark's
-	// environment hash with the variables libdebuginfod, OpenSSL and systemd read, and a count
-	// would depend on the network.
-	command.env_remove("DEBUGINFOD_URLS");
+	command.env_remove(DEBUGINFOD);
+	// A `--program`'s shell inherits swole's environment, whose counter settings are a native count's.
+	// Removed before the launch is padded, which they would otherwise leave shorter than it was sized.
+	command
+		.env_remove(perf::COUNTERS)
+		.env_remove(perf::INHERIT)
+		.env_remove(perf::ITERATIONS);
 	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	let file = |name: &str| {
 		std::fs::File::create(dir.join(name)).map_err(|e| format!("cannot create {}: {e}", dir.join(name).display()))
@@ -1613,11 +1621,7 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump) -> Result<Profil
 	if let Some(cwd) = command.get_current_dir() {
 		valgrind.current_dir(cwd);
 	}
-	let mut env = environment(&command, preload, label, true)?;
-	// A `--program`'s shell inherits swole's environment, whose counter settings are a native count's.
-	env.remove(OsStr::new(perf::COUNTERS));
-	env.remove(OsStr::new(perf::INHERIT));
-	env.remove(OsStr::new(perf::ITERATIONS));
+	let env = environment(&command, preload, label, true)?;
 	valgrind.env_clear().envs(env);
 	let status = valgrind.status().map_err(|e| format!("cannot run valgrind: {e}"))?;
 	if !status.success() {
