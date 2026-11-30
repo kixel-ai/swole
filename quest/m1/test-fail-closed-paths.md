@@ -11,6 +11,8 @@ Each path that fails a run instead of reporting an untrusted measurement has a t
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, `/quest-run`, picking [#80](https://github.com/kixel-ai/swole/pull/80)): ✅ keep this follow-up (rejected: drop).
+
 - Drive each from the process boundary it sits at where one exists (a fake harness script, a journal file the test owns, a stdout transcript); prove the test fails when its guard is removed, as the `valgrind_reads_no_options_from_its_environment_or_directory` test was.
 - Leave the `cores.rs` journal tests until the CPU-lease work lands, since it rewrites that file.
 
