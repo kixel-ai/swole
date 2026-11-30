@@ -115,9 +115,11 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 	// An empty side ran no benchmark process and therefore observed no benchmark libc.
 	if before.counts.is_empty() {
 		before.fingerprint = after.fingerprint.clone();
+		before.environment = after.environment.clone();
 		before.host = after.host.clone();
 	} else if after.counts.is_empty() {
 		after.fingerprint = before.fingerprint.clone();
+		after.environment = before.environment.clone();
 		after.host = before.host.clone();
 	}
 	let (rendered, order) = table(&before, &after, floors.as_deref())?;
@@ -768,10 +770,12 @@ fn table(
 	after: &Counts,
 	floors: Option<&noise::Floors>,
 ) -> Result<(String, Vec<(String, bool)>), String> {
-	if before.fingerprint != after.fingerprint {
+	// Both sides' rustflags may differ, as a change to the repository's configuration does, which
+	// is what a comparison measures; the environment may not.
+	if before.environment != after.environment {
 		return Err(format!(
 			"the base counted under fingerprint {} and the working tree under {}: their counts do not compare",
-			before.fingerprint, after.fingerprint
+			before.environment, after.environment
 		));
 	}
 	let names: BTreeSet<&String> = before.counts.keys().chain(after.counts.keys()).collect();
@@ -952,6 +956,7 @@ mod tests {
 	fn counts(fingerprint: &str, names: &[(&str, u64)]) -> Counts {
 		Counts {
 			fingerprint: fingerprint.to_owned(),
+			environment: fingerprint.to_owned(),
 			host: String::new(),
 			counts: names.iter().map(|(name, ir)| ((*name).to_owned(), *ir)).collect(),
 			spread: BTreeMap::new(),
@@ -1087,6 +1092,10 @@ mod tests {
 	fn refuses_two_fingerprints() {
 		let err = table(&counts("f", &[("a", 1)]), &counts("g", &[("a", 1)]), None).unwrap_err();
 		assert!(err.contains("do not compare"), "{err}");
+		// Two builds' rustflags are no other environment: the tree under test names the series.
+		let mut flagged = counts("f rustflags", &[("a", 1)]);
+		flagged.environment = "f".to_owned();
+		assert!(table(&counts("f", &[("a", 1)]), &flagged, None).is_ok());
 	}
 
 	fn strings(list: &[&str]) -> Vec<String> {
