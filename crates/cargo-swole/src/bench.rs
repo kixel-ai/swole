@@ -294,7 +294,8 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			});
 			// Every benchmark starts on the spread, so one that checks at setup that it may use the
 			// host's CPUs can, and narrows to the reserved CPU once its first call ran no other thread.
-			// A threaded one keeps the other cores, leased until it is timed and counted.
+			// A threaded one keeps the other cores, leased until it is timed and counted. The spread
+			// waits for a second CPU where other runs lease every other core, so it is never one.
 			let mut spreading = reservation
 				.as_ref()
 				.map(crate::cores::Reservation::spread)
