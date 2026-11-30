@@ -719,7 +719,8 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 			"system time" => ends(system),
 			_ => continue,
 		};
-		measure.spread = Some((per(least), per(most)));
+		// Held to the total's own mean, which the samples left out pull below their least.
+		measure.spread = Some((per(least).min(measure.value), per(most).max(measure.value)));
 	}
 	measures.extend(crate::diagnose::kernel_share(pairs));
 	// Over the harness's own wall clock, which none of swole's requests and replies add to.
@@ -2207,7 +2208,14 @@ mod tests {
 		let spread = |name: &str| measures.iter().find(|m| m.name == name).unwrap().spread;
 		// A sample the tick gave none of its user time bounds nothing a ratio over it could use.
 		assert_eq!(spread("user time"), Some((4.0, 10.0)));
+		let value = measures.iter().find(|m| m.name == "user time").unwrap().value;
+		assert!((4.0..=10.0).contains(&value), "{value}");
 		assert_eq!(spread("system time"), Some((3.0, 3.0)));
+		// The total's mean stays inside its own spread, where samples left out pull it below.
+		let mostly = [sample(0), sample(0), sample(9)];
+		let measures = usage(mostly.iter(), 1).unwrap();
+		let user = measures.iter().find(|m| m.name == "user time").unwrap();
+		assert_eq!((user.value, user.spread), (3.0, Some((3.0, 9.0))));
 		let none = [sample(0)];
 		let measures = usage(none.iter(), 1).unwrap();
 		assert_eq!(
