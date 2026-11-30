@@ -43,6 +43,13 @@ pub const HARNESS_TIME: &str = "SWOLE_TIME";
 /// The variable that has a harness target print its benchmarks' names without running any.
 const HARNESS_LIST: &str = "SWOLE_LIST";
 
+/// The variable passing a harness target the runner's crate version, which it refuses to run
+/// under unless it is its own.
+const HARNESS_VERSION: &str = "SWOLE_VERSION";
+
+/// What a harness target's listing prints before the crate version it was built with.
+const HARNESS_LISTED_VERSION: &str = "swole version ";
+
 /// What a target of CodSpeed's crates prints for each benchmark it ran unmeasured.
 const CODSPEED_CHECKED: &str = "Checked: ";
 
@@ -103,6 +110,7 @@ impl Launch {
 			.env_remove(HARNESS_LIST)
 			.env_remove("SWOLE_PROFILE")
 			.env("CODSPEED_CARGO_WORKSPACE_ROOT", root)
+			.env(HARNESS_VERSION, env!("CARGO_PKG_VERSION"))
 			// Only a native count sets them, on a job whose counters swole opened.
 			.env_remove(crate::perf::COUNTERS)
 			.env_remove(crate::perf::INHERIT)
@@ -1003,10 +1011,39 @@ fn ran(stdout: &str) -> Result<Option<(Harness, Vec<String>)>, String> {
 	let is_codspeed = !codspeed.is_empty() || (starts(CODSPEED_HARNESS) && starts(CODSPEED_SKIPPED));
 	match (harness.is_empty(), is_codspeed) {
 		(true, false) => Ok(None),
-		(false, false) => Ok(Some((Harness::Swole, harness))),
+		(false, false) => {
+			// The last, which the harness prints right before its names, after any line of a
+			// benchmark's own as its args evaluate.
+			same_release(
+				stdout
+					.lines()
+					.rev()
+					.find_map(|line| line.strip_prefix(HARNESS_LISTED_VERSION)),
+			)?;
+			Ok(Some((Harness::Swole, harness)))
+		}
 		(true, true) => Ok(Some((Harness::CodSpeed, codspeed))),
 		(false, true) => Err("it ran benchmarks through both swole and CodSpeed's crates".to_owned()),
 	}
+}
+
+/// Fails unless `harness`, the version a harness target's listing printed, is this runner's own:
+/// the protocol between them is private, and changes in any release.
+fn same_release(harness: Option<&str>) -> Result<(), String> {
+	let runner = env!("CARGO_PKG_VERSION");
+	let (harness, install) = match harness {
+		Some(harness) if harness == runner => return Ok(()),
+		Some(harness) => (format!("swole's harness {harness}"), harness),
+		None => (
+			"a swole harness that predates the check, which prints no version,".to_owned(),
+			"<the swole version Cargo.lock holds>",
+		),
+	};
+	Err(format!(
+		"it was built with {harness} but swole {runner} runs it, and the two must come from the same release: \
+		 change the workspace's `swole` requirement to \"={runner}\" (`cargo update -p swole` cannot move an exact \
+		 pin), or install the runner it was built for with `cargo install cargo-swole --version {install}`"
+	))
 }
 
 #[cfg(test)]
@@ -1052,20 +1089,30 @@ mod tests {
 		let (harness, names) = ran(out).unwrap().unwrap();
 		assert_eq!(harness, Harness::CodSpeed);
 		assert_eq!(names, ["benches/a.rs::g::f[1]", "benches/a.rs::g::h"]);
-		let out = "a benchmark's own line\nswole ran benches/a.rs::f[1]\nswole ran benches/a.rs::m::g\nlast time swole ran this benchmark\n";
-		let (harness, names) = ran(out).unwrap().unwrap();
+		let version = format!("\nswole version {}\n", env!("CARGO_PKG_VERSION"));
+		let out = format!(
+			"a benchmark's own line{version}swole ran benches/a.rs::f[1]\nswole ran benches/a.rs::m::g\nlast time swole ran this benchmark\n"
+		);
+		let (harness, names) = ran(&out).unwrap().unwrap();
 		assert_eq!(harness, Harness::Swole);
 		assert_eq!(names, ["benches/a.rs::f[1]", "benches/a.rs::m::g"]);
 		assert_eq!(ran("Harness: codspeed-criterion-compat v6.0.0\n").unwrap(), None);
 		let skipped = "Harness: codspeed-criterion-compat v6.0.0\nSkipping: benches/a.rs::c (CodSpeed doesn't support custom iterations)\n";
 		assert_eq!(ran(skipped).unwrap(), Some((Harness::CodSpeed, Vec::new())));
-		let own = "Skipping: a warm-up\nswole ran benches/a.rs::f\n";
+		let own = format!("Skipping: a warm-up{version}swole ran benches/a.rs::f\n");
 		assert_eq!(
-			ran(own).unwrap(),
+			ran(&own).unwrap(),
 			Some((Harness::Swole, vec!["benches/a.rs::f".to_owned()]))
 		);
 		let both = "swole ran benches/a.rs::f\nChecked: benches/a.rs::g\n";
 		assert!(ran(both).unwrap_err().contains("both"));
+		let old = ran("swole ran benches/a.rs::f\n").unwrap_err();
+		assert!(old.contains("predates"), "{old}");
+		let other = ran("swole version 0.0.1\nswole ran benches/a.rs::f\n").unwrap_err();
+		// A benchmark's own line that looks like the record comes before the harness's.
+		let own = format!("swole version 0.0.1{version}swole ran benches/a.rs::f\n");
+		assert!(ran(&own).is_ok());
+		assert!(other.contains("--version 0.0.1"), "{other}");
 	}
 
 	#[test]
