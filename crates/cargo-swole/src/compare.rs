@@ -75,9 +75,7 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 		after.host = before.host.clone();
 	}
 	let (rendered, order) = table(&before, &after)?;
-	if mode == Mode::Quick {
-		eprintln!("swole: fingerprint {}", after.fingerprint);
-	}
+	eprintln!("swole: fingerprint {}", after.fingerprint);
 	print!("{rendered}");
 	let mut threaded = Counts::none(&counter);
 	threaded.threaded = before.threaded.union(&after.threaded).cloned().collect();
@@ -665,7 +663,7 @@ fn checkout(top: &Path, tree: &Path, sha: &str) -> Result<(), String> {
 }
 
 /// Runs git in `dir`, returning its trimmed stdout.
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 	let out = Command::new("git")
 		.args(args)
 		.current_dir(dir)

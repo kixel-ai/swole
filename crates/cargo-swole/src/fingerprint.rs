@@ -10,11 +10,20 @@
 
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
+#[path = "../mapped_libc.rs"]
+mod mapped_libc;
+
 /// The inputs of a fingerprint, and its label.
+#[derive(Clone)]
 pub struct Fingerprint {
 	pub arch: &'static str,
 	/// `valgrind --version`.
 	pub valgrind: String,
+	/// The directory Valgrind adds to the guest's `LD_PRELOAD`, as spelled in that environment.
+	pub valgrind_dir: String,
+	/// The libc build mapped in the benchmark processes.
+	pub libc: String,
 	/// `GLIBC_TUNABLES` as the benchmarks inherit it, when set.
 	pub tunables: Option<String>,
 	/// What the CPU identifies as under Valgrind, one line a leaf.
@@ -41,24 +50,45 @@ impl Fingerprint {
 		)?;
 		let exe = crate::perf::helper()?;
 		let mut probe = crate::valgrind(crate::Dump::Function)?;
-		probe.arg("--callgrind-out-file=/dev/null").arg(exe).arg(crate::PROBE);
-		let cpu = output(&mut probe, "the CPU probe under Valgrind")?;
+		crate::resolve_valgrind_lib(&mut probe)?;
+		let probe = probe
+			.arg("--callgrind-out-file=/dev/null")
+			.arg(exe)
+			.arg(crate::PROBE)
+			.env("LD_PRELOAD", crate::preload::sim()?);
+		let out = run(probe, "the CPU probe under Valgrind")?;
+		let log = std::str::from_utf8(&out.stderr).map_err(|_| "the CPU probe's Valgrind log is not UTF-8")?;
+		let loader =
+			crate::preload::Loader::parse(log).map_err(|why| format!("the CPU probe under Valgrind: {why}"))?;
+		let cpu =
+			String::from_utf8(out.stdout).map_err(|_| "the CPU probe under Valgrind printed something not UTF-8")?;
 		Ok(Self {
 			arch,
 			valgrind: version.trim().to_owned(),
+			valgrind_dir: loader.valgrind,
+			libc: loader.libc,
 			tunables: std::env::var("GLIBC_TUNABLES").ok(),
 			cpu,
-			preload: crate::preload::hash(),
+			preload: crate::preload::sim_hash(),
 			simulation: simulation(),
 		})
+	}
+
+	/// Uses the libc recorded by the benchmarks in place of the probe's own.
+	pub fn with_libc(&self, libc: String) -> Self {
+		let mut updated = self.clone();
+		updated.libc = libc;
+		updated
 	}
 
 	/// Every input, a line each, but the CPU's, a line a leaf.
 	pub fn describe(&self) -> String {
 		format!(
-			"arch: {}\nvalgrind: {}\nGLIBC_TUNABLES: {}\npreload: {}\nsimulation: {}\ncpu:\n{}",
+			"arch: {}\nvalgrind: {}\nvalgrind library directory: {}\nlibc: {}\nGLIBC_TUNABLES: {}\npreload: {}\nsimulation: {}\ncpu:\n{}",
 			self.arch,
 			self.valgrind,
+			self.valgrind_dir,
+			self.libc,
 			self.tunables.as_deref().unwrap_or("(unset)"),
 			self.preload,
 			self.simulation,
@@ -71,6 +101,8 @@ impl Fingerprint {
 		let mut hash = Fnv::default();
 		hash.write(self.arch);
 		hash.write(&self.valgrind);
+		hash.write(&self.valgrind_dir);
+		hash.write(&self.libc);
 		match &self.tunables {
 			Some(tunables) => hash.write(&format!("GLIBC_TUNABLES={tunables}")),
 			None => hash.write("GLIBC_TUNABLES unset"),
@@ -176,187 +208,16 @@ GLIBC_TUNABLES: {}
 	}
 }
 
-/// The mapped libc on Linux, read directly from its in-memory ELF `NT_GNU_BUILD_ID` note (plus
-/// `gnu_get_libc_version()` when on glibc), so counts never collide across different libc builds
-/// or race with on-disk package updates.
+/// The runner's own mapped libc, for the native host probe.
 #[cfg(target_os = "linux")]
 fn libc() -> Result<Option<String>, String> {
-	use std::ffi::{CStr, c_char, c_int, c_void};
-	use std::fmt::Write as _;
-
-	#[cfg(target_pointer_width = "64")]
-	#[repr(C)]
-	struct Phdr {
-		p_type: u32,
-		p_flags: u32,
-		p_offset: u64,
-		p_vaddr: u64,
-		p_paddr: u64,
-		p_filesz: u64,
-		p_memsz: u64,
-		p_align: u64,
-	}
-	#[cfg(target_pointer_width = "32")]
-	#[repr(C)]
-	struct Phdr {
-		p_type: u32,
-		p_offset: u32,
-		p_vaddr: u32,
-		p_paddr: u32,
-		p_filesz: u32,
-		p_memsz: u32,
-		p_flags: u32,
-		p_align: u32,
-	}
-	#[repr(C)]
-	struct DlPhdrInfo {
-		dlpi_addr: usize,
-		dlpi_name: *const c_char,
-		dlpi_phdr: *const Phdr,
-		dlpi_phnum: u16,
-	}
-	unsafe extern "C" {
-		fn getpid() -> i32;
-		fn dl_iterate_phdr(
-			callback: unsafe extern "C" fn(*mut DlPhdrInfo, usize, *mut c_void) -> c_int,
-			data: *mut c_void,
-		) -> c_int;
-		#[cfg(target_env = "gnu")]
-		fn gnu_get_libc_version() -> *const c_char;
-	}
-
-	const PT_LOAD: u32 = 1;
-	const PT_NOTE: u32 = 4;
-	const NT_GNU_BUILD_ID: u32 = 3;
-
-	fn align_up(value: usize, align: usize) -> Option<usize> {
-		let mask = align.checked_sub(1)?;
-		value.checked_add(mask).map(|v| v & !mask)
-	}
-
-	struct State {
-		target: usize,
-		own: usize,
-		result: Option<Result<String, &'static str>>,
-	}
-
-	unsafe extern "C" fn visit(info: *mut DlPhdrInfo, _size: usize, data: *mut c_void) -> c_int {
-		// SAFETY: `dl_iterate_phdr` passes valid `info` and our `State` pointer.
-		let info = unsafe { &*info };
-		let state = unsafe { &mut *(data as *mut State) };
-		if info.dlpi_phdr.is_null() || info.dlpi_phnum == 0 {
-			return 0;
-		}
-		// SAFETY: `dlpi_phdr` points to `dlpi_phnum` ELF program headers.
-		let phdrs = unsafe { std::slice::from_raw_parts(info.dlpi_phdr, usize::from(info.dlpi_phnum)) };
-		let contains = |addr: usize| {
-			phdrs.iter().any(|p| {
-				if p.p_type != PT_LOAD || p.p_memsz == 0 {
-					return false;
-				}
-				let start = info.dlpi_addr.wrapping_add(p.p_vaddr as usize);
-				let end = start.saturating_add(p.p_memsz as usize);
-				addr >= start && addr < end
-			})
-		};
-		if !contains(state.target) {
-			return 0;
-		}
-		if contains(state.own) {
-			state.result = Some(Ok("static".to_owned()));
-			return 1;
-		}
-		for p in phdrs {
-			if p.p_type != PT_NOTE || p.p_memsz < 12 {
-				continue;
-			}
-			let note_vaddr = p.p_vaddr as usize;
-			let note_len = p.p_memsz as usize;
-			let Some(note_end_vaddr) = note_vaddr.checked_add(note_len) else {
-				continue;
-			};
-			let mapped = phdrs.iter().any(|load| {
-				load.p_type == PT_LOAD
-					&& note_vaddr >= load.p_vaddr as usize
-					&& note_end_vaddr <= (load.p_vaddr as usize).saturating_add(load.p_memsz as usize)
-			});
-			if !mapped {
-				continue;
-			}
-			let note_ptr = info.dlpi_addr.wrapping_add(note_vaddr) as *const u8;
-			if note_ptr.is_null() {
-				continue;
-			}
-			// SAFETY: the `PT_NOTE` segment lies within a mapped `PT_LOAD` segment of this loaded image.
-			let bytes = unsafe { std::slice::from_raw_parts(note_ptr, note_len) };
-			let align = if p.p_align == 8 { 8usize } else { 4usize };
-			let mut offset = 0usize;
-			while let Some(header) = bytes.get(offset..offset + 12) {
-				let namesz = u32::from_ne_bytes(header[0..4].try_into().expect("4 bytes")) as usize;
-				let descsz = u32::from_ne_bytes(header[4..8].try_into().expect("4 bytes")) as usize;
-				let ntype = u32::from_ne_bytes(header[8..12].try_into().expect("4 bytes"));
-				let Some(name_start) = offset.checked_add(12) else {
-					break;
-				};
-				let Some(name_end) = name_start.checked_add(namesz) else {
-					break;
-				};
-				let Some(desc_start) = align_up(name_end, align) else {
-					break;
-				};
-				let Some(desc_end) = desc_start.checked_add(descsz) else {
-					break;
-				};
-				if desc_end > bytes.len() {
-					break;
-				}
-				if ntype == NT_GNU_BUILD_ID && &bytes[name_start..name_end] == b"GNU\0" && descsz > 0 {
-					let mut hex = String::with_capacity(descsz * 2);
-					for &byte in &bytes[desc_start..desc_end] {
-						let _ = write!(hex, "{byte:02x}");
-					}
-					state.result = Some(Ok(format!("build-id {hex}")));
-					return 1;
-				}
-				let Some(next) = align_up(desc_end, align) else {
-					break;
-				};
-				if next <= offset {
-					break;
-				}
-				offset = next;
-			}
-		}
-		state.result = Some(Err("mapped libc image has no GNU build ID"));
-		1
-	}
-
-	let mut state = State {
-		target: getpid as *const () as usize,
-		own: libc as *const () as usize,
-		result: None,
-	};
-	// SAFETY: `visit` reads only valid program headers and writes into `state`.
-	unsafe {
-		dl_iterate_phdr(visit, (&mut state as *mut State).cast());
-	}
-	let id = match state.result {
-		Some(Ok(id)) => id,
-		Some(Err(why)) => return Err(format!("cannot identify mapped libc: {why}")),
-		None => return Err("cannot identify mapped libc: getpid not found in any loaded image".to_owned()),
-	};
-	if id == "static" {
-		return Ok(Some(id));
-	}
-	#[cfg(target_env = "gnu")]
-	{
-		// SAFETY: `gnu_get_libc_version` returns a static NUL-terminated string.
-		let ver = unsafe { CStr::from_ptr(gnu_get_libc_version()) }.to_string_lossy();
-		if !ver.is_empty() && !ver.chars().any(char::is_whitespace) {
-			return Ok(Some(format!("glibc {ver} ({id})")));
-		}
-	}
-	Ok(Some(id))
+	let mut id = Vec::new();
+	mapped_libc::read(&mut |part| {
+		id.extend_from_slice(part);
+		true
+	})
+	.map_err(|why| format!("cannot identify mapped libc: {why}"))?;
+	Ok(Some(String::from_utf8(id).expect("the libc identity is ASCII")))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -474,6 +335,11 @@ fn model() -> Result<String, String> {
 
 /// Runs `command`, returning its stdout, or failing with its stderr.
 fn output(command: &mut Command, what: &str) -> Result<String, String> {
+	let out = run(command, what)?;
+	String::from_utf8(out.stdout).map_err(|_| format!("{what} printed something not UTF-8"))
+}
+
+fn run(command: &mut Command, what: &str) -> Result<std::process::Output, String> {
 	let out = command.output().map_err(|e| format!("cannot run {what}: {e}"))?;
 	if !out.status.success() {
 		return Err(format!(
@@ -482,7 +348,7 @@ fn output(command: &mut Command, what: &str) -> Result<String, String> {
 			String::from_utf8_lossy(&out.stderr)
 		));
 	}
-	String::from_utf8(out.stdout).map_err(|_| format!("{what} printed something not UTF-8"))
+	Ok(out)
 }
 
 /// The CPU's identification, every CPUID leaf and its first 16 subleaves, one line each,
@@ -556,24 +422,29 @@ impl Fnv {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	fn fingerprint() -> Fingerprint {
+impl Fingerprint {
+	pub fn fixture() -> Self {
 		Fingerprint {
 			arch: "x86_64",
 			valgrind: "valgrind-3.27.1".to_owned(),
+			valgrind_dir: "/usr/libexec/valgrind".to_owned(),
+			libc: "glibc 2.44 (build-id ab01)".to_owned(),
 			tunables: None,
 			cpu: "00000000.0 0000000d 756e6547 6c65746e 49656e69\n".to_owned(),
 			preload: "0123456789ab".to_owned(),
 			simulation: simulation(),
 		}
 	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
 
 	#[test]
 	fn the_label_names_the_architecture_and_is_stable() {
-		let label = fingerprint().label();
-		assert_eq!(label, fingerprint().label());
+		let label = Fingerprint::fixture().label();
+		assert_eq!(label, Fingerprint::fixture().label());
 		assert!(
 			label.starts_with("x86_64-") && label.len() == "x86_64-".len() + 12,
 			"{label}"
@@ -582,18 +453,22 @@ mod tests {
 
 	#[test]
 	fn every_input_moves_the_label() {
-		let base = fingerprint().label();
-		let mut tuned = fingerprint();
+		let base = Fingerprint::fixture().label();
+		let mut tuned = Fingerprint::fixture();
 		tuned.tunables = Some(String::new());
-		let mut other = fingerprint();
+		let mut other = Fingerprint::fixture();
 		other.valgrind = "valgrind-3.28.0".to_owned();
-		let mut cpu = fingerprint();
+		let mut relocated = Fingerprint::fixture();
+		relocated.valgrind_dir = "/opt/libexec/valgrind".to_owned();
+		let mut libc = Fingerprint::fixture();
+		libc.libc = "glibc 2.44 (build-id ab02)".to_owned();
+		let mut cpu = Fingerprint::fixture();
 		cpu.cpu.push('\n');
-		let mut preload = fingerprint();
+		let mut preload = Fingerprint::fixture();
 		preload.preload = "ba9876543210".to_owned();
-		let mut simulated = fingerprint();
+		let mut simulated = Fingerprint::fixture();
 		simulated.simulation = simulation().replace("--LL=8388608", "--LL=16777216");
-		for changed in [tuned, other, cpu, preload, simulated] {
+		for changed in [tuned, other, relocated, libc, cpu, preload, simulated] {
 			assert_ne!(changed.label(), base);
 		}
 	}
