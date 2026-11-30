@@ -6,6 +6,8 @@
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, `/quest-run`, picking [#74](https://github.com/kixel-ai/swole/pull/74)): ✅ keep this follow-up (rejected: drop).
+
 - Found while landing the profile-long-calls quest, which touches neither: both fail the same on main.
 - `counts_with_perf_counters_what_valgrind_does` in `crates/cargo-swole/tests/run.rs` finds `spawned[1000]` at 12558 instructions natively against 13034 under Valgrind.
 - `hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count`, also in `tests/run.rs`, compares a report that differs from the expected one.
