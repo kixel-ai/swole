@@ -48,8 +48,8 @@ jobs:
           path: *cargo-paths
           key: ${{ steps.cargo.outputs.cache-primary-key }}
 
-  # Much of swole is Linux's alone, so code dead on macOS fails its lint there, which the
-  # merge queue's Linux run cannot see.
+  # Much of swole is Linux's alone, so code dead on macOS fails its lint there, which the Linux
+  # `just ci` before each push cannot see; a macOS-only failure surfaces here, after landing.
   macos:
     runs-on: macos-15
     timeout-minutes: 30

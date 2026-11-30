@@ -469,7 +469,7 @@ use perf::Counters;
 /// How many threads swole's preload, or on macOS its interposer, saw the process start, when it
 /// loaded: a thread a case starts and joins within its call is gone before the case's end can list
 /// it.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn started() -> Option<u64> {
 	static STARTED: std::sync::OnceLock<Option<extern "C" fn() -> u64>> = std::sync::OnceLock::new();
 	let started = *STARTED.get_or_init(|| {
@@ -481,7 +481,7 @@ fn started() -> Option<u64> {
 }
 
 /// Elsewhere swole preloads nothing.
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn started() -> Option<u64> {
 	None
 }
