@@ -1393,10 +1393,11 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 	}
 }
 
-/// The path outside every checkout, the build, and the Nix store that `reader`'s `host` benchmark
-/// stats, one for each test process.
+/// The path outside every checkout, the build, the Nix store, and the temporary directories that
+/// `reader`'s `host` benchmark stats, one for each test process, in the home directory.
 fn host_path() -> PathBuf {
-	std::env::temp_dir().join(format!("swole-envfp-host-{}", std::process::id()))
+	let home = std::env::var_os("HOME").expect("the test toggles a path in HOME");
+	Path::new(&home).join(format!(".swole-envfp-host-{}", std::process::id()))
 }
 
 /// A workspace whose benchmarks read the environment and a file: `branch` runs as many

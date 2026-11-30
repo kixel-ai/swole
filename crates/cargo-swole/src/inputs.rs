@@ -8,7 +8,7 @@
 //! with the host.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
@@ -76,16 +76,22 @@ fn scripted(name: &str) -> bool {
 /// Whether `path` is the process's look at itself, as the harness's thread count is, not a read
 /// of the host.
 fn own(path: &str) -> bool {
-	path.starts_with("/proc/self/") || path.starts_with("/proc/thread-self/")
+	["/proc/self", "/proc/thread-self"].iter().any(|own| {
+		path.strip_prefix(own)
+			.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+	})
 }
 
 /// Whether `path` belongs to the run or the build, not the host, so no series may name it: the
-/// Nix store, whose paths name the shell's derivations; another process's `/proc/<pid>`; and the
-/// cgroup hierarchy, whose slice and scope the launch picked, such as the
-/// `quest-gate-<uuid>.scope` that `std::thread::available_parallelism` reads `cpu.max` under.
+/// Nix store, whose paths name the shell's derivations; the temporary directories, whose files a
+/// setup names afresh each run; another process's `/proc/<pid>`; and the cgroup hierarchy,
+/// whose slice and scope the launch picked, such as the `quest-gate-<uuid>.scope` that
+/// `std::thread::available_parallelism` reads `cpu.max` under.
 fn launch_path(path: &Path) -> bool {
 	path.starts_with("/nix/store")
 		|| path.starts_with("/sys/fs/cgroup")
+		|| ["/tmp", "/var/tmp", "/dev/shm"].iter().any(|dir| path.starts_with(dir))
+		|| path.starts_with(std::env::temp_dir())
 		|| path
 			.strip_prefix("/proc")
 			.ok()
@@ -262,7 +268,18 @@ impl Trace {
 	/// out are paths under `outside`, the checkout and what the build wrote, and those the launch
 	/// picked (`launch_path`), which another host with the same shell would not share.
 	pub fn host(&self, outside: &[&Path]) -> BTreeSet<String> {
-		let ours = |path: &Path| launch_path(path) || outside.iter().any(|root| path.starts_with(root));
+		// A path reaching its directory by `..` is judged where it lands, not where it starts.
+		let ours = |path: &str| {
+			let mut clean = PathBuf::new();
+			for part in Path::new(path).components() {
+				if part == Component::ParentDir {
+					clean.pop();
+				} else {
+					clean.push(part);
+				}
+			}
+			launch_path(&clean) || outside.iter().any(|root| clean.starts_with(root))
+		};
 		self.files
 			.iter()
 			.filter_map(|line| {
@@ -270,13 +287,21 @@ impl Trace {
 				let Some(entry) = Entry::parse(line) else {
 					return Some(line.clone());
 				};
-				if ours(Path::new(&entry.path)) {
+				// A call that stands for a process or a socket, not a path, which only reuse refuses.
+				if ours(&entry.path)
+					|| ["fork", "posix_spawn", "posix_spawnp", "system", "popen", "socket"]
+						.contains(&entry.call.as_str())
+				{
 					return None;
 				}
 				let mut host = format!("{} {} {}", entry.call, entry.errno, entry.path);
 				// A target the shell or the build owns moves with them, as `/etc`'s links into the Nix
 				// store do with each generation.
-				if let Some(target) = entry.target.filter(|target| !ours(Path::new(target))) {
+				if let Some(target) = entry.target.filter(|target| {
+					// A relative target is relative to its link's directory.
+					let linked = Path::new(&entry.path).parent().unwrap_or(Path::new("/")).join(target);
+					!ours(&linked.to_string_lossy())
+				}) {
 					host += &format!(" -> {target}");
 				}
 				Some(host)
@@ -387,6 +412,9 @@ pub struct Units {
 	copied: BTreeSet<(String, PathBuf)>,
 	/// Each directory rustc wrote a unit to, under Cargo's build directory, wherever that is.
 	dirs: BTreeSet<PathBuf>,
+	/// Each package's directory, where `CARGO_MANIFEST_DIR` points a benchmark at its fixtures:
+	/// a path dependency beside the workspace, or a registry or git source under Cargo's home.
+	packages: BTreeSet<PathBuf>,
 }
 
 impl Units {
@@ -402,6 +430,12 @@ impl Units {
 					.first()
 					.and_then(Value::as_str)
 					.ok_or("cargo reported an artifact without filenames")?;
+				if let Some(dir) = message["manifest_path"]
+					.as_str()
+					.and_then(|path| Path::new(path).parent())
+				{
+					self.packages.insert(dir.to_owned());
+				}
 				for name in filenames.iter().filter_map(Value::as_str) {
 					if let Some(dir) = Path::new(name).parent()
 						&& dir.file_name().is_some_and(|dir| dir == "deps")
@@ -441,13 +475,16 @@ impl Units {
 		Ok(())
 	}
 
-	/// The directories the build wrote its units under, each the one above a `deps` directory: the
-	/// profile's, holding its `build` scripts' `OUT_DIR`s and `examples` too, wherever Cargo put it.
+	/// The directories the build owns: those it wrote its units under, each the one above a `deps`
+	/// directory (the profile's, holding its `build` scripts' `OUT_DIR`s and `examples` too,
+	/// wherever Cargo put it), and its packages', each also as it resolves through a symlink.
 	pub fn outputs(&self) -> BTreeSet<PathBuf> {
 		self.dirs
 			.iter()
 			.filter_map(|dir| dir.parent())
-			.map(Path::to_owned)
+			.chain(self.packages.iter().map(PathBuf::as_path))
+			.flat_map(|dir| [Some(dir.to_owned()), dir.canonicalize().ok()])
+			.flatten()
 			.collect()
 	}
 
@@ -739,6 +776,23 @@ mod tests {
 		);
 		assert_eq!(host("setup open 0 0 /a/x\n").hash(), None);
 		assert_eq!(host("setup open 0 0 /a/x\n"), host("setup open 0 0 /b/y\n"));
+		// What a run names afresh, or reaches by `..` into the checkout, or only stands for a
+		// process or a socket, is no host path.
+		for line in [
+			"setup open 0 0 /tmp/.tmpAbC123 r\n",
+			"setup readlink 0 0 /proc/self -> 4242\n",
+			"setup readlink 0 0 /proc/thread-self -> 4242/task/4243\n",
+			"setup socket 0 0 /\n",
+			"setup fork 0 0 /\n",
+			"setup statx 2 0 /a/sub/../../a/x\n",
+		] {
+			assert_eq!(host(line).hash(), None, "{line}");
+		}
+		// A relative link target into the store is dropped as an absolute one is.
+		assert_eq!(
+			host("setup readlink 0 0 /etc/static ../nix/store/abc-etc/etc\n"),
+			host("setup readlink 0 0 /etc/static /nix/store/abc-etc/etc\n")
+		);
 	}
 
 	#[test]
@@ -830,6 +884,14 @@ mod tests {
 			units.outputs(),
 			BTreeSet::from([PathBuf::from("/t/x/release"), PathBuf::from("/ext/target/debug")])
 		);
+		// A package's directory, wherever it is, is the build's too.
+		units
+			.note(&serde_json::json!({
+				"reason": "compiler-artifact", "package_id": "p", "filenames": ["/t/x/release/deps/d-0d"],
+				"manifest_path": "/home/u/foo/Cargo.toml",
+			}))
+			.unwrap();
+		assert!(units.outputs().contains(Path::new("/home/u/foo")));
 	}
 
 	#[test]
