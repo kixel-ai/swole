@@ -274,6 +274,15 @@ impl Floors {
 					head.fingerprint, next.fingerprint
 				));
 			}
+			// A recount that read another variable or host path counted other work, which no draw of
+			// this series may hold.
+			if let Some(name) = names.iter().find(|name| next.label(name) != head.label(name)) {
+				return Err(format!(
+					"{name} counted under series {} and then under {}: its counts do not compare, so no noise floor learns from them",
+					head.label(name),
+					next.label(name)
+				));
+			}
 			if next.counts.keys().ne(names.iter()) {
 				return Err(
 					"the working tree counted other benchmarks the second time than the first: no noise floor learns from them"
@@ -618,6 +627,7 @@ mod tests {
 		let value = measures[0].value as u64;
 		Counts {
 			fingerprint: "f".to_owned(),
+			environment: "f".to_owned(),
 			host: String::new(),
 			counts: BTreeMap::from([("b".to_owned(), value)]),
 			spread: BTreeMap::new(),
@@ -699,6 +709,26 @@ mod tests {
 		assert!(floors.verdicts("b", &head, &base).any(|(_, verdict)| verdict.moved));
 		// A benchmark one side did not run is no change of the counter.
 		assert!(floors.verdicts("b", &[], &head).next().is_none());
+	}
+
+	#[test]
+	fn a_recount_that_read_another_host_path_is_no_draw_of_the_series() {
+		let head = counted(pass(1000.0), false);
+		let err = Floors::default()
+			.draw(&head, |_| {
+				let mut next = counted(pass(1000.0), false);
+				let host = BTreeSet::from(["statx 0 /run/feed-ready".to_owned()]);
+				next.env.insert(
+					"b".to_owned(),
+					crate::inputs::Env {
+						host,
+						..Default::default()
+					},
+				);
+				Ok(next)
+			})
+			.unwrap_err();
+		assert!(err.contains("do not compare"), "{err}");
 	}
 
 	#[test]

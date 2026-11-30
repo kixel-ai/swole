@@ -651,6 +651,67 @@ fn carries_recorded_counts_through_sim_and_quick() {
 	}
 }
 
+/// The fingerprint a `sim` of the harness's fixture counted under, built with `RUSTFLAGS` and
+/// `--config`s as given, in a target directory of its own so another test's build is not rebuilt.
+fn fingerprint_of(rustflags: Option<&str>, config: &[&str]) -> String {
+	let mut command = target("fixture", &["sim"]);
+	command.env(
+		"CARGO_TARGET_DIR",
+		Path::new(env!("CARGO_TARGET_TMPDIR")).join("rustflags-target"),
+	);
+	// No flags from this host's own environment or Cargo home, so only the ones given count: a
+	// home of links to the real one's crates, without its configuration.
+	let real = std::env::var_os("CARGO_HOME")
+		.map(PathBuf::from)
+		.unwrap_or_else(|| Path::new(&std::env::var_os("HOME").unwrap()).join(".cargo"));
+	let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rustflags-cargo-home");
+	std::fs::create_dir_all(&home).unwrap();
+	for entry in std::fs::read_dir(&real).into_iter().flatten().flatten() {
+		let name = entry.file_name();
+		if name != "config" && name != "config.toml" && !home.join(&name).exists() {
+			std::os::unix::fs::symlink(entry.path(), home.join(&name)).unwrap();
+		}
+	}
+	command
+		.env("CARGO_HOME", &home)
+		.env_remove("CARGO_ENCODED_RUSTFLAGS")
+		.env_remove("RUSTFLAGS");
+	if let Some(rustflags) = rustflags {
+		command.env("RUSTFLAGS", rustflags);
+	}
+	for config in config {
+		command.args(["--config", config]);
+	}
+	let out = command.output().unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	let line = err
+		.lines()
+		.find_map(|line| line.strip_prefix("swole: fingerprint "))
+		.unwrap();
+	line.to_owned()
+}
+
+#[test]
+fn counts_the_rustflags_a_build_was_given_in_another_series() {
+	let host = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["fingerprint", "sim"])
+		.output()
+		.unwrap();
+	let host = String::from_utf8(host.stdout).unwrap().trim().to_owned();
+	// A build with none is the host's alone.
+	let none = fingerprint_of(None, &[]);
+	assert_eq!(none, host);
+	// Flags from the environment, and the same flags from Cargo's configuration, are one series
+	// that is not the host's; other flags are another.
+	let env = fingerprint_of(Some("--cfg=swole_a"), &[]);
+	let config = fingerprint_of(None, &["build.rustflags=['--cfg=swole_a']"]);
+	let other = fingerprint_of(None, &["build.rustflags=['--cfg=swole_b']"]);
+	assert_ne!(env, none);
+	assert_eq!(env, config);
+	assert_ne!(other, env);
+}
+
 #[test]
 fn counts_each_harness_benchmark_alone_without_its_setup() {
 	let dir = scratch("harness");
@@ -731,7 +792,7 @@ fn counts_each_harness_benchmark_alone_without_its_setup() {
 			"sized[4000]",
 			"slept",
 			"spawned[100000]",
-			"spawned[1000]",
+			"spawned[10000]",
 			"stepped",
 			"timed",
 			"unstable[1000]",
@@ -844,7 +905,7 @@ fn rows(stdout: &[u8]) -> impl Iterator<Item = (String, u64, bool)> {
 }
 
 /// The fixture's benchmarks that run another thread.
-const THREADED: [&str; 3] = ["handed", "spawned[100000]", "spawned[1000]"];
+const THREADED: [&str; 3] = ["handed", "spawned[100000]", "spawned[10000]"];
 
 /// A file naming each of the fixture's benchmarks that runs no other thread, one a line.
 fn single_threaded(dir: &Path) -> PathBuf {
@@ -1393,11 +1454,19 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 	}
 }
 
+/// The path outside every checkout, the build, the Nix store, and the temporary directories that
+/// `reader`'s `host` benchmark stats, one for each test process, in the home directory.
+fn host_path() -> PathBuf {
+	let home = std::env::var_os("HOME").expect("the test toggles a path in HOME");
+	Path::new(&home).join(format!(".swole-envfp-host-{}", std::process::id()))
+}
+
 /// A workspace whose benchmarks read the environment and a file: `branch` runs as many
 /// iterations as a variable read in its setup and one compiled in with `option_env!` have bytes,
 /// `file` reads a fixture in its setup, and `plain` reads nothing of its own but a path its build
 /// script made; its build script reruns on `ENVFP_BUILD`. Its `inside` target reads a variable and
-/// stats a path inside each call, and reads a variable inside its first call alone.
+/// stats a path inside each call, and reads a variable inside its first call alone. Its `host`
+/// target stats [`host_path`] in its setup.
 fn reader(repo: &Path) {
 	let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../swole");
 	std::fs::create_dir_all(repo.join("a/benches")).unwrap();
@@ -1416,12 +1485,39 @@ fn reader(repo: &Path) {
 		repo.join("a/Cargo.toml"),
 		format!(
 			"[package]\nname = \"a\"\nedition = \"2024\"\n\n[dev-dependencies]\nswole = {{ path = {harness:?} }}\n\n\
-			 [[bench]]\nname = \"e\"\nharness = false\n\n[[bench]]\nname = \"inside\"\nharness = false\n"
+			 [[bench]]\nname = \"e\"\nharness = false\n\n[[bench]]\nname = \"inside\"\nharness = false\n\n\
+			 [[bench]]\nname = \"host\"\nharness = false\n"
 		),
 	)
 	.unwrap();
 	std::fs::write(repo.join("a/src/lib.rs"), "").unwrap();
 	std::fs::write(repo.join("a/fixture.bin"), [7u8; 64]).unwrap();
+	std::fs::write(repo.join("root.txt"), "root").unwrap();
+	std::fs::write(repo.join("a/host-path.txt"), host_path().to_str().unwrap()).unwrap();
+	std::fs::write(
+		repo.join("a/benches/host.rs"),
+		r#"use std::hint::black_box;
+
+/// Whether the host has the path the checkout names, which no checkout holds. The workspace's
+/// own file, above the package, is the checkout's too, wherever swole runs.
+fn probe() -> bool {
+	let package = std::env::current_dir().unwrap();
+	std::fs::read(package.parent().unwrap().join("root.txt")).unwrap();
+	let path = std::fs::read_to_string("host-path.txt").unwrap();
+	std::path::Path::new(path.trim()).exists()
+}
+
+#[swole::bench(setup = probe)]
+fn host(_: &bool) -> u64 {
+	(0..1000u64).map(black_box).sum()
+}
+
+fn main() {
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
 	std::fs::write(
 		repo.join("a/build.rs"),
 		"fn main() {\n\tprintln!(\"cargo::rerun-if-env-changed=ENVFP_BUILD\");\n\t\
@@ -1579,6 +1675,30 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 		let head = |report: &serde_json::Value| report["benchmarks"][format!("a/benches/e.rs::{name}")]["head"].clone();
 		assert_eq!(head(&report), head(&base), "{name}");
 	}
+
+	// A path the host owns moves the hash of the benchmark that stats it, by whether it exists and
+	// not by what it holds, wherever the checkout is.
+	let probe = host_path();
+	let _ = std::fs::remove_file(&probe);
+	let host = |dir: &Path| {
+		let (out, report) = run("sim", dir, &[], &["--", "--bench", "host"]);
+		let report = report.unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+		let entry = report["benchmarks"]["a/benches/host.rs::host"].clone();
+		(entry["env"].clone(), entry["files"].clone())
+	};
+	let (missing, files) = host(&repo);
+	assert!(missing.is_string(), "{files:#}");
+	assert_eq!(host(&moved).0, missing);
+	// Run from the package, the workspace's root is still the checkout's.
+	assert_eq!(host(&repo.join("a")).0, missing);
+	std::fs::write(&probe, "a").unwrap();
+	let (present, files) = host(&repo);
+	assert_ne!(present, missing, "{files:#}");
+	assert_eq!(host(&moved).0, present);
+	std::fs::write(&probe, "another").unwrap();
+	assert_eq!(host(&repo).0, present);
+	std::fs::remove_file(&probe).unwrap();
+	assert_eq!(host(&repo).0, missing);
 
 	// A read inside a count fails it, naming each, natively too where perf counters are allowed.
 	for mode in ["sim", "quick"] {

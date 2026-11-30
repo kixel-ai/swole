@@ -18,6 +18,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
+use crate::fingerprint::HostFlags;
 use crate::{Job, inputs};
 
 /// The cfg CodSpeed's compatibility crates take to run each benchmark once around its hooks.
@@ -28,7 +29,7 @@ const CFG: &str = "--cfg=codspeed";
 pub const CAPTURE: &str = "__capture";
 
 /// Where the capturing runner writes each launch, set on the `cargo bench` it runs under.
-const CAPTURE_DIR: &str = "SWOLE_CAPTURE";
+pub(crate) const CAPTURE_DIR: &str = "SWOLE_CAPTURE";
 
 /// What a harness target prints after each benchmark it ran, before the benchmark's name.
 const HARNESS_RAN: &str = "swole ran ";
@@ -92,10 +93,12 @@ struct Target {
 /// `[env]`, `CARGO_MANIFEST_DIR`, and the library path Cargo sets. Its arguments are kept
 /// only to check they are Cargo's own, which neither harness takes.
 #[derive(Clone)]
-struct Launch {
-	args: Vec<String>,
-	dir: PathBuf,
-	env: BTreeMap<String, String>,
+pub(crate) struct Launch {
+	pub(crate) args: Vec<String>,
+	pub(crate) dir: PathBuf,
+	pub(crate) env: BTreeMap<String, String>,
+	/// The target triple the runner was configured for, when the build named it.
+	pub(crate) target: Option<String>,
 }
 
 impl Launch {
@@ -119,9 +122,14 @@ impl Launch {
 	}
 }
 
-/// Runs as `cargo bench`'s runner: records the target it is handed, as JSON in the directory
-/// `CAPTURE_DIR` names, and exits without running it.
+/// Runs as `cargo bench`'s or `cargo test`'s runner: records the target it is handed, as JSON in
+/// the directory `CAPTURE_DIR` names, and exits without running it. A leading `--target <triple>`
+/// names the triple the runner was configured for.
 pub fn capture(args: &[String]) -> Result<(), String> {
+	let (target, args) = match args {
+		[flag, triple, rest @ ..] if flag == "--target" => (Some(triple.as_str()), rest),
+		_ => (None, args),
+	};
 	let (executable, args) = args
 		.split_first()
 		.ok_or("the capturing runner takes the target to launch")?;
@@ -141,6 +149,7 @@ pub fn capture(args: &[String]) -> Result<(), String> {
 		"args": args,
 		"dir": dir.to_str().ok_or("the target's directory is not UTF-8")?,
 		"env": env,
+		"target": target,
 	});
 	let path = Path::new(&out).join(format!("{}.json", std::process::id()));
 	use std::io::Write;
@@ -154,13 +163,16 @@ pub fn capture(args: &[String]) -> Result<(), String> {
 		.map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
-/// A private directory for the capturing runner's launches, removed when dropped.
-struct Captures(PathBuf);
+/// A private directory, for the capturing runner's launches or a probe's crate, removed when
+/// dropped.
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
-impl Captures {
-	fn create() -> Result<Self, String> {
+impl Scratch {
+	pub(crate) fn create() -> Result<Self, String> {
 		use std::os::unix::fs::DirBuilderExt;
-		let dir = std::env::temp_dir().join(format!("swole-launches-{}", std::process::id()));
+		static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+		let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		let dir = std::env::temp_dir().join(format!("swole-scratch-{}-{n}", std::process::id()));
 		// A directory already there may be another user's, so it is never reused.
 		std::fs::DirBuilder::new()
 			.mode(0o700)
@@ -170,17 +182,21 @@ impl Captures {
 	}
 }
 
-impl Drop for Captures {
+impl Drop for Scratch {
 	fn drop(&mut self) {
 		let _ = std::fs::remove_dir_all(&self.0);
 	}
 }
 
 /// The launches the capturing runner recorded in `dir`, by executable.
-fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> {
+pub(crate) fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> {
 	let mut launches = BTreeMap::new();
 	for entry in std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))? {
 		let path = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?.path();
+		// Each launch is a JSON file; `swole test` also links swole itself here.
+		if path.extension().is_none_or(|extension| extension != "json") {
+			continue;
+		}
 		let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
 		let value: Value = serde_json::from_str(&text).map_err(|e| format!("cannot parse {}: {e}", path.display()))?;
 		let field = |name: &str| {
@@ -219,6 +235,7 @@ fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> {
 				args,
 				dir: field("dir")?,
 				env,
+				target: value["target"].as_str().map(str::to_owned),
 			},
 		);
 	}
@@ -275,27 +292,32 @@ impl Flags {
 	}
 }
 
-/// Gives `cargo` the rustflags `flags` around those the environment sets: Cargo takes one source
-/// of rustflags and ignores the rest, so they join the environment's, or else are the only flags
-/// there are. A config that sets its own is refused before anything builds, rather than one
-/// source silently replacing another.
+/// Gives `cargo` the rustflags `flags` around those the build otherwise gets: Cargo takes one
+/// source of rustflags and ignores the rest, so they join the first that sets any, in Cargo's own
+/// order (the environment's `CARGO_ENCODED_RUSTFLAGS`, then its `RUSTFLAGS`, then what Cargo's
+/// configuration gives the build's target, which Cargo itself says, through [`probe`]), or else
+/// are the only flags there are.
 ///
 /// Every flag goes in `CARGO_ENCODED_RUSTFLAGS`, which splits on `\x1f` instead of spaces, since
 /// a path with a space would otherwise split a remap in two.
+///
+/// Returns the flags the host gave the build (the ones that are not `flags`), which can move a
+/// count and so enter its fingerprint, with what `rustc` resolves them to.
 pub(crate) fn rustflags(
 	cargo: &mut Command,
 	dir: &Path,
 	args: &[String],
 	env: &BTreeMap<String, String>,
 	flags: &Flags,
-) -> Result<(), String> {
-	let existing: Vec<String> = if let Ok(existing) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
+) -> Result<HostFlags, String> {
+	let mut probed = None;
+	let existing: Vec<String> = if let Some(existing) = env.get("CARGO_ENCODED_RUSTFLAGS") {
 		existing
 			.split('\x1f')
 			.filter(|flag| !flag.is_empty())
 			.map(str::to_owned)
 			.collect()
-	} else if let Ok(existing) = std::env::var("RUSTFLAGS") {
+	} else if let Some(existing) = env.get("RUSTFLAGS") {
 		// As Cargo splits it: on spaces only, so a tab or newline inside a flag stays in it.
 		existing
 			.split(' ')
@@ -303,17 +325,273 @@ pub(crate) fn rustflags(
 			.filter(|flag| !flag.is_empty())
 			.map(str::to_owned)
 			.collect()
+	} else if sets_rustflags(dir, args, env)? {
+		let found = probe(dir, args, env)?;
+		let flags = one_set(&found)?;
+		probed = Some(found);
+		flags
 	} else {
-		if let Some(source) = configured(dir, args, env, Key::Rustflags)? {
-			return Err(format!(
-				"{source} sets rustflags, which the flags swole builds with would replace or be replaced by: \
-				 set RUSTFLAGS to the flags the build needs, and swole adds its own to them"
-			));
-		}
 		Vec::new()
 	};
-	cargo.env("CARGO_ENCODED_RUSTFLAGS", flags.around(existing).join("\x1f"));
-	Ok(())
+	// rustc reads more flags from an `@file`, which the fingerprint cannot see.
+	if let Some(flag) = existing.iter().find(|flag| flag.starts_with('@')) {
+		return Err(format!(
+			"the rustflags hold {flag}, a response file whose flags swole cannot fingerprint: give them directly"
+		));
+	}
+	cargo.env("CARGO_ENCODED_RUSTFLAGS", flags.around(existing.clone()).join("\x1f"));
+	let resolved = if names_cpu_or_features(&existing) {
+		let probed = match probed {
+			Some(probed) => probed,
+			None => probe(dir, args, env)?,
+		};
+		resolved(&probed, &existing, dir, env)?
+	} else {
+		Vec::new()
+	};
+	Ok(HostFlags {
+		flags: without_workspace_remaps(&existing, &flags.fallback),
+		resolved,
+	})
+}
+
+/// What Cargo gave the probe's build script for one target of a build.
+#[derive(Debug, PartialEq)]
+struct Probed {
+	target: String,
+	/// `CARGO_ENCODED_RUSTFLAGS`: the rustflags Cargo gives rustc for the target.
+	flags: Vec<String>,
+	/// `CARGO_CFG_TARGET_FEATURE`: the target features rustc enables for them.
+	features: Vec<String>,
+	/// `RUSTC`: the compiler Cargo builds with.
+	rustc: PathBuf,
+}
+
+/// What a throwaway crate's build script reads, one file each in its `OUT_DIR`.
+const PROBE: &str = r#"fn main() {
+	println!("cargo:rerun-if-env-changed=SWOLE_PROBE");
+	let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+	for key in ["SWOLE_PROBE", "TARGET", "CARGO_ENCODED_RUSTFLAGS", "CARGO_CFG_TARGET_FEATURE", "RUSTC"] {
+		std::fs::write(out.join(key), std::env::var(key).unwrap_or_default()).unwrap();
+	}
+}
+"#;
+
+/// Asks Cargo what it gives a build of `args` in `dir`: checks a throwaway crate there, with
+/// the build's `--config`s and `--target`s and its environment, and reads what Cargo hands the
+/// crate's build script, once per target. Cargo resolves its own configuration (the files, their
+/// includes, the environment's keys, each `--config`, `cfg()` keys, `build.target`) so swole
+/// never models it. The crate has no dependencies, so it needs no network, and is built in a
+/// directory of its own, so the script always runs; and each run's own `SWOLE_PROBE` value, which
+/// the script reads back, tells a dump of this run from one a cache of Cargo's (a configured
+/// `build.build-dir`, mbx) kept from another.
+fn probe(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result<Vec<Probed>, String> {
+	let scratch = Scratch::create()?;
+	let root = scratch.0.as_path();
+	let manifest = "[package]\nname = \"swole-probe\"\nversion = \"0.0.0\"\nedition = \"2021\"\n[workspace]\n";
+	std::fs::create_dir(root.join("src")).map_err(|e| format!("cannot create the probe's directory: {e}"))?;
+	for (name, text) in [
+		("Cargo.toml", manifest),
+		("src/lib.rs", "#![no_std]\n"),
+		("build.rs", PROBE),
+	] {
+		std::fs::write(root.join(name), text).map_err(|e| format!("cannot write the probe's {name}: {e}"))?;
+	}
+	let nonce = format!(
+		"{}-{}",
+		root.display(),
+		std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.map_or(0, |since| since.as_nanos())
+	);
+	let mut cargo = Command::new("cargo");
+	cargo
+		.args(["check", "--message-format=json-render-diagnostics", "--manifest-path"])
+		.arg(root.join("Cargo.toml"))
+		.arg("--target-dir")
+		.arg(root.join("target"));
+	let mut rest = args.iter();
+	while let Some(arg) = rest.next() {
+		if arg == "--" {
+			break;
+		}
+		// What Cargo reads its configuration and targets from: the rest of the arguments choose
+		// what builds, which the probe's crate is not.
+		if arg == "--config" || arg == "--target" {
+			cargo.arg(arg).args(rest.next());
+		} else if arg.starts_with("--config=") || arg.starts_with("--target=") {
+			cargo.arg(arg);
+		}
+	}
+	let out = cargo
+		.current_dir(dir)
+		.env_clear()
+		.envs(env)
+		.env("SWOLE_PROBE", &nonce)
+		.stdin(Stdio::null())
+		.output()
+		.map_err(|e| format!("cannot run cargo: {e}"))?;
+	if !out.status.success() {
+		return Err(format!(
+			"cargo could not check the crate that asks it for the build's rustflags ({}), \
+			 which the build would fail on too:\n{}",
+			out.status,
+			String::from_utf8_lossy(&out.stderr).trim()
+		));
+	}
+	let mut probed = Vec::new();
+	for line in String::from_utf8_lossy(&out.stdout).lines() {
+		let Ok(message) = serde_json::from_str::<Value>(line) else {
+			continue;
+		};
+		if message["reason"] != "build-script-executed" {
+			continue;
+		}
+		let out_dir = message["out_dir"]
+			.as_str()
+			.ok_or("cargo reported a build script without an out_dir")?;
+		let read = |name: &str| {
+			std::fs::read_to_string(Path::new(out_dir).join(name))
+				.map_err(|e| format!("the probe wrote no {name}: {e}"))
+		};
+		if read("SWOLE_PROBE")? != nonce {
+			return Err(format!(
+				"the probe's build script output in {out_dir} is another run's: Cargo replayed it instead of running it"
+			));
+		}
+		let list = |text: String, sep: char| -> Vec<String> {
+			text.split(sep)
+				.filter(|item| !item.is_empty())
+				.map(str::to_owned)
+				.collect()
+		};
+		probed.push(Probed {
+			target: read("TARGET")?,
+			flags: list(read("CARGO_ENCODED_RUSTFLAGS")?, '\x1f'),
+			features: list(read("CARGO_CFG_TARGET_FEATURE")?, ','),
+			rustc: PathBuf::from(read("RUSTC")?),
+		});
+	}
+	// Cargo builds a target once, however it is spelled.
+	probed.sort_by(|a, b| a.target.cmp(&b.target));
+	probed.dedup_by(|a, b| a.target == b.target);
+	if probed.is_empty() {
+		return Err("cargo ran no build script for the crate that asks it for the build's rustflags".to_owned());
+	}
+	Ok(probed)
+}
+
+/// The one set of rustflags `probed`'s targets share. Swole gives Cargo one set for every target,
+/// so a build whose targets get different flags is refused.
+fn one_set(probed: &[Probed]) -> Result<Vec<String>, String> {
+	let (first, rest) = probed.split_first().expect("a probe found a target");
+	if let Some(other) = rest.iter().find(|other| other.flags != first.flags) {
+		return Err(format!(
+			"the build's targets get different rustflags from Cargo ({} and {}), but swole gives one set to \
+			 every target: build for one",
+			first.target, other.target
+		));
+	}
+	Ok(first.flags.clone())
+}
+
+/// `flags` less the remaps that repeat one of swole's own `fallback`, which mbx gives for the
+/// workspace root where it is on: they build the bytes swole's does, so a host with one and a host
+/// without, or two checkouts at different paths, share a fingerprint. A repeat stays once another
+/// remap precedes it, since rustc takes the last remap that matches a path and the repeat would
+/// override that one where swole's own, first, does not. Any other remap stays, a relative one
+/// such as `benches=${workspace}` included, which can change what `file!()` records.
+fn without_workspace_remaps(flags: &[String], fallback: &[String]) -> Vec<String> {
+	const REMAP: &str = "--remap-path-prefix";
+	let own: Vec<&str> = fallback
+		.iter()
+		.filter_map(|flag| flag.strip_prefix(REMAP)?.strip_prefix('='))
+		.collect();
+	let mut kept = Vec::new();
+	let mut other = false;
+	let mut rest = flags.iter();
+	while let Some(flag) = rest.next() {
+		let (value, second) = if flag == REMAP {
+			let value = rest.next();
+			(value.map(String::as_str), value)
+		} else {
+			(flag.strip_prefix(REMAP).and_then(|value| value.strip_prefix('=')), None)
+		};
+		let Some(value) = value else {
+			kept.push(flag.clone());
+			kept.extend(second.cloned());
+			continue;
+		};
+		if !other && own.contains(&value) {
+			continue;
+		}
+		other = true;
+		kept.push(flag.clone());
+		kept.extend(second.cloned());
+	}
+	kept
+}
+
+/// An option's name and value as `rustc` reads a codegen flag: `-C target_cpu` is `-C target-cpu`,
+/// so only the name is normalized, and `--codegen=X` is `-C X`.
+fn option(flag: &str) -> (String, String) {
+	let flag = flag.strip_prefix("--codegen=").unwrap_or(flag);
+	let (name, value) = flag.split_once('=').unwrap_or((flag, ""));
+	(name.replace('_', "-"), value.to_owned())
+}
+
+/// Whether `flags` set a `target-cpu` or `target-feature`.
+fn names_cpu_or_features(flags: &[String]) -> bool {
+	flags
+		.iter()
+		.map(|flag| option(flag))
+		.any(|(name, _)| name.ends_with("target-cpu") || name.ends_with("target-feature"))
+}
+
+/// What `rustc` makes of host-given `flags` that a count can depend on but the flags' text does
+/// not say: the target features it enables, which Cargo reports as it probed them, and, for
+/// `-C target-cpu=native`, the CPU it names. Both are read from the real CPU, which Valgrind's CPUID
+/// (the fingerprint's `cpu`) only partly presents (no AVX-512, for one); `rustc` runs outside
+/// Valgrind, as the build does. With several targets, an entry says whose it is.
+fn resolved(
+	probed: &[Probed],
+	flags: &[String],
+	dir: &Path,
+	env: &BTreeMap<String, String>,
+) -> Result<Vec<String>, String> {
+	let native = flags
+		.iter()
+		.map(|flag| option(flag))
+		.any(|(name, value)| name.ends_with("target-cpu") && value == "native");
+	let mut resolved = Vec::new();
+	for one in probed {
+		let mut found: Vec<String> = one
+			.features
+			.iter()
+			.map(|feature| format!("target_feature=\"{feature}\""))
+			.collect();
+		found.sort();
+		if native {
+			// `native - Select the CPU of the current host (currently znver4).`
+			let cpus = command(
+				&one.rustc,
+				dir,
+				env,
+				&["--print", "target-cpus", "--target", &one.target],
+			)?;
+			let cpu = cpus
+				.lines()
+				.find_map(|line| line.split("(currently ").nth(1)?.strip_suffix(").")?.into())
+				.ok_or("rustc --print target-cpus names no CPU for native")?;
+			found.insert(0, format!("target-cpu={cpu}"));
+		}
+		if probed.len() == 1 {
+			resolved = found;
+		} else {
+			resolved.extend(found.into_iter().map(|line| format!("{}:{line}", one.target)));
+		}
+	}
+	Ok(resolved)
 }
 
 /// How to build a workspace's benchmarks.
@@ -330,18 +608,39 @@ struct Listed {
 	names: Vec<String>,
 }
 
+/// What [`discover`] found.
+struct Discovered {
+	root: PathBuf,
+	listed: Vec<Listed>,
+	/// What the build read and wrote.
+	read: Read,
+	/// The rustflags the host gave the build, which the benchmarks' counts depend on.
+	rustflags: HostFlags,
+}
+
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
 /// benchmarks each has, with the workspace's root. A target that lists none, such as one whose
 /// benchmarks are all compiled out on this host, is left out, and named on stderr: whoever
 /// measures the jobs fails a run left with no benchmark.
-fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>, BTreeSet<String>), String> {
+fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 	let args = how.args;
 	let workspace = workspace_root(dir, args)?;
 	let root = codspeed_root(&workspace)?;
-	let (targets, read) = build(dir, args, &workspace)?;
+	let (targets, mut read, rustflags) = build(dir, args, &workspace)?;
+	let canonical = workspace.canonicalize().unwrap_or_else(|_| workspace.clone());
+	// The whole checkout, not only the workspace: a nested one reads its repository's fixtures.
+	if let Some(repo) = canonical.ancestors().find(|dir| dir.join(".git").exists()) {
+		read.owned.insert(repo.to_owned());
+	}
+	read.owned.insert(canonical);
 	if targets.is_empty() {
 		eprintln!("swole: cargo built no benchmark target");
-		return Ok((root, Vec::new(), read));
+		return Ok(Discovered {
+			root,
+			listed: Vec::new(),
+			read,
+			rustflags,
+		});
 	}
 	// Every target lists its benchmarks at once: a harness target only evaluates their args,
 	// and one of CodSpeed's crates runs each natively, far faster than under Valgrind.
@@ -385,13 +684,23 @@ fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>, BTreeSet<S
 			names,
 		});
 	}
-	Ok((root, found, read))
+	Ok(Discovered {
+		root,
+		listed: found,
+		read,
+		rustflags,
+	})
 }
 
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
 /// benchmarks each has as a job, one benchmark a process.
 pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
-	let (root, listed, read) = discover(dir, how)?;
+	let Discovered {
+		root,
+		listed,
+		read,
+		rustflags,
+	} = discover(dir, how)?;
 	let mut jobs = Vec::new();
 	for Listed {
 		target,
@@ -410,7 +719,9 @@ pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
 				codspeed: harness == Harness::CodSpeed,
 				// Cargo's messages carry no unit's dependencies, so every variable the build read
 				// is each benchmark's.
-				build: read.clone(),
+				build: read.env.clone(),
+				owned: read.owned.clone(),
+				rustflags: rustflags.clone(),
 			});
 		}
 	}
@@ -420,8 +731,11 @@ pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and names the
 /// benchmarks they have, sorted, without running any but CodSpeed's crates'.
 pub fn names(dir: &Path, how: &Build) -> Result<Vec<String>, String> {
-	let (_, listed, _) = discover(dir, how)?;
-	let mut names: Vec<String> = listed.into_iter().flat_map(|listed| listed.names).collect();
+	let mut names: Vec<String> = discover(dir, how)?
+		.listed
+		.into_iter()
+		.flat_map(|listed| listed.names)
+		.collect();
 	names.sort();
 	Ok(names)
 }
@@ -637,40 +951,30 @@ fn codspeed_root(root: &Path) -> Result<PathBuf, String> {
 	})
 }
 
-/// A setting [`configured`] looks for.
-#[derive(Clone, Copy)]
-enum Key<'a> {
-	/// Rustflags, anywhere Cargo takes them.
-	Rustflags,
-	/// A runner, for any target: which targets a build is for follows Cargo's own precedence
-	/// across every config source, so any is refused rather than that re-implemented.
-	Runner,
-	/// An `[env]` entry for any of these variables, which Cargo gives build scripts by its own
-	/// precedence and options (`force`, `relative`), refused rather than re-implemented.
-	Env(&'a BTreeSet<String>),
+/// One source of Cargo's configuration: a config file, or a `--config`.
+struct Source {
+	/// What an error calls it: a path, `--config <arg>`, or the environment.
+	name: String,
+	table: toml::Table,
 }
 
-/// Where Cargo's configuration sets `key`, if anywhere: its environment `env`, a `--config`
-/// among `args`, or the config file it reads from `dir` up, or from Cargo's home, following
-/// each file's `include`s.
-fn configured(dir: &Path, args: &[String], env: &BTreeMap<String, String>, key: Key) -> Result<Option<String>, String> {
-	for name in env.keys() {
-		let found = match key {
-			Key::Rustflags => {
-				name == "CARGO_BUILD_RUSTFLAGS"
-					|| ((name.starts_with("CARGO_TARGET_") || name.starts_with("CARGO_HOST_"))
-						&& name.ends_with("_RUSTFLAGS"))
-			}
-			Key::Runner => name.starts_with("CARGO_TARGET_") && name.ends_with("_RUNNER"),
-			Key::Env(_) => false,
-		};
-		if found {
-			return Ok(Some(format!("the environment's {name}")));
-		}
-	}
+/// Cargo's configuration for a build, lowest precedence first.
+struct Config {
+	/// The config files, from Cargo's home down to the build directory's, a file's includes
+	/// before it since it overrides them.
+	files: Vec<Source>,
+	/// The `--config`s, in the order given. They override the environment, which overrides the
+	/// files.
+	cli: Vec<Source>,
+}
+
+/// Reads the configuration Cargo has for a build of `args` in `dir`: every config file it reads
+/// from Cargo's home and from `dir` up, following each file's `include`s, and each `--config`.
+fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result<Config, String> {
 	let dir = dir
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+	let mut cli = Vec::new();
 	let mut args = args.iter();
 	while let Some(arg) = args.next() {
 		if arg == "--" {
@@ -686,24 +990,37 @@ fn configured(dir: &Path, args: &[String], env: &BTreeMap<String, String>, key: 
 		};
 		// Cargo reads a relative path from its own directory, which is `dir`.
 		let path = dir.join(config);
-		let found = if path.is_file() {
-			config_file(&path, key, &mut Vec::new())?
+		if path.is_file() {
+			add_file(&path, &mut cli, &mut Vec::new())?;
 		} else {
 			let table: toml::Table = config
 				.parse()
 				.map_err(|e| format!("cannot parse --config {config}: {e}"))?;
-			config_table(&table, key, &dir, &format!("--config {config}"), &mut Vec::new())?
-		};
-		if found.is_some() {
-			return Ok(found);
+			add_table(table, &dir, format!("--config {config}"), &mut cli, &mut Vec::new())?;
 		}
 	}
+	// As Cargo finds its home: an empty CARGO_HOME is unset, a relative one is from `dir`, since
+	// Cargo runs there, and without HOME it is the account's.
 	let home = env
 		.get("CARGO_HOME")
-		.map(PathBuf::from)
-		.or_else(|| env.get("HOME").map(|home| Path::new(home).join(".cargo")));
-	let dirs = dir.ancestors().map(|dir| dir.join(".cargo")).chain(home);
-	for cargo in dirs {
+		.filter(|home| !home.is_empty())
+		.map(|home| dir.join(home))
+		.or_else(|| {
+			env.get("HOME")
+				.map(PathBuf::from)
+				.or_else(std::env::home_dir)
+				.map(|home| home.join(".cargo"))
+		});
+	let dirs: Vec<PathBuf> = dir.ancestors().map(|dir| dir.join(".cargo")).collect();
+	// The nearer a directory is to the build's, the higher its precedence; Cargo's home is lowest,
+	// and read once: where it is also one of the directories, as `~/.cargo` is for a workspace
+	// under `~`, it keeps that place.
+	let home = home.filter(|home| {
+		let home = home.canonicalize().unwrap_or_else(|_| home.clone());
+		!dirs.iter().any(|dir| dir.canonicalize().is_ok_and(|dir| dir == home))
+	});
+	let mut files = Vec::new();
+	for cargo in home.into_iter().chain(dirs.into_iter().rev()) {
 		// Where both are, Cargo reads `config` alone.
 		let Some(path) = ["config", "config.toml"]
 			.into_iter()
@@ -712,16 +1029,14 @@ fn configured(dir: &Path, args: &[String], env: &BTreeMap<String, String>, key: 
 		else {
 			continue;
 		};
-		if let Some(found) = config_file(&path, key, &mut Vec::new())? {
-			return Ok(Some(found));
-		}
+		add_file(&path, &mut files, &mut Vec::new())?;
 	}
-	Ok(None)
+	Ok(Config { files, cli })
 }
 
-/// Where the config file at `path`, or one it includes, sets `key`, if anywhere.
+/// Adds the config file at `path`, and the files it includes before it, to `out`.
 /// `including` holds the files whose includes led here, so a cycle fails instead of recursing.
-fn config_file(path: &Path, key: Key, including: &mut Vec<PathBuf>) -> Result<Option<String>, String> {
+fn add_file(path: &Path, out: &mut Vec<Source>, including: &mut Vec<PathBuf>) -> Result<(), String> {
 	let canonical = path
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
@@ -734,74 +1049,191 @@ fn config_file(path: &Path, key: Key, including: &mut Vec<PathBuf>) -> Result<Op
 		.map_err(|e| format!("cannot parse {}: {e}", path.display()))?;
 	let base = path.parent().expect("a config file has a directory");
 	including.push(canonical);
-	let found = config_table(&table, key, base, &path.display().to_string(), including);
+	let added = add_table(table, base, path.display().to_string(), out, including);
 	including.pop();
-	found
+	added
 }
 
-/// Where one config table, from `source`, sets `key`, if anywhere, reading the files it
-/// includes relative to `base`.
-fn config_table(
-	table: &toml::Table,
-	key: Key,
+/// Adds one config table, called `name`, and the files it includes before it to `out`, reading
+/// them relative to `base`.
+fn add_table(
+	table: toml::Table,
 	base: &Path,
-	source: &str,
+	name: String,
+	out: &mut Vec<Source>,
 	including: &mut Vec<PathBuf>,
-) -> Result<Option<String>, String> {
-	// `target.<triple or cfg>.<name>` for any target.
-	let per = |name: &str, key: &str| {
-		table
-			.get(name)
-			.and_then(toml::Value::as_table)
-			.is_some_and(|tables| tables.values().any(|table| table.get(key).is_some()))
-	};
-	let found = match key {
-		Key::Rustflags => {
-			let build = table.get("build").and_then(|build| build.get("rustflags")).is_some();
-			// `target.<triple>.rustflags`, and the unstable host config's `host.rustflags` and
-			// `host.<triple>.rustflags`.
-			let host = table.get("host").and_then(|host| host.get("rustflags")).is_some();
-			build || host || per("target", "rustflags") || per("host", "rustflags")
-		}
-		Key::Runner => per("target", "runner"),
-		Key::Env(names) => {
-			let set = table
-				.get("env")
-				.and_then(toml::Value::as_table)
-				.and_then(|env| env.keys().find(|name| names.contains(*name)));
-			if let Some(name) = set {
-				return Ok(Some(format!("{source}'s [env] {name}")));
-			}
-			false
-		}
-	};
-	if found {
-		return Ok(Some(source.to_owned()));
-	}
+) -> Result<(), String> {
 	// `include` is a path, or an array of paths or of tables with a `path`.
 	let includes = match table.get("include") {
 		None => Vec::new(),
 		Some(toml::Value::Array(items)) => items.iter().collect(),
 		Some(item) => vec![item],
 	};
+	let mut paths = Vec::new();
 	for item in includes {
 		let path = match item {
 			toml::Value::String(path) => path,
 			toml::Value::Table(item) => item
 				.get("path")
 				.and_then(toml::Value::as_str)
-				.ok_or_else(|| format!("{source} includes a table without a path"))?,
-			_ => return Err(format!("{source} includes something not a path")),
+				.ok_or_else(|| format!("{name} includes a table without a path"))?,
+			_ => return Err(format!("{name} includes something not a path")),
 		};
-		let path = base.join(path);
+		paths.push(base.join(path));
+	}
+	for path in paths {
 		// An optional include may be absent; Cargo itself fails a required one.
-		if path.is_file()
-			&& let Some(found) = config_file(&path, key, including)?
-		{
-			return Ok(Some(found));
+		if path.is_file() {
+			add_file(&path, out, including)?;
 		}
 	}
-	Ok(None)
+	out.push(Source { name, table });
+	Ok(())
+}
+
+/// Whether a config table sets `key` under a table of its own below `name`, as in
+/// `target.<triple or cfg>.<key>`, for any.
+fn sets_per(table: &toml::Table, name: &str, key: &str) -> bool {
+	table
+		.get(name)
+		.and_then(toml::Value::as_table)
+		.is_some_and(|tables| tables.values().any(|table| table.get(key).is_some()))
+}
+
+/// Where Cargo's configuration sets an `[env]` entry for any of `names`, which Cargo gives build
+/// scripts by its own precedence and options (`force`, `relative`), refused rather than
+/// re-implemented.
+fn configured_env(
+	dir: &Path,
+	args: &[String],
+	env: &BTreeMap<String, String>,
+	names: &BTreeSet<String>,
+) -> Result<Option<String>, String> {
+	let config = config(dir, args, env)?;
+	Ok(config.files.iter().chain(&config.cli).find_map(|source| {
+		let set = source
+			.table
+			.get("env")
+			.and_then(toml::Value::as_table)?
+			.keys()
+			.find(|name| names.contains(*name))?;
+		Some(format!("{}'s [env] {set}", source.name))
+	}))
+}
+
+/// Where Cargo's configuration sets a runner, for any target, if anywhere: which targets a build
+/// is for follows Cargo's own precedence across every config source, so any is refused rather
+/// than that re-implemented. It looks in the environment `env`, a `--config` among `args`, and
+/// the config files Cargo reads for a build in `dir`.
+fn configured_runner(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result<Option<String>, String> {
+	for name in env.keys() {
+		if name.starts_with("CARGO_TARGET_") && name.ends_with("_RUNNER") {
+			return Ok(Some(format!("the environment's {name}")));
+		}
+	}
+	let config = config(dir, args, env)?;
+	Ok(config
+		.cli
+		.iter()
+		.rev()
+		.chain(config.files.iter().rev())
+		.find(|source| sets_per(&source.table, "target", "runner"))
+		.map(|source| source.name.clone()))
+}
+
+/// A setting [`configured_cli`] looks for.
+#[derive(Clone, Copy)]
+pub(crate) enum Setting {
+	/// A runner, for any target.
+	Runner,
+	/// The `build.target` the build is for.
+	Target,
+}
+
+/// Which `--config` among Cargo's `args`, run from `dir`, sets `setting`, if any: what
+/// cargo-config2, reading the files and the environment, cannot see.
+pub(crate) fn configured_cli(dir: &Path, args: &[String], setting: Setting) -> Result<Option<String>, String> {
+	let config = config(dir, args, &BTreeMap::new())?;
+	Ok(config
+		.cli
+		.iter()
+		.rev()
+		.find(|source| match setting {
+			Setting::Runner => sets_per(&source.table, "target", "runner"),
+			Setting::Target => source
+				.table
+				.get("build")
+				.is_some_and(|build| build.get("target").is_some()),
+		})
+		.map(|source| source.name.clone()))
+}
+
+/// Whether the config file Cargo reads from `dir` that decides `triple`'s runner sets it as a
+/// string, which only a string `--config` for the same key overrides; the environment's never
+/// conflicts.
+pub(crate) fn string_runner(dir: &Path, env: &BTreeMap<String, String>, triple: &str) -> Result<bool, String> {
+	let config = config(dir, &[], env)?;
+	Ok(config
+		.files
+		.iter()
+		.rev()
+		.find_map(|source| source.table.get("target")?.get(triple)?.get("runner"))
+		.is_some_and(toml::Value::is_str))
+}
+
+/// Whether Cargo's configuration or environment sets rustflags for a build of `args` in `dir`,
+/// where neither `RUSTFLAGS` nor `CARGO_ENCODED_RUSTFLAGS` does, which Cargo then gives it:
+/// which is for [`probe`] to say, so where nothing sets any, nothing runs. Refuses the unstable
+/// `host` config's rustflags, which swole would not merge.
+fn sets_rustflags(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result<bool, String> {
+	let config = config(dir, args, env)?;
+	let sources = || config.files.iter().chain(&config.cli);
+	if let Some(name) = env
+		.keys()
+		.find(|name| name.starts_with("CARGO_HOST_") && name.ends_with("_RUSTFLAGS"))
+	{
+		return Err(format!(
+			"the environment's {name} sets host rustflags, which swole does not merge"
+		));
+	}
+	if let Some(source) = sources().find(|source| {
+		let host = source.table.get("host").and_then(toml::Value::as_table);
+		host.is_some_and(|host| host.contains_key("rustflags")) || sets_per(&source.table, "host", "rustflags")
+	}) {
+		return Err(format!(
+			"{} sets host rustflags, which swole does not merge",
+			source.name
+		));
+	}
+	Ok(env.keys().any(|name| {
+		name == "CARGO_BUILD_RUSTFLAGS" || (name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS"))
+	}) || sources().any(|source| {
+		let build = source.table.get("build");
+		build.is_some_and(|build| build.get("rustflags").is_some()) || sets_per(&source.table, "target", "rustflags")
+	}))
+}
+
+/// What `program` prints on stdout for `args`, run in `dir`, looked up on `env`'s `PATH`.
+fn command(program: &Path, dir: &Path, env: &BTreeMap<String, String>, args: &[&str]) -> Result<String, String> {
+	let mut command = Command::new(program);
+	if let Some(path) = env.get("PATH") {
+		command.env("PATH", path);
+	}
+	let output = command
+		.args(args)
+		.current_dir(dir)
+		.output()
+		.map_err(|e| format!("cannot run {}: {e}", program.display()))?;
+	if !output.status.success() {
+		return Err(format!(
+			"{} {} failed ({}): {}",
+			program.display(),
+			args.join(" "),
+			output.status,
+			String::from_utf8_lossy(&output.stderr).trim()
+		));
+	}
+	String::from_utf8(output.stdout).map_err(|_| format!("{} printed output not UTF-8", program.display()))
 }
 
 /// The manifest Cargo args select, when they name one.
@@ -824,7 +1256,7 @@ pub fn manifest_path(args: &[String]) -> Option<&str> {
 /// Builds every benchmark target with CodSpeed's cfg, as `cargo codspeed build` does, and
 /// returns each with how Cargo launches it: `cargo bench` runs each through this executable as
 /// its runner, which records the launch rather than running it. And each variable the build read,
-/// as [`inputs::Units::env`] names it.
+/// as [`inputs::Units::env`] names it, and the rustflags the host gave it.
 fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String> {
 	let exe = crate::perf::helper()?;
 	let exe = exe.to_str().ok_or("swole's own path is not UTF-8")?;
@@ -835,12 +1267,12 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String>
 		.collect();
 	// Cargo would run a runner a config sets for the target instead of swole's, so any
 	// is refused before anything builds or runs.
-	if let Some(source) = configured(dir, args, &env, Key::Runner)? {
+	if let Some(source) = configured_runner(dir, args, &env)? {
 		return Err(format!(
 			"{source} sets a runner, which could run the benchmarks in place of swole's own"
 		));
 	}
-	let captures = Captures::create()?;
+	let captures = Scratch::create()?;
 	let captures = captures.0.as_path();
 	let runner = format!(
 		"target.'cfg(all())'.runner=[{}, {}]",
@@ -864,7 +1296,7 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String>
 		fallback: remap(workspace)?,
 		last: FLAGS.iter().map(|flag| (*flag).to_owned()).collect(),
 	};
-	rustflags(&mut cargo, dir, args, &env, &flags)?;
+	let rustflags = rustflags(&mut cargo, dir, args, &env, &flags)?;
 	eprintln!("swole: building benchmarks in {}", dir.display());
 	let mut child = cargo.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
 	let stdout = child.stdout.take().expect("stdout is piped");
@@ -908,13 +1340,16 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String>
 		}
 	}
 	let reruns = units.reruns()?;
-	if let Some(source) = configured(dir, args, &env, Key::Env(&reruns))? {
+	if let Some(source) = configured_env(dir, args, &env, &reruns)? {
 		return Err(format!(
 			"{source} sets a variable a build script reruns on, whose value swole cannot tell from Cargo's \
 			 configuration: export it instead, so swole hashes it into each benchmark's series"
 		));
 	}
-	let read = units.env(&env, &reruns)?;
+	let read = Read {
+		env: units.env(&env, &reruns)?,
+		owned: units.outputs(),
+	};
 	let built = built
 		.into_iter()
 		.map(|target| {
@@ -940,7 +1375,7 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String>
 			Ok((target, launch))
 		})
 		.collect::<Result<_, String>>()?;
-	Ok((built, read))
+	Ok((built, read, rustflags))
 }
 
 /// The benchmark target a cargo message reports built, if it reports one.
@@ -965,8 +1400,20 @@ fn bench(message: &Value) -> Result<Option<Target>, String> {
 	Ok(Some(Target { name, executable }))
 }
 
-/// The benchmark targets a build made, each with how Cargo launches it, and the variables it read.
-type Built = (Vec<(Target, Launch)>, BTreeSet<String>);
+/// The benchmark targets a build made, each with how Cargo launches it, what it read and wrote,
+/// and the rustflags the host gave it.
+type Built = (Vec<(Target, Launch)>, Read, HostFlags);
+
+/// What a build read and wrote.
+#[derive(Clone, Default)]
+struct Read {
+	/// Each variable it read, as [`inputs::Units::env`] names it.
+	env: BTreeSet<String>,
+	/// Each directory whose paths belong to the checkout or the build, not the host: the
+	/// workspace's root, whichever directory swole runs in, and what [`inputs::Units::outputs`]
+	/// names.
+	owned: BTreeSet<PathBuf>,
+}
 
 /// What `target` is written with and the benchmarks it runs, as it names them when nothing
 /// measures it, or `None` when it ran none.
@@ -1137,8 +1584,8 @@ mod tests {
 	}
 
 	#[test]
-	fn finds_where_a_config_sets_rustflags_or_a_runner() {
-		let scratch = Captures::create().unwrap();
+	fn finds_where_a_config_sets_a_runner() {
+		let scratch = Scratch::create().unwrap();
 		let root = &scratch.0;
 		let inner = root.join("ws/crate");
 		std::fs::create_dir_all(&inner).unwrap();
@@ -1148,33 +1595,26 @@ mod tests {
 		let home = root.join("home");
 		std::fs::create_dir_all(&home).unwrap();
 		let env = BTreeMap::from([("CARGO_HOME".to_owned(), home.to_str().unwrap().to_owned())]);
-		let configured_rustflags = |dir: &Path, args: &[String]| configured(dir, args, &env, Key::Rustflags);
 		for (text, sets) in [
-			("[build]\nrustflags = \"--cfg=foo\"\n", true),
-			("[build]\nrustflags = [\"--cfg=foo\"]\n", true),
-			(
-				"[target.x86_64-unknown-linux-gnu]\nrustflags = [\"-Ctarget-cpu=native\"]\n",
-				true,
-			),
-			("[target.'cfg(unix)']\nrustflags = []\n", true),
-			("[host]\nrustflags = []\n", true),
-			("[host.x86_64-unknown-linux-gnu]\nrustflags = []\n", true),
+			("[target.x86_64-unknown-linux-gnu]\nrunner = \"wrap\"\n", true),
+			("[target.'cfg(unix)']\nrunner = [\"w\"]\n", true),
+			("[target.x86_64-unknown-linux-gnu]\nlinker = \"l\"\n", false),
 			("[build]\njobs = 4\n", false),
 		] {
 			std::fs::write(&config, text).unwrap();
 			// Found through the canonical path, as target/ may be a link.
 			let config = config.canonicalize().unwrap();
-			let found = configured_rustflags(&inner, &[]).unwrap();
+			let found = configured_runner(&inner, &[], &env).unwrap();
 			assert_eq!(found.as_deref(), sets.then_some(config.to_str().unwrap()), "{text}");
 		}
 		let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
 		std::fs::remove_file(&config).unwrap();
-		let found = configured_rustflags(&inner, &args(&["--config", "build.rustflags=['-Cdebuginfo=2']"])).unwrap();
-		assert_eq!(found.as_deref(), Some("--config build.rustflags=['-Cdebuginfo=2']"));
+		let found = configured_runner(&inner, &args(&["--config", "target.x.runner='w'"]), &env).unwrap();
+		assert_eq!(found.as_deref(), Some("--config target.x.runner='w'"));
 
 		// An include, in each of its forms, read relative to the including file.
 		let flags = root.join(".cargo/flags.toml");
-		std::fs::write(&flags, "[build]\nrustflags = [\"--cfg=foo\"]\n").unwrap();
+		std::fs::write(&flags, "[target.x]\nrunner = \"w\"\n").unwrap();
 		let flags = flags.canonicalize().unwrap();
 		for text in [
 			"include = \"flags.toml\"\n",
@@ -1182,14 +1622,14 @@ mod tests {
 			"include = [{ path = \"flags.toml\", optional = true }]\n",
 		] {
 			std::fs::write(&config, text).unwrap();
-			let found = configured_rustflags(&inner, &[]).unwrap();
+			let found = configured_runner(&inner, &[], &env).unwrap();
 			assert_eq!(found.as_deref(), Some(flags.to_str().unwrap()), "{text}");
 		}
 		std::fs::remove_file(&config).unwrap();
 
 		// A relative --config file is the build directory's, not the runner's.
 		std::fs::write(inner.join("extra.toml"), "include = \"../../.cargo/flags.toml\"\n").unwrap();
-		let found = configured_rustflags(&inner, &args(&["--config", "extra.toml"])).unwrap();
+		let found = configured_runner(&inner, &args(&["--config", "extra.toml"]), &env).unwrap();
 		let found = Path::new(&found.unwrap()).canonicalize().unwrap();
 		assert_eq!(found, flags);
 		std::fs::remove_file(inner.join("extra.toml")).unwrap();
@@ -1198,42 +1638,51 @@ mod tests {
 		// Where both files are, Cargo reads `config` alone.
 		let legacy = root.join(".cargo/config");
 		std::fs::write(&legacy, "[build]\njobs = 4\n").unwrap();
-		std::fs::write(&config, "[build]\nrustflags = []\n").unwrap();
-		assert_eq!(configured_rustflags(&inner, &[]).unwrap(), None);
-		std::fs::write(&legacy, "[build]\nrustflags = []\n").unwrap();
+		std::fs::write(&config, "[target.x]\nrunner = \"w\"\n").unwrap();
+		assert_eq!(configured_runner(&inner, &[], &env).unwrap(), None);
+		std::fs::write(&legacy, "[target.x]\nrunner = \"w\"\n").unwrap();
 		let legacy = legacy.canonicalize().unwrap();
-		let found = configured_rustflags(&inner, &[]).unwrap();
+		let found = configured_runner(&inner, &[], &env).unwrap();
 		assert_eq!(found.as_deref(), Some(legacy.to_str().unwrap()));
 		std::fs::remove_file(&legacy).unwrap();
 		std::fs::remove_file(&config).unwrap();
 
 		// Cargo's home is read last.
-		std::fs::write(home.join("config.toml"), "[build]\nrustflags = []\n").unwrap();
-		let found = configured_rustflags(&inner, &[]).unwrap();
+		std::fs::write(home.join("config.toml"), "[target.x]\nrunner = \"w\"\n").unwrap();
+		let found = configured_runner(&inner, &[], &env).unwrap();
 		assert!(found.unwrap().ends_with("home/config.toml"));
-		std::fs::remove_file(home.join("config.toml")).unwrap();
+		// An empty CARGO_HOME is unset, so the home is HOME's `.cargo`.
+		let empty = BTreeMap::from([
+			("CARGO_HOME".to_owned(), String::new()),
+			("HOME".to_owned(), home.to_str().unwrap().to_owned()),
+		]);
+		assert_eq!(configured_runner(&inner, &[], &empty).unwrap(), None);
+		std::fs::create_dir_all(home.join(".cargo")).unwrap();
+		std::fs::rename(home.join("config.toml"), home.join(".cargo/config.toml")).unwrap();
+		let found = configured_runner(&inner, &[], &empty).unwrap();
+		assert!(found.unwrap().ends_with("home/.cargo/config.toml"));
+		std::fs::remove_dir_all(home.join(".cargo")).unwrap();
 
-		// The environment's keys.
-		for key in [
-			"CARGO_BUILD_RUSTFLAGS",
-			"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
-		] {
-			let env = BTreeMap::from([(key.to_owned(), String::new())]);
-			let found = configured(&inner, &[], &env, Key::Rustflags).unwrap();
-			assert_eq!(found, Some(format!("the environment's {key}")));
-		}
+		// A string runner for one triple, whose type a `--config` override must match, as the
+		// nearest file that sets it gives it.
+		std::fs::write(&config, "[target.x86_64-unknown-linux-gnu]\nrunner = \"wrap\"\n").unwrap();
+		assert!(string_runner(&inner, &env, "x86_64-unknown-linux-gnu").unwrap());
+		assert!(!string_runner(&inner, &env, "aarch64-unknown-linux-gnu").unwrap());
+		std::fs::write(&config, "[target.x86_64-unknown-linux-gnu]\nrunner = [\"wrap\"]\n").unwrap();
+		assert!(!string_runner(&inner, &env, "x86_64-unknown-linux-gnu").unwrap());
+		std::fs::remove_file(&config).unwrap();
 
-		// A runner, for any target.
-		let runner = |env: &BTreeMap<String, String>| configured(&inner, &[], env, Key::Runner).unwrap();
-		for text in [
-			"[target.x86_64-unknown-linux-gnu]\nrunner = \"wrap\"\n",
-			"[target.wasm32-unknown-unknown]\nrunner = \"w\"\n",
-			"[target.'cfg(unix)']\nrunner = [\"w\"]\n",
-		] {
-			std::fs::write(&config, text).unwrap();
-			let config = config.canonicalize().unwrap();
-			assert_eq!(runner(&env).as_deref(), Some(config.to_str().unwrap()), "{text}");
-		}
+		// Only a `--config` is what cargo-config2 cannot see.
+		std::fs::write(&config, "[build]\ntarget = \"x\"\n").unwrap();
+		assert_eq!(configured_cli(&inner, &[], Setting::Target).unwrap(), None);
+		let found = configured_cli(&inner, &args(&["--config", "build.target='x'"]), Setting::Target).unwrap();
+		assert_eq!(found.as_deref(), Some("--config build.target='x'"));
+		let found = configured_cli(&inner, &args(&["--config", "target.x.runner='w'"]), Setting::Runner).unwrap();
+		assert_eq!(found.as_deref(), Some("--config target.x.runner='w'"));
+		std::fs::remove_file(&config).unwrap();
+
+		// A runner from the environment, for any target.
+		let runner = |env: &BTreeMap<String, String>| configured_runner(&inner, &[], env).unwrap();
 		std::fs::write(&config, "[target.wasm32-unknown-unknown]\nlinker = \"l\"\n").unwrap();
 		assert_eq!(runner(&env), None);
 		let key = "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER";
@@ -1245,7 +1694,7 @@ mod tests {
 		let reruns = BTreeSet::from(["AWS_LC_SYS_NO_JITTER_ENTROPY".to_owned()]);
 		let env_set = |text: &str| {
 			std::fs::write(&config, text).unwrap();
-			configured(&inner, &[], &env, Key::Env(&reruns)).unwrap()
+			configured_env(&inner, &[], &env, &reruns).unwrap()
 		};
 		let found = env_set("[env]\nAWS_LC_SYS_NO_JITTER_ENTROPY = { value = \"1\", force = true }\n").unwrap();
 		assert!(found.ends_with("'s [env] AWS_LC_SYS_NO_JITTER_ENTROPY"), "{found}");
@@ -1254,9 +1703,573 @@ mod tests {
 
 		// An include cycle is refused rather than followed forever.
 		std::fs::write(&config, "include = \"config.toml\"\n").unwrap();
-		let err = configured_rustflags(&inner, &[]).unwrap_err();
+		let err = configured_runner(&inner, &[], &env).unwrap_err();
 		assert!(err.ends_with("includes itself"), "{err}");
 		std::fs::remove_file(&config).unwrap();
+	}
+
+	/// No flags of swole's own around the host's.
+	fn no_flags() -> Flags {
+		Flags {
+			fallback: Vec::new(),
+			last: Vec::new(),
+		}
+	}
+
+	/// What a build for `target` gets, as Cargo's probe reports it.
+	fn probed(target: &str, flags: &[&str], features: &[&str], rustc: &str) -> Probed {
+		let owned = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
+		Probed {
+			target: target.to_owned(),
+			flags: owned(flags),
+			features: owned(features),
+			rustc: PathBuf::from(rustc),
+		}
+	}
+
+	/// The host triple of the compiler on the `PATH`, which is installed.
+	fn host() -> String {
+		let version = Command::new("rustc").arg("-vV").output().unwrap().stdout;
+		String::from_utf8(version)
+			.unwrap()
+			.lines()
+			.find_map(|line| line.strip_prefix("host: "))
+			.unwrap()
+			.to_owned()
+	}
+
+	/// A crate to build, under a root with a Cargo home of its own, so this host's configuration
+	/// never reaches the build.
+	struct Fixture {
+		root: PathBuf,
+	}
+
+	impl Drop for Fixture {
+		fn drop(&mut self) {
+			let _ = std::fs::remove_dir_all(&self.root);
+		}
+	}
+
+	impl Fixture {
+		/// Writes `files`, paths under the root, among them `home/config.toml` and `ws/crate/`'s
+		/// and its parents' `.cargo/config.toml`.
+		fn new(files: &[(&str, &str)]) -> Self {
+			static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+			let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			let root = std::env::temp_dir().join(format!("swole-fixture-{}-{n}", std::process::id()));
+			let manifest = "[package]\nname = \"fixture\"\nversion = \"0.0.0\"\nedition = \"2021\"\n[workspace]\nresolver = \"2\"\n";
+			for (path, text) in [("ws/crate/Cargo.toml", manifest), ("ws/crate/src/lib.rs", "")]
+				.into_iter()
+				.chain(files.iter().copied())
+			{
+				let path = root.join(path);
+				std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+				std::fs::write(path, text).unwrap();
+			}
+			Self { root }
+		}
+
+		fn dir(&self) -> PathBuf {
+			self.root.join("ws/crate")
+		}
+
+		/// The environment a build runs in: its Cargo home, the `PATH` to find Cargo on, and `extra`.
+		fn env(&self, extra: &[(&str, &str)]) -> BTreeMap<String, String> {
+			let home = self.root.join("home");
+			let mut env = BTreeMap::from([
+				("CARGO_HOME".to_owned(), home.to_str().unwrap().to_owned()),
+				("PATH".to_owned(), std::env::var("PATH").unwrap()),
+			]);
+			env.extend(
+				extra
+					.iter()
+					.map(|(key, value)| ((*key).to_owned(), (*value).to_owned())),
+			);
+			env
+		}
+
+		/// The `--cfg` flags Cargo builds the crate with, in order: the oracle for what swole
+		/// merges, since Cargo is what decides which flags a build gets.
+		fn cargo_cfgs(&self, env: &BTreeMap<String, String>, args: &[&str]) -> Vec<String> {
+			let output = Command::new("cargo")
+				.args(["build", "-v", "--offline"])
+				.args(args)
+				.current_dir(self.dir())
+				.env_clear()
+				.env("PATH", std::env::var_os("PATH").unwrap())
+				.env("CARGO_TARGET_DIR", self.root.join("target"))
+				.envs(env)
+				.output()
+				.unwrap();
+			let stderr = String::from_utf8_lossy(&output.stderr);
+			assert!(output.status.success(), "{stderr}");
+			let running = stderr.lines().find(|line| line.contains("Running `rustc")).unwrap();
+			running
+				.split(' ')
+				.filter(|flag| flag.starts_with("--cfg=m"))
+				.map(|flag| flag.trim_end_matches('`').to_owned())
+				.collect()
+		}
+
+		/// The rustflags the host gives the build, as swole reads them.
+		fn swole_flags(&self, env: &BTreeMap<String, String>, args: &[&str]) -> HostFlags {
+			let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+			rustflags(&mut Command::new("cargo"), &self.dir(), &args, env, &no_flags()).unwrap()
+		}
+
+		/// The `--cfg` flags swole reads for the same build.
+		fn swole_cfgs(&self, env: &BTreeMap<String, String>, args: &[&str]) -> Vec<String> {
+			let given = self.swole_flags(env, args);
+			given
+				.flags
+				.into_iter()
+				.filter(|flag| flag.starts_with("--cfg=m"))
+				.collect()
+		}
+	}
+
+	/// Asserts that Cargo builds the fixture with `expected` among its flags, and swole merges the same.
+	fn agrees_with_cargo(files: &[(&str, &str)], env: &[(&str, &str)], args: &[&str], expected: &[&str]) {
+		let fixture = Fixture::new(files);
+		let env = fixture.env(env);
+		let cargo = fixture.cargo_cfgs(&env, args);
+		assert_eq!(cargo, expected, "Cargo's own");
+		assert_eq!(fixture.swole_cfgs(&env, args), expected, "swole's");
+	}
+
+	#[test]
+	fn merges_the_target_flags_of_every_source_as_cargo_does() {
+		let host = host();
+		let triple_key = format!("CARGO_TARGET_{}_RUSTFLAGS", host.to_uppercase().replace('-', "_"));
+		let at = |table: &str, flags: &str| format!("[{table}]\nrustflags = {flags}\n");
+		let files = [
+			("home/config.toml", at("target.'cfg(unix)'", "[\"--cfg=m_home_unix\"]")),
+			(
+				"ws/.cargo/config.toml",
+				at(&format!("target.{host}"), "[\"--cfg=m_ws_triple\"]")
+					+ &at("target.'cfg(unix)'", "[\"--cfg=m_ws_unix\"]")
+					+ &at("target.'cfg(all())'", "[\"--cfg=m_ws_all\"]")
+					+ &at("target.'cfg(windows)'", "[\"--cfg=m_ws_windows\"]")
+					+ &at("build", "[\"--cfg=m_ws_build\"]"),
+			),
+			(
+				"ws/crate/.cargo/config.toml",
+				// The string form of a list is no mix with the lists the files above hold.
+				at(&format!("target.{host}"), "[\"--cfg=m_crate_triple\"]")
+					+ &at(
+						"target.'cfg(not(windows))'",
+						"\"--cfg=m_crate_not_windows --cfg=m_crate_not_windows2\"",
+					),
+			),
+		];
+		let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (*path, text.as_str())).collect();
+		// Every matching entry, the triple's first, then the cfgs' in the order of their keys, each
+		// joined from the lowest source up: and `build.rustflags` is no part of it.
+		let joined = [
+			"--cfg=m_ws_triple",
+			"--cfg=m_crate_triple",
+			"--cfg=m_ws_all",
+			"--cfg=m_crate_not_windows",
+			"--cfg=m_crate_not_windows2",
+			"--cfg=m_home_unix",
+			"--cfg=m_ws_unix",
+		];
+		agrees_with_cargo(&files, &[], &[], &joined);
+		// A `--config` is the highest source, and the environment's flags sit between it and the files.
+		let cli = format!("target.{host}.rustflags=['--cfg=m_cli_triple']");
+		let unix = "target.'cfg(unix)'.rustflags=['--cfg=m_cli_unix']";
+		let env = [(triple_key.as_str(), "--cfg=m_env_triple")];
+		agrees_with_cargo(
+			&files,
+			&env,
+			&["--config", &cli, "--config", unix],
+			&[
+				"--cfg=m_ws_triple",
+				"--cfg=m_crate_triple",
+				"--cfg=m_env_triple",
+				"--cfg=m_cli_triple",
+				"--cfg=m_ws_all",
+				"--cfg=m_crate_not_windows",
+				"--cfg=m_crate_not_windows2",
+				"--cfg=m_home_unix",
+				"--cfg=m_ws_unix",
+				"--cfg=m_cli_unix",
+			],
+		);
+		// An explicit target is the one whose entries apply.
+		agrees_with_cargo(&files, &[], &["--target", &host], &joined);
+		agrees_with_cargo(&files, &[("CARGO_BUILD_TARGET", &host)], &[], &joined);
+	}
+
+	#[test]
+	fn merges_build_flags_and_includes_as_cargo_does() {
+		let files = [
+			("home/config.toml", "[build]\nrustflags = [\"--cfg=m_home\"]\n"),
+			(
+				"ws/.cargo/config.toml",
+				"include = [\"flags.toml\"]\n[build]\nrustflags = [\"--cfg=m_ws\"]\n",
+			),
+			("ws/.cargo/flags.toml", "[build]\nrustflags = [\"--cfg=m_include\"]\n"),
+			(
+				"ws/crate/.cargo/config.toml",
+				"[build]\nrustflags = [\"-C\", \"link-arg=-Wl,--as-needed\", \"--cfg=m_crate\"]\n",
+			),
+			("ws/crate/extra.toml", "[build]\nrustflags = [\"--cfg=m_extra\"]\n"),
+		];
+		// Where no target sets any, `build.rustflags` of every source, the includes below the file
+		// including them, and the environment's after the files'.
+		let cli = "build.rustflags=['--cfg=m_cli']";
+		let expected = [
+			"--cfg=m_home",
+			"--cfg=m_include",
+			"--cfg=m_ws",
+			"--cfg=m_crate",
+			"--cfg=m_env",
+			"--cfg=m_extra",
+			"--cfg=m_cli",
+		];
+		let env = [("CARGO_BUILD_RUSTFLAGS", "--cfg=m_env")];
+		agrees_with_cargo(&files, &env, &["--config", "extra.toml", "--config", cli], &expected);
+
+		// The two-token form of a flag comes through whole, in order.
+		let fixture = Fixture::new(&files);
+		let flags = fixture.swole_flags(&fixture.env(&[]), &[]).flags;
+		let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+		assert_eq!(
+			flags,
+			[
+				"--cfg=m_home",
+				"--cfg=m_include",
+				"--cfg=m_ws",
+				"-C",
+				"link-arg=-Wl,--as-needed",
+				"--cfg=m_crate"
+			]
+		);
+	}
+
+	#[test]
+	fn reads_cargos_home_once_where_it_is_a_parent_of_the_build() {
+		// `~/.cargo` for a workspace under `~`: the home is also an ancestor's `.cargo`.
+		let files = [("ws/.cargo/config.toml", "[build]\nrustflags = [\"--cfg=m_home\"]\n")];
+		let fixture = Fixture::new(&files);
+		let home = fixture.root.join("ws/.cargo");
+		let env = fixture.env(&[("CARGO_HOME", home.to_str().unwrap())]);
+		assert_eq!(fixture.cargo_cfgs(&env, &[]), ["--cfg=m_home"]);
+		assert_eq!(fixture.swole_cfgs(&env, &[]), ["--cfg=m_home"]);
+	}
+
+	#[test]
+	fn a_string_of_flags_replaces_a_lower_sources_where_a_list_joins() {
+		let files = [
+			(
+				"home/config.toml",
+				"[build]\nrustflags = \"--cfg=m_home --cfg=m_home2\"\n",
+			),
+			(
+				"ws/crate/.cargo/config.toml",
+				"[build]\nrustflags = \"--cfg=m_crate\"\n",
+			),
+		];
+		agrees_with_cargo(&files, &[], &[], &["--cfg=m_crate"]);
+	}
+
+	#[test]
+	fn a_config_string_replaces_the_files_flags_and_not_the_environments() {
+		let files = [("ws/crate/.cargo/config.toml", "[build]\nrustflags = \"--cfg=m_file\"\n")];
+		let env = [("CARGO_BUILD_RUSTFLAGS", "--cfg=m_env")];
+		let cli = ["--config", "build.rustflags='--cfg=m_cli'"];
+		agrees_with_cargo(&files, &env, &[], &["--cfg=m_file", "--cfg=m_env"]);
+		agrees_with_cargo(&files, &env, &cli, &["--cfg=m_env", "--cfg=m_cli"]);
+		agrees_with_cargo(&[], &env, &cli, &["--cfg=m_env", "--cfg=m_cli"]);
+		agrees_with_cargo(&files, &[], &cli, &["--cfg=m_cli"]);
+	}
+
+	#[test]
+	fn an_empty_target_entry_leaves_the_build_flags() {
+		let host = host();
+		let config = format!("[build]\nrustflags = [\"--cfg=m_build\"]\n[target.{host}]\nrustflags = []\n");
+		agrees_with_cargo(
+			&[("ws/crate/.cargo/config.toml", &config)],
+			&[],
+			&[],
+			&["--cfg=m_build"],
+		);
+	}
+
+	// `+avx2` is x86's: another architecture's rustc would ignore it, and select no cfg.
+	#[cfg(target_arch = "x86_64")]
+	#[test]
+	fn evaluates_a_cfg_key_against_the_cfgs_the_flags_without_one_change() {
+		let host = host();
+		// The triple's `-Ctarget-feature` selects the first cfg key, but what that one adds is
+		// not seen by the second: Cargo probes the cfgs once.
+		let config = format!(
+			"[target.{host}]\nrustflags = [\"-Ctarget-feature=+avx2\"]\n\
+			 [target.'cfg(target_feature=\"avx2\")']\nrustflags = [\"-Ctarget-feature=+bmi2\", \"--cfg=m_avx2\"]\n\
+			 [target.'cfg(target_feature=\"bmi2\")']\nrustflags = [\"--cfg=m_bmi2\"]\n"
+		);
+		agrees_with_cargo(&[("ws/crate/.cargo/config.toml", &config)], &[], &[], &["--cfg=m_avx2"]);
+	}
+
+	#[test]
+	fn refuses_flags_it_would_not_give_every_target() {
+		let fixture = Fixture::new(&[("ws/.cargo/config.toml", "[host]\nrustflags = []\n")]);
+		let err = sets_rustflags(&fixture.dir(), &[], &fixture.env(&[])).unwrap_err();
+		assert!(
+			err.ends_with("sets host rustflags, which swole does not merge"),
+			"{err}"
+		);
+		let fixture = Fixture::new(&[]);
+		let err = sets_rustflags(&fixture.dir(), &[], &fixture.env(&[("CARGO_HOST_RUSTFLAGS", "")])).unwrap_err();
+		assert!(err.contains("CARGO_HOST_RUSTFLAGS"), "{err}");
+		// Nothing sets rustflags, so nothing is asked of Cargo.
+		assert!(!sets_rustflags(&fixture.dir(), &[], &fixture.env(&[])).unwrap());
+		// Targets that get one set share it; targets that get two are refused.
+		let same = [
+			probed("a-b-c", &["--cfg=x"], &[], "rustc"),
+			probed("d-e-f", &["--cfg=x"], &[], "rustc"),
+		];
+		assert_eq!(one_set(&same).unwrap(), ["--cfg=x"]);
+		let other = [
+			probed("a-b-c", &["--cfg=x"], &[], "rustc"),
+			probed("d-e-f", &[], &[], "rustc"),
+		];
+		let err = one_set(&other).unwrap_err();
+		assert!(err.contains("a-b-c and d-e-f"), "{err}");
+	}
+
+	#[test]
+	fn puts_the_configured_flags_between_swoles_own() {
+		let fixture = Fixture::new(&[(
+			"ws/.cargo/config.toml",
+			"[build]\nrustflags = [\"-Ctarget-cpu=native\", \"--remap-path-prefix=/w=/src\"]\n",
+		)]);
+		let flags = Flags {
+			fallback: vec!["--remap-path-prefix=/w/p=/workspace".to_owned()],
+			last: vec!["-Cdebuginfo=limited".to_owned()],
+		};
+		let set = |env: &[(&str, &str)]| {
+			let mut cargo = Command::new("cargo");
+			let given = rustflags(&mut cargo, &fixture.dir(), &[], &fixture.env(env), &flags).unwrap();
+			let (_, value) = cargo
+				.get_envs()
+				.find(|(key, _)| *key == "CARGO_ENCODED_RUSTFLAGS")
+				.unwrap();
+			(value.unwrap().to_str().unwrap().to_owned(), given)
+		};
+		let (set_flags, given) = set(&[]);
+		assert_eq!(
+			set_flags,
+			"--remap-path-prefix=/w/p=/workspace\x1f-Ctarget-cpu=native\x1f--remap-path-prefix=/w=/src\x1f-Cdebuginfo=limited"
+		);
+		// What the host gave, which the fingerprint holds, is none of swole's own.
+		assert_eq!(given.flags, ["-Ctarget-cpu=native", "--remap-path-prefix=/w=/src"]);
+		// Cargo ignores its configuration where the environment sets rustflags, so swole does too.
+		let (set_flags, given) = set(&[("RUSTFLAGS", "--cfg=env")]);
+		assert_eq!(
+			set_flags,
+			"--remap-path-prefix=/w/p=/workspace\x1f--cfg=env\x1f-Cdebuginfo=limited"
+		);
+		assert_eq!(given.flags, ["--cfg=env"]);
+		assert!(given.resolved.is_empty());
+	}
+
+	/// A `rustc` that names `cpu` as the host's, as a host whose real CPU is one would.
+	#[cfg(unix)]
+	fn fake_rustc(fixture: &Fixture, cpu: &str) -> PathBuf {
+		use std::os::unix::fs::PermissionsExt;
+		let script = fixture.root.join("rustc");
+		let text = format!(
+			"#!/bin/sh\ncase \"$*\" in\n*target-cpus*) echo '    native - Select the CPU of the current host (currently {cpu}).';;\nesac\n"
+		);
+		std::fs::write(&script, text).unwrap();
+		std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+		script
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn resolves_each_target_of_a_multi_target_build_and_reads_codegen() {
+		let fixture = Fixture::new(&[]);
+		let rustc = fake_rustc(&fixture, "skylake");
+		let rustc = rustc.to_str().unwrap();
+		let found = [
+			probed("a-b-c", &["--codegen=target-cpu=native"], &["avx2"], rustc),
+			probed("d-e-f", &["--codegen=target-cpu=native"], &["avx2"], rustc),
+		];
+		let flags = ["--codegen=target-cpu=native".to_owned()];
+		let resolved = resolved(&found, &flags, &fixture.dir(), &fixture.env(&[])).unwrap();
+		assert_eq!(
+			resolved,
+			[
+				"a-b-c:target-cpu=skylake",
+				"a-b-c:target_feature=\"avx2\"",
+				"d-e-f:target-cpu=skylake",
+				"d-e-f:target_feature=\"avx2\""
+			]
+		);
+	}
+
+	#[test]
+	fn refuses_a_response_file_and_reads_a_relative_home_from_the_build_directory() {
+		let fixture = Fixture::new(&[("ws/crate/h/config.toml", "[build]\nrustflags = [\"--cfg=m_home\"]\n")]);
+		let given = |extra: &[(&str, &str)]| {
+			let mut env = fixture.env(extra);
+			env.insert("CARGO_HOME".to_owned(), "h".to_owned());
+			rustflags(&mut Command::new("cargo"), &fixture.dir(), &[], &env, &no_flags())
+		};
+		// Cargo itself reads the relative home from the build directory.
+		assert_eq!(given(&[]).unwrap().flags, ["--cfg=m_home"]);
+		let error = given(&[("RUSTFLAGS", "@/tmp/bench.rsp")]).err().unwrap();
+		assert!(error.contains("response file"), "{error}");
+	}
+
+	#[test]
+	fn asks_cargo_which_targets_a_build_is_for() {
+		let host = host();
+		let fixture = Fixture::new(&[(
+			"ws/crate/.cargo/config.toml",
+			// A target rustc has no specification for, which nothing builds once another overrides it.
+			"[build]\ntarget = \"swole-no-such-target\"\nrustflags = [\"--cfg=m_build\"]\n",
+		)]);
+		let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+		let targets = |env: &[(&str, &str)], list: &[&str]| -> Vec<String> {
+			let found = probe(&fixture.dir(), &args(list), &fixture.env(env)).unwrap();
+			found.into_iter().map(|one| one.target).collect()
+		};
+		// The environment's scalar replaces the file's, which Cargo would otherwise build.
+		assert_eq!(
+			targets(&[("CARGO_BUILD_TARGET", &host)], &[]),
+			std::slice::from_ref(&host)
+		);
+		assert_eq!(targets(&[], &["--target", &host]), std::slice::from_ref(&host));
+		// One target spelled two ways is one: Cargo builds it once.
+		let config = format!("build.target='{host}'");
+		assert_eq!(
+			targets(&[], &["--config", &config, &format!("--target={host}")]),
+			std::slice::from_ref(&host)
+		);
+		// Where Cargo cannot build for a target, the probe fails as the build would.
+		let err = probe(&fixture.dir(), &[], &fixture.env(&[])).unwrap_err();
+		assert!(err.contains("which the build would fail on too"), "{err}");
+		// And a target's rustflags are those Cargo gives it.
+		let found = probe(&fixture.dir(), &args(&["--target", &host]), &fixture.env(&[])).unwrap();
+		assert_eq!(found[0].flags, ["--cfg=m_build"]);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn resolves_the_features_a_flag_selects_against_the_real_cpu() {
+		let fixture = Fixture::new(&[]);
+		let native = ["-Ctarget-cpu=native".to_owned()];
+		// One flag, two hosts: the same text resolves to what each one's CPU has.
+		let resolve = |cpu: &str, features: &[&str]| {
+			let rustc = fake_rustc(&fixture, cpu);
+			let found = [probed(
+				"x-y-z",
+				&["-Ctarget-cpu=native"],
+				features,
+				rustc.to_str().unwrap(),
+			)];
+			resolved(&found, &native, &fixture.dir(), &fixture.env(&[])).unwrap()
+		};
+		let avx512 = resolve("icelake-server", &["avx2", "avx512f"]);
+		let avx2 = resolve("skylake", &["avx2"]);
+		assert_eq!(
+			avx512,
+			[
+				"target-cpu=icelake-server",
+				"target_feature=\"avx2\"",
+				"target_feature=\"avx512f\""
+			]
+		);
+		assert_eq!(avx2, ["target-cpu=skylake", "target_feature=\"avx2\""]);
+		let label = |resolved: Vec<String>| {
+			let flags = HostFlags {
+				flags: native.to_vec(),
+				resolved,
+			};
+			crate::fingerprint::Fingerprint::fixture()
+				.with_rustflags(&flags)
+				.label()
+		};
+		assert_ne!(label(avx512), label(avx2));
+		// An explicit CPU resolves its features but not the host's CPU, which it does not use.
+		let found = [probed("x-y-z", &[], &["avx2"], "/nonexistent/rustc")];
+		let explicit = ["-Ctarget-feature=+avx2".to_owned()];
+		let resolved = resolved(&found, &explicit, &fixture.dir(), &fixture.env(&[])).unwrap();
+		assert_eq!(resolved, ["target_feature=\"avx2\""]);
+		// `-C target_cpu` is `-C target-cpu`, but only an option's name is read: a path that
+		// spells one is no option.
+		let names =
+			|flags: &[&str]| names_cpu_or_features(&flags.iter().map(|flag| (*flag).to_owned()).collect::<Vec<_>>());
+		assert!(names(&["-C", "target_cpu=native"]));
+		assert!(names(&["--codegen=target-feature=+avx2"]));
+		assert!(!names(&["--remap-path-prefix=/work/target_cpu=native", "--cfg=a"]));
+	}
+
+	// `+avx2` is x86's: another architecture's rustc would ignore it, and enable no feature.
+	#[cfg(target_arch = "x86_64")]
+	#[test]
+	fn reads_the_features_cargo_enables_for_the_hosts_flags() {
+		let files = [(
+			"ws/crate/.cargo/config.toml",
+			"[build]\nrustflags = [\"-Ctarget-feature=+avx2\"]\n",
+		)];
+		let fixture = Fixture::new(&files);
+		let given = fixture.swole_flags(&fixture.env(&[]), &[]);
+		assert_eq!(given.flags, ["-Ctarget-feature=+avx2"]);
+		assert!(
+			given.resolved.contains(&"target_feature=\"avx2\"".to_owned()),
+			"{:?}",
+			given.resolved
+		);
+		// What the environment says is read the same way, and a flag that names no CPU or feature
+		// runs nothing: this build has no Cargo to ask.
+		let env = fixture.env(&[("RUSTFLAGS", "-Ctarget-feature=+bmi2")]);
+		let given = fixture.swole_flags(&env, &[]);
+		assert!(
+			given.resolved.contains(&"target_feature=\"bmi2\"".to_owned()),
+			"{:?}",
+			given.resolved
+		);
+		let mut env = fixture.env(&[("RUSTFLAGS", "--cfg=a")]);
+		env.insert("PATH".to_owned(), "/nonexistent".to_owned());
+		let given = rustflags(&mut Command::new("cargo"), &fixture.dir(), &[], &env, &no_flags()).unwrap();
+		assert!(given.resolved.is_empty());
+	}
+
+	#[test]
+	fn leaves_the_remaps_of_the_workspace_root_out_of_the_hosts_flags() {
+		let flags = |flags: &[&str]| flags.iter().map(|flag| (*flag).to_owned()).collect::<Vec<_>>();
+		let own = flags(&["--remap-path-prefix=/home/a/moq=${workspace}"]);
+		let without = |given: &[&str]| without_workspace_remaps(&flags(given), &own);
+		// The root's own remap, in either form, is swole's repeated.
+		assert_eq!(
+			without(&[
+				"--remap-path-prefix=/home/a/moq=${workspace}",
+				"-Ctarget-cpu=native",
+				"--remap-path-prefix",
+				"/home/a/moq=${workspace}",
+			]),
+			flags(&["-Ctarget-cpu=native"])
+		);
+		// A relative source can change what `file!()` records, and another checkout's path is no
+		// repeat of this one's.
+		let kept = [
+			"--remap-path-prefix=benches=${workspace}",
+			"--remap-path-prefix",
+			"/home/b/moq=${workspace}",
+			"--remap-path-prefix=/home/a/moq=/src",
+		];
+		assert_eq!(without(&kept), flags(&kept));
+		// Once another remap precedes it, a repeat would override that one, so it stays.
+		let after = [
+			"--remap-path-prefix=/home/a/moq/sub=/x",
+			"--remap-path-prefix=/home/a/moq=${workspace}",
+		];
+		assert_eq!(without(&after), flags(&after));
 	}
 
 	#[test]

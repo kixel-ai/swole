@@ -69,6 +69,7 @@ mod recorded;
 mod reuse;
 mod scaling;
 mod sites;
+mod test;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -90,13 +91,14 @@ usage: swole quick [<base>] [options] [-- cargo bench args...]
        swole inspect <benchmark> [<base>] [-- cargo bench args...]
        swole bisect <good> <bad> [--mode quick|sim] [options] [-- cargo bench args...]
        swole list [-- cargo bench args...]
+       swole test [<filter>...] [options] [-- cargo test args...]
        swole fingerprint quick|sim|bench
 
 quick counts each benchmark once, natively, with this host's perf counters, and with <base>
 again to learn its noise; sim counts each under Valgrind, the same on any host that shares its
 fingerprint; bench times each by wall clock, with every perf counter this host allows. With
 <base>, a commit, each measures <base> too, in a worktree of its own under ~/.cache/swole, and
-prints each change.
+prints each change. test runs the workspace's tests instead (swole test --help).
 
 inspect runs one benchmark under Valgrind (Linux, with objdump) and prints its hottest source
 lines and functions, each function's code size, and annotated disassembly, or with <base> what
@@ -141,6 +143,15 @@ pub fn main() -> ExitCode {
 	if args.first().map(String::as_str) == Some(PROBE) {
 		print!("{}", fingerprint::cpu());
 		return ExitCode::SUCCESS;
+	}
+	if args.first().map(String::as_str) == Some(test::GRANTED) {
+		// Returns only when it could not become the batch, which, like any program swole runs,
+		// gets none of the capabilities a wrapper raised.
+		let err = perf::drop_ambient()
+			.and_then(|()| test::granted(&args[1..]))
+			.unwrap_err();
+		eprintln!("swole: {err}");
+		return ExitCode::FAILURE;
 	}
 	if args.first().map(String::as_str) == Some(cargo::CAPTURE) {
 		return match cargo::capture(&args[1..]) {
@@ -228,6 +239,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 		};
 	}
 	match command.as_str() {
+		"test" => test::test(rest),
 		"inspect" => inspect::inspect(rest),
 		"bisect" => bisect::bisect(rest),
 		"list" => {
@@ -419,6 +431,11 @@ pub(crate) struct Job {
 	codspeed: bool,
 	/// Each variable its build read, as [`inputs::Units::env`] names it.
 	build: BTreeSet<String>,
+	/// Each directory whose paths belong to the checkout or the build, not the host.
+	owned: BTreeSet<PathBuf>,
+	/// The rustflags the host gave its build, which its count depends on, none for a program
+	/// built elsewhere.
+	rustflags: fingerprint::HostFlags,
 }
 
 impl Job {
@@ -469,7 +486,11 @@ impl Measure {
 
 /// Each benchmark's headline count under one fingerprint, and every other measure of it.
 pub(crate) struct Counts {
+	/// The label of the counts' series: the environment's, and the build's rustflags.
 	pub fingerprint: String,
+	/// The label without the build's rustflags, which two trees' counts must share to compare:
+	/// the series of the tree under test names them, whichever the other was built with.
+	pub environment: String,
 	/// The fingerprint's inputs, a line each, reflecting the benchmark process's loaded libc.
 	pub host: String,
 	/// The median of a benchmark's samples, or its one count.
@@ -504,6 +525,7 @@ impl Counts {
 	pub(crate) fn none(counter: &Counter) -> Self {
 		Self {
 			fingerprint: counter.fingerprint.clone(),
+			environment: counter.fingerprint.clone(),
 			host: counter.host.clone(),
 			counts: BTreeMap::new(),
 			spread: BTreeMap::new(),
@@ -571,6 +593,7 @@ pub(crate) struct Counter {
 }
 
 enum CounterKind {
+	/// Counts under Valgrind, whose fingerprint is as probed, before any build gave rustflags.
 	Valgrind(Box<Fingerprint>),
 	Perf {
 		native: Box<Native>,
@@ -610,6 +633,20 @@ impl Counter {
 			Mode::Bench => unreachable!("bench times rather than counts"),
 		};
 		Ok(counter)
+	}
+
+	/// The fingerprint and its inputs, a line each, of counts of benchmarks built with `rustflags`.
+	pub(crate) fn labeled(&self, rustflags: &fingerprint::HostFlags) -> (String, String) {
+		match &self.kind {
+			CounterKind::Valgrind(fingerprint) => {
+				let fingerprint = fingerprint.with_rustflags(rustflags);
+				(fingerprint.label(), fingerprint.describe())
+			}
+			CounterKind::Perf { native, .. } => {
+				let native = native.with_rustflags(rustflags);
+				(native.label(), native.describe())
+			}
+		}
 	}
 
 	/// The measures `metrics.json` holds, a series each, each by the name a count's details give it
@@ -721,6 +758,11 @@ fn valgrind(detail: Dump) -> Result<Command, String> {
 		"--instr-atstart=no",
 		"--trace-children=yes",
 		"--compress-strings=no",
+		// Valgrind otherwise runs the host's `debuginfod-find` for each binary's debug info when
+		// `DEBUGINFOD_URLS` is set: a process `--trace-children` runs under the preload, so what
+		// libdebuginfod, OpenSSL and systemd read would enter every benchmark's environment hash,
+		// and the launch would depend on the network. The variable itself stays the benchmark's.
+		"--enable-debuginfod=no",
 	]);
 	command.args(match detail {
 		Dump::Function => &["--dump-line=no"][..],
@@ -759,24 +801,81 @@ pub(crate) fn cache() -> Result<PathBuf, String> {
 }
 
 /// Valgrind on swole's own `PATH`, found once, so the fingerprint and every count run
-/// the same one even when a job's environment sets another `PATH`.
+/// the same one even when a job's environment sets another `PATH`. Fails unless it is
+/// new enough, so no launch can skip the check.
 pub(crate) fn valgrind_path() -> Result<&'static Path, String> {
-	static PATH: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
-	PATH.get_or_init(|| {
-		use std::os::unix::fs::PermissionsExt;
-		let path = std::env::var_os("PATH").unwrap_or_default();
-		std::env::split_paths(&path)
-			.map(|dir| dir.join("valgrind"))
-			.find(|file| {
-				file.metadata()
-					.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-			})
-			.ok_or_else(|| "valgrind is not on PATH".to_owned())
+	found_valgrind().map(|(path, _)| path.as_path())
+}
+
+/// What the Valgrind [`valgrind_path`] names prints for `--version`, trimmed.
+pub(crate) fn valgrind_version() -> Result<&'static str, String> {
+	found_valgrind().map(|(_, version)| version.as_str())
+}
+
+fn found_valgrind() -> Result<&'static (PathBuf, String), String> {
+	static VALGRIND: std::sync::OnceLock<Result<(PathBuf, String), String>> = std::sync::OnceLock::new();
+	VALGRIND
+		.get_or_init(|| {
+			use std::os::unix::fs::PermissionsExt;
+			let path = std::env::var_os("PATH").unwrap_or_default();
+			let file = std::env::split_paths(&path)
+				.map(|dir| dir.join("valgrind"))
+				.find(|file| {
+					file.metadata()
+						.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+				})
+				.ok_or_else(|| "valgrind is not on PATH".to_owned())?;
 			// Absolute, since jobs run in directories of their own.
-			.and_then(|file| std::path::absolute(&file).map_err(|e| format!("cannot resolve {}: {e}", file.display())))
-	})
-	.as_deref()
-	.map_err(Clone::clone)
+			let file = std::path::absolute(&file).map_err(|e| format!("cannot resolve {}: {e}", file.display()))?;
+			let out = Command::new(&file)
+				.arg("--version")
+				.output()
+				.map_err(|e| format!("cannot run {} --version: {e}", file.display()))?;
+			if !out.status.success() {
+				return Err(format!(
+					"{} --version failed ({}): {}",
+					file.display(),
+					out.status,
+					String::from_utf8_lossy(&out.stderr)
+				));
+			}
+			let version = String::from_utf8(out.stdout)
+				.map_err(|_| format!("{} --version printed something not UTF-8", file.display()))?
+				.trim()
+				.to_owned();
+			supported(&version)?;
+			Ok((file, version))
+		})
+		.as_ref()
+		.map_err(Clone::clone)
+}
+
+/// Fails with what to do unless `version`, as `valgrind --version` prints it, is 3.20 or later,
+/// which added the `--enable-debuginfod` option every launch passes.
+fn supported(version: &str) -> Result<(), String> {
+	let found = version.strip_prefix("valgrind-").and_then(|v| {
+		let mut parts = v.split('.').map(|part| part.parse::<u32>().ok());
+		Some((parts.next()??, parts.next()??))
+	});
+	match found {
+		Some(found) if found >= (3, 20) => Ok(()),
+		_ => Err(format!(
+			"{version} is not supported: swole needs Valgrind 3.20 or later; install a newer one on PATH"
+		)),
+	}
+}
+
+/// The executable `program` that `PATH` finds, if any: absolute, since what runs it may run in a
+/// directory of its own.
+pub(crate) fn which(program: &str) -> Option<PathBuf> {
+	use std::os::unix::fs::PermissionsExt;
+	std::env::split_paths(&std::env::var_os("PATH")?)
+		.map(|dir| dir.join(program))
+		.find(|file| {
+			file.metadata()
+				.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+		})
+		.and_then(|file| std::path::absolute(file).ok())
 }
 
 /// Counts the benchmarks in `dir` with `counter`: builds them, then runs each job. When
@@ -817,6 +916,8 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 				expect: None,
 				codspeed: false,
 				build: BTreeSet::new(),
+				owned: BTreeSet::new(),
+				rustflags: fingerprint::HostFlags::default(),
 			})
 			.collect()
 	};
@@ -945,6 +1046,9 @@ pub(crate) fn measure_jobs(
 	}
 	let mut counts = Counts::none(counter);
 	counts.reused = reused_names;
+	// Every job has the build's flags, and with no job nothing counts under a fingerprint.
+	let rustflags = jobs.first().map(|job| job.rustflags.clone()).unwrap_or_default();
+	(counts.fingerprint, counts.host) = counter.labeled(&rustflags);
 	// Each count's benchmark and loaded libc, every round's, which one fingerprint must cover.
 	let mut libcs: Vec<(String, Option<String>)> = first
 		.iter()
@@ -1047,16 +1151,20 @@ pub(crate) fn measure_jobs(
 	if let Some(bench_libc) =
 		fingerprint::require_single_libc(libcs.iter().map(|(name, libc)| (name.as_str(), libc.as_deref())), true)?
 	{
-		(counts.fingerprint, counts.host) = match &counter.kind {
+		let (environment, resolved) = match &counter.kind {
 			CounterKind::Valgrind(probe) => {
-				let resolved = probe.with_libc(bench_libc);
-				(resolved.label(), resolved.describe())
+				let environment = probe.with_libc(bench_libc);
+				let resolved = environment.with_rustflags(&rustflags);
+				(environment.label(), (resolved.label(), resolved.describe()))
 			}
 			CounterKind::Perf { native, .. } => {
-				let resolved = native.with_libc(Some(bench_libc));
-				(resolved.label(), resolved.describe())
+				let environment = native.with_libc(Some(bench_libc));
+				let resolved = environment.with_rustflags(&rustflags);
+				(environment.label(), (resolved.label(), resolved.describe()))
 			}
 		};
+		counts.environment = environment;
+		(counts.fingerprint, counts.host) = resolved;
 	}
 	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
 	let mut allocs: BTreeMap<String, Vec<Measure>> = BTreeMap::new();
@@ -1093,7 +1201,7 @@ pub(crate) fn measure_jobs(
 	let mut unwatched = Vec::new();
 	for (name, taken) in samples {
 		let details: Vec<Vec<Measure>> = taken.iter().map(|(_, details)| details.clone()).collect();
-		let mut details = median(&details).map_err(|err| format!("{name}: {err}"))?;
+		let mut details = summarize(&details).map_err(|err| format!("{name}: {err}"))?;
 		details.extend(allocs.remove(&name).unwrap_or_default());
 		if !details.is_empty() {
 			counts.details.insert(name.clone(), details);
@@ -1116,13 +1224,18 @@ pub(crate) fn measure_jobs(
 				unwatched.push(name.clone());
 			}
 			let build = &job.build;
+			let outside: Vec<&Path> = std::iter::once(dir)
+				.chain(job.owned.iter().map(PathBuf::as_path))
+				.collect();
 			counts.files.insert(name.clone(), trace.files(dir));
+			let host = trace.host(&outside);
 			counts.env.insert(
 				name.clone(),
 				inputs::Env {
 					run: trace.env,
 					first: trace.first,
 					build: build.clone(),
+					host,
 				},
 			);
 		}
@@ -1184,12 +1297,11 @@ pub(crate) fn measure_jobs(
 	Ok(counts)
 }
 
-/// Each measure of a benchmark's `samples`, the median of its values, with their least and most
-/// when it took more than one, or when a sample is itself a spread, such as quick's recorded counts
-/// whose passes disagreed, so a measure that moves reads as its spread, not one draw.
+/// Each measure's median and observed spread, or the mean of the top-down shares across rounds.
+/// A sample's own spread, such as quick's recorded counts whose passes disagreed, is included.
 /// A ratio of counters a sample may leave undefined, as a top-down split when neither of its pair
 /// counted, is kept only when every sample defines it; any other measure every sample must have.
-pub(crate) fn median(samples: &[Vec<Measure>]) -> Result<Vec<Measure>, String> {
+pub(crate) fn summarize(samples: &[Vec<Measure>]) -> Result<Vec<Measure>, String> {
 	let mut names: Vec<(&str, &'static str)> = Vec::new();
 	for measure in samples.iter().flatten() {
 		if !names.iter().any(|(name, _)| *name == measure.name) {
@@ -1216,13 +1328,20 @@ pub(crate) fn median(samples: &[Vec<Measure>]) -> Result<Vec<Measure>, String> {
 			}
 		}
 		values.sort_by(f64::total_cmp);
-		let mut median = Measure::new(name, values[values.len() / 2], unit);
 		let (least, most) = (values[0], values[values.len() - 1]);
-		median.spread = match bounds {
+		// Each round partitions its own slots. Taking a median separately for each share can
+		// combine different rounds into a partition that never occurred and exceeds 100%.
+		let value = if perf::topdown_share(name) {
+			(values.iter().sum::<f64>() / values.len() as f64).clamp(least, most)
+		} else {
+			values[values.len() / 2]
+		};
+		let mut measure = Measure::new(name, value, unit);
+		measure.spread = match bounds {
 			Some((l, m)) => Some((least.min(l), most.max(m))),
 			None => (values.len() > 1).then_some((least, most)),
 		};
-		measures.push(median);
+		measures.push(measure);
 	}
 	Ok(measures)
 }
@@ -1704,6 +1823,12 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump) -> Result<Profil
 	resolve_valgrind_lib(&mut command)?;
 	// Set before the launch is padded, which then takes up whatever length the path has.
 	command.env(inputs::DIR, dir);
+	// A `--program`'s shell inherits swole's environment, whose counter settings are a native count's.
+	// Removed before the launch is padded, which they would otherwise leave shorter than it was sized.
+	command
+		.env_remove(perf::COUNTERS)
+		.env_remove(perf::INHERIT)
+		.env_remove(perf::ITERATIONS);
 	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	let file = |name: &str| {
 		std::fs::File::create(dir.join(name)).map_err(|e| format!("cannot create {}: {e}", dir.join(name).display()))
@@ -1722,11 +1847,7 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump) -> Result<Profil
 	if let Some(cwd) = command.get_current_dir() {
 		valgrind.current_dir(cwd);
 	}
-	let mut env = environment(&command, preload, label, true)?;
-	// A `--program`'s shell inherits swole's environment, whose counter settings are a native count's.
-	env.remove(OsStr::new(perf::COUNTERS));
-	env.remove(OsStr::new(perf::INHERIT));
-	env.remove(OsStr::new(perf::ITERATIONS));
+	let env = environment(&command, preload, label, true)?;
 	valgrind.env_clear().envs(env);
 	let status = valgrind.status().map_err(|e| format!("cannot run valgrind: {e}"))?;
 	if !status.success() {
@@ -1859,6 +1980,16 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn needs_the_valgrind_that_turns_debuginfod_off() {
+		for old in ["valgrind-3.18.1", "valgrind-3.19.0", "valgrind", ""] {
+			assert!(supported(old).unwrap_err().contains("3.20 or later"), "{old}");
+		}
+		for new in ["valgrind-3.20.0", "valgrind-3.27.1", "valgrind-4.0.0.SVN"] {
+			supported(new).unwrap();
+		}
+	}
+
+	#[test]
 	fn a_ratio_some_sample_leaves_undefined_drops_but_a_counter_fails() {
 		let split = |value| Measure::new("topdown branch mispredicts", value, "%");
 		let counter = |value| Measure::new("cycles:u", value, "events");
@@ -1875,23 +2006,38 @@ mod tests {
 				vec![counter(3.0), split(6.0)],
 			],
 		] {
-			let measures = median(&samples).unwrap();
+			let measures = summarize(&samples).unwrap();
 			assert_eq!(measures.len(), 1);
 			assert_eq!(measures[0].name, "cycles:u");
 			assert_eq!(measures[0].spread, Some((1.0, 3.0)));
 		}
-		assert!(median(&[vec![counter(1.0), split(5.0)], vec![split(6.0)]]).is_err());
+		assert!(summarize(&[vec![counter(1.0), split(5.0)], vec![split(6.0)]]).is_err());
 		// A lone sample that is itself a spread, as quick's passes that disagreed on a recorded
 		// count give, stays one, and widens a median of several.
 		let spread = |value, spread| Measure {
 			spread,
 			..Measure::new("turns", value, recorded::UNIT)
 		};
-		let lone = median(&[vec![spread(5.0, Some((3.0, 5.0)))]]).unwrap();
+		let lone = summarize(&[vec![spread(5.0, Some((3.0, 5.0)))]]).unwrap();
 		assert_eq!(lone[0].spread, Some((3.0, 5.0)));
-		let several = median(&[vec![spread(5.0, Some((3.0, 5.0)))], vec![spread(4.0, None)]]).unwrap();
+		let several = summarize(&[vec![spread(5.0, Some((3.0, 5.0)))], vec![spread(4.0, None)]]).unwrap();
 		assert_eq!(several[0].spread, Some((3.0, 5.0)));
-		assert_eq!(median(&[vec![spread(5.0, None)]]).unwrap()[0].spread, None);
+		assert_eq!(summarize(&[vec![spread(5.0, None)]]).unwrap()[0].spread, None);
+	}
+
+	#[test]
+	fn summarizes_topdown_shares_as_one_partition() {
+		// The first three shares each have a median of 50% across these rounds.
+		let samples = [[50.0, 50.0, 0.0, 0.0], [50.0, 0.0, 50.0, 0.0], [0.0, 50.0, 50.0, 0.0]].map(|shares| {
+			perf::LEVEL_ONE
+				.into_iter()
+				.zip(shares)
+				.map(|(name, share)| Measure::new(name, share, "%"))
+				.collect()
+		});
+		let shares = summarize(&samples).unwrap();
+		assert_eq!(shares.iter().map(|share| share.value).sum::<f64>(), 100.0);
+		assert!(shares[..3].iter().all(|share| share.spread == Some((0.0, 50.0))));
 	}
 
 	#[test]
