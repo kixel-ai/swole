@@ -83,15 +83,17 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 	print!("{}", crate::threaded(&threaded));
 	// The functions behind each change follow the details, of the same benchmarks in their order.
 	let pick = metrics::Pick::new(order, options.all_details, true);
+	let (base_shown, head_shown) = (before.shown(), after.shown());
 	print!(
 		"{}",
 		metrics::details(
-			Some(&before.shown()),
-			&after.shown(),
+			Some(&base_shown),
+			&head_shown,
 			&std::collections::BTreeMap::new(),
 			&pick,
 		)
 	);
+	print!("{}", crate::scaling::table(Some(&base_shown), &head_shown));
 	print!("{}", crate::attribution::table(&before, &after, pick.names()));
 	print!("{}", crate::attribution::sites(&before, &after, pick.names()));
 	if let Some(report) = &options.report {
