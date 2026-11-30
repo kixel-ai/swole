@@ -92,7 +92,7 @@ const NAMES: [&[u8]; 23] = [
 /// Whether the harness has a call measured, as it says through [`swole_measuring`].
 static MEASURING: AtomicBool = AtomicBool::new(false);
 
-/// Whether the harness ever had a call measured, which a harness too old to say never does.
+/// Whether the harness ever had a call measured, which CodSpeed's crates never say.
 static MEASURED: AtomicBool = AtomicBool::new(false);
 
 /// Marks the reads that follow as made inside a measured call, or no longer; the harness calls it

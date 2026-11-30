@@ -420,8 +420,8 @@ impl Reuse {
 
 	/// What to keep of `found`, measured fresh under `plan`, or why it cannot be kept: it
 	/// could move, or an input it read cannot be observed again.
-	pub(crate) fn prepare(&self, plan: &Plan, found: &Found) -> Result<Prepared, String> {
-		if found.threaded || !found.watched {
+	pub(crate) fn prepare(&self, plan: &Plan, job: &Job, found: &Found) -> Result<Prepared, String> {
+		if found.threaded || !job.watched() {
 			return Err("other threads may have run beside it".to_owned());
 		}
 		let trace = &found.inputs;
@@ -834,7 +834,6 @@ fn encode(found: &Found) -> Result<Value, String> {
 		None => Value::Null,
 		Some(heap::Allocs::Counted(counted)) => json!({ "counted": measures(counted)? }),
 		Some(heap::Allocs::Bypassed) => json!("bypassed"),
-		Some(heap::Allocs::Unwatched) => json!("unwatched"),
 	};
 	let trace = &found.inputs;
 	let values = |map: &BTreeMap<String, BTreeSet<Option<String>>>| -> Value {
@@ -904,7 +903,6 @@ fn decode(value: &Value) -> Result<Found, String> {
 	let allocs = match &value["allocs"] {
 		Value::Null => None,
 		Value::String(kind) if kind == "bypassed" => Some(heap::Allocs::Bypassed),
-		Value::String(kind) if kind == "unwatched" => Some(heap::Allocs::Unwatched),
 		counted => Some(heap::Allocs::Counted(unmeasures(&counted["counted"])?)),
 	};
 	let throughput = match &value["throughput"] {
@@ -920,7 +918,6 @@ fn decode(value: &Value) -> Result<Found, String> {
 		name: value["name"].as_str().ok_or_else(|| bad("name"))?.to_owned(),
 		count: value["count"].as_u64().ok_or_else(|| bad("count"))?,
 		threaded: false,
-		watched: true,
 		libc: value["libc"].as_str().map(str::to_owned),
 		details: unmeasures(&value["details"])?,
 		throughput,
@@ -1024,7 +1021,6 @@ mod tests {
 			name: "a::b[1 2]".to_owned(),
 			count: 1234,
 			threaded: false,
-			watched: true,
 			libc: Some("static".to_owned()),
 			details: vec![
 				Measure::new("instructions", 1234.0, "instructions"),

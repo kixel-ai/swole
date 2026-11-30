@@ -10,10 +10,9 @@ tree:
   [fingerprint](#fingerprints): hosted CI, a self-hosted runner, or an agent's own, with no
   third-party service in the loop. It replaces CodSpeed's runner over the benchmarks as they are
   written for it.
-- `swole quick`, an agent's local spot-check, counts them [natively](#quick), once each, with
-  the host's Linux perf counters, 20 to 50 times faster, comparable only on hosts like this one,
-  and exact for a call far shorter than the timer's tick, where an interrupt is unlikely; `sim`
-  is the mode that repeats exactly.
+- `swole quick`, an agent's local spot-check, counts them [natively](#quick), once each (and with
+  `<base>`, again for each [noise floor](#noise-floors)), with the host's Linux perf counters, 20 to
+  50 times faster, and comparable only on hosts like this one.
 - `swole bench`, what gates a release, [times](#bench) them by wall clock on any Linux or macOS host, alone or paired
   with a base commit's, beside what each process used and every perf counter the host's
   [capabilities](#capabilities) allow.
@@ -31,7 +30,24 @@ Three crates:
 - `cargo-swole`, the runner, installed as both `swole` and `cargo swole`.
 
 ```bash
-nix run github:kixel-ai/swole -- sim --out metrics.json   # or, without Nix:
+rev=aabc67aa5cbdac7328ecf593c1334d0b02b3bb0f
+nix run "github:kixel-ai/swole/$rev" -- sim --out metrics.json
+# Install from the Git repository if using Cargo directly:
+cargo install --locked --git https://github.com/kixel-ai/swole --rev "$rev" cargo-swole
+```
+
+Use the same Git revision for the runner and the harness. The version check compares crate
+versions, so two Git revisions sharing a version can pass it. Run
+`nix shell "github:kixel-ai/swole/$rev"` to put the pinned runner on `PATH` for the harness
+examples. With a Cargo install, put Valgrind on `PATH` for `sim` and `inspect`, and `objdump`
+for `inspect`.
+
+The first line below is the registry install command for after the first crates.io release.
+The commands that follow show usage with swole harness targets. CodSpeed targets execute their
+benchmarks during discovery, including `swole list`. Run `swole --help` for the installed
+runner's full command and option list.
+
+```text
 cargo install --locked cargo-swole   # Valgrind from PATH
 swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
 swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
@@ -130,8 +146,8 @@ median of the five, with their least and most beside it, marked sampled (`~`): f
 cache misses, branch mispredicts, and estimated cycles alike, in the tables and as `lower` and
 `upper` in `--report`, and for the instructions and estimated cycles, as `lower_value` and
 `upper_value` in `metrics.json`. So does every benchmark whose threads swole cannot see: those of
-CodSpeed's crates and of a `--program`, whose harness runs every benchmark in one process, and of
-a harness too old to say. A harness benchmark that ran alone counts once: under the preload's
+CodSpeed's crates and of a `--program`, whose harness runs every benchmark in one process.
+A harness benchmark that ran alone counts once: under the preload's
 randomness and clock it repeats exactly, but for an input the host decides, such as the order a
 directory lists its entries in, which no repeat on one host would show.
 
@@ -273,7 +289,7 @@ count, and a file's contents are the host's. So an exact count whose call reads 
 path fails the run, naming each read: read it in the benchmark's setup, which no count
 includes. A count's call follows one the harness does not count, so a
 read a library makes once a process, as aws-lc's first draw of randomness stats
-`/dev/sysgenid`, lands outside it. A harness too old to say which call it measures fails an
+`/dev/sysgenid`, lands outside it. A harness that never says which call it measures fails an
 exact count, since its reads would all pass as setup's, and so does another library in
 `LD_PRELOAD`, which could replace a function a count runs. A path
 read outside a count enters no hash: `--report` names it, but a host where it holds something
@@ -388,8 +404,7 @@ benchmark the details print, in their order, the three to five functions whose o
 marked, and then the [sites](#sites) behind each allocation change. `swole bench <base>` builds both sides in the same worktree and times
 them [paired](#bench). Both sides' harness targets must resolve `swole` to the runner's own
 release, as [What it counts](#what-it-counts) requires, so a base from before a `swole` upgrade
-fails the run; the notes below on a side whose harness predates a feature describe a runner and
-harness that once ran across releases. One directory
+fails the run. One directory
 counts both sides, so a path the build compiles in, such as a panic's location, is the same in
 each and moves neither count. The worktree sits outside the repository, so no
 `.cargo/config.toml` but each side's own configures its build, and is kept so its build stays
@@ -418,6 +433,40 @@ fails, as does one compare cannot resolve by name alone, such as `name@1.0` or a
 package.
 Another compare of the same repository waits, on a lock beside the worktree, until this one
 has counted both sides.
+
+### Noise floors
+
+A `sim` count that is not sampled repeats exactly, and a sampled one carries the spread of its
+runs, so `sim` judges a change by those. `quick`'s counts are one native run each, whose
+instructions an interrupt moves by one or two and whose time, misses, and memory move with the
+host's load, so `swole quick <base>` learns how far two counts of the same code differ, for each
+benchmark and measure of this repository on this host's fingerprint (and, for a benchmark that
+reads variables of its environment, under the same variables), and judges each change against it
+instead of a fixed percentage. After it counts the working tree it counts it again: once more
+for each benchmark whose count is not sampled, and seven more times for those with no floor yet,
+only those; the recounts always measure fresh. A kept result of the working tree (see [Reuse](#reuse)) is judged by its floor as a measured count is, and counts again only when some perf counter event it counted exactly (`cycles:u`, say) has no floor at its value, and then all eight counts are fresh, since the kept count is of an earlier run's. For each measure it records the most two of those counts differed by and their mean.
+A floor judges a change only when the mean of its two counts is within twice or half of every
+count that learned it, which are the working tree's, since the spread of a count of a few
+instructions says nothing of one in the thousands: a floor learned at 500 judges changes whose
+mean is 250 to 1,000, and a larger change, or one of a benchmark that counted in another series
+on each side, has none; a benchmark whose count changed scale relearns a floor on the next run. Each change beside a floor says how it compares, at the mean of the two counts,
+so it reads the same either way round: `+6.66% (1.3× noise)` beyond it, `(within noise)` inside
+it, or `(no noise observed)` from a floor of zero, where the counts repeated exactly and any
+change moves the benchmark. A change within its floor held, whichever of the headline or the
+details table it is in, a benchmark whose instructions held but whose other perf counter event moved beyond
+its floor prints its details, and a likely cause is read only from what moved. A measure a run
+sampled has its own spread and learns no floor.
+
+The floors are one file for each repository (every worktree of a clone shares it, under a lock)
+and fingerprint under `~/.cache/swole/noise` (or `$XDG_CACHE_HOME`), holding for each measure
+a few groups of counts, of one scale each, the newest to 28 pairs, and at most the most recently
+counted benchmarks that fit in 8 MiB, so later runs add to the first rather than replace it, and
+old code's noise ages out. A floor is the largest spread seen among the groups that judge it, so
+it shrinks only as old groups age out. Delete the file to learn again. `--report` records each
+benchmark's groups as `noise`, by measure: the `absolute` spread, the `mean_least` and
+`mean_most` of the counts that had it, and their `pairs`.
+`bench` judges its timing by its own paired intervals, and a `sim` or `bench` compare learns no
+floors.
 
 ## Quick
 
@@ -462,11 +511,10 @@ median of the five, with their least and most, marked sampled (`~`). Each count 
 `prctl`s' own few dozen user-space instructions, a fixed cost, the same in every pass. A threaded
 benchmark counts within a few percent of Valgrind's every-thread count: the fixture's `handed`, a
 worker its setup started spinning 100,000 times, counts 406,045 natively against Valgrind's
-402,995 on an AMD Ryzen 9 9950X. A benchmark that runs no other thread keeps the exact, calling-thread
-path.
-So `quick` is exact for a call far shorter than the timer's tick, where an interrupt is
-unlikely, and `sim` is the mode that repeats exactly: each hardware interrupt that lands during a
-call, the tick's or a device's, adds an instruction and a branch to its count, as x86's counters
+402,995 on an AMD Ryzen 9 9950X. A benchmark that runs no other thread keeps the calling-thread
+path. A call much shorter than the timer's tick usually counts the same on each run. Only
+`sim` guarantees repeatability for exact counts with matching fingerprints. Each hardware
+interrupt that lands during a call adds an instruction and a branch to its count, as x86's counters
 count the return to user space, so a call's count moves with how many interrupts it took, which
 a longer call takes more often. On one host, an Intel Core Ultra 7 270K Plus at `CONFIG_HZ=1000`, a 10 ms
 loop counted 2 to 7 over its 40,000,092 across 15 runs.
@@ -599,8 +647,8 @@ The base's worktree stays locked until the last benchmark is timed.
 
 Times compare only on one kind of host, so the measure every time records names the native
 [fingerprint](#fingerprints), `time (x86_64-1a2b3c4d5e6f)`, in `ns` a call, so times from two
-kinds of CPU never share a Kixel Quest series. Instruction counts need no pairing, since load
-never moves them: timing is for what counts miss, such as syscalls, I/O, and contention.
+kinds of CPU never share a Kixel Quest series. Pairing can cancel load common to both samples.
+Timing includes time spent on syscalls, I/O, and contention.
 
 Beside each time, `bench` reports what the process used over its samples, from `getrusage` on
 Linux and macOS: user and system CPU time, minor and major page faults, and voluntary and
@@ -624,9 +672,7 @@ on an Intel E-core, and more with each other thread alive. swole leaves it in ra
 floor, which would take the other threads' kernel work with it. A table after the times
 prints every measure of each benchmark that moved, beside the base's and its change when paired,
 with the [ratios they derive](#diagnostics), as [Output](#output) says, and `--report` writes
-them all. A side whose harness predates counters, as a base from before an
-upgrade, says so and has none, as does a threaded benchmark whose harness predates counting every
-thread; one whose harness predates rusage has none of that.
+them all.
 
 ### Functions
 
@@ -653,13 +699,11 @@ benchmark's `functions`. A sample the kernel dropped, a stretch it stopped sampl
 buffer that filled fails the run, since the other functions would claim its cycles. A benchmark
 that times itself names no functions, since its calls may hold work its time leaves out, nor does
 one whose two sides' clocks bracket unlike windows, such as a sample's calls in one and each call
-alone in the other, or whose harnesses differ in whether sampling starts inside the clock's reads,
-as a base from before swole started it there does.
+alone in the other.
 
 Sampling needs a PMU that takes precise samples, which a VM's often lacks, and, since it samples
 whole CPUs, `perf_event_paranoid` at most 0 or `CAP_PERFMON`, as [Privileges](#privileges)
-grants; a paired run without them says why and names no functions, as does a side whose harness
-predates profiling.
+grants; a paired run without them says why and names no functions.
 
 ### Off-CPU waits
 
@@ -702,8 +746,7 @@ while a sample runs, each time one holds 64 KiB. A sample whose events lost a re
 counts, which a burst of other processes' records on its CPUs can cause as well as its own, counts
 nothing, and no later sample takes as many calls; a side left with no sample fails the run. A
 trace counts its losses from Linux 6.0 on. A
-benchmark that times itself has none, since its calls may hold waits its time leaves out, as does a
-side whose harness predates starting its events inside its clock's reads. A sample whose records
+benchmark that times itself has none, since its calls may hold waits its time leaves out. A sample whose records
 miss one of its clock's windows, as when the benchmark moves its thread off the CPUs swole traces,
 fails the run. A trace needs the host's tier L-1, as
 [Capabilities](#capabilities) says, and its tracepoints' IDs from tracefs, as
@@ -721,7 +764,12 @@ own work, for last, and when other runs hold them all, waits until any one frees
 takes a performance core, counted by the `cpu_core` PMU, while `quick` counts on the PMU of the
 most CPUs. Each benchmark starts on the run's core and every other core no other run leases, so
 one that checks at setup that it may use the host's CPUs can, and narrows to the one CPU, in a new
-process, once its first call runs no other thread. One whose first call does would have its
+process, once its first call runs no other thread. Where other runs lease every other core and
+the run's own has no SMT sibling, that spread would be one CPU, which a benchmark sized to the
+host fails at setup, so the run waits for another core to free instead; a host swole may use one
+CPU of gets it. Runs that all hold a core while they wait for a second would wait forever, so the
+one on the last core fails, naming why, and frees its core for the rest. One whose first call runs
+another thread would have its
 threads serialized on one CPU, so it keeps those cores until it is counted, and the run says so;
 its counter passes run there too, and count every thread, as above. One whose threads start only
 later is timed and counted again on them.
@@ -779,8 +827,7 @@ five times and each measure is the median of the five, with their least and most
 the tables. A compare's change of a sampled measure says whether it is within the spread of the
 two sides' samples or beyond it, and with one side's spread alone, nothing more than its `~`.
 A change of `retained_bytes` is its signed difference in bytes, never a percentage, which from a
-base at or below zero would read backwards. A `<base>` whose harness predates `retained_bytes`
-has none, and its row reads as added.
+base at or below zero would read backwards.
 
 A benchmark whose global allocator never reaches glibc's `malloc`, as a `#[global_allocator]`
 that maps memory of its own or a static allocator that defines `malloc` in the executable does,
@@ -834,8 +881,7 @@ enter no fingerprint: they are the benchmark's output, as its instructions are.
   the medians, marked within or beyond their intervals.
 
 The harness prints only the counters a call or sample added to, so a counter added to only on some
-path counts as zero in each run or sample of that side that lacks it. A side whose harness
-predates recorded counts has none, so a compare shows the other's as `added`. `--out` holds each
+path counts as zero in each run or sample of that side that lacks it. `--out` holds each
 as `<counter> (<fingerprint>)` beside the headline, with the
 [environment's hash](#what-a-benchmark-reads) where the headline's has it, unit `count`, a sampled
 one's or `bench`'s with its `lower_value` and `upper_value`.
@@ -861,7 +907,8 @@ does, each where the run took what it divides, into the details table and `--rep
 - `cycles/ref-cycles` in each ring, counted in one group over one window, which falls as the core
   throttles and rises with turbo; or, where the PMU counts no reference cycles, under `bench`, an
   `estimated clock:u` in GHz, the counted cycles over the timed process's user time, which also
-  holds what a sample ran between calls;
+  holds what a sample ran between calls. The estimate requires the user-time range to stay
+  above zero.
 - the top-down breakdown under `bench`, each a percentage of the dispatch slots: the first level's
   retiring, bad speculation, frontend bound, and backend bound, and the second level's split of
   each, heavy and light operations, branch mispredicts and machine clears, fetch latency and
@@ -891,6 +938,30 @@ moved 1 to 3% with its instructions, branches, and some MPKI counted on both sid
 and the breakdown's frontend bound, where it counts one, grown past its spread,
 `likely code alignment`: the same code at other addresses, as an unrelated change can shift it.
 A sampled measure counts only past its spread, a side counted once past its one value.
+
+## Scaling
+
+A benchmark whose `#[bench(args = [..])]` are positive numbers, such as `[100, 1_000, 10_000]`, or
+byte sizes such as `32B` and `16KB`, is a sweep when it has at least three distinct sizes and the
+largest is ten times the least. Every numeric argument reads as a size, so a sweep of thread
+counts or seeds gets a class too, and means little. After the details, swole fits each sweep's
+instructions, estimated cycles (`sim`), allocations (`alloc_count`), and under `bench` wall-clock
+time to its size `n` as a constant beside `O(1)`, `O(log n)`, `O(n)`, `O(n log n)`, or `O(n²)`
+growth, by least squares on relative error, and prints the class. BIC chooses the class, and the
+simplest one within 2 of the best wins, so noise does not make a curve steeper. A count that
+varies between runs, and every wall-clock time, is sampled (`~`), and fits against 5% of noise
+rather than 1%. A measure that is zero at any size has no class, since no ratio of it is defined,
+and neither has a time a benchmark returns itself.
+
+With `<base>`, only the sweeps whose class changed print, as `O(n) → O(n²)` marked `regressed`
+or `improved`, so a change that left every size within its noise still shows a loop that went
+from linear to quadratic; a note counts the measures that held and the sweeps whose sizes no
+longer overlap enough to compare. Both sides fit the sizes both ran, against the noise of the
+noisier, so neither a changed list of args nor a side that turned exact or sampled moves a class by
+itself. A class changes only when no one growth curve, with a fixed cost of its own on each side,
+explains both sides within the noise, so a fixed setup cost that grew or shrank is no change. A count that drops by one constant across a
+step in sizes, which no one curve reproduces, still shows as a change. The class is a fit of a few sizes, not a proof: sizes under a hundred, or
+a sweep of one order of magnitude, can fit a neighbor of the true class.
 
 ## Inspect
 
@@ -960,8 +1031,8 @@ every one. A run without a base moves nothing, so a suite of more than ten print
 and says so. `--report` holds them all. A change from an exact zero shows the absolute change, as
 `+3`, rather than a percentage of none.
 
-`--out` writes only the headline measures of each benchmark, so a run of a large workspace stays
-well within the 1 MiB Kixel Quest reads, and fails a run that would not. `sim --out` and
+`--out` writes each benchmark's headline measures, available heap allocation measures, and
+recorded counts. It fails if the file would exceed the 1 MiB Kixel Quest reads. `sim --out` and
 `quick --out` write one sample of the run's commit: `sim`'s instructions and estimated cycles,
 `quick`'s `instructions:u (...)`, and for a benchmark counted several times, each measure's median
 with the least and most of its samples:
@@ -988,7 +1059,8 @@ fingerprint and its inputs, the base's commit when there is one, and for each be
 side's measures by name, each a `value` and a `unit` (a call's share, for `bench`), and for one
 counted several times, the `lower` and `upper` of its samples, for `sim` every
 [simulated event](#simulated-cycles) and the estimated cycles, whether
-another thread ran beside it, the `text_bytes` of the executable it ran in by side, and for a paired
+another thread ran beside it, the `text_bytes` of the executable it ran in by side, for `quick`
+compares each measure's learned [noise floors](#noise-floors) as `noise`, and for a paired
 `bench`, the change and its interval. A benchmark
 that declares its [throughput](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#throughput) has each count and its
 allocations' per byte or item beside it, such as `estimated cycles/byte` or `instructions:u/byte`,

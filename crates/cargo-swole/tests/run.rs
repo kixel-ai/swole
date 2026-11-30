@@ -1999,6 +1999,105 @@ fn builds_one_binary_for_every_mode_whatever_the_checkout_path() {
 	assert!(!String::from_utf8_lossy(&out.stderr).contains("Compiling "));
 }
 
+#[test]
+fn judges_a_quick_change_by_the_noise_it_learned_of_the_working_tree() {
+	let repo = scratch("compare-noise");
+	let cache = scratch("compare-noise-cache");
+	git(&repo, &["init", "--quiet"]);
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("Cargo.toml"),
+		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n",
+	)
+	.unwrap();
+	package(&repo, "a", "x", &[]);
+	git(&repo, &["add", "."]);
+	git(&repo, &["commit", "--quiet", "-m", "base"]);
+	let run = |extra: &[&str]| {
+		Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(["quick", "HEAD"])
+			.args(extra)
+			.args(["--", "-p", "a"])
+			.current_dir(&repo)
+			.env("XDG_CACHE_HOME", &cache)
+			.env(
+				"CARGO_TARGET_DIR",
+				Path::new(env!("CARGO_TARGET_TMPDIR")).join("compare-noise-target"),
+			)
+			.env("CARGO_NET_OFFLINE", "true")
+			.output()
+			.unwrap()
+	};
+	// Twice the work in the working tree, which no two counts of the same code differ by.
+	let bench = repo.join("a/benches/x.rs");
+	let source = std::fs::read_to_string(&bench).unwrap();
+	std::fs::write(&bench, source.replace("1000u64", "2000u64")).unwrap();
+	let report = repo.join("report.json");
+	let out = run(&["--report", report.to_str().unwrap()]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	if !out.status.success() && err.contains("quick counts with perf counters, and") {
+		return;
+	}
+	assert!(out.status.success(), "{err}");
+	assert!(err.contains("counting the working tree again"), "{err}");
+	let table = String::from_utf8(out.stdout).unwrap();
+	let row = table
+		.lines()
+		.find(|row| row.starts_with("| a/benches/x.rs::spin |"))
+		.unwrap_or_else(|| panic!("{table}"));
+	let change = row.split('|').nth(4).unwrap().trim();
+	assert!(
+		change.starts_with("+9") && (change.ends_with("× noise)") || change.ends_with("(no noise observed)")),
+		"{table}"
+	);
+	// The details table judges each measure against its own floor as well.
+	let detail = table
+		.lines()
+		.find(|row| row.starts_with("| a/benches/x.rs::spin | instructions:u |"))
+		.unwrap_or_else(|| panic!("{table}"));
+	assert!(
+		detail.ends_with("× noise) |") || detail.ends_with("(no noise observed) |"),
+		"{table}"
+	);
+	// What it learned is in the cache, and in the report.
+	let stores: Vec<_> = std::fs::read_dir(cache.join("swole/noise"))
+		.unwrap()
+		.filter(|entry| {
+			entry
+				.as_ref()
+				.unwrap()
+				.path()
+				.extension()
+				.is_some_and(|ext| ext == "json")
+		})
+		.collect();
+	assert_eq!(stores.len(), 1);
+	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+	let floor = &report["benchmarks"]["a/benches/x.rs::spin"]["noise"]["instructions:u"];
+	assert!(floor[0]["absolute"].as_f64().unwrap() < 100.0, "{report}");
+	// A second run reuses both sides' kept counts and still judges the change against the floors the
+	// first learned. Whether it counts the working tree again depends on whether the kept count of
+	// every measure, a timing among them, lands in a scale some floor holds, which the host decides.
+	let out = run(&[]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert_eq!(err.matches("swole: reused 1 of 1").count(), 2, "{err}");
+	let table = String::from_utf8(out.stdout).unwrap();
+	let row = table
+		.lines()
+		.find(|row| row.starts_with("| a/benches/x.rs::spin |"))
+		.unwrap_or_else(|| panic!("{table}"));
+	let change = row.split('|').nth(4).unwrap().trim();
+	assert!(
+		change.starts_with("+9") && (change.ends_with("× noise)") || change.ends_with("(no noise observed)")),
+		"{table}"
+	);
+}
+
 /// swole in `repo` in `mode`, keeping its results under `cache`, with `vars` set and each variable
 /// the workspace reads otherwise unset, measuring the benchmarks `names` lists, and writing its
 /// report to `report`. Its stdout, its stderr, and its report.
