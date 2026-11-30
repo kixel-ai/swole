@@ -138,7 +138,7 @@ struct Side {
 	repo: PathBuf,
 	benchmark: Benchmark,
 	/// Whether another thread ran beside the benchmark, which Valgrind counts too, and whether its
-	/// harness says, as CodSpeed's and older ones do not.
+	/// harness says, as CodSpeed's does not.
 	threaded: bool,
 	watched: bool,
 	/// The benchmark's own executable, which holds the code that disassembles.
@@ -167,8 +167,8 @@ fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), 
 		.into_iter()
 		.find(|benchmark| benchmark.name == name)
 		.ok_or(format!("{name} measured nothing"))?;
-	let threads = crate::perf::threads(&profiled.stdout);
-	let (threaded, watched) = (threads.get(&name) == Some(&true), threads.contains_key(&name));
+	let threaded = crate::perf::threads(&profiled.stdout).contains(&name);
+	let watched = job.watched();
 	// A build records the workspace as a placeholder, which its sources are read through.
 	let workspace = cargo::workspace_root(&dir, cargo)?
 		.canonicalize()
