@@ -1177,33 +1177,34 @@ fn build_targets(
 	if targets.is_empty() {
 		// The target takes no triple's flags from the environment, so this one is read without them.
 		let environment = env_source(env, "");
-		// A list joins the lists below it, as Cargo joins them, and a string replaces them. A
-		// custom target's `.json` path is relative to the file that names it.
+		// A list joins the lists below it, as Cargo joins them, as does the environment's string; a
+		// file's or `--config`'s string replaces them. A custom target's `.json` path is relative
+		// to the root of the highest source that sets the target, as Cargo roots the merged value.
+		let mut root = dir.to_owned();
 		for layer in config.files.iter().chain([&environment]).chain(&config.cli) {
 			let Some(value) = layer.table.get("build").and_then(|build| build.get("target")) else {
 				continue;
 			};
-			let root = if layer.root.as_os_str().is_empty() {
-				dir
-			} else {
-				&layer.root
-			};
-			let resolve = |target: &str| {
-				if target.ends_with(".json") {
-					root.join(target).to_string_lossy().into_owned()
-				} else {
-					target.to_owned()
-				}
-			};
+			if !layer.root.as_os_str().is_empty() {
+				root.clone_from(&layer.root);
+			}
 			match value {
-				toml::Value::String(target) => targets = vec![resolve(target)],
+				toml::Value::String(target) if layer.env => targets.push(target.clone()),
+				toml::Value::String(target) => targets = vec![target.clone()],
 				toml::Value::Array(items) => {
 					for item in items {
 						let target = item.as_str().ok_or("build.target holds something not a string")?;
-						targets.push(resolve(target));
+						targets.push(target.to_owned());
 					}
 				}
 				_ => return Err("build.target is not a string or a list of strings".to_owned()),
+			}
+		}
+		// Cargo builds a spec file once, however it is spelled.
+		for target in &mut targets {
+			if target.ends_with(".json") {
+				let path = root.join(&*target);
+				*target = path.canonicalize().unwrap_or(path).to_string_lossy().into_owned();
 			}
 		}
 	}
@@ -2160,14 +2161,18 @@ mod tests {
 				"ws/crate/.cargo/config.toml",
 				"[build]\ntarget = [\"d-e-f\", \"x/custom.json\"]\n",
 			),
+			("ws/crate/x/custom.json", "{}"),
 		]);
-		let env = fixture.env(&[]);
-		let config = config(&fixture.dir(), &[], &env).unwrap();
+		// The environment's string joins the lists, and a spec spelled two ways is one target.
+		let env = fixture.env(&[("CARGO_BUILD_TARGET", "g-h-i")]);
+		let args = ["--config".to_owned(), "build.target=['./x/custom.json']".to_owned()];
+		let config = config(&fixture.dir(), &args, &env).unwrap();
 		let targets = build_targets(&fixture.dir(), &[], &env, &config).unwrap();
-		let custom = fixture.dir().join("x/custom.json").to_string_lossy().into_owned();
+		let custom = fixture.dir().canonicalize().unwrap().join("x/custom.json");
+		let custom = custom.to_string_lossy().into_owned();
 		assert_eq!(
 			targets,
-			[custom, "a-b-c".to_owned(), "d-e-f".to_owned()].map(String::from)
+			[custom, "a-b-c".to_owned(), "d-e-f".to_owned(), "g-h-i".to_owned()].map(String::from)
 		);
 	}
 
