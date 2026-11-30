@@ -31,16 +31,33 @@ struct Reading {
 	value: f64,
 	least: f64,
 	most: f64,
+	/// Whether it took several samples, even all alike, or was counted again to confirm it.
+	sampled: bool,
 }
 
 impl Reading {
 	fn new(value: f64, spread: Option<(f64, f64)>) -> Self {
 		let (least, most) = spread.unwrap_or((value, value));
-		Self { value, least, most }
+		Self {
+			value,
+			least,
+			most,
+			sampled: spread.is_some(),
+		}
+	}
+
+	/// This reading with another count of the same commit's samples in its range.
+	fn widen(self, other: Self) -> Self {
+		Self {
+			least: self.least.min(other.least),
+			most: self.most.max(other.most),
+			sampled: true,
+			..self
+		}
 	}
 
 	fn show(self) -> String {
-		if self.least == self.most {
+		if !self.sampled {
 			format!("{:.0}", self.value)
 		} else {
 			format!(
@@ -153,7 +170,7 @@ pub fn bisect(args: &[String]) -> Result<(), String> {
 	let mut only = options.clone();
 	only.benchmarks = Some(std::iter::once(bench.clone()).collect());
 	let mut measured = vec![(0, low), (last, high)];
-	let mut probe = |index: usize, record: bool| -> Result<Option<Class>, String> {
+	let probe = |index: usize| -> Result<(Reading, Option<Class>), String> {
 		let counts = step(index, &only)?;
 		let label = describe(&chain[index])?;
 		if counts.fingerprint != before.fingerprint {
@@ -165,13 +182,12 @@ pub fn bisect(args: &[String]) -> Result<(), String> {
 		let reading = kind
 			.read(&counts, &bench)
 			.ok_or_else(|| format!("{label} counted no {} of {bench}", kind.label()))?;
-		if record {
-			measured.push((index, reading));
-		}
-		Ok(classify(reading, low, high))
+		Ok((reading, classify(reading, low, high)))
 	};
 	let first = search(last, |index| {
-		probe(index, true)?.ok_or_else(|| {
+		let (reading, class) = probe(index)?;
+		measured.push((index, reading));
+		class.ok_or_else(|| {
 			format!(
 				"{} counted {} of {bench} between {good}'s {} and {bad}'s {}, or over a range that spans both: the \
 				 regression is spread over several commits, or the counts are too noisy, so no one is its first",
@@ -186,7 +202,8 @@ pub fn bisect(args: &[String]) -> Result<(), String> {
 	// culprit and its predecessor count the same again. A simulated count repeats exactly.
 	if mode == Mode::Quick {
 		for (index, want) in [(first - 1, Class::Good), (first, Class::Bad)] {
-			if probe(index, false)? != Some(want) {
+			let (again, class) = probe(index)?;
+			if class != Some(want) {
 				return Err(format!(
 					"{} did not count {} of {bench} the same twice, so quick cannot name the first bad commit: rerun, or \
 					 count as sim",
@@ -194,6 +211,12 @@ pub fn bisect(args: &[String]) -> Result<(), String> {
 					kind.label()
 				));
 			}
+			// The table shows the variation the two counts saw.
+			let seen = measured
+				.iter_mut()
+				.find(|(at, _)| *at == index)
+				.expect("the search counted both sides of its verdict");
+			seen.1 = seen.1.widen(again);
 		}
 	}
 	measured.sort_unstable_by_key(|&(index, _)| index);
@@ -326,10 +349,12 @@ fn pick(candidates: Vec<Candidate>) -> Option<Candidate> {
 /// of it, or where its samples reach into the other side's, where one commit's change cannot be told
 /// from several's or from noise.
 fn classify(probe: Reading, good: Reading, bad: Reading) -> Option<Class> {
-	let share = (probe.value - good.value) / (bad.value - good.value);
-	if share <= 0.25 && probe.most < bad.least {
+	// Every sample must fall on the side's part of the gap, as one sample that does not could
+	// have been the other side's.
+	let share = |at: f64| (at - good.value) / (bad.value - good.value);
+	if share(probe.most) <= 0.25 && probe.most < bad.least {
 		Some(Class::Good)
-	} else if share >= 0.75 && probe.least > good.most {
+	} else if share(probe.least) >= 0.75 && probe.least > good.most {
 		Some(Class::Bad)
 	} else {
 		None
@@ -406,8 +431,19 @@ mod tests {
 	fn refuses_a_midpoint_whose_samples_span_both_sides() {
 		let (good, bad) = (sampled(105.0, 100.0, 110.0), sampled(195.0, 190.0, 200.0));
 		assert_eq!(classify(sampled(180.0, 100.0, 200.0), good, bad), None);
-		assert_eq!(classify(sampled(180.0, 150.0, 200.0), good, bad), Some(Class::Bad));
+		assert_eq!(classify(sampled(190.0, 185.0, 200.0), good, bad), Some(Class::Bad));
 		assert_eq!(classify(sampled(110.0, 100.0, 190.0), good, bad), None);
+		// Two of five samples are the bad side's, so the median alone cannot call it good.
+		let (good, bad) = (exact(100.0), exact(200.0));
+		assert_eq!(classify(sampled(105.0, 100.0, 195.0), good, bad), None);
+		assert_eq!(classify(sampled(105.0, 100.0, 120.0), good, bad), Some(Class::Good));
+	}
+
+	#[test]
+	fn shows_a_sampled_reading_even_when_its_samples_agree() {
+		assert_eq!(exact(100.0).show(), "100");
+		assert_eq!(sampled(100.0, 100.0, 100.0).show(), "~100 (100 to 100)");
+		assert_eq!(exact(1000.0).widen(exact(1020.0)).show(), "~1000 (1000 to 1020)");
 	}
 
 	fn candidate(bench: &str, kind: Kind, good: Reading, bad: Reading) -> Candidate {
