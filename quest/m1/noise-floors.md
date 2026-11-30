@@ -1,8 +1,8 @@
-# [M] Learned A/A noise floors per host
+# [S] Learned A/A noise floors for bench
 
 ## Goal
 
-`swole` measures each benchmark against itself (A/A) per host fingerprint, records each benchmark's empirical spread per metric, and reports each `<base>` comparison's changes relative to that benchmark's measured noise floor (signal-to-noise ratio / outside A/A band) instead of fixed percentage thresholds.
+`swole bench <base>` reports each paired timing change beside the floor of the same benchmark's head against itself (A/A) on this host's fingerprint, so a change inside what two timings of identical code differ by, such as the layout and process effects a paired interval within one run does not span, is never reported as moved. `swole quick <base>` already learns and reports its own floors ([README](/README.md#noise-floors)).
 
 ## Plan
 
@@ -10,7 +10,14 @@ Decided 2026-11-25 (maintainer, `/quest-plan` in kixel-ai/rust2):
 
 - ✅ Defer to m1 (rejected: including in m0; dropping). Needs multi-metric series history first and eliminates arbitrary acceptance thresholds once in place.
 
+Decided 2026-11-29 (maintainer, [kixel-ai/swole#77](https://github.com/kixel-ai/swole/pull/77)):
+
+- ✅ `quick`'s floors judge a change only against groups within `SCALE` of the pair's mean, on that mean (rejected: plain absolute spread; a scaled floor with the reviewer's fixes; `/quest-advise`).
+- ✅ `bench`'s A/A floors are this quest, which joins the adaptive stopping of [kixel-ai/swole#73](https://github.com/kixel-ai/swole/pull/73) and the spread floor of [kixel-ai/swole#69](https://github.com/kixel-ai/swole/pull/69), both landed (rejected: landing them in #77).
+- ✅ Floors stay out of `metrics.json`, and live in `--report` (rejected: a floor beside each headline sample).
+
 Recommendations for the implementer:
 
-- Provide a self-calibration command (e.g. `swole calibrate` or periodic A/A runs stored by host fingerprint) that runs each benchmark against itself across repeat pairs/runs and stores robust spread estimates (MAD / 95th percentile A/A delta) per benchmark and metric.
-- In `<base>` comparison tables and `metrics.json`, annotate each change with whether it exceeds the benchmark's host noise floor (e.g. `4.2× noise`), treating a metric as zero-noise (flagged on any non-zero move) only for a benchmark whose A/A runs reproduced it exactly, such as a single-threaded `sim` `Ir` or allocation count with fixed inputs; a benchmark whose A/A runs vary, such as one with random input, uses its measured floor like every other metric.
+- Reuse `crates/cargo-swole/src/noise.rs`: its store, groups, lock, series key, and verdict take any measure's repeated draws; `bench` records each A/A run's paired ratio's spread as a group of its own, and judges a change by the larger of its interval and the floor.
+- Time the head against a second process of the same executable with the existing `paired` machinery, once per benchmark with no floor yet and once more otherwise, for only the benchmarks that need it, as `quick` does.
+- Annotate `bench`'s table and `--report` as `quick`'s are.
