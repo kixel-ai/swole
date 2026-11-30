@@ -94,11 +94,6 @@ impl Event {
 			..Attr::default()
 		}
 	}
-
-	/// What it counts in, as Kixel Quest names a unit.
-	pub fn unit(&self) -> &'static str {
-		"events"
-	}
 }
 
 /// The counters one process opens: each group's leader then its siblings, which the PMU counts
@@ -247,31 +242,9 @@ impl Sampling {
 
 	/// Opens the event, stopped, on `cpu` whole, owned by the calling thread, which starts and
 	/// stops it with the rest of its events; closed on `exec`.
-	#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+	#[cfg(target_os = "linux")]
 	pub(crate) fn open(&self, cpu: i32) -> std::io::Result<i32> {
-		// SAFETY: `attr` is a `perf_event_attr` of the size it states, read during the call.
-		let fd = unsafe {
-			syscall(
-				SYS_PERF_EVENT_OPEN,
-				&raw const self.attr,
-				-1i32,
-				cpu,
-				-1i32,
-				PERF_FLAG_FD_CLOEXEC,
-			)
-		};
-		if fd < 0 {
-			return Err(std::io::Error::last_os_error());
-		}
-		Ok(fd as i32)
-	}
-
-	#[cfg(all(target_os = "linux", not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
-	pub(crate) fn open(&self, _: i32) -> std::io::Result<i32> {
-		Err(std::io::Error::new(
-			std::io::ErrorKind::Unsupported,
-			"swole samples on x86_64 and aarch64",
-		))
+		traced(&self.attr, cpu)
 	}
 }
 
@@ -898,12 +871,7 @@ pub fn pin_command(command: &mut std::process::Command, cpus: &[usize]) {
 		let mask = mask(cpus);
 		// SAFETY: between fork and exec it makes only one system call, which allocates nothing.
 		unsafe {
-			command.pre_exec(move || {
-				if sched_setaffinity(0, mask.len() * 8, mask.as_ptr()) != 0 {
-					return Err(std::io::Error::last_os_error());
-				}
-				Ok(())
-			});
+			command.pre_exec(move || set_affinity(&mask));
 		}
 	}
 	#[cfg(not(target_os = "linux"))]
@@ -950,9 +918,7 @@ pub fn launch(command: &mut std::process::Command, cpus: &[usize], pass: &Pass, 
 		// SAFETY: between fork and exec it makes only system calls, which allocate nothing.
 		unsafe {
 			command.pre_exec(move || {
-				if sched_setaffinity(0, mask.len() * 8, mask.as_ptr()) != 0 {
-					return Err(std::io::Error::last_os_error());
-				}
+				set_affinity(&mask)?;
 				if fixed {
 					let persona = personality(0xffff_ffff);
 					if persona == -1 || personality(persona as u64 | ADDR_NO_RANDOMIZE) == -1 {
@@ -1166,11 +1132,11 @@ pub fn measures(passes: &[Pass], values: &[(Vec<u64>, u64)]) -> Vec<crate::Measu
 			})
 		})
 		.collect();
-	let mut out: Vec<crate::Measure> = passes
+	// Each counts events, as Kixel Quest names the unit.
+	let mut out: Vec<crate::Measure> = groups
 		.iter()
-		.flat_map(Pass::events)
-		.zip(groups.iter().flatten())
-		.map(|(event, &(name, value))| crate::Measure::new(name, value, event.unit()))
+		.flatten()
+		.map(|&(name, value)| crate::Measure::new(name, value, "events"))
 		.collect();
 	let together = Together(&groups);
 	for ring in ["u", "k"] {
@@ -1567,43 +1533,24 @@ use sys::*;
 /// Opens the counter `attr` of the calling thread, in the group `group` leads, or leading its own
 /// at -1.
 #[cfg(target_os = "linux")]
-pub(crate) fn open(attr: &Attr, group: i32, flags: u64) -> std::io::Result<i32> {
-	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-	{
-		// SAFETY: `attr` is a `perf_event_attr` of the size it states, read during the call.
-		let fd = unsafe { syscall(SYS_PERF_EVENT_OPEN, attr as *const Attr, 0i32, -1i32, group, flags) };
-		if fd < 0 {
-			return Err(std::io::Error::last_os_error());
-		}
-		Ok(fd as i32)
-	}
-	#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-	{
-		let _ = (attr, group, flags);
-		Err(std::io::Error::new(
-			std::io::ErrorKind::Unsupported,
-			"swole opens perf counters on x86_64 and aarch64",
-		))
-	}
+fn open(attr: &Attr, group: i32, flags: u64) -> std::io::Result<i32> {
+	perf_event_open(attr, 0, -1, group, flags)
 }
 
 /// Opens `attr` on `cpu` whole, owned by the calling thread, which starts and stops it with the rest
 /// of its events, closed on exec. It makes system calls alone, as between fork and exec.
 #[cfg(target_os = "linux")]
 pub(crate) fn traced(attr: &Attr, cpu: i32) -> std::io::Result<i32> {
+	perf_event_open(attr, -1, cpu, -1, PERF_FLAG_FD_CLOEXEC)
+}
+
+/// `perf_event_open(2)`, making the system call alone, as between fork and exec.
+#[cfg(target_os = "linux")]
+pub(crate) fn perf_event_open(attr: &Attr, pid: i32, cpu: i32, group: i32, flags: u64) -> std::io::Result<i32> {
 	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 	{
 		// SAFETY: `attr` is a `perf_event_attr` of the size it states, read during the call.
-		let fd = unsafe {
-			syscall(
-				SYS_PERF_EVENT_OPEN,
-				attr as *const Attr,
-				-1i32,
-				cpu,
-				-1i32,
-				PERF_FLAG_FD_CLOEXEC,
-			)
-		};
+		let fd = unsafe { syscall(SYS_PERF_EVENT_OPEN, attr as *const Attr, pid, cpu, group, flags) };
 		if fd < 0 {
 			return Err(std::io::Error::last_os_error());
 		}
@@ -1611,10 +1558,10 @@ pub(crate) fn traced(attr: &Attr, cpu: i32) -> std::io::Result<i32> {
 	}
 	#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 	{
-		let _ = (attr, cpu);
+		let _ = (attr, pid, cpu, group, flags);
 		Err(std::io::Error::new(
 			std::io::ErrorKind::Unsupported,
-			"swole traces on x86_64 and aarch64",
+			"swole opens perf events on x86_64 and aarch64",
 		))
 	}
 }
@@ -1720,7 +1667,13 @@ fn readable(event: &Event, pmu: &Pmu) -> Result<(), String> {
 /// Pins the calling thread to `cpus`.
 #[cfg(target_os = "linux")]
 fn pin(cpus: &[usize]) -> std::io::Result<()> {
-	let mask = mask(cpus);
+	set_affinity(&mask(cpus))
+}
+
+/// Pins the calling thread to the CPUs of `mask`, making the system call alone, as between fork
+/// and exec.
+#[cfg(target_os = "linux")]
+fn set_affinity(mask: &[u64]) -> std::io::Result<()> {
 	// SAFETY: the mask is as large as it says.
 	if unsafe { sched_setaffinity(0, mask.len() * 8, mask.as_ptr()) } != 0 {
 		return Err(std::io::Error::last_os_error());

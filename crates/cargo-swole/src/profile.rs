@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use crate::attribution::{Row, shifted};
-use crate::callgrind::Function;
+use crate::callgrind::{Function, object};
 
 /// One side's profile of a benchmark.
 #[derive(Clone, Debug, PartialEq)]
@@ -73,7 +73,7 @@ impl Samples {
 		for (&ip, &weight) in &self.user {
 			let found = match mapped(&mappings, ip) {
 				Some(mapping) => {
-					let shown = shown(&mapping.path);
+					let shown = object(&mapping.path);
 					let object = objects.entry(&mapping.path).or_insert_with(|| {
 						mapping
 							.path
@@ -164,16 +164,6 @@ pub(crate) fn mappings(maps: &str) -> Result<Vec<Mapping>, String> {
 	}
 	mappings.sort_by_key(|mapping| mapping.start);
 	Ok(mappings)
-}
-
-/// How a table shows the object at `path`: its file's name, less the hash Cargo gives each build
-/// of a target, so a function of the base's build and of the head's are one.
-fn shown(path: &str) -> String {
-	let name = path.rsplit('/').next().unwrap_or(path);
-	match name.rsplit_once('-') {
-		Some((stem, hash)) if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => stem.to_owned(),
-		_ => name.to_owned(),
-	}
 }
 
 /// An ELF file, its symbols and debug info, and where each of its loaded segments lies in it.
@@ -404,10 +394,7 @@ mod tests {
 
 	#[test]
 	fn names_an_object_by_its_file_less_cargos_hash() {
-		assert_eq!(shown("/t/release/deps/spin-0123456789abcdef"), "spin");
-		assert_eq!(shown("/usr/lib/libc.so.6"), "libc.so.6");
-		assert_eq!(shown("/t/my-tool-0123"), "my-tool-0123");
-		assert_eq!(shown("[vdso]"), "[vdso]");
+		assert_eq!(object("[vdso]"), "[vdso]");
 		assert!(standard(
 			"/rustc/90b35a6239c3d8bdabc530a6a0816f7ff89a0aaf/library/core/src/hint.rs"
 		));
@@ -434,7 +421,7 @@ mod tests {
 		samples.count = 3;
 		let profile = samples.resolve(&maps, 10).unwrap();
 		let exe = std::env::current_exe().unwrap();
-		let object = shown(exe.to_str().unwrap());
+		let object = super::object(exe.to_str().unwrap());
 		assert_eq!(
 			profile,
 			Profile {
@@ -1030,7 +1017,7 @@ mod linux {
 		use super::*;
 		use crate::perf::{
 			Attr, EXCLUDE_HV, EXCLUDE_KERNEL, PERF_SAMPLE_IP, PERF_SAMPLE_PERIOD, PERF_SAMPLE_TID, PERF_TYPE_SOFTWARE,
-			WAKE_AT, WATERMARK,
+			WAKE_AT, WATERMARK, perf_event_open,
 		};
 
 		/// The software CPU clock's sampling period in nanoseconds: short enough that a second of
@@ -1038,10 +1025,7 @@ mod linux {
 		/// this fast, and more so on a busy host.
 		const PERIOD: u64 = 20_000;
 
-		const SYS_PERF_EVENT_OPEN: i64 = if cfg!(target_arch = "x86_64") { 298 } else { 241 };
-
 		unsafe extern "C" {
-			fn syscall(number: i64, ...) -> i64;
 			fn gettid() -> i32;
 			fn clock_gettime(clock: i32, time: *mut [i64; 2]) -> i32;
 		}
@@ -1087,30 +1071,22 @@ mod linux {
 				wakeup_events: WAKE_AT,
 				..Attr::default()
 			};
-			// SAFETY: `attr` is a `perf_event_attr` of the size it states, read during the call.
-			let fd = unsafe {
-				syscall(
-					SYS_PERF_EVENT_OPEN,
-					&raw const attr,
-					id.recv().unwrap(),
-					-1i32,
-					-1i32,
-					0u64,
-				)
+			let opened = perf_event_open(&attr, id.recv().unwrap(), -1, -1, 0);
+			let fd = match opened {
+				Ok(fd) => fd,
+				Err(err) => {
+					// A host that refuses perf events to a user, as a hosted runner or a container does.
+					const REFUSED: [i32; 4] = [1, 2, 13, 38];
+					assert!(
+						err.raw_os_error().is_some_and(|errno| REFUSED.contains(&errno)),
+						"a software clock samples the process's own threads: {err}"
+					);
+					eprintln!("this host takes no perf events from a user, so no ring is read here: {err}");
+					return;
+				}
 			};
-			if fd < 0 {
-				// A host that refuses perf events to a user, as a hosted runner or a container does.
-				let err = std::io::Error::last_os_error();
-				const REFUSED: [i32; 4] = [1, 2, 13, 38];
-				assert!(
-					err.raw_os_error().is_some_and(|errno| REFUSED.contains(&errno)),
-					"a software clock samples the process's own threads: {err}"
-				);
-				eprintln!("this host takes no perf events from a user, so no ring is read here: {err}");
-				return;
-			}
 			// SAFETY: the kernel returned a new descriptor, which nothing else owns.
-			let ring = Ring::map(unsafe { OwnedFd::from_raw_fd(fd as i32) }).unwrap();
+			let ring = Ring::map(unsafe { OwnedFd::from_raw_fd(fd) }).unwrap();
 			let capacity = ring.size / MOST_RECORD;
 			let mut rings = Rings {
 				rings: vec![ring],
