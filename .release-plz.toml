@@ -1,0 +1,21 @@
+[workspace]
+# Publish only the commit of a merged release PR, so an ordinary merge to `main` never publishes.
+release_always = false
+# The merge queue's CI built this commit, and a verify build would run build scripts beside the
+# crates.io token.
+publish_no_verify = true
+# One tag a crate is enough: the three share a version, so a GitHub Release each would repeat itself.
+git_release_enable = false
+
+# The crates share the workspace's version and `swole` pins `swole-macros` exactly, so they release together.
+[[package]]
+name = "swole"
+version_group = "swole"
+
+[[package]]
+name = "swole-macros"
+version_group = "swole"
+
+[[package]]
+name = "cargo-swole"
+version_group = "swole"

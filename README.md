@@ -30,25 +30,22 @@ Three crates:
 - `cargo-swole`, the runner, installed as both `swole` and `cargo swole`.
 
 ```bash
-rev=aabc67aa5cbdac7328ecf593c1334d0b02b3bb0f
-nix run "github:kixel-ai/swole/$rev" -- sim --out metrics.json
-# Install from the Git repository if using Cargo directly:
-cargo install --locked --git https://github.com/kixel-ai/swole --rev "$rev" cargo-swole
+cargo install --locked cargo-swole
+# Or run it from Nix, pinning a revision with github:kixel-ai/swole/<rev>:
+nix run github:kixel-ai/swole -- sim --out metrics.json
 ```
 
-Use the same Git revision for the runner and the harness. The version check compares crate
-versions, so two Git revisions sharing a version can pass it. Run
-`nix shell "github:kixel-ai/swole/$rev"` to put the pinned runner on `PATH` for the harness
-examples. With a Cargo install, put Valgrind 3.20 or later on `PATH` for `sim` and `inspect`, and `objdump`
-for `inspect`.
+Use a runner and harness from the same release: the runner refuses a harness whose crate
+version differs from its own, and `cargo install --locked cargo-swole@<version>` pins one. A Git
+or Nix build of a revision pairs with the harness at that same revision, since two revisions
+sharing a version pass the check. With a Cargo install, put Valgrind 3.20 or later on `PATH`
+for `sim` and `inspect`, and `objdump` for `inspect`.
 
-The first line below is the registry install command for after the first crates.io release.
-The commands that follow show usage with swole harness targets. CodSpeed targets execute their
+The commands below show usage with swole harness targets. CodSpeed targets execute their
 benchmarks during discovery, including `swole list`. Run `swole --help` for the installed
 runner's full command and option list.
 
 ```text
-cargo install --locked cargo-swole   # Valgrind 3.20 or later from PATH
 swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
 swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
 swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
