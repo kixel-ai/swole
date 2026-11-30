@@ -6,6 +6,8 @@ The duplicated and overbuilt code the 2026-11-29 code audit ([kixel-ai/swole#78]
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, `/quest-run`, picking [#78](https://github.com/kixel-ai/swole/pull/78)): ✅ keep this follow-up (rejected: drop).
+
 The audit left these alone because PRs that were open then edit the same files. Start once they land, re-check each item against the merged code, and drop any item that no longer holds:
 
 - `bench.rs`:

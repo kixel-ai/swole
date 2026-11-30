@@ -6,6 +6,8 @@ The libraries swole preloads (`crates/cargo-swole/{preload,trace,allocs,interpos
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, `/quest-run`, picking [#78](https://github.com/kixel-ai/swole/pull/78)): ✅ keep it and land it beside [valgrind-3-28](/quest/m0/valgrind-3-28.md), in its PR or right after it, so consumers' series break once (rejected: on its own once ready; drop it).
+
 Found by the 2026-11-29 code audit ([kixel-ai/swole#78](https://github.com/kixel-ai/swole/pull/78)):
 
 - `pthread_cond_clockwait` fits the `until!` macro as it is.
@@ -17,9 +19,6 @@ Found by the 2026-11-29 code audit ([kixel-ai/swole#78](https://github.com/kixel
 
 Prove with the tests, which count under the dev shell's Valgrind, that the waits still time out as they did, that sim counts still repeat, and that `just clippy` stays clean.
 
-## Waiting
+## Required
 
-- Maintainer: when should the preload dedup land, given that it moves every sim fingerprint?
-  - Beside Valgrind 3.28 (Recommended) - [valgrind-3-28](/quest/m0/valgrind-3-28.md) starts new series anyway, so consumers lose their history once
-  - On its own once ready - a second break in every consumer's series for about 50 lines
-  - Drop it - the copies stay, each short and commented
+- [Count under Valgrind 3.28](/quest/m0/valgrind-3-28.md)
