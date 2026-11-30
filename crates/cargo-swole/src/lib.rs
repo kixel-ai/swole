@@ -431,6 +431,8 @@ pub(crate) struct Job {
 	codspeed: bool,
 	/// Each variable its build read, as [`inputs::Units::env`] names it.
 	build: BTreeSet<String>,
+	/// Each directory whose paths belong to the checkout or the build, not the host.
+	owned: BTreeSet<PathBuf>,
 	/// The rustflags the host gave its build, which its count depends on, none for a program
 	/// built elsewhere.
 	rustflags: fingerprint::HostFlags,
@@ -914,6 +916,7 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 				expect: None,
 				codspeed: false,
 				build: BTreeSet::new(),
+				owned: BTreeSet::new(),
 				rustflags: fingerprint::HostFlags::default(),
 			})
 			.collect()
@@ -1198,7 +1201,7 @@ pub(crate) fn measure_jobs(
 	let mut unwatched = Vec::new();
 	for (name, taken) in samples {
 		let details: Vec<Vec<Measure>> = taken.iter().map(|(_, details)| details.clone()).collect();
-		let mut details = median(&details).map_err(|err| format!("{name}: {err}"))?;
+		let mut details = summarize(&details).map_err(|err| format!("{name}: {err}"))?;
 		details.extend(allocs.remove(&name).unwrap_or_default());
 		if !details.is_empty() {
 			counts.details.insert(name.clone(), details);
@@ -1221,13 +1224,18 @@ pub(crate) fn measure_jobs(
 				unwatched.push(name.clone());
 			}
 			let build = &job.build;
+			let outside: Vec<&Path> = std::iter::once(dir)
+				.chain(job.owned.iter().map(PathBuf::as_path))
+				.collect();
 			counts.files.insert(name.clone(), trace.files(dir));
+			let host = trace.host(&outside);
 			counts.env.insert(
 				name.clone(),
 				inputs::Env {
 					run: trace.env,
 					first: trace.first,
 					build: build.clone(),
+					host,
 				},
 			);
 		}
@@ -1289,12 +1297,11 @@ pub(crate) fn measure_jobs(
 	Ok(counts)
 }
 
-/// Each measure of a benchmark's `samples`, the median of its values, with their least and most
-/// when it took more than one, or when a sample is itself a spread, such as quick's recorded counts
-/// whose passes disagreed, so a measure that moves reads as its spread, not one draw.
+/// Each measure's median and observed spread, or the mean of the top-down shares across rounds.
+/// A sample's own spread, such as quick's recorded counts whose passes disagreed, is included.
 /// A ratio of counters a sample may leave undefined, as a top-down split when neither of its pair
 /// counted, is kept only when every sample defines it; any other measure every sample must have.
-pub(crate) fn median(samples: &[Vec<Measure>]) -> Result<Vec<Measure>, String> {
+pub(crate) fn summarize(samples: &[Vec<Measure>]) -> Result<Vec<Measure>, String> {
 	let mut names: Vec<(&str, &'static str)> = Vec::new();
 	for measure in samples.iter().flatten() {
 		if !names.iter().any(|(name, _)| *name == measure.name) {
@@ -1321,13 +1328,20 @@ pub(crate) fn median(samples: &[Vec<Measure>]) -> Result<Vec<Measure>, String> {
 			}
 		}
 		values.sort_by(f64::total_cmp);
-		let mut median = Measure::new(name, values[values.len() / 2], unit);
 		let (least, most) = (values[0], values[values.len() - 1]);
-		median.spread = match bounds {
+		// Each round partitions its own slots. Taking a median separately for each share can
+		// combine different rounds into a partition that never occurred and exceeds 100%.
+		let value = if perf::topdown_share(name) {
+			(values.iter().sum::<f64>() / values.len() as f64).clamp(least, most)
+		} else {
+			values[values.len() / 2]
+		};
+		let mut measure = Measure::new(name, value, unit);
+		measure.spread = match bounds {
 			Some((l, m)) => Some((least.min(l), most.max(m))),
 			None => (values.len() > 1).then_some((least, most)),
 		};
-		measures.push(median);
+		measures.push(measure);
 	}
 	Ok(measures)
 }
@@ -1992,23 +2006,38 @@ mod tests {
 				vec![counter(3.0), split(6.0)],
 			],
 		] {
-			let measures = median(&samples).unwrap();
+			let measures = summarize(&samples).unwrap();
 			assert_eq!(measures.len(), 1);
 			assert_eq!(measures[0].name, "cycles:u");
 			assert_eq!(measures[0].spread, Some((1.0, 3.0)));
 		}
-		assert!(median(&[vec![counter(1.0), split(5.0)], vec![split(6.0)]]).is_err());
+		assert!(summarize(&[vec![counter(1.0), split(5.0)], vec![split(6.0)]]).is_err());
 		// A lone sample that is itself a spread, as quick's passes that disagreed on a recorded
 		// count give, stays one, and widens a median of several.
 		let spread = |value, spread| Measure {
 			spread,
 			..Measure::new("turns", value, recorded::UNIT)
 		};
-		let lone = median(&[vec![spread(5.0, Some((3.0, 5.0)))]]).unwrap();
+		let lone = summarize(&[vec![spread(5.0, Some((3.0, 5.0)))]]).unwrap();
 		assert_eq!(lone[0].spread, Some((3.0, 5.0)));
-		let several = median(&[vec![spread(5.0, Some((3.0, 5.0)))], vec![spread(4.0, None)]]).unwrap();
+		let several = summarize(&[vec![spread(5.0, Some((3.0, 5.0)))], vec![spread(4.0, None)]]).unwrap();
 		assert_eq!(several[0].spread, Some((3.0, 5.0)));
-		assert_eq!(median(&[vec![spread(5.0, None)]]).unwrap()[0].spread, None);
+		assert_eq!(summarize(&[vec![spread(5.0, None)]]).unwrap()[0].spread, None);
+	}
+
+	#[test]
+	fn summarizes_topdown_shares_as_one_partition() {
+		// The first three shares each have a median of 50% across these rounds.
+		let samples = [[50.0, 50.0, 0.0, 0.0], [50.0, 0.0, 50.0, 0.0], [0.0, 50.0, 50.0, 0.0]].map(|shares| {
+			perf::LEVEL_ONE
+				.into_iter()
+				.zip(shares)
+				.map(|(name, share)| Measure::new(name, share, "%"))
+				.collect()
+		});
+		let shares = summarize(&samples).unwrap();
+		assert_eq!(shares.iter().map(|share| share.value).sum::<f64>(), 100.0);
+		assert!(shares[..3].iter().all(|share| share.spread == Some((0.0, 50.0))));
 	}
 
 	#[test]
