@@ -681,7 +681,8 @@ fn narrow(
 
 /// What the process used over `samples`, each a call's share of its sample's, user and system
 /// time sampled within the least and most one sample used, since the tick splits a sample's CPU
-/// time between them, the kernel's share of it, and how busy it kept the CPUs, when its harness
+/// time between them, leaving out a sample that used none of one, which the tick's split gives a
+/// short run's samples and a clock estimated over user time could not divide by, the kernel's share of it, and how busy it kept the CPUs, when its harness
 /// says what it used, and says over how long.
 fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Option<Vec<Measure>> {
 	let mut total = perf::Usage::default();
@@ -693,8 +694,12 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 		let used = sample.usage?;
 		total.add(&used);
 		count += 1;
-		user = (user.0.min(used.user_ns), user.1.max(used.user_ns));
-		system = (system.0.min(used.system_ns), system.1.max(used.system_ns));
+		if used.user_ns > 0 {
+			user = (user.0.min(used.user_ns), user.1.max(used.user_ns));
+		}
+		if used.system_ns > 0 {
+			system = (system.0.min(used.system_ns), system.1.max(used.system_ns));
+		}
 		pairs.push((used.user_ns, used.system_ns));
 		windows = windows.zip(sample.window).map(|(mut windows, window)| {
 			windows.push((used.user_ns + used.system_ns, window.as_nanos()));
@@ -706,10 +711,12 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 	}
 	let per = |ns: u64| ns as f64 / iterations as f64;
 	let mut measures = total.measures(count * iterations);
+	// Where no sample used any, there is no spread to leave one out of.
+	let ends = |(least, most): (u64, u64)| (if least == u64::MAX { 0 } else { least }, most);
 	for measure in &mut measures {
 		let (least, most) = match measure.name.as_str() {
-			"user time" => user,
-			"system time" => system,
+			"user time" => ends(user),
+			"system time" => ends(system),
 			_ => continue,
 		};
 		measure.spread = Some((per(least), per(most)));
@@ -2179,6 +2186,34 @@ mod tests {
 		let (_, samples) = alone(&mut rough).unwrap();
 		let spent: Duration = samples.iter().map(|sample| sample.wall).sum();
 		assert!(spent >= CAP, "{spent:?}");
+	}
+
+	#[test]
+	fn spreads_user_time_over_the_samples_that_used_any() {
+		let sample = |user_ns| Sample {
+			nanos: 1,
+			wall: Duration::from_millis(1),
+			usage: Some(perf::Usage {
+				user_ns,
+				system_ns: 3,
+				..Default::default()
+			}),
+			window: None,
+			threaded: false,
+			recorded: Vec::new(),
+		};
+		let samples = [sample(0), sample(4), sample(10)];
+		let measures = usage(samples.iter(), 1).unwrap();
+		let spread = |name: &str| measures.iter().find(|m| m.name == name).unwrap().spread;
+		// A sample the tick gave none of its user time bounds nothing a ratio over it could use.
+		assert_eq!(spread("user time"), Some((4.0, 10.0)));
+		assert_eq!(spread("system time"), Some((3.0, 3.0)));
+		let none = [sample(0)];
+		let measures = usage(none.iter(), 1).unwrap();
+		assert_eq!(
+			measures.iter().find(|m| m.name == "user time").unwrap().spread,
+			Some((0.0, 0.0))
+		);
 	}
 
 	#[test]
