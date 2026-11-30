@@ -1590,6 +1590,11 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump) -> Result<Profil
 	resolve_valgrind_lib(&mut command)?;
 	// Set before the launch is padded, which then takes up whatever length the path has.
 	command.env(inputs::DIR, dir);
+	// With it set, Valgrind runs the host's `debuginfod-find` for the binary's debug info, a process
+	// that `--trace-children` runs under the preload, so a host that sets it enters every benchmark's
+	// environment hash with the variables libdebuginfod, OpenSSL and systemd read, and a count
+	// would depend on the network.
+	command.env_remove("DEBUGINFOD_URLS");
 	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	let file = |name: &str| {
 		std::fs::File::create(dir.join(name)).map_err(|e| format!("cannot create {}: {e}", dir.join(name).display()))
