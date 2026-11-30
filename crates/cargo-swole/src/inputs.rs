@@ -32,7 +32,7 @@ pub struct Trace {
 	/// sets left out.
 	pub first: BTreeMap<String, BTreeSet<Option<String>>>,
 	/// Whether every process that measured said when it measured a call, which CodSpeed's crates
-	/// and a program never do.
+	/// never do.
 	pub window: bool,
 }
 
