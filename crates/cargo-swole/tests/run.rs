@@ -8,6 +8,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod common;
+use common::scratch;
+
 /// The benchmarks the fixture runs, `name=iterations` comma-separated, when it is the program.
 const FIXTURE: &str = "SWOLE_FIXTURE";
 
@@ -176,13 +179,6 @@ fn command(dir: &Path, benches: &str, wrap: &str, args: &[&str]) -> Command {
 	command
 }
 
-fn scratch(name: &str) -> std::path::PathBuf {
-	let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-	let _ = std::fs::remove_dir_all(&dir);
-	std::fs::create_dir_all(&dir).unwrap();
-	dir
-}
-
 #[test]
 fn counts_each_benchmark_a_program_brackets() {
 	let dir = scratch("counts");
@@ -220,7 +216,8 @@ fn counts_each_benchmark_a_program_brackets() {
 #[test]
 fn fingerprints_the_loader_of_a_measured_process() {
 	// getcwd resolves the target directory's symlinks when the runner makes a path absolute.
-	let dir = scratch("sim-loader").canonicalize().unwrap();
+	let scratch = scratch("sim-loader");
+	let dir = scratch.canonicalize().unwrap();
 	let report = |library: Option<&Path>| {
 		let mut sim = command(&dir, "a=1000", "", &["--report", "report.json"]);
 		if let Some(library) = library {
