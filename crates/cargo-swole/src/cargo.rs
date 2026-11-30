@@ -393,7 +393,7 @@ fn probe(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result<
 	);
 	let mut cargo = Command::new("cargo");
 	cargo
-		.args(["check", "--message-format=json", "--manifest-path"])
+		.args(["check", "--message-format=json-render-diagnostics", "--manifest-path"])
 		.arg(root.join("Cargo.toml"))
 		.arg("--target-dir")
 		.arg(root.join("target"));
