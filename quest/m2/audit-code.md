@@ -18,7 +18,6 @@ Run the `code` audit: `quest audit code` prints what it checks, what each findin
   - `trait Side` (one implementor plus the test `Fake`), and the `Counting`/`Profiling`/`Tracing` argument structs.
   - The three medians in `lib.rs`, `recorded.rs`, and `heap.rs`, which mean different things.
   - `Fingerprint::label` beside `Native::label`; sharing them would move every sim fingerprint.
-  - Mixed-version paths for older harnesses, which [drop-harness-skew](/quest/m1/drop-harness-skew.md) removes.
   - The preload's copies across the crate boundary (`MARKER`, `SWOLE_INPUTS`), its `fd_path`/`decimal` (no core formatting there), `interpose.rs`'s own thread counting through dyld, and `#![cfg_attr(threads, allow(dead_code))]`.
   - `offcpu::Parsed`, which names its variants where `Option` would not.
   - Visibility wider than needed inside private modules, which costs nothing.

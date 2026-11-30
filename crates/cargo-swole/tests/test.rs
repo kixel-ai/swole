@@ -345,6 +345,15 @@ mod tests_late {
 	}
 
 	#[test]
+	fn q_gets_the_callers_rustflags() {
+		// swole builds with rustflags of its own, which a test that runs Cargo must not inherit.
+		if let Some(want) = std::env::var_os("FX_RUSTFLAGS") {
+			let got = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+			assert_eq!(got, want.to_str().unwrap());
+		}
+	}
+
+	#[test]
 	fn n_prints_progress() {
 		// A child's progress, unended, on the stdout libtest then ends this test's line on.
 		let status = std::process::Command::new("sh").args(["-c", "printf 50%%"]).status().unwrap();
@@ -382,6 +391,13 @@ fn trusts_the_exit_over_what_a_hidden_run_printed() {
 	let (passed, text) = run(&["j_runs", "m_slow", "n_prints"]);
 	assert!(passed, "{text}");
 	assert!(text.contains("swole: 6 passed, 0 failed, 0 ignored in "), "{text}");
+	// A test gets the rustflags its caller had, not the build's.
+	let callers = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+	let out = swole(&dir, &["--no-clippy", "q_gets_the_callers_rustflags"])
+		.env("FX_RUSTFLAGS", &callers)
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", self::text(&out));
 	// Only cross's runner says how a binary ended.
 	let (passed, text) = run(&["a_passes", "o_prints_a_cross_exit"]);
 	assert!(!passed, "{text}");
