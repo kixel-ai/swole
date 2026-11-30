@@ -67,7 +67,12 @@ struct Lease(File);
 impl Lease {
 	/// Locks the lease of `core` in `dir` unless another run holds it.
 	fn take(dir: &Path, core: &[usize]) -> Result<Option<Self>, String> {
-		let file = open(dir, core)?;
+		Self::lock(dir, core, "")
+	}
+
+	/// Locks the marker file `kind` of `core`, which a run holds while it waits in a spread.
+	fn lock(dir: &Path, core: &[usize], kind: &str) -> Result<Option<Self>, String> {
+		let file = open(dir, core, kind)?;
 		let free = setlk(&file, F_WRLCK).map_err(|e| format!("cannot lease core {}: {e}", core[0]))?;
 		Ok(free.then_some(Self(file)))
 	}
@@ -111,13 +116,39 @@ impl Reservation {
 	/// The CPUs a benchmark that runs other threads spreads over instead, since one CPU would
 	/// serialize them: its own core's, and every other core no other swole run leases now, each
 	/// leased until the spread drops.
+	///
+	/// A spread of fewer than two CPUs, as on a host without SMT while other runs lease every other
+	/// core, would fail a benchmark that checks at setup that it may use the host's CPUs, so this
+	/// waits for another core's lease instead, since a threaded benchmark must never time beside
+	/// another run. A host swole may use one CPU of in all gets that one CPU, which no wait helps.
+	///
+	/// Two runs that each hold a core and wait for another would wait forever, so a run that sees
+	/// the holder of every other core waiting too, on two passes in a row, fails if its core is the
+	/// last of theirs, which frees it for the rest.
 	pub fn spread(&self) -> Result<Spread, String> {
 		let mut spread = Spread {
 			cpus: self.core.clone(),
 			leases: Vec::new(),
 		};
-		for core in self.cores.iter().filter(|core| **core != self.core) {
-			if let Some(lease) = Lease::take(&self.leases, core)? {
+		// The first threads of the cores that joined the spread, and of those that cannot.
+		let mut joined: Vec<usize> = Vec::new();
+		let mut skipped: Vec<usize> = Vec::new();
+		let mut waiting: Option<Lease> = None;
+		let mut stalled = false;
+		let mut pause = Duration::from_millis(10);
+		loop {
+			// The cores another run leases, and whether each holder is not itself waiting for one.
+			let mut held: Vec<usize> = Vec::new();
+			let mut running = false;
+			for core in self.cores.iter().filter(|core| **core != self.core) {
+				if joined.contains(&core[0]) || skipped.contains(&core[0]) {
+					continue;
+				}
+				let Some(lease) = Lease::take(&self.leases, core)? else {
+					held.push(core[0]);
+					running |= !waits(&self.leases, core)?;
+					continue;
+				};
 				// A killed run's changed governor would otherwise outlive this run on a core it
 				// never times on, since a run leases such a core last. A core whose journal this run
 				// cannot replay, such as one naming a policy its sysfs view lacks, only drops out of
@@ -125,15 +156,48 @@ impl Reservation {
 				let journal = self.leases.join(format!("core{}.restore", core[0]));
 				if let Err(err) = recover(&self.sys, core, &journal) {
 					eprintln!("swole: leaving core {} out of the spread: {err}", core[0]);
+					skipped.push(core[0]);
 					continue;
 				}
+				joined.push(core[0]);
 				spread.cpus.extend(core);
 				spread.leases.push(lease);
 			}
+			spread.cpus.retain(|cpu| self.candidates.contains(cpu));
+			spread.cpus.sort_unstable();
+			spread.cpus.dedup();
+			if spread.cpus.len() >= 2 || self.candidates.len() < 2 || held.is_empty() {
+				return Ok(spread);
+			}
+			if waiting.is_none() {
+				eprintln!(
+					"swole: other swole runs lease every other core swole may time on, so waiting for one to \
+					 spread a threaded benchmark over more than CPU {}",
+					self.cpu
+				);
+				waiting = Some(Lease::lock(&self.leases, &self.core, "wait")?.ok_or_else(|| {
+					format!(
+						"another run marks core {} waiting, which only its lease's holder does",
+						self.core[0]
+					)
+				})?);
+			}
+			if running {
+				stalled = false;
+			} else {
+				if stalled && held.iter().all(|first| *first < self.core[0]) {
+					return Err(format!(
+						"every core swole may time on is leased by a run waiting for a second one, so this run, whose \
+						 core {} is the last of them, gives its core up for the others to finish; run fewer swole \
+						 benchmarks at once than the host has cores",
+						self.core[0]
+					));
+				}
+				stalled = true;
+			}
+			std::thread::sleep(pause);
+			pause = (pause * 2).min(Duration::from_secs(1));
 		}
-		spread.cpus.retain(|cpu| self.candidates.contains(cpu));
-		spread.cpus.sort_unstable();
-		Ok(spread)
 	}
 
 	/// What the run holds, in a line.
@@ -275,6 +339,20 @@ const F_UNLCK: i16 = 2;
 /// descriptor of it shares and the kernel releases with the last, unless another holds it:
 /// whether it was free.
 fn setlk(file: &File, l_type: i16) -> std::io::Result<bool> {
+	lock(file, F_OFD_SETLK, l_type)
+}
+
+/// Whether another open file description holds a lock on `file`, which asking takes none of.
+fn locked(file: &File) -> std::io::Result<bool> {
+	Ok(!lock(file, F_OFD_GETLK, F_WRLCK)?)
+}
+
+const F_OFD_GETLK: i32 = 36;
+const F_OFD_SETLK: i32 = 37;
+
+/// `fcntl` of an open file description's lock over all of `file`: `F_OFD_SETLK` returns whether
+/// it took `l_type`, `F_OFD_GETLK` whether it could.
+fn lock(file: &File, command: i32, l_type: i16) -> std::io::Result<bool> {
 	/// `struct flock`, which an open file description's lock takes with `l_pid` 0.
 	#[repr(C)]
 	struct Flock {
@@ -284,7 +362,6 @@ fn setlk(file: &File, l_type: i16) -> std::io::Result<bool> {
 		l_len: i64,
 		l_pid: i32,
 	}
-	const F_OFD_SETLK: i32 = 37;
 	const EAGAIN: i32 = 11;
 	const EACCES: i32 = 13;
 	const EINTR: i32 = 4;
@@ -300,15 +377,10 @@ fn setlk(file: &File, l_type: i16) -> std::io::Result<bool> {
 			l_pid: 0,
 		};
 		// SAFETY: a descriptor of `file`, and a `struct flock` the call reads and may write.
-		let result = unsafe {
-			fcntl(
-				std::os::fd::AsRawFd::as_raw_fd(file),
-				F_OFD_SETLK,
-				&mut flock as *mut Flock,
-			)
-		};
+		let result = unsafe { fcntl(std::os::fd::AsRawFd::as_raw_fd(file), command, &mut flock as *mut Flock) };
 		if result == 0 {
-			return Ok(true);
+			// `F_OFD_GETLK` leaves `l_type` `F_UNLCK` where no lock conflicts.
+			return Ok(command == F_OFD_SETLK || flock.l_type == F_UNLCK);
 		}
 		let err = std::io::Error::last_os_error();
 		match err.raw_os_error() {
@@ -336,10 +408,21 @@ fn shared(dir: &Path) -> Result<(), String> {
 	}
 }
 
-/// Opens the lease's file of `core`, named by its first thread, which every user may lock.
-fn open(dir: &Path, core: &[usize]) -> Result<File, String> {
+/// Whether the run holding `core`'s lease waits in a spread, which its marker file's lock says.
+fn waits(dir: &Path, core: &[usize]) -> Result<bool, String> {
+	let file = open(dir, core, "wait")?;
+	locked(&file).map_err(|e| format!("cannot read core {}'s lease: {e}", core[0]))
+}
+
+/// Opens the file of `core` named by its first thread and `kind`, which every user may lock: the
+/// lease's own when `kind` is empty.
+fn open(dir: &Path, core: &[usize], kind: &str) -> Result<File, String> {
 	use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-	let path = dir.join(format!("core{}", core[0]));
+	let path = dir.join(if kind.is_empty() {
+		format!("core{}", core[0])
+	} else {
+		format!("core{}.{kind}", core[0])
+	});
 	let failed = |e: std::io::Error| format!("cannot open {}: {e}", path.display());
 	loop {
 		match File::options().read(true).write(true).open(&path) {
@@ -766,6 +849,66 @@ mod tests {
 		let third = reserve_in(&sys, &leases, &all).unwrap();
 		assert_eq!(third.cpu, 1);
 		assert!(matches!(&third.governor, Governor::Kept { governor, .. } if governor == PERFORMANCE));
+	}
+
+	/// Spins until the run holding `core`'s lease waits in a spread.
+	fn waiting(leases: &Path, core: &[usize]) {
+		while !waits(leases, core).unwrap() {
+			std::thread::yield_now();
+		}
+	}
+
+	#[test]
+	fn a_spread_waits_for_a_second_cpu_while_other_runs_lease_the_rest() {
+		let dir = scratch("spread-wait");
+		let sys = sys(&dir, 2, 1, "performance");
+		let leases = dir.join("leases");
+		let run = reserve_in(&sys, &leases, &[0, 1]).unwrap();
+		assert_eq!(run.cpu, 1);
+		let other = Lease::take(&leases, &[0]).unwrap().unwrap();
+		let cpus = std::thread::scope(|scope| {
+			let spread = scope.spawn(|| run.spread().unwrap().cpus);
+			waiting(&leases, &[1]);
+			drop(other);
+			spread.join().unwrap()
+		});
+		assert_eq!(cpus, [0, 1]);
+		// What waited marks nothing once it returns.
+		assert!(!waits(&leases, &[1]).unwrap());
+	}
+
+	#[test]
+	fn a_spread_never_waits_where_no_other_cpu_can_join() {
+		let dir = scratch("spread-nowait");
+		let leases = dir.join("leases");
+		// The only CPU swole may use.
+		let one = reserve_in(&sys(&dir, 1, 1, "performance"), &leases, &[0]).unwrap();
+		assert_eq!(one.spread().unwrap().cpus, [0]);
+		drop(one);
+		// A host of more, which swole may use one CPU of, while another run holds the other.
+		let sys = sys(&scratch("spread-nowait-two"), 2, 1, "performance");
+		let other = Lease::take(&leases, &[0]).unwrap().unwrap();
+		let only = reserve_in(&sys, &leases, &[1]).unwrap();
+		assert_eq!(only.spread().unwrap().cpus, [1]);
+		drop(other);
+	}
+
+	#[test]
+	fn runs_that_all_wait_for_a_second_core_give_up_the_last_core_for_the_rest() {
+		let dir = scratch("spread-deadlock");
+		let sys = sys(&dir, 2, 1, "performance");
+		let leases = dir.join("leases");
+		let first = reserve_in(&sys, &leases, &[0, 1]).unwrap();
+		let second = reserve_in(&sys, &leases, &[0, 1]).unwrap();
+		assert_eq!((first.cpu, second.cpu), (1, 0));
+		let (last, rest) = std::thread::scope(|scope| {
+			let last = scope.spawn(move || first.spread().map(|spread| spread.cpus));
+			let rest = scope.spawn(move || second.spread().map(|spread| spread.cpus));
+			(last.join().unwrap(), rest.join().unwrap())
+		});
+		let err = last.unwrap_err();
+		assert!(err.contains("core 1 is the last of them"), "{err}");
+		assert_eq!(rest.unwrap(), [0, 1]);
 	}
 
 	#[test]

@@ -6,7 +6,7 @@
 
 ## Plan
 
-Decided 2026-11-29 (maintainer, `/quest-plan` closing kixel-ai/swole's `/quest-run`): ✅ plan it as its own quest beside [bench-spread-floor](/quest/m1/bench-spread-floor.md) (rejected: folding it into that quest, whose cause is CPU leases; waiting until it recurs).
+Decided 2026-11-29 (maintainer, `/quest-plan` closing kixel-ai/swole's `/quest-run`): ✅ plan it as its own quest beside bench-spread-floor (rejected: folding it into that quest, whose cause is CPU leases; waiting until it recurs).
 
 Evidence: while landing [kixel-ai/swole#51](https://github.com/kixel-ai/swole/pull/51), one `just ci` run failed `times_each_harness_benchmark` (crates/cargo-swole/tests/bench.rs) because the `unstable[8000]` call's topdown shares summed to 100.78%. A rerun and a full rerun passed. Many agents were running `just ci` on the host at the time (load around 22). The test's comment budgets the window's edges at about 0.1% of the shares for that call, since each event of a group is read a few cycles apart. 0.78% is far past that.
 
