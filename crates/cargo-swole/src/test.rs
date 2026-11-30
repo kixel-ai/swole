@@ -675,19 +675,12 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 	let captures = cargo::Scratch::create()?;
 	let helper = crate::perf::helper()?;
 	let helper = helper.to_str().ok_or("swole's own path is not UTF-8")?;
-	// What Cargo's config and rustflags are found by, none of which may be other than UTF-8.
+	// Only the variables Cargo's config is found by matter, and none of them may be other than UTF-8.
 	let env: BTreeMap<String, String> = std::env::vars_os()
 		.filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
 		.collect();
 	let mut command = Command::new("cargo");
 	command.args(["test", "--message-format=json-render-diagnostics"]);
-	// Built as a benchmark is, with the workspace's path recorded as `${workspace}`, so two
-	// checkouts build the same bytes, joined to whichever rustflags Cargo would give the build.
-	let flags = cargo::Flags {
-		fallback: cargo::remap(&cargo::workspace_root(dir, &options.cargo)?)?,
-		last: Vec::new(),
-	};
-	cargo::rustflags(&mut command, dir, &options.cargo, &env, &flags)?;
 	for triple in &launched {
 		// The triple's own key on the command line wins over the environment's and every config
 		// file's, string, array, or `cfg`, and only this Cargo reads it, not one a build script
@@ -758,7 +751,7 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 				executable: artifact.executable,
 				runner: runners[&triple].clone(),
 				dir: launch.dir,
-				env: callers_rustflags(without_mbx_session(launch.env)?),
+				env: without_mbx_session(launch.env)?,
 			},
 		});
 	}
@@ -951,17 +944,6 @@ fn without_mbx_session(mut env: BTreeMap<String, String>) -> Result<BTreeMap<Str
 		env.insert("PATH".to_owned(), path);
 	}
 	Ok(env)
-}
-
-/// A launch's environment with the caller's rustflags, not the build's, so a test that runs Cargo
-/// itself, such as trybuild, builds as the caller would.
-fn callers_rustflags(mut env: BTreeMap<String, String>) -> BTreeMap<String, String> {
-	const NAME: &str = "CARGO_ENCODED_RUSTFLAGS";
-	match std::env::var(NAME) {
-		Ok(value) => env.insert(NAME.to_owned(), value),
-		Err(_) => env.remove(NAME),
-	};
-	env
 }
 
 /// The environment variable that sets `triple`'s runner.
