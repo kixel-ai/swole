@@ -13,6 +13,8 @@ on:
     # A push that can't change a crate or this workflow has nothing to release.
     paths:
       - "crates/**"
+      # cargo-swole's published README.
+      - "README.md"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".release-plz.toml"
