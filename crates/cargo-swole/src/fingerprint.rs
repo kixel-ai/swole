@@ -34,22 +34,6 @@ pub struct Fingerprint {
 	pub simulation: String,
 }
 
-/// Fails with what to do unless `version`, as `valgrind --version` prints it, is 3.20 or later,
-/// which added the `--enable-debuginfod` option every launch passes.
-fn supported(version: &str) -> Result<(), String> {
-	let found = version.trim().strip_prefix("valgrind-").and_then(|v| {
-		let mut parts = v.split('.').map(|part| part.parse::<u32>().ok());
-		Some((parts.next()??, parts.next()??))
-	});
-	match found {
-		Some(found) if found >= (3, 20) => Ok(()),
-		_ => Err(format!(
-			"{} is not supported: swole's sim and quick need Valgrind 3.20 or later; install a newer one on PATH",
-			version.trim()
-		)),
-	}
-}
-
 impl Fingerprint {
 	/// Probes this environment: runs this executable's [`cpu`] under the same Valgrind tool
 	/// and options the benchmarks run under.
@@ -60,11 +44,7 @@ impl Fingerprint {
 				"{arch} is not supported: only x86_64's CPU, as Valgrind presents it, is fingerprinted"
 			));
 		}
-		let version = output(
-			Command::new(crate::valgrind_path()?).arg("--version"),
-			"valgrind --version",
-		)?;
-		supported(&version)?;
+		let version = crate::valgrind_version()?;
 		let exe = crate::perf::helper()?;
 		let mut probe = crate::valgrind(crate::Dump::Function)?;
 		crate::resolve_valgrind_lib(&mut probe)?;
@@ -81,7 +61,7 @@ impl Fingerprint {
 			String::from_utf8(out.stdout).map_err(|_| "the CPU probe under Valgrind printed something not UTF-8")?;
 		Ok(Self {
 			arch,
-			valgrind: version.trim().to_owned(),
+			valgrind: version.to_owned(),
 			valgrind_dir: loader.valgrind,
 			libc: loader.libc,
 			tunables: std::env::var("GLIBC_TUNABLES").ok(),
@@ -350,12 +330,6 @@ fn model() -> Result<String, String> {
 	Err("swole names CPUs on Linux and macOS alone".to_owned())
 }
 
-/// Runs `command`, returning its stdout, or failing with its stderr.
-fn output(command: &mut Command, what: &str) -> Result<String, String> {
-	let out = run(command, what)?;
-	String::from_utf8(out.stdout).map_err(|_| format!("{what} printed something not UTF-8"))
-}
-
 fn run(command: &mut Command, what: &str) -> Result<std::process::Output, String> {
 	let out = command.output().map_err(|e| format!("cannot run {what}: {e}"))?;
 	if !out.status.success() {
@@ -457,16 +431,6 @@ impl Fingerprint {
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	#[test]
-	fn needs_the_valgrind_that_turns_debuginfod_off() {
-		for old in ["valgrind-3.18.1", "valgrind-3.19.0", "valgrind", ""] {
-			assert!(supported(old).unwrap_err().contains("3.20 or later"), "{old}");
-		}
-		for new in ["valgrind-3.20.0\n", "valgrind-3.27.1", "valgrind-4.0.0.SVN"] {
-			supported(new).unwrap();
-		}
-	}
 
 	#[test]
 	fn the_label_names_the_architecture_and_is_stable() {
