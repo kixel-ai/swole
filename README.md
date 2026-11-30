@@ -414,7 +414,7 @@ benchmark and measure of this repository on this host's fingerprint (and, for a 
 reads variables of its environment, under the same variables), and judges each change against it
 instead of a fixed percentage. After it counts the working tree it counts it again: once more
 for each benchmark whose count is not sampled, and seven more times for those with no floor yet,
-only those. For each measure it records the most two of those counts differed by and their mean.
+only those; the recounts always measure fresh. A kept result of the working tree (see [Reuse](#reuse)) is judged by its floor as a measured count is, and counts again only to learn a floor it has none of. For each measure it records the most two of those counts differed by and their mean.
 A floor judges a change only when the mean of its two counts is within twice or half of every
 count that learned it, which are the working tree's, since the spread of a count of a few
 instructions says nothing of one in the thousands: a floor learned at 500 judges changes whose

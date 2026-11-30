@@ -916,6 +916,7 @@ mod tests {
 			counts: names.iter().map(|(name, ir)| ((*name).to_owned(), *ir)).collect(),
 			spread: Default::default(),
 			threaded: Default::default(),
+			reused: Default::default(),
 			details: names
 				.iter()
 				.map(|(name, ir)| ((*name).to_owned(), details(*ir)))
