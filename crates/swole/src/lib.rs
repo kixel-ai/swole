@@ -3,6 +3,11 @@
 //!
 //! [swole]: https://github.com/kixel-ai/swole
 
+// Check the copyable README examples with the rest of the doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 
@@ -84,17 +89,16 @@ impl IntoIterator for Iterations {
 	}
 }
 
-/// The variable that, set to how many perf counters swole opened on the process before it ran
-/// the target, as `<hardware>+<software>`, has the one benchmark `SWOLE_BENCH` names count
-/// its calls with them, and print what they counted.
+/// The counter counts for `SWOLE_BENCH`, in `<rdpmc>+<read>` order for a pass without inheritance.
+/// Inherited passes read the sum of both groups with `read()`.
 const COUNTERS: &str = "SWOLE_COUNTERS";
 
 /// The variable that, set to `1` beside `SWOLE_COUNTERS`, says every thread of the process
 /// inherits the counters swole opened, which `read()` alone then reads: a threaded benchmark's.
 const INHERIT: &str = "SWOLE_INHERIT";
 
-/// The variable that, beside `SWOLE_COUNTERS`, has the benchmark called this many times, each
-/// call counted, after the uncounted calls bench warms it up with, rather than once.
+/// How many calls follow the warm-up when set alongside `SWOLE_COUNTERS`. For a benchmark that
+/// times itself, this is the iteration count for its one measured call.
 const ITERATIONS: &str = "SWOLE_ITERATIONS";
 
 /// What a count with perf counters prints before each counter's value, in the order swole opened
@@ -396,21 +400,30 @@ fn run() -> Result<(), String> {
 /// Fails unless `runner`, the version the runner passed in `SWOLE_VERSION`, is this harness's own.
 fn same_release(runner: Option<std::ffi::OsString>) -> Result<(), String> {
 	let harness = env!("CARGO_PKG_VERSION");
-	let runner = match runner {
+	let (runner, pin) = match runner {
 		Some(runner) if runner == harness => return Ok(()),
-		Some(runner) => format!("swole {}", runner.to_string_lossy()),
-		None => "a swole that predates the check, which sets no SWOLE_VERSION,".to_owned(),
+		Some(runner) => {
+			let runner = runner.to_string_lossy();
+			// A bare version is a compatible range that keeps the locked harness, so only `=` moves it.
+			let pin = format!(
+				" or change the workspace's `swole` requirement to \"={runner}\" (`cargo update -p swole` cannot \
+				 move an exact pin)"
+			);
+			(format!("swole {runner}"), pin)
+		}
+		None => (
+			"a swole that predates the check, which sets no SWOLE_VERSION,".to_owned(),
+			String::new(),
+		),
 	};
 	Err(format!(
 		"this benchmark target was built with swole's harness {harness}, but {runner} runs it, and the two \
-		 must come from the same release: install the runner it was built for with `cargo install cargo-swole \
-		 --version {harness}`, or change the workspace's `swole` requirement to the runner's version \
-		 (`cargo update -p swole` cannot move an exact pin)"
+		 must come from the same release. For Git builds, use the same revision for both. For registry \
+		 builds, install the matching runner with `cargo install cargo-swole --version {harness}`{pin}"
 	))
 }
 
-/// The `hardware` and `software` perf counters swole opened on this process, which with
-/// `every_thread` every thread inherits.
+/// Opens the harness's readers for the counters swole passed, in `rdpmc` and `read` groups.
 #[cfg(target_os = "linux")]
 fn open((hardware, software): (usize, usize), every_thread: bool) -> Result<Counters, String> {
 	perf::preloaded()?;
@@ -625,8 +638,7 @@ fn serve(
 	recorded::check().map_err(|err| format!("{name}: {err}"))
 }
 
-/// The counts of hardware and software counters the variable `key` holds as
-/// `<hardware>+<software>`, when set, at least one counter in all.
+/// The counts of `rdpmc` and `read` counters in `key` as `<rdpmc>+<read>`, with at least one in all.
 fn split(key: &str) -> Result<Option<(usize, usize)>, String> {
 	let value = match std::env::var(key) {
 		Ok(value) => value,
@@ -638,7 +650,7 @@ fn split(key: &str) -> Result<Option<(usize, usize)>, String> {
 		.and_then(|(hardware, software)| Some((hardware.parse().ok()?, software.parse().ok()?)))
 		.filter(|&(hardware, software): &(usize, usize)| hardware + software > 0)
 		.map(Some)
-		.ok_or(format!("{key} is {value}, not <hardware>+<software> counters"))
+		.ok_or(format!("{key} is {value}, expected <rdpmc>+<read> counters"))
 }
 
 /// Each case of `benches` by its name. Every benchmark's args are evaluated here, once, and
@@ -1536,12 +1548,14 @@ mod tests {
 		assert!(same_release(Some(env!("CARGO_PKG_VERSION").into())).is_ok());
 		let other = same_release(Some("0.0.1".into())).unwrap_err();
 		assert!(other.contains("swole 0.0.1 runs it"), "{other}");
+		assert!(other.contains("\"=0.0.1\""), "{other}");
 		assert!(
 			other.contains(&format!("--version {}", env!("CARGO_PKG_VERSION"))),
 			"{other}"
 		);
 		let old = same_release(None).unwrap_err();
 		assert!(old.contains("predates"), "{old}");
+		assert!(!old.contains("requirement"), "{old}");
 	}
 
 	fn nothing() -> Box<dyn Sampler> {
