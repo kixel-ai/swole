@@ -116,6 +116,13 @@ pub struct Verdict {
 	pub note: Option<String>,
 }
 
+/// Whether `measure` is a perf counter event, such as `cycles:u`: the measures whose floors decide
+/// when a kept count recounts and which benchmarks print details, since a time, switch, fault, or
+/// ratio flips between zero and nonzero with the host's load, and no recount can calibrate it.
+fn event(measure: &str) -> bool {
+	measure.ends_with(":u")
+}
+
 /// What `side` reads for a recorded counter `other` has and it lacks: zero, when the benchmark ran
 /// on `side`, since a counter registers at its first add.
 pub fn zero(side: &[Measure], other: &Measure) -> Option<f64> {
@@ -310,7 +317,7 @@ impl Floors {
 	fn calibrated(&self, name: &str, measures: &[Measure]) -> bool {
 		measures
 			.iter()
-			.filter(|measure| measure.spread.is_none())
+			.filter(|measure| measure.spread.is_none() && event(&measure.name))
 			.all(|measure| self.floor(name, &measure.name, measure.value).is_some())
 	}
 
@@ -495,9 +502,10 @@ impl Floors {
 		})
 	}
 
-	/// Whether any measure of `name` moved beyond its floor from `base` to `head`.
+	/// Whether any perf counter event of `name` moved beyond its floor from `base` to `head`.
 	pub fn moved(&self, name: &str, base: &[Measure], head: &[Measure]) -> bool {
-		self.verdicts(name, base, head).any(|(_, verdict)| verdict.moved)
+		self.verdicts(name, base, head)
+			.any(|(measure, verdict)| event(&measure.name) && verdict.moved)
 	}
 
 	/// `head` with each measure that changed within its floor held at `base`'s value, so a likely
@@ -686,10 +694,10 @@ mod tests {
 		floors.record(&BTreeMap::from([("b".to_owned(), vec![counter(0.0); 8])]));
 		// The base never added to it, and the head did twice, within the floor of a head that always did.
 		let (base, head) = (vec![Measure::new(HEADLINE, 1.0, "events")], counter(2.0));
-		assert!(floors.moved("b", &base, &head));
-		assert!(floors.moved("b", &head, &base));
+		assert!(floors.verdicts("b", &base, &head).any(|(_, verdict)| verdict.moved));
+		assert!(floors.verdicts("b", &head, &base).any(|(_, verdict)| verdict.moved));
 		// A benchmark one side did not run is no change of the counter.
-		assert!(!floors.moved("b", &[], &head));
+		assert!(floors.verdicts("b", &[], &head).next().is_none());
 	}
 
 	#[test]
@@ -727,7 +735,7 @@ mod tests {
 		let mut floors = Floors::default();
 		floors.record(&BTreeMap::from([("b".to_owned(), vec![both.to_vec(); FIRST])]));
 		assert!(drawn(&floors, &counted(both.to_vec(), true), &fresh).is_none());
-		// A floor for the headline alone does not stand for the other measure.
+		// A floor for the headline alone does not stand for another event.
 		let mut headline = Floors::default();
 		headline.record(&BTreeMap::from([(
 			"b".to_owned(),
@@ -735,6 +743,37 @@ mod tests {
 		)]));
 		let (draws, _) = drawn(&headline, &counted(both.to_vec(), true), &fresh).unwrap();
 		assert_eq!(draws.len(), FIRST);
+		// A time, which flips between zero and nonzero with the load, is no reason to recount.
+		let time = [
+			Measure::new(HEADLINE, 1000.0, "events"),
+			Measure::new("user time", 0.0, "ns"),
+		];
+		assert!(drawn(&headline, &counted(time.to_vec(), true), &fresh).is_none());
+	}
+
+	#[test]
+	fn only_perf_counter_events_make_a_benchmark_move_beyond_its_floor() {
+		let mut floors = Floors::default();
+		let both = |value: f64| {
+			vec![
+				Measure::new("cycles:u", value, "events"),
+				Measure::new("user time", value, "ns"),
+			]
+		};
+		floors.record(&BTreeMap::from([("b".to_owned(), vec![both(1000.0); FIRST])]));
+		let time = |value: f64| {
+			vec![
+				Measure::new("cycles:u", 1000.0, "events"),
+				Measure::new("user time", value, "ns"),
+			]
+		};
+		assert!(
+			floors
+				.verdicts("b", &time(1000.0), &time(1500.0))
+				.any(|(_, verdict)| verdict.moved)
+		);
+		assert!(!floors.moved("b", &time(1000.0), &time(1500.0)));
+		assert!(floors.moved("b", &both(1000.0), &both(1500.0)));
 	}
 
 	#[test]
