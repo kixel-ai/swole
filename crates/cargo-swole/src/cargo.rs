@@ -339,8 +339,12 @@ fn discover(dir: &Path, how: &Build) -> Result<(PathBuf, Vec<Listed>, Read), Str
 	let workspace = workspace_root(dir, args)?;
 	let root = codspeed_root(&workspace)?;
 	let (targets, mut read) = build(dir, args, &workspace)?;
-	read.owned
-		.insert(workspace.canonicalize().unwrap_or_else(|_| workspace.clone()));
+	let canonical = workspace.canonicalize().unwrap_or_else(|_| workspace.clone());
+	// The whole checkout, not only the workspace: a nested one reads its repository's fixtures.
+	if let Some(repo) = canonical.ancestors().find(|dir| dir.join(".git").exists()) {
+		read.owned.insert(repo.to_owned());
+	}
+	read.owned.insert(canonical);
 	if targets.is_empty() {
 		eprintln!("swole: cargo built no benchmark target");
 		return Ok((root, Vec::new(), read));
