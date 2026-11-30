@@ -6,12 +6,12 @@ use std::time::Instant;
 use crate::compare::{Checkout, git};
 use crate::{Counter, Counts, Mode, Options, measure, metrics};
 
-/// How a midpoint's count sorts between the good commit's and the bad one's.
+/// How a midpoint's reading sorts between the good commit's and the bad one's.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Class {
-	/// Within a quarter of the gap of the good count or below it.
+	/// Within a quarter of the gap of the good reading or below it, and clear of the bad.
 	Good,
-	/// Within a quarter of the gap of the bad count or above it.
+	/// Within a quarter of the gap of the bad reading or above it, and clear of the good.
 	Bad,
 }
 
@@ -24,9 +24,85 @@ impl Class {
 	}
 }
 
+/// What one benchmark's headline counted: its value, and the least and most of its samples, which
+/// are the value alone for a count taken once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Reading {
+	value: f64,
+	least: f64,
+	most: f64,
+}
+
+impl Reading {
+	fn new(value: f64, spread: Option<(f64, f64)>) -> Self {
+		let (least, most) = spread.unwrap_or((value, value));
+		Self { value, least, most }
+	}
+
+	fn show(self) -> String {
+		if self.least == self.most {
+			format!("{:.0}", self.value)
+		} else {
+			format!(
+				"{}{:.0} ({:.0} to {:.0})",
+				metrics::SAMPLED,
+				self.value,
+				self.least,
+				self.most
+			)
+		}
+	}
+}
+
+/// Which headline of a benchmark a bisect follows: a regression of either is one, and a cache-layout
+/// change can move sim's estimated cycles with the instructions held.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+	Instructions,
+	Cycles,
+}
+
+impl Kind {
+	fn label(self) -> &'static str {
+		match self {
+			Self::Instructions => "instructions",
+			Self::Cycles => crate::callgrind::ESTIMATED,
+		}
+	}
+
+	/// What `counts` holds of this headline of `bench`.
+	fn read(self, counts: &Counts, bench: &str) -> Option<Reading> {
+		match self {
+			Self::Instructions => {
+				let value = *counts.counts.get(bench)? as f64;
+				let spread = counts
+					.spread
+					.get(bench)
+					.map(|&(least, most)| (least as f64, most as f64));
+				Some(Reading::new(value, spread))
+			}
+			Self::Cycles => counts
+				.measures(bench)?
+				.into_iter()
+				.find(|measure| measure.name == crate::callgrind::ESTIMATED)
+				.map(|measure| Reading::new(measure.value, measure.spread)),
+		}
+	}
+}
+
+/// A headline both endpoints counted.
+#[derive(Debug, PartialEq)]
+struct Candidate {
+	bench: String,
+	kind: Kind,
+	good: Reading,
+	bad: Reading,
+}
+
 /// Counts each commit between `good` and `bad`, as many as halving their span takes, and prints the
 /// first that counts as `bad` does. Each builds in compare's cached worktree, so the caller's
 /// working tree, index, and stash stay as they were and the build products of one step serve the next.
+/// It assumes the history crosses from good to bad once.
 pub fn bisect(args: &[String]) -> Result<(), String> {
 	let (good, bad, rest) = match args {
 		[good, bad, rest @ ..] if !good.starts_with('-') && !bad.starts_with('-') => (good, bad, rest),
@@ -43,6 +119,7 @@ pub fn bisect(args: &[String]) -> Result<(), String> {
 	let resolve = |rev: &str| git(here, &["rev-parse", "--verify", &format!("{rev}^{{commit}}")]);
 	let (good_sha, bad_sha) = (resolve(good)?, resolve(bad)?);
 	let chain = chain(&good_sha, &bad_sha, good, bad)?;
+	let last = chain.len() - 1;
 	// Every step builds in the one worktree, so each pays only for what its commit changed.
 	let step = |index: usize, options: &Options| -> Result<Counts, String> {
 		let sha = &chain[index];
@@ -55,49 +132,82 @@ pub fn bisect(args: &[String]) -> Result<(), String> {
 		Ok(counts)
 	};
 	let before = step(0, &options)?;
-	let after = step(chain.len() - 1, &options)?;
-	let name = tracked(&before, &after, good, bad)?;
-	let (least, most) = (before.counts[&name] as f64, after.counts[&name] as f64);
-	let mut measured = vec![(0, before.counts[&name]), (chain.len() - 1, after.counts[&name])];
+	let after = step(last, &options)?;
+	if before.fingerprint != after.fingerprint {
+		return Err(format!(
+			"{} counted under fingerprint {} and {} under {}: their counts do not compare",
+			describe(&chain[0])?,
+			before.fingerprint,
+			describe(&chain[last])?,
+			after.fingerprint
+		));
+	}
+	let Candidate {
+		bench,
+		kind,
+		good: low,
+		bad: high,
+	} = pick(candidates(&before, &after))
+		.ok_or_else(|| format!("no benchmark counted clearly more at {bad} than at {good}: nothing regressed"))?;
 	// Only the regressed benchmark builds and counts from here, so a step is as quick as one is.
 	let mut only = options.clone();
-	only.benchmarks = Some(std::iter::once(name.clone()).collect());
-	let first = search(chain.len() - 1, |index| {
+	only.benchmarks = Some(std::iter::once(bench.clone()).collect());
+	let mut measured = vec![(0, low), (last, high)];
+	let mut probe = |index: usize, record: bool| -> Result<Option<Class>, String> {
 		let counts = step(index, &only)?;
+		let label = describe(&chain[index])?;
 		if counts.fingerprint != before.fingerprint {
 			return Err(format!(
-				"{} counted under fingerprint {} and {good} under {}: their counts do not compare",
-				describe(&chain[index])?,
-				counts.fingerprint,
-				before.fingerprint
+				"{label} counted under fingerprint {} and {good} under {}: their counts do not compare",
+				counts.fingerprint, before.fingerprint
 			));
 		}
-		let count = *counts
-			.counts
-			.get(&name)
-			.ok_or_else(|| format!("{} counted no {name}", chain[index]))?;
-		measured.push((index, count));
-		classify(count as f64, least, most).ok_or_else(|| {
+		let reading = kind
+			.read(&counts, &bench)
+			.ok_or_else(|| format!("{label} counted no {} of {bench}", kind.label()))?;
+		if record {
+			measured.push((index, reading));
+		}
+		Ok(classify(reading, low, high))
+	};
+	let first = search(last, |index| {
+		probe(index, true)?.ok_or_else(|| {
 			format!(
-				"{} counted {name} at {count}, between {good}'s {} and {bad}'s {}: the regression is spread over \
-				 several commits, so no one is its first",
+				"{} counted {} of {bench} between {good}'s {} and {bad}'s {}, or over a range that spans both: the \
+				 regression is spread over several commits, or the counts are too noisy, so no one is its first",
 				describe(&chain[index]).unwrap_or_default(),
-				before.counts[&name],
-				after.counts[&name]
+				kind.label(),
+				low.show(),
+				high.show()
 			)
 		})
 	})?;
-	measured.sort_unstable();
+	// A native count is taken once, so an interrupt can raise it: the verdict stands only when the
+	// culprit and its predecessor count the same again. A simulated count repeats exactly.
+	if mode == Mode::Quick {
+		for (index, want) in [(first - 1, Class::Good), (first, Class::Bad)] {
+			if probe(index, false)? != Some(want) {
+				return Err(format!(
+					"{} did not count {} of {bench} the same twice, so quick cannot name the first bad commit: rerun, or \
+					 count as sim",
+					describe(&chain[index])?,
+					kind.label()
+				));
+			}
+		}
+	}
+	measured.sort_unstable_by_key(|&(index, _)| index);
 	let mut out = format!("first bad commit {}\n\n", describe_full(&chain[first])?);
-	out.push_str(&format!("{name}, counted as {}\n\n", mode.name()));
+	out.push_str(&format!("{bench}, {} counted as {}\n\n", kind.label(), mode.name()));
 	out.push_str("| commit | subject | count | verdict |\n|---|---|---:|---|\n");
-	for (index, count) in measured {
+	for (index, reading) in measured {
 		let class = if index >= first { Class::Bad } else { Class::Good };
 		let sha = &chain[index];
 		let subject = git(here, &["show", "--no-patch", "--format=%s", sha])?.replace('|', "\\|");
 		out.push_str(&format!(
-			"| {} | {subject} | {count} | {} |\n",
+			"| {} | {subject} | {} | {} |\n",
 			&sha[..12],
+			reading.show(),
 			class.name()
 		));
 	}
@@ -174,47 +284,52 @@ fn describe_full(sha: &str) -> Result<String, String> {
 	Ok(format!("{sha} {subject}"))
 }
 
-/// The benchmark `after` counts most above `before`, as a share, among those both count whose
-/// counts moved past their spreads: the one a regression hunt is about.
-fn tracked(before: &Counts, after: &Counts, good: &str, bad: &str) -> Result<String, String> {
-	let mut best: Option<(f64, &String)> = None;
-	let mut regressed = 0;
-	for (name, &now) in &after.counts {
-		let Some(&was) = before.counts.get(name) else {
-			continue;
-		};
-		let spread = |counts: &Counts| counts.spread.get(name).map(|&(l, m)| (l as f64, m as f64));
-		let shifted = spread(before)
-			.zip(spread(after))
-			.is_none_or(|(was, now)| !metrics::overlap(was, now));
-		if now <= was || !shifted {
-			continue;
-		}
-		regressed += 1;
-		let share = if was == 0 {
-			f64::INFINITY
-		} else {
-			(now - was) as f64 / was as f64
-		};
-		if best.is_none_or(|(most, _)| share > most) {
-			best = Some((share, name));
+/// Each headline both endpoints counted.
+fn candidates(before: &Counts, after: &Counts) -> Vec<Candidate> {
+	let mut out = Vec::new();
+	for kind in [Kind::Instructions, Kind::Cycles] {
+		for bench in after.counts.keys() {
+			if let (Some(good), Some(bad)) = (kind.read(before, bench), kind.read(after, bench)) {
+				out.push(Candidate {
+					bench: bench.clone(),
+					kind,
+					good,
+					bad,
+				});
+			}
 		}
 	}
-	let (_, name) =
-		best.ok_or_else(|| format!("no benchmark counted more at {bad} than at {good}: nothing regressed"))?;
-	if regressed > 1 {
-		eprintln!("swole: bisecting {name}, the one of {regressed} that regressed most");
-	}
-	Ok(name.clone())
+	out
 }
 
-/// Which side of the gap from `good` to `bad` a midpoint's `count` falls on, none within its
-/// middle half, where one commit's change cannot be told from several's.
-fn classify(count: f64, good: f64, bad: f64) -> Option<Class> {
-	let share = (count - good) / (bad - good);
-	if share <= 0.25 {
+/// The headline that rose most as a share past the spreads of both sides, the one a regression hunt
+/// is about.
+fn pick(candidates: Vec<Candidate>) -> Option<Candidate> {
+	let regressed: Vec<Candidate> = candidates.into_iter().filter(|c| c.bad.least > c.good.most).collect();
+	if regressed.len() > 1 {
+		eprintln!(
+			"swole: {} headlines regressed; bisecting the one that rose most",
+			regressed.len()
+		);
+	}
+	let share = |c: &Candidate| {
+		if c.good.value == 0.0 {
+			f64::INFINITY
+		} else {
+			(c.bad.value - c.good.value) / c.good.value
+		}
+	};
+	regressed.into_iter().max_by(|a, b| share(a).total_cmp(&share(b)))
+}
+
+/// Which side of the gap from `good` to `bad` a midpoint's `probe` falls on, none in the middle half
+/// of it, or where its samples reach into the other side's, where one commit's change cannot be told
+/// from several's or from noise.
+fn classify(probe: Reading, good: Reading, bad: Reading) -> Option<Class> {
+	let share = (probe.value - good.value) / (bad.value - good.value);
+	if share <= 0.25 && probe.most < bad.least {
 		Some(Class::Good)
-	} else if share >= 0.75 {
+	} else if share >= 0.75 && probe.least > good.most {
 		Some(Class::Bad)
 	} else {
 		None
@@ -268,14 +383,71 @@ mod tests {
 		assert_eq!(err, "no benchmark there");
 	}
 
+	fn exact(value: f64) -> Reading {
+		Reading::new(value, None)
+	}
+
+	fn sampled(value: f64, least: f64, most: f64) -> Reading {
+		Reading::new(value, Some((least, most)))
+	}
+
 	#[test]
-	fn classifies_a_count_by_its_share_of_the_gap() {
-		assert_eq!(classify(1000.0, 1000.0, 2000.0), Some(Class::Good));
-		assert_eq!(classify(900.0, 1000.0, 2000.0), Some(Class::Good));
-		assert_eq!(classify(1250.0, 1000.0, 2000.0), Some(Class::Good));
-		assert_eq!(classify(1500.0, 1000.0, 2000.0), None);
-		assert_eq!(classify(1750.0, 1000.0, 2000.0), Some(Class::Bad));
-		assert_eq!(classify(2500.0, 1000.0, 2000.0), Some(Class::Bad));
+	fn classifies_a_reading_by_its_share_of_the_gap() {
+		let (good, bad) = (exact(1000.0), exact(2000.0));
+		assert_eq!(classify(exact(1000.0), good, bad), Some(Class::Good));
+		assert_eq!(classify(exact(900.0), good, bad), Some(Class::Good));
+		assert_eq!(classify(exact(1250.0), good, bad), Some(Class::Good));
+		assert_eq!(classify(exact(1500.0), good, bad), None);
+		assert_eq!(classify(exact(1750.0), good, bad), Some(Class::Bad));
+		assert_eq!(classify(exact(2500.0), good, bad), Some(Class::Bad));
+	}
+
+	#[test]
+	fn refuses_a_midpoint_whose_samples_span_both_sides() {
+		let (good, bad) = (sampled(105.0, 100.0, 110.0), sampled(195.0, 190.0, 200.0));
+		assert_eq!(classify(sampled(180.0, 100.0, 200.0), good, bad), None);
+		assert_eq!(classify(sampled(180.0, 150.0, 200.0), good, bad), Some(Class::Bad));
+		assert_eq!(classify(sampled(110.0, 100.0, 190.0), good, bad), None);
+	}
+
+	fn candidate(bench: &str, kind: Kind, good: Reading, bad: Reading) -> Candidate {
+		Candidate {
+			bench: bench.to_owned(),
+			kind,
+			good,
+			bad,
+		}
+	}
+
+	#[test]
+	fn follows_the_headline_that_rose_most_past_its_spread() {
+		let picked = pick(vec![
+			candidate("a", Kind::Instructions, exact(1000.0), exact(1000.0)),
+			candidate("a", Kind::Cycles, exact(3000.0), exact(3600.0)),
+			candidate("b", Kind::Instructions, exact(1000.0), exact(1100.0)),
+			// Rose most, but within spreads that overlap.
+			candidate(
+				"c",
+				Kind::Instructions,
+				sampled(100.0, 50.0, 150.0),
+				sampled(300.0, 120.0, 400.0),
+			),
+			// Fell.
+			candidate("d", Kind::Instructions, exact(1000.0), exact(10.0)),
+		])
+		.unwrap();
+		assert_eq!((picked.bench.as_str(), picked.kind), ("a", Kind::Cycles));
+		assert!(pick(vec![candidate("a", Kind::Instructions, exact(5.0), exact(5.0))]).is_none());
+		// A sampled count against an exact one inside its range is no regression.
+		assert!(
+			pick(vec![candidate(
+				"a",
+				Kind::Instructions,
+				sampled(100.0, 90.0, 120.0),
+				exact(110.0)
+			)])
+			.is_none()
+		);
 	}
 
 	#[test]

@@ -93,10 +93,10 @@ inspect runs one benchmark under Valgrind (Linux, with objdump) and prints its h
 lines and functions, each function's code size, and annotated disassembly, or with <base> what
 changed from it. <benchmark> is a name, or any part of one that names only one.
 
-bisect finds the first commit on <bad>'s first-parent history after <good> whose count of the
-benchmark that regressed most (or of the one --benchmarks names) is <bad>'s rather than <good>'s,
-in one cached worktree whose build products stay warm between steps, counting as sim unless
---mode says quick.
+bisect finds the first commit on <bad>'s first-parent history after <good> that counts as <bad>
+does, for the headline that rose most between them (or of the benchmarks --benchmarks names), in
+one cached worktree whose build products stay warm between steps, counting as sim unless --mode
+says quick. It assumes the history crosses from good to bad once.
 
 Benchmarks are the Cargo workspace's, written with swole's harness, or for sim, CodSpeed's
 compatibility crates, unless --program names them. list builds them and prints each one's
