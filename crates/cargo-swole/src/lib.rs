@@ -8,6 +8,7 @@ mod attribution;
 	allow(dead_code, reason = "elsewhere it neither profiles nor traces")
 )]
 mod bench;
+mod bisect;
 mod callgrind;
 mod cargo;
 mod compare;
@@ -84,6 +85,7 @@ usage: swole quick [<base>] [options] [-- cargo bench args...]
        swole sim [<base>] [options] [-- cargo bench args...]
        swole bench [<base>] [options] [-- cargo bench args...]
        swole inspect <benchmark> [<base>] [-- cargo bench args...]
+       swole bisect <good> <bad> [--mode quick|sim] [options] [-- cargo bench args...]
        swole list [-- cargo bench args...]
        swole fingerprint quick|sim|bench
 
@@ -95,6 +97,11 @@ a worktree of its own under ~/.cache/swole, and prints each change.
 inspect runs one benchmark under Valgrind (Linux, with objdump) and prints its hottest source
 lines and functions, each function's code size, and annotated disassembly, or with <base> what
 changed from it. <benchmark> is a name, or any part of one that names only one.
+
+bisect finds the first commit on <bad>'s first-parent history after <good> that counts as <bad>
+does, for the headline that rose most between them (or of the benchmarks --benchmarks names), in
+one cached worktree whose build products stay warm between steps, counting as sim unless --mode
+says quick. It assumes the history crosses from good to bad once.
 
 Benchmarks are the Cargo workspace's, written with swole's harness, or for sim, CodSpeed's
 compatibility crates, unless --program names them. list builds them and prints each one's
@@ -214,6 +221,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 	}
 	match command.as_str() {
 		"inspect" => inspect::inspect(rest),
+		"bisect" => bisect::bisect(rest),
 		"list" => {
 			let cargo = match rest.split_first() {
 				None => &[][..],
