@@ -2,6 +2,12 @@
 //! denied, then runs them in parallel batches of one binary's tests, one test at a time a
 //! process, so each test runs under a bound and a crash or hang names its test and the rest of
 //! its batch still run.
+//!
+//! libtest's stdout only says which test a result, crash, or hang is for: a test's children share
+//! it, and may print libtest's lines. The exit status and swole's own clock decide. A process
+//! that exits zero inside its bound ran nothing that failed; one that ends any other way owes a
+//! failure no rerun clears. Two tests can still deceive it: one that calls `exit(0)` itself, and
+//! one that hands its own harness arguments to a child it runs.
 
 mod libtest;
 mod process;
@@ -324,7 +330,10 @@ pub fn test(args: &[String]) -> Result<(), String> {
 				loop {
 					let index = next.fetch_add(1, Ordering::SeqCst);
 					let Some(batch) = batches.get(index) else { break };
-					let result = run_batch(run, &binaries[batch.binary], batch.binary, &batch.tests);
+					let binary = &binaries[batch.binary];
+					let result = run_batch(binary, batch.binary, &batch.tests, run.options.timeout, |tests| {
+						attempt(run, binary, tests)
+					});
 					let failed = result.is_err();
 					if sender.send(result).is_err() || failed {
 						// Stop taking batches: the run already failed.
@@ -624,26 +633,42 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 		.map_err(|e| format!("cannot tell the host's target: {e}"))?
 		.to_owned();
 	// Cargo reads `host-tuple`, from `--target` or its configuration, as the host's, which the
-	// library takes literally.
-	let triples: Vec<String> = config
+	// library takes literally. Each keeps the target Cargo got, which for a target spec's path is
+	// the spec its runner's `cfg` is probed with, not only its name.
+	let targets: Vec<(String, cargo_config2::TargetTriple)> = config
 		.build_target_for_config(targets(&options.cargo))
 		.map_err(|e| format!("cannot tell which targets the build is for: {e}"))?
-		.iter()
+		.into_iter()
 		.map(|target| match target.triple() {
-			"host-tuple" => host.clone(),
-			triple => triple.to_owned(),
+			"host-tuple" => (host.clone(), cargo_config2::TargetTriple::from(host.clone())),
+			triple => (triple.to_owned(), target),
 		})
 		.collect();
+	let triples: Vec<String> = targets.iter().map(|(triple, _)| triple.clone()).collect();
 	// Cargo builds and runs a proc-macro's tests for the host, through the host's runner.
-	let mut launched = triples.clone();
-	if !launched.contains(&host) {
-		launched.push(host);
+	let mut launched = targets;
+	if !triples.contains(&host) {
+		launched.push((host.clone(), cargo_config2::TargetTriple::from(host.clone())));
 	}
+	let mut runners: BTreeMap<String, Vec<OsString>> = BTreeMap::new();
+	for (triple, target) in &launched {
+		let runner = config
+			.runner(target)
+			.map_err(|e| format!("cannot read {triple}'s runner: {e}"))?
+			.map(|runner| {
+				std::iter::once(runner.path.into_os_string())
+					.chain(runner.args)
+					.collect()
+			})
+			.unwrap_or_default();
+		runners.insert(triple.clone(), runner);
+	}
+	let launched: Vec<String> = launched.into_iter().map(|(triple, _)| triple).collect();
 	let shared = shared_args(options, &config)?;
 	let mut manifests = BTreeMap::new();
 	eprintln!("swole: building tests in {}", dir.display());
 	if options.cross {
-		return cross(options, &config, &triples, &launched, &shared, &mut manifests);
+		return cross(options, &host, &triples, &launched, &runners, &shared, &mut manifests);
 	}
 	let captures = cargo::Captures::create()?;
 	let helper = crate::perf::helper()?;
@@ -701,19 +726,6 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 		.current_dir(dir);
 	let built = artifacts(command)?;
 	let mut launches = cargo::launches(&captures.0)?;
-	let mut runners: BTreeMap<String, Vec<OsString>> = BTreeMap::new();
-	for triple in &launched {
-		let runner = config
-			.runner(triple.as_str())
-			.map_err(|e| format!("cannot read {triple}'s runner: {e}"))?
-			.map(|runner| {
-				std::iter::once(runner.path.into_os_string())
-					.chain(runner.args)
-					.collect()
-			})
-			.unwrap_or_default();
-		runners.insert(triple.clone(), runner);
-	}
 	let mut binaries = Vec::new();
 	for artifact in built {
 		let (package, libtest) = manifest(&mut manifests, &artifact)?;
@@ -749,33 +761,42 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 /// and features the build did. `launched` adds the host, whose runner a proc-macro's tests take.
 fn cross(
 	options: &Options,
-	config: &cargo_config2::Config,
+	host: &str,
 	triples: &[String],
 	launched: &[String],
+	runners: &BTreeMap<String, Vec<OsString>>,
 	shared: &[String],
 	manifests: &mut BTreeMap<PathBuf, toml::Table>,
 ) -> Result<Vec<Binary>, String> {
-	for triple in launched {
-		if config
-			.runner(triple.as_str())
-			.map_err(|e| format!("cannot read {triple}'s runner: {e}"))?
-			.is_some()
-		{
-			let why = match triples.contains(triple) {
-				true => "which cross's image would run in place of its own",
-				false => "which a proc-macro's tests run through, and swole's own runner for them would conflict with",
-			};
-			return Err(format!("Cargo's configuration sets a runner for {triple}, {why}"));
-		}
-	}
+	let configured: BTreeSet<String> = runners
+		.iter()
+		.filter(|(_, runner)| !runner.is_empty())
+		.map(|(triple, _)| triple.clone())
+		.collect();
+	unchainable(host, triples, &configured, false)?;
+	let members = members(options)?;
 	let mut command = Command::new("cross");
 	command
 		.args(["test", "--no-run", "--message-format=json-render-diagnostics"])
 		.args(shared)
 		.args(&options.cargo);
 	let built = artifacts(command)?;
+	unchainable(
+		host,
+		triples,
+		&configured,
+		built.iter().any(|artifact| artifact.kind == "proc-macro"),
+	)?;
 	let mut binaries = Vec::new();
-	for artifact in built {
+	for mut artifact in built {
+		// The container's Cargo reports each path under its own mount of the workspace, such as
+		// cross's `/project`. The executable runs there, but swole reads the manifest here.
+		artifact.manifest = on_host(&artifact.manifest, &members)
+			.ok_or(format!(
+				"cross built a test binary of {}, which is no member of the workspace here",
+				artifact.manifest.display()
+			))?
+			.to_owned();
 		let (package, libtest) = manifest(manifests, &artifact)?;
 		let executable = artifact
 			.executable
@@ -804,6 +825,76 @@ fn cross(
 		});
 	}
 	Ok(binaries)
+}
+
+/// Refuses a runner Cargo's configuration sets that swole cannot chain under cross: a target's,
+/// which cross's image would run in place of its own, and the host's once the build made a
+/// proc-macro's tests, which run on the host through it.
+fn unchainable(host: &str, triples: &[String], configured: &BTreeSet<String>, proc_macro: bool) -> Result<(), String> {
+	if let Some(triple) = triples.iter().find(|triple| configured.contains(*triple)) {
+		return Err(format!(
+			"Cargo's configuration sets a runner for {triple}, which cross's image would run in place of its own"
+		));
+	}
+	if proc_macro && !triples.iter().any(|triple| triple == host) && configured.contains(host) {
+		return Err(format!(
+			"Cargo's configuration sets a runner for {host}, which a proc-macro's tests run through, and swole's own runner for them would conflict with"
+		));
+	}
+	Ok(())
+}
+
+/// The host's path of each workspace member's manifest, relative to the workspace's root.
+fn members(options: &Options) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+	let mut command = Command::new("cargo");
+	command.args(["metadata", "--no-deps", "--format-version", "1"]);
+	let mut args = options.cargo.iter();
+	while let Some(arg) = args.next() {
+		if arg == "--manifest-path" {
+			command.arg(arg).args(args.next());
+		} else if arg.starts_with("--manifest-path=") {
+			command.arg(arg);
+		}
+	}
+	let out = command
+		.stderr(Stdio::inherit())
+		.output()
+		.map_err(|e| format!("cannot run cargo metadata: {e}"))?;
+	if !out.status.success() {
+		return Err(format!("cargo metadata failed ({})", out.status));
+	}
+	let metadata: Value =
+		serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata printed no JSON: {e}"))?;
+	let root = metadata["workspace_root"]
+		.as_str()
+		.ok_or("cargo metadata named no workspace root")?;
+	metadata["packages"]
+		.as_array()
+		.ok_or("cargo metadata listed no packages")?
+		.iter()
+		.map(|package| {
+			let path = PathBuf::from(
+				package["manifest_path"]
+					.as_str()
+					.ok_or("cargo metadata listed a package without a manifest")?,
+			);
+			let relative = path
+				.strip_prefix(root)
+				.map_err(|_| format!("{} is outside the workspace", path.display()))?
+				.to_owned();
+			Ok((path, relative))
+		})
+		.collect()
+}
+
+/// The host's path of a member's `manifest`, wherever the workspace was mounted: the member whose
+/// path within the workspace it ends with, the longest when several do.
+fn on_host<'a>(manifest: &Path, members: &'a [(PathBuf, PathBuf)]) -> Option<&'a Path> {
+	members
+		.iter()
+		.filter(|(_, relative)| manifest.ends_with(relative))
+		.max_by_key(|(_, relative)| relative.components().count())
+		.map(|(path, _)| path.as_path())
 }
 
 /// A launch's environment as the caller gave it, without the build session mbx's Cargo shim
@@ -883,7 +974,13 @@ fn list(run: &Run, binary: &Binary) -> Result<Vec<String>, String> {
 	let status = loop {
 		match child.next(deadline)? {
 			process::Next::Output(bytes) => out.extend(bytes),
-			process::Next::Error(bytes) => err.extend(bytes),
+			// A runner may log without end: only its last is kept, to show.
+			process::Next::Error(bytes) => {
+				err.extend(bytes);
+				if err.len() > libtest::MAX_KEPT {
+					err.drain(..err.len() - libtest::MAX_KEPT);
+				}
+			}
 			process::Next::Timeout => {
 				timed_out = true;
 				child.terminate();
@@ -1023,12 +1120,31 @@ struct Attempt {
 }
 
 impl Attempt {
+	/// Whether the process exited zero inside its bound, which libtest does only once each test
+	/// it ran passed.
+	fn clean(&self) -> bool {
+		!self.timed_out && self.status.success()
+	}
+
+	/// Whether the process exited as libtest does once a test it ran failed.
+	fn failing(&self) -> bool {
+		!self.timed_out && self.status.code() == Some(101)
+	}
+
+	/// How the process ended, when it did not end clean.
+	fn ended(&self, timeout: &str) -> String {
+		match self.timed_out {
+			true => format!("ran past {timeout}"),
+			false => format!("exited with {}", process::describe(self.status)),
+		}
+	}
+
 	/// Why the test still running when the process ended has no result.
 	fn unfinished(&self, timeout: &str) -> String {
 		if self.timed_out {
 			format!("ran past {timeout}, so it was killed")
-		} else if self.nested && matches!(self.status.code(), Some(0 | 101)) {
-			// libtest exited as it does once its tests ran, with this one unreported.
+		} else if self.nested && self.failing() {
+			// libtest exited as it does once a test failed, with this one unreported.
 			"libtest's result for it was lost among the output of a libtest run it started that never finished"
 				.to_owned()
 		} else {
@@ -1103,13 +1219,18 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 							}
 						}
 						Event::Summary => depth = depth.saturating_sub(1),
-						// Only a test asked for, from this binary's own run, while none runs. A test
-						// a nested run hides runs again in a fresh process. Once the bound ran out, the
-						// test that ran past it keeps its verdict, whatever it prints while it dies.
+						// Only a test asked for, from this binary's own run, while none runs, is
+						// credited. A test a nested run hides runs again in a fresh process. Once the
+						// bound ran out, the test that ran past it keeps its verdict, whatever it
+						// prints while it dies.
 						Event::Started(name) => {
 							if !timed_out && running.is_none() && depth <= 1 && tests.contains(&name) {
 								running = Some((name, now));
 								nested = false;
+								mark = now;
+							} else if running.is_some() {
+								// Tests still move behind a nested run, or output that ate a result: the
+								// bound times each, and a hang prints none of these.
 								mark = now;
 							}
 						}
@@ -1122,6 +1243,8 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 							{
 								results.push((name, status, now - *start));
 								running = None;
+								mark = now;
+							} else if running.is_some() {
 								mark = now;
 							}
 						}
@@ -1141,18 +1264,6 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 			process::Next::Done(status) => break status,
 		}
 	};
-	// A test that ran its own binary, whose run never closed, hides its result among that run's.
-	// Run alone, the outer run's summary, its last, and its exit status still tell it.
-	if let [only] = tests
-		&& nested
-		&& !timed_out
-		&& let Some((name, start)) = &running
-		&& name == only
-		&& let Some(alone) = parser.summary.as_deref().and_then(|summary| alone(summary, status))
-	{
-		results.push((name.clone(), alone, start.elapsed()));
-		running = None;
-	}
 	Ok(Attempt {
 		results,
 		running: running.map(|(name, start)| (name, start.elapsed())),
@@ -1165,22 +1276,60 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 	})
 }
 
-/// The result a libtest run of one test sums up as `summary` and exits with `status`, if they agree.
-fn alone(summary: &str, status: ExitStatus) -> Option<Status> {
-	if summary.starts_with("test result: ok. 1 passed; 0 failed;") && status.success() {
-		Some(Status::Ok)
-	} else if summary.starts_with("test result: FAILED. 0 passed; 1 failed;") && status.code() == Some(101) {
-		Some(Status::Failed)
-	} else {
-		None
+/// What a run of `name` alone says of it: its status, or why it failed and what it printed.
+/// libtest exits zero only once each test it ran passed, and 101 once one failed, which, asked
+/// for one, is that one.
+fn alone(attempt: &Attempt, name: &str, timeout: &str) -> Result<Status, (String, String)> {
+	let result = attempt
+		.results
+		.iter()
+		.find(|(test, ..)| test == name)
+		.map(|(_, status, _)| *status);
+	if attempt.clean() {
+		return Ok(match result {
+			Some(Status::Ignored) => Status::Ignored,
+			_ => Status::Ok,
+		});
 	}
+	if attempt.failing() {
+		let output = attempt
+			.parser
+			.captured
+			.get(name)
+			.cloned()
+			.unwrap_or_else(|| attempt.tail());
+		return Err(("failed".to_owned(), output));
+	}
+	let why = match result {
+		Some(_) => format!("its process then {}", attempt.ended(timeout)),
+		None => attempt.unfinished(timeout),
+	};
+	Err((why, attempt.tail()))
 }
 
-/// Runs a batch: `tests` of `binary`, its `index`, in as many processes as crashes and hangs
-/// take, then each that failed after other tests in its process alone.
-fn run_batch(run: &Run, binary: &Binary, index: usize, tests: &[String]) -> Result<Vec<Outcome>, String> {
-	let timeout = seconds(run.options.timeout);
+/// An attempt that ended unclean, which owes a failure among the tests it gave no result for.
+struct Owed {
+	why: String,
+	tail: String,
+	unresolved: Vec<String>,
+}
+
+/// Runs a batch: `tests` of `binary`, its `index`, each `launch`ed in as many processes as
+/// crashes and hangs take, then each that failed after other tests in its process alone.
+///
+/// libtest's stdout only says which test a verdict is for; the exit status and the bound decide
+/// it. A process that exits zero inside its bound ran nothing that failed. One that ends any
+/// other way owes a failure that no run alone clears: a run alone only says which test broke.
+fn run_batch(
+	binary: &Binary,
+	index: usize,
+	tests: &[String],
+	bound: Duration,
+	mut launch: impl FnMut(&[String]) -> Result<Attempt, String>,
+) -> Result<Vec<Outcome>, String> {
+	let timeout = seconds(bound);
 	let mut outcomes: Vec<(Outcome, bool)> = Vec::new();
+	let mut owed: Vec<Owed> = Vec::new();
 	let mut remaining: Vec<String> = tests.to_vec();
 	let failed = |test: &str, why: String, output: String, time: Duration| Outcome {
 		binary: index,
@@ -1194,24 +1343,18 @@ fn run_batch(run: &Run, binary: &Binary, index: usize, tests: &[String]) -> Resu
 		}),
 		time,
 	};
+	let passed = |test: &str, time: Duration| Outcome {
+		binary: index,
+		test: test.to_owned(),
+		verdict: Verdict::Passed,
+		time,
+	};
 	while !remaining.is_empty() {
-		let attempt = attempt(run, binary, &remaining)?;
+		let attempt = launch(&remaining)?;
 		if !binary.libtest {
-			let verdict = if attempt.timed_out {
-				Some(format!("ran past {timeout}"))
-			} else if !attempt.status.success() {
-				Some(process::describe(attempt.status))
-			} else {
-				None
-			};
-			let outcome = match verdict {
-				Some(why) => failed(&binary.label, why, attempt.tail(), attempt.elapsed),
-				None => Outcome {
-					binary: index,
-					test: binary.label.clone(),
-					verdict: Verdict::Passed,
-					time: attempt.elapsed,
-				},
+			let outcome = match attempt.clean() {
+				true => passed(&binary.label, attempt.elapsed),
+				false => failed(&binary.label, attempt.ended(&timeout), attempt.tail(), attempt.elapsed),
 			};
 			outcomes.push((outcome, false));
 			break;
@@ -1220,68 +1363,74 @@ fn run_batch(run: &Run, binary: &Binary, index: usize, tests: &[String]) -> Resu
 		for (position, (name, status, time)) in attempt.results.iter().enumerate() {
 			// The attempt credits each asked test once.
 			done.insert(name.clone());
-			let verdict = match status {
-				Status::Ok => Verdict::Passed,
-				Status::Ignored => Verdict::Ignored,
+			let outcome = match status {
+				Status::Ok => passed(name, *time),
+				Status::Ignored => Outcome {
+					verdict: Verdict::Ignored,
+					..passed(name, *time)
+				},
 				Status::Failed => {
 					let captured = attempt.parser.captured.get(name);
 					let mut outcome = failed(name, "failed".to_owned(), captured.cloned().unwrap_or_default(), *time);
 					if let Verdict::Failed(failure) = &mut outcome.verdict {
 						failure.lost = captured.is_none();
 					}
-					outcomes.push((outcome, position > 0));
-					continue;
+					outcome
 				}
 			};
-			outcomes.push((
-				Outcome {
-					binary: index,
-					test: name.clone(),
-					verdict,
-					time: *time,
-				},
-				position > 0,
-			));
+			outcomes.push((outcome, position > 0));
 		}
-		let progressed = !done.is_empty() || attempt.running.is_some();
-		let abnormal = attempt.timed_out || !attempt.status.success();
-		if let Some((name, time)) = &attempt.running {
+		let unresolved: Vec<String> = remaining.iter().filter(|name| !done.contains(*name)).cloned().collect();
+		// libtest lists each test that failed after its tests; asked for one, it is that one.
+		let listed: Vec<&String> = unresolved
+			.iter()
+			.filter(|name| attempt.failing() && (remaining.len() == 1 || attempt.parser.listed.contains(*name)))
+			.collect();
+		let explained = attempt.failing()
+			&& (!listed.is_empty() || attempt.results.iter().any(|(_, status, _)| *status == Status::Failed));
+		let running = attempt.running.as_ref();
+		for name in listed {
+			// Its result line was hidden, but its own harness says it failed.
+			done.insert(name.clone());
+			let time = running
+				.filter(|(test, _)| test == name)
+				.map_or(Duration::ZERO, |(_, time)| *time);
+			let output = attempt
+				.parser
+				.captured
+				.get(name)
+				.cloned()
+				.unwrap_or_else(|| attempt.tail());
+			outcomes.push((failed(name, "failed".to_owned(), output, time), remaining.len() > 1));
+		}
+		if let Some((name, time)) = running
+			&& !done.contains(name)
+		{
 			done.insert(name.clone());
 			let preceded = !attempt.results.is_empty();
-			if attempt.nested && attempt.status.code() == Some(101) && attempt.parser.listed.contains(name) {
-				// A libtest run it started hid its result line, but its own harness lists it failed.
-				let output = attempt
-					.parser
-					.captured
-					.get(name)
-					.cloned()
-					.unwrap_or_else(|| attempt.tail());
-				outcomes.push((failed(name, "failed".to_owned(), output, *time), preceded));
+			if attempt.clean() {
+				// libtest ran it, then exited zero.
+				outcomes.push((passed(name, *time), preceded));
 			} else {
 				let mut outcome = failed(name, attempt.unfinished(&timeout), attempt.tail(), *time);
 				if let Verdict::Failed(failure) = &mut outcome.verdict {
-					// A libtest run it started hid what it did, and may hide what later tests did, such
-					// as a crash or hang: its run alone tells it.
-					failure.hidden = attempt.nested && remaining.len() > 1;
+					// A libtest run it started, or output that ate its result, hid what it did, and
+					// either another test's failure ended the process or other tests may have run
+					// hidden after it: its run alone tells what it did, and what the process owes
+					// stays owed.
+					failure.hidden = (attempt.nested || explained) && remaining.len() > 1;
 				}
 				outcomes.push((outcome, preceded));
 			}
 		}
-		remaining.retain(|name| !done.contains(name));
-		if remaining.is_empty() {
-			let failures = attempt.results.iter().any(|(_, status, _)| *status == Status::Failed);
-			if abnormal && attempt.running.is_none() && !failures {
-				// Every test passed, yet the process did not end as it should.
-				let why = if attempt.timed_out {
-					format!("hung for {timeout} after its tests")
-				} else {
-					format!("exited with {} after its tests", process::describe(attempt.status))
-				};
-				outcomes.push((failed("", why, attempt.tail(), Duration::ZERO), false));
-			}
-			break;
+		if !attempt.clean() && !explained {
+			owed.push(Owed {
+				why: attempt.ended(&timeout),
+				tail: attempt.tail(),
+				unresolved,
+			});
 		}
-		if !progressed {
+		if done.is_empty() {
 			// The binary never started a test, so another process would not either.
 			let why = if attempt.timed_out {
 				format!("its binary hung for {timeout} before running it")
@@ -1298,69 +1447,63 @@ fn run_batch(run: &Run, binary: &Binary, index: usize, tests: &[String]) -> Resu
 				outcomes.push((failed(&name, why.clone(), tail.clone(), Duration::ZERO), false));
 			}
 		}
+		remaining.retain(|name| !done.contains(name));
 	}
 	// A failure after other tests in its process reruns alone, to tell whether it broke itself,
-	// as does one whose output a later crash or hang lost before libtest printed it.
+	// as does one whose output a later crash or hang lost before libtest printed it, and one whose
+	// result was hidden.
 	let mut finished = Vec::new();
 	for (mut outcome, preceded) in outcomes {
 		if let Verdict::Failed(failure) = &mut outcome.verdict
 			&& (preceded || failure.lost || failure.hidden)
 			&& !outcome.test.is_empty()
 		{
-			let alone = attempt(run, binary, std::slice::from_ref(&outcome.test))?;
+			let solo = launch(std::slice::from_ref(&outcome.test))?;
+			let result = alone(&solo, &outcome.test, &timeout);
 			if failure.hidden {
-				let result = alone.results.iter().find(|(name, ..)| *name == outcome.test);
 				match result {
-					Some((_, Status::Ok, time)) => {
-						finished.push(Outcome {
-							verdict: Verdict::Passed,
-							time: *time,
-							..outcome
-						});
-						continue;
+					Ok(status) => {
+						outcome.verdict = match status {
+							Status::Ignored => Verdict::Ignored,
+							_ => Verdict::Passed,
+						};
+						outcome.time = solo.elapsed;
 					}
-					Some((_, Status::Ignored, time)) => {
-						finished.push(Outcome {
-							verdict: Verdict::Ignored,
-							time: *time,
-							..outcome
-						});
-						continue;
-					}
-					Some((_, Status::Failed, _)) => {
-						failure.why = "failed".to_owned();
-						failure.output = alone
-							.parser
-							.captured
-							.get(&outcome.test)
-							.cloned()
-							.unwrap_or_else(|| alone.tail());
-					}
-					None => {
-						failure.why = alone.unfinished(&timeout);
-						failure.output = alone.tail();
-					}
+					Err((why, output)) => (failure.why, failure.output) = (why, output),
 				}
-				finished.push(outcome);
-				continue;
-			}
-			let passed = !alone.timed_out
-				&& alone.status.success()
-				&& alone
-					.results
-					.iter()
-					.any(|(name, status, _)| *name == outcome.test && *status == Status::Ok);
-			if preceded {
-				failure.alone = Some(passed);
-			}
-			if failure.lost {
-				failure.output = match alone.parser.captured.get(&outcome.test) {
-					Some(captured) => format!("(from its run alone)\n{captured}"),
-					None => format!("(from its run alone)\n{}", alone.tail()),
-				};
+			} else {
+				if preceded {
+					failure.alone = Some(matches!(result, Ok(Status::Ok)));
+				}
+				if failure.lost {
+					let output = match result {
+						Err((_, output)) => output,
+						Ok(_) => solo.tail(),
+					};
+					failure.output = format!("(from its run alone)\n{output}");
+				}
 			}
 		}
 		finished.push(outcome);
+	}
+	// Whatever its output said, a process that did not end as it should failed something.
+	for owed in owed {
+		let blamed = finished
+			.iter()
+			.any(|outcome| matches!(outcome.verdict, Verdict::Failed(_)) && owed.unresolved.contains(&outcome.test));
+		if blamed {
+			continue;
+		}
+		let why = match owed.unresolved.as_slice() {
+			[] => format!("its process {} after its tests", owed.why),
+			names => format!(
+				"its process {} while one of {} ran, though each passed alone: one breaks only beside the others, or \
+				 a libtest run it started on stdout hid which, so capture that child's output",
+				owed.why,
+				names.join(", ")
+			),
+		};
+		finished.push(failed("", why, owed.tail, Duration::ZERO));
 	}
 	Ok(finished)
 }
@@ -1373,23 +1516,154 @@ mod tests {
 		list.iter().map(|s| (*s).to_owned()).collect()
 	}
 
-	#[test]
-	fn tells_a_hidden_result_from_its_run_alone() {
+	/// How a scripted process ended.
+	#[derive(Clone, Copy, Debug)]
+	enum End {
+		Exit(i32),
+		Signal(i32),
+		Timeout,
+	}
+
+	/// A process that credited `results`, was running `running` (behind a nested run of its own
+	/// when `nested`), whose harness listed `listed` failed, and ended as `end`.
+	fn scripted(results: &[(&str, Status)], running: Option<&str>, nested: bool, listed: &[&str], end: End) -> Attempt {
 		use std::os::unix::process::ExitStatusExt;
-		let (ok, failed, crashed) = (
-			ExitStatus::from_raw(0),
-			ExitStatus::from_raw(101 << 8),
-			ExitStatus::from_raw(6),
+		let status = match end {
+			End::Exit(code) => ExitStatus::from_raw(code << 8),
+			End::Signal(signal) => ExitStatus::from_raw(signal),
+			End::Timeout => ExitStatus::from_raw(15),
+		};
+		let mut parser = Parser::default();
+		parser.listed = listed.iter().map(|name| (*name).to_owned()).collect();
+		Attempt {
+			results: results
+				.iter()
+				.map(|(name, status)| ((*name).to_owned(), *status, Duration::ZERO))
+				.collect(),
+			running: running.map(|name| (name.to_owned(), Duration::ZERO)),
+			nested,
+			timed_out: matches!(end, End::Timeout),
+			status,
+			elapsed: Duration::ZERO,
+			parser,
+			errors: Vec::new(),
+		}
+	}
+
+	/// A test's run alone, each the same way.
+	#[derive(Clone, Copy, Debug)]
+	enum Solo {
+		Pass,
+		Fail,
+		Crash,
+		Hang,
+	}
+
+	fn solo(name: &str, solo: Solo) -> Attempt {
+		match solo {
+			Solo::Pass => scripted(&[(name, Status::Ok)], None, false, &[], End::Exit(0)),
+			Solo::Fail => scripted(&[(name, Status::Failed)], None, false, &[name], End::Exit(101)),
+			Solo::Crash => scripted(&[], Some(name), false, &[], End::Signal(6)),
+			Solo::Hang => scripted(&[], Some(name), false, &[], End::Timeout),
+		}
+	}
+
+	/// The batch `a, b, c` whose first process is `first`, and every later one, each of one test,
+	/// runs as `alone`, with whether any process ended unclean.
+	fn batch(first: Attempt, alone: Solo) -> (Vec<Outcome>, bool) {
+		let binary = Binary {
+			label: "fx".to_owned(),
+			libtest: true,
+			launch: Launch::Cross { args: Vec::new() },
+		};
+		let mut first = Some(first);
+		let mut unclean = false;
+		let outcomes = run_batch(&binary, 0, &args(&["a", "b", "c"]), Duration::from_secs(1), |tests| {
+			let attempt = match first.take() {
+				Some(first) => first,
+				None => match tests {
+					[name] => solo(name, alone),
+					_ => panic!("a later process runs {tests:?}"),
+				},
+			};
+			unclean |= !attempt.clean();
+			Ok(attempt)
+		})
+		.unwrap();
+		(outcomes, unclean)
+	}
+
+	fn failed(outcomes: &[Outcome]) -> Vec<&str> {
+		outcomes
+			.iter()
+			.filter(|outcome| matches!(outcome.verdict, Verdict::Failed(_)))
+			.map(|outcome| outcome.test.as_str())
+			.collect()
+	}
+
+	#[test]
+	fn fails_whenever_a_process_ends_unclean() {
+		for nested in [false, true] {
+			for end in [End::Exit(0), End::Exit(101), End::Signal(6), End::Timeout] {
+				for listed in [&[][..], &["b"], &["c"]] {
+					for alone in [Solo::Pass, Solo::Fail, Solo::Crash, Solo::Hang] {
+						let first = scripted(&[("a", Status::Ok)], Some("b"), nested, listed, end);
+						let (outcomes, unclean) = batch(first, alone);
+						let shape = format!("nested {nested}, {end:?}, listed {listed:?}, alone {alone:?}");
+						// Each test has one verdict, besides any the process owes.
+						let mut named: Vec<&str> = outcomes
+							.iter()
+							.map(|outcome| outcome.test.as_str())
+							.filter(|test| !test.is_empty())
+							.collect();
+						named.sort_unstable();
+						assert_eq!(named, ["a", "b", "c"], "{shape}");
+						assert_eq!(!failed(&outcomes).is_empty(), unclean, "{shape}");
+					}
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn tells_each_shape_apart() {
+		// A test that ran its own binary, whose run never closed, hid what ran after it, which
+		// exited zero: every test it ran passed, and the rest run again.
+		let (outcomes, _) = batch(
+			scripted(&[("a", Status::Ok)], Some("b"), true, &[], End::Exit(0)),
+			Solo::Pass,
 		);
-		let passed = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out";
-		let lost = "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out";
-		assert_eq!(alone(passed, ok), Some(Status::Ok));
-		assert_eq!(alone(lost, failed), Some(Status::Failed));
-		// A summary and an exit that disagree, or a run of more than the one test, tell nothing.
-		assert_eq!(alone(passed, failed), None);
-		assert_eq!(alone(passed, crashed), None);
-		assert_eq!(alone(lost, ok), None);
-		assert_eq!(alone("test result: ok. 2 passed; 0 failed;", ok), None);
+		assert!(failed(&outcomes).is_empty());
+		// It crashed instead: whichever test it was, the crash fails the batch, though each passed
+		// alone.
+		let (outcomes, _) = batch(
+			scripted(&[("a", Status::Ok)], Some("b"), true, &[], End::Signal(6)),
+			Solo::Pass,
+		);
+		assert_eq!(failed(&outcomes), [""]);
+		// Another test its harness listed failed accounts for the exit, so the hidden one's run
+		// alone decides it.
+		let (outcomes, _) = batch(
+			scripted(&[("a", Status::Ok)], Some("b"), true, &["c"], End::Exit(101)),
+			Solo::Pass,
+		);
+		assert_eq!(failed(&outcomes), ["c"]);
+		let Verdict::Failed(failure) = &outcomes.iter().find(|outcome| outcome.test == "c").unwrap().verdict else {
+			unreachable!()
+		};
+		assert_eq!(failure.alone, Some(true));
+		// With no nested run, the test running when its process crashed broke it.
+		let (outcomes, _) = batch(
+			scripted(&[("a", Status::Ok)], Some("b"), false, &[], End::Signal(6)),
+			Solo::Pass,
+		);
+		assert_eq!(failed(&outcomes), ["b"]);
+		// Exiting 101 asked for one test fails that one.
+		let (outcomes, _) = batch(
+			scripted(&[("a", Status::Ok), ("b", Status::Ok)], None, false, &[], End::Exit(0)),
+			Solo::Fail,
+		);
+		assert_eq!(failed(&outcomes), ["c"]);
 	}
 
 	#[test]
@@ -1534,6 +1808,46 @@ mod tests {
 
 	fn batches_of(selected: Vec<(usize, Vec<String>)>, jobs: usize) -> usize {
 		batches(selected, jobs).len()
+	}
+
+	#[test]
+	fn refuses_only_a_runner_cross_cannot_chain() {
+		let host = "x86_64-unknown-linux-gnu";
+		let target = args(&["aarch64-linux-android"]);
+		let configured = |triples: &[&str]| triples.iter().map(|triple| (*triple).to_owned()).collect();
+		// The host's runner matters only once a proc-macro's tests were built, which run on it.
+		assert!(unchainable(host, &target, &configured(&[host]), false).is_ok());
+		assert!(unchainable(host, &target, &configured(&[host]), true).is_err());
+		assert!(unchainable(host, &target, &configured(&[]), true).is_ok());
+		// The target's own is cross's image's to set.
+		assert!(unchainable(host, &target, &configured(&["aarch64-linux-android"]), false).is_err());
+		// Building for the host, the host's runner is the target's.
+		assert!(unchainable(host, &args(&[host]), &configured(&[host]), false).is_err());
+	}
+
+	#[test]
+	fn finds_a_mounted_manifest_on_the_host() {
+		let members = vec![
+			(PathBuf::from("/home/me/ws/Cargo.toml"), PathBuf::from("Cargo.toml")),
+			(PathBuf::from("/home/me/ws/a/Cargo.toml"), PathBuf::from("a/Cargo.toml")),
+			(
+				PathBuf::from("/home/me/ws/x/a/Cargo.toml"),
+				PathBuf::from("x/a/Cargo.toml"),
+			),
+		];
+		let found = |path: &str| on_host(Path::new(path), &members).map(Path::to_owned);
+		// Under cross's `/project`, and where a newer cross mounts it, at the same path.
+		assert_eq!(found("/project/Cargo.toml"), Some("/home/me/ws/Cargo.toml".into()));
+		assert_eq!(found("/project/a/Cargo.toml"), Some("/home/me/ws/a/Cargo.toml".into()));
+		assert_eq!(
+			found("/project/x/a/Cargo.toml"),
+			Some("/home/me/ws/x/a/Cargo.toml".into())
+		);
+		assert_eq!(
+			found("/home/me/ws/x/a/Cargo.toml"),
+			Some("/home/me/ws/x/a/Cargo.toml".into())
+		);
+		assert_eq!(found("/project/b/Cargo.lock"), None);
 	}
 
 	#[test]
