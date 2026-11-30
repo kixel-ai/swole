@@ -39,7 +39,7 @@ cargo install --locked --git https://github.com/kixel-ai/swole --rev "$rev" carg
 Use the same Git revision for the runner and the harness. The version check compares crate
 versions, so two Git revisions sharing a version can pass it. Run
 `nix shell "github:kixel-ai/swole/$rev"` to put the pinned runner on `PATH` for the harness
-examples. With a Cargo install, put Valgrind on `PATH` for `sim` and `inspect`, and `objdump`
+examples. With a Cargo install, put Valgrind 3.20 or later on `PATH` for `sim` and `inspect`, and `objdump`
 for `inspect`.
 
 The first line below is the registry install command for after the first crates.io release.
@@ -48,7 +48,7 @@ benchmarks during discovery, including `swole list`. Run `swole --help` for the 
 runner's full command and option list.
 
 ```text
-cargo install --locked cargo-swole   # Valgrind from PATH
+cargo install --locked cargo-swole   # Valgrind 3.20 or later from PATH
 swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
 swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
 swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
