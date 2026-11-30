@@ -754,7 +754,12 @@ own work, for last, and when other runs hold them all, waits until any one frees
 takes a performance core, counted by the `cpu_core` PMU, while `quick` counts on the PMU of the
 most CPUs. Each benchmark starts on the run's core and every other core no other run leases, so
 one that checks at setup that it may use the host's CPUs can, and narrows to the one CPU, in a new
-process, once its first call runs no other thread. One whose first call does would have its
+process, once its first call runs no other thread. Where other runs lease every other core and
+the run's own has no SMT sibling, that spread would be one CPU, which a benchmark sized to the
+host fails at setup, so the run waits for another core to free instead; a host swole may use one
+CPU of gets it. Runs that all hold a core while they wait for a second would wait forever, so the
+one on the last core fails, naming why, and frees its core for the rest. One whose first call runs
+another thread would have its
 threads serialized on one CPU, so it keeps those cores until it is counted, and the run says so;
 its counter passes run there too, and count every thread, as above. One whose threads start only
 later is timed and counted again on them.
