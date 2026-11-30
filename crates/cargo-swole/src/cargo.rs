@@ -2200,7 +2200,7 @@ mod tests {
 			]
 		);
 		assert_eq!(avx2.resolved, ["target-cpu=skylake", "target_feature=\"avx2\""]);
-		let label = |flags: &HostFlags| crate::fingerprint::Fingerprint::example().with_rustflags(flags).label();
+		let label = |flags: &HostFlags| crate::fingerprint::Fingerprint::fixture().with_rustflags(flags).label();
 		assert_ne!(label(&avx512), label(&avx2));
 		// A flag that selects neither runs no `rustc`: this one cannot run.
 		let mut env = fixture.env(&[("RUSTC", "/nonexistent/rustc"), ("RUSTFLAGS", "--cfg=a")]);

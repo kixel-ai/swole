@@ -154,6 +154,7 @@ struct Interpose {
 	original: *const c_void,
 }
 
+#[expect(dead_code, reason = "dyld reads it, from its link section")]
 struct Interposes([Interpose; 9]);
 
 // SAFETY: only dyld reads it, before the process runs.
