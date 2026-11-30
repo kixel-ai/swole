@@ -12,6 +12,8 @@ use crate::fingerprint::Fnv;
 /// The library, which build.rs built for this target.
 const LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/preload.so"));
 
+const SIM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sim.so"));
+
 /// The library built to count threads alone.
 const THREADS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/threads.so"));
 
@@ -30,6 +32,11 @@ pub fn hash() -> String {
 	digest(LIBRARY)
 }
 
+/// The hash of the preload used for each Valgrind count.
+pub fn sim_hash() -> String {
+	digest(SIM)
+}
+
 fn digest(library: &[u8]) -> String {
 	let mut hash = Fnv::default();
 	hash.bytes(library);
@@ -40,6 +47,11 @@ fn digest(library: &[u8]) -> String {
 /// cache, and returns that path. Named by its hash, it is rewritten only when missing or altered.
 pub fn install() -> Result<PathBuf, String> {
 	write("preload", LIBRARY)
+}
+
+/// Writes the preload that also verifies the loader of every measured Valgrind process.
+pub fn sim() -> Result<PathBuf, String> {
+	write("sim", SIM)
 }
 
 /// Writes the library that counts threads alone, as [`install`] writes the whole one.
@@ -85,19 +97,53 @@ fn write(name: &str, library: &[u8]) -> Result<PathBuf, String> {
 	Ok(path)
 }
 
-/// Fails unless the process `pid` of a job, whose Valgrind log is in `dir`, loaded the library.
-pub fn check(dir: &Path, pid: &str, label: &str) -> Result<(), String> {
-	let log = dir.join(format!("valgrind.{pid}.log"));
-	let text = std::fs::read_to_string(&log).map_err(|e| format!("cannot read {}: {e}", log.display()))?;
-	if text.contains(MARKER) {
-		return Ok(());
-	}
-	Err(format!(
-		"{label} measured a benchmark in a process that never loaded swole's preload, so its count \
+#[derive(Debug, PartialEq, Eq)]
+pub struct Loader {
+	pub libc: String,
+	pub valgrind: String,
+}
+
+impl Loader {
+	/// Reads the loader identity recorded in a measured process's own Valgrind log.
+	pub fn read(dir: &Path, pid: &str, label: &str) -> Result<Self, String> {
+		let log = dir.join(format!("valgrind.{pid}.log"));
+		let text = std::fs::read_to_string(&log).map_err(|e| format!("cannot read {}: {e}", log.display()))?;
+		if !text.contains(MARKER) {
+			return Err(format!(
+				"{label} measured a benchmark in a process that never loaded swole's preload, so its count \
 		 follows the host's randomness and clock: a static executable, one whose environment drops \
 		 LD_PRELOAD, or a glibc before 2.34 bypasses it; its output is in {}",
-		dir.display()
-	))
+				dir.display()
+			));
+		}
+		Self::parse(&text).map_err(|why| format!("{label}: {why}; see {}", log.display()))
+	}
+
+	/// Reads and checks every loader record in one Valgrind log.
+	pub fn parse(log: &str) -> Result<Self, String> {
+		let mut found = None;
+		for (pid, record) in log
+			.lines()
+			.filter_map(|line| line.strip_prefix("**")?.split_once("** swole loader: "))
+		{
+			if pid.is_empty() || !pid.bytes().all(|byte| byte.is_ascii_digit()) {
+				continue;
+			}
+			let (libc, valgrind) = record
+				.split_once('\t')
+				.filter(|(_, path)| Path::new(path).is_absolute())
+				.ok_or_else(|| format!("malformed loader identity {record:?}"))?;
+			let loader = Self {
+				libc: crate::fingerprint::validate_libc_record(libc)?,
+				valgrind: valgrind.to_owned(),
+			};
+			if found.as_ref().is_some_and(|first| first != &loader) {
+				return Err("one process reported different loader identities".to_owned());
+			}
+			found = Some(loader);
+		}
+		found.ok_or_else(|| "could not verify the mapped libc and Valgrind library directory".to_owned())
+	}
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
@@ -107,7 +153,7 @@ mod tests {
 	#[test]
 	fn the_library_logs_the_marker() {
 		assert!(
-			LIBRARY.windows(MARKER.len()).any(|window| window == MARKER.as_bytes()),
+			SIM.windows(MARKER.len()).any(|window| window == MARKER.as_bytes()),
 			"preload.rs's MARKER is not {MARKER:?}"
 		);
 	}
