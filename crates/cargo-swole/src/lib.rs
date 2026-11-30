@@ -3,7 +3,12 @@
 //! every counter the host allows (`bench`), alone or beside a base commit's.
 
 mod attribution;
+#[cfg_attr(
+	not(target_os = "linux"),
+	allow(dead_code, reason = "elsewhere it neither profiles nor traces")
+)]
 mod bench;
+mod bisect;
 mod callgrind;
 mod cargo;
 mod compare;
@@ -57,8 +62,10 @@ mod offcpu;
 )]
 mod perf;
 mod preload;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "elsewhere nothing profiles"))]
 mod profile;
 mod recorded;
+mod reuse;
 mod sites;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,6 +86,7 @@ usage: swole quick [<base>] [options] [-- cargo bench args...]
        swole sim [<base>] [options] [-- cargo bench args...]
        swole bench [<base>] [options] [-- cargo bench args...]
        swole inspect <benchmark> [<base>] [-- cargo bench args...]
+       swole bisect <good> <bad> [--mode quick|sim] [options] [-- cargo bench args...]
        swole list [-- cargo bench args...]
        swole fingerprint quick|sim|bench
 
@@ -90,6 +98,11 @@ a worktree of its own under ~/.cache/swole, and prints each change.
 inspect runs one benchmark under Valgrind (Linux, with objdump) and prints its hottest source
 lines and functions, each function's code size, and annotated disassembly, or with <base> what
 changed from it. <benchmark> is a name, or any part of one that names only one.
+
+bisect finds the first commit on <bad>'s first-parent history after <good> that counts as <bad>
+does, for the headline that rose most between them (or of the benchmarks --benchmarks names), in
+one cached worktree whose build products stay warm between steps, counting as sim unless --mode
+says quick. It assumes the history crosses from good to bad once.
 
 Benchmarks are the Cargo workspace's, written with swole's harness, or for sim, CodSpeed's
 compatibility crates, unless --program names them. list builds them and prints each one's
@@ -104,6 +117,9 @@ options:
                        for quick, instructions and estimated cycles for sim, time for bench,
                        each beside its heap allocations (sim and quick: no <base>)
   --report <file>      write every measure of every benchmark as JSON
+  --no-cache           measure every benchmark fresh, and keep nothing (quick and sim reuse a
+                       result whose executable, libraries, launch, and everything its processes
+                       read are as they were)
   --all-details        print every measure of every benchmark, not only those that moved in a
                        suite of more than 10 (without a base, none moved)
   --jobs <n>           how many jobs run at once (default: every core, or for quick, every core
@@ -209,6 +225,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 	}
 	match command.as_str() {
 		"inspect" => inspect::inspect(rest),
+		"bisect" => bisect::bisect(rest),
 		"list" => {
 			let cargo = match rest.split_first() {
 				None => &[][..],
@@ -287,6 +304,11 @@ pub(crate) struct Options {
 	all_details: bool,
 	/// How many jobs run at once, when given.
 	jobs: Option<usize>,
+	/// Whether to measure every benchmark fresh and keep no result.
+	no_cache: bool,
+	/// Which side of a compare this counts, `base` or `head`, since both build in one worktree and
+	/// share a path, and so keep results apart; empty for a count of one tree.
+	slot: &'static str,
 	build: Option<String>,
 	programs: Vec<String>,
 	cargo: Vec<String>,
@@ -301,6 +323,8 @@ impl Options {
 			report: None,
 			all_details: false,
 			jobs: None,
+			no_cache: false,
+			slot: "",
 			build: None,
 			programs: Vec::new(),
 			cargo: Vec::new(),
@@ -318,6 +342,7 @@ impl Options {
 				"--out" => options.out = Some(PathBuf::from(value()?)),
 				"--report" => options.report = Some(PathBuf::from(value()?)),
 				"--all-details" => options.all_details = true,
+				"--no-cache" => options.no_cache = true,
 				"--jobs" => {
 					let jobs = value()?;
 					options.jobs = Some(
@@ -353,6 +378,9 @@ impl Options {
 				"bench runs one benchmark at a time, so a time is never another's load: --jobs is quick's and sim's"
 					.to_owned(),
 			);
+		}
+		if mode == Mode::Bench && options.no_cache {
+			return Err("bench never reuses a result: --no-cache is quick's and sim's".to_owned());
 		}
 		if base && mode != Mode::Bench && options.out.is_some() {
 			return Err(format!("{name} <base> writes no metrics.json: --out is for one tree's"));
@@ -795,12 +823,43 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		CounterKind::Valgrind(_) => std::thread::available_parallelism().map_or(1, usize::from),
 	});
 	let work = work(dir)?;
-	let all: Vec<&Job> = jobs.iter().collect();
+	// A benchmark whose result was kept, and whose every input is as it was, is not measured:
+	// the rest are, and keep their results once the run is whole.
+	let reuse = reuse::Reuse::new(counter, options)?;
+	let mut reused: Vec<Option<Found>> = Vec::new();
+	let mut plans: Vec<Option<reuse::Plan>> = Vec::new();
+	let mut why: BTreeMap<String, Vec<String>> = BTreeMap::new();
+	let mut unkept: BTreeMap<String, Vec<String>> = BTreeMap::new();
+	for job in &jobs {
+		let (hit, plan) = match reuse.as_ref().map(|reuse| reuse.lookup(job, &preload)).transpose()? {
+			Some(reuse::Lookup::Hit(found)) => (Some(*found), None),
+			Some(reuse::Lookup::Fresh(because, plan)) => {
+				why.entry(because).or_default().push(job.label.clone());
+				(None, plan)
+			}
+			Some(reuse::Lookup::Skip) | None => (None, None),
+		};
+		if let Some(found) = &hit {
+			eprintln!(
+				"swole: [reused] {}: 1 benchmark(s), {} instructions",
+				job.label, found.count
+			);
+		}
+		reused.push(hit);
+		plans.push(plan);
+	}
+	let reused_count = reused.iter().flatten().count();
+	let todo: Vec<&Job> = jobs
+		.iter()
+		.zip(&reused)
+		.filter(|(_, hit)| hit.is_none())
+		.map(|(job, _)| job)
+		.collect();
 	// The first round also counts each harness benchmark's allocations, in a pass of its own
 	// beside its count, with the same randomness and clock.
 	let heap = heap::library(true)?;
-	let first = run(
-		&all,
+	let mut measured = run(
+		&todo,
 		&work.join("1"),
 		Preloads {
 			count: &preload,
@@ -809,7 +868,45 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		parallel,
 		counter,
 		false,
-	)?;
+	)?
+	.into_iter();
+	// What each job measured, reused or fresh, in the jobs' order.
+	let mut first: Vec<Vec<Found>> = Vec::new();
+	// What to keep of each fresh result, once every check of the run passes.
+	let mut kept: Vec<reuse::Prepared> = Vec::new();
+	for (hit, plan) in reused.iter_mut().zip(plans) {
+		if let Some(hit) = hit.take() {
+			first.push(vec![hit]);
+			continue;
+		}
+		let found = measured.next().expect("run measured each job it was given");
+		if let (Some(reuse), Some(plan), [one]) = (&reuse, plan, found.as_slice()) {
+			match reuse.prepare(&plan, one) {
+				Ok(prepared) => kept.push(prepared),
+				Err(because) => unkept.entry(because).or_default().push(one.name.clone()),
+			}
+		}
+		first.push(found);
+	}
+	if reuse.is_some() {
+		let fresh: Vec<String> = why
+			.iter()
+			.map(|(because, labels)| format!("{} ({because})", labels.len()))
+			.collect();
+		eprintln!(
+			"swole: reused {reused_count} of {} benchmark(s){}",
+			jobs.len(),
+			if fresh.is_empty() {
+				String::new()
+			} else {
+				format!(", measured the rest fresh: {}", fresh.join(", "))
+			}
+		);
+		// Each reason once, with how many it holds back, since a threaded suite holds back many.
+		for (because, names) in &unkept {
+			eprintln!("swole: kept no result of {} benchmark(s): {because}", names.len());
+		}
+	}
 	let mut counts = Counts::none(counter);
 	// Each count's benchmark and loaded libc, every round's, which one fingerprint must cover.
 	let mut libcs: Vec<(String, Option<String>)> = first
@@ -1042,6 +1139,15 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	}
 	for name in counts.counts.keys() {
 		recorded::distinct(name, &counts.measures(name).unwrap_or_default())?;
+	}
+	if let Some(reuse) = &reuse {
+		for prepared in &kept {
+			// The measurements stand whether or not they are kept: a full disk costs only the next
+			// run's reuse.
+			if let Err(why) = reuse.keep(prepared) {
+				eprintln!("swole: kept no result: {why}");
+			}
+		}
 	}
 	Ok(counts)
 }
