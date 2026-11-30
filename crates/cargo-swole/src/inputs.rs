@@ -34,13 +34,15 @@ pub struct Trace {
 	/// Whether every process that measured said when it measured a call, which CodSpeed's crates
 	/// never do.
 	pub window: bool,
+	/// How many processes left a trace, the most any one count of the benchmark had.
+	pub processes: usize,
 }
 
 /// Whether a variable is one swole's harness, its launch, or Cargo's sets for the process or its
 /// build, describing the run or the checkout rather than the host: `CARGO_MANIFEST_DIR` and
 /// `OUT_DIR` name where the checkout is, which no series may, and `LD_PRELOAD` names swole's own
 /// library, whose hash the fingerprint already holds.
-fn launched(name: &str) -> bool {
+pub(crate) fn launched(name: &str) -> bool {
 	["SWOLE_", "CODSPEED_", "CARGO_"]
 		.iter()
 		.any(|prefix| name.starts_with(prefix))
@@ -210,6 +212,7 @@ impl Trace {
 		}
 		// Only the processes that measured say so, not another the job ran beside them.
 		trace.window = !pids.is_empty() && pids.iter().all(|pid| windowed.contains(*pid));
+		trace.processes = found.len();
 		if let Some(pid) = pids.iter().find(|pid| !found.contains(**pid)) {
 			return Err(format!(
 				"{label} measured a benchmark in process {pid}, which left no trace of what it read: it exited \
@@ -234,6 +237,7 @@ impl Trace {
 		self.files.extend(other.files.iter().cloned());
 		self.measured.extend(other.measured.iter().cloned());
 		self.window &= other.window;
+		self.processes = self.processes.max(other.processes);
 	}
 
 	/// Each path read, and a link's target, relative to `root` when it or under it.
