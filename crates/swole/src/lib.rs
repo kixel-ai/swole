@@ -133,8 +133,8 @@ const HEAP: &str = "SWOLE_HEAP";
 const ALLOCS: &str = "swole allocs ";
 
 /// What a count of heap allocations prints, beside [`ALLOCS`], before the bytes the call allocated
-/// less every byte it freed, and the benchmark's name, when the interposer keeps them: a line of
-/// its own, since a name may hold spaces.
+/// less every byte it freed, and the benchmark's name: a line of its own, since a name may hold
+/// spaces.
 const RETAINED: &str = "swole retained ";
 
 #[cfg(target_os = "linux")]
