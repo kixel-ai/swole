@@ -68,8 +68,11 @@ otherwise the only flags. A Cargo config that sets its own, `build.rustflags` or
 the environment, or a `--config`,
 fails the run before anything builds: set `RUSTFLAGS` to the flags the build needs instead.
 Each target lists its benchmarks first: a harness target by evaluating their args without running
-a setup or a call (`SWOLE_LIST=1`, which a harness from before it ignores, running each once
-instead), one of CodSpeed's crates by running each once natively. Then each benchmark runs alone in
+a setup or a call (`SWOLE_LIST=1`), one of CodSpeed's crates by running each once natively.
+swole runs a harness target only when the `swole` it was built with, whose version its listing
+prints, comes from swole's own release, and the harness refuses a swole of any other, which passes
+its version in `SWOLE_VERSION`: either fails before measuring anything, naming both versions and
+how to align them, since what the two say to each other changes in any release. Then each benchmark runs alone in
 its own Valgrind process, through the harness's `SWOLE_BENCH` or CodSpeed's
 `CODSPEED_ISOLATED_BENCHMARK`. A target that runs no benchmark through either, such as one whose
 `#[bench]`es are all compiled out on the host or have empty args, a plain `main`, or one of CodSpeed's whose every benchmark
@@ -329,7 +332,10 @@ one side's spread alone, it is marked `~` and gives no verdict. `sim` then names
 benchmark the details print, in their order, the three to five functions whose own cost moved it most, from the Callgrind profiles it already reads
 (the first run's, marked when the benchmark counts more than once), with a function one side's profile lacks
 marked, and then the [sites](#sites) behind each allocation change. `swole bench <base>` builds both sides in the same worktree and times
-them [paired](#bench). One directory
+them [paired](#bench). Both sides' harness targets must resolve `swole` to the runner's own
+release, as [What it counts](#what-it-counts) requires, so a base from before a `swole` upgrade
+fails the run; the notes below on a side whose harness predates a feature describe a runner and
+harness that once ran across releases. One directory
 counts both sides, so a path the build compiles in, such as a panic's location, is the same in
 each and moves neither count. The worktree sits outside the repository, so no
 `.cargo/config.toml` but each side's own configures its build, and is kept so its build stays
