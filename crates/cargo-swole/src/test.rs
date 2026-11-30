@@ -40,7 +40,9 @@ each binary.
 
 options:
   --timeout <dur>   how long each test, and each binary's start-up, may run, as 500ms, 60s, or
-                    5m (default: 60s); a binary that is not libtest's is bounded whole
+                    5m (default: 60s); a test that runs a libtest harness of its own on the
+                    same stdout, each of that harness's tests; a binary that is not libtest's
+                    is bounded whole
   --jobs <n>        how many batches run at once (default: every core)
   --no-clippy       build without clippy-driver's lints
   --allow-warnings  let a build that warns run its tests
@@ -1215,7 +1217,13 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 						continue;
 					}
 					match event {
-						Event::Exited(code) => exited = Some(code),
+						// Only `--cross`'s runner prints the binary's exit, last: a native test's
+						// output that resembles it is not.
+						Event::Exited(code) => {
+							if matches!(binary.launch, Launch::Cross { .. }) {
+								exited = Some(code);
+							}
+						}
 						Event::Granted => {
 							granted = true;
 							mark = now;
