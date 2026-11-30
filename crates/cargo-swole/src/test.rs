@@ -617,14 +617,14 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 	let config = cargo_config2::Config::load_with_cwd(&absolute)
 		.map_err(|e| format!("cannot read Cargo's configuration: {e}"))?;
 	// Cargo's configuration as a library reads it misses `--config`, which would decide the runner.
-	if let Some(source) = cargo::configured_cli(dir, &options.cargo, cargo::Key::Runner)? {
+	if let Some(source) = cargo::configured_cli(dir, &options.cargo, cargo::Setting::Runner)? {
 		return Err(format!(
 			"{source} sets a runner, which swole would not chain: set it in a config file or CARGO_TARGET_<TRIPLE>_RUNNER"
 		));
 	}
 	// Nor `build.target`, which would decide the triples the capturing runner is set for.
 	if targets(&options.cargo).is_empty()
-		&& let Some(source) = cargo::configured_cli(dir, &options.cargo, cargo::Key::Target)?
+		&& let Some(source) = cargo::configured_cli(dir, &options.cargo, cargo::Setting::Target)?
 	{
 		return Err(format!(
 			"{source} sets build.target, which swole cannot read there: pass --target"
@@ -672,15 +672,22 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 	if options.cross {
 		return cross(options, &host, &triples, &launched, &runners, &shared, &mut manifests);
 	}
-	let captures = cargo::Captures::create()?;
+	let captures = cargo::Scratch::create()?;
 	let helper = crate::perf::helper()?;
 	let helper = helper.to_str().ok_or("swole's own path is not UTF-8")?;
-	// Only the variables Cargo's config is found by matter, and none of them may be other than UTF-8.
+	// What Cargo's config and rustflags are found by, none of which may be other than UTF-8.
 	let env: BTreeMap<String, String> = std::env::vars_os()
 		.filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
 		.collect();
 	let mut command = Command::new("cargo");
 	command.args(["test", "--message-format=json-render-diagnostics"]);
+	// Built as a benchmark is, with the workspace's path recorded as `${workspace}`, so two
+	// checkouts build the same bytes, joined to whichever rustflags Cargo would give the build.
+	let flags = cargo::Flags {
+		fallback: cargo::remap(&cargo::workspace_root(dir, &options.cargo)?)?,
+		last: Vec::new(),
+	};
+	cargo::rustflags(&mut command, dir, &options.cargo, &env, &flags)?;
 	for triple in &launched {
 		// The triple's own key on the command line wins over the environment's and every config
 		// file's, string, array, or `cfg`, and only this Cargo reads it, not one a build script
@@ -751,7 +758,7 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 				executable: artifact.executable,
 				runner: runners[&triple].clone(),
 				dir: launch.dir,
-				env: without_mbx_session(launch.env)?,
+				env: callers_rustflags(without_mbx_session(launch.env)?),
 			},
 		});
 	}
@@ -853,13 +860,8 @@ fn unchainable(host: &str, triples: &[String], configured: &BTreeSet<String>, pr
 fn members(options: &Options) -> Result<Vec<(PathBuf, PathBuf)>, String> {
 	let mut command = Command::new("cargo");
 	command.args(["metadata", "--no-deps", "--format-version", "1"]);
-	let mut args = options.cargo.iter();
-	while let Some(arg) = args.next() {
-		if arg == "--manifest-path" {
-			command.arg(arg).args(args.next());
-		} else if arg.starts_with("--manifest-path=") {
-			command.arg(arg);
-		}
+	if let Some(path) = cargo::manifest_path(&options.cargo) {
+		command.args(["--manifest-path", path]);
 	}
 	let out = command
 		.stderr(Stdio::inherit())
@@ -949,6 +951,17 @@ fn without_mbx_session(mut env: BTreeMap<String, String>) -> Result<BTreeMap<Str
 		env.insert("PATH".to_owned(), path);
 	}
 	Ok(env)
+}
+
+/// A launch's environment with the caller's rustflags, not the build's, so a test that runs Cargo
+/// itself, such as trybuild, builds as the caller would.
+fn callers_rustflags(mut env: BTreeMap<String, String>) -> BTreeMap<String, String> {
+	const NAME: &str = "CARGO_ENCODED_RUSTFLAGS";
+	match std::env::var(NAME) {
+		Ok(value) => env.insert(NAME.to_owned(), value),
+		Err(_) => env.remove(NAME),
+	};
+	env
 }
 
 /// The environment variable that sets `triple`'s runner.

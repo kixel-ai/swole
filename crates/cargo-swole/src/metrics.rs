@@ -929,6 +929,7 @@ mod tests {
 		};
 		Counts {
 			fingerprint: "x86_64-0123456789ab".to_owned(),
+			environment: "x86_64-0123456789ab".to_owned(),
 			host: String::new(),
 			counts: names.iter().map(|(name, ir)| ((*name).to_owned(), *ir)).collect(),
 			spread: Default::default(),
