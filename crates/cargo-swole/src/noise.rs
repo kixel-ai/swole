@@ -37,21 +37,24 @@ const SCALE: f64 = 2.0;
 /// The format of a store file, which a change to what it holds bumps.
 const VERSION: u64 = 1;
 
-/// How far one group's counts of the same code differed: the most any two of them did, the mean
-/// of the counts, and how many pairs they made.
+/// How far one group's counts of the same code differed: the most any two of them did, the least
+/// and most of the means of the counts it holds, and how many pairs they made.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Group {
 	absolute: f64,
-	mean: f64,
+	low: f64,
+	high: f64,
 	pairs: u64,
 }
 
 impl Group {
 	/// The spread of `counts`, of one benchmark's measure across the run's passes.
 	fn new(counts: &[f64]) -> Option<Self> {
+		let mean = counts.iter().map(|count| count.abs()).sum::<f64>() / counts.len() as f64;
 		let mut group = Self {
 			absolute: 0.0,
-			mean: counts.iter().map(|count| count.abs()).sum::<f64>() / counts.len() as f64,
+			low: mean,
+			high: mean,
 			pairs: 0,
 		};
 		for (index, a) in counts.iter().enumerate() {
@@ -63,23 +66,28 @@ impl Group {
 		(group.pairs > 0).then_some(group)
 	}
 
-	/// Whether the group judges a change whose mean is `at`: counts of one scale, within [`SCALE`]
-	/// of its own, or all zero beside a change from zero.
+	/// Whether the group judges a change whose mean is `at`: counts of a scale within [`SCALE`] of
+	/// every count it holds, or all zero beside a change from zero.
 	fn covers(&self, at: f64) -> bool {
 		let at = at.abs();
-		if self.mean == 0.0 || at == 0.0 {
-			return self.mean == 0.0 && at == 0.0;
+		if self.high == 0.0 || at == 0.0 {
+			return self.high == 0.0 && at == 0.0;
 		}
-		(1.0 / SCALE..=SCALE).contains(&(at / self.mean))
+		self.high / SCALE <= at && at <= self.low * SCALE
 	}
 
-	/// `other`'s counts too, as if they were counted together: the larger spread, the mean of both
-	/// by their pairs.
-	fn merge(&mut self, other: Self) {
-		let pairs = (self.pairs + other.pairs) as f64;
-		self.mean = (self.mean * self.pairs as f64 + other.mean * other.pairs as f64) / pairs;
+	/// Adds `other`'s counts, if the scales that both judge overlap, so the larger spread still
+	/// stands only where every count that had a part in it does: the larger spread, the least and
+	/// most of both means.
+	fn merge(&mut self, other: Self) -> bool {
+		let (low, high) = (self.low.min(other.low), self.high.max(other.high));
+		if (low == 0.0) != (high == 0.0) || (high != 0.0 && high / SCALE > low * SCALE) {
+			return false;
+		}
 		self.absolute = self.absolute.max(other.absolute);
+		(self.low, self.high) = (low, high);
 		self.pairs += other.pairs;
+		true
 	}
 }
 
@@ -114,7 +122,7 @@ pub struct Floors {
 }
 
 impl Floors {
-	/// The store of the repository `repo`, whose clones and worktrees share it, on `fingerprint`,
+	/// The store of the repository `repo`, whose worktrees share it, on `fingerprint`,
 	/// empty when no run has learned any: another repository's benchmark of the same name has its
 	/// own noise.
 	fn open(fingerprint: &str, repo: &str) -> Result<Self, String> {
@@ -238,6 +246,11 @@ impl Floors {
 		Ok(file)
 	}
 
+	/// Gives `name` no floor, as a benchmark whose two sides counted in different series has none.
+	pub fn ignore(&mut self, name: &str) {
+		self.series.insert(name.to_owned(), String::new());
+	}
+
 	/// The entry of `name`'s series, when this run counted it.
 	fn entry(&self, name: &str) -> Option<&Entry> {
 		self.benchmarks.get(self.series.get(name).map_or(name, String::as_str))
@@ -272,9 +285,11 @@ impl Floors {
 				let groups = entry.measures.entry(measure.name.clone()).or_default();
 				// Pairs of one scale pile into the newest group until it holds a window's, so a
 				// measure keeps few groups.
-				match groups.last_mut() {
-					Some(last) if last.pairs < WINDOW && last.covers(group.mean) => last.merge(group),
-					_ => groups.push(group),
+				let merged = groups
+					.last_mut()
+					.is_some_and(|last| last.pairs < WINDOW && last.merge(group));
+				if !merged {
+					groups.push(group);
 				}
 				while groups.len() > 1 && groups[1..].iter().map(|group| group.pairs).sum::<u64>() >= WINDOW {
 					groups.remove(0);
@@ -307,7 +322,7 @@ impl Floors {
 					.map(|(measure, groups)| {
 						let groups: Vec<Value> = groups
 							.iter()
-							.map(|group| json!([group.absolute, group.mean, group.pairs]))
+							.map(|group| json!([group.absolute, group.low, group.high, group.pairs]))
 							.collect();
 						(measure.clone(), groups.into())
 					})
@@ -364,7 +379,8 @@ impl Floors {
 		let (moved, note) = if floor == 0.0 {
 			(true, "no noise observed".to_owned())
 		} else if delta > floor {
-			(true, format!("{:.1}× noise", delta / floor))
+			// Rounded up, so a change past its floor never reads as equal to it.
+			(true, format!("{:.1}× noise", (delta / floor * 10.0).ceil() / 10.0))
 		} else {
 			(false, "within noise".to_owned())
 		};
@@ -421,7 +437,7 @@ impl Floors {
 	}
 
 	/// What a report records of the floors of the benchmark `name`: each measure's groups, each its
-	/// most two counts of the same code differed by, the mean of the counts, and its pairs.
+	/// most two counts of the same code differed by, the least and most of their means, and its pairs.
 	pub fn report(&self, name: &str) -> Option<Value> {
 		let measures: Map<String, Value> = self
 			.entry(name)?
@@ -434,7 +450,8 @@ impl Floors {
 					.map(|group| {
 						json!({
 							"absolute": crate::metrics::number(group.absolute),
-							"mean": crate::metrics::number(group.mean),
+							"mean_least": crate::metrics::number(group.low),
+							"mean_most": crate::metrics::number(group.high),
 							"pairs": group.pairs,
 						})
 					})
@@ -460,12 +477,13 @@ fn parse(value: &Value) -> Option<(u64, BTreeMap<String, Entry>)> {
 				.as_array()?
 				.iter()
 				.map(|group| {
-					let [absolute, mean, pairs] = group.as_array()?.as_slice() else {
+					let [absolute, low, high, pairs] = group.as_array()?.as_slice() else {
 						return None;
 					};
 					Some(Group {
 						absolute: absolute.as_f64().filter(|v| *v >= 0.0)?,
-						mean: mean.as_f64().filter(|v| *v >= 0.0)?,
+						low: low.as_f64().filter(|v| *v >= 0.0)?,
+						high: high.as_f64().filter(|v| *v >= 0.0)?,
 						pairs: pairs.as_u64()?,
 					})
 				})
@@ -519,9 +537,9 @@ mod tests {
 		assert_eq!(floors.floor("b", HEADLINE, 1000.0), Some(8.0));
 		let small = floors.verdict("b", HEADLINE, 1000.0, 1004.0).unwrap();
 		assert_eq!((small.moved, small.note.as_deref()), (false, Some("within noise")));
-		let big = floors.verdict("b", HEADLINE, 1000.0, 1034.0).unwrap();
+		let big = floors.verdict("b", HEADLINE, 1000.0, 1032.0).unwrap();
 		assert!(big.moved);
-		assert_eq!(big.note.as_deref(), Some("4.2× noise"));
+		assert_eq!(big.note.as_deref(), Some("4.0× noise"));
 	}
 
 	#[test]
@@ -563,6 +581,20 @@ mod tests {
 		assert_eq!(large.floor("b", HEADLINE, 100e6), Some(20e6));
 		assert_eq!(large.verdict("b", HEADLINE, 1e6, 3e6), None);
 		assert_eq!(large.floor("b", HEADLINE, 2e6), None);
+	}
+
+	#[test]
+	fn a_merged_spread_stands_only_where_every_count_of_it_does() {
+		let mut floors = Floors::default();
+		// A pair at a thousand with a spread of 60, then steady pairs at five hundred.
+		floors.record(&draws("b", &[1000.0, 1060.0, 1000.0, 1060.0, 1000.0]));
+		for _ in 0..3 {
+			floors.record(&draws("b", &[500.0, 500.0, 500.0]));
+		}
+		assert_eq!(floors.benchmarks["b"].measures[HEADLINE].len(), 1);
+		assert_eq!(floors.floor("b", HEADLINE, 600.0), Some(60.0));
+		assert_eq!(floors.floor("b", HEADLINE, 310.0), None);
+		assert_eq!(floors.floor("b", HEADLINE, 2100.0), None);
 	}
 
 	#[test]

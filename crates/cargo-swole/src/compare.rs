@@ -56,7 +56,23 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 	);
 	let head_picked = pick(&dir, &both, &args, "the working tree")?;
 	neither(base, &picked, &head_picked)?;
-	let mut after = count(&dir, &both, &counter, &head_picked, "the working tree")?;
+	// Prepared once, so each count of the working tree again runs the jobs it has built and listed.
+	let head_jobs = match &head_picked.args {
+		Some(args) => {
+			let mut options = both.clone();
+			options.cargo = args.clone();
+			let (counted, jobs) = crate::prepare(&dir, &options, &counter)?;
+			Some((options, counted, jobs))
+		}
+		None => None,
+	};
+	let mut after = match &head_jobs {
+		Some((options, counted, jobs)) => crate::measure_jobs(counted, jobs, options, &counter, false)?,
+		None => {
+			eprintln!("swole: the working tree has nothing the cargo args select, so counts none");
+			Counts::none(&counter)
+		}
+	};
 	// Quick's counts are single native runs, which differ by interrupts and the host's load, so the
 	// working tree counts again for how much, while its checkout is still there. Sim's repeat
 	// exactly, or carry their own spread.
@@ -65,10 +81,20 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 		// Whose benchmarks they are: every worktree and no other clone of the repository shares it.
 		let repo = git(&top, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
 		let floors = noise::Floors::learn(&after, &repo, |names| {
-			let mut options = both.clone();
+			let (options, counted, jobs) = head_jobs
+				.as_ref()
+				.expect("a tree that counted a benchmark has its jobs");
+			let mut options = options.clone();
 			options.benchmarks = Some(names.clone());
-			count(&dir, &options, &counter, &head_picked, "the working tree")
+			crate::measure_jobs(counted, jobs, &options, &counter, false)
 		})?;
+		// A benchmark that counted in another series on each side has no floor for either.
+		let mut floors = floors;
+		for name in before.counts.keys().filter(|name| after.counts.contains_key(*name)) {
+			if before.label(name) != after.label(name) {
+				floors.ignore(name);
+			}
+		}
 		Some(std::rc::Rc::new(floors))
 	} else {
 		None

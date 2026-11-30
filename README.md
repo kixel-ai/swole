@@ -381,10 +381,11 @@ reads variables of its environment, under the same variables), and judges each c
 instead of a fixed percentage. After it counts the working tree it counts it again: once more
 for each benchmark whose count is not sampled, and seven more times for those with no floor yet,
 only those. For each measure it records the most two of those counts differed by and their mean.
-A floor judges a change only when the change's mean is within twice or half of the mean of the
-counts that learned it, since the spread of a count of a few instructions says nothing of one in
-the thousands: a change between counts of another scale has no floor, and its benchmark learns
-one the next run. Each change beside a floor says how it compares, at the mean of the two counts,
+A floor judges a change only when the change's mean is within twice or half of every count that
+learned it, which are the working tree's, since the spread of a count of a few instructions says
+nothing of one in the thousands: a change that moves a count by more than three times, or of a
+benchmark that counted in another series on each side, has no floor, and a benchmark whose
+count changed scale relearns one on the next run. Each change beside a floor says how it compares, at the mean of the two counts,
 so it reads the same either way round: `+6.66% (1.3× noise)` beyond it, `(within noise)` inside
 it, or `(no noise observed)` from a floor of zero, where the counts repeated exactly and any
 change moves the benchmark. A change within its floor held, whichever of the headline or the
@@ -398,8 +399,8 @@ a few groups of counts, of one scale each, the newest to 28 pairs, and at most t
 counted benchmarks that fit in 8 MiB, so later runs add to the first rather than replace it, and
 old code's noise ages out. A floor is the largest spread seen among the groups that judge it, so
 it shrinks only as old groups age out. Delete the file to learn again. `--report` records each
-benchmark's groups as `noise`, by measure: the `absolute` spread, the `mean` of the counts that
-had it, and their `pairs`.
+benchmark's groups as `noise`, by measure: the `absolute` spread, the `mean_least` and
+`mean_most` of the counts that had it, and their `pairs`.
 `bench` judges its timing by its own paired intervals, and a `sim` or `bench` compare learns no
 floors.
 
@@ -941,7 +942,8 @@ fingerprint and its inputs, the base's commit when there is one, and for each be
 side's measures by name, each a `value` and a `unit` (a call's share, for `bench`), and for one
 counted several times, the `lower` and `upper` of its samples, for `sim` every
 [simulated event](#simulated-cycles) and the estimated cycles, whether
-another thread ran beside it, the `text_bytes` of the executable it ran in by side, and for a paired
+another thread ran beside it, the `text_bytes` of the executable it ran in by side, for `quick`
+compares each measure's learned [noise floors](#noise-floors) as `noise`, and for a paired
 `bench`, the change and its interval. A benchmark
 that declares its [throughput](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#throughput) has each count and its
 allocations' per byte or item beside it, such as `estimated cycles/byte` or `instructions:u/byte`,
