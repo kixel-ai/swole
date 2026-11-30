@@ -13,7 +13,7 @@ Decided 2026-11-25 (maintainer, `/quest-plan` in kixel-ai/rust2):
 Decided 2026-11-29 (maintainer, [kixel-ai/swole#77](https://github.com/kixel-ai/swole/pull/77)):
 
 - ✅ `quick`'s floors judge a change only against groups within `SCALE` of the pair's mean, on that mean (rejected: plain absolute spread; a scaled floor with the reviewer's fixes; `/quest-advise`).
-- ✅ `bench`'s A/A floors are this quest, which waits for [the spread floor](/quest/m1/bench-spread-floor.md) and joins the adaptive stopping of [kixel-ai/swole#73](https://github.com/kixel-ai/swole/pull/73), now landed (rejected: landing them in #77).
+- ✅ `bench`'s A/A floors are this quest, which joins the adaptive stopping of [kixel-ai/swole#73](https://github.com/kixel-ai/swole/pull/73) and the spread floor of [kixel-ai/swole#69](https://github.com/kixel-ai/swole/pull/69), both landed (rejected: landing them in #77).
 - ✅ Floors stay out of `metrics.json`, and live in `--report` (rejected: a floor beside each headline sample).
 
 Recommendations for the implementer:
@@ -21,7 +21,3 @@ Recommendations for the implementer:
 - Reuse `crates/cargo-swole/src/noise.rs`: its store, groups, lock, series key, and verdict take any measure's repeated draws; `bench` records each A/A run's paired ratio's spread as a group of its own, and judges a change by the larger of its interval and the floor.
 - Time the head against a second process of the same executable with the existing `paired` machinery, once per benchmark with no floor yet and once more otherwise, for only the benchmarks that need it, as `quick` does.
 - Annotate `bench`'s table and `--report` as `quick`'s are.
-
-## Required
-
-- [Start a benchmark on more than one CPU while other runs lease the rest](/quest/m1/bench-spread-floor.md) - rewrites `bench`'s per-benchmark loop an A/A pair joins

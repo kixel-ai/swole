@@ -429,7 +429,7 @@ benchmark and measure of this repository on this host's fingerprint (and, for a 
 reads variables of its environment, under the same variables), and judges each change against it
 instead of a fixed percentage. After it counts the working tree it counts it again: once more
 for each benchmark whose count is not sampled, and seven more times for those with no floor yet,
-only those; the recounts always measure fresh. A kept result of the working tree (see [Reuse](#reuse)) is judged by its floor as a measured count is, and counts again only when some measure it counted exactly has no floor at its value, and then all eight counts are fresh, since the kept count is of an earlier run's. For each measure it records the most two of those counts differed by and their mean.
+only those; the recounts always measure fresh. A kept result of the working tree (see [Reuse](#reuse)) is judged by its floor as a measured count is, and counts again only when some perf counter event it counted exactly (`cycles:u`, say) has no floor at its value, and then all eight counts are fresh, since the kept count is of an earlier run's. For each measure it records the most two of those counts differed by and their mean.
 A floor judges a change only when the mean of its two counts is within twice or half of every
 count that learned it, which are the working tree's, since the spread of a count of a few
 instructions says nothing of one in the thousands: a floor learned at 500 judges changes whose
@@ -438,7 +438,7 @@ on each side, has none; a benchmark whose count changed scale relearns a floor o
 so it reads the same either way round: `+6.66% (1.3× noise)` beyond it, `(within noise)` inside
 it, or `(no noise observed)` from a floor of zero, where the counts repeated exactly and any
 change moves the benchmark. A change within its floor held, whichever of the headline or the
-details table it is in, a benchmark whose instructions held but whose other measure moved beyond
+details table it is in, a benchmark whose instructions held but whose other perf counter event moved beyond
 its floor prints its details, and a likely cause is read only from what moved. A measure a run
 sampled has its own spread and learns no floor.
 
