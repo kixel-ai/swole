@@ -336,6 +336,8 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					base.finish()?;
 					head.finish()?;
 					let nanos: Vec<(u64, u64)> = pairs.iter().map(|(b, h)| (b.nanos, h.nanos)).collect();
+					// Before anything that needs the fewest samples, which a sample of no time cuts short.
+					let timed = Times::pairs(iterations, &nanos).map_err(|err| format!("{name}: {err}"))?;
 					let base_used = usage(pairs.iter().map(|(b, _)| b), iterations);
 					let head_used = usage(pairs.iter().map(|(_, h)| h), iterations);
 					// What each side recorded, beside what it used, and how each count changed by pair.
@@ -343,7 +345,6 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					let head_used = recorded(head_used, pairs.iter().map(|(_, h)| h), iterations);
 					let totals: Vec<_> = pairs.iter().map(|(b, h)| (&b.recorded, &h.recorded)).collect();
 					changes.insert(name.clone(), crate::recorded::paired(&totals, iterations, declared));
-					let timed = Times::pairs(iterations, &nanos).map_err(|err| format!("{name}: {err}"))?;
 					(
 						timed,
 						iterations,
