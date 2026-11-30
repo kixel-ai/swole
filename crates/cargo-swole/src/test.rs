@@ -810,9 +810,12 @@ fn cross(
 			// The runner cross's image sets, which the triple's key here replaces, is still in
 			// the environment, so the script chains it, word-split as Cargo splits it.
 			let variable = runner_variable(triple);
+			// Cargo exits 101 however a test binary failed, so the script says how this one ended:
+			// a shell's 128 plus the signal, for a crash.
 			let script = format!(
-				"case \"$1\" in {}) ;; *) exit 0 ;; esac; exec ${{{variable}}} \"$@\"",
-				quote(executable)
+				"case \"$1\" in {}) ;; *) exit 0 ;; esac; ${{{variable}}} \"$@\"; status=$?; printf '\\n{}%s\\001\\n' \"$status\"; exit \"$status\"",
+				quote(executable),
+				libtest::EXITED.replace('\u{1}', "\\001"),
 			);
 			let runner = toml::Value::Array(["sh", "-c", &script, "sh"].into_iter().map(toml::Value::from).collect());
 			args.push("--config".to_owned());
@@ -1154,7 +1157,10 @@ impl Attempt {
 
 	/// The last the process printed, without mbx's grant.
 	fn tail(&self) -> String {
-		let out = String::from_utf8_lossy(&self.parser.tail).replacen(&format!("{}\n", libtest::GRANTED), "", 1);
+		let out: String = String::from_utf8_lossy(&self.parser.tail)
+			.split_inclusive('\n')
+			.filter(|line| *line != format!("{}\n", libtest::GRANTED) && !line.starts_with(libtest::EXITED))
+			.collect();
 		match self.errors.is_empty() {
 			true => out,
 			false => format!("{out}\nstderr:\n{}", String::from_utf8_lossy(&self.errors)),
@@ -1191,6 +1197,8 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 	let mut nested = false;
 	let mut errors = Vec::new();
 	let mut timed_out = false;
+	// How the test binary itself ended, which `--cross`'s runner says.
+	let mut exited = None;
 	let status = loop {
 		// No bound while waiting for mbx: a day stands in for none.
 		let deadline = if granted {
@@ -1203,10 +1211,11 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 				let now = Instant::now();
 				for event in parser.feed(&bytes) {
 					// A binary not libtest's is bounded whole.
-					if !binary.libtest && event != Event::Granted {
+					if !binary.libtest && !matches!(event, Event::Granted | Event::Exited(_)) {
 						continue;
 					}
 					match event {
+						Event::Exited(code) => exited = Some(code),
 						Event::Granted => {
 							granted = true;
 							mark = now;
@@ -1263,6 +1272,10 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 			}
 			process::Next::Done(status) => break status,
 		}
+	};
+	let status = match exited {
+		Some(code) if !timed_out => process::exited(code),
+		_ => status,
 	};
 	Ok(Attempt {
 		results,
@@ -1361,8 +1374,17 @@ fn run_batch(
 		}
 		let mut done: BTreeSet<String> = BTreeSet::new();
 		for (position, (name, status, time)) in attempt.results.iter().enumerate() {
-			// The attempt credits each asked test once.
+			// The attempt credits each asked test once. A child's bare `ok` or `FAILED` can stand
+			// in for its result line, so the exit has the last word: zero, and it passed; 101, and
+			// it failed if its harness listed it.
 			done.insert(name.clone());
+			let status = match status {
+				Status::Failed if attempt.clean() => &Status::Ok,
+				Status::Ok | Status::Ignored if attempt.failing() && attempt.parser.listed.contains(name) => {
+					&Status::Failed
+				}
+				status => status,
+			};
 			let outcome = match status {
 				Status::Ok => passed(name, *time),
 				Status::Ignored => Outcome {
@@ -1387,7 +1409,11 @@ fn run_batch(
 			.filter(|name| attempt.failing() && (remaining.len() == 1 || attempt.parser.listed.contains(*name)))
 			.collect();
 		let explained = attempt.failing()
-			&& (!listed.is_empty() || attempt.results.iter().any(|(_, status, _)| *status == Status::Failed));
+			&& (!listed.is_empty()
+				|| attempt
+					.results
+					.iter()
+					.any(|(name, status, _)| *status == Status::Failed || attempt.parser.listed.contains(name)));
 		let running = attempt.running.as_ref();
 		for name in listed {
 			// Its result line was hidden, but its own harness says it failed.
@@ -1658,6 +1684,30 @@ mod tests {
 			Solo::Pass,
 		);
 		assert_eq!(failed(&outcomes), ["b"]);
+		// A child's bare `ok` stood in for a test's result, but its harness listed it failed.
+		let (outcomes, _) = batch(
+			scripted(
+				&[("a", Status::Ok), ("b", Status::Ok)],
+				Some("c"),
+				false,
+				&["a"],
+				End::Exit(101),
+			),
+			Solo::Pass,
+		);
+		assert_eq!(failed(&outcomes), ["a"]);
+		// A child's bare `FAILED` did, yet the process exited zero.
+		let (outcomes, _) = batch(
+			scripted(
+				&[("a", Status::Failed), ("b", Status::Ok)],
+				Some("c"),
+				false,
+				&[],
+				End::Exit(0),
+			),
+			Solo::Pass,
+		);
+		assert!(failed(&outcomes).is_empty());
 		// Exiting 101 asked for one test fails that one.
 		let (outcomes, _) = batch(
 			scripted(&[("a", Status::Ok), ("b", Status::Ok)], None, false, &[], End::Exit(0)),

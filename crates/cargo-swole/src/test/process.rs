@@ -329,6 +329,15 @@ impl Drop for Child {
 	}
 }
 
+/// The status a shell's `$?` of `code` stands for: 128 plus a signal for a process it killed.
+pub fn exited(code: i32) -> ExitStatus {
+	use std::os::unix::process::ExitStatusExt;
+	match code {
+		129..=192 => ExitStatus::from_raw(code - 128),
+		_ => ExitStatus::from_raw((code & 0xff) << 8),
+	}
+}
+
 /// How a status reads: the code it exited with, or the signal that killed it. A code past 128,
 /// as a shell or `mbx reserve` exits when its child dies of a signal, also names the signal.
 pub fn describe(status: ExitStatus) -> String {

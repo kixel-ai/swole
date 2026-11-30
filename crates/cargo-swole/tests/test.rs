@@ -504,12 +504,18 @@ fn runs_each_binary_through_cross_with_init() {
 	.env("PATH", path)
 	.env("FX_LOG", &log)
 	.env("FX_FAIL", "1")
+	.env("FX_ABORT", "1")
 	.output()
 	.unwrap();
 	let text = text(&out);
 	assert!(!out.status.success(), "{text}");
 	assert!(failure(&text, "tests::f_fails").contains("boom"), "{text}");
-	assert!(text.contains("swole: 11 passed, 1 failed, 1 ignored in "), "{text}");
+	// Cargo exits 101 for the crash too, but the runner says how the binary ended.
+	assert!(
+		failure(&text, "tests::c_aborts").contains("crashed: signal 6 (SIGABRT)"),
+		"{text}"
+	);
+	assert!(text.contains("swole: 10 passed, 2 failed, 1 ignored in "), "{text}");
 	let log = std::fs::read_to_string(&log).unwrap();
 	let (build, runs) = log.split_once('\n').unwrap();
 	assert!(build.starts_with("opts=[] test --no-run "), "{log}");
