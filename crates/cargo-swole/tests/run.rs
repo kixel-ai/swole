@@ -1892,6 +1892,7 @@ fn builds_one_binary_for_every_mode_whatever_the_checkout_path() {
 		.arg(format!("--callgrind-out-file={}.%p", profile.display()))
 		.arg(executable(&first))
 		.env("SWOLE_BENCH", "a/benches/x.rs::spin")
+		.env("SWOLE_VERSION", env!("CARGO_PKG_VERSION"))
 		.output()
 		.unwrap();
 	assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
