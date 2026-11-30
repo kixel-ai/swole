@@ -291,7 +291,7 @@ mod tests {
 
 	#[test]
 	fn parses_the_one_record_of_its_benchmark() {
-		let out = "noise\nswole threaded a\nswole allocs 3 96 64 a\nswole retained 0 a\nswole ran a\n";
+		let out = "noise\nswole allocs 3 96 64 a\nswole retained 0 a\nswole ran a\n";
 		assert_eq!(parse(out, "a").unwrap(), Record::Counted(([3, 96, 64], 0), false));
 		// Retained bytes, signed, on a line of their own, before or after the counts.
 		assert_eq!(

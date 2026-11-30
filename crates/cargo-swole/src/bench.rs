@@ -767,7 +767,9 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Option<(String, crat
 		let mut process = Process::start(&job.label, command, dir)?;
 		let mut rings = armed.rings(process.child.id())?;
 		let Some(window) = process.profiles.take() else {
-			return Err(profiled_nothing(&job.label, &process.dir));
+			let failure = profiled_nothing(&job.label, &process.dir);
+			process.finish()?;
+			return Err(failure);
 		};
 		if window == "own" {
 			process.finish()?;
@@ -879,7 +881,9 @@ fn trace(job: &Job, how: Tracing, dir: &Path) -> Result<Vec<Measure>, String> {
 		let mut process = Process::start(&job.label, command, dir)?;
 		let mut rings = crate::offcpu::Rings::new(how.tracing, armed.receive()?, process.child.id())?;
 		let Some(window) = process.profiles.take() else {
-			return Err(profiled_nothing(&job.label, &process.dir));
+			let failure = profiled_nothing(&job.label, &process.dir);
+			process.finish()?;
+			return Err(failure);
 		};
 		if window == "own" {
 			process.finish()?;
