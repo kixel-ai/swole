@@ -343,14 +343,15 @@ impl Floors {
 				let groups = entry.measures.entry(measure.to_owned()).or_default();
 				// Pairs of one scale pile into the newest group until it holds a window's, so a
 				// measure keeps few groups.
-				let at = groups.iter().rposition(|last| last.joins(&group));
-				let at = match at {
-					Some(at) if groups[at].pairs < WINDOW && groups[at].merge(group) => at,
-					_ => {
-						groups.push(group);
-						groups.len() - 1
+				match groups.iter().rposition(|last| last.joins(&group)) {
+					Some(at) if groups[at].pairs < WINDOW && groups[at].merge(group) => {
+						// The newest pairs make it the newest group, so the cap never evicts it first.
+						let merged = groups.remove(at);
+						groups.push(merged);
 					}
+					_ => groups.push(group),
 				};
+				let at = groups.len() - 1;
 				// A scale keeps its newest window of pairs, and a measure its newest few scales, so a run
 				// at one scale never forgets what another taught.
 				let newest = groups[at];
@@ -664,6 +665,17 @@ mod tests {
 		}
 		assert_eq!(floors.floor("b", HEADLINE, 1000.0), Some(0.0));
 		assert_eq!(floors.floor("b", HEADLINE, 3000.0), Some(0.0));
+	}
+
+	#[test]
+	fn a_group_a_new_calibration_merged_into_is_the_newest() {
+		let mut floors = floors(&[10.0, 10.0]);
+		for scale in 2..=GROUPS {
+			floors.record(&draws("b", &[10f64.powi(scale as i32); 2]));
+		}
+		floors.record(&draws("b", &[10.0; 8]));
+		floors.record(&draws("b", &[1e9; 2]));
+		assert_eq!(floors.floor("b", HEADLINE, 10.0), Some(0.0));
 	}
 
 	#[test]

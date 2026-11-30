@@ -815,9 +815,11 @@ pub fn details(
 						})
 					};
 					let (found_base, found_head) = (find(base, measure, unit), find(head, measure, unit));
+					// Only where floors judge the change; a count without them keeps its `added` and `removed`.
+					let floors = pick.noise.is_some();
 					let (zero_base, zero_head) = (
-						counterpart(base, found_head).filter(|_| found_base.is_none()),
-						counterpart(head, found_base).filter(|_| found_head.is_none()),
+						counterpart(base, found_head).filter(|_| floors && found_base.is_none()),
+						counterpart(head, found_base).filter(|_| floors && found_head.is_none()),
 					);
 					let change = match (found_base.or(zero_base.as_ref()), found_head.or(zero_head.as_ref())) {
 						(Some(b), Some(a)) => {
@@ -856,8 +858,8 @@ pub fn details(
 					writeln!(
 						rows,
 						"| {shown_name} | {measure} | {} | {} | {change} |",
-						cell(find(base, measure, unit)),
-						cell(find(head, measure, unit))
+						cell(found_base.or(zero_base.as_ref())),
+						cell(found_head.or(zero_head.as_ref()))
 					)
 				}
 				None if before.is_some() => {
