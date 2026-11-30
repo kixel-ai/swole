@@ -390,37 +390,15 @@ pub fn preloaded() -> Result<(), String> {
 	Ok(())
 }
 
-/// How many threads swole's preload saw the process start, or `None` without it: a thread a
-/// case starts and joins within its call is gone before the case's end can list it.
-pub fn started() -> Option<u64> {
-	static STARTED: std::sync::OnceLock<Option<extern "C" fn() -> u64>> = std::sync::OnceLock::new();
-	let started = *STARTED.get_or_init(|| {
-		// SAFETY: the name is a C string; RTLD_DEFAULT searches every loaded library.
-		let symbol = unsafe { dlsym(RTLD_DEFAULT, c"swole_threads_started".as_ptr()) };
-		if symbol.is_null() {
-			None
-		} else {
-			// SAFETY: the preload defines the symbol as a function of this signature.
-			Some(unsafe { std::mem::transmute::<*mut std::ffi::c_void, extern "C" fn() -> u64>(symbol) })
-		}
-	});
-	started.map(|f| f())
-}
-
 /// Tells swole's preload whether a measured call runs, so it marks the environment and filesystem
 /// reads it sees meanwhile as the call's; without the preload, or with the one that only counts
 /// threads, there is none to tell.
 pub fn measuring(on: bool) {
 	static MEASURING: std::sync::OnceLock<Option<extern "C" fn(bool)>> = std::sync::OnceLock::new();
 	let measuring = *MEASURING.get_or_init(|| {
-		// SAFETY: the name is a C string; RTLD_DEFAULT searches every loaded library.
-		let symbol = unsafe { dlsym(RTLD_DEFAULT, c"swole_measuring".as_ptr()) };
-		if symbol.is_null() {
-			None
-		} else {
-			// SAFETY: the preload defines the symbol as a function of this signature.
-			Some(unsafe { std::mem::transmute::<*mut std::ffi::c_void, extern "C" fn(bool)>(symbol) })
-		}
+		// SAFETY: the preload defines the symbol as a function of this signature.
+		crate::heap::find(c"swole_measuring")
+			.map(|symbol| unsafe { std::mem::transmute::<*mut std::ffi::c_void, extern "C" fn(bool)>(symbol) })
 	});
 	if let Some(measuring) = measuring {
 		measuring(on);
@@ -603,9 +581,8 @@ pub fn libc() -> Result<String, String> {
 	if id == "static" {
 		return Ok(id);
 	}
-	// SAFETY: `gnu_get_libc_version` is looked up dynamically so non-glibc builds still link.
-	let ver_sym = unsafe { dlsym(RTLD_DEFAULT, c"gnu_get_libc_version".as_ptr()) };
-	if !ver_sym.is_null() {
+	// Looked up dynamically so non-glibc builds still link.
+	if let Some(ver_sym) = crate::heap::find(c"gnu_get_libc_version") {
 		// SAFETY: glibc defines `gnu_get_libc_version() -> *const c_char`.
 		let ver_fn: unsafe extern "C" fn() -> *const c_char = unsafe { std::mem::transmute(ver_sym) };
 		let ptr = unsafe { ver_fn() };
@@ -622,7 +599,6 @@ pub fn libc() -> Result<String, String> {
 
 const RTLD_LAZY: i32 = 1;
 const RTLD_NOLOAD: i32 = 4;
-const RTLD_DEFAULT: *mut std::ffi::c_void = std::ptr::null_mut();
 const PR_TASK_PERF_EVENTS_DISABLE: i32 = 31;
 const PR_TASK_PERF_EVENTS_ENABLE: i32 = 32;
 #[cfg(target_arch = "x86_64")]
@@ -637,7 +613,6 @@ unsafe extern "C" {
 	fn sys_prctl(option: i32, ...) -> i32;
 	fn dlopen(name: *const std::ffi::c_char, flags: i32) -> *mut std::ffi::c_void;
 	fn dlclose(handle: *mut std::ffi::c_void) -> i32;
-	fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
 	#[cfg(target_arch = "x86_64")]
 	fn mmap(
 		addr: *mut std::ffi::c_void,
@@ -684,4 +659,46 @@ fn read(fd: &OwnedFd) -> Result<u64, String> {
 		));
 	}
 	Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::io::Write;
+
+	/// A descriptor that reads as a counter's `[count, enabled, running]`, or `bytes` short of them.
+	fn counter(bytes: &[u8]) -> OwnedFd {
+		let (reader, mut writer) = std::io::pipe().unwrap();
+		writer.write_all(bytes).unwrap();
+		reader.into()
+	}
+
+	fn record(count: u64, enabled: u64, running: u64) -> Vec<u8> {
+		[count, enabled, running]
+			.into_iter()
+			.flat_map(u64::to_ne_bytes)
+			.collect()
+	}
+
+	#[test]
+	fn a_counter_that_counted_the_whole_time_is_read() {
+		assert_eq!(read(&counter(&record(1234, 500, 500))), Ok(1234));
+	}
+
+	#[test]
+	fn a_multiplexed_counter_fails_the_run_instead_of_scaling() {
+		// Ran part of the time it was enabled, as one shared among more events than the PMU holds.
+		let err = read(&counter(&record(1234, 500, 499))).unwrap_err();
+		assert!(
+			err.contains("multiplexed") && err.contains("499 ns of the 500 ns"),
+			"{err}"
+		);
+		// On a CPU of another PMU, so it ran none of it.
+		assert!(read(&counter(&record(0, 500, 0))).is_err());
+	}
+
+	#[test]
+	fn a_short_read_fails() {
+		assert!(read(&counter(&record(1, 2, 2)[..16])).is_err());
+	}
 }

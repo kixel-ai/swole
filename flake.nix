@@ -119,6 +119,17 @@
                 valgrind
                 binutils
               ];
+            # The toolchain above shadows the Cargo shim `mbx setup` installs, so put the shim back
+            # in front: every build, and each fixture build a test runs through swole, then shares
+            # mbx's cache. `setup --status` names the shim on its first line; its exit code also
+            # covers unrelated setup, so only the shim existing decides. Hosts without mbx, such
+            # as CI's, keep the toolchain's cargo.
+            shellHook = ''
+              shim=$(mbx setup --status 2>/dev/null | sed -n '1s/.*: //p' || true)
+              if [ -x "$shim" ]; then
+                export PATH="$(dirname "$shim"):$PATH"
+              fi
+            '';
           };
           formatter = pkgs.nixfmt;
           checks.quest-tree = pkgs.runCommand "quest-tree" { nativeBuildInputs = [ quest-cli ]; } ''

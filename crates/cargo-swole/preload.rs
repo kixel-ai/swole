@@ -15,7 +15,7 @@
 #![no_std]
 // Built with `--cfg threads`, it counts the threads the process starts and nothing else, for a
 // process whose clock and randomness must stay the host's.
-#![cfg_attr(threads, allow(dead_code))]
+#![cfg_attr(threads, allow(dead_code, reason = "only the thread count is live"))]
 
 use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
@@ -659,6 +659,7 @@ fn set_timeout<R: PartialEq + From<i8>>(done: &R) -> bool {
 
 /// Defines glibc's waits whose deadline is absolute: `$clock` is the deadline's clock, a
 /// parameter's or a fixed one's, and `$expired` how the call says it timed out.
+#[cfg(not(threads))]
 macro_rules! until {
 	($(fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty, $clock:expr, $expired:expr;)*) => {$(
 		#[unsafe(no_mangle)]
@@ -999,6 +1000,7 @@ mod heap {
 	const HEADER: usize = 16;
 
 	#[repr(align(16))]
+	#[expect(dead_code, reason = "its bytes are reached through a pointer, never as a field")]
 	struct Arena([u8; ARENA]);
 
 	static BOOT: Shared<Arena> = Shared(UnsafeCell::new(Arena([0; ARENA])));
