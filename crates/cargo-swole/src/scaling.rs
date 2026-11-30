@@ -127,25 +127,50 @@ fn fit(points: &[(f64, f64)], floor: f64) -> Option<Class> {
 		.map(|(class, _, _)| class)
 }
 
-/// What `class` adds to the measure of `points` at their largest size, in its units; none for a
-/// class they do not grow as.
-fn growth(points: &[(f64, f64)], floor: f64, class: Class) -> f64 {
-	scores(points, floor)
-		.and_then(|scores| scores.into_iter().find(|&(found, ..)| found == class))
-		.map_or(0.0, |(.., b)| b)
-}
-
-/// Whether a change from `before`'s class to `after`'s moves the measure: the greater class adds
-/// more at the largest size to the side that has it than the other side's curve has of it, by
-/// more than the noise. A fixed cost that grew or shrank moves a fit between the constant and
-/// a class by itself, which each side's own class would call a change.
-fn moved(before: &[(f64, f64)], after: &[(f64, f64)], floor: f64, (b, a): (Class, Class)) -> bool {
-	let (greater, more, less) = if a > b { (a, after, before) } else { (b, before, after) };
-	let top = more
+/// Whether one curve of `class`, with a fixed cost of its own on each side, explains both
+/// sweeps within `floor` of relative error: the same per-size cost, so a change between their
+/// classes is a fixed cost that grew or shrank, which moves a fit between the constant and a class
+/// by itself, and no change of scaling. Neither a fixed cost nor the growth may be negative.
+fn shared(before: &[(f64, f64)], after: &[(f64, f64)], floor: f64, class: Class) -> bool {
+	let top = before
 		.iter()
-		.fold((0.0f64, 0.0f64), |top, &(n, y)| if n > top.0 { (n, y) } else { top })
-		.1;
-	growth(more, floor, greater) - growth(less, floor, greater) > floor * top
+		.chain(after)
+		.map(|&(n, _)| class.growth(n))
+		.fold(0.0, f64::max);
+	if top <= 0.0 {
+		return false;
+	}
+	// Minimize Σ(1 − (a_side + b·g)/y)², the sides' fixed costs `a` solved out of the normal equations.
+	let sums = |points: &[(f64, f64)]| {
+		points.iter().fold((0.0, 0.0, 0.0, 0.0), |(uu, uv, u, v), &(n, y)| {
+			let (iu, iv) = (1.0 / y, class.growth(n) / top / y);
+			(uu + iu * iu, uv + iu * iv, u + iu, v + iv)
+		})
+	};
+	let ((s0, t0, r0, v0), (s1, t1, r1, v1)) = (sums(before), sums(after));
+	let vv: f64 = before
+		.iter()
+		.chain(after)
+		.map(|&(n, y)| (class.growth(n) / top / y).powi(2))
+		.sum();
+	let denom = vv - t0 * t0 / s0 - t1 * t1 / s1;
+	if denom <= 1e-12 * vv {
+		return false;
+	}
+	let b = (v0 + v1 - t0 * r0 / s0 - t1 * r1 / s1) / denom;
+	let (a0, a1) = ((r0 - t0 * b) / s0, (r1 - t1 * b) / s1);
+	if b <= 0.0 || a0 < 0.0 || a1 < 0.0 {
+		return false;
+	}
+	let rss: f64 = [(before, a0), (after, a1)]
+		.iter()
+		.flat_map(|&(points, a)| {
+			points
+				.iter()
+				.map(move |&(n, y)| (1.0 - (a + b * class.growth(n) / top) / y).powi(2))
+		})
+		.sum();
+	(rss / (before.len() + after.len()) as f64).sqrt() <= floor
 }
 
 /// The measures a sweep fits, as the name each is shown by and the names a benchmark may count
@@ -251,7 +276,7 @@ pub fn table(before: Option<&BTreeMap<String, Vec<Measure>>>, after: &BTreeMap<S
 		};
 	};
 	let base = sweeps(before);
-	let (mut rows, mut held, mut apart) = (String::new(), BTreeSet::new(), 0usize);
+	let (mut rows, mut held, mut apart) = (String::new(), BTreeSet::new(), BTreeSet::new());
 	let mut held_measures = 0usize;
 	for ((name, measure), after) in &head {
 		let Some(before) = base.get(&(*name, *measure)) else {
@@ -268,11 +293,11 @@ pub fn table(before: Option<&BTreeMap<String, Vec<Measure>>>, after: &BTreeMap<S
 			// Each fits alone, but their sizes no longer overlap enough to compare.
 			let (alone_b, alone_a) = (points(before, None), points(after, None));
 			if fit(&alone_b.0, noise(alone_b.1)).is_some() && fit(&alone_a.0, noise(alone_a.1)).is_some() {
-				apart += 1;
+				apart.insert(*name);
 			}
 			continue;
 		};
-		if a == b || !moved(&b_points, &a_points, floor, (b, a)) {
+		if a == b || shared(&b_points, &a_points, floor, a.max(b)) {
 			held.insert(*name);
 			held_measures += 1;
 			continue;
@@ -308,11 +333,11 @@ pub fn table(before: Option<&BTreeMap<String, Vec<Measure>>>, after: &BTreeMap<S
 		)
 		.expect("a String takes every write");
 	}
-	if apart > 0 {
+	if !apart.is_empty() {
 		write!(
 			out,
 			"\n{} share too few sizes with the base to compare.\n",
-			plural(apart, "sweep")
+			plural(apart.len(), "sweep")
 		)
 		.expect("a String takes every write");
 	}
@@ -511,6 +536,27 @@ mod tests {
 	}
 
 	#[test]
+	fn a_steeper_curve_is_a_change_though_it_costs_about_the_same_at_the_top() {
+		// Linear at 100 instructions a size against quadratic from a small fixed cost: the same
+		// count at the largest size, and no shared per-size cost to explain either.
+		let sizes = [100.0, 1_000.0, 10_000.0];
+		let linear = line("scan", &sizes, 0.0, 100.0);
+		let cases: Vec<(String, f64)> = sizes
+			.iter()
+			.map(|&n| (format!("scan[{n}]"), 6.0 + n * n / 100.0))
+			.collect();
+		let quadratic = measures(
+			&cases.iter().map(|(c, y)| (c.as_str(), *y)).collect::<Vec<_>>(),
+			"instructions",
+		);
+		let out = table(Some(&linear), &quadratic);
+		assert!(
+			out.contains("| scan | instructions | O(n) → O(n²) | regressed |"),
+			"{out}"
+		);
+	}
+
+	#[test]
 	fn compares_against_the_noise_of_the_noisier_side() {
 		// Counts a few percent apart are exact on one side and sampled on the other, with no change.
 		let sizes = [100.0, 1_000.0, 10_000.0];
@@ -527,8 +573,18 @@ mod tests {
 
 	#[test]
 	fn says_when_a_sweep_shares_too_few_sizes_with_its_base() {
-		let before = line("scan", &[100.0, 1_000.0, 10_000.0], 0.0, 1.0);
-		let after = line("scan", &[128.0, 2_048.0, 16_384.0], 0.0, 1.0);
+		let mut before = line("scan", &[100.0, 1_000.0, 10_000.0], 0.0, 1.0);
+		let mut after = line("scan", &[128.0, 2_048.0, 16_384.0], 0.0, 1.0);
+		// A benchmark's two measures are one sweep.
+		for side in [&mut before, &mut after] {
+			for measures in side.values_mut() {
+				measures.push(Measure::new(
+					crate::callgrind::ESTIMATED,
+					5.0 * measures[0].value,
+					"cycles",
+				));
+			}
+		}
 		assert_eq!(
 			table(Some(&before), &after),
 			"\n1 sweep share too few sizes with the base to compare.\n"
