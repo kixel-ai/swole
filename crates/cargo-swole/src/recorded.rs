@@ -140,7 +140,7 @@ fn per_call<'a>(samples: impl Iterator<Item = &'a Totals> + Clone, iterations: u
 }
 
 /// One side's recorded counts a call over its timed `samples`, each the median of the samples
-/// with its 95% interval, since native counts can move.
+/// with its interval at [`ALPHA`], since native counts can move.
 pub fn side<'a>(samples: impl Iterator<Item = &'a Totals> + Clone, iterations: u64) -> Vec<Measure> {
 	per_call(samples, iterations)
 		.into_iter()
@@ -156,7 +156,7 @@ pub fn side<'a>(samples: impl Iterator<Item = &'a Totals> + Clone, iterations: u
 
 /// The change of each counter both sides recorded over `pairs`, the base's first, as times pair,
 /// and, when each side's `throughput` declares the same unit, of its share of a byte or an item:
-/// the median of each pair's head over base with its 95% interval, or, where a base sample counted
+/// the median of each pair's head over base with its interval at [`ALPHA`], or, where a base sample counted
 /// none, the change of the sides' medians, marked within or beyond their intervals.
 pub fn paired(
 	pairs: &[(&Totals, &Totals)],

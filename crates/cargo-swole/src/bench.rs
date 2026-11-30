@@ -43,7 +43,13 @@ const MIN_SAMPLES: usize = 10;
 /// about a fraction of the median: 2%, below which a change is too small to gate on.
 const TIGHT: f64 = 0.02;
 
-/// How many times the samples are checked: at `MIN_SAMPLES` and at each doubling of that after.
+/// How long the first `MIN_SAMPLES` may take for a benchmark to be given more: ten samples leave an
+/// interval as wide as their range, so a benchmark whose ten take this long stops there rather than
+/// sample for three times as long to a range that is no tighter.
+const SLOW: Duration = Duration::from_secs(1);
+
+/// How many times the samples are tested: at `MIN_SAMPLES` and each doubling of that after, once
+/// they have taken the floor, so that a check before it tests nothing and spends none.
 const CHECKPOINTS: usize = 8;
 
 /// The significance each interval is computed at: the 5% of a 95% interval shared by every look
@@ -1208,15 +1214,20 @@ fn calibrate(sides: &mut [&mut dyn Side]) -> Result<u64, String> {
 /// Takes what `take` returns, each with the wall it took and its logarithm, a time's or a pair's
 /// ratio, until the interval around those logs' median is tight, or, when `apart`, leaves out no
 /// change, at a checkpoint after the floor, or until the cap or, short of that, the fewest samples.
+/// A sample of no time has a log that is not finite, which stops them for whoever reads the samples
+/// to refuse by the benchmark's name.
 fn until<T>(apart: bool, mut take: impl FnMut() -> Result<(T, Duration, f64), String>) -> Result<Vec<T>, String> {
 	let mut taken = Vec::new();
 	let mut logs = Vec::new();
 	let mut spent = Duration::ZERO;
-	let mut looks = 0;
+	let (mut looks, mut next) = (0, MIN_SAMPLES);
 	loop {
 		let (item, wall, log) = take()?;
 		spent += wall;
 		taken.push(item);
+		if !log.is_finite() {
+			return Ok(taken);
+		}
 		logs.push(log);
 		if taken.len() < MIN_SAMPLES {
 			continue;
@@ -1224,10 +1235,13 @@ fn until<T>(apart: bool, mut take: impl FnMut() -> Result<(T, Duration, f64), St
 		if spent >= CAP {
 			return Ok(taken);
 		}
-		if looks < CHECKPOINTS && taken.len() == MIN_SAMPLES << looks {
-			looks += 1;
-			if spent >= FLOOR && settled(&logs, apart) {
-				return Ok(taken);
+		if looks < CHECKPOINTS && taken.len() == next {
+			next *= 2;
+			if spent >= FLOOR {
+				looks += 1;
+				if settled(&logs, apart) || (taken.len() == MIN_SAMPLES && spent >= SLOW) {
+					return Ok(taken);
+				}
 			}
 		}
 	}
@@ -1245,7 +1259,7 @@ fn alone(side: &mut dyn Side) -> Result<(u64, Vec<Sample>), String> {
 	let iterations = calibrate(&mut [&mut *side])?;
 	let samples = until(false, || {
 		let sample = side.sample(iterations)?;
-		let log = per_iteration(iterations, sample.nanos)?.ln();
+		let log = (sample.nanos as f64 / iterations as f64).ln();
 		let wall = sample.wall;
 		Ok((sample, wall, log))
 	})?;
@@ -1264,7 +1278,7 @@ fn paired(base: &mut dyn Side, head: &mut dyn Side, coin: &mut Coin) -> Result<(
 			let h = head.sample(iterations)?;
 			(base.sample(iterations)?, h)
 		};
-		let log = (per_iteration(iterations, h.nanos)? / per_iteration(iterations, b.nanos)?).ln();
+		let log = (h.nanos as f64 / b.nanos as f64).ln();
 		let wall = b.wall + h.wall;
 		Ok(((b, h), wall, log))
 	})?;
@@ -1290,7 +1304,7 @@ impl Coin {
 	}
 }
 
-/// A median and a 95% confidence interval around it.
+/// A median and an interval around it, at the significance [`ALPHA`] gives each look at the samples.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Estimate {
 	pub value: f64,
@@ -1397,7 +1411,7 @@ impl Times {
 		})
 	}
 
-	/// Whether both sides have it and its 95% interval leaves out no change.
+	/// Whether both sides have it and its interval leaves out no change.
 	fn changed(&self) -> bool {
 		matches!(self, Self::Both { ratio, .. } if ratio.lower > 1.0 || ratio.upper < 1.0)
 	}
@@ -1429,15 +1443,12 @@ impl Times {
 /// Each sample's nanoseconds an iteration, refusing a sample that took none, whose ratio to
 /// another would be meaningless.
 fn each(iterations: u64, samples: impl Iterator<Item = u64>) -> Result<Vec<f64>, String> {
-	samples.map(|nanos| per_iteration(iterations, nanos)).collect()
-}
-
-/// One sample's nanoseconds an iteration.
-fn per_iteration(iterations: u64, nanos: u64) -> Result<f64, String> {
-	match nanos {
-		0 => Err(format!("a sample of {iterations} iterations took no time")),
-		nanos => Ok(nanos as f64 / iterations as f64),
-	}
+	samples
+		.map(|nanos| match nanos {
+			0 => Err(format!("a sample of {iterations} iterations took no time")),
+			nanos => Ok(nanos as f64 / iterations as f64),
+		})
+		.collect()
 }
 
 /// `nanos` in the unit that suits it.
@@ -2108,6 +2119,29 @@ mod tests {
 		let spent = wall(&pairs);
 		assert!(spent > Duration::from_secs(1), "{spent:?}");
 		assert!(spent >= CAP && spent < CAP + Duration::from_millis(5), "{spent:?}");
+	}
+
+	#[test]
+	fn stops_slow_pairs_at_the_first_check_rather_than_the_cap() {
+		let log = Default::default();
+		let mut base = Fake {
+			name: "base",
+			nanos: |_| 100_000_000,
+			step: 0,
+			log: &log,
+		};
+		// A ratio no tighter than the ten pairs' range, which is wide.
+		let mut head = Fake {
+			name: "head",
+			nanos: |index| 100_000_000 + 30_000_000 * (index as u64 % 3),
+			step: 0,
+			log: &log,
+		};
+		let mut coin = Coin(0x9e37_79b9_7f4a_7c15);
+		let (_, pairs) = paired(&mut base, &mut head, &mut coin).unwrap();
+		// Ten of them take over the 1 s the fixed budget took, so more would only run to the cap.
+		assert_eq!(pairs.len(), MIN_SAMPLES);
+		assert!(wall(&pairs) >= SLOW);
 	}
 
 	#[test]
