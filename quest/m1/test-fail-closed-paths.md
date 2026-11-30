@@ -5,7 +5,7 @@
 Each path that fails a run instead of reporting an untrusted measurement has a test that triggers it, wherever the failure does not need a PMU or tracefs. The `tests` audit's 2026-11-29 coverage run found these untested:
 
 - `cores.rs` replay of a governor journal: the owner check before opening a journal and the owner re-check on the opened file (a journal another user owns must not be replayed), and the signal handler's restore.
-- `bench.rs` counting passes: a harness that threads in a timing pass but not its counting pass (`too_old`), and a counting pass whose throughput differs from timing's, missing included.
+- `bench.rs` counting passes: a counting pass whose throughput differs from timing's, missing included.
 - `heap.rs` `once`: a counting pass that exits non-zero, cannot start, or declares another throughput than the measuring pass.
 - `lib.rs` `one`: a job that should measure itself alone but measured others, and one that recorded counts of a benchmark Valgrind counted nothing of.
 
