@@ -658,7 +658,7 @@ mod linux {
 		pub fn during<T: Send>(&mut self, run: impl FnOnce() -> T + Send) -> Result<(T, Drained), String> {
 			let mut drained = Drained::default();
 			let fds: Vec<i32> = self.rings.iter().map(|ring| ring.fd().as_raw_fd()).collect();
-			let out = watch(&fds, run, || self.read(&mut drained))?;
+			let out = watch("a trace's", &fds, run, || self.read(&mut drained))?;
 			let lost = self.lost()?;
 			drained.lost = lost - self.lost;
 			self.lost = lost;
