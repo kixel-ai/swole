@@ -34,11 +34,12 @@ pub struct Samples {
 	user: HashMap<u64, u64>,
 	kernel: u64,
 	count: u64,
-	/// Samples the kernel dropped for want of room in a ring buffer.
+	/// Samples the PMU could not record, which the kernel reports as lost.
 	pub lost: u64,
 	/// How often the kernel stopped sampling for a while, since interrupts came too fast.
 	pub throttled: u64,
-	/// How often a drain found a ring buffer full, which may have dropped samples unsaid.
+	/// How often swole's reading fell behind: a drain found a ring buffer full, which may have
+	/// dropped samples unsaid, or the kernel reported samples dropped for want of room in one.
 	pub filled: u64,
 }
 
@@ -903,7 +904,8 @@ mod linux {
 						}
 						samples.count += 1;
 					}
-					PERF_RECORD_LOST => samples.lost += field(16)?,
+					// Written once room returns after a ring overflowed, so the reader fell behind.
+					PERF_RECORD_LOST => samples.filled += 1,
 					PERF_RECORD_LOST_SAMPLES => samples.lost += field(8)?,
 					PERF_RECORD_THROTTLE => samples.throttled += 1,
 					_ => {}
@@ -1064,7 +1066,9 @@ mod linux {
 			let spinner = std::thread::spawn(move || {
 				// SAFETY: asks the calling thread's ID alone.
 				tid.send(unsafe { gettid() }).unwrap();
-				wait.recv().unwrap();
+				if wait.recv().is_err() {
+					return;
+				}
 				// Spun to this thread's CPU time, which the clock samples, so a busy host that runs it
 				// less takes longer, not fewer samples.
 				while cpu_time() < Duration::from_millis(1200) {
@@ -1094,11 +1098,17 @@ mod linux {
 					0u64,
 				)
 			};
-			assert!(
-				fd >= 0,
-				"a software clock samples the process's own threads: {}",
-				std::io::Error::last_os_error()
-			);
+			if fd < 0 {
+				// A host that refuses perf events to a user, as a hosted runner or a container does.
+				let err = std::io::Error::last_os_error();
+				const REFUSED: [i32; 4] = [1, 2, 13, 38];
+				assert!(
+					err.raw_os_error().is_some_and(|errno| REFUSED.contains(&errno)),
+					"a software clock samples the process's own threads: {err}"
+				);
+				eprintln!("this host takes no perf events from a user, so no ring is read here: {err}");
+				return;
+			}
 			// SAFETY: the kernel returned a new descriptor, which nothing else owns.
 			let ring = Ring::map(unsafe { OwnedFd::from_raw_fd(fd as i32) }).unwrap();
 			let capacity = ring.size / MOST_RECORD;
