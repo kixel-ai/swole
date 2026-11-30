@@ -954,6 +954,7 @@ mod tests {
 			counts: names.iter().map(|(name, ir)| ((*name).to_owned(), *ir)).collect(),
 			spread: BTreeMap::new(),
 			threaded: BTreeSet::new(),
+			reused: BTreeSet::new(),
 			details: BTreeMap::new(),
 			functions: BTreeMap::new(),
 			sites: BTreeMap::new(),

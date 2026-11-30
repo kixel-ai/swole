@@ -194,12 +194,23 @@ impl Floors {
 			.filter(|name| !before.calibrated(name, head.counts[*name] as f64))
 			.cloned()
 			.collect();
-		let mut draws: BTreeMap<String, Vec<Vec<Measure>>> = exact
+		// A kept result with a floor counts no more: it is one of an earlier run's, so a draw beside it
+		// would refine the floor by a pair whose first count is stale, and the recount would spend
+		// what reusing it saved.
+		let refine: BTreeSet<String> = exact
+			.iter()
+			.filter(|name| fresh.contains(*name) || !head.reused.contains(*name))
+			.cloned()
+			.collect();
+		if refine.is_empty() {
+			return Ok(before);
+		}
+		let mut draws: BTreeMap<String, Vec<Vec<Measure>>> = refine
 			.iter()
 			.map(|name| (name.clone(), vec![shown[name].clone()]))
 			.collect();
 		for pass in 1..FIRST {
-			let names = if pass < AGAIN { &exact } else { &fresh };
+			let names = if pass < AGAIN { &refine } else { &fresh };
 			if names.is_empty() {
 				break;
 			}

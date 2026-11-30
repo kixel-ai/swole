@@ -470,6 +470,8 @@ pub(crate) struct Counts {
 	pub spread: BTreeMap<String, (u64, u64)>,
 	/// The benchmarks beside which the process had other threads.
 	pub threaded: BTreeSet<String>,
+	/// The benchmarks whose count is a kept result of an earlier run, not measured by this one.
+	pub reused: BTreeSet<String>,
 	/// Every measure of each benchmark, the headline's among them, each the median of its samples
 	/// with their least and most when it took several.
 	pub details: BTreeMap<String, Vec<Measure>>,
@@ -498,6 +500,7 @@ impl Counts {
 			counts: BTreeMap::new(),
 			spread: BTreeMap::new(),
 			threaded: BTreeSet::new(),
+			reused: BTreeSet::new(),
 			details: BTreeMap::new(),
 			functions: BTreeMap::new(),
 			sites: BTreeMap::new(),
@@ -897,8 +900,10 @@ pub(crate) fn measure_jobs(
 	let mut first: Vec<Vec<Found>> = Vec::new();
 	// What to keep of each fresh result, once every check of the run passes.
 	let mut kept: Vec<reuse::Prepared> = Vec::new();
+	let mut reused_names: BTreeSet<String> = BTreeSet::new();
 	for (hit, plan) in reused.iter_mut().zip(plans) {
 		if let Some(hit) = hit.take() {
+			reused_names.insert(hit.name.clone());
 			first.push(vec![hit]);
 			continue;
 		}
@@ -931,6 +936,7 @@ pub(crate) fn measure_jobs(
 		}
 	}
 	let mut counts = Counts::none(counter);
+	counts.reused = reused_names;
 	// Each count's benchmark and loaded libc, every round's, which one fingerprint must cover.
 	let mut libcs: Vec<(String, Option<String>)> = first
 		.iter()
