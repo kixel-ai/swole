@@ -15,7 +15,7 @@ use std::path::Path;
 /// The variable that tells a harness target how many counters swole opened on it.
 pub const COUNTERS: &str = "SWOLE_COUNTERS";
 
-/// The variable that has a harness target call its benchmark this many times, each call counted.
+/// The post-warm-up iteration count. The `swole calls` record gives the number the counters cover.
 pub const ITERATIONS: &str = "SWOLE_ITERATIONS";
 
 /// The variable that tells a harness target every thread inherits the counters swole opened.
@@ -31,19 +31,11 @@ pub const RUSAGE: &str = "swole rusage ";
 /// What a harness target prints before the name of a benchmark beside which it had another thread.
 pub const THREADED: &str = "swole threaded ";
 
-/// What a harness target prints before the name of a benchmark beside which it had no other
-/// thread; one too old to watch prints neither.
-const ALONE: &str = "swole alone ";
-
 /// What a harness target counting over iterations prints before how many calls its count covers.
 const CALLS: &str = "swole calls ";
 
 /// What a harness target prints before the loaded libc of the benchmark process.
 pub const LIBC: &str = "swole libc ";
-
-/// What a harness target prints, alone on a line, when it counts with counters every thread
-/// inherits as [`INHERIT`] asks; one too old to prints nothing, and would fail asked.
-pub const INHERITS: &str = "swole inherits";
 
 /// Where the kernel lists its PMUs.
 pub const PMUS: &str = "/sys/bus/event_source/devices";
@@ -966,14 +958,11 @@ pub struct Reading {
 	pub usage: Option<Usage>,
 	pub threaded: bool,
 	pub libc: Option<String>,
-	/// Whether its harness can count with counters every thread inherits.
-	pub inherits: bool,
 }
 
 /// What a harness target's output says each benchmark it counted with `counters` counters read.
 pub fn readings(stdout: &str, counters: usize) -> Result<Vec<Reading>, String> {
 	let threads = threads(stdout);
-	let inherits = stdout.lines().any(|line| line == INHERITS);
 	let mut usage = None;
 	let mut calls = None;
 	let mut libc = None;
@@ -1002,54 +991,41 @@ pub fn readings(stdout: &str, counters: usize) -> Result<Vec<Reading>, String> {
 			if values.len() != counters {
 				return Err(malformed());
 			}
-			// A harness that counts says whether another thread ran, unless a line the benchmark
-			// printed without a newline swallowed it, which must not pass for none having run.
-			let threaded = *threads.get(name).ok_or_else(|| {
-				format!(
-					"a harness target counted {name} but said neither {THREADED}nor {ALONE}of it: a line the benchmark \
-					 printed without a newline ran into it"
-				)
-			})?;
 			readings.push(Reading {
 				name: name.to_owned(),
 				values,
 				// Only its own benchmark's record, which a benchmark's own line cannot pass for.
 				calls: calls.take().filter(|&(of, _)| of == name).map(|(_, n)| n),
 				usage: usage.take(),
-				threaded,
+				threaded: threads.contains(name),
 				libc: libc.clone(),
-				inherits,
 			});
 		}
 	}
 	// A threaded case's harness reads no counters of the calling thread alone, which swole would
 	// discard, and says only that it was threaded.
-	for (name, &threaded) in &threads {
-		if threaded && !readings.iter().any(|reading| reading.name == *name) {
+	for name in &threads {
+		if !readings.iter().any(|reading| reading.name == *name) {
 			readings.push(Reading {
 				name: name.clone(),
 				values: Vec::new(),
 				calls: None,
 				usage: None,
-				threaded,
+				threaded: true,
 				libc: libc.clone(),
-				inherits,
 			});
 		}
 	}
 	Ok(readings)
 }
 
-/// Each benchmark a harness target's output says whether it had another thread beside, and
-/// what it says.
-pub fn threads(stdout: &str) -> std::collections::BTreeMap<String, bool> {
+/// Each benchmark a harness target's output says had another thread beside it, as every other ran
+/// alone.
+pub fn threads(stdout: &str) -> std::collections::BTreeSet<String> {
 	stdout
 		.lines()
-		.filter_map(|line| {
-			(line.strip_prefix(THREADED).map(|name| (name, true)))
-				.or_else(|| line.strip_prefix(ALONE).map(|name| (name, false)))
-		})
-		.map(|(name, threaded)| (name.to_owned(), threaded))
+		.filter_map(|line| line.strip_prefix(THREADED))
+		.map(str::to_owned)
 		.collect()
 }
 
@@ -1783,7 +1759,7 @@ mod tests {
 
 	#[test]
 	fn reads_what_a_harness_counted() {
-		let out = "swole libc glibc 2.44 (build-id 133180439d23)\nswole inherits\nswole threaded a.rs::g\nswole alone a.rs::f[1 2]\nswole rusage 1 2 3 4 5 6 7\nswole counted 4096 9 a.rs::f[1 2]\n\
+		let out = "swole libc glibc 2.44 (build-id 133180439d23)\nswole threaded a.rs::g\nswole rusage 1 2 3 4 5 6 7\nswole counted 4096 9 a.rs::f[1 2]\n\
 		           swole ran a.rs::f[1 2]\nown output\nswole calls 3 a.rs::g\nswole counted 12 0 a.rs::g\n";
 		let usage = Usage {
 			user_ns: 1,
@@ -1804,7 +1780,6 @@ mod tests {
 					usage: Some(usage),
 					threaded: false,
 					libc: Some("glibc 2.44 (build-id 133180439d23)".to_owned()),
-					inherits: true,
 				},
 				Reading {
 					name: "a.rs::g".to_owned(),
@@ -1813,7 +1788,6 @@ mod tests {
 					usage: None,
 					threaded: true,
 					libc: Some("glibc 2.44 (build-id 133180439d23)".to_owned()),
-					inherits: true,
 				}
 			]
 		);
@@ -1827,21 +1801,12 @@ mod tests {
 				usage: None,
 				threaded: true,
 				libc: Some("static".to_owned()),
-				inherits: false,
 			}]
 		);
-		// A thread record a fragment without a newline swallowed is no record.
-		assert!(readings("own outputswole threaded a.rs::f\nswole counted 1 2 a.rs::f\n", 2).is_err());
 		assert!(readings("swole counted 1 a.rs::f\n", 2).is_err());
-		assert!(
-			readings(
-				"swole alone a.rs::f\nswole calls 0 a.rs::f\nswole counted 1 2 a.rs::f\n",
-				2
-			)
-			.is_err()
-		);
+		assert!(readings("swole calls 0 a.rs::f\nswole counted 1 2 a.rs::f\n", 2).is_err());
 		// A count record of another name, such as a benchmark's own line, covers nothing.
-		let other = readings("swole alone a.rs::f\nswole calls 5 b\nswole counted 1 2 a.rs::f\n", 2).unwrap();
+		let other = readings("swole calls 5 b\nswole counted 1 2 a.rs::f\n", 2).unwrap();
 		assert_eq!(other[0].calls, None);
 		assert!(readings("swole counted x 1 a.rs::f\n", 2).is_err());
 		assert!(readings("swole counted 1 2\n", 2).is_err());

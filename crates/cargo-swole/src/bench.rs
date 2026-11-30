@@ -26,12 +26,38 @@ const SLICE: Duration = Duration::from_millis(1);
 /// built between calls take far longer than the calls.
 const WALL: Duration = Duration::from_millis(50);
 
-/// How long each benchmark's samples take in all, both sides of a pair together.
-const BUDGET: Duration = Duration::from_secs(1);
+/// How long a benchmark's samples take at least, both sides of a pair together, before an interval
+/// may stop them: long enough that drift or periodic load on the host still has a chance to show.
+const FLOOR: Duration = Duration::from_millis(100);
 
-/// The fewest samples, or pairs, a benchmark takes however long they take: enough for a 95%
-/// interval around their median that leaves out the extremes on each side.
+/// How long a benchmark's samples take at most, both sides of a pair together, however wide their
+/// interval is, so a noisy benchmark cannot stall a run.
+const CAP: Duration = Duration::from_secs(3);
+
+/// The fewest samples, or pairs, a benchmark takes however long they take, which the cap does not
+/// cut short: enough for [`ALPHA`]'s interval around their median to leave out the extremes on
+/// each side.
 const MIN_SAMPLES: usize = 10;
+
+/// How tight a median's interval must be to stop the samples, as half its width in logs, which is
+/// about a fraction of the median: 2%, below which a change is too small to gate on.
+const TIGHT: f64 = 0.02;
+
+/// How long the first `MIN_SAMPLES` may take for a benchmark to be given more: ten samples leave an
+/// interval as wide as their range, so a benchmark whose ten take this long stops there rather than
+/// sample for three times as long to a range that is no tighter.
+const SLOW: Duration = Duration::from_secs(1);
+
+/// How many times the samples are tested: at `MIN_SAMPLES` and each doubling of that after, once
+/// they have taken the floor, so that a check before it tests nothing and spends none.
+const CHECKPOINTS: usize = 8;
+
+/// The significance each interval is computed at: the 5% of a 95% interval shared by every look
+/// at the samples, one a checkpoint and one when the cap stops them, so that the interval at
+/// whichever look stops them, and every one a report prints, holds the median with 95% confidence
+/// or more however many looks came before it. A fixed interval peeked at after each sample would
+/// stop on a fluke far more often than 5%.
+pub(crate) const ALPHA: f64 = 0.05 / (CHECKPOINTS + 1) as f64;
 
 /// The most iterations one sample takes: a benchmark that runs these in under a slice does
 /// nothing the clock can see.
@@ -58,11 +84,6 @@ const PROFILE: &str = "SWOLE_PROFILE";
 /// brackets: `sample`, a sample's calls at once, `call`, each call alone, or `own`, each run of a
 /// benchmark that times itself.
 const PROFILES: &str = "swole profiles ";
-
-/// What a harness target prints, alone on a line, when its clock starts before a profile's events
-/// and stops after them, so all they record lies within its time. One too old to toggles them
-/// outside its clock, so a wait there would count in its trace but not its time.
-const INSIDE: &str = "swole profile inside clock";
 
 /// How much of its calls' time a profile of one side samples, some 5,000 samples' worth, as
 /// timing's median call took: the profile's own clock would add the toggles' syscalls.
@@ -227,6 +248,8 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let mut times = BTreeMap::new();
 	// Each benchmark's other measures, by side: the base's, then the head's.
 	let mut details: [BTreeMap<String, Vec<Measure>>; 2] = Default::default();
+	// The benchmarks each side returned its own time of, which is no wall-clock time to fit.
+	let mut own_timed: [BTreeSet<String>; 2] = Default::default();
 	// The size of the code each benchmark's executable holds, by side, which `--report` records.
 	let mut texts: [BTreeMap<String, u64>; 2] = Default::default();
 	let mut sizes: [crate::inspect::Texts; 2] = Default::default();
@@ -266,7 +289,8 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			});
 			// Every benchmark starts on the spread, so one that checks at setup that it may use the
 			// host's CPUs can, and narrows to the reserved CPU once its first call ran no other thread.
-			// A threaded one keeps the other cores, leased until it is timed and counted.
+			// A threaded one keeps the other cores, leased until it is timed and counted. The spread
+			// waits for a second CPU where other runs lease every other core, so it is never one.
 			let mut spreading = reservation
 				.as_ref()
 				.map(crate::cores::Reservation::spread)
@@ -275,7 +299,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 				.as_ref()
 				.map(|spread| spread.cpus.clone())
 				.or_else(|| exclusive.clone());
-			let (timed, iterations, used, timed_threaded, declared, own, cpus, inherits) = match (&base, &head) {
+			let (timed, iterations, used, timed_threaded, declared, own, cpus) = match (&base, &head) {
 				(Some(base), Some(head)) => {
 					let spawn = |cpus: Option<&[usize]>| -> Result<(Process, Process), String> {
 						Ok((
@@ -306,10 +330,11 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					libcs.push((format!("{name} (head)"), head.libc.take()));
 					let declared = [base.throughput, head.throughput];
 					let own = [base.own_timer, head.own_timer];
-					let inherits = [base.inherits, head.inherits];
 					base.finish()?;
 					head.finish()?;
 					let nanos: Vec<(u64, u64)> = pairs.iter().map(|(b, h)| (b.nanos, h.nanos)).collect();
+					// Before anything that needs the fewest samples, which a sample of no time cuts short.
+					let timed = Times::pairs(iterations, &nanos).map_err(|err| format!("{name}: {err}"))?;
 					let base_used = usage(pairs.iter().map(|(b, _)| b), iterations);
 					let head_used = usage(pairs.iter().map(|(_, h)| h), iterations);
 					// What each side recorded, beside what it used, and how each count changed by pair.
@@ -317,7 +342,6 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					let head_used = recorded(head_used, pairs.iter().map(|(_, h)| h), iterations);
 					let totals: Vec<_> = pairs.iter().map(|(b, h)| (&b.recorded, &h.recorded)).collect();
 					changes.insert(name.clone(), crate::recorded::paired(&totals, iterations, declared));
-					let timed = Times::pairs(iterations, &nanos).map_err(|err| format!("{name}: {err}"))?;
 					(
 						timed,
 						iterations,
@@ -326,7 +350,6 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						declared,
 						own,
 						cpus,
-						inherits,
 					)
 				}
 				(base, head) => {
@@ -354,7 +377,6 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					libcs.push((name.clone(), process.libc.take()));
 					let declared = process.throughput;
 					let own_timer = process.own_timer;
-					let inherits = process.inherits;
 					process.finish()?;
 					let nanos: Vec<u64> = samples.iter().map(|sample| sample.nanos).collect();
 					let timed = Times::alone(side, iterations, &nanos).map_err(|err| format!("{name}: {err}"))?;
@@ -383,7 +405,6 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 							[false, own_timer]
 						},
 						cpus,
-						[inherits; 2],
 					)
 				}
 			};
@@ -399,11 +420,6 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					saw_worker[i] = true;
 				}
 				let mut measures = match (perf, &preload) {
-					(Some(_), Some(_)) if timed_threaded[i] && !inherits[i] => {
-						eprintln!("{}", too_old(&job.label));
-						watched = false;
-						Vec::new()
-					}
 					(Some(perf), Some(preload)) => {
 						let (counted, count_libc) = count(
 							job,
@@ -418,26 +434,12 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 							&dir.join(side.name()),
 						)?;
 						libcs.push((format!("{name} ({} counters)", side.name()), count_libc));
-						match counted {
-							Counted::Measures { measures, every_thread } => {
-								if every_thread {
-									threaded.insert(name.clone());
-									every.insert(name.clone());
-									saw_worker[i] = true;
-								}
-								measures
-							}
-							Counted::Unwatched => {
-								watched = false;
-								Vec::new()
-							}
-							Counted::TooOld => {
-								threaded.insert(name.clone());
-								saw_worker[i] = true;
-								watched = false;
-								Vec::new()
-							}
+						if counted.every_thread {
+							threaded.insert(name.clone());
+							every.insert(name.clone());
+							saw_worker[i] = true;
 						}
+						counted.measures
 					}
 					_ => {
 						watched = false;
@@ -522,26 +524,24 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					)? {
 					// The `prctl`s that start and stop sampling around each call put kernel cycles
 					// of their own in each, which a side sampling a whole sample at once lacks.
-					// So do the clock's own reads in a side whose harness starts sampling outside them.
 					if base.0 != head.0 {
 						eprintln!(
 							"swole: {name}'s clock brackets each {} in the base and each {} in the head, so their samples \
 							 hold unlike harness work and name no functions",
 							base.0, head.0
 						);
-					} else if base.1 != head.1 {
-						eprintln!(
-							"swole: {name}'s samples hold its clock's reads in the {} alone, whose harness starts sampling \
-							 outside its clock, so they hold unlike harness work and name no functions",
-							if base.1 { "head" } else { "base" }
-						);
 					} else {
-						profiles.insert(name.clone(), [base.2, head.2]);
+						profiles.insert(name.clone(), [base.1, head.1]);
 					}
 				}
 			}
 			break (timed, declared, own, watched);
 		};
+		for (own, timed) in own.iter().zip(&mut own_timed) {
+			if *own {
+				timed.insert(name.clone());
+			}
+		}
 		// A paired rate changes as the work each call does over the paired time ratio, which the
 		// time's own change is, rather than as its sides' medians do.
 		if let (Times::Both { ratio, .. }, [Some(base), Some(head)]) = (&timed, declared)
@@ -604,6 +604,23 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		"{}",
 		metrics::details(paired.then_some(base_details), head_details, &changes, &pick)
 	);
+	// Each side's measures with its wall-clock time, which a sweep's scaling fits beside them.
+	let timed = |side: usize| {
+		let mut measures = details[side].clone();
+		for (name, times) in times.iter().filter(|(name, _)| !own_timed[side].contains(*name)) {
+			if let Some(time) = [times.base(), times.head()][side] {
+				measures
+					.entry(name.clone())
+					.or_default()
+					.push(Measure::new("time", time, UNIT));
+			}
+		}
+		measures
+	};
+	print!(
+		"{}",
+		crate::scaling::table(paired.then(|| timed(0)).as_ref(), &timed(1))
+	);
 	if let Some(sampling) = &sampling {
 		print!("{}", crate::profile::table(&profiles, pick.names(), sampling));
 	}
@@ -654,7 +671,8 @@ fn narrow(
 
 /// What the process used over `samples`, each a call's share of its sample's, user and system
 /// time sampled within the least and most one sample used, since the tick splits a sample's CPU
-/// time between them, the kernel's share of it, and how busy it kept the CPUs, when its harness
+/// time between them, leaving out a sample that used none of one, which the tick's split gives a
+/// short run's samples and a clock estimated over user time could not divide by, the kernel's share of it, and how busy it kept the CPUs, when its harness
 /// says what it used, and says over how long.
 fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Option<Vec<Measure>> {
 	let mut total = perf::Usage::default();
@@ -666,8 +684,12 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 		let used = sample.usage?;
 		total.add(&used);
 		count += 1;
-		user = (user.0.min(used.user_ns), user.1.max(used.user_ns));
-		system = (system.0.min(used.system_ns), system.1.max(used.system_ns));
+		if used.user_ns > 0 {
+			user = (user.0.min(used.user_ns), user.1.max(used.user_ns));
+		}
+		if used.system_ns > 0 {
+			system = (system.0.min(used.system_ns), system.1.max(used.system_ns));
+		}
 		pairs.push((used.user_ns, used.system_ns));
 		windows = windows.zip(sample.window).map(|(mut windows, window)| {
 			windows.push((used.user_ns + used.system_ns, window.as_nanos()));
@@ -679,13 +701,16 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 	}
 	let per = |ns: u64| ns as f64 / iterations as f64;
 	let mut measures = total.measures(count * iterations);
+	// Where no sample used any, there is no spread to leave one out of.
+	let ends = |(least, most): (u64, u64)| (if least == u64::MAX { 0 } else { least }, most);
 	for measure in &mut measures {
 		let (least, most) = match measure.name.as_str() {
-			"user time" => user,
-			"system time" => system,
+			"user time" => ends(user),
+			"system time" => ends(system),
 			_ => continue,
 		};
-		measure.spread = Some((per(least), per(most)));
+		// Held to the total's own mean, which the samples left out pull below their least.
+		measure.spread = Some((per(least).min(measure.value), per(most).max(measure.value)));
 	}
 	measures.extend(crate::diagnose::kernel_share(pairs));
 	// Over the harness's own wall clock, which none of swole's requests and replies add to.
@@ -707,15 +732,12 @@ fn recorded<'a>(
 	Some(used.into_iter().flatten().chain(recorded).collect())
 }
 
-/// What counting a benchmark found.
-enum Counted {
-	/// Each counter's share of a call: of the calling thread alone, or, when `every_thread`, of
-	/// every thread, the median of [`SAMPLES`] counts with their least and most.
-	Measures { measures: Vec<Measure>, every_thread: bool },
-	/// The job's harness is too old to count, or to say whether another thread ran.
-	Unwatched,
-	/// Another thread ran beside a call, and the job's harness is too old to count every thread.
-	TooOld,
+/// What counting a benchmark found: each counter's share of a call, of the calling thread alone,
+/// or, when `every_thread`, of every thread, the median of [`SAMPLES`] counts with their least and
+/// most.
+struct Counted {
+	measures: Vec<Measure>,
+	every_thread: bool,
 }
 
 /// How a benchmark's counter passes run.
@@ -742,14 +764,9 @@ fn count(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path) -> Result<(Cou
 		match passes(job, perf, how, dir, false)? {
 			Passes::Measures(measures, libc) => {
 				let every_thread = false;
-				return Ok((Counted::Measures { measures, every_thread }, libc));
+				return Ok((Counted { measures, every_thread }, libc));
 			}
-			Passes::Unwatched => return Ok((Counted::Unwatched, None)),
-			Passes::Threaded { inherits: true, .. } => {}
-			Passes::Threaded { inherits: false, libc } => {
-				eprintln!("{}", too_old(&job.label));
-				return Ok((Counted::TooOld, libc));
-			}
+			Passes::Threaded => {}
 		}
 	}
 	let mut rounds = Vec::new();
@@ -761,8 +778,7 @@ fn count(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path) -> Result<(Cou
 				rounds.push(measures);
 				libcs.push((label, libc));
 			}
-			Passes::Unwatched => return Ok((Counted::Unwatched, None)),
-			Passes::Threaded { .. } => unreachable!("counters every thread inherits count a threaded call"),
+			Passes::Threaded => unreachable!("counters every thread inherits count a threaded call"),
 		}
 	}
 	let libc = crate::fingerprint::require_single_libc(
@@ -771,20 +787,12 @@ fn count(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path) -> Result<(Cou
 	)?;
 	let measures = crate::summarize(&rounds).map_err(|err| format!("{}: {err}", job.label))?;
 	Ok((
-		Counted::Measures {
+		Counted {
 			measures,
 			every_thread: true,
 		},
 		libc,
 	))
-}
-
-/// Why `label`'s threaded benchmark has no counters: its harness is too old to count every thread,
-/// as a base from before swole could is, and the calling thread's would miss the others' work.
-fn too_old(label: &str) -> String {
-	format!(
-		"swole: {label}'s swole harness is too old to count every thread, so its threaded benchmark has no counters"
-	)
 }
 
 /// What `calls` took, at timing's median of `call` nanoseconds each.
@@ -808,10 +816,9 @@ struct Profiling<'a> {
 
 /// Profiles `job`'s benchmark as `how` says, its output under `dir`, in a timed process of its own
 /// whose clock starts and stops the sampling, so its samples take neither the time's nor the
-/// counters' place: what its clock brackets, whether its harness starts sampling inside its clock,
-/// and the profile. None when its harness is too old
-/// to, or the benchmark times itself, whose calls may hold work its time leaves out.
-fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Option<(String, bool, crate::profile::Profile)>, String> {
+/// counters' place: what its clock brackets, and the profile. None when the benchmark times itself,
+/// whose calls may hold work its time leaves out.
+fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Option<(String, crate::profile::Profile)>, String> {
 	#[cfg(target_os = "linux")]
 	{
 		let mut command = Process::command(job, Some(how.cpus), Some(how.preload))?;
@@ -820,12 +827,9 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Option<(String, bool
 		let mut process = Process::start(&job.label, command, dir)?;
 		let mut rings = armed.rings(process.child.id())?;
 		let Some(window) = process.profiles.take() else {
+			let failure = profiled_nothing(&job.label, &process.dir);
 			process.finish()?;
-			eprintln!(
-				"swole: {}'s swole harness is too old to profile, so its change names no functions",
-				job.label
-			);
-			return Ok(None);
+			return Err(failure);
 		};
 		if window == "own" {
 			process.finish()?;
@@ -848,7 +852,6 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Option<(String, bool
 		}
 		let path = format!("/proc/{}/maps", process.child.id());
 		let maps = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
-		let inside = process.inside;
 		process.finish()?;
 		// A sample missed is cycles no function holds, and the rest would claim them.
 		if samples.lost > 0 || samples.throttled > 0 {
@@ -887,7 +890,7 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Option<(String, bool
 				job.label
 			);
 		}
-		Ok(Some((window, inside, profile)))
+		Ok(Some((window, profile)))
 	}
 	#[cfg(not(target_os = "linux"))]
 	{
@@ -910,11 +913,19 @@ struct Tracing<'a> {
 	call: f64,
 }
 
+/// The failure of a harness target asked to profile that never said what its clock brackets.
+fn profiled_nothing(label: &str, dir: &Path) -> String {
+	format!(
+		"{label} printed no {}record though asked to profile; its output is in {}",
+		PROFILES,
+		dir.display()
+	)
+}
+
 /// Where `job`'s benchmark's threads wait off the CPU, as `how` says, its output under `dir`: a
 /// timed process of its own records its threads' context switches, wakeups, and futex calls while its clock
 /// runs, so the records take neither the time's nor the counters' place. A call's share of each
-/// wait, or none when its harness is too old to trace, or the benchmark times itself, whose calls
-/// may hold waits its time leaves out.
+/// wait, or none when the benchmark times itself, whose calls may hold waits its time leaves out.
 fn trace(job: &Job, how: Tracing, dir: &Path) -> Result<Vec<Measure>, String> {
 	#[cfg(target_os = "linux")]
 	{
@@ -929,34 +940,18 @@ fn trace(job: &Job, how: Tracing, dir: &Path) -> Result<Vec<Measure>, String> {
 		)?;
 		let mut process = Process::start(&job.label, command, dir)?;
 		let mut rings = crate::offcpu::Rings::new(how.tracing, armed.receive()?, process.child.id())?;
-		let window = process.profiles.take();
-		match window.as_deref() {
-			Some(window) if window != "own" && !process.inside => {
-				process.finish()?;
-				eprintln!(
-					"swole: {}'s swole harness is too old to trace inside its clock, so a wait outside its time \
-					 could count and it has no off-CPU waits",
-					job.label
-				);
-				return Ok(Vec::new());
-			}
-			None => {
-				process.finish()?;
-				eprintln!(
-					"swole: {}'s swole harness is too old to trace, so it has no off-CPU waits",
-					job.label
-				);
-				return Ok(Vec::new());
-			}
-			Some("own") => {
-				process.finish()?;
-				eprintln!(
-					"swole: {} times itself, so its calls could hold waits its time leaves out, and it has no off-CPU waits",
-					job.label
-				);
-				return Ok(Vec::new());
-			}
-			Some(_) => {}
+		let Some(window) = process.profiles.take() else {
+			let failure = profiled_nothing(&job.label, &process.dir);
+			process.finish()?;
+			return Err(failure);
+		};
+		if window == "own" {
+			process.finish()?;
+			eprintln!(
+				"swole: {} times itself, so its calls could hold waits its time leaves out, and it has no off-CPU waits",
+				job.label
+			);
+			return Ok(Vec::new());
 		}
 		// A call to warm up, which the trace drops with setup's.
 		rings.during(|| process.sample(1))?.0?;
@@ -981,11 +976,7 @@ fn trace(job: &Job, how: Tracing, dir: &Path) -> Result<Vec<Measure>, String> {
 			// Its clock times each call alone, or the whole sample, and a window the trace missed,
 			// as one a thread the benchmark moved off the traced CPUs opened, would hide its waits.
 			let waits = drained.waits();
-			let windows = if window.as_deref() == Some("call") {
-				iterations
-			} else {
-				1
-			};
+			let windows = if window == "call" { iterations } else { 1 };
 			if waits.windows != windows {
 				process.finish()?;
 				return Err(format!(
@@ -1023,11 +1014,8 @@ fn trace(job: &Job, how: Tracing, dir: &Path) -> Result<Vec<Measure>, String> {
 enum Passes {
 	/// Each counter's share of a call, and the benchmark's libc.
 	Measures(Vec<Measure>, Option<String>),
-	/// Another thread ran beside a call, whose work counters of the calling thread miss, and
-	/// whether the harness can count with counters every thread inherits, and the benchmark's libc.
-	Threaded { inherits: bool, libc: Option<String> },
-	/// The job's harness is too old to count.
-	Unwatched,
+	/// Another thread ran beside a call, whose work counters of the calling thread miss.
+	Threaded,
 }
 
 /// Counts each pass in its own process under `dir`. A single-threaded count repeats only the
@@ -1106,11 +1094,11 @@ fn passes(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path, every_thread:
 		let readings = perf::readings(&text, pass.len()).map_err(|err| format!("{}: {err}", job.label))?;
 		match readings.as_slice() {
 			[] => {
-				eprintln!(
-					"swole: {}'s swole harness is too old to count, so it has no counters",
-					job.label
-				);
-				return Ok(Passes::Unwatched);
+				return Err(format!(
+					"{} printed no count; its output is in {}",
+					job.label,
+					dir.display()
+				));
 			}
 			[reading] => {
 				let verified = reading
@@ -1120,17 +1108,17 @@ fn passes(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path, every_thread:
 					.transpose()?;
 				libcs.push((job.label.clone(), verified));
 				if reading.threaded && !every_thread {
-					// The passes so far miss the other thread's work, so only their libc is kept.
-					let libc = crate::fingerprint::require_single_libc(
-						libcs.iter().map(|(label, libc)| (label.as_str(), libc.as_deref())),
-						cfg!(target_os = "linux"),
-					)?;
-					let inherits = reading.inherits;
-					return Ok(Passes::Threaded { inherits, libc });
+					return Ok(Passes::Threaded);
 				}
-				// Over the calls the harness counted (stratified over the sample's iterations), or
-				// `iterations` for a harness too old to emit `swole calls`.
-				values[i].push((reading.values.clone(), reading.calls.unwrap_or(iterations)));
+				// Over the calls the harness counted, stratified over the sample's iterations.
+				let calls = reading.calls.ok_or_else(|| {
+					format!(
+						"{} counted over {iterations} iterations but never said how many calls; its output is in {}",
+						job.label,
+						dir.display()
+					)
+				})?;
+				values[i].push((reading.values.clone(), calls));
 			}
 			_ => {
 				return Err(format!(
@@ -1201,26 +1189,66 @@ fn calibrate(sides: &mut [&mut dyn Side]) -> Result<u64, String> {
 	}
 }
 
-/// Samples `side` alone until the budget is spent: the iterations each sample took, and each sample.
+/// Takes what `take` returns, each with the wall it took and its logarithm, a time's or a pair's
+/// ratio, until the interval around those logs' median is tight, or, when `apart`, leaves out no
+/// change, at a checkpoint after the floor, or until the cap or, short of that, the fewest samples.
+/// A sample of no time has a log that is not finite, which stops them for whoever reads the samples
+/// to refuse by the benchmark's name.
+fn until<T>(apart: bool, mut take: impl FnMut() -> Result<(T, Duration, f64), String>) -> Result<Vec<T>, String> {
+	let mut taken = Vec::new();
+	let mut logs = Vec::new();
+	let mut spent = Duration::ZERO;
+	let (mut looks, mut next) = (0, MIN_SAMPLES);
+	loop {
+		let (item, wall, log) = take()?;
+		spent += wall;
+		taken.push(item);
+		if !log.is_finite() {
+			return Ok(taken);
+		}
+		logs.push(log);
+		if taken.len() < MIN_SAMPLES {
+			continue;
+		}
+		if spent >= CAP {
+			return Ok(taken);
+		}
+		if looks < CHECKPOINTS && taken.len() == next {
+			next *= 2;
+			if spent >= FLOOR {
+				looks += 1;
+				if settled(&logs, apart) || (taken.len() == MIN_SAMPLES && spent >= SLOW) {
+					return Ok(taken);
+				}
+			}
+		}
+	}
+}
+
+/// Whether the interval around the median of `logs` is tight, or, when `apart`, leaves out zero.
+fn settled(logs: &[f64], apart: bool) -> bool {
+	let interval = Estimate::median(logs.to_vec(), ALPHA);
+	(apart && (interval.lower > 0.0 || interval.upper < 0.0)) || (interval.upper - interval.lower) / 2.0 <= TIGHT
+}
+
+/// Samples `side` alone until its time is known well enough: the iterations each sample took, and
+/// each sample.
 fn alone(side: &mut dyn Side) -> Result<(u64, Vec<Sample>), String> {
 	let iterations = calibrate(&mut [&mut *side])?;
-	let mut spent = Duration::ZERO;
-	let mut samples = Vec::new();
-	while samples.len() < MIN_SAMPLES || spent < BUDGET {
+	let samples = until(false, || {
 		let sample = side.sample(iterations)?;
-		spent += sample.wall;
-		samples.push(sample);
-	}
+		let log = (sample.nanos as f64 / iterations as f64).ln();
+		let wall = sample.wall;
+		Ok((sample, wall, log))
+	})?;
 	Ok((iterations, samples))
 }
 
-/// Samples `base` and `head` in pairs, in an order `coin` draws anew for each, until the budget is
-/// spent: the iterations each sample took, and each pair, the base's first.
+/// Samples `base` and `head` in pairs, in an order `coin` draws anew for each, until their change
+/// is known well enough: the iterations each sample took, and each pair, the base's first.
 fn paired(base: &mut dyn Side, head: &mut dyn Side, coin: &mut Coin) -> Result<(u64, Vec<(Sample, Sample)>), String> {
 	let iterations = calibrate(&mut [&mut *base, &mut *head])?;
-	let mut spent = Duration::ZERO;
-	let mut pairs = Vec::new();
-	while pairs.len() < MIN_SAMPLES || spent < BUDGET {
+	let pairs = until(true, || {
 		let (b, h) = if coin.flip() {
 			let b = base.sample(iterations)?;
 			(b, head.sample(iterations)?)
@@ -1228,9 +1256,10 @@ fn paired(base: &mut dyn Side, head: &mut dyn Side, coin: &mut Coin) -> Result<(
 			let h = head.sample(iterations)?;
 			(base.sample(iterations)?, h)
 		};
-		spent += b.wall + h.wall;
-		pairs.push((b, h));
-	}
+		let log = (h.nanos as f64 / b.nanos as f64).ln();
+		let wall = b.wall + h.wall;
+		Ok(((b, h), wall, log))
+	})?;
 	Ok((iterations, pairs))
 }
 
@@ -1253,7 +1282,7 @@ impl Coin {
 	}
 }
 
-/// A median and a 95% confidence interval around it.
+/// A median and an interval around it, at the significance [`ALPHA`] gives each look at the samples.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Estimate {
 	pub value: f64,
@@ -1262,10 +1291,10 @@ pub(crate) struct Estimate {
 }
 
 impl Estimate {
-	/// The median of `values` and a distribution-free 95% interval around it: the order statistics
-	/// that a binomial count of values below the median puts it between, which a few samples a
-	/// spike of load stretched cannot move.
-	pub(crate) fn median(mut values: Vec<f64>) -> Self {
+	/// The median of `values` and a distribution-free interval around it, with `alpha` the chance
+	/// it leaves the median out: the order statistics that a binomial count of values below the
+	/// median puts it between, which a few samples a spike of load stretched cannot move.
+	pub(crate) fn median(mut values: Vec<f64>, alpha: f64) -> Self {
 		values.sort_by(f64::total_cmp);
 		let n = values.len();
 		let value = if n % 2 == 1 {
@@ -1273,7 +1302,7 @@ impl Estimate {
 		} else {
 			(values[n / 2 - 1] + values[n / 2]) / 2.0
 		};
-		let k = rank(n);
+		let k = rank(n, alpha);
 		Self {
 			value,
 			lower: values[k - 1],
@@ -1290,22 +1319,23 @@ impl Estimate {
 	}
 }
 
-/// The largest `k` for which at most 2.5% of samples of `n` values put fewer than `k` below their
-/// median: the `k`th smallest and `k`th largest then hold the median with 95% confidence or more.
-fn rank(n: usize) -> usize {
+/// The largest `k` for which at most half of `alpha` of samples of `n` values put fewer than `k`
+/// below their median: the `k`th smallest and `k`th largest then hold the median with `1 - alpha`
+/// confidence or more.
+fn rank(n: usize, alpha: f64) -> usize {
 	// P(X <= j) for X ~ Binomial(n, 1/2), each term in logs so none underflows before it matters.
 	let mut log_term = -(n as f64) * std::f64::consts::LN_2;
 	let mut below = 0.0;
 	let mut k = 0;
 	for j in 0..n {
 		below += log_term.exp();
-		if below > 0.025 {
+		if below > alpha / 2.0 {
 			break;
 		}
 		k = j + 1;
 		log_term += ((n - j) as f64 / (j + 1) as f64).ln();
 	}
-	assert!(k > 0, "{n} samples are too few for a 95% interval");
+	assert!(k > 0, "{n} samples are too few for an interval of {alpha} significance");
 	k
 }
 
@@ -1339,7 +1369,7 @@ enum Times {
 impl Times {
 	/// The times of a benchmark one side has.
 	fn alone(side: Which, iterations: u64, samples: &[u64]) -> Result<Self, String> {
-		let time = Estimate::median(each(iterations, samples.iter().copied())?).value;
+		let time = Estimate::median(each(iterations, samples.iter().copied())?, ALPHA).value;
 		Ok(match side {
 			Which::Base => Self::Base(time),
 			Which::Head => Self::Head(time),
@@ -1353,13 +1383,13 @@ impl Times {
 		// Each pair's ratio, in logs, so a pair twice as slow weighs as one twice as fast.
 		let ratios = base.iter().zip(&head).map(|(b, h)| (h / b).ln()).collect();
 		Ok(Self::Both {
-			base: Estimate::median(base).value,
-			head: Estimate::median(head).value,
-			ratio: Estimate::median(ratios).map(f64::exp),
+			base: Estimate::median(base, ALPHA).value,
+			head: Estimate::median(head, ALPHA).value,
+			ratio: Estimate::median(ratios, ALPHA).map(f64::exp),
 		})
 	}
 
-	/// Whether both sides have it and its 95% interval leaves out no change.
+	/// Whether both sides have it and its interval leaves out no change.
 	fn changed(&self) -> bool {
 		matches!(self, Self::Both { ratio, .. } if ratio.lower > 1.0 || ratio.upper < 1.0)
 	}
@@ -1622,13 +1652,9 @@ struct Process {
 	throughput: Option<metrics::Throughput>,
 	/// Whether its benchmark returns its own time, which is not its calls' wall clock.
 	own_timer: bool,
-	/// Whether its harness can count with counters every thread inherits, as it says once.
-	inherits: bool,
 	/// What its clock brackets, when its harness starts and stops a profile's sampling with it,
 	/// as it says once.
 	profiles: Option<String>,
-	/// Whether its harness starts and stops a profile's events inside its clock, as it says once.
-	inside: bool,
 }
 
 impl Process {
@@ -1682,9 +1708,7 @@ impl Process {
 			libc: None,
 			throughput: None,
 			own_timer: false,
-			inherits: false,
 			profiles: None,
-			inside: false,
 		};
 		let first = process.sample(1)?;
 		process.threaded |= first.threaded;
@@ -1694,10 +1718,7 @@ impl Process {
 	/// Why the process stopped answering: how it exited, and where its output is.
 	fn failure(&mut self) -> String {
 		let status = match self.child.wait() {
-			// A harness from before timing runs the benchmark once and exits cleanly.
-			Ok(status) if status.success() => {
-				"it exited without timing, as a swole harness too old to time does".to_owned()
-			}
+			Ok(status) if status.success() => "it exited without timing".to_owned(),
 			Ok(status) => status.to_string(),
 			Err(e) => format!("cannot wait for it: {e}"),
 		};
@@ -1872,19 +1893,11 @@ impl Side for Process {
 				threaded = true;
 				continue;
 			}
-			if line.strip_suffix(b"\n") == Some(perf::INHERITS.as_bytes()) {
-				self.inherits = true;
-				continue;
-			}
 			if let Some(window) = line
 				.strip_prefix(PROFILES.as_bytes())
 				.and_then(|rest| rest.strip_suffix(b"\n"))
 			{
 				self.profiles = Some(String::from_utf8_lossy(window).into_owned());
-				continue;
-			}
-			if line.strip_suffix(b"\n") == Some(INSIDE.as_bytes()) {
-				self.inside = true;
 				continue;
 			}
 			self.log
@@ -1981,8 +1994,20 @@ mod tests {
 		assert!(calibrate(&mut [&mut nothing]).unwrap_err().contains("does nothing"));
 	}
 
+	/// A time of about a millisecond that a hash of `index` moves by up to half either way.
+	fn noisy(index: usize) -> u64 {
+		let hash = (index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+		let hash = (hash ^ (hash >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+		500_000 + (hash >> 40) % 1_000_000
+	}
+
+	/// The pairs' own wall, both sides together.
+	fn wall(pairs: &[(Sample, Sample)]) -> Duration {
+		pairs.iter().map(|(b, h)| b.wall + h.wall).sum()
+	}
+
 	#[test]
-	fn pairs_samples_in_both_orders_until_the_budget_is_spent() {
+	fn pairs_samples_in_both_orders_until_their_ratio_is_tight() {
 		let log = Default::default();
 		let mut base = Fake {
 			name: "base",
@@ -2000,8 +2025,9 @@ mod tests {
 		let mut coin = Coin(0x9e37_79b9_7f4a_7c15);
 		let (iterations, pairs) = paired(&mut base, &mut head, &mut coin).unwrap();
 		assert_eq!(iterations, 1);
-		// Each pair takes 2 ms, so 500 of them spend the budget.
-		assert_eq!(pairs.len(), 500);
+		// Each pair takes 2 ms, so the floor's 100 ms is 50 of them, and the first checkpoint
+		// after it, 80, stops them far short of the cap.
+		assert_eq!(pairs.len(), 80);
 		let log = log.borrow();
 		let measured = &log[log.len() - 2 * pairs.len()..];
 		let firsts: Vec<&str> = measured.chunks(2).map(|pair| pair[0].0).collect();
@@ -2009,6 +2035,74 @@ mod tests {
 		for pair in measured.chunks(2) {
 			assert_ne!(pair[0].0, pair[1].0, "a pair holds one sample of each side");
 		}
+	}
+
+	#[test]
+	fn stops_at_the_first_checkpoint_after_the_floor_once_a_change_is_clear() {
+		let log = Default::default();
+		let mut base = Fake {
+			name: "base",
+			nanos: |_| 1_000_000,
+			step: 0,
+			log: &log,
+		};
+		let mut head = Fake {
+			name: "head",
+			nanos: |index| 1_500_000 + 100_000 * (index as u64 % 3),
+			step: 0,
+			log: &log,
+		};
+		let mut coin = Coin(0x9e37_79b9_7f4a_7c15);
+		let (_, pairs) = paired(&mut base, &mut head, &mut coin).unwrap();
+		// Apart from no change at ten pairs, but those take 27 ms, short of the floor.
+		assert_eq!(pairs.len(), 40);
+		assert!(wall(&pairs) >= FLOOR);
+	}
+
+	#[test]
+	fn runs_a_borderline_ratio_up_to_the_cap() {
+		let log = Default::default();
+		let mut base = Fake {
+			name: "base",
+			nanos: |_| 1_000_000,
+			step: 0,
+			log: &log,
+		};
+		// Half as fast to half again as slow, with no change in the middle.
+		let mut head = Fake {
+			name: "head",
+			nanos: noisy,
+			step: 0,
+			log: &log,
+		};
+		let mut coin = Coin(0x9e37_79b9_7f4a_7c15);
+		let (_, pairs) = paired(&mut base, &mut head, &mut coin).unwrap();
+		let spent = wall(&pairs);
+		assert!(spent > Duration::from_secs(1), "{spent:?}");
+		assert!(spent >= CAP && spent < CAP + Duration::from_millis(5), "{spent:?}");
+	}
+
+	#[test]
+	fn stops_slow_pairs_at_the_first_check_rather_than_the_cap() {
+		let log = Default::default();
+		let mut base = Fake {
+			name: "base",
+			nanos: |_| 100_000_000,
+			step: 0,
+			log: &log,
+		};
+		// A ratio no tighter than the ten pairs' range, which is wide.
+		let mut head = Fake {
+			name: "head",
+			nanos: |index| 100_000_000 + 30_000_000 * (index as u64 % 3),
+			step: 0,
+			log: &log,
+		};
+		let mut coin = Coin(0x9e37_79b9_7f4a_7c15);
+		let (_, pairs) = paired(&mut base, &mut head, &mut coin).unwrap();
+		// Ten of them take over the 1 s the fixed budget took, so more would only run to the cap.
+		assert_eq!(pairs.len(), MIN_SAMPLES);
+		assert!(wall(&pairs) >= SLOW);
 	}
 
 	#[test]
@@ -2025,15 +2119,97 @@ mod tests {
 	}
 
 	#[test]
-	fn ranks_the_order_statistics_a_95_percent_interval_takes() {
+	fn times_a_steady_benchmark_alone_until_its_median_is_tight() {
+		let log = Default::default();
+		let mut steady = Fake {
+			name: "steady",
+			nanos: |_| 1_000_000,
+			step: 0,
+			log: &log,
+		};
+		let (_, samples) = alone(&mut steady).unwrap();
+		// 100 ms is a hundred samples, and the first checkpoint after it is 160.
+		assert_eq!(samples.len(), 160);
+		let mut rough = Fake {
+			name: "rough",
+			nanos: noisy,
+			step: 0,
+			log: &log,
+		};
+		let (_, samples) = alone(&mut rough).unwrap();
+		let spent: Duration = samples.iter().map(|sample| sample.wall).sum();
+		assert!(spent >= CAP, "{spent:?}");
+	}
+
+	#[test]
+	fn spreads_user_time_over_the_samples_that_used_any() {
+		let sample = |user_ns| Sample {
+			nanos: 1,
+			wall: Duration::from_millis(1),
+			usage: Some(perf::Usage {
+				user_ns,
+				system_ns: 3,
+				..Default::default()
+			}),
+			window: None,
+			threaded: false,
+			recorded: Vec::new(),
+		};
+		let samples = [sample(0), sample(4), sample(10)];
+		let measures = usage(samples.iter(), 1).unwrap();
+		let spread = |name: &str| measures.iter().find(|m| m.name == name).unwrap().spread;
+		// A sample the tick gave none of its user time bounds nothing a ratio over it could use.
+		assert_eq!(spread("user time"), Some((4.0, 10.0)));
+		let value = measures.iter().find(|m| m.name == "user time").unwrap().value;
+		assert!((4.0..=10.0).contains(&value), "{value}");
+		assert_eq!(spread("system time"), Some((3.0, 3.0)));
+		// The total's mean stays inside its own spread, where samples left out pull it below.
+		let mostly = [sample(0), sample(0), sample(9)];
+		let measures = usage(mostly.iter(), 1).unwrap();
+		let user = measures.iter().find(|m| m.name == "user time").unwrap();
+		assert_eq!((user.value, user.spread), (3.0, Some((3.0, 9.0))));
+		let none = [sample(0)];
+		let measures = usage(none.iter(), 1).unwrap();
+		assert_eq!(
+			measures.iter().find(|m| m.name == "user time").unwrap().spread,
+			Some((0.0, 0.0))
+		);
+	}
+
+	#[test]
+	fn rarely_stops_on_a_change_that_is_not_there() {
+		// A million-nanosecond sample whose ratio to its pair is as often above 1 as below it, a
+		// thousand runs over, each stopped by the same rule as a benchmark, which the checks along
+		// the way must not make more than 5% likely to find a change.
+		let mut state = 0x2545_f491_4f6c_dd1d_u64;
+		let mut found = 0;
+		for _ in 0..1000 {
+			let logs = until(true, || {
+				state ^= state << 13;
+				state ^= state >> 7;
+				state ^= state << 17;
+				let log = ((state >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 0.4;
+				Ok((log, Duration::from_millis(2), log))
+			})
+			.unwrap();
+			let interval = Estimate::median(logs, ALPHA);
+			found += (interval.lower > 0.0 || interval.upper < 0.0) as usize;
+		}
+		assert!(found <= 50, "{found} of 1000 runs found a change that was not there");
+	}
+
+	#[test]
+	fn ranks_the_order_statistics_an_interval_takes() {
 		// P(X <= 0) = 1/64 for six, P(X <= 1) = 11/1024 for ten, and for a hundred, P(X <= 39)
 		// is 1.8% and P(X <= 40) 2.8%.
-		assert_eq!(rank(6), 1);
-		assert_eq!(rank(10), 2);
-		assert_eq!(rank(100), 40);
+		assert_eq!(rank(6, 0.05), 1);
+		assert_eq!(rank(10, 0.05), 2);
+		assert_eq!(rank(100, 0.05), 40);
 		// Enough samples that their first terms underflow.
-		let k = rank(5000);
+		let k = rank(5000, 0.05);
 		assert!((2429..2432).contains(&k), "{k}");
+		// The fewest samples still give the interval every look is computed at one.
+		assert_eq!(rank(MIN_SAMPLES, ALPHA), 1);
 	}
 
 	#[test]
@@ -2041,7 +2217,7 @@ mod tests {
 		let mut values: Vec<f64> = (1..=10).map(f64::from).collect();
 		values[9] = 1e9;
 		assert_eq!(
-			Estimate::median(values),
+			Estimate::median(values, 0.05),
 			Estimate {
 				value: 5.5,
 				lower: 2.0,
