@@ -18,6 +18,8 @@ const MARGIN: f64 = 2.0;
 /// measures that vary between runs, which no fit can be more exact than.
 const EXACT: f64 = 0.01;
 const SAMPLED: f64 = 0.05;
+/// How many times `shared` narrows its search for a growth, each to two thirds of the range.
+const SEARCH: usize = 100;
 
 /// What a sweep's measure grows as with its size `n`, from the least to the most, so a greater
 /// class is a regression.
@@ -130,8 +132,11 @@ fn fit(points: &[(f64, f64)], floor: f64) -> Option<Class> {
 /// Whether one curve of `class`, with a fixed cost of its own on each side, explains each sweep
 /// within `floor` of relative error: the same per-size cost, so a change between their classes is a
 /// fixed cost that grew or shrank, which moves a fit between the constant and a class by itself,
-/// and no change of scaling. Neither a fixed cost nor the growth may be negative, so the fit is
-/// the best of those that leave either fixed cost at zero.
+/// and no change of scaling. Neither fixed cost nor the growth may be negative. For a growth `b`
+/// each side's best fixed cost is closed-form (its least squares, held at zero when that is
+/// negative), and each side's error is then convex in `b`, as is the greater of the two, so a
+/// bounded search over `b` finds the slope that serves both sweeps best, rather than the one that
+/// serves their pooled error best, which can leave one sweep outside the noise.
 fn shared(before: &[(f64, f64)], after: &[(f64, f64)], floor: f64, class: Class) -> bool {
 	let top = before
 		.iter()
@@ -142,42 +147,38 @@ fn shared(before: &[(f64, f64)], after: &[(f64, f64)], floor: f64, class: Class)
 		return false;
 	}
 	let shape = |n: f64| class.growth(n) / top;
-	// Minimize Σ(1 − (a_side + b·g)/y)², each free fixed cost `a` solved out of the normal equations.
+	// Each side's Σ(1/y)², Σ(shape/y)(1/y), Σ(1/y): the normal equations that solve its fixed cost.
 	let sums = |points: &[(f64, f64)]| {
-		points.iter().fold((0.0, 0.0, 0.0, 0.0), |(uu, uv, u, v), &(n, y)| {
+		points.iter().fold((0.0, 0.0, 0.0), |(uu, uv, u), &(n, y)| {
 			let (iu, iv) = (1.0 / y, shape(n) / y);
-			(uu + iu * iu, uv + iu * iv, u + iu, v + iv)
+			(uu + iu * iu, uv + iu * iv, u + iu)
 		})
 	};
-	let sides = [(before, sums(before)), (after, sums(after))];
-	let vv: f64 = before.iter().chain(after).map(|&(n, y)| (shape(n) / y).powi(2)).sum();
-	let error = |points: &[(f64, f64)], a: f64, b: f64| {
+	// The side's relative error at growth `b` with its best fixed cost.
+	let error = |points: &[(f64, f64)], (s, t, r): (f64, f64, f64), b: f64| {
+		let a = ((r - t * b) / s).max(0.0);
 		let rss: f64 = points
 			.iter()
 			.map(|&(n, y)| (1.0 - (a + b * shape(n)) / y).powi(2))
 			.sum();
 		(rss / points.len() as f64).sqrt()
 	};
-	[[true, true], [true, false], [false, true], [false, false]]
-		.into_iter()
-		.any(|free| {
-			let (mut num, mut denom) = (sides[0].1.3 + sides[1].1.3, vv);
-			for ((_, (s, t, r, _)), free) in sides.iter().zip(free) {
-				if free {
-					(num, denom) = (num - t * r / s, denom - t * t / s);
-				}
-			}
-			if denom <= 1e-12 * vv {
-				return false;
-			}
-			let b = num / denom;
-			let a = |side: usize| {
-				let (_, (s, t, r, _)) = sides[side];
-				if free[side] { (r - t * b) / s } else { 0.0 }
-			};
-			let (a0, a1) = (a(0), a(1));
-			b > 0.0 && a0 >= 0.0 && a1 >= 0.0 && error(before, a0, b) <= floor && error(after, a1, b) <= floor
-		})
+	let (sb, sa) = (sums(before), sums(after));
+	let worst = |b: f64| error(before, sb, b).max(error(after, sa, b));
+	// A growth past twice the largest count misses its own largest size by far more than any floor.
+	let (mut lo, mut hi) = (
+		0.0,
+		2.0 * before.iter().chain(after).map(|&(_, y)| y).fold(0.0, f64::max),
+	);
+	for _ in 0..SEARCH {
+		let (x, y) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+		if worst(x) <= worst(y) {
+			hi = y;
+		} else {
+			lo = x;
+		}
+	}
+	worst((lo + hi) / 2.0) <= floor
 }
 
 /// The measures a sweep fits, as the name each is shown by and the names a benchmark may count
@@ -592,6 +593,34 @@ mod tests {
 			out.contains("| scan | instructions | O(1) → O(log n) | regressed |"),
 			"{out}"
 		);
+	}
+
+	#[test]
+	fn a_slope_between_what_each_sweep_takes_is_no_change() {
+		// Flat at 100,000 against 122,300, 125,000, and 127,700 at sizes a logarithmic step apart: a
+		// slope that is neither's own, and that the pooled fit would not pick, keeps both within 1%.
+		let case = |sizes: [f64; 3], counts: [f64; 3]| {
+			let rows: Vec<(String, f64)> = sizes
+				.iter()
+				.zip(counts)
+				.map(|(n, y)| (format!("scan[{n}]"), y))
+				.collect();
+			measures(
+				&rows.iter().map(|(c, y)| (c.as_str(), *y)).collect::<Vec<_>>(),
+				"instructions",
+			)
+		};
+		let sizes = [127.0, 4_095.0, 131_071.0];
+		let (flat, grown) = (
+			case(sizes, [100_000.0; 3]),
+			case(sizes, [122_300.0, 125_000.0, 127_700.0]),
+		);
+		for (base, head) in [(&flat, &grown), (&grown, &flat)] {
+			assert_eq!(
+				table(Some(base), head),
+				"\n1 measure of 1 sweep of numeric args held their complexity class.\n"
+			);
+		}
 	}
 
 	#[test]
