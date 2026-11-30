@@ -106,6 +106,9 @@ pub struct Verdict {
 	pub note: Option<String>,
 }
 
+/// Each benchmark's measures as each count of the same code gave them.
+type Draws = BTreeMap<String, Vec<Vec<Measure>>>;
+
 /// The noise floors of one repository's benchmarks on one host fingerprint.
 #[derive(Clone, Default)]
 pub struct Floors {
@@ -170,7 +173,7 @@ impl Floors {
 	pub(crate) fn learn(
 		head: &Counts,
 		repo: &str,
-		mut again: impl FnMut(&BTreeSet<String>) -> Result<Counts, String>,
+		again: impl FnMut(&BTreeSet<String>) -> Result<Counts, String>,
 	) -> Result<Self, String> {
 		let mut before = Self::open(&head.fingerprint, repo)?;
 		before.series = head
@@ -178,6 +181,24 @@ impl Floors {
 			.keys()
 			.map(|name| (name.clone(), series(&head.label(name), name)))
 			.collect();
+		let Some(draws) = before.draw(head, again)? else {
+			return Ok(before);
+		};
+		// Read again under a lock, since other runs of this repository learn while this one counts.
+		let _lock = before.lock()?;
+		let mut floors = Self::open(&head.fingerprint, repo)?;
+		floors.series = before.series;
+		floors.record(&draws);
+		floors.save()?;
+		Ok(floors)
+	}
+
+	/// The draws `learn` records, none when no benchmark needs one.
+	fn draw(
+		&self,
+		head: &Counts,
+		mut again: impl FnMut(&BTreeSet<String>) -> Result<Counts, String>,
+	) -> Result<Option<Draws>, String> {
 		let shown = head.shown();
 		let exact: BTreeSet<String> = head
 			.counts
@@ -185,36 +206,43 @@ impl Floors {
 			.filter(|name| !head.spread.contains_key(*name))
 			.cloned()
 			.collect();
-		if exact.is_empty() {
-			return Ok(before);
-		}
-		// Those with no floor at their count's scale, which count the most.
+		// Those with no floor at their count's scale for each measure they count exactly, which
+		// count the most.
 		let fresh: BTreeSet<String> = exact
 			.iter()
-			.filter(|name| !before.calibrated(name, head.counts[*name] as f64))
+			.filter(|name| !self.calibrated(name, &shown[*name]))
 			.cloned()
 			.collect();
-		// A kept result with a floor counts no more: it is one of an earlier run's, so a draw beside it
-		// would refine the floor by a pair whose first count is stale, and the recount would spend
-		// what reusing it saved.
+		// A kept result with a floor for every measure counts no more: it is one of an earlier run's,
+		// so a draw beside it would refine the floor by a pair whose first count is stale, and the
+		// recount would spend what reusing it saved.
 		let refine: BTreeSet<String> = exact
 			.iter()
 			.filter(|name| fresh.contains(*name) || !head.reused.contains(*name))
 			.cloned()
 			.collect();
 		if refine.is_empty() {
-			return Ok(before);
+			return Ok(None);
 		}
-		let mut draws: BTreeMap<String, Vec<Vec<Measure>>> = refine
+		// A kept result that needs a floor is no draw of it, whose count may be of other code than
+		// the draws beside it, so all of its draws are fresh.
+		let mut draws: Draws = refine
 			.iter()
-			.map(|name| (name.clone(), vec![shown[name].clone()]))
+			.map(|name| {
+				let kept = head.reused.contains(name);
+				(name.clone(), if kept { Vec::new() } else { vec![shown[name].clone()] })
+			})
 			.collect();
-		for pass in 1..FIRST {
-			let names = if pass < AGAIN { &refine } else { &fresh };
+		loop {
+			let names: BTreeSet<String> = refine
+				.iter()
+				.filter(|name| draws[*name].len() < if fresh.contains(*name) { FIRST } else { AGAIN })
+				.cloned()
+				.collect();
 			if names.is_empty() {
 				break;
 			}
-			let next = again(names)?;
+			let next = again(&names)?;
 			if next.fingerprint != head.fingerprint {
 				return Err(format!(
 					"the working tree counted under fingerprint {} and then under {}: its counts do not compare",
@@ -227,21 +255,15 @@ impl Floors {
 						.to_owned(),
 				);
 			}
-			let again = next.shown();
-			for name in names {
+			let counted = next.shown();
+			for name in &names {
 				draws
 					.get_mut(name)
 					.expect("every name has a head draw")
-					.push(again[name].clone());
+					.push(counted[name].clone());
 			}
 		}
-		// Read again under a lock, since other runs of this repository learn while this one counts.
-		let _lock = before.lock()?;
-		let mut floors = Self::open(&head.fingerprint, repo)?;
-		floors.series = before.series;
-		floors.record(&draws);
-		floors.save()?;
-		Ok(floors)
+		Ok(Some(draws))
 	}
 
 	/// Holds the store's lock until the file it returns drops, so two runs, such as those of a
@@ -266,14 +288,18 @@ impl Floors {
 		self.benchmarks.get(self.series.get(name).map_or(name, String::as_str))
 	}
 
-	/// Whether `name` has a floor that stands for its headline at `at`.
-	fn calibrated(&self, name: &str, at: f64) -> bool {
-		self.floor(name, HEADLINE, at).is_some()
+	/// Whether `name` has a floor that stands for each of its `measures` that counted exactly, at
+	/// its value.
+	fn calibrated(&self, name: &str, measures: &[Measure]) -> bool {
+		measures
+			.iter()
+			.filter(|measure| measure.spread.is_none())
+			.all(|measure| self.floor(name, &measure.name, measure.value).is_some())
 	}
 
 	/// Records each benchmark's measures' spread across its `draws`, each from one count of the
 	/// same code.
-	fn record(&mut self, draws: &BTreeMap<String, Vec<Vec<Measure>>>) {
+	fn record(&mut self, draws: &Draws) {
 		self.run += 1;
 		for (name, passes) in draws {
 			let key = self.series.get(name).cloned().unwrap_or_else(|| name.clone());
@@ -527,6 +553,86 @@ mod tests {
 		let mut floors = Floors::default();
 		floors.record(&draws("b", counts));
 		floors
+	}
+
+	fn counted(measures: Vec<Measure>, reused: bool) -> Counts {
+		let value = measures[0].value as u64;
+		Counts {
+			fingerprint: "f".to_owned(),
+			host: String::new(),
+			counts: BTreeMap::from([("b".to_owned(), value)]),
+			spread: BTreeMap::new(),
+			threaded: BTreeSet::new(),
+			reused: if reused {
+				BTreeSet::from(["b".to_owned()])
+			} else {
+				BTreeSet::new()
+			},
+			details: BTreeMap::from([("b".to_owned(), measures)]),
+			functions: BTreeMap::new(),
+			sites: BTreeMap::new(),
+			throughput: BTreeMap::new(),
+			text: BTreeMap::new(),
+			env: BTreeMap::new(),
+			files: BTreeMap::new(),
+		}
+	}
+
+	/// What `draw` records and how many recounts it asked for, when each recount counts `fresh`.
+	fn drawn(floors: &Floors, head: &Counts, fresh: &[Measure]) -> Option<(Vec<Vec<Measure>>, usize)> {
+		let mut asked = 0;
+		let draws = floors
+			.draw(head, |_| {
+				asked += 1;
+				Ok(counted(fresh.to_vec(), false))
+			})
+			.unwrap()?;
+		Some((draws["b"].clone(), asked))
+	}
+
+	#[test]
+	fn a_kept_head_that_needs_a_floor_draws_all_eight_fresh() {
+		// The kept count is of an earlier run's code, so it is no draw beside the recounts.
+		let stale = [Measure::new(HEADLINE, 9000.0, "events")];
+		let (draws, asked) = drawn(
+			&Floors::default(),
+			&counted(stale.to_vec(), true),
+			&[Measure::new(HEADLINE, 1000.0, "events")],
+		)
+		.unwrap();
+		assert_eq!((draws.len(), asked), (FIRST, FIRST));
+		assert!(draws.iter().all(|draw| draw[0].value == 1000.0));
+		// A measured head is the first of the eight.
+		let (draws, asked) = drawn(
+			&Floors::default(),
+			&counted(stale.to_vec(), false),
+			&[Measure::new(HEADLINE, 1000.0, "events")],
+		)
+		.unwrap();
+		assert_eq!((draws.len(), asked, draws[0][0].value), (FIRST, FIRST - 1, 9000.0));
+	}
+
+	#[test]
+	fn a_kept_head_counts_no_more_only_with_a_floor_for_each_measure() {
+		let both = [
+			Measure::new(HEADLINE, 1000.0, "events"),
+			Measure::new("cycles:u", 2000.0, "events"),
+		];
+		let fresh = [
+			Measure::new(HEADLINE, 1000.0, "events"),
+			Measure::new("cycles:u", 2000.0, "events"),
+		];
+		let mut floors = Floors::default();
+		floors.record(&BTreeMap::from([("b".to_owned(), vec![both.to_vec(); FIRST])]));
+		assert!(drawn(&floors, &counted(both.to_vec(), true), &fresh).is_none());
+		// A floor for the headline alone does not stand for the other measure.
+		let mut headline = Floors::default();
+		headline.record(&BTreeMap::from([(
+			"b".to_owned(),
+			vec![vec![Measure::new(HEADLINE, 1000.0, "events")]; FIRST],
+		)]));
+		let (draws, _) = drawn(&headline, &counted(both.to_vec(), true), &fresh).unwrap();
+		assert_eq!(draws.len(), FIRST);
 	}
 
 	#[test]

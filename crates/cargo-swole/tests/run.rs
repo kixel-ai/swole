@@ -2018,19 +2018,13 @@ fn judges_a_quick_change_by_the_noise_it_learned_of_the_working_tree() {
 	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
 	let floor = &report["benchmarks"]["a/benches/x.rs::spin"]["noise"]["instructions:u"];
 	assert!(floor[0]["absolute"].as_f64().unwrap() < 100.0, "{report}");
-	// A second run reuses both sides' kept counts and still judges the change against the floor the
-	// first learned, counting nothing again: what it spares is what reusing was for.
-	let store = std::fs::read_dir(cache.join("swole/noise"))
-		.unwrap()
-		.map(|entry| entry.unwrap().path())
-		.find(|path| path.extension().is_some_and(|ext| ext == "json"))
-		.unwrap();
-	let learned = std::fs::read(&store).unwrap();
+	// A second run reuses both sides' kept counts and still judges the change against the floors the
+	// first learned. Whether it counts the working tree again depends on whether the kept count of
+	// every measure, a timing among them, lands in a scale some floor holds, which the host decides.
 	let out = run(&[]);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(out.status.success(), "{err}");
 	assert_eq!(err.matches("swole: reused 1 of 1").count(), 2, "{err}");
-	assert_eq!(std::fs::read(&store).unwrap(), learned, "{err}");
 	let table = String::from_utf8(out.stdout).unwrap();
 	let row = table
 		.lines()
