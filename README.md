@@ -857,7 +857,8 @@ from linear to quadratic; a note counts the measures that held and the sweeps wh
 longer overlap enough to compare. Both sides fit the sizes both ran, against the noise of the
 noisier, so neither a changed list of args nor a side that turned exact or sampled moves a class by
 itself. A class changes only when no one growth curve, with a fixed cost of its own on each side,
-explains both sides within the noise, so a fixed setup cost that grew or shrank is no change. The class is a fit of a few sizes, not a proof: sizes under a hundred, or
+explains both sides within the noise, so a fixed setup cost that grew or shrank is no change. A count that drops by one constant across a
+step in sizes, which no one curve reproduces, still shows as a change. The class is a fit of a few sizes, not a proof: sizes under a hundred, or
 a sweep of one order of magnitude, can fit a neighbor of the true class.
 
 ## Inspect
