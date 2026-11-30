@@ -122,6 +122,19 @@ fn prune(dir: &Path) -> Result<(), String> {
 	Ok(())
 }
 
+/// The directory Valgrind loads its tools and preloads from: `VALGRIND_LIB`, or where its launcher
+/// was built to look, beside it.
+fn valgrind_lib(launcher: &Path) -> Option<PathBuf> {
+	if let Some(lib) = std::env::var_os("VALGRIND_LIB") {
+		return Some(PathBuf::from(lib));
+	}
+	let prefix = launcher.parent()?.parent()?;
+	["libexec/valgrind", "lib/valgrind"]
+		.iter()
+		.map(|dir| prefix.join(dir))
+		.find(|dir| dir.join("callgrind-amd64-linux").is_file())
+}
+
 /// What the runner reuses results with: where records are kept, and what is common to every job.
 pub(crate) struct Reuse {
 	dir: PathBuf,
@@ -183,10 +196,27 @@ impl Reuse {
 			let valgrind = crate::valgrind_path()?
 				.canonicalize()
 				.map_err(|e| format!("cannot resolve valgrind: {e}"))?;
+			// The tool that counts and the preload that runs beside it, which a rebuild in the same
+			// directory changes without changing the launcher, its version, or any path.
+			let Some(lib) = valgrind_lib(&valgrind) else {
+				eprintln!("swole: results are not reused: cannot find valgrind's tool directory");
+				return Ok(None);
+			};
+			let mut tools = String::new();
+			for name in ["callgrind-amd64-linux", "vgpreload_core-amd64-linux.so"] {
+				let file = lib.join(name);
+				match hash_file(&file) {
+					Ok(hash) => tools += &format!(" {} {hash}", file.display()),
+					Err(e) => {
+						eprintln!("swole: results are not reused: cannot read {}: {e}", file.display());
+						return Ok(None);
+					}
+				}
+			}
 			common.insert(
 				"valgrind".to_owned(),
 				format!(
-					"{} {}",
+					"{} {}{tools}",
 					valgrind.display(),
 					hash_file(&valgrind).map_err(|e| format!("cannot read {}: {e}", valgrind.display()))?
 				),
@@ -197,9 +227,15 @@ impl Reuse {
 			"CPUs".to_owned(),
 			std::thread::available_parallelism().map_or(0, usize::from).to_string(),
 		);
+		// Reuse is an optimization: a directory it cannot keep records in is a run that measures.
 		let dir = crate::cache()?.join("results");
-		std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-		prune(&dir)?;
+		if let Err(e) = std::fs::create_dir_all(&dir) {
+			eprintln!("swole: results are not reused: cannot create {}: {e}", dir.display());
+			return Ok(None);
+		}
+		if let Err(e) = prune(&dir) {
+			eprintln!("swole: results are not pruned: {e}");
+		}
 		Ok(Some(Self {
 			dir,
 			mode: counter.mode().name(),
@@ -291,7 +327,12 @@ impl Reuse {
 			Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
 				return Ok(Lookup::Fresh("no kept result".to_owned(), Some(plan)));
 			}
-			Err(e) => return Err(format!("cannot read {}: {e}", plan.file.display())),
+			Err(e) => {
+				return Ok(Lookup::Fresh(
+					format!("cannot read {}: {e}", plan.file.display()),
+					Some(plan),
+				));
+			}
 		};
 		let record: Value = serde_json::from_str(&text)
 			.map_err(|e| format!("{} is not a record swole wrote: {e}; delete it", plan.file.display()))?;
@@ -503,8 +544,9 @@ fn interpreter(path: &Path) -> Result<Option<String>, String> {
 	let file = std::fs::File::open(path).map_err(read)?;
 	let mut header = [0u8; 64];
 	file.read_exact_at(&mut header, 0).map_err(|_| bad())?;
-	// ELF, 64-bit, little-endian.
-	if header[..4] != *b"\x7fELF" || header[4] != 2 || header[5] != 1 {
+	// ELF, 64-bit, little-endian,
+	// and x86-64 (EM_X86_64), whose open flags the observations below name.
+	if header[..4] != *b"\x7fELF" || header[4] != 2 || header[5] != 1 || header[18..20] != [62, 0] {
 		return Err(bad());
 	}
 	let le = |at: usize, len: usize| {
@@ -610,6 +652,12 @@ impl Entry {
 			},
 			"readlink" | "readlinkat" => Look::Link,
 			"realpath" => Look::Resolved,
+			"fork" | "posix_spawn" | "system" | "popen" | "socket" => {
+				return Err(format!(
+					"it called {}, whose output swole cannot observe again",
+					self.call
+				));
+			}
 			call => return Err(format!("{at} was read by {call}, which swole cannot observe again")),
 		})
 	}
