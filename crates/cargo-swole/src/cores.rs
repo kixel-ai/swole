@@ -78,23 +78,38 @@ impl Lease {
 	fn wait(dir: &Path, core: &[usize], eligible: &[usize]) -> Result<Self, String> {
 		let wait = Self(open(dir, core, "wait")?);
 		wait.publish(core, eligible)?;
-		if !setlk(&wait.0, F_WRLCK).map_err(|e| format!("cannot mark core {} waiting: {e}", core[0]))? {
-			return Err(format!(
-				"another run marks core {} waiting, which only its lease's holder does",
-				core[0]
-			));
-		}
+		wait.relock(core)?;
 		Ok(wait)
 	}
 
-	/// Replaces the cores a marker lists, which the length's trim after the write keeps whole.
+	/// Replaces the cores a waiting marker lists. The write and the trim after it are two calls
+	/// that tear the list between them, so the lock is dropped first and retaken after: a reader
+	/// trusts a list only where the lock covers it (see `holder`).
+	fn republish(&self, core: &[usize], eligible: &[usize]) -> Result<(), String> {
+		setlk(&self.0, F_UNLCK).map_err(|e| format!("cannot mark core {} waiting: {e}", core[0]))?;
+		self.publish(core, eligible)?;
+		self.relock(core)
+	}
+
+	fn relock(&self, core: &[usize]) -> Result<(), String> {
+		if setlk(&self.0, F_WRLCK).map_err(|e| format!("cannot mark core {} waiting: {e}", core[0]))? {
+			return Ok(());
+		}
+		Err(format!(
+			"another run marks core {} waiting, which only its lease's holder does",
+			core[0]
+		))
+	}
+
+	/// Writes the cores a marker lists, ended by `;`. One write replaces the list without a trim
+	/// after it, so a reader never lands between the two calls; whatever an older, longer list
+	/// leaves past the `;` is ignored.
 	fn publish(&self, core: &[usize], eligible: &[usize]) -> Result<(), String> {
 		use std::os::unix::fs::FileExt;
 		let list: Vec<String> = eligible.iter().map(usize::to_string).collect();
-		let list = list.join(" ");
+		let list = list.join(" ") + ";";
 		self.0
 			.write_all_at(list.as_bytes(), 0)
-			.and_then(|()| self.0.set_len(list.len() as u64))
 			.map_err(|e| format!("cannot mark core {} waiting: {e}", core[0]))
 	}
 }
@@ -201,7 +216,7 @@ impl Reservation {
 			if let Some(waiting) = &waiting
 				&& now != eligible
 			{
-				waiting.publish(&self.core, &now)?;
+				waiting.republish(&self.core, &now)?;
 			}
 			eligible = now;
 			if waiting.is_none() {
@@ -460,13 +475,18 @@ fn holder(dir: &Path, first: usize) -> Holder {
 	if locked_file(format!("core{first}")).is_none() {
 		return Holder::Free;
 	}
-	let Some(mut marker) = locked_file(format!("core{first}.wait")) else {
+	let Some(marker) = locked_file(format!("core{first}.wait")) else {
 		return Holder::Running;
 	};
-	let mut list = String::new();
-	if std::io::Read::read_to_string(&mut marker, &mut list).is_err() {
+	// One read call, since a rewrite between two would give a list that is neither. The list is
+	// what precedes the first `;`, and a marker without one has no list yet.
+	let mut buf = [0; 4096];
+	let Ok(len) = std::os::unix::fs::FileExt::read_at(&marker, &mut buf, 0) else {
 		return Holder::Running;
-	}
+	};
+	let Some(list) = String::from_utf8_lossy(&buf[..len]).split_once(';').map(|(list, _)| list.to_owned()) else {
+		return Holder::Running;
+	};
 	list.split_whitespace()
 		.map(str::parse)
 		.collect::<Result<_, _>>()
@@ -1087,6 +1107,36 @@ mod tests {
 		.unwrap();
 		let err = two.spread().err().unwrap();
 		assert!(err.contains("core 2 is the last of them"), "{err}");
+	}
+
+	#[test]
+	fn a_republished_marker_is_never_read_torn() {
+		let dir = scratch("marker-torn");
+		let leases = dir.join("leases");
+		shared(&leases).unwrap();
+		let _lease = Lease::take(&leases, &[1]).unwrap().unwrap();
+		let long = [10, 11, 12, 13, 14, 15];
+		let short = [7];
+		let wait = Lease::wait(&leases, &[1], &long).unwrap();
+		let done = std::sync::atomic::AtomicBool::new(false);
+		std::thread::scope(|scope| {
+			let reader = scope.spawn(|| {
+				while !done.load(std::sync::atomic::Ordering::Relaxed) {
+					match holder(&leases, 1) {
+						Holder::Waiting(list) => assert!(list == long || list == short, "torn: {list:?}"),
+						// The lock is down while the list is rewritten.
+						Holder::Running => {}
+						Holder::Free => panic!("the lease stayed held"),
+					}
+				}
+			});
+			for _ in 0..20_000 {
+				wait.republish(&[1], &short).unwrap();
+				wait.republish(&[1], &long).unwrap();
+			}
+			done.store(true, std::sync::atomic::Ordering::Relaxed);
+			reader.join().unwrap();
+		});
 	}
 
 	#[test]
