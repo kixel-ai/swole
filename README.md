@@ -37,6 +37,7 @@ swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] 
 swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
 swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
 swole inspect <benchmark> [<base>] [-- <cargo bench args>]
+swole bisect <good> <bad> [--mode quick|sim] [--benchmarks <file>] [--jobs <n>] [-- <cargo bench args>]
 swole list [-- <cargo bench args>]   # each benchmark's name a line, as --benchmarks reads them, none run
 swole fingerprint sim|quick|bench
 ```
@@ -68,8 +69,11 @@ otherwise the only flags. A Cargo config that sets its own, `build.rustflags` or
 the environment, or a `--config`,
 fails the run before anything builds: set `RUSTFLAGS` to the flags the build needs instead.
 Each target lists its benchmarks first: a harness target by evaluating their args without running
-a setup or a call (`SWOLE_LIST=1`, which a harness from before it ignores, running each once
-instead), one of CodSpeed's crates by running each once natively. Then each benchmark runs alone in
+a setup or a call (`SWOLE_LIST=1`), one of CodSpeed's crates by running each once natively.
+swole runs a harness target only when the `swole` it was built with, whose version its listing
+prints, comes from swole's own release, and the harness refuses a swole of any other, which passes
+its version in `SWOLE_VERSION`: either fails before measuring anything, naming both versions and
+how to align them, since what the two say to each other changes in any release. Then each benchmark runs alone in
 its own Valgrind process, through the harness's `SWOLE_BENCH` or CodSpeed's
 `CODSPEED_ISOLATED_BENCHMARK`. A target that runs no benchmark through either, such as one whose
 `#[bench]`es are all compiled out on the host or have empty args, a plain `main`, or one of CodSpeed's whose every benchmark
@@ -282,13 +286,17 @@ tunables, which mask features under the same CPU; so can another preload, whose 
 inside a count and whose seed and clock steer it; so can another simulated cache, and another
 cycle model moves the estimated cycles. So each run fingerprints its environment:
 the architecture, every CPUID leaf a probe reads under the same Valgrind, `GLIBC_TUNABLES` as
-the benchmarks inherit it, `valgrind --version`, the preload's bytes, and the
+the benchmarks inherit it, the benchmark processes' mapped libc (by ELF build ID),
+`valgrind --version`, the library directory Valgrind adds to the guest's
+`LD_PRELOAD`, the preload's bytes, and the
 [simulation](#simulated-cycles)'s options and cycle model, hashed into a label such as
 `x86_64-3059cd1d9e65`. The measure every count records names it, `instructions
 (x86_64-3059cd1d9e65)` and `estimated cycles (x86_64-3059cd1d9e65)`, so counts from two environments never share a Kixel Quest series, and
 a hardware change starts a new series instead of reading as a regression. `swole
-fingerprint sim` prints the label on stdout and its inputs on stderr. Beside it, each
-benchmark's series carry the hash of [what it reads](#what-a-benchmark-reads).
+fingerprint sim` prints the label for the probe's libc on stdout and its inputs on stderr.
+A measurement checks that its processes used the probed Valgrind library directory and
+loaded a single libc build, and prints the fingerprint for that build after counting.
+Each benchmark's series also carries the hash of [what it reads](#what-a-benchmark-reads).
 
 A native measure, `quick`'s count or `bench`'s time, follows the host's own CPU, and the
 counters it reads follow what the host lets swole count. So `quick` and `bench` fingerprint the
@@ -307,8 +315,8 @@ fingerprint the benchmark's mapped libc instead, and `bench` the governor it fou
 the run or recorded in `--out` / `--report`.
 
 Valgrind 3.27.1 on x86_64 presents one fixed Intel CPU, not the host's: an AMD Ryzen 9 9950X
-reads `GenuineIntel` family 6 model 0x3c, Haswell, through it. So hosts that support the
-same features share a fingerprint.
+reads `GenuineIntel` family 6 model 0x3c, Haswell, through it. Hosts that support the
+same features share a fingerprint when the other inputs match.
 
 The flake pins Valgrind: a nixpkgs bump that moves it fails evaluation until `flake.nix`'s
 version moves too, since a new Valgrind can count differently and starts new series.
@@ -329,7 +337,10 @@ one side's spread alone, it is marked `~` and gives no verdict. `sim` then names
 benchmark the details print, in their order, the three to five functions whose own cost moved it most, from the Callgrind profiles it already reads
 (the first run's, marked when the benchmark counts more than once), with a function one side's profile lacks
 marked, and then the [sites](#sites) behind each allocation change. `swole bench <base>` builds both sides in the same worktree and times
-them [paired](#bench). One directory
+them [paired](#bench). Both sides' harness targets must resolve `swole` to the runner's own
+release, as [What it counts](#what-it-counts) requires, so a base from before a `swole` upgrade
+fails the run; the notes below on a side whose harness predates a feature describe a runner and
+harness that once ran across releases. One directory
 counts both sides, so a path the build compiles in, such as a panic's location, is the same in
 each and moves neither count. The worktree sits outside the repository, so no
 `.cargo/config.toml` but each side's own configures its build, and is kept so its build stays
@@ -863,6 +874,32 @@ beside it says its costs can move.
 Every `--report` of `sim`, `quick`, and `bench` also records `text_bytes`, the size of the
 `.text` of the executable each benchmark ran in, by side, read after the run, so a regression
 in code size shows without inspecting.
+
+## Bisect
+
+`swole bisect <good> <bad>` finds the first commit that regressed a benchmark, in one command. It
+counts `<good>` and `<bad>` with every benchmark (or those `--benchmarks` lists), picks the headline
+that rose most past the spreads of both sides, a benchmark's instructions or, under `sim`, its
+estimated cycles, and halves the commits between them on `<bad>`'s first-parent history, counting
+only that benchmark at each midpoint. A midpoint within a quarter of the gap between the two sides' samples of either takes
+that side; one in the middle half, or whose samples reach into the other side's, fails the run,
+since a regression spread over several commits, or lost in noise, has no first one. The search
+assumes one good-to-bad transition: a regression, its revert, and its reintroduction can name the
+reintroduction. It prints the first bad commit and a table of every commit it counted, a sampled
+reading with its range.
+
+Each step checks its commit out in [compare](#compare)'s cached worktree under `~/.cache/swole`,
+so the caller's working tree, index, and stash are untouched and the build products of one step
+serve the next: a step recompiles what its commit changed, not the workspace. It counts as `sim`,
+exact across hosts that share a fingerprint, unless `--mode quick` asks for the faster native
+count, which takes each reading once; `quick` therefore counts the culprit and its predecessor a
+second time, shows the range of both counts, and fails unless both count as they did. `bench` is refused, since a wall clock is too
+noisy to halve a span by.
+
+It fails, naming the commit, when a midpoint does not build, lacks the benchmark, or counts under
+another fingerprint, and when `<good>` and `<bad>` count under two, `<good>` is not on `<bad>`'s
+first-parent history, or `<bad>` counts no more than `<good>`. It reads `--benchmarks` as every
+command does, a file of names, and takes neither `--out`, `--report`, nor `--allow-missing`.
 
 ## Output
 
