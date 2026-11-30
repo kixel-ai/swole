@@ -11,9 +11,7 @@ tree:
   third-party service in the loop. It replaces CodSpeed's runner over the benchmarks as they are
   written for it.
 - `swole quick`, an agent's local spot-check, counts them [natively](#quick), once each, with
-  the host's Linux perf counters, 20 to 50 times faster, comparable only on hosts like this one,
-  and exact for a call far shorter than the timer's tick, where an interrupt is unlikely; `sim`
-  is the mode that repeats exactly.
+  the host's Linux perf counters, 20 to 50 times faster, and comparable only on hosts like this one.
 - `swole bench`, what gates a release, [times](#bench) them by wall clock on any Linux or macOS host, alone or paired
   with a base commit's, beside what each process used and every perf counter the host's
   [capabilities](#capabilities) allow.
@@ -31,7 +29,16 @@ Three crates:
 - `cargo-swole`, the runner, installed as both `swole` and `cargo swole`.
 
 ```bash
-nix run github:kixel-ai/swole -- sim --out metrics.json   # or, without Nix:
+nix run github:kixel-ai/swole -- sim --out metrics.json
+# Install from the Git repository if using Cargo directly:
+cargo install --locked --git https://github.com/kixel-ai/swole cargo-swole
+```
+
+With a Cargo install, put Valgrind on `PATH` for `sim` and `inspect`, and `objdump` for
+`inspect`. Run `swole --help` for the installed runner's full command and option list.
+
+```text
+# Registry install (after the first crates.io release)
 cargo install --locked cargo-swole   # Valgrind from PATH
 swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
 swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
@@ -46,6 +53,9 @@ each change, as [Compare](#compare) says; `--out` is then `bench`'s alone, and `
 none's.
 
 `cargo swole <command>` is the same as `swole <command>`.
+
+`swole list` skips calls in swole harness targets. CodSpeed targets run their benchmarks
+during discovery, including when listing them.
 
 ## What it counts
 
@@ -408,10 +418,8 @@ median of the five, with their least and most, marked sampled (`~`). Each count 
 `prctl`s' own few dozen user-space instructions, a fixed cost, the same in every pass. A threaded
 benchmark counts within a few percent of Valgrind's every-thread count: the fixture's `handed`, a
 worker its setup started spinning 100,000 times, counts 406,045 natively against Valgrind's
-402,995 on an AMD Ryzen 9 9950X. A benchmark that runs no other thread keeps the exact, calling-thread
-path.
-So `quick` is exact for a call far shorter than the timer's tick, where an interrupt is
-unlikely, and `sim` is the mode that repeats exactly: each hardware interrupt that lands during a
+402,995 on an AMD Ryzen 9 9950X. A benchmark that runs no other thread keeps the calling-thread
+path. Very short calls are likely to repeat. Each hardware interrupt that lands during a
 call, the tick's or a device's, adds an instruction and a branch to its count, as x86's counters
 count the return to user space, so a call's count moves with how many interrupts it took, which
 a longer call takes more often. On one host, an Intel Core Ultra 7 270K Plus at `CONFIG_HZ=1000`, a 10 ms
@@ -540,8 +548,8 @@ The base's worktree stays locked until the last benchmark is timed.
 
 Times compare only on one kind of host, so the measure every time records names the native
 [fingerprint](#fingerprints), `time (x86_64-1a2b3c4d5e6f)`, in `ns` a call, so times from two
-kinds of CPU never share a Kixel Quest series. Instruction counts need no pairing, since load
-never moves them: timing is for what counts miss, such as syscalls, I/O, and contention.
+kinds of CPU never share a Kixel Quest series. Paired timings account for changes in load and
+include time spent on syscalls, I/O, and contention.
 
 Beside each time, `bench` reports what the process used over its samples, from `getrusage` on
 Linux and macOS: user and system CPU time, minor and major page faults, and voluntary and
@@ -802,7 +810,8 @@ does, each where the run took what it divides, into the details table and `--rep
 - `cycles/ref-cycles` in each ring, counted in one group over one window, which falls as the core
   throttles and rises with turbo; or, where the PMU counts no reference cycles, under `bench`, an
   `estimated clock:u` in GHz, the counted cycles over the timed process's user time, which also
-  holds what a sample ran between calls;
+  holds what a sample ran between calls. The estimate requires the user-time range to stay
+  above zero.
 - the top-down breakdown under `bench`, each a percentage of the dispatch slots: the first level's
   retiring, bad speculation, frontend bound, and backend bound, and the second level's split of
   each, heavy and light operations, branch mispredicts and machine clears, fetch latency and

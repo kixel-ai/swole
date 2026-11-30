@@ -3,6 +3,11 @@
 //!
 //! [swole]: https://github.com/kixel-ai/swole
 
+// Check the copyable README examples with the rest of the doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 
@@ -90,7 +95,7 @@ impl IntoIterator for Iterations {
 }
 
 /// The variable that, set to how many perf counters swole opened on the process before it ran
-/// the target, as `<hardware>+<software>`, has the one benchmark `SWOLE_BENCH` names count
+/// the target, as `<rdpmc>+<read>`, has the one benchmark `SWOLE_BENCH` names count
 /// its calls with them, and print what they counted.
 const COUNTERS: &str = "SWOLE_COUNTERS";
 
@@ -98,8 +103,8 @@ const COUNTERS: &str = "SWOLE_COUNTERS";
 /// inherits the counters swole opened, which `read()` alone then reads: a threaded benchmark's.
 const INHERIT: &str = "SWOLE_INHERIT";
 
-/// The variable that, beside `SWOLE_COUNTERS`, has the benchmark called this many times, each
-/// call counted, after the uncounted calls bench warms it up with, rather than once.
+/// How many calls follow the warm-up when set alongside `SWOLE_COUNTERS`. For a benchmark that
+/// times itself, this is the iteration count for its one measured call.
 const ITERATIONS: &str = "SWOLE_ITERATIONS";
 
 /// What a count with perf counters prints before each counter's value, in the order swole opened
@@ -431,8 +436,7 @@ fn same_release(runner: Option<std::ffi::OsString>) -> Result<(), String> {
 	))
 }
 
-/// The `hardware` and `software` perf counters swole opened on this process, which with
-/// `every_thread` every thread inherits.
+/// Opens the harness's readers for the counters swole passed, in `rdpmc` and `read` groups.
 #[cfg(target_os = "linux")]
 fn open((hardware, software): (usize, usize), every_thread: bool) -> Result<Counters, String> {
 	perf::preloaded()?;
@@ -637,8 +641,7 @@ fn serve(
 	recorded::check().map_err(|err| format!("{name}: {err}"))
 }
 
-/// The counts of hardware and software counters the variable `key` holds as
-/// `<hardware>+<software>`, when set, at least one counter in all.
+/// The counts of `rdpmc` and `read` counters in `key` as `<rdpmc>+<read>`, with at least one in all.
 fn split(key: &str) -> Result<Option<(usize, usize)>, String> {
 	let value = match std::env::var(key) {
 		Ok(value) => value,
@@ -650,7 +653,7 @@ fn split(key: &str) -> Result<Option<(usize, usize)>, String> {
 		.and_then(|(hardware, software)| Some((hardware.parse().ok()?, software.parse().ok()?)))
 		.filter(|&(hardware, software): &(usize, usize)| hardware + software > 0)
 		.map(Some)
-		.ok_or(format!("{key} is {value}, not <hardware>+<software> counters"))
+		.ok_or(format!("{key} is {value}, expected <rdpmc>+<read> counters"))
 }
 
 /// Each case of `benches` by its name. Every benchmark's args are evaluated here, once, and

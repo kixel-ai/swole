@@ -93,7 +93,7 @@ changed from it. <benchmark> is a name, or any part of one that names only one.
 
 Benchmarks are the Cargo workspace's, written with swole's harness, or for sim, CodSpeed's
 compatibility crates, unless --program names them. list builds them and prints each one's
-name a line, as --benchmarks reads them, without running any.
+name a line, as --benchmarks reads them. CodSpeed targets run their benchmarks to list them.
 
 options:
   --benchmarks <file>  measure only the benchmarks it names, one a line; any it names that no
@@ -102,7 +102,7 @@ options:
                        rest, failing only when none is there, as a bisect step needs (no <base>)
   --out <file>         write the headline measures as Kixel Quest's metrics.json: instructions
                        for quick, instructions and estimated cycles for sim, time for bench,
-                       each beside its heap allocations (sim and quick: no <base>)
+                       with heap allocations and recorded counts (sim and quick: no <base>)
   --report <file>      write every measure of every benchmark as JSON
   --all-details        print every measure of every benchmark, not only those that moved in a
                        suite of more than 10 (without a base, none moved)
