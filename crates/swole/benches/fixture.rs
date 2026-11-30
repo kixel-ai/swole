@@ -125,7 +125,7 @@ fn unstable(n: u64) -> u64 {
 }
 
 /// Spins `n` times on a thread of its own, which a count includes.
-#[bench(args = [1000, 100_000])]
+#[bench(args = [10_000, 100_000])]
 fn spawned(n: u64) -> u64 {
 	std::thread::spawn(move || spin(n)).join().unwrap()
 }
