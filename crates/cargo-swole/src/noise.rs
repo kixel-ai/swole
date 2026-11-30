@@ -618,6 +618,7 @@ mod tests {
 		let value = measures[0].value as u64;
 		Counts {
 			fingerprint: "f".to_owned(),
+			environment: "f".to_owned(),
 			host: String::new(),
 			counts: BTreeMap::from([("b".to_owned(), value)]),
 			spread: BTreeMap::new(),

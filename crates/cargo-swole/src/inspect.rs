@@ -1399,6 +1399,7 @@ mod tests {
 					command: Command::new("true"),
 					expect: Some(name.to_owned()),
 					codspeed: false,
+					rustflags: Default::default(),
 					build: Default::default(),
 					owned: Default::default(),
 				})
