@@ -345,16 +345,17 @@ fn pick(candidates: Vec<Candidate>) -> Option<Candidate> {
 	regressed.into_iter().max_by(|a, b| share(a).total_cmp(&share(b)))
 }
 
-/// Which side of the gap from `good` to `bad` a midpoint's `probe` falls on, none in the middle half
-/// of it, or where its samples reach into the other side's, where one commit's change cannot be told
-/// from several's or from noise.
+/// Which side of the gap between `good`'s samples and `bad`'s a midpoint's `probe` falls on, none in
+/// the middle half of it, or where its samples reach into the other side's, where one commit's change
+/// cannot be told from several's or from noise. The gap runs from the most `good` sampled to the
+/// least `bad` did, so each endpoint's own samples fit its side.
 fn classify(probe: Reading, good: Reading, bad: Reading) -> Option<Class> {
+	let gap = bad.least - good.most;
 	// Every sample must fall on the side's part of the gap, as one sample that does not could
 	// have been the other side's.
-	let share = |at: f64| (at - good.value) / (bad.value - good.value);
-	if share(probe.most) <= 0.25 && probe.most < bad.least {
+	if probe.most <= good.most + gap / 4.0 {
 		Some(Class::Good)
-	} else if share(probe.least) >= 0.75 && probe.least > good.most {
+	} else if probe.least >= bad.least - gap / 4.0 {
 		Some(Class::Bad)
 	} else {
 		None
@@ -437,6 +438,16 @@ mod tests {
 		let (good, bad) = (exact(100.0), exact(200.0));
 		assert_eq!(classify(sampled(105.0, 100.0, 195.0), good, bad), None);
 		assert_eq!(classify(sampled(105.0, 100.0, 120.0), good, bad), Some(Class::Good));
+	}
+
+	#[test]
+	fn fits_each_endpoints_own_samples_to_its_side() {
+		let (good, bad) = (sampled(100.0, 90.0, 130.0), sampled(200.0, 190.0, 210.0));
+		assert_eq!(classify(good, good, bad), Some(Class::Good));
+		assert_eq!(classify(bad, good, bad), Some(Class::Bad));
+		// The same samples again, as a quick confirmation repeats them.
+		assert_eq!(classify(sampled(101.0, 92.0, 129.0), good, bad), Some(Class::Good));
+		assert_eq!(classify(sampled(160.0, 150.0, 170.0), good, bad), None);
 	}
 
 	#[test]
