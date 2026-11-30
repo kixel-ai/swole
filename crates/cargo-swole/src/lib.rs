@@ -109,7 +109,7 @@ says quick. It assumes the history crosses from good to bad once.
 
 Benchmarks are the Cargo workspace's, written with swole's harness, or for sim, CodSpeed's
 compatibility crates, unless --program names them. list builds them and prints each one's
-name a line, as --benchmarks reads them, without running any.
+name a line, as --benchmarks reads them. CodSpeed targets run their benchmarks to list them.
 
 options:
   --benchmarks <file>  measure only the benchmarks it names, one a line; any it names that no
@@ -118,7 +118,7 @@ options:
                        rest, failing only when none is there, as a bisect step needs (no <base>)
   --out <file>         write the headline measures as Kixel Quest's metrics.json: instructions
                        for quick, instructions and estimated cycles for sim, time for bench,
-                       each beside its heap allocations (sim and quick: no <base>)
+                       with heap allocations and recorded counts (sim and quick: no <base>)
   --report <file>      write every measure of every benchmark as JSON
   --no-cache           measure every benchmark fresh, and keep nothing (quick and sim reuse a
                        result whose executable, libraries, launch, and everything its processes
