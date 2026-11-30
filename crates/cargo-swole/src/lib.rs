@@ -145,8 +145,11 @@ pub fn main() -> ExitCode {
 		return ExitCode::SUCCESS;
 	}
 	if args.first().map(String::as_str) == Some(test::GRANTED) {
-		// Returns only when it could not become the batch.
-		let err = test::granted(&args[1..]).unwrap_err();
+		// Returns only when it could not become the batch, which, like any program swole runs,
+		// gets none of the capabilities a wrapper raised.
+		let err = perf::drop_ambient()
+			.and_then(|()| test::granted(&args[1..]))
+			.unwrap_err();
 		eprintln!("swole: {err}");
 		return ExitCode::FAILURE;
 	}

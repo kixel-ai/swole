@@ -12,6 +12,10 @@ pub const MAX_KEPT: usize = 1024 * 1024;
 /// The line [`super::GRANTED`] prints once mbx grants a batch its core.
 pub const GRANTED: &str = "\u{1}swole: granted\u{1}";
 
+/// What starts the line `--cross`'s runner prints once the test binary ended, before its exit
+/// code and a closing `\u{1}`: Cargo under cross exits 101 for a crash too.
+pub const EXITED: &str = "\u{1}swole: exited ";
+
 /// How a test that ran ended.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Status {
@@ -25,6 +29,8 @@ pub enum Status {
 pub enum Event {
 	/// mbx granted the batch its core, so the binary starts now.
 	Granted,
+	/// The test binary exited with this code, or a shell's 128 plus the signal that killed it.
+	Exited(i32),
 	/// libtest started, after the binary's start-up.
 	Running,
 	/// libtest summed up its run, its last line.
@@ -93,6 +99,14 @@ impl Parser {
 		let started = self.started.take();
 		if line == GRANTED {
 			events.push(Event::Granted);
+			return;
+		}
+		if let Some(code) = line
+			.strip_prefix(EXITED)
+			.and_then(|rest| rest.strip_suffix('\u{1}'))
+			.and_then(|code| code.parse().ok())
+		{
+			events.push(Event::Exited(code));
 			return;
 		}
 		if self.listing {
@@ -356,6 +370,10 @@ running 2 tests (shuffle seed: )
 		assert_eq!(
 			parser.feed(format!("{GRANTED}\nrunning 1 test\n").as_bytes()),
 			[Event::Granted, Event::Running]
+		);
+		assert_eq!(
+			parser.feed(format!("test a ... \n{EXITED}134\u{1}\n").as_bytes()),
+			[started("a"), Event::Exited(134)]
 		);
 	}
 
