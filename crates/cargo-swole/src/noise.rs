@@ -1,7 +1,7 @@
 //! Each benchmark's noise floor on this host: how far two counts of the same code differ, learned
 //! by counting the working tree again, so a compare says how a change compares with it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
@@ -12,11 +12,11 @@ use crate::{Counts, Measure};
 /// The measure a compare's headline count is, which its change is judged by.
 pub const HEADLINE: &str = "instructions:u";
 
-/// How many counts of the working tree one run's A/A group holds, its own among them, when a
-/// benchmark has no floor yet: 28 pairs, enough that a count that repeated every time is exact.
+/// How many counts of the working tree one run's A/A group holds, its own among them, for a
+/// benchmark with no floor yet: 28 pairs, enough that a count that repeated every time is exact.
 const FIRST: usize = 8;
 
-/// How many counts one run's group holds once every benchmark has a floor: one more pair.
+/// How many counts one run's group holds for a benchmark that has a floor: one more pair.
 const AGAIN: usize = 2;
 
 /// The pairs a floor needs before it stands, so a count that matched in fewer matched by luck.
@@ -30,10 +30,8 @@ const WINDOW: u64 = 28;
 /// benchmarks that fit in half of it.
 const LIMIT: usize = 1 << 24;
 
-/// How far a count may stray from the mean of the group that learned its floor before the floor
-/// stops following it: a group's spread says how a count of that size varies, such as a few
-/// interrupts' instructions, which a count of another size varies by as much, and a count of the
-/// same size by the same fraction, so the floor scales with the count only within this factor.
+/// How far a change's mean may stray from a group's mean for the group to judge it: a spread
+/// learned at one count says nothing of a count far larger, where more varies, or far smaller.
 const SCALE: f64 = 2.0;
 
 /// The format of a store file, which a change to what it holds bumps.
@@ -65,12 +63,23 @@ impl Group {
 		(group.pairs > 0).then_some(group)
 	}
 
-	/// How far two counts differ when the first is `at`.
-	fn floor(&self, at: f64) -> f64 {
+	/// Whether the group judges a change whose mean is `at`: counts of one scale, within [`SCALE`]
+	/// of its own, or all zero beside a change from zero.
+	fn covers(&self, at: f64) -> bool {
+		let at = at.abs();
 		if self.mean == 0.0 || at == 0.0 {
-			return self.absolute;
+			return self.mean == 0.0 && at == 0.0;
 		}
-		self.absolute * (at.abs() / self.mean).clamp(1.0 / SCALE, SCALE)
+		(1.0 / SCALE..=SCALE).contains(&(at / self.mean))
+	}
+
+	/// `other`'s counts too, as if they were counted together: the larger spread, the mean of both
+	/// by their pairs.
+	fn merge(&mut self, other: Self) {
+		let pairs = (self.pairs + other.pairs) as f64;
+		self.mean = (self.mean * self.pairs as f64 + other.mean * other.pairs as f64) / pairs;
+		self.absolute = self.absolute.max(other.absolute);
+		self.pairs += other.pairs;
 	}
 }
 
@@ -97,7 +106,11 @@ pub struct Floors {
 	fingerprint: String,
 	repo: String,
 	run: u64,
+	/// Each benchmark's floors, by its series: its name and the label its counts carry, which
+	/// moves with what it reads of its environment.
 	benchmarks: BTreeMap<String, Entry>,
+	/// The series of each benchmark of the working tree this run counted.
+	series: BTreeMap<String, String>,
 }
 
 impl Floors {
@@ -142,89 +155,127 @@ impl Floors {
 		Ok(floors)
 	}
 
-	/// Counts the working tree again, as `again` does, as often as the benchmarks `head` counted
-	/// need to learn how much two counts of the same code differ, records each measure's spread
-	/// across its draws, and returns the floors of the repository `repo` on this host. A measure
-	/// sampled on any pass has its samples' spread as its own, so it learns none.
+	/// Counts the working tree again, as `again` does for the benchmarks it is given, as often as
+	/// each of the benchmarks `head` counted needs to learn how much two counts of the same code
+	/// differ, records each measure's spread across its draws, and returns the floors of the
+	/// repository `repo` on this host. A benchmark whose headline is sampled has its samples'
+	/// spread as its own, and so does a measure sampled on any pass, so each learns none.
 	pub(crate) fn learn(
 		head: &Counts,
 		repo: &str,
-		mut again: impl FnMut() -> Result<Counts, String>,
+		mut again: impl FnMut(&BTreeSet<String>) -> Result<Counts, String>,
 	) -> Result<Self, String> {
-		let before = Self::open(&head.fingerprint, repo)?;
-		// A benchmark whose headline is sampled is judged by its samples' spread, which no floor beside it
-		// would change.
-		let exact: Vec<&String> = head
+		let mut before = Self::open(&head.fingerprint, repo)?;
+		before.series = head
+			.counts
+			.keys()
+			.map(|name| (name.clone(), series(&head.label(name), name)))
+			.collect();
+		let shown = head.shown();
+		let exact: BTreeSet<String> = head
 			.counts
 			.keys()
 			.filter(|name| !head.spread.contains_key(*name))
+			.cloned()
 			.collect();
 		if exact.is_empty() {
 			return Ok(before);
 		}
-		let wanted = if exact.iter().all(|name| before.calibrated(name)) {
-			AGAIN
-		} else {
-			FIRST
-		};
-		let mut passes = vec![head.shown()];
-		for _ in 1..wanted {
-			let next = again()?;
+		// Those with no floor at their count's scale, which count the most.
+		let fresh: BTreeSet<String> = exact
+			.iter()
+			.filter(|name| !before.calibrated(name, head.counts[*name] as f64))
+			.cloned()
+			.collect();
+		let mut draws: BTreeMap<String, Vec<Vec<Measure>>> = exact
+			.iter()
+			.map(|name| (name.clone(), vec![shown[name].clone()]))
+			.collect();
+		for pass in 1..FIRST {
+			let names = if pass < AGAIN { &exact } else { &fresh };
+			if names.is_empty() {
+				break;
+			}
+			let next = again(names)?;
 			if next.fingerprint != head.fingerprint {
 				return Err(format!(
 					"the working tree counted under fingerprint {} and then under {}: its counts do not compare",
 					head.fingerprint, next.fingerprint
 				));
 			}
-			let shown = next.shown();
-			if shown.keys().ne(passes[0].keys()) {
+			if next.counts.keys().ne(names.iter()) {
 				return Err(
 					"the working tree counted other benchmarks the second time than the first: no noise floor learns from them"
 						.to_owned(),
 				);
 			}
-			passes.push(shown);
+			let again = next.shown();
+			for name in names {
+				draws
+					.get_mut(name)
+					.expect("every name has a head draw")
+					.push(again[name].clone());
+			}
 		}
-		// Read again now, since other runs of this host learn while this one counts.
+		// Read again under a lock, since other runs of this repository learn while this one counts.
+		let _lock = before.lock()?;
 		let mut floors = Self::open(&head.fingerprint, repo)?;
-		floors.record(&passes);
+		floors.series = before.series;
+		floors.record(&draws);
 		floors.save()?;
 		Ok(floors)
 	}
 
-	/// Whether `name` has a floor that stands.
-	fn calibrated(&self, name: &str) -> bool {
-		self.benchmarks.get(name).is_some_and(|entry| {
-			entry
-				.measures
-				.get(HEADLINE)
-				.is_some_and(|groups| groups.iter().map(|group| group.pairs).sum::<u64>() >= PAIRS)
-		})
+	/// Holds the store's lock until the file it returns drops, so two runs, such as those of a
+	/// repository's worktrees, never lose each other's groups.
+	fn lock(&self) -> Result<std::fs::File, String> {
+		let dir = self.path.parent().expect("a store lives in a directory");
+		std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+		let path = self.path.with_extension("lock");
+		let file = std::fs::File::create(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+		file.lock()
+			.map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+		Ok(file)
 	}
 
-	/// Records each benchmark's measures' spread across `passes`, each pass every benchmark's
-	/// measures from one count of the same code.
-	fn record(&mut self, passes: &[BTreeMap<String, Vec<Measure>>]) {
+	/// The entry of `name`'s series, when this run counted it.
+	fn entry(&self, name: &str) -> Option<&Entry> {
+		self.benchmarks.get(self.series.get(name).map_or(name, String::as_str))
+	}
+
+	/// Whether `name` has a floor that stands for its headline at `at`.
+	fn calibrated(&self, name: &str, at: f64) -> bool {
+		self.floor(name, HEADLINE, at).is_some()
+	}
+
+	/// Records each benchmark's measures' spread across its `draws`, each from one count of the
+	/// same code.
+	fn record(&mut self, draws: &BTreeMap<String, Vec<Vec<Measure>>>) {
 		self.run += 1;
-		for name in passes[0].keys() {
-			let entry = self.benchmarks.entry(name.clone()).or_default();
+		for (name, passes) in draws {
+			let key = self.series.get(name).cloned().unwrap_or_else(|| name.clone());
+			let entry = self.benchmarks.entry(key).or_default();
 			entry.last = self.run;
-			for measure in &passes[0][name] {
-				let draws: Option<Vec<f64>> = passes
+			for measure in &passes[0] {
+				let counts: Option<Vec<f64>> = passes
 					.iter()
 					.map(|pass| {
-						pass[name]
-							.iter()
+						pass.iter()
 							.find(|found| found.name == measure.name)
 							.filter(|found| found.spread.is_none())
 							.map(|found| found.value)
 					})
 					.collect();
-				let Some(group) = draws.as_deref().and_then(Group::new) else {
+				let Some(group) = counts.as_deref().and_then(Group::new) else {
 					continue;
 				};
 				let groups = entry.measures.entry(measure.name.clone()).or_default();
-				groups.push(group);
+				// Pairs of one scale pile into the newest group until it holds a window's, so a
+				// measure keeps few groups.
+				match groups.last_mut() {
+					Some(last) if last.pairs < WINDOW && last.covers(group.mean) => last.merge(group),
+					_ => groups.push(group),
+				}
 				while groups.len() > 1 && groups[1..].iter().map(|group| group.pairs).sum::<u64>() >= WINDOW {
 					groups.remove(0);
 				}
@@ -285,21 +336,24 @@ impl Floors {
 		.to_string()
 	}
 
-	/// How far two counts of `measure` of the benchmark `name` differ when the first is `at`, the
-	/// most two counts of the same code differed by: none where the benchmark has no floor that stands.
+	/// How far two counts of `measure` of the benchmark `name` differ when their mean is `at`: the
+	/// most two counts of the same code differed by in the groups of that scale, none where they
+	/// hold too few pairs to stand.
 	pub fn floor(&self, name: &str, measure: &str, at: f64) -> Option<f64> {
-		let groups = &self.benchmarks.get(name)?.measures.get(measure)?;
-		if groups.iter().map(|group| group.pairs).sum::<u64>() < PAIRS {
-			return None;
+		let groups = self.entry(name)?.measures.get(measure)?;
+		let (mut floor, mut pairs) = (0.0f64, 0);
+		for group in groups.iter().filter(|group| group.covers(at)) {
+			floor = floor.max(group.absolute);
+			pairs += group.pairs;
 		}
-		Some(groups.iter().fold(0.0, |floor: f64, group| floor.max(group.floor(at))))
+		(pairs >= PAIRS).then_some(floor)
 	}
 
-	/// What a change of `measure` of `name` from `base` to `head` says against the floor, when
-	/// there is one: a floor of zero, from a benchmark whose counts repeated exactly, flags any
-	/// change.
+	/// What a change of `measure` of `name` from `base` to `head` says against the floor at the
+	/// mean of the two, so a change reads the same either way round, when there is one: a floor of
+	/// zero, from a benchmark whose counts repeated exactly, flags any change.
 	pub fn verdict(&self, name: &str, measure: &str, base: f64, head: f64) -> Option<Verdict> {
-		let floor = self.floor(name, measure, base)?;
+		let floor = self.floor(name, measure, (base.abs() + head.abs()) / 2.0)?;
 		let delta = (head - base).abs();
 		if delta == 0.0 {
 			return Some(Verdict {
@@ -308,7 +362,7 @@ impl Floors {
 			});
 		}
 		let (moved, note) = if floor == 0.0 {
-			(true, "exact".to_owned())
+			(true, "no noise observed".to_owned())
 		} else if delta > floor {
 			(true, format!("{:.1}× noise", delta / floor))
 		} else {
@@ -320,30 +374,82 @@ impl Floors {
 		})
 	}
 
-	/// What a report records of the floors of the benchmark `name`: each measure's most two counts of
-	/// the same code differed by, and the mean of the counts that did, the most any recent group saw.
+	/// The verdict of each measure `head` has beside one of `base`'s, where both are exact and
+	/// the benchmark `name` has a floor for it.
+	fn verdicts<'a>(
+		&'a self,
+		name: &'a str,
+		base: &'a [Measure],
+		head: &'a [Measure],
+	) -> impl Iterator<Item = (&'a Measure, Verdict)> + 'a {
+		head.iter().filter_map(move |after| {
+			let before = base
+				.iter()
+				.find(|before| before.name == after.name && before.unit == after.unit)?;
+			if before.spread.is_some() || after.spread.is_some() {
+				return None;
+			}
+			Some((after, self.verdict(name, &after.name, before.value, after.value)?))
+		})
+	}
+
+	/// Whether any measure of `name` moved beyond its floor from `base` to `head`.
+	pub fn moved(&self, name: &str, base: &[Measure], head: &[Measure]) -> bool {
+		self.verdicts(name, base, head).any(|(_, verdict)| verdict.moved)
+	}
+
+	/// `head` with each measure that changed within its floor held at `base`'s value, so a likely
+	/// cause is read only from what moved.
+	pub fn settle(&self, name: &str, base: &[Measure], head: &[Measure]) -> Vec<Measure> {
+		let held: Vec<(&str, f64)> = self
+			.verdicts(name, base, head)
+			.filter(|(_, verdict)| !verdict.moved)
+			.filter_map(|(after, _)| {
+				let before = base.iter().find(|before| before.name == after.name)?;
+				Some((after.name.as_str(), before.value))
+			})
+			.collect();
+		head.iter()
+			.map(|after| {
+				let mut after = after.clone();
+				if let Some((_, value)) = held.iter().find(|(held, _)| *held == after.name) {
+					after.value = *value;
+				}
+				after
+			})
+			.collect()
+	}
+
+	/// What a report records of the floors of the benchmark `name`: each measure's groups, each its
+	/// most two counts of the same code differed by, the mean of the counts, and its pairs.
 	pub fn report(&self, name: &str) -> Option<Value> {
 		let measures: Map<String, Value> = self
-			.benchmarks
-			.get(name)?
+			.entry(name)?
 			.measures
 			.iter()
 			.filter(|(_, groups)| groups.iter().map(|group| group.pairs).sum::<u64>() >= PAIRS)
 			.map(|(measure, groups)| {
-				let most = |pick: fn(&Group) -> f64| groups.iter().map(pick).fold(0.0, f64::max);
-				(
-					measure.clone(),
-					json!({
-						"absolute": crate::metrics::number(most(|g| g.absolute)),
-						"mean": crate::metrics::number(most(|g| g.mean)),
-					}),
-				)
+				let groups: Vec<Value> = groups
+					.iter()
+					.map(|group| {
+						json!({
+							"absolute": crate::metrics::number(group.absolute),
+							"mean": crate::metrics::number(group.mean),
+							"pairs": group.pairs,
+						})
+					})
+					.collect();
+				(measure.clone(), groups.into())
 			})
 			.collect();
 		(!measures.is_empty()).then_some(Value::Object(measures))
 	}
 }
 
+/// What a benchmark's floors are kept under: its series label and its name.
+fn series(label: &str, name: &str) -> String {
+	format!("{label}\n{name}")
+}
 /// A store's run and benchmarks from its JSON, none for a malformed one.
 fn parse(value: &Value) -> Option<(u64, BTreeMap<String, Entry>)> {
 	let mut benchmarks = BTreeMap::new();
@@ -381,10 +487,17 @@ fn parse(value: &Value) -> Option<(u64, BTreeMap<String, Entry>)> {
 mod tests {
 	use super::*;
 
+	fn pass(value: f64) -> Vec<Measure> {
+		vec![Measure::new(HEADLINE, value, "events")]
+	}
+
+	fn draws(name: &str, counts: &[f64]) -> BTreeMap<String, Vec<Vec<Measure>>> {
+		BTreeMap::from([(name.to_owned(), counts.iter().map(|count| pass(*count)).collect())])
+	}
+
 	fn floors(counts: &[f64]) -> Floors {
 		let mut floors = Floors::default();
-		let pass = |value: f64| BTreeMap::from([("b".to_owned(), vec![Measure::new(HEADLINE, value, "events")])]);
-		floors.record(&counts.iter().map(|count| pass(*count)).collect::<Vec<_>>());
+		floors.record(&draws("b", counts));
 		floors
 	}
 
@@ -394,22 +507,30 @@ mod tests {
 		assert_eq!(floors.floor("b", HEADLINE, 4096.0), Some(0.0));
 		let verdict = floors.verdict("b", HEADLINE, 4096.0, 4097.0).unwrap();
 		assert!(verdict.moved);
-		assert_eq!(verdict.note.as_deref(), Some("exact"));
+		assert_eq!(verdict.note.as_deref(), Some("no noise observed"));
 		let same = floors.verdict("b", HEADLINE, 4096.0, 4096.0).unwrap();
 		assert_eq!((same.moved, same.note), (false, None));
 	}
 
 	#[test]
 	fn a_noisy_count_judges_a_change_by_its_spread() {
-		// No two differ by more than 8 of some 1000.
+		// No two differ by more than 8.
 		let floors = floors(&[1000.0, 1001.0, 1002.0, 1003.0, 1004.0, 1005.0, 1006.0, 1008.0]);
-		let floor = floors.floor("b", HEADLINE, 2000.0).unwrap();
-		assert!((floor - 2000.0 * 8.0 / 1004.0).abs() < 0.2, "{floor}");
-		let small = floors.verdict("b", HEADLINE, 2000.0, 2000.0 + floor / 2.0).unwrap();
+		assert_eq!(floors.floor("b", HEADLINE, 1000.0), Some(8.0));
+		let small = floors.verdict("b", HEADLINE, 1000.0, 1004.0).unwrap();
 		assert_eq!((small.moved, small.note.as_deref()), (false, Some("within noise")));
-		let big = floors.verdict("b", HEADLINE, 2000.0, 2000.0 + floor * 4.2).unwrap();
+		let big = floors.verdict("b", HEADLINE, 1000.0, 1034.0).unwrap();
 		assert!(big.moved);
-		assert!(big.note.unwrap().ends_with("× noise"));
+		assert_eq!(big.note.as_deref(), Some("4.2× noise"));
+	}
+
+	#[test]
+	fn a_change_reads_the_same_either_way_round() {
+		let floors = floors(&[10_000.0, 10_002.0, 10_000.0, 10_002.0, 10_000.0, 10_002.0]);
+		for (base, head) in [(10_000.0, 10_002.0), (10_002.0, 10_000.0)] {
+			let verdict = floors.verdict("b", HEADLINE, base, head).unwrap();
+			assert_eq!((verdict.moved, verdict.note.as_deref()), (false, Some("within noise")));
+		}
 	}
 
 	#[test]
@@ -420,39 +541,49 @@ mod tests {
 		let mut sampled = Measure::new(HEADLINE, 1.0, "events");
 		sampled.spread = Some((0.0, 2.0));
 		let mut floors = Floors::default();
-		floors.record(&vec![BTreeMap::from([("b".to_owned(), vec![sampled])]); 8]);
+		floors.record(&BTreeMap::from([("b".to_owned(), vec![vec![sampled]; 8])]));
 		assert_eq!(floors.floor("b", HEADLINE, 1.0), None);
 	}
 
 	#[test]
-	fn a_count_of_zero_has_only_an_absolute_floor() {
-		let floors = floors(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0]);
-		assert_eq!(floors.floor("b", HEADLINE, 0.0), Some(2.0));
-		assert!(floors.floor("b", HEADLINE, 10.0).unwrap() > 0.0);
+	fn a_group_judges_only_the_scale_it_learned() {
+		// Mostly zero beside a rare two: no floor for changes between counts in the thousands, and
+		// none for a rise from one to three, which it would double.
+		let small = floors(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0]);
+		assert_eq!(small.floor("b", HEADLINE, 0.0), None);
+		assert_eq!(small.floor("b", HEADLINE, 5000.0), None);
+		assert_eq!(small.verdict("b", HEADLINE, 1.0, 3.0), None);
+		assert_eq!(small.floor("b", HEADLINE, 0.25), Some(2.0));
+		// A group of all zeros judges a change between zeros only.
+		let zeros = floors(&[0.0; 8]);
+		assert_eq!(zeros.floor("b", HEADLINE, 0.0), Some(0.0));
+		assert_eq!(zeros.floor("b", HEADLINE, 1.0), None);
+		// Counts near 100 million cycles do not hold a change between one and three million.
+		let large = floors(&[90e6, 110e6, 100e6, 95e6, 105e6]);
+		assert_eq!(large.floor("b", HEADLINE, 100e6), Some(20e6));
+		assert_eq!(large.verdict("b", HEADLINE, 1e6, 3e6), None);
+		assert_eq!(large.floor("b", HEADLINE, 2e6), None);
 	}
 
 	#[test]
-	fn keeps_the_newest_groups_and_benchmarks() {
+	fn keeps_a_few_groups_of_the_newest_pairs() {
 		let mut floors = floors(&[1.0, 1000.0, 1.0, 1.0, 1.0]);
-		for _ in 0..5 {
-			floors.record(&vec![
-				BTreeMap::from([(
-					"b".to_owned(),
-					vec![Measure::new(HEADLINE, 7.0, "events")]
-				)]);
-				4
-			]);
+		assert_eq!(floors.floor("b", HEADLINE, 400.0), Some(999.0));
+		// A pair at a time of the same scale piles into one group, and the first ages out once the
+		// rest hold a window.
+		for _ in 0..WINDOW + 3 {
+			floors.record(&draws("b", &[7.0, 7.0]));
 		}
-		// The noisy group aged out.
 		assert_eq!(floors.floor("b", HEADLINE, 7.0), Some(0.0));
+		assert!(floors.benchmarks["b"].measures[HEADLINE].len() <= 3);
+		assert_eq!(floors.floor("b", HEADLINE, 400.0), None);
 	}
 
 	#[test]
 	fn a_save_keeps_the_newest_benchmarks_that_fit() {
 		let mut floors = Floors::default();
-		let pass = |name: &str| BTreeMap::from([(name.to_owned(), vec![Measure::new(HEADLINE, 7.0, "events")])]);
 		for index in 0..20 {
-			floors.record(&[pass(&format!("b{index:02}")), pass(&format!("b{index:02}"))]);
+			floors.record(&draws(&format!("b{index:02}"), &[7.0, 7.0]));
 		}
 		let whole: Value = serde_json::from_str(&floors.encode(usize::MAX)).unwrap();
 		assert_eq!(whole["benchmarks"].as_object().unwrap().len(), 20);
@@ -464,15 +595,16 @@ mod tests {
 	}
 
 	#[test]
-	fn a_floor_follows_a_count_only_within_the_scale_it_learned() {
-		// Mostly zero beside a rare two: its floor of two does not grow with a count in the thousands.
-		let floors = floors(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0]);
-		assert!(floors.floor("b", HEADLINE, 5000.0).unwrap() <= 4.0);
-		assert!(floors.verdict("b", HEADLINE, 5000.0, 12000.0).unwrap().moved);
-		// A count of a thousand with spread eight grows to twice that by a count of twice its size.
-		let floors = self::floors(&[1000.0, 1008.0, 1000.0, 1000.0, 1000.0]);
-		assert!((floors.floor("b", HEADLINE, 2000.0).unwrap() - 16.0).abs() < 0.2);
-		assert!((floors.floor("b", HEADLINE, 100000.0).unwrap() - 16.0).abs() < 0.2);
+	fn a_series_keeps_its_own_floors() {
+		let mut floors = Floors {
+			series: BTreeMap::from([("b".to_owned(), series("x86_64-aaaa", "b"))]),
+			..Floors::default()
+		};
+		floors.record(&draws("b", &[10.0, 12.0, 14.0, 16.0]));
+		assert_eq!(floors.floor("b", HEADLINE, 13.0), Some(6.0));
+		// The same benchmark under other variables is another series, with nothing learned.
+		floors.series = BTreeMap::from([("b".to_owned(), series("x86_64-aaaa-ia32cap", "b"))]);
+		assert_eq!(floors.floor("b", HEADLINE, 13.0), None);
 	}
 
 	#[test]
@@ -493,6 +625,8 @@ mod tests {
 		assert!(
 			parse(&json!({ "run": 1, "benchmarks": { "b": { "last": 1, "measures": { "m": [[1, 2]] } } } })).is_none()
 		);
+		let report = stored.report("b").unwrap();
+		assert_eq!(report[HEADLINE][0]["pairs"], 10);
 		std::fs::remove_dir_all(dir).unwrap();
 	}
 }

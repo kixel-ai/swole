@@ -69,8 +69,11 @@ otherwise the only flags. A Cargo config that sets its own, `build.rustflags` or
 the environment, or a `--config`,
 fails the run before anything builds: set `RUSTFLAGS` to the flags the build needs instead.
 Each target lists its benchmarks first: a harness target by evaluating their args without running
-a setup or a call (`SWOLE_LIST=1`, which a harness from before it ignores, running each once
-instead), one of CodSpeed's crates by running each once natively. Then each benchmark runs alone in
+a setup or a call (`SWOLE_LIST=1`), one of CodSpeed's crates by running each once natively.
+swole runs a harness target only when the `swole` it was built with, whose version its listing
+prints, comes from swole's own release, and the harness refuses a swole of any other, which passes
+its version in `SWOLE_VERSION`: either fails before measuring anything, naming both versions and
+how to align them, since what the two say to each other changes in any release. Then each benchmark runs alone in
 its own Valgrind process, through the harness's `SWOLE_BENCH` or CodSpeed's
 `CODSPEED_ISOLATED_BENCHMARK`. A target that runs no benchmark through either, such as one whose
 `#[bench]`es are all compiled out on the host or have empty args, a plain `main`, or one of CodSpeed's whose every benchmark
@@ -283,13 +286,17 @@ tunables, which mask features under the same CPU; so can another preload, whose 
 inside a count and whose seed and clock steer it; so can another simulated cache, and another
 cycle model moves the estimated cycles. So each run fingerprints its environment:
 the architecture, every CPUID leaf a probe reads under the same Valgrind, `GLIBC_TUNABLES` as
-the benchmarks inherit it, `valgrind --version`, the preload's bytes, and the
+the benchmarks inherit it, the benchmark processes' mapped libc (by ELF build ID),
+`valgrind --version`, the library directory Valgrind adds to the guest's
+`LD_PRELOAD`, the preload's bytes, and the
 [simulation](#simulated-cycles)'s options and cycle model, hashed into a label such as
 `x86_64-3059cd1d9e65`. The measure every count records names it, `instructions
 (x86_64-3059cd1d9e65)` and `estimated cycles (x86_64-3059cd1d9e65)`, so counts from two environments never share a Kixel Quest series, and
 a hardware change starts a new series instead of reading as a regression. `swole
-fingerprint sim` prints the label on stdout and its inputs on stderr. Beside it, each
-benchmark's series carry the hash of [what it reads](#what-a-benchmark-reads).
+fingerprint sim` prints the label for the probe's libc on stdout and its inputs on stderr.
+A measurement checks that its processes used the probed Valgrind library directory and
+loaded a single libc build, and prints the fingerprint for that build after counting.
+Each benchmark's series also carries the hash of [what it reads](#what-a-benchmark-reads).
 
 A native measure, `quick`'s count or `bench`'s time, follows the host's own CPU, and the
 counters it reads follow what the host lets swole count. So `quick` and `bench` fingerprint the
@@ -308,8 +315,8 @@ fingerprint the benchmark's mapped libc instead, and `bench` the governor it fou
 the run or recorded in `--out` / `--report`.
 
 Valgrind 3.27.1 on x86_64 presents one fixed Intel CPU, not the host's: an AMD Ryzen 9 9950X
-reads `GenuineIntel` family 6 model 0x3c, Haswell, through it. So hosts that support the
-same features share a fingerprint.
+reads `GenuineIntel` family 6 model 0x3c, Haswell, through it. Hosts that support the
+same features share a fingerprint when the other inputs match.
 
 The flake pins Valgrind: a nixpkgs bump that moves it fails evaluation until `flake.nix`'s
 version moves too, since a new Valgrind can count differently and starts new series.
@@ -330,7 +337,10 @@ one side's spread alone, it is marked `~` and gives no verdict. `sim` then names
 benchmark the details print, in their order, the three to five functions whose own cost moved it most, from the Callgrind profiles it already reads
 (the first run's, marked when the benchmark counts more than once), with a function one side's profile lacks
 marked, and then the [sites](#sites) behind each allocation change. `swole bench <base>` builds both sides in the same worktree and times
-them [paired](#bench). One directory
+them [paired](#bench). Both sides' harness targets must resolve `swole` to the runner's own
+release, as [What it counts](#what-it-counts) requires, so a base from before a `swole` upgrade
+fails the run; the notes below on a side whose harness predates a feature describe a runner and
+harness that once ran across releases. One directory
 counts both sides, so a path the build compiles in, such as a panic's location, is the same in
 each and moves neither count. The worktree sits outside the repository, so no
 `.cargo/config.toml` but each side's own configures its build, and is kept so its build stays
@@ -366,25 +376,30 @@ A `sim` count that is not sampled repeats exactly, and a sampled one carries the
 runs, so `sim` judges a change by those. `quick`'s counts are one native run each, whose
 instructions an interrupt moves by one or two and whose time, misses, and memory move with the
 host's load, so `swole quick <base>` learns how far two counts of the same code differ, for each
-benchmark and measure of this repository on this host's fingerprint, and judges each change
-against it instead of a fixed percentage. After it counts the working tree it counts it again,
-seven more times when a benchmark whose count is not sampled has no floor yet and once more
-otherwise, and records, for each measure, the most two of those counts differed by and their mean.
-A measure that repeated exactly has a floor of zero, and any change in it moves the benchmark.
-A floor follows a count up to twice or down to half the size of the counts that learned it, and
-no further, since the spread of a count of a few instructions says nothing of one in the thousands.
-Each change beside a floor says how it compares: `+6.66% (1.3× noise)` beyond it, `(within
-noise)` inside it, or `(exact)` from a floor of zero, and a change within its floor held,
-whichever of the headline or the details table it is in. A measure a run sampled has its own
-spread and learns no floor.
+benchmark and measure of this repository on this host's fingerprint (and, for a benchmark that
+reads variables of its environment, under the same variables), and judges each change against it
+instead of a fixed percentage. After it counts the working tree it counts it again: once more
+for each benchmark whose count is not sampled, and seven more times for those with no floor yet,
+only those. For each measure it records the most two of those counts differed by and their mean.
+A floor judges a change only when the change's mean is within twice or half of the mean of the
+counts that learned it, since the spread of a count of a few instructions says nothing of one in
+the thousands: a change between counts of another scale has no floor, and its benchmark learns
+one the next run. Each change beside a floor says how it compares, at the mean of the two counts,
+so it reads the same either way round: `+6.66% (1.3× noise)` beyond it, `(within noise)` inside
+it, or `(no noise observed)` from a floor of zero, where the counts repeated exactly and any
+change moves the benchmark. A change within its floor held, whichever of the headline or the
+details table it is in, a benchmark whose instructions held but whose other measure moved beyond
+its floor prints its details, and a likely cause is read only from what moved. A measure a run
+sampled has its own spread and learns no floor.
 
-The floors are one file for each repository (every worktree of a clone shares it) and
-fingerprint under `~/.cache/swole/noise` (or `$XDG_CACHE_HOME`), holding for each measure its
-newest groups of counts until they hold 28 pairs, and at most the most recently counted
-benchmarks that fit in 8 MiB, so later runs add to the first rather than replace it, and old
-code's noise ages out. A floor is the largest spread seen, so it shrinks only as old groups age
-out. Delete the file to learn again. `--report` records each benchmark's learned floors as
-`noise`: each measure's `absolute` spread and the `mean` of the counts that had it.
+The floors are one file for each repository (every worktree of a clone shares it, under a lock)
+and fingerprint under `~/.cache/swole/noise` (or `$XDG_CACHE_HOME`), holding for each measure
+a few groups of counts, of one scale each, the newest to 28 pairs, and at most the most recently
+counted benchmarks that fit in 8 MiB, so later runs add to the first rather than replace it, and
+old code's noise ages out. A floor is the largest spread seen among the groups that judge it, so
+it shrinks only as old groups age out. Delete the file to learn again. `--report` records each
+benchmark's groups as `noise`, by measure: the `absolute` spread, the `mean` of the counts that
+had it, and their `pairs`.
 `bench` judges its timing by its own paired intervals, and a `sim` or `bench` compare learns no
 floors.
 
