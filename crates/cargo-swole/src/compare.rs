@@ -6,7 +6,7 @@ use std::process::Command;
 
 use crate::cargo::Members;
 use crate::fingerprint::Fnv;
-use crate::{Counter, Counts, Mode, Options, measure, metrics, missing};
+use crate::{Counter, Counts, Mode, Options, measure, metrics, missing, noise};
 
 /// Counts `base`, then a snapshot of the working tree, both in one worktree of their own, as
 /// `mode`, quick or sim, counts, and prints each change. One directory counts both, so a path a
@@ -47,7 +47,7 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 	);
 	let picked = pick(&dir, &both, &args, base)?;
 	// A wanted benchmark may be new at the head or gone from it, but must be on one side.
-	let mut before = count(&dir, &both, &counter, &picked, base)?;
+	let mut before = count(&dir, &both, &counter, &picked, base, "base")?;
 	checkout(&top, &tree, &head)?;
 	eprintln!(
 		"swole: counting the working tree ({}) in {}",
@@ -56,7 +56,53 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 	);
 	let head_picked = pick(&dir, &both, &args, "the working tree")?;
 	neither(base, &picked, &head_picked)?;
-	let mut after = count(&dir, &both, &counter, &head_picked, "the working tree")?;
+	// Prepared once, so each count of the working tree again runs the jobs it has built and listed.
+	let head_jobs = match &head_picked.args {
+		Some(args) => {
+			let mut options = both.clone();
+			options.cargo = args.clone();
+			options.slot = "head";
+			let (counted, jobs) = crate::prepare(&dir, &options, &counter)?;
+			Some((options, counted, jobs))
+		}
+		None => None,
+	};
+	let mut after = match &head_jobs {
+		Some((options, counted, jobs)) => crate::measure_jobs(counted, jobs, options, &counter, false)?,
+		None => {
+			eprintln!("swole: the working tree has nothing the cargo args select, so counts none");
+			Counts::none(&counter)
+		}
+	};
+	// Quick's counts are single native runs, which differ by interrupts and the host's load, so the
+	// working tree counts again for how much, while its checkout is still there. Sim's repeat
+	// exactly, or carry their own spread.
+	let floors = if mode == Mode::Quick {
+		eprintln!("swole: counting the working tree again, for how much two counts of it differ");
+		// Whose benchmarks they are: every worktree and no other clone of the repository shares it.
+		let repo = git(&top, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+		let floors = noise::Floors::learn(&after, &repo, |names| {
+			let (options, counted, jobs) = head_jobs
+				.as_ref()
+				.expect("a tree that counted a benchmark has its jobs");
+			let mut options = options.clone();
+			options.benchmarks = Some(names.clone());
+			// A kept result would repeat the first count exactly and learn no noise, and a recount is
+			// one of many, which is no result to keep.
+			options.no_cache = true;
+			crate::measure_jobs(counted, jobs, &options, &counter, false)
+		})?;
+		// A benchmark that counted in another series on each side has no floor for either.
+		let mut floors = floors;
+		for name in before.counts.keys().filter(|name| after.counts.contains_key(*name)) {
+			if before.label(name) != after.label(name) {
+				floors.ignore(name);
+			}
+		}
+		Some(std::rc::Rc::new(floors))
+	} else {
+		None
+	};
 	drop(lock);
 	if let Some(wanted) = &options.benchmarks {
 		missing(wanted, |name| {
@@ -74,7 +120,25 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 		after.fingerprint = before.fingerprint.clone();
 		after.host = before.host.clone();
 	}
-	let (rendered, order) = table(&before, &after)?;
+	let (rendered, order) = table(&before, &after, floors.as_deref())?;
+	// A benchmark whose instructions held but whose other measure moved beyond its floor still prints
+	// its details.
+	let order = match &floors {
+		Some(floors) => {
+			let (base, head) = (before.shown(), after.shown());
+			order
+				.into_iter()
+				.map(|(name, moved)| {
+					let beyond = base
+						.get(&name)
+						.zip(head.get(&name))
+						.is_some_and(|(base, head)| floors.moved(&name, base, head));
+					(name, moved || beyond)
+				})
+				.collect()
+		}
+		None => order,
+	};
 	eprintln!("swole: fingerprint {}", after.fingerprint);
 	print!("{rendered}");
 	let mut threaded = Counts::none(&counter);
@@ -83,19 +147,25 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 	print!("{}", crate::threaded(&threaded));
 	// The functions behind each change follow the details, of the same benchmarks in their order.
 	let pick = metrics::Pick::new(order, options.all_details, true);
+	let pick = match &floors {
+		Some(floors) => pick.noise(std::rc::Rc::clone(floors)),
+		None => pick,
+	};
+	let (base_shown, head_shown) = (before.shown(), after.shown());
 	print!(
 		"{}",
 		metrics::details(
-			Some(&before.shown()),
-			&after.shown(),
+			Some(&base_shown),
+			&head_shown,
 			&std::collections::BTreeMap::new(),
 			&pick,
 		)
 	);
+	print!("{}", crate::scaling::table(Some(&base_shown), &head_shown));
 	print!("{}", crate::attribution::table(&before, &after, pick.names()));
 	print!("{}", crate::attribution::sites(&before, &after, pick.names()));
 	if let Some(report) = &options.report {
-		metrics::report(&after, Some(&before), &counter, Some(&sha)).write(report)?;
+		metrics::report(&after, Some(&before), &counter, Some(&sha), floors.as_deref()).write(report)?;
 		eprintln!("swole: wrote {}", report.display());
 	}
 	Ok(())
@@ -466,6 +536,7 @@ fn count(
 	counter: &Counter,
 	selection: &Selection,
 	side: &str,
+	slot: &'static str,
 ) -> Result<Counts, String> {
 	let Some(args) = &selection.args else {
 		eprintln!("swole: {side} has nothing the cargo args select, so counts none");
@@ -473,6 +544,7 @@ fn count(
 	};
 	let mut options = options.clone();
 	options.cargo = args.clone();
+	options.slot = slot;
 	measure(dir, &options, counter, false)
 }
 
@@ -691,7 +763,11 @@ fn output(args: &[&str], out: std::process::Output) -> Result<String, String> {
 /// among them, then each benchmark one side has, then those that held, with the likely cause
 /// beside each regression its measures explain, and a count of several samples their least and
 /// most beside their median. And each benchmark in the table's order, with whether it moved.
-fn table(before: &Counts, after: &Counts) -> Result<(String, Vec<(String, bool)>), String> {
+fn table(
+	before: &Counts,
+	after: &Counts,
+	floors: Option<&noise::Floors>,
+) -> Result<(String, Vec<(String, bool)>), String> {
 	if before.fingerprint != after.fingerprint {
 		return Err(format!(
 			"the base counted under fingerprint {} and the working tree under {}: their counts do not compare",
@@ -735,7 +811,17 @@ fn table(before: &Counts, after: &Counts) -> Result<(String, Vec<(String, bool)>
 				// can be what regressed.
 				let mut change = metrics::change(b_side, a_side);
 				for (index, ((b, b_spread), (a, a_spread))) in headlines.enumerate() {
-					let shifted = a != b && a_spread.zip(b_spread).is_none_or(|(a, b)| !metrics::overlap(b, a));
+					// An exact count moves only past the floor of two counts of the same code, where
+					// one is learned.
+					let noise = floors
+						.filter(|_| index == 0 && a_spread.is_none() && b_spread.is_none())
+						.and_then(|floors| floors.verdict(name, noise::HEADLINE, b, a));
+					if let Some(note) = noise.as_ref().and_then(|noise| noise.note.as_ref()) {
+						change += &format!(" ({note})");
+					}
+					let shifted = a != b
+						&& a_spread.zip(b_spread).is_none_or(|(a, b)| !metrics::overlap(b, a))
+						&& noise.is_none_or(|noise| noise.moved);
 					if index > 0 && shifted {
 						change += &format!(", cycles {}", metrics::change((b, b_spread), (a, a_spread)));
 					}
@@ -754,7 +840,13 @@ fn table(before: &Counts, after: &Counts) -> Result<(String, Vec<(String, bool)>
 					change += ", environment changed";
 				}
 				let cause = regressed
-					.then(|| crate::diagnose::cause(base.get(name)?, head.get(name)?, None))
+					.then(|| {
+						let (base, head) = (base.get(name)?, head.get(name)?);
+						match floors {
+							Some(floors) => crate::diagnose::cause(base, &floors.settle(name, base, head), None),
+							None => crate::diagnose::cause(base, head, None),
+						}
+					})
 					.flatten();
 				(
 					if moved {
@@ -864,6 +956,7 @@ mod tests {
 			counts: names.iter().map(|(name, ir)| ((*name).to_owned(), *ir)).collect(),
 			spread: BTreeMap::new(),
 			threaded: BTreeSet::new(),
+			reused: BTreeSet::new(),
 			details: BTreeMap::new(),
 			functions: BTreeMap::new(),
 			sites: BTreeMap::new(),
@@ -880,7 +973,7 @@ mod tests {
 		let mut after = counts("f", &[("a", 150), ("new", 7), ("held", 9), ("small", 101)]);
 		after.spread.insert("a".to_owned(), (140, 160));
 		// The largest change first, then each benchmark one side has, then those that held.
-		let (table, order) = table(&before, &after).unwrap();
+		let (table, order) = table(&before, &after, None).unwrap();
 		assert_eq!(
 			table,
 			"| benchmark | base | head | change |\n|---|---:|---:|---:|\n\
@@ -910,7 +1003,7 @@ mod tests {
 		after.spread.insert("wide".to_owned(), (1400, 2500));
 		before.details.insert("wide".to_owned(), cycles(10_000.0));
 		after.details.insert("wide".to_owned(), cycles(10_500.0));
-		let (_, order) = table(&before, &after).unwrap();
+		let (_, order) = table(&before, &after, None).unwrap();
 		assert_eq!(
 			order,
 			[("small", true), ("wide", true)].map(|(name, moved)| (name.to_owned(), moved))
@@ -924,7 +1017,7 @@ mod tests {
 		let mut after = counts("f", &[("a", 9_900)]);
 		before.details.insert("a".to_owned(), cycles(10_000.0));
 		after.details.insert("a".to_owned(), cycles(15_000.0));
-		let (rendered, _) = table(&before, &after).unwrap();
+		let (rendered, _) = table(&before, &after, None).unwrap();
 		assert!(rendered.contains("| -1.00%, cycles +50.00% |"), "{rendered}");
 	}
 
@@ -944,7 +1037,7 @@ mod tests {
 		after.details.insert("a".to_owned(), measures(20.0));
 		before.details.insert("b".to_owned(), measures(1.0));
 		after.details.insert("b".to_owned(), measures(20.0));
-		let (rendered, _) = table(&before, &after).unwrap();
+		let (rendered, _) = table(&before, &after, None).unwrap();
 		// An improvement names none, even where its misses grew.
 		assert_eq!(
 			rendered,
@@ -966,7 +1059,7 @@ mod tests {
 		let mut after = counts("f", &[("c", 10_000)]);
 		before.details.insert("c".to_owned(), cycles(1.0));
 		after.details.insert("c".to_owned(), cycles(20.0));
-		let (rendered, order) = table(&before, &after).unwrap();
+		let (rendered, order) = table(&before, &after, None).unwrap();
 		assert!(
 			rendered
 				.ends_with("| c | 10000 | 10000 | +0.00%, cycles +18.81% | memory-bound (LL MPKI 0.100 → 2.000) |\n"),
@@ -992,7 +1085,7 @@ mod tests {
 
 	#[test]
 	fn refuses_two_fingerprints() {
-		let err = table(&counts("f", &[("a", 1)]), &counts("g", &[("a", 1)])).unwrap_err();
+		let err = table(&counts("f", &[("a", 1)]), &counts("g", &[("a", 1)]), None).unwrap_err();
 		assert!(err.contains("do not compare"), "{err}");
 	}
 
