@@ -356,8 +356,9 @@ struct Probed {
 
 /// What a throwaway crate's build script reads, one file each in its `OUT_DIR`.
 const PROBE: &str = r#"fn main() {
+	println!("cargo:rerun-if-env-changed=SWOLE_PROBE");
 	let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
-	for key in ["TARGET", "CARGO_ENCODED_RUSTFLAGS", "CARGO_CFG_TARGET_FEATURE", "RUSTC"] {
+	for key in ["SWOLE_PROBE", "TARGET", "CARGO_ENCODED_RUSTFLAGS", "CARGO_CFG_TARGET_FEATURE", "RUSTC"] {
 		std::fs::write(out.join(key), std::env::var(key).unwrap_or_default()).unwrap();
 	}
 }
@@ -368,7 +369,9 @@ const PROBE: &str = r#"fn main() {
 /// crate's build script, once per target. Cargo resolves its own configuration (the files, their
 /// includes, the environment's keys, each `--config`, `cfg()` keys, `build.target`) so swole
 /// never models it. The crate has no dependencies, so it needs no network, and is built in a
-/// directory of its own, so the script always runs.
+/// directory of its own, so the script always runs; and each run's own `SWOLE_PROBE` value, which
+/// the script reads back, tells a dump of this run from one a cache of Cargo's (a configured
+/// `build.build-dir`, mbx) kept from another.
 fn probe(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result<Vec<Probed>, String> {
 	let scratch = Scratch::create()?;
 	let root = scratch.0.as_path();
@@ -381,6 +384,13 @@ fn probe(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result<
 	] {
 		std::fs::write(root.join(name), text).map_err(|e| format!("cannot write the probe's {name}: {e}"))?;
 	}
+	let nonce = format!(
+		"{}-{}",
+		root.display(),
+		std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.map_or(0, |since| since.as_nanos())
+	);
 	let mut cargo = Command::new("cargo");
 	cargo
 		.args(["check", "--message-format=json", "--manifest-path"])
@@ -404,6 +414,7 @@ fn probe(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result<
 		.current_dir(dir)
 		.env_clear()
 		.envs(env)
+		.env("SWOLE_PROBE", &nonce)
 		.stdin(Stdio::null())
 		.output()
 		.map_err(|e| format!("cannot run cargo: {e}"))?;
@@ -430,6 +441,11 @@ fn probe(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result<
 			std::fs::read_to_string(Path::new(out_dir).join(name))
 				.map_err(|e| format!("the probe wrote no {name}: {e}"))
 		};
+		if read("SWOLE_PROBE")? != nonce {
+			return Err(format!(
+				"the probe's build script output in {out_dir} is another run's: Cargo replayed it instead of running it"
+			));
+		}
 		let list = |text: String, sep: char| -> Vec<String> {
 			text.split(sep)
 				.filter(|item| !item.is_empty())
@@ -2004,8 +2020,8 @@ mod tests {
 		let host = host();
 		let fixture = Fixture::new(&[(
 			"ws/crate/.cargo/config.toml",
-			// A target that is not installed, which nothing builds once another overrides it.
-			"[build]\ntarget = \"wasm32-unknown-unknown\"\nrustflags = [\"--cfg=m_build\"]\n",
+			// A target rustc has no specification for, which nothing builds once another overrides it.
+			"[build]\ntarget = \"swole-no-such-target\"\nrustflags = [\"--cfg=m_build\"]\n",
 		)]);
 		let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
 		let targets = |env: &[(&str, &str)], list: &[&str]| -> Vec<String> {
