@@ -1035,7 +1035,7 @@ fn passes(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path, every_thread:
 				// Over the calls the harness counted, stratified over the sample's iterations.
 				let calls = reading.calls.ok_or_else(|| {
 					format!(
-						"{} counted over {iterations} iterations but said how many calls; its output is in {}",
+						"{} counted over {iterations} iterations but never said how many calls; its output is in {}",
 						job.label,
 						dir.display()
 					)

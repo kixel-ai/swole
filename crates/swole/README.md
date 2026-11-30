@@ -258,7 +258,7 @@ With `SWOLE_HEAP=1`, under the allocation interposer swole preloads (or on macOS
 first allocates once through the program's global allocator to see that the interposer counts
 it, then sets the case up and calls it twice, the interposer counting only from just before the
 second call to just after it, and prints `swole allocs <allocations> <bytes> <peak bytes> <name>`
-and, from an interposer that keeps it, `swole retained <bytes> <name>`, the bytes the second call
+and `swole retained <bytes> <name>`, the bytes the second call
 allocated less every byte it freed, which may be negative; or `swole allocs bypassed <name>` when
 that first allocation never reached the interposer. Without
 the interposer, as in a static executable, it fails. See the

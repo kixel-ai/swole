@@ -50,7 +50,10 @@ impl Hooks {
 		let start = find(c"swole_heap_start").ok_or_else(missing)?;
 		let stop = find(c"swole_heap_stop").ok_or_else(missing)?;
 		let read = find(c"swole_heap_read").ok_or_else(missing)?;
-		let retained = find(c"swole_heap_retained").ok_or_else(missing)?;
+		let retained = find(c"swole_heap_retained").ok_or(
+			"SWOLE_HEAP found swole's allocation interposer without `swole_heap_retained`, so it is not the one this \
+			 swole release ships",
+		)?;
 		// SAFETY: the interposer defines each as a function of this signature.
 		unsafe {
 			Ok(Self {
