@@ -275,6 +275,20 @@ benchmark's hash (`env`, and `base_env` when the base's differs), the variables 
 path it read (`files`), relative to the directory swole runs in when under it. The paths that
 enter the hash are among them: those not under the directory or the build, nor left out below.
 
+The path hash has three limits, each a read that can change a count while the hash stays put:
+
+- the temporary directories (`/tmp`, `/var/tmp`, `/dev/shm`, and `$TMPDIR`) are left out whole,
+  since a setup names its scratch files afresh each run and the preload cannot tell those from
+  a host marker there, so a setup that picks its workload by a host-made file such as
+  `/dev/shm/feed-ready` is not told apart;
+- a path is named where it lands, so a host-managed link that redirects a probe into the
+  checkout, as `/opt/bench/current/../feature.toml` through a `current` link that switches
+  between two checkout directories, leaves the hash when the landing is the checkout's;
+- and a `..` after a directory that is gone is taken as spelled, so with only `/srv/app/cpu`
+  installed, a probe of `/srv/app/cpu/../bench.conf` and one of `/srv/app/gpu/../bench.conf` both
+  hash as `/srv/app/bench.conf`, and swapping which backend is installed swaps their results
+  unseen.
+
 The preload records each path a process opens, stats, lists, or resolves (`open`, `openat`,
 `fopen`, `opendir`, `fdopendir`, `stat`, `lstat`, `fstatat`, `statx`, `readlink`,
 `readlinkat`, `access`, `faccessat`, and `realpath`, with their `64` and fortified forms), with
