@@ -846,9 +846,8 @@ or `improved`, so a change that left every size within its noise still shows a l
 from linear to quadratic; a note counts the measures that held and the sweeps whose sizes no
 longer overlap enough to compare. Both sides fit the sizes both ran, against the noise of the
 noisier, so neither a changed list of args nor a side that turned exact or sampled moves a class by
-itself. A class changes only when the greater one adds more at the largest size to the side that
-has it than the other side's curve does, by more than the noise, so a fixed setup cost that grew
-or shrank is no change. The class is a fit of a few sizes, not a proof: sizes under a hundred, or
+itself. A class changes only when no one growth curve, with a fixed cost of its own on each side,
+explains both sides within the noise, so a fixed setup cost that grew or shrank is no change. The class is a fit of a few sizes, not a proof: sizes under a hundred, or
 a sweep of one order of magnitude, can fit a neighbor of the true class.
 
 ## Inspect
