@@ -1012,7 +1012,7 @@ mod linux {
 
 	#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 	mod tests {
-		use std::time::Duration;
+		use std::time::{Duration, Instant};
 
 		use super::*;
 		use crate::perf::{
@@ -1024,19 +1024,19 @@ mod linux {
 		/// a second fills a ring, unless the kernel's sample cap is lower.
 		const PERIOD: u64 = 20_000;
 
+		/// How long the spinner waits for the kernel to write its records before the test fails: well
+		/// past the 82 s a host whose clock the kernel throttles to a sample a tick at 100 Hz takes.
+		const WATCHDOG: Duration = Duration::from_secs(300);
+
 		unsafe extern "C" {
 			fn gettid() -> i32;
-			fn clock_gettime(clock: i32, time: *mut [i64; 2]) -> i32;
 		}
 
-		/// The calling thread's CPU time so far.
-		fn cpu_time() -> Duration {
-			const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
-			let mut time = [0; 2];
-			// SAFETY: writes the two words of a `timespec`.
-			assert_eq!(unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut time) }, 0);
-			Duration::new(time[0] as u64, time[1] as u32)
-		}
+		/// How far the kernel wrote into a ring, which the spinner reads while the reader drains it.
+		struct Head(*const AtomicU64);
+
+		// SAFETY: an atomic the kernel and every thread share.
+		unsafe impl Send for Head {}
 
 		#[test]
 		fn reads_a_call_that_takes_more_samples_than_a_ring_holds() {
@@ -1044,17 +1044,25 @@ mod linux {
 			// maps no ring of an event that follows threads started later. It outlives the call, as
 			// a ring hangs up on a thread that exits.
 			let (tid, id) = std::sync::mpsc::channel();
-			let (go, wait) = std::sync::mpsc::channel::<Duration>();
+			let (go, wait) = std::sync::mpsc::channel::<(Head, u64)>();
 			let (spun, done) = std::sync::mpsc::channel::<()>();
 			let spinner = std::thread::spawn(move || {
 				// SAFETY: asks the calling thread's ID alone.
 				tid.send(unsafe { gettid() }).unwrap();
-				let Ok(spin) = wait.recv() else {
+				let Ok((Head(head), goal)) = wait.recv() else {
 					return;
 				};
-				// Spun to this thread's CPU time, which the clock samples, so a busy host that runs it
-				// less takes longer, not fewer samples.
-				while cpu_time() < spin {
+				// SAFETY: the ring stays mapped until the test returns, past the call this spin
+				// runs in.
+				let head = unsafe { &*head };
+				// Spun until the kernel wrote the records, however it throttles the clock.
+				let start = Instant::now();
+				while head.load(Ordering::Acquire) < goal {
+					assert!(
+						start.elapsed() < WATCHDOG,
+						"the kernel wrote {} of {goal} bytes of samples in {WATCHDOG:?}",
+						head.load(Ordering::Acquire)
+					);
 					std::hint::spin_loop();
 				}
 				spun.send(()).unwrap();
@@ -1087,16 +1095,10 @@ mod linux {
 			// SAFETY: the kernel returned a new descriptor, which nothing else owns.
 			let ring = Ring::map(unsafe { OwnedFd::from_raw_fd(fd) }).unwrap();
 			let capacity = ring.size / MOST_RECORD;
-			// The kernel caps every event's samples a second at kernel.perf_event_max_sample_rate, which
-			// it lowers for good on a host whose perf interrupts once took too long, so the spin lasts
-			// long enough at the cap in force, with margin for the kernel lowering it further.
-			let cap: u64 = std::fs::read_to_string("/proc/sys/kernel/perf_event_max_sample_rate")
-				.unwrap()
-				.trim()
-				.parse()
-				.unwrap();
-			let rate = cap.min(1_000_000_000 / PERIOD);
-			let spin = Duration::from_secs_f64(1.5 * capacity as f64 / rate as f64);
+			// Records past three rings: a throttled clock writes one as the kernel throttles it and
+			// one as it lifts it, around at least one sample, and every record is a sample's size.
+			let goal = 3 * ring.size as u64 + 1;
+			let head = Head(ring.word(DATA_HEAD));
 			let mut rings = Rings {
 				rings: vec![ring],
 				pid: std::process::id(),
@@ -1105,7 +1107,7 @@ mod linux {
 				.during({
 					let go = go.clone();
 					move || {
-						go.send(spin).unwrap();
+						go.send((head, goal)).unwrap();
 						done.recv().unwrap();
 					}
 				})
