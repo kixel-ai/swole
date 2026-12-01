@@ -831,7 +831,7 @@ keeps, such as one that drops its input, reads negative; and `setup_bytes`, the 
 starts with that the process did not hold before the case's setup: the same net change, from just
 before the setup to just before the call, so it holds the input the call reads, whatever steps
 and the uncounted call before it left, and whatever else the process keeps from then, such as a
-thread's. A benchmark that defers its frees, as an epoch-based collector does, flushes them
+thread's, but not an arg's own heap, which swole builds as it lists the cases. A benchmark that defers its frees, as an epoch-based collector does, flushes them
 inside the call for them to count. They count in a
 pass of their own, one process that sets the benchmark up and calls it twice, as a count does,
 under an interposer of glibc's allocator (`malloc`, `calloc`, `realloc`, `reallocarray`, `free`,
@@ -851,7 +851,8 @@ run has no allocation counts, and says so.
 
 A call no other thread ran beside, as the harness [watches](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#how-it-runs),
 counts exactly, the same on every run, but for one whose allocations follow an input the host
-decides. One beside which another thread ran, even one that never allocates, is sampled: the
+decides. One beside which another thread ran, even one that never allocates, or whose setup
+started a thread, even one it joined, is sampled: the
 interposer counts every thread's allocations and cannot tell whose each was, so the pass runs
 five times and each measure is the median of the five, with their least and most, marked `~` in
 the tables. A compare's change of a sampled measure says whether it is within the spread of the

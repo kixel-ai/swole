@@ -470,6 +470,8 @@ fn counts_allocations_as_a_global_allocator_does() {
 		"allocs",
 		&[
 			"sim",
+			// More benchmarks than the table details by default.
+			"--all-details",
 			"--report",
 			report.to_str().unwrap(),
 			"--out",
@@ -509,7 +511,7 @@ fn counts_allocations_as_a_global_allocator_does() {
 	assert_eq!(allocs(&side("grown")).0[4], 64 * 8);
 	assert_eq!(allocs(&side("dropped")).0[4], 4096);
 	assert_eq!(allocs(&side("warmed")).0[4], 128 * 8);
-	for name in ["vec", "boxes", "string", "aligned"] {
+	for name in ["vec", "boxes", "string", "aligned", "arged[8]"] {
 		assert_eq!(allocs(&side(name)).0[4], 0, "{name}");
 	}
 	for name in ["vec", "boxes", "string", "aligned", "grown", "dropped"] {
@@ -531,7 +533,7 @@ fn counts_allocations_as_a_global_allocator_does() {
 	let string = &report["benchmarks"][format!("{file}string")]["alloc_sites"]["head"][0];
 	assert_eq!(string["calling"], "alloc::fmt::format::format_inner", "{string}");
 	assert_eq!(string["allocations"], 200, "{string}");
-	for name in ["spawned", "beside"] {
+	for name in ["spawned", "beside", "after"] {
 		assert!(allocs(&side(name)).1, "{name}");
 	}
 	// The CLI marks a sampled measure, and metrics.json holds each, with its spread when sampled.

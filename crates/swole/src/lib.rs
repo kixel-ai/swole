@@ -314,9 +314,14 @@ fn run() -> Result<(), String> {
 		if let Some(heap) = &meter.heap {
 			heap.start();
 		}
+		// Threads that start and are joined before the counted call, which no look at the
+		// process's threads finds, though the setup's window counts their allocations.
+		let setup_started = started();
+		let built = std::mem::size_of_val(&*case.build) as i64;
 		let mut sampler = (case.build)();
-		// The box that holds the sampler, its kept input inline, is the harness's, not the setup's.
-		meter.boxed.set(std::mem::size_of_val(&*sampler) as i64);
+		// The box that holds the sampler, its kept input inline, and the one that held its
+		// builder, which the window frees, are the harness's, not the setup's.
+		meter.boxed.set(std::mem::size_of_val(&*sampler) as i64 - built);
 		// Run by swole, a count of one call follows one call it does not count, so what a
 		// benchmark does once a process, such as a library's lazy setup reading the environment
 		// or probing a file, lands outside the count, as it would outside a timed sample. A
@@ -342,7 +347,10 @@ fn run() -> Result<(), String> {
 		let values = recorded::values();
 		drop(sampler);
 		recorded::check().map_err(|err| format!("{name}: {err}"))?;
-		let watch = meter.finish().map_err(|err| format!("{name}: {err}"))?;
+		let mut watch = meter.finish().map_err(|err| format!("{name}: {err}"))?;
+		if reaches == Some(true) && started() != setup_started {
+			watch.threaded = Some(true);
+		}
 		// The records start on a fresh line, as a benchmark's own output may not have ended one,
 		// so a record never runs into it; the rest follow the first, all under one lock, so a
 		// thread the benchmark left printing cannot write between them. The lock is taken only
