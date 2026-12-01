@@ -308,15 +308,7 @@ fn run() -> Result<(), String> {
 		if reaches == Some(true) {
 			meter.heap = heap;
 		}
-		// The heap the case holds as its counted call starts, its setup's and steps' and the
-		// uncounted call's before it, counts from here to the call's own window.
-		#[cfg(unix)]
-		if let Some(heap) = &meter.heap {
-			heap.start();
-		}
-		// Threads that start and are joined before the counted call, which no look at the
-		// process's threads finds, though the setup's window counts their allocations.
-		let setup_started = started();
+		meter.open_setup();
 		let built = std::mem::size_of_val(&*case.build) as i64;
 		let mut sampler = (case.build)();
 		// The box that holds the sampler, its kept input inline, and the one that held its
@@ -347,10 +339,7 @@ fn run() -> Result<(), String> {
 		let values = recorded::values();
 		drop(sampler);
 		recorded::check().map_err(|err| format!("{name}: {err}"))?;
-		let mut watch = meter.finish().map_err(|err| format!("{name}: {err}"))?;
-		if reaches == Some(true) && started() != setup_started {
-			watch.threaded = Some(true);
-		}
+		let watch = meter.finish().map_err(|err| format!("{name}: {err}"))?;
 		// The records start on a fresh line, as a benchmark's own output may not have ended one,
 		// so a record never runs into it; the rest follow the first, all under one lock, so a
 		// thread the benchmark left printing cannot write between them. The lock is taken only
@@ -873,6 +862,9 @@ pub mod __private {
 		/// The heap's net change from the case's setup to its first counted call, when the
 		/// interposer counts.
 		setup: std::cell::Cell<Option<i64>>,
+		/// The threads the process had started as the case's setup began, when the interposer
+		/// counts it.
+		setup_started: std::cell::Cell<Option<u64>>,
 		/// The bytes of the box the harness holds the case's sampler in, which the setup's
 		/// window counts and [`Meter::start`] takes back out.
 		pub(crate) boxed: std::cell::Cell<i64>,
@@ -939,9 +931,24 @@ pub mod __private {
 				counters,
 				heap: None,
 				setup: std::cell::Cell::new(None),
+				setup_started: std::cell::Cell::new(None),
 				boxed: std::cell::Cell::new(0),
 				watch,
 			})
+		}
+
+		/// Starts counting the heap the case holds as its counted call starts, what its setup,
+		/// steps, and uncounted call leave, when the interposer counts: every thread's, so another
+		/// one there already, or started before the call, makes it a sample.
+		pub(crate) fn open_setup(&self) {
+			#[cfg(unix)]
+			if let Some(heap) = &self.heap {
+				if let Some(watch) = &self.watch {
+					watch.borrow_mut().look();
+				}
+				self.setup_started.set(crate::started());
+				heap.start();
+			}
 		}
 
 		/// Zeroes the counts and starts counting.
@@ -965,6 +972,12 @@ pub mod __private {
 			if let Some(heap) = &self.heap {
 				if self.setup.get().is_none() {
 					self.setup.set(Some(heap.retained() - self.boxed.get()));
+					// A thread the setup started and joined, which no look at the threads finds.
+					if crate::started() != self.setup_started.get()
+						&& let Some(watch) = &self.watch
+					{
+						watch.borrow_mut().threaded = true;
+					}
 				}
 				heap.start();
 			}

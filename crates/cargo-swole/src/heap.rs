@@ -66,6 +66,13 @@ pub enum Allocs {
 	Bypassed,
 }
 
+impl Allocs {
+	/// Whether other threads ran beside the call or its setup, so its counts are samples.
+	pub fn sampled(&self) -> bool {
+		matches!(self, Self::Counted(measures) if measures.iter().any(|measure| measure.spread.is_some()))
+	}
+}
+
 /// The interposer for a pass beside a count, with its randomness and clock when `shimmed`, or
 /// beside a time, without them; `None` where swole has none to load: macOS has only a time's.
 pub fn library(shimmed: bool) -> Result<Option<PathBuf>, String> {
@@ -366,6 +373,7 @@ mod tests {
 			[3.0, 96.0, 64.0, -8.0, 512.0]
 		);
 		assert!(exact.iter().all(|m| m.spread.is_none()));
+		assert!(!Allocs::Counted(exact).sampled());
 		let sampled = measures(&[([5, 10, 8], -4, 1), ([3, 30, 4], 16, 3), ([4, 20, 6], 2, 2)]);
 		assert_eq!(sampled[0].value, 4.0);
 		assert_eq!(sampled[0].spread, Some((3.0, 5.0)));
@@ -375,6 +383,7 @@ mod tests {
 		assert_eq!(sampled[3].spread, Some((-4.0, 16.0)));
 		assert_eq!(sampled[4].value, 2.0);
 		assert_eq!(sampled[4].spread, Some((1.0, 3.0)));
+		assert!(Allocs::Counted(sampled).sampled());
 	}
 
 	#[test]

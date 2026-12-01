@@ -852,7 +852,7 @@ run has no allocation counts, and says so.
 A call no other thread ran beside, as the harness [watches](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#how-it-runs),
 counts exactly, the same on every run, but for one whose allocations follow an input the host
 decides. One beside which another thread ran, even one that never allocates, or whose setup
-started a thread, even one it joined, is sampled: the
+did, even one it started and joined, is sampled: the
 interposer counts every thread's allocations and cannot tell whose each was, so the pass runs
 five times and each measure is the median of the five, with their least and most, marked `~` in
 the tables. A compare's change of a sampled measure says whether it is within the spread of the
