@@ -421,7 +421,7 @@ impl Reuse {
 	/// What to keep of `found`, measured fresh under `plan`, or why it cannot be kept: it
 	/// could move, or an input it read cannot be observed again.
 	pub(crate) fn prepare(&self, plan: &Plan, job: &Job, found: &Found) -> Result<Prepared, String> {
-		if found.threaded || !job.watched() {
+		if found.threaded || !job.watched() || found.allocs.as_ref().is_some_and(heap::Allocs::sampled) {
 			return Err("other threads may have run beside it".to_owned());
 		}
 		let trace = &found.inputs;

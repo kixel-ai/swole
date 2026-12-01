@@ -266,7 +266,9 @@ first allocates once through the program's global allocator to see that the inte
 it, then sets the case up and calls it twice, the interposer counting only from just before the
 second call to just after it, and prints `swole allocs <allocations> <bytes> <peak bytes> <name>`
 and `swole retained <bytes> <name>`, the bytes the second call
-allocated less every byte it freed, which may be negative; or `swole allocs bypassed <name>` when
+allocated less every byte it freed, which may be negative, and `swole setup <bytes> <name>`, the
+bytes allocated less every byte freed from just before the case's setup to just before the second
+call, its setup, steps, and first call included; or `swole allocs bypassed <name>` when
 that first allocation never reached the interposer. Without
 the interposer, as in a static executable, it fails. See the
 [README](../../README.md#allocations).

@@ -434,12 +434,18 @@ fn target(bench: &str, args: &[&str]) -> Command {
 
 /// Each of a benchmark's allocation measures in a report's side: its value, and whether it is
 /// sampled, its least and most beside it.
-fn allocs(side: &serde_json::Value) -> ([i64; 4], bool) {
-	let mut values = [0; 4];
+fn allocs(side: &serde_json::Value) -> ([i64; 5], bool) {
+	let mut values = [0; 5];
 	let mut sampled = None;
-	for (i, name) in ["alloc_count", "alloc_bytes", "peak_live_bytes", "retained_bytes"]
-		.into_iter()
-		.enumerate()
+	for (i, name) in [
+		"alloc_count",
+		"alloc_bytes",
+		"peak_live_bytes",
+		"retained_bytes",
+		"setup_bytes",
+	]
+	.into_iter()
+	.enumerate()
 	{
 		let measure = &side[name];
 		assert_eq!(measure["pass"], "allocation", "{name}: {side}");
@@ -464,6 +470,8 @@ fn counts_allocations_as_a_global_allocator_does() {
 		"allocs",
 		&[
 			"sim",
+			// More benchmarks than the table details by default.
+			"--all-details",
 			"--report",
 			report.to_str().unwrap(),
 			"--out",
@@ -486,7 +494,7 @@ fn counts_allocations_as_a_global_allocator_does() {
 		let (values, sampled) = allocs(&side(name));
 		assert!(!sampled, "{name}");
 		assert_eq!(
-			values.as_slice(),
+			&values[..4],
 			counted,
 			"{name}: the interposer against the global allocator"
 		);
@@ -496,7 +504,16 @@ fn counts_allocations_as_a_global_allocator_does() {
 	assert_eq!(allocs(&side("grown")).0[3], (128 - 64) * 8);
 	assert_eq!(allocs(&side("dropped")).0[3], 100 - 4096);
 	// The kept vector the first, uncounted call grew has room by the counted one.
-	assert_eq!(allocs(&side("warmed")).0, [0; 4]);
+	assert_eq!(allocs(&side("warmed")).0[..4], [0; 4]);
+	// The heap held as the counted call starts: its own input, 64 u64s or 4096 bytes, built just
+	// before it; the kept vector as the uncounted call grew it, to 128 u64s; and nothing for a
+	// benchmark without setup, whose uncounted call kept nothing.
+	assert_eq!(allocs(&side("grown")).0[4], 64 * 8);
+	assert_eq!(allocs(&side("dropped")).0[4], 4096);
+	assert_eq!(allocs(&side("warmed")).0[4], 128 * 8);
+	for name in ["vec", "boxes", "string", "aligned", "arged[8]"] {
+		assert_eq!(allocs(&side(name)).0[4], 0, "{name}");
+	}
 	for name in ["vec", "boxes", "string", "aligned", "grown", "dropped"] {
 		let count = allocs(&side(name)).0[0];
 		assert!(count > 0, "{name}");
@@ -516,7 +533,7 @@ fn counts_allocations_as_a_global_allocator_does() {
 	let string = &report["benchmarks"][format!("{file}string")]["alloc_sites"]["head"][0];
 	assert_eq!(string["calling"], "alloc::fmt::format::format_inner", "{string}");
 	assert_eq!(string["allocations"], 200, "{string}");
-	for name in ["spawned", "beside"] {
+	for name in ["spawned", "beside", "after"] {
 		assert!(allocs(&side(name)).1, "{name}");
 	}
 	// The CLI marks a sampled measure, and metrics.json holds each, with its spread when sampled.
