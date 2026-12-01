@@ -824,17 +824,22 @@ z /sys/devices/system/cpu/cpufreq/policy*/energy_performance_preference  0664 ro
 Every mode counts each benchmark of swole's harness's heap allocations: `alloc_count`, the
 allocations a call makes; `alloc_bytes`, the bytes they ask for; `peak_live_bytes`, the most
 bytes the call's own allocations hold at once, which a free of a block allocated before the call
-never lowers; and `retained_bytes`, the heap the call still holds when it returns, its returned
+never lowers; `retained_bytes`, the heap the call still holds when it returns, its returned
 value included: the bytes it allocated less every byte it freed, blocks from its setup included,
 so a setup structure the call regrows counts only its growth, and a call that frees more than it
-keeps, such as one that drops its input, reads negative. A benchmark that defers its frees, as
-an epoch-based collector does, flushes them inside the call for them to count. They count in a
+keeps, such as one that drops its input, reads negative; and `setup_bytes`, the heap the call
+starts with that the process did not hold before the case's setup: the same net change, from just
+before the setup to just before the call, so it holds the input the call reads, whatever steps
+and the uncounted call before it left, and whatever else the process keeps from then, such as a
+thread's. A benchmark that defers its frees, as an epoch-based collector does, flushes them
+inside the call for them to count. They count in a
 pass of their own, one process that sets the benchmark up and calls it twice, as a count does,
 under an interposer of glibc's allocator (`malloc`, `calloc`, `realloc`, `reallocarray`, `free`,
 `posix_memalign`, `aligned_alloc`, `memalign`, `valloc`, `pvalloc`), which the harness has count
 only between the same requests that bracket a count, so neither setup, the first call, nor the
-call's output's drop counts: a structure kept across calls that the first call grows to fit
-reads no growth in the second. The interposer tracks every block it hands out from the start of
+call's output's drop counts toward the call's own measures: a structure kept across calls that
+the first call grows to fit reads no growth in the second, but in `setup_bytes`, which counts from
+just before setup to the first request. The interposer tracks every block it hands out from the start of
 the process, so a free during the counted call knows the size of a block from before it, though
 not of one the loader allocated before the interposer found the allocator. A `realloc` counts as
 an allocation of its new size and a free of the old block. No other pass loads the interposer, so
@@ -851,8 +856,9 @@ interposer counts every thread's allocations and cannot tell whose each was, so 
 five times and each measure is the median of the five, with their least and most, marked `~` in
 the tables. A compare's change of a sampled measure says whether it is within the spread of the
 two sides' samples or beyond it, and with one side's spread alone, nothing more than its `~`.
-A change of `retained_bytes` is its signed difference in bytes, never a percentage, which from a
-base at or below zero would read backwards.
+A change of `retained_bytes` or `setup_bytes` is its signed difference in bytes, never a
+percentage, which from a base at or below zero would read backwards. No throughput divides
+`setup_bytes`, since the call processes none of what setup holds.
 
 A benchmark whose global allocator never reaches glibc's `malloc`, as a `#[global_allocator]`
 that maps memory of its own or a static allocator that defines `malloc` in the executable does,
@@ -860,7 +866,7 @@ has no allocation counts rather than counts of none: the harness first allocates
 global allocator under the interposer and, when it sees nothing, says so, and swole names the
 benchmark on stderr. A static executable, which loads no interposer, fails the pass.
 
-`--out` holds the four as `alloc_count (<fingerprint>+<interposer>)` and the rest, the mode's
+`--out` holds the five as `alloc_count (<fingerprint>+<interposer>)` and the rest, the mode's
 fingerprint followed by a hash of the interposer that counted them, since a change to how it
 counts can move them, and the hash of [what the benchmark reads](#what-a-benchmark-reads) when it
 reads any, beside the headline for each benchmark that has them, a sampled one's with its `lower_value` and `upper_value`.

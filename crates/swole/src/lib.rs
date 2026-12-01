@@ -141,6 +141,11 @@ const ALLOCS: &str = "swole allocs ";
 /// spaces.
 const RETAINED: &str = "swole retained ";
 
+/// What a count of heap allocations prints, beside [`ALLOCS`], before the bytes allocated less
+/// every byte freed from just before the case's setup to just before its counted call, and the
+/// benchmark's name.
+const SETUP: &str = "swole setup ";
+
 #[cfg(target_os = "linux")]
 mod perf;
 
@@ -303,7 +308,15 @@ fn run() -> Result<(), String> {
 		if reaches == Some(true) {
 			meter.heap = heap;
 		}
+		// The heap the case holds as its counted call starts, its setup's and steps' and the
+		// uncounted call's before it, counts from here to the call's own window.
+		#[cfg(unix)]
+		if let Some(heap) = &meter.heap {
+			heap.start();
+		}
 		let mut sampler = (case.build)();
+		// The box that holds the sampler, its kept input inline, is the harness's, not the setup's.
+		meter.boxed.set(std::mem::size_of_val(&*sampler) as i64);
 		// Run by swole, a count of one call follows one call it does not count, so what a
 		// benchmark does once a process, such as a library's lazy setup reading the environment
 		// or probing a file, lands outside the count, as it would outside a timed sample. A
@@ -370,6 +383,7 @@ fn run() -> Result<(), String> {
 				allocs.count, allocs.bytes, allocs.peak
 			))?;
 			record(format_args!("{RETAINED}{} {name}", allocs.retained))?;
+			record(format_args!("{SETUP}{} {name}", allocs.setup))?;
 		}
 		if let Some(values) = watch.counted {
 			let values: Vec<String> = values.iter().map(u64::to_string).collect();
@@ -848,6 +862,12 @@ pub mod __private {
 		counters: Option<crate::Counters>,
 		/// The allocation interposer, when the meter has it count over each call.
 		pub(crate) heap: Option<crate::Hooks>,
+		/// The heap's net change from the case's setup to its first counted call, when the
+		/// interposer counts.
+		setup: std::cell::Cell<Option<i64>>,
+		/// The bytes of the box the harness holds the case's sampler in, which the setup's
+		/// window counts and [`Meter::start`] takes back out.
+		pub(crate) boxed: std::cell::Cell<i64>,
 		/// What the case's calls used and whether other threads ran, when swole runs it.
 		watch: Option<RefCell<Watching>>,
 	}
@@ -910,6 +930,8 @@ pub mod __private {
 				name,
 				counters,
 				heap: None,
+				setup: std::cell::Cell::new(None),
+				boxed: std::cell::Cell::new(0),
 				watch,
 			})
 		}
@@ -933,6 +955,9 @@ pub mod __private {
 			// counts as the call's.
 			#[cfg(unix)]
 			if let Some(heap) = &self.heap {
+				if self.setup.get().is_none() {
+					self.setup.set(Some(heap.retained() - self.boxed.get()));
+				}
 				heap.start();
 			}
 		}
@@ -1001,7 +1026,13 @@ pub mod __private {
 			#[cfg(not(target_os = "linux"))]
 			let counted = self.counters.map(|counters| match counters {});
 			#[cfg(unix)]
-			let allocs = self.heap.map(|heap| heap.read());
+			let allocs = self
+				.heap
+				.map(|heap| {
+					let setup = self.setup.get().ok_or("counted no call of the case")?;
+					Ok::<_, &str>(heap.read(setup))
+				})
+				.transpose()?;
 			#[cfg(not(unix))]
 			let allocs = self.heap.map(|heap| match heap {});
 			Ok(Watched {

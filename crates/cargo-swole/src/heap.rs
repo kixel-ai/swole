@@ -24,27 +24,38 @@ const BYPASSED: &str = "bypassed ";
 /// the benchmark's name.
 const RETAINED: &str = "swole retained ";
 
+/// What a harness target prints before the heap's net change from just before the case's setup to
+/// just before its counted call, and the benchmark's name.
+const SETUP: &str = "swole setup ";
+
 /// The measures, a call's allocations, their bytes, the most bytes the call's own allocations held
-/// at once, and the heap it still holds when it returns, each with its unit.
-pub const MEASURES: [(&str, &str); 4] = [
+/// at once, the heap it still holds when it returns, and the heap its setup holds as it starts,
+/// each with its unit.
+pub const MEASURES: [(&str, &str); 5] = [
 	("alloc_count", "allocations"),
 	("alloc_bytes", "bytes"),
 	("peak_live_bytes", "bytes"),
 	(RETAINED_BYTES, "bytes"),
+	(SETUP_BYTES, "bytes"),
 ];
 
 /// The call's net change to the heap, which may be negative, so a change of it is its signed
 /// difference in bytes, never a percentage.
 pub const RETAINED_BYTES: &str = "retained_bytes";
 
-/// Whether `measure`, such as `retained_bytes/item`, derives from [`RETAINED_BYTES`].
+/// The heap's net change from just before the case's setup to just before its call, signed as
+/// [`RETAINED_BYTES`] is: what the call's input and the process's other state hold, which the call
+/// processes no part of, so no throughput divides it.
+pub const SETUP_BYTES: &str = "setup_bytes";
+
+/// Whether `measure`, such as `retained_bytes/item`, derives from a net change to the heap.
 pub fn signed(measure: &str) -> bool {
-	measure.split('/').next() == Some(RETAINED_BYTES)
+	matches!(measure.split('/').next(), Some(RETAINED_BYTES | SETUP_BYTES))
 }
 
-/// One run's counts: the allocations, their bytes, the most bytes live at once, and the net change
-/// to the heap.
-type Run = ([u64; 3], i64);
+/// One run's counts: the allocations, their bytes, the most bytes live at once, and the net changes
+/// to the heap over the call and over its setup.
+type Run = ([u64; 3], i64, i64);
 
 /// What a benchmark's allocation pass found.
 #[derive(Debug, PartialEq)]
@@ -174,19 +185,8 @@ fn once(
 /// What a harness target's `stdout` says the interposer counted of `name`; whether another thread
 /// ran is left for the caller.
 fn parse(stdout: &str, name: &str) -> Result<Record, String> {
-	let mut retained = None;
-	for rest in stdout.lines().filter_map(|line| line.strip_prefix(RETAINED)) {
-		let (value, of) = rest
-			.split_once(' ')
-			.and_then(|(value, of)| Some((value.parse::<i64>().ok()?, of)))
-			.ok_or_else(|| format!("a harness target printed {RETAINED}{rest}, which no harness prints"))?;
-		if of != name {
-			return Err(format!("counted the retained bytes of {of}, not {name}"));
-		}
-		if retained.replace(value).is_some() {
-			return Err(format!("counted {name}'s retained bytes twice"));
-		}
-	}
+	let retained = net(stdout, name, RETAINED, "retained bytes")?;
+	let setup = net(stdout, name, SETUP, "setup bytes")?;
 	let mut found = None;
 	for rest in stdout.lines().filter_map(|line| line.strip_prefix(ALLOCS)) {
 		let malformed = || format!("a harness target printed {ALLOCS}{rest}, which no harness prints");
@@ -197,7 +197,7 @@ fn parse(stdout: &str, name: &str) -> Result<Record, String> {
 				let mut value = || fields.next().and_then(|n| n.parse::<u64>().ok()).ok_or_else(malformed);
 				let counted = [value()?, value()?, value()?];
 				(
-					Record::Counted((counted, 0), false),
+					Record::Counted((counted, 0, 0), false),
 					fields.next().ok_or_else(malformed)?,
 				)
 			}
@@ -210,11 +210,35 @@ fn parse(stdout: &str, name: &str) -> Result<Record, String> {
 		}
 	}
 	let mut found = found.ok_or_else(|| format!("counted none of {name}'s allocations"))?;
-	match (&mut found, retained) {
-		(Record::Counted((_, slot), _), Some(retained)) => *slot = retained,
-		(Record::Counted(..), None) => return Err(format!("counted {name}'s allocations but not its retained bytes")),
-		(Record::Bypassed, None) => {}
-		(Record::Bypassed, Some(_)) => return Err(format!("counted {name}'s retained bytes but not its allocations")),
+	match (&mut found, retained, setup) {
+		(Record::Counted((_, slot, setup_slot), _), Some(retained), Some(setup)) => {
+			*slot = retained;
+			*setup_slot = setup;
+		}
+		(Record::Counted(..), None, _) => {
+			return Err(format!("counted {name}'s allocations but not its retained bytes"));
+		}
+		(Record::Counted(..), _, None) => return Err(format!("counted {name}'s allocations but not its setup bytes")),
+		(Record::Bypassed, None, None) => {}
+		(Record::Bypassed, ..) => return Err(format!("counted {name}'s heap but not its allocations")),
+	}
+	Ok(found)
+}
+
+/// The one signed count `stdout` prints of `name` after `prefix`, which says `what` it is, if any.
+fn net(stdout: &str, name: &str, prefix: &str, what: &str) -> Result<Option<i64>, String> {
+	let mut found = None;
+	for rest in stdout.lines().filter_map(|line| line.strip_prefix(prefix)) {
+		let (value, of) = rest
+			.split_once(' ')
+			.and_then(|(value, of)| Some((value.parse::<i64>().ok()?, of)))
+			.ok_or_else(|| format!("a harness target printed {prefix}{rest}, which no harness prints"))?;
+		if of != name {
+			return Err(format!("counted the {what} of {of}, not {name}"));
+		}
+		if found.replace(value).is_some() {
+			return Err(format!("counted {name}'s {what} twice"));
+		}
 	}
 	Ok(found)
 }
@@ -228,7 +252,11 @@ fn measures(runs: &[Run]) -> Vec<Measure> {
 		.map(|(i, (name, unit))| {
 			let mut values: Vec<f64> = runs
 				.iter()
-				.map(|(counts, retained)| counts.get(i).map_or(*retained as f64, |&count| count as f64))
+				.map(|(counts, retained, setup)| match i {
+					3 => *retained as f64,
+					4 => *setup as f64,
+					_ => counts[i] as f64,
+				})
 				.collect();
 			values.sort_unstable_by(f64::total_cmp);
 			let mut measure = Measure::new(name, values[values.len() / 2], unit);
@@ -291,12 +319,16 @@ mod tests {
 
 	#[test]
 	fn parses_the_one_record_of_its_benchmark() {
-		let out = "noise\nswole allocs 3 96 64 a\nswole retained 0 a\nswole ran a\n";
-		assert_eq!(parse(out, "a").unwrap(), Record::Counted(([3, 96, 64], 0), false));
-		// Retained bytes, signed, on a line of their own, before or after the counts.
+		let out = "noise\nswole allocs 3 96 64 a\nswole retained 0 a\nswole setup 8 a\nswole ran a\n";
+		assert_eq!(parse(out, "a").unwrap(), Record::Counted(([3, 96, 64], 0, 8), false));
+		// Retained and setup bytes, signed, each on a line of its own, before or after the counts.
 		assert_eq!(
-			parse("swole retained -32 a b\nswole allocs 3 96 64 a b\n", "a b").unwrap(),
-			Record::Counted(([3, 96, 64], -32), false)
+			parse(
+				"swole setup -8 a b\nswole retained -32 a b\nswole allocs 3 96 64 a b\n",
+				"a b"
+			)
+			.unwrap(),
+			Record::Counted(([3, 96, 64], -32, -8), false)
 		);
 		assert_eq!(parse("swole allocs bypassed a b\n", "a b").unwrap(), Record::Bypassed);
 		assert!(parse("swole allocs 3 96 64 b\n", "a").unwrap_err().contains("not a"));
@@ -311,11 +343,16 @@ mod tests {
 			"swole allocs 1 2 3\n",
 			"swole ran a\n",
 			"swole allocs 1 2 3 a\n",
-			"swole allocs 1 2 3 a\nswole retained x a\n",
-			"swole allocs 1 2 3 a\nswole retained 1 b\n",
-			"swole allocs 1 2 3 a\nswole retained 1 a\nswole retained 1 a\n",
-			"swole retained 1 a\n",
+			"swole allocs 1 2 3 a\nswole setup 1 a\n",
+			"swole allocs 1 2 3 a\nswole retained 1 a\n",
+			"swole allocs 1 2 3 a\nswole retained x a\nswole setup 1 a\n",
+			"swole allocs 1 2 3 a\nswole retained 1 b\nswole setup 1 a\n",
+			"swole allocs 1 2 3 a\nswole retained 1 a\nswole setup 1 b\n",
+			"swole allocs 1 2 3 a\nswole retained 1 a\nswole retained 1 a\nswole setup 1 a\n",
+			"swole allocs 1 2 3 a\nswole retained 1 a\nswole setup 1 a\nswole setup 1 a\n",
+			"swole retained 1 a\nswole setup 1 a\n",
 			"swole allocs bypassed a\nswole retained 1 a\n",
+			"swole allocs bypassed a\nswole setup 1 a\n",
 		] {
 			assert!(parse(bad, "a").is_err(), "{bad}");
 		}
@@ -323,24 +360,26 @@ mod tests {
 
 	#[test]
 	fn one_run_is_exact_and_several_are_their_median_and_spread() {
-		let exact = measures(&[([3, 96, 64], -8)]);
+		let exact = measures(&[([3, 96, 64], -8, 512)]);
 		assert_eq!(
 			exact.iter().map(|m| m.value).collect::<Vec<_>>(),
-			[3.0, 96.0, 64.0, -8.0]
+			[3.0, 96.0, 64.0, -8.0, 512.0]
 		);
 		assert!(exact.iter().all(|m| m.spread.is_none()));
-		let sampled = measures(&[([5, 10, 8], -4), ([3, 30, 4], 16), ([4, 20, 6], 2)]);
+		let sampled = measures(&[([5, 10, 8], -4, 1), ([3, 30, 4], 16, 3), ([4, 20, 6], 2, 2)]);
 		assert_eq!(sampled[0].value, 4.0);
 		assert_eq!(sampled[0].spread, Some((3.0, 5.0)));
 		assert_eq!(sampled[1].spread, Some((10.0, 30.0)));
 		assert_eq!(sampled[2].value, 6.0);
 		assert_eq!(sampled[3].value, 2.0);
 		assert_eq!(sampled[3].spread, Some((-4.0, 16.0)));
+		assert_eq!(sampled[4].value, 2.0);
+		assert_eq!(sampled[4].spread, Some((1.0, 3.0)));
 	}
 
 	#[test]
 	fn labels_each_measure_and_adds_churn() {
-		let mut measures = measures(&[([2, 300, 100], -50)]);
+		let mut measures = measures(&[([2, 300, 100], -50, 64)]);
 		measures.push(Measure::new("time", 1.0, "ns"));
 		let mut side = crate::metrics::side(&measures);
 		let Value::Object(side) = &mut side else { unreachable!() };
@@ -349,6 +388,8 @@ mod tests {
 		assert_eq!(side["peak_live_bytes"]["sampled"], false);
 		assert_eq!(side["retained_bytes"]["value"], -50);
 		assert_eq!(side["retained_bytes"]["pass"], "allocation");
+		assert_eq!(side["setup_bytes"]["value"], 64);
+		assert_eq!(side["setup_bytes"]["pass"], "allocation");
 		assert_eq!(side["alloc_churn"]["value"], 3);
 		assert!(side["time"].get("pass").is_none());
 	}

@@ -15,12 +15,13 @@ pub struct Hooks {
 
 /// What the interposer counted over a window: allocations, their bytes, the most bytes the
 /// window's own allocations held at once, and the bytes the window allocated less every byte it
-/// freed.
+/// freed; and the same net change over the window before it, from the case's setup to the call.
 pub struct Counted {
 	pub count: u64,
 	pub bytes: u64,
 	pub peak: u64,
 	pub retained: i64,
+	pub setup: i64,
 }
 
 #[cfg(target_os = "linux")]
@@ -77,8 +78,13 @@ impl Hooks {
 		(self.stop)();
 	}
 
-	/// What the last window counted.
-	pub fn read(&self) -> Counted {
+	/// The open window's net change to the heap so far.
+	pub fn retained(&self) -> i64 {
+		(self.retained)()
+	}
+
+	/// What the last window counted, beside `setup`, the window before it's net change.
+	pub fn read(&self, setup: i64) -> Counted {
 		let mut out = [0u64; 3];
 		// SAFETY: `out` holds the three counts the interposer writes.
 		unsafe { (self.read)(out.as_mut_ptr()) };
@@ -88,6 +94,7 @@ impl Hooks {
 			bytes,
 			peak,
 			retained: (self.retained)(),
+			setup,
 		}
 	}
 
@@ -106,6 +113,6 @@ impl Hooks {
 			}
 		}
 		self.stop();
-		self.read().count > 0
+		self.read(0).count > 0
 	}
 }

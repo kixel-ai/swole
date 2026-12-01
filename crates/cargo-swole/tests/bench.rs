@@ -34,7 +34,15 @@ fn read(path: &Path) -> (String, Value) {
 		.collect();
 	let others: Vec<&str> = others.into_iter().filter(|name| *name != "spins").collect();
 	assert!(
-		others.is_empty() || others == ["alloc_bytes", "alloc_count", "peak_live_bytes", "retained_bytes"],
+		others.is_empty()
+			|| others
+				== [
+					"alloc_bytes",
+					"alloc_count",
+					"peak_live_bytes",
+					"retained_bytes",
+					"setup_bytes"
+				],
 		"{others:?}"
 	);
 	assert_eq!(unit, "ns");

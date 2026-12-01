@@ -276,7 +276,7 @@ impl File {
 }
 
 /// A count, which is whole, as a JSON number: negative only for a net change, as
-/// `retained_bytes`.
+/// `retained_bytes` and `setup_bytes`.
 fn whole(value: f64) -> Result<Number, String> {
 	if value.fract() != 0.0 || value.abs() >= 9e15 {
 		return Err(format!("{value} is not a count"));
