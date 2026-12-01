@@ -1020,9 +1020,8 @@ mod linux {
 			WAKE_AT, WATERMARK, perf_event_open,
 		};
 
-		/// The software CPU clock's sampling period in nanoseconds: short enough that a second of
-		/// one thread holds more samples than a ring does, though the kernel throttles samples
-		/// this fast, and more so on a busy host.
+		/// The software CPU clock's sampling period in nanoseconds: short enough that a fraction of
+		/// a second fills a ring, unless the kernel's sample cap is lower.
 		const PERIOD: u64 = 20_000;
 
 		unsafe extern "C" {
@@ -1045,17 +1044,17 @@ mod linux {
 			// maps no ring of an event that follows threads started later. It outlives the call, as
 			// a ring hangs up on a thread that exits.
 			let (tid, id) = std::sync::mpsc::channel();
-			let (go, wait) = std::sync::mpsc::channel::<()>();
+			let (go, wait) = std::sync::mpsc::channel::<Duration>();
 			let (spun, done) = std::sync::mpsc::channel::<()>();
 			let spinner = std::thread::spawn(move || {
 				// SAFETY: asks the calling thread's ID alone.
 				tid.send(unsafe { gettid() }).unwrap();
-				if wait.recv().is_err() {
+				let Ok(spin) = wait.recv() else {
 					return;
-				}
+				};
 				// Spun to this thread's CPU time, which the clock samples, so a busy host that runs it
 				// less takes longer, not fewer samples.
-				while cpu_time() < Duration::from_millis(1200) {
+				while cpu_time() < spin {
 					std::hint::spin_loop();
 				}
 				spun.send(()).unwrap();
@@ -1088,6 +1087,16 @@ mod linux {
 			// SAFETY: the kernel returned a new descriptor, which nothing else owns.
 			let ring = Ring::map(unsafe { OwnedFd::from_raw_fd(fd) }).unwrap();
 			let capacity = ring.size / MOST_RECORD;
+			// The kernel caps every event's samples a second at kernel.perf_event_max_sample_rate, which
+			// it lowers for good on a host whose perf interrupts once took too long, so the spin lasts
+			// long enough at the cap in force, with margin for the kernel lowering it further.
+			let cap: u64 = std::fs::read_to_string("/proc/sys/kernel/perf_event_max_sample_rate")
+				.unwrap()
+				.trim()
+				.parse()
+				.unwrap();
+			let rate = cap.min(1_000_000_000 / PERIOD);
+			let spin = Duration::from_secs_f64(1.5 * capacity as f64 / rate as f64);
 			let mut rings = Rings {
 				rings: vec![ring],
 				pid: std::process::id(),
@@ -1096,7 +1105,7 @@ mod linux {
 				.during({
 					let go = go.clone();
 					move || {
-						go.send(()).unwrap();
+						go.send(spin).unwrap();
 						done.recv().unwrap();
 					}
 				})
