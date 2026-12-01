@@ -27,7 +27,9 @@ With swole pinned at `325c12c8` (the first crates.io publish, which already has 
 The witness undercuts both the README and the floor design below:
 
 - [Bench](/README.md#bench) says two processes of one build differ by "a few tenths of a percent". Here they differ by up to 8.9%. Correct that line once the cause is known.
-- Every flagged case was slower, none faster, and turning ASLR off flagged more cases. That points to a bias that stays fixed for each side, not random noise: something that differs between the base's process and the head's even when their bytes match. Candidates: the executable's path, which lands in `argv[0]`, `AT_EXECFN`, and the environment and so shifts the stack's alignment (the base runs from the compare's worktree, the head from `target/`); what each side's environment holds; and which side starts first. An A/A floor timed from a second process of the *same* executable at the *same* path, as planned, shares those and would not see such a bias. See Waiting.
+- Every flagged case was slower, none faster, and turning ASLR off flagged more cases. That points to a bias that stays fixed for each side, not random noise: something that differs between the base's process and the head's even when their bytes match. Candidates: the executable's path, which lands in `argv[0]`, `AT_EXECFN`, and the environment and so shifts the stack's alignment (the base runs from the compare's worktree, the head from `target/`); what each side's environment holds; and which side starts first. An A/A floor timed from a second process of the *same* executable at the *same* path, as planned, shares those and would not see such a bias.
+
+Decided 2026-12-01 (maintainer, /quest-run, [decision](https://github.com/kixel-ai/swole/pull/96#issuecomment-7324544121)): ✅ outcome first: commit to the Goal (byte-identical executables flag nothing, and a known slowdown is flagged, verified on a GitHub-hosted runner), find and fix the bias's cause, and add noise floors only for the noise that remains (rejected: noise floors as planned; noise floors measured across both paths).
 
 ### Implementation
 
@@ -43,13 +45,6 @@ Recommendations for the floors, if step 3 needs them:
 - Time the A/A pair with the existing `paired` machinery, once per benchmark with no floor yet and once more otherwise, for only the benchmarks that need it, as `quick` does.
 - A GitHub-hosted runner starts with an empty `~/.cache/swole/noise`, and its CPU, and so its fingerprint, can differ between runs. A floor must hold on the run that learns it, not only on a host that kept one.
 - Annotate `bench`'s table and `--report` as `quick`'s are.
-
-## Waiting
-
-- Maintainer: What should this quest commit to fixing, now that the kodecs witness shows a fixed bias rather than random noise? In moq-dev/kodecs, `swole bench` flagged 14 of 39 byte-identical kodecs-rtmp cases as slower (up to 8.9%) and none as faster, and 19 of 39 with ASLR off. The plan so far was an A/A floor: time the head against a second process of the same executable, and treat any change smaller than that spread as noise. That floor shares the path and environment the bias may come from, so it may not catch it.
-  - Outcome first (Recommended) - commit to the Goal (identical code flags nothing, a known slowdown is flagged, verified on a hosted runner); find the bias's cause and fix it, then add A/A floors only for the noise left over. Fixes the bias instead of widening every verdict to hide it.
-  - A/A floors as planned - keep the plan as it was; ships the designed mechanism, but may leave the bias, and the kodecs gate's false regressions, in place.
-  - Floors timed across the two paths - learn the floor from the head's executable run from both sides' paths, so the floor includes the bias; flags nothing on identical code, but hides real changes up to the bias's size (8.9% here) behind it.
 
 ## Related
 
