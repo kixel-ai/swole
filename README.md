@@ -389,19 +389,19 @@ changed` or `the variable X changed`. A result depends on:
 - the benchmark's executable, and the contents of every library the dynamic loader lists for it;
 - its launch: arguments, working directory, and the variables swole's harness, Cargo, and
   CodSpeed set, which [what a benchmark reads](#what-a-benchmark-reads) leaves out of its trace;
-- everything its processes read in setup, traced as that section says, as observed again: each
-  variable's value, a file's contents, a directory's members, a path's metadata (type,
-  permissions, owner, and for a file its size and modification time), a link's target, and a
-  path that was missing.
+- everything its processes read in setup during the counting and allocation passes, traced as
+  that section says and observed again: each variable's value, a file's contents, a directory's
+  members, a path's metadata (type, permissions, owner, and for a file its size and modification
+  time), a link's target, and a path that was missing.
 
 What swole cannot observe again is never kept: a path opened for writing, a device or other file
 that is not a regular one, a path the trace could not resolve, a read by a call it does not know,
 an input written as the run began, a setup that started a process or opened a socket (the
 preload records `fork`, `posix_spawn`, `system`, `popen`, and `socket`, so a child that loads no
-preload counts too). A benchmark beside which other threads ran, or that read anything in a
-measured call, is sampled fresh on every run. What the trace misses, a program walking `environ`
-itself, a library it `dlopen`s, a process started by `vfork`, `clone`, or a raw system call, and
-what the allocation pass alone reads, the reuse misses too, as `sim`'s exactness does.
+preload counts too). A benchmark beside which other threads ran is sampled fresh on every run.
+A measured host read fails an exact pass and prevents reuse of a sampled result. The trace
+misses a program walking `environ` itself, a library it `dlopen`s, and a process started by
+`vfork`, `clone`, or a raw system call.
 
 A result in `quick` is the one measured earlier, native counters and all; reuse it when that
 suffices and pass `--no-cache` when a fresh count is the point. `--no-cache` reads and writes no
@@ -1009,7 +1009,9 @@ tables, like `bench`, and runs the one named, a whole name or any part that name
 under the `sim` Valgrind with Callgrind dumping every source line and instruction
 (`--dump-line=yes --dump-instr=yes`); `sim` itself leaves both off, so bulk counts stay fast.
 It is Linux's, like `sim`, and disassembles with `objdump`, which the flake's wrapper and dev
-shell carry. It prints:
+shell carry. It fails if the input trace is missing, corrupt, or incomplete. For a single-threaded
+run, the report warns above the profile if a measured call reads the environment or files, or if
+a watched harness leaves no measured window. It prints:
 
 - the benchmark's estimated cycles and instructions, and the hottest functions by self cost, each
   with the byte size of its symbol in the benchmark's executable, and that executable's whole
@@ -1082,7 +1084,9 @@ with the least and most of its samples:
 ```
 
 `bench --out` writes the working tree's times as the run's own sample, and with a base, the
-base's as a sample naming its commit:
+base's as a sample naming its commit. Each side's time, allocations, and recorded counters
+name that side's build fingerprint. The comparison table marks paired rows
+`environment changed` when the fingerprints differ.
 
 ```json
 {"samples":[{"commit":"<the base's full commit ID>","metrics":{"benches/varint.rs::encode[300]":{"time (x86_64-1a2b3c4d5e6f)":{"value":20.3}}}},
@@ -1110,6 +1114,10 @@ and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchma
    "head":{"time":{"value":19.2,"unit":"ns"},"instructions:u":{"value":77.0,"unit":"events"},"user time":{"value":19.0,"unit":"ns"}},
    "change":{"value":0.9458,"lower":0.9412,"upper":0.9501,"unit":"head/base"}}}}
 ```
+
+In a paired `bench` report, `fingerprint` and `host` describe the working tree's build.
+When the base's build fingerprint differs, the report adds `base_fingerprint` and `base_host`.
+If the working tree builds no selected benchmarks, `fingerprint` and `host` describe the base.
 
 `schema_version` is 1, and moves only when a field it holds changes meaning or goes away: a
 reader that knows its version reads every field it knows the same way, and ignores one it does
