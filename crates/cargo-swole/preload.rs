@@ -352,13 +352,6 @@ use test_shim::log;
 
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
-/// SplitMix64's output permutation, shared by the RNG and clock jitter.
-fn mix(mut word: u64) -> u64 {
-	word = (word ^ (word >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-	word = (word ^ (word >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-	word ^ (word >> 31)
-}
-
 /// Writes the stream's next `len` bytes to `buf`.
 ///
 /// # Safety
@@ -368,8 +361,10 @@ unsafe fn fill(buf: *mut u8, len: usize) {
 	let words = len.div_ceil(8) as u64;
 	let first = DRAWN.fetch_add(words, Relaxed);
 	for i in 0..words {
-		let word = SEED.wrapping_add((first + i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-		let bytes = mix(word).to_le_bytes();
+		let mut z = SEED.wrapping_add((first + i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+		z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+		z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+		let bytes = (z ^ (z >> 31)).to_le_bytes();
 		let at = i as usize * 8;
 		let n = (len - at).min(8);
 		// SAFETY: the caller hands `len` writable bytes at `buf`, and `at + n <= len`.
@@ -614,7 +609,12 @@ pub unsafe extern "C" fn clock_nanosleep(
 	rest: *mut Timespec,
 ) -> c_int {
 	#[cfg(test_shim)]
-	if unsafe { at.as_ref() }.is_some_and(Timespec::positive) {
+	if unsafe { at.as_ref() }.is_some_and(|at| {
+		if flags & TIMER_ABSTIME != 0 && let Some(base) = base(clock) {
+			return ahead(base, at).is_some_and(|ns| ns > 0);
+		}
+		at.positive()
+	}) {
 		test_shim::denied(b"clock_nanosleep");
 	}
 	let real = real!("clock_nanosleep": unsafe extern "C" fn(c_int, c_int, *const Timespec, *mut Timespec) -> c_int);
@@ -772,7 +772,14 @@ macro_rules! until {
 		pub unsafe extern "C" fn $name($($arg: $ty,)* at: *const Timespec) -> $ret {
 			let real = real!(fn $name: unsafe extern "C" fn($($ty,)* *const Timespec) -> $ret);
 			// SAFETY: the caller's arguments, with the deadline on the same clock.
-			until($clock, at, |at| unsafe { real($($arg,)* at) }, $expired)
+			until($clock, at, |at| {
+				let done = unsafe { real($($arg,)* at) };
+				#[cfg(test_shim)]
+				if $expired(&done) {
+					test_shim::denied(stringify!($name).as_bytes());
+				}
+				done
+			}, $expired)
 		}
 	)*};
 }
@@ -872,6 +879,8 @@ pub unsafe extern "C" fn syscall(
 		test_shim::perturb();
 	}
 	match n {
+		#[cfg(test_shim)]
+		test_shim::IO_URING_ENTER => unsafe { test_shim::enter(real, a, b, c, d, e, f) },
 		// SAFETY: the caller's arguments, as getrandom takes them.
 		SYS_GETRANDOM => (unsafe { getrandom(a as *mut c_void, b as usize, c as c_uint) }) as c_long,
 		// SAFETY: the caller's arguments, as clock_gettime takes them.

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -23,6 +24,7 @@ pub(super) fn exec(args: &[String]) -> Result<(), String> {
 	let mut command = Command::new(executable);
 	command
 		.args(args)
+		.env_remove("SWOLE_TEST_SEED")
 		.env_remove("SWOLE_TEST_WARP")
 		.env_remove("SWOLE_TEST_LOADED_FD");
 	let marker = if preload.is_empty() {
@@ -74,6 +76,13 @@ pub(super) fn exec(args: &[String]) -> Result<(), String> {
 		command
 			.env("LD_PRELOAD", preload)
 			.env("SWOLE_TEST_LOADED_FD", fd.to_string());
+		if workspace.is_empty() {
+			// Batches sharing host scratch and ports need distinct, replayable random streams.
+			let mut seed = DefaultHasher::new();
+			Path::new(executable).file_name().hash(&mut seed);
+			args.hash(&mut seed);
+			command.env("SWOLE_TEST_SEED", seed.finish().to_string());
+		}
 		if !warp.is_empty() {
 			command.env("SWOLE_TEST_WARP", warp);
 		}
@@ -222,9 +231,17 @@ fn filesystem(
 		"/bin",
 		"/usr/bin",
 		"/nix/store",
+		"/usr/local/lib",
+		"/usr/local/lib64",
 		"/etc/ld.so.cache",
-		"/dev/null",
-		"/dev/zero",
+		"/etc/hosts",
+		"/etc/host.conf",
+		"/etc/nsswitch.conf",
+		"/etc/resolv.conf",
+		"/etc/gai.conf",
+		"/etc/ssl/certs",
+		"/etc/pki/tls/certs",
+		"/proc/self/fd",
 	] {
 		let dir = Path::new(dir);
 		if dir.try_exists()? {
@@ -245,6 +262,16 @@ fn filesystem(
 			read & !landlock::BitFlags::from(AccessFs::ReadDir)
 		};
 		rules = rules.add_rule(PathBeneath::new(PathFd::new(&path)?, access))?;
+	}
+	// These character devices discard writes. They do not expose writable host files.
+	for device in ["/dev/null", "/dev/zero", "/dev/full"] {
+		let path = Path::new(device);
+		if path.try_exists()? {
+			rules = rules.add_rule(PathBeneath::new(
+				PathFd::new(path)?,
+				AccessFs::ReadFile | AccessFs::WriteFile,
+			))?;
+		}
 	}
 	let status = rules
 		.add_rule(PathBeneath::new(PathFd::new(tmp)?, all))?

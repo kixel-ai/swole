@@ -650,6 +650,18 @@ mod clock {
 	}
 
 	#[test]
+	fn random_batch_a() { batch_sample("a"); }
+	#[test]
+	fn random_batch_b() { batch_sample("b"); }
+	fn batch_sample(name: &str) {
+		if let Some(dir) = std::env::var_os("FX_BATCH_SAMPLES") {
+			let mut word = 0_u64;
+			assert_eq!(unsafe { libc::getentropy((&mut word as *mut u64).cast(), 8) }, 0);
+			std::fs::write(std::path::Path::new(&dir).join(name), word.to_le_bytes()).unwrap();
+		}
+	}
+
+	#[test]
 	fn expired_poll() {
 		unsafe { libc::poll(std::ptr::null_mut(), 0, 1); }
 	}
@@ -668,6 +680,23 @@ mod clock {
 	fn clock_sleep() {
 		let span = libc::timespec { tv_sec: 0, tv_nsec: 1_000_000 };
 		unsafe { libc::clock_nanosleep(libc::CLOCK_MONOTONIC, 0, &span, std::ptr::null_mut()); }
+	}
+
+	#[test]
+	fn past_sleep() {
+		let at = libc::timespec { tv_sec: 1, tv_nsec: 0 };
+		assert_eq!(unsafe { libc::clock_nanosleep(libc::CLOCK_MONOTONIC, libc::TIMER_ABSTIME, &at, std::ptr::null_mut()) }, 0);
+	}
+
+	#[test]
+	fn expired_semaphore() {
+		unsafe {
+			let mut sem = std::mem::zeroed();
+			assert_eq!(libc::sem_init(&mut sem, 0, 0), 0);
+			let mut at = std::mem::zeroed();
+			assert_eq!(libc::clock_gettime(libc::CLOCK_REALTIME, &mut at), 0);
+			libc::sem_timedwait(&mut sem, &at);
+		}
 	}
 
 	#[test]
@@ -747,11 +776,12 @@ mod clock {
 			("expired_clockwait", "pthread_cond_clockwait"),
 			("expired_epoll_mask", "epoll_pwait"),
 			("clock_sleep", "clock_nanosleep"),
+			("expired_semaphore", "sem_timedwait"),
 		] {
 			let result = failure(&report, &format!("clock::{name}"));
 			assert!(result.contains(call) && result.contains("--real-time"), "{result}");
 		}
-		assert!(report.contains("3 passed, 10 failed"), "{report}");
+		assert!(report.contains("6 passed, 11 failed"), "{report}");
 		let out = strict(
 			&dir,
 			&[
@@ -779,6 +809,15 @@ mod clock {
 			assert!(out.status.success(), "{}", text(&out));
 			std::fs::read_to_string(path).unwrap()
 		};
+		let batches = strict(&dir, &["--no-clippy", "--no-sandbox", "--jobs", "2", "random_batch"])
+			.env("FX_BATCH_SAMPLES", &*dir)
+			.output()
+			.unwrap();
+		assert!(batches.status.success(), "{}", text(&batches));
+		assert_ne!(
+			std::fs::read(dir.join("a")).unwrap(),
+			std::fs::read(dir.join("b")).unwrap()
+		);
 		let fixed = sample(false, "7");
 		assert!(fixed.ends_with(" 1000"), "{fixed}");
 		let warped = sample(true, "7");
@@ -799,7 +838,9 @@ mod clock {
 mod isolation {{
 	fn isolated() {{
 		use std::net::{{TcpListener, TcpStream}};
-		let _private = TcpListener::bind(("127.0.0.1", {port})).unwrap();
+		let _private = TcpListener::bind(("localhost", {port})).unwrap();
+		std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap();
+		assert!(std::fs::read_dir("/proc/self/fd").unwrap().next().is_some());
 		assert_eq!(TcpStream::connect("192.0.2.1:1").unwrap_err().raw_os_error(), Some(101));
 		assert!(std::env::var_os("FX_HOST_ONLY").is_none());
 		assert_eq!(std::env::var("FX_CAPTURED").unwrap(), "cargo");

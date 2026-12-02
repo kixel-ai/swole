@@ -41,9 +41,10 @@ filters, runs only the tests whose names contain one. Cargo's configured target 
 each binary.
 
 Native Linux batches get private loopback and IPC, a fresh writable TMPDIR and Cargo's test
-environment with ambient variables removed. Private mounts and Landlock restrict writes to TMPDIR. GNU x86_64 and aarch64
-tests use a deterministic clock and RNG. Sleeps, armed timers and expired timed waits fail
-the test. Cross, configured target runners and non-Linux hosts use their own environment.
+environment with ambient variables removed. Private mounts and Landlock restrict file changes to
+TMPDIR. Dynamically linked GNU x86_64 and aarch64 tests and the programs they launch inherit a
+deterministic clock and RNG. Sleeps, armed timers and expired timed waits (including background
+library waits) abort that process. Cross, configured target runners and non-Linux hosts use their own environment.
 
 options:
   --timeout <dur>   how long each test, and each binary's start-up, may run, as 500ms, 60s, or
@@ -1161,8 +1162,13 @@ fn list(run: &Run, binary: &Binary, probe_shuffle: bool) -> Result<(Vec<String>,
 		} else {
 			process::describe(status)
 		};
+		let hint = if run.workspace.is_some() && binary.native_linux() {
+			" (pass --no-sandbox if the binary needs host files or environment)"
+		} else {
+			""
+		};
 		return Err(format!(
-			"test binary {} failed listing its tests ({why}):\n{}{}",
+			"test binary {} failed listing its tests ({why}){hint}:\n{}{}",
 			binary.label,
 			indent(&out),
 			indent(&String::from_utf8_lossy(&err))
