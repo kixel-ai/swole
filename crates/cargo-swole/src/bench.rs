@@ -207,20 +207,9 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			job.label
 		));
 	}
-	// The working tree's build gives the series its fingerprint; a base built with other flags is timed beside it.
-	let rustflags = after
-		.values()
-		.next()
-		.map(|job| job.rustflags.clone())
-		.unwrap_or_default();
 	let empty = BTreeMap::new();
-	let mut names: BTreeSet<String> = before
-		.as_ref()
-		.unwrap_or(&empty)
-		.keys()
-		.chain(after.keys())
-		.cloned()
-		.collect();
+	let base_jobs = before.as_ref().unwrap_or(&empty);
+	let mut names: BTreeSet<String> = base_jobs.keys().chain(after.keys()).cloned().collect();
 	if let Some(wanted) = &options.benchmarks {
 		missing(wanted, |name| names.contains(name))?;
 		names.retain(|name| wanted.contains(name));
@@ -228,6 +217,11 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	if names.is_empty() {
 		return Err("no benchmark ran".to_owned());
 	}
+	let base_job = base_jobs.values().next();
+	let head_job = after.values().next();
+	// With nothing built on one side, the side that ran supplies the only fingerprint.
+	let rustflags = [base_job.or(head_job), head_job.or(base_job)]
+		.map(|job| job.expect("at least one benchmark built").rustflags.clone());
 	let (mut before, mut after) = (before, after);
 	// Leased once the builds are done, so a run holds its core only while it times.
 	let reservation = crate::cores::reserve(perf.map(|perf| &perf.pmu))?;
@@ -581,11 +575,12 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		Some(bench_libc) => native.with_libc(Some(bench_libc)),
 		None => native,
 	};
-	let native = native.with_rustflags(&rustflags);
-	let host = native.label();
-	eprintln!("swole: fingerprint {host}");
+	let [base_native, head_native] = rustflags.each_ref().map(|flags| native.with_rustflags(flags));
+	let [base_host, head_host] = [&base_native, &head_native].map(Native::label);
+	eprintln!("swole: fingerprint {head_host}");
 	let paired = checkout.is_some();
-	let (rendered, order) = table(&times, paired, &details);
+	let environment_changed = base_host != head_host;
+	let (rendered, order) = table(&times, paired, &details, environment_changed);
 	print!("{rendered}");
 	if let Some(kernel) = kernel.filter(|_| !every.is_empty()) {
 		let names: Vec<&str> = every.iter().map(String::as_str).collect();
@@ -633,7 +628,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	}
 	let sha = checkout.as_ref().map(|checkout| checkout.sha.as_str());
 	if let Some(out) = &options.out {
-		file(&times, &details, &host, sha)?.write(out)?;
+		file(&times, &details, [&base_host, &head_host], sha)?.write(out)?;
 		eprintln!("swole: wrote {}", out.display());
 	}
 	if let Some(path) = &options.report {
@@ -643,7 +638,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			&texts,
 			&seen,
 			&profiles,
-			(&host, &native.describe()),
+			[(&base_host, &base_native), (&head_host, &head_native)],
 			sha,
 		)
 		.write(path)?;
@@ -1471,6 +1466,7 @@ fn table(
 	times: &BTreeMap<String, Times>,
 	paired: bool,
 	details: &[BTreeMap<String, Vec<Measure>>; 2],
+	environment_changed: bool,
 ) -> (String, Vec<(String, bool)>) {
 	let cell = |time: Option<f64>| time.map_or("-".to_owned(), duration);
 	if !paired {
@@ -1483,6 +1479,11 @@ fn table(
 		return (out, times.keys().map(|name| (name.clone(), false)).collect());
 	}
 	let percent = |ratio: f64| format!("{:+.2}%", (ratio - 1.0) * 100.0);
+	let environment = if environment_changed {
+		", environment changed"
+	} else {
+		""
+	};
 	let rows = times
 		.iter()
 		.map(|(name, times)| {
@@ -1504,7 +1505,7 @@ fn table(
 				Times::Both { ratio, .. } => metrics::Row {
 					name,
 					cells: cells(
-						&percent(ratio.value),
+						&format!("{}{environment}", percent(ratio.value)),
 						&format!("{} to {}", percent(ratio.lower), percent(ratio.upper)),
 					),
 					rank: if ratio.lower > 1.0 || ratio.upper < 1.0 {
@@ -1531,25 +1532,25 @@ fn table(
 	metrics::headline("base | head | change | 95% interval", "---:|---:|---:|---:", rows)
 }
 
-/// The times, and each side's allocations from `details`, as a `metrics.json`: the working tree's
-/// as the run's own commit's, and the base's, when there is one, as its commit's.
+/// The times, allocations, and recorded counters as a `metrics.json`, under each side's fingerprint.
 fn file(
 	times: &BTreeMap<String, Times>,
 	details: &[BTreeMap<String, Vec<Measure>>; 2],
-	host: &str,
+	hosts: [&str; 2],
 	base: Option<&str>,
 ) -> Result<metrics::File, String> {
-	let measure = format!("time ({host})");
-	let mut units = BTreeMap::from([(measure.clone(), UNIT)]);
-	let allocs_label = crate::heap::fingerprint(host, false);
-	let mut values = |side: fn(&Times) -> Option<f64>,
-	                  details: &BTreeMap<String, Vec<Measure>>|
-	 -> Result<BTreeMap<String, BTreeMap<String, metrics::Point>>, String> {
+	let mut units = BTreeMap::new();
+	let mut values = |side: usize| -> Result<BTreeMap<String, BTreeMap<String, metrics::Point>>, String> {
+		let host = hosts[side];
+		let measure = format!("time ({host})");
+		let allocs_label = crate::heap::fingerprint(host, false);
 		let mut values = BTreeMap::new();
 		for (name, times) in times {
-			let Some(time) = side(times) else { continue };
+			let Some(time) = [times.base(), times.head()][side] else {
+				continue;
+			};
 			let mut measures = BTreeMap::from([(measure.clone(), number(time).into())]);
-			let allocs = details.get(name).map(Vec::as_slice).unwrap_or_default();
+			let allocs = details[side].get(name).map(Vec::as_slice).unwrap_or_default();
 			for (series, unit, found) in crate::heap::series(allocs, &allocs_label) {
 				units.insert(series.clone(), unit);
 				measures.insert(series, metrics::Point::of(found)?);
@@ -1565,18 +1566,21 @@ fn file(
 			}
 			values.insert(name.clone(), measures);
 		}
+		if !values.is_empty() {
+			units.insert(measure, UNIT);
+		}
 		Ok(values)
 	};
 	let mut samples = Vec::new();
 	if let Some(base) = base {
 		samples.push(metrics::Sample {
 			commit: Some(base.to_owned()),
-			values: values(Times::base, &details[0])?,
+			values: values(0)?,
 		});
 	}
 	samples.push(metrics::Sample {
 		commit: None,
-		values: values(Times::head, &details[1])?,
+		values: values(1)?,
 	});
 	Ok(metrics::File { units, samples })
 }
@@ -1592,8 +1596,8 @@ fn report(
 	seen: &BTreeMap<String, bool>,
 	// Each changed benchmark's profile, by side.
 	profiles: &BTreeMap<String, [crate::profile::Profile; 2]>,
-	// The fingerprint, and the host that describes it.
-	(host, describe): (&str, &str),
+	// Each side's fingerprint and the host that describes it.
+	[(base_host, base_native), (head_host, head_native)]: [(&str, &Native); 2],
 	base: Option<&str>,
 ) -> metrics::Report {
 	let mut benchmarks = BTreeMap::new();
@@ -1633,7 +1637,12 @@ fn report(
 		}
 		benchmarks.insert(name.clone(), entry);
 	}
-	metrics::Report::new(Mode::Bench, host, describe, base, benchmarks)
+	let base_description = base.filter(|_| base_host != head_host).map(|_| base_native.describe());
+	let base = base.map(|commit| metrics::ReportBase {
+		commit,
+		host: base_description.as_deref().map(|description| (base_host, description)),
+	});
+	metrics::Report::new(Mode::Bench, (head_host, &head_native.describe()), base, benchmarks)
 }
 
 /// A time to five significant digits, more than load lets a run resolve.
@@ -2270,7 +2279,7 @@ mod tests {
 		]);
 		let mut details: [BTreeMap<String, Vec<Measure>>; 2] = Default::default();
 		assert_eq!(
-			table(&times, true, &details).0,
+			table(&times, true, &details, false).0,
 			"| benchmark | base | head | change | 95% interval |\n|---|---:|---:|---:|---:|\n\
 			 | a | 2.000 µs | 1.500 µs | -25.00% | -32.50% to -17.50% |\n\
 			 | gone | 5.000 ns | - | removed |  |\n\
@@ -2300,7 +2309,7 @@ mod tests {
 		let mpki = |value: f64| vec![Measure::new("LLC MPKI:u", value, "MPKI")];
 		details[0].insert("slow".to_owned(), mpki(1.0));
 		details[1].insert("slow".to_owned(), mpki(3.0));
-		let (rendered, order) = table(&sorted, true, &details);
+		let (rendered, order) = table(&sorted, true, &details, false);
 		assert_eq!(
 			rendered,
 			"| benchmark | base | head | change | 95% interval | likely cause |\n|---|---:|---:|---:|---:|---|\n\
@@ -2321,7 +2330,7 @@ mod tests {
 				Measure::new("user time", 1.5, "ns"),
 			],
 		);
-		let json = file(&times, &details, "x86_64-0123456789ab", Some(&base))
+		let json = file(&times, &details, ["x86_64-0123456789ab"; 2], Some(&base))
 			.unwrap()
 			.json()
 			.unwrap();
