@@ -1117,6 +1117,7 @@ and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchma
 
 In a paired `bench` report, `fingerprint` and `host` describe the working tree's build.
 When the base's build fingerprint differs, the report adds `base_fingerprint` and `base_host`.
+If the working tree builds no selected benchmarks, `fingerprint` and `host` describe the base.
 
 `schema_version` is 1, and moves only when a field it holds changes meaning or goes away: a
 reader that knows its version reads every field it knows the same way, and ignores one it does
