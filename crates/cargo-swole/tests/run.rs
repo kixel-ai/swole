@@ -13,6 +13,7 @@ use common::scratch;
 
 /// The benchmarks the fixture runs, `name=iterations` comma-separated, when it is the program.
 const FIXTURE: &str = "SWOLE_FIXTURE";
+const COUNTER_OVERFLOW: &str = "SWOLE_TEST_COUNTER_OVERFLOW";
 
 /// Callgrind's client request codes, from valgrind/callgrind.h.
 const BASE: u64 = (b'C' as u64) << 24 | (b'T' as u64) << 16;
@@ -430,6 +431,7 @@ fn target(bench: &str, args: &[&str]) -> Command {
 			"CARGO_TARGET_DIR",
 			Path::new(env!("CARGO_TARGET_TMPDIR")).join("harness-target"),
 		)
+		.env_remove(COUNTER_OVERFLOW)
 		.env_remove("GITHUB_STEP_SUMMARY");
 	command
 }
@@ -605,8 +607,6 @@ fn counts_allocations_as_a_global_allocator_does() {
 fn carries_recorded_counts_through_sim_and_quick() {
 	let dir = scratch("recorded");
 	let file = "crates/swole/benches/recorded.rs::";
-	let list = dir.join("list");
-	std::fs::write(&list, format!("{file}steady\n{file}threaded\n")).unwrap();
 	for mode in ["sim", "quick"] {
 		let metrics = dir.join(format!("{mode}.json"));
 		let report = dir.join(format!("{mode}-report.json"));
@@ -614,8 +614,6 @@ fn carries_recorded_counts_through_sim_and_quick() {
 			"recorded",
 			&[
 				mode,
-				"--benchmarks",
-				list.to_str().unwrap(),
 				"--out",
 				metrics.to_str().unwrap(),
 				"--report",
@@ -689,7 +687,7 @@ fn carries_recorded_counts_through_sim_and_quick() {
 fn rejects_recorded_counter_overflow() {
 	let dir = scratch("recorded-overflow");
 	let list = dir.join("list");
-	let name = "crates/swole/benches/recorded.rs::overflowing";
+	let name = "crates/swole/benches/recorded.rs::overflowing[enabled]";
 	std::fs::write(&list, format!("{name}\n")).unwrap();
 	for mode in ["sim", "quick", "bench"] {
 		let metrics = dir.join(format!("{mode}.json"));
@@ -703,6 +701,7 @@ fn rejects_recorded_counter_overflow() {
 				metrics.to_str().unwrap(),
 			],
 		)
+		.env(COUNTER_OVERFLOW, "1")
 		.output()
 		.unwrap();
 		let err = String::from_utf8_lossy(&out.stderr);

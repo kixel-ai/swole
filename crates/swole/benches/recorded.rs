@@ -1,7 +1,6 @@
 //! Benchmarks that exercise steady, threaded, and overflowing counters through swole.
 
 use std::hint::black_box;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use swole::{Counter, bench};
 
@@ -25,16 +24,13 @@ fn threaded() {
 	std::thread::spawn(|| WORKER.add(5)).join().unwrap();
 }
 
-#[bench]
-fn overflowing() {
+// Only the CLI rejection test lists this deliberately invalid case.
+#[bench(args = std::env::var_os("SWOLE_TEST_COUNTER_OVERFLOW").map(|_| "enabled"))]
+fn overflowing(_: &str) {
 	static TOTAL: Counter = Counter::new("audit_total");
-	static WARMED: AtomicBool = AtomicBool::new(false);
-	// Leave the first call valid so `cargo test --all-targets` can run the fixture natively.
-	if WARMED.swap(true, Ordering::Relaxed) {
-		TOTAL.add(u64::MAX);
-		TOTAL.add(1);
-		TOTAL.add(7);
-	}
+	TOTAL.add(u64::MAX);
+	TOTAL.add(1);
+	TOTAL.add(7);
 }
 
 fn main() {
