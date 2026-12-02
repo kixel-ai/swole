@@ -917,8 +917,8 @@ mod tests {
 		// process or a socket, is no host path.
 		for line in [
 			"setup open 0 0 /tmp/.tmpAbC123 r\n",
-			"setup readlink 0 0 /proc/self -> 4242\n",
-			"setup readlink 0 0 /proc/thread-self -> 4242/task/4243\n",
+			"setup readlink 0 0 /proc/self 4242\n",
+			"setup readlink 0 0 /proc/thread-self 4242/task/4243\n",
 			"setup socket 0 0 /\n",
 			"setup fork 0 0 /\n",
 			"setup statx 2 0 /a/sub/../../a/x\n",
