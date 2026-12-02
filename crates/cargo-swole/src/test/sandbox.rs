@@ -1,9 +1,11 @@
 //! Native Linux setup in a fresh single-threaded helper, after mbx reserves the batch's CPU.
 
 use std::collections::BTreeMap;
+use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -51,6 +53,7 @@ pub(super) fn exec(args: &[String]) -> Result<(), String> {
 				"cannot set up the test namespaces: {e}. Allow unprivileged user namespaces for swole or pass --no-sandbox"
 			)
 		})?;
+		private_mounts(&tmp).map_err(|e| format!("cannot make the test filesystem read-only outside TMPDIR: {e}. Enable private mount namespaces or pass --no-sandbox"))?;
 		filesystem(
 			Path::new(workspace),
 			Path::new(executable),
@@ -82,7 +85,8 @@ pub(super) fn exec(args: &[String]) -> Result<(), String> {
 fn namespaces() -> io::Result<()> {
 	// SAFETY: these calls affect only this single-threaded batch launcher.
 	let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-	if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWIPC) } == -1 {
+	if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWIPC | libc::CLONE_NEWNS) } == -1
+	{
 		return Err(io::Error::last_os_error());
 	}
 	fn map(path: &str, value: String) -> io::Result<()> {
@@ -126,6 +130,65 @@ fn namespaces() -> io::Result<()> {
 		}
 	}
 	Ok(())
+}
+
+/// Protects metadata operations outside scratch, including chmod and utimensat, which Landlock
+/// does not mediate. Every inherited submount and every alias must be read-only too.
+fn private_mounts(tmp: &Path) -> io::Result<()> {
+	fn attributes(path: &CStr, flags: u32, set: u64, clear: u64) -> io::Result<()> {
+		let attr = libc::mount_attr {
+			attr_set: set,
+			attr_clr: clear,
+			propagation: 0,
+			userns_fd: 0,
+		};
+		// SAFETY: path and the kernel ABI structure remain live for the syscall.
+		if unsafe {
+			libc::syscall(
+				libc::SYS_mount_setattr,
+				libc::AT_FDCWD,
+				path.as_ptr(),
+				flags,
+				&attr,
+				size_of_val(&attr),
+			)
+		} < 0
+		{
+			return Err(io::Error::last_os_error());
+		}
+		Ok(())
+	}
+	let tmp = CString::new(tmp.as_os_str().as_bytes())?;
+	let recursive = libc::AT_RECURSIVE as u32;
+	// No mount event from this namespace may propagate to its parent.
+	if unsafe {
+		libc::mount(
+			std::ptr::null(),
+			c"/".as_ptr(),
+			std::ptr::null(),
+			libc::MS_PRIVATE | libc::MS_REC,
+			std::ptr::null(),
+		)
+	} < 0
+	{
+		return Err(io::Error::last_os_error());
+	}
+	// The new bind mount gives scratch its own mount flags. Its parent and the rest of the
+	// namespace stay read-only, even when the caller put TMPDIR inside the workspace.
+	if unsafe {
+		libc::mount(
+			tmp.as_ptr(),
+			tmp.as_ptr(),
+			std::ptr::null(),
+			libc::MS_BIND,
+			std::ptr::null(),
+		)
+	} < 0
+	{
+		return Err(io::Error::last_os_error());
+	}
+	attributes(c"/", recursive, libc::MOUNT_ATTR_RDONLY, 0)?;
+	attributes(&tmp, 0, 0, libc::MOUNT_ATTR_RDONLY)
 }
 
 fn filesystem(

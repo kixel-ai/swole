@@ -804,9 +804,15 @@ mod isolation {{
 		assert!(std::env::var_os("FX_HOST_ONLY").is_none());
 		assert_eq!(std::env::var("FX_CAPTURED").unwrap(), "cargo");
 		assert_eq!(std::fs::read_to_string("fixture").unwrap(), "read only");
-		assert_eq!(std::fs::write("fixture", "changed").unwrap_err().raw_os_error(), Some(13));
+		use std::os::unix::fs::PermissionsExt;
+		let denied = |result: std::io::Result<()>| assert!(matches!(result.unwrap_err().raw_os_error(), Some(13 | 30)));
+		denied(std::fs::write("fixture", "changed"));
+		denied(std::fs::set_permissions("fixture", std::fs::Permissions::from_mode(0o600)));
+		denied(std::fs::File::open("fixture").unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH));
 		let tmp = std::env::temp_dir();
-		std::fs::File::create_new(tmp.join("batch-private")).unwrap();
+		let writable = std::fs::File::create_new(tmp.join("batch-private")).unwrap();
+		writable.set_permissions(std::fs::Permissions::from_mode(0o600)).unwrap();
+		writable.set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
 		assert_eq!(tmp, std::path::PathBuf::from(std::env::var_os("CARGO_TARGET_TMPDIR").unwrap()));
 	}}
 	#[test] fn first() {{ isolated(); }}
@@ -816,6 +822,7 @@ mod isolation {{
 			),
 		);
 		std::fs::write(dir.join("fixture"), "read only").unwrap();
+		let before = std::fs::metadata(dir.join("fixture")).unwrap();
 		std::fs::create_dir_all(dir.join(".cargo")).unwrap();
 		std::fs::write(dir.join(".cargo/config.toml"), "[env]\nFX_CAPTURED = \"cargo\"\n").unwrap();
 		let out = strict(&dir, &["--no-clippy", "--jobs", "2", "isolation::"])
@@ -827,7 +834,7 @@ mod isolation {{
 		// against an independent probe of the kernel, including UID mapping.
 		if report.contains("cannot set up the test namespaces") {
 			let probe = Command::new("unshare")
-				.args(["--user", "--map-current-user", "--net", "--ipc", "true"])
+				.args(["--user", "--map-current-user", "--net", "--ipc", "--mount", "true"])
 				.output()
 				.unwrap();
 			assert!(!probe.status.success(), "namespace probe succeeded: {report}");
@@ -843,5 +850,8 @@ mod isolation {{
 			assert!(out.status.success() && report.contains("2 passed"), "{report}");
 		}
 		assert_eq!(std::fs::read_to_string(dir.join("fixture")).unwrap(), "read only");
+		let after = std::fs::metadata(dir.join("fixture")).unwrap();
+		assert_eq!(after.permissions(), before.permissions());
+		assert_eq!(after.modified().unwrap(), before.modified().unwrap());
 	}
 }

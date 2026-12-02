@@ -19,7 +19,3 @@ Recommendations for the implementer:
 ## Hosts
 
 - macos - builds and verifies the `DYLD_INSERT_LIBRARIES` test interposer
-
-## Required
-
-- [Hermetic sandbox and strict test preload](/quest/m1/test/sandbox-and-time.md) - defines the test-preload contract, CLI flags, and runner integration

@@ -41,7 +41,7 @@ filters, runs only the tests whose names contain one. Cargo's configured target 
 each binary.
 
 Native Linux batches get private loopback and IPC, a fresh writable TMPDIR and Cargo's test
-environment with ambient variables removed. Landlock restricts file-data writes to TMPDIR. GNU x86_64 and aarch64
+environment with ambient variables removed. Private mounts and Landlock restrict writes to TMPDIR. GNU x86_64 and aarch64
 tests use a deterministic clock and RNG. Sleeps, armed timers and expired timed waits fail
 the test. Cross, configured target runners and non-Linux hosts use their own environment.
 
