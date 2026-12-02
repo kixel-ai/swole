@@ -652,7 +652,7 @@ impl Entry {
 			Some((rest, hex)) => (rest, u32::from_str_radix(hex, 16).ok()? as i32),
 			None => (rest, 0),
 		};
-		let (rest, mask) = if call == "statx" {
+		let (rest, mask) = if matches!(call, "statx" | "statx_cwd") {
 			match rest.rsplit_once(" mask=") {
 				Some((path, mask)) => (path, Some(mask.parse::<i32>().ok()? as u32)),
 				None => (rest, None),
@@ -669,7 +669,7 @@ impl Entry {
 		} else if call == "fopen" {
 			let (path, mode) = rest.rsplit_once(" mode=")?;
 			(path, None, Some(mode.to_owned()))
-		} else if matches!(call, "access" | "faccessat") {
+		} else if matches!(call, "access" | "faccessat" | "faccessat_fd") {
 			match rest.rsplit_once(" mode=") {
 				Some((path, mode)) => (path, None, Some(mode.to_owned())),
 				None => (rest, None, None),
@@ -709,7 +709,12 @@ impl Entry {
 					.mask
 					.ok_or_else(|| format!("the statx mask for {at} was not recorded"))?,
 			},
-			"faccessat" if self.flags & AT_EMPTY_PATH != 0 => {
+			"fstatat_cwd" | "statx_cwd" => {
+				return Err(format!(
+					"swole cannot replay a stat on the process's working directory {at}"
+				));
+			}
+			"faccessat_fd" => {
 				return Err(format!(
 					"swole cannot replay a permission check on the descriptor for {at}"
 				));
@@ -750,6 +755,11 @@ impl Entry {
 		let look = self.look()?;
 		let read = |e: std::io::Error| format!("cannot read {}: {e}", self.path);
 		let failed = |e: &std::io::Error| format!("error {}", e.raw_os_error().unwrap_or(-1));
+		let resolved = |follow| {
+			open_target(path, follow)
+				.map(|name| digest(name.as_os_str().as_bytes()))
+				.map_err(read)
+		};
 		let nofollow = matches!(look, Look::Contents) && self.flags & O_NOFOLLOW != 0;
 		let meta = match look {
 			Look::Access { mode, flags } => return replay_access(path, mode, flags),
@@ -768,9 +778,12 @@ impl Entry {
 		}
 		match look {
 			Look::Contents if meta.is_file() => match hash_file(path) {
-				// A later descriptor stat is named by the opened file's path. A symlink
-				// retargeted to identical contents must not validate the old descriptor's stat.
-				Ok(hash) => Ok(format!("file {} {} {hash}", meta.dev(), meta.ino())),
+				Ok(hash) => Ok(format!(
+					"file {} {} {} {hash}",
+					meta.dev(),
+					meta.ino(),
+					resolved(!nofollow)?
+				)),
 				Err(e) if e.raw_os_error().is_some() => Ok(failed(&e)),
 				Err(e) => Err(read(e)),
 			},
@@ -789,11 +802,17 @@ impl Entry {
 						hash.field(name.as_bytes());
 						hash.field(kind.as_bytes());
 					}
-					Ok(format!("members {} {} {}", meta.dev(), meta.ino(), hash.finish()))
+					Ok(format!(
+						"members {} {} {} {}",
+						meta.dev(),
+						meta.ino(),
+						resolved(!nofollow)?,
+						hash.finish()
+					))
 				}
 				Err(e) => Ok(failed(&e)),
 			},
-			Look::Metadata { .. } => {
+			Look::Metadata { follow } => {
 				let kind = meta.file_type();
 				let mut seen = format!(
 					"{kind:?} {:o} {} {} {} {}",
@@ -819,6 +838,9 @@ impl Entry {
 						meta.rdev()
 					);
 				}
+				if matches!(self.call.as_str(), "open" | "openat") {
+					seen += &format!(" {}", resolved(follow)?);
+				}
 				Ok(seen)
 			}
 			Look::Link => match std::fs::read_link(path) {
@@ -832,6 +854,28 @@ impl Entry {
 			Look::Access { .. } | Look::Statx { .. } => unreachable!("already replayed"),
 		}
 	}
+}
+
+/// The name Linux gives an opened file, as the preload names it when a descriptor is stat'd.
+#[cfg(target_os = "linux")]
+fn open_target(path: &Path, follow: bool) -> std::io::Result<PathBuf> {
+	use std::os::fd::AsRawFd;
+	use std::os::unix::fs::OpenOptionsExt;
+
+	let flags = if follow { O_PATH } else { O_PATH | O_NOFOLLOW };
+	let fd = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path)?;
+	// A bind mount can give the same inode a different name. Replay only works when the
+	// recorded descriptor's name is still the one the original open would reach.
+	let name = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
+	if !name.is_absolute() || name.as_os_str().as_bytes().ends_with(b" (deleted)") {
+		return Err(std::io::Error::other("the open has no replayable path"));
+	}
+	Ok(name)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_target(path: &Path, _follow: bool) -> std::io::Result<PathBuf> {
+	std::fs::canonicalize(path)
 }
 
 #[cfg(target_os = "linux")]
@@ -1177,6 +1221,15 @@ mod tests {
 		let alias = dir.join("alias");
 		std::fs::hard_link(&file, &alias).unwrap();
 		assert_ne!(at(stat).unwrap(), before);
+		// The path chosen by an open matters even when both names lead to the same inode.
+		let redirect = dir.join("redirect");
+		std::os::unix::fs::symlink(&file, &redirect).unwrap();
+		let open_redirect = format!("open 0 {} flags=0x80000", redirect.display());
+		let before = at(open_redirect.clone()).unwrap();
+		std::fs::remove_file(&redirect).unwrap();
+		std::os::unix::fs::symlink(&alias, &redirect).unwrap();
+		assert_ne!(at(open_redirect).unwrap(), before);
+		std::fs::remove_file(redirect).unwrap();
 		std::fs::remove_file(alias).unwrap();
 		// A listing follows names, not contents.
 		let listed = at(list.clone()).unwrap();

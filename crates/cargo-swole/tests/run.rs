@@ -2404,6 +2404,10 @@ fn reuses_counts_until_observed_metadata_or_access_changes() {
 	symlink("fixture.bin", package.join("descriptor-link")).unwrap();
 	symlink("fixture.bin", package.join("link")).unwrap();
 	std::fs::create_dir(package.join("directory")).unwrap();
+	std::fs::create_dir(package.join("next-directory")).unwrap();
+	std::fs::set_permissions(package.join("directory"), Permissions::from_mode(0o700)).unwrap();
+	std::fs::set_permissions(package.join("next-directory"), Permissions::from_mode(0o701)).unwrap();
+	symlink("directory", package.join("cwd-link")).unwrap();
 	let mut master = -1;
 	let mut slave = -1;
 	// SAFETY: the outputs are writable, and no name, terminal settings, or window size is needed.
@@ -2425,20 +2429,17 @@ fn reuses_counts_until_observed_metadata_or_access_changes() {
 		.unwrap();
 	std::fs::write(package.join("device"), device.as_os_str().as_encoded_bytes()).unwrap();
 	let manifest = package.join("Cargo.toml");
-	let text = std::fs::read_to_string(&manifest).unwrap();
+	let text = std::fs::read_to_string(&manifest).unwrap().replacen(
+		"[dev-dependencies]\n",
+		"[dev-dependencies]\nlibc = \"0.2.191\"\n",
+		1,
+	);
 	std::fs::write(&manifest, text + "\n[[bench]]\nname = \"more\"\nharness = false\n").unwrap();
 	std::fs::write(
 		package.join("benches/more.rs"),
 		r#"use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-unsafe extern "C" {
-	#[link_name = "access"]
-	fn c_access(path: *const std::ffi::c_char, mode: i32) -> i32;
-	#[link_name = "faccessat"]
-	fn c_faccessat(dir: i32, path: *const std::ffi::c_char, mode: i32, flags: i32) -> i32;
-}
 
 fn links() -> u64 {
 	fs::metadata("fixture.bin").unwrap().nlink()
@@ -2447,7 +2448,7 @@ fn descriptor_links() -> u64 {
 	File::open("descriptor-link").unwrap().metadata().unwrap().nlink()
 }
 fn path_only() -> u64 {
-	OpenOptions::new().read(true).custom_flags(0o10400000).open("link")
+	OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open("link")
 		.unwrap().metadata().unwrap().nlink()
 }
 fn directory_mode() -> u64 {
@@ -2456,22 +2457,37 @@ fn directory_mode() -> u64 {
 fn device_mode() -> u64 {
 	fs::metadata(include_str!("../device")).unwrap().mode().into()
 }
+fn cwd_mode() -> u64 {
+	std::env::set_current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/cwd-link")).unwrap();
+	let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
+	// SAFETY: the path is an empty C string and the output buffer is writable.
+	let result = unsafe {
+		libc::statx(libc::AT_FDCWD, c"".as_ptr(), libc::AT_EMPTY_PATH, libc::STATX_MODE, stat.as_mut_ptr())
+	};
+	assert_eq!(result, 0);
+	// SAFETY: statx succeeded.
+	u64::from(unsafe { stat.assume_init() }.stx_mode)
+}
 fn executable() -> u64 {
 	// SAFETY: the path is a C string; X_OK tests execution permission.
-	u64::from(unsafe { c_access(c"fixture.bin".as_ptr(), 1) } == 0)
+	u64::from(unsafe { libc::access(c"fixture.bin".as_ptr(), libc::X_OK) } == 0)
 }
 fn effective_executable() -> u64 {
 	// SAFETY: the path is a C string; AT_EACCESS tests effective execution permission.
-	u64::from(unsafe { c_faccessat(-100, c"link".as_ptr(), 1, 0x200) } == 0)
+	u64::from(unsafe { libc::faccessat(libc::AT_FDCWD, c"link".as_ptr(), libc::X_OK, libc::AT_EACCESS) } == 0)
 }
 fn link_executable() -> u64 {
 	// SAFETY: the path is a C string; AT_SYMLINK_NOFOLLOW tests the link itself.
-	u64::from(unsafe { c_faccessat(-100, c"link".as_ptr(), 1, 0x100) } == 0)
+	u64::from(unsafe {
+		libc::faccessat(
+			libc::AT_FDCWD, c"link".as_ptr(), libc::X_OK, libc::AT_SYMLINK_NOFOLLOW | libc::AT_EMPTY_PATH,
+		)
+	} == 0)
 }
 fn descriptor_executable() -> u64 {
-	let file = OpenOptions::new().read(true).custom_flags(0o10000000).open("fixture.bin").unwrap();
+	let file = OpenOptions::new().read(true).custom_flags(libc::O_PATH).open("fixture.bin").unwrap();
 	// SAFETY: the descriptor is open, and AT_EMPTY_PATH applies the check to it directly.
-	u64::from(unsafe { c_faccessat(file.as_raw_fd(), c"".as_ptr(), 1, 0x1000) } == 0)
+	u64::from(unsafe { libc::faccessat(file.as_raw_fd(), c"".as_ptr(), libc::X_OK, libc::AT_EMPTY_PATH) } == 0)
 }
 
 macro_rules! case {
@@ -2489,6 +2505,7 @@ case!(descriptor_file, descriptor_links);
 case!(symlink, path_only);
 case!(directory, directory_mode);
 case!(device, device_mode);
+case!(cwd, cwd_mode);
 case!(access, executable);
 case!(faccessat, effective_executable);
 case!(access_link_only, link_executable);
@@ -2503,6 +2520,7 @@ fn main() {
 	let names = [
 		"a/benches/more.rs::access",
 		"a/benches/more.rs::access_link_only",
+		"a/benches/more.rs::cwd",
 		"a/benches/more.rs::descriptor_access",
 		"a/benches/more.rs::descriptor_file",
 		"a/benches/more.rs::device",
@@ -2513,9 +2531,9 @@ fn main() {
 	];
 	let sim = |args: &[&str]| reusing(&repo, &cache, "sim", &[], args, &names);
 	let (cold, err, _) = sim(&[]);
-	assert!(reuse_line(&err).starts_with("0 of 9"), "{err}");
+	assert!(reuse_line(&err).starts_with("0 of 10"), "{err}");
 	let (warm, err, _) = sim(&[]);
-	assert!(reuse_line(&err).starts_with("8 of 9"), "{err}");
+	assert!(reuse_line(&err).starts_with("8 of 10"), "{err}");
 	assert_eq!(warm, cold);
 
 	std::fs::hard_link(&file, package.join("hard-link")).unwrap();
@@ -2523,22 +2541,25 @@ fn main() {
 	slave.write_all(b"hello").unwrap();
 	assert_ne!(slave.metadata().unwrap().mtime(), 0);
 	let (updated, err, report) = sim(&[]);
-	assert!(reuse_line(&err).starts_with("6 of 9"), "{err}");
+	assert!(reuse_line(&err).starts_with("6 of 10"), "{err}");
 	assert_ne!(updated, warm);
 	let (fresh, _, fresh_report) = sim(&["--no-cache"]);
 	assert_eq!((updated, report), (fresh, fresh_report));
 
 	std::fs::remove_file(package.join("descriptor-link")).unwrap();
 	symlink("same-contents", package.join("descriptor-link")).unwrap();
+	std::fs::remove_file(package.join("cwd-link")).unwrap();
+	symlink("next-directory", package.join("cwd-link")).unwrap();
 	let (updated, err, report) = sim(&[]);
-	assert!(reuse_line(&err).starts_with("7 of 9"), "{err}");
+	assert!(reuse_line(&err).starts_with("7 of 10"), "{err}");
 	let (fresh, _, fresh_report) = sim(&["--no-cache"]);
 	assert_eq!((updated, report), (fresh, fresh_report));
 
 	std::fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
 	let (updated, err, report) = sim(&[]);
-	assert!(reuse_line(&err).starts_with("5 of 9"), "{err}");
+	assert!(reuse_line(&err).starts_with("5 of 10"), "{err}");
 	assert!(report.contains("fixture.bin mode=1 flags=0x1000"), "{report}");
+	assert!(report.contains("next-directory mask=2 flags=0x1000"), "{report}");
 	let (fresh, _, fresh_report) = sim(&["--no-cache"]);
 	assert_eq!((updated, report), (fresh, fresh_report));
 }

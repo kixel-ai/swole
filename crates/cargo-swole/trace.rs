@@ -51,11 +51,14 @@ enum Call {
 	Lstat,
 	Fstat,
 	Fstatat,
+	FstatatCwd,
 	Statx,
+	StatxCwd,
 	Readlink,
 	Readlinkat,
 	Access,
 	Faccessat,
+	FaccessatFd,
 	Realpath,
 	Fork,
 	Spawn,
@@ -65,7 +68,7 @@ enum Call {
 }
 
 /// The name each [`Call`] goes by in the trace.
-const NAMES: [&[u8]; 24] = [
+const NAMES: [&[u8]; 27] = [
 	b"getenv",
 	b"secure_getenv",
 	b"open",
@@ -79,11 +82,14 @@ const NAMES: [&[u8]; 24] = [
 	b"lstat",
 	b"fstat",
 	b"fstatat",
+	b"fstatat_cwd",
 	b"statx",
+	b"statx_cwd",
 	b"readlink",
 	b"readlinkat",
 	b"access",
 	b"faccessat",
+	b"faccessat_fd",
 	b"realpath",
 	b"fork",
 	b"posix_spawn",
@@ -350,11 +356,17 @@ unsafe fn read_at(call: Call, dir: c_int, path: *const c_char, result: i32, flag
 	};
 	if by_fd {
 		let name = if base.first() == Some(&b'/') { base } else { b"?" };
+		let call = match call {
+			Call::Faccessat => Call::FaccessatFd,
+			Call::Fstatat if dir == AT_FDCWD => Call::FstatatCwd,
+			Call::Statx if dir == AT_FDCWD => Call::StatxCwd,
+			_ => call,
+		};
 		// The descriptor already names the final object, which can itself be a symlink.
-		let flags = if matches!(call, Call::Faccessat) {
-			flags
-		} else {
+		let flags = if matches!(call, Call::Fstat | Call::Fstatat | Call::Statx) {
 			flags | AT_SYMLINK_NOFOLLOW
+		} else {
+			flags
 		};
 		record(call, result, flags, &[name], detail)
 	} else {
@@ -931,7 +943,10 @@ extern "C" fn flush() {
 						file.put(&[hex((hash >> (shift * 4)) as u8 & 15)]);
 					}
 				}
-			} else if [Call::Access as usize, Call::Faccessat as usize, Call::Statx as usize].contains(&call) {
+			} else if [
+				Call::Access as usize, Call::Faccessat as usize, Call::FaccessatFd as usize,
+				Call::Statx as usize, Call::StatxCwd as usize,
+			].contains(&call) {
 				if let Some(number) = le::<4>(detail, 0) {
 					file.put(b" ");
 					file.number(i32::from_le_bytes(number));

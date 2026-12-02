@@ -195,10 +195,11 @@ impl Trace {
 				}
 			} else if !own(&subject) {
 				let mut entry = format!("{call} {result} {subject}");
-				let replay = detail.is_some() && matches!(call, "access" | "faccessat" | "statx");
+				let statx = matches!(call, "statx" | "statx_cwd");
+				let replay = detail.is_some() && (statx || matches!(call, "access" | "faccessat" | "faccessat_fd"));
 				match detail {
 					Some(target) if call.starts_with("readlink") => entry += &format!(" -> {target}"),
-					Some(mask) if call == "statx" => entry += &format!(" mask={mask}"),
+					Some(mask) if statx => entry += &format!(" mask={mask}"),
 					Some(mode) => entry += &format!(" mode={mode}"),
 					None => {}
 				}

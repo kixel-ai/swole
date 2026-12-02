@@ -392,7 +392,8 @@ changed` or `the variable X changed`. A result depends on:
 - everything its processes read in setup, traced as that section says, as observed again: each
   variable's value, a file's contents, a directory's members, a path's metadata, a link's target,
   a path that was missing, and the success or error of each replayed `access` or `faccessat`
-  permission check. Permission checks on open descriptors trigger a fresh measurement.
+  permission check. Permission checks on open descriptors and empty-path stats on the
+  process's current directory trigger a fresh measurement.
 
 Regular file and symlink stats compare their metadata except access time, including the inode,
 link count, change time, and extended `statx` fields. Directory stats compare identity and
