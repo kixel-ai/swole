@@ -370,8 +370,10 @@ fn git(dir: &Path, args: &[&str]) -> String {
 	String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-/// A committed scratch workspace with the spin benchmarks.
-fn spin_repo(repo: &Path) -> String {
+#[test]
+fn pairs_a_base_commit_with_the_working_tree() {
+	let dir = scratch("time-paired");
+	let repo = dir.join("repo");
 	std::fs::create_dir_all(repo.join("benches")).unwrap();
 	let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../swole");
 	std::fs::write(
@@ -391,10 +393,10 @@ fn spin_repo(repo: &Path) -> String {
 	.unwrap();
 	std::fs::write(repo.join("benches/spin.rs"), spins(1000, "gone")).unwrap();
 	std::fs::write(repo.join(".gitignore"), "/target\n").unwrap();
-	git(repo, &["init", "--quiet"]);
-	git(repo, &["add", "."]);
+	git(&repo, &["init", "--quiet"]);
+	git(&repo, &["add", "."]);
 	git(
-		repo,
+		&repo,
 		&[
 			"-c",
 			"user.name=t",
@@ -408,36 +410,33 @@ fn spin_repo(repo: &Path) -> String {
 			"base",
 		],
 	);
-	git(repo, &["rev-parse", "HEAD"])
-}
-
-fn spin_bench(dir: &Path, repo: &Path, args: &[&str]) -> Output {
-	Command::new(env!("CARGO_BIN_EXE_swole"))
-		.arg("bench")
-		.args(args)
-		.args(["--out", "metrics.json", "--report", "report.json"])
-		.current_dir(repo)
-		.env("XDG_CACHE_HOME", dir.join("cache"))
-		.env("CARGO_TARGET_DIR", dir.join("target"))
-		.env("CARGO_NET_OFFLINE", "true")
-		.env_remove("CARGO_ENCODED_RUSTFLAGS")
-		.env_remove("RUSTFLAGS")
-		.output()
-		.unwrap()
-}
-
-#[test]
-fn pairs_a_base_commit_with_the_working_tree() {
-	let dir = scratch("time-paired");
-	let repo = dir.join("repo");
-	let base = spin_repo(&repo);
+	let base = git(&repo, &["rev-parse", "HEAD"]);
+	let run = |args: &[&str]| {
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.arg("bench")
+			.args(args)
+			.args(["--out", "metrics.json", "--report", "report.json"])
+			.current_dir(&repo)
+			.env("XDG_CACHE_HOME", dir.join("cache"))
+			.env("CARGO_TARGET_DIR", dir.join("target"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("CARGO_ENCODED_RUSTFLAGS")
+			.env_remove("RUSTFLAGS")
+			.output()
+			.unwrap();
+		succeeded(&out);
+		let metrics = read(&repo.join("metrics.json"));
+		let report: Value = serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
+		(metrics, report, out)
+	};
+	let name = "benches/spin.rs::work";
+	std::fs::write(repo.join("selected"), format!("{name}\n")).unwrap();
+	let selected = ["--benchmarks", "selected"];
+	let (base_metrics, base_report, _) = run(&selected);
 	// The working tree spins twice as long in `work`, and trades `gone` for `new`.
 	std::fs::write(repo.join("benches/spin.rs"), spins(2000, "new")).unwrap();
 
-	let out = spin_bench(&dir, &repo, &["HEAD"]);
-	succeeded(&out);
-	let metrics = read(&repo.join("metrics.json"));
-	let report: Value = serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
+	let (metrics, report, out) = run(&["HEAD"]);
 	assert!(report.get("base_fingerprint").is_none(), "{report}");
 	assert!(report.get("base_host").is_none(), "{report}");
 	let samples = metrics["samples"].as_array().unwrap();
@@ -512,34 +511,19 @@ fn pairs_a_base_commit_with_the_working_tree() {
 			.unwrap_or_else(|| panic!("{table}"));
 		assert!(first.contains("| `spin::spin` |"), "{table}");
 	}
-}
 
-#[test]
-fn exports_each_paired_bench_under_its_own_rustflags() {
-	let dir = scratch("time-rustflags");
-	let repo = dir.join("repo");
-	let base = spin_repo(&repo);
-	let name = "benches/spin.rs::work";
-	std::fs::write(repo.join("selected"), format!("{name}\n")).unwrap();
-	let run = |base: Option<&str>| {
-		let mut args: Vec<&str> = base.into_iter().collect();
-		args.extend(["--benchmarks", "selected"]);
-		let out = spin_bench(&dir, &repo, &args);
-		succeeded(&out);
-		let metrics = read(&repo.join("metrics.json"));
-		let report: Value = serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
-		(metrics, report, String::from_utf8(out.stdout).unwrap())
-	};
-	let (before, base_report, _) = run(None);
+	// Add rustflags only to the working tree. Each paired side should export the same series as it
+	// did on its own, even when the other side builds with different flags.
 	std::fs::create_dir(repo.join(".cargo")).unwrap();
 	std::fs::write(
 		repo.join(".cargo/config.toml"),
 		"[build]\nrustflags = [\"--cfg\", \"audit_side\"]\n",
 	)
 	.unwrap();
-	let (after, head_report, _) = run(None);
+	let (head_metrics, head_report, _) = run(&selected);
 	assert_ne!(base_report["fingerprint"], head_report["fingerprint"]);
-	let (paired, report, table) = run(Some("HEAD"));
+	let (paired, report, out) = run(&["HEAD", selected[0], selected[1]]);
+	let table = String::from_utf8(out.stdout).unwrap();
 	assert_eq!(report["schema_version"], 1);
 	assert_eq!(report["base"], base);
 	assert_eq!(report["base_fingerprint"], base_report["fingerprint"]);
@@ -566,7 +550,10 @@ fn exports_each_paired_bench_under_its_own_rustflags() {
 	assert_eq!(samples.len(), 2);
 	assert_eq!(samples[0]["commit"], base);
 	assert!(samples[1].get("commit").is_none());
-	for (sample, (alone, report)) in samples.iter().zip([(&before, &base_report), (&after, &head_report)]) {
+	for (sample, (alone, report)) in samples
+		.iter()
+		.zip([(&base_metrics, &base_report), (&head_metrics, &head_report)])
+	{
 		let fingerprint = report["fingerprint"].as_str().unwrap();
 		let series = series(sample);
 		assert_eq!(series, alone["units"].as_object().unwrap().keys().cloned().collect());
