@@ -9,9 +9,9 @@ repository.workspace = true
 keywords = ["benchmark", "valgrind", "callgrind", "perf", "cargo"]
 categories = ["development-tools::cargo-plugins", "development-tools::profiling"]
 
-# Compiled by build.rs as separate preloaded libraries, not through a `mod`.
+# These sources belong to the preloaded libraries that build.rs compiles separately.
 [package.metadata.cargo-shear]
-ignored-paths = ["allocs.rs", "interpose.rs", "preload.rs"]
+ignored-paths = ["allocs.rs", "interpose.rs", "preload.rs", "test_shim.rs", "trace.rs"]
 
 # One program under two names: `swole` on its own, and `cargo swole` as Cargo runs a subcommand.
 [[bin]]
