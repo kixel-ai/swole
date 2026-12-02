@@ -7,5 +7,5 @@ pub(crate) fn main() -> std::process::ExitCode {
 
 #[cfg(not(swole_supported))]
 pub(crate) fn main() {
-	compile_error!("cargo-swole requires x86_64 Linux with glibc or macOS");
+	compile_error!("cargo-swole requires x86_64 or aarch64 Linux with glibc, or macOS");
 }

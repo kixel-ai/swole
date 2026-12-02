@@ -2,7 +2,7 @@
 
 ## Goal
 
-Starting with the first gated release, each `cargo-swole` release on crates.io gets attested prebuilt binaries, which crabx and cargo-binstall install, for the hosts swole measures on (x86_64 Linux with glibc for every mode, plus macOS and, once [the Windows build](/quest/m1/windows/build.md) lands, x86_64 Windows for `bench`). Each archive carries the license notices of swole and every dependency compiled into it. `release.yml` builds the archives before publishing to crates.io and attests those same archives afterward.
+Starting with the first gated release, each `cargo-swole` release on crates.io gets attested prebuilt binaries, which crabx and cargo-binstall install, for the hosts swole measures on (x86_64 Linux with glibc for every mode, plus aarch64 Linux with glibc, macOS, and, once [the Windows build](/quest/m1/windows/build.md) lands, x86_64 Windows for `bench`). Each archive carries the license notices of swole and every dependency compiled into it. `release.yml` builds the archives before publishing to crates.io and attests those same archives afterward.
 
 ## Plan
 
@@ -15,7 +15,7 @@ Decided 2026-12-02 ([maintainer decision](https://github.com/kixel-ai/swole/pull
 
 Don't stub Windows out to satisfy the pipeline: that would ship an attested archive that only prints an error.
 
-Rule out unsupported targets with only `cargo-swole`'s own `compile_error!`. Ship x86_64 Linux with glibc and both macOS architectures. The Linux preload requires x86_64 and glibc, and `bench` can fail on other Linux targets once its perf probe succeeds. [The Windows build](/quest/m1/windows/build.md) enables x86_64 Windows for `bench` once it lands.
+Rule out unsupported targets with only `cargo-swole`'s own `compile_error!`. Ship glibc Linux and macOS on x86_64 and aarch64. The Linux preload requires x86_64 and glibc. On aarch64 Linux, `test` and wall-clock `bench` run without it, `quick` requires x86_64's `rdpmc`, and `sim` requires its CPU fingerprint. [The Windows build](/quest/m1/windows/build.md) enables x86_64 Windows for `bench` once it lands.
 
 ## Waiting
 

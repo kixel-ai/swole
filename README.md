@@ -13,9 +13,9 @@ tree:
 - `swole quick`, an agent's local spot-check, counts them [natively](#quick), once each (and with
   `<base>`, again for each [noise floor](#noise-floors)), with the host's Linux perf counters, 20 to
   50 times faster, and comparable only on hosts like this one.
-- `swole bench`, what gates a release, [times](#bench) them by wall clock on x86_64 Linux with glibc
-  or macOS, alone or paired with a base commit's, beside what each process used and every perf
-  counter the host's [capabilities](#capabilities) allow.
+- `swole bench`, what gates a release, [times](#bench) them by wall clock on x86_64 or aarch64 Linux
+  with glibc, or macOS, alone or paired with a base commit's, beside what each process used and every
+  perf counter the host's [capabilities](#capabilities) allow.
 
 Each mode also counts each harness benchmark's [heap allocations](#allocations), with no
 privilege, in a pass of its own.
@@ -573,11 +573,10 @@ what each job gets; the native [fingerprint](#fingerprints) holds all of it.
   syscall and scheduler tracepoints readable under tracefs, outside a nested PID namespace such as
   a container's, whose thread IDs a wakeup's record does not use: `bench` traces where each benchmark's threads
   [wait off the CPU](#off-cpu-waits), printing that it does or why it cannot.
-- No tier, above 2 without `CAP_PERFMON`, or a host without a PMU, or one that does not let a
-  process read its counters in user space (`cap_user_rdpmc` off), or a CPU other than x86_64, or
-  macOS: `bench` times by wall clock with rusage alone, saying why, and `quick` fails. A Linux
-  host without a usable PMU still traces off-CPU waits where it grants the L-1 row's privilege
-  and tracefs.
+- No tier on aarch64 Linux or macOS, or on x86_64 Linux above 2 without `CAP_PERFMON`, without a PMU,
+  or with `cap_user_rdpmc` off: `bench` times by wall clock with rusage alone, saying why, and
+  `quick` fails. An x86_64 Linux host without a usable PMU still traces off-CPU waits where it grants
+  the L-1 row's privilege and tracefs.
 
 A PMU holds only so many counters at once, and the kernel shares more among them by turns,
 scaling each up by a guess. swole never lets it: the probe packs the counters into groups that
@@ -846,8 +845,8 @@ an allocation of its new size and a free of the old block. No other pass loads t
 its hooks' instructions are in no count, cycle, or time. Beside `quick` and `sim`, the pass runs
 under the [preload](#randomness-and-the-clock)'s randomness and clock and a padded launch, as
 their counts do; beside `bench`, under the host's, as its times do. On macOS, `bench` inserts an
-interposer of libSystem's allocator with `DYLD_INSERT_LIBRARIES`; elsewhere but x86_64 Linux, a
-run has no allocation counts, and says so.
+interposer of libSystem's allocator with `DYLD_INSERT_LIBRARIES`. On aarch64 Linux, `bench` reports
+that allocation counts are unavailable.
 
 A call no other thread ran beside, as the harness [watches](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#how-it-runs),
 counts exactly, the same on every run, but for one whose allocations follow an input the host
