@@ -15,7 +15,7 @@ Decided 2026-12-02 (maintainer, `/quest-import`, [kixel-ai/swole#120](https://gi
 Implementation guidance:
 
 - Add explicit CLI options on `swole bench` (for example `--save-builds <dir>` to export the head side's linked benchmark executables and manifest, and `--base-builds <dir>` to load a base side's prebuilt executables when valid).
-- Refuse `--save-builds <dir>` when the working tree has uncommitted or untracked changes relative to `HEAD` (so an exported manifest can never label dirty working-tree binaries with a clean commit SHA).
+- Refuse `--save-builds <dir>` when the working tree has uncommitted or untracked changes relative to `HEAD`, and build exported executables from an isolated checkout of the recorded commit SHA (so ignored local files such as `.cargo/config.toml` cannot alter the exported binaries while Git reports a clean tree). Record any external build inputs that affect compilation (such as Cargo config/env inputs) in the manifest and validate them on reuse.
 - Write a self-contained manifest alongside the exported executables recording:
   - the exact base commit SHA (verified clean at export time);
   - resolved cargo selectors, packages/targets, profile, features, target triple, toolchain identity, `swole` harness/protocol version, and both effective `rustflags` and `HostFlags.resolved` (the resolved target CPU and `target_feature` set from `rustc --print target-cpus` / `rustc --print cfg`, so `-C target-cpu=native` builds never reuse across incompatible microarchitectures such as AVX-512 vs AVX2);
