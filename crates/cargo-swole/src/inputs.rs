@@ -273,6 +273,13 @@ impl Trace {
 
 	/// Adds what `other`, another count of the same benchmark, read.
 	pub fn extend(&mut self, other: &Trace) {
+		self.extend_observations(other);
+		self.measured.extend(other.measured.iter().cloned());
+		self.window &= other.window;
+	}
+
+	/// Adds inputs from another pass, whose measurement window is checked separately.
+	pub fn extend_observations(&mut self, other: &Trace) {
 		for (name, values) in &other.env {
 			self.env.entry(name.clone()).or_default().extend(values.iter().cloned());
 		}
@@ -289,8 +296,6 @@ impl Trace {
 				.or_default()
 				.extend(callers.iter().cloned());
 		}
-		self.measured.extend(other.measured.iter().cloned());
-		self.window &= other.window;
 		self.processes = self.processes.max(other.processes);
 	}
 
@@ -885,14 +890,14 @@ mod tests {
 	}
 
 	#[test]
-	fn keeps_each_callers_evidence_of_a_possible_quota_probe() {
+	fn keeps_allocation_pass_caller_evidence_of_a_possible_quota_probe() {
 		let path = "/sys/fs/cgroup/bench.scope/cgroup.controllers";
 		let unwind = "0000000000000042";
 		let mut trace = Trace::default();
 		trace.parse(&format!("setup statx 0 0 {path} {unwind}\nend\n")).unwrap();
 		let mut direct = Trace::default();
 		direct.parse(&format!("setup statx 0 0 {path}\nend\n")).unwrap();
-		trace.extend(&direct);
+		trace.extend_observations(&direct);
 		let entry = format!("statx 0 {path}");
 		assert_eq!(trace.files, BTreeSet::from([entry.clone()]));
 		assert_eq!(
