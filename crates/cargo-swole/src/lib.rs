@@ -439,6 +439,12 @@ pub(crate) struct Job {
 }
 
 impl Job {
+	fn owned_paths<'a>(&'a self, dir: &'a Path) -> Vec<&'a Path> {
+		std::iter::once(dir)
+			.chain(self.owned.iter().map(PathBuf::as_path))
+			.collect()
+	}
+
 	/// Whether swole's harness runs it with `SWOLE_BENCH` naming its benchmark, which then says
 	/// whether another thread ran beside it: CodSpeed's crates and a program say nothing.
 	pub(crate) fn watched(&self) -> bool {
@@ -966,7 +972,11 @@ pub(crate) fn measure_jobs(
 	let mut why: BTreeMap<String, Vec<String>> = BTreeMap::new();
 	let mut unkept: BTreeMap<String, Vec<String>> = BTreeMap::new();
 	for job in &jobs {
-		let (hit, plan) = match reuse.as_ref().map(|reuse| reuse.lookup(job, &preload)).transpose()? {
+		let (hit, plan) = match reuse
+			.as_ref()
+			.map(|reuse| reuse.lookup(job, &preload, dir))
+			.transpose()?
+		{
 			Some(reuse::Lookup::Hit(found)) => (Some(*found), None),
 			Some(reuse::Lookup::Fresh(because, plan)) => {
 				why.entry(because).or_default().push(job.label.clone());
@@ -1227,9 +1237,7 @@ pub(crate) fn measure_jobs(
 				unwatched.push(name.clone());
 			}
 			let build = &job.build;
-			let outside: Vec<&Path> = std::iter::once(dir)
-				.chain(job.owned.iter().map(PathBuf::as_path))
-				.collect();
+			let outside = job.owned_paths(dir);
 			counts.files.insert(name.clone(), trace.files(dir));
 			let host = trace
 				.host(&outside, taken.len() == 1)
@@ -1477,11 +1485,13 @@ fn run(
 							};
 							match heap::measure(job, pass, found.throughput, &dir) {
 								Ok(measurement) => {
+									if let Some(trace) = measurement.trace {
+										let exact = matches!(measurement.allocs, heap::Allocs::Counted(_))
+											&& !measurement.allocs.sampled();
+										found.inputs.extend_observations(&trace, Some(exact));
+									}
 									found.allocs = Some(measurement.allocs);
 									found.heap_input_error = measurement.input_error;
-									if let Some(trace) = measurement.trace {
-										found.inputs.extend_observations(&trace);
-									}
 								}
 								Err(err) => result = Err(err),
 							}

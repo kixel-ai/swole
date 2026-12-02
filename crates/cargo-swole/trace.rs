@@ -21,7 +21,8 @@ use super::{RTLD_NEXT, abort, dlsym, dlvsym, errno, set_errno};
 unsafe extern "C" {
 	fn getpid() -> c_int;
 	fn fileno(stream: *mut c_void) -> c_int;
-	fn fstat(fd: c_int, stat: *mut StatBuf) -> c_int;
+	// The original x86-64 glibc entry point also works before fstat@GLIBC_2.33.
+	fn __fxstat(version: c_int, fd: c_int, stat: *mut StatBuf) -> c_int;
 	fn fstatfs(fd: c_int, stat: *mut [i64; 15]) -> c_int;
 }
 
@@ -52,7 +53,7 @@ fn opened<'a>(fd: c_int, path: &'a mut [u8; PATH_MAX], identity: &'a mut [u8; 11
 	let mut stat = StatBuf::default();
 	let mut fs = [0; 15];
 	// SAFETY: both buffers match the x86-64 Linux ABI and the caller holds fd open.
-	let stamp: &[u8] = if resolved.is_none() || unsafe { fstat(fd, &mut stat) } != 0 {
+	let stamp: &[u8] = if resolved.is_none() || unsafe { __fxstat(1, fd, &mut stat) } != 0 {
 		b"unknown"
 	} else if stat.mode & 0o170000 != 0o100000 {
 		b"path"

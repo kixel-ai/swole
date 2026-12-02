@@ -50,6 +50,8 @@ pub(crate) struct Opened {
 	requested: PathBuf,
 	resolved: PathBuf,
 	stamp: String,
+	/// Allocation passes have their own sampling decision, independent of instructions.
+	allocation_exact: Option<bool>,
 }
 
 fn stamp(meta: &std::fs::Metadata) -> String {
@@ -67,6 +69,18 @@ fn stamp(meta: &std::fs::Metadata) -> String {
 }
 
 impl Opened {
+	pub(crate) fn hashes(&self, outside: &[&Path]) -> bool {
+		self.stamp != "path"
+			&& !self.pseudo()
+			&& !launch_path(&self.resolved)
+			&& !outside.iter().any(|root| self.resolved.starts_with(root))
+	}
+
+	/// Some virtual devices can block and CPU speeds change between reads.
+	pub(crate) fn skip_reuse(&self) -> bool {
+		self.resolved.starts_with("/dev") || self.resolved == Path::new("/proc/cpuinfo")
+	}
+
 	/// Whether reading the contents would observe a kernel pseudo-file.
 	pub(crate) fn pseudo(&self) -> bool {
 		self.stamp == "pseudo"
@@ -76,11 +90,11 @@ impl Opened {
 	}
 
 	/// Whether the original pathname still reaches the recorded file.
-	pub(crate) fn current(&self) -> bool {
+	pub(crate) fn current(&self, verify_stamp: bool) -> bool {
 		if self.requested.canonicalize().ok().as_ref() != Some(&self.resolved) {
 			return false;
 		}
-		self.stamp == "path" || self.requested.metadata().is_ok_and(|meta| stamp(&meta) == self.stamp)
+		!verify_stamp || self.requested.metadata().is_ok_and(|meta| stamp(&meta) == self.stamp)
 	}
 
 	fn digest(&self) -> Result<String, String> {
@@ -102,7 +116,7 @@ impl Opened {
 			verify(&file)?;
 			let digest = crate::reuse::hash_contents(&mut file)?;
 			verify(&file)?;
-			if self.requested != self.resolved && !self.current() {
+			if self.requested != self.resolved && !self.current(true) {
 				return Err(std::io::Error::other(
 					"the path no longer resolves to the file setup opened",
 				));
@@ -181,10 +195,25 @@ fn landing(path: &str) -> PathBuf {
 /// whose slice and scope the launch picked, such as the `quest-gate-<uuid>.scope` that
 /// `std::thread::available_parallelism` reads `cpu.max` under.
 fn launch_path(path: &Path) -> bool {
+	static TEMP_ROOTS: std::sync::OnceLock<BTreeSet<PathBuf>> = std::sync::OnceLock::new();
+	let temps = TEMP_ROOTS.get_or_init(|| {
+		let mut roots = BTreeSet::from([
+			PathBuf::from("/tmp"),
+			PathBuf::from("/var/tmp"),
+			PathBuf::from("/dev/shm"),
+			std::env::temp_dir(),
+		]);
+		roots.extend(
+			roots
+				.iter()
+				.filter_map(|root| root.canonicalize().ok())
+				.collect::<Vec<_>>(),
+		);
+		roots
+	});
 	path.starts_with("/nix/store")
 		|| path.starts_with("/sys/fs/cgroup")
-		|| ["/tmp", "/var/tmp", "/dev/shm"].iter().any(|dir| path.starts_with(dir))
-		|| path.starts_with(std::env::temp_dir())
+		|| temps.iter().any(|dir| path.starts_with(dir))
 		|| path
 			.strip_prefix("/proc")
 			.ok()
@@ -261,6 +290,7 @@ impl Trace {
 						requested: path(raw_subject)?,
 						resolved: path(resolved)?,
 						stamp: stamp.to_owned(),
+						allocation_exact: None,
 					})
 				}
 				(None, None, None) => None,
@@ -364,13 +394,13 @@ impl Trace {
 
 	/// Adds what `other`, another count of the same benchmark, read.
 	pub fn extend(&mut self, other: &Trace) {
-		self.extend_observations(other);
+		self.extend_observations(other, None);
 		self.measured.extend(other.measured.iter().cloned());
 		self.window &= other.window;
 	}
 
 	/// Adds inputs from another pass, whose measurement window is checked separately.
-	pub fn extend_observations(&mut self, other: &Trace) {
+	pub fn extend_observations(&mut self, other: &Trace, allocation_exact: Option<bool>) {
 		for (name, values) in &other.env {
 			self.env.entry(name.clone()).or_default().extend(values.iter().cloned());
 		}
@@ -385,7 +415,10 @@ impl Trace {
 			self.opened
 				.entry(entry.clone())
 				.or_default()
-				.extend(opens.iter().cloned());
+				.extend(opens.iter().cloned().map(|mut open| {
+					open.allocation_exact = allocation_exact.or(open.allocation_exact);
+					open
+				}));
 		}
 		self.processes = self.processes.max(other.processes);
 	}
@@ -396,7 +429,6 @@ impl Trace {
 		let mut host: BTreeSet<_> = self
 			.files
 			.iter()
-			.filter(|line| !self.opened.contains_key(*line))
 			.filter_map(|line| {
 				// A line the preload wrote parses; one that does not is the host's.
 				let Some(entry) = Entry::parse(line) else {
@@ -439,10 +471,19 @@ impl Trace {
 				continue;
 			}
 			let mut entry = format!("{} 0 {}", opened.call, path.display());
-			if opened.stamp != "path" && !opened.pseudo() {
+			if opened.hashes(outside) {
+				if opened.requested != *path {
+					// A checkout's mount point varies across runs. Keep the spelling within it
+					// so swapping two fixture links changes the binding of each digest.
+					let requested = outside
+						.iter()
+						.find_map(|root| opened.requested.strip_prefix(root).ok())
+						.unwrap_or(&opened.requested);
+					entry += &format!(" opened-as={}", requested.display());
+				}
 				match opened.digest() {
 					Ok(hash) => entry += &format!(" digest={hash}"),
-					Err(error) if exact => return Err(error),
+					Err(error) if opened.allocation_exact.unwrap_or(exact) => return Err(error),
 					Err(_) => entry.push_str(" unverified"),
 				}
 			}
@@ -956,6 +997,17 @@ mod tests {
 	}
 
 	#[test]
+	fn verifies_allocation_opens_according_to_the_allocation_pass() {
+		let mut allocations = Trace::default();
+		allocations.parse("setup open 0 0 /gone  /gone unknown\nend\n").unwrap();
+		for exact in [false, true] {
+			let mut counts = Trace::default();
+			counts.extend_observations(&allocations, Some(exact));
+			assert_eq!(counts.host(&[], !exact).is_err(), exact);
+		}
+	}
+
+	#[test]
 	fn verifies_both_the_file_and_the_path_setup_used() {
 		let dir = std::env::current_exe()
 			.unwrap()
@@ -973,6 +1025,7 @@ mod tests {
 			requested: link.clone(),
 			resolved: first.canonicalize().unwrap(),
 			stamp: stamp(&first.metadata().unwrap()),
+			allocation_exact: None,
 		};
 		assert!(opened.digest().is_ok());
 		std::fs::remove_file(&link).unwrap();

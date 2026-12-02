@@ -1514,6 +1514,10 @@ fn probe() -> bool {
 			std::fs::read("/proc/cpuinfo").unwrap();
 			std::fs::read(path).is_ok()
 		}
+		"pair" => {
+			std::fs::read("baseline").unwrap();
+			std::fs::read(path).is_ok()
+		}
 		"delete" => {
 			std::fs::write(path, "delete me").unwrap();
 			std::fs::read(path).unwrap();
@@ -1738,6 +1742,21 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	assert_eq!(host(&repo).0, linked);
 	std::fs::write(&probe, "another").unwrap();
 	assert_ne!(host(&repo).0, linked);
+	// A set of two file digests stays the same when the links trade targets.
+	let other = probe.with_extension("baseline");
+	std::fs::write(&other, "baseline").unwrap();
+	let baseline = repo.join("a/baseline");
+	let candidate = repo.join("a/linked");
+	std::os::unix::fs::symlink(&other, &baseline).unwrap();
+	std::fs::write(repo.join("a/operation"), "pair").unwrap();
+	let before = host(&repo).0;
+	std::fs::remove_file(&baseline).unwrap();
+	std::fs::remove_file(&candidate).unwrap();
+	std::os::unix::fs::symlink(&other, &candidate).unwrap();
+	std::os::unix::fs::symlink(&probe, &baseline).unwrap();
+	assert_ne!(host(&repo).0, before);
+	std::fs::remove_file(&baseline).unwrap();
+	std::fs::remove_file(&other).unwrap();
 	std::fs::write(repo.join("a/host-path.txt"), probe.to_str().unwrap()).unwrap();
 	std::fs::write(repo.join("a/operation"), "delete").unwrap();
 	let (out, _) = run("sim", &repo, &[], &["--", "--bench", "host"]);
@@ -1746,6 +1765,7 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 		!out.status.success() && err.contains(&format!("cannot verify external setup file {}", probe.display())),
 		"{err}"
 	);
+	std::fs::remove_file(repo.join("a/linked")).unwrap();
 	std::fs::remove_file(probe.with_extension("output")).unwrap();
 	std::fs::remove_file(repo.join("a/operation")).unwrap();
 	std::fs::write(repo.join("a/host-path.txt"), probe.to_str().unwrap()).unwrap();

@@ -287,7 +287,7 @@ impl Reuse {
 	}
 
 	/// The record of `job`'s benchmark if it holds, or the plan for a fresh measure.
-	pub(crate) fn lookup(&self, job: &Job, preload: &Path) -> Result<Lookup, String> {
+	pub(crate) fn lookup(&self, job: &Job, preload: &Path, dir: &Path) -> Result<Lookup, String> {
 		let Some(name) = job.expect.as_ref().filter(|_| !job.codspeed) else {
 			return Ok(Lookup::Skip);
 		};
@@ -405,7 +405,14 @@ impl Reuse {
 			}
 		}
 		let found = decode(&record["found"]).map_err(|why| format!("{}: {why}; delete it", plan.file.display()))?;
-		if let Some(opened) = found.inputs.opened.values().flatten().find(|open| !open.current()) {
+		let outside = job.owned_paths(dir);
+		if let Some(opened) = found
+			.inputs
+			.opened
+			.values()
+			.flatten()
+			.find(|open| !open.current(open.hashes(&outside)))
+		{
 			return Ok(Lookup::Fresh(
 				format!("a setup open changed: {}", opened.line),
 				Some(plan),
@@ -454,7 +461,7 @@ impl Reuse {
 			if trace
 				.opened
 				.get(line)
-				.is_some_and(|opens| opens.iter().any(|open| open.pseudo()))
+				.is_some_and(|opens| opens.iter().any(|open| open.skip_reuse()))
 			{
 				return Err(format!("{line} reads a pseudo-filesystem"));
 			}
