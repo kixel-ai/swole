@@ -823,8 +823,8 @@ mod tests {
 		assert!(trace.files.iter().any(|line| line.starts_with("readlink 0 /proc/self")));
 		// A relative link target into the store is dropped as an absolute one is.
 		assert_eq!(
-			host("setup readlink 0 0 /etc/static ../nix/store/abc-etc/etc\n"),
-			host("setup readlink 0 0 /etc/static /nix/store/abc-etc/etc\n")
+			host("setup readlink 0 0 /cfg/static ../nix/store/abc-etc/etc\n"),
+			host("setup readlink 0 0 /cfg/static /nix/store/abc-etc/etc\n")
 		);
 	}
 

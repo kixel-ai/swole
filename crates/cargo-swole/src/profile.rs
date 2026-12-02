@@ -404,11 +404,13 @@ mod tests {
 		assert!(!standard("/home/me/repo/benches/spin.rs"));
 	}
 
+	#[cfg(target_os = "linux")]
 	#[inline(never)]
 	fn marker(n: u64) -> u64 {
 		std::hint::black_box(n).wrapping_mul(3)
 	}
 
+	#[cfg(target_os = "linux")]
 	#[test]
 	fn resolves_its_own_functions_and_the_kernel() {
 		assert_eq!(marker(1), 3);
