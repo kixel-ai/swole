@@ -317,11 +317,12 @@ fn decimal(mut n: u32, digits: &mut [u8; 10]) -> &[u8] {
 /// Callers of a possible std quota probe, as offsets from the executable's entry point.
 /// The runner can recognize the probe even though the syscall itself also reads metadata.
 fn quota_stack<'a>(path: &[u8], call: Call, stack: &'a mut [u8; QUOTA_FRAMES * 16]) -> Option<&'a [u8]> {
-	if MEASURING.load(Relaxed)
-		|| !path.starts_with(b"/sys/fs/cgroup/")
-		|| !(matches!(call, Call::Open | Call::Openat) && path.ends_with(b"/cpu.max")
-			|| matches!(call, Call::Stat | Call::Statx) && path.ends_with(b"/cgroup.controllers"))
-	{
+	let open = matches!(call, Call::Open | Call::Openat);
+	let quota = open && path == b"/proc/self/cgroup"
+		|| path.starts_with(b"/sys/fs/cgroup/")
+			&& (open && path.ends_with(b"/cpu.max")
+				|| matches!(call, Call::Stat | Call::Statx) && path.ends_with(b"/cgroup.controllers"));
+	if MEASURING.load(Relaxed) || !quota {
 		return None;
 	}
 	// SAFETY: the constructor sets the trace directory before any other thread runs.

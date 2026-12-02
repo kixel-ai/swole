@@ -108,8 +108,7 @@ const WHERE: &str = "where";
 const CGROUP: &str = "/sys/fs/cgroup";
 
 /// The benchmark inherits this process's scope when launched.
-fn cgroup() -> Option<PathBuf> {
-	let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+fn cgroup(groups: &str) -> Option<PathBuf> {
 	let path = groups.lines().find_map(|line| line.strip_prefix("0::/"))?;
 	let path = Path::new(path);
 	if path
@@ -240,6 +239,7 @@ pub(crate) struct Reuse {
 	/// dataset observe it once. Only a lookup uses it: a kept result is observed after its run.
 	observed: Mutex<BTreeMap<(String, bool), Result<String, String>>>,
 	cgroup: Option<PathBuf>,
+	cgroup_membership: Option<String>,
 	/// A new scope's quota file can be as young as the run, so compare its bytes across the run.
 	cgroup_quota: Option<String>,
 	quota_probes: Mutex<BTreeMap<PathBuf, Option<QuotaProbe>>>,
@@ -312,7 +312,8 @@ impl Reuse {
 		if let Err(e) = prune(&dir) {
 			eprintln!("swole: results are not pruned: {e}");
 		}
-		let cgroup = cgroup();
+		let cgroup_membership = std::fs::read_to_string("/proc/self/cgroup").ok();
+		let cgroup = cgroup_membership.as_deref().and_then(cgroup);
 		Ok(Some(Self {
 			dir,
 			mode: counter.mode().name(),
@@ -325,6 +326,7 @@ impl Reuse {
 			observed: Mutex::default(),
 			cgroup_quota: cgroup.as_deref().and_then(cgroup_quota),
 			cgroup,
+			cgroup_membership,
 			quota_probes: Mutex::default(),
 			started: SystemTime::now(),
 		}))
@@ -452,7 +454,7 @@ impl Reuse {
 			}
 		}
 		if let Some(pinned) = record["cgroup"].as_str()
-			&& self.cgroup.as_deref() != Some(Path::new(pinned))
+			&& self.cgroup_membership.as_deref() != Some(pinned)
 		{
 			return Ok(Lookup::Fresh("the benchmark's cgroup changed".to_owned(), Some(plan)));
 		}
@@ -531,31 +533,28 @@ impl Reuse {
 		for name in trace.env.keys() {
 			env.insert(name.clone(), value(&plan.env, name).into());
 		}
+		let rust_quota = |callers: &BTreeSet<Option<String>>| {
+			let program = Path::new(job.command.get_program());
+			let mut probes = self.quota_probes.lock().expect("the memo's lock is never poisoned");
+			let probe = probes
+				.entry(program.to_owned())
+				.or_insert_with(|| QuotaProbe::load(program));
+			probe.as_ref().is_some_and(|probe| {
+				callers
+					.iter()
+					.all(|stack| stack.as_deref().is_some_and(|stack| probe.contains(stack)))
+			})
+		};
+		let mut pinned_cgroup = !trace.cgroup_callers.is_empty() && !rust_quota(&trace.cgroup_callers);
 		let mut files = Vec::new();
-		let mut pinned_cgroup = None;
 		for line in &trace.files {
 			let entry = Entry::parse(line).ok_or(format!("it read a path swole cannot parse: {line}"))?;
 			let path = Path::new(&entry.path);
 			let mut scoped = false;
 			if let Some(scope) = self.cgroup.as_deref().filter(|scope| path.starts_with(scope)) {
-				if path.parent() == Some(scope)
-					&& let Some(callers) = trace.quota_callers.get(line)
-				{
-					let program = Path::new(job.command.get_program());
-					let mut probes = self.quota_probes.lock().expect("the memo's lock is never poisoned");
-					let probe = probes
-						.entry(program.to_owned())
-						.or_insert_with(|| QuotaProbe::load(program));
-					scoped = probe.as_ref().is_some_and(|probe| {
-						callers
-							.iter()
-							.all(|stack| stack.as_deref().is_some_and(|stack| probe.contains(stack)))
-					});
-				}
+				scoped = path.parent() == Some(scope) && trace.quota_callers.get(line).is_some_and(rust_quota);
 				// Ordinary reads can observe the original scope's absolute path or metadata.
-				if !scoped {
-					pinned_cgroup = Some(scope);
-				}
+				pinned_cgroup |= !scoped;
 			}
 			let seen = if scoped {
 				entry.observe_scoped(self.cgroup.as_deref())?
@@ -583,12 +582,21 @@ impl Reuse {
 			}
 			files.push(json!([line, seen, scoped]));
 		}
+		let cgroup = if pinned_cgroup {
+			Some(
+				self.cgroup_membership
+					.as_deref()
+					.ok_or("cannot read the benchmark's cgroup membership")?,
+			)
+		} else {
+			None
+		};
 		let record = json!({
 			"runner": self.common["runner"],
 			"parts": plan.parts,
 			"env": env,
 			"files": files,
-			"cgroup": pinned_cgroup,
+			"cgroup": cgroup,
 			"found": encode(found)?,
 		});
 		Ok(Prepared {
@@ -1087,6 +1095,7 @@ fn decode(value: &Value) -> Result<Found, String> {
 			first: values(&value["first"])?,
 			files,
 			quota_callers: BTreeMap::new(),
+			cgroup_callers: BTreeSet::new(),
 			measured: BTreeSet::new(),
 			window: true,
 			processes: 1,
@@ -1248,6 +1257,7 @@ mod tests {
 				first: BTreeMap::from([("A".to_owned(), BTreeSet::from([None]))]),
 				files: BTreeSet::from(["stat 0 /etc".to_owned()]),
 				quota_callers: BTreeMap::new(),
+				cgroup_callers: BTreeSet::new(),
 				measured: BTreeSet::new(),
 				window: true,
 				processes: 1,

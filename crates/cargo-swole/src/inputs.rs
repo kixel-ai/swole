@@ -30,6 +30,8 @@ pub struct Trace {
 	pub files: BTreeSet<String>,
 	/// Each stack seen at a possible cgroup quota probe, encoded as executable-relative addresses.
 	pub quota_callers: BTreeMap<String, BTreeSet<Option<String>>>,
+	/// Callers that read the process's cgroup membership, kept out of the reported file inputs.
+	pub cgroup_callers: BTreeSet<Option<String>>,
 	/// Each read a measured call made, as a run that fails names it.
 	pub measured: BTreeSet<String>,
 	/// The value each process that measured first read each variable with, which the merged
@@ -195,6 +197,11 @@ impl Trace {
 						.or_insert_with(|| BTreeSet::from([value.clone()]));
 					self.env.entry(subject).or_default().insert(value);
 				}
+			} else if Path::new(&subject) == Path::new("/proc/self/cgroup")
+				|| Path::new(&subject) == Path::new("/proc/thread-self/cgroup")
+			{
+				let quota = subject == "/proc/self/cgroup" && matches!(call, "open" | "openat");
+				self.cgroup_callers.insert(detail.filter(|_| quota));
 			} else if !own(&subject) {
 				let mut entry = format!("{call} {result} {subject}");
 				let quota = subject.starts_with("/sys/fs/cgroup/")
@@ -296,6 +303,7 @@ impl Trace {
 				.or_default()
 				.extend(callers.iter().cloned());
 		}
+		self.cgroup_callers.extend(other.cgroup_callers.iter().cloned());
 		self.processes = self.processes.max(other.processes);
 	}
 
@@ -894,9 +902,17 @@ mod tests {
 		let path = "/sys/fs/cgroup/bench.scope/cgroup.controllers";
 		let unwind = "0000000000000042";
 		let mut trace = Trace::default();
-		trace.parse(&format!("setup statx 0 0 {path} {unwind}\nend\n")).unwrap();
+		trace
+			.parse(&format!(
+				"setup open 0 0 /proc/self/cgroup {unwind}\nsetup statx 0 0 {path} {unwind}\nend\n"
+			))
+			.unwrap();
 		let mut direct = Trace::default();
-		direct.parse(&format!("setup statx 0 0 {path}\nend\n")).unwrap();
+		direct
+			.parse(&format!(
+				"setup open 0 0 /proc/self/cgroup\nsetup statx 0 0 {path}\nend\n"
+			))
+			.unwrap();
 		trace.extend_observations(&direct);
 		let entry = format!("statx 0 {path}");
 		assert_eq!(trace.files, BTreeSet::from([entry.clone()]));
@@ -904,6 +920,7 @@ mod tests {
 			trace.quota_callers[&entry],
 			BTreeSet::from([None, Some(unwind.to_owned())])
 		);
+		assert_eq!(trace.cgroup_callers, BTreeSet::from([None, Some(unwind.to_owned())]));
 	}
 
 	#[test]
