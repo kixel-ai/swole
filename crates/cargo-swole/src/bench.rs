@@ -750,7 +750,7 @@ struct Counting<'a> {
 /// scheduler runs beside a call moves the count, so each pass counts [`SAMPLES`] times.
 fn count(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path) -> Result<(Counted, Option<String>), String> {
 	if !how.threaded {
-		match passes(job, perf, how, dir, false)? {
+		match passes(job, &perf.passes, how, dir, false)? {
 			Passes::Measures(measures, libc) => {
 				let every_thread = false;
 				return Ok((Counted { measures, every_thread }, libc));
@@ -762,7 +762,7 @@ fn count(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path) -> Result<(Cou
 	let mut libcs: Vec<(String, Option<String>)> = Vec::new();
 	for round in 1..=SAMPLES {
 		let label = format!("{} (every thread, count {round})", job.label);
-		match passes(job, perf, how, &dir.join(format!("threads-{round}")), true)? {
+		match passes(job, &perf.passes, how, &dir.join(format!("threads-{round}")), true)? {
 			Passes::Measures(measures, libc) => {
 				rounds.push(measures);
 				libcs.push((label, libc));
@@ -1009,7 +1009,7 @@ enum Passes {
 
 /// Counts each pass in its own process under `dir`. A single-threaded count repeats only the
 /// passes needed for the top-down spread. The caller repeats inherited counts as whole rounds.
-fn passes(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path, every_thread: bool) -> Result<Passes, String> {
+fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_thread: bool) -> Result<Passes, String> {
 	let Counting {
 		cpus,
 		preload,
@@ -1017,9 +1017,9 @@ fn passes(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path, every_thread:
 		throughput,
 		..
 	} = how;
-	let mut values: Vec<Vec<_>> = Vec::with_capacity(perf.passes.len());
+	let mut values: Vec<Vec<_>> = Vec::with_capacity(plan.len());
 	let mut libcs: Vec<(String, Option<String>)> = Vec::new();
-	let passes = perf.passes.iter().enumerate().flat_map(|(i, pass)| {
+	let passes = plan.iter().enumerate().flat_map(|(i, pass)| {
 		let samples = if !every_thread && pass.has_topdown() {
 			SAMPLES
 		} else {
@@ -1122,7 +1122,7 @@ fn passes(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path, every_thread:
 		libcs.iter().map(|(label, libc)| (label.as_str(), libc.as_deref())),
 		cfg!(target_os = "linux"),
 	)?;
-	let measures = perf::sampled_measures(&perf.passes, &values).map_err(|err| format!("{}: {err}", job.label))?;
+	let measures = perf::sampled_measures(plan, &values).map_err(|err| format!("{}: {err}", job.label))?;
 	Ok(Passes::Measures(measures, libc))
 }
 
@@ -1961,6 +1961,33 @@ impl Side for Process {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	#[test]
+	fn counting_pass_must_repeat_the_timed_throughput() {
+		let dir = crate::work(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+		let how = Counting {
+			cpus: &perf::allowed().unwrap(),
+			preload: &crate::preload::threads().unwrap(),
+			iterations: 1,
+			throughput: Some(metrics::Throughput::Bytes(8)),
+			threaded: false,
+		};
+		// The fake harness needs no PMU descriptors to print its declaration.
+		let plan = [perf::Pass {
+			groups: vec![],
+			read: false,
+		}];
+		for script in [":", "echo 'swole throughput bytes 9 fixture'"] {
+			let job = crate::tests::harness_job(crate::shell(script, &dir));
+			let err = passes(&job, &plan, how, &dir, false).err().unwrap();
+			assert!(
+				err.contains("fixture declared another throughput (or none) counting than timing"),
+				"{err}"
+			);
+		}
+		std::fs::remove_dir_all(dir).unwrap();
+	}
 
 	/// A side whose samples take what `nanos` says an iteration takes, given the sample's index,
 	/// and `step` nanoseconds more an iteration untimed, recording each request in a log shared

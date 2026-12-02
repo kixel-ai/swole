@@ -384,6 +384,39 @@ pub fn series<'a>(measures: &'a [Measure], fingerprint: &str) -> Vec<(String, &'
 mod tests {
 	use super::*;
 
+	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	#[test]
+	fn allocation_pass_rejects_failed_launch_exit_and_throughput() {
+		let dir = crate::work(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+		let library = library(false).unwrap().unwrap();
+		let pass = Pass {
+			library: &library,
+			padded: false,
+			cpus: None,
+		};
+		let record = "echo 'swole allocs bypassed fixture'";
+		for (command, reason) in [
+			(std::process::Command::new(dir.join("absent")), "cannot run fixture"),
+			(
+				crate::shell(&format!("{record}; echo 'swole: fixture failed' >&2; exit 7"), &dir),
+				"failed counting allocations (exit status: 7): fixture failed",
+			),
+			(
+				crate::shell(record, &dir),
+				"declared another throughput (or none) counting allocations than measuring",
+			),
+			(
+				crate::shell(&format!("echo 'swole throughput items 8 fixture'; {record}"), &dir),
+				"declared another throughput (or none) counting allocations than measuring",
+			),
+		] {
+			let job = crate::tests::harness_job(command);
+			let err = once(&job, pass, Some(crate::metrics::Throughput::Bytes(8)), &dir, "fixture").unwrap_err();
+			assert!(err.contains(reason), "{err}");
+		}
+		std::fs::remove_dir_all(dir).unwrap();
+	}
+
 	#[test]
 	fn parses_the_one_record_of_its_benchmark() {
 		let out = "noise\nswole allocs 3 96 64 a\nswole retained 0 a\nswole setup 8 a\nswole ran a\n";
