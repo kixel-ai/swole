@@ -173,14 +173,50 @@ impl Scratch {
 	pub(crate) fn create() -> Result<Self, String> {
 		static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 		let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-		let dir = std::env::temp_dir().join(format!("swole-scratch-{}-{n}", std::process::id()));
+		#[cfg(unix)]
+		let parent = std::env::temp_dir();
+		#[cfg(windows)]
+		let parent = profile_directory().map_err(|e| format!("cannot locate the Windows user profile: {e}"))?;
+		let name = format!("swole-scratch-{}-{n}", std::process::id());
+		let dir = parent.join(&name);
 		// A directory already there may be another user's, so it is never reused.
 		#[cfg(unix)]
 		let created = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir);
 		#[cfg(windows)]
-		let created = private_directory(&dir);
+		// CreateDirectoryW needs the extended-length spelling for a long profile path.
+		let created = parent
+			.canonicalize()
+			.and_then(|parent| private_directory(&parent.join(&name)));
 		created.map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 		Ok(Self(dir))
+	}
+}
+
+/// Windows manages this profile for the current token. A user-supplied TEMP may be shared
+/// and grant other accounts the right to replace child directories by name.
+#[cfg(windows)]
+fn profile_directory() -> std::io::Result<PathBuf> {
+	use std::ffi::OsString;
+	use std::os::windows::ffi::OsStringExt;
+	use windows_sys::Win32::{
+		Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE},
+		UI::Shell::GetUserProfileDirectoryW,
+	};
+	// GetCurrentProcessToken() is the Windows SDK pseudo-handle for the process access token.
+	const PROCESS_TOKEN: HANDLE = -4isize as HANDLE;
+	let mut len = 0;
+	// SAFETY: the first call asks for the buffer length including the NUL, the second fills it.
+	unsafe {
+		GetUserProfileDirectoryW(PROCESS_TOKEN, std::ptr::null_mut(), &mut len);
+		let error = std::io::Error::last_os_error();
+		if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || len == 0 {
+			return Err(error);
+		}
+		let mut path = vec![0; len as usize];
+		if GetUserProfileDirectoryW(PROCESS_TOKEN, path.as_mut_ptr(), &mut len) == 0 {
+			return Err(std::io::Error::last_os_error());
+		}
+		Ok(PathBuf::from(OsString::from_wide(&path[..len as usize - 1])))
 	}
 }
 
