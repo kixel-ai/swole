@@ -1555,12 +1555,20 @@ fn branch(n: &u64) -> u64 {
 	(0..*n).map(black_box).sum()
 }
 
-fn fixture() -> Vec<u8> {
-	// Relative to the package, where Cargo runs a benchmark, so no build names the checkout.
-	std::fs::read("fixture.bin").unwrap()
+fn fixture_args() -> Vec<&'static str> {
+	if std::env::var_os("ENVFP_ARGS").is_some_and(|value| value == "duplicate") {
+		vec!["fixture.bin", "fixture.bin"]
+	} else {
+		vec!["fixture.bin"]
+	}
 }
 
-#[swole::bench(setup = fixture)]
+fn fixture(path: &str) -> Vec<u8> {
+	// Relative to the package, where Cargo runs a benchmark, so no build names the checkout.
+	std::fs::read(path).unwrap()
+}
+
+#[swole::bench(args = fixture_args(), setup = fixture)]
 fn file(data: &Vec<u8>) -> u64 {
 	data.iter().map(|&b| black_box(u64::from(b))).sum()
 }
@@ -1631,7 +1639,7 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 			)
 			.env("CARGO_NET_OFFLINE", "true")
 			.env_remove("GITHUB_STEP_SUMMARY");
-		for name in ["ENVFP_RUN", "ENVFP_MACRO", "ENVFP_BUILD", "ENVFP_INSIDE"] {
+		for name in ["ENVFP_RUN", "ENVFP_ARGS", "ENVFP_MACRO", "ENVFP_BUILD", "ENVFP_INSIDE"] {
 			command.env_remove(name);
 		}
 		command.envs(vars.iter().copied());
@@ -1646,7 +1654,7 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 		let (out, report) = run("sim", dir, vars, &["--", "--bench", "e"]);
 		let report = report.unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(&out.stderr)));
 		let hash = |name: &str| report["benchmarks"][format!("a/benches/e.rs::{name}")]["env"].clone();
-		(hash("branch"), hash("file"), hash("plain"), report)
+		(hash("branch"), hash("file[fixture.bin]"), hash("plain"), report)
 	};
 	let (branch, file, plain, base) = hashes(&repo, &[]);
 	let report = &base;
@@ -1658,8 +1666,10 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	for name in ["ENVFP_BUILD", "ENVFP_MACRO"] {
 		assert!(built.contains(&name.into()), "{report:#}");
 	}
-	// The fixture's read, relative to the workspace, and nothing of the harness's own.
-	let files = &report["benchmarks"]["a/benches/e.rs::file"]["files"];
+	// Only the fixture's case sees its args generator and file read.
+	let entry = &report["benchmarks"]["a/benches/e.rs::file[fixture.bin]"];
+	assert_eq!(entry["variables"], serde_json::json!(["ENVFP_ARGS"]), "{report:#}");
+	let files = &entry["files"];
 	assert!(
 		files
 			.as_array()
@@ -1673,6 +1683,15 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	assert!(
 		report["benchmarks"]["a/benches/e.rs::plain"]["variables"].is_null(),
 		"{report:#}"
+	);
+	// Discovery still expands every generator, so a sibling's duplicate case fails listing.
+	let (out, _) = run("sim", &repo, &[("ENVFP_ARGS", "duplicate")], &["--", "--bench", "e"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success(), "{err}");
+	assert!(err.contains("failed listing its benchmarks"), "{err}");
+	assert!(
+		err.contains("two benchmarks are named a/benches/e.rs::file[fixture.bin]"),
+		"{err}"
 	);
 
 	// A value the setup reads moves only its benchmark's hash; a variable none reads moves none.
@@ -1688,7 +1707,7 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	// launch names sits under it.
 	let (b, f, p, report) = hashes(&moved, &[]);
 	assert_eq!((b, f, p), (branch.clone(), file.clone(), plain.clone()), "{report:#}");
-	for name in ["branch", "file", "plain"] {
+	for name in ["branch", "file[fixture.bin]", "plain"] {
 		let head = |report: &serde_json::Value| report["benchmarks"][format!("a/benches/e.rs::{name}")]["head"].clone();
 		assert_eq!(head(&report), head(&base), "{name}");
 	}
@@ -1743,7 +1762,7 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 		let report = report.unwrap_or_else(|| panic!("{err}"));
 		let hash = |name: &str| report["benchmarks"][format!("a/benches/e.rs::{name}")]["env"].clone();
 		assert_eq!(
-			(hash("branch"), hash("file"), hash("plain")),
+			(hash("branch"), hash("file[fixture.bin]"), hash("plain")),
 			(branch, file, plain),
 			"{report:#}"
 		);
