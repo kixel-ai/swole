@@ -1524,7 +1524,9 @@ fn probe() -> bool {
 	let path = std::path::Path::new(path.trim());
 	match std::fs::read_to_string("operation").unwrap_or_default().as_str() {
 		"read" => {
-			std::fs::File::create(path.with_extension("output")).unwrap();
+			use std::io::Write;
+			let mut output = std::fs::File::create(path.with_extension("output")).unwrap();
+			output.write_all(b"write-only").unwrap();
 			std::fs::read("/proc/cpuinfo").unwrap();
 			std::fs::read(path).is_ok()
 		}
