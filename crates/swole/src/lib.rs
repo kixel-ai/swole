@@ -1961,6 +1961,18 @@ mod tests {
 	}
 
 	#[test]
+	fn a_counter_can_overflow_across_calls_in_one_sample() {
+		static TOTAL: Counter = Counter::new("test_sample_total");
+		let _serial = serial();
+		let sampler = kept((), |_: &mut ()| TOTAL.add(1 << 63), None, None);
+		let mut out = Vec::new();
+		let err = serve("a", sampler, String::new(), "2\n".as_bytes(), &mut out, false);
+		recorded::forgive();
+		assert_eq!(err.unwrap_err(), "a: the swole::Counter test_sample_total overflowed");
+		assert!(out.is_empty(), "a failed sample must emit no count");
+	}
+
+	#[test]
 	fn an_add_outside_a_measured_call_fails_naming_its_counter() {
 		static SETUP: Counter = Counter::new("test_setup");
 		static STEP: Counter = Counter::new("test_step");

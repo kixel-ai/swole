@@ -416,10 +416,12 @@ fn harness(args: &[&str]) -> Output {
 /// swole, run in this workspace with `args` on the harness's benchmark target `bench`.
 fn target(bench: &str, args: &[&str]) -> Command {
 	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	command.args(args);
 	// Fresh each time: these tests prove what a count repeats, which a reused one would not.
+	if !args.starts_with(&["bench"]) {
+		command.arg("--no-cache");
+	}
 	command
-		.args(args)
-		.arg("--no-cache")
 		.args(["--", "-p", "swole", "--bench", bench])
 		.current_dir(env!("CARGO_MANIFEST_DIR"))
 		// Never a scratch directory's name: scratch empties its directory, which would delete
@@ -603,6 +605,8 @@ fn counts_allocations_as_a_global_allocator_does() {
 fn carries_recorded_counts_through_sim_and_quick() {
 	let dir = scratch("recorded");
 	let file = "crates/swole/benches/recorded.rs::";
+	let list = dir.join("list");
+	std::fs::write(&list, format!("{file}steady\n{file}threaded\n")).unwrap();
 	for mode in ["sim", "quick"] {
 		let metrics = dir.join(format!("{mode}.json"));
 		let report = dir.join(format!("{mode}-report.json"));
@@ -610,6 +614,8 @@ fn carries_recorded_counts_through_sim_and_quick() {
 			"recorded",
 			&[
 				mode,
+				"--benchmarks",
+				list.to_str().unwrap(),
 				"--out",
 				metrics.to_str().unwrap(),
 				"--report",
@@ -641,6 +647,11 @@ fn carries_recorded_counts_through_sim_and_quick() {
 			"{mode}"
 		);
 		assert_eq!(head("steady")["passes"]["value"], 2, "{mode}");
+		assert_eq!(
+			head("steady")["zero"],
+			serde_json::json!({ "value": 0, "unit": "count" }),
+			"{mode}"
+		);
 		assert_eq!(head("steady")["turns/item"]["value"], 0.75, "{mode}");
 		// Another thread ran, so the count is the median of several, each the same.
 		assert_eq!(
@@ -654,6 +665,12 @@ fn carries_recorded_counts_through_sim_and_quick() {
 		let turns = units.keys().find(|name| name.starts_with("turns (")).unwrap();
 		assert_eq!(units[turns], "count");
 		let values = &metrics["samples"][0]["metrics"];
+		let zero = units.keys().find(|name| name.starts_with("zero (")).unwrap();
+		assert_eq!(
+			values[format!("{file}steady")][zero],
+			serde_json::json!({ "value": 0 }),
+			"{mode}"
+		);
 		assert_eq!(
 			values[format!("{file}steady")][turns],
 			serde_json::json!({ "value": 3 }),
@@ -665,6 +682,39 @@ fn carries_recorded_counts_through_sim_and_quick() {
 			serde_json::json!({ "value": 5, "lower_value": 5, "upper_value": 5 }),
 			"{mode}"
 		);
+	}
+}
+
+#[test]
+fn rejects_recorded_counter_overflow() {
+	let dir = scratch("recorded-overflow");
+	let list = dir.join("list");
+	let name = "crates/swole/benches/recorded.rs::overflowing";
+	std::fs::write(&list, format!("{name}\n")).unwrap();
+	for mode in ["sim", "quick", "bench"] {
+		let metrics = dir.join(format!("{mode}.json"));
+		let out = target(
+			"recorded",
+			&[
+				mode,
+				"--benchmarks",
+				list.to_str().unwrap(),
+				"--out",
+				metrics.to_str().unwrap(),
+			],
+		)
+		.output()
+		.unwrap();
+		let err = String::from_utf8_lossy(&out.stderr);
+		if mode == "quick" && !out.status.success() && err.contains("quick counts with perf counters, and") {
+			continue;
+		}
+		assert!(!out.status.success(), "{mode} reported a wrapped count: {err}");
+		assert!(
+			err.contains(&format!("{name}: the swole::Counter audit_total overflowed")),
+			"{mode}: {err}"
+		);
+		assert!(!metrics.exists(), "{mode} wrote a measurement after overflow");
 	}
 }
 

@@ -14,6 +14,8 @@ const LIMIT: usize = 1 << 20;
 const NAME_LIMIT: usize = 1024;
 /// The longest measure name Kixel Quest takes, in characters.
 const MEASURE_LIMIT: usize = 64;
+/// The exclusive magnitude limit for exact whole numbers in Kixel Quest's metrics and reports.
+pub(crate) const WHOLE_LIMIT: u64 = 9_000_000_000_000_000;
 
 /// The version of `--report`'s JSON, which changes only when a field changes meaning or goes;
 /// a new field keeps it.
@@ -278,7 +280,7 @@ impl File {
 /// A count, which is whole, as a JSON number: negative only for a net change, as
 /// `retained_bytes` and `setup_bytes`.
 fn whole(value: f64) -> Result<Number, String> {
-	if value.fract() != 0.0 || value.abs() >= 9e15 {
+	if value.fract() != 0.0 || value.abs() >= WHOLE_LIMIT as f64 {
 		return Err(format!("{value} is not a count"));
 	}
 	Ok((value as i64).into())
@@ -335,7 +337,7 @@ pub fn side(measures: &[Measure]) -> Value {
 				// One rule for all three, which rounding keeps in order, so the bounds hold the median.
 				let exact = [least, measure.value, most]
 					.iter()
-					.all(|v| v.fract() == 0.0 && v.abs() < 9e15);
+					.all(|v| v.fract() == 0.0 && v.abs() < WHOLE_LIMIT as f64);
 				let number = |value: f64| if exact { number(value) } else { rounded(value) };
 				json!({
 					"value": number(measure.value),
@@ -462,7 +464,7 @@ fn inputs(entry: &mut Map<String, Value>, head: &Counts, base: Option<&Counts>, 
 /// A measure's value as JSON: a whole number as one, else five significant digits, more than any
 /// run resolves.
 pub fn number(value: f64) -> Value {
-	if value.fract() == 0.0 && value.abs() < 9e15 {
+	if value.fract() == 0.0 && value.abs() < WHOLE_LIMIT as f64 {
 		return (value as i64).into();
 	}
 	rounded(value)
