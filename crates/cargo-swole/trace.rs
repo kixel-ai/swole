@@ -16,7 +16,7 @@ use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering::*};
 
 // What `real!` reaches by name.
-use super::{RTLD_NEXT, abort, dlsym, dlvsym, errno, set_errno};
+use super::{RTLD_NEXT, Syscall, abort, dlsym, dlvsym, errno, set_errno};
 
 unsafe extern "C" {
 	fn getpid() -> c_int;
@@ -135,17 +135,14 @@ struct Recorder {
 	/// Each record's offset in the arena, plus one; zero for an empty slot.
 	slots: [u32; SLOTS],
 	len: usize,
-	/// Whether a record did not fit, which fails the run, since the trace is then partial.
+	/// Whether a record did not fit.
 	full: bool,
 }
 
-static RECORDER: Shared<Recorder> = Shared(UnsafeCell::new(Recorder {
-	arena: [0; ARENA],
-	used: 0,
-	slots: [0; SLOTS],
-	len: 0,
-	full: false,
-}));
+static RECORDER: Shared<Recorder> = Shared(UnsafeCell::new(Recorder::EMPTY));
+// The resolved name of an open can be much longer than the path it looked up. It has its own
+// budget so exhausting it only affects reuse.
+static DESCRIPTORS: Shared<Recorder> = Shared(UnsafeCell::new(Recorder::EMPTY));
 static LOCK: AtomicBool = AtomicBool::new(false);
 
 /// The directory `SWOLE_INPUTS` named as the library loaded, NUL-terminated, or empty.
@@ -176,14 +173,23 @@ fn le<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
 }
 
 impl Recorder {
+	const EMPTY: Self = Self {
+		arena: [0; ARENA],
+		used: 0,
+		slots: [0; SLOTS],
+		len: 0,
+		full: false,
+	};
+
 	/// The record at `at`, less its length.
 	fn at(&self, at: usize) -> Option<&[u8]> {
-		let len = u32::from_le_bytes(le(&self.arena, at)?) as usize;
-		self.arena.get(at + 4..at + 4 + len)
+		let used = self.arena.get(..self.used)?;
+		let len = u32::from_le_bytes(le(used, at)?) as usize;
+		used.get(at + 4..at + 4 + len)
 	}
 
-	/// Adds the record `parts` make, joined, unless an equal one is there.
-	fn add(&mut self, parts: &[&[u8]]) {
+	/// The offset for `parts`, inserting the joined record if it is new and fits.
+	fn add(&mut self, parts: &[&[u8]]) -> Option<u32> {
 		let mut hash = FNV;
 		let mut len = 0;
 		for part in parts {
@@ -194,7 +200,7 @@ impl Recorder {
 		loop {
 			let Some(&at) = self.slots.get(slot) else {
 				self.full = true;
-				return;
+				return None;
 			};
 			if at == 0 {
 				break;
@@ -210,23 +216,21 @@ impl Recorder {
 					None => false,
 				})
 			} {
-				return;
+				return Some(at - 1);
 			}
 			slot = (slot + 1) & (SLOTS - 1);
 		}
 		// Checked once the record is known to be new, so a repeat never fills the recorder.
 		if self.len + 1 > SLOTS / 4 * 3 {
 			self.full = true;
-			return;
+			return None;
 		}
 		let at = self.used;
 		let Some(room) = self.arena.get_mut(at..at + 4 + len) else {
 			self.full = true;
-			return;
+			return None;
 		};
-		let Some((head, mut rest)) = room.split_at_mut_checked(4) else {
-			return;
-		};
+		let (head, mut rest) = room.split_at_mut_checked(4)?;
 		copy(head, &(len as u32).to_le_bytes());
 		for part in parts {
 			copy(rest, part);
@@ -237,16 +241,17 @@ impl Recorder {
 			*slot = at as u32 + 1;
 		}
 		self.len += 1;
+		Some(at as u32)
 	}
 }
 
-/// Runs `f` on the recorder, under its lock.
-fn locked<R>(f: impl FnOnce(&mut Recorder) -> R) -> R {
+/// Runs `f` on the recorders, under their shared lock.
+fn locked<R>(f: impl FnOnce(&mut Recorder, &mut Recorder) -> R) -> R {
 	while LOCK.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
 		core::hint::spin_loop();
 	}
-	// SAFETY: the lock gives this thread the recorder alone.
-	let out = f(unsafe { &mut *RECORDER.0.get() });
+	// SAFETY: the lock gives this thread the recorders alone.
+	let out = unsafe { f(&mut *RECORDER.0.get(), &mut *DESCRIPTORS.0.get()) };
 	LOCK.store(false, Release);
 	out
 }
@@ -275,11 +280,19 @@ unsafe fn bytes<'a>(s: *const c_char) -> &'a [u8] {
 /// Records the read `call` made of `subject`, with `flags`, the call's own, and what it found:
 /// `result`, and `detail`, such as a value's hash or a link's target.
 fn record(call: Call, result: i32, flags: c_int, subject: &[&[u8]], detail: &[&[u8]]) {
-	record_in(MEASURING.load(Relaxed), call, result, flags, subject, detail);
+	record_in(MEASURING.load(Relaxed), call, result, flags, subject, detail, None);
 }
 
 /// As [`record`], for a call made while the harness has a call measured, or not.
-fn record_in(measured: bool, call: Call, result: i32, flags: c_int, subject: &[&[u8]], detail: &[&[u8]]) {
+fn record_in(
+	measured: bool,
+	call: Call,
+	result: i32,
+	flags: c_int,
+	subject: &[&[u8]],
+	detail: &[&[u8]],
+	descriptor: Option<(c_int, &[u8])>,
+) {
 	let header = [measured as u8, call as u8];
 	let result = result.to_le_bytes();
 	let flags = flags.to_le_bytes();
@@ -290,7 +303,47 @@ fn record_in(measured: bool, call: Call, result: i32, flags: c_int, subject: &[&
 	for (part, piece) in parts[8..].iter_mut().zip(detail) {
 		*part = piece;
 	}
-	locked(|recorder| recorder.add(&parts));
+	let provenance = descriptor.map(|(fd, path)| {
+		let mount = if path.first() == Some(&b'/') && !path.ends_with(b" (deleted)") {
+			mount_id(fd)
+		} else {
+			None
+		};
+		(mount, path)
+	});
+	locked(|recorder, descriptors| {
+		let at = recorder.add(&parts);
+		if let (Some(at), Some((mount, path))) = (at, provenance)
+			&& !descriptors.full
+		{
+			let at = at.to_le_bytes();
+			if let Some(mount) = mount {
+				descriptors.add(&[&at, &mount, path]);
+			} else {
+				// A later open of the same name may have a mount ID. Keep this unverified
+				// observation too, so that a later one cannot stand in for it.
+				descriptors.add(&[&at]);
+			}
+		}
+	});
+}
+
+/// Linux's unique ID for the mount pinned by the descriptor, even if the pathname was remounted.
+fn mount_id(fd: c_int) -> Option<[u8; 8]> {
+	const SYS_STATX: core::ffi::c_long = 332;
+	const MNT_ID_UNIQUE: c_uint = 0x4000;
+	#[repr(C, align(8))]
+	struct Statx([u8; 256]);
+	let mut stat = Statx([0; 256]);
+	let syscall = real!("syscall": Syscall);
+	// SAFETY: the x86_64 statx ABI takes an empty C string and a writable 256-byte statx.
+	let rc = unsafe { syscall(SYS_STATX, fd, c"".as_ptr(), AT_EMPTY_PATH, MNT_ID_UNIQUE, &mut stat) };
+	// stx_mask is at byte 0 and stx_mnt_id at byte 144 in Linux's statx ABI.
+	if rc == 0 && u32::from_le_bytes(le(&stat.0, 0)?) & MNT_ID_UNIQUE != 0 {
+		le(&stat.0, 144)
+	} else {
+		None
+	}
 }
 
 /// The path of the descriptor `fd`, into `buf`, or `None` when the kernel names none.
@@ -328,9 +381,17 @@ fn decimal(mut n: u32, digits: &mut [u8; 10]) -> &[u8] {
 /// # Safety
 ///
 /// `path` is a NUL-terminated string, or null.
-unsafe fn read_at(call: Call, dir: c_int, path: *const c_char, result: i32, flags: c_int, detail: &[&[u8]]) {
-	let empty_path = matches!(call, Call::Faccessat | Call::Fstat | Call::Fstatat | Call::Statx)
-		&& flags & AT_EMPTY_PATH != 0;
+unsafe fn read_at(
+	call: Call,
+	dir: c_int,
+	path: *const c_char,
+	result: i32,
+	flags: c_int,
+	detail: &[&[u8]],
+	opened: Option<c_int>,
+) {
+	let empty_path =
+		matches!(call, Call::Faccessat | Call::Fstat | Call::Fstatat | Call::Statx) && flags & AT_EMPTY_PATH != 0;
 	let path = if path.is_null() {
 		if !empty_path {
 			return;
@@ -340,10 +401,13 @@ unsafe fn read_at(call: Call, dir: c_int, path: *const c_char, result: i32, flag
 		// SAFETY: when not null, the caller hands a C string.
 		unsafe { bytes(path) }
 	};
+	let measured = MEASURING.load(Relaxed);
+	let mut opened_path = [0u8; PATH_MAX];
+	let opened = opened.map(|fd| (fd, fd_path(fd, &mut opened_path).unwrap_or_default()));
 	let by_fd = empty_path && path.is_empty();
 	let mut buf = [0u8; PATH_MAX];
 	if !by_fd && (path.is_empty() || path.first() == Some(&b'/')) {
-		return record(call, result, flags, &[path], detail);
+		return record_in(measured, call, result, flags, &[path], detail, opened);
 	}
 	let base: &[u8] = if dir == AT_FDCWD && !matches!(call, Call::Fstat) {
 		let getcwd = real_getcwd();
@@ -371,9 +435,11 @@ unsafe fn read_at(call: Call, dir: c_int, path: *const c_char, result: i32, flag
 		} else {
 			flags
 		};
-		record(call, result, flags, &[name], detail)
+		let descriptor =
+			(result == 0 && matches!(call, Call::Fstat | Call::Fstatat | Call::Statx)).then_some((dir, name));
+		record_in(measured, call, result, flags, &[name], detail, descriptor);
 	} else {
-		record(call, result, flags, &[base, b"/", path], detail)
+		record_in(measured, call, result, flags, &[base, b"/", path], detail, opened);
 	}
 }
 
@@ -576,17 +642,15 @@ macro_rules! by_path {
 			let failed = failed(&out);
 			// SAFETY: the caller hands a C string or null.
 			let detail: [&[u8]; 1] = [$detail];
-			$(
-				let mut name = [0u8; PATH_MAX];
-				let target = if failed { b"" } else { fd_path(($fd)(out), &mut name).unwrap_or_default() };
-				let detail = [detail[0], b"\0", target];
-			)?
 			// SAFETY: the caller hands a C string or null.
-			unsafe { read_at(Call::$call, $dir, $path, result(failed, saved), $flags, &detail) };
+			unsafe { read_at(Call::$call, $dir, $path, result(failed, saved), $flags, &detail,
+				by_path!(@fd out, failed $(, $fd)?)) };
 			set_errno(saved);
 			out
 		}
 	)*};
+	(@fd $out:ident, $failed:ident, $fd:expr) => { (!$failed).then(|| ($fd)($out)) };
+	(@fd $out:ident, $failed:ident) => { None };
 }
 
 /// The bytes of the C string at `s`, or none for null.
@@ -654,7 +718,7 @@ macro_rules! stat_at {
 			let out = unsafe { $real()($($arg),*) };
 			let saved = errno();
 			// SAFETY: the path is the caller's C string, or null for descriptor stats.
-			unsafe { read_at(Call::$call, $dir, $path, result(out < 0, saved), $flags, &[$detail]) };
+			unsafe { read_at(Call::$call, $dir, $path, result(out < 0, saved), $flags, &[$detail], None) };
 			set_errno(saved);
 			out
 		}
@@ -681,7 +745,7 @@ stat_at! {
 /// Records that a process or a connection was started. Never as a measured read: it takes no
 /// input in, so only swole's reuse refuses it, and a benchmark that makes a socket still counts.
 fn started(call: Call) {
-	record_in(false, call, 0, 0, &[b"/"], &[]);
+	record_in(false, call, 0, 0, &[b"/"], &[], None);
 }
 
 #[unsafe(no_mangle)]
@@ -755,7 +819,17 @@ pub unsafe extern "C" fn readlink(path: *const c_char, buf: *mut c_char, size: u
 	let len = unsafe { real_readlink()(path, buf, size) };
 	let saved = errno();
 	// SAFETY: the caller hands a C string or null.
-	unsafe { read_at(Call::Readlink, AT_FDCWD, path, result(len < 0, saved), 0, &[target(buf, len)]) };
+	unsafe {
+		read_at(
+			Call::Readlink,
+			AT_FDCWD,
+			path,
+			result(len < 0, saved),
+			0,
+			&[target(buf, len)],
+			None,
+		)
+	};
 	set_errno(saved);
 	len
 }
@@ -766,7 +840,17 @@ pub unsafe extern "C" fn readlinkat(dir: c_int, path: *const c_char, buf: *mut c
 	let len = unsafe { real_readlinkat()(dir, path, buf, size) };
 	let saved = errno();
 	// SAFETY: the caller hands a C string or null.
-	unsafe { read_at(Call::Readlinkat, dir, path, result(len < 0, saved), 0, &[target(buf, len)]) };
+	unsafe {
+		read_at(
+			Call::Readlinkat,
+			dir,
+			path,
+			result(len < 0, saved),
+			0,
+			&[target(buf, len)],
+			None,
+		)
+	};
 	set_errno(saved);
 	len
 }
@@ -775,7 +859,8 @@ pub unsafe extern "C" fn readlinkat(dir: c_int, path: *const c_char, buf: *mut c
 fn listed(call: Call, fd: c_int, err: i32) {
 	let mut buf = [0u8; PATH_MAX];
 	let path = fd_path(fd, &mut buf).unwrap_or(b"?");
-	record(call, err, 0, &[path], &[]);
+	let descriptor = (err == 0 && matches!(call, Call::Fdopendir)).then_some((fd, path));
+	record_in(MEASURING.load(Relaxed), call, err, 0, &[path], &[], descriptor);
 }
 
 #[unsafe(no_mangle)]
@@ -836,7 +921,11 @@ impl Out {
 	fn flush(&mut self) {
 		let write = real_write();
 		let mut at = 0;
-		while let Some(rest) = self.buf.get(at..self.len).filter(|rest| !rest.is_empty() && !self.failed) {
+		while let Some(rest) = self
+			.buf
+			.get(at..self.len)
+			.filter(|rest| !rest.is_empty() && !self.failed)
+		{
 			// SAFETY: `rest` is written.
 			let n = unsafe { write(self.fd, rest.as_ptr().cast(), rest.len()) };
 			if n <= 0 {
@@ -885,117 +974,138 @@ fn hex(nibble: u8) -> u8 {
 	b"0123456789abcdef".get(nibble as usize).copied().unwrap_or(b'?')
 }
 
-/// Writes the trace to `inputs.<pid>` in the directory `SWOLE_INPUTS` named, a line a record:
-///
-/// ```text
-/// setup getenv 1 0 NAME <value's FNV-1a, 16 hex digits>
-/// setup getenv 0 0 NAME
-/// measured stat 2 0 /absolute/path
-/// setup open 0 524288 /absolute/path /resolved/path
-/// setup fopen 0 0 /absolute/path r /resolved/path
-/// setup readlink 0 0 /absolute/link target
-/// end
-/// ```
-///
-/// Each line is the phase, the call, what it returned (whether a variable was set, or the error a
-/// path's call failed with, or 0), the call's flags, the subject, and any detail, such as a
-/// statx mask or an access mode. A `window` line before the last says the
-/// harness measured a call, and a trace that did not fit ends `full` instead of `end`.
+impl Out {
+	fn open(dir: &[u8], name: &[u8]) -> Self {
+		let mut path = [0u8; PATH_MAX];
+		copy(&mut path, dir);
+		let mut file = Self {
+			fd: -1,
+			buf: [0; 4096],
+			len: 0,
+			failed: false,
+		};
+		file.put(name);
+		// SAFETY: getpid takes nothing.
+		file.number(unsafe { getpid() });
+		// init left room for the name and its NUL.
+		copy(
+			path.get_mut(dir.len()..).unwrap_or_default(),
+			file.buf.get(..file.len).unwrap_or_default(),
+		);
+		file.len = 0;
+		// SAFETY: `path` is NUL-terminated, within PATH_MAX by init's check.
+		file.fd = unsafe { real_open()(path.as_ptr().cast(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600) };
+		file.failed = file.fd < 0;
+		file
+	}
+
+	/// Writes the common fields of a trace line without its newline.
+	fn record(&mut self, record: &[u8]) {
+		let (Some([phase, call]), Some(result), Some(flags)) =
+			(le::<2>(record, 0), le::<4>(record, 2), le::<4>(record, 6))
+		else {
+			return;
+		};
+		let call = call as usize;
+		let rest = record.get(10..).unwrap_or_default();
+		let split = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+		let (subject, detail) = rest.split_at_checked(split).unwrap_or((rest, b""));
+		let detail = detail.get(1..).unwrap_or_default();
+		self.put(if phase != 0 { b"measured " } else { b"setup " });
+		self.put(NAMES.get(call).copied().unwrap_or(b"?"));
+		self.put(b" ");
+		self.number(i32::from_le_bytes(result));
+		self.put(b" ");
+		self.number(i32::from_le_bytes(flags));
+		self.put(b" ");
+		self.escaped(subject);
+		if call <= Call::SecureGetenv as usize {
+			if let Some(hash) = le::<8>(detail, 0) {
+				self.put(b" ");
+				self.hex(u64::from_le_bytes(hash));
+			}
+		} else if [
+			Call::Access as usize,
+			Call::Faccessat as usize,
+			Call::FaccessatFd as usize,
+			Call::Statx as usize,
+			Call::StatxCwd as usize,
+		]
+		.contains(&call)
+		{
+			if let Some(number) = le::<4>(detail, 0) {
+				self.put(b" ");
+				self.number(i32::from_le_bytes(number));
+			}
+		} else if !detail.is_empty() {
+			self.put(b" ");
+			self.escaped(detail);
+		}
+	}
+
+	fn hex(&mut self, n: u64) {
+		for shift in (0..16).rev() {
+			self.put(&[hex((n >> (shift * 4)) as u8 & 15)]);
+		}
+	}
+
+	fn finish(&mut self, full: bool) {
+		self.put(if full { b"full\n" } else { b"end\n" });
+		self.flush();
+		if self.fd >= 0 {
+			// SAFETY: the descriptor this writer opened.
+			unsafe { real_close()(self.fd) };
+		}
+	}
+}
+
+/// Writes `inputs.<pid>` as phase, call, result, flags, subject, and optional detail per line.
+/// A `window` line says the harness measured a call. A partial trace ends in `full`, which
+/// fails a measurement. `descriptors.<pid>` repeats the trace line for each observed descriptor,
+/// followed by a tab and its mount ID and resolved name, or an empty field when unverifiable.
 extern "C" fn flush() {
 	// SAFETY: written only by the constructor.
 	let out = unsafe { &*OUT.0.get() };
 	let dir_len = out.iter().position(|&b| b == 0).unwrap_or(0);
-	if dir_len == 0 {
+	let Some(dir) = out.get(..dir_len).filter(|dir| !dir.is_empty()) else {
 		return;
-	}
-	let mut path = [0u8; PATH_MAX];
-	copy(&mut path, out);
-	let mut file = Out {
-		fd: -1,
-		buf: [0; 4096],
-		len: 0,
-		failed: false,
 	};
-	file.put(b"/inputs.");
-	// SAFETY: getpid takes nothing.
-	file.number(unsafe { getpid() });
-	// init left room for the name and its NUL.
-	copy(path.get_mut(dir_len..).unwrap_or_default(), file.buf.get(..file.len).unwrap_or_default());
-	file.len = 0;
 	let saved = errno();
-	// SAFETY: `path` is NUL-terminated, within PATH_MAX by init's check.
-	file.fd = unsafe { real_open()(path.as_ptr().cast(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600) };
-	if file.fd < 0 {
-		set_errno(saved);
-		return;
-	}
-	locked(|recorder| {
+	locked(|recorder, descriptors| {
+		let mut file = Out::open(dir, b"/inputs.");
 		let mut at = 0;
-		while at < recorder.used {
-			let Some(record) = recorder.at(at) else { break };
+		while let Some(record) = recorder.at(at) {
 			at += 4 + record.len();
-			let (Some([phase, call]), Some(result), Some(flags)) =
-				(le::<2>(record, 0), le::<4>(record, 2), le::<4>(record, 6))
-			else {
-				break;
-			};
-			let result = i32::from_le_bytes(result);
-			let call = call as usize;
-			let rest = record.get(10..).unwrap_or_default();
-			let split = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-			let (subject, detail) = rest.split_at_checked(split).unwrap_or((rest, b""));
-			let detail = detail.get(1..).unwrap_or_default();
-			let (detail, opened) = if [
-				Call::Open as usize, Call::Openat as usize, Call::Fopen as usize, Call::Opendir as usize,
-			].contains(&call) {
-				let split = detail.iter().position(|&byte| byte == 0).unwrap_or(detail.len());
-				let (detail, opened) = detail.split_at_checked(split).unwrap_or((detail, b""));
-				(detail, opened.get(1..).unwrap_or_default())
-			} else {
-				(detail, b"" as &[u8])
-			};
-			file.put(if phase != 0 { b"measured " } else { b"setup " });
-			file.put(NAMES.get(call).copied().unwrap_or(b"?"));
-			file.put(b" ");
-			file.number(result);
-			file.put(b" ");
-			file.number(i32::from_le_bytes(flags));
-			file.put(b" ");
-			file.escaped(subject);
-			if call <= Call::SecureGetenv as usize {
-				if let Some(hash) = le::<8>(detail, 0) {
-					file.put(b" ");
-					let hash = u64::from_le_bytes(hash);
-					for shift in (0..16).rev() {
-						file.put(&[hex((hash >> (shift * 4)) as u8 & 15)]);
-					}
-				}
-			} else if [
-				Call::Access as usize, Call::Faccessat as usize, Call::FaccessatFd as usize,
-				Call::Statx as usize, Call::StatxCwd as usize,
-			].contains(&call) {
-				if let Some(number) = le::<4>(detail, 0) {
-					file.put(b" ");
-					file.number(i32::from_le_bytes(number));
-				}
-			} else if !detail.is_empty() {
-				file.put(b" ");
-				file.escaped(detail);
-			}
-			if !opened.is_empty() {
-				file.put(b" ");
-				file.escaped(opened);
-			}
+			file.record(record);
 			file.put(b"\n");
 		}
 		if MEASURED.load(Relaxed) {
 			file.put(b"window\n");
 		}
-		file.put(if recorder.full { b"full\n" } else { b"end\n" });
+		file.finish(recorder.full);
+
+		if descriptors.used == 0 && !descriptors.full {
+			return;
+		}
+		let mut file = Out::open(dir, b"/descriptors.");
+		let mut at = 0;
+		while let Some(observation) = descriptors.at(at) {
+			at += 4 + observation.len();
+			let Some(offset) = le::<4>(observation, 0) else { break };
+			let Some(record) = recorder.at(u32::from_le_bytes(offset) as usize) else {
+				break;
+			};
+			file.record(record);
+			file.put(b"\t");
+			if let Some(mount) = le::<8>(observation, 4) {
+				file.hex(u64::from_le_bytes(mount));
+				file.put(b" ");
+				file.escaped(observation.get(12..).unwrap_or_default());
+			}
+			file.put(b"\n");
+		}
+		file.finish(descriptors.full);
 	});
-	file.flush();
-	// SAFETY: the descriptor this function opened.
-	unsafe { real_close()(file.fd) };
 	set_errno(saved);
 }
 

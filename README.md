@@ -400,6 +400,11 @@ link count, change time, and extended `statx` fields. Directory stats compare id
 permissions. Device node stats also compare the device number, so ordinary terminal I/O preserves
 cache hits.
 
+Successful opens and descriptor stats must still resolve to the path and mount the benchmark's
+descriptor named. Unique mount IDs require Linux 6.8 or newer and scope reuse to the current boot.
+If descriptor provenance cannot be verified or fills its own storage, swole measures fresh and
+keeps the full measurement trace.
+
 What swole cannot observe again is never kept: a path opened for writing, the contents of a device
 or another special file, a path the trace could not resolve, a read by a call it does not know,
 an input written as the run began, a setup that started a process or opened a socket (the

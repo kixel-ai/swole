@@ -213,6 +213,15 @@ impl Reuse {
 			"fingerprint".to_owned(),
 			format!("{} {}", counter.mode().name(), counter.fingerprint),
 		);
+		// STATX_MNT_ID_UNIQUE is unique only until the host reboots.
+		let boot = match std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+			Ok(boot) => boot,
+			Err(e) => {
+				eprintln!("swole: results are not reused: cannot read the Linux boot ID: {e}");
+				return Ok(None);
+			}
+		};
+		common.insert("Linux boot ID".to_owned(), boot.trim_end().to_owned());
 		common.insert("allocation library".to_owned(), crate::preload::heap_hash(true));
 		if counter.mode() == crate::Mode::Sim {
 			// The fingerprint holds Valgrind's version; another install of it may load other tools and
@@ -435,6 +444,9 @@ impl Reuse {
 				trace.processes
 			));
 		}
+		if trace.descriptors_partial {
+			return Err("its descriptor provenance is incomplete".to_owned());
+		}
 		let mut env = Map::new();
 		for name in trace.env.keys() {
 			env.insert(name.clone(), value(&plan.env, name).into());
@@ -442,7 +454,20 @@ impl Reuse {
 		let mut files = Vec::new();
 		for line in &trace.files {
 			let entry = Entry::parse(line).ok_or(format!("it read a path swole cannot parse: {line}"))?;
-			let seen = entry.observe(trace.opened.get(line))?;
+			let descriptor = if entry.errno == 0 && Entry::uses_descriptor(&entry.call, entry.flags) {
+				Some(
+					trace
+						.descriptors
+						.get(line)
+						.filter(|seen| seen.len() == 1)
+						.and_then(|seen| seen.first())
+						.and_then(Option::as_ref)
+						.ok_or_else(|| format!("swole cannot verify the descriptor for {}", entry.path))?,
+				)
+			} else {
+				None
+			};
+			let seen = entry.observe(descriptor)?;
 			// What the process found must still hold, or the file moved while it ran.
 			let found = if entry.errno == 0 {
 				!seen.starts_with("error ")
@@ -644,6 +669,12 @@ enum Look {
 }
 
 impl Entry {
+	/// Whether replay needs to check the descriptor this call opened or inspected.
+	pub(crate) fn uses_descriptor(call: &str, flags: i32) -> bool {
+		matches!(call, "open" | "openat" | "fopen" | "opendir" | "fdopendir" | "fstat")
+			|| matches!(call, "fstatat" | "statx") && flags & AT_EMPTY_PATH != 0
+	}
+
 	/// The entry `<call> <errno> <path>` with any trailing target, mode, mask, and flags.
 	pub(crate) fn parse(line: &str) -> Option<Self> {
 		let mut fields = line.splitn(3, ' ');
@@ -741,7 +772,7 @@ impl Entry {
 
 	/// What the path holds now, as one line: `error <errno>` when the call would fail, or what it
 	/// would read. Fails when that is nothing swole can check, such as a device's output.
-	fn observe(&self, opened: Option<&BTreeSet<Option<PathBuf>>>) -> Result<String, String> {
+	fn observe(&self, descriptor: Option<&inputs::Descriptor>) -> Result<String, String> {
 		let path = Path::new(&self.path);
 		if !path.is_absolute() || self.path.contains('\u{fffd}') {
 			return Err(format!("{} is a path swole could not resolve", self.path));
@@ -752,21 +783,30 @@ impl Entry {
 		{
 			return Err(format!("{} could not be replayed through a path", self.path));
 		}
-		let look = self.look()?;
+		let mut seen = match self.look()? {
+			Look::Access { mode, flags } => replay_access(path, mode, flags),
+			Look::Statx { mask } => replay_statx(path, self.flags, mask),
+			look => self.observe_path(path, look),
+		}?;
+		if self.errno == 0 && Self::uses_descriptor(&self.call, self.flags) && !seen.starts_with("error ") {
+			let fd_stat = matches!(self.call.as_str(), "fstat" | "fstatat" | "statx");
+			let follow = !fd_stat && self.flags & O_NOFOLLOW == 0;
+			let now = open_target(path, follow)
+				.map_err(|e| format!("cannot verify the descriptor for {}: {e}", self.path))?;
+			if descriptor.is_some_and(|was| *was != now) {
+				return Err(format!("{} no longer names the descriptor it used", self.path));
+			}
+			seen += &format!(" {} {}", digest(now.path.as_os_str().as_bytes()), now.mount);
+		}
+		Ok(seen)
+	}
+
+	/// What filesystem state a lookup would read, before checking its descriptor provenance.
+	fn observe_path(&self, path: &Path, look: Look) -> Result<String, String> {
 		let read = |e: std::io::Error| format!("cannot read {}: {e}", self.path);
 		let failed = |e: &std::io::Error| format!("error {}", e.raw_os_error().unwrap_or(-1));
-		let resolved = |follow| {
-			let name = open_target(path, follow).map_err(read)?;
-			// A parent symlink may have moved without changing the input file's timestamps.
-			if opened.is_some_and(|seen| seen.len() != 1 || seen.first().and_then(Option::as_ref) != Some(&name)) {
-				return Err(format!("{} no longer names the target it opened", self.path));
-			}
-			Ok(digest(name.as_os_str().as_bytes()))
-		};
 		let nofollow = matches!(look, Look::Contents) && self.flags & O_NOFOLLOW != 0;
 		let meta = match look {
-			Look::Access { mode, flags } => return replay_access(path, mode, flags),
-			Look::Statx { mask } => return replay_statx(path, self.flags, mask),
 			Look::Metadata { follow: false } | Look::Link => std::fs::symlink_metadata(path),
 			_ if nofollow => std::fs::symlink_metadata(path),
 			_ => std::fs::metadata(path),
@@ -781,12 +821,7 @@ impl Entry {
 		}
 		match look {
 			Look::Contents if meta.is_file() => match hash_file(path) {
-				Ok(hash) => Ok(format!(
-					"file {} {} {} {hash}",
-					meta.dev(),
-					meta.ino(),
-					resolved(!nofollow)?
-				)),
+				Ok(hash) => Ok(format!("file {} {} {hash}", meta.dev(), meta.ino())),
 				Err(e) if e.raw_os_error().is_some() => Ok(failed(&e)),
 				Err(e) => Err(read(e)),
 			},
@@ -805,17 +840,11 @@ impl Entry {
 						hash.field(name.as_bytes());
 						hash.field(kind.as_bytes());
 					}
-					Ok(format!(
-						"members {} {} {} {}",
-						meta.dev(),
-						meta.ino(),
-						resolved(!nofollow)?,
-						hash.finish()
-					))
+					Ok(format!("members {} {} {}", meta.dev(), meta.ino(), hash.finish()))
 				}
 				Err(e) => Ok(failed(&e)),
 			},
-			Look::Metadata { follow } => {
+			Look::Metadata { .. } => {
 				let kind = meta.file_type();
 				let mut seen = format!(
 					"{kind:?} {:o} {} {} {} {}",
@@ -841,9 +870,6 @@ impl Entry {
 						meta.rdev()
 					);
 				}
-				if matches!(self.call.as_str(), "open" | "openat") {
-					seen += &format!(" {}", resolved(follow)?);
-				}
 				Ok(seen)
 			}
 			Look::Link => match std::fs::read_link(path) {
@@ -859,26 +885,48 @@ impl Entry {
 	}
 }
 
-/// The name Linux gives an opened file, as the preload names it when a descriptor is stat'd.
-#[cfg(target_os = "linux")]
-fn open_target(path: &Path, follow: bool) -> std::io::Result<PathBuf> {
+/// The name and mount of the replay's descriptor, from the same kernel object.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn open_target(path: &Path, follow: bool) -> std::io::Result<inputs::Descriptor> {
 	use std::os::fd::AsRawFd;
 	use std::os::unix::fs::OpenOptionsExt;
 
 	let flags = if follow { O_PATH } else { O_PATH | O_NOFOLLOW };
 	let fd = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path)?;
-	// A bind mount can give the same inode a different name. Replay only works when the
-	// recorded descriptor's name is still the one the original open would reach.
-	let name = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
+	let fd = fd.as_raw_fd();
+	let name = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
 	if !name.is_absolute() || name.as_os_str().as_bytes().ends_with(b" (deleted)") {
 		return Err(std::io::Error::other("the open has no replayable path"));
 	}
-	Ok(name)
+	let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
+	// SAFETY: fd is live, c"" is NUL-terminated, and stat is a writable Linux statx buffer.
+	let result = unsafe {
+		libc::syscall(
+			libc::SYS_statx,
+			fd,
+			c"".as_ptr(),
+			libc::AT_EMPTY_PATH,
+			libc::STATX_MNT_ID_UNIQUE,
+			stat.as_mut_ptr(),
+		)
+	};
+	if result != 0 {
+		return Err(std::io::Error::last_os_error());
+	}
+	// SAFETY: stat was zeroed and the statx call succeeded.
+	let stat = unsafe { stat.assume_init() };
+	if stat.stx_mask & libc::STATX_MNT_ID_UNIQUE == 0 {
+		return Err(std::io::Error::other("the kernel did not return a unique mount ID"));
+	}
+	Ok(inputs::Descriptor {
+		path: name,
+		mount: stat.stx_mnt_id,
+	})
 }
 
-#[cfg(not(target_os = "linux"))]
-fn open_target(path: &Path, _follow: bool) -> std::io::Result<PathBuf> {
-	std::fs::canonicalize(path)
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn open_target(_path: &Path, _follow: bool) -> std::io::Result<inputs::Descriptor> {
+	Err(std::io::Error::other("unique mount IDs require Linux"))
 }
 
 #[cfg(target_os = "linux")]
@@ -1153,7 +1201,8 @@ fn decode(value: &Value) -> Result<Found, String> {
 			env: values(&value["env"])?,
 			first: values(&value["first"])?,
 			files,
-			opened: BTreeMap::new(),
+			descriptors: BTreeMap::new(),
+			descriptors_partial: false,
 			measured: BTreeSet::new(),
 			window: true,
 			processes: 1,
@@ -1199,6 +1248,7 @@ mod tests {
 		assert!(Entry::parse("open x /a").is_none());
 	}
 
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	#[test]
 	fn observes_what_a_read_depends_on_and_notices_each_change() {
 		let dir = temp("observe");
@@ -1214,6 +1264,10 @@ mod tests {
 		let empty = at(list.clone()).unwrap();
 		std::fs::write(&file, "one").unwrap();
 		assert_ne!(at(missing).unwrap(), "error 2");
+		let mut descriptor = open_target(&file, true).unwrap();
+		assert!(entry(&open).observe(Some(&descriptor)).is_ok());
+		descriptor.mount ^= 1;
+		assert!(entry(&open).observe(Some(&descriptor)).is_err());
 		let one = (at(open.clone()).unwrap(), at(stat.clone()).unwrap());
 		assert_ne!(at(list.clone()).unwrap(), empty);
 		// Contents, and metadata with them, follow the file.
@@ -1314,7 +1368,8 @@ mod tests {
 				env: BTreeMap::from([("A".to_owned(), BTreeSet::from([None, Some("x".to_owned())]))]),
 				first: BTreeMap::from([("A".to_owned(), BTreeSet::from([None]))]),
 				files: BTreeSet::from(["stat 0 /etc".to_owned()]),
-				opened: BTreeMap::new(),
+				descriptors: BTreeMap::new(),
+				descriptors_partial: false,
 				measured: BTreeSet::new(),
 				window: true,
 				processes: 1,

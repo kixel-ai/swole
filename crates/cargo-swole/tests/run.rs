@@ -2675,6 +2675,8 @@ fn main() {
 
 #[test]
 fn remeasures_when_an_open_target_moves_during_setup() {
+	use std::os::fd::AsRawFd;
+
 	let repo = scratch("reuse-open-target");
 	let cache = scratch("reuse-open-target-cache");
 	reader(&repo);
@@ -2726,7 +2728,107 @@ fn main() {
 	assert!(reuse_line(&err).starts_with("1 of 1"), "{err}");
 	let (fresh, _, fresh_report) = run(&["--no-cache"]);
 	assert_eq!(warm, fresh);
-	assert_eq!((updated, report), (fresh, fresh_report));
+	assert_eq!((&updated, &report), (&fresh, &fresh_report));
+
+	// A bind remount can change only the mount ID. Exercise that cache lookup by changing
+	// just the ID in the record, without requiring a mount namespace in the test environment.
+	let results = cache.join("swole/results");
+	let place = std::fs::read_dir(results).unwrap().next().unwrap().unwrap().path();
+	let record = std::fs::read_dir(place)
+		.unwrap()
+		.map(|entry| entry.unwrap().path())
+		.find(|path| path.extension().is_some_and(|ext| ext == "json"))
+		.unwrap();
+	let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+	let target = package.join("new/input").canonicalize().unwrap();
+	let fd_stat = saved["files"]
+		.as_array_mut()
+		.unwrap()
+		.iter_mut()
+		.find(|pair| {
+			pair[0].as_str().is_some_and(|line| {
+				(matches!(line.split(' ').next(), Some("fstat" | "statx")) && line.contains("flags=0x1100"))
+					&& line.contains(target.to_str().unwrap())
+			})
+		})
+		.unwrap();
+	let (other, mount) = fd_stat[1].as_str().unwrap().rsplit_once(' ').unwrap();
+	let mount: u64 = mount.parse().unwrap();
+	let file = std::fs::File::open(&target).unwrap();
+	let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
+	// SAFETY: statx accepts a live file descriptor, empty C string, and writable buffer.
+	let rc = unsafe {
+		libc::statx(
+			file.as_raw_fd(),
+			c"".as_ptr(),
+			libc::AT_EMPTY_PATH,
+			libc::STATX_MNT_ID_UNIQUE,
+			stat.as_mut_ptr(),
+		)
+	};
+	assert_eq!(rc, 0);
+	// SAFETY: the buffer was zeroed and the statx call succeeded.
+	let stat = unsafe { stat.assume_init() };
+	assert_ne!(stat.stx_mask & libc::STATX_MNT_ID_UNIQUE, 0);
+	assert_eq!(mount, stat.stx_mnt_id);
+	fd_stat[1] = format!("{other} {}", mount ^ 1).into();
+	std::fs::write(&record, serde_json::to_vec(&saved).unwrap()).unwrap();
+	let (count, err, report) = run(&[]);
+	assert!(reuse_line(&err).starts_with("0 of 1"), "{err}");
+	assert!(err.contains(&format!("{} changed", target.display())), "{err}");
+	assert_eq!((count, report), (fresh, fresh_report));
+}
+
+#[test]
+fn descriptor_provenance_overflow_keeps_the_measurement_trace() {
+	let repo = scratch("reuse-provenance-overflow");
+	let cache = scratch("reuse-provenance-overflow-cache");
+	reader(&repo);
+	let package = repo.join("a");
+	let manifest = package.join("Cargo.toml");
+	let text = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(&manifest, text + "\n[[bench]]\nname = \"more\"\nharness = false\n").unwrap();
+	std::fs::write(package.join("benches/more.rs"), "fn main() {}\n").unwrap();
+	// The short input names fit in the measurement trace. Their resolved paths alone exceed 1 MiB.
+	let mut target = PathBuf::new();
+	for _ in 0..4 {
+		target.push("d".repeat(210));
+	}
+	std::fs::create_dir_all(package.join(&target)).unwrap();
+	target.push("input");
+	std::fs::write(package.join(&target), []).unwrap();
+	for i in 0..1500 {
+		std::os::unix::fs::symlink(&target, package.join(format!("input-{i}"))).unwrap();
+	}
+	std::fs::write(
+		package.join("benches/e.rs"),
+		r#"fn setup() {
+	for i in 0..1500 {
+		std::fs::File::open(format!("input-{i}")).unwrap();
+	}
+}
+
+#[swole::bench(setup = setup)]
+fn count(_: &()) -> u64 {
+	(0..100).map(std::hint::black_box).sum()
+}
+
+fn main() {
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
+	let run = |args: &[&str]| reusing(&repo, &cache, "sim", &[], args, &["a/benches/e.rs::count"]);
+	let (fresh, _, fresh_report) = run(&["--no-cache"]);
+	let line = "open 0 a/input-1499 flags=";
+	assert!(fresh_report.contains(line), "the last open is missing from the report");
+	for _ in 0..2 {
+		let (count, err, report) = run(&[]);
+		assert!(reuse_line(&err).starts_with("0 of 1"), "{err}");
+		assert!(err.contains("descriptor provenance is incomplete"), "{err}");
+		assert_eq!((&count, &report), (&fresh, &fresh_report));
+	}
 }
 
 #[test]

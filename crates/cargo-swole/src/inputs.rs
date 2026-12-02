@@ -20,6 +20,16 @@ use crate::reuse::Entry;
 /// The variable naming the directory the preload writes each process's trace to.
 pub const DIR: &str = "SWOLE_INPUTS";
 
+/// An opened object as the kernel named it, used only to validate local reuse.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Descriptor {
+	pub path: PathBuf,
+	pub mount: u64,
+}
+
+/// Each descriptor observed for a raw trace line. An empty observation was unverifiable.
+type Descriptors<'a> = BTreeMap<&'a str, BTreeSet<Option<Descriptor>>>;
+
 /// What one benchmark's processes read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Trace {
@@ -30,8 +40,10 @@ pub struct Trace {
 	/// (`-> <target>`), an open or access mode (`mode=<mode>`), a statx mask (`mask=<mask>`),
 	/// and the call's flags (`flags=<hex>`). A process's look under `/proc/self/` at itself is left out.
 	pub files: BTreeSet<String>,
-	/// The resolved targets each successful open returned, keyed by its file record.
-	pub(crate) opened: BTreeMap<String, BTreeSet<Option<PathBuf>>>,
+	/// The descriptor provenance of successful opens and descriptor reads, by file record.
+	pub(crate) descriptors: BTreeMap<String, BTreeSet<Option<Descriptor>>>,
+	/// Whether any pass left an incomplete cache-only trace.
+	pub(crate) descriptors_partial: bool,
 	/// Each read a measured call made, as a run that fails names it.
 	pub measured: BTreeSet<String>,
 	/// The value each process that measured first read each variable with, which the merged
@@ -138,9 +150,30 @@ fn unescape(field: &str) -> Result<Vec<u8>, String> {
 	Ok(out)
 }
 
+/// Reads the cache-only sidecar. A partial or malformed sidecar cannot validate reuse.
+fn descriptors(text: &str) -> Option<Descriptors<'_>> {
+	let mut out = Descriptors::new();
+	for line in text.strip_suffix("end\n")?.lines() {
+		let (record, value) = line.split_once('\t')?;
+		let descriptor = if value.is_empty() {
+			None
+		} else {
+			let (mount, path) = value.split_once(' ')?;
+			let mount = u64::from_str_radix(mount, 16).ok()?;
+			let path = PathBuf::from(OsString::from_vec(unescape(path).ok()?));
+			Some(Descriptor { path, mount })
+		};
+		out.entry(record).or_default().insert(descriptor);
+	}
+	Some(out)
+}
+
 impl Trace {
 	/// Adds what one process's trace, `text`, recorded.
-	fn parse(&mut self, text: &str) -> Result<(), String> {
+	fn parse(&mut self, text: &str, cache: Option<&str>) -> Result<(), String> {
+		let descriptors = cache.and_then(descriptors);
+		self.descriptors_partial |= cache.is_some() && descriptors.is_none();
+		let descriptors = descriptors.unwrap_or_default();
 		let mut ended = false;
 		for line in text.lines() {
 			match line {
@@ -171,16 +204,11 @@ impl Trace {
 			) else {
 				return Err(format!("its trace holds a line swole cannot read: {line}"));
 			};
-			let opens = matches!(call, "open" | "openat" | "fopen" | "opendir");
-			let detail = if !opens || call == "fopen" {
-				fields
-					.next()
-					.map(unescape)
-					.transpose()?
-					.map(|value| String::from_utf8_lossy(&value).into_owned())
-			} else {
-				None
-			};
+			let detail = fields
+				.next()
+				.map(unescape)
+				.transpose()?
+				.map(|value| String::from_utf8_lossy(&value).into_owned());
 			let subject = unescape(subject)?;
 			let subject = String::from_utf8_lossy(&subject).into_owned();
 			let measured = match phase {
@@ -223,13 +251,14 @@ impl Trace {
 				if flags != 0 || replay {
 					entry += &format!(" flags={flags:#x}");
 				}
-				if opens && result == "0" {
-					let target = fields
-						.next()
-						.map(unescape)
-						.transpose()?
-						.map(|path| PathBuf::from(OsString::from_vec(path)));
-					self.opened.entry(entry.clone()).or_default().insert(target);
+				if result == "0" && Entry::uses_descriptor(call, flags) {
+					let observed = self.descriptors.entry(entry.clone()).or_default();
+					match descriptors.get(line) {
+						Some(values) => observed.extend(values.iter().cloned()),
+						None => {
+							observed.insert(None);
+						}
+					}
 				}
 				self.files.insert(entry);
 			}
@@ -258,7 +287,12 @@ impl Trace {
 			};
 			let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
 			let mut one = Self::default();
-			one.parse(&text)
+			let cache = match std::fs::read_to_string(dir.join(format!("descriptors.{pid}"))) {
+				Ok(text) => Some(text),
+				Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+				Err(_) => Some(String::new()),
+			};
+			one.parse(&text, cache.as_deref())
 				.map_err(|err| format!("{label}: process {pid}: {err}; its output is in {}", dir.display()))?;
 			if one.window {
 				windowed.insert(pid.to_owned());
@@ -305,8 +339,9 @@ impl Trace {
 				.extend(values.iter().cloned());
 		}
 		self.files.extend(other.files.iter().cloned());
-		for (entry, targets) in &other.opened {
-			self.opened
+		self.descriptors_partial |= other.descriptors_partial;
+		for (entry, targets) in &other.descriptors {
+			self.descriptors
 				.entry(entry.clone())
 				.or_default()
 				.extend(targets.iter().cloned());
@@ -720,8 +755,8 @@ mod tests {
 				 setup getenv 1 0 OPENSSL_ia32cap 00000000000000ff\n\
 				 setup getenv 0 0 RUST_MIN_STACK\n\
 				 setup opendir 0 0 /proc/self/task\n\
-				 setup open 0 524288 /work/fixtures/a\\x20b.bin /work/real\\x20file\n\
-				 setup fopen 0 0 /work/conf r /work/real-conf\n\
+				 setup open 0 524288 /work/fixtures/a\\x20b.bin\n\
+				 setup fopen 0 0 /work/conf r\n\
 				 setup statx 2 0 /work/missing\n\
 				 setup readlink 0 0 /work/link /work/target\n\
 				 setup opendir 0 0 /work\n\
@@ -733,6 +768,12 @@ mod tests {
 				 measured stat 0 0 /etc/hosts\n\
 				 window\n\
 				 end\n",
+				Some(
+					"setup open 0 524288 /work/fixtures/a\\x20b.bin\t000000000000abcd /work/real\\x20file\n\
+					 setup fopen 0 0 /work/conf r\t000000000000cdef /work/real-conf\n\
+					 setup fopen 0 0 /work/conf r\t\n\
+					 end\n",
+				),
 			)
 			.unwrap();
 		assert_eq!(
@@ -755,12 +796,21 @@ mod tests {
 		assert_eq!(trace.first["RUST_LOG"], BTreeSet::from([None]));
 		assert!(!trace.first.contains_key("LD_PRELOAD"));
 		assert_eq!(
-			trace.opened["open 0 /work/fixtures/a b.bin flags=0x80000"],
-			BTreeSet::from([Some(PathBuf::from("/work/real file"))]),
+			trace.descriptors["open 0 /work/fixtures/a b.bin flags=0x80000"],
+			BTreeSet::from([Some(Descriptor {
+				path: PathBuf::from("/work/real file"),
+				mount: 0xabcd,
+			})]),
 		);
 		assert_eq!(
-			trace.opened["fopen 0 /work/conf mode=r"],
-			BTreeSet::from([Some(PathBuf::from("/work/real-conf"))]),
+			trace.descriptors["fopen 0 /work/conf mode=r"],
+			BTreeSet::from([
+				None,
+				Some(Descriptor {
+					path: PathBuf::from("/work/real-conf"),
+					mount: 0xcdef,
+				}),
+			]),
 		);
 		assert_eq!(
 			trace.files(Path::new("/work")),
@@ -800,6 +850,7 @@ mod tests {
 				 setup readlink 2 0 /etc/missing\n\
 				 setup fopen 0 0 /etc/hostname r\n\
 				 end\n",
+				None,
 			)
 			.unwrap();
 		let outside = [Path::new("/my work"), Path::new("/build/release")];
@@ -820,7 +871,7 @@ mod tests {
 		// from another checkout are the same one.
 		let host = |lines: &str| {
 			let mut trace = Trace::default();
-			trace.parse(&format!("{lines}end\n")).unwrap();
+			trace.parse(&format!("{lines}end\n"), None).unwrap();
 			Env {
 				host: trace.host(&[Path::new("/a"), Path::new("/b")]),
 				..Env::default()
@@ -863,7 +914,7 @@ mod tests {
 		assert_eq!(landed, real.join("mnt/repo/x"));
 		// A look at `/proc/self` stays in the reads reuse watches, though no series names it.
 		let mut trace = Trace::default();
-		trace.parse("setup readlink 0 0 /proc/self 4242\nend\n").unwrap();
+		trace.parse("setup readlink 0 0 /proc/self 4242\nend\n", None).unwrap();
 		assert!(trace.files.iter().any(|line| line.starts_with("readlink 0 /proc/self")));
 		// A relative link target into the store is dropped as an absolute one is.
 		assert_eq!(
@@ -900,16 +951,19 @@ mod tests {
 	fn makes_paths_relative_under_a_root_with_spaces() {
 		let mut trace = Trace::default();
 		trace
-			.parse("setup open 0 0 /my\\x20work/a\\x20b\nsetup readlink 0 0 /my\\x20work/l /my\\x20work\nend\n")
+			.parse(
+				"setup open 0 0 /my\\x20work/a\\x20b\nsetup readlink 0 0 /my\\x20work/l /my\\x20work\nend\n",
+				None,
+			)
 			.unwrap();
 		assert_eq!(trace.files(Path::new("/my work")), ["open 0 a b", "readlink 0 l -> ."]);
 	}
 
 	#[test]
 	fn refuses_a_partial_trace() {
-		assert!(Trace::default().parse("setup getenv 0 0 A\n").is_err());
-		assert!(Trace::default().parse("setup getenv 0 0 A\nfull\n").is_err());
-		assert!(Trace::default().parse("setup getenv\nend\n").is_err());
+		assert!(Trace::default().parse("setup getenv 0 0 A\n", None).is_err());
+		assert!(Trace::default().parse("setup getenv 0 0 A\nfull\n", None).is_err());
+		assert!(Trace::default().parse("setup getenv\nend\n", None).is_err());
 	}
 
 	#[test]
