@@ -1011,7 +1011,9 @@ tables, like `bench`, and runs the one named, a whole name or any part that name
 under the `sim` Valgrind with Callgrind dumping every source line and instruction
 (`--dump-line=yes --dump-instr=yes`); `sim` itself leaves both off, so bulk counts stay fast.
 It is Linux's, like `sim`, and disassembles with `objdump`, which the flake's wrapper and dev
-shell carry. It prints:
+shell carry. It fails if the input trace is missing, corrupt, or incomplete. For a single-threaded
+run, the report warns above the profile if a measured call reads the environment or files, or if
+a watched harness leaves no measured window. It prints:
 
 - the benchmark's estimated cycles and instructions, and the hottest functions by self cost, each
   with the byte size of its symbol in the benchmark's executable, and that executable's whole

@@ -8,33 +8,14 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "common/callgrind.rs"]
+mod callgrind;
 mod common;
+use callgrind::{DUMP_STATS_AT, START_INSTRUMENTATION, STOP_INSTRUMENTATION, ZERO_STATS, request};
 use common::scratch;
 
 /// The benchmarks the fixture runs, `name=iterations` comma-separated, when it is the program.
 const FIXTURE: &str = "SWOLE_FIXTURE";
-
-/// Callgrind's client request codes, from valgrind/callgrind.h.
-const BASE: u64 = (b'C' as u64) << 24 | (b'T' as u64) << 16;
-const DUMP_STATS_AT: u64 = BASE + 3;
-const ZERO_STATS: u64 = BASE + 1;
-const START_INSTRUMENTATION: u64 = BASE + 4;
-const STOP_INSTRUMENTATION: u64 = BASE + 5;
-
-/// A Valgrind client request: Valgrind's magic preamble, a no-op on the CPU, then the request.
-fn request(code: u64, arg: u64) {
-	let args = [code, arg, 0, 0, 0, 0];
-	// SAFETY: the rotations sum to 128, leaving rdi as it was, and `xchg rbx, rbx` changes
-	// nothing; under Valgrind, the request reads `args` and writes rdx.
-	unsafe {
-		std::arch::asm!(
-			"rol rdi, 3", "rol rdi, 13", "rol rdi, 61", "rol rdi, 51", "xchg rbx, rbx",
-			in("rax") args.as_ptr(),
-			inout("rdx") 0u64 => _,
-			options(nostack),
-		);
-	}
-}
 
 /// A timer setting, as `timerfd_settime` takes it.
 #[repr(C)]
