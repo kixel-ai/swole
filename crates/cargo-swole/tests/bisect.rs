@@ -4,17 +4,11 @@
 // Valgrind, and the fingerprint, are x86_64 Linux's here.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 
 mod common;
-
-fn scratch(name: &str) -> PathBuf {
-	let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-	let _ = std::fs::remove_dir_all(&dir);
-	std::fs::create_dir_all(&dir).unwrap();
-	dir
-}
+use common::scratch;
 
 fn git(dir: &Path, args: &[&str]) -> String {
 	let out = Command::new("git")
@@ -141,7 +135,7 @@ fn names_the_commit_that_doubled_a_loop() {
 
 #[test]
 fn quick_confirms_both_commits_with_fresh_counts() {
-	let dir = common::scratch("bisect-quick");
+	let dir = scratch("bisect-quick");
 	let repo = dir.join("repo");
 	loop_history(&repo);
 	let cache = dir.join("cache");
