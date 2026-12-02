@@ -4,6 +4,7 @@
 
 #![cfg(unix)]
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -31,29 +32,31 @@ fn timing_kind(series: &str) -> Option<&str> {
 fn read(path: &Path) -> Value {
 	let metrics: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
 	let units = metrics["units"].as_object().unwrap();
-	let arch = std::env::consts::ARCH;
+	let mut others = BTreeSet::new();
 	for (series, unit) in units {
-		if let Some(kind) = timing_kind(series) {
-			assert_eq!(unit, "ns", "{series}");
-			assert!(series.starts_with(&format!("{kind} ({arch}-")), "{series}");
+		let (name, fingerprint) = series.split_once(" (").unwrap();
+		assert!(
+			fingerprint.starts_with(&format!("{}-", std::env::consts::ARCH)),
+			"{series}"
+		);
+		match name {
+			"time" | "own time" => assert_eq!(unit, "ns", "{series}"),
+			"spins" | "timer" => (),
+			_ => {
+				others.insert(name);
+			}
 		}
 	}
-	let others: Vec<&str> = units
-		.keys()
-		.filter(|name| timing_kind(name).is_none())
-		.map(|name| name.split(" (").next().unwrap())
-		.filter(|name| !matches!(*name, "spins" | "timer"))
-		.collect();
 	assert!(
 		others.is_empty()
 			|| others
-				== [
+				== BTreeSet::from([
 					"alloc_bytes",
 					"alloc_count",
 					"peak_live_bytes",
 					"retained_bytes",
 					"setup_bytes"
-				],
+				]),
 		"{others:?}"
 	);
 	metrics
@@ -71,7 +74,7 @@ fn times<'a>(sample: &Value, kind: impl Fn(&str) -> &'a str) -> Vec<(String, f64
 				.unwrap()
 				.iter()
 				.filter(|(key, _)| timing_kind(key).is_some());
-			let (series, time) = timing.next().unwrap();
+			let (series, time) = timing.next().unwrap_or_else(|| panic!("{name}: {measures}"));
 			assert_eq!(timing_kind(series), Some(kind(name)), "{name}");
 			assert!(timing.next().is_none(), "{name}: {measures}");
 			let time = time.as_object().unwrap();
@@ -450,6 +453,30 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		],
 	);
 	let base = git(&repo, &["rev-parse", "HEAD"]);
+	let run = |args: &[&str]| {
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.arg("bench")
+			.args(args)
+			.args(["--out", "metrics.json", "--report", "report.json"])
+			.current_dir(&repo)
+			.env("XDG_CACHE_HOME", dir.join("cache"))
+			.env("CARGO_TARGET_DIR", dir.join("target"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("CARGO_ENCODED_RUSTFLAGS")
+			.env_remove("RUSTFLAGS")
+			.output()
+			.unwrap();
+		succeeded(&out);
+		let metrics = read(&repo.join("metrics.json"));
+		let report: Value = serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
+		(metrics, report, out)
+	};
+	let benchmark = |name: &str| format!("benches/spin.rs::{name}");
+	let work = benchmark("work");
+	let wall_to_own = benchmark("wall_to_own");
+	std::fs::write(repo.join("selected"), format!("{work}\n{wall_to_own}\n")).unwrap();
+	let selected = ["--benchmarks", "selected"];
+	let (base_metrics, base_report, _) = run(&selected);
 	// The working tree spins twice as long in `work`, and trades `gone` for `new`.
 	std::fs::write(
 		repo.join("benches/spin.rs"),
@@ -457,26 +484,17 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	)
 	.unwrap();
 
-	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
-		.args(["bench", "HEAD", "--out", "metrics.json", "--report", "report.json"])
-		.current_dir(&repo)
-		// The base's worktree, outside the scratch repository, and one target directory both
-		// sides share, so the harness builds once.
-		.env("XDG_CACHE_HOME", dir.join("cache"))
-		.env("CARGO_TARGET_DIR", dir.join("target"))
-		.env("CARGO_NET_OFFLINE", "true")
-		.output()
-		.unwrap();
-	succeeded(&out);
+	let (metrics, report, out) = run(&["HEAD"]);
+	assert!(report.get("base_fingerprint").is_none(), "{report}");
+	assert!(report.get("base_host").is_none(), "{report}");
 	let table = String::from_utf8(out.stdout).unwrap();
-	let benchmark = |name: &str| format!("benches/spin.rs::{name}");
+	assert!(!table.contains("environment changed"), "{table}");
 	let row = |name: &str| {
 		table
 			.lines()
 			.find(|line| line.starts_with(&format!("| {} |", benchmark(name))))
 			.unwrap_or_else(|| panic!("{table}"))
 	};
-	let report: Value = serde_json::from_str(&std::fs::read_to_string(repo.join("report.json")).unwrap()).unwrap();
 	assert_eq!(report["schema_version"], 1);
 	for (name, base, head) in [("wall_to_own", "wall", "own"), ("own_to_wall", "own", "wall")] {
 		let cells: Vec<_> = row(name).split('|').map(str::trim).collect();
@@ -513,7 +531,6 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		assert_eq!(reported["timers"], serde_json::json!({side: "own"}));
 		assert!(row(name).contains(&format!("| {state} |")), "{}", row(name));
 	}
-	let metrics = read(&repo.join("metrics.json"));
 	let samples = metrics["samples"].as_array().unwrap();
 	assert_eq!(samples.len(), 2);
 	assert_eq!(samples[0]["commit"], base);
@@ -599,6 +616,87 @@ fn pairs_a_base_commit_with_the_working_tree() {
 			.unwrap_or_else(|| panic!("{table}"));
 		assert!(first.contains("| `spin::spin` |"), "{table}");
 	}
+
+	// Add rustflags only to the working tree. Each paired side should export the same series as it
+	// did on its own, even when the other side builds with different flags.
+	std::fs::create_dir(repo.join(".cargo")).unwrap();
+	std::fs::write(
+		repo.join(".cargo/config.toml"),
+		"[build]\nrustflags = [\"--cfg\", \"audit_side\"]\n",
+	)
+	.unwrap();
+	let (head_metrics, head_report, _) = run(&selected);
+	assert_ne!(base_report["fingerprint"], head_report["fingerprint"]);
+	let (paired, report, out) = run(&["HEAD", selected[0], selected[1]]);
+	let table = String::from_utf8(out.stdout).unwrap();
+	assert_eq!(report["schema_version"], 1);
+	assert_eq!(report["base"], base);
+	assert_eq!(report["base_fingerprint"], base_report["fingerprint"]);
+	assert_eq!(report["base_host"], base_report["host"]);
+	assert_eq!(report["fingerprint"], head_report["fingerprint"]);
+	assert_eq!(report["host"], head_report["host"]);
+	assert!(
+		table
+			.lines()
+			.any(|row| row.starts_with(&format!("| {work} |")) && row.contains(", environment changed")),
+		"{table}"
+	);
+	assert!(
+		table.lines().any(|row| row.starts_with(&format!("| {wall_to_own} |"))
+			&& row.contains("| timer changed, environment changed |")),
+		"{table}"
+	);
+	let changed = &report["benchmarks"][&wall_to_own];
+	assert_eq!(changed["timers"], serde_json::json!({"base": "wall", "head": "own"}));
+	assert!(changed.get("change").is_none(), "{changed}");
+
+	let series = |sample: &Value, name: &str| {
+		sample["metrics"][name]
+			.as_object()
+			.unwrap()
+			.keys()
+			.cloned()
+			.collect::<BTreeSet<_>>()
+	};
+	let mut units = serde_json::Map::new();
+	let samples = paired["samples"].as_array().unwrap();
+	assert_eq!(samples.len(), 2);
+	assert_eq!(samples[0]["commit"], base);
+	assert!(samples[1].get("commit").is_none());
+	for (sample, (alone, report, kind)) in samples.iter().zip([
+		(&base_metrics, &base_report, "time"),
+		(&head_metrics, &head_report, "own time"),
+	]) {
+		let fingerprint = report["fingerprint"].as_str().unwrap();
+		let standalone = &alone["samples"][0];
+		for (name, timing, counter) in [(&work, "time", "spins"), (&wall_to_own, kind, "timer")] {
+			let keys = series(sample, name);
+			assert_eq!(keys, series(standalone, name));
+			assert!(keys.contains(&format!("{timing} ({fingerprint})")), "{keys:?}");
+			assert!(keys.contains(&format!("{counter} ({fingerprint})")), "{keys:?}");
+		}
+		if cfg!(any(
+			all(target_os = "linux", target_arch = "x86_64"),
+			target_os = "macos"
+		)) {
+			let keys = series(sample, &work);
+			for alloc in [
+				"alloc_bytes",
+				"alloc_count",
+				"peak_live_bytes",
+				"retained_bytes",
+				"setup_bytes",
+			] {
+				assert!(
+					keys.iter()
+						.any(|key| key.starts_with(&format!("{alloc} ({fingerprint}+"))),
+					"{keys:?}"
+				);
+			}
+		}
+		units.extend(alone["units"].as_object().unwrap().clone());
+	}
+	assert_eq!(paired["units"], Value::Object(units));
 }
 
 /// Writes a workspace package `name` under `repo` with one harness benchmark target, `bench`.
