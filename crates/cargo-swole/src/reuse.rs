@@ -928,6 +928,7 @@ fn decode(value: &Value) -> Result<Found, String> {
 		details: unmeasures(&value["details"])?,
 		throughput,
 		allocs,
+		heap_input_error: None,
 		functions,
 		stacks,
 		inputs: inputs::Trace {
@@ -1041,6 +1042,7 @@ mod tests {
 				3.0,
 				"allocations",
 			)])),
+			heap_input_error: None,
 			functions: callgrind::Functions::from([(
 				callgrind::Function {
 					name: "f".to_owned(),
