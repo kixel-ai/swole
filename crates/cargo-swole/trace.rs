@@ -20,6 +20,65 @@ use super::{RTLD_NEXT, abort, dlsym, dlvsym, errno, set_errno};
 
 unsafe extern "C" {
 	fn getpid() -> c_int;
+	fn fileno(stream: *mut c_void) -> c_int;
+	fn fstat(fd: c_int, stat: *mut StatBuf) -> c_int;
+	fn fstatfs(fd: c_int, stat: *mut [i64; 15]) -> c_int;
+}
+
+/// Linux x86-64's struct stat, the only ABI on which this preload is built.
+#[repr(C)]
+#[derive(Default)]
+struct StatBuf {
+	dev: u64,
+	ino: u64,
+	nlink: u64,
+	mode: u32,
+	uid: u32,
+	gid: u32,
+	pad: u32,
+	rdev: u64,
+	size: u64,
+	blksize: i64,
+	blocks: i64,
+	atime: [i64; 2],
+	mtime: [i64; 2],
+	ctime: [i64; 2],
+	reserved: [i64; 3],
+}
+
+/// Appended to a readable open, while its descriptor still names the file setup saw.
+fn opened<'a>(fd: c_int, path: &'a mut [u8; PATH_MAX], identity: &'a mut [u8; 112]) -> [&'a [u8]; 4] {
+	let resolved = fd_path(fd, path).filter(|p| p.len() < PATH_MAX);
+	let mut stat = StatBuf::default();
+	let mut fs = [0; 15];
+	// SAFETY: both buffers match the x86-64 Linux ABI and the caller holds fd open.
+	let stamp: &[u8] = if resolved.is_none() || unsafe { fstat(fd, &mut stat) } != 0 {
+		b"unknown"
+	} else if stat.mode & 0o170000 != 0o100000 {
+		b"path"
+	} else if unsafe { fstatfs(fd, &mut fs) } != 0 {
+		b"unknown"
+	} else if matches!(fs[0], 0x9fa0 | 0x62656572) {
+		// procfs and sysfs, including bind mounts. The runner also checks resolved prefixes.
+		b"pseudo"
+	} else {
+		let words = [
+			stat.dev,
+			stat.ino,
+			stat.size,
+			stat.mtime[0] as u64,
+			stat.mtime[1] as u64,
+			stat.ctime[0] as u64,
+			stat.ctime[1] as u64,
+		];
+		for (dst, word) in identity.chunks_exact_mut(16).zip(words) {
+			for (i, byte) in dst.iter_mut().rev().enumerate() {
+				*byte = hex(((word >> (i * 4)) & 15) as u8);
+			}
+		}
+		identity
+	};
+	[b"\0", resolved.unwrap_or(b"?"), b"\0", stamp]
 }
 
 /// The variable naming where the trace goes, which swole sets on each job it counts.
@@ -266,15 +325,20 @@ unsafe fn bytes<'a>(s: *const c_char) -> &'a [u8] {
 /// Records the read `call` made of `subject`, with `flags`, the call's own, and what it found:
 /// `result`, and `detail`, such as a value's hash or a link's target.
 fn record(call: Call, result: i32, flags: c_int, subject: &[&[u8]], detail: &[u8]) {
-	record_in(MEASURING.load(Relaxed), call, result, flags, subject, detail);
+	record_in(MEASURING.load(Relaxed), call, result, flags, subject, detail, &[]);
 }
 
 /// As [`record`], for a call made while the harness has a call measured, or not.
-fn record_in(measured: bool, call: Call, result: i32, flags: c_int, subject: &[&[u8]], detail: &[u8]) {
+fn record_in(measured: bool, call: Call, result: i32, flags: c_int, subject: &[&[u8]], detail: &[u8], extra: &[&[u8]]) {
 	let header = [measured as u8, call as u8];
 	let result = result.to_le_bytes();
 	let flags = flags.to_le_bytes();
-	let mut parts: [&[u8]; 9] = [&header, &result, &flags, b"", b"", b"", b"", b"\0", detail];
+	let mut parts: [&[u8]; 13] = [
+		&header, &result, &flags, b"", b"", b"", b"", b"\0", detail, b"", b"", b"", b"",
+	];
+	for (dst, src) in parts.iter_mut().skip(9).zip(extra) {
+		*dst = src;
+	}
 	for (part, piece) in parts.iter_mut().skip(3).take(4).zip(subject) {
 		*part = piece;
 	}
@@ -317,6 +381,20 @@ fn decimal(mut n: u32, digits: &mut [u8; 10]) -> &[u8] {
 ///
 /// `path` is a NUL-terminated string, or null.
 unsafe fn read_at(call: Call, dir: c_int, path: *const c_char, result: i32, flags: c_int, detail: &[u8]) {
+	// SAFETY: forwarded from the caller.
+	unsafe { read_open(call, dir, path, result, flags, detail, &[]) };
+}
+
+unsafe fn read_open(
+	call: Call,
+	dir: c_int,
+	path: *const c_char,
+	result: i32,
+	flags: c_int,
+	detail: &[u8],
+	extra: &[&[u8]],
+) {
+	let record = |subject: &[&[u8]]| record_in(MEASURING.load(Relaxed), call, result, flags, subject, detail, extra);
 	if path.is_null() {
 		return;
 	}
@@ -324,7 +402,7 @@ unsafe fn read_at(call: Call, dir: c_int, path: *const c_char, result: i32, flag
 	let path = unsafe { bytes(path) };
 	let mut buf = [0u8; PATH_MAX];
 	if path.first() == Some(&b'/') {
-		return record(call, result, flags, &[path], detail);
+		return record(&[path]);
 	}
 	let base: &[u8] = if dir == AT_FDCWD {
 		let getcwd = real_getcwd();
@@ -338,7 +416,7 @@ unsafe fn read_at(call: Call, dir: c_int, path: *const c_char, result: i32, flag
 	} else {
 		fd_path(dir, &mut buf).unwrap_or(b"?")
 	};
-	record(call, result, flags, &[base, b"/", path], detail)
+	record(&[base, b"/", path])
 }
 
 /// What a read's call found: the error it failed with, `errno` as it returned, or 0.
@@ -521,7 +599,7 @@ pub unsafe extern "C" fn secure_getenv(name: *const c_char) -> *mut c_char {
 
 /// Defines functions that take a path, forward it, and record the read with how it went.
 macro_rules! by_path {
-	($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $real:ident, $call:ident, $dir:expr, $path:ident, $flags:expr, $detail:expr, $failed:expr;)*) => {$(
+	($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $real:ident, $call:ident, $dir:expr, $path:ident, $flags:expr, $detail:expr, $failed:expr $(, $fd:expr)?;)*) => {$(
 		#[unsafe(no_mangle)]
 		pub unsafe extern "C" fn $name($($arg: $ty),*) -> $ret {
 			// SAFETY: the caller's arguments, as it passed them.
@@ -530,8 +608,17 @@ macro_rules! by_path {
 			let failed: fn(&$ret) -> bool = $failed;
 			// SAFETY: the caller hands a C string or null.
 			let detail: &[u8] = $detail;
+			let extra: &[&[u8]] = &[];
+			$(
+				let mut resolved = [0; PATH_MAX];
+				let mut identity = [0; 112];
+				let capture: fn($ret, c_int, &[u8]) -> Option<c_int> = $fd;
+				let observation = if !failed(&out) { capture(out, $flags, detail) } else { None }
+					.map(|fd| opened(fd, &mut resolved, &mut identity));
+				let extra = observation.as_ref().map_or(extra, |parts| parts.as_slice());
+			)?
 			// SAFETY: the caller hands a C string or null.
-			unsafe { read_at(Call::$call, $dir, $path, result(failed(&out), saved), $flags, detail) };
+			unsafe { read_open(Call::$call, $dir, $path, result(failed(&out), saved), $flags, detail, extra) };
 			set_errno(saved);
 			out
 		}
@@ -560,19 +647,29 @@ fn null_char(out: &*mut c_char) -> bool {
 	out.is_null()
 }
 
+fn readable(fd: c_int, flags: c_int, _: &[u8]) -> Option<c_int> {
+	(flags & 0o10000000 == 0 && flags & 3 != O_WRONLY).then_some(fd)
+}
+
+fn readable_stream(stream: *mut c_void, _: c_int, mode: &[u8]) -> Option<c_int> {
+	let update = mode.iter().take_while(|&&byte| byte != b',').any(|&byte| byte == b'+');
+	// SAFETY: called only for a stream just returned by a successful fopen.
+	(mode.first() == Some(&b'r') || update).then(|| unsafe { fileno(stream) })
+}
+
 by_path! {
-	open(path: *const c_char, flags: c_int, mode: c_uint) -> c_int = real_open, Open, AT_FDCWD, path, flags, b"", negative;
-	open64(path: *const c_char, flags: c_int, mode: c_uint) -> c_int = real_open64, Open, AT_FDCWD, path, flags, b"", negative;
-	__open_2(path: *const c_char, flags: c_int) -> c_int = real_open_2, Open, AT_FDCWD, path, flags, b"", negative;
-	__open64_2(path: *const c_char, flags: c_int) -> c_int = real_open64_2, Open, AT_FDCWD, path, flags, b"", negative;
-	openat(dir: c_int, path: *const c_char, flags: c_int, mode: c_uint) -> c_int = real_openat, Openat, dir, path, flags, b"", negative;
-	openat64(dir: c_int, path: *const c_char, flags: c_int, mode: c_uint) -> c_int = real_openat64, Openat, dir, path, flags, b"", negative;
-	__openat_2(dir: c_int, path: *const c_char, flags: c_int) -> c_int = real_openat_2, Openat, dir, path, flags, b"", negative;
-	__openat64_2(dir: c_int, path: *const c_char, flags: c_int) -> c_int = real_openat64_2, Openat, dir, path, flags, b"", negative;
+	open(path: *const c_char, flags: c_int, mode: c_uint) -> c_int = real_open, Open, AT_FDCWD, path, flags, b"", negative, readable;
+	open64(path: *const c_char, flags: c_int, mode: c_uint) -> c_int = real_open64, Open, AT_FDCWD, path, flags, b"", negative, readable;
+	__open_2(path: *const c_char, flags: c_int) -> c_int = real_open_2, Open, AT_FDCWD, path, flags, b"", negative, readable;
+	__open64_2(path: *const c_char, flags: c_int) -> c_int = real_open64_2, Open, AT_FDCWD, path, flags, b"", negative, readable;
+	openat(dir: c_int, path: *const c_char, flags: c_int, mode: c_uint) -> c_int = real_openat, Openat, dir, path, flags, b"", negative, readable;
+	openat64(dir: c_int, path: *const c_char, flags: c_int, mode: c_uint) -> c_int = real_openat64, Openat, dir, path, flags, b"", negative, readable;
+	__openat_2(dir: c_int, path: *const c_char, flags: c_int) -> c_int = real_openat_2, Openat, dir, path, flags, b"", negative, readable;
+	__openat64_2(dir: c_int, path: *const c_char, flags: c_int) -> c_int = real_openat64_2, Openat, dir, path, flags, b"", negative, readable;
 	// SAFETY: fopen's mode is a C string.
-	fopen(path: *const c_char, mode: *const c_char) -> *mut c_void = real_fopen, Fopen, AT_FDCWD, path, 0, unsafe { string(mode) }, null;
+	fopen(path: *const c_char, mode: *const c_char) -> *mut c_void = real_fopen, Fopen, AT_FDCWD, path, 0, unsafe { string(mode) }, null, readable_stream;
 	// SAFETY: as fopen's.
-	fopen64(path: *const c_char, mode: *const c_char) -> *mut c_void = real_fopen64, Fopen, AT_FDCWD, path, 0, unsafe { string(mode) }, null;
+	fopen64(path: *const c_char, mode: *const c_char) -> *mut c_void = real_fopen64, Fopen, AT_FDCWD, path, 0, unsafe { string(mode) }, null, readable_stream;
 	opendir(path: *const c_char) -> *mut c_void = real_opendir, Opendir, AT_FDCWD, path, 0, b"", null;
 	stat(path: *const c_char, buf: *mut c_void) -> c_int = real_stat, Stat, AT_FDCWD, path, 0, b"", negative;
 	stat64(path: *const c_char, buf: *mut c_void) -> c_int = real_stat64, Stat, AT_FDCWD, path, 0, b"", negative;
@@ -625,7 +722,7 @@ stat_at! {
 /// Records that a process or a connection was started. Never as a measured read: it takes no
 /// input in, so only swole's reuse refuses it, and a benchmark that makes a socket still counts.
 fn started(call: Call) {
-	record_in(false, call, 0, 0, &[b"/"], b"");
+	record_in(false, call, 0, 0, &[b"/"], b"", &[]);
 }
 
 #[unsafe(no_mangle)]
@@ -699,7 +796,16 @@ pub unsafe extern "C" fn readlink(path: *const c_char, buf: *mut c_char, size: u
 	let len = unsafe { real_readlink()(path, buf, size) };
 	let saved = errno();
 	// SAFETY: the caller hands a C string or null.
-	unsafe { read_at(Call::Readlink, AT_FDCWD, path, result(len < 0, saved), 0, target(buf, len)) };
+	unsafe {
+		read_at(
+			Call::Readlink,
+			AT_FDCWD,
+			path,
+			result(len < 0, saved),
+			0,
+			target(buf, len),
+		)
+	};
 	set_errno(saved);
 	len
 }
@@ -780,7 +886,11 @@ impl Out {
 	fn flush(&mut self) {
 		let write = real_write();
 		let mut at = 0;
-		while let Some(rest) = self.buf.get(at..self.len).filter(|rest| !rest.is_empty() && !self.failed) {
+		while let Some(rest) = self
+			.buf
+			.get(at..self.len)
+			.filter(|rest| !rest.is_empty() && !self.failed)
+		{
 			// SAFETY: `rest` is written.
 			let n = unsafe { write(self.fd, rest.as_ptr().cast(), rest.len()) };
 			if n <= 0 {
@@ -836,7 +946,7 @@ fn hex(nibble: u8) -> u8 {
 /// setup getenv 0 0 NAME
 /// measured stat 2 0 /absolute/path
 /// setup open 0 524288 /absolute/path
-/// setup fopen 0 0 /absolute/path r
+/// setup fopen 0 0 /absolute/path r /resolved/path <file identity>
 /// setup readlink 0 0 /absolute/link target
 /// end
 /// ```
@@ -844,7 +954,9 @@ fn hex(nibble: u8) -> u8 {
 /// Each line is the phase, the call, what it returned (whether a variable was set, or the error a
 /// path's call failed with, or 0), the call's flags or mode (`open`'s `O_*`, `fstatat`'s
 /// `AT_*`, `access`'s), the subject, and any detail. A `window` line before the last says the
-/// harness measured a call, and a trace that did not fit ends `full` instead of `end`.
+/// harness measured a call. Readable opens append the resolved path and either the identity
+/// (device, inode, size, mtime and ctime in fixed-width hex), path, pseudo, or unknown.
+/// A trace that did not fit ends `full` instead of `end`.
 extern "C" fn flush() {
 	// SAFETY: written only by the constructor.
 	let out = unsafe { &*OUT.0.get() };
@@ -864,7 +976,10 @@ extern "C" fn flush() {
 	// SAFETY: getpid takes nothing.
 	file.number(unsafe { getpid() });
 	// init left room for the name and its NUL.
-	copy(path.get_mut(dir_len..).unwrap_or_default(), file.buf.get(..file.len).unwrap_or_default());
+	copy(
+		path.get_mut(dir_len..).unwrap_or_default(),
+		file.buf.get(..file.len).unwrap_or_default(),
+	);
 	file.len = 0;
 	let saved = errno();
 	// SAFETY: `path` is NUL-terminated, within PATH_MAX by init's check.
@@ -904,6 +1019,13 @@ extern "C" fn flush() {
 					for shift in (0..16).rev() {
 						file.put(&[hex((hash >> (shift * 4)) as u8 & 15)]);
 					}
+				}
+			} else if !detail.is_empty()
+				&& matches!(call, n if n == Call::Open as usize || n == Call::Openat as usize || n == Call::Fopen as usize)
+			{
+				for field in detail.split(|&byte| byte == 0) {
+					file.put(b" ");
+					file.escaped(field);
 				}
 			} else if !detail.is_empty() {
 				file.put(b" ");

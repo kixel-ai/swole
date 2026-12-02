@@ -1,7 +1,7 @@
 //! What a counted benchmark read of its host: the environment variables its process looked up
 //! and the paths it read, as swole's preload traced them (trace.rs), and the variables its build
 //! read, as Cargo reported the units it compiled. The variables, and each path the host owns, as
-//! its call, errno, and a link's target and never its contents, enter the benchmark's environment
+//! its call, errno, link target, and any regular setup file's digest, enter the benchmark's environment
 //! hash, which its series carry beside the host's fingerprint, so a benchmark that reads another
 //! value, or finds a path where another host has none, counts in a series of its own while every
 //! other keeps its own. A read a measured call made fails an exact count, whose cost then moves
@@ -28,6 +28,8 @@ pub struct Trace {
 	/// (`-> <target>`), `fopen`'s mode (`mode=<mode>`), and the call's flags or mode
 	/// (`flags=<hex>`) when not 0. A process's look under `/proc/self/` at itself is left out.
 	pub files: BTreeSet<String>,
+	/// Open-time observations indexed by the entry kept in the human-readable file list.
+	pub(crate) opened: BTreeMap<String, BTreeSet<Opened>>,
 	/// Each read a measured call made, as a run that fails names it.
 	pub measured: BTreeSet<String>,
 	/// The value each process that measured first read each variable with, which the merged
@@ -39,6 +41,82 @@ pub struct Trace {
 	pub window: bool,
 	/// How many processes left a trace, the most any one count of the benchmark had.
 	pub processes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Opened {
+	pub(crate) line: String,
+	call: String,
+	requested: PathBuf,
+	resolved: PathBuf,
+	stamp: String,
+}
+
+fn stamp(meta: &std::fs::Metadata) -> String {
+	use std::os::unix::fs::MetadataExt;
+	format!(
+		"{:016x}{:016x}{:016x}{:016x}{:016x}{:016x}{:016x}",
+		meta.dev(),
+		meta.ino(),
+		meta.size(),
+		meta.mtime(),
+		meta.mtime_nsec(),
+		meta.ctime(),
+		meta.ctime_nsec()
+	)
+}
+
+impl Opened {
+	/// Whether reading the contents would observe a kernel pseudo-file.
+	pub(crate) fn pseudo(&self) -> bool {
+		self.stamp == "pseudo"
+			|| ["/dev", "/sys", "/proc"]
+				.iter()
+				.any(|root| self.resolved.starts_with(root))
+	}
+
+	/// Whether the original pathname still reaches the recorded file.
+	pub(crate) fn current(&self) -> bool {
+		if self.requested.canonicalize().ok().as_ref() != Some(&self.resolved) {
+			return false;
+		}
+		self.stamp == "path" || self.requested.metadata().is_ok_and(|meta| stamp(&meta) == self.stamp)
+	}
+
+	fn digest(&self) -> Result<String, String> {
+		use std::os::unix::fs::OpenOptionsExt;
+		let read = || -> std::io::Result<String> {
+			// A replacement FIFO must never block verification. These flags are Linux's,
+			// the only host that produces open-time observations.
+			let mut file = std::fs::OpenOptions::new()
+				.read(true)
+				.custom_flags(0o4000 | 0o400) // O_NONBLOCK | O_NOCTTY
+				.open(&self.resolved)?;
+			let verify = |file: &std::fs::File| -> std::io::Result<()> {
+				let meta = file.metadata()?;
+				if !meta.is_file() || stamp(&meta) != self.stamp {
+					return Err(std::io::Error::other("file identity changed since setup opened it"));
+				}
+				Ok(())
+			};
+			verify(&file)?;
+			let digest = crate::reuse::hash_contents(&mut file)?;
+			verify(&file)?;
+			if self.requested != self.resolved && !self.current() {
+				return Err(std::io::Error::other(
+					"the path no longer resolves to the file setup opened",
+				));
+			}
+			Ok(digest)
+		};
+		read().map_err(|err| {
+			format!(
+				"cannot verify external setup file {} (opened as {}): {err}",
+				self.resolved.display(),
+				self.requested.display()
+			)
+		})
+	}
 }
 
 /// Whether a variable is one swole's harness, its launch, or Cargo's sets for the process or its
@@ -116,6 +194,10 @@ fn launch_path(path: &Path) -> bool {
 
 /// A field as the preload escapes it, every byte but printable ASCII as `\xNN`.
 fn unescape(field: &str) -> Result<String, String> {
+	Ok(String::from_utf8_lossy(&unescape_bytes(field)?).into_owned())
+}
+
+fn unescape_bytes(field: &str) -> Result<Vec<u8>, String> {
 	let mut out = Vec::with_capacity(field.len());
 	let mut bytes = field.bytes();
 	while let Some(byte) = bytes.next() {
@@ -131,12 +213,12 @@ fn unescape(field: &str) -> Result<String, String> {
 				.ok_or(format!("{field} escapes a byte wrongly"))?,
 		);
 	}
-	Ok(String::from_utf8_lossy(&out).into_owned())
+	Ok(out)
 }
 
 impl Trace {
 	/// Adds what one process's trace, `text`, recorded.
-	fn parse(&mut self, text: &str) -> Result<(), String> {
+	pub(crate) fn parse(&mut self, text: &str) -> Result<(), String> {
 		let mut ended = false;
 		for line in text.lines() {
 			match line {
@@ -168,6 +250,22 @@ impl Trace {
 				return Err(format!("its trace holds a line swole cannot read: {line}"));
 			};
 			let detail = fields.next().map(unescape).transpose()?;
+			let raw_subject = subject;
+			let observation = match (fields.next(), fields.next(), fields.next()) {
+				(Some(resolved), Some(stamp), None) if matches!(call, "open" | "openat" | "fopen") => {
+					use std::os::unix::ffi::OsStringExt;
+					let path = |s| unescape_bytes(s).map(std::ffi::OsString::from_vec).map(PathBuf::from);
+					Some(Opened {
+						line: line.to_owned(),
+						call: call.to_owned(),
+						requested: path(raw_subject)?,
+						resolved: path(resolved)?,
+						stamp: stamp.to_owned(),
+					})
+				}
+				(None, None, None) => None,
+				_ => return Err(format!("its trace holds a line swole cannot read: {line}")),
+			};
 			let subject = unescape(subject)?;
 			let measured = match phase {
 				"setup" => false,
@@ -197,14 +295,17 @@ impl Trace {
 				let mut entry = format!("{call} {result} {subject}");
 				match detail {
 					Some(target) if call.starts_with("readlink") => entry += &format!(" -> {target}"),
-					Some(mode) => entry += &format!(" mode={mode}"),
-					None => {}
+					Some(mode) if !mode.is_empty() => entry += &format!(" mode={mode}"),
+					_ => {}
 				}
 				let flags: i32 = flags
 					.parse()
 					.map_err(|_| format!("its trace holds a line swole cannot read: {line}"))?;
 				if flags != 0 {
 					entry += &format!(" flags={flags:#x}");
+				}
+				if let Some(opened) = observation {
+					self.opened.entry(entry.clone()).or_default().insert(opened);
 				}
 				self.files.insert(entry);
 			}
@@ -273,19 +374,24 @@ impl Trace {
 				.extend(values.iter().cloned());
 		}
 		self.files.extend(other.files.iter().cloned());
+		for (entry, opens) in &other.opened {
+			self.opened
+				.entry(entry.clone())
+				.or_default()
+				.extend(opens.iter().cloned());
+		}
 		self.measured.extend(other.measured.iter().cloned());
 		self.window &= other.window;
 		self.processes = self.processes.max(other.processes);
 	}
 
-	/// Each path the host owns that was read, as its call, errno, and a link's target, and not its
-	/// contents, which a host changes from run to run, such as `/proc/cpuinfo`'s clock speeds. Left
-	/// out are paths under `outside`, the checkout and what the build wrote, and those the launch
-	/// picked (`launch_path`), which another host with the same shell would not share.
-	pub fn host(&self, outside: &[&Path]) -> BTreeSet<String> {
+	/// Each host path read and the verified contents of regular files opened for reading.
+	pub fn host(&self, outside: &[&Path], exact: bool) -> Result<BTreeSet<String>, String> {
 		let ours = |path: &Path| launch_path(path) || outside.iter().any(|root| path.starts_with(root));
-		self.files
+		let mut host: BTreeSet<_> = self
+			.files
 			.iter()
+			.filter(|line| !self.opened.contains_key(*line))
 			.filter_map(|line| {
 				// A line the preload wrote parses; one that does not is the host's.
 				let Some(entry) = Entry::parse(line) else {
@@ -321,7 +427,23 @@ impl Trace {
 				}
 				Some(host)
 			})
-			.collect()
+			.collect();
+		for opened in self.opened.values().flatten() {
+			let path = &opened.resolved;
+			if ours(path) {
+				continue;
+			}
+			let mut entry = format!("{} 0 {}", opened.call, path.display());
+			if opened.stamp != "path" && !opened.pseudo() {
+				match opened.digest() {
+					Ok(hash) => entry += &format!(" digest={hash}"),
+					Err(error) if exact => return Err(error),
+					Err(_) => entry.push_str(" unverified"),
+				}
+			}
+			host.insert(entry);
+		}
+		Ok(host)
 	}
 
 	/// Each path read, and a link's target, relative to `root` when it or under it.
@@ -761,7 +883,7 @@ mod tests {
 		let outside = [Path::new("/my work"), Path::new("/build/release")];
 		// The call, errno, and a link's target a host owns; no mode, flags, or contents.
 		assert_eq!(
-			trace.host(&outside),
+			trace.host(&outside, true).unwrap(),
 			BTreeSet::from([
 				"fopen 0 /etc/hostname".to_owned(),
 				"open 0 /proc/1x/status".to_owned(),
@@ -778,7 +900,7 @@ mod tests {
 			let mut trace = Trace::default();
 			trace.parse(&format!("{lines}end\n")).unwrap();
 			Env {
-				host: trace.host(&[Path::new("/a"), Path::new("/b")]),
+				host: trace.host(&[Path::new("/a"), Path::new("/b")], true).unwrap(),
 				..Env::default()
 			}
 		};
@@ -826,6 +948,34 @@ mod tests {
 			host("setup readlink 0 0 /etc/static ../nix/store/abc-etc/etc\n"),
 			host("setup readlink 0 0 /etc/static /nix/store/abc-etc/etc\n")
 		);
+	}
+
+	#[test]
+	fn verifies_both_the_file_and_the_path_setup_used() {
+		let dir = std::env::current_exe()
+			.unwrap()
+			.with_file_name(format!("swole-open-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let first = dir.join("first");
+		let other = dir.join("other");
+		let link = dir.join("link");
+		std::fs::write(&first, "first").unwrap();
+		std::fs::write(&other, "other").unwrap();
+		std::os::unix::fs::symlink(&first, &link).unwrap();
+		let opened = Opened {
+			line: String::new(),
+			call: "open".to_owned(),
+			requested: link.clone(),
+			resolved: first.canonicalize().unwrap(),
+			stamp: stamp(&first.metadata().unwrap()),
+		};
+		assert!(opened.digest().is_ok());
+		std::fs::remove_file(&link).unwrap();
+		std::os::unix::fs::symlink(&other, &link).unwrap();
+		assert!(opened.digest().unwrap_err().contains("no longer resolves"));
+		std::fs::write(&first, "new contents").unwrap();
+		assert!(opened.digest().unwrap_err().contains("identity changed"));
+		std::fs::remove_dir_all(dir).unwrap();
 	}
 
 	#[test]

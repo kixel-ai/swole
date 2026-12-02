@@ -309,15 +309,17 @@ read a library makes once a process, as aws-lc's first draw of randomness stats
 exact count, since its reads would all pass as setup's, and so does another library in
 `LD_PRELOAD`, which could replace a function a count runs. A path
 the host owns, read outside a count, enters the hash by its call, the error it found, and a link's
-target, never its contents: a host that has `/dev/sysgenid` where another has none counts in a
+target. Opening a regular file for reading also includes a digest of its contents, even through a
+checkout symlink. An exact run fails if it cannot verify the file against its identity at open time.
+Files under `/proc`, `/sys`, and `/dev` stay path-only, as do procfs and sysfs files mounted elsewhere.
+A host that has `/dev/sysgenid` where another has none counts in a
 series of its own, while `/proc/cpuinfo`'s clock speeds, which move run to run, move nothing. Left
 out are the checkout and what the build wrote, which name where the build is, and what the launch
 picked, which another host with the same shell would not share: the Nix store, another process's
 `/proc/<pid>`, and the cgroup hierarchy `std::thread::available_parallelism` reads `cpu.max`
 under. A link's target in the Nix store or the build is left off its entry, as `/etc`'s links into
-the store change with each system generation. A path's contents are the host's, so a setup that
-branches on them counts differently under the same hash, as a variable's value does not. A count other threads ran beside is already sampled, its spread standing for what
-moves it, so its reads only enter its hash, as `std::thread::spawn`'s first lookup of
+the store change with each system generation. A count other threads ran beside is already sampled, its spread
+standing for what moves it, so its reads only enter its hash, as `std::thread::spawn`'s first lookup of
 `RUST_MIN_STACK` does. CodSpeed's crates tell the preload nothing of their calls, so only the
 hash covers theirs. Code that walks `environ` itself, or reaches a file through glibc's own
 internal calls (`getaddrinfo`'s read of `/etc/hosts`, `realpath`'s lookups) or a raw `syscall`,

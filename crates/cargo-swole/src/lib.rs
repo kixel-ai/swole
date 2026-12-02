@@ -1228,7 +1228,9 @@ pub(crate) fn measure_jobs(
 				.chain(job.owned.iter().map(PathBuf::as_path))
 				.collect();
 			counts.files.insert(name.clone(), trace.files(dir));
-			let host = trace.host(&outside);
+			let host = trace
+				.host(&outside, taken.len() == 1)
+				.map_err(|err| format!("{name}: {err}"))?;
 			counts.env.insert(
 				name.clone(),
 				inputs::Env {

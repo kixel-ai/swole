@@ -1521,7 +1521,21 @@ fn probe() -> bool {
 	let package = std::env::current_dir().unwrap();
 	std::fs::read(package.parent().unwrap().join("root.txt")).unwrap();
 	let path = std::fs::read_to_string("host-path.txt").unwrap();
-	std::path::Path::new(path.trim()).exists()
+	let path = std::path::Path::new(path.trim());
+	match std::fs::read_to_string("operation").unwrap_or_default().as_str() {
+		"read" => {
+			std::fs::File::create(path.with_extension("output")).unwrap();
+			std::fs::read("/proc/cpuinfo").unwrap();
+			std::fs::read(path).is_ok()
+		}
+		"delete" => {
+			std::fs::write(path, "delete me").unwrap();
+			std::fs::read(path).unwrap();
+			std::fs::remove_file(path).unwrap();
+			true
+		}
+		_ => path.exists(),
+	}
 }
 
 #[swole::bench(setup = probe)]
@@ -1698,9 +1712,23 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	let probe = host_path();
 	let _ = std::fs::remove_file(&probe);
 	let host = |dir: &Path| {
-		let (out, report) = run("sim", dir, &[], &["--", "--bench", "host"]);
+		let (out, report) = run(
+			"sim",
+			dir,
+			&[],
+			&["--out", "host-metrics.json", "--", "--bench", "host"],
+		);
 		let report = report.unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(&out.stderr)));
 		let entry = report["benchmarks"]["a/benches/host.rs::host"].clone();
+		let metrics: serde_json::Value =
+			serde_json::from_slice(&std::fs::read(dir.join("host-metrics.json")).unwrap()).unwrap();
+		let series = metrics["units"]
+			.as_object()
+			.unwrap()
+			.keys()
+			.find(|name| name.starts_with("instructions ("))
+			.unwrap();
+		assert!(series.contains(entry["env"].as_str().unwrap()), "{series}: {entry}");
 		(entry["env"].clone(), entry["files"].clone())
 	};
 	let (missing, files) = host(&repo);
@@ -1714,7 +1742,27 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	assert_eq!(host(&moved).0, present);
 	std::fs::write(&probe, "another").unwrap();
 	assert_eq!(host(&repo).0, present);
-	std::fs::remove_file(&probe).unwrap();
+	std::fs::write(repo.join("a/operation"), "read").unwrap();
+	let direct = host(&repo).0;
+	std::fs::write(&probe, "anotHer").unwrap();
+	assert_ne!(host(&repo).0, direct);
+	std::os::unix::fs::symlink(&probe, repo.join("a/linked")).unwrap();
+	std::fs::write(repo.join("a/host-path.txt"), "linked").unwrap();
+	let linked = host(&repo).0;
+	assert_eq!(host(&repo).0, linked);
+	std::fs::write(&probe, "another").unwrap();
+	assert_ne!(host(&repo).0, linked);
+	std::fs::write(repo.join("a/host-path.txt"), probe.to_str().unwrap()).unwrap();
+	std::fs::write(repo.join("a/operation"), "delete").unwrap();
+	let (out, _) = run("sim", &repo, &[], &["--", "--bench", "host"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(
+		!out.status.success() && err.contains(&format!("cannot verify external setup file {}", probe.display())),
+		"{err}"
+	);
+	std::fs::remove_file(probe.with_extension("output")).unwrap();
+	std::fs::remove_file(repo.join("a/operation")).unwrap();
+	std::fs::write(repo.join("a/host-path.txt"), probe.to_str().unwrap()).unwrap();
 	assert_eq!(host(&repo).0, missing);
 
 	// A read inside a count fails it, naming each, natively too where perf counters are allowed.

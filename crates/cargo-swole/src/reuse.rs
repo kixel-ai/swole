@@ -61,8 +61,12 @@ fn digest(bytes: &[u8]) -> String {
 
 /// The hash of the file at `path`'s contents, read a block at a time.
 fn hash_file(path: &Path) -> std::io::Result<String> {
+	hash_contents(&mut std::fs::File::open(path)?)
+}
+
+/// Streams a digest from the descriptor whose identity the caller verified.
+pub(crate) fn hash_contents(file: &mut std::fs::File) -> std::io::Result<String> {
 	use std::io::Read;
-	let mut file = std::fs::File::open(path)?;
 	let mut hash = Digest::new();
 	let mut block = vec![0u8; 1 << 16];
 	loop {
@@ -401,6 +405,12 @@ impl Reuse {
 			}
 		}
 		let found = decode(&record["found"]).map_err(|why| format!("{}: {why}; delete it", plan.file.display()))?;
+		if let Some(opened) = found.inputs.opened.values().flatten().find(|open| !open.current()) {
+			return Ok(Lookup::Fresh(
+				format!("a setup open changed: {}", opened.line),
+				Some(plan),
+			));
+		}
 		Ok(Lookup::Hit(Box::new(found)))
 	}
 
@@ -441,6 +451,13 @@ impl Reuse {
 		}
 		let mut files = Vec::new();
 		for line in &trace.files {
+			if trace
+				.opened
+				.get(line)
+				.is_some_and(|opens| opens.iter().any(|open| open.pseudo()))
+			{
+				return Err(format!("{line} reads a pseudo-filesystem"));
+			}
 			let entry = Entry::parse(line).ok_or(format!("it read a path swole cannot parse: {line}"))?;
 			let seen = entry.observe()?;
 			// What the process found must still hold, or the file moved while it ran.
@@ -864,6 +881,7 @@ fn encode(found: &Found) -> Result<Value, String> {
 		"env": values(&trace.env),
 		"first": values(&trace.first),
 		"files": trace.files,
+		"opens": trace.opened.values().flatten().map(|opened| &opened.line).collect::<Vec<_>>(),
 	}))
 }
 
@@ -920,6 +938,15 @@ fn decode(value: &Value) -> Result<Found, String> {
 		},
 	};
 	let files: BTreeSet<String> = serde_json::from_value(value["files"].clone()).map_err(|_| bad("file list"))?;
+	let lines: Vec<String> = serde_json::from_value(value["opens"].clone()).map_err(|_| bad("open list"))?;
+	let mut trace = inputs::Trace::default();
+	trace.parse(
+		&lines
+			.into_iter()
+			.chain(["end".to_owned()])
+			.collect::<Vec<_>>()
+			.join("\n"),
+	)?;
 	Ok(Found {
 		name: value["name"].as_str().ok_or_else(|| bad("name"))?.to_owned(),
 		count: value["count"].as_u64().ok_or_else(|| bad("count"))?,
@@ -934,6 +961,7 @@ fn decode(value: &Value) -> Result<Found, String> {
 			env: values(&value["env"])?,
 			first: values(&value["first"])?,
 			files,
+			opened: trace.opened,
 			measured: BTreeSet::new(),
 			window: true,
 			processes: 1,
@@ -1065,6 +1093,7 @@ mod tests {
 				env: BTreeMap::from([("A".to_owned(), BTreeSet::from([None, Some("x".to_owned())]))]),
 				first: BTreeMap::from([("A".to_owned(), BTreeSet::from([None]))]),
 				files: BTreeSet::from(["stat 0 /etc".to_owned()]),
+				opened: BTreeMap::new(),
 				measured: BTreeSet::new(),
 				window: true,
 				processes: 1,
