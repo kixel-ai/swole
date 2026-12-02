@@ -2,7 +2,7 @@
 
 ## Goal
 
-Each `cargo-swole` release on crates.io gets attested prebuilt binaries, which crabx and cargo-binstall install, for the hosts swole measures on (x86_64 Linux for every mode; Linux and macOS for `bench`), each archive carrying the license notices of swole and every dependency compiled into it. `release.yml` builds them on every target before it publishes to crates.io, so a version whose binaries fail to build is never published.
+Each `cargo-swole` release on crates.io gets attested prebuilt binaries, which crabx and cargo-binstall install, for the hosts swole measures on (x86_64 Linux for every mode; Linux, macOS, and, once [the Windows build](/quest/m1/windows/build.md) lands, x86_64 Windows for `bench`), each archive carrying the license notices of swole and every dependency compiled into it. `release.yml` builds them on every target before it publishes to crates.io, so a version whose binaries fail to build is never published.
 
 ## Plan
 
@@ -15,7 +15,7 @@ As of `pipeline-v1.0.1`, the pipeline can't do this for swole:
 
 Don't stub Windows out to satisfy the pipeline: that would ship an attested archive that only prints an error.
 
-Recommendation, once crabx skips targets a crate rules out: on each target `cargo-swole` cannot serve, its build must fail with nothing but its own `compile_error!` naming what it needs, or crabx will not skip it. On Windows, that means gating the library's and binary's Unix-only code behind `cfg(unix)` so the `compile_error!` is the only diagnostic. Rule out every target where an advertised mode cannot run, such as x86_64 musl, where `bench` fails once the perf probe succeeds. Ship a target only when every mode swole promises for that host runs there.
+Recommendation, once crabx skips targets a crate rules out: on each target `cargo-swole` cannot serve, its build must fail with nothing but its own `compile_error!` naming what it needs, or crabx will not skip it. Windows is a target swole serves for `bench` ([decided 2026-12-01](/quest/m1/windows/README.md)): until [the Windows build](/quest/m1/windows/build.md) lands, rule it out with a `compile_error!` that that quest deletes, and ship its archive once it lands. Rule out every target where an advertised mode cannot run, such as x86_64 musl, where `bench` fails once the perf probe succeeds. Ship a target only when every mode swole promises for that host runs there.
 
 ## Waiting
 
