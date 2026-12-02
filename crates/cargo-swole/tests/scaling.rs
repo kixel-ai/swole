@@ -5,15 +5,11 @@
 // Valgrind, and the fingerprint, are x86_64 Linux's here.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 
-fn scratch(name: &str) -> PathBuf {
-	let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-	let _ = std::fs::remove_dir_all(&dir);
-	std::fs::create_dir_all(&dir).unwrap();
-	dir
-}
+mod common;
+use common::scratch;
 
 fn git(dir: &Path, args: &[&str]) -> String {
 	let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
