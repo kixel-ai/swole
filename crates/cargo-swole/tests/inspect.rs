@@ -1,11 +1,10 @@
-//! `swole inspect` end to end: a scratch repository's loop, then the same loop with a branch added,
-//! inspected against its base commit under the Valgrind on PATH.
+//! `swole inspect` end to end under the Valgrind on PATH: comparing hot code and diagnosing inputs.
 
 // Valgrind, and the fingerprint, are x86_64 Linux's here.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Command;
 
 mod common;
 use common::scratch;
@@ -40,24 +39,19 @@ fn target(branch: bool) -> String {
 	)
 }
 
-fn inspect(repo: &Path, cache: &Path, target_dir: &Path, args: &[&str]) -> Output {
-	Command::new(env!("CARGO_BIN_EXE_swole"))
-		.arg("inspect")
-		.args(args)
-		.current_dir(repo)
+fn swole(dir: &Path) -> Command {
+	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	command
+		.current_dir(dir.join("repo"))
 		// The base's worktree, outside the scratch repository, and one target directory both
 		// sides share, so the harness builds once.
-		.env("XDG_CACHE_HOME", cache)
-		.env("CARGO_TARGET_DIR", target_dir)
-		.env("CARGO_NET_OFFLINE", "true")
-		.output()
-		.unwrap()
+		.env("XDG_CACHE_HOME", dir.join("cache"))
+		.env("CARGO_TARGET_DIR", dir.join("target"))
+		.env("CARGO_NET_OFFLINE", "true");
+	command
 }
 
-#[test]
-fn names_the_lines_instructions_and_code_a_change_moved() {
-	let dir = scratch("inspect");
-	let repo = dir.join("repo");
+fn workspace(repo: &Path) {
 	std::fs::create_dir_all(repo.join("benches")).unwrap();
 	let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../swole");
 	std::fs::write(
@@ -75,12 +69,14 @@ fn names_the_lines_instructions_and_code_a_change_moved() {
 		repo.join("Cargo.lock"),
 	)
 	.unwrap();
-	std::fs::write(repo.join("benches/loops.rs"), target(false)).unwrap();
+}
+
+fn commit_base(repo: &Path) {
 	std::fs::write(repo.join(".gitignore"), "/target\n").unwrap();
-	git(&repo, &["init", "--quiet"]);
-	git(&repo, &["add", "."]);
+	git(repo, &["init", "--quiet"]);
+	git(repo, &["add", "."]);
 	git(
-		&repo,
+		repo,
 		&[
 			"-c",
 			"user.name=t",
@@ -94,22 +90,33 @@ fn names_the_lines_instructions_and_code_a_change_moved() {
 			"base",
 		],
 	);
+}
+
+#[test]
+fn names_the_lines_instructions_and_code_a_change_moved() {
+	let dir = scratch("inspect");
+	let repo = dir.join("repo");
+	workspace(&repo);
+	std::fs::write(repo.join("benches/loops.rs"), target(false)).unwrap();
+	commit_base(&repo);
 	std::fs::write(repo.join("benches/loops.rs"), target(true)).unwrap();
 
-	let cache = dir.join("cache");
-	let target_dir = dir.join("target");
 	// A part of a name is enough when it names one benchmark.
-	let alone = inspect(&repo, &cache, &target_dir, &["sum"]);
+	let alone = swole(&dir).args(["inspect", "sum"]).output().unwrap();
 	let stderr = String::from_utf8_lossy(&alone.stderr);
 	assert!(alone.status.success(), "{stderr}");
 	let out = String::from_utf8(alone.stdout).unwrap();
 	assert!(out.starts_with("benches/loops.rs::sum: "), "{out}");
+	assert!(!out.contains("input-dependent"), "{out}");
 	// The loop's line is the hottest in the repository's own source, with its text.
 	assert!(out.contains("| benches/loops.rs:8 | `if *x % 7 == 3 { total"), "{out}");
 	assert!(out.contains("| loops::sum |"), "{out}");
 	assert!(out.contains("loops::sum ("), "{out}");
 
-	let paired = inspect(&repo, &cache, &target_dir, &["benches/loops.rs::sum", "HEAD"]);
+	let paired = swole(&dir)
+		.args(["inspect", "benches/loops.rs::sum", "HEAD"])
+		.output()
+		.unwrap();
 	let stderr = String::from_utf8_lossy(&paired.stderr);
 	assert!(paired.status.success(), "{stderr}");
 	let out = String::from_utf8(paired.stdout).unwrap();
@@ -146,12 +153,8 @@ fn names_the_lines_instructions_and_code_a_change_moved() {
 	// A compare builds both sides where the other did, so each side's code size is read as it
 	// ran: the branch grows what the base's `.text` held.
 	let report = dir.join("report.json");
-	let compared = Command::new(env!("CARGO_BIN_EXE_swole"))
+	let compared = swole(&dir)
 		.args(["sim", "HEAD", "--report", report.to_str().unwrap()])
-		.current_dir(&repo)
-		.env("XDG_CACHE_HOME", &cache)
-		.env("CARGO_TARGET_DIR", &target_dir)
-		.env("CARGO_NET_OFFLINE", "true")
 		.output()
 		.unwrap();
 	assert!(
@@ -165,7 +168,91 @@ fn names_the_lines_instructions_and_code_a_change_moved() {
 	assert!(head > base, "{text}");
 
 	// A benchmark that is none fails, and names what it could be.
-	let none = inspect(&repo, &cache, &target_dir, &["nothing"]);
+	let none = swole(&dir).args(["inspect", "nothing"]).output().unwrap();
 	assert!(!none.status.success());
 	assert!(String::from_utf8_lossy(&none.stderr).contains("has no benchmark nothing"));
+}
+
+#[test]
+fn diagnoses_input_dependent_profiles_and_refuses_invalid_traces() {
+	let dir = scratch("inspect-inputs");
+	let repo = dir.join("repo");
+	workspace(&repo);
+	std::fs::create_dir(repo.join("benches/support")).unwrap();
+	let source = include_str!("inspect/trace.rs.in");
+	let target = repo.join("benches/loops.rs");
+	std::fs::write(&target, source).unwrap();
+	std::fs::write(
+		repo.join("benches/support/callgrind.rs"),
+		include_str!("common/callgrind.rs"),
+	)
+	.unwrap();
+	commit_base(&repo);
+	std::fs::write(&target, source.replace("INSPECT_VAR", "INSPECT_HEAD_VAR")).unwrap();
+	let inspect = |mode: &str| {
+		swole(&dir)
+			.args(["inspect", "reads"])
+			.env("INSPECT_TRACE", mode)
+			.output()
+			.unwrap()
+	};
+
+	let reads = swole(&dir)
+		.args(["inspect", "reads", "HEAD"])
+		.env("INSPECT_TRACE", "complete")
+		.output()
+		.unwrap();
+	assert!(reads.status.success(), "{}", String::from_utf8_lossy(&reads.stderr));
+	let out = String::from_utf8(reads.stdout).unwrap();
+	let (banner, profile) = out.split_once("\nHottest functions").unwrap();
+	let (base, head) = banner.split_once("Warning (working tree): ").unwrap();
+	assert!(
+		base.contains("Warning (base): these counts are input-dependent"),
+		"{base}"
+	);
+	assert!(head.starts_with("these counts are input-dependent"), "{head}");
+	for (side, variable) in [(base, "INSPECT_VAR"), (head, "INSPECT_HEAD_VAR")] {
+		assert!(
+			side.contains(&format!("read the environment variable {variable}")),
+			"{side}"
+		);
+		assert!(side.contains("on /swole-inspect-fixture"), "{side}");
+		assert!(!side.contains("INSPECT_TRACE"), "{side}");
+	}
+	assert!(!base.contains("INSPECT_HEAD_VAR"), "{base}");
+	assert!(!head.contains("INSPECT_VAR"), "{head}");
+	assert!(profile.contains("Whole executable `.text`:"), "{profile}");
+
+	let no_window = inspect("missing-window");
+	assert!(
+		no_window.status.success(),
+		"{}",
+		String::from_utf8_lossy(&no_window.stderr)
+	);
+	let out = String::from_utf8(no_window.stdout).unwrap();
+	let (banner, _) = out.split_once("\nHottest functions").unwrap();
+	assert!(banner.contains("input-dependent"), "{banner}");
+	assert!(banner.contains("never said which call it measured"), "{banner}");
+
+	let unwatched = inspect("unwatched");
+	assert!(
+		unwatched.status.success(),
+		"{}",
+		String::from_utf8_lossy(&unwatched.stderr)
+	);
+	let out = String::from_utf8(unwatched.stdout).unwrap();
+	assert!(out.contains("does not say whether another thread ran"), "{out}");
+	assert!(!out.contains("input-dependent"), "{out}");
+
+	for (mode, error) in [
+		("corrupt", "holds a line swole cannot read"),
+		("full", "its trace is partial"),
+		("exit", "left no trace of what it read"),
+	] {
+		let invalid = inspect(mode);
+		let stderr = String::from_utf8_lossy(&invalid.stderr);
+		assert!(!invalid.status.success(), "{mode}: {stderr}");
+		assert!(stderr.contains(error), "{mode}: {stderr}");
+		assert!(invalid.stdout.is_empty(), "{mode} printed a profile");
+	}
 }
