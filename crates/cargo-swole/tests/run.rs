@@ -1157,9 +1157,18 @@ fn package(repo: &Path, name: &str, bench: &str, needs: &[&str]) {
 
 #[test]
 fn sim_rejects_counts_for_another_benchmark() {
+	use std::io::Write;
+
 	let dir = scratch("sim-mismatched-names");
 	package(&dir, "fixture", "x", &[]);
 	let repo = dir.join("fixture");
+	// Cargo's default target/tmp places this scratch package inside swole's workspace.
+	std::fs::OpenOptions::new()
+		.append(true)
+		.open(repo.join("Cargo.toml"))
+		.unwrap()
+		.write_all(b"\n[workspace]\n")
+		.unwrap();
 	std::fs::copy(
 		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
 		repo.join("Cargo.lock"),
@@ -1205,7 +1214,10 @@ fn main() {
 		let out = command
 			.args(["sim", "--no-cache"])
 			.current_dir(&repo)
-			.env("CARGO_TARGET_DIR", dir.join("target"))
+			.env(
+				"CARGO_TARGET_DIR",
+				Path::new(env!("CARGO_TARGET_TMPDIR")).join("sim-mismatched-names-target"),
+			)
 			.env("CARGO_NET_OFFLINE", "true")
 			.output()
 			.unwrap();
