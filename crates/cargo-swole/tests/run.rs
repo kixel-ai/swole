@@ -2226,7 +2226,7 @@ fn reusing(
 		.env("CARGO_NET_OFFLINE", "true")
 		.env_remove("GITHUB_STEP_SUMMARY")
 		.env_remove("GLIBC_TUNABLES");
-	for name in ["ENVFP_RUN", "ENVFP_MACRO", "ENVFP_BUILD", "ENVFP_INSIDE"] {
+	for name in ["ENVFP_RUN", "ENVFP_ARGS", "ENVFP_MACRO", "ENVFP_BUILD", "ENVFP_INSIDE"] {
 		command.env_remove(name);
 	}
 	command.envs(vars.iter().copied());
@@ -2302,7 +2302,7 @@ fn main() {
 	.unwrap();
 	let names = [
 		"a/benches/e.rs::branch",
-		"a/benches/e.rs::file",
+		"a/benches/e.rs::file[fixture.bin]",
 		"a/benches/e.rs::plain",
 		"a/benches/more.rs::absent",
 	];
@@ -2428,6 +2428,7 @@ fn reuses_a_native_count_too() {
 				Path::new(env!("CARGO_TARGET_TMPDIR")).join("reuse-quick-target"),
 			)
 			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("ENVFP_ARGS")
 			.env_remove("GITHUB_STEP_SUMMARY")
 			.output()
 			.unwrap()
@@ -2469,6 +2470,7 @@ fn a_compare_keeps_each_sides_results_apart() {
 				Path::new(env!("CARGO_TARGET_TMPDIR")).join("reuse-compare-target"),
 			)
 			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("ENVFP_ARGS")
 			.env_remove("GITHUB_STEP_SUMMARY")
 			.output()
 			.unwrap();
