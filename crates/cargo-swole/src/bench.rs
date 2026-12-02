@@ -462,7 +462,9 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						},
 						declared[i],
 						&dir.join(side.name()),
-					)? {
+					)?
+					.allocs
+				{
 					measures.extend(allocs);
 				}
 				if let Some(used) = &used[i] {

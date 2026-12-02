@@ -389,11 +389,11 @@ changed` or `the variable X changed`. A result depends on:
 - the benchmark's executable, and the contents of every library the dynamic loader lists for it;
 - its launch: arguments, working directory, and the variables swole's harness, Cargo, and
   CodSpeed set, which [what a benchmark reads](#what-a-benchmark-reads) leaves out of its trace;
-- everything its processes read in setup, traced as that section says, as observed again: each
-  variable's value, a file's contents, a directory's members, a path's metadata, a link's target,
-  a path that was missing, and the success or error of each replayed `access` or `faccessat`
-  permission check. Permission checks on open descriptors and empty-path stats on the
-  process's current directory trigger a fresh measurement.
+- everything its processes read in setup during the counting and allocation passes, traced as
+  that section says and observed again: each variable's value, a file's contents, a directory's
+  members, a path's metadata, a link's target, a path that was missing, and the success or error
+  of each replayed `access` or `faccessat` permission check. Permission checks on open descriptors
+  and empty-path stats on the process's current directory trigger a fresh measurement.
 
 Regular file and symlink stats compare their metadata except access time, including the inode,
 link count, change time, and extended `statx` fields. Directory stats compare identity and
@@ -404,10 +404,10 @@ What swole cannot observe again is never kept: a path opened for writing, the co
 or another special file, a path the trace could not resolve, a read by a call it does not know,
 an input written as the run began, a setup that started a process or opened a socket (the
 preload records `fork`, `posix_spawn`, `system`, `popen`, and `socket`, so a child that loads no
-preload counts too). A benchmark beside which other threads ran, or that read anything in a
-measured call, is sampled fresh on every run. What the trace misses, a program walking `environ`
-itself, a library it `dlopen`s, a process started by `vfork`, `clone`, or a raw system call, and
-what the allocation pass alone reads, the reuse misses too, as `sim`'s exactness does.
+preload counts too). A benchmark beside which other threads ran is sampled fresh on every run.
+A measured host read fails an exact pass and prevents reuse of a sampled result. The trace
+misses a program walking `environ` itself, a library it `dlopen`s, and a process started by
+`vfork`, `clone`, or a raw system call.
 
 A result in `quick` is the one measured earlier, native counters and all; reuse it when that
 suffices and pass `--no-cache` when a fresh count is the point. `--no-cache` reads and writes no
