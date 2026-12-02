@@ -1,11 +1,13 @@
 //! `swole bisect` end to end: a scratch repository of eight commits, the fifth doubling a
-//! benchmark's loop, bisected under the Valgrind on PATH.
+//! benchmark's loop, bisected under Valgrind and, where available, native perf counters.
 
 // Valgrind, and the fingerprint, are x86_64 Linux's here.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+mod common;
 
 fn scratch(name: &str) -> PathBuf {
 	let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -57,21 +59,17 @@ fn bisect(repo: &Path, cache: &Path, args: &[&str]) -> Output {
 		.unwrap()
 }
 
-#[test]
-fn names_the_commit_that_doubled_a_loop() {
-	let dir = scratch("bisect");
-	let repo = dir.join("repo");
+fn loop_history(repo: &Path) {
 	std::fs::create_dir_all(repo.join("benches")).unwrap();
 	let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../swole");
-	std::fs::write(
-		repo.join("Cargo.toml"),
+	let manifest = |version| {
 		format!(
-			"[package]\nname = \"loops\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n\n\
+			"[package]\nname = \"loops\"\nversion = \"{version}\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n\n\
 			 [dev-dependencies]\nswole = {{ path = {:?} }}\n\n[[bench]]\nname = \"loops\"\nharness = false\n",
 			harness.to_str().unwrap()
-		),
-	)
-	.unwrap();
+		)
+	};
+	std::fs::write(repo.join("Cargo.toml"), manifest("0.0.0")).unwrap();
 	// The runner's own lock, so each step resolves the harness's dependencies offline.
 	std::fs::copy(
 		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
@@ -79,15 +77,25 @@ fn names_the_commit_that_doubled_a_loop() {
 	)
 	.unwrap();
 	std::fs::write(repo.join(".gitignore"), "/target\n").unwrap();
-	git(&repo, &["init", "--quiet"]);
-	// Only the fifth commit changes what the benchmark runs; the others change a note, which
-	// no build reads, so each step after the first compiles nothing.
+	git(repo, &["init", "--quiet"]);
+	// After the first commit, only commit 5 changes the benchmark. The others edit a note.
 	for n in 1..=8 {
+		if n == 5 {
+			// Give the two executable versions distinct build paths so both results can stay cached.
+			std::fs::write(repo.join("Cargo.toml"), manifest("0.0.1")).unwrap();
+		}
 		std::fs::write(repo.join("benches/loops.rs"), target(if n < 5 { 1000 } else { 2000 })).unwrap();
 		std::fs::write(repo.join("notes.txt"), format!("{n}\n")).unwrap();
-		git(&repo, &["add", "."]);
-		git(&repo, &["commit", "--quiet", "-m", &format!("commit {n}")]);
+		git(repo, &["add", "."]);
+		git(repo, &["commit", "--quiet", "-m", &format!("commit {n}")]);
 	}
+}
+
+#[test]
+fn names_the_commit_that_doubled_a_loop() {
+	let dir = scratch("bisect");
+	let repo = dir.join("repo");
+	loop_history(&repo);
 	let culprit = git(&repo, &["rev-parse", "HEAD~3"]);
 	assert_eq!(git(&repo, &["log", "-1", "--format=%s", &culprit]), "commit 5");
 	let status = git(&repo, &["status", "--porcelain"]);
@@ -129,4 +137,39 @@ fn names_the_commit_that_doubled_a_loop() {
 		"{}",
 		String::from_utf8_lossy(&out.stderr)
 	);
+}
+
+#[test]
+fn quick_confirms_both_commits_with_fresh_counts() {
+	let dir = common::scratch("bisect-quick");
+	let repo = dir.join("repo");
+	loop_history(&repo);
+	let cache = dir.join("cache");
+	let args = ["HEAD~7", "HEAD", "--mode", "quick"];
+	let cold = bisect(&repo, &cache, &args);
+	let stderr = String::from_utf8_lossy(&cold.stderr);
+	if !cold.status.success() && stderr.contains("quick counts with perf counters, and") {
+		return;
+	}
+	assert!(cold.status.success(), "{stderr}");
+
+	let warm = bisect(&repo, &cache, &args);
+	let stderr = String::from_utf8_lossy(&warm.stderr);
+	assert!(warm.status.success(), "{stderr}");
+	let culprit = git(&repo, &["rev-parse", "HEAD~3"]);
+	let stdout = String::from_utf8(warm.stdout).unwrap();
+	assert!(
+		stdout.starts_with(&format!("first bad commit {culprit} commit 5\n")),
+		"{stdout}"
+	);
+
+	let measurements: Vec<_> = stderr.lines().filter(|line| line.starts_with("swole: [")).collect();
+	assert_eq!(measurements.len(), 7, "{stderr}");
+	// The endpoints and three midpoints reuse their results. Only confirmation launches jobs.
+	for line in &measurements[..5] {
+		assert!(line.starts_with("swole: [reused] "), "{stderr}");
+	}
+	for line in &measurements[5..] {
+		assert!(line.starts_with("swole: [1/1] "), "{stderr}");
+	}
 }
