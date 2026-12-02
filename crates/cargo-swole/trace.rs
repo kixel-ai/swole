@@ -405,6 +405,12 @@ unsafe fn read_at(
 	let mut opened_path = [0u8; PATH_MAX];
 	let opened = opened.map(|fd| (fd, fd_path(fd, &mut opened_path).unwrap_or_default()));
 	let by_fd = empty_path && path.is_empty();
+	// Linux ignores AT_EMPTY_PATH on a nonempty stat path. Keep it only when it selected an fd.
+	let flags = if !path.is_empty() && matches!(call, Call::Fstatat | Call::Statx) {
+		flags & !AT_EMPTY_PATH
+	} else {
+		flags
+	};
 	let mut buf = [0u8; PATH_MAX];
 	if !by_fd && (path.is_empty() || path.first() == Some(&b'/')) {
 		return record_in(measured, call, result, flags, &[path], detail, opened);

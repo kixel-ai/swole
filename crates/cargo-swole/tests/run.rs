@@ -2551,7 +2551,17 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 fn links() -> u64 {
-	fs::metadata("fixture.bin").unwrap().nlink()
+	let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+	let mut statx = std::mem::MaybeUninit::<libc::statx>::zeroed();
+	let path = c"fixture.bin";
+	// SAFETY: the path is NUL-terminated and both output buffers are writable.
+	unsafe {
+		assert_eq!(libc::fstatat(libc::AT_FDCWD, path.as_ptr(), stat.as_mut_ptr(), libc::AT_EMPTY_PATH), 0);
+		assert_eq!(libc::statx(libc::AT_FDCWD, path.as_ptr(), libc::AT_EMPTY_PATH, libc::STATX_NLINK, statx.as_mut_ptr()), 0);
+		let links = stat.assume_init().st_nlink;
+		assert_eq!(links, u64::from(statx.assume_init().stx_nlink));
+		links
+	}
 }
 fn descriptor_links() -> u64 {
 	File::open("descriptor-link").unwrap().metadata().unwrap().nlink()
