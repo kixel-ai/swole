@@ -164,12 +164,12 @@ atomic add, and the first links the counter into the harness's list, lock-free, 
 allocates nothing and costs a few nanoseconds; add once a call rather than in a hot loop, since
 under `bench` the add is in the time and under `sim` in the instructions, alike on both sides.
 
-The benchmark fails, naming the counter, on a second counter of a name another took, and on an add
-while no call is measured: in setup, a `before` or `after` step, between samples, in the drop of
-what the call returned, or from a thread that outlived its call. swole sees whether a call is
-being measured, not which: a late add that lands while a later call is measured counts toward that
-call, so a worker's count is best gathered by the call itself, such as from the worker's stats
-before and after it.
+The benchmark fails, naming the counter, if the measurement's total exceeds `u64::MAX`, if a
+second counter takes the same name, or if an add lands while no call is measured: in setup, a
+`before` or `after` step, between samples, in the drop of what the call returned, or from a thread
+that outlived its call. A late add that lands while a later call is measured counts toward that
+call, so gather a worker's count in the call itself, such as from the worker's stats before and
+after it.
 
 ## Names
 

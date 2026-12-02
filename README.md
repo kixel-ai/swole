@@ -920,7 +920,8 @@ The harness prints only the counters a call or sample added to, so a counter add
 path counts as zero in each run or sample of that side that lacks it. `--out` holds each
 as `<counter> (<fingerprint>)` beside the headline, with the
 [environment's hash](#what-a-benchmark-reads) where the headline's has it, unit `count`, a sampled
-one's or `bench`'s with its `lower_value` and `upper_value`.
+one's or `bench`'s with its `lower_value` and `upper_value`. `sim` and `quick` fail if any recorded
+count reaches `9,000,000,000,000,000`, the limit for reporting exact counts.
 
 ## Diagnostics
 
