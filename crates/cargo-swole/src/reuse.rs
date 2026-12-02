@@ -122,6 +122,14 @@ fn cgroup() -> Option<PathBuf> {
 	}
 }
 
+fn cgroup_quota(scope: &Path) -> Option<String> {
+	let path = scope.join("cpu.max");
+	if !path.metadata().ok()?.is_file() {
+		return None;
+	}
+	hash_file(&path).ok().map(|hash| format!("file {hash}"))
+}
+
 /// Where std's CPU quota probe is linked into this executable.
 struct QuotaProbe {
 	entry: u64,
@@ -232,6 +240,8 @@ pub(crate) struct Reuse {
 	/// dataset observe it once. Only a lookup uses it: a kept result is observed after its run.
 	observed: Mutex<BTreeMap<(String, bool), Result<String, String>>>,
 	cgroup: Option<PathBuf>,
+	/// A new scope's quota file can be as young as the run, so compare its bytes across the run.
+	cgroup_quota: Option<String>,
 	quota_probes: Mutex<BTreeMap<PathBuf, Option<QuotaProbe>>>,
 	/// When the run began, before which every input a result is kept for must have been written.
 	started: SystemTime,
@@ -302,6 +312,7 @@ impl Reuse {
 		if let Err(e) = prune(&dir) {
 			eprintln!("swole: results are not pruned: {e}");
 		}
+		let cgroup = cgroup();
 		Ok(Some(Self {
 			dir,
 			mode: counter.mode().name(),
@@ -312,7 +323,8 @@ impl Reuse {
 			binaries: Mutex::default(),
 			libraries: Mutex::default(),
 			observed: Mutex::default(),
-			cgroup: cgroup(),
+			cgroup_quota: cgroup.as_deref().and_then(cgroup_quota),
+			cgroup,
 			quota_probes: Mutex::default(),
 			started: SystemTime::now(),
 		}))
@@ -559,10 +571,15 @@ impl Reuse {
 			if !found {
 				return Err(format!("{} changed while it ran", entry.path));
 			}
-			// Observed only now, so an input written since the run began may not be what it read. The
-			// filesystem stamps a write with a clock that lags a few milliseconds.
-			if entry.errno == 0 && !(scoped && entry.controllers()) && self.recent(path) {
-				return Err(format!("{} was written as the run began", entry.path));
+			// Compare a new scope's quota to the snapshot from before measurement. Ordinary files
+			// observed only now cannot have been written since the run began.
+			if entry.errno == 0 {
+				if scoped && !entry.controllers() && self.cgroup_quota.as_ref() != Some(&seen) {
+					return Err("the benchmark's cgroup CPU quota changed while it ran".to_owned());
+				}
+				if !scoped && self.recent(path) {
+					return Err(format!("{} was written as the run began", entry.path));
+				}
 			}
 			files.push(json!([line, seen, scoped]));
 		}
@@ -1154,7 +1171,8 @@ mod tests {
 		}
 		let stat = entry(&format!("statx 0 {}", controllers(&old).display()));
 		let open = entry(&format!("open 0 {} flags=0x80000", quota(&old).display()));
-		let kept = open.observe_scoped(Some(&old)).unwrap();
+		let kept = cgroup_quota(&old).unwrap();
+		assert_eq!(open.observe_scoped(Some(&old)).unwrap(), kept);
 		std::fs::remove_dir_all(&old).unwrap();
 		assert_eq!(stat.observe().unwrap(), "error 2");
 		assert_eq!(stat.observe_scoped(Some(&new)).unwrap(), "present");
