@@ -514,6 +514,9 @@ fn counts_allocations_as_a_global_allocator_does() {
 	for name in ["vec", "boxes", "string", "aligned", "arged[8]"] {
 		assert_eq!(allocs(&side(name)).0[4], 0, "{name}");
 	}
+	// Build inputs can give a clean benchmark an environment hash of its own.
+	let clean = &report["benchmarks"][format!("{file}arged[8]")];
+	assert!(clean["variables"].is_null() && clean["files"].is_null(), "{clean}");
 	for name in ["vec", "boxes", "string", "aligned", "grown", "dropped"] {
 		let count = allocs(&side(name)).0[0];
 		assert!(count > 0, "{name}");
@@ -2247,6 +2250,29 @@ fn absent(found: &bool) -> bool {
 	std::hint::black_box(*found)
 }
 
+fn heap_fixture() -> Vec<u8> {
+	let size = if std::env::var_os("SWOLE_HEAP").is_some() {
+		std::fs::read_to_string("heap-size.txt").unwrap().parse().unwrap()
+	} else {
+		0
+	};
+	vec![0; size]
+}
+
+#[swole::bench(setup = heap_fixture)]
+fn heap_only(input: &[u8]) -> usize {
+	std::hint::black_box(input).len()
+}
+
+fn heap_connection() -> bool {
+	std::env::var_os("SWOLE_HEAP").is_some() && std::os::unix::net::UnixDatagram::unbound().is_ok()
+}
+
+#[swole::bench(setup = heap_connection)]
+fn heap_socket(opened: &bool) -> bool {
+	std::hint::black_box(*opened)
+}
+
 fn child() -> bool {
 	std::process::Command::new("true").status().unwrap().success()
 }
@@ -2281,6 +2307,41 @@ fn main() {
 "#,
 	)
 	.unwrap();
+	let size = repo.join("a/heap-size.txt");
+	std::fs::write(&size, "128").unwrap();
+	let heap_name = "a/benches/more.rs::heap_only";
+	let heap = |args: &[&str]| reusing(&repo, &cache, "sim", &[], args, &[heap_name]);
+	let setup_bytes = |report: &str| {
+		let report: serde_json::Value = serde_json::from_str(report).unwrap();
+		report["benchmarks"][heap_name]["head"]["setup_bytes"]["value"]
+			.as_i64()
+			.unwrap()
+	};
+	let (_, err, cold) = heap(&[]);
+	assert!(reuse_line(&err).starts_with("0 of 1"), "{err}");
+	let (_, err, warm) = heap(&[]);
+	assert!(reuse_line(&err).starts_with("1 of 1"), "{err}");
+	assert_eq!(setup_bytes(&cold), 128);
+	assert_eq!(setup_bytes(&warm), 128);
+	std::fs::write(&size, "512").unwrap();
+	let (_, err, after_edit) = heap(&[]);
+	let (_, _, fresh) = heap(&["--no-cache"]);
+	assert_eq!(setup_bytes(&fresh), 512);
+	assert_eq!(setup_bytes(&after_edit), setup_bytes(&fresh), "{err}");
+	assert!(
+		reuse_line(&err).starts_with("0 of 1") && err.contains("heap-size.txt changed"),
+		"{err}"
+	);
+
+	let heap_socket = || reusing(&repo, &cache, "sim", &[], &[], &["a/benches/more.rs::heap_socket"]);
+	heap_socket();
+	let (_, err, _) = heap_socket();
+	assert!(
+		reuse_line(&err).starts_with("0 of 1")
+			&& err.contains("it called socket, whose output swole cannot observe again"),
+		"{err}"
+	);
+
 	let names = [
 		"a/benches/e.rs::branch",
 		"a/benches/e.rs::file",

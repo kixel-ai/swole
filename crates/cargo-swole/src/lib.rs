@@ -1467,7 +1467,12 @@ fn run(
 								},
 							};
 							match heap::measure(job, pass, found.throughput, &dir) {
-								Ok(allocs) => found.allocs = Some(allocs),
+								Ok((allocs, trace)) => {
+									found.allocs = Some(allocs);
+									if let Some(trace) = trace {
+										found.inputs.extend(&trace);
+									}
+								}
 								Err(err) => result = Err(err),
 							}
 						}

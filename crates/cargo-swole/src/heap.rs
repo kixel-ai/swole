@@ -8,7 +8,7 @@ use std::process::Stdio;
 
 use serde_json::{Map, Value};
 
-use crate::{Job, Measure, SAMPLES, perf};
+use crate::{Job, Measure, SAMPLES, inputs, perf};
 
 /// The variable that has a harness target count its benchmark's allocations.
 const HEAP: &str = "SWOLE_HEAP";
@@ -93,27 +93,35 @@ pub struct Pass<'a> {
 	pub cpus: Option<&'a [usize]>,
 }
 
-/// Counts `job`'s benchmark's allocations as `pass` launches, each run's output under `dir`. Each
-/// run must declare `throughput` as the process that timed or counted the benchmark did, since
-/// the allocations are divided by what that one declared.
+/// Counts `job`'s benchmark's allocations and traces its inputs when shimmed, with each run's
+/// output under `dir`. Each run must declare the same `throughput` as the process that timed or
+/// counted the benchmark, since the allocations are divided by what that one declared.
 pub fn measure(
 	job: &Job,
 	pass: Pass,
 	throughput: Option<crate::metrics::Throughput>,
 	dir: &Path,
-) -> Result<Allocs, String> {
+) -> Result<(Allocs, Option<inputs::Trace>), String> {
 	let name = job.expect.as_deref().expect("a harness job names its benchmark");
 	let mut runs = Vec::new();
+	let mut trace: Option<inputs::Trace> = None;
 	for run in 1..=SAMPLES {
 		let dir = dir.join(format!("heap-{run}"));
-		let (counted, threaded) = match once(job, pass, throughput, &dir, name)? {
+		let (record, read) = once(job, pass, throughput, &dir, name)?;
+		if let Some(read) = read {
+			match &mut trace {
+				Some(trace) => trace.extend(&read),
+				None => trace = Some(read),
+			}
+		}
+		let (counted, threaded) = match record {
 			Record::Counted(counted, threaded) => (counted, threaded),
 			Record::Bypassed => {
 				eprintln!(
 					"swole: {name}'s global allocator never reaches swole's allocation interposer, as one that maps \
 					 memory of its own or a static malloc does, so it has no allocation counts"
 				);
-				return Ok(Allocs::Bypassed);
+				return Ok((Allocs::Bypassed, trace));
 			}
 		};
 		runs.push(counted);
@@ -122,7 +130,7 @@ pub fn measure(
 			break;
 		}
 	}
-	Ok(Allocs::Counted(measures(&runs)))
+	Ok((Allocs::Counted(measures(&runs)), trace))
 }
 
 /// What a harness target said of a benchmark's allocations.
@@ -141,7 +149,7 @@ fn once(
 	throughput: Option<crate::metrics::Throughput>,
 	dir: &Path,
 	name: &str,
-) -> Result<Record, String> {
+) -> Result<(Record, Option<inputs::Trace>), String> {
 	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	let file = |name: &str| {
 		std::fs::File::create(dir.join(name)).map_err(|e| format!("cannot create {}: {e}", dir.join(name).display()))
@@ -155,15 +163,22 @@ fn once(
 	if let Some(cpus) = pass.cpus {
 		perf::pin_command(&mut command, cpus);
 	}
+	if pass.padded {
+		command.env(inputs::DIR, dir);
+	} else {
+		command.env_remove(inputs::DIR);
+	}
 	let env = crate::environment(&command, pass.library, &job.label, pass.padded)?;
-	let status = command
+	let mut child = command
 		.env_clear()
 		.envs(env)
 		.stdin(Stdio::null())
 		.stdout(file("stdout")?)
 		.stderr(file("stderr")?)
-		.status()
+		.spawn()
 		.map_err(|e| format!("cannot run {}: {e}", job.label))?;
+	let pid = child.id().to_string();
+	let status = child.wait().map_err(|e| format!("cannot run {}: {e}", job.label))?;
 	if !status.success() {
 		return Err(format!(
 			"{} failed counting allocations ({status}){}; its output is in {}",
@@ -183,10 +198,15 @@ fn once(
 	}
 	let record =
 		parse(&stdout, name).map_err(|err| format!("{}: {err}; its output is in {}", job.label, dir.display()))?;
-	let Record::Counted(counted, _) = record else {
-		return Ok(record);
+	let record = match record {
+		Record::Counted(counted, _) => Record::Counted(counted, perf::threads(&stdout).contains(name)),
+		Record::Bypassed => Record::Bypassed,
 	};
-	Ok(Record::Counted(counted, perf::threads(&stdout).contains(name)))
+	let trace = pass
+		.padded
+		.then(|| inputs::Trace::read(dir, &[&pid], &job.label))
+		.transpose()?;
+	Ok((record, trace))
 }
 
 /// What a harness target's `stdout` says the interposer counted of `name`; whether another thread
