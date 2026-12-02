@@ -21,7 +21,7 @@ const SAMPLED: f64 = 0.05;
 /// Each observation must be within this factor of the curve in either direction. This leaves
 /// room for cache-tier and allocation steps while rejecting sweeps with a different shape.
 const MAX_RATIO: f64 = 1.5;
-/// How many times `shared` narrows its search for a growth, each to two thirds of the range.
+/// How many times a ternary search narrows its interval, each to two thirds of the range.
 const SEARCH: usize = 100;
 
 /// What a sweep's measure grows as with its size `n`, from the least to the most, so a greater
@@ -73,65 +73,103 @@ enum Fit {
 	Unfitted,
 }
 
-/// BIC of the curve of `class` with the smallest worst log error, if it meets the ratio bound.
+/// The bracket where a monotone predicate flips from true to false.
+fn bisect(mut lo: f64, mut hi: f64, in_left: impl Fn(f64) -> bool) -> (f64, f64) {
+	for _ in 0..f64::MANTISSA_DIGITS {
+		let mid = lo.midpoint(hi);
+		if in_left(mid) {
+			lo = mid;
+		} else {
+			hi = mid;
+		}
+	}
+	(lo, hi)
+}
+
+/// The lowest value of a quasiconvex error over a closed interval.
+fn minimize(mut lo: f64, mut hi: f64, error: impl Fn(f64) -> f64) -> f64 {
+	for _ in 0..SEARCH {
+		let (x, y) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+		if error(x) <= error(y) {
+			hi = y;
+		} else {
+			lo = x;
+		}
+	}
+	error(lo.midpoint(hi))
+}
+
+/// BIC of the best squared log error attainable within the ratio bound.
 fn score(points: &[(f64, f64)], floor: f64, class: Class) -> Option<f64> {
 	let logs: Vec<_> = points.iter().map(|&(n, y)| (class.log_shape(n), y.ln())).collect();
-	// Write the curve as scale · (setup + shape). Its log residuals before scaling are
-	// ln(setup + shape) − ln(measure). Centering their range gives the best scale.
-	let residuals = |setup: Option<f64>| {
+	// A ratio on the boundary can round outward when computed with logarithms.
+	let limit = MAX_RATIO.ln() + f64::EPSILON.sqrt();
+	let m = points.len() as f64;
+	let bic = |rss: f64, free: f64| m * (rss / m).max(floor.ln_1p().powi(2)).ln() + free * m.ln();
+
+	// Write the curve as scale · (setup + shape). In log space the scale is an additive shift.
+	let residuals = |log_setup: Option<f64>| {
 		logs.iter().map(move |&(shape, measure)| {
-			let log_prediction = setup.map_or(shape, |setup| shape.max(setup) + (-(shape - setup).abs()).exp().ln_1p());
+			let log_prediction =
+				log_setup.map_or(shape, |setup| shape.max(setup) + (-(shape - setup).abs()).exp().ln_1p());
 			log_prediction - measure
 		})
 	};
-	let envelope = |setup| {
-		let mut least = f64::INFINITY;
-		let mut most = f64::NEG_INFINITY;
+	let squared_error = |log_setup| {
+		let (least, most, sum) = residuals(log_setup)
+			.fold((f64::INFINITY, f64::NEG_INFINITY, 0.0), |(least, most, sum), r| {
+				(least.min(r), most.max(r), sum + r)
+			});
+		// Subtract the mean residual, constrained by the scale that keeps each error in bounds.
+		let center = (sum / m).max(most - limit).min(least + limit);
+		residuals(log_setup).map(|r| (r - center).powi(2)).sum::<f64>()
+	};
+	let spread = |log_setup| {
+		let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
 		let (mut rise, mut fall) = (0.0f64, 0.0f64);
-		for r in residuals(setup) {
+		for r in residuals(log_setup) {
 			rise = rise.max(r - least);
 			fall = fall.max(most - r);
 			least = least.min(r);
 			most = most.max(r);
 		}
-		((least, most), (rise, fall))
+		(rise, fall)
 	};
-	let (_, (rise, fall)) = envelope(None);
-	let setup = if class == Class::Constant || rise <= fall {
-		None
-	} else {
-		// For any pair ordered by size, more setup shrinks the difference in log predictions.
-		// The largest residual rise therefore falls and the largest fall rises. The worst
-		// residual after scaling is half their maximum, minimized where they meet.
-		// At each end, the smaller term is below float precision at every size.
-		let precision = -f64::EPSILON.ln();
-		let mut lo = logs.first()?.0 - precision;
-		let mut hi = logs.last()?.0 + precision;
-		let (_, (rise, fall)) = envelope(Some(hi));
-		if rise > fall {
-			// The optimum is the constant limit.
-			return None;
-		}
-		for _ in 0..f64::MANTISSA_DIGITS {
-			let mid = lo.midpoint(hi);
-			let (_, (rise, fall)) = envelope(Some(mid));
-			if rise > fall {
-				lo = mid;
-			} else {
-				hi = mid;
-			}
-		}
-		Some(lo.midpoint(hi))
-	};
-	let ((least, most), _) = envelope(setup);
-	if (most - least) * 0.5 > MAX_RATIO.ln() {
-		return None;
+
+	let (rise, fall) = spread(None);
+	let pure = (rise.max(fall) <= 2.0 * limit).then(|| bic(squared_error(None), 1.0));
+	if class == Class::Constant {
+		return pure;
 	}
-	let center = least.midpoint(most);
-	let rss = residuals(setup).map(|r| (r - center).powi(2)).sum::<f64>();
-	let m = points.len() as f64;
-	let free = if setup.is_some() { 2.0 } else { 1.0 };
-	Some(m * (rss / m).max(floor.ln_1p().powi(2)).ln() + free * m.ln())
+
+	// A scale fits when the log residuals span at most twice the bound. In size order,
+	// adding setup reduces all rises and increases all falls, bracketing all feasible setups.
+	let precision = -f64::EPSILON.ln();
+	let lo = logs.first()?.0 - precision;
+	let hi = logs.last()?.0 + precision;
+	let too_much_rise = |setup| spread(Some(setup)).0 > 2.0 * limit;
+	let too_much_fall = |setup| spread(Some(setup)).1 > 2.0 * limit;
+	if too_much_fall(lo) || too_much_rise(hi) {
+		return pure;
+	}
+	let lo = if too_much_rise(lo) {
+		bisect(lo, hi, too_much_rise).1
+	} else {
+		lo
+	};
+	if too_much_fall(lo) {
+		return pure;
+	}
+	let hi = if too_much_fall(hi) {
+		bisect(lo, hi, |setup| !too_much_fall(setup)).0
+	} else {
+		hi
+	};
+	// Squared log error is convex in the prediction within the ratio bound. Interpolating
+	// any two feasible curves stays feasible and spans their setup-to-growth ratios, so
+	// the best error at each ratio is quasiconvex.
+	let with_setup = bic(minimize(lo, hi, |setup| squared_error(Some(setup))), 2.0);
+	Some(pure.map_or(with_setup, |pure| pure.min(with_setup)))
 }
 
 /// The simplest accepted class within the score margin, or unfitted. None means the observations
@@ -193,19 +231,8 @@ fn shared(before: &[(f64, f64)], after: &[(f64, f64)], floor: f64, class: Class)
 	let (sb, sa) = (sums(before), sums(after));
 	let worst = |b: f64| error(before, sb, b).max(error(after, sa, b));
 	// A growth past twice the largest count misses its own largest size by far more than any floor.
-	let (mut lo, mut hi) = (
-		0.0,
-		2.0 * before.iter().chain(after).map(|&(_, y)| y).fold(0.0, f64::max),
-	);
-	for _ in 0..SEARCH {
-		let (x, y) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
-		if worst(x) <= worst(y) {
-			hi = y;
-		} else {
-			lo = x;
-		}
-	}
-	worst((lo + hi) / 2.0) <= floor
+	let hi = 2.0 * before.iter().chain(after).map(|&(_, y)| y).fold(0.0, f64::max);
+	minimize(0.0, hi, worst) <= floor
 }
 
 /// The measures a sweep fits, as the name each is shown by and the names a benchmark may count
@@ -280,10 +307,11 @@ fn noise(sampled: bool) -> f64 {
 }
 
 fn shown(fit: Fit, sampled: bool) -> String {
-	match fit {
-		Fit::Class(class) => format!("{}{}", if sampled { crate::metrics::SAMPLED } else { "" }, class.name()),
-		Fit::Unfitted => "unfitted".to_owned(),
-	}
+	let name = match fit {
+		Fit::Class(class) => class.name(),
+		Fit::Unfitted => "unfitted",
+	};
+	format!("{}{name}", if sampled { crate::metrics::SAMPLED } else { "" })
 }
 
 /// Each sweep of numeric `args` cases, as a Markdown table. Paired sweeps show class changes and
@@ -465,7 +493,7 @@ mod tests {
 		for scale in [1e-200, 1.0, 1e200] {
 			for direction in [1, -1] {
 				let points = |ratio: f64| [(1.0, scale), (10.0, scale), (100.0, scale * ratio.powi(direction))];
-				assert!(score(&points(2.2), EXACT, Class::Constant).is_some());
+				assert!(score(&points(2.25), EXACT, Class::Constant).is_some());
 				assert!(score(&points(2.3), EXACT, Class::Constant).is_none());
 			}
 		}
@@ -496,6 +524,13 @@ mod tests {
 	fn prefers_the_simpler_class_for_a_flat_sweep_with_noise() {
 		let flat = [(10.0, 1000.0), (100.0, 1004.0), (1000.0, 998.0), (10_000.0, 1001.0)];
 		assert_eq!(fit(&flat, EXACT), Some(Fit::Class(Class::Constant)));
+	}
+
+	#[test]
+	fn a_small_outlier_in_a_flat_sweep_does_not_suggest_growth() {
+		let points =
+			[1.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0].map(|n| (n, if n == 1.0 { 966.0 } else { 1000.0 }));
+		assert_eq!(fit(&points, EXACT), Some(Fit::Class(Class::Constant)));
 	}
 
 	fn measures(cases: &[(&str, f64)], name: &str) -> BTreeMap<String, Vec<Measure>> {
@@ -566,6 +601,8 @@ mod tests {
 				"{out}"
 			);
 		}
+		let sampled = measures(&[("scan[1]", 100.0), ("scan[10]", 10.0), ("scan[100]", 1.0)], "time");
+		assert!(table(None, &sampled).ends_with("| scan | time | ~unfitted | 3 |\n"));
 	}
 
 	#[test]

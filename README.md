@@ -988,7 +988,7 @@ instructions, estimated cycles (`sim`), allocations (`alloc_count`), and under `
 time to its size `n` as a constant beside `O(1)`, `O(log n)`, `O(n)`, `O(n log n)`, or `O(n²)`
 growth. Predictions must be within a factor of 1.5 of every observation in either direction.
 If no class meets that bound, the sweep is `unfitted`. Among accepted classes, BIC scores
-squared log errors and the simplest class within 2 of the best wins. A count that varies
+the best squared log error within the bound and the simplest class within 2 of the best wins. A count that varies
 between runs, and every wall-clock time, is sampled (`~`) and fits against 5% noise instead
 of 1%. A measure that is zero at any size has no class, since no ratio of it is defined,
 and neither has a time a benchmark returns itself.
