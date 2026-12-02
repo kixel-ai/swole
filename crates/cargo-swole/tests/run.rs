@@ -1155,6 +1155,65 @@ fn package(repo: &Path, name: &str, bench: &str, needs: &[&str]) {
 	.unwrap();
 }
 
+#[test]
+fn sim_rejects_counts_for_another_benchmark() {
+	let dir = scratch("sim-mismatched-names");
+	package(&dir, "fixture", "x", &[]);
+	let repo = dir.join("fixture");
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	let source = repo.join("benches/x.rs");
+	std::fs::write(
+		&source,
+		r#"
+#[swole::bench]
+fn spin() -> u64 { std::hint::black_box(42) }
+
+fn main() {
+	let list_other = std::env::var_os("SWOLE_TEST_LIST_OTHER").is_some();
+	if list_other && std::env::var_os("SWOLE_LIST").is_some() {
+		println!("Checked: other");
+		return;
+	}
+	swole::main();
+	if !list_other {
+		println!("swole recorded 1 turns unmeasured");
+	}
+}
+"#,
+	)
+	.unwrap();
+	for (list_other, reason) in [
+		(
+			true,
+			"other should measure itself alone, but measured [benches/x.rs::spin]",
+		),
+		(
+			false,
+			"recorded counts of unmeasured, which Valgrind counted nothing of",
+		),
+	] {
+		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		if list_other {
+			command.env("SWOLE_TEST_LIST_OTHER", "1");
+		} else {
+			command.env_remove("SWOLE_TEST_LIST_OTHER");
+		}
+		let out = command
+			.args(["sim", "--no-cache"])
+			.current_dir(&repo)
+			.env("CARGO_TARGET_DIR", dir.join("target"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.output()
+			.unwrap();
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success() && err.contains(reason), "{err}");
+	}
+}
+
 /// The library of a package whose benchmark calls `encode` and `decode`, the second spending
 /// `rounds` on each call, neither inlined.
 fn codec(rounds: u64) -> String {

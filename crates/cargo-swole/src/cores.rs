@@ -663,21 +663,9 @@ fn recover(sys: &Path, core: &[usize], journal: &Path) -> Result<(), String> {
 		Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
 		Err(e) => return Err(read(e)),
 	};
-	if owner != euid {
-		eprintln!(
-			"swole: another user's swole run was killed with core {}'s governor changed, which its journal {} \
-			 records and that user's next run restores",
-			core[0],
-			journal.display()
-		);
+	let Some(mut file) = owned_journal(journal, core[0], owner, euid)? else {
 		return Ok(());
-	}
-	// Whoever owns the lease directory may swap the journal since, so the opened file must still be
-	// the run's own.
-	let mut file = File::open(journal).map_err(read)?;
-	if file.metadata().map_err(read)?.uid() != euid {
-		return Err(format!("{} changed owner while swole read it", journal.display()));
-	}
+	};
 	let mut record = String::new();
 	std::io::Read::read_to_string(&mut file, &mut record).map_err(read)?;
 	// A policy shared with another core is one tuning never changes, as another run may time there.
@@ -720,6 +708,28 @@ fn recover(sys: &Path, core: &[usize], journal: &Path) -> Result<(), String> {
 		Err(err) => eprintln!("swole: a killed swole run left a cpufreq policy changed, and {err}"),
 	}
 	Ok(())
+}
+
+/// Opens a journal only for the user who owned it at lookup and still owns the opened file.
+fn owned_journal(journal: &Path, cpu: usize, owner: u32, euid: u32) -> Result<Option<File>, String> {
+	use std::os::unix::fs::MetadataExt;
+	let read = |e: std::io::Error| format!("cannot read {}: {e}", journal.display());
+	if owner != euid {
+		eprintln!(
+			"swole: another user's swole run was killed with core {}'s governor changed, which its journal {} \
+			 records and that user's next run restores",
+			cpu,
+			journal.display()
+		);
+		return Ok(None);
+	}
+	// Whoever owns the lease directory may swap the journal since, so the opened file must still be
+	// the run's own.
+	let file = File::open(journal).map_err(read)?;
+	if file.metadata().map_err(read)?.uid() != euid {
+		return Err(format!("{} changed owner while swole read it", journal.display()));
+	}
+	Ok(Some(file))
 }
 
 /// Sets `performance` on every cpufreq policy of `core`, recording in `journal` what each held
@@ -1209,6 +1219,61 @@ mod tests {
 			("powersave".into(), "powersave".into())
 		);
 		assert!(!leases.join("core1.restore").exists());
+	}
+
+	#[test]
+	fn journal_ownership_is_checked_before_and_after_open() {
+		use std::os::unix::fs::MetadataExt;
+
+		let path = scratch("journal-owner").join("core0.restore");
+		std::fs::write(&path, "").unwrap();
+		let owner = std::fs::symlink_metadata(&path).unwrap().uid();
+		let other = owner ^ 1;
+		// Model a lookup that reported the run's UID, followed by opening our real file.
+		let err = owned_journal(&path, 0, other, other).unwrap_err();
+		assert!(err.contains("changed owner"), "{err}");
+		// Once lookup reports another owner even an inaccessible path must be skipped.
+		std::fs::remove_file(&path).unwrap();
+		assert!(owned_journal(&path, 0, owner, other).unwrap().is_none());
+	}
+
+	#[test]
+	fn termination_restores_the_leased_governor() {
+		use std::os::unix::process::ExitStatusExt;
+		const CHILD: &str = "SWOLE_TEST_SIGNAL_LEASE";
+		if let Some(dir) = std::env::var_os(CHILD) {
+			let dir = Path::new(&dir);
+			let sys = dir.join("cpu");
+			let _lease = reserve_in(&sys, &dir.join("leases"), &[0]).unwrap();
+			assert_eq!(governor(&sys, 0), PERFORMANCE);
+			assert!(dir.join("leases/core0.restore").is_file());
+			unsafe extern "C" {
+				fn raise(signal: i32) -> i32;
+			}
+			// SAFETY: SIGTERM is delivered to this test's subprocess.
+			unsafe { raise(15) };
+			panic!("SIGTERM returned");
+		}
+		let dir = scratch("signal-restore");
+		// A regular file retains trailing bytes on a short write, unlike sysfs.
+		let sys = sys(&dir, 1, 1, "conservative");
+		let out = std::process::Command::new(std::env::current_exe().unwrap())
+			.args([
+				"--exact",
+				"cores::tests::termination_restores_the_leased_governor",
+				"--nocapture",
+			])
+			.env(CHILD, &dir)
+			.output()
+			.unwrap();
+		assert_eq!(
+			out.status.signal(),
+			Some(15),
+			"{}",
+			String::from_utf8_lossy(&out.stderr)
+		);
+		assert_eq!(governor(&sys, 0), "conservative");
+		assert!(!dir.join("leases/core0.restore").exists());
 	}
 
 	#[test]
