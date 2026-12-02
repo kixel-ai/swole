@@ -2400,6 +2400,8 @@ fn reuses_counts_until_observed_metadata_or_access_changes() {
 	let package = repo.join("a");
 	let file = package.join("fixture.bin");
 	std::fs::set_permissions(&file, Permissions::from_mode(0o700)).unwrap();
+	std::fs::copy(&file, package.join("same-contents")).unwrap();
+	symlink("fixture.bin", package.join("descriptor-link")).unwrap();
 	symlink("fixture.bin", package.join("link")).unwrap();
 	std::fs::create_dir(package.join("directory")).unwrap();
 	let mut master = -1;
@@ -2427,7 +2429,8 @@ fn reuses_counts_until_observed_metadata_or_access_changes() {
 	std::fs::write(&manifest, text + "\n[[bench]]\nname = \"more\"\nharness = false\n").unwrap();
 	std::fs::write(
 		package.join("benches/more.rs"),
-		r#"use std::fs::{self, OpenOptions};
+		r#"use std::fs::{self, File, OpenOptions};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 unsafe extern "C" {
@@ -2439,6 +2442,9 @@ unsafe extern "C" {
 
 fn links() -> u64 {
 	fs::metadata("fixture.bin").unwrap().nlink()
+}
+fn descriptor_links() -> u64 {
+	File::open("descriptor-link").unwrap().metadata().unwrap().nlink()
 }
 fn path_only() -> u64 {
 	OpenOptions::new().read(true).custom_flags(0o10400000).open("link")
@@ -2462,6 +2468,11 @@ fn link_executable() -> u64 {
 	// SAFETY: the path is a C string; AT_SYMLINK_NOFOLLOW tests the link itself.
 	u64::from(unsafe { c_faccessat(-100, c"link".as_ptr(), 1, 0x100) } == 0)
 }
+fn descriptor_executable() -> u64 {
+	let file = OpenOptions::new().read(true).custom_flags(0o10000000).open("fixture.bin").unwrap();
+	// SAFETY: the descriptor is open, and AT_EMPTY_PATH applies the check to it directly.
+	u64::from(unsafe { c_faccessat(file.as_raw_fd(), c"".as_ptr(), 1, 0x1000) } == 0)
+}
 
 macro_rules! case {
 	($name:ident, $setup:ident) => {
@@ -2474,12 +2485,14 @@ macro_rules! case {
 	};
 }
 case!(file, links);
+case!(descriptor_file, descriptor_links);
 case!(symlink, path_only);
 case!(directory, directory_mode);
 case!(device, device_mode);
 case!(access, executable);
 case!(faccessat, effective_executable);
 case!(access_link_only, link_executable);
+case!(descriptor_access, descriptor_executable);
 
 fn main() {
 	swole::main();
@@ -2490,6 +2503,8 @@ fn main() {
 	let names = [
 		"a/benches/more.rs::access",
 		"a/benches/more.rs::access_link_only",
+		"a/benches/more.rs::descriptor_access",
+		"a/benches/more.rs::descriptor_file",
 		"a/benches/more.rs::device",
 		"a/benches/more.rs::directory",
 		"a/benches/more.rs::faccessat",
@@ -2498,9 +2513,9 @@ fn main() {
 	];
 	let sim = |args: &[&str]| reusing(&repo, &cache, "sim", &[], args, &names);
 	let (cold, err, _) = sim(&[]);
-	assert!(reuse_line(&err).starts_with("0 of 7"), "{err}");
+	assert!(reuse_line(&err).starts_with("0 of 9"), "{err}");
 	let (warm, err, _) = sim(&[]);
-	assert!(reuse_line(&err).starts_with("7 of 7"), "{err}");
+	assert!(reuse_line(&err).starts_with("8 of 9"), "{err}");
 	assert_eq!(warm, cold);
 
 	std::fs::hard_link(&file, package.join("hard-link")).unwrap();
@@ -2508,14 +2523,22 @@ fn main() {
 	slave.write_all(b"hello").unwrap();
 	assert_ne!(slave.metadata().unwrap().mtime(), 0);
 	let (updated, err, report) = sim(&[]);
-	assert!(reuse_line(&err).starts_with("6 of 7"), "{err}");
+	assert!(reuse_line(&err).starts_with("6 of 9"), "{err}");
 	assert_ne!(updated, warm);
+	let (fresh, _, fresh_report) = sim(&["--no-cache"]);
+	assert_eq!((updated, report), (fresh, fresh_report));
+
+	std::fs::remove_file(package.join("descriptor-link")).unwrap();
+	symlink("same-contents", package.join("descriptor-link")).unwrap();
+	let (updated, err, report) = sim(&[]);
+	assert!(reuse_line(&err).starts_with("7 of 9"), "{err}");
 	let (fresh, _, fresh_report) = sim(&["--no-cache"]);
 	assert_eq!((updated, report), (fresh, fresh_report));
 
 	std::fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
 	let (updated, err, report) = sim(&[]);
-	assert!(reuse_line(&err).starts_with("4 of 7"), "{err}");
+	assert!(reuse_line(&err).starts_with("5 of 9"), "{err}");
+	assert!(report.contains("fixture.bin mode=1 flags=0x1000"), "{report}");
 	let (fresh, _, fresh_report) = sim(&["--no-cache"]);
 	assert_eq!((updated, report), (fresh, fresh_report));
 }

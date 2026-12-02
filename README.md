@@ -295,7 +295,7 @@ The path hash has three limits, each a read that can change a count while the ha
   unseen.
 
 The preload records each path a process opens, stats, lists, or resolves (`open`, `openat`,
-`fopen`, `opendir`, `fdopendir`, `stat`, `lstat`, `fstatat`, `statx`, `readlink`,
+`fopen`, `opendir`, `fdopendir`, `stat`, `lstat`, `fstat`, `fstatat`, `statx`, `readlink`,
 `readlinkat`, `access`, `faccessat`, and `realpath`, with their `64` and fortified forms), with
 the error it found, if any, and a link's target, relative to the directory swole runs in when
 under it; a process's look at itself, under
@@ -390,12 +390,17 @@ changed` or `the variable X changed`. A result depends on:
 - its launch: arguments, working directory, and the variables swole's harness, Cargo, and
   CodSpeed set, which [what a benchmark reads](#what-a-benchmark-reads) leaves out of its trace;
 - everything its processes read in setup, traced as that section says, as observed again: each
-  variable's value, a file's contents, a directory's members, a path's metadata (type,
-  permissions, owner, and for a file its size and modification time), a link's target, and a
-  path that was missing.
+  variable's value, a file's contents, a directory's members, a path's metadata, a link's target,
+  a path that was missing, and the success or error of each replayed `access` or `faccessat`
+  permission check. Permission checks on open descriptors trigger a fresh measurement.
 
-What swole cannot observe again is never kept: a path opened for writing, a device or other file
-that is not a regular one, a path the trace could not resolve, a read by a call it does not know,
+Regular file and symlink stats compare their metadata except access time, including the inode,
+link count, change time, and extended `statx` fields. Directory stats compare identity and
+permissions. Device node stats also compare the device number, so ordinary terminal I/O preserves
+cache hits.
+
+What swole cannot observe again is never kept: a path opened for writing, the contents of a device
+or another special file, a path the trace could not resolve, a read by a call it does not know,
 an input written as the run began, a setup that started a process or opened a socket (the
 preload records `fork`, `posix_spawn`, `system`, `popen`, and `socket`, so a child that loads no
 preload counts too). A benchmark beside which other threads ran, or that read anything in a

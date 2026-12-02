@@ -27,6 +27,7 @@ const DIR: &[u8] = b"SWOLE_INPUTS\0";
 
 const AT_FDCWD: c_int = -100;
 const AT_EMPTY_PATH: c_int = 0x1000;
+const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
 const O_WRONLY: c_int = 1;
 const O_CREAT: c_int = 0o100;
 const O_TRUNC: c_int = 0o1000;
@@ -48,6 +49,7 @@ enum Call {
 	Getdents,
 	Stat,
 	Lstat,
+	Fstat,
 	Fstatat,
 	Statx,
 	Readlink,
@@ -63,7 +65,7 @@ enum Call {
 }
 
 /// The name each [`Call`] goes by in the trace.
-const NAMES: [&[u8]; 23] = [
+const NAMES: [&[u8]; 24] = [
 	b"getenv",
 	b"secure_getenv",
 	b"open",
@@ -75,6 +77,7 @@ const NAMES: [&[u8]; 23] = [
 	b"getdents64",
 	b"stat",
 	b"lstat",
+	b"fstat",
 	b"fstatat",
 	b"statx",
 	b"readlink",
@@ -290,7 +293,7 @@ fn fd_path(fd: c_int, buf: &mut [u8; PATH_MAX]) -> Option<&[u8]> {
 	let read = real_readlink();
 	// SAFETY: `link` is NUL-terminated, and `buf` holds PATH_MAX writable bytes.
 	let len = unsafe { read(link.as_ptr().cast(), buf.as_mut_ptr().cast(), PATH_MAX) };
-	if fd < 0 || len <= 0 {
+	if fd < 0 || len <= 0 || len as usize == buf.len() {
 		return None;
 	}
 	buf.get(..len as usize)
@@ -311,22 +314,29 @@ fn decimal(mut n: u32, digits: &mut [u8; 10]) -> &[u8] {
 }
 
 /// Records `call`'s read of `path`, relative to `dir` when not absolute: the process's working
-/// directory for [`AT_FDCWD`], or the directory open as `dir`, so every recorded path is absolute.
+/// directory for [`AT_FDCWD`], or the path open as `dir` for an empty-path or relative lookup.
 ///
 /// # Safety
 ///
 /// `path` is a NUL-terminated string, or null.
 unsafe fn read_at(call: Call, dir: c_int, path: *const c_char, result: i32, flags: c_int, detail: &[u8]) {
-	if path.is_null() {
-		return;
-	}
-	// SAFETY: the caller hands a C string.
-	let path = unsafe { bytes(path) };
+	let empty_path = matches!(call, Call::Faccessat | Call::Fstat | Call::Fstatat | Call::Statx)
+		&& flags & AT_EMPTY_PATH != 0;
+	let path = if path.is_null() {
+		if !empty_path {
+			return;
+		}
+		b""
+	} else {
+		// SAFETY: when not null, the caller hands a C string.
+		unsafe { bytes(path) }
+	};
+	let by_fd = empty_path && path.is_empty();
 	let mut buf = [0u8; PATH_MAX];
-	if path.is_empty() || path.first() == Some(&b'/') {
+	if !by_fd && (path.is_empty() || path.first() == Some(&b'/')) {
 		return record(call, result, flags, &[path], detail);
 	}
-	let base: &[u8] = if dir == AT_FDCWD {
+	let base: &[u8] = if dir == AT_FDCWD && !matches!(call, Call::Fstat) {
 		let getcwd = real_getcwd();
 		// SAFETY: `buf` holds PATH_MAX writable bytes.
 		if unsafe { getcwd(buf.as_mut_ptr().cast(), PATH_MAX) }.is_null() {
@@ -338,7 +348,18 @@ unsafe fn read_at(call: Call, dir: c_int, path: *const c_char, result: i32, flag
 	} else {
 		fd_path(dir, &mut buf).unwrap_or(b"?")
 	};
-	record(call, result, flags, &[base, b"/", path], detail)
+	if by_fd {
+		let name = if base.first() == Some(&b'/') { base } else { b"?" };
+		// The descriptor already names the final object, which can itself be a symlink.
+		let flags = if matches!(call, Call::Faccessat) {
+			flags
+		} else {
+			flags | AT_SYMLINK_NOFOLLOW
+		};
+		record(call, result, flags, &[name], detail)
+	} else {
+		record(call, result, flags, &[base, b"/", path], detail)
+	}
 }
 
 /// What a read's call found: the error it failed with, `errno` as it returned, or 0.
@@ -381,8 +402,10 @@ type Readdir = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 type Dirfd = unsafe extern "C" fn(*mut c_void) -> c_int;
 type Getdents = unsafe extern "C" fn(c_int, *mut c_void, usize) -> isize;
 type Stat = unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int;
+type Fstat = unsafe extern "C" fn(c_int, *mut c_void) -> c_int;
 type Fstatat = unsafe extern "C" fn(c_int, *const c_char, *mut c_void, c_int) -> c_int;
 type Xstat = unsafe extern "C" fn(c_int, *const c_char, *mut c_void) -> c_int;
+type Fxstat = unsafe extern "C" fn(c_int, c_int, *mut c_void) -> c_int;
 type Fxstatat = unsafe extern "C" fn(c_int, c_int, *const c_char, *mut c_void, c_int) -> c_int;
 type Statx = unsafe extern "C" fn(c_int, *const c_char, c_int, c_uint, *mut c_void) -> c_int;
 type Readlink = unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> isize;
@@ -429,12 +452,16 @@ reals! {
 	real_stat64 = "stat64" @ "GLIBC_2.33": Stat;
 	real_lstat = "lstat" @ "GLIBC_2.33": Stat;
 	real_lstat64 = "lstat64" @ "GLIBC_2.33": Stat;
+	real_fstat = "fstat" @ "GLIBC_2.33": Fstat;
+	real_fstat64 = "fstat64" @ "GLIBC_2.33": Fstat;
 	real_fstatat = "fstatat" @ "GLIBC_2.33": Fstatat;
 	real_fstatat64 = "fstatat64" @ "GLIBC_2.33": Fstatat;
 	real_xstat = "__xstat": Xstat;
 	real_xstat64 = "__xstat64": Xstat;
 	real_lxstat = "__lxstat": Xstat;
 	real_lxstat64 = "__lxstat64": Xstat;
+	real_fxstat = "__fxstat": Fxstat;
+	real_fxstat64 = "__fxstat64": Fxstat;
 	real_fxstatat = "__fxstatat": Fxstatat;
 	real_fxstatat64 = "__fxstatat64": Fxstatat;
 	real_statx = "statx": Statx;
@@ -588,20 +615,15 @@ by_path! {
 	canonicalize_file_name(path: *const c_char) -> *mut c_void = real_canonicalize, Realpath, AT_FDCWD, path, 0, b"", null;
 }
 
-/// Defines the stats relative to a directory, which with `AT_EMPTY_PATH` and an empty path stat
-/// an open descriptor instead, as `fstat` does, a read of no path.
+/// Defines the stats on a descriptor or on a path relative to one.
 macro_rules! stat_at {
-	($($name:ident($($arg:ident: $ty:ty),*) = $real:ident, $call:ident, $dir:ident, $path:ident, $flags:ident, $detail:expr;)*) => {$(
+	($($name:ident($($arg:ident: $ty:ty),*) = $real:ident, $call:ident, $dir:ident, $path:expr, $flags:expr, $detail:expr;)*) => {$(
 		#[unsafe(no_mangle)]
 		pub unsafe extern "C" fn $name($($arg: $ty),*) -> c_int {
 			// SAFETY: the caller's arguments, as it passed them.
 			let out = unsafe { $real()($($arg),*) };
-			// SAFETY: when not null, the caller hands a C string.
-			if $path.is_null() || ($flags & AT_EMPTY_PATH != 0 && unsafe { *$path } == 0) {
-				return out;
-			}
 			let saved = errno();
-			// SAFETY: as above.
+			// SAFETY: the path is the caller's C string, or null for descriptor stats.
 			unsafe { read_at(Call::$call, $dir, $path, result(out < 0, saved), $flags, $detail) };
 			set_errno(saved);
 			out
@@ -610,6 +632,10 @@ macro_rules! stat_at {
 }
 
 stat_at! {
+	fstat(fd: c_int, buf: *mut c_void) = real_fstat, Fstat, fd, core::ptr::null(), AT_EMPTY_PATH, b"";
+	fstat64(fd: c_int, buf: *mut c_void) = real_fstat64, Fstat, fd, core::ptr::null(), AT_EMPTY_PATH, b"";
+	__fxstat(ver: c_int, fd: c_int, buf: *mut c_void) = real_fxstat, Fstat, fd, core::ptr::null(), AT_EMPTY_PATH, b"";
+	__fxstat64(ver: c_int, fd: c_int, buf: *mut c_void) = real_fxstat64, Fstat, fd, core::ptr::null(), AT_EMPTY_PATH, b"";
 	fstatat(dir: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) = real_fstatat, Fstatat, dir, path, flags, b"";
 	fstatat64(dir: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) = real_fstatat64, Fstatat, dir, path, flags, b"";
 	__fxstatat(ver: c_int, dir: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) = real_fxstatat, Fstatat, dir, path, flags, b"";

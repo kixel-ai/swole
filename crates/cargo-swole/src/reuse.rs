@@ -611,6 +611,7 @@ const O_NOFOLLOW: i32 = 0o400_000;
 const O_TRUNC: i32 = 0o1000;
 const O_PATH: i32 = 0o10_000_000;
 const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+const AT_EMPTY_PATH: i32 = 0x1000;
 
 /// One path a trace names (inputs.rs), as it recorded it.
 pub(crate) struct Entry {
@@ -698,7 +699,7 @@ impl Entry {
 			"fopen" if self.mode.as_deref().is_some_and(|mode| !mode.contains(['w', 'a', '+'])) => Look::Contents,
 			"open" | "openat" | "fopen" => return Err(format!("{at} was opened for writing")),
 			"opendir" | "fdopendir" | "readdir" | "getdents64" => Look::Members,
-			"lstat" => Look::Metadata { follow: false },
+			"lstat" | "fstat" => Look::Metadata { follow: false },
 			"stat" => Look::Metadata { follow: true },
 			"fstatat" => Look::Metadata {
 				follow: self.flags & AT_SYMLINK_NOFOLLOW == 0,
@@ -708,6 +709,11 @@ impl Entry {
 					.mask
 					.ok_or_else(|| format!("the statx mask for {at} was not recorded"))?,
 			},
+			"faccessat" if self.flags & AT_EMPTY_PATH != 0 => {
+				return Err(format!(
+					"swole cannot replay a permission check on the descriptor for {at}"
+				));
+			}
 			"access" | "faccessat" => Look::Access {
 				mode: self
 					.mode
@@ -735,6 +741,12 @@ impl Entry {
 		if !path.is_absolute() || self.path.contains('\u{fffd}') {
 			return Err(format!("{} is a path swole could not resolve", self.path));
 		}
+		if matches!(self.call.as_str(), "fstat" | "fstatat" | "statx")
+			&& self.flags & AT_EMPTY_PATH != 0
+			&& self.path.ends_with(" (deleted)")
+		{
+			return Err(format!("{} could not be replayed through a path", self.path));
+		}
 		let look = self.look()?;
 		let read = |e: std::io::Error| format!("cannot read {}: {e}", self.path);
 		let failed = |e: &std::io::Error| format!("error {}", e.raw_os_error().unwrap_or(-1));
@@ -756,7 +768,9 @@ impl Entry {
 		}
 		match look {
 			Look::Contents if meta.is_file() => match hash_file(path) {
-				Ok(hash) => Ok(format!("file {hash}")),
+				// A later descriptor stat is named by the opened file's path. A symlink
+				// retargeted to identical contents must not validate the old descriptor's stat.
+				Ok(hash) => Ok(format!("file {} {} {hash}", meta.dev(), meta.ino())),
 				Err(e) if e.raw_os_error().is_some() => Ok(failed(&e)),
 				Err(e) => Err(read(e)),
 			},
@@ -775,7 +789,7 @@ impl Entry {
 						hash.field(name.as_bytes());
 						hash.field(kind.as_bytes());
 					}
-					Ok(format!("members {}", hash.finish()))
+					Ok(format!("members {} {} {}", meta.dev(), meta.ino(), hash.finish()))
 				}
 				Err(e) => Ok(failed(&e)),
 			},
