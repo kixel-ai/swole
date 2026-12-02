@@ -295,14 +295,19 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
 /// Every measure of every benchmark a run took, as JSON: what `--report` writes.
 pub struct Report(Value);
 
+/// The base commit in a comparison report, with its fingerprint and host when they differ.
+pub struct ReportBase<'a> {
+	pub commit: &'a str,
+	pub host: Option<(&'a str, &'a str)>,
+}
+
 impl Report {
 	/// A report of a `mode` run under `fingerprint`, whose host `describe`s itself so, against the
 	/// commit `base` when it has one, of each benchmark's measures by side.
 	pub fn new(
 		mode: crate::Mode,
-		fingerprint: &str,
-		host: &str,
-		base: Option<&str>,
+		(fingerprint, host): (&str, &str),
+		base: Option<ReportBase<'_>>,
 		benchmarks: BTreeMap<String, Map<String, Value>>,
 	) -> Self {
 		let mut report = json!({
@@ -313,7 +318,11 @@ impl Report {
 			"benchmarks": benchmarks,
 		});
 		if let Some(base) = base {
-			report["base"] = base.into();
+			report["base"] = base.commit.into();
+			if let Some((fingerprint, host)) = base.host {
+				report["base_fingerprint"] = fingerprint.into();
+				report["base_host"] = json!(host.lines().collect::<Vec<_>>());
+			}
 		}
 		Self(report)
 	}
@@ -402,7 +411,8 @@ pub fn report(
 		}
 		benchmarks.insert(name.clone(), entry);
 	}
-	Report::new(counter.mode(), &counts.fingerprint, &counts.host, sha, benchmarks)
+	let base = sha.map(|commit| ReportBase { commit, host: None });
+	Report::new(counter.mode(), (&counts.fingerprint, &counts.host), base, benchmarks)
 }
 
 /// The size in bytes of the `.text` of the executable a benchmark ran on each side, as a report

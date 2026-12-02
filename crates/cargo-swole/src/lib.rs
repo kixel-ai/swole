@@ -1019,7 +1019,9 @@ pub(crate) fn measure_jobs(
 			continue;
 		}
 		let found = measured.next().expect("run measured each job it was given");
-		if let (Some(reuse), Some(plan), [one]) = (&reuse, plan, found.as_slice()) {
+		if let (Some(reuse), Some(plan), [one]) = (&reuse, plan, found.as_slice())
+			&& one.heap_input_error.is_none()
+		{
 			match reuse.prepare(&plan, job, one) {
 				Ok(prepared) => kept.push(prepared),
 				Err(because) => unkept.entry(because).or_default().push(one.name.clone()),
@@ -1168,7 +1170,6 @@ pub(crate) fn measure_jobs(
 		counts.environment = environment;
 		(counts.fingerprint, counts.host) = resolved;
 	}
-	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
 	let mut allocs: BTreeMap<String, Vec<Measure>> = BTreeMap::new();
 	// The crates of the workspace's own code, which a site of its allocations names first.
 	let own = if valgrind && options.programs.is_empty() {
@@ -1176,7 +1177,9 @@ pub(crate) fn measure_jobs(
 	} else {
 		BTreeSet::new()
 	};
+	let mut invalid_heap_inputs = Vec::new();
 	for found in first.into_iter().flatten() {
+		invalid_heap_inputs.extend(found.heap_input_error);
 		if let Some(heap::Allocs::Counted(measures)) = found.allocs {
 			// Where a call's allocations came from must add up to what the allocation pass counted of
 			// the same call, as a count no other thread moved repeats; sites that do not are left out,
@@ -1263,6 +1266,10 @@ pub(crate) fn measure_jobs(
 			unpinned.join("\n")
 		));
 	}
+	if !invalid_heap_inputs.is_empty() {
+		return Err(invalid_heap_inputs.join("\n"));
+	}
+	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
 	if let Some(wanted) = &options.benchmarks {
 		if strict {
 			let absent = absent(wanted, |name| counts.counts.contains_key(name), options.allow_missing)?;
@@ -1469,7 +1476,13 @@ fn run(
 								},
 							};
 							match heap::measure(job, pass, found.throughput, &dir) {
-								Ok(allocs) => found.allocs = Some(allocs),
+								Ok(measurement) => {
+									found.allocs = Some(measurement.allocs);
+									found.heap_input_error = measurement.input_error;
+									if let Some(trace) = measurement.trace {
+										found.inputs.extend_observations(&trace);
+									}
+								}
 								Err(err) => result = Err(err),
 							}
 						}
@@ -1600,6 +1613,8 @@ struct Found {
 	throughput: Option<metrics::Throughput>,
 	/// What its allocation pass found, when the round ran one.
 	allocs: Option<heap::Allocs>,
+	/// Why its exact allocation counts cannot be trusted.
+	heap_input_error: Option<String>,
 	/// The self cost of each function that ran, when Callgrind profiled it.
 	functions: callgrind::Functions,
 	/// The stacks its allocations came from, when Callgrind profiled it.
@@ -1802,6 +1817,7 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 		details,
 		throughput: throughput.flatten(),
 		allocs: None,
+		heap_input_error: None,
 		functions: callgrind::Functions::new(),
 		stacks: sites::Stacks::new(),
 		inputs: trace,
@@ -1944,6 +1960,7 @@ fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str) -> Measured {
 			libc: loader.as_ref().map(|loader| loader.libc.clone()),
 			details,
 			allocs: None,
+			heap_input_error: None,
 			functions: benchmark.functions,
 			stacks: benchmark.stacks,
 			inputs: inputs::Trace::default(),
