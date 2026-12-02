@@ -69,11 +69,8 @@ fn stamp(meta: &std::fs::Metadata) -> String {
 }
 
 impl Opened {
-	pub(crate) fn hashes(&self, outside: &[&Path]) -> bool {
-		self.stamp != "path"
-			&& !self.pseudo()
-			&& !launch_path(&self.resolved)
-			&& !outside.iter().any(|root| self.resolved.starts_with(root))
+	pub(crate) fn hashes(&self, roots: &Roots) -> bool {
+		self.stamp != "path" && !self.pseudo() && !roots.owns(&self.resolved)
 	}
 
 	/// Some virtual devices can block and CPU speeds change between reads.
@@ -189,36 +186,68 @@ fn landing(path: &str) -> PathBuf {
 	clean
 }
 
-/// Whether `path` belongs to the run or the build, not the host, so no series may name it: the
-/// Nix store, whose paths name the shell's derivations; the temporary directories, whose files a
-/// setup names afresh each run; another process's `/proc/<pid>`; and the cgroup hierarchy,
-/// whose slice and scope the launch picked, such as the `quest-gate-<uuid>.scope` that
-/// `std::thread::available_parallelism` reads `cpu.max` under.
-fn launch_path(path: &Path) -> bool {
-	static TEMP_ROOTS: std::sync::OnceLock<BTreeSet<PathBuf>> = std::sync::OnceLock::new();
-	let temps = TEMP_ROOTS.get_or_init(|| {
-		let mut roots = BTreeSet::from([
+/// Locations owned by a particular benchmark launch and its build. Build roots carry
+/// location-independent names so two checkout or build aliases cannot trade fixture digests.
+pub(crate) struct Roots<'a> {
+	owned: &'a BTreeMap<PathBuf, String>,
+	checkout: &'a Path,
+	temps: BTreeSet<PathBuf>,
+}
+
+impl<'a> Roots<'a> {
+	pub(crate) fn new(owned: &'a BTreeMap<PathBuf, String>, checkout: &'a Path, temp: &Path) -> Self {
+		let mut temps = BTreeSet::from([
 			PathBuf::from("/tmp"),
 			PathBuf::from("/var/tmp"),
 			PathBuf::from("/dev/shm"),
-			std::env::temp_dir(),
+			temp.to_owned(),
 		]);
-		roots.extend(
-			roots
+		temps.extend(
+			temps
 				.iter()
 				.filter_map(|root| root.canonicalize().ok())
 				.collect::<Vec<_>>(),
 		);
-		roots
-	});
-	path.starts_with("/nix/store")
-		|| path.starts_with("/sys/fs/cgroup")
-		|| temps.iter().any(|dir| path.starts_with(dir))
-		|| path
-			.strip_prefix("/proc")
-			.ok()
-			.and_then(|rest| rest.components().next())
-			.is_some_and(|pid| pid.as_os_str().as_encoded_bytes().iter().all(u8::is_ascii_digit))
+		Self { owned, checkout, temps }
+	}
+
+	fn launch(&self, path: &Path) -> bool {
+		path.starts_with("/nix/store")
+			|| path.starts_with("/sys/fs/cgroup")
+			|| self.temps.iter().any(|root| path.starts_with(root))
+			|| path
+				.strip_prefix("/proc")
+				.ok()
+				.and_then(|rest| rest.components().next())
+				.is_some_and(|pid| pid.as_os_str().as_encoded_bytes().iter().all(u8::is_ascii_digit))
+	}
+
+	fn owns(&self, path: &Path) -> bool {
+		path.starts_with(self.checkout) || self.launch(path) || self.owned.keys().any(|root| path.starts_with(root))
+	}
+
+	fn alias(&self, path: &Path) -> Option<String> {
+		let owned = self
+			.owned
+			.iter()
+			.rev()
+			.find(|(root, _)| path.starts_with(root))
+			.map(|(root, label)| (root.as_path(), label.as_str()))
+			.or_else(|| path.starts_with(self.checkout).then_some((self.checkout, "checkout")));
+		if let Some((root, label)) = owned {
+			// A checkout may itself live in /tmp, or the job may put TMPDIR inside its
+			// checkout. Only the more specific location describes this alias.
+			if self
+				.temps
+				.iter()
+				.any(|temp| temp.starts_with(root) && path.starts_with(temp))
+			{
+				return None;
+			}
+			return Some(format!("{label}/{}", path.strip_prefix(root).ok()?.display()));
+		}
+		(!self.launch(path)).then(|| path.display().to_string())
+	}
 }
 
 /// A field as the preload escapes it, every byte but printable ASCII as `\xNN`.
@@ -424,8 +453,7 @@ impl Trace {
 	}
 
 	/// Each host path read and the verified contents of regular files opened for reading.
-	pub fn host(&self, outside: &[&Path], exact: bool) -> Result<BTreeSet<String>, String> {
-		let ours = |path: &Path| launch_path(path) || outside.iter().any(|root| path.starts_with(root));
+	pub fn host(&self, roots: &Roots, exact: bool) -> Result<BTreeSet<String>, String> {
 		let mut host: BTreeSet<_> = self
 			.files
 			.iter()
@@ -444,7 +472,7 @@ impl Trace {
 				};
 				// Nor is the process's own `/proc/self` link, whose target is its pid. Reuse still
 				// sees it in `files`.
-				if ours(&path)
+				if roots.owns(&path)
 					|| path == Path::new("/proc/self")
 					|| path == Path::new("/proc/thread-self")
 					|| ["fork", "posix_spawn", "posix_spawnp", "system", "popen", "socket"]
@@ -458,7 +486,7 @@ impl Trace {
 				if let Some(target) = entry.target.filter(|target| {
 					// A relative target is relative to its link's directory.
 					let linked = Path::new(&entry.path).parent().unwrap_or(Path::new("/")).join(target);
-					!ours(&landing(&linked.to_string_lossy()))
+					!roots.owns(&landing(&linked.to_string_lossy()))
 				}) {
 					host += &format!(" -> {target}");
 				}
@@ -467,19 +495,15 @@ impl Trace {
 			.collect();
 		for opened in self.opened.values().flatten() {
 			let path = &opened.resolved;
-			if ours(path) {
+			if roots.owns(path) {
 				continue;
 			}
 			let mut entry = format!("{} 0 {}", opened.call, path.display());
-			if opened.hashes(outside) {
-				if opened.requested != *path {
-					// A checkout's mount point varies across runs. Keep the spelling within it
-					// so swapping two fixture links changes the binding of each digest.
-					let requested = outside
-						.iter()
-						.find_map(|root| opened.requested.strip_prefix(root).ok())
-						.unwrap_or(&opened.requested);
-					entry += &format!(" opened-as={}", requested.display());
+			if opened.hashes(roots) {
+				if opened.requested != *path
+					&& let Some(alias) = roots.alias(&opened.requested)
+				{
+					entry += &format!(" opened-as={alias}");
 				}
 				match opened.digest() {
 					Ok(hash) => entry += &format!(" digest={hash}"),
@@ -597,7 +621,7 @@ pub struct Units {
 	dirs: BTreeSet<PathBuf>,
 	/// Each package's directory, where `CARGO_MANIFEST_DIR` points a benchmark at its fixtures:
 	/// a path dependency beside the workspace, or a registry or git source under Cargo's home.
-	packages: BTreeSet<PathBuf>,
+	packages: BTreeMap<PathBuf, String>,
 }
 
 impl Units {
@@ -617,7 +641,19 @@ impl Units {
 					.as_str()
 					.and_then(|path| Path::new(path).parent())
 				{
-					self.packages.insert(dir.to_owned());
+					// Cargo's path package ID includes the checkout location before the fragment.
+					let label = if let Some(id) = package.strip_prefix("path+") {
+						let (source, version) = id.rsplit_once('#').unwrap_or((id, ""));
+						let name = source.rsplit('/').next().unwrap_or(source);
+						if version.contains('@') {
+							version.to_owned()
+						} else {
+							format!("{name}@{version}")
+						}
+					} else {
+						package.clone()
+					};
+					self.packages.insert(dir.to_owned(), format!("package/{label}"));
 				}
 				for name in filenames.iter().filter_map(Value::as_str) {
 					if let Some(dir) = Path::new(name).parent()
@@ -661,14 +697,33 @@ impl Units {
 	/// The directories the build owns: those it wrote its units under, each the one above a `deps`
 	/// directory (the profile's, holding its `build` scripts' `OUT_DIR`s and `examples` too,
 	/// wherever Cargo put it), and its packages', each also as it resolves through a symlink.
-	pub fn outputs(&self) -> BTreeSet<PathBuf> {
-		self.dirs
-			.iter()
-			.filter_map(|dir| dir.parent())
-			.chain(self.packages.iter().map(PathBuf::as_path))
-			.flat_map(|dir| [Some(dir.to_owned()), dir.canonicalize().ok()])
-			.flatten()
-			.collect()
+	pub fn outputs(&self) -> BTreeMap<PathBuf, String> {
+		let profiles: Vec<_> = self.dirs.iter().filter_map(|dir| dir.parent()).collect();
+		// Native and cross profiles share Cargo's output tree. Strip the shared host prefix
+		// while retaining, for example, release and aarch64-unknown-linux-gnu/release.
+		let parent = profiles.first().and_then(|p| p.parent()).and_then(|p| {
+			p.ancestors()
+				.find(|root| profiles.iter().all(|profile| profile.starts_with(root)))
+		});
+		let mut roots = self.packages.clone();
+		for &profile in &profiles {
+			let name = profile.file_name().map(Path::new).unwrap_or(profile);
+			let relative = if profiles
+				.iter()
+				.any(|&other| other != profile && other.file_name() == profile.file_name())
+			{
+				parent.and_then(|root| profile.strip_prefix(root).ok()).unwrap_or(name)
+			} else {
+				name
+			};
+			roots.insert(profile.to_owned(), format!("profile/{}", relative.display()));
+		}
+		for (root, label) in roots.clone() {
+			if let Ok(real) = root.canonicalize() {
+				roots.insert(real, label);
+			}
+		}
+		roots
 	}
 
 	/// Each variable a build script told Cargo it reruns on, but those Cargo gives every script
@@ -926,7 +981,8 @@ mod tests {
 				 end\n",
 			)
 			.unwrap();
-		let outside = [Path::new("/my work"), Path::new("/build/release")];
+		let dirs = BTreeMap::from([(PathBuf::from("/build/release"), "profile/release".to_owned())]);
+		let outside = Roots::new(&dirs, Path::new("/my work"), &std::env::temp_dir());
 		// The call, errno, and a link's target a host owns; no mode, flags, or contents.
 		assert_eq!(
 			trace.host(&outside, true).unwrap(),
@@ -946,7 +1002,16 @@ mod tests {
 			let mut trace = Trace::default();
 			trace.parse(&format!("{lines}end\n")).unwrap();
 			Env {
-				host: trace.host(&[Path::new("/a"), Path::new("/b")], true).unwrap(),
+				host: trace
+					.host(
+						&Roots::new(
+							&BTreeMap::from([(PathBuf::from("/b"), "build".to_owned())]),
+							Path::new("/a"),
+							&std::env::temp_dir(),
+						),
+						true,
+					)
+					.unwrap(),
 				..Env::default()
 			}
 		};
@@ -997,13 +1062,37 @@ mod tests {
 	}
 
 	#[test]
+	fn distinguishes_build_aliases_and_omits_launch_aliases() {
+		let owned = BTreeMap::from([(PathBuf::from("/build/release"), "profile/release".to_owned())]);
+		let roots = Roots::new(&owned, Path::new("/tmp/checkout"), Path::new("/tmp/checkout/scratch"));
+		assert_eq!(
+			roots.alias(Path::new("/build/release/input")).as_deref(),
+			Some("profile/release/input")
+		);
+		assert_eq!(
+			roots.alias(Path::new("/tmp/checkout/input")).as_deref(),
+			Some("checkout/input")
+		);
+		assert_eq!(roots.alias(Path::new("/tmp/checkout/scratch/run-123/input")), None);
+		assert_eq!(roots.alias(Path::new("/tmp/run-123/input")), None);
+	}
+
+	#[test]
 	fn verifies_allocation_opens_according_to_the_allocation_pass() {
 		let mut allocations = Trace::default();
 		allocations.parse("setup open 0 0 /gone  /gone unknown\nend\n").unwrap();
 		for exact in [false, true] {
 			let mut counts = Trace::default();
 			counts.extend_observations(&allocations, Some(exact));
-			assert_eq!(counts.host(&[], !exact).is_err(), exact);
+			assert_eq!(
+				counts
+					.host(
+						&Roots::new(&BTreeMap::new(), Path::new("/checkout"), &std::env::temp_dir()),
+						!exact
+					)
+					.is_err(),
+				exact
+			);
 		}
 	}
 
@@ -1122,7 +1211,7 @@ mod tests {
 				.unwrap();
 		}
 		assert_eq!(
-			units.outputs(),
+			units.outputs().into_keys().collect::<BTreeSet<_>>(),
 			BTreeSet::from([PathBuf::from("/t/x/release"), PathBuf::from("/ext/target/debug")])
 		);
 		// A package's directory, wherever it is, is the build's too.
@@ -1132,7 +1221,7 @@ mod tests {
 				"manifest_path": "/home/u/foo/Cargo.toml",
 			}))
 			.unwrap();
-		assert!(units.outputs().contains(Path::new("/home/u/foo")));
+		assert!(units.outputs().contains_key(Path::new("/home/u/foo")));
 	}
 
 	#[test]

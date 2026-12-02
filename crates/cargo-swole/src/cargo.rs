@@ -629,10 +629,10 @@ fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 	let (targets, mut read, rustflags) = build(dir, args, &workspace)?;
 	let canonical = workspace.canonicalize().unwrap_or_else(|_| workspace.clone());
 	// The whole checkout, not only the workspace: a nested one reads its repository's fixtures.
+	read.owned.insert(canonical.clone(), "workspace".to_owned());
 	if let Some(repo) = canonical.ancestors().find(|dir| dir.join(".git").exists()) {
-		read.owned.insert(repo.to_owned());
+		read.owned.insert(repo.to_owned(), "checkout".to_owned());
 	}
-	read.owned.insert(canonical);
 	if targets.is_empty() {
 		eprintln!("swole: cargo built no benchmark target");
 		return Ok(Discovered {
@@ -1412,7 +1412,7 @@ struct Read {
 	/// Each directory whose paths belong to the checkout or the build, not the host: the
 	/// workspace's root, whichever directory swole runs in, and what [`inputs::Units::outputs`]
 	/// names.
-	owned: BTreeSet<PathBuf>,
+	owned: BTreeMap<PathBuf, String>,
 }
 
 /// What `target` is written with and the benchmarks it runs, as it names them when nothing

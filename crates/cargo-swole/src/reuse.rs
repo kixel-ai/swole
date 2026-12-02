@@ -405,7 +405,7 @@ impl Reuse {
 			}
 		}
 		let found = decode(&record["found"]).map_err(|why| format!("{}: {why}; delete it", plan.file.display()))?;
-		let outside = job.owned_paths(dir);
+		let outside = job.input_roots(dir);
 		if let Some(opened) = found
 			.inputs
 			.opened

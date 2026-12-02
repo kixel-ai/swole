@@ -432,17 +432,20 @@ pub(crate) struct Job {
 	/// Each variable its build read, as [`inputs::Units::env`] names it.
 	build: BTreeSet<String>,
 	/// Each directory whose paths belong to the checkout or the build, not the host.
-	owned: BTreeSet<PathBuf>,
+	owned: BTreeMap<PathBuf, String>,
 	/// The rustflags the host gave its build, which its count depends on, none for a program
 	/// built elsewhere.
 	rustflags: fingerprint::HostFlags,
 }
 
 impl Job {
-	fn owned_paths<'a>(&'a self, dir: &'a Path) -> Vec<&'a Path> {
-		std::iter::once(dir)
-			.chain(self.owned.iter().map(PathBuf::as_path))
-			.collect()
+	fn input_roots<'a>(&'a self, dir: &'a Path) -> inputs::Roots<'a> {
+		let temp = match self.command.get_envs().find(|(key, _)| *key == "TMPDIR") {
+			Some((_, value)) => PathBuf::from(value.unwrap_or(OsStr::new("/tmp"))),
+			None => std::env::temp_dir(),
+		};
+		let temp = self.command.get_current_dir().unwrap_or(dir).join(temp);
+		inputs::Roots::new(&self.owned, dir, &temp)
 	}
 
 	/// Whether swole's harness runs it with `SWOLE_BENCH` naming its benchmark, which then says
@@ -922,7 +925,7 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 				expect: None,
 				codspeed: false,
 				build: BTreeSet::new(),
-				owned: BTreeSet::new(),
+				owned: BTreeMap::new(),
 				rustflags: fingerprint::HostFlags::default(),
 			})
 			.collect()
@@ -1237,7 +1240,7 @@ pub(crate) fn measure_jobs(
 				unwatched.push(name.clone());
 			}
 			let build = &job.build;
-			let outside = job.owned_paths(dir);
+			let outside = job.input_roots(dir);
 			counts.files.insert(name.clone(), trace.files(dir));
 			let host = trace
 				.host(&outside, taken.len() == 1)
