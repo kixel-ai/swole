@@ -4,6 +4,7 @@
 
 #![cfg(unix)]
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -21,46 +22,55 @@ fn succeeded(out: &Output) {
 	);
 }
 
-/// The time a `metrics.json` records, beside each benchmark's allocations where the host counts
-/// them, and the file.
-fn read(path: &Path) -> (String, Value) {
+/// A `metrics.json` with timing series and allocation series where the host counts them.
+fn read(path: &Path) -> Value {
 	let metrics: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
 	let units = metrics["units"].as_object().unwrap();
-	let (measure, unit) = units.iter().find(|(name, _)| name.starts_with("time (")).unwrap();
-	let others: Vec<&str> = units
-		.keys()
-		.filter(|name| *name != measure)
-		.map(|name| name.split(" (").next().unwrap())
-		.collect();
-	let others: Vec<&str> = others.into_iter().filter(|name| *name != "spins").collect();
+	let mut others = BTreeSet::new();
+	for (series, unit) in units {
+		let (name, fingerprint) = series.split_once(" (").unwrap();
+		assert!(
+			fingerprint.starts_with(&format!("{}-", std::env::consts::ARCH)),
+			"{series}"
+		);
+		match name {
+			"time" => assert_eq!(unit, "ns"),
+			"spins" => (),
+			_ => {
+				others.insert(name);
+			}
+		}
+	}
 	assert!(
 		others.is_empty()
 			|| others
-				== [
+				== BTreeSet::from([
 					"alloc_bytes",
 					"alloc_count",
 					"peak_live_bytes",
 					"retained_bytes",
 					"setup_bytes"
-				],
+				]),
 		"{others:?}"
 	);
-	assert_eq!(unit, "ns");
-	assert!(
-		measure.starts_with(&format!("time ({}-", std::env::consts::ARCH)),
-		"{measure}"
-	);
-	(measure.clone(), metrics)
+	metrics
 }
 
 /// Each benchmark's time in a sample, a bare value: a time of one side has no interval.
-fn times(sample: &Value, measure: &str) -> Vec<(String, f64)> {
+fn times(sample: &Value) -> Vec<(String, f64)> {
 	sample["metrics"]
 		.as_object()
 		.unwrap()
 		.iter()
 		.map(|(name, measures)| {
-			let time = measures[measure].as_object().unwrap();
+			let mut times = measures
+				.as_object()
+				.unwrap()
+				.iter()
+				.filter(|(series, _)| series.starts_with("time ("));
+			let (_, time) = times.next().unwrap_or_else(|| panic!("{name}: {measures}"));
+			assert!(times.next().is_none(), "{name}: {measures}");
+			let time = time.as_object().unwrap();
 			assert_eq!(time.len(), 1, "{name}: {time:?}");
 			let value = time["value"].as_f64().unwrap();
 			assert!(value > 0.0, "{name}: {value}");
@@ -98,11 +108,11 @@ fn times_each_harness_benchmark() {
 		"--all-details".as_ref(),
 	]);
 	succeeded(&out);
-	let (measure, metrics) = read(&dir.join("metrics.json"));
+	let metrics = read(&dir.join("metrics.json"));
 	let samples = metrics["samples"].as_array().unwrap();
 	assert_eq!(samples.len(), 1);
 	assert!(samples[0].get("commit").is_none());
-	let times = times(&samples[0], &measure);
+	let times = times(&samples[0]);
 	let names: Vec<&str> = times.iter().map(|(name, _)| name.strip_prefix(file).unwrap()).collect();
 	assert_eq!(
 		names,
@@ -141,7 +151,8 @@ fn times_each_harness_benchmark() {
 	// has perf counters, each one's share of a call.
 	let report: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
 	assert_eq!(report["mode"], "bench");
-	assert!(measure.contains(report["fingerprint"].as_str().unwrap()), "{measure}");
+	let measure = format!("time ({})", report["fingerprint"].as_str().unwrap());
+	assert_eq!(metrics["units"][measure], "ns");
 	let head = |name: &str| report["benchmarks"][format!("{file}{name}")]["head"].clone();
 	for name in &names {
 		let head = head(name);
@@ -397,26 +408,39 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		],
 	);
 	let base = git(&repo, &["rev-parse", "HEAD"]);
+	let run = |args: &[&str]| {
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.arg("bench")
+			.args(args)
+			.args(["--out", "metrics.json", "--report", "report.json"])
+			.current_dir(&repo)
+			.env("XDG_CACHE_HOME", dir.join("cache"))
+			.env("CARGO_TARGET_DIR", dir.join("target"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("CARGO_ENCODED_RUSTFLAGS")
+			.env_remove("RUSTFLAGS")
+			.output()
+			.unwrap();
+		succeeded(&out);
+		let metrics = read(&repo.join("metrics.json"));
+		let report: Value = serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
+		(metrics, report, out)
+	};
+	let name = "benches/spin.rs::work";
+	std::fs::write(repo.join("selected"), format!("{name}\n")).unwrap();
+	let selected = ["--benchmarks", "selected"];
+	let (base_metrics, base_report, _) = run(&selected);
 	// The working tree spins twice as long in `work`, and trades `gone` for `new`.
 	std::fs::write(repo.join("benches/spin.rs"), spins(2000, "new")).unwrap();
 
-	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
-		.args(["bench", "HEAD", "--out", "metrics.json"])
-		.current_dir(&repo)
-		// The base's worktree, outside the scratch repository, and one target directory both
-		// sides share, so the harness builds once.
-		.env("XDG_CACHE_HOME", dir.join("cache"))
-		.env("CARGO_TARGET_DIR", dir.join("target"))
-		.env("CARGO_NET_OFFLINE", "true")
-		.output()
-		.unwrap();
-	succeeded(&out);
-	let (measure, metrics) = read(&repo.join("metrics.json"));
+	let (metrics, report, out) = run(&["HEAD"]);
+	assert!(report.get("base_fingerprint").is_none(), "{report}");
+	assert!(report.get("base_host").is_none(), "{report}");
 	let samples = metrics["samples"].as_array().unwrap();
 	assert_eq!(samples.len(), 2);
 	assert_eq!(samples[0]["commit"], base);
 	assert!(samples[1].get("commit").is_none());
-	let (before, after) = (times(&samples[0], &measure), times(&samples[1], &measure));
+	let (before, after) = (times(&samples[0]), times(&samples[1]));
 	let names = |times: &[(String, f64)]| times.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
 	assert_eq!(
 		names(&before),
@@ -433,6 +457,7 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	// Twice the spins, which no load makes look like under half again.
 	assert!(after[2].1 > 1.5 * before[2].1, "{before:?} {after:?}");
 	let table = String::from_utf8(out.stdout).unwrap();
+	assert!(!table.contains("environment changed"), "{table}");
 	let row = |name: &str| {
 		table
 			.lines()
@@ -483,6 +508,76 @@ fn pairs_a_base_commit_with_the_working_tree() {
 			.unwrap_or_else(|| panic!("{table}"));
 		assert!(first.contains("| `spin::spin` |"), "{table}");
 	}
+
+	// Add rustflags only to the working tree. Each paired side should export the same series as it
+	// did on its own, even when the other side builds with different flags.
+	std::fs::create_dir(repo.join(".cargo")).unwrap();
+	std::fs::write(
+		repo.join(".cargo/config.toml"),
+		"[build]\nrustflags = [\"--cfg\", \"audit_side\"]\n",
+	)
+	.unwrap();
+	let (head_metrics, head_report, _) = run(&selected);
+	assert_ne!(base_report["fingerprint"], head_report["fingerprint"]);
+	let (paired, report, out) = run(&["HEAD", selected[0], selected[1]]);
+	let table = String::from_utf8(out.stdout).unwrap();
+	assert_eq!(report["schema_version"], 1);
+	assert_eq!(report["base"], base);
+	assert_eq!(report["base_fingerprint"], base_report["fingerprint"]);
+	assert_eq!(report["base_host"], base_report["host"]);
+	assert_eq!(report["fingerprint"], head_report["fingerprint"]);
+	assert_eq!(report["host"], head_report["host"]);
+	assert!(
+		table
+			.lines()
+			.any(|row| row.starts_with(&format!("| {name} |")) && row.contains(", environment changed")),
+		"{table}"
+	);
+
+	let series = |sample: &Value| {
+		sample["metrics"][name]
+			.as_object()
+			.unwrap()
+			.keys()
+			.cloned()
+			.collect::<BTreeSet<_>>()
+	};
+	let mut units = serde_json::Map::new();
+	let samples = paired["samples"].as_array().unwrap();
+	assert_eq!(samples.len(), 2);
+	assert_eq!(samples[0]["commit"], base);
+	assert!(samples[1].get("commit").is_none());
+	for (sample, (alone, report)) in samples
+		.iter()
+		.zip([(&base_metrics, &base_report), (&head_metrics, &head_report)])
+	{
+		let fingerprint = report["fingerprint"].as_str().unwrap();
+		let series = series(sample);
+		assert_eq!(series, alone["units"].as_object().unwrap().keys().cloned().collect());
+		assert!(series.contains(&format!("time ({fingerprint})")), "{series:?}");
+		assert!(series.contains(&format!("spins ({fingerprint})")), "{series:?}");
+		if cfg!(any(
+			all(target_os = "linux", target_arch = "x86_64"),
+			target_os = "macos"
+		)) {
+			for alloc in [
+				"alloc_bytes",
+				"alloc_count",
+				"peak_live_bytes",
+				"retained_bytes",
+				"setup_bytes",
+			] {
+				assert!(
+					series
+						.iter()
+						.any(|key| key.starts_with(&format!("{alloc} ({fingerprint}+"))),
+					"{series:?}"
+				);
+			}
+		}
+		units.extend(alone["units"].as_object().unwrap().clone());
+	}
+	assert_eq!(paired["units"], Value::Object(units));
 }
 
 /// Writes a workspace package `name` under `repo` with one harness benchmark target, `bench`.
