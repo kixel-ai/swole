@@ -9,7 +9,7 @@ use std::process::Command;
 
 use crate::callgrind::{Benchmark, Costs, Function, Instr};
 use crate::compare::Checkout;
-use crate::{Dump, Job, Mode, Options, cargo};
+use crate::{Dump, Job, Mode, Options, cargo, inputs};
 
 /// The most hot functions tabled, and the most of them disassembled.
 const FUNCTIONS: usize = 5;
@@ -141,6 +141,9 @@ struct Side {
 	/// harness says, as CodSpeed's does not.
 	threaded: bool,
 	watched: bool,
+	/// The unpinned reads and whether the preload saw a measured call.
+	measured: BTreeSet<String>,
+	window: bool,
 	/// The benchmark's own executable, which holds the code that disassembles.
 	elf: Elf,
 	/// What functions of that executable are called in the profile.
@@ -159,8 +162,11 @@ fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), 
 	let elf = Elf::load(&exe)?;
 	let preload = crate::preload::sim()?;
 	let work = crate::work(&dir)?;
+	let run = work.join("0");
 	eprintln!("swole: profiling {name} by line and instruction");
-	let profiled = crate::profile(&job, &work.join("0"), &preload, Dump::Instruction)?;
+	let profiled = crate::profile(&job, &run, &preload, Dump::Instruction)?;
+	let pids: Vec<&str> = profiled.pids.iter().map(String::as_str).collect();
+	let trace = inputs::Trace::read(&run, &pids, &job.label)?;
 	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
 	let benchmark = profiled
 		.benchmarks
@@ -193,6 +199,8 @@ fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), 
 		benchmark,
 		threaded,
 		watched,
+		measured: trace.measured,
+		window: trace.window,
 		object: crate::callgrind::object(exe.to_str().ok_or("an executable's path is not UTF-8")?),
 		elf,
 	};
@@ -469,15 +477,39 @@ fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String
 		moved(base.map(|base| base.benchmark.costs.cycles()), cycles),
 		moved(base.map(|base| base.benchmark.costs.ir()), instructions)
 	);
-	let sides: Vec<&Side> = std::iter::once(head).chain(base).collect();
-	if sides.iter().any(|side| side.threaded) {
+	let sides = std::iter::once(head).chain(base);
+	if sides.clone().any(|side| side.threaded) {
 		out.push_str(
 			"Another thread ran beside the benchmark, whose work Valgrind counts too: these costs can move between runs.\n\n",
 		);
-	} else if sides.iter().any(|side| !side.watched) {
+	} else if sides.clone().any(|side| !side.watched) {
 		out.push_str(
 			"The benchmark's harness does not say whether another thread ran beside it, so these costs, from one run, may move between runs.\n\n",
 		);
+	}
+	for (side, label) in [
+		(base, " (base)"),
+		(Some(head), if base.is_some() { " (working tree)" } else { "" }),
+	] {
+		let Some(side) = side.filter(|side| !side.threaded) else {
+			continue;
+		};
+		if side.watched && !side.window {
+			let _ = writeln!(
+				out,
+				"Warning{label}: these counts may be input-dependent. The harness never said which call it measured, so swole cannot tell whether the call read the host's environment or files.\n",
+			);
+		}
+		if !side.measured.is_empty() {
+			let _ = writeln!(
+				out,
+				"Warning{label}: these counts are input-dependent and can move between runs. The measured call made these reads of the host's environment or files:",
+			);
+			for read in &side.measured {
+				let _ = writeln!(out, "- {read}");
+			}
+			out.push('\n');
+		}
 	}
 	let mut cache: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
 	let spots = head.spots();
@@ -1256,6 +1288,8 @@ mod tests {
 			},
 			threaded: false,
 			watched: true,
+			measured: BTreeSet::new(),
+			window: true,
 			elf: Elf {
 				path: PathBuf::new(),
 				symbols: vec![(0x100, 0x20), (0x200, 0x20)],
@@ -1359,6 +1393,8 @@ mod tests {
 			},
 			threaded: false,
 			watched: true,
+			measured: BTreeSet::new(),
+			window: true,
 			elf: Elf {
 				path: PathBuf::new(),
 				symbols: vec![(0x100, 0x40), (0x120, 0x10)],
@@ -1440,6 +1476,8 @@ mod tests {
 			},
 			threaded: false,
 			watched: true,
+			measured: BTreeSet::new(),
+			window: true,
 			elf: Elf {
 				path: PathBuf::new(),
 				symbols: Vec::new(),
