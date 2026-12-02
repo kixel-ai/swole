@@ -63,25 +63,20 @@ fn workspace(repo: &Path) {
 		),
 	)
 	.unwrap();
-}
-
-#[test]
-fn names_the_lines_instructions_and_code_a_change_moved() {
-	let dir = scratch("inspect");
-	let repo = dir.join("repo");
-	workspace(&repo);
 	// The runner's own lock, so the scratch workspace resolves the harness's dependencies offline.
 	std::fs::copy(
 		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
 		repo.join("Cargo.lock"),
 	)
 	.unwrap();
-	std::fs::write(repo.join("benches/loops.rs"), target(false)).unwrap();
+}
+
+fn commit_base(repo: &Path) {
 	std::fs::write(repo.join(".gitignore"), "/target\n").unwrap();
-	git(&repo, &["init", "--quiet"]);
-	git(&repo, &["add", "."]);
+	git(repo, &["init", "--quiet"]);
+	git(repo, &["add", "."]);
 	git(
-		&repo,
+		repo,
 		&[
 			"-c",
 			"user.name=t",
@@ -95,6 +90,15 @@ fn names_the_lines_instructions_and_code_a_change_moved() {
 			"base",
 		],
 	);
+}
+
+#[test]
+fn names_the_lines_instructions_and_code_a_change_moved() {
+	let dir = scratch("inspect");
+	let repo = dir.join("repo");
+	workspace(&repo);
+	std::fs::write(repo.join("benches/loops.rs"), target(false)).unwrap();
+	commit_base(&repo);
 	std::fs::write(repo.join("benches/loops.rs"), target(true)).unwrap();
 
 	// A part of a name is enough when it names one benchmark.
@@ -175,12 +179,16 @@ fn diagnoses_input_dependent_profiles_and_refuses_invalid_traces() {
 	let repo = dir.join("repo");
 	workspace(&repo);
 	std::fs::create_dir(repo.join("benches/support")).unwrap();
-	std::fs::write(repo.join("benches/loops.rs"), include_str!("inspect/trace.rs.in")).unwrap();
+	let source = include_str!("inspect/trace.rs.in");
+	let target = repo.join("benches/loops.rs");
+	std::fs::write(&target, source).unwrap();
 	std::fs::write(
 		repo.join("benches/support/callgrind.rs"),
 		include_str!("common/callgrind.rs"),
 	)
 	.unwrap();
+	commit_base(&repo);
+	std::fs::write(&target, source.replace("INSPECT_VAR", "INSPECT_HEAD_VAR")).unwrap();
 	let inspect = |mode: &str| {
 		swole(&dir)
 			.args(["inspect", "reads"])
@@ -189,15 +197,31 @@ fn diagnoses_input_dependent_profiles_and_refuses_invalid_traces() {
 			.unwrap()
 	};
 
-	let reads = inspect("complete");
+	let reads = swole(&dir)
+		.args(["inspect", "reads", "HEAD"])
+		.env("INSPECT_TRACE", "complete")
+		.output()
+		.unwrap();
 	assert!(reads.status.success(), "{}", String::from_utf8_lossy(&reads.stderr));
 	let out = String::from_utf8(reads.stdout).unwrap();
 	let (banner, profile) = out.split_once("\nHottest functions").unwrap();
-	assert!(banner.contains("Warning: these counts are input-dependent"), "{banner}");
-	assert!(banner.contains("read the environment variable INSPECT_VAR"), "{banner}");
-	assert!(banner.contains("on /swole-inspect-fixture"), "{banner}");
-	assert!(!banner.contains("INSPECT_TRACE"), "{banner}");
-	assert!(profile.contains("Hottest source lines:"), "{profile}");
+	let (base, head) = banner.split_once("Warning (working tree): ").unwrap();
+	assert!(
+		base.contains("Warning (base): these counts are input-dependent"),
+		"{base}"
+	);
+	assert!(head.starts_with("these counts are input-dependent"), "{head}");
+	for (side, variable) in [(base, "INSPECT_VAR"), (head, "INSPECT_HEAD_VAR")] {
+		assert!(
+			side.contains(&format!("read the environment variable {variable}")),
+			"{side}"
+		);
+		assert!(side.contains("on /swole-inspect-fixture"), "{side}");
+		assert!(!side.contains("INSPECT_TRACE"), "{side}");
+	}
+	assert!(!base.contains("INSPECT_HEAD_VAR"), "{base}");
+	assert!(!head.contains("INSPECT_VAR"), "{head}");
+	assert!(profile.contains("Whole executable `.text`:"), "{profile}");
 
 	let no_window = inspect("missing-window");
 	assert!(

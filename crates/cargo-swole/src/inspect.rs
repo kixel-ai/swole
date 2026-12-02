@@ -487,21 +487,29 @@ fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String
 			"The benchmark's harness does not say whether another thread ran beside it, so these costs, from one run, may move between runs.\n\n",
 		);
 	}
-	let unthreaded = sides.filter(|side| !side.threaded);
-	if unthreaded.clone().any(|side| side.watched && !side.window) {
-		out.push_str(
-			"Warning: these counts may be input-dependent. The harness never said which call it measured, so swole cannot tell whether the call read the host's environment or files.\n\n",
-		);
-	}
-	let reads: BTreeSet<&String> = unthreaded.flat_map(|side| &side.measured).collect();
-	if !reads.is_empty() {
-		out.push_str(
-			"Warning: these counts are input-dependent and can move between runs. The measured call made these reads of the host's environment or files:\n",
-		);
-		for read in reads {
-			let _ = writeln!(out, "- {read}");
+	for (side, label) in [
+		(base, " (base)"),
+		(Some(head), if base.is_some() { " (working tree)" } else { "" }),
+	] {
+		let Some(side) = side.filter(|side| !side.threaded) else {
+			continue;
+		};
+		if side.watched && !side.window {
+			let _ = writeln!(
+				out,
+				"Warning{label}: these counts may be input-dependent. The harness never said which call it measured, so swole cannot tell whether the call read the host's environment or files.\n",
+			);
 		}
-		out.push('\n');
+		if !side.measured.is_empty() {
+			let _ = writeln!(
+				out,
+				"Warning{label}: these counts are input-dependent and can move between runs. The measured call made these reads of the host's environment or files:",
+			);
+			for read in &side.measured {
+				let _ = writeln!(out, "- {read}");
+			}
+			out.push('\n');
+		}
 	}
 	let mut cache: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
 	let spots = head.spots();
