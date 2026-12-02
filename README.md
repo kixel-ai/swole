@@ -645,6 +645,7 @@ clock, and addresses are the host's own.
 
 `swole bench <base>` builds `<base>` in the worktree a compare keeps, then the working tree,
 and times each benchmark both have in two processes, the base's and the head's, alive together.
+Both sides' harnesses must match the runner's release or Git revision.
 It pairs samples when both sides use the same kind of timer, taking one sample of each side in
 an order drawn anew for each pair, so load
 that drifts or recurs on a shared host biases neither side, and load common to both samples of a
@@ -1066,8 +1067,8 @@ command does, a file of names, and takes neither `--out`, `--report`, nor `--all
 ## Output
 
 stdout keeps a large suite's results short: each headline table prints every benchmark, sorted
-by its change, and the details table after it prints every other measure only of the benchmarks
-that moved (or one side has), and of each, only the rows that moved, with a note of what it
+by its change. The details table shows benchmarks that moved, were added or removed, or changed
+timer kind. Of each, it prints only the rows that moved, with a note of what it
 left out; a suite of at most ten benchmarks prints every one, and `--all-details` every row of
 every one. A run without a base moves nothing, so a suite of more than ten prints no details,
 and says so. `--report` holds them all. A change from an exact zero shows the absolute change, as
@@ -1102,9 +1103,10 @@ side's measures by name, each a `value` and a `unit` (a call's share, for `bench
 counted several times, the `lower` and `upper` of its samples, for `sim` every
 [simulated event](#simulated-cycles) and the estimated cycles, whether
 another thread ran beside it, the `text_bytes` of the executable it ran in by side, for `quick`
-compares each measure's learned [noise floors](#noise-floors) as `noise`. A `bench` report also
-records `timers` at the benchmark level, with `"wall"` or `"own"` for each measured side.
-It includes `change` and its interval when both sides use the same kind of timer. A benchmark
+compares each measure's learned [noise floors](#noise-floors) as `noise`. In a `bench` report,
+each side's `time` is the duration it measured. The benchmark's `timers` object has `"wall"` or
+`"own"` for each measured side. Use `change` for the timing comparison and its interval, which
+are available when both sides use the same kind of timer. A benchmark
 that declares its [throughput](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#throughput) has each count and its
 allocations' per byte or item beside it, such as `estimated cycles/byte` or `instructions:u/byte`,
 and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchmark that times itself, whose returned time is not wall clock:

@@ -1496,8 +1496,8 @@ fn change(ratio: Estimate) -> String {
 }
 
 /// Each benchmark's time as a Markdown table, and with a base, the base's and the change: the
-/// largest changes whose interval excludes none first, then each benchmark one side has, then the
-/// rest, with the likely cause beside each regression its measures in `details` explain. And
+/// largest changes whose interval excludes none first, then added, removed, or timer-changed
+/// benchmarks, then the rest, with a likely cause beside each regression its measures explain. And
 /// each benchmark in the table's order, with whether it moved.
 fn table(
 	times: &BTreeMap<String, Times>,
@@ -1556,7 +1556,7 @@ fn table(
 						})
 						.flatten(),
 				},
-				Times::Unlike { .. } => status("timer changed", metrics::Rank::Held),
+				Times::Unlike { .. } => status("timer changed", metrics::Rank::OneSide),
 				Times::Base(_) => status("removed", metrics::Rank::OneSide),
 				Times::Head(_) => status("added", metrics::Rank::OneSide),
 			}
@@ -2321,6 +2321,14 @@ mod tests {
 		);
 		// The largest change first; one whose interval holds none after the benchmarks one side
 		// has; and the likely cause beside a regression whose measures explain it.
+		let unlike = Times::Unlike {
+			base: wall(10.0),
+			head: Time {
+				timer: Timer::Own,
+				..wall(1_000.0)
+			},
+		};
+		assert!(!unlike.changed());
 		let mut sorted = BTreeMap::from([
 			(
 				"held".to_owned(),
@@ -2338,6 +2346,7 @@ mod tests {
 					ratio: estimate(1.2),
 				},
 			),
+			("unlike".to_owned(), unlike),
 		]);
 		sorted.extend(times.keys().map(|name| (name.clone(), Times::Head(wall(1.0)))).take(1));
 		let mpki = |value: f64| vec![Measure::new("LLC MPKI:u", value, "MPKI")];
@@ -2349,11 +2358,13 @@ mod tests {
 			"| benchmark | base | head | change | 95% interval | likely cause |\n|---|---:|---:|---:|---:|---|\n\
 			 | slow | 10.00 ns | 12.00 ns | +20.00% | +8.00% to +32.00% | memory-bound (LLC MPKI:u 1.000 → 3.000) |\n\
 			 | a | - | 1.000 ns | added |  |  |\n\
+			 | unlike | 10.00 ns | 1.000 µs | timer changed |  |  |\n\
 			 | held | 10.00 ns | 10.10 ns | +1.00% | -9.10% to +11.10% |  |\n"
 		);
 		assert_eq!(
 			order,
-			[("slow", true), ("a", true), ("held", false)].map(|(name, moved)| (name.to_owned(), moved))
+			[("slow", true), ("a", true), ("unlike", true), ("held", false)]
+				.map(|(name, shown)| (name.to_owned(), shown))
 		);
 		let mut details: [BTreeMap<String, Vec<Measure>>; 2] = Default::default();
 		let base = "c".repeat(40);
