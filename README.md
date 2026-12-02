@@ -645,7 +645,9 @@ clock, and addresses are the host's own.
 
 `swole bench <base>` builds `<base>` in the worktree a compare keeps, then the working tree,
 and times each benchmark both have in two processes, the base's and the head's, alive together.
-It takes their samples in pairs, one of each side, in an order drawn anew for each pair, so load
+Both sides' harnesses must match the runner's release or Git revision.
+It pairs samples when both sides use the same kind of timer, taking one sample of each side in
+an order drawn anew for each pair, so load
 that drifts or recurs on a shared host biases neither side, and load common to both samples of a
 pair cancels in its ratio. Load that slows one side more than the other, such as a neighbor
 contending for memory against a memory-bound side, still widens the change's interval, which
@@ -658,7 +660,9 @@ order statistics around it, whatever the ratios' distribution, printed as a Mark
 table. The pairs stop once that interval leaves out no change or is within about 2% either way,
 under the same checks, floor, and cap, and the interval is computed at the significance the
 5% leaves each of nine looks, so that the interval at whichever look stops them still holds the
-change with 95% confidence, as one checked after every pair would not. A benchmark only one side has times alone, as added or removed, and a base's benchmarks
+change with 95% confidence, as one checked after every pair would not. If one side uses wall-clock
+time and the other times itself, each side calibrates and times independently. The table shows both
+times and `timer changed`. A benchmark only one side has times alone, as added or removed, and a base's benchmarks
 of CodSpeed's crates time as none, as does a target that lists none, as [What it counts](#what-it-counts)
 says, so a base from before a rewrite to the harness still has its head's times reported. A base builds into its worktree's own
 `target/`, in place of any target directory the run names. Each side builds only the Cargo
@@ -668,9 +672,9 @@ times its benchmarks as added or removed, and a side left with none of them time
 selector neither side has fails before either side builds.
 The base's worktree stays locked until the last benchmark is timed.
 
-Times compare only on one kind of host, so the measure every time records names the native
-[fingerprint](#fingerprints), `time (x86_64-1a2b3c4d5e6f)`, in `ns` a call, so times from two
-kinds of CPU never share a Kixel Quest series. Pairing can cancel load common to both samples.
+The `bench --out` series use the native [fingerprint](#fingerprints), with `time (<host>)` for
+wall-clock time and `own time (<host>)` for self-timed benchmarks, both in `ns` a call. Each
+timer kind and fingerprint gets its own Kixel Quest series. Pairing can cancel load common to both samples.
 Timing includes time spent on syscalls, I/O, and contention.
 
 Beside each time, `bench` reports what the process used over its samples, from `getrusage` on
@@ -680,8 +684,8 @@ Each covers a sample's whole, steps and inputs built between calls included, whi
 leaves out. Where the host has perf counters, `bench` times and counts on the same
 [core](#cores), and counts each side's benchmark with every counter the [probe](#capabilities) found, one process for
 each pass, each calling the benchmark as many times as a sample did and counting a deterministic
-stratified subset of up to 64 of those calls (the same calls in every pass and on both sides), a
-counter's share of a call. Both the timing and counter processes run under the preload built to
+stratified subset of up to 64 of those calls (the same calls in every pass and, for paired
+samples, on both sides), a counter's share of a call. Both the timing and counter processes run under the preload built to
 count the threads a process starts and nothing else (without 1 MiB stack padding), so their clock
 and randomness stay the host's while detecting even short-lived workers spawned and joined inside a
 timed sample or counter pass. Such a benchmark counts every thread, [as `quick`](#quick) counts a
@@ -916,7 +920,8 @@ The harness prints only the counters a call or sample added to, so a counter add
 path counts as zero in each run or sample of that side that lacks it. `--out` holds each
 as `<counter> (<fingerprint>)` beside the headline, with the
 [environment's hash](#what-a-benchmark-reads) where the headline's has it, unit `count`, a sampled
-one's or `bench`'s with its `lower_value` and `upper_value`.
+one's or `bench`'s with its `lower_value` and `upper_value`. `sim` and `quick` fail if any recorded
+count reaches `9,000,000,000,000,000`, the limit for reporting exact counts.
 
 ## Diagnostics
 
@@ -986,21 +991,19 @@ largest is ten times the least. Every numeric argument reads as a size, so a swe
 counts or seeds gets a class too, and means little. After the details, swole fits each sweep's
 instructions, estimated cycles (`sim`), allocations (`alloc_count`), and under `bench` wall-clock
 time to its size `n` as a constant beside `O(1)`, `O(log n)`, `O(n)`, `O(n log n)`, or `O(n²)`
-growth, by least squares on relative error, and prints the class. BIC chooses the class, and the
-simplest one within 2 of the best wins, so noise does not make a curve steeper. A count that
-varies between runs, and every wall-clock time, is sampled (`~`), and fits against 5% of noise
-rather than 1%. A measure that is zero at any size has no class, since no ratio of it is defined,
+growth. Predictions must be within a factor of 1.5 of every observation in either direction.
+If no class meets that bound, the sweep is `unfitted`. Among accepted classes, BIC scores
+the best squared log error within the bound and the simplest class within 2 of the best wins. A count that varies
+between runs, and every wall-clock time, is sampled (`~`) and fits against 5% noise instead
+of 1%. A measure that is zero at any size has no class, since no ratio of it is defined,
 and neither has a time a benchmark returns itself.
 
-With `<base>`, only the sweeps whose class changed print, as `O(n) → O(n²)` marked `regressed`
-or `improved`, so a change that left every size within its noise still shows a loop that went
-from linear to quadratic; a note counts the measures that held and the sweeps whose sizes no
-longer overlap enough to compare. Both sides fit the sizes both ran, against the noise of the
-noisier, so neither a changed list of args nor a side that turned exact or sampled moves a class by
-itself. A class changes only when no one growth curve, with a fixed cost of its own on each side,
-explains both sides within the noise, so a fixed setup cost that grew or shrank is no change. A count that drops by one constant across a
-step in sizes, which no one curve reproduces, still shows as a change. The class is a fit of a few sizes, not a proof: sizes under a hundred, or
-a sweep of one order of magnitude, can fit a neighbor of the true class.
+With `<base>`, rows show class changes such as `O(n) → O(n²)` marked `regressed` or `improved`.
+Rows with an `unfitted` side show both results and leave the verdict empty. A note counts the
+measures that held their fitted class and the sweeps whose sizes overlap too little to compare.
+Both sides fit the sizes both ran, against the noise of the noisier side. A class change is
+suppressed when one growth curve, with its own fixed cost on each side, explains both sides
+within the noise. Narrow sweeps or sizes under a hundred can fit a neighboring class.
 
 ## Inspect
 
@@ -1065,8 +1068,8 @@ command does, a file of names, and takes neither `--out`, `--report`, nor `--all
 ## Output
 
 stdout keeps a large suite's results short: each headline table prints every benchmark, sorted
-by its change, and the details table after it prints every other measure only of the benchmarks
-that moved (or one side has), and of each, only the rows that moved, with a note of what it
+by its change. The details table shows benchmarks that moved, were added or removed, or changed
+timer kind. Of each, it prints only the rows that moved, with a note of what it
 left out; a suite of at most ten benchmarks prints every one, and `--all-details` every row of
 every one. A run without a base moves nothing, so a suite of more than ten prints no details,
 and says so. `--report` holds them all. A change from an exact zero shows the absolute change, as
@@ -1103,8 +1106,10 @@ side's measures by name, each a `value` and a `unit` (a call's share, for `bench
 counted several times, the `lower` and `upper` of its samples, for `sim` every
 [simulated event](#simulated-cycles) and the estimated cycles, whether
 another thread ran beside it, the `text_bytes` of the executable it ran in by side, for `quick`
-compares each measure's learned [noise floors](#noise-floors) as `noise`, and for a paired
-`bench`, the change and its interval. A benchmark
+compares each measure's learned [noise floors](#noise-floors) as `noise`. In a `bench` report,
+each side's `time` is the duration it measured. The benchmark's `timers` object has `"wall"` or
+`"own"` for each measured side. Use `change` for the timing comparison and its interval, which
+are available when both sides use the same kind of timer. A benchmark
 that declares its [throughput](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#throughput) has each count and its
 allocations' per byte or item beside it, such as `estimated cycles/byte` or `instructions:u/byte`,
 and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchmark that times itself, whose returned time is not wall clock:
@@ -1114,6 +1119,7 @@ and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchma
  "benchmarks":{"benches/varint.rs::encode[300]":{
    "base":{"time":{"value":20.3,"unit":"ns"},"instructions:u":{"value":81.0,"unit":"events"},"user time":{"value":20.1,"unit":"ns"}},
    "head":{"time":{"value":19.2,"unit":"ns"},"instructions:u":{"value":77.0,"unit":"events"},"user time":{"value":19.0,"unit":"ns"}},
+   "timers":{"base":"wall","head":"wall"},
    "change":{"value":0.9458,"lower":0.9412,"upper":0.9501,"unit":"head/base"}}}}
 ```
 

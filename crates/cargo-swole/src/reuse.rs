@@ -105,6 +105,69 @@ pub(crate) struct Plan {
 /// The file in each directory of records that names the working directory they are for.
 const WHERE: &str = "where";
 
+const CGROUP: &str = "/sys/fs/cgroup";
+
+/// The benchmark inherits this process's scope when launched.
+fn cgroup(groups: &str) -> Option<PathBuf> {
+	let path = groups.lines().find_map(|line| line.strip_prefix("0::/"))?;
+	let path = Path::new(path);
+	if path
+		.components()
+		.all(|part| matches!(part, std::path::Component::Normal(_)))
+	{
+		Some(Path::new(CGROUP).join(path))
+	} else {
+		None
+	}
+}
+
+fn cgroup_quota(scope: &Path) -> Option<String> {
+	let path = scope.join("cpu.max");
+	if !path.metadata().ok()?.is_file() {
+		return None;
+	}
+	hash_file(&path).ok().map(|hash| format!("file {hash}"))
+}
+
+/// Where std's CPU quota probe is linked into this executable.
+struct QuotaProbe {
+	entry: u64,
+	range: std::ops::Range<u64>,
+}
+
+impl QuotaProbe {
+	fn load(exe: &Path) -> Option<Self> {
+		use object::{Object as _, ObjectSymbol as _};
+		let cache = object::read::ReadCache::new(std::fs::File::open(exe).ok()?);
+		let elf = object::File::parse(&cache).ok()?;
+		let probe = elf.symbols().find(|symbol| {
+			symbol.kind() == object::SymbolKind::Text
+				&& symbol.size() != 0
+				&& symbol.name().ok().is_some_and(|name| {
+					matches!(
+						crate::profile::demangle(name).as_str(),
+						"std::thread::functions::available_parallelism" | "std::thread::available_parallelism"
+					)
+				})
+		})?;
+		Some(Self {
+			entry: elf.entry(),
+			range: probe.address()..probe.address().checked_add(probe.size())?,
+		})
+	}
+
+	fn contains(&self, stack: &str) -> bool {
+		let (frames, remainder) = stack.as_bytes().as_chunks::<16>();
+		remainder.is_empty()
+			&& frames.iter().any(|offset| {
+				std::str::from_utf8(offset)
+					.ok()
+					.and_then(|offset| u64::from_str_radix(offset, 16).ok())
+					.is_some_and(|offset| self.range.contains(&self.entry.wrapping_add(offset)))
+			})
+	}
+}
+
 /// Removes each directory of records whose working directory is gone, as a deleted checkout's.
 fn prune(dir: &Path) -> Result<(), String> {
 	let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
@@ -174,7 +237,12 @@ pub(crate) struct Reuse {
 	libraries: Mutex<BTreeMap<(PathBuf, PathBuf), Result<String, String>>>,
 	/// What each recorded input looked like, by its entry, so the many benchmarks that read one
 	/// dataset observe it once. Only a lookup uses it: a kept result is observed after its run.
-	observed: Mutex<BTreeMap<String, Result<String, String>>>,
+	observed: Mutex<BTreeMap<(String, bool), Result<String, String>>>,
+	cgroup: Option<PathBuf>,
+	cgroup_membership: Option<String>,
+	/// A new scope's quota file can be as young as the run, so compare its bytes across the run.
+	cgroup_quota: Option<String>,
+	quota_probes: Mutex<BTreeMap<PathBuf, Option<QuotaProbe>>>,
 	/// When the run began, before which every input a result is kept for must have been written.
 	started: SystemTime,
 }
@@ -244,6 +312,8 @@ impl Reuse {
 		if let Err(e) = prune(&dir) {
 			eprintln!("swole: results are not pruned: {e}");
 		}
+		let cgroup_membership = std::fs::read_to_string("/proc/self/cgroup").ok();
+		let cgroup = cgroup_membership.as_deref().and_then(cgroup);
 		Ok(Some(Self {
 			dir,
 			mode: counter.mode().name(),
@@ -254,6 +324,10 @@ impl Reuse {
 			binaries: Mutex::default(),
 			libraries: Mutex::default(),
 			observed: Mutex::default(),
+			cgroup_quota: cgroup.as_deref().and_then(cgroup_quota),
+			cgroup,
+			cgroup_membership,
+			quota_probes: Mutex::default(),
 			started: SystemTime::now(),
 		}))
 	}
@@ -379,8 +453,13 @@ impl Reuse {
 				return Ok(Lookup::Fresh(format!("the variable {name} changed"), Some(plan)));
 			}
 		}
+		if let Some(pinned) = record["cgroup"].as_str()
+			&& self.cgroup_membership.as_deref() != Some(pinned)
+		{
+			return Ok(Lookup::Fresh("the benchmark's cgroup changed".to_owned(), Some(plan)));
+		}
 		for pair in record["files"].as_array().ok_or_else(|| malformed("record"))? {
-			let (Some(entry), Some(was)) = (pair[0].as_str(), pair[1].as_str()) else {
+			let (Some(entry), Some(was), Some(scoped)) = (pair[0].as_str(), pair[1].as_str(), pair[2].as_bool()) else {
 				return Err(malformed("record"));
 			};
 			let line = entry;
@@ -389,13 +468,28 @@ impl Reuse {
 				.observed
 				.lock()
 				.expect("the memo's lock is never poisoned")
-				.entry(line.to_owned())
-				.or_insert_with(|| entry.observe())
+				.entry((line.to_owned(), scoped))
+				.or_insert_with(|| {
+					if scoped {
+						entry.observe_scoped(self.cgroup.as_deref())
+					} else {
+						entry.observe()
+					}
+				})
 				.clone();
 			match now {
 				Ok(now) if now == was => {}
 				Ok(_) => {
-					return Ok(Lookup::Fresh(format!("{} changed", entry.path), Some(plan)));
+					let input = if scoped {
+						if entry.controllers() {
+							"cgroup controller availability"
+						} else {
+							"the benchmark's cgroup CPU quota"
+						}
+					} else {
+						&entry.path
+					};
+					return Ok(Lookup::Fresh(format!("{input} changed"), Some(plan)));
 				}
 				Err(why) => return Ok(Lookup::Fresh(why, Some(plan))),
 			}
@@ -439,10 +533,34 @@ impl Reuse {
 		for name in trace.env.keys() {
 			env.insert(name.clone(), value(&plan.env, name).into());
 		}
+		let rust_quota = |callers: &BTreeSet<Option<String>>| {
+			let program = Path::new(job.command.get_program());
+			let mut probes = self.quota_probes.lock().expect("the memo's lock is never poisoned");
+			let probe = probes
+				.entry(program.to_owned())
+				.or_insert_with(|| QuotaProbe::load(program));
+			probe.as_ref().is_some_and(|probe| {
+				callers
+					.iter()
+					.all(|stack| stack.as_deref().is_some_and(|stack| probe.contains(stack)))
+			})
+		};
+		let mut pinned_cgroup = !trace.cgroup_callers.is_empty() && !rust_quota(&trace.cgroup_callers);
 		let mut files = Vec::new();
 		for line in &trace.files {
 			let entry = Entry::parse(line).ok_or(format!("it read a path swole cannot parse: {line}"))?;
-			let seen = entry.observe()?;
+			let path = Path::new(&entry.path);
+			let mut scoped = false;
+			if let Some(scope) = self.cgroup.as_deref().filter(|scope| path.starts_with(scope)) {
+				scoped = path.parent() == Some(scope) && trace.quota_callers.get(line).is_some_and(rust_quota);
+				// Ordinary reads can observe the original scope's absolute path or metadata.
+				pinned_cgroup |= !scoped;
+			}
+			let seen = if scoped {
+				entry.observe_scoped(self.cgroup.as_deref())?
+			} else {
+				entry.observe()?
+			};
 			// What the process found must still hold, or the file moved while it ran.
 			let found = if entry.errno == 0 {
 				!seen.starts_with("error ")
@@ -452,18 +570,33 @@ impl Reuse {
 			if !found {
 				return Err(format!("{} changed while it ran", entry.path));
 			}
-			// Observed only now, so an input written since the run began may not be what it read. The
-			// filesystem stamps a write with a clock that lags a few milliseconds.
-			if entry.errno == 0 && self.recent(Path::new(&entry.path)) {
-				return Err(format!("{} was written as the run began", entry.path));
+			// Compare a new scope's quota to the snapshot from before measurement. Ordinary files
+			// observed only now cannot have been written since the run began.
+			if entry.errno == 0 {
+				if scoped && !entry.controllers() && self.cgroup_quota.as_ref() != Some(&seen) {
+					return Err("the benchmark's cgroup CPU quota changed while it ran".to_owned());
+				}
+				if !scoped && self.recent(path) {
+					return Err(format!("{} was written as the run began", entry.path));
+				}
 			}
-			files.push(json!([line, seen]));
+			files.push(json!([line, seen, scoped]));
 		}
+		let cgroup = if pinned_cgroup {
+			Some(
+				self.cgroup_membership
+					.as_deref()
+					.ok_or("cannot read the benchmark's cgroup membership")?,
+			)
+		} else {
+			None
+		};
 		let record = json!({
 			"runner": self.common["runner"],
 			"parts": plan.parts,
 			"env": env,
 			"files": files,
+			"cgroup": cgroup,
 			"found": encode(found)?,
 		});
 		Ok(Prepared {
@@ -695,10 +828,36 @@ impl Entry {
 		})
 	}
 
+	fn controllers(&self) -> bool {
+		matches!(self.call.as_str(), "stat" | "statx") && self.path.ends_with("/cgroup.controllers")
+	}
+
+	/// Replay the leaf of Rust's cgroup v2 quota walk in the current scope. The other files
+	/// the walk read are still checked at their original paths.
+	fn observe_scoped(&self, scope: Option<&Path>) -> Result<String, String> {
+		let path = Path::new(&self.path);
+		let scope = scope
+			.filter(|scope| scope.parent() == path.parent().and_then(Path::parent))
+			.ok_or("the benchmark's cgroup hierarchy changed")?;
+		let name = path.file_name().ok_or("the cgroup input has no file name")?;
+		let current = scope.join(name);
+		if self.controllers() {
+			// Rust uses this stat only to check for cgroup v2.
+			return Ok(match std::fs::metadata(current) {
+				Ok(_) => "present".to_owned(),
+				Err(e) => format!("error {}", e.raw_os_error().unwrap_or(-1)),
+			});
+		}
+		self.observe_at(&current)
+	}
+
 	/// What the path holds now, as one line: `error <errno>` when the call would fail, or what it
 	/// would read. Fails when that is nothing swole can check, such as a device's output.
 	fn observe(&self) -> Result<String, String> {
-		let path = Path::new(&self.path);
+		self.observe_at(Path::new(&self.path))
+	}
+
+	fn observe_at(&self, path: &Path) -> Result<String, String> {
 		if !path.is_absolute() {
 			return Err(format!("{} is a path swole could not resolve", self.path));
 		}
@@ -935,6 +1094,8 @@ fn decode(value: &Value) -> Result<Found, String> {
 			env: values(&value["env"])?,
 			first: values(&value["first"])?,
 			files,
+			quota_callers: BTreeMap::new(),
+			cgroup_callers: BTreeSet::new(),
 			measured: BTreeSet::new(),
 			window: true,
 			processes: 1,
@@ -1007,6 +1168,34 @@ mod tests {
 	}
 
 	#[test]
+	fn replays_only_the_quota_walks_leaf_in_a_new_scope() {
+		let dir = temp("scopes");
+		let old = dir.join("old.scope");
+		let new = dir.join("new.scope");
+		let controllers = |scope: &Path| scope.join("cgroup.controllers");
+		let quota = |scope: &Path| scope.join("cpu.max");
+		for scope in [&old, &new] {
+			std::fs::create_dir(scope).unwrap();
+			std::fs::write(controllers(scope), "cpu memory").unwrap();
+			std::fs::write(quota(scope), "200000 100000").unwrap();
+		}
+		let stat = entry(&format!("statx 0 {}", controllers(&old).display()));
+		let open = entry(&format!("open 0 {} flags=0x80000", quota(&old).display()));
+		let kept = cgroup_quota(&old).unwrap();
+		assert_eq!(open.observe_scoped(Some(&old)).unwrap(), kept);
+		std::fs::remove_dir_all(&old).unwrap();
+		assert_eq!(stat.observe().unwrap(), "error 2");
+		assert_eq!(stat.observe_scoped(Some(&new)).unwrap(), "present");
+		assert_eq!(open.observe_scoped(Some(&new)).unwrap(), kept);
+		std::fs::write(quota(&new), "100000 100000").unwrap();
+		assert_ne!(open.observe_scoped(Some(&new)).unwrap(), kept);
+		std::fs::remove_file(controllers(&new)).unwrap();
+		assert_eq!(stat.observe_scoped(Some(&new)).unwrap(), "error 2");
+		assert!(open.observe_scoped(Some(&dir.join("moved/other.scope"))).is_err());
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
 	fn refuses_what_it_cannot_observe_again() {
 		for line in [
 			"open 0 /tmp/x flags=0x41",
@@ -1067,6 +1256,8 @@ mod tests {
 				env: BTreeMap::from([("A".to_owned(), BTreeSet::from([None, Some("x".to_owned())]))]),
 				first: BTreeMap::from([("A".to_owned(), BTreeSet::from([None]))]),
 				files: BTreeSet::from(["stat 0 /etc".to_owned()]),
+				quota_callers: BTreeMap::new(),
+				cgroup_callers: BTreeSet::new(),
 				measured: BTreeSet::new(),
 				window: true,
 				processes: 1,

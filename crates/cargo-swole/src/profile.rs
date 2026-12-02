@@ -697,7 +697,8 @@ mod linux {
 		mut read: impl FnMut() -> Result<(), String>,
 	) -> Result<T, String> {
 		let (wake, done) = std::io::pipe().map_err(|e| format!("cannot open a pipe: {e}"))?;
-		std::thread::scope(|scope| {
+		// Drop the read callback before the scope joins the worker, even when a read fails.
+		std::thread::scope(move |scope| {
 			// Its end of the pipe closes as it returns, which wakes the reader one last time.
 			let worker = scope.spawn(move || {
 				let out = run();
@@ -807,9 +808,13 @@ mod linux {
 	impl Ring {
 		/// Maps `fd`'s ring buffer, which the kernel counts against what the user may lock.
 		pub fn map(fd: OwnedFd) -> Result<Self, String> {
+			Self::map_pages(fd, PAGES)
+		}
+
+		fn map_pages(fd: OwnedFd, pages: usize) -> Result<Self, String> {
 			// SAFETY: asks the page size alone.
 			let page = unsafe { sysconf(SC_PAGESIZE) } as usize;
-			let len = (1 + PAGES) * page;
+			let len = (1 + pages) * page;
 			// SAFETY: maps the event's buffer, shared, read and written as the kernel's protocol
 			// says; unmapped on drop.
 			let base = unsafe {
@@ -840,7 +845,7 @@ mod linux {
 			};
 			// A kernel before 4.1 says neither, and puts the data right past the header page.
 			let (offset, size) = if size == 0 {
-				(page, PAGES * page)
+				(page, pages * page)
 			} else {
 				(offset, size)
 			};
@@ -1014,73 +1019,38 @@ mod linux {
 
 	#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 	mod tests {
+		use std::sync::mpsc;
 		use std::time::{Duration, Instant};
 
 		use super::*;
 		use crate::perf::{
 			Attr, EXCLUDE_HV, EXCLUDE_KERNEL, PERF_SAMPLE_IP, PERF_SAMPLE_PERIOD, PERF_SAMPLE_TID, PERF_TYPE_SOFTWARE,
-			WAKE_AT, WATERMARK, perf_event_open,
+			WATERMARK, perf_event_open,
 		};
 
 		/// The software CPU clock's sampling period in nanoseconds: short enough that a fraction of
 		/// a second fills a ring, unless the kernel's sample cap is lower.
 		const PERIOD: u64 = 20_000;
 
-		/// How long the spinner waits for the kernel to write its records before the test fails: well
-		/// past the 82 s a host whose clock the kernel throttles to a sample a tick at 100 Hz takes.
+		/// Bounds the test if either the kernel or reader stops making progress.
 		const WATCHDOG: Duration = Duration::from_secs(300);
-
-		unsafe extern "C" {
-			fn gettid() -> i32;
-		}
-
-		/// How far the kernel wrote into a ring, which the spinner reads while the reader drains it.
-		struct Head(*const AtomicU64);
-
-		// SAFETY: an atomic the kernel and every thread share.
-		unsafe impl Send for Head {}
 
 		#[test]
 		fn reads_a_call_that_takes_more_samples_than_a_ring_holds() {
-			// A thread that waits to spin, which a clock of its own samples while it runs: the kernel
-			// maps no ring of an event that follows threads started later. It outlives the call, as
-			// a ring hangs up on a thread that exits.
-			let (tid, id) = std::sync::mpsc::channel();
-			let (go, wait) = std::sync::mpsc::channel::<(Head, u64)>();
-			let (spun, done) = std::sync::mpsc::channel::<()>();
-			let spinner = std::thread::spawn(move || {
-				// SAFETY: asks the calling thread's ID alone.
-				tid.send(unsafe { gettid() }).unwrap();
-				let Ok((Head(head), goal)) = wait.recv() else {
-					return;
-				};
-				// SAFETY: the ring stays mapped until the test returns, past the call this spin
-				// runs in.
-				let head = unsafe { &*head };
-				// Spun until the kernel wrote the records, however it throttles the clock.
-				let start = Instant::now();
-				while head.load(Ordering::Acquire) < goal {
-					assert!(
-						start.elapsed() < WATCHDOG,
-						"the kernel wrote {} of {goal} bytes of samples in {WATCHDOG:?}",
-						head.load(Ordering::Acquire)
-					);
-					std::hint::spin_loop();
-				}
-				spun.send(()).unwrap();
-				// Until the test drops `go`.
-				let _ = wait.recv();
-			});
+			// A one-page ring keeps the test short even when the kernel throttles the clock.
+			// SAFETY: asks the page size alone.
+			let watermark = unsafe { sysconf(SC_PAGESIZE) } as u32 / 4;
 			let attr = Attr {
 				kind: PERF_TYPE_SOFTWARE,
 				size: size_of::<Attr>() as u32,
 				sample_period: PERIOD,
 				sample_type: PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_PERIOD,
 				flags: EXCLUDE_KERNEL | EXCLUDE_HV | WATERMARK,
-				wakeup_events: WAKE_AT,
+				wakeup_events: watermark,
 				..Attr::default()
 			};
-			let opened = perf_event_open(&attr, id.recv().unwrap(), -1, -1, 0);
+			// The clock samples this thread. Blocking between bursts stops it from producing records.
+			let opened = perf_event_open(&attr, 0, -1, -1, 0);
 			let fd = match opened {
 				Ok(fd) => fd,
 				Err(err) => {
@@ -1095,27 +1065,56 @@ mod linux {
 				}
 			};
 			// SAFETY: the kernel returned a new descriptor, which nothing else owns.
-			let ring = Ring::map(unsafe { OwnedFd::from_raw_fd(fd) }).unwrap();
+			let ring = Ring::map_pages(unsafe { OwnedFd::from_raw_fd(fd) }, 1).unwrap();
+			// The reader maps the same ring separately, while this thread watches its head.
+			let reader_fd = ring.fd().try_clone().unwrap();
 			let capacity = ring.size / MOST_RECORD;
-			// Records past three rings: a throttled clock writes one as the kernel throttles it and
-			// one as it lifts it, around at least one sample, and every record is a sample's size.
-			let goal = 3 * ring.size as u64 + 1;
-			let head = Head(ring.word(DATA_HEAD));
-			let mut rings = Rings {
-				rings: vec![ring],
-				pid: std::process::id(),
-			};
-			let (_, samples) = rings
-				.during({
-					let go = go.clone();
-					move || {
-						go.send((head, goal)).unwrap();
-						done.recv().unwrap();
+			let head = ring.word(DATA_HEAD);
+			let samples = std::thread::scope(|scope| {
+				let (stop, running) = mpsc::channel::<()>();
+				let (drained, progress) = mpsc::channel();
+				let reader = scope.spawn(move || {
+					let mut ring = Ring::map_pages(reader_fd, 1).unwrap();
+					let fds = [ring.fd().as_raw_fd()];
+					let mut samples = Samples::default();
+					watch(
+						"a profile's",
+						&fds,
+						move || {
+							let _ = running.recv();
+						},
+						{
+							let (ring, samples) = (&mut ring, &mut samples);
+							move || {
+								ring.drain(std::process::id(), samples)?;
+								let _ = drained.send(ring.word(DATA_TAIL).load(Ordering::Relaxed));
+								Ok(())
+							}
+						},
+					)
+					.unwrap();
+					samples
+				});
+				let deadline = Instant::now() + WATCHDOG;
+				// Linux wakes the reader when the head moves past each watermark. Wait for its
+				// tail before producing more, so descheduling the reader cannot fill this ring.
+				// Read past three rings since throttle and unthrottle records also move the head.
+				for mark in (watermark as u64..=3 * ring.size as u64).step_by(watermark as usize) {
+					while head.load(Ordering::Acquire) <= mark {
+						assert!(Instant::now() < deadline, "the kernel did not write past byte {mark}");
+						std::hint::spin_loop();
 					}
-				})
-				.unwrap();
-			drop(go);
-			spinner.join().unwrap();
+					loop {
+						let remaining = deadline.saturating_duration_since(Instant::now());
+						let tail = progress.recv_timeout(remaining).expect("the reader stopped draining");
+						if tail > mark {
+							break;
+						}
+					}
+				}
+				drop(stop);
+				reader.join().unwrap()
+			});
 			assert!(
 				samples.count() > capacity as u64,
 				"{} samples against a ring of {capacity}",
