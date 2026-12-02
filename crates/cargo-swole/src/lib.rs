@@ -2,6 +2,8 @@
 //! under stock Valgrind, simulating its caches and branches (`sim`), one process a job, in parallel, and times each by wall clock with
 //! every counter the host allows (`bench`), alone or beside a base commit's.
 
+#![cfg(swole_supported)]
+
 mod attribution;
 #[cfg_attr(
 	not(target_os = "linux"),

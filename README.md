@@ -13,9 +13,9 @@ tree:
 - `swole quick`, an agent's local spot-check, counts them [natively](#quick), once each (and with
   `<base>`, again for each [noise floor](#noise-floors)), with the host's Linux perf counters, 20 to
   50 times faster, and comparable only on hosts like this one.
-- `swole bench`, what gates a release, [times](#bench) them by wall clock on any Linux or macOS host, alone or paired
-  with a base commit's, beside what each process used and every perf counter the host's
-  [capabilities](#capabilities) allow.
+- `swole bench`, what gates a release, [times](#bench) them by wall clock on x86_64 Linux with glibc
+  or macOS, alone or paired with a base commit's, beside what each process used and every perf
+  counter the host's [capabilities](#capabilities) allow.
 
 Each mode also counts each harness benchmark's [heap allocations](#allocations), with no
 privilege, in a pass of its own.

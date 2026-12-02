@@ -18,11 +18,18 @@ const LIBRARIES: [(&str, &[&str]); 5] = [
 ];
 
 fn main() {
+	println!("cargo::rustc-check-cfg=cfg(swole_supported)");
 	for source in ["preload.rs", "allocs.rs", "trace.rs", "interpose.rs", "mapped_libc.rs"] {
 		println!("cargo::rerun-if-changed={source}");
 	}
-	let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
 	let target = std::env::var("TARGET").expect("Cargo sets TARGET");
+	let linux = target == "x86_64-unknown-linux-gnu";
+	// Without an interposer, bench can fail after discovering usable perf counters.
+	if !linux && !target.ends_with("-apple-darwin") {
+		return;
+	}
+	println!("cargo::rustc-cfg=swole_supported");
+	let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
 	let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
 	let build = |name: &str, source: &str, args: &[&str]| {
 		let output = Command::new(&rustc)
@@ -56,32 +63,22 @@ fn main() {
 		}
 	};
 	let empty = |name: &str| std::fs::write(out.join(name), []).expect("OUT_DIR is writable");
-	match target.as_str() {
-		"x86_64-unknown-linux-gnu" => {
-			for (name, cfgs) in LIBRARIES {
-				// Its bytes enter the fingerprint, so nothing of where it was built may: no debug
-				// info, and the toolchain's own lld rather than the host's C compiler, which may add
-				// a search path of the build's, as Nix's does.
-				let args = [&["-Clinker=rust-lld", "-Clinker-flavor=ld.lld"], cfgs].concat();
-				build(name, "preload.rs", &args);
-			}
+	if linux {
+		for (name, cfgs) in LIBRARIES {
+			// Its bytes enter the fingerprint, so nothing of where it was built may: no debug
+			// info, and the toolchain's own lld rather than the host's C compiler, which may add
+			// a search path of the build's, as Nix's does.
+			let args = [&["-Clinker=rust-lld", "-Clinker-flavor=ld.lld"], cfgs].concat();
+			build(name, "preload.rs", &args);
 		}
+	} else {
 		// macOS has `bench` alone, whose allocation pass inserts the interposer, which counts
 		// threads too.
-		target if target.ends_with("-apple-darwin") => {
-			for (name, _) in LIBRARIES {
-				if name != "heap-threads.so" {
-					empty(name);
-				}
-			}
-			build(LIBRARIES[3].0, "interpose.rs", &[]);
-		}
-		// Only x86_64 Linux is fingerprinted, which fails the run first; an empty library keeps
-		// the runner building elsewhere, as its unit tests do.
-		_ => {
-			for (name, _) in LIBRARIES {
+		for (name, _) in LIBRARIES {
+			if name != "heap-threads.so" {
 				empty(name);
 			}
 		}
+		build(LIBRARIES[3].0, "interpose.rs", &[]);
 	}
 }

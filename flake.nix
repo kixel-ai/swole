@@ -88,11 +88,12 @@
               };
         in
         {
-          # Every host times; only x86_64 Linux's counts, which the fingerprint reads CPUID for.
           packages = {
+            quest = quest-cli;
+          }
+          // lib.optionalAttrs (system != "aarch64-linux") {
             default = cargo-swole;
             inherit cargo-swole;
-            quest = quest-cli;
           }
           # For a program bracketing its benchmarks itself, whose hooks build against the
           # header of the Valgrind swole counts under, so a bump moves both.
