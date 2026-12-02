@@ -364,6 +364,13 @@ impl Trace {
 
 	/// Adds what `other`, another count of the same benchmark, read.
 	pub fn extend(&mut self, other: &Trace) {
+		self.extend_observations(other);
+		self.measured.extend(other.measured.iter().cloned());
+		self.window &= other.window;
+	}
+
+	/// Adds inputs from another pass, whose measurement window is checked separately.
+	pub fn extend_observations(&mut self, other: &Trace) {
 		for (name, values) in &other.env {
 			self.env.entry(name.clone()).or_default().extend(values.iter().cloned());
 		}
@@ -380,8 +387,6 @@ impl Trace {
 				.or_default()
 				.extend(opens.iter().cloned());
 		}
-		self.measured.extend(other.measured.iter().cloned());
-		self.window &= other.window;
 		self.processes = self.processes.max(other.processes);
 	}
 
