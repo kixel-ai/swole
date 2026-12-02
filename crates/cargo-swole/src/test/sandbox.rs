@@ -108,6 +108,22 @@ fn namespaces() -> io::Result<()> {
 		if libc::ioctl(fd.as_raw_fd(), libc::SIOCSIFFLAGS, &interface) == -1 {
 			return Err(io::Error::last_os_error());
 		}
+		// A test started by root must also lose the namespace setup capabilities on exec.
+		if libc::prctl(
+			libc::PR_SET_SECUREBITS,
+			libc::SECBIT_NOROOT | libc::SECBIT_NOROOT_LOCKED,
+			0,
+			0,
+			0,
+		) == -1
+		{
+			return Err(io::Error::last_os_error());
+		}
+		// Landlock applies to new opens. A scheduler or caller may have left descriptors
+		// open from outside this namespace; only stdio and our constructor witness survive.
+		if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) == -1 {
+			return Err(io::Error::last_os_error());
+		}
 	}
 	Ok(())
 }

@@ -40,8 +40,8 @@ others reruns alone, to tell a test that broke from one an earlier test's state 
 filters, runs only the tests whose names contain one. Cargo's configured target runner runs
 each binary.
 
-Native Linux batches get private loopback and IPC, a read-only workspace, a fresh writable
-TMPDIR and Cargo's test environment with ambient variables removed. GNU x86_64 and aarch64
+Native Linux batches get private loopback and IPC, a fresh writable TMPDIR and Cargo's test
+environment with ambient variables removed. Landlock restricts file-data writes to TMPDIR. GNU x86_64 and aarch64
 tests use a deterministic clock and RNG. Sleeps, armed timers and expired timed waits fail
 the test. Cross, configured target runners and non-Linux hosts use their own environment.
 
@@ -789,6 +789,11 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 	let env: BTreeMap<String, String> = std::env::vars_os()
 		.filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
 		.collect();
+	let configured_env = if cfg!(target_os = "linux") && options.sandbox {
+		cargo::launch_env_keys(dir, &options.cargo, &env)?
+	} else {
+		BTreeSet::new()
+	};
 	let mut command = Command::new("cargo");
 	command.args(["test", "--message-format=json-render-diagnostics"]);
 	for triple in &launched {
@@ -860,7 +865,7 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 			// Cargo prepends its build and sysroot directories to the ambient loader path.
 			// Only its additions get Landlock read access, even when the caller includes "/".
 			if let Some(inherited) = env.get("LD_LIBRARY_PATH")
-				&& !config.env.contains_key("LD_LIBRARY_PATH")
+				&& !configured_env.contains("LD_LIBRARY_PATH")
 				&& let Some(paths) = launch_env.get_mut("LD_LIBRARY_PATH")
 			{
 				let inherited: BTreeSet<_> = std::env::split_paths(inherited).collect();
@@ -876,7 +881,7 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 					"PATH" | "LD_LIBRARY_PATH" | "CARGO" | "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH"
 				) || name.starts_with("CARGO_PKG_")
 					|| name.starts_with("CARGO_BIN_EXE_")
-					|| config.env.contains_key(name)
+					|| configured_env.contains(name)
 					|| env.get(name) != Some(value)
 			});
 			for name in [

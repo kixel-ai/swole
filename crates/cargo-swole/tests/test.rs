@@ -544,6 +544,54 @@ fn runs_each_binary_through_cross_with_init() {
 	);
 }
 
+#[test]
+fn shuffles_batch_membership_and_supported_libtest_order_by_seed() {
+	let mut source = String::from(
+		r#"
+#[cfg(test)]
+mod order {
+	fn record(name: &str) {
+		use std::io::Write;
+		let path = std::env::var_os("FX_ORDER").unwrap();
+		let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+		file.write_all(format!("{} {name}\n", std::process::id()).as_bytes()).unwrap();
+	}
+"#,
+	);
+	for name in 'a'..='h' {
+		source.push_str(&format!("#[test] fn {name}() {{ record(\"{name}\"); }}\n"));
+	}
+	source.push('}');
+	let dir = fixture("swole-test-shuffle", &source);
+	let log = dir.join("order");
+	let run = |seed: &str, jobs: &str, unstable: bool| {
+		std::fs::write(&log, "").unwrap();
+		let mut cmd = swole(&dir, &["--no-clippy", "--jobs", jobs, "--shuffle", seed, "order::"]);
+		cmd.env("FX_ORDER", &log).env_remove("RUSTC_BOOTSTRAP");
+		if unstable {
+			// libtest's runtime switch permits the same -Z flags as the nightly compiler.
+			cmd.env("RUSTC_BOOTSTRAP", "1");
+		}
+		let out = cmd.output().unwrap();
+		assert!(out.status.success(), "{}", text(&out));
+		let mut groups = std::collections::BTreeMap::<String, String>::new();
+		for line in std::fs::read_to_string(&log).unwrap().lines() {
+			let (pid, name) = line.split_once(' ').unwrap();
+			groups.entry(pid.to_owned()).or_default().push_str(name);
+		}
+		let mut groups: Vec<_> = groups.into_values().collect();
+		groups.sort();
+		groups
+	};
+	let first = run("7", "2", false);
+	assert_eq!(first.len(), 2);
+	assert_eq!(first, run("7", "2", false));
+	assert_ne!(first, run("8", "2", false));
+	let one = run("7", "1", true);
+	assert_eq!(one, run("7", "1", true));
+	assert_ne!(one, run("8", "1", true));
+}
+
 #[cfg(all(
 	target_os = "linux",
 	target_env = "gnu",
