@@ -2674,6 +2674,62 @@ fn main() {
 }
 
 #[test]
+fn remeasures_when_an_open_target_moves_during_setup() {
+	let repo = scratch("reuse-open-target");
+	let cache = scratch("reuse-open-target-cache");
+	reader(&repo);
+	let package = repo.join("a");
+	let manifest = package.join("Cargo.toml");
+	let text = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(&manifest, text + "\n[[bench]]\nname = \"more\"\nharness = false\n").unwrap();
+	std::fs::write(package.join("benches/more.rs"), "fn main() {}\n").unwrap();
+	for dir in ["old", "new"] {
+		std::fs::create_dir(package.join(dir)).unwrap();
+		std::fs::write(package.join(dir).join("input"), "same contents").unwrap();
+	}
+	std::fs::hard_link(package.join("old/input"), package.join("old/alias")).unwrap();
+	std::os::unix::fs::symlink("old", package.join("current")).unwrap();
+	std::os::unix::fs::symlink("new", package.join("next-current")).unwrap();
+	std::fs::write(
+		package.join("benches/e.rs"),
+		r#"use std::fs::{self, File};
+use std::os::unix::fs::MetadataExt;
+
+fn setup() -> u64 {
+	let input = File::open("current/input").unwrap();
+	// Switch the parent link after opening, without touching either input file.
+	if let Err(error) = fs::rename("next-current", "current") {
+		assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+	}
+	input.metadata().unwrap().nlink()
+}
+
+#[swole::bench(setup = setup)]
+fn links(links: &u64) {
+	for i in 0..*links {
+		std::hint::black_box(i);
+	}
+}
+
+fn main() {
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
+	let run = |args: &[&str]| reusing(&repo, &cache, "sim", &[], args, &["a/benches/e.rs::links"]);
+	let (cold, _, _) = run(&[]);
+	let (updated, err, report) = run(&[]);
+	assert!(reuse_line(&err).starts_with("0 of 1"), "{err}");
+	assert_ne!(updated, cold);
+	let (warm, err, _) = run(&[]);
+	assert!(reuse_line(&err).starts_with("1 of 1"), "{err}");
+	let (fresh, _, fresh_report) = run(&["--no-cache"]);
+	assert_eq!(warm, fresh);
+	assert_eq!((updated, report), (fresh, fresh_report));
+}
+
+#[test]
 fn reuses_a_native_count_too() {
 	let repo = scratch("reuse-quick");
 	let cache = scratch("reuse-quick-cache");

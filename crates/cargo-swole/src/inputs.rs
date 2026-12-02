@@ -8,6 +8,8 @@
 //! with the host.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
@@ -28,6 +30,8 @@ pub struct Trace {
 	/// (`-> <target>`), an open or access mode (`mode=<mode>`), a statx mask (`mask=<mask>`),
 	/// and the call's flags (`flags=<hex>`). A process's look under `/proc/self/` at itself is left out.
 	pub files: BTreeSet<String>,
+	/// The resolved targets each successful open returned, keyed by its file record.
+	pub(crate) opened: BTreeMap<String, BTreeSet<Option<PathBuf>>>,
 	/// Each read a measured call made, as a run that fails names it.
 	pub measured: BTreeSet<String>,
 	/// The value each process that measured first read each variable with, which the merged
@@ -115,7 +119,7 @@ fn launch_path(path: &Path) -> bool {
 }
 
 /// A field as the preload escapes it, every byte but printable ASCII as `\xNN`.
-fn unescape(field: &str) -> Result<String, String> {
+fn unescape(field: &str) -> Result<Vec<u8>, String> {
 	let mut out = Vec::with_capacity(field.len());
 	let mut bytes = field.bytes();
 	while let Some(byte) = bytes.next() {
@@ -131,7 +135,7 @@ fn unescape(field: &str) -> Result<String, String> {
 				.ok_or(format!("{field} escapes a byte wrongly"))?,
 		);
 	}
-	Ok(String::from_utf8_lossy(&out).into_owned())
+	Ok(out)
 }
 
 impl Trace {
@@ -167,8 +171,18 @@ impl Trace {
 			) else {
 				return Err(format!("its trace holds a line swole cannot read: {line}"));
 			};
-			let detail = fields.next().map(unescape).transpose()?;
+			let opens = matches!(call, "open" | "openat" | "fopen" | "opendir");
+			let detail = if !opens || call == "fopen" {
+				fields
+					.next()
+					.map(unescape)
+					.transpose()?
+					.map(|value| String::from_utf8_lossy(&value).into_owned())
+			} else {
+				None
+			};
 			let subject = unescape(subject)?;
+			let subject = String::from_utf8_lossy(&subject).into_owned();
 			let measured = match phase {
 				"setup" => false,
 				"measured" => true,
@@ -208,6 +222,14 @@ impl Trace {
 					.map_err(|_| format!("its trace holds a line swole cannot read: {line}"))?;
 				if flags != 0 || replay {
 					entry += &format!(" flags={flags:#x}");
+				}
+				if opens && result == "0" {
+					let target = fields
+						.next()
+						.map(unescape)
+						.transpose()?
+						.map(|path| PathBuf::from(OsString::from_vec(path)));
+					self.opened.entry(entry.clone()).or_default().insert(target);
 				}
 				self.files.insert(entry);
 			}
@@ -283,6 +305,12 @@ impl Trace {
 				.extend(values.iter().cloned());
 		}
 		self.files.extend(other.files.iter().cloned());
+		for (entry, targets) in &other.opened {
+			self.opened
+				.entry(entry.clone())
+				.or_default()
+				.extend(targets.iter().cloned());
+		}
 		self.processes = self.processes.max(other.processes);
 	}
 
@@ -692,8 +720,8 @@ mod tests {
 				 setup getenv 1 0 OPENSSL_ia32cap 00000000000000ff\n\
 				 setup getenv 0 0 RUST_MIN_STACK\n\
 				 setup opendir 0 0 /proc/self/task\n\
-				 setup open 0 524288 /work/fixtures/a\\x20b.bin\n\
-				 setup fopen 0 0 /work/conf r\n\
+				 setup open 0 524288 /work/fixtures/a\\x20b.bin /work/real\\x20file\n\
+				 setup fopen 0 0 /work/conf r /work/real-conf\n\
 				 setup statx 2 0 /work/missing\n\
 				 setup readlink 0 0 /work/link /work/target\n\
 				 setup opendir 0 0 /work\n\
@@ -726,6 +754,14 @@ mod tests {
 		// RUST_LOG was first read unset, then set.
 		assert_eq!(trace.first["RUST_LOG"], BTreeSet::from([None]));
 		assert!(!trace.first.contains_key("LD_PRELOAD"));
+		assert_eq!(
+			trace.opened["open 0 /work/fixtures/a b.bin flags=0x80000"],
+			BTreeSet::from([Some(PathBuf::from("/work/real file"))]),
+		);
+		assert_eq!(
+			trace.opened["fopen 0 /work/conf mode=r"],
+			BTreeSet::from([Some(PathBuf::from("/work/real-conf"))]),
+		);
 		assert_eq!(
 			trace.files(Path::new("/work")),
 			[

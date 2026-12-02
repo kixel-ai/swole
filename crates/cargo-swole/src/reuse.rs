@@ -390,7 +390,7 @@ impl Reuse {
 				.lock()
 				.expect("the memo's lock is never poisoned")
 				.entry(line.to_owned())
-				.or_insert_with(|| entry.observe())
+				.or_insert_with(|| entry.observe(None))
 				.clone();
 			match now {
 				Ok(now) if now == was => {}
@@ -442,7 +442,7 @@ impl Reuse {
 		let mut files = Vec::new();
 		for line in &trace.files {
 			let entry = Entry::parse(line).ok_or(format!("it read a path swole cannot parse: {line}"))?;
-			let seen = entry.observe()?;
+			let seen = entry.observe(trace.opened.get(line))?;
 			// What the process found must still hold, or the file moved while it ran.
 			let found = if entry.errno == 0 {
 				!seen.starts_with("error ")
@@ -741,7 +741,7 @@ impl Entry {
 
 	/// What the path holds now, as one line: `error <errno>` when the call would fail, or what it
 	/// would read. Fails when that is nothing swole can check, such as a device's output.
-	fn observe(&self) -> Result<String, String> {
+	fn observe(&self, opened: Option<&BTreeSet<Option<PathBuf>>>) -> Result<String, String> {
 		let path = Path::new(&self.path);
 		if !path.is_absolute() || self.path.contains('\u{fffd}') {
 			return Err(format!("{} is a path swole could not resolve", self.path));
@@ -756,9 +756,12 @@ impl Entry {
 		let read = |e: std::io::Error| format!("cannot read {}: {e}", self.path);
 		let failed = |e: &std::io::Error| format!("error {}", e.raw_os_error().unwrap_or(-1));
 		let resolved = |follow| {
-			open_target(path, follow)
-				.map(|name| digest(name.as_os_str().as_bytes()))
-				.map_err(read)
+			let name = open_target(path, follow).map_err(read)?;
+			// A parent symlink may have moved without changing the input file's timestamps.
+			if opened.is_some_and(|seen| seen.len() != 1 || seen.first().and_then(Option::as_ref) != Some(&name)) {
+				return Err(format!("{} no longer names the target it opened", self.path));
+			}
+			Ok(digest(name.as_os_str().as_bytes()))
 		};
 		let nofollow = matches!(look, Look::Contents) && self.flags & O_NOFOLLOW != 0;
 		let meta = match look {
@@ -1150,6 +1153,7 @@ fn decode(value: &Value) -> Result<Found, String> {
 			env: values(&value["env"])?,
 			first: values(&value["first"])?,
 			files,
+			opened: BTreeMap::new(),
 			measured: BTreeSet::new(),
 			window: true,
 			processes: 1,
@@ -1199,7 +1203,7 @@ mod tests {
 	fn observes_what_a_read_depends_on_and_notices_each_change() {
 		let dir = temp("observe");
 		let file = dir.join("fixture");
-		let at = |line: String| entry(&line).observe();
+		let at = |line: String| entry(&line).observe(None);
 		let open = format!("open 0 {} flags=0x80000", file.display());
 		let missing = format!("stat 2 {}", file.display());
 		let stat = format!("stat 0 {}", file.display());
@@ -1260,9 +1264,9 @@ mod tests {
 			"statx 0 /tmp/x",
 			"recvfrom 0 /tmp/x",
 		] {
-			assert!(entry(line).observe().is_err(), "{line}");
+			assert!(entry(line).observe(None).is_err(), "{line}");
 		}
-		assert!(entry("open 0 /dev/null flags=0x80000").observe().is_err());
+		assert!(entry("open 0 /dev/null flags=0x80000").observe(None).is_err());
 	}
 
 	#[test]
@@ -1310,6 +1314,7 @@ mod tests {
 				env: BTreeMap::from([("A".to_owned(), BTreeSet::from([None, Some("x".to_owned())]))]),
 				first: BTreeMap::from([("A".to_owned(), BTreeSet::from([None]))]),
 				files: BTreeSet::from(["stat 0 /etc".to_owned()]),
+				opened: BTreeMap::new(),
 				measured: BTreeSet::new(),
 				window: true,
 				processes: 1,

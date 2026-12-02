@@ -274,17 +274,20 @@ unsafe fn bytes<'a>(s: *const c_char) -> &'a [u8] {
 
 /// Records the read `call` made of `subject`, with `flags`, the call's own, and what it found:
 /// `result`, and `detail`, such as a value's hash or a link's target.
-fn record(call: Call, result: i32, flags: c_int, subject: &[&[u8]], detail: &[u8]) {
+fn record(call: Call, result: i32, flags: c_int, subject: &[&[u8]], detail: &[&[u8]]) {
 	record_in(MEASURING.load(Relaxed), call, result, flags, subject, detail);
 }
 
 /// As [`record`], for a call made while the harness has a call measured, or not.
-fn record_in(measured: bool, call: Call, result: i32, flags: c_int, subject: &[&[u8]], detail: &[u8]) {
+fn record_in(measured: bool, call: Call, result: i32, flags: c_int, subject: &[&[u8]], detail: &[&[u8]]) {
 	let header = [measured as u8, call as u8];
 	let result = result.to_le_bytes();
 	let flags = flags.to_le_bytes();
-	let mut parts: [&[u8]; 9] = [&header, &result, &flags, b"", b"", b"", b"", b"\0", detail];
-	for (part, piece) in parts.iter_mut().skip(3).take(4).zip(subject) {
+	let mut parts: [&[u8]; 11] = [&header, &result, &flags, b"", b"", b"", b"", b"\0", b"", b"", b""];
+	for (part, piece) in parts[3..7].iter_mut().zip(subject) {
+		*part = piece;
+	}
+	for (part, piece) in parts[8..].iter_mut().zip(detail) {
 		*part = piece;
 	}
 	locked(|recorder| recorder.add(&parts));
@@ -325,7 +328,7 @@ fn decimal(mut n: u32, digits: &mut [u8; 10]) -> &[u8] {
 /// # Safety
 ///
 /// `path` is a NUL-terminated string, or null.
-unsafe fn read_at(call: Call, dir: c_int, path: *const c_char, result: i32, flags: c_int, detail: &[u8]) {
+unsafe fn read_at(call: Call, dir: c_int, path: *const c_char, result: i32, flags: c_int, detail: &[&[u8]]) {
 	let empty_path = matches!(call, Call::Faccessat | Call::Fstat | Call::Fstatat | Call::Statx)
 		&& flags & AT_EMPTY_PATH != 0;
 	let path = if path.is_null() {
@@ -408,6 +411,7 @@ type Open2 = unsafe extern "C" fn(*const c_char, c_int) -> c_int;
 type Openat = unsafe extern "C" fn(c_int, *const c_char, c_int, c_uint) -> c_int;
 type Openat2 = unsafe extern "C" fn(c_int, *const c_char, c_int) -> c_int;
 type Fopen = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_void;
+type Fileno = unsafe extern "C" fn(*mut c_void) -> c_int;
 type Opendir = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type Fdopendir = unsafe extern "C" fn(c_int) -> *mut c_void;
 type Readdir = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
@@ -454,6 +458,7 @@ reals! {
 	real_openat64_2 = "__openat64_2": Openat2;
 	real_fopen = "fopen": Fopen;
 	real_fopen64 = "fopen64": Fopen;
+	real_fileno = "fileno": Fileno;
 	real_opendir = "opendir": Opendir;
 	real_fdopendir = "fdopendir": Fdopendir;
 	real_readdir = "readdir": Readdir;
@@ -535,7 +540,8 @@ unsafe fn looked_up(call: Call, name: *const c_char, value: *const c_char) {
 	let hash = hash.to_le_bytes();
 	// SAFETY: the caller hands a C string.
 	let name = unsafe { bytes(name) };
-	record(call, set as i32, 0, &[name], if set { &hash } else { b"" });
+	let detail: &[u8] = if set { &hash } else { b"" };
+	record(call, set as i32, 0, &[name], &[detail]);
 }
 
 #[unsafe(no_mangle)]
@@ -558,19 +564,25 @@ pub unsafe extern "C" fn secure_getenv(name: *const c_char) -> *mut c_char {
 
 // Filesystem reads: each path, made absolute, with the error the call failed with, or 0.
 
-/// Defines functions that take a path, forward it, and record the read with how it went.
+/// Defines path calls and records what each found, including a new descriptor's name.
 macro_rules! by_path {
-	($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $real:ident, $call:ident, $dir:expr, $path:ident, $flags:expr, $detail:expr, $failed:expr;)*) => {$(
+	($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $real:ident, $call:ident, $dir:expr, $path:ident, $flags:expr, $detail:expr, $failed:expr $(, $fd:expr)?;)*) => {$(
 		#[unsafe(no_mangle)]
 		pub unsafe extern "C" fn $name($($arg: $ty),*) -> $ret {
 			// SAFETY: the caller's arguments, as it passed them.
 			let out = unsafe { $real()($($arg),*) };
 			let saved = errno();
 			let failed: fn(&$ret) -> bool = $failed;
+			let failed = failed(&out);
 			// SAFETY: the caller hands a C string or null.
-			let detail: &[u8] = $detail;
+			let detail: [&[u8]; 1] = [$detail];
+			$(
+				let mut name = [0u8; PATH_MAX];
+				let target = if failed { b"" } else { fd_path(($fd)(out), &mut name).unwrap_or_default() };
+				let detail = [detail[0], b"\0", target];
+			)?
 			// SAFETY: the caller hands a C string or null.
-			unsafe { read_at(Call::$call, $dir, $path, result(failed(&out), saved), $flags, detail) };
+			unsafe { read_at(Call::$call, $dir, $path, result(failed, saved), $flags, &detail) };
 			set_errno(saved);
 			out
 		}
@@ -599,20 +611,26 @@ fn null_char(out: &*mut c_char) -> bool {
 	out.is_null()
 }
 
+/// The descriptor of a stream that fopen opened.
+fn file_fd(file: *mut c_void) -> c_int {
+	// SAFETY: by_path passes the stream only once fopen succeeded.
+	unsafe { real_fileno()(file) }
+}
+
 by_path! {
-	open(path: *const c_char, flags: c_int, mode: c_uint) -> c_int = real_open, Open, AT_FDCWD, path, flags, b"", negative;
-	open64(path: *const c_char, flags: c_int, mode: c_uint) -> c_int = real_open64, Open, AT_FDCWD, path, flags, b"", negative;
-	__open_2(path: *const c_char, flags: c_int) -> c_int = real_open_2, Open, AT_FDCWD, path, flags, b"", negative;
-	__open64_2(path: *const c_char, flags: c_int) -> c_int = real_open64_2, Open, AT_FDCWD, path, flags, b"", negative;
-	openat(dir: c_int, path: *const c_char, flags: c_int, mode: c_uint) -> c_int = real_openat, Openat, dir, path, flags, b"", negative;
-	openat64(dir: c_int, path: *const c_char, flags: c_int, mode: c_uint) -> c_int = real_openat64, Openat, dir, path, flags, b"", negative;
-	__openat_2(dir: c_int, path: *const c_char, flags: c_int) -> c_int = real_openat_2, Openat, dir, path, flags, b"", negative;
-	__openat64_2(dir: c_int, path: *const c_char, flags: c_int) -> c_int = real_openat64_2, Openat, dir, path, flags, b"", negative;
+	open(path: *const c_char, flags: c_int, mode: c_uint) -> c_int = real_open, Open, AT_FDCWD, path, flags, b"", negative, |fd| fd;
+	open64(path: *const c_char, flags: c_int, mode: c_uint) -> c_int = real_open64, Open, AT_FDCWD, path, flags, b"", negative, |fd| fd;
+	__open_2(path: *const c_char, flags: c_int) -> c_int = real_open_2, Open, AT_FDCWD, path, flags, b"", negative, |fd| fd;
+	__open64_2(path: *const c_char, flags: c_int) -> c_int = real_open64_2, Open, AT_FDCWD, path, flags, b"", negative, |fd| fd;
+	openat(dir: c_int, path: *const c_char, flags: c_int, mode: c_uint) -> c_int = real_openat, Openat, dir, path, flags, b"", negative, |fd| fd;
+	openat64(dir: c_int, path: *const c_char, flags: c_int, mode: c_uint) -> c_int = real_openat64, Openat, dir, path, flags, b"", negative, |fd| fd;
+	__openat_2(dir: c_int, path: *const c_char, flags: c_int) -> c_int = real_openat_2, Openat, dir, path, flags, b"", negative, |fd| fd;
+	__openat64_2(dir: c_int, path: *const c_char, flags: c_int) -> c_int = real_openat64_2, Openat, dir, path, flags, b"", negative, |fd| fd;
 	// SAFETY: fopen's mode is a C string.
-	fopen(path: *const c_char, mode: *const c_char) -> *mut c_void = real_fopen, Fopen, AT_FDCWD, path, 0, unsafe { string(mode) }, null;
+	fopen(path: *const c_char, mode: *const c_char) -> *mut c_void = real_fopen, Fopen, AT_FDCWD, path, 0, unsafe { string(mode) }, null, file_fd;
 	// SAFETY: as fopen's.
-	fopen64(path: *const c_char, mode: *const c_char) -> *mut c_void = real_fopen64, Fopen, AT_FDCWD, path, 0, unsafe { string(mode) }, null;
-	opendir(path: *const c_char) -> *mut c_void = real_opendir, Opendir, AT_FDCWD, path, 0, b"", null;
+	fopen64(path: *const c_char, mode: *const c_char) -> *mut c_void = real_fopen64, Fopen, AT_FDCWD, path, 0, unsafe { string(mode) }, null, file_fd;
+	opendir(path: *const c_char) -> *mut c_void = real_opendir, Opendir, AT_FDCWD, path, 0, b"", null, stream_fd;
 	stat(path: *const c_char, buf: *mut c_void) -> c_int = real_stat, Stat, AT_FDCWD, path, 0, b"", negative;
 	stat64(path: *const c_char, buf: *mut c_void) -> c_int = real_stat64, Stat, AT_FDCWD, path, 0, b"", negative;
 	lstat(path: *const c_char, buf: *mut c_void) -> c_int = real_lstat, Lstat, AT_FDCWD, path, 0, b"", negative;
@@ -636,7 +654,7 @@ macro_rules! stat_at {
 			let out = unsafe { $real()($($arg),*) };
 			let saved = errno();
 			// SAFETY: the path is the caller's C string, or null for descriptor stats.
-			unsafe { read_at(Call::$call, $dir, $path, result(out < 0, saved), $flags, $detail) };
+			unsafe { read_at(Call::$call, $dir, $path, result(out < 0, saved), $flags, &[$detail]) };
 			set_errno(saved);
 			out
 		}
@@ -663,7 +681,7 @@ stat_at! {
 /// Records that a process or a connection was started. Never as a measured read: it takes no
 /// input in, so only swole's reuse refuses it, and a benchmark that makes a socket still counts.
 fn started(call: Call) {
-	record_in(false, call, 0, 0, &[b"/"], b"");
+	record_in(false, call, 0, 0, &[b"/"], &[]);
 }
 
 #[unsafe(no_mangle)]
@@ -737,7 +755,7 @@ pub unsafe extern "C" fn readlink(path: *const c_char, buf: *mut c_char, size: u
 	let len = unsafe { real_readlink()(path, buf, size) };
 	let saved = errno();
 	// SAFETY: the caller hands a C string or null.
-	unsafe { read_at(Call::Readlink, AT_FDCWD, path, result(len < 0, saved), 0, target(buf, len)) };
+	unsafe { read_at(Call::Readlink, AT_FDCWD, path, result(len < 0, saved), 0, &[target(buf, len)]) };
 	set_errno(saved);
 	len
 }
@@ -748,7 +766,7 @@ pub unsafe extern "C" fn readlinkat(dir: c_int, path: *const c_char, buf: *mut c
 	let len = unsafe { real_readlinkat()(dir, path, buf, size) };
 	let saved = errno();
 	// SAFETY: the caller hands a C string or null.
-	unsafe { read_at(Call::Readlinkat, dir, path, result(len < 0, saved), 0, target(buf, len)) };
+	unsafe { read_at(Call::Readlinkat, dir, path, result(len < 0, saved), 0, &[target(buf, len)]) };
 	set_errno(saved);
 	len
 }
@@ -757,7 +775,7 @@ pub unsafe extern "C" fn readlinkat(dir: c_int, path: *const c_char, buf: *mut c
 fn listed(call: Call, fd: c_int, err: i32) {
 	let mut buf = [0u8; PATH_MAX];
 	let path = fd_path(fd, &mut buf).unwrap_or(b"?");
-	record(call, err, 0, &[path], b"");
+	record(call, err, 0, &[path], &[]);
 }
 
 #[unsafe(no_mangle)]
@@ -873,8 +891,8 @@ fn hex(nibble: u8) -> u8 {
 /// setup getenv 1 0 NAME <value's FNV-1a, 16 hex digits>
 /// setup getenv 0 0 NAME
 /// measured stat 2 0 /absolute/path
-/// setup open 0 524288 /absolute/path
-/// setup fopen 0 0 /absolute/path r
+/// setup open 0 524288 /absolute/path /resolved/path
+/// setup fopen 0 0 /absolute/path r /resolved/path
 /// setup readlink 0 0 /absolute/link target
 /// end
 /// ```
@@ -927,6 +945,15 @@ extern "C" fn flush() {
 			let split = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
 			let (subject, detail) = rest.split_at_checked(split).unwrap_or((rest, b""));
 			let detail = detail.get(1..).unwrap_or_default();
+			let (detail, opened) = if [
+				Call::Open as usize, Call::Openat as usize, Call::Fopen as usize, Call::Opendir as usize,
+			].contains(&call) {
+				let split = detail.iter().position(|&byte| byte == 0).unwrap_or(detail.len());
+				let (detail, opened) = detail.split_at_checked(split).unwrap_or((detail, b""));
+				(detail, opened.get(1..).unwrap_or_default())
+			} else {
+				(detail, b"" as &[u8])
+			};
 			file.put(if phase != 0 { b"measured " } else { b"setup " });
 			file.put(NAMES.get(call).copied().unwrap_or(b"?"));
 			file.put(b" ");
@@ -954,6 +981,10 @@ extern "C" fn flush() {
 			} else if !detail.is_empty() {
 				file.put(b" ");
 				file.escaped(detail);
+			}
+			if !opened.is_empty() {
+				file.put(b" ");
+				file.escaped(opened);
 			}
 			file.put(b"\n");
 		}
