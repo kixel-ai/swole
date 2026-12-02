@@ -174,7 +174,11 @@ fn fixture(name: &str, extra: &str) -> Scratch {
 
 /// `swole test` in `dir` with `args`, outside any mbx reservation.
 fn swole(dir: &Path, args: &[&str]) -> Command {
-	installed(Path::new(env!("CARGO_BIN_EXE_swole")), dir, args)
+	// These fixtures intentionally inherit failure switches, write a PID file outside TMPDIR
+	// and sleep against a real watchdog.
+	let mut flags = vec!["--no-sandbox", "--real-time"];
+	flags.extend(args);
+	installed(Path::new(env!("CARGO_BIN_EXE_swole")), dir, &flags)
 }
 
 /// `swole test` run from `program`, a copy of swole.
@@ -538,4 +542,258 @@ fn runs_each_binary_through_cross_with_init() {
 		runs.lines().all(|line| line.starts_with("opts=[--init] test ")),
 		"{log}"
 	);
+}
+
+#[cfg(all(
+	target_os = "linux",
+	target_env = "gnu",
+	any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod native {
+	use super::*;
+
+	fn strict(dir: &Path, args: &[&str]) -> Command {
+		installed(Path::new(env!("CARGO_BIN_EXE_swole")), dir, args)
+	}
+
+	#[test]
+	fn rejects_expired_waits_and_allows_ready_io_and_paused_time() {
+		let dir = fixture(
+			"swole-test-clock",
+			r#"
+#[cfg(test)]
+mod clock {
+	use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+	const MS: Duration = Duration::from_millis(1);
+
+	#[test]
+	fn native_sleep() { std::thread::sleep(MS); }
+
+	#[tokio::test]
+	async fn async_sleep() { tokio::time::sleep(MS).await; }
+
+	#[tokio::test(start_paused = true)]
+	async fn paused() { tokio::time::sleep(Duration::from_secs(3600)).await; }
+
+	#[tokio::test]
+	async fn ready_io() {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		tokio::time::timeout(Duration::from_secs(5), async {
+			let (client, server) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+			client.unwrap();
+			server.unwrap();
+		}).await.unwrap();
+	}
+
+	#[test]
+	fn random_clock() {
+		let mut bytes = [0_u8; 8];
+		assert_eq!(unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) }, 0);
+		let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+		assert_eq!(since.as_secs(), 1767225600);
+		let a = Instant::now();
+		let b = Instant::now();
+		let step = b.duration_since(a).as_nanos();
+		assert!(step > 0);
+		if let Some(path) = std::env::var_os("FX_SAMPLE") {
+			std::fs::write(path, format!("{bytes:?} {step}")).unwrap();
+		}
+	}
+
+	#[test]
+	fn expired_poll() {
+		unsafe { libc::poll(std::ptr::null_mut(), 0, 1); }
+	}
+
+	#[test]
+	fn expired_epoll_mask() {
+		unsafe {
+			let fd = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+			assert!(fd >= 0);
+			let mut event: libc::epoll_event = std::mem::zeroed();
+			libc::epoll_pwait(fd, &mut event, 1, 1, std::ptr::null());
+		}
+	}
+
+	#[test]
+	fn clock_sleep() {
+		let span = libc::timespec { tv_sec: 0, tv_nsec: 1_000_000 };
+		unsafe { libc::clock_nanosleep(libc::CLOCK_MONOTONIC, 0, &span, std::ptr::null_mut()); }
+	}
+
+	#[test]
+	fn expired_clockwait() {
+		unsafe extern "C" {
+			fn pthread_cond_clockwait(cond: *mut libc::pthread_cond_t, mutex: *mut libc::pthread_mutex_t,
+				clock: libc::clockid_t, at: *const libc::timespec) -> i32;
+		}
+		unsafe {
+			let mut cond = libc::PTHREAD_COND_INITIALIZER;
+			let mut mutex = libc::PTHREAD_MUTEX_INITIALIZER;
+			libc::pthread_mutex_lock(&mut mutex);
+			let mut at: libc::timespec = std::mem::zeroed();
+			libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut at);
+			pthread_cond_clockwait(&mut cond, &mut mutex, libc::CLOCK_MONOTONIC, &at);
+		}
+	}
+
+	#[test]
+	fn expired_futex() {
+		let value = 0_i32;
+		let span = libc::timespec { tv_sec: 0, tv_nsec: 1_000_000 };
+		unsafe { libc::syscall(libc::SYS_futex, &value, libc::FUTEX_WAIT, 0, &span, 0, 0); }
+	}
+
+	#[test]
+	fn armed_timerfd() {
+		unsafe {
+			let fd = libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_CLOEXEC);
+			assert!(fd >= 0);
+			let mut timer: libc::itimerspec = std::mem::zeroed();
+			assert_eq!(libc::timerfd_settime(fd, 0, &timer, std::ptr::null_mut()), 0);
+			timer.it_value.tv_nsec = 1_000_000;
+			libc::timerfd_settime(fd, 0, &timer, std::ptr::null_mut());
+		}
+	}
+
+	#[test]
+	fn armed_timer() {
+		unsafe {
+			let mut id: libc::timer_t = std::ptr::null_mut();
+			assert_eq!(libc::timer_create(libc::CLOCK_MONOTONIC, std::ptr::null_mut(), &mut id), 0);
+			let mut timer: libc::itimerspec = std::mem::zeroed();
+			timer.it_value.tv_sec = 100;
+			libc::timer_settime(id, 0, &timer, std::ptr::null_mut());
+		}
+	}
+
+	#[test]
+	fn expired_cond() {
+		unsafe {
+			let mut cond = libc::PTHREAD_COND_INITIALIZER;
+			let mut mutex = libc::PTHREAD_MUTEX_INITIALIZER;
+			libc::pthread_mutex_lock(&mut mutex);
+			let mut at: libc::timespec = std::mem::zeroed();
+			libc::clock_gettime(libc::CLOCK_REALTIME, &mut at);
+			libc::pthread_cond_timedwait(&mut cond, &mut mutex, &at);
+		}
+	}
+}
+"#,
+		);
+		std::fs::write(dir.join("Cargo.toml"), format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\ntokio = {{ version = \"=1.54.1\", features = [\"rt\", \"macros\", \"net\", \"time\", \"test-util\"] }}\n")).unwrap();
+		let out = strict(&dir, &["--no-clippy", "--no-sandbox", "--jobs", "1", "clock::"])
+			.output()
+			.unwrap();
+		let report = text(&out);
+		assert!(!out.status.success(), "{report}");
+		for (name, call) in [
+			("native_sleep", "nanosleep"),
+			("async_sleep", "epoll_"),
+			("expired_poll", "poll"),
+			("expired_futex", "SYS_FUTEX"),
+			("armed_timerfd", "timerfd_settime"),
+			("armed_timer", "timer_settime"),
+			("expired_cond", "pthread_cond_timedwait"),
+			("expired_clockwait", "pthread_cond_clockwait"),
+			("expired_epoll_mask", "epoll_pwait"),
+			("clock_sleep", "clock_nanosleep"),
+		] {
+			let result = failure(&report, &format!("clock::{name}"));
+			assert!(result.contains(call) && result.contains("--real-time"), "{result}");
+		}
+		assert!(report.contains("3 passed, 10 failed"), "{report}");
+		let out = strict(
+			&dir,
+			&[
+				"--no-clippy",
+				"--no-sandbox",
+				"--real-time",
+				"native_sleep",
+				"async_sleep",
+			],
+		)
+		.output()
+		.unwrap();
+		assert!(
+			out.status.success() && text(&out).contains("2 passed"),
+			"{}",
+			text(&out)
+		);
+		let sample = |warp: bool, seed: &str| {
+			let path = dir.join("sample");
+			let mut args = vec!["--no-clippy", "--no-sandbox", "--shuffle", seed, "random_clock"];
+			if warp {
+				args.push("--time-warp");
+			}
+			let out = strict(&dir, &args).env("FX_SAMPLE", &path).output().unwrap();
+			assert!(out.status.success(), "{}", text(&out));
+			std::fs::read_to_string(path).unwrap()
+		};
+		let fixed = sample(false, "7");
+		assert!(fixed.ends_with(" 1000"), "{fixed}");
+		let warped = sample(true, "7");
+		assert_eq!(warped, sample(true, "7"));
+		assert_ne!(warped, sample(true, "8"));
+		assert_eq!(fixed.rsplit_once(' ').unwrap().0, warped.rsplit_once(' ').unwrap().0);
+	}
+
+	#[test]
+	fn isolates_the_network_files_and_environment_of_each_batch() {
+		let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let port = holder.local_addr().unwrap().port();
+		let dir = fixture(
+			"swole-test-isolation",
+			&format!(
+				r#"
+#[cfg(test)]
+mod isolation {{
+	fn isolated() {{
+		use std::net::{{TcpListener, TcpStream}};
+		let _private = TcpListener::bind(("127.0.0.1", {port})).unwrap();
+		assert_eq!(TcpStream::connect("192.0.2.1:1").unwrap_err().raw_os_error(), Some(101));
+		assert!(std::env::var_os("FX_HOST_ONLY").is_none());
+		assert_eq!(std::env::var("FX_CAPTURED").unwrap(), "cargo");
+		assert_eq!(std::fs::read_to_string("fixture").unwrap(), "read only");
+		assert_eq!(std::fs::write("fixture", "changed").unwrap_err().raw_os_error(), Some(13));
+		let tmp = std::env::temp_dir();
+		std::fs::File::create_new(tmp.join("batch-private")).unwrap();
+		assert_eq!(tmp, std::path::PathBuf::from(std::env::var_os("CARGO_TARGET_TMPDIR").unwrap()));
+	}}
+	#[test] fn first() {{ isolated(); }}
+	#[test] fn second() {{ isolated(); }}
+}}
+"#
+			),
+		);
+		std::fs::write(dir.join("fixture"), "read only").unwrap();
+		std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+		std::fs::write(dir.join(".cargo/config.toml"), "[env]\nFX_CAPTURED = \"cargo\"\n").unwrap();
+		let out = strict(&dir, &["--no-clippy", "--jobs", "2", "isolation::"])
+			.env("FX_HOST_ONLY", "private")
+			.output()
+			.unwrap();
+		let report = text(&out);
+		// On a distribution that restricts unprivileged user namespaces, verify fail-closed
+		// against an independent probe of the kernel, including UID mapping.
+		if report.contains("cannot set up the test namespaces") {
+			let probe = Command::new("unshare")
+				.args(["--user", "--map-current-user", "--net", "--ipc", "true"])
+				.output()
+				.unwrap();
+			assert!(!probe.status.success(), "namespace probe succeeded: {report}");
+			assert!(!out.status.success() && report.contains("--no-sandbox"), "{report}");
+		} else if report.contains("cannot restrict the test filesystem") {
+			// LANDLOCK_CREATE_RULESET_VERSION queries the highest ABI without installing a policy.
+			let abi = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0usize, 1u32) };
+			assert!(
+				abi < 3 && !out.status.success() && report.contains("--no-sandbox"),
+				"{report}"
+			);
+		} else {
+			assert!(out.status.success() && report.contains("2 passed"), "{report}");
+		}
+		assert_eq!(std::fs::read_to_string(dir.join("fixture")).unwrap(), "read only");
+	}
 }

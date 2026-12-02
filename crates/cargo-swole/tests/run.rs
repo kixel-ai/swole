@@ -424,10 +424,7 @@ fn target(bench: &str, args: &[&str]) -> Command {
 		.current_dir(env!("CARGO_MANIFEST_DIR"))
 		// Never a scratch directory's name: scratch empties its directory, which would delete
 		// the binaries a concurrent test is running.
-		.env(
-			"CARGO_TARGET_DIR",
-			Path::new(env!("CARGO_TARGET_TMPDIR")).join("harness-target"),
-		)
+		.env("CARGO_TARGET_DIR", common::tmpdir().join("harness-target"))
 		.env_remove("GITHUB_STEP_SUMMARY");
 	command
 }
@@ -672,16 +669,13 @@ fn carries_recorded_counts_through_sim_and_quick() {
 /// `--config`s as given, in a target directory of its own so another test's build is not rebuilt.
 fn fingerprint_of(rustflags: Option<&str>, config: &[&str]) -> String {
 	let mut command = target("fixture", &["sim"]);
-	command.env(
-		"CARGO_TARGET_DIR",
-		Path::new(env!("CARGO_TARGET_TMPDIR")).join("rustflags-target"),
-	);
+	command.env("CARGO_TARGET_DIR", common::tmpdir().join("rustflags-target"));
 	// No flags from this host's own environment or Cargo home, so only the ones given count: a
 	// home of links to the real one's crates, without its configuration.
 	let real = std::env::var_os("CARGO_HOME")
 		.map(PathBuf::from)
 		.unwrap_or_else(|| Path::new(&std::env::var_os("HOME").unwrap()).join(".cargo"));
-	let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rustflags-cargo-home");
+	let home = common::tmpdir().join("rustflags-cargo-home");
 	std::fs::create_dir_all(&home).unwrap();
 	for entry in std::fs::read_dir(&real).into_iter().flatten().flatten() {
 		let name = entry.file_name();
@@ -1216,10 +1210,7 @@ fn names_the_function_whose_work_changed_beside_each_changed_benchmark() {
 		.args(["sim", "HEAD"])
 		.current_dir(&repo)
 		.env("XDG_CACHE_HOME", &cache)
-		.env(
-			"CARGO_TARGET_DIR",
-			Path::new(env!("CARGO_TARGET_TMPDIR")).join("compare-functions-target"),
-		)
+		.env("CARGO_TARGET_DIR", common::tmpdir().join("compare-functions-target"))
 		.env("CARGO_NET_OFFLINE", "true")
 		.output()
 		.unwrap();
@@ -1301,10 +1292,7 @@ fn compares_a_selection_only_one_side_has() {
 			.args(cargo)
 			.current_dir(dir)
 			.env("XDG_CACHE_HOME", &cache)
-			.env(
-				"CARGO_TARGET_DIR",
-				Path::new(env!("CARGO_TARGET_TMPDIR")).join("compare-select-target"),
-			)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("compare-select-target"))
 			.env("CARGO_NET_OFFLINE", "true")
 			.output()
 			.unwrap()
@@ -1433,10 +1421,7 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 			.args(args)
 			.current_dir(&repo)
 			.env("XDG_CACHE_HOME", &cache)
-			.env(
-				"CARGO_TARGET_DIR",
-				Path::new(env!("CARGO_TARGET_TMPDIR")).join("empty-targets-target"),
-			)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("empty-targets-target"))
 			.env("CARGO_NET_OFFLINE", "true")
 			.env_remove("GITHUB_STEP_SUMMARY")
 			.output()
@@ -1625,10 +1610,7 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 			.args(args)
 			.current_dir(dir)
 			.env("XDG_CACHE_HOME", &cache)
-			.env(
-				"CARGO_TARGET_DIR",
-				Path::new(env!("CARGO_TARGET_TMPDIR")).join("env-target"),
-			)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("env-target"))
 			.env("CARGO_NET_OFFLINE", "true")
 			.env_remove("GITHUB_STEP_SUMMARY");
 		for name in ["ENVFP_RUN", "ENVFP_MACRO", "ENVFP_BUILD", "ENVFP_INSIDE"] {
@@ -1777,10 +1759,7 @@ fn lists_benchmarks_without_running_a_setup_or_a_call() {
 	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
 		.args(["list", "--", "-p", "a"])
 		.current_dir(&repo)
-		.env(
-			"CARGO_TARGET_DIR",
-			Path::new(env!("CARGO_TARGET_TMPDIR")).join("list-target"),
-		)
+		.env("CARGO_TARGET_DIR", common::tmpdir().join("list-target"))
 		.env("CARGO_NET_OFFLINE", "true")
 		.output()
 		.unwrap();
@@ -1794,10 +1773,7 @@ fn lists_benchmarks_without_running_a_setup_or_a_call() {
 	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
 		.args(["sim", "--", "-p", "a"])
 		.current_dir(&repo)
-		.env(
-			"CARGO_TARGET_DIR",
-			Path::new(env!("CARGO_TARGET_TMPDIR")).join("list-target"),
-		)
+		.env("CARGO_TARGET_DIR", common::tmpdir().join("list-target"))
 		.env("CARGO_NET_OFFLINE", "true")
 		.env_remove("GITHUB_STEP_SUMMARY")
 		.output()
@@ -2100,10 +2076,7 @@ fn judges_a_quick_change_by_the_noise_it_learned_of_the_working_tree() {
 			.args(["--", "-p", "a"])
 			.current_dir(&repo)
 			.env("XDG_CACHE_HOME", &cache)
-			.env(
-				"CARGO_TARGET_DIR",
-				Path::new(env!("CARGO_TARGET_TMPDIR")).join("compare-noise-target"),
-			)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("compare-noise-target"))
 			.env("CARGO_NET_OFFLINE", "true")
 			.output()
 			.unwrap()
@@ -2200,10 +2173,7 @@ fn reusing(
 		.args(["--", "--bench", "e", "--bench", "more"])
 		.current_dir(repo)
 		.env("XDG_CACHE_HOME", cache)
-		.env(
-			"CARGO_TARGET_DIR",
-			Path::new(env!("CARGO_TARGET_TMPDIR")).join("reuse-target"),
-		)
+		.env("CARGO_TARGET_DIR", common::tmpdir().join("reuse-target"))
 		.env("CARGO_NET_OFFLINE", "true")
 		.env_remove("GITHUB_STEP_SUMMARY")
 		.env_remove("GLIBC_TUNABLES");
@@ -2404,10 +2374,7 @@ fn reuses_a_native_count_too() {
 			.args(["--", "--bench", "e"])
 			.current_dir(&repo)
 			.env("XDG_CACHE_HOME", &cache)
-			.env(
-				"CARGO_TARGET_DIR",
-				Path::new(env!("CARGO_TARGET_TMPDIR")).join("reuse-quick-target"),
-			)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("reuse-quick-target"))
 			.env("CARGO_NET_OFFLINE", "true")
 			.env_remove("GITHUB_STEP_SUMMARY")
 			.output()
@@ -2445,10 +2412,7 @@ fn a_compare_keeps_each_sides_results_apart() {
 			.args(["sim", "HEAD", "--", "--bench", "e"])
 			.current_dir(&repo)
 			.env("XDG_CACHE_HOME", &cache)
-			.env(
-				"CARGO_TARGET_DIR",
-				Path::new(env!("CARGO_TARGET_TMPDIR")).join("reuse-compare-target"),
-			)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("reuse-compare-target"))
 			.env("CARGO_NET_OFFLINE", "true")
 			.env_remove("GITHUB_STEP_SUMMARY")
 			.output()

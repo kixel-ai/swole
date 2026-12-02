@@ -77,10 +77,7 @@ fn fixture(args: &[&std::ffi::OsStr]) -> Output {
 		.args(["--", "-p", "swole", "--bench", "fixture"])
 		.current_dir(env!("CARGO_MANIFEST_DIR"))
 		// The target directory the count tests build the fixture in, apart from this test's own.
-		.env(
-			"CARGO_TARGET_DIR",
-			Path::new(env!("CARGO_TARGET_TMPDIR")).join("harness-target"),
-		)
+		.env("CARGO_TARGET_DIR", common::tmpdir().join("harness-target"))
 		.output()
 		.unwrap()
 }

@@ -144,11 +144,17 @@ pub fn main() -> ExitCode {
 		print!("{}", fingerprint::cpu());
 		return ExitCode::SUCCESS;
 	}
-	if args.first().map(String::as_str) == Some(test::GRANTED) {
+	if matches!(args.first().map(String::as_str), Some(test::GRANTED | test::BATCH)) {
 		// Returns only when it could not become the batch, which, like any program swole runs,
 		// gets none of the capabilities a wrapper raised.
 		let err = perf::drop_ambient()
-			.and_then(|()| test::granted(&args[1..]))
+			.and_then(|()| {
+				if args[0] == test::BATCH {
+					test::batch(&args[1..])
+				} else {
+					test::granted(&args[1..])
+				}
+			})
 			.unwrap_err();
 		eprintln!("swole: {err}");
 		return ExitCode::FAILURE;
