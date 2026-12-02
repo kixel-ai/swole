@@ -46,8 +46,7 @@ const RAN: &str = "swole ran ";
 /// before `bytes` or `items`, how many, and its name.
 const THROUGHPUT: &str = "swole throughput ";
 
-/// What a timed run of a benchmark that times itself prints, with its name, after its throughput,
-/// since a rate over the time it returns is not its calls' wall clock.
+/// What a benchmark that times itself prints before its first sample, with its name.
 const OWN_TIMER: &str = "swole timer own ";
 
 /// What a timed run prints, alone on a line, before each sample's nanoseconds.
@@ -249,16 +248,17 @@ fn run() -> Result<(), String> {
 	if timed {
 		let (name, case) = cases.pop_first().expect("one case is left");
 		let sampler = (case.build)();
-		let throughput = case.throughput.as_ref().and_then(|throughput| {
-			let n = throughput.amount?;
-			let own = if sampler.self_timed() {
-				format!("\n{OWN_TIMER}{name}")
-			} else {
-				String::new()
-			};
-			Some(format!("\n{THROUGHPUT}{} {n} {name}{own}", throughput.unit))
-		});
-		let mut first = throughput.unwrap_or_default();
+		let mut first = case
+			.throughput
+			.as_ref()
+			.and_then(|throughput| {
+				let n = throughput.amount?;
+				Some(format!("\n{THROUGHPUT}{} {n} {name}", throughput.unit))
+			})
+			.unwrap_or_default();
+		if sampler.self_timed() {
+			first.push_str(&format!("\n{OWN_TIMER}{name}"));
+		}
 		if profiled {
 			first.push_str(&format!("\n{PROFILES}{}", sampler.window()));
 		}
@@ -575,8 +575,8 @@ fn time_sample(sampler: &mut dyn __private::Sampler, iterations: u64) -> u64 {
 fn serve(
 	name: &str,
 	mut sampler: Box<dyn __private::Sampler>,
-	// What each call processes, a line before the first sample's, or nothing.
-	mut throughput: String,
+	// The benchmark's metadata before the first sample.
+	mut first: String,
 	commands: impl BufRead,
 	mut out: impl Write,
 	watch_threads: bool,
@@ -616,7 +616,7 @@ fn serve(
 		};
 		#[cfg(not(all(unix, target_pointer_width = "64")))]
 		let used = "";
-		let throughput = std::mem::take(&mut throughput);
+		let first = std::mem::take(&mut first);
 		let libc_line = if watch_threads && !reported_libc {
 			reported_libc = true;
 			libc()?.map_or_else(String::new, |libc| format!("\n{LIBC}{libc}"))
@@ -642,7 +642,7 @@ fn serve(
 		// cannot write between the records.
 		write!(
 			out,
-			"{throughput}{libc_line}{threaded_line}{used}{recorded}\n{SAMPLE}{nanos}\n"
+			"{first}{libc_line}{threaded_line}{used}{recorded}\n{SAMPLE}{nanos}\n"
 		)
 		.and_then(|()| out.flush())
 		.map_err(|e| format!("cannot write a sample: {e}"))?;
