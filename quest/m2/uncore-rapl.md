@@ -10,6 +10,10 @@ Decided 2026-11-26 (maintainer, `/quest-run`, [kixel-ai/swole#6](https://github.
 
 Decided 2026-11-26 (maintainer, `/quest-plan`, splitting the former `quest/m0/deep-perf.md`): ✅ defer uncore/RAPL to m1 while keeping native attribution and off-CPU/futex contention in m0, since a whole-socket lease cannot run on shared dev machines or busy CI runners (rejected: keeping uncore/RAPL in m0; keeping `deep-perf` combined).
 
+Decided 2026-12-02 (maintainer, /quest-run): ✅ defer until a dedicated single-socket bench host exists (rejected: designing the lease now; one socket of a multi-socket host; deleting the quest).
+
+On a shared Core Ultra 7 270K Plus with `perf_event_paranoid=-1`, system-wide `perf stat` read package and core energy from `power/energy-pkg/` and `power/energy-cores/`, and controller traffic from `uncore_imc_free_running_0/data_read/` and `data_write`. These readings establish event access. Attribution to a benchmark still needs the whole-machine lease.
+
 Recommendations for the implementer:
 
 - Extend `swole bench`'s core lease (`crates/cargo-swole/src/cores.rs`, a cooperative lock per physical core in `/dev/shm/swole`) with a host-enforced whole-socket lease, active only when the host exposes L0; a pass that cannot take a host-enforced whole-socket lease fails loudly rather than reporting socket-wide counts on a shared host (a cooperative lockfile cannot keep an unrelated process, such as a Nix build, off the socket). A host with more than one package fails the pass too: moving a task's CPUs leaves its memory on the measured socket's controllers, and no host here has two sockets to justify isolating NUMA memory.
@@ -20,3 +24,7 @@ Recommendations for the implementer:
 ## Hosts
 
 - linux - L0 uncore memory/L3 PMUs and RAPL energy counters
+
+## Waiting
+
+- Maintainer (action): Provide a dedicated single-socket Linux benchmark host with a host-managed whole-machine lease. Verify that the host excludes unrelated workloads throughout a leased benchmark run.
