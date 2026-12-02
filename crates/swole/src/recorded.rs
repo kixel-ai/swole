@@ -24,9 +24,10 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 /// ```
 ///
 /// An add fails the benchmark, naming the counter, when no call is being measured: in setup, a
-/// `before` or `after` step, between samples, or from a thread that outlived its call. So does a
-/// second counter of a name another already took. A late add that lands while a later call is
-/// measured counts toward that call, so gather a worker's count in the call itself.
+/// `before` or `after` step, between samples, or from a thread that outlived its call. Exceeding
+/// [`u64::MAX`] over a measurement or using a name another counter took also fails the benchmark.
+/// A late add that lands while a later call is measured counts toward that call, so gather a
+/// worker's count in the call itself.
 pub struct Counter {
 	name: &'static str,
 	count: AtomicU64,
@@ -76,7 +77,10 @@ impl Counter {
 		if !OPEN.load(Ordering::Relaxed) {
 			misuse(Misuse::Outside, self);
 		}
-		self.count.fetch_add(n, Ordering::Relaxed);
+		let previous = self.count.fetch_add(n, Ordering::Relaxed);
+		if previous.checked_add(n).is_none() {
+			misuse(Misuse::Overflow, self);
+		}
 		// Read first, so threads adding at once share the line rather than each writing it.
 		if !self.touched.load(Ordering::Relaxed) {
 			self.touched.store(true, Ordering::Relaxed);
@@ -126,6 +130,7 @@ static MISUSED_BY: AtomicPtr<Counter> = AtomicPtr::new(std::ptr::null_mut());
 enum Misuse {
 	Outside = 1,
 	Duplicate = 2,
+	Overflow = 3,
 }
 
 /// Records the first misuse, which fails the benchmark once the harness checks, rather than a
@@ -199,6 +204,8 @@ pub(crate) fn check() -> Result<(), String> {
 	let name = counter.name;
 	Err(if how == Misuse::Duplicate as u8 {
 		format!("two swole::Counters are named {name}")
+	} else if how == Misuse::Overflow as u8 {
+		format!("the swole::Counter {name} overflowed")
 	} else {
 		format!(
 			"the swole::Counter {name} was added to while no call was measured: in setup, a before or after step, \

@@ -318,16 +318,15 @@ fn run() -> Result<(), String> {
 		// benchmark does once a process, such as a library's lazy setup reading the environment
 		// or probing a file, lands outside the count, as it would outside a timed sample. A
 		// borrowed input stays kept across both, as it does across `bench`'s uncounted calls.
-		if watched && warm.is_none() {
-			sampler.time(1);
+		if watched {
+			time_sample(sampler.as_mut(), 1);
 		}
 		if warm.is_some() {
 			// Counted as bench times it: after the samples that warm it up, uncounted, one call
-			// that waits out its setup, then batches doubled from one up to the iterations.
-			sampler.time(1);
+			// above that waits out its setup, then batches doubled from one up to the iterations.
 			let mut batch = 1;
 			loop {
-				sampler.time(batch);
+				time_sample(sampler.as_mut(), batch);
 				if batch >= iterations {
 					break;
 				}
@@ -564,6 +563,12 @@ fn number(key: &str) -> Result<Option<u64>, String> {
 	}
 }
 
+/// Measures one timed sample with fresh recorded counts, even when the caller discards them.
+fn time_sample(sampler: &mut dyn __private::Sampler, iterations: u64) -> u64 {
+	recorded::reset();
+	sampler.time(iterations)
+}
+
 /// Times `sampler` once for each line of `commands`, an iteration count, printing each sample's
 /// nanoseconds to `out` until `commands` ends, after what the process used over it. Each sample's
 /// line starts a line of its own, so a benchmark's own unfinished line never runs into it.
@@ -589,8 +594,7 @@ fn serve(
 		let before_started = (watch_threads && !reported_threaded).then(started).flatten();
 		#[cfg(all(unix, target_pointer_width = "64"))]
 		let (window, start) = (std::time::Instant::now(), rusage::Usage::now());
-		recorded::reset();
-		let nanos = sampler.time(iterations);
+		let nanos = time_sample(sampler.as_mut(), iterations);
 		let values = recorded::values();
 		recorded::check().map_err(|err| format!("{name}: {err}"))?;
 		// What the process used, and over how long, goes before the sample's line, which ends what
@@ -1973,6 +1977,23 @@ mod tests {
 				.unwrap()
 				.contains("swole recorded 5 test_turns a")
 		);
+	}
+
+	#[test]
+	fn a_counter_can_overflow_across_calls_in_one_sample() {
+		static TOTAL: Counter = Counter::new("test_sample_total");
+		let _serial = serial();
+		let mut sampler = kept((), |_: &mut ()| TOTAL.add(1 << 63), None, None);
+		// Keeping the sampler through calibration must still give each sample its own total.
+		for _ in 0..2 {
+			time_sample(sampler.as_mut(), 1);
+			recorded::check().unwrap();
+		}
+		let mut out = Vec::new();
+		let err = serve("a", sampler, String::new(), "2\n".as_bytes(), &mut out, false);
+		recorded::forgive();
+		assert_eq!(err.unwrap_err(), "a: the swole::Counter test_sample_total overflowed");
+		assert!(out.is_empty(), "a failed sample must emit no count");
 	}
 
 	#[test]
