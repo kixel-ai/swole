@@ -692,10 +692,15 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 	let mut count = 0;
 	let mut windows = Some(Vec::new());
 	let mut pairs = Vec::new();
+	let (mut faults, mut cycles) = ((u64::MAX, 0), (u64::MAX, 0));
 	let (mut user, mut system) = ((u64::MAX, 0), (u64::MAX, 0));
 	for sample in samples {
 		let used = sample.usage?;
 		total.add(&used);
+		if let Some((f, c)) = used.windows {
+			faults = (faults.0.min(f), faults.1.max(f));
+			cycles = (cycles.0.min(c), cycles.1.max(c));
+		}
 		count += 1;
 		if used.user_ns > 0 {
 			user = (user.0.min(used.user_ns), user.1.max(used.user_ns));
@@ -718,6 +723,8 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 	let ends = |(least, most): (u64, u64)| (if least == u64::MAX { 0 } else { least }, most);
 	for measure in &mut measures {
 		let (least, most) = match measure.name.as_str() {
+			"page faults" => ends(faults),
+			"process cycles" => ends(cycles),
 			"user time" => ends(user),
 			"system time" => ends(system),
 			_ => continue,

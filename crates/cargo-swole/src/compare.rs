@@ -650,7 +650,11 @@ fn dirty_submodules(status: &str) -> Result<(), String> {
 /// where it builds, and only each side's own may configure its build. `top` is canonical.
 fn worktree(top: &Path) -> Result<PathBuf, String> {
 	let cache = crate::cache()?;
-	if cache.starts_with(top) {
+	if cache
+		.canonicalize()
+		.map_err(|e| format!("cannot resolve {}: {e}", cache.display()))?
+		.starts_with(top)
+	{
 		return Err(format!(
 			"the cache {} is inside the repository, where its .cargo/config.toml would configure the base: point XDG_CACHE_HOME outside it",
 			cache.display()
@@ -686,10 +690,23 @@ fn rebase(args: &[String], top: &Path, tree: &Path) -> Result<Vec<String>, Strin
 			out.push(arg.clone());
 			continue;
 		};
-		let rebased = if Path::new(path).is_absolute() {
+		let manifest = Path::new(path);
+		#[cfg(windows)]
+		let resolved = if manifest.has_root() || matches!(manifest.components().next(), Some(std::path::Component::Prefix(_)))
+		{
+			Some(std::path::absolute(manifest).map_err(|e| format!("cannot resolve {path}: {e}"))?)
+		} else {
+			None
+		};
+		#[cfg(windows)]
+		let manifest = resolved.as_deref().unwrap_or(manifest);
+		let rebased = if manifest.is_absolute() {
 			// The nearest directory up that exists, since the manifest may be only the base's.
-			let path = Path::new(path);
-			let existing = path.ancestors().find(|dir| dir.exists()).expect("the root exists");
+			let path = manifest;
+			let existing = path
+				.ancestors()
+				.find(|dir| dir.exists())
+				.ok_or_else(|| format!("cannot locate --manifest-path {}", path.display()))?;
 			let canonical = existing
 				.canonicalize()
 				.map_err(|e| format!("cannot resolve {}: {e}", existing.display()))?
@@ -717,13 +734,6 @@ fn rebase(args: &[String], top: &Path, tree: &Path) -> Result<Vec<String>, Strin
 /// compares, so its build products stay warm for the next side and the next compare.
 fn checkout(top: &Path, tree: &Path, sha: &str) -> Result<(), String> {
 	let path = tree.to_str().ok_or("compare's worktree path is not UTF-8")?;
-	// Git for Windows treats a verbatim drive prefix as a UNC server named "?".
-	#[cfg(windows)]
-	let git_path = path.strip_prefix(r"\\?\UNC\").map(|share| format!(r"\\{share}"));
-	#[cfg(windows)]
-	let path = git_path
-		.as_deref()
-		.unwrap_or_else(|| path.strip_prefix(r"\\?\").unwrap_or(path));
 	if tree.join(".git").exists() {
 		git(tree, &["checkout", "--quiet", "--detach", "--force", sha])?;
 		// A lockfile the commit does not track is one an earlier side's build resolved, which

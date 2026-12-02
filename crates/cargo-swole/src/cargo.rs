@@ -175,13 +175,54 @@ impl Scratch {
 		let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		let dir = std::env::temp_dir().join(format!("swole-scratch-{}-{n}", std::process::id()));
 		// A directory already there may be another user's, so it is never reused.
-		let builder = &mut std::fs::DirBuilder::new();
 		#[cfg(unix)]
-		std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
-		builder
-			.create(&dir)
-			.map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+		let created = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir);
+		#[cfg(windows)]
+		let created = private_directory(&dir);
+		created.map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 		Ok(Self(dir))
+	}
+}
+
+/// Protect captured environment variables even when the temporary directory has a shared ACL.
+#[cfg(windows)]
+fn private_directory(dir: &Path) -> std::io::Result<()> {
+	use std::os::windows::ffi::OsStrExt;
+	use windows_sys::Win32::{
+		Foundation::LocalFree,
+		Security::{
+			Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+			SECURITY_ATTRIBUTES,
+		},
+		Storage::FileSystem::CreateDirectoryW,
+	};
+	let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+	// A protected DACL grants the owner full access and propagates it to files and directories.
+	let acl = windows_sys::w!("D:P(A;OICI;FA;;;OW)");
+	let mut descriptor = std::ptr::null_mut();
+	// SAFETY: both input strings are terminated. The converted descriptor lives through creation.
+	unsafe {
+		if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+			acl,
+			SDDL_REVISION_1,
+			&mut descriptor,
+			std::ptr::null_mut(),
+		) == 0
+		{
+			return Err(std::io::Error::last_os_error());
+		}
+		let security = SECURITY_ATTRIBUTES {
+			nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+			lpSecurityDescriptor: descriptor,
+			bInheritHandle: 0,
+		};
+		let result = if CreateDirectoryW(path.as_ptr(), &security) != 0 {
+			Ok(())
+		} else {
+			Err(std::io::Error::last_os_error())
+		};
+		LocalFree(descriptor);
+		result
 	}
 }
 
@@ -1010,7 +1051,8 @@ fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result
 		.filter(|home| !home.is_empty())
 		.map(|home| dir.join(home))
 		.or_else(|| {
-			env.get("HOME")
+			env.get(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+				.filter(|value| !value.is_empty())
 				.map(PathBuf::from)
 				.or_else(std::env::home_dir)
 				.map(|home| home.join(".cargo"))
@@ -1662,7 +1704,10 @@ mod tests {
 		// An empty CARGO_HOME is unset, so the home is HOME's `.cargo`.
 		let empty = BTreeMap::from([
 			("CARGO_HOME".to_owned(), String::new()),
-			("HOME".to_owned(), home.to_str().unwrap().to_owned()),
+			(
+				if cfg!(windows) { "USERPROFILE" } else { "HOME" }.to_owned(),
+				home.to_str().unwrap().to_owned(),
+			),
 		]);
 		assert_eq!(configured_runner(&inner, &[], &empty).unwrap(), None);
 		std::fs::create_dir_all(home.join(".cargo")).unwrap();

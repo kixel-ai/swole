@@ -30,5 +30,8 @@ rustc-demangle = "0.1.28"
 serde_json = "1.0.154"
 toml = "1.1.8"
 
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
+
 [lints]
 workspace = true

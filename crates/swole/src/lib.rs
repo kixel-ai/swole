@@ -175,8 +175,6 @@ pub fn main() {
 }
 
 fn run() -> Result<(), String> {
-	#[cfg(windows)]
-	windows::baseline()?;
 	// Cargo passes `--bench` to a benchmark target, and `--quiet` under `cargo -q`; nothing
 	// else, but what follows its `--`, which a filter would take: swole chooses instead.
 	let mut quiet = false;
@@ -195,6 +193,10 @@ fn run() -> Result<(), String> {
 	// `cargo bench` sets neither, and runs the harness alone.
 	if std::env::var_os(LIST).is_some() || std::env::var_os(ONLY).is_some() {
 		same_release(std::env::var_os(VERSION))?;
+	}
+	#[cfg(windows)]
+	if std::env::var_os(ONLY).is_some() && std::env::var_os(LIST).is_none() {
+		windows::baseline()?;
 	}
 	let mut cases = cases(inventory::iter::<__private::Bench>)?;
 	let only = match std::env::var(ONLY) {
