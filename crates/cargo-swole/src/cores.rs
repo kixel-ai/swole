@@ -1225,7 +1225,8 @@ mod tests {
 	fn journal_ownership_is_checked_before_and_after_open() {
 		use std::os::unix::fs::MetadataExt;
 
-		let path = scratch("journal-owner").join("core0.restore");
+		let scratch = crate::cargo::Scratch::create().unwrap();
+		let path = scratch.0.join("core0.restore");
 		std::fs::write(&path, "").unwrap();
 		let owner = std::fs::symlink_metadata(&path).unwrap().uid();
 		let other = owner ^ 1;
@@ -1254,16 +1255,17 @@ mod tests {
 			unsafe { raise(15) };
 			panic!("SIGTERM returned");
 		}
-		let dir = scratch("signal-restore");
+		let scratch = crate::cargo::Scratch::create().unwrap();
+		let dir = &scratch.0;
 		// A regular file retains trailing bytes on a short write, unlike sysfs.
-		let sys = sys(&dir, 1, 1, "conservative");
+		let sys = sys(dir, 1, 1, "conservative");
 		let out = std::process::Command::new(std::env::current_exe().unwrap())
 			.args([
 				"--exact",
 				"cores::tests::termination_restores_the_leased_governor",
 				"--nocapture",
 			])
-			.env(CHILD, &dir)
+			.env(CHILD, dir)
 			.output()
 			.unwrap();
 		assert_eq!(
