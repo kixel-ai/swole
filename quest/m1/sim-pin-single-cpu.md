@@ -2,7 +2,7 @@
 
 ## Goal
 
-`swole sim` pins counted benchmark processes to a single allowed CPU so `std::thread::available_parallelism()` deterministically observes `1` across hosts, CPU affinities, and cgroup quotas, preventing runs with different host CPU availability from silently diverging within one exact `sim` series while keeping cross-host series and caches unified.
+`swole sim` pins counted benchmark processes (both the Valgrind pass and `sim`'s native allocation pass) to a single allowed CPU so `std::thread::available_parallelism()` deterministically observes `1` across hosts, CPU affinities, and cgroup quotas, and versions the `sim` fingerprint so pre-pinning and post-pinning counts never share a series while cross-host series and caches stay unified.
 
 Non-goal: putting transient cgroup scope paths or physical CPU IDs into the `sim` series, or changing CPU availability for `quick` or `bench`.
 
@@ -14,10 +14,12 @@ Decided 2026-12-02 (maintainer, `/quest-import`, [kixel-ai/swole#139](https://gi
 
 Implementation guidance:
 
-- Before launching a `sim` job under Valgrind (`crates/cargo-swole/src/lib.rs`), pin the child's affinity to one CPU from the current allowed set (reusing the existing `perf::pin_command` / `perf::allowed` helpers, without assuming CPU 0 is allowed).
-- Align `crates/cargo-swole/src/reuse.rs` with the pinned child environment so local reuse does not miss across runs whose parent runner saw different `available_parallelism()` (or cgroup quotas) when the pinned child always sees `1`, while preserving the fail-closed check if an unpinned or unexpected direct cgroup read occurs.
+- Before launching a `sim` job under Valgrind (`crates/cargo-swole/src/lib.rs`) and its padded native allocation pass (`crates/cargo-swole/src/heap.rs`), pin the child's affinity to one CPU from the current allowed set (reusing the existing `perf::pin_command` / `perf::allowed` helpers, without assuming CPU 0 is allowed).
+- Add a constant CPU-pinning marker (identical on every host) to `Fingerprint` (`crates/cargo-swole/src/fingerprint.rs`) so benchmarks whose setup sizes work by `available_parallelism()` start a new `sim` series instead of comparing pre-pinning multi-CPU counts against post-pinning 1-CPU counts.
+- Update `worker()` in `crates/swole/benches/fixture.rs` to drop its `assert!(cpus.get() > 1, ...)` check so unfiltered `sim` runs of the shared fixture do not panic during setup, while keeping the worker thread and its coverage intact.
+- Update `crates/cargo-swole/src/reuse.rs` for `Mode::Sim`: replace the parent runner's `CPUs` common key (`reuse.rs:301-305`) with the pinned value (`1`), and treat Rust's cgroup quota probes (`reuse.rs:124-149`) as irrelevant when the child is pinned to 1 CPU (while keeping the fail-closed check for unexpected direct cgroup membership reads).
 - Keep `inputs::launch_path` skipping `/sys/fs/cgroup` so renamed cgroup scopes with the same effective count continue to share a series.
-- Verify with a fixture whose setup calls `std::thread::available_parallelism().unwrap().get()` and passes it to the measured function: running `swole sim --no-cache` with inherited multi-CPU affinity, under `taskset -c <single-cpu>`, and under different cgroup CPU quotas produces identical counts (`1`) and the same series fingerprint.
+- Verify with a fixture whose setup calls `std::thread::available_parallelism().unwrap().get()` (and sizes both measured work and a setup allocation from it): running `swole sim --no-cache` with inherited multi-CPU affinity, under `taskset -c <single-cpu>`, and under different cgroup CPU quotas produces identical instruction counts, `setup_bytes`, and series fingerprints.
 
 ## Hosts
 
