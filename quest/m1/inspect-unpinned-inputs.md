@@ -17,8 +17,10 @@ Culprit: [kixel-ai/swole#55](https://github.com/kixel-ai/swole/pull/55) (`crates
 
 - In `crates/cargo-swole/src/inspect.rs:160-164`, call `inputs::Trace::read(&work.join("0"), &pids, &job.label)?` before removing `work`, so corrupt/missing/overflowed (`full`) traces fail loudly.
 - Store `measured` reads (`BTreeSet<String>`) and `window: bool` on `Side`.
-- In `render()` (`inspect.rs:472-481`), when `!side.threaded && side.watched` (or whenever `measured` is non-empty / `!window`), print a clear warning banner naming each measured read (or missing window) and stating that the counts depend on host environment or files and can move between runs.
-- Add tests in `crates/cargo-swole/tests/inspect.rs` covering both an ordinary clean benchmark (no banner) and a benchmark reading `std::env::var` inside the measured call (profile prints with the warning banner naming the variable and marking counts input-dependent), plus a unit/integration test for a corrupt/truncated trace failing loudly.
+- In `render()` (`inspect.rs:472-481`), apply the two conditions separately, matching `sim`'s own check at `crates/cargo-swole/src/lib.rs:1223`:
+  - Print the missing-window warning banner ONLY when `!side.threaded && side.watched && !side.window` (never on unwatched CodSpeed-crate benchmarks, whose `side.watched` is `false` and `side.window` is always `false`).
+  - Print the unpinned measured-read warning banner ONLY when `!side.threaded && !side.measured.is_empty()`, naming each measured read and stating that the counts depend on host environment or files and can move between runs.
+- Add tests in `crates/cargo-swole/tests/inspect.rs` covering an ordinary clean benchmark (no banner), a benchmark reading `std::env::var` inside the measured call (profile prints with the warning banner naming the variable and marking counts input-dependent), an unwatched (`!side.watched`) case (no false missing-window banner), and a corrupt/truncated trace failing loudly.
 
 ## Hosts
 

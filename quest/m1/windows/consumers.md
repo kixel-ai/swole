@@ -11,10 +11,10 @@ Non-goals: blocking [Windows build](/quest/m1/windows/build.md) on external-repo
 Decided 2026-12-01 (maintainer, `/quest-import`, [kixel-ai/swole#104](https://github.com/kixel-ai/swole/issues/104)): ✅ add a consumer verification quest under `quest/m1/windows/` so `moq` and `rind` (named first consumers in `AGENTS.md`) exercise native Windows `bench` beyond swole's own fixtures (rejected: relying on swole's fixtures alone).
 
 - Check known multi-crate Windows path hazards spotted in the current codebase:
-  - `Bench::base()` (`crates/swole/src/lib.rs:777-782`) uses raw `file!()`, which produces `\` separators on Windows and can split benchmark names or `--benchmarks` filters across OSes (`relative()` already normalizes `\` and drive letters, while `base()` does not).
+  - `Bench::base()` (`crates/swole/src/lib.rs:777-782`) uses raw `file!()`, which produces `\` separators on Windows and can split benchmark names or `--benchmarks` filters across OSes (nothing normalizes `file!()` separators today, since `relative()` at `:1505-1512` only rejects absolute paths; `Bench::base()` or the macro must map `\` to `/`).
   - `std::fs::canonicalize` on Windows prepends `\\?\`, which can break `--remap-path-prefix` matching (`crates/cargo-swole/src/cargo.rs:263-276`), `git worktree add` (`crates/cargo-swole/src/compare.rs:731`), and `strip_prefix` (`crates/cargo-swole/src/compare.rs:701`).
 - In each of `moq` and `rind`, pick a benchmark shared by two revisions that build on Windows and run `swole bench <base> --out metrics.json --report report.json`.
-- Verify that `base` and `head` refer to the intended revisions and benchmark name, both sides contain timings, and the exported metrics and report name the available Windows process metrics with the right units.
+- Verify that `base` and `head` refer to the intended revisions and benchmark name, both `metrics.json` and `report.json` contain timings for both sides, and `report.json` names the available Windows process metrics with the right units (`--out metrics.json` exports timings, allocations, and recorded counters, not process usage).
 - Record the revisions, benchmark selection, and outcome in the PR so a maintainer can reproduce both comparisons.
 
 ## Hosts

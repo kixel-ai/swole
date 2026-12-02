@@ -8,7 +8,7 @@ The duplicated and overbuilt code the 2026-11-29 code audit ([kixel-ai/swole#78]
 
 Decided 2026-11-29 (maintainer, `/quest-run`, picking [#78](https://github.com/kixel-ai/swole/pull/78)): ✅ keep this follow-up (rejected: drop).
 
-Decided 2026-12-01 (maintainer, `/quest-import`, [kixel-ai/swole#109](https://github.com/kixel-ai/swole/issues/109)): ✅ remove the stale `Required: quest/m0/fast-linker.md` blocker and prune obsolete sub-items (rejected: leaving this quest blocked on `-Clinker-features=+lld`). Cargo flag-merging shipped in [kixel-ai/swole#61](https://github.com/kixel-ai/swole/pull/61), none of the remaining cleanups depend on `fast-linker.md`, and two latent fixes (`SWOLE_HEAP` missing from the environment scrub, and `cores.rs`'s `recover` error naming `journal` instead of `policy/related_cpus`) were stuck behind it.
+Decided 2026-12-01 (maintainer, `/quest-import`, [kixel-ai/swole#109](https://github.com/kixel-ai/swole/issues/109)): ✅ remove the stale `Required: quest/m0/fast-linker.md` blocker and prune obsolete sub-items (rejected: leaving this quest blocked on `-Clinker-features=+lld`). Cargo flag-merging shipped in [kixel-ai/swole#61](https://github.com/kixel-ai/swole/pull/61), none of the remaining cleanups depend on `fast-linker.md`, and two latent fixes (`SWOLE_HEAP` missing from the environment scrub, and `cores.rs`'s `recover` error naming `journal` instead of `policy/related_cpus`) were stuck behind it. Unblocking this quest completes [kixel-ai/swole#109](https://github.com/kixel-ai/swole/issues/109) (closed when [kixel-ai/swole#119](https://github.com/kixel-ai/swole/pull/119) lands).
 
 Re-check each item against current code and drop any item that no longer holds:
 

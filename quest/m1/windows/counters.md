@@ -24,6 +24,8 @@ Privilege (decided 2026-12-01, maintainer, `/quest-import`, [kixel-ai/swole#103]
 
 Then build it the way Linux's tiers work: probe once at setup, list in the run's capabilities which counters Windows granted, and pack counters into passes that fit the PMU so none shares it by turns. Fail the run on lost events (the session reports lost buffers or events), on a window whose opening or closing edge went unseen, on a benchmark thread whose switch-in or switch-out inside a window went unseen, and on a counter another session took over (`TracePmcCounterOwners`). Each of these failures gets a test that triggers it wherever triggering needs no PMU (the AGENTS.md exception covers the rest). Cover a standard-user launch, a non-interactive unelevated launch, and an elevated launch with de-elevated children. The hosted Windows job in [ci](/quest/m1/windows/ci.md) runs elevated: let it run the counter tests where its VM exposes counters, and skip them, saying why, where it doesn't.
 
+The spike and counter tests need an elevated terminal: if an agent picks up this quest from an unelevated terminal, ask the maintainer to relaunch elevated during the session rather than parking the quest.
+
 ## Hosts
 
 - windows - needs ETW and an elevated session on a host with a PMU

@@ -14,7 +14,7 @@ Culprits: [kixel-ai/swole#88](https://github.com/kixel-ai/swole/pull/88) (`input
 
 - `crates/cargo-swole/src/inputs.rs:825-828` (`names_the_host_paths_by_call_errno_and_target_leaving_out_the_run_and_the_build`): replace `/etc/static` with a non-symlinked/nonexistent directory such as `/cfg/static`, since macOS resolves `/etc` to `/private/etc` so `../nix/store/...` lands under `/private/nix/store/...`.
 - `crates/cargo-swole/src/profile.rs:412-437` (`resolves_its_own_functions_and_the_kernel`): gate the `/proc/self/maps` test with `#[cfg(target_os = "linux")]`.
-- `crates/cargo-swole/src/cargo.rs:1915` (`merges_build_flags_and_includes_as_cargo_does`): replace `"-C", "link-arg=-Wl,--as-needed"` with a portable two-token `-C` flag (such as `"-C", "opt-level=1"` or `"-C", "debuginfo=1"`) that Apple `ld` accepts during `cargo::probe`.
+- `crates/cargo-swole/src/cargo.rs:1915, 1944-1945` (`merges_build_flags_and_includes_as_cargo_does`): replace `"-C", "link-arg=-Wl,--as-needed"` in both the fixture input (`:1915`) and expected-output assertions (`:1944-1945`) with a portable two-token `-C` flag (such as `"-C", "opt-level=1"` or `"-C", "debuginfo=1"`) that Apple `ld` accepts during `cargo::probe`.
 - `.github/workflows/check.yml:53-68`: run `nix develop --command just test` (and `just doc` if all doctests pass on macOS) in the `macos` job beside `just clippy`. Keep the job read-only (`contents: read`) and verify on a real Apple Silicon macOS host (or workflow run) that all unit, `bench`, and `test` integration tests pass cleanly.
 
 ## Hosts
