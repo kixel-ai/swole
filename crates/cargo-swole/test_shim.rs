@@ -7,6 +7,16 @@ unsafe extern "C" {
 	fn write(fd: c_int, buffer: *const c_void, len: usize) -> isize;
 	fn getenv(name: *const c_char) -> *const c_char;
 	fn close(fd: c_int) -> c_int;
+	fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+	fn getpid() -> c_int;
+	fn process_vm_readv(
+		pid: c_int,
+		dst: *const IoVec,
+		dst_len: usize,
+		src: *const IoVec,
+		src_len: usize,
+		flags: usize,
+	) -> isize;
 	fn unsetenv(name: *const c_char) -> c_int;
 	fn prctl(option: c_int, ...) -> c_int;
 	fn sched_yield() -> c_int;
@@ -108,6 +118,7 @@ pub(super) fn perturb() {
 pub(super) const IO_URING_ENTER: c_long = 426; // x86_64 and AArch64
 const GETEVENTS: c_long = 1;
 const EXT_ARG: c_long = 1 << 3;
+const REGISTERED_RING: c_long = 1 << 4;
 const ABS_TIMER: c_long = 1 << 5;
 const EXT_ARG_REG: c_long = 1 << 6;
 
@@ -118,6 +129,38 @@ struct GetEvents {
 	sigmask_sz: u32,
 	min_wait_usec: u32,
 	ts: *const Timespec,
+}
+
+#[repr(C)]
+struct IoVec {
+	base: *mut c_void,
+	len: usize,
+}
+
+/// Let the kernel copy this process's syscall argument so even an unaligned or inaccessible
+/// user pointer has Linux's normal behavior. Only plain kernel structs with no invalid bit
+/// patterns may be copied this way.
+unsafe fn copy_arg<T: Copy>(src: *const T) -> Option<T> {
+	let mut value = core::mem::MaybeUninit::<T>::uninit();
+	let len = size_of::<T>();
+	let dst = IoVec {
+		base: value.as_mut_ptr().cast(),
+		len,
+	};
+	let src = IoVec {
+		base: src.cast_mut().cast(),
+		len,
+	};
+	// SAFETY: both vectors are live; the kernel validates src, writing at most len into value.
+	let copied = unsafe { process_vm_readv(getpid(), &dst, 1, &src, 1, 0) };
+	if copied == len as isize {
+		// SAFETY: the kernel initialized every byte of the plain struct.
+		return Some(unsafe { value.assume_init() });
+	}
+	if copied < 0 && super::errno() != super::EFAULT {
+		super::refuse(b"swole test: cannot inspect io_uring deadline: allow process_vm_readv or pass --real-time\n");
+	}
+	None
 }
 
 /// Kernel rings use either MONOTONIC or BOOTTIME. Those share one virtual clock, so a
@@ -131,35 +174,85 @@ pub(super) unsafe fn enter(
 	arg: c_long,
 	size: c_long,
 ) -> c_long {
-	let required = GETEVENTS | EXT_ARG;
+	// SAFETY: pass through the caller's unmodified syscall ABI for kernel validation.
+	let original = || unsafe { real(IO_URING_ENTER, ring, submit, min, flags, arg, size) };
+	if flags & GETEVENTS == 0 || flags & EXT_ARG == 0 {
+		return original();
+	}
+	let registered_wait = flags & EXT_ARG_REG != 0;
+	let mut copied;
 	let mut flags = flags;
 	let mut arg = arg;
-	let mut translated;
 	let span;
-	if flags & (GETEVENTS | ABS_TIMER | EXT_ARG_REG) == GETEVENTS | ABS_TIMER | EXT_ARG_REG {
-		super::refuse(b"swole test: registered io_uring absolute waits need --real-time\n");
-	}
-	if flags & required == required
-		&& flags & (ABS_TIMER | EXT_ARG_REG) == ABS_TIMER
-		&& size == size_of::<GetEvents>() as c_long
-		&& arg != 0
-	{
-		// SAFETY: EXT_ARG supplies an io_uring_getevents_arg of the checked size.
-		translated = unsafe { (arg as *const GetEvents).read_unaligned() };
-		if let Some(at) = unsafe { translated.ts.as_ref() }
-			&& let Some(ns) = super::ahead(super::MONOTONIC, at)
-		{
-			span = Timespec::from_ns(ns);
-			translated.ts = &span;
-			flags &= !ABS_TIMER;
-			arg = &translated as *const GetEvents as c_long;
+	if registered_wait {
+		if flags & ABS_TIMER != 0 {
+			super::refuse(b"swole test: registered io_uring absolute waits need --real-time\n");
 		}
+	} else {
+		if size != size_of::<GetEvents>() as c_long {
+			return original();
+		}
+		// SAFETY: every bit pattern is valid for Linux's io_uring_getevents_arg.
+		let Some(ext) = (unsafe { copy_arg(arg as *const GetEvents) }) else {
+			return original();
+		};
+		if ext.ts.is_null() {
+			return original();
+		}
+		copied = ext;
+		if flags & ABS_TIMER != 0 {
+			// SAFETY: kernel timespec consists of two signed integers.
+			let Some(at) = (unsafe { copy_arg(ext.ts) }) else {
+				return original();
+			};
+			let Some(ns) = super::ahead(super::MONOTONIC, &at) else {
+				return original();
+			};
+			span = Timespec::from_ns(ns);
+			copied.ts = &span;
+			flags &= !ABS_TIMER;
+		}
+		arg = &copied as *const GetEvents as c_long;
 	}
-	// SAFETY: all kernel pointers are the caller's or live until the syscall returns.
-	let result = unsafe { real(IO_URING_ENTER, ring, submit, min, flags, arg, size) };
-	if result == -1 && super::errno() == 62 {
-		// ETIME
-		denied(b"io_uring_enter");
+	// Linux returns the submission count in preference to the wait error. Submit first
+	// so that a timeout is observable. Pin the same open file across the two syscalls;
+	// registered ring indices are already local to the calling task.
+	let split = submit as u32 != 0 && min as u32 != 0;
+	let owned = if split && flags & REGISTERED_RING == 0 {
+		// SAFETY: fcntl validates the caller's fd; CLOEXEC prevents leaking it to a child.
+		let fd = unsafe { fcntl(ring as c_int, 1030, 0) }; // F_DUPFD_CLOEXEC
+		if fd < 0 {
+			return -1;
+		}
+		Some(fd)
+	} else {
+		None
+	};
+	let ring = owned.map_or(ring, c_long::from);
+	let run = || {
+		let mut submitted = 0;
+		if split {
+			// SAFETY: without GETEVENTS the kernel only consumes SQEs and ignores arg.
+			submitted = unsafe { real(IO_URING_ENTER, ring, submit, 0, flags & !GETEVENTS, 0, 0) };
+			if submitted != c_long::from(submit as u32) {
+				return submitted;
+			}
+		}
+		// SAFETY: arg is either a registered offset or a live copy of the kernel structure.
+		let count = if split { 0 } else { submit };
+		let result = unsafe { real(IO_URING_ENTER, ring, count, min, flags, arg, size) };
+		if result == -1 && super::errno() == 62 {
+			// ETIME
+			denied(b"io_uring_enter");
+		}
+		if split { submitted } else { result }
+	};
+	let result = run();
+	if let Some(fd) = owned {
+		let errno = super::errno();
+		// SAFETY: this call owns exactly the duplicate it opened above.
+		unsafe { close(fd) };
+		super::set_errno(errno);
 	}
 	result
 }

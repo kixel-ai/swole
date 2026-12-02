@@ -827,6 +827,32 @@ mod clock {
 	}
 
 	#[test]
+	fn detects_an_expired_wait_that_also_submits_io() {
+		let dir = fixture("swole-test-ring", include_str!("test/ring.rs.in"));
+		std::fs::write(
+			dir.join("Cargo.toml"),
+			format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\nio-uring = \"=0.7.17\"\n"),
+		)
+		.unwrap();
+		let out = strict(&dir, &["--no-clippy", "--no-sandbox", "ring::"])
+			.output()
+			.unwrap();
+		let report = text(&out);
+		if dir.join("ring-unavailable").exists() {
+			assert!(out.status.success() && report.contains("2 passed"), "{report}");
+		} else {
+			assert!(
+				!out.status.success() && report.contains("1 passed, 1 failed"),
+				"{report}"
+			);
+			assert!(
+				failure(&report, "ring::expired").contains("io_uring_enter waited on real time"),
+				"{report}"
+			);
+		}
+	}
+
+	#[test]
 	fn isolates_the_network_files_and_environment_of_each_batch() {
 		let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 		let port = holder.local_addr().unwrap().port();

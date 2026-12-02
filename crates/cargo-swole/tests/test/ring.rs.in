@@ -1,0 +1,43 @@
+#[cfg(test)]
+mod ring {
+	use io_uring::{IoUring, opcode, types};
+	use std::io::{ErrorKind, Write};
+	use std::os::fd::AsRawFd;
+	use std::os::unix::net::UnixStream;
+
+	fn enter(ready: bool) {
+		let mut ring = match IoUring::new(2) {
+			Ok(ring) if ring.params().is_feature_ext_arg() => ring,
+			Ok(_) => {
+				std::fs::write("ring-unavailable", "extended arguments unavailable").unwrap();
+				return;
+			}
+			Err(e) if e.kind() == ErrorKind::PermissionDenied || e.raw_os_error() == Some(libc::ENOSYS) => {
+				std::fs::write("ring-unavailable", e.to_string()).unwrap();
+				return;
+			}
+			Err(e) => panic!("io_uring_setup: {e}"),
+		};
+		let (read, mut write) = UnixStream::pair().unwrap();
+		if ready {
+			write.write_all(b"x").unwrap();
+		}
+		let poll = opcode::PollAdd::new(types::Fd(read.as_raw_fd()), libc::POLLIN as u32).build();
+		// SAFETY: the socket is live until both submission and waiting finish.
+		unsafe {
+			ring.submission().push(&poll).unwrap();
+		}
+		let span = types::Timespec::new().nsec(1_000_000);
+		let args = types::SubmitArgs::new().timespec(&span);
+		assert_eq!(ring.submitter().submit_with_args(1, &args).unwrap(), 1);
+	}
+
+	#[test]
+	fn ready() {
+		enter(true);
+	}
+	#[test]
+	fn expired() {
+		enter(false);
+	}
+}
