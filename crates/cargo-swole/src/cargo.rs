@@ -98,6 +98,7 @@ pub(crate) struct Launch {
 	pub(crate) dir: PathBuf,
 	pub(crate) env: BTreeMap<String, String>,
 	/// The target triple the runner was configured for, when the build named it.
+	#[cfg(unix)]
 	pub(crate) target: Option<String>,
 }
 
@@ -153,11 +154,12 @@ pub fn capture(args: &[String]) -> Result<(), String> {
 	});
 	let path = Path::new(&out).join(format!("{}.json", std::process::id()));
 	use std::io::Write;
-	use std::os::unix::fs::OpenOptionsExt;
-	std::fs::OpenOptions::new()
+	let mut options = std::fs::OpenOptions::new();
+	#[cfg(unix)]
+	std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+	options
 		.write(true)
 		.create_new(true)
-		.mode(0o600)
 		.open(&path)
 		.and_then(|mut file| file.write_all(launch.to_string().as_bytes()))
 		.map_err(|e| format!("cannot write {}: {e}", path.display()))
@@ -169,13 +171,14 @@ pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
 	pub(crate) fn create() -> Result<Self, String> {
-		use std::os::unix::fs::DirBuilderExt;
 		static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 		let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		let dir = std::env::temp_dir().join(format!("swole-scratch-{}-{n}", std::process::id()));
 		// A directory already there may be another user's, so it is never reused.
-		std::fs::DirBuilder::new()
-			.mode(0o700)
+		let builder = &mut std::fs::DirBuilder::new();
+		#[cfg(unix)]
+		std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
+		builder
 			.create(&dir)
 			.map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 		Ok(Self(dir))
@@ -235,6 +238,7 @@ pub(crate) fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> 
 				args,
 				dir: field("dir")?,
 				env,
+				#[cfg(unix)]
 				target: value["target"].as_str().map(str::to_owned),
 			},
 		);
@@ -1143,6 +1147,7 @@ fn configured_runner(dir: &Path, args: &[String], env: &BTreeMap<String, String>
 
 /// A setting [`configured_cli`] looks for.
 #[derive(Clone, Copy)]
+#[cfg(any(unix, test))]
 pub(crate) enum Setting {
 	/// A runner, for any target.
 	Runner,
@@ -1152,6 +1157,7 @@ pub(crate) enum Setting {
 
 /// Which `--config` among Cargo's `args`, run from `dir`, sets `setting`, if any: what
 /// cargo-config2, reading the files and the environment, cannot see.
+#[cfg(any(unix, test))]
 pub(crate) fn configured_cli(dir: &Path, args: &[String], setting: Setting) -> Result<Option<String>, String> {
 	let config = config(dir, args, &BTreeMap::new())?;
 	Ok(config
@@ -1171,6 +1177,7 @@ pub(crate) fn configured_cli(dir: &Path, args: &[String], setting: Setting) -> R
 /// Whether the config file Cargo reads from `dir` that decides `triple`'s runner sets it as a
 /// string, which only a string `--config` for the same key overrides; the environment's never
 /// conflicts.
+#[cfg(any(unix, test))]
 pub(crate) fn string_runner(dir: &Path, env: &BTreeMap<String, String>, triple: &str) -> Result<bool, String> {
 	let config = config(dir, &[], env)?;
 	Ok(config
@@ -1499,6 +1506,7 @@ mod tests {
 	use super::*;
 
 	#[test]
+	#[cfg(unix)]
 	fn remaps_the_workspace_by_each_path_it_goes_by() {
 		let dir = std::env::temp_dir().join(format!("swole-remap-{}", std::process::id()));
 		let real = dir.join("a real dir");
@@ -1650,7 +1658,7 @@ mod tests {
 		// Cargo's home is read last.
 		std::fs::write(home.join("config.toml"), "[target.x]\nrunner = \"w\"\n").unwrap();
 		let found = configured_runner(&inner, &[], &env).unwrap();
-		assert!(found.unwrap().ends_with("home/config.toml"));
+		assert!(Path::new(&found.unwrap()).ends_with("home/config.toml"));
 		// An empty CARGO_HOME is unset, so the home is HOME's `.cargo`.
 		let empty = BTreeMap::from([
 			("CARGO_HOME".to_owned(), String::new()),
@@ -1660,7 +1668,7 @@ mod tests {
 		std::fs::create_dir_all(home.join(".cargo")).unwrap();
 		std::fs::rename(home.join("config.toml"), home.join(".cargo/config.toml")).unwrap();
 		let found = configured_runner(&inner, &[], &empty).unwrap();
-		assert!(found.unwrap().ends_with("home/.cargo/config.toml"));
+		assert!(Path::new(&found.unwrap()).ends_with("home/.cargo/config.toml"));
 		std::fs::remove_dir_all(home.join(".cargo")).unwrap();
 
 		// A string runner for one triple, whose type a `--config` override must match, as the
@@ -1780,6 +1788,16 @@ mod tests {
 				("CARGO_HOME".to_owned(), home.to_str().unwrap().to_owned()),
 				("PATH".to_owned(), std::env::var("PATH").unwrap()),
 			]);
+			// Keep the toolchain's environment, including MSVC discovery and Rustup's selected
+			// toolchain. The fixture supplies its own Cargo configuration and rustflags.
+			#[cfg(windows)]
+			env.extend(std::env::vars().filter(|(key, _)| {
+				!key.to_ascii_uppercase().starts_with("CARGO")
+					&& !matches!(
+						key.as_str(),
+						"RUSTFLAGS" | "RUSTC" | "RUSTC_WRAPPER" | "RUSTC_WORKSPACE_WRAPPER"
+					)
+			}));
 			env.extend(
 				extra
 					.iter()
@@ -1803,7 +1821,10 @@ mod tests {
 				.unwrap();
 			let stderr = String::from_utf8_lossy(&output.stderr);
 			assert!(output.status.success(), "{stderr}");
-			let running = stderr.lines().find(|line| line.contains("Running `rustc")).unwrap();
+			let running = stderr
+				.lines()
+				.find(|line| line.contains("Running `") && line.contains("--crate-name fixture"))
+				.unwrap();
 			running
 				.split(' ')
 				.filter(|flag| flag.starts_with("--cfg=m"))
@@ -1843,13 +1864,16 @@ mod tests {
 		let triple_key = format!("CARGO_TARGET_{}_RUSTFLAGS", host.to_uppercase().replace('-', "_"));
 		let at = |table: &str, flags: &str| format!("[{table}]\nrustflags = {flags}\n");
 		let files = [
-			("home/config.toml", at("target.'cfg(unix)'", "[\"--cfg=m_home_unix\"]")),
+			(
+				"home/config.toml",
+				at("target.'cfg(target_pointer_width = \"64\")'", "[\"--cfg=m_home_unix\"]"),
+			),
 			(
 				"ws/.cargo/config.toml",
 				at(&format!("target.{host}"), "[\"--cfg=m_ws_triple\"]")
-					+ &at("target.'cfg(unix)'", "[\"--cfg=m_ws_unix\"]")
+					+ &at("target.'cfg(target_pointer_width = \"64\")'", "[\"--cfg=m_ws_unix\"]")
 					+ &at("target.'cfg(all())'", "[\"--cfg=m_ws_all\"]")
-					+ &at("target.'cfg(windows)'", "[\"--cfg=m_ws_windows\"]")
+					+ &at("target.'cfg(any())'", "[\"--cfg=m_ws_windows\"]")
 					+ &at("build", "[\"--cfg=m_ws_build\"]"),
 			),
 			(
@@ -1857,7 +1881,7 @@ mod tests {
 				// The string form of a list is no mix with the lists the files above hold.
 				at(&format!("target.{host}"), "[\"--cfg=m_crate_triple\"]")
 					+ &at(
-						"target.'cfg(not(windows))'",
+						"target.'cfg(not(any()))'",
 						"\"--cfg=m_crate_not_windows --cfg=m_crate_not_windows2\"",
 					),
 			),
@@ -1877,7 +1901,7 @@ mod tests {
 		agrees_with_cargo(&files, &[], &[], &joined);
 		// A `--config` is the highest source, and the environment's flags sit between it and the files.
 		let cli = format!("target.{host}.rustflags=['--cfg=m_cli_triple']");
-		let unix = "target.'cfg(unix)'.rustflags=['--cfg=m_cli_unix']";
+		let unix = "target.'cfg(target_pointer_width = \"64\")'.rustflags=['--cfg=m_cli_unix']";
 		let env = [(triple_key.as_str(), "--cfg=m_env_triple")];
 		agrees_with_cargo(
 			&files,
@@ -1912,7 +1936,7 @@ mod tests {
 			("ws/.cargo/flags.toml", "[build]\nrustflags = [\"--cfg=m_include\"]\n"),
 			(
 				"ws/crate/.cargo/config.toml",
-				"[build]\nrustflags = [\"-C\", \"link-arg=-Wl,--as-needed\", \"--cfg=m_crate\"]\n",
+				"[build]\nrustflags = [\"-C\", \"debuginfo=1\", \"--cfg=m_crate\"]\n",
 			),
 			("ws/crate/extra.toml", "[build]\nrustflags = [\"--cfg=m_extra\"]\n"),
 		];
@@ -1942,7 +1966,7 @@ mod tests {
 				"--cfg=m_include",
 				"--cfg=m_ws",
 				"-C",
-				"link-arg=-Wl,--as-needed",
+				"debuginfo=1",
 				"--cfg=m_crate"
 			]
 		);

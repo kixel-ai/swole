@@ -117,7 +117,7 @@ const COUNTED_CALLS: u64 = 64;
 const RUSAGE: &str = "swole rusage ";
 
 /// What a timed run prints before the nanoseconds of wall clock its `swole rusage` line covers.
-#[cfg(all(unix, target_pointer_width = "64"))]
+#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 const WALL: &str = "swole wall ";
 
 /// What a run swole measures prints before the name of a benchmark beside which the process had
@@ -139,11 +139,13 @@ const ALLOCS: &str = "swole allocs ";
 /// What a count of heap allocations prints, beside [`ALLOCS`], before the bytes the call allocated
 /// less every byte it freed, and the benchmark's name: a line of its own, since a name may hold
 /// spaces.
+#[cfg(unix)]
 const RETAINED: &str = "swole retained ";
 
 /// What a count of heap allocations prints, beside [`ALLOCS`], before the bytes allocated less
 /// every byte freed from just before the case's setup to just before its counted call, and the
 /// benchmark's name.
+#[cfg(unix)]
 const SETUP: &str = "swole setup ";
 
 #[cfg(target_os = "linux")]
@@ -151,6 +153,10 @@ mod perf;
 
 #[cfg(all(unix, target_pointer_width = "64"))]
 mod rusage;
+#[cfg(windows)]
+mod windows;
+#[cfg(all(windows, target_pointer_width = "64"))]
+use windows as rusage;
 
 #[cfg(unix)]
 mod heap;
@@ -169,6 +175,8 @@ pub fn main() {
 }
 
 fn run() -> Result<(), String> {
+	#[cfg(windows)]
+	windows::baseline()?;
 	// Cargo passes `--bench` to a benchmark target, and `--quiet` under `cargo -q`; nothing
 	// else, but what follows its `--`, which a filter would take: swole chooses instead.
 	let mut quiet = false;
@@ -534,7 +542,9 @@ fn threads() -> Result<usize, String> {
 	return perf::threads();
 	#[cfg(target_os = "macos")]
 	return macos::threads();
-	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	#[cfg(windows)]
+	return windows::threads();
+	#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 	Ok(1)
 }
 
@@ -587,7 +597,7 @@ fn serve(
 			.ok_or(format!("cannot sample {line:?} iterations"))?;
 		let before_live = watch_threads && !reported_threaded && threads()? > 1;
 		let before_started = (watch_threads && !reported_threaded).then(started).flatten();
-		#[cfg(all(unix, target_pointer_width = "64"))]
+		#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 		let (window, start) = (std::time::Instant::now(), rusage::Usage::now());
 		recorded::reset();
 		let nanos = sampler.time(iterations);
@@ -595,7 +605,7 @@ fn serve(
 		recorded::check().map_err(|err| format!("{name}: {err}"))?;
 		// What the process used, and over how long, goes before the sample's line, which ends what
 		// the runner reads of a sample.
-		#[cfg(all(unix, target_pointer_width = "64"))]
+		#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 		let used = {
 			// Both ends together, so no delay between them counts in one and not the other.
 			let (end, wall) = (rusage::Usage::now(), window.elapsed());
@@ -610,7 +620,7 @@ fn serve(
 				format!("\n{RUSAGE}{}", used.fields())
 			}
 		};
-		#[cfg(not(all(unix, target_pointer_width = "64")))]
+		#[cfg(not(all(any(unix, windows), target_pointer_width = "64")))]
 		let used = "";
 		let throughput = std::mem::take(&mut throughput);
 		let libc_line = if watch_threads && !reported_libc {
@@ -861,9 +871,11 @@ pub mod __private {
 		pub(crate) heap: Option<crate::Hooks>,
 		/// The heap's net change from the case's setup to its first counted call, when the
 		/// interposer counts.
+		#[cfg(unix)]
 		setup: std::cell::Cell<Option<i64>>,
 		/// The threads the process had started as the case's setup began, when the interposer
 		/// counts it.
+		#[cfg(unix)]
 		setup_started: std::cell::Cell<Option<u64>>,
 		/// The bytes of the box the harness holds the case's sampler in, which the setup's
 		/// window counts and [`Meter::start`] takes back out.
@@ -897,7 +909,7 @@ pub mod __private {
 		last_started: Option<u64>,
 		/// How many threads the preload saw start before the current call.
 		started: Option<u64>,
-		#[cfg(all(unix, target_pointer_width = "64"))]
+		#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 		usage: Option<(crate::rusage::Usage, crate::rusage::Usage)>,
 		/// Why a call could not be watched.
 		error: Option<String>,
@@ -913,7 +925,7 @@ pub mod __private {
 			record_usage: bool,
 		) -> Result<Self, String> {
 			let name = CString::new(name).map_err(|_| format!("{name:?} holds a NUL"))?;
-			#[cfg(not(all(unix, target_pointer_width = "64")))]
+			#[cfg(not(all(any(unix, windows), target_pointer_width = "64")))]
 			let _ = record_usage;
 			let watch = watched.then(|| {
 				RefCell::new(Watching {
@@ -921,7 +933,7 @@ pub mod __private {
 					checked: false,
 					last_started: None,
 					started: None,
-					#[cfg(all(unix, target_pointer_width = "64"))]
+					#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 					usage: record_usage.then(Default::default),
 					error: None,
 				})
@@ -930,7 +942,9 @@ pub mod __private {
 				name,
 				counters,
 				heap: None,
+				#[cfg(unix)]
 				setup: std::cell::Cell::new(None),
+				#[cfg(unix)]
 				setup_started: std::cell::Cell::new(None),
 				boxed: std::cell::Cell::new(0),
 				watch,
@@ -1031,9 +1045,9 @@ pub mod __private {
 			if let Some(err) = watch.error {
 				return Err(err);
 			}
-			#[cfg(all(unix, target_pointer_width = "64"))]
+			#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 			let usage = watch.usage.map(|(_, used)| used.fields());
-			#[cfg(not(all(unix, target_pointer_width = "64")))]
+			#[cfg(not(all(any(unix, windows), target_pointer_width = "64")))]
 			let usage = None;
 			// A threaded case's counters of the calling thread alone missed the other threads, so
 			// swole discards them, and a failed read of them must not cost the case its times;
@@ -1082,7 +1096,7 @@ pub mod __private {
 		/// Before a counted call: whether another thread is there already, and what was used so far.
 		fn before(&mut self) {
 			self.started = self.check_threads();
-			#[cfg(all(unix, target_pointer_width = "64"))]
+			#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 			if let Some((start, _)) = &mut self.usage {
 				*start = crate::rusage::Usage::now();
 			}
@@ -1090,7 +1104,7 @@ pub mod __private {
 
 		/// After a counted call: what it used, and whether another thread is there, or was started and is gone.
 		fn after(&mut self) {
-			#[cfg(all(unix, target_pointer_width = "64"))]
+			#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 			if let Some((start, used)) = &mut self.usage {
 				crate::rusage::Usage::now().add_since(*start, used);
 			}
@@ -1877,16 +1891,19 @@ mod tests {
 			.lines()
 			.filter(|line| !line.is_empty() && !line.starts_with(RECORDED))
 			.collect();
-		#[cfg(all(unix, target_pointer_width = "64"))]
+		#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 		{
 			// What the process used over each sample comes before its line; a benchmark's own timer
 			// covers less than the sample, so no wall clock comes with it.
 			assert_eq!(lines.len(), 4, "{out}");
 			assert_eq!([lines[1], lines[3]], ["swole sample 10", "swole sample 40"]);
 			for usage in [lines[0], lines[2]] {
-				let fields = usage.strip_prefix(RUSAGE).unwrap().split(' ');
+				let fields = usage.strip_prefix(RUSAGE).unwrap();
+				#[cfg(windows)]
+				let fields = fields.strip_prefix("windows ").unwrap();
+				let fields = fields.split(' ');
 				let fields: Vec<u64> = fields.map(|n| n.parse().unwrap()).collect();
-				assert_eq!(fields.len(), 7, "{usage}");
+				assert_eq!(fields.len(), if cfg!(windows) { 5 } else { 7 }, "{usage}");
 			}
 			// One clock around the whole sample says over how long.
 			let mut out = Vec::new();
@@ -1909,7 +1926,7 @@ mod tests {
 			let wall: u64 = lines[1].strip_prefix(WALL).unwrap().parse().unwrap();
 			assert!(wall > 0, "{out}");
 		}
-		#[cfg(not(all(unix, target_pointer_width = "64")))]
+		#[cfg(not(all(any(unix, windows), target_pointer_width = "64")))]
 		assert_eq!(lines, ["swole sample 10", "swole sample 40"]);
 		for bad in ["0\n", "x\n", " 1\n"] {
 			let err = serve("a", nothing(), String::new(), bad.as_bytes(), Vec::new(), false).unwrap_err();

@@ -717,6 +717,13 @@ fn rebase(args: &[String], top: &Path, tree: &Path) -> Result<Vec<String>, Strin
 /// compares, so its build products stay warm for the next side and the next compare.
 fn checkout(top: &Path, tree: &Path, sha: &str) -> Result<(), String> {
 	let path = tree.to_str().ok_or("compare's worktree path is not UTF-8")?;
+	// Git for Windows treats a verbatim drive prefix as a UNC server named "?".
+	#[cfg(windows)]
+	let git_path = path.strip_prefix(r"\\?\UNC\").map(|share| format!(r"\\{share}"));
+	#[cfg(windows)]
+	let path = git_path
+		.as_deref()
+		.unwrap_or_else(|| path.strip_prefix(r"\\?\").unwrap_or(path));
 	if tree.join(".git").exists() {
 		git(tree, &["checkout", "--quiet", "--detach", "--force", sha])?;
 		// A lockfile the commit does not track is one an earlier side's build resolved, which
@@ -927,7 +934,7 @@ mod tests {
 			rebased,
 			args(&[
 				"--manifest-path",
-				"/base/Cargo.toml",
+				tree.join("Cargo.toml").to_str().unwrap(),
 				"--locked",
 				"--",
 				"--manifest-path",
@@ -937,7 +944,7 @@ mod tests {
 		let equals = format!("--manifest-path={manifest}");
 		assert_eq!(
 			rebase(&args(&[&equals]), &top, tree).unwrap(),
-			args(&["--manifest-path=/base/Cargo.toml"])
+			args(&[&format!("--manifest-path={}", tree.join("Cargo.toml").display())])
 		);
 		assert_eq!(
 			rebase(&args(&["--manifest-path", "Cargo.toml"]), &top, tree).unwrap(),
@@ -947,7 +954,10 @@ mod tests {
 		let gone = top.join("gone/Cargo.toml");
 		assert_eq!(
 			rebase(&args(&["--manifest-path", gone.to_str().unwrap()]), &top, tree).unwrap(),
-			args(&["--manifest-path", "/base/gone/Cargo.toml"])
+			args(&[
+				"--manifest-path",
+				tree.join("gone").join("Cargo.toml").to_str().unwrap()
+			])
 		);
 		let err = rebase(&args(&["--manifest-path", manifest]), &top.join("src"), tree).unwrap_err();
 		assert!(err.contains("outside the repository"), "{err}");

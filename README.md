@@ -13,7 +13,7 @@ tree:
 - `swole quick`, an agent's local spot-check, counts them [natively](#quick), once each (and with
   `<base>`, again for each [noise floor](#noise-floors)), with the host's Linux perf counters, 20 to
   50 times faster, and comparable only on hosts like this one.
-- `swole bench`, what gates a release, [times](#bench) them by wall clock on any Linux or macOS host, alone or paired
+- `swole bench`, what gates a release, [times](#bench) them by wall clock on Linux, macOS, or x86_64 Windows, alone or paired
   with a base commit's, beside what each process used and every perf counter the host's
   [capabilities](#capabilities) allow.
 
@@ -676,6 +676,10 @@ Timing includes time spent on syscalls, I/O, and contention.
 Beside each time, `bench` reports what the process used over its samples, from `getrusage` on
 Linux and macOS: user and system CPU time, minor and major page faults, and voluntary and
 involuntary context switches, each a call's share, and the process's peak resident memory.
+On x86_64 Windows it reports user and kernel CPU time (normally accounted in 15.625 ms ticks),
+cycles charged to the process by Windows, total page faults, and the peak working set in bytes.
+Thread snapshots identify workers still live at a sample boundary. When no worker was observed,
+thread coverage is unknown because a worker can start and finish within one sample.
 Each covers a sample's whole, steps and inputs built between calls included, which the clock
 leaves out. Where the host has perf counters, `bench` times and counts on the same
 [core](#cores), and counts each side's benchmark with every counter the [probe](#capabilities) found, one process for

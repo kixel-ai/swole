@@ -30,10 +30,6 @@ The spike and counter tests need an elevated terminal: if an agent picks up this
 
 - windows - needs ETW and an elevated session on a host with a PMU
 
-## Required
-
-- [Windows build](/quest/m1/windows/build.md) - a runner that builds and times on Windows
-
 ## Closes
 
 - [#100](https://github.com/kixel-ai/swole/issues/100)

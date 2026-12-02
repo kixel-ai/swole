@@ -21,7 +21,6 @@ Windows hosts can't run the Nix dev shell, so `just ci` doesn't run there: on Wi
 
 Agent decisions (from the plan PR's review):
 
-- One milestone, m1, since nothing in m0 waits on Windows. [build](/quest/m1/windows/build.md) lands first because the other four quests need a runner that compiles on Windows.
 - The hosted Windows job runs in `check.yml` on each push to `main`, beside its `macos` job and sharing its coalescing and cache steps, rather than as a nightly: it reports a break within one landing, and needs no schedule or skip logic of its own.
 - Only the ETW session runs elevated. Cargo, build scripts, and benchmarks never inherit administrator rights, as on Linux no benchmark inherits `CAP_PERFMON`: a paired run builds a branch's `build.rs` and runs its benchmarks, which may come from a pull request.
 - Windows support means x86_64 Windows: aarch64 Windows keeps failing to build with a `compile_error!` naming what it lacks, since the CPU model, counters, and allocation DLL are all x86_64's.

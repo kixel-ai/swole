@@ -19,10 +19,6 @@ Settled in [the epic](/quest/m1/windows/README.md): an injected DLL that rewrite
 
 - windows - builds and injects the Windows DLL
 
-## Required
-
-- [Windows build](/quest/m1/windows/build.md) - a runner that builds and spawns benchmarks on Windows
-
 ## Closes
 
 - [#102](https://github.com/kixel-ai/swole/issues/102)

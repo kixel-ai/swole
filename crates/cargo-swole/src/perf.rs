@@ -1036,6 +1036,7 @@ pub struct Usage {
 	pub system_ns: u64,
 	/// The process's peak resident memory, in bytes.
 	pub max_rss: u64,
+	pub windows: Option<(u64, u64)>,
 	pub minor_faults: u64,
 	pub major_faults: u64,
 	pub voluntary_switches: u64,
@@ -1045,11 +1046,25 @@ pub struct Usage {
 impl Usage {
 	/// The usage a harness target prints after [`RUSAGE`].
 	pub fn parse(fields: &str) -> Result<Self, String> {
-		let values: Vec<u64> = fields
+		let windows = fields.strip_prefix("windows ");
+		let values: Vec<u64> = windows
+			.unwrap_or(fields)
 			.split(' ')
 			.map(str::parse)
 			.collect::<Result<_, _>>()
 			.map_err(|_| format!("a harness target printed {RUSAGE}{fields}, which no harness prints"))?;
+		if windows.is_some() {
+			let [user_ns, system_ns, max_rss, faults, cycles] = values[..] else {
+				return Err(format!("invalid Windows process usage: {fields}"));
+			};
+			return Ok(Self {
+				user_ns,
+				system_ns,
+				max_rss,
+				windows: Some((faults, cycles)),
+				..Self::default()
+			});
+		}
 		let [
 			user_ns,
 			system_ns,
@@ -1065,6 +1080,7 @@ impl Usage {
 			));
 		};
 		Ok(Self {
+			windows: None,
 			user_ns,
 			system_ns,
 			max_rss,
@@ -1077,6 +1093,11 @@ impl Usage {
 
 	/// Adds what `other` used, keeping the larger peak.
 	pub fn add(&mut self, other: &Self) {
+		if let Some((faults, cycles)) = other.windows {
+			let total = self.windows.get_or_insert((0, 0));
+			total.0 += faults;
+			total.1 += cycles;
+		}
 		self.user_ns += other.user_ns;
 		self.system_ns += other.system_ns;
 		self.max_rss = self.max_rss.max(other.max_rss);
@@ -1089,6 +1110,15 @@ impl Usage {
 	/// Each measure over `calls` calls, a call's share of each but the peak, which is the process's.
 	pub fn measures(&self, calls: u64) -> Vec<crate::Measure> {
 		let per = |value: u64| value as f64 / calls as f64;
+		if let Some((faults, cycles)) = self.windows {
+			return vec![
+				crate::Measure::new("user time", per(self.user_ns), "ns"),
+				crate::Measure::new("system time", per(self.system_ns), "ns"),
+				crate::Measure::new("peak working set", self.max_rss as f64, "bytes"),
+				crate::Measure::new("page faults", per(faults), "faults"),
+				crate::Measure::new("process cycles", per(cycles), "cycles"),
+			];
+		}
 		vec![
 			crate::Measure::new("user time", per(self.user_ns), "ns"),
 			crate::Measure::new("system time", per(self.system_ns), "ns"),
@@ -1765,6 +1795,7 @@ mod tests {
 			user_ns: 1,
 			system_ns: 2,
 			max_rss: 3,
+			windows: None,
 			minor_faults: 4,
 			major_faults: 5,
 			voluntary_switches: 6,

@@ -559,6 +559,15 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 				metrics::Paired::rate(scale / ratio.value - 1.0),
 			);
 		}
+		#[cfg(windows)]
+		eprintln!(
+			"swole: {name}: {}",
+			if threaded.contains(&name) {
+				"other threads observed"
+			} else {
+				"thread coverage unknown (snapshots only)"
+			}
+		);
 		if threaded.contains(&name) {
 			seen.insert(name.clone(), true);
 		} else if watched {
