@@ -2,14 +2,21 @@
 
 ## Goal
 
-Each `cargo-swole` release on crates.io gets attested prebuilt binaries, which crabx and cargo-binstall install, for the hosts swole measures on (x86_64 Linux with glibc for every mode, plus macOS and, once [the Windows build](/quest/m1/windows/build.md) lands, x86_64 Windows for `bench`), each archive carrying the license notices of swole and every dependency compiled into it. `release.yml` builds them on every target before it publishes to crates.io, so a version whose binaries fail to build is never published.
+Starting with the first gated release, each `cargo-swole` release on crates.io gets attested prebuilt binaries, which crabx and cargo-binstall install, for the hosts swole measures on (x86_64 Linux with glibc for every mode, plus macOS and, once [the Windows build](/quest/m1/windows/build.md) lands, x86_64 Windows for `bench`). Each archive carries the license notices of swole and every dependency compiled into it. `release.yml` builds the archives before publishing to crates.io and attests those same archives afterward.
 
 ## Plan
 
-Call crabx's release pipeline from `release.yml` the way crabx's own `release.yml` does: a `check` job runs `crabx-dry-run.yml`, the `release` job (release-plz) needs it, and a `binaries` job runs `crabx.yml` after `release`, pinned to the same pipeline release.
+Decided 2026-12-02 ([maintainer decision](https://github.com/kixel-ai/swole/pull/127#issuecomment-7357567246)):
 
-[Crabx `pipeline-v1.3.0`](https://github.com/kixel-ai/crabx/blob/pipeline-v1.3.0/pipeline/README.md) supports dry runs, archives with license notices, and target skips from a crate-owned `compile_error!`. Its dry run checks the calling commit. Its publishing workflow discovers crates.io versions starting at the date the caller workflow file was added.
+- ✅ Give Crabx a source cutoff at the first gated release (rejected: a one-time backfill of `0.1.0`). The published `0.1.0` source remains available from crates.io and fails Windows builds without the skip diagnostic.
+- ✅ Keep automatic release recovery (rejected: publishing only the triggering commit). Prepare and retain archives for each exact commit release-plz can publish. The release job waits for preparation and the `crabx.yml` signer verifies and attests the same bytes after crates.io records the source commit.
+
+[Crabx `pipeline-v1.3.0`](https://github.com/kixel-ai/crabx/blob/pipeline-v1.3.0/pipeline/README.md) supplies license notices and target skips. Its dry run checks only the calling commit and discards the archives. Its publisher discovers versions from the date the caller workflow file was added and builds again.
 
 Don't stub Windows out to satisfy the pipeline: that would ship an attested archive that only prints an error.
 
 Rule out unsupported targets with only `cargo-swole`'s own `compile_error!`. Ship x86_64 Linux with glibc and both macOS architectures. The Linux preload requires x86_64 and glibc, and `bench` can fail on other Linux targets once its perf probe succeeds. [The Windows build](/quest/m1/windows/build.md) enables x86_64 Windows for `bench` once it lands.
+
+## Waiting
+
+- kixel-ai/crabx: a tagged pipeline supports a source cutoff and prepares archives from exact release candidates for its signer to attest after crates.io publication. Track [the reusable workflow change](https://github.com/kixel-ai/crabx/issues/140).
