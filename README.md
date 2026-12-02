@@ -1088,7 +1088,9 @@ with the least and most of its samples:
 ```
 
 `bench --out` writes the working tree's times as the run's own sample, and with a base, the
-base's as a sample naming its commit:
+base's as a sample naming its commit. Each side's time, allocations, and recorded counters
+name that side's build fingerprint. The comparison table marks paired rows
+`environment changed` when the fingerprints differ.
 
 ```json
 {"samples":[{"commit":"<the base's full commit ID>","metrics":{"benches/varint.rs::encode[300]":{"time (x86_64-1a2b3c4d5e6f)":{"value":20.3}}}},
@@ -1116,6 +1118,10 @@ and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchma
    "head":{"time":{"value":19.2,"unit":"ns"},"instructions:u":{"value":77.0,"unit":"events"},"user time":{"value":19.0,"unit":"ns"}},
    "change":{"value":0.9458,"lower":0.9412,"upper":0.9501,"unit":"head/base"}}}}
 ```
+
+In a paired `bench` report, `fingerprint` and `host` describe the working tree's build.
+When the base's build fingerprint differs, the report adds `base_fingerprint` and `base_host`.
+If the working tree builds no selected benchmarks, `fingerprint` and `host` describe the base.
 
 `schema_version` is 1, and moves only when a field it holds changes meaning or goes away: a
 reader that knows its version reads every field it knows the same way, and ignores one it does
