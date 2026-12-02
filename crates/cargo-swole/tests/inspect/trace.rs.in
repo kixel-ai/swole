@@ -1,0 +1,69 @@
+//! Benchmark target for inspecting complete, missing, and invalid input traces.
+
+use std::hint::black_box;
+
+use swole::bench;
+
+#[path = "support/callgrind.rs"]
+mod callgrind;
+
+#[bench]
+fn reads() -> bool {
+	let value = std::env::var("INSPECT_VAR");
+	let found = std::fs::metadata("/swole-inspect-fixture");
+	black_box(value).is_ok() && black_box(found).is_ok()
+}
+
+/// Counts without the harness's signal to the input tracer, as CodSpeed does.
+fn no_window() {
+	use callgrind::*;
+	request(ZERO_STATS, 0);
+	request(START_INSTRUMENTATION, 0);
+	// Cross a basic block boundary after Callgrind enables instrumentation.
+	let mut sum = 0;
+	for i in 0..black_box(100) {
+		sum = black_box(sum + i);
+	}
+	black_box(sum);
+	request(STOP_INSTRUMENTATION, 0);
+	request(DUMP_STATS_AT, c"benches/loops.rs::reads".as_ptr() as u64);
+}
+
+fn main() {
+	let mode = std::env::var("INSPECT_TRACE").unwrap();
+	if std::env::var_os("SWOLE_LIST").is_some() {
+		if mode == "unwatched" {
+			println!("Checked: benches/loops.rs::reads");
+		} else {
+			swole::main();
+		}
+		return;
+	}
+	if matches!(mode.as_str(), "missing-window" | "unwatched") {
+		no_window();
+		return;
+	}
+	swole::main();
+	// Damage the trace after dumping a valid profile, so only trace validation can fail the run.
+	match mode.as_str() {
+		"corrupt" => {
+			let dir = std::path::PathBuf::from(std::env::var_os("SWOLE_INPUTS").unwrap());
+			let trace = dir.join(format!("inputs.{}", std::process::id()));
+			std::fs::write(trace, "invalid\nend\n").unwrap();
+		}
+		"full" => {
+			// More distinct variables than the preload's bounded recorder holds.
+			for i in 0..(1 << 14) {
+				let _ = std::env::var(format!("INSPECT_OVERFLOW_{i}"));
+			}
+		}
+		_ => {}
+	}
+	if matches!(mode.as_str(), "corrupt" | "exit") {
+		unsafe extern "C" {
+			fn _exit(status: i32) -> !;
+		}
+		// SAFETY: intentionally exits this fixture process without running the trace destructor.
+		unsafe { _exit(0) };
+	}
+}

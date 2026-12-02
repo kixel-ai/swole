@@ -8,34 +8,15 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "common/callgrind.rs"]
+mod callgrind;
 mod common;
+use callgrind::{DUMP_STATS_AT, START_INSTRUMENTATION, STOP_INSTRUMENTATION, ZERO_STATS, request};
 use common::scratch;
 
 /// The benchmarks the fixture runs, `name=iterations` comma-separated, when it is the program.
 const FIXTURE: &str = "SWOLE_FIXTURE";
 const COUNTER_OVERFLOW: &str = "SWOLE_TEST_COUNTER_OVERFLOW";
-
-/// Callgrind's client request codes, from valgrind/callgrind.h.
-const BASE: u64 = (b'C' as u64) << 24 | (b'T' as u64) << 16;
-const DUMP_STATS_AT: u64 = BASE + 3;
-const ZERO_STATS: u64 = BASE + 1;
-const START_INSTRUMENTATION: u64 = BASE + 4;
-const STOP_INSTRUMENTATION: u64 = BASE + 5;
-
-/// A Valgrind client request: Valgrind's magic preamble, a no-op on the CPU, then the request.
-fn request(code: u64, arg: u64) {
-	let args = [code, arg, 0, 0, 0, 0];
-	// SAFETY: the rotations sum to 128, leaving rdi as it was, and `xchg rbx, rbx` changes
-	// nothing; under Valgrind, the request reads `args` and writes rdx.
-	unsafe {
-		std::arch::asm!(
-			"rol rdi, 3", "rol rdi, 13", "rol rdi, 61", "rol rdi, 51", "xchg rbx, rbx",
-			in("rax") args.as_ptr(),
-			inout("rdx") 0u64 => _,
-			options(nostack),
-		);
-	}
-}
 
 /// A timer setting, as `timerfd_settime` takes it.
 #[repr(C)]
@@ -518,6 +499,9 @@ fn counts_allocations_as_a_global_allocator_does() {
 	for name in ["vec", "boxes", "string", "aligned", "arged[8]"] {
 		assert_eq!(allocs(&side(name)).0[4], 0, "{name}");
 	}
+	// Build inputs can give a clean benchmark an environment hash of its own.
+	let clean = &report["benchmarks"][format!("{file}arged[8]")];
+	assert!(clean["variables"].is_null() && clean["files"].is_null(), "{clean}");
 	for name in ["vec", "boxes", "string", "aligned", "grown", "dropped"] {
 		let count = allocs(&side(name)).0[0];
 		assert!(count > 0, "{name}");
@@ -2223,17 +2207,8 @@ fn judges_a_quick_change_by_the_noise_it_learned_of_the_working_tree() {
 	);
 }
 
-/// swole in `repo` in `mode`, keeping its results under `cache`, with `vars` set and each variable
-/// the workspace reads otherwise unset, measuring the benchmarks `names` lists, and writing its
-/// report to `report`. Its stdout, its stderr, and its report.
-fn reusing(
-	repo: &Path,
-	cache: &Path,
-	mode: &str,
-	vars: &[(&str, &str)],
-	args: &[&str],
-	names: &[&str],
-) -> (String, String, String) {
+/// swole in `repo` in `mode`, with its own cache, measuring `names` and writing a report.
+fn reuse_command(repo: &Path, cache: &Path, mode: &str, args: &[&str], names: &[&str]) -> Command {
 	let list = repo.join("names");
 	std::fs::write(&list, names.join("\n")).unwrap();
 	let report = repo.join("report.json");
@@ -2256,17 +2231,37 @@ fn reusing(
 		.env("CARGO_NET_OFFLINE", "true")
 		.env_remove("GITHUB_STEP_SUMMARY")
 		.env_remove("GLIBC_TUNABLES");
-	for name in ["ENVFP_RUN", "ENVFP_MACRO", "ENVFP_BUILD", "ENVFP_INSIDE"] {
+	for name in [
+		"ENVFP_RUN",
+		"ENVFP_MACRO",
+		"ENVFP_BUILD",
+		"ENVFP_INSIDE",
+		"SWOLE_TEST_HEAP_EXIT",
+	] {
 		command.env_remove(name);
 	}
-	command.envs(vars.iter().copied());
-	let out = command.output().unwrap();
+	command
+}
+
+/// A successful reuse run's stdout, stderr, and report.
+fn reusing(
+	repo: &Path,
+	cache: &Path,
+	mode: &str,
+	vars: &[(&str, &str)],
+	args: &[&str],
+	names: &[&str],
+) -> (String, String, String) {
+	let out = reuse_command(repo, cache, mode, args, names)
+		.envs(vars.iter().copied())
+		.output()
+		.unwrap();
 	let err = String::from_utf8_lossy(&out.stderr).into_owned();
 	assert!(out.status.success(), "{err}");
 	(
 		String::from_utf8(out.stdout).unwrap(),
 		err,
-		std::fs::read_to_string(&report).unwrap(),
+		std::fs::read_to_string(repo.join("report.json")).unwrap(),
 	)
 }
 
@@ -2294,6 +2289,42 @@ fn reuses_a_count_until_an_input_it_depends_on_moves() {
 #[swole::bench(setup = missing)]
 fn absent(found: &bool) -> bool {
 	std::hint::black_box(*found)
+}
+
+fn heap_fixture() -> Vec<u8> {
+	let size = if std::env::var_os("SWOLE_HEAP").is_some() {
+		std::fs::read_to_string("heap-size.txt").unwrap().parse().unwrap()
+	} else {
+		0
+	};
+	vec![0; size]
+}
+
+#[swole::bench(setup = heap_fixture)]
+fn heap_only(input: &[u8]) -> usize {
+	std::hint::black_box(input).len()
+}
+
+fn heap_connection() -> bool {
+	std::env::var_os("SWOLE_HEAP").is_some() && std::os::unix::net::UnixDatagram::unbound().is_ok()
+}
+
+#[swole::bench(setup = heap_connection)]
+fn heap_socket(opened: &bool) -> bool {
+	std::hint::black_box(*opened)
+}
+
+fn heap_read_setup(sampled: bool) -> bool {
+	let heap = std::env::var_os("SWOLE_HEAP").is_some();
+	if heap && sampled {
+		std::thread::spawn(|| {}).join().unwrap();
+	}
+	heap
+}
+
+#[swole::bench(args = [false, true], setup = heap_read_setup)]
+fn heap_read(read: &bool) -> bool {
+	*read && std::path::Path::new("heap-size.txt").exists()
 }
 
 fn child() -> bool {
@@ -2326,10 +2357,88 @@ fn threads() -> u64 {
 
 fn main() {
 	swole::main();
+	if std::env::var_os("SWOLE_HEAP").is_some() {
+		match std::env::var("SWOLE_TEST_HEAP_EXIT").as_deref() {
+			Ok("without-trace") => {
+				unsafe extern "C" { fn _exit(status: i32) -> !; }
+				std::io::Write::flush(&mut std::io::stdout()).unwrap();
+				// SAFETY: stops the process after printing, bypassing the preload's destructor.
+				unsafe { _exit(0) };
+			}
+			Ok("without-window") => {
+				use std::os::unix::process::CommandExt;
+				std::io::Write::flush(&mut std::io::stdout()).unwrap();
+				panic!("{}", std::process::Command::new("true").exec());
+			}
+			_ => {}
+		}
+	}
 }
 "#,
 	)
 	.unwrap();
+	let size = repo.join("a/heap-size.txt");
+	std::fs::write(&size, "128").unwrap();
+	let heap_name = "a/benches/more.rs::heap_only";
+	let heap = |args: &[&str]| reusing(&repo, &cache, "sim", &[], args, &[heap_name]);
+	let setup_bytes = |report: &str| {
+		let report: serde_json::Value = serde_json::from_str(report).unwrap();
+		report["benchmarks"][heap_name]["head"]["setup_bytes"]["value"]
+			.as_i64()
+			.unwrap()
+	};
+	let (_, err, cold) = heap(&[]);
+	assert!(reuse_line(&err).starts_with("0 of 1"), "{err}");
+	let (_, err, warm) = heap(&[]);
+	assert!(reuse_line(&err).starts_with("1 of 1"), "{err}");
+	assert_eq!(setup_bytes(&cold), 128);
+	assert_eq!(setup_bytes(&warm), 128);
+	std::fs::write(&size, "512").unwrap();
+	let (_, err, after_edit) = heap(&[]);
+	let (_, _, fresh) = heap(&["--no-cache"]);
+	assert_eq!(setup_bytes(&fresh), 512);
+	assert_eq!(setup_bytes(&after_edit), setup_bytes(&fresh), "{err}");
+	assert!(
+		reuse_line(&err).starts_with("0 of 1") && err.contains("heap-size.txt changed"),
+		"{err}"
+	);
+
+	let heap_socket = || reusing(&repo, &cache, "sim", &[], &[], &["a/benches/more.rs::heap_socket"]);
+	heap_socket();
+	let (_, err, _) = heap_socket();
+	assert!(
+		reuse_line(&err).starts_with("0 of 1")
+			&& err.contains("it called socket, whose output swole cannot observe again"),
+		"{err}"
+	);
+
+	let sampled_heap = "a/benches/more.rs::heap_read[true]";
+	let (_, _, report) = reusing(&repo, &cache, "sim", &[], &["--no-cache"], &[sampled_heap]);
+	let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+	let sampled = &report["benchmarks"][sampled_heap];
+	assert_eq!(sampled["threaded"], false, "{sampled}");
+	assert_eq!(sampled["head"]["setup_bytes"]["sampled"], true, "{sampled}");
+
+	let fails_heap = |name: &str, vars: &[(&str, &str)], reason: &str| {
+		let out = reuse_command(&repo, &cache, "sim", &["--no-cache"], &[name])
+			.envs(vars.iter().copied())
+			.output()
+			.unwrap();
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success() && err.contains(reason), "{err}");
+	};
+	fails_heap(
+		"a/benches/more.rs::heap_read[false]",
+		&[],
+		"its allocation pass's measured call called",
+	);
+	fails_heap(heap_name, &[("SWOLE_TEST_HEAP_EXIT", "without-trace")], "left no trace");
+	fails_heap(
+		heap_name,
+		&[("SWOLE_TEST_HEAP_EXIT", "without-window")],
+		"its allocation pass never said which call it measured",
+	);
+
 	let names = [
 		"a/benches/e.rs::branch",
 		"a/benches/e.rs::file",
