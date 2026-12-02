@@ -2,7 +2,7 @@
 
 ## Goal
 
-When the setup probe detects L0 `perf` access (`perf_event_paranoid <= 0` or `CAP_PERFMON`) and a host-enforced whole-socket lease is available, `swole bench` collects socket-wide uncore L3 and memory-controller/data-fabric bandwidth plus RAPL package/core energy (joules per call), labeled as socket-wide timing-like measurements that include device I/O and DMA.
+When the setup probe detects L0 `perf` access (`perf_event_paranoid <= 0` or `CAP_PERFMON`) and the dedicated single-socket host grants a whole-machine lease, `swole bench` collects socket-wide uncore L3 and memory-controller/data-fabric bandwidth plus RAPL package/core energy (joules per call), labeled as socket-wide timing-like measurements that include device I/O and DMA.
 
 ## Plan
 
@@ -12,14 +12,14 @@ Decided 2026-11-26 (maintainer, `/quest-plan`, splitting the former `quest/m0/de
 
 Decided 2026-12-02 (maintainer, /quest-run): ✅ defer until a dedicated single-socket bench host exists (rejected: designing the lease now; one socket of a multi-socket host; deleting the quest).
 
-On a shared Core Ultra 7 270K Plus with `perf_event_paranoid=-1`, system-wide `perf stat` read package and core energy from `power/energy-pkg/` and `power/energy-cores/`, and controller traffic from `uncore_imc_free_running_0/data_read/` and `data_write`. These readings establish event access. Attribution to a benchmark still needs the whole-machine lease.
+On a shared Core Ultra 7 270K Plus with `perf_event_paranoid=-1`, system-wide `perf stat` read package and core energy from `power/energy-pkg/` and `power/energy-cores/`, and controller traffic from `uncore_imc_free_running_0/data_read/` and `uncore_imc_free_running_0/data_write/`. These readings establish event access. Attribution to a benchmark still needs the whole-machine lease.
 
 Recommendations for the implementer:
 
-- Extend `swole bench`'s core lease (`crates/cargo-swole/src/cores.rs`, a cooperative lock per physical core in `/dev/shm/swole`) with a host-enforced whole-socket lease, active only when the host exposes L0; a pass that cannot take a host-enforced whole-socket lease fails loudly rather than reporting socket-wide counts on a shared host (a cooperative lockfile cannot keep an unrelated process, such as a Nix build, off the socket). A host with more than one package fails the pass too: moving a task's CPUs leaves its memory on the measured socket's controllers, and no host here has two sockets to justify isolating NUMA memory.
+- For the L0 pass, require the dedicated host’s whole-machine lease and fail loudly if it cannot be acquired. A cooperative per-core lock in `/dev/shm/swole` cannot exclude unrelated workloads. Reject hosts with more than one package because moving a task between CPUs leaves its memory on the measured socket’s controllers.
 - Probe `/sys/bus/event_source/devices/` for `power` / `power_core` (RAPL `energy-pkg`, `energy-cores` with their `*.scale` and `*.unit` sysfs files) and uncore memory/L3 PMUs (`amd_l3`, `amd_df`, `amd_umc_*` on AMD; `uncore_imc_*` on Intel), failing loudly if a probed sysfs event cannot open.
 - Report energy in joules (or microjoules) per iteration, and memory bandwidth / L3 misses as socket-wide counts for the pass, labeled clearly as socket-wide measurements that include device traffic (timed like wall clock rather than trusted as exact counts).
-- Verify on a real Linux host (`fedora` / `nixos`, AMD Zen 5 or Intel Core Ultra) that a memory-streaming benchmark moves DRAM bandwidth and energy cleanly.
+- Verify on the dedicated single-socket Linux host while holding its lease that a memory-streaming benchmark moves DRAM bandwidth and energy cleanly.
 
 ## Hosts
 
