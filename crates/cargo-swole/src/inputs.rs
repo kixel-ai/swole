@@ -190,12 +190,12 @@ fn landing(path: &str) -> PathBuf {
 /// location-independent names so two checkout or build aliases cannot trade fixture digests.
 pub(crate) struct Roots<'a> {
 	owned: &'a BTreeMap<PathBuf, String>,
-	checkout: &'a Path,
+	invocation: &'a Path,
 	temps: BTreeSet<PathBuf>,
 }
 
 impl<'a> Roots<'a> {
-	pub(crate) fn new(owned: &'a BTreeMap<PathBuf, String>, checkout: &'a Path, temp: &Path) -> Self {
+	pub(crate) fn new(owned: &'a BTreeMap<PathBuf, String>, invocation: &'a Path, temp: &Path) -> Self {
 		let mut temps = BTreeSet::from([
 			PathBuf::from("/tmp"),
 			PathBuf::from("/var/tmp"),
@@ -208,7 +208,11 @@ impl<'a> Roots<'a> {
 				.filter_map(|root| root.canonicalize().ok())
 				.collect::<Vec<_>>(),
 		);
-		Self { owned, checkout, temps }
+		Self {
+			owned,
+			invocation,
+			temps,
+		}
 	}
 
 	fn launch(&self, path: &Path) -> bool {
@@ -223,27 +227,50 @@ impl<'a> Roots<'a> {
 	}
 
 	fn owns(&self, path: &Path) -> bool {
-		path.starts_with(self.checkout) || self.launch(path) || self.owned.keys().any(|root| path.starts_with(root))
+		path.starts_with(self.invocation) || self.launch(path) || self.owned.keys().any(|root| path.starts_with(root))
+	}
+
+	/// The stable name and root of a checkout, build, or invocation alias.
+	fn alias_root(&self, path: &Path) -> Option<(&Path, &str)> {
+		let matching = || self.owned.iter().rev().filter(|(root, _)| path.starts_with(root));
+		let most_specific = matching().next();
+		// A member's version is part of its Cargo package ID. Within the repository,
+		// its relative path identifies it across package releases and checkout locations.
+		let found = match most_specific {
+			Some((_, label)) if label.starts_with("package/") || label == "workspace" => matching()
+				.find(|(_, label)| *label == "checkout")
+				.or_else(|| matching().find(|(_, label)| *label == "workspace"))
+				.or(most_specific),
+			_ => most_specific,
+		};
+		found.map(|(root, label)| (root.as_path(), label.as_str())).or_else(|| {
+			path.starts_with(self.invocation)
+				.then_some((self.invocation, "invocation"))
+		})
+	}
+
+	fn scratch(&self, path: &Path) -> bool {
+		let owned = self.alias_root(path);
+		self.temps
+			.iter()
+			.any(|temp| path.starts_with(temp) && owned.is_none_or(|(root, _)| temp.starts_with(root)))
+	}
+
+	fn scratch_alias(&self, path: &Path) -> bool {
+		// Resolve only the parent for scratch ownership. The requested leaf identifies
+		// which fixture link was opened, even if two links exchange targets.
+		self.scratch(path)
+			|| path
+				.parent()
+				.and_then(|p| p.canonicalize().ok())
+				.is_some_and(|p| self.scratch(&p))
 	}
 
 	fn alias(&self, path: &Path) -> Option<String> {
-		let owned = self
-			.owned
-			.iter()
-			.rev()
-			.find(|(root, _)| path.starts_with(root))
-			.map(|(root, label)| (root.as_path(), label.as_str()))
-			.or_else(|| path.starts_with(self.checkout).then_some((self.checkout, "checkout")));
-		if let Some((root, label)) = owned {
-			// A checkout may itself live in /tmp, or the job may put TMPDIR inside its
-			// checkout. Only the more specific location describes this alias.
-			if self
-				.temps
-				.iter()
-				.any(|temp| temp.starts_with(root) && path.starts_with(temp))
-			{
-				return None;
-			}
+		if self.scratch_alias(path) {
+			return None;
+		}
+		if let Some((root, label)) = self.alias_root(path) {
 			return Some(format!("{label}/{}", path.strip_prefix(root).ok()?.display()));
 		}
 		(!self.launch(path)).then(|| path.display().to_string())
@@ -473,6 +500,7 @@ impl Trace {
 				// Nor is the process's own `/proc/self` link, whose target is its pid. Reuse still
 				// sees it in `files`.
 				if roots.owns(&path)
+					|| (self.opened.contains_key(line) && roots.scratch_alias(&path))
 					|| path == Path::new("/proc/self")
 					|| path == Path::new("/proc/thread-self")
 					|| ["fork", "posix_spawn", "posix_spawnp", "system", "popen", "socket"]
@@ -1063,7 +1091,10 @@ mod tests {
 
 	#[test]
 	fn distinguishes_build_aliases_and_omits_launch_aliases() {
-		let owned = BTreeMap::from([(PathBuf::from("/build/release"), "profile/release".to_owned())]);
+		let owned = BTreeMap::from([
+			(PathBuf::from("/build/release"), "profile/release".to_owned()),
+			(PathBuf::from("/tmp/checkout"), "checkout".to_owned()),
+		]);
 		let roots = Roots::new(&owned, Path::new("/tmp/checkout"), Path::new("/tmp/checkout/scratch"));
 		assert_eq!(
 			roots.alias(Path::new("/build/release/input")).as_deref(),
@@ -1075,6 +1106,49 @@ mod tests {
 		);
 		assert_eq!(roots.alias(Path::new("/tmp/checkout/scratch/run-123/input")), None);
 		assert_eq!(roots.alias(Path::new("/tmp/run-123/input")), None);
+	}
+
+	#[test]
+	fn aliases_distinguish_invocation_and_checkout_and_ignore_member_versions() {
+		let repo = PathBuf::from("/src/project");
+		let member = repo.join("crates/sweep");
+		let owned = BTreeMap::from([
+			(repo.clone(), "checkout".to_owned()),
+			(member.clone(), "package/sweep@1.0.1".to_owned()),
+		]);
+		let roots = Roots::new(&owned, Path::new("/work/driver"), Path::new("/scratch"));
+		let aliases = [
+			Path::new("/work/driver/input.bin"),
+			&repo.join("input.bin"),
+			&member.join("input.bin"),
+		]
+		.map(|p| roots.alias(p).unwrap());
+		assert_eq!(
+			aliases,
+			[
+				"invocation/input.bin",
+				"checkout/input.bin",
+				"checkout/crates/sweep/input.bin"
+			]
+		);
+	}
+
+	#[test]
+	fn omits_scratch_aliases_reached_through_a_checkout_symlink() {
+		let base = std::env::temp_dir()
+			.canonicalize()
+			.unwrap()
+			.join(format!("swole-alias-{}", std::process::id()));
+		let repo = base.join("repo");
+		let scratch = base.join("scratch");
+		std::fs::create_dir_all(&repo).unwrap();
+		std::fs::create_dir_all(scratch.join("run-123")).unwrap();
+		std::os::unix::fs::symlink(&scratch, repo.join("staging")).unwrap();
+		let owned = BTreeMap::from([(repo.clone(), "checkout".to_owned())]);
+		let roots = Roots::new(&owned, &repo, &scratch);
+		let alias = roots.alias(&repo.join("staging/run-123/fixture"));
+		std::fs::remove_dir_all(base).unwrap();
+		assert_eq!(alias, None);
 	}
 
 	#[test]
