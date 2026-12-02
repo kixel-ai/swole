@@ -25,8 +25,8 @@ pub struct Trace {
 	/// the harness or its launch sets left out.
 	pub env: BTreeMap<String, BTreeSet<Option<String>>>,
 	/// Each path read, by call, with what it found: `<call> <errno> <path>`, then a link's target
-	/// (`-> <target>`), `fopen`'s mode (`mode=<mode>`), and the call's flags or mode
-	/// (`flags=<hex>`) when not 0. A process's look under `/proc/self/` at itself is left out.
+	/// (`-> <target>`), an open or access mode (`mode=<mode>`), a statx mask (`mask=<mask>`),
+	/// and the call's flags (`flags=<hex>`). A process's look under `/proc/self/` at itself is left out.
 	pub files: BTreeSet<String>,
 	/// Each read a measured call made, as a run that fails names it.
 	pub measured: BTreeSet<String>,
@@ -195,15 +195,17 @@ impl Trace {
 				}
 			} else if !own(&subject) {
 				let mut entry = format!("{call} {result} {subject}");
+				let replay = detail.is_some() && matches!(call, "access" | "faccessat" | "statx");
 				match detail {
 					Some(target) if call.starts_with("readlink") => entry += &format!(" -> {target}"),
+					Some(mask) if call == "statx" => entry += &format!(" mask={mask}"),
 					Some(mode) => entry += &format!(" mode={mode}"),
 					None => {}
 				}
 				let flags: i32 = flags
 					.parse()
 					.map_err(|_| format!("its trace holds a line swole cannot read: {line}"))?;
-				if flags != 0 {
+				if flags != 0 || replay {
 					entry += &format!(" flags={flags:#x}");
 				}
 				self.files.insert(entry);

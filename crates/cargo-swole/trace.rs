@@ -323,7 +323,7 @@ unsafe fn read_at(call: Call, dir: c_int, path: *const c_char, result: i32, flag
 	// SAFETY: the caller hands a C string.
 	let path = unsafe { bytes(path) };
 	let mut buf = [0u8; PATH_MAX];
-	if path.first() == Some(&b'/') {
+	if path.is_empty() || path.first() == Some(&b'/') {
 		return record(call, result, flags, &[path], detail);
 	}
 	let base: &[u8] = if dir == AT_FDCWD {
@@ -582,8 +582,8 @@ by_path! {
 	__xstat64(ver: c_int, path: *const c_char, buf: *mut c_void) -> c_int = real_xstat64, Stat, AT_FDCWD, path, 0, b"", negative;
 	__lxstat(ver: c_int, path: *const c_char, buf: *mut c_void) -> c_int = real_lxstat, Lstat, AT_FDCWD, path, 0, b"", negative;
 	__lxstat64(ver: c_int, path: *const c_char, buf: *mut c_void) -> c_int = real_lxstat64, Lstat, AT_FDCWD, path, 0, b"", negative;
-	access(path: *const c_char, mode: c_int) -> c_int = real_access, Access, AT_FDCWD, path, mode, b"", negative;
-	faccessat(dir: c_int, path: *const c_char, mode: c_int, flags: c_int) -> c_int = real_faccessat, Faccessat, dir, path, flags, b"", negative;
+	access(path: *const c_char, mode: c_int) -> c_int = real_access, Access, AT_FDCWD, path, 0, &mode.to_le_bytes(), negative;
+	faccessat(dir: c_int, path: *const c_char, mode: c_int, flags: c_int) -> c_int = real_faccessat, Faccessat, dir, path, flags, &mode.to_le_bytes(), negative;
 	realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char = real_realpath, Realpath, AT_FDCWD, path, 0, b"", null_char;
 	canonicalize_file_name(path: *const c_char) -> *mut c_void = real_canonicalize, Realpath, AT_FDCWD, path, 0, b"", null;
 }
@@ -591,7 +591,7 @@ by_path! {
 /// Defines the stats relative to a directory, which with `AT_EMPTY_PATH` and an empty path stat
 /// an open descriptor instead, as `fstat` does, a read of no path.
 macro_rules! stat_at {
-	($($name:ident($($arg:ident: $ty:ty),*) = $real:ident, $call:ident, $dir:ident, $path:ident, $flags:ident;)*) => {$(
+	($($name:ident($($arg:ident: $ty:ty),*) = $real:ident, $call:ident, $dir:ident, $path:ident, $flags:ident, $detail:expr;)*) => {$(
 		#[unsafe(no_mangle)]
 		pub unsafe extern "C" fn $name($($arg: $ty),*) -> c_int {
 			// SAFETY: the caller's arguments, as it passed them.
@@ -602,7 +602,7 @@ macro_rules! stat_at {
 			}
 			let saved = errno();
 			// SAFETY: as above.
-			unsafe { read_at(Call::$call, $dir, $path, result(out < 0, saved), $flags, b"") };
+			unsafe { read_at(Call::$call, $dir, $path, result(out < 0, saved), $flags, $detail) };
 			set_errno(saved);
 			out
 		}
@@ -610,11 +610,11 @@ macro_rules! stat_at {
 }
 
 stat_at! {
-	fstatat(dir: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) = real_fstatat, Fstatat, dir, path, flags;
-	fstatat64(dir: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) = real_fstatat64, Fstatat, dir, path, flags;
-	__fxstatat(ver: c_int, dir: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) = real_fxstatat, Fstatat, dir, path, flags;
-	__fxstatat64(ver: c_int, dir: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) = real_fxstatat64, Fstatat, dir, path, flags;
-	statx(dir: c_int, path: *const c_char, flags: c_int, mask: c_uint, buf: *mut c_void) = real_statx, Statx, dir, path, flags;
+	fstatat(dir: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) = real_fstatat, Fstatat, dir, path, flags, b"";
+	fstatat64(dir: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) = real_fstatat64, Fstatat, dir, path, flags, b"";
+	__fxstatat(ver: c_int, dir: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) = real_fxstatat, Fstatat, dir, path, flags, b"";
+	__fxstatat64(ver: c_int, dir: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) = real_fxstatat64, Fstatat, dir, path, flags, b"";
+	statx(dir: c_int, path: *const c_char, flags: c_int, mask: c_uint, buf: *mut c_void) = real_statx, Statx, dir, path, flags, &mask.to_le_bytes();
 }
 
 // Other processes and connections: what a child prints or a peer sends is no file this trace
@@ -842,8 +842,8 @@ fn hex(nibble: u8) -> u8 {
 /// ```
 ///
 /// Each line is the phase, the call, what it returned (whether a variable was set, or the error a
-/// path's call failed with, or 0), the call's flags or mode (`open`'s `O_*`, `fstatat`'s
-/// `AT_*`, `access`'s), the subject, and any detail. A `window` line before the last says the
+/// path's call failed with, or 0), the call's flags, the subject, and any detail, such as a
+/// statx mask or an access mode. A `window` line before the last says the
 /// harness measured a call, and a trace that did not fit ends `full` instead of `end`.
 extern "C" fn flush() {
 	// SAFETY: written only by the constructor.
@@ -904,6 +904,11 @@ extern "C" fn flush() {
 					for shift in (0..16).rev() {
 						file.put(&[hex((hash >> (shift * 4)) as u8 & 15)]);
 					}
+				}
+			} else if [Call::Access as usize, Call::Faccessat as usize, Call::Statx as usize].contains(&call) {
+				if let Some(number) = le::<4>(detail, 0) {
+					file.put(b" ");
+					file.number(i32::from_le_bytes(number));
 				}
 			} else if !detail.is_empty() {
 				file.put(b" ");

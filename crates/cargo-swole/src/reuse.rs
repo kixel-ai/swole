@@ -620,6 +620,7 @@ pub(crate) struct Entry {
 	/// A link's target, when `readlink` found one.
 	pub target: Option<String>,
 	mode: Option<String>,
+	mask: Option<u32>,
 	flags: i32,
 }
 
@@ -627,8 +628,12 @@ pub(crate) struct Entry {
 enum Look {
 	/// Its contents.
 	Contents,
-	/// Its type, permissions, owner, and for a file its size and modification time.
+	/// The metadata returned by a stat or a descriptor opened with O_PATH.
 	Metadata { follow: bool },
+	/// The extended metadata returned for a particular statx request.
+	Statx { mask: u32 },
+	/// The kernel's permission decision, with faccessat's flags when given.
+	Access { mode: i32, flags: Option<i32> },
 	/// Its members.
 	Members,
 	/// A link's target.
@@ -638,14 +643,21 @@ enum Look {
 }
 
 impl Entry {
-	/// The entry `<call> <errno> <path>` with the trailing `-> <target>`, `mode=<m>`, and
-	/// `flags=<hex>` inputs.rs adds.
+	/// The entry `<call> <errno> <path>` with any trailing target, mode, mask, and flags.
 	pub(crate) fn parse(line: &str) -> Option<Self> {
 		let mut fields = line.splitn(3, ' ');
 		let (call, errno, rest) = (fields.next()?, fields.next()?, fields.next()?);
 		let (rest, flags) = match rest.rsplit_once(" flags=0x") {
 			Some((rest, hex)) => (rest, u32::from_str_radix(hex, 16).ok()? as i32),
 			None => (rest, 0),
+		};
+		let (rest, mask) = if call == "statx" {
+			match rest.rsplit_once(" mask=") {
+				Some((path, mask)) => (path, Some(mask.parse::<i32>().ok()? as u32)),
+				None => (rest, None),
+			}
+		} else {
+			(rest, None)
 		};
 		let (path, target, mode) = if call.starts_with("readlink") {
 			// A failed call found no target.
@@ -656,6 +668,11 @@ impl Entry {
 		} else if call == "fopen" {
 			let (path, mode) = rest.rsplit_once(" mode=")?;
 			(path, None, Some(mode.to_owned()))
+		} else if matches!(call, "access" | "faccessat") {
+			match rest.rsplit_once(" mode=") {
+				Some((path, mode)) => (path, None, Some(mode.to_owned())),
+				None => (rest, None, None),
+			}
 		} else {
 			(rest, None, None)
 		};
@@ -665,6 +682,7 @@ impl Entry {
 			path: path.to_owned(),
 			target,
 			mode,
+			mask,
 			flags,
 		})
 	}
@@ -673,15 +691,30 @@ impl Entry {
 	fn look(&self) -> Result<Look, String> {
 		let at = &self.path;
 		Ok(match self.call.as_str() {
-			"open" | "openat" if self.flags & O_PATH != 0 => Look::Metadata { follow: true },
+			"open" | "openat" if self.flags & O_PATH != 0 => Look::Metadata {
+				follow: self.flags & O_NOFOLLOW == 0,
+			},
 			"open" | "openat" if self.flags & (0o3 | O_CREAT | O_TRUNC) == 0 => Look::Contents,
 			"fopen" if self.mode.as_deref().is_some_and(|mode| !mode.contains(['w', 'a', '+'])) => Look::Contents,
 			"open" | "openat" | "fopen" => return Err(format!("{at} was opened for writing")),
 			"opendir" | "fdopendir" | "readdir" | "getdents64" => Look::Members,
 			"lstat" => Look::Metadata { follow: false },
-			"stat" | "access" => Look::Metadata { follow: true },
-			"fstatat" | "statx" | "faccessat" => Look::Metadata {
+			"stat" => Look::Metadata { follow: true },
+			"fstatat" => Look::Metadata {
 				follow: self.flags & AT_SYMLINK_NOFOLLOW == 0,
+			},
+			"statx" => Look::Statx {
+				mask: self
+					.mask
+					.ok_or_else(|| format!("the statx mask for {at} was not recorded"))?,
+			},
+			"access" | "faccessat" => Look::Access {
+				mode: self
+					.mode
+					.as_deref()
+					.and_then(|mode| mode.parse().ok())
+					.ok_or_else(|| format!("the {} mode for {at} was not recorded", self.call))?,
+				flags: (self.call == "faccessat").then_some(self.flags),
 			},
 			"readlink" | "readlinkat" => Look::Link,
 			"realpath" => Look::Resolved,
@@ -699,7 +732,7 @@ impl Entry {
 	/// would read. Fails when that is nothing swole can check, such as a device's output.
 	fn observe(&self) -> Result<String, String> {
 		let path = Path::new(&self.path);
-		if !path.is_absolute() {
+		if !path.is_absolute() || self.path.contains('\u{fffd}') {
 			return Err(format!("{} is a path swole could not resolve", self.path));
 		}
 		let look = self.look()?;
@@ -707,6 +740,8 @@ impl Entry {
 		let failed = |e: &std::io::Error| format!("error {}", e.raw_os_error().unwrap_or(-1));
 		let nofollow = matches!(look, Look::Contents) && self.flags & O_NOFOLLOW != 0;
 		let meta = match look {
+			Look::Access { mode, flags } => return replay_access(path, mode, flags),
+			Look::Statx { mask } => return replay_statx(path, self.flags, mask),
 			Look::Metadata { follow: false } | Look::Link => std::fs::symlink_metadata(path),
 			_ if nofollow => std::fs::symlink_metadata(path),
 			_ => std::fs::metadata(path),
@@ -746,9 +781,29 @@ impl Entry {
 			},
 			Look::Metadata { .. } => {
 				let kind = meta.file_type();
-				let mut seen = format!("{kind:?} {:o} {} {}", meta.mode(), meta.uid(), meta.gid());
-				if !kind.is_dir() && !kind.is_char_device() && !kind.is_block_device() {
-					seen += &format!(" {} {}.{}", meta.size(), meta.mtime(), meta.mtime_nsec());
+				let mut seen = format!(
+					"{kind:?} {:o} {} {} {} {}",
+					meta.mode(),
+					meta.uid(),
+					meta.gid(),
+					meta.dev(),
+					meta.ino()
+				);
+				if kind.is_char_device() || kind.is_block_device() {
+					seen += &format!(" {}", meta.rdev());
+				} else if !kind.is_dir() {
+					seen += &format!(
+						" {} {} {} {} {} {} {} {} {}",
+						meta.nlink(),
+						meta.size(),
+						meta.mtime(),
+						meta.mtime_nsec(),
+						meta.ctime(),
+						meta.ctime_nsec(),
+						meta.blocks(),
+						meta.blksize(),
+						meta.rdev()
+					);
 				}
 				Ok(seen)
 			}
@@ -760,8 +815,110 @@ impl Entry {
 				Ok(real) => Ok(format!("real {}", digest(real.as_os_str().as_bytes()))),
 				Err(e) => Ok(failed(&e)),
 			},
+			Look::Access { .. } | Look::Statx { .. } => unreachable!("already replayed"),
 		}
 	}
+}
+
+#[cfg(target_os = "linux")]
+fn replay_access(path: &Path, mode: i32, flags: Option<i32>) -> Result<String, String> {
+	let name = std::ffi::CString::new(path.as_os_str().as_bytes())
+		.map_err(|e| format!("cannot replay access to {}: {e}", path.display()))?;
+	// SAFETY: name is an absolute, NUL-terminated path, so faccessat ignores the directory fd.
+	let result = unsafe {
+		match flags {
+			Some(flags) => libc::faccessat(libc::AT_FDCWD, name.as_ptr(), mode, flags),
+			None => libc::access(name.as_ptr(), mode),
+		}
+	};
+	if result == 0 {
+		Ok("access".to_owned())
+	} else {
+		Ok(format!(
+			"error {}",
+			std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+		))
+	}
+}
+
+#[cfg(not(target_os = "linux"))]
+fn replay_access(path: &Path, _mode: i32, _flags: Option<i32>) -> Result<String, String> {
+	Err(format!("cannot replay access to {}", path.display()))
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn replay_statx(path: &Path, flags: i32, mask: u32) -> Result<String, String> {
+	let name = std::ffi::CString::new(path.as_os_str().as_bytes())
+		.map_err(|e| format!("cannot replay statx on {}: {e}", path.display()))?;
+	let mut meta = std::mem::MaybeUninit::zeroed();
+	// SAFETY: name is NUL-terminated, and meta has space for the Linux statx buffer.
+	if unsafe { libc::statx(libc::AT_FDCWD, name.as_ptr(), flags, mask, meta.as_mut_ptr()) } != 0 {
+		return Ok(format!(
+			"error {}",
+			std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+		));
+	}
+	// SAFETY: statx succeeded with a buffer that was zeroed even for unavailable fields.
+	let meta = unsafe { meta.assume_init() };
+	let mode = u32::from(meta.stx_mode);
+	let mut seen = format!(
+		"{mode:o} {} {} {} {} {}",
+		meta.stx_uid, meta.stx_gid, meta.stx_dev_major, meta.stx_dev_minor, meta.stx_ino
+	);
+	match mode & libc::S_IFMT {
+		libc::S_IFDIR => {}
+		libc::S_IFCHR | libc::S_IFBLK => seen += &format!(" {} {}", meta.stx_rdev_major, meta.stx_rdev_minor),
+		_ => {
+			const KNOWN: u32 = libc::STATX_ALL
+				| libc::STATX_MNT_ID
+				| libc::STATX_MNT_ID_UNIQUE
+				| libc::STATX_DIOALIGN
+				| libc::STATX_DIO_READ_ALIGN
+				| libc::STATX_SUBVOL
+				| libc::STATX_WRITE_ATOMIC;
+			if meta.stx_mask & !KNOWN != 0 {
+				return Err(format!(
+					"statx returned fields swole cannot check for {}",
+					path.display()
+				));
+			}
+			seen += &format!(
+				" {}",
+				json!([
+					meta.stx_mask & !libc::STATX_ATIME,
+					meta.stx_attributes,
+					meta.stx_attributes_mask,
+					meta.stx_nlink,
+					meta.stx_size,
+					meta.stx_blocks,
+					meta.stx_blksize,
+					meta.stx_mtime.tv_sec,
+					meta.stx_mtime.tv_nsec,
+					meta.stx_ctime.tv_sec,
+					meta.stx_ctime.tv_nsec,
+					meta.stx_btime.tv_sec,
+					meta.stx_btime.tv_nsec,
+					meta.stx_rdev_major,
+					meta.stx_rdev_minor,
+					meta.stx_mnt_id,
+					meta.stx_subvol,
+					meta.stx_dio_mem_align,
+					meta.stx_dio_offset_align,
+					meta.stx_dio_read_offset_align,
+					meta.stx_atomic_write_unit_min,
+					meta.stx_atomic_write_unit_max,
+					meta.stx_atomic_write_segments_max,
+					meta.stx_atomic_write_unit_max_opt,
+				])
+			);
+		}
+	}
+	Ok(seen)
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn replay_statx(path: &Path, _flags: i32, _mask: u32) -> Result<String, String> {
+	Err(format!("cannot replay statx on {}", path.display()))
 }
 
 /// The unit a record names, as the one `'static` string every measure holds. The few a run makes
@@ -965,6 +1122,16 @@ mod tests {
 		assert_eq!((open.errno, open.flags, open.path.as_str()), (2, 0x80000, "/a"));
 		let fopen = entry("fopen 0 /a mode=rb");
 		assert_eq!((fopen.path.as_str(), fopen.mode.as_deref()), ("/a", Some("rb")));
+		let access = entry("faccessat 13 /a flags=0x1 mode=4 flags=0x100");
+		assert_eq!(
+			(access.path.as_str(), access.mode.as_deref(), access.flags),
+			("/a flags=0x1", Some("4"), 0x100)
+		);
+		let statx = entry("statx 0 /a mask=2047 flags=0x100");
+		assert_eq!(
+			(statx.path.as_str(), statx.mask, statx.flags),
+			("/a", Some(2047), 0x100)
+		);
 		assert!(Entry::parse("open").is_none());
 		assert!(Entry::parse("open x /a").is_none());
 	}
@@ -975,7 +1142,7 @@ mod tests {
 		let file = dir.join("fixture");
 		let at = |line: String| entry(&line).observe();
 		let open = format!("open 0 {} flags=0x80000", file.display());
-		let missing = format!("statx 2 {}", file.display());
+		let missing = format!("stat 2 {}", file.display());
 		let stat = format!("stat 0 {}", file.display());
 		let list = format!("opendir 0 {}", dir.display());
 		// A path that is missing stays missing until it exists.
@@ -991,6 +1158,12 @@ mod tests {
 		assert_ne!(at(open.clone()).unwrap(), one.0);
 		std::fs::write(&file, "one").unwrap();
 		assert_eq!(at(open.clone()).unwrap(), one.0);
+		// A hard link changes what stat returns while leaving both the size and mtime alone.
+		let before = at(stat.clone()).unwrap();
+		let alias = dir.join("alias");
+		std::fs::hard_link(&file, &alias).unwrap();
+		assert_ne!(at(stat).unwrap(), before);
+		std::fs::remove_file(alias).unwrap();
 		// A listing follows names, not contents.
 		let listed = at(list.clone()).unwrap();
 		std::fs::write(&file, "three").unwrap();
@@ -1014,6 +1187,9 @@ mod tests {
 			"open 0 /dev/null",
 			"open 0 relative/path",
 			"open 0 ?",
+			"access 0 /tmp/x",
+			"faccessat 0  mode=4 flags=0x1000",
+			"statx 0 /tmp/x",
 			"recvfrom 0 /tmp/x",
 		] {
 			assert!(entry(line).observe().is_err(), "{line}");

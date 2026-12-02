@@ -2387,6 +2387,140 @@ fn main() {
 }
 
 #[test]
+fn reuses_counts_until_observed_metadata_or_access_changes() {
+	use std::fs::{File, FileTimes, Permissions};
+	use std::io::Write;
+	use std::os::fd::{AsRawFd, FromRawFd};
+	use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+	use std::time::SystemTime;
+
+	let repo = scratch("reuse-metadata");
+	let cache = scratch("reuse-metadata-cache");
+	reader(&repo);
+	let package = repo.join("a");
+	let file = package.join("fixture.bin");
+	std::fs::set_permissions(&file, Permissions::from_mode(0o700)).unwrap();
+	symlink("fixture.bin", package.join("link")).unwrap();
+	std::fs::create_dir(package.join("directory")).unwrap();
+	let mut master = -1;
+	let mut slave = -1;
+	// SAFETY: the outputs are writable, and no name, terminal settings, or window size is needed.
+	let opened = unsafe {
+		libc::openpty(
+			&mut master,
+			&mut slave,
+			std::ptr::null_mut(),
+			std::ptr::null(),
+			std::ptr::null(),
+		)
+	};
+	assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+	// SAFETY: openpty returned two fresh owned descriptors.
+	let (_master, mut slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+	let device = std::fs::read_link(format!("/proc/self/fd/{}", slave.as_raw_fd())).unwrap();
+	slave
+		.set_times(FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+		.unwrap();
+	std::fs::write(package.join("device"), device.as_os_str().as_encoded_bytes()).unwrap();
+	let manifest = package.join("Cargo.toml");
+	let text = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(&manifest, text + "\n[[bench]]\nname = \"more\"\nharness = false\n").unwrap();
+	std::fs::write(
+		package.join("benches/more.rs"),
+		r#"use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+unsafe extern "C" {
+	#[link_name = "access"]
+	fn c_access(path: *const std::ffi::c_char, mode: i32) -> i32;
+	#[link_name = "faccessat"]
+	fn c_faccessat(dir: i32, path: *const std::ffi::c_char, mode: i32, flags: i32) -> i32;
+}
+
+fn links() -> u64 {
+	fs::metadata("fixture.bin").unwrap().nlink()
+}
+fn path_only() -> u64 {
+	OpenOptions::new().read(true).custom_flags(0o10400000).open("link")
+		.unwrap().metadata().unwrap().nlink()
+}
+fn directory_mode() -> u64 {
+	fs::metadata("directory").unwrap().mode().into()
+}
+fn device_mode() -> u64 {
+	fs::metadata(include_str!("../device")).unwrap().mode().into()
+}
+fn executable() -> u64 {
+	// SAFETY: the path is a C string; X_OK tests execution permission.
+	u64::from(unsafe { c_access(c"fixture.bin".as_ptr(), 1) } == 0)
+}
+fn effective_executable() -> u64 {
+	// SAFETY: the path is a C string; AT_EACCESS tests effective execution permission.
+	u64::from(unsafe { c_faccessat(-100, c"link".as_ptr(), 1, 0x200) } == 0)
+}
+fn link_executable() -> u64 {
+	// SAFETY: the path is a C string; AT_SYMLINK_NOFOLLOW tests the link itself.
+	u64::from(unsafe { c_faccessat(-100, c"link".as_ptr(), 1, 0x100) } == 0)
+}
+
+macro_rules! case {
+	($name:ident, $setup:ident) => {
+		#[swole::bench(setup = $setup)]
+		fn $name(value: &u64) {
+			for i in 0..*value {
+				std::hint::black_box(i);
+			}
+		}
+	};
+}
+case!(file, links);
+case!(symlink, path_only);
+case!(directory, directory_mode);
+case!(device, device_mode);
+case!(access, executable);
+case!(faccessat, effective_executable);
+case!(access_link_only, link_executable);
+
+fn main() {
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
+	let names = [
+		"a/benches/more.rs::access",
+		"a/benches/more.rs::access_link_only",
+		"a/benches/more.rs::device",
+		"a/benches/more.rs::directory",
+		"a/benches/more.rs::faccessat",
+		"a/benches/more.rs::file",
+		"a/benches/more.rs::symlink",
+	];
+	let sim = |args: &[&str]| reusing(&repo, &cache, "sim", &[], args, &names);
+	let (cold, err, _) = sim(&[]);
+	assert!(reuse_line(&err).starts_with("0 of 7"), "{err}");
+	let (warm, err, _) = sim(&[]);
+	assert!(reuse_line(&err).starts_with("7 of 7"), "{err}");
+	assert_eq!(warm, cold);
+
+	std::fs::hard_link(&file, package.join("hard-link")).unwrap();
+	std::fs::write(package.join("directory/unrelated"), "").unwrap();
+	slave.write_all(b"hello").unwrap();
+	assert_ne!(slave.metadata().unwrap().mtime(), 0);
+	let (updated, err, report) = sim(&[]);
+	assert!(reuse_line(&err).starts_with("6 of 7"), "{err}");
+	assert_ne!(updated, warm);
+	let (fresh, _, fresh_report) = sim(&["--no-cache"]);
+	assert_eq!((updated, report), (fresh, fresh_report));
+
+	std::fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+	let (updated, err, report) = sim(&[]);
+	assert!(reuse_line(&err).starts_with("4 of 7"), "{err}");
+	let (fresh, _, fresh_report) = sim(&["--no-cache"]);
+	assert_eq!((updated, report), (fresh, fresh_report));
+}
+
+#[test]
 fn reuses_a_native_count_too() {
 	let repo = scratch("reuse-quick");
 	let cache = scratch("reuse-quick-cache");

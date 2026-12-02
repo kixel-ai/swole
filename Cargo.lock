@@ -37,6 +37,7 @@ version = "0.1.0"
 dependencies = [
  "addr2line",
  "cargo-config2",
+ "libc",
  "object",
  "rustc-demangle",
  "serde_json",

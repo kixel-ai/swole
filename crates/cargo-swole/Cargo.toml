@@ -30,5 +30,8 @@ rustc-demangle = "0.1.28"
 serde_json = "1.0.154"
 toml = "1.1.8"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+
 [lints]
 workspace = true
