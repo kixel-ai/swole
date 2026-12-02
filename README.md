@@ -398,9 +398,10 @@ What swole cannot observe again is never kept: a path opened for writing, a devi
 that is not a regular one, a path the trace could not resolve, a read by a call it does not know,
 an input written as the run began, a setup that started a process or opened a socket (the
 preload records `fork`, `posix_spawn`, `system`, `popen`, and `socket`, so a child that loads no
-preload counts too). A benchmark beside which other threads ran, or that read anything in a
-measured call, is sampled fresh on every run. The trace misses a program walking `environ`
-itself, a library it `dlopen`s, and a process started by `vfork`, `clone`, or a raw system call.
+preload counts too). A benchmark beside which other threads ran is sampled fresh on every run.
+A measured host read fails an exact pass and prevents reuse of a sampled result. The trace
+misses a program walking `environ` itself, a library it `dlopen`s, and a process started by
+`vfork`, `clone`, or a raw system call.
 
 A result in `quick` is the one measured earlier, native counters and all; reuse it when that
 suffices and pass `--no-cache` when a fresh count is the point. `--no-cache` reads and writes no

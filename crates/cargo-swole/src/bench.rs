@@ -453,7 +453,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					}
 				};
 				if let Some(heap) = &heap
-					&& let (crate::heap::Allocs::Counted(allocs), _) = crate::heap::measure(
+					&& let crate::heap::Allocs::Counted(allocs) = crate::heap::measure(
 						job,
 						crate::heap::Pass {
 							library: heap,
@@ -462,7 +462,9 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						},
 						declared[i],
 						&dir.join(side.name()),
-					)? {
+					)?
+					.allocs
+				{
 					measures.extend(allocs);
 				}
 				if let Some(used) = &used[i] {

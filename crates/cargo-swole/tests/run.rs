@@ -2177,17 +2177,8 @@ fn judges_a_quick_change_by_the_noise_it_learned_of_the_working_tree() {
 	);
 }
 
-/// swole in `repo` in `mode`, keeping its results under `cache`, with `vars` set and each variable
-/// the workspace reads otherwise unset, measuring the benchmarks `names` lists, and writing its
-/// report to `report`. Its stdout, its stderr, and its report.
-fn reusing(
-	repo: &Path,
-	cache: &Path,
-	mode: &str,
-	vars: &[(&str, &str)],
-	args: &[&str],
-	names: &[&str],
-) -> (String, String, String) {
+/// swole in `repo` in `mode`, with its own cache, measuring `names` and writing a report.
+fn reuse_command(repo: &Path, cache: &Path, mode: &str, args: &[&str], names: &[&str]) -> Command {
 	let list = repo.join("names");
 	std::fs::write(&list, names.join("\n")).unwrap();
 	let report = repo.join("report.json");
@@ -2210,17 +2201,37 @@ fn reusing(
 		.env("CARGO_NET_OFFLINE", "true")
 		.env_remove("GITHUB_STEP_SUMMARY")
 		.env_remove("GLIBC_TUNABLES");
-	for name in ["ENVFP_RUN", "ENVFP_MACRO", "ENVFP_BUILD", "ENVFP_INSIDE"] {
+	for name in [
+		"ENVFP_RUN",
+		"ENVFP_MACRO",
+		"ENVFP_BUILD",
+		"ENVFP_INSIDE",
+		"SWOLE_TEST_HEAP_EXIT",
+	] {
 		command.env_remove(name);
 	}
-	command.envs(vars.iter().copied());
-	let out = command.output().unwrap();
+	command
+}
+
+/// A successful reuse run's stdout, stderr, and report.
+fn reusing(
+	repo: &Path,
+	cache: &Path,
+	mode: &str,
+	vars: &[(&str, &str)],
+	args: &[&str],
+	names: &[&str],
+) -> (String, String, String) {
+	let out = reuse_command(repo, cache, mode, args, names)
+		.envs(vars.iter().copied())
+		.output()
+		.unwrap();
 	let err = String::from_utf8_lossy(&out.stderr).into_owned();
 	assert!(out.status.success(), "{err}");
 	(
 		String::from_utf8(out.stdout).unwrap(),
 		err,
-		std::fs::read_to_string(&report).unwrap(),
+		std::fs::read_to_string(repo.join("report.json")).unwrap(),
 	)
 }
 
@@ -2273,6 +2284,19 @@ fn heap_socket(opened: &bool) -> bool {
 	std::hint::black_box(*opened)
 }
 
+fn heap_read_setup(sampled: bool) -> bool {
+	let heap = std::env::var_os("SWOLE_HEAP").is_some();
+	if heap && sampled {
+		std::thread::spawn(|| {}).join().unwrap();
+	}
+	heap
+}
+
+#[swole::bench(args = [false, true], setup = heap_read_setup)]
+fn heap_read(read: &bool) -> bool {
+	*read && std::path::Path::new("heap-size.txt").exists()
+}
+
 fn child() -> bool {
 	std::process::Command::new("true").status().unwrap().success()
 }
@@ -2303,6 +2327,22 @@ fn threads() -> u64 {
 
 fn main() {
 	swole::main();
+	if std::env::var_os("SWOLE_HEAP").is_some() {
+		match std::env::var("SWOLE_TEST_HEAP_EXIT").as_deref() {
+			Ok("without-trace") => {
+				unsafe extern "C" { fn _exit(status: i32) -> !; }
+				std::io::Write::flush(&mut std::io::stdout()).unwrap();
+				// SAFETY: stops the process after printing, bypassing the preload's destructor.
+				unsafe { _exit(0) };
+			}
+			Ok("without-window") => {
+				use std::os::unix::process::CommandExt;
+				std::io::Write::flush(&mut std::io::stdout()).unwrap();
+				panic!("{}", std::process::Command::new("true").exec());
+			}
+			_ => {}
+		}
+	}
 }
 "#,
 	)
@@ -2340,6 +2380,33 @@ fn main() {
 		reuse_line(&err).starts_with("0 of 1")
 			&& err.contains("it called socket, whose output swole cannot observe again"),
 		"{err}"
+	);
+
+	let sampled_heap = "a/benches/more.rs::heap_read[true]";
+	let (_, _, report) = reusing(&repo, &cache, "sim", &[], &["--no-cache"], &[sampled_heap]);
+	let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+	let sampled = &report["benchmarks"][sampled_heap];
+	assert_eq!(sampled["threaded"], false, "{sampled}");
+	assert_eq!(sampled["head"]["setup_bytes"]["sampled"], true, "{sampled}");
+
+	let fails_heap = |name: &str, vars: &[(&str, &str)], reason: &str| {
+		let out = reuse_command(&repo, &cache, "sim", &["--no-cache"], &[name])
+			.envs(vars.iter().copied())
+			.output()
+			.unwrap();
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success() && err.contains(reason), "{err}");
+	};
+	fails_heap(
+		"a/benches/more.rs::heap_read[false]",
+		&[],
+		"its allocation pass's measured call called",
+	);
+	fails_heap(heap_name, &[("SWOLE_TEST_HEAP_EXIT", "without-trace")], "left no trace");
+	fails_heap(
+		heap_name,
+		&[("SWOLE_TEST_HEAP_EXIT", "without-window")],
+		"its allocation pass never said which call it measured",
 	);
 
 	let names = [

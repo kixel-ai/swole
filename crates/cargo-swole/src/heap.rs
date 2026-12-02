@@ -93,6 +93,16 @@ pub struct Pass<'a> {
 	pub cpus: Option<&'a [usize]>,
 }
 
+/// What an allocation pass measured and observed.
+pub struct Measurement {
+	/// The allocation counts, if the allocator reaches the interposer.
+	pub allocs: Allocs,
+	/// The allocation pass's inputs when it ran shimmed.
+	pub trace: Option<inputs::Trace>,
+	/// Why an exact allocation count cannot be trusted, reported with the counting pass's errors.
+	pub input_error: Option<String>,
+}
+
 /// Counts `job`'s benchmark's allocations and traces its inputs when shimmed, with each run's
 /// output under `dir`. Each run must declare the same `throughput` as the process that timed or
 /// counted the benchmark, since the allocations are divided by what that one declared.
@@ -101,10 +111,11 @@ pub fn measure(
 	pass: Pass,
 	throughput: Option<crate::metrics::Throughput>,
 	dir: &Path,
-) -> Result<(Allocs, Option<inputs::Trace>), String> {
+) -> Result<Measurement, String> {
 	let name = job.expect.as_deref().expect("a harness job names its benchmark");
 	let mut runs = Vec::new();
 	let mut trace: Option<inputs::Trace> = None;
+	let mut input_error = None;
 	for run in 1..=SAMPLES {
 		let dir = dir.join(format!("heap-{run}"));
 		let (record, read) = once(job, pass, throughput, &dir, name)?;
@@ -121,16 +132,45 @@ pub fn measure(
 					"swole: {name}'s global allocator never reaches swole's allocation interposer, as one that maps \
 					 memory of its own or a static malloc does, so it has no allocation counts"
 				);
-				return Ok((Allocs::Bypassed, trace));
+				return Ok(Measurement {
+					allocs: Allocs::Bypassed,
+					trace,
+					input_error: None,
+				});
 			}
 		};
 		runs.push(counted);
 		// A call alone repeats exactly; one beside another thread is sampled.
 		if !threaded && run == 1 {
+			input_error = trace.as_ref().and_then(|trace| exact_input_error(trace, name, &dir));
 			break;
 		}
 	}
-	Ok((Allocs::Counted(measures(&runs)), trace))
+	Ok(Measurement {
+		allocs: Allocs::Counted(measures(&runs)),
+		trace,
+		input_error,
+	})
+}
+
+/// Why a shimmed pass that counted once cannot report its counts as exact.
+fn exact_input_error(trace: &inputs::Trace, name: &str, dir: &Path) -> Option<String> {
+	if !trace.window {
+		return Some(format!(
+			"{name}: its allocation pass never said which call it measured. Its output is in {}",
+			dir.display()
+		));
+	}
+	if trace.measured.is_empty() {
+		return None;
+	}
+	let reads: Vec<&str> = trace.measured.iter().map(String::as_str).collect();
+	Some(format!(
+		"{name}: its allocation pass's measured call {}, so its exact counts would not repeat. \
+		 Move each read into setup. Its output is in {}",
+		reads.join(", and "),
+		dir.display()
+	))
 }
 
 /// What a harness target said of a benchmark's allocations.
