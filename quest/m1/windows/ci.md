@@ -11,7 +11,3 @@ Settled in [the epic](/quest/m1/windows/README.md): cross-clippy in `just ci` ga
 - A `windows` job on `windows-2025` beside `macos`, inheriting `check.yml`'s push trigger, coalescing `concurrency` group, and read-only `contents: read` permissions, and reusing its `actions/cache` restore and save steps with the same key, so it never builds cold where the cache should cover it.
 - No Nix on Windows: install the toolchain `rust-toolchain.toml` pins through rustup, then run `cargo clippy --locked --workspace --all-targets -- -D warnings` and `cargo test --locked --workspace --all-targets`, as `just clippy` and `just test` do, so bench-target fixtures such as `crates/swole/benches/allocs.rs` and `bypass.rs` run too.
 - Hosted Windows runners run elevated, so the [counters](/quest/m1/windows/counters.md) tests run wherever the VM exposes a PMU and skip, saying why, where it doesn't.
-
-## Required
-
-- [Windows build](/quest/m1/windows/build.md) - tests that build and pass on Windows

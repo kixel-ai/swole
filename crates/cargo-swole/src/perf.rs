@@ -1040,6 +1040,8 @@ pub struct Usage {
 	pub split: bool,
 	/// The process's peak resident memory, in bytes.
 	pub max_rss: u64,
+	/// A Windows harness's page faults and process cycles, in place of the Unix counts.
+	pub windows: Option<(u64, u64)>,
 	pub minor_faults: Option<u64>,
 	pub major_faults: Option<u64>,
 	pub voluntary_switches: Option<u64>,
@@ -1053,6 +1055,7 @@ impl Default for Usage {
 			system_ns: 0,
 			split: true,
 			max_rss: 0,
+			windows: None,
 			minor_faults: Some(0),
 			major_faults: Some(0),
 			voluntary_switches: Some(0),
@@ -1065,6 +1068,20 @@ impl Usage {
 	/// The usage a harness target prints after [`RUSAGE`].
 	pub fn parse(fields: &str) -> Result<Self, String> {
 		let unknown = || format!("a harness target printed {RUSAGE}{fields}, which no harness prints");
+		let value = |field: &str| field.parse::<u64>().map_err(|_| unknown());
+		if let Some(windows) = fields.strip_prefix("windows ") {
+			let values = windows.split(' ').map(value).collect::<Result<Vec<_>, _>>();
+			let Ok(&[user_ns, system_ns, max_rss, faults, cycles]) = values.as_deref() else {
+				return Err(format!("invalid Windows process usage: {fields}"));
+			};
+			return Ok(Self {
+				user_ns,
+				system_ns,
+				max_rss,
+				windows: Some((faults, cycles)),
+				..Self::default()
+			});
+		}
 		let values: Vec<&str> = fields.split(' ').collect();
 		let [
 			user_ns,
@@ -1078,11 +1095,11 @@ impl Usage {
 		else {
 			return Err(unknown());
 		};
-		let value = |field: &str| field.parse::<u64>().map_err(|_| unknown());
-		// A count that fell over the window, which the harness prints as `-`.
+		// A count that fell over the window, which the harness prints as `-`. A harness from before
+		// `-` subtracted a fallen macOS count and wrapped past any count a `long` holds.
 		let count = |field: &str| match field {
 			"-" => Ok(None),
-			field => value(field).map(Some),
+			field => value(field).map(|count| i64::try_from(count).is_ok().then_some(count)),
 		};
 		// A user time of `-` is a window whose split is unknown, beside its whole CPU time.
 		let (user_ns, split) = match user_ns {
@@ -1097,6 +1114,7 @@ impl Usage {
 			system_ns,
 			split,
 			max_rss,
+			windows: None,
 			minor_faults,
 			major_faults,
 			voluntary_switches,
@@ -1106,6 +1124,11 @@ impl Usage {
 
 	/// Adds what `other` used, keeping the larger peak.
 	pub fn add(&mut self, other: &Self) {
+		if let Some((faults, cycles)) = other.windows {
+			let total = self.windows.get_or_insert((0, 0));
+			total.0 += faults;
+			total.1 += cycles;
+		}
 		self.user_ns += other.user_ns;
 		self.system_ns += other.system_ns;
 		self.split &= other.split;
@@ -1121,23 +1144,48 @@ impl Usage {
 	/// leaving out each count that fell, and user and system time where their split is unknown.
 	pub fn measures(&self, calls: u64) -> Vec<crate::Measure> {
 		let per = |value: u64| value as f64 / calls as f64;
+		if let Some((faults, cycles)) = self.windows {
+			return vec![
+				crate::Measure::new("user time", per(self.user_ns), "ns"),
+				crate::Measure::new("system time", per(self.system_ns), "ns"),
+				crate::Measure::new("peak working set", self.max_rss as f64, "bytes"),
+				crate::Measure::new("page faults", per(faults), "faults"),
+				crate::Measure::new("process cycles", per(cycles), "cycles"),
+			];
+		}
 		let mut measures = Vec::new();
 		if self.split {
 			measures.push(crate::Measure::new("user time", per(self.user_ns), "ns"));
 			measures.push(crate::Measure::new("system time", per(self.system_ns), "ns"));
 		}
 		measures.push(crate::Measure::new("max RSS", self.max_rss as f64, "bytes"));
-		for (name, count, unit) in [
-			("minor faults", self.minor_faults, "faults"),
-			("major faults", self.major_faults, "faults"),
-			("voluntary switches", self.voluntary_switches, "switches"),
-			("involuntary switches", self.involuntary_switches, "switches"),
-		] {
+		for (name, count, unit) in self.counts() {
 			if let Some(count) = count {
 				measures.push(crate::Measure::new(name, per(count), unit));
 			}
 		}
 		measures
+	}
+
+	/// The Unix counts by name, with their unit.
+	fn counts(&self) -> [(&'static str, Option<u64>, &'static str); 4] {
+		[
+			("minor faults", self.minor_faults, "faults"),
+			("major faults", self.major_faults, "faults"),
+			("voluntary switches", self.voluntary_switches, "switches"),
+			("involuntary switches", self.involuntary_switches, "switches"),
+		]
+	}
+
+	/// What `measures`, which [`Usage::measures`] gave for a Unix harness, leave out for a count or
+	/// CPU-time split that fell.
+	pub fn left_out(measures: &[crate::Measure]) -> Vec<&'static str> {
+		let has = |name: &str| measures.iter().any(|measure| measure.name == name);
+		if !has("max RSS") {
+			return Vec::new();
+		}
+		let counts = Self::default().counts().map(|(name, ..)| name);
+		["user time", "system time"].into_iter().chain(counts).filter(|name| !has(name)).collect()
 	}
 }
 
@@ -1798,6 +1846,35 @@ mod tests {
 	}
 
 	#[test]
+	fn reads_each_usage_a_harness_prints() {
+		let unix = Usage::parse("1 2 3 - 5 6 7").unwrap();
+		assert_eq!((unix.user_ns, unix.minor_faults, unix.major_faults), (1, None, Some(5)));
+		let names: Vec<_> = unix.measures(1).into_iter().map(|measure| measure.name).collect();
+		assert!(!names.iter().any(|name| name == "minor faults"), "{names:?}");
+		assert_eq!(Usage::left_out(&unix.measures(1)), ["minor faults"]);
+		let mut total = Usage::parse("1 2 3 4 5 6 7").unwrap();
+		assert!(Usage::left_out(&total.measures(1)).is_empty());
+		total.add(&unix);
+		assert_eq!(total.minor_faults, None);
+		let wrapped = Usage::parse(&format!("1 2 3 {} 5 6 7", u64::MAX - 2)).unwrap();
+		assert_eq!(wrapped.minor_faults, None);
+		let windows = Usage::parse("windows 1 2 3 4 5").unwrap();
+		assert_eq!((windows.max_rss, windows.windows), (3, Some((4, 5))));
+		assert!(Usage::left_out(&windows.measures(1)).is_empty());
+		// Only a Unix record's minor faults may be unknown, and each record has its own arity.
+		for fields in [
+			"windows 1 2 3 4",
+			"windows 1 2 3 4 5 6",
+			"windows 1 2 3 - 5",
+			"1 2 3 4 5 6",
+			"1 2 - 4 5 6 7",
+			"1 2 3 4 5 6 7 8",
+		] {
+			assert!(Usage::parse(fields).is_err(), "{fields}");
+		}
+	}
+
+	#[test]
 	fn reads_what_a_harness_counted() {
 		let out = "swole libc glibc 2.44 (build-id 133180439d23)\nswole threaded a.rs::g\nswole rusage 1 2 3 4 5 6 7\nswole counted 4096 9 a.rs::f[1 2]\n\
 		           swole ran a.rs::f[1 2]\nown output\nswole calls 3 a.rs::g\nswole counted 12 0 a.rs::g\n";
@@ -1806,6 +1883,7 @@ mod tests {
 			system_ns: 2,
 			split: true,
 			max_rss: 3,
+			windows: None,
 			minor_faults: Some(4),
 			major_faults: Some(5),
 			voluntary_switches: Some(6),

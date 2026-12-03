@@ -37,5 +37,4 @@ Culprit: [kixel-ai/swole#88](https://github.com/kixel-ai/swole/pull/88) (`crates
 
 ## Related
 
-- [Revalidate full observable file metadata before reusing cached counts](/quest/m1/reuse-metadata.md) - local cache revalidation counterpart
 - [Cross-host exact sim result caching via mbx-cache](/quest/m1/sim-mbx-cache.md) - cross-host series and manifest keys
