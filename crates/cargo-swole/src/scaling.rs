@@ -418,7 +418,8 @@ fn assess<'a>(
 			sweep,
 			base: b,
 			head: a,
-			sampled: b_sampled || a_sampled,
+			// Only a side that fit sets the floor, so a sampled side too short to fit does not.
+			sampled: (b.is_some() && b_sampled) || (a.is_some() && a_sampled),
 			change: (b.is_some() && a.is_some()).then_some(Change::Apart),
 		});
 	}
@@ -972,6 +973,14 @@ mod tests {
 		assert_eq!(
 			run,
 			json!({ "fall": { "time": { "head": side("unfitted"), "sampled": true } } })
+		);
+
+		// A sampled head too short to fit leaves the base's exact fit exact.
+		let mut short = measures(&falling[..2], "instructions");
+		short.values_mut().for_each(|m| m[0].spread = Some((1.0, 200.0)));
+		assert_eq!(
+			report(Some(&measures(&falling, "instructions")), &short).unwrap()["fall"]["instructions"],
+			json!({ "base": side("unfitted"), "sampled": false })
 		);
 	}
 
