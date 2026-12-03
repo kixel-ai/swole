@@ -436,10 +436,11 @@ fn chains_the_configured_runner_and_signals_through_it() {
 	let dir = fixture("swole-test-runner", "");
 	let log = dir.join("runner.log");
 	let runner = dir.join("runner.sh");
-	// A runner that passes SIGTERM on, as `simctl spawn` does.
+	// A runner that passes SIGTERM on, as `simctl spawn` does. Its PATH goes to a file of its own: a
+	// line past a stdio buffer is written in pieces, which a concurrent runner's would splice.
 	std::fs::write(
 		&runner,
-		"#!/bin/sh\necho \"launch $*\" >> \"$FX_LOG\"\necho \"path $PATH\" >> \"$FX_LOG\"\n\"$@\" &\nchild=$!\ntrap 'echo TERM >> \"$FX_LOG\"; kill -TERM $child' TERM\nwait $child\nstatus=$?\nwait $child 2>/dev/null\nexit $status\n",
+		"#!/bin/sh\necho \"launch $*\" >> \"$FX_LOG\"\necho \"path $PATH\" > \"$FX_LOG.path.$$\"\n\"$@\" &\nchild=$!\ntrap 'echo TERM >> \"$FX_LOG\"; kill -TERM $child' TERM\nwait $child\nstatus=$?\nwait $child 2>/dev/null\nexit $status\n",
 	)
 	.unwrap();
 	use std::os::unix::fs::PermissionsExt;
@@ -482,7 +483,14 @@ fn chains_the_configured_runner_and_signals_through_it() {
 		log.contains(" --test-threads=1 --format=pretty --color=never --exact tests::a_passes\n"),
 		"{log}"
 	);
-	assert!(log.contains(&format!("path {path}\n")), "{log}");
+	let paths: Vec<_> = std::fs::read_dir(&dir)
+		.unwrap()
+		.map(|entry| entry.unwrap().path())
+		.filter(|file| file.to_string_lossy().contains("runner.log.path."))
+		.map(|file| std::fs::read_to_string(file).unwrap())
+		.collect();
+	assert!(!paths.is_empty(), "no runner ran:\n{log}");
+	assert!(paths.iter().all(|seen| *seen == format!("path {path}\n")), "{paths:?}");
 	assert!(
 		log.lines().any(|line| line == "TERM"),
 		"the runner never got SIGTERM:\n{log}"
