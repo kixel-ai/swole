@@ -449,7 +449,10 @@ impl Reuse {
 		match self.check(&record(peer), &plan)? {
 			Ok(found) => Ok(Lookup::Hit(Box::new(found))),
 			// What moved since the other side counted says more than that this side never did.
-			Err(peer) if why == MISSING => Ok(Lookup::Fresh(peer, Some(plan))),
+			Err(peer) if why == MISSING => Ok(Lookup::Fresh(
+				format!("{peer} since the other side counted"),
+				Some(plan),
+			)),
 			Err(_) => Ok(Lookup::Fresh(why, Some(plan))),
 		}
 	}

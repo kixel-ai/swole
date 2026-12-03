@@ -2762,7 +2762,10 @@ fn a_sim_compare_reuses_the_other_sides_count_when_nothing_it_read_differs() {
 	std::fs::write(repo.join("a/fixture.bin"), [8u8; 64]).unwrap();
 	let (_, sides, err) = compare(&[]);
 	assert_eq!(sides, ["3 of 3", "2 of 3"], "{err}");
-	assert!(err.contains("fixture.bin changed"), "{err}");
+	assert!(
+		err.contains("fixture.bin changed since the other side counted"),
+		"{err}"
+	);
 	// Each side keeps its own record, so comparing the two revisions again counts nothing.
 	let (_, sides, err) = compare(&[]);
 	assert_eq!(sides, ["3 of 3", "3 of 3"], "{err}");
