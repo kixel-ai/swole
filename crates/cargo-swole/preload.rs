@@ -41,6 +41,7 @@ const SEED: u64 = 0x7275_7374_3262_656e;
 
 /// What a process logs to Valgrind once this library loads, which swole requires of every
 /// process that measured a benchmark.
+#[cfg(not(test_shim))]
 const MARKER: &[u8] = b"swole preload: deterministic randomness and clock\n\0";
 
 #[cfg(sim)]
@@ -59,11 +60,22 @@ const CLOCK_BOOTTIME_ALARM: c_int = 9;
 const CLOCK_TAI: c_int = 11;
 const TIMER_ABSTIME: c_int = 1;
 
+#[cfg(target_arch = "aarch64")]
+const SYS_CLOCK_GETTIME: c_long = 113;
+#[cfg(target_arch = "x86_64")]
 const SYS_CLOCK_GETTIME: c_long = 228;
+#[cfg(target_arch = "aarch64")]
+const SYS_FUTEX: c_long = 98;
+#[cfg(target_arch = "x86_64")]
 const SYS_FUTEX: c_long = 202;
+#[cfg(target_arch = "aarch64")]
+const SYS_GETRANDOM: c_long = 278;
+#[cfg(target_arch = "x86_64")]
 const SYS_GETRANDOM: c_long = 318;
 const FUTEX_WAIT: c_long = 0;
 const FUTEX_WAIT_BITSET: c_long = 9;
+#[cfg(test_shim)]
+const FUTEX_WAIT_REQUEUE_PI: c_long = 11;
 const FUTEX_PRIVATE_FLAG: c_long = 128;
 const FUTEX_CLOCK_REALTIME: c_long = 256;
 
@@ -100,6 +112,11 @@ pub struct Timeval {
 }
 
 impl Timespec {
+	#[cfg(test_shim)]
+	fn positive(&self) -> bool {
+		self.sec >= 0 && (0..NS as i64).contains(&self.nsec) && (self.sec > 0 || self.nsec > 0)
+	}
+
 	fn from_ns(ns: u64) -> Self {
 		Self {
 			sec: (ns / NS) as i64,
@@ -124,6 +141,7 @@ unsafe extern "C" {
 	fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 	fn dlvsym(handle: *mut c_void, symbol: *const c_char, version: *const c_char) -> *mut c_void;
 	fn __errno_location() -> *mut c_int;
+	#[cfg(not(test_shim))]
 	fn __register_atfork(
 		prepare: Option<extern "C" fn()>,
 		parent: Option<extern "C" fn()>,
@@ -167,7 +185,13 @@ macro_rules! real {
 	// dlsym alone finds a symbol's oldest version, which for pthread_cond_* is the pre-NPTL one and
 	// for timer_settime takes the old ABI's timer index.
 	(@find $name:ident, $version:literal) => {
-		dlvsym(RTLD_NEXT, $name, concat!($version, "\0").as_ptr().cast())
+		{
+			#[cfg(target_arch = "x86_64")]
+			let version = concat!($version, "\0").as_ptr().cast();
+			#[cfg(target_arch = "aarch64")]
+			let version = c"GLIBC_2.17".as_ptr();
+			dlvsym(RTLD_NEXT, $name, version)
+		}
 	};
 }
 
@@ -183,6 +207,7 @@ fn errno() -> c_int {
 
 /// Logs `line`, NUL-terminated and without a `%`, to Valgrind's log through a client request, a
 /// no-op on the CPU.
+#[cfg(not(test_shim))]
 fn log(line: &[u8]) {
 	// VG_USERREQ__PRINTF_VALIST_BY_REF: the format holds no conversion, so the va_list it is
 	// handed is never read.
@@ -201,6 +226,7 @@ fn log(line: &[u8]) {
 }
 
 /// Logs [`MARKER`].
+#[cfg(not(test_shim))]
 extern "C" fn loaded() {
 	log(MARKER);
 	#[cfg(sim)]
@@ -226,7 +252,9 @@ mod loader {
 		}
 
 		fn push(&mut self, byte: u8) -> bool {
-			let Some(slot) = self.buf.get_mut(self.len) else { return false };
+			let Some(slot) = self.buf.get_mut(self.len) else {
+				return false;
+			};
 			*slot = byte;
 			self.len += 1;
 			true
@@ -239,7 +267,11 @@ mod loader {
 	static LOADER: Loader = Loader(UnsafeCell::new(Line { buf: [0; 8192], len: 0 }));
 
 	pub fn init(paths: &CStr) {
-		let core = paths.to_bytes().split(|byte| matches!(byte, b':' | b' ')).next().unwrap_or_default();
+		let core = paths
+			.to_bytes()
+			.split(|byte| matches!(byte, b':' | b' '))
+			.next()
+			.unwrap_or_default();
 		// Valgrind prepends this path to the guest's LD_PRELOAD. Keep the spelling
 		// that occupies the guest stack, including any symlinks.
 		let Some(dir) = core.strip_suffix(b"/vgpreload_core-amd64-linux.so") else {
@@ -279,6 +311,7 @@ fn refuse(line: &[u8]) -> ! {
 
 /// Logs [`MARKER`] now and in every child a `fork` makes without an `exec`, which Valgrind logs
 /// apart but which runs no constructor of its own.
+#[cfg(not(test_shim))]
 extern "C" fn init() {
 	#[cfg(sim)]
 	{
@@ -306,7 +339,13 @@ extern "C" fn init() {
 
 #[used]
 #[unsafe(link_section = ".init_array")]
+#[cfg(not(test_shim))]
 static INIT: extern "C" fn() = init;
+
+#[cfg(test_shim)]
+mod test_shim;
+#[cfg(test_shim)]
+use test_shim::log;
 
 // Randomness: word n of the stream is SplitMix64's nth output from SEED, so threads drawing at
 // once each take words of their own.
@@ -384,7 +423,11 @@ fn base(clock: c_int) -> Option<u64> {
 
 /// Reads the clock that starts at `base`, moving it forward a tick.
 fn read(base: u64) -> u64 {
-	base + ELAPSED.fetch_add(TICK, Relaxed) + TICK
+	#[cfg(test_shim)]
+	let tick = test_shim::tick();
+	#[cfg(not(test_shim))]
+	let tick = TICK;
+	base + ELAPSED.fetch_add(tick, Relaxed) + tick
 }
 
 /// How far ahead of this clock, starting at `base`, `deadline` is, without moving it.
@@ -485,9 +528,15 @@ fn waited_ms(timeout: c_int, start: u64, ready: c_int) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn epoll_wait(epfd: c_int, events: *mut c_void, max: c_int, timeout: c_int) -> c_int {
 	let real = real!("epoll_wait": unsafe extern "C" fn(c_int, *mut c_void, c_int, c_int) -> c_int);
+	#[cfg(test_shim)]
+	test_shim::perturb();
 	let start = start();
 	// SAFETY: the caller's arguments, as it passed them.
 	let ready = unsafe { real(epfd, events, max, timeout) };
+	#[cfg(test_shim)]
+	if timeout > 0 && ready == 0 {
+		test_shim::denied(b"epoll_wait");
+	}
 	waited_ms(timeout, start, ready);
 	ready
 }
@@ -502,9 +551,15 @@ pub unsafe extern "C" fn epoll_pwait(
 	mask: *const c_void,
 ) -> c_int {
 	let real = real!("epoll_pwait": unsafe extern "C" fn(c_int, *mut c_void, c_int, c_int, *const c_void) -> c_int);
+	#[cfg(test_shim)]
+	test_shim::perturb();
 	let start = start();
 	// SAFETY: the caller's arguments, as it passed them.
 	let ready = unsafe { real(epfd, events, max, timeout, mask) };
+	#[cfg(test_shim)]
+	if timeout > 0 && ready == 0 {
+		test_shim::denied(b"epoll_pwait");
+	}
 	waited_ms(timeout, start, ready);
 	ready
 }
@@ -513,9 +568,15 @@ pub unsafe extern "C" fn epoll_pwait(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn poll(fds: *mut c_void, n: u64, timeout: c_int) -> c_int {
 	let real = real!("poll": unsafe extern "C" fn(*mut c_void, u64, c_int) -> c_int);
+	#[cfg(test_shim)]
+	test_shim::perturb();
 	let start = start();
 	// SAFETY: the caller's arguments, as it passed them.
 	let ready = unsafe { real(fds, n, timeout) };
+	#[cfg(test_shim)]
+	if timeout > 0 && ready == 0 {
+		test_shim::denied(b"poll");
+	}
 	waited_ms(timeout, start, ready);
 	ready
 }
@@ -523,6 +584,10 @@ pub unsafe extern "C" fn poll(fds: *mut c_void, n: u64, timeout: c_int) -> c_int
 #[cfg(not(threads))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nanosleep(span: *const Timespec, rest: *mut Timespec) -> c_int {
+	#[cfg(test_shim)]
+	if unsafe { span.as_ref() }.is_some_and(Timespec::positive) {
+		test_shim::denied(b"nanosleep");
+	}
 	let real = real!("nanosleep": unsafe extern "C" fn(*const Timespec, *mut Timespec) -> c_int);
 	let start = start();
 	// SAFETY: the caller's arguments, as it passed them.
@@ -543,6 +608,15 @@ pub unsafe extern "C" fn clock_nanosleep(
 	at: *const Timespec,
 	rest: *mut Timespec,
 ) -> c_int {
+	#[cfg(test_shim)]
+	if unsafe { at.as_ref() }.is_some_and(|at| {
+		if flags & TIMER_ABSTIME != 0 && let Some(base) = base(clock) {
+			return ahead(base, at).is_some_and(|ns| ns > 0);
+		}
+		at.positive()
+	}) {
+		test_shim::denied(b"clock_nanosleep");
+	}
 	let real = real!("clock_nanosleep": unsafe extern "C" fn(c_int, c_int, *const Timespec, *mut Timespec) -> c_int);
 	let Some(base) = base(clock).filter(|_| !at.is_null()) else {
 		// SAFETY: the caller's arguments, as it passed them.
@@ -587,9 +661,21 @@ fn deadline(clock: c_int, at: *const Timespec) -> Option<(u64, Timespec)> {
 	Some((base, host_deadline(clock, ahead)))
 }
 
+/// Perturbs contended and uncontended pthread locks in time-warp runs.
+#[cfg(test_shim)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pthread_mutex_lock(mutex: *mut c_void) -> c_int {
+	test_shim::perturb();
+	let lock = real!("pthread_mutex_lock": unsafe extern "C" fn(*mut c_void) -> c_int);
+	// SAFETY: the caller's mutex goes directly to glibc.
+	unsafe { lock(mutex) }
+}
+
 #[cfg(not(threads))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pthread_cond_timedwait(cond: *mut c_void, mutex: *mut c_void, at: *const Timespec) -> c_int {
+	#[cfg(test_shim)]
+	test_shim::perturb();
 	let real = real!("pthread_cond_timedwait" @ "GLIBC_2.3.2": unsafe extern "C" fn(*mut c_void, *mut c_void, *const Timespec) -> c_int);
 	// A condition variable's clock is its attribute's, which the call does not say: tell them
 	// apart by where this library starts each, decades apart.
@@ -600,10 +686,19 @@ pub unsafe extern "C" fn pthread_cond_timedwait(cond: *mut c_void, mutex: *mut c
 	};
 	let Some((base, host)) = deadline(clock, at) else {
 		// SAFETY: the caller's arguments, as it passed them.
-		return unsafe { real(cond, mutex, at) };
+		let woke = unsafe { real(cond, mutex, at) };
+		#[cfg(test_shim)]
+		if woke == ETIMEDOUT {
+			test_shim::denied(b"pthread_cond_timedwait");
+		}
+		return woke;
 	};
 	// SAFETY: the caller's condition and mutex, with a deadline on the same clock.
 	let woke = unsafe { real(cond, mutex, &host) };
+	#[cfg(test_shim)]
+	if woke == ETIMEDOUT {
+		test_shim::denied(b"pthread_cond_timedwait");
+	}
 	if woke == ETIMEDOUT {
 		// SAFETY: `at` was read above.
 		reach(base, unsafe { &*at });
@@ -619,13 +714,24 @@ pub unsafe extern "C" fn pthread_cond_clockwait(
 	clock: c_int,
 	at: *const Timespec,
 ) -> c_int {
+	#[cfg(test_shim)]
+	test_shim::perturb();
 	let real = real!("pthread_cond_clockwait": unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, *const Timespec) -> c_int);
 	let Some((base, host)) = deadline(clock, at) else {
 		// SAFETY: the caller's arguments, as it passed them.
-		return unsafe { real(cond, mutex, clock, at) };
+		let woke = unsafe { real(cond, mutex, clock, at) };
+		#[cfg(test_shim)]
+		if woke == ETIMEDOUT {
+			test_shim::denied(b"pthread_cond_clockwait");
+		}
+		return woke;
 	};
 	// SAFETY: the caller's condition and mutex, with a deadline on the same clock.
 	let woke = unsafe { real(cond, mutex, clock, &host) };
+	#[cfg(test_shim)]
+	if woke == ETIMEDOUT {
+		test_shim::denied(b"pthread_cond_clockwait");
+	}
 	if woke == ETIMEDOUT {
 		// SAFETY: `at` was read above.
 		reach(base, unsafe { &*at });
@@ -666,7 +772,14 @@ macro_rules! until {
 		pub unsafe extern "C" fn $name($($arg: $ty,)* at: *const Timespec) -> $ret {
 			let real = real!(fn $name: unsafe extern "C" fn($($ty,)* *const Timespec) -> $ret);
 			// SAFETY: the caller's arguments, with the deadline on the same clock.
-			until($clock, at, |at| unsafe { real($($arg,)* at) }, $expired)
+			until($clock, at, |at| {
+				let done = unsafe { real($($arg,)* at) };
+				#[cfg(test_shim)]
+				if $expired(&done) {
+					test_shim::denied(stringify!($name).as_bytes());
+				}
+				done
+			}, $expired)
 		}
 	)*};
 }
@@ -709,8 +822,14 @@ pub unsafe extern "C" fn timerfd_settime(
 	new: *const Itimerspec,
 	old: *mut Itimerspec,
 ) -> c_int {
+	#[cfg(test_shim)]
+	if unsafe { new.as_ref() }.is_some_and(|timer| timer.value.positive()) {
+		test_shim::denied(b"timerfd_settime");
+	}
 	if absolute(flags, new) {
-		refuse(b"swole preload: timerfd_settime with TFD_TIMER_ABSTIME is unsupported: arm the timer relative to now\n\0");
+		refuse(
+			b"swole preload: timerfd_settime with TFD_TIMER_ABSTIME is unsupported: arm the timer relative to now\n\0",
+		);
 	}
 	let real =
 		real!("timerfd_settime": unsafe extern "C" fn(c_int, c_int, *const Itimerspec, *mut Itimerspec) -> c_int);
@@ -726,10 +845,12 @@ pub unsafe extern "C" fn timer_settime(
 	new: *const Itimerspec,
 	old: *mut Itimerspec,
 ) -> c_int {
+	#[cfg(test_shim)]
+	if unsafe { new.as_ref() }.is_some_and(|timer| timer.value.positive()) {
+		test_shim::denied(b"timer_settime");
+	}
 	if absolute(flags, new) {
-		refuse(
-			b"swole preload: timer_settime with TIMER_ABSTIME is unsupported: arm the timer relative to now\n\0",
-		);
+		refuse(b"swole preload: timer_settime with TIMER_ABSTIME is unsupported: arm the timer relative to now\n\0");
 	}
 	let real = real!("timer_settime" @ "GLIBC_2.3.3": unsafe extern "C" fn(*mut c_void, c_int, *const Itimerspec, *mut Itimerspec) -> c_int);
 	// SAFETY: the caller's arguments, as it passed them.
@@ -753,14 +874,29 @@ pub unsafe extern "C" fn syscall(
 	f: c_long,
 ) -> c_long {
 	let real = real!("syscall": Syscall);
+	#[cfg(test_shim)]
+	if n == SYS_FUTEX {
+		test_shim::perturb();
+	}
 	match n {
+		#[cfg(test_shim)]
+		test_shim::IO_URING_ENTER => unsafe { test_shim::enter(real, a, b, c, d, e, f) },
 		// SAFETY: the caller's arguments, as getrandom takes them.
 		SYS_GETRANDOM => (unsafe { getrandom(a as *mut c_void, b as usize, c as c_uint) }) as c_long,
 		// SAFETY: the caller's arguments, as clock_gettime takes them.
 		SYS_CLOCK_GETTIME => (unsafe { clock_gettime(a as c_int, b as *mut Timespec) }) as c_long,
 		SYS_FUTEX if d != 0 => {
 			// SAFETY: the caller's arguments, as the futex call takes them.
-			unsafe { futex(real, a, b, c, d as *const Timespec, e, f) }
+			let result = unsafe { futex(real, a, b, c, d as *const Timespec, e, f) };
+			#[cfg(test_shim)]
+			if matches!(
+				b & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME),
+				FUTEX_WAIT | FUTEX_WAIT_BITSET | FUTEX_WAIT_REQUEUE_PI
+			) && set_timeout(&result)
+			{
+				test_shim::denied(b"SYS_FUTEX");
+			}
+			result
 		}
 		// SAFETY: the caller's arguments, as it passed them.
 		_ => unsafe { real(n, a, b, c, d, e, f) },
@@ -781,6 +917,13 @@ unsafe fn futex(
 	let cmd = op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
 	// SAFETY: the caller's arguments, as it passed them.
 	let pass_through = || unsafe { real(SYS_FUTEX, addr, op, val, at as c_long, e, f) };
+	// Both commands take an absolute deadline; pass the original operation to the kernel.
+	#[cfg(test_shim)]
+	let cmd = if cmd == FUTEX_WAIT_REQUEUE_PI {
+		FUTEX_WAIT_BITSET
+	} else {
+		cmd
+	};
 	match cmd {
 		FUTEX_WAIT => {
 			let start = start();
@@ -828,7 +971,8 @@ pub extern "C" fn swole_threads_started() -> u64 {
 }
 
 /// glibc's `pthread_create`.
-type Create = unsafe extern "C" fn(*mut u64, *const c_void, extern "C" fn(*mut c_void) -> *mut c_void, *mut c_void) -> c_int;
+type Create =
+	unsafe extern "C" fn(*mut u64, *const c_void, extern "C" fn(*mut c_void) -> *mut c_void, *mut c_void) -> c_int;
 
 /// glibc's `pthread_create`, found once, as the library loads: a first lookup inside a count, by
 /// the first thread a benchmark starts, would count `dlsym`'s own work.
@@ -895,7 +1039,7 @@ pub unsafe extern "C" fn thrd_create(
 }
 
 // What the process reads of its host, for every library that pins its clock and randomness.
-#[cfg(not(threads))]
+#[cfg(not(any(threads, test_shim)))]
 mod trace;
 
 // Heap allocations: built with `--cfg heap`, the library also counts the allocations the process
