@@ -8,6 +8,9 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/kixel-ai/swole"
 
+[workspace.dependencies]
+libc = "0.2.191"
+
 [workspace.lints.clippy]
 # Every suppression says why, so the next lint audit can judge it.
 allow_attributes_without_reason = "warn"

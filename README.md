@@ -13,7 +13,7 @@ tree:
 - `swole quick`, an agent's local spot-check, counts them [natively](#quick), once each (and with
   `<base>`, again for each [noise floor](#noise-floors)), with the host's Linux perf counters, 20 to
   50 times faster, and comparable only on hosts like this one.
-- `swole bench`, what gates a release, [times](#bench) them by wall clock on any Linux or macOS host, alone or paired
+- `swole bench`, what gates a release, [times](#bench) them by wall clock on Linux, macOS, or x86_64 Windows, alone or paired
   with a base commit's, beside what each process used and every perf counter the host's
   [capabilities](#capabilities) allow.
 
@@ -303,7 +303,7 @@ The path hash has three limits, each a read that can change a count while the ha
   unseen.
 
 The preload records each path a process opens, stats, lists, or resolves (`open`, `openat`,
-`fopen`, `opendir`, `fdopendir`, `stat`, `lstat`, `fstatat`, `statx`, `readlink`,
+`fopen`, `opendir`, `fdopendir`, `stat`, `lstat`, `fstat`, `fstatat`, `statx`, `readlink`,
 `readlinkat`, `access`, `faccessat`, and `realpath`, with their `64` and fortified forms), with
 the error it found, if any, and a link's target, relative to the directory swole runs in when
 under it; a process's look at itself, under
@@ -400,11 +400,26 @@ changed` or `the variable X changed`. A result depends on:
   CodSpeed set, which [what a benchmark reads](#what-a-benchmark-reads) leaves out of its trace;
 - everything its processes read in setup during the counting and allocation passes, traced as
   that section says and observed again: each variable's value, a file's contents, a directory's
-  members, a path's metadata (type, permissions, owner, and for a file its size and modification
-  time), a link's target, and a path that was missing.
+  members, a path's metadata, a link's target, a path that was missing, and the success or error
+  of each replayed `access` or `faccessat` permission check. Permission checks on open descriptors
+  and empty-path stats on the process's current directory trigger a fresh measurement.
 
-What swole cannot observe again is never kept: a path opened for writing, a device or other file
-that is not a regular one, a path the trace could not resolve, a read by a call it does not know,
+Regular file and symlink stats compare their metadata except access time, including the inode,
+link count, and change time. Legacy directory and device stats compare identity and permissions,
+including the device number. Directory and device `statx` calls also compare the requested
+non-atime fields and their availability, including mount IDs. A permission-only query can still
+reuse a count after unrelated directory writes or terminal I/O.
+
+Successful opens and descriptor stats must still match the path, device, inode, and mount of the
+benchmark's descriptor. Unique mount IDs require Linux 6.8 or newer and scope reuse to the
+current boot. Rust's CPU quota probe can reuse counts across scopes with matching quota bytes and
+file size, which Rust uses to reserve its read buffer.
+Before keeping a count, swole also checks that pathname stats replay the metadata returned to
+setup. If the cache-only trace fills or the evidence cannot be verified, swole measures fresh and
+keeps the full measurement trace.
+
+What swole cannot observe again is never kept: a path opened for writing, the contents of a device
+or another special file, a path the trace could not resolve, a read by a call it does not know,
 an input written as the run began, a setup that started a process or opened a socket (the
 preload records `fork`, `posix_spawn`, `system`, `popen`, and `socket`, so a child that loads no
 preload counts too). A benchmark beside which other threads ran is sampled fresh on every run.
@@ -419,8 +434,10 @@ result, and rejects the flag. A record is replaced by the benchmark's next resul
 cache holds at most one per benchmark and checkout, and a [compare](#compare) one per side;
 delete `~/.cache/swole/results` to clear it. When one side of a `sim` compare has no record that
 holds, it checks the other side's, so a benchmark whose inputs are the same on both sides counts
-under Valgrind once, and alternating between two revisions keeps both warm; the reason a side with
-no record of its own measures fresh is then the other side's, `since the other side counted`. A
+under Valgrind once. Each side stays warm while its observations still match. A checkout that
+replaces an input can change its inode or metadata even when the bytes match that side's
+record, so swole measures the benchmark fresh. The reason a side with no record of its own
+measures fresh is then the other side's, `since the other side counted`. A
 change the trace misses (a `dlopen`ed library, a walk of `environ`) then shows as no change even
 on a first compare, so pass `--no-cache` for one. `quick` never checks the other side, since a
 native count reused across sides would show no change at all.
@@ -696,6 +713,12 @@ Timing includes time spent on syscalls, I/O, and contention.
 Beside each time, `bench` reports what the process used over its samples, from `getrusage` on
 Linux and macOS: user and system CPU time, minor and major page faults, and voluntary and
 involuntary context switches, each a call's share, and the process's peak resident memory.
+macOS reports minor faults as all faults less page-ins, read apart, so its count can fall between
+two reads; a side where it fell during any sample leaves minor faults out, and `bench` says so.
+On x86_64 Windows it reports user and kernel CPU time (normally accounted in 15.625 ms ticks),
+cycles charged to the process by Windows, total page faults, and the peak working set in bytes.
+Thread snapshots identify workers still live at a sample boundary. When no worker was observed,
+thread coverage is unknown because a worker can start and finish within one sample.
 Each covers a sample's whole, steps and inputs built between calls included, which the clock
 leaves out. Where the host has perf counters, `bench` times and counts on the same
 [core](#cores), and counts each side's benchmark with every counter the [probe](#capabilities) found, one process for
@@ -718,6 +741,13 @@ floor, which would take the other threads' kernel work with it. A table after th
 prints every measure of each benchmark that moved, beside the base's and its change when paired,
 with the [ratios they derive](#diagnostics), as [Output](#output) says, and `--report` writes
 them all.
+
+Windows `bench` keeps the Cargo environments it captures in an owner-only directory in the user
+profile; an account run without a profile, as under `runas /noprofile`, uses `TEMP` instead.
+Either fails unless only that account, Administrators, SYSTEM, and TrustedInstaller can replace
+it or any directory holding it, or make it a mount point. A base whose harness predates Windows
+support names its benchmarks' files with `\`, which `bench` pairs and `--benchmarks` selects as
+`/`; two benchmarks on one side whose names differ only by that separator fail the run.
 
 ### Functions
 
@@ -949,9 +979,10 @@ does, each where the run took what it divides, into the details table and `--rep
   and under `sim` the simulated L1 instruction and data, last-level, and branch misses
   (`LL MPKI`);
 - the branch miss rate, mispredicts over branches;
-- the kernel's share of the instructions, where tier L1 counts both rings, and under `bench` of
-  the CPU time, from rusage;
-- under `bench`, where one clock times each whole sample, `CPUs busy`: the process's average CPU
+- the kernel's share of the instructions, where tier L1 counts both rings, and under `bench`
+  except on Windows, which charges CPU time a whole tick at a time, of the CPU time, from rusage;
+- under `bench`, where one clock times each whole sample, except on Windows, which charges CPU time
+  a whole tick at a time, `CPUs busy`: the process's average CPU
   occupancy, the CPU time it used, user and system, over its samples' wall clock, as the harness
   measures both, sampled between the least
   and most one sample was, since the scheduler moves it. Under one, the process was off the CPU,

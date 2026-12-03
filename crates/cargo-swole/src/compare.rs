@@ -650,7 +650,11 @@ fn dirty_submodules(status: &str) -> Result<(), String> {
 /// where it builds, and only each side's own may configure its build. `top` is canonical.
 fn worktree(top: &Path) -> Result<PathBuf, String> {
 	let cache = crate::cache()?;
-	if cache.starts_with(top) {
+	if cache
+		.canonicalize()
+		.map_err(|e| format!("cannot resolve {}: {e}", cache.display()))?
+		.starts_with(top)
+	{
 		return Err(format!(
 			"the cache {} is inside the repository, where its .cargo/config.toml would configure the base: point XDG_CACHE_HOME outside it",
 			cache.display()
@@ -686,10 +690,23 @@ fn rebase(args: &[String], top: &Path, tree: &Path) -> Result<Vec<String>, Strin
 			out.push(arg.clone());
 			continue;
 		};
-		let rebased = if Path::new(path).is_absolute() {
+		let manifest = Path::new(path);
+		#[cfg(windows)]
+		let resolved = if manifest.has_root() || matches!(manifest.components().next(), Some(std::path::Component::Prefix(_)))
+		{
+			Some(std::path::absolute(manifest).map_err(|e| format!("cannot resolve {path}: {e}"))?)
+		} else {
+			None
+		};
+		#[cfg(windows)]
+		let manifest = resolved.as_deref().unwrap_or(manifest);
+		let rebased = if manifest.is_absolute() {
 			// The nearest directory up that exists, since the manifest may be only the base's.
-			let path = Path::new(path);
-			let existing = path.ancestors().find(|dir| dir.exists()).expect("the root exists");
+			let path = manifest;
+			let existing = path
+				.ancestors()
+				.find(|dir| dir.exists())
+				.ok_or_else(|| format!("cannot locate --manifest-path {}", path.display()))?;
 			let canonical = existing
 				.canonicalize()
 				.map_err(|e| format!("cannot resolve {}: {e}", existing.display()))?
@@ -927,7 +944,7 @@ mod tests {
 			rebased,
 			args(&[
 				"--manifest-path",
-				"/base/Cargo.toml",
+				tree.join("Cargo.toml").to_str().unwrap(),
 				"--locked",
 				"--",
 				"--manifest-path",
@@ -937,7 +954,7 @@ mod tests {
 		let equals = format!("--manifest-path={manifest}");
 		assert_eq!(
 			rebase(&args(&[&equals]), &top, tree).unwrap(),
-			args(&["--manifest-path=/base/Cargo.toml"])
+			args(&[&format!("--manifest-path={}", tree.join("Cargo.toml").display())])
 		);
 		assert_eq!(
 			rebase(&args(&["--manifest-path", "Cargo.toml"]), &top, tree).unwrap(),
@@ -947,7 +964,10 @@ mod tests {
 		let gone = top.join("gone/Cargo.toml");
 		assert_eq!(
 			rebase(&args(&["--manifest-path", gone.to_str().unwrap()]), &top, tree).unwrap(),
-			args(&["--manifest-path", "/base/gone/Cargo.toml"])
+			args(&[
+				"--manifest-path",
+				tree.join("gone").join("Cargo.toml").to_str().unwrap()
+			])
 		);
 		let err = rebase(&args(&["--manifest-path", manifest]), &top.join("src"), tree).unwrap_err();
 		assert!(err.contains("outside the repository"), "{err}");

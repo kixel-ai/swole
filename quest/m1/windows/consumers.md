@@ -4,7 +4,7 @@
 
 Paired native `swole bench <base> --out metrics.json --report report.json` runs cleanly end-to-end on real benchmarks in both `moq` and `rind` on `x86_64` Windows, with both sides referencing the intended revisions and benchmark names, timings on both sides, and available Windows process metrics reported with the right units. Any multi-crate Windows path or report issues it exposes in `swole` are fixed.
 
-Non-goals: blocking [Windows build](/quest/m1/windows/build.md) on external-repo portability fixes.
+Non-goals: blocking the Windows runner on external-repo portability fixes.
 
 ## Plan
 
@@ -20,10 +20,6 @@ Decided 2026-12-01 (maintainer, `/quest-import`, [kixel-ai/swole#104](https://gi
 ## Hosts
 
 - windows - runs paired `swole bench` on `moq` and `rind` on native x86_64 Windows
-
-## Required
-
-- [Windows build](/quest/m1/windows/build.md) - a runner that builds and times on Windows
 
 ## Closes
 

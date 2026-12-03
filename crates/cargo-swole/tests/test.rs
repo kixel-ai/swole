@@ -1,5 +1,7 @@
 //! `swole test` end to end, on a fixture workspace whose tests hang, crash, fail, and leak state.
 
+#![cfg(unix)]
+
 mod common;
 #[cfg(all(
 	target_os = "linux",
