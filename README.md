@@ -288,7 +288,7 @@ benchmark's hash (`env`, and `base_env` when the base's differs), the variables 
 path it read (`files`), relative to the directory swole runs in when under it. The paths that
 enter the hash are among them: those not under the directory or the build, nor left out below.
 
-The path hash has three limits, each a read that can change a count while the hash stays put:
+The path hash has four limits, each a read that can change a count while the hash stays put:
 
 - the temporary directories (`/tmp`, `/var/tmp`, `/dev/shm`, and `$TMPDIR`) are left out whole,
   since a setup names its scratch files afresh each run and the preload cannot tell those from
@@ -297,10 +297,14 @@ The path hash has three limits, each a read that can change a count while the ha
 - a path with a `..` is named where it lands, so a host-managed link that redirects a probe into the
   checkout, as `/opt/bench/current/../feature.toml` through a `current` link that switches
   between two checkout directories, leaves the hash when the landing is the checkout's;
-- and a `..` after a directory that is gone is taken as spelled, so with only `/srv/app/cpu`
+- a `..` after a directory that is gone is taken as spelled, so with only `/srv/app/cpu`
   installed, a probe of `/srv/app/cpu/../bench.conf` and one of `/srv/app/gpu/../bench.conf` both
   hash as `/srv/app/bench.conf`, and swapping which backend is installed swaps their results
-  unseen.
+  unseen;
+- and a relative open, through `openat` on a directory or after a `chdir`, is named where its
+  directory resolves, so a setup that reads `input.bin` through `current` and `baseline`
+  directory links keeps its series when the two links swap targets
+  ([#169](https://github.com/kixel-ai/swole/issues/169)).
 
 The preload records each path a process opens, stats, lists, or resolves (`open`, `openat`,
 `fopen`, `opendir`, `fdopendir`, `stat`, `lstat`, `fstatat`, `statx`, `readlink`,
