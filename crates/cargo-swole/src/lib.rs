@@ -1599,9 +1599,13 @@ fn run(
 						let started = Instant::now();
 						let dir = work.join(index.to_string());
 						let mut result = match &counter.kind {
-							CounterKind::Valgrind(probe) => {
-								one(job, &dir, preload, &probe.valgrind_dir, cpu.expect("sim has a CPU per worker"))
-							}
+							CounterKind::Valgrind(probe) => one(
+								job,
+								&dir,
+								preload,
+								&probe.valgrind_dir,
+								cpu.expect("sim has a CPU per worker"),
+							),
 							CounterKind::Perf { pmu, passes, .. } => native(job, &dir, preload, pmu, passes, threaded),
 						};
 						// A harness job measures its one benchmark, whose allocations its own pass counts.

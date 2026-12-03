@@ -202,7 +202,10 @@ mod tests {
 		let pinned = cat(&allowed[..1], true);
 		assert!(pinned.status.success() && pinned.stdout.is_empty(), "{pinned:?}");
 		// Two CPUs need a host that lets swole use two.
-		assert!(allowed.len() > 1, "this test needs two CPUs to pin to, but may use {allowed:?}");
+		assert!(
+			allowed.len() > 1,
+			"this test needs two CPUs to pin to, but may use {allowed:?}"
+		);
 		let spread = cat(&allowed[..2], true);
 		assert!(!spread.status.success(), "{spread:?}");
 		let err = String::from_utf8_lossy(&spread.stderr);

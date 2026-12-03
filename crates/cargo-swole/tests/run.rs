@@ -2355,8 +2355,13 @@ fn allowed() -> Vec<usize> {
 	}
 	let mut mask = [0u64; 64];
 	// SAFETY: the mask is as large as it says.
-	assert_eq!(unsafe { sched_getaffinity(0, size_of_val(&mask), mask.as_mut_ptr()) }, 0);
-	(0..mask.len() * 64).filter(|cpu| mask[cpu / 64] & 1 << (cpu % 64) != 0).collect()
+	assert_eq!(
+		unsafe { sched_getaffinity(0, size_of_val(&mask), mask.as_mut_ptr()) },
+		0
+	);
+	(0..mask.len() * 64)
+		.filter(|cpu| mask[cpu / 64] & 1 << (cpu % 64) != 0)
+		.collect()
 }
 
 /// `sim` pins each count to one CPU, so a benchmark that sizes its work and its setup's heap by
@@ -2390,7 +2395,10 @@ fn main() {
 	)
 	.unwrap();
 	let cpus = allowed();
-	assert!(cpus.len() > 1, "this test needs two CPUs to pin swole to, but may use {cpus:?}");
+	assert!(
+		cpus.len() > 1,
+		"this test needs two CPUs to pin swole to, but may use {cpus:?}"
+	);
 	let cache = scratch("one-cpu-cache");
 	let report = dir.join("report.json");
 	let report_arg = report.to_str().unwrap();
@@ -2399,12 +2407,18 @@ fn main() {
 		if !cached {
 			args.push("--no-cache");
 		}
-		let out = pinned(&dir, cpus, &args).env("XDG_CACHE_HOME", &cache).output().unwrap();
+		let out = pinned(&dir, cpus, &args)
+			.env("XDG_CACHE_HOME", &cache)
+			.output()
+			.unwrap();
 		let err = String::from_utf8_lossy(&out.stderr).into_owned();
 		assert!(out.status.success(), "{err}");
 		let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
 		let head = report["benchmarks"]["a/benches/x.rs::sized_by_cpus"]["head"].clone();
-		assert!(head["setup_bytes"]["value"].as_i64().is_some_and(|bytes| bytes > 0), "{head}");
+		assert!(
+			head["setup_bytes"]["value"].as_i64().is_some_and(|bytes| bytes > 0),
+			"{head}"
+		);
 		((report["fingerprint"].clone(), head), err)
 	};
 	let (every, _) = run(None, false);
