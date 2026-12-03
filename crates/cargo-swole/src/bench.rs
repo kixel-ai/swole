@@ -395,6 +395,8 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	let mut libcs: Vec<(String, Option<String>)> = Vec::new();
 	// Each changed benchmark's profile, by side, the base's first.
 	let mut profiles = BTreeMap::new();
+	// Why each changed benchmark that failed to profile has none, until its final verdict.
+	let mut unprofiled = BTreeMap::new();
 	let total = names.len();
 	for (index, name) in names.into_iter().enumerate() {
 		let started = Instant::now();
@@ -701,7 +703,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 						)?)
 					}
 				};
-				let key = crate::timing::key(&name, time.timer == Timer::Own, fewest(compared));
+				let key = crate::timing::key(&name, time.timer == Timer::Own, compared);
 				let drawn = deviations.entry(key.clone()).or_default();
 				drawn.clear();
 				for pair in 0..store.draws(&key) {
@@ -749,17 +751,27 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 					iterations: calls.0.iterations,
 					call: calls.0.nanos,
 				};
-				// The head's only once the base's can be compared with it.
-				if let Some(base) =
-					profile(base, how, &dir.join("base").join("profile")).inspect_err(failed_side(Which::Base))?
-					&& let Some(head) = profile(
-						head,
-						Profiling {
-							call: calls.1.nanos,
-							..how
-						},
-						&dir.join("head").join("profile"),
-					)? {
+				// The head's only once the base's can be compared with it. A failure waits for the
+				// final verdict, which fails the run only for a change it flags.
+				let profiled = profile(base, how, &dir.join("base").join("profile"))
+					.inspect_err(failed_side(Which::Base))
+					.and_then(|base| match base {
+						Some(base) => Ok(profile(
+							head,
+							Profiling {
+								call: calls.1.nanos,
+								..how
+							},
+							&dir.join("head").join("profile"),
+						)?
+						.map(|head| (base, head))),
+						None => Ok(None),
+					});
+				let profiled = profiled.unwrap_or_else(|err| {
+					unprofiled.insert(name.clone(), err);
+					None
+				});
+				if let Some((base, head)) = profiled {
 					// The `prctl`s that start and stop sampling around each call put kernel cycles
 					// of their own in each, which a side sampling a whole sample at once lacks.
 					if base.0 != head.0 {
@@ -839,6 +851,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	if let Some(store) = store {
 		store.learn(&deviations)?;
 	}
+	unprofiled_flagged(&times, unprofiled)?;
 	let publication = options
 		.save_builds
 		.as_deref()
@@ -1091,6 +1104,18 @@ struct Profiling<'a> {
 /// whose clock starts and stops the sampling, so its samples take neither the time's nor the
 /// counters' place: what its clock brackets, and the profile. None when the benchmark times itself,
 /// whose calls may hold work its time leaves out.
+/// Fails with the first of `unprofiled`'s profile failures, by benchmark, whose change `times`'s
+/// final verdict flags, and says why each other one has no profile.
+fn unprofiled_flagged(times: &BTreeMap<String, Times>, unprofiled: BTreeMap<String, String>) -> Result<(), String> {
+	for (name, err) in unprofiled {
+		if times.get(&name).is_some_and(Times::flagged) {
+			return Err(err);
+		}
+		eprintln!("swole: {name} has no profile, which its unchanged verdict leaves out: {err}");
+	}
+	Ok(())
+}
+
 fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Option<(String, crate::profile::Profile)>, String> {
 	#[cfg(target_os = "linux")]
 	{
@@ -1803,6 +1828,18 @@ impl Times {
 		matches!(self, Self::Both { ratio, .. } if ratio.lower > 1.0 || ratio.upper < 1.0)
 	}
 
+	/// Whether it ranks as moved: past its floor by its verdict where it has one, and by its raw
+	/// interval otherwise.
+	fn flagged(&self) -> bool {
+		match self {
+			Self::Both {
+				judged: Some((_, judged)),
+				..
+			} => judged.verdict != crate::timing::Verdict::Unchanged,
+			_ => self.changed(),
+		}
+	}
+
 	fn base(&self) -> Option<Time> {
 		match self {
 			Self::Base(base) | Self::Both { base, .. } | Self::Unlike { base, .. } => Some(*base),
@@ -1916,14 +1953,15 @@ fn table(
 				Times::Both { ratio, judged, .. } => {
 					// Judged against its floor where it has one, as every paired run's has, and by its
 					// interval alone otherwise.
-					let (moved, note) = match judged {
+					let moved = times.flagged();
+					let note = match judged {
 						Some((_, judged)) if judged.verdict == crate::timing::Verdict::Unchanged => {
-							(false, " (within noise)".to_owned())
+							" (within noise)".to_owned()
 						}
-						Some((_, judged)) if judged.times.is_infinite() => (true, " (no noise observed)".to_owned()),
+						Some((_, judged)) if judged.times.is_infinite() => " (no noise observed)".to_owned(),
 						// Rounded up, so a change past its threshold never reads as equal to it.
-						Some((_, judged)) => (true, format!(" ({:.1}× noise)", (judged.times * 10.0).ceil() / 10.0)),
-						None => (ratio.lower > 1.0 || ratio.upper < 1.0, String::new()),
+						Some((_, judged)) => format!(" ({:.1}× noise)", (judged.times * 10.0).ceil() / 10.0),
+						None => String::new(),
 					};
 					metrics::Row {
 						name,
@@ -2159,7 +2197,7 @@ impl Process {
 	fn spawn(job: &Job, cpus: Option<&[usize]>, preload: Option<&Path>, dir: &Path) -> Result<Self, String> {
 		let (command, copied) = Self::command(job, cpus, preload, dir, false)?;
 		let mut process = Self::start(&job.label, command, dir)?;
-		process.copy = Some(copied);
+		process.copy = copied;
 		Ok(process)
 	}
 
@@ -2190,33 +2228,17 @@ impl Process {
 	}
 
 	/// What starts `job`'s target timing, as [`Process::spawn`] says, asked to profile when
-	/// `profile`, and the copy of its executable it runs, removed when that drops.
+	/// `profile`, and the copy of its executable it runs on Unix, removed when that drops.
 	fn command(
 		job: &Job,
 		cpus: Option<&[usize]>,
 		preload: Option<&Path>,
 		dir: &Path,
 		profile: bool,
-	) -> Result<(std::process::Command, Copied), String> {
-		// A copy of its own, so where the file's pages land in memory is drawn anew for each process,
-		// as noise its floor measures, rather than fixed for each side's executable for as long as the
-		// host caches it.
+	) -> Result<(std::process::Command, Option<Copied>), String> {
 		std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-		// Absolute, since the process runs in its package's directory, and named as the target is,
-		// which a profile names its functions' object by.
-		let original = Path::new(job.command.get_program());
-		let name = original.file_name().unwrap_or(std::ffi::OsStr::new("bench"));
-		let program =
-			std::path::absolute(dir.join(name)).map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-		std::fs::copy(job.command.get_program(), &program).map_err(|e| {
-			format!(
-				"cannot copy {} to {}: {e}",
-				Path::new(job.command.get_program()).display(),
-				program.display()
-			)
-		})?;
-		let copied = Copied(program.clone());
-		let mut command = job.command_running(&program);
+		let (mut command, copied) = Self::copied(job, dir)?;
+
 		if let Some(cpus) = cpus {
 			perf::pin_command(&mut command, cpus);
 		}
@@ -2243,6 +2265,29 @@ impl Process {
 		};
 		command.env_clear().envs(env);
 		Ok((command, copied))
+	}
+
+	/// A command running a copy of `job`'s executable of its own in `dir`, so where the file's pages
+	/// land in memory is drawn anew for each process, as noise its floor measures, rather than fixed
+	/// for each side's executable for as long as the host caches it.
+	#[cfg(unix)]
+	fn copied(job: &Job, dir: &Path) -> Result<(std::process::Command, Option<Copied>), String> {
+		// Absolute, since the process runs in its package's directory, and named as the target is,
+		// which a profile names its functions' object by.
+		let original = Path::new(job.command.get_program());
+		let name = original.file_name().unwrap_or(std::ffi::OsStr::new("bench"));
+		let program =
+			std::path::absolute(dir.join(name)).map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+		std::fs::copy(original, &program)
+			.map_err(|e| format!("cannot copy {} to {}: {e}", original.display(), program.display()))?;
+		Ok((job.command_running(&program), Some(Copied(program))))
+	}
+
+	/// The original executable on Windows, which loads a DLL from beside it, where a copy alone in
+	/// its directory would fail to start.
+	#[cfg(windows)]
+	fn copied(job: &Job, _dir: &Path) -> Result<(std::process::Command, Option<Copied>), String> {
+		Ok((job.command(), None))
 	}
 
 	/// Runs `command`, a target timing the benchmark `label`, as [`Process::spawn`] says.
@@ -2996,6 +3041,57 @@ mod tests {
 		assert_eq!(fewest(1), MIN_SAMPLES);
 		assert!(rank(fewest(39), ALPHA / 39.0).is_some());
 		assert_eq!(rank(fewest(39) - 1, ALPHA / 39.0), None);
+	}
+
+	#[test]
+	fn keeps_floors_apart_for_suites_that_take_the_same_fewest_pairs() {
+		// Equal fewest pairs, but each stops sampling a change at its own significance.
+		let (small, large) = (30, 39);
+		assert_eq!(fewest(small), fewest(large));
+		assert_ne!(
+			crate::timing::key("b", false, small),
+			crate::timing::key("b", false, large)
+		);
+	}
+
+	#[test]
+	fn fails_for_a_profile_only_where_the_final_verdict_flags_its_change() {
+		let wall = Time {
+			nanos: 10.0,
+			timer: Timer::Wall,
+			iterations: 1,
+		};
+		// Each raw interval leaves out no change, so each was profiled.
+		let both = |verdict| Times::Both {
+			base: wall,
+			head: wall,
+			ratio: Estimate {
+				value: 1.02,
+				lower: 1.01,
+				upper: 1.03,
+			},
+			judged: Some((
+				crate::timing::Floor {
+					deviation: 0.01,
+					pairs: 8,
+				},
+				crate::timing::Judged {
+					verdict,
+					cutoff: None,
+					times: 1.0,
+				},
+			)),
+		};
+		let times = BTreeMap::from([
+			("held".to_owned(), both(crate::timing::Verdict::Unchanged)),
+			("slow".to_owned(), both(crate::timing::Verdict::Slower)),
+		]);
+		let failed = |name: &str| BTreeMap::from([(name.to_owned(), format!("{name} dropped samples"))]);
+		assert_eq!(unprofiled_flagged(&times, failed("held")), Ok(()));
+		assert_eq!(
+			unprofiled_flagged(&times, failed("slow")),
+			Err("slow dropped samples".to_owned())
+		);
 	}
 
 	#[test]

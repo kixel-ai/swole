@@ -123,13 +123,14 @@ pub fn judge(ratio: Estimate, strict: Option<Estimate>, floor: &Floor, compared:
 	}
 }
 
-/// The key a benchmark's floor is kept under: its name, and the fewest pairs each draw took, since
-/// the processes' rotation weights them unlike at another count, and apart for a self-timed one,
-/// whose own clock strays unlike the wall's, so a benchmark that changes its timer or the run its
-/// suite's size starts its floor anew.
-pub fn key(name: &str, own: bool, fewest: usize) -> String {
+/// The key a benchmark's floor is kept under: its name, and how many benchmarks its run compared,
+/// which sets both the fewest pairs each draw takes, which the processes' rotation weights unlike
+/// at another count, and the significance it stops at, and apart for a self-timed one, whose own
+/// clock strays unlike the wall's, so a benchmark that changes its timer or its suite's size starts
+/// its floor anew.
+pub fn key(name: &str, own: bool, compared: usize) -> String {
 	let timer = if own { " (own timer)" } else { "" };
-	format!("{name}{timer} ({fewest} pairs)")
+	format!("{name}{timer} (of {compared})")
 }
 
 /// The A/A deviations of one repository's benchmarks on one host fingerprint, by benchmark.

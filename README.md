@@ -688,7 +688,8 @@ the host's own, but each one's arguments and environment are padded to 960 KiB w
 limit leaves room for), so a process starts its stack at the same alignment whatever path it
 runs from, and each runs a fresh copy of its executable in the run's own directory, so where the
 host lays the file's pages in memory is drawn anew for each process rather than fixed for each
-side's file as long as the host caches it. Each copy is removed once its process exits.
+side's file as long as the host caches it. Each copy is removed once its process exits. On
+Windows, each runs its original executable, so a DLL beside it still loads.
 
 `swole bench <base>` builds `<base>` in the worktree a compare keeps, then the working tree,
 and times each benchmark both have in four processes of each side, the base's and the head's, alive together,
@@ -760,7 +761,7 @@ benchmark with fewer kept, and one more for the rest, a self-timed benchmark's a
 clock's. Each pair's median ratio is a deviation from
 no change, and a benchmark's floor is their root mean square about none, so a fixed offset
 between two processes counts as the noise it is. The newest 32 deviations of each benchmark, kept apart for each
-fewest pairs a run's size gives its draws, are one file for each repository and fingerprint, with the libc the benchmarks loaded, under `~/.cache/swole/noise`, as
+number of benchmarks a run compares, which sets how its draws sample, are one file for each repository and fingerprint, with the libc the benchmarks loaded, under `~/.cache/swole/noise`, as
 [quick's floors](#noise-floors) are; a run with an empty cache, as on a fresh CI runner, learns
 its floors from its own eight pairs.
 
@@ -777,7 +778,9 @@ pairs fall short of the change. Below, rather than half the interval's width, si
 cluster by process can leave the median off the interval's middle. A slowdown just past the threshold is flagged only about half the time. The table
 marks each change against its floor, `+3.21% (1.4× noise)` past it, a multiple of its threshold,
 or `(within noise)` inside it, and only a change past its floor ranks as moved. Each change whose
-raw interval leaves out none is profiled, which takes in every one a verdict flags.
+raw interval leaves out none is profiled, which takes in every one a verdict flags. A profile
+that fails, such as one whose samples the kernel dropped, fails the run only for a change its
+final verdict flags; for any other, swole says why it has none.
 
 The `bench --out` series use the native [fingerprint](#fingerprints), with `time (<host>)` for
 wall-clock time and `own time (<host>)` for self-timed benchmarks, both in `ns` a call. Each

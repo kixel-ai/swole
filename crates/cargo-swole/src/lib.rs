@@ -495,6 +495,7 @@ impl Job {
 	}
 
 	/// A new command that launches the job as its own does, but runs `program` in its place.
+	#[cfg(unix)]
 	pub(crate) fn command_running(&self, program: &Path) -> Command {
 		relaunch(&self.command, program.as_os_str())
 	}
