@@ -21,6 +21,8 @@ use super::{RTLD_NEXT, abort, dlsym, dlvsym, errno, set_errno};
 unsafe extern "C" {
 	fn getpid() -> c_int;
 	fn fileno(stream: *mut c_void) -> c_int;
+	fn backtrace(buffer: *mut *mut c_void, size: c_int) -> c_int;
+	fn getauxval(kind: usize) -> usize;
 	// The original x86-64 glibc entry point also works before fstat@GLIBC_2.33.
 	fn __fxstat(version: c_int, fd: c_int, stat: *mut StatBuf) -> c_int;
 	fn fstatfs(fd: c_int, stat: *mut [i64; 15]) -> c_int;
@@ -92,6 +94,8 @@ const O_CREAT: c_int = 0o100;
 const O_TRUNC: c_int = 0o1000;
 const O_CLOEXEC: c_int = 0o2000000;
 const PATH_MAX: usize = 4096;
+const AT_ENTRY: usize = 9;
+const QUOTA_FRAMES: usize = 16;
 
 /// Each call this library records, by its position in [`NAMES`].
 #[derive(Clone, Copy)]
@@ -375,6 +379,38 @@ fn decimal(mut n: u32, digits: &mut [u8; 10]) -> &[u8] {
 	digits.get(i..).unwrap_or_default()
 }
 
+/// Callers of a possible std quota probe, as offsets from the executable's entry point.
+/// The runner can recognize the probe even though the syscall itself also reads metadata.
+fn quota_stack<'a>(path: &[u8], call: Call, stack: &'a mut [u8; QUOTA_FRAMES * 16]) -> Option<&'a [u8]> {
+	let open = matches!(call, Call::Open | Call::Openat);
+	let quota = open && path == b"/proc/self/cgroup"
+		|| path.starts_with(b"/sys/fs/cgroup/")
+			&& (open && path.ends_with(b"/cpu.max")
+				|| matches!(call, Call::Stat | Call::Statx) && path.ends_with(b"/cgroup.controllers"));
+	if MEASURING.load(Relaxed) || !quota {
+		return None;
+	}
+	// SAFETY: the constructor sets the trace directory before any other thread runs.
+	if unsafe { (*OUT.0.get())[0] } == 0 {
+		return None;
+	}
+	let mut callers = [core::ptr::null_mut(); QUOTA_FRAMES];
+	// SAFETY: AT_ENTRY is an auxiliary vector key, and callers has room for the requested frames.
+	let (entry, count) = unsafe { (getauxval(AT_ENTRY), backtrace(callers.as_mut_ptr(), callers.len() as c_int)) };
+	if entry == 0 || count <= 0 {
+		return None;
+	}
+	let stack = stack.get_mut(..count as usize * 16)?;
+	for (frame, caller) in stack.chunks_exact_mut(16).zip(callers) {
+		// A return address is just past its call instruction.
+		let offset = (caller as u64).wrapping_sub(1).wrapping_sub(entry as u64);
+		for (digit, shift) in frame.iter_mut().zip((0..16).rev()) {
+			*digit = hex((offset >> (shift * 4)) as u8 & 15);
+		}
+	}
+	Some(stack)
+}
+
 /// Records `call`'s read of `path`, relative to `dir` when not absolute: the process's working
 /// directory for [`AT_FDCWD`], or the directory open as `dir`, so every recorded path is absolute.
 ///
@@ -395,7 +431,9 @@ unsafe fn read_open(
 	detail: &[u8],
 	extra: &[&[u8]],
 ) {
-	let record = |subject: &[&[u8]]| record_in(MEASURING.load(Relaxed), call, result, flags, subject, detail, extra);
+	let record = |subject: &[&[u8]], detail: &[u8]| {
+		record_in(MEASURING.load(Relaxed), call, result, flags, subject, detail, extra)
+	};
 	if path.is_null() {
 		return;
 	}
@@ -403,7 +441,9 @@ unsafe fn read_open(
 	let path = unsafe { bytes(path) };
 	let mut buf = [0u8; PATH_MAX];
 	if path.first() == Some(&b'/') {
-		return record(&[path]);
+		let mut stack = [0; QUOTA_FRAMES * 16];
+		let detail = quota_stack(path, call, &mut stack).unwrap_or(detail);
+		return record(&[path], detail);
 	}
 	let base: &[u8] = if dir == AT_FDCWD {
 		let getcwd = real_getcwd();
@@ -417,7 +457,7 @@ unsafe fn read_open(
 	} else {
 		fd_path(dir, &mut buf).unwrap_or(b"?")
 	};
-	record(&[base, b"/", path])
+	record(&[base, b"/", path], detail)
 }
 
 /// What a read's call found: the error it failed with, `errno` as it returned, or 0.
@@ -552,6 +592,14 @@ pub fn init() {
 		super::refuse(b"swole preload: SWOLE_INPUTS names a directory too long to write in\n\0");
 	}
 	copy(out, dir);
+	// glibc loads its unwinder on the first backtrace. Do that before the heap meter opens
+	// a setup window, so it doesn't charge the loader's allocation to the benchmark.
+	#[cfg(heap)]
+	{
+		let mut frame = core::ptr::null_mut();
+		// SAFETY: backtrace has room for one frame.
+		unsafe { backtrace(&mut frame, 1) };
+	}
 }
 
 // Environment lookups: a variable's name, and whether it was set, with its value's hash, taken at
@@ -954,9 +1002,10 @@ fn hex(nibble: u8) -> u8 {
 ///
 /// Each line is the phase, the call, what it returned (whether a variable was set, or the error a
 /// path's call failed with, or 0), the call's flags or mode (`open`'s `O_*`, `fstatat`'s
-/// `AT_*`, `access`'s), the subject, and any detail. A `window` line before the last says the
-/// harness measured a call. Readable opens append the resolved path and either the identity
-/// (device, inode, size, mtime and ctime in fixed-width hex), path, pseudo, or unknown.
+/// `AT_*`, `access`'s), the subject, and any detail. A possible CPU quota probe includes its
+/// callers as 16 hex digits per frame. Readable opens append the resolved path and either the
+/// identity (device, inode, size, mtime and ctime in fixed-width hex), path, pseudo, or unknown.
+/// A `window` line says the harness measured a call.
 /// A trace that did not fit ends `full` instead of `end`.
 extern "C" fn flush() {
 	// SAFETY: written only by the constructor.

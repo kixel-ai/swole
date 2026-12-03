@@ -30,6 +30,10 @@ pub struct Trace {
 	pub files: BTreeSet<String>,
 	/// Open-time observations indexed by the entry kept in the human-readable file list.
 	pub(crate) opened: BTreeMap<String, BTreeSet<Opened>>,
+	/// Each stack seen at a possible cgroup quota probe, encoded as executable-relative addresses.
+	pub quota_callers: BTreeMap<String, BTreeSet<Option<String>>>,
+	/// Callers that read the process's cgroup membership, kept out of the reported file inputs.
+	pub cgroup_callers: BTreeSet<Option<String>>,
 	/// Each read a measured call made, as a run that fails names it.
 	pub measured: BTreeSet<String>,
 	/// The value each process that measured first read each variable with, which the merged
@@ -377,12 +381,22 @@ impl Trace {
 						.or_insert_with(|| BTreeSet::from([value.clone()]));
 					self.env.entry(subject).or_default().insert(value);
 				}
+			} else if Path::new(&subject) == Path::new("/proc/self/cgroup")
+				|| Path::new(&subject) == Path::new("/proc/thread-self/cgroup")
+			{
+				let quota = subject == "/proc/self/cgroup" && matches!(call, "open" | "openat");
+				self.cgroup_callers.insert(detail.filter(|_| quota));
 			} else if !own(&subject) {
 				let mut entry = format!("{call} {result} {subject}");
-				match detail {
-					Some(target) if call.starts_with("readlink") => entry += &format!(" -> {target}"),
-					Some(mode) if !mode.is_empty() => entry += &format!(" mode={mode}"),
-					_ => {}
+				let quota = subject.starts_with("/sys/fs/cgroup/")
+					&& (matches!(call, "open" | "openat") && subject.ends_with("/cpu.max")
+						|| matches!(call, "stat" | "statx") && subject.ends_with("/cgroup.controllers"));
+				if !quota {
+					match &detail {
+						Some(target) if call.starts_with("readlink") => entry += &format!(" -> {target}"),
+						Some(mode) if !mode.is_empty() => entry += &format!(" mode={mode}"),
+						_ => {}
+					}
 				}
 				let flags: i32 = flags
 					.parse()
@@ -390,8 +404,12 @@ impl Trace {
 				if flags != 0 {
 					entry += &format!(" flags={flags:#x}");
 				}
-				if let Some(opened) = observation {
+				// A quota probe's file names the launch's scope; reuse verifies it per scope instead.
+				if let Some(opened) = observation.filter(|_| !quota) {
 					self.opened.entry(entry.clone()).or_default().insert(opened);
+				}
+				if quota {
+					self.quota_callers.entry(entry.clone()).or_default().insert(detail);
 				}
 				self.files.insert(entry);
 			}
@@ -476,6 +494,13 @@ impl Trace {
 					open
 				}));
 		}
+		for (entry, callers) in &other.quota_callers {
+			self.quota_callers
+				.entry(entry.clone())
+				.or_default()
+				.extend(callers.iter().cloned());
+		}
+		self.cgroup_callers.extend(other.cgroup_callers.iter().cloned());
 		self.processes = self.processes.max(other.processes);
 	}
 
@@ -1084,8 +1109,8 @@ mod tests {
 		assert!(trace.files.iter().any(|line| line.starts_with("readlink 0 /proc/self")));
 		// A relative link target into the store is dropped as an absolute one is.
 		assert_eq!(
-			host("setup readlink 0 0 /etc/static ../nix/store/abc-etc/etc\n"),
-			host("setup readlink 0 0 /etc/static /nix/store/abc-etc/etc\n")
+			host("setup readlink 0 0 /cfg/static ../nix/store/abc-etc/etc\n"),
+			host("setup readlink 0 0 /cfg/static /nix/store/abc-etc/etc\n")
 		);
 	}
 
@@ -1237,6 +1262,47 @@ mod tests {
 		assert!(Trace::default().parse("setup getenv 0 0 A\n").is_err());
 		assert!(Trace::default().parse("setup getenv 0 0 A\nfull\n").is_err());
 		assert!(Trace::default().parse("setup getenv\nend\n").is_err());
+	}
+
+	#[test]
+	fn keeps_allocation_pass_caller_evidence_of_a_possible_quota_probe() {
+		let path = "/sys/fs/cgroup/bench.scope/cgroup.controllers";
+		let unwind = "0000000000000042";
+		let mut trace = Trace::default();
+		trace
+			.parse(&format!(
+				"setup open 0 0 /proc/self/cgroup {unwind}\nsetup statx 0 0 {path} {unwind}\nend\n"
+			))
+			.unwrap();
+		let mut direct = Trace::default();
+		direct
+			.parse(&format!(
+				"setup open 0 0 /proc/self/cgroup\nsetup statx 0 0 {path}\nend\n"
+			))
+			.unwrap();
+		trace.extend_observations(&direct, None);
+		let entry = format!("statx 0 {path}");
+		assert_eq!(trace.files, BTreeSet::from([entry.clone()]));
+		assert_eq!(
+			trace.quota_callers[&entry],
+			BTreeSet::from([None, Some(unwind.to_owned())])
+		);
+		assert_eq!(trace.cgroup_callers, BTreeSet::from([None, Some(unwind.to_owned())]));
+	}
+
+	#[test]
+	fn leaves_a_quota_probes_open_to_its_scoped_check() {
+		// The scope's path differs in each launch, so a pathname check would never reuse it.
+		let path = "/sys/fs/cgroup/bench.scope/cpu.max";
+		let mut trace = Trace::default();
+		trace
+			.parse(&format!("setup open 0 0 {path} 0000000000000042 {path} pseudo\nend\n"))
+			.unwrap();
+		assert!(trace.opened.is_empty());
+		assert_eq!(
+			trace.quota_callers[&format!("open 0 {path}")],
+			BTreeSet::from([Some("0000000000000042".to_owned())])
+		);
 	}
 
 	#[test]
