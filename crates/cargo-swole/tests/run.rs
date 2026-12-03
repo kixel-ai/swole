@@ -2335,7 +2335,8 @@ fn reuse_command(repo: &Path, cache: &Path, mode: &str, args: &[&str], names: &[
 		.args(["--", "--bench", "e", "--bench", "more"])
 		.current_dir(repo)
 		.env("XDG_CACHE_HOME", cache)
-		.env("CARGO_TARGET_DIR", common::tmpdir().join("reuse-target"))
+		// Other fixtures build the same package and target names while this one measures.
+		.env("CARGO_TARGET_DIR", repo.join("target"))
 		.env("CARGO_NET_OFFLINE", "true")
 		.env_remove("GITHUB_STEP_SUMMARY")
 		.env_remove("GLIBC_TUNABLES");
