@@ -31,18 +31,25 @@ The witness undercuts both the README and the floor design below:
 
 Decided 2026-12-01 (maintainer, /quest-run, [decision](https://github.com/kixel-ai/swole/pull/96#issuecomment-7324544121)): ✅ outcome first: commit to the Goal (byte-identical executables flag nothing, and a known slowdown is flagged, verified on a GitHub-hosted runner), find and fix the bias's cause, and add noise floors only for the noise that remains (rejected: noise floors as planned; noise floors measured across both paths).
 
+Decided 2026-12-03 (maintainer, /quest-run, [decision](https://github.com/kixel-ai/swole/pull/96#issuecomment-7370674937)):
+
+- ✅ `bench --report` adds the timing verdict alongside the raw interval, exercised on unchanged and slowed cases through the hosted kodecs Nightly reader (rejected: redefine the interval).
+- ✅ Control the chance of any false timing flag across the whole 39-case suite: keep the zero-flag A/A check and inject a slowdown just above the resulting detection cutoff (rejected: per-case threshold allowing some false flags).
+
 ### Implementation
 
 1. Reproduce the witness and find its cause before choosing a fix. Swap the sides (time the head's executable from the base's path and the reverse) to tell a per-path bias from a per-role one, and say in the PR what moved it.
 2. Fix the cause. If the change is in how each side launches, apply it the same way to `quick`'s and `sim`'s launches only where it changes nothing they promise: `sim`'s counts stay bit-exact under its existing padding and fingerprint.
 3. Where noise still remains after the fix, add the A/A floors with the recommendations below, timing the A/A pair with the same launch differences a base and head have.
-4. Prove it with a test that fails today. A fixture with byte-identical sides must report no change, and a fixture with an injected slowdown must report it.
-5. Verify on a GitHub-hosted runner. swole is public and nothing waits on this run, so a `workflow_dispatch` job may use one. On kodecs `main`, compare byte-identical kodecs-rtmp executables (all 39 cases, no flags), then inject a known slowdown into one `chunk_interleaving` case (that case flagged, the rest not). Inject a slowdown no larger than one the run's own interval or floor says it can tell. Record the swole revision, both run URLs, the injected size, and each case's interval or floor in the PR. Then post the revision and the run URLs on kodecs's bench-nightly quest, so kodecs can update its swole pin.
+4. Add the timing verdict (unchanged, faster, or slower) to `--report` beside each case's raw interval, which keeps its meaning. The verdict controls the chance of any false flag across every case a run compares, not per case, so a 39-case suite of byte-identical executables flags nothing; the detection cutoff this sets is reported per case.
+5. Prove it with a test that fails today. A fixture with byte-identical sides must report no change, and a fixture with an injected slowdown must report it.
+6. Verify on a GitHub-hosted runner. swole is public and nothing waits on this run, so a `workflow_dispatch` job may use one. On kodecs `main`, compare byte-identical kodecs-rtmp executables (all 39 cases, no flags), then inject a slowdown just above that case's reported detection cutoff into one `chunk_interleaving` case (that case flagged, the rest not). Read both runs' verdicts through the kodecs Nightly reader, not swole's table. Record the swole revision, both run URLs, the injected size, and each case's interval, cutoff, and verdict in the PR. Then post the revision and the run URLs on kodecs's bench-nightly quest, so kodecs can update its swole pin.
 
 Recommendations for the floors, if step 3 needs them:
 
-- Reuse `crates/cargo-swole/src/noise.rs`: its store, groups, lock, series key, and verdict take any measure's repeated draws. `bench` records each A/A run's paired ratio's spread as a group of its own, and judges a change by the larger of its interval and the floor.
-- Time the A/A pair with the existing `paired` machinery, once per benchmark with no floor yet and once more otherwise, for only the benchmarks that need it, as `quick` does.
+- Derive the floor from how far the median paired ratio of freshly launched A/A process pairs lands from 1.0, one deviation per pair. A spread of paired ratios within one pair of processes shares that pair's launch and layout, so it cannot see the noise the witness shows between processes.
+- Reuse `crates/cargo-swole/src/noise.rs`: its store, groups, lock, series key, and verdict take any measure's repeated draws. `bench` records each A/A pair's deviation as a draw, and judges a change by the larger of its interval and the floor, at the suite-wide false-flag rate above.
+- Launch each A/A pair with the existing `paired` machinery, as many pairs as the floor needs for a benchmark with no floor yet and one more otherwise, for only the benchmarks that need it, as `quick` does.
 - A GitHub-hosted runner starts with an empty `~/.cache/swole/noise`, and its CPU, and so its fingerprint, can differ between runs. A floor must hold on the run that learns it, not only on a host that kept one.
 - Annotate `bench`'s table and `--report` as `quick`'s are.
 
