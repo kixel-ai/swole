@@ -810,7 +810,11 @@ pub(crate) fn cache() -> Result<PathBuf, String> {
 		.or_else(|| cfg!(windows).then(|| std::env::var_os("LOCALAPPDATA")).flatten())
 		.map(PathBuf::from)
 		.or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".cache")))
-		.ok_or("neither XDG_CACHE_HOME nor HOME is set, so swole's cache has nowhere to go")?
+		.ok_or(if cfg!(windows) {
+			"none of XDG_CACHE_HOME, LOCALAPPDATA, or HOME is set, so swole's cache has nowhere to go"
+		} else {
+			"neither XDG_CACHE_HOME nor HOME is set, so swole's cache has nowhere to go"
+		})?
 		.join("swole");
 	std::fs::create_dir_all(&cache).map_err(|e| format!("cannot create {}: {e}", cache.display()))?;
 	let canonical = cache

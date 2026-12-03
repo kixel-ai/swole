@@ -34,17 +34,18 @@ const TRUSTED: [&str; 4] = [
 	"S-1-3-4",
 ];
 
-/// The directory to create a capture directory in: the user profile, which Windows manages
-/// for this account, or for an account run without one, as `runas /noprofile` does, `TEMP`
-/// once only this account and the system can replace it or what holds it.
+/// The directory to create a capture directory in, resolved, so no link on the way can lead
+/// elsewhere later: the user profile, which Windows manages for this account, or for an account
+/// run without one, as `runas /noprofile` does, `TEMP` once only this account and the system can
+/// replace it or what holds it.
 pub(crate) fn capture_parent() -> Result<PathBuf, String> {
 	choose(profile_directory(), std::env::temp_dir())
 }
 
 fn choose(profile: std::io::Result<PathBuf>, temp: PathBuf) -> Result<PathBuf, String> {
 	let missing = match profile {
-		Ok(profile) => match std::fs::metadata(&profile) {
-			Ok(meta) if meta.is_dir() => return Ok(profile),
+		Ok(profile) => match profile.canonicalize() {
+			Ok(real) if real.is_dir() => return Ok(real),
 			Ok(_) => {
 				return Err(format!(
 					"the Windows user profile {} is not a directory",
@@ -63,13 +64,13 @@ fn choose(profile: std::io::Result<PathBuf>, temp: PathBuf) -> Result<PathBuf, S
 	};
 	guarded(&temp).map_err(|e| {
 		format!("this account has no Windows user profile ({missing}), and TEMP cannot hold captured environments: {e}")
-	})?;
-	Ok(temp)
+	})
 }
 
-/// Fails unless only this account, its owner, and the system can rename, delete, or re-ACL
-/// `dir` or any directory holding it, so no other account can replace a directory created in it.
-fn guarded(dir: &Path) -> Result<(), String> {
+/// `dir` resolved, once only this account, its owner, and the system can rename, delete, or
+/// re-ACL it or any directory holding it, so no other account can replace a directory created
+/// in it.
+fn guarded(dir: &Path) -> Result<PathBuf, String> {
 	let dir = dir
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
@@ -85,7 +86,7 @@ fn guarded(dir: &Path) -> Result<(), String> {
 			}
 		})?;
 	}
-	Ok(())
+	Ok(dir)
 }
 
 /// Fails if an account besides `user` and the trusted ones owns `dir` or may replace it.
@@ -269,13 +270,17 @@ mod tests {
 		let scratch = scratch();
 		let temp = scratch.0.join("temp");
 		private_directory(&temp).unwrap();
-		guarded(&temp).unwrap();
+		let real = temp.canonicalize().unwrap();
+		assert_eq!(guarded(&temp).unwrap(), real);
 		let missing = std::io::Error::from_raw_os_error(2);
-		assert_eq!(choose(Err(missing), temp.clone()).unwrap(), temp);
+		assert_eq!(choose(Err(missing), temp.clone()).unwrap(), real);
 		// A profile path that does not exist is a profile never provisioned.
-		assert_eq!(choose(Ok(scratch.0.join("profile")), temp.clone()).unwrap(), temp);
+		assert_eq!(choose(Ok(scratch.0.join("profile")), temp.clone()).unwrap(), real);
 		// A provisioned profile wins over TEMP.
-		assert_eq!(choose(Ok(scratch.0.clone()), temp.clone()).unwrap(), scratch.0);
+		assert_eq!(
+			choose(Ok(scratch.0.clone()), temp.clone()).unwrap(),
+			scratch.0.canonicalize().unwrap()
+		);
 	}
 
 	#[test]

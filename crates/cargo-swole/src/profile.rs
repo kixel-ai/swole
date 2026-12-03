@@ -412,7 +412,6 @@ mod tests {
 
 	#[cfg(target_os = "linux")]
 	#[test]
-	#[cfg(target_os = "linux")]
 	fn resolves_its_own_functions_and_the_kernel() {
 		assert_eq!(marker(1), 3);
 		let ip = marker as *const () as u64;

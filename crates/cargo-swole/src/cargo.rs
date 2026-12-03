@@ -12,6 +12,7 @@
 //! benchmark in its own process rather than one child each.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -177,16 +178,12 @@ impl Scratch {
 		let parent = std::env::temp_dir();
 		#[cfg(windows)]
 		let parent = crate::windows::capture_parent()?;
-		let name = format!("swole-scratch-{}-{n}", std::process::id());
-		let dir = parent.join(&name);
+		let dir = parent.join(format!("swole-scratch-{}-{n}", std::process::id()));
 		// A directory already there may be another user's, so it is never reused.
 		#[cfg(unix)]
 		let created = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir);
 		#[cfg(windows)]
-		// CreateDirectoryW needs the extended-length spelling for a long path.
-		let created = parent
-			.canonicalize()
-			.and_then(|parent| crate::windows::private_directory(&parent.join(&name)));
+		let created = crate::windows::private_directory(&dir);
 		created.map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 		Ok(Self(dir))
 	}
@@ -1228,6 +1225,21 @@ fn sets_rustflags(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -
 	}))
 }
 
+/// The environment, by the names Cargo reads it by: on Windows, which matches a name in any case,
+/// each in upper case, so `Path` or a `cargo_home` is found as `PATH` and `CARGO_HOME`.
+fn variables(vars: impl Iterator<Item = (OsString, OsString)>) -> BTreeMap<String, String> {
+	vars.map(|(key, value)| {
+		let key = key.to_string_lossy();
+		let key = if cfg!(windows) {
+			key.to_uppercase()
+		} else {
+			key.into_owned()
+		};
+		(key, value.to_string_lossy().into_owned())
+	})
+	.collect()
+}
+
 /// What `program` prints on stdout for `args`, run in `dir`, looked up on `env`'s `PATH`.
 fn command(program: &Path, dir: &Path, env: &BTreeMap<String, String>, args: &[&str]) -> Result<String, String> {
 	let mut command = Command::new(program);
@@ -1277,9 +1289,7 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String>
 	let exe = exe.to_str().ok_or("swole's own path is not UTF-8")?;
 	// A launch's environment holds whatever secrets the caller exported, so it goes to a
 	// directory only this user can read, removed once read.
-	let env: BTreeMap<String, String> = std::env::vars_os()
-		.map(|(key, value)| (key.to_string_lossy().into_owned(), value.to_string_lossy().into_owned()))
-		.collect();
+	let env = variables(std::env::vars_os());
 	// Cargo would run a runner a config sets for the target instead of swole's, so any
 	// is refused before anything builds or runs.
 	if let Some(source) = configured_runner(dir, args, &env)? {
@@ -1511,6 +1521,18 @@ fn same_release(harness: Option<&str>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+	#[cfg(windows)]
+	#[test]
+	fn finds_a_variable_by_any_case_on_windows() {
+		let env = variables(
+			[("cargo_home", "home"), ("Path", "bin")]
+				.into_iter()
+				.map(|(key, value)| (key.into(), value.into())),
+		);
+		assert_eq!(env.get("CARGO_HOME").map(String::as_str), Some("home"));
+		assert_eq!(env.get("PATH").map(String::as_str), Some("bin"));
+	}
+
 	use super::*;
 
 	#[test]
