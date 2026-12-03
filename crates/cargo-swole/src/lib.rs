@@ -492,10 +492,15 @@ impl Launch {
 	pub(crate) fn new(command: &Command) -> Result<Self, String> {
 		use std::os::unix::fs::DirBuilderExt;
 		static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-		let target = executable(command)?;
-		let name = target
+		let program = executable(command)?;
+		let name = program
 			.file_name()
-			.ok_or_else(|| format!("{} names no file", target.display()))?;
+			.ok_or_else(|| format!("{} names no file", program.display()))?;
+		// Linking a symlink, such as Debian's `sh` to `dash`, would link the symlink itself,
+		// whose relative target then names a file beside the link that does not exist.
+		let target =
+			std::fs::canonicalize(&program).map_err(|e| format!("cannot resolve {}: {e}", program.display()))?;
+		noexec()?;
 		loop {
 			let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 			// A pid fits in 8 hex digits, so every link's path is as long.
@@ -535,7 +540,8 @@ impl Launch {
 		}
 	}
 
-	/// `command`, launched through the link or copy.
+	/// `command`, launched through the link or copy. Keeps no `pre_exec` hook `command` has, so
+	/// build it before adding one.
 	pub(crate) fn command(&self, command: &Command) -> Command {
 		relaunch(command, self.path.as_os_str())
 	}
@@ -546,6 +552,25 @@ impl Drop for Launch {
 		let _ = std::fs::remove_file(&self.path);
 		let _ = std::fs::remove_dir(&self.dir);
 	}
+}
+
+/// Fails when `/tmp` is mounted `noexec`, where no executable [`Launch`] places there can run.
+fn noexec() -> Result<(), String> {
+	#[cfg(target_os = "linux")]
+	{
+		let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+		// SAFETY: the path is a NUL-terminated literal and `stat` is written before it is read.
+		if unsafe { libc::statvfs(c"/tmp".as_ptr(), stat.as_mut_ptr()) } != 0 {
+			return Err(format!("cannot stat /tmp: {}", std::io::Error::last_os_error()));
+		}
+		// SAFETY: statvfs returned 0, so it filled `stat`.
+		if unsafe { stat.assume_init() }.f_flag & libc::ST_NOEXEC != 0 {
+			return Err(
+				"/tmp is mounted noexec, and `sim` launches each benchmark from there so its path is as long on every checkout".to_owned(),
+			);
+		}
+	}
+	Ok(())
 }
 
 /// The absolute path of the executable `command` launches: its program, beside its directory
@@ -2264,6 +2289,16 @@ mod tests {
 				.iter()
 				.all(|path| path.as_os_str().len() == paths[0].as_os_str().len())
 		);
+		let link = short.join("linked");
+		std::os::unix::fs::symlink("bench", &link).unwrap();
+		let launch = Launch::new(&Command::new(&link)).unwrap();
+		assert_eq!(launch.path.file_name().unwrap(), "linked");
+		assert!(!std::fs::symlink_metadata(&launch.path).unwrap().is_symlink());
+		assert_eq!(
+			launch.command(&Command::new(&link)).output().unwrap().stdout,
+			launch.path.as_os_str().as_encoded_bytes()
+		);
+		drop(launch);
 		let mut missing = Command::new("bench");
 		missing.env("PATH", "/nonexistent");
 		assert!(Launch::new(&missing).is_err());
