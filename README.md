@@ -488,7 +488,7 @@ old code's noise ages out. A floor is the largest spread seen among the groups t
 it shrinks only as old groups age out. Delete the file to learn again. `--report` records each
 benchmark's groups as `noise`, by measure: the `absolute` spread, the `mean_least` and
 `mean_most` of the counts that had it, and their `pairs`.
-`bench` judges its timing by its own paired intervals, and a `sim` or `bench` compare learns no
+`bench` judges its timing by [floors of its own](#timing-floors), and a `sim` compare learns no
 floors.
 
 ## Quick
@@ -640,8 +640,12 @@ once the interval around that median is tight, within about 2% either way, check
 samples and each doubling of them, but not before they have taken 100 ms, nor after they have taken
 3 s, nor with fewer than ten, and a benchmark whose first ten take a second stops there. It reports no interval: load that slows many samples in a row makes them no
 independent evidence of it, so one would look far tighter than a repeat run bears out. A target
-written with CodSpeed's crates fails the run: only a count measures those. The run's processes are neither padded nor shimmed for randomness or time, so their randomness,
-clock, and addresses are the host's own.
+written with CodSpeed's crates fails the run: only a count measures those. The run's timed
+processes are not shimmed for randomness or time, so their randomness, clock, and addresses are
+the host's own, but each one's arguments and environment are padded to 960 KiB with
+`SWOLE_PAD_00` to `_15`, as [a count's are](#paths-and-the-environment) (to less, which macOS's
+limit leaves room for), so a process starts its stack at the same alignment whatever path it
+runs from.
 
 `swole bench <base>` builds `<base>` in the worktree a compare keeps, then the working tree,
 and times each benchmark both have in two processes, the base's and the head's, alive together.
@@ -652,9 +656,11 @@ that drifts or recurs on a shared host biases neither side, and load common to b
 pair cancels in its ratio. Load that slows one side more than the other, such as a neighbor
 contending for memory against a memory-bound side, still widens the change's interval, which
 pairing cannot remove, only balance; the interval takes the ratios as independent, so a run
-that such load spans for long holds less than it says. Two processes of one build still differ by a few tenths of
-a percent, by where each lands in memory and on the CPU, which no interval holds: a change that
-small is one a pair of processes cannot tell. Each side's time is its own samples' median, and the change
+that such load spans for long holds less than it says. Two processes of one build still differ,
+by where each lands in memory and on the CPU, which no interval holds: unpadded, the path each
+ran from alone moved benchmarks of byte-identical executables by up to 9%, and padded, two
+processes still differ by a few tenths of a percent to a few percent, which their
+[noise floor](#timing-floors) measures. Each side's time is its own samples' median, and the change
 is the median of each pair's ratio, head over base, with a 95% confidence interval from the
 order statistics around it, whatever the ratios' distribution, printed as a Markdown
 table. The pairs stop once that interval leaves out no change or is within about 2% either way,
@@ -672,6 +678,33 @@ times its benchmarks as added or removed, and a side left with none of them time
 selector neither side has fails before either side builds.
 The base's worktree stays locked until the last benchmark is timed.
 
+### Timing floors
+
+A paired change's interval holds the noise of its own pair of processes, not how far two
+processes of the same code differ, so `swole bench <base>` learns that too, for each benchmark
+of this repository on this host's fingerprint. After it times a benchmark's base and head, it
+times the working tree's executable against itself in a fresh pair of processes (an A/A pair),
+launched, padded, pinned, and sampled exactly as the base and the head were: eight pairs for a
+benchmark with fewer kept, and one more for the rest. Each pair's median ratio is a deviation from
+no change, and a benchmark's floor is their root mean square about none, so a fixed offset
+between two processes counts as the noise it is. The newest 32 deviations of each benchmark are
+one file for each repository and fingerprint under `~/.cache/swole/noise`, as
+[quick's floors](#noise-floors) are; a run with an empty cache, as on a fresh CI runner, learns
+its floors from its own eight pairs.
+
+Each change has a verdict, `unchanged`, `slower`, or `faster`, beside its raw interval, which
+keeps its meaning. The verdict holds the chance that a run of byte-identical sides flags any of
+its benchmarks to 5%, which the benchmarks it compares split evenly (Bonferroni): with 39, each
+has 0.13%. A change is `slower` or `faster` only when both its interval at that significance
+leaves out no change and it strays past its floor's threshold, the deviation that a pair of
+identical sides passes with that chance, taking deviations as normal about none, so the change
+over the floor is Student's t with as many degrees of freedom as the floor has pairs. Each
+change's cutoff is the least slowdown its verdict flags with 80% power: the larger of the
+threshold and the interval's half-width, plus as far again as 80% of such pairs fall short of
+the change. A slowdown just past the threshold is flagged only about half the time. The table
+marks each change against its floor, `+3.21% (1.4× noise)` past it, a multiple of its threshold,
+or `(within noise)` inside it, and only a change past its floor ranks as moved.
+
 The `bench --out` series use the native [fingerprint](#fingerprints), with `time (<host>)` for
 wall-clock time and `own time (<host>)` for self-timed benchmarks, both in `ns` a call. Each
 timer kind and fingerprint gets its own Kixel Quest series. Pairing can cancel load common to both samples.
@@ -686,7 +719,7 @@ leaves out. Where the host has perf counters, `bench` times and counts on the sa
 each pass, each calling the benchmark as many times as a sample did and counting a deterministic
 stratified subset of up to 64 of those calls (the same calls in every pass and, for paired
 samples, on both sides), a counter's share of a call. Both the timing and counter processes run under the preload built to
-count the threads a process starts and nothing else (without 1 MiB stack padding), so their clock
+count the threads a process starts and nothing else (the counter processes unpadded), so their clock
 and randomness stay the host's while detecting even short-lived workers spawned and joined inside a
 timed sample or counter pass. Such a benchmark counts every thread, [as `quick`](#quick) counts a
 threaded one: its counter passes open counters every thread inherits, when its timed samples saw
@@ -1108,8 +1141,11 @@ counted several times, the `lower` and `upper` of its samples, for `sim` every
 another thread ran beside it, the `text_bytes` of the executable it ran in by side, for `quick`
 compares each measure's learned [noise floors](#noise-floors) as `noise`. In a `bench` report,
 each side's `time` is the duration it measured. The benchmark's `timers` object has `"wall"` or
-`"own"` for each measured side. Use `change` for the timing comparison and its interval, which
-are available when both sides use the same kind of timer. A benchmark
+`"own"` for each measured side. Use `change` for the timing comparison and its raw 95% interval,
+which are available when both sides use the same kind of timer, and its `verdict` and `cutoff`
+for whether it moved against its [floor](#timing-floors) (the cutoff is `null` for a benchmark
+whose pairs are too few for an interval at the run's significance), whose `deviation`, in logs,
+and `pairs` are its `noise`. A benchmark
 that declares its [throughput](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#throughput) has each count and its
 allocations' per byte or item beside it, such as `estimated cycles/byte` or `instructions:u/byte`,
 and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchmark that times itself, whose returned time is not wall clock:
@@ -1120,7 +1156,8 @@ and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchma
    "base":{"time":{"value":20.3,"unit":"ns"},"instructions:u":{"value":81.0,"unit":"events"},"user time":{"value":20.1,"unit":"ns"}},
    "head":{"time":{"value":19.2,"unit":"ns"},"instructions:u":{"value":77.0,"unit":"events"},"user time":{"value":19.0,"unit":"ns"}},
    "timers":{"base":"wall","head":"wall"},
-   "change":{"value":0.9458,"lower":0.9412,"upper":0.9501,"unit":"head/base"}}}}
+   "change":{"value":0.9458,"lower":0.9412,"upper":0.9501,"unit":"head/base","verdict":"faster","cutoff":1.0118},
+   "noise":{"deviation":0.0021,"pairs":9}}}}
 ```
 
 In a paired `bench` report, `fingerprint` and `host` describe the working tree's build.

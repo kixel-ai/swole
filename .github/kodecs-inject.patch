@@ -1,0 +1,70 @@
+diff --git a/kodecs-rtmp/benches/chunk_interleaving.rs b/kodecs-rtmp/benches/chunk_interleaving.rs
+index 18d73be..1c99e60 100644
+--- a/kodecs-rtmp/benches/chunk_interleaving.rs
++++ b/kodecs-rtmp/benches/chunk_interleaving.rs
+@@ -56,6 +56,8 @@ fn chunks() -> Vec<Chunks> {
+ 
+ /// A decoder holding `ids - 1` incomplete messages, and the hot message to decode.
+ struct Interleaved {
++	/// How long each call waits past its decode, for an injected slowdown.
++	extra: std::time::Duration,
+ 	decoder: ChunkDeserializer,
+ 	bytes: Vec<u8>,
+ 	length: usize,
+@@ -74,21 +76,52 @@ fn interleaved(case: Chunks) -> Interleaved {
+ 				.is_none()
+ 		);
+ 	}
+-	Interleaved {
++	let mut input = Interleaved {
++		extra: std::time::Duration::ZERO,
+ 		decoder,
+ 		bytes: message(2, case.length, case.chunk),
+ 		length: case.length,
+-	}
++	};
++	// A file `inject-slowdown` in the working directory, holding `<case> <fraction>`, slows that
++	// case by about the fraction, so byte-identical executables differ only where it exists.
++	if let Ok(inject) = std::fs::read_to_string("inject-slowdown")
++		&& let Some((name, fraction)) = inject.trim().split_once(' ')
++		&& name == case.to_string()
++	{
++		let fraction: f64 = fraction.parse().unwrap();
++		let mut calls: Vec<std::time::Duration> = (0..1001)
++			.map(|_| {
++				let start = std::time::Instant::now();
++				std::hint::black_box(decode(&mut input));
++				start.elapsed()
++			})
++			.collect();
++		calls.sort();
++		input.extra = calls[500].mul_f64(fraction);
++	}
++	input
+ }
+ 
+-#[bench(args = chunks(), setup = interleaved, bytes = |case: Chunks| case.length)]
+-fn rtmp_chunks(input: &mut Interleaved) -> kodecs_rtmp::messages::MessagePayload {
++fn decode(input: &mut Interleaved) -> kodecs_rtmp::messages::MessagePayload {
+ 	let payload = input.decoder.get_next_message(&input.bytes).unwrap().unwrap();
+ 	assert_eq!(payload.data.len(), input.length);
+ 	assert!(input.decoder.get_next_message(&[]).unwrap().is_none());
+ 	payload
+ }
+ 
++#[bench(args = chunks(), setup = interleaved, bytes = |case: Chunks| case.length)]
++fn rtmp_chunks(input: &mut Interleaved) -> kodecs_rtmp::messages::MessagePayload {
++	if input.extra.is_zero() {
++		return decode(input);
++	}
++	let payload = decode(input);
++	let until = std::time::Instant::now() + input.extra;
++	while std::time::Instant::now() < until {
++		std::hint::spin_loop();
++	}
++	payload
++}
++
+ mod rtmp_amf0 {
+ 	use swole::bench;
+ 

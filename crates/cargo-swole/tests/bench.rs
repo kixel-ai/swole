@@ -523,6 +523,20 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		assert!(row(name).contains('%'), "{}", row(name));
 	}
 	assert_eq!(report["benchmarks"][benchmark("own_to_own")]["change"]["value"], 2.0);
+	// Each paired change judged against the floor eight A/A pairs taught a cache that had none: a
+	// self-timed benchmark whose pairs never strayed flags any change, as its row says.
+	for name in ["work", "own_to_own"] {
+		let reported = &report["benchmarks"][benchmark(name)];
+		assert_eq!(reported["change"]["verdict"], "slower", "{reported}");
+		assert!(reported["change"]["cutoff"].as_f64().unwrap() >= 1.0, "{reported}");
+		assert_eq!(reported["noise"]["pairs"], 8, "{reported}");
+	}
+	assert_eq!(report["benchmarks"][benchmark("own_to_own")]["noise"]["deviation"], 0.0);
+	assert!(
+		row("own_to_own").contains("(no noise observed)"),
+		"{}",
+		row("own_to_own")
+	);
 	for (name, side, state) in [("own_gone", "base", "removed"), ("own_new", "head", "added")] {
 		let reported = &report["benchmarks"][benchmark(name)];
 		assert_eq!(reported["timers"], serde_json::json!({side: "own"}));
@@ -572,12 +586,14 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	);
 	assert!(row("gone").contains("| removed |"), "{table}");
 	assert!(row("new").contains("| added |"), "{table}");
-	// `+NN.NN%`, then its interval.
+	// `+NN.NN%` and how it compares with its floor, then its interval.
 	let change: f64 = row("work")
 		.split('|')
 		.nth(4)
 		.unwrap()
-		.trim()
+		.split_whitespace()
+		.next()
+		.unwrap()
 		.trim_end_matches('%')
 		.parse()
 		.unwrap();

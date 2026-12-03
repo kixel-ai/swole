@@ -70,6 +70,7 @@ mod reuse;
 mod scaling;
 mod sites;
 mod test;
+mod timing;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -1552,17 +1553,18 @@ fn launch(env: &BTreeMap<OsString, OsString>, args: &[&OsStr]) -> usize {
 	strings + 8 * (args.len() + env.len())
 }
 
-/// Adds [`PADS`] variables to `env`, sized so the job's arguments and environment take
-/// [`LAUNCH`] bytes, so its initial stack, and every address a count could depend on, sits at the
-/// same place however long the checkout's path is or however large the host's environment.
-fn pad(env: &mut BTreeMap<OsString, OsString>, args: &[&OsStr]) -> Result<(), String> {
+/// Adds [`PADS`] variables to `env`, sized so the job's arguments and environment take `size`
+/// bytes, [`LAUNCH`] for a count, so its initial stack, and every address a count could depend on,
+/// sits at the same place however long the checkout's path is or however large the host's
+/// environment.
+fn pad(env: &mut BTreeMap<OsString, OsString>, args: &[&OsStr], size: usize) -> Result<(), String> {
 	use std::os::unix::ffi::OsStrExt;
 	env.retain(|key, _| !key.as_bytes().starts_with(PAD.as_bytes()));
 	let name = |i: usize| format!("{PAD}{i:02}");
 	// Each variable's name, `=`, NUL, and pointer.
 	let used = launch(env, args) + (0..PADS).map(|i| name(i).len() + 2 + 8).sum::<usize>();
-	let fill = LAUNCH.checked_sub(used).ok_or(format!(
-		"its arguments and environment take {used} bytes, more than the {LAUNCH} swole pads every job's to"
+	let fill = size.checked_sub(used).ok_or(format!(
+		"its arguments and environment take {used} bytes, more than the {size} swole pads every job's to"
 	))?;
 	for i in 0..PADS {
 		let size = fill / PADS + usize::from(i < fill % PADS);
@@ -1637,6 +1639,18 @@ const PRELOAD: &str = if cfg!(target_os = "macos") {
 	"LD_PRELOAD"
 };
 
+/// The whole environment `command` launches with: this process's, as `command` changes it.
+fn launched(command: &Command) -> BTreeMap<OsString, OsString> {
+	let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+	for (key, value) in command.get_envs() {
+		match value {
+			Some(value) => env.insert(key.to_owned(), value.to_owned()),
+			None => env.remove(key),
+		};
+	}
+	env
+}
+
 /// The whole environment `command` launches with, with `preload` first in `LD_PRELOAD`, and when
 /// `padded`, padded to [`LAUNCH`] bytes so a counted process starts at the same stack address.
 pub(crate) fn environment(
@@ -1645,13 +1659,7 @@ pub(crate) fn environment(
 	label: &str,
 	padded: bool,
 ) -> Result<BTreeMap<OsString, OsString>, String> {
-	let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-	for (key, value) in command.get_envs() {
-		match value {
-			Some(value) => env.insert(key.to_owned(), value.to_owned()),
-			None => env.remove(key),
-		};
-	}
+	let mut env = launched(command);
 	// First, so its randomness and clock stand in front of any other preload's.
 	let mut preloads = preload.as_os_str().to_owned();
 	if let Some(others) = env.get(OsStr::new(PRELOAD)).filter(|others| !others.is_empty()) {
@@ -1672,7 +1680,7 @@ pub(crate) fn environment(
 		let args: Vec<&OsStr> = std::iter::once(command.get_program())
 			.chain(command.get_args())
 			.collect();
-		pad(&mut env, &args).map_err(|err| format!("{label}: {err}"))?;
+		pad(&mut env, &args, LAUNCH).map_err(|err| format!("{label}: {err}"))?;
 	}
 	Ok(env)
 }
@@ -2114,13 +2122,13 @@ mod tests {
 			("CARGO_MANIFEST_DIR", "/a/much/longer/checkout/rs/net"),
 			("GITHUB_REF", "refs/heads/kixel-bisect/1/abc"),
 		]);
-		pad(&mut short, &[OsStr::new("/a/bench"), OsStr::new("--bench")]).unwrap();
-		pad(&mut long, &[OsStr::new("/a/much/longer/checkout/bench")]).unwrap();
+		pad(&mut short, &[OsStr::new("/a/bench"), OsStr::new("--bench")], LAUNCH).unwrap();
+		pad(&mut long, &[OsStr::new("/a/much/longer/checkout/bench")], LAUNCH).unwrap();
 		assert_eq!(launch(&short, &[OsStr::new("/a/bench"), OsStr::new("--bench")]), LAUNCH);
 		assert_eq!(launch(&long, &[OsStr::new("/a/much/longer/checkout/bench")]), LAUNCH);
 		assert_eq!(short.len(), 1 + PADS);
 		let mut huge = env(&[("BIG", &"x".repeat(LAUNCH))]);
-		assert!(pad(&mut huge, &[OsStr::new("/a/bench")]).is_err());
+		assert!(pad(&mut huge, &[OsStr::new("/a/bench")], LAUNCH).is_err());
 	}
 
 	#[test]
