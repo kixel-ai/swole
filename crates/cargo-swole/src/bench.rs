@@ -670,9 +670,6 @@ fn narrow(
 	true
 }
 
-/// The interval Windows charges a process's CPU time in by default, in nanoseconds.
-const WINDOWS_TICK_NS: u128 = 15_625_000;
-
 /// What the process used over `samples`, each a call's share of its sample's, user and system
 /// time sampled within the least and most one sample used, since the tick splits a sample's CPU
 /// time between them, leaving out a sample that used none of one, which the tick's split gives a
@@ -724,13 +721,9 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 		measure.spread = Some((per(least).min(measure.value), per(most).max(measure.value)));
 	}
 	measures.extend(crate::diagnose::kernel_share(pairs));
-	// Windows charges CPU time a clock tick at a time, so a sample shorter than one may show none
-	// or a whole tick, and how busy it kept the CPUs is not known.
-	if total.windows.is_some()
-		&& windows
-			.as_ref()
-			.is_some_and(|windows| windows.iter().any(|&(_, window)| window < WINDOWS_TICK_NS))
-	{
+	// Windows charges CPU time a whole clock tick at a time, so a sample may show one more or one
+	// fewer than it used, and how busy it kept the CPUs is not known.
+	if total.windows.is_some() {
 		windows = None;
 	}
 	// Over the harness's own wall clock, which none of swole's requests and replies add to.
@@ -2283,8 +2276,8 @@ mod tests {
 	}
 
 	#[test]
-	fn leaves_out_how_busy_windows_kept_the_cpus_below_a_tick() {
-		let sample = |windows, window| Sample {
+	fn leaves_out_how_busy_windows_kept_the_cpus() {
+		let sample = |windows| Sample {
 			nanos: 1,
 			wall: Duration::from_millis(1),
 			usage: Some(perf::Usage {
@@ -2292,17 +2285,14 @@ mod tests {
 				windows,
 				..Default::default()
 			}),
-			window: Some(window),
+			window: Some(Duration::from_millis(16)),
 			recorded: Vec::new(),
 		};
 		let busy = |samples: &[Sample]| usage(samples.iter(), 1).unwrap().iter().any(|m| m.name == "CPUs busy");
-		let tick = Duration::from_nanos(WINDOWS_TICK_NS as u64);
-		let short = tick - Duration::from_nanos(1);
-		// A tick charged to a sample shorter than it would say more than one CPU was busy.
-		assert!(!busy(&[sample(Some((0, 0)), tick), sample(Some((0, 0)), short)]));
-		assert!(busy(&[sample(Some((0, 0)), tick), sample(Some((0, 0)), tick)]));
-		// getrusage's accounting splits its tick by what ran, so a short sample still resolves.
-		assert!(busy(&[sample(None, short)]));
+		// A sample a tick long may be charged two, which would say two CPUs were busy.
+		assert!(!busy(&[sample(Some((0, 0)))]));
+		// getrusage's accounting splits its tick by what ran, so a sample's share resolves.
+		assert!(busy(&[sample(None)]));
 	}
 
 	#[test]

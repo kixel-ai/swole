@@ -827,23 +827,7 @@ pub(crate) fn cache() -> Result<PathBuf, String> {
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", cache.display()))?;
 	#[cfg(windows)]
-	{
-		// Git and build scripts need a DOS or UNC path. Check the conversion still names the
-		// same directory (verbatim components can have different Win32 semantics).
-		let raw = canonical.to_str().ok_or("the cache path is not UTF-8")?;
-		let ordinary = if let Some(share) = raw.strip_prefix(r"\\?\UNC\") {
-			PathBuf::from(format!(r"\\{share}"))
-		} else {
-			PathBuf::from(raw.strip_prefix(r"\\?\").unwrap_or(raw))
-		};
-		if !ordinary.is_absolute() || ordinary.canonicalize().as_ref().ok() != Some(&canonical) {
-			return Err(format!(
-				"{} cannot be represented as a Windows cache path for Git and Cargo",
-				canonical.display()
-			));
-		}
-		Ok(ordinary)
-	}
+	return windows::ordinary(&canonical);
 	#[cfg(not(windows))]
 	Ok(canonical)
 }

@@ -173,19 +173,30 @@ pub(crate) struct Scratch(pub(crate) PathBuf);
 impl Scratch {
 	pub(crate) fn create() -> Result<Self, String> {
 		static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-		let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		#[cfg(unix)]
 		let parent = std::env::temp_dir();
 		#[cfg(windows)]
 		let parent = crate::windows::capture_parent()?;
-		let dir = parent.join(format!("swole-scratch-{}-{n}", std::process::id()));
-		// A directory already there may be another user's, so it is never reused.
-		#[cfg(unix)]
-		let created = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir);
-		#[cfg(windows)]
-		let created = crate::windows::private_directory(&dir);
-		created.map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-		Ok(Self(dir))
+		// A directory already there may be another user's, or one a killed run left to a process
+		// whose ID this one now has, so it is never reused, and the next name is tried instead.
+		let mut last = PathBuf::new();
+		for _ in 0..64 {
+			let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			let dir = parent.join(format!("swole-scratch-{}-{n}", std::process::id()));
+			#[cfg(unix)]
+			let created = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir);
+			#[cfg(windows)]
+			let created = crate::windows::private_directory(&dir);
+			match created {
+				Ok(()) => return Ok(Self(dir)),
+				Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = dir,
+				Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
+			}
+		}
+		Err(format!(
+			"cannot create a scratch directory: 64 names, up to {}, already exist",
+			last.display()
+		))
 	}
 }
 

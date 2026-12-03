@@ -6,7 +6,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::{
-	Foundation::{ERROR_INSUFFICIENT_BUFFER, GENERIC_ALL, HANDLE, LocalFree},
+	Foundation::{ERROR_INSUFFICIENT_BUFFER, GENERIC_ALL, GENERIC_WRITE, HANDLE, LocalFree},
 	Security::{
 		ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
 		Authorization::{
@@ -16,7 +16,9 @@ use windows_sys::Win32::{
 		DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation, INHERIT_ONLY_ACE, OWNER_SECURITY_INFORMATION, PSID,
 		SECURITY_ATTRIBUTES, TOKEN_USER, TokenUser,
 	},
-	Storage::FileSystem::{CreateDirectoryW, DELETE, FILE_DELETE_CHILD, WRITE_DAC, WRITE_OWNER},
+	Storage::FileSystem::{
+		CreateDirectoryW, DELETE, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, WRITE_DAC, WRITE_OWNER,
+	},
 	System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
 	UI::Shell::GetUserProfileDirectoryW,
 };
@@ -35,17 +37,41 @@ const TRUSTED: [&str; 4] = [
 ];
 
 /// The directory to create a capture directory in, resolved, so no link on the way can lead
-/// elsewhere later: the user profile, which Windows manages for this account, or for an account
-/// run without one, as `runas /noprofile` does, `TEMP` once only this account and the system can
-/// replace it or what holds it.
+/// elsewhere later, as a DOS or UNC path, which build scripts a probe compiles there need: the
+/// user profile, which Windows manages for this account, or for an account run without one, as
+/// `runas /noprofile` does, `TEMP`, either once only this account and the system can replace it
+/// or what holds it.
 pub(crate) fn capture_parent() -> Result<PathBuf, String> {
-	choose(profile_directory(), std::env::temp_dir())
+	ordinary(&choose(profile_directory(), std::env::temp_dir())?)
+}
+
+/// `canonical`, a verbatim path, as the DOS or UNC path Git and build scripts need, once it
+/// still names the same directory, since verbatim components can have other Win32 semantics.
+pub(crate) fn ordinary(canonical: &Path) -> Result<PathBuf, String> {
+	let raw = canonical
+		.to_str()
+		.ok_or_else(|| format!("{} is not UTF-8", canonical.display()))?;
+	let ordinary = if let Some(share) = raw.strip_prefix(r"\\?\UNC\") {
+		PathBuf::from(format!(r"\\{share}"))
+	} else {
+		PathBuf::from(raw.strip_prefix(r"\\?\").unwrap_or(raw))
+	};
+	if !ordinary.is_absolute() || ordinary.canonicalize().ok().as_deref() != Some(canonical) {
+		return Err(format!(
+			"{} cannot be named by a DOS or UNC path for Git and Cargo",
+			canonical.display()
+		));
+	}
+	Ok(ordinary)
 }
 
 fn choose(profile: std::io::Result<PathBuf>, temp: PathBuf) -> Result<PathBuf, String> {
 	let missing = match profile {
 		Ok(profile) => match profile.canonicalize() {
-			Ok(real) if real.is_dir() => return Ok(real),
+			Ok(real) if real.is_dir() => {
+				return guarded(&real)
+					.map_err(|e| format!("the Windows user profile cannot hold captured environments: {e}"));
+			}
 			Ok(_) => {
 				return Err(format!(
 					"the Windows user profile {} is not a directory",
@@ -78,7 +104,7 @@ fn guarded(dir: &Path) -> Result<PathBuf, String> {
 	for (i, ancestor) in dir.ancestors().enumerate() {
 		// A volume's root cannot be renamed, so deleting it replaces nothing.
 		let root = ancestor.parent().is_none();
-		replaceable(ancestor, &user, root).map_err(|e| {
+		replaceable(ancestor, &user, root, i == 0).map_err(|e| {
 			if i == 0 {
 				e
 			} else {
@@ -89,8 +115,10 @@ fn guarded(dir: &Path) -> Result<PathBuf, String> {
 	Ok(dir)
 }
 
-/// Fails if an account besides `user` and the trusted ones owns `dir` or may replace it.
-fn replaceable(dir: &Path, user: &str, root: bool) -> Result<(), String> {
+/// Fails if an account besides `user` and the trusted ones owns `dir` or may replace it, or,
+/// when it is the `leaf` a capture directory is created in, may make it a mount point, which
+/// writing its data or attributes allows once it is empty. A directory holding another never is.
+fn replaceable(dir: &Path, user: &str, root: bool, leaf: bool) -> Result<(), String> {
 	let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
 	let mut owner: PSID = std::ptr::null_mut();
 	let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -131,6 +159,9 @@ fn replaceable(dir: &Path, user: &str, root: bool) -> Result<(), String> {
 		let mut rights = WRITE_DAC | WRITE_OWNER | FILE_DELETE_CHILD | GENERIC_ALL;
 		if !root {
 			rights |= DELETE;
+		}
+		if leaf {
+			rights |= FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | GENERIC_WRITE;
 		}
 		// SAFETY: the DACL is a valid ACL in the descriptor.
 		let count = unsafe { (*dacl).AceCount };
@@ -304,6 +335,11 @@ mod tests {
 			err.contains("S-1-1-0 may replace") && err.contains("and holds"),
 			"{err}"
 		);
+		// Everyone may make an empty TEMP a mount point to a directory it controls.
+		let redirectable = scratch.0.join("redirectable");
+		directory(&redirectable, windows_sys::w!("D:P(A;OICI;FA;;;OW)(A;;0x100;;;WD)")).unwrap();
+		let err = guarded(&redirectable).unwrap_err();
+		assert!(err.contains("S-1-1-0 may replace"), "{err}");
 		// A null DACL grants every account everything.
 		let open = scratch.0.join("open");
 		directory(&open, windows_sys::w!("D:NO_ACCESS_CONTROL")).unwrap();
