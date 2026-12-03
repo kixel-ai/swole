@@ -520,9 +520,8 @@ impl Launch {
 						std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::PermissionDenied
 					) =>
 				{
-					std::fs::copy(&target, &launch.path).map_err(|e| {
-						format!("cannot copy {} to {}: {e}", target.display(), launch.path.display())
-					})?;
+					std::fs::copy(&target, &launch.path)
+						.map_err(|e| format!("cannot copy {} to {}: {e}", target.display(), launch.path.display()))?;
 				}
 				Err(e) => {
 					return Err(format!(
