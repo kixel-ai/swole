@@ -800,9 +800,15 @@ pub mod __private {
 		/// Its name before any argument: the file, the module path within the crate, then
 		/// the function, as CodSpeed's crates name theirs by file, group, and function.
 		pub(crate) fn base(&self) -> String {
+			// `file!()` separates with `\` on Windows, and a name is the same on every host.
+			let file = if cfg!(windows) {
+				std::borrow::Cow::Owned(self.file.replace('\\', "/"))
+			} else {
+				std::borrow::Cow::Borrowed(self.file)
+			};
 			match self.module.split_once("::") {
-				Some((_, path)) => format!("{}::{path}::{}", self.file, self.name),
-				None => format!("{}::{}", self.file, self.name),
+				Some((_, path)) => format!("{file}::{path}::{}", self.name),
+				None => format!("{file}::{}", self.name),
 			}
 		}
 	}
@@ -1682,6 +1688,16 @@ mod tests {
 				"benches/a.rs::top",
 			]
 		);
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn names_a_windows_file_with_forward_slashes() {
+		let bench = Bench {
+			file: "benches\\a.rs",
+			..bench("a", "f")
+		};
+		assert_eq!(bench.base(), "benches/a.rs::f");
 	}
 
 	#[test]
