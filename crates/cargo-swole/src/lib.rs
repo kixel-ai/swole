@@ -539,9 +539,7 @@ fn executable(command: &Command) -> Result<PathBuf, String> {
 	.unwrap_or_default();
 	std::env::split_paths(&path)
 		.map(|dir| cwd.join(dir).join(program))
-		.find(|file| {
-			std::fs::metadata(file).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-		})
+		.find(|file| std::fs::metadata(file).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0))
 		.ok_or_else(|| format!("cannot find {} on PATH", program.display()))
 }
 
@@ -2232,7 +2230,11 @@ mod tests {
 			}
 		}
 		assert!(paths.iter().all(|path| path.starts_with("/tmp")));
-		assert!(paths.iter().all(|path| path.as_os_str().len() == paths[0].as_os_str().len()));
+		assert!(
+			paths
+				.iter()
+				.all(|path| path.as_os_str().len() == paths[0].as_os_str().len())
+		);
 		let mut missing = Command::new("bench");
 		missing.env("PATH", "/nonexistent");
 		assert!(Launch::new(&missing).is_err());
