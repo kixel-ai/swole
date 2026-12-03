@@ -275,6 +275,45 @@ pub(crate) fn remap(root: &Path) -> Result<Vec<String>, String> {
 	Ok(flags)
 }
 
+/// The Nix linker flag variables (`NIX_LDFLAGS` and its per-target `NIX_LDFLAGS_*`) whose
+/// `-rpath` into the workspace at `root` names no directory, with that rpath dropped. A Nix
+/// shell's setup links every binary with its own `$out/lib`, which lies in the checkout the shell
+/// was entered from and holds nothing, so binaries would move with the checkout's path for
+/// nothing. An rpath that exists stays, and the test cache's checkout scan refuses its binaries.
+pub(crate) fn unused_rpaths(env: &BTreeMap<String, String>, root: &Path) -> Result<BTreeMap<String, String>, String> {
+	let canonical = root
+		.canonicalize()
+		.map_err(|e| format!("cannot resolve {}: {e}", root.display()))?;
+	let unused = |dir: &str| {
+		let dir = Path::new(dir);
+		(dir.starts_with(root) || dir.starts_with(&canonical)) && !dir.exists()
+	};
+	let mut changed = BTreeMap::new();
+	for (name, value) in env {
+		if name != "NIX_LDFLAGS" && !name.starts_with("NIX_LDFLAGS_") {
+			continue;
+		}
+		let mut kept = Vec::new();
+		let mut words = value.split_whitespace();
+		while let Some(word) = words.next() {
+			match word.strip_prefix("-rpath") {
+				Some("") => match words.next() {
+					Some(dir) if unused(dir) => {}
+					Some(dir) => kept.extend([word, dir]),
+					None => kept.push(word),
+				},
+				Some(rest) if rest.strip_prefix('=').is_some_and(unused) => {}
+				_ => kept.push(word),
+			}
+		}
+		let kept = kept.join(" ");
+		if kept.split_whitespace().ne(value.split_whitespace()) {
+			changed.insert(name.clone(), kept);
+		}
+	}
+	Ok(changed)
+}
+
 /// The rustflags a build gives Cargo, around those the environment sets.
 pub(crate) struct Flags {
 	/// Flags before the environment's, which they give way to: rustc takes the last remap that
@@ -1684,6 +1723,35 @@ mod tests {
 		assert_eq!(found.0.unwrap(), Path::new(""));
 		assert_eq!(found.1.unwrap(), Path::new("sub/ws"));
 		assert_eq!(outside.unwrap(), expected);
+	}
+
+	#[test]
+	fn drops_only_rpaths_that_name_nothing_in_the_workspace() {
+		let scratch = Scratch::create().unwrap();
+		let root = &scratch.0;
+		std::fs::create_dir_all(root.join("lib")).unwrap();
+		let (r, kept) = (root.display(), "-rpath /nix/store/x-glibc/lib -L/nix/store/x/lib");
+		let env: BTreeMap<String, String> = [
+			("NIX_LDFLAGS", format!("-rpath {r}/outputs/out/lib  {kept}")),
+			(
+				"NIX_LDFLAGS_FOR_TARGET",
+				format!("-rpath={r}/outputs/out/lib -rpath {r}/lib"),
+			),
+			("NIX_LDFLAGS_x86_64_unknown_linux_gnu", kept.to_owned()),
+			("RUSTFLAGS", format!("-rpath {r}/outputs/out/lib")),
+		]
+		.into_iter()
+		.map(|(name, value)| (name.to_owned(), value))
+		.collect();
+		let changed = unused_rpaths(&env, root).unwrap();
+		let expected: BTreeMap<String, String> = [
+			("NIX_LDFLAGS", kept.to_owned()),
+			("NIX_LDFLAGS_FOR_TARGET", format!("-rpath {r}/lib")),
+		]
+		.into_iter()
+		.map(|(name, value)| (name.to_owned(), value))
+		.collect();
+		assert_eq!(changed, expected);
 	}
 
 	#[test]

@@ -877,10 +877,14 @@ fn build(dir: &Path, options: &Options, remap: Option<&Path>) -> Result<Vec<Bina
 	};
 	let mut command = Command::new("cargo");
 	command.args(["test", "--message-format=json-render-diagnostics"]);
-	let remapped = match remap {
-		Some(root) => cargo::add_rustflags(&mut command, dir, &options.cargo, &env, &cargo::remap(root)?)?,
-		None => None,
+	let (remapped, linked) = match remap {
+		Some(root) => (
+			cargo::add_rustflags(&mut command, dir, &options.cargo, &env, &cargo::remap(root)?)?,
+			cargo::unused_rpaths(&env, root)?,
+		),
+		None => (None, BTreeMap::new()),
 	};
+	command.envs(&linked);
 	for triple in &launched {
 		// The triple's own key on the command line wins over the environment's and every config
 		// file's, string, array, or `cfg`, and only this Cargo reads it, not one a build script
@@ -952,6 +956,11 @@ fn build(dir: &Path, options: &Options, remap: Option<&Path>) -> Result<Vec<Bina
 				Some(caller) => launch_env.insert("CARGO_ENCODED_RUSTFLAGS".to_owned(), caller.clone()),
 				None => launch_env.remove("CARGO_ENCODED_RUSTFLAGS"),
 			};
+		}
+		for (name, ours) in &linked {
+			if launch_env.get(name) == Some(ours) {
+				launch_env.insert(name.clone(), env[name].clone());
+			}
 		}
 		if cfg!(target_os = "linux") && local && options.sandbox {
 			// Cargo prepends its build and sysroot directories to the ambient loader path.
@@ -1765,19 +1774,21 @@ fn dispatch(
 	else {
 		return Ok(outcomes);
 	};
-	let libraries = match &binary.launch {
-		Launch::Native { env, .. } => env
-			.get("LD_LIBRARY_PATH")
-			.map(|paths| {
-				std::env::split_paths(paths)
-					.filter(|dir| dir.is_absolute())
-					.filter_map(|dir| dir.canonicalize().ok())
-					.collect()
-			})
-			.unwrap_or_default(),
-		Launch::Cross { .. } => Vec::new(),
-	};
-	if let Err(why) = cache.record(key, &traces, &libraries, &statuses, started.elapsed()) {
+	// The library and program directories the launch searches hold the host's toolchain, which a
+	// test reaches without naming it; a directory holding the checkout would let anything in.
+	let mut host = Vec::new();
+	if let Launch::Native { env, .. } = &binary.launch {
+		for name in ["LD_LIBRARY_PATH", "PATH"] {
+			for dir in env.get(name).map(std::env::split_paths).into_iter().flatten() {
+				if !dir.is_absolute() || cache.roots().checkout().iter().any(|root| root.starts_with(&dir)) {
+					continue;
+				}
+				host.extend(dir.canonicalize().ok());
+				host.push(dir);
+			}
+		}
+	}
+	if let Err(why) = cache.record(key, &traces, &host, &statuses, started.elapsed()) {
 		outcomes.push(Outcome {
 			binary: index,
 			test: String::new(),

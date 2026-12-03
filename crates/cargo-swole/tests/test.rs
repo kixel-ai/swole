@@ -967,11 +967,23 @@ mod cached {
 	fn caches_passing_batches_across_checkouts_until_an_input_changes() {
 		let server = mbx::serve();
 		let dir = cached_fixture("swole-test-cache");
+		// A Nix shell entered in each checkout links its binaries with that checkout's `$out/lib`.
+		let shell = std::env::var("out").map(|out| format!("{out}/lib"));
 		let run = |dir: &Path, args: &[&str]| {
 			let mut flags = vec!["--no-clippy", "--jobs", "1"];
 			flags.extend(args);
 			flags.push("cached::");
+			let mut linked = vec![format!("-rpath {}/outputs/out/lib", dir.display())];
+			let inherited = std::env::var("NIX_LDFLAGS").unwrap_or_default();
+			let mut words = inherited.split_whitespace();
+			while let Some(word) = words.next() {
+				match (word, words.clone().next()) {
+					("-rpath", Some(dir)) if shell.as_deref() == Ok(dir) => _ = words.next(),
+					_ => linked.push(word.to_owned()),
+				}
+			}
 			let out = strict(dir, &flags)
+				.env("NIX_LDFLAGS", linked.join(" "))
 				.env("MBX_REMOTE_URL", &server.url)
 				.env("MBX_REMOTE_NAMESPACE", "fx")
 				.env("MBX_REMOTE_TRUST_WRITES", "true")
