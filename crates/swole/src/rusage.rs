@@ -55,7 +55,10 @@ impl Usage {
 		// macOS reports minor faults as all faults less page-ins, which it reads apart, so a later
 		// read can fall below an earlier one by the page-ins between them, and how many the window
 		// took is then unknown.
-		let window = self.minor_faults.zip(start.minor_faults).and_then(|(end, start)| end.checked_sub(start));
+		let window = self
+			.minor_faults
+			.zip(start.minor_faults)
+			.and_then(|(end, start)| end.checked_sub(start));
 		total.minor_faults = total.minor_faults.zip(window).map(|(total, window)| total + window);
 		total.major_faults += self.major_faults - start.major_faults;
 		total.voluntary_switches += self.voluntary_switches - start.voluntary_switches;

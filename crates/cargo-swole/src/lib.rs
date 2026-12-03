@@ -505,7 +505,14 @@ pub(crate) struct Launch {
 }
 
 impl Launch {
+	/// Only `sim` launches so, which needs Linux.
+	#[cfg(not(unix))]
+	pub(crate) fn new(_: &Command) -> Result<Self, String> {
+		Err("swole sim needs Linux with Valgrind Callgrind".to_owned())
+	}
+
 	/// Links or copies the program `command` launches, found on its `PATH` as `exec` would find it.
+	#[cfg(unix)]
 	pub(crate) fn new(command: &Command) -> Result<Self, String> {
 		use std::os::unix::fs::DirBuilderExt;
 		static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -572,6 +579,7 @@ impl Drop for Launch {
 }
 
 /// Fails when `/tmp` is mounted `noexec`, where no executable [`Launch`] places there can run.
+#[cfg(unix)]
 fn noexec() -> Result<(), String> {
 	#[cfg(target_os = "linux")]
 	{
@@ -592,6 +600,7 @@ fn noexec() -> Result<(), String> {
 
 /// The absolute path of the executable `command` launches: its program, beside its directory
 /// when relative, or the first executable of that name on its `PATH` when a bare name.
+#[cfg(unix)]
 fn executable(command: &Command) -> Result<PathBuf, String> {
 	use std::os::unix::fs::PermissionsExt;
 	let program = Path::new(command.get_program());
@@ -2300,6 +2309,7 @@ mod tests {
 	}
 
 	#[test]
+	#[cfg(unix)]
 	fn launches_every_executable_through_one_length_of_path() {
 		use std::os::unix::fs::PermissionsExt;
 		let root = std::env::temp_dir().join(format!("swole-launch-test-{}", std::process::id()));

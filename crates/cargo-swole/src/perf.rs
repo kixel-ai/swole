@@ -1079,7 +1079,14 @@ impl Usage {
 			.collect::<Result<_, _>>()
 			.map_err(|_| unprinted())?;
 		if windows.is_some() {
-			let [Some(user_ns), Some(system_ns), Some(max_rss), Some(faults), Some(cycles)] = values[..] else {
+			let [
+				Some(user_ns),
+				Some(system_ns),
+				Some(max_rss),
+				Some(faults),
+				Some(cycles),
+			] = values[..]
+			else {
 				return Err(format!("invalid Windows process usage: {fields}"));
 			};
 			return Ok(Self {
@@ -1124,7 +1131,10 @@ impl Usage {
 		self.user_ns += other.user_ns;
 		self.system_ns += other.system_ns;
 		self.max_rss = self.max_rss.max(other.max_rss);
-		self.minor_faults = self.minor_faults.zip(other.minor_faults).map(|(total, faults)| total + faults);
+		self.minor_faults = self
+			.minor_faults
+			.zip(other.minor_faults)
+			.map(|(total, faults)| total + faults);
 		self.major_faults += other.major_faults;
 		self.voluntary_switches += other.voluntary_switches;
 		self.involuntary_switches += other.involuntary_switches;
@@ -1149,8 +1159,16 @@ impl Usage {
 			self.minor_faults
 				.map(|faults| crate::Measure::new(MINOR_FAULTS, per(faults), "faults")),
 			Some(crate::Measure::new(MAJOR_FAULTS, per(self.major_faults), "faults")),
-			Some(crate::Measure::new("voluntary switches", per(self.voluntary_switches), "switches")),
-			Some(crate::Measure::new("involuntary switches", per(self.involuntary_switches), "switches")),
+			Some(crate::Measure::new(
+				"voluntary switches",
+				per(self.voluntary_switches),
+				"switches",
+			)),
+			Some(crate::Measure::new(
+				"involuntary switches",
+				per(self.involuntary_switches),
+				"switches",
+			)),
 		]
 		.into_iter()
 		.flatten()
