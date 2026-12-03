@@ -2870,7 +2870,9 @@ fn main() {
 
 #[test]
 fn remeasures_when_setup_path_stats_change() {
-	use std::os::unix::fs::{MetadataExt, symlink};
+	use std::fs::{File, FileTimes};
+	use std::os::unix::fs::symlink;
+	use std::time::{Duration, SystemTime};
 
 	let repo = scratch("reuse-path-stats");
 	let cache = scratch("reuse-path-stats-cache");
@@ -2887,6 +2889,13 @@ fn remeasures_when_setup_path_stats_change() {
 	for dir in ["directory", "old", "new"] {
 		std::fs::create_dir(package.join(dir)).unwrap();
 	}
+	let directory = File::open(package.join("directory")).unwrap();
+	let set_mtime = |seconds| {
+		let time = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+		directory.set_times(FileTimes::new().set_modified(time)).unwrap();
+		assert_eq!(directory.metadata().unwrap().modified().unwrap(), time);
+	};
+	set_mtime(2);
 	for dir in ["old", "new"] {
 		std::fs::write(package.join(dir).join("input"), "same contents").unwrap();
 	}
@@ -2899,14 +2908,14 @@ fn remeasures_when_setup_path_stats_change() {
 		package.join("benches/e.rs"),
 		r#"use std::ffi::CStr;
 
-fn statx_links(path: &CStr) -> u64 {
+fn path_statx(path: &CStr, mask: u32) -> libc::statx {
 	let mut stat = std::mem::MaybeUninit::<libc::statx>::uninit();
 	// SAFETY: path is a C string and stat is writable.
-	assert_eq!(unsafe { libc::statx(libc::AT_FDCWD, path.as_ptr(), 0, libc::STATX_NLINK, stat.as_mut_ptr()) }, 0);
+	assert_eq!(unsafe { libc::statx(libc::AT_FDCWD, path.as_ptr(), 0, mask, stat.as_mut_ptr()) }, 0);
 	// SAFETY: statx succeeded.
 	let stat = unsafe { stat.assume_init() };
-	assert_ne!(stat.stx_mask & libc::STATX_NLINK, 0);
-	u64::from(stat.stx_nlink)
+	assert_eq!(stat.stx_mask & mask, mask);
+	stat
 }
 
 fn retarget(from: &str, to: &str) {
@@ -2916,11 +2925,11 @@ fn retarget(from: &str, to: &str) {
 }
 
 fn directory_setup() -> u64 {
-	statx_links(c"directory")
+	path_statx(c"directory", libc::STATX_MTIME).stx_mtime.tv_sec.try_into().unwrap()
 }
 
 fn statx_setup() -> u64 {
-	let links = statx_links(c"statx/input");
+	let links = path_statx(c"statx/input", libc::STATX_NLINK).stx_nlink.into();
 	retarget("next-statx", "statx");
 	links
 }
@@ -2962,10 +2971,7 @@ fn main() {
 	let (warm, err, _) = run("directory", &[]);
 	assert!(reuse_line(&err).starts_with("1 of 1"), "{err}");
 	assert_eq!(warm, cold);
-	let directory = package.join("directory");
-	let links = directory.metadata().unwrap().nlink();
-	std::fs::create_dir(directory.join("child")).unwrap();
-	assert_eq!(directory.metadata().unwrap().nlink(), links + 1);
+	set_mtime(3);
 	let (updated, err, report) = run("directory", &[]);
 	assert!(reuse_line(&err).starts_with("0 of 1"), "{err}");
 	assert_ne!(updated, cold);
