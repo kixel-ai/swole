@@ -444,6 +444,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						crate::heap::Pass {
 							library: heap,
 							padded: false,
+							linked: false,
 							cpus: cpus.as_deref().or(perf.map(|perf| &perf.pmu.cpus[..])),
 						},
 						declared[i],

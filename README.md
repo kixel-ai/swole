@@ -231,8 +231,16 @@ environment, since both sit on the initial stack and in the heap, and move the a
 so the copy loop glibc picks, after them. So every job's arguments and environment are padded
 to 1 MiB with `SWOLE_PAD_00` to `_15`, which puts its initial stack at the same place
 however long its checkout's path or however large the host's environment, such as CI's
-`GITHUB_REF` on another branch. A job whose own take more fails the run, as does a stack limit
-under 4.25 MiB (`ulimit -s 4352`), since Linux takes a quarter of it for them. A `--program`
+`GITHUB_REF` on another branch. A job whose own arguments and environment take more fails the
+run, as does a stack limit under 4.25 MiB (`ulimit -s 4352`), since Linux takes a quarter of it
+for them. A `sim` job's executable, and its allocation pass's, also launches through a hardlink
+at `/tmp/swole-<16 hex digits>/<its file name>`, or a copy where `/tmp` is on another
+filesystem or the file is another user's, so its `argv[0]`, `/proc/self/exe`, and
+`/proc/self/maps`, which glibc reads into the heap as a Rust program starts, are as long
+whatever its checkout's or target directory's path. So `sim` fails where `/tmp` is mounted
+`noexec`, and `$ORIGIN` names `/tmp`'s directory, so a `sim` benchmark finds no library beside
+its executable through it; Cargo passes its own library directories on `LD_LIBRARY_PATH`
+instead. A `--program`
 job pads its shell's launch: the program the shell runs keeps that environment but gets its
 own arguments, so a command that expands a checkout's path, such as `"$PWD/target/probe"`,
 still moves with that path's length. And CodSpeed's crates get their workspace relative to its
@@ -336,7 +344,8 @@ the architecture, every CPUID leaf a probe reads under the same Valgrind, `GLIBC
 the benchmarks inherit it, the benchmark processes' mapped libc (by ELF build ID),
 `valgrind --version`, the library directory Valgrind adds to the guest's
 `LD_PRELOAD`, the preload's bytes, the
-[simulation](#simulated-cycles)'s options and cycle model, and the rustflags the environment or
+[simulation](#simulated-cycles)'s options and cycle model, how swole launches a counted
+process, and the rustflags the environment or
 Cargo's configuration gave the build, as above and not swole's own (nor mbx's remap of
 a checkout's path to `${workspace}`, which builds the bytes swole's does), and where they set a
 `target-cpu` or `target-feature`, what `rustc` resolves them to (the CPU `native` names and the
