@@ -1215,6 +1215,7 @@ pub(crate) fn measure_jobs(
 	}
 	let mut unpinned = Vec::new();
 	let mut unwatched = Vec::new();
+	let mut digests = inputs::Digests::new();
 	for (name, taken) in samples {
 		let details: Vec<Vec<Measure>> = taken.iter().map(|(_, details)| details.clone()).collect();
 		let mut details = summarize(&details).map_err(|err| format!("{name}: {err}"))?;
@@ -1243,7 +1244,7 @@ pub(crate) fn measure_jobs(
 			let outside = job.input_roots(dir);
 			counts.files.insert(name.clone(), trace.files(dir));
 			let host = trace
-				.host(&outside, taken.len() == 1)
+				.host(&outside, taken.len() == 1, &mut digests)
 				.map_err(|err| format!("{name}: {err}"))?;
 			counts.env.insert(
 				name.clone(),

@@ -58,6 +58,9 @@ pub(crate) struct Opened {
 	allocation_exact: Option<bool>,
 }
 
+/// Each external file's digest a run has verified, by resolved path and open-time identity.
+pub type Digests = BTreeMap<(PathBuf, String), String>;
+
 fn stamp(meta: &std::fs::Metadata) -> String {
 	use std::os::unix::fs::MetadataExt;
 	format!(
@@ -123,8 +126,10 @@ impl Opened {
 		!verify_stamp || path.metadata().is_ok_and(|meta| stamp(&meta) == self.stamp)
 	}
 
-	fn digest(&self) -> Result<String, String> {
+	/// The file's digest, streamed once a run for each identity, checked against the open each time.
+	fn digest(&self, digests: &mut Digests) -> Result<String, String> {
 		use std::os::unix::fs::OpenOptionsExt;
+		let key = (self.resolved.clone(), self.stamp.clone());
 		let read = || -> std::io::Result<String> {
 			match self.stamp.as_str() {
 				"unlinked" => {
@@ -153,8 +158,14 @@ impl Opened {
 				Ok(())
 			};
 			verify(&file)?;
-			let digest = crate::reuse::hash_contents(&mut file)?;
-			verify(&file)?;
+			let digest = match digests.get(&key) {
+				Some(digest) => digest.clone(),
+				None => {
+					let digest = crate::reuse::hash_contents(&mut file)?;
+					verify(&file)?;
+					digest
+				}
+			};
 			if self.requested != self.resolved && !self.current(true) {
 				return Err(std::io::Error::other(
 					"the path no longer resolves to the file setup opened",
@@ -162,13 +173,20 @@ impl Opened {
 			}
 			Ok(digest)
 		};
-		read().map_err(|err| {
+		let digest = read().map_err(|err| {
 			format!(
 				"cannot verify external setup file {} (opened as {}): {err}",
 				self.resolved.display(),
 				self.requested.display()
 			)
-		})
+		})?;
+		digests.insert(key, digest.clone());
+		Ok(digest)
+	}
+
+	/// Whether the open found a regular file the preload identified.
+	fn identified(&self) -> bool {
+		!matches!(self.stamp.as_str(), "path" | "pseudo" | "unknown" | "unlinked")
 	}
 }
 
@@ -441,7 +459,11 @@ impl Trace {
 			{
 				let quota = subject == "/proc/self/cgroup" && matches!(call, "open" | "openat");
 				self.cgroup_callers.insert(detail.filter(|_| quota));
-			} else if !own(&subject) {
+			} else if !own(&subject)
+				|| observation
+					.as_ref()
+					.is_some_and(|open| open.descriptor() && open.identified())
+			{
 				let mut entry = format!("{call} {result} {subject}");
 				let quota = subject.starts_with("/sys/fs/cgroup/")
 					&& (matches!(call, "open" | "openat") && subject.ends_with("/cpu.max")
@@ -560,7 +582,7 @@ impl Trace {
 	}
 
 	/// Each host path read and the verified contents of regular files opened for reading.
-	pub fn host(&self, roots: &Roots, exact: bool) -> Result<BTreeSet<String>, String> {
+	pub fn host(&self, roots: &Roots, exact: bool, digests: &mut Digests) -> Result<BTreeSet<String>, String> {
 		let mut host: BTreeSet<_> = self
 			.files
 			.iter()
@@ -579,8 +601,11 @@ impl Trace {
 				};
 				// Nor is the process's own `/proc/self` link, whose target is its pid. Reuse still
 				// sees it in `files`.
+				// A descriptor's number is no input once its file's digest stands for the open.
+				let opens = self.opened.get(line);
 				if roots.owns(&path)
-					|| (self.opened.contains_key(line) && roots.scratch_alias(&path))
+					|| (opens.is_some() && roots.scratch_alias(&path))
+					|| opens.is_some_and(|opens| opens.iter().all(|open| open.descriptor() && open.hashes(roots)))
 					|| path == Path::new("/proc/self")
 					|| path == Path::new("/proc/thread-self")
 					|| ["fork", "posix_spawn", "posix_spawnp", "system", "popen", "socket"]
@@ -612,7 +637,7 @@ impl Trace {
 			{
 				entry += &format!(" opened-as={alias}");
 			}
-			match opened.digest() {
+			match opened.digest(digests) {
 				Ok(hash) => entry += &format!(" digest={hash}"),
 				Err(error) if opened.allocation_exact.unwrap_or(exact) => return Err(error),
 				Err(_) => entry.push_str(" unverified"),
@@ -1091,7 +1116,7 @@ mod tests {
 		let outside = Roots::new(&dirs, Path::new("/my work"), &std::env::temp_dir());
 		// The call, errno, and a link's target a host owns; no mode, flags, or contents.
 		assert_eq!(
-			trace.host(&outside, true).unwrap(),
+			trace.host(&outside, true, &mut Digests::new()).unwrap(),
 			BTreeSet::from([
 				"fopen 0 /etc/hostname".to_owned(),
 				"open 0 /proc/1x/status".to_owned(),
@@ -1116,6 +1141,7 @@ mod tests {
 							&std::env::temp_dir(),
 						),
 						true,
+						&mut Digests::new(),
 					)
 					.unwrap(),
 				..Env::default()
@@ -1240,7 +1266,8 @@ mod tests {
 				counts
 					.host(
 						&Roots::new(&BTreeMap::new(), Path::new("/checkout"), &std::env::temp_dir()),
-						!exact
+						!exact,
+						&mut Digests::new(),
 					)
 					.is_err(),
 				exact
@@ -1268,18 +1295,53 @@ mod tests {
 			stamp: stamp(&first.metadata().unwrap()),
 			allocation_exact: None,
 		};
-		assert!(opened.digest().is_ok());
+		assert!(opened.digest(&mut Digests::new()).is_ok());
 		std::fs::remove_file(&link).unwrap();
 		std::os::unix::fs::symlink(&other, &link).unwrap();
-		assert!(opened.digest().unwrap_err().contains("no longer resolves"));
+		assert!(
+			opened
+				.digest(&mut Digests::new())
+				.unwrap_err()
+				.contains("no longer resolves")
+		);
 		// A descriptor link names swole's own descriptor here, so only the file it reached counts.
 		let descriptor = Opened {
 			requested: PathBuf::from("/dev/fd/9"),
 			..opened.clone()
 		};
-		assert!(descriptor.digest().is_ok() && descriptor.current(true));
+		assert!(descriptor.digest(&mut Digests::new()).is_ok() && descriptor.current(true));
+		// Through `/proc/self/fd`, too, its file's digest stands for the open, without the number.
+		let mut trace = Trace::default();
+		let line = format!(
+			"setup open 0 0 /proc/self/fd/7  {} {}\nend\n",
+			descriptor.resolved.display(),
+			descriptor.stamp
+		);
+		trace.parse(&line).unwrap();
+		let owned = BTreeMap::new();
+		let roots = Roots::new(&owned, Path::new("/checkout"), Path::new("/scratch"));
+		let mut digests = Digests::new();
+		let host = trace.host(&roots, true, &mut digests).unwrap();
+		assert_eq!(host.len(), 1, "{host:?}");
+		assert!(
+			host.first()
+				.unwrap()
+				.starts_with(&format!("open 0 {} digest=", descriptor.resolved.display()))
+		);
+		// A digest the run already took still checks the file it stands for.
 		std::fs::write(&first, "new contents").unwrap();
-		assert!(opened.digest().unwrap_err().contains("identity changed"));
+		assert!(
+			trace
+				.host(&roots, true, &mut digests)
+				.unwrap_err()
+				.contains("identity changed")
+		);
+		assert!(
+			opened
+				.digest(&mut Digests::new())
+				.unwrap_err()
+				.contains("identity changed")
+		);
 		assert!(!descriptor.current(true));
 		std::fs::remove_dir_all(dir).unwrap();
 	}
@@ -1360,7 +1422,7 @@ mod tests {
 		let owned = BTreeMap::new();
 		let roots = Roots::new(&owned, Path::new("/checkout"), &std::env::temp_dir());
 		assert_eq!(
-			trace.host(&roots, true).unwrap(),
+			trace.host(&roots, true, &mut Digests::new()).unwrap(),
 			BTreeSet::from(["open 0 /dev/fd/0".to_owned(), "open 0 /dev/stdin".to_owned()])
 		);
 	}
@@ -1377,11 +1439,11 @@ mod tests {
 			.unwrap();
 		let owned = BTreeMap::new();
 		let roots = Roots::new(&owned, Path::new("/checkout"), &std::env::temp_dir());
-		let err = trace.host(&roots, true).unwrap_err();
+		let err = trace.host(&roots, true, &mut Digests::new()).unwrap_err();
 		assert!(err.contains("unlinked before setup's open could identify it"), "{err}");
 		// A sampled count keeps it marked, and a descriptor reopen of an unnamed file stays path-only.
 		assert_eq!(
-			trace.host(&roots, false).unwrap(),
+			trace.host(&roots, false, &mut Digests::new()).unwrap(),
 			BTreeSet::from([
 				"open 0 /fixture/x".to_owned(),
 				"open 0 /fixture/x (deleted) opened-as=/fixture/x unverified".to_owned(),
