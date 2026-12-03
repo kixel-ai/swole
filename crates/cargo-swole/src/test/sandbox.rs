@@ -64,7 +64,7 @@ pub(super) fn exec(args: &[String]) -> Result<(), String> {
 			env.get("LD_LIBRARY_PATH"),
 		)
 		.map_err(|e| {
-			format!("cannot restrict the test filesystem: {e}. Enable Landlock ABI 3 or newer or pass --no-sandbox")
+			format!("cannot restrict the test filesystem: {e}. Enable Landlock ABI 2 or newer or pass --no-sandbox")
 		})?;
 	}
 	if let Some(marker) = &marker {
@@ -207,8 +207,9 @@ fn filesystem(
 	tmp: &Path,
 	libraries: Option<&String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-	// ABI 3 handles truncation as well as writes, creation, deletion and cross-directory renames.
-	let abi = ABI::V3;
+	// ABI 2 handles writes, creation, deletion and cross-directory renames. Truncation needs
+	// ABI 3, but the read-only mounts already refuse it outside scratch.
+	let abi = ABI::V2;
 	let all = AccessFs::from_all(abi);
 	let read = AccessFs::from_read(abi);
 	let mut rules = Ruleset::default()

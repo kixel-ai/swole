@@ -125,7 +125,6 @@ const SQ_WAIT: c_long = 1 << 2;
 const IO_URING_REGISTER: c_long = 427; // x86_64 and AArch64
 const REGISTER_RING_FDS: c_long = 20;
 const UNREGISTER_RING_FDS: c_long = 21;
-const USE_REGISTERED_RING: c_long = 1 << 31;
 const EBADF: c_int = 9;
 const EOPNOTSUPP: c_int = 95;
 
@@ -236,6 +235,7 @@ pub(super) unsafe fn enter(
 	} else {
 		None
 	};
+	let fd = ring;
 	let ring = owned.map_or(ring, c_long::from);
 	let flags = flags | if owned.is_some() { REGISTERED_RING } else { 0 };
 	// SAFETY: without GETEVENTS the kernel only consumes SQEs and ignores arg.
@@ -246,7 +246,7 @@ pub(super) unsafe fn enter(
 	}
 	if let Some(index) = owned {
 		let errno = super::errno();
-		unsafe { unregister(real, index) };
+		unsafe { unregister(real, fd, index) };
 		super::set_errno(errno);
 	}
 	submitted
@@ -284,23 +284,17 @@ unsafe fn register(real: super::Syscall, ring: c_long) -> Result<u32, ()> {
 	}
 	match super::errno() {
 		EBADF | EOPNOTSUPP => Err(()),
-		_ => super::refuse(b"swole test: cannot register io_uring for a timed submission: needs Linux 6.3 or pass --real-time\n"),
+		_ => super::refuse(b"swole test: cannot register io_uring for a timed submission: needs Linux 5.18 or pass --real-time\n"),
 	}
 }
 
-unsafe fn unregister(real: super::Syscall, index: u32) {
+unsafe fn unregister(real: super::Syscall, ring: c_long, index: u32) {
 	let mut update = RingUpdate { offset: index, resv: 0, data: 0 };
-	// SAFETY: as in register; the index names the slot register filled.
-	let removed = unsafe {
-		real(
-			IO_URING_REGISTER,
-			c_long::from(index),
-			UNREGISTER_RING_FDS | USE_REGISTERED_RING,
-			&mut update as *mut RingUpdate,
-			1,
-		)
-	};
+	// SAFETY: as in register; the index names the slot register filled. Any io_uring
+	// descriptor reaches the task-local table, and naming the caller's own works from Linux
+	// 5.18, where unregistering by index needs 6.3.
+	let removed = unsafe { real(IO_URING_REGISTER, ring, UNREGISTER_RING_FDS, &mut update as *mut RingUpdate, 1) };
 	if removed != 1 {
-		super::refuse(b"swole test: cannot unregister io_uring: needs Linux 6.3 or pass --real-time\n");
+		super::refuse(b"swole test: cannot unregister io_uring: needs Linux 5.18 or pass --real-time\n");
 	}
 }

@@ -1257,10 +1257,7 @@ fn main() {
 		let out = command
 			.args(["sim", "--no-cache"])
 			.current_dir(&repo)
-			.env(
-				"CARGO_TARGET_DIR",
-				Path::new(env!("CARGO_TARGET_TMPDIR")).join("sim-mismatched-names-target"),
-			)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("sim-mismatched-names-target"))
 			.env("CARGO_NET_OFFLINE", "true")
 			.output()
 			.unwrap();
