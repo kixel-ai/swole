@@ -7,8 +7,13 @@ use std::path::{Path, PathBuf};
 /// the checkout. Names are unique across every test binary, so no test removes another's.
 pub struct Scratch(PathBuf);
 
+/// Cargo supplies a build-time directory. A sandbox supplies its writable directory at launch.
+pub fn tmpdir() -> PathBuf {
+	std::env::var_os("CARGO_TARGET_TMPDIR").map_or_else(|| env!("CARGO_TARGET_TMPDIR").into(), PathBuf::from)
+}
+
 pub fn scratch(name: &str) -> Scratch {
-	let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+	let dir = tmpdir().join(name);
 	let _ = std::fs::remove_dir_all(&dir);
 	std::fs::create_dir_all(&dir).unwrap();
 	Scratch(dir)

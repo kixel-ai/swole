@@ -1,0 +1,83 @@
+#[cfg(test)]
+mod ring {
+	use io_uring::{IoUring, opcode, types};
+	use std::io::{ErrorKind, Write};
+	use std::os::fd::AsRawFd;
+	use std::os::unix::net::UnixStream;
+
+	fn ring() -> Option<IoUring> {
+		match IoUring::new(2) {
+			Ok(ring) if ring.params().is_feature_ext_arg() => Some(ring),
+			Ok(_) => {
+				std::fs::write("ring-unavailable", "extended arguments unavailable").unwrap();
+				None
+			}
+			Err(e) if e.kind() == ErrorKind::PermissionDenied || e.raw_os_error() == Some(libc::ENOSYS) => {
+				std::fs::write("ring-unavailable", e.to_string()).unwrap();
+				None
+			}
+			Err(e) => panic!("io_uring_setup: {e}"),
+		}
+	}
+
+	// The descriptor limit is process-wide, so tests take turns.
+	static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+	fn enter(ready: bool) {
+		let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+		let Some(mut ring) = ring() else { return };
+		let (read, mut write) = UnixStream::pair().unwrap();
+		if ready {
+			write.write_all(b"x").unwrap();
+		}
+		let poll = opcode::PollAdd::new(types::Fd(read.as_raw_fd()), libc::POLLIN as u32).build();
+		// SAFETY: the socket is live until both submission and waiting finish.
+		unsafe {
+			ring.submission().push(&poll).unwrap();
+		}
+		let span = types::Timespec::new().nsec(1_000_000);
+		let args = types::SubmitArgs::new().timespec(&span);
+		assert_eq!(ring.submitter().submit_with_args(1, &args).unwrap(), 1);
+	}
+
+	#[test]
+	fn ready() {
+		enter(true);
+	}
+	#[test]
+	fn expired() {
+		enter(false);
+	}
+
+	/// A ready accept needs the last free descriptor slot, which the timed submission must
+	/// leave for it.
+	#[test]
+	fn accept_at_descriptor_limit() {
+		let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+		let Some(mut ring) = ring() else { return };
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+		let accept = opcode::Accept::new(types::Fd(listener.as_raw_fd()), std::ptr::null_mut(), std::ptr::null_mut())
+			.build();
+		// SAFETY: the listener is live until the completion is reaped.
+		unsafe {
+			ring.submission().push(&accept).unwrap();
+		}
+		// Linux allocates the lowest free descriptor, so a limit one above it leaves one slot.
+		let free = unsafe { libc::dup(0) };
+		assert!(free >= 0);
+		unsafe { libc::close(free) };
+		let mut old = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+		assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut old) }, 0);
+		let limit = libc::rlimit { rlim_cur: free as libc::rlim_t + 1, rlim_max: old.rlim_max };
+		assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+		let span = types::Timespec::new().nsec(1_000_000);
+		let args = types::SubmitArgs::new().timespec(&span);
+		let submitted = ring.submitter().submit_with_args(1, &args);
+		assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &old) }, 0);
+		assert_eq!(submitted.unwrap(), 1);
+		let accepted = ring.completion().next().unwrap().result();
+		assert_eq!(accepted, free, "accept: {}", std::io::Error::from_raw_os_error(-accepted));
+		unsafe { libc::close(accepted) };
+	}
+}
