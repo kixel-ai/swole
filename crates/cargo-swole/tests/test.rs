@@ -430,12 +430,14 @@ fn lints_before_testing() {
 #[test]
 fn chains_the_configured_runner_and_signals_through_it() {
 	let dir = fixture("swole-test-runner", "");
-	let log = dir.join("runner.log");
+	let logs = dir.join("runner-logs");
+	std::fs::create_dir_all(&logs).unwrap();
 	let runner = dir.join("runner.sh");
-	// A runner that passes SIGTERM on, as `simctl spawn` does.
+	// A runner that passes SIGTERM on, as `simctl spawn` does. Each launch logs to its own file,
+	// since launches run at once and a long PATH is no atomic append.
 	std::fs::write(
 		&runner,
-		"#!/bin/sh\necho \"launch $*\" >> \"$FX_LOG\"\necho \"path $PATH\" >> \"$FX_LOG\"\n\"$@\" &\nchild=$!\ntrap 'echo TERM >> \"$FX_LOG\"; kill -TERM $child' TERM\nwait $child\nstatus=$?\nwait $child 2>/dev/null\nexit $status\n",
+		"#!/bin/sh\nFX_LOG=\"$FX_LOG/$$\"\necho \"launch $*\" >> \"$FX_LOG\"\necho \"path $PATH\" >> \"$FX_LOG\"\n\"$@\" &\nchild=$!\ntrap 'echo TERM >> \"$FX_LOG\"; kill -TERM $child' TERM\nwait $child\nstatus=$?\nwait $child 2>/dev/null\nexit $status\n",
 	)
 	.unwrap();
 	use std::os::unix::fs::PermissionsExt;
@@ -464,7 +466,7 @@ fn chains_the_configured_runner_and_signals_through_it() {
 		&dir.join("src"),
 		&["--timeout", "2s", "a_passes", "b_hangs"],
 	)
-	.env("FX_LOG", &log)
+	.env("FX_LOG", &logs)
 	.env("FX_PIDS", dir.join("pids"))
 	.output()
 	.unwrap();
@@ -472,7 +474,10 @@ fn chains_the_configured_runner_and_signals_through_it() {
 	assert!(!out.status.success(), "{text}");
 	assert!(failure(&text, "tests::b_hangs").contains("ran past 2s"), "{text}");
 	assert!(text.contains("1 passed, 1 failed"), "{text}");
-	let log = std::fs::read_to_string(&log).unwrap();
+	let log: String = std::fs::read_dir(&logs)
+		.unwrap()
+		.map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+		.collect();
 	assert!(log.contains(" --list --format terse\n"), "{log}");
 	assert!(
 		log.contains(" --test-threads=1 --format=pretty --color=never --exact tests::a_passes\n"),
