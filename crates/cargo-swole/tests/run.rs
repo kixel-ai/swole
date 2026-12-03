@@ -2365,6 +2365,20 @@ fn reuse_line(err: &str) -> &str {
 
 #[test]
 fn reuses_a_count_until_an_input_it_depends_on_moves() {
+	use std::os::unix::fs::PermissionsExt;
+
+	// Resolve true outside the traced fixture, whose cleared child needs an absolute path.
+	let path = std::env::var_os("PATH").expect("the test driver needs PATH");
+	let true_path = std::env::split_paths(&path)
+		.map(|dir| dir.join("true"))
+		.find(|file| {
+			file.metadata()
+				.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+		})
+		.expect("the test driver needs an executable true on PATH");
+	let true_path = std::path::absolute(true_path).expect("resolve true to an absolute path");
+	let true_path = true_path.to_str().expect("true's path must be UTF-8");
+
 	let repo = scratch("reuse");
 	let cache = scratch("reuse-cache");
 	reader(&repo);
@@ -2373,7 +2387,9 @@ fn reuses_a_count_until_an_input_it_depends_on_moves() {
 	std::fs::write(&manifest, text + "\n[[bench]]\nname = \"more\"\nharness = false\n").unwrap();
 	std::fs::write(
 		repo.join("a/benches/more.rs"),
-		r#"fn missing() -> bool {
+		r#"const TRUE: &str = TRUE_PATH;
+
+fn missing() -> bool {
 	std::path::Path::new("absent.bin").exists()
 }
 
@@ -2419,7 +2435,7 @@ fn heap_read(read: &bool) -> bool {
 }
 
 fn child() -> bool {
-	std::process::Command::new("true").status().unwrap().success()
+	std::process::Command::new(TRUE).status().unwrap().success()
 }
 
 #[swole::bench(setup = child)]
@@ -2428,7 +2444,9 @@ fn spawned(ok: &bool) -> bool {
 }
 
 fn cleared() -> bool {
-	std::process::Command::new("true").env_clear().status().unwrap().success()
+	let ok = std::process::Command::new(TRUE).env_clear().status().unwrap().success();
+	assert!(ok, "the untraced child failed");
+	ok
 }
 
 #[swole::bench(setup = cleared)]
@@ -2459,13 +2477,14 @@ fn main() {
 			Ok("without-window") => {
 				use std::os::unix::process::CommandExt;
 				std::io::Write::flush(&mut std::io::stdout()).unwrap();
-				panic!("{}", std::process::Command::new("true").exec());
+				panic!("{}", std::process::Command::new(TRUE).exec());
 			}
 			_ => {}
 		}
 	}
 }
-"#,
+"#
+		.replace("TRUE_PATH", &format!("{true_path:?}")),
 	)
 	.unwrap();
 	let size = repo.join("a/heap-size.txt");
