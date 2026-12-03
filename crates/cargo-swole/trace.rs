@@ -57,9 +57,12 @@ fn opened<'a>(fd: c_int, path: &'a mut [u8; PATH_MAX], identity: &'a mut [u8; 11
 	// SAFETY: both buffers match the x86-64 Linux ABI and the caller holds fd open.
 	let stamp: &[u8] = if resolved.is_none() || unsafe { __fxstat(1, fd, &mut stat) } != 0 {
 		b"unknown"
-	} else if stat.mode & 0o170000 != 0o100000 || stat.nlink == 0 {
+	} else if stat.mode & 0o170000 != 0o100000 {
 		// No regular file another run could open by name.
 		b"path"
+	} else if stat.nlink == 0 {
+		// Setup's own unnamed file, or a fixture unlinked since the open found it.
+		b"unlinked"
 	} else if unsafe { fstatfs(fd, &mut fs) } != 0 {
 		b"unknown"
 	} else if matches!(fs[0], 0x9fa0 | 0x62656572) {
@@ -1007,8 +1010,8 @@ fn hex(nibble: u8) -> u8 {
 /// path's call failed with, or 0), the call's flags or mode (`open`'s `O_*`, `fstatat`'s
 /// `AT_*`, `access`'s), the subject, and any detail. A possible CPU quota probe includes its
 /// callers as 16 hex digits per frame. Readable opens append the resolved path and either the
-/// identity (device, inode, size, mtime and ctime in fixed-width hex), path (no named regular
-/// file), pseudo, or unknown.
+/// identity (device, inode, size, mtime and ctime in fixed-width hex), path (no regular file),
+/// unlinked (a regular file with no name left), pseudo, or unknown.
 /// A `window` line says the harness measured a call.
 /// A trace that did not fit ends `full` instead of `end`.
 extern "C" fn flush() {

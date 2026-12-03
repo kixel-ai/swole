@@ -1657,6 +1657,9 @@ fn probe() -> bool {
 			file.write_all(b"scratch").unwrap();
 			file.rewind().unwrap();
 			file.read_to_end(&mut Vec::new()).unwrap();
+			// Reopened by its descriptor link, it is still setup's own unnamed file.
+			use std::os::fd::AsRawFd;
+			std::fs::read(format!("/dev/fd/{}", file.as_raw_fd())).unwrap();
 			true
 		}
 		_ => path.exists(),

@@ -74,7 +74,14 @@ fn stamp(meta: &std::fs::Metadata) -> String {
 
 impl Opened {
 	pub(crate) fn hashes(&self, roots: &Roots) -> bool {
-		self.stamp != "path" && !self.pseudo() && !roots.owns(&self.resolved)
+		self.stamp != "path" && !self.reopened_unnamed() && !self.pseudo() && !roots.owns(&self.resolved)
+	}
+
+	/// Whether setup reopened, through a descriptor link, a file with no name left, such as an
+	/// `O_TMPFILE` it made, which no other run could read. An unnamed file opened by its old name
+	/// was a fixture unlinked after the open found it, whose contents cannot be checked.
+	fn reopened_unnamed(&self) -> bool {
+		self.stamp == "unlinked" && (self.requested.starts_with("/dev") || self.requested.starts_with("/proc"))
 	}
 
 	/// Some virtual devices can block and CPU speeds change between reads.
@@ -101,6 +108,11 @@ impl Opened {
 	fn digest(&self) -> Result<String, String> {
 		use std::os::unix::fs::OpenOptionsExt;
 		let read = || -> std::io::Result<String> {
+			if self.stamp == "unlinked" {
+				return Err(std::io::Error::other(
+					"it was unlinked before setup's open could identify it",
+				));
+			}
 			// A replacement FIFO must never block verification. These flags are Linux's,
 			// the only host that produces open-time observations.
 			let mut file = std::fs::OpenOptions::new()
@@ -275,15 +287,32 @@ impl<'a> Roots<'a> {
 			return None;
 		}
 		if let Some((root, label)) = self.alias_root(path) {
-			return Some(format!("{label}/{}", path.strip_prefix(root).ok()?.display()));
+			return Some(format!("{label}/{}", path_text(path.strip_prefix(root).ok()?)));
 		}
-		(!self.launch(path)).then(|| path.display().to_string())
+		(!self.launch(path)).then(|| path_text(path))
 	}
 }
 
 /// A field as the preload escapes it, every byte but printable ASCII as `\xNN`.
 fn unescape(field: &str) -> Result<String, String> {
-	Ok(String::from_utf8_lossy(&unescape_bytes(field)?).into_owned())
+	Ok(text(&unescape_bytes(field)?))
+}
+
+/// `bytes` as text that keeps each distinct name distinct: UTF-8 as itself, and each other byte,
+/// and `\`, as `\xNN`, so two names a lossy rendering would merge never share a hash entry.
+fn text(bytes: &[u8]) -> String {
+	let mut out = String::with_capacity(bytes.len());
+	for chunk in bytes.utf8_chunks() {
+		out += &chunk.valid().replace('\\', "\\x5c");
+		for byte in chunk.invalid() {
+			out += &format!("\\x{byte:02x}");
+		}
+	}
+	out
+}
+
+fn path_text(path: &Path) -> String {
+	text(path.as_os_str().as_encoded_bytes())
 }
 
 fn unescape_bytes(field: &str) -> Result<Vec<u8>, String> {
@@ -550,7 +579,7 @@ impl Trace {
 		// pipe, can differ between runs.
 		for opened in self.opened.values().flatten().filter(|opened| opened.hashes(roots)) {
 			let path = &opened.resolved;
-			let mut entry = format!("{} 0 {}", opened.call, path.display());
+			let mut entry = format!("{} 0 {}", opened.call, path_text(path));
 			if opened.requested != *path
 				&& let Some(alias) = roots.alias(&opened.requested)
 			{
@@ -1300,6 +1329,40 @@ mod tests {
 			trace.host(&roots, true).unwrap(),
 			BTreeSet::from(["open 0 /dev/fd/0".to_owned(), "open 0 /dev/stdin".to_owned()])
 		);
+	}
+
+	#[test]
+	fn fails_an_exact_count_on_a_fixture_unlinked_before_its_open_was_identified() {
+		let mut trace = Trace::default();
+		trace
+			.parse(concat!(
+				"setup open 0 0 /fixture/x  /fixture/x\\x20(deleted) unlinked\n",
+				"setup open 0 0 /dev/fd/5  /fixture/#12\\x20(deleted) unlinked\n",
+				"end\n",
+			))
+			.unwrap();
+		let owned = BTreeMap::new();
+		let roots = Roots::new(&owned, Path::new("/checkout"), &std::env::temp_dir());
+		let err = trace.host(&roots, true).unwrap_err();
+		assert!(err.contains("unlinked before setup's open could identify it"), "{err}");
+		// A sampled count keeps it marked, and a descriptor reopen of an unnamed file stays path-only.
+		assert_eq!(
+			trace.host(&roots, false).unwrap(),
+			BTreeSet::from([
+				"open 0 /fixture/x".to_owned(),
+				"open 0 /fixture/x (deleted) opened-as=/fixture/x unverified".to_owned(),
+				"open 0 /dev/fd/5".to_owned(),
+			])
+		);
+	}
+
+	#[test]
+	fn keeps_paths_that_differ_only_in_non_utf8_bytes_apart() {
+		let mut trace = Trace::default();
+		trace
+			.parse("setup stat 0 0 /x/a\\xfe\nsetup stat 0 0 /x/a\\xff\nsetup stat 0 0 /x/a\\x5cxff\nend\n")
+			.unwrap();
+		assert_eq!(trace.files.len(), 3, "{:?}", trace.files);
 	}
 
 	#[test]
