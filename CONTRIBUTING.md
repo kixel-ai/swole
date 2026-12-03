@@ -13,7 +13,7 @@ Have at least these sections:
 - **Approach**: a summary of the approach taken to solve the problem.
 - **Impact**: a bullet point for every public API change, including the harness's attribute, the command line, `metrics.json`, and what changes a count's fingerprint.
 - **Alternatives**: any alternative approaches considered.
-- **Follow-ups**: the quests it adds, and work for another repository's quest tree, named with that repository.
+- **Follow-ups**: file issues for out-of-scope work in the relevant repositories and link them here. If an open PR already owns the work, link it.
 
 # Landing
 

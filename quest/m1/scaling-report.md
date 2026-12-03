@@ -9,3 +9,5 @@
 Decided 2026-11-29 (maintainer, `/quest-run`, picking [#72](https://github.com/kixel-ai/swole/pull/72)): ✅ keep this follow-up (rejected: drop).
 
 Decided 2026-11-29 (maintainer, on the scaling PR): ✅ a new top-level `scaling` object in `--report`, keyed by benchmark and measure, which keeps `SCHEMA_VERSION` as a new field does (rejected: leaving the shape to the implementer; dropping). The table shipped first.
+
+Carry the scaling table's explicit `unfitted` state into the report for sweeps that match none of `O(1)..O(n^2)`.
