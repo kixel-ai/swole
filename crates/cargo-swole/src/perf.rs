@@ -1035,6 +1035,9 @@ pub fn threads(stdout: &str) -> std::collections::BTreeSet<String> {
 pub struct Usage {
 	pub user_ns: u64,
 	pub system_ns: u64,
+	/// Whether the CPU time splits into user and system as read: not where either fell over a
+	/// window, as macOS lets them, whose CPU time is then all in `system_ns`.
+	pub split: bool,
 	/// The process's peak resident memory, in bytes.
 	pub max_rss: u64,
 	pub minor_faults: Option<u64>,
@@ -1048,6 +1051,7 @@ impl Default for Usage {
 		Self {
 			user_ns: 0,
 			system_ns: 0,
+			split: true,
 			max_rss: 0,
 			minor_faults: Some(0),
 			major_faults: Some(0),
@@ -1080,12 +1084,18 @@ impl Usage {
 			"-" => Ok(None),
 			field => value(field).map(Some),
 		};
-		let (user_ns, system_ns, max_rss) = (value(user_ns)?, value(system_ns)?, value(max_rss)?);
+		// A user time of `-` is a window whose split is unknown, beside its whole CPU time.
+		let (user_ns, split) = match user_ns {
+			"-" => (0, false),
+			user_ns => (value(user_ns)?, true),
+		};
+		let (system_ns, max_rss) = (value(system_ns)?, value(max_rss)?);
 		let (minor_faults, major_faults) = (count(minor_faults)?, count(major_faults)?);
 		let (voluntary_switches, involuntary_switches) = (count(voluntary_switches)?, count(involuntary_switches)?);
 		Ok(Self {
 			user_ns,
 			system_ns,
+			split,
 			max_rss,
 			minor_faults,
 			major_faults,
@@ -1098,6 +1108,7 @@ impl Usage {
 	pub fn add(&mut self, other: &Self) {
 		self.user_ns += other.user_ns;
 		self.system_ns += other.system_ns;
+		self.split &= other.split;
 		self.max_rss = self.max_rss.max(other.max_rss);
 		let add = |total: &mut Option<u64>, other: Option<u64>| *total = total.zip(other).map(|(a, b)| a + b);
 		add(&mut self.minor_faults, other.minor_faults);
@@ -1107,14 +1118,15 @@ impl Usage {
 	}
 
 	/// Each measure over `calls` calls, a call's share of each but the peak, which is the process's,
-	/// leaving out each count that fell.
+	/// leaving out each count that fell, and user and system time where their split is unknown.
 	pub fn measures(&self, calls: u64) -> Vec<crate::Measure> {
 		let per = |value: u64| value as f64 / calls as f64;
-		let mut measures = vec![
-			crate::Measure::new("user time", per(self.user_ns), "ns"),
-			crate::Measure::new("system time", per(self.system_ns), "ns"),
-			crate::Measure::new("max RSS", self.max_rss as f64, "bytes"),
-		];
+		let mut measures = Vec::new();
+		if self.split {
+			measures.push(crate::Measure::new("user time", per(self.user_ns), "ns"));
+			measures.push(crate::Measure::new("system time", per(self.system_ns), "ns"));
+		}
+		measures.push(crate::Measure::new("max RSS", self.max_rss as f64, "bytes"));
 		for (name, count, unit) in [
 			("minor faults", self.minor_faults, "faults"),
 			("major faults", self.major_faults, "faults"),
@@ -1792,6 +1804,7 @@ mod tests {
 		let usage = Usage {
 			user_ns: 1,
 			system_ns: 2,
+			split: true,
 			max_rss: 3,
 			minor_faults: Some(4),
 			major_faults: Some(5),
@@ -1839,13 +1852,19 @@ mod tests {
 		assert!(readings("swole counted x 1 a.rs::f\n", 2).is_err());
 		assert!(readings("swole counted 1 2\n", 2).is_err());
 		assert!(readings("swole rusage 1 2\n", 2).is_err());
-		assert!(readings("swole rusage - 2 3 4 5 6 7\n", 2).is_err());
+		assert!(readings("swole rusage 1 - 3 4 5 6 7\n", 2).is_err());
 		// A count that fell is left out of what the usage measures, and of any total it joins.
 		let mut fell = Usage::parse("1 2 3 - 5 6 7").unwrap();
 		assert_eq!(fell.minor_faults, None);
 		fell.add(&usage);
 		let names: Vec<_> = fell.measures(1).into_iter().map(|m| m.name).collect();
 		assert!(!names.contains(&"minor faults".to_owned()) && names.contains(&"major faults".to_owned()));
+		// A split that is unknown keeps its CPU time, but leaves out user and system time.
+		let mut unsplit = Usage::parse("- 9 3 4 5 6 7").unwrap();
+		assert_eq!((unsplit.user_ns + unsplit.system_ns, unsplit.split), (9, false));
+		unsplit.add(&usage);
+		let names: Vec<_> = unsplit.measures(1).into_iter().map(|m| m.name).collect();
+		assert!(!names.contains(&"user time".to_owned()) && !names.contains(&"system time".to_owned()));
 	}
 
 	#[test]

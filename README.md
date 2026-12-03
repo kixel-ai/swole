@@ -741,7 +741,8 @@ Beside each time, `bench` reports what the process used over its samples, from `
 Linux and macOS: user and system CPU time, minor and major page faults, and voluntary and
 involuntary context switches, each a call's share, and the process's peak resident memory. A
 count that fell between two reads in any sample, as macOS lets minor faults, which it reads as all
-faults less page-ins, and the counts of threads that exit, is left out.
+faults less page-ins, and the counts of threads that exit, is left out, as are user and system time
+and the kernel's share where either fell, as macOS lets them when it moves CPU time between them.
 Each covers a sample's whole, steps and inputs built between calls included, which the clock
 leaves out. Where the host has perf counters, `bench` times and counts on the same
 [core](#cores), and counts each side's benchmark with every counter the [probe](#capabilities) found, one process for
