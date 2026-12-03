@@ -408,7 +408,30 @@ fn model() -> Result<String, String> {
 	String::from_utf8(out.stdout).map_err(|_| "sysctl named the CPU in something not UTF-8".to_owned())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn model() -> Result<String, String> {
+	use std::arch::x86_64::__cpuid;
+	if __cpuid(0x8000_0000).eax < 0x8000_0004 {
+		return Err("CPU lacks the CPUID brand string".into());
+	}
+	let mut brand = Vec::with_capacity(48);
+	for leaf in 0x8000_0002..=0x8000_0004 {
+		let r = __cpuid(leaf);
+		for word in [r.eax, r.ebx, r.ecx, r.edx] {
+			brand.extend(word.to_le_bytes());
+		}
+	}
+	let name = std::str::from_utf8(&brand)
+		.map_err(|_| "CPUID brand string is not UTF-8")?
+		.trim_end_matches('\0')
+		.trim();
+	if name.is_empty() {
+		return Err("CPUID brand string is empty".into());
+	}
+	Ok(name.to_owned())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64"))))]
 fn model() -> Result<String, String> {
 	Err("swole names CPUs on Linux and macOS alone".to_owned())
 }

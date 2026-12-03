@@ -16,12 +16,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::hash::{DefaultHasher, Hasher};
-use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::SystemTime;
 
 use serde_json::{Map, Value, json};
 
@@ -79,7 +81,7 @@ fn hash_file(path: &Path) -> std::io::Result<String> {
 /// The variable whose value `env` holds as a hash, or `unset`.
 fn value(env: &BTreeMap<OsString, OsString>, name: &str) -> String {
 	env.get(OsStr::new(name))
-		.map_or_else(|| "unset".to_owned(), |value| digest(value.as_bytes()))
+		.map_or_else(|| "unset".to_owned(), |value| digest(value.as_encoded_bytes()))
 }
 
 /// How a lookup ended, when it did not reuse a result.
@@ -173,11 +175,13 @@ impl QuotaProbe {
 }
 
 /// Removes each directory of records whose working directory is gone, as a deleted checkout's.
+#[cfg(unix)]
 fn prune(dir: &Path) -> Result<(), String> {
 	let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
 	for entry in entries {
 		let place = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?.path();
 		// A directory with no such file is one a run beside this is still writing.
+		use std::os::unix::ffi::OsStrExt;
 		let gone = std::fs::read(place.join(WHERE)).is_ok_and(|cwd| !Path::new(OsStr::from_bytes(&cwd)).exists());
 		if gone
 			&& let Err(e) = std::fs::remove_dir_all(&place)
@@ -211,7 +215,7 @@ fn tools(lib: &Path) -> Result<String, String> {
 	let mut hashes = Digest::new();
 	for name in ["callgrind-amd64-linux", "vgpreload_core-amd64-linux.so"] {
 		let file = lib.join(name);
-		hashes.field(file.as_os_str().as_bytes());
+		hashes.field(file.as_os_str().as_encoded_bytes());
 		hashes.field(
 			hash_file(&file)
 				.map_err(|e| format!("cannot read {}: {e}", file.display()))?
@@ -318,6 +322,7 @@ impl Reuse {
 			eprintln!("swole: results are not reused: cannot create {}: {e}", dir.display());
 			return Ok(None);
 		}
+		#[cfg(unix)]
 		if let Err(e) = prune(&dir) {
 			eprintln!("swole: results are not pruned: {e}");
 		}
@@ -378,7 +383,7 @@ impl Reuse {
 		let command = job.command();
 		// Whatever the run would refuse, a reused result is refused too.
 		let mut env = crate::environment(&command, preload, &job.label, true)?;
-		env.retain(|key, _| !key.as_bytes().starts_with(crate::PAD.as_bytes()));
+		env.retain(|key, _| !key.as_encoded_bytes().starts_with(crate::PAD.as_bytes()));
 		let program = Path::new(command.get_program());
 		let args: Vec<&OsStr> = command.get_args().collect();
 		let cwd = command.get_current_dir().map(Path::to_owned).unwrap_or_default();
@@ -403,25 +408,25 @@ impl Reuse {
 		}
 		parts.insert("executable".to_owned(), binary?);
 		let mut launch = Digest::new();
-		launch.field(program.as_os_str().as_bytes());
+		launch.field(program.as_os_str().as_encoded_bytes());
 		for arg in &args {
-			launch.field(arg.as_bytes());
+			launch.field(arg.as_encoded_bytes());
 		}
 		parts.insert("launch".to_owned(), launch.finish());
 		let mut set = Digest::new();
 		for (key, value) in env.iter().filter(|(key, _)| launched(&key.to_string_lossy())) {
-			set.field(key.as_bytes());
-			set.field(value.as_bytes());
+			set.field(key.as_encoded_bytes());
+			set.field(value.as_encoded_bytes());
 		}
 		parts.insert("harness, Cargo, and CodSpeed variables".to_owned(), set.finish());
 		// A directory for each working directory, so a record of a checkout that is gone goes with it.
-		let place = self.dir.join(digest(cwd.as_os_str().as_bytes()));
+		let place = self.dir.join(digest(cwd.as_os_str().as_encoded_bytes()));
 		let record = |slot: &str| {
 			let mut which = Digest::new();
 			which.field(self.mode.as_bytes());
 			which.field(slot.as_bytes());
-			which.field(program.as_os_str().as_bytes());
-			which.field(cwd.as_os_str().as_bytes());
+			which.field(program.as_os_str().as_encoded_bytes());
+			which.field(cwd.as_os_str().as_encoded_bytes());
 			which.field(name.as_bytes());
 			place.join(format!("{}.json", which.finish()))
 		};
@@ -536,6 +541,12 @@ impl Reuse {
 
 	/// Whether the path, or the link's own target or itself, was written or changed since the run
 	/// began, or cannot be told. A link switched to another file is the link's own change.
+	#[cfg(not(unix))]
+	fn recent(&self, _: &Path) -> bool {
+		true
+	}
+
+	#[cfg(unix)]
 	fn recent(&self, path: &Path) -> bool {
 		let since = |meta: std::io::Result<std::fs::Metadata>| {
 			let Ok(meta) = meta else { return false };
@@ -650,7 +661,7 @@ impl Reuse {
 		if !whose.exists() {
 			// Renamed into place, so a prune beside this never reads half a path.
 			let partial = place.join(format!("where.{}", std::process::id()));
-			std::fs::write(&partial, prepared.cwd.as_os_str().as_bytes())
+			std::fs::write(&partial, prepared.cwd.as_os_str().as_encoded_bytes())
 				.map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
 			std::fs::rename(&partial, &whose).map_err(|e| format!("cannot write {}: {e}", whose.display()))?;
 		}
@@ -677,7 +688,7 @@ fn libraries(program: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> 
 		Some(loader)
 			if Path::new(&loader)
 				.file_name()
-				.is_some_and(|name| name.as_bytes().starts_with(b"ld-linux")) => {}
+				.is_some_and(|name| name.as_encoded_bytes().starts_with(b"ld-linux")) => {}
 		Some(loader) => {
 			return Err(format!(
 				"{} runs under {loader}, whose libraries swole cannot list",
@@ -733,6 +744,12 @@ fn libraries(program: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> 
 }
 
 /// The dynamic loader an ELF64 executable names, or none when it is static.
+#[cfg(not(unix))]
+fn interpreter(_: &Path) -> Result<Option<String>, String> {
+	Err("result reuse needs ELF on Linux".to_owned())
+}
+
+#[cfg(unix)]
 fn interpreter(path: &Path) -> Result<Option<String>, String> {
 	use std::os::unix::fs::FileExt;
 	let bad = || format!("{} is not an x86-64 ELF executable", path.display());
@@ -889,6 +906,12 @@ impl Entry {
 
 	/// What the path holds now, as one line: `error <errno>` when the call would fail, or what it
 	/// would read. Fails when that is nothing swole can check, such as a device's output.
+	#[cfg(not(unix))]
+	fn observe(&self) -> Result<String, String> {
+		Err("observing file identity needs Unix".to_owned())
+	}
+
+	#[cfg(unix)]
 	fn observe(&self) -> Result<String, String> {
 		self.observe_at(Path::new(&self.path))
 	}
@@ -932,13 +955,16 @@ impl Entry {
 					}
 					let mut hash = Digest::new();
 					for (name, kind) in members {
-						hash.field(name.as_bytes());
+						hash.field(name.as_encoded_bytes());
 						hash.field(kind.as_bytes());
 					}
 					Ok(format!("members {}", hash.finish()))
 				}
 				Err(e) => Ok(failed(&e)),
 			},
+			#[cfg(not(unix))]
+			Look::Metadata { .. } => Err("observing file metadata needs Unix".to_owned()),
+			#[cfg(unix)]
 			Look::Metadata { .. } => {
 				let kind = meta.file_type();
 				let mut seen = format!("{kind:?} {:o} {} {}", meta.mode(), meta.uid(), meta.gid());
@@ -948,11 +974,11 @@ impl Entry {
 				Ok(seen)
 			}
 			Look::Link => match std::fs::read_link(path) {
-				Ok(target) => Ok(format!("link {}", digest(target.as_os_str().as_bytes()))),
+				Ok(target) => Ok(format!("link {}", digest(target.as_os_str().as_encoded_bytes()))),
 				Err(e) => Ok(failed(&e)),
 			},
 			Look::Resolved => match std::fs::canonicalize(path) {
-				Ok(real) => Ok(format!("real {}", digest(real.as_os_str().as_bytes()))),
+				Ok(real) => Ok(format!("real {}", digest(real.as_os_str().as_encoded_bytes()))),
 				Err(e) => Ok(failed(&e)),
 			},
 		}
@@ -1139,7 +1165,7 @@ fn decode(value: &Value) -> Result<Found, String> {
 	})
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
 	use super::*;
 
@@ -1334,7 +1360,7 @@ mod tests {
 			std::fs::create_dir_all(dir.join(name)).unwrap();
 			std::fs::write(dir.join(name).join("a.json"), "{}").unwrap();
 			if let Some(whose) = whose {
-				std::fs::write(dir.join(name).join(WHERE), whose.as_os_str().as_bytes()).unwrap();
+				std::fs::write(dir.join(name).join(WHERE), whose.as_os_str().as_encoded_bytes()).unwrap();
 			}
 		}
 		prune(&dir).unwrap();

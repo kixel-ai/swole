@@ -50,6 +50,7 @@ pub fn install() -> Result<PathBuf, String> {
 }
 
 /// Installs the deterministic test preload for this host.
+#[cfg(unix)]
 pub fn test() -> Result<PathBuf, String> {
 	let library = include_bytes!(concat!(env!("OUT_DIR"), "/test-preload.so"));
 	if library.is_empty() {

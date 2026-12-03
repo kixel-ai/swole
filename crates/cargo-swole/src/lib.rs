@@ -66,10 +66,17 @@ mod preload;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "elsewhere nothing profiles"))]
 mod profile;
 mod recorded;
+#[cfg_attr(windows, allow(dead_code, reason = "Windows cannot reuse measured counts"))]
 mod reuse;
 mod scaling;
 mod sites;
+#[cfg(unix)]
 mod test;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(all(windows, not(target_arch = "x86_64")))]
+compile_error!("Windows bench needs an x86_64 CPU with a CPUID brand string");
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -144,6 +151,7 @@ pub fn main() -> ExitCode {
 		print!("{}", fingerprint::cpu());
 		return ExitCode::SUCCESS;
 	}
+	#[cfg(unix)]
 	if matches!(args.first().map(String::as_str), Some(test::GRANTED | test::BATCH)) {
 		// Returns only when it could not become the batch, which, like any program swole runs,
 		// gets none of the capabilities a wrapper raised.
@@ -210,6 +218,12 @@ impl Mode {
 fn cli(args: &[String]) -> Result<(), String> {
 	let (command, rest) = args.split_first().ok_or(USAGE)?;
 	if let Some(mode) = Mode::parse(command) {
+		#[cfg(windows)]
+		match mode {
+			Mode::Quick => return Err("swole quick needs Linux perf counters and pinned inputs".into()),
+			Mode::Sim => return Err("swole sim needs Linux with Valgrind Callgrind".into()),
+			Mode::Bench => {}
+		}
 		// A base is a commit, and no commit's name starts with a dash.
 		let (base, rest) = match rest.split_first() {
 			Some((base, rest)) if !base.starts_with('-') => (Some(base.as_str()), rest),
@@ -245,7 +259,10 @@ fn cli(args: &[String]) -> Result<(), String> {
 		};
 	}
 	match command.as_str() {
+		#[cfg(unix)]
 		"test" => test::test(rest),
+		#[cfg(not(unix))]
+		"test" => Err("swole test needs Unix process groups".to_owned()),
 		"inspect" => inspect::inspect(rest),
 		"bisect" => bisect::bisect(rest),
 		"list" => {
@@ -488,7 +505,14 @@ pub(crate) struct Launch {
 }
 
 impl Launch {
+	/// Only `sim` launches so, which needs Linux.
+	#[cfg(not(unix))]
+	pub(crate) fn new(_: &Command) -> Result<Self, String> {
+		Err("swole sim needs Linux with Valgrind Callgrind".to_owned())
+	}
+
 	/// Links or copies the program `command` launches, found on its `PATH` as `exec` would find it.
+	#[cfg(unix)]
 	pub(crate) fn new(command: &Command) -> Result<Self, String> {
 		use std::os::unix::fs::DirBuilderExt;
 		static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -555,6 +579,7 @@ impl Drop for Launch {
 }
 
 /// Fails when `/tmp` is mounted `noexec`, where no executable [`Launch`] places there can run.
+#[cfg(unix)]
 fn noexec() -> Result<(), String> {
 	#[cfg(target_os = "linux")]
 	{
@@ -575,6 +600,7 @@ fn noexec() -> Result<(), String> {
 
 /// The absolute path of the executable `command` launches: its program, beside its directory
 /// when relative, or the first executable of that name on its `PATH` when a bare name.
+#[cfg(unix)]
 fn executable(command: &Command) -> Result<PathBuf, String> {
 	use std::os::unix::fs::PermissionsExt;
 	let program = Path::new(command.get_program());
@@ -923,15 +949,37 @@ fn resolve_valgrind_lib(command: &mut Command) -> Result<(), String> {
 
 /// swole's directory in the user's cache, created when missing, as a canonical path.
 pub(crate) fn cache() -> Result<PathBuf, String> {
-	let cache = std::env::var_os("XDG_CACHE_HOME")
+	let cache = match std::env::var_os("XDG_CACHE_HOME")
+		.or_else(|| cfg!(windows).then(|| std::env::var_os("LOCALAPPDATA")).flatten())
 		.map(PathBuf::from)
 		.or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".cache")))
-		.ok_or("neither XDG_CACHE_HOME nor HOME is set, so swole's cache has nowhere to go")?
-		.join("swole");
-	std::fs::create_dir_all(&cache).map_err(|e| format!("cannot create {}: {e}", cache.display()))?;
-	cache
+	{
+		Some(cache) => {
+			let cache = cache.join("swole");
+			std::fs::create_dir_all(&cache).map_err(|e| format!("cannot create {}: {e}", cache.display()))?;
+			cache
+		}
+		// An account run without a profile, as `runas /noprofile` does, may set none of them: the
+		// directory captures go in, its `TEMP` once only it and the system can replace that, which
+		// other accounts may still add to, so the cache there is this account's alone.
+		#[cfg(windows)]
+		None => {
+			let cache = windows::capture_parent()
+				.map_err(|e| format!("none of XDG_CACHE_HOME, LOCALAPPDATA, or HOME is set, and {e}"))?
+				.join("swole");
+			windows::kept_directory(&cache)?;
+			cache
+		}
+		#[cfg(not(windows))]
+		None => return Err("neither XDG_CACHE_HOME nor HOME is set, so swole's cache has nowhere to go".to_owned()),
+	};
+	let canonical = cache
 		.canonicalize()
-		.map_err(|e| format!("cannot resolve {}: {e}", cache.display()))
+		.map_err(|e| format!("cannot resolve {}: {e}", cache.display()))?;
+	#[cfg(windows)]
+	return windows::ordinary(&canonical);
+	#[cfg(not(windows))]
+	Ok(canonical)
 }
 
 /// Valgrind on swole's own `PATH`, found once, so the fingerprint and every count run
@@ -946,6 +994,12 @@ pub(crate) fn valgrind_version() -> Result<&'static str, String> {
 	found_valgrind().map(|(_, version)| version.as_str())
 }
 
+#[cfg(not(unix))]
+fn found_valgrind() -> Result<&'static (PathBuf, String), String> {
+	Err("swole sim needs Linux with Valgrind Callgrind".to_owned())
+}
+
+#[cfg(unix)]
 fn found_valgrind() -> Result<&'static (PathBuf, String), String> {
 	static VALGRIND: std::sync::OnceLock<Result<(PathBuf, String), String>> = std::sync::OnceLock::new();
 	VALGRIND
@@ -986,6 +1040,7 @@ fn found_valgrind() -> Result<&'static (PathBuf, String), String> {
 
 /// Fails with what to do unless `version`, as `valgrind --version` prints it, is 3.20 or later,
 /// which added the `--enable-debuginfod` option every launch passes.
+#[cfg(any(unix, test))]
 fn supported(version: &str) -> Result<(), String> {
 	let found = version.strip_prefix("valgrind-").and_then(|v| {
 		let mut parts = v.split('.').map(|part| part.parse::<u32>().ok());
@@ -1001,6 +1056,7 @@ fn supported(version: &str) -> Result<(), String> {
 
 /// The executable `program` that `PATH` finds, if any: absolute, since what runs it may run in a
 /// directory of its own.
+#[cfg(unix)]
 pub(crate) fn which(program: &str) -> Option<PathBuf> {
 	use std::os::unix::fs::PermissionsExt;
 	std::env::split_paths(&std::env::var_os("PATH")?)
@@ -1691,12 +1747,11 @@ const LAUNCH: usize = 1024 * 1024;
 /// each argument and variable with its NUL, the program's path once more for `AT_EXECFN`, and a
 /// pointer for each argument and variable. The rest it adds is the same for every job.
 fn launch(env: &BTreeMap<OsString, OsString>, args: &[&OsStr]) -> usize {
-	use std::os::unix::ffi::OsStrExt;
-	let strings = args.iter().map(|arg| arg.as_bytes().len() + 1).sum::<usize>()
-		+ args.first().map_or(0, |program| program.as_bytes().len() + 1)
+	let strings = args.iter().map(|arg| arg.as_encoded_bytes().len() + 1).sum::<usize>()
+		+ args.first().map_or(0, |program| program.as_encoded_bytes().len() + 1)
 		+ env
 			.iter()
-			.map(|(key, value)| key.as_bytes().len() + value.as_bytes().len() + 2)
+			.map(|(key, value)| key.as_encoded_bytes().len() + value.as_encoded_bytes().len() + 2)
 			.sum::<usize>();
 	strings + 8 * (args.len() + env.len())
 }
@@ -1705,8 +1760,7 @@ fn launch(env: &BTreeMap<OsString, OsString>, args: &[&OsStr]) -> usize {
 /// [`LAUNCH`] bytes, so its initial stack, and every address a count could depend on, sits at the
 /// same place however long the checkout's path is or however large the host's environment.
 fn pad(env: &mut BTreeMap<OsString, OsString>, args: &[&OsStr]) -> Result<(), String> {
-	use std::os::unix::ffi::OsStrExt;
-	env.retain(|key, _| !key.as_bytes().starts_with(PAD.as_bytes()));
+	env.retain(|key, _| !key.as_encoded_bytes().starts_with(PAD.as_bytes()));
 	let name = |i: usize| format!("{PAD}{i:02}");
 	// Each variable's name, `=`, NUL, and pointer.
 	let used = launch(env, args) + (0..PADS).map(|i| name(i).len() + 2 + 8).sum::<usize>();
@@ -2298,6 +2352,7 @@ mod tests {
 	}
 
 	#[test]
+	#[cfg(unix)]
 	fn launches_every_executable_through_one_length_of_path() {
 		use std::os::unix::fs::PermissionsExt;
 		let root = std::env::temp_dir().join(format!("swole-launch-test-{}", std::process::id()));

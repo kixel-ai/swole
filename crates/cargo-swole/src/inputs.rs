@@ -606,7 +606,10 @@ fn dep_info(output: &Path) -> PathBuf {
 			.and_then(|dir| dir.to_str())
 			.and_then(|dir| dir.rsplit_once('-'))
 	{
-		return output.with_file_name(format!("build_script_{}-{hash}.d", stem.replace('-', "_")));
+		return output.with_file_name(format!(
+			"build_script_{}-{hash}.d",
+			stem.strip_suffix(".exe").unwrap_or(stem).replace('-', "_")
+		));
 	}
 	let stem = match name.rsplit_once('.') {
 		Some((stem, "rlib" | "rmeta" | "so" | "a" | "dylib")) => stem.strip_prefix("lib").unwrap_or(stem),
@@ -621,6 +624,7 @@ fn dep_info(output: &Path) -> PathBuf {
 /// same bytes. rustc names it by the crate, with `_` for `-`, and a library's may carry no hash,
 /// so no name is assumed.
 fn copied_from(output: &Path, dirs: &BTreeSet<PathBuf>) -> Result<PathBuf, String> {
+	#[cfg(unix)]
 	use std::os::unix::fs::MetadataExt;
 	let meta = std::fs::metadata(output).map_err(|e| format!("cannot read {}: {e}", output.display()))?;
 	let mut sized = Vec::new();
@@ -638,6 +642,7 @@ fn copied_from(output: &Path, dirs: &BTreeSet<PathBuf>) -> Result<PathBuf, Strin
 			if !found.is_file() || path == output {
 				continue;
 			}
+			#[cfg(unix)]
 			if (found.dev(), found.ino()) == (meta.dev(), meta.ino()) {
 				return Ok(path);
 			}
@@ -767,6 +772,7 @@ mod tests {
 		);
 	}
 
+	#[cfg(unix)]
 	#[test]
 	fn names_the_host_paths_by_call_errno_and_target_leaving_out_the_run_and_the_build() {
 		let mut trace = Trace::default();
@@ -989,6 +995,10 @@ mod tests {
 			("/t/deps/libfoo-0a.rmeta", "/t/deps/foo-0a.d"),
 			("/t/deps/libmacro-0a.so", "/t/deps/macro-0a.d"),
 			("/t/deps/fixture-0a", "/t/deps/fixture-0a.d"),
+			(
+				"/t/build/foo-0a/build-script-build.exe",
+				"/t/build/foo-0a/build_script_build-0a.d",
+			),
 			(
 				"/t/build/foo-bar-0a/build-script-build",
 				"/t/build/foo-bar-0a/build_script_build-0a.d",

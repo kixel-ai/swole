@@ -6,6 +6,7 @@ default:
 
 # Lint the crates, the workflows, the flake, and the quest tree.
 check: clippy
+    cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
     cargo fmt --all --check
     cargo shear
     cargo sort --workspace --check --no-format

@@ -369,7 +369,7 @@ impl Side {
 			None => PathBuf::from(path),
 		};
 		if let Ok(rest) = real.strip_prefix(&self.repo) {
-			return rest.to_string_lossy().into_owned();
+			return rest.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
 		}
 		if let Some((_, rest)) = path.split_once("/lib/rustlib/src/rust/") {
 			return rest.to_owned();
