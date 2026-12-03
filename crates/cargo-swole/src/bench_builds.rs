@@ -14,7 +14,7 @@ use crate::cargo::{self, ArtifactBuild, Build, Discovered, Launch, Listed, Scrat
 use crate::compare::{Checkout, git};
 use crate::fingerprint::Native;
 
-const SCHEMA: u32 = 2;
+const SCHEMA: u32 = 3;
 const MANIFEST: &str = "manifest.json";
 
 #[derive(Serialize, Deserialize)]
@@ -28,6 +28,7 @@ struct Manifest {
 	build: BTreeMap<String, Value>,
 	build_env: BTreeMap<String, String>,
 	native_archives: BTreeMap<PathBuf, Directory>,
+	apple_toolchain: Option<AppleToolchain>,
 	pkg_config: Discovery,
 	executables: Vec<Executable>,
 }
@@ -49,6 +50,7 @@ struct PkgConfig {
 	command: String,
 	version: String,
 	default_path: Vec<PathBuf>,
+	additional: BTreeSet<PathBuf>,
 	files: BTreeMap<PathBuf, Directory>,
 }
 
@@ -60,6 +62,14 @@ struct Host {
 	cpu: String,
 	os_version: Option<String>,
 	libc: Option<String>,
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppleToolchain {
+	sdk_path: String,
+	sdk_build: String,
+	compilers: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -115,7 +125,13 @@ impl Export {
 			.iter()
 			.map(|dir| Ok((dir.clone(), files_at(&head.dir, dir, "a")?)))
 			.collect::<Result<_, String>>()?;
-		let pkg_config = Discovery::record(&head.root, &build, found.pkg_config_scripts());
+		let (apple_toolchain, pkg_config) = match apple_toolchain(&head.dir, &build) {
+			Ok(toolchain) => (
+				toolchain,
+				Discovery::record(&head.root, &build, found.pkg_config_scripts()),
+			),
+			Err(reason) => (None, Discovery::Unverified(reason)),
+		};
 		let mut export = Self {
 			manifest: Manifest {
 				schema_version: SCHEMA,
@@ -126,6 +142,7 @@ impl Export {
 				build: inputs,
 				build_env,
 				native_archives,
+				apple_toolchain,
 				pkg_config,
 				executables: Vec::new(),
 			},
@@ -253,6 +270,9 @@ pub(crate) fn load(path: &Path, base: &Checkout, args: &[String], host: &Native)
 	if saved.build.len() != current.len() {
 		return Err("manifest has unknown build inputs".to_owned());
 	}
+	if saved.apple_toolchain != apple_toolchain(&base.dir, &build)? {
+		return Err("native compiler or macOS SDK differs".to_owned());
+	}
 	for (name, digest) in &saved.build_env {
 		if env_digest(&base.dir, name)? != *digest {
 			return Err(format!("build environment variable {name} differs"));
@@ -264,7 +284,13 @@ pub(crate) fn load(path: &Path, base: &Checkout, args: &[String], host: &Native)
 		}
 	}
 	for expected in pkg_config {
-		let current = PkgConfig::read(&base.root, &build, &expected.package, &expected.variables, None)?;
+		let current = PkgConfig::read(
+			&base.root,
+			&build,
+			&expected.package,
+			&expected.variables,
+			Search::Saved(&expected.additional),
+		)?;
 		if current != expected {
 			return Err("pkg-config's library metadata differs".to_owned());
 		}
@@ -280,8 +306,8 @@ pub(crate) fn load(path: &Path, base: &Checkout, args: &[String], host: &Native)
 		if entry.path != executable_path(index) {
 			return Err(format!("unexpected executable path {}", entry.path.display()));
 		}
-		if entry.names.is_empty() || entry.names.iter().any(|name| !names.insert(name)) {
-			return Err("manifest has missing or duplicate benchmark names".to_owned());
+		if entry.names.iter().any(|name| !names.insert(name)) {
+			return Err("manifest has duplicate benchmark names".to_owned());
 		}
 		let source = path.join(&entry.path);
 		if !fs::symlink_metadata(&source)
@@ -364,6 +390,11 @@ impl Executable {
 			return Err(format!("{} is not a package in the checkout", dir.display()));
 		}
 		let mut env = build.launch.clone();
+		let tunables = std::env::var("GLIBC_TUNABLES").ok();
+		cargo::check_tunables(
+			env.get("GLIBC_TUNABLES").map(String::as_str).or(tunables.as_deref()),
+			tunables.as_deref(),
+		)?;
 		for (key, value) in &self.package_env {
 			if !package_var(key) {
 				return Err(format!("unexpected package variable {key:?}"));
@@ -495,7 +526,13 @@ impl Discovery {
 				.package
 				.strip_prefix(root)
 				.map_err(|_| "the build script's package is outside the checkout".to_owned())?;
-			PkgConfig::read(root, build, package, &script.variables, Some(&script.watched))
+			PkgConfig::read(
+				root,
+				build,
+				package,
+				&script.variables,
+				Search::Declared(&script.watched),
+			)
 		};
 		let mut records = Vec::new();
 		for script in scripts {
@@ -514,6 +551,11 @@ impl Discovery {
 	}
 }
 
+enum Search<'a> {
+	Declared(&'a BTreeSet<PathBuf>),
+	Saved(&'a BTreeSet<PathBuf>),
+}
+
 impl PkgConfig {
 	/// Reads a package's declared search directories, resolving relative paths from the package.
 	fn read(
@@ -521,35 +563,16 @@ impl PkgConfig {
 		build: &ArtifactBuild,
 		package: &Path,
 		variables: &BTreeSet<String>,
-		watched: Option<&BTreeSet<PathBuf>>,
+		search: Search<'_>,
 	) -> Result<Self, String> {
 		let cwd = absolute(&root.join(package))?;
 		if !cwd.starts_with(root) || !cwd.join("Cargo.toml").is_file() {
 			return Err(format!("{} is not a package in the checkout", cwd.display()));
 		}
-		let watched = watched.map(|paths| {
-			paths
-				.iter()
-				.map(|path| path.canonicalize().unwrap_or_else(|_| crate::inputs::landing(path)))
-				.collect::<BTreeSet<_>>()
-		});
-		// A rerun-if-env-changed directive only names Cargo's initial value. The script
-		// must declare its search directories too, so an internal override cannot silently
-		// produce a reusable artifact with no record of the discovery inputs.
-		if watched.as_ref().is_some_and(BTreeSet::is_empty) {
+		if matches!(search, Search::Declared(paths) if paths.is_empty()) {
 			return Err("build script did not declare any library search directories".to_owned());
 		}
-		let names = |base: &str| {
-			let mut names = vec![base.to_owned(), format!("HOST_{base}"), format!("TARGET_{base}")];
-			for target in build.compilers.keys() {
-				names.extend([
-					format!("{base}_{target}"),
-					format!("{base}_{}", target.replace('-', "_")),
-				]);
-			}
-			names
-		};
-		let configured: BTreeSet<_> = names("PKG_CONFIG")
+		let configured: BTreeSet<_> = targeted("PKG_CONFIG", build)
 			.into_iter()
 			.filter(|name| name == "PKG_CONFIG" || variables.contains(name))
 			.filter_map(std::env::var_os)
@@ -593,13 +616,16 @@ impl PkgConfig {
 		};
 		let version = query(&["--version"])?;
 		let search_path = |path: PathBuf| {
-			let joined = cwd.join(&path);
-			let resolved = joined
-				.canonicalize()
-				.unwrap_or_else(|_| crate::inputs::landing(&joined));
-			match resolved.strip_prefix(root) {
+			let joined = crate::inputs::landing(&cwd.join(&path));
+			if path.is_relative() && joined.canonicalize().is_ok_and(|resolved| !resolved.starts_with(root)) {
+				return Err(format!(
+					"relative pkg-config path {} leaves the checkout",
+					path.display()
+				));
+			}
+			match joined.strip_prefix(root) {
 				Ok(relative) => Ok(relative.to_owned()),
-				Err(_) if path.is_absolute() => Ok(resolved),
+				Err(_) if path.is_absolute() => Ok(joined),
 				Err(_) => Err(format!(
 					"relative pkg-config path {} leaves the checkout",
 					path.display()
@@ -612,7 +638,7 @@ impl PkgConfig {
 			.collect::<Result<Vec<_>, String>>()?;
 		let explicit = ["PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR"]
 			.into_iter()
-			.flat_map(names)
+			.flat_map(|name| targeted(name, build))
 			.filter(|name| matches!(name.as_str(), "PKG_CONFIG_PATH" | "PKG_CONFIG_LIBDIR") || variables.contains(name))
 			.filter_map(std::env::var_os)
 			.flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
@@ -620,19 +646,38 @@ impl PkgConfig {
 			.map(search_path)
 			.collect::<Result<BTreeSet<_>, String>>()?;
 		let dirs: BTreeSet<_> = default_path.iter().cloned().chain(explicit).collect();
-		if dirs.is_empty() {
+		let additional = match search {
+			Search::Declared(watched) => {
+				// The inherited environment cannot reveal directories a build script adds itself.
+				let declared = watched
+					.iter()
+					.filter_map(|path| {
+						if path.extension().is_some_and(|extension| extension == "pc") {
+							path.parent()
+						} else {
+							(!path.is_file()).then_some(path.as_path())
+						}
+					})
+					.map(|path| search_path(path.to_owned()))
+					.collect::<Result<BTreeSet<_>, String>>()?;
+				if let Some(missing) = dirs.difference(&declared).next() {
+					return Err(format!(
+						"build script did not declare pkg-config search directory {}",
+						missing.display()
+					));
+				}
+				declared.difference(&dirs).cloned().collect()
+			}
+			Search::Saved(additional) => additional.clone(),
+		};
+		if dirs.is_empty() && additional.is_empty() {
 			return Err("pkg-config reported no verifiable search directories".to_owned());
 		}
 		let files = dirs
 			.into_iter()
+			.chain(additional.iter().cloned())
 			.map(|dir| {
 				let path = root.join(&dir);
-				if watched.as_ref().is_some_and(|watched| !watched.contains(&path)) {
-					return Err(format!(
-						"build script did not declare pkg-config search directory {}",
-						dir.display()
-					));
-				}
 				Ok((dir, files_at(&cwd, &path, "pc")?))
 			})
 			.collect::<Result<_, String>>()?;
@@ -642,9 +687,21 @@ impl PkgConfig {
 			command: file_digest(&cwd, &program)?,
 			version,
 			default_path,
+			additional,
 			files,
 		})
 	}
+}
+
+fn targeted(name: &str, build: &ArtifactBuild) -> Vec<String> {
+	let mut names = vec![name.to_owned(), format!("HOST_{name}"), format!("TARGET_{name}")];
+	for target in build.compilers.keys() {
+		names.extend([
+			format!("{name}_{target}"),
+			format!("{name}_{}", target.replace('-', "_")),
+		]);
+	}
+	names
 }
 
 fn inputs(checkout: &Checkout, args: &[String]) -> Result<(ArtifactBuild, BTreeMap<String, Value>), String> {
@@ -738,6 +795,7 @@ fn build_var(name: &str) -> bool {
 			| "CXXFLAGS"
 			| "LDFLAGS"
 			| "SDKROOT"
+			| "DEVELOPER_DIR"
 			| "MACOSX_DEPLOYMENT_TARGET"
 			| "SOURCE_DATE_EPOCH"
 			| "LIBRARY_PATH"
@@ -761,6 +819,55 @@ fn build_var(name: &str) -> bool {
 		.any(|prefix| name.starts_with(prefix))
 			&& name != "CARGO_TARGET_DIR"
 			&& name != "CARGO_BUILD_TARGET_DIR"
+			&& name != "NIX_BUILD_TOP"
+}
+
+fn apple_toolchain(dir: &Path, build: &ArtifactBuild) -> Result<Option<AppleToolchain>, String> {
+	if !cfg!(target_os = "macos") {
+		return Ok(None);
+	}
+	let query = |program: &std::ffi::OsStr, args: &[&str]| -> Result<String, String> {
+		let out = Command::new(program)
+			.args(args)
+			.envs(&build.launch)
+			.current_dir(dir)
+			.output()
+			.map_err(|err| format!("cannot verify the macOS native toolchain with {program:?}: {err}"))?;
+		if !out.status.success() {
+			return Err(format!(
+				"cannot verify the macOS native toolchain with {program:?} ({})",
+				out.status
+			));
+		}
+		String::from_utf8(out.stdout)
+			.map(|text| text.trim_end().to_owned())
+			.map_err(|_| "macOS toolchain output is not UTF-8".to_owned())
+	};
+	let xcrun = std::ffi::OsStr::new("xcrun");
+	let sdk_path = query(xcrun, &["--show-sdk-path"])?;
+	let sdk_build = query(xcrun, &["--show-sdk-build-version"])?;
+	let clang = query(xcrun, &["--find", "clang"])?;
+	let mut tools = BTreeSet::from(["cc".into(), "c++".into(), clang.into()]);
+	for key in ["CC", "CXX"].into_iter().flat_map(|name| targeted(name, build)) {
+		tools.extend(build.launch.get(&key).map(Into::into).or_else(|| std::env::var_os(key)));
+	}
+	let mut compilers = BTreeMap::new();
+	for tool in tools {
+		if Path::new(&tool).is_relative() && Path::new(&tool).components().count() != 1 {
+			return Err(format!("cannot verify the package-relative macOS compiler {tool:?}"));
+		}
+		let version = query(&tool, &["--version"])?;
+		if version.is_empty() {
+			return Err(format!("the macOS compiler {tool:?} did not report a version"));
+		}
+		let tool = tool.into_string().map_err(|_| "macOS compiler path is not UTF-8")?;
+		compilers.insert(tool, version);
+	}
+	Ok(Some(AppleToolchain {
+		sdk_path,
+		sdk_build,
+		compilers,
+	}))
 }
 
 fn compatibility(host: &Native) -> Result<Host, String> {

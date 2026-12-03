@@ -122,6 +122,17 @@ impl Launch {
 	}
 }
 
+/// Verifies that the benchmark uses the tunables named by swole's fingerprint.
+pub(crate) fn check_tunables(actual: Option<&str>, inherited: Option<&str>) -> Result<(), String> {
+	if actual != inherited {
+		return Err(
+			"a Cargo [env] sets GLIBC_TUNABLES, which the fingerprint would not see: set it in the environment instead"
+				.to_owned(),
+		);
+	}
+	Ok(())
+}
+
 /// Runs as `cargo bench`'s or `cargo test`'s runner: records the target it is handed, as JSON in
 /// the directory `CAPTURE_DIR` names, and exits without running it. A leading `--target <triple>`
 /// names the triple the runner was configured for.
@@ -910,6 +921,12 @@ pub(crate) fn discover(dir: &Path, how: &Build, export_root: Option<&Path>) -> R
 	let mut found = Vec::new();
 	for ((target, launch), listed) in targets.into_iter().zip(listed) {
 		let Some((harness, names)) = listed? else {
+			if export_root.is_some() {
+				return Err(format!(
+					"cannot export {}: the target did not identify a benchmark harness",
+					target.name
+				));
+			}
 			eprintln!(
 				"swole: benchmark target {} lists no benchmark through swole or CodSpeed's crates, so adds none",
 				target.name
@@ -917,12 +934,10 @@ pub(crate) fn discover(dir: &Path, how: &Build, export_root: Option<&Path>) -> R
 			continue;
 		};
 		if names.is_empty() {
-			// Only a CodSpeed target that skipped each benchmark lists none.
-			eprintln!(
-				"swole: benchmark target {} has only benchmarks CodSpeed's crates skip, such as iter_custom's, \
-				 so adds none",
-				target.name
-			);
+			eprintln!("swole: benchmark target {} lists no benchmarks", target.name);
+			if export_root.is_none() {
+				continue;
+			}
 		}
 		for name in &names {
 			if !seen.insert(name.clone()) {
@@ -1564,18 +1579,16 @@ fn build(dir: &Path, args: &[String], workspace: &Path, export_root: Option<&Pat
 	if !status.success() {
 		return Err(format!("cargo bench failed ({status})"));
 	}
-	let (native_paths, pkg_config_scripts) = native.resolve(export_root.unwrap_or(dir))?;
+	let (native_paths, pkg_config_scripts) = native.resolve(export_root.unwrap_or(dir), workspace)?;
 	let mut launches = launches(captures)?;
 	// The fingerprint reads GLIBC_TUNABLES from swole's environment, so a Cargo `[env]`
 	// that sets another would count under a label that does not describe it.
 	let tunables = std::env::var("GLIBC_TUNABLES").ok();
 	for launch in launches.values() {
-		if launch.env.get("GLIBC_TUNABLES") != tunables.as_ref() {
-			return Err(
-				"a Cargo [env] sets GLIBC_TUNABLES, which the fingerprint would not see: set it in the environment instead"
-					.to_owned(),
-			);
-		}
+		check_tunables(
+			launch.env.get("GLIBC_TUNABLES").map(String::as_str),
+			tunables.as_deref(),
+		)?;
 	}
 	let reruns = units.reruns()?;
 	if let Some(source) = configured_env(dir, args, &env, &reruns)? {
@@ -1676,7 +1689,7 @@ impl NativeInputs {
 		Ok(())
 	}
 
-	fn resolve(self, root: &Path) -> Result<(BTreeSet<PathBuf>, Vec<PkgConfigScript>), String> {
+	fn resolve(self, root: &Path, workspace: &Path) -> Result<(BTreeSet<PathBuf>, Vec<PkgConfigScript>), String> {
 		let mut paths = BTreeSet::new();
 		let mut pkg_config = Vec::new();
 		for message in self.scripts {
@@ -1727,7 +1740,8 @@ impl NativeInputs {
 					Some(("dependency" | "crate" | "framework", _)) => continue,
 					_ => entry,
 				};
-				let path = package.join(path);
+				// Cargo invokes rustc from the workspace, even when a build script runs in its package.
+				let path = workspace.join(path);
 				let resolved = match path.canonicalize() {
 					Ok(resolved) => resolved,
 					Err(err) if err.kind() == std::io::ErrorKind::NotFound => path.clone(),
@@ -1842,24 +1856,23 @@ fn ran(stdout: &str) -> Result<Option<(Harness, Vec<String>)>, String> {
 			.collect()
 	};
 	let (harness, codspeed) = (names(HARNESS_RAN), names(CODSPEED_CHECKED));
+	let release = stdout
+		.lines()
+		.rev()
+		.find_map(|line| line.strip_prefix(HARNESS_LISTED_VERSION));
 	// A benchmark's own `Skipping:` line is not CodSpeed's, which follows CodSpeed's header.
 	let starts = |prefix: &str| stdout.lines().any(|line| line.starts_with(prefix));
 	let is_codspeed = !codspeed.is_empty() || (starts(CODSPEED_HARNESS) && starts(CODSPEED_SKIPPED));
-	match (harness.is_empty(), is_codspeed) {
-		(true, false) => Ok(None),
-		(false, false) => {
+	match (!harness.is_empty() || release.is_some(), is_codspeed) {
+		(false, false) => Ok(None),
+		(true, false) => {
 			// The last, which the harness prints right before its names, after any line of a
 			// benchmark's own as its args evaluate.
-			same_release(
-				stdout
-					.lines()
-					.rev()
-					.find_map(|line| line.strip_prefix(HARNESS_LISTED_VERSION)),
-			)?;
+			same_release(release)?;
 			Ok(Some((Harness::Swole, harness)))
 		}
-		(true, true) => Ok(Some((Harness::CodSpeed, codspeed))),
-		(false, true) => Err("it ran benchmarks through both swole and CodSpeed's crates".to_owned()),
+		(false, true) => Ok(Some((Harness::CodSpeed, codspeed))),
+		(true, true) => Err("it ran benchmarks through both swole and CodSpeed's crates".to_owned()),
 	}
 }
 
@@ -1927,6 +1940,7 @@ mod tests {
 		assert_eq!(harness, Harness::CodSpeed);
 		assert_eq!(names, ["benches/a.rs::g::f[1]", "benches/a.rs::g::h"]);
 		let version = format!("\nswole version {}\n", env!("CARGO_PKG_VERSION"));
+		assert_eq!(ran(&version).unwrap(), Some((Harness::Swole, Vec::new())));
 		let out = format!(
 			"a benchmark's own line{version}swole ran benches/a.rs::f[1]\nswole ran benches/a.rs::m::g\nlast time swole ran this benchmark\n"
 		);

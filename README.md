@@ -698,8 +698,9 @@ data or Mach-O loader search paths.
 
 On a later runner, pass that directory to `swole bench <base> --base-builds <dir>` with the same
 Cargo selectors. The runner checks the commit, build configuration, toolchain, resolved CPU and
-target features, harness version, host compatibility, external native archives reported by Cargo's
-build scripts, pkg-config metadata when used by those scripts, and executable digests. Pkg-config
+target features, harness version, host compatibility, the macOS C compiler and SDK, external native
+archives reported by Cargo's build scripts, pkg-config metadata when used by those scripts, and
+executable digests. Pkg-config
 reuse needs the build script to declare its search directories to Cargo. Relative search paths
 resolve from the script's package and must stay within the checkout. Swole still checks out `<base>`
 and launches each base benchmark from its package directory, then measures both sides live. If

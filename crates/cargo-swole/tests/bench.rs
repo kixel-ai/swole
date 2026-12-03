@@ -931,6 +931,8 @@ fn reuses_a_clean_commits_linked_benchmarks_with_its_package_fixtures() {
 	let internal_pc = dir.join("internal-pkgconfig");
 	fs::create_dir(&internal_pc).unwrap();
 	fs::write(internal_pc.join("fixture.pc"), &metadata).unwrap();
+	let extra_pc = dir.join("declared-pkgconfig");
+	fs::create_dir(&extra_pc).unwrap();
 	let pkg_config = dir.join("fixture-pkg-config");
 	fs::write(
 		&pkg_config,
@@ -939,8 +941,13 @@ case $1 in
 --version) echo 1.0;;
 --variable=pc_path) echo '';;
 --variable=libdir)
-    dir=${PKG_CONFIG_PATH##*:}
-    sed -n 's/^libdir=//p' "$dir/fixture.pc";;
+    IFS=:
+    for dir in $PKG_CONFIG_PATH; do
+        if [ -f "$dir/fixture.pc" ]; then
+            exec sed -n 's/^libdir=//p' "$dir/fixture.pc"
+        fi
+    done
+    exit 1;;
 *) exit 1;;
 esac
 "#,
@@ -963,6 +970,7 @@ esac
 		r#"fn main() {
     println!("cargo:rerun-if-env-changed=NATIVE_FIXTURE_OPTIONAL");
     println!("cargo:rerun-if-env-changed=NATIVE_FIXTURE_INTERNAL_PKG_CONFIG");
+    println!("cargo:rerun-if-env-changed=NATIVE_FIXTURE_DECLARED_PKG_CONFIG");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
     let search = if let Some(path) = std::env::var_os("NATIVE_FIXTURE_INTERNAL_PKG_CONFIG") {
@@ -974,7 +982,9 @@ esac
             assert!(path.is_dir(), "{} must resolve from the build script's package", path.display());
             println!("cargo:rerun-if-changed={}", path.display());
         }
-        paths
+        let extra = std::path::PathBuf::from(std::env::var_os("NATIVE_FIXTURE_DECLARED_PKG_CONFIG").unwrap());
+        println!("cargo:rerun-if-changed={}", extra.display());
+        std::env::join_paths(std::iter::once(extra).chain(std::env::split_paths(&paths))).unwrap()
     };
     let out = std::process::Command::new(std::env::var_os("PKG_CONFIG").unwrap())
         .env("PKG_CONFIG_PATH", search).args(["--variable=libdir", "fixture"]).output().unwrap();
@@ -1034,6 +1044,8 @@ fn main() { swole::main(); }
 	let artifact = dir.join("builds");
 	let unverified = dir.join("unverified-builds");
 	let report = dir.join("report.json");
+	let tunables = "glibc.malloc.trim_threshold=131072";
+	let config = format!("env.GLIBC_TUNABLES={tunables:?}");
 	let artifact_path = artifact.to_str().unwrap();
 	let search = std::env::join_paths([Path::new("metadata"), &pc_dir]).unwrap();
 	let command = |cwd: &Path, args: &[&str], selectors: &[&str], flags: &str| {
@@ -1051,11 +1063,15 @@ fn main() { swole::main(); }
 			.env("CARGO_NET_OFFLINE", "true")
 			.env("CARGO_PKG_FIXTURE_PRIVATE", "external-env-value")
 			.env("NATIVE_FIXTURE_OPTIONAL", &missing)
+			.env("NATIVE_FIXTURE_DECLARED_PKG_CONFIG", &extra_pc)
 			.env("PKG_CONFIG", &pkg_config)
 			.env("PKG_CONFIG_PATH", &search)
 			.env_remove("NATIVE_FIXTURE_INTERNAL_PKG_CONFIG")
 			.env_remove("CARGO_ENCODED_RUSTFLAGS")
 			.env("RUSTFLAGS", flags);
+		if cfg!(target_os = "linux") {
+			command.args(["--config", &config]).env("GLIBC_TUNABLES", tunables);
+		}
 		command
 	};
 	let run_at = |cwd: &Path, args: &[&str], selectors: &[&str], flags: &str| {
@@ -1086,6 +1102,19 @@ fn main() { swole::main(); }
 		"{stderr}"
 	);
 	assert!(!stderr.contains("building benchmarks in"), "{stderr}");
+	fs::remove_file(&report).unwrap();
+	let bad_destination = dir.join("missing-parent/builds");
+	let failed_export = run(&["--save-builds", bad_destination.to_str().unwrap()], &selectors, "");
+	let stderr = String::from_utf8_lossy(&failed_export.stderr);
+	assert!(
+		!failed_export.status.success() && stderr.contains("cannot create build artifact directory"),
+		"{stderr}"
+	);
+	assert!(String::from_utf8_lossy(&failed_export.stdout).contains("consumer/benches/fixture.rs::fixture"));
+	assert!(
+		report.is_file(),
+		"the finished run's report must survive an export error"
+	);
 	let save_unverified = run_unverified(&["--save-builds", unverified.to_str().unwrap()]);
 	succeeded(&save_unverified);
 	let manifest_path = artifact.join("manifest.json");
@@ -1111,7 +1140,10 @@ fn main() { swole::main(); }
 		// GitHub Actions downloads recorded executables without their original mode.
 		fs::set_permissions(&exe, fs::Permissions::from_mode(0o644)).unwrap();
 	}
-	let used = run(&reuse, &selectors, "");
+	let used = command(&repo, &reuse, &selectors, "")
+		.env("NIX_BUILD_TOP", &dir)
+		.output()
+		.unwrap();
 	succeeded(&used);
 	let stderr = String::from_utf8_lossy(&used.stderr);
 	assert!(stderr.contains("reusing linked benchmarks"), "{stderr}");
@@ -1121,6 +1153,18 @@ fn main() { swole::main(); }
 	assert_eq!(paired["base"]["fixture"]["value"], 2.0, "{data}");
 	assert_eq!(paired["head"]["fixture"]["value"], 4.0, "{data}");
 	assert_eq!(paired["change"]["value"], 2.0, "{data}");
+	if cfg!(target_os = "linux") {
+		let changed = command(&repo, &reuse, &selectors, "")
+			.env_remove("GLIBC_TUNABLES")
+			.output()
+			.unwrap();
+		let stderr = String::from_utf8_lossy(&changed.stderr);
+		assert!(!changed.status.success(), "{stderr}");
+		assert!(
+			stderr.contains("skipping saved base builds") && stderr.contains("GLIBC_TUNABLES"),
+			"{stderr}"
+		);
+	}
 
 	// Keep the original library directory intact while internally selected metadata changes.
 	fs::write(
@@ -1160,6 +1204,10 @@ fn main() { swole::main(); }
 	fs::write(&pc, "libdir=/new/version\n").unwrap();
 	fallback("pkg-config's library metadata differs", &selectors, "");
 	fs::write(&pc, &metadata).unwrap();
+	let added = extra_pc.join("fixture.pc");
+	fs::write(&added, "libdir=/new/version\n").unwrap();
+	fallback("pkg-config's library metadata differs", &selectors, "");
+	fs::remove_file(added).unwrap();
 	for (field, value, reason) in [
 		("commit", serde_json::json!("deadbeef"), "manifest commit"),
 		("harness", serde_json::json!("0.0.0"), "harness version"),

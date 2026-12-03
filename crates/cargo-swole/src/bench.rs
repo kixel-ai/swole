@@ -682,9 +682,6 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		Some(bench_libc) => native.with_libc(Some(bench_libc)),
 		None => native,
 	};
-	if let (Some(path), Some(export)) = (&options.save_builds, pending_export) {
-		export.write(path, &native)?;
-	}
 	let [base_native, head_native] = rustflags.each_ref().map(|flags| native.with_rustflags(flags));
 	let [base_host, head_host] = [&base_native, &head_native].map(Native::label);
 	eprintln!("swole: fingerprint {head_host}");
@@ -738,6 +735,9 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		)
 		.write(path)?;
 		eprintln!("swole: wrote {}", path.display());
+	}
+	if let (Some(path), Some(export)) = (&options.save_builds, pending_export) {
+		export.write(path, &native)?;
 	}
 	Ok(())
 }
