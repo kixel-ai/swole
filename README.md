@@ -311,7 +311,7 @@ The path hash has three limits, each a read that can change a count while the ha
   unseen.
 
 The preload records each path a process opens, stats, lists, or resolves (`open`, `openat`,
-`fopen`, `opendir`, `fdopendir`, `stat`, `lstat`, `fstatat`, `statx`, `readlink`,
+`fopen`, `opendir`, `fdopendir`, `stat`, `lstat`, `fstat`, `fstatat`, `statx`, `readlink`,
 `readlinkat`, `access`, `faccessat`, and `realpath`, with their `64` and fortified forms), with
 the error it found, if any, and a link's target, relative to the directory swole runs in when
 under it; a process's look at itself, under
@@ -408,11 +408,26 @@ changed` or `the variable X changed`. A result depends on:
   CodSpeed set, which [what a benchmark reads](#what-a-benchmark-reads) leaves out of its trace;
 - everything its processes read in setup during the counting and allocation passes, traced as
   that section says and observed again: each variable's value, a file's contents, a directory's
-  members, a path's metadata (type, permissions, owner, and for a file its size and modification
-  time), a link's target, and a path that was missing.
+  members, a path's metadata, a link's target, a path that was missing, and the success or error
+  of each replayed `access` or `faccessat` permission check. Permission checks on open descriptors
+  and empty-path stats on the process's current directory trigger a fresh measurement.
 
-What swole cannot observe again is never kept: a path opened for writing, a device or other file
-that is not a regular one, a path the trace could not resolve, a read by a call it does not know,
+Regular file and symlink stats compare their metadata except access time, including the inode,
+link count, and change time. Legacy directory and device stats compare identity and permissions,
+including the device number. Directory and device `statx` calls also compare the requested
+non-atime fields and their availability, including mount IDs. A permission-only query can still
+reuse a count after unrelated directory writes or terminal I/O.
+
+Successful opens and descriptor stats must still match the path, device, inode, and mount of the
+benchmark's descriptor. Unique mount IDs require Linux 6.8 or newer and scope reuse to the
+current boot. Rust's CPU quota probe can reuse counts across scopes with matching quota bytes and
+file size, which Rust uses to reserve its read buffer.
+Before keeping a count, swole also checks that pathname stats replay the metadata returned to
+setup. If the cache-only trace fills or the evidence cannot be verified, swole measures fresh and
+keeps the full measurement trace.
+
+What swole cannot observe again is never kept: a path opened for writing, the contents of a device
+or another special file, a path the trace could not resolve, a read by a call it does not know,
 an input written as the run began, a setup that started a process or opened a socket (the
 preload records `fork`, `posix_spawn`, `system`, `popen`, and `socket`, so a child that loads no
 preload counts too). A benchmark beside which other threads ran is sampled fresh on every run.
@@ -427,8 +442,10 @@ result, and rejects the flag. A record is replaced by the benchmark's next resul
 cache holds at most one per benchmark and checkout, and a [compare](#compare) one per side;
 delete `~/.cache/swole/results` to clear it. When one side of a `sim` compare has no record that
 holds, it checks the other side's, so a benchmark whose inputs are the same on both sides counts
-under Valgrind once, and alternating between two revisions keeps both warm; the reason a side with
-no record of its own measures fresh is then the other side's, `since the other side counted`. A
+under Valgrind once. Each side stays warm while its observations still match. A checkout that
+replaces an input can change its inode or metadata even when the bytes match that side's
+record, so swole measures the benchmark fresh. The reason a side with no record of its own
+measures fresh is then the other side's, `since the other side counted`. A
 change the trace misses (a `dlopen`ed library, a walk of `environ`) then shows as no change even
 on a first compare, so pass `--no-cache` for one. `quick` never checks the other side, since a
 native count reused across sides would show no change at all.
