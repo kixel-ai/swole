@@ -1626,6 +1626,14 @@ fn probe() -> bool {
 			std::fs::remove_file(path).unwrap();
 			true
 		}
+		"target-tmp" => {
+			// Cargo's scratch directory for benchmarks, which a later run may have emptied.
+			let scratch = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("setup-scratch");
+			std::fs::write(&scratch, "scratch").unwrap();
+			std::fs::read(&scratch).unwrap();
+			std::fs::remove_file(&scratch).unwrap();
+			true
+		}
 		"tmpfile" => {
 			use std::io::{Read, Seek, Write};
 			use std::os::unix::fs::OpenOptionsExt;
@@ -1878,7 +1886,7 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	assert_eq!(host(&repo).0, linked);
 	std::fs::write(&probe, "another").unwrap();
 	assert_ne!(host(&repo).0, linked);
-	// A set of two file digests stays the same when the links trade targets.
+	// Two links trading targets moves the hash, since each digest names the link it was opened as.
 	let other = probe.with_extension("baseline");
 	std::fs::write(&other, "baseline").unwrap();
 	let baseline = repo.join("a/baseline");
@@ -1904,6 +1912,17 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	// A setup's own unnamed file is no external fixture to verify.
 	std::fs::write(repo.join("a/operation"), "tmpfile").unwrap();
 	let (out, _) = run("sim", &repo, &[], &["--", "--bench", "host"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	// So is a scratch file under `CARGO_TARGET_TMPDIR`, even with the target directory outside the checkout.
+	std::fs::write(repo.join("a/operation"), "target-tmp").unwrap();
+	let target = probe.with_extension("target");
+	let (out, _) = run(
+		"sim",
+		&repo,
+		&[("CARGO_TARGET_DIR", target.to_str().unwrap())],
+		&["--", "--bench", "host"],
+	);
+	std::fs::remove_dir_all(&target).unwrap();
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	std::fs::remove_file(repo.join("a/linked")).unwrap();
 	std::fs::remove_file(probe.with_extension("output")).unwrap();

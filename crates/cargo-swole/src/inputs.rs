@@ -297,6 +297,13 @@ impl<'a> Roots<'a> {
 			PathBuf::from("/dev/shm"),
 			temp.to_owned(),
 		]);
+		// Cargo's `CARGO_TARGET_TMPDIR`, `tmp` beside each profile's directory, wherever the build is.
+		temps.extend(
+			owned
+				.iter()
+				.filter(|(_, label)| label.starts_with("profile/"))
+				.filter_map(|(profile, _)| Some(profile.parent()?.join("tmp"))),
+		);
 		temps.extend(
 			temps
 				.iter()
@@ -901,8 +908,15 @@ impl Units {
 					.as_str()
 					.and_then(|path| Path::new(path).parent())
 				{
-					// Cargo's path package ID includes the checkout location before the fragment.
-					let label = if let Some(id) = package.strip_prefix("path+") {
+					// Cargo's path package ID includes the checkout location before the fragment, or
+					// before 1.77, in parentheses after the name and version.
+					let label = if let Some((name, version)) = package
+						.strip_suffix(')')
+						.and_then(|id| id.split_once(" (path+"))
+						.and_then(|(id, _)| id.split_once(' '))
+					{
+						format!("{name}@{version}")
+					} else if let Some(id) = package.strip_prefix("path+") {
 						let (source, version) = id.rsplit_once('#').unwrap_or((id, ""));
 						let name = source.rsplit('/').next().unwrap_or(source);
 						if version.contains('@') {
@@ -1377,19 +1391,21 @@ mod tests {
 
 	#[test]
 	fn aliases_distinguish_invocation_and_checkout_and_ignore_member_versions() {
-		let repo = PathBuf::from("/src/project");
-		let member = repo.join("crates/sweep");
+		// Forward-slash literals, since `join` would add a `\` on Windows.
 		let owned = BTreeMap::from([
-			(repo.clone(), "checkout".to_owned()),
-			(member.clone(), "package/sweep@1.0.1".to_owned()),
+			(PathBuf::from("/src/project"), "checkout".to_owned()),
+			(
+				PathBuf::from("/src/project/crates/sweep"),
+				"package/sweep@1.0.1".to_owned(),
+			),
 		]);
 		let roots = Roots::new(&owned, Path::new("/work/driver"), Path::new("/scratch"));
 		let aliases = [
-			Path::new("/work/driver/input.bin"),
-			&repo.join("input.bin"),
-			&member.join("input.bin"),
+			"/work/driver/input.bin",
+			"/src/project/input.bin",
+			"/src/project/crates/sweep/input.bin",
 		]
-		.map(|p| roots.alias(p).unwrap());
+		.map(|p| roots.alias(Path::new(p)).unwrap());
 		assert_eq!(
 			aliases,
 			[
@@ -1419,6 +1435,28 @@ mod tests {
 		assert_eq!(alias, None);
 	}
 
+	#[cfg(unix)]
+	#[test]
+	fn leaves_setup_scratch_under_cargos_target_tmpdir_to_the_build() {
+		// `CARGO_TARGET_TMPDIR` is `tmp` beside each profile's directory, here in a target directory
+		// outside the checkout. Setup's scratch file there is gone by the time swole would hash it.
+		let owned = BTreeMap::from([
+			(PathBuf::from("/checkout"), "checkout".to_owned()),
+			(
+				PathBuf::from("/target/x86_64-unknown-linux-gnu/release"),
+				"profile/release".to_owned(),
+			),
+		]);
+		let roots = Roots::new(&owned, Path::new("/checkout"), Path::new("/scratch"));
+		let tmp = "/target/x86_64-unknown-linux-gnu/tmp/fixture";
+		let mut trace = Trace::default();
+		trace
+			.parse(&format!("setup open 0 0 {tmp}  {tmp} {}\nend\n", "0".repeat(112)), None)
+			.unwrap();
+		assert_eq!(trace.host(&roots, true, &mut Digests::new()), Ok(BTreeSet::new()));
+	}
+
+	#[cfg(unix)]
 	#[test]
 	fn verifies_allocation_opens_according_to_the_allocation_pass() {
 		let mut allocations = Trace::default();
@@ -1597,6 +1635,7 @@ mod tests {
 		);
 	}
 
+	#[cfg(unix)]
 	#[test]
 	fn keeps_an_unhashed_open_to_its_requested_path() {
 		// The descriptor's target differs with the terminal or pipe each run inherits.
@@ -1615,6 +1654,7 @@ mod tests {
 		);
 	}
 
+	#[cfg(unix)]
 	#[test]
 	fn fails_an_exact_count_on_an_unresolved_open_even_under_the_checkout() {
 		// The preload could not resolve the descriptor, as for a path of PATH_MAX or more, so a
@@ -1629,6 +1669,7 @@ mod tests {
 		assert!(err.contains("could not identify"), "{err}");
 	}
 
+	#[cfg(unix)]
 	#[test]
 	fn fails_an_exact_count_on_a_fixture_unlinked_before_its_open_was_identified() {
 		let mut trace = Trace::default();
@@ -1740,6 +1781,22 @@ mod tests {
 			}))
 			.unwrap();
 		assert!(units.outputs().contains_key(Path::new("/home/u/foo")));
+		// A path package's label leaves out its checkout, in either of Cargo's package ID formats.
+		for (id, manifest) in [
+			("path+file:///one/sweep#1.0.1", "/one/sweep/Cargo.toml"),
+			("path+file:///two/crates/s#sweep@1.0.1", "/two/crates/s/Cargo.toml"),
+			("sweep 1.0.1 (path+file:///three/sweep)", "/three/sweep/Cargo.toml"),
+		] {
+			let mut units = Units::default();
+			units
+				.note(&serde_json::json!({
+					"reason": "compiler-artifact", "package_id": id, "filenames": ["/t/x/release/deps/d-0d"],
+					"manifest_path": manifest,
+				}))
+				.unwrap();
+			let dir = Path::new(manifest).parent().unwrap();
+			assert_eq!(units.outputs()[dir], "package/sweep@1.0.1", "{id}");
+		}
 	}
 
 	#[test]

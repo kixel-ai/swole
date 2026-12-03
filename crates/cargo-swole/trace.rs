@@ -5,7 +5,8 @@
 //!
 //! It records and judges nothing: swole decides which reads are the harness's own, which the
 //! environment's hash takes, and which fail the run, so that policy can change without this
-//! library's hash, and every series with it.
+//! library's hash, and every series with it. A readable open's stamp is still taken here, since
+//! only its live descriptor can say what kind of file setup reached and whether it had a name.
 //!
 //! Only glibc's entry points are seen: code that walks `environ` itself, or reaches a file through
 //! glibc's own internal calls (`getaddrinfo`'s read of `/etc/hosts`, `realpath`'s lookups) or a raw
