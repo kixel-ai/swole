@@ -51,7 +51,7 @@ impl Usage {
 	pub fn add_since(self, start: Self, total: &mut Self) {
 		// macOS splits the process's CPU time between user and system as it reads it, so either can
 		// fall between two reads while their sum does not: then the sum's rise splits as the later
-		// read splits its total, which is how macOS itself splits it.
+		// read splits its total.
 		let total_ns = self.user_ns + self.system_ns;
 		let cpu = total_ns.saturating_sub(start.user_ns + start.system_ns);
 		let user = match (
