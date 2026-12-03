@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
@@ -46,8 +46,9 @@ pub(super) struct Binary {
 	pub(super) libtest: bool,
 	pub(super) triple: String,
 	pub(super) digest: String,
-	/// Its launch directory and environment, with the checkout's paths as their placeholders.
+	/// Its launch directory, with the checkout's paths as their placeholders.
 	pub(super) dir: String,
+	/// Its launch environment, as `Cache::environment` gives it.
 	pub(super) env: BTreeMap<String, String>,
 	pub(super) tests: Vec<String>,
 	/// The checkout whose path the binary holds, which alone may replay its passes.
@@ -89,34 +90,12 @@ fn builds(name: &str) -> bool {
 	NAMES.contains(&name) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
-/// The configuration files Cargo and rustup read from `dir` up, and Cargo's home's, that exist.
-fn configs(dir: &Path) -> Vec<PathBuf> {
-	let mut found = Vec::new();
-	for ancestor in dir.ancestors() {
-		for name in [
-			".cargo/config.toml",
-			".cargo/config",
-			"rust-toolchain.toml",
-			"rust-toolchain",
-		] {
-			let path = ancestor.join(name);
-			if path.is_file() {
-				found.push(path);
-			}
-		}
-	}
-	let home = std::env::var_os("CARGO_HOME")
-		.map(PathBuf::from)
-		.or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".cargo")));
-	if let Some(home) = home {
-		for name in ["config.toml", "config"] {
-			let path = home.join(name);
-			if path.is_file() && !found.contains(&path) {
-				found.push(path);
-			}
-		}
-	}
-	found
+/// The toolchain files rustup reads from `dir` up that exist.
+fn toolchain_files(dir: &Path) -> Vec<PathBuf> {
+	dir.ancestors()
+		.flat_map(|ancestor| ["rust-toolchain.toml", "rust-toolchain"].map(|name| ancestor.join(name)))
+		.filter(|path| path.is_file())
+		.collect()
 }
 
 /// What names the toolchain a build runs: the rustc it finds, by its path, size and time, and,
@@ -126,8 +105,11 @@ fn toolchain(roots: &Roots) -> Result<String, String> {
 	let mut parts = Vec::new();
 	for program in ["rustc", "cargo"] {
 		let variable = program.to_uppercase();
-		let path = match std::env::var_os(&variable) {
-			Some(path) => PathBuf::from(path),
+		// As Cargo runs it: a bare name is found on PATH, and a path from where Cargo runs.
+		let path = match std::env::var_os(&variable).map(PathBuf::from) {
+			Some(path) if path.components().count() > 1 => path,
+			Some(name) => crate::which(&name.to_string_lossy())
+				.ok_or(format!("{variable} names {}, which is not on PATH", name.display()))?,
 			None => crate::which(program).ok_or(format!("swole test needs {program} on PATH"))?,
 		};
 		let resolved = path
@@ -200,7 +182,13 @@ impl Request {
 			return Ok(None);
 		};
 		let roots = Roots::new(&root, None)?;
-		let configs: Vec<Value> = configs(&cwd)
+		let caller: BTreeMap<String, String> = std::env::vars_os()
+			.filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+			.collect();
+		// Cargo's own reading of its configuration, `--config` files and includes among them.
+		let (mut files, configured) = crate::cargo::config_files(&cwd, args, &caller)?;
+		files.extend(toolchain_files(&cwd));
+		let configs: Vec<Value> = files
 			.iter()
 			.map(|path| {
 				let seen = match std::fs::read_to_string(path) {
@@ -222,9 +210,18 @@ impl Request {
 		}) else {
 			unreachable!()
 		};
-		let env = std::env::vars()
+		// A variable Cargo's `[env]` sets takes the caller's value instead, unless forced, which the
+		// tests then read however their build went.
+		let env = caller
+			.iter()
 			.filter(|(name, _)| builds(name))
-			.map(|(name, value)| (name, Value::from(variable(&roots, Some(&value)))))
+			.map(|(name, value)| (name.clone(), Some(value.as_str())))
+			.chain(
+				configured
+					.iter()
+					.map(|name| (name.clone(), caller.get(name).map(String::as_str))),
+			)
+			.map(|(name, value)| (name, Value::from(variable(&roots, value))))
 			.collect();
 		Ok(Some(Self { root, vars, env }))
 	}
@@ -396,15 +393,16 @@ fn depinfo_paths(line: &str) -> Vec<String> {
 /// Why a build's manifests are not recorded: something Cargo reruns on that they cannot key.
 struct Unkeyed(String);
 
-/// Records the build `request` named, which `built` reports, in `cache`, whose roots name the
-/// workspace and target directory Cargo did, with the test binaries it made: unless the workspace
-/// Cargo found is not the one `request` guessed, or the build reran on something no input keys,
-/// which leaves it to build again.
+/// Records the build `request` named, started at `since`, which `built` reports, in `cache`,
+/// whose roots name the workspace and target directory Cargo did, with the test binaries it made:
+/// unless the workspace Cargo found is not the one `request` guessed, the build reran on
+/// something no input keys, or an input changed while it ran, which leaves it to build again.
 pub(super) fn record(
 	cache: &Cache,
 	request: &Request,
 	built: &Built,
 	binaries: &[Binary],
+	since: SystemTime,
 	elapsed: Duration,
 ) -> Result<(), String> {
 	let roots = cache.roots();
@@ -420,6 +418,26 @@ pub(super) fn record(
 			return Ok(());
 		}
 	};
+	// Cargo writes the lockfile itself as it resolves, which then holds what it built with.
+	let lockfile = name(roots, &request.root.join("Cargo.lock"));
+	let workspace: Vec<Input> = inputs
+		.workspace
+		.iter()
+		.filter(|input| Some(&input.path) != lockfile.as_ref())
+		.cloned()
+		.collect();
+	if let Some(input) = inputs
+		.packages
+		.values()
+		.chain([&workspace])
+		.find_map(|inputs| cache.unsettled(inputs, since))
+	{
+		eprintln!(
+			"swole: the next run builds before replaying any pass, since {} changed while this one built",
+			input.path
+		);
+		return Ok(());
+	}
 	let manifests: BTreeSet<&PathBuf> = built.local.values().collect();
 	let Some(target) = roots.target().first().and_then(|target| {
 		roots
@@ -517,7 +535,30 @@ fn inputs(roots: &Roots, request: &Request, built: &Built) -> Result<Inputs, Unk
 	};
 	let mut packages: BTreeMap<PathBuf, BTreeSet<Input>> = BTreeMap::new();
 	for manifest in built.local.values() {
-		packages.entry(manifest.clone()).or_default().extend(file(manifest));
+		let inputs = packages.entry(manifest.clone()).or_default();
+		inputs.extend(file(manifest));
+		// Cargo finds targets it is not told of by what these directories, and each directory in
+		// those holding targets, list: a new test file is a new test binary.
+		let dir = manifest.parent().unwrap_or(manifest);
+		for listed in ["src", "src/bin", "tests", "benches", "examples"] {
+			let listed = dir.join(listed);
+			let below = match listed.ends_with("src") {
+				true => Vec::new(),
+				false => std::fs::read_dir(&listed)
+					.into_iter()
+					.flatten()
+					.filter_map(|entry| entry.ok())
+					.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+					.map(|entry| entry.path())
+					.collect(),
+			};
+			for listed in std::iter::once(listed).chain(below) {
+				inputs.extend(name(roots, &listed).map(|path| Input {
+					seen: observe(&listed, true),
+					path,
+				}));
+			}
+		}
 	}
 	let mut deps = built.deps.clone();
 	for (manifest, output) in &built.copied {
@@ -563,6 +604,27 @@ fn inputs(roots: &Roots, request: &Request, built: &Built) -> Result<Inputs, Unk
 	}
 	for (id, (output, _)) in &built.scripts {
 		let Some(manifest) = built.local.get(id) else {
+			// A dependency's script reruns on what it says, as a local one does, beside the sources
+			// its lockfile pins; whichever package it builds for, the workspace keys it.
+			let text = std::fs::read_to_string(output)
+				.map_err(|e| Unkeyed(format!("cannot read {}: {e}", output.display())))?;
+			for directive in text.lines().filter_map(directive) {
+				if let Some(var) = directive.strip_prefix("rerun-if-env-changed=") {
+					workspace.push(env(roots, var));
+				} else if let Some(path) = directive.strip_prefix("rerun-if-changed=")
+					&& Path::new(path).is_absolute()
+					&& !pinned(Path::new(path))
+				{
+					let path = Path::new(path);
+					if !path.exists() {
+						return Err(Unkeyed(format!("{id} reruns on {}, which is missing", path.display())));
+					}
+					workspace.extend(name(roots, path).map(|named| Input {
+						path: named,
+						seen: tree(path, false, roots),
+					}));
+				}
+			}
 			continue;
 		};
 		let dir = manifest.parent().unwrap_or(manifest);
@@ -570,10 +632,7 @@ fn inputs(roots: &Roots, request: &Request, built: &Built) -> Result<Inputs, Unk
 		let text =
 			std::fs::read_to_string(output).map_err(|e| Unkeyed(format!("cannot read {}: {e}", output.display())))?;
 		let mut reruns = false;
-		for line in text.lines() {
-			let line = line.trim();
-			let directive = line.strip_prefix("cargo::").or_else(|| line.strip_prefix("cargo:"));
-			let Some(directive) = directive else { continue };
+		for directive in text.lines().filter_map(directive) {
 			if let Some(path) = directive.strip_prefix("rerun-if-changed=") {
 				reruns = true;
 				let path = dir.join(path);
@@ -603,6 +662,8 @@ fn inputs(roots: &Roots, request: &Request, built: &Built) -> Result<Inputs, Unk
 			});
 		}
 	}
+	workspace.sort();
+	workspace.dedup();
 	Ok(Inputs {
 		workspace,
 		packages: packages
@@ -610,6 +671,12 @@ fn inputs(roots: &Roots, request: &Request, built: &Built) -> Result<Inputs, Unk
 			.map(|(manifest, inputs)| (manifest, inputs.into_iter().collect()))
 			.collect(),
 	})
+}
+
+/// What a build script's output line says to Cargo, if it is a directive.
+fn directive(line: &str) -> Option<&str> {
+	let line = line.trim();
+	line.strip_prefix("cargo::").or_else(|| line.strip_prefix("cargo:"))
 }
 
 /// The input a variable `name` is, at its value now.

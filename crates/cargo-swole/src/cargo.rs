@@ -1126,6 +1126,8 @@ fn codspeed_root(root: &Path) -> Result<PathBuf, String> {
 struct Source {
 	/// What an error calls it: a path, `--config <arg>`, or the environment.
 	name: String,
+	/// The file it was read from, if any.
+	path: Option<PathBuf>,
 	table: toml::Table,
 }
 
@@ -1206,6 +1208,24 @@ fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result
 	Ok(Config { files, cli })
 }
 
+/// Every config file Cargo reads for a build of `args` in `dir`, includes and `--config` files
+/// among them, and the names their `[env]` tables and `--config`s set.
+#[cfg(unix)]
+pub(crate) fn config_files(
+	dir: &Path,
+	args: &[String],
+	env: &BTreeMap<String, String>,
+) -> Result<(Vec<PathBuf>, BTreeSet<String>), String> {
+	let config = config(dir, args, env)?;
+	let sources = config.files.iter().chain(&config.cli);
+	let files = sources.clone().filter_map(|source| source.path.clone()).collect();
+	let names = sources
+		.filter_map(|source| source.table.get("env")?.as_table())
+		.flat_map(|table| table.keys().cloned())
+		.collect();
+	Ok((files, names))
+}
+
 /// Names that Cargo's files and command-line options explicitly pass to launched programs.
 #[cfg(unix)]
 pub(crate) fn launch_env_keys(
@@ -1213,14 +1233,7 @@ pub(crate) fn launch_env_keys(
 	args: &[String],
 	env: &BTreeMap<String, String>,
 ) -> Result<BTreeSet<String>, String> {
-	let config = config(dir, args, env)?;
-	Ok(config
-		.files
-		.iter()
-		.chain(&config.cli)
-		.filter_map(|source| source.table.get("env")?.as_table())
-		.flat_map(|table| table.keys().cloned())
-		.collect())
+	Ok(config_files(dir, args, env)?.1)
 }
 
 /// Adds the config file at `path`, and the files it includes before it, to `out`.
@@ -1240,7 +1253,10 @@ fn add_file(path: &Path, out: &mut Vec<Source>, including: &mut Vec<PathBuf>) ->
 	including.push(canonical);
 	let added = add_table(table, base, path.display().to_string(), out, including);
 	including.pop();
-	added
+	added?;
+	// The table itself is the last one `add_table` pushed, after its includes.
+	out.last_mut().expect("add_table adds the table").path = Some(path.to_owned());
+	Ok(())
 }
 
 /// Adds one config table, called `name`, and the files it includes before it to `out`, reading
@@ -1276,7 +1292,11 @@ fn add_table(
 			add_file(&path, out, including)?;
 		}
 	}
-	out.push(Source { name, table });
+	out.push(Source {
+		name,
+		path: None,
+		table,
+	});
 	Ok(())
 }
 

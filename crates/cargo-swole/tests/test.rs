@@ -1273,7 +1273,7 @@ mod embeds {
 		assert!(passed, "{report}");
 		// Each edit, the variables and arguments it runs with, and whether Cargo leaves the build
 		// fresh, which the recorded build should then match.
-		let edits: [Case; 13] = [
+		let edits: [Case; 14] = [
 			("nothing", Edit::None, &[], &[], true),
 			(
 				"a file outside every package",
@@ -1343,6 +1343,13 @@ mod embeds {
 					".cargo",
 					&[("config.toml", "[build]\nrustflags = [\"--cfg\", \"fx\"]\n")],
 				),
+				&[],
+				&[],
+				false,
+			),
+			(
+				"a new test target",
+				Edit::Create("crates/app/tests", &[("new.rs", "#[test]\nfn new() {}\n")]),
 				&[],
 				&[],
 				false,

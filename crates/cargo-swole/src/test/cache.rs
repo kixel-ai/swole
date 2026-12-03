@@ -25,7 +25,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
@@ -209,6 +209,24 @@ pub(super) fn cpu() -> Result<String, String> {
 	Ok(flags.join(" "))
 }
 
+/// Whether this host lets a process set up an io_uring, which a test can probe and pass
+/// vacuously without, as it can a CPU feature.
+fn io_uring() -> bool {
+	#[cfg(target_os = "linux")]
+	{
+		// io_uring_params, which io_uring_setup fills in.
+		let mut params = [0u8; 120];
+		// SAFETY: io_uring_setup writes at most the io_uring_params `params` holds.
+		let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, 1u32, params.as_mut_ptr()) };
+		if fd >= 0 {
+			// SAFETY: the descriptor io_uring_setup just returned, which nothing else holds.
+			unsafe { libc::close(fd as libc::c_int) };
+			return true;
+		}
+	}
+	false
+}
+
 /// What every key of a run shares.
 pub(super) struct Cache {
 	store: Store,
@@ -217,6 +235,7 @@ pub(super) struct Cache {
 	remote: OnceLock<Result<Option<Remote>, String>>,
 	roots: Roots,
 	cpu: String,
+	io_uring: bool,
 	preload: String,
 	timeout: Duration,
 	ignored: bool,
@@ -278,6 +297,7 @@ pub(super) struct Launch<'a> {
 	pub(super) hash: &'a str,
 	pub(super) triple: &'a str,
 	pub(super) dir: &'a str,
+	/// Its environment, as [`Cache::environment`] gives it.
 	pub(super) env: &'a BTreeMap<String, String>,
 }
 
@@ -289,6 +309,7 @@ impl Cache {
 			remote: OnceLock::new(),
 			roots,
 			cpu: cpu()?,
+			io_uring: io_uring(),
 			preload: blake3::hash(&preload).to_hex().to_string(),
 			timeout,
 			ignored,
@@ -303,6 +324,7 @@ impl Cache {
 			remote: OnceLock::from(Ok(remote)),
 			roots,
 			cpu: "avx2 sse2".to_owned(),
+			io_uring: true,
 			preload: "preload".to_owned(),
 			timeout: Duration::from_secs(60),
 			ignored: false,
@@ -332,6 +354,7 @@ impl Cache {
 		let Value::Object(vars) = json!({
 			"cpu": self.cpu,
 			"ignored": self.ignored.to_string(),
+			"io_uring": self.io_uring.to_string(),
 			"preload": self.preload,
 			"schema": schema,
 			"timeout_ns": self.timeout.as_nanos().to_string(),
@@ -380,12 +403,20 @@ impl Cache {
 		}
 	}
 
+	/// A launch's environment `env` as a key holds it: each value a digest, as [`variable`] takes
+	/// it, so no value, a credential's included, is ever stored or published.
+	pub(super) fn environment(&self, env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+		env.iter()
+			.map(|(name, value)| (name.clone(), variable(&self.roots, Some(value))))
+			.collect()
+	}
+
 	/// The key of running `tests` of the binary `launch` describes.
 	pub(super) fn key(&self, launch: &Launch, tests: &[String]) -> Key {
 		let env: BTreeMap<String, Value> = launch
 			.env
 			.iter()
-			.map(|(name, value)| (name.clone(), Value::from(self.roots.portable(value))))
+			.map(|(name, value)| (name.clone(), Value::from(value.as_str())))
 			.collect();
 		let mut vars = self.shared(SCHEMA);
 		vars.insert("binary".to_owned(), Value::from(launch.hash));
@@ -541,19 +572,27 @@ impl Cache {
 		Ok(lines(&metadata, &key.identity))
 	}
 
-	/// Records that `key`'s batch passed with `statuses` in `elapsed`, having observed `traces`, in
-	/// which paths under the `host` directories, the launch's library and program paths, key nothing:
-	/// here, and on the remote where this host publishes. Errs, naming what it observed, when the
-	/// cache cannot key what it observed, which fails the batch.
+	/// Records that `key`'s batch, started at `since`, passed with `statuses` in `elapsed`, having
+	/// observed `traces`, in which paths under the `host` directories, the launch's library and
+	/// program paths, key nothing: here, and on the remote where this host publishes. Errs, naming
+	/// what it observed, when the cache cannot key what it observed, which fails the batch.
 	pub(super) fn record(
 		&self,
 		key: &Key,
 		traces: &[Trace],
 		host: &[PathBuf],
 		statuses: &[(String, Status)],
+		since: SystemTime,
 		elapsed: Duration,
 	) -> Result<(), String> {
 		let inputs = self.inputs(traces, host)?;
+		if let Some(input) = self.unsettled(&inputs, since) {
+			eprintln!(
+				"swole: {} changed while a batch that read it ran, so its pass is not cached",
+				input.path
+			);
+			return Ok(());
+		}
 		let output: Vec<String> = statuses
 			.iter()
 			.map(|(name, status)| {
@@ -635,6 +674,45 @@ impl Cache {
 			})();
 		}
 		Ok(())
+	}
+
+	/// The first of `inputs` in the workspace that changed after `since`, whose contents now a task
+	/// that started then may not have read. The target directory's are Cargo's, which the build
+	/// that wrote them finished before. Linux stamps a change by a clock up to a tick behind, so one
+	/// in the first tick after `since`, before the task could start reading, may pass.
+	pub(super) fn unsettled<'a>(&self, inputs: &'a [Input], since: SystemTime) -> Option<&'a Input> {
+		let after = |path: &Path| {
+			std::fs::symlink_metadata(path).is_ok_and(|metadata| {
+				let changed = std::time::UNIX_EPOCH
+					+ Duration::new(
+						u64::try_from(metadata.ctime()).unwrap_or(0),
+						u32::try_from(metadata.ctime_nsec()).unwrap_or(0),
+					);
+				changed > since
+			})
+		};
+		inputs.iter().find(|input| {
+			if !input.path.starts_with(WORKSPACE) {
+				return false;
+			}
+			let Some(path) = self.roots.absolute(&input.path) else {
+				return false;
+			};
+			// A change's time, which no one can set back as they can a modification's.
+			match Mode::of(&input.seen) {
+				Mode::Plain | Mode::Listing => after(&path),
+				Mode::Tree | Mode::Package => {
+					after(&path)
+						|| walk(
+							&path,
+							Mode::of(&input.seen) == Mode::Package,
+							&self.roots,
+							|_, full, _| !after(full),
+						)
+						.is_err()
+				}
+			}
+		})
 	}
 
 	/// What the batch observed, as inputs, or why the cache cannot key it.
@@ -770,9 +848,23 @@ fn resolve(path: &Path) -> PathBuf {
 	}
 }
 
-/// What `path` holds now, following symlinks, as an input records it: missing, a directory (with
-/// a digest of its entries' names and types when `listing`), a file's digest, or what else it is.
+/// What `path` holds now, as an input records it: what [`held`] says, following symlinks, and
+/// where `path` is itself a symlink, what it points to, which a test reading the link sees.
 pub(super) fn observe(path: &Path, listing: bool) -> String {
+	let seen = held(path, listing);
+	match std::fs::symlink_metadata(path) {
+		Ok(metadata) if metadata.file_type().is_symlink() => match std::fs::read_link(path) {
+			Ok(link) => format!("{seen}|link:{}", link.display()),
+			Err(err) => format!("{seen}|link-error:{:?}", err.kind()),
+		},
+		_ => seen,
+	}
+}
+
+/// What `path` holds now, following symlinks: missing, a directory (with a digest of its
+/// entries' names and types when `listing`), a file's digest, size and whether it is executable,
+/// or what else it is.
+fn held(path: &Path, listing: bool) -> String {
 	let metadata = match std::fs::metadata(path) {
 		Ok(metadata) => metadata,
 		Err(err)
@@ -821,7 +913,16 @@ pub(super) fn observe(path: &Path, listing: bool) -> String {
 			Ok(file) => file,
 			Err(err) => return format!("error:{:?}", err.kind()),
 		}) {
-			Ok(_) => format!("file:{}:{}", hash.finalize().to_hex(), metadata.len()),
+			Ok(_) => {
+				use std::os::unix::fs::PermissionsExt;
+				let executable = metadata.permissions().mode() & 0o111 != 0;
+				format!(
+					"file:{}:{}{}",
+					hash.finalize().to_hex(),
+					metadata.len(),
+					if executable { ":x" } else { "" }
+				)
+			}
 			Err(err) => format!("error:{:?}", err.kind()),
 		};
 	}
@@ -851,16 +952,48 @@ pub(super) fn tree(path: &Path, package: bool, roots: &Roots) -> String {
 		return observe(path, false);
 	}
 	let mut hash = blake3::Hasher::new();
+	let walked = walk(path, package, roots, |rel, full, kind| {
+		let seen = if kind.is_dir() {
+			"dir".to_owned()
+		} else if kind.is_symlink() {
+			match std::fs::read_link(full) {
+				Ok(link) => format!("link:{}", link.display()),
+				Err(_) => return false,
+			}
+		} else {
+			observe(full, false)
+		};
+		let rel = rel.as_os_str().as_bytes();
+		hash.update(&(rel.len() as u64).to_le_bytes());
+		hash.update(rel);
+		hash.update(&(seen.len() as u64).to_le_bytes());
+		hash.update(seen.as_bytes());
+		true
+	});
+	if walked.is_err() {
+		return "error:list".to_owned();
+	}
+	let kind = if package { "package" } else { "tree" };
+	format!("{kind}:{}", hash.finalize().to_hex())
+}
+
+/// Visits each entry under the directory `path`, in order, as [`tree`] keys them, with its path
+/// relative to `path`, its own, and its type: every one but the target directory and, for a
+/// `package`, hidden entries and nested packages. Errs where an entry cannot be read, or `visit`
+/// returns false.
+fn walk(
+	path: &Path,
+	package: bool,
+	roots: &Roots,
+	mut visit: impl FnMut(&Path, &Path, std::fs::FileType) -> bool,
+) -> Result<(), ()> {
 	let mut pending = vec![PathBuf::new()];
 	while let Some(below) = pending.pop() {
 		let dir = path.join(&below);
-		let Ok(entries) = std::fs::read_dir(&dir) else {
-			return "error:list".to_owned();
-		};
-		let mut entries: Vec<_> = match entries.collect::<Result<_, _>>() {
-			Ok(entries) => entries,
-			Err(_) => return "error:list".to_owned(),
-		};
+		let mut entries: Vec<_> = std::fs::read_dir(&dir)
+			.map_err(|_| ())?
+			.collect::<Result<_, _>>()
+			.map_err(|_| ())?;
 		entries.sort_by_key(std::fs::DirEntry::file_name);
 		// Pushed in reverse, so the walk visits each directory's entries in order.
 		let mut dirs = Vec::new();
@@ -873,34 +1006,21 @@ pub(super) fn tree(path: &Path, package: bool, roots: &Roots) -> String {
 			if roots.target.contains(&full) {
 				continue;
 			}
-			let Ok(kind) = entry.file_type() else {
-				return "error:list".to_owned();
-			};
+			let kind = entry.file_type().map_err(|_| ())?;
 			if kind.is_dir() && package && full.join("Cargo.toml").exists() {
 				continue;
 			}
 			let rel = below.join(&name);
-			let seen = if kind.is_dir() {
+			if kind.is_dir() {
 				dirs.push(rel.clone());
-				"dir".to_owned()
-			} else if kind.is_symlink() {
-				match std::fs::read_link(&full) {
-					Ok(link) => format!("link:{}", link.display()),
-					Err(_) => "error:link".to_owned(),
-				}
-			} else {
-				observe(&full, false)
-			};
-			let rel = rel.as_os_str().as_bytes();
-			hash.update(&(rel.len() as u64).to_le_bytes());
-			hash.update(rel);
-			hash.update(&(seen.len() as u64).to_le_bytes());
-			hash.update(seen.as_bytes());
+			}
+			if !visit(&rel, &full, kind) {
+				return Err(());
+			}
 		}
 		pending.extend(dirs.into_iter().rev());
 	}
-	let kind = if package { "package" } else { "tree" };
-	format!("{kind}:{}", hash.finalize().to_hex())
+	Ok(())
 }
 
 /// What a variable holds as an input records it: unset, or a digest of its value with the
@@ -1054,7 +1174,10 @@ mod tests {
 	}
 
 	fn launch_env(root: &Path) -> BTreeMap<String, String> {
-		BTreeMap::from([("CARGO_MANIFEST_DIR".to_owned(), root.to_str().unwrap().to_owned())])
+		BTreeMap::from([
+			("CARGO_MANIFEST_DIR".to_owned(), root.to_str().unwrap().to_owned()),
+			("DATABASE_URL".to_owned(), "postgres://user:hunter2@db".to_owned()),
+		])
 	}
 
 	fn trace(records: &[(u8, &Path)], tmp: &Path) -> Trace {
@@ -1100,7 +1223,7 @@ mod tests {
 		let store = scratch.0.join("store");
 		let cache = Cache::with(&store, None, roots);
 		let tests = vec!["a".to_owned(), "b".to_owned()];
-		let env = launch_env(&root);
+		let env = cache.environment(&launch_env(&root));
 		let key = cache.key(
 			&Launch {
 				hash: "bin",
@@ -1122,9 +1245,23 @@ mod tests {
 		];
 		let records: Vec<(u8, &Path)> = records.iter().map(|(tag, path)| (*tag, path.as_path())).collect();
 		let statuses = vec![("a".to_owned(), Status::Ok), ("b".to_owned(), Status::Ignored)];
-		cache
-			.record(&key, &[trace(&records, &tmp)], &[], &statuses, Duration::from_millis(5))
-			.unwrap();
+		// A batch that started before its fixtures were last written may have read what they held
+		// before, so its pass is not recorded.
+		let record = |since| {
+			cache
+				.record(
+					&key,
+					&[trace(&records, &tmp)],
+					&[],
+					&statuses,
+					since,
+					Duration::from_millis(5),
+				)
+				.unwrap()
+		};
+		record(SystemTime::UNIX_EPOCH);
+		assert!(cache.lookup(&key).unwrap().is_none());
+		record(SystemTime::now());
 		assert_eq!(cache.lookup(&key).unwrap().unwrap(), statuses);
 		// Another checkout of the same files, at another path, with its own store pointed at the
 		// same one, finds it.
@@ -1138,7 +1275,7 @@ mod tests {
 				hash: "bin",
 				triple: "x86_64-unknown-linux-gnu",
 				dir: other.to_str().unwrap(),
-				env: &launch_env(&other),
+				env: &moved.environment(&launch_env(&other)),
 			},
 			&tests,
 		);
@@ -1156,8 +1293,8 @@ mod tests {
 		assert!(moved.lookup(&moved_key).unwrap().is_none());
 		std::fs::remove_file(other.join("fixtures/new")).unwrap();
 		assert!(moved.lookup(&moved_key).unwrap().is_some());
-		// Another binary, test list, or timeout is another key.
-		let env = launch_env(&root);
+		// Another binary, test list, timeout, CPU, or io_uring support is another key.
+		let env = cache.environment(&launch_env(&root));
 		let launch = Launch {
 			hash: "bin2",
 			triple: "x86_64-unknown-linux-gnu",
@@ -1178,6 +1315,16 @@ mod tests {
 		stricter.timeout = cache.timeout;
 		stricter.cpu = "sse2".to_owned();
 		assert_ne!(stricter.key(&launch, &tests).identity, key.identity);
+		stricter.cpu = cache.cpu.clone();
+		stricter.io_uring = false;
+		assert_ne!(stricter.key(&launch, &tests).identity, key.identity);
+		// No value of the environment is in what a key publishes.
+		let descriptor = serde_json::to_string(&key.fields).unwrap();
+		assert!(
+			launch_env(&root)
+				.values()
+				.all(|value| !descriptor.contains(value.as_str()))
+		);
 	}
 
 	#[test]

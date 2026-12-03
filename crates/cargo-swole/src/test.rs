@@ -22,7 +22,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
@@ -402,6 +402,8 @@ pub fn test(args: &[String]) -> Result<(), String> {
 	}
 	let options = Options::parse(args)?;
 	let started = Instant::now();
+	// What a build reads must not change after this, for its record to hold what Cargo read.
+	let since = SystemTime::now();
 	let jobs = match options.jobs {
 		Some(jobs) => jobs,
 		None => std::thread::available_parallelism()
@@ -487,10 +489,7 @@ pub fn test(args: &[String]) -> Result<(), String> {
 				triple: triple.clone(),
 				digest: digest.clone(),
 				dir: cache.roots().portable(&dir.to_string_lossy()),
-				env: env
-					.iter()
-					.map(|(name, value)| (name.clone(), cache.roots().portable(value)))
-					.collect(),
+				env: cache.environment(env),
 				tests: tests.clone(),
 				checkout: pinned.then(|| cache.roots().checkout()[0].clone()),
 				manifest: manifest.clone(),
@@ -509,7 +508,7 @@ pub fn test(args: &[String]) -> Result<(), String> {
 	if let (Some(cache), Some(request)) = (&run.cache, &request)
 		&& recorded.len() == binaries.len()
 	{
-		packages::record(cache, request, &units, &recorded, built)?;
+		packages::record(cache, request, &units, &recorded, since, built)?;
 	}
 	let total: usize = selected.iter().map(|(_, tests)| tests.len()).sum();
 	if total == 0 {
@@ -1043,7 +1042,10 @@ fn build(
 	};
 	let mut command = Command::new("cargo");
 	command.args(["test", "--message-format=json-render-diagnostics"]);
-	let (remapped, linked) = match remap {
+	// Only a native Linux test without a runner is cached, so a build with none leaves the
+	// rustflags to Cargo.
+	let cacheable = cfg!(target_os = "linux") && runners.get(&host).is_some_and(Vec::is_empty);
+	let (remapped, linked) = match remap.filter(|_| cacheable) {
 		Some(root) => (
 			cargo::add_rustflags(&mut command, dir, &options.cargo, &env, &cargo::remap(root)?)?,
 			cargo::unused_rpaths(&env, root)?,
@@ -1885,6 +1887,7 @@ fn dispatch(
 	let cached = match (&run.cache, digest, &binary.launch) {
 		(Some(cache), Some(hash), Launch::Native { triple, dir, env, .. }) => {
 			let dir = &dir.to_string_lossy();
+			let env = &cache.environment(env);
 			Some((cache, cache.key(&cache::Launch { hash, triple, dir, env }, tests)))
 		}
 		_ => None,
@@ -1906,6 +1909,7 @@ fn dispatch(
 			.collect());
 	}
 	let started = Instant::now();
+	let since = SystemTime::now();
 	let mut traces = Vec::new();
 	let mut outcomes = run_batch(binary, index, tests, run.options.timeout, |tests| {
 		let mut attempt = attempt(run, binary, tests, cached.is_some())?;
@@ -1945,7 +1949,7 @@ fn dispatch(
 			}
 		}
 	}
-	if let Err(why) = cache.record(key, &traces, &host, &statuses, started.elapsed()) {
+	if let Err(why) = cache.record(key, &traces, &host, &statuses, since, started.elapsed()) {
 		outcomes.push(Outcome {
 			binary: index,
 			test: String::new(),
