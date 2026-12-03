@@ -27,8 +27,20 @@ struct Manifest {
 	benchmark_libc: Option<String>,
 	build: BTreeMap<String, Value>,
 	build_env: BTreeMap<String, String>,
-	native_archives: BTreeMap<PathBuf, BTreeMap<String, String>>,
+	native_archives: BTreeMap<PathBuf, Directory>,
+	pkg_config: Option<PkgConfig>,
 	executables: Vec<Executable>,
+}
+
+type Directory = Option<BTreeMap<String, String>>;
+
+#[derive(PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PkgConfig {
+	command: String,
+	version: String,
+	default_path: String,
+	files: BTreeMap<PathBuf, Directory>,
 }
 
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -92,8 +104,9 @@ impl Export {
 		let native_archives = found
 			.native_paths()
 			.iter()
-			.map(|dir| Ok((dir.clone(), archives(&head.dir, dir)?)))
+			.map(|dir| Ok((dir.clone(), files_at(&head.dir, dir, "a")?)))
 			.collect::<Result<_, String>>()?;
+		let pkg_config = PkgConfig::read(&head.dir, &build, &build_env)?;
 		let mut export = Self {
 			manifest: Manifest {
 				schema_version: SCHEMA,
@@ -104,6 +117,7 @@ impl Export {
 				build: inputs,
 				build_env,
 				native_archives,
+				pkg_config,
 				executables: Vec::new(),
 			},
 			sources: Vec::new(),
@@ -229,9 +243,12 @@ pub(crate) fn load(path: &Path, base: &Checkout, args: &[String], host: &Native)
 		}
 	}
 	for (dir, expected) in &saved.native_archives {
-		if archives(&base.dir, dir)? != *expected {
+		if files_at(&base.dir, dir, "a")? != *expected {
 			return Err(format!("native archives in {} differ", dir.display()));
 		}
+	}
+	if PkgConfig::read(&base.dir, &build, &saved.build_env)? != saved.pkg_config {
+		return Err("pkg-config's library metadata differs".to_owned());
 	}
 	if saved.executables.is_empty() {
 		return Err("manifest lists no benchmark executables".to_owned());
@@ -378,7 +395,7 @@ fn check_relocatable(executable: &Path, checkout: &Path) -> Result<(), String> {
 		matches!(
 			section.kind(),
 			SectionKind::Data | SectionKind::ReadOnlyData | SectionKind::ReadOnlyString
-		)
+		) || section.name() == Ok(".dynstr")
 	}) {
 		let data = section.data().map_err(|e| map_error(&e))?;
 		if data.windows(root.len()).any(|window| window == root) {
@@ -391,21 +408,112 @@ fn check_relocatable(executable: &Path, checkout: &Path) -> Result<(), String> {
 	Ok(())
 }
 
-fn archives(cwd: &Path, dir: &Path) -> Result<BTreeMap<String, String>, String> {
-	let read = fs::read_dir(dir).map_err(|e| format!("cannot read native library directory {}: {e}", dir.display()))?;
+fn files_at(cwd: &Path, dir: &Path, extension: &str) -> Result<Directory, String> {
+	let read = match fs::read_dir(dir) {
+		Ok(read) => read,
+		Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+		Err(err) => return Err(format!("cannot read native library directory {}: {err}", dir.display())),
+	};
 	let mut files = BTreeMap::new();
 	for entry in read {
 		let entry = entry.map_err(|e| format!("cannot read a file in {}: {e}", dir.display()))?;
 		let path = entry.path();
-		if path.extension().is_some_and(|ext| ext == "a") && path.is_file() {
+		if path.extension().is_some_and(|ext| ext == extension) && path.is_file() {
 			let name = entry
 				.file_name()
 				.into_string()
-				.map_err(|_| "native archive name is not UTF-8")?;
+				.map_err(|_| "native library file name is not UTF-8")?;
 			files.insert(name, file_digest(cwd, &path)?);
 		}
 	}
-	Ok(files)
+	Ok(Some(files))
+}
+
+impl PkgConfig {
+	/// Resolves the pkg-config database the build scripts can search before they choose a library.
+	fn read(cwd: &Path, build: &ArtifactBuild, env: &BTreeMap<String, String>) -> Result<Option<Self>, String> {
+		let names = |base: &str| {
+			let mut names = vec![base.to_owned(), format!("HOST_{base}"), format!("TARGET_{base}")];
+			for target in build.compilers.keys() {
+				names.extend([
+					format!("{base}_{target}"),
+					format!("{base}_{}", target.replace('-', "_")),
+				]);
+			}
+			names
+		};
+		let directories: Vec<_> = ["PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR"]
+			.into_iter()
+			.flat_map(names)
+			.filter(|name| env.contains_key(name))
+			.collect();
+		if directories.is_empty() {
+			return Ok(None);
+		}
+		let configured: BTreeSet<_> = names("PKG_CONFIG")
+			.into_iter()
+			.filter(|name| env.contains_key(name))
+			.filter_map(std::env::var_os)
+			.collect();
+		if configured.len() > 1 {
+			return Err("saved builds cannot verify multiple pkg-config commands".to_owned());
+		}
+		let path = std::env::var_os("PATH").unwrap_or_default();
+		let candidates = configured
+			.into_iter()
+			.next()
+			.map_or_else(|| vec!["pkg-config".into(), "pkgconf".into()], |program| vec![program]);
+		let Some(program) = candidates.iter().find_map(|name| {
+			let name = Path::new(name);
+			if name.components().count() == 1 {
+				std::env::split_paths(&path)
+					.map(|dir| cwd.join(dir).join(name))
+					.find(|path| path.is_file())
+			} else {
+				let path = cwd.join(name);
+				path.is_file().then_some(path)
+			}
+		}) else {
+			return Ok(None);
+		};
+		let query = |args: &[&str]| -> Result<String, String> {
+			let out = Command::new(&program)
+				.args(args)
+				.current_dir(cwd)
+				.output()
+				.map_err(|e| format!("cannot run {}: {e}", program.display()))?;
+			if !out.status.success() {
+				return Err(format!(
+					"cannot verify library discovery with {} ({})",
+					program.display(),
+					out.status
+				));
+			}
+			let stdout = String::from_utf8(out.stdout).map_err(|_| "pkg-config output is not UTF-8")?;
+			Ok(stdout.trim_end().to_owned())
+		};
+		let version = query(&["--version"])?;
+		let default_path = query(&["--variable=pc_path", "pkg-config"])?;
+		let explicit = directories
+			.iter()
+			.filter_map(std::env::var_os)
+			.flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>());
+		let dirs: BTreeSet<_> = std::env::split_paths(&default_path)
+			.chain(explicit)
+			.filter(|dir| !dir.as_os_str().is_empty())
+			.map(|dir| cwd.join(dir))
+			.collect();
+		let files = dirs
+			.into_iter()
+			.map(|dir| Ok((dir.clone(), files_at(cwd, &dir, "pc")?)))
+			.collect::<Result<_, String>>()?;
+		Ok(Some(Self {
+			command: file_digest(cwd, &program)?,
+			version,
+			default_path,
+			files,
+		}))
+	}
 }
 
 fn inputs(checkout: &Checkout, args: &[String]) -> Result<(ArtifactBuild, BTreeMap<String, Value>), String> {
@@ -596,6 +704,25 @@ mod tests {
 		let path = std::hint::black_box(env!("CARGO_MANIFEST_DIR"));
 		let executable = std::env::current_exe().unwrap();
 		let error = check_relocatable(&executable, Path::new(path)).unwrap_err();
+		assert!(error.contains("embeds the temporary checkout path"), "{error}");
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn rejects_a_checkout_path_in_the_elf_loaders_search_path() {
+		let scratch = Scratch::create().unwrap();
+		let source = scratch.0.join("main.c");
+		fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+		let executable = scratch.0.join("bench");
+		let out = Command::new("cc")
+			.arg(format!("-Wl,-rpath,{}", scratch.0.display()))
+			.arg(&source)
+			.arg("-o")
+			.arg(&executable)
+			.output()
+			.unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let error = check_relocatable(&executable, &scratch.0).unwrap_err();
 		assert!(error.contains("embeds the temporary checkout path"), "{error}");
 	}
 }

@@ -1654,9 +1654,11 @@ fn record_native_paths(message: &Value, dir: &Path, root: &Path, paths: &mut BTr
 			_ => entry,
 		};
 		let path = dir.join(path);
-		let resolved = path
-			.canonicalize()
-			.map_err(|e| format!("cannot resolve link path {}: {e}", path.display()))?;
+		let resolved = match path.canonicalize() {
+			Ok(resolved) => resolved,
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => path.clone(),
+			Err(err) => return Err(format!("cannot resolve link path {}: {err}", path.display())),
+		};
 		if !resolved.starts_with(root) && !resolved.starts_with(&out) {
 			paths.insert(path);
 		}

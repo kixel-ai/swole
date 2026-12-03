@@ -682,7 +682,7 @@ available from the package directory on the runner. Use package-relative paths o
 On a later runner, pass that directory to `swole bench <base> --base-builds <dir>` with the same
 Cargo selectors. The runner checks the commit, build configuration, toolchain, resolved CPU and
 target features, harness version, host compatibility, external native archives reported by Cargo's
-build scripts, and executable digests. It still checks out
+build scripts, pkg-config metadata when used by those scripts, and executable digests. It still checks out
 `<base>` and launches each base benchmark from that checkout's package directory, then measures
 both sides live. If validation or launch fails, it logs the reason and builds the base normally.
 **Only point `--base-builds` at trusted build artifacts. Swole executes binaries from the directory.**

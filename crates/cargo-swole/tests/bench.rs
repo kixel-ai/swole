@@ -922,6 +922,20 @@ fn reuses_a_clean_commits_linked_benchmarks_with_its_package_fixtures() {
 	fs::create_dir(&native).unwrap();
 	let archive = native.join("libfixture.a");
 	fs::write(&archive, b"!<arch>\n").unwrap();
+	let missing = dir.join("optional-native");
+	let pc_dir = dir.join("pkgconfig");
+	fs::create_dir(&pc_dir).unwrap();
+	let pc = pc_dir.join("fixture.pc");
+	let metadata = format!("libdir={}\n", native.display());
+	fs::write(&pc, &metadata).unwrap();
+	let pkg_config = dir.join("fixture-pkg-config");
+	fs::write(
+		&pkg_config,
+		"#!/bin/sh\ncase $1 in\n--version) echo 1.0;;\n--variable=pc_path) echo '';;\n*) exit 1;;\nesac\n",
+	)
+	.unwrap();
+	use std::os::unix::fs::PermissionsExt;
+	fs::set_permissions(&pkg_config, fs::Permissions::from_mode(0o700)).unwrap();
 	let dependency = repo.join("crates/native-fixture");
 	fs::create_dir_all(dependency.join("src")).unwrap();
 	fs::write(
@@ -934,6 +948,10 @@ fn reuses_a_clean_commits_linked_benchmarks_with_its_package_fixtures() {
 		dependency.join("build.rs"),
 		r#"fn main() {
     println!("cargo:rerun-if-env-changed=NATIVE_FIXTURE_DIR");
+    println!("cargo:rerun-if-env-changed=NATIVE_FIXTURE_OPTIONAL");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+    println!("cargo:rustc-link-search=native={}", std::env::var("NATIVE_FIXTURE_OPTIONAL").unwrap());
     println!("cargo:rustc-link-search=native={}", std::env::var("NATIVE_FIXTURE_DIR").unwrap());
 }
 "#,
@@ -1001,6 +1019,9 @@ fn main() { swole::main(); }
 			.env("CARGO_NET_OFFLINE", "true")
 			.env("CARGO_PKG_FIXTURE_PRIVATE", "external-env-value")
 			.env("NATIVE_FIXTURE_DIR", &native)
+			.env("NATIVE_FIXTURE_OPTIONAL", &missing)
+			.env("PKG_CONFIG", &pkg_config)
+			.env("PKG_CONFIG_PATH", &pc_dir)
 			.env_remove("CARGO_ENCODED_RUSTFLAGS")
 			.env("RUSTFLAGS", flags)
 			.output()
@@ -1043,7 +1064,6 @@ fn main() { swole::main(); }
 	#[cfg(unix)]
 	{
 		// GitHub Actions downloads recorded executables without their original mode.
-		use std::os::unix::fs::PermissionsExt;
 		fs::set_permissions(&exe, fs::Permissions::from_mode(0o644)).unwrap();
 	}
 	let used = run(&reuse, &selectors, "");
@@ -1074,6 +1094,12 @@ fn main() { swole::main(); }
 	fs::write(&archive, b"changed archive").unwrap();
 	fallback("native archives", &selectors, "");
 	fs::write(&archive, b"!<arch>\n").unwrap();
+	fs::create_dir(&missing).unwrap();
+	fallback("native archives", &selectors, "");
+	fs::remove_dir(&missing).unwrap();
+	fs::write(&pc, "libdir=/new/version\n").unwrap();
+	fallback("pkg-config's library metadata differs", &selectors, "");
+	fs::write(&pc, &metadata).unwrap();
 	for (field, value, reason) in [
 		("commit", serde_json::json!("deadbeef"), "manifest commit"),
 		("harness", serde_json::json!("0.0.0"), "harness version"),
