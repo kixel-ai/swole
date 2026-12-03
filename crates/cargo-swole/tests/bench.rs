@@ -913,7 +913,7 @@ fn reuses_a_clean_commits_linked_benchmarks_with_its_package_fixtures() {
 	fs::write(
 		consumer.join("Cargo.toml"),
 		"[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
-		 [dev-dependencies]\nswole = { path = \"../crates/swole\" }\n\
+		 [dev-dependencies]\nswole = { path = \"../crates/swole\" }\nnative-fixture = { path = \"../crates/native-fixture\" }\n\
 		 [[bench]]\nname = \"fixture\"\nharness = false\n",
 	)
 	.unwrap();
@@ -922,8 +922,16 @@ fn reuses_a_clean_commits_linked_benchmarks_with_its_package_fixtures() {
 	fs::create_dir(&native).unwrap();
 	let archive = native.join("libfixture.a");
 	fs::write(&archive, b"!<arch>\n").unwrap();
+	let dependency = repo.join("crates/native-fixture");
+	fs::create_dir_all(dependency.join("src")).unwrap();
 	fs::write(
-		consumer.join("build.rs"),
+		dependency.join("Cargo.toml"),
+		"[package]\nname = \"native-fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+	)
+	.unwrap();
+	fs::write(dependency.join("src/lib.rs"), "").unwrap();
+	fs::write(
+		dependency.join("build.rs"),
 		r#"fn main() {
     println!("cargo:rerun-if-env-changed=NATIVE_FIXTURE_DIR");
     println!("cargo:rustc-link-search=native={}", std::env::var("NATIVE_FIXTURE_DIR").unwrap());
