@@ -808,6 +808,76 @@ fn times_a_selection_only_one_side_has() {
 }
 
 #[test]
+fn refuses_to_save_builds_with_a_feature_selected_external_path_dependency() {
+	use std::fs;
+
+	let dir = scratch("time-external-build-dep");
+	let external = dir.join("external");
+	fs::create_dir_all(external.join("src")).unwrap();
+	fs::write(
+		external.join("Cargo.toml"),
+		"[package]\nname = \"external\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n",
+	)
+	.unwrap();
+	fs::write(external.join("src/lib.rs"), "").unwrap();
+	let repo = dir.join("repo");
+	fs::create_dir_all(repo.join("benches")).unwrap();
+	fs::write(
+		repo.join("Cargo.toml"),
+		format!(
+			"[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+			 [features]\nextra = [\"dep:external\"]\n\
+			 [dependencies]\nexternal = {{ path = {:?}, optional = true }}\n\
+			 [[bench]]\nname = \"fixture\"\nharness = false\n[workspace]\n",
+			external
+		),
+	)
+	.unwrap();
+	fs::write(repo.join("benches/fixture.rs"), "fn main() {}\n").unwrap();
+	succeeded(
+		&Command::new("cargo")
+			.args(["generate-lockfile", "--offline"])
+			.current_dir(&repo)
+			.output()
+			.unwrap(),
+	);
+	git(&repo, &["init", "--quiet"]);
+	git(&repo, &["add", "."]);
+	git(
+		&repo,
+		&[
+			"-c",
+			"user.name=t",
+			"-c",
+			"user.email=t@t",
+			"-c",
+			"commit.gpgsign=false",
+			"commit",
+			"--quiet",
+			"-m",
+			"base",
+		],
+	);
+	let artifact = dir.join("builds");
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["bench", "--save-builds"])
+		.arg(&artifact)
+		.args(["--", "--features", "extra"])
+		.current_dir(&repo)
+		.env("XDG_CACHE_HOME", dir.join("cache"))
+		.env("CARGO_NET_OFFLINE", "true")
+		.output()
+		.unwrap();
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success(), "{stderr}");
+	assert!(
+		stderr.contains("path dependency") && stderr.contains("is outside the checkout"),
+		"{stderr}"
+	);
+	assert!(!artifact.exists());
+}
+
+#[test]
 fn reuses_a_clean_commits_linked_benchmarks_with_its_package_fixtures() {
 	use std::fs;
 

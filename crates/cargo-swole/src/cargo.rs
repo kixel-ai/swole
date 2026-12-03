@@ -413,8 +413,6 @@ pub(crate) fn artifact_build(
 	let tracked = tracked.to_str().ok_or("the Cargo.lock path is not UTF-8")?;
 	crate::compare::git(repo, &["ls-files", "--error-unmatch", "--", tracked])
 		.map_err(|_| "saved builds require a tracked Cargo.lock".to_owned())?;
-	// A lockfile pins registry and Git packages. A path dependency outside the checkout can change
-	// independently of the commit, and an artifact has nothing to check out for it.
 	let metadata = workspace_metadata(dir, args)?;
 	let mut packages = BTreeMap::new();
 	for package in metadata["packages"]
@@ -430,7 +428,7 @@ pub(crate) fn artifact_build(
 				.map_err(|e| format!("cannot resolve {manifest}: {e}"))?;
 			let relative = resolved
 				.strip_prefix(repo)
-				.map_err(|_| format!("path dependency {manifest} is outside the checkout"))?;
+				.map_err(|_| format!("workspace package {manifest} is outside the checkout"))?;
 			let targets = package["targets"]
 				.as_array()
 				.ok_or("cargo metadata omitted package targets")?;
@@ -521,7 +519,7 @@ pub(crate) fn library_path() -> &'static str {
 }
 
 fn workspace_metadata(dir: &Path, args: &[String]) -> Result<Value, String> {
-	let out = workspace(dir, args, &["metadata", "--format-version", "1", "--locked"])?;
+	let out = workspace(dir, args, &["metadata", "--format-version", "1", "--no-deps"])?;
 	serde_json::from_slice(&out).map_err(|e| format!("cargo metadata printed something not JSON: {e}"))
 }
 
@@ -866,11 +864,11 @@ impl Listed {
 /// benchmarks each has, with the workspace's root. A target that lists none, such as one whose
 /// benchmarks are all compiled out on this host, is left out, and named on stderr: whoever
 /// measures the jobs fails a run left with no benchmark.
-pub(crate) fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
+pub(crate) fn discover(dir: &Path, how: &Build, export_root: Option<&Path>) -> Result<Discovered, String> {
 	let args = how.args;
 	let workspace = workspace_root(dir, args)?;
 	let root = codspeed_root(&workspace)?;
-	let (targets, mut read, rustflags) = build(dir, args, &workspace)?;
+	let (targets, mut read, rustflags) = build(dir, args, &workspace, export_root)?;
 	let canonical = workspace.canonicalize().unwrap_or_else(|_| workspace.clone());
 	// The whole checkout, not only the workspace: a nested one reads its repository's fixtures.
 	if let Some(repo) = canonical.ancestors().find(|dir| dir.join(".git").exists()) {
@@ -939,13 +937,13 @@ pub(crate) fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
 /// benchmarks each has as a job, one benchmark a process.
 pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
-	Ok(discover(dir, how)?.jobs())
+	Ok(discover(dir, how, None)?.jobs())
 }
 
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and names the
 /// benchmarks they have, sorted, without running any but CodSpeed's crates'.
 pub fn names(dir: &Path, how: &Build) -> Result<Vec<String>, String> {
-	let mut names: Vec<String> = discover(dir, how)?
+	let mut names: Vec<String> = discover(dir, how, None)?
 		.listed
 		.into_iter()
 		.flat_map(|listed| listed.names)
@@ -1487,7 +1485,7 @@ pub fn manifest_path(args: &[String]) -> Option<&str> {
 /// returns each with how Cargo launches it: `cargo bench` runs each through this executable as
 /// its runner, which records the launch rather than running it. And each variable the build read,
 /// as [`inputs::Units::env`] names it, and the rustflags the host gave it.
-fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String> {
+fn build(dir: &Path, args: &[String], workspace: &Path, export_root: Option<&Path>) -> Result<Built, String> {
 	let exe = crate::perf::helper()?;
 	let exe = exe.to_str().ok_or("swole's own path is not UTF-8")?;
 	// A launch's environment holds whatever secrets the caller exported, so it goes to a
@@ -1531,6 +1529,9 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String>
 			let line = line.map_err(|e| format!("cannot read cargo's output: {e}"))?;
 			let message: Value =
 				serde_json::from_str(&line).map_err(|e| format!("cargo printed a line not JSON ({e}): {line}"))?;
+			if let Some(root) = export_root {
+				check_package(&message, root)?;
+			}
 			units.note(&message)?;
 			if let Some(target) = bench(&message)? {
 				targets.push(target);
@@ -1600,6 +1601,29 @@ fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String>
 		})
 		.collect::<Result<_, String>>()?;
 	Ok((built, read, rustflags))
+}
+
+fn check_package(message: &Value, root: &Path) -> Result<(), String> {
+	if message["reason"] != "compiler-artifact" {
+		return Ok(());
+	}
+	let id = message["package_id"]
+		.as_str()
+		.ok_or("cargo reported an artifact without a package id")?;
+	// A lockfile pins registry and Git dependencies. Cargo's build messages identify the path
+	// dependencies that the actual selectors activated, including those beyond the default features.
+	if id.starts_with("path+") {
+		let manifest = message["manifest_path"]
+			.as_str()
+			.ok_or("cargo reported a path package without a manifest")?;
+		let resolved = Path::new(manifest)
+			.canonicalize()
+			.map_err(|e| format!("cannot resolve {manifest}: {e}"))?;
+		if !resolved.starts_with(root) {
+			return Err(format!("path dependency {manifest} is outside the checkout"));
+		}
+	}
+	Ok(())
 }
 
 fn build_environment() -> BTreeMap<String, String> {

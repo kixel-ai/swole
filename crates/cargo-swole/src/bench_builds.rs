@@ -70,7 +70,7 @@ impl Export {
 		let (build, inputs) = inputs(head, args)?;
 		let mut locked = args.to_vec();
 		locked.insert(0, "--locked".to_owned());
-		let found = cargo::discover(&head.dir, &Build { args: &locked })?;
+		let found = cargo::discover(&head.dir, &Build { args: &locked }, Some(&head.root))?;
 		if found.rustflags != build.flags {
 			return Err("rustflags changed while building the export".to_owned());
 		}
