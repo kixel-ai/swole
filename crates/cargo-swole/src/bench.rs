@@ -4,6 +4,7 @@
 //! Beside each time, what the process used over its samples, and every perf counter the host
 //! lets swole open, a call's share of each, counted in processes of their own.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
@@ -15,7 +16,7 @@ use serde_json::Number;
 
 use crate::compare::Checkout;
 use crate::fingerprint::Native;
-use crate::{Job, Measure, Mode, Options, SAMPLES, cargo, metrics, missing, perf, work};
+use crate::{Job, Measure, Mode, Options, SAMPLES, bench_builds, cargo, metrics, missing, perf, work};
 
 /// How long a sample's timed part aims to take: long enough that the clock's reads and its
 /// resolution vanish in it, short enough that a pair's two samples see the same host and that a
@@ -107,6 +108,31 @@ const TRACE_SLICE: Duration = Duration::from_millis(10);
 /// used and every counter the host allows, prints them, and writes them to `--out` and `--report`
 /// when given.
 pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
+	let reuse_failed = Cell::new(false);
+	match run(base, options, &reuse_failed) {
+		Err(err) if reuse_failed.get() => {
+			eprintln!("swole: skipping saved base builds: {err}; building the base from scratch");
+			let mut options = options.clone();
+			options.base_builds = None;
+			run(base, &options, &reuse_failed)
+		}
+		result => result,
+	}
+}
+
+fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Result<(), String> {
+	let export = options
+		.save_builds
+		.as_ref()
+		.map(|_| Checkout::export(options))
+		.transpose()?;
+	if let Some(path) = &options.save_builds {
+		match std::fs::symlink_metadata(path) {
+			Ok(_) => return Err(format!("build artifact path {} already exists", path.display())),
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+			Err(err) => return Err(format!("cannot check build artifact path {}: {err}", path.display())),
+		}
+	}
 	// Probed before anything builds, so the run says first what it can measure.
 	let mut native = Native::probe(Mode::Bench)?;
 	eprint!("{}", crate::indent(&native.host.describe()));
@@ -156,30 +182,54 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	// Each side builds only the packages and targets of the Cargo args its revision has.
 	let (before, head) = match &checkout {
 		Some(checkout) => {
-			let sides = checkout.select(options)?;
+			let sides = checkout.select(options, export.as_ref())?;
 			(Some((checkout, sides.base)), sides.head)
 		}
-		None => (None, Some(options.cargo.clone())),
+		None => (
+			None,
+			export
+				.as_ref()
+				.map_or_else(|| Some(options.cargo.clone()), |head| Some(head.options.cargo.clone())),
+		),
 	};
+	let mut loaded = None;
 	let before = match before {
 		Some((checkout, Some(cargo))) => {
-			eprintln!(
-				"swole: building {} ({}) in {}",
-				checkout.base,
-				checkout.short(),
-				checkout.dir.display()
-			);
-			let jobs = cargo::jobs(&checkout.dir, &cargo::Build { args: &cargo })?;
-			// A base from before a rewrite to swole has only CodSpeed's benchmarks,
-			// which a time leaves out, so every benchmark of the head times alone.
-			let (codspeed, jobs): (Vec<Job>, Vec<Job>) = jobs.into_iter().partition(|job| job.codspeed);
-			if !codspeed.is_empty() {
-				eprintln!(
-					"swole: the base's {} benchmark(s) of CodSpeed's crates time as none",
-					codspeed.len()
-				);
+			if let Some(path) = &options.base_builds {
+				match bench_builds::load(path, checkout, &cargo, &native) {
+					Ok(builds) => {
+						eprintln!(
+							"swole: reusing linked benchmarks for {} ({}) from {}",
+							checkout.base,
+							checkout.short(),
+							path.display()
+						);
+						loaded = Some(builds);
+					}
+					Err(err) => eprintln!("swole: skipping saved base builds: {err}; building the base from scratch"),
+				}
 			}
-			Some(by_name(jobs))
+			if let Some(builds) = &mut loaded {
+				Some(by_name(std::mem::take(&mut builds.jobs)))
+			} else {
+				eprintln!(
+					"swole: building {} ({}) in {}",
+					checkout.base,
+					checkout.short(),
+					checkout.dir.display()
+				);
+				let jobs = cargo::jobs(&checkout.dir, &cargo::Build { args: &cargo })?;
+				// A base from before a rewrite to swole has only CodSpeed's benchmarks,
+				// which a time leaves out, so every benchmark of the head times alone.
+				let (codspeed, jobs): (Vec<Job>, Vec<Job>) = jobs.into_iter().partition(|job| job.codspeed);
+				if !codspeed.is_empty() {
+					eprintln!(
+						"swole: the base's {} benchmark(s) of CodSpeed's crates time as none",
+						codspeed.len()
+					);
+				}
+				Some(by_name(jobs))
+			}
 		}
 		Some((checkout, None)) => {
 			eprintln!(
@@ -190,12 +240,26 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		}
 		None => None,
 	};
+	let mut pending_export = None;
 	let after = match head {
+		Some(cargo) if let Some(head) = &export => {
+			eprintln!(
+				"swole: building HEAD ({}) in {} for export",
+				head.short(),
+				head.dir.display()
+			);
+			let (pending, jobs) = bench_builds::Export::build(head, &cargo, &native)?;
+			pending_export = Some(pending);
+			by_name(jobs)
+		}
 		Some(cargo) => {
 			eprintln!("swole: building the working tree");
 			by_name(cargo::jobs(Path::new("."), &cargo::Build { args: &cargo })?)
 		}
 		None => {
+			if export.is_some() {
+				return Err("--save-builds selected no targets at HEAD".to_owned());
+			}
 			eprintln!("swole: the working tree has nothing the cargo args select, so times none");
 			BTreeMap::new()
 		}
@@ -244,6 +308,32 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		);
 	}
 	let work = work(Path::new("."))?;
+	let spawn = |side: Which, job: &Job, cpus: Option<&[usize]>, dir: &Path| {
+		let artifact = loaded.as_ref().filter(|_| matches!(side, Which::Base));
+		let process = Process::spawn(job, cpus, preload.as_deref(), dir).inspect_err(|_| {
+			if artifact.is_some() {
+				reuse_failed.set(true);
+			}
+		})?;
+		if let Some(artifact) = artifact
+			&& process.libc != artifact.libc
+		{
+			let seen = process.libc.clone();
+			let _ = process.finish();
+			reuse_failed.set(true);
+			return Err(format!(
+				"{} mapped libc {seen:?}, expected {:?}",
+				job.label, artifact.libc
+			));
+		}
+		Ok(process)
+	};
+	let failed_base = |failed| {
+		if loaded.is_some() && failed {
+			reuse_failed.set(true);
+		}
+	};
+	let failed_side = |side| move |_: &String| failed_base(matches!(side, Which::Base));
 	let mut coin = Coin::seeded();
 	let mut times = BTreeMap::new();
 	// Each benchmark's other measures, by side: the base's, then the head's.
@@ -299,14 +389,18 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 				.or_else(|| exclusive.clone());
 			let (timed, used, timed_threaded, declared, cpus) = match (&base, &head) {
 				(Some(base), Some(head)) => {
-					let spawn = |cpus: Option<&[usize]>| -> Result<(Process, Process), String> {
-						Ok((
-							Process::spawn(base, cpus, preload.as_deref(), &dir.join("base"))?,
-							Process::spawn(head, cpus, preload.as_deref(), &dir.join("head"))?,
-						))
+					let spawn_pair = |cpus: Option<&[usize]>| -> Result<(Process, Process), String> {
+						let base = spawn(Which::Base, base, cpus, &dir.join("base"))?;
+						match spawn(Which::Head, head, cpus, &dir.join("head")) {
+							Ok(head) => Ok((base, head)),
+							Err(err) => {
+								let _ = base.finish();
+								Err(err)
+							}
+						}
 					};
 					let mut cpus = first;
-					let (mut base, mut head) = spawn(cpus.as_deref())?;
+					let (mut base, mut head) = spawn_pair(cpus.as_deref())?;
 					if narrow(
 						spreading.as_ref(),
 						reservation.as_ref(),
@@ -316,10 +410,11 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						// Both reaped, even when one fails, before the spread is released, so no other
 						// run times beside either.
 						let finished = base.finish();
+						failed_base(finished.is_err());
 						finished.and(head.finish())?;
 						spreading = None;
 						cpus = exclusive.clone();
-						(base, head) = spawn(cpus.as_deref())?;
+						(base, head) = spawn_pair(cpus.as_deref())?;
 					}
 					let declared = [base.throughput, head.throughput];
 					let sampled = (|| {
@@ -350,7 +445,10 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					let threaded = [base.threaded, head.threaded];
 					libcs.push((format!("{name} (base)"), base.libc.take()));
 					libcs.push((format!("{name} (head)"), head.libc.take()));
-					let finished = base.finish().and(head.finish());
+					let stopped = base.stopped;
+					let finished = base.finish();
+					failed_base(stopped || finished.is_err());
+					let finished = finished.and(head.finish());
 					let (timed, used) = sampled?;
 					finished?;
 					(timed, used, threaded, declared, cpus)
@@ -362,24 +460,28 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						_ => unreachable!("every name is one side's"),
 					};
 					let mut cpus = first;
-					let mut process = Process::spawn(job, cpus.as_deref(), preload.as_deref(), &dir.join(side.name()))?;
+					let mut process = spawn(side, job, cpus.as_deref(), &dir.join(side.name()))?;
 					if narrow(
 						spreading.as_ref(),
 						reservation.as_ref(),
 						&name,
 						widen || process.threaded,
 					) {
-						process.finish()?;
+						let finished = process.finish();
+						failed_base(matches!(side, Which::Base) && finished.is_err());
+						finished?;
 						// Released once the wide process has exited, so no other run times beside it.
 						spreading = None;
 						cpus = exclusive.clone();
-						process = Process::spawn(job, cpus.as_deref(), preload.as_deref(), &dir.join(side.name()))?;
+						process = spawn(side, job, cpus.as_deref(), &dir.join(side.name()))?;
 					}
 					let sampled = time_one(&mut process);
 					let side_threaded = process.threaded;
 					libcs.push((name.clone(), process.libc.take()));
 					let declared = process.throughput;
+					let stopped = process.stopped;
 					let finished = process.finish();
+					failed_base(matches!(side, Which::Base) && (stopped || finished.is_err()));
 					let Single { time, used } = sampled?;
 					finished?;
 					let (timed, used, threaded, declared) = match side {
@@ -424,7 +526,18 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 								threaded: timed_threaded[i],
 							},
 							&dir.join(side.name()),
-						)?;
+						)
+						.inspect_err(failed_side(side))?;
+						if matches!(side, Which::Base)
+							&& let Some(artifact) = &loaded
+							&& count_libc != artifact.libc
+						{
+							failed_base(true);
+							return Err(format!(
+								"{name} mapped libc {count_libc:?} during counting, expected {:?}",
+								artifact.libc
+							));
+						}
 						libcs.push((format!("{name} ({} counters)", side.name()), count_libc));
 						if counted.every_thread {
 							threaded.insert(name.clone());
@@ -450,7 +563,8 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						},
 						declared[i],
 						&dir.join(side.name()),
-					)?
+					)
+					.inspect_err(failed_side(side))?
 					.allocs
 				{
 					measures.extend(allocs);
@@ -473,7 +587,8 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						iterations: time.iterations,
 						call: time.nanos,
 					};
-					measures.extend(trace(job, how, &dir.join(side.name()).join("trace"))?);
+					measures
+						.extend(trace(job, how, &dir.join(side.name()).join("trace")).inspect_err(failed_side(side))?);
 				}
 				// What derives from the side's time and counts, per what each of its calls processes.
 				if let Some(throughput) = declared[i] {
@@ -516,7 +631,8 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					call: calls.0.nanos,
 				};
 				// The head's only once the base's can be compared with it.
-				if let Some(base) = profile(base, how, &dir.join("base").join("profile"))?
+				if let Some(base) =
+					profile(base, how, &dir.join("base").join("profile")).inspect_err(failed_side(Which::Base))?
 					&& let Some(head) = profile(
 						head,
 						Profiling {
@@ -582,6 +698,11 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		Some(bench_libc) => native.with_libc(Some(bench_libc)),
 		None => native,
 	};
+	let publication = options
+		.save_builds
+		.as_deref()
+		.zip(pending_export)
+		.map(|(path, export)| (bench_builds::Destination::reserve(path), export));
 	let [base_native, head_native] = rustflags.each_ref().map(|flags| native.with_rustflags(flags));
 	let [base_host, head_host] = [&base_native, &head_native].map(Native::label);
 	eprintln!("swole: fingerprint {head_host}");
@@ -635,6 +756,9 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		)
 		.write(path)?;
 		eprintln!("swole: wrote {}", path.display());
+	}
+	if let Some((destination, export)) = publication {
+		export.write(&destination?, &native)?;
 	}
 	Ok(())
 }
@@ -1762,6 +1886,7 @@ struct Process {
 	log: std::fs::File,
 	/// Whether any sample (including warmup/calibration) observed another thread alive or started.
 	threaded: bool,
+	stopped: bool,
 	/// The loaded libc identity reported by this benchmark process on Linux.
 	libc: Option<String>,
 	/// What each call processes, as this process declared it.
@@ -1821,6 +1946,7 @@ impl Process {
 			stdout,
 			log: file("stdout")?,
 			threaded: false,
+			stopped: false,
 			libc: None,
 			throughput: None,
 			timer: Timer::Wall,
@@ -1832,6 +1958,7 @@ impl Process {
 
 	/// Why the process stopped answering: how it exited, and where its output is.
 	fn failure(&mut self) -> String {
+		self.stopped = true;
 		let status = match self.child.wait() {
 			Ok(status) if status.success() => "it exited without timing".to_owned(),
 			Ok(status) => status.to_string(),

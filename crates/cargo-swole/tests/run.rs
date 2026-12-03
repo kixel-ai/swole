@@ -2440,8 +2440,6 @@ fn reuse_command(repo: &Path, cache: &Path, mode: &str, args: &[&str], names: &[
 	std::fs::write(&list, names.join("\n")).unwrap();
 	let report = repo.join("report.json");
 	let _ = std::fs::remove_file(&report);
-	let name = repo.file_name().unwrap().to_str().unwrap();
-	let target = repo.with_file_name(format!("{name}-target"));
 	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
 	command
 		.arg(mode)
@@ -2453,9 +2451,8 @@ fn reuse_command(repo: &Path, cache: &Path, mode: &str, args: &[&str], names: &[
 		.args(["--", "--bench", "e", "--bench", "more"])
 		.current_dir(repo)
 		.env("XDG_CACHE_HOME", cache)
-		// Each test writes its own `more.rs`, so a shared target would let one test's build
-		// replace the binary another is measuring.
-		.env("CARGO_TARGET_DIR", target)
+		// Other fixtures build the same package and target names while this one measures.
+		.env("CARGO_TARGET_DIR", repo.join("target"))
 		.env("CARGO_NET_OFFLINE", "true")
 		.env_remove("GITHUB_STEP_SUMMARY")
 		.env_remove("GLIBC_TUNABLES");
