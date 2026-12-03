@@ -880,7 +880,7 @@ pub unsafe extern "C" fn syscall(
 	}
 	match n {
 		#[cfg(test_shim)]
-		test_shim::IO_URING_ENTER => unsafe { test_shim::enter(real, a, b, c, d, e, f) },
+		n if test_shim::intercepts(n) => unsafe { test_shim::syscall(real, n, a, b, c, d, e, f) },
 		// SAFETY: the caller's arguments, as getrandom takes them.
 		SYS_GETRANDOM => (unsafe { getrandom(a as *mut c_void, b as usize, c as c_uint) }) as c_long,
 		// SAFETY: the caller's arguments, as clock_gettime takes them.

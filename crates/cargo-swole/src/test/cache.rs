@@ -392,18 +392,19 @@ impl Cache {
 		(names == key.tests.iter().collect::<Vec<_>>()).then_some(replayed)
 	}
 
-	/// Records that `key`'s batch passed with `statuses` in `elapsed`, having observed `traces`:
+	/// Records that `key`'s batch passed with `statuses` in `elapsed`, having observed `traces`, in
+	/// which paths under the `host` directories, the launch's library and program paths, key nothing:
 	/// here, and on the remote where this host publishes. Errs, naming what it observed, when the
 	/// cache cannot key what it observed, which fails the batch.
 	pub(super) fn record(
 		&self,
 		key: &Key,
 		traces: &[Trace],
-		libraries: &[PathBuf],
+		host: &[PathBuf],
 		statuses: &[(String, Status)],
 		elapsed: Duration,
 	) -> Result<(), String> {
-		let inputs = self.inputs(traces, libraries)?;
+		let inputs = self.inputs(traces, host)?;
 		let inputs_bytes = serde_json::to_vec(
 			&inputs
 				.iter()
@@ -472,7 +473,7 @@ impl Cache {
 	}
 
 	/// What the batch observed, as inputs, or why the cache cannot key it.
-	fn inputs(&self, traces: &[Trace], libraries: &[PathBuf]) -> Result<Vec<Input>, String> {
+	fn inputs(&self, traces: &[Trace], host: &[PathBuf]) -> Result<Vec<Input>, String> {
 		let mut paths: BTreeMap<String, bool> = BTreeMap::new();
 		let mut refused = Vec::new();
 		for trace in traces {
@@ -483,7 +484,7 @@ impl Cache {
 			{
 				let (&tag, raw) = record.split_first().expect("the record is not empty");
 				let raw = Path::new(std::ffi::OsStr::from_bytes(raw));
-				match self.classify(tag, raw, &trace.tmp, libraries) {
+				match self.classify(tag, raw, &trace.tmp, host) {
 					Ok(Some((path, listing))) => *paths.entry(path).or_default() |= listing,
 					Ok(None) => {}
 					Err(why) => refused.push(why),
@@ -519,13 +520,7 @@ impl Cache {
 
 	/// What a trace record says to key: a path and whether its listing was read, nothing for a
 	/// path that cannot move the result, or why the cache cannot key it.
-	fn classify(
-		&self,
-		tag: u8,
-		raw: &Path,
-		tmp: &Path,
-		libraries: &[PathBuf],
-	) -> Result<Option<(String, bool)>, String> {
+	fn classify(&self, tag: u8, raw: &Path, tmp: &Path, host: &[PathBuf]) -> Result<Option<(String, bool)>, String> {
 		let shown = raw.display();
 		if !raw.is_absolute() {
 			return Err(format!("the preload traced a relative path, {shown}"));
@@ -533,7 +528,8 @@ impl Cache {
 		let path = clean(raw);
 		if tag == b'X' {
 			return Err(format!(
-				"ran {shown}, a static, setuid or file-capability program, which runs without the test preload"
+				"ran {shown} without the test preload: a static, setuid or file-capability program, or one given an \
+				 environment without the preload's variables"
 			));
 		}
 		if path.starts_with("/proc") || path.starts_with("/sys") || path.starts_with("/dev") {
@@ -547,6 +543,16 @@ impl Cache {
 			}
 			return Err(format!("read {shown}, a host file outside the workspace"));
 		}
+		// A shell or `git` looking for the directory it runs in stats each of the checkout's ancestors,
+		// which no two checkouts share and whose existence a test cannot depend on.
+		if self
+			.roots
+			.workspace
+			.iter()
+			.any(|root| root.starts_with(&path) && *root != path)
+		{
+			return Ok(None);
+		}
 		if path.starts_with(tmp) {
 			return Ok(None);
 		}
@@ -554,7 +560,7 @@ impl Cache {
 		let allowed = |path: &Path| {
 			path.starts_with(tmp)
 				|| SYSTEM.iter().any(|allowed| path.starts_with(allowed))
-				|| libraries.iter().any(|dir| path.starts_with(dir))
+				|| host.iter().any(|dir| path.starts_with(dir))
 		};
 		let named = self.roots.relative(&path).or_else(|| self.roots.relative(&resolved));
 		let Some(named) = named else {
@@ -933,9 +939,9 @@ mod tests {
 		let root = scratch.0.join("ws");
 		let cache = Cache::with(&scratch.0.join("store"), None, roots);
 		let tmp = scratch.0.join("tmp");
-		let refused = |tag: u8, path: &Path, libraries: &[PathBuf]| {
+		let refused = |tag: u8, path: &Path, host: &[PathBuf]| {
 			cache
-				.inputs(&[trace(&[(tag, path)], &tmp)], libraries)
+				.inputs(&[trace(&[(tag, path)], &tmp)], host)
 				.expect_err(&path.display().to_string())
 		};
 		let outside = scratch.0.join("outside");
@@ -954,6 +960,9 @@ mod tests {
 		std::os::unix::fs::symlink(&outside, root.join("fixtures/link")).unwrap();
 		assert!(refused(b'F', &root.join("fixtures/link"), &[]).contains("leads outside"));
 		assert!(refused(b'F', Path::new("relative"), &[]).contains("relative"));
+		// The checkout's ancestors, which a shell stats finding its way, key nothing.
+		let ancestor = trace(&[(b'F', scratch.0.as_path()), (b'M', Path::new("/"))], &tmp);
+		assert!(cache.inputs(&[ancestor], &[]).unwrap().is_empty());
 	}
 
 	#[test]
