@@ -12,6 +12,7 @@
 //! benchmark in its own process rather than one child each.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -98,6 +99,7 @@ pub(crate) struct Launch {
 	pub(crate) dir: PathBuf,
 	pub(crate) env: BTreeMap<String, String>,
 	/// The target triple the runner was configured for, when the build named it.
+	#[cfg(unix)]
 	pub(crate) target: Option<String>,
 }
 
@@ -164,11 +166,12 @@ pub fn capture(args: &[String]) -> Result<(), String> {
 	});
 	let path = Path::new(&out).join(format!("{}.json", std::process::id()));
 	use std::io::Write;
-	use std::os::unix::fs::OpenOptionsExt;
-	std::fs::OpenOptions::new()
+	let mut options = std::fs::OpenOptions::new();
+	#[cfg(unix)]
+	std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+	options
 		.write(true)
 		.create_new(true)
-		.mode(0o600)
 		.open(&path)
 		.and_then(|mut file| file.write_all(launch.to_string().as_bytes()))
 		.map_err(|e| format!("cannot write {}: {e}", path.display()))
@@ -180,20 +183,36 @@ pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
 	pub(crate) fn create() -> Result<Self, String> {
-		Self::in_dir(&std::env::temp_dir())
+		#[cfg(unix)]
+		let parent = std::env::temp_dir();
+		#[cfg(windows)]
+		let parent = crate::windows::capture_parent()?;
+		Self::in_dir(&parent)
 	}
+
 	/// Creates scratch under the given parent.
 	pub(crate) fn in_dir(parent: &Path) -> Result<Self, String> {
-		use std::os::unix::fs::DirBuilderExt;
 		static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-		let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-		let dir = parent.join(format!("swole-scratch-{}-{n}", std::process::id()));
-		// A directory already there may be another user's, so it is never reused.
-		std::fs::DirBuilder::new()
-			.mode(0o700)
-			.create(&dir)
-			.map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-		Ok(Self(dir))
+		// A directory already there may be another user's, or one a killed run left to a process
+		// whose ID this one now has, so it is never reused, and the next name is tried instead.
+		let mut last = PathBuf::new();
+		for _ in 0..64 {
+			let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			let dir = parent.join(format!("swole-scratch-{}-{n}", std::process::id()));
+			#[cfg(unix)]
+			let created = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir);
+			#[cfg(windows)]
+			let created = crate::windows::private_directory(&dir);
+			match created {
+				Ok(()) => return Ok(Self(dir)),
+				Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = dir,
+				Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
+			}
+		}
+		Err(format!(
+			"cannot create a scratch directory: 64 names, up to {}, already exist",
+			last.display()
+		))
 	}
 }
 
@@ -250,6 +269,7 @@ pub(crate) fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> 
 				args,
 				dir: field("dir")?,
 				env,
+				#[cfg(unix)]
 				target: value["target"].as_str().map(str::to_owned),
 			},
 		);
@@ -457,7 +477,7 @@ pub(crate) fn artifact_build(
 			);
 		}
 	}
-	let env = build_environment();
+	let env = variables(std::env::vars_os());
 	if let Some(source) = configured_runner(dir, args, &env)? {
 		return Err(format!("{source} sets a runner in place of swole's"));
 	}
@@ -917,7 +937,7 @@ pub(crate) fn discover(dir: &Path, how: &Build, export_root: Option<&Path>) -> R
 			.map(|h| h.join().expect("a listing thread panicked"))
 			.collect::<Vec<_>>()
 	});
-	let mut seen = BTreeSet::new();
+	let mut seen = BTreeMap::new();
 	let mut found = Vec::new();
 	for ((target, launch), listed) in targets.into_iter().zip(listed) {
 		let Some((harness, names)) = listed? else {
@@ -940,9 +960,7 @@ pub(crate) fn discover(dir: &Path, how: &Build, export_root: Option<&Path>) -> R
 			}
 		}
 		for name in &names {
-			if !seen.insert(name.clone()) {
-				return Err(format!("two benchmarks are named {name}"));
-			}
+			claim(&mut seen, name, key)?;
 		}
 		found.push(Listed {
 			target,
@@ -957,6 +975,32 @@ pub(crate) fn discover(dir: &Path, how: &Build, export_root: Option<&Path>) -> R
 		read,
 		rustflags,
 	})
+}
+
+/// Records `name` in `seen` under its `key`, failing naming both when another benchmark has it.
+fn claim(seen: &mut BTreeMap<String, String>, name: &str, key: fn(&str) -> String) -> Result<(), String> {
+	match seen.insert(key(name), name.to_owned()) {
+		None => Ok(()),
+		Some(other) if other == name => Err(format!("two benchmarks are named {name}")),
+		Some(other) => Err(format!(
+			"two benchmarks are named {other} and {name}, which are the same with `/` separating their file"
+		)),
+	}
+}
+
+/// The name a benchmark is selected and paired by: on Windows, its file separated by `/`, as a
+/// harness older than Windows support does not, so a base it builds pairs with the head and
+/// `--benchmarks` names match on every host.
+pub(crate) fn key(name: &str) -> String {
+	if cfg!(windows) { portable(name) } else { name.to_owned() }
+}
+
+/// `name` with its file, before the first `::`, separated by `/`.
+fn portable(name: &str) -> String {
+	match name.split_once("::") {
+		Some((file, rest)) => format!("{}::{rest}", file.replace('\\', "/")),
+		None => name.to_owned(),
+	}
 }
 
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
@@ -1243,7 +1287,8 @@ fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result
 		.filter(|home| !home.is_empty())
 		.map(|home| dir.join(home))
 		.or_else(|| {
-			env.get("HOME")
+			env.get(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+				.filter(|value| !value.is_empty())
 				.map(PathBuf::from)
 				.or_else(std::env::home_dir)
 				.map(|home| home.join(".cargo"))
@@ -1272,6 +1317,7 @@ fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result
 }
 
 /// Names that Cargo's files and command-line options explicitly pass to launched programs.
+#[cfg(unix)]
 pub(crate) fn launch_env_keys(
 	dir: &Path,
 	args: &[String],
@@ -1396,6 +1442,7 @@ fn configured_runner(dir: &Path, args: &[String], env: &BTreeMap<String, String>
 
 /// A setting [`configured_cli`] looks for.
 #[derive(Clone, Copy)]
+#[cfg(any(unix, test))]
 pub(crate) enum Setting {
 	/// A runner, for any target.
 	Runner,
@@ -1405,6 +1452,7 @@ pub(crate) enum Setting {
 
 /// Which `--config` among Cargo's `args`, run from `dir`, sets `setting`, if any: what
 /// cargo-config2, reading the files and the environment, cannot see.
+#[cfg(any(unix, test))]
 pub(crate) fn configured_cli(dir: &Path, args: &[String], setting: Setting) -> Result<Option<String>, String> {
 	let config = config(dir, args, &BTreeMap::new())?;
 	Ok(config
@@ -1424,6 +1472,7 @@ pub(crate) fn configured_cli(dir: &Path, args: &[String], setting: Setting) -> R
 /// Whether the config file Cargo reads from `dir` that decides `triple`'s runner sets it as a
 /// string, which only a string `--config` for the same key overrides; the environment's never
 /// conflicts.
+#[cfg(any(unix, test))]
 pub(crate) fn string_runner(dir: &Path, env: &BTreeMap<String, String>, triple: &str) -> Result<bool, String> {
 	let config = config(dir, &[], env)?;
 	Ok(config
@@ -1464,6 +1513,21 @@ fn sets_rustflags(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -
 		let build = source.table.get("build");
 		build.is_some_and(|build| build.get("rustflags").is_some()) || sets_per(&source.table, "target", "rustflags")
 	}))
+}
+
+/// The environment, by the names Cargo reads it by: on Windows, which matches a name in any case,
+/// each in upper case, so `Path` or a `cargo_home` is found as `PATH` and `CARGO_HOME`.
+fn variables(vars: impl Iterator<Item = (OsString, OsString)>) -> BTreeMap<String, String> {
+	vars.map(|(key, value)| {
+		let key = key.to_string_lossy();
+		let key = if cfg!(windows) {
+			key.to_uppercase()
+		} else {
+			key.into_owned()
+		};
+		(key, value.to_string_lossy().into_owned())
+	})
+	.collect()
 }
 
 /// What `program` prints on stdout for `args`, run in `dir`, looked up on `env`'s `PATH`.
@@ -1515,7 +1579,7 @@ fn build(dir: &Path, args: &[String], workspace: &Path, export_root: Option<&Pat
 	let exe = exe.to_str().ok_or("swole's own path is not UTF-8")?;
 	// A launch's environment holds whatever secrets the caller exported, so it goes to a
 	// directory only this user can read, removed once read.
-	let env = build_environment();
+	let env = variables(std::env::vars_os());
 	// Cargo would run a runner a config sets for the target instead of swole's, so any
 	// is refused before anything builds or runs.
 	if let Some(source) = configured_runner(dir, args, &env)? {
@@ -1766,12 +1830,6 @@ pub(crate) fn pkg_config_var(name: &str) -> bool {
 	base == "PKG_CONFIG" || base.starts_with("PKG_CONFIG_") || name.ends_with("_NO_PKG_CONFIG")
 }
 
-fn build_environment() -> BTreeMap<String, String> {
-	std::env::vars_os()
-		.map(|(key, value)| (key.to_string_lossy().into_owned(), value.to_string_lossy().into_owned()))
-		.collect()
-}
-
 fn bench_flags(workspace: &Path) -> Result<Flags, String> {
 	Ok(Flags {
 		fallback: remap(workspace)?,
@@ -1899,9 +1957,42 @@ fn same_release(harness: Option<&str>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+	#[cfg(windows)]
+	#[test]
+	fn finds_a_variable_by_any_case_on_windows() {
+		let env = variables(
+			[("cargo_home", "home"), ("Path", "bin")]
+				.into_iter()
+				.map(|(key, value)| (key.into(), value.into())),
+		);
+		assert_eq!(env.get("CARGO_HOME").map(String::as_str), Some("home"));
+		assert_eq!(env.get("PATH").map(String::as_str), Some("bin"));
+	}
+
 	use super::*;
 
 	#[test]
+	fn pairs_a_benchmark_named_with_backslashes() {
+		assert_eq!(portable(r"benches\a.rs::m::f[x\y]"), r"benches/a.rs::m::f[x\y]");
+		assert_eq!(portable("benches/a.rs::f"), "benches/a.rs::f");
+		assert_eq!(key(r"benches\a.rs::f") == "benches/a.rs::f", cfg!(windows));
+	}
+
+	#[test]
+	fn refuses_two_benchmarks_named_alike_whichever_separates_their_file() {
+		let mut seen = BTreeMap::new();
+		claim(&mut seen, "benches/a.rs::f", portable).unwrap();
+		claim(&mut seen, "benches/b.rs::f", portable).unwrap();
+		let err = claim(&mut seen, r"benches\a.rs::f", portable).unwrap_err();
+		assert!(err.contains(r"benches/a.rs::f and benches\a.rs::f"), "{err}");
+		assert_eq!(
+			claim(&mut seen, "benches/b.rs::f", portable),
+			Err("two benchmarks are named benches/b.rs::f".to_owned())
+		);
+	}
+
+	#[test]
+	#[cfg(unix)]
 	fn remaps_the_workspace_by_each_path_it_goes_by() {
 		let dir = std::env::temp_dir().join(format!("swole-remap-{}", std::process::id()));
 		let real = dir.join("a real dir");
@@ -2054,17 +2145,20 @@ mod tests {
 		// Cargo's home is read last.
 		std::fs::write(home.join("config.toml"), "[target.x]\nrunner = \"w\"\n").unwrap();
 		let found = configured_runner(&inner, &[], &env).unwrap();
-		assert!(found.unwrap().ends_with("home/config.toml"));
+		assert!(Path::new(&found.unwrap()).ends_with("home/config.toml"));
 		// An empty CARGO_HOME is unset, so the home is HOME's `.cargo`.
 		let empty = BTreeMap::from([
 			("CARGO_HOME".to_owned(), String::new()),
-			("HOME".to_owned(), home.to_str().unwrap().to_owned()),
+			(
+				if cfg!(windows) { "USERPROFILE" } else { "HOME" }.to_owned(),
+				home.to_str().unwrap().to_owned(),
+			),
 		]);
 		assert_eq!(configured_runner(&inner, &[], &empty).unwrap(), None);
 		std::fs::create_dir_all(home.join(".cargo")).unwrap();
 		std::fs::rename(home.join("config.toml"), home.join(".cargo/config.toml")).unwrap();
 		let found = configured_runner(&inner, &[], &empty).unwrap();
-		assert!(found.unwrap().ends_with("home/.cargo/config.toml"));
+		assert!(Path::new(&found.unwrap()).ends_with("home/.cargo/config.toml"));
 		std::fs::remove_dir_all(home.join(".cargo")).unwrap();
 
 		// A string runner for one triple, whose type a `--config` override must match, as the
@@ -2185,6 +2279,16 @@ mod tests {
 				("CARGO_HOME".to_owned(), home.to_str().unwrap().to_owned()),
 				("PATH".to_owned(), std::env::var("PATH").unwrap()),
 			]);
+			// Keep the toolchain's environment, including MSVC discovery and Rustup's selected
+			// toolchain. The fixture supplies its own Cargo configuration and rustflags.
+			#[cfg(windows)]
+			env.extend(std::env::vars().filter(|(key, _)| {
+				!key.to_ascii_uppercase().starts_with("CARGO")
+					&& !matches!(
+						key.as_str(),
+						"RUSTFLAGS" | "RUSTC" | "RUSTC_WRAPPER" | "RUSTC_WORKSPACE_WRAPPER"
+					)
+			}));
 			env.extend(
 				extra
 					.iter()
@@ -2252,13 +2356,16 @@ mod tests {
 		let triple_key = format!("CARGO_TARGET_{}_RUSTFLAGS", host.to_uppercase().replace('-', "_"));
 		let at = |table: &str, flags: &str| format!("[{table}]\nrustflags = {flags}\n");
 		let files = [
-			("home/config.toml", at("target.'cfg(unix)'", "[\"--cfg=m_home_unix\"]")),
+			(
+				"home/config.toml",
+				at("target.'cfg(target_pointer_width = \"64\")'", "[\"--cfg=m_home_unix\"]"),
+			),
 			(
 				"ws/.cargo/config.toml",
 				at(&format!("target.{host}"), "[\"--cfg=m_ws_triple\"]")
-					+ &at("target.'cfg(unix)'", "[\"--cfg=m_ws_unix\"]")
+					+ &at("target.'cfg(target_pointer_width = \"64\")'", "[\"--cfg=m_ws_unix\"]")
 					+ &at("target.'cfg(all())'", "[\"--cfg=m_ws_all\"]")
-					+ &at("target.'cfg(windows)'", "[\"--cfg=m_ws_windows\"]")
+					+ &at("target.'cfg(any())'", "[\"--cfg=m_ws_windows\"]")
 					+ &at("build", "[\"--cfg=m_ws_build\"]"),
 			),
 			(
@@ -2266,7 +2373,7 @@ mod tests {
 				// The string form of a list is no mix with the lists the files above hold.
 				at(&format!("target.{host}"), "[\"--cfg=m_crate_triple\"]")
 					+ &at(
-						"target.'cfg(not(windows))'",
+						"target.'cfg(not(any()))'",
 						"\"--cfg=m_crate_not_windows --cfg=m_crate_not_windows2\"",
 					),
 			),
@@ -2286,7 +2393,7 @@ mod tests {
 		agrees_with_cargo(&files, &[], &[], &joined);
 		// A `--config` is the highest source, and the environment's flags sit between it and the files.
 		let cli = format!("target.{host}.rustflags=['--cfg=m_cli_triple']");
-		let unix = "target.'cfg(unix)'.rustflags=['--cfg=m_cli_unix']";
+		let unix = "target.'cfg(target_pointer_width = \"64\")'.rustflags=['--cfg=m_cli_unix']";
 		let env = [(triple_key.as_str(), "--cfg=m_env_triple")];
 		agrees_with_cargo(
 			&files,

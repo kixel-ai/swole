@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/kixel-ai/swole"
 
 [workspace.dependencies]
+libc = "0.2.191"
 serde = { version = "1.0.229", features = ["derive"] }
 
 [workspace.lints.clippy]

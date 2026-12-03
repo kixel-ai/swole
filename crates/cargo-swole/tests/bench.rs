@@ -936,6 +936,8 @@ fn reuses_a_clean_commits_linked_benchmarks_with_its_package_fixtures() {
 	for release in ["v1", "v2"] {
 		fs::create_dir_all(vendor.join(release).join("sysroot")).unwrap();
 		fs::create_dir(vendor.join(release).join("pkgconfig")).unwrap();
+		fs::write(vendor.join(release).join("pkgconfig/fixture.pc"), &metadata).unwrap();
+		fs::write(vendor.join(release).join("sysroot/fixture.h"), release).unwrap();
 	}
 	std::os::unix::fs::symlink("v1", vendor.join("current")).unwrap();
 	let extra_pc = vendor.join("current/sysroot/../pkgconfig");
@@ -1057,12 +1059,22 @@ fn main() { swole::main(); }
 	let artifact_path = artifact.to_str().unwrap();
 	let search = std::env::join_paths([Path::new("metadata"), &pc_dir]).unwrap();
 	let command = |cwd: &Path, args: &[&str], selectors: &[&str], flags: &str| {
-		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		let swole = env!("CARGO_BIN_EXE_swole");
+		let mut command = if cfg!(target_os = "macos") && args == ["--save-builds", artifact_path] {
+			// Exercise an artifact destination that allows file creation but denies hard links.
+			let path = serde_json::to_string(&dir.canonicalize().unwrap().join("builds")).unwrap();
+			let profile = format!("(version 1) (allow default) (deny file-link (subpath {path}))");
+			let mut command = Command::new("/usr/bin/sandbox-exec");
+			command.args(["-p", &profile, swole]);
+			command
+		} else {
+			Command::new(swole)
+		};
 		command
 			.arg("bench")
-			.args(args)
 			.arg("--report")
 			.arg(&report)
+			.args(args)
 			.arg("--")
 			.args(selectors)
 			.current_dir(cwd)
@@ -1123,6 +1135,27 @@ fn main() { swole::main(); }
 		report.is_file(),
 		"the finished run's report must survive an export error"
 	);
+	let collision = dir.join("manifest-collision");
+	let report_at_manifest = collision.join("manifest.json");
+	let out = run(
+		&[
+			"--save-builds",
+			collision.to_str().unwrap(),
+			"--report",
+			report_at_manifest.to_str().unwrap(),
+		],
+		&selectors,
+		"",
+	);
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success() && stderr.contains("already exists"), "{stderr}");
+	let data: Value = serde_json::from_slice(&fs::read(&report_at_manifest).unwrap()).unwrap();
+	assert!(
+		data["benchmarks"]["consumer/benches/fixture.rs::fixture"].is_object(),
+		"{data}"
+	);
+	assert_eq!(fs::read_dir(collision).unwrap().count(), 1);
+
 	let save_unverified = run_unverified(&["--save-builds", unverified.to_str().unwrap()]);
 	succeeded(&save_unverified);
 	let manifest_path = artifact.join("manifest.json");
@@ -1130,8 +1163,13 @@ fn main() { swole::main(); }
 	assert!(!String::from_utf8_lossy(&original).contains("external-env-value"));
 	let manifest: Value = serde_json::from_slice(&original).unwrap();
 	assert_eq!(manifest["commit"], base);
-	assert!(
-		manifest["pkg_config"]["verified"][0]["files"]["crates/native-fixture/metadata"]["relative.pc"].is_string()
+	let directories = &manifest["pkg_config"]["verified"][0]["directories"];
+	let relative = &directories["crates/native-fixture/metadata"];
+	assert_eq!(relative["resolved"], "crates/native-fixture/metadata-files");
+	assert!(relative["files"]["relative.pc"].is_string());
+	assert_eq!(
+		directories[extra_pc.to_str().unwrap()]["resolved"],
+		vendor.join("v1/pkgconfig").canonicalize().unwrap().to_str().unwrap()
 	);
 	assert!(manifest["native_archives"]["workspace-native"]["libfixture.a"].is_string());
 	let exe = artifact.join(manifest["executables"][0]["path"].as_str().unwrap());
@@ -1211,13 +1249,20 @@ fn main() { swole::main(); }
 	fallback("native archives", &selectors, "");
 	fs::remove_dir(&missing).unwrap();
 	fs::write(&pc, "libdir=/new/version\n").unwrap();
-	fallback("pkg-config's library metadata differs", &selectors, "");
+	fallback(
+		"pkg-config's library metadata or search directories differ",
+		&selectors,
+		"",
+	);
 	fs::write(&pc, &metadata).unwrap();
-	let added = vendor.join("v2/pkgconfig/fixture.pc");
-	fs::write(&added, "libdir=/new/version\n").unwrap();
+	// Both releases publish identical metadata, but the selected headers differ.
 	fs::remove_file(vendor.join("current")).unwrap();
 	std::os::unix::fs::symlink("v2", vendor.join("current")).unwrap();
-	fallback("pkg-config's library metadata differs", &selectors, "");
+	fallback(
+		"pkg-config's library metadata or search directories differ",
+		&selectors,
+		"",
+	);
 	fs::remove_file(vendor.join("current")).unwrap();
 	std::os::unix::fs::symlink("v1", vendor.join("current")).unwrap();
 	for (field, value, reason) in [

@@ -22,6 +22,7 @@ fn main() {
 		"preload.rs",
 		"allocs.rs",
 		"trace.rs",
+		"stat.rs",
 		"test_shim.rs",
 		"interpose.rs",
 		"mapped_libc.rs",

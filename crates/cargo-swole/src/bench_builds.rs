@@ -14,7 +14,7 @@ use crate::cargo::{self, ArtifactBuild, Build, Discovered, Launch, Listed, Scrat
 use crate::compare::{Checkout, git};
 use crate::fingerprint::Native;
 
-const SCHEMA: u32 = 4;
+const SCHEMA: u32 = 5;
 const MANIFEST: &str = "manifest.json";
 
 #[derive(Serialize, Deserialize)]
@@ -51,7 +51,14 @@ struct PkgConfig {
 	version: String,
 	default_path: Vec<PathBuf>,
 	additional: BTreeSet<PathBuf>,
-	files: BTreeMap<PathBuf, Directory>,
+	directories: BTreeMap<PathBuf, Option<PkgConfigDirectory>>,
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PkgConfigDirectory {
+	resolved: PathBuf,
+	files: BTreeMap<String, String>,
 }
 
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -228,7 +235,6 @@ impl Export {
 			created.push(path.to_owned());
 			Ok::<_, String>(file)
 		};
-		let pending = path.join("manifest.pending");
 		let result = (|| {
 			for (entry, source) in self.manifest.executables.iter().zip(&self.sources) {
 				let dest = path.join(&entry.path);
@@ -242,14 +248,18 @@ impl Export {
 					return Err(format!("{} changed after building", source.display()));
 				}
 			}
-			let file = create(&pending)?;
-			serde_json::to_writer_pretty(file, &self.manifest).map_err(|e| e.to_string())?;
-			// A report may already own the manifest's name. Publish atomically without replacing it.
-			fs::hard_link(&pending, path.join(MANIFEST)).map_err(|e| e.to_string())
+			let manifest = serde_json::to_vec_pretty(&self.manifest).map_err(|e| e.to_string())?;
+			let dest = path.join(MANIFEST);
+			// A report may already own this name. A reader rejects the JSON until the last byte lands.
+			create(&dest)?
+				.write_all(&manifest)
+				.map_err(|e| format!("cannot write {}: {e}", dest.display()))
 		})();
-		for file in created.iter().filter(|file| result.is_err() || **file == pending) {
-			if let Err(e) = fs::remove_file(file) {
-				eprintln!("swole: cannot remove {}: {e}", file.display());
+		if result.is_err() {
+			for file in created.iter().rev() {
+				if let Err(e) = fs::remove_file(file) {
+					eprintln!("swole: cannot remove {}: {e}", file.display());
+				}
 			}
 		}
 		result.map_err(|e| format!("cannot save builds to {}: {e}", path.display()))?;
@@ -323,7 +333,7 @@ pub(crate) fn load(path: &Path, base: &Checkout, args: &[String], host: &Native)
 			Search::Saved(&expected.additional),
 		)?;
 		if current != expected {
-			return Err("pkg-config's library metadata differs".to_owned());
+			return Err("pkg-config's library metadata or search directories differ".to_owned());
 		}
 	}
 	if saved.executables.is_empty() {
@@ -459,6 +469,7 @@ impl Executable {
 			args: Vec::new(),
 			dir,
 			env,
+			#[cfg(unix)]
 			target: None,
 		})
 	}
@@ -709,12 +720,20 @@ impl PkgConfig {
 		if dirs.is_empty() && additional.is_empty() {
 			return Err("pkg-config reported no verifiable search directories".to_owned());
 		}
-		let files = dirs
+		let directories = dirs
 			.into_iter()
 			.chain(additional.iter().cloned())
 			.map(|dir| {
 				let path = root.join(&dir);
-				Ok((dir, files_at(&cwd, &path, "pc")?))
+				let resolved = match path.canonicalize() {
+					Ok(resolved) => resolved,
+					Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((dir, None)),
+					Err(e) => return Err(format!("cannot resolve pkg-config directory {}: {e}", path.display())),
+				};
+				let files = files_at(&cwd, &resolved, "pc")?
+					.ok_or_else(|| format!("pkg-config directory {} disappeared", resolved.display()))?;
+				let resolved = resolved.strip_prefix(root).unwrap_or(&resolved).to_owned();
+				Ok((dir, Some(PkgConfigDirectory { resolved, files })))
 			})
 			.collect::<Result<_, String>>()?;
 		Ok(Self {
@@ -724,7 +743,7 @@ impl PkgConfig {
 			version,
 			default_path,
 			additional,
-			files,
+			directories,
 		})
 	}
 }

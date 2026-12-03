@@ -273,11 +273,11 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	}
 	let empty = BTreeMap::new();
 	let base_jobs = before.as_ref().unwrap_or(&empty);
-	let mut names: BTreeSet<String> = base_jobs.keys().chain(after.keys()).cloned().collect();
-	if let Some(wanted) = &options.benchmarks {
-		missing(wanted, |name| names.contains(name))?;
-		names.retain(|name| wanted.contains(name));
-	}
+	let names = select(
+		base_jobs.keys().chain(after.keys()).cloned().collect(),
+		options.benchmarks.as_ref(),
+		cargo::key,
+	)?;
 	if names.is_empty() {
 		return Err("no benchmark ran".to_owned());
 	}
@@ -569,6 +569,12 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 					measures.extend(allocs);
 				}
 				if let Some(used) = &used[i] {
+					if perf::Usage::left_out_minor_faults(used) {
+						eprintln!(
+							"swole: {name} ({}): minor faults left out, since macOS's count fell during a sample",
+							side.name()
+						);
+					}
 					measures.extend(used.iter().cloned());
 				}
 				// On the CPUs the times took, while the run still holds them.
@@ -661,7 +667,16 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			);
 		}
 		if threaded.contains(&name) {
+			// Linux says so where it leases CPUs for it, which Windows does not.
+			#[cfg(windows)]
+			eprintln!("swole: {name}: other threads observed");
 			seen.insert(name.clone(), true);
+		} else if cfg!(windows) {
+			// Snapshots miss a worker that starts and finishes inside a sample, so seeing none
+			// leaves the report's `threaded` out rather than saying the benchmark ran alone.
+			if [&base, &head].into_iter().flatten().all(|job| job.watched()) {
+				eprintln!("swole: {name}: thread coverage unknown (snapshots only)");
+			}
 		} else if watched {
 			seen.insert(name.clone(), false);
 		}
@@ -773,7 +788,7 @@ fn narrow(
 
 /// What the process used over `samples`, each a call's share of its sample's, user and system
 /// time sampled within the least and most one sample used, since the tick splits a sample's CPU
-/// time between them, leaving out a sample that used none of one, which the tick's split gives a
+/// time between them, leaving out, but on Windows, a sample that used none of one, which the tick's split gives a
 /// short run's samples and a clock estimated over user time could not divide by, the kernel's share of it, and how busy it kept the CPUs, when its harness
 /// says what it used, and says over how long.
 fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Option<Vec<Measure>> {
@@ -781,15 +796,23 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 	let mut count = 0;
 	let mut windows = Some(Vec::new());
 	let mut pairs = Vec::new();
+	let (mut faults, mut cycles) = ((u64::MAX, 0), (u64::MAX, 0));
 	let (mut user, mut system) = ((u64::MAX, 0), (u64::MAX, 0));
 	for sample in samples {
 		let used = sample.usage?;
 		total.add(&used);
+		if let Some((f, c)) = used.windows {
+			faults = (faults.0.min(f), faults.1.max(f));
+			cycles = (cycles.0.min(c), cycles.1.max(c));
+		}
 		count += 1;
-		if used.user_ns > 0 {
+		// Windows charges whole ticks, so a sample charged none used less than one, a reading the
+		// range keeps, and no ratio here divides by it.
+		let zero = used.windows.is_some();
+		if used.user_ns > 0 || zero {
 			user = (user.0.min(used.user_ns), user.1.max(used.user_ns));
 		}
-		if used.system_ns > 0 {
+		if used.system_ns > 0 || zero {
 			system = (system.0.min(used.system_ns), system.1.max(used.system_ns));
 		}
 		pairs.push((used.user_ns, used.system_ns));
@@ -807,6 +830,8 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 	let ends = |(least, most): (u64, u64)| (if least == u64::MAX { 0 } else { least }, most);
 	for measure in &mut measures {
 		let (least, most) = match measure.name.as_str() {
+			"page faults" => ends(faults),
+			"process cycles" => ends(cycles),
 			"user time" => ends(user),
 			"system time" => ends(system),
 			_ => continue,
@@ -814,9 +839,14 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 		// Held to the total's own mean, which the samples left out pull below their least.
 		measure.spread = Some((per(least).min(measure.value), per(most).max(measure.value)));
 	}
-	measures.extend(crate::diagnose::kernel_share(pairs));
-	// Over the harness's own wall clock, which none of swole's requests and replies add to.
-	measures.extend(windows.and_then(crate::diagnose::busy));
+	// Windows charges CPU time a whole clock tick at a time, so a sample may show one more or one
+	// fewer than it used, and neither how it split between user and kernel nor how busy it kept
+	// the CPUs is known.
+	if total.windows.is_none() {
+		measures.extend(crate::diagnose::kernel_share(pairs));
+		// Over the harness's own wall clock, which none of swole's requests and replies add to.
+		measures.extend(windows.and_then(crate::diagnose::busy));
+	}
 	Some(measures)
 }
 
@@ -1236,11 +1266,30 @@ fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_threa
 	Ok(Passes::Measures(measures, libc))
 }
 
-/// Jobs by the benchmark each runs.
+/// Jobs by the [`cargo::key`] of the benchmark each runs, which [`cargo::jobs`] keeps unique. The
+/// job keeps the name its harness answers to.
 fn by_name(jobs: Vec<Job>) -> BTreeMap<String, Job> {
 	jobs.into_iter()
-		.map(|job| (job.expect.clone().expect("a Cargo job names its benchmark"), job))
+		.map(|job| {
+			let name = job.expect.as_deref().expect("a Cargo job names its benchmark");
+			(cargo::key(name), job)
+		})
 		.collect()
+}
+
+/// The benchmarks of `names` whose `key` one of `wanted` has, or all without `wanted`, failing
+/// naming each wanted benchmark none is.
+fn select(
+	mut names: BTreeSet<String>,
+	wanted: Option<&BTreeSet<String>>,
+	key: fn(&str) -> String,
+) -> Result<BTreeSet<String>, String> {
+	if let Some(wanted) = wanted {
+		missing(wanted, |name| names.contains(&key(name)))?;
+		let wanted: BTreeSet<String> = wanted.iter().map(|name| key(name)).collect();
+		names.retain(|name| wanted.contains(name));
+	}
+	Ok(names)
 }
 
 /// One sample of one side.
@@ -2392,6 +2441,90 @@ mod tests {
 			measures.iter().find(|m| m.name == "user time").unwrap().spread,
 			Some((0.0, 0.0))
 		);
+	}
+
+	#[test]
+	fn selects_a_benchmark_named_with_backslashes() {
+		let set = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<BTreeSet<_>>();
+		let portable = |name: &str| name.replace('\\', "/");
+		let names = set(&["benches/a.rs::f", "benches/b.rs::f"]);
+		assert_eq!(
+			select(names.clone(), Some(&set(&[r"benches\a.rs::f"])), portable),
+			Ok(set(&["benches/a.rs::f"]))
+		);
+		assert_eq!(select(names.clone(), None, portable), Ok(names.clone()));
+		assert_eq!(
+			select(names.clone(), Some(&set(&[r"benches\c.rs::f"])), portable),
+			Err(r"no benchmark is named benches\c.rs::f".to_owned())
+		);
+		// Off Windows, a backslash is part of the name.
+		assert!(select(names, Some(&set(&[r"benches\a.rs::f"])), str::to_owned).is_err());
+	}
+
+	#[test]
+	fn spreads_windows_cpu_time_over_samples_charged_no_tick() {
+		let sample = |user_ns| Sample {
+			nanos: 1,
+			wall: Duration::from_millis(1),
+			usage: Some(perf::Usage {
+				user_ns,
+				windows: Some((0, 0)),
+				..Default::default()
+			}),
+			window: None,
+			recorded: Vec::new(),
+		};
+		let measures = usage([sample(0), sample(15_625_000)].iter(), 1).unwrap();
+		let spread = |name: &str| measures.iter().find(|m| m.name == name).unwrap().spread;
+		// A side that also saw a sample charged nothing overlaps one that saw only those.
+		assert_eq!(spread("user time"), Some((0.0, 15_625_000.0)));
+		assert_eq!(spread("system time"), Some((0.0, 0.0)));
+	}
+
+	#[test]
+	fn leaves_out_minor_faults_a_sample_lost_count_of() {
+		let sample = |minor_faults| Sample {
+			nanos: 1,
+			wall: Duration::from_millis(1),
+			usage: Some(perf::Usage {
+				minor_faults,
+				..Default::default()
+			}),
+			window: None,
+			recorded: Vec::new(),
+		};
+		let names = |samples: &[Sample]| -> Vec<String> {
+			usage(samples.iter(), 1).unwrap().into_iter().map(|m| m.name).collect()
+		};
+		assert!(names(&[sample(Some(2)), sample(Some(4))]).contains(&"minor faults".to_owned()));
+		let names = names(&[sample(Some(2)), sample(None)]);
+		assert!(!names.contains(&"minor faults".to_owned()), "{names:?}");
+		// Every other measure stays.
+		assert!(names.contains(&"major faults".to_owned()), "{names:?}");
+		assert!(names.contains(&"user time".to_owned()), "{names:?}");
+	}
+
+	#[test]
+	fn leaves_out_how_windows_split_and_kept_the_cpus_busy() {
+		let sample = |windows| Sample {
+			nanos: 1,
+			wall: Duration::from_millis(1),
+			usage: Some(perf::Usage {
+				user_ns: 15_625_000,
+				windows,
+				..Default::default()
+			}),
+			window: Some(Duration::from_millis(16)),
+			recorded: Vec::new(),
+		};
+		let has = |samples: &[Sample], name: &str| usage(samples.iter(), 1).unwrap().iter().any(|m| m.name == name);
+		for name in ["CPUs busy", "kernel time share"] {
+			// A sample a tick long may be charged two, which would say two CPUs were busy, or all
+			// of a tick to the kernel that the benchmark mostly ran in user space.
+			assert!(!has(&[sample(Some((0, 0)))], name), "{name}");
+			// getrusage's accounting splits its tick by what ran, so a sample's share resolves.
+			assert!(has(&[sample(None)], name), "{name}");
+		}
 	}
 
 	#[test]

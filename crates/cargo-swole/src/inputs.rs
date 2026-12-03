@@ -18,6 +18,24 @@ use crate::reuse::Entry;
 /// The variable naming the directory the preload writes each process's trace to.
 pub const DIR: &str = "SWOLE_INPUTS";
 
+/// An opened object as the kernel named it, used only to validate local reuse.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Descriptor {
+	pub path: PathBuf,
+	pub inode: u64,
+	/// The major and minor numbers from statx, low word first.
+	pub device: u64,
+	pub mount: u64,
+}
+
+/// What the benchmark's call actually opened or read, for local reuse only.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Evidence {
+	Descriptor(Descriptor),
+	Stat(Vec<u8>),
+	Unverified,
+}
+
 /// What one benchmark's processes read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Trace {
@@ -25,13 +43,19 @@ pub struct Trace {
 	/// the harness or its launch sets left out.
 	pub env: BTreeMap<String, BTreeSet<Option<String>>>,
 	/// Each path read, by call, with what it found: `<call> <errno> <path>`, then a link's target
-	/// (`-> <target>`), `fopen`'s mode (`mode=<mode>`), and the call's flags or mode
-	/// (`flags=<hex>`) when not 0. A process's look under `/proc/self/` at itself is left out.
+	/// (`-> <target>`), an open or access mode (`mode=<mode>`), a statx mask (`mask=<mask>`),
+	/// and the call's flags (`flags=<hex>`). A process's look under `/proc/self/` at itself is left out.
 	pub files: BTreeSet<String>,
+	/// Cache evidence from successful calls, by file record.
+	pub(crate) evidence: BTreeMap<String, BTreeSet<Evidence>>,
+	/// Whether any pass left an incomplete cache-only trace.
+	pub(crate) cache_partial: bool,
 	/// Each stack seen at a possible cgroup quota probe, encoded as executable-relative addresses.
 	pub quota_callers: BTreeMap<String, BTreeSet<Option<String>>>,
 	/// Callers that read the process's cgroup membership, kept out of the reported file inputs.
 	pub cgroup_callers: BTreeSet<Option<String>>,
+	/// Callers that stat the process's cgroup membership descriptor.
+	pub cgroup_stat_callers: BTreeSet<Option<String>>,
 	/// Each read a measured call made, as a run that fails names it.
 	pub measured: BTreeSet<String>,
 	/// The value each process that measured first read each variable with, which the merged
@@ -119,7 +143,7 @@ fn launch_path(path: &Path) -> bool {
 }
 
 /// A field as the preload escapes it, every byte but printable ASCII as `\xNN`.
-fn unescape(field: &str) -> Result<String, String> {
+fn unescape(field: &str) -> Result<Vec<u8>, String> {
 	let mut out = Vec::with_capacity(field.len());
 	let mut bytes = field.bytes();
 	while let Some(byte) = bytes.next() {
@@ -135,12 +159,49 @@ fn unescape(field: &str) -> Result<String, String> {
 				.ok_or(format!("{field} escapes a byte wrongly"))?,
 		);
 	}
-	Ok(String::from_utf8_lossy(&out).into_owned())
+	Ok(out)
+}
+
+/// Reads the cache-only sidecar. A partial or malformed sidecar cannot validate reuse.
+fn evidence(text: &str) -> Option<BTreeMap<&str, BTreeSet<Evidence>>> {
+	let mut out = BTreeMap::<_, BTreeSet<_>>::new();
+	for line in text.strip_suffix("end\n")?.lines() {
+		let (record, value) = line.split_once('\t')?;
+		let evidence = if matches!(value, "d" | "s ") {
+			Evidence::Unverified
+		} else if let Some(stat) = value.strip_prefix("s ") {
+			Evidence::Stat(unescape(stat).ok()?)
+		} else {
+			let mut fields = value.strip_prefix("d ")?.splitn(4, ' ');
+			let inode = u64::from_str_radix(fields.next()?, 16).ok()?;
+			let device = u64::from_str_radix(fields.next()?, 16).ok()?;
+			let mount = u64::from_str_radix(fields.next()?, 16).ok()?;
+			let name = unescape(fields.next()?).ok()?;
+			#[cfg(unix)]
+			let path = {
+				use std::os::unix::ffi::OsStringExt;
+				PathBuf::from(std::ffi::OsString::from_vec(name))
+			};
+			#[cfg(not(unix))]
+			let path = PathBuf::from(String::from_utf8(name).ok()?);
+			Evidence::Descriptor(Descriptor {
+				path,
+				inode,
+				device,
+				mount,
+			})
+		};
+		out.entry(record).or_default().insert(evidence);
+	}
+	Some(out)
 }
 
 impl Trace {
 	/// Adds what one process's trace, `text`, recorded.
-	fn parse(&mut self, text: &str) -> Result<(), String> {
+	fn parse(&mut self, text: &str, cache: Option<&str>) -> Result<(), String> {
+		let evidence = cache.and_then(evidence);
+		self.cache_partial |= cache.is_some() && evidence.is_none();
+		let evidence = evidence.unwrap_or_default();
 		let mut ended = false;
 		for line in text.lines() {
 			match line {
@@ -171,8 +232,17 @@ impl Trace {
 			) else {
 				return Err(format!("its trace holds a line swole cannot read: {line}"));
 			};
-			let detail = fields.next().map(unescape).transpose()?;
+			let mut detail = fields
+				.next()
+				.map(unescape)
+				.transpose()?
+				.map(|value| String::from_utf8_lossy(&value).into_owned());
 			let subject = unescape(subject)?;
+			let subject = String::from_utf8_lossy(&subject).into_owned();
+			let flags: i32 = flags
+				.parse()
+				.map_err(|_| format!("its trace holds a line swole cannot read: {line}"))?;
+			let fd_stat = Entry::descriptor_stat(call, flags);
 			let measured = match phase {
 				"setup" => false,
 				"measured" => true,
@@ -200,28 +270,51 @@ impl Trace {
 			} else if Path::new(&subject) == Path::new("/proc/self/cgroup")
 				|| Path::new(&subject) == Path::new("/proc/thread-self/cgroup")
 			{
-				let quota = subject == "/proc/self/cgroup" && matches!(call, "open" | "openat");
-				self.cgroup_callers.insert(detail.filter(|_| quota));
+				if fd_stat {
+					let callers = if call == "statx" {
+						fields.next().map(str::to_owned)
+					} else {
+						detail
+					};
+					self.cgroup_stat_callers.insert(callers.filter(|_| result == "0"));
+				} else {
+					let quota = subject == "/proc/self/cgroup" && matches!(call, "open" | "openat");
+					self.cgroup_callers.insert(detail.filter(|_| quota));
+				}
 			} else if !own(&subject) {
 				let mut entry = format!("{call} {result} {subject}");
+				let statx = matches!(call, "statx" | "statx_cwd");
 				let quota = subject.starts_with("/sys/fs/cgroup/")
-					&& (matches!(call, "open" | "openat") && subject.ends_with("/cpu.max")
+					&& ((matches!(call, "open" | "openat") || fd_stat) && subject.ends_with("/cpu.max")
 						|| matches!(call, "stat" | "statx") && subject.ends_with("/cgroup.controllers"));
-				if !quota {
-					match &detail {
-						Some(target) if call.starts_with("readlink") => entry += &format!(" -> {target}"),
-						Some(mode) => entry += &format!(" mode={mode}"),
-						None => {}
-					}
+				let callers = if quota && !statx {
+					detail.take()
+				} else if quota {
+					fields.next().map(str::to_owned)
+				} else {
+					None
+				};
+				let replay = detail.is_some() && (statx || matches!(call, "access" | "faccessat" | "faccessat_fd"));
+				match detail {
+					Some(target) if call.starts_with("readlink") => entry += &format!(" -> {target}"),
+					Some(mask) if statx => entry += &format!(" mask={mask}"),
+					Some(mode) => entry += &format!(" mode={mode}"),
+					None => {}
 				}
-				let flags: i32 = flags
-					.parse()
-					.map_err(|_| format!("its trace holds a line swole cannot read: {line}"))?;
-				if flags != 0 {
+				if flags != 0 || replay {
 					entry += &format!(" flags={flags:#x}");
 				}
+				if result == "0" && (Entry::uses_descriptor(call, flags) || Entry::pathname_stat(call, flags)) {
+					let observed = self.evidence.entry(entry.clone()).or_default();
+					match evidence.get(line) {
+						Some(values) => observed.extend(values.iter().cloned()),
+						None => {
+							observed.insert(Evidence::Unverified);
+						}
+					}
+				}
 				if quota {
-					self.quota_callers.entry(entry.clone()).or_default().insert(detail);
+					self.quota_callers.entry(entry.clone()).or_default().insert(callers);
 				}
 				self.files.insert(entry);
 			}
@@ -250,7 +343,12 @@ impl Trace {
 			};
 			let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
 			let mut one = Self::default();
-			one.parse(&text)
+			let cache = match std::fs::read_to_string(dir.join(format!("cache.{pid}"))) {
+				Ok(text) => Some(text),
+				Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+				Err(_) => Some(String::new()),
+			};
+			one.parse(&text, cache.as_deref())
 				.map_err(|err| format!("{label}: process {pid}: {err}; its output is in {}", dir.display()))?;
 			if one.window {
 				windowed.insert(pid.to_owned());
@@ -297,6 +395,13 @@ impl Trace {
 				.extend(values.iter().cloned());
 		}
 		self.files.extend(other.files.iter().cloned());
+		self.cache_partial |= other.cache_partial;
+		for (entry, targets) in &other.evidence {
+			self.evidence
+				.entry(entry.clone())
+				.or_default()
+				.extend(targets.iter().cloned());
+		}
 		for (entry, callers) in &other.quota_callers {
 			self.quota_callers
 				.entry(entry.clone())
@@ -304,6 +409,8 @@ impl Trace {
 				.extend(callers.iter().cloned());
 		}
 		self.cgroup_callers.extend(other.cgroup_callers.iter().cloned());
+		self.cgroup_stat_callers
+			.extend(other.cgroup_stat_callers.iter().cloned());
 		self.processes = self.processes.max(other.processes);
 	}
 
@@ -606,7 +713,10 @@ fn dep_info(output: &Path) -> PathBuf {
 			.and_then(|dir| dir.to_str())
 			.and_then(|dir| dir.rsplit_once('-'))
 	{
-		return output.with_file_name(format!("build_script_{}-{hash}.d", stem.replace('-', "_")));
+		return output.with_file_name(format!(
+			"build_script_{}-{hash}.d",
+			stem.strip_suffix(".exe").unwrap_or(stem).replace('-', "_")
+		));
 	}
 	let stem = match name.rsplit_once('.') {
 		Some((stem, "rlib" | "rmeta" | "so" | "a" | "dylib")) => stem.strip_prefix("lib").unwrap_or(stem),
@@ -621,6 +731,7 @@ fn dep_info(output: &Path) -> PathBuf {
 /// same bytes. rustc names it by the crate, with `_` for `-`, and a library's may carry no hash,
 /// so no name is assumed.
 fn copied_from(output: &Path, dirs: &BTreeSet<PathBuf>) -> Result<PathBuf, String> {
+	#[cfg(unix)]
 	use std::os::unix::fs::MetadataExt;
 	let meta = std::fs::metadata(output).map_err(|e| format!("cannot read {}: {e}", output.display()))?;
 	let mut sized = Vec::new();
@@ -638,6 +749,7 @@ fn copied_from(output: &Path, dirs: &BTreeSet<PathBuf>) -> Result<PathBuf, Strin
 			if !found.is_file() || path == output {
 				continue;
 			}
+			#[cfg(unix)]
 			if (found.dev(), found.ino()) == (meta.dev(), meta.ino()) {
 				return Ok(path);
 			}
@@ -726,6 +838,12 @@ mod tests {
 				 measured stat 0 0 /etc/hosts\n\
 				 window\n\
 				 end\n",
+				Some(
+					"setup open 0 524288 /work/fixtures/a\\x20b.bin\td 123 456 000000000000abcd /work/real\\x20file\n\
+					 setup fopen 0 0 /work/conf r\td 234 567 000000000000cdef /work/real-conf\n\
+					 setup fopen 0 0 /work/conf r\td\n\
+					 end\n",
+				),
 			)
 			.unwrap();
 		assert_eq!(
@@ -748,6 +866,27 @@ mod tests {
 		assert_eq!(trace.first["RUST_LOG"], BTreeSet::from([None]));
 		assert!(!trace.first.contains_key("LD_PRELOAD"));
 		assert_eq!(
+			trace.evidence["open 0 /work/fixtures/a b.bin flags=0x80000"],
+			BTreeSet::from([Evidence::Descriptor(Descriptor {
+				path: PathBuf::from("/work/real file"),
+				inode: 0x123,
+				device: 0x456,
+				mount: 0xabcd,
+			})]),
+		);
+		assert_eq!(
+			trace.evidence["fopen 0 /work/conf mode=r"],
+			BTreeSet::from([
+				Evidence::Unverified,
+				Evidence::Descriptor(Descriptor {
+					path: PathBuf::from("/work/real-conf"),
+					inode: 0x234,
+					device: 0x567,
+					mount: 0xcdef,
+				}),
+			]),
+		);
+		assert_eq!(
 			trace.files(Path::new("/work")),
 			[
 				"fopen 0 conf mode=r",
@@ -767,6 +906,7 @@ mod tests {
 		);
 	}
 
+	#[cfg(unix)]
 	#[test]
 	fn names_the_host_paths_by_call_errno_and_target_leaving_out_the_run_and_the_build() {
 		let mut trace = Trace::default();
@@ -785,6 +925,7 @@ mod tests {
 				 setup readlink 2 0 /etc/missing\n\
 				 setup fopen 0 0 /etc/hostname r\n\
 				 end\n",
+				None,
 			)
 			.unwrap();
 		let outside = [Path::new("/my work"), Path::new("/build/release")];
@@ -805,7 +946,7 @@ mod tests {
 		// from another checkout are the same one.
 		let host = |lines: &str| {
 			let mut trace = Trace::default();
-			trace.parse(&format!("{lines}end\n")).unwrap();
+			trace.parse(&format!("{lines}end\n"), None).unwrap();
 			Env {
 				host: trace.host(&[Path::new("/a"), Path::new("/b")]),
 				..Env::default()
@@ -848,7 +989,7 @@ mod tests {
 		assert_eq!(landed, real.join("mnt/repo/x"));
 		// A look at `/proc/self` stays in the reads reuse watches, though no series names it.
 		let mut trace = Trace::default();
-		trace.parse("setup readlink 0 0 /proc/self 4242\nend\n").unwrap();
+		trace.parse("setup readlink 0 0 /proc/self 4242\nend\n", None).unwrap();
 		assert!(trace.files.iter().any(|line| line.starts_with("readlink 0 /proc/self")));
 		// A relative link target into the store is dropped as an absolute one is.
 		assert_eq!(
@@ -885,42 +1026,59 @@ mod tests {
 	fn makes_paths_relative_under_a_root_with_spaces() {
 		let mut trace = Trace::default();
 		trace
-			.parse("setup open 0 0 /my\\x20work/a\\x20b\nsetup readlink 0 0 /my\\x20work/l /my\\x20work\nend\n")
+			.parse(
+				"setup open 0 0 /my\\x20work/a\\x20b\nsetup readlink 0 0 /my\\x20work/l /my\\x20work\nend\n",
+				None,
+			)
 			.unwrap();
 		assert_eq!(trace.files(Path::new("/my work")), ["open 0 a b", "readlink 0 l -> ."]);
 	}
 
 	#[test]
 	fn refuses_a_partial_trace() {
-		assert!(Trace::default().parse("setup getenv 0 0 A\n").is_err());
-		assert!(Trace::default().parse("setup getenv 0 0 A\nfull\n").is_err());
-		assert!(Trace::default().parse("setup getenv\nend\n").is_err());
+		assert!(Trace::default().parse("setup getenv 0 0 A\n", None).is_err());
+		assert!(Trace::default().parse("setup getenv 0 0 A\nfull\n", None).is_err());
+		assert!(Trace::default().parse("setup getenv\nend\n", None).is_err());
 	}
 
 	#[test]
 	fn keeps_allocation_pass_caller_evidence_of_a_possible_quota_probe() {
-		let path = "/sys/fs/cgroup/bench.scope/cgroup.controllers";
+		let path = "/sys/fs/cgroup/bench.scope/cpu.max";
 		let unwind = "0000000000000042";
 		let mut trace = Trace::default();
 		trace
-			.parse(&format!(
-				"setup open 0 0 /proc/self/cgroup {unwind}\nsetup statx 0 0 {path} {unwind}\nend\n"
-			))
+			.parse(
+				&format!(
+					"setup open 0 0 /proc/self/cgroup {unwind}\n\
+					 setup fstat 0 4352 /proc/self/cgroup {unwind}\n\
+					 setup statx 0 4352 {path} 2047 {unwind}\nend\n"
+				),
+				None,
+			)
 			.unwrap();
 		let mut direct = Trace::default();
 		direct
-			.parse(&format!(
-				"setup open 0 0 /proc/self/cgroup\nsetup statx 0 0 {path}\nend\n"
-			))
+			.parse(
+				&format!(
+					"setup open 0 0 /proc/self/cgroup\n\
+					 setup fstat 0 4352 /proc/self/cgroup\n\
+					 setup statx 0 4352 {path} 2047\nend\n"
+				),
+				None,
+			)
 			.unwrap();
 		trace.extend_observations(&direct);
-		let entry = format!("statx 0 {path}");
+		let entry = format!("statx 0 {path} mask=2047 flags=0x1100");
 		assert_eq!(trace.files, BTreeSet::from([entry.clone()]));
 		assert_eq!(
 			trace.quota_callers[&entry],
 			BTreeSet::from([None, Some(unwind.to_owned())])
 		);
 		assert_eq!(trace.cgroup_callers, BTreeSet::from([None, Some(unwind.to_owned())]));
+		assert_eq!(
+			trace.cgroup_stat_callers,
+			BTreeSet::from([None, Some(unwind.to_owned())])
+		);
 	}
 
 	#[test]
@@ -989,6 +1147,10 @@ mod tests {
 			("/t/deps/libfoo-0a.rmeta", "/t/deps/foo-0a.d"),
 			("/t/deps/libmacro-0a.so", "/t/deps/macro-0a.d"),
 			("/t/deps/fixture-0a", "/t/deps/fixture-0a.d"),
+			(
+				"/t/build/foo-0a/build-script-build.exe",
+				"/t/build/foo-0a/build_script_build-0a.d",
+			),
 			(
 				"/t/build/foo-bar-0a/build-script-build",
 				"/t/build/foo-bar-0a/build_script_build-0a.d",
