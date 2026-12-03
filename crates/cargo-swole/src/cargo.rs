@@ -1741,14 +1741,15 @@ impl NativeInputs {
 					_ => entry,
 				};
 				// Cargo invokes rustc from the workspace, even when a build script runs in its package.
-				let path = workspace.join(path);
+				let lookup = Path::new(path);
+				let path = workspace.join(lookup);
 				let resolved = match path.canonicalize() {
 					Ok(resolved) => resolved,
 					Err(err) if err.kind() == std::io::ErrorKind::NotFound => path.clone(),
 					Err(err) => return Err(format!("cannot resolve link path {}: {err}", path.display())),
 				};
 				if !resolved.starts_with(root) && !resolved.starts_with(&out) {
-					paths.insert(path);
+					paths.insert(path.strip_prefix(workspace).unwrap_or(lookup).to_owned());
 				}
 			}
 		}

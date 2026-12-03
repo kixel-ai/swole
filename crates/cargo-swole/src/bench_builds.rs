@@ -14,7 +14,7 @@ use crate::cargo::{self, ArtifactBuild, Build, Discovered, Launch, Listed, Scrat
 use crate::compare::{Checkout, git};
 use crate::fingerprint::Native;
 
-const SCHEMA: u32 = 3;
+const SCHEMA: u32 = 4;
 const MANIFEST: &str = "manifest.json";
 
 #[derive(Serialize, Deserialize)]
@@ -96,6 +96,24 @@ pub(crate) struct Export {
 	sources: Vec<PathBuf>,
 }
 
+/// A directory reserved by this run for builds and any co-located measurement output.
+pub(crate) struct Destination(PathBuf);
+
+impl Destination {
+	/// Reserves a new directory so writing a report inside it does not compete with export.
+	pub(crate) fn reserve(path: &Path) -> Result<Self, String> {
+		fs::create_dir(path).map_err(|e| format!("cannot create build artifact directory {}: {e}", path.display()))?;
+		Ok(Self(path.to_owned()))
+	}
+}
+
+impl Drop for Destination {
+	fn drop(&mut self) {
+		// Output writers may already have saved the measurements here.
+		let _ = fs::remove_dir(&self.0);
+	}
+}
+
 impl Export {
 	/// Builds benchmark targets from the isolated checkout with its committed lockfile.
 	pub(crate) fn build(head: &Checkout, args: &[String], host: &Native) -> Result<(Self, Vec<Job>), String> {
@@ -123,7 +141,7 @@ impl Export {
 		let native_archives = found
 			.native_paths()
 			.iter()
-			.map(|dir| Ok((dir.clone(), files_at(&head.dir, dir, "a")?)))
+			.map(|dir| Ok((dir.clone(), files_at(&head.dir, &build.workspace.join(dir), "a")?)))
 			.collect::<Result<_, String>>()?;
 		let (apple_toolchain, pkg_config) = match apple_toolchain(&head.dir, &build) {
 			Ok(toolchain) => (
@@ -200,26 +218,39 @@ impl Export {
 		Ok(())
 	}
 
-	/// Writes binaries and publishes their manifest last, into a newly created directory.
-	pub(crate) fn write(mut self, path: &Path, host: &Native) -> Result<(), String> {
+	/// Writes binaries and publishes their manifest last in the reserved directory.
+	pub(crate) fn write(mut self, destination: &Destination, host: &Native) -> Result<(), String> {
 		self.manifest.benchmark_libc = host.libc.clone();
-		fs::create_dir(path).map_err(|e| format!("cannot create build artifact directory {}: {e}", path.display()))?;
+		let path = &destination.0;
+		let mut created = Vec::new();
+		let mut create = |path: &Path| {
+			let file = fs::File::create_new(path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+			created.push(path.to_owned());
+			Ok::<_, String>(file)
+		};
+		let pending = path.join("manifest.pending");
 		let result = (|| {
 			for (entry, source) in self.manifest.executables.iter().zip(&self.sources) {
 				let dest = path.join(&entry.path);
-				fs::copy(source, &dest).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+				let mut input = fs::File::open(source).map_err(|e| format!("cannot open {}: {e}", source.display()))?;
+				let mut file = create(&dest)?;
+				std::io::copy(&mut input, &mut file).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+				let permissions = input.metadata().map_err(|e| e.to_string())?.permissions();
+				file.set_permissions(permissions)
+					.map_err(|e| format!("cannot set permissions on {}: {e}", dest.display()))?;
 				if file_digest(Path::new("."), &absolute(&dest)?)? != entry.digest {
 					return Err(format!("{} changed after building", source.display()));
 				}
 			}
-			let file = fs::File::create(path.join("manifest.pending")).map_err(|e| e.to_string())?;
+			let file = create(&pending)?;
 			serde_json::to_writer_pretty(file, &self.manifest).map_err(|e| e.to_string())?;
-			fs::rename(path.join("manifest.pending"), path.join(MANIFEST)).map_err(|e| e.to_string())
+			// A report may already own the manifest's name. Publish atomically without replacing it.
+			fs::hard_link(&pending, path.join(MANIFEST)).map_err(|e| e.to_string())
 		})();
-		if result.is_err()
-			&& let Err(e) = fs::remove_dir_all(path)
-		{
-			eprintln!("swole: cannot remove incomplete build artifact {}: {e}", path.display());
+		for file in created.iter().filter(|file| result.is_err() || **file == pending) {
+			if let Err(e) = fs::remove_file(file) {
+				eprintln!("swole: cannot remove {}: {e}", file.display());
+			}
 		}
 		result.map_err(|e| format!("cannot save builds to {}: {e}", path.display()))?;
 		eprintln!("swole: saved linked benchmarks to {}", path.display());
@@ -279,7 +310,7 @@ pub(crate) fn load(path: &Path, base: &Checkout, args: &[String], host: &Native)
 		}
 	}
 	for (dir, expected) in &saved.native_archives {
-		if files_at(&base.dir, dir, "a")? != *expected {
+		if files_at(&base.dir, &build.workspace.join(dir), "a")? != *expected {
 			return Err(format!("native archives in {} differ", dir.display()));
 		}
 	}
@@ -616,8 +647,8 @@ impl PkgConfig {
 		};
 		let version = query(&["--version"])?;
 		let search_path = |path: PathBuf| {
-			let joined = crate::inputs::landing(&cwd.join(&path));
-			if path.is_relative() && joined.canonicalize().is_ok_and(|resolved| !resolved.starts_with(root)) {
+			let joined = cwd.join(&path);
+			if path.is_relative() && !search_identity(&joined).starts_with(root) {
 				return Err(format!(
 					"relative pkg-config path {} leaves the checkout",
 					path.display()
@@ -660,7 +691,12 @@ impl PkgConfig {
 					})
 					.map(|path| search_path(path.to_owned()))
 					.collect::<Result<BTreeSet<_>, String>>()?;
-				if let Some(missing) = dirs.difference(&declared).next() {
+				let declared_identities: BTreeSet<_> =
+					declared.iter().map(|dir| search_identity(&root.join(dir))).collect();
+				if let Some(missing) = dirs
+					.iter()
+					.find(|dir| !declared_identities.contains(&search_identity(&root.join(dir))))
+				{
 					return Err(format!(
 						"build script did not declare pkg-config search directory {}",
 						missing.display()
@@ -691,6 +727,10 @@ impl PkgConfig {
 			files,
 		})
 	}
+}
+
+fn search_identity(path: &Path) -> PathBuf {
+	path.canonicalize().unwrap_or_else(|_| crate::inputs::landing(path))
 }
 
 fn targeted(name: &str, build: &ArtifactBuild) -> Vec<String> {

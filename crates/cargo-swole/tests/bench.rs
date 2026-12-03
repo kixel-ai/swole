@@ -920,6 +920,7 @@ fn reuses_a_clean_commits_linked_benchmarks_with_its_package_fixtures() {
 	fs::write(consumer.join("fixture"), "2").unwrap();
 	let native = dir.join("native");
 	fs::create_dir(&native).unwrap();
+	std::os::unix::fs::symlink(&native, repo.join("workspace-native")).unwrap();
 	let archive = native.join("libfixture.a");
 	fs::write(&archive, b"!<arch>\n").unwrap();
 	let missing = dir.join("optional-native");
@@ -931,8 +932,13 @@ fn reuses_a_clean_commits_linked_benchmarks_with_its_package_fixtures() {
 	let internal_pc = dir.join("internal-pkgconfig");
 	fs::create_dir(&internal_pc).unwrap();
 	fs::write(internal_pc.join("fixture.pc"), &metadata).unwrap();
-	let extra_pc = dir.join("declared-pkgconfig");
-	fs::create_dir(&extra_pc).unwrap();
+	let vendor = dir.join("vendor");
+	for release in ["v1", "v2"] {
+		fs::create_dir_all(vendor.join(release).join("sysroot")).unwrap();
+		fs::create_dir(vendor.join(release).join("pkgconfig")).unwrap();
+	}
+	std::os::unix::fs::symlink("v1", vendor.join("current")).unwrap();
+	let extra_pc = vendor.join("current/sysroot/../pkgconfig");
 	let pkg_config = dir.join("fixture-pkg-config");
 	fs::write(
 		&pkg_config,
@@ -957,8 +963,9 @@ esac
 	fs::set_permissions(&pkg_config, fs::Permissions::from_mode(0o700)).unwrap();
 	let dependency = repo.join("crates/native-fixture");
 	fs::create_dir_all(dependency.join("src")).unwrap();
-	fs::create_dir(dependency.join("metadata")).unwrap();
-	fs::write(dependency.join("metadata/relative.pc"), "Name: relative\n").unwrap();
+	fs::create_dir(dependency.join("metadata-files")).unwrap();
+	fs::write(dependency.join("metadata-files/relative.pc"), "Name: relative\n").unwrap();
+	std::os::unix::fs::symlink("metadata-files", dependency.join("metadata")).unwrap();
 	fs::write(
 		dependency.join("Cargo.toml"),
 		"[package]\nname = \"native-fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
@@ -980,7 +987,7 @@ esac
         let paths = std::env::var_os("PKG_CONFIG_PATH").unwrap();
         for path in std::env::split_paths(&paths) {
             assert!(path.is_dir(), "{} must resolve from the build script's package", path.display());
-            println!("cargo:rerun-if-changed={}", path.display());
+            println!("cargo:rerun-if-changed={}", path.canonicalize().unwrap().display());
         }
         let extra = std::path::PathBuf::from(std::env::var_os("NATIVE_FIXTURE_DECLARED_PKG_CONFIG").unwrap());
         println!("cargo:rerun-if-changed={}", extra.display());
@@ -991,6 +998,7 @@ esac
     assert!(out.status.success());
     let dir = std::str::from_utf8(&out.stdout).unwrap().trim();
     println!("cargo:rustc-link-search=native={}", std::env::var("NATIVE_FIXTURE_OPTIONAL").unwrap());
+    println!("cargo:rustc-link-search=native=workspace-native");
     println!("cargo:rustc-link-search=native={dir}");
 }
 "#,
@@ -1043,7 +1051,7 @@ fn main() { swole::main(); }
 	let base = git(&repo, &["rev-parse", "HEAD"]);
 	let artifact = dir.join("builds");
 	let unverified = dir.join("unverified-builds");
-	let report = dir.join("report.json");
+	let report = artifact.join("report.json");
 	let tunables = "glibc.malloc.trim_threshold=131072";
 	let config = format!("env.GLIBC_TUNABLES={tunables:?}");
 	let artifact_path = artifact.to_str().unwrap();
@@ -1125,6 +1133,7 @@ fn main() { swole::main(); }
 	assert!(
 		manifest["pkg_config"]["verified"][0]["files"]["crates/native-fixture/metadata"]["relative.pc"].is_string()
 	);
+	assert!(manifest["native_archives"]["workspace-native"]["libfixture.a"].is_string());
 	let exe = artifact.join(manifest["executables"][0]["path"].as_str().unwrap());
 
 	fs::write(repo.join("untracked"), "dirty").unwrap();
@@ -1204,10 +1213,13 @@ fn main() { swole::main(); }
 	fs::write(&pc, "libdir=/new/version\n").unwrap();
 	fallback("pkg-config's library metadata differs", &selectors, "");
 	fs::write(&pc, &metadata).unwrap();
-	let added = extra_pc.join("fixture.pc");
+	let added = vendor.join("v2/pkgconfig/fixture.pc");
 	fs::write(&added, "libdir=/new/version\n").unwrap();
+	fs::remove_file(vendor.join("current")).unwrap();
+	std::os::unix::fs::symlink("v2", vendor.join("current")).unwrap();
 	fallback("pkg-config's library metadata differs", &selectors, "");
-	fs::remove_file(added).unwrap();
+	fs::remove_file(vendor.join("current")).unwrap();
+	std::os::unix::fs::symlink("v1", vendor.join("current")).unwrap();
 	for (field, value, reason) in [
 		("commit", serde_json::json!("deadbeef"), "manifest commit"),
 		("harness", serde_json::json!("0.0.0"), "harness version"),
