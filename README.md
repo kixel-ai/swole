@@ -231,7 +231,10 @@ environment, since both sit on the initial stack and in the heap, and move the a
 so the copy loop glibc picks, after them. So every job's arguments and environment are padded
 to 1 MiB with `SWOLE_PAD_00` to `_15`, which puts its initial stack at the same place
 however long its checkout's path or however large the host's environment, such as CI's
-`GITHUB_REF` on another branch. A job whose own take more fails the run, as does a stack limit
+`GITHUB_REF` on another branch. A `sim` job's executable, and its allocation pass's, also
+launches through a symlink at `/tmp/swole-<16 hex digits>/<its file name>`, so its `argv[0]`,
+which the program copies to its heap, is as long whatever its checkout's or target directory's
+path (`/proc/self/exe` and `$ORIGIN` still name the real executable). A job whose own take more fails the run, as does a stack limit
 under 4.25 MiB (`ulimit -s 4352`), since Linux takes a quarter of it for them. A `--program`
 job pads its shell's launch: the program the shell runs keeps that environment but gets its
 own arguments, so a command that expands a checkout's path, such as `"$PWD/target/probe"`,
@@ -336,7 +339,8 @@ the architecture, every CPUID leaf a probe reads under the same Valgrind, `GLIBC
 the benchmarks inherit it, the benchmark processes' mapped libc (by ELF build ID),
 `valgrind --version`, the library directory Valgrind adds to the guest's
 `LD_PRELOAD`, the preload's bytes, the
-[simulation](#simulated-cycles)'s options and cycle model, and the rustflags the environment or
+[simulation](#simulated-cycles)'s options and cycle model, how swole launches a counted
+process, and the rustflags the environment or
 Cargo's configuration gave the build, as above and not swole's own (nor mbx's remap of
 a checkout's path to `${workspace}`, which builds the bytes swole's does), and where they set a
 `target-cpu` or `target-feature`, what `rustc` resolves them to (the CPU `native` names and the
