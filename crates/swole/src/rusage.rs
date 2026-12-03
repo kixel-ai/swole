@@ -37,7 +37,9 @@ impl Usage {
 		total.user_ns += self.user_ns - start.user_ns;
 		total.system_ns += self.system_ns - start.system_ns;
 		total.max_rss = self.max_rss;
-		total.minor_faults += self.minor_faults - start.minor_faults;
+		// macOS reports minor faults as all faults less page-ins, which it reads apart, so a later
+		// read can fall below an earlier one by the page-ins between them.
+		total.minor_faults += self.minor_faults.saturating_sub(start.minor_faults);
 		total.major_faults += self.major_faults - start.major_faults;
 		total.voluntary_switches += self.voluntary_switches - start.voluntary_switches;
 		total.involuntary_switches += self.involuntary_switches - start.involuntary_switches;
