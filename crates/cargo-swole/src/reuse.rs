@@ -243,9 +243,6 @@ pub(crate) struct Reuse {
 	/// read each once.
 	binaries: Mutex<BTreeMap<PathBuf, Result<String, String>>>,
 	libraries: Mutex<BTreeMap<(PathBuf, PathBuf), Result<String, String>>>,
-	/// What each recorded input looked like, by its entry, so the many benchmarks that read one
-	/// dataset observe it once. Only a lookup uses it: a kept result is observed after its run.
-	observed: Mutex<BTreeMap<(String, bool), Result<String, String>>>,
 	cgroup: Option<PathBuf>,
 	cgroup_membership: Option<String>,
 	/// A new scope's quota file can be as young as the run, so compare its bytes across the run.
@@ -345,7 +342,6 @@ impl Reuse {
 			tools: Mutex::default(),
 			binaries: Mutex::default(),
 			libraries: Mutex::default(),
-			observed: Mutex::default(),
 			cgroup_quota: cgroup.as_deref().and_then(cgroup_quota),
 			cgroup,
 			cgroup_membership,
@@ -506,21 +502,12 @@ impl Reuse {
 			let (Some(entry), Some(was), Some(scoped)) = (pair[0].as_str(), pair[1].as_str(), pair[2].as_bool()) else {
 				return Err(malformed("record"));
 			};
-			let line = entry;
-			let entry = Entry::parse(line).ok_or_else(|| malformed("record"))?;
-			let now = self
-				.observed
-				.lock()
-				.expect("the memo's lock is never poisoned")
-				.entry((line.to_owned(), scoped))
-				.or_insert_with(|| {
-					if scoped {
-						entry.observe_scoped(self.cgroup.as_deref(), None)
-					} else {
-						entry.observe(None)
-					}
-				})
-				.clone();
+			let entry = Entry::parse(entry).ok_or_else(|| malformed("record"))?;
+			let now = if scoped {
+				entry.observe_scoped(self.cgroup.as_deref(), None)
+			} else {
+				entry.observe(None)
+			};
 			match now {
 				Ok(now) if now == was => {}
 				Ok(_) => {

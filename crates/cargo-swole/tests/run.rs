@@ -3206,13 +3206,18 @@ fn a_sim_compare_reuses_the_other_sides_count_when_nothing_it_read_differs() {
 	// A setup fixture that differs, which no build reads, counts its benchmark again at the head
 	// alone, and leaves the base's record as it was.
 	std::fs::write(repo.join("a/fixture.bin"), [8u8; 64]).unwrap();
-	let (_, sides, err) = compare(&[]);
+	let (changed, sides, err) = compare(&[]);
 	assert_eq!(sides, ["3 of 3", "2 of 3"], "{err}");
 	assert!(
 		err.contains("fixture.bin changed since the other side counted"),
 		"{err}"
 	);
-	// Each side keeps its own record, so comparing the two revisions again counts nothing.
-	let (_, sides, err) = compare(&[]);
-	assert_eq!(sides, ["3 of 3", "3 of 3"], "{err}");
+	// Git replaces the tracked fixture at each checkout. The bytes come back, but its
+	// descriptor and stat observations do not. The two benchmarks that never read it stay warm.
+	let (repeated, sides, err) = compare(&[]);
+	assert_eq!(sides, ["2 of 3", "2 of 3"], "{err}");
+	assert_eq!(err.matches("fixture.bin changed").count(), 2, "{err}");
+	let (fresh, _, _) = compare(&["--no-cache"]);
+	assert_eq!(changed, fresh);
+	assert_eq!(repeated, fresh);
 }
