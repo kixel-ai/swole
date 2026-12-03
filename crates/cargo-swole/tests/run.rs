@@ -2103,7 +2103,9 @@ fn executable(dir: &Path) -> PathBuf {
 
 /// Every mode builds the benchmarks the same way, and the build records the workspace as
 /// `${workspace}`: switching modes recompiles nothing, and two checkouts at paths of different
-/// lengths build the same binary and count the same, whatever the profile asks for debuginfo.
+/// lengths build the same binary and count the same, whatever the profile asks for debuginfo,
+/// though its executable's path, `argv[0]`, is longer in one, and a setup copies it to the heap,
+/// where it moves every address after it.
 #[test]
 fn builds_one_binary_for_every_mode_whatever_the_checkout_path() {
 	let (first, second) = (
@@ -2111,9 +2113,50 @@ fn builds_one_binary_for_every_mode_whatever_the_checkout_path() {
 		scratch("unified-with-a-much-longer-checkout-path"),
 	);
 	let mut counts = Vec::new();
+	let mut heads = Vec::new();
 	let mut fingerprints = Vec::new();
 	for dir in [&first, &second] {
 		checkout(dir);
+		std::fs::write(
+			dir.join("a/benches/x.rs"),
+			r#"
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, DefaultHasher};
+
+#[swole::bench]
+fn spin() -> u64 {
+	(0..1000u64).map(std::hint::black_box).sum()
+}
+
+fn program() -> String {
+	std::env::args().next().unwrap()
+}
+
+#[swole::bench(setup = program)]
+fn argv(program: &String) -> usize {
+	program.len()
+}
+
+fn boxes() -> (String, Vec<Box<u64>>) {
+	(program(), (0..64).map(Box::new).collect())
+}
+
+/// Probes a map keyed by its boxes' addresses, which lie after `argv[0]`'s copy.
+#[swole::bench(setup = boxes)]
+fn addresses(input: &(String, Vec<Box<u64>>)) -> u64 {
+	let mut map: HashMap<usize, u64, BuildHasherDefault<DefaultHasher>> = HashMap::default();
+	for value in &input.1 {
+		map.insert(&raw const **value as usize, **value);
+	}
+	map.iter().fold(0, |sum, (key, value)| sum.wrapping_mul(31) ^ (*key as u64 >> 4) ^ value)
+}
+
+fn main() {
+	swole::main();
+}
+"#,
+		)
+		.unwrap();
 		let metrics = dir.join("metrics.json");
 		let report = dir.join("report.json");
 		let out = swole(
@@ -2133,7 +2176,15 @@ fn builds_one_binary_for_every_mode_whatever_the_checkout_path() {
 		let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
 		assert!(report["fingerprint"].is_string());
 		fingerprints.push(report["fingerprint"].clone());
+		let head = |name: &str| report["benchmarks"][format!("a/benches/x.rs::{name}")]["head"].clone();
+		let argv = head("argv");
+		assert!(
+			argv["setup_bytes"]["value"].as_i64().is_some_and(|bytes| bytes > 0),
+			"{argv}"
+		);
+		heads.push([head("spin"), argv, head("addresses")]);
 	}
+	assert_eq!(heads[0], heads[1]);
 	assert_eq!(counts[0], counts[1]);
 	assert_eq!(fingerprints[0], fingerprints[1]);
 	assert_eq!(
