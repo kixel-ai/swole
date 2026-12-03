@@ -10,6 +10,6 @@ swole measures Rust benchmarks from one compiled binary across three roles: `qui
 
 # Development
 
-Run `just ci` before pushing; outside the dev shell, run `nix develop --command just ...`.
+Run `just ci` in `nix develop` before pushing.
 
 Quests: before any work, run `quest context` and follow it, or read https://github.com/kixel-ai/quest/blob/main/docs/context.md where `quest` is not installed, unless this session already holds its rules.

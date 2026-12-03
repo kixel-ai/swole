@@ -20,6 +20,8 @@ use super::{RTLD_NEXT, Syscall, abort, dlsym, dlvsym, errno, set_errno};
 
 unsafe extern "C" {
 	fn getpid() -> c_int;
+	fn backtrace(buffer: *mut *mut c_void, size: c_int) -> c_int;
+	fn getauxval(kind: usize) -> usize;
 }
 
 /// The variable naming where the trace goes, which swole sets on each job it counts.
@@ -33,6 +35,8 @@ const O_CREAT: c_int = 0o100;
 const O_TRUNC: c_int = 0o1000;
 const O_CLOEXEC: c_int = 0o2000000;
 const PATH_MAX: usize = 4096;
+const AT_ENTRY: usize = 9;
+const QUOTA_FRAMES: usize = 16;
 
 /// Each call this library records, by its position in [`NAMES`].
 #[derive(Clone, Copy)]
@@ -375,6 +379,38 @@ fn decimal(mut n: u32, digits: &mut [u8; 10]) -> &[u8] {
 	digits.get(i..).unwrap_or_default()
 }
 
+/// Callers of a possible std quota probe, as offsets from the executable's entry point.
+/// The runner can recognize the probe even though the syscall itself also reads metadata.
+fn quota_stack<'a>(path: &[u8], call: Call, stack: &'a mut [u8; QUOTA_FRAMES * 16]) -> Option<&'a [u8]> {
+	let open = matches!(call, Call::Open | Call::Openat);
+	let quota = open && path == b"/proc/self/cgroup"
+		|| path.starts_with(b"/sys/fs/cgroup/")
+			&& (open && path.ends_with(b"/cpu.max")
+				|| matches!(call, Call::Stat | Call::Statx) && path.ends_with(b"/cgroup.controllers"));
+	if MEASURING.load(Relaxed) || !quota {
+		return None;
+	}
+	// SAFETY: the constructor sets the trace directory before any other thread runs.
+	if unsafe { (*OUT.0.get())[0] } == 0 {
+		return None;
+	}
+	let mut callers = [core::ptr::null_mut(); QUOTA_FRAMES];
+	// SAFETY: AT_ENTRY is an auxiliary vector key, and callers has room for the requested frames.
+	let (entry, count) = unsafe { (getauxval(AT_ENTRY), backtrace(callers.as_mut_ptr(), callers.len() as c_int)) };
+	if entry == 0 || count <= 0 {
+		return None;
+	}
+	let stack = stack.get_mut(..count as usize * 16)?;
+	for (frame, caller) in stack.chunks_exact_mut(16).zip(callers) {
+		// A return address is just past its call instruction.
+		let offset = (caller as u64).wrapping_sub(1).wrapping_sub(entry as u64);
+		for (digit, shift) in frame.iter_mut().zip((0..16).rev()) {
+			*digit = hex((offset >> (shift * 4)) as u8 & 15);
+		}
+	}
+	Some(stack)
+}
+
 /// Records `call`'s read of `path`, relative to `dir` when not absolute: the process's working
 /// directory for [`AT_FDCWD`], or the path open as `dir` for an empty-path or relative lookup.
 ///
@@ -413,6 +449,11 @@ unsafe fn read_at(
 	};
 	let mut buf = [0u8; PATH_MAX];
 	if !by_fd && (path.is_empty() || path.first() == Some(&b'/')) {
+		let mut stack = [0; QUOTA_FRAMES * 16];
+		if let Some(stack) = quota_stack(path, call, &mut stack) {
+			let query = detail.first().copied().unwrap_or_default();
+			return record_in(measured, call, result, flags, &[path], &[query, stack], opened);
+		}
 		return record_in(measured, call, result, flags, &[path], detail, opened);
 	}
 	let base: &[u8] = if dir == AT_FDCWD && !matches!(call, Call::Fstat) {
@@ -589,6 +630,14 @@ pub fn init() {
 		super::refuse(b"swole preload: SWOLE_INPUTS names a directory too long to write in\n\0");
 	}
 	copy(out, dir);
+	// glibc loads its unwinder on the first backtrace. Do that before the heap meter opens
+	// a setup window, so it doesn't charge the loader's allocation to the benchmark.
+	#[cfg(heap)]
+	{
+		let mut frame = core::ptr::null_mut();
+		// SAFETY: backtrace has room for one frame.
+		unsafe { backtrace(&mut frame, 1) };
+	}
 }
 
 // Environment lookups: a variable's name, and whether it was set, with its value's hash, taken at
@@ -1039,9 +1088,13 @@ impl Out {
 		]
 		.contains(&call)
 		{
-			if let Some(number) = le::<4>(detail, 0) {
+			if let Some((number, stack)) = detail.split_first_chunk::<4>() {
 				self.put(b" ");
-				self.number(i32::from_le_bytes(number));
+				self.number(i32::from_le_bytes(*number));
+				if !stack.is_empty() {
+					self.put(b" ");
+					self.escaped(stack);
+				}
 			}
 		} else if !detail.is_empty() {
 			self.put(b" ");
@@ -1066,6 +1119,7 @@ impl Out {
 }
 
 /// Writes `inputs.<pid>` as phase, call, result, flags, subject, and optional detail per line.
+/// A possible CPU quota probe includes its caller addresses, after the mask for statx.
 /// A `window` line says the harness measured a call. A partial trace ends in `full`, which
 /// fails a measurement. `descriptors.<pid>` repeats the trace line for each observed descriptor,
 /// followed by a tab and its mount ID and resolved name, or an empty field when unverifiable.
