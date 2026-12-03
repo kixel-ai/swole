@@ -128,8 +128,10 @@ millisecond a sample fills, up to 50 ms a sample.
 A benchmark whose time is not its calls' wall clock, such as a server's own busy time, a thread's
 CPU time, or a fixture sized by how many calls it serves, times itself: its last parameter is
 `Iterations`, the calls it is to make, which a `for` loop takes, and it returns the
-`std::time::Duration` they took, after its one input if it has one. A count calls it for one
-iteration and counts all of it, untimed parts included.
+`std::time::Duration` they took, after its one input if it has one. `swole bench --out` records
+these durations in `own time (<host>)`, in nanoseconds per call. A paired run times both sides
+independently when the timer kind changes. A count calls it for one iteration and counts all of
+it, untimed parts included.
 
 What the function returns goes through `black_box` and drops after the count or the call's
 clock stops, before the next call, so returning a value keeps its computation and its free out
@@ -162,12 +164,12 @@ atomic add, and the first links the counter into the harness's list, lock-free, 
 allocates nothing and costs a few nanoseconds; add once a call rather than in a hot loop, since
 under `bench` the add is in the time and under `sim` in the instructions, alike on both sides.
 
-The benchmark fails, naming the counter, on a second counter of a name another took, and on an add
-while no call is measured: in setup, a `before` or `after` step, between samples, in the drop of
-what the call returned, or from a thread that outlived its call. swole sees whether a call is
-being measured, not which: a late add that lands while a later call is measured counts toward that
-call, so a worker's count is best gathered by the call itself, such as from the worker's stats
-before and after it.
+The benchmark fails, naming the counter, if the measurement's total exceeds `u64::MAX`, if a
+second counter takes the same name, or if an add lands while no call is measured: in setup, a
+`before` or `after` step, between samples, in the drop of what the call returned, or from a thread
+that outlived its call. A late add that lands while a later call is measured counts toward that
+call, so gather a worker's count in the call itself, such as from the worker's stats before and
+after it.
 
 ## Names
 
@@ -196,8 +198,9 @@ it runs only when `SWOLE_VERSION` names its own version, as swole of the same re
 Cargo's own `--bench` and `--quiet`; swole's `--benchmarks` chooses benchmarks.
 
 With `SWOLE_TIME=1` as well, it sets that benchmark up and then times it, a sample for
-each iteration count a line of stdin holds, printing its `swole throughput` line, if any, before
-the first, and `swole sample <nanoseconds>` on a
+each iteration count a line of stdin holds. Before the first sample, it prints `swole throughput`
+if throughput is declared and `swole timer own <name>` if the benchmark times itself. It prints
+`swole sample <nanoseconds>` on a
 line of its own after each, until stdin ends; on 64-bit Unix, after a `swole rusage` line of what the process
 used over the sample: user and system CPU nanoseconds, peak resident bytes, minor and major page
 faults, and voluntary and involuntary context switches, and, when one clock times the whole
