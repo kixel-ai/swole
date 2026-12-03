@@ -312,7 +312,8 @@ the host owns, read outside a count, enters the hash by its call, the error it f
 target. Opening a regular file for reading also includes a digest of its contents, even through a
 checkout symlink. An exact run fails if it cannot verify the file against its identity at open time.
 Files under `/proc`, `/sys`, and `/dev` stay path-only, as do procfs and sysfs files mounted elsewhere
-and unnamed files, such as `O_TMPFILE`'s.
+and setup's own unnamed files, such as `O_TMPFILE`'s. The report's `files` lists each path as setup
+requested it, so a checkout symlink appears there while its target's digest moves the series.
 A host that has `/dev/sysgenid` where another has none counts in a
 series of its own, while `/proc/cpuinfo`'s clock speeds, which move run to run, move nothing. Left
 out are the checkout and what the build wrote, which name where the build is, and what the launch

@@ -15,7 +15,7 @@ Decided 2026-12-02 (maintainer, `/quest-import`, [kixel-ai/swole#121](https://gi
 
 Implementation guidance:
 
-- In `crates/cargo-swole/src/lib.rs` (`profile` / `pad`) and `crates/cargo-swole/src/heap.rs` (for `sim`'s padded native allocation pass), create a constant-length symlink at a fixed-length absolute path under `/tmp` (which `inputs::launch_path` already skips, avoiding both checkout-path-length overflow and traced-input leakage) pointing to the real benchmark executable, and pass that symlink as the program argument.
+- In `crates/cargo-swole/src/lib.rs` (`profile` / `pad`) and `crates/cargo-swole/src/heap.rs` (for `sim`'s padded native allocation pass), create a constant-length symlink at a fixed-length absolute path under `/tmp` (which `inputs::Roots::launch` already skips, avoiding both checkout-path-length overflow and traced-input leakage) pointing to the real benchmark executable, and pass that symlink as the program argument.
 - Keep `pad()` sizing the stack accurately for the constant-length `argv[0]` and `AT_EXECFN`, and clean up the symlink when the job finishes.
 - Add a launch-normalization marker in `Fingerprint` (`crates/cargo-swole/src/fingerprint.rs`) so existing series and caches do not mix pre-fix and post-fix counts.
 - Verify with uncached `swole sim --no-cache` runs of the same binary from short and long directory paths (including an address-sensitive fixture such as a pointer-keyed hash map and a fixture whose `setup_bytes` depends on `argv[0]` length) that instruction counts, simulated events, and `setup_bytes` match bit-for-bit across path lengths.

@@ -81,12 +81,24 @@ impl Opened {
 	/// `O_TMPFILE` it made, which no other run could read. An unnamed file opened by its old name
 	/// was a fixture unlinked after the open found it, whose contents cannot be checked.
 	fn reopened_unnamed(&self) -> bool {
-		self.stamp == "unlinked" && (self.requested.starts_with("/dev") || self.requested.starts_with("/proc"))
+		self.stamp == "unlinked" && self.descriptor()
+	}
+
+	/// Whether setup opened a descriptor link, which names another file in swole's process.
+	fn descriptor(&self) -> bool {
+		["/dev/fd", "/dev/stdin", "/dev/stdout", "/dev/stderr"]
+			.iter()
+			.any(|link| self.requested.starts_with(link))
+			|| self
+				.requested
+				.strip_prefix("/proc")
+				.is_ok_and(|rest| rest.components().nth(1).is_some_and(|part| part.as_os_str() == "fd"))
 	}
 
 	/// Some virtual devices can block and CPU speeds change between reads.
 	pub(crate) fn skip_reuse(&self) -> bool {
-		self.resolved.starts_with("/dev") || self.resolved == Path::new("/proc/cpuinfo")
+		(self.resolved.starts_with("/dev") && !self.resolved.starts_with("/dev/shm"))
+			|| self.resolved == Path::new("/proc/cpuinfo")
 	}
 
 	/// Whether reading the contents would observe a kernel pseudo-file.
@@ -99,19 +111,33 @@ impl Opened {
 
 	/// Whether the original pathname still reaches the recorded file.
 	pub(crate) fn current(&self, verify_stamp: bool) -> bool {
-		if self.requested.canonicalize().ok().as_ref() != Some(&self.resolved) {
+		// A descriptor link, or one into the process's own `/proc` entry, resolves elsewhere in
+		// swole's process, so only the file it reached can be checked.
+		let path = if self.descriptor() || process_entry(&self.resolved) {
+			&self.resolved
+		} else if self.requested.canonicalize().ok().as_ref() != Some(&self.resolved) {
 			return false;
-		}
-		!verify_stamp || self.requested.metadata().is_ok_and(|meta| stamp(&meta) == self.stamp)
+		} else {
+			&self.requested
+		};
+		!verify_stamp || path.metadata().is_ok_and(|meta| stamp(&meta) == self.stamp)
 	}
 
 	fn digest(&self) -> Result<String, String> {
 		use std::os::unix::fs::OpenOptionsExt;
 		let read = || -> std::io::Result<String> {
-			if self.stamp == "unlinked" {
-				return Err(std::io::Error::other(
-					"it was unlinked before setup's open could identify it",
-				));
+			match self.stamp.as_str() {
+				"unlinked" => {
+					return Err(std::io::Error::other(
+						"it was unlinked before setup's open could identify it",
+					));
+				}
+				"unknown" => {
+					return Err(std::io::Error::other(
+						"swole's preload could not identify the file setup opened",
+					));
+				}
+				_ => {}
 			}
 			// A replacement FIFO must never block verification. These flags are Linux's,
 			// the only host that produces open-time observations.
@@ -235,11 +261,7 @@ impl<'a> Roots<'a> {
 		path.starts_with("/nix/store")
 			|| path.starts_with("/sys/fs/cgroup")
 			|| self.temps.iter().any(|root| path.starts_with(root))
-			|| path
-				.strip_prefix("/proc")
-				.ok()
-				.and_then(|rest| rest.components().next())
-				.is_some_and(|pid| pid.as_os_str().as_encoded_bytes().iter().all(u8::is_ascii_digit))
+			|| process_entry(path)
 	}
 
 	fn owns(&self, path: &Path) -> bool {
@@ -293,26 +315,30 @@ impl<'a> Roots<'a> {
 	}
 }
 
-/// A field as the preload escapes it, every byte but printable ASCII as `\xNN`.
-fn unescape(field: &str) -> Result<String, String> {
-	Ok(text(&unescape_bytes(field)?))
+/// Whether `path` is under one process's `/proc/<pid>`.
+fn process_entry(path: &Path) -> bool {
+	path.strip_prefix("/proc")
+		.ok()
+		.and_then(|rest| rest.components().next())
+		.is_some_and(|pid| pid.as_os_str().as_encoded_bytes().iter().all(u8::is_ascii_digit))
 }
 
-/// `bytes` as text that keeps each distinct name distinct: UTF-8 as itself, and each other byte,
-/// and `\`, as `\xNN`, so two names a lossy rendering would merge never share a hash entry.
-fn text(bytes: &[u8]) -> String {
-	let mut out = String::with_capacity(bytes.len());
-	for chunk in bytes.utf8_chunks() {
+/// A field as the preload escapes it, every byte but printable ASCII as `\xNN`.
+fn unescape(field: &str) -> Result<String, String> {
+	Ok(String::from_utf8_lossy(&unescape_bytes(field)?).into_owned())
+}
+
+/// A hashed file's path as text that keeps each distinct name distinct: UTF-8 as itself, and
+/// each other byte, and `\`, as `\xNN`. Reuse never looks these up, unlike the lossy `files`.
+fn path_text(path: &Path) -> String {
+	let mut out = String::new();
+	for chunk in path.as_os_str().as_encoded_bytes().utf8_chunks() {
 		out += &chunk.valid().replace('\\', "\\x5c");
 		for byte in chunk.invalid() {
 			out += &format!("\\x{byte:02x}");
 		}
 	}
 	out
-}
-
-fn path_text(path: &Path) -> String {
-	text(path.as_os_str().as_encoded_bytes())
 }
 
 fn unescape_bytes(field: &str) -> Result<Vec<u8>, String> {
@@ -581,6 +607,7 @@ impl Trace {
 			let path = &opened.resolved;
 			let mut entry = format!("{} 0 {}", opened.call, path_text(path));
 			if opened.requested != *path
+				&& !opened.descriptor()
 				&& let Some(alias) = roots.alias(&opened.requested)
 			{
 				entry += &format!(" opened-as={alias}");
@@ -1245,8 +1272,15 @@ mod tests {
 		std::fs::remove_file(&link).unwrap();
 		std::os::unix::fs::symlink(&other, &link).unwrap();
 		assert!(opened.digest().unwrap_err().contains("no longer resolves"));
+		// A descriptor link names swole's own descriptor here, so only the file it reached counts.
+		let descriptor = Opened {
+			requested: PathBuf::from("/dev/fd/9"),
+			..opened.clone()
+		};
+		assert!(descriptor.digest().is_ok() && descriptor.current(true));
 		std::fs::write(&first, "new contents").unwrap();
 		assert!(opened.digest().unwrap_err().contains("identity changed"));
+		assert!(!descriptor.current(true));
 		std::fs::remove_dir_all(dir).unwrap();
 	}
 
@@ -1357,12 +1391,13 @@ mod tests {
 	}
 
 	#[test]
-	fn keeps_paths_that_differ_only_in_non_utf8_bytes_apart() {
-		let mut trace = Trace::default();
-		trace
-			.parse("setup stat 0 0 /x/a\\xfe\nsetup stat 0 0 /x/a\\xff\nsetup stat 0 0 /x/a\\x5cxff\nend\n")
-			.unwrap();
-		assert_eq!(trace.files.len(), 3, "{:?}", trace.files);
+	fn keeps_hashed_paths_that_differ_only_in_non_utf8_bytes_apart() {
+		use std::os::unix::ffi::OsStrExt;
+		let names: BTreeSet<_> = [&b"/x/a\xfe"[..], b"/x/a\xff", b"/x/a\\xff"]
+			.into_iter()
+			.map(|name| path_text(Path::new(std::ffi::OsStr::from_bytes(name))))
+			.collect();
+		assert_eq!(names.len(), 3, "{names:?}");
 	}
 
 	#[test]

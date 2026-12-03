@@ -667,7 +667,9 @@ macro_rules! by_path {
 				let mut resolved = [0; PATH_MAX];
 				let mut identity = [0; 112];
 				let capture: fn($ret, c_int, &[u8]) -> Option<c_int> = $fd;
-				let observation = if !failed(&out) { capture(out, $flags, detail) } else { None }
+				// A measured read already fails an exact count, and capturing it would add to a sampled
+				// one and give each rewrite of a file it rereads a record of its own.
+				let observation = if !failed(&out) && !MEASURING.load(Relaxed) { capture(out, $flags, detail) } else { None }
 					.map(|fd| opened(fd, &mut resolved, &mut identity));
 				let extra = observation.as_ref().map_or(extra, |parts| parts.as_slice());
 			)?
@@ -1009,9 +1011,9 @@ fn hex(nibble: u8) -> u8 {
 /// Each line is the phase, the call, what it returned (whether a variable was set, or the error a
 /// path's call failed with, or 0), the call's flags or mode (`open`'s `O_*`, `fstatat`'s
 /// `AT_*`, `access`'s), the subject, and any detail. A possible CPU quota probe includes its
-/// callers as 16 hex digits per frame. Readable opens append the resolved path and either the
-/// identity (device, inode, size, mtime and ctime in fixed-width hex), path (no regular file),
-/// unlinked (a regular file with no name left), pseudo, or unknown.
+/// callers as 16 hex digits per frame. Setup's readable opens append the resolved path and
+/// either the identity (device, inode, size, mtime and ctime in fixed-width hex), path (no
+/// regular file), unlinked (a regular file with no name left), pseudo, or unknown.
 /// A `window` line says the harness measured a call.
 /// A trace that did not fit ends `full` instead of `end`.
 extern "C" fn flush() {
