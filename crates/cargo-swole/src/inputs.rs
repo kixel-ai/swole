@@ -77,13 +77,7 @@ fn stamp(meta: &std::fs::Metadata) -> String {
 
 impl Opened {
 	pub(crate) fn hashes(&self, roots: &Roots) -> bool {
-		// An open the preload could not resolve is judged by the path setup asked for.
-		let file = if self.resolved == Path::new("?") {
-			&self.requested
-		} else {
-			&self.resolved
-		};
-		self.stamp != "path" && !self.reopened_unnamed() && !self.pseudo() && !roots.owns(file)
+		self.stamp != "path" && !self.reopened_unnamed() && !self.pseudo() && !roots.owns(&self.resolved)
 	}
 
 	/// Whether setup reopened, through a descriptor link, a file with no name left, such as an
@@ -1426,23 +1420,17 @@ mod tests {
 	}
 
 	#[test]
-	fn judges_an_unresolved_open_by_its_requested_path() {
-		// The preload could not resolve the descriptor, as for a path of PATH_MAX or more.
+	fn fails_an_exact_count_on_an_unresolved_open_even_under_the_checkout() {
+		// The preload could not resolve the descriptor, as for a path of PATH_MAX or more, so a
+		// checkout link may still have reached an outside file.
 		let mut trace = Trace::default();
 		trace
-			.parse("setup open 0 0 /checkout/data.bin  ? unknown\nsetup open 0 0 /fixture/x  ? unknown\nend\n")
+			.parse("setup open 0 0 /checkout/data.bin  ? unknown\nend\n")
 			.unwrap();
 		let owned = BTreeMap::new();
 		let roots = Roots::new(&owned, Path::new("/checkout"), &std::env::temp_dir());
 		let err = trace.host(&roots, true, &mut Digests::new()).unwrap_err();
-		assert!(err.contains("/fixture/x"), "{err}");
-		assert_eq!(
-			trace.host(&roots, false, &mut Digests::new()).unwrap(),
-			BTreeSet::from([
-				"open 0 /fixture/x".to_owned(),
-				"open 0 ? opened-as=/fixture/x unverified".to_owned()
-			])
-		);
+		assert!(err.contains("could not identify"), "{err}");
 	}
 
 	#[test]
