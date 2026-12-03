@@ -1100,10 +1100,6 @@ struct Profiling<'a> {
 	call: f64,
 }
 
-/// Profiles `job`'s benchmark as `how` says, its output under `dir`, in a timed process of its own
-/// whose clock starts and stops the sampling, so its samples take neither the time's nor the
-/// counters' place: what its clock brackets, and the profile. None when the benchmark times itself,
-/// whose calls may hold work its time leaves out.
 /// Fails with the first of `unprofiled`'s profile failures, by benchmark, whose change `times`'s
 /// final verdict flags, and says why each other one has no profile.
 fn unprofiled_flagged(times: &BTreeMap<String, Times>, unprofiled: BTreeMap<String, String>) -> Result<(), String> {
@@ -1116,6 +1112,10 @@ fn unprofiled_flagged(times: &BTreeMap<String, Times>, unprofiled: BTreeMap<Stri
 	Ok(())
 }
 
+/// Profiles `job`'s benchmark as `how` says, its output under `dir`, in a timed process of its own
+/// whose clock starts and stops the sampling, so its samples take neither the time's nor the
+/// counters' place: what its clock brackets, and the profile. None when the benchmark times itself,
+/// whose calls may hold work its time leaves out.
 fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Option<(String, crate::profile::Profile)>, String> {
 	#[cfg(target_os = "linux")]
 	{
