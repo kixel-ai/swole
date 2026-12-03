@@ -176,89 +176,19 @@ impl Scratch {
 		#[cfg(unix)]
 		let parent = std::env::temp_dir();
 		#[cfg(windows)]
-		let parent = profile_directory().map_err(|e| format!("cannot locate the Windows user profile: {e}"))?;
+		let parent = crate::windows::capture_parent()?;
 		let name = format!("swole-scratch-{}-{n}", std::process::id());
 		let dir = parent.join(&name);
 		// A directory already there may be another user's, so it is never reused.
 		#[cfg(unix)]
 		let created = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir);
 		#[cfg(windows)]
-		// CreateDirectoryW needs the extended-length spelling for a long profile path.
+		// CreateDirectoryW needs the extended-length spelling for a long path.
 		let created = parent
 			.canonicalize()
-			.and_then(|parent| private_directory(&parent.join(&name)));
+			.and_then(|parent| crate::windows::private_directory(&parent.join(&name)));
 		created.map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 		Ok(Self(dir))
-	}
-}
-
-/// Windows manages this profile for the current token. A user-supplied TEMP may be shared
-/// and grant other accounts the right to replace child directories by name.
-#[cfg(windows)]
-fn profile_directory() -> std::io::Result<PathBuf> {
-	use std::ffi::OsString;
-	use std::os::windows::ffi::OsStringExt;
-	use windows_sys::Win32::{
-		Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE},
-		UI::Shell::GetUserProfileDirectoryW,
-	};
-	// GetCurrentProcessToken() is the Windows SDK pseudo-handle for the process access token.
-	const PROCESS_TOKEN: HANDLE = -4isize as HANDLE;
-	let mut len = 0;
-	// SAFETY: the first call asks for the buffer length including the NUL, the second fills it.
-	unsafe {
-		GetUserProfileDirectoryW(PROCESS_TOKEN, std::ptr::null_mut(), &mut len);
-		let error = std::io::Error::last_os_error();
-		if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || len == 0 {
-			return Err(error);
-		}
-		let mut path = vec![0; len as usize];
-		if GetUserProfileDirectoryW(PROCESS_TOKEN, path.as_mut_ptr(), &mut len) == 0 {
-			return Err(std::io::Error::last_os_error());
-		}
-		Ok(PathBuf::from(OsString::from_wide(&path[..len as usize - 1])))
-	}
-}
-
-/// Protect captured environment variables even when the temporary directory has a shared ACL.
-#[cfg(windows)]
-fn private_directory(dir: &Path) -> std::io::Result<()> {
-	use std::os::windows::ffi::OsStrExt;
-	use windows_sys::Win32::{
-		Foundation::LocalFree,
-		Security::{
-			Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
-			SECURITY_ATTRIBUTES,
-		},
-		Storage::FileSystem::CreateDirectoryW,
-	};
-	let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-	// A protected DACL grants the owner full access and propagates it to files and directories.
-	let acl = windows_sys::w!("D:P(A;OICI;FA;;;OW)");
-	let mut descriptor = std::ptr::null_mut();
-	// SAFETY: both input strings are terminated. The converted descriptor lives through creation.
-	unsafe {
-		if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-			acl,
-			SDDL_REVISION_1,
-			&mut descriptor,
-			std::ptr::null_mut(),
-		) == 0
-		{
-			return Err(std::io::Error::last_os_error());
-		}
-		let security = SECURITY_ATTRIBUTES {
-			nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-			lpSecurityDescriptor: descriptor,
-			bInheritHandle: 0,
-		};
-		let result = if CreateDirectoryW(path.as_ptr(), &security) != 0 {
-			Ok(())
-		} else {
-			Err(std::io::Error::last_os_error())
-		};
-		LocalFree(descriptor);
-		result
 	}
 }
 

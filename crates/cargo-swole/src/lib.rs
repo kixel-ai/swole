@@ -72,6 +72,8 @@ mod scaling;
 mod sites;
 #[cfg(unix)]
 mod test;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(all(windows, not(target_arch = "x86_64")))]
 compile_error!("Windows bench needs an x86_64 CPU with a CPUID brand string");

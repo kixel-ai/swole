@@ -707,6 +707,11 @@ prints every measure of each benchmark that moved, beside the base's and its cha
 with the [ratios they derive](#diagnostics), as [Output](#output) says, and `--report` writes
 them all.
 
+Windows `bench` keeps the Cargo environments it captures in an owner-only directory in the user
+profile; an account run without a profile, as under `runas /noprofile`, uses `TEMP` instead, and
+fails unless only that account, Administrators, SYSTEM, and TrustedInstaller can replace `TEMP` or
+any directory holding it.
+
 ### Functions
 
 When a paired benchmark's time changes, its interval leaving out no change, `swole bench <base>`

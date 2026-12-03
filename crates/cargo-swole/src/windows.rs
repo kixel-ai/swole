@@ -1,0 +1,308 @@
+//! Where the capturing runner keeps captured Cargo environments on Windows, out of other
+//! accounts' reach.
+
+use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+
+use windows_sys::Win32::{
+	Foundation::{ERROR_INSUFFICIENT_BUFFER, GENERIC_ALL, HANDLE, LocalFree},
+	Security::{
+		ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+		Authorization::{
+			ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
+			SDDL_REVISION_1, SE_FILE_OBJECT,
+		},
+		DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation, INHERIT_ONLY_ACE, OWNER_SECURITY_INFORMATION, PSID,
+		SECURITY_ATTRIBUTES, TOKEN_USER, TokenUser,
+	},
+	Storage::FileSystem::{CreateDirectoryW, DELETE, FILE_DELETE_CHILD, WRITE_DAC, WRITE_OWNER},
+	System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
+	UI::Shell::GetUserProfileDirectoryW,
+};
+
+// GetCurrentProcessToken() is the Windows SDK pseudo-handle for the process access token.
+const PROCESS_TOKEN: HANDLE = -4isize as HANDLE;
+
+/// Accounts besides this one that may replace any directory: SYSTEM, Administrators, and
+/// TrustedInstaller, which owns the Windows directory. OWNER RIGHTS is the owner, which is
+/// checked on its own.
+const TRUSTED: [&str; 4] = [
+	"S-1-5-18",
+	"S-1-5-32-544",
+	"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+	"S-1-3-4",
+];
+
+/// The directory to create a capture directory in: the user profile, which Windows manages
+/// for this account, or for an account run without one, as `runas /noprofile` does, `TEMP`
+/// once only this account and the system can replace it or what holds it.
+pub(crate) fn capture_parent() -> Result<PathBuf, String> {
+	choose(profile_directory(), std::env::temp_dir())
+}
+
+fn choose(profile: std::io::Result<PathBuf>, temp: PathBuf) -> Result<PathBuf, String> {
+	let missing = match profile {
+		Ok(profile) => match std::fs::metadata(&profile) {
+			Ok(meta) if meta.is_dir() => return Ok(profile),
+			Ok(_) => {
+				return Err(format!(
+					"the Windows user profile {} is not a directory",
+					profile.display()
+				));
+			}
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => format!("{} does not exist", profile.display()),
+			Err(e) => {
+				return Err(format!(
+					"cannot read the Windows user profile {}: {e}",
+					profile.display()
+				));
+			}
+		},
+		Err(e) => e.to_string(),
+	};
+	guarded(&temp).map_err(|e| {
+		format!("this account has no Windows user profile ({missing}), and TEMP cannot hold captured environments: {e}")
+	})?;
+	Ok(temp)
+}
+
+/// Fails unless only this account, its owner, and the system can rename, delete, or re-ACL
+/// `dir` or any directory holding it, so no other account can replace a directory created in it.
+fn guarded(dir: &Path) -> Result<(), String> {
+	let dir = dir
+		.canonicalize()
+		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+	let user = user_sid().map_err(|e| format!("cannot read this account's SID: {e}"))?;
+	for (i, ancestor) in dir.ancestors().enumerate() {
+		// A volume's root cannot be renamed, so deleting it replaces nothing.
+		let root = ancestor.parent().is_none();
+		replaceable(ancestor, &user, root).map_err(|e| {
+			if i == 0 {
+				e
+			} else {
+				format!("{e}, and holds {}", dir.display())
+			}
+		})?;
+	}
+	Ok(())
+}
+
+/// Fails if an account besides `user` and the trusted ones owns `dir` or may replace it.
+fn replaceable(dir: &Path, user: &str, root: bool) -> Result<(), String> {
+	let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+	let mut owner: PSID = std::ptr::null_mut();
+	let mut dacl: *mut ACL = std::ptr::null_mut();
+	let mut descriptor = std::ptr::null_mut();
+	// SAFETY: the path is terminated, and the owner and DACL point into the descriptor, which
+	// lives until the LocalFree below.
+	let status = unsafe {
+		GetNamedSecurityInfoW(
+			path.as_ptr(),
+			SE_FILE_OBJECT,
+			OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+			&mut owner,
+			std::ptr::null_mut(),
+			&mut dacl,
+			std::ptr::null_mut(),
+			&mut descriptor,
+		)
+	};
+	if status != 0 {
+		return Err(format!(
+			"cannot read {}'s ACL: {}",
+			dir.display(),
+			std::io::Error::from_raw_os_error(status as i32)
+		));
+	}
+	let trusted = |sid: &str| sid == user || TRUSTED.contains(&sid);
+	let checked = (|| {
+		let owner = sid_string(owner).map_err(|e| format!("cannot read {}'s owner: {e}", dir.display()))?;
+		if !trusted(&owner) {
+			return Err(format!("{} is owned by {owner}", dir.display()));
+		}
+		if dacl.is_null() {
+			return Err(format!(
+				"{} has no ACL, so every account has full access",
+				dir.display()
+			));
+		}
+		let mut rights = WRITE_DAC | WRITE_OWNER | FILE_DELETE_CHILD | GENERIC_ALL;
+		if !root {
+			rights |= DELETE;
+		}
+		// SAFETY: the DACL is a valid ACL in the descriptor.
+		let count = unsafe { (*dacl).AceCount };
+		for index in 0..u32::from(count) {
+			let mut ace = std::ptr::null_mut();
+			// SAFETY: the index is within the ACL's count, and the ACE lives in the descriptor.
+			if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+				return Err(format!(
+					"cannot read {}'s ACL: {}",
+					dir.display(),
+					std::io::Error::last_os_error()
+				));
+			}
+			// SAFETY: every ACE starts with its header.
+			let header = unsafe { *(ace as *const ACE_HEADER) };
+			if u32::from(header.AceType) == ACCESS_DENIED_ACE_TYPE || header.AceFlags & INHERIT_ONLY_ACE as u8 != 0 {
+				continue;
+			}
+			if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE {
+				return Err(format!(
+					"{}'s ACL has an entry of type {}, which swole cannot evaluate",
+					dir.display(),
+					header.AceType
+				));
+			}
+			let ace = ace as *const ACCESS_ALLOWED_ACE;
+			// SAFETY: an allowed ACE's SID starts at its SidStart field.
+			let (mask, sid) = unsafe { ((*ace).Mask, std::ptr::addr_of!((*ace).SidStart) as PSID) };
+			if mask & rights == 0 {
+				continue;
+			}
+			let sid = sid_string(sid).map_err(|e| format!("cannot read {}'s ACL: {e}", dir.display()))?;
+			if !trusted(&sid) {
+				return Err(format!("{sid} may replace {} (access mask {mask:#x})", dir.display()));
+			}
+		}
+		Ok(())
+	})();
+	// SAFETY: GetNamedSecurityInfoW allocated the descriptor with LocalAlloc.
+	unsafe { LocalFree(descriptor) };
+	checked
+}
+
+/// The SID of the account this process runs as.
+fn user_sid() -> std::io::Result<String> {
+	let mut len = 0;
+	// SAFETY: the first call asks for the buffer length, the second fills a buffer that long,
+	// aligned for TOKEN_USER since it is made of u64s.
+	unsafe {
+		GetTokenInformation(PROCESS_TOKEN, TokenUser, std::ptr::null_mut(), 0, &mut len);
+		let mut buffer = vec![0u64; (len as usize).div_ceil(8)];
+		if GetTokenInformation(PROCESS_TOKEN, TokenUser, buffer.as_mut_ptr().cast(), len, &mut len) == 0 {
+			return Err(std::io::Error::last_os_error());
+		}
+		sid_string((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid)
+	}
+}
+
+fn sid_string(sid: PSID) -> std::io::Result<String> {
+	let mut string = std::ptr::null_mut();
+	// SAFETY: the SID is valid, and the string is terminated and LocalAlloc'd.
+	unsafe {
+		if ConvertSidToStringSidW(sid, &mut string) == 0 {
+			return Err(std::io::Error::last_os_error());
+		}
+		let len = (0..).take_while(|&i| *string.add(i) != 0).count();
+		let sid = String::from_utf16_lossy(std::slice::from_raw_parts(string, len));
+		LocalFree(string.cast());
+		Ok(sid)
+	}
+}
+
+/// Windows manages this profile for the current token. A user-supplied TEMP may be shared
+/// and grant other accounts the right to replace child directories by name.
+fn profile_directory() -> std::io::Result<PathBuf> {
+	let mut len = 0;
+	// SAFETY: the first call asks for the buffer length including the NUL, the second fills it.
+	unsafe {
+		GetUserProfileDirectoryW(PROCESS_TOKEN, std::ptr::null_mut(), &mut len);
+		let error = std::io::Error::last_os_error();
+		if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || len == 0 {
+			return Err(error);
+		}
+		let mut path = vec![0; len as usize];
+		if GetUserProfileDirectoryW(PROCESS_TOKEN, path.as_mut_ptr(), &mut len) == 0 {
+			return Err(std::io::Error::last_os_error());
+		}
+		Ok(PathBuf::from(OsString::from_wide(&path[..len as usize - 1])))
+	}
+}
+
+/// Creates `dir` with an inheritable owner-only ACL, failing if it exists, so captured
+/// environment variables stay private whatever its parent grants.
+pub(crate) fn private_directory(dir: &Path) -> std::io::Result<()> {
+	directory(dir, windows_sys::w!("D:P(A;OICI;FA;;;OW)"))
+}
+
+fn directory(dir: &Path, sddl: *const u16) -> std::io::Result<()> {
+	let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+	let mut descriptor = std::ptr::null_mut();
+	// SAFETY: both input strings are terminated. The converted descriptor lives through creation.
+	unsafe {
+		if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+			sddl,
+			SDDL_REVISION_1,
+			&mut descriptor,
+			std::ptr::null_mut(),
+		) == 0
+		{
+			return Err(std::io::Error::last_os_error());
+		}
+		let security = SECURITY_ATTRIBUTES {
+			nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+			lpSecurityDescriptor: descriptor,
+			bInheritHandle: 0,
+		};
+		let result = if CreateDirectoryW(path.as_ptr(), &security) != 0 {
+			Ok(())
+		} else {
+			Err(std::io::Error::last_os_error())
+		};
+		LocalFree(descriptor);
+		result
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn scratch() -> crate::cargo::Scratch {
+		crate::cargo::Scratch::create().unwrap()
+	}
+
+	#[test]
+	fn private_temp() {
+		let scratch = scratch();
+		let temp = scratch.0.join("temp");
+		private_directory(&temp).unwrap();
+		guarded(&temp).unwrap();
+		let missing = std::io::Error::from_raw_os_error(2);
+		assert_eq!(choose(Err(missing), temp.clone()).unwrap(), temp);
+		// A profile path that does not exist is a profile never provisioned.
+		assert_eq!(choose(Ok(scratch.0.join("profile")), temp.clone()).unwrap(), temp);
+		// A provisioned profile wins over TEMP.
+		assert_eq!(choose(Ok(scratch.0.clone()), temp.clone()).unwrap(), scratch.0);
+	}
+
+	#[test]
+	fn shared_temp() {
+		let scratch = scratch();
+		let missing = || Err(std::io::Error::from_raw_os_error(2));
+		// Everyone may delete what the directory holds, so may replace a capture directory.
+		let shared = scratch.0.join("shared");
+		directory(&shared, windows_sys::w!("D:P(A;OICI;FA;;;OW)(A;;0x40;;;WD)")).unwrap();
+		let err = choose(missing(), shared.clone()).unwrap_err();
+		assert!(
+			err.contains("has no Windows user profile") && err.contains("S-1-1-0 may replace"),
+			"{err}"
+		);
+		// Everyone may rename what holds TEMP.
+		let held = scratch.0.join("renamable");
+		directory(&held, windows_sys::w!("D:P(A;OICI;FA;;;OW)(A;;SD;;;WD)")).unwrap();
+		private_directory(&held.join("temp")).unwrap();
+		let err = guarded(&held.join("temp")).unwrap_err();
+		assert!(
+			err.contains("S-1-1-0 may replace") && err.contains("and holds"),
+			"{err}"
+		);
+		// A null DACL grants every account everything.
+		let open = scratch.0.join("open");
+		directory(&open, windows_sys::w!("D:NO_ACCESS_CONTROL")).unwrap();
+		let err = guarded(&open).unwrap_err();
+		assert!(err.contains("has no ACL"), "{err}");
+	}
+}
