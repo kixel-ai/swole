@@ -183,11 +183,6 @@ impl Opened {
 		digests.insert(key, digest.clone());
 		Ok(digest)
 	}
-
-	/// Whether the open found a regular file the preload identified.
-	fn identified(&self) -> bool {
-		!matches!(self.stamp.as_str(), "path" | "pseudo" | "unknown" | "unlinked")
-	}
 }
 
 /// Whether a variable is one swole's harness, its launch, or Cargo's sets for the process or its
@@ -459,11 +454,7 @@ impl Trace {
 			{
 				let quota = subject == "/proc/self/cgroup" && matches!(call, "open" | "openat");
 				self.cgroup_callers.insert(detail.filter(|_| quota));
-			} else if !own(&subject)
-				|| observation
-					.as_ref()
-					.is_some_and(|open| open.descriptor() && open.identified())
-			{
+			} else if !own(&subject) {
 				let mut entry = format!("{call} {result} {subject}");
 				let quota = subject.starts_with("/sys/fs/cgroup/")
 					&& (matches!(call, "open" | "openat") && subject.ends_with("/cpu.max")
@@ -1310,32 +1301,25 @@ mod tests {
 			..opened.clone()
 		};
 		assert!(descriptor.digest(&mut Digests::new()).is_ok() && descriptor.current(true));
-		// Through `/proc/self/fd`, too, its file's digest stands for the open, without the number.
+		// Its file's digest stands for the open, without the descriptor's number.
 		let mut trace = Trace::default();
-		let line = format!(
-			"setup open 0 0 /proc/self/fd/7  {} {}\nend\n",
-			descriptor.resolved.display(),
-			descriptor.stamp
-		);
-		trace.parse(&line).unwrap();
+		trace.files.insert("open 0 /dev/fd/9".to_owned());
+		trace
+			.opened
+			.insert("open 0 /dev/fd/9".to_owned(), BTreeSet::from([descriptor.clone()]));
 		let owned = BTreeMap::new();
 		let roots = Roots::new(&owned, Path::new("/checkout"), Path::new("/scratch"));
 		let mut digests = Digests::new();
 		let host = trace.host(&roots, true, &mut digests).unwrap();
-		assert_eq!(host.len(), 1, "{host:?}");
-		assert!(
-			host.first()
-				.unwrap()
-				.starts_with(&format!("open 0 {} digest=", descriptor.resolved.display()))
-		);
-		// A digest the run already took still checks the file it stands for.
+		let digest = format!("open 0 {} digest=", path_text(&descriptor.resolved));
+		assert!(host.len() == 1 && host.first().unwrap().starts_with(&digest), "{host:?}");
+		// A run streams each file once, so a digest it already took stands without a reread.
+		let key = (descriptor.resolved.clone(), descriptor.stamp.clone());
+		digests.insert(key, "memo".to_owned());
+		assert_eq!(descriptor.digest(&mut digests).unwrap(), "memo");
+		// Yet each use still checks the file it stands for.
 		std::fs::write(&first, "new contents").unwrap();
-		assert!(
-			trace
-				.host(&roots, true, &mut digests)
-				.unwrap_err()
-				.contains("identity changed")
-		);
+		assert!(descriptor.digest(&mut digests).unwrap_err().contains("identity changed"));
 		assert!(
 			opened
 				.digest(&mut Digests::new())
