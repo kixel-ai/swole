@@ -305,12 +305,14 @@ pub struct ReportBase<'a> {
 
 impl Report {
 	/// A report of a `mode` run under `fingerprint`, whose host `describe`s itself so, against the
-	/// commit `base` when it has one, of each benchmark's measures by side.
+	/// commit `base` when it has one, of each benchmark's measures by side, and of each sweep's
+	/// complexity class when any benchmark swept a numeric argument.
 	pub fn new(
 		mode: crate::Mode,
 		(fingerprint, host): (&str, &str),
 		base: Option<ReportBase<'_>>,
 		benchmarks: BTreeMap<String, Map<String, Value>>,
+		scaling: Option<Value>,
 	) -> Self {
 		let mut report = json!({
 			"schema_version": SCHEMA_VERSION,
@@ -325,6 +327,9 @@ impl Report {
 				report["base_fingerprint"] = fingerprint.into();
 				report["base_host"] = json!(host.lines().collect::<Vec<_>>());
 			}
+		}
+		if let Some(scaling) = scaling {
+			report["scaling"] = scaling;
 		}
 		Self(report)
 	}
@@ -413,8 +418,15 @@ pub fn report(
 		}
 		benchmarks.insert(name.clone(), entry);
 	}
+	let scaling = crate::scaling::report(base.map(Counts::shown).as_ref(), &counts.shown());
 	let base = sha.map(|commit| ReportBase { commit, host: None });
-	Report::new(counter.mode(), (&counts.fingerprint, &counts.host), base, benchmarks)
+	Report::new(
+		counter.mode(),
+		(&counts.fingerprint, &counts.host),
+		base,
+		benchmarks,
+		scaling,
+	)
 }
 
 /// The size in bytes of the `.text` of the executable a benchmark ran on each side, as a report
@@ -1252,6 +1264,27 @@ mod tests {
 		assert!(report["benchmarks"]["b"]["head"].get("instructions/byte").is_none());
 		assert!(report["benchmarks"]["a"]["head"]["estimated cycles/byte"].is_object());
 		assert!(report["benchmarks"]["a"]["head"]["data reads/byte"].is_object());
+		// No benchmark swept a numeric argument.
+		assert!(report.get("scaling").is_none());
+	}
+
+	#[test]
+	fn reports_each_sweeps_class_beside_the_benchmarks() {
+		let (base, head) = (
+			counts(&[("scan[10]", 10), ("scan[100]", 100), ("scan[1000]", 1000)]),
+			counts(&[("scan[10]", 100), ("scan[100]", 10_000), ("scan[1000]", 1_000_000)]),
+		);
+		let Report(report) = report(&head, Some(&base), &sim(), Some("abc"), None);
+		assert_eq!(report["schema_version"], SCHEMA_VERSION);
+		assert_eq!(
+			report["scaling"]["scan"]["instructions"],
+			json!({
+				"base": { "class": "O(n)", "sizes": 3 },
+				"head": { "class": "O(n²)", "sizes": 3 },
+				"sampled": false,
+				"change": "regressed",
+			})
+		);
 	}
 
 	#[test]
