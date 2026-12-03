@@ -1185,7 +1185,11 @@ impl Usage {
 			return Vec::new();
 		}
 		let counts = Self::default().counts().map(|(name, ..)| name);
-		["user time", "system time"].into_iter().chain(counts).filter(|name| !has(name)).collect()
+		["user time", "system time"]
+			.into_iter()
+			.chain(counts)
+			.filter(|name| !has(name))
+			.collect()
 	}
 }
 
