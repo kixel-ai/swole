@@ -136,9 +136,15 @@ struct Worker {
 	recv: std::sync::mpsc::Receiver<u64>,
 }
 
-/// Starts a thread at setup, before its first call shows swole it runs other threads, as a
-/// benchmark sizing its threads to the host does, even where it may use one CPU, as under `sim`.
+/// Fails unless the process may use more than one CPU, as a benchmark sizing its threads to the
+/// host checks at setup, before its first call shows swole it runs other threads; but under
+/// `sim`, which pins every count to one CPU.
 fn worker() -> Worker {
+	let cpus = std::thread::available_parallelism().unwrap();
+	assert!(
+		cpus.get() > 1 || std::env::var_os("SWOLE_ONE_CPU").is_some(),
+		"this process may use {cpus} CPU"
+	);
 	let (send, work) = std::sync::mpsc::channel();
 	let (done, recv) = std::sync::mpsc::channel();
 	std::thread::spawn(move || {

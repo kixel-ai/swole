@@ -517,7 +517,13 @@ pub fn init() {
 		let mut set = [0u64; CPU_SET / 8];
 		// SAFETY: the mask is as large as it says.
 		let found = unsafe { real_sched_getaffinity()(0, CPU_SET, set.as_mut_ptr()) };
-		if found != 0 || set.iter().map(|word| word.count_ones()).sum::<u32>() != 1 {
+		if found != 0 {
+			super::refuse(
+				b"swole preload: sched_getaffinity fails for the 1024-CPU mask Rust's available_parallelism reads, \
+				  so it would count every online CPU: the kernel has more possible CPUs than sim supports\n\0",
+			);
+		}
+		if set.iter().map(|word| word.count_ones()).sum::<u32>() != 1 {
 			super::refuse(
 				b"swole preload: available_parallelism would count more than the one CPU sim pins every count to\n\0",
 			);

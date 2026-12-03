@@ -1575,20 +1575,13 @@ fn run(
 ) -> Result<Vec<Vec<Found>>, String> {
 	let preload = preloads.count;
 	let total = jobs.len();
-	let cpus = match &counter.kind {
-		CounterKind::Valgrind(_) => sim_cpus()?,
-		CounterKind::Perf { .. } => Vec::new(),
-	};
 	let queue = Mutex::new(jobs.iter().enumerate());
 	let done = AtomicUsize::new(0);
 	let failed = AtomicBool::new(false);
 	let mut results: Vec<(usize, Measured)> = std::thread::scope(|scope| {
 		let workers: Vec<_> = (0..parallel.min(total))
-			.map(|worker| {
-				// The one CPU this worker's `sim` counts run on, so workers spread over the CPUs.
-				let cpu = cpus.get(worker % cpus.len().max(1)).copied();
-				let (queue, done, failed) = (&queue, &done, &failed);
-				scope.spawn(move || {
+			.map(|_| {
+				scope.spawn(|| {
 					let mut results = Vec::new();
 					// A failure stops what has not started, since the run fails anyway.
 					while !failed.load(Ordering::Relaxed) {
@@ -1598,6 +1591,19 @@ fn run(
 						};
 						let started = Instant::now();
 						let dir = work.join(index.to_string());
+						// The one CPU a `sim` job's processes run on: wherever the scheduler put this
+						// worker, so jobs of this run and of runs beside it spread as it spreads them.
+						let cpu = match &counter.kind {
+							CounterKind::Valgrind(_) => match sim_cpu() {
+								Ok(cpu) => Some(cpu),
+								Err(err) => {
+									failed.store(true, Ordering::Relaxed);
+									results.push((index, Err(err)));
+									break;
+								}
+							},
+							CounterKind::Perf { .. } => None,
+						};
 						let mut result = match &counter.kind {
 							CounterKind::Valgrind(probe) => one(
 								job,
@@ -1984,17 +1990,22 @@ struct Profiled {
 /// count one CPU, and serve it an empty cgroup membership, set on each process `sim` pins.
 pub(crate) const ONE_CPU: &str = "SWOLE_ONE_CPU";
 
-/// The CPUs `sim` spreads its counts over, each pinned to one of them, so a benchmark that sizes
-/// its work by the CPUs it may use counts the same on every host.
-pub(crate) fn sim_cpus() -> Result<Vec<usize>, String> {
+/// The CPU a `sim` count started now is pinned to, so a benchmark that sizes its work by the CPUs
+/// it may use counts the same on every host: the one the calling thread runs on, which swole may
+/// use, and which spreads counts as the scheduler spreads their threads. Any one counts the same.
+pub(crate) fn sim_cpu() -> Result<usize, String> {
 	#[cfg(target_os = "linux")]
-	let cpus = perf::allowed()?;
-	#[cfg(not(target_os = "linux"))]
-	let cpus = Vec::new();
-	if cpus.is_empty() {
-		return Err("swole may run on no CPU it can pin a count to".to_owned());
+	{
+		unsafe extern "C" {
+			fn sched_getcpu() -> i32;
+		}
+		// SAFETY: it takes nothing.
+		let cpu = unsafe { sched_getcpu() };
+		usize::try_from(cpu)
+			.map_err(|_| format!("cannot find the CPU swole runs on: {}", std::io::Error::last_os_error()))
 	}
-	Ok(cpus)
+	#[cfg(not(target_os = "linux"))]
+	Err("sim pins its counts to a CPU on Linux alone".to_owned())
 }
 
 /// Runs one job under Valgrind on `cpu` alone with the library at `preload` in every process, its

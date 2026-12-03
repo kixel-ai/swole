@@ -206,8 +206,6 @@ fn once(
 		.env_remove(perf::ITERATIONS);
 	if pass.one_cpu {
 		command.env(crate::ONE_CPU, "1");
-	} else {
-		command.env_remove(crate::ONE_CPU);
 	}
 	if pass.padded {
 		command.env(inputs::DIR, dir);
