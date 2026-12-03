@@ -13,7 +13,7 @@ tree:
 - `swole quick`, an agent's local spot-check, counts them [natively](#quick), once each (and with
   `<base>`, again for each [noise floor](#noise-floors)), with the host's Linux perf counters, 20 to
   50 times faster, and comparable only on hosts like this one.
-- `swole bench`, what gates a release, [times](#bench) them by wall clock on any Linux or macOS host, alone or paired
+- `swole bench`, what gates a release, [times](#bench) them by wall clock on Linux, macOS, or x86_64 Windows, alone or paired
   with a base commit's, beside what each process used and every perf counter the host's
   [capabilities](#capabilities) allow.
 
@@ -713,6 +713,12 @@ Timing includes time spent on syscalls, I/O, and contention.
 Beside each time, `bench` reports what the process used over its samples, from `getrusage` on
 Linux and macOS: user and system CPU time, minor and major page faults, and voluntary and
 involuntary context switches, each a call's share, and the process's peak resident memory.
+macOS reports minor faults as all faults less page-ins, read apart, so its count can fall between
+two reads; a side where it fell during any sample leaves minor faults out, and `bench` says so.
+On x86_64 Windows it reports user and kernel CPU time (normally accounted in 15.625 ms ticks),
+cycles charged to the process by Windows, total page faults, and the peak working set in bytes.
+Thread snapshots identify workers still live at a sample boundary. When no worker was observed,
+thread coverage is unknown because a worker can start and finish within one sample.
 Each covers a sample's whole, steps and inputs built between calls included, which the clock
 leaves out. Where the host has perf counters, `bench` times and counts on the same
 [core](#cores), and counts each side's benchmark with every counter the [probe](#capabilities) found, one process for
@@ -735,6 +741,13 @@ floor, which would take the other threads' kernel work with it. A table after th
 prints every measure of each benchmark that moved, beside the base's and its change when paired,
 with the [ratios they derive](#diagnostics), as [Output](#output) says, and `--report` writes
 them all.
+
+Windows `bench` keeps the Cargo environments it captures in an owner-only directory in the user
+profile; an account run without a profile, as under `runas /noprofile`, uses `TEMP` instead.
+Either fails unless only that account, Administrators, SYSTEM, and TrustedInstaller can replace
+it or any directory holding it, or make it a mount point. A base whose harness predates Windows
+support names its benchmarks' files with `\`, which `bench` pairs and `--benchmarks` selects as
+`/`; two benchmarks on one side whose names differ only by that separator fail the run.
 
 ### Functions
 
@@ -966,9 +979,10 @@ does, each where the run took what it divides, into the details table and `--rep
   and under `sim` the simulated L1 instruction and data, last-level, and branch misses
   (`LL MPKI`);
 - the branch miss rate, mispredicts over branches;
-- the kernel's share of the instructions, where tier L1 counts both rings, and under `bench` of
-  the CPU time, from rusage;
-- under `bench`, where one clock times each whole sample, `CPUs busy`: the process's average CPU
+- the kernel's share of the instructions, where tier L1 counts both rings, and under `bench`
+  except on Windows, which charges CPU time a whole tick at a time, of the CPU time, from rusage;
+- under `bench`, where one clock times each whole sample, except on Windows, which charges CPU time
+  a whole tick at a time, `CPUs busy`: the process's average CPU
   occupancy, the CPU time it used, user and system, over its samples' wall clock, as the harness
   measures both, sampled between the least
   and most one sample was, since the scheduler moves it. Under one, the process was off the CPU,

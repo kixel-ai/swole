@@ -4,4 +4,5 @@
 channel = "1.98.1"
 # No rust-docs: what every CI job would unpack for nothing.
 profile = "minimal"
+targets = ["x86_64-pc-windows-msvc"]
 components = ["rustfmt", "clippy", "rust-src", "rust-analyzer"]
