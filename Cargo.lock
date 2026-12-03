@@ -88,6 +88,7 @@ dependencies = [
  "libc",
  "mbx-cache-protocol",
  "memchr",
+ "memmap2",
  "object",
  "rustc-demangle",
  "serde_json",

@@ -1673,7 +1673,10 @@ fn digest(run: &Run, binary: &Binary) -> Result<Option<String>, String> {
 	if !binary.native_linux() {
 		return Ok(None);
 	}
-	let bytes = std::fs::read(executable).map_err(|e| format!("cannot read {}: {e}", executable.display()))?;
+	let file = std::fs::File::open(executable).map_err(|e| format!("cannot read {}: {e}", executable.display()))?;
+	// SAFETY: Cargo is done writing the binary, and nothing of swole's writes it.
+	let bytes =
+		unsafe { memmap2::Mmap::map(&file) }.map_err(|e| format!("cannot map {}: {e}", executable.display()))?;
 	let file = object::File::parse(&*bytes).map_err(|e| format!("cannot parse {}: {e}", executable.display()))?;
 	for section in file.sections() {
 		// Debug info names the build's own paths, which the run never reads.

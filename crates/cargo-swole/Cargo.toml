@@ -28,6 +28,7 @@ blake3 = "1.8.9"
 cargo-config2 = "0.1.45"
 mbx-cache-protocol = "0.5.23"
 memchr = "2.8.3"
+memmap2 = "0.9.12"
 object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "std"] }
 rustc-demangle = "0.1.28"
 serde_json = "1.0.154"
