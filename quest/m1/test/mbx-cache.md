@@ -33,10 +33,6 @@ Recommendations for the implementer:
 - Never cache failed or timed-out batches, and bypass both cache reads and writes whenever `--no-cache`, `--no-sandbox`, `--real-time`, `--time-warp`, `--shuffle`, or a foreign target runner is active (so flake-hunting and shuffled runs never replay or write cached passes).
 - Prove end-to-end with an automated integration test against an in-process mock `mbx-cache` v1 HTTP server (and smoke-tested against the host's local `mbx-cache` forwarder when reachable): cold run uploads package + batch manifests and action result; second run from a different worktree path gets a pre-Cargo or 0-exec cache hit; a `--no-clippy --allow-warnings` pass never satisfies a plain `swole test`, nor does a different feature selection; editing a traced fixture file, creating a previously missing path, or adding a new file to an enumerated fixture directory invalidates the hit and re-runs; embedding a literal checkout path in `.rodata` or performing an outside-workspace read fails loud by default and passes with `--no-cache` while `std::thread::available_parallelism` (`/proc/self`, `/sys/fs/cgroup`) passes cleanly; changing CPU-capability fingerprint or tightening `--timeout` misses the cache; and `--no-sandbox` / `--real-time` / failing batches never write to the cache.
 
-## Required
-
-- [Hermetic sandbox and strict test preload](/quest/m1/test/sandbox-and-time.md) - enforces hermeticity and provides `test-preload.so` to trace opened workspace files
-
 ## Related
 
 - [Cross-host exact sim result caching via mbx-cache](/quest/m1/sim-mbx-cache.md) - shares the `mbx-cache` v1 HTTP client
