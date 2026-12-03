@@ -1058,7 +1058,7 @@ fn main() { swole::main(); }
 	let config = format!("env.GLIBC_TUNABLES={tunables:?}");
 	let artifact_path = artifact.to_str().unwrap();
 	let search = std::env::join_paths([Path::new("metadata"), &pc_dir]).unwrap();
-	let command = |cwd: &Path, args: &[&str], selectors: &[&str], flags: &str| {
+	let command = |cwd: &Path, args: &[&str], selectors: &[&str], flags: &str, output: &Path| {
 		let swole = env!("CARGO_BIN_EXE_swole");
 		let mut command = if cfg!(target_os = "macos") && args == ["--save-builds", artifact_path] {
 			// Exercise an artifact destination that allows file creation but denies hard links.
@@ -1079,9 +1079,9 @@ fn main() { swole::main(); }
 		};
 		command
 			.arg("bench")
-			.arg("--report")
-			.arg(&report)
 			.args(args)
+			.arg("--report")
+			.arg(output)
 			.arg("--")
 			.args(selectors)
 			.current_dir(cwd)
@@ -1102,10 +1102,10 @@ fn main() { swole::main(); }
 		command
 	};
 	let run_at = |cwd: &Path, args: &[&str], selectors: &[&str], flags: &str| {
-		command(cwd, args, selectors, flags).output().unwrap()
+		command(cwd, args, selectors, flags, &report).output().unwrap()
 	};
 	let run_unverified = |args: &[&str]| {
-		command(&repo, args, &["-p", "consumer", "--bench", "fixture"], "")
+		command(&repo, args, &["-p", "consumer", "--bench", "fixture"], "", &report)
 			.env("NATIVE_FIXTURE_INTERNAL_PKG_CONFIG", &internal_pc)
 			.output()
 			.unwrap()
@@ -1144,16 +1144,15 @@ fn main() { swole::main(); }
 	);
 	let collision = dir.join("manifest-collision");
 	let report_at_manifest = collision.join("manifest.json");
-	let out = run(
-		&[
-			"--save-builds",
-			collision.to_str().unwrap(),
-			"--report",
-			report_at_manifest.to_str().unwrap(),
-		],
+	let out = command(
+		&repo,
+		&["--save-builds", collision.to_str().unwrap()],
 		&selectors,
 		"",
-	);
+		&report_at_manifest,
+	)
+	.output()
+	.unwrap();
 	let stderr = String::from_utf8_lossy(&out.stderr);
 	assert!(
 		!out.status.success() && stderr.contains(&format!("cannot create {}", report_at_manifest.display())),
@@ -1197,7 +1196,7 @@ fn main() { swole::main(); }
 		// GitHub Actions downloads recorded executables without their original mode.
 		fs::set_permissions(&exe, fs::Permissions::from_mode(0o644)).unwrap();
 	}
-	let used = command(&repo, &reuse, &selectors, "")
+	let used = command(&repo, &reuse, &selectors, "", &report)
 		.env("NIX_BUILD_TOP", &dir)
 		.output()
 		.unwrap();
@@ -1211,7 +1210,7 @@ fn main() { swole::main(); }
 	assert_eq!(paired["head"]["fixture"]["value"], 4.0, "{data}");
 	assert_eq!(paired["change"]["value"], 2.0, "{data}");
 	if cfg!(target_os = "linux") {
-		let changed = command(&repo, &reuse, &selectors, "")
+		let changed = command(&repo, &reuse, &selectors, "", &report)
 			.env_remove("GLIBC_TUNABLES")
 			.output()
 			.unwrap();
