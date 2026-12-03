@@ -446,6 +446,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 							padded: false,
 							linked: false,
 							cpus: cpus.as_deref().or(perf.map(|perf| &perf.pmu.cpus[..])),
+							one_cpu: false,
 						},
 						declared[i],
 						&dir.join(side.name()),

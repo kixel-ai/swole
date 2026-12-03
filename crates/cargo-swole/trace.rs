@@ -27,6 +27,13 @@ unsafe extern "C" {
 /// The variable naming where the trace goes, which swole sets on each job it counts.
 const DIR: &[u8] = b"SWOLE_INPUTS\0";
 
+/// The variable `sim` sets on a process it pinned to one CPU, which then fails unless Rust's
+/// `available_parallelism` would count one CPU, and reads its cgroup membership as empty.
+const ONE_CPU: &[u8] = b"SWOLE_ONE_CPU\0";
+
+/// The bytes of the `cpu_set_t` Rust's `available_parallelism` asks `sched_getaffinity` for.
+const CPU_SET: usize = 128;
+
 const AT_FDCWD: c_int = -100;
 const AT_EMPTY_PATH: c_int = 0x1000;
 const O_WRONLY: c_int = 1;
@@ -95,6 +102,9 @@ const NAMES: [&[u8]; 23] = [
 
 /// Whether the harness has a call measured, as it says through [`swole_measuring`].
 static MEASURING: AtomicBool = AtomicBool::new(false);
+
+/// Whether [`ONE_CPU`] was set as the library loaded.
+static ONE: AtomicBool = AtomicBool::new(false);
 
 /// Whether the harness ever had a call measured, which CodSpeed's crates never say.
 static MEASURED: AtomicBool = AtomicBool::new(false);
@@ -430,6 +440,7 @@ type Faccessat = unsafe extern "C" fn(c_int, *const c_char, c_int, c_int) -> c_i
 type Realpath = unsafe extern "C" fn(*const c_char, *mut c_char) -> *mut c_char;
 type Getcwd = unsafe extern "C" fn(*mut c_char, usize) -> *mut c_char;
 type Write = unsafe extern "C" fn(c_int, *const c_void, usize) -> isize;
+type Affinity = unsafe extern "C" fn(c_int, usize, *mut u64) -> c_int;
 type Close = unsafe extern "C" fn(c_int) -> c_int;
 type Fork = unsafe extern "C" fn() -> c_int;
 type PosixSpawn = unsafe extern "C" fn(
@@ -484,6 +495,7 @@ reals! {
 	real_canonicalize = "canonicalize_file_name": Opendir;
 	real_getcwd = "getcwd": Getcwd;
 	real_write = "write": Write;
+	real_sched_getaffinity = "sched_getaffinity": Affinity;
 	real_close = "close": Close;
 	real_fork = "fork": Fork;
 	real_posix_spawn = "posix_spawn": PosixSpawn;
@@ -494,9 +506,23 @@ reals! {
 }
 
 /// Copies `SWOLE_INPUTS` aside as the library loads, before the process can change its
-/// environment.
+/// environment, and fails a process [`ONE_CPU`] names unless it may run on one CPU alone.
 pub fn init() {
 	let getenv = real_getenv();
+	// SAFETY: the name is NUL-terminated.
+	if !unsafe { getenv(ONE_CPU.as_ptr().cast()) }.is_null() {
+		ONE.store(true, Relaxed);
+		// As Rust asks: when the kernel's mask is wider than this, the call fails, and Rust counts
+		// every online CPU instead.
+		let mut set = [0u64; CPU_SET / 8];
+		// SAFETY: the mask is as large as it says.
+		let found = unsafe { real_sched_getaffinity()(0, CPU_SET, set.as_mut_ptr()) };
+		if found != 0 || set.iter().map(|word| word.count_ones()).sum::<u32>() != 1 {
+			super::refuse(
+				b"swole preload: available_parallelism would count more than the one CPU sim pins every count to\n\0",
+			);
+		}
+	}
 	// SAFETY: the name is NUL-terminated.
 	let dir = unsafe { getenv(DIR.as_ptr().cast()) };
 	if dir.is_null() {
@@ -570,6 +596,12 @@ macro_rules! by_path {
 	($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $real:ident, $call:ident, $dir:expr, $path:ident, $flags:expr, $detail:expr, $failed:expr;)*) => {$(
 		#[unsafe(no_mangle)]
 		pub unsafe extern "C" fn $name($($arg: $ty),*) -> $ret {
+			// SAFETY: the caller hands a C string or null.
+			if let Some(empty) = unsafe { served(Call::$call, $path) } {
+				let $path = empty;
+				// SAFETY: the caller's arguments, but the path, as it passed them.
+				return unsafe { $real()($($arg),*) };
+			}
 			// SAFETY: the caller's arguments, as it passed them.
 			let out = unsafe { $real()($($arg),*) };
 			let saved = errno();
@@ -582,6 +614,22 @@ macro_rules! by_path {
 			out
 		}
 	)*};
+}
+
+/// What a process [`ONE_CPU`] names opens in place of its cgroup membership: an empty file, so
+/// Rust's quota probe allocates the same and walks no cgroup whatever scope the host launched it
+/// in, and finds no quota beside the one CPU it may use. Not a read of the host, so unrecorded.
+///
+/// # Safety
+///
+/// `path` is a NUL-terminated string or null.
+unsafe fn served(call: Call, path: *const c_char) -> Option<*const c_char> {
+	if !ONE.load(Relaxed) || path.is_null() || !matches!(call, Call::Open | Call::Openat | Call::Fopen) {
+		return None;
+	}
+	// SAFETY: the caller hands a C string.
+	let path = unsafe { bytes(path) };
+	matches!(path, b"/proc/self/cgroup" | b"/proc/thread-self/cgroup").then_some(c"/dev/null".as_ptr())
 }
 
 /// The bytes of the C string at `s`, or none for null.

@@ -93,6 +93,8 @@ pub struct Pass<'a> {
 	/// The CPUs the pass beside it runs on, if pinned, so a benchmark that sizes its work by the
 	/// CPUs it may use allocates for the same work.
 	pub cpus: Option<&'a [usize]>,
+	/// Whether the pass must run on one CPU alone, as `sim`'s does, which its preload checks.
+	pub one_cpu: bool,
 }
 
 /// What an allocation pass measured and observed.
@@ -202,8 +204,10 @@ fn once(
 		.env_remove(perf::COUNTERS)
 		.env_remove(perf::INHERIT)
 		.env_remove(perf::ITERATIONS);
-	if let Some(cpus) = pass.cpus {
-		perf::pin_command(&mut command, cpus);
+	if pass.one_cpu {
+		command.env(crate::ONE_CPU, "1");
+	} else {
+		command.env_remove(crate::ONE_CPU);
 	}
 	if pass.padded {
 		command.env(inputs::DIR, dir);
@@ -219,6 +223,10 @@ fn once(
 		Some(launch) => launch.command(&command),
 		None => command,
 	};
+	// On the command that runs, since a launch's copy keeps none of the original's hooks.
+	if let Some(cpus) = pass.cpus {
+		perf::pin_command(&mut command, cpus);
+	}
 	let env = crate::environment(&command, pass.library, &job.label, pass.padded)?;
 	let mut child = command
 		.env_clear()
