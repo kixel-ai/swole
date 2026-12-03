@@ -1668,17 +1668,6 @@ impl Times {
 		matches!(self, Self::Both { ratio, .. } if ratio.lower > 1.0 || ratio.upper < 1.0)
 	}
 
-	/// Whether a change moved: past its floor where it has one, else past its interval.
-	fn moved(&self) -> bool {
-		match self {
-			Self::Both {
-				judged: Some((_, judged)),
-				..
-			} => judged.verdict != crate::timing::Verdict::Unchanged,
-			_ => self.changed(),
-		}
-	}
-
 	fn base(&self) -> Option<Time> {
 		match self {
 			Self::Base(base) | Self::Both { base, .. } | Self::Unlike { base, .. } => Some(*base),
