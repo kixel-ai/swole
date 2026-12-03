@@ -11,7 +11,7 @@ index 18d73be..1c99e60 100644
  	decoder: ChunkDeserializer,
  	bytes: Vec<u8>,
  	length: usize,
-@@ -74,21 +76,52 @@ fn interleaved(case: Chunks) -> Interleaved {
+@@ -74,21 +76,53 @@ fn interleaved(case: Chunks) -> Interleaved {
  				.is_none()
  		);
  	}
@@ -32,8 +32,9 @@ index 18d73be..1c99e60 100644
 +		let fraction: f64 = fraction.parse().unwrap();
 +		let mut calls: Vec<std::time::Duration> = (0..1001)
 +			.map(|_| {
++				// The whole call, the payload's drop included, as the benchmark's clock takes it.
 +				let start = std::time::Instant::now();
-+				std::hint::black_box(decode(&mut input));
++				drop(std::hint::black_box(decode(&mut input)));
 +				start.elapsed()
 +			})
 +			.collect();
