@@ -673,7 +673,7 @@ fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 			.map(|h| h.join().expect("a listing thread panicked"))
 			.collect::<Vec<_>>()
 	});
-	let mut seen = BTreeSet::new();
+	let mut seen = BTreeMap::new();
 	let mut found = Vec::new();
 	for ((target, launch), listed) in targets.into_iter().zip(listed) {
 		let Some((harness, names)) = listed? else {
@@ -692,9 +692,7 @@ fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 			);
 		}
 		for name in &names {
-			if !seen.insert(name.clone()) {
-				return Err(format!("two benchmarks are named {name}"));
-			}
+			claim(&mut seen, name, key)?;
 		}
 		found.push(Listed {
 			target,
@@ -709,6 +707,32 @@ fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 		read,
 		rustflags,
 	})
+}
+
+/// Records `name` in `seen` under its `key`, failing naming both when another benchmark has it.
+fn claim(seen: &mut BTreeMap<String, String>, name: &str, key: fn(&str) -> String) -> Result<(), String> {
+	match seen.insert(key(name), name.to_owned()) {
+		None => Ok(()),
+		Some(other) if other == name => Err(format!("two benchmarks are named {name}")),
+		Some(other) => Err(format!(
+			"two benchmarks are named {other} and {name}, which are the same with `/` separating their file"
+		)),
+	}
+}
+
+/// The name a benchmark is selected and paired by: on Windows, its file separated by `/`, as a
+/// harness older than Windows support does not, so a base it builds pairs with the head and
+/// `--benchmarks` names match on every host.
+pub(crate) fn key(name: &str) -> String {
+	if cfg!(windows) { portable(name) } else { name.to_owned() }
+}
+
+/// `name` with its file, before the first `::`, separated by `/`.
+fn portable(name: &str) -> String {
+	match name.split_once("::") {
+		Some((file, rest)) => format!("{}::{rest}", file.replace('\\', "/")),
+		None => name.to_owned(),
+	}
 }
 
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
@@ -1562,6 +1586,26 @@ mod tests {
 	}
 
 	use super::*;
+
+	#[test]
+	fn pairs_a_benchmark_named_with_backslashes() {
+		assert_eq!(portable(r"benches\a.rs::m::f[x\y]"), r"benches/a.rs::m::f[x\y]");
+		assert_eq!(portable("benches/a.rs::f"), "benches/a.rs::f");
+		assert_eq!(key(r"benches\a.rs::f") == "benches/a.rs::f", cfg!(windows));
+	}
+
+	#[test]
+	fn refuses_two_benchmarks_named_alike_whichever_separates_their_file() {
+		let mut seen = BTreeMap::new();
+		claim(&mut seen, "benches/a.rs::f", portable).unwrap();
+		claim(&mut seen, "benches/b.rs::f", portable).unwrap();
+		let err = claim(&mut seen, r"benches\a.rs::f", portable).unwrap_err();
+		assert!(err.contains(r"benches/a.rs::f and benches\a.rs::f"), "{err}");
+		assert_eq!(
+			claim(&mut seen, "benches/b.rs::f", portable),
+			Err("two benchmarks are named benches/b.rs::f".to_owned())
+		);
+	}
 
 	#[test]
 	#[cfg(unix)]

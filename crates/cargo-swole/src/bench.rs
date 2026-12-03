@@ -209,11 +209,11 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	}
 	let empty = BTreeMap::new();
 	let base_jobs = before.as_ref().unwrap_or(&empty);
-	let mut names: BTreeSet<String> = base_jobs.keys().chain(after.keys()).cloned().collect();
-	if let Some(wanted) = &options.benchmarks {
-		missing(wanted, |name| names.contains(name))?;
-		names.retain(|name| wanted.contains(name));
-	}
+	let names = select(
+		base_jobs.keys().chain(after.keys()).cloned().collect(),
+		options.benchmarks.as_ref(),
+		cargo::key,
+	)?;
 	if names.is_empty() {
 		return Err("no benchmark ran".to_owned());
 	}
@@ -1147,24 +1147,27 @@ fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_threa
 	Ok(Passes::Measures(measures, libc))
 }
 
-/// Jobs by the benchmark each runs, its file named with `/` on Windows, as a harness older than
-/// Windows support does not, so a base it builds pairs with the head. The job keeps the name its
-/// harness answers to.
+/// Jobs by the [`cargo::key`] of the benchmark each runs, which [`cargo::jobs`] keeps unique. The
+/// job keeps the name its harness answers to.
 fn by_name(jobs: Vec<Job>) -> BTreeMap<String, Job> {
 	jobs.into_iter()
-		.map(|job| {
-			let name = job.expect.clone().expect("a Cargo job names its benchmark");
-			(if cfg!(windows) { portable(&name) } else { name }, job)
-		})
+		.map(|job| (cargo::key(job.expect.as_deref().expect("a Cargo job names its benchmark")), job))
 		.collect()
 }
 
-/// `name` with its file, before the first `::`, separated by `/`.
-fn portable(name: &str) -> String {
-	match name.split_once("::") {
-		Some((file, rest)) => format!("{}::{rest}", file.replace('\\', "/")),
-		None => name.to_owned(),
+/// The benchmarks of `names` whose `key` one of `wanted` has, or all without `wanted`, failing
+/// naming each wanted benchmark none is.
+fn select(
+	mut names: BTreeSet<String>,
+	wanted: Option<&BTreeSet<String>>,
+	key: fn(&str) -> String,
+) -> Result<BTreeSet<String>, String> {
+	if let Some(wanted) = wanted {
+		missing(wanted, |name| names.contains(&key(name)))?;
+		let wanted: BTreeSet<String> = wanted.iter().map(|name| key(name)).collect();
+		names.retain(|name| wanted.contains(name));
 	}
+	Ok(names)
 }
 
 /// One sample of one side.
@@ -2289,9 +2292,21 @@ mod tests {
 	}
 
 	#[test]
-	fn pairs_a_benchmark_named_with_backslashes() {
-		assert_eq!(portable(r"benches\a.rs::m::f[x\y]"), r"benches/a.rs::m::f[x\y]");
-		assert_eq!(portable("benches/a.rs::f"), "benches/a.rs::f");
+	fn selects_a_benchmark_named_with_backslashes() {
+		let set = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<BTreeSet<_>>();
+		let portable = |name: &str| name.replace('\\', "/");
+		let names = set(&["benches/a.rs::f", "benches/b.rs::f"]);
+		assert_eq!(
+			select(names.clone(), Some(&set(&[r"benches\a.rs::f"])), portable),
+			Ok(set(&["benches/a.rs::f"]))
+		);
+		assert_eq!(select(names.clone(), None, portable), Ok(names.clone()));
+		assert_eq!(
+			select(names.clone(), Some(&set(&[r"benches\c.rs::f"])), portable),
+			Err(r"no benchmark is named benches\c.rs::f".to_owned())
+		);
+		// Off Windows, a backslash is part of the name.
+		assert!(select(names, Some(&set(&[r"benches\a.rs::f"])), str::to_owned).is_err());
 	}
 
 	#[test]
