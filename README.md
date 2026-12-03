@@ -400,8 +400,10 @@ link count, change time, and extended `statx` fields. Directory stats compare id
 permissions. Device node stats also compare the device number, so ordinary terminal I/O preserves
 cache hits.
 
-Successful opens and descriptor stats must still resolve to the path and mount the benchmark's
-descriptor named. Unique mount IDs require Linux 6.8 or newer and scope reuse to the current boot.
+Successful opens and descriptor stats must still match the path, device, inode, and mount of the
+benchmark's descriptor. Unique mount IDs require Linux 6.8 or newer and scope reuse to the
+current boot. Rust's CPU quota probe can reuse counts across scopes with matching quota bytes and
+file size, which Rust uses to reserve its read buffer.
 If descriptor provenance cannot be verified or fills its own storage, swole measures fresh and
 keeps the full measurement trace.
 

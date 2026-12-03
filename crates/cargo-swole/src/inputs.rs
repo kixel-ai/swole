@@ -24,6 +24,9 @@ pub const DIR: &str = "SWOLE_INPUTS";
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Descriptor {
 	pub path: PathBuf,
+	pub inode: u64,
+	/// The major and minor numbers from statx, low word first.
+	pub device: u64,
 	pub mount: u64,
 }
 
@@ -48,6 +51,8 @@ pub struct Trace {
 	pub quota_callers: BTreeMap<String, BTreeSet<Option<String>>>,
 	/// Callers that read the process's cgroup membership, kept out of the reported file inputs.
 	pub cgroup_callers: BTreeSet<Option<String>>,
+	/// Callers that stat the process's cgroup membership descriptor.
+	pub cgroup_stat_callers: BTreeSet<Option<String>>,
 	/// Each read a measured call made, as a run that fails names it.
 	pub measured: BTreeSet<String>,
 	/// The value each process that measured first read each variable with, which the merged
@@ -162,10 +167,17 @@ fn descriptors(text: &str) -> Option<Descriptors<'_>> {
 		let descriptor = if value.is_empty() {
 			None
 		} else {
-			let (mount, path) = value.split_once(' ')?;
-			let mount = u64::from_str_radix(mount, 16).ok()?;
-			let path = PathBuf::from(OsString::from_vec(unescape(path).ok()?));
-			Some(Descriptor { path, mount })
+			let mut fields = value.splitn(4, ' ');
+			let inode = u64::from_str_radix(fields.next()?, 16).ok()?;
+			let device = u64::from_str_radix(fields.next()?, 16).ok()?;
+			let mount = u64::from_str_radix(fields.next()?, 16).ok()?;
+			let path = PathBuf::from(OsString::from_vec(unescape(fields.next()?).ok()?));
+			Some(Descriptor {
+				path,
+				inode,
+				device,
+				mount,
+			})
 		};
 		out.entry(record).or_default().insert(descriptor);
 	}
@@ -215,6 +227,10 @@ impl Trace {
 				.map(|value| String::from_utf8_lossy(&value).into_owned());
 			let subject = unescape(subject)?;
 			let subject = String::from_utf8_lossy(&subject).into_owned();
+			let flags: i32 = flags
+				.parse()
+				.map_err(|_| format!("its trace holds a line swole cannot read: {line}"))?;
+			let fd_stat = Entry::descriptor_stat(call, flags);
 			let measured = match phase {
 				"setup" => false,
 				"measured" => true,
@@ -242,13 +258,22 @@ impl Trace {
 			} else if Path::new(&subject) == Path::new("/proc/self/cgroup")
 				|| Path::new(&subject) == Path::new("/proc/thread-self/cgroup")
 			{
-				let quota = subject == "/proc/self/cgroup" && matches!(call, "open" | "openat");
-				self.cgroup_callers.insert(detail.filter(|_| quota));
+				if fd_stat {
+					let callers = if call == "statx" {
+						fields.next().map(str::to_owned)
+					} else {
+						detail
+					};
+					self.cgroup_stat_callers.insert(callers.filter(|_| result == "0"));
+				} else {
+					let quota = subject == "/proc/self/cgroup" && matches!(call, "open" | "openat");
+					self.cgroup_callers.insert(detail.filter(|_| quota));
+				}
 			} else if !own(&subject) {
 				let mut entry = format!("{call} {result} {subject}");
 				let statx = matches!(call, "statx" | "statx_cwd");
 				let quota = subject.starts_with("/sys/fs/cgroup/")
-					&& (matches!(call, "open" | "openat") && subject.ends_with("/cpu.max")
+					&& ((matches!(call, "open" | "openat") || fd_stat) && subject.ends_with("/cpu.max")
 						|| matches!(call, "stat" | "statx") && subject.ends_with("/cgroup.controllers"));
 				let callers = if quota && !statx {
 					detail.take()
@@ -264,9 +289,6 @@ impl Trace {
 					Some(mode) => entry += &format!(" mode={mode}"),
 					None => {}
 				}
-				let flags: i32 = flags
-					.parse()
-					.map_err(|_| format!("its trace holds a line swole cannot read: {line}"))?;
 				if flags != 0 || replay {
 					entry += &format!(" flags={flags:#x}");
 				}
@@ -375,6 +397,8 @@ impl Trace {
 				.extend(callers.iter().cloned());
 		}
 		self.cgroup_callers.extend(other.cgroup_callers.iter().cloned());
+		self.cgroup_stat_callers
+			.extend(other.cgroup_stat_callers.iter().cloned());
 		self.processes = self.processes.max(other.processes);
 	}
 
@@ -798,8 +822,8 @@ mod tests {
 				 window\n\
 				 end\n",
 				Some(
-					"setup open 0 524288 /work/fixtures/a\\x20b.bin\t000000000000abcd /work/real\\x20file\n\
-					 setup fopen 0 0 /work/conf r\t000000000000cdef /work/real-conf\n\
+					"setup open 0 524288 /work/fixtures/a\\x20b.bin\t123 456 000000000000abcd /work/real\\x20file\n\
+					 setup fopen 0 0 /work/conf r\t234 567 000000000000cdef /work/real-conf\n\
 					 setup fopen 0 0 /work/conf r\t\n\
 					 end\n",
 				),
@@ -828,6 +852,8 @@ mod tests {
 			trace.descriptors["open 0 /work/fixtures/a b.bin flags=0x80000"],
 			BTreeSet::from([Some(Descriptor {
 				path: PathBuf::from("/work/real file"),
+				inode: 0x123,
+				device: 0x456,
 				mount: 0xabcd,
 			})]),
 		);
@@ -837,6 +863,8 @@ mod tests {
 				None,
 				Some(Descriptor {
 					path: PathBuf::from("/work/real-conf"),
+					inode: 0x234,
+					device: 0x567,
 					mount: 0xcdef,
 				}),
 			]),
@@ -997,30 +1025,42 @@ mod tests {
 
 	#[test]
 	fn keeps_allocation_pass_caller_evidence_of_a_possible_quota_probe() {
-		let path = "/sys/fs/cgroup/bench.scope/cgroup.controllers";
+		let path = "/sys/fs/cgroup/bench.scope/cpu.max";
 		let unwind = "0000000000000042";
 		let mut trace = Trace::default();
 		trace
 			.parse(
-				&format!("setup open 0 0 /proc/self/cgroup {unwind}\nsetup statx 0 256 {path} 2047 {unwind}\nend\n"),
+				&format!(
+					"setup open 0 0 /proc/self/cgroup {unwind}\n\
+					 setup fstat 0 4352 /proc/self/cgroup {unwind}\n\
+					 setup statx 0 4352 {path} 2047 {unwind}\nend\n"
+				),
 				None,
 			)
 			.unwrap();
 		let mut direct = Trace::default();
 		direct
 			.parse(
-				&format!("setup open 0 0 /proc/self/cgroup\nsetup statx 0 256 {path} 2047\nend\n"),
+				&format!(
+					"setup open 0 0 /proc/self/cgroup\n\
+					 setup fstat 0 4352 /proc/self/cgroup\n\
+					 setup statx 0 4352 {path} 2047\nend\n"
+				),
 				None,
 			)
 			.unwrap();
 		trace.extend_observations(&direct);
-		let entry = format!("statx 0 {path} mask=2047 flags=0x100");
+		let entry = format!("statx 0 {path} mask=2047 flags=0x1100");
 		assert_eq!(trace.files, BTreeSet::from([entry.clone()]));
 		assert_eq!(
 			trace.quota_callers[&entry],
 			BTreeSet::from([None, Some(unwind.to_owned())])
 		);
 		assert_eq!(trace.cgroup_callers, BTreeSet::from([None, Some(unwind.to_owned())]));
+		assert_eq!(
+			trace.cgroup_stat_callers,
+			BTreeSet::from([None, Some(unwind.to_owned())])
+		);
 	}
 
 	#[test]

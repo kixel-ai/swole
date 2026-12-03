@@ -308,21 +308,21 @@ fn record_in(
 		*part = piece;
 	}
 	let provenance = descriptor.map(|(fd, path)| {
-		let mount = if path.first() == Some(&b'/') && !path.ends_with(b" (deleted)") {
-			mount_id(fd)
+		let identity = if path.first() == Some(&b'/') && !path.ends_with(b" (deleted)") {
+			descriptor_identity(fd)
 		} else {
 			None
 		};
-		(mount, path)
+		(identity, path)
 	});
 	locked(|recorder, descriptors| {
 		let at = recorder.add(&parts);
-		if let (Some(at), Some((mount, path))) = (at, provenance)
+		if let (Some(at), Some((identity, path))) = (at, provenance)
 			&& !descriptors.full
 		{
 			let at = at.to_le_bytes();
-			if let Some(mount) = mount {
-				descriptors.add(&[&at, &mount, path]);
+			if let Some([inode, device, mount]) = identity {
+				descriptors.add(&[&at, &inode, &device, &mount, path]);
 			} else {
 				// A later open of the same name may have a mount ID. Keep this unverified
 				// observation too, so that a later one cannot stand in for it.
@@ -332,19 +332,19 @@ fn record_in(
 	});
 }
 
-/// Linux's unique ID for the mount pinned by the descriptor, even if the pathname was remounted.
-fn mount_id(fd: c_int) -> Option<[u8; 8]> {
+/// The live descriptor's inode, device, and unique mount ID, from one statx call.
+fn descriptor_identity(fd: c_int) -> Option<[[u8; 8]; 3]> {
 	const SYS_STATX: core::ffi::c_long = 332;
-	const MNT_ID_UNIQUE: c_uint = 0x4000;
+	const IDENTITY_MASK: c_uint = 0x100 | 0x4000; // STATX_INO | STATX_MNT_ID_UNIQUE
 	#[repr(C, align(8))]
 	struct Statx([u8; 256]);
 	let mut stat = Statx([0; 256]);
 	let syscall = real!("syscall": Syscall);
 	// SAFETY: the x86_64 statx ABI takes an empty C string and a writable 256-byte statx.
-	let rc = unsafe { syscall(SYS_STATX, fd, c"".as_ptr(), AT_EMPTY_PATH, MNT_ID_UNIQUE, &mut stat) };
-	// stx_mask is at byte 0 and stx_mnt_id at byte 144 in Linux's statx ABI.
-	if rc == 0 && u32::from_le_bytes(le(&stat.0, 0)?) & MNT_ID_UNIQUE != 0 {
-		le(&stat.0, 144)
+	let rc = unsafe { syscall(SYS_STATX, fd, c"".as_ptr(), AT_EMPTY_PATH, IDENTITY_MASK, &mut stat) };
+	if rc == 0 && u32::from_le_bytes(le(&stat.0, 0)?) & IDENTITY_MASK == IDENTITY_MASK {
+		// stx_ino, stx_dev_major + stx_dev_minor, and stx_mnt_id.
+		Some([le(&stat.0, 32)?, le(&stat.0, 136)?, le(&stat.0, 144)?])
 	} else {
 		None
 	}
@@ -381,11 +381,12 @@ fn decimal(mut n: u32, digits: &mut [u8; 10]) -> &[u8] {
 
 /// Callers of a possible std quota probe, as offsets from the executable's entry point.
 /// The runner can recognize the probe even though the syscall itself also reads metadata.
-fn quota_stack<'a>(path: &[u8], call: Call, stack: &'a mut [u8; QUOTA_FRAMES * 16]) -> Option<&'a [u8]> {
+fn quota_stack<'a>(path: &[u8], call: Call, flags: c_int, stack: &'a mut [u8; QUOTA_FRAMES * 16]) -> Option<&'a [u8]> {
 	let open = matches!(call, Call::Open | Call::Openat);
-	let quota = open && path == b"/proc/self/cgroup"
+	let fd_stat = flags & AT_EMPTY_PATH != 0 && matches!(call, Call::Fstat | Call::Fstatat | Call::Statx);
+	let quota = (open || fd_stat) && path == b"/proc/self/cgroup"
 		|| path.starts_with(b"/sys/fs/cgroup/")
-			&& (open && path.ends_with(b"/cpu.max")
+			&& ((open || fd_stat) && path.ends_with(b"/cpu.max")
 				|| matches!(call, Call::Stat | Call::Statx) && path.ends_with(b"/cgroup.controllers"));
 	if MEASURING.load(Relaxed) || !quota {
 		return None;
@@ -396,7 +397,12 @@ fn quota_stack<'a>(path: &[u8], call: Call, stack: &'a mut [u8; QUOTA_FRAMES * 1
 	}
 	let mut callers = [core::ptr::null_mut(); QUOTA_FRAMES];
 	// SAFETY: AT_ENTRY is an auxiliary vector key, and callers has room for the requested frames.
-	let (entry, count) = unsafe { (getauxval(AT_ENTRY), backtrace(callers.as_mut_ptr(), callers.len() as c_int)) };
+	let (entry, count) = unsafe {
+		(
+			getauxval(AT_ENTRY),
+			backtrace(callers.as_mut_ptr(), callers.len() as c_int),
+		)
+	};
 	if entry == 0 || count <= 0 {
 		return None;
 	}
@@ -448,13 +454,17 @@ unsafe fn read_at(
 		flags
 	};
 	let mut buf = [0u8; PATH_MAX];
-	if !by_fd && (path.is_empty() || path.first() == Some(&b'/')) {
+	let record_named = |call, flags, name, descriptor| {
 		let mut stack = [0; QUOTA_FRAMES * 16];
-		if let Some(stack) = quota_stack(path, call, &mut stack) {
+		if let Some(stack) = quota_stack(name, call, flags, &mut stack) {
 			let query = detail.first().copied().unwrap_or_default();
-			return record_in(measured, call, result, flags, &[path], &[query, stack], opened);
+			record_in(measured, call, result, flags, &[name], &[query, stack], descriptor);
+		} else {
+			record_in(measured, call, result, flags, &[name], detail, descriptor);
 		}
-		return record_in(measured, call, result, flags, &[path], detail, opened);
+	};
+	if !by_fd && (path.is_empty() || path.first() == Some(&b'/')) {
+		return record_named(call, flags, path, opened);
 	}
 	let base: &[u8] = if dir == AT_FDCWD && !matches!(call, Call::Fstat) {
 		let getcwd = real_getcwd();
@@ -484,7 +494,20 @@ unsafe fn read_at(
 		};
 		let descriptor =
 			(result == 0 && matches!(call, Call::Fstat | Call::Fstatat | Call::Statx)).then_some((dir, name));
-		record_in(measured, call, result, flags, &[name], detail, descriptor);
+		// For this process's procfs descriptor, readlink spells `self` as the numeric PID.
+		let proc_tail = name.strip_prefix(b"/proc/");
+		let name = if matches!(call, Call::Fstat | Call::Fstatat | Call::Statx)
+			&& proc_tail.is_some_and(|tail| {
+				let mut digits = [0; 10];
+				// SAFETY: getpid takes no arguments.
+				let pid = decimal(unsafe { getpid() } as u32, &mut digits);
+				tail.strip_prefix(pid) == Some(b"/cgroup")
+			}) {
+			b"/proc/self/cgroup"
+		} else {
+			name
+		};
+		record_named(call, flags, name, descriptor);
 	} else {
 		record_in(measured, call, result, flags, &[base, b"/", path], detail, opened);
 	}
@@ -1122,7 +1145,7 @@ impl Out {
 /// A possible CPU quota probe includes its caller addresses, after the mask for statx.
 /// A `window` line says the harness measured a call. A partial trace ends in `full`, which
 /// fails a measurement. `descriptors.<pid>` repeats the trace line for each observed descriptor,
-/// followed by a tab and its mount ID and resolved name, or an empty field when unverifiable.
+/// followed by a tab and its inode, device, mount ID, and resolved name, or an empty field when unverifiable.
 extern "C" fn flush() {
 	// SAFETY: written only by the constructor.
 	let out = unsafe { &*OUT.0.get() };
@@ -1157,10 +1180,12 @@ extern "C" fn flush() {
 			};
 			file.record(record);
 			file.put(b"\t");
-			if let Some(mount) = le::<8>(observation, 4) {
-				file.hex(u64::from_le_bytes(mount));
-				file.put(b" ");
-				file.escaped(observation.get(12..).unwrap_or_default());
+			if let Some(path) = observation.get(28..) {
+				for at in [4, 12, 20] {
+					file.hex(u64::from_le_bytes(le(observation, at).unwrap_or_default()));
+					file.put(b" ");
+				}
+				file.escaped(path);
 			}
 			file.put(b"\n");
 		}

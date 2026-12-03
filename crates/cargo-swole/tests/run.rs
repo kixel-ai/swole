@@ -2897,6 +2897,74 @@ fn main() {
 }
 
 #[test]
+fn reuses_only_current_descriptor_inputs() {
+	let repo = scratch("reuse-descriptor-inputs");
+	let cache = scratch("reuse-descriptor-inputs-cache");
+	reader(&repo);
+	let package = repo.join("a");
+	let manifest = package.join("Cargo.toml");
+	let text = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(&manifest, text + "\n[[bench]]\nname = \"more\"\nharness = false\n").unwrap();
+	std::fs::write(package.join("benches/more.rs"), "fn main() {}\n").unwrap();
+	for (dir, contents) in [("current", [2]), ("next", [9])] {
+		std::fs::create_dir(package.join(dir)).unwrap();
+		std::fs::write(package.join(dir).join("input"), contents).unwrap();
+	}
+	std::fs::write(
+		package.join("benches/e.rs"),
+		r#"use std::fs::{self, File};
+use std::io::Read;
+
+fn parallelism() -> usize {
+	std::thread::available_parallelism().unwrap().get()
+}
+
+#[swole::bench(setup = parallelism)]
+fn quota(size: &usize) -> usize {
+	std::hint::black_box(*size)
+}
+
+fn input() -> u8 {
+	let mut file = File::open("current/input").unwrap();
+	if fs::rename("current", "retired").is_ok() {
+		fs::rename("next", "current").unwrap();
+	}
+	let mut value = [0];
+	file.read_exact(&mut value).unwrap();
+	value[0]
+}
+
+#[swole::bench(setup = input)]
+fn replaced(value: &u8) {
+	for i in 0..*value {
+		std::hint::black_box(i);
+	}
+}
+
+fn main() {
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
+	let run = |name: &str, args: &[&str]| reusing(&repo, &cache, "sim", &[], args, &[name]);
+	let quota = "a/benches/e.rs::quota";
+	let (quota_cold, _, _) = run(quota, &[]);
+	let (quota_warm, quota_err, _) = run(quota, &[]);
+	let replaced = "a/benches/e.rs::replaced";
+	let (cold, _, _) = run(replaced, &[]);
+	let (updated, updated_err, report) = run(replaced, &[]);
+	let (fresh, _, fresh_report) = run(replaced, &["--no-cache"]);
+	assert!(
+		reuse_line(&quota_err).starts_with("1 of 1") && reuse_line(&updated_err).starts_with("0 of 1"),
+		"quota:\n{quota_err}\nreplacement:\n{updated_err}"
+	);
+	assert_eq!(quota_warm, quota_cold);
+	assert_ne!(updated, cold);
+	assert_eq!((updated, report), (fresh, fresh_report));
+}
+
+#[test]
 fn descriptor_provenance_overflow_keeps_the_measurement_trace() {
 	let repo = scratch("reuse-provenance-overflow");
 	let cache = scratch("reuse-provenance-overflow-cache");

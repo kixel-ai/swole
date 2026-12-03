@@ -123,10 +123,11 @@ fn cgroup(groups: &str) -> Option<PathBuf> {
 
 fn cgroup_quota(scope: &Path) -> Option<String> {
 	let path = scope.join("cpu.max");
-	if !path.metadata().ok()?.is_file() {
+	let meta = path.metadata().ok()?;
+	if !meta.is_file() {
 		return None;
 	}
-	hash_file(&path).ok().map(|hash| format!("file {hash}"))
+	hash_file(&path).ok().map(|hash| format!("file {hash} {}", meta.size()))
 }
 
 /// Where std's CPU quota probe is linked into this executable.
@@ -557,6 +558,12 @@ impl Reuse {
 					.all(|stack| stack.as_deref().is_some_and(|stack| probe.contains(stack)))
 			})
 		};
+		// Rust's fd stat only sizes the read buffer, and procfs reports zero for this file.
+		if !trace.cgroup_stat_callers.is_empty() && !rust_quota(&trace.cgroup_stat_callers) {
+			return Err(
+				"it read metadata from its cgroup membership descriptor that swole cannot observe again".to_owned(),
+			);
+		}
 		let mut pinned_cgroup = !trace.cgroup_callers.is_empty() && !rust_quota(&trace.cgroup_callers);
 		let mut files = Vec::new();
 		for line in &trace.files {
@@ -804,10 +811,14 @@ enum Look {
 }
 
 impl Entry {
+	/// Whether the call requests metadata from an existing descriptor.
+	pub(crate) fn descriptor_stat(call: &str, flags: i32) -> bool {
+		matches!(call, "fstat" | "fstatat" | "statx") && flags & AT_EMPTY_PATH != 0
+	}
+
 	/// Whether replay needs to check the descriptor this call opened or inspected.
 	pub(crate) fn uses_descriptor(call: &str, flags: i32) -> bool {
-		matches!(call, "open" | "openat" | "fopen" | "opendir" | "fdopendir" | "fstat")
-			|| matches!(call, "fstatat" | "statx") && flags & AT_EMPTY_PATH != 0
+		matches!(call, "open" | "openat" | "fopen" | "opendir" | "fdopendir") || Self::descriptor_stat(call, flags)
 	}
 
 	/// The entry `<call> <errno> <path>` with any trailing target, mode, mask, and flags.
@@ -918,17 +929,18 @@ impl Entry {
 			.ok_or("the benchmark's cgroup hierarchy changed")?;
 		let name = path.file_name().ok_or("the cgroup input has no file name")?;
 		let current = scope.join(name);
-		if self.controllers() {
+		let seen = if self.controllers() {
 			// Rust uses this stat only to check for cgroup v2.
-			return Ok(match std::fs::metadata(current) {
+			match std::fs::metadata(&current) {
 				Ok(_) => "present".to_owned(),
 				Err(e) => format!("error {}", e.raw_os_error().unwrap_or(-1)),
-			});
-		}
-		if !matches!(self.look()?, Look::Contents) {
-			return Err(format!("{} could not be replayed as a quota read", self.path));
-		}
-		let seen = self.observe_path(&current, Look::Quota)?;
+			}
+		} else {
+			if !Self::descriptor_stat(&self.call, self.flags) && !matches!(self.look()?, Look::Contents) {
+				return Err(format!("{} could not be replayed as a quota read", self.path));
+			}
+			self.observe_path(&current, Look::Quota)?
+		};
 		if descriptor.is_some() && !seen.starts_with("error ") {
 			self.check_descriptor(&current, descriptor)?;
 		}
@@ -942,10 +954,7 @@ impl Entry {
 		if !path.is_absolute() || self.path.contains('\u{fffd}') {
 			return Err(format!("{} is a path swole could not resolve", self.path));
 		}
-		if matches!(self.call.as_str(), "fstat" | "fstatat" | "statx")
-			&& self.flags & AT_EMPTY_PATH != 0
-			&& self.path.ends_with(" (deleted)")
-		{
+		if Self::descriptor_stat(&self.call, self.flags) && self.path.ends_with(" (deleted)") {
 			return Err(format!("{} could not be replayed through a path", self.path));
 		}
 		let mut seen = match self.look()? {
@@ -955,7 +964,13 @@ impl Entry {
 		}?;
 		if self.errno == 0 && Self::uses_descriptor(&self.call, self.flags) && !seen.starts_with("error ") {
 			let now = self.check_descriptor(path, descriptor)?;
-			seen += &format!(" {} {}", digest(now.path.as_os_str().as_bytes()), now.mount);
+			seen += &format!(
+				" {} {} {} {}",
+				digest(now.path.as_os_str().as_bytes()),
+				now.inode,
+				now.device,
+				now.mount
+			);
 		}
 		Ok(seen)
 	}
@@ -965,7 +980,7 @@ impl Entry {
 		path: &Path,
 		descriptor: Option<&inputs::Descriptor>,
 	) -> Result<inputs::Descriptor, String> {
-		let fd_stat = matches!(self.call.as_str(), "fstat" | "fstatat" | "statx");
+		let fd_stat = Self::descriptor_stat(&self.call, self.flags);
 		let follow = !fd_stat && self.flags & O_NOFOLLOW == 0;
 		let now =
 			open_target(path, follow).map_err(|e| format!("cannot verify the descriptor for {}: {e}", self.path))?;
@@ -995,7 +1010,7 @@ impl Entry {
 		}
 		match look {
 			Look::Contents | Look::Quota if meta.is_file() => match hash_file(path) {
-				Ok(hash) if matches!(look, Look::Quota) => Ok(format!("file {hash}")),
+				Ok(hash) if matches!(look, Look::Quota) => Ok(format!("file {hash} {}", meta.size())),
 				Ok(hash) => Ok(format!("file {} {} {hash}", meta.dev(), meta.ino())),
 				Err(e) if e.raw_os_error().is_some() => Ok(failed(&e)),
 				Err(e) => Err(read(e)),
@@ -1061,7 +1076,7 @@ impl Entry {
 	}
 }
 
-/// The name and mount of the replay's descriptor, from the same kernel object.
+/// The name and identity of the replay's descriptor, from the same kernel object.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn open_target(path: &Path, follow: bool) -> std::io::Result<inputs::Descriptor> {
 	use std::os::fd::AsRawFd;
@@ -1075,6 +1090,7 @@ fn open_target(path: &Path, follow: bool) -> std::io::Result<inputs::Descriptor>
 		return Err(std::io::Error::other("the open has no replayable path"));
 	}
 	let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
+	let mask = libc::STATX_INO | libc::STATX_MNT_ID_UNIQUE;
 	// SAFETY: fd is live, c"" is NUL-terminated, and stat is a writable Linux statx buffer.
 	let result = unsafe {
 		libc::syscall(
@@ -1082,7 +1098,7 @@ fn open_target(path: &Path, follow: bool) -> std::io::Result<inputs::Descriptor>
 			fd,
 			c"".as_ptr(),
 			libc::AT_EMPTY_PATH,
-			libc::STATX_MNT_ID_UNIQUE,
+			mask,
 			stat.as_mut_ptr(),
 		)
 	};
@@ -1091,11 +1107,15 @@ fn open_target(path: &Path, follow: bool) -> std::io::Result<inputs::Descriptor>
 	}
 	// SAFETY: stat was zeroed and the statx call succeeded.
 	let stat = unsafe { stat.assume_init() };
-	if stat.stx_mask & libc::STATX_MNT_ID_UNIQUE == 0 {
-		return Err(std::io::Error::other("the kernel did not return a unique mount ID"));
+	if stat.stx_mask & mask != mask {
+		return Err(std::io::Error::other(
+			"the kernel did not return an inode and unique mount ID",
+		));
 	}
 	Ok(inputs::Descriptor {
 		path: name,
+		inode: stat.stx_ino,
+		device: u64::from(stat.stx_dev_major) | (u64::from(stat.stx_dev_minor) << 32),
 		mount: stat.stx_mnt_id,
 	})
 }
@@ -1381,6 +1401,7 @@ fn decode(value: &Value) -> Result<Found, String> {
 			descriptors_partial: false,
 			quota_callers: BTreeMap::new(),
 			cgroup_callers: BTreeSet::new(),
+			cgroup_stat_callers: BTreeSet::new(),
 			measured: BTreeSet::new(),
 			window: true,
 			processes: 1,
@@ -1496,6 +1517,7 @@ mod tests {
 		}
 		let stat = entry(&format!("stat 0 {}", controllers(&old).display()));
 		let open = entry(&format!("open 0 {} flags=0x80000", quota(&old).display()));
+		let fd_stat = entry(&format!("fstat 0 {} flags=0x1100", quota(&old).display()));
 		let kept = cgroup_quota(&old).unwrap();
 		assert_eq!(open.observe_scoped(Some(&old), None).unwrap(), kept);
 		#[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -1509,6 +1531,7 @@ mod tests {
 		assert_eq!(stat.observe(None).unwrap(), "error 2");
 		assert_eq!(stat.observe_scoped(Some(&new), None).unwrap(), "present");
 		assert_eq!(open.observe_scoped(Some(&new), None).unwrap(), kept);
+		assert_eq!(fd_stat.observe_scoped(Some(&new), None).unwrap(), kept);
 		std::fs::write(quota(&new), "100000 100000").unwrap();
 		assert_ne!(open.observe_scoped(Some(&new), None).unwrap(), kept);
 		std::fs::remove_file(controllers(&new)).unwrap();
@@ -1585,6 +1608,7 @@ mod tests {
 				descriptors_partial: false,
 				quota_callers: BTreeMap::new(),
 				cgroup_callers: BTreeSet::new(),
+				cgroup_stat_callers: BTreeSet::new(),
 				measured: BTreeSet::new(),
 				window: true,
 				processes: 1,
