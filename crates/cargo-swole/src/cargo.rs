@@ -1044,6 +1044,7 @@ fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result
 }
 
 /// Names that Cargo's files and command-line options explicitly pass to launched programs.
+#[cfg(unix)]
 pub(crate) fn launch_env_keys(
 	dir: &Path,
 	args: &[String],
