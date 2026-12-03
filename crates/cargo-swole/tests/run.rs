@@ -2756,6 +2756,7 @@ fn a_sim_compare_reuses_the_other_sides_count_when_nothing_it_read_differs() {
 	// On an empty cache the base counts under Valgrind and the working tree reuses each count.
 	let (cold, sides, err) = compare(&[]);
 	assert_eq!(sides, ["0 of 3", "3 of 3"], "{err}");
+	assert!(err.contains("3 (no kept result)"), "{err}");
 	assert_eq!(cold, fresh);
 	// A setup fixture that differs, which no build reads, counts its benchmark again at the head
 	// alone, and leaves the base's record as it was.
