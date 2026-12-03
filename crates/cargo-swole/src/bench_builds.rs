@@ -27,6 +27,7 @@ struct Manifest {
 	benchmark_libc: Option<String>,
 	build: BTreeMap<String, Value>,
 	build_env: BTreeMap<String, String>,
+	native_archives: BTreeMap<PathBuf, BTreeMap<String, String>>,
 	executables: Vec<Executable>,
 }
 
@@ -69,7 +70,13 @@ impl Export {
 	pub(crate) fn build(head: &Checkout, args: &[String], host: &Native) -> Result<(Self, Vec<Job>), String> {
 		let (build, inputs) = inputs(head, args)?;
 		let mut locked = args.to_vec();
-		locked.insert(0, "--locked".to_owned());
+		if !args
+			.iter()
+			.take_while(|arg| *arg != "--")
+			.any(|arg| matches!(arg.as_str(), "--locked" | "--frozen"))
+		{
+			locked.insert(0, "--locked".to_owned());
+		}
 		let found = cargo::discover(&head.dir, &Build { args: &locked }, Some(&head.root))?;
 		if found.rustflags != build.flags {
 			return Err("rustflags changed while building the export".to_owned());
@@ -82,6 +89,11 @@ impl Export {
 			let name = variable.split_once('=').map_or(variable.as_str(), |(name, _)| name);
 			build_env.insert(name.to_owned(), env_digest(&head.dir, name)?);
 		}
+		let native_archives = found
+			.native_paths()
+			.iter()
+			.map(|dir| Ok((dir.clone(), archives(&head.dir, dir)?)))
+			.collect::<Result<_, String>>()?;
 		let mut export = Self {
 			manifest: Manifest {
 				schema_version: SCHEMA,
@@ -91,6 +103,7 @@ impl Export {
 				benchmark_libc: None,
 				build: inputs,
 				build_env,
+				native_archives,
 				executables: Vec::new(),
 			},
 			sources: Vec::new(),
@@ -101,6 +114,7 @@ impl Export {
 
 	fn add_targets(&mut self, head: &Checkout, build: &ArtifactBuild, found: &Discovered) -> Result<(), String> {
 		for (index, listed) in found.listed.iter().enumerate() {
+			check_relocatable(&listed.target.executable, &head.root)?;
 			let package = listed
 				.launch
 				.dir
@@ -110,7 +124,7 @@ impl Export {
 				.launch
 				.env
 				.iter()
-				.filter(|(key, _)| key.starts_with("CARGO_PKG_"))
+				.filter(|(key, _)| package_var(key))
 				.map(|(key, value)| (key.clone(), value.clone()))
 				.collect();
 			let executable = Executable {
@@ -214,6 +228,11 @@ pub(crate) fn load(path: &Path, base: &Checkout, args: &[String], host: &Native)
 			return Err(format!("build environment variable {name} differs"));
 		}
 	}
+	for (dir, expected) in &saved.native_archives {
+		if archives(&base.dir, dir)? != *expected {
+			return Err(format!("native archives in {} differ", dir.display()));
+		}
+	}
 	if saved.executables.is_empty() {
 		return Err("manifest lists no benchmark executables".to_owned());
 	}
@@ -272,6 +291,25 @@ fn executable_path(index: usize) -> PathBuf {
 	PathBuf::from(format!("bench-{index}{}", std::env::consts::EXE_SUFFIX))
 }
 
+fn package_var(name: &str) -> bool {
+	matches!(
+		name.strip_prefix("CARGO_PKG_"),
+		Some(
+			"AUTHORS"
+				| "DESCRIPTION"
+				| "HOMEPAGE" | "LICENSE"
+				| "LICENSE_FILE"
+				| "NAME" | "README"
+				| "REPOSITORY"
+				| "RUST_VERSION"
+				| "VERSION" | "VERSION_MAJOR"
+				| "VERSION_MINOR"
+				| "VERSION_PATCH"
+				| "VERSION_PRE"
+		)
+	)
+}
+
 impl Executable {
 	fn launch(&self, build: &ArtifactBuild, repo: &Path) -> Result<Launch, String> {
 		if !build
@@ -291,7 +329,7 @@ impl Executable {
 		}
 		let mut env = build.launch.clone();
 		for (key, value) in &self.package_env {
-			if !key.starts_with("CARGO_PKG_") {
+			if !package_var(key) {
 				return Err(format!("unexpected package variable {key:?}"));
 			}
 			env.insert(key.clone(), value.clone());
@@ -328,12 +366,55 @@ impl Executable {
 	}
 }
 
+fn check_relocatable(executable: &Path, checkout: &Path) -> Result<(), String> {
+	use object::{Object as _, ObjectSection as _, SectionKind};
+	let map_error = |err: &dyn std::fmt::Display| format!("cannot inspect {}: {err}", executable.display());
+	let file = fs::File::open(executable).map_err(|e| map_error(&e))?;
+	let cache = object::read::ReadCache::new(file);
+	let image = object::File::parse(&cache).map_err(|e| map_error(&e))?;
+	let root = checkout.as_os_str().as_encoded_bytes();
+	// Debug information can mention the checkout without using it to find files at runtime.
+	for section in image.sections().filter(|section| {
+		matches!(
+			section.kind(),
+			SectionKind::Data | SectionKind::ReadOnlyData | SectionKind::ReadOnlyString
+		)
+	}) {
+		let data = section.data().map_err(|e| map_error(&e))?;
+		if data.windows(root.len()).any(|window| window == root) {
+			return Err(format!(
+				"{} embeds the temporary checkout path in its data: locate fixtures relative to the package directory or read CARGO_MANIFEST_DIR at runtime",
+				executable.display()
+			));
+		}
+	}
+	Ok(())
+}
+
+fn archives(cwd: &Path, dir: &Path) -> Result<BTreeMap<String, String>, String> {
+	let read = fs::read_dir(dir).map_err(|e| format!("cannot read native library directory {}: {e}", dir.display()))?;
+	let mut files = BTreeMap::new();
+	for entry in read {
+		let entry = entry.map_err(|e| format!("cannot read a file in {}: {e}", dir.display()))?;
+		let path = entry.path();
+		if path.extension().is_some_and(|ext| ext == "a") && path.is_file() {
+			let name = entry
+				.file_name()
+				.into_string()
+				.map_err(|_| "native archive name is not UTF-8")?;
+			files.insert(name, file_digest(cwd, &path)?);
+		}
+	}
+	Ok(files)
+}
+
 fn inputs(checkout: &Checkout, args: &[String]) -> Result<(ArtifactBuild, BTreeMap<String, Value>), String> {
 	let build = cargo::artifact_build(&checkout.dir, args, &checkout.root, &checkout.source)?;
 	let root = checkout.root.to_str().ok_or("checkout path is not UTF-8")?;
 	let portable = |value: &str| value.replace(root, "${checkout}");
 	let mut selection = Vec::new();
 	let mut profile = "bench";
+	let args = crate::compare::normalize_selectors(args)?;
 	let mut rest = args.iter();
 	while let Some(arg) = rest.next() {
 		if arg.starts_with("--target-dir=") || matches!(arg.as_str(), "--locked" | "--frozen") {
@@ -370,6 +451,10 @@ fn inputs(checkout: &Checkout, args: &[String]) -> Result<(ArtifactBuild, BTreeM
 	let mut fields = BTreeMap::new();
 	for (key, value) in [
 		("Cargo selectors", json!(selection)),
+		(
+			"invocation directory",
+			json!(checkout.dir.strip_prefix(&checkout.root).map_err(|e| e.to_string())?),
+		),
 		("profile", json!(profile)),
 		(
 			"target/toolchain",
@@ -500,4 +585,17 @@ fn digest(dir: &Path, bytes: &[u8]) -> Result<String, String> {
 fn absolute(path: &Path) -> Result<PathBuf, String> {
 	path.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn rejects_a_checkout_path_embedded_in_executable_data() {
+		let path = std::hint::black_box(env!("CARGO_MANIFEST_DIR"));
+		let executable = std::env::current_exe().unwrap();
+		let error = check_relocatable(&executable, Path::new(path)).unwrap_err();
+		assert!(error.contains("embeds the temporary checkout path"), "{error}");
+	}
 }

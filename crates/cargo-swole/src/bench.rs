@@ -126,6 +126,13 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		.as_ref()
 		.map(|_| Checkout::export(options))
 		.transpose()?;
+	if let Some(path) = &options.save_builds {
+		match std::fs::symlink_metadata(path) {
+			Ok(_) => return Err(format!("build artifact path {} already exists", path.display())),
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+			Err(err) => return Err(format!("cannot check build artifact path {}: {err}", path.display())),
+		}
+	}
 	// Probed before anything builds, so the run says first what it can measure.
 	let mut native = Native::probe(Mode::Bench)?;
 	eprint!("{}", crate::indent(&native.host.describe()));
@@ -326,6 +333,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			reuse_failed.set(true);
 		}
 	};
+	let failed_side = |side| move |_: &String| failed_base(matches!(side, Which::Base));
 	let mut coin = Coin::seeded();
 	let mut times = BTreeMap::new();
 	// Each benchmark's other measures, by side: the base's, then the head's.
@@ -518,7 +526,18 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 								threaded: timed_threaded[i],
 							},
 							&dir.join(side.name()),
-						)?;
+						)
+						.inspect_err(failed_side(side))?;
+						if matches!(side, Which::Base)
+							&& let Some(artifact) = &loaded
+							&& count_libc != artifact.libc
+						{
+							failed_base(true);
+							return Err(format!(
+								"{name} mapped libc {count_libc:?} during counting, expected {:?}",
+								artifact.libc
+							));
+						}
 						libcs.push((format!("{name} ({} counters)", side.name()), count_libc));
 						if counted.every_thread {
 							threaded.insert(name.clone());
@@ -542,7 +561,8 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 						},
 						declared[i],
 						&dir.join(side.name()),
-					)?
+					)
+					.inspect_err(failed_side(side))?
 					.allocs
 				{
 					measures.extend(allocs);
@@ -559,7 +579,8 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 						iterations: time.iterations,
 						call: time.nanos,
 					};
-					measures.extend(trace(job, how, &dir.join(side.name()).join("trace"))?);
+					measures
+						.extend(trace(job, how, &dir.join(side.name()).join("trace")).inspect_err(failed_side(side))?);
 				}
 				// What derives from the side's time and counts, per what each of its calls processes.
 				if let Some(throughput) = declared[i] {
@@ -602,7 +623,8 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 					call: calls.0.nanos,
 				};
 				// The head's only once the base's can be compared with it.
-				if let Some(base) = profile(base, how, &dir.join("base").join("profile"))?
+				if let Some(base) =
+					profile(base, how, &dir.join("base").join("profile")).inspect_err(failed_side(Which::Base))?
 					&& let Some(head) = profile(
 						head,
 						Profiling {

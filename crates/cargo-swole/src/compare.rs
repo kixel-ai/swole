@@ -430,6 +430,21 @@ fn parse(args: &[String]) -> Result<Vec<Arg>, String> {
 	Ok(out)
 }
 
+/// Spells selectors the same way for exports with and without a paired base.
+pub(crate) fn normalize_selectors(args: &[String]) -> Result<Vec<String>, String> {
+	let mut normalized = Vec::new();
+	for arg in parse(args)? {
+		match arg {
+			Arg::Package(name) => normalized.extend(["-p".to_owned(), name]),
+			Arg::Bench(name) => normalized.extend(["--bench".to_owned(), name]),
+			Arg::Exclude(name) => normalized.extend(["--exclude".to_owned(), name]),
+			Arg::Features(names) => normalized.extend(["--features".to_owned(), names.join(",")]),
+			Arg::Other(arg) => normalized.push(arg),
+		}
+	}
+	Ok(normalized)
+}
+
 /// What one side builds: the Cargo args, or none when it has nothing they select, and what of
 /// the selection it lacks.
 struct Selection {

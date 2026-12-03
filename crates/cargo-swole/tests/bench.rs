@@ -918,6 +918,19 @@ fn reuses_a_clean_commits_linked_benchmarks_with_its_package_fixtures() {
 	)
 	.unwrap();
 	fs::write(consumer.join("fixture"), "2").unwrap();
+	let native = dir.join("native");
+	fs::create_dir(&native).unwrap();
+	let archive = native.join("libfixture.a");
+	fs::write(&archive, b"!<arch>\n").unwrap();
+	fs::write(
+		consumer.join("build.rs"),
+		r#"fn main() {
+    println!("cargo:rerun-if-env-changed=NATIVE_FIXTURE_DIR");
+    println!("cargo:rustc-link-search=native={}", std::env::var("NATIVE_FIXTURE_DIR").unwrap());
+}
+"#,
+	)
+	.unwrap();
 	fs::write(
 		consumer.join("benches/fixture.rs"),
 		r#"
@@ -966,7 +979,7 @@ fn main() { swole::main(); }
 	let artifact = dir.join("builds");
 	let report = dir.join("report.json");
 	let artifact_path = artifact.to_str().unwrap();
-	let run = |args: &[&str], selectors: &[&str], flags: &str| {
+	let run_at = |cwd: &Path, args: &[&str], selectors: &[&str], flags: &str| {
 		Command::new(env!("CARGO_BIN_EXE_swole"))
 			.arg("bench")
 			.args(args)
@@ -974,15 +987,18 @@ fn main() { swole::main(); }
 			.arg(&report)
 			.arg("--")
 			.args(selectors)
-			.current_dir(&repo)
+			.current_dir(cwd)
 			.env("XDG_CACHE_HOME", dir.join("cache"))
 			.env("CARGO_TARGET_DIR", dir.join("target"))
 			.env("CARGO_NET_OFFLINE", "true")
+			.env("CARGO_PKG_FIXTURE_PRIVATE", "external-env-value")
+			.env("NATIVE_FIXTURE_DIR", &native)
 			.env_remove("CARGO_ENCODED_RUSTFLAGS")
 			.env("RUSTFLAGS", flags)
 			.output()
 			.unwrap()
 	};
+	let run = |args: &[&str], selectors: &[&str], flags: &str| run_at(&repo, args, selectors, flags);
 	let save = ["--save-builds", artifact_path];
 	let selectors = ["-p", "consumer", "--bench", "fixture"];
 	// Even an ignored config at the invocation directory must stay out of the export.
@@ -992,10 +1008,18 @@ fn main() { swole::main(); }
 		"[target.'cfg(all())']\nrunner = ['ignored-runner']\n",
 	)
 	.unwrap();
-	succeeded(&run(&save, &selectors, ""));
+	succeeded(&run(&save, &["--locked", "-p", "consumer", "--bench=fixture"], ""));
 	fs::remove_file(repo.join(".cargo/config.toml")).unwrap();
+	let exists = run(&save, &selectors, "");
+	let stderr = String::from_utf8_lossy(&exists.stderr);
+	assert!(
+		!exists.status.success() && stderr.contains("already exists"),
+		"{stderr}"
+	);
+	assert!(!stderr.contains("building benchmarks in"), "{stderr}");
 	let manifest_path = artifact.join("manifest.json");
 	let original = fs::read(&manifest_path).unwrap();
+	assert!(!String::from_utf8_lossy(&original).contains("external-env-value"));
 	let manifest: Value = serde_json::from_slice(&original).unwrap();
 	assert_eq!(manifest["commit"], base);
 	let exe = artifact.join(manifest["executables"][0]["path"].as_str().unwrap());
@@ -1035,6 +1059,13 @@ fn main() { swole::main(); }
 		);
 		assert_eq!(stderr.matches("building benchmarks in").count(), 2, "{stderr}");
 	};
+	let subdir = run_at(&consumer, &reuse, &selectors, "");
+	succeeded(&subdir);
+	let stderr = String::from_utf8_lossy(&subdir.stderr);
+	assert!(stderr.contains("invocation directory differs"), "{stderr}");
+	fs::write(&archive, b"changed archive").unwrap();
+	fallback("native archives", &selectors, "");
+	fs::write(&archive, b"!<arch>\n").unwrap();
 	for (field, value, reason) in [
 		("commit", serde_json::json!("deadbeef"), "manifest commit"),
 		("harness", serde_json::json!("0.0.0"), "harness version"),

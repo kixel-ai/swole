@@ -676,11 +676,13 @@ Use `swole bench --save-builds <dir>` on a clean commit to save its linked bench
 new directory. It builds in a separate checkout of `HEAD` with the tracked `Cargo.lock`. You can
 also save the head of a paired run. Keep the directory together when uploading it as a CI artifact.
 Exported builds need their path dependencies inside the repository and their runtime fixtures
-available from the package directory on the runner.
+available from the package directory on the runner. Use package-relative paths or read
+`CARGO_MANIFEST_DIR` at runtime. Export refuses data that embeds the temporary checkout's path.
 
 On a later runner, pass that directory to `swole bench <base> --base-builds <dir>` with the same
 Cargo selectors. The runner checks the commit, build configuration, toolchain, resolved CPU and
-target features, harness version, host compatibility, and executable digests. It still checks out
+target features, harness version, host compatibility, external native archives reported by Cargo's
+build scripts, and executable digests. It still checks out
 `<base>` and launches each base benchmark from that checkout's package directory, then measures
 both sides live. If validation or launch fails, it logs the reason and builds the base normally.
 **Only point `--base-builds` at trusted build artifacts. Swole executes binaries from the directory.**

@@ -807,6 +807,11 @@ impl Discovered {
 		&self.read.env
 	}
 
+	/// Native library directories belonging to the host rather than the checkout or build.
+	pub(crate) fn native_paths(&self) -> &BTreeSet<PathBuf> {
+		&self.read.native_paths
+	}
+
 	/// One runnable job per listed benchmark.
 	pub(crate) fn jobs(self) -> Vec<Job> {
 		let mut jobs = Vec::new();
@@ -1523,6 +1528,7 @@ fn build(dir: &Path, args: &[String], workspace: &Path, export_root: Option<&Pat
 	let mut child = cargo.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
 	let stdout = child.stdout.take().expect("stdout is piped");
 	let mut units = inputs::Units::default();
+	let mut native_paths = BTreeSet::new();
 	let built = (|| {
 		let mut targets = Vec::new();
 		for line in BufReader::new(stdout).lines() {
@@ -1531,6 +1537,9 @@ fn build(dir: &Path, args: &[String], workspace: &Path, export_root: Option<&Pat
 				serde_json::from_str(&line).map_err(|e| format!("cargo printed a line not JSON ({e}): {line}"))?;
 			if let Some(root) = export_root {
 				check_package(&message, root)?;
+				if message["reason"] == "build-script-executed" {
+					record_native_paths(&message, dir, root, &mut native_paths)?;
+				}
 			}
 			units.note(&message)?;
 			if let Some(target) = bench(&message)? {
@@ -1574,6 +1583,7 @@ fn build(dir: &Path, args: &[String], workspace: &Path, export_root: Option<&Pat
 	let read = Read {
 		env: units.env(&env, &reruns)?,
 		owned: units.outputs(),
+		native_paths,
 	};
 	let built = built
 		.into_iter()
@@ -1621,6 +1631,34 @@ fn check_package(message: &Value, root: &Path) -> Result<(), String> {
 			.map_err(|e| format!("cannot resolve {manifest}: {e}"))?;
 		if !resolved.starts_with(root) {
 			return Err(format!("path dependency {manifest} is outside the checkout"));
+		}
+	}
+	Ok(())
+}
+
+fn record_native_paths(message: &Value, dir: &Path, root: &Path, paths: &mut BTreeSet<PathBuf>) -> Result<(), String> {
+	let out = message["out_dir"]
+		.as_str()
+		.ok_or("cargo reported a build script without OUT_DIR")?;
+	let out = Path::new(out)
+		.canonicalize()
+		.map_err(|e| format!("cannot resolve {out}: {e}"))?;
+	let linked = message["linked_paths"]
+		.as_array()
+		.ok_or("cargo reported a build script without linked paths")?;
+	for entry in linked {
+		let entry = entry.as_str().ok_or("cargo reported a non-string link path")?;
+		let path = match entry.split_once('=') {
+			Some(("native" | "all", path)) => path,
+			Some(("dependency" | "crate" | "framework", _)) => continue,
+			_ => entry,
+		};
+		let path = dir.join(path);
+		let resolved = path
+			.canonicalize()
+			.map_err(|e| format!("cannot resolve link path {}: {e}", path.display()))?;
+		if !resolved.starts_with(root) && !resolved.starts_with(&out) {
+			paths.insert(path);
 		}
 	}
 	Ok(())
@@ -1674,6 +1712,8 @@ struct Read {
 	/// workspace's root, whichever directory swole runs in, and what [`inputs::Units::outputs`]
 	/// names.
 	owned: BTreeSet<PathBuf>,
+	/// External native library directories reported by Cargo's build scripts during an export.
+	native_paths: BTreeSet<PathBuf>,
 }
 
 /// What `target` is written with and the benchmarks it runs, as it names them when nothing
