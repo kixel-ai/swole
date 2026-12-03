@@ -1,6 +1,13 @@
 //! `swole test` end to end, on a fixture workspace whose tests hang, crash, fail, and leak state.
 
 mod common;
+#[cfg(all(
+	target_os = "linux",
+	target_env = "gnu",
+	any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[path = "common/mbx.rs"]
+mod mbx;
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -181,7 +188,8 @@ fn swole(dir: &Path, args: &[&str]) -> Command {
 	installed(Path::new(env!("CARGO_BIN_EXE_swole")), dir, &flags)
 }
 
-/// `swole test` run from `program`, a copy of swole.
+/// `swole test` run from `program`, a copy of swole, with a test cache of the fixture's own and
+/// no remote one.
 fn installed(program: &Path, dir: &Path, args: &[&str]) -> Command {
 	let mut command = Command::new(program);
 	command
@@ -189,6 +197,8 @@ fn installed(program: &Path, dir: &Path, args: &[&str]) -> Command {
 		.args(args)
 		.current_dir(dir)
 		.env("MBX_SCHED_DISABLE", "1")
+		.env("XDG_CACHE_HOME", dir.join("target/swole-cache"))
+		.env("MBX_REMOTE_URL", "")
 		.env_remove("CARGO_TARGET_DIR");
 	command
 }
@@ -925,5 +935,152 @@ mod isolation {{
 		let after = std::fs::metadata(dir.join("fixture")).unwrap();
 		assert_eq!(after.permissions(), before.permissions());
 		assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+	}
+
+	/// Each of the cache fixture's tests reads the workspace differently: a file's contents, a
+	/// path's absence, and a directory's entries.
+	const CACHED: &str = r#"
+#[cfg(test)]
+mod cached {
+	fn dir() -> std::path::PathBuf {
+		std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("fixtures")
+	}
+	#[test] fn reads_a_file() { assert_eq!(std::fs::read_to_string(dir().join("data")).unwrap(), "1"); }
+	#[test] fn checks_an_absent_path() { assert!(!dir().join("flag").exists()); }
+	#[test] fn lists_a_directory() { assert_eq!(std::fs::read_dir(dir().join("list")).unwrap().count(), 1); }
+	#[test] fn counts_cores() { assert!(std::thread::available_parallelism().unwrap().get() >= 1); }
+	#[test] #[ignore] fn ignored() {}
+}
+"#;
+
+	fn cached_fixture(name: &str) -> Scratch {
+		let dir = fixture(name, CACHED);
+		std::fs::create_dir_all(dir.join("fixtures/list")).unwrap();
+		std::fs::write(dir.join("fixtures/data"), "1").unwrap();
+		std::fs::write(dir.join("fixtures/list/one"), "").unwrap();
+		dir
+	}
+
+	const REPLAYED: &str = "1 of 1 batch passed before with the same inputs";
+
+	#[test]
+	fn caches_passing_batches_across_checkouts_until_an_input_changes() {
+		let server = mbx::serve();
+		let dir = cached_fixture("swole-test-cache");
+		let run = |dir: &Path, args: &[&str]| {
+			let mut flags = vec!["--no-clippy", "--jobs", "1"];
+			flags.extend(args);
+			flags.push("cached::");
+			let out = strict(dir, &flags)
+				.env("MBX_REMOTE_URL", &server.url)
+				.env("MBX_REMOTE_NAMESPACE", "fx")
+				.env("MBX_REMOTE_TRUST_WRITES", "true")
+				.env_remove("MBX_REMOTE_TOKEN")
+				.env_remove("MBX_REMOTE_TOKEN_FILE")
+				.env("MBX_REMOTE_MODE", "read-write")
+				.output()
+				.unwrap();
+			(out.status.success(), text(&out))
+		};
+		let results = || server.state.lock().unwrap().results();
+		let (passed, report) = run(&dir, &[]);
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			// The sandbox's own test covers a host without it; nothing here runs cached.
+			return;
+		}
+		assert!(
+			passed && report.contains("4 passed, 0 failed, 1 ignored") && !report.contains("replayed"),
+			"{report}"
+		);
+		assert_eq!(results(), 1, "{report}");
+		let (passed, report) = run(&dir, &[]);
+		assert!(
+			passed && report.contains(REPLAYED) && report.contains("4 passed, 0 failed, 1 ignored"),
+			"{report}"
+		);
+
+		// Another checkout at another path, with a cache of its own, finds the pass remotely: its
+		// build remapped the checkout's path, so it built the same binary.
+		let other = cached_fixture("swole-test-cache-other");
+		let (passed, report) = run(&other, &[]);
+		assert!(passed && report.contains(REPLAYED), "{report}");
+		assert_eq!(results(), 1);
+
+		// An edited file, a path that appeared, and a new directory entry each run the batch again,
+		// whose test then fails, so nothing is recorded; restoring each replays the pass.
+		// Each path either holds a file the test reads, edited, or is one that appears.
+		for (path, edited) in [
+			("fixtures/data", true),
+			("fixtures/flag", false),
+			("fixtures/list/two", false),
+		] {
+			let path = other.join(path);
+			std::fs::write(&path, "2").unwrap();
+			let (passed, report) = run(&other, &[]);
+			assert!(
+				!passed && report.contains("1 failed") && !report.contains("replayed"),
+				"{report}"
+			);
+			match edited {
+				true => std::fs::write(&path, "1").unwrap(),
+				false => std::fs::remove_file(&path).unwrap(),
+			}
+			let (passed, report) = run(&other, &[]);
+			assert!(passed && report.contains(REPLAYED), "{report}");
+		}
+		assert_eq!(results(), 1);
+
+		// A stricter timeout is another key, recorded apart.
+		let (passed, report) = run(&other, &["--timeout", "30s"]);
+		assert!(passed && !report.contains("replayed"), "{report}");
+		assert_eq!(results(), 2);
+
+		// Runs whose results the host can move neither replay nor record.
+		let writes = || server.state.lock().unwrap().requests.len();
+		let before = writes();
+		for args in [
+			&["--no-cache"][..],
+			&["--no-sandbox"],
+			&["--real-time"],
+			&["--shuffle", "1"],
+		] {
+			let (passed, report) = run(&other, args);
+			assert!(passed && !report.contains("replayed"), "{args:?}: {report}");
+		}
+		assert_eq!(writes(), before);
+	}
+
+	#[test]
+	fn refuses_a_binary_holding_the_checkouts_path() {
+		let dir = fixture(
+			"swole-test-cache-path",
+			r#"
+#[cfg(test)]
+mod embeds {
+	#[test] fn compiled_in() { assert!(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).is_dir()); }
+}
+"#,
+		);
+		let out = strict(&dir, &["--no-clippy", "embeds::"]).output().unwrap();
+		let report = text(&out);
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(
+			!out.status.success() && report.contains("holds the checkout's path"),
+			"{report}"
+		);
+		let out = strict(&dir, &["--no-clippy", "--no-cache", "embeds::"])
+			.output()
+			.unwrap();
+		assert!(
+			out.status.success() && text(&out).contains("1 passed"),
+			"{}",
+			text(&out)
+		);
 	}
 }

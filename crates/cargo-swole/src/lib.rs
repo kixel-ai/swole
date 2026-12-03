@@ -50,6 +50,7 @@ mod fingerprint;
 mod heap;
 mod inputs;
 mod inspect;
+mod mbx;
 mod metrics;
 mod noise;
 #[cfg_attr(

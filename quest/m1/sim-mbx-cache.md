@@ -14,7 +14,7 @@ Decided 2026-11-28 (maintainer, `/quest-plan`):
 
 Recommendations for the implementer:
 
-- Reuse the shared `mbx-cache` v1 HTTP client built for [swole test caching](/quest/m1/test/mbx-cache.md) (`MBX_REMOTE_URL`, `MBX_REMOTE_TOKEN_FILE`, `MBX_REMOTE_NAMESPACE`, `MBX_HTTP_RETRIES`, `MBX_REMOTE_TRUST_WRITES`, failing soft on unreachable Tailscale peers).
+- Reuse the shared `mbx-cache` v1 HTTP client `swole test`'s cache built, `mbx::Remote` in `crates/cargo-swole/src/mbx.rs`, which reads mbx's own remote settings (`mbx settings get`, which folds in `MBX_REMOTE_URL`, `MBX_REMOTE_TOKEN_FILE`, `MBX_REMOTE_NAMESPACE`, `MBX_HTTP_RETRIES` and `MBX_REMOTE_TRUST_WRITES`), publishes only where `remote.trust_writes` is set, and fails soft on unreachable Tailscale peers; `crates/cargo-swole/tests/common/mbx.rs` is its in-process mock server.
 - Store exact counts, all 13 simulated events, estimated cycles, and Callgrind per-function attribution in the cached action result so remote hits satisfy `swole sim`, `swole sim <base>`, `--out`, and `--report` without invoking Valgrind.
 - Index commit/package-level exact `sim` candidate manifests in two stages (matching `mbx`'s manifest model so a fresh worktree can discover candidates before building or tracing):
   1. Pre-run primary manifest key (computable without building or tracing): `blake3("swole-sim-pkg-v1" || package_source_closure || lockfile || toolchain_id || normalized_effective_rustflags || linker || profile || resolved_features || sim_host_fingerprint)`, normalizing the local workspace source path inside `--remap-path-prefix=<workspace>=<dest>` (while preserving destination and flag order) so different checkout paths share the same key.
@@ -23,5 +23,8 @@ Recommendations for the implementer:
 
 ## Required
 
-- [Cross-host content-addressed test-result caching via mbx-cache](/quest/m1/test/mbx-cache.md) - provides the shared `mbx-cache` v1 HTTP client and manifest schema
 - [Include external regular setup file contents in exact sim series](/quest/m1/sim-external-file-contents.md) - defines external regular fixture digests that remote candidates must revalidate locally before serving an exact hit
+
+## Related
+
+- [Pre-build package manifests for swole test](/quest/m1/test/mbx-cache.md) - its package-manifest key mirrors this quest's pre-run key

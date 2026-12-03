@@ -355,6 +355,93 @@ pub(crate) fn rustflags(
 	})
 }
 
+/// Adds `flags` to the rustflags every target of a `cargo test` of `args` in `dir` builds with,
+/// joining whichever source Cargo takes them from without collapsing them into one set, as
+/// [`rustflags`] does for a fingerprint: the environment's, then the configuration's, through a
+/// `--config` Cargo merges or joins with the configured keys rather than one that shadows them.
+///
+/// Returns the `CARGO_ENCODED_RUSTFLAGS` it set, which Cargo also hands each test it launches,
+/// where the caller's own belongs.
+pub(crate) fn add_rustflags(
+	cargo: &mut Command,
+	dir: &Path,
+	args: &[String],
+	env: &BTreeMap<String, String>,
+	flags: &[String],
+) -> Result<Option<String>, String> {
+	let split = |text: &str, sep: char| -> Vec<String> {
+		text.split(sep)
+			.map(|flag| if sep == ' ' { flag.trim() } else { flag })
+			.filter(|flag| !flag.is_empty())
+			.map(str::to_owned)
+			.collect()
+	};
+	let mut set = |existing: Vec<String>| {
+		let value = [existing, flags.to_vec()].concat().join("\x1f");
+		cargo.env("CARGO_ENCODED_RUSTFLAGS", &value);
+		Ok(Some(value))
+	};
+	// Cargo's order: the first of these that is set is the only one it reads.
+	if let Some(existing) = env.get("CARGO_ENCODED_RUSTFLAGS") {
+		return set(split(existing, '\x1f'));
+	}
+	if let Some(existing) = env.get("RUSTFLAGS") {
+		return set(split(existing, ' '));
+	}
+	let config = config(dir, args, env)?;
+	let sources = || config.files.iter().chain(&config.cli);
+	let target = env
+		.keys()
+		.any(|name| name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS"))
+		|| sources().any(|source| sets_per(&source.table, "target", "rustflags"));
+	// The variable overrides every file's `build.rustflags`.
+	let build = match env.get("CARGO_BUILD_RUSTFLAGS") {
+		Some(_) => Some("the environment's CARGO_BUILD_RUSTFLAGS".to_owned()),
+		None => sources()
+			.filter(|source| {
+				source
+					.table
+					.get("build")
+					.is_some_and(|build| build.get("rustflags").is_some())
+			})
+			.map(|source| source.name.clone())
+			.next_back(),
+	};
+	if let Some(build) = &build {
+		if target {
+			return Err(format!(
+				"{build} sets build.rustflags and Cargo's configuration also sets a target's, so swole cannot tell which \
+				 a target builds with to add its path remap to: set one, or pass --no-cache"
+			));
+		}
+		if let Some(existing) = env.get("CARGO_BUILD_RUSTFLAGS") {
+			return set(split(existing, ' '));
+		}
+		if let Some(source) = sources().find(|source| {
+			source
+				.table
+				.get("build")
+				.and_then(|build| build.get("rustflags"))
+				.is_some_and(toml::Value::is_str)
+		}) {
+			return Err(format!(
+				"{} sets build.rustflags as a string, which Cargo merges with no list such as swole's path remap: \
+				 write it as an array, or pass --no-cache",
+				source.name
+			));
+		}
+	}
+	let list = toml::Value::Array(flags.iter().map(|flag| toml::Value::from(flag.as_str())).collect());
+	// Every target key that matches joins this one, where one would shadow `build.rustflags`.
+	let key = if target {
+		"target.'cfg(all())'.rustflags"
+	} else {
+		"build.rustflags"
+	};
+	cargo.arg("--config").arg(format!("{key}={list}"));
+	Ok(None)
+}
+
 /// What Cargo gave the probe's build script for one target of a build.
 #[derive(Debug, PartialEq)]
 struct Probed {
