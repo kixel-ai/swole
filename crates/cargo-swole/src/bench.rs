@@ -1136,7 +1136,10 @@ fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_threa
 /// job keeps the name its harness answers to.
 fn by_name(jobs: Vec<Job>) -> BTreeMap<String, Job> {
 	jobs.into_iter()
-		.map(|job| (cargo::key(job.expect.as_deref().expect("a Cargo job names its benchmark")), job))
+		.map(|job| {
+			let name = job.expect.as_deref().expect("a Cargo job names its benchmark");
+			(cargo::key(name), job)
+		})
 		.collect()
 }
 
