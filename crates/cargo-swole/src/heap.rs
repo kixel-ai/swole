@@ -413,6 +413,7 @@ mod tests {
 			padded: false,
 			linked: false,
 			cpus: None,
+			one_cpu: false,
 		};
 		let record = "echo 'swole allocs bypassed fixture'";
 		for (command, reason) in [
