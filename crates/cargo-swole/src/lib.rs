@@ -812,16 +812,21 @@ fn resolve_valgrind_lib(command: &mut Command) -> Result<(), String> {
 
 /// swole's directory in the user's cache, created when missing, as a canonical path.
 pub(crate) fn cache() -> Result<PathBuf, String> {
-	let cache = std::env::var_os("XDG_CACHE_HOME")
+	let cache = match std::env::var_os("XDG_CACHE_HOME")
 		.or_else(|| cfg!(windows).then(|| std::env::var_os("LOCALAPPDATA")).flatten())
 		.map(PathBuf::from)
 		.or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".cache")))
-		.ok_or(if cfg!(windows) {
-			"none of XDG_CACHE_HOME, LOCALAPPDATA, or HOME is set, so swole's cache has nowhere to go"
-		} else {
-			"neither XDG_CACHE_HOME nor HOME is set, so swole's cache has nowhere to go"
-		})?
-		.join("swole");
+	{
+		Some(cache) => cache,
+		// An account run without a profile, as `runas /noprofile` does, may set none of them: the
+		// directory captures go in, its `TEMP` once only it and the system can replace that.
+		#[cfg(windows)]
+		None => windows::capture_parent()
+			.map_err(|e| format!("none of XDG_CACHE_HOME, LOCALAPPDATA, or HOME is set, and {e}"))?,
+		#[cfg(not(windows))]
+		None => return Err("neither XDG_CACHE_HOME nor HOME is set, so swole's cache has nowhere to go".to_owned()),
+	}
+	.join("swole");
 	std::fs::create_dir_all(&cache).map_err(|e| format!("cannot create {}: {e}", cache.display()))?;
 	let canonical = cache
 		.canonicalize()

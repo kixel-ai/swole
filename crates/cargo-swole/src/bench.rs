@@ -705,14 +705,14 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 		// Held to the total's own mean, which the samples left out pull below their least.
 		measure.spread = Some((per(least).min(measure.value), per(most).max(measure.value)));
 	}
-	measures.extend(crate::diagnose::kernel_share(pairs));
 	// Windows charges CPU time a whole clock tick at a time, so a sample may show one more or one
-	// fewer than it used, and how busy it kept the CPUs is not known.
-	if total.windows.is_some() {
-		windows = None;
+	// fewer than it used, and neither how it split between user and kernel nor how busy it kept
+	// the CPUs is known.
+	if total.windows.is_none() {
+		measures.extend(crate::diagnose::kernel_share(pairs));
+		// Over the harness's own wall clock, which none of swole's requests and replies add to.
+		measures.extend(windows.and_then(crate::diagnose::busy));
 	}
-	// Over the harness's own wall clock, which none of swole's requests and replies add to.
-	measures.extend(windows.and_then(crate::diagnose::busy));
 	Some(measures)
 }
 
@@ -2325,7 +2325,7 @@ mod tests {
 	}
 
 	#[test]
-	fn leaves_out_how_busy_windows_kept_the_cpus() {
+	fn leaves_out_how_windows_split_and_kept_the_cpus_busy() {
 		let sample = |windows| Sample {
 			nanos: 1,
 			wall: Duration::from_millis(1),
@@ -2337,11 +2337,14 @@ mod tests {
 			window: Some(Duration::from_millis(16)),
 			recorded: Vec::new(),
 		};
-		let busy = |samples: &[Sample]| usage(samples.iter(), 1).unwrap().iter().any(|m| m.name == "CPUs busy");
-		// A sample a tick long may be charged two, which would say two CPUs were busy.
-		assert!(!busy(&[sample(Some((0, 0)))]));
-		// getrusage's accounting splits its tick by what ran, so a sample's share resolves.
-		assert!(busy(&[sample(None)]));
+		let has = |samples: &[Sample], name: &str| usage(samples.iter(), 1).unwrap().iter().any(|m| m.name == name);
+		for name in ["CPUs busy", "kernel time share"] {
+			// A sample a tick long may be charged two, which would say two CPUs were busy, or all
+			// of a tick to the kernel that the benchmark mostly ran in user space.
+			assert!(!has(&[sample(Some((0, 0)))], name), "{name}");
+			// getrusage's accounting splits its tick by what ran, so a sample's share resolves.
+			assert!(has(&[sample(None)], name), "{name}");
+		}
 	}
 
 	#[test]

@@ -711,7 +711,8 @@ Windows `bench` keeps the Cargo environments it captures in an owner-only direct
 profile; an account run without a profile, as under `runas /noprofile`, uses `TEMP` instead.
 Either fails unless only that account, Administrators, SYSTEM, and TrustedInstaller can replace
 it or any directory holding it, or make it a mount point. A base whose harness predates Windows
-support names its benchmarks' files with `\`, which `bench` pairs as `/`.
+support names its benchmarks' files with `\`, which `bench` pairs and `--benchmarks` selects as
+`/`; two benchmarks on one side whose names differ only by that separator fail the run.
 
 ### Functions
 
@@ -943,8 +944,8 @@ does, each where the run took what it divides, into the details table and `--rep
   and under `sim` the simulated L1 instruction and data, last-level, and branch misses
   (`LL MPKI`);
 - the branch miss rate, mispredicts over branches;
-- the kernel's share of the instructions, where tier L1 counts both rings, and under `bench` of
-  the CPU time, from rusage;
+- the kernel's share of the instructions, where tier L1 counts both rings, and under `bench`
+  except on Windows, which charges CPU time a whole tick at a time, of the CPU time, from rusage;
 - under `bench`, where one clock times each whole sample, except on Windows, which charges CPU time
   a whole tick at a time, `CPUs busy`: the process's average CPU
   occupancy, the CPU time it used, user and system, over its samples' wall clock, as the harness
