@@ -201,7 +201,8 @@ impl Request {
 		let args: Vec<String> = args.iter().map(|arg| roots.portable(arg)).collect();
 		// mbx-cache takes a task's variables as strings.
 		let Value::Object(vars) = json!({
-			"args": Value::from(args).to_string(),
+			// A digest, since an argument can carry a credential, as `--config env.X=…` does.
+			"args": blake3::hash(Value::from(args).to_string().as_bytes()).to_hex().to_string(),
 			"clippy": clippy.to_string(),
 			"configs": Value::from(configs).to_string(),
 			"cwd": roots.portable(&cwd.to_string_lossy()),
@@ -614,6 +615,9 @@ fn inputs(roots: &Roots, request: &Request, built: &Built) -> Result<Inputs, Unk
 				} else if let Some(path) = directive.strip_prefix("rerun-if-changed=")
 					&& Path::new(path).is_absolute()
 					&& !pinned(Path::new(path))
+					// The target directory's files are the build's own, and the workspace's task is
+					// found before the target directory is known.
+					&& !roots.target().iter().any(|target| Path::new(path).starts_with(target))
 				{
 					let path = Path::new(path);
 					if !path.exists() {

@@ -1042,9 +1042,11 @@ fn build(
 	};
 	let mut command = Command::new("cargo");
 	command.args(["test", "--message-format=json-render-diagnostics"]);
-	// Only a native Linux test without a runner is cached, so a build with none leaves the
-	// rustflags to Cargo.
-	let cacheable = cfg!(target_os = "linux") && runners.get(&host).is_some_and(Vec::is_empty);
+	// Only a native Linux test without a runner is cached, so a build for no such target leaves
+	// the rustflags to Cargo. A proc-macro's host tests in a build for another target then miss
+	// across checkouts.
+	let cacheable =
+		cfg!(target_os = "linux") && triples.contains(&host) && runners.get(&host).is_some_and(Vec::is_empty);
 	let (remapped, linked) = match remap.filter(|_| cacheable) {
 		Some(root) => (
 			cargo::add_rustflags(&mut command, dir, &options.cargo, &env, &cargo::remap(root)?)?,

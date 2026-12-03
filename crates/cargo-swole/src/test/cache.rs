@@ -210,10 +210,14 @@ pub(super) fn cpu() -> Result<String, String> {
 }
 
 /// Whether this host lets a process set up an io_uring, which a test can probe and pass
-/// vacuously without, as it can a CPU feature.
-fn io_uring() -> bool {
+/// vacuously without, as it can a CPU feature, with the policy deciding whether a test may: under
+/// `kernel.io_uring_disabled` 1, a process privileged as the runner may be can, and a test in the
+/// sandbox's user namespace cannot.
+fn io_uring() -> String {
 	#[cfg(target_os = "linux")]
 	{
+		let policy = std::fs::read_to_string("/proc/sys/kernel/io_uring_disabled");
+		let policy = policy.as_deref().map_or("unset", str::trim);
 		// io_uring_params, which io_uring_setup fills in.
 		let mut params = [0u8; 120];
 		// SAFETY: io_uring_setup writes at most the io_uring_params `params` holds.
@@ -221,10 +225,11 @@ fn io_uring() -> bool {
 		if fd >= 0 {
 			// SAFETY: the descriptor io_uring_setup just returned, which nothing else holds.
 			unsafe { libc::close(fd as libc::c_int) };
-			return true;
 		}
+		format!("{}:{policy}", fd >= 0)
 	}
-	false
+	#[cfg(not(target_os = "linux"))]
+	"false".to_owned()
 }
 
 /// What every key of a run shares.
@@ -235,7 +240,7 @@ pub(super) struct Cache {
 	remote: OnceLock<Result<Option<Remote>, String>>,
 	roots: Roots,
 	cpu: String,
-	io_uring: bool,
+	io_uring: String,
 	preload: String,
 	timeout: Duration,
 	ignored: bool,
@@ -324,7 +329,7 @@ impl Cache {
 			remote: OnceLock::from(Ok(remote)),
 			roots,
 			cpu: "avx2 sse2".to_owned(),
-			io_uring: true,
+			io_uring: "true:0".to_owned(),
 			preload: "preload".to_owned(),
 			timeout: Duration::from_secs(60),
 			ignored: false,
@@ -354,7 +359,7 @@ impl Cache {
 		let Value::Object(vars) = json!({
 			"cpu": self.cpu,
 			"ignored": self.ignored.to_string(),
-			"io_uring": self.io_uring.to_string(),
+			"io_uring": self.io_uring,
 			"preload": self.preload,
 			"schema": schema,
 			"timeout_ns": self.timeout.as_nanos().to_string(),
@@ -681,15 +686,26 @@ impl Cache {
 	/// that wrote them finished before. Linux stamps a change by a clock up to a tick behind, so one
 	/// in the first tick after `since`, before the task could start reading, may pass.
 	pub(super) fn unsettled<'a>(&self, inputs: &'a [Input], since: SystemTime) -> Option<&'a Input> {
+		let changed = |metadata: std::fs::Metadata| {
+			std::time::UNIX_EPOCH
+				+ Duration::new(
+					u64::try_from(metadata.ctime()).unwrap_or(0),
+					u32::try_from(metadata.ctime_nsec()).unwrap_or(0),
+				) > since
+		};
+		// The path itself, what it leads to, or where it is missing, its nearest directory, which
+		// removing it changes.
 		let after = |path: &Path| {
-			std::fs::symlink_metadata(path).is_ok_and(|metadata| {
-				let changed = std::time::UNIX_EPOCH
-					+ Duration::new(
-						u64::try_from(metadata.ctime()).unwrap_or(0),
-						u32::try_from(metadata.ctime_nsec()).unwrap_or(0),
-					);
-				changed > since
-			})
+			let own = std::fs::symlink_metadata(path).map(changed);
+			let led = std::fs::metadata(path).map(changed);
+			match (own, led) {
+				(Err(_), _) => path
+					.ancestors()
+					.skip(1)
+					.find_map(|dir| std::fs::symlink_metadata(dir).ok())
+					.is_some_and(changed),
+				(Ok(own), led) => own || led.unwrap_or(false),
+			}
 		};
 		inputs.iter().find(|input| {
 			if !input.path.starts_with(WORKSPACE) {
@@ -862,7 +878,7 @@ pub(super) fn observe(path: &Path, listing: bool) -> String {
 }
 
 /// What `path` holds now, following symlinks: missing, a directory (with a digest of its
-/// entries' names and types when `listing`), a file's digest, size and whether it is executable,
+/// entries' names and types when `listing`), a file's digest, size and permissions,
 /// or what else it is.
 fn held(path: &Path, listing: bool) -> String {
 	let metadata = match std::fs::metadata(path) {
@@ -915,12 +931,11 @@ fn held(path: &Path, listing: bool) -> String {
 		}) {
 			Ok(_) => {
 				use std::os::unix::fs::PermissionsExt;
-				let executable = metadata.permissions().mode() & 0o111 != 0;
 				format!(
-					"file:{}:{}{}",
+					"file:{}:{}:{:o}",
 					hash.finalize().to_hex(),
 					metadata.len(),
-					if executable { ":x" } else { "" }
+					metadata.permissions().mode() & 0o7777
 				)
 			}
 			Err(err) => format!("error:{:?}", err.kind()),
@@ -1316,7 +1331,7 @@ mod tests {
 		stricter.cpu = "sse2".to_owned();
 		assert_ne!(stricter.key(&launch, &tests).identity, key.identity);
 		stricter.cpu = cache.cpu.clone();
-		stricter.io_uring = false;
+		stricter.io_uring = "true:1".to_owned();
 		assert_ne!(stricter.key(&launch, &tests).identity, key.identity);
 		// No value of the environment is in what a key publishes.
 		let descriptor = serde_json::to_string(&key.fields).unwrap();
@@ -1364,7 +1379,18 @@ mod tests {
 		let (scratch, _) = workspace();
 		let dir = scratch.0.join("ws/fixtures");
 		let file = observe(&dir.join("a"), false);
-		assert!(file.starts_with("file:") && file.ends_with(":1"), "{file}");
+		assert!(file.starts_with("file:") && file.contains(":1:"), "{file}");
+		// A test can check a file's permissions, or where a link leads, as well as what it holds.
+		use std::os::unix::fs::PermissionsExt;
+		std::fs::set_permissions(dir.join("a"), std::fs::Permissions::from_mode(0o600)).unwrap();
+		assert_ne!(observe(&dir.join("a"), false), file);
+		std::fs::write(dir.join("c"), "a").unwrap();
+		std::fs::set_permissions(dir.join("c"), std::fs::Permissions::from_mode(0o600)).unwrap();
+		std::os::unix::fs::symlink("a", dir.join("link")).unwrap();
+		let linked = observe(&dir.join("link"), false);
+		std::fs::remove_file(dir.join("link")).unwrap();
+		std::os::unix::fs::symlink("c", dir.join("link")).unwrap();
+		assert_ne!(observe(&dir.join("link"), false), linked);
 		assert_eq!(observe(&dir, false), "dir");
 		let listed = observe(&dir, true);
 		std::fs::write(dir.join("b"), "").unwrap();
