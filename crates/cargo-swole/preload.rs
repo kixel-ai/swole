@@ -138,6 +138,7 @@ impl Timespec {
 // nothing, so it carries no path of the host that built it.
 unsafe extern "C" {
 	fn abort() -> !;
+	fn write(fd: c_int, buf: *const c_void, len: usize) -> isize;
 	fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 	fn dlvsym(handle: *mut c_void, symbol: *const c_char, version: *const c_char) -> *mut c_void;
 	fn __errno_location() -> *mut c_int;
@@ -301,10 +302,14 @@ mod loader {
 	}
 }
 
-/// Logs why the process cannot go on under this library's clock, then aborts it, so the job
-/// fails rather than wait on a deadline the host reads on its own clock.
+/// Logs why the process cannot go on under this library, to Valgrind's log and to its standard
+/// error, which a native pass has alone, then aborts it, so the job fails rather than count what
+/// would not repeat.
 fn refuse(line: &[u8]) -> ! {
 	log(line);
+	let text = line.strip_suffix(b"\0").unwrap_or(line);
+	// SAFETY: the bytes are as long as they say.
+	unsafe { write(2, text.as_ptr().cast(), text.len()) };
 	// SAFETY: abort takes nothing and never returns.
 	unsafe { abort() }
 }
