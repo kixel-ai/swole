@@ -7,7 +7,6 @@ unsafe extern "C" {
 	fn write(fd: c_int, buffer: *const c_void, len: usize) -> isize;
 	fn getenv(name: *const c_char) -> *const c_char;
 	fn close(fd: c_int) -> c_int;
-	fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
 	fn getpid() -> c_int;
 	fn process_vm_readv(
 		pid: c_int,
@@ -121,6 +120,14 @@ const EXT_ARG: c_long = 1 << 3;
 const REGISTERED_RING: c_long = 1 << 4;
 const ABS_TIMER: c_long = 1 << 5;
 const EXT_ARG_REG: c_long = 1 << 6;
+const SQ_WAKEUP: c_long = 1 << 1;
+const SQ_WAIT: c_long = 1 << 2;
+const IO_URING_REGISTER: c_long = 427; // x86_64 and AArch64
+const REGISTER_RING_FDS: c_long = 20;
+const UNREGISTER_RING_FDS: c_long = 21;
+const USE_REGISTERED_RING: c_long = 1 << 31;
+const EBADF: c_int = 9;
+const EOPNOTSUPP: c_int = 95;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -215,44 +222,85 @@ pub(super) unsafe fn enter(
 		arg = &copied as *const GetEvents as c_long;
 	}
 	// Linux returns the submission count in preference to the wait error. Submit first
-	// so that a timeout is observable. Pin the same open file across the two syscalls;
-	// registered ring indices are already local to the calling task.
+	// so that a timeout is observable. A task-local registration pins the same open file
+	// across both syscalls without spending a descriptor the caller may need.
 	let split = submit as u32 != 0 && min as u32 != 0;
-	let owned = if split && flags & REGISTERED_RING == 0 {
-		// SAFETY: fcntl validates the caller's fd; CLOEXEC prevents leaking it to a child.
-		let fd = unsafe { fcntl(ring as c_int, 1030, 0) }; // F_DUPFD_CLOEXEC
-		if fd < 0 {
-			return -1;
+	if !split {
+		return wait(real, ring, submit, min, flags, arg, size);
+	}
+	let owned = if flags & REGISTERED_RING == 0 {
+		match unsafe { register(real, ring) } {
+			Ok(index) => Some(index),
+			Err(()) => return original(),
 		}
-		Some(fd)
 	} else {
 		None
 	};
 	let ring = owned.map_or(ring, c_long::from);
-	let run = || {
-		let mut submitted = 0;
-		if split {
-			// SAFETY: without GETEVENTS the kernel only consumes SQEs and ignores arg.
-			submitted = unsafe { real(IO_URING_ENTER, ring, submit, 0, flags & !GETEVENTS, 0, 0) };
-			if submitted != c_long::from(submit as u32) {
-				return submitted;
-			}
-		}
-		// SAFETY: arg is either a registered offset or a live copy of the kernel structure.
-		let count = if split { 0 } else { submit };
-		let result = unsafe { real(IO_URING_ENTER, ring, count, min, flags, arg, size) };
-		if result == -1 && super::errno() == 62 {
-			// ETIME
-			denied(b"io_uring_enter");
-		}
-		if split { submitted } else { result }
-	};
-	let result = run();
-	if let Some(fd) = owned {
+	let flags = flags | if owned.is_some() { REGISTERED_RING } else { 0 };
+	// SAFETY: without GETEVENTS the kernel only consumes SQEs and ignores arg.
+	let submitted = unsafe { real(IO_URING_ENTER, ring, submit, 0, flags & !GETEVENTS, 0, 0) };
+	if submitted == c_long::from(submit as u32) {
+		// SQPOLL wakeup and SQ-space waits belong to the submission, not the deadline.
+		wait(real, ring, 0, min, flags & !(SQ_WAKEUP | SQ_WAIT), arg, size);
+	}
+	if let Some(index) = owned {
 		let errno = super::errno();
-		// SAFETY: this call owns exactly the duplicate it opened above.
-		unsafe { close(fd) };
+		unsafe { unregister(real, index) };
 		super::set_errno(errno);
 	}
+	submitted
+}
+
+fn wait(real: super::Syscall, ring: c_long, submit: c_long, min: c_long, flags: c_long, arg: c_long, size: c_long) -> c_long {
+	// SAFETY: arg is either a registered offset or a live copy of the kernel structure.
+	let result = unsafe { real(IO_URING_ENTER, ring, submit, min, flags, arg, size) };
+	if result == -1 && super::errno() == 62 {
+		// ETIME
+		denied(b"io_uring_enter");
+	}
 	result
+}
+
+#[repr(C)]
+struct RingUpdate {
+	offset: u32,
+	resv: u32,
+	data: u64,
+}
+
+/// Registers the ring in this task's own table, returning its index. Errs when `ring` is not
+/// an io_uring descriptor, so the caller's syscall reports the kernel's own error.
+unsafe fn register(real: super::Syscall, ring: c_long) -> Result<u32, ()> {
+	let mut update = RingUpdate {
+		offset: u32::MAX, // any free slot
+		resv: 0,
+		data: ring as u64,
+	};
+	// SAFETY: the kernel reads and writes back exactly one live update.
+	let added = unsafe { real(IO_URING_REGISTER, ring, REGISTER_RING_FDS, &mut update as *mut RingUpdate, 1) };
+	if added == 1 {
+		return Ok(update.offset);
+	}
+	match super::errno() {
+		EBADF | EOPNOTSUPP => Err(()),
+		_ => super::refuse(b"swole test: cannot register io_uring for a timed submission: needs Linux 6.3 or pass --real-time\n"),
+	}
+}
+
+unsafe fn unregister(real: super::Syscall, index: u32) {
+	let mut update = RingUpdate { offset: index, resv: 0, data: 0 };
+	// SAFETY: as in register; the index names the slot register filled.
+	let removed = unsafe {
+		real(
+			IO_URING_REGISTER,
+			c_long::from(index),
+			UNREGISTER_RING_FDS | USE_REGISTERED_RING,
+			&mut update as *mut RingUpdate,
+			1,
+		)
+	};
+	if removed != 1 {
+		super::refuse(b"swole test: cannot unregister io_uring: needs Linux 6.3 or pass --real-time\n");
+	}
 }

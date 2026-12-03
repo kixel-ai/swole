@@ -839,10 +839,10 @@ mod clock {
 			.unwrap();
 		let report = text(&out);
 		if dir.join("ring-unavailable").exists() {
-			assert!(out.status.success() && report.contains("2 passed"), "{report}");
+			assert!(out.status.success() && report.contains("3 passed"), "{report}");
 		} else {
 			assert!(
-				!out.status.success() && report.contains("1 passed, 1 failed"),
+				!out.status.success() && report.contains("2 passed, 1 failed"),
 				"{report}"
 			);
 			assert!(
