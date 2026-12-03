@@ -476,6 +476,8 @@ pub(crate) struct Job {
 	build: BTreeSet<String>,
 	/// Each directory whose paths belong to the checkout or the build, not the host.
 	owned: BTreeMap<PathBuf, String>,
+	/// Where setup writes scratch files under the build, as [`inputs::Units::scratch`] names it.
+	scratch: BTreeSet<PathBuf>,
 	/// The rustflags the host gave its build, which its count depends on, none for a program
 	/// built elsewhere.
 	rustflags: fingerprint::HostFlags,
@@ -488,7 +490,7 @@ impl Job {
 			None => std::env::temp_dir(),
 		};
 		let temp = self.command.get_current_dir().unwrap_or(dir).join(temp);
-		inputs::Roots::new(&self.owned, dir, &temp)
+		inputs::Roots::new(&self.owned, dir, self.scratch.iter().cloned().chain([temp]))
 	}
 
 	/// Whether swole's harness runs it with `SWOLE_BENCH` naming its benchmark, which then says
@@ -1136,6 +1138,7 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 				codspeed: false,
 				build: BTreeSet::new(),
 				owned: BTreeMap::new(),
+				scratch: BTreeSet::new(),
 				rustflags: fingerprint::HostFlags::default(),
 			})
 			.collect()
@@ -2275,6 +2278,7 @@ mod tests {
 			codspeed: false,
 			build: Default::default(),
 			owned: Default::default(),
+			scratch: Default::default(),
 			rustflags: Default::default(),
 		}
 	}

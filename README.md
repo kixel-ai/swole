@@ -298,10 +298,10 @@ enter the hash are among them: those not under the directory or the build, nor l
 
 The path hash has four limits, each a read that can change a count while the hash stays put:
 
-- the temporary directories (`/tmp`, `/var/tmp`, `/dev/shm`, and `$TMPDIR`) are left out whole,
-  since a setup names its scratch files afresh each run and the preload cannot tell those from
-  a host marker there, so a setup that picks its workload by a host-made file such as
-  `/dev/shm/feed-ready` is not told apart;
+- the temporary directories (`/tmp`, `/var/tmp`, `/dev/shm`, `$TMPDIR`, and Cargo's
+  `CARGO_TARGET_TMPDIR`) are left out whole, since a setup names its scratch files afresh each run
+  and the preload cannot tell those from a host marker there, so a setup that picks its workload
+  by a host-made file such as `/dev/shm/feed-ready` is not told apart;
 - a path with a `..` is named where it lands, so a host-managed link that redirects a probe into the
   checkout, as `/opt/bench/current/../feature.toml` through a `current` link that switches
   between two checkout directories, leaves the hash when the landing is the checkout's;

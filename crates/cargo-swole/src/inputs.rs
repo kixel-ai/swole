@@ -290,20 +290,20 @@ pub(crate) struct Roots<'a> {
 }
 
 impl<'a> Roots<'a> {
-	pub(crate) fn new(owned: &'a BTreeMap<PathBuf, String>, invocation: &'a Path, temp: &Path) -> Self {
+	/// `scratch` names where setup's temporary files go besides the host's own temporary
+	/// directories: the launch's `TMPDIR` and [`Units::scratch`].
+	pub(crate) fn new(
+		owned: &'a BTreeMap<PathBuf, String>,
+		invocation: &'a Path,
+		scratch: impl IntoIterator<Item = PathBuf>,
+	) -> Self {
 		let mut temps = BTreeSet::from([
 			PathBuf::from("/tmp"),
 			PathBuf::from("/var/tmp"),
 			PathBuf::from("/dev/shm"),
-			temp.to_owned(),
 		]);
-		// Cargo's `CARGO_TARGET_TMPDIR`, `tmp` beside each profile's directory, wherever the build is.
-		temps.extend(
-			owned
-				.iter()
-				.filter(|(_, label)| label.starts_with("profile/"))
-				.filter_map(|(profile, _)| Some(profile.parent()?.join("tmp"))),
-		);
+		temps.extend(scratch);
+		// Each on its own, so a symlink names no scratch beside its target.
 		temps.extend(
 			temps
 				.iter()
@@ -1000,6 +1000,16 @@ impl Units {
 		roots
 	}
 
+	/// Cargo's `CARGO_TARGET_TMPDIR`, `tmp` beside each profile's directory, wherever the build
+	/// is. It comes from the profile's path as Cargo reports it, before any symlink resolves,
+	/// since a symlinked profile's `tmp` is beside the link, not beside its target.
+	pub fn scratch(&self) -> BTreeSet<PathBuf> {
+		self.dirs
+			.iter()
+			.filter_map(|dir| Some(dir.parent()?.parent()?.join("tmp")))
+			.collect()
+	}
+
 	/// Each variable a build script told Cargo it reruns on, but those Cargo gives every script
 	/// itself, such as `CARGO_CFG_*`, `OUT_DIR`, and `TARGET`.
 	pub fn reruns(&self) -> Result<BTreeSet<String>, String> {
@@ -1290,7 +1300,7 @@ mod tests {
 			)
 			.unwrap();
 		let dirs = BTreeMap::from([(PathBuf::from("/build/release"), "profile/release".to_owned())]);
-		let outside = Roots::new(&dirs, Path::new("/my work"), &std::env::temp_dir());
+		let outside = Roots::new(&dirs, Path::new("/my work"), [std::env::temp_dir()]);
 		// The call, errno, and a link's target a host owns; no mode, flags, or contents.
 		assert_eq!(
 			trace.host(&outside, true, &mut Digests::new()).unwrap(),
@@ -1315,7 +1325,7 @@ mod tests {
 						&Roots::new(
 							&BTreeMap::from([(PathBuf::from("/b"), "build".to_owned())]),
 							Path::new("/a"),
-							&std::env::temp_dir(),
+							[std::env::temp_dir()],
 						),
 						true,
 						&mut Digests::new(),
@@ -1376,7 +1386,11 @@ mod tests {
 			(PathBuf::from("/build/release"), "profile/release".to_owned()),
 			(PathBuf::from("/tmp/checkout"), "checkout".to_owned()),
 		]);
-		let roots = Roots::new(&owned, Path::new("/tmp/checkout"), Path::new("/tmp/checkout/scratch"));
+		let roots = Roots::new(
+			&owned,
+			Path::new("/tmp/checkout"),
+			[PathBuf::from("/tmp/checkout/scratch")],
+		);
 		assert_eq!(
 			roots.alias(Path::new("/build/release/input")).as_deref(),
 			Some("profile/release/input")
@@ -1399,7 +1413,7 @@ mod tests {
 				"package/sweep@1.0.1".to_owned(),
 			),
 		]);
-		let roots = Roots::new(&owned, Path::new("/work/driver"), Path::new("/scratch"));
+		let roots = Roots::new(&owned, Path::new("/work/driver"), [PathBuf::from("/scratch")]);
 		let aliases = [
 			"/work/driver/input.bin",
 			"/src/project/input.bin",
@@ -1429,7 +1443,7 @@ mod tests {
 		std::fs::create_dir_all(scratch.join("run-123")).unwrap();
 		std::os::unix::fs::symlink(&scratch, repo.join("staging")).unwrap();
 		let owned = BTreeMap::from([(repo.clone(), "checkout".to_owned())]);
-		let roots = Roots::new(&owned, &repo, &scratch);
+		let roots = Roots::new(&owned, &repo, [scratch.clone()]);
 		let alias = roots.alias(&repo.join("staging/run-123/fixture"));
 		std::fs::remove_dir_all(base).unwrap();
 		assert_eq!(alias, None);
@@ -1437,23 +1451,41 @@ mod tests {
 
 	#[cfg(unix)]
 	#[test]
-	fn leaves_setup_scratch_under_cargos_target_tmpdir_to_the_build() {
-		// `CARGO_TARGET_TMPDIR` is `tmp` beside each profile's directory, here in a target directory
-		// outside the checkout. Setup's scratch file there is gone by the time swole would hash it.
-		let owned = BTreeMap::from([
-			(PathBuf::from("/checkout"), "checkout".to_owned()),
-			(
-				PathBuf::from("/target/x86_64-unknown-linux-gnu/release"),
-				"profile/release".to_owned(),
-			),
-		]);
-		let roots = Roots::new(&owned, Path::new("/checkout"), Path::new("/scratch"));
-		let tmp = "/target/x86_64-unknown-linux-gnu/tmp/fixture";
-		let mut trace = Trace::default();
-		trace
-			.parse(&format!("setup open 0 0 {tmp}  {tmp} {}\nend\n", "0".repeat(112)), None)
+	fn leaves_only_the_reported_profiles_tmp_to_the_build() {
+		// Beside the test's executable, since every path under the host's temp directory is scratch.
+		let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+		let base = exe
+			.parent()
+			.unwrap()
+			.join(format!("swole-profile-link-{}", std::process::id()));
+		let real = base.join("artifacts/release");
+		std::fs::create_dir_all(real.join("deps")).unwrap();
+		std::fs::create_dir_all(base.join("target")).unwrap();
+		std::os::unix::fs::symlink(&real, base.join("target/release")).unwrap();
+		let mut units = Units::default();
+		let unit = base.join("target/release/deps/b-0b");
+		units
+			.note(&serde_json::json!({ "reason": "compiler-artifact", "package_id": "p", "filenames": [unit] }))
 			.unwrap();
-		assert_eq!(trace.host(&roots, true, &mut Digests::new()), Ok(BTreeSet::new()));
+		let owned = units.outputs();
+		let roots = Roots::new(&owned, Path::new("/checkout"), units.scratch());
+		let host = |path: &Path| {
+			let mut trace = Trace::default();
+			let path = path.display();
+			trace
+				.parse(
+					&format!("setup open 0 0 {path}  {path} {}\nend\n", "0".repeat(112)),
+					None,
+				)
+				.unwrap();
+			trace.host(&roots, true, &mut Digests::new())
+		};
+		let scratch = host(&base.join("target/tmp/fixture"));
+		// The symlink's target directory's `tmp` is no profile's `CARGO_TARGET_TMPDIR`.
+		let beside = host(&base.join("artifacts/tmp/fixture"));
+		std::fs::remove_dir_all(base).unwrap();
+		assert_eq!(scratch, Ok(BTreeSet::new()));
+		assert!(beside.is_err(), "{beside:?}");
 	}
 
 	#[cfg(unix)]
@@ -1469,7 +1501,7 @@ mod tests {
 			assert_eq!(
 				counts
 					.host(
-						&Roots::new(&BTreeMap::new(), Path::new("/checkout"), &std::env::temp_dir()),
+						&Roots::new(&BTreeMap::new(), Path::new("/checkout"), [std::env::temp_dir()]),
 						!exact,
 						&mut Digests::new(),
 					)
@@ -1522,7 +1554,7 @@ mod tests {
 			.opened
 			.insert("open 0 /dev/fd/9".to_owned(), BTreeSet::from([descriptor.clone()]));
 		let owned = BTreeMap::new();
-		let roots = Roots::new(&owned, Path::new("/checkout"), Path::new("/scratch"));
+		let roots = Roots::new(&owned, Path::new("/checkout"), [PathBuf::from("/scratch")]);
 		let mut digests = Digests::new();
 		let host = trace.host(&roots, true, &mut digests).unwrap();
 		let digest = format!("open 0 {} digest=", path_text(&descriptor.resolved));
@@ -1647,7 +1679,7 @@ mod tests {
 			)
 			.unwrap();
 		let owned = BTreeMap::new();
-		let roots = Roots::new(&owned, Path::new("/checkout"), &std::env::temp_dir());
+		let roots = Roots::new(&owned, Path::new("/checkout"), [std::env::temp_dir()]);
 		assert_eq!(
 			trace.host(&roots, true, &mut Digests::new()).unwrap(),
 			BTreeSet::from(["open 0 /dev/fd/0".to_owned(), "open 0 /dev/stdin".to_owned()])
@@ -1664,7 +1696,7 @@ mod tests {
 			.parse("setup open 0 0 /checkout/data.bin  ? unknown\nend\n", None)
 			.unwrap();
 		let owned = BTreeMap::new();
-		let roots = Roots::new(&owned, Path::new("/checkout"), &std::env::temp_dir());
+		let roots = Roots::new(&owned, Path::new("/checkout"), [std::env::temp_dir()]);
 		let err = trace.host(&roots, true, &mut Digests::new()).unwrap_err();
 		assert!(err.contains("could not identify"), "{err}");
 	}
@@ -1684,7 +1716,7 @@ mod tests {
 			)
 			.unwrap();
 		let owned = BTreeMap::new();
-		let roots = Roots::new(&owned, Path::new("/checkout"), &std::env::temp_dir());
+		let roots = Roots::new(&owned, Path::new("/checkout"), [std::env::temp_dir()]);
 		let err = trace.host(&roots, true, &mut Digests::new()).unwrap_err();
 		assert!(err.contains("unlinked before setup's open could identify it"), "{err}");
 		// A sampled count keeps it marked, and a descriptor reopen of an unnamed file stays path-only.

@@ -897,6 +897,7 @@ impl Listed {
 				// is each benchmark's.
 				build: read.env.clone(),
 				owned: read.owned.clone(),
+				scratch: read.scratch.clone(),
 				rustflags: rustflags.clone(),
 			}
 		})
@@ -1666,6 +1667,7 @@ fn build(dir: &Path, args: &[String], workspace: &Path, export_root: Option<&Pat
 	let read = Read {
 		env: units.env(&env, &reruns)?,
 		owned: units.outputs(),
+		scratch: units.scratch(),
 		native_paths,
 		pkg_config_scripts,
 	};
@@ -1874,6 +1876,8 @@ struct Read {
 	/// workspace's root, whichever directory swole runs in, and what [`inputs::Units::outputs`]
 	/// names.
 	owned: BTreeMap<PathBuf, String>,
+	/// Where its benchmarks' setup writes scratch files, as [`inputs::Units::scratch`] names it.
+	scratch: BTreeSet<PathBuf>,
 	/// External native library directories reported by Cargo's build scripts during an export.
 	native_paths: BTreeSet<PathBuf>,
 	pkg_config_scripts: Vec<PkgConfigScript>,
