@@ -1065,7 +1065,14 @@ fn main() { swole::main(); }
 			let path = serde_json::to_string(&dir.canonicalize().unwrap().join("builds")).unwrap();
 			let profile = format!("(version 1) (allow default) (deny file-link (subpath {path}))");
 			let mut command = Command::new("/usr/bin/sandbox-exec");
-			command.args(["-p", &profile, swole]);
+			command.args(["-p", &profile, "/usr/bin/env"]);
+			// Apple platform binaries strip dyld variables from their environment on exec.
+			for name in ["DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"] {
+				if let Ok(value) = std::env::var(name) {
+					command.arg(format!("{name}={value}"));
+				}
+			}
+			command.arg(swole);
 			command
 		} else {
 			Command::new(swole)
@@ -1148,7 +1155,10 @@ fn main() { swole::main(); }
 		"",
 	);
 	let stderr = String::from_utf8_lossy(&out.stderr);
-	assert!(!out.status.success() && stderr.contains("already exists"), "{stderr}");
+	assert!(
+		!out.status.success() && stderr.contains(&format!("cannot create {}", report_at_manifest.display())),
+		"{stderr}"
+	);
 	let data: Value = serde_json::from_slice(&fs::read(&report_at_manifest).unwrap()).unwrap();
 	assert!(
 		data["benchmarks"]["consumer/benches/fixture.rs::fixture"].is_object(),
