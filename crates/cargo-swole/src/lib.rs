@@ -1081,7 +1081,10 @@ pub(crate) fn measure_jobs(
 ) -> Result<Counts, String> {
 	let valgrind = matches!(counter.kind, CounterKind::Valgrind(_));
 	let preload = if valgrind { preload::sim()? } else { preload::install()? };
-	fits(&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?)?;
+	fits(
+		&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?,
+		LAUNCH + VALGRIND_ROOM,
+	)?;
 	let mut jobs: Vec<&Job> = jobs.iter().collect();
 	if let Some(wanted) = &options.benchmarks {
 		// Where every job names its benchmark, a name none has fails before any runs.
@@ -1671,7 +1674,7 @@ const PADS: usize = 16;
 
 /// How many bytes [`pad`] brings a job's arguments and environment to: room for a dev shell's
 /// several hundred KiB, and half the 2 MiB Linux takes in all under the default stack limit.
-const LAUNCH: usize = 1024 * 1024;
+pub(crate) const LAUNCH: usize = 1024 * 1024;
 
 /// How far a program's initial stack pointer sits below its strings, as Valgrind lays them out:
 /// each argument and variable with its NUL, the program's path once more for `AT_EXECFN`, and a
@@ -1708,11 +1711,11 @@ fn pad(env: &mut BTreeMap<OsString, OsString>, args: &[&OsStr], size: usize) -> 
 }
 
 /// Room beside [`LAUNCH`] for Valgrind's own path and options, which name the job's directory.
-const VALGRIND_ROOM: usize = 64 * 1024;
+pub(crate) const VALGRIND_ROOM: usize = 64 * 1024;
 
 /// Fails unless the stack limit `limits` (`/proc/self/limits`) gives `exec` room for a padded
 /// launch: Linux takes arguments and environment up to a quarter of the limit, at most 6 MiB.
-fn fits(limits: &str) -> Result<(), String> {
+fn fits(limits: &str, launch: usize) -> Result<(), String> {
 	let soft = limits
 		.lines()
 		.find_map(|line| line.strip_prefix("Max stack size"))
@@ -1726,13 +1729,13 @@ fn fits(limits: &str) -> Result<(), String> {
 			/ 4)
 		.min(6 << 20),
 	};
-	if room < LAUNCH + VALGRIND_ROOM {
+	if room < launch {
 		return Err(format!(
 			"the stack limit (ulimit -s) leaves exec {} KiB for a job's arguments and environment, less than the {} KiB a \
 			 padded job's launch takes: raise it to at least {} KiB",
 			room / 1024,
-			(LAUNCH + VALGRIND_ROOM) / 1024,
-			4 * (LAUNCH + VALGRIND_ROOM) / 1024
+			launch / 1024,
+			4 * launch / 1024
 		));
 	}
 	Ok(())
@@ -2242,10 +2245,14 @@ mod tests {
 	#[test]
 	fn refuses_a_stack_limit_too_small_to_pad_under() {
 		let limits = |soft: &str| format!("Limit Soft Limit Hard Limit Units\nMax stack size {soft} unlimited bytes\n");
-		assert!(fits(&limits("8388608")).is_ok());
-		assert!(fits(&limits("unlimited")).is_ok());
-		assert!(fits(&limits("2097152")).unwrap_err().contains("ulimit -s"));
-		assert!(fits("Max open files 1024 1024 files\n").is_err());
+		let sim = LAUNCH + VALGRIND_ROOM;
+		assert!(fits(&limits("8388608"), sim).is_ok());
+		assert!(fits(&limits("unlimited"), sim).is_ok());
+		assert!(fits(&limits("2097152"), sim).unwrap_err().contains("ulimit -s"));
+		assert!(fits("Max open files 1024 1024 files\n", sim).is_err());
+		// A launch with no Valgrind beside it, as bench's, fits a limit that sim's does not.
+		assert!(fits(&limits("4194304"), sim).is_err());
+		assert!(fits(&limits("4194304"), 960 * 1024).is_ok());
 	}
 
 	#[test]

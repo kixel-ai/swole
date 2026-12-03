@@ -104,11 +104,13 @@ pub fn judge(ratio: Estimate, strict: Option<Estimate>, floor: &Floor, compared:
 		Some(strict) if strict.upper < 1.0 && -log > threshold => Verdict::Faster,
 		_ => Verdict::Unchanged,
 	};
-	// The interval's own half-width stands in for the threshold when it is the wider, as a pair of
-	// processes that sampled little or a spike of load leaves it.
+	// How far the interval reaches below its median stands in for the threshold when it is the
+	// farther, as processes that sampled little, a spike of load, or one process that landed off
+	// leave it: a slowdown moves the whole interval, which must then leave out no change. Below, not
+	// half the width, since ratios clustered by process put the median off the interval's middle.
 	let cutoff = strict.map(|strict| {
-		let half = (strict.upper.ln() - strict.lower.ln()) / 2.0;
-		(threshold.max(half) + floor.power()).exp()
+		let below = (strict.value / strict.lower).ln();
+		(threshold.max(below) + floor.power()).exp()
 	});
 	Judged {
 		verdict,
@@ -118,6 +120,16 @@ pub fn judge(ratio: Estimate, strict: Option<Estimate>, floor: &Floor, compared:
 		} else {
 			f64::INFINITY
 		},
+	}
+}
+
+/// The key a benchmark's floor is kept under: its name, and apart for a self-timed one, whose own
+/// clock strays unlike the wall's, so a benchmark that changes its timer starts its floor anew.
+pub fn key(name: &str, own: bool) -> String {
+	if own {
+		format!("{name} (own timer)")
+	} else {
+		name.to_owned()
 	}
 }
 
@@ -175,6 +187,13 @@ impl Store {
 		Ok(store)
 	}
 
+	/// The floor `name` has with this run's `fresh` deviations added, as [`Store::learn`] keeps them.
+	pub fn floor(&self, name: &str, fresh: &[f64]) -> Option<Floor> {
+		let kept = self.benchmarks.get(name).map_or(&[][..], |entry| &entry.deviations[..]);
+		let all: Vec<f64> = kept.iter().chain(fresh).copied().collect();
+		Floor::of(&all[all.len().saturating_sub(WINDOW)..])
+	}
+
 	/// How many A/A pairs `name` draws this run: enough to bring it to [`FIRST`], or one more.
 	pub fn draws(&self, name: &str) -> usize {
 		let have = self.benchmarks.get(name).map_or(0, |entry| entry.deviations.len());
@@ -182,20 +201,15 @@ impl Store {
 	}
 
 	/// Adds each benchmark's `fresh` deviations to the store on disk, read again under its lock,
-	/// since other runs of this repository learn while this one times, and returns the floors,
-	/// by benchmark, that the run's benchmarks now have.
-	pub fn learn(self, fresh: &BTreeMap<String, Vec<f64>>) -> Result<BTreeMap<String, Floor>, String> {
+	/// since other runs of this repository learn while this one times.
+	pub fn learn(self, fresh: &BTreeMap<String, Vec<f64>>) -> Result<(), String> {
 		if fresh.is_empty() {
-			return Ok(BTreeMap::new());
+			return Ok(());
 		}
 		let _lock = crate::noise::lock(&self.path)?;
 		let mut store = Self::open(&self.fingerprint, &self.repo)?;
 		store.record(fresh);
-		crate::noise::save(&store.path, &store.encode())?;
-		Ok(fresh
-			.keys()
-			.filter_map(|name| Some((name.clone(), Floor::of(&store.benchmarks.get(name)?.deviations)?)))
-			.collect())
+		crate::noise::save(&store.path, &store.encode())
 	}
 
 	/// Adds `fresh` deviations, keeping each benchmark's newest [`WINDOW`].
@@ -460,6 +474,14 @@ mod tests {
 		let judged = judge(raw, Some(wide), &floor, SUITE);
 		assert_eq!(judged.verdict, Verdict::Unchanged);
 		assert!(judged.cutoff.unwrap() > 1.05);
+		// One that reaches farther below its median than above, as one process that landed off
+		// leaves it, needs a slowdown that clears its lower end, not half its width.
+		let lopsided = Estimate {
+			lower: 0.995,
+			upper: 1.06,
+			..raw
+		};
+		assert!(judge(raw, Some(lopsided), &floor, SUITE).cutoff.unwrap() > 1.05 / 0.995);
 		// Too few pairs for any interval at the run's significance flag nothing and detect nothing.
 		let few = judge(raw, None, &floor, SUITE);
 		assert_eq!((few.verdict, few.cutoff), (Verdict::Unchanged, None));
@@ -488,6 +510,11 @@ mod tests {
 			store.record(&BTreeMap::from([("b".to_owned(), vec![0.02])]));
 		}
 		assert_eq!(store.benchmarks["b"].deviations, vec![0.02; WINDOW]);
+		// The floor a run previews keeps the newest window, as the store will.
+		let floor = store.floor("b", &[0.05]).unwrap();
+		assert_eq!(floor.pairs, WINDOW);
+		assert_eq!(store.floor("new", &[]), None);
+		assert_eq!(store.floor("new", &[0.03]).map(|floor| floor.pairs), Some(1));
 		let value: Value = serde_json::from_str(&store.encode()).unwrap();
 		assert_eq!(parse(&value), Some((store.run, store.benchmarks.clone())));
 	}

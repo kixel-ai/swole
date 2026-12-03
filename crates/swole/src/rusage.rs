@@ -50,9 +50,17 @@ impl Usage {
 	/// What was used from `start` to `self`, added to `total`, whose peak memory becomes this one's.
 	pub fn add_since(self, start: Self, total: &mut Self) {
 		// macOS splits the process's CPU time between user and system as it reads it, so either can
-		// fall between two reads while their sum does not: each takes its share of the sum's rise.
-		let cpu = (self.user_ns + self.system_ns).saturating_sub(start.user_ns + start.system_ns);
-		let user = self.user_ns.saturating_sub(start.user_ns).min(cpu);
+		// fall between two reads while their sum does not: then the sum's rise splits as the later
+		// read splits its total, which is how macOS itself splits it.
+		let total_ns = self.user_ns + self.system_ns;
+		let cpu = total_ns.saturating_sub(start.user_ns + start.system_ns);
+		let user = match (
+			self.user_ns.checked_sub(start.user_ns),
+			self.system_ns.checked_sub(start.system_ns),
+		) {
+			(Some(user), Some(_)) => user.min(cpu),
+			_ => (u128::from(cpu) * u128::from(self.user_ns) / u128::from(total_ns.max(1))) as u64,
+		};
 		total.user_ns += user;
 		total.system_ns += cpu - user;
 		total.max_rss = self.max_rss;
@@ -150,11 +158,12 @@ mod tests {
 			..Usage::default()
 		};
 		let mut total = Usage::default();
-		// 100 ns more CPU, though the split moved 30 ns of the start's user time to the system.
+		// 100 ns more CPU, though the split moved 30 ns of the start's user time to the system: the
+		// rise splits as the later read does, 970 of 2100.
 		read(970, 1130).add_since(read(1000, 1000), &mut total);
-		assert_eq!((total.user_ns, total.system_ns), (0, 100));
+		assert_eq!((total.user_ns, total.system_ns), (46, 54));
 		read(1100, 1000).add_since(read(1000, 1000), &mut total);
-		assert_eq!((total.user_ns, total.system_ns), (100, 100));
+		assert_eq!((total.user_ns, total.system_ns), (146, 54));
 		// A count that fell is unknown from then on, and printed so; the others still add.
 		let faults = |minor, major| Usage {
 			minor_faults: Some(minor),
@@ -167,6 +176,6 @@ mod tests {
 		assert_eq!((total.minor_faults, total.major_faults), (None, Some(2)));
 		faults(9, 3).add_since(faults(5, 2), &mut total);
 		assert_eq!(total.minor_faults, None);
-		assert_eq!(total.fields(), "100 100 0 - 3 0 0");
+		assert_eq!(total.fields(), "146 54 0 - 3 0 0");
 	}
 }

@@ -663,10 +663,11 @@ the host's own, but each one's arguments and environment are padded to 960 KiB w
 limit leaves room for), so a process starts its stack at the same alignment whatever path it
 runs from, and each runs a fresh copy of its executable in the run's own directory, so where the
 host lays the file's pages in memory is drawn anew for each process rather than fixed for each
-side's file as long as the host caches it.
+side's file as long as the host caches it. Each copy is removed once its process exits.
 
 `swole bench <base>` builds `<base>` in the worktree a compare keeps, then the working tree,
-and times each benchmark both have in four processes of each side, the base's and the head's, alive together.
+and times each benchmark both have in four processes of each side, the base's and the head's, alive together,
+so a benchmark whose setup holds much memory holds it eight times over while it is timed.
 Both sides' harnesses must match the runner's release or Git revision.
 It pairs samples when both sides use the same kind of timer, taking one sample of each side in
 an order drawn anew for each pair, from a process of each side that takes turns so every base
@@ -686,7 +687,9 @@ remains is what the [noise floor](#timing-floors) measures. Each side's time is 
 is the median of each pair's ratio, head over base, with a 95% confidence interval from the
 order statistics around it, whatever the ratios' distribution, printed as a Markdown
 table. The pairs stop once that interval leaves out no change or is within about 2% either way,
-under the same checks, floor, and cap, and the interval is computed at the significance the
+under the same checks, floor, and cap, but never before there are enough pairs for an interval at
+the share of the significance a [verdict](#timing-floors) leaves each benchmark (14 for a
+suite of 39), and the interval is computed at the significance the
 5% leaves each of nine looks, so that the interval at whichever look stops them still holds the
 change with 95% confidence, as one checked after every pair would not. If one side uses wall-clock
 time and the other times itself, each side calibrates and times independently. The table shows both
@@ -707,10 +710,11 @@ processes of the same code differ, so `swole bench <base>` learns that too, for 
 of this repository on this host's fingerprint. After it times a benchmark's base and head, it
 times the working tree's executable against itself in fresh processes, four as the base and four
 as the head (an A/A pair), launched, padded, pinned, and sampled exactly as the base and the head were: eight pairs for a
-benchmark with fewer kept, and one more for the rest. Each pair's median ratio is a deviation from
+benchmark with fewer kept, and one more for the rest, a self-timed benchmark's apart from its wall
+clock's. Each pair's median ratio is a deviation from
 no change, and a benchmark's floor is their root mean square about none, so a fixed offset
 between two processes counts as the noise it is. The newest 32 deviations of each benchmark are
-one file for each repository and fingerprint under `~/.cache/swole/noise`, as
+one file for each repository and fingerprint, with the libc the benchmarks loaded, under `~/.cache/swole/noise`, as
 [quick's floors](#noise-floors) are; a run with an empty cache, as on a fresh CI runner, learns
 its floors from its own eight pairs.
 
@@ -722,10 +726,11 @@ leaves out no change and it strays past its floor's threshold, the deviation tha
 identical sides passes with that chance, taking deviations as normal about none, so the change
 over the floor is Student's t with as many degrees of freedom as the floor has pairs. Each
 change's cutoff is the least slowdown its verdict flags with 80% power: the larger of the
-threshold and the interval's half-width, plus as far again as 80% of such pairs fall short of
-the change. A slowdown just past the threshold is flagged only about half the time. The table
+threshold and how far that interval reaches below its median, plus as far again as 80% of such
+pairs fall short of the change. Below, rather than half the interval's width, since ratios that
+cluster by process can leave the median off the interval's middle. A slowdown just past the threshold is flagged only about half the time. The table
 marks each change against its floor, `+3.21% (1.4× noise)` past it, a multiple of its threshold,
-or `(within noise)` inside it, and only a change past its floor ranks as moved.
+or `(within noise)` inside it, and only a change past its floor ranks as moved and is profiled.
 
 The `bench --out` series use the native [fingerprint](#fingerprints), with `time (<host>)` for
 wall-clock time and `own time (<host>)` for self-timed benchmarks, both in `ns` a call. Each
