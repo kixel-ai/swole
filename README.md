@@ -240,7 +240,15 @@ filesystem or the file is another user's, so its `argv[0]`, `/proc/self/exe`, an
 whatever its checkout's or target directory's path. So `sim` fails where `/tmp` is mounted
 `noexec`, and `$ORIGIN` names `/tmp`'s directory, so a `sim` benchmark finds no library beside
 its executable through it; Cargo passes its own library directories on `LD_LIBRARY_PATH`
-instead. A `--program`
+instead. Each `sim` job, and its allocation pass, also runs pinned to one CPU swole may run on,
+the one its worker thread is on as it starts, so counts spread as the scheduler spreads them, and `std::thread::available_parallelism` counts one CPU on every host,
+whatever its cores, affinity, or cgroup quota; Valgrind runs the guest's threads one at a time
+anyway, and scaling across cores is `bench`'s to measure. The preload fails a process unless the
+`sched_getaffinity` query Rust makes succeeds and names one CPU (a kernel with more than 1,024
+possible CPUs fails it, where Rust would count every online CPU), fails one that asks
+`sched_setaffinity` or `pthread_setaffinity_np` for more than one CPU, and serves its opens of
+`/proc/self/cgroup` and `/proc/thread-self/cgroup` an empty file, so Rust's quota probe allocates
+the same and reads no host scope, whatever its path's length. A `--program`
 job pads its shell's launch: the program the shell runs keeps that environment but gets its
 own arguments, so a command that expands a checkout's path, such as `"$PWD/target/probe"`,
 still moves with that path's length. And CodSpeed's crates get their workspace relative to its
@@ -345,7 +353,7 @@ the benchmarks inherit it, the benchmark processes' mapped libc (by ELF build ID
 `valgrind --version`, the library directory Valgrind adds to the guest's
 `LD_PRELOAD`, the preload's bytes, the
 [simulation](#simulated-cycles)'s options and cycle model, how swole launches a counted
-process, and the rustflags the environment or
+process and the CPUs it may run on, and the rustflags the environment or
 Cargo's configuration gave the build, as above and not swole's own (nor mbx's remap of
 a checkout's path to `${workspace}`, which builds the bytes swole's does), and where they set a
 `target-cpu` or `target-feature`, what `rustc` resolves them to (the CPU `native` names and the
@@ -394,7 +402,7 @@ each reason holds back: `no kept result`, or the first input that differs, such 
 changed` or `the variable X changed`. A result depends on:
 
 - swole itself and the mode's [fingerprint](#fingerprints), Valgrind's launcher, `callgrind`
-  tool and preload for `sim`, and how many CPUs it may use;
+  tool and preload for `sim`, and how many CPUs it may use (one for `sim`);
 - the benchmark's executable, and the contents of every library the dynamic loader lists for it;
 - its launch: arguments, working directory, and the variables swole's harness, Cargo, and
   CodSpeed set, which [what a benchmark reads](#what-a-benchmark-reads) leaves out of its trace;

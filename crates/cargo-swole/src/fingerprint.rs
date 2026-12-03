@@ -31,6 +31,10 @@ pub struct HostFlags {
 /// never share a series or cache key.
 pub const LAUNCH: &str = "hardlink or copy at /tmp/swole-<16 hex>/<name>";
 
+/// The CPUs each counted process may run on, as `available_parallelism` sees them, which a
+/// benchmark can size its work by. Change it whenever that changes, as [`LAUNCH`].
+pub const CPUS: &str = "one allowed CPU, cgroup membership empty";
+
 /// The inputs of a fingerprint, and its label.
 #[derive(Clone)]
 pub struct Fingerprint {
@@ -51,6 +55,8 @@ pub struct Fingerprint {
 	pub simulation: String,
 	/// How swole launches a counted process, [`LAUNCH`] when probed.
 	pub launch: &'static str,
+	/// The CPUs a counted process may run on, [`CPUS`] when probed.
+	pub cpus: &'static str,
 	/// The rustflags the host gives the benchmarks' build, the environment's or Cargo's
 	/// configuration's: known only once they are built, so empty when probed.
 	pub rustflags: HostFlags,
@@ -91,6 +97,7 @@ impl Fingerprint {
 			preload: crate::preload::sim_hash(),
 			simulation: simulation(),
 			launch: LAUNCH,
+			cpus: CPUS,
 			rustflags: HostFlags::default(),
 		})
 	}
@@ -113,7 +120,7 @@ impl Fingerprint {
 	/// Every input, a line each, but the CPU's, a line a leaf.
 	pub fn describe(&self) -> String {
 		format!(
-			"arch: {}\nvalgrind: {}\nvalgrind library directory: {}\nlibc: {}\nGLIBC_TUNABLES: {}\npreload: {}\nsimulation: {}\nlaunch: {}\n{}cpu:\n{}",
+			"arch: {}\nvalgrind: {}\nvalgrind library directory: {}\nlibc: {}\nGLIBC_TUNABLES: {}\npreload: {}\nsimulation: {}\nlaunch: {}\ncpus: {}\n{}cpu:\n{}",
 			self.arch,
 			self.valgrind,
 			self.valgrind_dir,
@@ -122,6 +129,7 @@ impl Fingerprint {
 			self.preload,
 			self.simulation,
 			self.launch,
+			self.cpus,
 			rustflags_line(&self.rustflags),
 			self.cpu
 		)
@@ -142,6 +150,7 @@ impl Fingerprint {
 		hash.write(&self.preload);
 		hash.write(&self.simulation);
 		hash.write(self.launch);
+		hash.write(self.cpus);
 		// Only when set, so the label of a build with none is the host's alone.
 		if !self.rustflags.flags.is_empty() {
 			hash.write(&rustflags_line(&self.rustflags));
@@ -522,6 +531,7 @@ impl Fingerprint {
 			preload: "0123456789ab".to_owned(),
 			simulation: simulation(),
 			launch: LAUNCH,
+			cpus: CPUS,
 			rustflags: HostFlags::default(),
 		}
 	}
@@ -568,6 +578,8 @@ mod tests {
 		simulated.simulation = simulation().replace("--LL=8388608", "--LL=16777216");
 		let mut launched = Fingerprint::fixture();
 		launched.launch = "argv[0] as built";
+		let mut pinned = Fingerprint::fixture();
+		pinned.cpus = "every allowed CPU";
 		let flags = |flags: &[&str]| Fingerprint::fixture().with_rustflags(&given(flags, &[]));
 		let native = flags(&["-Ctarget-cpu=native"]);
 		let other_flags = flags(&["-Ctarget-cpu=skylake"]);
@@ -597,6 +609,7 @@ mod tests {
 			preload,
 			simulated,
 			launched,
+			pinned,
 			native,
 			other_flags,
 			split,

@@ -1667,8 +1667,27 @@ fn run(
 						};
 						let started = Instant::now();
 						let dir = work.join(index.to_string());
+						// The one CPU a `sim` job's processes run on: wherever the scheduler put this
+						// worker, so jobs of this run and of runs beside it spread as it spreads them.
+						let cpu = match &counter.kind {
+							CounterKind::Valgrind(_) => match sim_cpu() {
+								Ok(cpu) => Some(cpu),
+								Err(err) => {
+									failed.store(true, Ordering::Relaxed);
+									results.push((index, Err(err)));
+									break;
+								}
+							},
+							CounterKind::Perf { .. } => None,
+						};
 						let mut result = match &counter.kind {
-							CounterKind::Valgrind(probe) => one(job, &dir, preload, &probe.valgrind_dir),
+							CounterKind::Valgrind(probe) => one(
+								job,
+								&dir,
+								preload,
+								&probe.valgrind_dir,
+								cpu.expect("sim has a CPU per worker"),
+							),
 							CounterKind::Perf { pmu, passes, .. } => native(job, &dir, preload, pmu, passes, threaded),
 						};
 						// A harness job measures its one benchmark, whose allocations its own pass counts.
@@ -1679,10 +1698,11 @@ fn run(
 								library: heap,
 								padded: true,
 								linked: matches!(counter.kind, CounterKind::Valgrind(_)),
-								cpus: match &counter.kind {
-									CounterKind::Perf { pmu, .. } => Some(&pmu.cpus),
-									CounterKind::Valgrind(_) => None,
+								cpus: match (&counter.kind, &cpu) {
+									(CounterKind::Perf { pmu, .. }, _) => Some(&pmu.cpus),
+									(CounterKind::Valgrind(_), cpu) => cpu.as_ref().map(std::slice::from_ref),
 								},
+								one_cpu: matches!(counter.kind, CounterKind::Valgrind(_)),
 							};
 							match heap::measure(job, pass, found.throughput, &dir) {
 								Ok(measurement) => {
@@ -2040,14 +2060,36 @@ struct Profiled {
 	loader: Option<preload::Loader>,
 }
 
-/// Runs one job under Valgrind with the library at `preload` in every process, its profiles and
-/// output in `dir`, and reads what it profiled, as finely as `detail` says.
-fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump) -> Result<Profiled, String> {
+/// The variable that has the preload fail a process unless Rust's `available_parallelism` would
+/// count one CPU, and serve it an empty cgroup membership, set on each process `sim` pins.
+pub(crate) const ONE_CPU: &str = "SWOLE_ONE_CPU";
+
+/// The CPU a `sim` count started now is pinned to, so a benchmark that sizes its work by the CPUs
+/// it may use counts the same on every host: the one the calling thread runs on, which swole may
+/// use, and which spreads counts as the scheduler spreads their threads. Any one counts the same.
+pub(crate) fn sim_cpu() -> Result<usize, String> {
+	#[cfg(target_os = "linux")]
+	{
+		unsafe extern "C" {
+			fn sched_getcpu() -> i32;
+		}
+		// SAFETY: it takes nothing.
+		let cpu = unsafe { sched_getcpu() };
+		usize::try_from(cpu)
+			.map_err(|_| format!("cannot find the CPU swole runs on: {}", std::io::Error::last_os_error()))
+	}
+	#[cfg(not(target_os = "linux"))]
+	Err("sim pins its counts to a CPU on Linux alone".to_owned())
+}
+
+/// Runs one job under Valgrind on `cpu` alone with the library at `preload` in every process, its
+/// profiles and output in `dir`, and reads what it profiled, as finely as `detail` says.
+fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump, cpu: usize) -> Result<Profiled, String> {
 	let label = &job.label;
 	let mut command = job.command();
 	resolve_valgrind_lib(&mut command)?;
 	// Set before the launch is padded, which then takes up whatever length the path has.
-	command.env(inputs::DIR, dir);
+	command.env(inputs::DIR, dir).env(ONE_CPU, "1");
 	// A `--program`'s shell inherits swole's environment, whose counter settings are a native count's.
 	// Removed before the launch is padded, which they would otherwise leave shorter than it was sized.
 	command
@@ -2063,6 +2105,7 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump) -> Result<Profil
 	// Valgrind expands every `%` in a file name, so one in the directory's stands for itself.
 	let escaped = dir.to_str().ok_or("a job's directory is not UTF-8")?.replace('%', "%%");
 	let mut valgrind = valgrind(detail)?;
+	perf::pin_command(&mut valgrind, &[cpu]);
 	valgrind
 		.arg(format!("--callgrind-out-file={escaped}/callgrind.%p"))
 		.arg(format!("--log-file={escaped}/valgrind.%p.log"))
@@ -2135,14 +2178,14 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump) -> Result<Profil
 }
 
 /// Runs one job under Valgrind, as [`profile`] does, and reads what it measured.
-fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str) -> Measured {
+fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str, cpu: usize) -> Measured {
 	let label = &job.label;
 	let Profiled {
 		stdout,
 		benchmarks,
 		pids,
 		loader,
-	} = profile(job, dir, preload, Dump::Function)?;
+	} = profile(job, dir, preload, Dump::Function, cpu)?;
 	if let Some(loader) = &loader
 		&& loader.valgrind != valgrind_dir
 	{

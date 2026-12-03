@@ -559,6 +559,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 							padded: false,
 							linked: false,
 							cpus: cpus.as_deref().or(perf.map(|perf| &perf.pmu.cpus[..])),
+							one_cpu: false,
 						},
 						declared[i],
 						&dir.join(side.name()),

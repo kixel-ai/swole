@@ -119,7 +119,9 @@ impl Launch {
 			// Only a native count sets them, on a job whose counters swole opened.
 			.env_remove(crate::perf::COUNTERS)
 			.env_remove(crate::perf::INHERIT)
-			.env_remove(crate::perf::ITERATIONS);
+			.env_remove(crate::perf::ITERATIONS)
+			// Only a `sim` count sets it, on a process it pinned.
+			.env_remove(crate::ONE_CPU);
 		command
 	}
 }
