@@ -1043,6 +1043,22 @@ fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result
 	Ok(Config { files, cli })
 }
 
+/// Names that Cargo's files and command-line options explicitly pass to launched programs.
+pub(crate) fn launch_env_keys(
+	dir: &Path,
+	args: &[String],
+	env: &BTreeMap<String, String>,
+) -> Result<BTreeSet<String>, String> {
+	let config = config(dir, args, env)?;
+	Ok(config
+		.files
+		.iter()
+		.chain(&config.cli)
+		.filter_map(|source| source.table.get("env")?.as_table())
+		.flat_map(|table| table.keys().cloned())
+		.collect())
+}
+
 /// Adds the config file at `path`, and the files it includes before it, to `out`.
 /// `including` holds the files whose includes led here, so a cycle fails instead of recursing.
 fn add_file(path: &Path, out: &mut Vec<Source>, including: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -1854,10 +1870,11 @@ mod tests {
 				.unwrap();
 			let stderr = String::from_utf8_lossy(&output.stderr);
 			assert!(output.status.success(), "{stderr}");
+			// Cargo may launch rustc through the shared compiler cache.
 			let running = stderr
 				.lines()
-				.find(|line| line.contains("Running `") && line.contains("--crate-name fixture"))
-				.unwrap();
+				.find(|line| line.trim_start().starts_with("Running `") && line.contains(" --crate-name fixture "))
+				.unwrap_or_else(|| panic!("Cargo reported no compiler invocation for fixture: {stderr}"));
 			running
 				.split(' ')
 				.filter(|flag| flag.starts_with("--cfg=m"))
