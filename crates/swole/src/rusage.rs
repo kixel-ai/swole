@@ -34,13 +34,18 @@ impl Usage {
 
 	/// What was used from `start` to `self`, added to `total`, whose peak memory becomes this one's.
 	pub fn add_since(self, start: Self, total: &mut Self) {
-		total.user_ns += self.user_ns - start.user_ns;
-		total.system_ns += self.system_ns - start.system_ns;
+		// macOS splits the process's CPU time between user and system as it reads it, so either can
+		// fall between two reads while their sum does not: each takes its share of the sum's rise.
+		// It can also drop the counts of threads that exit between them, which no read recovers.
+		let cpu = (self.user_ns + self.system_ns).saturating_sub(start.user_ns + start.system_ns);
+		let user = self.user_ns.saturating_sub(start.user_ns).min(cpu);
+		total.user_ns += user;
+		total.system_ns += cpu - user;
 		total.max_rss = self.max_rss;
-		total.minor_faults += self.minor_faults - start.minor_faults;
-		total.major_faults += self.major_faults - start.major_faults;
-		total.voluntary_switches += self.voluntary_switches - start.voluntary_switches;
-		total.involuntary_switches += self.involuntary_switches - start.involuntary_switches;
+		total.minor_faults += self.minor_faults.saturating_sub(start.minor_faults);
+		total.major_faults += self.major_faults.saturating_sub(start.major_faults);
+		total.voluntary_switches += self.voluntary_switches.saturating_sub(start.voluntary_switches);
+		total.involuntary_switches += self.involuntary_switches.saturating_sub(start.involuntary_switches);
 	}
 
 	/// The usage as the harness prints it, after `swole rusage `.
@@ -103,4 +108,31 @@ struct Rusage {
 
 unsafe extern "C" {
 	fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_user_time_that_falls_moves_its_share_to_the_system() {
+		let read = |user_ns, system_ns| Usage {
+			user_ns,
+			system_ns,
+			..Usage::default()
+		};
+		let mut total = Usage::default();
+		// 100 ns more CPU, though the split moved 30 ns of the start's user time to the system.
+		read(970, 1130).add_since(read(1000, 1000), &mut total);
+		assert_eq!((total.user_ns, total.system_ns), (0, 100));
+		read(1100, 1000).add_since(read(1000, 1000), &mut total);
+		assert_eq!((total.user_ns, total.system_ns), (100, 100));
+		// A count that fell with an exited thread adds nothing.
+		let faults = |minor_faults| Usage {
+			minor_faults,
+			..Usage::default()
+		};
+		faults(5).add_since(faults(9), &mut total);
+		assert_eq!(total.minor_faults, 0);
+	}
 }
