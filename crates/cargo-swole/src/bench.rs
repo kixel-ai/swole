@@ -1898,10 +1898,12 @@ impl Process {
 
 	/// Finishes every one of `processes`, even after one fails, and fails with the first failure.
 	fn finish_all(processes: impl IntoIterator<Item = Self>) -> Result<(), String> {
-		processes
-			.into_iter()
-			.map(Self::finish)
-			.fold(Ok(()), |all, finished| all.and(finished))
+		let mut all = Ok(());
+		for process in processes {
+			let finished = process.finish();
+			all = all.and(finished);
+		}
+		all
 	}
 
 	/// What starts `job`'s target timing, as [`Process::spawn`] says.
