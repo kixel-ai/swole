@@ -596,23 +596,8 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		"{}",
 		metrics::details(paired.then_some(base_details), head_details, &changes, &pick)
 	);
-	// Each side's measures with its wall-clock time, which a sweep's scaling fits beside them.
-	let timed = |side: usize| {
-		let mut measures = details[side].clone();
-		for (name, times) in &times {
-			if let Some(time) = [times.base(), times.head()][side].filter(|time| time.timer == Timer::Wall) {
-				measures
-					.entry(name.clone())
-					.or_default()
-					.push(Measure::new("time", time.nanos, UNIT));
-			}
-		}
-		measures
-	};
-	print!(
-		"{}",
-		crate::scaling::table(paired.then(|| timed(0)).as_ref(), &timed(1))
-	);
+	let [base_timed, head_timed] = swept(&times, &details);
+	print!("{}", crate::scaling::table(paired.then_some(&base_timed), &head_timed));
 	if let Some(sampling) = &sampling {
 		print!("{}", crate::profile::table(&profiles, pick.names(), sampling));
 	}
@@ -1679,7 +1664,34 @@ fn report(
 		commit,
 		host: base_description.as_deref().map(|description| (base_host, description)),
 	});
-	metrics::Report::new(Mode::Bench, (head_host, &head_native.describe()), base, benchmarks)
+	let [base_timed, head_timed] = swept(times, details);
+	let scaling = crate::scaling::report(base.is_some().then_some(&base_timed), &head_timed);
+	metrics::Report::new(
+		Mode::Bench,
+		(head_host, &head_native.describe()),
+		base,
+		benchmarks,
+		scaling,
+	)
+}
+
+/// Each side's measures with its wall-clock time, which a sweep's scaling fits beside them.
+fn swept(
+	times: &BTreeMap<String, Times>,
+	details: &[BTreeMap<String, Vec<Measure>>; 2],
+) -> [BTreeMap<String, Vec<Measure>>; 2] {
+	[0, 1].map(|side| {
+		let mut measures = details[side].clone();
+		for (name, times) in times {
+			if let Some(time) = [times.base(), times.head()][side].filter(|time| time.timer == Timer::Wall) {
+				measures
+					.entry(name.clone())
+					.or_default()
+					.push(Measure::new("time", time.nanos, UNIT));
+			}
+		}
+		measures
+	})
 }
 
 /// A time to five significant digits, more than load lets a run resolve.

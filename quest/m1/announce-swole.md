@@ -2,14 +2,14 @@
 
 ## Goal
 
-The maintainer has tried `swole` from crates.io on a real workspace and announced it, now that `swole`, `swole-macros`, and `cargo-swole` `0.1.0` are published.
+The maintainer has tried `swole` from crates.io on a real workspace and announced it, now that `swole`, `swole-macros`, and `cargo-swole` are published.
 
 ## Plan
 
 The maintainer writes the announcement; agents leave copy as a stub. Notes on what to cover:
 
 - What swole is: plain `#[bench]` functions measured three ways (`quick`, `sim`, `bench`).
-- Install: `cargo install --locked cargo-swole`, and `swole = "0.1"` under `[dev-dependencies]`.
+- Install: `cargo install --locked cargo-swole`, and `cargo add --dev swole`; the runner refuses a harness from another release, so install both from the latest one.
 - Valgrind 3.20 or later on `PATH` for `sim` and `inspect`.
 - Prebuilt binaries are not available yet ([release-binaries](/quest/m1/release-binaries.md)).
 
