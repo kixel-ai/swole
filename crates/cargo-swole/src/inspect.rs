@@ -43,7 +43,7 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 	let checkout = base.map(|base| Checkout::new(base, &options)).transpose()?;
 	let (before, head) = match &checkout {
 		Some(checkout) => {
-			let sides = checkout.select(&options)?;
+			let sides = checkout.select(&options, None)?;
 			(sides.base, sides.head)
 		}
 		None => (None, Some(options.cargo.clone())),
