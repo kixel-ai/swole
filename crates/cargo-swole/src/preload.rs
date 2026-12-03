@@ -49,6 +49,15 @@ pub fn install() -> Result<PathBuf, String> {
 	write("preload", LIBRARY)
 }
 
+/// Installs the deterministic test preload for this host.
+pub fn test() -> Result<PathBuf, String> {
+	let library = include_bytes!(concat!(env!("OUT_DIR"), "/test-preload.so"));
+	if library.is_empty() {
+		return Err("swole test needs a GNU x86_64 or aarch64 Linux preload: pass --real-time on this host".into());
+	}
+	write("test-preload", library)
+}
+
 /// Writes the preload that also verifies the loader of every measured Valgrind process.
 pub fn sim() -> Result<PathBuf, String> {
 	write("sim", SIM)
