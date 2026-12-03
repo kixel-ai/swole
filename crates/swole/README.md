@@ -5,15 +5,12 @@ instructions under Valgrind or with the host's perf counters, each alone in its 
 parallel, and times by wall clock, alone or paired with a base commit's, for Kixel Quest's `metrics.json` or a local compare. A
 benchmark written for it needs neither Criterion nor CodSpeed's crates.
 
-Add this to `Cargo.toml` and put the Rust code below in `benches/example.rs`. Use a runner and
-harness from the same release. For Git builds, use the revision in the
-[runner installation example](../../README.md). Update both revisions when upgrading. The
-runner's version check compares crate versions, so two Git revisions sharing a version can pass it.
+Add the harness with `cargo add --dev swole`, add this to `Cargo.toml`, and put the Rust code
+below in `benches/example.rs`. Use a runner and harness from the same release: install the
+[runner](../../README.md) with `cargo install --locked cargo-swole`, and upgrade both together.
+It refuses a harness whose version differs from its own.
 
 ```toml
-[dev-dependencies]
-swole = { git = "https://github.com/kixel-ai/swole", rev = "aabc67aa5cbdac7328ecf593c1334d0b02b3bb0f" }
-
 [[bench]]
 name = "example"
 harness = false
@@ -131,8 +128,10 @@ millisecond a sample fills, up to 50 ms a sample.
 A benchmark whose time is not its calls' wall clock, such as a server's own busy time, a thread's
 CPU time, or a fixture sized by how many calls it serves, times itself: its last parameter is
 `Iterations`, the calls it is to make, which a `for` loop takes, and it returns the
-`std::time::Duration` they took, after its one input if it has one. A count calls it for one
-iteration and counts all of it, untimed parts included.
+`std::time::Duration` they took, after its one input if it has one. `swole bench --out` records
+these durations in `own time (<host>)`, in nanoseconds per call. A paired run times both sides
+independently when the timer kind changes. A count calls it for one iteration and counts all of
+it, untimed parts included.
 
 What the function returns goes through `black_box` and drops after the count or the call's
 clock stops, before the next call, so returning a value keeps its computation and its free out
@@ -165,12 +164,12 @@ atomic add, and the first links the counter into the harness's list, lock-free, 
 allocates nothing and costs a few nanoseconds; add once a call rather than in a hot loop, since
 under `bench` the add is in the time and under `sim` in the instructions, alike on both sides.
 
-The benchmark fails, naming the counter, on a second counter of a name another took, and on an add
-while no call is measured: in setup, a `before` or `after` step, between samples, in the drop of
-what the call returned, or from a thread that outlived its call. swole sees whether a call is
-being measured, not which: a late add that lands while a later call is measured counts toward that
-call, so a worker's count is best gathered by the call itself, such as from the worker's stats
-before and after it.
+The benchmark fails, naming the counter, if the measurement's total exceeds `u64::MAX`, if a
+second counter takes the same name, or if an add lands while no call is measured: in setup, a
+`before` or `after` step, between samples, in the drop of what the call returned, or from a thread
+that outlived its call. A late add that lands while a later call is measured counts toward that
+call, so gather a worker's count in the call itself, such as from the worker's stats before and
+after it.
 
 ## Names
 
@@ -199,8 +198,9 @@ it runs only when `SWOLE_VERSION` names its own version, as swole of the same re
 Cargo's own `--bench` and `--quiet`; swole's `--benchmarks` chooses benchmarks.
 
 With `SWOLE_TIME=1` as well, it sets that benchmark up and then times it, a sample for
-each iteration count a line of stdin holds, printing its `swole throughput` line, if any, before
-the first, and `swole sample <nanoseconds>` on a
+each iteration count a line of stdin holds. Before the first sample, it prints `swole throughput`
+if throughput is declared and `swole timer own <name>` if the benchmark times itself. It prints
+`swole sample <nanoseconds>` on a
 line of its own after each, until stdin ends; on 64-bit Unix, after a `swole rusage` line of what the process
 used over the sample: user and system CPU nanoseconds, peak resident bytes, minor and major page
 faults, and voluntary and involuntary context switches, and, when one clock times the whole
@@ -213,11 +213,10 @@ With `SWOLE_PROFILE=1` beside `SWOLE_TIME`, on Linux, it starts every perf event
 the process with a `prctl` just after its clock starts and stops them just before the clock stops,
 around the calls of a sample or each call its clock brackets alone, so all they record lies within
 the time, or around each call of a benchmark that times itself. Before its first sample it prints
-`swole profiles <window>`, then, unless the benchmark times itself, `swole profile inside clock`
-alone on a line, so swole samples or traces what a time holds and nothing else, and knows a
-harness too old to: one that toggled the events outside its clock has no trace. The window says
-what its clock brackets: `sample`, a sample's calls at once, `call`, each call alone, or `own`,
-each run of a benchmark that times itself, whose calls may hold work its time leaves out.
+`swole profiles <window>`, so swole samples or traces what a time holds and nothing else. The
+window says what its clock brackets: `sample`, a sample's calls at once, `call`, each call alone,
+or `own`, each run of a benchmark that times itself, whose calls may hold work its time leaves
+out, so swole names no functions or waits for it.
 
 Under Valgrind with `--instr-atstart=no`, as swole runs it, each case's count is
 everything its call executes on every thread, between `ZERO_STATS` and
@@ -235,9 +234,9 @@ setup instead.
 
 Run by swole, it prints `swole threaded <name>` for a case beside which the process had another
 thread: one there when its call started or ended, or, under swole's preload or its macOS
-interposer, one its call started;
-and `swole alone <name>` for any other, so swole counts a case again under Valgrind when a harness
-too old to watch says neither.
+interposer, one its call started. A case it names no thread for ran alone, so swole counts a case
+again under Valgrind only when it names one, or when the program is CodSpeed's or a `--program`,
+whose threads swole cannot see.
 
 With `SWOLE_COUNTERS` set to how many Linux perf counters swole opened on the process before it
 ran the target, as `<rdpmc>+<read>` for a pass without inheritance, it starts them all after the
@@ -253,9 +252,7 @@ such a case, which it reads no counters of, swole counts again with `SWOLE_INHER
 `SWOLE_COUNTERS`: counters every thread inherits, which the kernel maps no page for. The harness
 uses the sum of both fields as the number of counters to read. It starts and stops them around
 each call with the same `prctl`s and reads each once after the last call with `read()`, every
-thread's count summed. Measured natively
-on Linux, it prints `swole inherits` beside its `swole libc` line, so swole asks that only of a
-harness that can. It
+thread's count summed. Measured natively on Linux, it prints its `swole libc` line first. It
 then prints a `swole rusage` line of what the process used over the call and
 `swole counted <value>... <name>`, each counter's value in the order swole opened them, before
 `swole ran <name>`. The benchmark itself needs no privilege: swole opens the counters with its
@@ -271,8 +268,10 @@ With `SWOLE_HEAP=1`, under the allocation interposer swole preloads (or on macOS
 first allocates once through the program's global allocator to see that the interposer counts
 it, then sets the case up and calls it twice, the interposer counting only from just before the
 second call to just after it, and prints `swole allocs <allocations> <bytes> <peak bytes> <name>`
-and, from an interposer that keeps it, `swole retained <bytes> <name>`, the bytes the second call
-allocated less every byte it freed, which may be negative; or `swole allocs bypassed <name>` when
+and `swole retained <bytes> <name>`, the bytes the second call
+allocated less every byte it freed, which may be negative, and `swole setup <bytes> <name>`, the
+bytes allocated less every byte freed from just before the case's setup to just before the second
+call, its setup, steps, and first call included; or `swole allocs bypassed <name>` when
 that first allocation never reached the interposer. Without
 the interposer, as in a static executable, it fails. See the
 [README](../../README.md#allocations).

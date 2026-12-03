@@ -1,0 +1,924 @@
+//! `swole test` end to end, on a fixture workspace whose tests hang, crash, fail, and leak state.
+
+mod common;
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use common::{Scratch, scratch};
+
+const MANIFEST: &str = r#"[package]
+name = "fx"
+edition = "2024"
+
+[workspace]
+
+[[test]]
+name = "custom"
+harness = false
+"#;
+
+/// Tests that misbehave when their variable is set: one hangs, leaving a child in its group
+/// whose pid it appends to `FX_PIDS`, one aborts, one fails, and one passes only alone.
+const LIB: &str = r#"#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(test)]
+static DIRTY: AtomicBool = AtomicBool::new(false);
+
+pub fn add(a: i32, b: i32) -> i32 {
+	a + b
+}
+
+/// Aborts without a core dump, which a host's core handler, such as apport, can hold the
+/// process for seconds writing.
+#[cfg(test)]
+fn abort() -> ! {
+	#[cfg(target_os = "linux")]
+	{
+		unsafe extern "C" {
+			fn prctl(option: i32, ...) -> i32;
+		}
+		const PR_SET_DUMPABLE: i32 = 4;
+		let zero: std::ffi::c_ulong = 0;
+		// SAFETY: takes unsigned longs alone.
+		unsafe { prctl(PR_SET_DUMPABLE, zero, zero, zero, zero) };
+	}
+	std::process::abort()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_passes() {
+		assert_eq!(add(1, 2), 3);
+	}
+
+	#[test]
+	fn b_hangs() {
+		if let Some(pids) = std::env::var_os("FX_PIDS") {
+			let child = std::process::Command::new("sleep").arg("1000").spawn().unwrap();
+			use std::io::Write;
+			let mut file = std::fs::OpenOptions::new().append(true).create(true).open(pids).unwrap();
+			writeln!(file, "{}", child.id()).unwrap();
+			std::mem::forget(child);
+			loop {
+				std::thread::park();
+			}
+		}
+	}
+
+	#[test]
+	fn c_aborts() {
+		if std::env::var_os("FX_ABORT").is_some() {
+			abort();
+		}
+	}
+
+	#[test]
+	fn d_dirties() {
+		DIRTY.store(true, Ordering::SeqCst);
+	}
+
+	#[test]
+	fn e_needs_clean() {
+		assert!(!DIRTY.load(Ordering::SeqCst), "an earlier test left DIRTY set");
+	}
+
+	#[test]
+	fn f_fails() {
+		if std::env::var_os("FX_FAIL").is_some() {
+			println!("printed before failing");
+			panic!("boom");
+		}
+	}
+
+	#[test]
+	#[ignore]
+	fn g_ignored() {}
+
+	#[test]
+	fn h_runs_itself() {
+		// Its child prints libtest's lines, its own result among them, into the same stdout.
+		if std::env::var_os("FX_CHILD").is_none() {
+			let status = std::process::Command::new(std::env::current_exe().unwrap())
+				.args(["--exact", "tests::h_runs_itself", "tests::i_shows_progress", "--test-threads=1"])
+				.env("FX_CHILD", "1")
+				.status()
+				.unwrap();
+			assert!(status.success());
+			// Dies after its child's run closed with its name passing.
+			if std::env::var_os("FX_LATE").is_some() {
+				abort();
+			}
+		}
+	}
+
+	#[test]
+	fn i_shows_progress() {
+		// A child's progress, unended, on the stderr the test shares.
+		let status = std::process::Command::new("sh").args(["-c", "printf 50%% >&2"]).status().unwrap();
+		assert!(status.success());
+	}
+
+	#[test]
+	fn j_runs_a_child_that_dies() {
+		// Its child, the binary run again on the same stdout, dies mid-test without closing its run,
+		// as a test that checks a signal's default action does.
+		if std::env::var_os("FX_DYING").is_some() {
+			abort();
+		}
+		// Fails after its child dies, hidden by it, though its harness lists it failed.
+		if std::env::var_os("FX_HIDDEN_FAIL").is_some() {
+			assert!(!DIRTY.load(Ordering::SeqCst), "an earlier test left DIRTY set");
+		}
+		let status = std::process::Command::new(std::env::current_exe().unwrap())
+			.args(["--exact", "tests::j_runs_a_child_that_dies", "--test-threads=1"])
+			.env("FX_DYING", "1")
+			.status()
+			.unwrap();
+		use std::os::unix::process::ExitStatusExt;
+		assert_eq!(status.signal(), Some(6));
+	}
+
+	#[test]
+	fn z_aborts_late() {
+		if std::env::var_os("FX_LATE").is_some() {
+			abort();
+		}
+	}
+}
+"#;
+
+/// A fresh fixture workspace named `name`, with `extra` appended to its library.
+fn fixture(name: &str, extra: &str) -> Scratch {
+	let dir = scratch(name);
+	std::fs::create_dir_all(dir.join("src")).unwrap();
+	std::fs::create_dir_all(dir.join("tests")).unwrap();
+	std::fs::write(dir.join("Cargo.toml"), MANIFEST).unwrap();
+	std::fs::write(dir.join("src/lib.rs"), format!("{LIB}{extra}")).unwrap();
+	std::fs::write(
+		dir.join("tests/it.rs"),
+		"#[test]\nfn integration() {\n\tassert_eq!(fx::add(2, 2), 4);\n}\n",
+	)
+	.unwrap();
+	std::fs::write(
+		dir.join("tests/custom.rs"),
+		"fn main() {\n\tprintln!(\"custom harness ran\");\n}\n",
+	)
+	.unwrap();
+	dir
+}
+
+/// `swole test` in `dir` with `args`, outside any mbx reservation.
+fn swole(dir: &Path, args: &[&str]) -> Command {
+	// These fixtures intentionally inherit failure switches, write a PID file outside TMPDIR
+	// and sleep against a real watchdog.
+	let mut flags = vec!["--no-sandbox", "--real-time"];
+	flags.extend(args);
+	installed(Path::new(env!("CARGO_BIN_EXE_swole")), dir, &flags)
+}
+
+/// `swole test` run from `program`, a copy of swole.
+fn installed(program: &Path, dir: &Path, args: &[&str]) -> Command {
+	let mut command = Command::new(program);
+	command
+		.arg("test")
+		.args(args)
+		.current_dir(dir)
+		.env("MBX_SCHED_DISABLE", "1")
+		.env_remove("CARGO_TARGET_DIR");
+	command
+}
+
+fn text(out: &Output) -> String {
+	format!(
+		"{}{}",
+		String::from_utf8_lossy(&out.stdout),
+		String::from_utf8_lossy(&out.stderr)
+	)
+}
+
+/// The block swole prints for the failed test `name`, from its `FAIL` line to the next.
+fn failure<'a>(text: &'a str, name: &str) -> &'a str {
+	let start = text
+		.find(&format!("] fx {name}: "))
+		.unwrap_or_else(|| panic!("no failure of {name}:\n{text}"));
+	let rest = &text[start..];
+	&rest[..rest.find("\nFAIL ").unwrap_or(rest.len())]
+}
+
+/// Whether the process `pid` still runs: a zombie its new parent has yet to reap is stopped.
+fn alive(pid: &str) -> bool {
+	let out = Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+	out.status.success() && !out.stdout.trim_ascii().starts_with(b"Z")
+}
+
+#[test]
+fn names_each_broken_test_and_runs_the_rest() {
+	let dir = fixture("swole-test-broken", "");
+	let pids = dir.join("pids");
+	// One batch a binary, so the leaking pair shares a process.
+	let out = swole(&dir, &["--timeout", "2s", "--jobs", "1"])
+		.env("FX_PIDS", &pids)
+		.env("FX_ABORT", "1")
+		.env("FX_FAIL", "1")
+		.output()
+		.unwrap();
+	let text = text(&out);
+	assert!(!out.status.success(), "{text}");
+	assert!(
+		failure(&text, "tests::b_hangs").contains("ran past 2s, so it was killed"),
+		"{text}"
+	);
+	// A test after the crash still ran, in a fresh process.
+	let aborted = failure(&text, "tests::c_aborts");
+	assert!(aborted.contains("crashed: signal 6 (SIGABRT)"), "{text}");
+	let leaked = failure(&text, "tests::e_needs_clean");
+	assert!(leaked.contains("it passes alone, so a test before it"), "{text}");
+	assert!(leaked.contains("an earlier test left DIRTY set"), "{text}");
+	let failed = failure(&text, "tests::f_fails");
+	assert!(failed.contains("it fails alone too"), "{text}");
+	assert!(
+		failed.contains("printed before failing") && failed.contains("boom"),
+		"{text}"
+	);
+	// a_passes, d_dirties, h_runs_itself, i_shows_progress, j_runs_a_child_that_dies (its result
+	// hidden by its child's run, then told by its run alone), z_aborts_late, the integration test,
+	// and the custom harness, run whole.
+	assert!(text.contains("swole: 8 passed, 4 failed, 1 ignored in "), "{text}");
+	// The hung test's child, and the one its run alone left, died with it.
+	let pids = std::fs::read_to_string(&pids).unwrap();
+	assert_eq!(pids.lines().count(), 2, "{pids}");
+	for pid in pids.lines() {
+		assert!(!alive(pid), "the hung test's child {pid} outlived it");
+	}
+}
+
+#[test]
+fn recovers_a_failures_output_a_later_crash_lost() {
+	let dir = fixture("swole-test-lost", "");
+	// f_fails fails, then h_runs_itself aborts in the same process before libtest prints f's
+	// output, after a child printed h_runs_itself passing, and z_aborts_late aborts in the next.
+	let out = swole(&dir, &["--jobs", "1", "f_fails", "h_runs_itself", "z_aborts_late"])
+		.env("FX_FAIL", "1")
+		.env("FX_LATE", "1")
+		.output()
+		.unwrap();
+	let text = text(&out);
+	assert!(!out.status.success(), "{text}");
+	let failed = failure(&text, "tests::f_fails");
+	assert!(
+		failed.contains("(from its run alone)") && failed.contains("boom"),
+		"{text}"
+	);
+	assert!(failure(&text, "tests::h_runs_itself").contains("crashed"), "{text}");
+	assert!(failure(&text, "tests::z_aborts_late").contains("crashed"), "{text}");
+}
+
+#[test]
+fn tells_what_a_test_whose_child_hid_its_result_did() {
+	let dir = fixture("swole-test-hidden", "");
+	// j_runs_a_child_that_dies passes, hidden by its dying child, and z_aborts_late aborts after it
+	// in the same process: the abort is z's alone.
+	let out = swole(&dir, &["--no-clippy", "--jobs", "1", "j_runs", "z_aborts_late"])
+		.env("FX_LATE", "1")
+		.output()
+		.unwrap();
+	let text = text(&out);
+	assert!(!out.status.success(), "{text}");
+	assert!(failure(&text, "tests::z_aborts_late").contains("crashed"), "{text}");
+	assert!(text.contains("swole: 1 passed, 1 failed, 0 ignored in "), "{text}");
+	// After d_dirties, it fails, hidden, and passes alone: still a failure, from shared state.
+	let out = swole(&dir, &["--no-clippy", "--jobs", "1", "d_dirties", "j_runs"])
+		.env("FX_HIDDEN_FAIL", "1")
+		.output()
+		.unwrap();
+	let text = self::text(&out);
+	assert!(!out.status.success(), "{text}");
+	let hidden = failure(&text, "tests::j_runs_a_child_that_dies");
+	assert!(hidden.contains("it passes alone, so a test before it"), "{text}");
+	assert!(text.contains("swole: 1 passed, 1 failed, 0 ignored in "), "{text}");
+}
+
+/// Tests that run after `tests::j_runs_a_child_that_dies`, hidden behind its dying child's run.
+const LATE: &str = r#"
+#[cfg(test)]
+mod tests_late {
+	use std::sync::atomic::Ordering;
+
+	#[test]
+	fn k_needs_clean() {
+		assert!(!crate::DIRTY.load(Ordering::SeqCst), "an earlier test left DIRTY set");
+	}
+
+	#[test]
+	fn l_aborts_if_dirty() {
+		if crate::DIRTY.load(Ordering::SeqCst) {
+			crate::abort();
+		}
+	}
+
+	#[test]
+	fn m_slow_1() {
+		std::thread::sleep(std::time::Duration::from_millis(700));
+	}
+
+	#[test]
+	fn m_slow_2() {
+		std::thread::sleep(std::time::Duration::from_millis(700));
+	}
+
+	#[test]
+	fn m_slow_3() {
+		std::thread::sleep(std::time::Duration::from_millis(700));
+	}
+
+	#[test]
+	fn m_slow_4() {
+		std::thread::sleep(std::time::Duration::from_millis(700));
+	}
+
+	#[test]
+	fn o_prints_a_cross_exit_then_fails() {
+		// What `--cross`'s runner prints once a binary exited zero, in a native run's output.
+		println!("\u{1}swole: exited 0\u{1}");
+		panic!("failed after printing an exit");
+	}
+
+	#[test]
+	fn n_prints_progress() {
+		// A child's progress, unended, on the stdout libtest then ends this test's line on.
+		let status = std::process::Command::new("sh").args(["-c", "printf 50%%"]).status().unwrap();
+		assert!(status.success());
+	}
+}
+"#;
+
+#[test]
+fn trusts_the_exit_over_what_a_hidden_run_printed() {
+	let dir = fixture("swole-test-trust", LATE);
+	let run = |filters: &[&str]| {
+		let mut args = vec!["--no-clippy", "--jobs", "1", "--timeout", "2s"];
+		args.extend(filters);
+		let out = swole(&dir, &args).output().unwrap();
+		(out.status.success(), text(&out))
+	};
+	// After d_dirties, a test hidden behind j's dying child fails: its harness lists it, and it
+	// passes alone, so shared state broke it.
+	let (passed, text) = run(&["d_dirties", "j_runs", "k_needs_clean"]);
+	assert!(!passed, "{text}");
+	let leaked = failure(&text, "tests_late::k_needs_clean");
+	assert!(leaked.contains("it passes alone, so a test before it"), "{text}");
+	assert!(text.contains("swole: 2 passed, 1 failed, 0 ignored in "), "{text}");
+	// One aborts there instead: each passes alone, yet the batch's crash still fails the run.
+	let (passed, text) = run(&["d_dirties", "j_runs", "l_aborts_if_dirty"]);
+	assert!(!passed, "{text}");
+	assert!(
+		text.contains("] fx: its process exited with signal 6 (SIGABRT) while one of tests::j_runs_a_child_that_dies, tests_late::l_aborts_if_dirty ran"),
+		"{text}"
+	);
+	assert!(text.contains("swole: 3 passed, 1 failed, 0 ignored in "), "{text}");
+	// Tests hidden behind it that outlast the bound together, each within it, pass, as does a test
+	// whose result a child's output joined.
+	let (passed, text) = run(&["j_runs", "m_slow", "n_prints"]);
+	assert!(passed, "{text}");
+	assert!(text.contains("swole: 6 passed, 0 failed, 0 ignored in "), "{text}");
+	// Only cross's runner says how a binary ended.
+	let (passed, text) = run(&["a_passes", "o_prints_a_cross_exit"]);
+	assert!(!passed, "{text}");
+	assert!(
+		failure(&text, "tests_late::o_prints_a_cross_exit_then_fails").contains("failed after printing an exit"),
+		"{text}"
+	);
+}
+
+#[test]
+fn lints_before_testing() {
+	let dir = fixture("swole-test-lints", "\npub fn one() -> i32 {\n\treturn 1;\n}\n");
+	let out = swole(&dir, &[]).output().unwrap();
+	let text = text(&out);
+	assert!(!out.status.success(), "{text}");
+	assert!(text.contains("needless_return"), "{text}");
+	assert!(!text.contains("swole: running"), "{text}");
+	// Clippy's warning passes when warnings are allowed, and goes unreported without clippy.
+	let out = swole(&dir, &["--allow-warnings", "a_passes"]).output().unwrap();
+	let allowed = self::text(&out);
+	assert!(out.status.success(), "{allowed}");
+	assert!(
+		allowed.contains("needless_return") && allowed.contains("1 passed"),
+		"{allowed}"
+	);
+	let out = swole(&dir, &["--no-clippy", "a_passes"]).output().unwrap();
+	let unlinted = self::text(&out);
+	assert!(out.status.success(), "{unlinted}");
+	assert!(!unlinted.contains("needless_return"), "{unlinted}");
+	// Only the ignored tests, beside the custom harness, which runs whole; and the host's alias.
+	let out = swole(&dir, &["--no-clippy", "--ignored", "--", "--target", "host-tuple"])
+		.output()
+		.unwrap();
+	let ignored = self::text(&out);
+	assert!(out.status.success(), "{ignored}");
+	assert!(
+		ignored.contains("swole: 2 passed, 0 failed, 0 ignored in "),
+		"{ignored}"
+	);
+	// A filter that names nothing fails rather than passing having run nothing.
+	let out = swole(&dir, &["--no-clippy", "no_such_test"]).output().unwrap();
+	assert!(!out.status.success());
+	assert!(self::text(&out).contains("no test's name contains no_such_test"));
+}
+
+#[test]
+fn chains_the_configured_runner_and_signals_through_it() {
+	let dir = fixture("swole-test-runner", "");
+	let log = dir.join("runner.log");
+	let runner = dir.join("runner.sh");
+	// A runner that passes SIGTERM on, as `simctl spawn` does.
+	std::fs::write(
+		&runner,
+		"#!/bin/sh\necho \"launch $*\" >> \"$FX_LOG\"\necho \"path $PATH\" >> \"$FX_LOG\"\n\"$@\" &\nchild=$!\ntrap 'echo TERM >> \"$FX_LOG\"; kill -TERM $child' TERM\nwait $child\nstatus=$?\nwait $child 2>/dev/null\nexit $status\n",
+	)
+	.unwrap();
+	use std::os::unix::fs::PermissionsExt;
+	std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+	let rustc = Command::new("rustc").arg("-vV").output().unwrap();
+	let host = String::from_utf8(rustc.stdout).unwrap();
+	let host = host.lines().find_map(|line| line.strip_prefix("host: ")).unwrap();
+	// A string, which an array swole set on the command line could not merge with, read from a
+	// directory below the workspace's root, as Cargo reads it, beside a PATH Cargo forces on what
+	// it runs, which the test gets.
+	let path = format!("{}:/swole-forced", std::env::var("PATH").unwrap());
+	std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+	std::fs::write(
+		dir.join(".cargo/config.toml"),
+		format!("[target.{host}]\nrunner = \"./runner.sh\"\n\n[env]\nPATH = {{ value = {path:?}, force = true }}\n"),
+	)
+	.unwrap();
+	// Installed under a path with a space, which a string runner cannot hold.
+	let installed_at = dir.join("with space/swole");
+	std::fs::create_dir_all(installed_at.parent().unwrap()).unwrap();
+	// Linked rather than copied: a copy's write descriptor, inherited by a child another test
+	// thread forks, makes running it fail with ETXTBSY.
+	std::fs::hard_link(env!("CARGO_BIN_EXE_swole"), &installed_at).unwrap();
+	let out = installed(
+		&installed_at,
+		&dir.join("src"),
+		&["--timeout", "2s", "a_passes", "b_hangs"],
+	)
+	.env("FX_LOG", &log)
+	.env("FX_PIDS", dir.join("pids"))
+	.output()
+	.unwrap();
+	let text = text(&out);
+	assert!(!out.status.success(), "{text}");
+	assert!(failure(&text, "tests::b_hangs").contains("ran past 2s"), "{text}");
+	assert!(text.contains("1 passed, 1 failed"), "{text}");
+	let log = std::fs::read_to_string(&log).unwrap();
+	assert!(log.contains(" --list --format terse\n"), "{log}");
+	assert!(
+		log.contains(" --test-threads=1 --format=pretty --color=never --exact tests::a_passes\n"),
+		"{log}"
+	);
+	assert!(log.contains(&format!("path {path}\n")), "{log}");
+	assert!(
+		log.lines().any(|line| line == "TERM"),
+		"the runner never got SIGTERM:\n{log}"
+	);
+}
+
+#[test]
+fn runs_each_binary_through_cross_with_init() {
+	let dir = fixture("swole-test-cross", "");
+	// cross runs Cargo in a container; this one runs it here, recording what it was given.
+	let bin = dir.join("bin");
+	std::fs::create_dir_all(&bin).unwrap();
+	std::fs::write(
+		bin.join("cross"),
+		// Its build reports each manifest under `/project`, where cross 0.2.5 mounts the workspace.
+		"#!/usr/bin/env bash\nset -o pipefail\necho \"opts=[$CROSS_CONTAINER_OPTS] $*\" >> \"$FX_LOG\"\ncase \" $* \" in\n*\" --no-run \"*) cargo \"$@\" | sed \"s#\\\"manifest_path\\\":\\\"$(pwd -P)#\\\"manifest_path\\\":\\\"/project#g\" ;;\n*) exec cargo \"$@\" ;;\nesac\n",
+	)
+	.unwrap();
+	use std::os::unix::fs::PermissionsExt;
+	std::fs::set_permissions(bin.join("cross"), std::fs::Permissions::from_mode(0o755)).unwrap();
+	let rustc = Command::new("rustc").arg("-vV").output().unwrap();
+	let host = String::from_utf8(rustc.stdout).unwrap();
+	let host = host
+		.lines()
+		.find_map(|line| line.strip_prefix("host: "))
+		.unwrap()
+		.to_owned();
+	let path =
+		std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())))
+			.unwrap();
+	let log = dir.join("cross.log");
+	// Two batches, so d_dirties and e_needs_clean never share a process.
+	let out = swole(
+		&dir,
+		&["--cross", "--no-clippy", "--jobs", "2", "--", "--target", &host],
+	)
+	.env("PATH", path)
+	.env("FX_LOG", &log)
+	.env("FX_FAIL", "1")
+	.env("FX_ABORT", "1")
+	.output()
+	.unwrap();
+	let text = text(&out);
+	assert!(!out.status.success(), "{text}");
+	assert!(failure(&text, "tests::f_fails").contains("boom"), "{text}");
+	// Cargo exits 101 for the crash too, but the runner says how the binary ended.
+	assert!(
+		failure(&text, "tests::c_aborts").contains("crashed: signal 6 (SIGABRT)"),
+		"{text}"
+	);
+	assert!(text.contains("swole: 10 passed, 2 failed, 1 ignored in "), "{text}");
+	let log = std::fs::read_to_string(&log).unwrap();
+	let (build, runs) = log.split_once('\n').unwrap();
+	assert!(build.starts_with("opts=[] test --no-run "), "{log}");
+	// Each list and batch runs in a container whose first process passes signals on.
+	assert!(
+		runs.lines().all(|line| line.starts_with("opts=[--init] test ")),
+		"{log}"
+	);
+}
+
+#[test]
+fn shuffles_batch_membership_and_supported_libtest_order_by_seed() {
+	let mut source = String::from(
+		r#"
+#[cfg(test)]
+mod order {
+	fn record(name: &str) {
+		use std::io::Write;
+		let path = std::env::var_os("FX_ORDER").unwrap();
+		let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+		file.write_all(format!("{} {name}\n", std::process::id()).as_bytes()).unwrap();
+	}
+"#,
+	);
+	for name in 'a'..='h' {
+		source.push_str(&format!("#[test] fn {name}() {{ record(\"{name}\"); }}\n"));
+	}
+	source.push('}');
+	let dir = fixture("swole-test-shuffle", &source);
+	let log = dir.join("order");
+	let run = |seed: &str, jobs: &str, unstable: bool| {
+		std::fs::write(&log, "").unwrap();
+		let mut cmd = swole(&dir, &["--no-clippy", "--jobs", jobs, "--shuffle", seed, "order::"]);
+		cmd.env("FX_ORDER", &log).env_remove("RUSTC_BOOTSTRAP");
+		if unstable {
+			// libtest's runtime switch permits the same -Z flags as the nightly compiler.
+			cmd.env("RUSTC_BOOTSTRAP", "1");
+		}
+		let out = cmd.output().unwrap();
+		assert!(out.status.success(), "{}", text(&out));
+		let mut groups = std::collections::BTreeMap::<String, String>::new();
+		for line in std::fs::read_to_string(&log).unwrap().lines() {
+			let (pid, name) = line.split_once(' ').unwrap();
+			groups.entry(pid.to_owned()).or_default().push_str(name);
+		}
+		let mut groups: Vec<_> = groups.into_values().collect();
+		groups.sort();
+		groups
+	};
+	let first = run("7", "2", false);
+	assert_eq!(first.len(), 2);
+	assert_eq!(first, run("7", "2", false));
+	assert_ne!(first, run("8", "2", false));
+	let one = run("7", "1", true);
+	assert_eq!(one, run("7", "1", true));
+	assert_ne!(one, run("8", "1", true));
+}
+
+#[cfg(all(
+	target_os = "linux",
+	target_env = "gnu",
+	any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod native {
+	use super::*;
+
+	fn strict(dir: &Path, args: &[&str]) -> Command {
+		installed(Path::new(env!("CARGO_BIN_EXE_swole")), dir, args)
+	}
+
+	#[test]
+	fn rejects_expired_waits_and_allows_ready_io_and_paused_time() {
+		let dir = fixture(
+			"swole-test-clock",
+			r#"
+#[cfg(test)]
+mod clock {
+	use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+	const MS: Duration = Duration::from_millis(1);
+
+	#[test]
+	fn native_sleep() { std::thread::sleep(MS); }
+
+	#[tokio::test]
+	async fn async_sleep() { tokio::time::sleep(MS).await; }
+
+	#[tokio::test(start_paused = true)]
+	async fn paused() { tokio::time::sleep(Duration::from_secs(3600)).await; }
+
+	#[tokio::test]
+	async fn ready_io() {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		tokio::time::timeout(Duration::from_secs(5), async {
+			let (client, server) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+			client.unwrap();
+			server.unwrap();
+		}).await.unwrap();
+	}
+
+	#[test]
+	fn random_clock() {
+		let mut bytes = [0_u8; 8];
+		assert_eq!(unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) }, 0);
+		let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+		assert_eq!(since.as_secs(), 1767225600);
+		let a = Instant::now();
+		let b = Instant::now();
+		let step = b.duration_since(a).as_nanos();
+		assert!(step > 0);
+		if let Some(path) = std::env::var_os("FX_SAMPLE") {
+			std::fs::write(path, format!("{bytes:?} {step}")).unwrap();
+		}
+	}
+
+	#[test]
+	fn random_batch_a() { batch_sample("a"); }
+	#[test]
+	fn random_batch_b() { batch_sample("b"); }
+	fn batch_sample(name: &str) {
+		if let Some(dir) = std::env::var_os("FX_BATCH_SAMPLES") {
+			let mut word = 0_u64;
+			assert_eq!(unsafe { libc::getentropy((&mut word as *mut u64).cast(), 8) }, 0);
+			std::fs::write(std::path::Path::new(&dir).join(name), word.to_le_bytes()).unwrap();
+		}
+	}
+
+	#[test]
+	fn expired_poll() {
+		unsafe { libc::poll(std::ptr::null_mut(), 0, 1); }
+	}
+
+	#[test]
+	fn expired_epoll_mask() {
+		unsafe {
+			let fd = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+			assert!(fd >= 0);
+			let mut event: libc::epoll_event = std::mem::zeroed();
+			libc::epoll_pwait(fd, &mut event, 1, 1, std::ptr::null());
+		}
+	}
+
+	#[test]
+	fn clock_sleep() {
+		let span = libc::timespec { tv_sec: 0, tv_nsec: 1_000_000 };
+		unsafe { libc::clock_nanosleep(libc::CLOCK_MONOTONIC, 0, &span, std::ptr::null_mut()); }
+	}
+
+	#[test]
+	fn past_sleep() {
+		let at = libc::timespec { tv_sec: 1, tv_nsec: 0 };
+		assert_eq!(unsafe { libc::clock_nanosleep(libc::CLOCK_MONOTONIC, libc::TIMER_ABSTIME, &at, std::ptr::null_mut()) }, 0);
+	}
+
+	#[test]
+	fn expired_semaphore() {
+		unsafe {
+			let mut sem = std::mem::zeroed();
+			assert_eq!(libc::sem_init(&mut sem, 0, 0), 0);
+			let mut at = std::mem::zeroed();
+			assert_eq!(libc::clock_gettime(libc::CLOCK_REALTIME, &mut at), 0);
+			libc::sem_timedwait(&mut sem, &at);
+		}
+	}
+
+	#[test]
+	fn expired_clockwait() {
+		unsafe extern "C" {
+			fn pthread_cond_clockwait(cond: *mut libc::pthread_cond_t, mutex: *mut libc::pthread_mutex_t,
+				clock: libc::clockid_t, at: *const libc::timespec) -> i32;
+		}
+		unsafe {
+			let mut cond = libc::PTHREAD_COND_INITIALIZER;
+			let mut mutex = libc::PTHREAD_MUTEX_INITIALIZER;
+			libc::pthread_mutex_lock(&mut mutex);
+			let mut at: libc::timespec = std::mem::zeroed();
+			libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut at);
+			pthread_cond_clockwait(&mut cond, &mut mutex, libc::CLOCK_MONOTONIC, &at);
+		}
+	}
+
+	#[test]
+	fn expired_futex() {
+		let value = 0_i32;
+		let span = libc::timespec { tv_sec: 0, tv_nsec: 1_000_000 };
+		unsafe { libc::syscall(libc::SYS_futex, &value, libc::FUTEX_WAIT, 0, &span, 0, 0); }
+	}
+
+	#[test]
+	fn armed_timerfd() {
+		unsafe {
+			let fd = libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_CLOEXEC);
+			assert!(fd >= 0);
+			let mut timer: libc::itimerspec = std::mem::zeroed();
+			assert_eq!(libc::timerfd_settime(fd, 0, &timer, std::ptr::null_mut()), 0);
+			timer.it_value.tv_nsec = 1_000_000;
+			libc::timerfd_settime(fd, 0, &timer, std::ptr::null_mut());
+		}
+	}
+
+	#[test]
+	fn armed_timer() {
+		unsafe {
+			let mut id: libc::timer_t = std::ptr::null_mut();
+			assert_eq!(libc::timer_create(libc::CLOCK_MONOTONIC, std::ptr::null_mut(), &mut id), 0);
+			let mut timer: libc::itimerspec = std::mem::zeroed();
+			timer.it_value.tv_sec = 100;
+			libc::timer_settime(id, 0, &timer, std::ptr::null_mut());
+		}
+	}
+
+	#[test]
+	fn expired_cond() {
+		unsafe {
+			let mut cond = libc::PTHREAD_COND_INITIALIZER;
+			let mut mutex = libc::PTHREAD_MUTEX_INITIALIZER;
+			libc::pthread_mutex_lock(&mut mutex);
+			let mut at: libc::timespec = std::mem::zeroed();
+			libc::clock_gettime(libc::CLOCK_REALTIME, &mut at);
+			libc::pthread_cond_timedwait(&mut cond, &mut mutex, &at);
+		}
+	}
+}
+"#,
+		);
+		std::fs::write(dir.join("Cargo.toml"), format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\ntokio = {{ version = \"=1.54.1\", features = [\"rt\", \"macros\", \"net\", \"time\", \"test-util\"] }}\n")).unwrap();
+		let out = strict(&dir, &["--no-clippy", "--no-sandbox", "--jobs", "1", "clock::"])
+			.output()
+			.unwrap();
+		let report = text(&out);
+		assert!(!out.status.success(), "{report}");
+		for (name, call) in [
+			("native_sleep", "nanosleep"),
+			("async_sleep", "epoll_"),
+			("expired_poll", "poll"),
+			("expired_futex", "SYS_FUTEX"),
+			("armed_timerfd", "timerfd_settime"),
+			("armed_timer", "timer_settime"),
+			("expired_cond", "pthread_cond_timedwait"),
+			("expired_clockwait", "pthread_cond_clockwait"),
+			("expired_epoll_mask", "epoll_pwait"),
+			("clock_sleep", "clock_nanosleep"),
+			("expired_semaphore", "sem_timedwait"),
+		] {
+			let result = failure(&report, &format!("clock::{name}"));
+			assert!(result.contains(call) && result.contains("--real-time"), "{result}");
+		}
+		assert!(report.contains("6 passed, 11 failed"), "{report}");
+		let out = strict(
+			&dir,
+			&[
+				"--no-clippy",
+				"--no-sandbox",
+				"--real-time",
+				"native_sleep",
+				"async_sleep",
+			],
+		)
+		.output()
+		.unwrap();
+		assert!(
+			out.status.success() && text(&out).contains("2 passed"),
+			"{}",
+			text(&out)
+		);
+		let sample = |warp: bool, seed: &str| {
+			let path = dir.join("sample");
+			let mut args = vec!["--no-clippy", "--no-sandbox", "--shuffle", seed, "random_clock"];
+			if warp {
+				args.push("--time-warp");
+			}
+			let out = strict(&dir, &args).env("FX_SAMPLE", &path).output().unwrap();
+			assert!(out.status.success(), "{}", text(&out));
+			std::fs::read_to_string(path).unwrap()
+		};
+		let batches = strict(&dir, &["--no-clippy", "--no-sandbox", "--jobs", "2", "random_batch"])
+			.env("FX_BATCH_SAMPLES", &*dir)
+			.output()
+			.unwrap();
+		assert!(batches.status.success(), "{}", text(&batches));
+		assert_ne!(
+			std::fs::read(dir.join("a")).unwrap(),
+			std::fs::read(dir.join("b")).unwrap()
+		);
+		let fixed = sample(false, "7");
+		assert!(fixed.ends_with(" 1000"), "{fixed}");
+		let warped = sample(true, "7");
+		assert_eq!(warped, sample(true, "7"));
+		assert_ne!(warped, sample(true, "8"));
+		assert_eq!(fixed.rsplit_once(' ').unwrap().0, warped.rsplit_once(' ').unwrap().0);
+	}
+
+	#[test]
+	fn detects_an_expired_wait_that_also_submits_io() {
+		let dir = fixture("swole-test-ring", include_str!("test/ring.rs.in"));
+		std::fs::write(
+			dir.join("Cargo.toml"),
+			format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\nio-uring = \"=0.7.17\"\n"),
+		)
+		.unwrap();
+		let out = strict(&dir, &["--no-clippy", "--no-sandbox", "ring::"])
+			.output()
+			.unwrap();
+		let report = text(&out);
+		if dir.join("ring-unavailable").exists() {
+			assert!(out.status.success() && report.contains("3 passed"), "{report}");
+		} else {
+			assert!(
+				!out.status.success() && report.contains("2 passed, 1 failed"),
+				"{report}"
+			);
+			assert!(
+				failure(&report, "ring::expired").contains("io_uring_enter waited on real time"),
+				"{report}"
+			);
+		}
+	}
+
+	#[test]
+	fn isolates_the_network_files_and_environment_of_each_batch() {
+		let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let port = holder.local_addr().unwrap().port();
+		let dir = fixture(
+			"swole-test-isolation",
+			&format!(
+				r#"
+#[cfg(test)]
+mod isolation {{
+	fn isolated() {{
+		use std::net::{{TcpListener, TcpStream}};
+		let _private = TcpListener::bind(("localhost", {port})).unwrap();
+		std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap();
+		assert!(std::fs::read_dir("/proc/self/fd").unwrap().next().is_some());
+		assert_eq!(TcpStream::connect("192.0.2.1:1").unwrap_err().raw_os_error(), Some(101));
+		assert!(std::env::var_os("FX_HOST_ONLY").is_none());
+		assert_eq!(std::env::var("FX_CAPTURED").unwrap(), "cargo");
+		assert_eq!(std::fs::read_to_string("fixture").unwrap(), "read only");
+		use std::os::unix::fs::PermissionsExt;
+		let denied = |result: std::io::Result<()>| assert!(matches!(result.unwrap_err().raw_os_error(), Some(13 | 30)));
+		denied(std::fs::write("fixture", "changed"));
+		denied(std::fs::set_permissions("fixture", std::fs::Permissions::from_mode(0o600)));
+		denied(std::fs::File::open("fixture").unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH));
+		let tmp = std::env::temp_dir();
+		let writable = std::fs::File::create_new(tmp.join("batch-private")).unwrap();
+		writable.set_permissions(std::fs::Permissions::from_mode(0o600)).unwrap();
+		writable.set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+		assert_eq!(tmp, std::path::PathBuf::from(std::env::var_os("CARGO_TARGET_TMPDIR").unwrap()));
+	}}
+	#[test] fn first() {{ isolated(); }}
+	#[test] fn second() {{ isolated(); }}
+}}
+"#
+			),
+		);
+		std::fs::write(dir.join("fixture"), "read only").unwrap();
+		let before = std::fs::metadata(dir.join("fixture")).unwrap();
+		std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+		std::fs::write(dir.join(".cargo/config.toml"), "[env]\nFX_CAPTURED = \"cargo\"\n").unwrap();
+		let out = strict(&dir, &["--no-clippy", "--jobs", "2", "isolation::"])
+			.env("FX_HOST_ONLY", "private")
+			.output()
+			.unwrap();
+		let report = text(&out);
+		// On a distribution that restricts unprivileged user namespaces, verify fail-closed
+		// against an independent probe of the kernel, including UID mapping.
+		if report.contains("cannot set up the test namespaces") {
+			let probe = Command::new("unshare")
+				.args(["--user", "--map-current-user", "--net", "--ipc", "--mount", "true"])
+				.output()
+				.unwrap();
+			assert!(!probe.status.success(), "namespace probe succeeded: {report}");
+			assert!(!out.status.success() && report.contains("--no-sandbox"), "{report}");
+		} else if report.contains("cannot restrict the test filesystem") {
+			// LANDLOCK_CREATE_RULESET_VERSION queries the highest ABI without installing a policy.
+			let abi = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0usize, 1u32) };
+			assert!(
+				abi < 3 && !out.status.success() && report.contains("--no-sandbox"),
+				"{report}"
+			);
+		} else {
+			assert!(out.status.success() && report.contains("2 passed"), "{report}");
+		}
+		assert_eq!(std::fs::read_to_string(dir.join("fixture")).unwrap(), "read only");
+		let after = std::fs::metadata(dir.join("fixture")).unwrap();
+		assert_eq!(after.permissions(), before.permissions());
+		assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+	}
+}

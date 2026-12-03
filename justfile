@@ -37,6 +37,27 @@ ci: check test doc
 run *args:
     cargo run --locked --quiet --release --bin swole -- {{ args }}
 
+# Publish a release PR that landed, then open or update the next one: release.yml runs it with a GitHub App token.
+release:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    : "${GITHUB_TOKEN:?release needs a GitHub token}"
+    # release-plz publishes only a release PR's commit (release_always = false), so try each commit that
+    # changed the workspace's version since the last release, oldest first: a later push can replace the
+    # run a release PR's own push started, and the merge queue can land more PRs behind it. An unpublished
+    # release PR publishes at its commit alone, keeping later changes out of it; every other commit does nothing.
+    last=$(git describe --tags --abbrev=0 --match 'swole-v*' 2>/dev/null || true)
+    start=$(git symbolic-ref --quiet --short HEAD || git rev-parse HEAD)
+    trap 'git checkout --quiet "$start"' EXIT
+    range=(HEAD)
+    [[ -z "$last" ]] || range=("$last..HEAD")
+    for commit in $(git rev-list --first-parent --reverse "${range[@]}" -- Cargo.toml); do
+        git checkout --quiet --detach "$commit"
+        release-plz release --git-token "$GITHUB_TOKEN"
+    done
+    git checkout --quiet "$start"
+    release-plz release-pr --git-token "$GITHUB_TOKEN"
+
 # Apply formatters without changing program behavior.
 fix:
     cargo clippy --locked --fix --allow-staged --allow-dirty --workspace --all-targets

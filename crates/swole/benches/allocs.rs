@@ -271,6 +271,28 @@ fn beside(_idle: &std::thread::JoinHandle<()>) -> Vec<u8> {
 	vec![1; 1000]
 }
 
+/// A setup that starts a thread and joins it before the call, whose allocations the setup's heap
+/// counts, so that count is a sample though no thread is left to see.
+fn joined() -> Vec<u8> {
+	std::thread::spawn(|| vec![1u8; 1000]).join().unwrap()
+}
+
+#[bench(setup = joined)]
+fn after(input: &mut [u8]) -> usize {
+	input.len()
+}
+
+/// An arg the case's builder holds, in a box the harness frees as the setup runs, so the setup
+/// holds nothing.
+#[bench(args = [8], setup = same)]
+fn arged(n: &mut usize) -> usize {
+	*n
+}
+
+fn same(n: usize) -> usize {
+	n
+}
+
 fn main() {
 	swole::main();
 }

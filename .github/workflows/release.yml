@@ -1,92 +1,72 @@
 name: Release
 
-# Publishes swole-macros, swole, and cargo-swole when the dispatched ref carries a version
-# crates.io lacks, in dependency order; the crates-io environment refuses any ref but main.
-# Dispatch only, since crates.io creates a crate only from a person's first publish, and until
-# then every run fails plan. Every step skips what is already published, so a new dispatch
-# finishes what a failed run left; re-running a failed job instead reuses the plan of crates it
-# found missing, so it cannot.
+# release-plz opens a release PR from `main` (a version bump and changelogs), and publishes
+# swole-macros, swole, and cargo-swole to crates.io once that PR lands (release_always = false in
+# .release-plz.toml), so an ordinary merge never publishes. The merge queue lands the release PR like
+# any other, and `just release` also tries every commit a replaced run skipped.
+#
+# crates.io trusts only this workflow in the crates-io environment, which only main may deploy to, so
+# no registry token is stored: release-plz exchanges the job's OIDC token for a short-lived one.
 on:
+  push:
+    branches: [main]
+    # A push that can't change a crate or this workflow has nothing to release.
+    paths:
+      - "crates/**"
+      # cargo-swole's published README.
+      - "README.md"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".release-plz.toml"
+      - "justfile"
+      - "flake.nix"
+      - "flake.lock"
+      - ".github/workflows/release.yml"
+  # Releasing by hand, such as after a failed run. Dispatch it on main; the job refuses any other ref.
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# One release job at a time. A newer push replaces a pending run, which `just release` covers.
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
-  plan:
+  release:
+    name: Plz
     runs-on: ubuntu-24.04
-    outputs:
-      packages: ${{ steps.plan.outputs.packages }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # The crates share the workspace's version and publish together, so each one crates.io
-      # lacks at it publishes, after the ones it depends on.
-      - id: plan
-        shell: python3 {0}
-        run: |
-          import json, os, tomllib, urllib.error, urllib.request
-
-          version = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
-          missing = []
-          for name in ["swole-macros", "swole", "cargo-swole"]:
-              url = f"https://index.crates.io/{name[:2]}/{name[2:4]}/{name}"
-              request = urllib.request.Request(url, headers={"User-Agent": "swole-release (github.com/kixel-ai/swole)"})
-              try:
-                  with urllib.request.urlopen(request, timeout=30) as response:
-                      lines = response.read().decode().splitlines()
-              except urllib.error.HTTPError as e:
-                  if e.code == 404:
-                      raise SystemExit(f"{name} is not on crates.io: publish its first version by hand, since trusted publishing cannot create a crate")
-                  raise
-              if version not in {json.loads(line)["vers"] for line in lines}:
-                  missing.append(name)
-          print(f"publishing {missing or 'nothing'} at {version}")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              out.write(f"packages={' '.join(f'-p {name}' for name in missing)}\n")
-
-  # Packaging runs build scripts, so it runs here, without the publishing job's OIDC
-  # credentials, which every step of that job can request.
-  package:
-    needs: plan
-    if: needs.plan.outputs.packages != ''
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - env:
-          PACKAGES: ${{ needs.plan.outputs.packages }}
-        run: |
-          read -ra packages <<< "$PACKAGES"
-          cargo package --locked "${packages[@]}"
-
-  crate:
-    needs: [plan, package]
-    if: needs.plan.outputs.packages != ''
-    runs-on: ubuntu-24.04
-    # crates.io trusts this workflow only in this environment, which only main may deploy to.
+    if: github.repository_owner == 'kixel-ai' && github.ref == 'refs/heads/main'
+    # Holds the GitHub App key and is what crates.io trusts; only main may deploy to it.
     environment: crates-io
     permissions:
       contents: read
+      # For release-plz's trusted publishing to crates.io.
       id-token: write
     steps:
+      # A GitHub App token, so release-plz can push the release branch and tags and open its PR, with
+      # the repository's GITHUB_TOKEN kept read-only.
+      - name: Generate GitHub token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
+        id: generate-token
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          # Only what release-plz needs.
+          permission-contents: write
+          permission-pull-requests: write
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
-      - id: auth
-        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-      # --no-verify builds nothing, so no build script runs beside the token. Cargo publishes the
-      # packages in dependency order, waiting for each to reach the index.
-      - name: Publish
+          # release-plz reads the tags and the history since the last release.
+          fetch-depth: 0
+          # release-plz pushes with this credential, so the checkout keeps it.
+          token: ${{ steps.generate-token.outputs.token }}
+
+      - uses: ./.github/actions/nix
+
+      - name: Release
+        run: nix develop --command just release
         env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-          PACKAGES: ${{ needs.plan.outputs.packages }}
-        run: |
-          read -ra packages <<< "$PACKAGES"
-          cargo publish --locked --no-verify "${packages[@]}"
+          GITHUB_TOKEN: ${{ steps.generate-token.outputs.token }}

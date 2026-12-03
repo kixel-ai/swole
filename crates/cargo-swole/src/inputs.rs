@@ -1,16 +1,19 @@
 //! What a counted benchmark read of its host: the environment variables its process looked up
 //! and the paths it read, as swole's preload traced them (trace.rs), and the variables its build
-//! read, as Cargo reported the units it compiled. The variables enter the benchmark's environment
+//! read, as Cargo reported the units it compiled. The variables, and each path the host owns, as
+//! its call, errno, and a link's target and never its contents, enter the benchmark's environment
 //! hash, which its series carry beside the host's fingerprint, so a benchmark that reads another
-//! value counts in a series of its own while every other keeps its own. A read a measured call
-//! made fails an exact count, whose cost then moves with the host.
+//! value, or finds a path where another host has none, counts in a series of its own while every
+//! other keeps its own. A read a measured call made fails an exact count, whose cost then moves
+//! with the host.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
 use crate::fingerprint::Fnv;
+use crate::reuse::Entry;
 
 /// The variable naming the directory the preload writes each process's trace to.
 pub const DIR: &str = "SWOLE_INPUTS";
@@ -23,16 +26,20 @@ pub struct Trace {
 	pub env: BTreeMap<String, BTreeSet<Option<String>>>,
 	/// Each path read, by call, with what it found: `<call> <errno> <path>`, then a link's target
 	/// (`-> <target>`), `fopen`'s mode (`mode=<mode>`), and the call's flags or mode
-	/// (`flags=<hex>`) when not 0. A process's look at itself, under `/proc/self`, is left out.
+	/// (`flags=<hex>`) when not 0. A process's look under `/proc/self/` at itself is left out.
 	pub files: BTreeSet<String>,
+	/// Each stack seen at a possible cgroup quota probe, encoded as executable-relative addresses.
+	pub quota_callers: BTreeMap<String, BTreeSet<Option<String>>>,
+	/// Callers that read the process's cgroup membership, kept out of the reported file inputs.
+	pub cgroup_callers: BTreeSet<Option<String>>,
 	/// Each read a measured call made, as a run that fails names it.
 	pub measured: BTreeSet<String>,
 	/// The value each process that measured first read each variable with, which the merged
 	/// `env` cannot tell apart when helpers read other values: those the harness or its launch
 	/// sets left out.
 	pub first: BTreeMap<String, BTreeSet<Option<String>>>,
-	/// Whether every process that measured said when it measured a call, which a harness too old
-	/// never does.
+	/// Whether every process that measured said when it measured a call, which CodSpeed's crates
+	/// never do.
 	pub window: bool,
 	/// How many processes left a trace, the most any one count of the benchmark had.
 	pub processes: usize,
@@ -70,10 +77,45 @@ fn scripted(name: &str) -> bool {
 		.contains(&name)
 }
 
-/// Whether `path` is the process's look at itself, as the harness's thread count is, not a read
-/// of the host.
+/// Whether `path` is under the process's look at itself, as the harness's thread count is, not a
+/// read of the host.
 fn own(path: &str) -> bool {
 	path.starts_with("/proc/self/") || path.starts_with("/proc/thread-self/")
+}
+
+/// Where `path` lands, with each `..` taken from the directory the path reached so far, as the
+/// host resolves it through any link, so a path is judged and named where it lands. A directory
+/// that is gone is taken as spelled.
+fn landing(path: &str) -> PathBuf {
+	let mut clean = PathBuf::new();
+	for part in Path::new(path).components() {
+		if part == Component::ParentDir {
+			if let Ok(real) = clean.canonicalize() {
+				clean = real;
+			}
+			clean.pop();
+		} else {
+			clean.push(part);
+		}
+	}
+	clean
+}
+
+/// Whether `path` belongs to the run or the build, not the host, so no series may name it: the
+/// Nix store, whose paths name the shell's derivations; the temporary directories, whose files a
+/// setup names afresh each run; another process's `/proc/<pid>`; and the cgroup hierarchy,
+/// whose slice and scope the launch picked, such as the `quest-gate-<uuid>.scope` that
+/// `std::thread::available_parallelism` reads `cpu.max` under.
+fn launch_path(path: &Path) -> bool {
+	path.starts_with("/nix/store")
+		|| path.starts_with("/sys/fs/cgroup")
+		|| ["/tmp", "/var/tmp", "/dev/shm"].iter().any(|dir| path.starts_with(dir))
+		|| path.starts_with(std::env::temp_dir())
+		|| path
+			.strip_prefix("/proc")
+			.ok()
+			.and_then(|rest| rest.components().next())
+			.is_some_and(|pid| pid.as_os_str().as_encoded_bytes().iter().all(u8::is_ascii_digit))
 }
 
 /// A field as the preload escapes it, every byte but printable ASCII as `\xNN`.
@@ -155,18 +197,31 @@ impl Trace {
 						.or_insert_with(|| BTreeSet::from([value.clone()]));
 					self.env.entry(subject).or_default().insert(value);
 				}
+			} else if Path::new(&subject) == Path::new("/proc/self/cgroup")
+				|| Path::new(&subject) == Path::new("/proc/thread-self/cgroup")
+			{
+				let quota = subject == "/proc/self/cgroup" && matches!(call, "open" | "openat");
+				self.cgroup_callers.insert(detail.filter(|_| quota));
 			} else if !own(&subject) {
 				let mut entry = format!("{call} {result} {subject}");
-				match detail {
-					Some(target) if call.starts_with("readlink") => entry += &format!(" -> {target}"),
-					Some(mode) => entry += &format!(" mode={mode}"),
-					None => {}
+				let quota = subject.starts_with("/sys/fs/cgroup/")
+					&& (matches!(call, "open" | "openat") && subject.ends_with("/cpu.max")
+						|| matches!(call, "stat" | "statx") && subject.ends_with("/cgroup.controllers"));
+				if !quota {
+					match &detail {
+						Some(target) if call.starts_with("readlink") => entry += &format!(" -> {target}"),
+						Some(mode) => entry += &format!(" mode={mode}"),
+						None => {}
+					}
 				}
 				let flags: i32 = flags
 					.parse()
 					.map_err(|_| format!("its trace holds a line swole cannot read: {line}"))?;
 				if flags != 0 {
 					entry += &format!(" flags={flags:#x}");
+				}
+				if quota {
+					self.quota_callers.entry(entry.clone()).or_default().insert(detail);
 				}
 				self.files.insert(entry);
 			}
@@ -225,6 +280,13 @@ impl Trace {
 
 	/// Adds what `other`, another count of the same benchmark, read.
 	pub fn extend(&mut self, other: &Trace) {
+		self.extend_observations(other);
+		self.measured.extend(other.measured.iter().cloned());
+		self.window &= other.window;
+	}
+
+	/// Adds inputs from another pass, whose measurement window is checked separately.
+	pub fn extend_observations(&mut self, other: &Trace) {
 		for (name, values) in &other.env {
 			self.env.entry(name.clone()).or_default().extend(values.iter().cloned());
 		}
@@ -235,9 +297,60 @@ impl Trace {
 				.extend(values.iter().cloned());
 		}
 		self.files.extend(other.files.iter().cloned());
-		self.measured.extend(other.measured.iter().cloned());
-		self.window &= other.window;
+		for (entry, callers) in &other.quota_callers {
+			self.quota_callers
+				.entry(entry.clone())
+				.or_default()
+				.extend(callers.iter().cloned());
+		}
+		self.cgroup_callers.extend(other.cgroup_callers.iter().cloned());
 		self.processes = self.processes.max(other.processes);
+	}
+
+	/// Each path the host owns that was read, as its call, errno, and a link's target, and not its
+	/// contents, which a host changes from run to run, such as `/proc/cpuinfo`'s clock speeds. Left
+	/// out are paths under `outside`, the checkout and what the build wrote, and those the launch
+	/// picked (`launch_path`), which another host with the same shell would not share.
+	pub fn host(&self, outside: &[&Path]) -> BTreeSet<String> {
+		let ours = |path: &Path| launch_path(path) || outside.iter().any(|root| path.starts_with(root));
+		self.files
+			.iter()
+			.filter_map(|line| {
+				// A line the preload wrote parses; one that does not is the host's.
+				let Some(entry) = Entry::parse(line) else {
+					return Some(line.clone());
+				};
+				// A call that stands for a process or a socket, not a path, which only reuse refuses.
+				// A path reaching its directory by `..` is judged and named where it lands, not where it
+				// starts, so sibling checkouts reading `../x` read the same path.
+				let path = if entry.path.split('/').any(|part| part == "..") {
+					landing(&entry.path)
+				} else {
+					PathBuf::from(&entry.path)
+				};
+				// Nor is the process's own `/proc/self` link, whose target is its pid. Reuse still
+				// sees it in `files`.
+				if ours(&path)
+					|| path == Path::new("/proc/self")
+					|| path == Path::new("/proc/thread-self")
+					|| ["fork", "posix_spawn", "posix_spawnp", "system", "popen", "socket"]
+						.contains(&entry.call.as_str())
+				{
+					return None;
+				}
+				let mut host = format!("{} {} {}", entry.call, entry.errno, path.display());
+				// A target the shell or the build owns moves with them, as `/etc`'s links into the Nix
+				// store do with each generation.
+				if let Some(target) = entry.target.filter(|target| {
+					// A relative target is relative to its link's directory.
+					let linked = Path::new(&entry.path).parent().unwrap_or(Path::new("/")).join(target);
+					!ours(&landing(&linked.to_string_lossy()))
+				}) {
+					host += &format!(" -> {target}");
+				}
+				Some(host)
+			})
+			.collect()
 	}
 
 	/// Each path read, and a link's target, relative to `root` when it or under it.
@@ -280,13 +393,15 @@ pub struct Env {
 	pub first: BTreeMap<String, BTreeSet<Option<String>>>,
 	/// Each variable its build read, as `NAME=value`, or `NAME` when unset.
 	pub build: BTreeSet<String>,
+	/// Each path the host owns that its process read, as `Trace::host` names it.
+	pub host: BTreeSet<String>,
 }
 
 impl Env {
-	/// The variables' hash, eight hex digits, or `None` when the benchmark read none, whose series
-	/// then carry the host's fingerprint alone.
+	/// The variables' and host paths' hash, eight hex digits, or `None` when the benchmark read
+	/// none, whose series then carry the host's fingerprint alone.
 	pub fn hash(&self) -> Option<String> {
-		if self.run.is_empty() && self.build.is_empty() {
+		if self.run.is_empty() && self.build.is_empty() && self.host.is_empty() {
 			return None;
 		}
 		let mut hash = Fnv::default();
@@ -306,6 +421,10 @@ impl Env {
 		}
 		for line in &self.build {
 			hash.write("build");
+			hash.write(line);
+		}
+		for line in &self.host {
+			hash.write("host");
 			hash.write(line);
 		}
 		Some(format!("{:08x}", hash.0 >> 32))
@@ -337,6 +456,9 @@ pub struct Units {
 	copied: BTreeSet<(String, PathBuf)>,
 	/// Each directory rustc wrote a unit to, under Cargo's build directory, wherever that is.
 	dirs: BTreeSet<PathBuf>,
+	/// Each package's directory, where `CARGO_MANIFEST_DIR` points a benchmark at its fixtures:
+	/// a path dependency beside the workspace, or a registry or git source under Cargo's home.
+	packages: BTreeSet<PathBuf>,
 }
 
 impl Units {
@@ -352,6 +474,12 @@ impl Units {
 					.first()
 					.and_then(Value::as_str)
 					.ok_or("cargo reported an artifact without filenames")?;
+				if let Some(dir) = message["manifest_path"]
+					.as_str()
+					.and_then(|path| Path::new(path).parent())
+				{
+					self.packages.insert(dir.to_owned());
+				}
 				for name in filenames.iter().filter_map(Value::as_str) {
 					if let Some(dir) = Path::new(name).parent()
 						&& dir.file_name().is_some_and(|dir| dir == "deps")
@@ -389,6 +517,19 @@ impl Units {
 			_ => {}
 		}
 		Ok(())
+	}
+
+	/// The directories the build owns: those it wrote its units under, each the one above a `deps`
+	/// directory (the profile's, holding its `build` scripts' `OUT_DIR`s and `examples` too,
+	/// wherever Cargo put it), and its packages', each also as it resolves through a symlink.
+	pub fn outputs(&self) -> BTreeSet<PathBuf> {
+		self.dirs
+			.iter()
+			.filter_map(|dir| dir.parent())
+			.chain(self.packages.iter().map(PathBuf::as_path))
+			.flat_map(|dir| [Some(dir.to_owned()), dir.canonicalize().ok()])
+			.flatten()
+			.collect()
 	}
 
 	/// Each variable a build script told Cargo it reruns on, but those Cargo gives every script
@@ -627,6 +768,96 @@ mod tests {
 	}
 
 	#[test]
+	fn names_the_host_paths_by_call_errno_and_target_leaving_out_the_run_and_the_build() {
+		let mut trace = Trace::default();
+		trace
+			.parse(
+				"setup statx 2 0 /dev/sysgenid\n\
+				 setup open 0 524288 /proc/cpuinfo\n\
+				 setup open 0 0 /my\\x20work/a/fixture.bin\n\
+				 setup open 0 0 /build/release/build/a-0f/out/gen\n\
+				 setup open 0 0 /nix/store/abc-glibc/lib/ld.so\n\
+				 setup open 0 0 /proc/4242/status\n\
+				 setup open 0 0 /proc/1x/status\n\
+				 setup open 0 0 /sys/fs/cgroup/user.slice/quest-gate-1.scope/cpu.max\n\
+				 setup readlink 0 0 /etc/localtime /usr/share/zoneinfo/UTC\n\
+				 setup readlink 0 0 /etc/static /nix/store/abc-etc/etc\n\
+				 setup readlink 2 0 /etc/missing\n\
+				 setup fopen 0 0 /etc/hostname r\n\
+				 end\n",
+			)
+			.unwrap();
+		let outside = [Path::new("/my work"), Path::new("/build/release")];
+		// The call, errno, and a link's target a host owns; no mode, flags, or contents.
+		assert_eq!(
+			trace.host(&outside),
+			BTreeSet::from([
+				"fopen 0 /etc/hostname".to_owned(),
+				"open 0 /proc/1x/status".to_owned(),
+				"open 0 /proc/cpuinfo".to_owned(),
+				"readlink 0 /etc/localtime -> /usr/share/zoneinfo/UTC".to_owned(),
+				"readlink 0 /etc/static".to_owned(),
+				"readlink 2 /etc/missing".to_owned(),
+				"statx 2 /dev/sysgenid".to_owned(),
+			])
+		);
+		// A path that exists where another host has none is another series, and the same reads
+		// from another checkout are the same one.
+		let host = |lines: &str| {
+			let mut trace = Trace::default();
+			trace.parse(&format!("{lines}end\n")).unwrap();
+			Env {
+				host: trace.host(&[Path::new("/a"), Path::new("/b")]),
+				..Env::default()
+			}
+		};
+		let missing = host("setup statx 2 0 /dev/sysgenid\n");
+		assert!(missing.hash().is_some());
+		assert_ne!(missing.hash(), host("setup statx 0 0 /dev/sysgenid\n").hash());
+		assert_eq!(
+			missing.hash(),
+			host("setup statx 2 0 /dev/sysgenid\nsetup open 0 0 /a/x\n").hash()
+		);
+		assert_eq!(host("setup open 0 0 /a/x\n").hash(), None);
+		assert_eq!(host("setup open 0 0 /a/x\n"), host("setup open 0 0 /b/y\n"));
+		// What a run names afresh, or reaches by `..` into the checkout, or only stands for a
+		// process or a socket, is no host path.
+		for line in [
+			"setup open 0 0 /tmp/.tmpAbC123 r\n",
+			"setup readlink 0 0 /proc/self -> 4242\n",
+			"setup readlink 0 0 /proc/thread-self -> 4242/task/4243\n",
+			"setup socket 0 0 /\n",
+			"setup fork 0 0 /\n",
+			"setup statx 2 0 /a/sub/../../a/x\n",
+		] {
+			assert_eq!(host(line).hash(), None, "{line}");
+		}
+		// Sibling checkouts reading `../x` read the same path, which is named where it lands.
+		assert!(host("setup statx 2 0 /work/one/../bench.conf\n").hash().is_some());
+		assert_eq!(
+			host("setup statx 2 0 /work/one/../bench.conf\n"),
+			host("setup statx 2 0 /work/two/../bench.conf\n")
+		);
+		// A `..` follows the directory a link reaches, as the host does.
+		let scratch = std::env::temp_dir().join(format!("swole-landing-{}", std::process::id()));
+		std::fs::create_dir_all(scratch.join("mnt/shared")).unwrap();
+		std::os::unix::fs::symlink(scratch.join("mnt/shared"), scratch.join("shared")).unwrap();
+		let landed = landing(&format!("{}/shared/../repo/x", scratch.display()));
+		let real = scratch.canonicalize().unwrap();
+		std::fs::remove_dir_all(&scratch).unwrap();
+		assert_eq!(landed, real.join("mnt/repo/x"));
+		// A look at `/proc/self` stays in the reads reuse watches, though no series names it.
+		let mut trace = Trace::default();
+		trace.parse("setup readlink 0 0 /proc/self 4242\nend\n").unwrap();
+		assert!(trace.files.iter().any(|line| line.starts_with("readlink 0 /proc/self")));
+		// A relative link target into the store is dropped as an absolute one is.
+		assert_eq!(
+			host("setup readlink 0 0 /cfg/static ../nix/store/abc-etc/etc\n"),
+			host("setup readlink 0 0 /cfg/static /nix/store/abc-etc/etc\n")
+		);
+	}
+
+	#[test]
 	fn takes_the_window_only_from_the_processes_that_measured() {
 		let exe = std::env::current_exe().unwrap();
 		let dir = exe.with_file_name(format!("swole-window-{}", std::process::id()));
@@ -667,6 +898,32 @@ mod tests {
 	}
 
 	#[test]
+	fn keeps_allocation_pass_caller_evidence_of_a_possible_quota_probe() {
+		let path = "/sys/fs/cgroup/bench.scope/cgroup.controllers";
+		let unwind = "0000000000000042";
+		let mut trace = Trace::default();
+		trace
+			.parse(&format!(
+				"setup open 0 0 /proc/self/cgroup {unwind}\nsetup statx 0 0 {path} {unwind}\nend\n"
+			))
+			.unwrap();
+		let mut direct = Trace::default();
+		direct
+			.parse(&format!(
+				"setup open 0 0 /proc/self/cgroup\nsetup statx 0 0 {path}\nend\n"
+			))
+			.unwrap();
+		trace.extend_observations(&direct);
+		let entry = format!("statx 0 {path}");
+		assert_eq!(trace.files, BTreeSet::from([entry.clone()]));
+		assert_eq!(
+			trace.quota_callers[&entry],
+			BTreeSet::from([None, Some(unwind.to_owned())])
+		);
+		assert_eq!(trace.cgroup_callers, BTreeSet::from([None, Some(unwind.to_owned())]));
+	}
+
+	#[test]
 	fn the_hash_follows_each_variable_and_value_and_is_none_without_any() {
 		let none = Env::default();
 		assert_eq!(none.hash(), None);
@@ -697,6 +954,32 @@ mod tests {
 				.label("x86_64-0123456789ab")
 				.starts_with("x86_64-0123456789ab env ")
 		);
+	}
+
+	#[test]
+	fn names_the_profile_directories_the_build_wrote_under() {
+		let mut units = Units::default();
+		for file in [
+			"/t/x/release/deps/liba-0a.rlib",
+			"/t/x/release/deps/b-0b",
+			"/ext/target/debug/deps/c-0c",
+		] {
+			units
+				.note(&serde_json::json!({ "reason": "compiler-artifact", "package_id": "p", "filenames": [file] }))
+				.unwrap();
+		}
+		assert_eq!(
+			units.outputs(),
+			BTreeSet::from([PathBuf::from("/t/x/release"), PathBuf::from("/ext/target/debug")])
+		);
+		// A package's directory, wherever it is, is the build's too.
+		units
+			.note(&serde_json::json!({
+				"reason": "compiler-artifact", "package_id": "p", "filenames": ["/t/x/release/deps/d-0d"],
+				"manifest_path": "/home/u/foo/Cargo.toml",
+			}))
+			.unwrap();
+		assert!(units.outputs().contains(Path::new("/home/u/foo")));
 	}
 
 	#[test]

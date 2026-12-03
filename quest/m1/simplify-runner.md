@@ -8,7 +8,9 @@ The duplicated and overbuilt code the 2026-11-29 code audit ([kixel-ai/swole#78]
 
 Decided 2026-11-29 (maintainer, `/quest-run`, picking [#78](https://github.com/kixel-ai/swole/pull/78)): ✅ keep this follow-up (rejected: drop).
 
-The audit left these alone because PRs that were open then edit the same files. Start once they land, re-check each item against the merged code, and drop any item that no longer holds:
+Decided 2026-12-01 (maintainer, `/quest-import`, [kixel-ai/swole#109](https://github.com/kixel-ai/swole/issues/109)): ✅ remove the stale `Required: quest/m0/fast-linker.md` blocker and prune obsolete sub-items (rejected: leaving this quest blocked on `-Clinker-features=+lld`). Cargo flag-merging shipped in [kixel-ai/swole#61](https://github.com/kixel-ai/swole/pull/61), none of the remaining cleanups depend on `fast-linker.md`, and two latent fixes (`SWOLE_HEAP` missing from the environment scrub, and `cores.rs`'s `recover` error naming `journal` instead of `policy/related_cpus`) were stuck behind it. Unblocking this quest completes [kixel-ai/swole#109](https://github.com/kixel-ai/swole/issues/109) (closed when [kixel-ai/swole#119](https://github.com/kixel-ai/swole/pull/119) lands).
+
+Re-check each item against current code and drop any item that no longer holds:
 
 - `bench.rs`:
   - The four `if side == Which::Base { [x, None] } else { [None, x] }` copies (around `:365-384`) become one helper.
@@ -38,7 +40,7 @@ The audit left these alone because PRs that were open then edit the same files. 
 - `diagnose::busy`/`kernel_share` and `offcpu::measures` compute the same pooled ratio with a per-sample spread. One `pooled` helper covers them; check that the last digit of each native number is unchanged.
 - `heap::series` and `recorded::series` have one shape.
 - `offcpu::locks` repeats `profile::Samples::resolve`'s per-mapping object cache; use one resolver.
-- `fingerprint::libc` walks ELF program headers and notes by hand where the `object` dependency already parses them. `model()` on macOS runs `sysctl` beside the file's own `output()`, and `compare.rs` and `inspect.rs` repeat the same "run, fail with stderr, read UTF-8" helper.
+- `fingerprint.rs`: `model()` on macOS runs `sysctl` beside the file's own `run()` (`output()`), and `compare.rs` and `inspect.rs` repeat the same "run, fail with stderr, read UTF-8" helper. (`fingerprint::libc` delegates to `mapped_libc.rs`, which is `#![no_std]`-shared with `preload.rs`, so do not replace it with `object`.)
 - `attribution::table` and `sites`, and `profile.rs`'s table, repeat the header, `i128` change, share, and "(first run)" logic.
 - `perf.rs`'s sysfs `type` parse is written twice.
 - Harness `crates/swole/src/lib.rs`:
@@ -47,10 +49,6 @@ The audit left these alone because PRs that were open then edit the same files. 
   - `Kept`'s batching condition is written twice; `Fresh` has `batched()`.
   - `Fresh::count`'s two branches repeat one loop.
   - `fresh` and `cloned` differ in one bool.
-  - `Watching::begin_uncounted` and `hooks()` are single-use wrappers.
+  - `Watching::begin_uncounted` is a single-use wrapper. Keep `hooks()`'s `cfg(unix)` / non-Unix seam clean because [Windows allocations](/quest/m1/windows/allocs.md) plans to implement it on Windows.
 
   Prove the harness changes keep sim's counts with the tests.
-
-## Required
-
-- [Fast linker](/quest/m0/fast-linker.md) - edits bench, cargo, compare, fingerprint, inspect, lib, and metrics

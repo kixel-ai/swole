@@ -18,7 +18,14 @@ const LIBRARIES: [(&str, &[&str]); 5] = [
 ];
 
 fn main() {
-	for source in ["preload.rs", "allocs.rs", "trace.rs", "interpose.rs", "mapped_libc.rs"] {
+	for source in [
+		"preload.rs",
+		"allocs.rs",
+		"trace.rs",
+		"test_shim.rs",
+		"interpose.rs",
+		"mapped_libc.rs",
+	] {
 		println!("cargo::rerun-if-changed={source}");
 	}
 	let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
@@ -56,6 +63,18 @@ fn main() {
 		}
 	};
 	let empty = |name: &str| std::fs::write(out.join(name), []).expect("OUT_DIR is writable");
+	if matches!(
+		target.as_str(),
+		"x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"
+	) {
+		build(
+			"test-preload.so",
+			"preload.rs",
+			&["-Clinker=rust-lld", "-Clinker-flavor=ld.lld", "--cfg=test_shim"],
+		);
+	} else {
+		empty("test-preload.so");
+	}
 	match target.as_str() {
 		"x86_64-unknown-linux-gnu" => {
 			for (name, cfgs) in LIBRARIES {

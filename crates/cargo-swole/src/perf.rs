@@ -8,6 +8,7 @@
 //! stops, and reads them. The probe opens the same counters with the same privileges, so what it
 //! finds is what each job gets.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -30,19 +31,11 @@ pub const RUSAGE: &str = "swole rusage ";
 /// What a harness target prints before the name of a benchmark beside which it had another thread.
 pub const THREADED: &str = "swole threaded ";
 
-/// What a harness target prints before the name of a benchmark beside which it had no other
-/// thread; one too old to watch prints neither.
-const ALONE: &str = "swole alone ";
-
 /// What a harness target counting over iterations prints before how many calls its count covers.
 const CALLS: &str = "swole calls ";
 
 /// What a harness target prints before the loaded libc of the benchmark process.
 pub const LIBC: &str = "swole libc ";
-
-/// What a harness target prints, alone on a line, when it counts with counters every thread
-/// inherits as [`INHERIT`] asks; one too old to prints nothing, and would fail asked.
-pub const INHERITS: &str = "swole inherits";
 
 /// Where the kernel lists its PMUs.
 pub const PMUS: &str = "/sys/bus/event_source/devices";
@@ -124,6 +117,17 @@ impl Pass {
 			return 0;
 		}
 		self.events().filter(|event| event.hardware).count()
+	}
+
+	/// Whether this pass contributes an input to the top-down breakdown.
+	pub fn has_topdown(&self) -> bool {
+		self.events().any(|event| {
+			event.name.starts_with("topdown-")
+				|| matches!(
+					event.name.as_str(),
+					FRONTEND | MICROCODE | FRONTEND_IDLE | MISPREDICTS | LOAD_STALLS
+				)
+		})
 	}
 }
 
@@ -954,14 +958,11 @@ pub struct Reading {
 	pub usage: Option<Usage>,
 	pub threaded: bool,
 	pub libc: Option<String>,
-	/// Whether its harness can count with counters every thread inherits.
-	pub inherits: bool,
 }
 
 /// What a harness target's output says each benchmark it counted with `counters` counters read.
 pub fn readings(stdout: &str, counters: usize) -> Result<Vec<Reading>, String> {
 	let threads = threads(stdout);
-	let inherits = stdout.lines().any(|line| line == INHERITS);
 	let mut usage = None;
 	let mut calls = None;
 	let mut libc = None;
@@ -990,54 +991,41 @@ pub fn readings(stdout: &str, counters: usize) -> Result<Vec<Reading>, String> {
 			if values.len() != counters {
 				return Err(malformed());
 			}
-			// A harness that counts says whether another thread ran, unless a line the benchmark
-			// printed without a newline swallowed it, which must not pass for none having run.
-			let threaded = *threads.get(name).ok_or_else(|| {
-				format!(
-					"a harness target counted {name} but said neither {THREADED}nor {ALONE}of it: a line the benchmark \
-					 printed without a newline ran into it"
-				)
-			})?;
 			readings.push(Reading {
 				name: name.to_owned(),
 				values,
 				// Only its own benchmark's record, which a benchmark's own line cannot pass for.
 				calls: calls.take().filter(|&(of, _)| of == name).map(|(_, n)| n),
 				usage: usage.take(),
-				threaded,
+				threaded: threads.contains(name),
 				libc: libc.clone(),
-				inherits,
 			});
 		}
 	}
 	// A threaded case's harness reads no counters of the calling thread alone, which swole would
 	// discard, and says only that it was threaded.
-	for (name, &threaded) in &threads {
-		if threaded && !readings.iter().any(|reading| reading.name == *name) {
+	for name in &threads {
+		if !readings.iter().any(|reading| reading.name == *name) {
 			readings.push(Reading {
 				name: name.clone(),
 				values: Vec::new(),
 				calls: None,
 				usage: None,
-				threaded,
+				threaded: true,
 				libc: libc.clone(),
-				inherits,
 			});
 		}
 	}
 	Ok(readings)
 }
 
-/// Each benchmark a harness target's output says whether it had another thread beside, and
-/// what it says.
-pub fn threads(stdout: &str) -> std::collections::BTreeMap<String, bool> {
+/// Each benchmark a harness target's output says had another thread beside it, as every other ran
+/// alone.
+pub fn threads(stdout: &str) -> std::collections::BTreeSet<String> {
 	stdout
 		.lines()
-		.filter_map(|line| {
-			(line.strip_prefix(THREADED).map(|name| (name, true)))
-				.or_else(|| line.strip_prefix(ALONE).map(|name| (name, false)))
-		})
-		.map(|(name, threaded)| (name.to_owned(), threaded))
+		.filter_map(|line| line.strip_prefix(THREADED))
+		.map(str::to_owned)
 		.collect()
 }
 
@@ -1113,10 +1101,13 @@ impl Usage {
 	}
 }
 
+/// A pass's raw counts and the number of calls they cover.
+type PassCounts = (Vec<u64>, u64);
+
 /// Each counter `passes` read, a call's share over each pass's calls, then what derives from
 /// counters that ran in the same group, over the same window: instructions a cycle and cycles a
 /// reference cycle in each ring, and the top-down breakdown.
-pub fn measures(passes: &[Pass], values: &[(Vec<u64>, u64)]) -> Vec<crate::Measure> {
+pub fn measures<'a>(passes: &[Pass], values: impl IntoIterator<Item = &'a PassCounts>) -> Vec<crate::Measure> {
 	// Each group's events by name, a call's share of each, its scale applied.
 	let groups: Vec<Vec<(&str, f64)>> = passes
 		.iter()
@@ -1165,47 +1156,81 @@ pub fn measures(passes: &[Pass], values: &[(Vec<u64>, u64)]) -> Vec<crate::Measu
 	out
 }
 
+/// Summarizes the passes that ran more than once and keeps one reading for the other passes.
+pub fn sampled_measures(passes: &[Pass], values: &[Vec<PassCounts>]) -> Result<Vec<crate::Measure>, String> {
+	let rounds = values.iter().map(Vec::len).max().unwrap_or(1);
+	let measures_at = |round| {
+		measures(
+			passes,
+			values.iter().map(|samples| samples.get(round).unwrap_or(&samples[0])),
+		)
+	};
+	if rounds == 1 {
+		return Ok(measures_at(0));
+	}
+
+	// A single pass gives its raw counters and same-group ratios. The breakdown may need
+	// inputs from several passes, so compute its shares from the full set for each round.
+	let repeated: BTreeSet<_> = passes
+		.iter()
+		.zip(values)
+		.filter(|(_, samples)| samples.len() > 1)
+		.flat_map(|(pass, samples)| measures(std::slice::from_ref(pass), &samples[..1]))
+		.map(|measure| measure.name)
+		.collect();
+	let sampled = |measure: &crate::Measure| topdown_share(&measure.name) || repeated.contains(&measure.name);
+	let (first, mut single): (Vec<_>, Vec<_>) = measures_at(0).into_iter().partition(sampled);
+	let mut samples = vec![first];
+	samples.extend((1..rounds).map(|round| measures_at(round).into_iter().filter(sampled).collect()));
+	single.extend(crate::summarize(&samples)?);
+	Ok(single)
+}
+
 /// Whether `name` is a ratio `measures` derives, which a count leaves out where its denominator
 /// counted nothing, unlike a counter, which every count of a pass reads.
 pub fn derived(name: &str) -> bool {
-	["IPC:", "cycles/ref-cycles:", "topdown "]
-		.iter()
-		.any(|prefix| name.starts_with(prefix))
+	name.starts_with("IPC:") || name.starts_with("cycles/ref-cycles:") || topdown_share(name)
 }
+
+/// Whether this measure is a percentage of the top-down slot budget.
+pub fn topdown_share(name: &str) -> bool {
+	name.starts_with("topdown ")
+}
+
+/// The events and values counted together.
+type Group<'a> = [(&'a str, f64)];
 
 /// Counters by group, which find the values of events counted together.
 struct Together<'a>(&'a [Vec<(&'a str, f64)>]);
 
-impl Together<'_> {
+impl<'a> Together<'a> {
 	/// The values of `names`, in their order, from the first group that counted every one.
 	fn find<const N: usize>(&self, names: [&str; N]) -> Option<[f64; N]> {
+		self.group(names).map(|(_, values)| values)
+	}
+
+	/// The group that counted every named event, and their values in the requested order.
+	fn group<const N: usize>(&self, names: [&str; N]) -> Option<(&'a Group<'a>, [f64; N])> {
 		self.0.iter().find_map(|group| {
 			let mut found = [0.0; N];
 			for (slot, name) in found.iter_mut().zip(names) {
 				*slot = group.iter().find(|(event, _)| *event == name)?.1;
 			}
-			Some(found)
+			Some((group.as_slice(), found))
 		})
 	}
 }
 
 /// The top-down breakdown, each a percentage of the dispatch slots: the first level's retiring,
 /// bad speculation, frontend and backend bound, and where the PMU counts it, the second level's
-/// split of each. Intel's divide its `slots`, Intel's E-cores', which have none, their first
-/// level's sum, and AMD's the slots its cycles hold, as perf's own metrics do. AMD's second level
-/// divides each first-level share as a pair counted together splits it, with the pair's group
-/// counted in a pass of its own.
+/// split of each. Intel uses the first level's sum, as perf does. AMD's second level splits
+/// each first-level share by a pair counted together in a separate pass.
 fn breakdown(together: &Together) -> Vec<crate::Measure> {
 	let mut out = Vec::new();
-	// A share is a difference of counts or of shares at most, so one under a billionth is rounding.
-	let percent = |name: &str, share: f64| {
-		let share = if share < 1e-9 { 0.0 } else { share };
-		crate::Measure::new(name, 100.0 * share, "%")
-	};
+	let percent = |name: &str, share: f64| crate::Measure::new(name, 100.0 * share, "%");
 	// A second-level share and what is left of its parent.
 	let split = |out: &mut Vec<crate::Measure>, [part, rest]: [&str; 2], parent: f64, share: f64| {
-		let parent = parent.max(0.0);
-		let share = share.clamp(0.0, parent);
+		let share = share.min(parent);
 		out.push(percent(part, share));
 		out.push(percent(rest, parent - share));
 	};
@@ -1221,60 +1246,56 @@ fn breakdown(together: &Together) -> Vec<crate::Measure> {
 			out.push(percent(name, share));
 		}
 	};
-	if let Some([slots, r, b, f, e]) = together.find([
-		SLOTS,
-		retiring.as_str(),
-		bad.as_str(),
-		frontend.as_str(),
-		backend.as_str(),
-	]) {
-		if slots <= 0.0 {
+	if let Some((group, shares)) =
+		together.group([retiring.as_str(), bad.as_str(), frontend.as_str(), backend.as_str()])
+	{
+		// Intel's fixed slots counter is independent of its quantized metric fractions. Their
+		// sum can be 257/255 of the slots even when the kernel reads one snapshot.
+		let total: f64 = shares.iter().sum();
+		if total == 0.0 {
 			return out;
 		}
-		let [r, b, f, e] = [r, b, f, e].map(|value| value / slots);
-		first([r, b, f, e], &mut out);
-		let [heavy, mispredict, fetch, memory] = names([
+		let shares = shares.map(|value| value / total);
+		first(shares, &mut out);
+		let children = names([
 			"topdown-heavy-ops",
 			"topdown-br-mispredict",
 			"topdown-fetch-lat",
 			"topdown-mem-bound",
 		]);
-		for (child, parent, pair) in [
-			(&heavy, r, LEVEL_TWO[0]),
-			(&mispredict, b, LEVEL_TWO[1]),
-			(&fetch, f, LEVEL_TWO[2]),
-			(&memory, e, LEVEL_TWO[3]),
-		] {
-			if let Some([slots, child]) = together.find([SLOTS, child.as_str()]) {
-				split(&mut out, pair, parent, child / slots);
+		for ((child, parent), pair) in children.iter().zip(shares).zip(LEVEL_TWO) {
+			if let Some((_, count)) = group.iter().find(|(event, _)| *event == child) {
+				split(&mut out, pair, parent, count / total);
 			}
 		}
-	} else if let Some(shares) = together.find([retiring.as_str(), bad.as_str(), frontend.as_str(), backend.as_str()]) {
-		let total: f64 = shares.iter().sum();
-		if total > 0.0 {
-			first(shares.map(|value| value / total), &mut out);
-		}
-	} else if let Some([slots, f, e, dispatched, retired]) =
-		together.find([SLOTS, FRONTEND, BACKEND, DISPATCHED, RETIRED])
+	} else if let Some((group, [slots, f, e, dispatched, retired])) =
+		together.group([SLOTS, FRONTEND, BACKEND, DISPATCHED, RETIRED])
 	{
-		if slots <= 0.0 {
+		if slots == 0.0 {
 			return out;
 		}
-		let [r, b, f, e] = [retired, dispatched - retired, f, e].map(|value| value / slots);
+		// Operations still in flight can cross a window's edges. Charge retiring and bad
+		// speculation to the dispatches in this window, whose slots they share.
+		let retired = retired.min(dispatched);
+		let smt = group.iter().find(|(event, _)| *event == SMT).map(|&(_, count)| count);
+		// The independently read slot events can disagree at the edges. Keep any unaccounted
+		// slots, including a sibling's share when the group could not count it.
+		let total = slots.max(dispatched + f + e + smt.unwrap_or(0.0));
+		let [r, b, f, e] = [retired, dispatched - retired, f, e].map(|value| value / total);
 		first([r, b, f, e], &mut out);
-		if let Some([slots, smt]) = together.find([SLOTS, SMT]) {
-			out.push(percent("topdown SMT contention", smt / slots));
+		if let Some(smt) = smt {
+			out.push(percent("topdown SMT contention", smt / total));
 		}
 		if let Some([microcode, retired]) = together.find([MICROCODE, RETIRED_BESIDE])
 			&& retired > 0.0
 		{
 			split(&mut out, LEVEL_TWO[0], r, r * microcode / retired);
 		}
-		// Cycles no op came from the frontend at all, every slot of each, are its latency.
+		// Fully idle cycles give a fraction of the physical slots. Scale it like its parent.
 		if let Some([cycles, idle]) = together.find([CYCLES, FRONTEND_IDLE])
 			&& cycles > 0.0
 		{
-			split(&mut out, LEVEL_TWO[2], f, idle / cycles);
+			split(&mut out, LEVEL_TWO[2], f, (idle / cycles) * (slots / total));
 		}
 		if let Some([mispredicts, resyncs]) = together.find([MISPREDICTS, RESYNCS])
 			&& mispredicts + resyncs > 0.0
@@ -1738,7 +1759,7 @@ mod tests {
 
 	#[test]
 	fn reads_what_a_harness_counted() {
-		let out = "swole libc glibc 2.44 (build-id 133180439d23)\nswole inherits\nswole threaded a.rs::g\nswole alone a.rs::f[1 2]\nswole rusage 1 2 3 4 5 6 7\nswole counted 4096 9 a.rs::f[1 2]\n\
+		let out = "swole libc glibc 2.44 (build-id 133180439d23)\nswole threaded a.rs::g\nswole rusage 1 2 3 4 5 6 7\nswole counted 4096 9 a.rs::f[1 2]\n\
 		           swole ran a.rs::f[1 2]\nown output\nswole calls 3 a.rs::g\nswole counted 12 0 a.rs::g\n";
 		let usage = Usage {
 			user_ns: 1,
@@ -1759,7 +1780,6 @@ mod tests {
 					usage: Some(usage),
 					threaded: false,
 					libc: Some("glibc 2.44 (build-id 133180439d23)".to_owned()),
-					inherits: true,
 				},
 				Reading {
 					name: "a.rs::g".to_owned(),
@@ -1768,7 +1788,6 @@ mod tests {
 					usage: None,
 					threaded: true,
 					libc: Some("glibc 2.44 (build-id 133180439d23)".to_owned()),
-					inherits: true,
 				}
 			]
 		);
@@ -1782,21 +1801,12 @@ mod tests {
 				usage: None,
 				threaded: true,
 				libc: Some("static".to_owned()),
-				inherits: false,
 			}]
 		);
-		// A thread record a fragment without a newline swallowed is no record.
-		assert!(readings("own outputswole threaded a.rs::f\nswole counted 1 2 a.rs::f\n", 2).is_err());
 		assert!(readings("swole counted 1 a.rs::f\n", 2).is_err());
-		assert!(
-			readings(
-				"swole alone a.rs::f\nswole calls 0 a.rs::f\nswole counted 1 2 a.rs::f\n",
-				2
-			)
-			.is_err()
-		);
+		assert!(readings("swole calls 0 a.rs::f\nswole counted 1 2 a.rs::f\n", 2).is_err());
 		// A count record of another name, such as a benchmark's own line, covers nothing.
-		let other = readings("swole alone a.rs::f\nswole calls 5 b\nswole counted 1 2 a.rs::f\n", 2).unwrap();
+		let other = readings("swole calls 5 b\nswole counted 1 2 a.rs::f\n", 2).unwrap();
 		assert_eq!(other[0].calls, None);
 		assert!(readings("swole counted x 1 a.rs::f\n", 2).is_err());
 		assert!(readings("swole counted 1 2\n", 2).is_err());
@@ -1881,7 +1891,7 @@ mod tests {
 	}
 
 	#[test]
-	fn breaks_intels_metrics_down_by_their_slots() {
+	fn breaks_intels_metrics_down_by_their_group() {
 		let names = [
 			"slots",
 			"topdown-retiring",
@@ -1906,7 +1916,10 @@ mod tests {
 		// The harness reads them all with `read()`.
 		assert_eq!(pass.hardware(), 0);
 		assert_eq!(
-			percentages(&[pass], &[(vec![1000, 400, 100, 300, 200, 50, 80, 120, 150], 4)]),
+			percentages(
+				std::slice::from_ref(&pass),
+				&[(vec![1000, 400, 100, 300, 200, 50, 80, 120, 150], 4)]
+			),
 			named(&[
 				("topdown retiring", 40.0),
 				("topdown bad speculation", 10.0),
@@ -1922,6 +1935,15 @@ mod tests {
 				("topdown core bound", 5.0),
 			])
 		);
+		// A concurrent fixture run measured the four first-level counts as about 257/255
+		// of the physical slots. The children must use the same denominator as the parents.
+		let raw = vec![
+			25_785_592, 2_123_519, 0, 303_524, 23_560_952, 505_599, 0, 205_692, 11_932_156,
+		];
+		let measures = measures(&[pass], &[(raw, 64)]);
+		let share = |name| measures.iter().find(|measure| measure.name == name).unwrap().value;
+		assert!((LEVEL_ONE.into_iter().map(share).sum::<f64>() - 100.0).abs() < 1e-12);
+		assert!((share("topdown heavy operations") - 100.0 * 505_599.0 / 25_987_995.0).abs() < 1e-12);
 		// Intel's E-cores count the first level as events, with no slots: their sum is.
 		let atom = Pass {
 			groups: vec![names[1..].iter().map(|name| own(&format!("{name}:u"), 1)).collect()],
@@ -1965,7 +1987,7 @@ mod tests {
 			percentages(
 				&[first, second],
 				&[
-					(vec![100, 240, 160, 400, 320, 80], 2),
+					(vec![100, 240, 80, 400, 320, 80], 2),
 					(vec![1, 4, 100, 10, 3, 1, 30, 40], 2)
 				]
 			),
@@ -1973,7 +1995,7 @@ mod tests {
 				("topdown retiring", 40.0),
 				("topdown bad speculation", 10.0),
 				("topdown frontend bound", 30.0),
-				("topdown backend bound", 20.0),
+				("topdown backend bound", 10.0),
 				("topdown SMT contention", 10.0),
 				("topdown heavy operations", 10.0),
 				("topdown light operations", 30.0),
@@ -1981,8 +2003,8 @@ mod tests {
 				("topdown fetch bandwidth", 20.0),
 				("topdown branch mispredicts", 7.5),
 				("topdown machine clears", 2.5),
-				("topdown memory bound", 15.0),
-				("topdown core bound", 5.0),
+				("topdown memory bound", 7.5),
+				("topdown core bound", 2.5),
 			])
 		);
 		// The slots are the cycles they stand for.
@@ -1994,6 +2016,79 @@ mod tests {
 			&[(vec![100], 2)],
 		);
 		assert_eq!(slots[0].value, 400.0);
+	}
+
+	#[test]
+	fn amds_partition_preserves_its_budget_when_event_windows_disagree() {
+		let mut first = Pass {
+			groups: vec![vec![
+				own(SLOTS, 8),
+				own(FRONTEND, 1),
+				own(BACKEND, 1),
+				own(DISPATCHED, 1),
+				own(RETIRED, 1),
+				own(SMT, 1),
+			]],
+			read: false,
+		};
+		let frontend = Pass {
+			groups: vec![vec![own(CYCLES, 1), own(FRONTEND_IDLE, 1)]],
+			read: false,
+		};
+		// Scale the 1,000 accounted slots into the 800 physical slots proportionally.
+		assert_eq!(
+			percentages(
+				&[first.clone(), frontend],
+				&[(vec![100, 300, 200, 400, 300, 100], 1), (vec![100, 25], 1)],
+			),
+			named(&[
+				("topdown retiring", 30.0),
+				("topdown bad speculation", 10.0),
+				("topdown frontend bound", 30.0),
+				("topdown backend bound", 20.0),
+				("topdown SMT contention", 10.0),
+				("topdown fetch latency", 20.0),
+				("topdown fetch bandwidth", 10.0),
+			])
+		);
+		// Cap spill-in retirement at the dispatches and leave the sibling's slots unaccounted.
+		first.groups[0].pop();
+		assert_eq!(
+			percentages(&[first], &[(vec![100, 240, 80, 400, 430], 1)]),
+			named(&[
+				("topdown retiring", 50.0),
+				("topdown bad speculation", 0.0),
+				("topdown frontend bound", 30.0),
+				("topdown backend bound", 10.0),
+			])
+		);
+	}
+
+	#[test]
+	fn only_repeated_passes_give_counter_spreads() {
+		let repeated = Pass {
+			groups: vec![vec![own("instructions:u", 1), own("cycles:u", 1)]],
+			read: false,
+		};
+		let single = Pass {
+			groups: vec![vec![own("branches:u", 1)]],
+			read: false,
+		};
+		let measures = sampled_measures(
+			&[repeated, single],
+			&[
+				vec![(vec![18, 18], 2), (vec![90, 30], 3), (vec![20, 10], 1)],
+				vec![(vec![66], 3)],
+			],
+		)
+		.unwrap();
+		let reading = |name| {
+			let measure = measures.iter().find(|measure| measure.name == name).unwrap();
+			(measure.value, measure.spread)
+		};
+		assert_eq!(reading("instructions:u"), (20.0, Some((9.0, 30.0))));
+		assert_eq!(reading("IPC:u"), (2.0, Some((1.0, 3.0))));
+		assert_eq!(reading("branches:u"), (22.0, None));
 	}
 
 	#[test]

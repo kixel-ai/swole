@@ -8,33 +8,15 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "common/callgrind.rs"]
+mod callgrind;
 mod common;
+use callgrind::{DUMP_STATS_AT, START_INSTRUMENTATION, STOP_INSTRUMENTATION, ZERO_STATS, request};
 use common::scratch;
 
 /// The benchmarks the fixture runs, `name=iterations` comma-separated, when it is the program.
 const FIXTURE: &str = "SWOLE_FIXTURE";
-
-/// Callgrind's client request codes, from valgrind/callgrind.h.
-const BASE: u64 = (b'C' as u64) << 24 | (b'T' as u64) << 16;
-const DUMP_STATS_AT: u64 = BASE + 3;
-const ZERO_STATS: u64 = BASE + 1;
-const START_INSTRUMENTATION: u64 = BASE + 4;
-const STOP_INSTRUMENTATION: u64 = BASE + 5;
-
-/// A Valgrind client request: Valgrind's magic preamble, a no-op on the CPU, then the request.
-fn request(code: u64, arg: u64) {
-	let args = [code, arg, 0, 0, 0, 0];
-	// SAFETY: the rotations sum to 128, leaving rdi as it was, and `xchg rbx, rbx` changes
-	// nothing; under Valgrind, the request reads `args` and writes rdx.
-	unsafe {
-		std::arch::asm!(
-			"rol rdi, 3", "rol rdi, 13", "rol rdi, 61", "rol rdi, 51", "xchg rbx, rbx",
-			in("rax") args.as_ptr(),
-			inout("rdx") 0u64 => _,
-			options(nostack),
-		);
-	}
-}
+const COUNTER_OVERFLOW: &str = "SWOLE_TEST_COUNTER_OVERFLOW";
 
 /// A timer setting, as `timerfd_settime` takes it.
 #[repr(C)]
@@ -416,30 +398,36 @@ fn harness(args: &[&str]) -> Output {
 /// swole, run in this workspace with `args` on the harness's benchmark target `bench`.
 fn target(bench: &str, args: &[&str]) -> Command {
 	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	command.args(args);
 	// Fresh each time: these tests prove what a count repeats, which a reused one would not.
+	if !args.starts_with(&["bench"]) {
+		command.arg("--no-cache");
+	}
 	command
-		.args(args)
-		.arg("--no-cache")
 		.args(["--", "-p", "swole", "--bench", bench])
 		.current_dir(env!("CARGO_MANIFEST_DIR"))
 		// Never a scratch directory's name: scratch empties its directory, which would delete
 		// the binaries a concurrent test is running.
-		.env(
-			"CARGO_TARGET_DIR",
-			Path::new(env!("CARGO_TARGET_TMPDIR")).join("harness-target"),
-		)
+		.env("CARGO_TARGET_DIR", common::tmpdir().join("harness-target"))
+		.env_remove(COUNTER_OVERFLOW)
 		.env_remove("GITHUB_STEP_SUMMARY");
 	command
 }
 
 /// Each of a benchmark's allocation measures in a report's side: its value, and whether it is
 /// sampled, its least and most beside it.
-fn allocs(side: &serde_json::Value) -> ([i64; 4], bool) {
-	let mut values = [0; 4];
+fn allocs(side: &serde_json::Value) -> ([i64; 5], bool) {
+	let mut values = [0; 5];
 	let mut sampled = None;
-	for (i, name) in ["alloc_count", "alloc_bytes", "peak_live_bytes", "retained_bytes"]
-		.into_iter()
-		.enumerate()
+	for (i, name) in [
+		"alloc_count",
+		"alloc_bytes",
+		"peak_live_bytes",
+		"retained_bytes",
+		"setup_bytes",
+	]
+	.into_iter()
+	.enumerate()
 	{
 		let measure = &side[name];
 		assert_eq!(measure["pass"], "allocation", "{name}: {side}");
@@ -464,6 +452,8 @@ fn counts_allocations_as_a_global_allocator_does() {
 		"allocs",
 		&[
 			"sim",
+			// More benchmarks than the table details by default.
+			"--all-details",
 			"--report",
 			report.to_str().unwrap(),
 			"--out",
@@ -486,7 +476,7 @@ fn counts_allocations_as_a_global_allocator_does() {
 		let (values, sampled) = allocs(&side(name));
 		assert!(!sampled, "{name}");
 		assert_eq!(
-			values.as_slice(),
+			&values[..4],
 			counted,
 			"{name}: the interposer against the global allocator"
 		);
@@ -496,7 +486,19 @@ fn counts_allocations_as_a_global_allocator_does() {
 	assert_eq!(allocs(&side("grown")).0[3], (128 - 64) * 8);
 	assert_eq!(allocs(&side("dropped")).0[3], 100 - 4096);
 	// The kept vector the first, uncounted call grew has room by the counted one.
-	assert_eq!(allocs(&side("warmed")).0, [0; 4]);
+	assert_eq!(allocs(&side("warmed")).0[..4], [0; 4]);
+	// The heap held as the counted call starts: its own input, 64 u64s or 4096 bytes, built just
+	// before it; the kept vector as the uncounted call grew it, to 128 u64s; and nothing for a
+	// benchmark without setup, whose uncounted call kept nothing.
+	assert_eq!(allocs(&side("grown")).0[4], 64 * 8);
+	assert_eq!(allocs(&side("dropped")).0[4], 4096);
+	assert_eq!(allocs(&side("warmed")).0[4], 128 * 8);
+	for name in ["vec", "boxes", "string", "aligned", "arged[8]"] {
+		assert_eq!(allocs(&side(name)).0[4], 0, "{name}");
+	}
+	// Build inputs can give a clean benchmark an environment hash of its own.
+	let clean = &report["benchmarks"][format!("{file}arged[8]")];
+	assert!(clean["variables"].is_null() && clean["files"].is_null(), "{clean}");
 	for name in ["vec", "boxes", "string", "aligned", "grown", "dropped"] {
 		let count = allocs(&side(name)).0[0];
 		assert!(count > 0, "{name}");
@@ -516,7 +518,7 @@ fn counts_allocations_as_a_global_allocator_does() {
 	let string = &report["benchmarks"][format!("{file}string")]["alloc_sites"]["head"][0];
 	assert_eq!(string["calling"], "alloc::fmt::format::format_inner", "{string}");
 	assert_eq!(string["allocations"], 200, "{string}");
-	for name in ["spawned", "beside"] {
+	for name in ["spawned", "beside", "after"] {
 		assert!(allocs(&side(name)).1, "{name}");
 	}
 	// The CLI marks a sampled measure, and metrics.json holds each, with its spread when sampled.
@@ -624,6 +626,11 @@ fn carries_recorded_counts_through_sim_and_quick() {
 			"{mode}"
 		);
 		assert_eq!(head("steady")["passes"]["value"], 2, "{mode}");
+		assert_eq!(
+			head("steady")["zero"],
+			serde_json::json!({ "value": 0, "unit": "count" }),
+			"{mode}"
+		);
 		assert_eq!(head("steady")["turns/item"]["value"], 0.75, "{mode}");
 		// Another thread ran, so the count is the median of several, each the same.
 		assert_eq!(
@@ -637,6 +644,12 @@ fn carries_recorded_counts_through_sim_and_quick() {
 		let turns = units.keys().find(|name| name.starts_with("turns (")).unwrap();
 		assert_eq!(units[turns], "count");
 		let values = &metrics["samples"][0]["metrics"];
+		let zero = units.keys().find(|name| name.starts_with("zero (")).unwrap();
+		assert_eq!(
+			values[format!("{file}steady")][zero],
+			serde_json::json!({ "value": 0 }),
+			"{mode}"
+		);
 		assert_eq!(
 			values[format!("{file}steady")][turns],
 			serde_json::json!({ "value": 3 }),
@@ -649,6 +662,98 @@ fn carries_recorded_counts_through_sim_and_quick() {
 			"{mode}"
 		);
 	}
+}
+
+#[test]
+fn rejects_recorded_counter_overflow() {
+	let dir = scratch("recorded-overflow");
+	let list = dir.join("list");
+	let name = "crates/swole/benches/recorded.rs::overflowing[enabled]";
+	std::fs::write(&list, format!("{name}\n")).unwrap();
+	for mode in ["sim", "quick", "bench"] {
+		let metrics = dir.join(format!("{mode}.json"));
+		let out = target(
+			"recorded",
+			&[
+				mode,
+				"--benchmarks",
+				list.to_str().unwrap(),
+				"--out",
+				metrics.to_str().unwrap(),
+			],
+		)
+		.env(COUNTER_OVERFLOW, "1")
+		.output()
+		.unwrap();
+		let err = String::from_utf8_lossy(&out.stderr);
+		if mode == "quick" && !out.status.success() && err.contains("quick counts with perf counters, and") {
+			continue;
+		}
+		assert!(!out.status.success(), "{mode} reported a wrapped count: {err}");
+		assert!(
+			err.contains(&format!("{name}: the swole::Counter audit_total overflowed")),
+			"{mode}: {err}"
+		);
+		assert!(!metrics.exists(), "{mode} wrote a measurement after overflow");
+	}
+}
+
+/// The fingerprint a `sim` of the harness's fixture counted under, built with `RUSTFLAGS` and
+/// `--config`s as given, in a target directory of its own so another test's build is not rebuilt.
+fn fingerprint_of(rustflags: Option<&str>, config: &[&str]) -> String {
+	let mut command = target("fixture", &["sim"]);
+	command.env("CARGO_TARGET_DIR", common::tmpdir().join("rustflags-target"));
+	// No flags from this host's own environment or Cargo home, so only the ones given count: a
+	// home of links to the real one's crates, without its configuration.
+	let real = std::env::var_os("CARGO_HOME")
+		.map(PathBuf::from)
+		.unwrap_or_else(|| Path::new(&std::env::var_os("HOME").unwrap()).join(".cargo"));
+	let home = common::tmpdir().join("rustflags-cargo-home");
+	std::fs::create_dir_all(&home).unwrap();
+	for entry in std::fs::read_dir(&real).into_iter().flatten().flatten() {
+		let name = entry.file_name();
+		if name != "config" && name != "config.toml" && !home.join(&name).exists() {
+			std::os::unix::fs::symlink(entry.path(), home.join(&name)).unwrap();
+		}
+	}
+	command
+		.env("CARGO_HOME", &home)
+		.env_remove("CARGO_ENCODED_RUSTFLAGS")
+		.env_remove("RUSTFLAGS");
+	if let Some(rustflags) = rustflags {
+		command.env("RUSTFLAGS", rustflags);
+	}
+	for config in config {
+		command.args(["--config", config]);
+	}
+	let out = command.output().unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	let line = err
+		.lines()
+		.find_map(|line| line.strip_prefix("swole: fingerprint "))
+		.unwrap();
+	line.to_owned()
+}
+
+#[test]
+fn counts_the_rustflags_a_build_was_given_in_another_series() {
+	let host = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["fingerprint", "sim"])
+		.output()
+		.unwrap();
+	let host = String::from_utf8(host.stdout).unwrap().trim().to_owned();
+	// A build with none is the host's alone.
+	let none = fingerprint_of(None, &[]);
+	assert_eq!(none, host);
+	// Flags from the environment, and the same flags from Cargo's configuration, are one series
+	// that is not the host's; other flags are another.
+	let env = fingerprint_of(Some("--cfg=swole_a"), &[]);
+	let config = fingerprint_of(None, &["build.rustflags=['--cfg=swole_a']"]);
+	let other = fingerprint_of(None, &["build.rustflags=['--cfg=swole_b']"]);
+	assert_ne!(env, none);
+	assert_eq!(env, config);
+	assert_ne!(other, env);
 }
 
 #[test]
@@ -731,7 +836,7 @@ fn counts_each_harness_benchmark_alone_without_its_setup() {
 			"sized[4000]",
 			"slept",
 			"spawned[100000]",
-			"spawned[1000]",
+			"spawned[10000]",
 			"stepped",
 			"timed",
 			"unstable[1000]",
@@ -844,7 +949,7 @@ fn rows(stdout: &[u8]) -> impl Iterator<Item = (String, u64, bool)> {
 }
 
 /// The fixture's benchmarks that run another thread.
-const THREADED: [&str; 3] = ["handed", "spawned[100000]", "spawned[1000]"];
+const THREADED: [&str; 3] = ["handed", "spawned[100000]", "spawned[10000]"];
 
 /// A file naming each of the fixture's benchmarks that runs no other thread, one a line.
 fn single_threaded(dir: &Path) -> PathBuf {
@@ -1093,6 +1198,74 @@ fn package(repo: &Path, name: &str, bench: &str, needs: &[&str]) {
 	.unwrap();
 }
 
+#[test]
+fn sim_rejects_counts_for_another_benchmark() {
+	use std::io::Write;
+
+	let dir = scratch("sim-mismatched-names");
+	package(&dir, "fixture", "x", &[]);
+	let repo = dir.join("fixture");
+	// Cargo's default target/tmp places this scratch package inside swole's workspace.
+	std::fs::OpenOptions::new()
+		.append(true)
+		.open(repo.join("Cargo.toml"))
+		.unwrap()
+		.write_all(b"\n[workspace]\n")
+		.unwrap();
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	let source = repo.join("benches/x.rs");
+	std::fs::write(
+		&source,
+		r#"
+#[swole::bench]
+fn spin() -> u64 { std::hint::black_box(42) }
+
+fn main() {
+	let list_other = std::env::var_os("SWOLE_TEST_LIST_OTHER").is_some();
+	if list_other && std::env::var_os("SWOLE_LIST").is_some() {
+		println!("Checked: other");
+		return;
+	}
+	swole::main();
+	if !list_other {
+		println!("swole recorded 1 turns unmeasured");
+	}
+}
+"#,
+	)
+	.unwrap();
+	for (list_other, reason) in [
+		(
+			true,
+			"other should measure itself alone, but measured [benches/x.rs::spin]",
+		),
+		(
+			false,
+			"recorded counts of unmeasured, which Valgrind counted nothing of",
+		),
+	] {
+		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		if list_other {
+			command.env("SWOLE_TEST_LIST_OTHER", "1");
+		} else {
+			command.env_remove("SWOLE_TEST_LIST_OTHER");
+		}
+		let out = command
+			.args(["sim", "--no-cache"])
+			.current_dir(&repo)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("sim-mismatched-names-target"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.output()
+			.unwrap();
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success() && err.contains(reason), "{err}");
+	}
+}
+
 /// The library of a package whose benchmark calls `encode` and `decode`, the second spending
 /// `rounds` on each call, neither inlined.
 fn codec(rounds: u64) -> String {
@@ -1138,10 +1311,7 @@ fn names_the_function_whose_work_changed_beside_each_changed_benchmark() {
 		.args(["sim", "HEAD"])
 		.current_dir(&repo)
 		.env("XDG_CACHE_HOME", &cache)
-		.env(
-			"CARGO_TARGET_DIR",
-			Path::new(env!("CARGO_TARGET_TMPDIR")).join("compare-functions-target"),
-		)
+		.env("CARGO_TARGET_DIR", common::tmpdir().join("compare-functions-target"))
 		.env("CARGO_NET_OFFLINE", "true")
 		.output()
 		.unwrap();
@@ -1223,10 +1393,7 @@ fn compares_a_selection_only_one_side_has() {
 			.args(cargo)
 			.current_dir(dir)
 			.env("XDG_CACHE_HOME", &cache)
-			.env(
-				"CARGO_TARGET_DIR",
-				Path::new(env!("CARGO_TARGET_TMPDIR")).join("compare-select-target"),
-			)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("compare-select-target"))
 			.env("CARGO_NET_OFFLINE", "true")
 			.output()
 			.unwrap()
@@ -1355,10 +1522,7 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 			.args(args)
 			.current_dir(&repo)
 			.env("XDG_CACHE_HOME", &cache)
-			.env(
-				"CARGO_TARGET_DIR",
-				Path::new(env!("CARGO_TARGET_TMPDIR")).join("empty-targets-target"),
-			)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("empty-targets-target"))
 			.env("CARGO_NET_OFFLINE", "true")
 			.env_remove("GITHUB_STEP_SUMMARY")
 			.output()
@@ -1393,11 +1557,19 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 	}
 }
 
+/// The path outside every checkout, the build, the Nix store, and the temporary directories that
+/// `reader`'s `host` benchmark stats, one for each test process, in the home directory.
+fn host_path() -> PathBuf {
+	let home = std::env::var_os("HOME").expect("the test toggles a path in HOME");
+	Path::new(&home).join(format!(".swole-envfp-host-{}", std::process::id()))
+}
+
 /// A workspace whose benchmarks read the environment and a file: `branch` runs as many
 /// iterations as a variable read in its setup and one compiled in with `option_env!` have bytes,
 /// `file` reads a fixture in its setup, and `plain` reads nothing of its own but a path its build
 /// script made; its build script reruns on `ENVFP_BUILD`. Its `inside` target reads a variable and
-/// stats a path inside each call, and reads a variable inside its first call alone.
+/// stats a path inside each call, and reads a variable inside its first call alone. Its `host`
+/// target stats [`host_path`] in its setup.
 fn reader(repo: &Path) {
 	let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../swole");
 	std::fs::create_dir_all(repo.join("a/benches")).unwrap();
@@ -1416,12 +1588,39 @@ fn reader(repo: &Path) {
 		repo.join("a/Cargo.toml"),
 		format!(
 			"[package]\nname = \"a\"\nedition = \"2024\"\n\n[dev-dependencies]\nswole = {{ path = {harness:?} }}\n\n\
-			 [[bench]]\nname = \"e\"\nharness = false\n\n[[bench]]\nname = \"inside\"\nharness = false\n"
+			 [[bench]]\nname = \"e\"\nharness = false\n\n[[bench]]\nname = \"inside\"\nharness = false\n\n\
+			 [[bench]]\nname = \"host\"\nharness = false\n"
 		),
 	)
 	.unwrap();
 	std::fs::write(repo.join("a/src/lib.rs"), "").unwrap();
 	std::fs::write(repo.join("a/fixture.bin"), [7u8; 64]).unwrap();
+	std::fs::write(repo.join("root.txt"), "root").unwrap();
+	std::fs::write(repo.join("a/host-path.txt"), host_path().to_str().unwrap()).unwrap();
+	std::fs::write(
+		repo.join("a/benches/host.rs"),
+		r#"use std::hint::black_box;
+
+/// Whether the host has the path the checkout names, which no checkout holds. The workspace's
+/// own file, above the package, is the checkout's too, wherever swole runs.
+fn probe() -> bool {
+	let package = std::env::current_dir().unwrap();
+	std::fs::read(package.parent().unwrap().join("root.txt")).unwrap();
+	let path = std::fs::read_to_string("host-path.txt").unwrap();
+	std::path::Path::new(path.trim()).exists()
+}
+
+#[swole::bench(setup = probe)]
+fn host(_: &bool) -> u64 {
+	(0..1000u64).map(black_box).sum()
+}
+
+fn main() {
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
 	std::fs::write(
 		repo.join("a/build.rs"),
 		"fn main() {\n\tprintln!(\"cargo::rerun-if-env-changed=ENVFP_BUILD\");\n\t\
@@ -1442,12 +1641,20 @@ fn branch(n: &u64) -> u64 {
 	(0..*n).map(black_box).sum()
 }
 
-fn fixture() -> Vec<u8> {
-	// Relative to the package, where Cargo runs a benchmark, so no build names the checkout.
-	std::fs::read("fixture.bin").unwrap()
+fn fixture_args() -> Vec<&'static str> {
+	if std::env::var_os("ENVFP_ARGS").is_some_and(|value| value == "duplicate") {
+		vec!["fixture.bin", "fixture.bin"]
+	} else {
+		vec!["fixture.bin"]
+	}
 }
 
-#[swole::bench(setup = fixture)]
+fn fixture(path: &str) -> Vec<u8> {
+	// Relative to the package, where Cargo runs a benchmark, so no build names the checkout.
+	std::fs::read(path).unwrap()
+}
+
+#[swole::bench(args = fixture_args(), setup = fixture)]
 fn file(data: &Vec<u8>) -> u64 {
 	data.iter().map(|&b| black_box(u64::from(b))).sum()
 }
@@ -1512,13 +1719,10 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 			.args(args)
 			.current_dir(dir)
 			.env("XDG_CACHE_HOME", &cache)
-			.env(
-				"CARGO_TARGET_DIR",
-				Path::new(env!("CARGO_TARGET_TMPDIR")).join("env-target"),
-			)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("env-target"))
 			.env("CARGO_NET_OFFLINE", "true")
 			.env_remove("GITHUB_STEP_SUMMARY");
-		for name in ["ENVFP_RUN", "ENVFP_MACRO", "ENVFP_BUILD", "ENVFP_INSIDE"] {
+		for name in ["ENVFP_RUN", "ENVFP_ARGS", "ENVFP_MACRO", "ENVFP_BUILD", "ENVFP_INSIDE"] {
 			command.env_remove(name);
 		}
 		command.envs(vars.iter().copied());
@@ -1533,7 +1737,7 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 		let (out, report) = run("sim", dir, vars, &["--", "--bench", "e"]);
 		let report = report.unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(&out.stderr)));
 		let hash = |name: &str| report["benchmarks"][format!("a/benches/e.rs::{name}")]["env"].clone();
-		(hash("branch"), hash("file"), hash("plain"), report)
+		(hash("branch"), hash("file[fixture.bin]"), hash("plain"), report)
 	};
 	let (branch, file, plain, base) = hashes(&repo, &[]);
 	let report = &base;
@@ -1545,8 +1749,10 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	for name in ["ENVFP_BUILD", "ENVFP_MACRO"] {
 		assert!(built.contains(&name.into()), "{report:#}");
 	}
-	// The fixture's read, relative to the workspace, and nothing of the harness's own.
-	let files = &report["benchmarks"]["a/benches/e.rs::file"]["files"];
+	// Only the fixture's case sees its args generator and file read.
+	let entry = &report["benchmarks"]["a/benches/e.rs::file[fixture.bin]"];
+	assert_eq!(entry["variables"], serde_json::json!(["ENVFP_ARGS"]), "{report:#}");
+	let files = &entry["files"];
 	assert!(
 		files
 			.as_array()
@@ -1560,6 +1766,15 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	assert!(
 		report["benchmarks"]["a/benches/e.rs::plain"]["variables"].is_null(),
 		"{report:#}"
+	);
+	// Discovery still expands every generator, so a sibling's duplicate case fails listing.
+	let (out, _) = run("sim", &repo, &[("ENVFP_ARGS", "duplicate")], &["--", "--bench", "e"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success(), "{err}");
+	assert!(err.contains("failed listing its benchmarks"), "{err}");
+	assert!(
+		err.contains("two benchmarks are named a/benches/e.rs::file[fixture.bin]"),
+		"{err}"
 	);
 
 	// A value the setup reads moves only its benchmark's hash; a variable none reads moves none.
@@ -1575,10 +1790,34 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	// launch names sits under it.
 	let (b, f, p, report) = hashes(&moved, &[]);
 	assert_eq!((b, f, p), (branch.clone(), file.clone(), plain.clone()), "{report:#}");
-	for name in ["branch", "file", "plain"] {
+	for name in ["branch", "file[fixture.bin]", "plain"] {
 		let head = |report: &serde_json::Value| report["benchmarks"][format!("a/benches/e.rs::{name}")]["head"].clone();
 		assert_eq!(head(&report), head(&base), "{name}");
 	}
+
+	// A path the host owns moves the hash of the benchmark that stats it, by whether it exists and
+	// not by what it holds, wherever the checkout is.
+	let probe = host_path();
+	let _ = std::fs::remove_file(&probe);
+	let host = |dir: &Path| {
+		let (out, report) = run("sim", dir, &[], &["--", "--bench", "host"]);
+		let report = report.unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+		let entry = report["benchmarks"]["a/benches/host.rs::host"].clone();
+		(entry["env"].clone(), entry["files"].clone())
+	};
+	let (missing, files) = host(&repo);
+	assert!(missing.is_string(), "{files:#}");
+	assert_eq!(host(&moved).0, missing);
+	// Run from the package, the workspace's root is still the checkout's.
+	assert_eq!(host(&repo.join("a")).0, missing);
+	std::fs::write(&probe, "a").unwrap();
+	let (present, files) = host(&repo);
+	assert_ne!(present, missing, "{files:#}");
+	assert_eq!(host(&moved).0, present);
+	std::fs::write(&probe, "another").unwrap();
+	assert_eq!(host(&repo).0, present);
+	std::fs::remove_file(&probe).unwrap();
+	assert_eq!(host(&repo).0, missing);
 
 	// A read inside a count fails it, naming each, natively too where perf counters are allowed.
 	for mode in ["sim", "quick"] {
@@ -1606,7 +1845,7 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 		let report = report.unwrap_or_else(|| panic!("{err}"));
 		let hash = |name: &str| report["benchmarks"][format!("a/benches/e.rs::{name}")]["env"].clone();
 		assert_eq!(
-			(hash("branch"), hash("file"), hash("plain")),
+			(hash("branch"), hash("file[fixture.bin]"), hash("plain")),
 			(branch, file, plain),
 			"{report:#}"
 		);
@@ -1640,10 +1879,7 @@ fn lists_benchmarks_without_running_a_setup_or_a_call() {
 	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
 		.args(["list", "--", "-p", "a"])
 		.current_dir(&repo)
-		.env(
-			"CARGO_TARGET_DIR",
-			Path::new(env!("CARGO_TARGET_TMPDIR")).join("list-target"),
-		)
+		.env("CARGO_TARGET_DIR", common::tmpdir().join("list-target"))
 		.env("CARGO_NET_OFFLINE", "true")
 		.output()
 		.unwrap();
@@ -1657,10 +1893,7 @@ fn lists_benchmarks_without_running_a_setup_or_a_call() {
 	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
 		.args(["sim", "--", "-p", "a"])
 		.current_dir(&repo)
-		.env(
-			"CARGO_TARGET_DIR",
-			Path::new(env!("CARGO_TARGET_TMPDIR")).join("list-target"),
-		)
+		.env("CARGO_TARGET_DIR", common::tmpdir().join("list-target"))
 		.env("CARGO_NET_OFFLINE", "true")
 		.env_remove("GITHUB_STEP_SUMMARY")
 		.output()
@@ -1963,10 +2196,7 @@ fn judges_a_quick_change_by_the_noise_it_learned_of_the_working_tree() {
 			.args(["--", "-p", "a"])
 			.current_dir(&repo)
 			.env("XDG_CACHE_HOME", &cache)
-			.env(
-				"CARGO_TARGET_DIR",
-				Path::new(env!("CARGO_TARGET_TMPDIR")).join("compare-noise-target"),
-			)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("compare-noise-target"))
 			.env("CARGO_NET_OFFLINE", "true")
 			.output()
 			.unwrap()
@@ -2037,17 +2267,8 @@ fn judges_a_quick_change_by_the_noise_it_learned_of_the_working_tree() {
 	);
 }
 
-/// swole in `repo` in `mode`, keeping its results under `cache`, with `vars` set and each variable
-/// the workspace reads otherwise unset, measuring the benchmarks `names` lists, and writing its
-/// report to `report`. Its stdout, its stderr, and its report.
-fn reusing(
-	repo: &Path,
-	cache: &Path,
-	mode: &str,
-	vars: &[(&str, &str)],
-	args: &[&str],
-	names: &[&str],
-) -> (String, String, String) {
+/// swole in `repo` in `mode`, with its own cache, measuring `names` and writing a report.
+fn reuse_command(repo: &Path, cache: &Path, mode: &str, args: &[&str], names: &[&str]) -> Command {
 	let list = repo.join("names");
 	std::fs::write(&list, names.join("\n")).unwrap();
 	let report = repo.join("report.json");
@@ -2063,24 +2284,42 @@ fn reusing(
 		.args(["--", "--bench", "e", "--bench", "more"])
 		.current_dir(repo)
 		.env("XDG_CACHE_HOME", cache)
-		.env(
-			"CARGO_TARGET_DIR",
-			Path::new(env!("CARGO_TARGET_TMPDIR")).join("reuse-target"),
-		)
+		.env("CARGO_TARGET_DIR", common::tmpdir().join("reuse-target"))
 		.env("CARGO_NET_OFFLINE", "true")
 		.env_remove("GITHUB_STEP_SUMMARY")
 		.env_remove("GLIBC_TUNABLES");
-	for name in ["ENVFP_RUN", "ENVFP_MACRO", "ENVFP_BUILD", "ENVFP_INSIDE"] {
+	for name in [
+		"ENVFP_RUN",
+		"ENVFP_ARGS",
+		"ENVFP_MACRO",
+		"ENVFP_BUILD",
+		"ENVFP_INSIDE",
+		"SWOLE_TEST_HEAP_EXIT",
+	] {
 		command.env_remove(name);
 	}
-	command.envs(vars.iter().copied());
-	let out = command.output().unwrap();
+	command
+}
+
+/// A successful reuse run's stdout, stderr, and report.
+fn reusing(
+	repo: &Path,
+	cache: &Path,
+	mode: &str,
+	vars: &[(&str, &str)],
+	args: &[&str],
+	names: &[&str],
+) -> (String, String, String) {
+	let out = reuse_command(repo, cache, mode, args, names)
+		.envs(vars.iter().copied())
+		.output()
+		.unwrap();
 	let err = String::from_utf8_lossy(&out.stderr).into_owned();
 	assert!(out.status.success(), "{err}");
 	(
 		String::from_utf8(out.stdout).unwrap(),
 		err,
-		std::fs::read_to_string(&report).unwrap(),
+		std::fs::read_to_string(repo.join("report.json")).unwrap(),
 	)
 }
 
@@ -2108,6 +2347,42 @@ fn reuses_a_count_until_an_input_it_depends_on_moves() {
 #[swole::bench(setup = missing)]
 fn absent(found: &bool) -> bool {
 	std::hint::black_box(*found)
+}
+
+fn heap_fixture() -> Vec<u8> {
+	let size = if std::env::var_os("SWOLE_HEAP").is_some() {
+		std::fs::read_to_string("heap-size.txt").unwrap().parse().unwrap()
+	} else {
+		0
+	};
+	vec![0; size]
+}
+
+#[swole::bench(setup = heap_fixture)]
+fn heap_only(input: &[u8]) -> usize {
+	std::hint::black_box(input).len()
+}
+
+fn heap_connection() -> bool {
+	std::env::var_os("SWOLE_HEAP").is_some() && std::os::unix::net::UnixDatagram::unbound().is_ok()
+}
+
+#[swole::bench(setup = heap_connection)]
+fn heap_socket(opened: &bool) -> bool {
+	std::hint::black_box(*opened)
+}
+
+fn heap_read_setup(sampled: bool) -> bool {
+	let heap = std::env::var_os("SWOLE_HEAP").is_some();
+	if heap && sampled {
+		std::thread::spawn(|| {}).join().unwrap();
+	}
+	heap
+}
+
+#[swole::bench(args = [false, true], setup = heap_read_setup)]
+fn heap_read(read: &bool) -> bool {
+	*read && std::path::Path::new("heap-size.txt").exists()
 }
 
 fn child() -> bool {
@@ -2140,13 +2415,91 @@ fn threads() -> u64 {
 
 fn main() {
 	swole::main();
+	if std::env::var_os("SWOLE_HEAP").is_some() {
+		match std::env::var("SWOLE_TEST_HEAP_EXIT").as_deref() {
+			Ok("without-trace") => {
+				unsafe extern "C" { fn _exit(status: i32) -> !; }
+				std::io::Write::flush(&mut std::io::stdout()).unwrap();
+				// SAFETY: stops the process after printing, bypassing the preload's destructor.
+				unsafe { _exit(0) };
+			}
+			Ok("without-window") => {
+				use std::os::unix::process::CommandExt;
+				std::io::Write::flush(&mut std::io::stdout()).unwrap();
+				panic!("{}", std::process::Command::new("true").exec());
+			}
+			_ => {}
+		}
+	}
 }
 "#,
 	)
 	.unwrap();
+	let size = repo.join("a/heap-size.txt");
+	std::fs::write(&size, "128").unwrap();
+	let heap_name = "a/benches/more.rs::heap_only";
+	let heap = |args: &[&str]| reusing(&repo, &cache, "sim", &[], args, &[heap_name]);
+	let setup_bytes = |report: &str| {
+		let report: serde_json::Value = serde_json::from_str(report).unwrap();
+		report["benchmarks"][heap_name]["head"]["setup_bytes"]["value"]
+			.as_i64()
+			.unwrap()
+	};
+	let (_, err, cold) = heap(&[]);
+	assert!(reuse_line(&err).starts_with("0 of 1"), "{err}");
+	let (_, err, warm) = heap(&[]);
+	assert!(reuse_line(&err).starts_with("1 of 1"), "{err}");
+	assert_eq!(setup_bytes(&cold), 128);
+	assert_eq!(setup_bytes(&warm), 128);
+	std::fs::write(&size, "512").unwrap();
+	let (_, err, after_edit) = heap(&[]);
+	let (_, _, fresh) = heap(&["--no-cache"]);
+	assert_eq!(setup_bytes(&fresh), 512);
+	assert_eq!(setup_bytes(&after_edit), setup_bytes(&fresh), "{err}");
+	assert!(
+		reuse_line(&err).starts_with("0 of 1") && err.contains("heap-size.txt changed"),
+		"{err}"
+	);
+
+	let heap_socket = || reusing(&repo, &cache, "sim", &[], &[], &["a/benches/more.rs::heap_socket"]);
+	heap_socket();
+	let (_, err, _) = heap_socket();
+	assert!(
+		reuse_line(&err).starts_with("0 of 1")
+			&& err.contains("it called socket, whose output swole cannot observe again"),
+		"{err}"
+	);
+
+	let sampled_heap = "a/benches/more.rs::heap_read[true]";
+	let (_, _, report) = reusing(&repo, &cache, "sim", &[], &["--no-cache"], &[sampled_heap]);
+	let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+	let sampled = &report["benchmarks"][sampled_heap];
+	assert_eq!(sampled["threaded"], false, "{sampled}");
+	assert_eq!(sampled["head"]["setup_bytes"]["sampled"], true, "{sampled}");
+
+	let fails_heap = |name: &str, vars: &[(&str, &str)], reason: &str| {
+		let out = reuse_command(&repo, &cache, "sim", &["--no-cache"], &[name])
+			.envs(vars.iter().copied())
+			.output()
+			.unwrap();
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success() && err.contains(reason), "{err}");
+	};
+	fails_heap(
+		"a/benches/more.rs::heap_read[false]",
+		&[],
+		"its allocation pass's measured call called",
+	);
+	fails_heap(heap_name, &[("SWOLE_TEST_HEAP_EXIT", "without-trace")], "left no trace");
+	fails_heap(
+		heap_name,
+		&[("SWOLE_TEST_HEAP_EXIT", "without-window")],
+		"its allocation pass never said which call it measured",
+	);
+
 	let names = [
 		"a/benches/e.rs::branch",
-		"a/benches/e.rs::file",
+		"a/benches/e.rs::file[fixture.bin]",
 		"a/benches/e.rs::plain",
 		"a/benches/more.rs::absent",
 	];
@@ -2267,11 +2620,9 @@ fn reuses_a_native_count_too() {
 			.args(["--", "--bench", "e"])
 			.current_dir(&repo)
 			.env("XDG_CACHE_HOME", &cache)
-			.env(
-				"CARGO_TARGET_DIR",
-				Path::new(env!("CARGO_TARGET_TMPDIR")).join("reuse-quick-target"),
-			)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("reuse-quick-target"))
 			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("ENVFP_ARGS")
 			.env_remove("GITHUB_STEP_SUMMARY")
 			.output()
 			.unwrap()
@@ -2308,11 +2659,9 @@ fn a_compare_keeps_each_sides_results_apart() {
 			.args(["sim", "HEAD", "--", "--bench", "e"])
 			.current_dir(&repo)
 			.env("XDG_CACHE_HOME", &cache)
-			.env(
-				"CARGO_TARGET_DIR",
-				Path::new(env!("CARGO_TARGET_TMPDIR")).join("reuse-compare-target"),
-			)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("reuse-compare-target"))
 			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("ENVFP_ARGS")
 			.env_remove("GITHUB_STEP_SUMMARY")
 			.output()
 			.unwrap();

@@ -9,18 +9,19 @@ pub struct Hooks {
 	start: extern "C" fn(),
 	stop: extern "C" fn(),
 	read: unsafe extern "C" fn(*mut u64),
-	/// The window's net change to the heap, from an interposer new enough to keep it.
-	retained: Option<extern "C" fn() -> i64>,
+	/// The window's net change to the heap.
+	retained: extern "C" fn() -> i64,
 }
 
 /// What the interposer counted over a window: allocations, their bytes, the most bytes the
-/// window's own allocations held at once, and, when it keeps it, the bytes the window allocated
-/// less every byte it freed.
+/// window's own allocations held at once, and the bytes the window allocated less every byte it
+/// freed; and the same net change over the window before it, from the case's setup to the call.
 pub struct Counted {
 	pub count: u64,
 	pub bytes: u64,
 	pub peak: u64,
-	pub retained: Option<i64>,
+	pub retained: i64,
+	pub setup: i64,
 }
 
 #[cfg(target_os = "linux")]
@@ -50,14 +51,17 @@ impl Hooks {
 		let start = find(c"swole_heap_start").ok_or_else(missing)?;
 		let stop = find(c"swole_heap_stop").ok_or_else(missing)?;
 		let read = find(c"swole_heap_read").ok_or_else(missing)?;
-		let retained = find(c"swole_heap_retained");
+		let retained = find(c"swole_heap_retained").ok_or(
+			"SWOLE_HEAP found swole's allocation interposer without `swole_heap_retained`, so it is not the one this \
+			 swole release ships",
+		)?;
 		// SAFETY: the interposer defines each as a function of this signature.
 		unsafe {
 			Ok(Self {
 				start: std::mem::transmute::<*mut c_void, extern "C" fn()>(start),
 				stop: std::mem::transmute::<*mut c_void, extern "C" fn()>(stop),
 				read: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut u64)>(read),
-				retained: retained.map(|f| std::mem::transmute::<*mut c_void, extern "C" fn() -> i64>(f)),
+				retained: std::mem::transmute::<*mut c_void, extern "C" fn() -> i64>(retained),
 			})
 		}
 	}
@@ -74,8 +78,13 @@ impl Hooks {
 		(self.stop)();
 	}
 
-	/// What the last window counted.
-	pub fn read(&self) -> Counted {
+	/// The open window's net change to the heap so far.
+	pub fn retained(&self) -> i64 {
+		(self.retained)()
+	}
+
+	/// What the last window counted, beside `setup`, the window before it's net change.
+	pub fn read(&self, setup: i64) -> Counted {
 		let mut out = [0u64; 3];
 		// SAFETY: `out` holds the three counts the interposer writes.
 		unsafe { (self.read)(out.as_mut_ptr()) };
@@ -84,7 +93,8 @@ impl Hooks {
 			count,
 			bytes,
 			peak,
-			retained: self.retained.map(|retained| retained()),
+			retained: (self.retained)(),
+			setup,
 		}
 	}
 
@@ -103,6 +113,6 @@ impl Hooks {
 			}
 		}
 		self.stop();
-		self.read().count > 0
+		self.read(0).count > 0
 	}
 }

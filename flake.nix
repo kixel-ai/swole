@@ -107,6 +107,7 @@
                 jq
                 git
                 gh
+                release-plz
                 cargo-shear
                 cargo-sort
                 actionlint
