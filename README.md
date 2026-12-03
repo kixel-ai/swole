@@ -666,10 +666,11 @@ host lays the file's pages in memory is drawn anew for each process rather than 
 side's file as long as the host caches it.
 
 `swole bench <base>` builds `<base>` in the worktree a compare keeps, then the working tree,
-and times each benchmark both have in two processes, the base's and the head's, alive together.
+and times each benchmark both have in four processes of each side, the base's and the head's, alive together.
 Both sides' harnesses must match the runner's release or Git revision.
 It pairs samples when both sides use the same kind of timer, taking one sample of each side in
-an order drawn anew for each pair, so load
+an order drawn anew for each pair, from a process of each side that takes turns so every base
+process pairs with every head process as often as any other, so load
 that drifts or recurs on a shared host biases neither side, and load common to both samples of a
 pair cancels in its ratio. Load that slows one side more than the other, such as a neighbor
 contending for memory against a memory-bound side, still widens the change's interval, which
@@ -678,8 +679,10 @@ that such load spans for long holds less than it says. Two processes of one buil
 by where each lands in memory and on the CPU, which no interval holds: unpadded, the path each
 ran from alone moved benchmarks of byte-identical executables by up to 9%, and padded, each
 side's own file still moved some by a percent or more, the same way in every run. Padded and
-copied, two processes still differ, by a few tenths of a percent for most benchmarks and by up
-to several percent for a few short ones, which their [noise floor](#timing-floors) measures. Each side's time is its own samples' median, and the change
+copied, two processes still differ, by a few tenths of a percent for most benchmarks, and now and
+then a short one's process lands 5–15% off. With four processes a side, such a process moves a
+quarter of the pairs, which the median leaves out, rather than the whole change, and what
+remains is what the [noise floor](#timing-floors) measures. Each side's time is its own samples' median, and the change
 is the median of each pair's ratio, head over base, with a 95% confidence interval from the
 order statistics around it, whatever the ratios' distribution, printed as a Markdown
 table. The pairs stop once that interval leaves out no change or is within about 2% either way,
@@ -699,11 +702,11 @@ The base's worktree stays locked until the last benchmark is timed.
 
 ### Timing floors
 
-A paired change's interval holds the noise of its own pair of processes, not how far two
+A paired change's interval holds the noise of its own processes, not how far two
 processes of the same code differ, so `swole bench <base>` learns that too, for each benchmark
 of this repository on this host's fingerprint. After it times a benchmark's base and head, it
-times the working tree's executable against itself in a fresh pair of processes (an A/A pair),
-launched, padded, pinned, and sampled exactly as the base and the head were: eight pairs for a
+times the working tree's executable against itself in fresh processes, four as the base and four
+as the head (an A/A pair), launched, padded, pinned, and sampled exactly as the base and the head were: eight pairs for a
 benchmark with fewer kept, and one more for the rest. Each pair's median ratio is a deviation from
 no change, and a benchmark's floor is their root mean square about none, so a fixed offset
 between two processes counts as the noise it is. The newest 32 deviations of each benchmark are
@@ -731,7 +734,9 @@ Timing includes time spent on syscalls, I/O, and contention.
 
 Beside each time, `bench` reports what the process used over its samples, from `getrusage` on
 Linux and macOS: user and system CPU time, minor and major page faults, and voluntary and
-involuntary context switches, each a call's share, and the process's peak resident memory.
+involuntary context switches, each a call's share, and the process's peak resident memory. A
+count that fell between two reads in any sample, as macOS lets minor faults, which it reads as all
+faults less page-ins, and the counts of threads that exit, is left out.
 Each covers a sample's whole, steps and inputs built between calls included, which the clock
 leaves out. Where the host has perf counters, `bench` times and counts on the same
 [core](#cores), and counts each side's benchmark with every counter the [probe](#capabilities) found, one process for

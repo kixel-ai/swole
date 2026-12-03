@@ -40,6 +40,8 @@ Decided 2026-12-03 (maintainer, /quest-run, [decision](https://github.com/kixel-
 
 - ✅ The detection cutoff is the smallest slowdown the verdict flags with stated power (80%) at the suite-wide false-flag rate, and the hosted check injects its slowdown at that cutoff, so the end-to-end verification isn't a coin flip (rejected: merge as is, where a slowdown just above the significance threshold is flagged only about half the time; `/quest-advice`).
 
+Decided 2026-12-03 (maintainer, /quest-run, [decision](https://github.com/kixel-ai/swole/pull/159#issuecomment-7386178462)): ✅ replicate each comparison: time each benchmark across several fresh process pairs per side (around 4) in one sampling loop, so one bad process placement moves only a minority of pairs, and learn the A/A floors the same way (rejected: heavier-tailed floors; land as is; /quest-advice).
+
 ### Implementation
 
 1. Reproduce the witness and find its cause before choosing a fix. Swap the sides (time the head's executable from the base's path and the reverse) to tell a per-path bias from a per-role one, and say in the PR what moved it.

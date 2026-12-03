@@ -1029,27 +1029,39 @@ pub fn threads(stdout: &str) -> std::collections::BTreeSet<String> {
 		.collect()
 }
 
-/// What a process used over a benchmark's calls, or a sample's, as `getrusage` accounts it.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// What a process used over a benchmark's calls, or a sample's, as `getrusage` accounts it. Each
+/// count is none where it fell over a window, as macOS lets one, which leaves it unknown.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Usage {
 	pub user_ns: u64,
 	pub system_ns: u64,
 	/// The process's peak resident memory, in bytes.
 	pub max_rss: u64,
-	pub minor_faults: u64,
-	pub major_faults: u64,
-	pub voluntary_switches: u64,
-	pub involuntary_switches: u64,
+	pub minor_faults: Option<u64>,
+	pub major_faults: Option<u64>,
+	pub voluntary_switches: Option<u64>,
+	pub involuntary_switches: Option<u64>,
+}
+
+impl Default for Usage {
+	fn default() -> Self {
+		Self {
+			user_ns: 0,
+			system_ns: 0,
+			max_rss: 0,
+			minor_faults: Some(0),
+			major_faults: Some(0),
+			voluntary_switches: Some(0),
+			involuntary_switches: Some(0),
+		}
+	}
 }
 
 impl Usage {
 	/// The usage a harness target prints after [`RUSAGE`].
 	pub fn parse(fields: &str) -> Result<Self, String> {
-		let values: Vec<u64> = fields
-			.split(' ')
-			.map(str::parse)
-			.collect::<Result<_, _>>()
-			.map_err(|_| format!("a harness target printed {RUSAGE}{fields}, which no harness prints"))?;
+		let unknown = || format!("a harness target printed {RUSAGE}{fields}, which no harness prints");
+		let values: Vec<&str> = fields.split(' ').collect();
 		let [
 			user_ns,
 			system_ns,
@@ -1060,10 +1072,17 @@ impl Usage {
 			involuntary_switches,
 		] = values[..]
 		else {
-			return Err(format!(
-				"a harness target printed {RUSAGE}{fields}, which no harness prints"
-			));
+			return Err(unknown());
 		};
+		let value = |field: &str| field.parse::<u64>().map_err(|_| unknown());
+		// A count that fell over the window, which the harness prints as `-`.
+		let count = |field: &str| match field {
+			"-" => Ok(None),
+			field => value(field).map(Some),
+		};
+		let (user_ns, system_ns, max_rss) = (value(user_ns)?, value(system_ns)?, value(max_rss)?);
+		let (minor_faults, major_faults) = (count(minor_faults)?, count(major_faults)?);
+		let (voluntary_switches, involuntary_switches) = (count(voluntary_switches)?, count(involuntary_switches)?);
 		Ok(Self {
 			user_ns,
 			system_ns,
@@ -1080,24 +1099,33 @@ impl Usage {
 		self.user_ns += other.user_ns;
 		self.system_ns += other.system_ns;
 		self.max_rss = self.max_rss.max(other.max_rss);
-		self.minor_faults += other.minor_faults;
-		self.major_faults += other.major_faults;
-		self.voluntary_switches += other.voluntary_switches;
-		self.involuntary_switches += other.involuntary_switches;
+		let add = |total: &mut Option<u64>, other: Option<u64>| *total = total.zip(other).map(|(a, b)| a + b);
+		add(&mut self.minor_faults, other.minor_faults);
+		add(&mut self.major_faults, other.major_faults);
+		add(&mut self.voluntary_switches, other.voluntary_switches);
+		add(&mut self.involuntary_switches, other.involuntary_switches);
 	}
 
-	/// Each measure over `calls` calls, a call's share of each but the peak, which is the process's.
+	/// Each measure over `calls` calls, a call's share of each but the peak, which is the process's,
+	/// leaving out each count that fell.
 	pub fn measures(&self, calls: u64) -> Vec<crate::Measure> {
 		let per = |value: u64| value as f64 / calls as f64;
-		vec![
+		let mut measures = vec![
 			crate::Measure::new("user time", per(self.user_ns), "ns"),
 			crate::Measure::new("system time", per(self.system_ns), "ns"),
 			crate::Measure::new("max RSS", self.max_rss as f64, "bytes"),
-			crate::Measure::new("minor faults", per(self.minor_faults), "faults"),
-			crate::Measure::new("major faults", per(self.major_faults), "faults"),
-			crate::Measure::new("voluntary switches", per(self.voluntary_switches), "switches"),
-			crate::Measure::new("involuntary switches", per(self.involuntary_switches), "switches"),
-		]
+		];
+		for (name, count, unit) in [
+			("minor faults", self.minor_faults, "faults"),
+			("major faults", self.major_faults, "faults"),
+			("voluntary switches", self.voluntary_switches, "switches"),
+			("involuntary switches", self.involuntary_switches, "switches"),
+		] {
+			if let Some(count) = count {
+				measures.push(crate::Measure::new(name, per(count), unit));
+			}
+		}
+		measures
 	}
 }
 
@@ -1765,10 +1793,10 @@ mod tests {
 			user_ns: 1,
 			system_ns: 2,
 			max_rss: 3,
-			minor_faults: 4,
-			major_faults: 5,
-			voluntary_switches: 6,
-			involuntary_switches: 7,
+			minor_faults: Some(4),
+			major_faults: Some(5),
+			voluntary_switches: Some(6),
+			involuntary_switches: Some(7),
 		};
 		assert_eq!(
 			readings(out, 2).unwrap(),
@@ -1811,6 +1839,13 @@ mod tests {
 		assert!(readings("swole counted x 1 a.rs::f\n", 2).is_err());
 		assert!(readings("swole counted 1 2\n", 2).is_err());
 		assert!(readings("swole rusage 1 2\n", 2).is_err());
+		assert!(readings("swole rusage - 2 3 4 5 6 7\n", 2).is_err());
+		// A count that fell is left out of what the usage measures, and of any total it joins.
+		let mut fell = Usage::parse("1 2 3 - 5 6 7").unwrap();
+		assert_eq!(fell.minor_faults, None);
+		fell.add(&usage);
+		let names: Vec<_> = fell.measures(1).into_iter().map(|m| m.name).collect();
+		assert!(!names.contains(&"minor faults".to_owned()) && names.contains(&"major faults".to_owned()));
 	}
 
 	#[test]

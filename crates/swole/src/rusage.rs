@@ -1,16 +1,31 @@
 //! What the operating system accounts a process for, from `getrusage`, on Linux and macOS.
 
 /// What the process used over a window, but for its peak memory, which is the process's own.
-#[derive(Clone, Copy, Default)]
+/// Each count is none over a window where it fell, which no read recovers.
+#[derive(Clone, Copy)]
 pub struct Usage {
 	pub user_ns: u64,
 	pub system_ns: u64,
 	/// The most memory the process has held resident, in bytes, at any time it ran.
 	pub max_rss: u64,
-	pub minor_faults: u64,
-	pub major_faults: u64,
-	pub voluntary_switches: u64,
-	pub involuntary_switches: u64,
+	pub minor_faults: Option<u64>,
+	pub major_faults: Option<u64>,
+	pub voluntary_switches: Option<u64>,
+	pub involuntary_switches: Option<u64>,
+}
+
+impl Default for Usage {
+	fn default() -> Self {
+		Self {
+			user_ns: 0,
+			system_ns: 0,
+			max_rss: 0,
+			minor_faults: Some(0),
+			major_faults: Some(0),
+			voluntary_switches: Some(0),
+			involuntary_switches: Some(0),
+		}
+	}
 }
 
 impl Usage {
@@ -25,10 +40,10 @@ impl Usage {
 			user_ns: ns(usage.utime),
 			system_ns: ns(usage.stime),
 			max_rss: usage.maxrss as u64 * MAX_RSS_UNIT,
-			minor_faults: usage.minflt as u64,
-			major_faults: usage.majflt as u64,
-			voluntary_switches: usage.nvcsw as u64,
-			involuntary_switches: usage.nivcsw as u64,
+			minor_faults: Some(usage.minflt as u64),
+			major_faults: Some(usage.majflt as u64),
+			voluntary_switches: Some(usage.nvcsw as u64),
+			involuntary_switches: Some(usage.nivcsw as u64),
 		}
 	}
 
@@ -36,29 +51,42 @@ impl Usage {
 	pub fn add_since(self, start: Self, total: &mut Self) {
 		// macOS splits the process's CPU time between user and system as it reads it, so either can
 		// fall between two reads while their sum does not: each takes its share of the sum's rise.
-		// It can also drop the counts of threads that exit between them, which no read recovers.
 		let cpu = (self.user_ns + self.system_ns).saturating_sub(start.user_ns + start.system_ns);
 		let user = self.user_ns.saturating_sub(start.user_ns).min(cpu);
 		total.user_ns += user;
 		total.system_ns += cpu - user;
 		total.max_rss = self.max_rss;
-		total.minor_faults += self.minor_faults.saturating_sub(start.minor_faults);
-		total.major_faults += self.major_faults.saturating_sub(start.major_faults);
-		total.voluntary_switches += self.voluntary_switches.saturating_sub(start.voluntary_switches);
-		total.involuntary_switches += self.involuntary_switches.saturating_sub(start.involuntary_switches);
+		// A count can fall too: macOS reports minor faults as all faults less page-ins, two counters
+		// it reads apart, and drops the counts of threads that exit. A count that fell is unknown.
+		let since = |total: &mut Option<u64>, end: Option<u64>, start: Option<u64>| {
+			*total = (|| Some(total.as_ref()? + end?.checked_sub(start?)?))();
+		};
+		since(&mut total.minor_faults, self.minor_faults, start.minor_faults);
+		since(&mut total.major_faults, self.major_faults, start.major_faults);
+		since(
+			&mut total.voluntary_switches,
+			self.voluntary_switches,
+			start.voluntary_switches,
+		);
+		since(
+			&mut total.involuntary_switches,
+			self.involuntary_switches,
+			start.involuntary_switches,
+		);
 	}
 
-	/// The usage as the harness prints it, after `swole rusage `.
+	/// The usage as the harness prints it, after `swole rusage `: `-` for a count that fell.
 	pub fn fields(&self) -> String {
+		let count = |count: Option<u64>| count.map_or_else(|| "-".to_owned(), |count| count.to_string());
 		format!(
 			"{} {} {} {} {} {} {}",
 			self.user_ns,
 			self.system_ns,
 			self.max_rss,
-			self.minor_faults,
-			self.major_faults,
-			self.voluntary_switches,
-			self.involuntary_switches
+			count(self.minor_faults),
+			count(self.major_faults),
+			count(self.voluntary_switches),
+			count(self.involuntary_switches)
 		)
 	}
 }
@@ -127,12 +155,18 @@ mod tests {
 		assert_eq!((total.user_ns, total.system_ns), (0, 100));
 		read(1100, 1000).add_since(read(1000, 1000), &mut total);
 		assert_eq!((total.user_ns, total.system_ns), (100, 100));
-		// A count that fell with an exited thread adds nothing.
-		let faults = |minor_faults| Usage {
-			minor_faults,
+		// A count that fell is unknown from then on, and printed so; the others still add.
+		let faults = |minor, major| Usage {
+			minor_faults: Some(minor),
+			major_faults: Some(major),
 			..Usage::default()
 		};
-		faults(5).add_since(faults(9), &mut total);
-		assert_eq!(total.minor_faults, 0);
+		faults(9, 1).add_since(faults(5, 0), &mut total);
+		assert_eq!((total.minor_faults, total.major_faults), (Some(4), Some(1)));
+		faults(5, 2).add_since(faults(9, 1), &mut total);
+		assert_eq!((total.minor_faults, total.major_faults), (None, Some(2)));
+		faults(9, 3).add_since(faults(5, 2), &mut total);
+		assert_eq!(total.minor_faults, None);
+		assert_eq!(total.fields(), "100 100 0 - 3 0 0");
 	}
 }
