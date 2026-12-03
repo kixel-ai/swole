@@ -44,7 +44,7 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 	let checkout = base.map(|base| Checkout::new(base, &options)).transpose()?;
 	let (before, head) = match &checkout {
 		Some(checkout) => {
-			let sides = checkout.select(&options)?;
+			let sides = checkout.select(&options, None)?;
 			(sides.base, sides.head)
 		}
 		None => (None, Some(options.cargo.clone())),
@@ -165,7 +165,7 @@ fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), 
 	let work = crate::work(&dir)?;
 	let run = work.join("0");
 	eprintln!("swole: profiling {name} by line and instruction");
-	let profiled = crate::profile(&job, &run, &preload, Dump::Instruction)?;
+	let profiled = crate::profile(&job, &run, &preload, Dump::Instruction, crate::sim_cpu()?)?;
 	let pids: Vec<&str> = profiled.pids.iter().map(String::as_str).collect();
 	let trace = inputs::Trace::read(&run, &pids, &job.label)?;
 	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;

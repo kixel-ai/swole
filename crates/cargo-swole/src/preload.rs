@@ -182,4 +182,45 @@ mod tests {
 		assert!(Loader::read(&dir, "2", "a").unwrap_err().contains("cannot read"));
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
+
+	/// A process `sim` pins reads its cgroup membership as empty, and fails unless Rust's
+	/// `available_parallelism` would count the one CPU it was pinned to, or if it asks for more.
+	#[test]
+	fn a_process_sim_pins_sees_one_cpu_and_no_cgroup() {
+		let library = heap(true).unwrap();
+		let cat = |cpus: &[usize], one: bool| {
+			let mut command = std::process::Command::new("cat");
+			command.arg("/proc/self/cgroup").env("LD_PRELOAD", &library);
+			if one {
+				command.env(crate::ONE_CPU, "1");
+			}
+			crate::perf::pin_command(&mut command, cpus);
+			command.output().unwrap()
+		};
+		let allowed = crate::perf::allowed().unwrap();
+		let host = cat(&allowed[..1], false);
+		assert!(host.status.success() && !host.stdout.is_empty(), "{host:?}");
+		let pinned = cat(&allowed[..1], true);
+		assert!(pinned.status.success() && pinned.stdout.is_empty(), "{pinned:?}");
+		// Two CPUs need a host that lets swole use two.
+		assert!(
+			allowed.len() > 1,
+			"this test needs two CPUs to pin to, but may use {allowed:?}"
+		);
+		let spread = cat(&allowed[..2], true);
+		assert!(!spread.status.success(), "{spread:?}");
+		let err = String::from_utf8_lossy(&spread.stderr);
+		assert!(err.contains("more than the one CPU sim pins"), "{err}");
+		// A pinned process that later widens its own affinity fails too.
+		let mut command = std::process::Command::new("taskset");
+		command
+			.args(["-c", &format!("{},{}", allowed[0], allowed[1]), "true"])
+			.env("LD_PRELOAD", &library)
+			.env(crate::ONE_CPU, "1");
+		crate::perf::pin_command(&mut command, &allowed[..1]);
+		let widened = command.output().unwrap();
+		assert!(!widened.status.success(), "{widened:?}");
+		let err = String::from_utf8_lossy(&widened.stderr);
+		assert!(err.contains("the benchmark asks for more than the one CPU"), "{err}");
+	}
 }
