@@ -88,6 +88,8 @@ pub struct Pass<'a> {
 	pub library: &'a Path,
 	/// Whether the launch is padded, as a count's.
 	pub padded: bool,
+	/// Whether it launches through a [`crate::Launch`], as `sim`'s count does.
+	pub linked: bool,
 	/// The CPUs the pass beside it runs on, if pinned, so a benchmark that sizes its work by the
 	/// CPUs it may use allocates for the same work.
 	pub cpus: Option<&'a [usize]>,
@@ -208,6 +210,15 @@ fn once(
 	} else {
 		command.env_remove(inputs::DIR);
 	}
+	let launch = pass
+		.linked
+		.then(|| crate::Launch::new(&command))
+		.transpose()
+		.map_err(|err| format!("{}: {err}", job.label))?;
+	let mut command = match &launch {
+		Some(launch) => launch.command(&command),
+		None => command,
+	};
 	let env = crate::environment(&command, pass.library, &job.label, pass.padded)?;
 	let mut child = command
 		.env_clear()
@@ -392,6 +403,7 @@ mod tests {
 		let pass = Pass {
 			library: &library,
 			padded: false,
+			linked: false,
 			cpus: None,
 		};
 		let record = "echo 'swole allocs bypassed fixture'";
