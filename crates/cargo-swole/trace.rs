@@ -194,7 +194,10 @@ unsafe impl<T> Sync for Shared<T> {}
 
 /// The bytes every distinct record takes, a length and then the record: room for each slot's
 /// readable open, with its resolved path and identity, at typical path lengths.
-const ARENA: usize = 1 << 22;
+const TRACE_ARENA: usize = 1 << 22;
+
+/// The cache sidecar's bytes. Its records carry no readable open's stamp, so they need no more room.
+const CACHE_ARENA: usize = 1 << 20;
 
 /// How many distinct records fit, a power of two, three quarters of which are ever filled.
 const SLOTS: usize = 1 << 14;
@@ -202,7 +205,7 @@ const SLOTS: usize = 1 << 14;
 /// Each distinct read, once: an arena of records and an open-addressed table of where each
 /// starts, so a read repeated in a loop takes no more room. Its own static pages, since the
 /// allocator may be the one the allocation pass counts.
-struct Recorder {
+struct Recorder<const ARENA: usize> {
 	arena: [u8; ARENA],
 	used: usize,
 	/// Each record's offset in the arena, plus one; zero for an empty slot.
@@ -212,9 +215,9 @@ struct Recorder {
 	full: bool,
 }
 
-static RECORDER: Shared<Recorder> = Shared(UnsafeCell::new(Recorder::EMPTY));
+static RECORDER: Shared<Recorder<TRACE_ARENA>> = Shared(UnsafeCell::new(Recorder::EMPTY));
 // Cache evidence has its own budget so exhausting it only affects reuse.
-static CACHE: Shared<Recorder> = Shared(UnsafeCell::new(Recorder::EMPTY));
+static CACHE: Shared<Recorder<CACHE_ARENA>> = Shared(UnsafeCell::new(Recorder::EMPTY));
 static LOCK: AtomicBool = AtomicBool::new(false);
 
 /// The directory `SWOLE_INPUTS` named as the library loaded, NUL-terminated, or empty.
@@ -244,7 +247,7 @@ fn le<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
 	bytes.get(at..at.checked_add(N)?)?.try_into().ok()
 }
 
-impl Recorder {
+impl<const ARENA: usize> Recorder<ARENA> {
 	const EMPTY: Self = Self {
 		arena: [0; ARENA],
 		used: 0,
@@ -318,7 +321,7 @@ impl Recorder {
 }
 
 /// Runs `f` on the recorders, under their shared lock.
-fn locked<R>(f: impl FnOnce(&mut Recorder, &mut Recorder) -> R) -> R {
+fn locked<R>(f: impl FnOnce(&mut Recorder<TRACE_ARENA>, &mut Recorder<CACHE_ARENA>) -> R) -> R {
 	while LOCK.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
 		core::hint::spin_loop();
 	}
