@@ -306,79 +306,189 @@ fn noise(sampled: bool) -> f64 {
 	if sampled { SAMPLED } else { EXACT }
 }
 
-fn shown(fit: Fit, sampled: bool) -> String {
-	let name = match fit {
+fn name(fit: Fit) -> &'static str {
+	match fit {
 		Fit::Class(class) => class.name(),
 		Fit::Unfitted => "unfitted",
-	};
-	format!("{}{name}", if sampled { crate::metrics::SAMPLED } else { "" })
+	}
+}
+
+fn shown(fit: Fit, sampled: bool) -> String {
+	format!("{}{}", if sampled { crate::metrics::SAMPLED } else { "" }, name(fit))
+}
+
+/// One side's fit of a sweep, over how many sizes.
+#[derive(Clone, Copy, Debug)]
+struct Side {
+	fit: Fit,
+	sizes: usize,
+}
+
+/// How a paired sweep's class moved between the base and the head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+	Held,
+	Regressed,
+	Improved,
+	/// Each side fits alone, but their sizes overlap too little to compare.
+	Apart,
+}
+
+impl Change {
+	fn name(self) -> &'static str {
+		match self {
+			Change::Held => "held",
+			Change::Regressed => "regressed",
+			Change::Improved => "improved",
+			Change::Apart => "apart",
+		}
+	}
+}
+
+/// What one sweep fit on each side, whether its noise floor was a sampled one, and, where both
+/// sides fit, how the class moved.
+struct Assessed<'a> {
+	sweep: Sweep<'a>,
+	base: Option<Side>,
+	head: Option<Side>,
+	sampled: bool,
+	change: Option<Change>,
+}
+
+/// The fit of one side's sweep alone, over each size it ran, and whether it is sampled.
+fn alone(sides: &BTreeMap<u64, (f64, bool)>) -> (Option<Side>, bool) {
+	let (points, sampled) = points(sides, None);
+	let side = fit(&points, noise(sampled)).map(|fit| Side {
+		fit,
+		sizes: sides.len(),
+	});
+	(side, sampled)
+}
+
+/// Each sweep either side ran that fits. Paired sweeps fit at the sizes both counted, against the
+/// noisier side's noise floor, and each side alone when those sizes overlap too little.
+fn assess<'a>(
+	before: Option<&'a BTreeMap<String, Vec<Measure>>>,
+	after: &'a BTreeMap<String, Vec<Measure>>,
+) -> Vec<Assessed<'a>> {
+	let head = sweeps(after);
+	let base = before.map(sweeps).unwrap_or_default();
+	let keys: BTreeSet<Sweep<'a>> = head.keys().chain(base.keys()).copied().collect();
+	let mut out = Vec::new();
+	for sweep in keys {
+		let (before, after) = (base.get(&sweep), head.get(&sweep));
+		let paired = before.zip(after).and_then(|(before, after)| {
+			// The sizes both ran, so a changed argument list does not change the class by itself.
+			let common: BTreeSet<u64> = before.keys().filter(|n| after.contains_key(n)).copied().collect();
+			let ((b_points, b_sampled), (a_points, a_sampled)) =
+				(points(before, Some(&common)), points(after, Some(&common)));
+			// One noise floor for both, so a side that turned exact or sampled is no change by itself.
+			let sampled = b_sampled || a_sampled;
+			let floor = noise(sampled);
+			let (b, a) = (fit(&b_points, floor)?, fit(&a_points, floor)?);
+			let change = match (b, a) {
+				(Fit::Class(b), Fit::Class(a)) => Some(if a == b || shared(&b_points, &a_points, floor, a.max(b)) {
+					Change::Held
+				} else if a > b {
+					Change::Regressed
+				} else {
+					Change::Improved
+				}),
+				_ => None,
+			};
+			let sizes = common.len();
+			Some(Assessed {
+				sweep,
+				base: Some(Side { fit: b, sizes }),
+				head: Some(Side { fit: a, sizes }),
+				sampled,
+				change,
+			})
+		});
+		if let Some(paired) = paired {
+			out.push(paired);
+			continue;
+		}
+		let (b, b_sampled) = before.map_or((None, false), alone);
+		let (a, a_sampled) = after.map_or((None, false), alone);
+		if b.is_none() && a.is_none() {
+			continue;
+		}
+		out.push(Assessed {
+			sweep,
+			base: b,
+			head: a,
+			// Only a side that fit sets the floor, so a sampled side too short to fit does not.
+			sampled: (b.is_some() && b_sampled) || (a.is_some() && a_sampled),
+			change: (b.is_some() && a.is_some()).then_some(Change::Apart),
+		});
+	}
+	out
 }
 
 /// Each sweep of numeric `args` cases, as a Markdown table. Paired sweeps show class changes and
 /// unfitted sides at the sizes both counted, against the noisier side's noise floor. Counts
 /// summarize the sweeps that held a class or share too few sizes to compare.
 pub fn table(before: Option<&BTreeMap<String, Vec<Measure>>>, after: &BTreeMap<String, Vec<Measure>>) -> String {
-	let head = sweeps(after);
-	let Some(before) = before else {
+	let assessed = assess(before, after);
+	if before.is_none() {
 		let mut rows = String::new();
-		for ((name, measure), sides) in &head {
-			let (points, sampled) = points(sides, None);
-			if let Some(fitted) = fit(&points, noise(sampled)) {
-				writeln!(
-					rows,
-					"| {} | {measure} | {} | {} |",
-					name.replace('|', "\\|"),
-					shown(fitted, sampled),
-					sides.len()
-				)
-				.expect("a String takes every write");
-			}
+		for Assessed {
+			sweep: (name, measure),
+			head,
+			sampled,
+			..
+		} in &assessed
+		{
+			let Some(head) = head else { continue };
+			writeln!(
+				rows,
+				"| {} | {measure} | {} | {} |",
+				name.replace('|', "\\|"),
+				shown(head.fit, *sampled),
+				head.sizes
+			)
+			.expect("a String takes every write");
 		}
 		return if rows.is_empty() {
 			rows
 		} else {
 			format!("\n| benchmark | measure | scaling | sizes |\n|---|---|---|---:|\n{rows}")
 		};
-	};
-	let base = sweeps(before);
+	}
 	let (mut rows, mut held, mut apart) = (String::new(), BTreeSet::new(), BTreeSet::new());
 	let mut held_measures = 0usize;
-	for ((name, measure), after) in &head {
-		let Some(before) = base.get(&(*name, *measure)) else {
+	for Assessed {
+		sweep: (name, measure),
+		base,
+		head,
+		sampled,
+		change,
+	} in &assessed
+	{
+		// A sweep only one side fits, such as one the head added, has nothing to compare.
+		let (Some(base), Some(head)) = (base, head) else {
 			continue;
 		};
-		// The sizes both ran, so a changed argument list does not change the class by itself.
-		let common: BTreeSet<u64> = before.keys().filter(|n| after.contains_key(n)).copied().collect();
-		let ((b_points, b_sampled), (a_points, a_sampled)) =
-			(points(before, Some(&common)), points(after, Some(&common)));
-		// One noise floor for both, so a side that turned exact or sampled is no change by itself.
-		let sampled = b_sampled || a_sampled;
-		let floor = noise(sampled);
-		let (Some(b), Some(a)) = (fit(&b_points, floor), fit(&a_points, floor)) else {
-			// Each can be evaluated alone, but their sizes overlap too little to compare.
-			let (alone_b, alone_a) = (points(before, None), points(after, None));
-			if fit(&alone_b.0, noise(alone_b.1)).is_some() && fit(&alone_a.0, noise(alone_a.1)).is_some() {
+		let verdict = match change {
+			Some(Change::Held) => {
+				held.insert(*name);
+				held_measures += 1;
+				continue;
+			}
+			Some(Change::Apart) => {
 				apart.insert(*name);
+				continue;
 			}
-			continue;
-		};
-		let verdict = match (b, a) {
-			(Fit::Class(b), Fit::Class(a)) => {
-				if a == b || shared(&b_points, &a_points, floor, a.max(b)) {
-					held.insert(*name);
-					held_measures += 1;
-					continue;
-				}
-				if a > b { "regressed" } else { "improved" }
-			}
-			_ => "",
+			Some(change) => change.name(),
+			None => "",
 		};
 		writeln!(
 			rows,
 			"| {} | {measure} | {} → {} | {verdict} |",
 			name.replace('|', "\\|"),
-			shown(b, sampled),
-			shown(a, sampled)
+			shown(base.fit, *sampled),
+			shown(head.fit, *sampled)
 		)
 		.expect("a String takes every write");
 	}
@@ -412,6 +522,45 @@ pub fn table(before: Option<&BTreeMap<String, Vec<Measure>>>, after: &BTreeMap<S
 		.expect("a String takes every write");
 	}
 	out
+}
+
+/// Each sweep's classes by benchmark and measure, as `--report` holds them, or none when no sweep
+/// fits: each side's class, or `unfitted`, with how many sizes it was fitted over, whether its
+/// noise floor was a sampled one, and, where both sides fit, how the class moved.
+pub fn report(
+	before: Option<&BTreeMap<String, Vec<Measure>>>,
+	after: &BTreeMap<String, Vec<Measure>>,
+) -> Option<serde_json::Value> {
+	let mut out = serde_json::Map::new();
+	for Assessed {
+		sweep: (benchmark, measure),
+		base,
+		head,
+		sampled,
+		change,
+	} in assess(before, after)
+	{
+		let mut entry = serde_json::Map::new();
+		for (side, fitted) in [("base", base), ("head", head)] {
+			if let Some(Side { fit, sizes }) = fitted {
+				entry.insert(
+					side.to_owned(),
+					serde_json::json!({ "class": name(fit), "sizes": sizes }),
+				);
+			}
+		}
+		entry.insert("sampled".to_owned(), sampled.into());
+		if let Some(change) = change {
+			entry.insert("change".to_owned(), change.name().into());
+		}
+		if let serde_json::Value::Object(measures) = out
+			.entry(benchmark.to_owned())
+			.or_insert_with(|| serde_json::Map::new().into())
+		{
+			measures.insert(measure.to_owned(), entry.into());
+		}
+	}
+	(!out.is_empty()).then(|| out.into())
 }
 
 #[cfg(test)]
@@ -787,6 +936,66 @@ mod tests {
 		assert_eq!(
 			table(Some(&before), &after),
 			"\n1 sweep share too few sizes with the base to compare.\n"
+		);
+	}
+
+	#[test]
+	fn reports_each_sweeps_classes_by_benchmark_and_measure() {
+		use serde_json::json;
+		assert_eq!(report(None, &BTreeMap::new()), None);
+		assert_eq!(report(None, &measures(&[("plain", 1.0)], "instructions")), None);
+
+		let mut before = sweep("scan", Class::Linear, "instructions");
+		let mut after = sweep("scan", Class::Quadratic, "instructions");
+		before.extend(sweep("sort", Class::Linearithmic, "instructions"));
+		after.extend(sweep("sort", Class::Linearithmic, "instructions"));
+		// A sweep that matches no class, and one the head added.
+		let falling = [("fall[1]", 100.0), ("fall[10]", 10.0), ("fall[100]", 1.0)];
+		before.extend(measures(&falling, "instructions"));
+		after.extend(measures(&falling, "instructions"));
+		after.extend(sweep("new", Class::Constant, "instructions"));
+		let side = |class: &str| json!({ "class": class, "sizes": 3 });
+		assert_eq!(
+			report(Some(&before), &after),
+			Some(json!({
+				"fall": { "instructions": { "base": side("unfitted"), "head": side("unfitted"), "sampled": false } },
+				"new": { "instructions": { "head": side("O(1)"), "sampled": false } },
+				"scan": { "instructions": {
+					"base": side("O(n)"), "head": side("O(n²)"), "sampled": false, "change": "regressed",
+				} },
+				"sort": { "instructions": {
+					"base": side("O(n log n)"), "head": side("O(n log n)"), "sampled": false, "change": "held",
+				} },
+			}))
+		);
+
+		let run = report(None, &measures(&falling, "time")).unwrap();
+		assert_eq!(
+			run,
+			json!({ "fall": { "time": { "head": side("unfitted"), "sampled": true } } })
+		);
+
+		// A sampled head too short to fit leaves the base's exact fit exact.
+		let mut short = measures(&falling[..2], "instructions");
+		short.values_mut().for_each(|m| m[0].spread = Some((1.0, 200.0)));
+		assert_eq!(
+			report(Some(&measures(&falling, "instructions")), &short).unwrap()["fall"]["instructions"],
+			json!({ "base": side("unfitted"), "sampled": false })
+		);
+	}
+
+	#[test]
+	fn reports_each_side_alone_where_they_share_too_few_sizes() {
+		let before = line("scan", &[100.0, 1_000.0, 10_000.0], 0.0, 1.0);
+		let after = line("scan", &[128.0, 2_048.0, 16_384.0], 0.0, 1.0);
+		assert_eq!(
+			report(Some(&before), &after).unwrap()["scan"]["instructions"],
+			serde_json::json!({
+				"base": { "class": "O(n)", "sizes": 3 },
+				"head": { "class": "O(n)", "sizes": 3 },
+				"sampled": false,
+				"change": "apart",
+			})
 		);
 	}
 
