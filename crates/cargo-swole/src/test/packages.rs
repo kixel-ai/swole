@@ -603,6 +603,9 @@ fn inputs(roots: &Roots, request: &Request, built: &Built) -> Result<Inputs, Unk
 			}
 		}
 	}
+	// What a dependency's script reruns on under the target directory, which each package's task
+	// keys, since the workspace's is found before the target directory is known.
+	let mut built_reruns = Vec::new();
 	for (id, (output, _)) in &built.scripts {
 		let Some(manifest) = built.local.get(id) else {
 			// A dependency's script reruns on what it says, as a local one does, beside the sources
@@ -615,15 +618,16 @@ fn inputs(roots: &Roots, request: &Request, built: &Built) -> Result<Inputs, Unk
 				} else if let Some(path) = directive.strip_prefix("rerun-if-changed=")
 					&& Path::new(path).is_absolute()
 					&& !pinned(Path::new(path))
-					// The target directory's files are the build's own, and the workspace's task is
-					// found before the target directory is known.
-					&& !roots.target().iter().any(|target| Path::new(path).starts_with(target))
 				{
 					let path = Path::new(path);
 					if !path.exists() {
 						return Err(Unkeyed(format!("{id} reruns on {}, which is missing", path.display())));
 					}
-					workspace.extend(name(roots, path).map(|named| Input {
+					let under = match roots.target().iter().any(|target| path.starts_with(target)) {
+						true => &mut built_reruns,
+						false => &mut workspace,
+					};
+					under.extend(name(roots, path).map(|named| Input {
 						path: named,
 						seen: tree(path, false, roots),
 					}));
@@ -665,6 +669,9 @@ fn inputs(roots: &Roots, request: &Request, built: &Built) -> Result<Inputs, Unk
 				seen: tree(dir, true, roots),
 			});
 		}
+	}
+	for inputs in packages.values_mut() {
+		inputs.extend(built_reruns.iter().cloned());
 	}
 	workspace.sort();
 	workspace.dedup();
@@ -785,6 +792,42 @@ mod tests {
 			[root.join("crates"), root.join("x")]
 		);
 		assert!(manifest(r#"["crates/*/b"]"#).is_err());
+	}
+
+	#[test]
+	fn keys_a_dependency_scripts_reruns_under_the_target_with_each_package() {
+		let scratch = Scratch::create().unwrap();
+		let root = scratch.0.join("ws");
+		let target = root.join("target");
+		let header = target.join("gen/h.h");
+		let output = target.join("debug/build/dep-1/output");
+		std::fs::create_dir_all(header.parent().unwrap()).unwrap();
+		std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+		std::fs::create_dir_all(root.join("app/src")).unwrap();
+		std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\n").unwrap();
+		std::fs::write(root.join("app/Cargo.toml"), "").unwrap();
+		std::fs::write(&header, "header").unwrap();
+		std::fs::write(&output, format!("cargo:rerun-if-changed={}\n", header.display())).unwrap();
+		let roots = Roots::new(&root, Some(&target)).unwrap();
+		let request = Request {
+			root: root.clone(),
+			vars: Default::default(),
+			env: Default::default(),
+		};
+		let manifest = root.join("app/Cargo.toml");
+		let mut built = Built::default();
+		built.local.insert("path+file:///ws/app#0.1.0".into(), manifest.clone());
+		built.scripts.insert(
+			"registry+https://github.com/rust-lang/crates.io-index#dep@1.0.0".into(),
+			(output, BTreeSet::new()),
+		);
+		let Ok(inputs) = inputs(&roots, &request, &built) else {
+			panic!("the build is keyed");
+		};
+		// The workspace's task is found before the target directory is known, and a package's after.
+		let named = roots.relative(&header).unwrap();
+		assert!(!inputs.workspace.iter().any(|input| input.path == named));
+		assert!(inputs.packages[&manifest].iter().any(|input| input.path == named));
 	}
 
 	fn members_of(root: &Path) -> Result<Vec<PathBuf>, String> {
