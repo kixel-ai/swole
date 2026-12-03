@@ -473,9 +473,12 @@ fn relaunch(command: &Command, program: &OsStr) -> Command {
 	new
 }
 
-/// A `sim` job's executable as it launches: a symlink to it at a path of one length wherever the
-/// executable is, since its path, as `argv[0]` and `AT_EXECFN`, sits on the initial stack, and a
-/// program copies `argv[0]` to its heap, where a longer one can take another size class. Under
+/// A `sim` job's executable as it launches: a hardlink to it, or a copy where one cannot link, at a
+/// path of one length wherever the executable is, since its path, as `argv[0]` and `AT_EXECFN`,
+/// sits on the initial stack, and a program copies `argv[0]` to its heap, where a longer one can
+/// take another size class. Not a symlink, since `/proc/self/exe` and `/proc/self/maps` would
+/// still name the real path, and glibc reads the latter into a heap buffer as it starts a Rust
+/// program's main thread, moving every address after it with the checkout's length. Under
 /// `/tmp`, whose path, unlike `$TMPDIR`'s, is the same on every host, and whose reads
 /// [`inputs`] counts as the launch's. Named as the executable is, which a multi-call program such
 /// as `sh` reads. Removed when dropped.
@@ -485,7 +488,7 @@ pub(crate) struct Launch {
 }
 
 impl Launch {
-	/// Links the program `command` launches, found on its `PATH` as `exec` would find it.
+	/// Links or copies the program `command` launches, found on its `PATH` as `exec` would find it.
 	pub(crate) fn new(command: &Command) -> Result<Self, String> {
 		use std::os::unix::fs::DirBuilderExt;
 		static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -507,13 +510,33 @@ impl Launch {
 				path: dir.join(name),
 				dir,
 			};
-			std::os::unix::fs::symlink(&target, &launch.path)
-				.map_err(|e| format!("cannot link {} to {}: {e}", launch.path.display(), target.display()))?;
+			match std::fs::hard_link(&target, &launch.path) {
+				Ok(()) => {}
+				// `/tmp` on another filesystem, or a file another user owns under
+				// `fs.protected_hardlinks`, such as a Nix store's `sh`.
+				Err(e)
+					if matches!(
+						e.kind(),
+						std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::PermissionDenied
+					) =>
+				{
+					std::fs::copy(&target, &launch.path).map_err(|e| {
+						format!("cannot copy {} to {}: {e}", target.display(), launch.path.display())
+					})?;
+				}
+				Err(e) => {
+					return Err(format!(
+						"cannot link {} to {}: {e}",
+						launch.path.display(),
+						target.display()
+					));
+				}
+			}
 			return Ok(launch);
 		}
 	}
 
-	/// `command`, launched through the link.
+	/// `command`, launched through the link or copy.
 	pub(crate) fn command(&self, command: &Command) -> Command {
 		relaunch(command, self.path.as_os_str())
 	}
@@ -2225,7 +2248,8 @@ mod tests {
 			searched.env("PATH", format!("/nonexistent:{}", dir.display()));
 			for command in [Command::new(&exe), relative, searched] {
 				let launch = Launch::new(&command).unwrap();
-				assert_eq!(std::fs::read_link(&launch.path).unwrap(), exe);
+				assert!(!std::fs::symlink_metadata(&launch.path).unwrap().is_symlink());
+				assert_eq!(std::fs::read(&launch.path).unwrap(), std::fs::read(&exe).unwrap());
 				assert_eq!(launch.path.file_name().unwrap(), "bench");
 				let out = launch.command(&command).output().unwrap();
 				assert_eq!(out.stdout, launch.path.as_os_str().as_encoded_bytes());

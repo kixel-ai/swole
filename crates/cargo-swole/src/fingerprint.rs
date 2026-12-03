@@ -29,7 +29,7 @@ pub struct HostFlags {
 /// How swole launches each counted process, which places its stack and so moves its counts.
 /// Change it, appending to it, whenever the launch changes, so counts from before and after
 /// never share a series or cache key.
-pub const LAUNCH: &str = "argv[0] /tmp/swole-<16 hex>/<name>";
+pub const LAUNCH: &str = "hardlink or copy at /tmp/swole-<16 hex>/<name>";
 
 /// The inputs of a fingerprint, and its label.
 #[derive(Clone)]

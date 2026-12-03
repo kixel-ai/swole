@@ -232,9 +232,12 @@ so the copy loop glibc picks, after them. So every job's arguments and environme
 to 1 MiB with `SWOLE_PAD_00` to `_15`, which puts its initial stack at the same place
 however long its checkout's path or however large the host's environment, such as CI's
 `GITHUB_REF` on another branch. A `sim` job's executable, and its allocation pass's, also
-launches through a symlink at `/tmp/swole-<16 hex digits>/<its file name>`, so its `argv[0]`,
-which the program copies to its heap, is as long whatever its checkout's or target directory's
-path (`/proc/self/exe` and `$ORIGIN` still name the real executable). A job whose own take more fails the run, as does a stack limit
+launches through a hardlink at `/tmp/swole-<16 hex digits>/<its file name>`, or a copy where
+`/tmp` is on another filesystem or the file is another user's, so its `argv[0]`,
+`/proc/self/exe`, and `/proc/self/maps`, which glibc reads into the heap as a Rust program
+starts, are as long whatever its checkout's or target directory's path. So `$ORIGIN` names
+`/tmp`'s directory, and a `sim` benchmark finds no library beside its executable through it;
+Cargo passes its own library directories on `LD_LIBRARY_PATH` instead. A job whose own take more fails the run, as does a stack limit
 under 4.25 MiB (`ulimit -s 4352`), since Linux takes a quarter of it for them. A `--program`
 job pads its shell's launch: the program the shell runs keeps that environment but gets its
 own arguments, so a command that expands a checkout's path, such as `"$PWD/target/probe"`,
