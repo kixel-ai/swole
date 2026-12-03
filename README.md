@@ -708,9 +708,10 @@ with the [ratios they derive](#diagnostics), as [Output](#output) says, and `--r
 them all.
 
 Windows `bench` keeps the Cargo environments it captures in an owner-only directory in the user
-profile; an account run without a profile, as under `runas /noprofile`, uses `TEMP` instead, and
-fails unless only that account, Administrators, SYSTEM, and TrustedInstaller can replace `TEMP` or
-any directory holding it.
+profile; an account run without a profile, as under `runas /noprofile`, uses `TEMP` instead.
+Either fails unless only that account, Administrators, SYSTEM, and TrustedInstaller can replace
+it or any directory holding it, or make it a mount point. A base whose harness predates Windows
+support names its benchmarks' files with `\`, which `bench` pairs as `/`.
 
 ### Functions
 

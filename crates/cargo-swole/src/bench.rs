@@ -1147,11 +1147,24 @@ fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_threa
 	Ok(Passes::Measures(measures, libc))
 }
 
-/// Jobs by the benchmark each runs.
+/// Jobs by the benchmark each runs, its file named with `/` on Windows, as a harness older than
+/// Windows support does not, so a base it builds pairs with the head. The job keeps the name its
+/// harness answers to.
 fn by_name(jobs: Vec<Job>) -> BTreeMap<String, Job> {
 	jobs.into_iter()
-		.map(|job| (job.expect.clone().expect("a Cargo job names its benchmark"), job))
+		.map(|job| {
+			let name = job.expect.clone().expect("a Cargo job names its benchmark");
+			(if cfg!(windows) { portable(&name) } else { name }, job)
+		})
 		.collect()
+}
+
+/// `name` with its file, before the first `::`, separated by `/`.
+fn portable(name: &str) -> String {
+	match name.split_once("::") {
+		Some((file, rest)) => format!("{}::{rest}", file.replace('\\', "/")),
+		None => name.to_owned(),
+	}
 }
 
 /// One sample of one side.
@@ -2273,6 +2286,12 @@ mod tests {
 			measures.iter().find(|m| m.name == "user time").unwrap().spread,
 			Some((0.0, 0.0))
 		);
+	}
+
+	#[test]
+	fn pairs_a_benchmark_named_with_backslashes() {
+		assert_eq!(portable(r"benches\a.rs::m::f[x\y]"), r"benches/a.rs::m::f[x\y]");
+		assert_eq!(portable("benches/a.rs::f"), "benches/a.rs::f");
 	}
 
 	#[test]

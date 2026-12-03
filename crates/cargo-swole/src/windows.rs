@@ -260,7 +260,7 @@ pub(crate) fn private_directory(dir: &Path) -> std::io::Result<()> {
 }
 
 fn directory(dir: &Path, sddl: *const u16) -> std::io::Result<()> {
-	let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+	let path: Vec<u16> = verbatim(dir)?.as_os_str().encode_wide().chain([0]).collect();
 	let mut descriptor = std::ptr::null_mut();
 	// SAFETY: both input strings are terminated. The converted descriptor lives through creation.
 	unsafe {
@@ -288,6 +288,28 @@ fn directory(dir: &Path, sddl: *const u16) -> std::io::Result<()> {
 	}
 }
 
+/// `dir`, an absolute DOS or UNC path such as [`ordinary`] gives, in its extended-length form,
+/// so creating a directory deep in a profile is not held to `MAX_PATH`.
+fn verbatim(dir: &Path) -> std::io::Result<PathBuf> {
+	let raw = dir.as_os_str().to_string_lossy();
+	if raw.starts_with(r"\\?\") {
+		return Ok(dir.to_path_buf());
+	}
+	let relative = dir
+		.components()
+		.any(|part| matches!(part, std::path::Component::CurDir | std::path::Component::ParentDir));
+	if !dir.is_absolute() || relative || raw.contains('/') {
+		return Err(std::io::Error::other(format!(
+			"{} is not an absolute DOS or UNC path",
+			dir.display()
+		)));
+	}
+	Ok(PathBuf::from(match raw.strip_prefix(r"\\") {
+		Some(share) => format!(r"\\?\UNC\{share}"),
+		None => format!(r"\\?\{raw}"),
+	}))
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -312,6 +334,18 @@ mod tests {
 			choose(Ok(scratch.0.clone()), temp.clone()).unwrap(),
 			scratch.0.canonicalize().unwrap()
 		);
+	}
+
+	#[test]
+	fn creates_past_max_path() {
+		let scratch = scratch();
+		let mut deep = scratch.0.clone();
+		while deep.as_os_str().len() < 300 {
+			deep.push("a-long-directory-name");
+			std::fs::create_dir(verbatim(&deep).unwrap()).unwrap();
+		}
+		private_directory(&deep.join("swole-scratch")).unwrap();
+		assert_eq!(verbatim(Path::new(r"\\h\s\d")).unwrap(), Path::new(r"\\?\UNC\h\s\d"));
 	}
 
 	#[test]
