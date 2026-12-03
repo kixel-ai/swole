@@ -1452,10 +1452,9 @@ mod tests {
 	#[cfg(unix)]
 	#[test]
 	fn leaves_only_the_reported_profiles_tmp_to_the_build() {
-		// Beside the test's executable, since every path under the host's temp directory is scratch.
-		let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
-		let base = exe
-			.parent()
+		// Cargo reports units through the symlinked profile; its `tmp` is beside the link.
+		let base = std::env::temp_dir()
+			.canonicalize()
 			.unwrap()
 			.join(format!("swole-profile-link-{}", std::process::id()));
 		let real = base.join("artifacts/release");
@@ -1463,15 +1462,37 @@ mod tests {
 		std::fs::create_dir_all(base.join("target")).unwrap();
 		std::os::unix::fs::symlink(&real, base.join("target/release")).unwrap();
 		let mut units = Units::default();
-		let unit = base.join("target/release/deps/b-0b");
 		units
-			.note(&serde_json::json!({ "reason": "compiler-artifact", "package_id": "p", "filenames": [unit] }))
+			.note(&serde_json::json!({
+				"reason": "compiler-artifact",
+				"package_id": "p",
+				"filenames": [base.join("target/release/deps/b-0b")],
+			}))
 			.unwrap();
+		let scratch = units.scratch();
 		let owned = units.outputs();
-		let roots = Roots::new(&owned, Path::new("/checkout"), units.scratch());
-		let host = |path: &Path| {
+		std::fs::remove_dir_all(&base).unwrap();
+		assert_eq!(scratch, BTreeSet::from([base.join("target/tmp")]));
+		assert!(owned.contains_key(&real), "{owned:?}");
+
+		// Fixed paths outside every scratch root, so the trace check holds wherever the build is.
+		let owned = BTreeMap::from([
+			(
+				PathBuf::from("/swole-build/target/release"),
+				"profile/release".to_owned(),
+			),
+			(
+				PathBuf::from("/swole-build/artifacts/release"),
+				"profile/release".to_owned(),
+			),
+		]);
+		let roots = Roots::new(
+			&owned,
+			Path::new("/checkout"),
+			[PathBuf::from("/swole-build/target/tmp")],
+		);
+		let host = |path: &str| {
 			let mut trace = Trace::default();
-			let path = path.display();
 			trace
 				.parse(
 					&format!("setup open 0 0 {path}  {path} {}\nend\n", "0".repeat(112)),
@@ -1480,11 +1501,9 @@ mod tests {
 				.unwrap();
 			trace.host(&roots, true, &mut Digests::new())
 		};
-		let scratch = host(&base.join("target/tmp/fixture"));
+		assert_eq!(host("/swole-build/target/tmp/fixture"), Ok(BTreeSet::new()));
 		// The symlink's target directory's `tmp` is no profile's `CARGO_TARGET_TMPDIR`.
-		let beside = host(&base.join("artifacts/tmp/fixture"));
-		std::fs::remove_dir_all(base).unwrap();
-		assert_eq!(scratch, Ok(BTreeSet::new()));
+		let beside = host("/swole-build/artifacts/tmp/fixture");
 		assert!(beside.is_err(), "{beside:?}");
 	}
 
