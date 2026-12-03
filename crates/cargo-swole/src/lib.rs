@@ -8,6 +8,7 @@ mod attribution;
 	allow(dead_code, reason = "elsewhere it neither profiles nor traces")
 )]
 mod bench;
+mod bench_builds;
 mod bisect;
 mod callgrind;
 mod cargo;
@@ -122,6 +123,8 @@ options:
                        for quick, instructions and estimated cycles for sim, time for bench,
                        with heap allocations and recorded counts (sim and quick: no <base>)
   --report <file>      write every measure of every benchmark as JSON
+  --save-builds <dir>  export a clean HEAD's linked benchmark executables (bench)
+  --base-builds <dir>  reuse trusted linked benchmark executables for <base> (paired bench)
   --no-cache           measure every benchmark fresh, and keep nothing (quick and sim reuse a
                        result whose executable, libraries, launch, and everything its processes
                        read are as they were)
@@ -322,6 +325,8 @@ pub(crate) struct Options {
 	allow_missing: bool,
 	out: Option<PathBuf>,
 	report: Option<PathBuf>,
+	save_builds: Option<PathBuf>,
+	base_builds: Option<PathBuf>,
 	/// Whether stdout prints every measure of every benchmark, rather than only what moved.
 	all_details: bool,
 	/// How many jobs run at once, when given.
@@ -343,6 +348,8 @@ impl Options {
 			allow_missing: false,
 			out: None,
 			report: None,
+			save_builds: None,
+			base_builds: None,
 			all_details: false,
 			jobs: None,
 			no_cache: false,
@@ -363,6 +370,8 @@ impl Options {
 				"--allow-missing" => options.allow_missing = true,
 				"--out" => options.out = Some(PathBuf::from(value()?)),
 				"--report" => options.report = Some(PathBuf::from(value()?)),
+				"--save-builds" => options.save_builds = Some(PathBuf::from(value()?)),
+				"--base-builds" => options.base_builds = Some(PathBuf::from(value()?)),
 				"--all-details" => options.all_details = true,
 				"--no-cache" => options.no_cache = true,
 				"--jobs" => {
@@ -381,6 +390,12 @@ impl Options {
 			}
 		}
 		let name = mode.name();
+		if mode != Mode::Bench && options.save_builds.is_some() {
+			return Err("--save-builds requires swole bench".to_owned());
+		}
+		if (mode != Mode::Bench || !base) && options.base_builds.is_some() {
+			return Err("--base-builds requires swole bench <base>".to_owned());
+		}
 		if options.allow_missing && options.benchmarks.is_none() {
 			return Err("--allow-missing tolerates names --benchmarks lists: give it one".to_owned());
 		}

@@ -806,3 +806,201 @@ fn times_a_selection_only_one_side_has() {
 	assert!(err.contains("neither HEAD nor the working tree has -p c"), "{err}");
 	assert!(!err.contains("building"), "{err}");
 }
+
+#[test]
+fn reuses_a_clean_commits_linked_benchmarks_with_its_package_fixtures() {
+	use std::fs;
+
+	fn copy_crate(from: &Path, to: &Path) {
+		fs::create_dir_all(to).unwrap();
+		for entry in fs::read_dir(from).unwrap() {
+			let entry = entry.unwrap();
+			let dest = to.join(entry.file_name());
+			if entry.file_type().unwrap().is_dir() {
+				copy_crate(&entry.path(), &dest);
+			} else {
+				fs::copy(entry.path(), dest).unwrap();
+			}
+		}
+	}
+
+	let dir = scratch("time-reuse-builds");
+	let repo = dir.join("repo");
+	let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+	for name in ["swole", "swole-macros"] {
+		copy_crate(&crate_dir.join("..").join(name), &repo.join("crates").join(name));
+	}
+	let manifest = include_str!("../../../Cargo.toml")
+		.replace("members = [\"crates/*\"]", "members = [\"crates/*\", \"consumer\"]");
+	fs::write(repo.join("Cargo.toml"), manifest).unwrap();
+	fs::write(
+		repo.join(".gitignore"),
+		"/target\n/.cargo/local.toml\n/.cargo/config.toml\n",
+	)
+	.unwrap();
+	let consumer = repo.join("consumer");
+	fs::create_dir_all(consumer.join("benches")).unwrap();
+	fs::write(
+		consumer.join("Cargo.toml"),
+		"[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+		 [dev-dependencies]\nswole = { path = \"../crates/swole\" }\n\
+		 [[bench]]\nname = \"fixture\"\nharness = false\n",
+	)
+	.unwrap();
+	fs::write(consumer.join("fixture"), "2").unwrap();
+	fs::write(
+		consumer.join("benches/fixture.rs"),
+		r#"
+use std::time::Duration;
+static FIXTURE: swole::Counter = swole::Counter::new("fixture");
+#[swole::bench]
+fn fixture(iterations: swole::Iterations) -> Duration {
+    let path = std::path::Path::new("fixture");
+    assert_eq!(path.canonicalize().unwrap(), std::path::Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join(path).canonicalize().unwrap());
+    let value: u64 = std::fs::read_to_string(path).unwrap().parse().unwrap();
+    let mut time = Duration::ZERO;
+    for _ in iterations {
+        FIXTURE.add(value);
+        time += Duration::from_millis(value);
+    }
+    time
+}
+fn main() { swole::main(); }
+"#,
+	).unwrap();
+	succeeded(
+		&Command::new("cargo")
+			.args(["generate-lockfile", "--offline"])
+			.current_dir(&repo)
+			.output()
+			.unwrap(),
+	);
+	git(&repo, &["init", "--quiet"]);
+	git(&repo, &["add", "."]);
+	git(
+		&repo,
+		&[
+			"-c",
+			"user.name=t",
+			"-c",
+			"user.email=t@t",
+			"-c",
+			"commit.gpgsign=false",
+			"commit",
+			"--quiet",
+			"-m",
+			"base",
+		],
+	);
+	let base = git(&repo, &["rev-parse", "HEAD"]);
+	let artifact = dir.join("builds");
+	let report = dir.join("report.json");
+	let artifact_path = artifact.to_str().unwrap();
+	let run = |args: &[&str], selectors: &[&str], flags: &str| {
+		Command::new(env!("CARGO_BIN_EXE_swole"))
+			.arg("bench")
+			.args(args)
+			.arg("--report")
+			.arg(&report)
+			.arg("--")
+			.args(selectors)
+			.current_dir(&repo)
+			.env("XDG_CACHE_HOME", dir.join("cache"))
+			.env("CARGO_TARGET_DIR", dir.join("target"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("CARGO_ENCODED_RUSTFLAGS")
+			.env("RUSTFLAGS", flags)
+			.output()
+			.unwrap()
+	};
+	let save = ["--save-builds", artifact_path];
+	let selectors = ["-p", "consumer", "--bench", "fixture"];
+	// Even an ignored config at the invocation directory must stay out of the export.
+	fs::create_dir(repo.join(".cargo")).unwrap();
+	fs::write(
+		repo.join(".cargo/config.toml"),
+		"[target.'cfg(all())']\nrunner = ['ignored-runner']\n",
+	)
+	.unwrap();
+	succeeded(&run(&save, &selectors, ""));
+	fs::remove_file(repo.join(".cargo/config.toml")).unwrap();
+	let manifest_path = artifact.join("manifest.json");
+	let original = fs::read(&manifest_path).unwrap();
+	let manifest: Value = serde_json::from_slice(&original).unwrap();
+	assert_eq!(manifest["commit"], base);
+	let exe = artifact.join(manifest["executables"][0]["path"].as_str().unwrap());
+
+	fs::write(repo.join("untracked"), "dirty").unwrap();
+	let dirty = run(&save, &selectors, "");
+	assert!(!dirty.status.success());
+	assert!(String::from_utf8_lossy(&dirty.stderr).contains("requires a clean working tree at HEAD"));
+	fs::remove_file(repo.join("untracked")).unwrap();
+	fs::write(consumer.join("fixture"), "4").unwrap();
+
+	let reuse = [base.as_str(), "--base-builds", artifact_path];
+	#[cfg(unix)]
+	{
+		// GitHub Actions downloads recorded executables without their original mode.
+		use std::os::unix::fs::PermissionsExt;
+		fs::set_permissions(&exe, fs::Permissions::from_mode(0o644)).unwrap();
+	}
+	let used = run(&reuse, &selectors, "");
+	succeeded(&used);
+	let stderr = String::from_utf8_lossy(&used.stderr);
+	assert!(stderr.contains("reusing linked benchmarks"), "{stderr}");
+	assert_eq!(stderr.matches("building benchmarks in").count(), 1, "{stderr}");
+	let data: Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+	let paired = &data["benchmarks"]["consumer/benches/fixture.rs::fixture"];
+	assert_eq!(paired["base"]["fixture"]["value"], 2.0, "{data}");
+	assert_eq!(paired["head"]["fixture"]["value"], 4.0, "{data}");
+	assert_eq!(paired["change"]["value"], 2.0, "{data}");
+
+	let fallback = |reason: &str, selectors: &[&str], flags: &str| {
+		let out = run(&reuse, selectors, flags);
+		succeeded(&out);
+		let stderr = String::from_utf8_lossy(&out.stderr);
+		assert!(
+			stderr.contains("skipping saved base builds") && stderr.contains(reason),
+			"{stderr}"
+		);
+		assert_eq!(stderr.matches("building benchmarks in").count(), 2, "{stderr}");
+	};
+	for (field, value, reason) in [
+		("commit", serde_json::json!("deadbeef"), "manifest commit"),
+		("harness", serde_json::json!("0.0.0"), "harness version"),
+	] {
+		let mut changed = manifest.clone();
+		changed[field] = value;
+		fs::write(&manifest_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+		fallback(reason, &selectors, "");
+	}
+	let mut changed = manifest.clone();
+	changed["build"]["resolved target CPU/features"] = serde_json::json!({});
+	fs::write(&manifest_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+	fallback("resolved target CPU/features differs", &selectors, "");
+	fs::write(&manifest_path, &original).unwrap();
+	fallback("Cargo selectors differs", &["-p", "consumer"], "");
+	fallback("rustflags differs", &selectors, "--cfg artifact_mismatch");
+
+	fs::write(&exe, "tampered").unwrap();
+	fallback("executable digest differs", &selectors, "");
+	#[cfg(unix)]
+	{
+		// This target still lists successfully but exits on the first timing request.
+		let name = manifest["executables"][0]["names"][0].as_str().unwrap();
+		fs::write(&exe, format!("#!/bin/sh\nif [ -n \"$SWOLE_LIST\" ]; then\nprintf '%s\\n' 'swole version {}' 'swole ran {name}'\nelse\necho 'swole: incompatible' >&2\nexit 23\nfi\n", env!("CARGO_PKG_VERSION"))).unwrap();
+		let digest = git(&repo, &["hash-object", "--no-filters", "--", exe.to_str().unwrap()]);
+		let mut changed = manifest.clone();
+		changed["executables"][0]["digest"] = serde_json::json!(digest);
+		fs::write(&manifest_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+		let out = run(&reuse, &selectors, "");
+		succeeded(&out);
+		let stderr = String::from_utf8_lossy(&out.stderr);
+		assert!(
+			stderr.contains("skipping saved base builds") && stderr.contains("incompatible"),
+			"{stderr}"
+		);
+	}
+	fs::remove_file(&manifest_path).unwrap();
+	fallback("cannot read", &selectors, "");
+}

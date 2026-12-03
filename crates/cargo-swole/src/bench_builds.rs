@@ -1,0 +1,503 @@
+//! Export and validate pre-linked native benchmark targets. Measurements always run locally.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::Job;
+use crate::cargo::{self, ArtifactBuild, Build, Discovered, Launch, Listed, Scratch, Target};
+use crate::compare::{Checkout, git};
+use crate::fingerprint::Native;
+
+const SCHEMA: u32 = 1;
+const MANIFEST: &str = "manifest.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+	schema_version: u32,
+	commit: String,
+	harness: String,
+	host: Host,
+	benchmark_libc: Option<String>,
+	build: BTreeMap<String, Value>,
+	build_env: BTreeMap<String, String>,
+	executables: Vec<Executable>,
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Host {
+	os: String,
+	arch: String,
+	cpu: String,
+	os_version: Option<String>,
+	libc: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Executable {
+	path: PathBuf,
+	package: PathBuf,
+	target: String,
+	names: Vec<String>,
+	digest: String,
+	package_env: BTreeMap<String, String>,
+}
+
+/// A reusable build's jobs and the private copies they run.
+pub(crate) struct Loaded {
+	pub(crate) jobs: Vec<Job>,
+	pub(crate) libc: Option<String>,
+	_files: Scratch,
+}
+
+/// Builds the exact checkout and prepares the document for export after successful measurement.
+pub(crate) struct Export {
+	manifest: Manifest,
+	sources: Vec<PathBuf>,
+}
+
+impl Export {
+	/// Builds benchmark targets from the isolated checkout with its committed lockfile.
+	pub(crate) fn build(head: &Checkout, args: &[String], host: &Native) -> Result<(Self, Vec<Job>), String> {
+		let (build, inputs) = inputs(head, args)?;
+		let mut locked = args.to_vec();
+		locked.insert(0, "--locked".to_owned());
+		let found = cargo::discover(&head.dir, &Build { args: &locked })?;
+		if found.rustflags != build.flags {
+			return Err("rustflags changed while building the export".to_owned());
+		}
+		if found.listed.is_empty() || found.listed.iter().any(|target| !target.swole()) {
+			return Err("--save-builds needs benchmark targets written with swole's harness".to_owned());
+		}
+		let mut build_env = BTreeMap::new();
+		for variable in found.build_env() {
+			let name = variable.split_once('=').map_or(variable.as_str(), |(name, _)| name);
+			build_env.insert(name.to_owned(), env_digest(&head.dir, name)?);
+		}
+		let mut export = Self {
+			manifest: Manifest {
+				schema_version: SCHEMA,
+				commit: head.sha.clone(),
+				harness: env!("CARGO_PKG_VERSION").to_owned(),
+				host: compatibility(host)?,
+				benchmark_libc: None,
+				build: inputs,
+				build_env,
+				executables: Vec::new(),
+			},
+			sources: Vec::new(),
+		};
+		export.add_targets(head, &build, &found)?;
+		Ok((export, found.jobs()))
+	}
+
+	fn add_targets(&mut self, head: &Checkout, build: &ArtifactBuild, found: &Discovered) -> Result<(), String> {
+		for (index, listed) in found.listed.iter().enumerate() {
+			let package = listed
+				.launch
+				.dir
+				.strip_prefix(&head.root)
+				.map_err(|_| format!("{} is outside the checkout", listed.launch.dir.display()))?;
+			let package_env = listed
+				.launch
+				.env
+				.iter()
+				.filter(|(key, _)| key.starts_with("CARGO_PKG_"))
+				.map(|(key, value)| (key.clone(), value.clone()))
+				.collect();
+			let executable = Executable {
+				path: executable_path(index),
+				package: package.to_owned(),
+				target: listed.target.name.clone(),
+				names: listed.names.clone(),
+				digest: file_digest(&head.dir, &listed.target.executable)?,
+				package_env,
+			};
+			// Cargo generates package metadata and reads [env] itself. Refuse launch variables
+			// beyond the ones we can reconstruct on the importing machine.
+			let expected = executable.launch(build, &head.root)?;
+			for (key, value) in &listed.launch.env {
+				// Shell wrappers around Cargo also set their own bookkeeping variables.
+				if key == cargo::library_path()
+					|| matches!(key.as_str(), "PWD" | "OLDPWD" | "SHLVL" | "_")
+					|| key.starts_with("MBX_")
+				{
+					continue;
+				}
+				let expected = expected.env.get(key).cloned().or_else(|| std::env::var(key).ok());
+				if expected.as_ref() != Some(value) {
+					return Err(format!(
+						"cannot export {} because Cargo sets an unsupported launch variable {key}",
+						executable.target
+					));
+				}
+			}
+			self.manifest.executables.push(executable);
+			self.sources.push(listed.target.executable.clone());
+		}
+		Ok(())
+	}
+
+	/// Writes binaries and publishes their manifest last, into a newly created directory.
+	pub(crate) fn write(mut self, path: &Path, host: &Native) -> Result<(), String> {
+		self.manifest.benchmark_libc = host.libc.clone();
+		fs::create_dir(path).map_err(|e| format!("cannot create build artifact directory {}: {e}", path.display()))?;
+		let result = (|| {
+			for (entry, source) in self.manifest.executables.iter().zip(&self.sources) {
+				let dest = path.join(&entry.path);
+				fs::copy(source, &dest).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+				if file_digest(Path::new("."), &absolute(&dest)?)? != entry.digest {
+					return Err(format!("{} changed after building", source.display()));
+				}
+			}
+			let file = fs::File::create(path.join("manifest.pending")).map_err(|e| e.to_string())?;
+			serde_json::to_writer_pretty(file, &self.manifest).map_err(|e| e.to_string())?;
+			fs::rename(path.join("manifest.pending"), path.join(MANIFEST)).map_err(|e| e.to_string())
+		})();
+		if result.is_err()
+			&& let Err(e) = fs::remove_dir_all(path)
+		{
+			eprintln!("swole: cannot remove incomplete build artifact {}: {e}", path.display());
+		}
+		result.map_err(|e| format!("cannot save builds to {}: {e}", path.display()))?;
+		eprintln!("swole: saved linked benchmarks to {}", path.display());
+		Ok(())
+	}
+}
+
+/// Validates the complete manifest and all executable bytes before running any saved program.
+pub(crate) fn load(path: &Path, base: &Checkout, args: &[String], host: &Native) -> Result<Loaded, String> {
+	let path = absolute(path)?;
+	if !path.is_dir() {
+		return Err(format!("{} is not a build artifact directory", path.display()));
+	}
+	let manifest = path.join(MANIFEST);
+	let file = fs::File::open(&manifest).map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
+	let saved: Manifest = serde_json::from_reader(std::io::BufReader::new(file))
+		.map_err(|e| format!("cannot parse {}: {e}", manifest.display()))?;
+	if saved.schema_version != SCHEMA {
+		return Err("manifest schema version differs".to_owned());
+	}
+	if saved.commit != base.sha {
+		return Err(format!("manifest commit {} differs from {}", saved.commit, base.sha));
+	}
+	if saved.harness != env!("CARGO_PKG_VERSION") {
+		return Err("harness version differs".to_owned());
+	}
+	if saved.host != compatibility(host)? {
+		return Err("host OS, CPU or mapped libc differs".to_owned());
+	}
+	if cfg!(target_os = "linux") {
+		crate::fingerprint::validate_libc_record(
+			saved.benchmark_libc.as_deref().ok_or("manifest omits benchmark libc")?,
+		)?;
+	}
+	let (build, current) = inputs(base, args)?;
+	for (key, value) in &current {
+		if saved.build.get(key) != Some(value) {
+			return Err(format!("build {key} differs"));
+		}
+	}
+	if saved.build.len() != current.len() {
+		return Err("manifest has unknown build inputs".to_owned());
+	}
+	for (name, digest) in &saved.build_env {
+		if env_digest(&base.dir, name)? != *digest {
+			return Err(format!("build environment variable {name} differs"));
+		}
+	}
+	if saved.executables.is_empty() {
+		return Err("manifest lists no benchmark executables".to_owned());
+	}
+	let files = Scratch::create()?;
+	let root = cargo::codspeed_root(&build.workspace)?;
+	let mut names = BTreeSet::new();
+	let mut validated = Vec::new();
+	for (index, entry) in saved.executables.iter().enumerate() {
+		if entry.path != executable_path(index) {
+			return Err(format!("unexpected executable path {}", entry.path.display()));
+		}
+		if entry.names.is_empty() || entry.names.iter().any(|name| !names.insert(name)) {
+			return Err("manifest has missing or duplicate benchmark names".to_owned());
+		}
+		let source = path.join(&entry.path);
+		if !fs::symlink_metadata(&source)
+			.map_err(|e| format!("cannot read {}: {e}", source.display()))?
+			.is_file()
+		{
+			return Err(format!("{} is not a regular executable file", source.display()));
+		}
+		let dest = files.0.join(&entry.path);
+		fs::copy(&source, &dest).map_err(|e| format!("cannot copy {}: {e}", source.display()))?;
+		if file_digest(&base.dir, &dest)? != entry.digest {
+			return Err(format!("executable digest differs for {}", source.display()));
+		}
+		// GitHub Actions artifacts are unpacked with mode 0644.
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			fs::set_permissions(&dest, fs::Permissions::from_mode(0o700))
+				.map_err(|e| format!("cannot make {} executable: {e}", dest.display()))?;
+		}
+		let launch = entry.launch(&build, &base.root)?;
+		validated.push((
+			entry,
+			Target {
+				name: entry.target.clone(),
+				executable: dest,
+			},
+			launch,
+		));
+	}
+	let mut jobs = Vec::new();
+	for (entry, target, launch) in validated {
+		jobs.extend(Listed::saved(target, launch, &root, &entry.names)?.saved_jobs(&root, &build.flags));
+	}
+	Ok(Loaded {
+		jobs,
+		libc: saved.benchmark_libc,
+		_files: files,
+	})
+}
+
+fn executable_path(index: usize) -> PathBuf {
+	PathBuf::from(format!("bench-{index}{}", std::env::consts::EXE_SUFFIX))
+}
+
+impl Executable {
+	fn launch(&self, build: &ArtifactBuild, repo: &Path) -> Result<Launch, String> {
+		if !build
+			.packages
+			.get(&self.package)
+			.is_some_and(|targets| targets.contains(&self.target))
+		{
+			return Err(format!(
+				"{} has no benchmark target {} in the checkout",
+				self.package.display(),
+				self.target
+			));
+		}
+		let dir = absolute(&repo.join(&self.package))?;
+		if !dir.starts_with(repo) || !dir.join("Cargo.toml").is_file() {
+			return Err(format!("{} is not a package in the checkout", dir.display()));
+		}
+		let mut env = build.launch.clone();
+		for (key, value) in &self.package_env {
+			if !key.starts_with("CARGO_PKG_") {
+				return Err(format!("unexpected package variable {key:?}"));
+			}
+			env.insert(key.clone(), value.clone());
+		}
+		for (key, path) in [
+			("CARGO_MANIFEST_DIR", dir.clone()),
+			("CARGO_MANIFEST_PATH", dir.join("Cargo.toml")),
+		] {
+			env.insert(
+				key.to_owned(),
+				path.to_str().ok_or("package path is not UTF-8")?.to_owned(),
+			);
+		}
+		let loader = cargo::library_path();
+		let inherited = std::env::var_os(loader).unwrap_or_default();
+		let mut paths = vec![build.sysroot.join("lib")];
+		for target in build.compilers.keys() {
+			paths.push(build.sysroot.join("lib/rustlib").join(target).join("lib"));
+		}
+		if !inherited.is_empty() {
+			paths.extend(std::env::split_paths(&inherited));
+		}
+		let paths = std::env::join_paths(paths)
+			.map_err(|e| format!("invalid library search paths: {e}"))?
+			.into_string()
+			.map_err(|_| "library search path is not UTF-8")?;
+		env.insert(loader.to_owned(), paths);
+		Ok(Launch {
+			args: Vec::new(),
+			dir,
+			env,
+			target: None,
+		})
+	}
+}
+
+fn inputs(checkout: &Checkout, args: &[String]) -> Result<(ArtifactBuild, BTreeMap<String, Value>), String> {
+	let build = cargo::artifact_build(&checkout.dir, args, &checkout.root, &checkout.source)?;
+	let root = checkout.root.to_str().ok_or("checkout path is not UTF-8")?;
+	let portable = |value: &str| value.replace(root, "${checkout}");
+	let mut selection = Vec::new();
+	let mut profile = "bench";
+	let mut rest = args.iter();
+	while let Some(arg) = rest.next() {
+		if arg.starts_with("--target-dir=") || matches!(arg.as_str(), "--locked" | "--frozen") {
+			continue;
+		}
+		if arg == "--profile" {
+			profile = rest.next().ok_or("--profile needs a name")?;
+			continue;
+		}
+		if let Some(name) = arg.strip_prefix("--profile=") {
+			profile = name;
+			continue;
+		}
+		if arg == "--config" {
+			rest.next();
+			continue;
+		}
+		if !arg.starts_with("--config=") {
+			selection.push(portable(arg));
+		}
+	}
+	let config: Vec<_> = build
+		.config
+		.iter()
+		.map(|(path, table)| (portable(path), portable(table)))
+		.collect();
+	let env: BTreeMap<_, _> = std::env::vars_os()
+		.filter_map(|(key, value)| {
+			let key = key.to_str()?;
+			build_var(key).then(|| (key.to_owned(), portable(&value.to_string_lossy())))
+		})
+		.collect();
+	let lock = build.workspace.join("Cargo.lock");
+	let mut fields = BTreeMap::new();
+	for (key, value) in [
+		("Cargo selectors", json!(selection)),
+		("profile", json!(profile)),
+		(
+			"target/toolchain",
+			json!({"cargo": build.cargo, "rustc": build.compilers}),
+		),
+		("rustflags", json!(build.flags.flags)),
+		(
+			"resolved target CPU/features",
+			json!({"host_flags": build.flags.resolved, "target_features": build.features}),
+		),
+		("Cargo.lock", json!(file_digest(&checkout.dir, &lock)?)),
+		(
+			"Cargo configuration",
+			json!(digest(
+				&checkout.dir,
+				&serde_json::to_vec(&config).expect("config encodes")
+			)?),
+		),
+		(
+			"environment",
+			json!(digest(
+				&checkout.dir,
+				&serde_json::to_vec(&env).expect("environment encodes")
+			)?),
+		),
+	] {
+		fields.insert(key.to_owned(), value);
+	}
+	Ok((build, fields))
+}
+
+fn build_var(name: &str) -> bool {
+	matches!(
+		name,
+		"PATH"
+			| "RUSTC" | "RUSTC_WRAPPER"
+			| "RUSTC_WORKSPACE_WRAPPER"
+			| "RUSTUP_TOOLCHAIN"
+			| "CC" | "CXX"
+			| "AR" | "RANLIB"
+			| "CFLAGS"
+			| "CXXFLAGS"
+			| "LDFLAGS"
+			| "SDKROOT"
+			| "MACOSX_DEPLOYMENT_TARGET"
+			| "SOURCE_DATE_EPOCH"
+			| "LIBRARY_PATH"
+			| "ImageOS"
+			| "ImageVersion"
+	) || [
+		"CARGO_BUILD_",
+		"CARGO_PROFILE_",
+		"CARGO_TARGET_",
+		"RUSTC_",
+		"RUSTUP_",
+		"CC_",
+		"CXX_",
+		"AR_",
+		"CFLAGS_",
+		"CXXFLAGS_",
+		"PKG_CONFIG_",
+		"NIX_",
+	]
+	.iter()
+	.any(|prefix| name.starts_with(prefix))
+		&& name != "CARGO_TARGET_DIR"
+		&& name != "CARGO_BUILD_TARGET_DIR"
+}
+
+fn compatibility(host: &Native) -> Result<Host, String> {
+	let os_version = if cfg!(target_os = "macos") {
+		let out = Command::new("sw_vers")
+			.arg("-productVersion")
+			.output()
+			.map_err(|e| format!("cannot run sw_vers: {e}"))?;
+		if !out.status.success() {
+			return Err("sw_vers could not read the macOS version".to_owned());
+		}
+		Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+	} else {
+		None
+	};
+	Ok(Host {
+		os: std::env::consts::OS.to_owned(),
+		arch: host.arch.to_owned(),
+		cpu: host.model.clone(),
+		os_version,
+		libc: host.libc.clone(),
+	})
+}
+
+fn env_digest(dir: &Path, name: &str) -> Result<String, String> {
+	if name.is_empty() || name.contains(['=', '\0']) {
+		return Err(format!("invalid build environment variable {name:?}"));
+	}
+	let value = std::env::var_os(name);
+	let mut bytes = vec![u8::from(value.is_some())];
+	if let Some(value) = value {
+		bytes.extend_from_slice(value.as_encoded_bytes());
+	}
+	digest(dir, &bytes)
+}
+
+fn file_digest(dir: &Path, path: &Path) -> Result<String, String> {
+	let path = path.to_str().ok_or("build artifact path is not UTF-8")?;
+	git(dir, &["hash-object", "--no-filters", "--", path])
+}
+
+fn digest(dir: &Path, bytes: &[u8]) -> Result<String, String> {
+	let mut child = Command::new("git")
+		.args(["hash-object", "--stdin", "--no-filters"])
+		.current_dir(dir)
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.spawn()
+		.map_err(|e| format!("cannot run git hash-object: {e}"))?;
+	let wrote = child.stdin.take().expect("stdin is piped").write_all(bytes);
+	let output = child
+		.wait_with_output()
+		.map_err(|e| format!("cannot wait for git hash-object: {e}"))?;
+	if !output.status.success() {
+		return Err(format!("git hash-object failed ({})", output.status));
+	}
+	wrote.map_err(|e| format!("cannot write to git hash-object: {e}"))?;
+	Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn absolute(path: &Path) -> Result<PathBuf, String> {
+	path.canonicalize()
+		.map_err(|e| format!("cannot resolve {}: {e}", path.display()))
+}

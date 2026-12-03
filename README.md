@@ -48,7 +48,7 @@ runner's full command and option list.
 ```text
 swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
 swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
-swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
+swole bench [<base>] [--save-builds <dir>] [--base-builds <dir>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
 swole inspect <benchmark> [<base>] [-- <cargo bench args>]
 swole bisect <good> <bad> [--mode quick|sim] [--benchmarks <file>] [--jobs <n>] [-- <cargo bench args>]
 swole list [-- <cargo bench args>]   # each benchmark's name a line, as --benchmarks reads them, none run
@@ -424,8 +424,8 @@ the change says whether their spreads overlap (`within spread`) or not (`beyond 
 one side's spread alone, it is marked `~` and gives no verdict. `sim` then names, for each measure of each
 benchmark the details print, in their order, the three to five functions whose own cost moved it most, from the Callgrind profiles it already reads
 (the first run's, marked when the benchmark counts more than once), with a function one side's profile lacks
-marked, and then the [sites](#sites) behind each allocation change. `swole bench <base>` builds both sides in the same worktree and times
-them [paired](#bench). Both sides' harness targets must resolve `swole` to the runner's own
+marked, and then the [sites](#sites) behind each allocation change. `swole bench <base>` times
+both checkouts [paired](#bench). Both sides' harness targets must resolve `swole` to the runner's own
 release, as [What it counts](#what-it-counts) requires, so a base from before a `swole` upgrade
 fails the run. One directory
 counts both sides, so a path the build compiles in, such as a panic's location, is the same in
@@ -671,6 +671,19 @@ files whether committed or not, so a `-p` or `--bench` naming a new or removed p
 times its benchmarks as added or removed, and a side left with none of them times none. A
 selector neither side has fails before either side builds.
 The base's worktree stays locked until the last benchmark is timed.
+
+Use `swole bench --save-builds <dir>` on a clean commit to save its linked benchmark targets in a
+new directory. It builds in a separate checkout of `HEAD` with the tracked `Cargo.lock`. You can
+also save the head of a paired run. Keep the directory together when uploading it as a CI artifact.
+Exported builds need their path dependencies inside the repository and their runtime fixtures
+available from the package directory on the runner.
+
+On a later runner, pass that directory to `swole bench <base> --base-builds <dir>` with the same
+Cargo selectors. The runner checks the commit, build configuration, toolchain, resolved CPU and
+target features, harness version, host compatibility, and executable digests. It still checks out
+`<base>` and launches each base benchmark from that checkout's package directory, then measures
+both sides live. If validation or launch fails, it logs the reason and builds the base normally.
+**Only point `--base-builds` at trusted build artifacts. Swole executes binaries from the directory.**
 
 The `bench --out` series use the native [fingerprint](#fingerprints), with `time (<host>)` for
 wall-clock time and `own time (<host>)` for self-timed benchmarks, both in `ns` a call. Each
