@@ -416,7 +416,14 @@ A result in `quick` is the one measured earlier, native counters and all; reuse 
 suffices and pass `--no-cache` when a fresh count is the point. `--no-cache` reads and writes no
 result and never relaxes a check: `sim` still fails a measured read. `bench` never reuses a
 result, and rejects the flag. A record is replaced by the benchmark's next result, so the
-cache holds at most one per benchmark and checkout; delete `~/.cache/swole/results` to clear it.
+cache holds at most one per benchmark and checkout, and a [compare](#compare) one per side;
+delete `~/.cache/swole/results` to clear it. When one side of a `sim` compare has no record that
+holds, it checks the other side's, so a benchmark whose inputs are the same on both sides counts
+under Valgrind once, and alternating between two revisions keeps both warm; the reason a side with
+no record of its own measures fresh is then the other side's, `since the other side counted`. A
+change the trace misses (a `dlopen`ed library, a walk of `environ`) then shows as no change even
+on a first compare, so pass `--no-cache` for one. `quick` never checks the other side, since a
+native count reused across sides would show no change at all.
 
 ## Compare
 
@@ -1014,6 +1021,18 @@ Both sides fit the sizes both ran, against the noise of the noisier side. A clas
 suppressed when one growth curve, with its own fixed cost on each side, explains both sides
 within the noise. Narrow sweeps or sizes under a hundred can fit a neighboring class.
 
+`--report` records every fitted sweep under a top-level `scaling` object, keyed by benchmark
+(its argument left off) and then measure, and omits it when no sweep fits. Each holds each
+side's `class` (as the table names it, or `unfitted`) and the `sizes` it was fitted over,
+`sampled` when it fit against the 5% noise, and with `<base>`, where both sides fit, a `change`
+of `held`, `regressed`, `improved`, or `apart` (sizes overlap too little to compare, so each side
+fits alone). Unlike the table, it keeps the sweeps that held, and those only one side ran:
+
+```json
+"scaling":{"benches/vec.rs::push":{"instructions":{
+  "base":{"class":"O(n)","sizes":3},"head":{"class":"O(n²)","sizes":3},"sampled":false,"change":"regressed"}}}
+```
+
 ## Inspect
 
 `swole inspect <benchmark> [<base>] [-- <cargo bench args>]` says where one benchmark's simulated
@@ -1135,6 +1154,7 @@ and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchma
 In a paired `bench` report, `fingerprint` and `host` describe the working tree's build.
 When the base's build fingerprint differs, the report adds `base_fingerprint` and `base_host`.
 If the working tree builds no selected benchmarks, `fingerprint` and `host` describe the base.
+Each sweep's complexity class is under `scaling`, as [Scaling](#scaling) says.
 
 `schema_version` is 1, and moves only when a field it holds changes meaning or goes away: a
 reader that knows its version reads every field it knows the same way, and ignores one it does

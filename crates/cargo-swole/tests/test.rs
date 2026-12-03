@@ -434,15 +434,14 @@ fn lints_before_testing() {
 #[test]
 fn chains_the_configured_runner_and_signals_through_it() {
 	let dir = fixture("swole-test-runner", "");
-	let logs = dir.join("logs");
+	let logs = dir.join("runner-logs");
 	std::fs::create_dir_all(&logs).unwrap();
 	let runner = dir.join("runner.sh");
-	// A runner that passes SIGTERM on, as `simctl spawn` does. Each logs to a file of its own,
-	// since `sh` writes a line as long as `PATH` in pieces, which runners launched together would
-	// interleave in one file.
+	// A runner that passes SIGTERM on, as `simctl spawn` does. Each launch logs to its own file,
+	// since launches run at once and a long PATH is no atomic append.
 	std::fs::write(
 		&runner,
-		"#!/bin/sh\nlog=\"$FX_LOG/$$\"\necho \"launch $*\" >> \"$log\"\necho \"path $PATH\" >> \"$log\"\n\"$@\" &\nchild=$!\ntrap 'echo TERM >> \"$log\"; kill -TERM $child' TERM\nwait $child\nstatus=$?\nwait $child 2>/dev/null\nexit $status\n",
+		"#!/bin/sh\nFX_LOG=\"$FX_LOG/$$\"\necho \"launch $*\" >> \"$FX_LOG\"\necho \"path $PATH\" >> \"$FX_LOG\"\n\"$@\" &\nchild=$!\ntrap 'echo TERM >> \"$FX_LOG\"; kill -TERM $child' TERM\nwait $child\nstatus=$?\nwait $child 2>/dev/null\nexit $status\n",
 	)
 	.unwrap();
 	use std::os::unix::fs::PermissionsExt;

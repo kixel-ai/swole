@@ -1,12 +1,13 @@
 //! Reuse of a benchmark's earlier count, for `quick` and `sim`, when nothing it depended on moved.
 //!
-//! One record per benchmark, under swole's cache, holds its measured result with everything the
-//! result depended on: the runner, the mode's fingerprint, the executable and the libraries it
-//! loads, its launch (arguments, working directory, the variables swole's harness, Cargo and
-//! CodSpeed set), and each input its processes traced (inputs.rs) as it was observed: every
-//! variable's value, every file's contents, listing, or metadata, every path's absence. A
-//! lookup recomputes all of it, and any difference, or any input it cannot observe, measures the
-//! benchmark fresh and says why.
+//! One record per benchmark, and per side of a compare, under swole's cache, holds its measured
+//! result with everything the result depended on: the runner, the mode's fingerprint, the
+//! executable and the libraries it loads, its launch (arguments, working directory, the variables
+//! swole's harness, Cargo and CodSpeed set), and each input its processes traced (inputs.rs) as it
+//! was observed: every variable's value, every file's contents, listing, or metadata, every path's
+//! absence. A lookup recomputes all of it, and any difference, or any input it cannot observe,
+//! measures the benchmark fresh and says why. A `sim` compare's side that misses checks the other
+//! side's record the same way, since an exact count holds on either side when all of it does.
 //!
 //! What escapes is what the preload escapes (trace.rs): a program that walks `environ` itself,
 //! or a library it `dlopen`s. A result that could move is never stored: a benchmark with other
@@ -101,6 +102,9 @@ pub(crate) struct Plan {
 	/// The job's environment, less its padding, whose variables a trace names.
 	env: BTreeMap<OsString, OsString>,
 }
+
+/// Why a lookup with no record measures fresh.
+const MISSING: &str = "no kept result";
 
 /// The file in each directory of records that names the working directory they are for.
 const WHERE: &str = "where";
@@ -224,6 +228,9 @@ pub(crate) struct Reuse {
 	mode: &'static str,
 	/// The side of a compare they are of, which shares its path with the other's.
 	slot: &'static str,
+	/// The other side, whose record a miss checks too: an exact `sim` count is the same on either
+	/// side when everything it depended on is, while `quick`'s native count would show no change.
+	peer: Option<&'static str>,
 	/// What every job's result depends on, whatever the job: the runner, the mode's fingerprint,
 	/// the allocation pass's library, and the CPUs it may use.
 	common: BTreeMap<String, String>,
@@ -318,6 +325,11 @@ impl Reuse {
 			dir,
 			mode: counter.mode().name(),
 			slot: options.slot,
+			peer: match (counter.mode(), options.slot) {
+				(crate::Mode::Sim, "base") => Some("head"),
+				(crate::Mode::Sim, "head") => Some("base"),
+				_ => None,
+			},
 			common,
 			launcher,
 			tools: Mutex::default(),
@@ -400,15 +412,18 @@ impl Reuse {
 			set.field(value.as_bytes());
 		}
 		parts.insert("harness, Cargo, and CodSpeed variables".to_owned(), set.finish());
-		let mut which = Digest::new();
-		which.field(self.mode.as_bytes());
-		which.field(self.slot.as_bytes());
-		which.field(program.as_os_str().as_bytes());
-		which.field(cwd.as_os_str().as_bytes());
-		which.field(name.as_bytes());
 		// A directory for each working directory, so a record of a checkout that is gone goes with it.
 		let place = self.dir.join(digest(cwd.as_os_str().as_bytes()));
-		let file = place.join(format!("{}.json", which.finish()));
+		let record = |slot: &str| {
+			let mut which = Digest::new();
+			which.field(self.mode.as_bytes());
+			which.field(slot.as_bytes());
+			which.field(program.as_os_str().as_bytes());
+			which.field(cwd.as_os_str().as_bytes());
+			which.field(name.as_bytes());
+			place.join(format!("{}.json", which.finish()))
+		};
+		let file = record(self.slot);
 		let libraries = match libraries {
 			Ok(libraries) => libraries,
 			// An executable whose libraries cannot be listed has no code identity to check.
@@ -423,40 +438,59 @@ impl Reuse {
 			parts,
 			env,
 		};
-		let text = match std::fs::read_to_string(&plan.file) {
+		let why = match self.check(&plan.file, &plan)? {
+			Ok(found) => return Ok(Lookup::Hit(Box::new(found))),
+			Err(why) => why,
+		};
+		// The other side's record, left as it is, so alternating between revisions keeps both warm.
+		let Some(peer) = self.peer else {
+			return Ok(Lookup::Fresh(why, Some(plan)));
+		};
+		match self.check(&record(peer), &plan)? {
+			Ok(found) => Ok(Lookup::Hit(Box::new(found))),
+			// What moved since the other side counted says more than that this side never did.
+			Err(peer) if why == MISSING && peer != MISSING => Ok(Lookup::Fresh(
+				format!("{peer} since the other side counted"),
+				Some(plan),
+			)),
+			Err(_) => Ok(Lookup::Fresh(why, Some(plan))),
+		}
+	}
+
+	/// The result the record at `file` holds if everything it depended on still matches `plan`, or
+	/// why not.
+	fn check(&self, file: &Path, plan: &Plan) -> Result<Result<Found, String>, String> {
+		let text = match std::fs::read_to_string(file) {
 			Ok(text) => text,
 			Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-				return Ok(Lookup::Fresh("no kept result".to_owned(), Some(plan)));
+				return Ok(Err(MISSING.to_owned()));
 			}
 			Err(e) => {
-				return Ok(Lookup::Fresh(
-					format!("cannot read {}: {e}", plan.file.display()),
-					Some(plan),
-				));
+				return Ok(Err(format!("cannot read {}: {e}", file.display())));
 			}
 		};
 		let record: Value = serde_json::from_str(&text)
-			.map_err(|e| format!("{} is not a record swole wrote: {e}; delete it", plan.file.display()))?;
-		let malformed = |what: &str| format!("{} holds a malformed {what}; delete it", plan.file.display());
+			.map_err(|e| format!("{} is not a record swole wrote: {e}; delete it", file.display()))?;
+		let malformed = |what: &str| format!("{} holds a malformed {what}; delete it", file.display());
 		// A record of another runner is not read further.
 		if record["runner"].as_str() != Some(&self.common["runner"]) {
-			return Ok(Lookup::Fresh("swole itself changed".to_owned(), Some(plan)));
+			return Ok(Err("swole itself changed".to_owned()));
 		}
 		let kept = record["parts"].as_object().ok_or_else(|| malformed("record"))?;
 		for (part, now) in &plan.parts {
 			if kept.get(part).and_then(Value::as_str) != Some(now) {
-				return Ok(Lookup::Fresh(format!("{part} changed"), Some(plan)));
+				return Ok(Err(format!("{part} changed")));
 			}
 		}
 		for (name, was) in record["env"].as_object().ok_or_else(|| malformed("record"))? {
 			if was.as_str() != Some(&value(&plan.env, name)) {
-				return Ok(Lookup::Fresh(format!("the variable {name} changed"), Some(plan)));
+				return Ok(Err(format!("the variable {name} changed")));
 			}
 		}
 		if let Some(pinned) = record["cgroup"].as_str()
 			&& self.cgroup_membership.as_deref() != Some(pinned)
 		{
-			return Ok(Lookup::Fresh("the benchmark's cgroup changed".to_owned(), Some(plan)));
+			return Ok(Err("the benchmark's cgroup changed".to_owned()));
 		}
 		for pair in record["files"].as_array().ok_or_else(|| malformed("record"))? {
 			let (Some(entry), Some(was), Some(scoped)) = (pair[0].as_str(), pair[1].as_str(), pair[2].as_bool()) else {
@@ -489,13 +523,13 @@ impl Reuse {
 					} else {
 						&entry.path
 					};
-					return Ok(Lookup::Fresh(format!("{input} changed"), Some(plan)));
+					return Ok(Err(format!("{input} changed")));
 				}
-				Err(why) => return Ok(Lookup::Fresh(why, Some(plan))),
+				Err(why) => return Ok(Err(why)),
 			}
 		}
-		let found = decode(&record["found"]).map_err(|why| format!("{}: {why}; delete it", plan.file.display()))?;
-		Ok(Lookup::Hit(Box::new(found)))
+		let found = decode(&record["found"]).map_err(|why| format!("{}: {why}; delete it", file.display()))?;
+		Ok(Ok(found))
 	}
 
 	/// Whether the path, or the link's own target or itself, was written or changed since the run
