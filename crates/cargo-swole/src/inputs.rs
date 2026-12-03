@@ -61,6 +61,8 @@ pub(crate) struct Opened {
 /// Each external file's digest a run has verified, by resolved path and open-time identity.
 pub type Digests = BTreeMap<(PathBuf, String), String>;
 
+/// A file's open-time identity, as swole's preload writes it; only Linux produces these.
+#[cfg(unix)]
 fn stamp(meta: &std::fs::Metadata) -> String {
 	use std::os::unix::fs::MetadataExt;
 	format!(
@@ -112,7 +114,14 @@ impl Opened {
 				.any(|root| self.resolved.starts_with(root))
 	}
 
+	/// No open-time identity can be checked here, so no recorded open counts as unchanged.
+	#[cfg(not(unix))]
+	pub(crate) fn current(&self, _: bool) -> bool {
+		false
+	}
+
 	/// Whether the original pathname still reaches the recorded file.
+	#[cfg(unix)]
 	pub(crate) fn current(&self, verify_stamp: bool) -> bool {
 		// A descriptor link, or one into the process's own `/proc` entry, resolves elsewhere in
 		// swole's process, so only the file it reached can be checked.
@@ -126,7 +135,14 @@ impl Opened {
 		!verify_stamp || path.metadata().is_ok_and(|meta| stamp(&meta) == self.stamp)
 	}
 
+	/// Only `sim` records opens, which needs Linux.
+	#[cfg(not(unix))]
+	fn digest(&self, _: &mut Digests) -> Result<String, String> {
+		Err("swole sim needs Linux with Valgrind Callgrind".to_owned())
+	}
+
 	/// The file's digest, streamed once a run for each identity, checked against the open each time.
+	#[cfg(unix)]
 	fn digest(&self, digests: &mut Digests) -> Result<String, String> {
 		use std::os::unix::fs::OpenOptionsExt;
 		let key = (self.resolved.clone(), self.stamp.clone());
@@ -354,6 +370,19 @@ fn path_text(path: &Path) -> String {
 	out
 }
 
+/// A path the preload wrote as raw bytes.
+#[cfg(unix)]
+fn os_path(bytes: Vec<u8>) -> Result<PathBuf, String> {
+	use std::os::unix::ffi::OsStringExt;
+	Ok(std::ffi::OsString::from_vec(bytes).into())
+}
+
+/// Only `sim` traces opens, which needs Linux.
+#[cfg(not(unix))]
+fn os_path(_: Vec<u8>) -> Result<PathBuf, String> {
+	Err("swole sim needs Linux with Valgrind Callgrind".to_owned())
+}
+
 fn unescape_bytes(field: &str) -> Result<Vec<u8>, String> {
 	let mut out = Vec::with_capacity(field.len());
 	let mut bytes = field.bytes();
@@ -410,8 +439,7 @@ impl Trace {
 			let raw_subject = subject;
 			let observation = match (fields.next(), fields.next(), fields.next()) {
 				(Some(resolved), Some(stamp), None) if matches!(call, "open" | "openat" | "fopen") => {
-					use std::os::unix::ffi::OsStringExt;
-					let path = |s| unescape_bytes(s).map(std::ffi::OsString::from_vec).map(PathBuf::from);
+					let path = |s| unescape_bytes(s).and_then(os_path);
 					Some(Opened {
 						line: line.to_owned(),
 						call: call.to_owned(),
@@ -1234,6 +1262,7 @@ mod tests {
 		);
 	}
 
+	#[cfg(unix)]
 	#[test]
 	fn omits_scratch_aliases_reached_through_a_checkout_symlink() {
 		let base = std::env::temp_dir()
@@ -1272,6 +1301,7 @@ mod tests {
 		}
 	}
 
+	#[cfg(unix)]
 	#[test]
 	fn verifies_both_the_file_and_the_path_setup_used() {
 		let dir = std::env::current_exe()
@@ -1464,6 +1494,7 @@ mod tests {
 		);
 	}
 
+	#[cfg(unix)]
 	#[test]
 	fn keeps_hashed_paths_that_differ_only_in_non_utf8_bytes_apart() {
 		use std::os::unix::ffi::OsStrExt;
