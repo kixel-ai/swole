@@ -2446,7 +2446,12 @@ fn reuse_command(repo: &Path, cache: &Path, mode: &str, args: &[&str], names: &[
 		.args(["--", "--bench", "e", "--bench", "more"])
 		.current_dir(repo)
 		.env("XDG_CACHE_HOME", cache)
-		.env("CARGO_TARGET_DIR", common::tmpdir().join("reuse-target"))
+		// Each fixture builds a bench `e` of a package `a`, so concurrent tests sharing a target
+		// directory would run each other's executables.
+		.env(
+			"CARGO_TARGET_DIR",
+			common::tmpdir().join(format!("{}-target", repo.file_name().unwrap().display())),
+		)
 		.env("CARGO_NET_OFFLINE", "true")
 		.env_remove("GITHUB_STEP_SUMMARY")
 		.env_remove("GLIBC_TUNABLES");
