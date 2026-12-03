@@ -57,7 +57,8 @@ fn opened<'a>(fd: c_int, path: &'a mut [u8; PATH_MAX], identity: &'a mut [u8; 11
 	// SAFETY: both buffers match the x86-64 Linux ABI and the caller holds fd open.
 	let stamp: &[u8] = if resolved.is_none() || unsafe { __fxstat(1, fd, &mut stat) } != 0 {
 		b"unknown"
-	} else if stat.mode & 0o170000 != 0o100000 {
+	} else if stat.mode & 0o170000 != 0o100000 || stat.nlink == 0 {
+		// No regular file another run could open by name.
 		b"path"
 	} else if unsafe { fstatfs(fd, &mut fs) } != 0 {
 		b"unknown"
@@ -175,8 +176,9 @@ struct Shared<T>(UnsafeCell<T>);
 // any other thread runs.
 unsafe impl<T> Sync for Shared<T> {}
 
-/// The bytes every distinct record takes, a length and then the record.
-const ARENA: usize = 1 << 20;
+/// The bytes every distinct record takes, a length and then the record: room for each slot's
+/// readable open, with its resolved path and identity, at typical path lengths.
+const ARENA: usize = 1 << 22;
 
 /// How many distinct records fit, a power of two, three quarters of which are ever filled.
 const SLOTS: usize = 1 << 14;
@@ -697,7 +699,8 @@ fn null_char(out: &*mut c_char) -> bool {
 }
 
 fn readable(fd: c_int, flags: c_int, _: &[u8]) -> Option<c_int> {
-	(flags & 0o10000000 == 0 && flags & 3 != O_WRONLY).then_some(fd)
+	// O_PATH reads nothing, and O_TMPFILE (which includes O_DIRECTORY) makes an unnamed file.
+	(flags & 0o10000000 == 0 && flags & 0o20200000 != 0o20200000 && flags & 3 != O_WRONLY).then_some(fd)
 }
 
 fn readable_stream(stream: *mut c_void, _: c_int, mode: &[u8]) -> Option<c_int> {
@@ -1004,7 +1007,8 @@ fn hex(nibble: u8) -> u8 {
 /// path's call failed with, or 0), the call's flags or mode (`open`'s `O_*`, `fstatat`'s
 /// `AT_*`, `access`'s), the subject, and any detail. A possible CPU quota probe includes its
 /// callers as 16 hex digits per frame. Readable opens append the resolved path and either the
-/// identity (device, inode, size, mtime and ctime in fixed-width hex), path, pseudo, or unknown.
+/// identity (device, inode, size, mtime and ctime in fixed-width hex), path (no named regular
+/// file), pseudo, or unknown.
 /// A `window` line says the harness measured a call.
 /// A trace that did not fit ends `full` instead of `end`.
 extern "C" fn flush() {

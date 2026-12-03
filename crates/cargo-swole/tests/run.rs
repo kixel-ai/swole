@@ -1644,6 +1644,21 @@ fn probe() -> bool {
 			std::fs::remove_file(path).unwrap();
 			true
 		}
+		"tmpfile" => {
+			use std::io::{Read, Seek, Write};
+			use std::os::unix::fs::OpenOptionsExt;
+			// O_TMPFILE: an unnamed file, which no other run could read or change.
+			let mut file = std::fs::OpenOptions::new()
+				.read(true)
+				.write(true)
+				.custom_flags(0o20200000)
+				.open(path.parent().unwrap())
+				.unwrap();
+			file.write_all(b"scratch").unwrap();
+			file.rewind().unwrap();
+			file.read_to_end(&mut Vec::new()).unwrap();
+			true
+		}
 		_ => path.exists(),
 	}
 }
@@ -1904,6 +1919,10 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 		!out.status.success() && err.contains(&format!("cannot verify external setup file {}", probe.display())),
 		"{err}"
 	);
+	// A setup's own unnamed file is no external fixture to verify.
+	std::fs::write(repo.join("a/operation"), "tmpfile").unwrap();
+	let (out, _) = run("sim", &repo, &[], &["--", "--bench", "host"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	std::fs::remove_file(repo.join("a/linked")).unwrap();
 	std::fs::remove_file(probe.with_extension("output")).unwrap();
 	std::fs::remove_file(repo.join("a/operation")).unwrap();

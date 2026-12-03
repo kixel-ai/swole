@@ -546,23 +546,20 @@ impl Trace {
 				Some(host)
 			})
 			.collect();
-		for opened in self.opened.values().flatten() {
+		// Other opens stay path-only in `files`: a descriptor's target, such as stdin's terminal or
+		// pipe, can differ between runs.
+		for opened in self.opened.values().flatten().filter(|opened| opened.hashes(roots)) {
 			let path = &opened.resolved;
-			if roots.owns(path) {
-				continue;
-			}
 			let mut entry = format!("{} 0 {}", opened.call, path.display());
-			if opened.hashes(roots) {
-				if opened.requested != *path
-					&& let Some(alias) = roots.alias(&opened.requested)
-				{
-					entry += &format!(" opened-as={alias}");
-				}
-				match opened.digest() {
-					Ok(hash) => entry += &format!(" digest={hash}"),
-					Err(error) if opened.allocation_exact.unwrap_or(exact) => return Err(error),
-					Err(_) => entry.push_str(" unverified"),
-				}
+			if opened.requested != *path
+				&& let Some(alias) = roots.alias(&opened.requested)
+			{
+				entry += &format!(" opened-as={alias}");
+			}
+			match opened.digest() {
+				Ok(hash) => entry += &format!(" digest={hash}"),
+				Err(error) if opened.allocation_exact.unwrap_or(exact) => return Err(error),
+				Err(_) => entry.push_str(" unverified"),
 			}
 			host.insert(entry);
 		}
@@ -1288,6 +1285,21 @@ mod tests {
 			BTreeSet::from([None, Some(unwind.to_owned())])
 		);
 		assert_eq!(trace.cgroup_callers, BTreeSet::from([None, Some(unwind.to_owned())]));
+	}
+
+	#[test]
+	fn keeps_an_unhashed_open_to_its_requested_path() {
+		// The descriptor's target differs with the terminal or pipe each run inherits.
+		let mut trace = Trace::default();
+		trace
+			.parse("setup open 0 0 /dev/stdin  /dev/pts/3 path\nsetup open 0 0 /dev/fd/0  pipe:[48213] path\nend\n")
+			.unwrap();
+		let owned = BTreeMap::new();
+		let roots = Roots::new(&owned, Path::new("/checkout"), &std::env::temp_dir());
+		assert_eq!(
+			trace.host(&roots, true).unwrap(),
+			BTreeSet::from(["open 0 /dev/fd/0".to_owned(), "open 0 /dev/stdin".to_owned()])
+		);
 	}
 
 	#[test]
