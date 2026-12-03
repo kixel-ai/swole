@@ -10,6 +10,10 @@ updates:
       interval: "weekly"
     cooldown:
       default-days: 7
+    # swole's nixpkgs follows quest/nixpkgs to share quest's toolchain and
+    # build cache, so it only moves when quest's pin does.
+    ignore:
+      - dependency-name: "nixpkgs"
     groups:
       nix:
         patterns:
