@@ -27,6 +27,10 @@ use serde_json::{Map, Value, json};
 
 use crate::{Counter, Found, Job, Measure, callgrind, heap, inputs, metrics, sites};
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[path = "../stat.rs"]
+mod stat;
+
 /// A 128-bit hash with no dependency, stable for one build of the runner, whose own hash heads
 /// every record, so another build never reads this one's.
 struct Digest(DefaultHasher, DefaultHasher);
@@ -560,8 +564,8 @@ impl Reuse {
 				trace.processes
 			));
 		}
-		if trace.descriptors_partial {
-			return Err("its descriptor provenance is incomplete".to_owned());
+		if trace.cache_partial {
+			return Err("its cache input trace is incomplete".to_owned());
 		}
 		let mut env = Map::new();
 		for name in trace.env.keys() {
@@ -589,16 +593,24 @@ impl Reuse {
 		let mut files = Vec::new();
 		for line in &trace.files {
 			let entry = Entry::parse(line).ok_or(format!("it read a path swole cannot parse: {line}"))?;
+			let evidence = trace
+				.evidence
+				.get(line)
+				.filter(|seen| seen.len() == 1)
+				.and_then(BTreeSet::first);
 			let descriptor = if entry.errno == 0 && Entry::uses_descriptor(&entry.call, entry.flags) {
-				Some(
-					trace
-						.descriptors
-						.get(line)
-						.filter(|seen| seen.len() == 1)
-						.and_then(|seen| seen.first())
-						.and_then(Option::as_ref)
-						.ok_or_else(|| format!("swole cannot verify the descriptor for {}", entry.path))?,
-				)
+				match evidence {
+					Some(inputs::Evidence::Descriptor(target)) => Some(target),
+					_ => return Err(format!("swole cannot verify the descriptor for {}", entry.path)),
+				}
+			} else {
+				None
+			};
+			let snapshot = if entry.errno == 0 && Entry::pathname_stat(&entry.call, entry.flags) {
+				match evidence {
+					Some(inputs::Evidence::Stat(snapshot)) => Some(snapshot),
+					_ => return Err(format!("swole cannot verify the metadata returned for {}", entry.path)),
+				}
 			} else {
 				None
 			};
@@ -609,10 +621,18 @@ impl Reuse {
 				// Ordinary reads can observe the original scope's absolute path or metadata.
 				pinned_cgroup |= !scoped;
 			}
-			let seen = if scoped {
+			let seen = if scoped && snapshot.is_none() {
 				entry.observe_scoped(self.cgroup.as_deref(), descriptor)?
 			} else {
-				entry.observe(descriptor)?
+				let seen = entry.observe(descriptor)?;
+				if snapshot.is_some_and(|snapshot| seen != stat_value(snapshot)) {
+					return Err(format!("{} changed after setup read its metadata", entry.path));
+				}
+				if scoped {
+					entry.observe_scoped(self.cgroup.as_deref(), descriptor)?
+				} else {
+					seen
+				}
 			};
 			// What the process found must still hold, or the file moved while it ran.
 			let found = if entry.errno == 0 {
@@ -819,6 +839,8 @@ enum Look {
 	Quota,
 	/// The metadata returned by a stat or a descriptor opened with O_PATH.
 	Metadata { follow: bool },
+	/// Metadata returned directly by a legacy pathname stat.
+	PathStat { flags: i32 },
 	/// The extended metadata returned for a particular statx request.
 	Statx { mask: u32 },
 	/// The kernel's permission decision, with faccessat's flags when given.
@@ -835,6 +857,11 @@ impl Entry {
 	/// Whether the call requests metadata from an existing descriptor.
 	pub(crate) fn descriptor_stat(call: &str, flags: i32) -> bool {
 		matches!(call, "fstat" | "fstatat" | "statx") && flags & AT_EMPTY_PATH != 0
+	}
+
+	/// Whether the call returned metadata directly from a pathname lookup.
+	pub(crate) fn pathname_stat(call: &str, flags: i32) -> bool {
+		matches!(call, "stat" | "lstat" | "fstatat" | "statx") && !Self::descriptor_stat(call, flags)
 	}
 
 	/// Whether replay needs to check the descriptor this call opened or inspected.
@@ -897,11 +924,13 @@ impl Entry {
 			"fopen" if self.mode.as_deref().is_some_and(|mode| !mode.contains(['w', 'a', '+'])) => Look::Contents,
 			"open" | "openat" | "fopen" => return Err(format!("{at} was opened for writing")),
 			"opendir" | "fdopendir" | "readdir" | "getdents64" => Look::Members,
-			"lstat" | "fstat" => Look::Metadata { follow: false },
-			"stat" => Look::Metadata { follow: true },
-			"fstatat" => Look::Metadata {
-				follow: self.flags & AT_SYMLINK_NOFOLLOW == 0,
+			"lstat" => Look::PathStat {
+				flags: AT_SYMLINK_NOFOLLOW,
 			},
+			"stat" => Look::PathStat { flags: 0 },
+			"fstat" => Look::Metadata { follow: false },
+			"fstatat" if Self::descriptor_stat(&self.call, self.flags) => Look::Metadata { follow: false },
+			"fstatat" => Look::PathStat { flags: self.flags },
 			"statx" => Look::Statx {
 				mask: self
 					.mask
@@ -981,6 +1010,7 @@ impl Entry {
 		let mut seen = match self.look()? {
 			Look::Access { mode, flags } => replay_access(path, mode, flags),
 			Look::Statx { mask } => replay_statx(path, self.flags, mask),
+			Look::PathStat { flags } => replay_path_stat(path, flags),
 			look => self.observe_path(path, look),
 		}?;
 		if self.errno == 0 && Self::uses_descriptor(&self.call, self.flags) && !seen.starts_with("error ") {
@@ -1092,7 +1122,7 @@ impl Entry {
 				Ok(real) => Ok(format!("real {}", digest(real.as_os_str().as_bytes()))),
 				Err(e) => Ok(failed(&e)),
 			},
-			Look::Access { .. } | Look::Statx { .. } => unreachable!("already replayed"),
+			Look::Access { .. } | Look::PathStat { .. } | Look::Statx { .. } => unreachable!("already replayed"),
 		}
 	}
 }
@@ -1172,77 +1202,55 @@ fn replay_access(path: &Path, _mode: i32, _flags: Option<i32>) -> Result<String,
 	Err(format!("cannot replay access to {}", path.display()))
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn stat_value(snapshot: &[u8]) -> String {
+	format!("stat {}", digest(snapshot))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn replay_path_stat(path: &Path, flags: i32) -> Result<String, String> {
+	let name = std::ffi::CString::new(path.as_os_str().as_bytes())
+		.map_err(|e| format!("cannot replay stat on {}: {e}", path.display()))?;
+	let mut meta = std::mem::MaybeUninit::<libc::stat>::uninit();
+	// SAFETY: the path is absolute and NUL-terminated, and meta is writable.
+	if unsafe { libc::fstatat(libc::AT_FDCWD, name.as_ptr(), meta.as_mut_ptr(), flags) } != 0 {
+		return Ok(format!(
+			"error {}",
+			std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+		));
+	}
+	// SAFETY: fstatat initialized the defined fields of the output buffer.
+	Ok(stat_value(&unsafe { stat::legacy(meta.as_ptr().cast()) }))
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+fn replay_path_stat(path: &Path, _flags: i32) -> Result<String, String> {
+	Err(format!("cannot replay stat on {}", path.display()))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 fn replay_statx(path: &Path, flags: i32, mask: u32) -> Result<String, String> {
 	let name = std::ffi::CString::new(path.as_os_str().as_bytes())
 		.map_err(|e| format!("cannot replay statx on {}: {e}", path.display()))?;
-	let mut meta = std::mem::MaybeUninit::zeroed();
-	// SAFETY: name is NUL-terminated, and meta has space for the Linux statx buffer.
+	let mut meta = std::mem::MaybeUninit::<libc::statx>::uninit();
+	// SAFETY: the path is absolute and NUL-terminated, and meta is writable.
 	if unsafe { libc::statx(libc::AT_FDCWD, name.as_ptr(), flags, mask, meta.as_mut_ptr()) } != 0 {
 		return Ok(format!(
 			"error {}",
 			std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
 		));
 	}
-	// SAFETY: statx succeeded with a buffer that was zeroed even for unavailable fields.
-	let meta = unsafe { meta.assume_init() };
-	let mode = u32::from(meta.stx_mode);
-	let mut seen = format!(
-		"{mode:o} {} {} {} {} {}",
-		meta.stx_uid, meta.stx_gid, meta.stx_dev_major, meta.stx_dev_minor, meta.stx_ino
-	);
-	match mode & libc::S_IFMT {
-		libc::S_IFDIR => {}
-		libc::S_IFCHR | libc::S_IFBLK => seen += &format!(" {} {}", meta.stx_rdev_major, meta.stx_rdev_minor),
-		_ => {
-			const KNOWN: u32 = libc::STATX_ALL
-				| libc::STATX_MNT_ID
-				| libc::STATX_MNT_ID_UNIQUE
-				| libc::STATX_DIOALIGN
-				| libc::STATX_DIO_READ_ALIGN
-				| libc::STATX_SUBVOL
-				| libc::STATX_WRITE_ATOMIC;
-			if meta.stx_mask & !KNOWN != 0 {
-				return Err(format!(
-					"statx returned fields swole cannot check for {}",
-					path.display()
-				));
-			}
-			seen += &format!(
-				" {}",
-				json!([
-					meta.stx_mask & !libc::STATX_ATIME,
-					meta.stx_attributes,
-					meta.stx_attributes_mask,
-					meta.stx_nlink,
-					meta.stx_size,
-					meta.stx_blocks,
-					meta.stx_blksize,
-					meta.stx_mtime.tv_sec,
-					meta.stx_mtime.tv_nsec,
-					meta.stx_ctime.tv_sec,
-					meta.stx_ctime.tv_nsec,
-					meta.stx_btime.tv_sec,
-					meta.stx_btime.tv_nsec,
-					meta.stx_rdev_major,
-					meta.stx_rdev_minor,
-					meta.stx_mnt_id,
-					meta.stx_subvol,
-					meta.stx_dio_mem_align,
-					meta.stx_dio_offset_align,
-					meta.stx_dio_read_offset_align,
-					meta.stx_atomic_write_unit_min,
-					meta.stx_atomic_write_unit_max,
-					meta.stx_atomic_write_segments_max,
-					meta.stx_atomic_write_unit_max_opt,
-				])
-			);
-		}
-	}
-	Ok(seen)
+	// SAFETY: statx initialized the defined fields of the output buffer.
+	unsafe { stat::extended(meta.as_ptr().cast(), mask) }
+		.map(|snapshot| stat_value(&snapshot))
+		.ok_or_else(|| {
+			format!(
+				"statx returned or requested fields swole cannot check for {}",
+				path.display()
+			)
+		})
 }
 
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
 fn replay_statx(path: &Path, _flags: i32, _mask: u32) -> Result<String, String> {
 	Err(format!("cannot replay statx on {}", path.display()))
 }
@@ -1418,8 +1426,8 @@ fn decode(value: &Value) -> Result<Found, String> {
 			env: values(&value["env"])?,
 			first: values(&value["first"])?,
 			files,
-			descriptors: BTreeMap::new(),
-			descriptors_partial: false,
+			evidence: BTreeMap::new(),
+			cache_partial: false,
 			quota_callers: BTreeMap::new(),
 			cgroup_callers: BTreeSet::new(),
 			cgroup_stat_callers: BTreeSet::new(),
@@ -1468,7 +1476,39 @@ mod tests {
 		assert!(Entry::parse("open x /a").is_none());
 	}
 
-	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	#[test]
+	fn statx_replay_observes_requested_directory_and_device_fields() {
+		for kind in [libc::S_IFDIR, libc::S_IFCHR, libc::S_IFBLK] {
+			// SAFETY: zero is valid for every statx field. The fixture sets the returned fields below.
+			let mut meta: libc::statx = unsafe { std::mem::zeroed() };
+			meta.stx_mode = (kind | 0o700) as u16;
+			meta.stx_mask = libc::STATX_BASIC_STATS | libc::STATX_MNT_ID;
+			meta.stx_nlink = 2;
+			meta.stx_mnt_id = 21;
+			let snapshot = |meta: &libc::statx, mask| {
+				// SAFETY: meta is initialized and has the Linux statx layout.
+				unsafe { stat::extended(std::ptr::from_ref(meta).cast(), mask) }
+			};
+			let requested = libc::STATX_NLINK | libc::STATX_MNT_ID;
+			let before = snapshot(&meta, requested).unwrap();
+			let mode_only = snapshot(&meta, libc::STATX_MODE).unwrap();
+			meta.stx_atime.tv_sec = 100;
+			assert_eq!(snapshot(&meta, requested | libc::STATX_ATIME).unwrap(), before);
+			meta.stx_nlink += 1;
+			assert_ne!(snapshot(&meta, requested).unwrap(), before);
+			meta.stx_nlink -= 1;
+			meta.stx_mnt_id += 1;
+			assert_ne!(snapshot(&meta, requested).unwrap(), before);
+			meta.stx_mnt_id -= 1;
+			meta.stx_mask ^= libc::STATX_MNT_ID;
+			assert_ne!(snapshot(&meta, requested).unwrap(), before);
+			assert_eq!(snapshot(&meta, libc::STATX_MODE).unwrap(), mode_only);
+			assert!(snapshot(&meta, 0x4000_0000).is_none());
+		}
+	}
+
+	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 	#[test]
 	fn observes_what_a_read_depends_on_and_notices_each_change() {
 		let dir = temp("observe");
@@ -1549,6 +1589,7 @@ mod tests {
 			assert_ne!(open.observe(Some(&descriptor)).unwrap(), kept);
 		}
 		std::fs::remove_dir_all(&old).unwrap();
+		#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 		assert_eq!(stat.observe(None).unwrap(), "error 2");
 		assert_eq!(stat.observe_scoped(Some(&new), None).unwrap(), "present");
 		assert_eq!(open.observe_scoped(Some(&new), None).unwrap(), kept);
@@ -1625,8 +1666,8 @@ mod tests {
 				env: BTreeMap::from([("A".to_owned(), BTreeSet::from([None, Some("x".to_owned())]))]),
 				first: BTreeMap::from([("A".to_owned(), BTreeSet::from([None]))]),
 				files: BTreeSet::from(["stat 0 /etc".to_owned()]),
-				descriptors: BTreeMap::new(),
-				descriptors_partial: false,
+				evidence: BTreeMap::new(),
+				cache_partial: false,
 				quota_callers: BTreeMap::new(),
 				cgroup_callers: BTreeSet::new(),
 				cgroup_stat_callers: BTreeSet::new(),

@@ -30,8 +30,13 @@ pub(crate) struct Descriptor {
 	pub mount: u64,
 }
 
-/// Each descriptor observed for a raw trace line. An empty observation was unverifiable.
-type Descriptors<'a> = BTreeMap<&'a str, BTreeSet<Option<Descriptor>>>;
+/// What the benchmark's call actually opened or read, for local reuse only.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Evidence {
+	Descriptor(Descriptor),
+	Stat(Vec<u8>),
+	Unverified,
+}
 
 /// What one benchmark's processes read.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -43,10 +48,10 @@ pub struct Trace {
 	/// (`-> <target>`), an open or access mode (`mode=<mode>`), a statx mask (`mask=<mask>`),
 	/// and the call's flags (`flags=<hex>`). A process's look under `/proc/self/` at itself is left out.
 	pub files: BTreeSet<String>,
-	/// The descriptor provenance of successful opens and descriptor reads, by file record.
-	pub(crate) descriptors: BTreeMap<String, BTreeSet<Option<Descriptor>>>,
+	/// Cache evidence from successful calls, by file record.
+	pub(crate) evidence: BTreeMap<String, BTreeSet<Evidence>>,
 	/// Whether any pass left an incomplete cache-only trace.
-	pub(crate) descriptors_partial: bool,
+	pub(crate) cache_partial: bool,
 	/// Each stack seen at a possible cgroup quota probe, encoded as executable-relative addresses.
 	pub quota_callers: BTreeMap<String, BTreeSet<Option<String>>>,
 	/// Callers that read the process's cgroup membership, kept out of the reported file inputs.
@@ -160,26 +165,28 @@ fn unescape(field: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Reads the cache-only sidecar. A partial or malformed sidecar cannot validate reuse.
-fn descriptors(text: &str) -> Option<Descriptors<'_>> {
-	let mut out = Descriptors::new();
+fn evidence(text: &str) -> Option<BTreeMap<&str, BTreeSet<Evidence>>> {
+	let mut out = BTreeMap::<_, BTreeSet<_>>::new();
 	for line in text.strip_suffix("end\n")?.lines() {
 		let (record, value) = line.split_once('\t')?;
-		let descriptor = if value.is_empty() {
-			None
+		let evidence = if matches!(value, "d" | "s ") {
+			Evidence::Unverified
+		} else if let Some(stat) = value.strip_prefix("s ") {
+			Evidence::Stat(unescape(stat).ok()?)
 		} else {
-			let mut fields = value.splitn(4, ' ');
+			let mut fields = value.strip_prefix("d ")?.splitn(4, ' ');
 			let inode = u64::from_str_radix(fields.next()?, 16).ok()?;
 			let device = u64::from_str_radix(fields.next()?, 16).ok()?;
 			let mount = u64::from_str_radix(fields.next()?, 16).ok()?;
 			let path = PathBuf::from(OsString::from_vec(unescape(fields.next()?).ok()?));
-			Some(Descriptor {
+			Evidence::Descriptor(Descriptor {
 				path,
 				inode,
 				device,
 				mount,
 			})
 		};
-		out.entry(record).or_default().insert(descriptor);
+		out.entry(record).or_default().insert(evidence);
 	}
 	Some(out)
 }
@@ -187,9 +194,9 @@ fn descriptors(text: &str) -> Option<Descriptors<'_>> {
 impl Trace {
 	/// Adds what one process's trace, `text`, recorded.
 	fn parse(&mut self, text: &str, cache: Option<&str>) -> Result<(), String> {
-		let descriptors = cache.and_then(descriptors);
-		self.descriptors_partial |= cache.is_some() && descriptors.is_none();
-		let descriptors = descriptors.unwrap_or_default();
+		let evidence = cache.and_then(evidence);
+		self.cache_partial |= cache.is_some() && evidence.is_none();
+		let evidence = evidence.unwrap_or_default();
 		let mut ended = false;
 		for line in text.lines() {
 			match line {
@@ -292,12 +299,12 @@ impl Trace {
 				if flags != 0 || replay {
 					entry += &format!(" flags={flags:#x}");
 				}
-				if result == "0" && Entry::uses_descriptor(call, flags) {
-					let observed = self.descriptors.entry(entry.clone()).or_default();
-					match descriptors.get(line) {
+				if result == "0" && (Entry::uses_descriptor(call, flags) || Entry::pathname_stat(call, flags)) {
+					let observed = self.evidence.entry(entry.clone()).or_default();
+					match evidence.get(line) {
 						Some(values) => observed.extend(values.iter().cloned()),
 						None => {
-							observed.insert(None);
+							observed.insert(Evidence::Unverified);
 						}
 					}
 				}
@@ -331,7 +338,7 @@ impl Trace {
 			};
 			let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
 			let mut one = Self::default();
-			let cache = match std::fs::read_to_string(dir.join(format!("descriptors.{pid}"))) {
+			let cache = match std::fs::read_to_string(dir.join(format!("cache.{pid}"))) {
 				Ok(text) => Some(text),
 				Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
 				Err(_) => Some(String::new()),
@@ -383,9 +390,9 @@ impl Trace {
 				.extend(values.iter().cloned());
 		}
 		self.files.extend(other.files.iter().cloned());
-		self.descriptors_partial |= other.descriptors_partial;
-		for (entry, targets) in &other.descriptors {
-			self.descriptors
+		self.cache_partial |= other.cache_partial;
+		for (entry, targets) in &other.evidence {
+			self.evidence
 				.entry(entry.clone())
 				.or_default()
 				.extend(targets.iter().cloned());
@@ -822,9 +829,9 @@ mod tests {
 				 window\n\
 				 end\n",
 				Some(
-					"setup open 0 524288 /work/fixtures/a\\x20b.bin\t123 456 000000000000abcd /work/real\\x20file\n\
-					 setup fopen 0 0 /work/conf r\t234 567 000000000000cdef /work/real-conf\n\
-					 setup fopen 0 0 /work/conf r\t\n\
+					"setup open 0 524288 /work/fixtures/a\\x20b.bin\td 123 456 000000000000abcd /work/real\\x20file\n\
+					 setup fopen 0 0 /work/conf r\td 234 567 000000000000cdef /work/real-conf\n\
+					 setup fopen 0 0 /work/conf r\td\n\
 					 end\n",
 				),
 			)
@@ -849,8 +856,8 @@ mod tests {
 		assert_eq!(trace.first["RUST_LOG"], BTreeSet::from([None]));
 		assert!(!trace.first.contains_key("LD_PRELOAD"));
 		assert_eq!(
-			trace.descriptors["open 0 /work/fixtures/a b.bin flags=0x80000"],
-			BTreeSet::from([Some(Descriptor {
+			trace.evidence["open 0 /work/fixtures/a b.bin flags=0x80000"],
+			BTreeSet::from([Evidence::Descriptor(Descriptor {
 				path: PathBuf::from("/work/real file"),
 				inode: 0x123,
 				device: 0x456,
@@ -858,10 +865,10 @@ mod tests {
 			})]),
 		);
 		assert_eq!(
-			trace.descriptors["fopen 0 /work/conf mode=r"],
+			trace.evidence["fopen 0 /work/conf mode=r"],
 			BTreeSet::from([
-				None,
-				Some(Descriptor {
+				Evidence::Unverified,
+				Evidence::Descriptor(Descriptor {
 					path: PathBuf::from("/work/real-conf"),
 					inode: 0x234,
 					device: 0x567,

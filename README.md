@@ -405,15 +405,17 @@ changed` or `the variable X changed`. A result depends on:
   and empty-path stats on the process's current directory trigger a fresh measurement.
 
 Regular file and symlink stats compare their metadata except access time, including the inode,
-link count, change time, and extended `statx` fields. Directory stats compare identity and
-permissions. Device node stats also compare the device number, so ordinary terminal I/O preserves
-cache hits.
+link count, and change time. Legacy directory and device stats compare identity and permissions,
+including the device number. Directory and device `statx` calls also compare the requested
+non-atime fields and their availability, including mount IDs. A permission-only query can still
+reuse a count after unrelated directory writes or terminal I/O.
 
 Successful opens and descriptor stats must still match the path, device, inode, and mount of the
 benchmark's descriptor. Unique mount IDs require Linux 6.8 or newer and scope reuse to the
 current boot. Rust's CPU quota probe can reuse counts across scopes with matching quota bytes and
 file size, which Rust uses to reserve its read buffer.
-If descriptor provenance cannot be verified or fills its own storage, swole measures fresh and
+Before keeping a count, swole also checks that pathname stats replay the metadata returned to
+setup. If the cache-only trace fills or the evidence cannot be verified, swole measures fresh and
 keeps the full measurement trace.
 
 What swole cannot observe again is never kept: a path opened for writing, the contents of a device
