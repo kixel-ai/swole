@@ -102,9 +102,17 @@ fn guarded(dir: &Path) -> Result<PathBuf, String> {
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
 	let user = user_sid().map_err(|e| format!("cannot read this account's SID: {e}"))?;
 	for (i, ancestor) in dir.ancestors().enumerate() {
+		let mut rights = WRITE_DAC | WRITE_OWNER | FILE_DELETE_CHILD | GENERIC_ALL;
 		// A volume's root cannot be renamed, so deleting it replaces nothing.
-		let root = ancestor.parent().is_none();
-		replaceable(ancestor, &user, root, i == 0).map_err(|e| {
+		if ancestor.parent().is_some() {
+			rights |= DELETE;
+		}
+		// Writing the data or attributes of the directory a capture directory is created in
+		// allows making it a mount point once it is empty. A directory holding another never is.
+		if i == 0 {
+			rights |= FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | GENERIC_WRITE;
+		}
+		replaceable(ancestor, &user, rights, false).map_err(|e| {
 			if i == 0 {
 				e
 			} else {
@@ -115,10 +123,21 @@ fn guarded(dir: &Path) -> Result<PathBuf, String> {
 	Ok(dir)
 }
 
-/// Fails if an account besides `user` and the trusted ones owns `dir` or may replace it, or,
-/// when it is the `leaf` a capture directory is created in, may make it a mount point, which
-/// writing its data or attributes allows once it is empty. A directory holding another never is.
-fn replaceable(dir: &Path, user: &str, root: bool, leaf: bool) -> Result<(), String> {
+/// Creates `dir` owner-only, or where it already is, fails unless no account besides this one
+/// and the system has any access to it or what it holds, so a directory swole keeps across runs
+/// in one other accounts may add to, as its cache in `TEMP`, stays this account's.
+pub(crate) fn kept_directory(dir: &Path) -> Result<(), String> {
+	match private_directory(dir) {
+		Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+		created => return created.map_err(|e| format!("cannot create {}: {e}", dir.display())),
+	}
+	let user = user_sid().map_err(|e| format!("cannot read this account's SID: {e}"))?;
+	replaceable(dir, &user, u32::MAX, true).map_err(|e| format!("{} is not this account's alone: {e}", dir.display()))
+}
+
+/// Fails if an account besides `user` and the trusted ones owns `dir` or holds any of `rights`
+/// on it, or with `inherited`, on what it holds.
+fn replaceable(dir: &Path, user: &str, rights: u32, inherited: bool) -> Result<(), String> {
 	let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
 	let mut owner: PSID = std::ptr::null_mut();
 	let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -156,13 +175,6 @@ fn replaceable(dir: &Path, user: &str, root: bool, leaf: bool) -> Result<(), Str
 				dir.display()
 			));
 		}
-		let mut rights = WRITE_DAC | WRITE_OWNER | FILE_DELETE_CHILD | GENERIC_ALL;
-		if !root {
-			rights |= DELETE;
-		}
-		if leaf {
-			rights |= FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | GENERIC_WRITE;
-		}
 		// SAFETY: the DACL is a valid ACL in the descriptor.
 		let count = unsafe { (*dacl).AceCount };
 		for index in 0..u32::from(count) {
@@ -177,7 +189,9 @@ fn replaceable(dir: &Path, user: &str, root: bool, leaf: bool) -> Result<(), Str
 			}
 			// SAFETY: every ACE starts with its header.
 			let header = unsafe { *(ace as *const ACE_HEADER) };
-			if u32::from(header.AceType) == ACCESS_DENIED_ACE_TYPE || header.AceFlags & INHERIT_ONLY_ACE as u8 != 0 {
+			if u32::from(header.AceType) == ACCESS_DENIED_ACE_TYPE
+				|| (!inherited && header.AceFlags & INHERIT_ONLY_ACE as u8 != 0)
+			{
 				continue;
 			}
 			if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE {
@@ -379,5 +393,31 @@ mod tests {
 		directory(&open, windows_sys::w!("D:NO_ACCESS_CONTROL")).unwrap();
 		let err = guarded(&open).unwrap_err();
 		assert!(err.contains("has no ACL"), "{err}");
+	}
+
+	#[test]
+	fn keeps_a_directory_no_other_account_reaches() {
+		let scratch = scratch();
+		let kept = scratch.0.join("kept");
+		kept_directory(&kept).unwrap();
+		// Its own, made on an earlier run.
+		kept_directory(&kept).unwrap();
+		// Made first under an ACL that lets another account read it.
+		let planted = scratch.0.join("planted");
+		directory(&planted, windows_sys::w!("D:P(A;OICI;FA;;;OW)(A;;FR;;;WD)")).unwrap();
+		let err = kept_directory(&planted).unwrap_err();
+		assert!(
+			err.contains("is not this account's alone") && err.contains("S-1-1-0"),
+			"{err}"
+		);
+		// Everyone may modify what it holds, though not it.
+		let inherited = scratch.0.join("inherited");
+		directory(
+			&inherited,
+			windows_sys::w!("D:P(A;OICI;FA;;;OW)(A;OICIIO;0x1301bf;;;WD)"),
+		)
+		.unwrap();
+		let err = kept_directory(&inherited).unwrap_err();
+		assert!(err.contains("S-1-1-0"), "{err}");
 	}
 }

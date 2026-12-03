@@ -817,17 +817,25 @@ pub(crate) fn cache() -> Result<PathBuf, String> {
 		.map(PathBuf::from)
 		.or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".cache")))
 	{
-		Some(cache) => cache,
+		Some(cache) => {
+			let cache = cache.join("swole");
+			std::fs::create_dir_all(&cache).map_err(|e| format!("cannot create {}: {e}", cache.display()))?;
+			cache
+		}
 		// An account run without a profile, as `runas /noprofile` does, may set none of them: the
-		// directory captures go in, its `TEMP` once only it and the system can replace that.
+		// directory captures go in, its `TEMP` once only it and the system can replace that, which
+		// other accounts may still add to, so the cache there is this account's alone.
 		#[cfg(windows)]
-		None => windows::capture_parent()
-			.map_err(|e| format!("none of XDG_CACHE_HOME, LOCALAPPDATA, or HOME is set, and {e}"))?,
+		None => {
+			let cache = windows::capture_parent()
+				.map_err(|e| format!("none of XDG_CACHE_HOME, LOCALAPPDATA, or HOME is set, and {e}"))?
+				.join("swole");
+			windows::kept_directory(&cache)?;
+			cache
+		}
 		#[cfg(not(windows))]
 		None => return Err("neither XDG_CACHE_HOME nor HOME is set, so swole's cache has nowhere to go".to_owned()),
-	}
-	.join("swole");
-	std::fs::create_dir_all(&cache).map_err(|e| format!("cannot create {}: {e}", cache.display()))?;
+	};
 	let canonical = cache
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", cache.display()))?;
