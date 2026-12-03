@@ -696,6 +696,8 @@ Timing includes time spent on syscalls, I/O, and contention.
 Beside each time, `bench` reports what the process used over its samples, from `getrusage` on
 Linux and macOS: user and system CPU time, minor and major page faults, and voluntary and
 involuntary context switches, each a call's share, and the process's peak resident memory.
+macOS reports minor faults as all faults less page-ins, read apart, so its count can fall between
+two reads; a side where it fell during any sample leaves minor faults out, and `bench` says so.
 On x86_64 Windows it reports user and kernel CPU time (normally accounted in 15.625 ms ticks),
 cycles charged to the process by Windows, total page faults, and the peak working set in bytes.
 Thread snapshots identify workers still live at a sample boundary. When no worker was observed,

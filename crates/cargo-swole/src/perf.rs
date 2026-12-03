@@ -1029,32 +1029,57 @@ pub fn threads(stdout: &str) -> std::collections::BTreeSet<String> {
 		.collect()
 }
 
+const MINOR_FAULTS: &str = "minor faults";
+const MAJOR_FAULTS: &str = "major faults";
+
 /// What a process used over a benchmark's calls, or a sample's, as `getrusage` accounts it.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Usage {
 	pub user_ns: u64,
 	pub system_ns: u64,
 	/// The process's peak resident memory, in bytes.
 	pub max_rss: u64,
 	pub windows: Option<(u64, u64)>,
-	pub minor_faults: u64,
+	/// Unknown where macOS's count fell during a window.
+	pub minor_faults: Option<u64>,
 	pub major_faults: u64,
 	pub voluntary_switches: u64,
 	pub involuntary_switches: u64,
 }
 
+impl Default for Usage {
+	fn default() -> Self {
+		Self {
+			user_ns: 0,
+			system_ns: 0,
+			max_rss: 0,
+			windows: None,
+			minor_faults: Some(0),
+			major_faults: 0,
+			voluntary_switches: 0,
+			involuntary_switches: 0,
+		}
+	}
+}
+
 impl Usage {
 	/// The usage a harness target prints after [`RUSAGE`].
 	pub fn parse(fields: &str) -> Result<Self, String> {
+		let unprinted = || format!("a harness target printed {RUSAGE}{fields}, which no harness prints");
 		let windows = fields.strip_prefix("windows ");
-		let values: Vec<u64> = windows
+		// The fourth of seven, minor faults, is `-` where macOS's count fell.
+		let values: Vec<Option<u64>> = windows
 			.unwrap_or(fields)
 			.split(' ')
-			.map(str::parse)
+			.enumerate()
+			.map(|(i, field)| match field {
+				"-" if windows.is_none() && i == 3 => Ok(None),
+				field => field.parse().map(Some),
+			})
 			.collect::<Result<_, _>>()
-			.map_err(|_| format!("a harness target printed {RUSAGE}{fields}, which no harness prints"))?;
+			.map_err(|_| unprinted())?;
 		if windows.is_some() {
-			let [user_ns, system_ns, max_rss, faults, cycles] = values[..] else {
+			let [Some(user_ns), Some(system_ns), Some(max_rss), Some(faults), Some(cycles)] = values[..] else {
 				return Err(format!("invalid Windows process usage: {fields}"));
 			};
 			return Ok(Self {
@@ -1066,18 +1091,16 @@ impl Usage {
 			});
 		}
 		let [
-			user_ns,
-			system_ns,
-			max_rss,
+			Some(user_ns),
+			Some(system_ns),
+			Some(max_rss),
 			minor_faults,
-			major_faults,
-			voluntary_switches,
-			involuntary_switches,
+			Some(major_faults),
+			Some(voluntary_switches),
+			Some(involuntary_switches),
 		] = values[..]
 		else {
-			return Err(format!(
-				"a harness target printed {RUSAGE}{fields}, which no harness prints"
-			));
+			return Err(unprinted());
 		};
 		Ok(Self {
 			windows: None,
@@ -1101,7 +1124,7 @@ impl Usage {
 		self.user_ns += other.user_ns;
 		self.system_ns += other.system_ns;
 		self.max_rss = self.max_rss.max(other.max_rss);
-		self.minor_faults += other.minor_faults;
+		self.minor_faults = self.minor_faults.zip(other.minor_faults).map(|(total, faults)| total + faults);
 		self.major_faults += other.major_faults;
 		self.voluntary_switches += other.voluntary_switches;
 		self.involuntary_switches += other.involuntary_switches;
@@ -1119,15 +1142,25 @@ impl Usage {
 				crate::Measure::new("process cycles", per(cycles), "cycles"),
 			];
 		}
-		vec![
-			crate::Measure::new("user time", per(self.user_ns), "ns"),
-			crate::Measure::new("system time", per(self.system_ns), "ns"),
-			crate::Measure::new("max RSS", self.max_rss as f64, "bytes"),
-			crate::Measure::new("minor faults", per(self.minor_faults), "faults"),
-			crate::Measure::new("major faults", per(self.major_faults), "faults"),
-			crate::Measure::new("voluntary switches", per(self.voluntary_switches), "switches"),
-			crate::Measure::new("involuntary switches", per(self.involuntary_switches), "switches"),
+		[
+			Some(crate::Measure::new("user time", per(self.user_ns), "ns")),
+			Some(crate::Measure::new("system time", per(self.system_ns), "ns")),
+			Some(crate::Measure::new("max RSS", self.max_rss as f64, "bytes")),
+			self.minor_faults
+				.map(|faults| crate::Measure::new(MINOR_FAULTS, per(faults), "faults")),
+			Some(crate::Measure::new(MAJOR_FAULTS, per(self.major_faults), "faults")),
+			Some(crate::Measure::new("voluntary switches", per(self.voluntary_switches), "switches")),
+			Some(crate::Measure::new("involuntary switches", per(self.involuntary_switches), "switches")),
 		]
+		.into_iter()
+		.flatten()
+		.collect()
+	}
+
+	/// Whether `measures`, which [`Usage::measures`] gave, leave out minor faults for a count that fell.
+	pub fn left_out_minor_faults(measures: &[crate::Measure]) -> bool {
+		let has = |name| measures.iter().any(|measure| measure.name == name);
+		has(MAJOR_FAULTS) && !has(MINOR_FAULTS)
 	}
 }
 
@@ -1788,6 +1821,33 @@ mod tests {
 	}
 
 	#[test]
+	fn reads_each_usage_a_harness_prints() {
+		let unix = Usage::parse("1 2 3 - 5 6 7").unwrap();
+		assert_eq!((unix.user_ns, unix.minor_faults, unix.major_faults), (1, None, 5));
+		let names: Vec<_> = unix.measures(1).into_iter().map(|measure| measure.name).collect();
+		assert!(!names.iter().any(|name| name == MINOR_FAULTS), "{names:?}");
+		assert!(Usage::left_out_minor_faults(&unix.measures(1)));
+		let mut total = Usage::parse("1 2 3 4 5 6 7").unwrap();
+		assert!(!Usage::left_out_minor_faults(&total.measures(1)));
+		total.add(&unix);
+		assert_eq!(total.minor_faults, None);
+		let windows = Usage::parse("windows 1 2 3 4 5").unwrap();
+		assert_eq!((windows.max_rss, windows.windows), (3, Some((4, 5))));
+		assert!(!Usage::left_out_minor_faults(&windows.measures(1)));
+		// Only a Unix record's minor faults may be unknown, and each record has its own arity.
+		for fields in [
+			"windows 1 2 3 4",
+			"windows 1 2 3 4 5 6",
+			"windows 1 2 3 - 5",
+			"1 2 3 4 5 6",
+			"1 2 - 4 5 6 7",
+			"1 2 3 4 5 6 7 8",
+		] {
+			assert!(Usage::parse(fields).is_err(), "{fields}");
+		}
+	}
+
+	#[test]
 	fn reads_what_a_harness_counted() {
 		let out = "swole libc glibc 2.44 (build-id 133180439d23)\nswole threaded a.rs::g\nswole rusage 1 2 3 4 5 6 7\nswole counted 4096 9 a.rs::f[1 2]\n\
 		           swole ran a.rs::f[1 2]\nown output\nswole calls 3 a.rs::g\nswole counted 12 0 a.rs::g\n";
@@ -1796,7 +1856,7 @@ mod tests {
 			system_ns: 2,
 			max_rss: 3,
 			windows: None,
-			minor_faults: 4,
+			minor_faults: Some(4),
 			major_faults: 5,
 			voluntary_switches: 6,
 			involuntary_switches: 7,

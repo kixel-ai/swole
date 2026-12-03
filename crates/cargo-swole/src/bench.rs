@@ -455,6 +455,12 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					measures.extend(allocs);
 				}
 				if let Some(used) = &used[i] {
+					if perf::Usage::left_out_minor_faults(used) {
+						eprintln!(
+							"swole: {name} ({}): minor faults left out, since macOS's count fell during a sample",
+							side.name()
+						);
+					}
 					measures.extend(used.iter().cloned());
 				}
 				// On the CPUs the times took, while the run still holds them.
@@ -2323,6 +2329,29 @@ mod tests {
 		);
 		// Off Windows, a backslash is part of the name.
 		assert!(select(names, Some(&set(&[r"benches\a.rs::f"])), str::to_owned).is_err());
+	}
+
+	#[test]
+	fn leaves_out_minor_faults_a_sample_lost_count_of() {
+		let sample = |minor_faults| Sample {
+			nanos: 1,
+			wall: Duration::from_millis(1),
+			usage: Some(perf::Usage {
+				minor_faults,
+				..Default::default()
+			}),
+			window: None,
+			recorded: Vec::new(),
+		};
+		let names = |samples: &[Sample]| -> Vec<String> {
+			usage(samples.iter(), 1).unwrap().into_iter().map(|m| m.name).collect()
+		};
+		assert!(names(&[sample(Some(2)), sample(Some(4))]).contains(&"minor faults".to_owned()));
+		let names = names(&[sample(Some(2)), sample(None)]);
+		assert!(!names.contains(&"minor faults".to_owned()), "{names:?}");
+		// Every other measure stays.
+		assert!(names.contains(&"major faults".to_owned()), "{names:?}");
+		assert!(names.contains(&"user time".to_owned()), "{names:?}");
 	}
 
 	#[test]

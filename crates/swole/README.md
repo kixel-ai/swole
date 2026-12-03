@@ -202,8 +202,8 @@ each iteration count a line of stdin holds. Before the first sample, it prints `
 if throughput is declared and `swole timer own <name>` if the benchmark times itself. It prints
 `swole sample <nanoseconds>` on a
 line of its own after each, until stdin ends; on 64-bit Unix, after a `swole rusage` line of what the process
-used over the sample: user and system CPU nanoseconds, peak resident bytes, minor and major page
-faults, and voluntary and involuntary context switches, and, when one clock times the whole
+used over the sample: user and system CPU nanoseconds, peak resident bytes, minor (`-` where
+macOS's count fell during the sample, so how many it took is unknown) and major page faults, and voluntary and involuntary context switches, and, when one clock times the whole
 sample, with no step, setup, or drop between calls, a `swole wall <nanoseconds>` line of the wall
 clock that covers, and a `swole recorded` line of each counter's total over the sample's calls that added to it.
 swole drives it so, and reads a
