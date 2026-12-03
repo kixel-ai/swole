@@ -470,19 +470,147 @@ impl Job {
 
 	/// A new command that launches the job as its own does, so a job can run more than once.
 	pub(crate) fn command(&self) -> Command {
-		let mut command = Command::new(self.command.get_program());
-		command.args(self.command.get_args());
-		for (key, value) in self.command.get_envs() {
-			match value {
-				Some(value) => command.env(key, value),
-				None => command.env_remove(key),
-			};
-		}
-		if let Some(dir) = self.command.get_current_dir() {
-			command.current_dir(dir);
-		}
-		command
+		relaunch(&self.command, self.command.get_program())
 	}
+}
+
+/// A new command that launches `program` with `command`'s arguments, environment, and directory.
+fn relaunch(command: &Command, program: &OsStr) -> Command {
+	let mut new = Command::new(program);
+	new.args(command.get_args());
+	for (key, value) in command.get_envs() {
+		match value {
+			Some(value) => new.env(key, value),
+			None => new.env_remove(key),
+		};
+	}
+	if let Some(dir) = command.get_current_dir() {
+		new.current_dir(dir);
+	}
+	new
+}
+
+/// A `sim` job's executable as it launches: a hardlink to it, or a copy where one cannot link, at a
+/// path of one length wherever the executable is, since its path, as `argv[0]` and `AT_EXECFN`,
+/// sits on the initial stack, and a program copies `argv[0]` to its heap, where a longer one can
+/// take another size class. Not a symlink, since `/proc/self/exe` and `/proc/self/maps` would
+/// still name the real path, and glibc reads the latter into a heap buffer as it starts a Rust
+/// program's main thread, moving every address after it with the checkout's length. Under
+/// `/tmp`, whose path, unlike `$TMPDIR`'s, is the same on every host, and whose reads
+/// [`inputs`] counts as the launch's. Named as the executable is, which a multi-call program such
+/// as `sh` reads. Removed when dropped.
+pub(crate) struct Launch {
+	dir: PathBuf,
+	path: PathBuf,
+}
+
+impl Launch {
+	/// Links or copies the program `command` launches, found on its `PATH` as `exec` would find it.
+	pub(crate) fn new(command: &Command) -> Result<Self, String> {
+		use std::os::unix::fs::DirBuilderExt;
+		static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+		let program = executable(command)?;
+		let name = program
+			.file_name()
+			.ok_or_else(|| format!("{} names no file", program.display()))?;
+		// Linking a symlink, such as Debian's `sh` to `dash`, would link the symlink itself,
+		// whose relative target then names a file beside the link that does not exist.
+		let target =
+			std::fs::canonicalize(&program).map_err(|e| format!("cannot resolve {}: {e}", program.display()))?;
+		noexec()?;
+		loop {
+			let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			// A pid fits in 8 hex digits, so every link's path is as long.
+			let dir = PathBuf::from(format!("/tmp/swole-{:08x}{n:08x}", std::process::id()));
+			match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+				Ok(()) => {}
+				// Another run's, or one a crashed run left.
+				Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+				Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
+			}
+			let launch = Self {
+				path: dir.join(name),
+				dir,
+			};
+			match std::fs::hard_link(&target, &launch.path) {
+				Ok(()) => {}
+				// `/tmp` on another filesystem, or a file another user owns under
+				// `fs.protected_hardlinks`, such as a Nix store's `sh`.
+				Err(e)
+					if matches!(
+						e.kind(),
+						std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::PermissionDenied
+					) =>
+				{
+					std::fs::copy(&target, &launch.path)
+						.map_err(|e| format!("cannot copy {} to {}: {e}", target.display(), launch.path.display()))?;
+				}
+				Err(e) => {
+					return Err(format!(
+						"cannot link {} to {}: {e}",
+						launch.path.display(),
+						target.display()
+					));
+				}
+			}
+			return Ok(launch);
+		}
+	}
+
+	/// `command`, launched through the link or copy. Keeps no `pre_exec` hook `command` has, so
+	/// build it before adding one.
+	pub(crate) fn command(&self, command: &Command) -> Command {
+		relaunch(command, self.path.as_os_str())
+	}
+}
+
+impl Drop for Launch {
+	fn drop(&mut self) {
+		let _ = std::fs::remove_file(&self.path);
+		let _ = std::fs::remove_dir(&self.dir);
+	}
+}
+
+/// Fails when `/tmp` is mounted `noexec`, where no executable [`Launch`] places there can run.
+fn noexec() -> Result<(), String> {
+	#[cfg(target_os = "linux")]
+	{
+		let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+		// SAFETY: the path is a NUL-terminated literal and `stat` is written before it is read.
+		if unsafe { libc::statvfs(c"/tmp".as_ptr(), stat.as_mut_ptr()) } != 0 {
+			return Err(format!("cannot stat /tmp: {}", std::io::Error::last_os_error()));
+		}
+		// SAFETY: statvfs returned 0, so it filled `stat`.
+		if unsafe { stat.assume_init() }.f_flag & libc::ST_NOEXEC != 0 {
+			return Err(
+				"/tmp is mounted noexec, and `sim` launches each benchmark from there so its path is as long on every checkout".to_owned(),
+			);
+		}
+	}
+	Ok(())
+}
+
+/// The absolute path of the executable `command` launches: its program, beside its directory
+/// when relative, or the first executable of that name on its `PATH` when a bare name.
+fn executable(command: &Command) -> Result<PathBuf, String> {
+	use std::os::unix::fs::PermissionsExt;
+	let program = Path::new(command.get_program());
+	let cwd = match command.get_current_dir() {
+		Some(dir) => dir.to_owned(),
+		None => std::env::current_dir().map_err(|e| format!("cannot read the working directory: {e}"))?,
+	};
+	if program.components().count() > 1 || program.is_absolute() {
+		return Ok(cwd.join(program));
+	}
+	let path = match command.get_envs().find(|(key, _)| *key == "PATH") {
+		Some((_, path)) => path.map(OsStr::to_owned),
+		None => std::env::var_os("PATH"),
+	}
+	.unwrap_or_default();
+	std::env::split_paths(&path)
+		.map(|dir| cwd.join(dir).join(program))
+		.find(|file| std::fs::metadata(file).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0))
+		.ok_or_else(|| format!("cannot find {} on PATH", program.display()))
 }
 
 /// One measure of a benchmark beside its headline, in its unit.
@@ -1521,6 +1649,7 @@ fn run(
 							let pass = heap::Pass {
 								library: heap,
 								padded: true,
+								linked: matches!(counter.kind, CounterKind::Valgrind(_)),
 								cpus: match &counter.kind {
 									CounterKind::Perf { pmu, .. } => Some(&pmu.cpus),
 									CounterKind::Valgrind(_) => None,
@@ -1896,6 +2025,8 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump) -> Result<Profil
 		.env_remove(perf::COUNTERS)
 		.env_remove(perf::INHERIT)
 		.env_remove(perf::ITERATIONS);
+	let launch = Launch::new(&command).map_err(|err| format!("{label}: {err}"))?;
+	let command = launch.command(&command);
 	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	let file = |name: &str| {
 		std::fs::File::create(dir.join(name)).map_err(|e| format!("cannot create {}: {e}", dir.join(name).display()))
@@ -2166,6 +2297,57 @@ mod tests {
 		assert_eq!(short.len(), 1 + PADS);
 		let mut huge = env(&[("BIG", &"x".repeat(LAUNCH))]);
 		assert!(pad(&mut huge, &[OsStr::new("/a/bench")]).is_err());
+	}
+
+	#[test]
+	fn launches_every_executable_through_one_length_of_path() {
+		use std::os::unix::fs::PermissionsExt;
+		let root = std::env::temp_dir().join(format!("swole-launch-test-{}", std::process::id()));
+		let short = root.join("a");
+		let long = root.join("a/much/longer/checkout/target/release/deps");
+		std::fs::create_dir_all(&long).unwrap();
+		let mut paths = Vec::new();
+		for dir in [&short, &long] {
+			let exe = dir.join("bench");
+			std::fs::write(&exe, "#!/bin/sh\nprintf %s \"$0\"\n").unwrap();
+			std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+			let mut relative = Command::new("./bench");
+			relative.current_dir(dir);
+			let mut searched = Command::new("bench");
+			searched.env("PATH", format!("/nonexistent:{}", dir.display()));
+			for command in [Command::new(&exe), relative, searched] {
+				let launch = Launch::new(&command).unwrap();
+				assert!(!std::fs::symlink_metadata(&launch.path).unwrap().is_symlink());
+				assert_eq!(std::fs::read(&launch.path).unwrap(), std::fs::read(&exe).unwrap());
+				assert_eq!(launch.path.file_name().unwrap(), "bench");
+				let out = launch.command(&command).output().unwrap();
+				assert_eq!(out.stdout, launch.path.as_os_str().as_encoded_bytes());
+				paths.push(launch.path.clone());
+				let dir = launch.dir.clone();
+				drop(launch);
+				assert!(!dir.exists());
+			}
+		}
+		assert!(paths.iter().all(|path| path.starts_with("/tmp")));
+		assert!(
+			paths
+				.iter()
+				.all(|path| path.as_os_str().len() == paths[0].as_os_str().len())
+		);
+		let link = short.join("linked");
+		std::os::unix::fs::symlink("bench", &link).unwrap();
+		let launch = Launch::new(&Command::new(&link)).unwrap();
+		assert_eq!(launch.path.file_name().unwrap(), "linked");
+		assert!(!std::fs::symlink_metadata(&launch.path).unwrap().is_symlink());
+		assert_eq!(
+			launch.command(&Command::new(&link)).output().unwrap().stdout,
+			launch.path.as_os_str().as_encoded_bytes()
+		);
+		drop(launch);
+		let mut missing = Command::new("bench");
+		missing.env("PATH", "/nonexistent");
+		assert!(Launch::new(&missing).is_err());
+		std::fs::remove_dir_all(&root).unwrap();
 	}
 
 	#[test]

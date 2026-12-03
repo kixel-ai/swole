@@ -2076,7 +2076,9 @@ fn executable(dir: &Path) -> PathBuf {
 
 /// Every mode builds the benchmarks the same way, and the build records the workspace as
 /// `${workspace}`: switching modes recompiles nothing, and two checkouts at paths of different
-/// lengths build the same binary and count the same, whatever the profile asks for debuginfo.
+/// lengths build the same binary and count the same, whatever the profile asks for debuginfo,
+/// though its executable's path, `argv[0]`, is longer in one, and a setup copies it to the heap,
+/// where it moves every address after it.
 #[test]
 fn builds_one_binary_for_every_mode_whatever_the_checkout_path() {
 	let (first, second) = (
@@ -2084,9 +2086,50 @@ fn builds_one_binary_for_every_mode_whatever_the_checkout_path() {
 		scratch("unified-with-a-much-longer-checkout-path"),
 	);
 	let mut counts = Vec::new();
+	let mut heads = Vec::new();
 	let mut fingerprints = Vec::new();
 	for dir in [&first, &second] {
 		checkout(dir);
+		std::fs::write(
+			dir.join("a/benches/x.rs"),
+			r#"
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, DefaultHasher};
+
+#[swole::bench]
+fn spin() -> u64 {
+	(0..1000u64).map(std::hint::black_box).sum()
+}
+
+fn program() -> String {
+	std::env::args().next().unwrap()
+}
+
+#[swole::bench(setup = program)]
+fn argv(program: &String) -> usize {
+	program.len()
+}
+
+fn boxes() -> (String, Vec<Box<u64>>) {
+	(program(), (0..64).map(Box::new).collect())
+}
+
+/// Probes a map keyed by its boxes' addresses, which lie after `argv[0]`'s copy.
+#[swole::bench(setup = boxes)]
+fn addresses(input: &(String, Vec<Box<u64>>)) -> u64 {
+	let mut map: HashMap<usize, u64, BuildHasherDefault<DefaultHasher>> = HashMap::default();
+	for value in &input.1 {
+		map.insert(&raw const **value as usize, **value);
+	}
+	map.iter().fold(0, |sum, (key, value)| sum.wrapping_mul(31) ^ (*key as u64 >> 4) ^ value)
+}
+
+fn main() {
+	swole::main();
+}
+"#,
+		)
+		.unwrap();
 		let metrics = dir.join("metrics.json");
 		let report = dir.join("report.json");
 		let out = swole(
@@ -2106,7 +2149,15 @@ fn builds_one_binary_for_every_mode_whatever_the_checkout_path() {
 		let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
 		assert!(report["fingerprint"].is_string());
 		fingerprints.push(report["fingerprint"].clone());
+		let head = |name: &str| report["benchmarks"][format!("a/benches/x.rs::{name}")]["head"].clone();
+		let argv = head("argv");
+		assert!(
+			argv["setup_bytes"]["value"].as_i64().is_some_and(|bytes| bytes > 0),
+			"{argv}"
+		);
+		heads.push([head("spin"), argv, head("addresses")]);
 	}
+	assert_eq!(heads[0], heads[1]);
 	assert_eq!(counts[0], counts[1]);
 	assert_eq!(fingerprints[0], fingerprints[1]);
 	assert_eq!(
@@ -2332,6 +2383,20 @@ fn reuse_line(err: &str) -> &str {
 
 #[test]
 fn reuses_a_count_until_an_input_it_depends_on_moves() {
+	use std::os::unix::fs::PermissionsExt;
+
+	// Resolve true outside the traced fixture, whose cleared child needs an absolute path.
+	let path = std::env::var_os("PATH").expect("the test driver needs PATH");
+	let true_path = std::env::split_paths(&path)
+		.map(|dir| dir.join("true"))
+		.find(|file| {
+			file.metadata()
+				.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+		})
+		.expect("the test driver needs an executable true on PATH");
+	let true_path = std::path::absolute(true_path).expect("resolve true to an absolute path");
+	let true_path = true_path.to_str().expect("true's path must be UTF-8");
+
 	let repo = scratch("reuse");
 	let cache = scratch("reuse-cache");
 	reader(&repo);
@@ -2340,7 +2405,9 @@ fn reuses_a_count_until_an_input_it_depends_on_moves() {
 	std::fs::write(&manifest, text + "\n[[bench]]\nname = \"more\"\nharness = false\n").unwrap();
 	std::fs::write(
 		repo.join("a/benches/more.rs"),
-		r#"fn missing() -> bool {
+		r#"const TRUE: &str = TRUE_PATH;
+
+fn missing() -> bool {
 	std::path::Path::new("absent.bin").exists()
 }
 
@@ -2386,7 +2453,7 @@ fn heap_read(read: &bool) -> bool {
 }
 
 fn child() -> bool {
-	std::process::Command::new("true").status().unwrap().success()
+	std::process::Command::new(TRUE).status().unwrap().success()
 }
 
 #[swole::bench(setup = child)]
@@ -2395,7 +2462,9 @@ fn spawned(ok: &bool) -> bool {
 }
 
 fn cleared() -> bool {
-	std::process::Command::new("true").env_clear().status().unwrap().success()
+	let ok = std::process::Command::new(TRUE).env_clear().status().unwrap().success();
+	assert!(ok, "the untraced child failed");
+	ok
 }
 
 #[swole::bench(setup = cleared)]
@@ -2426,13 +2495,14 @@ fn main() {
 			Ok("without-window") => {
 				use std::os::unix::process::CommandExt;
 				std::io::Write::flush(&mut std::io::stdout()).unwrap();
-				panic!("{}", std::process::Command::new("true").exec());
+				panic!("{}", std::process::Command::new(TRUE).exec());
 			}
 			_ => {}
 		}
 	}
 }
-"#,
+"#
+		.replace("TRUE_PATH", &format!("{true_path:?}")),
 	)
 	.unwrap();
 	let size = repo.join("a/heap-size.txt");
@@ -2674,4 +2744,61 @@ fn a_compare_keeps_each_sides_results_apart() {
 	let (warm, err) = compare();
 	assert_eq!(err.matches("swole: reused 3 of 3").count(), 2, "{err}");
 	assert_eq!(warm, cold);
+}
+
+#[test]
+fn a_sim_compare_reuses_the_other_sides_count_when_nothing_it_read_differs() {
+	let repo = scratch("reuse-peer");
+	let cache = scratch("reuse-peer-cache");
+	reader(&repo);
+	git(&repo, &["init", "--quiet"]);
+	git(&repo, &["add", "-A"]);
+	git(&repo, &["commit", "--quiet", "-m", "base"]);
+	// Only documentation differs, so each benchmark's executable and inputs are the base's.
+	std::fs::write(repo.join("NOTES.md"), "notes\n").unwrap();
+	let compare = |args: &[&str]| {
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(["sim", "HEAD"])
+			.args(args)
+			.args(["--", "--bench", "e"])
+			.current_dir(&repo)
+			.env("XDG_CACHE_HOME", &cache)
+			.env(
+				"CARGO_TARGET_DIR",
+				Path::new(env!("CARGO_TARGET_TMPDIR")).join("reuse-peer-target"),
+			)
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("ENVFP_ARGS")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.output()
+			.unwrap();
+		let err = String::from_utf8(out.stderr).unwrap();
+		assert!(out.status.success(), "{err}");
+		// The base's line, then the working tree's.
+		let sides: Vec<String> = err
+			.lines()
+			.filter_map(|line| line.strip_prefix("swole: reused "))
+			.map(|line| line.split(" benchmark").next().unwrap().to_owned())
+			.collect();
+		(out.stdout, sides, err)
+	};
+	let (fresh, sides, err) = compare(&["--no-cache"]);
+	assert!(sides.is_empty(), "{err}");
+	// On an empty cache the base counts under Valgrind and the working tree reuses each count.
+	let (cold, sides, err) = compare(&[]);
+	assert_eq!(sides, ["0 of 3", "3 of 3"], "{err}");
+	assert!(err.contains("3 (no kept result)"), "{err}");
+	assert_eq!(cold, fresh);
+	// A setup fixture that differs, which no build reads, counts its benchmark again at the head
+	// alone, and leaves the base's record as it was.
+	std::fs::write(repo.join("a/fixture.bin"), [8u8; 64]).unwrap();
+	let (_, sides, err) = compare(&[]);
+	assert_eq!(sides, ["3 of 3", "2 of 3"], "{err}");
+	assert!(
+		err.contains("fixture.bin changed since the other side counted"),
+		"{err}"
+	);
+	// Each side keeps its own record, so comparing the two revisions again counts nothing.
+	let (_, sides, err) = compare(&[]);
+	assert_eq!(sides, ["3 of 3", "3 of 3"], "{err}");
 }
