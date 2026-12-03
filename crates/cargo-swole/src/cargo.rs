@@ -1687,6 +1687,73 @@ mod tests {
 	}
 
 	#[test]
+	fn adds_rustflags_to_the_source_cargo_reads() {
+		let scratch = Scratch::create().unwrap();
+		let root = &scratch.0;
+		std::fs::create_dir_all(root.join(".cargo")).unwrap();
+		let home = root.join("home");
+		std::fs::create_dir_all(&home).unwrap();
+		let config = root.join(".cargo/config.toml");
+		let flags = ["--remap-path-prefix=/w=${workspace}".to_owned()];
+		let added = |env: &[(&str, &str)]| {
+			let mut env: BTreeMap<String, String> =
+				env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+			env.insert("CARGO_HOME".to_owned(), home.to_str().unwrap().to_owned());
+			let mut cargo = Command::new("cargo");
+			let restore = add_rustflags(&mut cargo, root, &[], &env, &flags)?;
+			let args: Vec<String> = cargo.get_args().map(|arg| arg.to_str().unwrap().to_owned()).collect();
+			let encoded = cargo
+				.get_envs()
+				.find(|(name, _)| *name == "CARGO_ENCODED_RUSTFLAGS")
+				.and_then(|(_, value)| value.map(|value| value.to_str().unwrap().to_owned()));
+			assert_eq!(restore, encoded);
+			Ok::<_, String>((args, encoded))
+		};
+		let remap = r#"["--remap-path-prefix=/w=${workspace}"]"#;
+		// The environment's rustflags win, and keep their own.
+		let (args, encoded) = added(&[("RUSTFLAGS", "-Copt-level=1  -Cdebuginfo=0")]).unwrap();
+		assert!(args.is_empty());
+		assert_eq!(
+			encoded.unwrap(),
+			"-Copt-level=1\x1f-Cdebuginfo=0\x1f--remap-path-prefix=/w=${workspace}"
+		);
+		let (_, encoded) = added(&[("CARGO_ENCODED_RUSTFLAGS", "@args\x1f-a b"), ("RUSTFLAGS", "-x")]).unwrap();
+		assert_eq!(encoded.unwrap(), "@args\x1f-a b\x1f--remap-path-prefix=/w=${workspace}");
+		// Nothing configured, or `build.rustflags` as a list: Cargo merges the `--config`'s list.
+		assert_eq!(
+			added(&[]).unwrap(),
+			(vec!["--config".to_owned(), format!("build.rustflags={remap}")], None)
+		);
+		std::fs::write(&config, "[build]\nrustflags = [\"-a\"]\n").unwrap();
+		assert_eq!(added(&[]).unwrap().0[1], format!("build.rustflags={remap}"));
+		// A target's own key would shadow `build.rustflags`; a `cfg` key that every target matches
+		// joins whichever target keys do.
+		std::fs::write(&config, "[target.'cfg(unix)']\nrustflags = [\"-a\"]\n").unwrap();
+		assert_eq!(
+			added(&[]).unwrap().0[1],
+			format!("target.'cfg(all())'.rustflags={remap}")
+		);
+		assert!(
+			added(&[("CARGO_BUILD_RUSTFLAGS", "-b")])
+				.unwrap_err()
+				.contains("--no-cache")
+		);
+		// Which one a target reads, a string list, and both at once are refused.
+		for text in [
+			"[build]\nrustflags = \"-a\"\n",
+			"[build]\nrustflags = [\"-a\"]\n[target.x86_64-unknown-linux-gnu]\nrustflags = [\"-b\"]\n",
+		] {
+			std::fs::write(&config, text).unwrap();
+			assert!(added(&[]).unwrap_err().contains("--no-cache"), "{text}");
+		}
+		std::fs::remove_file(&config).unwrap();
+		assert_eq!(
+			added(&[("CARGO_BUILD_RUSTFLAGS", "-b")]).unwrap().1.unwrap(),
+			"-b\x1f--remap-path-prefix=/w=${workspace}"
+		);
+	}
+
+	#[test]
 	fn finds_where_a_config_sets_a_runner() {
 		let scratch = Scratch::create().unwrap();
 		let root = &scratch.0;
