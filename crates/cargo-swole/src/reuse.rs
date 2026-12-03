@@ -926,6 +926,9 @@ impl Entry {
 				}
 				Err(e) => Ok(failed(&e)),
 			},
+			#[cfg(not(unix))]
+			Look::Metadata { .. } => Err("observing file metadata needs Unix".to_owned()),
+			#[cfg(unix)]
 			Look::Metadata { .. } => {
 				let kind = meta.file_type();
 				let mut seen = format!("{kind:?} {:o} {} {}", meta.mode(), meta.uid(), meta.gid());
