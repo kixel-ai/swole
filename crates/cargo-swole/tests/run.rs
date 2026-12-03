@@ -2974,7 +2974,11 @@ fn main() {
 
 	for name in ["statx", "legacy"] {
 		let (cold, err, _) = run(name, &[]);
-		assert!(err.contains("changed after setup read its metadata"), "{err}");
+		// The count and allocation passes saw different results for the same pathname.
+		assert!(
+			err.contains("cannot verify the metadata returned for") && err.contains(&format!("/{name}/input")),
+			"{err}"
+		);
 		let (updated, err, report) = run(name, &[]);
 		assert!(reuse_line(&err).starts_with("0 of 1"), "{err}");
 		assert_ne!(updated, cold);
