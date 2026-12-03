@@ -441,6 +441,8 @@ type Realpath = unsafe extern "C" fn(*const c_char, *mut c_char) -> *mut c_char;
 type Getcwd = unsafe extern "C" fn(*mut c_char, usize) -> *mut c_char;
 type Write = unsafe extern "C" fn(c_int, *const c_void, usize) -> isize;
 type Affinity = unsafe extern "C" fn(c_int, usize, *mut u64) -> c_int;
+type SetAffinity = unsafe extern "C" fn(c_int, usize, *const u8) -> c_int;
+type SetThreadAffinity = unsafe extern "C" fn(usize, usize, *const u8) -> c_int;
 type Close = unsafe extern "C" fn(c_int) -> c_int;
 type Fork = unsafe extern "C" fn() -> c_int;
 type PosixSpawn = unsafe extern "C" fn(
@@ -496,6 +498,8 @@ reals! {
 	real_getcwd = "getcwd": Getcwd;
 	real_write = "write": Write;
 	real_sched_getaffinity = "sched_getaffinity": Affinity;
+	real_sched_setaffinity = "sched_setaffinity": SetAffinity;
+	real_pthread_setaffinity_np = "pthread_setaffinity_np": SetThreadAffinity;
 	real_close = "close": Close;
 	real_fork = "fork": Fork;
 	real_posix_spawn = "posix_spawn": PosixSpawn;
@@ -782,6 +786,33 @@ pub unsafe extern "C" fn socket(domain: c_int, kind: c_int, protocol: c_int) -> 
 	started(Call::Socket);
 	// SAFETY: the caller's arguments, as it passed them.
 	unsafe { real_socket()(domain, kind, protocol) }
+}
+
+/// Fails a process [`ONE_CPU`] names that asks for more than one CPU, since `available_parallelism`
+/// would then count them while the fingerprint still says one.
+fn widens(size: usize, mask: *const u8) {
+	if !ONE.load(Relaxed) || mask.is_null() {
+		return;
+	}
+	// SAFETY: the caller's mask is as large as it says.
+	let set = unsafe { core::slice::from_raw_parts(mask, size) };
+	if set.iter().map(|byte| byte.count_ones()).sum::<u32>() > 1 {
+		super::refuse(b"swole preload: the benchmark asks for more than the one CPU sim pins every count to\n\0");
+	}
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sched_setaffinity(pid: c_int, size: usize, mask: *const u8) -> c_int {
+	widens(size, mask);
+	// SAFETY: the caller's arguments, as it passed them.
+	unsafe { real_sched_setaffinity()(pid, size, mask) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pthread_setaffinity_np(thread: usize, size: usize, mask: *const u8) -> c_int {
+	widens(size, mask);
+	// SAFETY: the caller's arguments, as it passed them.
+	unsafe { real_pthread_setaffinity_np()(thread, size, mask) }
 }
 
 /// A link's target, as `readlink` wrote `len` bytes of it to `buf`, or nothing when it failed.

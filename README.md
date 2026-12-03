@@ -245,7 +245,8 @@ the one its worker thread is on as it starts, so counts spread as the scheduler 
 whatever its cores, affinity, or cgroup quota; Valgrind runs the guest's threads one at a time
 anyway, and scaling across cores is `bench`'s to measure. The preload fails a process unless the
 `sched_getaffinity` query Rust makes succeeds and names one CPU (a kernel with more than 1,024
-possible CPUs fails it, where Rust would count every online CPU), and serves its opens of
+possible CPUs fails it, where Rust would count every online CPU), fails one that asks
+`sched_setaffinity` or `pthread_setaffinity_np` for more than one CPU, and serves its opens of
 `/proc/self/cgroup` and `/proc/thread-self/cgroup` an empty file, so Rust's quota probe allocates
 the same and reads no host scope, whatever its path's length. A `--program`
 job pads its shell's launch: the program the shell runs keeps that environment but gets its
