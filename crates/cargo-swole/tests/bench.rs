@@ -928,16 +928,30 @@ fn reuses_a_clean_commits_linked_benchmarks_with_its_package_fixtures() {
 	let pc = pc_dir.join("fixture.pc");
 	let metadata = format!("libdir={}\n", native.display());
 	fs::write(&pc, &metadata).unwrap();
+	let internal_pc = dir.join("internal-pkgconfig");
+	fs::create_dir(&internal_pc).unwrap();
+	fs::write(internal_pc.join("fixture.pc"), &metadata).unwrap();
 	let pkg_config = dir.join("fixture-pkg-config");
 	fs::write(
 		&pkg_config,
-		"#!/bin/sh\ncase $1 in\n--version) echo 1.0;;\n--variable=pc_path) echo '';;\n*) exit 1;;\nesac\n",
+		r#"#!/bin/sh
+case $1 in
+--version) echo 1.0;;
+--variable=pc_path) echo '';;
+--variable=libdir)
+    dir=${PKG_CONFIG_PATH##*:}
+    sed -n 's/^libdir=//p' "$dir/fixture.pc";;
+*) exit 1;;
+esac
+"#,
 	)
 	.unwrap();
 	use std::os::unix::fs::PermissionsExt;
 	fs::set_permissions(&pkg_config, fs::Permissions::from_mode(0o700)).unwrap();
 	let dependency = repo.join("crates/native-fixture");
 	fs::create_dir_all(dependency.join("src")).unwrap();
+	fs::create_dir(dependency.join("metadata")).unwrap();
+	fs::write(dependency.join("metadata/relative.pc"), "Name: relative\n").unwrap();
 	fs::write(
 		dependency.join("Cargo.toml"),
 		"[package]\nname = \"native-fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
@@ -947,12 +961,27 @@ fn reuses_a_clean_commits_linked_benchmarks_with_its_package_fixtures() {
 	fs::write(
 		dependency.join("build.rs"),
 		r#"fn main() {
-    println!("cargo:rerun-if-env-changed=NATIVE_FIXTURE_DIR");
     println!("cargo:rerun-if-env-changed=NATIVE_FIXTURE_OPTIONAL");
+    println!("cargo:rerun-if-env-changed=NATIVE_FIXTURE_INTERNAL_PKG_CONFIG");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+    let search = if let Some(path) = std::env::var_os("NATIVE_FIXTURE_INTERNAL_PKG_CONFIG") {
+        // An internal override can choose different metadata without changing the inherited environment.
+        path
+    } else {
+        let paths = std::env::var_os("PKG_CONFIG_PATH").unwrap();
+        for path in std::env::split_paths(&paths) {
+            assert!(path.is_dir(), "{} must resolve from the build script's package", path.display());
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+        paths
+    };
+    let out = std::process::Command::new(std::env::var_os("PKG_CONFIG").unwrap())
+        .env("PKG_CONFIG_PATH", search).args(["--variable=libdir", "fixture"]).output().unwrap();
+    assert!(out.status.success());
+    let dir = std::str::from_utf8(&out.stdout).unwrap().trim();
     println!("cargo:rustc-link-search=native={}", std::env::var("NATIVE_FIXTURE_OPTIONAL").unwrap());
-    println!("cargo:rustc-link-search=native={}", std::env::var("NATIVE_FIXTURE_DIR").unwrap());
+    println!("cargo:rustc-link-search=native={dir}");
 }
 "#,
 	)
@@ -1003,10 +1032,13 @@ fn main() { swole::main(); }
 	);
 	let base = git(&repo, &["rev-parse", "HEAD"]);
 	let artifact = dir.join("builds");
+	let unverified = dir.join("unverified-builds");
 	let report = dir.join("report.json");
 	let artifact_path = artifact.to_str().unwrap();
-	let run_at = |cwd: &Path, args: &[&str], selectors: &[&str], flags: &str| {
-		Command::new(env!("CARGO_BIN_EXE_swole"))
+	let search = std::env::join_paths([Path::new("metadata"), &pc_dir]).unwrap();
+	let command = |cwd: &Path, args: &[&str], selectors: &[&str], flags: &str| {
+		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		command
 			.arg("bench")
 			.args(args)
 			.arg("--report")
@@ -1018,12 +1050,20 @@ fn main() { swole::main(); }
 			.env("CARGO_TARGET_DIR", dir.join("target"))
 			.env("CARGO_NET_OFFLINE", "true")
 			.env("CARGO_PKG_FIXTURE_PRIVATE", "external-env-value")
-			.env("NATIVE_FIXTURE_DIR", &native)
 			.env("NATIVE_FIXTURE_OPTIONAL", &missing)
 			.env("PKG_CONFIG", &pkg_config)
-			.env("PKG_CONFIG_PATH", &pc_dir)
+			.env("PKG_CONFIG_PATH", &search)
+			.env_remove("NATIVE_FIXTURE_INTERNAL_PKG_CONFIG")
 			.env_remove("CARGO_ENCODED_RUSTFLAGS")
-			.env("RUSTFLAGS", flags)
+			.env("RUSTFLAGS", flags);
+		command
+	};
+	let run_at = |cwd: &Path, args: &[&str], selectors: &[&str], flags: &str| {
+		command(cwd, args, selectors, flags).output().unwrap()
+	};
+	let run_unverified = |args: &[&str]| {
+		command(&repo, args, &["-p", "consumer", "--bench", "fixture"], "")
+			.env("NATIVE_FIXTURE_INTERNAL_PKG_CONFIG", &internal_pc)
 			.output()
 			.unwrap()
 	};
@@ -1046,11 +1086,16 @@ fn main() { swole::main(); }
 		"{stderr}"
 	);
 	assert!(!stderr.contains("building benchmarks in"), "{stderr}");
+	let save_unverified = run_unverified(&["--save-builds", unverified.to_str().unwrap()]);
+	succeeded(&save_unverified);
 	let manifest_path = artifact.join("manifest.json");
 	let original = fs::read(&manifest_path).unwrap();
 	assert!(!String::from_utf8_lossy(&original).contains("external-env-value"));
 	let manifest: Value = serde_json::from_slice(&original).unwrap();
 	assert_eq!(manifest["commit"], base);
+	assert!(
+		manifest["pkg_config"]["verified"][0]["files"]["crates/native-fixture/metadata"]["relative.pc"].is_string()
+	);
 	let exe = artifact.join(manifest["executables"][0]["path"].as_str().unwrap());
 
 	fs::write(repo.join("untracked"), "dirty").unwrap();
@@ -1076,6 +1121,21 @@ fn main() { swole::main(); }
 	assert_eq!(paired["base"]["fixture"]["value"], 2.0, "{data}");
 	assert_eq!(paired["head"]["fixture"]["value"], 4.0, "{data}");
 	assert_eq!(paired["change"]["value"], 2.0, "{data}");
+
+	// Keep the original library directory intact while internally selected metadata changes.
+	fs::write(
+		internal_pc.join("fixture.pc"),
+		format!("libdir={}\n", missing.display()),
+	)
+	.unwrap();
+	let skipped = run_unverified(&[base.as_str(), "--base-builds", unverified.to_str().unwrap()]);
+	succeeded(&skipped);
+	let stderr = String::from_utf8_lossy(&skipped.stderr);
+	assert!(
+		stderr.contains("skipping saved base builds") && stderr.contains("cannot verify pkg-config library discovery"),
+		"{stderr}"
+	);
+	assert_eq!(stderr.matches("building benchmarks in").count(), 2, "{stderr}");
 
 	let fallback = |reason: &str, selectors: &[&str], flags: &str| {
 		let out = run(&reuse, selectors, flags);

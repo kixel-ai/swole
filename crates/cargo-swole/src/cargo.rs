@@ -812,6 +812,11 @@ impl Discovered {
 		&self.read.native_paths
 	}
 
+	/// Build script declarations concerning pkg-config and its search directories.
+	pub(crate) fn pkg_config_scripts(&self) -> &[PkgConfigScript] {
+		&self.read.pkg_config_scripts
+	}
+
 	/// One runnable job per listed benchmark.
 	pub(crate) fn jobs(self) -> Vec<Job> {
 		let mut jobs = Vec::new();
@@ -1528,7 +1533,7 @@ fn build(dir: &Path, args: &[String], workspace: &Path, export_root: Option<&Pat
 	let mut child = cargo.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
 	let stdout = child.stdout.take().expect("stdout is piped");
 	let mut units = inputs::Units::default();
-	let mut native_paths = BTreeSet::new();
+	let mut native = NativeInputs::default();
 	let built = (|| {
 		let mut targets = Vec::new();
 		for line in BufReader::new(stdout).lines() {
@@ -1537,9 +1542,7 @@ fn build(dir: &Path, args: &[String], workspace: &Path, export_root: Option<&Pat
 				serde_json::from_str(&line).map_err(|e| format!("cargo printed a line not JSON ({e}): {line}"))?;
 			if let Some(root) = export_root {
 				check_package(&message, root)?;
-				if message["reason"] == "build-script-executed" {
-					record_native_paths(&message, dir, root, &mut native_paths)?;
-				}
+				native.note(&message)?;
 			}
 			units.note(&message)?;
 			if let Some(target) = bench(&message)? {
@@ -1561,6 +1564,7 @@ fn build(dir: &Path, args: &[String], workspace: &Path, export_root: Option<&Pat
 	if !status.success() {
 		return Err(format!("cargo bench failed ({status})"));
 	}
+	let (native_paths, pkg_config_scripts) = native.resolve(export_root.unwrap_or(dir))?;
 	let mut launches = launches(captures)?;
 	// The fingerprint reads GLIBC_TUNABLES from swole's environment, so a Cargo `[env]`
 	// that sets another would count under a label that does not describe it.
@@ -1584,6 +1588,7 @@ fn build(dir: &Path, args: &[String], workspace: &Path, export_root: Option<&Pat
 		env: units.env(&env, &reruns)?,
 		owned: units.outputs(),
 		native_paths,
+		pkg_config_scripts,
 	};
 	let built = built
 		.into_iter()
@@ -1636,34 +1641,114 @@ fn check_package(message: &Value, root: &Path) -> Result<(), String> {
 	Ok(())
 }
 
-fn record_native_paths(message: &Value, dir: &Path, root: &Path, paths: &mut BTreeSet<PathBuf>) -> Result<(), String> {
-	let out = message["out_dir"]
-		.as_str()
-		.ok_or("cargo reported a build script without OUT_DIR")?;
-	let out = Path::new(out)
-		.canonicalize()
-		.map_err(|e| format!("cannot resolve {out}: {e}"))?;
-	let linked = message["linked_paths"]
-		.as_array()
-		.ok_or("cargo reported a build script without linked paths")?;
-	for entry in linked {
-		let entry = entry.as_str().ok_or("cargo reported a non-string link path")?;
-		let path = match entry.split_once('=') {
-			Some(("native" | "all", path)) => path,
-			Some(("dependency" | "crate" | "framework", _)) => continue,
-			_ => entry,
-		};
-		let path = dir.join(path);
-		let resolved = match path.canonicalize() {
-			Ok(resolved) => resolved,
-			Err(err) if err.kind() == std::io::ErrorKind::NotFound => path.clone(),
-			Err(err) => return Err(format!("cannot resolve link path {}: {err}", path.display())),
-		};
-		if !resolved.starts_with(root) && !resolved.starts_with(&out) {
-			paths.insert(path);
+/// A build script that reports using pkg-config, and the inputs it declares to Cargo.
+#[derive(Clone)]
+pub(crate) struct PkgConfigScript {
+	pub(crate) package: PathBuf,
+	pub(crate) variables: BTreeSet<String>,
+	pub(crate) watched: BTreeSet<PathBuf>,
+}
+
+#[derive(Default)]
+struct NativeInputs {
+	packages: BTreeMap<String, PathBuf>,
+	scripts: Vec<Value>,
+}
+
+impl NativeInputs {
+	fn note(&mut self, message: &Value) -> Result<(), String> {
+		match message["reason"].as_str() {
+			Some("compiler-artifact") if message["target"]["kind"][0] == "custom-build" => {
+				let id = message["package_id"]
+					.as_str()
+					.ok_or("cargo omitted a build script's package id")?;
+				let manifest = message["manifest_path"]
+					.as_str()
+					.ok_or("cargo omitted a build script's manifest")?;
+				let package = Path::new(manifest)
+					.parent()
+					.ok_or("build script manifest has no package directory")?;
+				self.packages.insert(id.to_owned(), package.to_owned());
+			}
+			Some("build-script-executed") => self.scripts.push(message.clone()),
+			_ => {}
 		}
+		Ok(())
 	}
-	Ok(())
+
+	fn resolve(self, root: &Path) -> Result<(BTreeSet<PathBuf>, Vec<PkgConfigScript>), String> {
+		let mut paths = BTreeSet::new();
+		let mut pkg_config = Vec::new();
+		for message in self.scripts {
+			let id = message["package_id"]
+				.as_str()
+				.ok_or("cargo omitted a build script's package id")?;
+			let package = self
+				.packages
+				.get(id)
+				.ok_or_else(|| format!("cargo omitted the build script artifact for {id}"))?;
+			let out = message["out_dir"]
+				.as_str()
+				.ok_or("cargo reported a build script without OUT_DIR")?;
+			let out = Path::new(out)
+				.canonicalize()
+				.map_err(|e| format!("cannot resolve {out}: {e}"))?;
+			let output = out.with_file_name("output");
+			let text =
+				std::fs::read_to_string(&output).map_err(|e| format!("cannot read {}: {e}", output.display()))?;
+			let mut variables = BTreeSet::new();
+			let mut watched = BTreeSet::new();
+			for line in text.lines().map(str::trim) {
+				let directive = line.strip_prefix("cargo::").or_else(|| line.strip_prefix("cargo:"));
+				match directive.and_then(|line| line.split_once('=')) {
+					Some(("rerun-if-env-changed", name)) if pkg_config_var(name) => {
+						variables.insert(name.to_owned());
+					}
+					Some(("rerun-if-changed", path)) => {
+						watched.insert(package.join(path));
+					}
+					_ => {}
+				}
+			}
+			if !variables.is_empty() {
+				pkg_config.push(PkgConfigScript {
+					package: package.clone(),
+					variables,
+					watched,
+				});
+			}
+			let linked = message["linked_paths"]
+				.as_array()
+				.ok_or("cargo reported a build script without linked paths")?;
+			for entry in linked {
+				let entry = entry.as_str().ok_or("cargo reported a non-string link path")?;
+				let path = match entry.split_once('=') {
+					Some(("native" | "all", path)) => path,
+					Some(("dependency" | "crate" | "framework", _)) => continue,
+					_ => entry,
+				};
+				let path = package.join(path);
+				let resolved = match path.canonicalize() {
+					Ok(resolved) => resolved,
+					Err(err) if err.kind() == std::io::ErrorKind::NotFound => path.clone(),
+					Err(err) => return Err(format!("cannot resolve link path {}: {err}", path.display())),
+				};
+				if !resolved.starts_with(root) && !resolved.starts_with(&out) {
+					paths.insert(path);
+				}
+			}
+		}
+		Ok((paths, pkg_config))
+	}
+}
+
+/// A variable that controls pkg-config, including the Rust pkg-config crate's targeted forms.
+pub(crate) fn pkg_config_var(name: &str) -> bool {
+	let base = name
+		.strip_prefix("HOST_")
+		.or_else(|| name.strip_prefix("TARGET_"))
+		.unwrap_or(name);
+	base == "PKG_CONFIG" || base.starts_with("PKG_CONFIG_") || name.ends_with("_NO_PKG_CONFIG")
 }
 
 fn build_environment() -> BTreeMap<String, String> {
@@ -1716,6 +1801,7 @@ struct Read {
 	owned: BTreeSet<PathBuf>,
 	/// External native library directories reported by Cargo's build scripts during an export.
 	native_paths: BTreeSet<PathBuf>,
+	pkg_config_scripts: Vec<PkgConfigScript>,
 }
 
 /// What `target` is written with and the benchmarks it runs, as it names them when nothing

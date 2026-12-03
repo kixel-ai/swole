@@ -693,14 +693,18 @@ new directory. It builds in a separate checkout of `HEAD` with the tracked `Carg
 also save the head of a paired run. Keep the directory together when uploading it as a CI artifact.
 Exported builds need their path dependencies inside the repository and their runtime fixtures
 available from the package directory on the runner. Use package-relative paths or read
-`CARGO_MANIFEST_DIR` at runtime. Export refuses data that embeds the temporary checkout's path.
+`CARGO_MANIFEST_DIR` at runtime. Export rejects temporary checkout paths embedded in executable
+data or Mach-O loader search paths.
 
 On a later runner, pass that directory to `swole bench <base> --base-builds <dir>` with the same
 Cargo selectors. The runner checks the commit, build configuration, toolchain, resolved CPU and
 target features, harness version, host compatibility, external native archives reported by Cargo's
-build scripts, pkg-config metadata when used by those scripts, and executable digests. It still checks out
-`<base>` and launches each base benchmark from that checkout's package directory, then measures
-both sides live. If validation or launch fails, it logs the reason and builds the base normally.
+build scripts, pkg-config metadata when used by those scripts, and executable digests. Pkg-config
+reuse needs the build script to declare its search directories to Cargo. Relative search paths
+resolve from the script's package and must stay within the checkout. Swole still checks out `<base>`
+and launches each base benchmark from its package directory, then measures both sides live. If
+library discovery cannot be verified, or validation or launch fails, it logs the reason and builds
+the base normally.
 **Only point `--base-builds` at trusted build artifacts. Swole executes binaries from the directory.**
 
 The `bench --out` series use the native [fingerprint](#fingerprints), with `time (<host>)` for

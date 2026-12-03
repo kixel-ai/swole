@@ -86,9 +86,9 @@ fn own(path: &str) -> bool {
 /// Where `path` lands, with each `..` taken from the directory the path reached so far, as the
 /// host resolves it through any link, so a path is judged and named where it lands. A directory
 /// that is gone is taken as spelled.
-fn landing(path: &str) -> PathBuf {
+pub(crate) fn landing(path: &Path) -> PathBuf {
 	let mut clean = PathBuf::new();
-	for part in Path::new(path).components() {
+	for part in path.components() {
 		if part == Component::ParentDir {
 			if let Ok(real) = clean.canonicalize() {
 				clean = real;
@@ -324,7 +324,7 @@ impl Trace {
 				// A path reaching its directory by `..` is judged and named where it lands, not where it
 				// starts, so sibling checkouts reading `../x` read the same path.
 				let path = if entry.path.split('/').any(|part| part == "..") {
-					landing(&entry.path)
+					landing(Path::new(&entry.path))
 				} else {
 					PathBuf::from(&entry.path)
 				};
@@ -344,7 +344,7 @@ impl Trace {
 				if let Some(target) = entry.target.filter(|target| {
 					// A relative target is relative to its link's directory.
 					let linked = Path::new(&entry.path).parent().unwrap_or(Path::new("/")).join(target);
-					!ours(&landing(&linked.to_string_lossy()))
+					!ours(&landing(&linked))
 				}) {
 					host += &format!(" -> {target}");
 				}
@@ -842,7 +842,7 @@ mod tests {
 		let scratch = std::env::temp_dir().join(format!("swole-landing-{}", std::process::id()));
 		std::fs::create_dir_all(scratch.join("mnt/shared")).unwrap();
 		std::os::unix::fs::symlink(scratch.join("mnt/shared"), scratch.join("shared")).unwrap();
-		let landed = landing(&format!("{}/shared/../repo/x", scratch.display()));
+		let landed = landing(&scratch.join("shared/../repo/x"));
 		let real = scratch.canonicalize().unwrap();
 		std::fs::remove_dir_all(&scratch).unwrap();
 		assert_eq!(landed, real.join("mnt/repo/x"));

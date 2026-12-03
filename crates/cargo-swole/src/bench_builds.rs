@@ -14,7 +14,7 @@ use crate::cargo::{self, ArtifactBuild, Build, Discovered, Launch, Listed, Scrat
 use crate::compare::{Checkout, git};
 use crate::fingerprint::Native;
 
-const SCHEMA: u32 = 1;
+const SCHEMA: u32 = 2;
 const MANIFEST: &str = "manifest.json";
 
 #[derive(Serialize, Deserialize)]
@@ -28,18 +28,27 @@ struct Manifest {
 	build: BTreeMap<String, Value>,
 	build_env: BTreeMap<String, String>,
 	native_archives: BTreeMap<PathBuf, Directory>,
-	pkg_config: Option<PkgConfig>,
+	pkg_config: Discovery,
 	executables: Vec<Executable>,
 }
 
 type Directory = Option<BTreeMap<String, String>>;
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Discovery {
+	Verified(Vec<PkgConfig>),
+	Unverified(String),
+}
+
 #[derive(PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PkgConfig {
+	package: PathBuf,
+	variables: BTreeSet<String>,
 	command: String,
 	version: String,
-	default_path: String,
+	default_path: Vec<PathBuf>,
 	files: BTreeMap<PathBuf, Directory>,
 }
 
@@ -106,7 +115,7 @@ impl Export {
 			.iter()
 			.map(|dir| Ok((dir.clone(), files_at(&head.dir, dir, "a")?)))
 			.collect::<Result<_, String>>()?;
-		let pkg_config = PkgConfig::read(&head.dir, &build, &build_env)?;
+		let pkg_config = Discovery::record(&head.root, &build, found.pkg_config_scripts());
 		let mut export = Self {
 			manifest: Manifest {
 				schema_version: SCHEMA,
@@ -197,6 +206,9 @@ impl Export {
 		}
 		result.map_err(|e| format!("cannot save builds to {}: {e}", path.display()))?;
 		eprintln!("swole: saved linked benchmarks to {}", path.display());
+		if let Discovery::Unverified(reason) = &self.manifest.pkg_config {
+			eprintln!("swole: these saved builds cannot be reused: {reason}");
+		}
 		Ok(())
 	}
 }
@@ -220,6 +232,10 @@ pub(crate) fn load(path: &Path, base: &Checkout, args: &[String], host: &Native)
 	if saved.harness != env!("CARGO_PKG_VERSION") {
 		return Err("harness version differs".to_owned());
 	}
+	let pkg_config = match saved.pkg_config {
+		Discovery::Verified(records) => records,
+		Discovery::Unverified(reason) => return Err(reason),
+	};
 	if saved.host != compatibility(host)? {
 		return Err("host OS, CPU or mapped libc differs".to_owned());
 	}
@@ -247,8 +263,11 @@ pub(crate) fn load(path: &Path, base: &Checkout, args: &[String], host: &Native)
 			return Err(format!("native archives in {} differ", dir.display()));
 		}
 	}
-	if PkgConfig::read(&base.dir, &build, &saved.build_env)? != saved.pkg_config {
-		return Err("pkg-config's library metadata differs".to_owned());
+	for expected in pkg_config {
+		let current = PkgConfig::read(&base.root, &build, &expected.package, &expected.variables, None)?;
+		if current != expected {
+			return Err("pkg-config's library metadata differs".to_owned());
+		}
 	}
 	if saved.executables.is_empty() {
 		return Err("manifest lists no benchmark executables".to_owned());
@@ -389,6 +408,18 @@ fn check_relocatable(executable: &Path, checkout: &Path) -> Result<(), String> {
 	let file = fs::File::open(executable).map_err(|e| map_error(&e))?;
 	let cache = object::read::ReadCache::new(file);
 	let image = object::File::parse(&cache).map_err(|e| map_error(&e))?;
+	let embeds_rpath = match &image {
+		object::File::MachO32(image) => macho_rpath(image, checkout),
+		object::File::MachO64(image) => macho_rpath(image, checkout),
+		_ => Ok(false),
+	}
+	.map_err(|e| map_error(&e))?;
+	if embeds_rpath {
+		return Err(format!(
+			"{} embeds the temporary checkout path in an LC_RPATH load command",
+			executable.display()
+		));
+	}
 	let root = checkout.as_os_str().as_encoded_bytes();
 	// Debug information can mention the checkout without using it to find files at runtime.
 	for section in image.sections().filter(|section| {
@@ -406,6 +437,34 @@ fn check_relocatable(executable: &Path, checkout: &Path) -> Result<(), String> {
 		}
 	}
 	Ok(())
+}
+
+fn macho_rpath<'data, Mach: object::read::macho::MachHeader>(
+	image: &object::read::macho::MachOFile<'data, Mach, impl object::ReadRef<'data>>,
+	checkout: &Path,
+) -> object::read::Result<bool> {
+	let root = checkout.as_os_str().as_encoded_bytes();
+	let mut commands = image.macho_load_commands()?;
+	while let Some(command) = commands.next()? {
+		if command.cmd() != object::macho::LC_RPATH {
+			continue;
+		}
+		let rpath: &object::macho::RpathCommand<_> = command.data()?;
+		let path = command.string(image.endian(), rpath.path)?;
+		if path
+			.strip_prefix(root)
+			.is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+			|| std::str::from_utf8(path)
+				.ok()
+				.map(Path::new)
+				.filter(|path| path.is_absolute())
+				.and_then(|path| path.canonicalize().ok())
+				.is_some_and(|path| path.starts_with(checkout))
+		{
+			return Ok(true);
+		}
+	}
+	Ok(false)
 }
 
 fn files_at(cwd: &Path, dir: &Path, extension: &str) -> Result<Directory, String> {
@@ -429,9 +488,57 @@ fn files_at(cwd: &Path, dir: &Path, extension: &str) -> Result<Directory, String
 	Ok(Some(files))
 }
 
+impl Discovery {
+	fn record(root: &Path, build: &ArtifactBuild, scripts: &[cargo::PkgConfigScript]) -> Self {
+		let record = |script: &cargo::PkgConfigScript| {
+			let package = script
+				.package
+				.strip_prefix(root)
+				.map_err(|_| "the build script's package is outside the checkout".to_owned())?;
+			PkgConfig::read(root, build, package, &script.variables, Some(&script.watched))
+		};
+		let mut records = Vec::new();
+		for script in scripts {
+			match record(script) {
+				Ok(record) => records.push(record),
+				Err(reason) => {
+					let package = script.package.strip_prefix(root).unwrap_or(&script.package);
+					return Self::Unverified(format!(
+						"cannot verify pkg-config library discovery for {}: {reason}",
+						package.display()
+					));
+				}
+			}
+		}
+		Self::Verified(records)
+	}
+}
+
 impl PkgConfig {
-	/// Resolves the pkg-config database the build scripts can search before they choose a library.
-	fn read(cwd: &Path, build: &ArtifactBuild, env: &BTreeMap<String, String>) -> Result<Option<Self>, String> {
+	/// Reads a package's declared search directories, resolving relative paths from the package.
+	fn read(
+		root: &Path,
+		build: &ArtifactBuild,
+		package: &Path,
+		variables: &BTreeSet<String>,
+		watched: Option<&BTreeSet<PathBuf>>,
+	) -> Result<Self, String> {
+		let cwd = absolute(&root.join(package))?;
+		if !cwd.starts_with(root) || !cwd.join("Cargo.toml").is_file() {
+			return Err(format!("{} is not a package in the checkout", cwd.display()));
+		}
+		let watched = watched.map(|paths| {
+			paths
+				.iter()
+				.map(|path| path.canonicalize().unwrap_or_else(|_| crate::inputs::landing(path)))
+				.collect::<BTreeSet<_>>()
+		});
+		// A rerun-if-env-changed directive only names Cargo's initial value. The script
+		// must declare its search directories too, so an internal override cannot silently
+		// produce a reusable artifact with no record of the discovery inputs.
+		if watched.as_ref().is_some_and(BTreeSet::is_empty) {
+			return Err("build script did not declare any library search directories".to_owned());
+		}
 		let names = |base: &str| {
 			let mut names = vec![base.to_owned(), format!("HOST_{base}"), format!("TARGET_{base}")];
 			for target in build.compilers.keys() {
@@ -442,17 +549,9 @@ impl PkgConfig {
 			}
 			names
 		};
-		let directories: Vec<_> = ["PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR"]
-			.into_iter()
-			.flat_map(names)
-			.filter(|name| env.contains_key(name))
-			.collect();
-		if directories.is_empty() {
-			return Ok(None);
-		}
 		let configured: BTreeSet<_> = names("PKG_CONFIG")
 			.into_iter()
-			.filter(|name| env.contains_key(name))
+			.filter(|name| name == "PKG_CONFIG" || variables.contains(name))
 			.filter_map(std::env::var_os)
 			.collect();
 		if configured.len() > 1 {
@@ -474,12 +573,12 @@ impl PkgConfig {
 				path.is_file().then_some(path)
 			}
 		}) else {
-			return Ok(None);
+			return Err("could not find the pkg-config command".to_owned());
 		};
 		let query = |args: &[&str]| -> Result<String, String> {
 			let out = Command::new(&program)
 				.args(args)
-				.current_dir(cwd)
+				.current_dir(&cwd)
 				.output()
 				.map_err(|e| format!("cannot run {}: {e}", program.display()))?;
 			if !out.status.success() {
@@ -493,26 +592,58 @@ impl PkgConfig {
 			Ok(stdout.trim_end().to_owned())
 		};
 		let version = query(&["--version"])?;
-		let default_path = query(&["--variable=pc_path", "pkg-config"])?;
-		let explicit = directories
-			.iter()
-			.filter_map(std::env::var_os)
-			.flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>());
-		let dirs: BTreeSet<_> = std::env::split_paths(&default_path)
-			.chain(explicit)
+		let search_path = |path: PathBuf| {
+			let joined = cwd.join(&path);
+			let resolved = joined
+				.canonicalize()
+				.unwrap_or_else(|_| crate::inputs::landing(&joined));
+			match resolved.strip_prefix(root) {
+				Ok(relative) => Ok(relative.to_owned()),
+				Err(_) if path.is_absolute() => Ok(resolved),
+				Err(_) => Err(format!(
+					"relative pkg-config path {} leaves the checkout",
+					path.display()
+				)),
+			}
+		};
+		let default_path = std::env::split_paths(&query(&["--variable=pc_path", "pkg-config"])?)
 			.filter(|dir| !dir.as_os_str().is_empty())
-			.map(|dir| cwd.join(dir))
-			.collect();
+			.map(search_path)
+			.collect::<Result<Vec<_>, String>>()?;
+		let explicit = ["PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR"]
+			.into_iter()
+			.flat_map(names)
+			.filter(|name| matches!(name.as_str(), "PKG_CONFIG_PATH" | "PKG_CONFIG_LIBDIR") || variables.contains(name))
+			.filter_map(std::env::var_os)
+			.flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
+			.filter(|dir| !dir.as_os_str().is_empty())
+			.map(search_path)
+			.collect::<Result<BTreeSet<_>, String>>()?;
+		let dirs: BTreeSet<_> = default_path.iter().cloned().chain(explicit).collect();
+		if dirs.is_empty() {
+			return Err("pkg-config reported no verifiable search directories".to_owned());
+		}
 		let files = dirs
 			.into_iter()
-			.map(|dir| Ok((dir.clone(), files_at(cwd, &dir, "pc")?)))
+			.map(|dir| {
+				let path = root.join(&dir);
+				if watched.as_ref().is_some_and(|watched| !watched.contains(&path)) {
+					return Err(format!(
+						"build script did not declare pkg-config search directory {}",
+						dir.display()
+					));
+				}
+				Ok((dir, files_at(&cwd, &path, "pc")?))
+			})
 			.collect::<Result<_, String>>()?;
-		Ok(Some(Self {
-			command: file_digest(cwd, &program)?,
+		Ok(Self {
+			package: package.to_owned(),
+			variables: variables.clone(),
+			command: file_digest(&cwd, &program)?,
 			version,
 			default_path,
 			files,
-		}))
+		})
 	}
 }
 
@@ -612,24 +743,24 @@ fn build_var(name: &str) -> bool {
 			| "LIBRARY_PATH"
 			| "ImageOS"
 			| "ImageVersion"
-	) || [
-		"CARGO_BUILD_",
-		"CARGO_PROFILE_",
-		"CARGO_TARGET_",
-		"RUSTC_",
-		"RUSTUP_",
-		"CC_",
-		"CXX_",
-		"AR_",
-		"CFLAGS_",
-		"CXXFLAGS_",
-		"PKG_CONFIG_",
-		"NIX_",
-	]
-	.iter()
-	.any(|prefix| name.starts_with(prefix))
-		&& name != "CARGO_TARGET_DIR"
-		&& name != "CARGO_BUILD_TARGET_DIR"
+	) || cargo::pkg_config_var(name)
+		|| [
+			"CARGO_BUILD_",
+			"CARGO_PROFILE_",
+			"CARGO_TARGET_",
+			"RUSTC_",
+			"RUSTUP_",
+			"CC_",
+			"CXX_",
+			"AR_",
+			"CFLAGS_",
+			"CXXFLAGS_",
+			"NIX_",
+		]
+		.iter()
+		.any(|prefix| name.starts_with(prefix))
+			&& name != "CARGO_TARGET_DIR"
+			&& name != "CARGO_BUILD_TARGET_DIR"
 }
 
 fn compatibility(host: &Native) -> Result<Host, String> {
@@ -707,9 +838,9 @@ mod tests {
 		assert!(error.contains("embeds the temporary checkout path"), "{error}");
 	}
 
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
 	#[test]
-	fn rejects_a_checkout_path_in_the_elf_loaders_search_path() {
+	fn rejects_a_checkout_path_in_the_loaders_search_path() {
 		let scratch = Scratch::create().unwrap();
 		let source = scratch.0.join("main.c");
 		fs::write(&source, "int main(void) { return 0; }\n").unwrap();
@@ -723,6 +854,8 @@ mod tests {
 			.unwrap();
 		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 		let error = check_relocatable(&executable, &scratch.0).unwrap_err();
-		assert!(error.contains("embeds the temporary checkout path"), "{error}");
+		assert!(error.contains("temporary checkout path"), "{error}");
+		#[cfg(target_os = "macos")]
+		assert!(error.contains("LC_RPATH"), "{error}");
 	}
 }
