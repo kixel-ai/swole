@@ -34,4 +34,3 @@ Culprit: [kixel-ai/swole#65](https://github.com/kixel-ai/swole/pull/65) (`reuse.
 ## Related
 
 - [Cross-host exact sim result caching via mbx-cache](/quest/m1/sim-mbx-cache.md) - carries metadata validation lessons into cross-host manifests
-- [Keep a result across runs whose cgroup scope differs](/quest/m1/reuse-run-scoped-paths.md) - related local reuse path handling

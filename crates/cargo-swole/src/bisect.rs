@@ -173,8 +173,8 @@ pub fn bisect(args: &[String]) -> Result<(), String> {
 	let mut only = options.clone();
 	only.benchmarks = Some(std::iter::once(bench.clone()).collect());
 	let mut measured = vec![(0, low), (last, high)];
-	let probe = |index: usize| -> Result<(Reading, Option<Class>), String> {
-		let counts = step(index, &only)?;
+	let probe = |index: usize, options: &Options| -> Result<(Reading, Option<Class>), String> {
+		let counts = step(index, options)?;
 		let label = describe(&chain[index])?;
 		if counts.environment != before.environment {
 			return Err(format!(
@@ -188,7 +188,7 @@ pub fn bisect(args: &[String]) -> Result<(), String> {
 		Ok((reading, classify(reading, low, high)))
 	};
 	let first = search(last, |index| {
-		let (reading, class) = probe(index)?;
+		let (reading, class) = probe(index, &only)?;
 		measured.push((index, reading));
 		class.ok_or_else(|| {
 			format!(
@@ -201,11 +201,12 @@ pub fn bisect(args: &[String]) -> Result<(), String> {
 			)
 		})
 	})?;
-	// A native count is taken once, so an interrupt can raise it: the verdict stands only when the
-	// culprit and its predecessor count the same again. A simulated count repeats exactly.
+	// A native count can move, so confirm the verdict with fresh counts on both sides.
+	// A simulated count repeats exactly.
 	if mode == Mode::Quick {
+		only.no_cache = true;
 		for (index, want) in [(first - 1, Class::Good), (first, Class::Bad)] {
-			let (again, class) = probe(index)?;
+			let (again, class) = probe(index, &only)?;
 			if class != Some(want) {
 				return Err(format!(
 					"{} did not count {} of {bench} the same twice, so quick cannot name the first bad commit: rerun, or \

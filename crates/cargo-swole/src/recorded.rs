@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::Measure;
 use crate::bench::{ALPHA, Estimate};
-use crate::metrics::{Paired, Throughput};
+use crate::metrics::{Paired, Throughput, WHOLE_LIMIT};
 
 /// The unit of a recorded count, which no measure of swole's own takes.
 pub const UNIT: &str = "count";
@@ -48,11 +48,16 @@ fn taken(name: &str, counter: &str) -> String {
 }
 
 /// Each benchmark's recorded counts as a counted harness target's `stdout` prints them, one
-/// window's each, failing on a line no harness prints or a counter printed twice for one benchmark.
+/// window's each, failing if a counter cannot be reported exactly or appears twice for a benchmark.
 pub fn parse(stdout: &str) -> Result<BTreeMap<String, Vec<Measure>>, String> {
 	let mut recorded: BTreeMap<String, Vec<Measure>> = BTreeMap::new();
 	for rest in stdout.lines().filter_map(|line| line.strip_prefix(RECORDED)) {
 		let (value, counter, name) = record(rest)?;
+		if value >= WHOLE_LIMIT {
+			return Err(format!(
+				"{name}: its swole::Counter {counter} recorded {value}, but exact counts must be below {WHOLE_LIMIT}"
+			));
+		}
 		let measures = recorded.entry(name.to_owned()).or_default();
 		if measures.iter().any(|measure| measure.name == counter) {
 			return Err(format!("{name} recorded its counter {counter} twice"));
@@ -233,6 +238,17 @@ mod tests {
 		);
 		for bad in ["x turns a", "1 Turns a", "1 turns", "1  a", "-1 turns a"] {
 			assert!(parse(&format!("{RECORDED}{bad}\n")).is_err(), "{bad}");
+		}
+	}
+
+	#[test]
+	fn refuses_recorded_counts_outside_exact_range() {
+		let limit = WHOLE_LIMIT;
+		let recorded = parse(&format!("{RECORDED}{} turns a\n", limit - 1)).unwrap();
+		assert_eq!(recorded["a"][0].value as u64, limit - 1);
+		for value in [limit, (1u64 << 53) + 1, u64::MAX] {
+			let err = parse(&format!("{RECORDED}{value} turns a\n")).unwrap_err();
+			assert!(err.contains(&format!("swole::Counter turns recorded {value}")), "{err}");
 		}
 	}
 
