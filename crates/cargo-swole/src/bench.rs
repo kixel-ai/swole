@@ -579,7 +579,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						)?)
 					}
 				};
-				let key = crate::timing::key(&name, time.timer == Timer::Own);
+				let key = crate::timing::key(&name, time.timer == Timer::Own, fewest(compared));
 				let drawn = deviations.entry(key.clone()).or_default();
 				drawn.clear();
 				for pair in 0..store.draws(&key) {
@@ -609,10 +609,12 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					*judged = Some((floor, crate::timing::judge(*ratio, strict, &floor, compared)));
 				}
 			}
-			// On the CPUs the times took, while the run still holds them.
+			// On the CPUs the times took, while the run still holds them. Wherever the raw interval
+			// leaves out no change, which every final verdict's wider interval also leaves out, since
+			// the benchmarks that end up paired can be fewer than those judged here.
 			if let (Some(sampling), Some(perf), Some(preload), Some(base), Some(head), Some(calls)) =
 				(&sampling, perf, &preload, &base, &head, timed.base().zip(timed.head()))
-				&& timed.moved()
+				&& timed.changed()
 			{
 				let how = Profiling {
 					sampling,

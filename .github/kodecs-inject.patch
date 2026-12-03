@@ -11,7 +11,7 @@ index 18d73be..1c99e60 100644
  	decoder: ChunkDeserializer,
  	bytes: Vec<u8>,
  	length: usize,
-@@ -74,21 +76,59 @@ fn interleaved(case: Chunks) -> Interleaved {
+@@ -74,21 +76,61 @@ fn interleaved(case: Chunks) -> Interleaved {
  				.is_none()
  		);
  	}
@@ -28,8 +28,10 @@ index 18d73be..1c99e60 100644
 +	if let Ok(inject) = std::fs::read_to_string("inject-slowdown")
 +		&& let Some((name, fraction)) = inject.trim().split_once(' ')
 +		&& name == case.to_string()
++		&& let fraction = fraction.parse::<f64>().unwrap()
++		// The base's tree holds a fraction of 0, which injects nothing.
++		&& fraction > 0.0
 +	{
-+		let fraction: f64 = fraction.parse().unwrap();
 +		let mut calls: Vec<std::time::Duration> = (0..1001)
 +			.map(|_| {
 +				// The whole call, the payload's drop included, as the benchmark's clock takes it.

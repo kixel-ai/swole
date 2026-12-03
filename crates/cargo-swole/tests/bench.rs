@@ -179,7 +179,12 @@ fn times_each_harness_benchmark() {
 		assert_eq!(head["time"]["unit"], "ns", "{name}: {head}");
 		assert!(head["max RSS"]["value"].as_f64().unwrap() > 0.0, "{name}: {head}");
 		// Sampled within the least and most one sample used, as the tick splits it from system time.
-		assert!(head["user time"]["lower"].is_number(), "{name}: {head}");
+		// macOS can move a process's CPU time from user to system between two reads, which leaves
+		// out its split.
+		assert!(
+			head["user time"]["lower"].is_number() || cfg!(target_os = "macos") && head["user time"].is_null(),
+			"{name}: {head}"
+		);
 		assert!(
 			head["CPUs busy"].is_null() || head["CPUs busy"]["unit"] == "CPUs",
 			"{name}: {head}"

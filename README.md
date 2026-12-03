@@ -730,8 +730,8 @@ as the head (an A/A pair), launched, padded, pinned, and sampled exactly as the 
 benchmark with fewer kept, and one more for the rest, a self-timed benchmark's apart from its wall
 clock's. Each pair's median ratio is a deviation from
 no change, and a benchmark's floor is their root mean square about none, so a fixed offset
-between two processes counts as the noise it is. The newest 32 deviations of each benchmark are
-one file for each repository and fingerprint, with the libc the benchmarks loaded, under `~/.cache/swole/noise`, as
+between two processes counts as the noise it is. The newest 32 deviations of each benchmark, kept apart for each
+fewest pairs a run's size gives its draws, are one file for each repository and fingerprint, with the libc the benchmarks loaded, under `~/.cache/swole/noise`, as
 [quick's floors](#noise-floors) are; a run with an empty cache, as on a fresh CI runner, learns
 its floors from its own eight pairs.
 
@@ -747,7 +747,8 @@ threshold and how far that interval reaches below its median, plus as far again 
 pairs fall short of the change. Below, rather than half the interval's width, since ratios that
 cluster by process can leave the median off the interval's middle. A slowdown just past the threshold is flagged only about half the time. The table
 marks each change against its floor, `+3.21% (1.4× noise)` past it, a multiple of its threshold,
-or `(within noise)` inside it, and only a change past its floor ranks as moved and is profiled.
+or `(within noise)` inside it, and only a change past its floor ranks as moved. Each change whose
+raw interval leaves out none is profiled, which takes in every one a verdict flags.
 
 The `bench --out` series use the native [fingerprint](#fingerprints), with `time (<host>)` for
 wall-clock time and `own time (<host>)` for self-timed benchmarks, both in `ns` a call. Each
