@@ -11,6 +11,7 @@
 
 mod cache;
 mod libtest;
+mod packages;
 mod process;
 #[cfg(target_os = "linux")]
 mod sandbox;
@@ -50,7 +51,9 @@ library waits) abort that process. Cross, configured target runners and non-Linu
 A batch that passed there is cached with the workspace files its processes read, in swole's
 cache directory and mbx's remote cache (when mbx's settings name one), and replays while those
 files hold what they held, from any checkout of the workspace. A batch whose processes read host
-files outside the workspace, or a test binary holding the checkout's path, fails instead.
+files outside the workspace fails instead. A cached build is recorded with the files and
+variables it read, so a run of the same request, from any checkout, whose every package still
+reads the same and whose every batch replays skips Cargo too.
 
 options:
   --timeout <dur>   how long each test, and each binary's start-up, may run, as 500ms, 60s, or
@@ -220,6 +223,8 @@ enum Launch {
 		executable: PathBuf,
 		/// The target it was built for.
 		triple: String,
+		/// The manifest of the package that built it.
+		manifest: PathBuf,
 		local: bool,
 		runner: Vec<OsString>,
 		dir: PathBuf,
@@ -397,24 +402,40 @@ pub fn test(args: &[String]) -> Result<(), String> {
 	}
 	let options = Options::parse(args)?;
 	let started = Instant::now();
-	let dir = Path::new(".");
-	let layout = options.caches().then(|| layout(dir, &options.cargo)).transpose()?;
-	let mut binaries = build(dir, &options, layout.as_ref().map(|(workspace, _)| workspace.as_path()))?;
-	let local = binaries.iter().any(Binary::native_linux);
-	if options.shuffle.is_some() {
-		// Cargo reports artifacts as their builds finish, which a cached build can reorder.
-		binaries.sort_by(|a, b| a.label.cmp(&b.label));
-	}
 	let jobs = match options.jobs {
 		Some(jobs) => jobs,
 		None => std::thread::available_parallelism()
 			.map_err(|e| format!("cannot count this host's cores: {e}"))?
 			.get(),
 	};
+	let request = match options.caches() {
+		true => packages::Request::new(&options.cargo, options.clippy, options.allow_warnings)?,
+		false => None,
+	};
+	if let Some(request) = &request
+		&& replay(&options, request, jobs, started)?
+	{
+		return Ok(());
+	}
+	let dir = Path::new(".");
+	let layout = options.caches().then(|| layout(dir, &options.cargo)).transpose()?;
+	let mut units = packages::Built::default();
+	let mut binaries = build(
+		dir,
+		&options,
+		layout.as_ref().map(|(workspace, _)| workspace.as_path()),
+		&mut units,
+	)?;
+	let built = started.elapsed();
+	let local = binaries.iter().any(Binary::native_linux);
+	if options.shuffle.is_some() {
+		// Cargo reports artifacts as their builds finish, which a cached build can reorder.
+		binaries.sort_by(|a, b| a.label.cmp(&b.label));
+	}
 	let preload = (local && options.strict).then(crate::preload::test).transpose()?;
 	let cache = match (&layout, &preload) {
 		(Some((workspace, target)), Some(preload)) if local => Some(cache::Cache::new(
-			cache::Roots::new(workspace, target)?,
+			cache::Roots::new(workspace, Some(target))?,
 			preload,
 			options.timeout,
 			options.ignored,
@@ -431,28 +452,64 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		preload,
 		cache,
 	};
-	let digests: Vec<Option<String>> = parallel(jobs, &binaries, |binary| digest(&run, binary))
+	let digests: Vec<Option<(String, bool)>> = parallel(jobs, &binaries, |binary| digest(&run, binary))
 		.into_iter()
 		.collect::<Result<_, _>>()?;
+	pinned(
+		binaries
+			.iter()
+			.zip(&digests)
+			.filter(|(_, digest)| digest.as_ref().is_some_and(|(_, pinned)| *pinned))
+			.map(|(binary, _)| binary.label.as_str()),
+	);
 	let listed = parallel(jobs, &binaries, |binary| list(&run, binary, options.shuffle.is_some()));
 	let mut seed = options.shuffle;
 	let mut selected = Vec::new();
+	let mut recorded = Vec::new();
 	for (index, (binary, tests)) in binaries.iter_mut().zip(listed).enumerate() {
 		let (tests, shuffle) = tests?;
 		binary.shuffle = shuffle;
-		let mut tests: Vec<String> = tests
-			.into_iter()
-			.filter(|name| {
-				let shown = if binary.libtest { name } else { &binary.label };
-				options.filters.is_empty() || options.filters.iter().any(|filter| shown.contains(filter.as_str()))
-			})
-			.collect();
+		if let (
+			Some(cache),
+			Some((digest, pinned)),
+			Launch::Native {
+				triple,
+				manifest,
+				dir,
+				env,
+				..
+			},
+		) = (&run.cache, &digests[index], &binary.launch)
+		{
+			recorded.push(packages::Binary {
+				label: binary.label.clone(),
+				libtest: binary.libtest,
+				triple: triple.clone(),
+				digest: digest.clone(),
+				dir: cache.roots().portable(&dir.to_string_lossy()),
+				env: env
+					.iter()
+					.map(|(name, value)| (name.clone(), cache.roots().portable(value)))
+					.collect(),
+				tests: tests.clone(),
+				checkout: pinned.then(|| cache.roots().checkout()[0].clone()),
+				manifest: manifest.clone(),
+			});
+		}
+		let mut tests = select(&options.filters, binary.libtest, &binary.label, tests);
 		if !tests.is_empty() {
 			if let Some(seed) = &mut seed {
 				shuffle_order(&mut tests, seed);
 			}
 			selected.push((index, tests));
 		}
+	}
+	// A build whose every binary the cache keys is recorded, so the next run of the same request
+	// finds what it made without building.
+	if let (Some(cache), Some(request)) = (&run.cache, &request)
+		&& recorded.len() == binaries.len()
+	{
+		packages::record(cache, request, &units, &recorded, built)?;
 	}
 	let total: usize = selected.iter().map(|(_, tests)| tests.len()).sum();
 	if total == 0 {
@@ -487,7 +544,7 @@ pub fn test(args: &[String]) -> Result<(), String> {
 					let index = next.fetch_add(1, Ordering::SeqCst);
 					let Some(batch) = batches.get(index) else { break };
 					let binary = &binaries[batch.binary];
-					let digest = digests[batch.binary].as_deref();
+					let digest = digests[batch.binary].as_ref().map(|(digest, _)| digest.as_str());
 					let result = dispatch(run, binary, batch.binary, &batch.tests, digest);
 					let failed = result.is_err();
 					if sender.send(result).is_err() || failed {
@@ -539,6 +596,108 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		}
 	}
 	Err(format!("{failed} test{} failed", plural(failed, "", "s")))
+}
+
+/// The tests of a binary, `tests`, that `filters` select: each whose name, or for a binary
+/// libtest does not run its label, contains one.
+fn select(filters: &[String], libtest: bool, label: &str, tests: Vec<String>) -> Vec<String> {
+	tests
+		.into_iter()
+		.filter(|name| {
+			let shown = if libtest { name } else { label };
+			filters.is_empty() || filters.iter().any(|filter| shown.contains(filter.as_str()))
+		})
+		.collect()
+}
+
+/// Says which test binaries, `labels`, hold the checkout's path, whose passes replay only here.
+fn pinned<'a>(labels: impl Iterator<Item = &'a str>) {
+	let labels: Vec<&str> = labels.collect();
+	if !labels.is_empty() {
+		eprintln!(
+			"swole: {} hold{} the checkout's path, as env!(\"CARGO_MANIFEST_DIR\") compiles it in, so {} passes \
+			 replay only in this checkout: read it at run time, as std::env::var(\"CARGO_MANIFEST_DIR\")",
+			labels.join(", "),
+			plural(labels.len(), "s", ""),
+			plural(labels.len(), "its", "their")
+		);
+	}
+}
+
+/// Replays the run without building, when the test cache holds a build of `request` whose every
+/// package still holds what it did, and a pass of every batch the run would launch of what it
+/// made; whether it did.
+fn replay(options: &Options, request: &packages::Request, jobs: usize, started: Instant) -> Result<bool, String> {
+	let Ok(preload) = crate::preload::test() else {
+		return Ok(false);
+	};
+	let roots = cache::Roots::new(&request.root, None)?;
+	let mut cache = cache::Cache::new(roots, &preload, options.timeout, options.ignored)?;
+	let Some(binaries) = packages::lookup(&mut cache, request)? else {
+		return Ok(false);
+	};
+	let mut selected = Vec::new();
+	for (index, binary) in binaries.iter().enumerate() {
+		let tests = select(&options.filters, binary.libtest, &binary.label, binary.tests.clone());
+		if !tests.is_empty() {
+			selected.push((index, tests));
+		}
+	}
+	let total: usize = selected.iter().map(|(_, tests)| tests.len()).sum();
+	if total == 0 {
+		return Ok(false);
+	}
+	let batches = batches(selected, jobs);
+	let replayed = parallel(jobs, &batches, |batch| {
+		let binary = &binaries[batch.binary];
+		let launch = cache::Launch {
+			hash: &binary.digest,
+			triple: &binary.triple,
+			dir: &binary.dir,
+			env: &binary.env,
+		};
+		cache.lookup(&cache.key(&launch, &batch.tests))
+	});
+	let mut outcomes = Vec::new();
+	for (batch, replayed) in batches.iter().zip(replayed) {
+		let Some(statuses) = replayed? else {
+			return Ok(false);
+		};
+		outcomes.extend(statuses.into_iter().map(|(_, status)| (batch.binary, status)));
+	}
+	let packages: BTreeSet<&Path> = binaries.iter().map(|binary| binary.manifest.as_path()).collect();
+	eprintln!(
+		"swole: the build's inputs match a recorded build of {} package{}, so Cargo did not run",
+		packages.len(),
+		plural(packages.len(), "", "s")
+	);
+	pinned(
+		binaries
+			.iter()
+			.filter(|binary| binary.checkout.is_some())
+			.map(|binary| binary.label.as_str()),
+	);
+	eprintln!(
+		"swole: running {total} test{} in {} batch{} from {} binar{}, {jobs} at once, each bounded by {}",
+		plural(total, "", "s"),
+		batches.len(),
+		plural(batches.len(), "", "es"),
+		binaries.len(),
+		plural(binaries.len(), "y", "ies"),
+		seconds(options.timeout)
+	);
+	eprintln!(
+		"swole: {0} of {0} batch{1} passed before with the same inputs, so their passes replayed from the test cache",
+		batches.len(),
+		plural(batches.len(), "", "es")
+	);
+	let ignored = outcomes.iter().filter(|(_, status)| *status == Status::Ignored).count();
+	println!(
+		"swole: {} passed, 0 failed, {ignored} ignored in {}",
+		outcomes.len() - ignored,
+		seconds(started.elapsed())
+	);
+	Ok(true)
 }
 
 fn plural(n: usize, one: &'static str, many: &'static str) -> &'static str {
@@ -739,8 +898,9 @@ fn shared_args(options: &Options, config: &cargo_config2::Config) -> Result<Vec<
 	Ok(args)
 }
 
-/// Runs `cargo` with `args`, returning each test binary its messages report built.
-fn artifacts(mut cargo: Command) -> Result<Vec<Artifact>, String> {
+/// Runs `cargo` with `args`, returning each test binary its messages report built, and noting
+/// every unit they report in `units`.
+fn artifacts(mut cargo: Command, units: &mut packages::Built) -> Result<Vec<Artifact>, String> {
 	let mut child = cargo
 		.stdout(Stdio::piped())
 		.spawn()
@@ -753,6 +913,7 @@ fn artifacts(mut cargo: Command) -> Result<Vec<Artifact>, String> {
 			let message: Value =
 				serde_json::from_str(&line).map_err(|e| format!("cargo printed a line not JSON ({e}): {line}"))?;
 			built.extend(artifact(&message)?);
+			units.note(&message)?;
 		}
 		Ok::<_, String>(built)
 	})();
@@ -797,10 +958,15 @@ fn layout(dir: &Path, cargo: &[String]) -> Result<(PathBuf, PathBuf), String> {
 	Ok((path("workspace_root")?, path("target_directory")?))
 }
 
-/// Builds the tests of the workspace in `dir`, and returns how to launch each test binary. With
-/// `remap`, the workspace's root, everything rustc writes names it by a placeholder instead, so
-/// another checkout builds the same binaries.
-fn build(dir: &Path, options: &Options, remap: Option<&Path>) -> Result<Vec<Binary>, String> {
+/// Builds the tests of the workspace in `dir`, and returns how to launch each test binary,
+/// noting each unit the build reports in `units`. With `remap`, the workspace's root, everything
+/// rustc writes names it by a placeholder instead, so another checkout builds the same binaries.
+fn build(
+	dir: &Path,
+	options: &Options,
+	remap: Option<&Path>,
+	units: &mut packages::Built,
+) -> Result<Vec<Binary>, String> {
 	// From the absolute directory, so the library walks up to every config Cargo reads.
 	let absolute = dir
 		.canonicalize()
@@ -930,7 +1096,7 @@ fn build(dir: &Path, options: &Options, remap: Option<&Path>) -> Result<Vec<Bina
 		.args(&options.cargo)
 		.env(cargo::CAPTURE_DIR, &captures.0)
 		.current_dir(dir);
-	let built = artifacts(command)?;
+	let built = artifacts(command, units)?;
 	let mut launches = cargo::launches(&captures.0)?;
 	let mut binaries = Vec::new();
 	for artifact in built {
@@ -1003,6 +1169,7 @@ fn build(dir: &Path, options: &Options, remap: Option<&Path>) -> Result<Vec<Bina
 			launch: Launch::Native {
 				executable: artifact.executable,
 				triple: triple.clone(),
+				manifest: artifact.manifest,
 				local,
 				runner: runners[&triple].clone(),
 				dir: launch.dir,
@@ -1037,7 +1204,7 @@ fn cross(
 		.args(["test", "--no-run", "--message-format=json-render-diagnostics"])
 		.args(shared)
 		.args(&options.cargo);
-	let built = artifacts(command)?;
+	let built = artifacts(command, &mut packages::Built::default())?;
 	unchainable(
 		host,
 		triples,
@@ -1669,11 +1836,11 @@ struct Owed {
 	unresolved: Vec<String>,
 }
 
-/// The digest of `binary` the test cache keys its batches by, when it caches them: having
-/// checked, once its build remapped the workspace's paths, that the binary holds the checkout's
-/// path nowhere it can read at run time, as a path `env!` compiled in, which would make its
-/// passes this checkout's alone and its fixtures' paths ones only this checkout has.
-fn digest(run: &Run, binary: &Binary) -> Result<Option<String>, String> {
+/// The digest of `binary` the test cache keys its batches by, when it caches them, and whether
+/// the binary holds the checkout's path where it can read it at run time, as a path `env!`
+/// compiled in, which its build's remap of the workspace's paths cannot reach: its bytes, and so
+/// its passes, are then this checkout's alone.
+fn digest(run: &Run, binary: &Binary) -> Result<Option<(String, bool)>, String> {
 	use object::{Object, ObjectSection};
 	use std::os::unix::ffi::OsStrExt;
 	let (Some(cache), Launch::Native { executable, .. }) = (&run.cache, &binary.launch) else {
@@ -1687,33 +1854,22 @@ fn digest(run: &Run, binary: &Binary) -> Result<Option<String>, String> {
 	let bytes =
 		unsafe { memmap2::Mmap::map(&file) }.map_err(|e| format!("cannot map {}: {e}", executable.display()))?;
 	let file = object::File::parse(&*bytes).map_err(|e| format!("cannot parse {}: {e}", executable.display()))?;
-	for section in file.sections() {
+	let pinned = file.sections().any(|section| {
 		// Debug info names the build's own paths, which the run never reads.
 		let loaded = match section.flags() {
 			object::SectionFlags::Elf { sh_flags, .. } => sh_flags.0 & object::elf::SHF_ALLOC.0 != 0,
 			_ => true,
 		};
-		let Ok(data) = section.data() else { continue };
-		if !loaded {
-			continue;
-		}
-		if let Some(root) = cache
-			.roots()
-			.checkout()
-			.iter()
-			.find(|root| memchr::memmem::find(data, root.as_os_str().as_bytes()).is_some())
-		{
-			return Err(format!(
-				"test binary {} holds the checkout's path, {}, in {}, as env!(\"CARGO_MANIFEST_DIR\") or a build \
-				 script's OUT_DIR compiles it in, so its passes cannot be shared with another checkout: read the \
-				 path at run time, as std::env::var(\"CARGO_MANIFEST_DIR\"), or pass --no-cache",
-				binary.label,
-				root.display(),
-				section.name().unwrap_or("a loaded section")
-			));
-		}
-	}
-	Ok(Some(blake3::hash(&bytes).to_hex().to_string()))
+		loaded
+			&& section.data().is_ok_and(|data| {
+				cache
+					.roots()
+					.checkout()
+					.iter()
+					.any(|root| memchr::memmem::find(data, root.as_os_str().as_bytes()).is_some())
+			})
+	});
+	Ok(Some((blake3::hash(&bytes).to_hex().to_string(), pinned)))
 }
 
 /// Runs a batch, or replays the pass the test cache holds for it, which `digest` keys when the
@@ -1728,12 +1884,13 @@ fn dispatch(
 ) -> Result<Vec<Outcome>, String> {
 	let cached = match (&run.cache, digest, &binary.launch) {
 		(Some(cache), Some(hash), Launch::Native { triple, dir, env, .. }) => {
+			let dir = &dir.to_string_lossy();
 			Some((cache, cache.key(&cache::Launch { hash, triple, dir, env }, tests)))
 		}
 		_ => None,
 	};
 	if let Some((cache, key)) = &cached
-		&& let Some(statuses) = cache.lookup(key)
+		&& let Some(statuses) = cache.lookup(key)?
 	{
 		return Ok(statuses
 			.into_iter()

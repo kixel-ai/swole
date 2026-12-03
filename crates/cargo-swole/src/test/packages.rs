@@ -1,0 +1,748 @@
+//! Pre-build package manifests: what a cached build of the workspace's tests made, found before
+//! Cargo runs, so a rerun with nothing changed, or another checkout of the same commit, replays its
+//! passing batches without building.
+//!
+//! A run's request (Cargo's arguments, the lints, the toolchain, Cargo's and rustup's configuration
+//! files, and the variables Cargo, rustc and the linkers it runs read) keys two kinds of task in
+//! the test cache, each found as a batch is. The workspace's task observes what decides which
+//! packages the build has (the root manifest, the lockfile, the directories its member globs
+//! list) and names them and the target directory. Each local package's task observes its source
+//! closure, as Cargo decides a package is fresh: its manifest, every file rustc read compiling
+//! its units, and what its build script reruns on (its whole directory when it names nothing),
+//! with every variable rustc or the script read; and names the test binaries it built, by the
+//! digest their batches are keyed by, with each binary's tests. A dependency from a registry or
+//! git is the lockfile's to pin, and the toolchain's own files the toolchain's.
+//!
+//! Only a request every one of whose packages still holds skips Cargo, so no run ever builds part
+//! of a workspace, whose features Cargo unifies across the whole. A lint policy or feature set
+//! is part of the request, so neither `--no-clippy --allow-warnings` nor another selection of
+//! features satisfies a plain run.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::cache::{Cache, Input, Key, Roots, observe, tree, variable};
+
+/// Names the scheme the keys and results below follow; a change to any of them changes it.
+pub(super) const SCHEMA: &str = "swole-test-pkg-v1";
+
+/// What the workspace's task is named, among packages' manifest paths.
+const WORKSPACE: &str = "workspace";
+
+/// What a run asks Cargo to build, keyed before it builds.
+pub(super) struct Request {
+	/// The workspace's root, as Cargo finds it from where the run starts.
+	pub(super) root: PathBuf,
+	vars: serde_json::Map<String, Value>,
+	env: BTreeMap<String, Value>,
+}
+
+/// A test binary a recorded build made, with its tests, as a batch's key names it.
+pub(super) struct Binary {
+	pub(super) label: String,
+	pub(super) libtest: bool,
+	pub(super) triple: String,
+	pub(super) digest: String,
+	/// Its launch directory and environment, with the checkout's paths as their placeholders.
+	pub(super) dir: String,
+	pub(super) env: BTreeMap<String, String>,
+	pub(super) tests: Vec<String>,
+	/// The checkout whose path the binary holds, which alone may replay its passes.
+	pub(super) checkout: Option<PathBuf>,
+	/// The manifest of the package that built it.
+	pub(super) manifest: PathBuf,
+}
+
+/// Whether Cargo, rustc, or the compilers and linkers they run read `name`, which moves what a
+/// build makes without any file of the workspace moving. A variable a build script reads is
+/// keyed by package, when it says it reruns on it.
+fn builds(name: &str) -> bool {
+	const NAMES: &[&str] = &[
+		"PATH",
+		"HOME",
+		"LD_LIBRARY_PATH",
+		"LIBRARY_PATH",
+		"SOURCE_DATE_EPOCH",
+		"MACOSX_DEPLOYMENT_TARGET",
+		"SDKROOT",
+	];
+	const PREFIXES: &[&str] = &[
+		"CARGO",
+		"RUST",
+		"NIX_BINTOOLS",
+		"NIX_CC",
+		"NIX_CFLAGS",
+		"NIX_LD",
+		"NIX_HARDENING",
+		"NIX_ENFORCE",
+		"NIX_DONT",
+		"NIX_NO_",
+		"NIX_IGNORE",
+	];
+	// Secrets never move a build, and are never keyed, even as a digest.
+	if name.ends_with("_TOKEN") || name.ends_with("_SECRET") || name.contains("PASSWORD") {
+		return false;
+	}
+	NAMES.contains(&name) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// The configuration files Cargo and rustup read from `dir` up, and Cargo's home's, that exist.
+fn configs(dir: &Path) -> Vec<PathBuf> {
+	let mut found = Vec::new();
+	for ancestor in dir.ancestors() {
+		for name in [
+			".cargo/config.toml",
+			".cargo/config",
+			"rust-toolchain.toml",
+			"rust-toolchain",
+		] {
+			let path = ancestor.join(name);
+			if path.is_file() {
+				found.push(path);
+			}
+		}
+	}
+	let home = std::env::var_os("CARGO_HOME")
+		.map(PathBuf::from)
+		.or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".cargo")));
+	if let Some(home) = home {
+		for name in ["config.toml", "config"] {
+			let path = home.join(name);
+			if path.is_file() && !found.contains(&path) {
+				found.push(path);
+			}
+		}
+	}
+	found
+}
+
+/// What names the toolchain a build runs: the rustc it finds, by its path, size and time, and,
+/// where that is rustup's proxy, the settings rustup picks a toolchain by and each toolchain's
+/// rustc. A Nix store path names its contents.
+fn toolchain(roots: &Roots) -> Result<String, String> {
+	let mut parts = Vec::new();
+	for program in ["rustc", "cargo"] {
+		let variable = program.to_uppercase();
+		let path = match std::env::var_os(&variable) {
+			Some(path) => PathBuf::from(path),
+			None => crate::which(program).ok_or(format!("swole test needs {program} on PATH"))?,
+		};
+		let resolved = path
+			.canonicalize()
+			.map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
+		parts.push(stat(&resolved));
+		if resolved.file_name().is_some_and(|name| name == "rustup") {
+			let home = std::env::var_os("RUSTUP_HOME")
+				.map(PathBuf::from)
+				.or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".rustup")))
+				.ok_or("rustup's home is unknown: set RUSTUP_HOME")?;
+			parts.push(observe(&home.join("settings.toml"), false));
+			let toolchains = home.join("toolchains");
+			let mut each: Vec<PathBuf> = std::fs::read_dir(&toolchains)
+				.map_err(|e| format!("cannot read {}: {e}", toolchains.display()))?
+				.filter_map(|entry| Some(entry.ok()?.path().join("bin/rustc")))
+				.collect();
+			each.sort();
+			parts.extend(each.iter().map(|rustc| stat(rustc)));
+		}
+	}
+	Ok(roots.portable(&parts.join(" ")))
+}
+
+/// A file's path, size and modification time, which a toolchain's update moves.
+fn stat(path: &Path) -> String {
+	use std::os::unix::fs::MetadataExt;
+	match std::fs::metadata(path) {
+		Ok(meta) => format!(
+			"{}:{}:{}.{}",
+			path.display(),
+			meta.len(),
+			meta.mtime(),
+			meta.mtime_nsec()
+		),
+		Err(_) => format!("{}:missing", path.display()),
+	}
+}
+
+/// The workspace Cargo finds from `start`: the nearest directory up whose manifest has a
+/// `[workspace]`, or else the nearest manifest's, which `record` checks against Cargo's own.
+fn root(start: &Path) -> Option<PathBuf> {
+	let mut nearest = None;
+	for dir in start.ancestors() {
+		let manifest = dir.join("Cargo.toml");
+		let Ok(text) = std::fs::read_to_string(&manifest) else {
+			continue;
+		};
+		nearest.get_or_insert_with(|| dir.to_owned());
+		let Ok(table) = text.parse::<toml::Table>() else {
+			return None;
+		};
+		if table.contains_key("workspace") {
+			return Some(dir.to_owned());
+		}
+	}
+	nearest
+}
+
+impl Request {
+	/// The request of a run in the current directory with Cargo's `args`, linted by clippy when
+	/// `clippy` and with warnings denied unless `warnings`, or `None` where no manifest is found.
+	pub(super) fn new(args: &[String], clippy: bool, warnings: bool) -> Result<Option<Self>, String> {
+		let cwd = std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
+		let start = match crate::cargo::manifest_path(args) {
+			Some(path) => cwd.join(path).parent().map(Path::to_owned).unwrap_or(cwd.clone()),
+			None => cwd.clone(),
+		};
+		let Some(root) = root(&start) else {
+			return Ok(None);
+		};
+		let roots = Roots::new(&root, None)?;
+		let configs: Vec<Value> = configs(&cwd)
+			.iter()
+			.map(|path| {
+				let seen = match std::fs::read_to_string(path) {
+					Ok(text) => format!("file:{}", blake3::hash(roots.portable(&text).as_bytes()).to_hex()),
+					Err(_) => observe(path, false),
+				};
+				json!([roots.portable(&path.to_string_lossy()), seen])
+			})
+			.collect();
+		let args: Vec<String> = args.iter().map(|arg| roots.portable(arg)).collect();
+		// mbx-cache takes a task's variables as strings.
+		let Value::Object(vars) = json!({
+			"args": Value::from(args).to_string(),
+			"clippy": clippy.to_string(),
+			"configs": Value::from(configs).to_string(),
+			"cwd": roots.portable(&cwd.to_string_lossy()),
+			"toolchain": toolchain(&roots)?,
+			"warnings": warnings.to_string(),
+		}) else {
+			unreachable!()
+		};
+		let env = std::env::vars()
+			.filter(|(name, _)| builds(name))
+			.map(|(name, value)| (name, Value::from(variable(&roots, Some(&value)))))
+			.collect();
+		Ok(Some(Self { root, vars, env }))
+	}
+
+	fn key(&self, cache: &Cache, package: &str) -> Key {
+		cache.package_key(package, self.vars.clone(), self.env.clone())
+	}
+}
+
+/// The binaries the build `request` names made, with their tests, when every package it holds
+/// still holds what it did, which then names the target directory in `cache`.
+pub(super) fn lookup(cache: &mut Cache, request: &Request) -> Result<Option<Vec<Binary>>, String> {
+	let found = cache.find(&request.key(cache, WORKSPACE), |lines| {
+		let (target, packages) = lines.split_first()?;
+		Some((target.strip_prefix("target ")?.to_owned(), packages.to_vec()))
+	})?;
+	let Some((target, packages)) = found else {
+		return Ok(None);
+	};
+	let Some(target) = cache.roots().absolute(&target) else {
+		return Ok(None);
+	};
+	cache.roots_mut().set_target(&target);
+	let mut binaries = Vec::new();
+	for package in packages {
+		let found = cache.find(&request.key(cache, &package), |lines| {
+			lines
+				.iter()
+				.map(|line| parse(line, cache.roots()))
+				.collect::<Option<Vec<_>>>()
+		})?;
+		let Some(found) = found else {
+			return Ok(None);
+		};
+		let checkout = cache.roots().checkout();
+		if found
+			.iter()
+			.any(|binary| binary.checkout.as_ref().is_some_and(|path| !checkout.contains(path)))
+		{
+			return Ok(None);
+		}
+		binaries.extend(found);
+	}
+	Ok(Some(binaries))
+}
+
+fn parse(line: &str, roots: &Roots) -> Option<Binary> {
+	let value: Value = serde_json::from_str(line).ok()?;
+	let text = |key: &str| value[key].as_str().map(str::to_owned);
+	Some(Binary {
+		label: text("label")?,
+		libtest: value["libtest"].as_bool()?,
+		triple: text("triple")?,
+		digest: text("digest")?,
+		dir: text("dir")?,
+		env: serde_json::from_value(value["env"].clone()).ok()?,
+		tests: serde_json::from_value(value["tests"].clone()).ok()?,
+		checkout: match &value["checkout"] {
+			Value::Null => None,
+			checkout => Some(PathBuf::from(checkout.as_str()?)),
+		},
+		manifest: roots.absolute(&text("manifest")?)?,
+	})
+}
+
+/// What a build of the workspace reported, from Cargo's messages.
+#[derive(Default)]
+pub(super) struct Built {
+	/// Each unit's dep-info, rustc's beside its output, with its package's manifest.
+	deps: Vec<(PathBuf, PathBuf)>,
+	/// Each output Cargo copied up out of rustc's directory, with its package's manifest, whose
+	/// dep-info is rustc's beside the file it copied.
+	copied: Vec<(PathBuf, PathBuf)>,
+	/// Each directory rustc wrote a unit to.
+	dirs: BTreeSet<PathBuf>,
+	/// Each local package's manifest, by Cargo's package id.
+	local: BTreeMap<String, PathBuf>,
+	/// Each build script's output, by its package id, with the variables it set for its package.
+	scripts: BTreeMap<String, (PathBuf, BTreeSet<String>)>,
+}
+
+impl Built {
+	/// Notes the unit a message of `cargo --message-format=json` reports, if any.
+	pub(super) fn note(&mut self, message: &Value) -> Result<(), String> {
+		let Some(id) = message["package_id"].as_str() else {
+			return Ok(());
+		};
+		match message["reason"].as_str() {
+			Some("compiler-artifact") => {
+				let manifest = PathBuf::from(
+					message["manifest_path"]
+						.as_str()
+						.ok_or("cargo reported an artifact without its manifest")?,
+				);
+				let filenames = message["filenames"]
+					.as_array()
+					.ok_or("cargo reported an artifact without filenames")?;
+				let first = filenames
+					.first()
+					.and_then(Value::as_str)
+					.ok_or("cargo reported an artifact without filenames")?;
+				for name in filenames.iter().filter_map(Value::as_str) {
+					if let Some(dir) = Path::new(name).parent()
+						&& dir.file_name().is_some_and(|dir| dir == "deps")
+					{
+						self.dirs.insert(dir.to_owned());
+					}
+				}
+				if id.starts_with("path+") {
+					self.local.insert(id.to_owned(), manifest.clone());
+				}
+				let first = Path::new(first);
+				let rustcs = first
+					.parent()
+					.and_then(Path::file_name)
+					.is_some_and(|dir| dir == "deps")
+					|| first
+						.file_name()
+						.and_then(|name| name.to_str())
+						.is_some_and(|name| name.starts_with("build-script-"));
+				match rustcs {
+					true => self.deps.push((manifest, crate::inputs::dep_info(first))),
+					false => self.copied.push((manifest, first.to_owned())),
+				}
+			}
+			Some("build-script-executed") => {
+				let out = message["out_dir"]
+					.as_str()
+					.ok_or("cargo reported a build script run without its OUT_DIR")?;
+				let out = Path::new(out);
+				let set = message["env"]
+					.as_array()
+					.ok_or("cargo reported a build script run without the variables it set")?
+					.iter()
+					.filter_map(|pair| pair.get(0)?.as_str().map(str::to_owned))
+					.collect();
+				self.scripts
+					.insert(id.to_owned(), (out.parent().unwrap_or(out).join("output"), set));
+			}
+			_ => {}
+		}
+		Ok(())
+	}
+}
+
+/// The paths a dep-info line names, its target's and its dependencies', with `\ ` for a space.
+fn depinfo_paths(line: &str) -> Vec<String> {
+	let mut paths = Vec::new();
+	let mut current = String::new();
+	let mut chars = line.chars().peekable();
+	while let Some(c) = chars.next() {
+		match c {
+			'\\' if chars.peek() == Some(&' ') => current.push(chars.next().expect("peeked")),
+			' ' | '\t' => paths.extend((!current.is_empty()).then(|| std::mem::take(&mut current))),
+			c => current.push(c),
+		}
+	}
+	paths.extend((!current.is_empty()).then_some(current));
+	// The target ends in the colon that splits it from its dependencies.
+	if let Some(first) = paths.first_mut()
+		&& let Some(target) = first.strip_suffix(':')
+	{
+		*first = target.to_owned();
+	}
+	paths.retain(|path| path != ":");
+	paths
+}
+
+/// Why a build's manifests are not recorded: something Cargo reruns on that they cannot key.
+struct Unkeyed(String);
+
+/// Records the build `request` named, which `built` reports, in `cache`, whose roots name the
+/// workspace and target directory Cargo did, with the test binaries it made: unless the workspace
+/// Cargo found is not the one `request` guessed, or the build reran on something no input keys,
+/// which leaves it to build again.
+pub(super) fn record(
+	cache: &Cache,
+	request: &Request,
+	built: &Built,
+	binaries: &[Binary],
+	elapsed: Duration,
+) -> Result<(), String> {
+	let roots = cache.roots();
+	if !roots.checkout().contains(&request.root) {
+		return Ok(());
+	}
+	let inputs = match inputs(roots, request, built) {
+		Ok(inputs) => inputs,
+		Err(Unkeyed(why)) => {
+			eprintln!(
+				"swole: the next run builds before replaying any pass, since the build's inputs cannot be keyed: {why}"
+			);
+			return Ok(());
+		}
+	};
+	let manifests: BTreeSet<&PathBuf> = built.local.values().collect();
+	let Some(target) = roots.target().first().and_then(|target| {
+		roots
+			.in_workspace(target)
+			.or_else(|| target.to_str().map(str::to_owned))
+	}) else {
+		return Ok(());
+	};
+	let mut names = Vec::new();
+	for manifest in &manifests {
+		let Some(name) = roots
+			.relative(manifest)
+			.or_else(|| manifest.to_str().map(str::to_owned))
+		else {
+			return Ok(());
+		};
+		names.push(name);
+	}
+	for (manifest, name) in manifests.iter().zip(&names) {
+		let lines: Vec<String> = binaries
+			.iter()
+			.filter(|binary| binary.manifest == **manifest)
+			.map(|binary| {
+				json!({
+					"label": binary.label,
+					"libtest": binary.libtest,
+					"triple": binary.triple,
+					"digest": binary.digest,
+					"dir": binary.dir,
+					"env": binary.env,
+					"tests": binary.tests,
+					"checkout": binary.checkout,
+					"manifest": name,
+				})
+				.to_string()
+			})
+			.collect();
+		let package = inputs.packages.get(*manifest).map_or(&[][..], Vec::as_slice);
+		cache.store(&request.key(cache, name), package, &lines, elapsed)?;
+	}
+	// The workspace's last, as it names the packages a lookup then needs.
+	let mut lines = vec![format!("target {target}")];
+	lines.extend(names);
+	cache.store(&request.key(cache, WORKSPACE), &inputs.workspace, &lines, elapsed)
+}
+
+/// What the workspace's task and each package's observed.
+struct Inputs {
+	workspace: Vec<Input>,
+	packages: BTreeMap<PathBuf, Vec<Input>>,
+}
+
+/// The inputs of the build `built` reports.
+fn inputs(roots: &Roots, request: &Request, built: &Built) -> Result<Inputs, Unkeyed> {
+	let file = |path: &Path| -> Option<Input> {
+		Some(Input {
+			path: name(roots, path)?,
+			seen: observe(path, false),
+		})
+	};
+	let root = &request.root;
+	let mut workspace: Vec<Input> = [root.join("Cargo.toml"), root.join("Cargo.lock")]
+		.iter()
+		.filter_map(|path| file(path))
+		.collect();
+	for dir in members(root)? {
+		workspace.extend(name(roots, &dir).map(|path| Input {
+			path,
+			seen: observe(&dir, true),
+		}));
+	}
+	// A Nix shell links each binary with the checkout's `$out/lib`, which swole's build drops
+	// while it names nothing, so whether it does is the workspace's to key.
+	for (_, value) in std::env::vars().filter(|(name, _)| name.starts_with("NIX_LDFLAGS")) {
+		let mut words = value.split_whitespace();
+		while let Some(word) = words.next() {
+			let dir = match word.strip_prefix("-rpath") {
+				Some("") => words.next(),
+				Some(rest) => rest.strip_prefix('='),
+				None => None,
+			};
+			if let Some(dir) = dir.map(Path::new)
+				&& roots.relative(dir).is_some()
+			{
+				workspace.extend(file(dir));
+			}
+		}
+	}
+	// A registry's or git's sources are the lockfile's to pin, and the toolchain's its own.
+	let pinned = |path: &Path| {
+		path.starts_with("/nix/store")
+			|| path.components().any(|part| part.as_os_str() == "rustlib")
+			|| cargo_home()
+				.is_some_and(|home| path.starts_with(home.join("registry")) || path.starts_with(home.join("git")))
+	};
+	let mut packages: BTreeMap<PathBuf, BTreeSet<Input>> = BTreeMap::new();
+	for manifest in built.local.values() {
+		packages.entry(manifest.clone()).or_default().extend(file(manifest));
+	}
+	let mut deps = built.deps.clone();
+	for (manifest, output) in &built.copied {
+		if packages.contains_key(manifest) {
+			let copied = crate::inputs::copied_from(output, &built.dirs).map_err(Unkeyed)?;
+			deps.push((manifest.clone(), crate::inputs::dep_info(&copied)));
+		}
+	}
+	for (manifest, path) in &deps {
+		let Some(inputs) = packages.get_mut(manifest) else {
+			continue;
+		};
+		let set = built
+			.local
+			.iter()
+			.find(|(_, local)| *local == manifest)
+			.and_then(|(id, _)| built.scripts.get(id))
+			.map(|(_, set)| set);
+		let text =
+			std::fs::read_to_string(path).map_err(|e| Unkeyed(format!("cannot read {}: {e}", path.display())))?;
+		for line in text.lines() {
+			if let Some(dep) = line.strip_prefix("# env-dep:") {
+				let var = dep.split_once('=').map_or(dep, |(name, _)| name);
+				// Cargo sets `CARGO_*` and `OUT_DIR` for each unit, from what the request keys.
+				let cargo = var.starts_with("CARGO") || var == "OUT_DIR";
+				if !cargo && !set.is_some_and(|set| set.contains(var)) {
+					inputs.insert(env(roots, var));
+				}
+				continue;
+			}
+			if line.starts_with('#') {
+				continue;
+			}
+			for source in depinfo_paths(line) {
+				// rustc names a workspace's sources relative to its root, where Cargo runs it.
+				let source = root.join(source);
+				if roots.target().iter().any(|target| source.starts_with(target)) || pinned(&source) {
+					continue;
+				}
+				inputs.extend(file(&source));
+			}
+		}
+	}
+	for (id, (output, _)) in &built.scripts {
+		let Some(manifest) = built.local.get(id) else {
+			continue;
+		};
+		let dir = manifest.parent().unwrap_or(manifest);
+		let inputs = packages.entry(manifest.clone()).or_default();
+		let text =
+			std::fs::read_to_string(output).map_err(|e| Unkeyed(format!("cannot read {}: {e}", output.display())))?;
+		let mut reruns = false;
+		for line in text.lines() {
+			let line = line.trim();
+			let directive = line.strip_prefix("cargo::").or_else(|| line.strip_prefix("cargo:"));
+			let Some(directive) = directive else { continue };
+			if let Some(path) = directive.strip_prefix("rerun-if-changed=") {
+				reruns = true;
+				let path = dir.join(path);
+				if !path.exists() {
+					// Cargo reruns a script on a path that is missing every build.
+					return Err(Unkeyed(format!(
+						"{} reruns on {}, which is missing",
+						id,
+						path.display()
+					)));
+				}
+				let Some(named) = name(roots, &path) else {
+					continue;
+				};
+				inputs.insert(Input {
+					path: named,
+					seen: tree(&path, false, roots),
+				});
+			} else if let Some(var) = directive.strip_prefix("rerun-if-env-changed=") {
+				inputs.insert(env(roots, var));
+			}
+		}
+		if !reruns && let Some(named) = name(roots, dir) {
+			inputs.insert(Input {
+				path: named,
+				seen: tree(dir, true, roots),
+			});
+		}
+	}
+	Ok(Inputs {
+		workspace,
+		packages: packages
+			.into_iter()
+			.map(|(manifest, inputs)| (manifest, inputs.into_iter().collect()))
+			.collect(),
+	})
+}
+
+/// The input a variable `name` is, at its value now.
+fn env(roots: &Roots, name: &str) -> Input {
+	Input {
+		path: format!("env:{name}"),
+		seen: variable(roots, std::env::var(name).ok().as_deref()),
+	}
+}
+
+/// `path` as an input names it: under a root's placeholder, or absolute outside every root.
+fn name(roots: &Roots, path: &Path) -> Option<String> {
+	roots.relative(path).or_else(|| path.to_str().map(str::to_owned))
+}
+
+fn cargo_home() -> Option<PathBuf> {
+	std::env::var_os("CARGO_HOME")
+		.map(PathBuf::from)
+		.or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".cargo")))
+}
+
+/// The directories whose entries decide which packages the root manifest's member globs match:
+/// each glob's parent, when the glob is in its last component, which a new member then lists.
+fn members(root: &Path) -> Result<Vec<PathBuf>, Unkeyed> {
+	let path = root.join("Cargo.toml");
+	let text = std::fs::read_to_string(&path).map_err(|e| Unkeyed(format!("cannot read {}: {e}", path.display())))?;
+	let table: toml::Table = text
+		.parse()
+		.map_err(|e| Unkeyed(format!("cannot parse {}: {e}", path.display())))?;
+	let mut dirs = Vec::new();
+	let patterns = table
+		.get("workspace")
+		.and_then(|workspace| workspace.get("members"))
+		.and_then(toml::Value::as_array)
+		.into_iter()
+		.flatten()
+		.filter_map(toml::Value::as_str);
+	for pattern in patterns {
+		let parts: Vec<&str> = pattern.split('/').collect();
+		let Some(first) = parts.iter().position(|part| part.contains(['*', '?', '['])) else {
+			continue;
+		};
+		if first + 1 != parts.len() {
+			return Err(Unkeyed(format!(
+				"the member glob {pattern} matches below its last component"
+			)));
+		}
+		dirs.push(root.join(parts[..first].join("/")));
+	}
+	Ok(dirs)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::cargo::Scratch;
+
+	#[test]
+	fn reads_every_path_a_dep_info_line_names() {
+		assert_eq!(
+			depinfo_paths("/t/deps/a-1.d: src/lib.rs src/a\\ b.rs /abs/c.rs"),
+			["/t/deps/a-1.d", "src/lib.rs", "src/a b.rs", "/abs/c.rs"]
+		);
+		assert_eq!(depinfo_paths("src/lib.rs:"), ["src/lib.rs"]);
+		assert!(depinfo_paths("").is_empty());
+	}
+
+	#[test]
+	fn keys_only_what_moves_a_build() {
+		for name in [
+			"PATH",
+			"RUSTFLAGS",
+			"CARGO_TARGET_DIR",
+			"NIX_LDFLAGS",
+			"NIX_CFLAGS_COMPILE",
+			"HOME",
+		] {
+			assert!(builds(name), "{name}");
+		}
+		for name in [
+			"PWD",
+			"SHLVL",
+			"NIX_BUILD_TOP",
+			"CARGO_REGISTRY_TOKEN",
+			"TERM",
+			"MBX_REMOTE_URL",
+		] {
+			assert!(!builds(name), "{name}");
+		}
+	}
+
+	#[test]
+	fn lists_the_directories_member_globs_match_in() {
+		let scratch = Scratch::create().unwrap();
+		let root = &scratch.0;
+		let manifest = |members: &str| {
+			std::fs::write(root.join("Cargo.toml"), format!("[workspace]\nmembers = {members}\n")).unwrap();
+			members_of(root)
+		};
+		assert_eq!(
+			manifest(r#"["a", "crates/*", "x/y?"]"#).unwrap(),
+			[root.join("crates"), root.join("x")]
+		);
+		assert!(manifest(r#"["crates/*/b"]"#).is_err());
+	}
+
+	fn members_of(root: &Path) -> Result<Vec<PathBuf>, String> {
+		members(root).map_err(|Unkeyed(why)| why)
+	}
+
+	#[test]
+	fn a_packages_files_leave_out_hidden_entries_nested_packages_and_the_target() {
+		let scratch = Scratch::create().unwrap();
+		let root = scratch.0.join("ws");
+		for dir in ["src", "target/debug", "nested/src", ".hidden"] {
+			std::fs::create_dir_all(root.join(dir)).unwrap();
+		}
+		std::fs::write(root.join("nested/Cargo.toml"), "").unwrap();
+		std::fs::write(root.join("src/lib.rs"), "").unwrap();
+		let roots = Roots::new(&root, Some(&root.join("target"))).unwrap();
+		let package = tree(&root, true, &roots);
+		let all = tree(&root, false, &roots);
+		assert!(package.starts_with("package:") && all.starts_with("tree:"));
+		for ignored in ["target/debug/x", "nested/src/lib.rs", ".hidden/x", ".swp"] {
+			std::fs::write(root.join(ignored), "").unwrap();
+			assert_eq!(tree(&root, true, &roots), package, "{ignored}");
+		}
+		assert_ne!(tree(&root, false, &roots), all);
+		std::fs::write(root.join("src/lib.rs"), "edited").unwrap();
+		assert_ne!(tree(&root, true, &roots), package);
+		assert_eq!(
+			tree(&root.join("src/lib.rs"), true, &roots),
+			observe(&root.join("src/lib.rs"), false)
+		);
+	}
+}

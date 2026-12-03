@@ -698,7 +698,7 @@ impl Units {
 
 /// Where rustc wrote the dep-info of the unit whose output, in its own directory, is `output`:
 /// beside it, named as it is less a library's `lib` and the extension.
-fn dep_info(output: &Path) -> PathBuf {
+pub(crate) fn dep_info(output: &Path) -> PathBuf {
 	let name = output
 		.file_name()
 		.map(|name| name.to_string_lossy())
@@ -730,7 +730,7 @@ fn dep_info(output: &Path) -> PathBuf {
 /// it: the file it hard-links, or, where Cargo copied it across filesystems, the one file of the
 /// same bytes. rustc names it by the crate, with `_` for `-`, and a library's may carry no hash,
 /// so no name is assumed.
-fn copied_from(output: &Path, dirs: &BTreeSet<PathBuf>) -> Result<PathBuf, String> {
+pub(crate) fn copied_from(output: &Path, dirs: &BTreeSet<PathBuf>) -> Result<PathBuf, String> {
 	#[cfg(unix)]
 	use std::os::unix::fs::MetadataExt;
 	let meta = std::fs::metadata(output).map_err(|e| format!("cannot read {}: {e}", output.display()))?;

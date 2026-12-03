@@ -19,8 +19,17 @@ pub struct State {
 }
 
 impl State {
-	pub fn results(&self) -> usize {
-		self.results.len()
+	/// How many results it holds for `task`'s actions, whose descriptor blob each names it.
+	pub fn results(&self, task: &str) -> usize {
+		self.results
+			.keys()
+			.filter(|action| {
+				self.blobs
+					.get(*action)
+					.and_then(|descriptor| serde_json::from_slice::<serde_json::Value>(descriptor).ok())
+					.is_some_and(|descriptor| descriptor["task"] == task)
+			})
+			.count()
 	}
 }
 

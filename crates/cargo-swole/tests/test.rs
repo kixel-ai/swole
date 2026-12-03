@@ -996,7 +996,7 @@ mod cached {
 				.unwrap();
 			(out.status.success(), text(&out))
 		};
-		let results = || server.state.lock().unwrap().results();
+		let results = || server.state.lock().unwrap().results("swole test");
 		let (passed, report) = run(&dir, &[]);
 		if report.contains("cannot set up the test namespaces")
 			|| report.contains("cannot restrict the test filesystem")
@@ -1067,7 +1067,7 @@ mod cached {
 	}
 
 	#[test]
-	fn refuses_a_binary_holding_the_checkouts_path() {
+	fn notes_a_binary_holding_the_checkouts_path_and_replays_it_here() {
 		let dir = fixture(
 			"swole-test-cache-path",
 			r#"
@@ -1084,17 +1084,307 @@ mod embeds {
 		{
 			return;
 		}
+		let note = "fx holds the checkout's path";
 		assert!(
-			!out.status.success() && report.contains("holds the checkout's path"),
+			out.status.success() && report.contains(note) && report.contains("1 passed"),
 			"{report}"
 		);
-		let out = strict(&dir, &["--no-clippy", "--no-cache", "embeds::"])
-			.output()
-			.unwrap();
+		let out = strict(&dir, &["--no-clippy", "embeds::"]).output().unwrap();
+		let report = text(&out);
 		assert!(
-			out.status.success() && text(&out).contains("1 passed"),
-			"{}",
-			text(&out)
+			out.status.success() && report.contains(note) && report.contains(REPLAYED),
+			"{report}"
 		);
+	}
+
+	/// A workspace of two packages, `app` depending on `lib` by path, whose builds read what Cargo
+	/// reruns on each way it does: sources, a file `include_str!` reads, a variable `option_env!`
+	/// reads, a build script's `rerun-if-changed` file and `rerun-if-env-changed` variable, and a
+	/// build script that names nothing, which reruns on its whole package. Its member glob lists
+	/// `crates`. With `warns`, `app` holds an unused variable.
+	fn packages_fixture(name: &str, warns: bool) -> Scratch {
+		let dir = scratch(name);
+		let write = |path: &str, text: &str| {
+			let path = dir.join(path);
+			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+			std::fs::write(path, text).unwrap();
+		};
+		write(
+			"Cargo.toml",
+			"[workspace]\nmembers = [\"crates/*\"]\nresolver = \"3\"\n",
+		);
+		write("README.md", "a workspace\n");
+		write(
+			"crates/app/Cargo.toml",
+			"[package]\nname = \"app\"\nedition = \"2024\"\n\n[dependencies]\nlib = { path = \"../lib\" }\n\n[features]\nextra = []\n",
+		);
+		write(
+			"crates/app/build.rs",
+			"fn main() {\n\tprintln!(\"cargo::rerun-if-changed=build.rs\");\n\tprintln!(\"cargo::rerun-if-changed=gen.txt\");\n\tprintln!(\"cargo::rerun-if-env-changed=FX_SCRIPT\");\n}\n",
+		);
+		write("crates/app/gen.txt", "generated\n");
+		write("crates/app/data.txt", "data\n");
+		write(
+			"crates/app/src/lib.rs",
+			&format!(
+				"pub const DATA: &str = include_str!(\"../data.txt\");\npub const BUILT: Option<&str> = option_env!(\"FX_BUILT\");\n{}\n#[test]\nfn app() {{ assert!(lib::one() == 1 && !DATA.is_empty()); }}\n",
+				if warns {
+					"pub fn warns() { let unused = 1; }"
+				} else {
+					""
+				}
+			),
+		);
+		write(
+			"crates/lib/Cargo.toml",
+			"[package]\nname = \"lib\"\nedition = \"2024\"\n",
+		);
+		write("crates/lib/build.rs", "fn main() {}\n");
+		write("crates/lib/notes.txt", "notes\n");
+		write(
+			"crates/lib/src/lib.rs",
+			"pub fn one() -> usize { 1 }\n\n#[test]\nfn lib() { assert_eq!(one(), 1); }\n",
+		);
+		dir
+	}
+
+	/// `swole test` of the packages fixture `dir` with `args`, the test cache in `cache`, and
+	/// `env` set, whether it passed, and what it printed.
+	fn packages_run(dir: &Path, cache: &Path, args: &[&str], env: &[(&str, &str)]) -> (bool, String) {
+		let mut command = strict(dir, args);
+		command
+			.env("XDG_CACHE_HOME", cache)
+			.env_remove("FX_BUILT")
+			.env_remove("FX_SCRIPT")
+			.envs(env.iter().copied());
+		let out = command.output().unwrap();
+		(out.status.success(), text(&out))
+	}
+
+	const SKIPPED: &str = "so Cargo did not run";
+
+	#[test]
+	fn replays_a_build_without_cargo_from_another_checkout_for_the_same_request_alone() {
+		let dir = packages_fixture("swole-test-packages", true);
+		let cache = dir.join("cache");
+		let run = |dir: &Path, args: &[&str]| packages_run(dir, &cache, args, &[]);
+		let (passed, report) = run(&dir, &["--no-clippy", "--allow-warnings"]);
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(
+			passed && report.contains("2 passed") && !report.contains(SKIPPED),
+			"{report}"
+		);
+		let (passed, report) = run(&dir, &["--no-clippy", "--allow-warnings"]);
+		assert!(
+			passed && report.contains(SKIPPED) && report.contains("2 passed"),
+			"{report}"
+		);
+
+		// Another checkout of the same files and lockfile, with no target directory, replays the
+		// build.
+		let other = packages_fixture("swole-test-packages-other", true);
+		std::fs::copy(dir.join("Cargo.lock"), other.join("Cargo.lock")).unwrap();
+		let (passed, report) = run(&other, &["--no-clippy", "--allow-warnings"]);
+		assert!(passed && report.contains(SKIPPED), "{report}");
+		assert!(!other.join("target").exists());
+
+		// Denying warnings, as a plain run does, is another request: its build fails.
+		let (passed, report) = run(&other, &["--no-clippy"]);
+		assert!(!passed && !report.contains(SKIPPED), "{report}");
+		// So is another feature selection, which builds.
+		let (passed, report) = run(
+			&other,
+			&["--no-clippy", "--allow-warnings", "--", "--features", "app/extra"],
+		);
+		assert!(passed && !report.contains(SKIPPED), "{report}");
+	}
+
+	/// What an edit is called, the edit, the variables and arguments its run takes, and whether
+	/// Cargo leaves the build fresh.
+	type Case = (
+		&'static str,
+		Edit,
+		&'static [(&'static str, &'static str)],
+		&'static [&'static str],
+		bool,
+	);
+
+	/// A change to a workspace, which `apply` makes or undoes.
+	enum Edit {
+		None,
+		/// Text appended to a file.
+		Append(&'static str, &'static str),
+		/// A directory created with files.
+		Create(&'static str, &'static [(&'static str, &'static str)]),
+	}
+
+	impl Edit {
+		fn apply(&self, dir: &Path, apply: bool) {
+			match (self, apply) {
+				(Edit::None, _) => {}
+				(Edit::Append(path, text), _) => {
+					let path = dir.join(path);
+					let now = std::fs::read_to_string(&path).unwrap();
+					let edited = match apply {
+						true => format!("{now}{text}"),
+						false => now.strip_suffix(text).unwrap().to_owned(),
+					};
+					std::fs::write(&path, edited).unwrap();
+				}
+				(Edit::Create(path, files), true) => {
+					for (name, text) in *files {
+						let file = dir.join(path).join(name);
+						std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+						std::fs::write(file, text).unwrap();
+					}
+				}
+				(Edit::Create(path, _), false) => std::fs::remove_dir_all(dir.join(path)).unwrap(),
+			}
+		}
+	}
+
+	/// Each edit Cargo rebuilds on also misses the recorded build, which a real Cargo build
+	/// decides: after each, a run that skipped Cargo is checked against Cargo's own freshness, by a
+	/// run with an empty test cache from a target directory built for the unedited workspace.
+	#[test]
+	fn misses_the_recorded_build_whenever_cargo_rebuilds() {
+		let dir = packages_fixture("swole-test-packages-differential", false);
+		let cache = dir.join("cache");
+		let oracle = dir.join("oracle-cache");
+		let args = ["--no-clippy"];
+		let run = |env: &[(&str, &str)], args: &[&str]| packages_run(&dir, &cache, args, env);
+		// Cargo's own run, with no recorded build to skip it, which builds what is stale.
+		let cargo = |env: &[(&str, &str)], args: &[&str]| {
+			let _ = std::fs::remove_dir_all(&oracle);
+			let (passed, report) = packages_run(&dir, &oracle, args, env);
+			assert!(passed && !report.contains(SKIPPED), "{report}");
+			report.contains("Compiling ")
+		};
+		let (passed, report) = run(&[], &args);
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(passed, "{report}");
+		// Each edit, the variables and arguments it runs with, and whether Cargo leaves the build
+		// fresh, which the recorded build should then match.
+		let edits: [Case; 13] = [
+			("nothing", Edit::None, &[], &[], true),
+			(
+				"a file outside every package",
+				Edit::Append("README.md", "more\n"),
+				&[],
+				&[],
+				true,
+			),
+			(
+				"a source",
+				Edit::Append("crates/app/src/lib.rs", "// more\n"),
+				&[],
+				&[],
+				false,
+			),
+			(
+				"an included file",
+				Edit::Append("crates/app/data.txt", "!"),
+				&[],
+				&[],
+				false,
+			),
+			(
+				"a dependency's source",
+				Edit::Append("crates/lib/src/lib.rs", "// more\n"),
+				&[],
+				&[],
+				false,
+			),
+			(
+				"a rerun-if-changed file",
+				Edit::Append("crates/app/gen.txt", "more\n"),
+				&[],
+				&[],
+				false,
+			),
+			(
+				"a file of a package whose script names none",
+				Edit::Append("crates/lib/notes.txt", "more\n"),
+				&[],
+				&[],
+				false,
+			),
+			(
+				"a manifest",
+				Edit::Append("crates/app/Cargo.toml", "default = [\"extra\"]\n"),
+				&[],
+				&[],
+				false,
+			),
+			(
+				"a new member",
+				Edit::Create(
+					"crates/new",
+					&[
+						("Cargo.toml", "[package]\nname = \"new\"\nedition = \"2024\"\n"),
+						("src/lib.rs", "#[test]\nfn new() {}\n"),
+					],
+				),
+				&[],
+				&[],
+				false,
+			),
+			(
+				"a config file",
+				Edit::Create(
+					".cargo",
+					&[("config.toml", "[build]\nrustflags = [\"--cfg\", \"fx\"]\n")],
+				),
+				&[],
+				&[],
+				false,
+			),
+			("an option_env! variable", Edit::None, &[("FX_BUILT", "1")], &[], false),
+			(
+				"a rerun-if-env-changed variable",
+				Edit::None,
+				&[("FX_SCRIPT", "1")],
+				&[],
+				false,
+			),
+			("a feature", Edit::None, &[], &["--", "--features", "app/extra"], false),
+		];
+		let mut matched = 0;
+		for (what, edit, env, extra, fresh) in edits {
+			let all: Vec<&str> = args.iter().chain(extra).copied().collect();
+			edit.apply(&dir, true);
+			let (passed, report) = run(env, &all);
+			assert!(passed, "{what}: {report}");
+			let skipped = report.contains(SKIPPED);
+			// A run that built is Cargo's own verdict; one that skipped it is checked against Cargo's.
+			let rebuilt = match skipped {
+				true => cargo(env, &all),
+				false => report.contains("Compiling "),
+			};
+			assert!(
+				!(skipped && rebuilt),
+				"{what}: the recorded build matched where Cargo rebuilt"
+			);
+			assert_eq!(
+				!rebuilt,
+				fresh,
+				"{what}: Cargo {} the build",
+				if rebuilt { "rebuilt" } else { "kept" }
+			);
+			matched += usize::from(skipped);
+			edit.apply(&dir, false);
+			// Leaves the target directory built for the unedited workspace.
+			cargo(&[], &args);
+		}
+		// Only the edits Cargo ignores matched.
+		assert_eq!(matched, 2);
 	}
 }
