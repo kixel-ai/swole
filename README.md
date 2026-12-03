@@ -407,7 +407,14 @@ A result in `quick` is the one measured earlier, native counters and all; reuse 
 suffices and pass `--no-cache` when a fresh count is the point. `--no-cache` reads and writes no
 result and never relaxes a check: `sim` still fails a measured read. `bench` never reuses a
 result, and rejects the flag. A record is replaced by the benchmark's next result, so the
-cache holds at most one per benchmark and checkout; delete `~/.cache/swole/results` to clear it.
+cache holds at most one per benchmark and checkout, and a [compare](#compare) one per side;
+delete `~/.cache/swole/results` to clear it. When one side of a `sim` compare has no record that
+holds, it checks the other side's, so a benchmark whose inputs are the same on both sides counts
+under Valgrind once, and alternating between two revisions keeps both warm; the reason a side with
+no record of its own measures fresh is then the other side's, `since the other side counted`. A
+change the trace misses (a `dlopen`ed library, a walk of `environ`) then shows as no change even
+on a first compare, so pass `--no-cache` for one. `quick` never checks the other side, since a
+native count reused across sides would show no change at all.
 
 ## Compare
 
