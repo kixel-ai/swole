@@ -1312,14 +1312,22 @@ mod tests {
 		let mut digests = Digests::new();
 		let host = trace.host(&roots, true, &mut digests).unwrap();
 		let digest = format!("open 0 {} digest=", path_text(&descriptor.resolved));
-		assert!(host.len() == 1 && host.first().unwrap().starts_with(&digest), "{host:?}");
+		assert!(
+			host.len() == 1 && host.first().unwrap().starts_with(&digest),
+			"{host:?}"
+		);
 		// A run streams each file once, so a digest it already took stands without a reread.
 		let key = (descriptor.resolved.clone(), descriptor.stamp.clone());
 		digests.insert(key, "memo".to_owned());
 		assert_eq!(descriptor.digest(&mut digests).unwrap(), "memo");
 		// Yet each use still checks the file it stands for.
 		std::fs::write(&first, "new contents").unwrap();
-		assert!(descriptor.digest(&mut digests).unwrap_err().contains("identity changed"));
+		assert!(
+			descriptor
+				.digest(&mut digests)
+				.unwrap_err()
+				.contains("identity changed")
+		);
 		assert!(
 			opened
 				.digest(&mut Digests::new())
