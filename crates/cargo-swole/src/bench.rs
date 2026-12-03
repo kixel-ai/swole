@@ -884,7 +884,7 @@ struct Profiling<'a> {
 fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Option<(String, crate::profile::Profile)>, String> {
 	#[cfg(target_os = "linux")]
 	{
-		let mut command = Process::command(job, Some(how.cpus), Some(how.preload))?;
+		let mut command = Process::command(job, Some(how.cpus), Some(how.preload), dir)?;
 		command.env(PROFILE, "1");
 		let armed = crate::profile::arm(&mut command, how.sampling, how.cpus)?;
 		let mut process = Process::start(&job.label, command, dir)?;
@@ -992,7 +992,7 @@ fn profiled_nothing(label: &str, dir: &Path) -> String {
 fn trace(job: &Job, how: Tracing, dir: &Path) -> Result<Vec<Measure>, String> {
 	#[cfg(target_os = "linux")]
 	{
-		let mut command = Process::command(job, Some(how.cpus), how.preload)?;
+		let mut command = Process::command(job, Some(how.cpus), how.preload, dir)?;
 		command.env(PROFILE, "1");
 		let tracing = how.tracing.clone();
 		let armed = crate::profile::hand(
@@ -1830,12 +1830,31 @@ impl Process {
 	/// of one call, which no time keeps, answers only after setup, so no kept sample's wall time
 	/// takes it in.
 	fn spawn(job: &Job, cpus: Option<&[usize]>, preload: Option<&Path>, dir: &Path) -> Result<Self, String> {
-		Self::start(&job.label, Self::command(job, cpus, preload)?, dir)
+		Self::start(&job.label, Self::command(job, cpus, preload, dir)?, dir)
 	}
 
 	/// What starts `job`'s target timing, as [`Process::spawn`] says.
-	fn command(job: &Job, cpus: Option<&[usize]>, preload: Option<&Path>) -> Result<std::process::Command, String> {
-		let mut command = job.command();
+	fn command(
+		job: &Job,
+		cpus: Option<&[usize]>,
+		preload: Option<&Path>,
+		dir: &Path,
+	) -> Result<std::process::Command, String> {
+		// A copy of its own, so where the file's pages land in memory is drawn anew for each process,
+		// as noise its floor measures, rather than fixed for each side's executable for as long as the
+		// host caches it.
+		std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+		// Absolute, since the process runs in its package's directory.
+		let program =
+			std::path::absolute(dir.join("bench")).map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+		std::fs::copy(job.command.get_program(), &program).map_err(|e| {
+			format!(
+				"cannot copy {} to {}: {e}",
+				Path::new(job.command.get_program()).display(),
+				program.display()
+			)
+		})?;
+		let mut command = job.command_running(&program);
 		if let Some(cpus) = cpus {
 			perf::pin_command(&mut command, cpus);
 		}
@@ -2142,8 +2161,16 @@ mod tests {
 		// Beside the test's own executable, in the build's target directory, not a shared one.
 		let exe = std::env::current_exe().unwrap();
 		let dir = exe.with_file_name(format!("swole-bytes-{}", std::process::id()));
-		let mut command = std::process::Command::new("sh");
-		command.args(["-c", r"while read n; do printf '\377\n'; echo swole sample $n; done"]);
+		// A path, as Cargo gives every target, which each process runs a copy of: a script, since
+		// macOS runs no copy of its own shell.
+		let script = exe.with_file_name(format!("swole-bytes-{}.sh", std::process::id()));
+		std::fs::write(
+			&script,
+			"#!/bin/sh\nwhile read n; do printf '\\377\\n'; echo swole sample $n; done\n",
+		)
+		.unwrap();
+		std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+		let command = std::process::Command::new(&script);
 		let job = Job {
 			label: "bytes".to_owned(),
 			command,
@@ -2158,6 +2185,7 @@ mod tests {
 		process.finish().unwrap();
 		assert_eq!(std::fs::read(dir.join("stdout")).unwrap(), b"\xff\n\xff\n");
 		std::fs::remove_dir_all(&dir).unwrap();
+		std::fs::remove_file(&script).unwrap();
 	}
 
 	#[test]

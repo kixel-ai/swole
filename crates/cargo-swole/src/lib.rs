@@ -454,7 +454,12 @@ impl Job {
 
 	/// A new command that launches the job as its own does, so a job can run more than once.
 	pub(crate) fn command(&self) -> Command {
-		let mut command = Command::new(self.command.get_program());
+		self.command_running(Path::new(self.command.get_program()))
+	}
+
+	/// A new command that launches the job as its own does, but runs `program` in its place.
+	pub(crate) fn command_running(&self, program: &Path) -> Command {
+		let mut command = Command::new(program);
 		command.args(self.command.get_args());
 		for (key, value) in self.command.get_envs() {
 			match value {

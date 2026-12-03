@@ -645,7 +645,9 @@ processes are not shimmed for randomness or time, so their randomness, clock, an
 the host's own, but each one's arguments and environment are padded to 960 KiB with
 `SWOLE_PAD_00` to `_15`, as [a count's are](#paths-and-the-environment) (to less, which macOS's
 limit leaves room for), so a process starts its stack at the same alignment whatever path it
-runs from.
+runs from, and each runs a fresh copy of its executable in the run's own directory, so where the
+host lays the file's pages in memory is drawn anew for each process rather than fixed for each
+side's file as long as the host caches it.
 
 `swole bench <base>` builds `<base>` in the worktree a compare keeps, then the working tree,
 and times each benchmark both have in two processes, the base's and the head's, alive together.
@@ -658,9 +660,10 @@ contending for memory against a memory-bound side, still widens the change's int
 pairing cannot remove, only balance; the interval takes the ratios as independent, so a run
 that such load spans for long holds less than it says. Two processes of one build still differ,
 by where each lands in memory and on the CPU, which no interval holds: unpadded, the path each
-ran from alone moved benchmarks of byte-identical executables by up to 9%, and padded, two
-processes still differ by a few tenths of a percent to a few percent, which their
-[noise floor](#timing-floors) measures. Each side's time is its own samples' median, and the change
+ran from alone moved benchmarks of byte-identical executables by up to 9%, and padded, each
+side's own file still moved some by a percent or more, the same way in every run. Padded and
+copied, two processes still differ, by a few tenths of a percent for most benchmarks and by up
+to several percent for a few short ones, which their [noise floor](#timing-floors) measures. Each side's time is its own samples' median, and the change
 is the median of each pair's ratio, head over base, with a 95% confidence interval from the
 order statistics around it, whatever the ratios' distribution, printed as a Markdown
 table. The pairs stop once that interval leaves out no change or is within about 2% either way,
