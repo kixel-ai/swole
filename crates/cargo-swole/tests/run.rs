@@ -2673,6 +2673,556 @@ fn main() {
 }
 
 #[test]
+fn reuses_counts_until_observed_metadata_or_access_changes() {
+	use std::fs::{File, FileTimes, Permissions};
+	use std::io::Write;
+	use std::os::fd::{AsRawFd, FromRawFd};
+	use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+	use std::time::SystemTime;
+
+	let repo = scratch("reuse-metadata");
+	let cache = scratch("reuse-metadata-cache");
+	reader(&repo);
+	let package = repo.join("a");
+	let file = package.join("fixture.bin");
+	std::fs::set_permissions(&file, Permissions::from_mode(0o700)).unwrap();
+	std::fs::copy(&file, package.join("same-contents")).unwrap();
+	symlink("fixture.bin", package.join("descriptor-link")).unwrap();
+	symlink("fixture.bin", package.join("link")).unwrap();
+	std::fs::create_dir(package.join("directory")).unwrap();
+	std::fs::create_dir(package.join("next-directory")).unwrap();
+	std::fs::set_permissions(package.join("directory"), Permissions::from_mode(0o700)).unwrap();
+	std::fs::set_permissions(package.join("next-directory"), Permissions::from_mode(0o701)).unwrap();
+	symlink("directory", package.join("cwd-link")).unwrap();
+	let mut master = -1;
+	let mut slave = -1;
+	// SAFETY: the outputs are writable, and no name, terminal settings, or window size is needed.
+	let opened = unsafe {
+		libc::openpty(
+			&mut master,
+			&mut slave,
+			std::ptr::null_mut(),
+			std::ptr::null(),
+			std::ptr::null(),
+		)
+	};
+	assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+	// SAFETY: openpty returned two fresh owned descriptors.
+	let (_master, mut slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+	let device = std::fs::read_link(format!("/proc/self/fd/{}", slave.as_raw_fd())).unwrap();
+	slave
+		.set_times(FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+		.unwrap();
+	std::fs::write(package.join("device"), device.as_os_str().as_encoded_bytes()).unwrap();
+	let manifest = package.join("Cargo.toml");
+	let text = std::fs::read_to_string(&manifest).unwrap().replacen(
+		"[dev-dependencies]\n",
+		"[dev-dependencies]\nlibc = \"0.2.191\"\n",
+		1,
+	);
+	std::fs::write(&manifest, text + "\n[[bench]]\nname = \"more\"\nharness = false\n").unwrap();
+	std::fs::write(
+		package.join("benches/more.rs"),
+		r#"use std::fs::{File, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+fn links() -> u64 {
+	let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+	let mut statx = std::mem::MaybeUninit::<libc::statx>::zeroed();
+	let path = c"fixture.bin";
+	// SAFETY: the path is NUL-terminated and both output buffers are writable.
+	unsafe {
+		assert_eq!(libc::fstatat(libc::AT_FDCWD, path.as_ptr(), stat.as_mut_ptr(), libc::AT_EMPTY_PATH), 0);
+		assert_eq!(libc::statx(libc::AT_FDCWD, path.as_ptr(), libc::AT_EMPTY_PATH, libc::STATX_NLINK, statx.as_mut_ptr()), 0);
+		let links = stat.assume_init().st_nlink;
+		assert_eq!(links, u64::from(statx.assume_init().stx_nlink));
+		links
+	}
+}
+fn descriptor_links() -> u64 {
+	File::open("descriptor-link").unwrap().metadata().unwrap().nlink()
+}
+fn path_only() -> u64 {
+	OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open("link")
+		.unwrap().metadata().unwrap().nlink()
+}
+fn path_mode(path: &std::ffi::CStr) -> u64 {
+	let mut stat = std::mem::MaybeUninit::<libc::statx>::uninit();
+	// SAFETY: the path is a C string and stat is writable.
+	assert_eq!(unsafe { libc::statx(libc::AT_FDCWD, path.as_ptr(), 0, libc::STATX_MODE, stat.as_mut_ptr()) }, 0);
+	// SAFETY: statx succeeded.
+	u64::from(unsafe { stat.assume_init() }.stx_mode)
+}
+fn directory_mode() -> u64 {
+	path_mode(c"directory")
+}
+fn device_mode() -> u64 {
+	let path = std::ffi::CString::new(include_str!("../device")).unwrap();
+	path_mode(&path)
+}
+fn cwd_mode() -> u64 {
+	std::env::set_current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/cwd-link")).unwrap();
+	let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
+	// SAFETY: the path is an empty C string and the output buffer is writable.
+	let result = unsafe {
+		libc::statx(libc::AT_FDCWD, c"".as_ptr(), libc::AT_EMPTY_PATH, libc::STATX_MODE, stat.as_mut_ptr())
+	};
+	assert_eq!(result, 0);
+	// SAFETY: statx succeeded.
+	u64::from(unsafe { stat.assume_init() }.stx_mode)
+}
+fn executable() -> u64 {
+	// SAFETY: the path is a C string; X_OK tests execution permission.
+	u64::from(unsafe { libc::access(c"fixture.bin".as_ptr(), libc::X_OK) } == 0)
+}
+fn effective_executable() -> u64 {
+	// SAFETY: the path is a C string; AT_EACCESS tests effective execution permission.
+	u64::from(unsafe { libc::faccessat(libc::AT_FDCWD, c"link".as_ptr(), libc::X_OK, libc::AT_EACCESS) } == 0)
+}
+fn link_executable() -> u64 {
+	// SAFETY: the path is a C string; AT_SYMLINK_NOFOLLOW tests the link itself.
+	u64::from(unsafe {
+		libc::faccessat(
+			libc::AT_FDCWD, c"link".as_ptr(), libc::X_OK, libc::AT_SYMLINK_NOFOLLOW | libc::AT_EMPTY_PATH,
+		)
+	} == 0)
+}
+fn descriptor_executable() -> u64 {
+	let file = OpenOptions::new().read(true).custom_flags(libc::O_PATH).open("fixture.bin").unwrap();
+	// SAFETY: the descriptor is open, and AT_EMPTY_PATH applies the check to it directly.
+	u64::from(unsafe { libc::faccessat(file.as_raw_fd(), c"".as_ptr(), libc::X_OK, libc::AT_EMPTY_PATH) } == 0)
+}
+
+macro_rules! case {
+	($name:ident, $setup:ident) => {
+		#[swole::bench(setup = $setup)]
+		fn $name(value: &u64) {
+			for i in 0..*value {
+				std::hint::black_box(i);
+			}
+		}
+	};
+}
+case!(file, links);
+case!(descriptor_file, descriptor_links);
+case!(symlink, path_only);
+case!(directory, directory_mode);
+case!(device, device_mode);
+case!(cwd, cwd_mode);
+case!(access, executable);
+case!(faccessat, effective_executable);
+case!(access_link_only, link_executable);
+case!(descriptor_access, descriptor_executable);
+
+fn main() {
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
+	let names = [
+		"a/benches/more.rs::access",
+		"a/benches/more.rs::access_link_only",
+		"a/benches/more.rs::cwd",
+		"a/benches/more.rs::descriptor_access",
+		"a/benches/more.rs::descriptor_file",
+		"a/benches/more.rs::device",
+		"a/benches/more.rs::directory",
+		"a/benches/more.rs::faccessat",
+		"a/benches/more.rs::file",
+		"a/benches/more.rs::symlink",
+	];
+	let sim = |args: &[&str]| reusing(&repo, &cache, "sim", &[], args, &names);
+	let (cold, err, _) = sim(&[]);
+	assert!(reuse_line(&err).starts_with("0 of 10"), "{err}");
+	let (warm, err, _) = sim(&[]);
+	assert!(reuse_line(&err).starts_with("8 of 10"), "{err}");
+	assert_eq!(warm, cold);
+
+	std::fs::hard_link(&file, package.join("hard-link")).unwrap();
+	std::fs::write(package.join("directory/unrelated"), "").unwrap();
+	slave.write_all(b"hello").unwrap();
+	assert_ne!(slave.metadata().unwrap().mtime(), 0);
+	let (updated, err, report) = sim(&[]);
+	assert!(reuse_line(&err).starts_with("6 of 10"), "{err}");
+	assert_ne!(updated, warm);
+	let (fresh, _, fresh_report) = sim(&["--no-cache"]);
+	assert_eq!((updated, report), (fresh, fresh_report));
+
+	std::fs::remove_file(package.join("descriptor-link")).unwrap();
+	symlink("same-contents", package.join("descriptor-link")).unwrap();
+	std::fs::remove_file(package.join("cwd-link")).unwrap();
+	symlink("next-directory", package.join("cwd-link")).unwrap();
+	let (updated, err, report) = sim(&[]);
+	assert!(reuse_line(&err).starts_with("7 of 10"), "{err}");
+	let (fresh, _, fresh_report) = sim(&["--no-cache"]);
+	assert_eq!((updated, report), (fresh, fresh_report));
+
+	std::fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+	let (updated, err, report) = sim(&[]);
+	assert!(reuse_line(&err).starts_with("5 of 10"), "{err}");
+	assert!(report.contains("fixture.bin mode=1 flags=0x1000"), "{report}");
+	assert!(report.contains("next-directory mask=2 flags=0x1000"), "{report}");
+	let (fresh, _, fresh_report) = sim(&["--no-cache"]);
+	assert_eq!((updated, report), (fresh, fresh_report));
+}
+
+#[test]
+fn remeasures_when_setup_path_stats_change() {
+	use std::fs::{File, FileTimes};
+	use std::os::unix::fs::symlink;
+	use std::time::{Duration, SystemTime};
+
+	let repo = scratch("reuse-path-stats");
+	let cache = scratch("reuse-path-stats-cache");
+	reader(&repo);
+	let package = repo.join("a");
+	let manifest = package.join("Cargo.toml");
+	let text = std::fs::read_to_string(&manifest).unwrap().replacen(
+		"[dev-dependencies]\n",
+		"[dev-dependencies]\nlibc = \"0.2.191\"\n",
+		1,
+	);
+	std::fs::write(&manifest, text + "\n[[bench]]\nname = \"more\"\nharness = false\n").unwrap();
+	std::fs::write(package.join("benches/more.rs"), "fn main() {}\n").unwrap();
+	for dir in ["directory", "old", "new"] {
+		std::fs::create_dir(package.join(dir)).unwrap();
+	}
+	let directory = File::open(package.join("directory")).unwrap();
+	let set_mtime = |seconds| {
+		let time = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+		directory.set_times(FileTimes::new().set_modified(time)).unwrap();
+		assert_eq!(directory.metadata().unwrap().modified().unwrap(), time);
+	};
+	set_mtime(2);
+	for dir in ["old", "new"] {
+		std::fs::write(package.join(dir).join("input"), "same contents").unwrap();
+	}
+	std::fs::hard_link(package.join("old/input"), package.join("old/alias")).unwrap();
+	for name in ["statx", "legacy"] {
+		symlink("old", package.join(name)).unwrap();
+		symlink("new", package.join(format!("next-{name}"))).unwrap();
+	}
+	std::fs::write(
+		package.join("benches/e.rs"),
+		r#"use std::ffi::CStr;
+
+fn path_statx(path: &CStr, mask: u32) -> libc::statx {
+	let mut stat = std::mem::MaybeUninit::<libc::statx>::uninit();
+	// SAFETY: path is a C string and stat is writable.
+	assert_eq!(unsafe { libc::statx(libc::AT_FDCWD, path.as_ptr(), 0, mask, stat.as_mut_ptr()) }, 0);
+	// SAFETY: statx succeeded.
+	let stat = unsafe { stat.assume_init() };
+	assert_eq!(stat.stx_mask & mask, mask);
+	stat
+}
+
+fn retarget(from: &str, to: &str) {
+	if let Err(error) = std::fs::rename(from, to) {
+		assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+	}
+}
+
+fn directory_setup() -> u64 {
+	path_statx(c"directory", libc::STATX_MTIME).stx_mtime.tv_sec.try_into().unwrap()
+}
+
+fn statx_setup() -> u64 {
+	let links = path_statx(c"statx/input", libc::STATX_NLINK).stx_nlink.into();
+	retarget("next-statx", "statx");
+	links
+}
+
+fn legacy_setup() -> u64 {
+	let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+	// SAFETY: the path is a C string and stat is writable.
+	assert_eq!(unsafe { libc::stat(c"legacy/input".as_ptr(), stat.as_mut_ptr()) }, 0);
+	// SAFETY: stat succeeded.
+	let links = unsafe { stat.assume_init() }.st_nlink;
+	retarget("next-legacy", "legacy");
+	links
+}
+
+macro_rules! case {
+	($name:ident, $setup:ident) => {
+		#[swole::bench(setup = $setup)]
+		fn $name(links: &u64) {
+			for i in 0..*links * 1000 {
+				std::hint::black_box(i);
+			}
+		}
+	};
+}
+case!(directory, directory_setup);
+case!(statx, statx_setup);
+case!(legacy, legacy_setup);
+
+fn main() {
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
+
+	let run =
+		|name: &str, args: &[&str]| reusing(&repo, &cache, "sim", &[], args, &[&format!("a/benches/e.rs::{name}")]);
+	let (cold, _, _) = run("directory", &[]);
+	let (warm, err, _) = run("directory", &[]);
+	assert!(reuse_line(&err).starts_with("1 of 1"), "{err}");
+	assert_eq!(warm, cold);
+	set_mtime(3);
+	let (updated, err, report) = run("directory", &[]);
+	assert!(reuse_line(&err).starts_with("0 of 1"), "{err}");
+	assert_ne!(updated, cold);
+	let (fresh, _, fresh_report) = run("directory", &["--no-cache"]);
+	assert_eq!((updated, report), (fresh, fresh_report));
+
+	for name in ["statx", "legacy"] {
+		let (cold, err, _) = run(name, &[]);
+		// The count and allocation passes saw different results for the same pathname.
+		assert!(
+			err.contains("cannot verify the metadata returned for") && err.contains(&format!("/{name}/input")),
+			"{err}"
+		);
+		let (updated, err, report) = run(name, &[]);
+		assert!(reuse_line(&err).starts_with("0 of 1"), "{err}");
+		assert_ne!(updated, cold);
+		let (fresh, _, fresh_report) = run(name, &["--no-cache"]);
+		assert_eq!((&updated, report), (&fresh, fresh_report));
+		let (warm, err, _) = run(name, &[]);
+		assert!(reuse_line(&err).starts_with("1 of 1"), "{err}");
+		assert_eq!(warm, fresh);
+	}
+}
+
+#[test]
+fn remeasures_when_an_open_target_moves_during_setup() {
+	use std::os::fd::AsRawFd;
+
+	let repo = scratch("reuse-open-target");
+	let cache = scratch("reuse-open-target-cache");
+	reader(&repo);
+	let package = repo.join("a");
+	let manifest = package.join("Cargo.toml");
+	let text = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(&manifest, text + "\n[[bench]]\nname = \"more\"\nharness = false\n").unwrap();
+	std::fs::write(package.join("benches/more.rs"), "fn main() {}\n").unwrap();
+	for dir in ["old", "new"] {
+		std::fs::create_dir(package.join(dir)).unwrap();
+		std::fs::write(package.join(dir).join("input"), "same contents").unwrap();
+	}
+	std::fs::hard_link(package.join("old/input"), package.join("old/alias")).unwrap();
+	std::os::unix::fs::symlink("old", package.join("current")).unwrap();
+	std::os::unix::fs::symlink("new", package.join("next-current")).unwrap();
+	std::fs::write(
+		package.join("benches/e.rs"),
+		r#"use std::fs::{self, File};
+use std::os::unix::fs::MetadataExt;
+
+fn setup() -> u64 {
+	let input = File::open("current/input").unwrap();
+	// Switch the parent link after opening, without touching either input file.
+	if let Err(error) = fs::rename("next-current", "current") {
+		assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+	}
+	input.metadata().unwrap().nlink()
+}
+
+#[swole::bench(setup = setup)]
+fn links(links: &u64) {
+	for i in 0..*links {
+		std::hint::black_box(i);
+	}
+}
+
+fn main() {
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
+	let run = |args: &[&str]| reusing(&repo, &cache, "sim", &[], args, &["a/benches/e.rs::links"]);
+	let (cold, _, _) = run(&[]);
+	let (updated, err, report) = run(&[]);
+	assert!(reuse_line(&err).starts_with("0 of 1"), "{err}");
+	assert_ne!(updated, cold);
+	let (warm, err, _) = run(&[]);
+	assert!(reuse_line(&err).starts_with("1 of 1"), "{err}");
+	let (fresh, _, fresh_report) = run(&["--no-cache"]);
+	assert_eq!(warm, fresh);
+	assert_eq!((&updated, &report), (&fresh, &fresh_report));
+
+	// A bind remount can change only the mount ID. Exercise that cache lookup by changing
+	// just the ID in the record, without requiring a mount namespace in the test environment.
+	let results = cache.join("swole/results");
+	let place = std::fs::read_dir(results).unwrap().next().unwrap().unwrap().path();
+	let record = std::fs::read_dir(place)
+		.unwrap()
+		.map(|entry| entry.unwrap().path())
+		.find(|path| path.extension().is_some_and(|ext| ext == "json"))
+		.unwrap();
+	let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+	let target = package.join("new/input").canonicalize().unwrap();
+	let fd_stat = saved["files"]
+		.as_array_mut()
+		.unwrap()
+		.iter_mut()
+		.find(|pair| {
+			pair[0].as_str().is_some_and(|line| {
+				(matches!(line.split(' ').next(), Some("fstat" | "statx")) && line.contains("flags=0x1100"))
+					&& line.contains(target.to_str().unwrap())
+			})
+		})
+		.unwrap();
+	let (other, mount) = fd_stat[1].as_str().unwrap().rsplit_once(' ').unwrap();
+	let mount: u64 = mount.parse().unwrap();
+	let file = std::fs::File::open(&target).unwrap();
+	let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
+	// SAFETY: statx accepts a live file descriptor, empty C string, and writable buffer.
+	let rc = unsafe {
+		libc::statx(
+			file.as_raw_fd(),
+			c"".as_ptr(),
+			libc::AT_EMPTY_PATH,
+			libc::STATX_MNT_ID_UNIQUE,
+			stat.as_mut_ptr(),
+		)
+	};
+	assert_eq!(rc, 0);
+	// SAFETY: the buffer was zeroed and the statx call succeeded.
+	let stat = unsafe { stat.assume_init() };
+	assert_ne!(stat.stx_mask & libc::STATX_MNT_ID_UNIQUE, 0);
+	assert_eq!(mount, stat.stx_mnt_id);
+	fd_stat[1] = format!("{other} {}", mount ^ 1).into();
+	std::fs::write(&record, serde_json::to_vec(&saved).unwrap()).unwrap();
+	let (count, err, report) = run(&[]);
+	assert!(reuse_line(&err).starts_with("0 of 1"), "{err}");
+	assert!(err.contains(&format!("{} changed", target.display())), "{err}");
+	assert_eq!((count, report), (fresh, fresh_report));
+}
+
+#[test]
+fn reuses_only_current_descriptor_inputs() {
+	let repo = scratch("reuse-descriptor-inputs");
+	let cache = scratch("reuse-descriptor-inputs-cache");
+	reader(&repo);
+	let package = repo.join("a");
+	let manifest = package.join("Cargo.toml");
+	let text = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(&manifest, text + "\n[[bench]]\nname = \"more\"\nharness = false\n").unwrap();
+	std::fs::write(package.join("benches/more.rs"), "fn main() {}\n").unwrap();
+	for (dir, contents) in [("current", [2]), ("next", [9])] {
+		std::fs::create_dir(package.join(dir)).unwrap();
+		std::fs::write(package.join(dir).join("input"), contents).unwrap();
+	}
+	std::fs::write(
+		package.join("benches/e.rs"),
+		r#"use std::fs::{self, File};
+use std::io::Read;
+
+fn parallelism() -> usize {
+	std::thread::available_parallelism().unwrap().get()
+}
+
+#[swole::bench(setup = parallelism)]
+fn quota(size: &usize) -> usize {
+	std::hint::black_box(*size)
+}
+
+fn input() -> u8 {
+	let mut file = File::open("current/input").unwrap();
+	if fs::rename("current", "retired").is_ok() {
+		fs::rename("next", "current").unwrap();
+	}
+	let mut value = [0];
+	file.read_exact(&mut value).unwrap();
+	value[0]
+}
+
+#[swole::bench(setup = input)]
+fn replaced(value: &u8) {
+	for i in 0..*value {
+		std::hint::black_box(i);
+	}
+}
+
+fn main() {
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
+	let run = |name: &str, args: &[&str]| reusing(&repo, &cache, "sim", &[], args, &[name]);
+	let quota = "a/benches/e.rs::quota";
+	let (quota_cold, _, _) = run(quota, &[]);
+	let (quota_warm, quota_err, _) = run(quota, &[]);
+	let replaced = "a/benches/e.rs::replaced";
+	let (cold, _, _) = run(replaced, &[]);
+	let (updated, updated_err, report) = run(replaced, &[]);
+	let (fresh, _, fresh_report) = run(replaced, &["--no-cache"]);
+	assert!(
+		reuse_line(&quota_err).starts_with("1 of 1") && reuse_line(&updated_err).starts_with("0 of 1"),
+		"quota:\n{quota_err}\nreplacement:\n{updated_err}"
+	);
+	assert_eq!(quota_warm, quota_cold);
+	assert_ne!(updated, cold);
+	assert_eq!((updated, report), (fresh, fresh_report));
+}
+
+#[test]
+fn descriptor_provenance_overflow_keeps_the_measurement_trace() {
+	let repo = scratch("reuse-provenance-overflow");
+	let cache = scratch("reuse-provenance-overflow-cache");
+	reader(&repo);
+	let package = repo.join("a");
+	let manifest = package.join("Cargo.toml");
+	let text = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(&manifest, text + "\n[[bench]]\nname = \"more\"\nharness = false\n").unwrap();
+	std::fs::write(package.join("benches/more.rs"), "fn main() {}\n").unwrap();
+	// The short input names fit in the measurement trace. Their resolved paths alone exceed 1 MiB.
+	let mut target = PathBuf::new();
+	for _ in 0..4 {
+		target.push("d".repeat(210));
+	}
+	std::fs::create_dir_all(package.join(&target)).unwrap();
+	target.push("input");
+	std::fs::write(package.join(&target), []).unwrap();
+	for i in 0..1500 {
+		std::os::unix::fs::symlink(&target, package.join(format!("input-{i}"))).unwrap();
+	}
+	std::fs::write(
+		package.join("benches/e.rs"),
+		r#"fn setup() {
+	for i in 0..1500 {
+		std::fs::File::open(format!("input-{i}")).unwrap();
+	}
+}
+
+#[swole::bench(setup = setup)]
+fn count(_: &()) -> u64 {
+	(0..100).map(std::hint::black_box).sum()
+}
+
+fn main() {
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
+	let run = |args: &[&str]| reusing(&repo, &cache, "sim", &[], args, &["a/benches/e.rs::count"]);
+	let (fresh, _, fresh_report) = run(&["--no-cache"]);
+	let line = "open 0 a/input-1499 flags=";
+	assert!(fresh_report.contains(line), "the last open is missing from the report");
+	for _ in 0..2 {
+		let (count, err, report) = run(&[]);
+		assert!(reuse_line(&err).starts_with("0 of 1"), "{err}");
+		assert!(err.contains("cache input trace is incomplete"), "{err}");
+		assert_eq!((&count, &report), (&fresh, &fresh_report));
+	}
+}
+
+#[test]
 fn reuses_a_native_count_too() {
 	let repo = scratch("reuse-quick");
 	let cache = scratch("reuse-quick-cache");
@@ -2792,13 +3342,18 @@ fn a_sim_compare_reuses_the_other_sides_count_when_nothing_it_read_differs() {
 	// A setup fixture that differs, which no build reads, counts its benchmark again at the head
 	// alone, and leaves the base's record as it was.
 	std::fs::write(repo.join("a/fixture.bin"), [8u8; 64]).unwrap();
-	let (_, sides, err) = compare(&[]);
+	let (changed, sides, err) = compare(&[]);
 	assert_eq!(sides, ["3 of 3", "2 of 3"], "{err}");
 	assert!(
 		err.contains("fixture.bin changed since the other side counted"),
 		"{err}"
 	);
-	// Each side keeps its own record, so comparing the two revisions again counts nothing.
-	let (_, sides, err) = compare(&[]);
-	assert_eq!(sides, ["3 of 3", "3 of 3"], "{err}");
+	// Git replaces the tracked fixture at each checkout. The bytes come back, but its
+	// descriptor and stat observations do not. The two benchmarks that never read it stay warm.
+	let (repeated, sides, err) = compare(&[]);
+	assert_eq!(sides, ["2 of 3", "2 of 3"], "{err}");
+	assert_eq!(err.matches("fixture.bin changed").count(), 2, "{err}");
+	let (fresh, _, _) = compare(&["--no-cache"]);
+	assert_eq!(changed, fresh);
+	assert_eq!(repeated, fresh);
 }
