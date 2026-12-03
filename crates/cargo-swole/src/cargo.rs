@@ -1932,7 +1932,7 @@ mod tests {
 			("ws/.cargo/flags.toml", "[build]\nrustflags = [\"--cfg=m_include\"]\n"),
 			(
 				"ws/crate/.cargo/config.toml",
-				"[build]\nrustflags = [\"-C\", \"link-arg=-Wl,--as-needed\", \"--cfg=m_crate\"]\n",
+				"[build]\nrustflags = [\"-C\", \"opt-level=1\", \"--cfg=m_crate\"]\n",
 			),
 			("ws/crate/extra.toml", "[build]\nrustflags = [\"--cfg=m_extra\"]\n"),
 		];
@@ -1962,7 +1962,7 @@ mod tests {
 				"--cfg=m_include",
 				"--cfg=m_ws",
 				"-C",
-				"link-arg=-Wl,--as-needed",
+				"opt-level=1",
 				"--cfg=m_crate"
 			]
 		);

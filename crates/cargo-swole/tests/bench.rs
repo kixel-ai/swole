@@ -22,7 +22,13 @@ fn succeeded(out: &Output) {
 	);
 }
 
-/// A `metrics.json` with timing series and allocation series where the host counts them.
+/// The kind of time a timing series records.
+fn timing_kind(series: &str) -> Option<&str> {
+	let (kind, _) = series.split_once(" (")?;
+	matches!(kind, "time" | "own time").then_some(kind)
+}
+
+/// Reads the metrics file and checks the series it declares.
 fn read(path: &Path) -> Value {
 	let metrics: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
 	let units = metrics["units"].as_object().unwrap();
@@ -34,8 +40,8 @@ fn read(path: &Path) -> Value {
 			"{series}"
 		);
 		match name {
-			"time" => assert_eq!(unit, "ns"),
-			"spins" => (),
+			"time" | "own time" => assert_eq!(unit, "ns", "{series}"),
+			"spins" | "timer" => (),
 			_ => {
 				others.insert(name);
 			}
@@ -57,19 +63,20 @@ fn read(path: &Path) -> Value {
 }
 
 /// Each benchmark's time in a sample, a bare value: a time of one side has no interval.
-fn times(sample: &Value) -> Vec<(String, f64)> {
+fn times<'a>(sample: &Value, kind: impl Fn(&str) -> &'a str) -> Vec<(String, f64)> {
 	sample["metrics"]
 		.as_object()
 		.unwrap()
 		.iter()
 		.map(|(name, measures)| {
-			let mut times = measures
+			let mut timing = measures
 				.as_object()
 				.unwrap()
 				.iter()
-				.filter(|(series, _)| series.starts_with("time ("));
-			let (_, time) = times.next().unwrap_or_else(|| panic!("{name}: {measures}"));
-			assert!(times.next().is_none(), "{name}: {measures}");
+				.filter(|(key, _)| timing_kind(key).is_some());
+			let (series, time) = timing.next().unwrap_or_else(|| panic!("{name}: {measures}"));
+			assert_eq!(timing_kind(series), Some(kind(name)), "{name}");
+			assert!(timing.next().is_none(), "{name}: {measures}");
 			let time = time.as_object().unwrap();
 			assert_eq!(time.len(), 1, "{name}: {time:?}");
 			let value = time["value"].as_f64().unwrap();
@@ -112,7 +119,13 @@ fn times_each_harness_benchmark() {
 	let samples = metrics["samples"].as_array().unwrap();
 	assert_eq!(samples.len(), 1);
 	assert!(samples[0].get("commit").is_none());
-	let times = times(&samples[0]);
+	let times = times(&samples[0], |name| {
+		if name == format!("{file}timed") {
+			"own time"
+		} else {
+			"time"
+		}
+	});
 	let names: Vec<&str> = times.iter().map(|(name, _)| name.strip_prefix(file).unwrap()).collect();
 	assert_eq!(
 		names,
@@ -151,10 +164,17 @@ fn times_each_harness_benchmark() {
 	// has perf counters, each one's share of a call.
 	let report: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
 	assert_eq!(report["mode"], "bench");
-	let measure = format!("time ({})", report["fingerprint"].as_str().unwrap());
-	assert_eq!(metrics["units"][measure], "ns");
+	let host = report["fingerprint"].as_str().unwrap();
+	for kind in ["time", "own time"] {
+		assert_eq!(metrics["units"][format!("{kind} ({host})")], "ns");
+	}
 	let head = |name: &str| report["benchmarks"][format!("{file}{name}")]["head"].clone();
 	for name in &names {
+		let timer = if *name == "timed" { "own" } else { "wall" };
+		assert_eq!(
+			report["benchmarks"][format!("{file}{name}")]["timers"],
+			serde_json::json!({"head": timer})
+		);
 		let head = head(name);
 		assert_eq!(head["time"]["unit"], "ns", "{name}: {head}");
 		assert!(head["max RSS"]["value"].as_f64().unwrap() > 0.0, "{name}: {head}");
@@ -361,6 +381,24 @@ fn spins(work: u64, extra: &str) -> String {
 	)
 }
 
+/// Two timer kinds, with known self-reported durations and a counter named `timer`.
+fn timer_cases(wall: &str, own: &str, only: &str, millis: u64) -> String {
+	format!(
+		"use std::time::Duration;\n\
+		 use swole::Iterations;\n\
+		 static TIMER: swole::Counter = swole::Counter::new(\"timer\");\n\
+		 #[bench] fn {wall}() -> u64 {{ TIMER.add(3); spin(1000) }}\n\
+		 fn own(iterations: Iterations) -> Duration {{\n\
+		     let mut total = Duration::ZERO;\n\
+		     for _ in iterations {{ TIMER.add(7); black_box(spin(1000)); total += Duration::from_millis({millis}); }}\n\
+		     total\n\
+		 }}\n\
+		 #[bench] fn {own}(iterations: Iterations) -> Duration {{ own(iterations) }}\n\
+		 #[bench] fn own_to_own(iterations: Iterations) -> Duration {{ own(iterations) }}\n\
+		 #[bench] fn {only}(iterations: Iterations) -> Duration {{ own(iterations) }}\n"
+	)
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
 	let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
 	succeeded(&out);
@@ -388,7 +426,11 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		repo.join("Cargo.lock"),
 	)
 	.unwrap();
-	std::fs::write(repo.join("benches/spin.rs"), spins(1000, "gone")).unwrap();
+	std::fs::write(
+		repo.join("benches/spin.rs"),
+		spins(1000, "gone") + &timer_cases("wall_to_own", "own_to_wall", "own_gone", 2),
+	)
+	.unwrap();
 	std::fs::write(repo.join(".gitignore"), "/target\n").unwrap();
 	git(&repo, &["init", "--quiet"]);
 	git(&repo, &["add", "."]);
@@ -426,45 +468,108 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		let report: Value = serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
 		(metrics, report, out)
 	};
-	let name = "benches/spin.rs::work";
-	std::fs::write(repo.join("selected"), format!("{name}\n")).unwrap();
+	let benchmark = |name: &str| format!("benches/spin.rs::{name}");
+	let work = benchmark("work");
+	let wall_to_own = benchmark("wall_to_own");
+	std::fs::write(repo.join("selected"), format!("{work}\n{wall_to_own}\n")).unwrap();
 	let selected = ["--benchmarks", "selected"];
 	let (base_metrics, base_report, _) = run(&selected);
 	// The working tree spins twice as long in `work`, and trades `gone` for `new`.
-	std::fs::write(repo.join("benches/spin.rs"), spins(2000, "new")).unwrap();
+	std::fs::write(
+		repo.join("benches/spin.rs"),
+		spins(2000, "new") + &timer_cases("own_to_wall", "wall_to_own", "own_new", 4),
+	)
+	.unwrap();
 
 	let (metrics, report, out) = run(&["HEAD"]);
 	assert!(report.get("base_fingerprint").is_none(), "{report}");
 	assert!(report.get("base_host").is_none(), "{report}");
-	let samples = metrics["samples"].as_array().unwrap();
-	assert_eq!(samples.len(), 2);
-	assert_eq!(samples[0]["commit"], base);
-	assert!(samples[1].get("commit").is_none());
-	let (before, after) = (times(&samples[0]), times(&samples[1]));
-	let names = |times: &[(String, f64)]| times.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
-	assert_eq!(
-		names(&before),
-		[
-			"benches/spin.rs::gone",
-			"benches/spin.rs::same",
-			"benches/spin.rs::work"
-		]
-	);
-	assert_eq!(
-		names(&after),
-		["benches/spin.rs::new", "benches/spin.rs::same", "benches/spin.rs::work"]
-	);
-	// Twice the spins, which no load makes look like under half again.
-	assert!(after[2].1 > 1.5 * before[2].1, "{before:?} {after:?}");
 	let table = String::from_utf8(out.stdout).unwrap();
 	assert!(!table.contains("environment changed"), "{table}");
 	let row = |name: &str| {
 		table
 			.lines()
-			.find(|line| line.starts_with(&format!("| benches/spin.rs::{name} |")))
+			.find(|line| line.starts_with(&format!("| {} |", benchmark(name))))
 			.unwrap_or_else(|| panic!("{table}"))
-			.to_owned()
 	};
+	assert_eq!(report["schema_version"], 1);
+	for (name, base, head) in [("wall_to_own", "wall", "own"), ("own_to_wall", "own", "wall")] {
+		let cells: Vec<_> = row(name).split('|').map(str::trim).collect();
+		assert!(
+			!matches!(cells[2], "" | "-") && !matches!(cells[3], "" | "-"),
+			"{cells:?}"
+		);
+		assert_eq!(&cells[4..6], &["timer changed", ""], "{cells:?}");
+		assert!(cells[6..].iter().all(|cell| cell.is_empty()), "{cells:?}");
+		let reported = &report["benchmarks"][benchmark(name)];
+		assert_eq!(reported["timers"], serde_json::json!({"base": base, "head": head}));
+		assert!(
+			reported.get("change").is_none() && reported.get("functions").is_none(),
+			"{reported}"
+		);
+		for (side, timer) in [("base", base), ("head", head)] {
+			let measures = &reported[side];
+			assert!(measures["time"]["value"].as_f64().unwrap() > 0.0, "{measures}");
+			assert_eq!(
+				measures["timer"]["value"].as_f64(),
+				Some(if timer == "own" { 7.0 } else { 3.0 })
+			);
+		}
+	}
+	for (name, kind) in [("work", "wall"), ("own_to_own", "own")] {
+		let reported = &report["benchmarks"][benchmark(name)];
+		assert_eq!(reported["timers"], serde_json::json!({"base": kind, "head": kind}));
+		assert_eq!(reported["change"]["unit"], "head/base", "{reported}");
+		assert!(row(name).contains('%'), "{}", row(name));
+	}
+	assert_eq!(report["benchmarks"][benchmark("own_to_own")]["change"]["value"], 2.0);
+	for (name, side, state) in [("own_gone", "base", "removed"), ("own_new", "head", "added")] {
+		let reported = &report["benchmarks"][benchmark(name)];
+		assert_eq!(reported["timers"], serde_json::json!({side: "own"}));
+		assert!(row(name).contains(&format!("| {state} |")), "{}", row(name));
+	}
+	let samples = metrics["samples"].as_array().unwrap();
+	assert_eq!(samples.len(), 2);
+	assert_eq!(samples[0]["commit"], base);
+	assert!(samples[1].get("commit").is_none());
+	let before = times(&samples[0], |name| match name {
+		"benches/spin.rs::own_gone" | "benches/spin.rs::own_to_own" | "benches/spin.rs::own_to_wall" => "own time",
+		_ => "time",
+	});
+	let after = times(&samples[1], |name| match name {
+		"benches/spin.rs::own_new" | "benches/spin.rs::own_to_own" | "benches/spin.rs::wall_to_own" => "own time",
+		_ => "time",
+	});
+	let names = |times: &[(String, f64)]| times.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
+	assert_eq!(
+		names(&before),
+		[
+			"benches/spin.rs::gone",
+			"benches/spin.rs::own_gone",
+			"benches/spin.rs::own_to_own",
+			"benches/spin.rs::own_to_wall",
+			"benches/spin.rs::same",
+			"benches/spin.rs::wall_to_own",
+			"benches/spin.rs::work"
+		]
+	);
+	assert_eq!(
+		names(&after),
+		[
+			"benches/spin.rs::new",
+			"benches/spin.rs::own_new",
+			"benches/spin.rs::own_to_own",
+			"benches/spin.rs::own_to_wall",
+			"benches/spin.rs::same",
+			"benches/spin.rs::wall_to_own",
+			"benches/spin.rs::work"
+		]
+	);
+	// Twice the spins, which no load makes look like under half again.
+	assert!(
+		after.last().unwrap().1 > 1.5 * before.last().unwrap().1,
+		"{before:?} {after:?}"
+	);
 	assert!(row("gone").contains("| removed |"), "{table}");
 	assert!(row("new").contains("| added |"), "{table}");
 	// `+NN.NN%`, then its interval.
@@ -530,11 +635,19 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	assert!(
 		table
 			.lines()
-			.any(|row| row.starts_with(&format!("| {name} |")) && row.contains(", environment changed")),
+			.any(|row| row.starts_with(&format!("| {work} |")) && row.contains(", environment changed")),
 		"{table}"
 	);
+	assert!(
+		table.lines().any(|row| row.starts_with(&format!("| {wall_to_own} |"))
+			&& row.contains("| timer changed, environment changed |")),
+		"{table}"
+	);
+	let changed = &report["benchmarks"][&wall_to_own];
+	assert_eq!(changed["timers"], serde_json::json!({"base": "wall", "head": "own"}));
+	assert!(changed.get("change").is_none(), "{changed}");
 
-	let series = |sample: &Value| {
+	let series = |sample: &Value, name: &str| {
 		sample["metrics"][name]
 			.as_object()
 			.unwrap()
@@ -547,19 +660,23 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	assert_eq!(samples.len(), 2);
 	assert_eq!(samples[0]["commit"], base);
 	assert!(samples[1].get("commit").is_none());
-	for (sample, (alone, report)) in samples
-		.iter()
-		.zip([(&base_metrics, &base_report), (&head_metrics, &head_report)])
-	{
+	for (sample, (alone, report, kind)) in samples.iter().zip([
+		(&base_metrics, &base_report, "time"),
+		(&head_metrics, &head_report, "own time"),
+	]) {
 		let fingerprint = report["fingerprint"].as_str().unwrap();
-		let series = series(sample);
-		assert_eq!(series, alone["units"].as_object().unwrap().keys().cloned().collect());
-		assert!(series.contains(&format!("time ({fingerprint})")), "{series:?}");
-		assert!(series.contains(&format!("spins ({fingerprint})")), "{series:?}");
+		let standalone = &alone["samples"][0];
+		for (name, timing, counter) in [(&work, "time", "spins"), (&wall_to_own, kind, "timer")] {
+			let keys = series(sample, name);
+			assert_eq!(keys, series(standalone, name));
+			assert!(keys.contains(&format!("{timing} ({fingerprint})")), "{keys:?}");
+			assert!(keys.contains(&format!("{counter} ({fingerprint})")), "{keys:?}");
+		}
 		if cfg!(any(
 			all(target_os = "linux", target_arch = "x86_64"),
 			target_os = "macos"
 		)) {
+			let keys = series(sample, &work);
 			for alloc in [
 				"alloc_bytes",
 				"alloc_count",
@@ -568,10 +685,9 @@ fn pairs_a_base_commit_with_the_working_tree() {
 				"setup_bytes",
 			] {
 				assert!(
-					series
-						.iter()
+					keys.iter()
 						.any(|key| key.starts_with(&format!("{alloc} ({fingerprint}+"))),
-					"{series:?}"
+					"{keys:?}"
 				);
 			}
 		}

@@ -46,8 +46,7 @@ const RAN: &str = "swole ran ";
 /// before `bytes` or `items`, how many, and its name.
 const THROUGHPUT: &str = "swole throughput ";
 
-/// What a timed run of a benchmark that times itself prints, with its name, after its throughput,
-/// since a rate over the time it returns is not its calls' wall clock.
+/// What a benchmark that times itself prints before its first sample, with its name.
 const OWN_TIMER: &str = "swole timer own ";
 
 /// What a timed run prints, alone on a line, before each sample's nanoseconds.
@@ -188,7 +187,6 @@ fn run() -> Result<(), String> {
 	if std::env::var_os(LIST).is_some() || std::env::var_os(ONLY).is_some() {
 		same_release(std::env::var_os(VERSION))?;
 	}
-	let mut cases = cases(inventory::iter::<__private::Bench>)?;
 	let only = match std::env::var(ONLY) {
 		Ok(only) => Some(only),
 		Err(std::env::VarError::NotPresent) => None,
@@ -211,7 +209,7 @@ fn run() -> Result<(), String> {
 			{
 				return Err(format!("{LIST} runs no benchmark, which {key} measures"));
 			}
-			// `cases` has already evaluated every benchmark's args and checked each name.
+			let cases = cases(inventory::iter::<__private::Bench>, None)?;
 			let mut out = std::io::stdout().lock();
 			// On a fresh line, as a record always starts, since a target's own output may not
 			// have ended one.
@@ -227,6 +225,7 @@ fn run() -> Result<(), String> {
 	}
 	// What swole runs, it watches: whether other threads ran, and natively, what it used.
 	let watched = only.is_some();
+	let mut cases = cases(inventory::iter::<__private::Bench>, only.as_deref())?;
 	if let Some(only) = only {
 		let case = cases
 			.remove(&only)
@@ -249,16 +248,17 @@ fn run() -> Result<(), String> {
 	if timed {
 		let (name, case) = cases.pop_first().expect("one case is left");
 		let sampler = (case.build)();
-		let throughput = case.throughput.as_ref().and_then(|throughput| {
-			let n = throughput.amount?;
-			let own = if sampler.self_timed() {
-				format!("\n{OWN_TIMER}{name}")
-			} else {
-				String::new()
-			};
-			Some(format!("\n{THROUGHPUT}{} {n} {name}{own}", throughput.unit))
-		});
-		let mut first = throughput.unwrap_or_default();
+		let mut first = case
+			.throughput
+			.as_ref()
+			.and_then(|throughput| {
+				let n = throughput.amount?;
+				Some(format!("\n{THROUGHPUT}{} {n} {name}", throughput.unit))
+			})
+			.unwrap_or_default();
+		if sampler.self_timed() {
+			first.push_str(&format!("\n{OWN_TIMER}{name}"));
+		}
 		if profiled {
 			first.push_str(&format!("\n{PROFILES}{}", sampler.window()));
 		}
@@ -575,8 +575,8 @@ fn time_sample(sampler: &mut dyn __private::Sampler, iterations: u64) -> u64 {
 fn serve(
 	name: &str,
 	mut sampler: Box<dyn __private::Sampler>,
-	// What each call processes, a line before the first sample's, or nothing.
-	mut throughput: String,
+	// The benchmark's metadata before the first sample.
+	mut first: String,
 	commands: impl BufRead,
 	mut out: impl Write,
 	watch_threads: bool,
@@ -616,7 +616,7 @@ fn serve(
 		};
 		#[cfg(not(all(unix, target_pointer_width = "64")))]
 		let used = "";
-		let throughput = std::mem::take(&mut throughput);
+		let first = std::mem::take(&mut first);
 		let libc_line = if watch_threads && !reported_libc {
 			reported_libc = true;
 			libc()?.map_or_else(String::new, |libc| format!("\n{LIBC}{libc}"))
@@ -642,7 +642,7 @@ fn serve(
 		// cannot write between the records.
 		write!(
 			out,
-			"{throughput}{libc_line}{threaded_line}{used}{recorded}\n{SAMPLE}{nanos}\n"
+			"{first}{libc_line}{threaded_line}{used}{recorded}\n{SAMPLE}{nanos}\n"
 		)
 		.and_then(|()| out.flush())
 		.map_err(|e| format!("cannot write a sample: {e}"))?;
@@ -668,14 +668,23 @@ fn split(key: &str) -> Result<Option<(usize, usize)>, String> {
 		.ok_or(format!("{key} is {value}, expected <rdpmc>+<read> counters"))
 }
 
-/// Each case of `benches` by its name. Every benchmark's args are evaluated here, once, and
-/// each argument moves into its case, so a name always holds the argument its case runs.
+/// Each case by its name, expanding only the functions that can produce `only` when set.
+/// Each argument moves into its case, so the case always runs the argument it names.
 fn cases<'a>(
 	benches: impl IntoIterator<Item = &'a __private::Bench>,
+	only: Option<&str>,
 ) -> Result<BTreeMap<String, __private::Case>, String> {
 	let mut cases = BTreeMap::new();
 	for bench in benches {
 		let base = bench.base();
+		if let Some(only) = only
+			&& only != base
+			&& !only
+				.strip_prefix(&base)
+				.is_some_and(|suffix| suffix.starts_with('[') && suffix.ends_with(']'))
+		{
+			continue;
+		}
 		// Empty args, such as a row the host lacks, are no cases.
 		for case in (bench.cases)() {
 			let name = match &case.arg {
@@ -1646,7 +1655,7 @@ mod tests {
 				cases: || each(["16", "1024"], |_| (None, nothing)),
 			},
 		];
-		let cases = cases(&benches).unwrap();
+		let cases = cases(&benches, None).unwrap();
 		let names: Vec<&str> = cases.keys().map(String::as_str).collect();
 		assert_eq!(
 			names,
@@ -1668,8 +1677,14 @@ mod tests {
 			cases: || each([1, 1], |_| (None, nothing)),
 		}];
 		assert_eq!(
-			cases(&twice).err().unwrap(),
+			cases(&twice, None).err().unwrap(),
 			"two benchmarks are named benches/a.rs::f[1]"
+		);
+		// Two registrations of the same function both match a selected case.
+		let registrations = [bench("a", "f"), bench("a", "f")];
+		assert_eq!(
+			cases(&registrations, Some("benches/a.rs::f")).err().unwrap(),
+			"two benchmarks are named benches/a.rs::f"
 		);
 		let lines = [Bench {
 			file: "benches/a.rs",
@@ -1677,14 +1692,14 @@ mod tests {
 			name: "f",
 			cases: || each(["a\nb"], |_| (None, nothing)),
 		}];
-		assert!(cases(&lines).err().unwrap().contains("control character"));
+		assert!(cases(&lines, None).err().unwrap().contains("control character"));
 		let empty = [Bench {
 			file: "benches/a.rs",
 			module: "a",
 			name: "f",
 			cases: || each(Vec::<u8>::new(), |_| (None, nothing)),
 		}];
-		assert!(cases(&empty).unwrap().is_empty());
+		assert!(cases(&empty, None).unwrap().is_empty());
 		// A count each call processes must be positive and fit a u64.
 		let nothing_processed = [Bench {
 			file: "benches/a.rs",
@@ -1693,11 +1708,11 @@ mod tests {
 			cases: || each([0, -1, 2], |n| (Some(__private::bytes(n)), nothing)),
 		}];
 		assert_eq!(
-			cases(&nothing_processed).err().unwrap(),
+			cases(&nothing_processed, None).err().unwrap(),
 			"benches/a.rs::f[0]: its bytes is not a positive count, which each call must process"
 		);
 		// A target whose benchmarks are all compiled out, such as on another OS, lists none.
-		assert!(cases(&[]).unwrap().is_empty());
+		assert!(cases(&[], None).unwrap().is_empty());
 	}
 
 	#[test]

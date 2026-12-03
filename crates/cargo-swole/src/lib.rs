@@ -2002,6 +2002,19 @@ fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str) -> Measured {
 mod tests {
 	use super::*;
 
+	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	pub(super) fn harness_job(command: Command) -> Job {
+		Job {
+			label: "fixture".to_owned(),
+			command,
+			expect: Some("fixture".to_owned()),
+			codspeed: false,
+			build: Default::default(),
+			owned: Default::default(),
+			rustflags: Default::default(),
+		}
+	}
+
 	#[test]
 	fn needs_the_valgrind_that_turns_debuginfod_off() {
 		for old in ["valgrind-3.18.1", "valgrind-3.19.0", "valgrind", ""] {
