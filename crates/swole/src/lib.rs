@@ -1938,8 +1938,14 @@ mod tests {
 				let fields = usage.strip_prefix(RUSAGE).unwrap();
 				#[cfg(windows)]
 				let fields = fields.strip_prefix("windows ").unwrap();
-				let fields = fields.split(' ');
-				let fields: Vec<u64> = fields.map(|n| n.parse().unwrap()).collect();
+				// Minor faults, the fourth of Unix's seven, are `-` where macOS's count fell.
+				let fields: Vec<&str> = fields.split(' ').collect();
+				for (i, field) in fields.iter().enumerate() {
+					assert!(
+						field.parse::<u64>().is_ok() || (cfg!(unix) && i == 3 && *field == "-"),
+						"{usage}"
+					);
+				}
 				assert_eq!(fields.len(), if cfg!(windows) { 5 } else { 7 }, "{usage}");
 			}
 			// One clock around the whole sample says over how long.

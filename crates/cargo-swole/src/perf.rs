@@ -1109,6 +1109,9 @@ impl Usage {
 		else {
 			return Err(unprinted());
 		};
+		// A harness from before `-` subtracted a fallen macOS count and wrapped past any count a
+		// `long` holds.
+		let minor_faults = minor_faults.filter(|&faults| i64::try_from(faults).is_ok());
 		Ok(Self {
 			windows: None,
 			user_ns,
@@ -1849,6 +1852,8 @@ mod tests {
 		assert!(!Usage::left_out_minor_faults(&total.measures(1)));
 		total.add(&unix);
 		assert_eq!(total.minor_faults, None);
+		let wrapped = Usage::parse(&format!("1 2 3 {} 5 6 7", u64::MAX - 2)).unwrap();
+		assert_eq!(wrapped.minor_faults, None);
 		let windows = Usage::parse("windows 1 2 3 4 5").unwrap();
 		assert_eq!((windows.max_rss, windows.windows), (3, Some((4, 5))));
 		assert!(!Usage::left_out_minor_faults(&windows.measures(1)));

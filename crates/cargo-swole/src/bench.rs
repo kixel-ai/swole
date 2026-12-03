@@ -664,7 +664,7 @@ fn narrow(
 
 /// What the process used over `samples`, each a call's share of its sample's, user and system
 /// time sampled within the least and most one sample used, since the tick splits a sample's CPU
-/// time between them, leaving out a sample that used none of one, which the tick's split gives a
+/// time between them, leaving out, but on Windows, a sample that used none of one, which the tick's split gives a
 /// short run's samples and a clock estimated over user time could not divide by, the kernel's share of it, and how busy it kept the CPUs, when its harness
 /// says what it used, and says over how long.
 fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Option<Vec<Measure>> {
@@ -682,10 +682,13 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 			cycles = (cycles.0.min(c), cycles.1.max(c));
 		}
 		count += 1;
-		if used.user_ns > 0 {
+		// Windows charges whole ticks, so a sample charged none used less than one, a reading the
+		// range keeps, and no ratio here divides by it.
+		let zero = used.windows.is_some();
+		if used.user_ns > 0 || zero {
 			user = (user.0.min(used.user_ns), user.1.max(used.user_ns));
 		}
-		if used.system_ns > 0 {
+		if used.system_ns > 0 || zero {
 			system = (system.0.min(used.system_ns), system.1.max(used.system_ns));
 		}
 		pairs.push((used.user_ns, used.system_ns));
@@ -2329,6 +2332,26 @@ mod tests {
 		);
 		// Off Windows, a backslash is part of the name.
 		assert!(select(names, Some(&set(&[r"benches\a.rs::f"])), str::to_owned).is_err());
+	}
+
+	#[test]
+	fn spreads_windows_cpu_time_over_samples_charged_no_tick() {
+		let sample = |user_ns| Sample {
+			nanos: 1,
+			wall: Duration::from_millis(1),
+			usage: Some(perf::Usage {
+				user_ns,
+				windows: Some((0, 0)),
+				..Default::default()
+			}),
+			window: None,
+			recorded: Vec::new(),
+		};
+		let measures = usage([sample(0), sample(15_625_000)].iter(), 1).unwrap();
+		let spread = |name: &str| measures.iter().find(|m| m.name == name).unwrap().spread;
+		// A side that also saw a sample charged nothing overlaps one that saw only those.
+		assert_eq!(spread("user time"), Some((0.0, 15_625_000.0)));
+		assert_eq!(spread("system time"), Some((0.0, 0.0)));
 	}
 
 	#[test]
