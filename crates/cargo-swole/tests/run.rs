@@ -2429,6 +2429,122 @@ fn judges_a_quick_change_by_the_noise_it_learned_of_the_working_tree() {
 	);
 }
 
+/// swole in `dir` in `mode`, pinned to `cpus` when given, with `args`.
+fn pinned(dir: &Path, cpus: Option<&[usize]>, args: &[&str]) -> Command {
+	use std::os::unix::process::CommandExt;
+	unsafe extern "C" {
+		fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
+	}
+	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	command
+		.args(args)
+		.current_dir(dir)
+		.env("CARGO_NET_OFFLINE", "true")
+		.env_remove("GITHUB_STEP_SUMMARY");
+	if let Some(cpus) = cpus {
+		let mut mask = [0u64; 64];
+		for cpu in cpus {
+			mask[cpu / 64] |= 1 << (cpu % 64);
+		}
+		// SAFETY: between fork and exec it makes one system call, with a mask as large as it says.
+		unsafe {
+			command.pre_exec(move || {
+				if sched_setaffinity(0, size_of_val(&mask), mask.as_ptr()) != 0 {
+					return Err(std::io::Error::last_os_error());
+				}
+				Ok(())
+			});
+		}
+	}
+	command
+}
+
+/// The CPUs this process may run on.
+fn allowed() -> Vec<usize> {
+	unsafe extern "C" {
+		fn sched_getaffinity(pid: i32, size: usize, mask: *mut u64) -> i32;
+	}
+	let mut mask = [0u64; 64];
+	// SAFETY: the mask is as large as it says.
+	assert_eq!(
+		unsafe { sched_getaffinity(0, size_of_val(&mask), mask.as_mut_ptr()) },
+		0
+	);
+	(0..mask.len() * 64)
+		.filter(|cpu| mask[cpu / 64] & 1 << (cpu % 64) != 0)
+		.collect()
+}
+
+/// `sim` pins each count to one CPU, so a benchmark that sizes its work and its setup's heap by
+/// the CPUs it may use, and reads its cgroup membership, counts the same, and shares a cached
+/// result, whatever CPUs the run itself may use.
+#[test]
+fn counts_a_benchmark_sized_by_its_cpus_the_same_on_any_of_them() {
+	let dir = scratch("one-cpu");
+	checkout(&dir);
+	std::fs::write(
+		dir.join("a/benches/x.rs"),
+		r#"
+fn sized() -> Vec<Box<u64>> {
+	let cpus = std::thread::available_parallelism().unwrap().get();
+	assert_eq!(cpus, 1, "sim counts on one CPU");
+	let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+	assert_eq!(cgroup, "", "sim serves an empty cgroup membership");
+	(0..64 * cpus as u64).map(Box::new).collect()
+}
+
+/// Folds its boxes' addresses, which move with whatever the setup allocated before them.
+#[swole::bench(setup = sized)]
+fn sized_by_cpus(boxes: &Vec<Box<u64>>) -> u64 {
+	boxes.iter().fold(0, |sum, value| sum.wrapping_mul(31) ^ (&raw const **value as u64 >> 4) ^ **value)
+}
+
+fn main() {
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
+	let cpus = allowed();
+	assert!(
+		cpus.len() > 1,
+		"this test needs two CPUs to pin swole to, but may use {cpus:?}"
+	);
+	let cache = scratch("one-cpu-cache");
+	let report = dir.join("report.json");
+	let report_arg = report.to_str().unwrap();
+	let run = |cpus: Option<&[usize]>, cached: bool| {
+		let mut args = vec!["sim", "--report", report_arg];
+		if !cached {
+			args.push("--no-cache");
+		}
+		let out = pinned(&dir, cpus, &args)
+			.env("XDG_CACHE_HOME", &cache)
+			.output()
+			.unwrap();
+		let err = String::from_utf8_lossy(&out.stderr).into_owned();
+		assert!(out.status.success(), "{err}");
+		let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+		let head = report["benchmarks"]["a/benches/x.rs::sized_by_cpus"]["head"].clone();
+		assert!(
+			head["setup_bytes"]["value"].as_i64().is_some_and(|bytes| bytes > 0),
+			"{head}"
+		);
+		((report["fingerprint"].clone(), head), err)
+	};
+	let (every, _) = run(None, false);
+	let (one, _) = run(Some(&cpus[..1]), false);
+	let (two, _) = run(Some(&cpus[cpus.len() - 2..]), false);
+	assert_eq!(every, one);
+	assert_eq!(every, two);
+	// A result one run kept is reused by a run that may use other CPUs.
+	let (kept, _) = run(Some(&cpus[..1]), true);
+	assert_eq!(kept, every);
+	let (reused, err) = run(None, true);
+	assert_eq!(reused, every);
+	assert!(reuse_line(&err).starts_with("1 of 1"), "{err}");
+}
+
 /// swole in `repo` in `mode`, with its own cache, measuring `names` and writing a report.
 fn reuse_command(repo: &Path, cache: &Path, mode: &str, args: &[&str], names: &[&str]) -> Command {
 	let list = repo.join("names");
@@ -2446,12 +2562,8 @@ fn reuse_command(repo: &Path, cache: &Path, mode: &str, args: &[&str], names: &[
 		.args(["--", "--bench", "e", "--bench", "more"])
 		.current_dir(repo)
 		.env("XDG_CACHE_HOME", cache)
-		// Each fixture builds a bench `e` of a package `a`, so concurrent tests sharing a target
-		// directory would run each other's executables.
-		.env(
-			"CARGO_TARGET_DIR",
-			common::tmpdir().join(format!("{}-target", repo.file_name().unwrap().display())),
-		)
+		// Other fixtures build the same package and target names while this one measures.
+		.env("CARGO_TARGET_DIR", repo.join("target"))
 		.env("CARGO_NET_OFFLINE", "true")
 		.env_remove("GITHUB_STEP_SUMMARY")
 		.env_remove("GLIBC_TUNABLES");

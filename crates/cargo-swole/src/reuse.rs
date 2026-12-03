@@ -324,11 +324,13 @@ impl Reuse {
 			);
 			launcher = Some(valgrind);
 		}
-		// sched_getaffinity is no read the trace sees, and sim's fingerprint holds no CPU count.
-		common.insert(
-			"CPUs".to_owned(),
-			std::thread::available_parallelism().map_or(0, usize::from).to_string(),
-		);
+		// sched_getaffinity is no read the trace sees. sim pins each count to one CPU, which its
+		// preload checks, so a host of any count shares its results.
+		let cpus = match counter.mode() {
+			crate::Mode::Sim => 1,
+			_ => std::thread::available_parallelism().map_or(0, usize::from),
+		};
+		common.insert("CPUs".to_owned(), cpus.to_string());
 		// Reuse is an optimization: a directory it cannot keep records in is a run that measures.
 		let dir = crate::cache()?.join("results");
 		if let Err(e) = std::fs::create_dir_all(&dir) {
