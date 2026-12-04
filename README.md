@@ -1172,6 +1172,10 @@ a watched harness leaves no measured window. It prints:
   instruction with the instructions and cycles it cost and its source line, the hottest 120 when
   more ran.
 
+Valgrind cannot run code that needs AVX-512 or other hardware it lacks, so `inspect` cannot show it.
+[docs/native-inspect.md](https://github.com/kixel-ai/swole/blob/main/docs/native-inspect.md) records a
+spike that measured precise AMD IBS and Intel PEBS samples for a native mode instead.
+
 With `<base>`, a commit, it profiles `<base>` in compare's worktree too, and instead prints each
 count, symbol size, and `.text` as base → head, the source lines whose cost moved most, and for
 each hot function both sides have, a diff of its disassembly: each instruction only one side
