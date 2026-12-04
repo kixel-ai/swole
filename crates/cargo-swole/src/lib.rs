@@ -536,9 +536,9 @@ struct Launch {
 }
 
 impl Launch {
-	/// Links or copies `target` as `name`. A copy holds a writable descriptor while it writes, and
-	/// a process another thread forks meanwhile keeps that descriptor until it execs, failing any
-	/// exec of the copy with `ETXTBSY`, so only [`Launches::new`] makes one, before any job starts.
+	/// Links or copies `target` as `name`. A copy is written by a `cp` of its own: were swole to
+	/// hold its writable descriptor, a process another of swole's threads forked meanwhile would
+	/// keep it until that process execs, failing any exec of the copy with `ETXTBSY`.
 	#[cfg(unix)]
 	fn new(target: &Path, name: &OsStr) -> Result<Self, String> {
 		use std::os::unix::fs::DirBuilderExt;
@@ -567,8 +567,22 @@ impl Launch {
 						std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::PermissionDenied
 					) =>
 				{
-					std::fs::copy(target, &launch.path)
-						.map_err(|e| format!("cannot copy {} to {}: {e}", target.display(), launch.path.display()))?;
+					let copy = Command::new("cp")
+						.arg("--")
+						.arg(target)
+						.arg(&launch.path)
+						.stdin(std::process::Stdio::null())
+						.output()
+						.map_err(|e| format!("cannot run cp: {e}"))?;
+					if !copy.status.success() {
+						return Err(format!(
+							"cannot copy {} to {} ({}): {}",
+							target.display(),
+							launch.path.display(),
+							copy.status,
+							String::from_utf8_lossy(&copy.stderr).trim()
+						));
+					}
 				}
 				Err(e) => {
 					return Err(format!(
@@ -590,33 +604,30 @@ impl Drop for Launch {
 	}
 }
 
-/// The [`Launch`] of each executable a round of `sim` jobs runs, all made before any job starts,
-/// so no copy is written while another thread forks. Jobs of one executable share its launch.
+/// The [`Launch`] of each executable a round of `sim` jobs runs, all made before any job starts.
+/// Jobs of one executable share its launch.
 #[derive(Default)]
 pub(crate) struct Launches(BTreeMap<(PathBuf, OsString), Launch>);
 
 impl Launches {
 	/// Only `sim` launches so, which needs Linux.
 	#[cfg(not(unix))]
-	pub(crate) fn new(_: impl IntoIterator<Item = Command>) -> Result<Self, String> {
+	pub(crate) fn stage(&mut self, _: &Command) -> Result<(), String> {
 		Err("swole sim needs Linux with Valgrind Callgrind".to_owned())
 	}
 
-	/// Links or copies the program each of `commands` launches, found on its `PATH` as `exec`
-	/// would find it. Call it while no other thread of swole's forks.
+	/// Links or copies the program `command` launches, found on its `PATH` as `exec` would find
+	/// it, unless another command staged it already.
 	#[cfg(unix)]
-	pub(crate) fn new(commands: impl IntoIterator<Item = Command>) -> Result<Self, String> {
-		noexec()?;
-		let mut launches = BTreeMap::new();
-		for command in commands {
-			let key = launched_as(&command)?;
-			if let std::collections::btree_map::Entry::Vacant(entry) = launches.entry(key) {
-				let (target, name) = entry.key();
-				let launch = Launch::new(target, name)?;
-				entry.insert(launch);
-			}
+	pub(crate) fn stage(&mut self, command: &Command) -> Result<(), String> {
+		let key = launched_as(command)?;
+		if let std::collections::btree_map::Entry::Vacant(entry) = self.0.entry(key) {
+			noexec()?;
+			let (target, name) = entry.key();
+			let launch = Launch::new(target, name)?;
+			entry.insert(launch);
 		}
-		Ok(Self(launches))
+		Ok(())
 	}
 
 	/// `command`, launched through its program's link or copy. Keeps no `pre_exec` hook `command`
@@ -1714,7 +1725,15 @@ fn run(
 	let failed = AtomicBool::new(false);
 	// Before any worker starts, so none forks while a copy is written.
 	let launches = match counter.kind {
-		CounterKind::Valgrind(_) => Launches::new(jobs.iter().map(|job| job.command()))?,
+		CounterKind::Valgrind(_) => {
+			let mut launches = Launches::default();
+			for job in jobs {
+				launches
+					.stage(&job.command())
+					.map_err(|err| format!("{}: {err}", job.label))?;
+			}
+			launches
+		}
 		CounterKind::Perf { .. } => Launches::default(),
 	};
 	let mut results: Vec<(usize, Measured)> = std::thread::scope(|scope| {
@@ -2460,6 +2479,16 @@ mod tests {
 		assert!(pad(&mut huge, &[OsStr::new("/a/bench")]).is_err());
 	}
 
+	/// Each of `commands` staged.
+	#[cfg(unix)]
+	fn launches(commands: &[Command]) -> Launches {
+		let mut launches = Launches::default();
+		for command in commands {
+			launches.stage(command).unwrap();
+		}
+		launches
+	}
+
 	#[test]
 	#[cfg(unix)]
 	fn launches_every_executable_through_one_length_of_path() {
@@ -2476,8 +2505,7 @@ mod tests {
 			let mut searched = Command::new("bench");
 			searched.env("PATH", format!("/nonexistent:{}", dir.display()));
 			let commands = [Command::new(&exe), relative, searched];
-			let launches =
-				Launches::new(commands.iter().map(|command| relaunch(command, command.get_program()))).unwrap();
+			let launches = launches(&commands);
 			// One executable, however each command names it, launches through one staged file.
 			assert_eq!(launches.0.len(), 1);
 			let launch = launches.0.values().next().unwrap();
@@ -2501,7 +2529,7 @@ mod tests {
 		);
 		let link = short.join("linked");
 		std::os::unix::fs::symlink("bench", &link).unwrap();
-		let launches = Launches::new([Command::new(&link)]).unwrap();
+		let launches = launches(&[Command::new(&link)]);
 		let launch = launches.0.values().next().unwrap();
 		assert_eq!(launch.path.file_name().unwrap(), "linked");
 		assert!(!std::fs::symlink_metadata(&launch.path).unwrap().is_symlink());
@@ -2515,15 +2543,15 @@ mod tests {
 		drop(launches);
 		let mut missing = Command::new("bench");
 		missing.env("PATH", "/nonexistent");
-		assert!(Launches::new([missing]).is_err());
+		assert!(Launches::default().stage(&missing).is_err());
 		std::fs::remove_dir_all(&root).unwrap();
 	}
 
-	/// Staged copies run while other threads fork and exec them at once, as a parallel `sim` does:
-	/// a copy written beside forking threads fails such an exec with `ETXTBSY`.
+	/// Copies staged and run while other threads stage and run theirs, as parallel `sim` jobs do:
+	/// a copy swole wrote itself beside forking threads would fail such an exec with `ETXTBSY`.
 	#[test]
 	#[cfg(target_os = "linux")]
-	fn runs_staged_copies_while_other_threads_fork() {
+	fn runs_copies_staged_while_other_threads_fork() {
 		// `true` from a root-owned directory, such as a Nix store's or `/usr/bin`, copies rather than
 		// links under `fs.protected_hardlinks`; one on `/dev/shm` copies across filesystems. Named
 		// `true` still, which a multi-call `true`, such as Nix's coreutils, reads.
@@ -2532,25 +2560,24 @@ mod tests {
 		let shm = dir.join("true");
 		std::fs::copy(executable(&Command::new("true")).unwrap(), &shm).unwrap();
 		let commands = [Command::new("true"), Command::new(&shm)];
-		let launches = Launches::new(commands.iter().map(|command| relaunch(command, command.get_program()))).unwrap();
-		for (key, launch) in &launches.0 {
-			assert_eq!(std::fs::read(&launch.path).unwrap(), std::fs::read(&key.0).unwrap());
-		}
 		std::thread::scope(|scope| {
 			for _ in 0..8 {
 				scope.spawn(|| {
-					for _ in 0..50 {
+					for _ in 0..200 {
 						for command in &commands {
+							let launches = launches(std::slice::from_ref(command));
+							let (key, launch) = launches.0.first_key_value().unwrap();
+							assert_eq!(std::fs::read(&launch.path).unwrap(), std::fs::read(&key.0).unwrap());
 							let status = launches.command(command).unwrap().status().unwrap();
 							assert!(status.success());
+							let dir = launch.dir.clone();
+							drop(launches);
+							assert!(!dir.exists());
 						}
 					}
 				});
 			}
 		});
-		let dirs: Vec<PathBuf> = launches.0.values().map(|launch| launch.dir.clone()).collect();
-		drop(launches);
-		assert!(dirs.iter().all(|dir| !dir.exists()));
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 

@@ -1298,13 +1298,7 @@ fn main() { swole::main(); }
 	{
 		// This target still lists successfully but exits on the first timing request.
 		let name = manifest["executables"][0]["names"][0].as_str().unwrap();
-		common::script(
-			&exe,
-			&format!(
-				"#!/bin/sh\nif [ -n \"$SWOLE_LIST\" ]; then\nprintf '%s\\n' 'swole version {}' 'swole ran {name}'\nelse\necho 'swole: incompatible' >&2\nexit 23\nfi\n",
-				env!("CARGO_PKG_VERSION")
-			),
-		);
+		fs::write(&exe, format!("#!/bin/sh\nif [ -n \"$SWOLE_LIST\" ]; then\nprintf '%s\\n' 'swole version {}' 'swole ran {name}'\nelse\necho 'swole: incompatible' >&2\nexit 23\nfi\n", env!("CARGO_PKG_VERSION"))).unwrap();
 		let digest = git(&repo, &["hash-object", "--no-filters", "--", exe.to_str().unwrap()]);
 		let mut changed = manifest.clone();
 		changed["executables"][0]["digest"] = serde_json::json!(digest);

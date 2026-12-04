@@ -164,7 +164,10 @@ fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), 
 	let work = crate::work(&dir)?;
 	let run = work.join("0");
 	eprintln!("swole: profiling {name} by line and instruction");
-	let launches = crate::Launches::new([job.command()])?;
+	let mut launches = crate::Launches::default();
+	launches
+		.stage(&job.command())
+		.map_err(|err| format!("{}: {err}", job.label))?;
 	let profiled = crate::profile(&job, &run, &preload, Dump::Instruction, crate::sim_cpu()?, &launches)?;
 	let pids: Vec<&str> = profiled.pids.iter().map(String::as_str).collect();
 	let trace = inputs::Trace::read(&run, &pids, &job.label)?;
