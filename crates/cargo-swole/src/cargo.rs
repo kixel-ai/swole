@@ -873,12 +873,14 @@ impl Discovered {
 	pub(crate) fn under_valgrind(&mut self) -> Result<BTreeSet<String>, String> {
 		let root = &self.root;
 		let listed = &self.listed;
+		// Installed once, before the listings that load it run at once.
+		let preload = crate::preload::sim()?;
 		let relist = |listed: &Listed| -> Relisted {
 			if listed.harness != Harness::Swole {
 				return Ok(None);
 			}
 			let native = list_command(&listed.target, &listed.launch, root);
-			let mut command = crate::under_valgrind(&native, &listed.target.name)?;
+			let mut command = crate::under_valgrind(&native, &listed.target.name, &preload)?;
 			match run_list(&listed.target, &mut command, " under Valgrind")? {
 				Some((Harness::Swole, names)) => Ok(Some(names)),
 				_ => Err(format!(

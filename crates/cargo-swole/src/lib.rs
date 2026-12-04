@@ -993,7 +993,7 @@ fn valgrind(detail: Dump) -> Result<Command, String> {
 /// count does: a harness target's listing under it names the benchmarks `sim` can count.
 /// It runs as a count does, on one CPU with the preload that serves it one, so args that size by
 /// the CPUs list as they evaluate counted.
-pub(crate) fn under_valgrind(command: &Command, label: &str) -> Result<Command, String> {
+pub(crate) fn under_valgrind(command: &Command, label: &str, preload: &Path) -> Result<Command, String> {
 	let mut command = clone(command);
 	resolve_valgrind_lib(&mut command)?;
 	command.env(ONE_CPU, "1");
@@ -1006,7 +1006,7 @@ pub(crate) fn under_valgrind(command: &Command, label: &str) -> Result<Command, 
 	if let Some(cwd) = command.get_current_dir() {
 		valgrind.current_dir(cwd);
 	}
-	let env = environment(&command, &preload::sim()?, label, false)?;
+	let env = environment(&command, preload, label, false)?;
 	valgrind.env_clear().envs(env).stdin(std::process::Stdio::null());
 	Ok(valgrind)
 }
@@ -1309,6 +1309,9 @@ pub(crate) fn measure_jobs(
 	for job in &jobs {
 		let (hit, plan) = match reuse
 			.as_ref()
+			// One only Valgrind lists keeps no result, which would hold no allocations once the
+			// host lists it too.
+			.filter(|_| !job.valgrind_only)
 			.map(|reuse| reuse.lookup(job, &preload, dir))
 			.transpose()?
 		{
