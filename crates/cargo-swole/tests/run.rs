@@ -468,6 +468,7 @@ fn counts_allocations_as_a_global_allocator_does() {
 	let file = "crates/swole/benches/allocs.rs::";
 	let row = |name: &str| &report["benchmarks"][format!("{file}{name}")];
 	let side = |name: &str| row(name)["head"].clone();
+	let profile = |name: &str| &row(name)["alloc_profile"]["head"];
 	for name in ["vec", "boxes", "string", "aligned", "grown", "dropped", "warmed"] {
 		let counted: Vec<i64> = std::fs::read_to_string(dir.join(name))
 			.unwrap()
@@ -482,7 +483,7 @@ fn counts_allocations_as_a_global_allocator_does() {
 			"{name}: the interposer against the global allocator"
 		);
 		if matches!(name, "vec" | "string" | "grown") {
-			assert_eq!(side(name)["realloc_moved_count"]["value"], counted[4], "{name}");
+			assert_eq!(profile(name)["realloc_moved_count"], counted[4], "{name}");
 		}
 	}
 	// The setup's vector the call regrows keeps only its growth, 64 u64s to 128, and the input
@@ -538,12 +539,15 @@ fn counts_allocations_as_a_global_allocator_does() {
 	assert_eq!(matched("zero_resize"), 2);
 	let zero = side("zero_resize");
 	assert_eq!(zero["retained_bytes"]["value"], 0);
-	assert_eq!(zero["realloc_growth_count"]["value"], 1);
-	assert_eq!(zero["alloc_size_histogram"]["buckets"][0]["count"], 1);
-	assert_eq!(zero["alloc_size_histogram"]["buckets"][1]["count"], 1);
+	assert_eq!(zero["realloc_moved_count"]["value"], 42);
+	let zero_profile = profile("zero_resize");
+	assert_eq!(zero_profile["realloc_growth_count"], 1);
+	assert!(zero_profile["realloc_moved_count"].as_u64().unwrap() <= 1);
+	assert_eq!(zero_profile["size_histogram"][0]["count"], 1);
+	assert_eq!(zero_profile["size_histogram"][1]["count"], 1);
 	let failed = row("failed_resize");
 	assert!(failed.get("alloc_sites").is_none(), "{failed}");
-	assert_eq!(failed["head"]["realloc_growth_count"]["value"], 0);
+	assert_eq!(profile("failed_resize")["realloc_growth_count"], 0);
 	let unmatched = &failed["unmatched_alloc_sites"]["head"];
 	assert_eq!(unmatched["callgrind_calls"], 2);
 	assert_eq!(unmatched["alloc_count"], 1);
@@ -562,13 +566,19 @@ fn counts_allocations_as_a_global_allocator_does() {
 	);
 	for name in ["spawned", "beside", "after"] {
 		assert!(allocs(&side(name)).1, "{name}");
+		assert_eq!(row(name)["unmatched_alloc_sites"]["head"]["sampled"], true, "{name}");
+		assert!(
+			row(name)["unmatched_alloc_sites"]["head"]
+				.get("unmatched_calls")
+				.is_none(),
+			"{name}"
+		);
 	}
 	for name in ["vec", "aligned", "grown", "beside"] {
 		let head = side(name);
 		let (counts, sampled) = allocs(&head);
-		let histogram = &head["alloc_size_histogram"];
-		assert_eq!(histogram["sampled"], sampled, "{name}");
-		let total: u64 = histogram["buckets"]
+		assert_eq!(profile(name)["sampled"], sampled, "{name}");
+		let total: u64 = profile(name)["size_histogram"]
 			.as_array()
 			.unwrap()
 			.iter()

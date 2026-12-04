@@ -218,11 +218,15 @@ fn tool_dir(launcher: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> 
 	})
 }
 
-/// The hash of the tool that counts and the preload that runs beside it, which a rebuild in place
+/// The hash of Valgrind's measuring tools and their shared preload, which a rebuild in place
 /// changes without changing the launcher, its version, or any path.
 fn tools(lib: &Path) -> Result<String, String> {
 	let mut hashes = Digest::new();
-	for name in ["callgrind-amd64-linux", "vgpreload_core-amd64-linux.so"] {
+	for name in [
+		"callgrind-amd64-linux",
+		"none-amd64-linux",
+		"vgpreload_core-amd64-linux.so",
+	] {
 		let file = lib.join(name);
 		hashes.field(file.as_os_str().as_encoded_bytes());
 		hashes.field(

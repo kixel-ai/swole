@@ -1418,7 +1418,7 @@ pub(crate) fn measure_jobs(
 						counts.sites.insert(found.name.clone(), sites);
 					}
 					Err(unmatched) => {
-						if unmatched.callgrind_calls != unmatched.alloc_count {
+						if !unmatched.sampled {
 							eprintln!(
 								"swole: {}: Callgrind saw {} allocation calls, but the heap pass counted {} allocations; \
 								 see unmatched_alloc_sites in --report",

@@ -7,7 +7,7 @@ use std::fmt::Write;
 
 use crate::Counts;
 use crate::callgrind::{Costs, Function, Functions};
-use crate::sites::Site;
+use crate::sites::{Site, Sites};
 
 /// The most functions shown for one measure of one benchmark.
 const MOST: usize = 5;
@@ -89,18 +89,13 @@ pub fn table(before: &Counts, after: &Counts, names: &[String]) -> String {
 pub fn sites(before: &Counts, after: &Counts, names: &[String]) -> String {
 	let mut out = String::new();
 	for name in names {
-		let (Some(base), Some(head)) = (before.sites.get(name), after.sites.get(name)) else {
+		let (Some((base, base_sampled)), Some((head, head_sampled))) =
+			(comparison_sites(before, name), comparison_sites(after, name))
+		else {
 			continue;
 		};
-		let sampled = |counts: &Counts| {
-			counts.details.get(name).is_some_and(|details| {
-				details
-					.iter()
-					.any(|measure| measure.name == "alloc_count" && measure.spread.is_some())
-			})
-		};
 		let shown = name.replace('|', "\\|");
-		let shown = if sampled(before) || sampled(after) {
+		let shown = if base_sampled || head_sampled {
 			format!("{shown} (first run)")
 		} else {
 			shown
@@ -116,7 +111,7 @@ pub fn sites(before: &Counts, after: &Counts, names: &[String]) -> String {
 				out.push_str(
 					"\nSites behind each allocation change, each the first function on the allocation's stack in the \
 					 workspace's own crates, else outside the allocator and Rust's standard library, and what it \
-					 called, up to five for each benchmark:\n\n\
+					 called, up to five for each benchmark. Sampled rows show first-run allocation calls:\n\n\
 					 | benchmark | site | base | head | change (of benchmark) |\n\
 					 |---|---|---:|---:|---:|\n",
 				);
@@ -132,6 +127,17 @@ pub fn sites(before: &Counts, after: &Counts, names: &[String]) -> String {
 		}
 	}
 	out
+}
+
+fn comparison_sites<'a>(counts: &'a Counts, name: &str) -> Option<(&'a Sites, bool)> {
+	if let Some(sites) = counts.sites.get(name) {
+		return Some((sites, false));
+	}
+	counts
+		.unmatched_sites
+		.get(name)
+		.filter(|unmatched| unmatched.sampled)
+		.map(|unmatched| (&unmatched.sites, true))
 }
 
 /// What a row of a table names, among every one either side has.
@@ -402,13 +408,21 @@ mod tests {
 		);
 		assert!(!table.contains("a::fill"), "{table}");
 		// The sites of a sampled benchmark's are its first run's.
-		let mut sampled = crate::Measure::new("alloc_count", 10.0, "allocations");
-		sampled.spread = Some((9.0, 11.0));
-		after.details.insert("bench".to_owned(), vec![sampled]);
-		assert!(sites(&before, &after, &every(&before)).contains("| bench (first run) |"));
-		// Unchanged, or found on one side alone, prints nothing.
+		let sampled = crate::sites::Unmatched {
+			sites: after.sites.remove("bench").unwrap(),
+			callgrind_calls: 14,
+			alloc_count: 10,
+			sampled: true,
+		};
+		after.unmatched_sites.insert("bench".to_owned(), sampled);
+		let table = sites(&before, &after, &every(&before));
+		assert!(
+			table.contains("| bench (first run) | `a::keep` → `new` | 2 | 5 |"),
+			"{table}"
+		);
+		// Unchanged, or failed to reconcile on either side, prints nothing.
 		assert_eq!(sites(&before, &before, &every(&before)), "");
-		after.sites.clear();
+		after.unmatched_sites.get_mut("bench").unwrap().sampled = false;
 		assert_eq!(sites(&before, &after, &every(&before)), "");
 	}
 }

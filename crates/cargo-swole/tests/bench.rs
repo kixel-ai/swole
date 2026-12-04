@@ -168,7 +168,8 @@ fn times_each_harness_benchmark() {
 	for kind in ["time", "own time"] {
 		assert_eq!(metrics["units"][format!("{kind} ({host})")], "ns");
 	}
-	let head = |name: &str| report["benchmarks"][format!("{file}{name}")]["head"].clone();
+	let row = |name: &str| &report["benchmarks"][format!("{file}{name}")];
+	let head = |name: &str| row(name)["head"].clone();
 	for name in &names {
 		let timer = if *name == "timed" { "own" } else { "wall" };
 		assert_eq!(
@@ -218,10 +219,10 @@ fn times_each_harness_benchmark() {
 		assert_eq!(head("alone")["alloc_count"]["value"], 0);
 		assert_eq!(head("alone")["alloc_count"]["sampled"], false);
 		assert_eq!(head("alone")["retained_bytes"]["value"], 0);
-		assert_eq!(head("alone")["alloc_size_histogram"]["buckets"][0]["count"], 0);
+		assert_eq!(row("alone")["alloc_profile"]["head"]["size_histogram"][0]["count"], 0);
 		for name in THREADED {
 			assert_eq!(head(name)["alloc_bytes"]["sampled"], true, "{name}");
-			assert_eq!(head(name)["alloc_size_histogram"]["sampled"], true, "{name}");
+			assert_eq!(row(name)["alloc_profile"]["head"]["sampled"], true, "{name}");
 		}
 	}
 	let host: Vec<&str> = report["host"]

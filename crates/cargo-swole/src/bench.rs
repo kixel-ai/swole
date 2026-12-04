@@ -1810,18 +1810,21 @@ fn report(
 	for (name, timed) in times {
 		let mut entry = serde_json::Map::new();
 		let mut timers = serde_json::Map::new();
+		let mut allocations = serde_json::Map::new();
 		for (i, (side, time)) in [("base", timed.base()), ("head", timed.head())].into_iter().enumerate() {
 			let Some(time) = time else { continue };
 			let mut measures = vec![Measure::new("time", time.nanos, UNIT)];
 			measures.extend(details[i].get(name).cloned().unwrap_or_default());
-			let mut measures = metrics::side(&measures);
 			if let Some(profile) = profiles.allocations[i].get(name) {
-				profile.report(&mut measures);
+				allocations.insert(side.to_owned(), profile.report());
 			}
-			entry.insert(side.to_owned(), measures.into());
+			entry.insert(side.to_owned(), metrics::side(&measures));
 			timers.insert(side.to_owned(), time.timer.name().into());
 		}
 		entry.insert("timers".to_owned(), timers.into());
+		if !allocations.is_empty() {
+			entry.insert("alloc_profile".to_owned(), allocations.into());
+		}
 		if let Some(text) = metrics::text_bytes(texts[0].get(name), texts[1].get(name)) {
 			entry.insert("text_bytes".to_owned(), text);
 		}

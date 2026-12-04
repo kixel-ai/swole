@@ -960,8 +960,8 @@ counts can move them, and the hash of [what the benchmark reads](#what-a-benchma
 reads any, beside the headline for each benchmark that has them, a sampled one's with its `lower_value` and `upper_value`.
 `--report` marks each as the allocation pass's (`"pass":"allocation"`) and says whether it is
 `sampled`, and adds `alloc_churn`, the bytes a call allocated for each byte of its peak.
-The allocation pass also reports `alloc_size_histogram`, `realloc_growth_count`, and
-`realloc_moved_count` when the harness supports them. Each successful allocation or resize
+When the harness supports it, each benchmark's `alloc_profile` reports `size_histogram`,
+`realloc_growth_count`, `realloc_moved_count`, and `sampled` for each side. Each successful allocation or resize
 contributes its requested size to one bucket, with inclusive upper bounds of 16, 64, 256, 1024,
 4096, and 65536 bytes, and a final bucket with `max_bytes: null`. Growth counts successful
 resizes of tracked blocks to a larger requested size. Moves count successful resizes that
@@ -983,10 +983,10 @@ call's allocation. A direct call from glibc's `realloc` to its `free` identifies
 which only releases the old block.
 `--report` writes the sites that partition each side's exact `alloc_count` under `alloc_sites`,
 the most allocations first (`function`, `calling`, `allocations`). If a call fails to allocate,
-or the counts otherwise differ, swole warns on stderr and writes the Callgrind sites to
+or the exact counts otherwise differ, swole warns on stderr and writes the Callgrind sites to
 `unmatched_alloc_sites` with `callgrind_calls`, `alloc_count`, and their absolute difference
-`unmatched_calls`. Sampled benchmarks also put the first Callgrind run's sites there and mark
-them `sampled`. A
+`unmatched_calls`. Sampled benchmarks record the first Callgrind run's sites there with
+`sampled: true`, alongside the median heap-pass count. A
 `<base>` compare prints, below the functions behind each change, the three to five sites whose
 allocations moved a benchmark's most its way, as it picks [functions](#compare). Sites count calls,
 not bytes, since Callgrind sees no call's arguments.

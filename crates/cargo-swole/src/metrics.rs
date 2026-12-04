@@ -342,7 +342,7 @@ impl Report {
 
 /// Each measure of `measures` as a report holds it: its value and unit by name, and the least and
 /// most of its samples when it took several.
-pub fn side(measures: &[Measure]) -> Map<String, Value> {
+pub fn side(measures: &[Measure]) -> Value {
 	let mut side = Map::new();
 	for measure in measures {
 		let value = match measure.spread {
@@ -364,7 +364,7 @@ pub fn side(measures: &[Measure]) -> Map<String, Value> {
 		side.insert(measure.name.clone(), value);
 	}
 	crate::heap::label(measures, &mut side);
-	side
+	Value::Object(side)
 }
 
 /// The report of a count, quick's or sim's, of the working tree, against `base`'s counts, from the
@@ -376,13 +376,7 @@ pub fn report(
 	sha: Option<&str>,
 	floors: Option<&crate::noise::Floors>,
 ) -> Report {
-	let point = |counts: &Counts, name: &str| -> Option<Value> {
-		let mut measures = side(&counts.measures(name)?);
-		if let Some(profile) = counts.alloc_profiles.get(name) {
-			profile.report(&mut measures);
-		}
-		Some(measures.into())
-	};
+	let point = |counts: &Counts, name: &str| -> Option<Value> { Some(side(&counts.measures(name)?)) };
 	let names: BTreeSet<&String> = counts
 		.counts
 		.keys()
@@ -399,6 +393,7 @@ pub fn report(
 		}
 		let mut sites = Map::new();
 		let mut unmatched = Map::new();
+		let mut profiles = Map::new();
 		for (side, counts) in base.map(|base| ("base", base)).into_iter().chain([("head", counts)]) {
 			if let Some(found) = counts.sites.get(name) {
 				sites.insert(side.to_owned(), crate::sites::report(found));
@@ -406,12 +401,18 @@ pub fn report(
 			if let Some(found) = counts.unmatched_sites.get(name) {
 				unmatched.insert(side.to_owned(), found.report());
 			}
+			if let Some(profile) = counts.alloc_profiles.get(name) {
+				profiles.insert(side.to_owned(), profile.report());
+			}
 		}
 		if !sites.is_empty() {
 			entry.insert("alloc_sites".to_owned(), Value::Object(sites));
 		}
 		if !unmatched.is_empty() {
 			entry.insert("unmatched_alloc_sites".to_owned(), Value::Object(unmatched));
+		}
+		if !profiles.is_empty() {
+			entry.insert("alloc_profile".to_owned(), Value::Object(profiles));
 		}
 		inputs(&mut entry, counts, base, name);
 		if let Some(noise) = floors.and_then(|floors| floors.report(name)) {
@@ -1394,7 +1395,7 @@ mod tests {
 			}]);
 			let [value, lower, upper] =
 				["value", "lower", "upper"].map(|key| side["instructions:u"][key].as_f64().unwrap());
-			assert!(lower <= value && value <= upper, "{side:?}");
+			assert!(lower <= value && value <= upper, "{side}");
 		}
 	}
 

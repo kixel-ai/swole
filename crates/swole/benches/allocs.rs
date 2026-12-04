@@ -289,6 +289,8 @@ fn resize_and_release() {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[bench]
 fn zero_resize() {
+	static MOVED: swole::Counter = swole::Counter::new("realloc_moved_count");
+	MOVED.add(42);
 	resize_and_release();
 }
 

@@ -137,13 +137,16 @@ pub struct Unmatched {
 impl Unmatched {
 	/// The site list and the size of its discrepancy on this side of a report.
 	pub fn report(&self) -> serde_json::Value {
-		serde_json::json!({
+		let mut entry = serde_json::json!({
 			"sites": report_counts(&self.sites, "calls"),
 			"callgrind_calls": self.callgrind_calls,
 			"alloc_count": self.alloc_count,
-			"unmatched_calls": self.callgrind_calls.abs_diff(self.alloc_count),
 			"sampled": self.sampled,
-		})
+		});
+		if !self.sampled {
+			entry["unmatched_calls"] = self.callgrind_calls.abs_diff(self.alloc_count).into();
+		}
+		entry
 	}
 }
 
@@ -330,7 +333,7 @@ mod tests {
 		assert_eq!(checked(&stacks, &own, 2, false).unwrap().values().sum::<u64>(), 2);
 		let sampled = checked(&stacks, &own, 2, true).unwrap_err().report();
 		assert_eq!(sampled["sampled"], true);
-		assert_eq!(sampled["unmatched_calls"], 0);
+		assert!(sampled.get("unmatched_calls").is_none());
 		let err = checked(&stacks, &own, 1, false).unwrap_err().report();
 		assert_eq!(err["callgrind_calls"], 2);
 		assert_eq!(err["alloc_count"], 1);

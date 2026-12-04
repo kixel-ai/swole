@@ -73,29 +73,20 @@ pub struct Profile {
 }
 
 impl Profile {
-	/// Adds the allocation profile to the side of a benchmark report.
-	pub fn report(&self, side: &mut Map<String, Value>) {
+	/// The allocation profile on one side of a benchmark report.
+	pub fn report(&self) -> Value {
 		let limits = [Some(16), Some(64), Some(256), Some(1024), Some(4096), Some(65536), None];
 		let buckets: Vec<_> = limits
 			.into_iter()
 			.zip(self.counts)
 			.map(|(max_bytes, count)| serde_json::json!({ "max_bytes": max_bytes, "count": count }))
 			.collect();
-		side.insert(
-			"alloc_size_histogram".to_owned(),
-			serde_json::json!({ "buckets": buckets, "sampled": self.sampled, "pass": "allocation" }),
-		);
-		for (name, value) in [
-			("realloc_growth_count", self.counts[7]),
-			("realloc_moved_count", self.counts[8]),
-		] {
-			side.insert(
-				name.to_owned(),
-				serde_json::json!({
-					"value": value, "unit": "reallocations", "sampled": self.sampled, "pass": "allocation",
-				}),
-			);
-		}
+		serde_json::json!({
+			"size_histogram": buckets,
+			"realloc_growth_count": self.counts[7],
+			"realloc_moved_count": self.counts[8],
+			"sampled": self.sampled,
+		})
 	}
 }
 
@@ -656,7 +647,8 @@ mod tests {
 		let mut measures = measures(&[run([2, 300, 100], -50, 64)]);
 		measures.push(Measure::new("time", 1.0, "ns"));
 		let mut side = crate::metrics::side(&measures);
-		label(&measures, &mut side);
+		let Value::Object(side) = &mut side else { unreachable!() };
+		label(&measures, side);
 		assert_eq!(side["alloc_count"]["pass"], "allocation");
 		assert_eq!(side["peak_live_bytes"]["sampled"], false);
 		assert_eq!(side["retained_bytes"]["value"], -50);
