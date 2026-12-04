@@ -409,6 +409,10 @@ pub fn report(
 		if let Some(text) = text_bytes(base.and_then(|base| base.text.get(name)), counts.text.get(name)) {
 			entry.insert("text_bytes".to_owned(), text);
 		}
+		// A standalone run's own triage; a comparison's attribution names what moved instead.
+		if let Some(hot) = crate::hot::report(counts, name).filter(|_| base.is_none()) {
+			entry.insert("functions".to_owned(), hot);
+		}
 		// Known only where a side saw another thread, or every side watched: a count sampled but
 		// never seen threaded is one swole could not watch.
 		let threaded = counts.threaded.contains(name) || base.is_some_and(|base| base.threaded.contains(name));
@@ -715,7 +719,7 @@ pub fn headline(header: &str, align: &str, mut rows: Vec<Row>) -> (String, Vec<(
 
 /// How many benchmarks a suite may hold for its details to print every one's: a larger one's
 /// print only those whose headline moved.
-const SMALL: usize = 10;
+pub(crate) const SMALL: usize = 10;
 
 /// Which benchmarks a details table prints, in the order the headline's table shows them, and
 /// whether every row of each or only those that moved.
@@ -964,6 +968,7 @@ mod tests {
 				.map(|(name, ir)| ((*name).to_owned(), details(*ir)))
 				.collect(),
 			functions: Default::default(),
+			callers: Default::default(),
 			sites: Default::default(),
 			throughput: Default::default(),
 			text: Default::default(),

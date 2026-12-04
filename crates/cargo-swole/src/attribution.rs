@@ -289,6 +289,7 @@ mod tests {
 			env: BTreeMap::new(),
 			files: BTreeMap::new(),
 			functions: BTreeMap::from([("bench".to_owned(), functions(costs))]),
+			callers: BTreeMap::new(),
 			sites: BTreeMap::new(),
 		};
 		(counter(base), counter(head))

@@ -7,7 +7,8 @@
 //! Each part also lists the cost of every function that ran, which attribute a change to where it
 //! happened, by names Callgrind writes outright (`--compress-strings=no`): with debuginfo, some
 //! orders it dumps functions in leave an abbreviated name's first mention unnamed. Each part also
-//! lists the calls each function made, which name where its allocations came from. A profile
+//! lists the calls each function made, which name where its allocations came from and each
+//! function's callers. A profile
 //! dumped by line and instruction, as `swole inspect` asks, also costs each source line and
 //! instruction address of each function.
 
@@ -122,12 +123,14 @@ impl Costs {
 }
 
 /// What a benchmark's part of one profile measured: its totals, the self cost of each
-/// function that ran, by name, which add up to them, and the stacks its allocations came from.
+/// function that ran, by name, which add up to them, who called each, and the stacks its
+/// allocations came from.
 #[derive(Debug, PartialEq)]
 pub struct Benchmark {
 	pub name: String,
 	pub costs: Costs,
 	pub functions: Functions,
+	pub callers: Callers,
 	pub stacks: Stacks,
 	/// Where inside each function that cost fell, when the profile was dumped by line and instruction.
 	pub detail: Detail,
@@ -166,6 +169,18 @@ pub struct Function {
 /// Each function's self cost, with its recursion levels, which Callgrind writes as `name'2`, merged.
 pub type Functions = BTreeMap<Function, Costs>;
 
+/// What one function's calls of another cost: how many it made, and their inclusive cost, the
+/// callee's own and all it called in turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Call {
+	pub count: u64,
+	pub costs: Costs,
+}
+
+/// Each function's direct callers, by callee then caller, as [`Functions`] names them. A
+/// recursion's call of itself is left out, since its inclusive cost counts the callee twice.
+pub type Callers = BTreeMap<Function, BTreeMap<Function, Call>>;
+
 /// What `path`'s object is called across builds: its file name without a trailing `-` and 16
 /// hex digits.
 pub(crate) fn object(path: &str) -> String {
@@ -181,6 +196,16 @@ fn level(name: &str) -> &str {
 	match name.rsplit_once('\'') {
 		Some((base, level)) if !level.is_empty() && level.bytes().all(|b| b.is_ascii_digit()) => base,
 		_ => name,
+	}
+}
+
+/// The function Callgrind's `name` is: an allocating function is a function of its own to
+/// Callgrind for each of its callers' stacks, `malloc'caller'caller`, and any function one for
+/// each recursion level, `name'2`.
+fn merged(name: &str) -> &str {
+	match name.split_once('\'') {
+		Some((base, _)) if sites::ENTRIES.contains(&base) => base,
+		_ => level(name),
 	}
 }
 
@@ -240,10 +265,14 @@ struct Reader {
 	columns: Vec<Option<usize>>,
 	/// The function whose cost lines are being read.
 	current: Option<Function>,
-	/// Whether the next cost line is a call's inclusive cost, which is not the caller's own.
-	call: bool,
+	/// The function a call calls and how many times, when the next cost line is its inclusive
+	/// cost, which is not the caller's own.
+	call: Option<(Function, u64)>,
 	/// The function the next call calls, as Callgrind names it.
 	callee: Option<String>,
+	/// The object of the function the next call calls, when not the caller's.
+	callee_object: Option<String>,
+	callers: Callers,
 	/// The object of each function as Callgrind names it, its callers included.
 	declared: BTreeMap<String, String>,
 	/// How many times each function calls each of glibc's allocating functions, by its name with
@@ -282,17 +311,13 @@ impl Reader {
 			let name = spec.trim_start().to_owned();
 			self.names.insert(name.clone());
 			self.declared.insert(name.clone(), self.object.clone());
-			// An allocating function is a function of its own to Callgrind for each of its callers'
-			// stacks, `malloc'caller'caller`, and a recursion level for each level, `name'2`.
-			let name = match name.split_once('\'') {
-				Some((base, _)) if sites::ENTRIES.contains(&base) => base.to_owned(),
-				_ => level(&name).to_owned(),
-			};
 			self.current = Some(Function {
-				name,
+				name: merged(&name).to_owned(),
 				object: self.object.clone(),
 			});
 			self.file.clone_from(&self.function_file);
+		} else if let Some(spec) = line.strip_prefix("cob=") {
+			self.callee_object = Some(object(spec.trim_start()));
 		} else if let Some(spec) = line.strip_prefix("cfn=") {
 			let name = spec.trim_start().to_owned();
 			self.names.insert(name.clone());
@@ -309,22 +334,31 @@ impl Reader {
 				self.file = spec.trim_start().to_owned();
 			}
 		} else if let Some(rest) = line.strip_prefix("calls=") {
-			self.call = true;
 			let callee = self
 				.callee
 				.take()
 				.ok_or_else(|| format!("{what} has a call without a callee: {line}"))?;
+			// Named only when the callee's object differs from the caller's.
+			let object = self.callee_object.take().unwrap_or_else(|| self.object.clone());
+			let Some(caller) = &self.current else {
+				return Err(format!("{what} has a call before any function: {line}"));
+			};
+			let count = rest
+				.split_whitespace()
+				.next()
+				.and_then(|count| count.parse::<u64>().ok())
+				.ok_or_else(|| format!("{what}: {line} is not a call"))?;
 			if sites::ENTRIES.contains(&callee.split('\'').next().unwrap_or_default()) {
-				let Some(caller) = &self.current else {
-					return Err(format!("{what} has a call before any function: {line}"));
-				};
-				let count = rest
-					.split_whitespace()
-					.next()
-					.and_then(|count| count.parse::<u64>().ok())
-					.ok_or_else(|| format!("{what}: {line} is not a call"))?;
-				*self.allocating.entry((callee, caller.name.clone())).or_default() += count;
+				*self
+					.allocating
+					.entry((callee.clone(), caller.name.clone()))
+					.or_default() += count;
 			}
+			let callee = Function {
+				name: merged(&callee).to_owned(),
+				object,
+			};
+			self.call = Some((callee, count));
 		} else if line.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '*')) {
 			// A cost line is its positions, then a count of each event; Callgrind drops trailing zeros.
 			let Some(positions) = self.positions else {
@@ -337,9 +371,6 @@ impl Reader {
 			} else {
 				None
 			};
-			if std::mem::take(&mut self.call) {
-				return Ok(());
-			}
 			let Some(function) = &self.current else {
 				return Err(format!("{what} has a cost before any function: {line}"));
 			};
@@ -351,6 +382,19 @@ impl Reader {
 				if let Some(column) = column {
 					costs.0[*column] = count;
 				}
+			}
+			if let Some((callee, count)) = self.call.take() {
+				if callee != *function {
+					let call = self
+						.callers
+						.entry(callee)
+						.or_default()
+						.entry(function.clone())
+						.or_default();
+					call.count += count;
+					call.costs.add(&costs);
+				}
+				return Ok(());
 			}
 			self.functions.entry(function.clone()).or_default().add(&costs);
 			if let Some((instr, source)) = at {
@@ -579,6 +623,7 @@ fn read(text: &str, what: &str, detail: bool) -> Result<Vec<Benchmark>, String> 
 			costs,
 			stacks: part.reader.stacks(),
 			functions: part.reader.functions,
+			callers: part.reader.callers,
 			detail: part.reader.hot,
 		});
 	}
@@ -746,6 +791,54 @@ mod tests {
 		assert_eq!(self_of(&found, "bench", "main"), [23, 2]);
 		assert_eq!(self_of(&found, "bench", "helper"), [100, 20]);
 		assert_eq!(found[0].functions.len(), 2);
+	}
+
+	#[test]
+	fn names_each_functions_callers_with_their_calls_inclusive_cost() {
+		// `main` calls `helper` from two blocks, and libc's `memcpy`, whose object `cob=` names only
+		// for that call; `helper`'s call of its own recursion level is no caller, and an allocating
+		// function's stack merges into it as its self cost does.
+		let text = functions(
+			"fn=main\n0 10\ncfn=helper\ncalls=2 0\n0 600 60\ncob=/lib/libc.so.6\ncfn=memcpy\ncalls=1 0\n0 90\n\
+			 fn=helper\n0 100\ncfn=helper'2\ncalls=1 0\n0 50\ncob=/lib/libc.so.6\ncfn=memcpy\ncalls=4 0\n0 40\n\
+			 cob=/lib/libc.so.6\ncfn=malloc'helper'main\ncalls=1 0\n0 9\n\
+			 fn=helper'2\n0 50\n\nfn=main\n0 1\ncfn=helper\ncalls=1 0\n0 7\n\n\
+			 ob=/lib/libc.so.6\nfn=memcpy\n0 130\nfn=malloc'helper'main\n0 9\n",
+			"300",
+		);
+		let found = parse(&text, "p").unwrap();
+		let function = |name: &str, object: &str| Function {
+			name: name.to_owned(),
+			object: object.to_owned(),
+		};
+		let call = |count: u64, ir: u64, dr: u64| {
+			let mut costs = Costs::default();
+			costs.0[0] = ir;
+			costs.0[1] = dr;
+			Call { count, costs }
+		};
+		assert_eq!(
+			found[0].callers,
+			Callers::from([
+				(
+					function("helper", "bench"),
+					BTreeMap::from([(function("main", "bench"), call(3, 607, 60))])
+				),
+				(
+					function("malloc", "libc.so.6"),
+					BTreeMap::from([(function("helper", "bench"), call(1, 9, 0))])
+				),
+				(
+					function("memcpy", "libc.so.6"),
+					BTreeMap::from([
+						(function("helper", "bench"), call(4, 40, 0)),
+						(function("main", "bench"), call(1, 90, 0))
+					])
+				),
+			])
+		);
+		let err = parse(&functions("fn=f\n0 4\ncfn=g\ncalls=x 0\n0 1\n", "4"), "p").unwrap_err();
+		assert!(err.contains("is not a call"), "{err}");
 	}
 
 	#[test]
