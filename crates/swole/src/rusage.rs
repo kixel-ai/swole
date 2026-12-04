@@ -1,17 +1,20 @@
 //! What the operating system accounts a process for, from `getrusage`, on Linux and macOS.
 
 /// What the process used over a window, but for its peak memory, which is the process's own.
+/// Each count is none over a window where it fell, which no read recovers.
 #[derive(Clone, Copy)]
 pub struct Usage {
 	pub user_ns: u64,
 	pub system_ns: u64,
+	/// Whether the CPU time splits into user and system as read: not over a window where either
+	/// fell, whose CPU time is then all in `system_ns`.
+	pub split: bool,
 	/// The most memory the process has held resident, in bytes, at any time it ran.
 	pub max_rss: u64,
-	/// Unknown once a read fell below the one before it, as macOS's can.
 	pub minor_faults: Option<u64>,
-	pub major_faults: u64,
-	pub voluntary_switches: u64,
-	pub involuntary_switches: u64,
+	pub major_faults: Option<u64>,
+	pub voluntary_switches: Option<u64>,
+	pub involuntary_switches: Option<u64>,
 }
 
 impl Default for Usage {
@@ -19,11 +22,12 @@ impl Default for Usage {
 		Self {
 			user_ns: 0,
 			system_ns: 0,
+			split: true,
 			max_rss: 0,
 			minor_faults: Some(0),
-			major_faults: 0,
-			voluntary_switches: 0,
-			involuntary_switches: 0,
+			major_faults: Some(0),
+			voluntary_switches: Some(0),
+			involuntary_switches: Some(0),
 		}
 	}
 }
@@ -39,43 +43,72 @@ impl Usage {
 		Self {
 			user_ns: ns(usage.utime),
 			system_ns: ns(usage.stime),
+			split: true,
 			max_rss: usage.maxrss as u64 * MAX_RSS_UNIT,
 			minor_faults: Some(usage.minflt as u64),
-			major_faults: usage.majflt as u64,
-			voluntary_switches: usage.nvcsw as u64,
-			involuntary_switches: usage.nivcsw as u64,
+			major_faults: Some(usage.majflt as u64),
+			voluntary_switches: Some(usage.nvcsw as u64),
+			involuntary_switches: Some(usage.nivcsw as u64),
 		}
 	}
 
 	/// What was used from `start` to `self`, added to `total`, whose peak memory becomes this one's.
 	pub fn add_since(self, start: Self, total: &mut Self) {
-		total.user_ns += self.user_ns - start.user_ns;
-		total.system_ns += self.system_ns - start.system_ns;
+		// macOS splits the process's CPU time between user and system as it reads it, so either can
+		// fall between two reads while their sum does not: then the sum's rise is known, but not
+		// how it splits.
+		let cpu = (self.user_ns + self.system_ns).saturating_sub(start.user_ns + start.system_ns);
+		match (
+			self.user_ns.checked_sub(start.user_ns),
+			self.system_ns.checked_sub(start.system_ns),
+		) {
+			(Some(user), Some(system)) => {
+				total.user_ns += user;
+				total.system_ns += system;
+			}
+			_ => {
+				total.system_ns += cpu;
+				total.split = false;
+			}
+		}
 		total.max_rss = self.max_rss;
-		// macOS reports minor faults as all faults less page-ins, which it reads apart, so a later
-		// read can fall below an earlier one by the page-ins between them, and how many the window
-		// took is then unknown.
-		let window = self
-			.minor_faults
-			.zip(start.minor_faults)
-			.and_then(|(end, start)| end.checked_sub(start));
-		total.minor_faults = total.minor_faults.zip(window).map(|(total, window)| total + window);
-		total.major_faults += self.major_faults - start.major_faults;
-		total.voluntary_switches += self.voluntary_switches - start.voluntary_switches;
-		total.involuntary_switches += self.involuntary_switches - start.involuntary_switches;
+		// A count can fall too: macOS reports minor faults as all faults less page-ins, two counters
+		// it reads apart, and drops the counts of threads that exit. A count that fell is unknown.
+		let since = |total: &mut Option<u64>, end: Option<u64>, start: Option<u64>| {
+			*total = (|| Some(total.as_ref()? + end?.checked_sub(start?)?))();
+		};
+		since(&mut total.minor_faults, self.minor_faults, start.minor_faults);
+		since(&mut total.major_faults, self.major_faults, start.major_faults);
+		since(
+			&mut total.voluntary_switches,
+			self.voluntary_switches,
+			start.voluntary_switches,
+		);
+		since(
+			&mut total.involuntary_switches,
+			self.involuntary_switches,
+			start.involuntary_switches,
+		);
 	}
 
-	/// The usage as the harness prints it, after `swole rusage `, with `-` for unknown minor faults.
+	/// The usage as the harness prints it, after `swole rusage `: `-` for a count that fell, and
+	/// for the user time of a window whose split is unknown, beside its whole CPU time.
 	pub fn fields(&self) -> String {
+		let count = |count: Option<u64>| count.map_or_else(|| "-".to_owned(), |count| count.to_string());
+		let (user, cpu) = if self.split {
+			(self.user_ns.to_string(), self.system_ns)
+		} else {
+			("-".to_owned(), self.user_ns + self.system_ns)
+		};
 		format!(
 			"{} {} {} {} {} {} {}",
-			self.user_ns,
-			self.system_ns,
+			user,
+			cpu,
 			self.max_rss,
-			self.minor_faults.map_or("-".to_owned(), |faults| faults.to_string()),
-			self.major_faults,
-			self.voluntary_switches,
-			self.involuntary_switches
+			count(self.minor_faults),
+			count(self.major_faults),
+			count(self.voluntary_switches),
+			count(self.involuntary_switches)
 		)
 	}
 }
@@ -132,20 +165,32 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn leaves_minor_faults_unknown_once_a_read_falls() {
-		let at = |faults| Usage {
-			minor_faults: Some(faults),
+	fn a_cpu_time_split_that_falls_is_unknown() {
+		let read = |user_ns, system_ns| Usage {
+			user_ns,
+			system_ns,
 			..Usage::default()
 		};
 		let mut total = Usage::default();
-		at(7).add_since(at(3), &mut total);
-		assert_eq!(total.minor_faults, Some(4));
-		assert_eq!(total.fields(), "0 0 0 4 0 0 0");
-		// A page-in between macOS's two reads makes the later count the smaller.
-		at(5).add_since(at(6), &mut total);
+		read(1100, 1000).add_since(read(1000, 1000), &mut total);
+		assert_eq!((total.user_ns, total.system_ns, total.split), (100, 0, true));
+		// 100 ns more CPU, though the split moved 30 ns of the start's user time to the system: the
+		// rise is known, its split is not, from then on.
+		read(970, 1130).add_since(read(1000, 1000), &mut total);
+		assert_eq!(total.user_ns + total.system_ns, 200);
+		assert!(!total.split);
+		// A count that fell is unknown from then on, and printed so; the others still add.
+		let faults = |minor, major| Usage {
+			minor_faults: Some(minor),
+			major_faults: Some(major),
+			..Usage::default()
+		};
+		faults(9, 1).add_since(faults(5, 0), &mut total);
+		assert_eq!((total.minor_faults, total.major_faults), (Some(4), Some(1)));
+		faults(5, 2).add_since(faults(9, 1), &mut total);
+		assert_eq!((total.minor_faults, total.major_faults), (None, Some(2)));
+		faults(9, 3).add_since(faults(5, 2), &mut total);
 		assert_eq!(total.minor_faults, None);
-		at(9).add_since(at(1), &mut total);
-		assert_eq!(total.minor_faults, None);
-		assert_eq!(total.fields(), "0 0 0 - 0 0 0");
+		assert_eq!(total.fields(), "- 200 0 - 3 0 0");
 	}
 }
