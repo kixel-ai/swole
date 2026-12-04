@@ -5,6 +5,15 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      kodecs:
+        description: Compare byte-identical kodecs-rtmp benchmark executables with swole bench instead of checking
+        type: boolean
+        default: false
+      inject:
+        description: "`<case> <fraction>` slowing one chunk_interleaving case of the head, such as `ids_1/chunk_128/65536 0.024300`"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -19,6 +28,7 @@ jobs:
     # x86_64, where the tests count under Valgrind; hosted, which costs a public repository
     # nothing. Its VM exposes no perf counters, which the perf test accepts, saying so.
     runs-on: ubuntu-24.04
+    if: ${{ !inputs.kodecs }}
     # Backstop a hang instead of holding the runner for the 6-hour default.
     timeout-minutes: 30
     steps:
@@ -51,6 +61,7 @@ jobs:
   # Lint and exercise the native macOS paths after landing. Linux-only tests are gated in Rust.
   macos:
     runs-on: macos-15
+    if: ${{ !inputs.kodecs }}
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: 0
@@ -72,3 +83,71 @@ jobs:
         with:
           path: *cargo-paths
           key: ${{ steps.cargo.outputs.cache-primary-key }}
+
+  # Whether `swole bench` holds byte-identical executables unchanged, and flags a slowdown at its
+  # reported cutoff, on a hosted runner, which starts with no floors: kodecs-rtmp's
+  # chunk_interleaving suite at kodecs's main, read as kodecs's Nightly reads it. Dispatched by hand
+  # on a branch; nothing waits on it.
+  kodecs:
+    runs-on: ubuntu-24.04
+    if: ${{ inputs.kodecs }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: swole
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: moq-dev/kodecs
+          persist-credentials: false
+          path: kodecs
+      - uses: ./swole/.github/actions/nix
+      - name: Build swole
+        working-directory: swole
+        run: nix develop --command cargo build --locked --release --bin swole
+      # The injection's code is in both sides, so their executables match byte for byte, and only
+      # the head's checkout holds a fraction past zero, at the same length.
+      - name: Prepare kodecs
+        working-directory: kodecs
+        env:
+          INJECT: ${{ inputs.inject }}
+        run: |
+          git apply ../swole/.github/kodecs-inject.patch
+          case=ids_1/chunk_128/65536 fraction=0
+          if [[ -n $INJECT ]]; then
+            read -r case fraction <<< "$INJECT"
+          fi
+          printf '%s %.6f\n' "$case" 0 > kodecs-rtmp/inject-slowdown
+          git add -f kodecs-rtmp/benches/chunk_interleaving.rs kodecs-rtmp/inject-slowdown
+          git -c user.name=swole -c user.email=swole@localhost commit --quiet -m "inject a slowdown"
+          printf '%s %.6f\n' "$case" "$fraction" > kodecs-rtmp/inject-slowdown
+          git rev-parse HEAD
+      - name: Compare byte-identical executables
+        working-directory: kodecs
+        run: |
+          exec nix develop --accept-flake-config .#bench --command ../swole/target/release/swole bench HEAD \
+            --report "$RUNNER_TEMP/bench.json" -- -p kodecs-rtmp --bench chunk_interleaving \
+            --config "patch.crates-io.swole.path=\"$GITHUB_WORKSPACE/swole/crates/swole\""
+      # kodecs's Nightly reader, reading each change's verdict where it read its interval.
+      - name: Report benchmark changes
+        run: |
+          changes=$(jq -r '
+            if .schema_version != 1 or .mode != "bench" or (.benchmarks | length) == 0 then
+              error("expected a nonempty swole bench report (schema 1)")
+            else .benchmarks | to_entries[] end
+            | select(.value.base and .value.head)
+            | .value.change as $change
+            | if $change.unit != "head/base" or ([$change.value, $change.lower, $change.upper] | any(type != "number"))
+                or ($change.verdict | IN("unchanged", "slower", "faster") | not) then
+                error("invalid change for \(.key)")
+              else . end
+            | select($change.verdict != "unchanged")
+            | "- `\(.key)` · \($change.verdict) \($change.value)× [\($change.lower), \($change.upper)], cutoff \($change.cutoff)×"
+          ' "$RUNNER_TEMP/bench.json")
+          printf 'Benchmark changes past their noise floors (head/base, 95%% interval)\n\n%s\n\n' "${changes:-none}" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+          jq -r '"| benchmark | change | interval | cutoff | verdict |", "|---|---:|---:|---:|---|",
+            (.benchmarks | to_entries[] | .value.change as $c
+              | "| \(.key) | \($c.value) | \($c.lower) to \($c.upper) | \($c.cutoff) | \($c.verdict) |")' \
+            "$RUNNER_TEMP/bench.json" | tee -a "$GITHUB_STEP_SUMMARY"

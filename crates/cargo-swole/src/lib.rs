@@ -74,6 +74,7 @@ mod scaling;
 mod sites;
 #[cfg(unix)]
 mod test;
+mod timing;
 #[cfg(windows)]
 mod windows;
 
@@ -504,6 +505,12 @@ impl Job {
 	/// A new command that launches the job as its own does, so a job can run more than once.
 	pub(crate) fn command(&self) -> Command {
 		relaunch(&self.command, self.command.get_program())
+	}
+
+	/// A new command that launches the job as its own does, but runs `program` in its place.
+	#[cfg(unix)]
+	pub(crate) fn command_running(&self, program: &Path) -> Command {
+		relaunch(&self.command, program.as_os_str())
 	}
 }
 
@@ -1168,7 +1175,10 @@ pub(crate) fn measure_jobs(
 ) -> Result<Counts, String> {
 	let valgrind = matches!(counter.kind, CounterKind::Valgrind(_));
 	let preload = if valgrind { preload::sim()? } else { preload::install()? };
-	fits(&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?)?;
+	fits(
+		&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?,
+		LAUNCH + VALGRIND_ROOM,
+	)?;
 	let mut jobs: Vec<&Job> = jobs.iter().collect();
 	if let Some(wanted) = &options.benchmarks {
 		// Where every job names its benchmark, a name none has fails before any runs.
@@ -1787,7 +1797,7 @@ const PADS: usize = 16;
 
 /// How many bytes [`pad`] brings a job's arguments and environment to: room for a dev shell's
 /// several hundred KiB, and half the 2 MiB Linux takes in all under the default stack limit.
-const LAUNCH: usize = 1024 * 1024;
+pub(crate) const LAUNCH: usize = 1024 * 1024;
 
 /// How far a program's initial stack pointer sits below its strings, as Valgrind lays them out:
 /// each argument and variable with its NUL, the program's path once more for `AT_EXECFN`, and a
@@ -1802,16 +1812,17 @@ fn launch(env: &BTreeMap<OsString, OsString>, args: &[&OsStr]) -> usize {
 	strings + 8 * (args.len() + env.len())
 }
 
-/// Adds [`PADS`] variables to `env`, sized so the job's arguments and environment take
-/// [`LAUNCH`] bytes, so its initial stack, and every address a count could depend on, sits at the
-/// same place however long the checkout's path is or however large the host's environment.
-fn pad(env: &mut BTreeMap<OsString, OsString>, args: &[&OsStr]) -> Result<(), String> {
+/// Adds [`PADS`] variables to `env`, sized so the job's arguments and environment take `size`
+/// bytes, [`LAUNCH`] for a count, so its initial stack, and every address a count could depend on,
+/// sits at the same place however long the checkout's path is or however large the host's
+/// environment.
+fn pad(env: &mut BTreeMap<OsString, OsString>, args: &[&OsStr], size: usize) -> Result<(), String> {
 	env.retain(|key, _| !key.as_encoded_bytes().starts_with(PAD.as_bytes()));
 	let name = |i: usize| format!("{PAD}{i:02}");
 	// Each variable's name, `=`, NUL, and pointer.
 	let used = launch(env, args) + (0..PADS).map(|i| name(i).len() + 2 + 8).sum::<usize>();
-	let fill = LAUNCH.checked_sub(used).ok_or(format!(
-		"its arguments and environment take {used} bytes, more than the {LAUNCH} swole pads every job's to"
+	let fill = size.checked_sub(used).ok_or(format!(
+		"its arguments and environment take {used} bytes, more than the {size} swole pads every job's to"
 	))?;
 	for i in 0..PADS {
 		let size = fill / PADS + usize::from(i < fill % PADS);
@@ -1821,11 +1832,11 @@ fn pad(env: &mut BTreeMap<OsString, OsString>, args: &[&OsStr]) -> Result<(), St
 }
 
 /// Room beside [`LAUNCH`] for Valgrind's own path and options, which name the job's directory.
-const VALGRIND_ROOM: usize = 64 * 1024;
+pub(crate) const VALGRIND_ROOM: usize = 64 * 1024;
 
 /// Fails unless the stack limit `limits` (`/proc/self/limits`) gives `exec` room for a padded
 /// launch: Linux takes arguments and environment up to a quarter of the limit, at most 6 MiB.
-fn fits(limits: &str) -> Result<(), String> {
+fn fits(limits: &str, launch: usize) -> Result<(), String> {
 	let soft = limits
 		.lines()
 		.find_map(|line| line.strip_prefix("Max stack size"))
@@ -1839,13 +1850,13 @@ fn fits(limits: &str) -> Result<(), String> {
 			/ 4)
 		.min(6 << 20),
 	};
-	if room < LAUNCH + VALGRIND_ROOM {
+	if room < launch {
 		return Err(format!(
 			"the stack limit (ulimit -s) leaves exec {} KiB for a job's arguments and environment, less than the {} KiB a \
 			 padded job's launch takes: raise it to at least {} KiB",
 			room / 1024,
-			(LAUNCH + VALGRIND_ROOM) / 1024,
-			4 * (LAUNCH + VALGRIND_ROOM) / 1024
+			launch / 1024,
+			4 * launch / 1024
 		));
 	}
 	Ok(())
@@ -1888,6 +1899,18 @@ const PRELOAD: &str = if cfg!(target_os = "macos") {
 	"LD_PRELOAD"
 };
 
+/// The whole environment `command` launches with: this process's, as `command` changes it.
+fn launched(command: &Command) -> BTreeMap<OsString, OsString> {
+	let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+	for (key, value) in command.get_envs() {
+		match value {
+			Some(value) => env.insert(key.to_owned(), value.to_owned()),
+			None => env.remove(key),
+		};
+	}
+	env
+}
+
 /// The whole environment `command` launches with, with `preload` first in `LD_PRELOAD`, and when
 /// `padded`, padded to [`LAUNCH`] bytes so a counted process starts at the same stack address.
 pub(crate) fn environment(
@@ -1896,13 +1919,7 @@ pub(crate) fn environment(
 	label: &str,
 	padded: bool,
 ) -> Result<BTreeMap<OsString, OsString>, String> {
-	let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-	for (key, value) in command.get_envs() {
-		match value {
-			Some(value) => env.insert(key.to_owned(), value.to_owned()),
-			None => env.remove(key),
-		};
-	}
+	let mut env = launched(command);
 	// First, so its randomness and clock stand in front of any other preload's.
 	let mut preloads = preload.as_os_str().to_owned();
 	if let Some(others) = env.get(OsStr::new(PRELOAD)).filter(|others| !others.is_empty()) {
@@ -1923,7 +1940,7 @@ pub(crate) fn environment(
 		let args: Vec<&OsStr> = std::iter::once(command.get_program())
 			.chain(command.get_args())
 			.collect();
-		pad(&mut env, &args).map_err(|err| format!("{label}: {err}"))?;
+		pad(&mut env, &args, LAUNCH).map_err(|err| format!("{label}: {err}"))?;
 	}
 	Ok(env)
 }
@@ -2377,10 +2394,14 @@ mod tests {
 	#[test]
 	fn refuses_a_stack_limit_too_small_to_pad_under() {
 		let limits = |soft: &str| format!("Limit Soft Limit Hard Limit Units\nMax stack size {soft} unlimited bytes\n");
-		assert!(fits(&limits("8388608")).is_ok());
-		assert!(fits(&limits("unlimited")).is_ok());
-		assert!(fits(&limits("2097152")).unwrap_err().contains("ulimit -s"));
-		assert!(fits("Max open files 1024 1024 files\n").is_err());
+		let sim = LAUNCH + VALGRIND_ROOM;
+		assert!(fits(&limits("8388608"), sim).is_ok());
+		assert!(fits(&limits("unlimited"), sim).is_ok());
+		assert!(fits(&limits("2097152"), sim).unwrap_err().contains("ulimit -s"));
+		assert!(fits("Max open files 1024 1024 files\n", sim).is_err());
+		// A launch with no Valgrind beside it, as bench's, fits a limit that sim's does not.
+		assert!(fits(&limits("4194304"), sim).is_err());
+		assert!(fits(&limits("4194304"), 960 * 1024).is_ok());
 	}
 
 	#[test]
@@ -2393,13 +2414,13 @@ mod tests {
 			("CARGO_MANIFEST_DIR", "/a/much/longer/checkout/rs/net"),
 			("GITHUB_REF", "refs/heads/kixel-bisect/1/abc"),
 		]);
-		pad(&mut short, &[OsStr::new("/a/bench"), OsStr::new("--bench")]).unwrap();
-		pad(&mut long, &[OsStr::new("/a/much/longer/checkout/bench")]).unwrap();
+		pad(&mut short, &[OsStr::new("/a/bench"), OsStr::new("--bench")], LAUNCH).unwrap();
+		pad(&mut long, &[OsStr::new("/a/much/longer/checkout/bench")], LAUNCH).unwrap();
 		assert_eq!(launch(&short, &[OsStr::new("/a/bench"), OsStr::new("--bench")]), LAUNCH);
 		assert_eq!(launch(&long, &[OsStr::new("/a/much/longer/checkout/bench")]), LAUNCH);
 		assert_eq!(short.len(), 1 + PADS);
 		let mut huge = env(&[("BIG", &"x".repeat(LAUNCH))]);
-		assert!(pad(&mut huge, &[OsStr::new("/a/bench")]).is_err());
+		assert!(pad(&mut huge, &[OsStr::new("/a/bench")], LAUNCH).is_err());
 	}
 
 	#[test]

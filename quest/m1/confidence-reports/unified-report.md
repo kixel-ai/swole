@@ -23,6 +23,5 @@ Implementation guidance:
 
 ## Required
 
-- [Paired bench timing that byte-identical code never moves](/quest/m1/noise-floors.md) - supplies the suite-wide `bench` timing verdict used for agreement badges
 - [Add swole doctor and structured degraded-host hints](/quest/m1/agent-profiling/doctor.md) - supplies structured `capabilities` for the trust badge
 - [Surface Valgrind-hidden CPU features and native-only rows](/quest/m1/agent-profiling/valgrind-cpu-features.md) - supplies `hidden_cpu_features` for ISA divergence context
