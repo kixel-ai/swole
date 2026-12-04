@@ -1216,9 +1216,10 @@ command does, a file of names, and takes neither `--out` nor `--allow-missing`.
 `--report <file>` writes a JSON report on success with `schema_version: 1`, `mode: "bisect"`,
 and `count_mode: "sim"` or `"quick"`. It records the full SHAs of `culprit` and `predecessor`,
 the selected `benchmark` and `measure`, and `steps` in measurement order. Each step records its
-commit, subject, reading, and good or bad verdict. `quick` includes its confirmations in the two
-affected readings' ranges. `base` and `head` hold the predecessor's and culprit's measures,
-respectively. `attribution` holds the same function and allocation-site changes as the tables when
+commit, subject, reading, and good or bad verdict. `base` and `head` hold the predecessor's and
+culprit's measures, with series labels in `base_fingerprint` and `fingerprint`, respectively.
+`quick` includes the confirmations in the ranges of the two steps and of the measures observed in
+both counts. `attribution` holds the same function and allocation-site changes as the tables when
 both sides have profiles. A change's `base` or `head` is `null` if that side's profile lacks the
 function or site. For a sampled profile the changes describe the first run.
 

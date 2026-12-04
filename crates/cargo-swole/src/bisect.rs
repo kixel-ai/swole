@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::compare::{Checkout, git};
-use crate::{Counter, Counts, Mode, Options, attribution, diagnose, measure, metrics};
+use crate::{Counter, Counts, Measure, Mode, Options, attribution, diagnose, measure, metrics};
 
 /// How a midpoint's reading sorts between the good commit's and the bad one's.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -226,12 +226,14 @@ pub fn bisect(args: &[String]) -> Result<(), String> {
 		measured.push((index, reading));
 		Ok(class)
 	})?;
+	let mut base = before.measures(&bench).expect("the predecessor counted the benchmark");
+	let mut head = after.measures(&bench).expect("the culprit counted the benchmark");
 	// A native count can move, so confirm the verdict with fresh counts on both sides.
 	// A simulated count repeats exactly.
 	if mode == Mode::Quick {
 		only.no_cache = true;
-		for (index, want) in [(first - 1, Class::Good), (first, Class::Bad)] {
-			let (_, again, class) = probe(index, &only)?;
+		for (index, want, measures) in [(first - 1, Class::Good, &mut base), (first, Class::Bad, &mut head)] {
+			let (confirmation, again, class) = probe(index, &only)?;
 			if class != Some(want) {
 				return Err(format!(
 					"{} did not count {} of {bench} the same twice, so quick cannot name the first bad commit: rerun, or \
@@ -246,6 +248,12 @@ pub fn bisect(args: &[String]) -> Result<(), String> {
 				.find(|(at, _)| *at == index)
 				.expect("the search counted both sides of its verdict");
 			seen.1 = seen.1.widen(again);
+			widen_measures(
+				measures,
+				&confirmation
+					.measures(&bench)
+					.expect("the confirmation counted the benchmark"),
+			);
 		}
 	}
 	let steps = measured
@@ -285,18 +293,6 @@ pub fn bisect(args: &[String]) -> Result<(), String> {
 	} else {
 		kind.label()
 	};
-	let measures = |counts: &Counts, reading: Reading| {
-		let mut measures = counts.measures(&bench).expect("both sides counted the benchmark");
-		// Include quick's confirmation in the headline's range, just as in the steps.
-		if reading.sampled
-			&& let Some(headline) = measures.iter_mut().find(|detail| detail.name == measure)
-		{
-			headline.spread = Some((reading.least, reading.most));
-		}
-		measures
-	};
-	let base = measures(&before, predecessor.reading);
-	let head = measures(&after, culprit.reading);
 	let cause = diagnose::cause(&base, &head, None);
 	if let Some(cause) = &cause {
 		out.push_str(&format!("\nLikely cause: {cause}\n"));
@@ -316,6 +312,8 @@ pub fn bisect(args: &[String]) -> Result<(), String> {
 				"benchmark": bench,
 				"measure": measure,
 				"steps": steps,
+				"base_fingerprint": before.label(&bench),
+				"fingerprint": after.label(&bench),
 				"base": metrics::side(&base),
 				"head": metrics::side(&head),
 				"cause": cause,
@@ -327,6 +325,21 @@ pub fn bisect(args: &[String]) -> Result<(), String> {
 	}
 	print!("{out}");
 	Ok(())
+}
+
+/// Retain only measures observed in both quick counts and include both in each range.
+fn widen_measures(measures: &mut Vec<Measure>, confirmation: &[Measure]) {
+	measures.retain_mut(|measure| {
+		let Some(again) = confirmation
+			.iter()
+			.find(|again| again.name == measure.name && again.unit == measure.unit)
+		else {
+			return false;
+		};
+		let reading = Reading::new(measure.value, measure.spread).widen(Reading::new(again.value, again.spread));
+		measure.spread = Some((reading.least, reading.most));
+		true
+	});
 }
 
 /// The mode a bisect counts as, `sim` unless `--mode` says `quick`, and the arguments left for the
@@ -540,6 +553,25 @@ mod tests {
 		assert_eq!(exact(100.0).show(), "100");
 		assert_eq!(sampled(100.0, 100.0, 100.0).show(), "~100 (100 to 100)");
 		assert_eq!(exact(1000.0).widen(exact(1020.0)).show(), "~1000 (1000 to 1020)");
+	}
+
+	#[test]
+	fn a_quick_diagnosis_accounts_for_both_counts() {
+		let misses = |value| Measure::new("LLC MPKI:u", value, "MPKI");
+		let mut base = vec![misses(1.0)];
+		let mut head = vec![misses(2.5), Measure::new("L1d MPKI:u", 10.0, "MPKI")];
+		assert!(diagnose::cause(&base, &head, None).unwrap().starts_with("memory-bound"));
+
+		widen_measures(&mut base, &[misses(1.0)]);
+		widen_measures(&mut head, &[misses(1.0)]);
+		assert_eq!(
+			head,
+			[Measure {
+				spread: Some((1.0, 2.5)),
+				..misses(2.5)
+			}]
+		);
+		assert_eq!(diagnose::cause(&base, &head, None), None);
 	}
 
 	fn candidate(bench: &str, kind: Kind, good: Reading, bad: Reading) -> Candidate {
