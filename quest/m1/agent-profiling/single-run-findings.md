@@ -11,10 +11,10 @@ Decided 2026-12-03 (maintainer, `/quest-plan`): ✅ add ranked single-run invest
 Implementation guidance:
 
 - Extend `diagnose.rs` with a standalone `findings(measures, ...)` analyzer (alongside existing `<base>` `cause()`), emitting structured findings (`kind`, `severity`/`impact`, `summary`, `evidence`) into `--report` (additive, `schema_version: 1`) and surfacing concise flags in stdout triage:
-  - **Heap & allocations**: high `alloc_churn` (`alloc_bytes / peak_live_bytes`), high `alloc_count`, non-zero `retained_bytes` (leak or unbounded growth per call), high share of tiny allocations (`<=64B` from the histogram, flagging `SmallVec`/stack/arena candidates), and frequent `realloc` moves (flagging missing `Vec::with_capacity`).
+  - **Heap & allocations**: high `alloc_churn` (`alloc_bytes / peak_live_bytes`), high `alloc_count`, high share of tiny allocations (`<=64B` from the histogram, flagging `SmallVec`/stack/arena candidates), and frequent `realloc` moves (flagging missing `Vec::with_capacity`). Report positive or negative `retained_bytes` neutrally by default (returning a `Vec` yields positive `retained_bytes` because the harness drops the return value after measurement, and dropping an input yields negative `retained_bytes`); flag memory accumulation/growth only when there is direct evidence that memory accumulates across calls.
   - **OS & memory**: major page faults (`> 0`), steady-state minor page faults (`> 0`, flagging `mmap`/`munmap` thrashing on >128 KiB temporary allocations), and high `dTLB`/`iTLB` MPKI.
   - **CPU & microarchitecture**: low IPC paired with dominant top-down bucket (`memory-bound`, `core-bound`, `frontend-bound`, `bad speculation`), high cache MPKI (`LL MPKI`, `L1d MPKI`, `L1i MPKI`), high branch miss rate / `branch MPKI`, high kernel instruction/time share, off-CPU / lock / futex contention (`CPUs busy < 0.9` or high wait times), hot-function code bloat (large ELF `.text` symbol paired with `I1 misses`), and super-linear `O(n²)` scaling classes.
-- Respect sampled spreads (only flag sampled measures when the lower bound crosses the threshold) and keep thresholds well-documented and unit-tested.
+- Respect sampled spreads in the correct direction: for above-threshold findings (high MPKI, churn, waits), require the lower bound to exceed the threshold; for below-threshold findings (such as `CPUs busy < 0.9` or low IPC), require the upper bound to be below the threshold. Keep thresholds well-documented and unit-tested.
 - Keep `sim` counts, fingerprints, and `metrics.json` unchanged.
 
 ## Required

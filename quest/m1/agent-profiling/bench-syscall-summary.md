@@ -10,7 +10,7 @@ Decided 2026-12-03 (maintainer, `/quest-plan`): ✅ collect tracefs syscall summ
 
 Implementation guidance:
 
-- Reuse `offcpu.rs`'s `tracefs` probe, per-CPU ring-buffer handover, and `SWOLE_PROFILE=1` clock-bracketed `prctl` windows (`sys_enter_prctl` / `sys_exit_prctl`), adding `raw_syscalls:sys_enter` and `raw_syscalls:sys_exit` (mapping x86_64 syscall numbers to names cleanly without extra dependencies).
+- Reuse `offcpu.rs`'s `tracefs` probe, per-CPU ring-buffer handover, and `SWOLE_PROFILE=1` clock-bracketed `prctl` windows (`sys_enter_prctl` / `sys_exit_prctl`), adding `raw_syscalls:sys_enter` and `raw_syscalls:sys_exit`. Keep syscall tracing gated to `x86_64` Linux (matching `offcpu.rs`'s existing `#[cfg(all(target_os = "linux", target_arch = "x86_64"))]` gate) and emit a clear note on non-x86_64 Linux hosts rather than applying x86_64 syscall numbers on other architectures.
 - Keep the pass separate from wall-clock timing and hardware counter passes, and preserve fail-closed ring-loss checks (scaling sample counts down if a high-syscall benchmark risks filling the ring buffer, failing loudly if no lossless sample completes).
 - Exclude the harness's own bracketing `prctl` syscalls from the reported per-call summary.
 - Record per-call syscall counts and durations in `--report` (`syscalls`, additive, `schema_version: 1`) and feed hot-path syscall anomalies into `diagnose.rs` findings.
@@ -20,7 +20,7 @@ Implementation guidance:
 
 - linux - uses Linux `tracefs` raw syscall tracepoints on x86_64
 
-## Related
+## Required
 
-- [Emit ranked single-run investigation flags in stdout and reports](/quest/m1/agent-profiling/single-run-findings.md) - surfaces syscall storms as findings
+- [Emit ranked single-run investigation flags in stdout and reports](/quest/m1/agent-profiling/single-run-findings.md) - provides the standalone `diagnose.rs` findings analyzer
 - [Add swole doctor and structured degraded-host hints](/quest/m1/agent-profiling/doctor.md) - reports `tracefs` readiness

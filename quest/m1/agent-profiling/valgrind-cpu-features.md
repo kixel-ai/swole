@@ -17,6 +17,7 @@ Implementation guidance:
 - Decode key x86_64 feature bits (ADX, BMI1/BMI2, AVX, AVX2, AVX-512*, FMA, SHA, AES, PCLMULQDQ, VAES, VPCLMULQDQ, POPCNT, LZCNT, RDRAND/RDSEED) from host `__cpuid_count` vs Valgrind's probed CPUID in `fingerprint.rs`.
 - Record `hidden_cpu_features` and `skipped_by_valgrind` in `sim` `--report` JSON (additive fields, `schema_version: 1`) and print a one-line stderr note on `sim` startup when the host has major SIMD/crypto features Valgrind hides (flagging distortions like `ring` RSA-2048 falling back to non-ADX paths at `+45%` instructions).
 - Do not change the `sim` fingerprint hash for unchanged environments (keep CPUID leaf hashing as-is).
+- Document in `AGENTS.md` that whole-workspace `sim` skipping native-only rows recorded in `skipped_by_valgrind` is an explicit, labeled exception to the fail-on-unmeasured rule (while explicit `--benchmarks` selection still fails loudly unless `--allow-missing` is passed).
 - Add tests exercising a benchmark gated on a feature Valgrind hides (or simulated CPUID mismatch) for both whole-workspace skip + warning and explicit `--benchmarks` failure.
 
 ## Hosts
