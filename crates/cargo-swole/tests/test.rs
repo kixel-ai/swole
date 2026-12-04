@@ -636,21 +636,30 @@ mod native {
 			"[target.'cfg(all())']\nrunner = \"./runner.sh\"\n",
 		)
 		.unwrap();
-		// swole runs as root of a user namespace of its own, which then allows none below it. The
-		// shell writes the runner, so no write descriptor of it is open here for another test's
+		// swole runs as root of a user namespace of its own, which then allows none below it, unless
+		// the host already blocks user namespaces or can't set that limit, where it runs directly.
+		let block = "echo 0 > /proc/sys/user/max_user_namespaces";
+		let blockable = Command::new("unshare")
+			.args(["--user", "--map-root-user", "sh", "-c", block])
+			.output()
+			.unwrap()
+			.status
+			.success();
+		// The shell writes the runner, so no write descriptor of it is open here for another test's
 		// fork to inherit, which would fail its exec with ETXTBSY.
-		let mut unshare = Command::new("unshare");
-		unshare.args([
-			"--user",
-			"--map-root-user",
-			"sh",
-			"-c",
-			"printf '#!/bin/sh\\nexec \"$@\"\\n' > runner.sh && chmod 755 runner.sh \
-			 && echo 0 > /proc/sys/user/max_user_namespaces && exec \"$@\"",
-			"sh",
-			env!("CARGO_BIN_EXE_swole"),
-		]);
-		let out = isolated(unshare, &dir, &["--no-clippy", "a_passes"]).output().unwrap();
+		let script = format!(
+			"printf '#!/bin/sh\\nexec \"$@\"\\n' > runner.sh && chmod 755 runner.sh && {} && exec \"$@\"",
+			if blockable { block } else { "true" }
+		);
+		let mut command = if blockable {
+			let mut unshare = Command::new("unshare");
+			unshare.args(["--user", "--map-root-user", "sh"]);
+			unshare
+		} else {
+			Command::new("sh")
+		};
+		command.args(["-c", &script, "sh", env!("CARGO_BIN_EXE_swole")]);
+		let out = isolated(command, &dir, &["--no-clippy", "a_passes"]).output().unwrap();
 		let text = text(&out);
 		assert!(out.status.success() && text.contains("1 passed"), "{text}");
 	}

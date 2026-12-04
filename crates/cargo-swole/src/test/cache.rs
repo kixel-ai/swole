@@ -861,7 +861,8 @@ impl Cache {
 
 /// Whether `path` changed, as `changed` says of its metadata: what it leads to, each link the
 /// filesystem follows on the way there, in any component, or where a component is missing, the
-/// directory that lacks it, which removing it changes. The directories it only passes through are
+/// directory that lacks it, which removing it changes, and where one is neither a directory nor a
+/// link, that one, past which the lookup fails. The directories it only passes through are
 /// not checked, since adding a file beside a fixture changes those.
 fn touched(path: &Path, changed: &dyn Fn(&std::fs::Metadata) -> bool) -> bool {
 	use std::path::Component;
@@ -884,9 +885,14 @@ fn touched(path: &Path, changed: &dyn Fn(&std::fs::Metadata) -> bool) -> bool {
 				let Ok(metadata) = std::fs::symlink_metadata(&next) else {
 					return std::fs::metadata(&resolved).map_or(true, |metadata| changed(&metadata));
 				};
-				if !metadata.file_type().is_symlink() {
+				if metadata.is_dir() {
 					resolved = next;
 					continue;
+				}
+				// Where this is the path's end, or the kernel fails any component after it, `..`
+				// included, with ENOTDIR.
+				if !metadata.file_type().is_symlink() {
+					return changed(&metadata);
 				}
 				// As many links as Linux follows before it gives up with ELOOP.
 				links += 1;
@@ -1501,6 +1507,25 @@ mod tests {
 		// Where the fixture is gone from what the link now leads to.
 		std::fs::remove_file(dir.join("v2/data")).unwrap();
 		assert!(touched(&dir.join("fixture"), &changed));
+	}
+
+	#[test]
+	fn a_component_swapped_for_a_file_touches_a_path_through_it() {
+		use std::os::unix::fs::MetadataExt;
+		let (scratch, _) = workspace();
+		let dir = scratch.0.join("ws/fixtures");
+		std::fs::create_dir(dir.join("gate")).unwrap();
+		std::fs::write(dir.join("data"), "data").unwrap();
+		let path = dir.join("gate/../data");
+		let unchanged = |_: &std::fs::Metadata| false;
+		assert!(!touched(&path, &unchanged));
+		// Swapped for a regular file while a batch ran, so the kernel now fails `gate/..` with
+		// ENOTDIR, though `data` is as it was.
+		std::fs::remove_dir(dir.join("gate")).unwrap();
+		std::fs::write(dir.join("gate"), "").unwrap();
+		let gate = std::fs::metadata(dir.join("gate")).unwrap().ino();
+		let changed = |metadata: &std::fs::Metadata| metadata.ino() == gate;
+		assert!(touched(&path, &changed));
 	}
 
 	#[test]
