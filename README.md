@@ -871,8 +871,9 @@ each in a suite of at most 10 benchmarks or with `--all-details`, else each one'
 A benchmark timed a call at a time shows no `[kernel]` row, since the syscalls that start and stop
 its sampling around each call put cycles of their own there. `--report` writes every function
 under the benchmark's `functions.head`, in the paired shape. A profile that misses samples fails
-the run; one whose calls ran too few cycles to take any, as calls that mostly wait off the CPU,
-names no functions and says so.
+the run, as does one the PMU sampled for less than all the time its sampling was on, as when
+another perf event holds IBS or PEBS; one whose calls ran too few cycles to take any, as calls
+that mostly wait off the CPU, names no functions and says so.
 
 Sampling needs a PMU that takes precise samples, which a VM's often lacks, and, since it samples
 whole CPUs, `perf_event_paranoid` at most 0 or `CAP_PERFMON`, as [Privileges](#privileges)

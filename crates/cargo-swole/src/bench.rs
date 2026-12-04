@@ -1223,6 +1223,21 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, String> {
 		let path = format!("/proc/{}/maps", process.child.id());
 		let maps = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
 		process.finish()?;
+		// An event the PMU left off for a while, as another holding its precise sampling would,
+		// took no samples then, though the kernel reports none lost.
+		match rings.scheduled()? {
+			Some(share) if share < 1.0 => {
+				return Err(format!(
+					"{}: the PMU sampled it for only {:.1}% of the time its sampling was on, as when another perf \
+					 event holds {}, so its profile misses cycles",
+					job.label,
+					share * 100.0,
+					how.sampling.by
+				));
+			}
+			Some(_) => {}
+			None => return Err(format!("{}: its sampling never started", job.label)),
+		}
 		// A sample missed is cycles no function holds, and the rest would claim them.
 		if samples.lost > 0 || samples.throttled > 0 {
 			return Err(format!(

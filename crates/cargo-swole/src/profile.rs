@@ -354,6 +354,8 @@ pub fn hottest(
 	let mut rows = String::new();
 	let mut left_out = false;
 	let mut per_call = false;
+	// Benchmarks timed a call at a time whose samples all fell in the kernel, which no row shows.
+	let mut kernel_only = Vec::new();
 	for (name, (each_call, profile)) in profiles {
 		per_call |= each_call;
 		let total: f64 = profile.functions.values().sum();
@@ -364,6 +366,9 @@ pub fn hottest(
 			.filter(|&(function, cycles)| cycles > 0.0 && !(*each_call && function.name == KERNEL))
 			.collect();
 		ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
+		if ranked.is_empty() && *each_call && total > 0.0 {
+			kernel_only.push(name.as_str());
+		}
 		left_out |= ranked.len() > each;
 		for (function, cycles) in ranked.into_iter().take(each) {
 			// A `|` in a name would split its cell.
@@ -378,8 +383,21 @@ pub fn hottest(
 			.expect("a String takes every write");
 		}
 	}
+	let per_call_note = format!(
+		"\nA benchmark timed a call at a time shows no {KERNEL} row: the syscalls that start and stop its sampling \
+		 around each call put cycles of their own there, which each share still divides by."
+	);
+	let kernel_note = if kernel_only.is_empty() {
+		String::new()
+	} else {
+		format!("Only {KERNEL} sampled in {}.\n", kernel_only.join(", "))
+	};
 	if rows.is_empty() {
-		return rows;
+		return if kernel_note.is_empty() {
+			rows
+		} else {
+			format!("{per_call_note}\n{kernel_note}")
+		};
 	}
 	let mut out = format!(
 		"\nHottest functions by self CPU cycles a call on every thread, sampled with {} ({}); --report writes every \
@@ -395,12 +413,8 @@ pub fn hottest(
 		.expect("a String takes every write");
 	}
 	if per_call {
-		writeln!(
-			out,
-			"\nA benchmark timed a call at a time shows no {KERNEL} row: the syscalls that start and stop its sampling \
-			 around each call put cycles of their own there, which each share still divides by."
-		)
-		.expect("a String takes every write");
+		writeln!(out, "{per_call_note}").expect("a String takes every write");
+		out.push_str(&kernel_note);
 	}
 	out
 }
@@ -633,6 +647,24 @@ mod tests {
 		);
 		assert_eq!(rows(&all), 3 * (crate::metrics::SMALL + 1));
 		assert_eq!(hottest(&BTreeMap::new(), 0, false, &sampling()), "");
+		// One timed a call at a time whose samples all fell in the kernel is named, even alone.
+		let kernel = BTreeMap::from([("k".to_owned(), (true, profile(&[("[kernel]@kernel", 50.0)])))]);
+		let kernel = hottest(&kernel, 1, false, &sampling());
+		assert!(
+			kernel.contains("shows no [kernel] row") && kernel.ends_with("Only [kernel] sampled in k.\n"),
+			"{kernel:?}"
+		);
+		let both = hot(1, true);
+		let both = hottest(
+			&both
+				.into_iter()
+				.chain([("k".to_owned(), (true, profile(&[("[kernel]@kernel", 50.0)])))])
+				.collect(),
+			2,
+			false,
+			&sampling(),
+		);
+		assert!(both.ends_with("Only [kernel] sampled in k.\n"), "{both:?}");
 	}
 
 	#[test]
@@ -920,6 +952,31 @@ mod linux {
 				Ok(())
 			})?;
 			Ok((out, samples))
+		}
+
+		/// The least share of the time its events were enabled that the PMU ran one, so a profile
+		/// that sampled less than all of it, as when another event holds the PMU's precise sampling,
+		/// is caught rather than taken for calls too short to sample; none when none was enabled.
+		pub fn scheduled(&self) -> Result<Option<f64>, String> {
+			use std::io::Read;
+			let mut least: Option<f64> = None;
+			for ring in &self.rings {
+				let mut bytes = [0u8; 24];
+				let file = ring
+					.fd()
+					.try_clone()
+					.map_err(|e| format!("cannot read a sampling event: {e}"))?;
+				std::fs::File::from(file)
+					.read_exact(&mut bytes)
+					.map_err(|e| format!("cannot read a sampling event: {e}"))?;
+				let [_, enabled, running] =
+					std::array::from_fn(|i| u64::from_ne_bytes(bytes[i * 8..i * 8 + 8].try_into().expect("8 bytes")));
+				if enabled > 0 {
+					let share = running as f64 / enabled as f64;
+					least = Some(least.map_or(share, |least: f64| least.min(share)));
+				}
+			}
+			Ok(least)
 		}
 	}
 
