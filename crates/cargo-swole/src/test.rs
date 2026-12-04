@@ -439,8 +439,8 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		(Some((workspace, target)), Some(preload)) if local => Some(cache::Cache::new(
 			cache::Roots::new(workspace, Some(target))?,
 			preload,
-			options.timeout,
-			options.ignored,
+			cache::io_uring()?,
+			&options,
 		)?),
 		_ => None,
 	};
@@ -630,8 +630,13 @@ fn replay(options: &Options, request: &packages::Request, jobs: usize, started: 
 	let Ok(preload) = crate::preload::test() else {
 		return Ok(false);
 	};
+	// A host that cannot sandbox a test may still run every test through a configured runner,
+	// which only Cargo's build tells, so a failed probe is a miss here rather than an error.
+	let Ok(io_uring) = cache::io_uring() else {
+		return Ok(false);
+	};
 	let roots = cache::Roots::new(&request.root, None)?;
-	let mut cache = cache::Cache::new(roots, &preload, options.timeout, options.ignored)?;
+	let mut cache = cache::Cache::new(roots, &preload, io_uring, options)?;
 	let Some(binaries) = packages::lookup(&mut cache, request)? else {
 		return Ok(false);
 	};

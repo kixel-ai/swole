@@ -193,7 +193,11 @@ fn swole(dir: &Path, args: &[&str]) -> Command {
 /// `swole test` run from `program`, a copy of swole, with a test cache of the fixture's own and
 /// no remote one.
 fn installed(program: &Path, dir: &Path, args: &[&str]) -> Command {
-	let mut command = Command::new(program);
+	isolated(Command::new(program), dir, args)
+}
+
+/// `command`, which runs swole, running `swole test` in `dir` with `args`, as [`installed`] does.
+fn isolated(mut command: Command, dir: &Path, args: &[&str]) -> Command {
 	command
 		.arg("test")
 		.args(args)
@@ -619,6 +623,36 @@ mod native {
 
 	fn strict(dir: &Path, args: &[&str]) -> Command {
 		installed(Path::new(env!("CARGO_BIN_EXE_swole")), dir, args)
+	}
+
+	/// A host that blocks unprivileged user namespaces, which the sandbox needs, still runs tests
+	/// through a configured runner, which needs none.
+	#[test]
+	fn runs_through_a_runner_where_user_namespaces_are_blocked() {
+		let dir = fixture("swole-test-no-userns", "");
+		std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+		std::fs::write(
+			dir.join(".cargo/config.toml"),
+			"[target.'cfg(all())']\nrunner = \"./runner.sh\"\n",
+		)
+		.unwrap();
+		// swole runs as root of a user namespace of its own, which then allows none below it. The
+		// shell writes the runner, so no write descriptor of it is open here for another test's
+		// fork to inherit, which would fail its exec with ETXTBSY.
+		let mut unshare = Command::new("unshare");
+		unshare.args([
+			"--user",
+			"--map-root-user",
+			"sh",
+			"-c",
+			"printf '#!/bin/sh\\nexec \"$@\"\\n' > runner.sh && chmod 755 runner.sh \
+			 && echo 0 > /proc/sys/user/max_user_namespaces && exec \"$@\"",
+			"sh",
+			env!("CARGO_BIN_EXE_swole"),
+		]);
+		let out = isolated(unshare, &dir, &["--no-clippy", "a_passes"]).output().unwrap();
+		let text = text(&out);
+		assert!(out.status.success() && text.contains("1 passed"), "{text}");
 	}
 
 	#[test]

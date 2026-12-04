@@ -213,7 +213,8 @@ pub(super) fn cpu() -> Result<String, String> {
 /// vacuously without, as it can a CPU feature. The probe runs in a user namespace of its own, as
 /// the sandbox runs a test: under `kernel.io_uring_disabled` 1 that loses a privileged runner's
 /// `CAP_SYS_ADMIN` and keeps a member of `kernel.io_uring_group` its group, as the test does.
-fn io_uring() -> Result<bool, String> {
+/// A host that cannot create one cannot sandbox a test either.
+pub(super) fn io_uring() -> Result<bool, String> {
 	#[cfg(target_os = "linux")]
 	{
 		// SAFETY: the child makes only raw system calls before it exits, as a fork of a process
@@ -331,17 +332,19 @@ pub(super) struct Launch<'a> {
 }
 
 impl Cache {
-	pub(super) fn new(roots: Roots, preload: &Path, timeout: Duration, ignored: bool) -> Result<Self, String> {
+	/// The cache of a run with `options`, keying the preload at `preload` and whether tests can set
+	/// up an io_uring, as [`io_uring`] says.
+	pub(super) fn new(roots: Roots, preload: &Path, io_uring: bool, options: &super::Options) -> Result<Self, String> {
 		let preload = std::fs::read(preload).map_err(|e| format!("cannot read {}: {e}", preload.display()))?;
 		Ok(Self {
 			store: Store::new(crate::cache()?.join("test"))?,
 			remote: OnceLock::new(),
 			roots,
 			cpu: cpu()?,
-			io_uring: io_uring()?,
+			io_uring,
 			preload: blake3::hash(&preload).to_hex().to_string(),
-			timeout,
-			ignored,
+			timeout: options.timeout,
+			ignored: options.ignored,
 			hits: AtomicUsize::new(0),
 		})
 	}
@@ -856,32 +859,49 @@ impl Cache {
 	}
 }
 
-/// Whether `path` changed, as `changed` says of its metadata: the path itself, each link on the
-/// way to what it leads to, or where one of those is missing, its nearest directory, which
-/// removing it changes.
+/// Whether `path` changed, as `changed` says of its metadata: what it leads to, each link the
+/// filesystem follows on the way there, in any component, or where a component is missing, the
+/// directory that lacks it, which removing it changes. The directories it only passes through are
+/// not checked, since adding a file beside a fixture changes those.
 fn touched(path: &Path, changed: &dyn Fn(&std::fs::Metadata) -> bool) -> bool {
-	let mut path = path.to_owned();
-	// As many links as Linux follows before it gives up with ELOOP.
-	for _ in 0..=40 {
-		let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-			return path
-				.ancestors()
-				.skip(1)
-				.find_map(|dir| std::fs::metadata(dir).ok())
-				.is_some_and(|metadata| changed(&metadata));
-		};
-		if changed(&metadata) {
-			return true;
+	use std::path::Component;
+	// The components left to resolve, the next one last.
+	let mut rest: Vec<std::ffi::OsString> = Vec::new();
+	let push = |rest: &mut Vec<std::ffi::OsString>, path: &Path| {
+		rest.extend(path.components().rev().map(|part| part.as_os_str().to_owned()));
+	};
+	push(&mut rest, path);
+	let mut resolved = PathBuf::from(".");
+	let mut links = 0;
+	while let Some(part) = rest.pop() {
+		match Path::new(&part).components().next() {
+			Some(Component::RootDir | Component::Prefix(_)) => resolved = PathBuf::from(&part),
+			Some(Component::ParentDir) => {
+				resolved.pop();
+			}
+			Some(Component::Normal(name)) => {
+				let next = resolved.join(name);
+				let Ok(metadata) = std::fs::symlink_metadata(&next) else {
+					return std::fs::metadata(&resolved).map_or(true, |metadata| changed(&metadata));
+				};
+				if !metadata.file_type().is_symlink() {
+					resolved = next;
+					continue;
+				}
+				// As many links as Linux follows before it gives up with ELOOP.
+				links += 1;
+				if changed(&metadata) || links > 40 {
+					return true;
+				}
+				let Ok(target) = std::fs::read_link(&next) else {
+					return true;
+				};
+				push(&mut rest, &target);
+			}
+			Some(Component::CurDir) | None => {}
 		}
-		if !metadata.file_type().is_symlink() {
-			return false;
-		}
-		let Ok(link) = std::fs::read_link(&path) else {
-			return true;
-		};
-		path = path.parent().unwrap_or(Path::new("/")).join(link);
 	}
-	true
+	std::fs::metadata(&resolved).map_or(true, |metadata| changed(&metadata))
 }
 
 /// `path` as the filesystem resolves it: its longest existing ancestor canonicalized, with the
@@ -1457,6 +1477,30 @@ mod tests {
 		// A link whose target went, as one deleted while a batch ran.
 		std::fs::remove_file(dir.join("a")).unwrap();
 		assert!(touched(&dir.join("link"), &changed));
+	}
+
+	#[test]
+	fn a_link_repointed_in_any_component_touches_a_path() {
+		use std::os::unix::fs::MetadataExt;
+		let (scratch, _) = workspace();
+		let dir = scratch.0.join("ws/fixtures");
+		for release in ["v1", "v2"] {
+			std::fs::create_dir_all(dir.join(release)).unwrap();
+			std::fs::write(dir.join(release).join("data"), release).unwrap();
+		}
+		std::os::unix::fs::symlink("v1", dir.join("current")).unwrap();
+		std::os::unix::fs::symlink("current/data", dir.join("fixture")).unwrap();
+		// Repointed by renaming a new link over it, as a deploy swaps releases, so only the new
+		// link changed.
+		std::os::unix::fs::symlink("v2", dir.join("next")).unwrap();
+		let next = std::fs::symlink_metadata(dir.join("next")).unwrap().ino();
+		let changed = |metadata: &std::fs::Metadata| metadata.ino() == next;
+		assert!(!touched(&dir.join("fixture"), &changed));
+		std::fs::rename(dir.join("next"), dir.join("current")).unwrap();
+		assert!(touched(&dir.join("fixture"), &changed));
+		// Where the fixture is gone from what the link now leads to.
+		std::fs::remove_file(dir.join("v2/data")).unwrap();
+		assert!(touched(&dir.join("fixture"), &changed));
 	}
 
 	#[test]
