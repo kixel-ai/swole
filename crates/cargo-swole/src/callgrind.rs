@@ -177,8 +177,9 @@ pub struct Call {
 	pub costs: Costs,
 }
 
-/// Each function's direct callers, by callee then caller, as [`Functions`] names them. A
-/// recursion's call of itself is left out, since its inclusive cost counts the callee twice.
+/// Each function's direct callers, by callee then caller, as [`Functions`] names them. A call of a
+/// function already running further up the stack, which Callgrind names by its recursion level,
+/// `name'2`, is left out, since the outer call's inclusive cost already counts it.
 pub type Callers = BTreeMap<Function, BTreeMap<Function, Call>>;
 
 /// What `path`'s object is called across builds: its file name without a trailing `-` and 16
@@ -206,6 +207,15 @@ fn merged(name: &str) -> &str {
 	match name.split_once('\'') {
 		Some((base, _)) if sites::ENTRIES.contains(&base) => base,
 		_ => level(name),
+	}
+}
+
+/// Whether Callgrind's `name` is a recursion level past the first, `name'2`, of a function
+/// already running further up the stack.
+fn recursed(name: &str) -> bool {
+	match name.split_once('\'') {
+		Some((base, _)) if sites::ENTRIES.contains(&base) => false,
+		_ => level(name) != name,
 	}
 }
 
@@ -265,9 +275,9 @@ struct Reader {
 	columns: Vec<Option<usize>>,
 	/// The function whose cost lines are being read.
 	current: Option<Function>,
-	/// The function a call calls and how many times, when the next cost line is its inclusive
-	/// cost, which is not the caller's own.
-	call: Option<(Function, u64)>,
+	/// The function a call calls, how many times, and whether that call counts toward its
+	/// callers, when the next cost line is its inclusive cost, which is not the caller's own.
+	call: Option<(Function, u64, bool)>,
 	/// The function the next call calls, as Callgrind names it.
 	callee: Option<String>,
 	/// The object of the function the next call calls, when not the caller's.
@@ -315,6 +325,9 @@ impl Reader {
 				name: merged(&name).to_owned(),
 				object: self.object.clone(),
 			});
+			// What a call named belongs to the function it was named in.
+			self.callee_object = None;
+			self.call = None;
 			self.file.clone_from(&self.function_file);
 		} else if let Some(spec) = line.strip_prefix("cob=") {
 			self.callee_object = Some(object(spec.trim_start()));
@@ -354,11 +367,12 @@ impl Reader {
 					.entry((callee.clone(), caller.name.clone()))
 					.or_default() += count;
 			}
+			let counted = !recursed(&callee);
 			let callee = Function {
 				name: merged(&callee).to_owned(),
 				object,
 			};
-			self.call = Some((callee, count));
+			self.call = Some((callee, count, counted));
 		} else if line.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '*')) {
 			// A cost line is its positions, then a count of each event; Callgrind drops trailing zeros.
 			let Some(positions) = self.positions else {
@@ -383,8 +397,8 @@ impl Reader {
 					costs.0[*column] = count;
 				}
 			}
-			if let Some((callee, count)) = self.call.take() {
-				if callee != *function {
+			if let Some((callee, count, counted)) = self.call.take() {
+				if counted && callee != *function {
 					let call = self
 						.callers
 						.entry(callee)
@@ -796,15 +810,18 @@ mod tests {
 	#[test]
 	fn names_each_functions_callers_with_their_calls_inclusive_cost() {
 		// `main` calls `helper` from two blocks, and libc's `memcpy`, whose object `cob=` names only
-		// for that call; `helper`'s call of its own recursion level is no caller, and an allocating
-		// function's stack merges into it as its self cost does.
+		// for that call; a call of a function already running, as `helper`'s of its own recursion
+		// level and its mutual recursion's of `main`, is no caller, since the outer call counts it;
+		// a `cob=` no call took is forgotten at the next function; and an allocating function's
+		// stack merges into it as its self cost does.
 		let text = functions(
 			"fn=main\n0 10\ncfn=helper\ncalls=2 0\n0 600 60\ncob=/lib/libc.so.6\ncfn=memcpy\ncalls=1 0\n0 90\n\
 			 fn=helper\n0 100\ncfn=helper'2\ncalls=1 0\n0 50\ncob=/lib/libc.so.6\ncfn=memcpy\ncalls=4 0\n0 40\n\
 			 cob=/lib/libc.so.6\ncfn=malloc'helper'main\ncalls=1 0\n0 9\n\
-			 fn=helper'2\n0 50\n\nfn=main\n0 1\ncfn=helper\ncalls=1 0\n0 7\n\n\
+			 fn=helper'2\n0 50\ncfn=main'2\ncalls=1 0\n0 5\n\nfn=main'2\n0 5\n\
+			 cob=/lib/libc.so.6\nfn=main\n0 1\ncfn=helper\ncalls=1 0\n0 7\n\n\
 			 ob=/lib/libc.so.6\nfn=memcpy\n0 130\nfn=malloc'helper'main\n0 9\n",
-			"300",
+			"305",
 		);
 		let found = parse(&text, "p").unwrap();
 		let function = |name: &str, object: &str| Function {

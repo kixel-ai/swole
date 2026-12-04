@@ -206,7 +206,8 @@ benchmark. A suite of more than 10 benchmarks prints each one's hottest alone, a
 `--all-details` all three. `--report` writes each benchmark's ten hottest as `functions`, hottest
 first: each one's `function` and `object`, its `share`, its `self` count of every measure, and up
 to three `callers`, the costliest first, each with how many `calls` it made and their `inclusive`
-instructions and estimated cycles, what the callee and all it called in turn ran. A caller is the
+instructions and estimated cycles, what the callee and all it called in turn ran, leaving out a
+recursive call of a function already running further up the stack, which the outer call counts. A caller is the
 direct one Callgrind records, such as Rust's allocation shim for `malloc`: the [sites](#sites)
 name where allocations come from in the workspace's own code. Reading them moves no count and no
 fingerprint.

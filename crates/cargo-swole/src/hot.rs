@@ -137,6 +137,7 @@ pub fn table(counts: &Counts, all: bool) -> String {
 		),
 		"self estimated cycles",
 		&benchmarks,
+		counts.counts.len(),
 		all,
 	)
 }
@@ -154,11 +155,11 @@ pub struct Line {
 }
 
 /// Each benchmark's hottest functions, `benchmarks` holding them hottest first, as a Markdown
-/// table under `heading` whose cost column `cost` names: up to [`SHOWN`] of each in a suite of at
-/// most [`crate::metrics::SMALL`] benchmarks or with `all`, else each one's hottest alone, so a
+/// table under `heading` whose cost column `cost` names: up to [`SHOWN`] of each in a `suite` of
+/// at most [`crate::metrics::SMALL`] benchmarks or with `all`, else each one's hottest alone, so a
 /// large suite takes a line a benchmark. Empty when none has any.
-pub fn triage(heading: &str, cost: &str, benchmarks: &[(String, Vec<Line>)], all: bool) -> String {
-	let each = if all || benchmarks.len() <= crate::metrics::SMALL {
+pub fn triage(heading: &str, cost: &str, benchmarks: &[(String, Vec<Line>)], suite: usize, all: bool) -> String {
+	let each = if all || suite <= crate::metrics::SMALL {
 		SHOWN
 	} else {
 		1
@@ -251,6 +252,7 @@ mod tests {
 			host: String::new(),
 		});
 		for name in names {
+			counts.counts.insert((*name).to_owned(), 800);
 			counts.functions.insert((*name).to_owned(), functions.clone());
 			counts.callers.insert((*name).to_owned(), callers.clone());
 		}
@@ -334,5 +336,15 @@ mod tests {
 		);
 		assert!(!all.contains("alone shows"), "{all}");
 		assert_eq!(table(&counts(&[]), false), "");
+		// A suite is large by every benchmark it counted, profiled or not.
+		let mut few = counts(&["a"]);
+		few.counts.extend((0..10).map(|i| (format!("unprofiled{i}"), 1)));
+		assert_eq!(
+			table(&few, false)
+				.lines()
+				.filter(|line| line.starts_with("| a |"))
+				.count(),
+			1
+		);
 	}
 }
