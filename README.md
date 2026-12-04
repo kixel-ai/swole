@@ -858,7 +858,8 @@ the measures prints the three to five functions whose sampled self cycles a call
 thread, moved the benchmark's cycles most its way, past three only until they explain the
 majority of that change, and `--report` writes every function of each side under the
 benchmark's `functions`. A sample the kernel dropped, a stretch it stopped sampling, or a ring
-buffer that filled fails the run, since the other functions would claim its cycles. A benchmark
+buffer that filled fails the run where the final verdict flags the change, since the other
+functions would claim its cycles; elsewhere the benchmark names no functions, and says why. A benchmark
 that times itself names no functions, since its calls may hold work its time leaves out, nor does
 one whose two sides' clocks bracket unlike windows, such as a sample's calls in one and each call
 alone in the other.
