@@ -7,8 +7,9 @@ hardware. On the Zen 5 host, 93% of rind's RSA-2048 signing time is in its AVX-5
 (2026-12-04) asked whether `swole inspect --native` could map precise hardware samples (AMD IBS
 op, Intel PEBS) to source lines and `objdump` instructions well enough to ship.
 
-**Verdict: ship a narrowed mode that profiles cycles only, validated on Intel first, and leave
-miss events out. On AMD, it must ship labeled as unvalidated until weighted runs are repeated.**
+**Verdict: ship a narrowed mode that profiles cycles only, and leave miss events out. Intel is
+ready now. AMD ships only after repeated latency-weighted runs set its sample count and settle
+whether the weights read as cycle shares or only as a latency diagnostic.**
 
 - **Intel PEBS works as-is.** `cycles:pp` lands on the instruction that is stalling: 82% on a
   `div` and 81% on a load that misses to DRAM in synthetic loops. Its instruction-level
@@ -205,7 +206,7 @@ second is what profile.rs already takes.
   - on AMD, `PERF_SAMPLE_RAW` decoding, weighting by tag-to-complete;
   - a label that native instruction shares move with SMT siblings and load.
 - **Fail** when there is no precise PMU, and never fall back to non-precise `cycles`.
-- **Validate on AMD first:** repeated latency-weighted runs to set the sample count, and a check
+- **Before AMD ships:** repeated latency-weighted runs to set the sample count, and a check
   of whether the weights are fit to show as cycle shares or only as a latency diagnostic.
 - **Open question for what already ships:** `bench`'s hot-function table takes the same
   unweighted AMD `cycles:pp` samples. Dispatch sampling could move a stall's samples to the
