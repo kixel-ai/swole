@@ -530,32 +530,19 @@ fn relaunch(command: &Command, program: &OsStr) -> Command {
 /// `/tmp`, whose path, unlike `$TMPDIR`'s, is the same on every host, and whose reads
 /// [`inputs`] counts as the launch's. Named as the executable is, which a multi-call program such
 /// as `sh` reads. Removed when dropped.
-pub(crate) struct Launch {
+struct Launch {
 	dir: PathBuf,
 	path: PathBuf,
 }
 
 impl Launch {
-	/// Only `sim` launches so, which needs Linux.
-	#[cfg(not(unix))]
-	pub(crate) fn new(_: &Command) -> Result<Self, String> {
-		Err("swole sim needs Linux with Valgrind Callgrind".to_owned())
-	}
-
-	/// Links or copies the program `command` launches, found on its `PATH` as `exec` would find it.
+	/// Links or copies `target` as `name`. A copy holds a writable descriptor while it writes, and
+	/// a process another thread forks meanwhile keeps that descriptor until it execs, failing any
+	/// exec of the copy with `ETXTBSY`, so only [`Launches::new`] makes one, before any job starts.
 	#[cfg(unix)]
-	pub(crate) fn new(command: &Command) -> Result<Self, String> {
+	fn new(target: &Path, name: &OsStr) -> Result<Self, String> {
 		use std::os::unix::fs::DirBuilderExt;
 		static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-		let program = executable(command)?;
-		let name = program
-			.file_name()
-			.ok_or_else(|| format!("{} names no file", program.display()))?;
-		// Linking a symlink, such as Debian's `sh` to `dash`, would link the symlink itself,
-		// whose relative target then names a file beside the link that does not exist.
-		let target =
-			std::fs::canonicalize(&program).map_err(|e| format!("cannot resolve {}: {e}", program.display()))?;
-		noexec()?;
 		loop {
 			let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 			// A pid fits in 8 hex digits, so every link's path is as long.
@@ -570,7 +557,7 @@ impl Launch {
 				path: dir.join(name),
 				dir,
 			};
-			match std::fs::hard_link(&target, &launch.path) {
+			match std::fs::hard_link(target, &launch.path) {
 				Ok(()) => {}
 				// `/tmp` on another filesystem, or a file another user owns under
 				// `fs.protected_hardlinks`, such as a Nix store's `sh`.
@@ -580,7 +567,7 @@ impl Launch {
 						std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::PermissionDenied
 					) =>
 				{
-					std::fs::copy(&target, &launch.path)
+					std::fs::copy(target, &launch.path)
 						.map_err(|e| format!("cannot copy {} to {}: {e}", target.display(), launch.path.display()))?;
 				}
 				Err(e) => {
@@ -594,12 +581,6 @@ impl Launch {
 			return Ok(launch);
 		}
 	}
-
-	/// `command`, launched through the link or copy. Keeps no `pre_exec` hook `command` has, so
-	/// build it before adding one.
-	pub(crate) fn command(&self, command: &Command) -> Command {
-		relaunch(command, self.path.as_os_str())
-	}
 }
 
 impl Drop for Launch {
@@ -607,6 +588,66 @@ impl Drop for Launch {
 		let _ = std::fs::remove_file(&self.path);
 		let _ = std::fs::remove_dir(&self.dir);
 	}
+}
+
+/// The [`Launch`] of each executable a round of `sim` jobs runs, all made before any job starts,
+/// so no copy is written while another thread forks. Jobs of one executable share its launch.
+#[derive(Default)]
+pub(crate) struct Launches(BTreeMap<(PathBuf, OsString), Launch>);
+
+impl Launches {
+	/// Only `sim` launches so, which needs Linux.
+	#[cfg(not(unix))]
+	pub(crate) fn new(_: impl IntoIterator<Item = Command>) -> Result<Self, String> {
+		Err("swole sim needs Linux with Valgrind Callgrind".to_owned())
+	}
+
+	/// Links or copies the program each of `commands` launches, found on its `PATH` as `exec`
+	/// would find it. Call it while no other thread of swole's forks.
+	#[cfg(unix)]
+	pub(crate) fn new(commands: impl IntoIterator<Item = Command>) -> Result<Self, String> {
+		noexec()?;
+		let mut launches = BTreeMap::new();
+		for command in commands {
+			let key = launched_as(&command)?;
+			if let std::collections::btree_map::Entry::Vacant(entry) = launches.entry(key) {
+				let (target, name) = entry.key();
+				let launch = Launch::new(target, name)?;
+				entry.insert(launch);
+			}
+		}
+		Ok(Self(launches))
+	}
+
+	/// `command`, launched through its program's link or copy. Keeps no `pre_exec` hook `command`
+	/// has, so build it before adding one.
+	pub(crate) fn command(&self, command: &Command) -> Result<Command, String> {
+		let key = launched_as(command)?;
+		let launch = self
+			.0
+			.get(&key)
+			.ok_or_else(|| format!("{} was not staged before its jobs started", key.0.display()))?;
+		Ok(relaunch(command, launch.path.as_os_str()))
+	}
+}
+
+/// The file `command`'s program resolves to and the name it launches as.
+#[cfg(unix)]
+fn launched_as(command: &Command) -> Result<(PathBuf, OsString), String> {
+	let program = executable(command)?;
+	let name = program
+		.file_name()
+		.ok_or_else(|| format!("{} names no file", program.display()))?
+		.to_owned();
+	// Linking a symlink, such as Debian's `sh` to `dash`, would link the symlink itself,
+	// whose relative target then names a file beside the link that does not exist.
+	let target = std::fs::canonicalize(&program).map_err(|e| format!("cannot resolve {}: {e}", program.display()))?;
+	Ok((target, name))
+}
+
+#[cfg(not(unix))]
+fn launched_as(_: &Command) -> Result<(PathBuf, OsString), String> {
+	Err("swole sim needs Linux with Valgrind Callgrind".to_owned())
 }
 
 /// Fails when `/tmp` is mounted `noexec`, where no executable [`Launch`] places there can run.
@@ -1671,6 +1712,11 @@ fn run(
 	let queue = Mutex::new(jobs.iter().enumerate());
 	let done = AtomicUsize::new(0);
 	let failed = AtomicBool::new(false);
+	// Before any worker starts, so none forks while a copy is written.
+	let launches = match counter.kind {
+		CounterKind::Valgrind(_) => Launches::new(jobs.iter().map(|job| job.command()))?,
+		CounterKind::Perf { .. } => Launches::default(),
+	};
 	let mut results: Vec<(usize, Measured)> = std::thread::scope(|scope| {
 		let workers: Vec<_> = (0..parallel.min(total))
 			.map(|_| {
@@ -1704,6 +1750,7 @@ fn run(
 								preload,
 								&probe.valgrind_dir,
 								cpu.expect("sim has a CPU per worker"),
+								&launches,
 							),
 							CounterKind::Perf { pmu, passes, .. } => native(job, &dir, preload, pmu, passes, threaded),
 						};
@@ -1714,7 +1761,7 @@ fn run(
 							let pass = heap::Pass {
 								library: heap,
 								padded: true,
-								linked: matches!(counter.kind, CounterKind::Valgrind(_)),
+								launches: matches!(counter.kind, CounterKind::Valgrind(_)).then_some(&launches),
 								cpus: match (&counter.kind, &cpu) {
 									(CounterKind::Perf { pmu, .. }, _) => Some(&pmu.cpus),
 									(CounterKind::Valgrind(_), cpu) => cpu.as_ref().map(std::slice::from_ref),
@@ -2103,7 +2150,14 @@ pub(crate) fn sim_cpu() -> Result<usize, String> {
 
 /// Runs one job under Valgrind on `cpu` alone with the library at `preload` in every process, its
 /// profiles and output in `dir`, and reads what it profiled, as finely as `detail` says.
-fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump, cpu: usize) -> Result<Profiled, String> {
+fn profile(
+	job: &Job,
+	dir: &Path,
+	preload: &Path,
+	detail: Dump,
+	cpu: usize,
+	launches: &Launches,
+) -> Result<Profiled, String> {
 	let label = &job.label;
 	let mut command = job.command();
 	resolve_valgrind_lib(&mut command)?;
@@ -2115,8 +2169,7 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump, cpu: usize) -> R
 		.env_remove(perf::COUNTERS)
 		.env_remove(perf::INHERIT)
 		.env_remove(perf::ITERATIONS);
-	let launch = Launch::new(&command).map_err(|err| format!("{label}: {err}"))?;
-	let command = launch.command(&command);
+	let command = launches.command(&command).map_err(|err| format!("{label}: {err}"))?;
 	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	let file = |name: &str| {
 		std::fs::File::create(dir.join(name)).map_err(|e| format!("cannot create {}: {e}", dir.join(name).display()))
@@ -2197,14 +2250,14 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump, cpu: usize) -> R
 }
 
 /// Runs one job under Valgrind, as [`profile`] does, and reads what it measured.
-fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str, cpu: usize) -> Measured {
+fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str, cpu: usize, launches: &Launches) -> Measured {
 	let label = &job.label;
 	let Profiled {
 		stdout,
 		benchmarks,
 		pids,
 		loader,
-	} = profile(job, dir, preload, Dump::Function, cpu)?;
+	} = profile(job, dir, preload, Dump::Function, cpu, launches)?;
 	if let Some(loader) = &loader
 		&& loader.valgrind != valgrind_dir
 	{
@@ -2263,6 +2316,22 @@ fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str, cpu: usize) ->
 		));
 	}
 	Ok(measured)
+}
+
+/// Writes an executable script at `path` from a child process, so this process never holds a
+/// writable descriptor to it: a process another test thread forks meanwhile would keep one until
+/// it execs, and running the script then fails with `ETXTBSY`.
+#[cfg(all(test, unix))]
+fn script(path: &Path, text: &str) {
+	use std::io::Write;
+	let mut child = Command::new("sh")
+		.args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+		.arg(path)
+		.stdin(std::process::Stdio::piped())
+		.spawn()
+		.unwrap();
+	child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+	assert!(child.wait().unwrap().success(), "cannot write {}", path.display());
 }
 
 #[cfg(test)]
@@ -2394,7 +2463,6 @@ mod tests {
 	#[test]
 	#[cfg(unix)]
 	fn launches_every_executable_through_one_length_of_path() {
-		use std::os::unix::fs::PermissionsExt;
 		let root = std::env::temp_dir().join(format!("swole-launch-test-{}", std::process::id()));
 		let short = root.join("a");
 		let long = root.join("a/much/longer/checkout/target/release/deps");
@@ -2402,24 +2470,28 @@ mod tests {
 		let mut paths = Vec::new();
 		for dir in [&short, &long] {
 			let exe = dir.join("bench");
-			std::fs::write(&exe, "#!/bin/sh\nprintf %s \"$0\"\n").unwrap();
-			std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+			script(&exe, "#!/bin/sh\nprintf %s \"$0\"\n");
 			let mut relative = Command::new("./bench");
 			relative.current_dir(dir);
 			let mut searched = Command::new("bench");
 			searched.env("PATH", format!("/nonexistent:{}", dir.display()));
-			for command in [Command::new(&exe), relative, searched] {
-				let launch = Launch::new(&command).unwrap();
-				assert!(!std::fs::symlink_metadata(&launch.path).unwrap().is_symlink());
-				assert_eq!(std::fs::read(&launch.path).unwrap(), std::fs::read(&exe).unwrap());
-				assert_eq!(launch.path.file_name().unwrap(), "bench");
-				let out = launch.command(&command).output().unwrap();
+			let commands = [Command::new(&exe), relative, searched];
+			let launches =
+				Launches::new(commands.iter().map(|command| relaunch(command, command.get_program()))).unwrap();
+			// One executable, however each command names it, launches through one staged file.
+			assert_eq!(launches.0.len(), 1);
+			let launch = launches.0.values().next().unwrap();
+			assert!(!std::fs::symlink_metadata(&launch.path).unwrap().is_symlink());
+			assert_eq!(std::fs::read(&launch.path).unwrap(), std::fs::read(&exe).unwrap());
+			assert_eq!(launch.path.file_name().unwrap(), "bench");
+			for command in &commands {
+				let out = launches.command(command).unwrap().output().unwrap();
 				assert_eq!(out.stdout, launch.path.as_os_str().as_encoded_bytes());
-				paths.push(launch.path.clone());
-				let dir = launch.dir.clone();
-				drop(launch);
-				assert!(!dir.exists());
 			}
+			paths.push(launch.path.clone());
+			let dir = launch.dir.clone();
+			drop(launches);
+			assert!(!dir.exists());
 		}
 		assert!(paths.iter().all(|path| path.starts_with("/tmp")));
 		assert!(
@@ -2429,18 +2501,57 @@ mod tests {
 		);
 		let link = short.join("linked");
 		std::os::unix::fs::symlink("bench", &link).unwrap();
-		let launch = Launch::new(&Command::new(&link)).unwrap();
+		let launches = Launches::new([Command::new(&link)]).unwrap();
+		let launch = launches.0.values().next().unwrap();
 		assert_eq!(launch.path.file_name().unwrap(), "linked");
 		assert!(!std::fs::symlink_metadata(&launch.path).unwrap().is_symlink());
 		assert_eq!(
-			launch.command(&Command::new(&link)).output().unwrap().stdout,
+			launches.command(&Command::new(&link)).unwrap().output().unwrap().stdout,
 			launch.path.as_os_str().as_encoded_bytes()
 		);
-		drop(launch);
+		// A command whose executable was not staged fails rather than staging it beside running jobs.
+		let err = launches.command(&Command::new(short.join("bench"))).unwrap_err();
+		assert!(err.contains("was not staged"), "{err}");
+		drop(launches);
 		let mut missing = Command::new("bench");
 		missing.env("PATH", "/nonexistent");
-		assert!(Launch::new(&missing).is_err());
+		assert!(Launches::new([missing]).is_err());
 		std::fs::remove_dir_all(&root).unwrap();
+	}
+
+	/// Staged copies run while other threads fork and exec them at once, as a parallel `sim` does:
+	/// a copy written beside forking threads fails such an exec with `ETXTBSY`.
+	#[test]
+	#[cfg(target_os = "linux")]
+	fn runs_staged_copies_while_other_threads_fork() {
+		// `true` from a root-owned directory, such as a Nix store's or `/usr/bin`, copies rather than
+		// links under `fs.protected_hardlinks`; one on `/dev/shm` copies across filesystems. Named
+		// `true` still, which a multi-call `true`, such as Nix's coreutils, reads.
+		let dir = Path::new("/dev/shm").join(format!("swole-launch-copy-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let shm = dir.join("true");
+		std::fs::copy(executable(&Command::new("true")).unwrap(), &shm).unwrap();
+		let commands = [Command::new("true"), Command::new(&shm)];
+		let launches = Launches::new(commands.iter().map(|command| relaunch(command, command.get_program()))).unwrap();
+		for (key, launch) in &launches.0 {
+			assert_eq!(std::fs::read(&launch.path).unwrap(), std::fs::read(&key.0).unwrap());
+		}
+		std::thread::scope(|scope| {
+			for _ in 0..8 {
+				scope.spawn(|| {
+					for _ in 0..50 {
+						for command in &commands {
+							let status = launches.command(command).unwrap().status().unwrap();
+							assert!(status.success());
+						}
+					}
+				});
+			}
+		});
+		let dirs: Vec<PathBuf> = launches.0.values().map(|launch| launch.dir.clone()).collect();
+		drop(launches);
+		assert!(dirs.iter().all(|dir| !dir.exists()));
+		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]

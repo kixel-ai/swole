@@ -88,8 +88,8 @@ pub struct Pass<'a> {
 	pub library: &'a Path,
 	/// Whether the launch is padded, as a count's.
 	pub padded: bool,
-	/// Whether it launches through a [`crate::Launch`], as `sim`'s count does.
-	pub linked: bool,
+	/// The launches it runs through, as `sim`'s count does.
+	pub launches: Option<&'a crate::Launches>,
 	/// The CPUs the pass beside it runs on, if pinned, so a benchmark that sizes its work by the
 	/// CPUs it may use allocates for the same work.
 	pub cpus: Option<&'a [usize]>,
@@ -212,13 +212,10 @@ fn once(
 	} else {
 		command.env_remove(inputs::DIR);
 	}
-	let launch = pass
-		.linked
-		.then(|| crate::Launch::new(&command))
-		.transpose()
-		.map_err(|err| format!("{}: {err}", job.label))?;
-	let mut command = match &launch {
-		Some(launch) => launch.command(&command),
+	let mut command = match pass.launches {
+		Some(launches) => launches
+			.command(&command)
+			.map_err(|err| format!("{}: {err}", job.label))?,
 		None => command,
 	};
 	// On the command that runs, since a launch's copy keeps none of the original's hooks.
@@ -409,7 +406,7 @@ mod tests {
 		let pass = Pass {
 			library: &library,
 			padded: false,
-			linked: false,
+			launches: None,
 			cpus: None,
 			one_cpu: false,
 		};

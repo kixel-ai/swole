@@ -557,7 +557,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 						crate::heap::Pass {
 							library: heap,
 							padded: false,
-							linked: false,
+							launches: None,
 							cpus: cpus.as_deref().or(perf.map(|perf| &perf.pmu.cpus[..])),
 							one_cpu: false,
 						},
