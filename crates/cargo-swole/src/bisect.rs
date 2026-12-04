@@ -232,8 +232,18 @@ pub fn bisect(args: &[String]) -> Result<(), String> {
 	// A simulated count repeats exactly.
 	if mode == Mode::Quick {
 		only.no_cache = true;
-		for (index, want, measures) in [(first - 1, Class::Good, &mut base), (first, Class::Bad, &mut head)] {
+		for (index, want, original, measures) in [
+			(first - 1, Class::Good, &before, &mut base),
+			(first, Class::Bad, &after, &mut head),
+		] {
 			let (confirmation, again, class) = probe(index, &only)?;
+			let (original, confirmed) = (original.label(&bench), confirmation.label(&bench));
+			if original != confirmed {
+				return Err(format!(
+					"{} counted {bench} under fingerprint {original}, then {confirmed}: its quick counts do not compare",
+					describe(&chain[index])?
+				));
+			}
 			if class != Some(want) {
 				return Err(format!(
 					"{} did not count {} of {bench} the same twice, so quick cannot name the first bad commit: rerun, or \
