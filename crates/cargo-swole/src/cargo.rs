@@ -119,7 +119,9 @@ impl Launch {
 			// Only a native count sets them, on a job whose counters swole opened.
 			.env_remove(crate::perf::COUNTERS)
 			.env_remove(crate::perf::INHERIT)
-			.env_remove(crate::perf::ITERATIONS);
+			.env_remove(crate::perf::ITERATIONS)
+			// Only a `sim` count sets it, on a process it pinned.
+			.env_remove(crate::ONE_CPU);
 		command
 	}
 }
@@ -895,6 +897,7 @@ impl Listed {
 				// is each benchmark's.
 				build: read.env.clone(),
 				owned: read.owned.clone(),
+				scratch: read.scratch.clone(),
 				rustflags: rustflags.clone(),
 			}
 		})
@@ -912,10 +915,10 @@ pub(crate) fn discover(dir: &Path, how: &Build, export_root: Option<&Path>) -> R
 	let (targets, mut read, rustflags) = build(dir, args, &workspace, export_root)?;
 	let canonical = workspace.canonicalize().unwrap_or_else(|_| workspace.clone());
 	// The whole checkout, not only the workspace: a nested one reads its repository's fixtures.
+	read.owned.insert(canonical.clone(), "workspace".to_owned());
 	if let Some(repo) = canonical.ancestors().find(|dir| dir.join(".git").exists()) {
-		read.owned.insert(repo.to_owned());
+		read.owned.insert(repo.to_owned(), "checkout".to_owned());
 	}
-	read.owned.insert(canonical);
 	if targets.is_empty() {
 		eprintln!("swole: cargo built no benchmark target");
 		return Ok(Discovered {
@@ -1664,6 +1667,7 @@ fn build(dir: &Path, args: &[String], workspace: &Path, export_root: Option<&Pat
 	let read = Read {
 		env: units.env(&env, &reruns)?,
 		owned: units.outputs(),
+		scratch: units.scratch(),
 		native_paths,
 		pkg_config_scripts,
 	};
@@ -1871,7 +1875,9 @@ struct Read {
 	/// Each directory whose paths belong to the checkout or the build, not the host: the
 	/// workspace's root, whichever directory swole runs in, and what [`inputs::Units::outputs`]
 	/// names.
-	owned: BTreeSet<PathBuf>,
+	owned: BTreeMap<PathBuf, String>,
+	/// Where its benchmarks' setup writes scratch files, as [`inputs::Units::scratch`] names it.
+	scratch: BTreeSet<PathBuf>,
 	/// External native library directories reported by Cargo's build scripts during an export.
 	native_paths: BTreeSet<PathBuf>,
 	pkg_config_scripts: Vec<PkgConfigScript>,

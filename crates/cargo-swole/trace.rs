@@ -5,7 +5,8 @@
 //!
 //! It records and judges nothing: swole decides which reads are the harness's own, which the
 //! environment's hash takes, and which fail the run, so that policy can change without this
-//! library's hash, and every series with it.
+//! library's hash, and every series with it. A readable open's stamp is still taken here, since
+//! only its live descriptor can say what kind of file setup reached and whether it had a name.
 //!
 //! Only glibc's entry points are seen: code that walks `environ` itself, or reaches a file through
 //! glibc's own internal calls (`getaddrinfo`'s read of `/etc/hosts`, `realpath`'s lookups) or a raw
@@ -25,10 +26,81 @@ unsafe extern "C" {
 	fn getpid() -> c_int;
 	fn backtrace(buffer: *mut *mut c_void, size: c_int) -> c_int;
 	fn getauxval(kind: usize) -> usize;
+	fn fstatfs(fd: c_int, stat: *mut [i64; 15]) -> c_int;
+}
+
+/// Linux x86-64's struct stat, the only ABI on which this preload is built.
+#[repr(C)]
+#[derive(Default)]
+struct StatBuf {
+	dev: u64,
+	ino: u64,
+	nlink: u64,
+	mode: u32,
+	uid: u32,
+	gid: u32,
+	pad: u32,
+	rdev: u64,
+	size: u64,
+	blksize: i64,
+	blocks: i64,
+	atime: [i64; 2],
+	mtime: [i64; 2],
+	ctime: [i64; 2],
+	reserved: [i64; 3],
+}
+
+/// Appended to a readable open, while its descriptor still names the file setup saw.
+fn opened<'a>(fd: c_int, path: &'a mut [u8; PATH_MAX], identity: &'a mut [u8; 112]) -> [&'a [u8]; 4] {
+	let resolved = fd_path(fd, path);
+	let mut stat = StatBuf::default();
+	let mut fs = [0; 15];
+	// The original x86-64 glibc entry point, which also works before fstat@GLIBC_2.33, reached
+	// past this library's own `__fxstat` so the check records nothing.
+	let fstat = real_fxstat();
+	// SAFETY: both buffers match the x86-64 Linux ABI and the caller holds fd open.
+	let stamp: &[u8] = if resolved.is_none() || unsafe { fstat(1, fd, (&raw mut stat).cast()) } != 0 {
+		b"unknown"
+	} else if stat.mode & 0o170000 != 0o100000 {
+		// No regular file another run could open by name.
+		b"path"
+	} else if stat.nlink == 0 {
+		// Setup's own unnamed file, or a fixture unlinked since the open found it.
+		b"unlinked"
+	} else if unsafe { fstatfs(fd, &mut fs) } != 0 {
+		b"unknown"
+	} else if matches!(fs[0], 0x9fa0 | 0x62656572) {
+		// procfs and sysfs, including bind mounts. The runner also checks resolved prefixes.
+		b"pseudo"
+	} else {
+		let words = [
+			stat.dev,
+			stat.ino,
+			stat.size,
+			stat.mtime[0] as u64,
+			stat.mtime[1] as u64,
+			stat.ctime[0] as u64,
+			stat.ctime[1] as u64,
+		];
+		for (dst, word) in identity.chunks_exact_mut(16).zip(words) {
+			for (i, byte) in dst.iter_mut().rev().enumerate() {
+				*byte = hex(((word >> (i * 4)) & 15) as u8);
+			}
+		}
+		identity
+	};
+	[b"\0", resolved.unwrap_or(b"?"), b"\0", stamp]
 }
 
 /// The variable naming where the trace goes, which swole sets on each job it counts.
 const DIR: &[u8] = b"SWOLE_INPUTS\0";
+
+/// The variable `sim` sets on a process it pinned to one CPU, which then fails unless Rust's
+/// `available_parallelism` would count one CPU, and reads its cgroup membership as empty.
+const ONE_CPU: &[u8] = b"SWOLE_ONE_CPU\0";
+
+/// The bytes of the `cpu_set_t` Rust's `available_parallelism` asks `sched_getaffinity` for.
+const CPU_SET: usize = 128;
 
 const AT_FDCWD: c_int = -100;
 const AT_EMPTY_PATH: c_int = 0x1000;
@@ -108,6 +180,9 @@ const NAMES: [&[u8]; 27] = [
 /// Whether the harness has a call measured, as it says through [`swole_measuring`].
 static MEASURING: AtomicBool = AtomicBool::new(false);
 
+/// Whether [`ONE_CPU`] was set as the library loaded.
+static ONE: AtomicBool = AtomicBool::new(false);
+
 /// Whether the harness ever had a call measured, which CodSpeed's crates never say.
 static MEASURED: AtomicBool = AtomicBool::new(false);
 
@@ -127,8 +202,12 @@ struct Shared<T>(UnsafeCell<T>);
 // any other thread runs.
 unsafe impl<T> Sync for Shared<T> {}
 
-/// The bytes every distinct record takes, a length and then the record.
-const ARENA: usize = 1 << 20;
+/// The bytes every distinct record takes, a length and then the record: room for each slot's
+/// readable open, with its resolved path and identity, at typical path lengths.
+const TRACE_ARENA: usize = 1 << 22;
+
+/// The cache sidecar's bytes. Its records carry no readable open's stamp, so they need no more room.
+const CACHE_ARENA: usize = 1 << 20;
 
 /// How many distinct records fit, a power of two, three quarters of which are ever filled.
 const SLOTS: usize = 1 << 14;
@@ -136,7 +215,7 @@ const SLOTS: usize = 1 << 14;
 /// Each distinct read, once: an arena of records and an open-addressed table of where each
 /// starts, so a read repeated in a loop takes no more room. Its own static pages, since the
 /// allocator may be the one the allocation pass counts.
-struct Recorder {
+struct Recorder<const ARENA: usize> {
 	arena: [u8; ARENA],
 	used: usize,
 	/// Each record's offset in the arena, plus one; zero for an empty slot.
@@ -146,9 +225,9 @@ struct Recorder {
 	full: bool,
 }
 
-static RECORDER: Shared<Recorder> = Shared(UnsafeCell::new(Recorder::EMPTY));
+static RECORDER: Shared<Recorder<TRACE_ARENA>> = Shared(UnsafeCell::new(Recorder::EMPTY));
 // Cache evidence has its own budget so exhausting it only affects reuse.
-static CACHE: Shared<Recorder> = Shared(UnsafeCell::new(Recorder::EMPTY));
+static CACHE: Shared<Recorder<CACHE_ARENA>> = Shared(UnsafeCell::new(Recorder::EMPTY));
 static LOCK: AtomicBool = AtomicBool::new(false);
 
 /// The directory `SWOLE_INPUTS` named as the library loaded, NUL-terminated, or empty.
@@ -178,7 +257,7 @@ fn le<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
 	bytes.get(at..at.checked_add(N)?)?.try_into().ok()
 }
 
-impl Recorder {
+impl<const ARENA: usize> Recorder<ARENA> {
 	const EMPTY: Self = Self {
 		arena: [0; ARENA],
 		used: 0,
@@ -252,7 +331,7 @@ impl Recorder {
 }
 
 /// Runs `f` on the recorders, under their shared lock.
-fn locked<R>(f: impl FnOnce(&mut Recorder, &mut Recorder) -> R) -> R {
+fn locked<R>(f: impl FnOnce(&mut Recorder<TRACE_ARENA>, &mut Recorder<CACHE_ARENA>) -> R) -> R {
 	while LOCK.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
 		core::hint::spin_loop();
 	}
@@ -307,7 +386,7 @@ fn record_in(
 	let header = [measured as u8, call as u8];
 	let result = result.to_le_bytes();
 	let flags = flags.to_le_bytes();
-	let mut parts: [&[u8]; 11] = [&header, &result, &flags, b"", b"", b"", b"", b"\0", b"", b"", b""];
+	let mut parts: [&[u8]; 13] = [&header, &result, &flags, b"", b"", b"", b"", b"\0", b"", b"", b"", b"", b""];
 	for (part, piece) in parts[3..7].iter_mut().zip(subject) {
 		*part = piece;
 	}
@@ -588,6 +667,9 @@ type Faccessat = unsafe extern "C" fn(c_int, *const c_char, c_int, c_int) -> c_i
 type Realpath = unsafe extern "C" fn(*const c_char, *mut c_char) -> *mut c_char;
 type Getcwd = unsafe extern "C" fn(*mut c_char, usize) -> *mut c_char;
 type Write = unsafe extern "C" fn(c_int, *const c_void, usize) -> isize;
+type Affinity = unsafe extern "C" fn(c_int, usize, *mut u64) -> c_int;
+type SetAffinity = unsafe extern "C" fn(c_int, usize, *const u8) -> c_int;
+type SetThreadAffinity = unsafe extern "C" fn(usize, usize, *const u8) -> c_int;
 type Close = unsafe extern "C" fn(c_int) -> c_int;
 type Fork = unsafe extern "C" fn() -> c_int;
 type PosixSpawn = unsafe extern "C" fn(
@@ -647,6 +729,9 @@ reals! {
 	real_canonicalize = "canonicalize_file_name": Opendir;
 	real_getcwd = "getcwd": Getcwd;
 	real_write = "write": Write;
+	real_sched_getaffinity = "sched_getaffinity": Affinity;
+	real_sched_setaffinity = "sched_setaffinity": SetAffinity;
+	real_pthread_setaffinity_np = "pthread_setaffinity_np": SetThreadAffinity;
 	real_close = "close": Close;
 	real_fork = "fork": Fork;
 	real_posix_spawn = "posix_spawn": PosixSpawn;
@@ -657,9 +742,29 @@ reals! {
 }
 
 /// Copies `SWOLE_INPUTS` aside as the library loads, before the process can change its
-/// environment.
+/// environment, and fails a process [`ONE_CPU`] names unless it may run on one CPU alone.
 pub fn init() {
 	let getenv = real_getenv();
+	// SAFETY: the name is NUL-terminated.
+	if !unsafe { getenv(ONE_CPU.as_ptr().cast()) }.is_null() {
+		ONE.store(true, Relaxed);
+		// As Rust asks: when the kernel's mask is wider than this, the call fails, and Rust counts
+		// every online CPU instead.
+		let mut set = [0u64; CPU_SET / 8];
+		// SAFETY: the mask is as large as it says.
+		let found = unsafe { real_sched_getaffinity()(0, CPU_SET, set.as_mut_ptr()) };
+		if found != 0 {
+			super::refuse(
+				b"swole preload: sched_getaffinity fails for the 1024-CPU mask Rust's available_parallelism reads, \
+				  so it would count every online CPU: the kernel has more possible CPUs than sim supports\n\0",
+			);
+		}
+		if set.iter().map(|word| word.count_ones()).sum::<u32>() != 1 {
+			super::refuse(
+				b"swole preload: available_parallelism would count more than the one CPU sim pins every count to\n\0",
+			);
+		}
+	}
 	// SAFETY: the name is NUL-terminated.
 	let dir = unsafe { getenv(DIR.as_ptr().cast()) };
 	if dir.is_null() {
@@ -734,22 +839,53 @@ macro_rules! by_path {
 	($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $real:ident, $call:ident, $dir:expr, $path:ident, $flags:expr, $detail:expr, $failed:expr $(, $fd:expr)?;)*) => {$(
 		#[unsafe(no_mangle)]
 		pub unsafe extern "C" fn $name($($arg: $ty),*) -> $ret {
+			// SAFETY: the caller hands a C string or null.
+			if let Some(empty) = unsafe { served(Call::$call, $path) } {
+				let $path = empty;
+				// SAFETY: the caller's arguments, but the path, as it passed them.
+				return unsafe { $real()($($arg),*) };
+			}
 			// SAFETY: the caller's arguments, as it passed them.
 			let out = unsafe { $real()($($arg),*) };
 			let saved = errno();
 			let failed: fn(&$ret) -> bool = $failed;
 			let failed = failed(&out);
 			// SAFETY: the caller hands a C string or null.
-			let detail: [&[u8]; 1] = [$detail];
+			let detail: &[u8] = $detail;
+			let fd = by_path!(@fd out, failed $(, $fd)?);
+			let mut resolved = [0; PATH_MAX];
+			let mut identity = [0; 112];
+			// A measured read already fails an exact count, and capturing it would add to a sampled
+			// one and give each rewrite of a file it rereads a record of its own.
+			let observation = fd
+				.filter(|_| !MEASURING.load(Relaxed) && readable(Call::$call, $flags, detail))
+				.map(|fd| opened(fd, &mut resolved, &mut identity));
+			let [a, b, c, d] = observation.unwrap_or_default();
 			// SAFETY: the caller hands a C string or null.
-			unsafe { read_at(Call::$call, $dir, $path, result(failed, saved), $flags, &detail,
-				by_path!(@fd out, failed $(, $fd)?).map(Extra::Open)) };
+			unsafe { read_at(Call::$call, $dir, $path, result(failed, saved), $flags, &[detail, a, b, c, d],
+				fd.map(Extra::Open)) };
 			set_errno(saved);
 			out
 		}
 	)*};
 	(@fd $out:ident, $failed:ident, $fd:expr) => { (!$failed).then(|| ($fd)($out)) };
 	(@fd $out:ident, $failed:ident) => { None };
+}
+
+/// What a process [`ONE_CPU`] names opens in place of its cgroup membership: an empty file, so
+/// Rust's quota probe allocates the same and walks no cgroup whatever scope the host launched it
+/// in, and finds no quota beside the one CPU it may use. Not a read of the host, so unrecorded.
+///
+/// # Safety
+///
+/// `path` is a NUL-terminated string or null.
+unsafe fn served(call: Call, path: *const c_char) -> Option<*const c_char> {
+	if !ONE.load(Relaxed) || path.is_null() || !matches!(call, Call::Open | Call::Openat | Call::Fopen) {
+		return None;
+	}
+	// SAFETY: the caller hands a C string.
+	let path = unsafe { bytes(path) };
+	matches!(path, b"/proc/self/cgroup" | b"/proc/thread-self/cgroup").then_some(c"/dev/null".as_ptr())
 }
 
 /// The bytes of the C string at `s`, or none for null.
@@ -772,6 +908,16 @@ fn null(out: &*mut c_void) -> bool {
 
 fn null_char(out: &*mut c_char) -> bool {
 	out.is_null()
+}
+
+/// Whether `call` opened a file setup can read: `flags` for an `open`, or `mode` for an `fopen`.
+fn readable(call: Call, flags: c_int, mode: &[u8]) -> bool {
+	match call {
+		// O_PATH reads nothing, and O_TMPFILE (which includes O_DIRECTORY) makes an unnamed file.
+		Call::Open | Call::Openat => flags & 0o10000000 == 0 && flags & 0o20200000 != 0o20200000 && flags & 3 != O_WRONLY,
+		Call::Fopen => mode.first() == Some(&b'r') || mode.iter().take_while(|&&byte| byte != b',').any(|&byte| byte == b'+'),
+		_ => false,
+	}
 }
 
 /// The descriptor of a stream that fopen opened.
@@ -921,6 +1067,33 @@ pub unsafe extern "C" fn socket(domain: c_int, kind: c_int, protocol: c_int) -> 
 	started(Call::Socket);
 	// SAFETY: the caller's arguments, as it passed them.
 	unsafe { real_socket()(domain, kind, protocol) }
+}
+
+/// Fails a process [`ONE_CPU`] names that asks for more than one CPU, since `available_parallelism`
+/// would then count them while the fingerprint still says one.
+fn widens(size: usize, mask: *const u8) {
+	if !ONE.load(Relaxed) || mask.is_null() {
+		return;
+	}
+	// SAFETY: the caller's mask is as large as it says.
+	let set = unsafe { core::slice::from_raw_parts(mask, size) };
+	if set.iter().map(|byte| byte.count_ones()).sum::<u32>() > 1 {
+		super::refuse(b"swole preload: the benchmark asks for more than the one CPU sim pins every count to\n\0");
+	}
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sched_setaffinity(pid: c_int, size: usize, mask: *const u8) -> c_int {
+	widens(size, mask);
+	// SAFETY: the caller's arguments, as it passed them.
+	unsafe { real_sched_setaffinity()(pid, size, mask) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pthread_setaffinity_np(thread: usize, size: usize, mask: *const u8) -> c_int {
+	widens(size, mask);
+	// SAFETY: the caller's arguments, as it passed them.
+	unsafe { real_pthread_setaffinity_np()(thread, size, mask) }
 }
 
 /// A link's target, as `readlink` wrote `len` bytes of it to `buf`, or nothing when it failed.
@@ -1160,6 +1333,11 @@ impl Out {
 					self.escaped(stack);
 				}
 			}
+		} else if !detail.is_empty() && [Call::Open as usize, Call::Openat as usize, Call::Fopen as usize].contains(&call) {
+			for field in detail.split(|&byte| byte == 0) {
+				self.put(b" ");
+				self.escaped(field);
+			}
 		} else if !detail.is_empty() {
 			self.put(b" ");
 			self.escaped(detail);
@@ -1184,6 +1362,9 @@ impl Out {
 
 /// Writes `inputs.<pid>` as phase, call, result, flags, subject, and optional detail per line.
 /// A possible CPU quota probe includes its caller addresses, after the mask for statx.
+/// Setup's other readable opens append, after `fopen`'s mode or an empty field, the resolved path
+/// and either the identity (device, inode, size, mtime and ctime in fixed-width hex), `path` (no
+/// regular file), `unlinked` (a regular file with no name left), `pseudo`, or `unknown`.
 /// A `window` line says the harness measured a call. A partial trace ends in `full`, which
 /// fails a measurement. The bounded `cache.<pid>` sidecar attaches descriptor or stat evidence
 /// to trace lines. It can be incomplete without affecting the count.

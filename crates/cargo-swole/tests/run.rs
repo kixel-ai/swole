@@ -1607,7 +1607,53 @@ fn probe() -> bool {
 	let package = std::env::current_dir().unwrap();
 	std::fs::read(package.parent().unwrap().join("root.txt")).unwrap();
 	let path = std::fs::read_to_string("host-path.txt").unwrap();
-	std::path::Path::new(path.trim()).exists()
+	let path = std::path::Path::new(path.trim());
+	match std::fs::read_to_string("operation").unwrap_or_default().as_str() {
+		"read" => {
+			use std::io::Write;
+			let mut output = std::fs::File::create(path.with_extension("output")).unwrap();
+			output.write_all(b"write-only").unwrap();
+			std::fs::read("/proc/cpuinfo").unwrap();
+			std::fs::read(path).is_ok()
+		}
+		"pair" => {
+			std::fs::read("baseline").unwrap();
+			std::fs::read(path).is_ok()
+		}
+		"delete" => {
+			std::fs::write(path, "delete me").unwrap();
+			std::fs::read(path).unwrap();
+			std::fs::remove_file(path).unwrap();
+			true
+		}
+		"target-tmp" => {
+			// Cargo's scratch directory for benchmarks, which a later run may have emptied.
+			let scratch = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("setup-scratch");
+			std::fs::write(&scratch, "scratch").unwrap();
+			std::fs::read(&scratch).unwrap();
+			std::fs::remove_file(&scratch).unwrap();
+			true
+		}
+		"tmpfile" => {
+			use std::io::{Read, Seek, Write};
+			use std::os::unix::fs::OpenOptionsExt;
+			// O_TMPFILE: an unnamed file, which no other run could read or change.
+			let mut file = std::fs::OpenOptions::new()
+				.read(true)
+				.write(true)
+				.custom_flags(0o20200000)
+				.open(path.parent().unwrap())
+				.unwrap();
+			file.write_all(b"scratch").unwrap();
+			file.rewind().unwrap();
+			file.read_to_end(&mut Vec::new()).unwrap();
+			// Reopened by its descriptor link, it is still setup's own unnamed file.
+			use std::os::fd::AsRawFd;
+			std::fs::read(format!("/dev/fd/{}", file.as_raw_fd())).unwrap();
+			true
+		}
+		_ => path.exists(),
+	}
 }
 
 #[swole::bench(setup = probe)]
@@ -1800,9 +1846,23 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	let probe = host_path();
 	let _ = std::fs::remove_file(&probe);
 	let host = |dir: &Path| {
-		let (out, report) = run("sim", dir, &[], &["--", "--bench", "host"]);
+		let (out, report) = run(
+			"sim",
+			dir,
+			&[],
+			&["--out", "host-metrics.json", "--", "--bench", "host"],
+		);
 		let report = report.unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(&out.stderr)));
 		let entry = report["benchmarks"]["a/benches/host.rs::host"].clone();
+		let metrics: serde_json::Value =
+			serde_json::from_slice(&std::fs::read(dir.join("host-metrics.json")).unwrap()).unwrap();
+		let series = metrics["units"]
+			.as_object()
+			.unwrap()
+			.keys()
+			.find(|name| name.starts_with("instructions ("))
+			.unwrap();
+		assert!(series.contains(entry["env"].as_str().unwrap()), "{series}: {entry}");
 		(entry["env"].clone(), entry["files"].clone())
 	};
 	let (missing, files) = host(&repo);
@@ -1816,7 +1876,58 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	assert_eq!(host(&moved).0, present);
 	std::fs::write(&probe, "another").unwrap();
 	assert_eq!(host(&repo).0, present);
-	std::fs::remove_file(&probe).unwrap();
+	std::fs::write(repo.join("a/operation"), "read").unwrap();
+	let direct = host(&repo).0;
+	std::fs::write(&probe, "anotHer").unwrap();
+	assert_ne!(host(&repo).0, direct);
+	std::os::unix::fs::symlink(&probe, repo.join("a/linked")).unwrap();
+	std::fs::write(repo.join("a/host-path.txt"), "linked").unwrap();
+	let linked = host(&repo).0;
+	assert_eq!(host(&repo).0, linked);
+	std::fs::write(&probe, "another").unwrap();
+	assert_ne!(host(&repo).0, linked);
+	// Two links trading targets moves the hash, since each digest names the link it was opened as.
+	let other = probe.with_extension("baseline");
+	std::fs::write(&other, "baseline").unwrap();
+	let baseline = repo.join("a/baseline");
+	let candidate = repo.join("a/linked");
+	std::os::unix::fs::symlink(&other, &baseline).unwrap();
+	std::fs::write(repo.join("a/operation"), "pair").unwrap();
+	let before = host(&repo).0;
+	std::fs::remove_file(&baseline).unwrap();
+	std::fs::remove_file(&candidate).unwrap();
+	std::os::unix::fs::symlink(&other, &candidate).unwrap();
+	std::os::unix::fs::symlink(&probe, &baseline).unwrap();
+	assert_ne!(host(&repo).0, before);
+	std::fs::remove_file(&baseline).unwrap();
+	std::fs::remove_file(&other).unwrap();
+	std::fs::write(repo.join("a/host-path.txt"), probe.to_str().unwrap()).unwrap();
+	std::fs::write(repo.join("a/operation"), "delete").unwrap();
+	let (out, _) = run("sim", &repo, &[], &["--", "--bench", "host"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(
+		!out.status.success() && err.contains(&format!("cannot verify external setup file {}", probe.display())),
+		"{err}"
+	);
+	// A setup's own unnamed file is no external fixture to verify.
+	std::fs::write(repo.join("a/operation"), "tmpfile").unwrap();
+	let (out, _) = run("sim", &repo, &[], &["--", "--bench", "host"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	// So is a scratch file under `CARGO_TARGET_TMPDIR`, even with the target directory outside the checkout.
+	std::fs::write(repo.join("a/operation"), "target-tmp").unwrap();
+	let target = probe.with_extension("target");
+	let (out, _) = run(
+		"sim",
+		&repo,
+		&[("CARGO_TARGET_DIR", target.to_str().unwrap())],
+		&["--", "--bench", "host"],
+	);
+	std::fs::remove_dir_all(&target).unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	std::fs::remove_file(repo.join("a/linked")).unwrap();
+	std::fs::remove_file(probe.with_extension("output")).unwrap();
+	std::fs::remove_file(repo.join("a/operation")).unwrap();
+	std::fs::write(repo.join("a/host-path.txt"), probe.to_str().unwrap()).unwrap();
 	assert_eq!(host(&repo).0, missing);
 
 	// A read inside a count fails it, naming each, natively too where perf counters are allowed.
@@ -2316,6 +2427,122 @@ fn judges_a_quick_change_by_the_noise_it_learned_of_the_working_tree() {
 		change.starts_with("+9") && (change.ends_with("× noise)") || change.ends_with("(no noise observed)")),
 		"{table}"
 	);
+}
+
+/// swole in `dir` in `mode`, pinned to `cpus` when given, with `args`.
+fn pinned(dir: &Path, cpus: Option<&[usize]>, args: &[&str]) -> Command {
+	use std::os::unix::process::CommandExt;
+	unsafe extern "C" {
+		fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
+	}
+	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+	command
+		.args(args)
+		.current_dir(dir)
+		.env("CARGO_NET_OFFLINE", "true")
+		.env_remove("GITHUB_STEP_SUMMARY");
+	if let Some(cpus) = cpus {
+		let mut mask = [0u64; 64];
+		for cpu in cpus {
+			mask[cpu / 64] |= 1 << (cpu % 64);
+		}
+		// SAFETY: between fork and exec it makes one system call, with a mask as large as it says.
+		unsafe {
+			command.pre_exec(move || {
+				if sched_setaffinity(0, size_of_val(&mask), mask.as_ptr()) != 0 {
+					return Err(std::io::Error::last_os_error());
+				}
+				Ok(())
+			});
+		}
+	}
+	command
+}
+
+/// The CPUs this process may run on.
+fn allowed() -> Vec<usize> {
+	unsafe extern "C" {
+		fn sched_getaffinity(pid: i32, size: usize, mask: *mut u64) -> i32;
+	}
+	let mut mask = [0u64; 64];
+	// SAFETY: the mask is as large as it says.
+	assert_eq!(
+		unsafe { sched_getaffinity(0, size_of_val(&mask), mask.as_mut_ptr()) },
+		0
+	);
+	(0..mask.len() * 64)
+		.filter(|cpu| mask[cpu / 64] & 1 << (cpu % 64) != 0)
+		.collect()
+}
+
+/// `sim` pins each count to one CPU, so a benchmark that sizes its work and its setup's heap by
+/// the CPUs it may use, and reads its cgroup membership, counts the same, and shares a cached
+/// result, whatever CPUs the run itself may use.
+#[test]
+fn counts_a_benchmark_sized_by_its_cpus_the_same_on_any_of_them() {
+	let dir = scratch("one-cpu");
+	checkout(&dir);
+	std::fs::write(
+		dir.join("a/benches/x.rs"),
+		r#"
+fn sized() -> Vec<Box<u64>> {
+	let cpus = std::thread::available_parallelism().unwrap().get();
+	assert_eq!(cpus, 1, "sim counts on one CPU");
+	let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+	assert_eq!(cgroup, "", "sim serves an empty cgroup membership");
+	(0..64 * cpus as u64).map(Box::new).collect()
+}
+
+/// Folds its boxes' addresses, which move with whatever the setup allocated before them.
+#[swole::bench(setup = sized)]
+fn sized_by_cpus(boxes: &Vec<Box<u64>>) -> u64 {
+	boxes.iter().fold(0, |sum, value| sum.wrapping_mul(31) ^ (&raw const **value as u64 >> 4) ^ **value)
+}
+
+fn main() {
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
+	let cpus = allowed();
+	assert!(
+		cpus.len() > 1,
+		"this test needs two CPUs to pin swole to, but may use {cpus:?}"
+	);
+	let cache = scratch("one-cpu-cache");
+	let report = dir.join("report.json");
+	let report_arg = report.to_str().unwrap();
+	let run = |cpus: Option<&[usize]>, cached: bool| {
+		let mut args = vec!["sim", "--report", report_arg];
+		if !cached {
+			args.push("--no-cache");
+		}
+		let out = pinned(&dir, cpus, &args)
+			.env("XDG_CACHE_HOME", &cache)
+			.output()
+			.unwrap();
+		let err = String::from_utf8_lossy(&out.stderr).into_owned();
+		assert!(out.status.success(), "{err}");
+		let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+		let head = report["benchmarks"]["a/benches/x.rs::sized_by_cpus"]["head"].clone();
+		assert!(
+			head["setup_bytes"]["value"].as_i64().is_some_and(|bytes| bytes > 0),
+			"{head}"
+		);
+		((report["fingerprint"].clone(), head), err)
+	};
+	let (every, _) = run(None, false);
+	let (one, _) = run(Some(&cpus[..1]), false);
+	let (two, _) = run(Some(&cpus[cpus.len() - 2..]), false);
+	assert_eq!(every, one);
+	assert_eq!(every, two);
+	// A result one run kept is reused by a run that may use other CPUs.
+	let (kept, _) = run(Some(&cpus[..1]), true);
+	assert_eq!(kept, every);
+	let (reused, err) = run(None, true);
+	assert_eq!(reused, every);
+	assert!(reuse_line(&err).starts_with("1 of 1"), "{err}");
 }
 
 /// swole in `repo` in `mode`, with its own cache, measuring `names` and writing a report.

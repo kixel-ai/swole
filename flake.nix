@@ -115,10 +115,12 @@
                 taplo
                 nixfmt
               ]
-              # The tests count under its Valgrind, and `swole inspect` disassembles with objdump.
+              # The tests count under its Valgrind, `swole inspect` disassembles with objdump, and a
+              # preload test widens its affinity with taskset.
               ++ lib.optionals linux [
                 valgrind
                 binutils
+                util-linux
               ];
             # The toolchain above shadows the Cargo shim `mbx setup` installs, so put the shim back
             # in front: every build, and each fixture build a test runs through swole, then shares
