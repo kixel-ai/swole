@@ -123,7 +123,8 @@ name a line, as --benchmarks reads them. CodSpeed targets run their benchmarks t
 
 options:
   --benchmarks <file>  measure only the benchmarks it names, one a line; any it names that no
-                       benchmark has fails the run
+                       benchmark has, or that only the host and not sim's Valgrind lists, fails
+                       the run
   --allow-missing      with --benchmarks, report each name no benchmark has and measure the
                        rest, failing only when none is there, as a bisect step needs (no <base>)
   --out <file>         write the headline measures as Kixel Quest's metrics.json: instructions
@@ -709,6 +710,9 @@ pub(crate) struct Counts {
 	/// Each path each benchmark's processes read outside its measured calls, relative to the
 	/// directory swole counted in when under it.
 	pub files: BTreeMap<String, Vec<String>>,
+	/// The benchmarks the host lists and Valgrind does not, whose args check a CPU feature Valgrind
+	/// hides, which `sim` skips.
+	pub skipped: BTreeSet<String>,
 }
 
 impl Counts {
@@ -729,6 +733,7 @@ impl Counts {
 			text: BTreeMap::new(),
 			env: BTreeMap::new(),
 			files: BTreeMap::new(),
+			skipped: BTreeSet::new(),
 		}
 	}
 
@@ -799,6 +804,14 @@ impl Counter {
 		let counter = match mode {
 			Mode::Sim => {
 				let fingerprint = Fingerprint::probe()?;
+				let hidden = fingerprint.hidden_cpu_features();
+				if !hidden.is_empty() {
+					eprintln!(
+						"swole: Valgrind hides this host's CPU features {}, so code that picks a path by them counts \
+						 its fallback under sim",
+						hidden.join(", ")
+					);
+				}
 				Self {
 					fingerprint: fingerprint.label(),
 					host: fingerprint.describe(),
@@ -858,6 +871,15 @@ impl Counter {
 				format!("instructions:u ({fingerprint})"),
 				"instructions",
 			)],
+		}
+	}
+
+	/// The CPU features this host has and the CPU a count sees lacks: Valgrind's hidden ones under
+	/// `sim`, none natively.
+	pub(crate) fn hidden_cpu_features(&self) -> Vec<&'static str> {
+		match &self.kind {
+			CounterKind::Valgrind(fingerprint) => fingerprint.hidden_cpu_features(),
+			CounterKind::Perf { .. } => Vec::new(),
 		}
 	}
 
@@ -962,6 +984,27 @@ fn valgrind(detail: Dump) -> Result<Command, String> {
 	command.args(callgrind::SIMULATION);
 	command.args(sites::options());
 	Ok(command)
+}
+
+/// `command` under the Valgrind every count runs under, writing no profile, so it sees the CPU a
+/// count does: a harness target's listing under it names the benchmarks `sim` can count.
+pub(crate) fn under_valgrind(command: &Command) -> Result<Command, String> {
+	let mut valgrind = valgrind(Dump::Function)?;
+	valgrind
+		.arg("--callgrind-out-file=/dev/null")
+		.arg(command.get_program())
+		.args(command.get_args());
+	if let Some(cwd) = command.get_current_dir() {
+		valgrind.current_dir(cwd);
+	}
+	for (key, value) in command.get_envs() {
+		match value {
+			Some(value) => valgrind.env(key, value),
+			None => valgrind.env_remove(key),
+		};
+	}
+	resolve_valgrind_lib(&mut valgrind)?;
+	Ok(valgrind)
 }
 
 /// Resolves a relative Valgrind library override before a job changes directory.
@@ -1102,20 +1145,34 @@ pub(crate) fn which(program: &str) -> Option<PathBuf> {
 /// Counts the benchmarks in `dir` with `counter`: builds them, then runs each job. When
 /// `strict`, a wanted benchmark `dir` lacks fails it; a compare checks that across both trees.
 pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: bool) -> Result<Counts, String> {
-	let (dir, jobs) = prepare(dir, options, counter)?;
-	measure_jobs(&dir, &jobs, options, counter, strict)
+	let prepared = prepare(dir, options, counter)?;
+	measure_jobs(&prepared, options, counter, strict)
+}
+
+/// What [`prepare`] found: the jobs of the benchmarks in `dir`.
+pub(crate) struct Prepared {
+	pub(crate) dir: PathBuf,
+	pub(crate) jobs: Vec<Job>,
+	/// The benchmarks the host lists and Valgrind does not, which `sim` skips.
+	pub(crate) skipped: BTreeSet<String>,
 }
 
 /// The jobs of the benchmarks in `dir`: builds them and lists what each runs, for
 /// [`measure_jobs`] to count as often as it is asked, without building or listing them again.
-pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Result<(PathBuf, Vec<Job>), String> {
+/// Under `sim`, a harness target lists under Valgrind too, and its jobs are what Valgrind lists.
+pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Result<Prepared, String> {
 	// Absolute, since each job runs in a directory of its own choosing.
 	let dir = dir
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
 	let dir = &dir;
+	let mut skipped = BTreeSet::new();
 	let jobs = if options.programs.is_empty() {
-		cargo::jobs(dir, &cargo::Build { args: &options.cargo })?
+		let mut found = cargo::discover(dir, &cargo::Build { args: &options.cargo }, None)?;
+		if matches!(counter.kind, CounterKind::Valgrind(_)) {
+			skipped = found.under_valgrind()?;
+		}
+		found.jobs()
 	} else {
 		if let Some(build) = &options.build {
 			eprintln!("swole: {build}");
@@ -1149,27 +1206,61 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 			job.label
 		));
 	}
-	Ok((dir.clone(), jobs))
+	Ok(Prepared {
+		dir: dir.clone(),
+		jobs,
+		skipped,
+	})
+}
+
+/// Why `sim` cannot count `names`, which the host lists and Valgrind does not, CPU features
+/// `hidden` from it.
+pub(crate) fn vanished(names: &[&str], hidden: &[&str]) -> String {
+	let why = if hidden.is_empty() {
+		"its CPU differs from the host's".to_owned()
+	} else {
+		format!("Valgrind hides host CPU features {}", hidden.join(", "))
+	};
+	format!("{} listed natively, absent under Valgrind; {why}", names.join(", "))
 }
 
 /// Counts the benchmarks of `jobs`, from [`prepare`] in `dir`, that `options` wants. When
 /// `strict`, a wanted benchmark none has fails it.
 pub(crate) fn measure_jobs(
-	dir: &Path,
-	jobs: &[Job],
+	prepared: &Prepared,
 	options: &Options,
 	counter: &Counter,
 	strict: bool,
 ) -> Result<Counts, String> {
+	let Prepared { dir, jobs, skipped } = prepared;
 	let valgrind = matches!(counter.kind, CounterKind::Valgrind(_));
 	let preload = if valgrind { preload::sim()? } else { preload::install()? };
 	fits(&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?)?;
 	let mut jobs: Vec<&Job> = jobs.iter().collect();
+	// A benchmark Valgrind lists none of is skipped, said so; one --benchmarks names fails the run
+	// unless --allow-missing.
+	let skipped: BTreeSet<String> = skipped
+		.iter()
+		.filter(|name| options.benchmarks.as_ref().is_none_or(|wanted| wanted.contains(*name)))
+		.cloned()
+		.collect();
+	if !skipped.is_empty() {
+		let names: Vec<&str> = skipped.iter().map(String::as_str).collect();
+		let why = vanished(&names, &counter.hidden_cpu_features());
+		if strict && options.benchmarks.is_some() && !options.allow_missing {
+			return Err(why);
+		}
+		eprintln!("swole: warning: skipped {why}");
+	}
 	if let Some(wanted) = &options.benchmarks {
 		// Where every job names its benchmark, a name none has fails before any runs.
 		if strict && jobs.iter().all(|job| job.expect.is_some()) {
 			let known: BTreeSet<&String> = jobs.iter().filter_map(|job| job.expect.as_ref()).collect();
-			absent(wanted, |name| known.contains(name), options.allow_missing)?;
+			absent(
+				wanted,
+				|name| known.contains(name) || skipped.contains(name),
+				options.allow_missing,
+			)?;
 		}
 		// A job that runs one known benchmark runs only when wanted; a program runs
 		// whichever it holds.
@@ -1273,6 +1364,7 @@ pub(crate) fn measure_jobs(
 		}
 	}
 	let mut counts = Counts::none(counter);
+	counts.skipped = skipped.clone();
 	counts.reused = reused_names;
 	// Every job has the build's flags, and with no job nothing counts under a fingerprint.
 	let rustflags = jobs.first().map(|job| job.rustflags.clone()).unwrap_or_default();
@@ -1497,7 +1589,11 @@ pub(crate) fn measure_jobs(
 	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
 	if let Some(wanted) = &options.benchmarks {
 		if strict {
-			let absent = absent(wanted, |name| counts.counts.contains_key(name), options.allow_missing)?;
+			let absent = absent(
+				wanted,
+				|name| counts.counts.contains_key(name) || skipped.contains(name),
+				options.allow_missing,
+			)?;
 			if !absent.is_empty() {
 				report(&absent)?;
 			}

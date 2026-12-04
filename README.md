@@ -347,6 +347,17 @@ hash covers theirs. Code that walks `environ` itself, or reaches a file through 
 internal calls (`getaddrinfo`'s read of `/etc/hosts`, `realpath`'s lookups) or a raw `syscall`,
 escapes the trace, as it escapes the preload's clock.
 
+## CPU features Valgrind hides
+
+Valgrind's CPU lacks features the host's may have: on a recent x86_64 host, ADX, SHA, VAES,
+VPCLMULQDQ, GFNI, and AVX-512. A `sim` run names the ones it hides on stderr as it starts, and
+code that picks a path by one, such as an RSA library's ADX multiply, counts its fallback. A
+harness benchmark whose args check one lists natively and not under Valgrind, so `sim` lists
+each harness target under the Valgrind it counts under too, and counts what that lists. A
+benchmark only the host lists is skipped, named on stderr with the features Valgrind hides; one
+`--benchmarks` names fails the run, unless `--allow-missing`, which skips it with the same
+warning. A `sim` report holds both as `hidden_cpu_features` and `skipped_by_valgrind`.
+
 ## Fingerprints
 
 Counts compare only within one environment. Valgrind presents a CPU derived from the host's,
@@ -1223,6 +1234,9 @@ In a paired `bench` report, `fingerprint` and `host` describe the working tree's
 When the base's build fingerprint differs, the report adds `base_fingerprint` and `base_host`.
 If the working tree builds no selected benchmarks, `fingerprint` and `host` describe the base.
 Each sweep's complexity class is under `scaling`, as [Scaling](#scaling) says.
+A `sim` report also holds `hidden_cpu_features`, the host's CPU features Valgrind hides, and
+`skipped_by_valgrind`, the benchmarks either side lists natively alone, as
+[CPU features Valgrind hides](#cpu-features-valgrind-hides) says.
 
 `schema_version` is 1, and moves only when a field it holds changes meaning or goes away: a
 reader that knows its version reads every field it knows the same way, and ignores one it does

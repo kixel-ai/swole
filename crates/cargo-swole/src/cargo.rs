@@ -860,6 +860,53 @@ impl Discovered {
 	}
 }
 
+impl Discovered {
+	/// Lists each harness target again under the Valgrind `sim` counts under, whose CPU lacks
+	/// features the host's has, so a benchmark whose args check one lists differently. `sim`
+	/// counts what Valgrind lists; this returns the benchmarks only the host lists, which it skips.
+	/// A target of CodSpeed's crates runs every benchmark to list, so it keeps its native listing.
+	pub(crate) fn under_valgrind(&mut self) -> Result<BTreeSet<String>, String> {
+		let root = &self.root;
+		let relisted = std::thread::scope(|scope| {
+			let handles: Vec<_> = self
+				.listed
+				.iter()
+				.map(|listed| {
+					scope.spawn(move || -> Result<Option<Vec<String>>, String> {
+						if listed.harness != Harness::Swole {
+							return Ok(None);
+						}
+						let mut command = crate::under_valgrind(&list_command(&listed.target, &listed.launch, root))?;
+						match run_list(&listed.target, &mut command, " under Valgrind")? {
+							Some((Harness::Swole, names)) => Ok(Some(names)),
+							_ => Err(format!(
+								"benchmark target {} lists through swole's harness natively, and not under Valgrind",
+								listed.target.name
+							)),
+						}
+					})
+				})
+				.collect();
+			handles
+				.into_iter()
+				.map(|h| h.join().expect("a listing thread panicked"))
+				.collect::<Vec<_>>()
+		});
+		let mut skipped = BTreeSet::new();
+		let mut seen = BTreeMap::new();
+		for (listed, relisted) in self.listed.iter_mut().zip(relisted) {
+			if let Some(names) = relisted? {
+				skipped.extend(listed.names.iter().filter(|name| !names.contains(name)).cloned());
+				listed.names = names;
+			}
+			for name in &listed.names {
+				claim(&mut seen, name, key)?;
+			}
+		}
+		Ok(skipped)
+	}
+}
+
 impl Listed {
 	/// Whether the target can be timed by the swole harness.
 	pub(crate) fn swole(&self) -> bool {
@@ -1886,20 +1933,31 @@ struct Read {
 /// What `target` is written with and the benchmarks it runs, as it names them when nothing
 /// measures it, or `None` when it ran none.
 fn list(target: &Target, launch: &Launch, root: &Path) -> Result<Option<(Harness, Vec<String>)>, String> {
-	let out = launch
-		.command(&target.executable, root)
+	run_list(target, &mut list_command(target, launch, root), "")
+}
+
+/// The command that has `target` list its benchmarks.
+fn list_command(target: &Target, launch: &Launch, root: &Path) -> Command {
+	let mut command = launch.command(&target.executable, root);
+	command
 		.env("CODSPEED_PROCESS_ISOLATION", "false")
 		// A harness target lists without running any benchmark; a target of CodSpeed's crates
 		// ignores it, and runs each once, which its listing is.
 		.env(HARNESS_LIST, "1")
 		.env_remove(CODSPEED_ONLY)
 		.env_remove(HARNESS_ONLY)
-		.stdin(Stdio::null())
+		.stdin(Stdio::null());
+	command
+}
+
+/// Runs `command`, `target`'s listing, `under` whatever it runs under, and reads what it listed.
+fn run_list(target: &Target, command: &mut Command, under: &str) -> Result<Option<(Harness, Vec<String>)>, String> {
+	let out = command
 		.output()
-		.map_err(|e| format!("cannot run benchmark target {}: {e}", target.name))?;
+		.map_err(|e| format!("cannot run benchmark target {}{under}: {e}", target.name))?;
 	if !out.status.success() {
 		return Err(format!(
-			"benchmark target {} failed listing its benchmarks ({}):\n{}{}",
+			"benchmark target {} failed listing its benchmarks{under} ({}):\n{}{}",
 			target.name,
 			out.status,
 			String::from_utf8_lossy(&out.stdout),

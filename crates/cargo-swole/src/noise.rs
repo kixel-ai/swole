@@ -644,6 +644,7 @@ mod tests {
 			text: BTreeMap::new(),
 			env: BTreeMap::new(),
 			files: BTreeMap::new(),
+			skipped: Default::default(),
 		}
 	}
 
