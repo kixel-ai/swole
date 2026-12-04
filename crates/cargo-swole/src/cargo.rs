@@ -345,7 +345,7 @@ pub(crate) fn unused_rpaths(env: &BTreeMap<String, String>, root: &Path) -> Resu
 	// The rpath may reach the workspace through a link, such as a target directory's.
 	let unused = |dir: &str| {
 		let dir = Path::new(dir);
-		resolve(dir).starts_with(&canonical) && !dir.exists()
+		(dir.starts_with(root) || dir.starts_with(&canonical) || resolve(dir).starts_with(&canonical)) && !dir.exists()
 	};
 	let mut changed = BTreeMap::new();
 	for (name, value) in env {
