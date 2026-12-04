@@ -296,19 +296,23 @@ benchmark's hash (`env`, and `base_env` when the base's differs), the variables 
 path it read (`files`), relative to the directory swole runs in when under it. The paths that
 enter the hash are among them: those not under the directory or the build, nor left out below.
 
-The path hash has three limits, each a read that can change a count while the hash stays put:
+The path hash has four limits, each a read that can change a count while the hash stays put:
 
-- the temporary directories (`/tmp`, `/var/tmp`, `/dev/shm`, and `$TMPDIR`) are left out whole,
-  since a setup names its scratch files afresh each run and the preload cannot tell those from
-  a host marker there, so a setup that picks its workload by a host-made file such as
-  `/dev/shm/feed-ready` is not told apart;
+- the temporary directories (`/tmp`, `/var/tmp`, `/dev/shm`, `$TMPDIR`, and Cargo's
+  `CARGO_TARGET_TMPDIR`) are left out whole, since a setup names its scratch files afresh each run
+  and the preload cannot tell those from a host marker there, so a setup that picks its workload
+  by a host-made file such as `/dev/shm/feed-ready` is not told apart;
 - a path with a `..` is named where it lands, so a host-managed link that redirects a probe into the
   checkout, as `/opt/bench/current/../feature.toml` through a `current` link that switches
   between two checkout directories, leaves the hash when the landing is the checkout's;
-- and a `..` after a directory that is gone is taken as spelled, so with only `/srv/app/cpu`
+- a `..` after a directory that is gone is taken as spelled, so with only `/srv/app/cpu`
   installed, a probe of `/srv/app/cpu/../bench.conf` and one of `/srv/app/gpu/../bench.conf` both
   hash as `/srv/app/bench.conf`, and swapping which backend is installed swaps their results
-  unseen.
+  unseen;
+- and a relative open, through `openat` on a directory or after a `chdir`, is named where its
+  directory resolves, so a setup that reads `input.bin` through `current` and `baseline`
+  directory links keeps its series when the two links swap targets
+  ([#169](https://github.com/kixel-ai/swole/issues/169)).
 
 The preload records each path a process opens, stats, lists, or resolves (`open`, `openat`,
 `fopen`, `opendir`, `fdopendir`, `stat`, `lstat`, `fstat`, `fstatat`, `statx`, `readlink`,
@@ -325,15 +329,19 @@ read a library makes once a process, as aws-lc's first draw of randomness stats
 exact count, since its reads would all pass as setup's, and so does another library in
 `LD_PRELOAD`, which could replace a function a count runs. A path
 the host owns, read outside a count, enters the hash by its call, the error it found, and a link's
-target, never its contents: a host that has `/dev/sysgenid` where another has none counts in a
+target. Opening a regular file for reading also includes a digest of its contents, even through a
+checkout symlink. An exact run fails if it cannot verify the file against its identity at open time.
+Files under `/proc`, `/sys`, and `/dev` stay path-only, as do procfs and sysfs files mounted elsewhere
+and setup's own unnamed files, such as `O_TMPFILE`'s. The report's `files` lists each path as setup
+requested it, so a checkout symlink appears there while its target's digest moves the series.
+A host that has `/dev/sysgenid` where another has none counts in a
 series of its own, while `/proc/cpuinfo`'s clock speeds, which move run to run, move nothing. Left
 out are the checkout and what the build wrote, which name where the build is, and what the launch
 picked, which another host with the same shell would not share: the Nix store, another process's
 `/proc/<pid>`, and the cgroup hierarchy `std::thread::available_parallelism` reads `cpu.max`
 under. A link's target in the Nix store or the build is left off its entry, as `/etc`'s links into
-the store change with each system generation. A path's contents are the host's, so a setup that
-branches on them counts differently under the same hash, as a variable's value does not. A count other threads ran beside is already sampled, its spread standing for what
-moves it, so its reads only enter its hash, as `std::thread::spawn`'s first lookup of
+the store change with each system generation. A count other threads ran beside is already sampled, its spread
+standing for what moves it, so its reads only enter its hash, as `std::thread::spawn`'s first lookup of
 `RUST_MIN_STACK` does. CodSpeed's crates tell the preload nothing of their calls, so only the
 hash covers theirs. Code that walks `environ` itself, or reaches a file through glibc's own
 internal calls (`getaddrinfo`'s read of `/etc/hosts`, `realpath`'s lookups) or a raw `syscall`,

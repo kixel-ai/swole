@@ -5,7 +5,8 @@
 //!
 //! It records and judges nothing: swole decides which reads are the harness's own, which the
 //! environment's hash takes, and which fail the run, so that policy can change without this
-//! library's hash, and every series with it.
+//! library's hash, and every series with it. A readable open's stamp is still taken here, since
+//! only its live descriptor can say what kind of file setup reached and whether it had a name.
 //!
 //! Only glibc's entry points are seen: code that walks `environ` itself, or reaches a file through
 //! glibc's own internal calls (`getaddrinfo`'s read of `/etc/hosts`, `realpath`'s lookups) or a raw
@@ -25,6 +26,70 @@ unsafe extern "C" {
 	fn getpid() -> c_int;
 	fn backtrace(buffer: *mut *mut c_void, size: c_int) -> c_int;
 	fn getauxval(kind: usize) -> usize;
+	fn fstatfs(fd: c_int, stat: *mut [i64; 15]) -> c_int;
+}
+
+/// Linux x86-64's struct stat, the only ABI on which this preload is built.
+#[repr(C)]
+#[derive(Default)]
+struct StatBuf {
+	dev: u64,
+	ino: u64,
+	nlink: u64,
+	mode: u32,
+	uid: u32,
+	gid: u32,
+	pad: u32,
+	rdev: u64,
+	size: u64,
+	blksize: i64,
+	blocks: i64,
+	atime: [i64; 2],
+	mtime: [i64; 2],
+	ctime: [i64; 2],
+	reserved: [i64; 3],
+}
+
+/// Appended to a readable open, while its descriptor still names the file setup saw.
+fn opened<'a>(fd: c_int, path: &'a mut [u8; PATH_MAX], identity: &'a mut [u8; 112]) -> [&'a [u8]; 4] {
+	let resolved = fd_path(fd, path);
+	let mut stat = StatBuf::default();
+	let mut fs = [0; 15];
+	// The original x86-64 glibc entry point, which also works before fstat@GLIBC_2.33, reached
+	// past this library's own `__fxstat` so the check records nothing.
+	let fstat = real_fxstat();
+	// SAFETY: both buffers match the x86-64 Linux ABI and the caller holds fd open.
+	let stamp: &[u8] = if resolved.is_none() || unsafe { fstat(1, fd, (&raw mut stat).cast()) } != 0 {
+		b"unknown"
+	} else if stat.mode & 0o170000 != 0o100000 {
+		// No regular file another run could open by name.
+		b"path"
+	} else if stat.nlink == 0 {
+		// Setup's own unnamed file, or a fixture unlinked since the open found it.
+		b"unlinked"
+	} else if unsafe { fstatfs(fd, &mut fs) } != 0 {
+		b"unknown"
+	} else if matches!(fs[0], 0x9fa0 | 0x62656572) {
+		// procfs and sysfs, including bind mounts. The runner also checks resolved prefixes.
+		b"pseudo"
+	} else {
+		let words = [
+			stat.dev,
+			stat.ino,
+			stat.size,
+			stat.mtime[0] as u64,
+			stat.mtime[1] as u64,
+			stat.ctime[0] as u64,
+			stat.ctime[1] as u64,
+		];
+		for (dst, word) in identity.chunks_exact_mut(16).zip(words) {
+			for (i, byte) in dst.iter_mut().rev().enumerate() {
+				*byte = hex(((word >> (i * 4)) & 15) as u8);
+			}
+		}
+		identity
+	};
+	[b"\0", resolved.unwrap_or(b"?"), b"\0", stamp]
 }
 
 /// The variable naming where the trace goes, which swole sets on each job it counts.
@@ -137,8 +202,12 @@ struct Shared<T>(UnsafeCell<T>);
 // any other thread runs.
 unsafe impl<T> Sync for Shared<T> {}
 
-/// The bytes every distinct record takes, a length and then the record.
-const ARENA: usize = 1 << 20;
+/// The bytes every distinct record takes, a length and then the record: room for each slot's
+/// readable open, with its resolved path and identity, at typical path lengths.
+const TRACE_ARENA: usize = 1 << 22;
+
+/// The cache sidecar's bytes. Its records carry no readable open's stamp, so they need no more room.
+const CACHE_ARENA: usize = 1 << 20;
 
 /// How many distinct records fit, a power of two, three quarters of which are ever filled.
 const SLOTS: usize = 1 << 14;
@@ -146,7 +215,7 @@ const SLOTS: usize = 1 << 14;
 /// Each distinct read, once: an arena of records and an open-addressed table of where each
 /// starts, so a read repeated in a loop takes no more room. Its own static pages, since the
 /// allocator may be the one the allocation pass counts.
-struct Recorder {
+struct Recorder<const ARENA: usize> {
 	arena: [u8; ARENA],
 	used: usize,
 	/// Each record's offset in the arena, plus one; zero for an empty slot.
@@ -156,9 +225,9 @@ struct Recorder {
 	full: bool,
 }
 
-static RECORDER: Shared<Recorder> = Shared(UnsafeCell::new(Recorder::EMPTY));
+static RECORDER: Shared<Recorder<TRACE_ARENA>> = Shared(UnsafeCell::new(Recorder::EMPTY));
 // Cache evidence has its own budget so exhausting it only affects reuse.
-static CACHE: Shared<Recorder> = Shared(UnsafeCell::new(Recorder::EMPTY));
+static CACHE: Shared<Recorder<CACHE_ARENA>> = Shared(UnsafeCell::new(Recorder::EMPTY));
 static LOCK: AtomicBool = AtomicBool::new(false);
 
 /// The directory `SWOLE_INPUTS` named as the library loaded, NUL-terminated, or empty.
@@ -188,7 +257,7 @@ fn le<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
 	bytes.get(at..at.checked_add(N)?)?.try_into().ok()
 }
 
-impl Recorder {
+impl<const ARENA: usize> Recorder<ARENA> {
 	const EMPTY: Self = Self {
 		arena: [0; ARENA],
 		used: 0,
@@ -262,7 +331,7 @@ impl Recorder {
 }
 
 /// Runs `f` on the recorders, under their shared lock.
-fn locked<R>(f: impl FnOnce(&mut Recorder, &mut Recorder) -> R) -> R {
+fn locked<R>(f: impl FnOnce(&mut Recorder<TRACE_ARENA>, &mut Recorder<CACHE_ARENA>) -> R) -> R {
 	while LOCK.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
 		core::hint::spin_loop();
 	}
@@ -317,7 +386,7 @@ fn record_in(
 	let header = [measured as u8, call as u8];
 	let result = result.to_le_bytes();
 	let flags = flags.to_le_bytes();
-	let mut parts: [&[u8]; 11] = [&header, &result, &flags, b"", b"", b"", b"", b"\0", b"", b"", b""];
+	let mut parts: [&[u8]; 13] = [&header, &result, &flags, b"", b"", b"", b"", b"\0", b"", b"", b"", b"", b""];
 	for (part, piece) in parts[3..7].iter_mut().zip(subject) {
 		*part = piece;
 	}
@@ -782,10 +851,19 @@ macro_rules! by_path {
 			let failed: fn(&$ret) -> bool = $failed;
 			let failed = failed(&out);
 			// SAFETY: the caller hands a C string or null.
-			let detail: [&[u8]; 1] = [$detail];
+			let detail: &[u8] = $detail;
+			let fd = by_path!(@fd out, failed $(, $fd)?);
+			let mut resolved = [0; PATH_MAX];
+			let mut identity = [0; 112];
+			// A measured read already fails an exact count, and capturing it would add to a sampled
+			// one and give each rewrite of a file it rereads a record of its own.
+			let observation = fd
+				.filter(|_| !MEASURING.load(Relaxed) && readable(Call::$call, $flags, detail))
+				.map(|fd| opened(fd, &mut resolved, &mut identity));
+			let [a, b, c, d] = observation.unwrap_or_default();
 			// SAFETY: the caller hands a C string or null.
-			unsafe { read_at(Call::$call, $dir, $path, result(failed, saved), $flags, &detail,
-				by_path!(@fd out, failed $(, $fd)?).map(Extra::Open)) };
+			unsafe { read_at(Call::$call, $dir, $path, result(failed, saved), $flags, &[detail, a, b, c, d],
+				fd.map(Extra::Open)) };
 			set_errno(saved);
 			out
 		}
@@ -830,6 +908,16 @@ fn null(out: &*mut c_void) -> bool {
 
 fn null_char(out: &*mut c_char) -> bool {
 	out.is_null()
+}
+
+/// Whether `call` opened a file setup can read: `flags` for an `open`, or `mode` for an `fopen`.
+fn readable(call: Call, flags: c_int, mode: &[u8]) -> bool {
+	match call {
+		// O_PATH reads nothing, and O_TMPFILE (which includes O_DIRECTORY) makes an unnamed file.
+		Call::Open | Call::Openat => flags & 0o10000000 == 0 && flags & 0o20200000 != 0o20200000 && flags & 3 != O_WRONLY,
+		Call::Fopen => mode.first() == Some(&b'r') || mode.iter().take_while(|&&byte| byte != b',').any(|&byte| byte == b'+'),
+		_ => false,
+	}
 }
 
 /// The descriptor of a stream that fopen opened.
@@ -1245,6 +1333,11 @@ impl Out {
 					self.escaped(stack);
 				}
 			}
+		} else if !detail.is_empty() && [Call::Open as usize, Call::Openat as usize, Call::Fopen as usize].contains(&call) {
+			for field in detail.split(|&byte| byte == 0) {
+				self.put(b" ");
+				self.escaped(field);
+			}
 		} else if !detail.is_empty() {
 			self.put(b" ");
 			self.escaped(detail);
@@ -1269,6 +1362,9 @@ impl Out {
 
 /// Writes `inputs.<pid>` as phase, call, result, flags, subject, and optional detail per line.
 /// A possible CPU quota probe includes its caller addresses, after the mask for statx.
+/// Setup's other readable opens append, after `fopen`'s mode or an empty field, the resolved path
+/// and either the identity (device, inode, size, mtime and ctime in fixed-width hex), `path` (no
+/// regular file), `unlinked` (a regular file with no name left), `pseudo`, or `unknown`.
 /// A `window` line says the harness measured a call. A partial trace ends in `full`, which
 /// fails a measurement. The bounded `cache.<pid>` sidecar attaches descriptor or stat evidence
 /// to trace lines. It can be incomplete without affecting the count.
