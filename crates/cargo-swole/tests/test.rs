@@ -1035,6 +1035,9 @@ mod cached {
 				.env_remove("MBX_REMOTE_TOKEN")
 				.env_remove("MBX_REMOTE_TOKEN_FILE")
 				.env("MBX_REMOTE_MODE", "read-write")
+				// mbx's rustc cache keys no linker flags, so it would hand back a binary another
+				// run linked with its own checkout's rpath, which this test checks swole drops.
+				.env_remove("RUSTC_WRAPPER")
 				.output()
 				.unwrap();
 			(out.status.success(), text(&out))

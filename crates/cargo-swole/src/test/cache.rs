@@ -30,6 +30,7 @@ use std::time::{Duration, SystemTime};
 use serde_json::{Value, json};
 
 use super::libtest::Status;
+use crate::cargo::resolve;
 use crate::mbx::{ActionResult, Digest, Remote, TaskActionManifest};
 
 /// Names the scheme every key and blob below follows; a change to any of them changes it.
@@ -908,25 +909,6 @@ fn touched(path: &Path, changed: &dyn Fn(&std::fs::Metadata) -> bool) -> bool {
 		}
 	}
 	std::fs::metadata(&resolved).map_or(true, |metadata| changed(&metadata))
-}
-
-/// `path` as the filesystem resolves it: its longest existing ancestor canonicalized, with the
-/// components past it as they are.
-fn resolve(path: &Path) -> PathBuf {
-	let mut rest = Vec::new();
-	let mut existing = path;
-	loop {
-		if let Ok(canonical) = existing.canonicalize() {
-			return rest.iter().rev().fold(canonical, |path, part| path.join(part));
-		}
-		match (existing.parent(), existing.file_name()) {
-			(Some(parent), Some(name)) => {
-				rest.push(name.to_owned());
-				existing = parent;
-			}
-			_ => return path.to_owned(),
-		}
-	}
 }
 
 /// What `path` holds now, as an input records it: what [`held`] says, following symlinks, and
