@@ -170,10 +170,18 @@ fn counts_a_library_loaded_later() {
 		.output()
 		.unwrap();
 	succeeded(&out);
-	let (values, sampled) = allocs(&read(&path)["benchmarks"]["benches/late.rs::late"]["head"]);
+	let report = read(&path);
+	let side = |name: &str| report["benchmarks"][format!("benches/late.rs::{name}")]["head"].clone();
+	let (values, sampled) = allocs(&side("late"));
 	assert!(!sampled);
 	// 1000 bytes, and 16 grown to 4000: three allocations, the 16 freed as it grew.
 	assert_eq!(values[..4], [3, 1000 + 16 + 4000, 5000, 5000]);
+	// Work on the system's thread pool, whose threads no import of the benchmark's started, still
+	// makes the count a sample; and a thread still allocating as the process exits, which may
+	// hold the table's lock as the exit ends it, leaves the exit to finish.
+	for name in ["pooled", "churned"] {
+		assert!(allocs(&side(name)).1, "{name}");
+	}
 }
 
 /// The scratch benchmark: its setup loads the library `SWOLE_TEST_LATE` names, and each call
@@ -223,6 +231,43 @@ fn late(late: &mut Late) -> Blocks {
 	let mut blocks = [std::ptr::null_mut(); 2];
 	unsafe { (late.alloc)(blocks.as_mut_ptr()) };
 	Blocks(blocks, late.free)
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+	fn TrySubmitThreadpoolCallback(
+		callback: unsafe extern "system" fn(*mut c_void, *mut c_void),
+		context: *mut c_void,
+		environment: *const c_void,
+	) -> i32;
+}
+
+unsafe extern "system" fn pool(_: *mut c_void, done: *mut c_void) {
+	std::hint::black_box(vec![1u8; 100]);
+	unsafe { &*done.cast::<std::sync::atomic::AtomicBool>() }.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Work the system's thread pool runs, waited for.
+#[swole::bench]
+fn pooled() -> usize {
+	let done = std::sync::atomic::AtomicBool::new(false);
+	assert_ne!(unsafe { TrySubmitThreadpoolCallback(pool, (&raw const done).cast_mut().cast(), std::ptr::null()) }, 0);
+	while !done.load(std::sync::atomic::Ordering::Acquire) {
+		std::hint::spin_loop();
+	}
+	1
+}
+
+/// A thread that allocates until the process exits.
+fn churn() -> std::thread::JoinHandle<()> {
+	std::thread::spawn(|| loop {
+		std::hint::black_box(vec![1u8; 64]);
+	})
+}
+
+#[swole::bench(setup = churn)]
+fn churned(_churn: &mut std::thread::JoinHandle<()>) -> Vec<u8> {
+	vec![1; 10]
 }
 
 fn main() {

@@ -342,7 +342,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	let heap = crate::heap::library(false)?;
 	if heap.is_none() {
 		eprintln!(
-			"swole: no allocation counts, since swole's allocation interposer runs on x86_64 Linux, macOS, and x86_64 Windows alone"
+			"swole: no allocation counts, since swole's allocation interposer runs on x86_64 Linux, macOS, and x86_64 MSVC Windows alone"
 		);
 	}
 	let work = work(Path::new("."))?;

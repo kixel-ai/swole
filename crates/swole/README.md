@@ -266,7 +266,8 @@ calls it that many times, counting a deterministic stratified subset of up to 64
 counts cover, or a benchmark that times itself once, for that many iterations. See the
 [README](../../README.md#quick).
 
-With `SWOLE_HEAP=1`, under the allocation interposer swole preloads (or on macOS, inserts), it
+With `SWOLE_HEAP=1`, under the allocation interposer swole preloads (or on macOS, inserts, and on
+Windows, injects), it
 first allocates once through the program's global allocator to see that the interposer counts
 it, then sets the case up and calls it twice, the interposer counting only from just before the
 second call to just after it, and prints `swole allocs <allocations> <bytes> <peak bytes> <name>`

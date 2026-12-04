@@ -481,7 +481,7 @@ fn hooks() -> Result<Hooks, String> {
 /// Elsewhere swole preloads no interposer.
 #[cfg(not(any(unix, windows)))]
 fn hooks() -> Result<Hooks, String> {
-	Err(format!("{HEAP}: swole's allocation interposer is Unix's"))
+	Err(format!("{HEAP}: swole's allocation interposer is Unix's and Windows'"))
 }
 
 #[cfg(any(unix, windows))]
@@ -508,8 +508,8 @@ fn open(_: (usize, usize), _: bool) -> Result<Counters, String> {
 #[cfg(target_os = "linux")]
 use perf::Counters;
 
-/// How many threads swole's preload, or on macOS its interposer, saw the process start, when it
-/// loaded: a thread a case starts and joins within its call is gone before the case's end can list
+/// How many threads swole's preload, on macOS its interposer, or on Windows its injected library,
+/// saw the process start, when it loaded: a thread a case starts and joins within its call is gone before the case's end can list
 /// it.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn started() -> Option<u64> {
@@ -1102,11 +1102,12 @@ pub mod __private {
 
 	impl Watching {
 		/// Checks `/proc/self/task` once initially, and again only when no preload is active or
-		/// when `swole_threads_started()` changed since the last scan.
+		/// when `swole_threads_started()` changed since the last scan; on Windows, every time,
+		/// since the loader starts threads of its own that no library is told of.
 		#[inline(always)]
 		fn check_threads(&mut self) -> Option<u64> {
 			let now = crate::started();
-			if !self.checked || now.is_none() || now != self.last_started {
+			if !self.checked || now.is_none() || now != self.last_started || cfg!(windows) {
 				self.look();
 				self.checked = true;
 				self.last_started = now;

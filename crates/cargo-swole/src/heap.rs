@@ -74,11 +74,11 @@ impl Allocs {
 }
 
 /// The interposer for a pass beside a count, with its randomness and clock when `shimmed`, or
-/// beside a time, without them; `None` where swole has none to load: macOS and Windows have only a
-/// time's.
+/// beside a time, without them; `None` where swole has none to load: macOS and x86_64 MSVC Windows
+/// have only a time's, which build.rs builds.
 pub fn library(shimmed: bool) -> Result<Option<PathBuf>, String> {
 	let built = cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))
-		|| (cfg!(target_os = "macos") || cfg!(all(windows, target_arch = "x86_64"))) && !shimmed;
+		|| (cfg!(target_os = "macos") || cfg!(all(target_arch = "x86_64", target_env = "msvc", windows))) && !shimmed;
 	built.then(|| crate::preload::heap(shimmed)).transpose()
 }
 

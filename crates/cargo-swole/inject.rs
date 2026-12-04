@@ -1,9 +1,9 @@
 //! The library swole injects into a Windows benchmark process for `bench`'s allocation pass, before
 //! the process runs: it counts heap allocations as `allocs.rs` does, and the threads the process
 //! starts, which the harness reads around each call. It rewrites the `HeapAlloc`, `HeapReAlloc`,
-//! `HeapFree`, and `CreateThread` entries of every module's import and delay-load tables, each
-//! loaded module's as it loads and every later one's as the loader reports it, while this
-//! library's own imports reach the originals.
+//! and `HeapFree` entries of every module's import and delay-load tables, each loaded module's as
+//! it loads and every later one's as the loader reports it, while this library's own imports reach
+//! the originals.
 //!
 //! Built by build.rs as a `no_std` cdylib for x86_64 Windows, linked by the toolchain's lld with
 //! `raw-dylib` imports, so it needs no MSVC linker or import library and builds from any host.
@@ -24,14 +24,6 @@ unsafe extern "system" {
 	fn HeapAlloc(heap: Handle, flags: u32, size: usize) -> *mut c_void;
 	fn HeapReAlloc(heap: Handle, flags: u32, ptr: *mut c_void, size: usize) -> *mut c_void;
 	fn HeapFree(heap: Handle, flags: u32, ptr: *mut c_void) -> i32;
-	fn CreateThread(
-		attributes: *const c_void,
-		stack: usize,
-		start: *const c_void,
-		parameter: *mut c_void,
-		flags: u32,
-		id: *mut u32,
-	) -> Handle;
 	fn VirtualProtect(at: *const c_void, len: usize, protect: u32, old: *mut u32) -> i32;
 	fn GetStdHandle(which: u32) -> Handle;
 	fn WriteFile(file: Handle, buf: *const u8, len: u32, written: *mut u32, overlapped: *mut c_void) -> i32;
@@ -47,6 +39,7 @@ unsafe extern "system" {
 		context: *mut c_void,
 		cookie: *mut *mut c_void,
 	) -> i32;
+	fn RtlDllShutdownInProgress() -> u8;
 }
 
 #[panic_handler]
@@ -84,16 +77,30 @@ fn say(line: &[u8]) {
 
 // The replacements, which forward each call to this library's own import of the original.
 
+/// Whether the process is exiting, so the replacements forward each call alone: the exit ended
+/// every other thread wherever it was, maybe holding the table's lock, before the exiting one
+/// runs each module's teardown, which frees.
+fn exiting() -> bool {
+	// SAFETY: takes nothing, and reads only the loader's state.
+	unsafe { RtlDllShutdownInProgress() != 0 }
+}
+
 unsafe extern "system" fn counted_alloc(heap: Handle, flags: u32, size: usize) -> *mut c_void {
 	// SAFETY: the caller's arguments, as it passed them.
 	let ptr = unsafe { HeapAlloc(heap, flags, size) };
-	allocated(ptr, size);
+	if !exiting() {
+		allocated(ptr, size);
+	}
 	ptr
 }
 
 /// A `HeapReAlloc` counts as freeing the old block and allocating the new, as Rust's
 /// `GlobalAlloc::realloc` replaces one layout with another.
 unsafe extern "system" fn counted_realloc(heap: Handle, flags: u32, ptr: *mut c_void, size: usize) -> *mut c_void {
+	if exiting() {
+		// SAFETY: the caller's arguments, as it passed them.
+		return unsafe { HeapReAlloc(heap, flags, ptr, size) };
+	}
 	// Out of the table first, since once the heap frees it another thread may take its address,
 	// but live until the call returns.
 	let old = resizing(ptr);
@@ -105,47 +112,32 @@ unsafe extern "system" fn counted_realloc(heap: Handle, flags: u32, ptr: *mut c_
 }
 
 unsafe extern "system" fn counted_free(heap: Handle, flags: u32, ptr: *mut c_void) -> i32 {
-	freed(ptr);
+	if !exiting() {
+		freed(ptr);
+	}
 	// SAFETY: the caller's arguments, as it passed them.
 	unsafe { HeapFree(heap, flags, ptr) }
 }
 
 // Threads: how many the process has started, which the harness reads around each case's call, so
 // a thread the call starts and joins, gone by the call's end, still marks the case as one other
-// threads ran beside. Counted where a module starts one, as `std::thread` does, rather than on
-// each thread's attach, which the system's thread pool and the injecting thread also make.
+// threads ran beside. Counted as each new thread attaches to this library, which the thread that
+// injected it, there before it loaded, never does.
 
 static STARTED: AtomicU64 = AtomicU64::new(0);
 
-/// How many threads `CreateThread` has started in this process.
+/// How many threads the process has started since this library loaded.
 #[unsafe(no_mangle)]
 pub extern "C" fn swole_threads_started() -> u64 {
 	STARTED.load(Relaxed)
 }
 
-unsafe extern "system" fn counted_create_thread(
-	attributes: *const c_void,
-	stack: usize,
-	start: *const c_void,
-	parameter: *mut c_void,
-	flags: u32,
-	id: *mut u32,
-) -> Handle {
-	// SAFETY: the caller's arguments, passed on.
-	let made = unsafe { CreateThread(attributes, stack, start, parameter, flags, id) };
-	if !made.is_null() {
-		STARTED.fetch_add(1, Relaxed);
-	}
-	made
-}
-
 /// The replacement of the import `name`, NUL-terminated, if this library replaces it.
 fn replacement(name: *const u8) -> Option<*const c_void> {
-	let replacements: [(&[u8], *const c_void); 4] = [
+	let replacements: [(&[u8], *const c_void); 3] = [
 		(b"HeapAlloc\0", counted_alloc as *const c_void),
 		(b"HeapReAlloc\0", counted_realloc as *const c_void),
 		(b"HeapFree\0", counted_free as *const c_void),
-		(b"CreateThread\0", counted_create_thread as *const c_void),
 	];
 	replacements
 		.into_iter()
@@ -172,8 +164,7 @@ fn starts(name: *const u8, wanted: &[u8], fold: bool) -> Option<bool> {
 	Some(false)
 }
 
-/// Whether the module `dll`, NUL-terminated, is one whose heap and thread functions are the
-/// system's: kernel32, KernelBase, or an API set of the core's, which resolve to them.
+/// Whether the module `dll`, NUL-terminated, is one whose heap functions are the system's: kernel32, KernelBase, or an API set of the core's, which resolve to them.
 fn system(dll: *const u8) -> bool {
 	starts(dll, b"kernel32.dll\0", true).is_some()
 		|| starts(dll, b"kernelbase.dll\0", true).is_some()
@@ -315,23 +306,31 @@ unsafe extern "system" fn loaded(reason: u32, data: *const Loaded, _: *mut c_voi
 /// This library's base, which it never rewrites.
 static OWN: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
-/// Rewrites every loaded module's imports, then has the loader report each one it loads later.
-/// DllMain's, under the loader's lock, so it allocates nothing and loads no library.
+/// Has the loader report each module it loads from now on, then rewrites every loaded module's
+/// imports; and counts each thread that starts. DllMain's, under the loader's lock, so it
+/// allocates nothing and loads no library.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllMain(module: Handle, reason: u32, _: *mut c_void) -> i32 {
-	// DLL_PROCESS_ATTACH.
-	if reason != 1 {
-		return 1;
+	match reason {
+		// DLL_PROCESS_ATTACH.
+		1 => {}
+		// DLL_THREAD_ATTACH.
+		2 => {
+			STARTED.fetch_add(1, Relaxed);
+			return 1;
+		}
+		_ => return 1,
 	}
 	OWN.store(module, Relaxed);
-	// SAFETY: the loader's lock, which this entry runs under, keeps its list of modules still.
-	unsafe { modules(|base| patch(base)) };
 	let mut cookie = core::ptr::null_mut();
-	// SAFETY: a callback that lives as long as this library, which is never unloaded.
+	// SAFETY: a callback that lives as long as this library, which is never unloaded once it
+	// rewrote a module's imports; and so first, since a library that fails to load is unloaded.
 	if unsafe { LdrRegisterDllNotification(0, loaded, core::ptr::null_mut(), &mut cookie) } < 0 {
 		say(b"swole heap: cannot learn of the modules a process loads later\n\0");
 		return 0;
 	}
+	// SAFETY: the loader's lock, which this entry runs under, keeps its list of modules still.
+	unsafe { modules(|base| patch(base)) };
 	1
 }
 

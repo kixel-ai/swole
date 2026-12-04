@@ -989,10 +989,10 @@ the pass's process suspended and injects a library, with a thread of its own tha
 module's import and delay-load tables, kernel32's or an API set's, and of every module the process
 loads later as the loader reports it, which Rust's allocator and the C runtime's `malloc` reach; a
 library that does not load fails the pass. A heap call that passes through none of those entries,
-as `LocalAlloc` or a direct call of ntdll's `RtlAllocateHeap` does, goes uncounted. It counts the
-threads the process starts through `CreateThread` the same way, so a thread a call starts and joins
-still marks it, while the injecting thread, which the benchmark never started, does not. Elsewhere,
-a run has no allocation counts, and says so.
+as `LocalAlloc` or a direct call of ntdll's `RtlAllocateHeap` does, goes uncounted, and a private
+heap's `HeapDestroy` frees none of its blocks from the counts. The library also counts each thread
+that starts once it loaded, so a thread a call starts and joins still marks it, while the injecting
+thread, there before it loaded, does not. Elsewhere, a run has no allocation counts, and says so.
 
 A call no other thread ran beside, as the harness [watches](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#how-it-runs),
 counts exactly, the same on every run, but for one whose allocations follow an input the host

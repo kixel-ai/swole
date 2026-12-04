@@ -111,7 +111,14 @@ fn write(name: &str, library: &[u8]) -> Result<PathBuf, String> {
 	// Written aside, then renamed, so a run beside this one never loads a partial library.
 	let partial = path.with_extension(format!("{extension}.{}", std::process::id()));
 	std::fs::write(&partial, library).map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
-	std::fs::rename(&partial, &path).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+	if let Err(e) = std::fs::rename(&partial, &path) {
+		let _ = std::fs::remove_file(&partial);
+		// Windows refuses to replace a library a process has loaded, as a run beside this one that
+		// wrote the same bytes first may have.
+		if !std::fs::read(&path).is_ok_and(|bytes| bytes == library) {
+			return Err(format!("cannot write {}: {e}", path.display()));
+		}
+	}
 	Ok(path)
 }
 

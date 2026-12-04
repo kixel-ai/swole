@@ -27,7 +27,7 @@ pub struct Counted {
 
 #[cfg(target_os = "linux")]
 const RTLD_DEFAULT: *mut c_void = std::ptr::null_mut();
-#[cfg(target_os = "macos")]
+#[cfg(all(unix, not(target_os = "linux")))]
 const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
 
 #[cfg(unix)]

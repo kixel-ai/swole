@@ -177,6 +177,7 @@ mod tests {
 
 	/// A library that does not load fails the pass and ends the process it was for; the one swole
 	/// ships loads, and the process runs to its end.
+	#[cfg(target_env = "msvc")]
 	#[test]
 	fn a_library_that_does_not_load_fails_the_pass() {
 		let dir = std::env::temp_dir().join(format!("swole-inject-{}", std::process::id()));
