@@ -68,8 +68,12 @@ fn digest(bytes: &[u8]) -> String {
 
 /// The hash of the file at `path`'s contents, read a block at a time.
 fn hash_file(path: &Path) -> std::io::Result<String> {
+	hash_contents(&mut std::fs::File::open(path)?)
+}
+
+/// Streams a digest from the descriptor whose identity the caller verified.
+pub(crate) fn hash_contents(file: &mut std::fs::File) -> std::io::Result<String> {
 	use std::io::Read;
-	let mut file = std::fs::File::open(path)?;
 	let mut hash = Digest::new();
 	let mut block = vec![0u8; 1 << 16];
 	loop {
@@ -320,11 +324,13 @@ impl Reuse {
 			);
 			launcher = Some(valgrind);
 		}
-		// sched_getaffinity is no read the trace sees, and sim's fingerprint holds no CPU count.
-		common.insert(
-			"CPUs".to_owned(),
-			std::thread::available_parallelism().map_or(0, usize::from).to_string(),
-		);
+		// sched_getaffinity is no read the trace sees. sim pins each count to one CPU, which its
+		// preload checks, so a host of any count shares its results.
+		let cpus = match counter.mode() {
+			crate::Mode::Sim => 1,
+			_ => std::thread::available_parallelism().map_or(0, usize::from),
+		};
+		common.insert("CPUs".to_owned(), cpus.to_string());
 		// Reuse is an optimization: a directory it cannot keep records in is a run that measures.
 		let dir = crate::cache()?.join("results");
 		if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -384,7 +390,7 @@ impl Reuse {
 	}
 
 	/// The record of `job`'s benchmark if it holds, or the plan for a fresh measure.
-	pub(crate) fn lookup(&self, job: &Job, preload: &Path) -> Result<Lookup, String> {
+	pub(crate) fn lookup(&self, job: &Job, preload: &Path, dir: &Path) -> Result<Lookup, String> {
 		let Some(name) = job.expect.as_ref().filter(|_| !job.codspeed) else {
 			return Ok(Lookup::Skip);
 		};
@@ -453,7 +459,8 @@ impl Reuse {
 			parts,
 			env,
 		};
-		let why = match self.check(&plan.file, &plan)? {
+		let outside = job.input_roots(dir);
+		let why = match self.check(&plan.file, &plan, &outside)? {
 			Ok(found) => return Ok(Lookup::Hit(Box::new(found))),
 			Err(why) => why,
 		};
@@ -461,7 +468,7 @@ impl Reuse {
 		let Some(peer) = self.peer else {
 			return Ok(Lookup::Fresh(why, Some(plan)));
 		};
-		match self.check(&record(peer), &plan)? {
+		match self.check(&record(peer), &plan, &outside)? {
 			Ok(found) => Ok(Lookup::Hit(Box::new(found))),
 			// What moved since the other side counted says more than that this side never did.
 			Err(peer) if why == MISSING && peer != MISSING => Ok(Lookup::Fresh(
@@ -474,7 +481,7 @@ impl Reuse {
 
 	/// The result the record at `file` holds if everything it depended on still matches `plan`, or
 	/// why not.
-	fn check(&self, file: &Path, plan: &Plan) -> Result<Result<Found, String>, String> {
+	fn check(&self, file: &Path, plan: &Plan, outside: &inputs::Roots<'_>) -> Result<Result<Found, String>, String> {
 		let text = match std::fs::read_to_string(file) {
 			Ok(text) => text,
 			Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -535,6 +542,16 @@ impl Reuse {
 			}
 		}
 		let found = decode(&record["found"]).map_err(|why| format!("{}: {why}; delete it", file.display()))?;
+		// An open's file is checked against the open that recorded it, whichever side's record it is.
+		if let Some(opened) = found
+			.inputs
+			.opened
+			.values()
+			.flatten()
+			.find(|open| !open.current(open.hashes(outside)))
+		{
+			return Ok(Err(format!("a setup open changed: {}", opened.line)));
+		}
 		Ok(Ok(found))
 	}
 
@@ -603,6 +620,13 @@ impl Reuse {
 		let mut pinned_cgroup = !trace.cgroup_callers.is_empty() && !rust_quota(&trace.cgroup_callers);
 		let mut files = Vec::new();
 		for line in &trace.files {
+			if trace
+				.opened
+				.get(line)
+				.is_some_and(|opens| opens.iter().any(|open| open.skip_reuse()))
+			{
+				return Err(format!("{line} reads a pseudo-filesystem"));
+			}
 			let entry = Entry::parse(line).ok_or(format!("it read a path swole cannot parse: {line}"))?;
 			let evidence = trace
 				.evidence
@@ -1382,6 +1406,7 @@ fn encode(found: &Found) -> Result<Value, String> {
 		"env": values(&trace.env),
 		"first": values(&trace.first),
 		"files": trace.files,
+		"opens": trace.opened.values().flatten().map(|opened| &opened.line).collect::<Vec<_>>(),
 	}))
 }
 
@@ -1438,6 +1463,16 @@ fn decode(value: &Value) -> Result<Found, String> {
 		},
 	};
 	let files: BTreeSet<String> = serde_json::from_value(value["files"].clone()).map_err(|_| bad("file list"))?;
+	let lines: Vec<String> = serde_json::from_value(value["opens"].clone()).map_err(|_| bad("open list"))?;
+	let mut trace = inputs::Trace::default();
+	trace.parse(
+		&lines
+			.into_iter()
+			.chain(["end".to_owned()])
+			.collect::<Vec<_>>()
+			.join("\n"),
+		None,
+	)?;
 	Ok(Found {
 		name: value["name"].as_str().ok_or_else(|| bad("name"))?.to_owned(),
 		count: value["count"].as_u64().ok_or_else(|| bad("count"))?,
@@ -1453,6 +1488,7 @@ fn decode(value: &Value) -> Result<Found, String> {
 			env: values(&value["env"])?,
 			first: values(&value["first"])?,
 			files,
+			opened: trace.opened,
 			evidence: BTreeMap::new(),
 			cache_partial: false,
 			quota_callers: BTreeMap::new(),
@@ -1693,6 +1729,7 @@ mod tests {
 				env: BTreeMap::from([("A".to_owned(), BTreeSet::from([None, Some("x".to_owned())]))]),
 				first: BTreeMap::from([("A".to_owned(), BTreeSet::from([None]))]),
 				files: BTreeSet::from(["stat 0 /etc".to_owned()]),
+				opened: BTreeMap::new(),
 				evidence: BTreeMap::new(),
 				cache_partial: false,
 				quota_callers: BTreeMap::new(),
