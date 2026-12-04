@@ -543,9 +543,7 @@ struct Launch {
 }
 
 impl Launch {
-	/// Links or copies `target` as `name`. A copy is written by a `cp` of its own: were swole to
-	/// hold its writable descriptor, a process another of swole's threads forked meanwhile would
-	/// keep it until that process execs, failing any exec of the copy with `ETXTBSY`.
+	/// Links or copies `target` as `name`.
 	#[cfg(unix)]
 	fn new(target: &Path, name: &OsStr) -> Result<Self, String> {
 		use std::os::unix::fs::DirBuilderExt;
@@ -574,22 +572,7 @@ impl Launch {
 						std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::PermissionDenied
 					) =>
 				{
-					let copy = Command::new("cp")
-						.arg("--")
-						.arg(target)
-						.arg(&launch.path)
-						.stdin(std::process::Stdio::null())
-						.output()
-						.map_err(|e| format!("cannot run cp: {e}"))?;
-					if !copy.status.success() {
-						return Err(format!(
-							"cannot copy {} to {} ({}): {}",
-							target.display(),
-							launch.path.display(),
-							copy.status,
-							String::from_utf8_lossy(&copy.stderr).trim()
-						));
-					}
+					copy(target, &launch.path)?;
 				}
 				Err(e) => {
 					return Err(format!(
@@ -609,6 +592,30 @@ impl Drop for Launch {
 		let _ = std::fs::remove_file(&self.path);
 		let _ = std::fs::remove_dir(&self.dir);
 	}
+}
+
+/// Copies the executable `from` to `to` with a `cp` of its own: were swole to hold the copy's
+/// writable descriptor, a process another of swole's threads forked meanwhile would keep it until
+/// that process execs, failing any exec of the copy with `ETXTBSY`.
+#[cfg(unix)]
+pub(crate) fn copy(from: &Path, to: &Path) -> Result<(), String> {
+	let out = Command::new("cp")
+		.arg("--")
+		.arg(from)
+		.arg(to)
+		.stdin(std::process::Stdio::null())
+		.output()
+		.map_err(|e| format!("cannot run cp: {e}"))?;
+	if !out.status.success() {
+		return Err(format!(
+			"cannot copy {} to {} ({}): {}",
+			from.display(),
+			to.display(),
+			out.status,
+			String::from_utf8_lossy(&out.stderr).trim()
+		));
+	}
+	Ok(())
 }
 
 /// The [`Launch`] of each executable a round of `sim` jobs runs, all made before any job starts.
