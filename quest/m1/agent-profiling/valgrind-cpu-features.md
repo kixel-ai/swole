@@ -27,4 +27,3 @@ Implementation guidance:
 ## Related
 
 - [Add swole doctor and structured degraded-host hints](/quest/m1/agent-profiling/doctor.md) - surfaces hidden CPU features in host readiness check
-- [Fix alloc-site mismatches and collect allocation histograms](/quest/m1/agent-profiling/alloc-sites-and-histograms.md) - native-vs-Valgrind CPUID divergence can also skew allocation counts

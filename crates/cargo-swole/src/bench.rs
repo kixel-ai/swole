@@ -338,6 +338,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	let mut times = BTreeMap::new();
 	// Each benchmark's other measures, by side: the base's, then the head's.
 	let mut details: [BTreeMap<String, Vec<Measure>>; 2] = Default::default();
+	let mut alloc_profiles: [BTreeMap<String, crate::heap::Profile>; 2] = Default::default();
 	// The size of the code each benchmark's executable holds, by side, which `--report` records.
 	let mut texts: [BTreeMap<String, u64>; 2] = Default::default();
 	let mut sizes: [crate::inspect::Texts; 2] = Default::default();
@@ -552,14 +553,16 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 					}
 				};
 				if let Some(heap) = &heap
-					&& let crate::heap::Allocs::Counted(allocs) = crate::heap::measure(
+					&& let crate::heap::Allocs::Counted {
+						measures: allocs,
+						profile,
+					} = crate::heap::measure(
 						job,
 						crate::heap::Pass {
 							library: heap,
 							padded: false,
-							linked: false,
+							valgrind: false,
 							cpus: cpus.as_deref().or(perf.map(|perf| &perf.pmu.cpus[..])),
-							one_cpu: false,
 						},
 						declared[i],
 						&dir.join(side.name()),
@@ -568,6 +571,9 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 					.allocs
 				{
 					measures.extend(allocs);
+					if let Some(profile) = profile {
+						alloc_profiles[i].insert(name.clone(), profile);
+					}
 				}
 				if let Some(used) = &used[i] {
 					if perf::Usage::left_out_minor_faults(used) {
@@ -612,6 +618,9 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 				threaded.remove(&name);
 				every.remove(&name);
 				for side in &mut details {
+					side.remove(&name);
+				}
+				for side in &mut alloc_profiles {
 					side.remove(&name);
 				}
 				changes.remove(&name);
@@ -745,12 +754,16 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		eprintln!("swole: wrote {}", out.display());
 	}
 	if let Some(path) = &options.report {
+		let profiles = BenchProfiles {
+			functions: &profiles,
+			allocations: &alloc_profiles,
+		};
 		report(
 			&times,
 			&details,
 			&texts,
 			&seen,
-			&profiles,
+			profiles,
 			[(&base_host, &base_native), (&head_host, &head_native)],
 			sha,
 		)
@@ -1788,8 +1801,7 @@ fn report(
 	texts: &[BTreeMap<String, u64>; 2],
 	// Whether another thread ran beside each benchmark, where that is known.
 	seen: &BTreeMap<String, bool>,
-	// Each changed benchmark's profile, by side.
-	profiles: &BTreeMap<String, [crate::profile::Profile; 2]>,
+	profiles: BenchProfiles<'_>,
 	// Each side's fingerprint and the host that describes it.
 	[(base_host, base_native), (head_host, head_native)]: [(&str, &Native); 2],
 	base: Option<&str>,
@@ -1802,7 +1814,11 @@ fn report(
 			let Some(time) = time else { continue };
 			let mut measures = vec![Measure::new("time", time.nanos, UNIT)];
 			measures.extend(details[i].get(name).cloned().unwrap_or_default());
-			entry.insert(side.to_owned(), metrics::side(&measures));
+			let mut measures = metrics::side(&measures);
+			if let Some(profile) = profiles.allocations[i].get(name) {
+				profile.report(&mut measures);
+			}
+			entry.insert(side.to_owned(), measures.into());
 			timers.insert(side.to_owned(), time.timer.name().into());
 		}
 		entry.insert("timers".to_owned(), timers.into());
@@ -1812,7 +1828,7 @@ fn report(
 		if let Some(&threaded) = seen.get(name) {
 			entry.insert("threaded".to_owned(), threaded.into());
 		}
-		if let Some([base, head]) = profiles.get(name) {
+		if let Some([base, head]) = profiles.functions.get(name) {
 			entry.insert(
 				"functions".to_owned(),
 				serde_json::json!({
@@ -1848,6 +1864,11 @@ fn report(
 		benchmarks,
 		scaling,
 	)
+}
+
+struct BenchProfiles<'a> {
+	functions: &'a BTreeMap<String, [crate::profile::Profile; 2]>,
+	allocations: &'a [BTreeMap<String, crate::heap::Profile>; 2],
 }
 
 /// Each side's measures with its wall-clock time, which a sweep's scaling fits beside them.

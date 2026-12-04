@@ -466,7 +466,8 @@ fn counts_allocations_as_a_global_allocator_does() {
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
 	let file = "crates/swole/benches/allocs.rs::";
-	let side = |name: &str| report["benchmarks"][format!("{file}{name}")]["head"].clone();
+	let row = |name: &str| &report["benchmarks"][format!("{file}{name}")];
+	let side = |name: &str| row(name)["head"].clone();
 	for name in ["vec", "boxes", "string", "aligned", "grown", "dropped", "warmed"] {
 		let counted: Vec<i64> = std::fs::read_to_string(dir.join(name))
 			.unwrap()
@@ -477,9 +478,12 @@ fn counts_allocations_as_a_global_allocator_does() {
 		assert!(!sampled, "{name}");
 		assert_eq!(
 			&values[..4],
-			counted,
+			&counted[..4],
 			"{name}: the interposer against the global allocator"
 		);
+		if matches!(name, "vec" | "string" | "grown") {
+			assert_eq!(side(name)["realloc_moved_count"]["value"], counted[4], "{name}");
+		}
 	}
 	// The setup's vector the call regrows keeps only its growth, 64 u64s to 128, and the input
 	// the call drops leaves it holding less than before.
@@ -518,8 +522,59 @@ fn counts_allocations_as_a_global_allocator_does() {
 	let string = &report["benchmarks"][format!("{file}string")]["alloc_sites"]["head"][0];
 	assert_eq!(string["calling"], "alloc::fmt::format::format_inner", "{string}");
 	assert_eq!(string["allocations"], 200, "{string}");
+	let matched = |name: &str| {
+		let sites = row(name)["alloc_sites"]["head"]
+			.as_array()
+			.unwrap_or_else(|| panic!("{name}: {}", row(name)));
+		sites
+			.iter()
+			.map(|site| site["allocations"].as_u64().unwrap())
+			.sum::<u64>()
+	};
+	assert_eq!(
+		matched("dispatched"),
+		side("dispatched")["alloc_count"]["value"].as_u64().unwrap()
+	);
+	assert_eq!(matched("zero_resize"), 2);
+	let zero = side("zero_resize");
+	assert_eq!(zero["retained_bytes"]["value"], 0);
+	assert_eq!(zero["realloc_growth_count"]["value"], 1);
+	assert_eq!(zero["alloc_size_histogram"]["buckets"][0]["count"], 1);
+	assert_eq!(zero["alloc_size_histogram"]["buckets"][1]["count"], 1);
+	let failed = row("failed_resize");
+	assert!(failed.get("alloc_sites").is_none(), "{failed}");
+	assert_eq!(failed["head"]["realloc_growth_count"]["value"], 0);
+	let unmatched = &failed["unmatched_alloc_sites"]["head"];
+	assert_eq!(unmatched["callgrind_calls"], 2);
+	assert_eq!(unmatched["alloc_count"], 1);
+	assert_eq!(unmatched["unmatched_calls"], 1);
+	let candidate_calls: u64 = unmatched["sites"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|site| site["calls"].as_u64().unwrap())
+		.sum();
+	assert_eq!(candidate_calls, 2);
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	assert!(
+		stderr.contains("failed_resize: Callgrind saw 2 allocation calls, but the heap pass counted 1"),
+		"{stderr}"
+	);
 	for name in ["spawned", "beside", "after"] {
 		assert!(allocs(&side(name)).1, "{name}");
+	}
+	for name in ["vec", "aligned", "grown", "beside"] {
+		let head = side(name);
+		let (counts, sampled) = allocs(&head);
+		let histogram = &head["alloc_size_histogram"];
+		assert_eq!(histogram["sampled"], sampled, "{name}");
+		let total: u64 = histogram["buckets"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|bin| bin["count"].as_u64().unwrap())
+			.sum();
+		assert_eq!(total, counts[0] as u64, "{name}");
 	}
 	// The CLI marks a sampled measure, and metrics.json holds each, with its spread when sampled.
 	let table = String::from_utf8_lossy(&out.stdout);

@@ -246,8 +246,7 @@ struct Reader {
 	callee: Option<String>,
 	/// The object of each function as Callgrind names it, its callers included.
 	declared: BTreeMap<String, String>,
-	/// How many times each function calls each of glibc's allocating functions, by its name with
-	/// its callers, and the caller's.
+	/// How often each function calls a glibc allocation entry, including realloc's zero-size free.
 	allocating: BTreeMap<(String, String), u64>,
 	functions: Functions,
 	/// Why the part's lines did not read, reported only if the part measures a benchmark, since
@@ -285,7 +284,7 @@ impl Reader {
 			// An allocating function is a function of its own to Callgrind for each of its callers'
 			// stacks, `malloc'caller'caller`, and a recursion level for each level, `name'2`.
 			let name = match name.split_once('\'') {
-				Some((base, _)) if sites::ENTRIES.contains(&base) => base.to_owned(),
+				Some((base, _)) if sites::separated(base) => base.to_owned(),
 				_ => level(&name).to_owned(),
 			};
 			self.current = Some(Function {
@@ -314,10 +313,11 @@ impl Reader {
 				.callee
 				.take()
 				.ok_or_else(|| format!("{what} has a call without a callee: {line}"))?;
-			if sites::ENTRIES.contains(&callee.split('\'').next().unwrap_or_default()) {
-				let Some(caller) = &self.current else {
-					return Err(format!("{what} has a call before any function: {line}"));
-				};
+			let Some(caller) = &self.current else {
+				return Err(format!("{what} has a call before any function: {line}"));
+			};
+			let entry = callee.split('\'').next().unwrap_or_default();
+			if sites::ENTRIES.contains(&entry) || sites::resize_free(entry, &caller.name, &caller.object) {
 				let count = rest
 					.split_whitespace()
 					.next()
@@ -409,10 +409,7 @@ impl Reader {
 			.names
 			.iter()
 			.map(String::as_str)
-			.filter(|name| {
-				name.split_once('\'')
-					.is_none_or(|(base, _)| !sites::ENTRIES.contains(&base))
-			})
+			.filter(|name| name.split_once('\'').is_none_or(|(base, _)| !sites::separated(base)))
 			.collect();
 		let objects: BTreeMap<&str, &str> = self
 			.functions
@@ -421,23 +418,27 @@ impl Reader {
 			.collect();
 		let frame = |name: &str| Frame::new(name, objects.get(name).copied().unwrap_or_default());
 		let mut stacks = Stacks::new();
+		let mut zero_resizes = Stacks::new();
 		for ((callee, caller), &calls) in &self.allocating {
 			let (entry, context) = callee.split_once('\'').unwrap_or((callee, ""));
-			if !self
-				.declared
-				.get(callee)
-				.is_some_and(|object| sites::entry(entry, object))
-			{
+			let Some(object) = self.declared.get(callee) else {
 				continue;
-			}
-			let mut chain = vec![entry];
+			};
+			let mut stack = vec![Frame::new(entry, object)];
 			// Without its callers' stack, its caller alone.
 			if context.is_empty() {
-				chain.push(caller);
+				stack.push(frame(caller));
 			} else {
-				chain.extend(callers(context, &known));
+				stack.extend(callers(context, &known).into_iter().map(frame));
 			}
-			let stack: Vec<Frame> = chain.into_iter().map(frame).collect();
+			if !sites::entry(entry, object) {
+				if let Some(resize) = sites::zero_resize(&stack)
+					&& resize.len() > 1
+				{
+					*zero_resizes.entry(resize.to_vec()).or_default() += calls;
+				}
+				continue;
+			}
 			// A call one allocating function makes to another, as through glibc's helpers between
 			// them, is the outer call's allocation.
 			if stack[1..]
@@ -449,6 +450,16 @@ impl Reader {
 			}
 			*stacks.entry(stack).or_default() += calls;
 		}
+		// In glibc realloc's zero-size branch, the direct free releases the block and
+		// realloc returns NULL. Subtract only frees we can tie to the same caller stack.
+		for (stack, freed) in zero_resizes {
+			if let Some(calls) = stacks.get_mut(&stack)
+				&& let Some(left) = calls.checked_sub(freed)
+			{
+				*calls = left;
+			}
+		}
+		stacks.retain(|_, &mut calls| calls != 0);
 		stacks
 	}
 }

@@ -960,6 +960,14 @@ counts can move them, and the hash of [what the benchmark reads](#what-a-benchma
 reads any, beside the headline for each benchmark that has them, a sampled one's with its `lower_value` and `upper_value`.
 `--report` marks each as the allocation pass's (`"pass":"allocation"`) and says whether it is
 `sampled`, and adds `alloc_churn`, the bytes a call allocated for each byte of its peak.
+The allocation pass also reports `alloc_size_histogram`, `realloc_growth_count`, and
+`realloc_moved_count` when the harness supports them. Each successful allocation or resize
+contributes its requested size to one bucket, with inclusive upper bounds of 16, 64, 256, 1024,
+4096, and 65536 bytes, and a final bucket with `max_bytes: null`. Growth counts successful
+resizes of tracked blocks to a larger requested size. Moves count successful resizes that
+return a different address for a non-null input. Sampled profiles come from one window whose
+allocation count is the median. In `sim` the heap pass runs under Valgrind so it uses
+the same guest CPU features as the instruction count.
 
 ### Sites
 
@@ -971,12 +979,14 @@ glibc, and Rust's standard library, whose generic helpers count as the code that
 the function it called toward the allocator: `` `a::fill` → `<alloc::raw_vec::RawVec<u64>>::grow_one` ``.
 A `#[global_allocator]`'s own code, under Rust's allocation shim, counts as the allocator's. A call
 one allocating function makes to another, as `realloc` of no block makes to `malloc`, is the outer
-call's allocation, so the sites partition the allocations as the allocation pass counts them. For a
-call no other thread ran beside, a benchmark whose sites do not add up to its `alloc_count`, as one
-whose allocation failed, which Callgrind sees as a call and the pass does not count, names no
-sites, and swole says so on stderr; its counts stand. A sampled benchmark's sites are its first
-run's. `--report` writes every site of each side under the
-benchmark's `alloc_sites`, the most allocations first (`function`, `calling`, `allocations`), and a
+call's allocation. A direct call from glibc's `realloc` to its `free` identifies a resize to zero,
+which only releases the old block.
+`--report` writes the sites that partition each side's exact `alloc_count` under `alloc_sites`,
+the most allocations first (`function`, `calling`, `allocations`). If a call fails to allocate,
+or the counts otherwise differ, swole warns on stderr and writes the Callgrind sites to
+`unmatched_alloc_sites` with `callgrind_calls`, `alloc_count`, and their absolute difference
+`unmatched_calls`. Sampled benchmarks also put the first Callgrind run's sites there and mark
+them `sampled`. A
 `<base>` compare prints, below the functions behind each change, the three to five sites whose
 allocations moved a benchmark's most its way, as it picks [functions](#compare). Sites count calls,
 not bytes, since Callgrind sees no call's arguments.

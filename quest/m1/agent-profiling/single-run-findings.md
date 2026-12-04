@@ -17,10 +17,6 @@ Implementation guidance:
 - Respect sampled spreads in the correct direction: for above-threshold findings (high MPKI, churn, waits), require the lower bound to exceed the threshold; for below-threshold findings (such as `CPUs busy < 0.9` or low IPC), require the upper bound to be below the threshold. Keep thresholds well-documented and unit-tested.
 - Keep `sim` counts, fingerprints, and `metrics.json` unchanged.
 
-## Required
-
-- [Fix alloc-site mismatches and collect allocation histograms](/quest/m1/agent-profiling/alloc-sites-and-histograms.md) - provides tiny-alloc size buckets and `realloc` move counts
-
 ## Related
 
 - [Emit hot functions and callers in standalone sim reports](/quest/m1/agent-profiling/sim-hot-functions.md) - displays findings alongside top hot functions

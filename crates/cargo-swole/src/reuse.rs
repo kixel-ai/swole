@@ -1380,7 +1380,12 @@ fn encode(found: &Found) -> Result<Value, String> {
 		.collect();
 	let allocs = match &found.allocs {
 		None => Value::Null,
-		Some(heap::Allocs::Counted(counted)) => json!({ "counted": measures(counted)? }),
+		Some(heap::Allocs::Counted {
+			measures: counted,
+			profile,
+		}) => {
+			json!({ "counted": measures(counted)?, "profile": profile })
+		}
 		Some(heap::Allocs::Bypassed) => json!("bypassed"),
 	};
 	let trace = &found.inputs;
@@ -1452,7 +1457,10 @@ fn decode(value: &Value) -> Result<Found, String> {
 	let allocs = match &value["allocs"] {
 		Value::Null => None,
 		Value::String(kind) if kind == "bypassed" => Some(heap::Allocs::Bypassed),
-		counted => Some(heap::Allocs::Counted(unmeasures(&counted["counted"])?)),
+		counted => Some(heap::Allocs::Counted {
+			measures: unmeasures(&counted["counted"])?,
+			profile: serde_json::from_value(counted["profile"].clone()).map_err(|_| bad("heap profile"))?,
+		}),
 	};
 	let throughput = match &value["throughput"] {
 		Value::Null => None,
@@ -1699,11 +1707,10 @@ mod tests {
 				},
 			],
 			throughput: Some(metrics::Throughput::Items(7)),
-			allocs: Some(heap::Allocs::Counted(vec![Measure::new(
-				"alloc_count",
-				3.0,
-				"allocations",
-			)])),
+			allocs: Some(heap::Allocs::Counted {
+				measures: vec![Measure::new("alloc_count", 3.0, "allocations")],
+				profile: None,
+			}),
 			heap_input_error: None,
 			functions: callgrind::Functions::from([(
 				callgrind::Function {

@@ -700,6 +700,10 @@ pub(crate) struct Counts {
 	/// Where the allocations of a benchmark's first run came from, from sim's Callgrind profiles,
 	/// of each benchmark with allocation counts.
 	pub sites: BTreeMap<String, sites::Sites>,
+	/// Callgrind allocation call stacks that could not be reconciled with the heap pass.
+	pub unmatched_sites: BTreeMap<String, sites::Unmatched>,
+	/// The allocation pass's size buckets and resize counts.
+	pub alloc_profiles: BTreeMap<String, heap::Profile>,
 	/// What each call processes, of each benchmark that declares it.
 	pub throughput: BTreeMap<String, metrics::Throughput>,
 	/// The size of the `.text` of the executable each benchmark runs, which `--report` records.
@@ -725,6 +729,8 @@ impl Counts {
 			details: BTreeMap::new(),
 			functions: BTreeMap::new(),
 			sites: BTreeMap::new(),
+			unmatched_sites: BTreeMap::new(),
+			alloc_profiles: BTreeMap::new(),
 			throughput: BTreeMap::new(),
 			text: BTreeMap::new(),
 			env: BTreeMap::new(),
@@ -1404,21 +1410,27 @@ pub(crate) fn measure_jobs(
 	let mut invalid_heap_inputs = Vec::new();
 	for found in first.into_iter().flatten() {
 		invalid_heap_inputs.extend(found.heap_input_error);
-		if let Some(heap::Allocs::Counted(measures)) = found.allocs {
-			// Where a call's allocations came from must add up to what the allocation pass counted of
-			// the same call, as a count no other thread moved repeats; sites that do not are left out,
-			// and the counts, measured apart from them, stand.
-			if valgrind {
-				let counted = measures
-					.iter()
-					.find(|measure| measure.name == "alloc_count" && measure.spread.is_none())
-					.map(|measure| measure.value as u64);
-				match sites::checked(&found.stacks, &own, counted) {
+		if let Some(heap::Allocs::Counted { measures, profile }) = found.allocs {
+			if valgrind && let Some(count) = measures.iter().find(|measure| measure.name == "alloc_count") {
+				let sampled = found.threaded || count.spread.is_some();
+				match sites::checked(&found.stacks, &own, count.value as u64, sampled) {
 					Ok(sites) => {
 						counts.sites.insert(found.name.clone(), sites);
 					}
-					Err(why) => eprintln!("swole: {}: {why}, so it names no allocation sites", found.name),
+					Err(unmatched) => {
+						if unmatched.callgrind_calls != unmatched.alloc_count {
+							eprintln!(
+								"swole: {}: Callgrind saw {} allocation calls, but the heap pass counted {} allocations; \
+								 see unmatched_alloc_sites in --report",
+								found.name, unmatched.callgrind_calls, unmatched.alloc_count,
+							);
+						}
+						counts.unmatched_sites.insert(found.name.clone(), unmatched);
+					}
 				}
+			}
+			if let Some(profile) = profile {
+				counts.alloc_profiles.insert(found.name.clone(), profile);
 			}
 			allocs.insert(found.name.clone(), measures);
 		}
@@ -1508,6 +1520,8 @@ pub(crate) fn measure_jobs(
 		counts.details.retain(|name, _| wanted.contains(name));
 		counts.functions.retain(|name, _| wanted.contains(name));
 		counts.sites.retain(|name, _| wanted.contains(name));
+		counts.unmatched_sites.retain(|name, _| wanted.contains(name));
+		counts.alloc_profiles.retain(|name, _| wanted.contains(name));
 		counts.throughput.retain(|name, _| wanted.contains(name));
 		counts.text.retain(|name, _| wanted.contains(name));
 		counts.env.retain(|name, _| wanted.contains(name));
@@ -1714,17 +1728,16 @@ fn run(
 							let pass = heap::Pass {
 								library: heap,
 								padded: true,
-								linked: matches!(counter.kind, CounterKind::Valgrind(_)),
+								valgrind: matches!(counter.kind, CounterKind::Valgrind(_)),
 								cpus: match (&counter.kind, &cpu) {
 									(CounterKind::Perf { pmu, .. }, _) => Some(&pmu.cpus),
 									(CounterKind::Valgrind(_), cpu) => cpu.as_ref().map(std::slice::from_ref),
 								},
-								one_cpu: matches!(counter.kind, CounterKind::Valgrind(_)),
 							};
 							match heap::measure(job, pass, found.throughput, &dir) {
 								Ok(measurement) => {
 									if let Some(trace) = measurement.trace {
-										let exact = matches!(measurement.allocs, heap::Allocs::Counted(_))
+										let exact = matches!(measurement.allocs, heap::Allocs::Counted { .. })
 											&& !measurement.allocs.sampled();
 										found.inputs.extend_observations(&trace, Some(exact));
 									}

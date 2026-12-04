@@ -390,6 +390,11 @@ fn run() -> Result<(), String> {
 			))?;
 			record(format_args!("{RETAINED}{} {name}", allocs.retained))?;
 			record(format_args!("{SETUP}{} {name}", allocs.setup))?;
+			if let Some([a, b, c, d, e, f, g, grew, moved]) = allocs.profile {
+				record(format_args!(
+					"swole heap profile {a} {b} {c} {d} {e} {f} {g} {grew} {moved} {name}"
+				))?;
+			}
 		}
 		if let Some(values) = watch.counted {
 			let values: Vec<String> = values.iter().map(u64::to_string).collect();

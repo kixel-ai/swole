@@ -1253,7 +1253,7 @@ mod heap {
 		let moved = unsafe { (real.realloc)(ptr, size) };
 		// glibc frees a block resized to nothing, returning null; a failed resize leaves the block
 		// as it was.
-		resized(old, !moved.is_null() || size == 0, moved, size);
+		resized(ptr, old, !moved.is_null() || size == 0, moved, size);
 		moved
 	}
 

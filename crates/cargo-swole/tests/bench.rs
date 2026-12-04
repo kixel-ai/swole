@@ -218,8 +218,10 @@ fn times_each_harness_benchmark() {
 		assert_eq!(head("alone")["alloc_count"]["value"], 0);
 		assert_eq!(head("alone")["alloc_count"]["sampled"], false);
 		assert_eq!(head("alone")["retained_bytes"]["value"], 0);
+		assert_eq!(head("alone")["alloc_size_histogram"]["buckets"][0]["count"], 0);
 		for name in THREADED {
 			assert_eq!(head(name)["alloc_bytes"]["sampled"], true, "{name}");
+			assert_eq!(head(name)["alloc_size_histogram"]["sampled"], true, "{name}");
 		}
 	}
 	let host: Vec<&str> = report["host"]

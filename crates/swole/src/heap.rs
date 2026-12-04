@@ -9,6 +9,7 @@ pub struct Hooks {
 	start: extern "C" fn(),
 	stop: extern "C" fn(),
 	read: unsafe extern "C" fn(*mut u64),
+	profile: Option<unsafe extern "C" fn(*mut u64)>,
 	/// The window's net change to the heap.
 	retained: extern "C" fn() -> i64,
 }
@@ -22,6 +23,7 @@ pub struct Counted {
 	pub peak: u64,
 	pub retained: i64,
 	pub setup: i64,
+	pub profile: Option<[u64; 9]>,
 }
 
 #[cfg(target_os = "linux")]
@@ -61,6 +63,8 @@ impl Hooks {
 				start: std::mem::transmute::<*mut c_void, extern "C" fn()>(start),
 				stop: std::mem::transmute::<*mut c_void, extern "C" fn()>(stop),
 				read: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut u64)>(read),
+				profile: find(c"swole_heap_profile")
+					.map(|profile| std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut u64)>(profile)),
 				retained: std::mem::transmute::<*mut c_void, extern "C" fn() -> i64>(retained),
 			})
 		}
@@ -95,6 +99,12 @@ impl Hooks {
 			peak,
 			retained: (self.retained)(),
 			setup,
+			profile: self.profile.map(|read| {
+				let mut profile = [0; 9];
+				// SAFETY: the profile has the nine counts the interposer writes.
+				unsafe { read(profile.as_mut_ptr()) };
+				profile
+			}),
 		}
 	}
 

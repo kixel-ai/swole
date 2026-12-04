@@ -31,6 +31,9 @@ struct Table {
 	/// The window's allocations and their bytes.
 	count: u64,
 	bytes: u64,
+	size_buckets: [u64; 7],
+	realloc_growth: u64,
+	realloc_moves: u64,
 	/// The bytes the window's own blocks hold, and the most they held at once.
 	live: u64,
 	peak: u64,
@@ -91,6 +94,9 @@ impl Table {
 			counting: false,
 			count: 0,
 			bytes: 0,
+			size_buckets: [0; 7],
+			realloc_growth: 0,
+			realloc_moves: 0,
 			live: 0,
 			peak: 0,
 			retained: 0,
@@ -207,6 +213,16 @@ impl Table {
 		if self.counting {
 			self.count += 1;
 			self.bytes += size;
+			let bucket = match size {
+				0..=16 => 0,
+				17..=64 => 1,
+				65..=256 => 2,
+				257..=1024 => 3,
+				1025..=4096 => 4,
+				4097..=65536 => 5,
+				_ => 6,
+			};
+			self.size_buckets[bucket] += 1;
 			self.live += size;
 			self.peak = self.peak.max(self.live);
 			self.retained += size as i64;
@@ -262,17 +278,31 @@ pub fn resizing(ptr: *mut c_void) -> Option<Resizing> {
 /// Settles a `realloc` under one lock, so a window never opens or closes between its halves: the
 /// block that [`resizing`] took out, freed when the allocator `released` it, as a resize that
 /// succeeded did, else back in the table as it was; and the block of `size` bytes it returned at
-/// `moved`, if any.
-pub fn resized(resizing: Option<Resizing>, released: bool, moved: *mut c_void, size: usize) {
+/// `result`, if any. `original` lets a successful resize be classified even if the old
+/// block was outside the table.
+pub fn resized(
+	original: *mut c_void,
+	resizing: Option<Resizing>,
+	released: bool,
+	result: *mut c_void,
+	size: usize,
+) {
 	locked(|table| {
+		let resized = table.counting && !original.is_null() && !result.is_null();
+		if resized && result != original {
+			table.realloc_moves += 1;
+		}
 		if let Some(Resizing(block)) = resizing {
+			if resized && size as u64 > block.size {
+				table.realloc_growth += 1;
+			}
 			if released {
 				table.release(&block);
 			} else {
 				table.insert(block);
 			}
 		}
-		table.track(moved, size);
+		table.track(result, size);
 	});
 }
 
@@ -284,6 +314,9 @@ pub extern "C" fn swole_heap_start() {
 		table.counting = true;
 		table.count = 0;
 		table.bytes = 0;
+		table.size_buckets = [0; 7];
+		table.realloc_growth = 0;
+		table.realloc_moves = 0;
 		table.live = 0;
 		table.peak = 0;
 		table.retained = 0;
@@ -316,4 +349,18 @@ pub unsafe extern "C" fn swole_heap_read(out: *mut u64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn swole_heap_retained() -> i64 {
 	locked(|table| table.retained)
+}
+
+/// Writes the last window's seven size buckets and its counts of reallocations that grew or moved.
+///
+/// # Safety
+/// `out` holds nine writable `u64`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn swole_heap_profile(out: *mut u64) {
+	let profile = locked(|table| {
+		let [a, b, c, d, e, f, g] = table.size_buckets;
+		[a, b, c, d, e, f, g, table.realloc_growth, table.realloc_moves]
+	});
+	// SAFETY: the caller provides space for the entire profile.
+	unsafe { core::ptr::copy_nonoverlapping(profile.as_ptr(), out, profile.len()) };
 }

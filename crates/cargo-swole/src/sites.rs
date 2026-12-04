@@ -34,12 +34,54 @@ pub const ENTRIES: [&str; 18] = [
 /// helpers between a benchmark's code and the allocator.
 const CALLERS: usize = 40;
 
+const FREE: [&str; 2] = ["free", "__libc_free"];
+
 /// The options that have Callgrind name each allocating call by its callers. They move no count,
 /// only how a function's cost is split among its callers, so the fingerprint leaves them out.
 pub fn options() -> impl Iterator<Item = String> {
 	ENTRIES
 		.iter()
 		.map(|entry| format!("--separate-callers{CALLERS}={entry}"))
+		// The free stack can include both realloc and reallocarray before the outer callers.
+		.chain(
+			FREE.iter()
+				.map(|entry| format!("--separate-callers{}={entry}", CALLERS + 2)),
+		)
+}
+
+/// Whether Callgrind gives the function a distinct name for each caller stack.
+pub fn separated(name: &str) -> bool {
+	ENTRIES.contains(&name) || FREE.contains(&name)
+}
+
+/// Whether an edge from glibc's realloc to free is worth checking as a zero-size resize.
+pub fn resize_free(callee: &str, caller: &str, object: &str) -> bool {
+	FREE.contains(&callee) && realloc(caller) && libc(object)
+}
+
+fn realloc(name: &str) -> bool {
+	matches!(name, "realloc" | "__libc_realloc")
+}
+
+/// The stack of the allocating entry whose direct call to glibc free releases a block to size zero.
+pub fn zero_resize(stack: &[Frame]) -> Option<&[Frame]> {
+	let [free, resize, callers @ ..] = stack else {
+		return None;
+	};
+	if !free.system || !FREE.contains(&free.name.as_str()) || !resize.system || !realloc(&resize.name) {
+		return None;
+	}
+	// glibc's reallocarray passes a checked product to realloc. Attribute the free to
+	// that outer call just as we would attribute a successful reallocation.
+	let start = if callers
+		.first()
+		.is_some_and(|frame| frame.system && matches!(frame.name.as_str(), "reallocarray" | "__libc_reallocarray"))
+	{
+		2
+	} else {
+		1
+	};
+	Some(&stack[start..stack.len().min(start + CALLERS + 1)])
 }
 
 /// A function on an allocating call's stack.
@@ -83,8 +125,34 @@ pub struct Site {
 /// How many allocations each site of a benchmark made.
 pub type Sites = BTreeMap<Site, u64>;
 
+/// Callgrind's sites when a second run could not verify they partition the heap count.
+#[derive(Debug)]
+pub struct Unmatched {
+	pub sites: Sites,
+	pub callgrind_calls: u64,
+	pub alloc_count: u64,
+	pub sampled: bool,
+}
+
+impl Unmatched {
+	/// The site list and the size of its discrepancy on this side of a report.
+	pub fn report(&self) -> serde_json::Value {
+		serde_json::json!({
+			"sites": report_counts(&self.sites, "calls"),
+			"callgrind_calls": self.callgrind_calls,
+			"alloc_count": self.alloc_count,
+			"unmatched_calls": self.callgrind_calls.abs_diff(self.alloc_count),
+			"sampled": self.sampled,
+		})
+	}
+}
+
 /// Every site of `sites` as `--report` writes it, the most allocations first.
 pub fn report(sites: &Sites) -> serde_json::Value {
+	report_counts(sites, "allocations")
+}
+
+fn report_counts(sites: &Sites, count_key: &str) -> serde_json::Value {
 	let mut sorted: Vec<(&Site, &u64)> = sites.iter().collect();
 	sorted.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
 	sorted
@@ -93,7 +161,7 @@ pub fn report(sites: &Sites) -> serde_json::Value {
 			serde_json::json!({
 				"function": site.function,
 				"calling": site.calling,
-				"allocations": allocations,
+				(count_key): allocations,
 			})
 		})
 		.collect()
@@ -110,17 +178,19 @@ fn libc(object: &str) -> bool {
 }
 
 /// The sites of `stacks`, given the crates the workspace's own code is in, when they add up to
-/// `counted`, the allocation pass's count of the same call, or with no exact count to check them
-/// by, as a sampled call's; else why not, such as a call that failed to allocate, which Callgrind
-/// sees and the allocation pass does not count.
-pub fn checked(stacks: &Stacks, own: &BTreeSet<String>, counted: Option<u64>) -> Result<Sites, String> {
-	let sited: u64 = stacks.values().sum();
-	match counted {
-		Some(counted) if counted != sited => Err(format!(
-			"Callgrind saw {sited} calls into glibc's allocator, but the allocation pass counted {counted} allocations \
-			 of the same call"
-		)),
-		_ => Ok(sites(stacks, own)),
+/// the heap count of the same call. A sampled call and an exact count with a residual discrepancy
+/// retain their sites for diagnostics.
+pub fn checked(stacks: &Stacks, own: &BTreeSet<String>, alloc_count: u64, sampled: bool) -> Result<Sites, Unmatched> {
+	let callgrind_calls = stacks.values().sum();
+	if !sampled && alloc_count == callgrind_calls {
+		Ok(sites(stacks, own))
+	} else {
+		Err(Unmatched {
+			sites: sites(stacks, own),
+			callgrind_calls,
+			alloc_count,
+			sampled,
+		})
 	}
 }
 
@@ -257,10 +327,15 @@ mod tests {
 	fn checks_sites_against_the_allocation_pass() {
 		let stacks = Stacks::from([(vec![Frame::new("malloc", "libc.so.6"), Frame::new("a::f", "bench")], 2)]);
 		let own = BTreeSet::new();
-		assert_eq!(checked(&stacks, &own, Some(2)).unwrap().values().sum::<u64>(), 2);
-		assert_eq!(checked(&stacks, &own, None).unwrap().len(), 1);
-		let err = checked(&stacks, &own, Some(1)).unwrap_err();
-		assert!(err.contains("saw 2 calls") && err.contains("counted 1"), "{err}");
+		assert_eq!(checked(&stacks, &own, 2, false).unwrap().values().sum::<u64>(), 2);
+		let sampled = checked(&stacks, &own, 2, true).unwrap_err().report();
+		assert_eq!(sampled["sampled"], true);
+		assert_eq!(sampled["unmatched_calls"], 0);
+		let err = checked(&stacks, &own, 1, false).unwrap_err().report();
+		assert_eq!(err["callgrind_calls"], 2);
+		assert_eq!(err["alloc_count"], 1);
+		assert_eq!(err["unmatched_calls"], 1);
+		assert_eq!(err["sites"][0]["calls"], 2);
 	}
 
 	#[test]
