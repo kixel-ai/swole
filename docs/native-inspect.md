@@ -7,7 +7,8 @@ hardware. On the Zen 5 host, 93% of rind's RSA-2048 signing time is in its AVX-5
 (2026-12-04) asked whether `swole inspect --native` could map precise hardware samples (AMD IBS
 op, Intel PEBS) to source lines and `objdump` instructions well enough to ship.
 
-**Verdict: ship a narrowed mode that profiles cycles only, and leave miss events out.**
+**Verdict: ship a narrowed mode that profiles cycles only, validated on Intel first, and leave
+miss events out. On AMD, it must ship labeled as unvalidated until weighted runs are repeated.**
 
 - **Intel PEBS works as-is.** `cycles:pp` lands on the instruction that is stalling: 82% on a
   `div` and 81% on a load that misses to DRAM in synthetic loops. Its instruction-level
@@ -17,7 +18,10 @@ op, Intel PEBS) to source lines and `objdump` instructions well enough to ship.
   The resulting profile tracks the loop's mix of ops, not where the cycles go: the DRAM-missing
   load drew 8.5% of samples, the same as each `add` next to it. If each sample is weighted by
   its own tag-to-complete latency from the raw `IbsOpData` register, the load takes 99.3%.
-  Without that weighting, an AMD profile points at the wrong instruction.
+  That weight is a sampled latency, not a share of cycles: ops in flight together overlap, so
+  in the `div` loop the dependent `add`s inherit the divide's wait. The weighting identifies a
+  stalled load, but it does not yet partition cycles, so AMD cycle attribution remains
+  unvalidated.
 - **Lines alone are not enough for this code.** Much of rind's and Graviola's hot code is
   `global_asm!` with no line table or one `asm!` line covering hundreds of instructions. Only
   the `objdump` instruction view localizes it, so the instruction view is the core feature.
@@ -41,7 +45,11 @@ op, Intel PEBS) to source lines and `objdump` instructions well enough to ship.
   were `rsa_priv.rs::rsa2048_pkcs1_sha256_sign::{ring, rind, graviola, rustcrypto}` and
   `sha2.rs::sha256::{rind, rustcrypto}[16KB]`. Each run drove swole's timed protocol
   (`SWOLE_BENCH`, `SWOLE_TIME=1`) under `perf record -c 250007` (about 20,000 samples a second),
-  pinned to one CPU, for 2 to 10 s per run. The same binaries ran on both vendors.
+  pinned to one CPU, for 2 to 10 s per run. The same binaries ran on both vendors. Each
+  recording followed the benchmark's process from `exec`, so it also took in start-up, setup,
+  and teardown. Between 0.1% and 2% of each recording's samples fell outside the benchmark's
+  binary. It did not use profile.rs's whole-CPU
+  sampling, which the harness starts and stops with its clock.
 - **Synthetic loops:** a C program with one known-expensive instruction among eight dependent
   `add`s, either a 64-bit `div` or a pointer chase through a randomly ordered 256 MiB buffer.
   These are the ground truth for skid.
@@ -70,7 +78,9 @@ and RustCrypto SHA-256 0.038 at 2k and 0.014 at 20k.
 - **Functions** are stable from about **2,000 samples** (0.1 s): TVD is at most 0.03 and the top
   function is always the same.
 - **Lines** need about **20,000 samples** (1 s at the default period) to bring the share of every
-  top-10 line within about half a percentage point (0.5 pp) of a second run. ring's flat
+  top-10 line within about 0.5 to 1 percentage point of a second run: 0.19 to 0.59 points on
+  most rows, 1.05 on Graviola, and about 2 on Intel RustCrypto RSA, which never fell below that
+  even at 50,000 samples. ring's flat
   profile, with dozens of lines near 1.5% each, never agrees on its top 5 as a set. A report
   should show shares, not ranks.
 - **Instructions** converge more slowly and, on AMD, not reliably. On Intel the instruction TVD
@@ -82,8 +92,11 @@ and RustCrypto SHA-256 0.038 at 2k and 0.014 at 20k.
   that shares its SHA unit. Native instruction profiles therefore move with whatever shares the
   core, so the report must label them as able to move, never as exact.
 
-Recommended default: **1 s of timed calls at a period of 250,007**, about 20,000 samples,
-reported as shares with the sample count.
+Recommended default for Intel: **1 s of timed calls at a period of 250,007**, about 20,000
+samples, reported as shares with the sample count. For AMD, the same default is provisional.
+These counts are unweighted, and the latency-weighted shares an AMD report would show were
+never repeated across runs. Repeated weighted runs must set the AMD sample count before it
+ships.
 
 ## Skid on tight loops and inlined Rust
 
@@ -192,6 +205,13 @@ second is what profile.rs already takes.
   - on AMD, `PERF_SAMPLE_RAW` decoding, weighting by tag-to-complete;
   - a label that native instruction shares move with SMT siblings and load.
 - **Fail** when there is no precise PMU, and never fall back to non-precise `cycles`.
+- **Validate on AMD first:** repeated latency-weighted runs to set the sample count, and a check
+  of whether the weights are fit to show as cycle shares or only as a latency diagnostic.
+- **Open question for what already ships:** `bench`'s hot-function table takes the same
+  unweighted AMD `cycles:pp` samples. Dispatch sampling could move a stall's samples to the
+  function whose ops dispatch next, as when a callee follows a stalled load. The spike measured
+  function shares only for stability, never against ground truth across a call
+  ([#196](https://github.com/kixel-ai/swole/issues/196)).
 - **Leave out:** miss-event views until a consumer needs them. On Intel they would be cheap
   through the generic events, while on AMD they need IBS decoding plus a per-family table for
   the data source.
