@@ -404,7 +404,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	let mut profiles = BTreeMap::new();
 	// Why each changed benchmark that failed to profile has none, until its final verdict.
 	let mut unprofiled = BTreeMap::new();
-	// Each benchmark's profile, on a standalone run.
+	// Each benchmark's profile, on a standalone run, and whether its clock brackets each call alone.
 	let mut hot = BTreeMap::new();
 	let total = names.len();
 	for (index, name) in names.into_iter().enumerate() {
@@ -763,6 +763,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 				// The head's only once the base's can be compared with it. A failure waits for the
 				// final verdict, which fails the run only for a change it flags.
 				let profiled = profile(base, how, &dir.join("base").join("profile"))
+					.and_then(Profiled::required)
 					.map_err(|err| (Which::Base, err))
 					.and_then(|base| match base {
 						Some(base) => Ok(profile(
@@ -773,6 +774,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 							},
 							&dir.join("head").join("profile"),
 						)
+						.and_then(Profiled::required)
 						.map_err(|err| (Which::Head, err))?
 						.map(|head| (base, head))),
 						None => Ok(None),
@@ -796,7 +798,8 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 				}
 			}
 			// A standalone run's, on the CPUs its time took, in a process apart from its time's and
-			// counters', and a profile that misses samples fails the run, as it has no verdict to wait on.
+			// counters', and a profile that misses samples fails the run, as it has no verdict to wait
+			// on. One that took none, as of calls that mostly wait off the CPU, names no functions.
 			if checkout.is_none()
 				&& let (Some(sampling), Some(perf), Some(preload), Some(head), Times::Head(time)) =
 					(&sampling, perf, &preload, &head, &timed)
@@ -808,8 +811,12 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 					iterations: time.iterations,
 					call: time.nanos,
 				};
-				if let Some((_, profile)) = profile(head, how, &dir.join("head").join("profile"))? {
-					hot.insert(name.clone(), profile);
+				match profile(head, how, &dir.join("head").join("profile"))? {
+					Profiled::Sampled { window, profile } => {
+						hot.insert(name.clone(), (window == "call", profile));
+					}
+					Profiled::Unsampled(why) => eprintln!("swole: {why}, so it names no hot functions"),
+					Profiled::Own => {}
 				}
 			}
 			break (timed, declared, watched);
@@ -923,7 +930,10 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	print!("{}", crate::scaling::table(paired.then_some(&base_timed), &head_timed));
 	if let Some(sampling) = &sampling {
 		print!("{}", crate::profile::table(&profiles, pick.names(), sampling));
-		print!("{}", crate::profile::hottest(&hot, options.all_details, sampling));
+		print!(
+			"{}",
+			crate::profile::hottest(&hot, times.len(), options.all_details, sampling)
+		);
 	}
 	let sha = checkout.as_ref().map(|checkout| checkout.sha.as_str());
 	if let Some(out) = &options.out {
@@ -1132,6 +1142,31 @@ struct Profiling<'a> {
 	call: f64,
 }
 
+/// What a profile found, when none of its samples went missing.
+enum Profiled {
+	/// The benchmark times itself, so its samples could hold work its time leaves out.
+	Own,
+	/// Its calls ran too few cycles for a sample, as this says.
+	Unsampled(String),
+	/// What its clock brackets, `sample` or `call`, and its profile.
+	Sampled {
+		window: String,
+		profile: crate::profile::Profile,
+	},
+}
+
+impl Profiled {
+	/// Its window and profile, none for a benchmark that times itself, and an error for one that
+	/// took no samples, as a change it is to explain must have.
+	fn required(self) -> Result<Option<(String, crate::profile::Profile)>, String> {
+		match self {
+			Self::Own => Ok(None),
+			Self::Unsampled(why) => Err(why),
+			Self::Sampled { window, profile } => Ok(Some((window, profile))),
+		}
+	}
+}
+
 /// Fails with the first of `unprofiled`'s profile failures, by benchmark and with the side that
 /// failed, whose change `times`'s final verdict flags, and says why each other one has no profile.
 fn unprofiled_flagged(
@@ -1151,7 +1186,7 @@ fn unprofiled_flagged(
 /// whose clock starts and stops the sampling, so its samples take neither the time's nor the
 /// counters' place: what its clock brackets, and the profile. None when the benchmark times itself,
 /// whose calls may hold work its time leaves out.
-fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Option<(String, crate::profile::Profile)>, String> {
+fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, String> {
 	#[cfg(target_os = "linux")]
 	{
 		// Kept until its symbols are resolved, and removed however the profile ends.
@@ -1172,7 +1207,7 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Option<(String, crat
 				"swole: {} times itself, so its samples could hold work its time leaves out, and name no functions",
 				job.label
 			);
-			return Ok(None);
+			return Ok(Profiled::Own);
 		}
 		// A sample to warm up, as timing's calibration does, which the profile drops with setup's.
 		rings.during(|| process.sample(how.iterations))?.0?;
@@ -1205,11 +1240,11 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Option<(String, crat
 			));
 		}
 		if samples.count() == 0 {
-			return Err(format!(
+			return Ok(Profiled::Unsampled(format!(
 				"{}: profiling its calls for {} ms took no samples",
 				job.label,
 				timed(calls, how.call).as_millis()
-			));
+			)));
 		}
 		let profile = samples.resolve(&maps, calls)?;
 		if profile
@@ -1223,7 +1258,7 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Option<(String, crat
 				job.label
 			);
 		}
-		Ok(Some((window, profile)))
+		Ok(Profiled::Sampled { window, profile })
 	}
 	#[cfg(not(target_os = "linux"))]
 	{
@@ -2085,7 +2120,7 @@ fn file(
 /// benchmark's from `paired`, or the head's alone from a standalone run's `hot`.
 fn functions(
 	paired: &BTreeMap<String, [crate::profile::Profile; 2]>,
-	hot: &BTreeMap<String, crate::profile::Profile>,
+	hot: &BTreeMap<String, (bool, crate::profile::Profile)>,
 ) -> BTreeMap<String, serde_json::Value> {
 	let paired = paired.iter().map(|(name, [base, head])| {
 		let functions = serde_json::json!({
@@ -2094,7 +2129,7 @@ fn functions(
 		});
 		(name.clone(), functions)
 	});
-	let hot = hot.iter().map(|(name, head)| {
+	let hot = hot.iter().map(|(name, (_, head))| {
 		(
 			name.clone(),
 			serde_json::json!({ "head": crate::profile::report(head) }),

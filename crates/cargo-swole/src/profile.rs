@@ -68,7 +68,7 @@ impl Samples {
 		let mut bare = BTreeSet::new();
 		let mut cycles: BTreeMap<Function, u64> = BTreeMap::new();
 		if self.kernel > 0 {
-			*cycles.entry(function("[kernel]", "kernel")).or_default() += self.kernel;
+			*cycles.entry(function(KERNEL, "kernel")).or_default() += self.kernel;
 		}
 		for (&ip, &weight) in &self.user {
 			let found = match mapped(&mappings, ip) {
@@ -326,16 +326,26 @@ pub fn table(profiles: &BTreeMap<String, [Profile; 2]>, names: &[String], sampli
 	out
 }
 
+/// The function a sample in the kernel counts as.
+const KERNEL: &str = "[kernel]";
+
 /// How many of each benchmark's hottest functions [`hottest`] shows in a small suite or with
 /// `--all-details`; a larger suite's shows each one's hottest alone.
 const SHOWN: usize = 3;
 
-/// Each standalone benchmark's hottest functions by sampled self cycles a call, a Markdown table
-/// in sim's triage shape: up to [`SHOWN`] of each in a suite of at most
-/// [`crate::metrics::SMALL`] benchmarks or with `all`, else each one's hottest alone. Empty when
-/// none has any.
-pub fn hottest(profiles: &BTreeMap<String, Profile>, all: bool, sampling: &crate::perf::Sampling) -> String {
-	let each = if all || profiles.len() <= crate::metrics::SMALL {
+/// Each standalone benchmark's hottest functions by sampled self cycles a call, from its profile
+/// and whether its clock brackets each call alone, a Markdown table in sim's triage shape: up to
+/// [`SHOWN`] of each in a suite of at most [`crate::metrics::SMALL`] benchmarks, `suite` counting
+/// those it timed, or with `all`, else each one's hottest alone. Empty when none has any. A
+/// profile of each call alone leaves the kernel out, since the `prctl`s that start and stop its
+/// sampling around every call put cycles of their own there.
+pub fn hottest(
+	profiles: &BTreeMap<String, (bool, Profile)>,
+	suite: usize,
+	all: bool,
+	sampling: &crate::perf::Sampling,
+) -> String {
+	let each = if all || suite <= crate::metrics::SMALL {
 		SHOWN
 	} else {
 		1
@@ -343,13 +353,15 @@ pub fn hottest(profiles: &BTreeMap<String, Profile>, all: bool, sampling: &crate
 	let sampled = crate::metrics::SAMPLED;
 	let mut rows = String::new();
 	let mut left_out = false;
-	for (name, profile) in profiles {
+	let mut per_call = false;
+	for (name, (each_call, profile)) in profiles {
+		per_call |= each_call;
 		let total: f64 = profile.functions.values().sum();
 		let mut ranked: Vec<(&Function, f64)> = profile
 			.functions
 			.iter()
 			.map(|(function, &cycles)| (function, cycles))
-			.filter(|&(_, cycles)| cycles > 0.0)
+			.filter(|&(function, cycles)| cycles > 0.0 && !(*each_call && function.name == KERNEL))
 			.collect();
 		ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
 		left_out |= ranked.len() > each;
@@ -379,6 +391,14 @@ pub fn hottest(profiles: &BTreeMap<String, Profile>, all: bool, sampling: &crate
 		writeln!(
 			out,
 			"\nEach benchmark's hottest function alone shows: --all-details prints up to {SHOWN}."
+		)
+		.expect("a String takes every write");
+	}
+	if per_call {
+		writeln!(
+			out,
+			"\nA benchmark timed a call at a time shows no {KERNEL} row: the syscalls that start and stop its sampling \
+			 around each call put cycles of their own there, which each share still divides by."
 		)
 		.expect("a String takes every write");
 	}
@@ -548,48 +568,71 @@ mod tests {
 
 	#[test]
 	fn tables_each_benchmarks_hottest_in_sims_triage_shape() {
-		let hot = |n: usize| -> BTreeMap<String, Profile> {
+		let hot = |n: usize, each_call: bool| -> BTreeMap<String, (bool, Profile)> {
 			(0..n)
 				.map(|i| {
 					let profile = profile(&[
+						("[kernel]@kernel", 700.0),
 						("decode", 600.0),
 						("memcpy@libc.so.6", 300.0),
 						("main", 75.0),
 						("x|y", 25.0),
 						("idle", 0.0),
 					]);
-					(format!("n{i:02}"), profile)
+					(format!("n{i:02}"), (each_call, profile))
 				})
 				.collect()
 		};
-		let small = hottest(&hot(1), false, &sampling());
+		let rows = |table: &str| table.lines().filter(|row| row.starts_with("| n")).count();
+		let small = hottest(&hot(1, false), 1, false, &sampling());
 		assert!(small.starts_with(
 			"\nHottest functions by self CPU cycles a call on every thread, sampled with cycles:pp (AMD IBS op)"
 		));
-		let rows: Vec<&str> = small.lines().filter(|row| row.starts_with("| n00 |")).collect();
+		let shown: Vec<&str> = small.lines().filter(|row| row.starts_with("| n00 |")).collect();
 		assert_eq!(
-			rows,
+			shown,
 			[
-				"| n00 | decode | bin | ~600 (60.00%) |",
-				"| n00 | memcpy | libc.so.6 | ~300 (30.00%) |",
-				"| n00 | main | bin | ~75 (7.50%) |",
+				"| n00 | [kernel] | kernel | ~700 (41.18%) |",
+				"| n00 | decode | bin | ~600 (35.29%) |",
+				"| n00 | memcpy | libc.so.6 | ~300 (17.65%) |",
 			],
 			"{small}"
 		);
-		assert!(!small.contains("--all-details prints"), "{small}");
-		// A suite past the small one's size shows each benchmark's hottest alone, unless asked for all.
-		let large = hottest(&hot(crate::metrics::SMALL + 1), false, &sampling());
-		assert_eq!(
-			large.lines().filter(|row| row.starts_with("| n")).count(),
-			crate::metrics::SMALL + 1
+		assert!(
+			!small.contains("--all-details prints") && !small.contains("no [kernel] row"),
+			"{small}"
 		);
+		// Timed a call at a time, the kernel's cycles hold the sampling's own toggles.
+		let each_call = hottest(&hot(1, true), 1, false, &sampling());
+		let shown: Vec<&str> = each_call.lines().filter(|row| row.starts_with("| n00 |")).collect();
+		assert_eq!(shown[0], "| n00 | decode | bin | ~600 (35.29%) |", "{each_call}");
+		assert!(shown.iter().all(|row| !row.contains("[kernel]")), "{each_call}");
+		assert!(each_call.contains("shows no [kernel] row"), "{each_call}");
+		// A suite past the small one's size shows each benchmark's hottest alone, unless asked for
+		// all, by the benchmarks it timed rather than those it profiled.
+		let large = hottest(
+			&hot(crate::metrics::SMALL + 1, false),
+			crate::metrics::SMALL + 1,
+			false,
+			&sampling(),
+		);
+		assert_eq!(rows(&large), crate::metrics::SMALL + 1);
 		assert!(large.contains("--all-details prints up to 3"), "{large}");
-		let all = hottest(&hot(crate::metrics::SMALL + 1), true, &sampling());
-		assert_eq!(
-			all.lines().filter(|row| row.starts_with("| n")).count(),
-			3 * (crate::metrics::SMALL + 1)
+		let fewer = hottest(
+			&hot(crate::metrics::SMALL, false),
+			crate::metrics::SMALL + 1,
+			false,
+			&sampling(),
 		);
-		assert_eq!(hottest(&BTreeMap::new(), false, &sampling()), "");
+		assert_eq!(rows(&fewer), crate::metrics::SMALL);
+		let all = hottest(
+			&hot(crate::metrics::SMALL + 1, false),
+			crate::metrics::SMALL + 1,
+			true,
+			&sampling(),
+		);
+		assert_eq!(rows(&all), 3 * (crate::metrics::SMALL + 1));
+		assert_eq!(hottest(&BTreeMap::new(), 0, false, &sampling()), "");
 	}
 
 	#[test]
