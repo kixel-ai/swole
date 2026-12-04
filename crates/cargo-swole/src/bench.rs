@@ -754,7 +754,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 				// The head's only once the base's can be compared with it. A failure waits for the
 				// final verdict, which fails the run only for a change it flags.
 				let profiled = profile(base, how, &dir.join("base").join("profile"))
-					.inspect_err(failed_side(Which::Base))
+					.map_err(|err| (Which::Base, err))
 					.and_then(|base| match base {
 						Some(base) => Ok(profile(
 							head,
@@ -763,12 +763,13 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 								..how
 							},
 							&dir.join("head").join("profile"),
-						)?
+						)
+						.map_err(|err| (Which::Head, err))?
 						.map(|head| (base, head))),
 						None => Ok(None),
 					});
-				let profiled = profiled.unwrap_or_else(|err| {
-					unprofiled.insert(name.clone(), err);
+				let profiled = profiled.unwrap_or_else(|failed| {
+					unprofiled.insert(name.clone(), failed);
 					None
 				});
 				if let Some((base, head)) = profiled {
@@ -820,8 +821,6 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		);
 		times.insert(name, timed);
 	}
-	// Every process exited cleanly, so the run's output is no longer evidence.
-	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
 	let native = match crate::fingerprint::require_single_libc(
 		libcs.iter().map(|(label, libc)| (label.as_str(), libc.as_deref())),
 		cfg!(target_os = "linux"),
@@ -851,7 +850,13 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	if let Some(store) = store {
 		store.learn(&deviations)?;
 	}
-	unprofiled_flagged(&times, unprofiled)?;
+	// Before the output it names is removed, and the saved builds are blamed only for the base's.
+	unprofiled_flagged(&times, unprofiled).map_err(|(side, err)| {
+		failed_base(side == Which::Base);
+		err
+	})?;
+	// Every process exited cleanly, so the run's output is no longer evidence.
+	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
 	let publication = options
 		.save_builds
 		.as_deref()
@@ -1100,12 +1105,15 @@ struct Profiling<'a> {
 	call: f64,
 }
 
-/// Fails with the first of `unprofiled`'s profile failures, by benchmark, whose change `times`'s
-/// final verdict flags, and says why each other one has no profile.
-fn unprofiled_flagged(times: &BTreeMap<String, Times>, unprofiled: BTreeMap<String, String>) -> Result<(), String> {
-	for (name, err) in unprofiled {
+/// Fails with the first of `unprofiled`'s profile failures, by benchmark and with the side that
+/// failed, whose change `times`'s final verdict flags, and says why each other one has no profile.
+fn unprofiled_flagged(
+	times: &BTreeMap<String, Times>,
+	unprofiled: BTreeMap<String, (Which, String)>,
+) -> Result<(), (Which, String)> {
+	for (name, (side, err)) in unprofiled {
 		if times.get(&name).is_some_and(Times::flagged) {
-			return Err(err);
+			return Err((side, err));
 		}
 		eprintln!("swole: {name} has no profile, which its unchanged verdict leaves out: {err}");
 	}
@@ -3087,12 +3095,15 @@ mod tests {
 			("held".to_owned(), both(crate::timing::Verdict::Unchanged)),
 			("slow".to_owned(), both(crate::timing::Verdict::Slower)),
 		]);
-		let failed = |name: &str| BTreeMap::from([(name.to_owned(), format!("{name} dropped samples"))]);
-		assert_eq!(unprofiled_flagged(&times, failed("held")), Ok(()));
-		assert_eq!(
-			unprofiled_flagged(&times, failed("slow")),
-			Err("slow dropped samples".to_owned())
-		);
+		let failed = |name: &str, side| BTreeMap::from([(name.to_owned(), (side, format!("{name} dropped samples")))]);
+		assert_eq!(unprofiled_flagged(&times, failed("held", Which::Base)), Ok(()));
+		// The side goes with the error, so only a base's failure blames saved base builds.
+		for side in [Which::Base, Which::Head] {
+			assert_eq!(
+				unprofiled_flagged(&times, failed("slow", side)),
+				Err((side, "slow dropped samples".to_owned()))
+			);
+		}
 	}
 
 	#[test]
