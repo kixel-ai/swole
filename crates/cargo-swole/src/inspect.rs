@@ -39,6 +39,7 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 	disassembler()?;
 	crate::fits(
 		&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?,
+		crate::LAUNCH + crate::VALGRIND_ROOM,
 	)?;
 	let checkout = base.map(|base| Checkout::new(base, &options)).transpose()?;
 	let (before, head) = match &checkout {
