@@ -18,5 +18,4 @@ Implementation guidance:
 
 ## Related
 
-- [Profile hot functions on standalone bench runs](/quest/m1/agent-profiling/bench-standalone-profile.md) - shares stdout triage presentation
 - [Emit ranked single-run investigation flags in stdout and reports](/quest/m1/agent-profiling/single-run-findings.md) - surfaces findings beside hot functions

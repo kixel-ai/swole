@@ -162,13 +162,20 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		Ok(Err(why)) | Err(why) => {
 			if base.is_some() {
 				eprintln!("swole: no functions behind a time change, since {why}");
+			} else {
+				eprintln!("swole: no hot functions, since {why}");
 			}
 			None
 		}
 	};
-	if let Some(sampling) = sampling.as_ref().filter(|_| base.is_some()) {
+	if let Some(sampling) = &sampling {
+		let (which, what) = if base.is_some() {
+			("each changed benchmark", "the functions behind it")
+		} else {
+			("each benchmark", "its hot functions")
+		};
 		eprintln!(
-			"swole: sampling each changed benchmark with {} by {}, every {} cycles, for the functions behind it",
+			"swole: sampling {which} with {} by {}, every {} cycles, for {what}",
 			perf::Sampling::NAME,
 			sampling.by,
 			perf::PERIOD
@@ -397,6 +404,8 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	let mut profiles = BTreeMap::new();
 	// Why each changed benchmark that failed to profile has none, until its final verdict.
 	let mut unprofiled = BTreeMap::new();
+	// Each benchmark's profile, on a standalone run.
+	let mut hot = BTreeMap::new();
 	let total = names.len();
 	for (index, name) in names.into_iter().enumerate() {
 		let started = Instant::now();
@@ -786,6 +795,23 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 					}
 				}
 			}
+			// A standalone run's, on the CPUs its time took, in a process apart from its time's and
+			// counters', and a profile that misses samples fails the run, as it has no verdict to wait on.
+			if checkout.is_none()
+				&& let (Some(sampling), Some(perf), Some(preload), Some(head), Times::Head(time)) =
+					(&sampling, perf, &preload, &head, &timed)
+			{
+				let how = Profiling {
+					sampling,
+					cpus: cpus.as_deref().unwrap_or(&perf.pmu.cpus),
+					preload,
+					iterations: time.iterations,
+					call: time.nanos,
+				};
+				if let Some((_, profile)) = profile(head, how, &dir.join("head").join("profile"))? {
+					hot.insert(name.clone(), profile);
+				}
+			}
 			break (timed, declared, watched);
 		};
 		// A paired rate changes as the work each call does over the paired time ratio, which the
@@ -897,6 +923,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	print!("{}", crate::scaling::table(paired.then_some(&base_timed), &head_timed));
 	if let Some(sampling) = &sampling {
 		print!("{}", crate::profile::table(&profiles, pick.names(), sampling));
+		print!("{}", crate::profile::hottest(&hot, options.all_details, sampling));
 	}
 	let sha = checkout.as_ref().map(|checkout| checkout.sha.as_str());
 	if let Some(out) = &options.out {
@@ -909,7 +936,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			&details,
 			&texts,
 			&seen,
-			&profiles,
+			&functions(&profiles, &hot),
 			[(&base_host, &base_native), (&head_host, &head_native)],
 			sha,
 		)
@@ -2054,6 +2081,28 @@ fn file(
 	Ok(metrics::File { units, samples })
 }
 
+/// Each profiled benchmark's functions as `--report` writes them, by side: both of a changed
+/// benchmark's from `paired`, or the head's alone from a standalone run's `hot`.
+fn functions(
+	paired: &BTreeMap<String, [crate::profile::Profile; 2]>,
+	hot: &BTreeMap<String, crate::profile::Profile>,
+) -> BTreeMap<String, serde_json::Value> {
+	let paired = paired.iter().map(|(name, [base, head])| {
+		let functions = serde_json::json!({
+			"base": crate::profile::report(base),
+			"head": crate::profile::report(head),
+		});
+		(name.clone(), functions)
+	});
+	let hot = hot.iter().map(|(name, head)| {
+		(
+			name.clone(),
+			serde_json::json!({ "head": crate::profile::report(head) }),
+		)
+	});
+	paired.chain(hot).collect()
+}
+
 /// Every measure of each benchmark, its time and the change's interval among them, as `--report`
 /// writes it, the base's from the commit `base` when there is one.
 fn report(
@@ -2063,8 +2112,8 @@ fn report(
 	texts: &[BTreeMap<String, u64>; 2],
 	// Whether another thread ran beside each benchmark, where that is known.
 	seen: &BTreeMap<String, bool>,
-	// Each changed benchmark's profile, by side.
-	profiles: &BTreeMap<String, [crate::profile::Profile; 2]>,
+	// Each profiled benchmark's functions, as [`functions`] writes them.
+	functions: &BTreeMap<String, serde_json::Value>,
 	// Each side's fingerprint and the host that describes it.
 	[(base_host, base_native), (head_host, head_native)]: [(&str, &Native); 2],
 	base: Option<&str>,
@@ -2087,14 +2136,8 @@ fn report(
 		if let Some(&threaded) = seen.get(name) {
 			entry.insert("threaded".to_owned(), threaded.into());
 		}
-		if let Some([base, head]) = profiles.get(name) {
-			entry.insert(
-				"functions".to_owned(),
-				serde_json::json!({
-					"base": crate::profile::report(base),
-					"head": crate::profile::report(head),
-				}),
-			);
+		if let Some(functions) = functions.get(name) {
+			entry.insert("functions".to_owned(), functions.clone());
 		}
 		if let Times::Both { ratio, judged, .. } = timed {
 			let mut change = serde_json::json!({

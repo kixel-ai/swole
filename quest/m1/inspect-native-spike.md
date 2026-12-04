@@ -26,4 +26,3 @@ Spike plan:
 ## Related
 
 - [Surface Valgrind-hidden CPU features and native-only rows](/quest/m1/agent-profiling/valgrind-cpu-features.md) - motivates native inspection when Valgrind hides host ISA features
-- [Profile hot functions on standalone bench runs](/quest/m1/agent-profiling/bench-standalone-profile.md) - reuses `profile.rs` `cycles:pp` infrastructure

@@ -715,7 +715,7 @@ pub fn headline(header: &str, align: &str, mut rows: Vec<Row>) -> (String, Vec<(
 
 /// How many benchmarks a suite may hold for its details to print every one's: a larger one's
 /// print only those whose headline moved.
-const SMALL: usize = 10;
+pub(crate) const SMALL: usize = 10;
 
 /// Which benchmarks a details table prints, in the order the headline's table shows them, and
 /// whether every row of each or only those that moved.

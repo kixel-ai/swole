@@ -326,6 +326,65 @@ pub fn table(profiles: &BTreeMap<String, [Profile; 2]>, names: &[String], sampli
 	out
 }
 
+/// How many of each benchmark's hottest functions [`hottest`] shows in a small suite or with
+/// `--all-details`; a larger suite's shows each one's hottest alone.
+const SHOWN: usize = 3;
+
+/// Each standalone benchmark's hottest functions by sampled self cycles a call, a Markdown table
+/// in sim's triage shape: up to [`SHOWN`] of each in a suite of at most
+/// [`crate::metrics::SMALL`] benchmarks or with `all`, else each one's hottest alone. Empty when
+/// none has any.
+pub fn hottest(profiles: &BTreeMap<String, Profile>, all: bool, sampling: &crate::perf::Sampling) -> String {
+	let each = if all || profiles.len() <= crate::metrics::SMALL {
+		SHOWN
+	} else {
+		1
+	};
+	let sampled = crate::metrics::SAMPLED;
+	let mut rows = String::new();
+	let mut left_out = false;
+	for (name, profile) in profiles {
+		let total: f64 = profile.functions.values().sum();
+		let mut ranked: Vec<(&Function, f64)> = profile
+			.functions
+			.iter()
+			.map(|(function, &cycles)| (function, cycles))
+			.filter(|&(_, cycles)| cycles > 0.0)
+			.collect();
+		ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
+		left_out |= ranked.len() > each;
+		for (function, cycles) in ranked.into_iter().take(each) {
+			// A `|` in a name would split its cell.
+			writeln!(
+				rows,
+				"| {} | {} | {} | {sampled}{cycles:.0} ({:.2}%) |",
+				name.replace('|', "\\|"),
+				function.name.replace('|', "\\|"),
+				function.object.replace('|', "\\|"),
+				cycles / total * 100.0,
+			)
+			.expect("a String takes every write");
+		}
+	}
+	if rows.is_empty() {
+		return rows;
+	}
+	let mut out = format!(
+		"\nHottest functions by self CPU cycles a call on every thread, sampled with {} ({}); --report writes every \
+		 one:\n\n| benchmark | function | object | self cycles (share) |\n|---|---|---|---:|\n{rows}",
+		crate::perf::Sampling::NAME,
+		sampling.by
+	);
+	if left_out && each == 1 {
+		writeln!(
+			out,
+			"\nEach benchmark's hottest function alone shows: --all-details prints up to {SHOWN}."
+		)
+		.expect("a String takes every write");
+	}
+	out
+}
+
 /// Each side's profile as `--report` writes it: every function's cycles a call, most first.
 pub fn report(profile: &Profile) -> serde_json::Value {
 	let mut functions: Vec<(&Function, f64)> = profile.functions.iter().map(|(f, &c)| (f, c)).collect();
@@ -485,6 +544,52 @@ mod tests {
 		assert!(rows[2].contains("`new` (not in base) | ~0 | ~30 | ~+30"), "{table}");
 		assert!(!table.contains("gone"), "{table}");
 		assert_eq!(super::table(&BTreeMap::new(), &[], &sampling()), "");
+	}
+
+	#[test]
+	fn tables_each_benchmarks_hottest_in_sims_triage_shape() {
+		let hot = |n: usize| -> BTreeMap<String, Profile> {
+			(0..n)
+				.map(|i| {
+					let profile = profile(&[
+						("decode", 600.0),
+						("memcpy@libc.so.6", 300.0),
+						("main", 75.0),
+						("x|y", 25.0),
+						("idle", 0.0),
+					]);
+					(format!("n{i:02}"), profile)
+				})
+				.collect()
+		};
+		let small = hottest(&hot(1), false, &sampling());
+		assert!(small.starts_with(
+			"\nHottest functions by self CPU cycles a call on every thread, sampled with cycles:pp (AMD IBS op)"
+		));
+		let rows: Vec<&str> = small.lines().filter(|row| row.starts_with("| n00 |")).collect();
+		assert_eq!(
+			rows,
+			[
+				"| n00 | decode | bin | ~600 (60.00%) |",
+				"| n00 | memcpy | libc.so.6 | ~300 (30.00%) |",
+				"| n00 | main | bin | ~75 (7.50%) |",
+			],
+			"{small}"
+		);
+		assert!(!small.contains("--all-details prints"), "{small}");
+		// A suite past the small one's size shows each benchmark's hottest alone, unless asked for all.
+		let large = hottest(&hot(crate::metrics::SMALL + 1), false, &sampling());
+		assert_eq!(
+			large.lines().filter(|row| row.starts_with("| n")).count(),
+			crate::metrics::SMALL + 1
+		);
+		assert!(large.contains("--all-details prints up to 3"), "{large}");
+		let all = hottest(&hot(crate::metrics::SMALL + 1), true, &sampling());
+		assert_eq!(
+			all.lines().filter(|row| row.starts_with("| n")).count(),
+			3 * (crate::metrics::SMALL + 1)
+		);
+		assert_eq!(hottest(&BTreeMap::new(), false, &sampling()), "");
 	}
 
 	#[test]

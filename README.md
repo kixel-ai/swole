@@ -863,9 +863,16 @@ that times itself names no functions, since its calls may hold work its time lea
 one whose two sides' clocks bracket unlike windows, such as a sample's calls in one and each call
 alone in the other.
 
+`swole bench` without a base profiles every benchmark the same way, after timing and counting
+it, and prints each one's hottest functions by sampled self cycles a call, with their share of
+the benchmark's sampled cycles, in the table shape standalone `sim` triages with: up to three
+each in a suite of at most 10 benchmarks or with `--all-details`, else each one's hottest alone.
+`--report` writes every function under the benchmark's `functions.head`, in the paired shape. A
+profile that misses samples fails the run, as a paired one does.
+
 Sampling needs a PMU that takes precise samples, which a VM's often lacks, and, since it samples
 whole CPUs, `perf_event_paranoid` at most 0 or `CAP_PERFMON`, as [Privileges](#privileges)
-grants; a paired run without them says why and names no functions.
+grants; a run without them says why and names no functions.
 
 ### Off-CPU waits
 
