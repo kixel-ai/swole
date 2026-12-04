@@ -475,13 +475,24 @@ pub(crate) struct Job {
 	/// Each variable its build read, as [`inputs::Units::env`] names it.
 	build: BTreeSet<String>,
 	/// Each directory whose paths belong to the checkout or the build, not the host.
-	owned: BTreeSet<PathBuf>,
+	owned: BTreeMap<PathBuf, String>,
+	/// Where setup writes scratch files under the build, as [`inputs::Units::scratch`] names it.
+	scratch: BTreeSet<PathBuf>,
 	/// The rustflags the host gave its build, which its count depends on, none for a program
 	/// built elsewhere.
 	rustflags: fingerprint::HostFlags,
 }
 
 impl Job {
+	fn input_roots<'a>(&'a self, dir: &'a Path) -> inputs::Roots<'a> {
+		let temp = match self.command.get_envs().find(|(key, _)| *key == "TMPDIR") {
+			Some((_, value)) => PathBuf::from(value.unwrap_or(OsStr::new("/tmp"))),
+			None => std::env::temp_dir(),
+		};
+		let temp = self.command.get_current_dir().unwrap_or(dir).join(temp);
+		inputs::Roots::new(&self.owned, dir, self.scratch.iter().cloned().chain([temp]))
+	}
+
 	/// Whether swole's harness runs it with `SWOLE_BENCH` naming its benchmark, which then says
 	/// whether another thread ran beside it: CodSpeed's crates and a program say nothing.
 	pub(crate) fn watched(&self) -> bool {
@@ -1126,7 +1137,8 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 				expect: None,
 				codspeed: false,
 				build: BTreeSet::new(),
-				owned: BTreeSet::new(),
+				owned: BTreeMap::new(),
+				scratch: BTreeSet::new(),
 				rustflags: fingerprint::HostFlags::default(),
 			})
 			.collect()
@@ -1176,7 +1188,11 @@ pub(crate) fn measure_jobs(
 	let mut why: BTreeMap<String, Vec<String>> = BTreeMap::new();
 	let mut unkept: BTreeMap<String, Vec<String>> = BTreeMap::new();
 	for job in &jobs {
-		let (hit, plan) = match reuse.as_ref().map(|reuse| reuse.lookup(job, &preload)).transpose()? {
+		let (hit, plan) = match reuse
+			.as_ref()
+			.map(|reuse| reuse.lookup(job, &preload, dir))
+			.transpose()?
+		{
 			Some(reuse::Lookup::Hit(found)) => (Some(*found), None),
 			Some(reuse::Lookup::Fresh(because, plan)) => {
 				why.entry(because).or_default().push(job.label.clone());
@@ -1412,6 +1428,7 @@ pub(crate) fn measure_jobs(
 	}
 	let mut unpinned = Vec::new();
 	let mut unwatched = Vec::new();
+	let mut digests = inputs::Digests::new();
 	for (name, taken) in samples {
 		let details: Vec<Vec<Measure>> = taken.iter().map(|(_, details)| details.clone()).collect();
 		let mut details = summarize(&details).map_err(|err| format!("{name}: {err}"))?;
@@ -1437,11 +1454,11 @@ pub(crate) fn measure_jobs(
 				unwatched.push(name.clone());
 			}
 			let build = &job.build;
-			let outside: Vec<&Path> = std::iter::once(dir)
-				.chain(job.owned.iter().map(PathBuf::as_path))
-				.collect();
+			let outside = job.input_roots(dir);
 			counts.files.insert(name.clone(), trace.files(dir));
-			let host = trace.host(&outside);
+			let host = trace
+				.host(&outside, taken.len() == 1, &mut digests)
+				.map_err(|err| format!("{name}: {err}"))?;
 			counts.env.insert(
 				name.clone(),
 				inputs::Env {
@@ -1706,11 +1723,13 @@ fn run(
 							};
 							match heap::measure(job, pass, found.throughput, &dir) {
 								Ok(measurement) => {
+									if let Some(trace) = measurement.trace {
+										let exact = matches!(measurement.allocs, heap::Allocs::Counted(_))
+											&& !measurement.allocs.sampled();
+										found.inputs.extend_observations(&trace, Some(exact));
+									}
 									found.allocs = Some(measurement.allocs);
 									found.heap_input_error = measurement.input_error;
-									if let Some(trace) = measurement.trace {
-										found.inputs.extend_observations(&trace);
-									}
 								}
 								Err(err) => result = Err(err),
 							}
@@ -2259,6 +2278,7 @@ mod tests {
 			codspeed: false,
 			build: Default::default(),
 			owned: Default::default(),
+			scratch: Default::default(),
 			rustflags: Default::default(),
 		}
 	}

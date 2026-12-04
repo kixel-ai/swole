@@ -1438,6 +1438,7 @@ mod tests {
 					rustflags: Default::default(),
 					build: Default::default(),
 					owned: Default::default(),
+					scratch: Default::default(),
 				})
 				.into()
 		};
