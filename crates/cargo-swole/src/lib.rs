@@ -130,7 +130,8 @@ options:
   --out <file>         write the headline measures as Kixel Quest's metrics.json: instructions
                        for quick, instructions and estimated cycles for sim, time for bench,
                        with heap allocations and recorded counts (sim and quick: no <base>)
-  --report <file>      write every measure of every benchmark as JSON
+  --report <file>      write every measure of every benchmark as JSON, or for bisect, the
+                       steps and culprit attribution
   --save-builds <dir>  export a clean HEAD's linked executables (bench on Linux and macOS)
   --base-builds <dir>  reuse trusted linked executables (paired bench on Linux and macOS)
   --no-cache           measure every benchmark fresh, and keep nothing (quick and sim reuse a
