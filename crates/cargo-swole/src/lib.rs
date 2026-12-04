@@ -482,6 +482,9 @@ pub(crate) struct Job {
 	/// The rustflags the host gave its build, which its count depends on, none for a program
 	/// built elsewhere.
 	rustflags: fingerprint::HostFlags,
+	/// Whether only Valgrind lists its benchmark, as a fallback for a CPU feature it hides, so no
+	/// native pass beside its count can run it.
+	valgrind_only: bool,
 }
 
 impl Job {
@@ -988,8 +991,14 @@ fn valgrind(detail: Dump) -> Result<Command, String> {
 
 /// `command` under the Valgrind every count runs under, writing no profile, so it sees the CPU a
 /// count does: a harness target's listing under it names the benchmarks `sim` can count.
-pub(crate) fn under_valgrind(command: &Command) -> Result<Command, String> {
+/// It runs as a count does, on one CPU with the preload that serves it one, so args that size by
+/// the CPUs list as they evaluate counted.
+pub(crate) fn under_valgrind(command: &Command, label: &str) -> Result<Command, String> {
+	let mut command = clone(command);
+	resolve_valgrind_lib(&mut command)?;
+	command.env(ONE_CPU, "1");
 	let mut valgrind = valgrind(Dump::Function)?;
+	perf::pin_command(&mut valgrind, &[sim_cpu()?]);
 	valgrind
 		.arg("--callgrind-out-file=/dev/null")
 		.arg(command.get_program())
@@ -997,14 +1006,30 @@ pub(crate) fn under_valgrind(command: &Command) -> Result<Command, String> {
 	if let Some(cwd) = command.get_current_dir() {
 		valgrind.current_dir(cwd);
 	}
+	let env = environment(&command, &preload::sim()?, label, false)?;
+	valgrind.env_clear().envs(env).stdin(std::process::Stdio::null());
+	Ok(valgrind)
+}
+
+/// `command`'s program, arguments, directory, and environment, in a command of their own.
+fn clone(command: &Command) -> Command {
+	let mut copy = Command::new(command.get_program());
+	copy.args(command.get_args());
+	if let Some(cwd) = command.get_current_dir() {
+		copy.current_dir(cwd);
+	}
 	for (key, value) in command.get_envs() {
 		match value {
-			Some(value) => valgrind.env(key, value),
-			None => valgrind.env_remove(key),
+			Some(value) => copy.env(key, value),
+			None => copy.env_remove(key),
 		};
 	}
-	resolve_valgrind_lib(&mut valgrind)?;
-	Ok(valgrind)
+	copy
+}
+
+/// The host's CPU features the CPU Valgrind presents hides, as `sim` probes it.
+pub(crate) fn hidden_cpu_features() -> Result<Vec<&'static str>, String> {
+	Ok(Fingerprint::probe()?.hidden_cpu_features())
 }
 
 /// Resolves a relative Valgrind library override before a job changes directory.
@@ -1197,6 +1222,7 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 				owned: BTreeMap::new(),
 				scratch: BTreeSet::new(),
 				rustflags: fingerprint::HostFlags::default(),
+				valgrind_only: false,
 			})
 			.collect()
 	};
@@ -1247,10 +1273,12 @@ pub(crate) fn measure_jobs(
 	if !skipped.is_empty() {
 		let names: Vec<&str> = skipped.iter().map(String::as_str).collect();
 		let why = vanished(&names, &counter.hidden_cpu_features());
-		if strict && options.benchmarks.is_some() && !options.allow_missing {
+		if options.benchmarks.is_none() || options.allow_missing {
+			eprintln!("swole: warning: skipped {why}");
+		} else if strict {
 			return Err(why);
 		}
-		eprintln!("swole: warning: skipped {why}");
+		// Otherwise a compare fails on it, once both sides are counted.
 	}
 	if let Some(wanted) = &options.benchmarks {
 		// Where every job names its benchmark, a name none has fails before any runs.
@@ -1804,8 +1832,16 @@ fn run(
 							CounterKind::Perf { pmu, passes, .. } => native(job, &dir, preload, pmu, passes, threaded),
 						};
 						// A harness job measures its one benchmark, whose allocations its own pass counts.
+						// One only Valgrind lists runs natively as no benchmark, so has no allocations counted.
+						if let (Ok([found]), true) = (result.as_deref(), job.valgrind_only) {
+							eprintln!(
+								"swole: warning: counted no allocations of {}, which only Valgrind lists, as a fallback for a \
+								 CPU feature it hides, so the native allocation pass cannot run it",
+								found.name
+							);
+						}
 						if let (Ok([found]), Some(heap)) = (result.as_deref_mut(), preloads.heap)
-							&& job.watched()
+							&& job.watched() && !job.valgrind_only
 						{
 							let pass = heap::Pass {
 								library: heap,
@@ -2376,6 +2412,7 @@ mod tests {
 			owned: Default::default(),
 			scratch: Default::default(),
 			rustflags: Default::default(),
+			valgrind_only: false,
 		}
 	}
 

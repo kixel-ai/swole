@@ -530,12 +530,16 @@ const FEATURES: &[(&str, u32, u32, usize, u32)] = &[
 	("avx512vpopcntdq", 7, 0, 2, 14),
 	("avxvnni", 7, 1, 0, 4),
 	("avx512bf16", 7, 1, 0, 5),
+	("sha512", 7, 1, 0, 0),
 	("lzcnt", 0x8000_0001, 0, 2, 5),
 ];
 
 /// The features of [`FEATURES`] the CPU [`cpu`] described as `host` has and the one it described
 /// as `guest` lacks, such as the host's beside Valgrind's, which presents fewer: code that picks a
-/// path by them takes another under `sim`. A leaf a description lacks reports no feature.
+/// path by them takes another under `sim`. A leaf a description lacks reports no feature. These are
+/// CPUID's bits alone: unlike `is_x86_feature_detected!`, they ignore whether the OS enabled AVX's
+/// state, which only a host whose OS disables it, and so whose native code never takes the path
+/// either, would differ by.
 pub fn hidden_cpu_features(host: &str, guest: &str) -> Vec<&'static str> {
 	let (host, guest) = (cpuid(host), cpuid(guest));
 	FEATURES

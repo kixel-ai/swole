@@ -105,10 +105,10 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 	};
 	drop(lock);
 	if let Some(wanted) = &options.benchmarks {
-		let counted = |name: &String| before.counts.contains_key(name) || after.counts.contains_key(name);
+		// Even where the other side counted it, which would otherwise read as added or removed.
 		let vanished: Vec<&str> = wanted
 			.iter()
-			.filter(|name| !counted(name) && (before.skipped.contains(*name) || after.skipped.contains(*name)))
+			.filter(|name| before.skipped.contains(*name) || after.skipped.contains(*name))
 			.map(String::as_str)
 			.collect();
 		if !vanished.is_empty() {
