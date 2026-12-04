@@ -57,9 +57,16 @@ revision. The original Rind Git SHAs still identify the code changes. The
 measurements describe the historical sources rebuilt under one toolchain and
 harness.
 
-Both strategies used the same three benchmark IDs. The walk ran the following
-command at each revision, with an empty local result cache at the start and
-mbx enabled for compilation.
+Both strategies used these three benchmark IDs in `$names`.
+
+```text
+rind-bench/benches/aes_gcm.rs::aes128_gcm::rind[32B]
+rind-bench/benches/aes_gcm.rs::aes128_gcm::rind[16KB]
+rind-bench/benches/aes_gcm.rs::aes128_gcm::aws_lc_rs[16KB]
+```
+
+The walk ran the following command at each revision, with an empty local
+result cache at the start and mbx enabled for compilation.
 
 ```sh
 swole sim --jobs 1 --benchmarks "$names" --out "$metrics" --report "$report" -- -p rind-bench --bench aes_gcm
