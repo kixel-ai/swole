@@ -49,6 +49,8 @@ mod cores {
 }
 mod fingerprint;
 mod heap;
+#[cfg(windows)]
+mod inject;
 mod inputs;
 mod inspect;
 mod metrics;
@@ -1891,7 +1893,7 @@ const PRELOAD: &str = if cfg!(target_os = "macos") {
 };
 
 /// The whole environment `command` launches with: this process's, as `command` changes it.
-fn launched(command: &Command) -> BTreeMap<OsString, OsString> {
+pub(crate) fn launched(command: &Command) -> BTreeMap<OsString, OsString> {
 	let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
 	for (key, value) in command.get_envs() {
 		match value {

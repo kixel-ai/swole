@@ -1,5 +1,6 @@
-//! Heap allocation counts from swole's allocation interposer, which swole preloads into a pass of
-//! its own: the meter has it count over each call, and reads what it counted.
+//! Heap allocation counts from swole's allocation interposer, which swole preloads, or on Windows
+//! injects, into a pass of its own: the meter has it count over each call, and reads what it
+//! counted.
 
 use std::ffi::{CStr, c_void};
 
@@ -26,27 +27,75 @@ pub struct Counted {
 
 #[cfg(target_os = "linux")]
 const RTLD_DEFAULT: *mut c_void = std::ptr::null_mut();
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
 
+#[cfg(unix)]
 unsafe extern "C" {
 	fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
 }
 
 /// The function `name` some loaded library, such as swole's preload or interposer, defines, if any.
+#[cfg(unix)]
 pub(crate) fn find(name: &CStr) -> Option<*mut c_void> {
 	// SAFETY: the name is a C string; RTLD_DEFAULT searches every loaded library.
 	let found = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) };
 	(!found.is_null()).then_some(found)
 }
 
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+	fn GetCurrentProcess() -> *mut c_void;
+	fn K32EnumProcessModules(process: *mut c_void, modules: *mut *mut c_void, size: u32, needed: *mut u32) -> i32;
+	fn GetProcAddress(module: *mut c_void, name: *const std::ffi::c_char) -> *mut c_void;
+}
+
+/// The function `name` some loaded module, such as the library swole injects, exports, if any.
+#[cfg(windows)]
+pub(crate) fn find(name: &CStr) -> Option<*mut c_void> {
+	let mut modules: Vec<*mut c_void> = Vec::new();
+	loop {
+		let mut needed = 0;
+		// SAFETY: `modules` holds as many handles as its size in bytes says.
+		let listed = unsafe {
+			K32EnumProcessModules(
+				GetCurrentProcess(),
+				modules.as_mut_ptr(),
+				size_of_val(modules.as_slice()) as u32,
+				&mut needed,
+			)
+		};
+		if listed == 0 {
+			return None;
+		}
+		let needed = needed as usize / size_of::<*mut c_void>();
+		if needed <= modules.len() {
+			modules.truncate(needed);
+			break;
+		}
+		modules.resize(needed, std::ptr::null_mut());
+	}
+	modules.into_iter().find_map(|module| {
+		// SAFETY: a module of this process, and a C string.
+		let found = unsafe { GetProcAddress(module, name.as_ptr()) };
+		(!found.is_null()).then_some(found)
+	})
+}
+
 impl Hooks {
 	/// The interposer's controls, or why the process has none.
 	pub fn find() -> Result<Self, String> {
 		let missing = || {
-			"SWOLE_HEAP counts allocations only under swole's allocation interposer, which this process never loaded: \
-			 a static executable, or one whose environment drops LD_PRELOAD, bypasses it"
-				.to_owned()
+			if cfg!(windows) {
+				"SWOLE_HEAP counts allocations only under swole's allocation library, which swole injects and this \
+				 process never loaded"
+					.to_owned()
+			} else {
+				"SWOLE_HEAP counts allocations only under swole's allocation interposer, which this process never \
+				 loaded: a static executable, or one whose environment drops LD_PRELOAD, bypasses it"
+					.to_owned()
+			}
 		};
 		let start = find(c"swole_heap_start").ok_or_else(missing)?;
 		let stop = find(c"swole_heap_stop").ok_or_else(missing)?;

@@ -70,7 +70,8 @@ pub fn threads() -> Result<PathBuf, String> {
 }
 
 /// Writes the library that also counts heap allocations, the whole one when `shimmed`, else the
-/// one that counts threads alone, as [`install`] writes the whole one: on macOS, interpose.rs.
+/// one that counts threads alone, as [`install`] writes the whole one: on macOS, interpose.rs, and
+/// on Windows, inject.rs.
 pub fn heap(shimmed: bool) -> Result<PathBuf, String> {
 	if shimmed {
 		write("heap", HEAP)
@@ -88,10 +89,17 @@ fn write(name: &str, library: &[u8]) -> Result<PathBuf, String> {
 	if library.is_empty() {
 		return Err("swole's preload is built for x86_64 Linux alone, where it counts".to_owned());
 	}
-	let extension = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+	let extension = if cfg!(target_os = "macos") {
+		"dylib"
+	} else if cfg!(windows) {
+		"dll"
+	} else {
+		"so"
+	};
 	let path = crate::cache()?.join(format!("{name}-{}.{extension}", digest(library)));
-	// The loader splits LD_PRELOAD at each, and dyld DYLD_INSERT_LIBRARIES at a ':'.
-	if path.to_string_lossy().contains([':', ' ']) {
+	// The loader splits LD_PRELOAD at each, and dyld DYLD_INSERT_LIBRARIES at a ':'; Windows
+	// injects the library by its path alone.
+	if cfg!(unix) && path.to_string_lossy().contains([':', ' ']) {
 		return Err(format!(
 			"the preload's path {} holds a ':' or a space, which LD_PRELOAD cannot: point XDG_CACHE_HOME elsewhere",
 			path.display()

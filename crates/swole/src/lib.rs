@@ -138,13 +138,13 @@ const ALLOCS: &str = "swole allocs ";
 /// What a count of heap allocations prints, beside [`ALLOCS`], before the bytes the call allocated
 /// less every byte it freed, and the benchmark's name: a line of its own, since a name may hold
 /// spaces.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const RETAINED: &str = "swole retained ";
 
 /// What a count of heap allocations prints, beside [`ALLOCS`], before the bytes allocated less
 /// every byte freed from just before the case's setup to just before its counted call, and the
 /// benchmark's name.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const SETUP: &str = "swole setup ";
 
 #[cfg(target_os = "linux")]
@@ -157,7 +157,7 @@ mod windows;
 #[cfg(all(windows, target_pointer_width = "64"))]
 use windows as rusage;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod heap;
 
 #[cfg(target_os = "macos")]
@@ -378,11 +378,11 @@ fn run() -> Result<(), String> {
 			record(format_args!("{ALLOCS}bypassed {name}"))?;
 		}
 		// Elsewhere no allocation interposer counts, so its counts are uninhabited.
-		#[cfg(not(unix))]
+		#[cfg(not(any(unix, windows)))]
 		if let Some(never) = watch.allocs {
 			match never {}
 		}
-		#[cfg(unix)]
+		#[cfg(any(unix, windows))]
 		if let Some(allocs) = watch.allocs {
 			record(format_args!(
 				"{ALLOCS}{} {} {} {name}",
@@ -473,26 +473,26 @@ fn profiling() -> Result<(), String> {
 }
 
 /// The allocation interposer's controls, which swole preloaded.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn hooks() -> Result<Hooks, String> {
 	Hooks::find()
 }
 
 /// Elsewhere swole preloads no interposer.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn hooks() -> Result<Hooks, String> {
 	Err(format!("{HEAP}: swole's allocation interposer is Unix's"))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use heap::Hooks;
 
 /// Elsewhere there is no interposer to count with.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[derive(Clone, Copy)]
 enum Hooks {}
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl Hooks {
 	fn reaches(&self) -> bool {
 		match *self {}
@@ -511,7 +511,7 @@ use perf::Counters;
 /// How many threads swole's preload, or on macOS its interposer, saw the process start, when it
 /// loaded: a thread a case starts and joins within its call is gone before the case's end can list
 /// it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn started() -> Option<u64> {
 	static STARTED: std::sync::OnceLock<Option<extern "C" fn() -> u64>> = std::sync::OnceLock::new();
 	let started = *STARTED.get_or_init(|| {
@@ -523,7 +523,7 @@ fn started() -> Option<u64> {
 }
 
 /// Elsewhere swole preloads nothing.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn started() -> Option<u64> {
 	None
 }
@@ -892,11 +892,11 @@ pub mod __private {
 		pub(crate) heap: Option<crate::Hooks>,
 		/// The heap's net change from the case's setup to its first counted call, when the
 		/// interposer counts.
-		#[cfg(unix)]
+		#[cfg(any(unix, windows))]
 		setup: std::cell::Cell<Option<i64>>,
 		/// The threads the process had started as the case's setup began, when the interposer
 		/// counts it.
-		#[cfg(unix)]
+		#[cfg(any(unix, windows))]
 		setup_started: std::cell::Cell<Option<u64>>,
 		/// The bytes of the box the harness holds the case's sampler in, which the setup's
 		/// window counts and [`Meter::start`] takes back out.
@@ -914,9 +914,9 @@ pub mod __private {
 		/// Each perf counter's value, when they count.
 		pub counted: Option<Vec<u64>>,
 		/// What the allocation interposer counted, when it counts.
-		#[cfg(unix)]
+		#[cfg(any(unix, windows))]
 		pub allocs: Option<crate::heap::Counted>,
-		#[cfg(not(unix))]
+		#[cfg(not(any(unix, windows)))]
 		pub allocs: Option<std::convert::Infallible>,
 	}
 
@@ -963,9 +963,9 @@ pub mod __private {
 				name,
 				counters,
 				heap: None,
-				#[cfg(unix)]
+				#[cfg(any(unix, windows))]
 				setup: std::cell::Cell::new(None),
-				#[cfg(unix)]
+				#[cfg(any(unix, windows))]
 				setup_started: std::cell::Cell::new(None),
 				boxed: std::cell::Cell::new(0),
 				watch,
@@ -976,7 +976,7 @@ pub mod __private {
 		/// steps, and uncounted call leave, when the interposer counts: every thread's, so another
 		/// one there already, or started before the call, makes it a sample.
 		pub(crate) fn open_setup(&self) {
-			#[cfg(unix)]
+			#[cfg(any(unix, windows))]
 			if let Some(heap) = &self.heap {
 				if let Some(watch) = &self.watch {
 					watch.borrow_mut().look();
@@ -1003,7 +1003,7 @@ pub mod __private {
 			}
 			// Last, so nothing the meter does itself, such as listing the process's threads,
 			// counts as the call's.
-			#[cfg(unix)]
+			#[cfg(any(unix, windows))]
 			if let Some(heap) = &self.heap {
 				if self.setup.get().is_none() {
 					self.setup.set(Some(heap.retained() - self.boxed.get()));
@@ -1021,7 +1021,7 @@ pub mod __private {
 		/// Stops counting and dumps the count under the case's name.
 		#[inline(always)]
 		pub fn stop(&self) {
-			#[cfg(unix)]
+			#[cfg(any(unix, windows))]
 			if let Some(heap) = &self.heap {
 				heap.stop();
 			}
@@ -1081,7 +1081,7 @@ pub mod __private {
 				.transpose()?;
 			#[cfg(not(target_os = "linux"))]
 			let counted = self.counters.map(|counters| match counters {});
-			#[cfg(unix)]
+			#[cfg(any(unix, windows))]
 			let allocs = self
 				.heap
 				.map(|heap| {
@@ -1089,7 +1089,7 @@ pub mod __private {
 					Ok::<_, &str>(heap.read(setup))
 				})
 				.transpose()?;
-			#[cfg(not(unix))]
+			#[cfg(not(any(unix, windows)))]
 			let allocs = self.heap.map(|heap| match heap {});
 			Ok(Watched {
 				threaded: Some(watch.threaded),

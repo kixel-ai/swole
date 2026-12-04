@@ -28,4 +28,3 @@ Decided 2026-12-01 (maintainer, `/quest-import`, [kixel-ai/swole#104](https://gi
 ## Related
 
 - [Windows hardware counters](/quest/m1/windows/counters.md) - adds ETW hardware counters when elevated
-- [Windows heap allocations](/quest/m1/windows/allocs.md) - adds allocation counts through the injected DLL
