@@ -275,10 +275,8 @@ fn cli(args: &[String]) -> Result<(), String> {
 				Some((dashes, cargo)) if dashes == "--" => cargo,
 				Some(_) => return Err(USAGE.to_owned()),
 			};
-			let dir = Path::new(".")
-				.canonicalize()
-				.map_err(|e| format!("cannot resolve the working directory: {e}"))?;
-			let names = cargo::names(&dir, &cargo::Build { args: cargo })?;
+			// Relative, as `bench` builds its head, so Windows prints no verbatim `\\?\` path.
+			let names = cargo::names(Path::new("."), &cargo::Build { args: cargo })?;
 			// A listing that finds none fails as a run that measures none does.
 			if names.is_empty() {
 				return Err("no benchmark to list".to_owned());
