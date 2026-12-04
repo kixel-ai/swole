@@ -275,8 +275,14 @@ fn cli(args: &[String]) -> Result<(), String> {
 				Some((dashes, cargo)) if dashes == "--" => cargo,
 				Some(_) => return Err(USAGE.to_owned()),
 			};
-			// Relative, as `bench` builds its head, so Windows prints no verbatim `\\?\` path.
-			let names = cargo::names(Path::new("."), &cargo::Build { args: cargo })?;
+			// Resolved, so Cargo reads its config from the parents swole checks for a runner, and on
+			// Windows without the verbatim `\\?\` prefix.
+			let dir = Path::new(".")
+				.canonicalize()
+				.map_err(|e| format!("cannot resolve the working directory: {e}"))?;
+			#[cfg(windows)]
+			let dir = windows::ordinary(&dir)?;
+			let names = cargo::names(&dir, &cargo::Build { args: cargo })?;
 			// A listing that finds none fails as a run that measures none does.
 			if names.is_empty() {
 				return Err("no benchmark to list".to_owned());
