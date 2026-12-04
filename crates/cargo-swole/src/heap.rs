@@ -88,9 +88,13 @@ pub struct Pass<'a> {
 	pub library: &'a Path,
 	/// Whether the launch is padded, as a count's.
 	pub padded: bool,
+	/// Whether it launches through a [`crate::Launch`], as `sim`'s count does.
+	pub linked: bool,
 	/// The CPUs the pass beside it runs on, if pinned, so a benchmark that sizes its work by the
 	/// CPUs it may use allocates for the same work.
 	pub cpus: Option<&'a [usize]>,
+	/// Whether the pass must run on one CPU alone, as `sim`'s does, which its preload checks.
+	pub one_cpu: bool,
 }
 
 /// What an allocation pass measured and observed.
@@ -200,13 +204,26 @@ fn once(
 		.env_remove(perf::COUNTERS)
 		.env_remove(perf::INHERIT)
 		.env_remove(perf::ITERATIONS);
-	if let Some(cpus) = pass.cpus {
-		perf::pin_command(&mut command, cpus);
+	if pass.one_cpu {
+		command.env(crate::ONE_CPU, "1");
 	}
 	if pass.padded {
 		command.env(inputs::DIR, dir);
 	} else {
 		command.env_remove(inputs::DIR);
+	}
+	let launch = pass
+		.linked
+		.then(|| crate::Launch::new(&command))
+		.transpose()
+		.map_err(|err| format!("{}: {err}", job.label))?;
+	let mut command = match &launch {
+		Some(launch) => launch.command(&command),
+		None => command,
+	};
+	// On the command that runs, since a launch's copy keeps none of the original's hooks.
+	if let Some(cpus) = pass.cpus {
+		perf::pin_command(&mut command, cpus);
 	}
 	let env = crate::environment(&command, pass.library, &job.label, pass.padded)?;
 	let mut child = command
@@ -392,7 +409,9 @@ mod tests {
 		let pass = Pass {
 			library: &library,
 			padded: false,
+			linked: false,
 			cpus: None,
+			one_cpu: false,
 		};
 		let record = "echo 'swole allocs bypassed fixture'";
 		for (command, reason) in [

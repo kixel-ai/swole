@@ -1,7 +1,7 @@
 //! What a counted benchmark read of its host: the environment variables its process looked up
 //! and the paths it read, as swole's preload traced them (trace.rs), and the variables its build
 //! read, as Cargo reported the units it compiled. The variables, and each path the host owns, as
-//! its call, errno, and a link's target and never its contents, enter the benchmark's environment
+//! its call, errno, link target, and any regular setup file's digest, enter the benchmark's environment
 //! hash, which its series carry beside the host's fingerprint, so a benchmark that reads another
 //! value, or finds a path where another host has none, counts in a series of its own while every
 //! other keeps its own. A read a measured call made fails an exact count, whose cost then moves
@@ -18,6 +18,24 @@ use crate::reuse::Entry;
 /// The variable naming the directory the preload writes each process's trace to.
 pub const DIR: &str = "SWOLE_INPUTS";
 
+/// An opened object as the kernel named it, used only to validate local reuse.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Descriptor {
+	pub path: PathBuf,
+	pub inode: u64,
+	/// The major and minor numbers from statx, low word first.
+	pub device: u64,
+	pub mount: u64,
+}
+
+/// What the benchmark's call actually opened or read, for local reuse only.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Evidence {
+	Descriptor(Descriptor),
+	Stat(Vec<u8>),
+	Unverified,
+}
+
 /// What one benchmark's processes read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Trace {
@@ -25,13 +43,21 @@ pub struct Trace {
 	/// the harness or its launch sets left out.
 	pub env: BTreeMap<String, BTreeSet<Option<String>>>,
 	/// Each path read, by call, with what it found: `<call> <errno> <path>`, then a link's target
-	/// (`-> <target>`), `fopen`'s mode (`mode=<mode>`), and the call's flags or mode
-	/// (`flags=<hex>`) when not 0. A process's look under `/proc/self/` at itself is left out.
+	/// (`-> <target>`), an open or access mode (`mode=<mode>`), a statx mask (`mask=<mask>`),
+	/// and the call's flags (`flags=<hex>`). A process's look under `/proc/self/` at itself is left out.
 	pub files: BTreeSet<String>,
+	/// Open-time observations indexed by the entry kept in the human-readable file list.
+	pub(crate) opened: BTreeMap<String, BTreeSet<Opened>>,
+	/// Cache evidence from successful calls, by file record.
+	pub(crate) evidence: BTreeMap<String, BTreeSet<Evidence>>,
+	/// Whether any pass left an incomplete cache-only trace.
+	pub(crate) cache_partial: bool,
 	/// Each stack seen at a possible cgroup quota probe, encoded as executable-relative addresses.
 	pub quota_callers: BTreeMap<String, BTreeSet<Option<String>>>,
 	/// Callers that read the process's cgroup membership, kept out of the reported file inputs.
 	pub cgroup_callers: BTreeSet<Option<String>>,
+	/// Callers that stat the process's cgroup membership descriptor.
+	pub cgroup_stat_callers: BTreeSet<Option<String>>,
 	/// Each read a measured call made, as a run that fails names it.
 	pub measured: BTreeSet<String>,
 	/// The value each process that measured first read each variable with, which the merged
@@ -43,6 +69,160 @@ pub struct Trace {
 	pub window: bool,
 	/// How many processes left a trace, the most any one count of the benchmark had.
 	pub processes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Opened {
+	pub(crate) line: String,
+	call: String,
+	requested: PathBuf,
+	resolved: PathBuf,
+	stamp: String,
+	/// Allocation passes have their own sampling decision, independent of instructions.
+	allocation_exact: Option<bool>,
+}
+
+/// Each external file's digest a run has verified, by resolved path and open-time identity.
+pub type Digests = BTreeMap<(PathBuf, String), String>;
+
+/// A file's open-time identity, as swole's preload writes it; only Linux produces these.
+#[cfg(unix)]
+fn stamp(meta: &std::fs::Metadata) -> String {
+	use std::os::unix::fs::MetadataExt;
+	format!(
+		"{:016x}{:016x}{:016x}{:016x}{:016x}{:016x}{:016x}",
+		meta.dev(),
+		meta.ino(),
+		meta.size(),
+		meta.mtime(),
+		meta.mtime_nsec(),
+		meta.ctime(),
+		meta.ctime_nsec()
+	)
+}
+
+impl Opened {
+	pub(crate) fn hashes(&self, roots: &Roots) -> bool {
+		self.stamp != "path" && !self.reopened_unnamed() && !self.pseudo() && !roots.owns(&self.resolved)
+	}
+
+	/// Whether setup reopened, through a descriptor link, a file with no name left, such as an
+	/// `O_TMPFILE` it made, which no other run could read. An unnamed file opened by its old name
+	/// was a fixture unlinked after the open found it, whose contents cannot be checked.
+	fn reopened_unnamed(&self) -> bool {
+		self.stamp == "unlinked" && self.descriptor()
+	}
+
+	/// Whether setup opened a descriptor link, which names another file in swole's process.
+	fn descriptor(&self) -> bool {
+		["/dev/fd", "/dev/stdin", "/dev/stdout", "/dev/stderr"]
+			.iter()
+			.any(|link| self.requested.starts_with(link))
+			|| self
+				.requested
+				.strip_prefix("/proc")
+				.is_ok_and(|rest| rest.components().nth(1).is_some_and(|part| part.as_os_str() == "fd"))
+	}
+
+	/// Some virtual devices can block and CPU speeds change between reads.
+	pub(crate) fn skip_reuse(&self) -> bool {
+		(self.resolved.starts_with("/dev") && !self.resolved.starts_with("/dev/shm"))
+			|| self.resolved == Path::new("/proc/cpuinfo")
+	}
+
+	/// Whether reading the contents would observe a kernel pseudo-file.
+	pub(crate) fn pseudo(&self) -> bool {
+		self.stamp == "pseudo"
+			|| ["/dev", "/sys", "/proc"]
+				.iter()
+				.any(|root| self.resolved.starts_with(root))
+	}
+
+	/// No open-time identity can be checked here, so no recorded open counts as unchanged.
+	#[cfg(not(unix))]
+	pub(crate) fn current(&self, _: bool) -> bool {
+		false
+	}
+
+	/// Whether the original pathname still reaches the recorded file.
+	#[cfg(unix)]
+	pub(crate) fn current(&self, verify_stamp: bool) -> bool {
+		// A descriptor link, or one into the process's own `/proc` entry, resolves elsewhere in
+		// swole's process, so only the file it reached can be checked.
+		let path = if self.descriptor() || process_entry(&self.resolved) {
+			&self.resolved
+		} else if self.requested.canonicalize().ok().as_ref() != Some(&self.resolved) {
+			return false;
+		} else {
+			&self.requested
+		};
+		!verify_stamp || path.metadata().is_ok_and(|meta| stamp(&meta) == self.stamp)
+	}
+
+	/// Only `sim` records opens, which needs Linux.
+	#[cfg(not(unix))]
+	fn digest(&self, _: &mut Digests) -> Result<String, String> {
+		Err("swole sim needs Linux with Valgrind Callgrind".to_owned())
+	}
+
+	/// The file's digest, streamed once a run for each identity, checked against the open each time.
+	#[cfg(unix)]
+	fn digest(&self, digests: &mut Digests) -> Result<String, String> {
+		use std::os::unix::fs::OpenOptionsExt;
+		let key = (self.resolved.clone(), self.stamp.clone());
+		let read = || -> std::io::Result<String> {
+			match self.stamp.as_str() {
+				"unlinked" => {
+					return Err(std::io::Error::other(
+						"it was unlinked before setup's open could identify it",
+					));
+				}
+				"unknown" => {
+					return Err(std::io::Error::other(
+						"swole's preload could not identify the file setup opened",
+					));
+				}
+				_ => {}
+			}
+			// A replacement FIFO must never block verification. These flags are Linux's,
+			// the only host that produces open-time observations.
+			let mut file = std::fs::OpenOptions::new()
+				.read(true)
+				.custom_flags(0o4000 | 0o400) // O_NONBLOCK | O_NOCTTY
+				.open(&self.resolved)?;
+			let verify = |file: &std::fs::File| -> std::io::Result<()> {
+				let meta = file.metadata()?;
+				if !meta.is_file() || stamp(&meta) != self.stamp {
+					return Err(std::io::Error::other("file identity changed since setup opened it"));
+				}
+				Ok(())
+			};
+			verify(&file)?;
+			let digest = match digests.get(&key) {
+				Some(digest) => digest.clone(),
+				None => {
+					let digest = crate::reuse::hash_contents(&mut file)?;
+					verify(&file)?;
+					digest
+				}
+			};
+			if self.requested != self.resolved && !self.current(true) {
+				return Err(std::io::Error::other(
+					"the path no longer resolves to the file setup opened",
+				));
+			}
+			Ok(digest)
+		};
+		let digest = read().map_err(|err| {
+			format!(
+				"cannot verify external setup file {} (opened as {}): {err}",
+				self.resolved.display(),
+				self.requested.display()
+			)
+		})?;
+		digests.insert(key, digest.clone());
+		Ok(digest)
+	}
 }
 
 /// Whether a variable is one swole's harness, its launch, or Cargo's sets for the process or its
@@ -86,9 +266,9 @@ fn own(path: &str) -> bool {
 /// Where `path` lands, with each `..` taken from the directory the path reached so far, as the
 /// host resolves it through any link, so a path is judged and named where it lands. A directory
 /// that is gone is taken as spelled.
-fn landing(path: &str) -> PathBuf {
+pub(crate) fn landing(path: &Path) -> PathBuf {
 	let mut clean = PathBuf::new();
-	for part in Path::new(path).components() {
+	for part in path.components() {
 		if part == Component::ParentDir {
 			if let Ok(real) = clean.canonicalize() {
 				clean = real;
@@ -101,25 +281,136 @@ fn landing(path: &str) -> PathBuf {
 	clean
 }
 
-/// Whether `path` belongs to the run or the build, not the host, so no series may name it: the
-/// Nix store, whose paths name the shell's derivations; the temporary directories, whose files a
-/// setup names afresh each run; another process's `/proc/<pid>`; and the cgroup hierarchy,
-/// whose slice and scope the launch picked, such as the `quest-gate-<uuid>.scope` that
-/// `std::thread::available_parallelism` reads `cpu.max` under.
-fn launch_path(path: &Path) -> bool {
-	path.starts_with("/nix/store")
-		|| path.starts_with("/sys/fs/cgroup")
-		|| ["/tmp", "/var/tmp", "/dev/shm"].iter().any(|dir| path.starts_with(dir))
-		|| path.starts_with(std::env::temp_dir())
-		|| path
-			.strip_prefix("/proc")
-			.ok()
-			.and_then(|rest| rest.components().next())
-			.is_some_and(|pid| pid.as_os_str().as_encoded_bytes().iter().all(u8::is_ascii_digit))
+/// Locations owned by a particular benchmark launch and its build. Build roots carry
+/// location-independent names so two checkout or build aliases cannot trade fixture digests.
+pub(crate) struct Roots<'a> {
+	owned: &'a BTreeMap<PathBuf, String>,
+	invocation: &'a Path,
+	temps: BTreeSet<PathBuf>,
+}
+
+impl<'a> Roots<'a> {
+	/// `scratch` names where setup's temporary files go besides the host's own temporary
+	/// directories: the launch's `TMPDIR` and [`Units::scratch`].
+	pub(crate) fn new(
+		owned: &'a BTreeMap<PathBuf, String>,
+		invocation: &'a Path,
+		scratch: impl IntoIterator<Item = PathBuf>,
+	) -> Self {
+		let mut temps = BTreeSet::from([
+			PathBuf::from("/tmp"),
+			PathBuf::from("/var/tmp"),
+			PathBuf::from("/dev/shm"),
+		]);
+		temps.extend(scratch);
+		// Each on its own, so a symlink names no scratch beside its target.
+		temps.extend(
+			temps
+				.iter()
+				.filter_map(|root| root.canonicalize().ok())
+				.collect::<Vec<_>>(),
+		);
+		Self {
+			owned,
+			invocation,
+			temps,
+		}
+	}
+
+	fn launch(&self, path: &Path) -> bool {
+		path.starts_with("/nix/store")
+			|| path.starts_with("/sys/fs/cgroup")
+			|| self.temps.iter().any(|root| path.starts_with(root))
+			|| process_entry(path)
+	}
+
+	fn owns(&self, path: &Path) -> bool {
+		path.starts_with(self.invocation) || self.launch(path) || self.owned.keys().any(|root| path.starts_with(root))
+	}
+
+	/// The stable name and root of a checkout, build, or invocation alias.
+	fn alias_root(&self, path: &Path) -> Option<(&Path, &str)> {
+		let matching = || self.owned.iter().rev().filter(|(root, _)| path.starts_with(root));
+		let most_specific = matching().next();
+		// A member's version is part of its Cargo package ID. Within the repository,
+		// its relative path identifies it across package releases and checkout locations.
+		let found = match most_specific {
+			Some((_, label)) if label.starts_with("package/") || label == "workspace" => matching()
+				.find(|(_, label)| *label == "checkout")
+				.or_else(|| matching().find(|(_, label)| *label == "workspace"))
+				.or(most_specific),
+			_ => most_specific,
+		};
+		found.map(|(root, label)| (root.as_path(), label.as_str())).or_else(|| {
+			path.starts_with(self.invocation)
+				.then_some((self.invocation, "invocation"))
+		})
+	}
+
+	fn scratch(&self, path: &Path) -> bool {
+		let owned = self.alias_root(path);
+		self.temps
+			.iter()
+			.any(|temp| path.starts_with(temp) && owned.is_none_or(|(root, _)| temp.starts_with(root)))
+	}
+
+	fn scratch_alias(&self, path: &Path) -> bool {
+		// Resolve only the parent for scratch ownership. The requested leaf identifies
+		// which fixture link was opened, even if two links exchange targets.
+		self.scratch(path)
+			|| path
+				.parent()
+				.and_then(|p| p.canonicalize().ok())
+				.is_some_and(|p| self.scratch(&p))
+	}
+
+	fn alias(&self, path: &Path) -> Option<String> {
+		if self.scratch_alias(path) {
+			return None;
+		}
+		if let Some((root, label)) = self.alias_root(path) {
+			return Some(format!("{label}/{}", path_text(path.strip_prefix(root).ok()?)));
+		}
+		(!self.launch(path)).then(|| path_text(path))
+	}
+}
+
+/// Whether `path` is under one process's `/proc/<pid>`.
+fn process_entry(path: &Path) -> bool {
+	path.strip_prefix("/proc")
+		.ok()
+		.and_then(|rest| rest.components().next())
+		.is_some_and(|pid| pid.as_os_str().as_encoded_bytes().iter().all(u8::is_ascii_digit))
 }
 
 /// A field as the preload escapes it, every byte but printable ASCII as `\xNN`.
-fn unescape(field: &str) -> Result<String, String> {
+/// A hashed file's path as text that keeps each distinct name distinct: UTF-8 as itself, and
+/// each other byte, and `\`, as `\xNN`. Reuse never looks these up, unlike the lossy `files`.
+fn path_text(path: &Path) -> String {
+	let mut out = String::new();
+	for chunk in path.as_os_str().as_encoded_bytes().utf8_chunks() {
+		out += &chunk.valid().replace('\\', "\\x5c");
+		for byte in chunk.invalid() {
+			out += &format!("\\x{byte:02x}");
+		}
+	}
+	out
+}
+
+/// A path the preload wrote as raw bytes.
+#[cfg(unix)]
+fn os_path(bytes: Vec<u8>) -> Result<PathBuf, String> {
+	use std::os::unix::ffi::OsStringExt;
+	Ok(std::ffi::OsString::from_vec(bytes).into())
+}
+
+/// Only `sim` traces opens, which needs Linux.
+#[cfg(not(unix))]
+fn os_path(_: Vec<u8>) -> Result<PathBuf, String> {
+	Err("swole sim needs Linux with Valgrind Callgrind".to_owned())
+}
+
+fn unescape(field: &str) -> Result<Vec<u8>, String> {
 	let mut out = Vec::with_capacity(field.len());
 	let mut bytes = field.bytes();
 	while let Some(byte) = bytes.next() {
@@ -135,12 +426,49 @@ fn unescape(field: &str) -> Result<String, String> {
 				.ok_or(format!("{field} escapes a byte wrongly"))?,
 		);
 	}
-	Ok(String::from_utf8_lossy(&out).into_owned())
+	Ok(out)
+}
+
+/// Reads the cache-only sidecar. A partial or malformed sidecar cannot validate reuse.
+fn evidence(text: &str) -> Option<BTreeMap<&str, BTreeSet<Evidence>>> {
+	let mut out = BTreeMap::<_, BTreeSet<_>>::new();
+	for line in text.strip_suffix("end\n")?.lines() {
+		let (record, value) = line.split_once('\t')?;
+		let evidence = if matches!(value, "d" | "s ") {
+			Evidence::Unverified
+		} else if let Some(stat) = value.strip_prefix("s ") {
+			Evidence::Stat(unescape(stat).ok()?)
+		} else {
+			let mut fields = value.strip_prefix("d ")?.splitn(4, ' ');
+			let inode = u64::from_str_radix(fields.next()?, 16).ok()?;
+			let device = u64::from_str_radix(fields.next()?, 16).ok()?;
+			let mount = u64::from_str_radix(fields.next()?, 16).ok()?;
+			let name = unescape(fields.next()?).ok()?;
+			#[cfg(unix)]
+			let path = {
+				use std::os::unix::ffi::OsStringExt;
+				PathBuf::from(std::ffi::OsString::from_vec(name))
+			};
+			#[cfg(not(unix))]
+			let path = PathBuf::from(String::from_utf8(name).ok()?);
+			Evidence::Descriptor(Descriptor {
+				path,
+				inode,
+				device,
+				mount,
+			})
+		};
+		out.entry(record).or_default().insert(evidence);
+	}
+	Some(out)
 }
 
 impl Trace {
 	/// Adds what one process's trace, `text`, recorded.
-	fn parse(&mut self, text: &str) -> Result<(), String> {
+	pub(crate) fn parse(&mut self, text: &str, cache: Option<&str>) -> Result<(), String> {
+		let evidence = cache.and_then(evidence);
+		self.cache_partial |= cache.is_some() && evidence.is_none();
+		let evidence = evidence.unwrap_or_default();
 		let mut ended = false;
 		for line in text.lines() {
 			match line {
@@ -171,8 +499,39 @@ impl Trace {
 			) else {
 				return Err(format!("its trace holds a line swole cannot read: {line}"));
 			};
-			let detail = fields.next().map(unescape).transpose()?;
+			let mut detail = fields
+				.next()
+				.map(unescape)
+				.transpose()?
+				.map(|value| String::from_utf8_lossy(&value).into_owned());
+			let raw_subject = subject;
+			// Only opens append an observation; a statx line's next field is a quota probe's callers.
+			let observed = if matches!(call, "open" | "openat" | "fopen") {
+				(fields.next(), fields.next(), fields.next())
+			} else {
+				(None, None, None)
+			};
+			let observation = match observed {
+				(Some(resolved), Some(stamp), None) => {
+					let path = |s| unescape(s).and_then(os_path);
+					Some(Opened {
+						line: line.to_owned(),
+						call: call.to_owned(),
+						requested: path(raw_subject)?,
+						resolved: path(resolved)?,
+						stamp: stamp.to_owned(),
+						allocation_exact: None,
+					})
+				}
+				(None, None, None) => None,
+				_ => return Err(format!("its trace holds a line swole cannot read: {line}")),
+			};
 			let subject = unescape(subject)?;
+			let subject = String::from_utf8_lossy(&subject).into_owned();
+			let flags: i32 = flags
+				.parse()
+				.map_err(|_| format!("its trace holds a line swole cannot read: {line}"))?;
+			let fd_stat = Entry::descriptor_stat(call, flags);
 			let measured = match phase {
 				"setup" => false,
 				"measured" => true,
@@ -200,28 +559,56 @@ impl Trace {
 			} else if Path::new(&subject) == Path::new("/proc/self/cgroup")
 				|| Path::new(&subject) == Path::new("/proc/thread-self/cgroup")
 			{
-				let quota = subject == "/proc/self/cgroup" && matches!(call, "open" | "openat");
-				self.cgroup_callers.insert(detail.filter(|_| quota));
+				if fd_stat {
+					let callers = if call == "statx" {
+						fields.next().map(str::to_owned)
+					} else {
+						detail
+					};
+					self.cgroup_stat_callers.insert(callers.filter(|_| result == "0"));
+				} else {
+					let quota = subject == "/proc/self/cgroup" && matches!(call, "open" | "openat");
+					self.cgroup_callers.insert(detail.filter(|_| quota));
+				}
 			} else if !own(&subject) {
 				let mut entry = format!("{call} {result} {subject}");
+				let statx = matches!(call, "statx" | "statx_cwd");
 				let quota = subject.starts_with("/sys/fs/cgroup/")
-					&& (matches!(call, "open" | "openat") && subject.ends_with("/cpu.max")
+					&& ((matches!(call, "open" | "openat") || fd_stat) && subject.ends_with("/cpu.max")
 						|| matches!(call, "stat" | "statx") && subject.ends_with("/cgroup.controllers"));
-				if !quota {
-					match &detail {
-						Some(target) if call.starts_with("readlink") => entry += &format!(" -> {target}"),
-						Some(mode) => entry += &format!(" mode={mode}"),
-						None => {}
-					}
+				let callers = if quota && !statx {
+					detail.take()
+				} else if quota {
+					fields.next().map(str::to_owned)
+				} else {
+					None
+				};
+				let replay = detail.is_some() && (statx || matches!(call, "access" | "faccessat" | "faccessat_fd"));
+				match detail {
+					Some(target) if call.starts_with("readlink") => entry += &format!(" -> {target}"),
+					Some(mask) if statx => entry += &format!(" mask={mask}"),
+					Some(mode) if !mode.is_empty() => entry += &format!(" mode={mode}"),
+					Some(_) => {}
+					None => {}
 				}
-				let flags: i32 = flags
-					.parse()
-					.map_err(|_| format!("its trace holds a line swole cannot read: {line}"))?;
-				if flags != 0 {
+				if flags != 0 || replay {
 					entry += &format!(" flags={flags:#x}");
 				}
+				// A quota probe's file names the launch's scope; reuse verifies it per scope instead.
+				if let Some(opened) = observation.filter(|_| !quota) {
+					self.opened.entry(entry.clone()).or_default().insert(opened);
+				}
+				if result == "0" && (Entry::uses_descriptor(call, flags) || Entry::pathname_stat(call, flags)) {
+					let observed = self.evidence.entry(entry.clone()).or_default();
+					match evidence.get(line) {
+						Some(values) => observed.extend(values.iter().cloned()),
+						None => {
+							observed.insert(Evidence::Unverified);
+						}
+					}
+				}
 				if quota {
-					self.quota_callers.entry(entry.clone()).or_default().insert(detail);
+					self.quota_callers.entry(entry.clone()).or_default().insert(callers);
 				}
 				self.files.insert(entry);
 			}
@@ -250,7 +637,12 @@ impl Trace {
 			};
 			let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
 			let mut one = Self::default();
-			one.parse(&text)
+			let cache = match std::fs::read_to_string(dir.join(format!("cache.{pid}"))) {
+				Ok(text) => Some(text),
+				Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+				Err(_) => Some(String::new()),
+			};
+			one.parse(&text, cache.as_deref())
 				.map_err(|err| format!("{label}: process {pid}: {err}; its output is in {}", dir.display()))?;
 			if one.window {
 				windowed.insert(pid.to_owned());
@@ -280,13 +672,13 @@ impl Trace {
 
 	/// Adds what `other`, another count of the same benchmark, read.
 	pub fn extend(&mut self, other: &Trace) {
-		self.extend_observations(other);
+		self.extend_observations(other, None);
 		self.measured.extend(other.measured.iter().cloned());
 		self.window &= other.window;
 	}
 
 	/// Adds inputs from another pass, whose measurement window is checked separately.
-	pub fn extend_observations(&mut self, other: &Trace) {
+	pub fn extend_observations(&mut self, other: &Trace, allocation_exact: Option<bool>) {
 		for (name, values) in &other.env {
 			self.env.entry(name.clone()).or_default().extend(values.iter().cloned());
 		}
@@ -297,6 +689,22 @@ impl Trace {
 				.extend(values.iter().cloned());
 		}
 		self.files.extend(other.files.iter().cloned());
+		for (entry, opens) in &other.opened {
+			self.opened
+				.entry(entry.clone())
+				.or_default()
+				.extend(opens.iter().cloned().map(|mut open| {
+					open.allocation_exact = allocation_exact.or(open.allocation_exact);
+					open
+				}));
+		}
+		self.cache_partial |= other.cache_partial;
+		for (entry, targets) in &other.evidence {
+			self.evidence
+				.entry(entry.clone())
+				.or_default()
+				.extend(targets.iter().cloned());
+		}
 		for (entry, callers) in &other.quota_callers {
 			self.quota_callers
 				.entry(entry.clone())
@@ -304,16 +712,15 @@ impl Trace {
 				.extend(callers.iter().cloned());
 		}
 		self.cgroup_callers.extend(other.cgroup_callers.iter().cloned());
+		self.cgroup_stat_callers
+			.extend(other.cgroup_stat_callers.iter().cloned());
 		self.processes = self.processes.max(other.processes);
 	}
 
-	/// Each path the host owns that was read, as its call, errno, and a link's target, and not its
-	/// contents, which a host changes from run to run, such as `/proc/cpuinfo`'s clock speeds. Left
-	/// out are paths under `outside`, the checkout and what the build wrote, and those the launch
-	/// picked (`launch_path`), which another host with the same shell would not share.
-	pub fn host(&self, outside: &[&Path]) -> BTreeSet<String> {
-		let ours = |path: &Path| launch_path(path) || outside.iter().any(|root| path.starts_with(root));
-		self.files
+	/// Each host path read and the verified contents of regular files opened for reading.
+	pub fn host(&self, roots: &Roots, exact: bool, digests: &mut Digests) -> Result<BTreeSet<String>, String> {
+		let mut host: BTreeSet<_> = self
+			.files
 			.iter()
 			.filter_map(|line| {
 				// A line the preload wrote parses; one that does not is the host's.
@@ -324,13 +731,17 @@ impl Trace {
 				// A path reaching its directory by `..` is judged and named where it lands, not where it
 				// starts, so sibling checkouts reading `../x` read the same path.
 				let path = if entry.path.split('/').any(|part| part == "..") {
-					landing(&entry.path)
+					landing(Path::new(&entry.path))
 				} else {
 					PathBuf::from(&entry.path)
 				};
 				// Nor is the process's own `/proc/self` link, whose target is its pid. Reuse still
 				// sees it in `files`.
-				if ours(&path)
+				// A descriptor's number is no input once its file's digest stands for the open.
+				let opens = self.opened.get(line);
+				if roots.owns(&path)
+					|| (opens.is_some() && roots.scratch_alias(&path))
+					|| opens.is_some_and(|opens| opens.iter().all(|open| open.descriptor() && open.hashes(roots)))
 					|| path == Path::new("/proc/self")
 					|| path == Path::new("/proc/thread-self")
 					|| ["fork", "posix_spawn", "posix_spawnp", "system", "popen", "socket"]
@@ -344,13 +755,32 @@ impl Trace {
 				if let Some(target) = entry.target.filter(|target| {
 					// A relative target is relative to its link's directory.
 					let linked = Path::new(&entry.path).parent().unwrap_or(Path::new("/")).join(target);
-					!ours(&landing(&linked.to_string_lossy()))
+					!roots.owns(&landing(&linked))
 				}) {
 					host += &format!(" -> {target}");
 				}
 				Some(host)
 			})
-			.collect()
+			.collect();
+		// Other opens stay path-only in `files`: a descriptor's target, such as stdin's terminal or
+		// pipe, can differ between runs.
+		for opened in self.opened.values().flatten().filter(|opened| opened.hashes(roots)) {
+			let path = &opened.resolved;
+			let mut entry = format!("{} 0 {}", opened.call, path_text(path));
+			if opened.requested != *path
+				&& !opened.descriptor()
+				&& let Some(alias) = roots.alias(&opened.requested)
+			{
+				entry += &format!(" opened-as={alias}");
+			}
+			match opened.digest(digests) {
+				Ok(hash) => entry += &format!(" digest={hash}"),
+				Err(error) if opened.allocation_exact.unwrap_or(exact) => return Err(error),
+				Err(_) => entry.push_str(" unverified"),
+			}
+			host.insert(entry);
+		}
+		Ok(host)
 	}
 
 	/// Each path read, and a link's target, relative to `root` when it or under it.
@@ -458,7 +888,7 @@ pub struct Units {
 	dirs: BTreeSet<PathBuf>,
 	/// Each package's directory, where `CARGO_MANIFEST_DIR` points a benchmark at its fixtures:
 	/// a path dependency beside the workspace, or a registry or git source under Cargo's home.
-	packages: BTreeSet<PathBuf>,
+	packages: BTreeMap<PathBuf, String>,
 }
 
 impl Units {
@@ -478,7 +908,26 @@ impl Units {
 					.as_str()
 					.and_then(|path| Path::new(path).parent())
 				{
-					self.packages.insert(dir.to_owned());
+					// Cargo's path package ID includes the checkout location before the fragment, or
+					// before 1.77, in parentheses after the name and version.
+					let label = if let Some((name, version)) = package
+						.strip_suffix(')')
+						.and_then(|id| id.split_once(" (path+"))
+						.and_then(|(id, _)| id.split_once(' '))
+					{
+						format!("{name}@{version}")
+					} else if let Some(id) = package.strip_prefix("path+") {
+						let (source, version) = id.rsplit_once('#').unwrap_or((id, ""));
+						let name = source.rsplit('/').next().unwrap_or(source);
+						if version.contains('@') {
+							version.to_owned()
+						} else {
+							format!("{name}@{version}")
+						}
+					} else {
+						package.clone()
+					};
+					self.packages.insert(dir.to_owned(), format!("package/{label}"));
 				}
 				for name in filenames.iter().filter_map(Value::as_str) {
 					if let Some(dir) = Path::new(name).parent()
@@ -522,13 +971,42 @@ impl Units {
 	/// The directories the build owns: those it wrote its units under, each the one above a `deps`
 	/// directory (the profile's, holding its `build` scripts' `OUT_DIR`s and `examples` too,
 	/// wherever Cargo put it), and its packages', each also as it resolves through a symlink.
-	pub fn outputs(&self) -> BTreeSet<PathBuf> {
+	pub fn outputs(&self) -> BTreeMap<PathBuf, String> {
+		let profiles: Vec<_> = self.dirs.iter().filter_map(|dir| dir.parent()).collect();
+		// Native and cross profiles share Cargo's output tree. Strip the shared host prefix
+		// while retaining, for example, release and aarch64-unknown-linux-gnu/release.
+		let parent = profiles.first().and_then(|p| p.parent()).and_then(|p| {
+			p.ancestors()
+				.find(|root| profiles.iter().all(|profile| profile.starts_with(root)))
+		});
+		let mut roots = self.packages.clone();
+		for &profile in &profiles {
+			let name = profile.file_name().map(Path::new).unwrap_or(profile);
+			let relative = if profiles
+				.iter()
+				.any(|&other| other != profile && other.file_name() == profile.file_name())
+			{
+				parent.and_then(|root| profile.strip_prefix(root).ok()).unwrap_or(name)
+			} else {
+				name
+			};
+			roots.insert(profile.to_owned(), format!("profile/{}", relative.display()));
+		}
+		for (root, label) in roots.clone() {
+			if let Ok(real) = root.canonicalize() {
+				roots.insert(real, label);
+			}
+		}
+		roots
+	}
+
+	/// Cargo's `CARGO_TARGET_TMPDIR`, `tmp` beside each profile's directory, wherever the build
+	/// is. It comes from the profile's path as Cargo reports it, before any symlink resolves,
+	/// since a symlinked profile's `tmp` is beside the link, not beside its target.
+	pub fn scratch(&self) -> BTreeSet<PathBuf> {
 		self.dirs
 			.iter()
-			.filter_map(|dir| dir.parent())
-			.chain(self.packages.iter().map(PathBuf::as_path))
-			.flat_map(|dir| [Some(dir.to_owned()), dir.canonicalize().ok()])
-			.flatten()
+			.filter_map(|dir| Some(dir.parent()?.parent()?.join("tmp")))
 			.collect()
 	}
 
@@ -606,7 +1084,10 @@ fn dep_info(output: &Path) -> PathBuf {
 			.and_then(|dir| dir.to_str())
 			.and_then(|dir| dir.rsplit_once('-'))
 	{
-		return output.with_file_name(format!("build_script_{}-{hash}.d", stem.replace('-', "_")));
+		return output.with_file_name(format!(
+			"build_script_{}-{hash}.d",
+			stem.strip_suffix(".exe").unwrap_or(stem).replace('-', "_")
+		));
 	}
 	let stem = match name.rsplit_once('.') {
 		Some((stem, "rlib" | "rmeta" | "so" | "a" | "dylib")) => stem.strip_prefix("lib").unwrap_or(stem),
@@ -621,6 +1102,7 @@ fn dep_info(output: &Path) -> PathBuf {
 /// same bytes. rustc names it by the crate, with `_` for `-`, and a library's may carry no hash,
 /// so no name is assumed.
 fn copied_from(output: &Path, dirs: &BTreeSet<PathBuf>) -> Result<PathBuf, String> {
+	#[cfg(unix)]
 	use std::os::unix::fs::MetadataExt;
 	let meta = std::fs::metadata(output).map_err(|e| format!("cannot read {}: {e}", output.display()))?;
 	let mut sized = Vec::new();
@@ -638,6 +1120,7 @@ fn copied_from(output: &Path, dirs: &BTreeSet<PathBuf>) -> Result<PathBuf, Strin
 			if !found.is_file() || path == output {
 				continue;
 			}
+			#[cfg(unix)]
 			if (found.dev(), found.ino()) == (meta.dev(), meta.ino()) {
 				return Ok(path);
 			}
@@ -726,6 +1209,12 @@ mod tests {
 				 measured stat 0 0 /etc/hosts\n\
 				 window\n\
 				 end\n",
+				Some(
+					"setup open 0 524288 /work/fixtures/a\\x20b.bin\td 123 456 000000000000abcd /work/real\\x20file\n\
+					 setup fopen 0 0 /work/conf r\td 234 567 000000000000cdef /work/real-conf\n\
+					 setup fopen 0 0 /work/conf r\td\n\
+					 end\n",
+				),
 			)
 			.unwrap();
 		assert_eq!(
@@ -748,6 +1237,27 @@ mod tests {
 		assert_eq!(trace.first["RUST_LOG"], BTreeSet::from([None]));
 		assert!(!trace.first.contains_key("LD_PRELOAD"));
 		assert_eq!(
+			trace.evidence["open 0 /work/fixtures/a b.bin flags=0x80000"],
+			BTreeSet::from([Evidence::Descriptor(Descriptor {
+				path: PathBuf::from("/work/real file"),
+				inode: 0x123,
+				device: 0x456,
+				mount: 0xabcd,
+			})]),
+		);
+		assert_eq!(
+			trace.evidence["fopen 0 /work/conf mode=r"],
+			BTreeSet::from([
+				Evidence::Unverified,
+				Evidence::Descriptor(Descriptor {
+					path: PathBuf::from("/work/real-conf"),
+					inode: 0x234,
+					device: 0x567,
+					mount: 0xcdef,
+				}),
+			]),
+		);
+		assert_eq!(
 			trace.files(Path::new("/work")),
 			[
 				"fopen 0 conf mode=r",
@@ -767,6 +1277,7 @@ mod tests {
 		);
 	}
 
+	#[cfg(unix)]
 	#[test]
 	fn names_the_host_paths_by_call_errno_and_target_leaving_out_the_run_and_the_build() {
 		let mut trace = Trace::default();
@@ -785,12 +1296,14 @@ mod tests {
 				 setup readlink 2 0 /etc/missing\n\
 				 setup fopen 0 0 /etc/hostname r\n\
 				 end\n",
+				None,
 			)
 			.unwrap();
-		let outside = [Path::new("/my work"), Path::new("/build/release")];
+		let dirs = BTreeMap::from([(PathBuf::from("/build/release"), "profile/release".to_owned())]);
+		let outside = Roots::new(&dirs, Path::new("/my work"), [std::env::temp_dir()]);
 		// The call, errno, and a link's target a host owns; no mode, flags, or contents.
 		assert_eq!(
-			trace.host(&outside),
+			trace.host(&outside, true, &mut Digests::new()).unwrap(),
 			BTreeSet::from([
 				"fopen 0 /etc/hostname".to_owned(),
 				"open 0 /proc/1x/status".to_owned(),
@@ -805,9 +1318,19 @@ mod tests {
 		// from another checkout are the same one.
 		let host = |lines: &str| {
 			let mut trace = Trace::default();
-			trace.parse(&format!("{lines}end\n")).unwrap();
+			trace.parse(&format!("{lines}end\n"), None).unwrap();
 			Env {
-				host: trace.host(&[Path::new("/a"), Path::new("/b")]),
+				host: trace
+					.host(
+						&Roots::new(
+							&BTreeMap::from([(PathBuf::from("/b"), "build".to_owned())]),
+							Path::new("/a"),
+							[std::env::temp_dir()],
+						),
+						true,
+						&mut Digests::new(),
+					)
+					.unwrap(),
 				..Env::default()
 			}
 		};
@@ -824,8 +1347,8 @@ mod tests {
 		// process or a socket, is no host path.
 		for line in [
 			"setup open 0 0 /tmp/.tmpAbC123 r\n",
-			"setup readlink 0 0 /proc/self -> 4242\n",
-			"setup readlink 0 0 /proc/thread-self -> 4242/task/4243\n",
+			"setup readlink 0 0 /proc/self 4242\n",
+			"setup readlink 0 0 /proc/thread-self 4242/task/4243\n",
 			"setup socket 0 0 /\n",
 			"setup fork 0 0 /\n",
 			"setup statx 2 0 /a/sub/../../a/x\n",
@@ -842,19 +1365,242 @@ mod tests {
 		let scratch = std::env::temp_dir().join(format!("swole-landing-{}", std::process::id()));
 		std::fs::create_dir_all(scratch.join("mnt/shared")).unwrap();
 		std::os::unix::fs::symlink(scratch.join("mnt/shared"), scratch.join("shared")).unwrap();
-		let landed = landing(&format!("{}/shared/../repo/x", scratch.display()));
+		let landed = landing(&scratch.join("shared/../repo/x"));
 		let real = scratch.canonicalize().unwrap();
 		std::fs::remove_dir_all(&scratch).unwrap();
 		assert_eq!(landed, real.join("mnt/repo/x"));
 		// A look at `/proc/self` stays in the reads reuse watches, though no series names it.
 		let mut trace = Trace::default();
-		trace.parse("setup readlink 0 0 /proc/self 4242\nend\n").unwrap();
+		trace.parse("setup readlink 0 0 /proc/self 4242\nend\n", None).unwrap();
 		assert!(trace.files.iter().any(|line| line.starts_with("readlink 0 /proc/self")));
 		// A relative link target into the store is dropped as an absolute one is.
 		assert_eq!(
 			host("setup readlink 0 0 /cfg/static ../nix/store/abc-etc/etc\n"),
 			host("setup readlink 0 0 /cfg/static /nix/store/abc-etc/etc\n")
 		);
+	}
+
+	#[test]
+	fn distinguishes_build_aliases_and_omits_launch_aliases() {
+		let owned = BTreeMap::from([
+			(PathBuf::from("/build/release"), "profile/release".to_owned()),
+			(PathBuf::from("/tmp/checkout"), "checkout".to_owned()),
+		]);
+		let roots = Roots::new(
+			&owned,
+			Path::new("/tmp/checkout"),
+			[PathBuf::from("/tmp/checkout/scratch")],
+		);
+		assert_eq!(
+			roots.alias(Path::new("/build/release/input")).as_deref(),
+			Some("profile/release/input")
+		);
+		assert_eq!(
+			roots.alias(Path::new("/tmp/checkout/input")).as_deref(),
+			Some("checkout/input")
+		);
+		assert_eq!(roots.alias(Path::new("/tmp/checkout/scratch/run-123/input")), None);
+		assert_eq!(roots.alias(Path::new("/tmp/run-123/input")), None);
+	}
+
+	#[test]
+	fn aliases_distinguish_invocation_and_checkout_and_ignore_member_versions() {
+		// Forward-slash literals, since `join` would add a `\` on Windows.
+		let owned = BTreeMap::from([
+			(PathBuf::from("/src/project"), "checkout".to_owned()),
+			(
+				PathBuf::from("/src/project/crates/sweep"),
+				"package/sweep@1.0.1".to_owned(),
+			),
+		]);
+		let roots = Roots::new(&owned, Path::new("/work/driver"), [PathBuf::from("/scratch")]);
+		let aliases = [
+			"/work/driver/input.bin",
+			"/src/project/input.bin",
+			"/src/project/crates/sweep/input.bin",
+		]
+		.map(|p| roots.alias(Path::new(p)).unwrap());
+		assert_eq!(
+			aliases,
+			[
+				"invocation/input.bin",
+				"checkout/input.bin",
+				"checkout/crates/sweep/input.bin"
+			]
+		);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn omits_scratch_aliases_reached_through_a_checkout_symlink() {
+		let base = std::env::temp_dir()
+			.canonicalize()
+			.unwrap()
+			.join(format!("swole-alias-{}", std::process::id()));
+		let repo = base.join("repo");
+		let scratch = base.join("scratch");
+		std::fs::create_dir_all(&repo).unwrap();
+		std::fs::create_dir_all(scratch.join("run-123")).unwrap();
+		std::os::unix::fs::symlink(&scratch, repo.join("staging")).unwrap();
+		let owned = BTreeMap::from([(repo.clone(), "checkout".to_owned())]);
+		let roots = Roots::new(&owned, &repo, [scratch.clone()]);
+		let alias = roots.alias(&repo.join("staging/run-123/fixture"));
+		std::fs::remove_dir_all(base).unwrap();
+		assert_eq!(alias, None);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn leaves_only_the_reported_profiles_tmp_to_the_build() {
+		// Cargo reports units through the symlinked profile; its `tmp` is beside the link.
+		let base = std::env::temp_dir()
+			.canonicalize()
+			.unwrap()
+			.join(format!("swole-profile-link-{}", std::process::id()));
+		let real = base.join("artifacts/release");
+		std::fs::create_dir_all(real.join("deps")).unwrap();
+		std::fs::create_dir_all(base.join("target")).unwrap();
+		std::os::unix::fs::symlink(&real, base.join("target/release")).unwrap();
+		let mut units = Units::default();
+		units
+			.note(&serde_json::json!({
+				"reason": "compiler-artifact",
+				"package_id": "p",
+				"filenames": [base.join("target/release/deps/b-0b")],
+			}))
+			.unwrap();
+		let scratch = units.scratch();
+		let owned = units.outputs();
+		std::fs::remove_dir_all(&base).unwrap();
+		assert_eq!(scratch, BTreeSet::from([base.join("target/tmp")]));
+		assert!(owned.contains_key(&real), "{owned:?}");
+
+		// Fixed paths outside every scratch root, so the trace check holds wherever the build is.
+		let owned = BTreeMap::from([
+			(
+				PathBuf::from("/swole-build/target/release"),
+				"profile/release".to_owned(),
+			),
+			(
+				PathBuf::from("/swole-build/artifacts/release"),
+				"profile/release".to_owned(),
+			),
+		]);
+		let roots = Roots::new(
+			&owned,
+			Path::new("/checkout"),
+			[PathBuf::from("/swole-build/target/tmp")],
+		);
+		let host = |path: &str| {
+			let mut trace = Trace::default();
+			trace
+				.parse(
+					&format!("setup open 0 0 {path}  {path} {}\nend\n", "0".repeat(112)),
+					None,
+				)
+				.unwrap();
+			trace.host(&roots, true, &mut Digests::new())
+		};
+		assert_eq!(host("/swole-build/target/tmp/fixture"), Ok(BTreeSet::new()));
+		// The symlink's target directory's `tmp` is no profile's `CARGO_TARGET_TMPDIR`.
+		let beside = host("/swole-build/artifacts/tmp/fixture");
+		assert!(beside.is_err(), "{beside:?}");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn verifies_allocation_opens_according_to_the_allocation_pass() {
+		let mut allocations = Trace::default();
+		allocations
+			.parse("setup open 0 0 /gone  /gone unknown\nend\n", None)
+			.unwrap();
+		for exact in [false, true] {
+			let mut counts = Trace::default();
+			counts.extend_observations(&allocations, Some(exact));
+			assert_eq!(
+				counts
+					.host(
+						&Roots::new(&BTreeMap::new(), Path::new("/checkout"), [std::env::temp_dir()]),
+						!exact,
+						&mut Digests::new(),
+					)
+					.is_err(),
+				exact
+			);
+		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn verifies_both_the_file_and_the_path_setup_used() {
+		let dir = std::env::current_exe()
+			.unwrap()
+			.with_file_name(format!("swole-open-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let first = dir.join("first");
+		let other = dir.join("other");
+		let link = dir.join("link");
+		std::fs::write(&first, "first").unwrap();
+		std::fs::write(&other, "other").unwrap();
+		std::os::unix::fs::symlink(&first, &link).unwrap();
+		let opened = Opened {
+			line: String::new(),
+			call: "open".to_owned(),
+			requested: link.clone(),
+			resolved: first.canonicalize().unwrap(),
+			stamp: stamp(&first.metadata().unwrap()),
+			allocation_exact: None,
+		};
+		assert!(opened.digest(&mut Digests::new()).is_ok());
+		std::fs::remove_file(&link).unwrap();
+		std::os::unix::fs::symlink(&other, &link).unwrap();
+		assert!(
+			opened
+				.digest(&mut Digests::new())
+				.unwrap_err()
+				.contains("no longer resolves")
+		);
+		// A descriptor link names swole's own descriptor here, so only the file it reached counts.
+		let descriptor = Opened {
+			requested: PathBuf::from("/dev/fd/9"),
+			..opened.clone()
+		};
+		assert!(descriptor.digest(&mut Digests::new()).is_ok() && descriptor.current(true));
+		// Its file's digest stands for the open, without the descriptor's number.
+		let mut trace = Trace::default();
+		trace.files.insert("open 0 /dev/fd/9".to_owned());
+		trace
+			.opened
+			.insert("open 0 /dev/fd/9".to_owned(), BTreeSet::from([descriptor.clone()]));
+		let owned = BTreeMap::new();
+		let roots = Roots::new(&owned, Path::new("/checkout"), [PathBuf::from("/scratch")]);
+		let mut digests = Digests::new();
+		let host = trace.host(&roots, true, &mut digests).unwrap();
+		let digest = format!("open 0 {} digest=", path_text(&descriptor.resolved));
+		assert!(
+			host.len() == 1 && host.first().unwrap().starts_with(&digest),
+			"{host:?}"
+		);
+		// A run streams each file once, so a digest it already took stands without a reread.
+		let key = (descriptor.resolved.clone(), descriptor.stamp.clone());
+		digests.insert(key, "memo".to_owned());
+		assert_eq!(descriptor.digest(&mut digests).unwrap(), "memo");
+		// Yet each use still checks the file it stands for.
+		std::fs::write(&first, "new contents").unwrap();
+		assert!(
+			descriptor
+				.digest(&mut digests)
+				.unwrap_err()
+				.contains("identity changed")
+		);
+		assert!(
+			opened
+				.digest(&mut Digests::new())
+				.unwrap_err()
+				.contains("identity changed")
+		);
+		assert!(!descriptor.current(true));
+		std::fs::remove_dir_all(dir).unwrap();
 	}
 
 	#[test]
@@ -885,42 +1631,148 @@ mod tests {
 	fn makes_paths_relative_under_a_root_with_spaces() {
 		let mut trace = Trace::default();
 		trace
-			.parse("setup open 0 0 /my\\x20work/a\\x20b\nsetup readlink 0 0 /my\\x20work/l /my\\x20work\nend\n")
+			.parse(
+				"setup open 0 0 /my\\x20work/a\\x20b\nsetup readlink 0 0 /my\\x20work/l /my\\x20work\nend\n",
+				None,
+			)
 			.unwrap();
 		assert_eq!(trace.files(Path::new("/my work")), ["open 0 a b", "readlink 0 l -> ."]);
 	}
 
 	#[test]
 	fn refuses_a_partial_trace() {
-		assert!(Trace::default().parse("setup getenv 0 0 A\n").is_err());
-		assert!(Trace::default().parse("setup getenv 0 0 A\nfull\n").is_err());
-		assert!(Trace::default().parse("setup getenv\nend\n").is_err());
+		assert!(Trace::default().parse("setup getenv 0 0 A\n", None).is_err());
+		assert!(Trace::default().parse("setup getenv 0 0 A\nfull\n", None).is_err());
+		assert!(Trace::default().parse("setup getenv\nend\n", None).is_err());
 	}
 
 	#[test]
 	fn keeps_allocation_pass_caller_evidence_of_a_possible_quota_probe() {
-		let path = "/sys/fs/cgroup/bench.scope/cgroup.controllers";
+		let path = "/sys/fs/cgroup/bench.scope/cpu.max";
 		let unwind = "0000000000000042";
 		let mut trace = Trace::default();
 		trace
-			.parse(&format!(
-				"setup open 0 0 /proc/self/cgroup {unwind}\nsetup statx 0 0 {path} {unwind}\nend\n"
-			))
+			.parse(
+				&format!(
+					"setup open 0 0 /proc/self/cgroup {unwind}\n\
+					 setup fstat 0 4352 /proc/self/cgroup {unwind}\n\
+					 setup statx 0 4352 {path} 2047 {unwind}\nend\n"
+				),
+				None,
+			)
 			.unwrap();
 		let mut direct = Trace::default();
 		direct
-			.parse(&format!(
-				"setup open 0 0 /proc/self/cgroup\nsetup statx 0 0 {path}\nend\n"
-			))
+			.parse(
+				&format!(
+					"setup open 0 0 /proc/self/cgroup\n\
+					 setup fstat 0 4352 /proc/self/cgroup\n\
+					 setup statx 0 4352 {path} 2047\nend\n"
+				),
+				None,
+			)
 			.unwrap();
-		trace.extend_observations(&direct);
-		let entry = format!("statx 0 {path}");
+		trace.extend_observations(&direct, None);
+		let entry = format!("statx 0 {path} mask=2047 flags=0x1100");
 		assert_eq!(trace.files, BTreeSet::from([entry.clone()]));
 		assert_eq!(
 			trace.quota_callers[&entry],
 			BTreeSet::from([None, Some(unwind.to_owned())])
 		);
 		assert_eq!(trace.cgroup_callers, BTreeSet::from([None, Some(unwind.to_owned())]));
+		assert_eq!(
+			trace.cgroup_stat_callers,
+			BTreeSet::from([None, Some(unwind.to_owned())])
+		);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn keeps_an_unhashed_open_to_its_requested_path() {
+		// The descriptor's target differs with the terminal or pipe each run inherits.
+		let mut trace = Trace::default();
+		trace
+			.parse(
+				"setup open 0 0 /dev/stdin  /dev/pts/3 path\nsetup open 0 0 /dev/fd/0  pipe:[48213] path\nend\n",
+				None,
+			)
+			.unwrap();
+		let owned = BTreeMap::new();
+		let roots = Roots::new(&owned, Path::new("/checkout"), [std::env::temp_dir()]);
+		assert_eq!(
+			trace.host(&roots, true, &mut Digests::new()).unwrap(),
+			BTreeSet::from(["open 0 /dev/fd/0".to_owned(), "open 0 /dev/stdin".to_owned()])
+		);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn fails_an_exact_count_on_an_unresolved_open_even_under_the_checkout() {
+		// The preload could not resolve the descriptor, as for a path of PATH_MAX or more, so a
+		// checkout link may still have reached an outside file.
+		let mut trace = Trace::default();
+		trace
+			.parse("setup open 0 0 /checkout/data.bin  ? unknown\nend\n", None)
+			.unwrap();
+		let owned = BTreeMap::new();
+		let roots = Roots::new(&owned, Path::new("/checkout"), [std::env::temp_dir()]);
+		let err = trace.host(&roots, true, &mut Digests::new()).unwrap_err();
+		assert!(err.contains("could not identify"), "{err}");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn fails_an_exact_count_on_a_fixture_unlinked_before_its_open_was_identified() {
+		let mut trace = Trace::default();
+		trace
+			.parse(
+				concat!(
+					"setup open 0 0 /fixture/x  /fixture/x\\x20(deleted) unlinked\n",
+					"setup open 0 0 /dev/fd/5  /fixture/#12\\x20(deleted) unlinked\n",
+					"end\n",
+				),
+				None,
+			)
+			.unwrap();
+		let owned = BTreeMap::new();
+		let roots = Roots::new(&owned, Path::new("/checkout"), [std::env::temp_dir()]);
+		let err = trace.host(&roots, true, &mut Digests::new()).unwrap_err();
+		assert!(err.contains("unlinked before setup's open could identify it"), "{err}");
+		// A sampled count keeps it marked, and a descriptor reopen of an unnamed file stays path-only.
+		assert_eq!(
+			trace.host(&roots, false, &mut Digests::new()).unwrap(),
+			BTreeSet::from([
+				"open 0 /fixture/x".to_owned(),
+				"open 0 /fixture/x (deleted) opened-as=/fixture/x unverified".to_owned(),
+				"open 0 /dev/fd/5".to_owned(),
+			])
+		);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn keeps_hashed_paths_that_differ_only_in_non_utf8_bytes_apart() {
+		use std::os::unix::ffi::OsStrExt;
+		let names: BTreeSet<_> = [&b"/x/a\xfe"[..], b"/x/a\xff", b"/x/a\\xff"]
+			.into_iter()
+			.map(|name| path_text(Path::new(std::ffi::OsStr::from_bytes(name))))
+			.collect();
+		assert_eq!(names.len(), 3, "{names:?}");
+	}
+
+	#[test]
+	fn leaves_a_quota_probes_open_to_its_scoped_check() {
+		// The scope's path differs in each launch, so a pathname check would never reuse it.
+		let path = "/sys/fs/cgroup/bench.scope/cpu.max";
+		let mut trace = Trace::default();
+		trace
+			.parse(&format!("setup open 0 0 {path} 0000000000000042\nend\n"), None)
+			.unwrap();
+		assert!(trace.opened.is_empty());
+		assert_eq!(
+			trace.quota_callers[&format!("open 0 {path}")],
+			BTreeSet::from([Some("0000000000000042".to_owned())])
+		);
 	}
 
 	#[test]
@@ -969,7 +1821,7 @@ mod tests {
 				.unwrap();
 		}
 		assert_eq!(
-			units.outputs(),
+			units.outputs().into_keys().collect::<BTreeSet<_>>(),
 			BTreeSet::from([PathBuf::from("/t/x/release"), PathBuf::from("/ext/target/debug")])
 		);
 		// A package's directory, wherever it is, is the build's too.
@@ -979,7 +1831,23 @@ mod tests {
 				"manifest_path": "/home/u/foo/Cargo.toml",
 			}))
 			.unwrap();
-		assert!(units.outputs().contains(Path::new("/home/u/foo")));
+		assert!(units.outputs().contains_key(Path::new("/home/u/foo")));
+		// A path package's label leaves out its checkout, in either of Cargo's package ID formats.
+		for (id, manifest) in [
+			("path+file:///one/sweep#1.0.1", "/one/sweep/Cargo.toml"),
+			("path+file:///two/crates/s#sweep@1.0.1", "/two/crates/s/Cargo.toml"),
+			("sweep 1.0.1 (path+file:///three/sweep)", "/three/sweep/Cargo.toml"),
+		] {
+			let mut units = Units::default();
+			units
+				.note(&serde_json::json!({
+					"reason": "compiler-artifact", "package_id": id, "filenames": ["/t/x/release/deps/d-0d"],
+					"manifest_path": manifest,
+				}))
+				.unwrap();
+			let dir = Path::new(manifest).parent().unwrap();
+			assert_eq!(units.outputs()[dir], "package/sweep@1.0.1", "{id}");
+		}
 	}
 
 	#[test]
@@ -989,6 +1857,10 @@ mod tests {
 			("/t/deps/libfoo-0a.rmeta", "/t/deps/foo-0a.d"),
 			("/t/deps/libmacro-0a.so", "/t/deps/macro-0a.d"),
 			("/t/deps/fixture-0a", "/t/deps/fixture-0a.d"),
+			(
+				"/t/build/foo-0a/build-script-build.exe",
+				"/t/build/foo-0a/build_script_build-0a.d",
+			),
 			(
 				"/t/build/foo-bar-0a/build-script-build",
 				"/t/build/foo-bar-0a/build_script_build-0a.d",

@@ -13,7 +13,7 @@ tree:
 - `swole quick`, an agent's local spot-check, counts them [natively](#quick), once each (and with
   `<base>`, again for each [noise floor](#noise-floors)), with the host's Linux perf counters, 20 to
   50 times faster, and comparable only on hosts like this one.
-- `swole bench`, what gates a release, [times](#bench) them by wall clock on any Linux or macOS host, alone or paired
+- `swole bench`, what gates a release, [times](#bench) them by wall clock on Linux, macOS, or x86_64 Windows, alone or paired
   with a base commit's, beside what each process used and every perf counter the host's
   [capabilities](#capabilities) allow.
 
@@ -48,7 +48,7 @@ runner's full command and option list.
 ```text
 swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
 swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
-swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
+swole bench [<base>] [--save-builds <dir>] [--base-builds <dir>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
 swole inspect <benchmark> [<base>] [-- <cargo bench args>]
 swole bisect <good> <bad> [--mode quick|sim] [--benchmarks <file>] [--jobs <n>] [-- <cargo bench args>]
 swole list [-- <cargo bench args>]   # each benchmark's name a line, as --benchmarks reads them, none run
@@ -231,8 +231,24 @@ environment, since both sit on the initial stack and in the heap, and move the a
 so the copy loop glibc picks, after them. So every job's arguments and environment are padded
 to 1 MiB with `SWOLE_PAD_00` to `_15`, which puts its initial stack at the same place
 however long its checkout's path or however large the host's environment, such as CI's
-`GITHUB_REF` on another branch. A job whose own take more fails the run, as does a stack limit
-under 4.25 MiB (`ulimit -s 4352`), since Linux takes a quarter of it for them. A `--program`
+`GITHUB_REF` on another branch. A job whose own arguments and environment take more fails the
+run, as does a stack limit under 4.25 MiB (`ulimit -s 4352`), since Linux takes a quarter of it
+for them. A `sim` job's executable, and its allocation pass's, also launches through a hardlink
+at `/tmp/swole-<16 hex digits>/<its file name>`, or a copy where `/tmp` is on another
+filesystem or the file is another user's, so its `argv[0]`, `/proc/self/exe`, and
+`/proc/self/maps`, which glibc reads into the heap as a Rust program starts, are as long
+whatever its checkout's or target directory's path. So `sim` fails where `/tmp` is mounted
+`noexec`, and `$ORIGIN` names `/tmp`'s directory, so a `sim` benchmark finds no library beside
+its executable through it; Cargo passes its own library directories on `LD_LIBRARY_PATH`
+instead. Each `sim` job, and its allocation pass, also runs pinned to one CPU swole may run on,
+the one its worker thread is on as it starts, so counts spread as the scheduler spreads them, and `std::thread::available_parallelism` counts one CPU on every host,
+whatever its cores, affinity, or cgroup quota; Valgrind runs the guest's threads one at a time
+anyway, and scaling across cores is `bench`'s to measure. The preload fails a process unless the
+`sched_getaffinity` query Rust makes succeeds and names one CPU (a kernel with more than 1,024
+possible CPUs fails it, where Rust would count every online CPU), fails one that asks
+`sched_setaffinity` or `pthread_setaffinity_np` for more than one CPU, and serves its opens of
+`/proc/self/cgroup` and `/proc/thread-self/cgroup` an empty file, so Rust's quota probe allocates
+the same and reads no host scope, whatever its path's length. A `--program`
 job pads its shell's launch: the program the shell runs keeps that environment but gets its
 own arguments, so a command that expands a checkout's path, such as `"$PWD/target/probe"`,
 still moves with that path's length. And CodSpeed's crates get their workspace relative to its
@@ -280,22 +296,26 @@ benchmark's hash (`env`, and `base_env` when the base's differs), the variables 
 path it read (`files`), relative to the directory swole runs in when under it. The paths that
 enter the hash are among them: those not under the directory or the build, nor left out below.
 
-The path hash has three limits, each a read that can change a count while the hash stays put:
+The path hash has four limits, each a read that can change a count while the hash stays put:
 
-- the temporary directories (`/tmp`, `/var/tmp`, `/dev/shm`, and `$TMPDIR`) are left out whole,
-  since a setup names its scratch files afresh each run and the preload cannot tell those from
-  a host marker there, so a setup that picks its workload by a host-made file such as
-  `/dev/shm/feed-ready` is not told apart;
+- the temporary directories (`/tmp`, `/var/tmp`, `/dev/shm`, `$TMPDIR`, and Cargo's
+  `CARGO_TARGET_TMPDIR`) are left out whole, since a setup names its scratch files afresh each run
+  and the preload cannot tell those from a host marker there, so a setup that picks its workload
+  by a host-made file such as `/dev/shm/feed-ready` is not told apart;
 - a path with a `..` is named where it lands, so a host-managed link that redirects a probe into the
   checkout, as `/opt/bench/current/../feature.toml` through a `current` link that switches
   between two checkout directories, leaves the hash when the landing is the checkout's;
-- and a `..` after a directory that is gone is taken as spelled, so with only `/srv/app/cpu`
+- a `..` after a directory that is gone is taken as spelled, so with only `/srv/app/cpu`
   installed, a probe of `/srv/app/cpu/../bench.conf` and one of `/srv/app/gpu/../bench.conf` both
   hash as `/srv/app/bench.conf`, and swapping which backend is installed swaps their results
-  unseen.
+  unseen;
+- and a relative open, through `openat` on a directory or after a `chdir`, is named where its
+  directory resolves, so a setup that reads `input.bin` through `current` and `baseline`
+  directory links keeps its series when the two links swap targets
+  ([#169](https://github.com/kixel-ai/swole/issues/169)).
 
 The preload records each path a process opens, stats, lists, or resolves (`open`, `openat`,
-`fopen`, `opendir`, `fdopendir`, `stat`, `lstat`, `fstatat`, `statx`, `readlink`,
+`fopen`, `opendir`, `fdopendir`, `stat`, `lstat`, `fstat`, `fstatat`, `statx`, `readlink`,
 `readlinkat`, `access`, `faccessat`, and `realpath`, with their `64` and fortified forms), with
 the error it found, if any, and a link's target, relative to the directory swole runs in when
 under it; a process's look at itself, under
@@ -309,15 +329,19 @@ read a library makes once a process, as aws-lc's first draw of randomness stats
 exact count, since its reads would all pass as setup's, and so does another library in
 `LD_PRELOAD`, which could replace a function a count runs. A path
 the host owns, read outside a count, enters the hash by its call, the error it found, and a link's
-target, never its contents: a host that has `/dev/sysgenid` where another has none counts in a
+target. Opening a regular file for reading also includes a digest of its contents, even through a
+checkout symlink. An exact run fails if it cannot verify the file against its identity at open time.
+Files under `/proc`, `/sys`, and `/dev` stay path-only, as do procfs and sysfs files mounted elsewhere
+and setup's own unnamed files, such as `O_TMPFILE`'s. The report's `files` lists each path as setup
+requested it, so a checkout symlink appears there while its target's digest moves the series.
+A host that has `/dev/sysgenid` where another has none counts in a
 series of its own, while `/proc/cpuinfo`'s clock speeds, which move run to run, move nothing. Left
 out are the checkout and what the build wrote, which name where the build is, and what the launch
 picked, which another host with the same shell would not share: the Nix store, another process's
 `/proc/<pid>`, and the cgroup hierarchy `std::thread::available_parallelism` reads `cpu.max`
 under. A link's target in the Nix store or the build is left off its entry, as `/etc`'s links into
-the store change with each system generation. A path's contents are the host's, so a setup that
-branches on them counts differently under the same hash, as a variable's value does not. A count other threads ran beside is already sampled, its spread standing for what
-moves it, so its reads only enter its hash, as `std::thread::spawn`'s first lookup of
+the store change with each system generation. A count other threads ran beside is already sampled, its spread
+standing for what moves it, so its reads only enter its hash, as `std::thread::spawn`'s first lookup of
 `RUST_MIN_STACK` does. CodSpeed's crates tell the preload nothing of their calls, so only the
 hash covers theirs. Code that walks `environ` itself, or reaches a file through glibc's own
 internal calls (`getaddrinfo`'s read of `/etc/hosts`, `realpath`'s lookups) or a raw `syscall`,
@@ -336,7 +360,8 @@ the architecture, every CPUID leaf a probe reads under the same Valgrind, `GLIBC
 the benchmarks inherit it, the benchmark processes' mapped libc (by ELF build ID),
 `valgrind --version`, the library directory Valgrind adds to the guest's
 `LD_PRELOAD`, the preload's bytes, the
-[simulation](#simulated-cycles)'s options and cycle model, and the rustflags the environment or
+[simulation](#simulated-cycles)'s options and cycle model, how swole launches a counted
+process and the CPUs it may run on, and the rustflags the environment or
 Cargo's configuration gave the build, as above and not swole's own (nor mbx's remap of
 a checkout's path to `${workspace}`, which builds the bytes swole's does), and where they set a
 `target-cpu` or `target-feature`, what `rustc` resolves them to (the CPU `native` names and the
@@ -385,17 +410,32 @@ each reason holds back: `no kept result`, or the first input that differs, such 
 changed` or `the variable X changed`. A result depends on:
 
 - swole itself and the mode's [fingerprint](#fingerprints), Valgrind's launcher, `callgrind`
-  tool and preload for `sim`, and how many CPUs it may use;
+  tool and preload for `sim`, and how many CPUs it may use (one for `sim`);
 - the benchmark's executable, and the contents of every library the dynamic loader lists for it;
 - its launch: arguments, working directory, and the variables swole's harness, Cargo, and
   CodSpeed set, which [what a benchmark reads](#what-a-benchmark-reads) leaves out of its trace;
 - everything its processes read in setup during the counting and allocation passes, traced as
   that section says and observed again: each variable's value, a file's contents, a directory's
-  members, a path's metadata (type, permissions, owner, and for a file its size and modification
-  time), a link's target, and a path that was missing.
+  members, a path's metadata, a link's target, a path that was missing, and the success or error
+  of each replayed `access` or `faccessat` permission check. Permission checks on open descriptors
+  and empty-path stats on the process's current directory trigger a fresh measurement.
 
-What swole cannot observe again is never kept: a path opened for writing, a device or other file
-that is not a regular one, a path the trace could not resolve, a read by a call it does not know,
+Regular file and symlink stats compare their metadata except access time, including the inode,
+link count, and change time. Legacy directory and device stats compare identity and permissions,
+including the device number. Directory and device `statx` calls also compare the requested
+non-atime fields and their availability, including mount IDs. A permission-only query can still
+reuse a count after unrelated directory writes or terminal I/O.
+
+Successful opens and descriptor stats must still match the path, device, inode, and mount of the
+benchmark's descriptor. Unique mount IDs require Linux 6.8 or newer and scope reuse to the
+current boot. Rust's CPU quota probe can reuse counts across scopes with matching quota bytes and
+file size, which Rust uses to reserve its read buffer.
+Before keeping a count, swole also checks that pathname stats replay the metadata returned to
+setup. If the cache-only trace fills or the evidence cannot be verified, swole measures fresh and
+keeps the full measurement trace.
+
+What swole cannot observe again is never kept: a path opened for writing, the contents of a device
+or another special file, a path the trace could not resolve, a read by a call it does not know,
 an input written as the run began, a setup that started a process or opened a socket (the
 preload records `fork`, `posix_spawn`, `system`, `popen`, and `socket`, so a child that loads no
 preload counts too). A benchmark beside which other threads ran is sampled fresh on every run.
@@ -407,7 +447,16 @@ A result in `quick` is the one measured earlier, native counters and all; reuse 
 suffices and pass `--no-cache` when a fresh count is the point. `--no-cache` reads and writes no
 result and never relaxes a check: `sim` still fails a measured read. `bench` never reuses a
 result, and rejects the flag. A record is replaced by the benchmark's next result, so the
-cache holds at most one per benchmark and checkout; delete `~/.cache/swole/results` to clear it.
+cache holds at most one per benchmark and checkout, and a [compare](#compare) one per side;
+delete `~/.cache/swole/results` to clear it. When one side of a `sim` compare has no record that
+holds, it checks the other side's, so a benchmark whose inputs are the same on both sides counts
+under Valgrind once. Each side stays warm while its observations still match. A checkout that
+replaces an input can change its inode or metadata even when the bytes match that side's
+record, so swole measures the benchmark fresh. The reason a side with no record of its own
+measures fresh is then the other side's, `since the other side counted`. A
+change the trace misses (a `dlopen`ed library, a walk of `environ`) then shows as no change even
+on a first compare, so pass `--no-cache` for one. `quick` never checks the other side, since a
+native count reused across sides would show no change at all.
 
 ## Compare
 
@@ -424,8 +473,8 @@ the change says whether their spreads overlap (`within spread`) or not (`beyond 
 one side's spread alone, it is marked `~` and gives no verdict. `sim` then names, for each measure of each
 benchmark the details print, in their order, the three to five functions whose own cost moved it most, from the Callgrind profiles it already reads
 (the first run's, marked when the benchmark counts more than once), with a function one side's profile lacks
-marked, and then the [sites](#sites) behind each allocation change. `swole bench <base>` builds both sides in the same worktree and times
-them [paired](#bench). Both sides' harness targets must resolve `swole` to the runner's own
+marked, and then the [sites](#sites) behind each allocation change. `swole bench <base>` times
+both checkouts [paired](#bench). Both sides' harness targets must resolve `swole` to the runner's own
 release, as [What it counts](#what-it-counts) requires, so a base from before a `swole` upgrade
 fails the run. One directory
 counts both sides, so a path the build compiles in, such as a panic's location, is the same in
@@ -672,6 +721,27 @@ times its benchmarks as added or removed, and a side left with none of them time
 selector neither side has fails before either side builds.
 The base's worktree stays locked until the last benchmark is timed.
 
+On Linux and macOS, use `swole bench --save-builds <dir>` on a clean commit to save its linked
+benchmark targets in a new directory. It builds in a separate checkout of `HEAD` with the tracked
+`Cargo.lock`. You can also save the head of a paired run. Keep the directory together when
+uploading it as a CI artifact.
+Exported builds need their path dependencies inside the repository and their runtime fixtures
+available from the package directory on the runner. Use package-relative paths or read
+`CARGO_MANIFEST_DIR` at runtime. Export rejects temporary checkout paths embedded in executable
+data or Mach-O loader search paths.
+
+On a later runner, pass that directory to `swole bench <base> --base-builds <dir>` with the same
+Cargo selectors. The runner checks the commit, build configuration, toolchain, resolved CPU and
+target features, harness version, host compatibility, the macOS C compiler and SDK, external native
+archives reported by Cargo's build scripts, pkg-config metadata and resolved search directories
+when used by those scripts, and executable digests. Pkg-config
+reuse needs the build script to declare its search directories to Cargo. Relative search paths
+resolve from the script's package and must stay within the checkout. Swole still checks out `<base>`
+and launches each base benchmark from its package directory, then measures both sides live. If
+library discovery cannot be verified, or validation or launch fails, it logs the reason and builds
+the base normally.
+**Only point `--base-builds` at trusted build artifacts. Swole executes binaries from the directory.**
+
 The `bench --out` series use the native [fingerprint](#fingerprints), with `time (<host>)` for
 wall-clock time and `own time (<host>)` for self-timed benchmarks, both in `ns` a call. Each
 timer kind and fingerprint gets its own Kixel Quest series. Pairing can cancel load common to both samples.
@@ -680,6 +750,12 @@ Timing includes time spent on syscalls, I/O, and contention.
 Beside each time, `bench` reports what the process used over its samples, from `getrusage` on
 Linux and macOS: user and system CPU time, minor and major page faults, and voluntary and
 involuntary context switches, each a call's share, and the process's peak resident memory.
+macOS reports minor faults as all faults less page-ins, read apart, so its count can fall between
+two reads; a side where it fell during any sample leaves minor faults out, and `bench` says so.
+On x86_64 Windows it reports user and kernel CPU time (normally accounted in 15.625 ms ticks),
+cycles charged to the process by Windows, total page faults, and the peak working set in bytes.
+Thread snapshots identify workers still live at a sample boundary. When no worker was observed,
+thread coverage is unknown because a worker can start and finish within one sample.
 Each covers a sample's whole, steps and inputs built between calls included, which the clock
 leaves out. Where the host has perf counters, `bench` times and counts on the same
 [core](#cores), and counts each side's benchmark with every counter the [probe](#capabilities) found, one process for
@@ -702,6 +778,13 @@ floor, which would take the other threads' kernel work with it. A table after th
 prints every measure of each benchmark that moved, beside the base's and its change when paired,
 with the [ratios they derive](#diagnostics), as [Output](#output) says, and `--report` writes
 them all.
+
+Windows `bench` keeps the Cargo environments it captures in an owner-only directory in the user
+profile; an account run without a profile, as under `runas /noprofile`, uses `TEMP` instead.
+Either fails unless only that account, Administrators, SYSTEM, and TrustedInstaller can replace
+it or any directory holding it, or make it a mount point. A base whose harness predates Windows
+support names its benchmarks' files with `\`, which `bench` pairs and `--benchmarks` selects as
+`/`; two benchmarks on one side whose names differ only by that separator fail the run.
 
 ### Functions
 
@@ -933,9 +1016,10 @@ does, each where the run took what it divides, into the details table and `--rep
   and under `sim` the simulated L1 instruction and data, last-level, and branch misses
   (`LL MPKI`);
 - the branch miss rate, mispredicts over branches;
-- the kernel's share of the instructions, where tier L1 counts both rings, and under `bench` of
-  the CPU time, from rusage;
-- under `bench`, where one clock times each whole sample, `CPUs busy`: the process's average CPU
+- the kernel's share of the instructions, where tier L1 counts both rings, and under `bench`
+  except on Windows, which charges CPU time a whole tick at a time, of the CPU time, from rusage;
+- under `bench`, where one clock times each whole sample, except on Windows, which charges CPU time
+  a whole tick at a time, `CPUs busy`: the process's average CPU
   occupancy, the CPU time it used, user and system, over its samples' wall clock, as the harness
   measures both, sampled between the least
   and most one sample was, since the scheduler moves it. Under one, the process was off the CPU,
@@ -1004,6 +1088,18 @@ measures that held their fitted class and the sweeps whose sizes overlap too lit
 Both sides fit the sizes both ran, against the noise of the noisier side. A class change is
 suppressed when one growth curve, with its own fixed cost on each side, explains both sides
 within the noise. Narrow sweeps or sizes under a hundred can fit a neighboring class.
+
+`--report` records every fitted sweep under a top-level `scaling` object, keyed by benchmark
+(its argument left off) and then measure, and omits it when no sweep fits. Each holds each
+side's `class` (as the table names it, or `unfitted`) and the `sizes` it was fitted over,
+`sampled` when it fit against the 5% noise, and with `<base>`, where both sides fit, a `change`
+of `held`, `regressed`, `improved`, or `apart` (sizes overlap too little to compare, so each side
+fits alone). Unlike the table, it keeps the sweeps that held, and those only one side ran:
+
+```json
+"scaling":{"benches/vec.rs::push":{"instructions":{
+  "base":{"class":"O(n)","sizes":3},"head":{"class":"O(n²)","sizes":3},"sampled":false,"change":"regressed"}}}
+```
 
 ## Inspect
 
@@ -1126,6 +1222,7 @@ and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchma
 In a paired `bench` report, `fingerprint` and `host` describe the working tree's build.
 When the base's build fingerprint differs, the report adds `base_fingerprint` and `base_host`.
 If the working tree builds no selected benchmarks, `fingerprint` and `host` describe the base.
+Each sweep's complexity class is under `scaling`, as [Scaling](#scaling) says.
 
 `schema_version` is 1, and moves only when a field it holds changes meaning or goes away: a
 reader that knows its version reads every field it knows the same way, and ignores one it does
