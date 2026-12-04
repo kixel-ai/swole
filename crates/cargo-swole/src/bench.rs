@@ -2599,6 +2599,7 @@ mod tests {
 			codspeed: false,
 			build: Default::default(),
 			owned: Default::default(),
+			scratch: Default::default(),
 			rustflags: Default::default(),
 		};
 		let mut process = Process::spawn(&job, None, None, &dir).unwrap();
