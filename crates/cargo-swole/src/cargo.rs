@@ -312,6 +312,26 @@ pub(crate) fn remap(root: &Path) -> Result<Vec<String>, String> {
 	Ok(flags)
 }
 
+/// `path` as the filesystem resolves it: its longest existing ancestor canonicalized, with the
+/// components past it as they are.
+#[cfg(unix)]
+pub(crate) fn resolve(path: &Path) -> PathBuf {
+	let mut rest = Vec::new();
+	let mut existing = path;
+	loop {
+		if let Ok(canonical) = existing.canonicalize() {
+			return rest.iter().rev().fold(canonical, |path, part| path.join(part));
+		}
+		match (existing.parent(), existing.file_name()) {
+			(Some(parent), Some(name)) => {
+				rest.push(name.to_owned());
+				existing = parent;
+			}
+			_ => return path.to_owned(),
+		}
+	}
+}
+
 /// The Nix linker flag variables (`NIX_LDFLAGS` and its per-target `NIX_LDFLAGS_*`) whose
 /// `-rpath` into the workspace at `root` names no directory, with that rpath dropped. A Nix
 /// shell's setup links every binary with its own `$out/lib`, which lies in the checkout the shell
@@ -322,9 +342,10 @@ pub(crate) fn unused_rpaths(env: &BTreeMap<String, String>, root: &Path) -> Resu
 	let canonical = root
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", root.display()))?;
+	// The rpath may reach the workspace through a link, such as a target directory's.
 	let unused = |dir: &str| {
 		let dir = Path::new(dir);
-		(dir.starts_with(root) || dir.starts_with(&canonical)) && !dir.exists()
+		(dir.starts_with(root) || dir.starts_with(&canonical) || resolve(dir).starts_with(&canonical)) && !dir.exists()
 	};
 	let mut changed = BTreeMap::new();
 	for (name, value) in env {
@@ -2238,9 +2259,17 @@ mod tests {
 		let scratch = Scratch::create().unwrap();
 		let root = &scratch.0;
 		std::fs::create_dir_all(root.join("lib")).unwrap();
+		// A path through a link, as a checkout's target directory can be, still names the workspace.
+		let outside = Scratch::create().unwrap();
+		let link = outside.0.join("link");
+		std::os::unix::fs::symlink(root, &link).unwrap();
 		let (r, kept) = (root.display(), "-rpath /nix/store/x-glibc/lib -L/nix/store/x/lib");
 		let env: BTreeMap<String, String> = [
 			("NIX_LDFLAGS", format!("-rpath {r}/outputs/out/lib  {kept}")),
+			(
+				"NIX_LDFLAGS_FOR_BUILD",
+				format!("-rpath {}/outputs/out/lib {kept}", link.display()),
+			),
 			(
 				"NIX_LDFLAGS_FOR_TARGET",
 				format!("-rpath={r}/outputs/out/lib -rpath {r}/lib"),
@@ -2254,6 +2283,7 @@ mod tests {
 		let changed = unused_rpaths(&env, root).unwrap();
 		let expected: BTreeMap<String, String> = [
 			("NIX_LDFLAGS", kept.to_owned()),
+			("NIX_LDFLAGS_FOR_BUILD", kept.to_owned()),
 			("NIX_LDFLAGS_FOR_TARGET", format!("-rpath {r}/lib")),
 		]
 		.into_iter()
