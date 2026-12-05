@@ -13,7 +13,7 @@ Per [docs/native-inspect.md](/docs/native-inspect.md):
 - Plain AMD `cycles:pp` tags the next op dispatched, so its profile tracks the op mix (a DRAM-missing load drew 8.5%). Decode `PERF_SAMPLE_RAW` `IbsOpData` and weight by tag-to-complete (99.3% on that load).
 - Before shipping, run repeated latency-weighted measurements to set the sample count, and decide from them whether the weights may show as cycle shares or only as a latency diagnostic (overlapping ops share the weight: in the `div` loop the dependent `add`s inherit the divide's wait). Bring that choice to the maintainer.
 - Label instruction shares as moving with load on the core's SMT sibling.
-- At paranoid 2, only `ibs_op/swfilt=1/u` opens (`cycles:pp` and `cycles:ppu` fail on Zen 3).
+- Keep inspect-native's whole-CPU sampling, failing above paranoid 0 without `CAP_PERFMON`. (At paranoid 2 only the per-process `ibs_op/swfilt=1/u` opened in the spike, which this design does not use.)
 
 ## Hosts
 

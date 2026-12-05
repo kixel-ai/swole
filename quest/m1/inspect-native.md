@@ -15,7 +15,7 @@ Per [docs/native-inspect.md](/docs/native-inspect.md):
 - Default to about 20k samples (1 s at period 250,007), which kept each top-10 line within about 0.5 to 1 percentage point across runs on most rows (mostly AMD data; Intel RustCrypto RSA stayed near 2 points even at 50k samples).
 - Open the precise event explicitly and fail if it cannot open; never fall back to non-precise `cycles` (perf's `cycles:P` does so silently).
 - Check for the `ibs_op` PMU at setup and fail with a pointer to inspect-native-amd, since AMD's `cycles:pp` opens and would otherwise ship the unweighted IBS profile the spike rejected.
-- Whole-CPU sampling needs `perf_event_paranoid` at most 0 or `CAP_PERFMON`; fail above that, as `bench` does. Per-process `cycles:ppu` at paranoid 2 was untested in the spike and stays out.
+- Whole-CPU sampling needs `perf_event_paranoid` at most 0 or `CAP_PERFMON`; fail the run above that, with the error `Sampling::probe` already gives (never skip as `bench`'s optional profile does). Per-process `cycles:ppu` at paranoid 2 was untested in the spike and stays out.
 - Label native line and instruction shares as able to move with load, never as exact.
 - Verify on an Intel host (the spike used Arrow Lake) against a synthetic `div` or DRAM-chase loop whose stalling instruction is known.
 
