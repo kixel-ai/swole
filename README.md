@@ -892,14 +892,26 @@ the measures prints the three to five functions whose sampled self cycles a call
 thread, moved the benchmark's cycles most its way, past three only until they explain the
 majority of that change, and `--report` writes every function of each side under the
 benchmark's `functions`. A sample the kernel dropped, a stretch it stopped sampling, or a ring
-buffer that filled fails the run, since the other functions would claim its cycles. A benchmark
+buffer that filled fails the run where the final verdict flags the change, since the other
+functions would claim its cycles; elsewhere the benchmark names no functions, and says why. A benchmark
 that times itself names no functions, since its calls may hold work its time leaves out, nor does
 one whose two sides' clocks bracket unlike windows, such as a sample's calls in one and each call
 alone in the other.
 
+`swole bench` without a base profiles every benchmark the same way, after timing and counting
+it, and prints each one's hottest functions by sampled self cycles a call, with their share of
+the benchmark's sampled cycles, in the table shape standalone `sim` triages with: up to three
+each in a suite of at most 10 benchmarks or with `--all-details`, else each one's hottest alone.
+A benchmark timed a call at a time shows no `[kernel]` row, since the syscalls that start and stop
+its sampling around each call put cycles of their own there. `--report` writes every function
+under the benchmark's `functions.head`, in the paired shape. A profile that misses samples fails
+the run, as does one the PMU sampled for less than all the time its sampling was on, as when
+another perf event holds IBS or PEBS; one whose calls ran too few cycles to take any, as calls
+that mostly wait off the CPU, names no functions and says so.
+
 Sampling needs a PMU that takes precise samples, which a VM's often lacks, and, since it samples
 whole CPUs, `perf_event_paranoid` at most 0 or `CAP_PERFMON`, as [Privileges](#privileges)
-grants; a paired run without them says why and names no functions.
+grants; a run without them says why and names no functions.
 
 ### Off-CPU waits
 
