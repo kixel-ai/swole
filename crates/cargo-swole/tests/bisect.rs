@@ -28,13 +28,17 @@ fn git(dir: &Path, args: &[&str]) -> String {
 	String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-/// A benchmark target spinning `rounds` times.
+/// A benchmark target allocating once a round.
 fn target(rounds: u64) -> String {
 	format!(
 		"use swole::bench;\n\
+		 #[inline(never)]\n\
+		 fn allocate(value: u64) -> u64 {{\n\
+		 \t*std::hint::black_box(Box::new(value))\n\
+		 }}\n\
 		 #[bench]\n\
 		 fn spin() -> u64 {{\n\
-		 \t(0..{rounds}u64).map(std::hint::black_box).sum()\n\
+		 \t(0..{rounds}u64).map(allocate).sum()\n\
 		 }}\n\
 		 fn main() {{ swole::main(); }}\n"
 	)
@@ -72,13 +76,17 @@ fn loop_history(repo: &Path) {
 	.unwrap();
 	std::fs::write(repo.join(".gitignore"), "/target\n").unwrap();
 	git(repo, &["init", "--quiet"]);
-	// After the first commit, only commit 5 changes the benchmark. The others edit a note.
+	// Commit 4 adds one round, so the culprit's predecessor differs from the good endpoint.
+	// Commit 5 changes the loop enough to cross to the bad side.
 	for n in 1..=8 {
-		if n == 5 {
-			// Give the two executable versions distinct build paths so both results can stay cached.
-			std::fs::write(repo.join("Cargo.toml"), manifest("0.0.1")).unwrap();
-		}
-		std::fs::write(repo.join("benches/loops.rs"), target(if n < 5 { 1000 } else { 2000 })).unwrap();
+		let (version, rounds) = match n {
+			1..=3 => ("0.0.0", 1000),
+			4 => ("0.0.1", 1001),
+			_ => ("0.0.2", 2000),
+		};
+		// Give each executable version a distinct build path so all results can stay cached.
+		std::fs::write(repo.join("Cargo.toml"), manifest(version)).unwrap();
+		std::fs::write(repo.join("benches/loops.rs"), target(rounds)).unwrap();
 		std::fs::write(repo.join("notes.txt"), format!("{n}\n")).unwrap();
 		git(repo, &["add", "."]);
 		git(repo, &["commit", "--quiet", "-m", &format!("commit {n}")]);
@@ -95,7 +103,12 @@ fn names_the_commit_that_doubled_a_loop() {
 	let status = git(&repo, &["status", "--porcelain"]);
 
 	let cache = dir.join("cache");
-	let out = bisect(&repo, &cache, &["HEAD~7", "HEAD"]);
+	let report_path = dir.join("reports/bisect.json");
+	let out = bisect(
+		&repo,
+		&cache,
+		&["HEAD~7", "HEAD", "--report", report_path.to_str().unwrap()],
+	);
 	let stderr = String::from_utf8_lossy(&out.stderr);
 	assert!(out.status.success(), "{stderr}");
 	let out = String::from_utf8(out.stdout).unwrap();
@@ -109,6 +122,55 @@ fn names_the_commit_that_doubled_a_loop() {
 		assert_eq!(probed, matches!(n, 1 | 4 | 5 | 6 | 8), "commit {n}: {out}");
 	}
 	assert!(out.contains("| commit 4 | ") && out.contains("| good |"), "{out}");
+	let (table, functions) = out.split_once("Functions behind each change").unwrap();
+	assert!(table.contains("| commit 8 |"), "{out}");
+	let (functions, sites) = functions.split_once("Sites behind each allocation change").unwrap();
+	assert!(functions.contains("`loops::allocate`"), "{out}");
+	assert!(
+		sites.contains("`loops::allocate` →") && sites.contains("| 1001 | 2000 | +999"),
+		"{out}"
+	);
+
+	let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report_path).unwrap()).unwrap();
+	assert_eq!(report["schema_version"], 1);
+	assert_eq!(report["mode"], "bisect");
+	assert_eq!(report["count_mode"], "sim");
+	assert_eq!(report["culprit"], culprit);
+	assert_eq!(report["predecessor"], git(&repo, &["rev-parse", "HEAD~4"]));
+	assert_eq!(report["benchmark"], "benches/loops.rs::spin");
+	let steps = report["steps"].as_array().unwrap();
+	let subjects: Vec<_> = steps.iter().map(|step| step["subject"].as_str().unwrap()).collect();
+	assert_eq!(subjects, ["commit 1", "commit 8", "commit 4", "commit 6", "commit 5"]);
+	assert_eq!(steps[2]["verdict"], "good");
+	assert_eq!(steps[4]["verdict"], "bad");
+	let measure = report["measure"].as_str().unwrap();
+	assert_eq!(
+		steps[2]["reading"]["value"].as_f64(),
+		report["base"][measure]["value"].as_f64()
+	);
+	assert_eq!(
+		steps[4]["reading"]["value"].as_f64(),
+		report["head"][measure]["value"].as_f64()
+	);
+	let attribution = &report["attribution"];
+	assert!(
+		attribution["functions"]["changes"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|row| {
+				row["function"] == "loops::allocate" && row["head"].as_u64().unwrap() > row["base"].as_u64().unwrap()
+			}),
+		"{report}"
+	);
+	assert!(
+		attribution["alloc_sites"]["changes"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|row| { row["function"] == "loops::allocate" && row["base"] == 1001 && row["head"] == 2000 }),
+		"{report}"
+	);
 	// Three midpoints, each in the one worktree the compare machinery keeps.
 	assert_eq!(stderr.matches("swole: counted ").count(), 5, "{stderr}");
 	// The caller's working tree, index, and stash are as they were.
@@ -124,8 +186,9 @@ fn names_the_commit_that_doubled_a_loop() {
 		String::from_utf8_lossy(&out.stderr)
 	);
 	// A span without a regression names none.
-	let out = bisect(&repo, &cache, &["HEAD~3", "HEAD"]);
+	let out = bisect(&repo, &cache, &["HEAD~3", "HEAD", "--report", "failed.json"]);
 	assert!(!out.status.success());
+	assert!(!repo.join("failed.json").exists());
 	assert!(
 		String::from_utf8_lossy(&out.stderr).contains("nothing regressed"),
 		"{}",
@@ -139,7 +202,15 @@ fn quick_confirms_both_commits_with_fresh_counts() {
 	let repo = dir.join("repo");
 	loop_history(&repo);
 	let cache = dir.join("cache");
-	let args = ["HEAD~7", "HEAD", "--mode", "quick"];
+	let report_path = dir.join("quick.json");
+	let args = [
+		"HEAD~7",
+		"HEAD",
+		"--mode",
+		"quick",
+		"--report",
+		report_path.to_str().unwrap(),
+	];
 	let cold = bisect(&repo, &cache, &args);
 	let stderr = String::from_utf8_lossy(&cold.stderr);
 	if !cold.status.success() && stderr.contains("quick counts with perf counters, and") {
@@ -156,6 +227,22 @@ fn quick_confirms_both_commits_with_fresh_counts() {
 		stdout.starts_with(&format!("first bad commit {culprit} commit 5\n")),
 		"{stdout}"
 	);
+	let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report_path).unwrap()).unwrap();
+	assert_eq!(report["count_mode"], "quick");
+	assert_eq!(report["measure"], "instructions:u");
+	assert_eq!(report["attribution"], serde_json::json!({}));
+	let steps = report["steps"].as_array().unwrap();
+	for (side, rev) in [("base", "predecessor"), ("head", "culprit")] {
+		let step = steps.iter().find(|step| step["commit"] == report[rev]).unwrap();
+		assert_eq!(step["reading"]["sampled"], true);
+		for field in ["value", "lower", "upper"] {
+			assert_eq!(
+				step["reading"][field].as_f64(),
+				report[side]["instructions:u"][field].as_f64(),
+				"{side} {field}: {report}"
+			);
+		}
+	}
 
 	let measurements: Vec<_> = stderr.lines().filter(|line| line.starts_with("swole: [")).collect();
 	assert_eq!(measurements.len(), 7, "{stderr}");

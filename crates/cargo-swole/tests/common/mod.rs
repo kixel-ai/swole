@@ -46,3 +46,20 @@ impl Drop for Scratch {
 		}
 	}
 }
+
+/// Writes an executable script at `path` from a child process, so this process never holds a
+/// writable descriptor to it: a process another test thread forks meanwhile would keep one until
+/// it execs, and running the script then fails with `ETXTBSY`.
+#[cfg(unix)]
+#[allow(dead_code, reason = "not every test binary writes a script")]
+pub fn script(path: &Path, text: &str) {
+	use std::io::Write;
+	let mut child = std::process::Command::new("sh")
+		.args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+		.arg(path)
+		.stdin(std::process::Stdio::piped())
+		.spawn()
+		.unwrap();
+	child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+	assert!(child.wait().unwrap().success(), "cannot write {}", path.display());
+}

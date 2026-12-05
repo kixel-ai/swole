@@ -455,13 +455,10 @@ fn chains_the_configured_runner_and_signals_through_it() {
 	let runner = dir.join("runner.sh");
 	// A runner that passes SIGTERM on, as `simctl spawn` does. Each launch logs to its own file,
 	// since launches run at once and a long PATH is no atomic append.
-	std::fs::write(
+	common::script(
 		&runner,
 		"#!/bin/sh\nFX_LOG=\"$FX_LOG/$$\"\necho \"launch $*\" >> \"$FX_LOG\"\necho \"path $PATH\" >> \"$FX_LOG\"\n\"$@\" &\nchild=$!\ntrap 'echo TERM >> \"$FX_LOG\"; kill -TERM $child' TERM\nwait $child\nstatus=$?\nwait $child 2>/dev/null\nexit $status\n",
-	)
-	.unwrap();
-	use std::os::unix::fs::PermissionsExt;
-	std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+	);
 	let rustc = Command::new("rustc").arg("-vV").output().unwrap();
 	let host = String::from_utf8(rustc.stdout).unwrap();
 	let host = host.lines().find_map(|line| line.strip_prefix("host: ")).unwrap();
@@ -516,14 +513,11 @@ fn runs_each_binary_through_cross_with_init() {
 	// cross runs Cargo in a container; this one runs it here, recording what it was given.
 	let bin = dir.join("bin");
 	std::fs::create_dir_all(&bin).unwrap();
-	std::fs::write(
-		bin.join("cross"),
+	common::script(
+		&bin.join("cross"),
 		// Its build reports each manifest under `/project`, where cross 0.2.5 mounts the workspace.
 		"#!/usr/bin/env bash\nset -o pipefail\necho \"opts=[$CROSS_CONTAINER_OPTS] $*\" >> \"$FX_LOG\"\ncase \" $* \" in\n*\" --no-run \"*) cargo \"$@\" | sed \"s#\\\"manifest_path\\\":\\\"$(pwd -P)#\\\"manifest_path\\\":\\\"/project#g\" ;;\n*) exec cargo \"$@\" ;;\nesac\n",
-	)
-	.unwrap();
-	use std::os::unix::fs::PermissionsExt;
-	std::fs::set_permissions(bin.join("cross"), std::fs::Permissions::from_mode(0o755)).unwrap();
+	);
 	let rustc = Command::new("rustc").arg("-vV").output().unwrap();
 	let host = String::from_utf8(rustc.stdout).unwrap();
 	let host = host
