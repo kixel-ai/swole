@@ -50,6 +50,8 @@ mod cores {
 mod fingerprint;
 mod heap;
 mod hot;
+#[cfg(windows)]
+mod inject;
 mod inputs;
 mod inspect;
 #[cfg(unix)]
@@ -1930,9 +1932,13 @@ const PRELOAD: &str = if cfg!(target_os = "macos") {
 };
 
 /// The whole environment `command` launches with: this process's, as `command` changes it.
-fn launched(command: &Command) -> BTreeMap<OsString, OsString> {
+pub(crate) fn launched(command: &Command) -> BTreeMap<OsString, OsString> {
 	let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
 	for (key, value) in command.get_envs() {
+		// Windows names variables case-insensitively, so `PATH` replaces an inherited `Path`, which
+		// would otherwise sort after it and win once the map is applied.
+		#[cfg(windows)]
+		env.retain(|inherited, _| !inherited.eq_ignore_ascii_case(key));
 		match value {
 			Some(value) => env.insert(key.to_owned(), value.to_owned()),
 			None => env.remove(key),
@@ -2342,6 +2348,22 @@ fn script(path: &Path, text: &str) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(windows)]
+	#[test]
+	fn launched_overrides_a_variable_in_any_case() {
+		let mut command = Command::new("swole");
+		command.env("pATh", "override").env_remove("sYSTEMrOOT");
+		let env = launched(&command);
+		let named = |name: &str| {
+			env.iter()
+				.filter(|(key, _)| key.eq_ignore_ascii_case(name))
+				.map(|(_, value)| value.as_os_str())
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(named("Path"), [OsStr::new("override")]);
+		assert!(named("SystemRoot").is_empty());
+	}
 
 	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 	pub(super) fn harness_job(command: Command) -> Job {

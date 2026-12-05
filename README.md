@@ -999,8 +999,16 @@ an allocation of its new size and a free of the old block. No other pass loads t
 its hooks' instructions are in no count, cycle, or time. Beside `quick` and `sim`, the pass runs
 under the [preload](#randomness-and-the-clock)'s randomness and clock and a padded launch, as
 their counts do; beside `bench`, under the host's, as its times do. On macOS, `bench` inserts an
-interposer of libSystem's allocator with `DYLD_INSERT_LIBRARIES`; elsewhere but x86_64 Linux, a
-run has no allocation counts, and says so.
+interposer of libSystem's allocator with `DYLD_INSERT_LIBRARIES`. On x86_64 Windows, `bench` starts
+the pass's process suspended and injects a library, with a thread of its own that calls
+`LoadLibraryW`, that rewrites the `HeapAlloc`, `HeapReAlloc`, and `HeapFree` entries of every
+module's import and delay-load tables, kernel32's or an API set's, and of every module the process
+loads later as the loader reports it, which Rust's allocator and the C runtime's `malloc` reach; a
+library that does not load fails the pass. A heap call that passes through none of those entries,
+as `LocalAlloc` or a direct call of ntdll's `RtlAllocateHeap` does, goes uncounted, and a private
+heap's `HeapDestroy` frees none of its blocks from the counts. The library also counts each thread
+that starts once it loaded, so a thread a call starts and joins still marks it, while the injecting
+thread, there before it loaded, does not. Elsewhere, a run has no allocation counts, and says so.
 
 A call no other thread ran beside, as the harness [watches](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#how-it-runs),
 counts exactly, the same on every run, but for one whose allocations follow an input the host
@@ -1018,7 +1026,9 @@ A benchmark whose global allocator never reaches glibc's `malloc`, as a `#[globa
 that maps memory of its own or a static allocator that defines `malloc` in the executable does,
 has no allocation counts rather than counts of none: the harness first allocates through the
 global allocator under the interposer and, when it sees nothing, says so, and swole names the
-benchmark on stderr. A static executable, which loads no interposer, fails the pass.
+benchmark on stderr. A static executable, which loads no interposer, fails the pass. On Windows,
+Rust's allocator asks the heap for room to align a block past 16 bytes itself, so such a block's
+`alloc_bytes` exceeds its layout's size.
 
 `--out` holds the five as `alloc_count (<fingerprint>+<interposer>)` and the rest, the mode's
 fingerprint followed by a hash of the interposer that counted them, since a change to how it
