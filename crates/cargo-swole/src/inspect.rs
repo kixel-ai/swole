@@ -1447,6 +1447,7 @@ mod tests {
 					expect: Some(name.to_owned()),
 					codspeed: false,
 					rustflags: Default::default(),
+					valgrind_only: false,
 					build: Default::default(),
 					owned: Default::default(),
 					scratch: Default::default(),
