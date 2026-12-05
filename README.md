@@ -450,8 +450,9 @@ changed` or `the variable X changed`. A result depends on:
 - everything its processes read in setup during the counting and allocation passes, traced as
   that section says and observed again: each variable's value, a file's contents, a directory's
   members, a path's metadata, a link's target, a path that was missing, and the success or error
-  of each replayed `access` or `faccessat` permission check. Permission checks on open descriptors
-  and empty-path stats on the process's current directory trigger a fresh measurement.
+  of each replayed `access` or `faccessat` permission check. A setup call to `getcwd` can reuse a
+  local result when it returns the launch directory's resolved path. Permission checks on open
+  descriptors and empty-path stats on the process's current directory trigger a fresh measurement.
 
 Regular file and symlink stats compare their metadata except access time, including the inode,
 link count, and change time. Legacy directory and device stats compare identity and permissions,
@@ -472,16 +473,17 @@ or another special file, a path the trace could not resolve, a read by a call it
 an input written as the run began, a setup that started a process or opened a socket (the
 preload records `fork`, `posix_spawn`, `system`, `popen`, and `socket`, so a child that loads no
 preload counts too). A benchmark beside which other threads ran is sampled fresh on every run.
-A measured host read fails an exact pass and prevents reuse of a sampled result. An executable
+A measured host read, including `getcwd`, fails an exact pass and prevents reuse of a sampled result. An executable
 or startup library linked against `environ` measures fresh, including benchmarks that use
 `std::env::vars_os()`. Libraries loaded later with `dlopen`, `vfork`, `clone`, and raw
 system calls are outside the input trace.
 
 With an mbx-cache remote configured, `sim` can reuse exact results across checkouts before
 building. The shared cache verifies the build and listing inputs, guest libraries, setup fixture contents,
-and missing paths. A run that needs to build can still replay individual exact results against
-the executables Cargo produced. Directory listings and metadata lookups stay local unless swole can prove
-the caller consumes only portable data, as with the sizing stat in Rust's `std::fs::read`.
+and missing paths. Unverified linker arguments or native library search paths require a build.
+A run that needs to build can still replay individual exact results against the executables Cargo produced.
+Working-directory reads stay local. Directory listings and metadata lookups stay local unless swole
+can prove the caller consumes only portable data, as with the sizing stat in Rust's `std::fs::read`.
 Runners using the same 32-byte key file at `SWOLE_SIM_ENV_KEY_FILE` can also share results
 that depend on named environment variables. The remote receives keyed digests for those inputs.
 

@@ -415,11 +415,13 @@ impl Built {
 	) -> Result<Vec<Input>, String> {
 		for (output, _) in self.scripts.values() {
 			let text = std::fs::read_to_string(output).map_err(|e| format!("cannot read {}: {e}", output.display()))?;
-			if text
-				.lines()
-				.filter_map(directive)
-				.any(|line| line.starts_with("rustc-link-arg"))
-			{
+			// A static archive selected by the script is invisible to the guest loader and
+			// rustc's dep-info. Cargo's actual executable still qualifies for per-row replay.
+			if text.lines().filter_map(directive).any(|line| {
+				line.starts_with("rustc-link-arg")
+					|| line.starts_with("rustc-link-search=")
+					|| line.starts_with("rustc-flags=")
+			}) {
 				return Err(format!("{} passes opaque arguments to the linker", output.display()));
 			}
 		}
@@ -825,6 +827,31 @@ mod tests {
 		);
 		assert_eq!(depinfo_paths("src/lib.rs:"), ["src/lib.rs"]);
 		assert!(depinfo_paths("").is_empty());
+	}
+
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	#[test]
+	fn sim_build_replay_refuses_unverified_native_search_paths() {
+		let scratch = Scratch::create().unwrap();
+		let root = scratch.0.clone();
+		std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+		let roots = Roots::new(&root, Some(&root.join("target"))).unwrap();
+		let request = Request {
+			root: root.clone(),
+			vars: Default::default(),
+			env: BTreeMap::new(),
+		};
+		let output = root.join("output");
+		let mut built = Built::default();
+		built.scripts.insert("sdk".into(), (output.clone(), BTreeSet::new()));
+		for directives in [
+			"cargo::rustc-link-search=native=/opt/sdk/lib\ncargo::rustc-link-lib=static=codec\n",
+			"cargo:rustc-flags=-L /opt/sdk/lib -l static=codec\n",
+		] {
+			std::fs::write(&output, directives).unwrap();
+			let why = built.sim_inputs(&roots, &request, |_| None).unwrap_err();
+			assert!(why.contains("opaque arguments to the linker"), "{why}");
+		}
 	}
 
 	#[test]

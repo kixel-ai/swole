@@ -183,6 +183,43 @@ mod tests {
 		);
 	}
 
+	#[test]
+	fn traces_environment_reads_before_the_preload_constructor() {
+		use std::process::Command;
+
+		let dir = crate::cargo::Scratch::create().unwrap();
+		let source = dir.0.join("startup.c");
+		let library = dir.0.join("startup.so");
+		std::fs::write(
+			&source,
+			"#include <stdlib.h>\n\
+			 static const char *volatile value;\n\
+			 __attribute__((constructor)) static void read(void) { value = getenv(\"SIM_STARTUP_READ\"); }\n",
+		)
+		.unwrap();
+		let built = Command::new("cc")
+			.args(["-shared", "-fPIC", "-o"])
+			.arg(&library)
+			.arg(source)
+			.output()
+			.unwrap();
+		assert!(built.status.success(), "{built:?}");
+		// The loader initializes the second preload before the first, while resolving its
+		// getenv through the first.
+		let out = Command::new("true")
+			.env(
+				"LD_PRELOAD",
+				format!("{}:{}", install().unwrap().display(), library.display()),
+			)
+			.env(crate::inputs::DIR, &dir.0)
+			.env("SIM_STARTUP_READ", "from constructor")
+			.output()
+			.unwrap();
+		assert!(out.status.success(), "{out:?}");
+		let trace = crate::inputs::Trace::read(&dir.0, &[], "startup").unwrap();
+		assert!(trace.env.contains_key("SIM_STARTUP_READ"), "{:?}", trace.env);
+	}
+
 	/// A sim count of a process that never loaded the preload follows the host's clock and
 	/// randomness, so `Loader::read` fails the run for it, whatever else its log says.
 	#[test]

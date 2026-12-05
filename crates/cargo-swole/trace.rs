@@ -14,7 +14,7 @@
 
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_uint, c_void};
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering::*};
 
 // What `real!` reaches by name.
 use super::{RTLD_NEXT, Syscall, abort, dlsym, dlvsym, errno, set_errno};
@@ -196,14 +196,27 @@ static MEASURING: AtomicBool = AtomicBool::new(false);
 /// Whether [`ONE_CPU`] was set as the library loaded.
 static ONE: AtomicBool = AtomicBool::new(false);
 
-/// Whether the launch asked the preload to leave an input trace.
-static ENABLED: AtomicBool = AtomicBool::new(false);
+#[repr(u8)]
+enum Tracing {
+	Startup,
+	Disabled,
+	Inputs,
+	NativeList,
+}
 
-/// A native listing is authoritative, so a witness that observed a pinned input cannot attest it.
-static NATIVE_LIST: AtomicBool = AtomicBool::new(false);
+// Other libraries can call the interposers before this preload's constructor runs.
+static TRACING: AtomicU8 = AtomicU8::new(Tracing::Startup as u8);
+
+fn lists_natively() -> bool {
+	let getenv = real_getenv();
+	// SAFETY: both names are NUL-terminated.
+	unsafe { !getenv(c"SWOLE_LIST".as_ptr()).is_null() && getenv(ONE_CPU.as_ptr().cast()).is_null() }
+}
 
 pub fn native_input(name: &[u8]) {
-	if NATIVE_LIST.load(Relaxed) {
+	let tracing = TRACING.load(Relaxed);
+	// A witness that observed a pinned input cannot attest the authoritative native listing.
+	if tracing == Tracing::NativeList as u8 || tracing == Tracing::Startup as u8 && lists_natively() {
 		record(Call::Host, 0, 0, &[name], &[]);
 	}
 }
@@ -408,7 +421,7 @@ fn record_in(
 	detail: &[&[u8]],
 	evidence: Option<Evidence<'_>>,
 ) {
-	if !ENABLED.load(Relaxed) {
+	if TRACING.load(Relaxed) == Tracing::Disabled as u8 {
 		return;
 	}
 	let header = [measured as u8, call as u8];
@@ -611,7 +624,7 @@ unsafe fn read_at(
 ) {
 	let empty_path =
 		matches!(call, Call::Faccessat | Call::Fstat | Call::Fstatat | Call::Statx) && flags & AT_EMPTY_PATH != 0;
-	if !ENABLED.load(Relaxed) {
+	if TRACING.load(Relaxed) == Tracing::Disabled as u8 {
 		return;
 	}
 	let path = if path.is_null() {
@@ -858,6 +871,7 @@ pub fn init() {
 	// SAFETY: the name is NUL-terminated.
 	let dir = unsafe { getenv(DIR.as_ptr().cast()) };
 	if dir.is_null() {
+		TRACING.store(Tracing::Disabled as u8, Relaxed);
 		return;
 	}
 	// SAFETY: getenv returns a C string.
@@ -869,10 +883,8 @@ pub fn init() {
 		super::refuse(b"swole preload: SWOLE_INPUTS names a directory too long to write in\n\0");
 	}
 	copy(out, dir);
-	// SAFETY: the name is a C string and the constructor is the only writer.
-	let listing = unsafe { !getenv(c"SWOLE_LIST".as_ptr()).is_null() };
-	NATIVE_LIST.store(listing && !ONE.load(Relaxed), Relaxed);
-	ENABLED.store(true, Relaxed);
+	let tracing = if lists_natively() { Tracing::NativeList } else { Tracing::Inputs };
+	TRACING.store(tracing as u8, Relaxed);
 	// glibc loads its unwinder on the first backtrace. Do that before the heap meter opens
 	// a setup window, so it doesn't charge the loader's allocation to the benchmark.
 	#[cfg(heap)]

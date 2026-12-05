@@ -3016,6 +3016,11 @@ fn cwd(n: &usize) -> usize {
 }
 
 #[swole::bench]
+fn measured_cwd() -> std::path::PathBuf {
+	std::env::current_dir().unwrap()
+}
+
+#[swole::bench]
 fn sampled() -> u64 {
 	std::thread::spawn(|| std::hint::black_box(1)).join().unwrap()
 }
@@ -3128,6 +3133,23 @@ fn main() { swole::main(); }
 				.all(|request| !request.starts_with("PUT ") && !request.starts_with("GET /v1/action-results/"))
 		);
 	}
+	let cwd = &["benches/main.rs::cwd"];
+	let (local, stderr) = run(&other, &cache_b, cwd, &[], &[]);
+	assert!(stderr.contains("[reused] benches/main.rs::cwd"), "{stderr}");
+	let (fresh, _) = run(&other, &cache_b, cwd, &["--no-cache"], &[]);
+	assert_eq!(local["benchmarks"], fresh["benchmarks"]);
+	let selection = cache_b.join("selection");
+	std::fs::write(&selection, "benches/main.rs::measured_cwd\n").unwrap();
+	let measured = command(&other, &cache_b)
+		.arg("--benchmarks")
+		.arg(selection)
+		.args(["--", "--target-dir", "custom-target", "--bench", "main"])
+		.output()
+		.unwrap();
+	let stderr = String::from_utf8_lossy(&measured.stderr);
+	assert!(!measured.status.success(), "{stderr}");
+	assert!(stderr.contains("its measured call called getcwd on"), "{stderr}");
+
 	let mixed = &[read[0], "benches/main.rs::sampled"];
 	let (_, stderr) = run(&other, &home.join("cache-mixed"), mixed, &[], &[]);
 	assert!(stderr.contains("building benchmarks"), "{stderr}");
