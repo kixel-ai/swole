@@ -2885,7 +2885,39 @@ fn reuses_a_count_until_an_input_it_depends_on_moves() {
 	std::fs::write(&manifest, text + "\n[[bench]]\nname = \"more\"\nharness = false\n").unwrap();
 	std::fs::write(
 		repo.join("a/benches/more.rs"),
-		r#"const TRUE: &str = TRUE_PATH;
+		r#"use std::ffi::{CStr, c_char};
+use std::ptr::null;
+
+const TRUE: &CStr = TRUE_PATH;
+
+// Exercise the trace for both children without std::process directly importing environ.
+unsafe extern "C" {
+	fn fork() -> i32;
+	fn execv(path: *const c_char, argv: *const *const c_char) -> i32;
+	fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> i32;
+	fn waitpid(pid: i32, status: *mut i32, flags: i32) -> i32;
+	fn _exit(status: i32) -> !;
+}
+
+fn run_child(clear_env: bool) -> bool {
+	let argv = [TRUE.as_ptr(), null()];
+	let envp = [null()];
+	let mut status = 0;
+	// SAFETY: the child calls only async-signal-safe functions. argv and envp are terminated.
+	unsafe {
+		let pid = fork();
+		if pid == 0 {
+			if clear_env {
+				execve(TRUE.as_ptr(), argv.as_ptr(), envp.as_ptr());
+			} else {
+				execv(TRUE.as_ptr(), argv.as_ptr());
+			}
+			_exit(127);
+		}
+		assert!(pid > 0);
+		waitpid(pid, &mut status, 0) == pid && status == 0
+	}
+}
 
 fn missing() -> bool {
 	std::path::Path::new("absent.bin").exists()
@@ -2933,7 +2965,7 @@ fn heap_read(read: &bool) -> bool {
 }
 
 fn child() -> bool {
-	std::process::Command::new(TRUE).status().unwrap().success()
+	run_child(false)
 }
 
 #[swole::bench(setup = child)]
@@ -2942,7 +2974,7 @@ fn spawned(ok: &bool) -> bool {
 }
 
 fn cleared() -> bool {
-	let ok = std::process::Command::new(TRUE).env_clear().status().unwrap().success();
+	let ok = run_child(true);
 	assert!(ok, "the untraced child failed");
 	ok
 }
@@ -2967,22 +2999,23 @@ fn main() {
 	if std::env::var_os("SWOLE_HEAP").is_some() {
 		match std::env::var("SWOLE_TEST_HEAP_EXIT").as_deref() {
 			Ok("without-trace") => {
-				unsafe extern "C" { fn _exit(status: i32) -> !; }
 				std::io::Write::flush(&mut std::io::stdout()).unwrap();
 				// SAFETY: stops the process after printing, bypassing the preload's destructor.
 				unsafe { _exit(0) };
 			}
 			Ok("without-window") => {
-				use std::os::unix::process::CommandExt;
 				std::io::Write::flush(&mut std::io::stdout()).unwrap();
-				panic!("{}", std::process::Command::new(TRUE).exec());
+				let argv = [TRUE.as_ptr(), null()];
+				// SAFETY: TRUE and argv are properly terminated, and execv leaves the environment intact.
+				unsafe { execv(TRUE.as_ptr(), argv.as_ptr()) };
+				panic!("{}", std::io::Error::last_os_error());
 			}
 			_ => {}
 		}
 	}
 }
 "#
-		.replace("TRUE_PATH", &format!("{true_path:?}")),
+		.replace("TRUE_PATH", &format!("c{true_path:?}")),
 	)
 	.unwrap();
 	let size = repo.join("a/heap-size.txt");
