@@ -2,6 +2,8 @@
 //! under stock Valgrind, simulating its caches and branches (`sim`), one process a job, in parallel, and times each by wall clock with
 //! every counter the host allows (`bench`), alone or beside a base commit's.
 
+#![cfg(swole_supported)]
+
 mod attribution;
 #[cfg_attr(
 	not(target_os = "linux"),
@@ -81,9 +83,6 @@ mod test;
 mod timing;
 #[cfg(windows)]
 mod windows;
-
-#[cfg(all(windows, not(target_arch = "x86_64")))]
-compile_error!("Windows bench needs an x86_64 CPU with a CPUID brand string");
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -494,9 +493,6 @@ pub(crate) struct Job {
 	/// The rustflags the host gave its build, which its count depends on, none for a program
 	/// built elsewhere.
 	rustflags: fingerprint::HostFlags,
-	/// Whether only Valgrind lists its benchmark, as a fallback for a CPU feature it hides, so no
-	/// native pass beside its count can run it.
-	valgrind_only: bool,
 }
 
 impl Job {
@@ -747,6 +743,8 @@ pub(crate) struct Counts {
 	/// Where the allocations of a benchmark's first run came from, from sim's Callgrind profiles,
 	/// of each benchmark with allocation counts.
 	pub sites: BTreeMap<String, sites::Sites>,
+	/// The allocation pass's size buckets and resize counts.
+	pub alloc_profiles: BTreeMap<String, heap::Profile>,
 	/// What each call processes, of each benchmark that declares it.
 	pub throughput: BTreeMap<String, metrics::Throughput>,
 	/// The size of the `.text` of the executable each benchmark runs, which `--report` records.
@@ -776,6 +774,7 @@ impl Counts {
 			functions: BTreeMap::new(),
 			callers: BTreeMap::new(),
 			sites: BTreeMap::new(),
+			alloc_profiles: BTreeMap::new(),
 			throughput: BTreeMap::new(),
 			text: BTreeMap::new(),
 			env: BTreeMap::new(),
@@ -1266,7 +1265,6 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 				owned: BTreeMap::new(),
 				scratch: BTreeSet::new(),
 				rustflags: fingerprint::HostFlags::default(),
-				valgrind_only: false,
 			})
 			.collect()
 	};
@@ -1356,9 +1354,6 @@ pub(crate) fn measure_jobs(
 	for job in &jobs {
 		let (hit, plan) = match reuse
 			.as_ref()
-			// One only Valgrind lists keeps no result, which would hold no allocations once the
-			// host lists it too.
-			.filter(|_| !job.valgrind_only)
 			.map(|reuse| reuse.lookup(job, &preload, dir))
 			.transpose()?
 		{
@@ -1574,21 +1569,21 @@ pub(crate) fn measure_jobs(
 	let mut invalid_heap_inputs = Vec::new();
 	for found in first.into_iter().flatten() {
 		invalid_heap_inputs.extend(found.heap_input_error);
-		if let Some(heap::Allocs::Counted(measures)) = found.allocs {
+		if let Some(heap::Allocs::Counted { measures, profile }) = found.allocs {
 			// Where a call's allocations came from must add up to what the allocation pass counted of
 			// the same call, as a count no other thread moved repeats; sites that do not are left out,
 			// and the counts, measured apart from them, stand.
-			if valgrind {
-				let counted = measures
-					.iter()
-					.find(|measure| measure.name == "alloc_count" && measure.spread.is_none())
-					.map(|measure| measure.value as u64);
+			if valgrind && let Some(count) = measures.iter().find(|measure| measure.name == "alloc_count") {
+				let counted = (!found.threaded && count.spread.is_none()).then_some(count.value as u64);
 				match sites::checked(&found.stacks, &own, counted) {
 					Ok(sites) => {
 						counts.sites.insert(found.name.clone(), sites);
 					}
 					Err(why) => eprintln!("swole: {}: {why}, so it names no allocation sites", found.name),
 				}
+			}
+			if let Some(profile) = profile {
+				counts.alloc_profiles.insert(found.name.clone(), profile);
 			}
 			allocs.insert(found.name.clone(), measures);
 		}
@@ -1684,6 +1679,7 @@ pub(crate) fn measure_jobs(
 		counts.functions.retain(|name, _| wanted.contains(name));
 		counts.callers.retain(|name, _| wanted.contains(name));
 		counts.sites.retain(|name, _| wanted.contains(name));
+		counts.alloc_profiles.retain(|name, _| wanted.contains(name));
 		counts.throughput.retain(|name, _| wanted.contains(name));
 		counts.text.retain(|name, _| wanted.contains(name));
 		counts.env.retain(|name, _| wanted.contains(name));
@@ -1884,31 +1880,22 @@ fn run(
 							CounterKind::Perf { pmu, passes, .. } => native(job, &dir, preload, pmu, passes, threaded),
 						};
 						// A harness job measures its one benchmark, whose allocations its own pass counts.
-						// One only Valgrind lists runs natively as no benchmark, so has no allocations counted.
-						if let (Ok([found]), true) = (result.as_deref(), job.valgrind_only) {
-							eprintln!(
-								"swole: warning: counted no allocations of {}, which only Valgrind lists, as a fallback for a \
-								 CPU feature it hides, so the native allocation pass cannot run it",
-								found.name
-							);
-						}
 						if let (Ok([found]), Some(heap)) = (result.as_deref_mut(), preloads.heap)
-							&& job.watched() && !job.valgrind_only
+							&& job.watched()
 						{
 							let pass = heap::Pass {
 								library: heap,
 								padded: true,
-								linked: matches!(counter.kind, CounterKind::Valgrind(_)),
+								valgrind: matches!(counter.kind, CounterKind::Valgrind(_)),
 								cpus: match (&counter.kind, &cpu) {
 									(CounterKind::Perf { pmu, .. }, _) => Some(&pmu.cpus),
 									(CounterKind::Valgrind(_), cpu) => cpu.as_ref().map(std::slice::from_ref),
 								},
-								one_cpu: matches!(counter.kind, CounterKind::Valgrind(_)),
 							};
 							match heap::measure(job, pass, found.throughput, &dir) {
 								Ok(measurement) => {
 									if let Some(trace) = measurement.trace {
-										let exact = matches!(measurement.allocs, heap::Allocs::Counted(_))
+										let exact = matches!(measurement.allocs, heap::Allocs::Counted { .. })
 											&& !measurement.allocs.sampled();
 										found.inputs.extend_observations(&trace, Some(exact));
 									}
@@ -2511,7 +2498,6 @@ mod tests {
 			owned: Default::default(),
 			scratch: Default::default(),
 			rustflags: Default::default(),
-			valgrind_only: false,
 		}
 	}
 

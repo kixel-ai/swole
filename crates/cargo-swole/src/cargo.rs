@@ -971,8 +971,6 @@ pub(crate) struct Listed {
 	pub(crate) launch: Launch,
 	harness: Harness,
 	pub(crate) names: Vec<String>,
-	/// The benchmarks it lists under Valgrind and not natively, which no native pass can run.
-	valgrind_only: BTreeSet<String>,
 }
 
 /// What [`discover`] found.
@@ -1068,11 +1066,6 @@ impl Discovered {
 		for (listed, relisted) in self.listed.iter_mut().zip(relisted) {
 			if let Some(names) = relisted? {
 				skipped.extend(listed.names.iter().filter(|name| !names.contains(name)).cloned());
-				listed.valgrind_only = names
-					.iter()
-					.filter(|name| !listed.names.contains(name))
-					.cloned()
-					.collect();
 				listed.names = names;
 			}
 			for name in &listed.names {
@@ -1097,7 +1090,6 @@ impl Listed {
 				launch,
 				harness: Harness::Swole,
 				names: listed,
-				valgrind_only: BTreeSet::new(),
 			}),
 			_ => Err(format!("{} listed different benchmarks than the manifest", target.name)),
 		}
@@ -1115,7 +1107,6 @@ impl Listed {
 			Job {
 				label: name.clone(),
 				command,
-				valgrind_only: self.valgrind_only.contains(&name),
 				expect: Some(name),
 				codspeed: self.harness == Harness::CodSpeed,
 				// Cargo's messages carry no unit's dependencies, so every variable the build read
@@ -1197,7 +1188,6 @@ pub(crate) fn discover(dir: &Path, how: &Build, export_root: Option<&Path>) -> R
 			launch,
 			harness,
 			names,
-			valgrind_only: BTreeSet::new(),
 		});
 	}
 	Ok(Discovered {

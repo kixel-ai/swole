@@ -275,6 +275,8 @@ struct Reader {
 	columns: Vec<Option<usize>>,
 	/// The function whose cost lines are being read.
 	current: Option<Function>,
+	/// Its name as Callgrind gave it, with its callers when an allocating function's.
+	current_named: String,
 	/// The function a call calls, how many times, and whether that call counts toward its
 	/// callers, when the next cost line is its inclusive cost, which is not the caller's own.
 	call: Option<(Function, u64, bool)>,
@@ -285,8 +287,7 @@ struct Reader {
 	callers: Callers,
 	/// The object of each function as Callgrind names it, its callers included.
 	declared: BTreeMap<String, String>,
-	/// How many times each function calls each of glibc's allocating functions, by its name with
-	/// its callers, and the caller's.
+	/// How often each function calls a glibc allocation entry, including realloc's zero-size free.
 	allocating: BTreeMap<(String, String), u64>,
 	functions: Functions,
 	/// Why the part's lines did not read, reported only if the part measures a benchmark, since
@@ -325,6 +326,7 @@ impl Reader {
 				name: merged(&name).to_owned(),
 				object: self.object.clone(),
 			});
+			self.current_named = name;
 			// What a call named belongs to the function it was named in.
 			self.callee_object = None;
 			self.call = None;
@@ -366,6 +368,12 @@ impl Reader {
 					.allocating
 					.entry((callee.clone(), caller.name.clone()))
 					.or_default() += count;
+			} else if sites::resize_free(&callee, &caller.name, &caller.object) {
+				// The `realloc` that frees is named by its callers' stack, so its free is named by
+				// that stack too, as Callgrind names an allocating function's calls.
+				let named = format!("{callee}'{}", self.current_named);
+				self.declared.insert(named.clone(), object.clone());
+				*self.allocating.entry((named, caller.name.clone())).or_default() += count;
 			}
 			let counted = !recursed(&callee);
 			let callee = Function {
@@ -479,23 +487,27 @@ impl Reader {
 			.collect();
 		let frame = |name: &str| Frame::new(name, objects.get(name).copied().unwrap_or_default());
 		let mut stacks = Stacks::new();
+		let mut zero_resizes = Stacks::new();
 		for ((callee, caller), &calls) in &self.allocating {
 			let (entry, context) = callee.split_once('\'').unwrap_or((callee, ""));
-			if !self
-				.declared
-				.get(callee)
-				.is_some_and(|object| sites::entry(entry, object))
-			{
+			let Some(object) = self.declared.get(callee) else {
 				continue;
-			}
-			let mut chain = vec![entry];
+			};
+			let mut stack = vec![Frame::new(entry, object)];
 			// Without its callers' stack, its caller alone.
 			if context.is_empty() {
-				chain.push(caller);
+				stack.push(frame(caller));
 			} else {
-				chain.extend(callers(context, &known));
+				stack.extend(callers(context, &known).into_iter().map(frame));
 			}
-			let stack: Vec<Frame> = chain.into_iter().map(frame).collect();
+			if !sites::entry(entry, object) {
+				if let Some(resize) = sites::zero_resize(&stack)
+					&& resize.len() > 1
+				{
+					*zero_resizes.entry(resize.to_vec()).or_default() += calls;
+				}
+				continue;
+			}
 			// A call one allocating function makes to another, as through glibc's helpers between
 			// them, is the outer call's allocation.
 			if stack[1..]
@@ -507,6 +519,16 @@ impl Reader {
 			}
 			*stacks.entry(stack).or_default() += calls;
 		}
+		// In glibc realloc's zero-size branch, the direct free releases the block and
+		// realloc returns NULL. Subtract only frees we can tie to the same caller stack.
+		for (stack, freed) in zero_resizes {
+			if let Some(calls) = stacks.get_mut(&stack)
+				&& let Some(left) = calls.checked_sub(freed)
+			{
+				*calls = left;
+			}
+		}
+		stacks.retain(|_, &mut calls| calls != 0);
 		stacks
 	}
 }
@@ -960,6 +982,28 @@ mod tests {
 		// A `malloc` named in the benchmark's own object is not glibc's.
 		let text = functions("fn=f\n0 1\ncfn=malloc'f\ncalls=1 0\n0 3\nfn=malloc'f\n0 3\n", "4");
 		assert!(parse(&text, "p").unwrap()[0].stacks.is_empty());
+	}
+
+	#[test]
+	fn leaves_out_a_resize_to_zero() {
+		// One of `a::shrink`'s two `realloc`s frees its block, a resize to zero, as one through
+		// `reallocarray` does `a::g`'s only one: each frees through glibc's `free`, named once.
+		let text = functions(
+			"fn=a::shrink\n0 1\ncob=/lib/libc.so.6\ncfn=realloc'a::shrink\ncalls=2 0\n0 20\n\
+			 fn=a::g\n0 1\ncob=/lib/libc.so.6\ncfn=reallocarray'a::g\ncalls=1 0\n0 12\n\
+			 ob=/lib/libc.so.6\nfn=realloc'a::shrink\n0 15\ncfn=free\ncalls=1 0\n0 5\n\
+			 fn=reallocarray'a::g\n0 2\ncfn=realloc'reallocarray'a::g\ncalls=1 0\n0 10\n\
+			 fn=realloc'reallocarray'a::g\n0 7\ncfn=free\ncalls=1 0\n0 3\nfn=free\n0 8\n",
+			"34",
+		);
+		let found = parse(&text, "p").unwrap();
+		assert_eq!(
+			found[0].stacks,
+			Stacks::from([(
+				vec![Frame::new("realloc", "libc.so.6"), Frame::new("a::shrink", "bench")],
+				1
+			)])
+		);
 	}
 
 	#[test]

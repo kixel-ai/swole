@@ -28,6 +28,8 @@ const RETAINED: &str = "swole retained ";
 /// just before its counted call, and the benchmark's name.
 const SETUP: &str = "swole setup ";
 
+const PROFILE: &str = "swole heap profile ";
+
 /// The measures, a call's allocations, their bytes, the most bytes the call's own allocations held
 /// at once, the heap it still holds when it returns, and the heap its setup holds as it starts,
 /// each with its unit.
@@ -55,13 +57,47 @@ pub fn signed(measure: &str) -> bool {
 
 /// One run's counts: the allocations, their bytes, the most bytes live at once, and the net changes
 /// to the heap over the call and over its setup.
-type Run = ([u64; 3], i64, i64);
+#[derive(Debug, PartialEq)]
+struct Run {
+	counts: [u64; 3],
+	retained: i64,
+	setup: i64,
+	profile: Option<[u64; 9]>,
+}
+
+/// The size and resize counts from one observed heap window.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Profile {
+	counts: [u64; 9],
+	sampled: bool,
+}
+
+impl Profile {
+	/// The allocation profile on one side of a benchmark report.
+	pub fn report(&self) -> Value {
+		let limits = [Some(16), Some(64), Some(256), Some(1024), Some(4096), Some(65536), None];
+		let buckets: Vec<_> = limits
+			.into_iter()
+			.zip(self.counts)
+			.map(|(max_bytes, count)| serde_json::json!({ "max_bytes": max_bytes, "count": count }))
+			.collect();
+		serde_json::json!({
+			"size_histogram": buckets,
+			"realloc_growth_count": self.counts[7],
+			"realloc_moved_count": self.counts[8],
+			"sampled": self.sampled,
+		})
+	}
+}
 
 /// What a benchmark's allocation pass found.
 #[derive(Debug, PartialEq)]
 pub enum Allocs {
 	/// Each of [`MEASURES`], with the least and most of its repeats when other threads ran.
-	Counted(Vec<Measure>),
+	Counted {
+		measures: Vec<Measure>,
+		profile: Option<Profile>,
+	},
 	/// The program's global allocator never reaches the interposer, so it has no counts.
 	Bypassed,
 }
@@ -69,7 +105,7 @@ pub enum Allocs {
 impl Allocs {
 	/// Whether other threads ran beside the call or its setup, so its counts are samples.
 	pub fn sampled(&self) -> bool {
-		matches!(self, Self::Counted(measures) if measures.iter().any(|measure| measure.spread.is_some()))
+		matches!(self, Self::Counted { measures, .. } if measures.iter().any(|measure| measure.spread.is_some()))
 	}
 }
 
@@ -89,13 +125,11 @@ pub struct Pass<'a> {
 	pub library: &'a Path,
 	/// Whether the launch is padded, as a count's.
 	pub padded: bool,
-	/// Whether it launches through a [`crate::Launch`], as `sim`'s count does.
-	pub linked: bool,
+	/// Whether it runs as a Valgrind guest, as `sim`'s count does.
+	pub valgrind: bool,
 	/// The CPUs the pass beside it runs on, if pinned, so a benchmark that sizes its work by the
 	/// CPUs it may use allocates for the same work.
 	pub cpus: Option<&'a [usize]>,
-	/// Whether the pass must run on one CPU alone, as `sim`'s does, which its preload checks.
-	pub one_cpu: bool,
 }
 
 /// What an allocation pass measured and observed.
@@ -151,8 +185,18 @@ pub fn measure(
 			break;
 		}
 	}
+	// Keep the histogram and resize counts from one window. Independent medians of its
+	// buckets could add up to a different number of allocations than the reported median.
+	runs.sort_by_key(|run| run.counts[0]);
+	let profile = runs[runs.len() / 2].profile.map(|counts| Profile {
+		counts,
+		sampled: runs.len() > 1,
+	});
 	Ok(Measurement {
-		allocs: Allocs::Counted(measures(&runs)),
+		allocs: Allocs::Counted {
+			measures: measures(&runs),
+			profile,
+		},
 		trace,
 		input_error,
 	})
@@ -205,7 +249,8 @@ fn once(
 		.env_remove(perf::COUNTERS)
 		.env_remove(perf::INHERIT)
 		.env_remove(perf::ITERATIONS);
-	if pass.one_cpu {
+	if pass.valgrind {
+		crate::resolve_valgrind_lib(&mut command)?;
 		command.env(crate::ONE_CPU, "1");
 	}
 	if pass.padded {
@@ -214,20 +259,42 @@ fn once(
 		command.env_remove(inputs::DIR);
 	}
 	let launch = pass
-		.linked
+		.valgrind
 		.then(|| crate::Launch::new(&command))
 		.transpose()
 		.map_err(|err| format!("{}: {err}", job.label))?;
-	let mut command = match &launch {
+	let command = match &launch {
 		Some(launch) => launch.command(&command),
 		None => command,
 	};
-	// On the command that runs, since a launch's copy keeps none of the original's hooks.
+	// From the benchmark's own command, since a Valgrind guest launches it with this environment.
+	#[cfg(unix)]
+	let env = crate::environment(&command, pass.library, &job.label, pass.padded)?;
+	let mut command = if pass.valgrind {
+		// Nulgrind gives this pass the same guest CPU as Callgrind without profiling it
+		// or replacing the allocator whose calls the interposer measures.
+		let mut guest = std::process::Command::new(crate::valgrind_path()?);
+		guest
+			.args([
+				"--tool=none",
+				"--command-line-only=yes",
+				"--enable-debuginfod=no",
+				"--trace-children=yes",
+				"--quiet",
+			])
+			.arg(command.get_program())
+			.args(command.get_args());
+		if let Some(cwd) = command.get_current_dir() {
+			guest.current_dir(cwd);
+		}
+		guest
+	} else {
+		command
+	};
+	// Pin the process we spawn, which may be the Valgrind launcher.
 	if let Some(cpus) = pass.cpus {
 		perf::pin_command(&mut command, cpus);
 	}
-	#[cfg(unix)]
-	let env = crate::environment(&command, pass.library, &job.label, pass.padded)?;
 	// Windows has no variable that loads a library: swole injects it into the process, which
 	// starts suspended until it has.
 	#[cfg(windows)]
@@ -293,7 +360,15 @@ fn parse(stdout: &str, name: &str) -> Result<Record, String> {
 				let mut value = || fields.next().and_then(|n| n.parse::<u64>().ok()).ok_or_else(malformed);
 				let counted = [value()?, value()?, value()?];
 				(
-					Record::Counted((counted, 0, 0), false),
+					Record::Counted(
+						Run {
+							counts: counted,
+							retained: 0,
+							setup: 0,
+							profile: None,
+						},
+						false,
+					),
 					fields.next().ok_or_else(malformed)?,
 				)
 			}
@@ -306,17 +381,48 @@ fn parse(stdout: &str, name: &str) -> Result<Record, String> {
 		}
 	}
 	let mut found = found.ok_or_else(|| format!("counted none of {name}'s allocations"))?;
+	let profile = profile(stdout, name)?;
 	match (&mut found, retained, setup) {
-		(Record::Counted((_, slot, setup_slot), _), Some(retained), Some(setup)) => {
-			*slot = retained;
-			*setup_slot = setup;
+		(Record::Counted(run, _), Some(retained), Some(setup)) => {
+			run.retained = retained;
+			run.setup = setup;
+			if let Some(counts) = profile {
+				let total = counts[..7]
+					.iter()
+					.try_fold(0u64, |total, &count| total.checked_add(count));
+				if total != Some(run.counts[0]) || counts[7..].iter().any(|&count| count > run.counts[0]) {
+					return Err(format!("{name}'s heap profile disagrees with its allocation count"));
+				}
+				run.profile = Some(counts);
+			}
 		}
 		(Record::Counted(..), None, _) => {
 			return Err(format!("counted {name}'s allocations but not its retained bytes"));
 		}
 		(Record::Counted(..), _, None) => return Err(format!("counted {name}'s allocations but not its setup bytes")),
-		(Record::Bypassed, None, None) => {}
+		(Record::Bypassed, None, None) if profile.is_none() => {}
 		(Record::Bypassed, ..) => return Err(format!("counted {name}'s heap but not its allocations")),
+	}
+	Ok(found)
+}
+
+/// Reads the optional heap profile from harnesses that support it.
+fn profile(stdout: &str, name: &str) -> Result<Option<[u64; 9]>, String> {
+	let mut found = None;
+	for rest in stdout.lines().filter_map(|line| line.strip_prefix(PROFILE)) {
+		let malformed = || format!("a harness target printed {PROFILE}{rest}, which no harness prints");
+		let mut fields = rest.splitn(10, ' ');
+		let mut counts = [0; 9];
+		for count in &mut counts {
+			*count = fields.next().and_then(|word| word.parse().ok()).ok_or_else(malformed)?;
+		}
+		let of = fields.next().ok_or_else(malformed)?;
+		if of != name {
+			return Err(format!("counted the heap profile of {of}, not {name}"));
+		}
+		if found.replace(counts).is_some() {
+			return Err(format!("counted {name}'s heap profile twice"));
+		}
 	}
 	Ok(found)
 }
@@ -348,10 +454,10 @@ fn measures(runs: &[Run]) -> Vec<Measure> {
 		.map(|(i, (name, unit))| {
 			let mut values: Vec<f64> = runs
 				.iter()
-				.map(|(counts, retained, setup)| match i {
-					3 => *retained as f64,
-					4 => *setup as f64,
-					_ => counts[i] as f64,
+				.map(|run| match i {
+					3 => run.retained as f64,
+					4 => run.setup as f64,
+					_ => run.counts[i] as f64,
 				})
 				.collect();
 			values.sort_unstable_by(f64::total_cmp);
@@ -421,9 +527,8 @@ mod tests {
 		let pass = Pass {
 			library: &library,
 			padded: false,
-			linked: false,
+			valgrind: false,
 			cpus: None,
-			one_cpu: false,
 		};
 		let record = "echo 'swole allocs bypassed fixture'";
 		for (command, reason) in [
@@ -448,10 +553,19 @@ mod tests {
 		std::fs::remove_dir_all(dir).unwrap();
 	}
 
+	fn run(counts: [u64; 3], retained: i64, setup: i64) -> Run {
+		Run {
+			counts,
+			retained,
+			setup,
+			profile: None,
+		}
+	}
+
 	#[test]
 	fn parses_the_one_record_of_its_benchmark() {
 		let out = "noise\nswole allocs 3 96 64 a\nswole retained 0 a\nswole setup 8 a\nswole ran a\n";
-		assert_eq!(parse(out, "a").unwrap(), Record::Counted(([3, 96, 64], 0, 8), false));
+		assert_eq!(parse(out, "a").unwrap(), Record::Counted(run([3, 96, 64], 0, 8), false));
 		// Retained and setup bytes, signed, each on a line of its own, before or after the counts.
 		assert_eq!(
 			parse(
@@ -459,7 +573,7 @@ mod tests {
 				"a b"
 			)
 			.unwrap(),
-			Record::Counted(([3, 96, 64], -32, -8), false)
+			Record::Counted(run([3, 96, 64], -32, -8), false)
 		);
 		assert_eq!(parse("swole allocs bypassed a b\n", "a b").unwrap(), Record::Bypassed);
 		assert!(parse("swole allocs 3 96 64 b\n", "a").unwrap_err().contains("not a"));
@@ -487,18 +601,43 @@ mod tests {
 		] {
 			assert!(parse(bad, "a").is_err(), "{bad}");
 		}
+		assert_eq!(
+			parse(&format!("{out}swole heap profile 0 3 0 0 0 0 0 2 1 a\n"), "a").unwrap(),
+			Record::Counted(
+				Run {
+					profile: Some([0, 3, 0, 0, 0, 0, 0, 2, 1]),
+					..run([3, 96, 64], 0, 8)
+				},
+				false
+			)
+		);
+		for profile in [
+			"swole heap profile 0 2 0 0 0 0 0 2 1 a\n",
+			"swole heap profile 0 3 0 0 0 0 0 4 1 a\n",
+			"swole heap profile 0 3 0 0 0 0 0 2 1 b\n",
+			"swole heap profile 0 3 0 0 0 0 0 2 a\n",
+			"swole heap profile 0 3 0 0 0 0 0 2 1 a\nswole heap profile 0 3 0 0 0 0 0 2 1 a\n",
+		] {
+			assert!(parse(&format!("{out}{profile}"), "a").is_err(), "{profile}");
+		}
 	}
 
 	#[test]
 	fn one_run_is_exact_and_several_are_their_median_and_spread() {
-		let exact = measures(&[([3, 96, 64], -8, 512)]);
+		let exact = measures(&[run([3, 96, 64], -8, 512)]);
 		assert_eq!(
 			exact.iter().map(|m| m.value).collect::<Vec<_>>(),
 			[3.0, 96.0, 64.0, -8.0, 512.0]
 		);
 		assert!(exact.iter().all(|m| m.spread.is_none()));
-		assert!(!Allocs::Counted(exact).sampled());
-		let sampled = measures(&[([5, 10, 8], -4, 1), ([3, 30, 4], 16, 3), ([4, 20, 6], 2, 2)]);
+		assert!(
+			!Allocs::Counted {
+				measures: exact,
+				profile: None
+			}
+			.sampled()
+		);
+		let sampled = measures(&[run([5, 10, 8], -4, 1), run([3, 30, 4], 16, 3), run([4, 20, 6], 2, 2)]);
 		assert_eq!(sampled[0].value, 4.0);
 		assert_eq!(sampled[0].spread, Some((3.0, 5.0)));
 		assert_eq!(sampled[1].spread, Some((10.0, 30.0)));
@@ -507,12 +646,18 @@ mod tests {
 		assert_eq!(sampled[3].spread, Some((-4.0, 16.0)));
 		assert_eq!(sampled[4].value, 2.0);
 		assert_eq!(sampled[4].spread, Some((1.0, 3.0)));
-		assert!(Allocs::Counted(sampled).sampled());
+		assert!(
+			Allocs::Counted {
+				measures: sampled,
+				profile: None
+			}
+			.sampled()
+		);
 	}
 
 	#[test]
 	fn labels_each_measure_and_adds_churn() {
-		let mut measures = measures(&[([2, 300, 100], -50, 64)]);
+		let mut measures = measures(&[run([2, 300, 100], -50, 64)]);
 		measures.push(Measure::new("time", 1.0, "ns"));
 		let mut side = crate::metrics::side(&measures);
 		let Value::Object(side) = &mut side else { unreachable!() };

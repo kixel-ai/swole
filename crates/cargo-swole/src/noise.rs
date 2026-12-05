@@ -658,6 +658,7 @@ mod tests {
 			functions: BTreeMap::new(),
 			callers: BTreeMap::new(),
 			sites: BTreeMap::new(),
+			alloc_profiles: BTreeMap::new(),
 			throughput: BTreeMap::new(),
 			text: BTreeMap::new(),
 			env: BTreeMap::new(),
