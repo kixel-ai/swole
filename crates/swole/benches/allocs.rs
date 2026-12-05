@@ -20,6 +20,7 @@ static BYTES: AtomicU64 = AtomicU64::new(0);
 static LIVE: AtomicU64 = AtomicU64::new(0);
 static PEAK: AtomicU64 = AtomicU64::new(0);
 static RETAINED: AtomicI64 = AtomicI64::new(0);
+static REALLOC_MOVES: AtomicU64 = AtomicU64::new(0);
 
 /// The blocks allocated while counting, so a free subtracts only theirs: few, since only a
 /// single-threaded body records, so a list without allocating is enough.
@@ -89,6 +90,9 @@ unsafe impl GlobalAlloc for Counting {
 		// SAFETY: the caller's block, layout, and size.
 		let moved = unsafe { System.realloc(ptr, layout, size) };
 		if !moved.is_null() {
+			if moved != ptr && COUNTING.load(Relaxed) {
+				REALLOC_MOVES.fetch_add(1, Relaxed);
+			}
 			freed(ptr, layout.size());
 			allocated(moved, size);
 		}
@@ -104,6 +108,7 @@ struct Counted {
 	name: &'static str,
 	counts: [u64; 3],
 	retained: i64,
+	realloc_moves: u64,
 }
 
 impl Drop for Counted {
@@ -111,14 +116,18 @@ impl Drop for Counted {
 		if let Some(dir) = std::env::var_os("SWOLE_TEST_ALLOCS") {
 			let [count, bytes, peak] = self.counts;
 			let path = std::path::Path::new(&dir).join(self.name);
-			std::fs::write(path, format!("{count} {bytes} {peak} {}", self.retained)).unwrap();
+			std::fs::write(
+				path,
+				format!("{count} {bytes} {peak} {} {}", self.retained, self.realloc_moves),
+			)
+			.unwrap();
 		}
 	}
 }
 
 /// Runs `body` counting its allocations, as the interposer counts the call around it.
 fn counted<T>(name: &'static str, body: impl FnOnce() -> T) -> (T, Counted) {
-	for count in [&COUNT, &BYTES, &LIVE, &PEAK] {
+	for count in [&COUNT, &BYTES, &LIVE, &PEAK, &REALLOC_MOVES] {
 		count.store(0, Relaxed);
 	}
 	RETAINED.store(0, Relaxed);
@@ -129,7 +138,16 @@ fn counted<T>(name: &'static str, body: impl FnOnce() -> T) -> (T, Counted) {
 	COUNTING.store(false, Relaxed);
 	let counts = [COUNT.load(Relaxed), BYTES.load(Relaxed), PEAK.load(Relaxed)];
 	let retained = RETAINED.load(Relaxed);
-	(out, Counted { name, counts, retained })
+	let realloc_moves = REALLOC_MOVES.load(Relaxed);
+	(
+		out,
+		Counted {
+			name,
+			counts,
+			retained,
+			realloc_moves,
+		},
+	)
 }
 
 /// A vector grown a push at a time, reallocating as it doubles, and freed.
@@ -235,6 +253,58 @@ fn dropped(input: Vec<u8>) -> (Vec<u8>, Counted) {
 		drop(input);
 		kept
 	})
+}
+
+/// The guest CPU can take a different allocation path from the native CPU.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[bench]
+fn dispatched() -> Vec<u8> {
+	if std::is_x86_feature_detected!("adx") {
+		Vec::new()
+	} else {
+		black_box(vec![1; 64])
+	}
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe extern "C" {
+	fn realloc(ptr: *mut std::ffi::c_void, size: usize) -> *mut std::ffi::c_void;
+	fn free(ptr: *mut std::ffi::c_void);
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[inline(never)]
+fn resize_and_release() {
+	// SAFETY: Each successful call hands its block to the next call.
+	unsafe {
+		let ptr = black_box(realloc(std::ptr::null_mut(), black_box(16)));
+		assert!(!ptr.is_null());
+		let ptr = black_box(realloc(ptr, black_box(17)));
+		assert!(!ptr.is_null());
+		assert!(black_box(realloc(ptr, black_box(0))).is_null());
+	}
+}
+
+/// glibc frees a non-null block resized to zero, without creating a new block.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[bench]
+fn zero_resize() {
+	static MOVED: swole::Counter = swole::Counter::new("realloc_moved_count");
+	MOVED.add(42);
+	resize_and_release();
+}
+
+/// An allocation failure leaves the original block live.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[bench]
+fn failed_resize() {
+	// SAFETY: The failed resize leaves the block owned here, so free it once.
+	unsafe {
+		let ptr = black_box(realloc(std::ptr::null_mut(), black_box(16)));
+		assert!(!ptr.is_null());
+		assert!(black_box(realloc(ptr, black_box(usize::MAX))).is_null());
+		free(ptr);
+	}
 }
 
 fn input() -> Vec<u8> {

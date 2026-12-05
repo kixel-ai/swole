@@ -78,7 +78,7 @@ unsafe extern "C" fn counted_realloc(ptr: *mut c_void, size: usize) -> *mut c_vo
 	// SAFETY: the caller's arguments, as it passed them.
 	let moved = unsafe { realloc(ptr, size) };
 	// A failed resize leaves the block as it was.
-	resized(old, !moved.is_null(), moved, size);
+	resized(ptr, old, !moved.is_null(), moved, size);
 	moved
 }
 
@@ -87,7 +87,7 @@ unsafe extern "C" fn counted_reallocf(ptr: *mut c_void, size: usize) -> *mut c_v
 	let old = resizing(ptr);
 	// SAFETY: the caller's arguments, as it passed them.
 	let moved = unsafe { reallocf(ptr, size) };
-	resized(old, true, moved, size);
+	resized(ptr, old, true, moved, size);
 	moved
 }
 

@@ -376,9 +376,9 @@ each harness target under the Valgrind it counts under too, and counts what that
 benchmark only the host lists is skipped, named on stderr with the features Valgrind hides; one
 `--benchmarks` names fails the run, unless `--allow-missing`, which skips it with the same
 warning. A `sim` report holds both as `hidden_cpu_features` and `skipped_by_valgrind`. A
-benchmark only Valgrind lists, such as such a feature's fallback, is counted, without
-[allocations](#allocations), whose pass runs natively, and says so. `swole inspect` lists the
-same way.
+benchmark only Valgrind lists, such as such a feature's fallback, is counted, its
+[allocations](#allocations) too, since `sim`'s allocation pass runs under the same Valgrind.
+`swole inspect` lists the same way.
 
 ## Fingerprints
 
@@ -1053,6 +1053,14 @@ counts can move them, and the hash of [what the benchmark reads](#what-a-benchma
 reads any, beside the headline for each benchmark that has them, a sampled one's with its `lower_value` and `upper_value`.
 `--report` marks each as the allocation pass's (`"pass":"allocation"`) and says whether it is
 `sampled`, and adds `alloc_churn`, the bytes a call allocated for each byte of its peak.
+When the harness supports it, each benchmark's `alloc_profile` reports `size_histogram`,
+`realloc_growth_count`, `realloc_moved_count`, and `sampled` for each side. Each successful allocation or resize
+contributes its requested size to one bucket, with inclusive upper bounds of 16, 64, 256, 1024,
+4096, and 65536 bytes, and a final bucket with `max_bytes: null`. Growth counts successful
+resizes of tracked blocks to a larger requested size. Moves count successful resizes that
+return a different address for a non-null input. Sampled profiles come from one window whose
+allocation count is the median. In `sim` the heap pass runs under Valgrind so it uses
+the same guest CPU features as the instruction count.
 
 ### Sites
 
@@ -1064,11 +1072,12 @@ glibc, and Rust's standard library, whose generic helpers count as the code that
 the function it called toward the allocator: `` `a::fill` → `<alloc::raw_vec::RawVec<u64>>::grow_one` ``.
 A `#[global_allocator]`'s own code, under Rust's allocation shim, counts as the allocator's. A call
 one allocating function makes to another, as `realloc` of no block makes to `malloc`, is the outer
-call's allocation, so the sites partition the allocations as the allocation pass counts them. For a
-call no other thread ran beside, a benchmark whose sites do not add up to its `alloc_count`, as one
-whose allocation failed, which Callgrind sees as a call and the pass does not count, names no
-sites, and swole says so on stderr; its counts stand. A sampled benchmark's sites are its first
-run's. `--report` writes every site of each side under the
+call's allocation, so the sites partition the allocations as the allocation pass counts them. A
+direct call from glibc's `realloc` to its `free` identifies a resize to zero, which only releases
+the old block. For a call no other thread ran beside, a benchmark whose sites do not add up to its
+`alloc_count`, as one whose allocation failed, which Callgrind sees as a call and the pass does not
+count, names no sites, and swole says so on stderr with both counts; its counts stand. A sampled
+benchmark's sites are its first run's. `--report` writes every site of each side under the
 benchmark's `alloc_sites`, the most allocations first (`function`, `calling`, `allocations`), and a
 `<base>` compare prints, below the functions behind each change, the three to five sites whose
 allocations moved a benchmark's most its way, as it picks [functions](#compare). Sites count calls,
