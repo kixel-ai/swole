@@ -11,6 +11,8 @@ use std::process::{Command, Output};
 #[path = "common/callgrind.rs"]
 mod callgrind;
 mod common;
+#[path = "common/mbx.rs"]
+mod mbx;
 use callgrind::{DUMP_STATS_AT, START_INSTRUMENTATION, STOP_INSTRUMENTATION, ZERO_STATS, request};
 use common::scratch;
 
@@ -2607,6 +2609,256 @@ fn reuse_line(err: &str) -> &str {
 	err.lines()
 		.find_map(|line| line.strip_prefix("swole: reused "))
 		.unwrap_or_else(|| panic!("{err}"))
+}
+
+#[test]
+fn sim_measures_fresh_when_setup_enumerates_the_environment() {
+	let repo = scratch("reuse-environ");
+	let cache = scratch("reuse-environ-cache");
+	let server = mbx::serve();
+	let key = cache.join("key");
+	std::fs::write(&key, [9; 32]).unwrap();
+	reader(&repo);
+	let manifest = repo.join("a/Cargo.toml");
+	let text = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(&manifest, text + "\n[[bench]]\nname = \"more\"\nharness = false\n").unwrap();
+	std::fs::write(
+		repo.join("a/benches/more.rs"),
+		r#"fn iterations() -> u64 {
+	std::env::vars_os()
+		.find(|(name, _)| name == "ENVFP_ENUMERATED")
+		.and_then(|(_, value)| value.to_str()?.parse().ok())
+		.unwrap()
+}
+
+#[swole::bench(setup = iterations)]
+fn enumerate(iterations: &u64) -> u64 {
+	(0..*iterations).map(std::hint::black_box).sum()
+}
+
+fn main() { swole::main(); }
+"#,
+	)
+	.unwrap();
+	let run = |iterations, args: &[&str]| {
+		let output = reuse_command(&repo, &cache, "sim", args, &["a/benches/more.rs::enumerate"])
+			.env("ENVFP_ENUMERATED", iterations)
+			.env("SWOLE_SIM_ENV_KEY_FILE", &key)
+			.env("MBX_REMOTE_URL", &server.url)
+			.env("MBX_REMOTE_NAMESPACE", "fixture")
+			.env("MBX_REMOTE_TRUST_WRITES", "true")
+			.env("MBX_REMOTE_MODE", "read-write")
+			.env_remove("MBX_REMOTE_TOKEN")
+			.env_remove("MBX_REMOTE_TOKEN_FILE")
+			.env_remove("RUSTC_WRAPPER")
+			.output()
+			.unwrap();
+		let err = String::from_utf8(output.stderr).unwrap();
+		assert!(output.status.success(), "{err}");
+		(String::from_utf8(output.stdout).unwrap(), err)
+	};
+	let (cold, _) = run("5", &[]);
+	let (changed, err) = run("20", &[]);
+	let (fresh, _) = run("20", &["--no-cache"]);
+	assert_ne!(cold, fresh);
+	assert_eq!(changed, fresh, "{err}");
+	assert!(reuse_line(&err).starts_with("0 of 1"), "{err}");
+	assert!(err.contains("can read environ directly"), "{err}");
+	assert_eq!(server.state.lock().unwrap().results("swole sim"), 0);
+}
+
+#[test]
+fn sim_shares_contents_across_checkouts() {
+	let server = mbx::serve();
+	let home = scratch("sim-shared-contents");
+	let source = home.join("source");
+	std::fs::create_dir_all(&source).unwrap();
+	package(&source, "a", "main", &[]);
+	let member = source.join("a");
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		member.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(member.join("data"), [7; 64]).unwrap();
+	std::fs::write(
+		member.join("benches/main.rs"),
+		r#"fn contents() -> Vec<u8> {
+	let mut data = std::fs::read("data").unwrap();
+	match std::fs::read("missing") {
+		Ok(additional) => data.extend(additional),
+		Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::NotFound),
+	}
+	data
+}
+
+#[swole::bench(setup = contents)]
+fn read(bytes: &Vec<u8>) -> u64 {
+	bytes.iter().map(|byte| u64::from(std::hint::black_box(*byte))).sum()
+}
+
+fn directory_inode() -> u64 {
+	use std::os::unix::fs::DirEntryExt;
+	std::fs::read_dir(".").unwrap().map(Result::unwrap)
+		.find(|entry| entry.file_name() == "data").unwrap().ino()
+}
+
+#[swole::bench(setup = directory_inode)]
+fn directory(inode: &u64) -> u64 {
+	(0..(*inode & 63)).map(std::hint::black_box).sum()
+}
+
+#[repr(C, align(8))]
+struct Statx([u8; 256]);
+
+unsafe extern "C" {
+	fn statx(dir: i32, path: *const std::ffi::c_char, flags: i32, mask: u32, out: *mut Statx) -> i32;
+}
+
+fn narrow_inode() -> u64 {
+	let mut buf = Statx([0; 256]);
+	// SAFETY: Linux x86-64 statx writes a 256-byte struct. 0x200 requests only stx_size.
+	assert_eq!(unsafe { statx(-100, c"data".as_ptr(), 0, 0x200, &mut buf) }, 0);
+	let inode = u64::from_ne_bytes(buf.0[32..40].try_into().unwrap());
+	assert_ne!(inode, 0, "statx returned inode data even with a size-only request");
+	inode
+}
+
+#[swole::bench(setup = narrow_inode)]
+fn narrow(inode: &u64) -> u64 {
+	(0..(*inode & 63)).map(std::hint::black_box).sum()
+}
+
+fn ambient() -> u64 {
+	std::env::var_os("SIM_CACHE_ITERATIONS")
+		.map(|value| value.len() as u64 + 12)
+		.unwrap_or(3)
+}
+
+#[swole::bench(setup = ambient)]
+fn keyed(n: &u64) -> u64 {
+	(0..*n).map(std::hint::black_box).sum()
+}
+
+#[swole::bench]
+fn sampled() -> u64 {
+	std::thread::spawn(|| std::hint::black_box(1)).join().unwrap()
+}
+
+fn main() { swole::main(); }
+"#,
+	)
+	.unwrap();
+	let metadata = Command::new("cargo")
+		.args(["metadata", "--offline", "--format-version", "1"])
+		.current_dir(&member)
+		.output()
+		.unwrap();
+	assert!(
+		metadata.status.success(),
+		"{}",
+		String::from_utf8_lossy(&metadata.stderr)
+	);
+	git(&member, &["init", "-q"]);
+	git(&member, &["add", "Cargo.toml", "Cargo.lock", "benches", "src", "data"]);
+	git(&member, &["commit", "-qm", "benchmarks"]);
+	let other = home.join("other");
+	git(&member, &["clone", "-q", ".", other.to_str().unwrap()]);
+
+	let key = home.join("key");
+	std::fs::write(&key, [7; 32]).unwrap();
+	let command = |repo: &Path, cache: &Path| {
+		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		command
+			.arg("sim")
+			.current_dir(repo)
+			.env("XDG_CACHE_HOME", cache)
+			.env("CARGO_TARGET_DIR", repo.join("target"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.env_remove("GLIBC_TUNABLES")
+			.env_remove("LD_LIBRARY_PATH")
+			.env_remove("SWOLE_SIM_ENV_KEY_FILE")
+			.env("MBX_REMOTE_URL", &server.url)
+			.env("MBX_REMOTE_NAMESPACE", "fixture")
+			.env("MBX_REMOTE_TRUST_WRITES", "true")
+			.env("MBX_REMOTE_MODE", "read-write")
+			.env_remove("MBX_REMOTE_TOKEN")
+			.env_remove("MBX_REMOTE_TOKEN_FILE")
+			.env_remove("RUSTC_WRAPPER");
+		command
+	};
+	let run = |repo: &Path, cache: &Path, benchmark: &str, args: &[&str], vars: &[(&str, &str)]| {
+		let report = cache.join("report.json");
+		std::fs::create_dir_all(cache).unwrap();
+		let selection = cache.join("selection");
+		std::fs::write(&selection, format!("benches/main.rs::{benchmark}\n")).unwrap();
+		let output = command(repo, cache)
+			.args(args)
+			.arg("--report")
+			.arg(&report)
+			.arg("--benchmarks")
+			.arg(selection)
+			.envs(vars.iter().copied())
+			.output()
+			.unwrap();
+		let stderr = String::from_utf8(output.stderr).unwrap();
+		assert!(output.status.success(), "{stderr}");
+		let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+		(report, stderr)
+	};
+	let cache_a = home.join("cache-a");
+	let cache_b = home.join("cache-b");
+	let results = || server.state.lock().unwrap().results("swole sim");
+	let (cold, stderr) = run(&member, &cache_a, "read", &[], &[]);
+	assert_eq!(results(), 1, "{stderr}");
+	let (_, stderr) = run(&other, &cache_b, "read", &["HEAD"], &[]);
+	assert_eq!(stderr.matches("[reused]").count(), 2, "{stderr}");
+	assert!(!stderr.contains("building benchmarks"), "{stderr}");
+	let previous_requests = server.state.lock().unwrap().requests.len();
+	let (fresh, _) = run(&other, &cache_b, "read", &["--no-cache"], &[]);
+	assert_eq!(server.state.lock().unwrap().requests.len(), previous_requests);
+	assert_eq!(cold["benchmarks"], fresh["benchmarks"]);
+	let program = program("bypass=5", "");
+	let output = command(&other, &cache_b)
+		.args(["--program", &program])
+		.output()
+		.unwrap();
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	assert_eq!(server.state.lock().unwrap().requests.len(), previous_requests);
+	for benchmark in ["directory", "narrow", "sampled"] {
+		let previous_requests = server.state.lock().unwrap().requests.len();
+		let (_, stderr) = run(&other, &cache_b, benchmark, &[], &[]);
+		assert!(stderr.contains("building benchmarks"), "{stderr}");
+		assert!(!stderr.contains("[reused]"), "{stderr}");
+		assert_eq!(results(), 1, "{stderr}");
+		assert!(
+			server.state.lock().unwrap().requests[previous_requests..]
+				.iter()
+				.all(|request| !request.starts_with("PUT ") && !request.starts_with("GET /v1/action-results/"))
+		);
+	}
+	let key = ("SWOLE_SIM_ENV_KEY_FILE", key.to_str().unwrap());
+	let var = ("SIM_CACHE_ITERATIONS", "runner-secret-for-sim-cache");
+	let (_, stderr) = run(&member, &cache_a, "keyed", &[], &[key, var]);
+	assert_eq!(results(), 2, "{stderr}");
+	assert!(!server.state.lock().unwrap().contains(var.1.as_bytes()));
+	let (replayed, stderr) = run(&other, &cache_b, "keyed", &[], &[key, var]);
+	assert!(
+		stderr.contains("[reused]") && !stderr.contains("building benchmarks"),
+		"{stderr}"
+	);
+	let (fresh, _) = run(&other, &cache_b, "keyed", &["--no-cache"], &[key, var]);
+	assert_eq!(replayed["benchmarks"], fresh["benchmarks"]);
+	let (empty, stderr) = run(&other, &cache_b, "keyed", &[], &[key, (var.0, "")]);
+	assert!(stderr.contains("building benchmarks"), "{stderr}");
+	let (unset, stderr) = run(&other, &cache_b, "keyed", &[], &[key]);
+	assert!(stderr.contains("building benchmarks"), "{stderr}");
+	assert_ne!(unset["benchmarks"], empty["benchmarks"]);
+	std::fs::write(other.join("missing"), [2; 16]).unwrap();
+	let (changed, stderr) = run(&other, &cache_b, "read", &[], &[]);
+	assert!(stderr.contains("building benchmarks"), "{stderr}");
+	assert_ne!(changed["benchmarks"], cold["benchmarks"]);
 }
 
 #[test]

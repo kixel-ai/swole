@@ -24,7 +24,8 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
-use super::cache::{Cache, Input, Key, Roots, observe, tree, variable};
+use super::cache::{Cache, Roots, observe, tree, variable};
+use crate::task_cache::{Input, Key};
 
 /// Names the scheme the keys and results below follow; a change to any of them changes it.
 pub(super) const SCHEMA: &str = "swole-test-pkg-v1";
@@ -33,9 +34,9 @@ pub(super) const SCHEMA: &str = "swole-test-pkg-v1";
 const WORKSPACE: &str = "workspace";
 
 /// What a run asks Cargo to build, keyed before it builds.
-pub(super) struct Request {
+pub(crate) struct Request {
 	/// The workspace's root, as Cargo finds it from where the run starts.
-	pub(super) root: PathBuf,
+	pub(crate) root: PathBuf,
 	vars: serde_json::Map<String, Value>,
 	env: BTreeMap<String, Value>,
 }
@@ -65,6 +66,9 @@ fn builds(name: &str) -> bool {
 		"PATH",
 		"HOME",
 		"LD_LIBRARY_PATH",
+		"LD_FOR_BUILD",
+		"LD_FOR_HOST",
+		"LD_FOR_TARGET",
 		"LIBRARY_PATH",
 		"SOURCE_DATE_EPOCH",
 		"MACOSX_DEPLOYMENT_TARGET",
@@ -174,20 +178,34 @@ impl Request {
 	/// `clippy` and with warnings denied unless `warnings`, or `None` where no manifest is found.
 	pub(super) fn new(args: &[String], clippy: bool, warnings: bool) -> Result<Option<Self>, String> {
 		let cwd = std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
+		Self::at(&cwd, args, clippy, warnings, None)
+	}
+
+	fn at(
+		cwd: &Path,
+		args: &[String],
+		clippy: bool,
+		warnings: bool,
+		target: Option<&Path>,
+	) -> Result<Option<Self>, String> {
 		let start = match crate::cargo::manifest_path(args) {
-			Some(path) => cwd.join(path).parent().map(Path::to_owned).unwrap_or(cwd.clone()),
-			None => cwd.clone(),
+			Some(path) => cwd
+				.join(path)
+				.parent()
+				.map(Path::to_owned)
+				.unwrap_or_else(|| cwd.to_owned()),
+			None => cwd.to_owned(),
 		};
 		let Some(root) = root(&start) else {
 			return Ok(None);
 		};
-		let roots = Roots::new(&root, None)?;
+		let roots = Roots::new(&root, target)?;
 		let caller: BTreeMap<String, String> = std::env::vars_os()
 			.filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
 			.collect();
 		// Cargo's own reading of its configuration, `--config` files and includes among them.
-		let (mut files, configured) = crate::cargo::config_files(&cwd, args, &caller)?;
-		files.extend(toolchain_files(&cwd));
+		let (mut files, configured) = crate::cargo::config_files(cwd, args, &caller)?;
+		files.extend(toolchain_files(cwd));
 		let configs: Vec<Value> = files
 			.iter()
 			.map(|path| {
@@ -229,6 +247,22 @@ impl Request {
 
 	fn key(&self, cache: &Cache, package: &str) -> Key {
 		cache.package_key(package, self.vars.clone(), self.env.clone())
+	}
+
+	/// The pre-build request of a sim invocation in its own checkout.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	pub(crate) fn sim(cwd: &Path, args: &[String], target: &Path) -> Result<Option<Self>, String> {
+		Self::at(cwd, args, false, true, Some(target))
+	}
+
+	/// Keys the build configuration without sending its argument or environment values.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	pub(crate) fn sim_key(&self, vars: &mut serde_json::Map<String, Value>) {
+		let request = json!([self.vars, self.env]);
+		vars.insert(
+			"build".to_owned(),
+			blake3::hash(request.to_string().as_bytes()).to_hex().to_string().into(),
+		);
 	}
 }
 
@@ -290,7 +324,7 @@ fn parse(line: &str, roots: &Roots) -> Option<Binary> {
 
 /// What a build of the workspace reported, from Cargo's messages.
 #[derive(Default)]
-pub(super) struct Built {
+pub(crate) struct Built {
 	/// Each unit's dep-info, rustc's beside its output, with its package's manifest.
 	deps: Vec<(PathBuf, PathBuf)>,
 	/// Each output Cargo copied up out of rustc's directory, with its package's manifest, whose
@@ -306,7 +340,7 @@ pub(super) struct Built {
 
 impl Built {
 	/// Notes the unit a message of `cargo --message-format=json` reports, if any.
-	pub(super) fn note(&mut self, message: &Value) -> Result<(), String> {
+	pub(crate) fn note(&mut self, message: &Value) -> Result<(), String> {
 		let Some(id) = message["package_id"].as_str() else {
 			return Ok(());
 		};
@@ -366,6 +400,25 @@ impl Built {
 		}
 		Ok(())
 	}
+
+	/// The source closures Cargo built together, including the workspace selection.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	pub(crate) fn sim_inputs(
+		&self,
+		roots: &Roots,
+		request: &Request,
+		environment: impl Fn(&str) -> Option<Input>,
+	) -> Result<Vec<Input>, String> {
+		let inputs = inputs(roots, request, self, |name| {
+			environment(name).ok_or_else(|| Unkeyed(format!("cannot verify build environment variable {name}")))
+		})
+		.map_err(|Unkeyed(why)| why)?;
+		Ok(inputs
+			.workspace
+			.into_iter()
+			.chain(inputs.packages.into_values().flatten())
+			.collect())
+	}
 }
 
 /// The paths a dep-info line names, its target's and its dependencies', with `\ ` for a space.
@@ -410,7 +463,7 @@ pub(super) fn record(
 	if !roots.checkout().contains(&request.root) {
 		return Ok(());
 	}
-	let inputs = match inputs(roots, request, built) {
+	let inputs = match inputs(roots, request, built, |var| Ok(env(roots, var))) {
 		Ok(inputs) => inputs,
 		Err(Unkeyed(why)) => {
 			eprintln!(
@@ -492,7 +545,12 @@ struct Inputs {
 }
 
 /// The inputs of the build `built` reports.
-fn inputs(roots: &Roots, request: &Request, built: &Built) -> Result<Inputs, Unkeyed> {
+fn inputs(
+	roots: &Roots,
+	request: &Request,
+	built: &Built,
+	environment: impl Fn(&str) -> Result<Input, Unkeyed>,
+) -> Result<Inputs, Unkeyed> {
 	let file = |path: &Path| -> Option<Input> {
 		Some(Input {
 			path: name(roots, path)?,
@@ -586,7 +644,7 @@ fn inputs(roots: &Roots, request: &Request, built: &Built) -> Result<Inputs, Unk
 				// Cargo sets `CARGO_*` and `OUT_DIR` for each unit, from what the request keys.
 				let cargo = var.starts_with("CARGO") || var == "OUT_DIR";
 				if !cargo && !set.is_some_and(|set| set.contains(var)) {
-					inputs.insert(env(roots, var));
+					inputs.insert(environment(var)?);
 				}
 				continue;
 			}
@@ -614,7 +672,7 @@ fn inputs(roots: &Roots, request: &Request, built: &Built) -> Result<Inputs, Unk
 				.map_err(|e| Unkeyed(format!("cannot read {}: {e}", output.display())))?;
 			for directive in text.lines().filter_map(directive) {
 				if let Some(var) = directive.strip_prefix("rerun-if-env-changed=") {
-					workspace.push(env(roots, var));
+					workspace.push(environment(var)?);
 				} else if let Some(path) = directive.strip_prefix("rerun-if-changed=")
 					&& Path::new(path).is_absolute()
 					&& !pinned(Path::new(path))
@@ -660,7 +718,7 @@ fn inputs(roots: &Roots, request: &Request, built: &Built) -> Result<Inputs, Unk
 					seen: tree(&path, false, roots),
 				});
 			} else if let Some(var) = directive.strip_prefix("rerun-if-env-changed=") {
-				inputs.insert(env(roots, var));
+				inputs.insert(environment(var)?);
 			}
 		}
 		if !reruns && let Some(named) = name(roots, dir) {
@@ -821,7 +879,7 @@ mod tests {
 			"registry+https://github.com/rust-lang/crates.io-index#dep@1.0.0".into(),
 			(output, BTreeSet::new()),
 		);
-		let Ok(inputs) = inputs(&roots, &request, &built) else {
+		let Ok(inputs) = inputs(&roots, &request, &built, |var| Ok(env(&roots, var))) else {
 			panic!("the build is keyed");
 		};
 		// The workspace's task is found before the target directory is known, and a package's after.

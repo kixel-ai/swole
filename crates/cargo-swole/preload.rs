@@ -157,6 +157,13 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 	unsafe { abort() }
 }
 
+/// The precompiled core can refer to this symbol even with panic=abort.
+#[unsafe(no_mangle)]
+extern "C" fn rust_eh_personality() -> ! {
+	// SAFETY: unwinding across these interposers is unsupported.
+	unsafe { abort() }
+}
+
 /// The next definition of a function after this library's, found once.
 macro_rules! real {
 	($name:literal $(@ $version:literal)?: $ty:ty) => {

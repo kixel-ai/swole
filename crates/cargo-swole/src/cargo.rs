@@ -705,6 +705,31 @@ fn workspace_metadata(dir: &Path, args: &[String]) -> Result<Value, String> {
 	serde_json::from_slice(&out).map_err(|e| format!("cargo metadata printed something not JSON: {e}"))
 }
 
+/// The workspace and target selected by the same Cargo request as a sim build.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn sim_workspace(dir: &Path, args: &[String]) -> Result<(PathBuf, PathBuf), String> {
+	let metadata = workspace_metadata(dir, args)?;
+	let path = |name: &str| {
+		metadata[name]
+			.as_str()
+			.map(PathBuf::from)
+			.ok_or_else(|| format!("cargo metadata returned no {name}"))
+	};
+	Ok((path("workspace_root")?, path("target_directory")?))
+}
+
+/// The flags of a sim build, without building its benchmarks.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn sim_flags(dir: &Path, args: &[String], workspace: &Path) -> Result<HostFlags, String> {
+	rustflags(
+		&mut Command::new("cargo"),
+		dir,
+		args,
+		&variables(std::env::vars_os()),
+		&bench_flags(workspace)?,
+	)
+}
+
 /// What a throwaway crate's build script reads, one file each in its `OUT_DIR`.
 const PROBE: &str = r#"fn main() {
 	println!("cargo:rerun-if-env-changed=SWOLE_PROBE");
@@ -1057,11 +1082,16 @@ impl Listed {
 /// benchmarks each has, with the workspace's root. A target that lists none, such as one whose
 /// benchmarks are all compiled out on this host, is left out, and named on stderr: whoever
 /// measures the jobs fails a run left with no benchmark.
-pub(crate) fn discover(dir: &Path, how: &Build, export_root: Option<&Path>) -> Result<Discovered, String> {
+pub(crate) fn discover(
+	dir: &Path,
+	how: &Build,
+	export_root: Option<&Path>,
+	note: impl FnMut(&Value) -> Result<(), String>,
+) -> Result<Discovered, String> {
 	let args = how.args;
 	let workspace = workspace_root(dir, args)?;
 	let root = codspeed_root(&workspace)?;
-	let (targets, mut read, rustflags) = build(dir, args, &workspace, export_root)?;
+	let (targets, mut read, rustflags) = build(dir, args, &workspace, export_root, note)?;
 	let canonical = workspace.canonicalize().unwrap_or_else(|_| workspace.clone());
 	// The whole checkout, not only the workspace: a nested one reads its repository's fixtures.
 	read.owned.insert(canonical.clone(), "workspace".to_owned());
@@ -1158,13 +1188,13 @@ fn portable(name: &str) -> String {
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
 /// benchmarks each has as a job, one benchmark a process.
 pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
-	Ok(discover(dir, how, None)?.jobs())
+	Ok(discover(dir, how, None, |_| Ok(()))?.jobs())
 }
 
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and names the
 /// benchmarks they have, sorted, without running any but CodSpeed's crates'.
 pub fn names(dir: &Path, how: &Build) -> Result<Vec<String>, String> {
-	let mut names: Vec<String> = discover(dir, how, None)?
+	let mut names: Vec<String> = discover(dir, how, None, |_| Ok(()))?
 		.listed
 		.into_iter()
 		.flat_map(|listed| listed.names)
@@ -1746,7 +1776,13 @@ pub fn manifest_path(args: &[String]) -> Option<&str> {
 /// returns each with how Cargo launches it: `cargo bench` runs each through this executable as
 /// its runner, which records the launch rather than running it. And each variable the build read,
 /// as [`inputs::Units::env`] names it, and the rustflags the host gave it.
-fn build(dir: &Path, args: &[String], workspace: &Path, export_root: Option<&Path>) -> Result<Built, String> {
+fn build(
+	dir: &Path,
+	args: &[String],
+	workspace: &Path,
+	export_root: Option<&Path>,
+	mut note: impl FnMut(&Value) -> Result<(), String>,
+) -> Result<Built, String> {
 	let exe = crate::perf::helper()?;
 	let exe = exe.to_str().ok_or("swole's own path is not UTF-8")?;
 	// A launch's environment holds whatever secrets the caller exported, so it goes to a
@@ -1791,6 +1827,7 @@ fn build(dir: &Path, args: &[String], workspace: &Path, export_root: Option<&Pat
 			let line = line.map_err(|e| format!("cannot read cargo's output: {e}"))?;
 			let message: Value =
 				serde_json::from_str(&line).map_err(|e| format!("cargo printed a line not JSON ({e}): {line}"))?;
+			note(&message)?;
 			if let Some(root) = export_root {
 				check_package(&message, root)?;
 				native.note(&message)?;

@@ -300,6 +300,15 @@ fn platform_token(bytes: &[u8]) -> bool {
 /// The guest's AT_PLATFORM can expand differently in an ELF dependency or search path.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn elf_platform_token(path: &Path) -> Option<bool> {
+	elf_strings(path, |_, value| Some(platform_token(value))).map(|entries| entries.into_iter().any(|found| found))
+}
+
+/// Visits the strings in an ELF's dynamic segment, including for binaries without sections.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn elf_strings<T>(
+	path: &Path,
+	mut read: impl FnMut(object::elf::DynamicTag, &[u8]) -> Option<T>,
+) -> Option<Vec<T>> {
 	use object::elf;
 	use object::read::elf::{Dyn as _, FileHeader as _, ProgramHeader as _};
 	use object::read::{ReadCache, ReadRef as _};
@@ -311,7 +320,7 @@ fn elf_platform_token(path: &Path) -> Option<bool> {
 		.iter()
 		.find(|segment| segment.p_type(endian) == elf::PT_DYNAMIC)
 	else {
-		return Some(false);
+		return Some(Vec::new());
 	};
 	let dynamic = dynamic.dynamic(endian, &file).ok()??;
 	let value = |tag| {
@@ -334,18 +343,40 @@ fn elf_platform_token(path: &Path) -> Option<bool> {
 			}
 			start.checked_add(displacement)
 		})?;
-	Some(platform_token((&file).read_bytes_at(offset, size).ok()?))
+	let strings = (&file).read_bytes_at(offset, size).ok()?;
+	dynamic
+		.iter()
+		.take_while(|entry| entry.tag(endian) != elf::DT_NULL)
+		.map(|entry| (entry.tag(endian), entry.val(endian)))
+		.filter(|(tag, _)| {
+			matches!(
+				*tag,
+				elf::DT_NEEDED
+					| elf::DT_RPATH | elf::DT_RUNPATH
+					| elf::DT_AUDIT | elf::DT_DEPAUDIT
+					| elf::DT_AUXILIARY
+					| elf::DT_FILTER
+					| elf::DT_SONAME
+			)
+		})
+		.map(|(tag, offset)| {
+			let string = strings.get(usize::try_from(offset).ok()?..)?;
+			read(tag, string.get(..memchr::memchr(0, string)?)?)
+		})
+		.collect()
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-struct GuestLibraries {
-	paths: Vec<String>,
-	libc: String,
+pub(crate) struct GuestLibraries {
+	pub(crate) paths: Vec<String>,
+	pub(crate) libc: String,
+	pub(crate) defaults: Vec<PathBuf>,
+	pub(crate) sysconf: PathBuf,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 impl GuestLibraries {
-	fn resolve(
+	pub(crate) fn resolve(
 		helper: &Path,
 		preload: &Path,
 		dir: &Path,
@@ -371,6 +402,16 @@ impl GuestLibraries {
 			})
 		};
 		let version = value("version.version")?;
+		let sysconf = PathBuf::from(value("path.sysconfdir")?);
+		let defaults = diagnostic
+			.lines()
+			.filter_map(|line| {
+				let (key, value) = line.split_once('=')?;
+				key.starts_with("path.system_dirs[")
+					.then(|| value.trim_matches('"'))
+					.map(PathBuf::from)
+			})
+			.collect();
 		let mut version_parts = version.split('.').map(|part| part.parse::<u32>().ok());
 		// Older glibc also searches legacy CPU-specific paths that the mask cannot disable.
 		if (version_parts.next()??, version_parts.next()??) < (2, 37)
@@ -436,6 +477,8 @@ impl GuestLibraries {
 		Some(Self {
 			paths,
 			libc: format!("glibc {version} (build-id {build_id})"),
+			defaults,
+			sysconf,
 		})
 	}
 }

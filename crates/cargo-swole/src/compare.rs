@@ -58,6 +58,7 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 	neither(base, &picked, &head_picked)?;
 	// Prepared once, so each count of the working tree again runs the jobs it has built and listed.
 	let head_jobs = match &head_picked.args {
+		_ if mode == Mode::Sim => None,
 		Some(args) => {
 			let mut options = both.clone();
 			options.cargo = args.clone();
@@ -68,6 +69,7 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 		None => None,
 	};
 	let mut after = match &head_jobs {
+		_ if mode == Mode::Sim => count(&dir, &both, &counter, &head_picked, "the working tree", "head")?,
 		Some((options, counted, jobs)) => crate::measure_jobs(counted, jobs, options, &counter, false)?,
 		None => {
 			eprintln!("swole: the working tree has nothing the cargo args select, so counts none");

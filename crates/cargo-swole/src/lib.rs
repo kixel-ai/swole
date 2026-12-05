@@ -72,7 +72,11 @@ mod recorded;
 #[cfg_attr(windows, allow(dead_code, reason = "Windows cannot reuse measured counts"))]
 mod reuse;
 mod scaling;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod sim_cache;
 mod sites;
+#[cfg(unix)]
+mod task_cache;
 #[cfg(unix)]
 mod test;
 mod timing;
@@ -1119,6 +1123,10 @@ pub(crate) fn which(program: &str) -> Option<PathBuf> {
 /// Counts the benchmarks in `dir` with `counter`: builds them, then runs each job. When
 /// `strict`, a wanted benchmark `dir` lacks fails it; a compare checks that across both trees.
 pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: bool) -> Result<Counts, String> {
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	if let Some(result) = sim_cache::Cache::measure(dir, options, counter, strict) {
+		return result;
+	}
 	let (dir, jobs) = prepare(dir, options, counter)?;
 	measure_jobs(&dir, &jobs, options, counter, strict)
 }
@@ -1178,6 +1186,24 @@ pub(crate) fn measure_jobs(
 	counter: &Counter,
 	strict: bool,
 ) -> Result<Counts, String> {
+	measure_jobs_with(dir, jobs, options, counter, strict, Replay::default())
+}
+
+/// A shared result needs neither a local executable nor another measurement.
+#[derive(Default)]
+struct Replay<'a> {
+	hits: BTreeMap<String, (Found, u64)>,
+	record: Option<&'a mut dyn FnMut(&Job, &Found)>,
+}
+
+fn measure_jobs_with(
+	dir: &Path,
+	jobs: &[Job],
+	options: &Options,
+	counter: &Counter,
+	strict: bool,
+	mut replay: Replay<'_>,
+) -> Result<Counts, String> {
 	let valgrind = matches!(counter.kind, CounterKind::Valgrind(_));
 	let preload = if valgrind { preload::sim()? } else { preload::install()? };
 	fits(
@@ -1207,18 +1233,24 @@ pub(crate) fn measure_jobs(
 	let mut plans: Vec<Option<reuse::Plan>> = Vec::new();
 	let mut why: BTreeMap<String, Vec<String>> = BTreeMap::new();
 	let mut unkept: BTreeMap<String, Vec<String>> = BTreeMap::new();
+	let mut text = BTreeMap::new();
 	for job in &jobs {
-		let (hit, plan) = match reuse
-			.as_ref()
-			.map(|reuse| reuse.lookup(job, &preload, dir))
-			.transpose()?
-		{
-			Some(reuse::Lookup::Hit(found)) => (Some(*found), None),
-			Some(reuse::Lookup::Fresh(because, plan)) => {
-				why.entry(because).or_default().push(job.label.clone());
-				(None, plan)
+		let (hit, plan) = if let Some((found, size)) = replay.hits.remove(&job.label) {
+			text.insert(job.label.clone(), size);
+			(Some(found), None)
+		} else {
+			match reuse
+				.as_ref()
+				.map(|reuse| reuse.lookup(job, &preload, dir))
+				.transpose()?
+			{
+				Some(reuse::Lookup::Hit(found)) => (Some(*found), None),
+				Some(reuse::Lookup::Fresh(because, plan)) => {
+					why.entry(because).or_default().push(job.label.clone());
+					(None, plan)
+				}
+				Some(reuse::Lookup::Skip) | None => (None, None),
 			}
-			Some(reuse::Lookup::Skip) | None => (None, None),
 		};
 		if let Some(found) = &hit {
 			eprintln!(
@@ -1267,7 +1299,12 @@ pub(crate) fn measure_jobs(
 			&& one.heap_input_error.is_none()
 		{
 			match reuse.prepare(&plan, job, one) {
-				Ok(prepared) => kept.push(prepared),
+				Ok(prepared) => {
+					if let Some(record) = &mut replay.record {
+						record(job, one);
+					}
+					kept.push(prepared);
+				}
 				Err(because) => unkept.entry(because).or_default().push(one.name.clone()),
 			}
 		}
@@ -1492,11 +1529,16 @@ pub(crate) fn measure_jobs(
 		counts.counts.insert(name, taken[taken.len() / 2]);
 	}
 	let mut sizes = inspect::Texts::default();
-	counts.text = jobs
-		.iter()
-		.filter_map(|job| Some((job.expect.clone()?, sizes.of(job)?)))
-		.filter(|(name, _)| counts.counts.contains_key(name))
-		.collect();
+	for job in &jobs {
+		if let Some(name) = &job.expect
+			&& counts.counts.contains_key(name)
+			&& !text.contains_key(name)
+			&& let Some(size) = sizes.of(job)
+		{
+			text.insert(name.clone(), size);
+		}
+	}
+	counts.text = text;
 	if !unwatched.is_empty() {
 		return Err(format!(
 			"{}\nnever said which call it measured, so swole cannot tell whether its count read the environment or \

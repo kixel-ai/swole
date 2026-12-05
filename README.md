@@ -439,9 +439,17 @@ or another special file, a path the trace could not resolve, a read by a call it
 an input written as the run began, a setup that started a process or opened a socket (the
 preload records `fork`, `posix_spawn`, `system`, `popen`, and `socket`, so a child that loads no
 preload counts too). A benchmark beside which other threads ran is sampled fresh on every run.
-A measured host read fails an exact pass and prevents reuse of a sampled result. The trace
-misses a program walking `environ` itself, a library it `dlopen`s, and a process started by
-`vfork`, `clone`, or a raw system call.
+A measured host read fails an exact pass and prevents reuse of a sampled result. An executable
+or startup library linked against `environ` measures fresh, including benchmarks that use
+`std::env::vars_os()`. Libraries loaded later with `dlopen`, `vfork`, `clone`, and raw
+system calls are outside the input trace.
+
+With an mbx-cache remote configured, `sim` can reuse exact results across checkouts before
+building. The shared cache verifies the build inputs, guest libraries, setup fixture contents,
+and missing paths. Directory listings and metadata lookups stay local unless swole can prove
+the caller consumes only portable data, as with the sizing stat in Rust's `std::fs::read`.
+Runners using the same 32-byte key file at `SWOLE_SIM_ENV_KEY_FILE` can also share results
+that depend on named environment variables. The remote receives keyed digests for those inputs.
 
 A result in `quick` is the one measured earlier, native counters and all; reuse it when that
 suffices and pass `--no-cache` when a fresh count is the point. `--no-cache` reads and writes no

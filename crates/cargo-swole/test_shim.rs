@@ -40,11 +40,6 @@ fn fatal(line: &[u8]) -> ! {
 	super::refuse(line);
 }
 
-/// The precompiled `core` this library links unwinds, so its frames name the personality routine,
-/// which a `panic = "abort"` library never calls, but the loader must still resolve.
-#[unsafe(no_mangle)]
-extern "C" fn rust_eh_personality() {}
-
 static WARP: AtomicBool = AtomicBool::new(false);
 static STEP: AtomicU64 = AtomicU64::new(0);
 

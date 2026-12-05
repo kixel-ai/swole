@@ -9,9 +9,9 @@
 //! measures the benchmark fresh and says why. A `sim` compare's side that misses checks the other
 //! side's record the same way, since an exact count holds on either side when all of it does.
 //!
-//! What escapes is what the preload escapes (trace.rs): a program that walks `environ` itself,
-//! or a library it `dlopen`s. A result that could move is never stored: a benchmark with other
-//! threads, or one that read anything in a measured call, is sampled fresh each run.
+//! The loader's symbol tables can also reveal direct access to `environ`. Those binaries run
+//! fresh, since a preload cannot tell what they read through that pointer. A library a program
+//! `dlopen`s is outside the launch-time library list.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -145,13 +145,30 @@ fn cgroup_quota(scope: &Path) -> Option<String> {
 }
 
 /// Where a known std implementation is linked into this executable.
-struct RustProbe {
+pub(crate) struct RustProbe {
 	entry: u64,
 	range: std::ops::Range<u64>,
 }
 
+/// A reference to glibc's environment array can bypass every lookup the preload records.
+pub(crate) fn imports_environ(path: &Path) -> Result<bool, String> {
+	use object::{Object as _, ObjectSymbol as _};
+	let read = || {
+		let file = object::read::ReadCache::new(std::fs::File::open(path).ok()?);
+		let elf = object::File::parse(&file).ok()?;
+		if elf.format() != object::BinaryFormat::Elf || elf.dynamic_symbol_table().is_none() {
+			return None;
+		}
+		Some(
+			elf.dynamic_symbols()
+				.any(|symbol| matches!(symbol.name_bytes(), Ok(b"environ" | b"__environ" | b"_environ"))),
+		)
+	};
+	read().ok_or_else(|| format!("cannot check {} for direct environment access", path.display()))
+}
+
 impl RustProbe {
-	fn load(exe: &Path, matches: impl Fn(&str) -> bool) -> Option<Self> {
+	pub(crate) fn load(exe: &Path, matches: impl Fn(&str) -> bool) -> Option<Self> {
 		use object::{Object as _, ObjectSymbol as _};
 		let cache = object::read::ReadCache::new(std::fs::File::open(exe).ok()?);
 		let elf = object::File::parse(&cache).ok()?;
@@ -169,7 +186,7 @@ impl RustProbe {
 		})
 	}
 
-	fn contains(&self, stack: &str) -> bool {
+	pub(crate) fn contains(&self, stack: &str) -> bool {
 		let (frames, remainder) = stack.as_bytes().as_chunks::<16>();
 		remainder.is_empty()
 			&& frames.iter().any(|offset| {
@@ -252,7 +269,7 @@ pub(crate) struct Reuse {
 	/// Each executable's hash, and each library list's, by path, so a build's many benchmarks
 	/// read each once.
 	binaries: Mutex<BTreeMap<PathBuf, Result<String, String>>>,
-	libraries: Mutex<BTreeMap<(PathBuf, PathBuf), Result<String, String>>>,
+	libraries: Mutex<BTreeMap<(PathBuf, PathBuf), Result<Libraries, String>>>,
 	cgroup: Option<PathBuf>,
 	cgroup_membership: Option<String>,
 	/// A new scope's quota file can be as young as the run, so compare its bytes across the run.
@@ -369,7 +386,7 @@ impl Reuse {
 		path: &Path,
 		cwd: &Path,
 		env: &BTreeMap<OsString, OsString>,
-	) -> (Result<String, String>, Result<String, String>) {
+	) -> (Result<String, String>, Result<Libraries, String>) {
 		let binary = self
 			.binaries
 			.lock()
@@ -450,7 +467,13 @@ impl Reuse {
 				return Ok(Lookup::Fresh(why, None));
 			}
 		};
-		parts.insert("loaded libraries".to_owned(), libraries);
+		if let Some(path) = libraries.opaque_environment {
+			return Ok(Lookup::Fresh(
+				format!("{} can read environ directly", path.display()),
+				None,
+			));
+		}
+		parts.insert("loaded libraries".to_owned(), libraries.digest);
 		let plan = Plan {
 			file,
 			cwd: cwd.clone(),
@@ -745,19 +768,39 @@ pub(crate) struct Prepared {
 
 /// The hash of every library `program` loads, each by path and contents, as the dynamic loader
 /// lists them for `env`, which a load the trace cannot see (ld.so's own) would otherwise escape.
-fn libraries(program: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> Result<String, String> {
-	if glibc_loader(program)?.is_none() {
-		return Ok(digest(b"static"));
-	}
+fn libraries(program: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> Result<Libraries, String> {
+	let Some(loader) = glibc_loader(program)? else {
+		return Ok(Libraries {
+			digest: digest(b"static"),
+			opaque_environment: None,
+		});
+	};
+	let mut opaque_environment = imports_environ(program)?.then(|| program.to_path_buf());
 	let mut command = library_command(program, cwd, env);
 	command.env_remove("LD_PRELOAD").env("LD_TRACE_LOADED_OBJECTS", "1");
 	let mut hash = Digest::new();
 	for path in library_paths(&mut command, cwd)?.into_iter().collect::<BTreeSet<_>>() {
+		let file_path = Path::new(&path);
+		// Glibc and its loader own environ. Their public getenv entry points are interposed.
+		let system_environment =
+			file_path == Path::new(&loader) || file_path.file_name().is_some_and(|name| name == "libc.so.6");
+		if opaque_environment.is_none() && !system_environment && imports_environ(file_path)? {
+			opaque_environment = Some(file_path.to_owned());
+		}
 		hash.field(path.as_bytes());
-		let file = hash_file(Path::new(&path)).map_err(|e| format!("cannot read {path}: {e}"))?;
+		let file = hash_file(file_path).map_err(|e| format!("cannot read {path}: {e}"))?;
 		hash.field(file.as_bytes());
 	}
-	Ok(hash.finish())
+	Ok(Libraries {
+		digest: hash.finish(),
+		opaque_environment,
+	})
+}
+
+#[derive(Clone)]
+struct Libraries {
+	digest: String,
+	opaque_environment: Option<PathBuf>,
 }
 
 /// The glibc loader named by this executable, if dynamic.
@@ -917,6 +960,15 @@ enum Look {
 	Resolved,
 }
 
+/// The information about a file a portable observation actually exposes.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum PortableFile {
+	Missing,
+	Size,
+	Contents,
+}
+
 impl Entry {
 	/// Whether the call requests metadata from an existing descriptor.
 	pub(crate) fn descriptor_stat(call: &str, flags: i32) -> bool {
@@ -1034,6 +1086,22 @@ impl Entry {
 		matches!(self.call.as_str(), "stat" | "statx") && self.path.ends_with("/cgroup.controllers")
 	}
 
+	/// Classifies only observations whose ABI cannot expose host-specific metadata.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	pub(crate) fn portable(&self, buffer_sizing: bool) -> Option<PortableFile> {
+		match self.errno {
+			libc::ENOENT | libc::ENOTDIR => Some(PortableFile::Missing),
+			0 if Self::descriptor_stat(&self.call, self.flags) && buffer_sizing => Some(PortableFile::Size),
+			0 if matches!(self.call.as_str(), "open" | "openat")
+				&& self.flags & O_NOFOLLOW == 0
+				&& matches!(self.look().ok()?, Look::Contents) =>
+			{
+				Some(PortableFile::Contents)
+			}
+			_ => None,
+		}
+	}
+
 	/// Replay the leaf of Rust's cgroup v2 quota walk in the current scope. The other files
 	/// the walk read are still checked at their original paths.
 	fn observe_scoped(&self, scope: Option<&Path>, descriptor: Option<&inputs::Descriptor>) -> Result<String, String> {
@@ -1063,7 +1131,7 @@ impl Entry {
 
 	/// What the path holds now, as one line: `error <errno>` when the call would fail, or what it
 	/// would read. Fails when that is nothing swole can check, such as a device's output.
-	fn observe(&self, descriptor: Option<&inputs::Descriptor>) -> Result<String, String> {
+	pub(crate) fn observe(&self, descriptor: Option<&inputs::Descriptor>) -> Result<String, String> {
 		if !cfg!(unix) {
 			return Err("observing file identity needs Unix".to_owned());
 		}
@@ -1387,7 +1455,7 @@ fn unmeasures(value: &Value) -> Result<Vec<Measure>, String> {
 		.collect()
 }
 
-fn encode(found: &Found) -> Result<Value, String> {
+pub(crate) fn encode(found: &Found) -> Result<Value, String> {
 	let functions: Vec<Value> = found
 		.functions
 		.iter()
@@ -1433,7 +1501,7 @@ fn encode(found: &Found) -> Result<Value, String> {
 	}))
 }
 
-fn decode(value: &Value) -> Result<Found, String> {
+pub(crate) fn decode(value: &Value) -> Result<Found, String> {
 	let bad = |what: &str| format!("a malformed {what}");
 	let values = |value: &Value| -> Result<BTreeMap<String, BTreeSet<Option<String>>>, String> {
 		value
@@ -1512,14 +1580,9 @@ fn decode(value: &Value) -> Result<Found, String> {
 			first: values(&value["first"])?,
 			files,
 			opened: trace.opened,
-			evidence: BTreeMap::new(),
-			cache_partial: false,
-			quota_callers: BTreeMap::new(),
-			cgroup_callers: BTreeSet::new(),
-			cgroup_stat_callers: BTreeSet::new(),
-			measured: BTreeSet::new(),
 			window: true,
 			processes: 1,
+			..Default::default()
 		},
 	})
 }
@@ -1805,15 +1868,9 @@ mod tests {
 				env: BTreeMap::from([("A".to_owned(), BTreeSet::from([None, Some("x".to_owned())]))]),
 				first: BTreeMap::from([("A".to_owned(), BTreeSet::from([None]))]),
 				files: BTreeSet::from(["stat 0 /etc".to_owned()]),
-				opened: BTreeMap::new(),
-				evidence: BTreeMap::new(),
-				cache_partial: false,
-				quota_callers: BTreeMap::new(),
-				cgroup_callers: BTreeSet::new(),
-				cgroup_stat_callers: BTreeSet::new(),
-				measured: BTreeSet::new(),
 				window: true,
 				processes: 1,
+				..Default::default()
 			},
 		};
 		let back = decode(&encode(&found).unwrap()).unwrap();

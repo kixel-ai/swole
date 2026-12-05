@@ -133,7 +133,7 @@ impl Export {
 		{
 			locked.insert(0, "--locked".to_owned());
 		}
-		let found = cargo::discover(&head.dir, &Build { args: &locked }, Some(&head.root))?;
+		let found = cargo::discover(&head.dir, &Build { args: &locked }, Some(&head.root), |_| Ok(()))?;
 		if found.rustflags != build.flags {
 			return Err("rustflags changed while building the export".to_owned());
 		}
