@@ -277,9 +277,13 @@ fn cli(args: &[String]) -> Result<(), String> {
 				Some((dashes, cargo)) if dashes == "--" => cargo,
 				Some(_) => return Err(USAGE.to_owned()),
 			};
+			// Resolved, so Cargo reads its config from the parents swole checks for a runner, and on
+			// Windows without the verbatim `\\?\` prefix.
 			let dir = Path::new(".")
 				.canonicalize()
 				.map_err(|e| format!("cannot resolve the working directory: {e}"))?;
+			#[cfg(windows)]
+			let dir = windows::ordinary(&dir)?;
 			let names = cargo::names(&dir, &cargo::Build { args: cargo })?;
 			// A listing that finds none fails as a run that measures none does.
 			if names.is_empty() {
