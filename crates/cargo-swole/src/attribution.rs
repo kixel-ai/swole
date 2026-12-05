@@ -350,6 +350,7 @@ mod tests {
 			functions: BTreeMap::from([("bench".to_owned(), functions(costs))]),
 			callers: BTreeMap::new(),
 			sites: BTreeMap::new(),
+			skipped: Default::default(),
 		};
 		(counter(base), counter(head))
 	}

@@ -428,14 +428,30 @@ pub fn report(
 		benchmarks.insert(name.clone(), entry);
 	}
 	let scaling = crate::scaling::report(base.map(Counts::shown).as_ref(), &counts.shown());
-	let base = sha.map(|commit| ReportBase { commit, host: None });
-	Report::new(
+	let base_sha = sha.map(|commit| ReportBase { commit, host: None });
+	let mut report = Report::new(
 		counter.mode(),
 		(&counts.fingerprint, &counts.host),
-		base,
+		base_sha,
 		benchmarks,
 		scaling,
-	)
+	);
+	if counter.mode() == crate::Mode::Sim {
+		valgrind_hid(&mut report, counter, counts, base);
+	}
+	report
+}
+
+/// What Valgrind hid from a `sim` run into its `report`: the host's CPU features its CPU lacks,
+/// and the benchmarks either side lists natively alone, which no count has.
+fn valgrind_hid(report: &mut Report, counter: &Counter, head: &Counts, base: Option<&Counts>) {
+	let skipped: BTreeSet<&String> = head
+		.skipped
+		.iter()
+		.chain(base.into_iter().flat_map(|base| &base.skipped))
+		.collect();
+	report.0["hidden_cpu_features"] = json!(counter.hidden_cpu_features());
+	report.0["skipped_by_valgrind"] = json!(skipped);
 }
 
 /// The size in bytes of the `.text` of the executable a benchmark ran on each side, as a report
@@ -979,6 +995,7 @@ mod tests {
 			text: Default::default(),
 			env: Default::default(),
 			files: Default::default(),
+			skipped: Default::default(),
 		}
 	}
 

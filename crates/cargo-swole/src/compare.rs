@@ -62,13 +62,13 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 			let mut options = both.clone();
 			options.cargo = args.clone();
 			options.slot = "head";
-			let (counted, jobs) = crate::prepare(&dir, &options, &counter)?;
-			Some((options, counted, jobs))
+			let prepared = crate::prepare(&dir, &options, &counter)?;
+			Some((options, prepared))
 		}
 		None => None,
 	};
 	let mut after = match &head_jobs {
-		Some((options, counted, jobs)) => crate::measure_jobs(counted, jobs, options, &counter, false)?,
+		Some((options, prepared)) => crate::measure_jobs(prepared, options, &counter, false)?,
 		None => {
 			eprintln!("swole: the working tree has nothing the cargo args select, so counts none");
 			Counts::none(&counter)
@@ -82,7 +82,7 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 		// Whose benchmarks they are: every worktree and no other clone of the repository shares it.
 		let repo = git(&top, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
 		let floors = noise::Floors::learn(&after, &repo, |names| {
-			let (options, counted, jobs) = head_jobs
+			let (options, prepared) = head_jobs
 				.as_ref()
 				.expect("a tree that counted a benchmark has its jobs");
 			let mut options = options.clone();
@@ -90,7 +90,7 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 			// A kept result would repeat the first count exactly and learn no noise, and a recount is
 			// one of many, which is no result to keep.
 			options.no_cache = true;
-			crate::measure_jobs(counted, jobs, &options, &counter, false)
+			crate::measure_jobs(prepared, &options, &counter, false)
 		})?;
 		// A benchmark that counted in another series on each side has no floor for either.
 		let mut floors = floors;
@@ -105,6 +105,15 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 	};
 	drop(lock);
 	if let Some(wanted) = &options.benchmarks {
+		// Even where the other side counted it, which would otherwise read as added or removed.
+		let vanished: Vec<&str> = wanted
+			.iter()
+			.filter(|name| before.skipped.contains(*name) || after.skipped.contains(*name))
+			.map(String::as_str)
+			.collect();
+		if !vanished.is_empty() {
+			return Err(crate::vanished(&vanished, &counter.hidden_cpu_features()));
+		}
 		missing(wanted, |name| {
 			before.counts.contains_key(name) || after.counts.contains_key(name)
 		})?;
@@ -1073,6 +1082,7 @@ mod tests {
 			text: BTreeMap::new(),
 			env: BTreeMap::new(),
 			files: BTreeMap::new(),
+			skipped: BTreeSet::new(),
 		}
 	}
 

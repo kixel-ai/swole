@@ -24,5 +24,4 @@ Implementation guidance:
 
 ## Related
 
-- [Surface Valgrind-hidden CPU features and native-only rows](/quest/m1/agent-profiling/valgrind-cpu-features.md) - shared CPUID-divergence surface
 - [Emit ranked single-run investigation flags in stdout and reports](/quest/m1/agent-profiling/single-run-findings.md) - consumes size histograms and `realloc` growth counts

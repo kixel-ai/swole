@@ -10,7 +10,7 @@ Decided 2026-12-03 (maintainer, `/quest-plan`): ✅ ship read-only `swole doctor
 
 Implementation guidance:
 
-- Reuse the exact probes the runner trusts (`perf::Host::probe`, `offcpu::Tracing::probe`, `cores.rs` cpufreq/isolation checks, Valgrind version + hidden CPU features, `objdump` lookup, `ulimit -s` stack check, `/tmp` exec/same-filesystem check, and `swole test` Landlock/io_uring sandbox readiness). Never duplicate probe logic, and never lease a core, write cpufreq, or build/run benchmarks.
+- Reuse the exact probes the runner trusts (`perf::Host::probe`, `offcpu::Tracing::probe`, `cores.rs` cpufreq/isolation checks, Valgrind version + hidden CPU features (`Fingerprint::hidden_cpu_features`, or `fingerprint::hidden_cpu_features` on two CPUID dumps), `objdump` lookup, `ulimit -s` stack check, `/tmp` exec/same-filesystem check, and `swole test` Landlock/io_uring sandbox readiness). Never duplicate probe logic, and never lease a core, write cpufreq, or build/run benchmarks.
 - Distinguish four states clearly for each check: `available`, `denied` (fixable permission/sysctl), `unsupported` (hardware/OS lacks it), and `indeterminate`, and name the exact executable being probed (flagging when `cargo swole` lacks a standalone `swole` wrapper's `CAP_PERFMON`).
 - Include exact remediation commands (`sudo sysctl`, `sudo setcap`, NixOS `security.wrappers`, `mount`/`fstab` for `tracefs`, `tmpfiles.d` for `cpufreq`, kernel `isolcpus=`).
 - Exit 0 on missing optional capabilities (non-zero only if a probe itself errors unexpectedly).
@@ -24,4 +24,3 @@ Implementation guidance:
 ## Related
 
 - [Host-isolated cores for bench](/quest/m1/isolated-bench-cores.md) - whole-core `isolcpus` check
-- [Surface Valgrind-hidden CPU features and native-only rows](/quest/m1/agent-profiling/valgrind-cpu-features.md) - hidden CPU features check

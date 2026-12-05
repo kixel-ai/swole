@@ -1605,6 +1605,134 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 	}
 }
 
+/// A benchmark whose args check what the CPU has, as one gated on a feature Valgrind hides does,
+/// lists natively and not under Valgrind: `sim` counts the rest, saying which it skipped and why,
+/// and fails where `--benchmarks` names it, unless `--allow-missing`.
+#[test]
+fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
+	let repo = scratch("valgrind-hides");
+	let cache = scratch("valgrind-hides-cache");
+	git(&repo, &["init", "--quiet"]);
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("Cargo.toml"),
+		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n",
+	)
+	.unwrap();
+	package(&repo, "a", "x", &[]);
+	// The base's `gated` lists everywhere.
+	let source = |gate: &str| {
+		format!(
+			"fn native() -> Vec<u32> {{\n\t{gate}\n}}\n\n\
+			 #[swole::bench(args = native())]\nfn gated(n: u32) -> u32 {{\n\tstd::hint::black_box(n)\n}}\n\n\
+			 #[swole::bench]\nfn spin() -> u64 {{\n\t(0..1000u64).map(std::hint::black_box).sum()\n}}\n\n\
+			 fn main() {{\n\tswole::main();\n}}\n"
+		)
+	};
+	std::fs::write(repo.join("a/benches/x.rs"), source("vec![1]")).unwrap();
+	git(&repo, &["add", "."]);
+	git(&repo, &["commit", "--quiet", "-m", "base"]);
+	// Valgrind's launcher preloads its own library into each process it runs, which stands in for
+	// a CPU feature it hides on every host. `y` lists only its fallback, and only under Valgrind.
+	let manifest = repo.join("a/Cargo.toml");
+	let toml = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(&manifest, toml + "\n[[bench]]\nname = \"y\"\nharness = false\n").unwrap();
+	let valgrind = "std::env::var(\"LD_PRELOAD\").is_ok_and(|preload| preload.contains(\"vgpreload\"))";
+	std::fs::write(
+		repo.join("a/benches/y.rs"),
+		format!(
+			"fn fallback() -> Vec<u32> {{\n\tif {valgrind} {{ vec![2] }} else {{ Vec::new() }}\n}}\n\n\
+			 #[swole::bench(args = fallback())]\nfn slow(n: u32) -> u32 {{\n\tstd::hint::black_box(n)\n}}\n\n\
+			 fn main() {{\n\tswole::main();\n}}\n"
+		),
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("a/benches/x.rs"),
+		source(&format!("if {valgrind} {{ Vec::new() }} else {{ vec![1] }}")),
+	)
+	.unwrap();
+	let run = |args: &[&str]| {
+		Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(args)
+			.current_dir(&repo)
+			.env("XDG_CACHE_HOME", &cache)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("valgrind-hides-target"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.output()
+			.unwrap()
+	};
+	let gated = "a/benches/x.rs::gated[1]";
+	let skipped = format!("skipped {gated} listed natively, absent under Valgrind; ");
+
+	let out = run(&["list"]);
+	assert!(String::from_utf8_lossy(&out.stdout).contains(gated));
+
+	let out = run(&["sim", "--no-cache", "--report", "report.json"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert!(err.contains(&skipped), "{err}");
+	assert!(
+		err.contains("counted no allocations of a/benches/y.rs::slow[2], which only Valgrind lists"),
+		"{err}"
+	);
+	let table = String::from_utf8_lossy(&out.stdout);
+	assert!(
+		table.contains("| a/benches/x.rs::spin |")
+			&& table.contains("| a/benches/y.rs::slow[2] |")
+			&& !table.contains(gated),
+		"{table}"
+	);
+	let report: serde_json::Value =
+		serde_json::from_str(&std::fs::read_to_string(repo.join("report.json")).unwrap()).unwrap();
+	assert_eq!(report["schema_version"], 1);
+	assert_eq!(report["skipped_by_valgrind"], serde_json::json!([gated]));
+	assert!(report["hidden_cpu_features"].is_array(), "{report}");
+
+	std::fs::write(repo.join("list"), format!("{gated}\na/benches/x.rs::spin\n")).unwrap();
+	let out = run(&["sim", "--no-cache", "--benchmarks", "list"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success());
+	assert!(
+		err.contains(&format!("{gated} listed natively, absent under Valgrind")) && !err.contains("skipped"),
+		"{err}"
+	);
+
+	let out = run(&["sim", "--no-cache", "--benchmarks", "list", "--allow-missing"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert!(
+		err.contains(&skipped) && !err.contains("no benchmark is named"),
+		"{err}"
+	);
+	assert!(String::from_utf8_lossy(&out.stdout).contains("| a/benches/x.rs::spin |"));
+
+	// The base counts it, and the working tree's Valgrind does not: still not a removal.
+	let out = run(&["sim", "HEAD", "--no-cache", "--benchmarks", "list"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success());
+	assert!(
+		err.contains(&format!("{gated} listed natively, absent under Valgrind")) && !err.contains("skipped"),
+		"{err}"
+	);
+
+	// `inspect` profiles what `sim` lists.
+	let out = run(&["inspect", "y.rs::slow"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let out = run(&["inspect", gated]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success());
+	assert!(
+		err.contains(&format!("{gated} listed natively, absent under Valgrind")),
+		"{err}"
+	);
+}
+
 /// The path outside every checkout, the build, the Nix store, and the temporary directories that
 /// `reader`'s `host` benchmark stats, one for each test process, in the home directory.
 fn host_path() -> PathBuf {

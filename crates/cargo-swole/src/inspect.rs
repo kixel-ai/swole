@@ -156,8 +156,15 @@ fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), 
 	let dir = dir
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-	let jobs = cargo::jobs(&dir, &cargo::Build { args: cargo })?;
-	let job = pick(jobs, query, &dir)?;
+	// Listed under Valgrind, as `sim` lists, so a name its report holds is one this profiles.
+	let mut found = cargo::discover(&dir, &cargo::Build { args: cargo }, None)?;
+	let skipped = found.under_valgrind()?;
+	// A whole name only the host lists, before any that holds it could be picked in its place.
+	let (Name::Part(whole) | Name::Whole(whole)) = query;
+	if skipped.contains(whole) {
+		return Err(crate::vanished(&[whole], &crate::hidden_cpu_features()?));
+	}
+	let job = pick(found.jobs(), query, &dir)?;
 	let name = job.expect.clone().expect("a picked job names its benchmark");
 	let exe = PathBuf::from(job.command.get_program());
 	let elf = Elf::load(&exe)?;
@@ -1442,6 +1449,7 @@ mod tests {
 					build: Default::default(),
 					owned: Default::default(),
 					scratch: Default::default(),
+					valgrind_only: false,
 				})
 				.into()
 		};
