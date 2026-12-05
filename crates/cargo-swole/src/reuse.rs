@@ -1461,6 +1461,22 @@ pub(crate) fn encode(found: &Found) -> Result<Value, String> {
 		.iter()
 		.map(|(function, costs)| json!([function.name, function.object, costs.0]))
 		.collect();
+	let callers: Vec<Value> = found
+		.callers
+		.iter()
+		.flat_map(|(callee, callers)| {
+			callers.iter().map(move |(caller, call)| {
+				json!([
+					callee.name,
+					callee.object,
+					caller.name,
+					caller.object,
+					call.count,
+					call.costs.0
+				])
+			})
+		})
+		.collect();
 	let stacks: Vec<Value> = found
 		.stacks
 		.iter()
@@ -1493,6 +1509,7 @@ pub(crate) fn encode(found: &Found) -> Result<Value, String> {
 		},
 		"allocs": allocs,
 		"functions": functions,
+		"callers": callers,
 		"stacks": stacks,
 		"env": values(&trace.env),
 		"first": values(&trace.first),
@@ -1524,6 +1541,21 @@ pub(crate) fn decode(value: &Value) -> Result<Found, String> {
 			},
 			callgrind::Costs(costs.try_into().map_err(|_| bad("function cost"))?),
 		);
+	}
+	let mut callers = callgrind::Callers::new();
+	for edge in value["callers"].as_array().ok_or_else(|| bad("caller list"))? {
+		let function = |at: usize| -> Result<callgrind::Function, String> {
+			Ok(callgrind::Function {
+				name: edge[at].as_str().ok_or_else(|| bad("caller"))?.to_owned(),
+				object: edge[at + 1].as_str().ok_or_else(|| bad("caller"))?.to_owned(),
+			})
+		};
+		let costs: Vec<u64> = serde_json::from_value(edge[5].clone()).map_err(|_| bad("call cost"))?;
+		let call = callgrind::Call {
+			count: edge[4].as_u64().ok_or_else(|| bad("call count"))?,
+			costs: callgrind::Costs(costs.try_into().map_err(|_| bad("call cost"))?),
+		};
+		callers.entry(function(0)?).or_default().insert(function(2)?, call);
 	}
 	let mut stacks = sites::Stacks::new();
 	for stack in value["stacks"].as_array().ok_or_else(|| bad("stack list"))? {
@@ -1574,6 +1606,7 @@ pub(crate) fn decode(value: &Value) -> Result<Found, String> {
 		allocs,
 		heap_input_error: None,
 		functions,
+		callers,
 		stacks,
 		inputs: inputs::Trace {
 			env: values(&value["env"])?,
@@ -1851,6 +1884,22 @@ mod tests {
 				},
 				callgrind::Costs([1; callgrind::EVENTS.len()]),
 			)]),
+			callers: callgrind::Callers::from([(
+				callgrind::Function {
+					name: "f".to_owned(),
+					object: "o".to_owned(),
+				},
+				BTreeMap::from([(
+					callgrind::Function {
+						name: "g".to_owned(),
+						object: "bench".to_owned(),
+					},
+					callgrind::Call {
+						count: 3,
+						costs: callgrind::Costs([2; callgrind::EVENTS.len()]),
+					},
+				)]),
+			)]),
 			stacks: sites::Stacks::from([(
 				vec![
 					sites::Frame {
@@ -1877,6 +1926,7 @@ mod tests {
 		assert_eq!(encode(&back).unwrap(), encode(&found).unwrap());
 		assert_eq!((back.count, back.details.len(), back.functions.len()), (1234, 2, 1));
 		assert_eq!(back.stacks, found.stacks);
+		assert_eq!(back.callers, found.callers);
 		assert_eq!(back.details[1].spread, Some((0.1, 0.3)));
 		assert_eq!(back.allocs, found.allocs);
 		assert_eq!(back.throughput, found.throughput);

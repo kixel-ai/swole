@@ -233,8 +233,10 @@ the preload's `swole_measuring`, so swole fails an exact count whose call
 setup instead.
 
 Run by swole, it prints `swole threaded <name>` for a case beside which the process had another
-thread: one there when its call started or ended, or, under swole's preload or its macOS
-interposer, one its call started. On Windows a missing thread record leaves coverage unknown because a worker can start and finish between snapshots. With the thread-start interposer a case it names no thread for ran alone, so swole counts a case
+thread: one there when its call started or ended, or, under swole's preload, its macOS
+interposer, or its Windows allocation library, one its call started. On Windows a timed pass, which
+loads no library, leaves coverage unknown when it names no thread, because a worker can start and
+finish between snapshots. With the thread-start interposer a case it names no thread for ran alone, so swole counts a case
 again under Valgrind only when it names one, or when the program is CodSpeed's or a `--program`,
 whose threads swole cannot see.
 
@@ -264,7 +266,8 @@ calls it that many times, counting a deterministic stratified subset of up to 64
 counts cover, or a benchmark that times itself once, for that many iterations. See the
 [README](../../README.md#quick).
 
-With `SWOLE_HEAP=1`, under the allocation interposer swole preloads (or on macOS, inserts), it
+With `SWOLE_HEAP=1`, under the allocation interposer swole preloads (or on macOS, inserts, and on
+Windows, injects), it
 first allocates once through the program's global allocator to see that the interposer counts
 it, then sets the case up and calls it twice, the interposer counting only from just before the
 second call to just after it, and prints `swole allocs <allocations> <bytes> <peak bytes> <name>`

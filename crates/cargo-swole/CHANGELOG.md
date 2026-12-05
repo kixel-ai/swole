@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.1.1...cargo-swole-v0.1.2) - 2026-12-05
+
+### Added
+
+- *(sim)* list harness benchmarks under Valgrind and report hidden CPU features ([#185](https://github.com/kixel-ai/swole/pull/185))
+- *(bench)* count heap allocations on Windows through an injected DLL ([#194](https://github.com/kixel-ai/swole/pull/194))
+- *(sim)* report and print each benchmark's hot functions and callers ([#184](https://github.com/kixel-ai/swole/pull/184))
+- report swole bisect culprit attribution ([#186](https://github.com/kixel-ai/swole/pull/186))
+
+### Fixed
+
+- *(windows)* enumerate the process's own threads, not the host's ([#195](https://github.com/kixel-ai/swole/pull/195))
+- *(sim)* stage every launch before parallel jobs fork ([#182](https://github.com/kixel-ai/swole/pull/182))
+- *(test)* keep the lexical workspace prefix check beside the resolved one
+- *(test)* drop a Nix shell's self-rpath reached through a link
+
 ## [0.1.1](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.1.0...cargo-swole-v0.1.1) - 2026-12-04
 
 ### Added

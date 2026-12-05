@@ -996,6 +996,8 @@ pub(crate) struct Listed {
 	pub(crate) launch: Launch,
 	harness: Harness,
 	pub(crate) names: Vec<String>,
+	/// The benchmarks it lists under Valgrind and not natively, which no native pass can run.
+	valgrind_only: BTreeSet<String>,
 }
 
 /// What [`discover`] found.
@@ -1034,6 +1036,78 @@ impl Discovered {
 	}
 }
 
+/// What a target lists under Valgrind: its benchmarks, or none for a target that keeps its native listing.
+type Relisted = Result<Option<Vec<String>>, String>;
+
+impl Discovered {
+	/// Lists each harness target again under the Valgrind `sim` counts under, whose CPU lacks
+	/// features the host's has, so a benchmark whose args check one lists differently. `sim`
+	/// counts what Valgrind lists; this returns the benchmarks only the host lists, which it skips.
+	/// A target of CodSpeed's crates runs every benchmark to list, so it keeps its native listing.
+	pub(crate) fn under_valgrind(&mut self) -> Result<BTreeSet<String>, String> {
+		let root = &self.root;
+		let listed = &self.listed;
+		// Installed once, before the listings that load it run at once.
+		let preload = crate::preload::sim()?;
+		let relist = |listed: &Listed| -> Relisted {
+			if listed.harness != Harness::Swole {
+				return Ok(None);
+			}
+			let native = list_command(&listed.target, &listed.launch, root);
+			let mut command = crate::under_valgrind(&native, &listed.target.name, &preload)?;
+			match run_list(&listed.target, &mut command, " under Valgrind")? {
+				Some((Harness::Swole, names)) => Ok(Some(names)),
+				_ => Err(format!(
+					"benchmark target {} lists through swole's harness natively, and not under Valgrind",
+					listed.target.name
+				)),
+			}
+		};
+		// As many at once as counts run, each Valgrind loading a whole target's debug info.
+		let workers = std::thread::available_parallelism()
+			.map_or(1, usize::from)
+			.min(listed.len());
+		let next = std::sync::atomic::AtomicUsize::new(0);
+		let mut relisted: Vec<(usize, Relisted)> = std::thread::scope(|scope| {
+			let handles: Vec<_> = (0..workers)
+				.map(|_| {
+					scope.spawn(|| {
+						let mut done = Vec::new();
+						loop {
+							let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+							let Some(one) = listed.get(i) else { break done };
+							done.push((i, relist(one)));
+						}
+					})
+				})
+				.collect();
+			handles
+				.into_iter()
+				.flat_map(|h| h.join().expect("a listing thread panicked"))
+				.collect()
+		});
+		relisted.sort_by_key(|(i, _)| *i);
+		let relisted = relisted.into_iter().map(|(_, relisted)| relisted);
+		let mut skipped = BTreeSet::new();
+		let mut seen = BTreeMap::new();
+		for (listed, relisted) in self.listed.iter_mut().zip(relisted) {
+			if let Some(names) = relisted? {
+				skipped.extend(listed.names.iter().filter(|name| !names.contains(name)).cloned());
+				listed.valgrind_only = names
+					.iter()
+					.filter(|name| !listed.names.contains(name))
+					.cloned()
+					.collect();
+				listed.names = names;
+			}
+			for name in &listed.names {
+				claim(&mut seen, name, key)?;
+			}
+		}
+		Ok(skipped)
+	}
+}
+
 impl Listed {
 	/// Whether the target can be timed by the swole harness.
 	pub(crate) fn swole(&self) -> bool {
@@ -1048,6 +1122,7 @@ impl Listed {
 				launch,
 				harness: Harness::Swole,
 				names: listed,
+				valgrind_only: BTreeSet::new(),
 			}),
 			_ => Err(format!("{} listed different benchmarks than the manifest", target.name)),
 		}
@@ -1065,6 +1140,7 @@ impl Listed {
 			Job {
 				label: name.clone(),
 				command,
+				valgrind_only: self.valgrind_only.contains(&name),
 				expect: Some(name),
 				codspeed: self.harness == Harness::CodSpeed,
 				// Cargo's messages carry no unit's dependencies, so every variable the build read
@@ -1137,7 +1213,9 @@ pub(crate) fn discover(
 		};
 		if names.is_empty() {
 			eprintln!("swole: benchmark target {} lists no benchmarks", target.name);
-			if export_root.is_none() {
+			// A harness target is kept, which may list some under `sim`'s Valgrind, as one whose
+			// benchmarks need a CPU feature the host lacks and a fallback has.
+			if export_root.is_none() && harness != Harness::Swole {
 				continue;
 			}
 		}
@@ -1149,6 +1227,7 @@ pub(crate) fn discover(
 			launch,
 			harness,
 			names,
+			valgrind_only: BTreeSet::new(),
 		});
 	}
 	Ok(Discovered {
@@ -2092,20 +2171,31 @@ struct Read {
 /// What `target` is written with and the benchmarks it runs, as it names them when nothing
 /// measures it, or `None` when it ran none.
 fn list(target: &Target, launch: &Launch, root: &Path) -> Result<Option<(Harness, Vec<String>)>, String> {
-	let out = launch
-		.command(&target.executable, root)
+	run_list(target, &mut list_command(target, launch, root), "")
+}
+
+/// The command that has `target` list its benchmarks.
+fn list_command(target: &Target, launch: &Launch, root: &Path) -> Command {
+	let mut command = launch.command(&target.executable, root);
+	command
 		.env("CODSPEED_PROCESS_ISOLATION", "false")
 		// A harness target lists without running any benchmark; a target of CodSpeed's crates
 		// ignores it, and runs each once, which its listing is.
 		.env(HARNESS_LIST, "1")
 		.env_remove(CODSPEED_ONLY)
 		.env_remove(HARNESS_ONLY)
-		.stdin(Stdio::null())
+		.stdin(Stdio::null());
+	command
+}
+
+/// Runs `command`, `target`'s listing, `under` whatever it runs under, and reads what it listed.
+fn run_list(target: &Target, command: &mut Command, under: &str) -> Result<Option<(Harness, Vec<String>)>, String> {
+	let out = command
 		.output()
-		.map_err(|e| format!("cannot run benchmark target {}: {e}", target.name))?;
+		.map_err(|e| format!("cannot run benchmark target {}{under}: {e}", target.name))?;
 	if !out.status.success() {
 		return Err(format!(
-			"benchmark target {} failed listing its benchmarks ({}):\n{}{}",
+			"benchmark target {} failed listing its benchmarks{under} ({}):\n{}{}",
 			target.name,
 			out.status,
 			String::from_utf8_lossy(&out.stdout),

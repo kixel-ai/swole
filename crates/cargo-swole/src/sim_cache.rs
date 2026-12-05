@@ -19,11 +19,17 @@ use crate::reuse::{self, Entry, PortableFile, RustProbe};
 use crate::task_cache::{Input, Key, TaskCache};
 use crate::test::cache::{Roots, current, unsettled};
 use crate::test::packages::{Built, Request};
-use crate::{Counter, Counts, Found, Job, Options, Replay, cargo, inspect, preload};
+use crate::{Counter, Counts, Found, Job, Options, Prepared, Replay, cargo, inspect, preload};
 
 const INDEX: &str = "swole-sim-pkg-v1";
 const BENCHMARK: &str = "swole-sim-bench-v1";
 const KEY_FILE: &str = "SWOLE_SIM_ENV_KEY_FILE";
+
+#[derive(Deserialize, Serialize)]
+struct Listing {
+	candidates: Vec<Candidate>,
+	skipped: BTreeSet<String>,
+}
 
 /// A build candidate has every listed benchmark. Only an exact measurement can supply a result.
 #[derive(Deserialize, Serialize)]
@@ -92,6 +98,11 @@ impl Cache {
 		};
 		insert("schema", INDEX.to_owned());
 		insert("fingerprint", probe.label());
+		// Sim reports the difference between the native and guest listings.
+		insert(
+			"native_cpu",
+			blake3::hash(crate::fingerprint::cpu().as_bytes()).to_hex().to_string(),
+		);
 		insert("rustflags", flags_key(&roots, &flags));
 		insert("heap", preload::heap_hash(true));
 		insert("tools", reuse::tools(Path::new(&probe.valgrind_dir)).ok()?);
@@ -147,8 +158,8 @@ impl Cache {
 	}
 
 	fn count(&mut self, dir: &Path, options: &Options, counter: &Counter, strict: bool) -> Result<Counts, String> {
-		if let Some((jobs, hits)) = self.before_build(options)? {
-			return crate::measure_jobs_with(dir, &jobs, options, counter, strict, Replay { hits, record: None });
+		if let Some((prepared, hits)) = self.before_build(dir, options)? {
+			return crate::measure_jobs_with(&prepared, options, counter, strict, Replay { hits, record: None });
 		}
 		// Creating the target is part of Cargo's normal build. Do it before timing the
 		// build so a previously absent sibling target directory is not a source edit.
@@ -159,7 +170,7 @@ impl Cache {
 		}
 		let mut built = Built::default();
 		let mut source_error = None;
-		let discovered = cargo::discover(dir, &cargo::Build { args: &options.cargo }, None, |message| {
+		let mut discovered = cargo::discover(dir, &cargo::Build { args: &options.cargo }, None, |message| {
 			if source_error.is_none() {
 				source_error = built.note(message).err();
 			}
@@ -183,9 +194,14 @@ impl Cache {
 				})
 				.ok();
 		}
-		let jobs = discovered.jobs();
+		let skipped = discovered.under_valgrind()?;
+		let prepared = Prepared {
+			dir: dir.to_owned(),
+			jobs: discovered.jobs(),
+			skipped,
+		};
 		let preload = preload::sim()?;
-		for job in &jobs {
+		for job in &prepared.jobs {
 			self.candidates.insert(
 				job.label.clone(),
 				Candidate {
@@ -196,8 +212,7 @@ impl Cache {
 		}
 		let mut record = |job: &Job, found: &Found| self.record(job, found, &preload);
 		let counts = crate::measure_jobs_with(
-			dir,
-			&jobs,
+			&prepared,
 			options,
 			counter,
 			strict,
@@ -206,25 +221,25 @@ impl Cache {
 				record: Some(&mut record),
 			},
 		)?;
-		self.publish()?;
+		self.publish(prepared.skipped)?;
 		Ok(counts)
 	}
 
-	fn before_build(&self, options: &Options) -> Result<Option<(Vec<Job>, Hits)>, String> {
+	fn before_build(&self, dir: &Path, options: &Options) -> Result<Option<(Prepared, Hits)>, String> {
 		if !self.can_discover {
 			return Ok(None);
 		}
-		let Some((candidates, build)) = self.tasks.find(
+		let Some((listing, build)) = self.tasks.find(
 			&self.primary,
 			|input| self.build_input(input),
 			|inputs, lines| {
-				let candidates = lines
-					.iter()
-					.map(|line| serde_json::from_str::<Candidate>(line).ok())
-					.collect::<Option<Vec<_>>>()?;
+				let [line] = lines else {
+					return None;
+				};
+				let listing = serde_json::from_str::<Listing>(line).ok()?;
 				let names = inputs.iter().filter_map(|input| input.path.strip_prefix("env:"));
 				Some((
-					candidates,
+					listing,
 					names
 						.map(|name| match std::env::var(name) {
 							Ok(value) => format!("{name}={value}"),
@@ -240,7 +255,7 @@ impl Cache {
 		let ambient: BTreeMap<_, _> = std::env::vars_os().collect();
 		let mut jobs = Vec::new();
 		let mut hits = BTreeMap::new();
-		for candidate in candidates {
+		for candidate in listing.candidates {
 			let name = candidate.name;
 			if !wanted(options, &name) {
 				continue;
@@ -269,6 +284,7 @@ impl Cache {
 				command,
 				expect: Some(name.clone()),
 				codspeed: false,
+				valgrind_only: false,
 				build: build.clone(),
 				owned,
 				scratch: BTreeSet::new(),
@@ -276,7 +292,12 @@ impl Cache {
 			});
 			hits.insert(name, hit);
 		}
-		Ok((!hits.is_empty()).then_some((jobs, hits)))
+		let prepared = Prepared {
+			dir: dir.to_owned(),
+			jobs,
+			skipped: listing.skipped,
+		};
+		Ok((!hits.is_empty()).then_some((prepared, hits)))
 	}
 
 	fn build_input(&self, input: &Input) -> Option<String> {
@@ -673,7 +694,7 @@ impl Cache {
 		Some((observed, json!({ "found": encoded, "text": text }).to_string()))
 	}
 
-	fn publish(&mut self) -> Result<(), String> {
+	fn publish(&mut self, skipped: BTreeSet<String>) -> Result<(), String> {
 		let Some(mut inputs) = self.sources.take() else {
 			return Ok(());
 		};
@@ -694,12 +715,12 @@ impl Cache {
 		}
 		inputs.sort();
 		inputs.dedup();
-		let candidates = self
-			.candidates
-			.values()
-			.map(|candidate| serde_json::to_string(candidate).expect("a candidate serializes"))
-			.collect::<Vec<_>>();
-		self.tasks.store(&self.primary, &inputs, &candidates, Duration::ZERO)
+		let listing = Listing {
+			candidates: std::mem::take(&mut self.candidates).into_values().collect(),
+			skipped,
+		};
+		let listing = serde_json::to_string(&listing).expect("a listing serializes");
+		self.tasks.store(&self.primary, &inputs, &[listing], Duration::ZERO)
 	}
 }
 

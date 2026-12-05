@@ -10,6 +10,7 @@
 //! CPU and target features `rustc` resolves them to from the real CPU. Each count
 //! names the fingerprint of all of them, so counts from two environments never share a series.
 
+use std::collections::BTreeMap;
 use std::process::Command;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -831,6 +832,93 @@ pub fn cpu() -> String {
 	unreachable!("probe refuses every other architecture first")
 }
 
+/// The x86_64 features a benchmark commonly picks a path by, each as `is_x86_feature_detected!`
+/// names it, with the CPUID leaf, subleaf, register (0 to 3 for eax to edx), and bit reporting it.
+const FEATURES: &[(&str, u32, u32, usize, u32)] = &[
+	("pclmulqdq", 1, 0, 2, 1),
+	("ssse3", 1, 0, 2, 9),
+	("fma", 1, 0, 2, 12),
+	("sse4.1", 1, 0, 2, 19),
+	("sse4.2", 1, 0, 2, 20),
+	("movbe", 1, 0, 2, 22),
+	("popcnt", 1, 0, 2, 23),
+	("aes", 1, 0, 2, 25),
+	("avx", 1, 0, 2, 28),
+	("f16c", 1, 0, 2, 29),
+	("rdrand", 1, 0, 2, 30),
+	("bmi1", 7, 0, 1, 3),
+	("avx2", 7, 0, 1, 5),
+	("bmi2", 7, 0, 1, 8),
+	("avx512f", 7, 0, 1, 16),
+	("avx512dq", 7, 0, 1, 17),
+	("rdseed", 7, 0, 1, 18),
+	("adx", 7, 0, 1, 19),
+	("avx512ifma", 7, 0, 1, 21),
+	("avx512cd", 7, 0, 1, 28),
+	("sha", 7, 0, 1, 29),
+	("avx512bw", 7, 0, 1, 30),
+	("avx512vl", 7, 0, 1, 31),
+	("avx512vbmi", 7, 0, 2, 1),
+	("avx512vbmi2", 7, 0, 2, 6),
+	("gfni", 7, 0, 2, 8),
+	("vaes", 7, 0, 2, 9),
+	("vpclmulqdq", 7, 0, 2, 10),
+	("avx512vnni", 7, 0, 2, 11),
+	("avx512bitalg", 7, 0, 2, 12),
+	("avx512vpopcntdq", 7, 0, 2, 14),
+	("avxvnni", 7, 1, 0, 4),
+	("avx512bf16", 7, 1, 0, 5),
+	("sha512", 7, 1, 0, 0),
+	("lzcnt", 0x8000_0001, 0, 2, 5),
+];
+
+/// The features of [`FEATURES`] the CPU [`cpu`] described as `host` has and the one it described
+/// as `guest` lacks, such as the host's beside Valgrind's, which presents fewer: code that picks a
+/// path by them takes another under `sim`. A leaf a description lacks reports no feature. These are
+/// CPUID's bits alone: unlike `is_x86_feature_detected!`, they ignore whether the OS enabled AVX's
+/// state, which only a host whose OS disables it, and so whose native code never takes the path
+/// either, would differ by.
+pub fn hidden_cpu_features(host: &str, guest: &str) -> Vec<&'static str> {
+	let (host, guest) = (cpuid(host), cpuid(guest));
+	FEATURES
+		.iter()
+		.filter(|(_, leaf, sub, reg, bit)| {
+			let has = |leaves: &BTreeMap<(u32, u32), [u32; 4]>| {
+				leaves
+					.get(&(*leaf, *sub))
+					.is_some_and(|regs| regs[*reg] >> bit & 1 == 1)
+			};
+			has(&host) && !has(&guest)
+		})
+		.map(|(name, ..)| *name)
+		.collect()
+}
+
+/// Each leaf and subleaf of a [`cpu`] description, with its four registers, skipping any line
+/// that is not one.
+fn cpuid(text: &str) -> BTreeMap<(u32, u32), [u32; 4]> {
+	let hex = |field: &str| u32::from_str_radix(field, 16).ok();
+	text.lines()
+		.filter_map(|line| {
+			let mut fields = line.split_whitespace();
+			let (leaf, sub) = fields.next()?.split_once('.')?;
+			let mut regs = [0; 4];
+			for reg in &mut regs {
+				*reg = hex(fields.next()?)?;
+			}
+			Some(((hex(leaf)?, hex(sub)?), regs))
+		})
+		.collect()
+}
+
+impl Fingerprint {
+	/// The CPU features this host has and Valgrind hides from what `sim` counts, as
+	/// [`hidden_cpu_features`] names them.
+	pub fn hidden_cpu_features(&self) -> Vec<&'static str> {
+		hidden_cpu_features(&cpu(), &self.cpu)
+	}
+}
+
 /// 64-bit FNV-1a, a stable hash with no dependency; a label needs no resistance to collisions
 /// someone engineers.
 pub struct Fnv(pub u64);
@@ -980,6 +1068,21 @@ mod tests {
 		assert_ne!(native.label(), flags(&["-Ctarget-cpu=skylake"]).label());
 		assert!(native.describe().contains("rustflags: \"-Ctarget-cpu=native\"\n"));
 		assert_eq!(flags(&[]).label(), host.label());
+	}
+
+	#[test]
+	fn names_each_feature_the_host_has_and_the_guest_hides() {
+		// ADX and BMI2 in leaf 7's ebx, AVX in leaf 1's ecx, LZCNT in 0x80000001's ecx.
+		let host = "00000001.0 00000000 00000000 10000000 00000000\n\
+		            00000007.0 00000000 00080100 00000000 00000000\n\
+		            80000001.0 00000000 00000000 00000020 00000000\n";
+		// The guest keeps AVX and BMI2, hides ADX, and lacks the extended leaf altogether.
+		let guest = "00000001.0 00000000 00000000 10000000 00000000\n\
+		             00000007.0 00000000 00000100 00000000 00000000\n";
+		assert_eq!(hidden_cpu_features(host, guest), ["adx", "lzcnt"]);
+		assert_eq!(hidden_cpu_features(host, host), Vec::<&str>::new());
+		// A feature only the guest reports is not hidden.
+		assert_eq!(hidden_cpu_features(guest, host), Vec::<&str>::new());
 	}
 
 	#[test]

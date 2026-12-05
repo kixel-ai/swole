@@ -1358,6 +1358,54 @@ fn names_the_function_whose_work_changed_beside_each_changed_benchmark() {
 		rows[0].starts_with("| a/benches/x.rs::kept | `a::keep` → `") && rows[0].ends_with("| 3 | 7 | +4 (+133.33%) |"),
 		"{sites}"
 	);
+
+	// Alone, the working tree's run names each benchmark's hottest functions and their callers,
+	// from the records the comparison kept.
+	let report = repo.join("report.json");
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["sim", "--report", report.to_str().unwrap()])
+		.current_dir(&repo)
+		.env("XDG_CACHE_HOME", &cache)
+		.env("CARGO_TARGET_DIR", common::tmpdir().join("compare-functions-target"))
+		.env("CARGO_NET_OFFLINE", "true")
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let stdout = String::from_utf8(out.stdout).unwrap();
+	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+	let hot = report["benchmarks"]["a/benches/x.rs::codec"]["functions"]
+		.as_array()
+		.unwrap_or_else(|| panic!("{report}"))
+		.clone();
+	// `decode` does three times `encode`'s work, each called once by the benchmark, and the shares,
+	// hottest first, are of the benchmark's estimated cycles.
+	let named: Vec<&str> = hot.iter().map(|hot| hot["function"].as_str().unwrap()).collect();
+	assert_eq!(named[..2], ["a::decode", "a::encode"], "{hot:#?}");
+	let decode = &hot[0];
+	assert_eq!(decode["object"], "x", "{decode}");
+	let caller = &decode["callers"][0];
+	assert_eq!(
+		(&caller["function"], &caller["calls"]),
+		(&"x::codec".into(), &1.into()),
+		"{decode}"
+	);
+	assert!(
+		caller["inclusive"]["estimated cycles"].as_u64() >= decode["self"]["estimated cycles"].as_u64(),
+		"{decode}"
+	);
+	let shares: Vec<f64> = hot.iter().map(|hot| hot["share"].as_f64().unwrap()).collect();
+	assert!(
+		shares.is_sorted_by(|a, b| a >= b) && shares.iter().sum::<f64>() <= 1.0,
+		"{shares:?}"
+	);
+	assert!(shares[0] > 0.5, "{shares:?}");
+	assert!(
+		stdout
+			.lines()
+			.any(|row| row.starts_with("| a/benches/x.rs::codec | a::decode | x | ")
+				&& row.ends_with("| x::codec (1 call) |")),
+		"{stdout}"
+	);
 }
 
 #[test]
@@ -1557,6 +1605,134 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 		assert!(!out.status.success(), "{args:?}");
 		assert!(err.contains("no benchmark ran"), "{args:?}: {err}");
 	}
+}
+
+/// A benchmark whose args check what the CPU has, as one gated on a feature Valgrind hides does,
+/// lists natively and not under Valgrind: `sim` counts the rest, saying which it skipped and why,
+/// and fails where `--benchmarks` names it, unless `--allow-missing`.
+#[test]
+fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
+	let repo = scratch("valgrind-hides");
+	let cache = scratch("valgrind-hides-cache");
+	git(&repo, &["init", "--quiet"]);
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("Cargo.toml"),
+		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n",
+	)
+	.unwrap();
+	package(&repo, "a", "x", &[]);
+	// The base's `gated` lists everywhere.
+	let source = |gate: &str| {
+		format!(
+			"fn native() -> Vec<u32> {{\n\t{gate}\n}}\n\n\
+			 #[swole::bench(args = native())]\nfn gated(n: u32) -> u32 {{\n\tstd::hint::black_box(n)\n}}\n\n\
+			 #[swole::bench]\nfn spin() -> u64 {{\n\t(0..1000u64).map(std::hint::black_box).sum()\n}}\n\n\
+			 fn main() {{\n\tswole::main();\n}}\n"
+		)
+	};
+	std::fs::write(repo.join("a/benches/x.rs"), source("vec![1]")).unwrap();
+	git(&repo, &["add", "."]);
+	git(&repo, &["commit", "--quiet", "-m", "base"]);
+	// Valgrind's launcher preloads its own library into each process it runs, which stands in for
+	// a CPU feature it hides on every host. `y` lists only its fallback, and only under Valgrind.
+	let manifest = repo.join("a/Cargo.toml");
+	let toml = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(&manifest, toml + "\n[[bench]]\nname = \"y\"\nharness = false\n").unwrap();
+	let valgrind = "std::env::var(\"LD_PRELOAD\").is_ok_and(|preload| preload.contains(\"vgpreload\"))";
+	std::fs::write(
+		repo.join("a/benches/y.rs"),
+		format!(
+			"fn fallback() -> Vec<u32> {{\n\tif {valgrind} {{ vec![2] }} else {{ Vec::new() }}\n}}\n\n\
+			 #[swole::bench(args = fallback())]\nfn slow(n: u32) -> u32 {{\n\tstd::hint::black_box(n)\n}}\n\n\
+			 fn main() {{\n\tswole::main();\n}}\n"
+		),
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("a/benches/x.rs"),
+		source(&format!("if {valgrind} {{ Vec::new() }} else {{ vec![1] }}")),
+	)
+	.unwrap();
+	let run = |args: &[&str]| {
+		Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(args)
+			.current_dir(&repo)
+			.env("XDG_CACHE_HOME", &cache)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("valgrind-hides-target"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.output()
+			.unwrap()
+	};
+	let gated = "a/benches/x.rs::gated[1]";
+	let skipped = format!("skipped {gated} listed natively, absent under Valgrind; ");
+
+	let out = run(&["list"]);
+	assert!(String::from_utf8_lossy(&out.stdout).contains(gated));
+
+	let out = run(&["sim", "--no-cache", "--report", "report.json"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert!(err.contains(&skipped), "{err}");
+	assert!(
+		err.contains("counted no allocations of a/benches/y.rs::slow[2], which only Valgrind lists"),
+		"{err}"
+	);
+	let table = String::from_utf8_lossy(&out.stdout);
+	assert!(
+		table.contains("| a/benches/x.rs::spin |")
+			&& table.contains("| a/benches/y.rs::slow[2] |")
+			&& !table.contains(gated),
+		"{table}"
+	);
+	let report: serde_json::Value =
+		serde_json::from_str(&std::fs::read_to_string(repo.join("report.json")).unwrap()).unwrap();
+	assert_eq!(report["schema_version"], 1);
+	assert_eq!(report["skipped_by_valgrind"], serde_json::json!([gated]));
+	assert!(report["hidden_cpu_features"].is_array(), "{report}");
+
+	std::fs::write(repo.join("list"), format!("{gated}\na/benches/x.rs::spin\n")).unwrap();
+	let out = run(&["sim", "--no-cache", "--benchmarks", "list"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success());
+	assert!(
+		err.contains(&format!("{gated} listed natively, absent under Valgrind")) && !err.contains("skipped"),
+		"{err}"
+	);
+
+	let out = run(&["sim", "--no-cache", "--benchmarks", "list", "--allow-missing"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert!(
+		err.contains(&skipped) && !err.contains("no benchmark is named"),
+		"{err}"
+	);
+	assert!(String::from_utf8_lossy(&out.stdout).contains("| a/benches/x.rs::spin |"));
+
+	// The base counts it, and the working tree's Valgrind does not: still not a removal.
+	let out = run(&["sim", "HEAD", "--no-cache", "--benchmarks", "list"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success());
+	assert!(
+		err.contains(&format!("{gated} listed natively, absent under Valgrind")) && !err.contains("skipped"),
+		"{err}"
+	);
+
+	// `inspect` profiles what `sim` lists.
+	let out = run(&["inspect", "y.rs::slow"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let out = run(&["inspect", gated]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success());
+	assert!(
+		err.contains(&format!("{gated} listed natively, absent under Valgrind")),
+		"{err}"
+	);
 }
 
 /// The path outside every checkout, the build, the Nix store, and the temporary directories that
@@ -2681,6 +2857,25 @@ fn sim_shares_contents_across_checkouts() {
 	)
 	.unwrap();
 	std::fs::write(member.join("data"), [7; 64]).unwrap();
+	let manifest = member.join("Cargo.toml");
+	let source = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(manifest, source + "\n[[bench]]\nname = \"hidden\"\nharness = false\n").unwrap();
+	std::fs::write(
+		member.join("benches/hidden.rs"),
+		r#"fn native_cases() -> Vec<u32> {
+	match std::env::var("LD_PRELOAD") {
+		Ok(preload) if preload.contains("vgpreload") => Vec::new(),
+		_ => vec![1],
+	}
+}
+
+#[swole::bench(args = native_cases())]
+fn native_only(n: u32) -> u32 { std::hint::black_box(n) }
+
+fn main() { swole::main(); }
+"#,
+	)
+	.unwrap();
 	std::fs::write(
 		member.join("benches/main.rs"),
 		r#"fn contents() -> Vec<u8> {
@@ -2788,11 +2983,11 @@ fn main() { swole::main(); }
 			.env_remove("RUSTC_WRAPPER");
 		command
 	};
-	let run = |repo: &Path, cache: &Path, benchmark: &str, args: &[&str], vars: &[(&str, &str)]| {
+	let run = |repo: &Path, cache: &Path, benchmarks: &[&str], args: &[&str], vars: &[(&str, &str)]| {
 		let report = cache.join("report.json");
 		std::fs::create_dir_all(cache).unwrap();
 		let selection = cache.join("selection");
-		std::fs::write(&selection, format!("benches/main.rs::{benchmark}\n")).unwrap();
+		std::fs::write(&selection, benchmarks.join("\n")).unwrap();
 		let output = command(repo, cache)
 			.args(args)
 			.arg("--report")
@@ -2810,13 +3005,14 @@ fn main() { swole::main(); }
 	let cache_a = home.join("cache-a");
 	let cache_b = home.join("cache-b");
 	let results = || server.state.lock().unwrap().results("swole sim");
-	let (cold, stderr) = run(&member, &cache_a, "read", &[], &[]);
+	let read = &["benches/main.rs::read"];
+	let (cold, stderr) = run(&member, &cache_a, read, &[], &[]);
 	assert_eq!(results(), 1, "{stderr}");
-	let (_, stderr) = run(&other, &cache_b, "read", &["HEAD"], &[]);
+	let (_, stderr) = run(&other, &cache_b, read, &["HEAD"], &[]);
 	assert_eq!(stderr.matches("[reused]").count(), 2, "{stderr}");
 	assert!(!stderr.contains("building benchmarks"), "{stderr}");
 	let previous_requests = server.state.lock().unwrap().requests.len();
-	let (fresh, _) = run(&other, &cache_b, "read", &["--no-cache"], &[]);
+	let (fresh, _) = run(&other, &cache_b, read, &["--no-cache"], &[]);
 	assert_eq!(server.state.lock().unwrap().requests.len(), previous_requests);
 	assert_eq!(cold["benchmarks"], fresh["benchmarks"]);
 	let program = program("bypass=5", "");
@@ -2826,9 +3022,13 @@ fn main() { swole::main(); }
 		.unwrap();
 	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 	assert_eq!(server.state.lock().unwrap().requests.len(), previous_requests);
-	for benchmark in ["directory", "narrow", "sampled"] {
+	for benchmark in [
+		"benches/main.rs::directory",
+		"benches/main.rs::narrow",
+		"benches/main.rs::sampled",
+	] {
 		let previous_requests = server.state.lock().unwrap().requests.len();
-		let (_, stderr) = run(&other, &cache_b, benchmark, &[], &[]);
+		let (_, stderr) = run(&other, &cache_b, &[benchmark], &[], &[]);
 		assert!(stderr.contains("building benchmarks"), "{stderr}");
 		assert!(!stderr.contains("[reused]"), "{stderr}");
 		assert_eq!(results(), 1, "{stderr}");
@@ -2840,23 +3040,36 @@ fn main() { swole::main(); }
 	}
 	let key = ("SWOLE_SIM_ENV_KEY_FILE", key.to_str().unwrap());
 	let var = ("SIM_CACHE_ITERATIONS", "runner-secret-for-sim-cache");
-	let (_, stderr) = run(&member, &cache_a, "keyed", &[], &[key, var]);
+	let keyed = &["benches/main.rs::keyed"];
+	let (_, stderr) = run(&member, &cache_a, keyed, &[], &[key, var]);
 	assert_eq!(results(), 2, "{stderr}");
 	assert!(!server.state.lock().unwrap().contains(var.1.as_bytes()));
-	let (replayed, stderr) = run(&other, &cache_b, "keyed", &[], &[key, var]);
+	let (replayed, stderr) = run(&other, &cache_b, keyed, &[], &[key, var]);
 	assert!(
 		stderr.contains("[reused]") && !stderr.contains("building benchmarks"),
 		"{stderr}"
 	);
-	let (fresh, _) = run(&other, &cache_b, "keyed", &["--no-cache"], &[key, var]);
+	let (fresh, _) = run(&other, &cache_b, keyed, &["--no-cache"], &[key, var]);
 	assert_eq!(replayed["benchmarks"], fresh["benchmarks"]);
-	let (empty, stderr) = run(&other, &cache_b, "keyed", &[], &[key, (var.0, "")]);
+	let (empty, stderr) = run(&other, &cache_b, keyed, &[], &[key, (var.0, "")]);
 	assert!(stderr.contains("building benchmarks"), "{stderr}");
-	let (unset, stderr) = run(&other, &cache_b, "keyed", &[], &[key]);
+	let (unset, stderr) = run(&other, &cache_b, keyed, &[], &[key]);
 	assert!(stderr.contains("building benchmarks"), "{stderr}");
 	assert_ne!(unset["benchmarks"], empty["benchmarks"]);
+	let native_only = "benches/hidden.rs::native_only[1]";
+	let allow_missing = &[read[0], native_only];
+	let cache_c = home.join("cache-c");
+	let (listed, _) = run(&member, &cache_c, allow_missing, &["--allow-missing"], &[]);
+	assert_eq!(listed["skipped_by_valgrind"], serde_json::json!([native_only]));
+	let (replayed, stderr) = run(&other, &cache_b, allow_missing, &["--allow-missing"], &[]);
+	assert!(
+		stderr.contains("[reused]") && !stderr.contains("building benchmarks"),
+		"{stderr}"
+	);
+	assert_eq!(replayed["skipped_by_valgrind"], listed["skipped_by_valgrind"]);
+
 	std::fs::write(other.join("missing"), [2; 16]).unwrap();
-	let (changed, stderr) = run(&other, &cache_b, "read", &[], &[]);
+	let (changed, stderr) = run(&other, &cache_b, read, &[], &[]);
 	assert!(stderr.contains("building benchmarks"), "{stderr}");
 	assert_ne!(changed["benchmarks"], cold["benchmarks"]);
 }
