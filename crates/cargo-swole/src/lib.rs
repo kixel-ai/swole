@@ -52,6 +52,8 @@ mod heap;
 mod hot;
 mod inputs;
 mod inspect;
+#[cfg(unix)]
+mod mbx;
 mod metrics;
 mod noise;
 #[cfg_attr(
