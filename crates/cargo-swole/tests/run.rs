@@ -466,7 +466,9 @@ fn counts_allocations_as_a_global_allocator_does() {
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
 	let file = "crates/swole/benches/allocs.rs::";
-	let side = |name: &str| report["benchmarks"][format!("{file}{name}")]["head"].clone();
+	let row = |name: &str| &report["benchmarks"][format!("{file}{name}")];
+	let side = |name: &str| row(name)["head"].clone();
+	let profile = |name: &str| &row(name)["alloc_profile"]["head"];
 	for name in ["vec", "boxes", "string", "aligned", "grown", "dropped", "warmed"] {
 		let counted: Vec<i64> = std::fs::read_to_string(dir.join(name))
 			.unwrap()
@@ -477,9 +479,12 @@ fn counts_allocations_as_a_global_allocator_does() {
 		assert!(!sampled, "{name}");
 		assert_eq!(
 			&values[..4],
-			counted,
+			&counted[..4],
 			"{name}: the interposer against the global allocator"
 		);
+		if matches!(name, "vec" | "string" | "grown") {
+			assert_eq!(profile(name)["realloc_moved_count"], counted[4], "{name}");
+		}
 	}
 	// The setup's vector the call regrows keeps only its growth, 64 u64s to 128, and the input
 	// the call drops leaves it holding less than before.
@@ -518,8 +523,55 @@ fn counts_allocations_as_a_global_allocator_does() {
 	let string = &report["benchmarks"][format!("{file}string")]["alloc_sites"]["head"][0];
 	assert_eq!(string["calling"], "alloc::fmt::format::format_inner", "{string}");
 	assert_eq!(string["allocations"], 200, "{string}");
+	let matched = |name: &str| {
+		let sites = row(name)["alloc_sites"]["head"]
+			.as_array()
+			.unwrap_or_else(|| panic!("{name}: {}", row(name)));
+		sites
+			.iter()
+			.map(|site| site["allocations"].as_u64().unwrap())
+			.sum::<u64>()
+	};
+	assert_eq!(
+		matched("dispatched"),
+		side("dispatched")["alloc_count"]["value"].as_u64().unwrap()
+	);
+	assert_eq!(matched("zero_resize"), 2);
+	let zero = side("zero_resize");
+	assert_eq!(zero["retained_bytes"]["value"], 0);
+	assert_eq!(zero["realloc_moved_count"]["value"], 42);
+	let zero_profile = profile("zero_resize");
+	assert_eq!(zero_profile["realloc_growth_count"], 1);
+	assert!(zero_profile["realloc_moved_count"].as_u64().unwrap() <= 1);
+	assert_eq!(zero_profile["size_histogram"][0]["count"], 1);
+	assert_eq!(zero_profile["size_histogram"][1]["count"], 1);
+	let failed = row("failed_resize");
+	assert!(failed.get("alloc_sites").is_none(), "{failed}");
+	assert_eq!(profile("failed_resize")["realloc_growth_count"], 0);
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	assert!(
+		stderr.contains(
+			"failed_resize: Callgrind saw 2 calls into glibc's allocator, but the allocation pass counted 1 \
+			 allocations of the same call, so it names no allocation sites"
+		),
+		"{stderr}"
+	);
+	// A sampled call's sites are its first run's, unchecked against a count that can move.
 	for name in ["spawned", "beside", "after"] {
 		assert!(allocs(&side(name)).1, "{name}");
+		assert!(row(name)["alloc_sites"]["head"].is_array(), "{name}: {}", row(name));
+	}
+	for name in ["vec", "aligned", "grown", "beside"] {
+		let head = side(name);
+		let (counts, sampled) = allocs(&head);
+		assert_eq!(profile(name)["sampled"], sampled, "{name}");
+		let total: u64 = profile(name)["size_histogram"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|bin| bin["count"].as_u64().unwrap())
+			.sum();
+		assert_eq!(total, counts[0] as u64, "{name}");
 	}
 	// The CLI marks a sampled measure, and metrics.json holds each, with its spread when sampled.
 	let table = String::from_utf8_lossy(&out.stdout);
@@ -1677,10 +1729,6 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(out.status.success(), "{err}");
 	assert!(err.contains(&skipped), "{err}");
-	assert!(
-		err.contains("counted no allocations of a/benches/y.rs::slow[2], which only Valgrind lists"),
-		"{err}"
-	);
 	let table = String::from_utf8_lossy(&out.stdout);
 	assert!(
 		table.contains("| a/benches/x.rs::spin |")
@@ -1693,6 +1741,9 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	assert_eq!(report["schema_version"], 1);
 	assert_eq!(report["skipped_by_valgrind"], serde_json::json!([gated]));
 	assert!(report["hidden_cpu_features"].is_array(), "{report}");
+	// The allocation pass runs under Valgrind too, so it counts the fallback only Valgrind lists.
+	let slow = &report["benchmarks"]["a/benches/y.rs::slow[2]"]["head"];
+	assert_eq!(slow["alloc_count"]["value"], 0, "{slow}");
 
 	std::fs::write(repo.join("list"), format!("{gated}\na/benches/x.rs::spin\n")).unwrap();
 	let out = run(&["sim", "--no-cache", "--benchmarks", "list"]);
