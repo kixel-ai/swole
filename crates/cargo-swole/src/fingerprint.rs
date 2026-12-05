@@ -333,18 +333,26 @@ impl GuestLibraries {
 			return None;
 		}
 		let preload_arg = preloads.join(":");
-		let list = |mask| {
+		let list = |hwcaps| {
 			let mut command = crate::reuse::library_command(loader, cwd, env);
 			command
-				.args(["--list", "--preload", &preload_arg, "--glibc-hwcaps-mask", mask])
+				.args([
+					"--list",
+					"--preload",
+					&preload_arg,
+					"--glibc-hwcaps-mask",
+					"",
+					"--glibc-hwcaps-prepend",
+					hwcaps,
+				])
 				.arg(helper);
 			crate::reuse::library_paths(&mut command, cwd).ok()
 		};
 		let paths = list("")?;
-		// Valgrind may expose a lower x86-64 level than the native CPU. Reuse the probe
-		// only when the loader would resolve the same files at each possible level.
-		for mask in ["x86-64-v2", "x86-64-v3:x86-64-v2", "x86-64-v4:x86-64-v3:x86-64-v2"] {
-			if list(mask)? != paths {
+		// Prepend each possible guest level explicitly. The loader's mask only filters levels
+		// already enabled on the native CPU, which can differ from the guest's.
+		for hwcaps in ["x86-64-v2", "x86-64-v3:x86-64-v2", "x86-64-v4:x86-64-v3:x86-64-v2"] {
+			if list(hwcaps)? != paths {
 				return None;
 			}
 		}
