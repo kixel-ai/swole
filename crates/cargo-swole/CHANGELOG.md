@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.1.3...cargo-swole-v0.1.4) - 2026-12-05
+
+### Other
+
+- Cross-host exact sim result caching via mbx-cache ([#206](https://github.com/kixel-ai/swole/pull/206))
+
 ## [0.1.3](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.1.2...cargo-swole-v0.1.3) - 2026-12-05
 
 ### Added
