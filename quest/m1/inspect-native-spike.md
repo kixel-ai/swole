@@ -22,6 +22,3 @@ Spike plan:
 ## Hosts
 
 - linux - requires Linux perf precise sampling (AMD IBS / Intel PEBS) and `objdump`
-
-## Related
-
