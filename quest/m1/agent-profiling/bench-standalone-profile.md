@@ -14,6 +14,7 @@ Implementation guidance:
 - Run the same single-side `profile` pass on standalone `bench` when `sampling` probed cleanly, skipping self-timed (`own`) benchmarks as paired `bench` already does.
 - Write each benchmark's `functions` into `--report` under `"head"` (matching paired `bench`'s `profile::report` shape, keeping `schema_version: 1`) and print a concise top-functions triage table on stdout.
 - Keep `bench`'s timing and counter passes completely isolated from the sampling pass, and keep fail-closed checks for dropped samples, throttling, or filled ring buffers.
+- Print the stdout triage through `hot::triage` (`crates/cargo-swole/src/hot.rs`), which standalone `sim` already uses, so both modes share one layout.
 - When the host lacks `cycles:pp` privilege or PMU support, emit a single concise note explaining why (reusing the host probe reason).
 
 ## Hosts
@@ -22,5 +23,4 @@ Implementation guidance:
 
 ## Related
 
-- [Emit hot functions and callers in standalone sim reports](/quest/m1/agent-profiling/sim-hot-functions.md) - shared stdout triage layout
 - [Add swole doctor and structured degraded-host hints](/quest/m1/agent-profiling/doctor.md) - remediation hint when `cycles:pp` is unavailable

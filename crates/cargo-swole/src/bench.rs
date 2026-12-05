@@ -2286,8 +2286,7 @@ impl Process {
 		let name = original.file_name().unwrap_or(std::ffi::OsStr::new("bench"));
 		let program =
 			std::path::absolute(dir.join(name)).map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-		std::fs::copy(original, &program)
-			.map_err(|e| format!("cannot copy {} to {}: {e}", original.display(), program.display()))?;
+		crate::copy(original, &program)?;
 		Ok((job.command_running(&program), Some(Copied(program))))
 	}
 

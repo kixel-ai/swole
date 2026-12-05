@@ -50,7 +50,7 @@ swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] 
 swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
 swole bench [<base>] [--save-builds <dir>] [--base-builds <dir>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
 swole inspect <benchmark> [<base>] [-- <cargo bench args>]
-swole bisect <good> <bad> [--mode quick|sim] [--benchmarks <file>] [--jobs <n>] [-- <cargo bench args>]
+swole bisect <good> <bad> [--mode quick|sim] [--benchmarks <file>] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
 swole list [-- <cargo bench args>]   # each benchmark's name a line, as --benchmarks reads them, none run
 swole fingerprint sim|quick|bench
 ```
@@ -195,6 +195,22 @@ plugin measured slower than Callgrind on moq's benchmarks, and a DynamoRIO clien
 at about 3 times as fast at best. Both would count at addresses the host kernel picks, so their
 misses would stop repeating across hosts. [docs/sim-backends.md](https://github.com/kixel-ai/swole/blob/main/docs/sim-backends.md) records the
 numbers.
+
+### Hot functions
+
+A `sim` run without `<base>` also prints each benchmark's three hottest functions by self
+estimated cycles, from the Callgrind profiles it already reads (the first run's, marked when the
+benchmark counts more than once), each with its share of the benchmark's estimated cycles and the
+direct caller whose calls cost most, so a suite triages without a `swole inspect` of each
+benchmark. A suite of more than 10 benchmarks prints each one's hottest alone, a line each, and
+`--all-details` all three. `--report` writes each benchmark's ten hottest as `functions`, hottest
+first: each one's `function` and `object`, its `share`, its `self` count of every measure, and up
+to three `callers`, the costliest first, each with how many `calls` it made and their `inclusive`
+instructions and estimated cycles, what the callee and all it called in turn ran, leaving out a
+recursive call of a function already running further up the stack, which the outer call counts. A caller is the
+direct one Callgrind records, such as Rust's allocation shim for `malloc`: the [sites](#sites)
+name where allocations come from in the workspace's own code. Reading them moves no count and no
+fingerprint.
 
 ## Randomness and the clock
 
@@ -1205,21 +1221,34 @@ only that benchmark at each midpoint. A midpoint within a quarter of the gap bet
 that side; one in the middle half, or whose samples reach into the other side's, fails the run,
 since a regression spread over several commits, or lost in noise, has no first one. The search
 assumes one good-to-bad transition: a regression, its revert, and its reintroduction can name the
-reintroduction. It prints the first bad commit and a table of every commit it counted, a sampled
-reading with its range.
+reintroduction. It prints the first bad commit and a table of every commit it counted, showing
+sampled readings with their ranges. Below the table, it compares the culprit to its first parent,
+showing a likely cause and the functions and allocation sites that moved when available. Function
+and allocation-site profiles come from `sim`.
 
 Each step checks its commit out in [compare](#compare)'s cached worktree under `~/.cache/swole`,
 so the caller's working tree, index, and stash are untouched and the build products of one step
 serve the next: a step recompiles what its commit changed, not the workspace. It counts as `sim`,
 exact across hosts that share a fingerprint, unless `--mode quick` asks for the faster native
-count, which takes each reading once; `quick` therefore counts the culprit and its predecessor a
-second time, shows the range of both counts, and fails unless both count as they did. `bench` is refused, since a wall clock is too
+count, which takes each reading once. `quick` counts the culprit and its predecessor a second time,
+shows the range of both counts, and requires each confirmation to match its original verdict and
+benchmark fingerprint. `bench` is refused, since a wall clock is too
 noisy to halve a span by.
 
 It fails, naming the commit, when a midpoint does not build, lacks the benchmark, or counts under
 another host's fingerprint (the rustflags a commit gives its build do not count, as in [compare](#compare)), and when `<good>` and `<bad>` count under two, `<good>` is not on `<bad>`'s
 first-parent history, or `<bad>` counts no more than `<good>`. It reads `--benchmarks` as every
-command does, a file of names, and takes neither `--out`, `--report`, nor `--allow-missing`.
+command does, a file of names, and takes neither `--out` nor `--allow-missing`.
+
+`--report <file>` writes a JSON report on success with `schema_version: 1`, `mode: "bisect"`,
+and `count_mode: "sim"` or `"quick"`. It records the full SHAs of `culprit` and `predecessor`,
+the selected `benchmark` and `measure`, and `steps` in measurement order. Each step records its
+commit, subject, reading, and good or bad verdict. `base` and `head` hold the predecessor's and
+culprit's measures, with series labels in `base_fingerprint` and `fingerprint`, respectively.
+`quick` includes the confirmations in the ranges of the two steps and of the measures observed in
+both counts. `attribution` holds the same function and allocation-site changes as the tables when
+both sides have profiles. A change's `base` or `head` is `null` if that side's profile lacks the
+function or site. For a sampled profile the changes describe the first run.
 
 ## Output
 
@@ -1261,7 +1290,8 @@ fingerprint and its inputs, the base's commit when there is one, and for each be
 side's measures by name, each a `value` and a `unit` (a call's share, for `bench`), and for one
 counted several times, the `lower` and `upper` of its samples, for `sim` every
 [simulated event](#simulated-cycles) and the estimated cycles, whether
-another thread ran beside it, the `text_bytes` of the executable it ran in by side, for `quick`
+another thread ran beside it, the `text_bytes` of the executable it ran in by side, for a `sim`
+run without `<base>` each benchmark's [hot functions](#hot-functions) as `functions`, for `quick`
 compares each measure's learned [noise floors](#noise-floors) as `noise`. In a `bench` report,
 each side's `time` is the duration it measured. The benchmark's `timers` object has `"wall"` or
 `"own"` for each measured side. Use `change` for the timing comparison and its raw 95% interval,
