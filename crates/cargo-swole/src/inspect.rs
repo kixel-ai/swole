@@ -37,6 +37,7 @@ const USAGE: &str = "usage: swole inspect <benchmark> [<base>] [-- cargo bench a
 pub fn inspect(args: &[String]) -> Result<(), String> {
 	let (query, base, options) = arguments(args)?;
 	disassembler()?;
+	crate::valgrind_version()?;
 	crate::fits(
 		&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?,
 		crate::LAUNCH + crate::VALGRIND_ROOM,

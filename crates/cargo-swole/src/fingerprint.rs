@@ -12,6 +12,9 @@
 
 use std::process::Command;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use std::path::{Path, PathBuf};
+
 #[cfg(target_os = "linux")]
 #[path = "../mapped_libc.rs"]
 mod mapped_libc;
@@ -77,9 +80,9 @@ impl Fingerprint {
 		let mut probe = crate::valgrind(crate::Dump::Function)?;
 		crate::resolve_valgrind_lib(&mut probe)?;
 		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-		let cached = ProbeRecord::path(&probe, &exe, &preload);
+		let cached = ProbeKey::read(&probe, &exe, &preload);
 		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-		if let Some(record) = cached.as_ref().and_then(|(path, dir)| ProbeRecord::read(path, dir)) {
+		if let Some(record) = cached.as_ref().and_then(ProbeKey::record) {
 			return Ok(Self::from_probe(record));
 		}
 		let version = crate::valgrind_version()?;
@@ -101,11 +104,11 @@ impl Fingerprint {
 			cpu,
 		};
 		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-		if let Some((path, dir)) = cached
-			&& dir == std::path::Path::new(&record.valgrind_dir)
-			&& ProbeRecord::path(probe, &exe, &preload).as_ref() == Some(&(path.clone(), dir))
+		if let Some(key) = cached
+			&& key.matches(&record)
+			&& ProbeKey::read(probe, &exe, &preload).as_ref() == Some(&key)
 		{
-			record.write(&path);
+			record.write(&key.path);
 		}
 		Ok(Self::from_probe(record))
 	}
@@ -192,15 +195,17 @@ struct ProbeRecord {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-impl ProbeRecord {
-	/// Local proof of the executable, tools, loader and CPU used by the guest probe.
-	fn path(
-		probe: &Command,
-		helper: &std::path::Path,
-		preload: &std::path::Path,
-	) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-		use std::path::{Path, PathBuf};
+#[derive(PartialEq, Eq)]
+struct ProbeKey {
+	path: PathBuf,
+	dir: PathBuf,
+	libc: String,
+}
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl ProbeKey {
+	/// Local proof of the executable, tools, loader and CPU used by the guest probe.
+	fn read(probe: &Command, helper: &Path, preload: &Path) -> Option<Self> {
 		let cwd = std::env::current_dir().ok()?;
 		let mut env = crate::launched(probe);
 		env.remove(std::ffi::OsStr::new("LD_PRELOAD"));
@@ -211,7 +216,7 @@ impl ProbeRecord {
 			hash.update(&(bytes.len() as u64).to_le_bytes());
 			hash.update(bytes);
 		};
-		field(b"swole-local-probe-v1");
+		field(b"swole-local-probe-v2");
 		field(probe.get_program().as_encoded_bytes());
 		field(dir.as_os_str().as_encoded_bytes());
 		field(crate::reuse::tools(&dir).ok()?.as_bytes());
@@ -232,12 +237,21 @@ impl ProbeRecord {
 		{
 			return None;
 		}
-		let mut files = std::collections::BTreeSet::<PathBuf>::new();
-		for program in [&launcher, helper] {
-			files.extend(crate::reuse::library_paths(program, &cwd, &env).ok()?);
-			files.insert(program.to_owned());
+		let mut files = std::collections::BTreeSet::from([launcher.clone(), helper.to_owned(), preload.to_owned()]);
+		for program in [&launcher, &dir.join("callgrind-amd64-linux")] {
+			if crate::reuse::glibc_loader(program).ok()?.is_some() {
+				let mut list = crate::reuse::library_command(program, &cwd, &env);
+				list.env("LD_TRACE_LOADED_OBJECTS", "1");
+				files.extend(
+					crate::reuse::library_paths(&mut list, &cwd)
+						.ok()?
+						.into_iter()
+						.map(PathBuf::from),
+				);
+			}
 		}
-		files.insert(preload.to_owned());
+		let guest = GuestLibraries::resolve(helper, preload, &dir, &cwd, &env)?;
+		files.extend(guest.paths.into_iter().map(PathBuf::from));
 		for path in files {
 			field(path.as_os_str().as_encoded_bytes());
 			let digest = blake3::Hasher::new()
@@ -249,20 +263,125 @@ impl ProbeRecord {
 		let path = crate::cache()
 			.ok()?
 			.join(format!("probe-{}.json", hash.finalize().to_hex()));
-		Some((path, dir))
+		Some(Self {
+			path,
+			dir,
+			libc: guest.libc,
+		})
 	}
 
-	fn read(path: &std::path::Path, dir: &std::path::Path) -> Option<Self> {
-		let record: Self = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+	fn matches(&self, record: &ProbeRecord) -> bool {
+		self.dir == Path::new(&record.valgrind_dir) && self.libc == record.libc
+	}
+
+	fn record(&self) -> Option<ProbeRecord> {
+		let record: ProbeRecord = serde_json::from_slice(&std::fs::read(&self.path).ok()?).ok()?;
 		crate::supported(&record.valgrind).ok()?;
-		validate_libc_record(&record.libc).ok()?;
-		(dir == std::path::Path::new(&record.valgrind_dir)).then_some(record)
+		self.matches(&record).then_some(record)
 	}
+}
 
-	fn write(&self, path: &std::path::Path) {
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct GuestLibraries {
+	paths: Vec<String>,
+	libc: String,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl GuestLibraries {
+	fn resolve(
+		helper: &Path,
+		preload: &Path,
+		dir: &Path,
+		cwd: &Path,
+		env: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+	) -> Option<Self> {
+		use object::Object as _;
+		let loader = crate::reuse::glibc_loader(helper).ok()??;
+		let loader = Path::new(&loader);
+		let diagnostic = Command::new(loader)
+			.env_clear()
+			.arg("--list-diagnostics")
+			.output()
+			.ok()?;
+		if !diagnostic.status.success() {
+			return None;
+		}
+		let diagnostic = std::str::from_utf8(&diagnostic.stdout).ok()?;
+		let value = |key| {
+			diagnostic.lines().find_map(|line| {
+				let (name, value) = line.split_once('=')?;
+				(name == key).then_some(value)?.strip_prefix('"')?.strip_suffix('"')
+			})
+		};
+		let version = value("version.version")?;
+		let mut version_parts = version.split('.').map(|part| part.parse::<u32>().ok());
+		// Older glibc also searches legacy CPU-specific paths that the mask cannot disable.
+		if (version_parts.next()??, version_parts.next()??) < (2, 37)
+			|| value("dl_hwcaps_subdirs")? != "x86-64-v4:x86-64-v3:x86-64-v2"
+		{
+			return None;
+		}
+		let mut preloads = vec![dir.join("vgpreload_core-amd64-linux.so")];
+		let tool_preload = dir.join("vgpreload_callgrind-amd64-linux.so");
+		if tool_preload.try_exists().ok()? {
+			preloads.push(tool_preload);
+		}
+		preloads.push(preload.to_owned());
+		let preloads = preloads.iter().map(|path| path.to_str()).collect::<Option<Vec<_>>>()?;
+		if preloads.iter().any(|path| path.contains([' ', ':'])) {
+			return None;
+		}
+		let preload_arg = preloads.join(":");
+		let list = |mask| {
+			let mut command = crate::reuse::library_command(loader, cwd, env);
+			command
+				.args(["--list", "--preload", &preload_arg, "--glibc-hwcaps-mask", mask])
+				.arg(helper);
+			crate::reuse::library_paths(&mut command, cwd).ok()
+		};
+		let paths = list("")?;
+		// Valgrind may expose a lower x86-64 level than the native CPU. Reuse the probe
+		// only when the loader would resolve the same files at each possible level.
+		for mask in ["x86-64-v2", "x86-64-v3:x86-64-v2", "x86-64-v4:x86-64-v3:x86-64-v2"] {
+			if list(mask)? != paths {
+				return None;
+			}
+		}
+		if !preloads.iter().all(|need| paths.iter().any(|path| path == need)) {
+			return None;
+		}
+		let mut libcs = paths
+			.iter()
+			.filter(|path| Path::new(path).file_name().is_some_and(|name| name == "libc.so.6"));
+		let libc = libcs.next()?;
+		if libcs.next().is_some() {
+			return None;
+		}
+		let cache = object::read::ReadCache::new(std::fs::File::open(libc).ok()?);
+		let elf = object::File::parse(&cache).ok()?;
+		let build_id = elf
+			.build_id()
+			.ok()??
+			.iter()
+			.map(|byte| format!("{byte:02x}"))
+			.collect::<String>();
+		Some(Self {
+			paths,
+			libc: format!("glibc {version} (build-id {build_id})"),
+		})
+	}
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl ProbeRecord {
+	fn write(&self, path: &Path) {
 		let bytes = serde_json::to_vec(self).expect("a probe record serializes");
 		let partial = path.with_extension(format!("tmp-{}", std::process::id()));
-		if std::fs::write(&partial, bytes).is_ok() && std::fs::rename(&partial, path).is_err() {
+		if std::fs::write(&partial, bytes)
+			.and_then(|()| std::fs::rename(&partial, path))
+			.is_err()
+		{
 			let _ = std::fs::remove_file(&partial);
 		}
 	}

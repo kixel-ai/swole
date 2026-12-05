@@ -746,45 +746,56 @@ pub(crate) struct Prepared {
 /// The hash of every library `program` loads, each by path and contents, as the dynamic loader
 /// lists them for `env`, which a load the trace cannot see (ld.so's own) would otherwise escape.
 fn libraries(program: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> Result<String, String> {
+	if glibc_loader(program)?.is_none() {
+		return Ok(digest(b"static"));
+	}
+	let mut command = library_command(program, cwd, env);
+	command.env_remove("LD_PRELOAD").env("LD_TRACE_LOADED_OBJECTS", "1");
 	let mut hash = Digest::new();
-	for path in library_paths(program, cwd, env)? {
-		hash.field(path.as_os_str().as_encoded_bytes());
-		let file = hash_file(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+	for path in library_paths(&mut command, cwd)?.into_iter().collect::<BTreeSet<_>>() {
+		hash.field(path.as_bytes());
+		let file = hash_file(Path::new(&path)).map_err(|e| format!("cannot read {path}: {e}"))?;
 		hash.field(file.as_bytes());
 	}
 	Ok(hash.finish())
 }
 
-/// The paths glibc's loader resolves without running the executable.
-pub(crate) fn library_paths(
-	program: &Path,
-	cwd: &Path,
-	env: &BTreeMap<OsString, OsString>,
-) -> Result<BTreeSet<PathBuf>, String> {
+/// The glibc loader named by this executable, if dynamic.
+pub(crate) fn glibc_loader(program: &Path) -> Result<Option<String>, String> {
 	// Only a glibc loader lists instead of running: any other, or none, would run the benchmark.
 	match interpreter(program)? {
-		None => return Ok(BTreeSet::new()),
+		None => Ok(None),
 		Some(loader)
 			if Path::new(&loader)
 				.file_name()
-				.is_some_and(|name| name.as_encoded_bytes().starts_with(b"ld-linux")) => {}
-		Some(loader) => {
-			return Err(format!(
-				"{} runs under {loader}, whose libraries swole cannot list",
-				program.display()
-			));
+				.is_some_and(|name| name.as_encoded_bytes().starts_with(b"ld-linux")) =>
+		{
+			Ok(Some(loader))
 		}
+		Some(loader) => Err(format!(
+			"{} runs under {loader}, whose libraries swole cannot list",
+			program.display()
+		)),
 	}
-	let mut command = Command::new(program);
+}
+
+/// Runs the loader in the directory and environment of the executable it lists.
+pub(crate) fn library_command(program: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> Command {
 	// Where the benchmark runs, which a relative library path of the environment or the executable
 	// resolves against.
+	let mut command = Command::new(program);
 	command
 		.current_dir(cwd)
 		.env_clear()
 		.envs(env)
-		.env_remove("LD_PRELOAD")
-		.env("LD_TRACE_LOADED_OBJECTS", "1")
+		.env_remove("LD_TRACE_LOADED_OBJECTS")
 		.stdin(std::process::Stdio::null());
+	command
+}
+
+/// The paths glibc's loader lists without running the executable.
+pub(crate) fn library_paths(command: &mut Command, cwd: &Path) -> Result<Vec<String>, String> {
+	let program = PathBuf::from(command.get_program());
 	let out = command
 		.output()
 		.map_err(|e| format!("cannot list the libraries of {}: {e}", program.display()))?;
@@ -795,7 +806,7 @@ pub(crate) fn library_paths(
 			out.status
 		));
 	}
-	let mut paths = BTreeSet::new();
+	let mut paths = Vec::new();
 	for line in String::from_utf8_lossy(&out.stdout).lines() {
 		// `name => /path (0x..)`, `/path (0x..)` for the loader, and `name (0x..)` for the vdso,
 		// which the kernel maps.
@@ -810,7 +821,7 @@ pub(crate) fn library_paths(
 		// A relative one, from a relative `RUNPATH` or `LD_LIBRARY_PATH`, is where the benchmark runs;
 		// the vdso's name has no directory.
 		if let Some(path) = target.split(" (0x").next().filter(|path| path.contains('/')) {
-			paths.insert(cwd.join(path));
+			paths.push(cwd.join(path).display().to_string());
 		}
 	}
 	Ok(paths)
@@ -1504,7 +1515,6 @@ fn decode(value: &Value) -> Result<Found, String> {
 			evidence: BTreeMap::new(),
 			cache_partial: false,
 			quota_callers: BTreeMap::new(),
-			stat_callers: BTreeMap::new(),
 			cgroup_callers: BTreeSet::new(),
 			cgroup_stat_callers: BTreeSet::new(),
 			measured: BTreeSet::new(),
@@ -1522,67 +1532,52 @@ mod tests {
 	#[test]
 	fn recognizes_stds_buffer_sizing_but_not_user_metadata() {
 		const CHILD: &str = "SWOLE_TEST_STAT_PROBE_CHILD";
+		const FILE: &str = "/proc/self/cgroup";
 		let test = "reuse::tests::recognizes_stds_buffer_sizing_but_not_user_metadata";
-		if let Some(dir) = std::env::var_os(CHILD) {
-			let read = Path::new(&dir).join("read");
-			let metadata = Path::new(&dir).join("metadata");
-			assert_eq!(std::hint::black_box(std::fs::read(read)).unwrap(), b"fixture");
-			assert_eq!(
-				std::hint::black_box(std::fs::File::open(metadata).unwrap().metadata())
-					.unwrap()
-					.len(),
-				7
-			);
+		if let Ok(mode) = std::env::var(CHILD) {
+			match mode.as_str() {
+				"read" => {
+					std::hint::black_box(std::fs::read(FILE).unwrap());
+				}
+				"metadata" => {
+					std::hint::black_box(std::fs::File::open(FILE).unwrap().metadata().unwrap());
+				}
+				_ => panic!("unknown stat canary mode {mode:?}"),
+			}
 			return;
 		}
-		let dir = crate::cargo::Scratch::create().unwrap();
-		let write = |name| std::fs::write(dir.0.join(name), b"fixture").unwrap();
-		write("read");
-		write("metadata");
 		let exe = std::env::current_exe().unwrap();
-		let preload = crate::preload::sim().unwrap();
-		let mut valgrind = crate::valgrind(crate::Dump::Function).unwrap();
-		let out = valgrind
-			.arg("--callgrind-out-file=/dev/null")
-			.arg(&exe)
-			.args(["--exact", test])
-			.env(CHILD, &dir.0)
-			.env(crate::inputs::DIR, &dir.0)
-			.env("LD_PRELOAD", preload)
-			.output()
-			.unwrap();
-		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-		let trace = std::fs::read_dir(&dir.0)
-			.unwrap()
-			.map(|entry| entry.unwrap().path())
-			.find(|path| path.file_name().unwrap().as_encoded_bytes().starts_with(b"inputs."))
-			.expect("the Valgrind guest wrote an input trace");
-		let pid = trace.extension().unwrap().to_str().unwrap();
-		let sidecar = std::fs::read_to_string(dir.0.join(format!("cache.{pid}"))).unwrap();
-		let mut read = inputs::Trace::default();
-		read.parse(&std::fs::read_to_string(trace).unwrap(), Some(&sidecar))
-			.unwrap();
 		let sizing = RustProbe::load(&exe, |name| name == "std::fs::read::inner")
 			.expect("std renamed or inlined its read buffer-sizing implementation");
-		let from = |file: &str| {
-			let path = dir.0.join(file);
-			let (_, stacks) = read
-				.stat_callers
-				.iter()
-				.find(|(line, _)| entry(line).path == path.to_str().unwrap())
-				.unwrap_or_else(|| panic!("no stat recorded for {}", path.display()));
-			stacks
-				.iter()
-				.all(|stack| stack.as_deref().is_some_and(|stack| sizing.contains(stack)))
-		};
-		assert!(
-			from("read"),
-			"std read did not use the recognized buffer-sizing implementation"
-		);
-		assert!(
-			!from("metadata"),
-			"the user metadata call looked like std buffer sizing"
-		);
+		let preload = crate::preload::sim().unwrap();
+		for (mode, expect_sizing) in [("read", true), ("metadata", false)] {
+			let dir = crate::cargo::Scratch::create().unwrap();
+			let out = crate::valgrind(crate::Dump::Function)
+				.unwrap()
+				.arg("--callgrind-out-file=/dev/null")
+				.arg(&exe)
+				.args(["--exact", test])
+				.env(CHILD, mode)
+				.env(crate::inputs::DIR, &dir.0)
+				.env_remove("SWOLE_ONE_CPU")
+				.env("LD_PRELOAD", &preload)
+				.output()
+				.unwrap();
+			assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+			let trace = std::fs::read_dir(&dir.0)
+				.unwrap()
+				.map(|entry| entry.unwrap().path())
+				.find(|path| path.file_name().unwrap().as_encoded_bytes().starts_with(b"inputs."))
+				.expect("the Valgrind guest wrote an input trace");
+			// The existing quota trace records descriptor-stat stacks for this procfs path.
+			let mut read = inputs::Trace::default();
+			read.parse(&std::fs::read_to_string(trace).unwrap(), None).unwrap();
+			assert!(!read.cgroup_stat_callers.is_empty(), "no descriptor stat for {mode}");
+			for stack in read.cgroup_stat_callers {
+				let stack = stack.expect("the descriptor stat recorded no caller stack");
+				assert_eq!(sizing.contains(&stack), expect_sizing, "wrong caller for {mode}");
+			}
+		}
 	}
 
 	fn entry(line: &str) -> Entry {
@@ -1813,7 +1808,6 @@ mod tests {
 				evidence: BTreeMap::new(),
 				cache_partial: false,
 				quota_callers: BTreeMap::new(),
-				stat_callers: BTreeMap::new(),
 				cgroup_callers: BTreeSet::new(),
 				cgroup_stat_callers: BTreeSet::new(),
 				measured: BTreeSet::new(),
