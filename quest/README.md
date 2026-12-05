@@ -55,4 +55,4 @@ Decided 2026-12-04 (maintainer, [kixel-ai/swole#182](https://github.com/kixel-ai
 
 Decided 2026-12-04 (maintainer, [kixel-ai/swole#193](https://github.com/kixel-ai/swole/pull/193#issuecomment-7416889549)):
 
-- ✅ Ship `swole inspect --native` cycles-only, with line and instruction views, Intel PEBS first in [inspect-native](/quest/m1/inspect-native.md) and AMD after repeated latency-weighted runs in [inspect-native-amd](/quest/m1/inspect-native-amd.md); no miss events in v1 (rejected: shipping with miss events; dropping native inspect).
+- ✅ Ship `swole inspect --native` cycles-only, with line and instruction views, Intel PEBS first in [kixel-ai/swole#210](https://github.com/kixel-ai/swole/issues/210) and AMD after repeated latency-weighted runs in [kixel-ai/swole#211](https://github.com/kixel-ai/swole/issues/211); no miss events in v1 (rejected: shipping with miss events; dropping native inspect).

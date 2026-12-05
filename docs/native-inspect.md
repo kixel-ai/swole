@@ -214,6 +214,8 @@ second is what profile.rs already takes.
   function whose ops dispatch next, as when a callee follows a stalled load. The spike measured
   function shares only for stability, never against ground truth across a call
   ([#196](https://github.com/kixel-ai/swole/issues/196)).
+- **Tracked in:** [#210](https://github.com/kixel-ai/swole/issues/210) (Intel PEBS, refusing AMD)
+  and [#211](https://github.com/kixel-ai/swole/issues/211) (AMD IBS, latency-weighted).
 - **Leave out:** miss-event views until a consumer needs them. On Intel they would be cheap
   through the generic events, while on AMD they need IBS decoding plus a per-family table for
   the data source.
