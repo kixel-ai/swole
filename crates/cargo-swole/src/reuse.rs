@@ -1556,7 +1556,8 @@ mod tests {
 				.unwrap()
 				.arg("--callgrind-out-file=/dev/null")
 				.arg(&exe)
-				.args(["--exact", test])
+				// libtest checks the cgroup quota to choose its default thread count.
+				.args(["--exact", test, "--test-threads=1"])
 				.env(CHILD, mode)
 				.env(crate::inputs::DIR, &dir.0)
 				.env_remove("SWOLE_ONE_CPU")
