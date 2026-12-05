@@ -481,7 +481,27 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	let wall_to_own = benchmark("wall_to_own");
 	std::fs::write(repo.join("selected"), format!("{work}\n{wall_to_own}\n")).unwrap();
 	let selected = ["--benchmarks", "selected"];
-	let (base_metrics, base_report, _) = run(&selected);
+	let (base_metrics, base_report, out) = run(&selected);
+	// On a host that samples precise cycles, a standalone run names each benchmark's hottest
+	// functions, `work`'s spin leading, inlined though it is.
+	if String::from_utf8_lossy(&out.stderr).contains("swole: sampling each benchmark with cycles:pp") {
+		let table = String::from_utf8(out.stdout).unwrap();
+		let (_, hottest) = table
+			.split_once("\nHottest functions")
+			.unwrap_or_else(|| panic!("{table}"));
+		let first = hottest
+			.lines()
+			.find(|line| line.starts_with(&format!("| {work} |")))
+			.unwrap_or_else(|| panic!("{table}"));
+		assert!(first.starts_with(&format!("| {work} | spin::spin |")), "{table}");
+		let functions = &base_report["benchmarks"][&work]["functions"];
+		assert!(functions.get("base").is_none(), "{functions}");
+		assert_eq!(functions["head"]["event"], "cycles:pp", "{functions}");
+		assert_eq!(
+			functions["head"]["functions"][0]["function"], "spin::spin",
+			"{functions}"
+		);
+	}
 	// The working tree spins twice as long in `work`, and trades `gone` for `new`.
 	std::fs::write(
 		repo.join("benches/spin.rs"),

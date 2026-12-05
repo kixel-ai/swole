@@ -198,8 +198,7 @@ second is what profile.rs already takes.
 
 - **Reuse:** profile.rs's per-CPU `cycles:pp` sampling, the harness's start and stop around its
   clock, and the resolver that already walks inlined frames
-  ([Profile hot functions on standalone bench runs](/quest/m1/agent-profiling/bench-standalone-profile.md)
-  reuses the same path).
+  (standalone `bench`'s [hot functions](/README.md#functions) reuse the same path).
 - **Add:**
   - roll samples up by line as well as by function;
   - an annotated `objdump` of the hottest functions with sample shares, like `inspect`'s
