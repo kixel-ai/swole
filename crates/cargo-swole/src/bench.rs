@@ -383,6 +383,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	let mut times = BTreeMap::new();
 	// Each benchmark's other measures, by side: the base's, then the head's.
 	let mut details: [BTreeMap<String, Vec<Measure>>; 2] = Default::default();
+	let mut alloc_profiles: [BTreeMap<String, crate::heap::Profile>; 2] = Default::default();
 	// The size of the code each benchmark's executable holds, by side, which `--report` records.
 	let mut texts: [BTreeMap<String, u64>; 2] = Default::default();
 	let mut sizes: [crate::inspect::Texts; 2] = Default::default();
@@ -616,14 +617,16 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 					}
 				};
 				if let Some(heap) = &heap
-					&& let crate::heap::Allocs::Counted(allocs) = crate::heap::measure(
+					&& let crate::heap::Allocs::Counted {
+						measures: allocs,
+						profile,
+					} = crate::heap::measure(
 						job,
 						crate::heap::Pass {
 							library: heap,
 							padded: false,
-							linked: false,
+							valgrind: false,
 							cpus: cpus.as_deref().or(perf.map(|perf| &perf.pmu.cpus[..])),
-							one_cpu: false,
 						},
 						declared[i],
 						&dir.join(side.name()),
@@ -632,6 +635,9 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 					.allocs
 				{
 					measures.extend(allocs);
+					if let Some(profile) = profile {
+						alloc_profiles[i].insert(name.clone(), profile);
+					}
 				}
 				if let Some(used) = &used[i] {
 					let left_out = perf::Usage::left_out(used);
@@ -678,6 +684,9 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 				threaded.remove(&name);
 				every.remove(&name);
 				for side in &mut details {
+					side.remove(&name);
+				}
+				for side in &mut alloc_profiles {
 					side.remove(&name);
 				}
 				changes.remove(&name);
@@ -941,12 +950,17 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		eprintln!("swole: wrote {}", out.display());
 	}
 	if let Some(path) = &options.report {
+		let functions = functions(&profiles, &hot);
+		let profiles = BenchProfiles {
+			functions: &functions,
+			allocations: &alloc_profiles,
+		};
 		report(
 			&times,
 			&details,
 			&texts,
 			&seen,
-			&functions(&profiles, &hot),
+			profiles,
 			[(&base_host, &base_native), (&head_host, &head_native)],
 			sha,
 		)
@@ -2165,8 +2179,7 @@ fn report(
 	texts: &[BTreeMap<String, u64>; 2],
 	// Whether another thread ran beside each benchmark, where that is known.
 	seen: &BTreeMap<String, bool>,
-	// Each profiled benchmark's functions, as [`functions`] writes them.
-	functions: &BTreeMap<String, serde_json::Value>,
+	profiles: BenchProfiles<'_>,
 	// Each side's fingerprint and the host that describes it.
 	[(base_host, base_native), (head_host, head_native)]: [(&str, &Native); 2],
 	base: Option<&str>,
@@ -2175,21 +2188,28 @@ fn report(
 	for (name, timed) in times {
 		let mut entry = serde_json::Map::new();
 		let mut timers = serde_json::Map::new();
+		let mut allocations = serde_json::Map::new();
 		for (i, (side, time)) in [("base", timed.base()), ("head", timed.head())].into_iter().enumerate() {
 			let Some(time) = time else { continue };
 			let mut measures = vec![Measure::new("time", time.nanos, UNIT)];
 			measures.extend(details[i].get(name).cloned().unwrap_or_default());
+			if let Some(profile) = profiles.allocations[i].get(name) {
+				allocations.insert(side.to_owned(), profile.report());
+			}
 			entry.insert(side.to_owned(), metrics::side(&measures));
 			timers.insert(side.to_owned(), time.timer.name().into());
 		}
 		entry.insert("timers".to_owned(), timers.into());
+		if !allocations.is_empty() {
+			entry.insert("alloc_profile".to_owned(), allocations.into());
+		}
 		if let Some(text) = metrics::text_bytes(texts[0].get(name), texts[1].get(name)) {
 			entry.insert("text_bytes".to_owned(), text);
 		}
 		if let Some(&threaded) = seen.get(name) {
 			entry.insert("threaded".to_owned(), threaded.into());
 		}
-		if let Some(functions) = functions.get(name) {
+		if let Some(functions) = profiles.functions.get(name) {
 			entry.insert("functions".to_owned(), functions.clone());
 		}
 		if let Times::Both { ratio, judged, .. } = timed {
@@ -2228,6 +2248,12 @@ fn report(
 		benchmarks,
 		scaling,
 	)
+}
+
+struct BenchProfiles<'a> {
+	// Each profiled benchmark's functions, as [`functions`] writes them.
+	functions: &'a BTreeMap<String, serde_json::Value>,
+	allocations: &'a [BTreeMap<String, crate::heap::Profile>; 2],
 }
 
 /// Each side's measures with its wall-clock time, which a sweep's scaling fits beside them.
@@ -2704,7 +2730,6 @@ mod tests {
 			owned: Default::default(),
 			scratch: Default::default(),
 			rustflags: Default::default(),
-			valgrind_only: false,
 		};
 		let mut process = Process::spawn(&job, None, None, &dir).unwrap();
 		assert_eq!(process.sample(7).unwrap().nanos, 7);
