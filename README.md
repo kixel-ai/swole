@@ -875,7 +875,9 @@ compares each side's sampled CPU cycles by function: a threaded benchmark can fi
 more cycles, so the functions it names are where its cycles moved, not always its time. On the CPUs its times took, it runs each side once more, in a
 timed process of its own, over a quarter second of calls, sampling `cycles:pp`: precise cycles,
 which the kernel takes with AMD's IBS op or Intel's PEBS, every 250,007 cycles, some 20,000
-times a second, each sample at the instruction its cycles end on. It samples each of those CPUs
+times a second. Intel's samples land on the instruction its cycles end on; AMD's land on the op
+IBS tagged as it dispatched, which tracks the op mix more than where a stall's cycles go
+([#196](https://github.com/kixel-ai/swole/issues/196)). It samples each of those CPUs
 whole and keeps the process's samples alone, since an event each thread inherited would start its
 period afresh with every thread and miss a worker that lives shorter than one. The harness starts
 the sampling as its clock starts and stops it as the clock stops, so setup, steps, and inputs
@@ -1235,6 +1237,11 @@ a watched harness leaves no measured window. It prints:
 - the disassembly of the three hottest functions of the benchmark's own executable, each executed
   instruction with the instructions and cycles it cost and its source line, the hottest 120 when
   more ran.
+
+Valgrind cannot run code paths that need CPU features it lacks, such as AVX-512, and it models
+a fixed cache and branch predictor, so `inspect` cannot show what real hardware does.
+[docs/native-inspect.md](https://github.com/kixel-ai/swole/blob/main/docs/native-inspect.md) records a
+spike that measured precise AMD IBS and Intel PEBS samples for a native mode instead.
 
 With `<base>`, a commit, it profiles `<base>` in compare's worktree too, and instead prints each
 count, symbol size, and `.text` as base → head, the source lines whose cost moved most, and for
