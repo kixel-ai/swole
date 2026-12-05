@@ -196,6 +196,22 @@ at about 3 times as fast at best. Both would count at addresses the host kernel 
 misses would stop repeating across hosts. [docs/sim-backends.md](https://github.com/kixel-ai/swole/blob/main/docs/sim-backends.md) records the
 numbers.
 
+### Hot functions
+
+A `sim` run without `<base>` also prints each benchmark's three hottest functions by self
+estimated cycles, from the Callgrind profiles it already reads (the first run's, marked when the
+benchmark counts more than once), each with its share of the benchmark's estimated cycles and the
+direct caller whose calls cost most, so a suite triages without a `swole inspect` of each
+benchmark. A suite of more than 10 benchmarks prints each one's hottest alone, a line each, and
+`--all-details` all three. `--report` writes each benchmark's ten hottest as `functions`, hottest
+first: each one's `function` and `object`, its `share`, its `self` count of every measure, and up
+to three `callers`, the costliest first, each with how many `calls` it made and their `inclusive`
+instructions and estimated cycles, what the callee and all it called in turn ran, leaving out a
+recursive call of a function already running further up the stack, which the outer call counts. A caller is the
+direct one Callgrind records, such as Rust's allocation shim for `malloc`: the [sites](#sites)
+name where allocations come from in the workspace's own code. Reading them moves no count and no
+fingerprint.
+
 ## Randomness and the clock
 
 A count follows everything before it in the process, down to the allocator's state, so a seed
@@ -346,6 +362,20 @@ standing for what moves it, so its reads only enter its hash, as `std::thread::s
 hash covers theirs. Code that walks `environ` itself, or reaches a file through glibc's own
 internal calls (`getaddrinfo`'s read of `/etc/hosts`, `realpath`'s lookups) or a raw `syscall`,
 escapes the trace, as it escapes the preload's clock.
+
+## CPU features Valgrind hides
+
+Valgrind's CPU lacks features the host's may have: on a recent x86_64 host, ADX, SHA, VAES,
+VPCLMULQDQ, GFNI, and AVX-512. A `sim` run names the ones it hides on stderr as it starts, and
+code that picks a path by one, such as an RSA library's ADX multiply, counts its fallback. A
+harness benchmark whose args check one lists natively and not under Valgrind, so `sim` lists
+each harness target under the Valgrind it counts under too, and counts what that lists. A
+benchmark only the host lists is skipped, named on stderr with the features Valgrind hides; one
+`--benchmarks` names fails the run, unless `--allow-missing`, which skips it with the same
+warning. A `sim` report holds both as `hidden_cpu_features` and `skipped_by_valgrind`. A
+benchmark only Valgrind lists, such as such a feature's fallback, is counted, without
+[allocations](#allocations), whose pass runs natively, and says so. `swole inspect` lists the
+same way.
 
 ## Fingerprints
 
@@ -983,8 +1013,16 @@ an allocation of its new size and a free of the old block. No other pass loads t
 its hooks' instructions are in no count, cycle, or time. Beside `quick` and `sim`, the pass runs
 under the [preload](#randomness-and-the-clock)'s randomness and clock and a padded launch, as
 their counts do; beside `bench`, under the host's, as its times do. On macOS, `bench` inserts an
-interposer of libSystem's allocator with `DYLD_INSERT_LIBRARIES`; elsewhere but x86_64 Linux, a
-run has no allocation counts, and says so.
+interposer of libSystem's allocator with `DYLD_INSERT_LIBRARIES`. On x86_64 Windows, `bench` starts
+the pass's process suspended and injects a library, with a thread of its own that calls
+`LoadLibraryW`, that rewrites the `HeapAlloc`, `HeapReAlloc`, and `HeapFree` entries of every
+module's import and delay-load tables, kernel32's or an API set's, and of every module the process
+loads later as the loader reports it, which Rust's allocator and the C runtime's `malloc` reach; a
+library that does not load fails the pass. A heap call that passes through none of those entries,
+as `LocalAlloc` or a direct call of ntdll's `RtlAllocateHeap` does, goes uncounted, and a private
+heap's `HeapDestroy` frees none of its blocks from the counts. The library also counts each thread
+that starts once it loaded, so a thread a call starts and joins still marks it, while the injecting
+thread, there before it loaded, does not. Elsewhere, a run has no allocation counts, and says so.
 
 A call no other thread ran beside, as the harness [watches](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#how-it-runs),
 counts exactly, the same on every run, but for one whose allocations follow an input the host
@@ -1002,7 +1040,9 @@ A benchmark whose global allocator never reaches glibc's `malloc`, as a `#[globa
 that maps memory of its own or a static allocator that defines `malloc` in the executable does,
 has no allocation counts rather than counts of none: the harness first allocates through the
 global allocator under the interposer and, when it sees nothing, says so, and swole names the
-benchmark on stderr. A static executable, which loads no interposer, fails the pass.
+benchmark on stderr. A static executable, which loads no interposer, fails the pass. On Windows,
+Rust's allocator asks the heap for room to align a block past 16 bytes itself, so such a block's
+`alloc_bytes` exceeds its layout's size.
 
 `--out` holds the five as `alloc_count (<fingerprint>+<interposer>)` and the rest, the mode's
 fingerprint followed by a hash of the interposer that counted them, since a change to how it
@@ -1029,14 +1069,13 @@ glibc, and Rust's standard library, whose generic helpers count as the code that
 the function it called toward the allocator: `` `a::fill` → `<alloc::raw_vec::RawVec<u64>>::grow_one` ``.
 A `#[global_allocator]`'s own code, under Rust's allocation shim, counts as the allocator's. A call
 one allocating function makes to another, as `realloc` of no block makes to `malloc`, is the outer
-call's allocation. A direct call from glibc's `realloc` to its `free` identifies a resize to zero,
-which only releases the old block.
-`--report` writes the sites that partition each side's exact `alloc_count` under `alloc_sites`,
-the most allocations first (`function`, `calling`, `allocations`). If a call fails to allocate,
-or the exact counts otherwise differ, swole warns on stderr and writes the Callgrind sites to
-`unmatched_alloc_sites` with `callgrind_calls`, `alloc_count`, and their absolute difference
-`unmatched_calls`. Sampled benchmarks record the first Callgrind run's sites there with
-`sampled: true`, alongside the median heap-pass count. A
+call's allocation, so the sites partition the allocations as the allocation pass counts them. A
+direct call from glibc's `realloc` to its `free` identifies a resize to zero, which only releases
+the old block. For a call no other thread ran beside, a benchmark whose sites do not add up to its
+`alloc_count`, as one whose allocation failed, which Callgrind sees as a call and the pass does not
+count, names no sites, and swole says so on stderr with both counts; its counts stand. A sampled
+benchmark's sites are its first run's. `--report` writes every site of each side under the
+benchmark's `alloc_sites`, the most allocations first (`function`, `calling`, `allocations`), and a
 `<base>` compare prints, below the functions behind each change, the three to five sites whose
 allocations moved a benchmark's most its way, as it picks [functions](#compare). Sites count calls,
 not bytes, since Callgrind sees no call's arguments.
@@ -1274,7 +1313,8 @@ fingerprint and its inputs, the base's commit when there is one, and for each be
 side's measures by name, each a `value` and a `unit` (a call's share, for `bench`), and for one
 counted several times, the `lower` and `upper` of its samples, for `sim` every
 [simulated event](#simulated-cycles) and the estimated cycles, whether
-another thread ran beside it, the `text_bytes` of the executable it ran in by side, for `quick`
+another thread ran beside it, the `text_bytes` of the executable it ran in by side, for a `sim`
+run without `<base>` each benchmark's [hot functions](#hot-functions) as `functions`, for `quick`
 compares each measure's learned [noise floors](#noise-floors) as `noise`. In a `bench` report,
 each side's `time` is the duration it measured. The benchmark's `timers` object has `"wall"` or
 `"own"` for each measured side. Use `change` for the timing comparison and its raw 95% interval,
@@ -1300,6 +1340,9 @@ In a paired `bench` report, `fingerprint` and `host` describe the working tree's
 When the base's build fingerprint differs, the report adds `base_fingerprint` and `base_host`.
 If the working tree builds no selected benchmarks, `fingerprint` and `host` describe the base.
 Each sweep's complexity class is under `scaling`, as [Scaling](#scaling) says.
+A `sim` report also holds `hidden_cpu_features`, the host's CPU features Valgrind hides, and
+`skipped_by_valgrind`, the benchmarks either side lists natively alone, as
+[CPU features Valgrind hides](#cpu-features-valgrind-hides) says.
 
 `schema_version` is 1, and moves only when a field it holds changes meaning or goes away: a
 reader that knows its version reads every field it knows the same way, and ignores one it does

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/kixel-ai/swole/compare/swole-v0.1.1...swole-v0.1.2) - 2026-12-05
+
+### Added
+
+- *(bench)* count heap allocations on Windows through an injected DLL ([#194](https://github.com/kixel-ai/swole/pull/194))
+
+### Fixed
+
+- *(windows)* enumerate the process's own threads, not the host's ([#195](https://github.com/kixel-ai/swole/pull/195))
+
 ## [0.1.1](https://github.com/kixel-ai/swole/compare/swole-v0.1.0...swole-v0.1.1) - 2026-12-04
 
 ### Added

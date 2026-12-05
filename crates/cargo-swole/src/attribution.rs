@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use crate::Counts;
 use crate::callgrind::{Costs, Function, Functions};
-use crate::sites::{Site, Sites};
+use crate::sites::Site;
 
 /// The most functions shown for one measure of one benchmark.
 const MOST: usize = 5;
@@ -85,13 +85,11 @@ pub fn table(before: &Counts, after: &Counts, names: &[String]) -> String {
 pub fn sites(before: &Counts, after: &Counts, names: &[String]) -> String {
 	let mut out = String::new();
 	for name in names {
-		let (Some((base, base_sampled)), Some((head, head_sampled))) =
-			(comparison_sites(before, name), comparison_sites(after, name))
-		else {
+		let (Some(base), Some(head)) = (before.sites.get(name), after.sites.get(name)) else {
 			continue;
 		};
 		let shown = name.replace('|', "\\|");
-		let shown = if base_sampled || head_sampled {
+		let shown = if allocations_sampled(before, name) || allocations_sampled(after, name) {
 			format!("{shown} (first run)")
 		} else {
 			shown
@@ -107,7 +105,7 @@ pub fn sites(before: &Counts, after: &Counts, names: &[String]) -> String {
 				out.push_str(
 					"\nSites behind each allocation change, each the first function on the allocation's stack in the \
 					 workspace's own crates, else outside the allocator and Rust's standard library, and what it \
-					 called, up to five for each benchmark. Sampled rows show first-run allocation calls:\n\n\
+					 called, up to five for each benchmark:\n\n\
 					 | benchmark | site | base | head | change (of benchmark) |\n\
 					 |---|---|---:|---:|---:|\n",
 				);
@@ -150,9 +148,7 @@ pub fn report(before: &Counts, after: &Counts, name: &str) -> Value {
 			}),
 		);
 	}
-	if let (Some((base, base_sampled)), Some((head, head_sampled))) =
-		(comparison_sites(before, name), comparison_sites(after, name))
-	{
+	if let (Some(base), Some(head)) = (before.sites.get(name), after.sites.get(name)) {
 		let rows = changes(base, head, |site, _, _, _| {
 			json!({
 				"function": site.function,
@@ -164,7 +160,7 @@ pub fn report(before: &Counts, after: &Counts, name: &str) -> Value {
 		report.insert(
 			"alloc_sites".to_owned(),
 			json!({
-				"sampled": base_sampled || head_sampled,
+				"sampled": allocations_sampled(before, name) || allocations_sampled(after, name),
 				"changes": rows,
 			}),
 		);
@@ -179,16 +175,12 @@ fn function_costs(functions: &Functions, index: usize) -> BTreeMap<Function, u64
 		.collect()
 }
 
-/// The sites to compare: an exact partition, else a sampled call's first-run candidates.
-fn comparison_sites<'a>(counts: &'a Counts, name: &str) -> Option<(&'a Sites, bool)> {
-	if let Some(sites) = counts.sites.get(name) {
-		return Some((sites, false));
-	}
-	counts
-		.unmatched_sites
-		.get(name)
-		.filter(|unmatched| unmatched.sampled)
-		.map(|unmatched| (&unmatched.sites, true))
+fn allocations_sampled(counts: &Counts, name: &str) -> bool {
+	counts.details.get(name).is_some_and(|details| {
+		details
+			.iter()
+			.any(|measure| measure.name == "alloc_count" && measure.spread.is_some())
+	})
 }
 
 /// What a row of a table names, among every one either side has.
@@ -356,9 +348,10 @@ mod tests {
 			env: BTreeMap::new(),
 			files: BTreeMap::new(),
 			functions: BTreeMap::from([("bench".to_owned(), functions(costs))]),
+			callers: BTreeMap::new(),
 			sites: BTreeMap::new(),
-			unmatched_sites: BTreeMap::new(),
 			alloc_profiles: BTreeMap::new(),
+			skipped: Default::default(),
 		};
 		(counter(base), counter(head))
 	}
@@ -469,33 +462,13 @@ mod tests {
 		);
 		assert!(!table.contains("a::fill"), "{table}");
 		// The sites of a sampled benchmark's are its first run's.
-		let sampled = crate::sites::Unmatched {
-			sites: after.sites.remove("bench").unwrap(),
-			callgrind_calls: 14,
-			alloc_count: 10,
-			sampled: true,
-		};
-		after.unmatched_sites.insert("bench".to_owned(), sampled);
-		let table = sites(&before, &after, &every(&before));
-		assert!(
-			table.contains("| bench (first run) | `a::keep` → `new` | 2 | 5 |"),
-			"{table}"
-		);
-		// Bisect's report compares the same sites and marks them sampled.
-		let json = report(&before, &after, "bench");
-		assert_eq!(json["alloc_sites"]["sampled"], true, "{json}");
-		assert!(
-			json["alloc_sites"]["changes"]
-				.as_array()
-				.unwrap()
-				.iter()
-				.any(|row| row["function"] == "a::keep" && row["base"] == 2 && row["head"] == 5),
-			"{json}"
-		);
-		// Unchanged, or failed to reconcile on either side, prints nothing.
+		let mut sampled = crate::Measure::new("alloc_count", 10.0, "allocations");
+		sampled.spread = Some((9.0, 11.0));
+		after.details.insert("bench".to_owned(), vec![sampled]);
+		assert!(sites(&before, &after, &every(&before)).contains("| bench (first run) |"));
+		// Unchanged, or found on one side alone, prints nothing.
 		assert_eq!(sites(&before, &before, &every(&before)), "");
-		after.unmatched_sites.get_mut("bench").unwrap().sampled = false;
+		after.sites.clear();
 		assert_eq!(sites(&before, &after, &every(&before)), "");
-		assert!(report(&before, &after, "bench").get("alloc_sites").is_none());
 	}
 }

@@ -397,14 +397,10 @@ pub fn report(
 			entry.insert("head".to_owned(), head);
 		}
 		let mut sites = Map::new();
-		let mut unmatched = Map::new();
 		let mut profiles = Map::new();
 		for (side, counts) in base.map(|base| ("base", base)).into_iter().chain([("head", counts)]) {
 			if let Some(found) = counts.sites.get(name) {
 				sites.insert(side.to_owned(), crate::sites::report(found));
-			}
-			if let Some(found) = counts.unmatched_sites.get(name) {
-				unmatched.insert(side.to_owned(), found.report());
 			}
 			if let Some(profile) = counts.alloc_profiles.get(name) {
 				profiles.insert(side.to_owned(), profile.report());
@@ -412,9 +408,6 @@ pub fn report(
 		}
 		if !sites.is_empty() {
 			entry.insert("alloc_sites".to_owned(), Value::Object(sites));
-		}
-		if !unmatched.is_empty() {
-			entry.insert("unmatched_alloc_sites".to_owned(), Value::Object(unmatched));
 		}
 		if !profiles.is_empty() {
 			entry.insert("alloc_profile".to_owned(), Value::Object(profiles));
@@ -426,6 +419,10 @@ pub fn report(
 		if let Some(text) = text_bytes(base.and_then(|base| base.text.get(name)), counts.text.get(name)) {
 			entry.insert("text_bytes".to_owned(), text);
 		}
+		// A standalone run's own triage; a comparison's attribution names what moved instead.
+		if let Some(hot) = crate::hot::report(counts, name).filter(|_| base.is_none()) {
+			entry.insert("functions".to_owned(), hot);
+		}
 		// Known only where a side saw another thread, or every side watched: a count sampled but
 		// never seen threaded is one swole could not watch.
 		let threaded = counts.threaded.contains(name) || base.is_some_and(|base| base.threaded.contains(name));
@@ -436,14 +433,30 @@ pub fn report(
 		benchmarks.insert(name.clone(), entry);
 	}
 	let scaling = crate::scaling::report(base.map(Counts::shown).as_ref(), &counts.shown());
-	let base = sha.map(|commit| ReportBase { commit, host: None });
-	Report::new(
+	let base_sha = sha.map(|commit| ReportBase { commit, host: None });
+	let mut report = Report::new(
 		counter.mode(),
 		(&counts.fingerprint, &counts.host),
-		base,
+		base_sha,
 		benchmarks,
 		scaling,
-	)
+	);
+	if counter.mode() == crate::Mode::Sim {
+		valgrind_hid(&mut report, counter, counts, base);
+	}
+	report
+}
+
+/// What Valgrind hid from a `sim` run into its `report`: the host's CPU features its CPU lacks,
+/// and the benchmarks either side lists natively alone, which no count has.
+fn valgrind_hid(report: &mut Report, counter: &Counter, head: &Counts, base: Option<&Counts>) {
+	let skipped: BTreeSet<&String> = head
+		.skipped
+		.iter()
+		.chain(base.into_iter().flat_map(|base| &base.skipped))
+		.collect();
+	report.0["hidden_cpu_features"] = json!(counter.hidden_cpu_features());
+	report.0["skipped_by_valgrind"] = json!(skipped);
 }
 
 /// The size in bytes of the `.text` of the executable a benchmark ran on each side, as a report
@@ -732,7 +745,7 @@ pub fn headline(header: &str, align: &str, mut rows: Vec<Row>) -> (String, Vec<(
 
 /// How many benchmarks a suite may hold for its details to print every one's: a larger one's
 /// print only those whose headline moved.
-const SMALL: usize = 10;
+pub(crate) const SMALL: usize = 10;
 
 /// Which benchmarks a details table prints, in the order the headline's table shows them, and
 /// whether every row of each or only those that moved.
@@ -981,13 +994,14 @@ mod tests {
 				.map(|(name, ir)| ((*name).to_owned(), details(*ir)))
 				.collect(),
 			functions: Default::default(),
+			callers: Default::default(),
 			sites: Default::default(),
-			unmatched_sites: Default::default(),
 			alloc_profiles: Default::default(),
 			throughput: Default::default(),
 			text: Default::default(),
 			env: Default::default(),
 			files: Default::default(),
+			skipped: Default::default(),
 		}
 	}
 

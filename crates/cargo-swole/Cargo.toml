@@ -11,7 +11,7 @@ categories = ["development-tools::cargo-plugins", "development-tools::profiling"
 
 # These sources belong to the preloaded libraries that build.rs compiles separately.
 [package.metadata.cargo-shear]
-ignored-paths = ["allocs.rs", "interpose.rs", "preload.rs", "test_shim.rs", "trace.rs"]
+ignored-paths = ["allocs.rs", "inject.rs", "interpose.rs", "preload.rs", "test_shim.rs", "trace.rs"]
 
 # One program under two names: `swole` on its own, and `cargo swole` as Cargo runs a subcommand.
 [[bin]]
@@ -40,7 +40,12 @@ ureq = { version = "3.5.2", default-features = false }
 windows-sys = { version = "0.101.0", features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
     "Win32_System_SystemServices",
+    "Win32_System_Threading",
     "Win32_UI_Shell",
 ] }
 

@@ -19,5 +19,4 @@ Implementation guidance:
 
 ## Related
 
-- [Emit hot functions and callers in standalone sim reports](/quest/m1/agent-profiling/sim-hot-functions.md) - displays findings alongside top hot functions
 - [Summarize syscalls per benchmark via tracefs in bench](/quest/m1/agent-profiling/bench-syscall-summary.md) - feeds unexpected syscall storms into findings
