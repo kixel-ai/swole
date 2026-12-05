@@ -39,9 +39,12 @@ const FREE: [&str; 2] = ["free", "__libc_free"];
 /// The options that have Callgrind name each allocating call by its callers. They move no count,
 /// only how a function's cost is split among its callers, so the fingerprint leaves them out.
 pub fn options() -> impl Iterator<Item = String> {
-	ENTRIES
-		.iter()
-		.map(|entry| format!("--separate-callers{CALLERS}={entry}"))
+	ENTRIES.iter().map(|entry| {
+		// One more for `realloc`, whose first caller may be `reallocarray`, so a resize to zero
+		// through it still names the 40 callers `reallocarray`'s own stack does.
+		let callers = if realloc(entry) { CALLERS + 1 } else { CALLERS };
+		format!("--separate-callers{callers}={entry}")
+	})
 }
 
 /// Whether an edge from glibc's realloc to free is worth checking as a zero-size resize.
@@ -62,7 +65,8 @@ pub fn zero_resize(stack: &[Frame]) -> Option<&[Frame]> {
 		return None;
 	}
 	// glibc's reallocarray passes a checked product to realloc. Attribute the free to
-	// that outer call just as we would attribute a successful reallocation.
+	// that outer call just as we would attribute a successful reallocation; either way the
+	// stack is as deep as that call's own, since `realloc` names one caller more.
 	let start = if callers
 		.first()
 		.is_some_and(|frame| frame.system && matches!(frame.name.as_str(), "reallocarray" | "__libc_reallocarray"))
@@ -71,7 +75,7 @@ pub fn zero_resize(stack: &[Frame]) -> Option<&[Frame]> {
 	} else {
 		1
 	};
-	Some(&stack[start..stack.len().min(start + CALLERS + 1)])
+	Some(&stack[start..])
 }
 
 /// A function on an allocating call's stack.
@@ -284,6 +288,31 @@ fn crates(name: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn names_a_resize_to_zero_by_its_outer_calls_whole_stack() {
+		let callers = |n: usize| (0..n).map(|i| Frame::new(&format!("a::f{i}"), "bench"));
+		let libc = |name: &str| Frame::new(name, "libc.so.6");
+		let option = |entry: &str| options().find(|option| option.ends_with(&format!("={entry}"))).unwrap();
+		// At the depth limit, `realloc` names every caller of its own call as deep as `malloc` does,
+		// and every caller of `reallocarray`'s beside it.
+		assert_eq!(option("realloc"), format!("--separate-callers{}=realloc", CALLERS + 1));
+		assert_eq!(
+			option("reallocarray"),
+			format!("--separate-callers{CALLERS}=reallocarray")
+		);
+		let direct: Vec<Frame> = [libc("free"), libc("realloc")]
+			.into_iter()
+			.chain(callers(CALLERS + 1))
+			.collect();
+		assert_eq!(zero_resize(&direct).unwrap(), &direct[1..]);
+		let outer: Vec<Frame> = [libc("free"), libc("realloc"), libc("reallocarray")]
+			.into_iter()
+			.chain(callers(CALLERS))
+			.collect();
+		assert_eq!(zero_resize(&outer).unwrap().len(), CALLERS + 1);
+		assert_eq!(zero_resize(&outer).unwrap()[0], libc("reallocarray"));
+	}
 
 	#[test]
 	fn checks_sites_against_the_allocation_pass() {
