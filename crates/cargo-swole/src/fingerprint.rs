@@ -578,7 +578,7 @@ pub fn cpu() -> String {
 					// The initial APIC ID.
 					1 => r.ebx &= 0x00ff_ffff,
 					// The x2APIC ID.
-					0xb | 0x1f => r.edx = 0,
+					0xb | 0x1f | 0x8000_0026 => r.edx = 0,
 					// A hybrid CPU's core type.
 					0x1a => r.eax = 0,
 					// AMD's extended APIC ID and its core and node IDs.
