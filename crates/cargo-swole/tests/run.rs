@@ -3048,7 +3048,7 @@ fn main() { swole::main(); }
 			.arg("sim")
 			.current_dir(repo)
 			.env("XDG_CACHE_HOME", cache)
-			.env("CARGO_TARGET_DIR", repo.join("target"))
+			.env("CARGO_TARGET_DIR", "target")
 			.env("CARGO_NET_OFFLINE", "true")
 			.env_remove("GITHUB_STEP_SUMMARY")
 			.env_remove("GLIBC_TUNABLES")

@@ -199,6 +199,12 @@ impl Cache {
 			});
 		}
 		let skipped = discovered.under_valgrind()?;
+		// Check the build before measurement makes target/swole for its own scratch files.
+		// With --target-dir elsewhere, that first mkdir can change a source directory's ctime.
+		self.sources = self
+			.sources
+			.take()
+			.filter(|inputs| unsettled(&self.roots, inputs, self.started, false).is_none());
 		let prepared = Prepared {
 			dir: dir.to_owned(),
 			jobs: discovered.jobs(),
@@ -761,7 +767,6 @@ impl Cache {
 		if inputs
 			.iter()
 			.any(|input| self.build_input(input).as_deref() != Some(&input.seen))
-			|| unsettled(&self.roots, &inputs, self.started, false).is_some()
 		{
 			return Ok(());
 		}

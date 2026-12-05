@@ -252,7 +252,11 @@ impl Request {
 	/// The pre-build request of a sim invocation in its own checkout.
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	pub(crate) fn sim(cwd: &Path, args: &[String], target: &Path) -> Result<Option<Self>, String> {
-		Self::at(cwd, args, false, true, Some(target))
+		let target_text = target.to_str().ok_or("the sim target directory is not UTF-8")?;
+		// Compare retargets its base to a private directory. Both sides identify the effective
+		// directory by the same placeholder regardless of how it was selected.
+		let args = crate::compare::retarget(args, target_text);
+		Self::at(cwd, &args, false, true, Some(target))
 	}
 
 	/// Keys the build configuration without sending its argument or environment values.

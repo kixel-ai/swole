@@ -344,7 +344,7 @@ fn neither(base: &str, before: &Selection, after: &Selection) -> Result<(), Stri
 }
 
 /// Cargo `args` building into `target`, in place of any `--target-dir` they name.
-fn retarget(args: &[String], target: &str) -> Vec<String> {
+pub(crate) fn retarget(args: &[String], target: &str) -> Vec<String> {
 	let mut out = Vec::with_capacity(args.len() + 1);
 	let mut args = args.iter();
 	while let Some(arg) = args.next() {
