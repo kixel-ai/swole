@@ -51,6 +51,8 @@ mod fingerprint;
 mod heap;
 mod inputs;
 mod inspect;
+#[cfg(unix)]
+mod mbx;
 mod metrics;
 mod noise;
 #[cfg_attr(
@@ -275,9 +277,13 @@ fn cli(args: &[String]) -> Result<(), String> {
 				Some((dashes, cargo)) if dashes == "--" => cargo,
 				Some(_) => return Err(USAGE.to_owned()),
 			};
+			// Resolved, so Cargo reads its config from the parents swole checks for a runner, and on
+			// Windows without the verbatim `\\?\` prefix.
 			let dir = Path::new(".")
 				.canonicalize()
 				.map_err(|e| format!("cannot resolve the working directory: {e}"))?;
+			#[cfg(windows)]
+			let dir = windows::ordinary(&dir)?;
 			let names = cargo::names(&dir, &cargo::Build { args: cargo })?;
 			// A listing that finds none fails as a run that measures none does.
 			if names.is_empty() {
@@ -587,8 +593,7 @@ impl Launch {
 						std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::PermissionDenied
 					) =>
 				{
-					std::fs::copy(&target, &launch.path)
-						.map_err(|e| format!("cannot copy {} to {}: {e}", target.display(), launch.path.display()))?;
+					copy(&target, &launch.path)?;
 				}
 				Err(e) => {
 					return Err(format!(
@@ -614,6 +619,30 @@ impl Drop for Launch {
 		let _ = std::fs::remove_file(&self.path);
 		let _ = std::fs::remove_dir(&self.dir);
 	}
+}
+
+/// Copies the executable `from` to `to` with a `cp` of its own: were swole to hold the copy's
+/// writable descriptor, a process another of swole's threads forked meanwhile would keep it until
+/// that process execs, failing any exec of the copy with `ETXTBSY`.
+#[cfg(unix)]
+pub(crate) fn copy(from: &Path, to: &Path) -> Result<(), String> {
+	let out = Command::new("cp")
+		.arg("--")
+		.arg(from)
+		.arg(to)
+		.stdin(std::process::Stdio::null())
+		.output()
+		.map_err(|e| format!("cannot run cp: {e}"))?;
+	if !out.status.success() {
+		return Err(format!(
+			"cannot copy {} to {} ({}): {}",
+			from.display(),
+			to.display(),
+			out.status,
+			String::from_utf8_lossy(&out.stderr).trim()
+		));
+	}
+	Ok(())
 }
 
 /// Fails when `/tmp` is mounted `noexec`, where no executable [`Launch`] places there can run.
@@ -2282,6 +2311,22 @@ fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str, cpu: usize) ->
 	Ok(measured)
 }
 
+/// Writes an executable script at `path` from a child process, so this process never holds a
+/// writable descriptor to it: a process another test thread forks meanwhile would keep one until
+/// it execs, and running the script then fails with `ETXTBSY`.
+#[cfg(all(test, unix))]
+fn script(path: &Path, text: &str) {
+	use std::io::Write;
+	let mut child = Command::new("sh")
+		.args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+		.arg(path)
+		.stdin(std::process::Stdio::piped())
+		.spawn()
+		.unwrap();
+	child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+	assert!(child.wait().unwrap().success(), "cannot write {}", path.display());
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -2415,7 +2460,6 @@ mod tests {
 	#[test]
 	#[cfg(unix)]
 	fn launches_every_executable_through_one_length_of_path() {
-		use std::os::unix::fs::PermissionsExt;
 		let root = std::env::temp_dir().join(format!("swole-launch-test-{}", std::process::id()));
 		let short = root.join("a");
 		let long = root.join("a/much/longer/checkout/target/release/deps");
@@ -2423,8 +2467,7 @@ mod tests {
 		let mut paths = Vec::new();
 		for dir in [&short, &long] {
 			let exe = dir.join("bench");
-			std::fs::write(&exe, "#!/bin/sh\nprintf %s \"$0\"\n").unwrap();
-			std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+			script(&exe, "#!/bin/sh\nprintf %s \"$0\"\n");
 			let mut relative = Command::new("./bench");
 			relative.current_dir(dir);
 			let mut searched = Command::new("bench");
@@ -2462,6 +2505,39 @@ mod tests {
 		missing.env("PATH", "/nonexistent");
 		assert!(Launch::new(&missing).is_err());
 		std::fs::remove_dir_all(&root).unwrap();
+	}
+
+	/// Copies made and run while other threads make and run theirs, as parallel `sim` jobs do:
+	/// a copy swole wrote itself beside forking threads would fail such an exec with `ETXTBSY`.
+	#[test]
+	#[cfg(target_os = "linux")]
+	fn runs_copies_made_while_other_threads_fork() {
+		// `true` from a root-owned directory, such as a Nix store's or `/usr/bin`, copies rather than
+		// links under `fs.protected_hardlinks`; one on `/dev/shm` copies across filesystems. Named
+		// `true` still, which a multi-call `true`, such as Nix's coreutils, reads.
+		let dir = Path::new("/dev/shm").join(format!("swole-launch-copy-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let shm = dir.join("true");
+		std::fs::copy(executable(&Command::new("true")).unwrap(), &shm).unwrap();
+		let commands = [Command::new("true"), Command::new(&shm)];
+		std::thread::scope(|scope| {
+			for _ in 0..8 {
+				scope.spawn(|| {
+					for _ in 0..200 {
+						for command in &commands {
+							let launch = Launch::new(command).unwrap();
+							let original = std::fs::canonicalize(executable(command).unwrap()).unwrap();
+							assert_eq!(std::fs::read(&launch.path).unwrap(), std::fs::read(&original).unwrap());
+							assert!(launch.command(command).status().unwrap().success());
+							let dir = launch.dir.clone();
+							drop(launch);
+							assert!(!dir.exists());
+						}
+					}
+				});
+			}
+		});
+		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]
