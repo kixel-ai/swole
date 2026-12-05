@@ -2,7 +2,8 @@
 //! allocation fixtures, a global allocator that bypasses the heap, and a library a benchmark loads
 //! after its process started.
 
-#![cfg(windows)]
+// Only x86_64 MSVC has swole's allocation library (see `heap::library`).
+#![cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 
 use std::path::Path;
 use std::process::{Command, Output};
