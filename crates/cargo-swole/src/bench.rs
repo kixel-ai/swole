@@ -813,6 +813,13 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 				&& let (Some(sampling), Some(perf), Some(preload), Some(head), Times::Head(time)) =
 					(&sampling, perf, &preload, &head, &timed)
 			{
+				// One that times itself is known from its time, so it takes no profiling launch.
+				if time.timer == Timer::Own {
+					eprintln!(
+						"swole: {name} times itself, so its samples could hold work its time leaves out, and name no functions"
+					);
+					break (timed, declared, watched);
+				}
 				let how = Profiling {
 					sampling,
 					cpus: cpus.as_deref().unwrap_or(&perf.pmu.cpus),
