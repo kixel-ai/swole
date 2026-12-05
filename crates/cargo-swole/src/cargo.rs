@@ -312,6 +312,67 @@ pub(crate) fn remap(root: &Path) -> Result<Vec<String>, String> {
 	Ok(flags)
 }
 
+/// `path` as the filesystem resolves it: its longest existing ancestor canonicalized, with the
+/// components past it as they are.
+#[cfg(unix)]
+pub(crate) fn resolve(path: &Path) -> PathBuf {
+	let mut rest = Vec::new();
+	let mut existing = path;
+	loop {
+		if let Ok(canonical) = existing.canonicalize() {
+			return rest.iter().rev().fold(canonical, |path, part| path.join(part));
+		}
+		match (existing.parent(), existing.file_name()) {
+			(Some(parent), Some(name)) => {
+				rest.push(name.to_owned());
+				existing = parent;
+			}
+			_ => return path.to_owned(),
+		}
+	}
+}
+
+/// The Nix linker flag variables (`NIX_LDFLAGS` and its per-target `NIX_LDFLAGS_*`) whose
+/// `-rpath` into the workspace at `root` names no directory, with that rpath dropped. A Nix
+/// shell's setup links every binary with its own `$out/lib`, which lies in the checkout the shell
+/// was entered from and holds nothing, so binaries would move with the checkout's path for
+/// nothing. An rpath that exists stays, and the test cache's checkout scan refuses its binaries.
+#[cfg(unix)]
+pub(crate) fn unused_rpaths(env: &BTreeMap<String, String>, root: &Path) -> Result<BTreeMap<String, String>, String> {
+	let canonical = root
+		.canonicalize()
+		.map_err(|e| format!("cannot resolve {}: {e}", root.display()))?;
+	// The rpath may reach the workspace through a link, such as a target directory's.
+	let unused = |dir: &str| {
+		let dir = Path::new(dir);
+		(dir.starts_with(root) || dir.starts_with(&canonical) || resolve(dir).starts_with(&canonical)) && !dir.exists()
+	};
+	let mut changed = BTreeMap::new();
+	for (name, value) in env {
+		if name != "NIX_LDFLAGS" && !name.starts_with("NIX_LDFLAGS_") {
+			continue;
+		}
+		let mut kept = Vec::new();
+		let mut words = value.split_whitespace();
+		while let Some(word) = words.next() {
+			match word.strip_prefix("-rpath") {
+				Some("") => match words.next() {
+					Some(dir) if unused(dir) => {}
+					Some(dir) => kept.extend([word, dir]),
+					None => kept.push(word),
+				},
+				Some(rest) if rest.strip_prefix('=').is_some_and(unused) => {}
+				_ => kept.push(word),
+			}
+		}
+		let kept = kept.join(" ");
+		if kept.split_whitespace().ne(value.split_whitespace()) {
+			changed.insert(name.clone(), kept);
+		}
+	}
+	Ok(changed)
+}
+
 /// The rustflags a build gives Cargo, around those the environment sets.
 pub(crate) struct Flags {
 	/// Flags before the environment's, which they give way to: rustc takes the last remap that
@@ -403,6 +464,94 @@ fn rustflags_with_probe(
 		flags: without_workspace_remaps(&existing, &flags.fallback),
 		resolved,
 	})
+}
+
+/// Adds `flags` to the rustflags every target of a `cargo test` of `args` in `dir` builds with,
+/// joining whichever source Cargo takes them from without collapsing them into one set, as
+/// [`rustflags`] does for a fingerprint: the environment's, then the configuration's, through a
+/// `--config` Cargo merges or joins with the configured keys rather than one that shadows them.
+///
+/// Returns the `CARGO_ENCODED_RUSTFLAGS` it set, which Cargo also hands each test it launches,
+/// where the caller's own belongs.
+#[cfg(unix)]
+pub(crate) fn add_rustflags(
+	cargo: &mut Command,
+	dir: &Path,
+	args: &[String],
+	env: &BTreeMap<String, String>,
+	flags: &[String],
+) -> Result<Option<String>, String> {
+	let split = |text: &str, sep: char| -> Vec<String> {
+		text.split(sep)
+			.map(|flag| if sep == ' ' { flag.trim() } else { flag })
+			.filter(|flag| !flag.is_empty())
+			.map(str::to_owned)
+			.collect()
+	};
+	let mut set = |existing: Vec<String>| {
+		let value = [existing, flags.to_vec()].concat().join("\x1f");
+		cargo.env("CARGO_ENCODED_RUSTFLAGS", &value);
+		Ok(Some(value))
+	};
+	// Cargo's order: the first of these that is set is the only one it reads.
+	if let Some(existing) = env.get("CARGO_ENCODED_RUSTFLAGS") {
+		return set(split(existing, '\x1f'));
+	}
+	if let Some(existing) = env.get("RUSTFLAGS") {
+		return set(split(existing, ' '));
+	}
+	let config = config(dir, args, env)?;
+	let sources = || config.files.iter().chain(&config.cli);
+	let target = env
+		.keys()
+		.any(|name| name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS"))
+		|| sources().any(|source| sets_per(&source.table, "target", "rustflags"));
+	// The variable overrides every file's `build.rustflags`.
+	let build = match env.get("CARGO_BUILD_RUSTFLAGS") {
+		Some(_) => Some("the environment's CARGO_BUILD_RUSTFLAGS".to_owned()),
+		None => sources()
+			.filter(|source| {
+				source
+					.table
+					.get("build")
+					.is_some_and(|build| build.get("rustflags").is_some())
+			})
+			.map(|source| source.name.clone())
+			.next_back(),
+	};
+	if let Some(build) = &build {
+		if target {
+			return Err(format!(
+				"{build} sets build.rustflags and Cargo's configuration also sets a target's, so swole cannot tell which \
+				 a target builds with to add its path remap to: set one, or pass --no-cache"
+			));
+		}
+		if let Some(existing) = env.get("CARGO_BUILD_RUSTFLAGS") {
+			return set(split(existing, ' '));
+		}
+		if let Some(source) = sources().find(|source| {
+			source
+				.table
+				.get("build")
+				.and_then(|build| build.get("rustflags"))
+				.is_some_and(toml::Value::is_str)
+		}) {
+			return Err(format!(
+				"{} sets build.rustflags as a string, which Cargo merges with no list such as swole's path remap: \
+				 write it as an array, or pass --no-cache",
+				source.name
+			));
+		}
+	}
+	let list = toml::Value::Array(flags.iter().map(|flag| toml::Value::from(flag.as_str())).collect());
+	// Every target key that matches joins this one, where one would shadow `build.rustflags`.
+	let key = if target {
+		"target.'cfg(all())'.rustflags"
+	} else {
+		"build.rustflags"
+	};
+	cargo.arg("--config").arg(format!("{key}={list}"));
+	Ok(None)
 }
 
 /// What Cargo gave the probe's build script for one target of a build.
@@ -1239,6 +1388,8 @@ pub(crate) fn codspeed_root(root: &Path) -> Result<PathBuf, String> {
 struct Source {
 	/// What an error calls it: a path, `--config <arg>`, or the environment.
 	name: String,
+	/// The file it was read from, if any.
+	path: Option<PathBuf>,
 	table: toml::Table,
 }
 
@@ -1319,6 +1470,24 @@ fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result
 	Ok(Config { files, cli })
 }
 
+/// Every config file Cargo reads for a build of `args` in `dir`, includes and `--config` files
+/// among them, and the names their `[env]` tables and `--config`s set.
+#[cfg(unix)]
+pub(crate) fn config_files(
+	dir: &Path,
+	args: &[String],
+	env: &BTreeMap<String, String>,
+) -> Result<(Vec<PathBuf>, BTreeSet<String>), String> {
+	let config = config(dir, args, env)?;
+	let sources = config.files.iter().chain(&config.cli);
+	let files = sources.clone().filter_map(|source| source.path.clone()).collect();
+	let names = sources
+		.filter_map(|source| source.table.get("env")?.as_table())
+		.flat_map(|table| table.keys().cloned())
+		.collect();
+	Ok((files, names))
+}
+
 /// Names that Cargo's files and command-line options explicitly pass to launched programs.
 #[cfg(unix)]
 pub(crate) fn launch_env_keys(
@@ -1326,14 +1495,7 @@ pub(crate) fn launch_env_keys(
 	args: &[String],
 	env: &BTreeMap<String, String>,
 ) -> Result<BTreeSet<String>, String> {
-	let config = config(dir, args, env)?;
-	Ok(config
-		.files
-		.iter()
-		.chain(&config.cli)
-		.filter_map(|source| source.table.get("env")?.as_table())
-		.flat_map(|table| table.keys().cloned())
-		.collect())
+	Ok(config_files(dir, args, env)?.1)
 }
 
 /// Adds the config file at `path`, and the files it includes before it, to `out`.
@@ -1353,7 +1515,10 @@ fn add_file(path: &Path, out: &mut Vec<Source>, including: &mut Vec<PathBuf>) ->
 	including.push(canonical);
 	let added = add_table(table, base, path.display().to_string(), out, including);
 	including.pop();
-	added
+	added?;
+	// The table itself is the last one `add_table` pushed, after its includes.
+	out.last_mut().expect("add_table adds the table").path = Some(path.to_owned());
+	Ok(())
 }
 
 /// Adds one config table, called `name`, and the files it includes before it to `out`, reading
@@ -1389,7 +1554,11 @@ fn add_table(
 			add_file(&path, out, including)?;
 		}
 	}
-	out.push(Source { name, table });
+	out.push(Source {
+		name,
+		path: None,
+		table,
+	});
 	Ok(())
 }
 
@@ -2082,6 +2251,113 @@ mod tests {
 		assert_eq!(found.0.unwrap(), Path::new(""));
 		assert_eq!(found.1.unwrap(), Path::new("sub/ws"));
 		assert_eq!(outside.unwrap(), expected);
+	}
+
+	#[test]
+	#[cfg(unix)]
+	fn drops_only_rpaths_that_name_nothing_in_the_workspace() {
+		let scratch = Scratch::create().unwrap();
+		let root = &scratch.0;
+		std::fs::create_dir_all(root.join("lib")).unwrap();
+		// A path through a link, as a checkout's target directory can be, still names the workspace.
+		let outside = Scratch::create().unwrap();
+		let link = outside.0.join("link");
+		std::os::unix::fs::symlink(root, &link).unwrap();
+		let (r, kept) = (root.display(), "-rpath /nix/store/x-glibc/lib -L/nix/store/x/lib");
+		let env: BTreeMap<String, String> = [
+			("NIX_LDFLAGS", format!("-rpath {r}/outputs/out/lib  {kept}")),
+			(
+				"NIX_LDFLAGS_FOR_BUILD",
+				format!("-rpath {}/outputs/out/lib {kept}", link.display()),
+			),
+			(
+				"NIX_LDFLAGS_FOR_TARGET",
+				format!("-rpath={r}/outputs/out/lib -rpath {r}/lib"),
+			),
+			("NIX_LDFLAGS_x86_64_unknown_linux_gnu", kept.to_owned()),
+			("RUSTFLAGS", format!("-rpath {r}/outputs/out/lib")),
+		]
+		.into_iter()
+		.map(|(name, value)| (name.to_owned(), value))
+		.collect();
+		let changed = unused_rpaths(&env, root).unwrap();
+		let expected: BTreeMap<String, String> = [
+			("NIX_LDFLAGS", kept.to_owned()),
+			("NIX_LDFLAGS_FOR_BUILD", kept.to_owned()),
+			("NIX_LDFLAGS_FOR_TARGET", format!("-rpath {r}/lib")),
+		]
+		.into_iter()
+		.map(|(name, value)| (name.to_owned(), value))
+		.collect();
+		assert_eq!(changed, expected);
+	}
+
+	#[test]
+	#[cfg(unix)]
+	fn adds_rustflags_to_the_source_cargo_reads() {
+		let scratch = Scratch::create().unwrap();
+		let root = &scratch.0;
+		std::fs::create_dir_all(root.join(".cargo")).unwrap();
+		let home = root.join("home");
+		std::fs::create_dir_all(&home).unwrap();
+		let config = root.join(".cargo/config.toml");
+		let flags = ["--remap-path-prefix=/w=${workspace}".to_owned()];
+		let added = |env: &[(&str, &str)]| {
+			let mut env: BTreeMap<String, String> =
+				env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+			env.insert("CARGO_HOME".to_owned(), home.to_str().unwrap().to_owned());
+			let mut cargo = Command::new("cargo");
+			let restore = add_rustflags(&mut cargo, root, &[], &env, &flags)?;
+			let args: Vec<String> = cargo.get_args().map(|arg| arg.to_str().unwrap().to_owned()).collect();
+			let encoded = cargo
+				.get_envs()
+				.find(|(name, _)| *name == "CARGO_ENCODED_RUSTFLAGS")
+				.and_then(|(_, value)| value.map(|value| value.to_str().unwrap().to_owned()));
+			assert_eq!(restore, encoded);
+			Ok::<_, String>((args, encoded))
+		};
+		let remap = r#"["--remap-path-prefix=/w=${workspace}"]"#;
+		// The environment's rustflags win, and keep their own.
+		let (args, encoded) = added(&[("RUSTFLAGS", "-Copt-level=1  -Cdebuginfo=0")]).unwrap();
+		assert!(args.is_empty());
+		assert_eq!(
+			encoded.unwrap(),
+			"-Copt-level=1\x1f-Cdebuginfo=0\x1f--remap-path-prefix=/w=${workspace}"
+		);
+		let (_, encoded) = added(&[("CARGO_ENCODED_RUSTFLAGS", "@args\x1f-a b"), ("RUSTFLAGS", "-x")]).unwrap();
+		assert_eq!(encoded.unwrap(), "@args\x1f-a b\x1f--remap-path-prefix=/w=${workspace}");
+		// Nothing configured, or `build.rustflags` as a list: Cargo merges the `--config`'s list.
+		assert_eq!(
+			added(&[]).unwrap(),
+			(vec!["--config".to_owned(), format!("build.rustflags={remap}")], None)
+		);
+		std::fs::write(&config, "[build]\nrustflags = [\"-a\"]\n").unwrap();
+		assert_eq!(added(&[]).unwrap().0[1], format!("build.rustflags={remap}"));
+		// A target's own key would shadow `build.rustflags`; a `cfg` key that every target matches
+		// joins whichever target keys do.
+		std::fs::write(&config, "[target.'cfg(unix)']\nrustflags = [\"-a\"]\n").unwrap();
+		assert_eq!(
+			added(&[]).unwrap().0[1],
+			format!("target.'cfg(all())'.rustflags={remap}")
+		);
+		assert!(
+			added(&[("CARGO_BUILD_RUSTFLAGS", "-b")])
+				.unwrap_err()
+				.contains("--no-cache")
+		);
+		// Which one a target reads, a string list, and both at once are refused.
+		for text in [
+			"[build]\nrustflags = \"-a\"\n",
+			"[build]\nrustflags = [\"-a\"]\n[target.x86_64-unknown-linux-gnu]\nrustflags = [\"-b\"]\n",
+		] {
+			std::fs::write(&config, text).unwrap();
+			assert!(added(&[]).unwrap_err().contains("--no-cache"), "{text}");
+		}
+		std::fs::remove_file(&config).unwrap();
+		assert_eq!(
+			added(&[("CARGO_BUILD_RUSTFLAGS", "-b")]).unwrap().1.unwrap(),
+			"-b\x1f--remap-path-prefix=/w=${workspace}"
+		);
 	}
 
 	#[test]
