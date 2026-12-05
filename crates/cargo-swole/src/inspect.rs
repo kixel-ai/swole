@@ -37,6 +37,7 @@ const USAGE: &str = "usage: swole inspect <benchmark> [<base>] [-- cargo bench a
 pub fn inspect(args: &[String]) -> Result<(), String> {
 	let (query, base, options) = arguments(args)?;
 	disassembler()?;
+	crate::valgrind_version()?;
 	crate::fits(
 		&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?,
 		crate::LAUNCH + crate::VALGRIND_ROOM,
@@ -157,7 +158,7 @@ fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), 
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
 	// Listed under Valgrind, as `sim` lists, so a name its report holds is one this profiles.
-	let mut found = cargo::discover(&dir, &cargo::Build { args: cargo }, None)?;
+	let mut found = cargo::discover(&dir, &cargo::Build { args: cargo }, None, |_| Ok(()))?;
 	let skipped = found.under_valgrind()?;
 	// A whole name only the host lists, before any that holds it could be picked in its place.
 	let (Name::Part(whole) | Name::Whole(whole)) = query;
@@ -1446,6 +1447,7 @@ mod tests {
 					expect: Some(name.to_owned()),
 					codspeed: false,
 					rustflags: Default::default(),
+					valgrind_only: false,
 					build: Default::default(),
 					owned: Default::default(),
 					scratch: Default::default(),

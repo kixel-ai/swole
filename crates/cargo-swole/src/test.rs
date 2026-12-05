@@ -9,9 +9,9 @@
 //! failure no rerun clears. Two tests can still deceive it: one that calls `exit(0)` itself, and
 //! one that hands its own harness arguments to a child it runs.
 
-mod cache;
+pub(crate) mod cache;
 mod libtest;
-mod packages;
+pub(crate) mod packages;
 mod process;
 #[cfg(target_os = "linux")]
 mod sandbox;

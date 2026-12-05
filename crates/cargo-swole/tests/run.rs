@@ -11,6 +11,8 @@ use std::process::{Command, Output};
 #[path = "common/callgrind.rs"]
 mod callgrind;
 mod common;
+#[path = "common/mbx.rs"]
+mod mbx;
 use callgrind::{DUMP_STATS_AT, START_INSTRUMENTATION, STOP_INSTRUMENTATION, ZERO_STATS, request};
 use common::scratch;
 
@@ -2837,6 +2839,405 @@ fn reuse_line(err: &str) -> &str {
 }
 
 #[test]
+fn sim_measures_fresh_when_setup_enumerates_the_environment() {
+	let repo = scratch("reuse-environ");
+	let cache = scratch("reuse-environ-cache");
+	let server = mbx::serve();
+	let key = cache.join("key");
+	std::fs::write(&key, [9; 32]).unwrap();
+	reader(&repo);
+	let manifest = repo.join("a/Cargo.toml");
+	let text = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(&manifest, text + "\n[[bench]]\nname = \"more\"\nharness = false\n").unwrap();
+	std::fs::write(
+		repo.join("a/benches/more.rs"),
+		r#"fn iterations() -> u64 {
+	std::env::vars_os()
+		.find(|(name, _)| name == "ENVFP_ENUMERATED")
+		.and_then(|(_, value)| value.to_str()?.parse().ok())
+		.unwrap()
+}
+
+#[swole::bench(setup = iterations)]
+fn enumerate(iterations: &u64) -> u64 {
+	(0..*iterations).map(std::hint::black_box).sum()
+}
+
+fn main() { swole::main(); }
+"#,
+	)
+	.unwrap();
+	let run = |iterations, args: &[&str]| {
+		let output = reuse_command(&repo, &cache, "sim", args, &["a/benches/more.rs::enumerate"])
+			.env("ENVFP_ENUMERATED", iterations)
+			.env("SWOLE_SIM_ENV_KEY_FILE", &key)
+			.env("MBX_REMOTE_URL", &server.url)
+			.env("MBX_REMOTE_NAMESPACE", "fixture")
+			.env("MBX_REMOTE_TRUST_WRITES", "true")
+			.env("MBX_REMOTE_MODE", "read-write")
+			.env_remove("MBX_REMOTE_TOKEN")
+			.env_remove("MBX_REMOTE_TOKEN_FILE")
+			.env_remove("RUSTC_WRAPPER")
+			.output()
+			.unwrap();
+		let err = String::from_utf8(output.stderr).unwrap();
+		assert!(output.status.success(), "{err}");
+		(String::from_utf8(output.stdout).unwrap(), err)
+	};
+	let (cold, _) = run("5", &[]);
+	let (changed, err) = run("20", &[]);
+	let (fresh, _) = run("20", &["--no-cache"]);
+	assert_ne!(cold, fresh);
+	assert_eq!(changed, fresh, "{err}");
+	assert!(reuse_line(&err).starts_with("0 of 1"), "{err}");
+	assert!(err.contains("can read environ directly"), "{err}");
+	assert_eq!(server.state.lock().unwrap().results("swole sim"), 0);
+}
+
+#[test]
+fn sim_shares_contents_across_checkouts() {
+	let server = mbx::serve();
+	let home = scratch("sim-shared-contents");
+	let source = home.join("source");
+	std::fs::create_dir_all(&source).unwrap();
+	package(&source, "a", "main", &[]);
+	let member = source.join("a");
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		member.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(member.join("data"), [7; 64]).unwrap();
+	let manifest = member.join("Cargo.toml");
+	let source = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(
+		manifest,
+		source + "\n[[bench]]\nname = \"hidden\"\nharness = false\n\n[[bench]]\nname = \"listing\"\nharness = false\n",
+	)
+	.unwrap();
+	std::fs::write(
+		member.join("benches/hidden.rs"),
+		r#"fn native_cases() -> Vec<u32> {
+	match std::env::var("LD_PRELOAD") {
+		Ok(preload) if preload.contains("vgpreload") => Vec::new(),
+		_ => vec![1],
+	}
+}
+
+#[swole::bench(args = native_cases())]
+fn native_only(n: u32) -> u32 { std::hint::black_box(n) }
+
+fn main() { swole::main(); }
+"#,
+	)
+	.unwrap();
+	std::fs::write(
+		member.join("benches/listing.rs"),
+		r#"fn cases() -> Vec<u32> {
+	std::env::var_os("SIM_CACHE_LIST_ROW").map(|_| vec![1]).unwrap_or_default()
+}
+
+#[swole::bench(args = cases())]
+fn optional(n: u32) -> u32 { std::hint::black_box(n) }
+
+#[swole::bench]
+fn always() -> u64 { std::hint::black_box(1) }
+
+fn main() { swole::main(); }
+"#,
+	)
+	.unwrap();
+	std::fs::write(
+		member.join("benches/main.rs"),
+		r#"fn contents() -> Vec<u8> {
+	let mut data = std::fs::read("data").unwrap();
+	match std::fs::read("missing") {
+		Ok(additional) => data.extend(additional),
+		Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::NotFound),
+	}
+	data
+}
+
+#[swole::bench(setup = contents)]
+fn read(bytes: &Vec<u8>) -> u64 {
+	bytes.iter().map(|byte| u64::from(std::hint::black_box(*byte))).sum()
+}
+
+fn directory_inode() -> u64 {
+	use std::os::unix::fs::DirEntryExt;
+	std::fs::read_dir(".").unwrap().map(Result::unwrap)
+		.find(|entry| entry.file_name() == "data").unwrap().ino()
+}
+
+#[swole::bench(setup = directory_inode)]
+fn directory(inode: &u64) -> u64 {
+	(0..(*inode & 63)).map(std::hint::black_box).sum()
+}
+
+#[repr(C, align(8))]
+struct Statx([u8; 256]);
+
+unsafe extern "C" {
+	fn statx(dir: i32, path: *const std::ffi::c_char, flags: i32, mask: u32, out: *mut Statx) -> i32;
+}
+
+fn narrow_inode() -> u64 {
+	let mut buf = Statx([0; 256]);
+	// SAFETY: Linux x86-64 statx writes a 256-byte struct. 0x200 requests only stx_size.
+	assert_eq!(unsafe { statx(-100, c"data".as_ptr(), 0, 0x200, &mut buf) }, 0);
+	let inode = u64::from_ne_bytes(buf.0[32..40].try_into().unwrap());
+	assert_ne!(inode, 0, "statx returned inode data even with a size-only request");
+	inode
+}
+
+#[swole::bench(setup = narrow_inode)]
+fn narrow(inode: &u64) -> u64 {
+	(0..(*inode & 63)).map(std::hint::black_box).sum()
+}
+
+fn ambient() -> u64 {
+	std::env::var_os("SIM_CACHE_ITERATIONS")
+		.map(|value| value.len() as u64 + 12)
+		.unwrap_or(3)
+}
+
+#[swole::bench(setup = ambient)]
+fn keyed(n: &u64) -> u64 {
+	(0..*n).map(std::hint::black_box).sum()
+}
+
+fn working_directory() -> usize {
+	let launch = std::env::current_dir().unwrap();
+	std::env::set_current_dir("cwd-link").unwrap();
+	let len = std::env::current_dir().unwrap().as_os_str().len();
+	std::env::set_current_dir(launch).unwrap();
+	len
+}
+
+#[swole::bench(setup = working_directory)]
+fn cwd(n: &usize) -> usize {
+	(0..*n).map(std::hint::black_box).sum()
+}
+
+#[swole::bench]
+fn measured_cwd() -> std::path::PathBuf {
+	std::env::current_dir().unwrap()
+}
+
+#[swole::bench]
+fn sampled() -> u64 {
+	std::thread::spawn(|| std::hint::black_box(1)).join().unwrap()
+}
+
+fn main() { swole::main(); }
+"#,
+	)
+	.unwrap();
+	let metadata = Command::new("cargo")
+		.args(["metadata", "--offline", "--format-version", "1"])
+		.current_dir(&member)
+		.output()
+		.unwrap();
+	assert!(
+		metadata.status.success(),
+		"{}",
+		String::from_utf8_lossy(&metadata.stderr)
+	);
+	git(&member, &["init", "-q"]);
+	git(&member, &["add", "Cargo.toml", "Cargo.lock", "benches", "src", "data"]);
+	git(&member, &["commit", "-qm", "benchmarks"]);
+	let other = home.join("other");
+	git(&member, &["clone", "-q", ".", other.to_str().unwrap()]);
+
+	let key = home.join("key");
+	std::fs::write(&key, [7; 32]).unwrap();
+	let command = |repo: &Path, cache: &Path| {
+		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		command
+			.arg("sim")
+			.current_dir(repo)
+			.env("XDG_CACHE_HOME", cache)
+			.env("CARGO_TARGET_DIR", "target")
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.env_remove("GLIBC_TUNABLES")
+			.env_remove("LD_LIBRARY_PATH")
+			.env_remove("SWOLE_SIM_ENV_KEY_FILE")
+			.env_remove("SIM_CACHE_LIST_ROW")
+			.env("MBX_REMOTE_URL", &server.url)
+			.env("MBX_REMOTE_NAMESPACE", "fixture")
+			.env("MBX_REMOTE_TRUST_WRITES", "true")
+			.env("MBX_REMOTE_MODE", "read-write")
+			.env_remove("MBX_REMOTE_TOKEN")
+			.env_remove("MBX_REMOTE_TOKEN_FILE")
+			.env_remove("RUSTC_WRAPPER");
+		command
+	};
+	let run = |repo: &Path, cache: &Path, benchmarks: &[&str], args: &[&str], vars: &[(&str, &str)]| {
+		let report = cache.join("report.json");
+		std::fs::create_dir_all(cache).unwrap();
+		let selection = cache.join("selection");
+		std::fs::write(&selection, benchmarks.join("\n")).unwrap();
+		let output = command(repo, cache)
+			.args(args)
+			.arg("--report")
+			.arg(&report)
+			.arg("--benchmarks")
+			.arg(selection)
+			.envs(vars.iter().copied())
+			.args(["--", "--target-dir"])
+			.arg(repo.join("custom-target"))
+			.args(["--bench", "main"])
+			.args(if benchmarks.iter().any(|name| name.contains("hidden.rs")) {
+				&["--bench", "hidden"][..]
+			} else {
+				&[]
+			})
+			.output()
+			.unwrap();
+		let stderr = String::from_utf8(output.stderr).unwrap();
+		assert!(output.status.success(), "{stderr}");
+		let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+		(report, stderr)
+	};
+	let cache_a = home.join("cache-a");
+	let cache_b = home.join("cache-b");
+	let results = || server.state.lock().unwrap().results("swole sim");
+	let read = &["benches/main.rs::read"];
+	let (cold, stderr) = run(&member, &cache_a, read, &[], &[]);
+	assert_eq!(results(), 1, "{stderr}");
+	let (_, stderr) = run(&other, &cache_b, read, &["HEAD"], &[]);
+	assert_eq!(stderr.matches("[reused]").count(), 2, "{stderr}");
+	assert!(!stderr.contains("building benchmarks"), "{stderr}");
+	let previous_requests = server.state.lock().unwrap().requests.len();
+	let (fresh, _) = run(&other, &cache_b, read, &["--no-cache"], &[]);
+	assert_eq!(server.state.lock().unwrap().requests.len(), previous_requests);
+	assert_eq!(cold["benchmarks"], fresh["benchmarks"]);
+	let program = program("bypass=5", "");
+	let output = command(&other, &cache_b)
+		.args(["--program", &program])
+		.output()
+		.unwrap();
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	assert_eq!(server.state.lock().unwrap().requests.len(), previous_requests);
+	for benchmark in [
+		"benches/main.rs::directory",
+		"benches/main.rs::narrow",
+		"benches/main.rs::sampled",
+	] {
+		let previous_requests = server.state.lock().unwrap().requests.len();
+		let (_, stderr) = run(&other, &cache_b, &[benchmark], &[], &[]);
+		assert!(stderr.contains("building benchmarks"), "{stderr}");
+		assert!(!stderr.contains("[reused]"), "{stderr}");
+		assert_eq!(results(), 1, "{stderr}");
+		assert!(
+			server.state.lock().unwrap().requests[previous_requests..]
+				.iter()
+				.all(|request| !request.starts_with("PUT ") && !request.starts_with("GET /v1/action-results/"))
+		);
+	}
+	let selection = cache_b.join("selection");
+	std::fs::write(&selection, "benches/main.rs::measured_cwd\n").unwrap();
+	let measured = command(&other, &cache_b)
+		.arg("--benchmarks")
+		.arg(selection)
+		.args(["--", "--target-dir", "custom-target", "--bench", "main"])
+		.output()
+		.unwrap();
+	let stderr = String::from_utf8_lossy(&measured.stderr);
+	assert!(!measured.status.success(), "{stderr}");
+	assert!(stderr.contains("its measured call called getcwd on"), "{stderr}");
+
+	let mixed = &[read[0], "benches/main.rs::sampled"];
+	let (_, stderr) = run(&other, &home.join("cache-mixed"), mixed, &[], &[]);
+	assert!(stderr.contains("building benchmarks"), "{stderr}");
+	assert!(stderr.contains("[reused] benches/main.rs::read"), "{stderr}");
+	assert!(reuse_line(&stderr).starts_with("1 of 2"), "{stderr}");
+
+	let key = ("SWOLE_SIM_ENV_KEY_FILE", key.to_str().unwrap());
+	let list = |repo: &Path, cache: &Path, row: Option<&str>| {
+		let mut command = command(repo, cache);
+		command.env(key.0, key.1).args(["--", "--bench", "listing"]);
+		if let Some(row) = row {
+			command.env("SIM_CACHE_LIST_ROW", row);
+		}
+		let out = command.output().unwrap();
+		let stderr = String::from_utf8(out.stderr).unwrap();
+		assert!(out.status.success(), "{stderr}");
+		(String::from_utf8(out.stdout).unwrap(), stderr)
+	};
+	let (disabled, _) = list(&member, &cache_a, None);
+	assert!(!disabled.contains("::optional"), "{disabled}");
+	let (same, stderr) = list(&other, &cache_b, None);
+	assert_eq!(same, disabled);
+	assert!(
+		stderr.contains("[reused]") && !stderr.contains("building benchmarks"),
+		"{stderr}"
+	);
+	let (enabled, stderr) = list(&other, &cache_b, Some("yes"));
+	assert!(enabled.contains("::optional[1]"), "{enabled}");
+	assert!(stderr.contains("building benchmarks"), "{stderr}");
+	assert!(stderr.contains("[reused] benches/listing.rs::always"), "{stderr}");
+	let var = ("SIM_CACHE_ITERATIONS", "runner-secret-for-sim-cache");
+	let keyed = &["benches/main.rs::keyed"];
+	let previous_results = results();
+	let (_, stderr) = run(&member, &cache_a, keyed, &[], &[key, var]);
+	assert_eq!(results(), previous_results + 1, "{stderr}");
+	assert!(!server.state.lock().unwrap().contains(var.1.as_bytes()));
+	let (replayed, stderr) = run(&other, &cache_b, keyed, &[], &[key, var]);
+	assert!(
+		stderr.contains("[reused]") && !stderr.contains("building benchmarks"),
+		"{stderr}"
+	);
+	let (fresh, _) = run(&other, &cache_b, keyed, &["--no-cache"], &[key, var]);
+	assert_eq!(replayed["benchmarks"], fresh["benchmarks"]);
+	let (empty, stderr) = run(&other, &cache_b, keyed, &[], &[key, (var.0, "")]);
+	assert!(stderr.contains("building benchmarks"), "{stderr}");
+	let (unset, stderr) = run(&other, &cache_b, keyed, &[], &[key]);
+	assert!(stderr.contains("building benchmarks"), "{stderr}");
+	assert_ne!(unset["benchmarks"], empty["benchmarks"]);
+	let native_only = "benches/hidden.rs::native_only[1]";
+	let allow_missing = &[read[0], native_only];
+	let cache_c = home.join("cache-c");
+	let (listed, _) = run(&member, &cache_c, allow_missing, &["--allow-missing"], &[]);
+	assert_eq!(listed["skipped_by_valgrind"], serde_json::json!([native_only]));
+	let (replayed, stderr) = run(&other, &cache_b, allow_missing, &["--allow-missing"], &[]);
+	assert!(
+		stderr.contains("[reused]") && stderr.contains("building benchmarks"),
+		"{stderr}"
+	);
+	assert_eq!(replayed["skipped_by_valgrind"], listed["skipped_by_valgrind"]);
+
+	std::fs::write(other.join("missing"), [2; 16]).unwrap();
+	let (changed, stderr) = run(&other, &cache_b, read, &[], &[]);
+	assert!(stderr.contains("building benchmarks"), "{stderr}");
+	assert_ne!(changed["benchmarks"], cold["benchmarks"]);
+
+	let link = other.join("cwd-link");
+	std::fs::create_dir(other.join("retargeted")).unwrap();
+	std::os::unix::fs::symlink(".", &link).unwrap();
+	let cwd = ["benches/main.rs::cwd"];
+	let instructions = |report: &serde_json::Value| {
+		report["benchmarks"][cwd[0]]["head"]["instructions"]["value"]
+			.as_u64()
+			.unwrap()
+	};
+	let previous_results = results();
+	let (initial, _) = run(&other, &cache_b, &cwd, &[], &[]);
+	let (same, warm_stderr) = run(&other, &cache_b, &cwd, &[], &[]);
+	std::fs::remove_file(&link).unwrap();
+	std::os::unix::fs::symlink("retargeted", &link).unwrap();
+	let (changed, stderr) = run(&other, &cache_b, &cwd, &[], &[]);
+	let (fresh, _) = run(&other, &cache_b, &cwd, &["--no-cache"], &[]);
+	assert_eq!(instructions(&initial), instructions(&same));
+	assert_ne!(instructions(&initial), instructions(&fresh));
+	assert_eq!(instructions(&changed), instructions(&fresh), "{stderr}");
+	assert!(reuse_line(&warm_stderr).starts_with("0 of 1"), "{warm_stderr}");
+	assert!(reuse_line(&stderr).starts_with("0 of 1"), "{stderr}");
+	assert_eq!(results(), previous_results);
+}
+
+#[test]
 fn reuses_a_count_until_an_input_it_depends_on_moves() {
 	use std::os::unix::fs::PermissionsExt;
 
@@ -2860,7 +3261,39 @@ fn reuses_a_count_until_an_input_it_depends_on_moves() {
 	std::fs::write(&manifest, text + "\n[[bench]]\nname = \"more\"\nharness = false\n").unwrap();
 	std::fs::write(
 		repo.join("a/benches/more.rs"),
-		r#"const TRUE: &str = TRUE_PATH;
+		r#"use std::ffi::{CStr, c_char};
+use std::ptr::null;
+
+const TRUE: &CStr = TRUE_PATH;
+
+// Exercise the trace for both children without std::process directly importing environ.
+unsafe extern "C" {
+	fn fork() -> i32;
+	fn execv(path: *const c_char, argv: *const *const c_char) -> i32;
+	fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> i32;
+	fn waitpid(pid: i32, status: *mut i32, flags: i32) -> i32;
+	fn _exit(status: i32) -> !;
+}
+
+fn run_child(clear_env: bool) -> bool {
+	let argv = [TRUE.as_ptr(), null()];
+	let envp = [null()];
+	let mut status = 0;
+	// SAFETY: the child calls only async-signal-safe functions. argv and envp are terminated.
+	unsafe {
+		let pid = fork();
+		if pid == 0 {
+			if clear_env {
+				execve(TRUE.as_ptr(), argv.as_ptr(), envp.as_ptr());
+			} else {
+				execv(TRUE.as_ptr(), argv.as_ptr());
+			}
+			_exit(127);
+		}
+		assert!(pid > 0);
+		waitpid(pid, &mut status, 0) == pid && status == 0
+	}
+}
 
 fn missing() -> bool {
 	std::path::Path::new("absent.bin").exists()
@@ -2908,7 +3341,7 @@ fn heap_read(read: &bool) -> bool {
 }
 
 fn child() -> bool {
-	std::process::Command::new(TRUE).status().unwrap().success()
+	run_child(false)
 }
 
 #[swole::bench(setup = child)]
@@ -2917,7 +3350,7 @@ fn spawned(ok: &bool) -> bool {
 }
 
 fn cleared() -> bool {
-	let ok = std::process::Command::new(TRUE).env_clear().status().unwrap().success();
+	let ok = run_child(true);
 	assert!(ok, "the untraced child failed");
 	ok
 }
@@ -2942,22 +3375,23 @@ fn main() {
 	if std::env::var_os("SWOLE_HEAP").is_some() {
 		match std::env::var("SWOLE_TEST_HEAP_EXIT").as_deref() {
 			Ok("without-trace") => {
-				unsafe extern "C" { fn _exit(status: i32) -> !; }
 				std::io::Write::flush(&mut std::io::stdout()).unwrap();
 				// SAFETY: stops the process after printing, bypassing the preload's destructor.
 				unsafe { _exit(0) };
 			}
 			Ok("without-window") => {
-				use std::os::unix::process::CommandExt;
 				std::io::Write::flush(&mut std::io::stdout()).unwrap();
-				panic!("{}", std::process::Command::new(TRUE).exec());
+				let argv = [TRUE.as_ptr(), null()];
+				// SAFETY: TRUE and argv are properly terminated, and execv leaves the environment intact.
+				unsafe { execv(TRUE.as_ptr(), argv.as_ptr()) };
+				panic!("{}", std::io::Error::last_os_error());
 			}
 			_ => {}
 		}
 	}
 }
 "#
-		.replace("TRUE_PATH", &format!("{true_path:?}")),
+		.replace("TRUE_PATH", &format!("c{true_path:?}")),
 	)
 	.unwrap();
 	let size = repo.join("a/heap-size.txt");

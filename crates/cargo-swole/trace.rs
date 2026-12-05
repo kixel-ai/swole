@@ -14,7 +14,7 @@
 
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_uint, c_void};
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering::*};
 
 // What `real!` reaches by name.
 use super::{RTLD_NEXT, Syscall, abort, dlsym, dlvsym, errno, set_errno};
@@ -25,8 +25,17 @@ mod stat;
 unsafe extern "C" {
 	fn getpid() -> c_int;
 	fn backtrace(buffer: *mut *mut c_void, size: c_int) -> c_int;
+	fn dladdr(address: *const c_void, info: *mut DlInfo) -> c_int;
 	fn getauxval(kind: usize) -> usize;
 	fn fstatfs(fd: c_int, stat: *mut [i64; 15]) -> c_int;
+}
+
+#[repr(C)]
+struct DlInfo {
+	file: *const c_char,
+	base: *mut c_void,
+	symbol: *const c_char,
+	address: *mut c_void,
 }
 
 /// Linux x86-64's struct stat, the only ABI on which this preload is built.
@@ -144,10 +153,12 @@ enum Call {
 	System,
 	Popen,
 	Socket,
+	Getcwd,
+	Host,
 }
 
 /// The name each [`Call`] goes by in the trace.
-const NAMES: [&[u8]; 27] = [
+const NAMES: [&[u8]; 29] = [
 	b"getenv",
 	b"secure_getenv",
 	b"open",
@@ -175,6 +186,8 @@ const NAMES: [&[u8]; 27] = [
 	b"system",
 	b"popen",
 	b"socket",
+	b"getcwd",
+	b"host",
 ];
 
 /// Whether the harness has a call measured, as it says through [`swole_measuring`].
@@ -182,6 +195,31 @@ static MEASURING: AtomicBool = AtomicBool::new(false);
 
 /// Whether [`ONE_CPU`] was set as the library loaded.
 static ONE: AtomicBool = AtomicBool::new(false);
+
+#[repr(u8)]
+enum Tracing {
+	Startup,
+	Disabled,
+	Inputs,
+	NativeList,
+}
+
+// Other libraries can call the interposers before this preload's constructor runs.
+static TRACING: AtomicU8 = AtomicU8::new(Tracing::Startup as u8);
+
+fn lists_natively() -> bool {
+	let getenv = real_getenv();
+	// SAFETY: both names are NUL-terminated.
+	unsafe { !getenv(c"SWOLE_LIST".as_ptr()).is_null() && getenv(ONE_CPU.as_ptr().cast()).is_null() }
+}
+
+pub fn native_input(name: &[u8]) {
+	let tracing = TRACING.load(Relaxed);
+	// A witness that observed a pinned input cannot attest the authoritative native listing.
+	if tracing == Tracing::NativeList as u8 || tracing == Tracing::Startup as u8 && lists_natively() {
+		record(Call::Host, 0, 0, &[name], &[]);
+	}
+}
 
 /// Whether the harness ever had a call measured, which CodSpeed's crates never say.
 static MEASURED: AtomicBool = AtomicBool::new(false);
@@ -243,7 +281,7 @@ fn fnv(hash: &mut u64, bytes: &[u8]) {
 const FNV: u64 = 0xcbf2_9ce4_8422_2325;
 
 // Nothing here may panic: a panic's formatting pulls in code of core's that needs
-// `rust_eh_personality`, which this library, linking no std, lacks. Every index is checked.
+// exceptions. Every index is checked.
 
 /// Copies what of `src` fits into `dst`.
 fn copy(dst: &mut [u8], src: &[u8]) {
@@ -383,6 +421,9 @@ fn record_in(
 	detail: &[&[u8]],
 	evidence: Option<Evidence<'_>>,
 ) {
+	if TRACING.load(Relaxed) == Tracing::Disabled as u8 {
+		return;
+	}
 	let header = [measured as u8, call as u8];
 	let result = result.to_le_bytes();
 	let flags = flags.to_le_bytes();
@@ -470,6 +511,15 @@ fn decimal(mut n: u32, digits: &mut [u8; 10]) -> &[u8] {
 	digits.get(i..).unwrap_or_default()
 }
 
+/// The kernel spells this process's procfs descriptor targets with its PID.
+fn own_proc(path: &[u8], suffix: &[u8]) -> bool {
+	let Some(tail) = path.strip_prefix(b"/proc/") else { return false; };
+	let mut digits = [0; 10];
+	// SAFETY: getpid takes no arguments.
+	let pid = decimal(unsafe { getpid() } as u32, &mut digits);
+	tail.strip_prefix(pid) == Some(suffix)
+}
+
 /// Callers of a possible std quota probe, as offsets from the executable's entry point.
 /// The runner can recognize the probe even though the syscall itself also reads metadata.
 fn quota_stack<'a>(path: &[u8], call: Call, flags: c_int, stack: &'a mut [u8; QUOTA_FRAMES * 16]) -> Option<&'a [u8]> {
@@ -482,10 +532,24 @@ fn quota_stack<'a>(path: &[u8], call: Call, flags: c_int, stack: &'a mut [u8; QU
 	if MEASURING.load(Relaxed) || !quota {
 		return None;
 	}
+	setup_stack(stack)
+}
+
+fn setup_stack(stack: &mut [u8; QUOTA_FRAMES * 16]) -> Option<&[u8]> {
 	// SAFETY: the constructor sets the trace directory before any other thread runs.
 	if unsafe { (*OUT.0.get())[0] } == 0 {
 		return None;
 	}
+	stack_offsets(stack, false)
+}
+
+/// Records the innermost executable frames for a descriptor stat. Rust's statx helper
+/// returns metadata to several callers, so its caller is needed too.
+fn stat_caller(stack: &mut [u8; QUOTA_FRAMES * 16]) -> Option<&[u8]> {
+	stack_offsets(stack, true)
+}
+
+fn stack_offsets(stack: &mut [u8; QUOTA_FRAMES * 16], immediate: bool) -> Option<&[u8]> {
 	let mut callers = [core::ptr::null_mut(); QUOTA_FRAMES];
 	// SAFETY: AT_ENTRY is an auxiliary vector key, and callers has room for the requested frames.
 	let (entry, count) = unsafe {
@@ -497,8 +561,38 @@ fn quota_stack<'a>(path: &[u8], call: Call, flags: c_int, stack: &'a mut [u8; QU
 	if entry == 0 || count <= 0 {
 		return None;
 	}
-	let stack = stack.get_mut(..count as usize * 16)?;
-	for (frame, caller) in stack.chunks_exact_mut(16).zip(callers) {
+	let mut callers = callers.get(..count as usize)?;
+	if immediate {
+		let module = |address: *const c_void| {
+			let mut info = DlInfo {
+				file: core::ptr::null(),
+				base: core::ptr::null_mut(),
+				symbol: core::ptr::null(),
+				address: core::ptr::null_mut(),
+			};
+			// SAFETY: dladdr accepts a code address and writes DlInfo on success.
+			(unsafe { dladdr(address, &raw mut info) } != 0).then_some(info.base)
+		};
+		let own = module(stat_caller as *const c_void)?;
+		let executable = module(entry as *const c_void)?;
+		let mut guest = None;
+		for (index, &caller) in callers.iter().enumerate() {
+			let object = module(caller.cast_const().wrapping_sub(1))?;
+			if object == own {
+				continue;
+			}
+			if object != executable {
+				return None;
+			}
+			let second = callers.get(index + 1).and_then(|caller| module(caller.cast_const().wrapping_sub(1)));
+			let frames = if second == Some(executable) { 2 } else { 1 };
+			guest = callers.get(index..index + frames);
+			break;
+		}
+		callers = guest?;
+	}
+	let stack = stack.get_mut(..callers.len() * 16)?;
+	for (frame, &caller) in stack.chunks_exact_mut(16).zip(callers) {
 		// A return address is just past its call instruction.
 		let offset = (caller as u64).wrapping_sub(1).wrapping_sub(entry as u64);
 		for (digit, shift) in frame.iter_mut().zip((0..16).rev()) {
@@ -530,6 +624,9 @@ unsafe fn read_at(
 ) {
 	let empty_path =
 		matches!(call, Call::Faccessat | Call::Fstat | Call::Fstatat | Call::Statx) && flags & AT_EMPTY_PATH != 0;
+	if TRACING.load(Relaxed) == Tracing::Disabled as u8 {
+		return;
+	}
 	let path = if path.is_null() {
 		if !empty_path {
 			return;
@@ -559,6 +656,18 @@ unsafe fn read_at(
 		if let Some(stack) = quota_stack(name, call, flags, &mut stack) {
 			let query = detail.first().copied().unwrap_or_default();
 			record_in(measured, call, result, flags, &[name], &[query, stack], descriptor);
+		} else if !measured && matches!(call, Call::Opendir) && name == b"/proc/self/task"
+			&& let Some(stack) = setup_stack(&mut stack)
+		{
+			record_in(false, call, result, flags, &[name], &[stack], descriptor);
+		} else if !measured
+			&& result == 0
+			&& by_fd
+			&& matches!(call, Call::Fstat | Call::Fstatat | Call::Statx)
+			&& let Some(caller) = stat_caller(&mut stack)
+		{
+			let query = detail.first().copied().unwrap_or_default();
+			record_in(measured, call, result, flags, &[name], &[query, caller], descriptor);
 		} else {
 			record_in(measured, call, result, flags, &[name], detail, descriptor);
 		}
@@ -595,14 +704,8 @@ unsafe fn read_at(
 		let descriptor =
 			(result == 0 && matches!(call, Call::Fstat | Call::Fstatat | Call::Statx)).then_some(Evidence::Descriptor(dir, name));
 		// For this process's procfs descriptor, readlink spells `self` as the numeric PID.
-		let proc_tail = name.strip_prefix(b"/proc/");
 		let name = if matches!(call, Call::Fstat | Call::Fstatat | Call::Statx)
-			&& proc_tail.is_some_and(|tail| {
-				let mut digits = [0; 10];
-				// SAFETY: getpid takes no arguments.
-				let pid = decimal(unsafe { getpid() } as u32, &mut digits);
-				tail.strip_prefix(pid) == Some(b"/cgroup")
-			}) {
+			&& own_proc(name, b"/cgroup") {
 			b"/proc/self/cgroup"
 		} else {
 			name
@@ -768,6 +871,7 @@ pub fn init() {
 	// SAFETY: the name is NUL-terminated.
 	let dir = unsafe { getenv(DIR.as_ptr().cast()) };
 	if dir.is_null() {
+		TRACING.store(Tracing::Disabled as u8, Relaxed);
 		return;
 	}
 	// SAFETY: getenv returns a C string.
@@ -779,6 +883,8 @@ pub fn init() {
 		super::refuse(b"swole preload: SWOLE_INPUTS names a directory too long to write in\n\0");
 	}
 	copy(out, dir);
+	let tracing = if lists_natively() { Tracing::NativeList } else { Tracing::Inputs };
+	TRACING.store(tracing as u8, Relaxed);
 	// glibc loads its unwinder on the first backtrace. Do that before the heap meter opens
 	// a setup window, so it doesn't charge the loader's allocation to the benchmark.
 	#[cfg(heap)]
@@ -946,6 +1052,24 @@ by_path! {
 	canonicalize_file_name(path: *const c_char) -> *mut c_void = real_canonicalize, Realpath, AT_FDCWD, path, 0, b"", null;
 }
 
+/// A benchmark can use the absolute launch path as data. Internal path resolution uses
+/// the real function directly and records only the path that the original call observed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char {
+	// SAFETY: libc receives the caller's original arguments, including a possible null buffer.
+	let out = unsafe { real_getcwd()(buf, size) };
+	let saved = errno();
+	let path = if out.is_null() {
+		b"?".as_slice()
+	} else {
+		// SAFETY: on success libc returns a NUL-terminated string.
+		unsafe { bytes(out) }
+	};
+	record(Call::Getcwd, result(out.is_null(), saved), 0, &[path], &[]);
+	set_errno(saved);
+	out
+}
+
 /// Defines the stats on a descriptor or on a path relative to one.
 macro_rules! stat_at {
 	($($name:ident($($arg:ident: $ty:ty),*) = $real:ident, $call:ident, $dir:expr, $path:expr, $flags:expr, $buf:ident;)*) => {$(
@@ -1083,6 +1207,13 @@ fn widens(size: usize, mask: *const u8) {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sched_getaffinity(pid: c_int, size: usize, mask: *mut u8) -> c_int {
+	native_input(b"CPU affinity");
+	// SAFETY: the caller's arguments, as it passed them.
+	unsafe { real_sched_getaffinity()(pid, size, mask.cast()) }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sched_setaffinity(pid: c_int, size: usize, mask: *const u8) -> c_int {
 	widens(size, mask);
 	// SAFETY: the caller's arguments, as it passed them.
@@ -1152,7 +1283,16 @@ fn listed(call: Call, fd: c_int, err: i32) {
 	let mut buf = [0u8; PATH_MAX];
 	let path = fd_path(fd, &mut buf).unwrap_or(b"?");
 	let descriptor = (err == 0 && matches!(call, Call::Fdopendir)).then_some(Evidence::Descriptor(fd, path));
-	record_in(MEASURING.load(Relaxed), call, err, 0, &[path], &[], descriptor);
+	let path = if own_proc(path, b"/task") { b"/proc/self/task" } else { path };
+	let measured = MEASURING.load(Relaxed);
+	let mut stack = [0; QUOTA_FRAMES * 16];
+	if !measured && matches!(call, Call::Readdir) && path == b"/proc/self/task"
+		&& let Some(stack) = setup_stack(&mut stack)
+	{
+		record_in(false, call, err, 0, &[path], &[stack], descriptor);
+	} else {
+		record_in(measured, call, err, 0, &[path], &[], descriptor);
+	}
 }
 
 #[unsafe(no_mangle)]
@@ -1165,15 +1305,14 @@ pub unsafe extern "C" fn fdopendir(fd: c_int) -> *mut c_void {
 	dir
 }
 
-/// Defines the reads of an open directory's entries. Its opening recorded the directory, so only
-/// a listing a measured call makes is recorded, as a read that call made of the host.
+/// Defines the reads of an open directory's entries, which expose real inode and offset data.
 macro_rules! listing {
 	($($name:ident($arg:ident: $ty:ty) -> $ret:ty = $real:ident, $fd:expr, $call:ident, $($extra:ident: $extra_ty:ty),*;)*) => {$(
 		#[unsafe(no_mangle)]
 		pub unsafe extern "C" fn $name($arg: $ty $(, $extra: $extra_ty)*) -> $ret {
 			// SAFETY: the caller's arguments, as it passed them.
 			let out = unsafe { $real()($arg $(, $extra)*) };
-			if MEASURING.load(Relaxed) {
+			if cfg!(sim) || MEASURING.load(Relaxed) {
 				let saved = errno();
 				let fd: fn($ty) -> c_int = $fd;
 				listed(Call::$call, fd($arg), 0);

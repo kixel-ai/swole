@@ -13,6 +13,9 @@
 use std::collections::BTreeMap;
 use std::process::Command;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use std::path::{Path, PathBuf};
+
 #[cfg(target_os = "linux")]
 #[path = "../mapped_libc.rs"]
 mod mapped_libc;
@@ -73,34 +76,58 @@ impl Fingerprint {
 				"{arch} is not supported: only x86_64's CPU, as Valgrind presents it, is fingerprinted"
 			));
 		}
-		let version = crate::valgrind_version()?;
 		let exe = crate::perf::helper()?;
+		let preload = crate::preload::sim()?;
 		let mut probe = crate::valgrind(crate::Dump::Function)?;
 		crate::resolve_valgrind_lib(&mut probe)?;
+		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		let cached = ProbeKey::read(&probe, &exe, &preload);
+		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		if let Some(record) = cached.as_ref().and_then(ProbeKey::record) {
+			return Ok(Self::from_probe(record));
+		}
+		let version = crate::valgrind_version()?;
 		let probe = probe
 			.arg("--callgrind-out-file=/dev/null")
-			.arg(exe)
+			.arg(&exe)
 			.arg(crate::PROBE)
-			.env("LD_PRELOAD", crate::preload::sim()?);
+			.env("LD_PRELOAD", &preload);
 		let out = run(probe, "the CPU probe under Valgrind")?;
 		let log = std::str::from_utf8(&out.stderr).map_err(|_| "the CPU probe's Valgrind log is not UTF-8")?;
 		let loader =
 			crate::preload::Loader::parse(log).map_err(|why| format!("the CPU probe under Valgrind: {why}"))?;
 		let cpu =
 			String::from_utf8(out.stdout).map_err(|_| "the CPU probe under Valgrind printed something not UTF-8")?;
-		Ok(Self {
-			arch,
+		let record = ProbeRecord {
 			valgrind: version.to_owned(),
 			valgrind_dir: loader.valgrind,
 			libc: loader.libc,
-			tunables: std::env::var("GLIBC_TUNABLES").ok(),
 			cpu,
+		};
+		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		if let Some(key) = cached
+			&& key.matches(&record)
+			&& ProbeKey::read(probe, &exe, &preload).as_ref() == Some(&key)
+		{
+			record.write(&key.path);
+		}
+		Ok(Self::from_probe(record))
+	}
+
+	fn from_probe(record: ProbeRecord) -> Self {
+		Self {
+			arch: std::env::consts::ARCH,
+			valgrind: record.valgrind,
+			valgrind_dir: record.valgrind_dir,
+			libc: record.libc,
+			tunables: std::env::var("GLIBC_TUNABLES").ok(),
+			cpu: record.cpu,
 			preload: crate::preload::sim_hash(),
 			simulation: simulation(),
 			launch: LAUNCH,
 			cpus: CPUS,
 			rustflags: HostFlags::default(),
-		})
+		}
 	}
 
 	/// This fingerprint with the rustflags a build was given.
@@ -157,6 +184,317 @@ impl Fingerprint {
 			hash.write(&rustflags_line(&self.rustflags));
 		}
 		format!("{}-{:012x}", self.arch, hash.0 >> 16)
+	}
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct ProbeRecord {
+	valgrind: String,
+	valgrind_dir: String,
+	libc: String,
+	cpu: String,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[derive(PartialEq, Eq)]
+struct ProbeKey {
+	path: PathBuf,
+	dir: PathBuf,
+	libc: String,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl ProbeKey {
+	/// Local proof of the executable, tools, loader and CPU used by the guest probe.
+	fn read(probe: &Command, helper: &Path, preload: &Path) -> Option<Self> {
+		let cwd = std::env::current_dir().ok()?;
+		let mut env = crate::launched(probe);
+		env.remove(std::ffi::OsStr::new("LD_PRELOAD"));
+		if env
+			.get(std::ffi::OsStr::new("LD_LIBRARY_PATH"))
+			.is_some_and(|paths| platform_token(paths.as_encoded_bytes()))
+		{
+			return None;
+		}
+		let launcher = Path::new(probe.get_program()).canonicalize().ok()?;
+		let dir = crate::reuse::tool_dir(&launcher, &cwd, &env).ok()?;
+		let mut hash = blake3::Hasher::new();
+		let mut field = |bytes: &[u8]| {
+			hash.update(&(bytes.len() as u64).to_le_bytes());
+			hash.update(bytes);
+		};
+		field(b"swole-local-probe-v2");
+		field(probe.get_program().as_encoded_bytes());
+		field(dir.as_os_str().as_encoded_bytes());
+		field(crate::reuse::tools(&dir).ok()?.as_bytes());
+		field(cpu().as_bytes());
+		field(&std::fs::read("/proc/sys/kernel/random/boot_id").ok()?);
+		for (name, value) in env.iter().filter(|(name, _)| {
+			let name = name.as_encoded_bytes();
+			name.starts_with(b"LD_") || name.starts_with(b"VALGRIND_") || name == b"GLIBC_TUNABLES"
+		}) {
+			field(name.as_encoded_bytes());
+			field(value.as_encoded_bytes());
+		}
+		// A custom preload or audit object can change the loader itself.
+		if ["LD_AUDIT", "LD_PRELOAD"]
+			.iter()
+			.any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+			|| Path::new("/etc/ld.so.preload").exists()
+		{
+			return None;
+		}
+		let mut files = std::collections::BTreeSet::from([launcher.clone(), helper.to_owned(), preload.to_owned()]);
+		for program in [&launcher, &dir.join("callgrind-amd64-linux")] {
+			if crate::reuse::glibc_loader(program).ok()?.is_some() {
+				let mut list = crate::reuse::library_command(program, &cwd, &env);
+				list.env("LD_TRACE_LOADED_OBJECTS", "1");
+				files.extend(
+					crate::reuse::library_paths(&mut list, &cwd)
+						.ok()?
+						.into_iter()
+						.map(PathBuf::from),
+				);
+			}
+		}
+		let guest = GuestLibraries::resolve(helper, preload, &dir, &cwd, &env)?;
+		files.extend(guest.paths.into_iter().map(PathBuf::from));
+		for path in files {
+			if elf_platform_token(&path)? {
+				return None;
+			}
+			field(path.as_os_str().as_encoded_bytes());
+			let digest = blake3::Hasher::new()
+				.update_reader(std::fs::File::open(path).ok()?)
+				.ok()?
+				.finalize();
+			field(digest.as_bytes());
+		}
+		let path = crate::cache()
+			.ok()?
+			.join(format!("probe-{}.json", hash.finalize().to_hex()));
+		Some(Self {
+			path,
+			dir,
+			libc: guest.libc,
+		})
+	}
+
+	fn matches(&self, record: &ProbeRecord) -> bool {
+		self.dir == Path::new(&record.valgrind_dir) && self.libc == record.libc
+	}
+
+	fn record(&self) -> Option<ProbeRecord> {
+		let record: ProbeRecord = serde_json::from_slice(&std::fs::read(&self.path).ok()?).ok()?;
+		crate::supported(&record.valgrind).ok()?;
+		self.matches(&record).then_some(record)
+	}
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn platform_token(bytes: &[u8]) -> bool {
+	[b"$PLATFORM".as_slice(), b"${PLATFORM}"]
+		.iter()
+		.any(|token| memchr::memmem::find(bytes, token).is_some())
+}
+
+/// The guest's AT_PLATFORM can expand differently in an ELF dependency or search path.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn elf_platform_token(path: &Path) -> Option<bool> {
+	elf_strings(path, |_, value| Some(platform_token(value))).map(|entries| entries.into_iter().any(|found| found))
+}
+
+/// Visits the strings in an ELF's dynamic segment, including for binaries without sections.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn elf_strings<T>(
+	path: &Path,
+	mut read: impl FnMut(object::elf::DynamicTag, &[u8]) -> Option<T>,
+) -> Option<Vec<T>> {
+	use object::elf;
+	use object::read::elf::{Dyn as _, FileHeader as _, ProgramHeader as _};
+	use object::read::{ReadCache, ReadRef as _};
+	let file = ReadCache::new(std::fs::File::open(path).ok()?);
+	let header = elf::FileHeader64::<object::Endianness>::parse(&file).ok()?;
+	let endian = header.endian().ok()?;
+	let segments = header.program_headers(endian, &file).ok()?;
+	let Some(dynamic) = segments
+		.iter()
+		.find(|segment| segment.p_type(endian) == elf::PT_DYNAMIC)
+	else {
+		return Some(Vec::new());
+	};
+	let dynamic = dynamic.dynamic(endian, &file).ok()??;
+	let value = |tag| {
+		dynamic
+			.iter()
+			.take_while(|entry| entry.tag(endian) != elf::DT_NULL)
+			.find(|entry| entry.tag(endian) == tag)
+			.map(|entry| entry.val(endian))
+	};
+	let address = value(elf::DT_STRTAB)?;
+	let size = value(elf::DT_STRSZ)?;
+	let offset = segments
+		.iter()
+		.filter(|segment| segment.p_type(endian) == elf::PT_LOAD)
+		.find_map(|segment| {
+			let (start, len) = segment.file_range(endian);
+			let displacement = address.checked_sub(segment.p_vaddr(endian))?;
+			if displacement.checked_add(size)? > len {
+				return None;
+			}
+			start.checked_add(displacement)
+		})?;
+	let strings = (&file).read_bytes_at(offset, size).ok()?;
+	dynamic
+		.iter()
+		.take_while(|entry| entry.tag(endian) != elf::DT_NULL)
+		.map(|entry| (entry.tag(endian), entry.val(endian)))
+		.filter(|(tag, _)| {
+			matches!(
+				*tag,
+				elf::DT_NEEDED
+					| elf::DT_RPATH | elf::DT_RUNPATH
+					| elf::DT_AUDIT | elf::DT_DEPAUDIT
+					| elf::DT_AUXILIARY
+					| elf::DT_FILTER
+					| elf::DT_SONAME
+			)
+		})
+		.map(|(tag, offset)| {
+			let string = strings.get(usize::try_from(offset).ok()?..)?;
+			read(tag, string.get(..memchr::memchr(0, string)?)?)
+		})
+		.collect()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) struct GuestLibraries {
+	pub(crate) paths: Vec<String>,
+	pub(crate) libc: String,
+	pub(crate) defaults: Vec<PathBuf>,
+	pub(crate) sysconf: PathBuf,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl GuestLibraries {
+	pub(crate) fn resolve(
+		helper: &Path,
+		preload: &Path,
+		dir: &Path,
+		cwd: &Path,
+		env: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+	) -> Option<Self> {
+		use object::Object as _;
+		let loader = crate::reuse::glibc_loader(helper).ok()??;
+		let loader = Path::new(&loader);
+		let diagnostic = Command::new(loader)
+			.env_clear()
+			.arg("--list-diagnostics")
+			.output()
+			.ok()?;
+		if !diagnostic.status.success() {
+			return None;
+		}
+		let diagnostic = std::str::from_utf8(&diagnostic.stdout).ok()?;
+		let value = |key| {
+			diagnostic.lines().find_map(|line| {
+				let (name, value) = line.split_once('=')?;
+				(name == key).then_some(value)?.strip_prefix('"')?.strip_suffix('"')
+			})
+		};
+		let version = value("version.version")?;
+		let sysconf = PathBuf::from(value("path.sysconfdir")?);
+		let defaults = diagnostic
+			.lines()
+			.filter_map(|line| {
+				let (key, value) = line.split_once('=')?;
+				key.starts_with("path.system_dirs[")
+					.then(|| value.trim_matches('"'))
+					.map(PathBuf::from)
+			})
+			.collect();
+		let mut version_parts = version.split('.').map(|part| part.parse::<u32>().ok());
+		// Older glibc also searches legacy CPU-specific paths that the mask cannot disable.
+		if (version_parts.next()??, version_parts.next()??) < (2, 37)
+			|| value("dl_hwcaps_subdirs")? != "x86-64-v4:x86-64-v3:x86-64-v2"
+		{
+			return None;
+		}
+		let mut preloads = vec![dir.join("vgpreload_core-amd64-linux.so")];
+		let tool_preload = dir.join("vgpreload_callgrind-amd64-linux.so");
+		if tool_preload.try_exists().ok()? {
+			preloads.push(tool_preload);
+		}
+		preloads.push(preload.to_owned());
+		let preloads = preloads.iter().map(|path| path.to_str()).collect::<Option<Vec<_>>>()?;
+		if preloads
+			.iter()
+			.any(|path| path.contains([' ', ':']) || platform_token(path.as_bytes()))
+		{
+			return None;
+		}
+		let preload_arg = preloads.join(":");
+		let list = |hwcaps| {
+			let mut command = crate::reuse::library_command(loader, cwd, env);
+			command
+				.args([
+					"--list",
+					"--preload",
+					&preload_arg,
+					"--glibc-hwcaps-mask",
+					"",
+					"--glibc-hwcaps-prepend",
+					hwcaps,
+				])
+				.arg(helper);
+			crate::reuse::library_paths(&mut command, cwd).ok()
+		};
+		let paths = list("")?;
+		// Prepend each possible guest level explicitly. The loader's mask only filters levels
+		// already enabled on the native CPU, which can differ from the guest's.
+		for hwcaps in ["x86-64-v2", "x86-64-v3:x86-64-v2", "x86-64-v4:x86-64-v3:x86-64-v2"] {
+			if list(hwcaps)? != paths {
+				return None;
+			}
+		}
+		if !preloads.iter().all(|need| paths.iter().any(|path| path == need)) {
+			return None;
+		}
+		let mut libcs = paths
+			.iter()
+			.filter(|path| Path::new(path).file_name().is_some_and(|name| name == "libc.so.6"));
+		let libc = libcs.next()?;
+		if libcs.next().is_some() {
+			return None;
+		}
+		let cache = object::read::ReadCache::new(std::fs::File::open(libc).ok()?);
+		let elf = object::File::parse(&cache).ok()?;
+		let build_id = elf
+			.build_id()
+			.ok()??
+			.iter()
+			.map(|byte| format!("{byte:02x}"))
+			.collect::<String>();
+		Some(Self {
+			paths,
+			libc: format!("glibc {version} (build-id {build_id})"),
+			defaults,
+			sysconf,
+		})
+	}
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl ProbeRecord {
+	fn write(&self, path: &Path) {
+		let bytes = serde_json::to_vec(self).expect("a probe record serializes");
+		let partial = path.with_extension(format!("tmp-{}", std::process::id()));
+		if std::fs::write(&partial, bytes)
+			.and_then(|()| std::fs::rename(&partial, path))
+			.is_err()
+		{
+			let _ = std::fs::remove_file(&partial);
+		}
 	}
 }
 
@@ -470,7 +808,7 @@ pub fn cpu() -> String {
 					// The initial APIC ID.
 					1 => r.ebx &= 0x00ff_ffff,
 					// The x2APIC ID.
-					0xb | 0x1f => r.edx = 0,
+					0xb | 0x1f | 0x8000_0026 => r.edx = 0,
 					// A hybrid CPU's core type.
 					0x1a => r.eax = 0,
 					// AMD's extended APIC ID and its core and node IDs.

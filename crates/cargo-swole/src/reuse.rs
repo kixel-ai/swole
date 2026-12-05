@@ -9,9 +9,9 @@
 //! measures the benchmark fresh and says why. A `sim` compare's side that misses checks the other
 //! side's record the same way, since an exact count holds on either side when all of it does.
 //!
-//! What escapes is what the preload escapes (trace.rs): a program that walks `environ` itself,
-//! or a library it `dlopen`s. A result that could move is never stored: a benchmark with other
-//! threads, or one that read anything in a measured call, is sampled fresh each run.
+//! The loader's symbol tables can also reveal direct access to `environ`. Those binaries run
+//! fresh, since a preload cannot tell what they read through that pointer. A library a program
+//! `dlopen`s is outside the launch-time library list.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -144,26 +144,41 @@ fn cgroup_quota(scope: &Path) -> Option<String> {
 	hash_file(&path).ok().map(|hash| format!("file {hash} {}", meta.len()))
 }
 
-/// Where std's CPU quota probe is linked into this executable.
-struct QuotaProbe {
+/// Where a known std implementation is linked into this executable.
+pub(crate) struct RustProbe {
 	entry: u64,
 	range: std::ops::Range<u64>,
 }
 
-impl QuotaProbe {
-	fn load(exe: &Path) -> Option<Self> {
+/// A reference to glibc's environment array can bypass every lookup the preload records.
+pub(crate) fn imports_environ(path: &Path) -> Result<bool, String> {
+	use object::{Object as _, ObjectSymbol as _};
+	let read = || {
+		let file = object::read::ReadCache::new(std::fs::File::open(path).ok()?);
+		let elf = object::File::parse(&file).ok()?;
+		if elf.format() != object::BinaryFormat::Elf || elf.dynamic_symbol_table().is_none() {
+			return None;
+		}
+		Some(
+			elf.dynamic_symbols()
+				.any(|symbol| matches!(symbol.name_bytes(), Ok(b"environ" | b"__environ" | b"_environ"))),
+		)
+	};
+	read().ok_or_else(|| format!("cannot check {} for direct environment access", path.display()))
+}
+
+impl RustProbe {
+	pub(crate) fn load(exe: &Path, matches: impl Fn(&str) -> bool) -> Option<Self> {
 		use object::{Object as _, ObjectSymbol as _};
 		let cache = object::read::ReadCache::new(std::fs::File::open(exe).ok()?);
 		let elf = object::File::parse(&cache).ok()?;
 		let probe = elf.symbols().find(|symbol| {
 			symbol.kind() == object::SymbolKind::Text
 				&& symbol.size() != 0
-				&& symbol.name().ok().is_some_and(|name| {
-					matches!(
-						crate::profile::demangle(name).as_str(),
-						"std::thread::functions::available_parallelism" | "std::thread::available_parallelism"
-					)
-				})
+				&& symbol
+					.name()
+					.ok()
+					.is_some_and(|name| matches(&crate::profile::demangle(name)))
 		})?;
 		Some(Self {
 			entry: elf.entry(),
@@ -171,7 +186,7 @@ impl QuotaProbe {
 		})
 	}
 
-	fn contains(&self, stack: &str) -> bool {
+	pub(crate) fn contains(&self, stack: &str) -> bool {
 		let (frames, remainder) = stack.as_bytes().as_chunks::<16>();
 		remainder.is_empty()
 			&& frames.iter().any(|offset| {
@@ -204,7 +219,7 @@ fn prune(dir: &Path) -> Result<(), String> {
 
 /// The directory a job's Valgrind loads its tool and preloads from: its `VALGRIND_LIB`, or where
 /// the launcher was built to look.
-fn tool_dir(launcher: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> Result<PathBuf, String> {
+pub(crate) fn tool_dir(launcher: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> Result<PathBuf, String> {
 	Ok(match env.get(OsStr::new("VALGRIND_LIB")) {
 		Some(lib) => cwd.join(lib),
 		None => {
@@ -220,7 +235,7 @@ fn tool_dir(launcher: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> 
 
 /// The hash of Valgrind's measuring tools and their shared preload, which a rebuild in place
 /// changes without changing the launcher, its version, or any path.
-fn tools(lib: &Path) -> Result<String, String> {
+pub(crate) fn tools(lib: &Path) -> Result<String, String> {
 	let mut hashes = Digest::new();
 	for name in [
 		"callgrind-amd64-linux",
@@ -258,12 +273,12 @@ pub(crate) struct Reuse {
 	/// Each executable's hash, and each library list's, by path, so a build's many benchmarks
 	/// read each once.
 	binaries: Mutex<BTreeMap<PathBuf, Result<String, String>>>,
-	libraries: Mutex<BTreeMap<(PathBuf, PathBuf), Result<String, String>>>,
+	libraries: Mutex<BTreeMap<(PathBuf, PathBuf), Result<Libraries, String>>>,
 	cgroup: Option<PathBuf>,
 	cgroup_membership: Option<String>,
 	/// A new scope's quota file can be as young as the run, so compare its bytes across the run.
 	cgroup_quota: Option<String>,
-	quota_probes: Mutex<BTreeMap<PathBuf, Option<QuotaProbe>>>,
+	quota_probes: Mutex<BTreeMap<PathBuf, Option<RustProbe>>>,
 	/// When the run began, before which every input a result is kept for must have been written.
 	started: SystemTime,
 }
@@ -375,7 +390,7 @@ impl Reuse {
 		path: &Path,
 		cwd: &Path,
 		env: &BTreeMap<OsString, OsString>,
-	) -> (Result<String, String>, Result<String, String>) {
+	) -> (Result<String, String>, Result<Libraries, String>) {
 		let binary = self
 			.binaries
 			.lock()
@@ -456,7 +471,13 @@ impl Reuse {
 				return Ok(Lookup::Fresh(why, None));
 			}
 		};
-		parts.insert("loaded libraries".to_owned(), libraries);
+		if let Some(path) = libraries.opaque_environment {
+			return Ok(Lookup::Fresh(
+				format!("{} can read environ directly", path.display()),
+				None,
+			));
+		}
+		parts.insert("loaded libraries".to_owned(), libraries.digest);
 		let plan = Plan {
 			file,
 			cwd: cwd.clone(),
@@ -606,9 +627,14 @@ impl Reuse {
 		let rust_quota = |callers: &BTreeSet<Option<String>>| {
 			let program = Path::new(job.command.get_program());
 			let mut probes = self.quota_probes.lock().expect("the memo's lock is never poisoned");
-			let probe = probes
-				.entry(program.to_owned())
-				.or_insert_with(|| QuotaProbe::load(program));
+			let probe = probes.entry(program.to_owned()).or_insert_with(|| {
+				RustProbe::load(program, |name| {
+					matches!(
+						name,
+						"std::thread::functions::available_parallelism" | "std::thread::available_parallelism"
+					)
+				})
+			});
 			probe.as_ref().is_some_and(|probe| {
 				callers
 					.iter()
@@ -746,31 +772,77 @@ pub(crate) struct Prepared {
 
 /// The hash of every library `program` loads, each by path and contents, as the dynamic loader
 /// lists them for `env`, which a load the trace cannot see (ld.so's own) would otherwise escape.
-fn libraries(program: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> Result<String, String> {
+fn libraries(program: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> Result<Libraries, String> {
+	let Some(loader) = glibc_loader(program)? else {
+		return Ok(Libraries {
+			digest: digest(b"static"),
+			opaque_environment: None,
+		});
+	};
+	let mut opaque_environment = imports_environ(program)?.then(|| program.to_path_buf());
+	let mut command = library_command(program, cwd, env);
+	command.env_remove("LD_PRELOAD").env("LD_TRACE_LOADED_OBJECTS", "1");
+	let mut hash = Digest::new();
+	for path in library_paths(&mut command, cwd)?.into_iter().collect::<BTreeSet<_>>() {
+		let file_path = Path::new(&path);
+		// Glibc and its loader own environ. Their public getenv entry points are interposed.
+		let system_environment =
+			file_path == Path::new(&loader) || file_path.file_name().is_some_and(|name| name == "libc.so.6");
+		if opaque_environment.is_none() && !system_environment && imports_environ(file_path)? {
+			opaque_environment = Some(file_path.to_owned());
+		}
+		hash.field(path.as_bytes());
+		let file = hash_file(file_path).map_err(|e| format!("cannot read {path}: {e}"))?;
+		hash.field(file.as_bytes());
+	}
+	Ok(Libraries {
+		digest: hash.finish(),
+		opaque_environment,
+	})
+}
+
+#[derive(Clone)]
+struct Libraries {
+	digest: String,
+	opaque_environment: Option<PathBuf>,
+}
+
+/// The glibc loader named by this executable, if dynamic.
+pub(crate) fn glibc_loader(program: &Path) -> Result<Option<String>, String> {
 	// Only a glibc loader lists instead of running: any other, or none, would run the benchmark.
 	match interpreter(program)? {
-		None => return Ok(digest(b"static")),
+		None => Ok(None),
 		Some(loader)
 			if Path::new(&loader)
 				.file_name()
-				.is_some_and(|name| name.as_encoded_bytes().starts_with(b"ld-linux")) => {}
-		Some(loader) => {
-			return Err(format!(
-				"{} runs under {loader}, whose libraries swole cannot list",
-				program.display()
-			));
+				.is_some_and(|name| name.as_encoded_bytes().starts_with(b"ld-linux")) =>
+		{
+			Ok(Some(loader))
 		}
+		Some(loader) => Err(format!(
+			"{} runs under {loader}, whose libraries swole cannot list",
+			program.display()
+		)),
 	}
-	let mut command = Command::new(program);
+}
+
+/// Runs the loader in the directory and environment of the executable it lists.
+pub(crate) fn library_command(program: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> Command {
 	// Where the benchmark runs, which a relative library path of the environment or the executable
 	// resolves against.
+	let mut command = Command::new(program);
 	command
 		.current_dir(cwd)
 		.env_clear()
 		.envs(env)
-		.env_remove("LD_PRELOAD")
-		.env("LD_TRACE_LOADED_OBJECTS", "1")
+		.env_remove("LD_TRACE_LOADED_OBJECTS")
 		.stdin(std::process::Stdio::null());
+	command
+}
+
+/// The paths glibc's loader lists without running the executable.
+pub(crate) fn library_paths(command: &mut Command, cwd: &Path) -> Result<Vec<String>, String> {
+	let program = PathBuf::from(command.get_program());
 	let out = command
 		.output()
 		.map_err(|e| format!("cannot list the libraries of {}: {e}", program.display()))?;
@@ -781,7 +853,7 @@ fn libraries(program: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> 
 			out.status
 		));
 	}
-	let mut paths = BTreeSet::new();
+	let mut paths = Vec::new();
 	for line in String::from_utf8_lossy(&out.stdout).lines() {
 		// `name => /path (0x..)`, `/path (0x..)` for the loader, and `name (0x..)` for the vdso,
 		// which the kernel maps.
@@ -796,16 +868,10 @@ fn libraries(program: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> 
 		// A relative one, from a relative `RUNPATH` or `LD_LIBRARY_PATH`, is where the benchmark runs;
 		// the vdso's name has no directory.
 		if let Some(path) = target.split(" (0x").next().filter(|path| path.contains('/')) {
-			paths.insert(cwd.join(path).display().to_string());
+			paths.push(cwd.join(path).display().to_string());
 		}
 	}
-	let mut hash = Digest::new();
-	for path in paths {
-		hash.field(path.as_bytes());
-		let file = hash_file(Path::new(&path)).map_err(|e| format!("cannot read {path}: {e}"))?;
-		hash.field(file.as_bytes());
-	}
-	Ok(hash.finish())
+	Ok(paths)
 }
 
 /// The dynamic loader an ELF64 executable names, or none when it is static.
@@ -896,6 +962,15 @@ enum Look {
 	Link,
 	/// Where it resolves.
 	Resolved,
+}
+
+/// The information about a file a portable observation actually exposes.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum PortableFile {
+	Missing,
+	Size,
+	Contents,
 }
 
 impl Entry {
@@ -1015,6 +1090,22 @@ impl Entry {
 		matches!(self.call.as_str(), "stat" | "statx") && self.path.ends_with("/cgroup.controllers")
 	}
 
+	/// Classifies only observations whose ABI cannot expose host-specific metadata.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	pub(crate) fn portable(&self, buffer_sizing: bool) -> Option<PortableFile> {
+		match self.errno {
+			libc::ENOENT | libc::ENOTDIR => Some(PortableFile::Missing),
+			0 if Self::descriptor_stat(&self.call, self.flags) && buffer_sizing => Some(PortableFile::Size),
+			0 if matches!(self.call.as_str(), "open" | "openat")
+				&& self.flags & O_NOFOLLOW == 0
+				&& matches!(self.look().ok()?, Look::Contents) =>
+			{
+				Some(PortableFile::Contents)
+			}
+			_ => None,
+		}
+	}
+
 	/// Replay the leaf of Rust's cgroup v2 quota walk in the current scope. The other files
 	/// the walk read are still checked at their original paths.
 	fn observe_scoped(&self, scope: Option<&Path>, descriptor: Option<&inputs::Descriptor>) -> Result<String, String> {
@@ -1044,7 +1135,7 @@ impl Entry {
 
 	/// What the path holds now, as one line: `error <errno>` when the call would fail, or what it
 	/// would read. Fails when that is nothing swole can check, such as a device's output.
-	fn observe(&self, descriptor: Option<&inputs::Descriptor>) -> Result<String, String> {
+	pub(crate) fn observe(&self, descriptor: Option<&inputs::Descriptor>) -> Result<String, String> {
 		if !cfg!(unix) {
 			return Err("observing file identity needs Unix".to_owned());
 		}
@@ -1368,7 +1459,7 @@ fn unmeasures(value: &Value) -> Result<Vec<Measure>, String> {
 		.collect()
 }
 
-fn encode(found: &Found) -> Result<Value, String> {
+pub(crate) fn encode(found: &Found) -> Result<Value, String> {
 	let functions: Vec<Value> = found
 		.functions
 		.iter()
@@ -1436,7 +1527,7 @@ fn encode(found: &Found) -> Result<Value, String> {
 	}))
 }
 
-fn decode(value: &Value) -> Result<Found, String> {
+pub(crate) fn decode(value: &Value) -> Result<Found, String> {
 	let bad = |what: &str| format!("a malformed {what}");
 	let values = |value: &Value| -> Result<BTreeMap<String, BTreeSet<Option<String>>>, String> {
 		value
@@ -1534,14 +1625,9 @@ fn decode(value: &Value) -> Result<Found, String> {
 			first: values(&value["first"])?,
 			files,
 			opened: trace.opened,
-			evidence: BTreeMap::new(),
-			cache_partial: false,
-			quota_callers: BTreeMap::new(),
-			cgroup_callers: BTreeSet::new(),
-			cgroup_stat_callers: BTreeSet::new(),
-			measured: BTreeSet::new(),
 			window: true,
 			processes: 1,
+			..Default::default()
 		},
 	})
 }
@@ -1549,6 +1635,59 @@ fn decode(value: &Value) -> Result<Found, String> {
 #[cfg(all(test, unix))]
 mod tests {
 	use super::*;
+
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	#[test]
+	fn recognizes_stds_buffer_sizing_but_not_user_metadata() {
+		const CHILD: &str = "SWOLE_TEST_STAT_PROBE_CHILD";
+		const FILE: &str = "/proc/self/cgroup";
+		let test = "reuse::tests::recognizes_stds_buffer_sizing_but_not_user_metadata";
+		if let Ok(mode) = std::env::var(CHILD) {
+			match mode.as_str() {
+				"read" => {
+					std::hint::black_box(std::fs::read(FILE).unwrap());
+				}
+				"metadata" => {
+					std::hint::black_box(std::fs::File::open(FILE).unwrap().metadata().unwrap());
+				}
+				_ => panic!("unknown stat canary mode {mode:?}"),
+			}
+			return;
+		}
+		let exe = std::env::current_exe().unwrap();
+		let sizing = RustProbe::load(&exe, |name| name == "std::fs::read::inner")
+			.expect("std renamed or inlined its read buffer-sizing implementation");
+		let preload = crate::preload::sim().unwrap();
+		for (mode, expect_sizing) in [("read", true), ("metadata", false)] {
+			let dir = crate::cargo::Scratch::create().unwrap();
+			let out = crate::valgrind(crate::Dump::Function)
+				.unwrap()
+				.arg("--callgrind-out-file=/dev/null")
+				.arg(&exe)
+				// libtest checks the cgroup quota to choose its default thread count.
+				.args(["--exact", test, "--test-threads=1"])
+				.env(CHILD, mode)
+				.env(crate::inputs::DIR, &dir.0)
+				.env_remove("SWOLE_ONE_CPU")
+				.env("LD_PRELOAD", &preload)
+				.output()
+				.unwrap();
+			assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+			let trace = std::fs::read_dir(&dir.0)
+				.unwrap()
+				.map(|entry| entry.unwrap().path())
+				.find(|path| path.file_name().unwrap().as_encoded_bytes().starts_with(b"inputs."))
+				.expect("the Valgrind guest wrote an input trace");
+			// The existing quota trace records descriptor-stat stacks for this procfs path.
+			let mut read = inputs::Trace::default();
+			read.parse(&std::fs::read_to_string(trace).unwrap(), None).unwrap();
+			assert!(!read.cgroup_stat_callers.is_empty(), "no descriptor stat for {mode}");
+			for stack in read.cgroup_stat_callers {
+				let stack = stack.expect("the descriptor stat recorded no caller stack");
+				assert_eq!(sizing.contains(&stack), expect_sizing, "wrong caller for {mode}");
+			}
+		}
+	}
 
 	fn entry(line: &str) -> Entry {
 		Entry::parse(line).unwrap()
@@ -1789,15 +1928,9 @@ mod tests {
 				env: BTreeMap::from([("A".to_owned(), BTreeSet::from([None, Some("x".to_owned())]))]),
 				first: BTreeMap::from([("A".to_owned(), BTreeSet::from([None]))]),
 				files: BTreeSet::from(["stat 0 /etc".to_owned()]),
-				opened: BTreeMap::new(),
-				evidence: BTreeMap::new(),
-				cache_partial: false,
-				quota_callers: BTreeMap::new(),
-				cgroup_callers: BTreeSet::new(),
-				cgroup_stat_callers: BTreeSet::new(),
-				measured: BTreeSet::new(),
 				window: true,
 				processes: 1,
+				..Default::default()
 			},
 		};
 		let back = decode(&encode(&found).unwrap()).unwrap();

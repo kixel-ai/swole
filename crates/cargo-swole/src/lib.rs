@@ -77,7 +77,11 @@ mod recorded;
 #[cfg_attr(windows, allow(dead_code, reason = "Windows cannot reuse measured counts"))]
 mod reuse;
 mod scaling;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod sim_cache;
 mod sites;
+#[cfg(unix)]
+mod task_cache;
 #[cfg(unix)]
 mod test;
 mod timing;
@@ -493,6 +497,8 @@ pub(crate) struct Job {
 	/// The rustflags the host gave its build, which its count depends on, none for a program
 	/// built elsewhere.
 	rustflags: fingerprint::HostFlags,
+	/// Whether the guest lists this benchmark and the host does not.
+	valgrind_only: bool,
 }
 
 impl Job {
@@ -1124,40 +1130,26 @@ pub(crate) fn cache() -> Result<PathBuf, String> {
 	Ok(canonical)
 }
 
-/// Valgrind on swole's own `PATH`, found once, so the fingerprint and every count run
-/// the same one even when a job's environment sets another `PATH`. Fails unless it is
-/// new enough, so no launch can skip the check.
+/// Valgrind on swole's own `PATH`, found once even when a job sets another `PATH`.
 pub(crate) fn valgrind_path() -> Result<&'static Path, String> {
-	found_valgrind().map(|(path, _)| path.as_path())
-}
-
-/// What the Valgrind [`valgrind_path`] names prints for `--version`, trimmed.
-pub(crate) fn valgrind_version() -> Result<&'static str, String> {
-	found_valgrind().map(|(_, version)| version.as_str())
-}
-
-#[cfg(not(unix))]
-fn found_valgrind() -> Result<&'static (PathBuf, String), String> {
+	#[cfg(unix)]
+	{
+		static PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+		PATH.get_or_init(|| which("valgrind"))
+			.as_deref()
+			.ok_or_else(|| "valgrind is not on PATH".to_owned())
+	}
+	#[cfg(not(unix))]
 	Err("swole sim needs Linux with Valgrind Callgrind".to_owned())
 }
 
-#[cfg(unix)]
-fn found_valgrind() -> Result<&'static (PathBuf, String), String> {
-	static VALGRIND: std::sync::OnceLock<Result<(PathBuf, String), String>> = std::sync::OnceLock::new();
+/// The installed Valgrind's supported version, as printed by its launcher.
+fn valgrind_version() -> Result<&'static str, String> {
+	static VALGRIND: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
 	VALGRIND
 		.get_or_init(|| {
-			use std::os::unix::fs::PermissionsExt;
-			let path = std::env::var_os("PATH").unwrap_or_default();
-			let file = std::env::split_paths(&path)
-				.map(|dir| dir.join("valgrind"))
-				.find(|file| {
-					file.metadata()
-						.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-				})
-				.ok_or_else(|| "valgrind is not on PATH".to_owned())?;
-			// Absolute, since jobs run in directories of their own.
-			let file = std::path::absolute(&file).map_err(|e| format!("cannot resolve {}: {e}", file.display()))?;
-			let out = Command::new(&file)
+			let file = valgrind_path()?;
+			let out = Command::new(file)
 				.arg("--version")
 				.output()
 				.map_err(|e| format!("cannot run {} --version: {e}", file.display()))?;
@@ -1174,15 +1166,14 @@ fn found_valgrind() -> Result<&'static (PathBuf, String), String> {
 				.trim()
 				.to_owned();
 			supported(&version)?;
-			Ok((file, version))
+			Ok(version)
 		})
-		.as_ref()
+		.as_deref()
 		.map_err(Clone::clone)
 }
 
 /// Fails with what to do unless `version`, as `valgrind --version` prints it, is 3.20 or later,
 /// which added the `--enable-debuginfod` option every launch passes.
-#[cfg(any(unix, test))]
 fn supported(version: &str) -> Result<(), String> {
 	let found = version.strip_prefix("valgrind-").and_then(|v| {
 		let mut parts = v.split('.').map(|part| part.parse::<u32>().ok());
@@ -1213,6 +1204,10 @@ pub(crate) fn which(program: &str) -> Option<PathBuf> {
 /// Counts the benchmarks in `dir` with `counter`: builds them, then runs each job. When
 /// `strict`, a wanted benchmark `dir` lacks fails it; a compare checks that across both trees.
 pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: bool) -> Result<Counts, String> {
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	if let Some(result) = sim_cache::Cache::measure(dir, options, counter, strict) {
+		return result;
+	}
 	let prepared = prepare(dir, options, counter)?;
 	measure_jobs(&prepared, options, counter, strict)
 }
@@ -1236,7 +1231,7 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 	let dir = &dir;
 	let mut skipped = BTreeSet::new();
 	let jobs = if options.programs.is_empty() {
-		let mut found = cargo::discover(dir, &cargo::Build { args: &options.cargo }, None)?;
+		let mut found = cargo::discover(dir, &cargo::Build { args: &options.cargo }, None, |_| Ok(()))?;
 		if matches!(counter.kind, CounterKind::Valgrind(_)) {
 			skipped = found.under_valgrind()?;
 		}
@@ -1265,6 +1260,7 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 				owned: BTreeMap::new(),
 				scratch: BTreeSet::new(),
 				rustflags: fingerprint::HostFlags::default(),
+				valgrind_only: false,
 			})
 			.collect()
 	};
@@ -1299,6 +1295,25 @@ pub(crate) fn measure_jobs(
 	options: &Options,
 	counter: &Counter,
 	strict: bool,
+) -> Result<Counts, String> {
+	measure_jobs_with(prepared, options, counter, strict, Replay::default())
+}
+
+/// A shared result needs neither a local executable nor another measurement.
+#[derive(Default)]
+struct Replay<'a> {
+	hits: BTreeMap<String, (Found, u64)>,
+	record: Option<&'a mut RecordResult<'a>>,
+}
+
+type RecordResult<'a> = dyn FnMut(&Job, &Found) + 'a;
+
+fn measure_jobs_with(
+	prepared: &Prepared,
+	options: &Options,
+	counter: &Counter,
+	strict: bool,
+	mut replay: Replay<'_>,
 ) -> Result<Counts, String> {
 	let Prepared { dir, jobs, skipped } = prepared;
 	let valgrind = matches!(counter.kind, CounterKind::Valgrind(_));
@@ -1351,18 +1366,26 @@ pub(crate) fn measure_jobs(
 	let mut plans: Vec<Option<reuse::Plan>> = Vec::new();
 	let mut why: BTreeMap<String, Vec<String>> = BTreeMap::new();
 	let mut unkept: BTreeMap<String, Vec<String>> = BTreeMap::new();
+	let mut text = BTreeMap::new();
 	for job in &jobs {
-		let (hit, plan) = match reuse
-			.as_ref()
-			.map(|reuse| reuse.lookup(job, &preload, dir))
-			.transpose()?
-		{
-			Some(reuse::Lookup::Hit(found)) => (Some(*found), None),
-			Some(reuse::Lookup::Fresh(because, plan)) => {
-				why.entry(because).or_default().push(job.label.clone());
-				(None, plan)
+		let (hit, plan) = if let Some((found, size)) = replay.hits.remove(&job.label) {
+			text.insert(job.label.clone(), size);
+			(Some(found), None)
+		} else {
+			match reuse
+				.as_ref()
+				// Discover guest-only rows on every invocation.
+				.filter(|_| !job.valgrind_only)
+				.map(|reuse| reuse.lookup(job, &preload, dir))
+				.transpose()?
+			{
+				Some(reuse::Lookup::Hit(found)) => (Some(*found), None),
+				Some(reuse::Lookup::Fresh(because, plan)) => {
+					why.entry(because).or_default().push(job.label.clone());
+					(None, plan)
+				}
+				Some(reuse::Lookup::Skip) | None => (None, None),
 			}
-			Some(reuse::Lookup::Skip) | None => (None, None),
 		};
 		if let Some(found) = &hit {
 			eprintln!(
@@ -1411,7 +1434,12 @@ pub(crate) fn measure_jobs(
 			&& one.heap_input_error.is_none()
 		{
 			match reuse.prepare(&plan, job, one) {
-				Ok(prepared) => kept.push(prepared),
+				Ok(prepared) => {
+					if let Some(record) = &mut replay.record {
+						record(job, one);
+					}
+					kept.push(prepared);
+				}
 				Err(because) => unkept.entry(because).or_default().push(one.name.clone()),
 			}
 		}
@@ -1638,11 +1666,16 @@ pub(crate) fn measure_jobs(
 		counts.counts.insert(name, taken[taken.len() / 2]);
 	}
 	let mut sizes = inspect::Texts::default();
-	counts.text = jobs
-		.iter()
-		.filter_map(|job| Some((job.expect.clone()?, sizes.of(job)?)))
-		.filter(|(name, _)| counts.counts.contains_key(name))
-		.collect();
+	for job in &jobs {
+		if let Some(name) = &job.expect
+			&& counts.counts.contains_key(name)
+			&& !text.contains_key(name)
+			&& let Some(size) = sizes.of(job)
+		{
+			text.insert(name.clone(), size);
+		}
+	}
+	counts.text = text;
 	if !unwatched.is_empty() {
 		return Err(format!(
 			"{}\nnever said which call it measured, so swole cannot tell whether its count read the environment or \
@@ -2498,6 +2531,7 @@ mod tests {
 			owned: Default::default(),
 			scratch: Default::default(),
 			rustflags: Default::default(),
+			valgrind_only: false,
 		}
 	}
 

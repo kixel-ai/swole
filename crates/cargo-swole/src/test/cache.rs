@@ -19,11 +19,9 @@
 //! and variables a build read, and whose results name the test binaries it made.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -31,16 +29,14 @@ use serde_json::{Value, json};
 
 use super::libtest::Status;
 use crate::cargo::resolve;
-use crate::mbx::{ActionResult, Digest, Remote, TaskActionManifest};
+#[cfg(test)]
+use crate::mbx::Remote;
+use crate::task_cache::{Input, Key, TaskCache};
 
 /// Names the scheme every key and blob below follows; a change to any of them changes it.
 const SCHEMA: &str = "swole-test-v1";
 
-/// The most input sets one manifest keeps, newest first: each edit to a file a batch reads adds
-/// one, and only recent ones can still match.
-const PREDICTIONS: usize = 32;
-
-/// The adapter that owns a prediction's payload, as mbx-cache names one.
+/// The adapter that owns a prediction's payload.
 const ADAPTER: &str = "swole-test";
 
 /// What a workspace path is written as in a key.
@@ -89,7 +85,7 @@ const PSEUDO: &[&str] = &[
 ];
 
 /// The roots a key names paths under, each as Cargo spells it and as it resolves.
-pub(super) struct Roots {
+pub(crate) struct Roots {
 	/// The target directory's spellings, before the workspace's, which it may lie within; none
 	/// until it is known.
 	target: Vec<PathBuf>,
@@ -97,7 +93,7 @@ pub(super) struct Roots {
 }
 
 impl Roots {
-	pub(super) fn new(workspace: &Path, target: Option<&Path>) -> Result<Self, String> {
+	pub(crate) fn new(workspace: &Path, target: Option<&Path>) -> Result<Self, String> {
 		let canonical = workspace
 			.canonicalize()
 			.map_err(|e| format!("cannot resolve {}: {e}", workspace.display()))?;
@@ -117,12 +113,12 @@ impl Roots {
 	}
 
 	/// The checkout's path, in each spelling.
-	pub(super) fn checkout(&self) -> &[PathBuf] {
+	pub(crate) fn checkout(&self) -> &[PathBuf] {
 		&self.workspace
 	}
 
 	/// The target directory's path, in each spelling.
-	pub(super) fn target(&self) -> &[PathBuf] {
+	pub(crate) fn target(&self) -> &[PathBuf] {
 		&self.target
 	}
 
@@ -132,7 +128,7 @@ impl Roots {
 	}
 
 	/// `path` under its root's placeholder, when it is under one.
-	pub(super) fn relative(&self, path: &Path) -> Option<String> {
+	pub(crate) fn relative(&self, path: &Path) -> Option<String> {
 		self.named().find_map(|(root, name)| {
 			let rest = path.strip_prefix(root).ok()?;
 			let rest = rest.to_str()?;
@@ -151,7 +147,7 @@ impl Roots {
 	}
 
 	/// The path a placeholder `named` stands for here, or `named` itself when it is absolute.
-	pub(super) fn absolute(&self, named: &str) -> Option<PathBuf> {
+	pub(crate) fn absolute(&self, named: &str) -> Option<PathBuf> {
 		if named.starts_with('/') {
 			return Some(PathBuf::from(named));
 		}
@@ -169,7 +165,7 @@ impl Roots {
 
 	/// `text` with every root's path in it replaced by its placeholder, so a value that names the
 	/// checkout, such as `CARGO_MANIFEST_DIR`, keys the same from every checkout.
-	pub(super) fn portable(&self, text: &str) -> String {
+	pub(crate) fn portable(&self, text: &str) -> String {
 		let mut text = text.to_owned();
 		for (root, name) in self.named() {
 			if let Some(root) = root.to_str() {
@@ -259,11 +255,8 @@ pub(super) fn io_uring() -> Result<bool, String> {
 }
 
 /// What every key of a run shares.
-pub(super) struct Cache {
-	store: Store,
-	/// mbx's remote, read from its settings only once a lookup misses here or a pass is recorded,
-	/// since reading them takes longer than a warm run.
-	remote: OnceLock<Result<Option<Remote>, String>>,
+pub(crate) struct Cache {
+	tasks: TaskCache,
 	roots: Roots,
 	cpu: String,
 	io_uring: bool,
@@ -272,24 +265,6 @@ pub(super) struct Cache {
 	ignored: bool,
 	/// How many batches replayed a pass.
 	pub(super) hits: AtomicUsize,
-}
-
-/// What a task's result is keyed by, besides the inputs it observed.
-pub(super) struct Key {
-	identity: String,
-	/// The action descriptor's fields, less the inputs.
-	fields: serde_json::Map<String, Value>,
-	/// What the task runs: a batch's tests, or a package.
-	run: Vec<String>,
-}
-
-/// One file, directory, or variable a task observed, and what it held.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Input {
-	/// Its path under a root's placeholder, an absolute path outside every root, or `env:NAME`.
-	pub(super) path: String,
-	/// What it held, as [`observe`], [`tree`] or [`variable`] says.
-	pub(super) seen: String,
 }
 
 /// How an input's path is observed, which what it held says.
@@ -338,8 +313,7 @@ impl Cache {
 	pub(super) fn new(roots: Roots, preload: &Path, io_uring: bool, options: &super::Options) -> Result<Self, String> {
 		let preload = std::fs::read(preload).map_err(|e| format!("cannot read {}: {e}", preload.display()))?;
 		Ok(Self {
-			store: Store::new(crate::cache()?.join("test"))?,
-			remote: OnceLock::new(),
+			tasks: TaskCache::new(crate::cache()?.join("test"), ADAPTER)?,
 			roots,
 			cpu: cpu()?,
 			io_uring,
@@ -353,8 +327,7 @@ impl Cache {
 	#[cfg(test)]
 	pub(super) fn with(store: &Path, remote: Option<Remote>, roots: Roots) -> Self {
 		Self {
-			store: Store::new(store.to_owned()).unwrap(),
-			remote: OnceLock::from(Ok(remote)),
+			tasks: TaskCache::with(store.to_owned(), ADAPTER, remote).unwrap(),
 			roots,
 			cpu: "avx2 sse2".to_owned(),
 			io_uring: true,
@@ -365,20 +338,12 @@ impl Cache {
 		}
 	}
 
-	pub(super) fn roots(&self) -> &Roots {
+	pub(crate) fn roots(&self) -> &Roots {
 		&self.roots
 	}
 
 	pub(super) fn roots_mut(&mut self) -> &mut Roots {
 		&mut self.roots
-	}
-
-	/// The remote, once mbx's settings are read; settings mbx would refuse fail the run.
-	fn remote(&self) -> Result<Option<&Remote>, String> {
-		match self.remote.get_or_init(Remote::configured) {
-			Ok(remote) => Ok(remote.as_ref()),
-			Err(why) => Err(why.clone()),
-		}
 	}
 
 	/// What every key of this run holds: the scheme, the host's CPU, the preload, and how tests
@@ -395,45 +360,6 @@ impl Cache {
 			unreachable!()
 		};
 		vars
-	}
-
-	/// The key of `task` running `run`, keyed by `vars` and the environment `env`.
-	fn task(
-		&self,
-		task: &str,
-		run: &[String],
-		vars: serde_json::Map<String, Value>,
-		env: BTreeMap<String, Value>,
-	) -> Key {
-		let identity = blake3::hash(&serde_json::to_vec(&json!([task, vars, env, run])).expect("JSON serializes"))
-			.to_hex()
-			.to_string();
-		let mut vars = vars;
-		vars.insert("identity".to_owned(), Value::from(identity.clone()));
-		let fields = json!({
-			"version": 1,
-			"kind": "task",
-			"task": task,
-			"phase": "normal",
-			"run": run,
-			"args": [],
-			"shell": null,
-			"outputs": [],
-			"root": WORKSPACE,
-			"dependency_keys": [],
-			"command_inputs": [],
-			"environment": env,
-			"vars": vars,
-			"tools": [concat!("swole@", env!("CARGO_PKG_VERSION"))],
-			"os": std::env::consts::OS,
-			"arch": std::env::consts::ARCH,
-		});
-		let Value::Object(fields) = fields else { unreachable!() };
-		Key {
-			identity,
-			fields,
-			run: run.to_vec(),
-		}
 	}
 
 	/// A launch's environment `env` as a key holds it: each value a digest, as [`variable`] takes
@@ -455,7 +381,7 @@ impl Cache {
 		vars.insert("binary".to_owned(), Value::from(launch.hash));
 		vars.insert("dir".to_owned(), Value::from(self.roots.portable(launch.dir)));
 		vars.insert("target".to_owned(), Value::from(launch.triple));
-		self.task("swole test", tests, vars, env)
+		Key::new("swole test", tests, vars, env)
 	}
 
 	/// The key of a build's manifest of `package`, built as `vars` and `env` say.
@@ -467,33 +393,7 @@ impl Cache {
 	) -> Key {
 		let mut all = self.shared(super::packages::SCHEMA);
 		all.extend(vars);
-		self.task("swole test build", &[package.to_owned()], all, env)
-	}
-
-	/// The canonical descriptor of `key`'s action over the inputs blob `inputs`, and its digest.
-	fn action(key: &Key, inputs: &Digest) -> (Vec<u8>, Digest) {
-		let mut fields = key.fields.clone();
-		fields.insert(
-			"source_hash".to_owned(),
-			Value::from(format!("{}:{}:{}", inputs.algorithm, inputs.hash, inputs.size)),
-		);
-		// serde_json sorts an object's keys, as the canonical form mbx-cache checks does.
-		let bytes = serde_json::to_vec(&Value::Object(fields)).expect("JSON serializes");
-		let digest = Digest::blake3(&bytes);
-		(bytes, digest)
-	}
-
-	/// The blob `digest`, from this host's store or else the remote's, which this host then keeps.
-	fn blob(&self, digest: &Digest) -> Result<Option<Vec<u8>>, String> {
-		if let Some(bytes) = self.store.blob(digest) {
-			return Ok(Some(bytes));
-		}
-		let Some(remote) = self.remote()? else { return Ok(None) };
-		let Ok(Some(bytes)) = remote.blob(digest) else {
-			return Ok(None);
-		};
-		self.store.put_blob(digest, &bytes);
-		Ok(Some(bytes))
+		Key::new("swole test build", &[package.to_owned()], all, env)
 	}
 
 	/// Each test of `key`'s batch with the status an earlier pass gave it, when one still holds:
@@ -514,95 +414,23 @@ impl Cache {
 	/// What `accept` makes of the output an earlier run of `key`'s task recorded, from the first
 	/// of its input sets that still holds, here or else on the remote.
 	pub(super) fn find<T>(&self, key: &Key, accept: impl Fn(&[String]) -> Option<T>) -> Result<Option<T>, String> {
-		if let Some(found) = self.find_in(key, self.store.manifest(&key.identity), &accept)? {
-			return Ok(Some(found));
-		}
-		let Some(remote) = self.remote()?.filter(|remote| remote.reads()) else {
-			return Ok(None);
-		};
-		let Ok(Some((manifest, _))) = remote.manifest(&key.identity) else {
-			return Ok(None);
-		};
-		self.find_in(key, Some(manifest), &accept)
-	}
-
-	fn find_in<T>(
-		&self,
-		key: &Key,
-		manifest: Option<TaskActionManifest>,
-		accept: &impl Fn(&[String]) -> Option<T>,
-	) -> Result<Option<T>, String> {
-		let Some(manifest) = manifest.filter(|manifest| manifest.task == key.identity) else {
-			return Ok(None);
-		};
-		let mut seen = BTreeMap::new();
-		for prediction in &manifest.predictions {
-			if prediction.adapter != ADAPTER {
-				continue;
-			}
-			// Another host's manifest can name any action: only one whose descriptor this key and
-			// these inputs build counts.
-			if Self::action(key, &prediction.invocation).1 != prediction.action {
-				continue;
-			}
-			let Some(inputs) = self.blob(&prediction.invocation)? else {
-				continue;
-			};
-			let Some(inputs) = parse_inputs(&inputs) else {
-				continue;
-			};
-			let holds = inputs.iter().all(|input| {
-				let now = seen
-					.entry((input.path.clone(), Mode::of(&input.seen)))
-					.or_insert_with(|| self.current(input));
-				now.as_deref() == Some(input.seen.as_str())
-			});
-			if !holds {
-				continue;
-			}
-			if let Some(lines) = self.result(key, &prediction.action)?
-				&& let Some(found) = accept(&lines)
-			{
-				return Ok(Some(found));
-			}
-		}
-		Ok(None)
+		self.tasks
+			.find(key, |input| self.current(input), |_, lines| accept(lines))
 	}
 
 	/// What `input` holds now, observed as it was when recorded.
 	fn current(&self, input: &Input) -> Option<String> {
-		if let Some(name) = input.path.strip_prefix("env:") {
-			return Some(variable(&self.roots, std::env::var(name).ok().as_deref()));
-		}
-		let path = self.roots.absolute(&input.path)?;
-		Some(match Mode::of(&input.seen) {
-			Mode::Plain => observe(&path, false),
-			Mode::Listing => observe(&path, true),
-			Mode::Tree => tree(&path, false, &self.roots),
-			Mode::Package => tree(&path, true, &self.roots),
-		})
+		current(&self.roots, input)
 	}
 
-	/// The output lines the result recorded for `key`'s `action` holds.
-	fn result(&self, key: &Key, action: &Digest) -> Result<Option<Vec<String>>, String> {
-		let result = match self.store.result(action) {
-			Some(result) => result,
-			None => {
-				let Some(remote) = self.remote()? else { return Ok(None) };
-				let Ok(Some(result)) = remote.action_result(action) else {
-					return Ok(None);
-				};
-				self.store.put_result(&result);
-				result
-			}
-		};
-		let Some(metadata) = result.metadata.as_ref() else {
-			return Ok(None);
-		};
-		let Some(metadata) = self.blob(metadata)? else {
-			return Ok(None);
-		};
-		Ok(lines(&metadata, &key.identity))
+	pub(super) fn store(
+		&self,
+		key: &Key,
+		inputs: &[Input],
+		output: &[String],
+		elapsed: Duration,
+	) -> Result<(), String> {
+		self.tasks.store(key, inputs, output, elapsed)
 	}
 
 	/// Records that `key`'s batch, started at `since`, passed with `statuses` in `elapsed`, having
@@ -642,108 +470,12 @@ impl Cache {
 
 	/// Records that `key`'s task printed `output` in `elapsed`, having observed `inputs`: here, and
 	/// on the remote where this host publishes.
-	pub(super) fn store(
-		&self,
-		key: &Key,
-		inputs: &[Input],
-		output: &[String],
-		elapsed: Duration,
-	) -> Result<(), String> {
-		let inputs_bytes = serde_json::to_vec(
-			&inputs
-				.iter()
-				.map(|input| json!([input.path, input.seen]))
-				.collect::<Vec<_>>(),
-		)
-		.expect("JSON serializes");
-		let inputs_digest = Digest::blake3(&inputs_bytes);
-		let (descriptor, action) = Self::action(key, &inputs_digest);
-		let output: Vec<Value> = output
-			.iter()
-			.map(|line| json!({"stream": "stdout", "line": line}))
-			.collect();
-		let metadata = serde_json::to_vec(&json!({
-			"version": 1,
-			"kind": "task",
-			"task_identity": key.identity,
-			"roots": [],
-			"output": output,
-			"restored_bytes": 0,
-			"execution_duration_ns": u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
-		}))
-		.expect("JSON serializes");
-		let metadata_digest = Digest::blake3(&metadata);
-		let result = ActionResult {
-			action: action.clone(),
-			metadata: Some(metadata_digest.clone()),
-			output_root: None,
-			version: 1,
-		};
-		let blobs = [
-			(&inputs_digest, &inputs_bytes),
-			(&Digest::blake3(&descriptor), &descriptor),
-			(&metadata_digest, &metadata),
-		];
-		for (digest, bytes) in blobs {
-			self.store.put_blob(digest, bytes);
-		}
-		self.store.put_result(&result);
-		let prediction = mbx_cache_protocol::ActionPrediction {
-			invocation: inputs_digest.clone(),
-			action,
-			adapter: ADAPTER.to_owned(),
-			payload: "{}".to_owned(),
-		};
-		let merge = |manifest: Option<TaskActionManifest>| merged(&key.identity, manifest, &prediction);
-		self.store.put_manifest(&merge(self.store.manifest(&key.identity)));
-		if let Some(remote) = self.remote()?.filter(|remote| remote.writes()) {
-			// Each step needs the last: a result needs its blobs, and a manifest its result.
-			let _ = (|| {
-				for (digest, bytes) in blobs {
-					remote.put_blob(digest, bytes)?;
-				}
-				remote.put_action_result(&result)?;
-				remote.update_manifest(&key.identity, merge)
-			})();
-		}
-		Ok(())
-	}
-
 	/// The first of `inputs` in the workspace that changed after `since`, whose contents now a task
 	/// that started then may not have read. The target directory's are Cargo's, which the build
 	/// that wrote them finished before. Linux stamps a change by a clock up to a tick behind, so one
 	/// in the first tick after `since`, before the task could start reading, may pass.
 	pub(super) fn unsettled<'a>(&self, inputs: &'a [Input], since: SystemTime) -> Option<&'a Input> {
-		// A change's time, which no one can set back as they can a modification's.
-		let changed = |metadata: &std::fs::Metadata| {
-			std::time::UNIX_EPOCH
-				+ Duration::new(
-					u64::try_from(metadata.ctime()).unwrap_or(0),
-					u32::try_from(metadata.ctime_nsec()).unwrap_or(0),
-				) > since
-		};
-		let after = |path: &Path| touched(path, &changed);
-		inputs.iter().find(|input| {
-			if !input.path.starts_with(WORKSPACE) {
-				return false;
-			}
-			let Some(path) = self.roots.absolute(&input.path) else {
-				return false;
-			};
-			match Mode::of(&input.seen) {
-				Mode::Plain | Mode::Listing => after(&path),
-				Mode::Tree | Mode::Package => {
-					after(&path)
-						|| walk(
-							&path,
-							Mode::of(&input.seen) == Mode::Package,
-							&self.roots,
-							|_, full, _| !after(full),
-						)
-						.is_err()
-				}
-			}
-		})
+		unsettled(&self.roots, inputs, since, true)
 	}
 
 	/// What the batch observed, as inputs, or why the cache cannot key it.
@@ -858,6 +590,55 @@ impl Cache {
 			tag => Err(format!("the preload traced {shown} with an unknown tag {tag}")),
 		}
 	}
+}
+
+pub(crate) fn current(roots: &Roots, input: &Input) -> Option<String> {
+	if let Some(name) = input.path.strip_prefix("env:") {
+		return Some(variable(roots, std::env::var(name).ok().as_deref()));
+	}
+	let path = roots.absolute(&input.path)?;
+	Some(match Mode::of(&input.seen) {
+		Mode::Plain => observe(&path, false),
+		Mode::Listing => observe(&path, true),
+		Mode::Tree => tree(&path, false, roots),
+		Mode::Package => tree(&path, true, roots),
+	})
+}
+
+/// The first observation whose file or selected descendants changed after the build started.
+pub(crate) fn unsettled<'a>(
+	roots: &Roots,
+	inputs: &'a [Input],
+	since: SystemTime,
+	workspace_only: bool,
+) -> Option<&'a Input> {
+	// A change's time, which no one can set back as they can a modification's.
+	let changed = |metadata: &std::fs::Metadata| {
+		std::time::UNIX_EPOCH
+			+ Duration::new(
+				u64::try_from(metadata.ctime()).unwrap_or(0),
+				u32::try_from(metadata.ctime_nsec()).unwrap_or(0),
+			) > since
+	};
+	let after = |path: &Path| touched(path, &changed);
+	inputs.iter().find(|input| {
+		if workspace_only && !input.path.starts_with(WORKSPACE) {
+			return false;
+		}
+		let Some(path) = roots.absolute(&input.path) else {
+			return false;
+		};
+		match Mode::of(&input.seen) {
+			Mode::Plain | Mode::Listing => after(&path),
+			Mode::Tree | Mode::Package => {
+				after(&path)
+					|| walk(&path, Mode::of(&input.seen) == Mode::Package, roots, |_, full, _| {
+						!after(full)
+					})
+					.is_err()
+			}
+		}
+	})
 }
 
 /// Whether `path` changed, as `changed` says of its metadata: what it leads to, each link the
@@ -1088,24 +869,6 @@ pub(super) fn variable(roots: &Roots, value: Option<&str>) -> String {
 	}
 }
 
-fn parse_inputs(bytes: &[u8]) -> Option<Vec<Input>> {
-	let pairs: Vec<(String, String)> = serde_json::from_slice(bytes).ok()?;
-	Some(pairs.into_iter().map(|(path, seen)| Input { path, seen }).collect())
-}
-
-/// The output lines task metadata of `identity` recorded, if `metadata` is that.
-fn lines(metadata: &[u8], identity: &str) -> Option<Vec<String>> {
-	let metadata: Value = serde_json::from_slice(metadata).ok()?;
-	if metadata["kind"] != "task" || metadata["task_identity"] != identity {
-		return None;
-	}
-	metadata["output"]
-		.as_array()?
-		.iter()
-		.map(|line| Some(line["line"].as_str()?.to_owned()))
-		.collect()
-}
-
 /// The tests and statuses a pass's output lines name.
 fn statuses(lines: &[String]) -> Option<Vec<(String, Status)>> {
 	lines
@@ -1119,98 +882,6 @@ fn statuses(lines: &[String]) -> Option<Vec<(String, Status)>> {
 			}
 		})
 		.collect()
-}
-
-/// `manifest`, of `identity`, with `prediction` first and the oldest past the limit gone.
-fn merged(
-	identity: &str,
-	manifest: Option<TaskActionManifest>,
-	prediction: &mbx_cache_protocol::ActionPrediction,
-) -> TaskActionManifest {
-	let mut predictions = vec![prediction.clone()];
-	if let Some(manifest) = manifest.filter(|manifest| manifest.task == identity) {
-		predictions.extend(
-			manifest
-				.predictions
-				.into_iter()
-				.filter(|other| other.invocation != prediction.invocation),
-		);
-	}
-	predictions.truncate(PREDICTIONS);
-	TaskActionManifest {
-		version: 1,
-		task: identity.to_owned(),
-		predictions,
-	}
-}
-
-/// This host's own cache, under swole's cache directory: blobs by digest, results by action, and
-/// manifests by task identity, each written whole by a rename, so a reader never sees half of one
-/// and concurrent writers each leave a whole one.
-struct Store {
-	dir: PathBuf,
-}
-
-impl Store {
-	fn new(dir: PathBuf) -> Result<Self, String> {
-		for sub in ["blobs", "results", "manifests"] {
-			let path = dir.join(sub);
-			std::fs::create_dir_all(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-		}
-		Ok(Self { dir })
-	}
-
-	fn path(&self, sub: &str, digest: &Digest) -> PathBuf {
-		self.dir
-			.join(sub)
-			.join(format!("{}-{}-{}", digest.algorithm, digest.hash, digest.size))
-	}
-
-	/// Writes `bytes` to `path` whole. The local cache is an optimization: a failed write loses
-	/// an entry, which costs a later run a miss.
-	fn write(path: &Path, bytes: &[u8]) {
-		static NEXT: AtomicUsize = AtomicUsize::new(0);
-		let tmp = path.with_extension(format!(
-			"tmp-{}-{}",
-			std::process::id(),
-			NEXT.fetch_add(1, Ordering::Relaxed)
-		));
-		let written = std::fs::File::create(&tmp).and_then(|mut file| file.write_all(bytes));
-		if written.and_then(|()| std::fs::rename(&tmp, path)).is_err() {
-			let _ = std::fs::remove_file(&tmp);
-		}
-	}
-
-	fn blob(&self, digest: &Digest) -> Option<Vec<u8>> {
-		let bytes = std::fs::read(self.path("blobs", digest)).ok()?;
-		digest.matches_bytes(&bytes).unwrap_or(false).then_some(bytes)
-	}
-
-	fn put_blob(&self, digest: &Digest, bytes: &[u8]) {
-		Self::write(&self.path("blobs", digest), bytes);
-	}
-
-	fn result(&self, action: &Digest) -> Option<ActionResult> {
-		let bytes = std::fs::read(self.path("results", action)).ok()?;
-		serde_json::from_slice(&bytes)
-			.ok()
-			.filter(|result: &ActionResult| result.action == *action)
-	}
-
-	fn put_result(&self, result: &ActionResult) {
-		let bytes = serde_json::to_vec(result).expect("an action result serializes");
-		Self::write(&self.path("results", &result.action), &bytes);
-	}
-
-	fn manifest(&self, identity: &str) -> Option<TaskActionManifest> {
-		let bytes = std::fs::read(self.dir.join("manifests").join(identity)).ok()?;
-		serde_json::from_slice(&bytes).ok()
-	}
-
-	fn put_manifest(&self, manifest: &TaskActionManifest) {
-		let bytes = serde_json::to_vec(manifest).expect("a manifest serializes");
-		Self::write(&self.dir.join("manifests").join(&manifest.task), &bytes);
-	}
 }
 
 #[cfg(test)]
@@ -1335,7 +1006,7 @@ mod tests {
 			},
 			&tests,
 		);
-		assert_eq!(moved_key.identity, key.identity);
+		assert_eq!(moved_key, key);
 		assert_eq!(moved.lookup(&moved_key).unwrap().unwrap(), statuses);
 		// An edited file, a file that appeared, and a new entry in a listed directory each miss.
 		std::fs::write(other.join("fixtures/a"), "edited").unwrap();
@@ -1357,25 +1028,25 @@ mod tests {
 			dir: root.to_str().unwrap(),
 			env: &env,
 		};
-		assert_ne!(cache.key(&launch, &tests).identity, key.identity);
+		assert_ne!(cache.key(&launch, &tests), key);
 		let launch = Launch {
 			hash: "bin",
 			triple: "x86_64-unknown-linux-gnu",
 			dir: root.to_str().unwrap(),
 			env: &env,
 		};
-		assert_ne!(cache.key(&launch, &tests[..1]).identity, key.identity);
+		assert_ne!(cache.key(&launch, &tests[..1]), key);
 		let mut stricter = Cache::with(&store, None, Roots::new(&root, Some(&root.join("target"))).unwrap());
 		stricter.timeout = Duration::from_secs(1);
-		assert_ne!(stricter.key(&launch, &tests).identity, key.identity);
+		assert_ne!(stricter.key(&launch, &tests), key);
 		stricter.timeout = cache.timeout;
 		stricter.cpu = "sse2".to_owned();
-		assert_ne!(stricter.key(&launch, &tests).identity, key.identity);
+		assert_ne!(stricter.key(&launch, &tests), key);
 		stricter.cpu = cache.cpu.clone();
 		stricter.io_uring = false;
-		assert_ne!(stricter.key(&launch, &tests).identity, key.identity);
+		assert_ne!(stricter.key(&launch, &tests), key);
 		// No value of the environment is in what a key publishes.
-		let descriptor = serde_json::to_string(&key.fields).unwrap();
+		let descriptor = key.descriptor();
 		assert!(
 			launch_env(&root)
 				.values()
@@ -1508,28 +1179,5 @@ mod tests {
 		let gate = std::fs::metadata(dir.join("gate")).unwrap().ino();
 		let changed = |metadata: &std::fs::Metadata| metadata.ino() == gate;
 		assert!(touched(&path, &changed));
-	}
-
-	#[test]
-	fn keeps_the_newest_predictions() {
-		let prediction = |n: u8| mbx_cache_protocol::ActionPrediction {
-			invocation: Digest::blake3(&[n]),
-			action: Digest::blake3(&[n, n]),
-			adapter: ADAPTER.to_owned(),
-			payload: "{}".to_owned(),
-		};
-		let identity = "a".repeat(64);
-		let mut manifest = None;
-		for n in 0..40 {
-			manifest = Some(merged(&identity, manifest, &prediction(n)));
-		}
-		let manifest = manifest.unwrap();
-		assert_eq!(manifest.predictions.len(), PREDICTIONS);
-		assert_eq!(manifest.predictions[0], prediction(39));
-		assert!(manifest.validate());
-		// Recording the same inputs again moves them first, once.
-		let again = merged(&identity, Some(manifest), &prediction(20));
-		assert_eq!(again.predictions[0], prediction(20));
-		assert_eq!(again.predictions.iter().filter(|p| **p == prediction(20)).count(), 1);
 	}
 }

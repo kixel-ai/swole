@@ -15,7 +15,7 @@ Implementation guidance:
 - Move the deep implementation spec sections from `README.md` (fingerprint internals, `statx`/reuse invariants, path-hash edge cases, preload syscall intercepts, top-down PMU event math, Windows ACL details) into `docs/reference.md`. Update every reference pointing at moved `README.md` sections so no links or diagnostics break:
   - Runtime error strings in `crates/cargo-swole/src/perf.rs:345`, `crates/cargo-swole/src/offcpu.rs:176`, and `crates/cargo-swole/src/cores.rs:782` (pointing at `docs/reference.md` or `swole doctor`).
   - `AGENTS.md` line 1 (linking `docs/reference.md` and `docs/agent-workflow.md` beside `README.md` so agents read the accurate technical spec rather than only the marketing landing page).
-  - `/README.md#...` anchors in `crates/swole/README.md`, `quest/README.md`, `quest/m1/sim-mbx-cache.md`, `docs/sim-backends.md`, and code comments.
+  - `/README.md#...` anchors in `crates/swole/README.md`, `quest/README.md`, `docs/sim-backends.md`, and code comments.
 - Restructure `README.md` (~120 to 200 lines) with visual polish over walls of text:
   - **Minimal, punchy hero & value prop**: clean tagline, badges/visual header, and tight scannable points on AI-first benchmarking (deterministic local `sim`, fast native `quick`, silicon-verified paired `bench`, zero config, zero SaaS), keeping prose minimal.
   - **Real output showcase**: concise, readable captured output showing a `<base>` compare table with `likely cause`, allocation sites, and `swole inspect` hot lines.

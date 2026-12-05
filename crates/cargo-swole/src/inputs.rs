@@ -58,6 +58,14 @@ pub struct Trace {
 	pub cgroup_callers: BTreeSet<Option<String>>,
 	/// Callers that stat the process's cgroup membership descriptor.
 	pub cgroup_stat_callers: BTreeSet<Option<String>>,
+	/// Immediate callers of successful setup descriptor stats, by file record.
+	pub(crate) stat_callers: BTreeMap<String, BTreeSet<Option<String>>>,
+	/// Launch variables read through the hooks, which the metrics omit.
+	pub(crate) launched_env: BTreeSet<String>,
+	/// Whether an input excluded from metrics could expose host state to setup.
+	pub(crate) opaque_input: bool,
+	/// Setup directory reads of the process's own thread list.
+	pub(crate) task_callers: BTreeSet<Option<String>>,
 	/// Each read a measured call made, as a run that fails names it.
 	pub measured: BTreeSet<String>,
 	/// The value each process that measured first read each variable with, which the merged
@@ -102,6 +110,26 @@ fn stamp(meta: &std::fs::Metadata) -> String {
 }
 
 impl Opened {
+	/// The file setup opened, when the named regular file still has its open-time identity.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	pub(crate) fn portable(&self) -> Option<&Path> {
+		(!self.pseudo() && !self.descriptor() && self.current(true)).then_some(self.resolved.as_path())
+	}
+
+	/// The local identity for a verified portable open used in metrics and reports.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	pub(crate) fn replay(line: &str, call: &str, requested: PathBuf, resolved: PathBuf) -> Option<Self> {
+		let meta = resolved.metadata().ok()?;
+		meta.is_file().then(|| Self {
+			line: line.to_owned(),
+			call: call.to_owned(),
+			requested,
+			resolved,
+			stamp: stamp(&meta),
+			allocation_exact: None,
+		})
+	}
+
 	pub(crate) fn hashes(&self, roots: &Roots) -> bool {
 		self.stamp != "path" && !self.reopened_unnamed() && !self.pseudo() && !roots.owns(&self.resolved)
 	}
@@ -505,7 +533,7 @@ impl Trace {
 				.transpose()?
 				.map(|value| String::from_utf8_lossy(&value).into_owned());
 			let raw_subject = subject;
-			// Only opens append an observation; a statx line's next field is a quota probe's callers.
+			// Opens append file identity. Stats may append a caller after the optional mask.
 			let observed = if matches!(call, "open" | "openat" | "fopen") {
 				(fields.next(), fields.next(), fields.next())
 			} else {
@@ -555,6 +583,8 @@ impl Trace {
 						.entry(subject.clone())
 						.or_insert_with(|| BTreeSet::from([value.clone()]));
 					self.env.entry(subject).or_default().insert(value);
+				} else {
+					self.launched_env.insert(subject);
 				}
 			} else if Path::new(&subject) == Path::new("/proc/self/cgroup")
 				|| Path::new(&subject) == Path::new("/proc/thread-self/cgroup")
@@ -576,9 +606,9 @@ impl Trace {
 				let quota = subject.starts_with("/sys/fs/cgroup/")
 					&& ((matches!(call, "open" | "openat") || fd_stat) && subject.ends_with("/cpu.max")
 						|| matches!(call, "stat" | "statx") && subject.ends_with("/cgroup.controllers"));
-				let callers = if quota && !statx {
+				let callers = if (quota || fd_stat) && !statx {
 					detail.take()
-				} else if quota {
+				} else if quota || fd_stat {
 					fields.next().map(str::to_owned)
 				} else {
 					None
@@ -609,8 +639,14 @@ impl Trace {
 				}
 				if quota {
 					self.quota_callers.entry(entry.clone()).or_default().insert(callers);
+				} else if !measured && fd_stat && result == "0" {
+					self.stat_callers.entry(entry.clone()).or_default().insert(callers);
 				}
 				self.files.insert(entry);
+			} else if subject == "/proc/self/task" && matches!(call, "opendir" | "readdir") {
+				self.task_callers.insert(detail);
+			} else {
+				self.opaque_input = true;
 			}
 		}
 		if !ended {
@@ -699,6 +735,9 @@ impl Trace {
 				}));
 		}
 		self.cache_partial |= other.cache_partial;
+		self.launched_env.extend(other.launched_env.iter().cloned());
+		self.opaque_input |= other.opaque_input;
+		self.task_callers.extend(other.task_callers.iter().cloned());
 		for (entry, targets) in &other.evidence {
 			self.evidence
 				.entry(entry.clone())
@@ -714,6 +753,12 @@ impl Trace {
 		self.cgroup_callers.extend(other.cgroup_callers.iter().cloned());
 		self.cgroup_stat_callers
 			.extend(other.cgroup_stat_callers.iter().cloned());
+		for (entry, callers) in &other.stat_callers {
+			self.stat_callers
+				.entry(entry.clone())
+				.or_default()
+				.extend(callers.iter().cloned());
+		}
 		self.processes = self.processes.max(other.processes);
 	}
 
