@@ -329,33 +329,22 @@ pub fn table(profiles: &BTreeMap<String, [Profile; 2]>, names: &[String], sampli
 /// The function a sample in the kernel counts as.
 const KERNEL: &str = "[kernel]";
 
-/// How many of each benchmark's hottest functions [`hottest`] shows in a small suite or with
-/// `--all-details`; a larger suite's shows each one's hottest alone.
-const SHOWN: usize = 3;
-
 /// Each standalone benchmark's hottest functions by sampled self cycles a call, from its profile
-/// and whether its clock brackets each call alone, a Markdown table in sim's triage shape: up to
-/// [`SHOWN`] of each in a suite of at most [`crate::metrics::SMALL`] benchmarks, `suite` counting
-/// those it timed, or with `all`, else each one's hottest alone. Empty when none has any. A
-/// profile of each call alone leaves the kernel out, since the `prctl`s that start and stop its
-/// sampling around every call put cycles of their own there.
+/// and whether its clock brackets each call alone, in sim's [`crate::hot::triage`] table, `suite`
+/// counting the benchmarks it timed. Sampling names no callers. A profile of each call alone
+/// leaves the kernel out, since the `prctl`s that start and stop its sampling around every call
+/// put cycles of their own there.
 pub fn hottest(
 	profiles: &BTreeMap<String, (bool, Profile)>,
 	suite: usize,
 	all: bool,
 	sampling: &crate::perf::Sampling,
 ) -> String {
-	let each = if all || suite <= crate::metrics::SMALL {
-		SHOWN
-	} else {
-		1
-	};
 	let sampled = crate::metrics::SAMPLED;
-	let mut rows = String::new();
-	let mut left_out = false;
 	let mut per_call = false;
 	// Benchmarks timed a call at a time whose samples all fell in the kernel, which no row shows.
 	let mut kernel_only = Vec::new();
+	let mut benchmarks = Vec::new();
 	for (name, (each_call, profile)) in profiles {
 		per_call |= each_call;
 		let total: f64 = profile.functions.values().sum();
@@ -369,19 +358,18 @@ pub fn hottest(
 		if ranked.is_empty() && *each_call && total > 0.0 {
 			kernel_only.push(name.as_str());
 		}
-		left_out |= ranked.len() > each;
-		for (function, cycles) in ranked.into_iter().take(each) {
-			// A `|` in a name would split its cell.
-			writeln!(
-				rows,
-				"| {} | {} | {} | {sampled}{cycles:.0} ({:.2}%) |",
-				name.replace('|', "\\|"),
-				function.name.replace('|', "\\|"),
-				function.object.replace('|', "\\|"),
-				cycles / total * 100.0,
-			)
-			.expect("a String takes every write");
-		}
+		let lines = ranked
+			.into_iter()
+			.take(crate::hot::SHOWN)
+			.map(|(function, cycles)| crate::hot::Line {
+				function: function.name.clone(),
+				object: function.object.clone(),
+				cost: format!("{sampled}{cycles:.0}"),
+				share: cycles / total,
+				caller: None,
+			})
+			.collect();
+		benchmarks.push((name.clone(), lines));
 	}
 	let per_call_note = format!(
 		"\nA benchmark timed a call at a time shows no {KERNEL} row: the syscalls that start and stop its sampling \
@@ -392,27 +380,19 @@ pub fn hottest(
 	} else {
 		format!("Only {KERNEL} sampled in {}.\n", kernel_only.join(", "))
 	};
-	if rows.is_empty() {
-		return if kernel_note.is_empty() {
-			rows
-		} else {
-			format!("{per_call_note}\n{kernel_note}")
-		};
-	}
-	let mut out = format!(
-		"\nHottest functions by self CPU cycles a call on every thread, sampled with {} ({}); --report writes every \
-		 one:\n\n| benchmark | function | object | self cycles (share) |\n|---|---|---|---:|\n{rows}",
-		crate::perf::Sampling::NAME,
-		sampling.by
+	let mut out = crate::hot::triage(
+		&format!(
+			"Hottest functions by self CPU cycles a call on every thread, sampled with {} ({}); --report writes \
+			 every one:",
+			crate::perf::Sampling::NAME,
+			sampling.by
+		),
+		"self cycles",
+		&benchmarks,
+		suite,
+		all,
 	);
-	if left_out && each == 1 {
-		writeln!(
-			out,
-			"\nEach benchmark's hottest function alone shows: --all-details prints up to {SHOWN}."
-		)
-		.expect("a String takes every write");
-	}
-	if per_call {
+	if per_call && !(out.is_empty() && kernel_note.is_empty()) {
 		writeln!(out, "{per_call_note}").expect("a String takes every write");
 		out.push_str(&kernel_note);
 	}
@@ -626,9 +606,9 @@ mod tests {
 		assert_eq!(
 			shown,
 			[
-				"| n00 | [kernel] | kernel | ~700 (41.18%) |",
-				"| n00 | decode | bin | ~600 (35.29%) |",
-				"| n00 | memcpy | libc.so.6 | ~300 (17.65%) |",
+				"| n00 | [kernel] | kernel | ~700 (41.18%) | - |",
+				"| n00 | decode | bin | ~600 (35.29%) | - |",
+				"| n00 | memcpy | libc.so.6 | ~300 (17.65%) | - |",
 			],
 			"{small}"
 		);
@@ -639,7 +619,7 @@ mod tests {
 		// Timed a call at a time, the kernel's cycles hold the sampling's own toggles.
 		let each_call = hottest(&hot(1, true), 1, false, &sampling());
 		let shown: Vec<&str> = each_call.lines().filter(|row| row.starts_with("| n00 |")).collect();
-		assert_eq!(shown[0], "| n00 | decode | bin | ~600 (35.29%) |", "{each_call}");
+		assert_eq!(shown[0], "| n00 | decode | bin | ~600 (35.29%) | - |", "{each_call}");
 		assert!(shown.iter().all(|row| !row.contains("[kernel]")), "{each_call}");
 		assert!(each_call.contains("shows no [kernel] row"), "{each_call}");
 		// A suite past the small one's size shows each benchmark's hottest alone, unless asked for

@@ -349,7 +349,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	let heap = crate::heap::library(false)?;
 	if heap.is_none() {
 		eprintln!(
-			"swole: no allocation counts, since swole's allocation interposer runs on x86_64 Linux and macOS alone"
+			"swole: no allocation counts, since swole's allocation interposer runs on x86_64 Linux, macOS, and x86_64 MSVC Windows alone"
 		);
 	}
 	let work = work(Path::new("."))?;
@@ -2382,8 +2382,7 @@ impl Process {
 		let name = original.file_name().unwrap_or(std::ffi::OsStr::new("bench"));
 		let program =
 			std::path::absolute(dir.join(name)).map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-		std::fs::copy(original, &program)
-			.map_err(|e| format!("cannot copy {} to {}: {e}", original.display(), program.display()))?;
+		crate::copy(original, &program)?;
 		Ok((job.command_running(&program), Some(Copied(program))))
 	}
 
@@ -2705,6 +2704,7 @@ mod tests {
 			owned: Default::default(),
 			scratch: Default::default(),
 			rustflags: Default::default(),
+			valgrind_only: false,
 		};
 		let mut process = Process::spawn(&job, None, None, &dir).unwrap();
 		assert_eq!(process.sample(7).unwrap().nanos, 7);

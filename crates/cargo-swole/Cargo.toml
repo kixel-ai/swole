@@ -11,7 +11,7 @@ categories = ["development-tools::cargo-plugins", "development-tools::profiling"
 
 # These sources belong to the preloaded libraries that build.rs compiles separately.
 [package.metadata.cargo-shear]
-ignored-paths = ["allocs.rs", "interpose.rs", "preload.rs", "test_shim.rs", "trace.rs"]
+ignored-paths = ["allocs.rs", "inject.rs", "interpose.rs", "preload.rs", "test_shim.rs", "trace.rs"]
 
 # One program under two names: `swole` on its own, and `cargo swole` as Cargo runs a subcommand.
 [[bin]]
@@ -26,11 +26,26 @@ path = "src/bin/cargo-swole.rs"
 landlock = "0.4.8"
 libc = { workspace = true }
 
+# What `swole test`'s cache needs, which only Unix hosts build.
+[target.'cfg(unix)'.dependencies]
+blake3 = "1.8.9"
+mbx-cache-protocol = "0.5.23"
+memchr = "2.8.3"
+memmap2 = "0.9.12"
+# Plain HTTP only: the cache is reached through mbx-cache's loopback forwarder, and TLS would add a
+# native-code build to every consumer's install.
+ureq = { version = "3.5.2", default-features = false }
+
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.101.0", features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
     "Win32_System_SystemServices",
+    "Win32_System_Threading",
     "Win32_UI_Shell",
 ] }
 

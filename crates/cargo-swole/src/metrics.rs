@@ -336,8 +336,13 @@ impl Report {
 
 	/// Writes the report at `path`.
 	pub fn write(&self, path: &Path) -> Result<(), String> {
-		write(path, &format!("{:#}\n", self.0))
+		write_report(path, &self.0)
 	}
+}
+
+/// Writes a JSON report at `path`, creating its parent directory if needed.
+pub fn write_report(path: &Path, report: &Value) -> Result<(), String> {
+	write(path, &format!("{report:#}\n"))
 }
 
 /// Each measure of `measures` as a report holds it: its value and unit by name, and the least and
@@ -409,6 +414,10 @@ pub fn report(
 		if let Some(text) = text_bytes(base.and_then(|base| base.text.get(name)), counts.text.get(name)) {
 			entry.insert("text_bytes".to_owned(), text);
 		}
+		// A standalone run's own triage; a comparison's attribution names what moved instead.
+		if let Some(hot) = crate::hot::report(counts, name).filter(|_| base.is_none()) {
+			entry.insert("functions".to_owned(), hot);
+		}
 		// Known only where a side saw another thread, or every side watched: a count sampled but
 		// never seen threaded is one swole could not watch.
 		let threaded = counts.threaded.contains(name) || base.is_some_and(|base| base.threaded.contains(name));
@@ -419,14 +428,30 @@ pub fn report(
 		benchmarks.insert(name.clone(), entry);
 	}
 	let scaling = crate::scaling::report(base.map(Counts::shown).as_ref(), &counts.shown());
-	let base = sha.map(|commit| ReportBase { commit, host: None });
-	Report::new(
+	let base_sha = sha.map(|commit| ReportBase { commit, host: None });
+	let mut report = Report::new(
 		counter.mode(),
 		(&counts.fingerprint, &counts.host),
-		base,
+		base_sha,
 		benchmarks,
 		scaling,
-	)
+	);
+	if counter.mode() == crate::Mode::Sim {
+		valgrind_hid(&mut report, counter, counts, base);
+	}
+	report
+}
+
+/// What Valgrind hid from a `sim` run into its `report`: the host's CPU features its CPU lacks,
+/// and the benchmarks either side lists natively alone, which no count has.
+fn valgrind_hid(report: &mut Report, counter: &Counter, head: &Counts, base: Option<&Counts>) {
+	let skipped: BTreeSet<&String> = head
+		.skipped
+		.iter()
+		.chain(base.into_iter().flat_map(|base| &base.skipped))
+		.collect();
+	report.0["hidden_cpu_features"] = json!(counter.hidden_cpu_features());
+	report.0["skipped_by_valgrind"] = json!(skipped);
 }
 
 /// The size in bytes of the `.text` of the executable a benchmark ran on each side, as a report
@@ -964,11 +989,13 @@ mod tests {
 				.map(|(name, ir)| ((*name).to_owned(), details(*ir)))
 				.collect(),
 			functions: Default::default(),
+			callers: Default::default(),
 			sites: Default::default(),
 			throughput: Default::default(),
 			text: Default::default(),
 			env: Default::default(),
 			files: Default::default(),
+			skipped: Default::default(),
 		}
 	}
 

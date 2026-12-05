@@ -25,4 +25,3 @@ Spike plan:
 
 ## Related
 
-- [Surface Valgrind-hidden CPU features and native-only rows](/quest/m1/agent-profiling/valgrind-cpu-features.md) - motivates native inspection when Valgrind hides host ISA features

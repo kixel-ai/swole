@@ -3,11 +3,15 @@
 use std::path::Path;
 use std::time::Instant;
 
+use serde::Serialize;
+use serde_json::json;
+
 use crate::compare::{Checkout, git};
-use crate::{Counter, Counts, Mode, Options, measure, metrics};
+use crate::{Counter, Counts, Measure, Mode, Options, attribution, diagnose, measure, metrics};
 
 /// How a midpoint's reading sorts between the good commit's and the bad one's.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 enum Class {
 	/// Within a quarter of the gap of the good reading or below it, and clear of the bad.
 	Good,
@@ -26,10 +30,12 @@ impl Class {
 
 /// What one benchmark's headline counted: its value, and the least and most of its samples, which
 /// are the value alone for a count taken once.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 struct Reading {
 	value: f64,
+	#[serde(rename = "lower")]
 	least: f64,
+	#[serde(rename = "upper")]
 	most: f64,
 	/// Whether it took several samples, even all alike, or was counted again to confirm it.
 	sampled: bool,
@@ -116,6 +122,17 @@ struct Candidate {
 	bad: Reading,
 }
 
+/// One commit in the walk, with repeated observations of it folded into its reading.
+#[derive(Serialize)]
+struct Step<'a> {
+	#[serde(skip)]
+	index: usize,
+	commit: &'a str,
+	subject: String,
+	reading: Reading,
+	verdict: Class,
+}
+
 /// Counts each commit between `good` and `bad`, as many as halving their span takes, and prints the
 /// first that counts as `bad` does. Each builds in compare's cached worktree, so the caller's
 /// working tree, index, and stash stay as they were and the build products of one step serve the next.
@@ -127,8 +144,8 @@ pub fn bisect(args: &[String]) -> Result<(), String> {
 	};
 	let (mode, rest) = split(rest)?;
 	let options = Options::parse(&rest, mode, true)?;
-	if options.report.is_some() || options.all_details {
-		return Err("bisect prints its own table: --report and --all-details are for a count of one tree".to_owned());
+	if options.all_details {
+		return Err("bisect prints its own table: --all-details is for quick, sim, or bench".to_owned());
 	}
 	// Probed before anything builds, so a host that cannot count fails first.
 	let counter = Counter::new(mode)?;
@@ -148,8 +165,8 @@ pub fn bisect(args: &[String]) -> Result<(), String> {
 		eprintln!("swole: counted {label} in {:.1}s", started.elapsed().as_secs_f64());
 		Ok(counts)
 	};
-	let before = step(0, &options)?;
-	let after = step(last, &options)?;
+	let mut before = step(0, &options)?;
+	let mut after = step(last, &options)?;
 	// The host's own fingerprint: a commit that changes the repository's rustflags is what a
 	// bisect looks for, as it is what `compare` measures, so the rustflags a build was given
 	// label the series without keeping two counts apart.
@@ -173,40 +190,60 @@ pub fn bisect(args: &[String]) -> Result<(), String> {
 	let mut only = options.clone();
 	only.benchmarks = Some(std::iter::once(bench.clone()).collect());
 	let mut measured = vec![(0, low), (last, high)];
-	let probe = |index: usize, options: &Options| -> Result<(Reading, Option<Class>), String> {
+	let environment = before.environment.clone();
+	let probe = |index: usize, options: &Options| -> Result<(Counts, Reading, Option<Class>), String> {
 		let counts = step(index, options)?;
-		let label = describe(&chain[index])?;
-		if counts.environment != before.environment {
+		if counts.environment != environment {
+			let label = describe(&chain[index])?;
 			return Err(format!(
-				"{label} counted under fingerprint {} and {good} under {}: their counts do not compare",
-				counts.environment, before.environment
+				"{label} counted under fingerprint {} and {good} under {environment}: their counts do not compare",
+				counts.environment
 			));
 		}
-		let reading = kind
-			.read(&counts, &bench)
-			.ok_or_else(|| format!("{label} counted no {} of {bench}", kind.label()))?;
-		Ok((reading, classify(reading, low, high)))
+		let Some(reading) = kind.read(&counts, &bench) else {
+			let label = describe(&chain[index])?;
+			return Err(format!("{label} counted no {} of {bench}", kind.label()));
+		};
+		Ok((counts, reading, classify(reading, low, high)))
 	};
 	let first = search(last, |index| {
-		let (reading, class) = probe(index, &only)?;
-		measured.push((index, reading));
-		class.ok_or_else(|| {
-			format!(
+		let (counts, reading, class) = probe(index, &only)?;
+		let Some(class) = class else {
+			return Err(format!(
 				"{} counted {} of {bench} between {good}'s {} and {bad}'s {}, or over a range that spans both: the \
 				 regression is spread over several commits, or the counts are too noisy, so no one is its first",
-				describe(&chain[index]).unwrap_or_default(),
+				describe(&chain[index])?,
 				kind.label(),
 				low.show(),
 				high.show()
-			)
-		})
+			));
+		};
+		// Keep the profiles only for the two commits bounding the remaining search.
+		match class {
+			Class::Good => before = counts,
+			Class::Bad => after = counts,
+		}
+		measured.push((index, reading));
+		Ok(class)
 	})?;
+	let mut base = before.measures(&bench).expect("the predecessor counted the benchmark");
+	let mut head = after.measures(&bench).expect("the culprit counted the benchmark");
 	// A native count can move, so confirm the verdict with fresh counts on both sides.
 	// A simulated count repeats exactly.
 	if mode == Mode::Quick {
 		only.no_cache = true;
-		for (index, want) in [(first - 1, Class::Good), (first, Class::Bad)] {
-			let (again, class) = probe(index, &only)?;
+		for (index, want, original, measures) in [
+			(first - 1, Class::Good, &before, &mut base),
+			(first, Class::Bad, &after, &mut head),
+		] {
+			let (confirmation, again, class) = probe(index, &only)?;
+			let (original, confirmed) = (original.label(&bench), confirmation.label(&bench));
+			if original != confirmed {
+				return Err(format!(
+					"{} counted {bench} under fingerprint {original}, then {confirmed}: its quick counts do not compare",
+					describe(&chain[index])?
+				));
+			}
 			if class != Some(want) {
 				return Err(format!(
 					"{} did not count {} of {bench} the same twice, so quick cannot name the first bad commit: rerun, or \
@@ -221,25 +258,98 @@ pub fn bisect(args: &[String]) -> Result<(), String> {
 				.find(|(at, _)| *at == index)
 				.expect("the search counted both sides of its verdict");
 			seen.1 = seen.1.widen(again);
+			widen_measures(
+				measures,
+				&confirmation
+					.measures(&bench)
+					.expect("the confirmation counted the benchmark"),
+			);
 		}
 	}
-	measured.sort_unstable_by_key(|&(index, _)| index);
-	let mut out = format!("first bad commit {}\n\n", describe_full(&chain[first])?);
+	let steps = measured
+		.into_iter()
+		.map(|(index, reading)| {
+			let commit = &chain[index];
+			Ok(Step {
+				index,
+				commit,
+				subject: git(here, &["show", "--no-patch", "--format=%s", commit])?,
+				reading,
+				verdict: if index < first { Class::Good } else { Class::Bad },
+			})
+		})
+		.collect::<Result<Vec<_>, String>>()?;
+	let mut ordered: Vec<_> = steps.iter().collect();
+	ordered.sort_unstable_by_key(|step| step.index);
+	let (predecessor, culprit) = ordered
+		.iter()
+		.position(|step| step.index == first)
+		.map(|index| (ordered[index - 1], ordered[index]))
+		.expect("the search counted both sides of its verdict");
+	let mut out = format!("first bad commit {} {}\n\n", culprit.commit, culprit.subject);
 	out.push_str(&format!("{bench}, {} counted as {}\n\n", kind.label(), mode.name()));
 	out.push_str("| commit | subject | count | verdict |\n|---|---|---:|---|\n");
-	for (index, reading) in measured {
-		let class = if index >= first { Class::Bad } else { Class::Good };
-		let sha = &chain[index];
-		let subject = git(here, &["show", "--no-patch", "--format=%s", sha])?.replace('|', "\\|");
+	for step in ordered {
 		out.push_str(&format!(
-			"| {} | {subject} | {} | {} |\n",
-			&sha[..12],
-			reading.show(),
-			class.name()
+			"| {} | {} | {} | {} |\n",
+			&step.commit[..12],
+			step.subject.replace('|', "\\|"),
+			step.reading.show(),
+			step.verdict.name()
 		));
+	}
+	let measure = if mode == Mode::Quick {
+		"instructions:u"
+	} else {
+		kind.label()
+	};
+	let cause = diagnose::cause(&base, &head, None);
+	if let Some(cause) = &cause {
+		out.push_str(&format!("\nLikely cause: {cause}\n"));
+	}
+	let names = std::slice::from_ref(&bench);
+	out.push_str(&attribution::table(&before, &after, names));
+	out.push_str(&attribution::sites(&before, &after, names));
+	if let Some(path) = &options.report {
+		metrics::write_report(
+			path,
+			&json!({
+				"schema_version": 1,
+				"mode": "bisect",
+				"count_mode": mode.name(),
+				"culprit": culprit.commit,
+				"predecessor": predecessor.commit,
+				"benchmark": bench,
+				"measure": measure,
+				"steps": steps,
+				"base_fingerprint": before.label(&bench),
+				"fingerprint": after.label(&bench),
+				"base": metrics::side(&base),
+				"head": metrics::side(&head),
+				"cause": cause,
+				"attribution": attribution::report(&before, &after, &bench),
+				"text_bytes": metrics::text_bytes(before.text.get(&bench), after.text.get(&bench)),
+			}),
+		)?;
+		eprintln!("swole: wrote {}", path.display());
 	}
 	print!("{out}");
 	Ok(())
+}
+
+/// Retain only measures observed in both quick counts and include both in each range.
+fn widen_measures(measures: &mut Vec<Measure>, confirmation: &[Measure]) {
+	measures.retain_mut(|measure| {
+		let Some(again) = confirmation
+			.iter()
+			.find(|again| again.name == measure.name && again.unit == measure.unit)
+		else {
+			return false;
+		};
+		let reading = Reading::new(measure.value, measure.spread).widen(Reading::new(again.value, again.spread));
+		measure.spread = Some((reading.least, reading.most));
+		true
+	});
 }
 
 /// The mode a bisect counts as, `sim` unless `--mode` says `quick`, and the arguments left for the
@@ -303,12 +413,6 @@ fn chain(good_sha: &str, bad_sha: &str, good: &str, bad: &str) -> Result<Vec<Str
 fn describe(sha: &str) -> Result<String, String> {
 	let subject = git(Path::new("."), &["show", "--no-patch", "--format=%s", sha])?;
 	Ok(format!("{} {subject}", &sha[..12.min(sha.len())]))
-}
-
-/// The whole `sha` and its subject.
-fn describe_full(sha: &str) -> Result<String, String> {
-	let subject = git(Path::new("."), &["show", "--no-patch", "--format=%s", sha])?;
-	Ok(format!("{sha} {subject}"))
 }
 
 /// Each headline both endpoints counted.
@@ -459,6 +563,25 @@ mod tests {
 		assert_eq!(exact(100.0).show(), "100");
 		assert_eq!(sampled(100.0, 100.0, 100.0).show(), "~100 (100 to 100)");
 		assert_eq!(exact(1000.0).widen(exact(1020.0)).show(), "~1000 (1000 to 1020)");
+	}
+
+	#[test]
+	fn a_quick_diagnosis_accounts_for_both_counts() {
+		let misses = |value| Measure::new("LLC MPKI:u", value, "MPKI");
+		let mut base = vec![misses(1.0)];
+		let mut head = vec![misses(2.5), Measure::new("L1d MPKI:u", 10.0, "MPKI")];
+		assert!(diagnose::cause(&base, &head, None).unwrap().starts_with("memory-bound"));
+
+		widen_measures(&mut base, &[misses(1.0)]);
+		widen_measures(&mut head, &[misses(1.0)]);
+		assert_eq!(
+			head,
+			[Measure {
+				spread: Some((1.0, 2.5)),
+				..misses(2.5)
+			}]
+		);
+		assert_eq!(diagnose::cause(&base, &head, None), None);
 	}
 
 	fn candidate(bench: &str, kind: Kind, good: Reading, bad: Reading) -> Candidate {

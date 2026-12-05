@@ -1,0 +1,95 @@
+//! A library a benchmark loads after its process started, long after swole's allocation library
+//! rewrote the imports of every module loaded then, which reaches the heap through an API set's
+//! import and a delay-loaded one's, rather than kernel32's as Rust's standard library does.
+
+#![no_std]
+
+use core::ffi::{c_char, c_void};
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+	fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+	fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *const c_void;
+	fn ExitProcess(code: u32) -> !;
+}
+
+// Through the API set that names the heap's functions, as the C runtime imports them.
+#[link(name = "api-ms-win-core-heap-l1-1-0", kind = "raw-dylib")]
+unsafe extern "system" {
+	fn GetProcessHeap() -> *mut c_void;
+	fn HeapAlloc(heap: *mut c_void, flags: u32, size: usize) -> *mut c_void;
+	fn HeapFree(heap: *mut c_void, flags: u32, ptr: *mut c_void) -> i32;
+}
+
+// Through a delay-load import, which binds on its first call: the build delay-loads this API set.
+#[link(name = "api-ms-win-core-heap-l1-2-0", kind = "raw-dylib")]
+unsafe extern "system" {
+	fn HeapReAlloc(heap: *mut c_void, flags: u32, ptr: *mut c_void, size: usize) -> *mut c_void;
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+	// SAFETY: ends the process.
+	unsafe { ExitProcess(101) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn DllMain(_: *mut c_void, _: u32, _: *mut c_void) -> i32 {
+	1
+}
+
+/// The delay-load helper, which the C runtime would supply: binds the slot `slot` of the import
+/// `descriptor` describes, by name, and returns what it bound.
+///
+/// # Safety
+///
+/// The loader's thunk calls it with its image's own descriptor and slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn __delayLoadHelper2(descriptor: *const u32, slot: *mut *const c_void) -> *const c_void {
+	unsafe extern "C" {
+		static __ImageBase: u8;
+	}
+	// SAFETY: the descriptor's fields are RVAs into this image: the module's name, its addresses'
+	// table, and its names' table, whose entry at the slot's index names the function past its hint.
+	unsafe {
+		let base = &raw const __ImageBase;
+		let module = LoadLibraryA(base.add(*descriptor.add(1) as usize).cast());
+		let addresses = base.add(*descriptor.add(3) as usize) as *mut *const c_void;
+		let names = base.add(*descriptor.add(4) as usize) as *const u64;
+		let i = slot.offset_from(addresses) as usize;
+		let name = base.add(*names.add(i) as u32 as usize + 2);
+		let bound = GetProcAddress(module, name.cast());
+		if bound.is_null() {
+			ExitProcess(102);
+		}
+		*slot = bound;
+		bound
+	}
+}
+
+/// Allocates a block of 1000 bytes and one of 16 it grows to 4000, through the API set's import
+/// and the delay-loaded one's, and writes them to `out`.
+///
+/// # Safety
+///
+/// `out` holds two writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn late_alloc(out: *mut *mut c_void) {
+	// SAFETY: the process's heap, a block of it to grow, and two writable slots.
+	unsafe {
+		let heap = GetProcessHeap();
+		*out = HeapAlloc(heap, 0, 1000);
+		*out.add(1) = HeapReAlloc(heap, 0, HeapAlloc(heap, 0, 16), 4000);
+	}
+}
+
+/// Frees a block [`late_alloc`] allocated.
+///
+/// # Safety
+///
+/// `block` is one of them, freed once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn late_free(block: *mut c_void) {
+	// SAFETY: the caller's block, of the process's heap.
+	unsafe { HeapFree(GetProcessHeap(), 0, block) };
+}
