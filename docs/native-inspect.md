@@ -173,7 +173,8 @@ The remaining samples in each chase loop fall in the setup that shuffles the buf
 ## Privileges
 
 - swole's `profile.rs` samples whole CPUs, which needs `perf_event_paranoid` of at most 0 or
-  `CAP_PERFMON`. Every measurement above ran that way.
+  `CAP_PERFMON`. The measurements above did not use it: they ran under `perf record`, following
+  the benchmark's process on one pinned CPU (see [Setup](#setup)).
 - At paranoid 2, a process may only sample itself in user space. Intel PEBS supports that with
   `cycles:ppu` (not tested here, since `desktop` runs at −1). AMD IBS cannot drop kernel
   samples in hardware, so both `cycles:pp` and `cycles:ppu` fail on Zen 3 at paranoid 2. Only

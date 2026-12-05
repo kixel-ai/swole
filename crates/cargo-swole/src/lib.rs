@@ -49,6 +49,9 @@ mod cores {
 }
 mod fingerprint;
 mod heap;
+mod hot;
+#[cfg(windows)]
+mod inject;
 mod inputs;
 mod inspect;
 #[cfg(unix)]
@@ -126,13 +129,15 @@ name a line, as --benchmarks reads them. CodSpeed targets run their benchmarks t
 
 options:
   --benchmarks <file>  measure only the benchmarks it names, one a line; any it names that no
-                       benchmark has fails the run
+                       benchmark has, or that only the host and not sim's Valgrind lists, fails
+                       the run
   --allow-missing      with --benchmarks, report each name no benchmark has and measure the
                        rest, failing only when none is there, as a bisect step needs (no <base>)
   --out <file>         write the headline measures as Kixel Quest's metrics.json: instructions
                        for quick, instructions and estimated cycles for sim, time for bench,
                        with heap allocations and recorded counts (sim and quick: no <base>)
-  --report <file>      write every measure of every benchmark as JSON
+  --report <file>      write every measure of every benchmark as JSON, or for bisect, the
+                       steps and culprit attribution
   --save-builds <dir>  export a clean HEAD's linked executables (bench on Linux and macOS)
   --base-builds <dir>  reuse trusted linked executables (paired bench on Linux and macOS)
   --no-cache           measure every benchmark fresh, and keep nothing (quick and sim reuse a
@@ -251,6 +256,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 					false,
 				);
 				print!("{}", metrics::details(None, &counts.shown(), &BTreeMap::new(), &pick));
+				print!("{}", hot::table(&counts, options.all_details));
 				print!("{}", scaling::table(None, &counts.shown()));
 				if let Some(out) = &options.out {
 					metrics::File::counts(&counts, &counter)?.write(out)?;
@@ -488,6 +494,9 @@ pub(crate) struct Job {
 	/// The rustflags the host gave its build, which its count depends on, none for a program
 	/// built elsewhere.
 	rustflags: fingerprint::HostFlags,
+	/// Whether only Valgrind lists its benchmark, as a fallback for a CPU feature it hides, so no
+	/// native pass beside its count can run it.
+	valgrind_only: bool,
 }
 
 impl Job {
@@ -733,6 +742,8 @@ pub(crate) struct Counts {
 	pub details: BTreeMap<String, Vec<Measure>>,
 	/// The self cost of each function in a benchmark's first run, from sim's Callgrind profiles.
 	pub functions: BTreeMap<String, callgrind::Functions>,
+	/// Each function's callers in a benchmark's first run, from sim's Callgrind profiles.
+	pub callers: BTreeMap<String, callgrind::Callers>,
 	/// Where the allocations of a benchmark's first run came from, from sim's Callgrind profiles,
 	/// of each benchmark with allocation counts.
 	pub sites: BTreeMap<String, sites::Sites>,
@@ -745,6 +756,9 @@ pub(crate) struct Counts {
 	/// Each path each benchmark's processes read outside its measured calls, relative to the
 	/// directory swole counted in when under it.
 	pub files: BTreeMap<String, Vec<String>>,
+	/// The benchmarks the host lists and Valgrind does not, whose args check a CPU feature Valgrind
+	/// hides, which `sim` skips.
+	pub skipped: BTreeSet<String>,
 }
 
 impl Counts {
@@ -760,11 +774,13 @@ impl Counts {
 			reused: BTreeSet::new(),
 			details: BTreeMap::new(),
 			functions: BTreeMap::new(),
+			callers: BTreeMap::new(),
 			sites: BTreeMap::new(),
 			throughput: BTreeMap::new(),
 			text: BTreeMap::new(),
 			env: BTreeMap::new(),
 			files: BTreeMap::new(),
+			skipped: BTreeSet::new(),
 		}
 	}
 
@@ -835,6 +851,14 @@ impl Counter {
 		let counter = match mode {
 			Mode::Sim => {
 				let fingerprint = Fingerprint::probe()?;
+				let hidden = fingerprint.hidden_cpu_features();
+				if !hidden.is_empty() {
+					eprintln!(
+						"swole: Valgrind hides this host's CPU features {}, so code that picks a path by them counts \
+						 its fallback under sim",
+						hidden.join(", ")
+					);
+				}
 				Self {
 					fingerprint: fingerprint.label(),
 					host: fingerprint.describe(),
@@ -894,6 +918,15 @@ impl Counter {
 				format!("instructions:u ({fingerprint})"),
 				"instructions",
 			)],
+		}
+	}
+
+	/// The CPU features this host has and the CPU a count sees lacks: Valgrind's hidden ones under
+	/// `sim`, none natively.
+	pub(crate) fn hidden_cpu_features(&self) -> Vec<&'static str> {
+		match &self.kind {
+			CounterKind::Valgrind(fingerprint) => fingerprint.hidden_cpu_features(),
+			CounterKind::Perf { .. } => Vec::new(),
 		}
 	}
 
@@ -998,6 +1031,49 @@ fn valgrind(detail: Dump) -> Result<Command, String> {
 	command.args(callgrind::SIMULATION);
 	command.args(sites::options());
 	Ok(command)
+}
+
+/// `command` under the Valgrind every count runs under, writing no profile, so it sees the CPU a
+/// count does: a harness target's listing under it names the benchmarks `sim` can count.
+/// It runs as a count does, on one CPU with the preload that serves it one, so args that size by
+/// the CPUs list as they evaluate counted.
+pub(crate) fn under_valgrind(command: &Command, label: &str, preload: &Path) -> Result<Command, String> {
+	let mut command = clone(command);
+	resolve_valgrind_lib(&mut command)?;
+	command.env(ONE_CPU, "1");
+	let mut valgrind = valgrind(Dump::Function)?;
+	perf::pin_command(&mut valgrind, &[sim_cpu()?]);
+	valgrind
+		.arg("--callgrind-out-file=/dev/null")
+		.arg(command.get_program())
+		.args(command.get_args());
+	if let Some(cwd) = command.get_current_dir() {
+		valgrind.current_dir(cwd);
+	}
+	let env = environment(&command, preload, label, false)?;
+	valgrind.env_clear().envs(env).stdin(std::process::Stdio::null());
+	Ok(valgrind)
+}
+
+/// `command`'s program, arguments, directory, and environment, in a command of their own.
+fn clone(command: &Command) -> Command {
+	let mut copy = Command::new(command.get_program());
+	copy.args(command.get_args());
+	if let Some(cwd) = command.get_current_dir() {
+		copy.current_dir(cwd);
+	}
+	for (key, value) in command.get_envs() {
+		match value {
+			Some(value) => copy.env(key, value),
+			None => copy.env_remove(key),
+		};
+	}
+	copy
+}
+
+/// The host's CPU features the CPU Valgrind presents hides, as `sim` probes it.
+pub(crate) fn hidden_cpu_features() -> Result<Vec<&'static str>, String> {
+	Ok(Fingerprint::probe()?.hidden_cpu_features())
 }
 
 /// Resolves a relative Valgrind library override before a job changes directory.
@@ -1138,20 +1214,34 @@ pub(crate) fn which(program: &str) -> Option<PathBuf> {
 /// Counts the benchmarks in `dir` with `counter`: builds them, then runs each job. When
 /// `strict`, a wanted benchmark `dir` lacks fails it; a compare checks that across both trees.
 pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: bool) -> Result<Counts, String> {
-	let (dir, jobs) = prepare(dir, options, counter)?;
-	measure_jobs(&dir, &jobs, options, counter, strict)
+	let prepared = prepare(dir, options, counter)?;
+	measure_jobs(&prepared, options, counter, strict)
+}
+
+/// What [`prepare`] found: the jobs of the benchmarks in `dir`.
+pub(crate) struct Prepared {
+	pub(crate) dir: PathBuf,
+	pub(crate) jobs: Vec<Job>,
+	/// The benchmarks the host lists and Valgrind does not, which `sim` skips.
+	pub(crate) skipped: BTreeSet<String>,
 }
 
 /// The jobs of the benchmarks in `dir`: builds them and lists what each runs, for
 /// [`measure_jobs`] to count as often as it is asked, without building or listing them again.
-pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Result<(PathBuf, Vec<Job>), String> {
+/// Under `sim`, a harness target lists under Valgrind too, and its jobs are what Valgrind lists.
+pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Result<Prepared, String> {
 	// Absolute, since each job runs in a directory of its own choosing.
 	let dir = dir
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
 	let dir = &dir;
+	let mut skipped = BTreeSet::new();
 	let jobs = if options.programs.is_empty() {
-		cargo::jobs(dir, &cargo::Build { args: &options.cargo })?
+		let mut found = cargo::discover(dir, &cargo::Build { args: &options.cargo }, None)?;
+		if matches!(counter.kind, CounterKind::Valgrind(_)) {
+			skipped = found.under_valgrind()?;
+		}
+		found.jobs()
 	} else {
 		if let Some(build) = &options.build {
 			eprintln!("swole: {build}");
@@ -1176,6 +1266,7 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 				owned: BTreeMap::new(),
 				scratch: BTreeSet::new(),
 				rustflags: fingerprint::HostFlags::default(),
+				valgrind_only: false,
 			})
 			.collect()
 	};
@@ -1185,18 +1276,33 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 			job.label
 		));
 	}
-	Ok((dir.clone(), jobs))
+	Ok(Prepared {
+		dir: dir.clone(),
+		jobs,
+		skipped,
+	})
+}
+
+/// Why `sim` cannot count `names`, which the host lists and Valgrind does not, CPU features
+/// `hidden` from it.
+pub(crate) fn vanished(names: &[&str], hidden: &[&str]) -> String {
+	let why = if hidden.is_empty() {
+		"its CPU differs from the host's".to_owned()
+	} else {
+		format!("Valgrind hides host CPU features {}", hidden.join(", "))
+	};
+	format!("{} listed natively, absent under Valgrind; {why}", names.join(", "))
 }
 
 /// Counts the benchmarks of `jobs`, from [`prepare`] in `dir`, that `options` wants. When
 /// `strict`, a wanted benchmark none has fails it.
 pub(crate) fn measure_jobs(
-	dir: &Path,
-	jobs: &[Job],
+	prepared: &Prepared,
 	options: &Options,
 	counter: &Counter,
 	strict: bool,
 ) -> Result<Counts, String> {
+	let Prepared { dir, jobs, skipped } = prepared;
 	let valgrind = matches!(counter.kind, CounterKind::Valgrind(_));
 	let preload = if valgrind { preload::sim()? } else { preload::install()? };
 	fits(
@@ -1204,11 +1310,32 @@ pub(crate) fn measure_jobs(
 		LAUNCH + VALGRIND_ROOM,
 	)?;
 	let mut jobs: Vec<&Job> = jobs.iter().collect();
+	// A benchmark Valgrind lists none of is skipped, said so; one --benchmarks names fails the run
+	// unless --allow-missing.
+	let skipped: BTreeSet<String> = skipped
+		.iter()
+		.filter(|name| options.benchmarks.as_ref().is_none_or(|wanted| wanted.contains(*name)))
+		.cloned()
+		.collect();
+	if !skipped.is_empty() {
+		let names: Vec<&str> = skipped.iter().map(String::as_str).collect();
+		let why = vanished(&names, &counter.hidden_cpu_features());
+		if options.benchmarks.is_none() || options.allow_missing {
+			eprintln!("swole: warning: skipped {why}");
+		} else if strict {
+			return Err(why);
+		}
+		// Otherwise a compare fails on it, once both sides are counted.
+	}
 	if let Some(wanted) = &options.benchmarks {
 		// Where every job names its benchmark, a name none has fails before any runs.
 		if strict && jobs.iter().all(|job| job.expect.is_some()) {
 			let known: BTreeSet<&String> = jobs.iter().filter_map(|job| job.expect.as_ref()).collect();
-			absent(wanted, |name| known.contains(name), options.allow_missing)?;
+			absent(
+				wanted,
+				|name| known.contains(name) || skipped.contains(name),
+				options.allow_missing,
+			)?;
 		}
 		// A job that runs one known benchmark runs only when wanted; a program runs
 		// whichever it holds.
@@ -1229,6 +1356,9 @@ pub(crate) fn measure_jobs(
 	for job in &jobs {
 		let (hit, plan) = match reuse
 			.as_ref()
+			// One only Valgrind lists keeps no result, which would hold no allocations once the
+			// host lists it too.
+			.filter(|_| !job.valgrind_only)
 			.map(|reuse| reuse.lookup(job, &preload, dir))
 			.transpose()?
 		{
@@ -1312,6 +1442,7 @@ pub(crate) fn measure_jobs(
 		}
 	}
 	let mut counts = Counts::none(counter);
+	counts.skipped = skipped.clone();
 	counts.reused = reused_names;
 	// Every job has the build's flags, and with no job nothing counts under a fingerprint.
 	let rustflags = jobs.first().map(|job| job.rustflags.clone()).unwrap_or_default();
@@ -1462,6 +1593,7 @@ pub(crate) fn measure_jobs(
 			allocs.insert(found.name.clone(), measures);
 		}
 		if !found.functions.is_empty() {
+			counts.callers.insert(found.name.clone(), found.callers);
 			counts.functions.insert(found.name, found.functions);
 		}
 	}
@@ -1536,7 +1668,11 @@ pub(crate) fn measure_jobs(
 	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
 	if let Some(wanted) = &options.benchmarks {
 		if strict {
-			let absent = absent(wanted, |name| counts.counts.contains_key(name), options.allow_missing)?;
+			let absent = absent(
+				wanted,
+				|name| counts.counts.contains_key(name) || skipped.contains(name),
+				options.allow_missing,
+			)?;
 			if !absent.is_empty() {
 				report(&absent)?;
 			}
@@ -1546,6 +1682,7 @@ pub(crate) fn measure_jobs(
 		counts.threaded.retain(|name| wanted.contains(name));
 		counts.details.retain(|name, _| wanted.contains(name));
 		counts.functions.retain(|name, _| wanted.contains(name));
+		counts.callers.retain(|name, _| wanted.contains(name));
 		counts.sites.retain(|name, _| wanted.contains(name));
 		counts.throughput.retain(|name, _| wanted.contains(name));
 		counts.text.retain(|name, _| wanted.contains(name));
@@ -1747,8 +1884,16 @@ fn run(
 							CounterKind::Perf { pmu, passes, .. } => native(job, &dir, preload, pmu, passes, threaded),
 						};
 						// A harness job measures its one benchmark, whose allocations its own pass counts.
+						// One only Valgrind lists runs natively as no benchmark, so has no allocations counted.
+						if let (Ok([found]), true) = (result.as_deref(), job.valgrind_only) {
+							eprintln!(
+								"swole: warning: counted no allocations of {}, which only Valgrind lists, as a fallback for a \
+								 CPU feature it hides, so the native allocation pass cannot run it",
+								found.name
+							);
+						}
 						if let (Ok([found]), Some(heap)) = (result.as_deref_mut(), preloads.heap)
-							&& job.watched()
+							&& job.watched() && !job.valgrind_only
 						{
 							let pass = heap::Pass {
 								library: heap,
@@ -1903,6 +2048,8 @@ struct Found {
 	heap_input_error: Option<String>,
 	/// The self cost of each function that ran, when Callgrind profiled it.
 	functions: callgrind::Functions,
+	/// Each function's callers, when Callgrind profiled it.
+	callers: callgrind::Callers,
 	/// The stacks its allocations came from, when Callgrind profiled it.
 	stacks: sites::Stacks,
 	/// What its processes read of the host.
@@ -1920,9 +2067,13 @@ const PRELOAD: &str = if cfg!(target_os = "macos") {
 };
 
 /// The whole environment `command` launches with: this process's, as `command` changes it.
-fn launched(command: &Command) -> BTreeMap<OsString, OsString> {
+pub(crate) fn launched(command: &Command) -> BTreeMap<OsString, OsString> {
 	let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
 	for (key, value) in command.get_envs() {
+		// Windows names variables case-insensitively, so `PATH` replaces an inherited `Path`, which
+		// would otherwise sort after it and win once the map is applied.
+		#[cfg(windows)]
+		env.retain(|inherited, _| !inherited.eq_ignore_ascii_case(key));
 		match value {
 			Some(value) => env.insert(key.to_owned(), value.to_owned()),
 			None => env.remove(key),
@@ -2111,6 +2262,7 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 		allocs: None,
 		heap_input_error: None,
 		functions: callgrind::Functions::new(),
+		callers: callgrind::Callers::new(),
 		stacks: sites::Stacks::new(),
 		inputs: trace,
 	}])
@@ -2279,6 +2431,7 @@ fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str, cpu: usize) ->
 			allocs: None,
 			heap_input_error: None,
 			functions: benchmark.functions,
+			callers: benchmark.callers,
 			stacks: benchmark.stacks,
 			inputs: inputs::Trace::default(),
 		});
@@ -2331,6 +2484,22 @@ fn script(path: &Path, text: &str) {
 mod tests {
 	use super::*;
 
+	#[cfg(windows)]
+	#[test]
+	fn launched_overrides_a_variable_in_any_case() {
+		let mut command = Command::new("swole");
+		command.env("pATh", "override").env_remove("sYSTEMrOOT");
+		let env = launched(&command);
+		let named = |name: &str| {
+			env.iter()
+				.filter(|(key, _)| key.eq_ignore_ascii_case(name))
+				.map(|(_, value)| value.as_os_str())
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(named("Path"), [OsStr::new("override")]);
+		assert!(named("SystemRoot").is_empty());
+	}
+
 	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 	pub(super) fn harness_job(command: Command) -> Job {
 		Job {
@@ -2342,6 +2511,7 @@ mod tests {
 			owned: Default::default(),
 			scratch: Default::default(),
 			rustflags: Default::default(),
+			valgrind_only: false,
 		}
 	}
 

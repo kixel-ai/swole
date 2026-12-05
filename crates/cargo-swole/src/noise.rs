@@ -656,11 +656,13 @@ mod tests {
 			},
 			details: BTreeMap::from([("b".to_owned(), measures)]),
 			functions: BTreeMap::new(),
+			callers: BTreeMap::new(),
 			sites: BTreeMap::new(),
 			throughput: BTreeMap::new(),
 			text: BTreeMap::new(),
 			env: BTreeMap::new(),
 			files: BTreeMap::new(),
+			skipped: Default::default(),
 		}
 	}
 
