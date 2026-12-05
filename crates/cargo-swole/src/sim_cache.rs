@@ -21,24 +21,18 @@ use crate::test::cache::{Roots, current, unsettled};
 use crate::test::packages::{Built, Request};
 use crate::{Counter, Counts, Found, Job, Options, Prepared, Replay, cargo, inspect, preload};
 
-const INDEX: &str = "swole-sim-pkg-v1";
-const BENCHMARK: &str = "swole-sim-bench-v1";
+const INDEX: &str = "swole-sim-pkg-v2";
+const BENCHMARK: &str = "swole-sim-bench-v2";
 const KEY_FILE: &str = "SWOLE_SIM_ENV_KEY_FILE";
 
 #[derive(Deserialize, Serialize)]
 struct Listing {
-	candidates: Vec<Candidate>,
+	targets: BTreeMap<String, Target>,
+	listers: Vec<Target>,
 	skipped: BTreeSet<String>,
 }
 
-/// A build candidate has every listed benchmark. Only an exact measurement can supply a result.
-#[derive(Deserialize, Serialize)]
-struct Candidate {
-	name: String,
-	target: Option<Target>,
-}
-
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Target {
 	binary: String,
 	cwd: String,
@@ -65,11 +59,12 @@ pub(crate) struct Cache {
 	request: Request,
 	roots: Roots,
 	probe: Fingerprint,
-	primary: Key,
+	primary: Option<Key>,
+	tools: String,
 	env_key: Option<[u8; 32]>,
 	flags: HostFlags,
 	sources: Option<Vec<Input>>,
-	candidates: BTreeMap<String, Candidate>,
+	targets: BTreeMap<PathBuf, Option<Target>>,
 	pending: Vec<(Key, Vec<Input>, String)>,
 	started: SystemTime,
 	can_discover: bool,
@@ -105,7 +100,8 @@ impl Cache {
 		);
 		insert("rustflags", flags_key(&roots, &flags));
 		insert("heap", preload::heap_hash(true));
-		insert("tools", reuse::tools(Path::new(&probe.valgrind_dir)).ok()?);
+		let tools = reuse::tools(Path::new(&probe.valgrind_dir)).ok()?;
+		insert("tools", tools.clone());
 		insert(
 			"selection",
 			blake3::hash(json!(options.benchmarks).to_string().as_bytes())
@@ -113,7 +109,14 @@ impl Cache {
 				.to_string(),
 		);
 		request.sim_key(&mut vars);
-		let primary = Key::new("swole sim build", &[], vars, BTreeMap::new());
+		let primary = cargo::sim_default_linker(dir, &options.cargo)
+			.ok()
+			.filter(|default| *default)
+			.and_then(|_| build_tools(dir, &flags))
+			.map(|tools| {
+				vars.insert("build_tools".to_owned(), tools.into());
+				Key::new("swole sim build", &[], vars, BTreeMap::new())
+			});
 		let env_key = std::env::var_os(KEY_FILE).and_then(|path| {
 			let key = read_key(Path::new(&path));
 			if key.is_none() {
@@ -129,10 +132,11 @@ impl Cache {
 			roots,
 			probe: probe.clone(),
 			primary,
+			tools,
 			env_key,
 			flags,
 			sources: None,
-			candidates: BTreeMap::new(),
+			targets: BTreeMap::new(),
 			pending: Vec::new(),
 			started: SystemTime::now(),
 			can_discover,
@@ -176,23 +180,23 @@ impl Cache {
 			}
 			Ok(())
 		})?;
-		if source_error.is_none()
+		if self.primary.is_some()
+			&& source_error.is_none()
 			&& discovered.rustflags == self.flags
 			&& self.request.root.join("Cargo.lock").is_file()
-			&& discovered.build_env().iter().all(|line| {
-				let (name, value) = line
-					.split_once('=')
-					.map_or((line.as_str(), None), |(name, value)| (name, Some(value)));
-				std::env::var_os(name).as_deref() == value.map(OsStr::new)
-			}) {
-			self.sources = built
-				.sim_inputs(&self.roots, &self.request, |name| {
-					Some(Input {
-						path: format!("env:{name}"),
-						seen: self.environment("build", name, std::env::var_os(name).as_deref())?,
-					})
-				})
-				.ok();
+		{
+			let compile = discovered
+				.build_env()
+				.iter()
+				.map(|line| self.compile_input(line))
+				.collect::<Option<Vec<_>>>();
+			self.sources = compile.and_then(|compile| {
+				let mut inputs = built
+					.sim_inputs(&self.roots, &self.request, |name| self.env_input("env", "build", name))
+					.ok()?;
+				inputs.extend(compile);
+				Some(inputs)
+			});
 		}
 		let skipped = discovered.under_valgrind()?;
 		let prepared = Prepared {
@@ -201,43 +205,59 @@ impl Cache {
 			skipped,
 		};
 		let preload = preload::sim()?;
-		for job in &prepared.jobs {
-			self.candidates.insert(
-				job.label.clone(),
-				Candidate {
-					name: job.label.clone(),
-					target: None,
-				},
-			);
+		let mut hits = BTreeMap::new();
+		let mut candidates = BTreeMap::new();
+		for job in prepared.jobs.iter().filter(|job| wanted(options, &job.label)) {
+			let program = PathBuf::from(job.command.get_program());
+			if job.valgrind_only || !job.watched() {
+				continue;
+			}
+			if !self.targets.contains_key(&program) {
+				let target = self.target(job, &preload);
+				self.targets.insert(program.clone(), target);
+			}
+			if let Some(Some(target)) = self.targets.get(&program)
+				&& self.can_discover
+				&& let Some(hit) = self.find(&job.label, target, &crate::launched(&job.command))?
+			{
+				hits.insert(job.label.clone(), hit);
+				candidates.insert(job.label.clone(), program);
+			}
 		}
-		let mut record = |job: &Job, found: &Found| self.record(job, found, &preload);
+		let mut record = |job: &Job, found: &Found| {
+			if self.record(job, found) {
+				candidates.insert(job.label.clone(), PathBuf::from(job.command.get_program()));
+			}
+		};
 		let counts = crate::measure_jobs_with(
 			&prepared,
 			options,
 			counter,
 			strict,
 			Replay {
-				hits: BTreeMap::new(),
+				hits,
 				record: Some(&mut record),
 			},
 		)?;
-		self.publish(prepared.skipped)?;
+		let selected = prepared.jobs.iter().filter(|job| wanted(options, &job.label)).count();
+		self.publish(&discovered, prepared.skipped, candidates, selected, &preload)?;
 		Ok(counts)
 	}
 
 	fn before_build(&self, dir: &Path, options: &Options) -> Result<Option<(Prepared, Hits)>, String> {
-		if !self.can_discover {
+		if !self.can_discover || std::env::var_os("SWOLE_HEAP").is_some() {
 			return Ok(None);
 		}
+		let Some(primary) = &self.primary else { return Ok(None) };
 		let Some((listing, build)) = self.tasks.find(
-			&self.primary,
+			primary,
 			|input| self.build_input(input),
 			|inputs, lines| {
 				let [line] = lines else {
 					return None;
 				};
 				let listing = serde_json::from_str::<Listing>(line).ok()?;
-				let names = inputs.iter().filter_map(|input| input.path.strip_prefix("env:"));
+				let names = inputs.iter().filter_map(|input| input.path.strip_prefix("compile:"));
 				Some((
 					listing,
 					names
@@ -252,17 +272,16 @@ impl Cache {
 		else {
 			return Ok(None);
 		};
+		if !listing.listers.iter().all(|target| self.verify_loader(target)) {
+			return Ok(None);
+		}
 		let ambient: BTreeMap<_, _> = std::env::vars_os().collect();
 		let mut jobs = Vec::new();
 		let mut hits = BTreeMap::new();
-		for candidate in listing.candidates {
-			let name = candidate.name;
-			if !wanted(options, &name) {
-				continue;
-			}
-			let Some(target) = candidate.target.filter(|target| self.verify_loader(target)) else {
+		for (name, target) in listing.targets {
+			if !wanted(options, &name) || !self.verify_loader(&target) {
 				return Ok(None);
-			};
+			}
 			let Some(hit) = self.find(&name, &target, &ambient)? else {
 				return Ok(None);
 			};
@@ -300,9 +319,31 @@ impl Cache {
 		Ok((!hits.is_empty()).then_some((prepared, hits)))
 	}
 
+	fn compile_input(&self, line: &str) -> Option<Input> {
+		let (name, value) = line
+			.split_once('=')
+			.map_or((line, None), |(name, value)| (name, Some(OsStr::new(value))));
+		(std::env::var_os(name).as_deref() == value).then_some(())?;
+		self.env_input("compile", "build", name)
+	}
+
+	fn env_input(&self, prefix: &str, phase: &str, name: &str) -> Option<Input> {
+		Some(Input {
+			path: format!("{prefix}:{name}"),
+			seen: self.environment(phase, name, std::env::var_os(name).as_deref())?,
+		})
+	}
+
 	fn build_input(&self, input: &Input) -> Option<String> {
-		if let Some(name) = input.path.strip_prefix("env:") {
+		if let Some(name) = input
+			.path
+			.strip_prefix("env:")
+			.or_else(|| input.path.strip_prefix("compile:"))
+		{
 			return self.environment("build", name, std::env::var_os(name).as_deref());
+		}
+		if let Some(name) = input.path.strip_prefix("list:") {
+			return self.environment("list", name, std::env::var_os(name).as_deref());
 		}
 		current(&self.roots, input)
 	}
@@ -331,6 +372,7 @@ impl Cache {
 			"fingerprint": self.probe.with_libc(target.libc.clone()).label(),
 			"loader": blake3::hash(json!(target.libraries).to_string().as_bytes()).to_hex().to_string(),
 			"heap": preload::heap_hash(true),
+			"tools": self.tools,
 		});
 		Key::new(
 			"swole sim",
@@ -341,12 +383,16 @@ impl Cache {
 	}
 
 	fn target(&self, job: &Job, preload: &Path) -> Option<Target> {
-		let program = Path::new(job.command.get_program());
+		self.loader_target(&job.command, &job.owned, preload)
+	}
+
+	fn loader_target(&self, command: &Command, owned: &BTreeMap<PathBuf, String>, preload: &Path) -> Option<Target> {
+		let program = Path::new(command.get_program());
 		if reuse::imports_environ(program).ok()? {
 			return None;
 		}
-		let cwd = job.command.get_current_dir()?;
-		let env = crate::launched(&job.command);
+		let cwd = command.get_current_dir()?;
+		let env = crate::launched(command);
 		if custom_loader(&env)
 			|| env.get(OsStr::new("VALGRIND_LIB")).map(OsString::as_os_str)
 				!= std::env::var_os("VALGRIND_LIB").as_deref()
@@ -369,8 +415,7 @@ impl Cache {
 			}
 		}
 		let libraries = self.loader_inputs(program, preload, &loader, &guest, &env)?;
-		let owned = job
-			.owned
+		let owned = owned
 			.iter()
 			.map(|(path, label)| {
 				Some((
@@ -392,7 +437,10 @@ impl Cache {
 	fn verify_loader(&self, target: &Target) -> bool {
 		// A pre-build hit needs a live local witness for the benchmark's libc, even when
 		// the process that probed the host links another one.
-		if custom_loader(&std::env::vars_os().collect()) || std::env::var_os("LD_LIBRARY_PATH").is_some() {
+		if custom_loader(&std::env::vars_os().collect())
+			|| std::env::var_os("LD_LIBRARY_PATH").is_some()
+			|| std::env::var_os("GLIBC_TUNABLES").is_some()
+		{
 			return false;
 		}
 		if !target
@@ -583,20 +631,16 @@ impl Cache {
 	}
 
 	/// Stages a result after the local cache verified its observations.
-	fn record(&mut self, job: &Job, found: &Found, preload: &Path) {
-		if self.sources.is_none() || found.threaded {
-			return;
-		}
-		let Some(target) = self.target(job, preload) else {
-			return;
+	fn record(&mut self, job: &Job, found: &Found) -> bool {
+		let program = Path::new(job.command.get_program());
+		let Some(Some(target)) = self.targets.get(program) else {
+			return false;
 		};
-		let Some((observed, text)) = self.portable(job, found, &target) else {
-			return;
+		let Some((observed, text)) = self.portable(job, found, target) else {
+			return false;
 		};
-		self.pending.push((self.key(&job.label, &target), observed, text));
-		if let Some(candidate) = self.candidates.get_mut(&job.label) {
-			candidate.target = Some(target);
-		}
+		self.pending.push((self.key(&job.label, target), observed, text));
+		true
 	}
 
 	fn portable(&self, job: &Job, found: &Found, target: &Target) -> Option<(Vec<Input>, String)> {
@@ -694,15 +738,26 @@ impl Cache {
 		Some((observed, json!({ "found": encoded, "text": text }).to_string()))
 	}
 
-	fn publish(&mut self, skipped: BTreeSet<String>) -> Result<(), String> {
-		let Some(mut inputs) = self.sources.take() else {
+	fn publish(
+		&mut self,
+		discovered: &cargo::Discovered,
+		skipped: BTreeSet<String>,
+		candidates: BTreeMap<String, PathBuf>,
+		selected: usize,
+		preload: &Path,
+	) -> Result<(), String> {
+		// Per-benchmark results name an actual executable even when its build or listing is opaque.
+		for (key, inputs, result) in self.pending.drain(..) {
+			self.tasks.store(&key, &inputs, &[result], Duration::ZERO)?;
+		}
+		let (Some(primary), Some(mut inputs)) = (&self.primary, self.sources.take()) else {
 			return Ok(());
 		};
-		if self.pending.is_empty() {
+		if candidates.is_empty() || candidates.len() != selected {
 			return Ok(());
 		}
-		// The executable's build and the run's input checks must agree with what now
-		// occupies the workspace. Cargo is allowed to create its resolved lockfile.
+		// The executable's build and observations must agree with what now occupies the workspace.
+		// Cargo is allowed to create its resolved lockfile.
 		if inputs
 			.iter()
 			.any(|input| self.build_input(input).as_deref() != Some(&input.seen))
@@ -710,17 +765,82 @@ impl Cache {
 		{
 			return Ok(());
 		}
-		for (key, inputs, result) in self.pending.drain(..) {
-			self.tasks.store(&key, &inputs, &[result], Duration::ZERO)?;
-		}
+		let Some((listers, observations)) = self.listing_inputs(discovered, preload) else {
+			return Ok(());
+		};
+		inputs.extend(observations);
 		inputs.sort();
 		inputs.dedup();
-		let listing = Listing {
-			candidates: std::mem::take(&mut self.candidates).into_values().collect(),
+		let targets = candidates
+			.into_iter()
+			.map(|(name, path)| {
+				(
+					name,
+					self.targets[&path]
+						.as_ref()
+						.expect("a replayable candidate has a verified target")
+						.clone(),
+				)
+			})
+			.collect();
+		let listing = serde_json::to_string(&Listing {
+			targets,
+			listers,
 			skipped,
-		};
-		let listing = serde_json::to_string(&listing).expect("a listing serializes");
-		self.tasks.store(&self.primary, &inputs, &[listing], Duration::ZERO)
+		})
+		.expect("a listing serializes");
+		self.tasks.store(primary, &inputs, &[listing], Duration::ZERO)
+	}
+
+	/// Watches both listings, including targets that currently produce no rows. They have to
+	/// agree with the ordinary discovery that supplied the names and the skips.
+	fn listing_inputs(&self, found: &cargo::Discovered, guest: &Path) -> Option<(Vec<Target>, Vec<Input>)> {
+		if found.unlisted {
+			return None;
+		}
+		let native = preload::install().ok()?;
+		let mut listers = Vec::new();
+		let mut observed = Vec::new();
+		for listed in &found.listed {
+			let command = listed.list_command(&found.root);
+			let program = Path::new(command.get_program());
+			if !listed.swole() {
+				return None;
+			}
+			let target = match self.targets.get(program) {
+				Some(target) => target.clone()?,
+				None => self.loader_target(&command, &BTreeMap::new(), guest)?,
+			};
+			if !self.verify_loader(&target) {
+				return None;
+			}
+			listers.push(target);
+			for (is_guest, preload) in [(false, native.as_path()), (true, guest)] {
+				let scratch = cargo::Scratch::create().ok()?;
+				let trace = listed.attest(&found.root, is_guest, preload, &scratch.0)?;
+				if trace.cache_partial
+					|| trace.opaque_input
+					|| !trace.files.is_empty()
+					|| !trace.cgroup_callers.is_empty()
+					|| !trace.cgroup_stat_callers.is_empty()
+					|| !trace.task_callers.is_empty()
+					|| trace.launched_env.iter().any(|name| !harness_var(name))
+				{
+					return None;
+				}
+				let env = crate::launched(&command);
+				for (name, values) in trace.env {
+					let value = std::env::var_os(&name);
+					if values != BTreeSet::from([traced(value.as_deref())])
+						|| env.get(OsStr::new(&name)) != value.as_ref()
+					{
+						return None;
+					}
+					observed.push(self.env_input("list", "list", &name)?);
+				}
+			}
+		}
+		Some((listers, observed))
 	}
 }
 
@@ -789,6 +909,104 @@ impl FileInput {
 		trace.files.insert(line);
 		Some(())
 	}
+}
+
+/// Overrides can select drivers and files outside the default toolchain closure.
+pub(crate) fn native_override(name: &str) -> bool {
+	native_variable(name).is_some()
+}
+
+fn native_variable(name: &str) -> Option<&str> {
+	let name = name
+		.strip_prefix("HOST_")
+		.or_else(|| name.strip_prefix("TARGET_"))
+		.unwrap_or(name);
+	[
+		"CC",
+		"CXX",
+		"LD",
+		"AS",
+		"AR",
+		"RANLIB",
+		"CFLAGS",
+		"CXXFLAGS",
+		"LDFLAGS",
+		"COMPILER_PATH",
+		"GCC_EXEC_PREFIX",
+		"LIBRARY_PATH",
+		"CPATH",
+		"C_INCLUDE_PATH",
+		"CPLUS_INCLUDE_PATH",
+		"CROSS_COMPILE",
+		"RUSTC_LINKER",
+	]
+	.into_iter()
+	.find(|kind| name == *kind || name.strip_prefix(kind).is_some_and(|suffix| suffix.starts_with('_')))
+}
+
+fn build_tools(dir: &Path, flags: &HostFlags) -> Option<String> {
+	// Arbitrary linker arguments may name response files, scripts, or object files. Their
+	// contents are not in rustc dep-info, but the resulting executable is checked after build.
+	if flags.flags.iter().any(|flag| {
+		let flag = flag.replace('_', "-");
+		flag.starts_with('@')
+			|| flag.split([' ', '=']).any(|word| {
+				matches!(
+					word.trim_start_matches("-C"),
+					"link-arg" | "link-args" | "linker" | "linker-flavor"
+				)
+			}) || flag.starts_with("-L")
+			|| flag.starts_with("--library-path")
+	}) {
+		return None;
+	}
+	// A compiler driver can select other binaries, headers, and startup objects. Use the
+	// immutable Nix toolchain closure as its identity. Mutable toolchains still share by the
+	// executable they actually produced.
+	let path = std::env::var_os("PATH")?;
+	let resolve = |program: &Path| {
+		use std::os::unix::fs::PermissionsExt as _;
+		let executable = |file: &Path| {
+			file.metadata()
+				.is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+		};
+		if program.is_absolute() {
+			executable(program).then(|| program.to_owned())
+		} else if program.file_name() == Some(program.as_os_str()) {
+			std::env::split_paths(&path)
+				.map(|part| dir.join(part).join(program))
+				.find(|file| executable(file))
+		} else {
+			None
+		}
+	};
+	let mut tools = BTreeMap::new();
+	let pinned = |path: PathBuf| {
+		let path = path.canonicalize().ok()?;
+		path.starts_with("/nix/store").then_some(path)
+	};
+	for program in ["cc", "c++", "gcc", "g++", "ld", "as", "ar", "ranlib"] {
+		if let Some(executable) = resolve(Path::new(program)) {
+			tools.insert(program.to_owned(), pinned(executable)?);
+		} else if matches!(program, "cc" | "ld") {
+			return None;
+		}
+	}
+	for (name, value) in std::env::vars_os() {
+		let name = name.to_str()?;
+		let Some(kind) = native_variable(name).filter(|_| !value.is_empty()) else {
+			continue;
+		};
+		if !matches!(kind, "CC" | "CXX" | "LD" | "AS" | "AR" | "RANLIB") {
+			return None;
+		}
+		tools.insert(name.to_owned(), pinned(resolve(Path::new(&value))?)?);
+	}
+	Some(
+		blake3::hash(serde_json::to_string(&tools).ok()?.as_bytes())
+			.to_hex()
+			.to_string(),
+	)
 }
 
 fn wanted(options: &Options, name: &str) -> bool {

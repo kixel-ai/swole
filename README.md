@@ -13,9 +13,9 @@ tree:
 - `swole quick`, an agent's local spot-check, counts them [natively](#quick), once each (and with
   `<base>`, again for each [noise floor](#noise-floors)), with the host's Linux perf counters, 20 to
   50 times faster, and comparable only on hosts like this one.
-- `swole bench`, what gates a release, [times](#bench) them by wall clock on Linux, macOS, or x86_64 Windows, alone or paired
-  with a base commit's, beside what each process used and every perf counter the host's
-  [capabilities](#capabilities) allow.
+- `swole bench`, what gates a release, [times](#bench) them by wall clock on x86_64 or aarch64 Linux
+  with glibc, macOS, or x86_64 Windows, alone or paired with a base commit's, beside what each process
+  used and every perf counter the host's [capabilities](#capabilities) allow.
 
 Each mode also counts each harness benchmark's [heap allocations](#allocations), with no
 privilege, in a pass of its own.
@@ -30,7 +30,10 @@ Three crates:
 - `cargo-swole`, the runner, installed as both `swole` and `cargo swole`.
 
 ```bash
+# On x86_64 or aarch64 Linux with glibc, macOS, or x86_64 Windows with MSVC:
 cargo install --locked cargo-swole
+# Or install an attested prebuilt binary, from releases after 0.1.2:
+cargo binstall cargo-swole
 # Or run it from Nix, pinning a revision with github:kixel-ai/swole/<rev>:
 nix run github:kixel-ai/swole -- sim --out metrics.json
 ```
@@ -38,7 +41,7 @@ nix run github:kixel-ai/swole -- sim --out metrics.json
 Use a runner and harness from the same release: the runner refuses a harness whose crate
 version differs from its own, and `cargo install --locked cargo-swole@<version>` pins one. A Git
 or Nix build of a revision pairs with the harness at that same revision, since two revisions
-sharing a version pass the check. With a Cargo install, put Valgrind 3.20 or later on `PATH`
+sharing a version pass the check. Outside Nix, put Valgrind 3.20 or later on `PATH`
 for `sim` and `inspect`, and `objdump` for `inspect`.
 
 The commands below show usage with swole harness targets. CodSpeed targets execute their
@@ -373,9 +376,9 @@ each harness target under the Valgrind it counts under too, and counts what that
 benchmark only the host lists is skipped, named on stderr with the features Valgrind hides; one
 `--benchmarks` names fails the run, unless `--allow-missing`, which skips it with the same
 warning. A `sim` report holds both as `hidden_cpu_features` and `skipped_by_valgrind`. A
-benchmark only Valgrind lists, such as such a feature's fallback, is counted, without
-[allocations](#allocations), whose pass runs natively, and says so. `swole inspect` lists the
-same way.
+benchmark only Valgrind lists, such as such a feature's fallback, is counted, its
+[allocations](#allocations) too, since `sim`'s allocation pass runs under the same Valgrind.
+`swole inspect` lists the same way.
 
 ## Fingerprints
 
@@ -475,8 +478,9 @@ or startup library linked against `environ` measures fresh, including benchmarks
 system calls are outside the input trace.
 
 With an mbx-cache remote configured, `sim` can reuse exact results across checkouts before
-building. The shared cache verifies the build inputs, guest libraries, setup fixture contents,
-and missing paths. Directory listings and metadata lookups stay local unless swole can prove
+building. The shared cache verifies the build and listing inputs, guest libraries, setup fixture contents,
+and missing paths. A run that needs to build can still replay individual exact results against
+the executables Cargo produced. Directory listings and metadata lookups stay local unless swole can prove
 the caller consumes only portable data, as with the sizing stat in Rust's `std::fs::read`.
 Runners using the same 32-byte key file at `SWOLE_SIM_ENV_KEY_FILE` can also share results
 that depend on named environment variables. The remote receives keyed digests for those inputs.
@@ -660,11 +664,10 @@ what each job gets; the native [fingerprint](#fingerprints) holds all of it.
   syscall and scheduler tracepoints readable under tracefs, outside a nested PID namespace such as
   a container's, whose thread IDs a wakeup's record does not use: `bench` traces where each benchmark's threads
   [wait off the CPU](#off-cpu-waits), printing that it does or why it cannot.
-- No tier, above 2 without `CAP_PERFMON`, or a host without a PMU, or one that does not let a
-  process read its counters in user space (`cap_user_rdpmc` off), or a CPU other than x86_64, or
-  macOS: `bench` times by wall clock with rusage alone, saying why, and `quick` fails. A Linux
-  host without a usable PMU still traces off-CPU waits where it grants the L-1 row's privilege
-  and tracefs.
+- No tier on aarch64 Linux or macOS, or on x86_64 Linux above 2 without `CAP_PERFMON`, without a PMU,
+  or with `cap_user_rdpmc` off: `bench` times by wall clock with rusage alone, saying why, and
+  `quick` fails. An x86_64 Linux host without a usable PMU still traces off-CPU waits where it grants
+  the L-1 row's privilege and tracefs.
 
 A PMU holds only so many counters at once, and the kernel shares more among them by turns,
 scaling each up by a guess. swole never lets it: the probe packs the counters into groups that
@@ -881,7 +884,9 @@ compares each side's sampled CPU cycles by function: a threaded benchmark can fi
 more cycles, so the functions it names are where its cycles moved, not always its time. On the CPUs its times took, it runs each side once more, in a
 timed process of its own, over a quarter second of calls, sampling `cycles:pp`: precise cycles,
 which the kernel takes with AMD's IBS op or Intel's PEBS, every 250,007 cycles, some 20,000
-times a second, each sample at the instruction its cycles end on. It samples each of those CPUs
+times a second. Intel's samples land on the instruction its cycles end on; AMD's land on the op
+IBS tagged as it dispatched, which tracks the op mix more than where a stall's cycles go
+([#196](https://github.com/kixel-ai/swole/issues/196)). It samples each of those CPUs
 whole and keeps the process's samples alone, since an event each thread inherited would start its
 period afresh with every thread and miss a worker that lives shorter than one. The harness starts
 the sampling as its clock starts and stops it as the clock stops, so setup, steps, and inputs
@@ -896,14 +901,26 @@ the measures prints the three to five functions whose sampled self cycles a call
 thread, moved the benchmark's cycles most its way, past three only until they explain the
 majority of that change, and `--report` writes every function of each side under the
 benchmark's `functions`. A sample the kernel dropped, a stretch it stopped sampling, or a ring
-buffer that filled fails the run, since the other functions would claim its cycles. A benchmark
+buffer that filled fails the run where the final verdict flags the change, since the other
+functions would claim its cycles; elsewhere the benchmark names no functions, and says why. A benchmark
 that times itself names no functions, since its calls may hold work its time leaves out, nor does
 one whose two sides' clocks bracket unlike windows, such as a sample's calls in one and each call
 alone in the other.
 
+`swole bench` without a base profiles every benchmark the same way, after timing and counting
+it, and prints each one's hottest functions by sampled self cycles a call, with their share of
+the benchmark's sampled cycles, in the table shape standalone `sim` triages with: up to three
+each in a suite of at most 10 benchmarks or with `--all-details`, else each one's hottest alone.
+A benchmark timed a call at a time shows no `[kernel]` row, since the syscalls that start and stop
+its sampling around each call put cycles of their own there. `--report` writes every function
+under the benchmark's `functions.head`, in the paired shape. A profile that misses samples fails
+the run, as does one the PMU sampled for less than all the time its sampling was on, as when
+another perf event holds IBS or PEBS; one whose calls ran too few cycles to take any, as calls
+that mostly wait off the CPU, names no functions and says so.
+
 Sampling needs a PMU that takes precise samples, which a VM's often lacks, and, since it samples
 whole CPUs, `perf_event_paranoid` at most 0 or `CAP_PERFMON`, as [Privileges](#privileges)
-grants; a paired run without them says why and names no functions.
+grants; a run without them says why and names no functions.
 
 ### Off-CPU waits
 
@@ -1030,7 +1047,8 @@ library that does not load fails the pass. A heap call that passes through none 
 as `LocalAlloc` or a direct call of ntdll's `RtlAllocateHeap` does, goes uncounted, and a private
 heap's `HeapDestroy` frees none of its blocks from the counts. The library also counts each thread
 that starts once it loaded, so a thread a call starts and joins still marks it, while the injecting
-thread, there before it loaded, does not. Elsewhere, a run has no allocation counts, and says so.
+thread, there before it loaded, does not. On aarch64 Linux, `bench` reports
+that allocation counts are unavailable.
 
 A call no other thread ran beside, as the harness [watches](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#how-it-runs),
 counts exactly, the same on every run, but for one whose allocations follow an input the host
@@ -1058,6 +1076,14 @@ counts can move them, and the hash of [what the benchmark reads](#what-a-benchma
 reads any, beside the headline for each benchmark that has them, a sampled one's with its `lower_value` and `upper_value`.
 `--report` marks each as the allocation pass's (`"pass":"allocation"`) and says whether it is
 `sampled`, and adds `alloc_churn`, the bytes a call allocated for each byte of its peak.
+When the harness supports it, each benchmark's `alloc_profile` reports `size_histogram`,
+`realloc_growth_count`, `realloc_moved_count`, and `sampled` for each side. Each successful allocation or resize
+contributes its requested size to one bucket, with inclusive upper bounds of 16, 64, 256, 1024,
+4096, and 65536 bytes, and a final bucket with `max_bytes: null`. Growth counts successful
+resizes of tracked blocks to a larger requested size. Moves count successful resizes that
+return a different address for a non-null input. Sampled profiles come from one window whose
+allocation count is the median. In `sim` the heap pass runs under Valgrind so it uses
+the same guest CPU features as the instruction count.
 
 ### Sites
 
@@ -1069,11 +1095,12 @@ glibc, and Rust's standard library, whose generic helpers count as the code that
 the function it called toward the allocator: `` `a::fill` → `<alloc::raw_vec::RawVec<u64>>::grow_one` ``.
 A `#[global_allocator]`'s own code, under Rust's allocation shim, counts as the allocator's. A call
 one allocating function makes to another, as `realloc` of no block makes to `malloc`, is the outer
-call's allocation, so the sites partition the allocations as the allocation pass counts them. For a
-call no other thread ran beside, a benchmark whose sites do not add up to its `alloc_count`, as one
-whose allocation failed, which Callgrind sees as a call and the pass does not count, names no
-sites, and swole says so on stderr; its counts stand. A sampled benchmark's sites are its first
-run's. `--report` writes every site of each side under the
+call's allocation, so the sites partition the allocations as the allocation pass counts them. A
+direct call from glibc's `realloc` to its `free` identifies a resize to zero, which only releases
+the old block. For a call no other thread ran beside, a benchmark whose sites do not add up to its
+`alloc_count`, as one whose allocation failed, which Callgrind sees as a call and the pass does not
+count, names no sites, and swole says so on stderr with both counts; its counts stand. A sampled
+benchmark's sites are its first run's. `--report` writes every site of each side under the
 benchmark's `alloc_sites`, the most allocations first (`function`, `calling`, `allocations`), and a
 `<base>` compare prints, below the functions behind each change, the three to five sites whose
 allocations moved a benchmark's most its way, as it picks [functions](#compare). Sites count calls,
@@ -1219,6 +1246,11 @@ a watched harness leaves no measured window. It prints:
 - the disassembly of the three hottest functions of the benchmark's own executable, each executed
   instruction with the instructions and cycles it cost and its source line, the hottest 120 when
   more ran.
+
+Valgrind cannot run code paths that need CPU features it lacks, such as AVX-512, and it models
+a fixed cache and branch predictor, so `inspect` cannot show what real hardware does.
+[docs/native-inspect.md](https://github.com/kixel-ai/swole/blob/main/docs/native-inspect.md) records a
+spike that measured precise AMD IBS and Intel PEBS samples for a native mode instead.
 
 With `<base>`, a commit, it profiles `<base>` in compare's worktree too, and instead prints each
 count, symbol size, and `.text` as base → head, the source lines whose cost moved most, and for

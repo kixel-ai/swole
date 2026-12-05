@@ -22,7 +22,7 @@ the cross-host exactness that only `sim` promises.
 What makes `sim` slow is fixed cost per process: Valgrind's start-up (76 ms for `/bin/true`)
 plus the target's own start-up at Valgrind's core speed, paid once for each benchmark. A faster
 simulator does not remove that, but not running Valgrind does:
-[local reuse](/README.md#reuse) and [cross-host reuse](/quest/m1/sim-mbx-cache.md)
+[local and cross-host reuse](/README.md#reuse)
 of exact results skip it for every unchanged benchmark, and
 [dropping CodSpeed](/quest/m0/drop-codspeed.md) ends the median of 5 runs that a CodSpeed
 target's benchmarks take today.

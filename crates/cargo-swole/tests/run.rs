@@ -468,7 +468,9 @@ fn counts_allocations_as_a_global_allocator_does() {
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
 	let file = "crates/swole/benches/allocs.rs::";
-	let side = |name: &str| report["benchmarks"][format!("{file}{name}")]["head"].clone();
+	let row = |name: &str| &report["benchmarks"][format!("{file}{name}")];
+	let side = |name: &str| row(name)["head"].clone();
+	let profile = |name: &str| &row(name)["alloc_profile"]["head"];
 	for name in ["vec", "boxes", "string", "aligned", "grown", "dropped", "warmed"] {
 		let counted: Vec<i64> = std::fs::read_to_string(dir.join(name))
 			.unwrap()
@@ -479,9 +481,12 @@ fn counts_allocations_as_a_global_allocator_does() {
 		assert!(!sampled, "{name}");
 		assert_eq!(
 			&values[..4],
-			counted,
+			&counted[..4],
 			"{name}: the interposer against the global allocator"
 		);
+		if matches!(name, "vec" | "string" | "grown") {
+			assert_eq!(profile(name)["realloc_moved_count"], counted[4], "{name}");
+		}
 	}
 	// The setup's vector the call regrows keeps only its growth, 64 u64s to 128, and the input
 	// the call drops leaves it holding less than before.
@@ -520,8 +525,55 @@ fn counts_allocations_as_a_global_allocator_does() {
 	let string = &report["benchmarks"][format!("{file}string")]["alloc_sites"]["head"][0];
 	assert_eq!(string["calling"], "alloc::fmt::format::format_inner", "{string}");
 	assert_eq!(string["allocations"], 200, "{string}");
+	let matched = |name: &str| {
+		let sites = row(name)["alloc_sites"]["head"]
+			.as_array()
+			.unwrap_or_else(|| panic!("{name}: {}", row(name)));
+		sites
+			.iter()
+			.map(|site| site["allocations"].as_u64().unwrap())
+			.sum::<u64>()
+	};
+	assert_eq!(
+		matched("dispatched"),
+		side("dispatched")["alloc_count"]["value"].as_u64().unwrap()
+	);
+	assert_eq!(matched("zero_resize"), 2);
+	let zero = side("zero_resize");
+	assert_eq!(zero["retained_bytes"]["value"], 0);
+	assert_eq!(zero["realloc_moved_count"]["value"], 42);
+	let zero_profile = profile("zero_resize");
+	assert_eq!(zero_profile["realloc_growth_count"], 1);
+	assert!(zero_profile["realloc_moved_count"].as_u64().unwrap() <= 1);
+	assert_eq!(zero_profile["size_histogram"][0]["count"], 1);
+	assert_eq!(zero_profile["size_histogram"][1]["count"], 1);
+	let failed = row("failed_resize");
+	assert!(failed.get("alloc_sites").is_none(), "{failed}");
+	assert_eq!(profile("failed_resize")["realloc_growth_count"], 0);
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	assert!(
+		stderr.contains(
+			"failed_resize: Callgrind saw 2 calls into glibc's allocator, but the allocation pass counted 1 \
+			 allocations of the same call, so it names no allocation sites"
+		),
+		"{stderr}"
+	);
+	// A sampled call's sites are its first run's, unchecked against a count that can move.
 	for name in ["spawned", "beside", "after"] {
 		assert!(allocs(&side(name)).1, "{name}");
+		assert!(row(name)["alloc_sites"]["head"].is_array(), "{name}: {}", row(name));
+	}
+	for name in ["vec", "aligned", "grown", "beside"] {
+		let head = side(name);
+		let (counts, sampled) = allocs(&head);
+		assert_eq!(profile(name)["sampled"], sampled, "{name}");
+		let total: u64 = profile(name)["size_histogram"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|bin| bin["count"].as_u64().unwrap())
+			.sum();
+		assert_eq!(total, counts[0] as u64, "{name}");
 	}
 	// The CLI marks a sampled measure, and metrics.json holds each, with its spread when sampled.
 	let table = String::from_utf8_lossy(&out.stdout);
@@ -1679,10 +1731,6 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(out.status.success(), "{err}");
 	assert!(err.contains(&skipped), "{err}");
-	assert!(
-		err.contains("counted no allocations of a/benches/y.rs::slow[2], which only Valgrind lists"),
-		"{err}"
-	);
 	let table = String::from_utf8_lossy(&out.stdout);
 	assert!(
 		table.contains("| a/benches/x.rs::spin |")
@@ -1695,6 +1743,9 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	assert_eq!(report["schema_version"], 1);
 	assert_eq!(report["skipped_by_valgrind"], serde_json::json!([gated]));
 	assert!(report["hidden_cpu_features"].is_array(), "{report}");
+	// The allocation pass runs under Valgrind too, so it counts the fallback only Valgrind lists.
+	let slow = &report["benchmarks"]["a/benches/y.rs::slow[2]"]["head"];
+	assert_eq!(slow["alloc_count"]["value"], 0, "{slow}");
 
 	std::fs::write(repo.join("list"), format!("{gated}\na/benches/x.rs::spin\n")).unwrap();
 	let out = run(&["sim", "--no-cache", "--benchmarks", "list"]);
@@ -2859,7 +2910,11 @@ fn sim_shares_contents_across_checkouts() {
 	std::fs::write(member.join("data"), [7; 64]).unwrap();
 	let manifest = member.join("Cargo.toml");
 	let source = std::fs::read_to_string(&manifest).unwrap();
-	std::fs::write(manifest, source + "\n[[bench]]\nname = \"hidden\"\nharness = false\n").unwrap();
+	std::fs::write(
+		manifest,
+		source + "\n[[bench]]\nname = \"hidden\"\nharness = false\n\n[[bench]]\nname = \"listing\"\nharness = false\n",
+	)
+	.unwrap();
 	std::fs::write(
 		member.join("benches/hidden.rs"),
 		r#"fn native_cases() -> Vec<u32> {
@@ -2871,6 +2926,22 @@ fn sim_shares_contents_across_checkouts() {
 
 #[swole::bench(args = native_cases())]
 fn native_only(n: u32) -> u32 { std::hint::black_box(n) }
+
+fn main() { swole::main(); }
+"#,
+	)
+	.unwrap();
+	std::fs::write(
+		member.join("benches/listing.rs"),
+		r#"fn cases() -> Vec<u32> {
+	std::env::var_os("SIM_CACHE_LIST_ROW").map(|_| vec![1]).unwrap_or_default()
+}
+
+#[swole::bench(args = cases())]
+fn optional(n: u32) -> u32 { std::hint::black_box(n) }
+
+#[swole::bench]
+fn always() -> u64 { std::hint::black_box(1) }
 
 fn main() { swole::main(); }
 "#,
@@ -2935,6 +3006,15 @@ fn keyed(n: &u64) -> u64 {
 	(0..*n).map(std::hint::black_box).sum()
 }
 
+fn working_directory() -> usize {
+	std::env::current_dir().unwrap().as_os_str().len()
+}
+
+#[swole::bench(setup = working_directory)]
+fn cwd(n: &usize) -> usize {
+	(0..*n).map(std::hint::black_box).sum()
+}
+
 #[swole::bench]
 fn sampled() -> u64 {
 	std::thread::spawn(|| std::hint::black_box(1)).join().unwrap()
@@ -2974,6 +3054,7 @@ fn main() { swole::main(); }
 			.env_remove("GLIBC_TUNABLES")
 			.env_remove("LD_LIBRARY_PATH")
 			.env_remove("SWOLE_SIM_ENV_KEY_FILE")
+			.env_remove("SIM_CACHE_LIST_ROW")
 			.env("MBX_REMOTE_URL", &server.url)
 			.env("MBX_REMOTE_NAMESPACE", "fixture")
 			.env("MBX_REMOTE_TRUST_WRITES", "true")
@@ -2995,6 +3076,14 @@ fn main() { swole::main(); }
 			.arg("--benchmarks")
 			.arg(selection)
 			.envs(vars.iter().copied())
+			.args(["--", "--target-dir"])
+			.arg(repo.join("custom-target"))
+			.args(["--bench", "main"])
+			.args(if benchmarks.iter().any(|name| name.contains("hidden.rs")) {
+				&["--bench", "hidden"][..]
+			} else {
+				&[]
+			})
 			.output()
 			.unwrap();
 		let stderr = String::from_utf8(output.stderr).unwrap();
@@ -3026,6 +3115,7 @@ fn main() { swole::main(); }
 		"benches/main.rs::directory",
 		"benches/main.rs::narrow",
 		"benches/main.rs::sampled",
+		"benches/main.rs::cwd",
 	] {
 		let previous_requests = server.state.lock().unwrap().requests.len();
 		let (_, stderr) = run(&other, &cache_b, &[benchmark], &[], &[]);
@@ -3038,11 +3128,41 @@ fn main() { swole::main(); }
 				.all(|request| !request.starts_with("PUT ") && !request.starts_with("GET /v1/action-results/"))
 		);
 	}
+	let mixed = &[read[0], "benches/main.rs::sampled"];
+	let (_, stderr) = run(&other, &home.join("cache-mixed"), mixed, &[], &[]);
+	assert!(stderr.contains("building benchmarks"), "{stderr}");
+	assert!(stderr.contains("[reused] benches/main.rs::read"), "{stderr}");
+	assert!(reuse_line(&stderr).starts_with("1 of 2"), "{stderr}");
+
 	let key = ("SWOLE_SIM_ENV_KEY_FILE", key.to_str().unwrap());
+	let list = |repo: &Path, cache: &Path, row: Option<&str>| {
+		let mut command = command(repo, cache);
+		command.env(key.0, key.1).args(["--", "--bench", "listing"]);
+		if let Some(row) = row {
+			command.env("SIM_CACHE_LIST_ROW", row);
+		}
+		let out = command.output().unwrap();
+		let stderr = String::from_utf8(out.stderr).unwrap();
+		assert!(out.status.success(), "{stderr}");
+		(String::from_utf8(out.stdout).unwrap(), stderr)
+	};
+	let (disabled, _) = list(&member, &cache_a, None);
+	assert!(!disabled.contains("::optional"), "{disabled}");
+	let (same, stderr) = list(&other, &cache_b, None);
+	assert_eq!(same, disabled);
+	assert!(
+		stderr.contains("[reused]") && !stderr.contains("building benchmarks"),
+		"{stderr}"
+	);
+	let (enabled, stderr) = list(&other, &cache_b, Some("yes"));
+	assert!(enabled.contains("::optional[1]"), "{enabled}");
+	assert!(stderr.contains("building benchmarks"), "{stderr}");
+	assert!(stderr.contains("[reused] benches/listing.rs::always"), "{stderr}");
 	let var = ("SIM_CACHE_ITERATIONS", "runner-secret-for-sim-cache");
 	let keyed = &["benches/main.rs::keyed"];
+	let previous_results = results();
 	let (_, stderr) = run(&member, &cache_a, keyed, &[], &[key, var]);
-	assert_eq!(results(), 2, "{stderr}");
+	assert_eq!(results(), previous_results + 1, "{stderr}");
 	assert!(!server.state.lock().unwrap().contains(var.1.as_bytes()));
 	let (replayed, stderr) = run(&other, &cache_b, keyed, &[], &[key, var]);
 	assert!(
@@ -3063,7 +3183,7 @@ fn main() { swole::main(); }
 	assert_eq!(listed["skipped_by_valgrind"], serde_json::json!([native_only]));
 	let (replayed, stderr) = run(&other, &cache_b, allow_missing, &["--allow-missing"], &[]);
 	assert!(
-		stderr.contains("[reused]") && !stderr.contains("building benchmarks"),
+		stderr.contains("[reused]") && stderr.contains("building benchmarks"),
 		"{stderr}"
 	);
 	assert_eq!(replayed["skipped_by_valgrind"], listed["skipped_by_valgrind"]);

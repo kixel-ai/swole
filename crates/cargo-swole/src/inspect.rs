@@ -1450,7 +1450,6 @@ mod tests {
 					build: Default::default(),
 					owned: Default::default(),
 					scratch: Default::default(),
-					valgrind_only: false,
 				})
 				.into()
 		};

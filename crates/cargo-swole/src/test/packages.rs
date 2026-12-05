@@ -409,6 +409,16 @@ impl Built {
 		request: &Request,
 		environment: impl Fn(&str) -> Option<Input>,
 	) -> Result<Vec<Input>, String> {
+		for (output, _) in self.scripts.values() {
+			let text = std::fs::read_to_string(output).map_err(|e| format!("cannot read {}: {e}", output.display()))?;
+			if text
+				.lines()
+				.filter_map(directive)
+				.any(|line| line.starts_with("rustc-link-arg"))
+			{
+				return Err(format!("{} passes opaque arguments to the linker", output.display()));
+			}
+		}
 		let inputs = inputs(roots, request, self, |name| {
 			environment(name).ok_or_else(|| Unkeyed(format!("cannot verify build environment variable {name}")))
 		})

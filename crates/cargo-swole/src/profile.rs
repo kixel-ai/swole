@@ -68,7 +68,7 @@ impl Samples {
 		let mut bare = BTreeSet::new();
 		let mut cycles: BTreeMap<Function, u64> = BTreeMap::new();
 		if self.kernel > 0 {
-			*cycles.entry(function("[kernel]", "kernel")).or_default() += self.kernel;
+			*cycles.entry(function(KERNEL, "kernel")).or_default() += self.kernel;
 		}
 		for (&ip, &weight) in &self.user {
 			let found = match mapped(&mappings, ip) {
@@ -326,6 +326,79 @@ pub fn table(profiles: &BTreeMap<String, [Profile; 2]>, names: &[String], sampli
 	out
 }
 
+/// The function a sample in the kernel counts as.
+const KERNEL: &str = "[kernel]";
+
+/// Each standalone benchmark's hottest functions by sampled self cycles a call, from its profile
+/// and whether its clock brackets each call alone, in sim's [`crate::hot::triage`] table, `suite`
+/// counting the benchmarks it timed. Sampling names no callers. A profile of each call alone
+/// leaves the kernel out, since the `prctl`s that start and stop its sampling around every call
+/// put cycles of their own there.
+pub fn hottest(
+	profiles: &BTreeMap<String, (bool, Profile)>,
+	suite: usize,
+	all: bool,
+	sampling: &crate::perf::Sampling,
+) -> String {
+	let sampled = crate::metrics::SAMPLED;
+	let mut per_call = false;
+	// Benchmarks timed a call at a time whose samples all fell in the kernel, which no row shows.
+	let mut kernel_only = Vec::new();
+	let mut benchmarks = Vec::new();
+	for (name, (each_call, profile)) in profiles {
+		per_call |= each_call;
+		let total: f64 = profile.functions.values().sum();
+		let mut ranked: Vec<(&Function, f64)> = profile
+			.functions
+			.iter()
+			.map(|(function, &cycles)| (function, cycles))
+			.filter(|&(function, cycles)| cycles > 0.0 && !(*each_call && function.name == KERNEL))
+			.collect();
+		ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
+		if ranked.is_empty() && *each_call && total > 0.0 {
+			kernel_only.push(name.as_str());
+		}
+		let lines = ranked
+			.into_iter()
+			.take(crate::hot::SHOWN)
+			.map(|(function, cycles)| crate::hot::Line {
+				function: function.name.clone(),
+				object: function.object.clone(),
+				cost: format!("{sampled}{cycles:.0}"),
+				share: cycles / total,
+				caller: None,
+			})
+			.collect();
+		benchmarks.push((name.clone(), lines));
+	}
+	let per_call_note = format!(
+		"\nA benchmark timed a call at a time shows no {KERNEL} row: the syscalls that start and stop its sampling \
+		 around each call put cycles of their own there, which each share still divides by."
+	);
+	let kernel_note = if kernel_only.is_empty() {
+		String::new()
+	} else {
+		format!("Only {KERNEL} sampled in {}.\n", kernel_only.join(", "))
+	};
+	let mut out = crate::hot::triage(
+		&format!(
+			"Hottest functions by self CPU cycles a call on every thread, sampled with {} ({}); --report writes \
+			 every one:",
+			crate::perf::Sampling::NAME,
+			sampling.by
+		),
+		"self cycles",
+		&benchmarks,
+		suite,
+		all,
+	);
+	if per_call && !(out.is_empty() && kernel_note.is_empty()) {
+		writeln!(out, "{per_call_note}").expect("a String takes every write");
+		out.push_str(&kernel_note);
+	}
+	out
+}
+
 /// Each side's profile as `--report` writes it: every function's cycles a call, most first.
 pub fn report(profile: &Profile) -> serde_json::Value {
 	let mut functions: Vec<(&Function, f64)> = profile.functions.iter().map(|(f, &c)| (f, c)).collect();
@@ -351,6 +424,26 @@ pub use linux::{Ring, arm, hand, watch};
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn checks_only_the_scheduling_after_the_warm_up() {
+		let times = |enabled, running| Times { enabled, running };
+		// Another session held the PMU for half the warm-up, then left: the rest ran in full.
+		let warm = [times(100, 50), times(100, 100)];
+		assert_eq!(
+			least_scheduled(&warm, &[times(1100, 1050), times(1100, 1100)]),
+			Some(1.0)
+		);
+		// Held after the warm-up instead: the least share of what followed fails it.
+		assert_eq!(
+			least_scheduled(&warm, &[times(1100, 550), times(1100, 1100)]),
+			Some(0.5)
+		);
+		// An event enabled for none of it says nothing; none enabled at all is none.
+		assert_eq!(least_scheduled(&warm, &[times(100, 50), times(300, 250)]), Some(0.75));
+		assert_eq!(least_scheduled(&warm, &warm), None);
+	}
 
 	#[test]
 	fn reads_the_executable_mappings_by_address() {
@@ -488,6 +581,93 @@ mod tests {
 	}
 
 	#[test]
+	fn tables_each_benchmarks_hottest_in_sims_triage_shape() {
+		let hot = |n: usize, each_call: bool| -> BTreeMap<String, (bool, Profile)> {
+			(0..n)
+				.map(|i| {
+					let profile = profile(&[
+						("[kernel]@kernel", 700.0),
+						("decode", 600.0),
+						("memcpy@libc.so.6", 300.0),
+						("main", 75.0),
+						("x|y", 25.0),
+						("idle", 0.0),
+					]);
+					(format!("n{i:02}"), (each_call, profile))
+				})
+				.collect()
+		};
+		let rows = |table: &str| table.lines().filter(|row| row.starts_with("| n")).count();
+		let small = hottest(&hot(1, false), 1, false, &sampling());
+		assert!(small.starts_with(
+			"\nHottest functions by self CPU cycles a call on every thread, sampled with cycles:pp (AMD IBS op)"
+		));
+		let shown: Vec<&str> = small.lines().filter(|row| row.starts_with("| n00 |")).collect();
+		assert_eq!(
+			shown,
+			[
+				"| n00 | [kernel] | kernel | ~700 (41.18%) | - |",
+				"| n00 | decode | bin | ~600 (35.29%) | - |",
+				"| n00 | memcpy | libc.so.6 | ~300 (17.65%) | - |",
+			],
+			"{small}"
+		);
+		assert!(
+			!small.contains("--all-details prints") && !small.contains("no [kernel] row"),
+			"{small}"
+		);
+		// Timed a call at a time, the kernel's cycles hold the sampling's own toggles.
+		let each_call = hottest(&hot(1, true), 1, false, &sampling());
+		let shown: Vec<&str> = each_call.lines().filter(|row| row.starts_with("| n00 |")).collect();
+		assert_eq!(shown[0], "| n00 | decode | bin | ~600 (35.29%) | - |", "{each_call}");
+		assert!(shown.iter().all(|row| !row.contains("[kernel]")), "{each_call}");
+		assert!(each_call.contains("shows no [kernel] row"), "{each_call}");
+		// A suite past the small one's size shows each benchmark's hottest alone, unless asked for
+		// all, by the benchmarks it timed rather than those it profiled.
+		let large = hottest(
+			&hot(crate::metrics::SMALL + 1, false),
+			crate::metrics::SMALL + 1,
+			false,
+			&sampling(),
+		);
+		assert_eq!(rows(&large), crate::metrics::SMALL + 1);
+		assert!(large.contains("--all-details prints up to 3"), "{large}");
+		let fewer = hottest(
+			&hot(crate::metrics::SMALL, false),
+			crate::metrics::SMALL + 1,
+			false,
+			&sampling(),
+		);
+		assert_eq!(rows(&fewer), crate::metrics::SMALL);
+		let all = hottest(
+			&hot(crate::metrics::SMALL + 1, false),
+			crate::metrics::SMALL + 1,
+			true,
+			&sampling(),
+		);
+		assert_eq!(rows(&all), 3 * (crate::metrics::SMALL + 1));
+		assert_eq!(hottest(&BTreeMap::new(), 0, false, &sampling()), "");
+		// One timed a call at a time whose samples all fell in the kernel is named, even alone.
+		let kernel = BTreeMap::from([("k".to_owned(), (true, profile(&[("[kernel]@kernel", 50.0)])))]);
+		let kernel = hottest(&kernel, 1, false, &sampling());
+		assert!(
+			kernel.contains("shows no [kernel] row") && kernel.ends_with("Only [kernel] sampled in k.\n"),
+			"{kernel:?}"
+		);
+		let both = hot(1, true);
+		let both = hottest(
+			&both
+				.into_iter()
+				.chain([("k".to_owned(), (true, profile(&[("[kernel]@kernel", 50.0)])))])
+				.collect(),
+			2,
+			false,
+			&sampling(),
+		);
+		assert!(both.ends_with("Only [kernel] sampled in k.\n"), "{both:?}");
+	}
+
+	#[test]
 	fn reports_every_function_most_first() {
 		let report = report(&profile(&[("a", 1.5), ("b", 30.0)]));
 		assert_eq!(
@@ -506,12 +686,36 @@ mod tests {
 }
 
 #[cfg(target_os = "linux")]
+/// How long a sampling event had been enabled, and of that, running on the PMU, in nanoseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Times {
+	pub enabled: u64,
+	pub running: u64,
+}
+
+#[cfg(target_os = "linux")]
+/// The least share of each event's enabled time between `before` and `after` that it ran, so time
+/// spent before `before`, such as a warm-up's, neither fails nor excuses the rest; none when no
+/// event was enabled in between.
+fn least_scheduled(before: &[Times], after: &[Times]) -> Option<f64> {
+	before
+		.iter()
+		.zip(after)
+		.filter_map(|(before, after)| {
+			let enabled = after.enabled.saturating_sub(before.enabled);
+			let running = after.running.saturating_sub(before.running);
+			(enabled > 0).then(|| running as f64 / enabled as f64)
+		})
+		.reduce(f64::min)
+}
+
+#[cfg(target_os = "linux")]
 mod linux {
 	use std::ffi::c_void;
 	use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 	use std::sync::atomic::{AtomicU64, Ordering};
 
-	use super::Samples;
+	use super::{Samples, Times};
 	use crate::perf::Sampling;
 
 	/// Pages of each CPU's ring buffer past its header page: 256 KiB, some 8,000 samples, within the
@@ -772,6 +976,37 @@ mod linux {
 				Ok(())
 			})?;
 			Ok((out, samples))
+		}
+
+		/// How long each event has been enabled and running so far, to pass [`Rings::scheduled`]
+		/// as where its check starts.
+		pub fn times(&self) -> Result<Vec<Times>, String> {
+			use std::io::Read;
+			self.rings
+				.iter()
+				.map(|ring| {
+					let mut bytes = [0u8; 24];
+					let file = ring
+						.fd()
+						.try_clone()
+						.map_err(|e| format!("cannot read a sampling event: {e}"))?;
+					std::fs::File::from(file)
+						.read_exact(&mut bytes)
+						.map_err(|e| format!("cannot read a sampling event: {e}"))?;
+					let [_, enabled, running] = std::array::from_fn(|i| {
+						u64::from_ne_bytes(bytes[i * 8..i * 8 + 8].try_into().expect("8 bytes"))
+					});
+					Ok(Times { enabled, running })
+				})
+				.collect()
+		}
+
+		/// The least share of the time its events were enabled since `since` (from [`Rings::times`])
+		/// that the PMU ran one, so a profile that sampled less than all of it, as when another
+		/// event holds the PMU's precise sampling, is caught rather than taken for calls too short
+		/// to sample; none when none was enabled.
+		pub fn scheduled(&self, since: &[Times]) -> Result<Option<f64>, String> {
+			Ok(super::least_scheduled(since, &self.times()?))
 		}
 	}
 

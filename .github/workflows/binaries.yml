@@ -1,0 +1,24 @@
+name: Binaries
+
+# Crabx's pipeline attaches attested archives of `swole` and `cargo-swole` to each cargo-swole
+# release on crates.io published since this file was added, so the ungated 0.1.x releases stay
+# crates.io-only. A target cargo-swole rules out with its own compile_error! gets no archive.
+on:
+  push:
+    branches: [main]
+    tags: ["v*", "*-v*"]
+  schedule:
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    if: github.repository_owner == 'kixel-ai'
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: kixel-ai/crabx/.github/workflows/crabx.yml@eaa6420d4ab136af922ef5b8e9cd6f7a367ba756 # pipeline-v1.3.0

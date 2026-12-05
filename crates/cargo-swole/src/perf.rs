@@ -215,6 +215,8 @@ impl Sampling {
 				config: u64::from(pmu.extended) << PERF_PMU_TYPE_SHIFT,
 				sample_period: PERIOD,
 				sample_type: PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_PERIOD,
+				// Read once a profile ends, to check the PMU ran it whole while it was enabled.
+				read_format: PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING,
 				flags: DISABLED | PRECISE | WATERMARK,
 				wakeup_events: WAKE_AT,
 				..Attr::default()

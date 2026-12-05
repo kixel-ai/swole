@@ -370,6 +370,8 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 ///
 /// `buf` holds `len` writable bytes.
 unsafe fn fill(buf: *mut u8, len: usize) {
+	#[cfg(not(any(threads, test_shim)))]
+	trace::native_input(b"randomness");
 	let words = len.div_ceil(8) as u64;
 	let first = DRAWN.fetch_add(words, Relaxed);
 	for i in 0..words {
@@ -435,6 +437,8 @@ fn base(clock: c_int) -> Option<u64> {
 
 /// Reads the clock that starts at `base`, moving it forward a tick.
 fn read(base: u64) -> u64 {
+	#[cfg(not(any(threads, test_shim)))]
+	trace::native_input(b"clock");
 	#[cfg(test_shim)]
 	let tick = test_shim::tick();
 	#[cfg(not(test_shim))]
@@ -1260,7 +1264,7 @@ mod heap {
 		let moved = unsafe { (real.realloc)(ptr, size) };
 		// glibc frees a block resized to nothing, returning null; a failed resize leaves the block
 		// as it was.
-		resized(old, !moved.is_null() || size == 0, moved, size);
+		resized(ptr, old, !moved.is_null() || size == 0, moved, size);
 		moved
 	}
 

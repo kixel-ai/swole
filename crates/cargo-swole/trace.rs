@@ -153,10 +153,12 @@ enum Call {
 	System,
 	Popen,
 	Socket,
+	Getcwd,
+	Host,
 }
 
 /// The name each [`Call`] goes by in the trace.
-const NAMES: [&[u8]; 27] = [
+const NAMES: [&[u8]; 29] = [
 	b"getenv",
 	b"secure_getenv",
 	b"open",
@@ -184,6 +186,8 @@ const NAMES: [&[u8]; 27] = [
 	b"system",
 	b"popen",
 	b"socket",
+	b"getcwd",
+	b"host",
 ];
 
 /// Whether the harness has a call measured, as it says through [`swole_measuring`].
@@ -191,6 +195,18 @@ static MEASURING: AtomicBool = AtomicBool::new(false);
 
 /// Whether [`ONE_CPU`] was set as the library loaded.
 static ONE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the launch asked the preload to leave an input trace.
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// A native listing is authoritative, so a witness that observed a pinned input cannot attest it.
+static NATIVE_LIST: AtomicBool = AtomicBool::new(false);
+
+pub fn native_input(name: &[u8]) {
+	if NATIVE_LIST.load(Relaxed) {
+		record(Call::Host, 0, 0, &[name], &[]);
+	}
+}
 
 /// Whether the harness ever had a call measured, which CodSpeed's crates never say.
 static MEASURED: AtomicBool = AtomicBool::new(false);
@@ -392,6 +408,9 @@ fn record_in(
 	detail: &[&[u8]],
 	evidence: Option<Evidence<'_>>,
 ) {
+	if !ENABLED.load(Relaxed) {
+		return;
+	}
 	let header = [measured as u8, call as u8];
 	let result = result.to_le_bytes();
 	let flags = flags.to_le_bytes();
@@ -592,6 +611,9 @@ unsafe fn read_at(
 ) {
 	let empty_path =
 		matches!(call, Call::Faccessat | Call::Fstat | Call::Fstatat | Call::Statx) && flags & AT_EMPTY_PATH != 0;
+	if !ENABLED.load(Relaxed) {
+		return;
+	}
 	let path = if path.is_null() {
 		if !empty_path {
 			return;
@@ -847,6 +869,10 @@ pub fn init() {
 		super::refuse(b"swole preload: SWOLE_INPUTS names a directory too long to write in\n\0");
 	}
 	copy(out, dir);
+	// SAFETY: the name is a C string and the constructor is the only writer.
+	let listing = unsafe { !getenv(c"SWOLE_LIST".as_ptr()).is_null() };
+	NATIVE_LIST.store(listing && !ONE.load(Relaxed), Relaxed);
+	ENABLED.store(true, Relaxed);
 	// glibc loads its unwinder on the first backtrace. Do that before the heap meter opens
 	// a setup window, so it doesn't charge the loader's allocation to the benchmark.
 	#[cfg(heap)]
@@ -1014,6 +1040,24 @@ by_path! {
 	canonicalize_file_name(path: *const c_char) -> *mut c_void = real_canonicalize, Realpath, AT_FDCWD, path, 0, b"", null;
 }
 
+/// A benchmark can use the absolute launch path as data. Internal path resolution uses
+/// the real function directly and records only the path that the original call observed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char {
+	// SAFETY: libc receives the caller's original arguments, including a possible null buffer.
+	let out = unsafe { real_getcwd()(buf, size) };
+	let saved = errno();
+	let path = if out.is_null() {
+		b"?".as_slice()
+	} else {
+		// SAFETY: on success libc returns a NUL-terminated string.
+		unsafe { bytes(out) }
+	};
+	record(Call::Getcwd, result(out.is_null(), saved), 0, &[path], &[]);
+	set_errno(saved);
+	out
+}
+
 /// Defines the stats on a descriptor or on a path relative to one.
 macro_rules! stat_at {
 	($($name:ident($($arg:ident: $ty:ty),*) = $real:ident, $call:ident, $dir:expr, $path:expr, $flags:expr, $buf:ident;)*) => {$(
@@ -1148,6 +1192,13 @@ fn widens(size: usize, mask: *const u8) {
 	if set.iter().map(|byte| byte.count_ones()).sum::<u32>() > 1 {
 		super::refuse(b"swole preload: the benchmark asks for more than the one CPU sim pins every count to\n\0");
 	}
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sched_getaffinity(pid: c_int, size: usize, mask: *mut u8) -> c_int {
+	native_input(b"CPU affinity");
+	// SAFETY: the caller's arguments, as it passed them.
+	unsafe { real_sched_getaffinity()(pid, size, mask.cast()) }
 }
 
 #[unsafe(no_mangle)]

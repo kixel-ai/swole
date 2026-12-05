@@ -396,16 +396,21 @@ pub fn report(
 		if let Some(head) = point(counts, name) {
 			entry.insert("head".to_owned(), head);
 		}
-		let sites = |side: &Counts| side.sites.get(name).map(crate::sites::report);
-		let mut found = Map::new();
-		if let Some(base) = base.and_then(sites) {
-			found.insert("base".to_owned(), base);
+		let mut sites = Map::new();
+		let mut profiles = Map::new();
+		for (side, counts) in base.map(|base| ("base", base)).into_iter().chain([("head", counts)]) {
+			if let Some(found) = counts.sites.get(name) {
+				sites.insert(side.to_owned(), crate::sites::report(found));
+			}
+			if let Some(profile) = counts.alloc_profiles.get(name) {
+				profiles.insert(side.to_owned(), profile.report());
+			}
 		}
-		if let Some(head) = sites(counts) {
-			found.insert("head".to_owned(), head);
+		if !sites.is_empty() {
+			entry.insert("alloc_sites".to_owned(), Value::Object(sites));
 		}
-		if !found.is_empty() {
-			entry.insert("alloc_sites".to_owned(), Value::Object(found));
+		if !profiles.is_empty() {
+			entry.insert("alloc_profile".to_owned(), Value::Object(profiles));
 		}
 		inputs(&mut entry, counts, base, name);
 		if let Some(noise) = floors.and_then(|floors| floors.report(name)) {
@@ -991,6 +996,7 @@ mod tests {
 			functions: Default::default(),
 			callers: Default::default(),
 			sites: Default::default(),
+			alloc_profiles: Default::default(),
 			throughput: Default::default(),
 			text: Default::default(),
 			env: Default::default(),

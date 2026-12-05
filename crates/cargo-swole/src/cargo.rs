@@ -715,7 +715,33 @@ pub(crate) fn sim_workspace(dir: &Path, args: &[String]) -> Result<(PathBuf, Pat
 			.map(PathBuf::from)
 			.ok_or_else(|| format!("cargo metadata returned no {name}"))
 	};
-	Ok((path("workspace_root")?, path("target_directory")?))
+	let target = match arg_value(args, "--target-dir") {
+		Some(target) => dir.join(target),
+		None => path("target_directory")?,
+	};
+	Ok((path("workspace_root")?, target))
+}
+
+/// Whether the default linker can be attested by the shared sim index.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn sim_default_linker(dir: &Path, args: &[String]) -> Result<bool, String> {
+	let env = variables(std::env::vars_os());
+	if env
+		.keys()
+		.any(|name| name.starts_with("CARGO_TARGET_") && name.ends_with("_LINKER"))
+	{
+		return Ok(false);
+	}
+	let config = config(dir, args, &env)?;
+	Ok(!config.files.iter().chain(&config.cli).any(|source| {
+		sets_per(&source.table, "target", "linker")
+			|| sets_per(&source.table, "host", "linker")
+			|| source
+				.table
+				.get("env")
+				.and_then(toml::Value::as_table)
+				.is_some_and(|env| env.keys().any(|name| crate::sim_cache::native_override(name)))
+	}))
 }
 
 /// The flags of a sim build, without building its benchmarks.
@@ -996,8 +1022,9 @@ pub(crate) struct Listed {
 	pub(crate) launch: Launch,
 	harness: Harness,
 	pub(crate) names: Vec<String>,
-	/// The benchmarks it lists under Valgrind and not natively, which no native pass can run.
 	valgrind_only: BTreeSet<String>,
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	native_names: Option<Vec<String>>,
 }
 
 /// What [`discover`] found.
@@ -1008,6 +1035,9 @@ pub(crate) struct Discovered {
 	read: Read,
 	/// The rustflags the host gave the build, which the benchmarks' counts depend on.
 	pub(crate) rustflags: HostFlags,
+	/// Whether one of Cargo's targets failed to identify its harness.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	pub(crate) unlisted: bool,
 }
 
 impl Discovered {
@@ -1027,9 +1057,9 @@ impl Discovered {
 	}
 
 	/// One runnable job per listed benchmark.
-	pub(crate) fn jobs(self) -> Vec<Job> {
+	pub(crate) fn jobs(&self) -> Vec<Job> {
 		let mut jobs = Vec::new();
-		for listed in self.listed {
+		for listed in &self.listed {
 			jobs.extend(listed.jobs(&self.root, &self.read, &self.rustflags));
 		}
 		jobs
@@ -1098,6 +1128,10 @@ impl Discovered {
 					.filter(|name| !listed.names.contains(name))
 					.cloned()
 					.collect();
+				#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+				if listed.names != names {
+					listed.native_names = Some(listed.names.clone());
+				}
 				listed.names = names;
 			}
 			for name in &listed.names {
@@ -1114,6 +1148,42 @@ impl Listed {
 		self.harness == Harness::Swole
 	}
 
+	/// How Cargo runs this target to list it, before swole wraps it in Valgrind.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	pub(crate) fn list_command(&self, root: &Path) -> Command {
+		list_command(&self.target, &self.launch, root)
+	}
+
+	/// The original listing command and the names to match when tracing its inputs.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	pub(crate) fn attest(
+		&self,
+		root: &Path,
+		guest: bool,
+		preload: &Path,
+		trace: &Path,
+	) -> Option<crate::inputs::Trace> {
+		let native = self.list_command(root);
+		let (mut command, names) = if guest {
+			(
+				crate::under_valgrind(&native, &self.target.name, preload).ok()?,
+				&self.names,
+			)
+		} else {
+			let mut command = native;
+			command.env("LD_PRELOAD", preload);
+			(command, self.native_names.as_ref().unwrap_or(&self.names))
+		};
+		command.env(crate::inputs::DIR, trace);
+		let out = command.output().ok()?;
+		let ran = ran(std::str::from_utf8(&out.stdout).ok()?).ok()??;
+		if !out.status.success() || ran.0 != Harness::Swole || &ran.1 != names {
+			return None;
+		}
+		let trace = crate::inputs::Trace::read(trace, &[], &self.target.name).ok()?;
+		(trace.processes == 1).then_some(trace)
+	}
+
 	/// Lists a saved target using the same harness check as a fresh build.
 	pub(crate) fn saved(target: Target, launch: Launch, root: &Path, names: &[String]) -> Result<Self, String> {
 		match list(&target, &launch, root)? {
@@ -1123,6 +1193,8 @@ impl Listed {
 				harness: Harness::Swole,
 				names: listed,
 				valgrind_only: BTreeSet::new(),
+				#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+				native_names: None,
 			}),
 			_ => Err(format!("{} listed different benchmarks than the manifest", target.name)),
 		}
@@ -1133,8 +1205,8 @@ impl Listed {
 		self.jobs(root, &Read::default(), rustflags).collect()
 	}
 
-	fn jobs(self, root: &Path, read: &Read, rustflags: &HostFlags) -> impl Iterator<Item = Job> {
-		self.names.into_iter().map(move |name| {
+	fn jobs(&self, root: &Path, read: &Read, rustflags: &HostFlags) -> impl Iterator<Item = Job> {
+		self.names.iter().cloned().map(move |name| {
 			let mut command = self.launch.command(&self.target.executable, root);
 			command.env(self.harness.only(), &name);
 			Job {
@@ -1179,6 +1251,8 @@ pub(crate) fn discover(
 		return Ok(Discovered {
 			root,
 			listed: Vec::new(),
+			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+			unlisted: false,
 			read,
 			rustflags,
 		});
@@ -1197,6 +1271,8 @@ pub(crate) fn discover(
 	});
 	let mut seen = BTreeMap::new();
 	let mut found = Vec::new();
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	let mut unlisted = false;
 	for ((target, launch), listed) in targets.into_iter().zip(listed) {
 		let Some((harness, names)) = listed? else {
 			if export_root.is_some() {
@@ -1209,6 +1285,10 @@ pub(crate) fn discover(
 				"swole: benchmark target {} lists no benchmark through swole or CodSpeed's crates, so adds none",
 				target.name
 			);
+			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+			{
+				unlisted = true;
+			}
 			continue;
 		};
 		if names.is_empty() {
@@ -1216,6 +1296,10 @@ pub(crate) fn discover(
 			// A harness target is kept, which may list some under `sim`'s Valgrind, as one whose
 			// benchmarks need a CPU feature the host lacks and a fallback has.
 			if export_root.is_none() && harness != Harness::Swole {
+				#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+				{
+					unlisted = true;
+				}
 				continue;
 			}
 		}
@@ -1228,11 +1312,15 @@ pub(crate) fn discover(
 			harness,
 			names,
 			valgrind_only: BTreeSet::new(),
+			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+			native_names: None,
 		});
 	}
 	Ok(Discovered {
 		root,
 		listed: found,
+		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		unlisted,
 		read,
 		rustflags,
 	})
@@ -1836,15 +1924,19 @@ fn command(program: &Path, dir: &Path, env: &BTreeMap<String, String>, args: &[&
 
 /// The manifest Cargo args select, when they name one.
 pub fn manifest_path(args: &[String]) -> Option<&str> {
+	arg_value(args, "--manifest-path")
+}
+
+fn arg_value<'a>(args: &'a [String], option: &str) -> Option<&'a str> {
 	let mut args = args.iter();
 	while let Some(arg) = args.next() {
 		if arg == "--" {
 			break;
 		}
-		if arg == "--manifest-path" {
+		if arg == option {
 			return args.next().map(String::as_str);
 		}
-		if let Some(path) = arg.strip_prefix("--manifest-path=") {
+		if let Some(path) = arg.strip_prefix(option).and_then(|arg| arg.strip_prefix('=')) {
 			return Some(path);
 		}
 	}

@@ -19,7 +19,7 @@ const CALLERS: usize = 3;
 
 /// How many of each benchmark's hottest functions a table shows in a small suite or with
 /// `--all-details`; a larger suite's shows each one's hottest alone.
-const SHOWN: usize = 3;
+pub const SHOWN: usize = 3;
 
 /// One of a benchmark's hottest functions.
 struct Hot<'a> {
