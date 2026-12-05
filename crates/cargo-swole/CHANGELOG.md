@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.1.2...cargo-swole-v0.1.3) - 2026-12-05
+
+### Added
+
+- *(bench)* profile hot functions on standalone runs ([#188](https://github.com/kixel-ai/swole/pull/188))
+- *(release)* attach prebuilt cargo-swole binaries ([#127](https://github.com/kixel-ai/swole/pull/127))
+
+### Fixed
+
+- *(sim)* reconcile allocation sites and report heap profiles ([#183](https://github.com/kixel-ai/swole/pull/183))
+
+### Other
+
+- record the native inspect (IBS/PEBS) spike ([#193](https://github.com/kixel-ai/swole/pull/193))
+
 ## [0.1.2](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.1.1...cargo-swole-v0.1.2) - 2026-12-05
 
 ### Added
