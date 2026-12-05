@@ -107,7 +107,7 @@ unsafe extern "system" fn counted_realloc(heap: Handle, flags: u32, ptr: *mut c_
 	// SAFETY: the caller's arguments, as it passed them.
 	let moved = unsafe { HeapReAlloc(heap, flags, ptr, size) };
 	// A failed resize leaves the block as it was.
-	resized(old, !moved.is_null(), moved, size);
+	resized(ptr, old, !moved.is_null(), moved, size);
 	moved
 }
 
