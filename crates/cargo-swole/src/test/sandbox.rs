@@ -17,7 +17,7 @@ use landlock::{
 };
 
 pub(super) fn exec(args: &[String]) -> Result<(), String> {
-	let [batch, workspace, preload, warp, executable, args @ ..] = args else {
+	let [batch, workspace, preload, warp, trace, executable, args @ ..] = args else {
 		return Err("invalid native test batch".into());
 	};
 	let batch = Path::new(batch);
@@ -26,13 +26,27 @@ pub(super) fn exec(args: &[String]) -> Result<(), String> {
 		.args(args)
 		.env_remove("SWOLE_TEST_SEED")
 		.env_remove("SWOLE_TEST_WARP")
-		.env_remove("SWOLE_TEST_LOADED_FD");
+		.env_remove("SWOLE_TEST_LOADED_FD")
+		.env_remove("SWOLE_TEST_TRACE_FD")
+		.env_remove("SWOLE_TEST_TRACE_ID");
 	let marker = if preload.is_empty() {
 		None
 	} else {
 		let marker =
 			File::create_new(batch.join("loaded")).map_err(|e| format!("cannot create preload witness: {e}"))?;
 		Some(marker)
+	};
+	// The preload appends what each process of the batch observes, so every process inherits it, created
+	// before the mounts outside TMPDIR turn read-only.
+	let trace = if trace.is_empty() {
+		None
+	} else {
+		let trace = File::options()
+			.append(true)
+			.create_new(true)
+			.open(batch.join("trace"))
+			.map_err(|e| format!("cannot create the cache trace: {e}"))?;
+		Some(trace)
 	};
 	if !workspace.is_empty() {
 		let tmp = batch.join("tmp");
@@ -66,6 +80,20 @@ pub(super) fn exec(args: &[String]) -> Result<(), String> {
 		.map_err(|e| {
 			format!("cannot restrict the test filesystem: {e}. Enable Landlock ABI 2 or newer or pass --no-sandbox")
 		})?;
+	}
+	if let Some(trace) = &trace {
+		use std::os::unix::fs::MetadataExt;
+		let fd = trace.as_raw_fd();
+		let id = trace
+			.metadata()
+			.map_err(|e| format!("cannot read the cache trace: {e}"))?;
+		// SAFETY: a live descriptor of this process, which every process of the batch inherits.
+		if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } == -1 {
+			return Err(format!("cannot pass the cache trace: {}", io::Error::last_os_error()));
+		}
+		command
+			.env("SWOLE_TEST_TRACE_FD", fd.to_string())
+			.env("SWOLE_TEST_TRACE_ID", format!("{}:{}", id.dev(), id.ino()));
 	}
 	if let Some(marker) = &marker {
 		let fd = marker.as_raw_fd();
