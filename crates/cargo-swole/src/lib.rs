@@ -1045,40 +1045,26 @@ pub(crate) fn cache() -> Result<PathBuf, String> {
 	Ok(canonical)
 }
 
-/// Valgrind on swole's own `PATH`, found once, so the fingerprint and every count run
-/// the same one even when a job's environment sets another `PATH`. Fails unless it is
-/// new enough, so no launch can skip the check.
+/// Valgrind on swole's own `PATH`, found once even when a job sets another `PATH`.
 pub(crate) fn valgrind_path() -> Result<&'static Path, String> {
-	found_valgrind().map(|(path, _)| path.as_path())
-}
-
-/// What the Valgrind [`valgrind_path`] names prints for `--version`, trimmed.
-pub(crate) fn valgrind_version() -> Result<&'static str, String> {
-	found_valgrind().map(|(_, version)| version.as_str())
-}
-
-#[cfg(not(unix))]
-fn found_valgrind() -> Result<&'static (PathBuf, String), String> {
+	#[cfg(unix)]
+	{
+		static PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+		PATH.get_or_init(|| which("valgrind"))
+			.as_deref()
+			.ok_or_else(|| "valgrind is not on PATH".to_owned())
+	}
+	#[cfg(not(unix))]
 	Err("swole sim needs Linux with Valgrind Callgrind".to_owned())
 }
 
-#[cfg(unix)]
-fn found_valgrind() -> Result<&'static (PathBuf, String), String> {
-	static VALGRIND: std::sync::OnceLock<Result<(PathBuf, String), String>> = std::sync::OnceLock::new();
+/// The installed Valgrind's supported version, as printed by its launcher.
+fn valgrind_version() -> Result<&'static str, String> {
+	static VALGRIND: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
 	VALGRIND
 		.get_or_init(|| {
-			use std::os::unix::fs::PermissionsExt;
-			let path = std::env::var_os("PATH").unwrap_or_default();
-			let file = std::env::split_paths(&path)
-				.map(|dir| dir.join("valgrind"))
-				.find(|file| {
-					file.metadata()
-						.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-				})
-				.ok_or_else(|| "valgrind is not on PATH".to_owned())?;
-			// Absolute, since jobs run in directories of their own.
-			let file = std::path::absolute(&file).map_err(|e| format!("cannot resolve {}: {e}", file.display()))?;
-			let out = Command::new(&file)
+			let file = valgrind_path()?;
+			let out = Command::new(file)
 				.arg("--version")
 				.output()
 				.map_err(|e| format!("cannot run {} --version: {e}", file.display()))?;
@@ -1095,15 +1081,14 @@ fn found_valgrind() -> Result<&'static (PathBuf, String), String> {
 				.trim()
 				.to_owned();
 			supported(&version)?;
-			Ok((file, version))
+			Ok(version)
 		})
-		.as_ref()
+		.as_deref()
 		.map_err(Clone::clone)
 }
 
 /// Fails with what to do unless `version`, as `valgrind --version` prints it, is 3.20 or later,
 /// which added the `--enable-debuginfod` option every launch passes.
-#[cfg(any(unix, test))]
 fn supported(version: &str) -> Result<(), String> {
 	let found = version.strip_prefix("valgrind-").and_then(|v| {
 		let mut parts = v.split('.').map(|part| part.parse::<u32>().ok());

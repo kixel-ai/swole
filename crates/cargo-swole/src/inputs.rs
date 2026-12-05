@@ -54,6 +54,8 @@ pub struct Trace {
 	pub(crate) cache_partial: bool,
 	/// Each stack seen at a possible cgroup quota probe, encoded as executable-relative addresses.
 	pub quota_callers: BTreeMap<String, BTreeSet<Option<String>>>,
+	/// Callers of file-descriptor metadata queries that might only size a read buffer.
+	pub(crate) stat_callers: BTreeMap<String, BTreeSet<Option<String>>>,
 	/// Callers that read the process's cgroup membership, kept out of the reported file inputs.
 	pub cgroup_callers: BTreeSet<Option<String>>,
 	/// Callers that stat the process's cgroup membership descriptor.
@@ -429,11 +431,25 @@ fn unescape(field: &str) -> Result<Vec<u8>, String> {
 	Ok(out)
 }
 
+#[derive(Default)]
+struct CacheEvidence<'a> {
+	files: BTreeMap<&'a str, BTreeSet<Evidence>>,
+	callers: BTreeMap<&'a str, BTreeSet<Option<String>>>,
+}
+
 /// Reads the cache-only sidecar. A partial or malformed sidecar cannot validate reuse.
-fn evidence(text: &str) -> Option<BTreeMap<&str, BTreeSet<Evidence>>> {
-	let mut out = BTreeMap::<_, BTreeSet<_>>::new();
+fn evidence(text: &str) -> Option<CacheEvidence<'_>> {
+	let mut out = CacheEvidence::default();
 	for line in text.strip_suffix("end\n")?.lines() {
 		let (record, value) = line.split_once('\t')?;
+		if let Some(stack) = value.strip_prefix("b ") {
+			if !stack.bytes().all(|byte| byte.is_ascii_hexdigit()) || !stack.len().is_multiple_of(16) {
+				return None;
+			}
+			let stack = (!stack.is_empty()).then(|| stack.to_owned());
+			out.callers.entry(record).or_default().insert(stack);
+			continue;
+		}
 		let evidence = if matches!(value, "d" | "s ") {
 			Evidence::Unverified
 		} else if let Some(stat) = value.strip_prefix("s ") {
@@ -458,7 +474,7 @@ fn evidence(text: &str) -> Option<BTreeMap<&str, BTreeSet<Evidence>>> {
 				mount,
 			})
 		};
-		out.entry(record).or_default().insert(evidence);
+		out.files.entry(record).or_default().insert(evidence);
 	}
 	Some(out)
 }
@@ -600,7 +616,7 @@ impl Trace {
 				}
 				if result == "0" && (Entry::uses_descriptor(call, flags) || Entry::pathname_stat(call, flags)) {
 					let observed = self.evidence.entry(entry.clone()).or_default();
-					match evidence.get(line) {
+					match evidence.files.get(line) {
 						Some(values) => observed.extend(values.iter().cloned()),
 						None => {
 							observed.insert(Evidence::Unverified);
@@ -609,6 +625,15 @@ impl Trace {
 				}
 				if quota {
 					self.quota_callers.entry(entry.clone()).or_default().insert(callers);
+				}
+				if fd_stat && result == "0" {
+					let callers = self.stat_callers.entry(entry.clone()).or_default();
+					match evidence.callers.get(line) {
+						Some(observed) => callers.extend(observed.iter().cloned()),
+						None => {
+							callers.insert(None);
+						}
+					}
 				}
 				self.files.insert(entry);
 			}
@@ -707,6 +732,12 @@ impl Trace {
 		}
 		for (entry, callers) in &other.quota_callers {
 			self.quota_callers
+				.entry(entry.clone())
+				.or_default()
+				.extend(callers.iter().cloned());
+		}
+		for (entry, callers) in &other.stat_callers {
+			self.stat_callers
 				.entry(entry.clone())
 				.or_default()
 				.extend(callers.iter().cloned());

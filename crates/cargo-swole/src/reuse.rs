@@ -144,26 +144,24 @@ fn cgroup_quota(scope: &Path) -> Option<String> {
 	hash_file(&path).ok().map(|hash| format!("file {hash} {}", meta.len()))
 }
 
-/// Where std's CPU quota probe is linked into this executable.
-struct QuotaProbe {
+/// Where a known std implementation is linked into this executable.
+struct RustProbe {
 	entry: u64,
 	range: std::ops::Range<u64>,
 }
 
-impl QuotaProbe {
-	fn load(exe: &Path) -> Option<Self> {
+impl RustProbe {
+	fn load(exe: &Path, matches: impl Fn(&str) -> bool) -> Option<Self> {
 		use object::{Object as _, ObjectSymbol as _};
 		let cache = object::read::ReadCache::new(std::fs::File::open(exe).ok()?);
 		let elf = object::File::parse(&cache).ok()?;
 		let probe = elf.symbols().find(|symbol| {
 			symbol.kind() == object::SymbolKind::Text
 				&& symbol.size() != 0
-				&& symbol.name().ok().is_some_and(|name| {
-					matches!(
-						crate::profile::demangle(name).as_str(),
-						"std::thread::functions::available_parallelism" | "std::thread::available_parallelism"
-					)
-				})
+				&& symbol
+					.name()
+					.ok()
+					.is_some_and(|name| matches(&crate::profile::demangle(name)))
 		})?;
 		Some(Self {
 			entry: elf.entry(),
@@ -204,7 +202,7 @@ fn prune(dir: &Path) -> Result<(), String> {
 
 /// The directory a job's Valgrind loads its tool and preloads from: its `VALGRIND_LIB`, or where
 /// the launcher was built to look.
-fn tool_dir(launcher: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> Result<PathBuf, String> {
+pub(crate) fn tool_dir(launcher: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> Result<PathBuf, String> {
 	Ok(match env.get(OsStr::new("VALGRIND_LIB")) {
 		Some(lib) => cwd.join(lib),
 		None => {
@@ -220,7 +218,7 @@ fn tool_dir(launcher: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> 
 
 /// The hash of the tool that counts and the preload that runs beside it, which a rebuild in place
 /// changes without changing the launcher, its version, or any path.
-fn tools(lib: &Path) -> Result<String, String> {
+pub(crate) fn tools(lib: &Path) -> Result<String, String> {
 	let mut hashes = Digest::new();
 	for name in ["callgrind-amd64-linux", "vgpreload_core-amd64-linux.so"] {
 		let file = lib.join(name);
@@ -259,7 +257,7 @@ pub(crate) struct Reuse {
 	cgroup_membership: Option<String>,
 	/// A new scope's quota file can be as young as the run, so compare its bytes across the run.
 	cgroup_quota: Option<String>,
-	quota_probes: Mutex<BTreeMap<PathBuf, Option<QuotaProbe>>>,
+	quota_probes: Mutex<BTreeMap<PathBuf, Option<RustProbe>>>,
 	/// When the run began, before which every input a result is kept for must have been written.
 	started: SystemTime,
 }
@@ -602,9 +600,14 @@ impl Reuse {
 		let rust_quota = |callers: &BTreeSet<Option<String>>| {
 			let program = Path::new(job.command.get_program());
 			let mut probes = self.quota_probes.lock().expect("the memo's lock is never poisoned");
-			let probe = probes
-				.entry(program.to_owned())
-				.or_insert_with(|| QuotaProbe::load(program));
+			let probe = probes.entry(program.to_owned()).or_insert_with(|| {
+				RustProbe::load(program, |name| {
+					matches!(
+						name,
+						"std::thread::functions::available_parallelism" | "std::thread::available_parallelism"
+					)
+				})
+			});
 			probe.as_ref().is_some_and(|probe| {
 				callers
 					.iter()
@@ -743,9 +746,24 @@ pub(crate) struct Prepared {
 /// The hash of every library `program` loads, each by path and contents, as the dynamic loader
 /// lists them for `env`, which a load the trace cannot see (ld.so's own) would otherwise escape.
 fn libraries(program: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> Result<String, String> {
+	let mut hash = Digest::new();
+	for path in library_paths(program, cwd, env)? {
+		hash.field(path.as_os_str().as_encoded_bytes());
+		let file = hash_file(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+		hash.field(file.as_bytes());
+	}
+	Ok(hash.finish())
+}
+
+/// The paths glibc's loader resolves without running the executable.
+pub(crate) fn library_paths(
+	program: &Path,
+	cwd: &Path,
+	env: &BTreeMap<OsString, OsString>,
+) -> Result<BTreeSet<PathBuf>, String> {
 	// Only a glibc loader lists instead of running: any other, or none, would run the benchmark.
 	match interpreter(program)? {
-		None => return Ok(digest(b"static")),
+		None => return Ok(BTreeSet::new()),
 		Some(loader)
 			if Path::new(&loader)
 				.file_name()
@@ -792,16 +810,10 @@ fn libraries(program: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> 
 		// A relative one, from a relative `RUNPATH` or `LD_LIBRARY_PATH`, is where the benchmark runs;
 		// the vdso's name has no directory.
 		if let Some(path) = target.split(" (0x").next().filter(|path| path.contains('/')) {
-			paths.insert(cwd.join(path).display().to_string());
+			paths.insert(cwd.join(path));
 		}
 	}
-	let mut hash = Digest::new();
-	for path in paths {
-		hash.field(path.as_bytes());
-		let file = hash_file(Path::new(&path)).map_err(|e| format!("cannot read {path}: {e}"))?;
-		hash.field(file.as_bytes());
-	}
-	Ok(hash.finish())
+	Ok(paths)
 }
 
 /// The dynamic loader an ELF64 executable names, or none when it is static.
@@ -1492,6 +1504,7 @@ fn decode(value: &Value) -> Result<Found, String> {
 			evidence: BTreeMap::new(),
 			cache_partial: false,
 			quota_callers: BTreeMap::new(),
+			stat_callers: BTreeMap::new(),
 			cgroup_callers: BTreeSet::new(),
 			cgroup_stat_callers: BTreeSet::new(),
 			measured: BTreeSet::new(),
@@ -1504,6 +1517,73 @@ fn decode(value: &Value) -> Result<Found, String> {
 #[cfg(all(test, unix))]
 mod tests {
 	use super::*;
+
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	#[test]
+	fn recognizes_stds_buffer_sizing_but_not_user_metadata() {
+		const CHILD: &str = "SWOLE_TEST_STAT_PROBE_CHILD";
+		let test = "reuse::tests::recognizes_stds_buffer_sizing_but_not_user_metadata";
+		if let Some(dir) = std::env::var_os(CHILD) {
+			let read = Path::new(&dir).join("read");
+			let metadata = Path::new(&dir).join("metadata");
+			assert_eq!(std::hint::black_box(std::fs::read(read)).unwrap(), b"fixture");
+			assert_eq!(
+				std::hint::black_box(std::fs::File::open(metadata).unwrap().metadata())
+					.unwrap()
+					.len(),
+				7
+			);
+			return;
+		}
+		let dir = crate::cargo::Scratch::create().unwrap();
+		let write = |name| std::fs::write(dir.0.join(name), b"fixture").unwrap();
+		write("read");
+		write("metadata");
+		let exe = std::env::current_exe().unwrap();
+		let preload = crate::preload::sim().unwrap();
+		let mut valgrind = crate::valgrind(crate::Dump::Function).unwrap();
+		let out = valgrind
+			.arg("--callgrind-out-file=/dev/null")
+			.arg(&exe)
+			.args(["--exact", test])
+			.env(CHILD, &dir.0)
+			.env(crate::inputs::DIR, &dir.0)
+			.env("LD_PRELOAD", preload)
+			.output()
+			.unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let trace = std::fs::read_dir(&dir.0)
+			.unwrap()
+			.map(|entry| entry.unwrap().path())
+			.find(|path| path.file_name().unwrap().as_encoded_bytes().starts_with(b"inputs."))
+			.expect("the Valgrind guest wrote an input trace");
+		let pid = trace.extension().unwrap().to_str().unwrap();
+		let sidecar = std::fs::read_to_string(dir.0.join(format!("cache.{pid}"))).unwrap();
+		let mut read = inputs::Trace::default();
+		read.parse(&std::fs::read_to_string(trace).unwrap(), Some(&sidecar))
+			.unwrap();
+		let sizing = RustProbe::load(&exe, |name| name == "std::fs::read::inner")
+			.expect("std renamed or inlined its read buffer-sizing implementation");
+		let from = |file: &str| {
+			let path = dir.0.join(file);
+			let (_, stacks) = read
+				.stat_callers
+				.iter()
+				.find(|(line, _)| entry(line).path == path.to_str().unwrap())
+				.unwrap_or_else(|| panic!("no stat recorded for {}", path.display()));
+			stacks
+				.iter()
+				.all(|stack| stack.as_deref().is_some_and(|stack| sizing.contains(stack)))
+		};
+		assert!(
+			from("read"),
+			"std read did not use the recognized buffer-sizing implementation"
+		);
+		assert!(
+			!from("metadata"),
+			"the user metadata call looked like std buffer sizing"
+		);
+	}
 
 	fn entry(line: &str) -> Entry {
 		Entry::parse(line).unwrap()
@@ -1733,6 +1813,7 @@ mod tests {
 				evidence: BTreeMap::new(),
 				cache_partial: false,
 				quota_callers: BTreeMap::new(),
+				stat_callers: BTreeMap::new(),
 				cgroup_callers: BTreeSet::new(),
 				cgroup_stat_callers: BTreeSet::new(),
 				measured: BTreeSet::new(),

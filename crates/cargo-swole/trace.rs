@@ -369,7 +369,7 @@ fn record(call: Call, result: i32, flags: c_int, subject: &[&[u8]], detail: &[&[
 }
 
 enum Evidence<'a> {
-	Descriptor(c_int, &'a [u8]),
+	Descriptor(c_int, &'a [u8], Option<&'a [u8]>),
 	Stat(&'a [u8]),
 }
 
@@ -395,7 +395,7 @@ fn record_in(
 	}
 	// Resolve the live descriptor before taking the recorder lock.
 	let identity = match evidence {
-		Some(Evidence::Descriptor(fd, path)) if path.first() == Some(&b'/') && !path.ends_with(b" (deleted)") => {
+		Some(Evidence::Descriptor(fd, path, _)) if path.first() == Some(&b'/') && !path.ends_with(b" (deleted)") => {
 			descriptor_identity(fd)
 		}
 		_ => None,
@@ -406,12 +406,15 @@ fn record_in(
 		{
 			let at = at.to_le_bytes();
 			match evidence {
-				Some(Evidence::Descriptor(_, path)) => {
+				Some(Evidence::Descriptor(_, path, stack)) => {
 					if let Some([inode, device, mount]) = identity {
 						cache.add(&[&at, b"d", &inode, &device, &mount, path]);
 					} else {
 						// A later verifiable observation cannot stand in for this one.
 						cache.add(&[&at, b"d"]);
+					}
+					if let Some(stack) = stack {
+						cache.add(&[&at, b"b", stack]);
 					}
 				}
 				Some(Evidence::Stat(bytes)) => {
@@ -470,16 +473,19 @@ fn decimal(mut n: u32, digits: &mut [u8; 10]) -> &[u8] {
 	digits.get(i..).unwrap_or_default()
 }
 
-/// Callers of a possible std quota probe, as offsets from the executable's entry point.
-/// The runner can recognize the probe even though the syscall itself also reads metadata.
-fn quota_stack<'a>(path: &[u8], call: Call, flags: c_int, stack: &'a mut [u8; QUOTA_FRAMES * 16]) -> Option<&'a [u8]> {
+/// Whether a read can be std's CPU quota probe.
+fn quota_read(path: &[u8], call: Call, flags: c_int) -> bool {
 	let open = matches!(call, Call::Open | Call::Openat);
 	let fd_stat = flags & AT_EMPTY_PATH != 0 && matches!(call, Call::Fstat | Call::Fstatat | Call::Statx);
-	let quota = (open || fd_stat) && path == b"/proc/self/cgroup"
+	(open || fd_stat) && path == b"/proc/self/cgroup"
 		|| path.starts_with(b"/sys/fs/cgroup/")
 			&& ((open || fd_stat) && path.ends_with(b"/cpu.max")
-				|| matches!(call, Call::Stat | Call::Statx) && path.ends_with(b"/cgroup.controllers"));
-	if MEASURING.load(Relaxed) || !quota {
+				|| matches!(call, Call::Stat | Call::Statx) && path.ends_with(b"/cgroup.controllers"))
+}
+
+/// Callers of a possible std quota or buffer-sizing probe, relative to the executable entry.
+fn probe_stack(stack: &mut [u8; QUOTA_FRAMES * 16]) -> Option<&[u8]> {
+	if MEASURING.load(Relaxed) {
 		return None;
 	}
 	// SAFETY: the constructor sets the trace directory before any other thread runs.
@@ -542,7 +548,7 @@ unsafe fn read_at(
 	let measured = MEASURING.load(Relaxed);
 	let mut opened_path = [0u8; PATH_MAX];
 	let evidence = match extra {
-		Some(Extra::Open(fd)) => Some(Evidence::Descriptor(fd, fd_path(fd, &mut opened_path).unwrap_or_default())),
+		Some(Extra::Open(fd)) => Some(Evidence::Descriptor(fd, fd_path(fd, &mut opened_path).unwrap_or_default(), None)),
 		Some(Extra::Stat(bytes)) => Some(Evidence::Stat(bytes)),
 		None => None,
 	};
@@ -556,9 +562,17 @@ unsafe fn read_at(
 	let mut buf = [0u8; PATH_MAX];
 	let record_named = |call, flags, name, descriptor| {
 		let mut stack = [0; QUOTA_FRAMES * 16];
-		if let Some(stack) = quota_stack(name, call, flags, &mut stack) {
+		if quota_read(name, call, flags)
+			&& let Some(stack) = probe_stack(&mut stack)
+		{
 			let query = detail.first().copied().unwrap_or_default();
 			record_in(measured, call, result, flags, &[name], &[query, stack], descriptor);
+		} else if let Some(Evidence::Descriptor(fd, path, _)) = descriptor
+			&& by_fd && !measured
+		{
+			let stack = probe_stack(&mut stack).unwrap_or_default();
+			let evidence = Evidence::Descriptor(fd, path, Some(stack));
+			record_in(measured, call, result, flags, &[name], detail, Some(evidence));
 		} else {
 			record_in(measured, call, result, flags, &[name], detail, descriptor);
 		}
@@ -592,8 +606,8 @@ unsafe fn read_at(
 		} else {
 			flags
 		};
-		let descriptor =
-			(result == 0 && matches!(call, Call::Fstat | Call::Fstatat | Call::Statx)).then_some(Evidence::Descriptor(dir, name));
+		let descriptor = (result == 0 && matches!(call, Call::Fstat | Call::Fstatat | Call::Statx))
+			.then_some(Evidence::Descriptor(dir, name, None));
 		// For this process's procfs descriptor, readlink spells `self` as the numeric PID.
 		let proc_tail = name.strip_prefix(b"/proc/");
 		let name = if matches!(call, Call::Fstat | Call::Fstatat | Call::Statx)
@@ -1151,7 +1165,7 @@ pub unsafe extern "C" fn readlinkat(dir: c_int, path: *const c_char, buf: *mut c
 fn listed(call: Call, fd: c_int, err: i32) {
 	let mut buf = [0u8; PATH_MAX];
 	let path = fd_path(fd, &mut buf).unwrap_or(b"?");
-	let descriptor = (err == 0 && matches!(call, Call::Fdopendir)).then_some(Evidence::Descriptor(fd, path));
+	let descriptor = (err == 0 && matches!(call, Call::Fdopendir)).then_some(Evidence::Descriptor(fd, path, None));
 	record_in(MEASURING.load(Relaxed), call, err, 0, &[path], &[], descriptor);
 }
 
@@ -1367,7 +1381,7 @@ impl Out {
 /// regular file), `unlinked` (a regular file with no name left), `pseudo`, or `unknown`.
 /// A `window` line says the harness measured a call. A partial trace ends in `full`, which
 /// fails a measurement. The bounded `cache.<pid>` sidecar attaches descriptor or stat evidence
-/// to trace lines. It can be incomplete without affecting the count.
+/// and buffer-sizing caller addresses to trace lines. It can be incomplete without affecting the count.
 extern "C" fn flush() {
 	// SAFETY: written only by the constructor.
 	let out = unsafe { &*OUT.0.get() };
@@ -1417,6 +1431,10 @@ extern "C" fn flush() {
 				Some([b's', snapshot @ ..]) => {
 					file.put(b"s ");
 					file.escaped(snapshot);
+				}
+				Some([b'b', stack @ ..]) => {
+					file.put(b"b ");
+					file.put(stack);
 				}
 				_ => {}
 			}

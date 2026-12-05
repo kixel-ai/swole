@@ -72,34 +72,58 @@ impl Fingerprint {
 				"{arch} is not supported: only x86_64's CPU, as Valgrind presents it, is fingerprinted"
 			));
 		}
-		let version = crate::valgrind_version()?;
 		let exe = crate::perf::helper()?;
+		let preload = crate::preload::sim()?;
 		let mut probe = crate::valgrind(crate::Dump::Function)?;
 		crate::resolve_valgrind_lib(&mut probe)?;
+		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		let cached = ProbeRecord::path(&probe, &exe, &preload);
+		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		if let Some(record) = cached.as_ref().and_then(|(path, dir)| ProbeRecord::read(path, dir)) {
+			return Ok(Self::from_probe(record));
+		}
+		let version = crate::valgrind_version()?;
 		let probe = probe
 			.arg("--callgrind-out-file=/dev/null")
-			.arg(exe)
+			.arg(&exe)
 			.arg(crate::PROBE)
-			.env("LD_PRELOAD", crate::preload::sim()?);
+			.env("LD_PRELOAD", &preload);
 		let out = run(probe, "the CPU probe under Valgrind")?;
 		let log = std::str::from_utf8(&out.stderr).map_err(|_| "the CPU probe's Valgrind log is not UTF-8")?;
 		let loader =
 			crate::preload::Loader::parse(log).map_err(|why| format!("the CPU probe under Valgrind: {why}"))?;
 		let cpu =
 			String::from_utf8(out.stdout).map_err(|_| "the CPU probe under Valgrind printed something not UTF-8")?;
-		Ok(Self {
-			arch,
+		let record = ProbeRecord {
 			valgrind: version.to_owned(),
 			valgrind_dir: loader.valgrind,
 			libc: loader.libc,
-			tunables: std::env::var("GLIBC_TUNABLES").ok(),
 			cpu,
+		};
+		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		if let Some((path, dir)) = cached
+			&& dir == std::path::Path::new(&record.valgrind_dir)
+			&& ProbeRecord::path(probe, &exe, &preload).as_ref() == Some(&(path.clone(), dir))
+		{
+			record.write(&path);
+		}
+		Ok(Self::from_probe(record))
+	}
+
+	fn from_probe(record: ProbeRecord) -> Self {
+		Self {
+			arch: std::env::consts::ARCH,
+			valgrind: record.valgrind,
+			valgrind_dir: record.valgrind_dir,
+			libc: record.libc,
+			tunables: std::env::var("GLIBC_TUNABLES").ok(),
+			cpu: record.cpu,
 			preload: crate::preload::sim_hash(),
 			simulation: simulation(),
 			launch: LAUNCH,
 			cpus: CPUS,
 			rustflags: HostFlags::default(),
-		})
+		}
 	}
 
 	/// This fingerprint with the rustflags a build was given.
@@ -156,6 +180,91 @@ impl Fingerprint {
 			hash.write(&rustflags_line(&self.rustflags));
 		}
 		format!("{}-{:012x}", self.arch, hash.0 >> 16)
+	}
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct ProbeRecord {
+	valgrind: String,
+	valgrind_dir: String,
+	libc: String,
+	cpu: String,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl ProbeRecord {
+	/// Local proof of the executable, tools, loader and CPU used by the guest probe.
+	fn path(
+		probe: &Command,
+		helper: &std::path::Path,
+		preload: &std::path::Path,
+	) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+		use std::path::{Path, PathBuf};
+
+		let cwd = std::env::current_dir().ok()?;
+		let mut env = crate::launched(probe);
+		env.remove(std::ffi::OsStr::new("LD_PRELOAD"));
+		let launcher = Path::new(probe.get_program()).canonicalize().ok()?;
+		let dir = crate::reuse::tool_dir(&launcher, &cwd, &env).ok()?;
+		let mut hash = blake3::Hasher::new();
+		let mut field = |bytes: &[u8]| {
+			hash.update(&(bytes.len() as u64).to_le_bytes());
+			hash.update(bytes);
+		};
+		field(b"swole-local-probe-v1");
+		field(probe.get_program().as_encoded_bytes());
+		field(dir.as_os_str().as_encoded_bytes());
+		field(crate::reuse::tools(&dir).ok()?.as_bytes());
+		field(cpu().as_bytes());
+		field(&std::fs::read("/proc/sys/kernel/random/boot_id").ok()?);
+		for (name, value) in env.iter().filter(|(name, _)| {
+			let name = name.as_encoded_bytes();
+			name.starts_with(b"LD_") || name.starts_with(b"VALGRIND_") || name == b"GLIBC_TUNABLES"
+		}) {
+			field(name.as_encoded_bytes());
+			field(value.as_encoded_bytes());
+		}
+		// A custom preload or audit object can change the loader itself.
+		if ["LD_AUDIT", "LD_PRELOAD"]
+			.iter()
+			.any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+			|| Path::new("/etc/ld.so.preload").exists()
+		{
+			return None;
+		}
+		let mut files = std::collections::BTreeSet::<PathBuf>::new();
+		for program in [&launcher, helper] {
+			files.extend(crate::reuse::library_paths(program, &cwd, &env).ok()?);
+			files.insert(program.to_owned());
+		}
+		files.insert(preload.to_owned());
+		for path in files {
+			field(path.as_os_str().as_encoded_bytes());
+			let digest = blake3::Hasher::new()
+				.update_reader(std::fs::File::open(path).ok()?)
+				.ok()?
+				.finalize();
+			field(digest.as_bytes());
+		}
+		let path = crate::cache()
+			.ok()?
+			.join(format!("probe-{}.json", hash.finalize().to_hex()));
+		Some((path, dir))
+	}
+
+	fn read(path: &std::path::Path, dir: &std::path::Path) -> Option<Self> {
+		let record: Self = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+		crate::supported(&record.valgrind).ok()?;
+		validate_libc_record(&record.libc).ok()?;
+		(dir == std::path::Path::new(&record.valgrind_dir)).then_some(record)
+	}
+
+	fn write(&self, path: &std::path::Path) {
+		let bytes = serde_json::to_vec(self).expect("a probe record serializes");
+		let partial = path.with_extension(format!("tmp-{}", std::process::id()));
+		if std::fs::write(&partial, bytes).is_ok() && std::fs::rename(&partial, path).is_err() {
+			let _ = std::fs::remove_file(&partial);
+		}
 	}
 }
 
