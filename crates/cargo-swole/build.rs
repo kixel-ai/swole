@@ -19,6 +19,7 @@ const LIBRARIES: [(&str, &[&str]); 5] = [
 ];
 
 fn main() {
+	println!("cargo::rustc-check-cfg=cfg(swole_supported)");
 	for source in [
 		"preload.rs",
 		"allocs.rs",
@@ -122,12 +123,16 @@ fn main() {
 				],
 			);
 		}
-		// Only x86_64 Linux is fingerprinted, which fails the run first; an empty library keeps
-		// the runner building elsewhere, as its unit tests do.
-		_ => {
+		// `test` and wall-clock `bench` can run without a preload. `quick` requires
+		// rdpmc and `sim` requires the x86_64 CPU fingerprint.
+		"aarch64-unknown-linux-gnu" => {
 			for (name, _) in LIBRARIES {
 				empty(name);
 			}
 		}
+		// Every other target leaves swole_supported unset, so the binaries fail with their own
+		// compile_error!, which crabx's pipeline reads as the target ruled out.
+		_ => return,
 	}
+	println!("cargo::rustc-cfg=swole_supported");
 }

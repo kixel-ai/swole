@@ -11,9 +11,12 @@ check: clippy
     cargo shear
     cargo sort --workspace --check --no-format
     actionlint
+    # crabx builds Windows archives from a checkout, where Git writes a symlink as a file holding its path.
+    cmp LICENSE-MIT crates/cargo-swole/LICENSE-MIT && cmp LICENSE-APACHE crates/cargo-swole/LICENSE-APACHE
+    ! git ls-files -s crates/cargo-swole/LICENSE-MIT crates/cargo-swole/LICENSE-APACHE | grep -v '^100644 '
     # Every action pins a release's commit and names its tag, which Dependabot moves; it cannot move a branch's.
     # yq parses every form of a job's, step's, or composite step's `uses`, such as a quoted key or an inline mapping.
-    find .github \( -name '*.yml' -o -name '*.yaml' \) -exec yq e --no-doc '((.jobs[]? | (.uses, .steps[]?.uses)), .runs.steps[]?.uses) | select(. != null) | filename + ":" + (line | tostring) + ": " + . + " #" + line_comment' {} + | { ! grep -vE '^[^:]+:[0-9]+: (\./\S+ #.*|[^ #]+@[0-9a-f]{40} #v[0-9]\S*)$'; }
+    find .github \( -name '*.yml' -o -name '*.yaml' \) -exec yq e --no-doc '((.jobs[]? | (.uses, .steps[]?.uses)), .runs.steps[]?.uses) | select(. != null) | filename + ":" + (line | tostring) + ": " + . + " #" + line_comment' {} + | { ! grep -vE '^[^:]+:[0-9]+: (\./\S+ #.*|[^ #]+@[0-9a-f]{40} #([a-z-]+-)?v[0-9]\S*)$'; }
     taplo format --check
     nixfmt --check flake.nix
     quest check
