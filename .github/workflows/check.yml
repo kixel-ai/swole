@@ -84,6 +84,33 @@ jobs:
           path: *cargo-paths
           key: ${{ steps.cargo.outputs.cache-primary-key }}
 
+  # Lint and exercise the native Windows paths after landing, where Linux's cross-clippy can't see
+  # a broken spawn, injection, or path. No Nix here, so rustup installs rust-toolchain.toml's pin,
+  # and the commands are `just clippy` and `just test`'s.
+  windows:
+    runs-on: windows-2025
+    if: ${{ !inputs.kodecs }}
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: cargo
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *cargo-paths
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
+      - run: rustup toolchain install
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace --all-targets
+      - if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *cargo-paths
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
+
   # Whether `swole bench` holds byte-identical executables unchanged, and flags a slowdown at its
   # reported cutoff, on a hosted runner, which starts with no floors: kodecs-rtmp's
   # chunk_interleaving suite at kodecs's main, read as kodecs's Nightly reads it. Dispatched by hand

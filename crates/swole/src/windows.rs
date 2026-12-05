@@ -17,29 +17,35 @@ struct Memory {
 	quotas_and_pagefile: [usize; 6],
 }
 
-#[repr(C)]
-#[derive(Default)]
-struct Thread {
-	size: u32,
-	usage: u32,
-	id: u32,
-	owner: u32,
-	base_priority: i32,
-	delta_priority: i32,
-	flags: u32,
-}
-
 #[link(name = "kernel32")]
 unsafe extern "system" {
 	fn GetCurrentProcess() -> Handle;
 	fn GetProcessTimes(process: Handle, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
 	fn QueryProcessCycleTime(process: Handle, cycles: *mut u64) -> i32;
 	fn K32GetProcessMemoryInfo(process: Handle, memory: *mut Memory, size: u32) -> i32;
-	fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
-	fn Thread32First(snapshot: Handle, entry: *mut Thread) -> i32;
-	fn Thread32Next(snapshot: Handle, entry: *mut Thread) -> i32;
+	fn GetThreadId(thread: Handle) -> u32;
 	fn CloseHandle(handle: Handle) -> i32;
 }
+
+// Undocumented but stable since Vista: it walks one process's threads, where a Toolhelp snapshot
+// copies every thread on the host, which on a busy one takes tens of milliseconds a sample.
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+	fn NtGetNextThread(
+		process: Handle,
+		thread: Handle,
+		access: u32,
+		attributes: u32,
+		flags: u32,
+		next: *mut Handle,
+	) -> i32;
+}
+
+/// What `NtGetNextThread` returns past the last thread.
+const NO_MORE_ENTRIES: i32 = 0x8000_001A_u32 as i32;
+
+/// The access `GetThreadId` needs.
+const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
 
 static BASELINE: OnceLock<BTreeSet<u32>> = OnceLock::new();
 
@@ -53,33 +59,42 @@ pub fn threads() -> Result<usize, String> {
 	Ok(1 + snapshot()?.difference(baseline).count())
 }
 
+/// The IDs of this process's threads.
 fn snapshot() -> Result<BTreeSet<u32>, String> {
-	// SAFETY: TH32CS_SNAPTHREAD takes no pointers. Each call receives a writable THREADENTRY32.
+	let mut ids = BTreeSet::new();
+	let mut thread: Handle = std::ptr::null_mut();
+	// SAFETY: the pseudo-handle names this process, each handle it returns is closed once the next
+	// is taken from it, and `next` is a writable handle.
 	unsafe {
-		let handle = CreateToolhelp32Snapshot(4, 0);
-		if handle as isize == -1 {
-			return Err(format!("cannot snapshot threads: {}", io::Error::last_os_error()));
-		}
-		let mut entry = Thread {
-			size: size_of::<Thread>() as u32,
-			..Thread::default()
-		};
-		let mut ids = BTreeSet::new();
-		let mut ok = Thread32First(handle, &mut entry);
-		while ok != 0 {
-			if entry.owner == std::process::id() {
-				ids.insert(entry.id);
+		let process = GetCurrentProcess();
+		loop {
+			let mut next: Handle = std::ptr::null_mut();
+			let status = NtGetNextThread(process, thread, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &mut next);
+			if !thread.is_null() {
+				CloseHandle(thread);
 			}
-			entry.size = size_of::<Thread>() as u32;
-			ok = Thread32Next(handle, &mut entry);
+			match status {
+				0 => {}
+				NO_MORE_ENTRIES => break,
+				status => return Err(format!("cannot enumerate this process's threads: NTSTATUS {status:#x}")),
+			}
+			thread = next;
+			match GetThreadId(thread) {
+				0 => {
+					let err = io::Error::last_os_error();
+					CloseHandle(thread);
+					return Err(format!("cannot read a thread's ID: {err}"));
+				}
+				id => {
+					ids.insert(id);
+				}
+			}
 		}
-		let err = io::Error::last_os_error();
-		CloseHandle(handle);
-		if err.raw_os_error() != Some(18) || ids.is_empty() {
-			return Err(format!("cannot enumerate this process's threads: {err}"));
-		}
-		Ok(ids)
 	}
+	if ids.is_empty() {
+		return Err("found none of this process's threads".to_owned());
+	}
+	Ok(ids)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -157,6 +172,28 @@ mod tests {
 	use super::*;
 	use std::process::Command;
 	use std::time::{Duration, Instant};
+
+	#[test]
+	fn lists_a_running_thread_and_forgets_it_once_joined() {
+		let before = snapshot().unwrap();
+		assert!(before.contains(&unsafe { GetCurrentThreadId() }));
+		let (tx, rx) = std::sync::mpsc::channel::<()>();
+		let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+		let thread = std::thread::spawn(move || {
+			ready_tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+			rx.recv().unwrap();
+		});
+		let id = ready_rx.recv().unwrap();
+		assert!(snapshot().unwrap().contains(&id));
+		tx.send(()).unwrap();
+		thread.join().unwrap();
+		assert!(!snapshot().unwrap().contains(&id));
+	}
+
+	#[link(name = "kernel32")]
+	unsafe extern "system" {
+		fn GetCurrentThreadId() -> u32;
+	}
 
 	#[test]
 	fn charges_cpu_time_while_running_and_little_while_blocked() {
