@@ -52,3 +52,7 @@ Decided 2026-12-03 (maintainer, `/quest-plan`):
 Decided 2026-12-04 (maintainer, [kixel-ai/swole#182](https://github.com/kixel-ai/swole/pull/182#issuecomment-7416716278)):
 
 - ✅ Fix `sim-copy-etxtbsy` with per-job launches whose copies a `cp` child process writes, so swole never holds a writable descriptor a sibling's fork could inherit, keeping `/tmp` use bounded by `--jobs` (rejected: pre-staging every launch before workers start, as that quest's plan said).
+
+Decided 2026-12-04 (maintainer, [kixel-ai/swole#193](https://github.com/kixel-ai/swole/pull/193#issuecomment-7416889549)):
+
+- ✅ Ship `swole inspect --native` cycles-only, with line and instruction views, Intel PEBS first in [inspect-native](/quest/m1/inspect-native.md) and AMD after repeated latency-weighted runs in [inspect-native-amd](/quest/m1/inspect-native-amd.md); no miss events in v1 (rejected: shipping with miss events; dropping native inspect).
