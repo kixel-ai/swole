@@ -209,6 +209,12 @@ impl ProbeKey {
 		let cwd = std::env::current_dir().ok()?;
 		let mut env = crate::launched(probe);
 		env.remove(std::ffi::OsStr::new("LD_PRELOAD"));
+		if env
+			.get(std::ffi::OsStr::new("LD_LIBRARY_PATH"))
+			.is_some_and(|paths| platform_token(paths.as_encoded_bytes()))
+		{
+			return None;
+		}
 		let launcher = Path::new(probe.get_program()).canonicalize().ok()?;
 		let dir = crate::reuse::tool_dir(&launcher, &cwd, &env).ok()?;
 		let mut hash = blake3::Hasher::new();
@@ -253,6 +259,9 @@ impl ProbeKey {
 		let guest = GuestLibraries::resolve(helper, preload, &dir, &cwd, &env)?;
 		files.extend(guest.paths.into_iter().map(PathBuf::from));
 		for path in files {
+			if elf_platform_token(&path)? {
+				return None;
+			}
 			field(path.as_os_str().as_encoded_bytes());
 			let digest = blake3::Hasher::new()
 				.update_reader(std::fs::File::open(path).ok()?)
@@ -279,6 +288,53 @@ impl ProbeKey {
 		crate::supported(&record.valgrind).ok()?;
 		self.matches(&record).then_some(record)
 	}
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn platform_token(bytes: &[u8]) -> bool {
+	[b"$PLATFORM".as_slice(), b"${PLATFORM}"]
+		.iter()
+		.any(|token| memchr::memmem::find(bytes, token).is_some())
+}
+
+/// The guest's AT_PLATFORM can expand differently in an ELF dependency or search path.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn elf_platform_token(path: &Path) -> Option<bool> {
+	use object::elf;
+	use object::read::elf::{Dyn as _, FileHeader as _, ProgramHeader as _};
+	use object::read::{ReadCache, ReadRef as _};
+	let file = ReadCache::new(std::fs::File::open(path).ok()?);
+	let header = elf::FileHeader64::<object::Endianness>::parse(&file).ok()?;
+	let endian = header.endian().ok()?;
+	let segments = header.program_headers(endian, &file).ok()?;
+	let Some(dynamic) = segments
+		.iter()
+		.find(|segment| segment.p_type(endian) == elf::PT_DYNAMIC)
+	else {
+		return Some(false);
+	};
+	let dynamic = dynamic.dynamic(endian, &file).ok()??;
+	let value = |tag| {
+		dynamic
+			.iter()
+			.take_while(|entry| entry.tag(endian) != elf::DT_NULL)
+			.find(|entry| entry.tag(endian) == tag)
+			.map(|entry| entry.val(endian))
+	};
+	let address = value(elf::DT_STRTAB)?;
+	let size = value(elf::DT_STRSZ)?;
+	let offset = segments
+		.iter()
+		.filter(|segment| segment.p_type(endian) == elf::PT_LOAD)
+		.find_map(|segment| {
+			let (start, len) = segment.file_range(endian);
+			let displacement = address.checked_sub(segment.p_vaddr(endian))?;
+			if displacement.checked_add(size)? > len {
+				return None;
+			}
+			start.checked_add(displacement)
+		})?;
+	Some(platform_token((&file).read_bytes_at(offset, size).ok()?))
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -329,7 +385,10 @@ impl GuestLibraries {
 		}
 		preloads.push(preload.to_owned());
 		let preloads = preloads.iter().map(|path| path.to_str()).collect::<Option<Vec<_>>>()?;
-		if preloads.iter().any(|path| path.contains([' ', ':'])) {
+		if preloads
+			.iter()
+			.any(|path| path.contains([' ', ':']) || platform_token(path.as_bytes()))
+		{
 			return None;
 		}
 		let preload_arg = preloads.join(":");
