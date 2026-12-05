@@ -13,9 +13,9 @@ tree:
 - `swole quick`, an agent's local spot-check, counts them [natively](#quick), once each (and with
   `<base>`, again for each [noise floor](#noise-floors)), with the host's Linux perf counters, 20 to
   50 times faster, and comparable only on hosts like this one.
-- `swole bench`, what gates a release, [times](#bench) them by wall clock on Linux, macOS, or x86_64 Windows, alone or paired
-  with a base commit's, beside what each process used and every perf counter the host's
-  [capabilities](#capabilities) allow.
+- `swole bench`, what gates a release, [times](#bench) them by wall clock on x86_64 or aarch64 Linux
+  with glibc, macOS, or x86_64 Windows, alone or paired with a base commit's, beside what each process
+  used and every perf counter the host's [capabilities](#capabilities) allow.
 
 Each mode also counts each harness benchmark's [heap allocations](#allocations), with no
 privilege, in a pass of its own.
@@ -30,7 +30,10 @@ Three crates:
 - `cargo-swole`, the runner, installed as both `swole` and `cargo swole`.
 
 ```bash
+# On x86_64 or aarch64 Linux with glibc, macOS, or x86_64 Windows with MSVC:
 cargo install --locked cargo-swole
+# Or install an attested prebuilt binary, from releases after 0.1.2:
+cargo binstall cargo-swole
 # Or run it from Nix, pinning a revision with github:kixel-ai/swole/<rev>:
 nix run github:kixel-ai/swole -- sim --out metrics.json
 ```
@@ -38,7 +41,7 @@ nix run github:kixel-ai/swole -- sim --out metrics.json
 Use a runner and harness from the same release: the runner refuses a harness whose crate
 version differs from its own, and `cargo install --locked cargo-swole@<version>` pins one. A Git
 or Nix build of a revision pairs with the harness at that same revision, since two revisions
-sharing a version pass the check. With a Cargo install, put Valgrind 3.20 or later on `PATH`
+sharing a version pass the check. Outside Nix, put Valgrind 3.20 or later on `PATH`
 for `sim` and `inspect`, and `objdump` for `inspect`.
 
 The commands below show usage with swole harness targets. CodSpeed targets execute their
@@ -652,11 +655,10 @@ what each job gets; the native [fingerprint](#fingerprints) holds all of it.
   syscall and scheduler tracepoints readable under tracefs, outside a nested PID namespace such as
   a container's, whose thread IDs a wakeup's record does not use: `bench` traces where each benchmark's threads
   [wait off the CPU](#off-cpu-waits), printing that it does or why it cannot.
-- No tier, above 2 without `CAP_PERFMON`, or a host without a PMU, or one that does not let a
-  process read its counters in user space (`cap_user_rdpmc` off), or a CPU other than x86_64, or
-  macOS: `bench` times by wall clock with rusage alone, saying why, and `quick` fails. A Linux
-  host without a usable PMU still traces off-CPU waits where it grants the L-1 row's privilege
-  and tracefs.
+- No tier on aarch64 Linux or macOS, or on x86_64 Linux above 2 without `CAP_PERFMON`, without a PMU,
+  or with `cap_user_rdpmc` off: `bench` times by wall clock with rusage alone, saying why, and
+  `quick` fails. An x86_64 Linux host without a usable PMU still traces off-CPU waits where it grants
+  the L-1 row's privilege and tracefs.
 
 A PMU holds only so many counters at once, and the kernel shares more among them by turns,
 scaling each up by a guess. swole never lets it: the probe packs the counters into groups that
@@ -1022,7 +1024,8 @@ library that does not load fails the pass. A heap call that passes through none 
 as `LocalAlloc` or a direct call of ntdll's `RtlAllocateHeap` does, goes uncounted, and a private
 heap's `HeapDestroy` frees none of its blocks from the counts. The library also counts each thread
 that starts once it loaded, so a thread a call starts and joins still marks it, while the injecting
-thread, there before it loaded, does not. Elsewhere, a run has no allocation counts, and says so.
+thread, there before it loaded, does not. On aarch64 Linux, `bench` reports
+that allocation counts are unavailable.
 
 A call no other thread ran beside, as the harness [watches](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#how-it-runs),
 counts exactly, the same on every run, but for one whose allocations follow an input the host

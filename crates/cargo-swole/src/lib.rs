@@ -2,6 +2,8 @@
 //! under stock Valgrind, simulating its caches and branches (`sim`), one process a job, in parallel, and times each by wall clock with
 //! every counter the host allows (`bench`), alone or beside a base commit's.
 
+#![cfg(swole_supported)]
+
 mod attribution;
 #[cfg_attr(
 	not(target_os = "linux"),
@@ -81,9 +83,6 @@ mod test;
 mod timing;
 #[cfg(windows)]
 mod windows;
-
-#[cfg(all(windows, not(target_arch = "x86_64")))]
-compile_error!("Windows bench needs an x86_64 CPU with a CPUID brand string");
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
