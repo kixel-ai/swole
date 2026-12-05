@@ -445,6 +445,26 @@ pub use linux::{Ring, arm, hand, watch};
 mod tests {
 	use super::*;
 
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn checks_only_the_scheduling_after_the_warm_up() {
+		let times = |enabled, running| Times { enabled, running };
+		// Another session held the PMU for half the warm-up, then left: the rest ran in full.
+		let warm = [times(100, 50), times(100, 100)];
+		assert_eq!(
+			least_scheduled(&warm, &[times(1100, 1050), times(1100, 1100)]),
+			Some(1.0)
+		);
+		// Held after the warm-up instead: the least share of what followed fails it.
+		assert_eq!(
+			least_scheduled(&warm, &[times(1100, 550), times(1100, 1100)]),
+			Some(0.5)
+		);
+		// An event enabled for none of it says nothing; none enabled at all is none.
+		assert_eq!(least_scheduled(&warm, &[times(100, 50), times(300, 250)]), Some(0.75));
+		assert_eq!(least_scheduled(&warm, &warm), None);
+	}
+
 	#[test]
 	fn reads_the_executable_mappings_by_address() {
 		let maps = "7f00-7f80 r-xp 00001000 fd:01 42 /usr/lib/lib c.so\n\
@@ -686,12 +706,36 @@ mod tests {
 }
 
 #[cfg(target_os = "linux")]
+/// How long a sampling event had been enabled, and of that, running on the PMU, in nanoseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Times {
+	pub enabled: u64,
+	pub running: u64,
+}
+
+#[cfg(target_os = "linux")]
+/// The least share of each event's enabled time between `before` and `after` that it ran, so time
+/// spent before `before`, such as a warm-up's, neither fails nor excuses the rest; none when no
+/// event was enabled in between.
+fn least_scheduled(before: &[Times], after: &[Times]) -> Option<f64> {
+	before
+		.iter()
+		.zip(after)
+		.filter_map(|(before, after)| {
+			let enabled = after.enabled.saturating_sub(before.enabled);
+			let running = after.running.saturating_sub(before.running);
+			(enabled > 0).then(|| running as f64 / enabled as f64)
+		})
+		.reduce(f64::min)
+}
+
+#[cfg(target_os = "linux")]
 mod linux {
 	use std::ffi::c_void;
 	use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 	use std::sync::atomic::{AtomicU64, Ordering};
 
-	use super::Samples;
+	use super::{Samples, Times};
 	use crate::perf::Sampling;
 
 	/// Pages of each CPU's ring buffer past its header page: 256 KiB, some 8,000 samples, within the
@@ -954,29 +998,35 @@ mod linux {
 			Ok((out, samples))
 		}
 
-		/// The least share of the time its events were enabled that the PMU ran one, so a profile
-		/// that sampled less than all of it, as when another event holds the PMU's precise sampling,
-		/// is caught rather than taken for calls too short to sample; none when none was enabled.
-		pub fn scheduled(&self) -> Result<Option<f64>, String> {
+		/// How long each event has been enabled and running so far, to pass [`Rings::scheduled`]
+		/// as where its check starts.
+		pub fn times(&self) -> Result<Vec<Times>, String> {
 			use std::io::Read;
-			let mut least: Option<f64> = None;
-			for ring in &self.rings {
-				let mut bytes = [0u8; 24];
-				let file = ring
-					.fd()
-					.try_clone()
-					.map_err(|e| format!("cannot read a sampling event: {e}"))?;
-				std::fs::File::from(file)
-					.read_exact(&mut bytes)
-					.map_err(|e| format!("cannot read a sampling event: {e}"))?;
-				let [_, enabled, running] =
-					std::array::from_fn(|i| u64::from_ne_bytes(bytes[i * 8..i * 8 + 8].try_into().expect("8 bytes")));
-				if enabled > 0 {
-					let share = running as f64 / enabled as f64;
-					least = Some(least.map_or(share, |least: f64| least.min(share)));
-				}
-			}
-			Ok(least)
+			self.rings
+				.iter()
+				.map(|ring| {
+					let mut bytes = [0u8; 24];
+					let file = ring
+						.fd()
+						.try_clone()
+						.map_err(|e| format!("cannot read a sampling event: {e}"))?;
+					std::fs::File::from(file)
+						.read_exact(&mut bytes)
+						.map_err(|e| format!("cannot read a sampling event: {e}"))?;
+					let [_, enabled, running] = std::array::from_fn(|i| {
+						u64::from_ne_bytes(bytes[i * 8..i * 8 + 8].try_into().expect("8 bytes"))
+					});
+					Ok(Times { enabled, running })
+				})
+				.collect()
+		}
+
+		/// The least share of the time its events were enabled since `since` (from [`Rings::times`])
+		/// that the PMU ran one, so a profile that sampled less than all of it, as when another
+		/// event holds the PMU's precise sampling, is caught rather than taken for calls too short
+		/// to sample; none when none was enabled.
+		pub fn scheduled(&self, since: &[Times]) -> Result<Option<f64>, String> {
+			Ok(super::least_scheduled(since, &self.times()?))
 		}
 	}
 

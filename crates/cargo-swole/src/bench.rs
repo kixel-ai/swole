@@ -1211,6 +1211,9 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, String> {
 		}
 		// A sample to warm up, as timing's calibration does, which the profile drops with setup's.
 		rings.during(|| process.sample(how.iterations))?.0?;
+		// Where the scheduling check starts, so a perf session that held the PMU only during the
+		// warm-up neither fails the profile nor hides a later one.
+		let warm = rings.times()?;
 		let started = Instant::now();
 		let mut calls = 0;
 		let mut samples = crate::profile::Samples::default();
@@ -1225,7 +1228,7 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, String> {
 		process.finish()?;
 		// An event the PMU left off for a while, as another holding its precise sampling would,
 		// took no samples then, though the kernel reports none lost.
-		match rings.scheduled()? {
+		match rings.scheduled(&warm)? {
 			Some(share) if share < 1.0 => {
 				return Err(format!(
 					"{}: the PMU sampled it for only {:.1}% of the time its sampling was on, as when another perf \
