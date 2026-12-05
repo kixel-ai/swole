@@ -307,7 +307,25 @@ fn performance() -> Result<Vec<usize>, String> {
 
 /// [`reserve`] with the kernel's CPUs described under `sys` and leases in `leases`.
 fn reserve_in(sys: &Path, leases: &Path, candidates: &[usize]) -> Result<Reservation, String> {
-	let cores = cores(sys, candidates)?;
+	let path = sys.join("isolated");
+	let isolated = match std::fs::read_to_string(&path) {
+		Ok(list) => perf::cpus(&list).map_err(|e| format!("{}: {e}", path.display()))?,
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+		Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+	};
+	let mut cores = cores(sys, candidates)?;
+	if !isolated.is_empty() {
+		// Even a sibling outside this run's affinity can run a neighbor on the same core.
+		cores.retain(|core| core.iter().all(|cpu| isolated.contains(cpu)));
+		if cores.is_empty() {
+			return Err(format!(
+				"host isolates CPUs {}, but no fully isolated core is usable among bench CPUs {}; check \
+				 isolcpus, CPU affinity, cpuset, and PMU eligibility",
+				perf::list(&isolated),
+				perf::list(candidates)
+			));
+		}
+	}
 	let (core, lease) = lease(leases, &cores)?;
 	let journal = leases.join(format!("core{}.restore", core[0]));
 	recover(sys, &core, &journal)?;
@@ -315,10 +333,6 @@ fn reserve_in(sys: &Path, leases: &Path, candidates: &[usize]) -> Result<Reserva
 		.iter()
 		.find(|cpu| candidates.contains(cpu))
 		.expect("a core holds a candidate");
-	let isolated = match std::fs::read_to_string(sys.join("isolated")) {
-		Ok(list) => perf::cpus(&list)?.contains(&cpu),
-		Err(_) => false,
-	};
 	let (governor, restore) = tune(sys, &core, cpu, &journal)?;
 	Ok(Reservation {
 		cpu,
@@ -327,7 +341,7 @@ fn reserve_in(sys: &Path, leases: &Path, candidates: &[usize]) -> Result<Reserva
 		candidates: candidates.to_owned(),
 		leases: leases.to_owned(),
 		sys: sys.to_owned(),
-		isolated,
+		isolated: !isolated.is_empty(),
 		governor,
 		restore,
 		lease,
@@ -985,6 +999,43 @@ mod tests {
 		// A core with only its sibling allowed is still leased whole.
 		assert_eq!(cores(&sys, &[5, 0]).unwrap(), [vec![1, 5], vec![0, 4]]);
 		assert!(cores(&sys, &[]).is_err());
+	}
+
+	#[test]
+	fn isolated_cores_bound_both_timing_and_spreads() {
+		let dir = scratch("isolated");
+		let sys = sys(&dir, 4, 2, "performance");
+		let leases = dir.join("leases");
+		// Cores 0 and 1 are fully isolated. Core 2's sibling, CPU 6, remains shared.
+		std::fs::write(sys.join("isolated"), "0-2,4-5\n").unwrap();
+		let candidates = [0, 2, 3, 4, 5, 6, 7];
+		let run = reserve_in(&sys, &leases, &candidates).unwrap();
+		assert_eq!(run.cpu(), 5);
+		assert!(run.isolated);
+		assert_eq!(run.spread().unwrap().cpus, [0, 4, 5]);
+		let other = reserve_in(&sys, &leases, &candidates).unwrap();
+		assert_eq!(other.cpu(), 0);
+		assert_eq!(other.spread().unwrap().cpus, [0, 4]);
+	}
+
+	#[test]
+	fn unusable_isolation_fails_before_leasing_a_shared_core() {
+		let dir = scratch("unusable-isolation");
+		let sys = sys(&dir, 2, 2, "performance");
+		let leases = dir.join("leases");
+		for isolated in ["0,2", "1"] {
+			std::fs::write(sys.join("isolated"), isolated).unwrap();
+			let err = reserve_in(&sys, &leases, &[1, 3]).err().unwrap();
+			assert!(err.contains("no fully isolated core"), "{err}");
+			assert!(!leases.exists());
+		}
+		std::fs::write(sys.join("isolated"), "\n").unwrap();
+		assert!(
+			reserve_in(&sys, &leases, &[1, 3])
+				.unwrap()
+				.describe()
+				.contains("may still share")
+		);
 	}
 
 	#[test]

@@ -982,9 +982,11 @@ threads serialized on one CPU, so it keeps those cores until it is counted, and 
 its counter passes run there too, and count every thread, as above. One whose threads start only
 later is timed and counted again on them.
 
-The lease keeps other `swole bench` runs off the core, not the host's other processes, which
-the run says unless the kernel excludes the CPU from scheduler load balancing (`isolcpus`, listed in
-`/sys/devices/system/cpu/isolated`); even then a task pinned there may still run on it.
+When Linux lists CPUs in `/sys/devices/system/cpu/isolated` (`isolcpus`), both timing and
+threaded spreads use only cores whose hardware threads are all isolated from scheduler load
+balancing. A task explicitly pinned there can still run. If no such core has a CPU in the
+run's effective affinity and eligible CPU set, `bench` fails before timing. On a host without
+isolated CPUs, the run reports that other processes may share the leased core.
 
 Where swole may write the core's cpufreq policy, and the policy sets no CPU outside the core, a
 run switches the core to the `performance` governor, recording what it changed first in a journal
