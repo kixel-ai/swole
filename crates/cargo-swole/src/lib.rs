@@ -49,6 +49,7 @@ mod cores {
 }
 mod fingerprint;
 mod heap;
+mod hot;
 mod inputs;
 mod inspect;
 #[cfg(unix)]
@@ -252,6 +253,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 					false,
 				);
 				print!("{}", metrics::details(None, &counts.shown(), &BTreeMap::new(), &pick));
+				print!("{}", hot::table(&counts, options.all_details));
 				print!("{}", scaling::table(None, &counts.shown()));
 				if let Some(out) = &options.out {
 					metrics::File::counts(&counts, &counter)?.write(out)?;
@@ -734,6 +736,8 @@ pub(crate) struct Counts {
 	pub details: BTreeMap<String, Vec<Measure>>,
 	/// The self cost of each function in a benchmark's first run, from sim's Callgrind profiles.
 	pub functions: BTreeMap<String, callgrind::Functions>,
+	/// Each function's callers in a benchmark's first run, from sim's Callgrind profiles.
+	pub callers: BTreeMap<String, callgrind::Callers>,
 	/// Where the allocations of a benchmark's first run came from, from sim's Callgrind profiles,
 	/// of each benchmark with allocation counts.
 	pub sites: BTreeMap<String, sites::Sites>,
@@ -761,6 +765,7 @@ impl Counts {
 			reused: BTreeSet::new(),
 			details: BTreeMap::new(),
 			functions: BTreeMap::new(),
+			callers: BTreeMap::new(),
 			sites: BTreeMap::new(),
 			throughput: BTreeMap::new(),
 			text: BTreeMap::new(),
@@ -1463,6 +1468,7 @@ pub(crate) fn measure_jobs(
 			allocs.insert(found.name.clone(), measures);
 		}
 		if !found.functions.is_empty() {
+			counts.callers.insert(found.name.clone(), found.callers);
 			counts.functions.insert(found.name, found.functions);
 		}
 	}
@@ -1547,6 +1553,7 @@ pub(crate) fn measure_jobs(
 		counts.threaded.retain(|name| wanted.contains(name));
 		counts.details.retain(|name, _| wanted.contains(name));
 		counts.functions.retain(|name, _| wanted.contains(name));
+		counts.callers.retain(|name, _| wanted.contains(name));
 		counts.sites.retain(|name, _| wanted.contains(name));
 		counts.throughput.retain(|name, _| wanted.contains(name));
 		counts.text.retain(|name, _| wanted.contains(name));
@@ -1904,6 +1911,8 @@ struct Found {
 	heap_input_error: Option<String>,
 	/// The self cost of each function that ran, when Callgrind profiled it.
 	functions: callgrind::Functions,
+	/// Each function's callers, when Callgrind profiled it.
+	callers: callgrind::Callers,
 	/// The stacks its allocations came from, when Callgrind profiled it.
 	stacks: sites::Stacks,
 	/// What its processes read of the host.
@@ -2112,6 +2121,7 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 		allocs: None,
 		heap_input_error: None,
 		functions: callgrind::Functions::new(),
+		callers: callgrind::Callers::new(),
 		stacks: sites::Stacks::new(),
 		inputs: trace,
 	}])
@@ -2280,6 +2290,7 @@ fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str, cpu: usize) ->
 			allocs: None,
 			heap_input_error: None,
 			functions: benchmark.functions,
+			callers: benchmark.callers,
 			stacks: benchmark.stacks,
 			inputs: inputs::Trace::default(),
 		});

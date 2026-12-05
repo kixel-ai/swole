@@ -1067,6 +1067,7 @@ mod tests {
 			reused: BTreeSet::new(),
 			details: BTreeMap::new(),
 			functions: BTreeMap::new(),
+			callers: BTreeMap::new(),
 			sites: BTreeMap::new(),
 			throughput: BTreeMap::new(),
 			text: BTreeMap::new(),

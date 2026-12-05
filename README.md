@@ -196,6 +196,22 @@ at about 3 times as fast at best. Both would count at addresses the host kernel 
 misses would stop repeating across hosts. [docs/sim-backends.md](https://github.com/kixel-ai/swole/blob/main/docs/sim-backends.md) records the
 numbers.
 
+### Hot functions
+
+A `sim` run without `<base>` also prints each benchmark's three hottest functions by self
+estimated cycles, from the Callgrind profiles it already reads (the first run's, marked when the
+benchmark counts more than once), each with its share of the benchmark's estimated cycles and the
+direct caller whose calls cost most, so a suite triages without a `swole inspect` of each
+benchmark. A suite of more than 10 benchmarks prints each one's hottest alone, a line each, and
+`--all-details` all three. `--report` writes each benchmark's ten hottest as `functions`, hottest
+first: each one's `function` and `object`, its `share`, its `self` count of every measure, and up
+to three `callers`, the costliest first, each with how many `calls` it made and their `inclusive`
+instructions and estimated cycles, what the callee and all it called in turn ran, leaving out a
+recursive call of a function already running further up the stack, which the outer call counts. A caller is the
+direct one Callgrind records, such as Rust's allocation shim for `malloc`: the [sites](#sites)
+name where allocations come from in the workspace's own code. Reading them moves no count and no
+fingerprint.
+
 ## Randomness and the clock
 
 A count follows everything before it in the process, down to the allocator's state, so a seed
@@ -1264,7 +1280,8 @@ fingerprint and its inputs, the base's commit when there is one, and for each be
 side's measures by name, each a `value` and a `unit` (a call's share, for `bench`), and for one
 counted several times, the `lower` and `upper` of its samples, for `sim` every
 [simulated event](#simulated-cycles) and the estimated cycles, whether
-another thread ran beside it, the `text_bytes` of the executable it ran in by side, for `quick`
+another thread ran beside it, the `text_bytes` of the executable it ran in by side, for a `sim`
+run without `<base>` each benchmark's [hot functions](#hot-functions) as `functions`, for `quick`
 compares each measure's learned [noise floors](#noise-floors) as `noise`. In a `bench` report,
 each side's `time` is the duration it measured. The benchmark's `timers` object has `"wall"` or
 `"own"` for each measured side. Use `change` for the timing comparison and its raw 95% interval,
