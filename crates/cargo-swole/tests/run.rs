@@ -3007,7 +3007,11 @@ fn keyed(n: &u64) -> u64 {
 }
 
 fn working_directory() -> usize {
-	std::env::current_dir().unwrap().as_os_str().len()
+	let launch = std::env::current_dir().unwrap();
+	std::env::set_current_dir("cwd-link").unwrap();
+	let len = std::env::current_dir().unwrap().as_os_str().len();
+	std::env::set_current_dir(launch).unwrap();
+	len
 }
 
 #[swole::bench(setup = working_directory)]
@@ -3120,7 +3124,6 @@ fn main() { swole::main(); }
 		"benches/main.rs::directory",
 		"benches/main.rs::narrow",
 		"benches/main.rs::sampled",
-		"benches/main.rs::cwd",
 	] {
 		let previous_requests = server.state.lock().unwrap().requests.len();
 		let (_, stderr) = run(&other, &cache_b, &[benchmark], &[], &[]);
@@ -3133,11 +3136,6 @@ fn main() { swole::main(); }
 				.all(|request| !request.starts_with("PUT ") && !request.starts_with("GET /v1/action-results/"))
 		);
 	}
-	let cwd = &["benches/main.rs::cwd"];
-	let (local, stderr) = run(&other, &cache_b, cwd, &[], &[]);
-	assert!(stderr.contains("[reused] benches/main.rs::cwd"), "{stderr}");
-	let (fresh, _) = run(&other, &cache_b, cwd, &["--no-cache"], &[]);
-	assert_eq!(local["benchmarks"], fresh["benchmarks"]);
 	let selection = cache_b.join("selection");
 	std::fs::write(&selection, "benches/main.rs::measured_cwd\n").unwrap();
 	let measured = command(&other, &cache_b)
@@ -3214,6 +3212,29 @@ fn main() { swole::main(); }
 	let (changed, stderr) = run(&other, &cache_b, read, &[], &[]);
 	assert!(stderr.contains("building benchmarks"), "{stderr}");
 	assert_ne!(changed["benchmarks"], cold["benchmarks"]);
+
+	let link = other.join("cwd-link");
+	std::fs::create_dir(other.join("retargeted")).unwrap();
+	std::os::unix::fs::symlink(".", &link).unwrap();
+	let cwd = ["benches/main.rs::cwd"];
+	let instructions = |report: &serde_json::Value| {
+		report["benchmarks"][cwd[0]]["head"]["instructions"]["value"]
+			.as_u64()
+			.unwrap()
+	};
+	let previous_results = results();
+	let (initial, _) = run(&other, &cache_b, &cwd, &[], &[]);
+	let (same, warm_stderr) = run(&other, &cache_b, &cwd, &[], &[]);
+	std::fs::remove_file(&link).unwrap();
+	std::os::unix::fs::symlink("retargeted", &link).unwrap();
+	let (changed, stderr) = run(&other, &cache_b, &cwd, &[], &[]);
+	let (fresh, _) = run(&other, &cache_b, &cwd, &["--no-cache"], &[]);
+	assert_eq!(instructions(&initial), instructions(&same));
+	assert_ne!(instructions(&initial), instructions(&fresh));
+	assert_eq!(instructions(&changed), instructions(&fresh), "{stderr}");
+	assert!(reuse_line(&warm_stderr).starts_with("0 of 1"), "{warm_stderr}");
+	assert!(reuse_line(&stderr).starts_with("0 of 1"), "{stderr}");
+	assert_eq!(results(), previous_results);
 }
 
 #[test]

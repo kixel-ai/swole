@@ -547,7 +547,7 @@ impl Reuse {
 			let now = if scoped {
 				entry.observe_scoped(self.cgroup.as_deref(), None)
 			} else {
-				entry.observe_local(&plan.cwd, None)
+				entry.observe(None)
 			};
 			match now {
 				Ok(now) if now == was => {}
@@ -689,7 +689,7 @@ impl Reuse {
 			let seen = if scoped && snapshot.is_none() {
 				entry.observe_scoped(self.cgroup.as_deref(), descriptor)?
 			} else {
-				let seen = entry.observe_local(&plan.cwd, descriptor)?;
+				let seen = entry.observe(descriptor)?;
 				if snapshot.is_some_and(|snapshot| seen != stat_value(snapshot)) {
 					return Err(format!("{} changed after setup read its metadata", entry.path));
 				}
@@ -714,7 +714,7 @@ impl Reuse {
 				if scoped && !entry.controllers() && self.cgroup_quota.as_ref() != Some(&seen) {
 					return Err("the benchmark's cgroup CPU quota changed while it ran".to_owned());
 				}
-				if !scoped && entry.call != "getcwd" && self.recent(path) {
+				if !scoped && self.recent(path) {
 					return Err(format!("{} was written as the run began", entry.path));
 				}
 			}
@@ -1131,21 +1131,6 @@ impl Entry {
 			self.check_descriptor(&current, descriptor)?;
 		}
 		Ok(seen)
-	}
-
-	fn observe_local(&self, cwd: &Path, descriptor: Option<&inputs::Descriptor>) -> Result<String, String> {
-		if self.call != "getcwd" {
-			return self.observe(descriptor);
-		}
-		// The launch fixes the directory. Check that it still resolves to the path setup saw.
-		if self.errno == 0
-			&& cwd
-				.canonicalize()
-				.is_ok_and(|cwd| cwd.as_os_str() == self.path.as_str())
-		{
-			return Ok(self.path.clone());
-		}
-		Err("getcwd did not observe the benchmark's launch directory".to_owned())
 	}
 
 	/// What the path holds now, as one line: `error <errno>` when the call would fail, or what it
