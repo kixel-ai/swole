@@ -1006,7 +1006,7 @@ mod tests {
 			},
 			&tests,
 		);
-		assert_eq!(moved_key.identity, key.identity);
+		assert_eq!(moved_key, key);
 		assert_eq!(moved.lookup(&moved_key).unwrap().unwrap(), statuses);
 		// An edited file, a file that appeared, and a new entry in a listed directory each miss.
 		std::fs::write(other.join("fixtures/a"), "edited").unwrap();
@@ -1028,25 +1028,25 @@ mod tests {
 			dir: root.to_str().unwrap(),
 			env: &env,
 		};
-		assert_ne!(cache.key(&launch, &tests).identity, key.identity);
+		assert_ne!(cache.key(&launch, &tests), key);
 		let launch = Launch {
 			hash: "bin",
 			triple: "x86_64-unknown-linux-gnu",
 			dir: root.to_str().unwrap(),
 			env: &env,
 		};
-		assert_ne!(cache.key(&launch, &tests[..1]).identity, key.identity);
+		assert_ne!(cache.key(&launch, &tests[..1]), key);
 		let mut stricter = Cache::with(&store, None, Roots::new(&root, Some(&root.join("target"))).unwrap());
 		stricter.timeout = Duration::from_secs(1);
-		assert_ne!(stricter.key(&launch, &tests).identity, key.identity);
+		assert_ne!(stricter.key(&launch, &tests), key);
 		stricter.timeout = cache.timeout;
 		stricter.cpu = "sse2".to_owned();
-		assert_ne!(stricter.key(&launch, &tests).identity, key.identity);
+		assert_ne!(stricter.key(&launch, &tests), key);
 		stricter.cpu = cache.cpu.clone();
 		stricter.io_uring = false;
-		assert_ne!(stricter.key(&launch, &tests).identity, key.identity);
+		assert_ne!(stricter.key(&launch, &tests), key);
 		// No value of the environment is in what a key publishes.
-		let descriptor = serde_json::to_string(&key.fields).unwrap();
+		let descriptor = key.descriptor();
 		assert!(
 			launch_env(&root)
 				.values()
@@ -1179,28 +1179,5 @@ mod tests {
 		let gate = std::fs::metadata(dir.join("gate")).unwrap().ino();
 		let changed = |metadata: &std::fs::Metadata| metadata.ino() == gate;
 		assert!(touched(&path, &changed));
-	}
-
-	#[test]
-	fn keeps_the_newest_predictions() {
-		let prediction = |n: u8| mbx_cache_protocol::ActionPrediction {
-			invocation: Digest::blake3(&[n]),
-			action: Digest::blake3(&[n, n]),
-			adapter: ADAPTER.to_owned(),
-			payload: "{}".to_owned(),
-		};
-		let identity = "a".repeat(64);
-		let mut manifest = None;
-		for n in 0..40 {
-			manifest = Some(merged(&identity, manifest, &prediction(n)));
-		}
-		let manifest = manifest.unwrap();
-		assert_eq!(manifest.predictions.len(), PREDICTIONS);
-		assert_eq!(manifest.predictions[0], prediction(39));
-		assert!(manifest.validate());
-		// Recording the same inputs again moves them first, once.
-		let again = merged(&identity, Some(manifest), &prediction(20));
-		assert_eq!(again.predictions[0], prediction(20));
-		assert_eq!(again.predictions.iter().filter(|p| **p == prediction(20)).count(), 1);
 	}
 }

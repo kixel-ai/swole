@@ -1193,8 +1193,10 @@ pub(crate) fn measure_jobs(
 #[derive(Default)]
 struct Replay<'a> {
 	hits: BTreeMap<String, (Found, u64)>,
-	record: Option<&'a mut dyn FnMut(&Job, &Found)>,
+	record: Option<&'a mut RecordResult<'a>>,
 }
+
+type RecordResult<'a> = dyn FnMut(&Job, &Found) + 'a;
 
 fn measure_jobs_with(
 	dir: &Path,

@@ -16,6 +16,7 @@ const PREDICTIONS: usize = 32;
 const WORKSPACE: &str = "${workspace}";
 
 /// What a task's result is keyed by, besides the inputs it observed.
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct Key {
 	identity: String,
 	/// The action descriptor's fields, less the inputs.
@@ -70,6 +71,11 @@ impl Key {
 			fields,
 			run: run.to_vec(),
 		}
+	}
+
+	#[cfg(test)]
+	pub(crate) fn descriptor(&self) -> String {
+		serde_json::to_string(&self.fields).expect("JSON serializes")
 	}
 }
 
@@ -394,5 +400,33 @@ impl Store {
 	fn put_manifest(&self, manifest: &TaskActionManifest) {
 		let bytes = serde_json::to_vec(manifest).expect("a manifest serializes");
 		Self::write(&self.dir.join("manifests").join(&manifest.task), &bytes);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn keeps_the_newest_predictions() {
+		let prediction = |n: u8| mbx_cache_protocol::ActionPrediction {
+			invocation: Digest::blake3(&[n]),
+			action: Digest::blake3(&[n, n]),
+			adapter: "test".to_owned(),
+			payload: "{}".to_owned(),
+		};
+		let identity = "a".repeat(64);
+		let mut manifest = None;
+		for n in 0..40 {
+			manifest = Some(merged(&identity, manifest, &prediction(n)));
+		}
+		let manifest = manifest.unwrap();
+		assert_eq!(manifest.predictions.len(), PREDICTIONS);
+		assert_eq!(manifest.predictions[0], prediction(39));
+		assert!(manifest.validate());
+		// Recording the same inputs again moves them first, once.
+		let again = merged(&identity, Some(manifest), &prediction(20));
+		assert_eq!(again.predictions[0], prediction(20));
+		assert_eq!(again.predictions.iter().filter(|p| **p == prediction(20)).count(), 1);
 	}
 }
