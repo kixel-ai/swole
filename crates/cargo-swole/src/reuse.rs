@@ -1,12 +1,13 @@
 //! Reuse of a benchmark's earlier count, for `quick` and `sim`, when nothing it depended on moved.
 //!
-//! One record per benchmark, under swole's cache, holds its measured result with everything the
-//! result depended on: the runner, the mode's fingerprint, the executable and the libraries it
-//! loads, its launch (arguments, working directory, the variables swole's harness, Cargo and
-//! CodSpeed set), and each input its processes traced (inputs.rs) as it was observed: every
-//! variable's value, every file's contents, listing, or metadata, every path's absence. A
-//! lookup recomputes all of it, and any difference, or any input it cannot observe, measures the
-//! benchmark fresh and says why.
+//! One record per benchmark, and per side of a compare, under swole's cache, holds its measured
+//! result with everything the result depended on: the runner, the mode's fingerprint, the
+//! executable and the libraries it loads, its launch (arguments, working directory, the variables
+//! swole's harness, Cargo and CodSpeed set), and each input its processes traced (inputs.rs) as it
+//! was observed: every variable's value, every file's contents, listing, or metadata, every path's
+//! absence. A lookup recomputes all of it, and any difference, or any input it cannot observe,
+//! measures the benchmark fresh and says why. A `sim` compare's side that misses checks the other
+//! side's record the same way, since an exact count holds on either side when all of it does.
 //!
 //! What escapes is what the preload escapes (trace.rs): a program that walks `environ` itself,
 //! or a library it `dlopen`s. A result that could move is never stored: a benchmark with other
@@ -15,16 +16,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::hash::{DefaultHasher, Hasher};
-use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::SystemTime;
 
 use serde_json::{Map, Value, json};
 
 use crate::{Counter, Found, Job, Measure, callgrind, heap, inputs, metrics, sites};
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[path = "../stat.rs"]
+mod stat;
 
 /// A 128-bit hash with no dependency, stable for one build of the runner, whose own hash heads
 /// every record, so another build never reads this one's.
@@ -61,8 +68,12 @@ fn digest(bytes: &[u8]) -> String {
 
 /// The hash of the file at `path`'s contents, read a block at a time.
 fn hash_file(path: &Path) -> std::io::Result<String> {
+	hash_contents(&mut std::fs::File::open(path)?)
+}
+
+/// Streams a digest from the descriptor whose identity the caller verified.
+pub(crate) fn hash_contents(file: &mut std::fs::File) -> std::io::Result<String> {
 	use std::io::Read;
-	let mut file = std::fs::File::open(path)?;
 	let mut hash = Digest::new();
 	let mut block = vec![0u8; 1 << 16];
 	loop {
@@ -78,7 +89,7 @@ fn hash_file(path: &Path) -> std::io::Result<String> {
 /// The variable whose value `env` holds as a hash, or `unset`.
 fn value(env: &BTreeMap<OsString, OsString>, name: &str) -> String {
 	env.get(OsStr::new(name))
-		.map_or_else(|| "unset".to_owned(), |value| digest(value.as_bytes()))
+		.map_or_else(|| "unset".to_owned(), |value| digest(value.as_encoded_bytes()))
 }
 
 /// How a lookup ended, when it did not reuse a result.
@@ -102,15 +113,84 @@ pub(crate) struct Plan {
 	env: BTreeMap<OsString, OsString>,
 }
 
+/// Why a lookup with no record measures fresh.
+const MISSING: &str = "no kept result";
+
 /// The file in each directory of records that names the working directory they are for.
 const WHERE: &str = "where";
 
+const CGROUP: &str = "/sys/fs/cgroup";
+
+/// The benchmark inherits this process's scope when launched.
+fn cgroup(groups: &str) -> Option<PathBuf> {
+	let path = groups.lines().find_map(|line| line.strip_prefix("0::/"))?;
+	let path = Path::new(path);
+	if path
+		.components()
+		.all(|part| matches!(part, std::path::Component::Normal(_)))
+	{
+		Some(Path::new(CGROUP).join(path))
+	} else {
+		None
+	}
+}
+
+fn cgroup_quota(scope: &Path) -> Option<String> {
+	let path = scope.join("cpu.max");
+	let meta = path.metadata().ok()?;
+	if !meta.is_file() {
+		return None;
+	}
+	hash_file(&path).ok().map(|hash| format!("file {hash} {}", meta.len()))
+}
+
+/// Where std's CPU quota probe is linked into this executable.
+struct QuotaProbe {
+	entry: u64,
+	range: std::ops::Range<u64>,
+}
+
+impl QuotaProbe {
+	fn load(exe: &Path) -> Option<Self> {
+		use object::{Object as _, ObjectSymbol as _};
+		let cache = object::read::ReadCache::new(std::fs::File::open(exe).ok()?);
+		let elf = object::File::parse(&cache).ok()?;
+		let probe = elf.symbols().find(|symbol| {
+			symbol.kind() == object::SymbolKind::Text
+				&& symbol.size() != 0
+				&& symbol.name().ok().is_some_and(|name| {
+					matches!(
+						crate::profile::demangle(name).as_str(),
+						"std::thread::functions::available_parallelism" | "std::thread::available_parallelism"
+					)
+				})
+		})?;
+		Some(Self {
+			entry: elf.entry(),
+			range: probe.address()..probe.address().checked_add(probe.size())?,
+		})
+	}
+
+	fn contains(&self, stack: &str) -> bool {
+		let (frames, remainder) = stack.as_bytes().as_chunks::<16>();
+		remainder.is_empty()
+			&& frames.iter().any(|offset| {
+				std::str::from_utf8(offset)
+					.ok()
+					.and_then(|offset| u64::from_str_radix(offset, 16).ok())
+					.is_some_and(|offset| self.range.contains(&self.entry.wrapping_add(offset)))
+			})
+	}
+}
+
 /// Removes each directory of records whose working directory is gone, as a deleted checkout's.
+#[cfg(unix)]
 fn prune(dir: &Path) -> Result<(), String> {
 	let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
 	for entry in entries {
 		let place = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?.path();
 		// A directory with no such file is one a run beside this is still writing.
+		use std::os::unix::ffi::OsStrExt;
 		let gone = std::fs::read(place.join(WHERE)).is_ok_and(|cwd| !Path::new(OsStr::from_bytes(&cwd)).exists());
 		if gone
 			&& let Err(e) = std::fs::remove_dir_all(&place)
@@ -144,7 +224,7 @@ fn tools(lib: &Path) -> Result<String, String> {
 	let mut hashes = Digest::new();
 	for name in ["callgrind-amd64-linux", "vgpreload_core-amd64-linux.so"] {
 		let file = lib.join(name);
-		hashes.field(file.as_os_str().as_bytes());
+		hashes.field(file.as_os_str().as_encoded_bytes());
 		hashes.field(
 			hash_file(&file)
 				.map_err(|e| format!("cannot read {}: {e}", file.display()))?
@@ -161,6 +241,9 @@ pub(crate) struct Reuse {
 	mode: &'static str,
 	/// The side of a compare they are of, which shares its path with the other's.
 	slot: &'static str,
+	/// The other side, whose record a miss checks too: an exact `sim` count is the same on either
+	/// side when everything it depended on is, while `quick`'s native count would show no change.
+	peer: Option<&'static str>,
 	/// What every job's result depends on, whatever the job: the runner, the mode's fingerprint,
 	/// the allocation pass's library, and the CPUs it may use.
 	common: BTreeMap<String, String>,
@@ -172,9 +255,11 @@ pub(crate) struct Reuse {
 	/// read each once.
 	binaries: Mutex<BTreeMap<PathBuf, Result<String, String>>>,
 	libraries: Mutex<BTreeMap<(PathBuf, PathBuf), Result<String, String>>>,
-	/// What each recorded input looked like, by its entry, so the many benchmarks that read one
-	/// dataset observe it once. Only a lookup uses it: a kept result is observed after its run.
-	observed: Mutex<BTreeMap<String, Result<String, String>>>,
+	cgroup: Option<PathBuf>,
+	cgroup_membership: Option<String>,
+	/// A new scope's quota file can be as young as the run, so compare its bytes across the run.
+	cgroup_quota: Option<String>,
+	quota_probes: Mutex<BTreeMap<PathBuf, Option<QuotaProbe>>>,
 	/// When the run began, before which every input a result is kept for must have been written.
 	started: SystemTime,
 }
@@ -213,6 +298,15 @@ impl Reuse {
 			"fingerprint".to_owned(),
 			format!("{} {}", counter.mode().name(), counter.fingerprint),
 		);
+		// STATX_MNT_ID_UNIQUE is unique only until the host reboots.
+		let boot = match std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+			Ok(boot) => boot,
+			Err(e) => {
+				eprintln!("swole: results are not reused: cannot read the Linux boot ID: {e}");
+				return Ok(None);
+			}
+		};
+		common.insert("Linux boot ID".to_owned(), boot.trim_end().to_owned());
 		common.insert("allocation library".to_owned(), crate::preload::heap_hash(true));
 		if counter.mode() == crate::Mode::Sim {
 			// The fingerprint holds Valgrind's version; another install of it may load other tools and
@@ -230,30 +324,43 @@ impl Reuse {
 			);
 			launcher = Some(valgrind);
 		}
-		// sched_getaffinity is no read the trace sees, and sim's fingerprint holds no CPU count.
-		common.insert(
-			"CPUs".to_owned(),
-			std::thread::available_parallelism().map_or(0, usize::from).to_string(),
-		);
+		// sched_getaffinity is no read the trace sees. sim pins each count to one CPU, which its
+		// preload checks, so a host of any count shares its results.
+		let cpus = match counter.mode() {
+			crate::Mode::Sim => 1,
+			_ => std::thread::available_parallelism().map_or(0, usize::from),
+		};
+		common.insert("CPUs".to_owned(), cpus.to_string());
 		// Reuse is an optimization: a directory it cannot keep records in is a run that measures.
 		let dir = crate::cache()?.join("results");
 		if let Err(e) = std::fs::create_dir_all(&dir) {
 			eprintln!("swole: results are not reused: cannot create {}: {e}", dir.display());
 			return Ok(None);
 		}
+		#[cfg(unix)]
 		if let Err(e) = prune(&dir) {
 			eprintln!("swole: results are not pruned: {e}");
 		}
+		let cgroup_membership = std::fs::read_to_string("/proc/self/cgroup").ok();
+		let cgroup = cgroup_membership.as_deref().and_then(cgroup);
 		Ok(Some(Self {
 			dir,
 			mode: counter.mode().name(),
 			slot: options.slot,
+			peer: match (counter.mode(), options.slot) {
+				(crate::Mode::Sim, "base") => Some("head"),
+				(crate::Mode::Sim, "head") => Some("base"),
+				_ => None,
+			},
 			common,
 			launcher,
 			tools: Mutex::default(),
 			binaries: Mutex::default(),
 			libraries: Mutex::default(),
-			observed: Mutex::default(),
+			cgroup_quota: cgroup.as_deref().and_then(cgroup_quota),
+			cgroup,
+			cgroup_membership,
+			quota_probes: Mutex::default(),
 			started: SystemTime::now(),
 		}))
 	}
@@ -283,14 +390,14 @@ impl Reuse {
 	}
 
 	/// The record of `job`'s benchmark if it holds, or the plan for a fresh measure.
-	pub(crate) fn lookup(&self, job: &Job, preload: &Path) -> Result<Lookup, String> {
+	pub(crate) fn lookup(&self, job: &Job, preload: &Path, dir: &Path) -> Result<Lookup, String> {
 		let Some(name) = job.expect.as_ref().filter(|_| !job.codspeed) else {
 			return Ok(Lookup::Skip);
 		};
 		let command = job.command();
 		// Whatever the run would refuse, a reused result is refused too.
 		let mut env = crate::environment(&command, preload, &job.label, true)?;
-		env.retain(|key, _| !key.as_bytes().starts_with(crate::PAD.as_bytes()));
+		env.retain(|key, _| !key.as_encoded_bytes().starts_with(crate::PAD.as_bytes()));
 		let program = Path::new(command.get_program());
 		let args: Vec<&OsStr> = command.get_args().collect();
 		let cwd = command.get_current_dir().map(Path::to_owned).unwrap_or_default();
@@ -315,26 +422,29 @@ impl Reuse {
 		}
 		parts.insert("executable".to_owned(), binary?);
 		let mut launch = Digest::new();
-		launch.field(program.as_os_str().as_bytes());
+		launch.field(program.as_os_str().as_encoded_bytes());
 		for arg in &args {
-			launch.field(arg.as_bytes());
+			launch.field(arg.as_encoded_bytes());
 		}
 		parts.insert("launch".to_owned(), launch.finish());
 		let mut set = Digest::new();
 		for (key, value) in env.iter().filter(|(key, _)| launched(&key.to_string_lossy())) {
-			set.field(key.as_bytes());
-			set.field(value.as_bytes());
+			set.field(key.as_encoded_bytes());
+			set.field(value.as_encoded_bytes());
 		}
 		parts.insert("harness, Cargo, and CodSpeed variables".to_owned(), set.finish());
-		let mut which = Digest::new();
-		which.field(self.mode.as_bytes());
-		which.field(self.slot.as_bytes());
-		which.field(program.as_os_str().as_bytes());
-		which.field(cwd.as_os_str().as_bytes());
-		which.field(name.as_bytes());
 		// A directory for each working directory, so a record of a checkout that is gone goes with it.
-		let place = self.dir.join(digest(cwd.as_os_str().as_bytes()));
-		let file = place.join(format!("{}.json", which.finish()));
+		let place = self.dir.join(digest(cwd.as_os_str().as_encoded_bytes()));
+		let record = |slot: &str| {
+			let mut which = Digest::new();
+			which.field(self.mode.as_bytes());
+			which.field(slot.as_bytes());
+			which.field(program.as_os_str().as_encoded_bytes());
+			which.field(cwd.as_os_str().as_encoded_bytes());
+			which.field(name.as_bytes());
+			place.join(format!("{}.json", which.finish()))
+		};
+		let file = record(self.slot);
 		let libraries = match libraries {
 			Ok(libraries) => libraries,
 			// An executable whose libraries cannot be listed has no code identity to check.
@@ -349,63 +459,110 @@ impl Reuse {
 			parts,
 			env,
 		};
-		let text = match std::fs::read_to_string(&plan.file) {
+		let outside = job.input_roots(dir);
+		let why = match self.check(&plan.file, &plan, &outside)? {
+			Ok(found) => return Ok(Lookup::Hit(Box::new(found))),
+			Err(why) => why,
+		};
+		// The other side's record, left as it is, so alternating between revisions keeps both warm.
+		let Some(peer) = self.peer else {
+			return Ok(Lookup::Fresh(why, Some(plan)));
+		};
+		match self.check(&record(peer), &plan, &outside)? {
+			Ok(found) => Ok(Lookup::Hit(Box::new(found))),
+			// What moved since the other side counted says more than that this side never did.
+			Err(peer) if why == MISSING && peer != MISSING => Ok(Lookup::Fresh(
+				format!("{peer} since the other side counted"),
+				Some(plan),
+			)),
+			Err(_) => Ok(Lookup::Fresh(why, Some(plan))),
+		}
+	}
+
+	/// The result the record at `file` holds if everything it depended on still matches `plan`, or
+	/// why not.
+	fn check(&self, file: &Path, plan: &Plan, outside: &inputs::Roots<'_>) -> Result<Result<Found, String>, String> {
+		let text = match std::fs::read_to_string(file) {
 			Ok(text) => text,
 			Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-				return Ok(Lookup::Fresh("no kept result".to_owned(), Some(plan)));
+				return Ok(Err(MISSING.to_owned()));
 			}
 			Err(e) => {
-				return Ok(Lookup::Fresh(
-					format!("cannot read {}: {e}", plan.file.display()),
-					Some(plan),
-				));
+				return Ok(Err(format!("cannot read {}: {e}", file.display())));
 			}
 		};
 		let record: Value = serde_json::from_str(&text)
-			.map_err(|e| format!("{} is not a record swole wrote: {e}; delete it", plan.file.display()))?;
-		let malformed = |what: &str| format!("{} holds a malformed {what}; delete it", plan.file.display());
+			.map_err(|e| format!("{} is not a record swole wrote: {e}; delete it", file.display()))?;
+		let malformed = |what: &str| format!("{} holds a malformed {what}; delete it", file.display());
 		// A record of another runner is not read further.
 		if record["runner"].as_str() != Some(&self.common["runner"]) {
-			return Ok(Lookup::Fresh("swole itself changed".to_owned(), Some(plan)));
+			return Ok(Err("swole itself changed".to_owned()));
 		}
 		let kept = record["parts"].as_object().ok_or_else(|| malformed("record"))?;
 		for (part, now) in &plan.parts {
 			if kept.get(part).and_then(Value::as_str) != Some(now) {
-				return Ok(Lookup::Fresh(format!("{part} changed"), Some(plan)));
+				return Ok(Err(format!("{part} changed")));
 			}
 		}
 		for (name, was) in record["env"].as_object().ok_or_else(|| malformed("record"))? {
 			if was.as_str() != Some(&value(&plan.env, name)) {
-				return Ok(Lookup::Fresh(format!("the variable {name} changed"), Some(plan)));
+				return Ok(Err(format!("the variable {name} changed")));
 			}
 		}
+		if let Some(pinned) = record["cgroup"].as_str()
+			&& self.cgroup_membership.as_deref() != Some(pinned)
+		{
+			return Ok(Err("the benchmark's cgroup changed".to_owned()));
+		}
 		for pair in record["files"].as_array().ok_or_else(|| malformed("record"))? {
-			let (Some(entry), Some(was)) = (pair[0].as_str(), pair[1].as_str()) else {
+			let (Some(entry), Some(was), Some(scoped)) = (pair[0].as_str(), pair[1].as_str(), pair[2].as_bool()) else {
 				return Err(malformed("record"));
 			};
-			let line = entry;
-			let entry = Entry::parse(line).ok_or_else(|| malformed("record"))?;
-			let now = self
-				.observed
-				.lock()
-				.expect("the memo's lock is never poisoned")
-				.entry(line.to_owned())
-				.or_insert_with(|| entry.observe())
-				.clone();
+			let entry = Entry::parse(entry).ok_or_else(|| malformed("record"))?;
+			let now = if scoped {
+				entry.observe_scoped(self.cgroup.as_deref(), None)
+			} else {
+				entry.observe(None)
+			};
 			match now {
 				Ok(now) if now == was => {}
 				Ok(_) => {
-					return Ok(Lookup::Fresh(format!("{} changed", entry.path), Some(plan)));
+					let input = if scoped {
+						if entry.controllers() {
+							"cgroup controller availability"
+						} else {
+							"the benchmark's cgroup CPU quota"
+						}
+					} else {
+						&entry.path
+					};
+					return Ok(Err(format!("{input} changed")));
 				}
-				Err(why) => return Ok(Lookup::Fresh(why, Some(plan))),
+				Err(why) => return Ok(Err(why)),
 			}
 		}
-		let found = decode(&record["found"]).map_err(|why| format!("{}: {why}; delete it", plan.file.display()))?;
-		Ok(Lookup::Hit(Box::new(found)))
+		let found = decode(&record["found"]).map_err(|why| format!("{}: {why}; delete it", file.display()))?;
+		// An open's file is checked against the open that recorded it, whichever side's record it is.
+		if let Some(opened) = found
+			.inputs
+			.opened
+			.values()
+			.flatten()
+			.find(|open| !open.current(open.hashes(outside)))
+		{
+			return Ok(Err(format!("a setup open changed: {}", opened.line)));
+		}
+		Ok(Ok(found))
 	}
 
 	/// Whether the path, or the link's own target or itself, was written or changed since the run
 	/// began, or cannot be told. A link switched to another file is the link's own change.
+	#[cfg(not(unix))]
+	fn recent(&self, _: &Path) -> bool {
+		true
+	}
+
+	#[cfg(unix)]
 	fn recent(&self, path: &Path) -> bool {
 		let since = |meta: std::io::Result<std::fs::Metadata>| {
 			let Ok(meta) = meta else { return false };
@@ -435,14 +592,83 @@ impl Reuse {
 				trace.processes
 			));
 		}
+		if trace.cache_partial {
+			return Err("its cache input trace is incomplete".to_owned());
+		}
 		let mut env = Map::new();
 		for name in trace.env.keys() {
 			env.insert(name.clone(), value(&plan.env, name).into());
 		}
+		let rust_quota = |callers: &BTreeSet<Option<String>>| {
+			let program = Path::new(job.command.get_program());
+			let mut probes = self.quota_probes.lock().expect("the memo's lock is never poisoned");
+			let probe = probes
+				.entry(program.to_owned())
+				.or_insert_with(|| QuotaProbe::load(program));
+			probe.as_ref().is_some_and(|probe| {
+				callers
+					.iter()
+					.all(|stack| stack.as_deref().is_some_and(|stack| probe.contains(stack)))
+			})
+		};
+		// Rust's fd stat only sizes the read buffer, and procfs reports zero for this file.
+		if !trace.cgroup_stat_callers.is_empty() && !rust_quota(&trace.cgroup_stat_callers) {
+			return Err(
+				"it read metadata from its cgroup membership descriptor that swole cannot observe again".to_owned(),
+			);
+		}
+		let mut pinned_cgroup = !trace.cgroup_callers.is_empty() && !rust_quota(&trace.cgroup_callers);
 		let mut files = Vec::new();
 		for line in &trace.files {
+			if trace
+				.opened
+				.get(line)
+				.is_some_and(|opens| opens.iter().any(|open| open.skip_reuse()))
+			{
+				return Err(format!("{line} reads a pseudo-filesystem"));
+			}
 			let entry = Entry::parse(line).ok_or(format!("it read a path swole cannot parse: {line}"))?;
-			let seen = entry.observe()?;
+			let evidence = trace
+				.evidence
+				.get(line)
+				.filter(|seen| seen.len() == 1)
+				.and_then(BTreeSet::first);
+			let descriptor = if entry.errno == 0 && Entry::uses_descriptor(&entry.call, entry.flags) {
+				match evidence {
+					Some(inputs::Evidence::Descriptor(target)) => Some(target),
+					_ => return Err(format!("swole cannot verify the descriptor for {}", entry.path)),
+				}
+			} else {
+				None
+			};
+			let snapshot = if entry.errno == 0 && Entry::pathname_stat(&entry.call, entry.flags) {
+				match evidence {
+					Some(inputs::Evidence::Stat(snapshot)) => Some(snapshot),
+					_ => return Err(format!("swole cannot verify the metadata returned for {}", entry.path)),
+				}
+			} else {
+				None
+			};
+			let path = Path::new(&entry.path);
+			let mut scoped = false;
+			if let Some(scope) = self.cgroup.as_deref().filter(|scope| path.starts_with(scope)) {
+				scoped = path.parent() == Some(scope) && trace.quota_callers.get(line).is_some_and(rust_quota);
+				// Ordinary reads can observe the original scope's absolute path or metadata.
+				pinned_cgroup |= !scoped;
+			}
+			let seen = if scoped && snapshot.is_none() {
+				entry.observe_scoped(self.cgroup.as_deref(), descriptor)?
+			} else {
+				let seen = entry.observe(descriptor)?;
+				if snapshot.is_some_and(|snapshot| seen != stat_value(snapshot)) {
+					return Err(format!("{} changed after setup read its metadata", entry.path));
+				}
+				if scoped {
+					entry.observe_scoped(self.cgroup.as_deref(), descriptor)?
+				} else {
+					seen
+				}
+			};
 			// What the process found must still hold, or the file moved while it ran.
 			let found = if entry.errno == 0 {
 				!seen.starts_with("error ")
@@ -452,18 +678,33 @@ impl Reuse {
 			if !found {
 				return Err(format!("{} changed while it ran", entry.path));
 			}
-			// Observed only now, so an input written since the run began may not be what it read. The
-			// filesystem stamps a write with a clock that lags a few milliseconds.
-			if entry.errno == 0 && self.recent(Path::new(&entry.path)) {
-				return Err(format!("{} was written as the run began", entry.path));
+			// Compare a new scope's quota to the snapshot from before measurement. Ordinary files
+			// observed only now cannot have been written since the run began.
+			if entry.errno == 0 {
+				if scoped && !entry.controllers() && self.cgroup_quota.as_ref() != Some(&seen) {
+					return Err("the benchmark's cgroup CPU quota changed while it ran".to_owned());
+				}
+				if !scoped && self.recent(path) {
+					return Err(format!("{} was written as the run began", entry.path));
+				}
 			}
-			files.push(json!([line, seen]));
+			files.push(json!([line, seen, scoped]));
 		}
+		let cgroup = if pinned_cgroup {
+			Some(
+				self.cgroup_membership
+					.as_deref()
+					.ok_or("cannot read the benchmark's cgroup membership")?,
+			)
+		} else {
+			None
+		};
 		let record = json!({
 			"runner": self.common["runner"],
 			"parts": plan.parts,
 			"env": env,
 			"files": files,
+			"cgroup": cgroup,
 			"found": encode(found)?,
 		});
 		Ok(Prepared {
@@ -481,7 +722,7 @@ impl Reuse {
 		if !whose.exists() {
 			// Renamed into place, so a prune beside this never reads half a path.
 			let partial = place.join(format!("where.{}", std::process::id()));
-			std::fs::write(&partial, prepared.cwd.as_os_str().as_bytes())
+			std::fs::write(&partial, prepared.cwd.as_os_str().as_encoded_bytes())
 				.map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
 			std::fs::rename(&partial, &whose).map_err(|e| format!("cannot write {}: {e}", whose.display()))?;
 		}
@@ -508,7 +749,7 @@ fn libraries(program: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> 
 		Some(loader)
 			if Path::new(&loader)
 				.file_name()
-				.is_some_and(|name| name.as_bytes().starts_with(b"ld-linux")) => {}
+				.is_some_and(|name| name.as_encoded_bytes().starts_with(b"ld-linux")) => {}
 		Some(loader) => {
 			return Err(format!(
 				"{} runs under {loader}, whose libraries swole cannot list",
@@ -564,6 +805,12 @@ fn libraries(program: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> 
 }
 
 /// The dynamic loader an ELF64 executable names, or none when it is static.
+#[cfg(not(unix))]
+fn interpreter(_: &Path) -> Result<Option<String>, String> {
+	Err("result reuse needs ELF on Linux".to_owned())
+}
+
+#[cfg(unix)]
 fn interpreter(path: &Path) -> Result<Option<String>, String> {
 	use std::os::unix::fs::FileExt;
 	let bad = || format!("{} is not an x86-64 ELF executable", path.display());
@@ -611,6 +858,7 @@ const O_NOFOLLOW: i32 = 0o400_000;
 const O_TRUNC: i32 = 0o1000;
 const O_PATH: i32 = 0o10_000_000;
 const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+const AT_EMPTY_PATH: i32 = 0x1000;
 
 /// One path a trace names (inputs.rs), as it recorded it.
 pub(crate) struct Entry {
@@ -620,6 +868,7 @@ pub(crate) struct Entry {
 	/// A link's target, when `readlink` found one.
 	pub target: Option<String>,
 	mode: Option<String>,
+	mask: Option<u32>,
 	flags: i32,
 }
 
@@ -627,8 +876,16 @@ pub(crate) struct Entry {
 enum Look {
 	/// Its contents.
 	Contents,
-	/// Its type, permissions, owner, and for a file its size and modification time.
+	/// The bytes of Rust's quota input, which can live in a different scope on reuse.
+	Quota,
+	/// The metadata returned by a stat or a descriptor opened with O_PATH.
 	Metadata { follow: bool },
+	/// Metadata returned directly by a legacy pathname stat.
+	PathStat { flags: i32 },
+	/// The extended metadata returned for a particular statx request.
+	Statx { mask: u32 },
+	/// The kernel's permission decision, with faccessat's flags when given.
+	Access { mode: i32, flags: Option<i32> },
 	/// Its members.
 	Members,
 	/// A link's target.
@@ -638,14 +895,36 @@ enum Look {
 }
 
 impl Entry {
-	/// The entry `<call> <errno> <path>` with the trailing `-> <target>`, `mode=<m>`, and
-	/// `flags=<hex>` inputs.rs adds.
+	/// Whether the call requests metadata from an existing descriptor.
+	pub(crate) fn descriptor_stat(call: &str, flags: i32) -> bool {
+		matches!(call, "fstat" | "fstatat" | "statx") && flags & AT_EMPTY_PATH != 0
+	}
+
+	/// Whether the call returned metadata directly from a pathname lookup.
+	pub(crate) fn pathname_stat(call: &str, flags: i32) -> bool {
+		matches!(call, "stat" | "lstat" | "fstatat" | "statx") && !Self::descriptor_stat(call, flags)
+	}
+
+	/// Whether replay needs to check the descriptor this call opened or inspected.
+	pub(crate) fn uses_descriptor(call: &str, flags: i32) -> bool {
+		matches!(call, "open" | "openat" | "fopen" | "opendir" | "fdopendir") || Self::descriptor_stat(call, flags)
+	}
+
+	/// The entry `<call> <errno> <path>` with any trailing target, mode, mask, and flags.
 	pub(crate) fn parse(line: &str) -> Option<Self> {
 		let mut fields = line.splitn(3, ' ');
 		let (call, errno, rest) = (fields.next()?, fields.next()?, fields.next()?);
 		let (rest, flags) = match rest.rsplit_once(" flags=0x") {
 			Some((rest, hex)) => (rest, u32::from_str_radix(hex, 16).ok()? as i32),
 			None => (rest, 0),
+		};
+		let (rest, mask) = if matches!(call, "statx" | "statx_cwd") {
+			match rest.rsplit_once(" mask=") {
+				Some((path, mask)) => (path, Some(mask.parse::<i32>().ok()? as u32)),
+				None => (rest, None),
+			}
+		} else {
+			(rest, None)
 		};
 		let (path, target, mode) = if call.starts_with("readlink") {
 			// A failed call found no target.
@@ -656,6 +935,11 @@ impl Entry {
 		} else if call == "fopen" {
 			let (path, mode) = rest.rsplit_once(" mode=")?;
 			(path, None, Some(mode.to_owned()))
+		} else if matches!(call, "access" | "faccessat" | "faccessat_fd") {
+			match rest.rsplit_once(" mode=") {
+				Some((path, mode)) => (path, None, Some(mode.to_owned())),
+				None => (rest, None, None),
+			}
 		} else {
 			(rest, None, None)
 		};
@@ -665,6 +949,7 @@ impl Entry {
 			path: path.to_owned(),
 			target,
 			mode,
+			mask,
 			flags,
 		})
 	}
@@ -673,15 +958,42 @@ impl Entry {
 	fn look(&self) -> Result<Look, String> {
 		let at = &self.path;
 		Ok(match self.call.as_str() {
-			"open" | "openat" if self.flags & O_PATH != 0 => Look::Metadata { follow: true },
+			"open" | "openat" if self.flags & O_PATH != 0 => Look::Metadata {
+				follow: self.flags & O_NOFOLLOW == 0,
+			},
 			"open" | "openat" if self.flags & (0o3 | O_CREAT | O_TRUNC) == 0 => Look::Contents,
 			"fopen" if self.mode.as_deref().is_some_and(|mode| !mode.contains(['w', 'a', '+'])) => Look::Contents,
 			"open" | "openat" | "fopen" => return Err(format!("{at} was opened for writing")),
 			"opendir" | "fdopendir" | "readdir" | "getdents64" => Look::Members,
-			"lstat" => Look::Metadata { follow: false },
-			"stat" | "access" => Look::Metadata { follow: true },
-			"fstatat" | "statx" | "faccessat" => Look::Metadata {
-				follow: self.flags & AT_SYMLINK_NOFOLLOW == 0,
+			"lstat" => Look::PathStat {
+				flags: AT_SYMLINK_NOFOLLOW,
+			},
+			"stat" => Look::PathStat { flags: 0 },
+			"fstat" => Look::Metadata { follow: false },
+			"fstatat" if Self::descriptor_stat(&self.call, self.flags) => Look::Metadata { follow: false },
+			"fstatat" => Look::PathStat { flags: self.flags },
+			"statx" => Look::Statx {
+				mask: self
+					.mask
+					.ok_or_else(|| format!("the statx mask for {at} was not recorded"))?,
+			},
+			"fstatat_cwd" | "statx_cwd" => {
+				return Err(format!(
+					"swole cannot replay a stat on the process's working directory {at}"
+				));
+			}
+			"faccessat_fd" => {
+				return Err(format!(
+					"swole cannot replay a permission check on the descriptor for {at}"
+				));
+			}
+			"access" | "faccessat" => Look::Access {
+				mode: self
+					.mode
+					.as_deref()
+					.and_then(|mode| mode.parse().ok())
+					.ok_or_else(|| format!("the {} mode for {at} was not recorded", self.call))?,
+				flags: (self.call == "faccessat").then_some(self.flags),
 			},
 			"readlink" | "readlinkat" => Look::Link,
 			"realpath" => Look::Resolved,
@@ -695,17 +1007,89 @@ impl Entry {
 		})
 	}
 
+	fn controllers(&self) -> bool {
+		matches!(self.call.as_str(), "stat" | "statx") && self.path.ends_with("/cgroup.controllers")
+	}
+
+	/// Replay the leaf of Rust's cgroup v2 quota walk in the current scope. The other files
+	/// the walk read are still checked at their original paths.
+	fn observe_scoped(&self, scope: Option<&Path>, descriptor: Option<&inputs::Descriptor>) -> Result<String, String> {
+		let path = Path::new(&self.path);
+		let scope = scope
+			.filter(|scope| scope.parent() == path.parent().and_then(Path::parent))
+			.ok_or("the benchmark's cgroup hierarchy changed")?;
+		let name = path.file_name().ok_or("the cgroup input has no file name")?;
+		let current = scope.join(name);
+		let seen = if self.controllers() {
+			// Rust uses this stat only to check for cgroup v2.
+			match std::fs::metadata(&current) {
+				Ok(_) => "present".to_owned(),
+				Err(e) => format!("error {}", e.raw_os_error().unwrap_or(-1)),
+			}
+		} else {
+			if !Self::descriptor_stat(&self.call, self.flags) && !matches!(self.look()?, Look::Contents) {
+				return Err(format!("{} could not be replayed as a quota read", self.path));
+			}
+			self.observe_path(&current, Look::Quota)?
+		};
+		if descriptor.is_some() && !seen.starts_with("error ") {
+			self.check_descriptor(&current, descriptor)?;
+		}
+		Ok(seen)
+	}
+
 	/// What the path holds now, as one line: `error <errno>` when the call would fail, or what it
 	/// would read. Fails when that is nothing swole can check, such as a device's output.
-	fn observe(&self) -> Result<String, String> {
+	fn observe(&self, descriptor: Option<&inputs::Descriptor>) -> Result<String, String> {
+		if !cfg!(unix) {
+			return Err("observing file identity needs Unix".to_owned());
+		}
 		let path = Path::new(&self.path);
-		if !path.is_absolute() {
+		if !path.is_absolute() || self.path.contains('\u{fffd}') {
 			return Err(format!("{} is a path swole could not resolve", self.path));
 		}
-		let look = self.look()?;
+		if Self::descriptor_stat(&self.call, self.flags) && self.path.ends_with(" (deleted)") {
+			return Err(format!("{} could not be replayed through a path", self.path));
+		}
+		let mut seen = match self.look()? {
+			Look::Access { mode, flags } => replay_access(path, mode, flags),
+			Look::Statx { mask } => replay_statx(path, self.flags, mask),
+			Look::PathStat { flags } => replay_path_stat(path, flags),
+			look => self.observe_path(path, look),
+		}?;
+		if self.errno == 0 && Self::uses_descriptor(&self.call, self.flags) && !seen.starts_with("error ") {
+			let now = self.check_descriptor(path, descriptor)?;
+			seen += &format!(
+				" {} {} {} {}",
+				digest(now.path.as_os_str().as_encoded_bytes()),
+				now.inode,
+				now.device,
+				now.mount
+			);
+		}
+		Ok(seen)
+	}
+
+	fn check_descriptor(
+		&self,
+		path: &Path,
+		descriptor: Option<&inputs::Descriptor>,
+	) -> Result<inputs::Descriptor, String> {
+		let fd_stat = Self::descriptor_stat(&self.call, self.flags);
+		let follow = !fd_stat && self.flags & O_NOFOLLOW == 0;
+		let now =
+			open_target(path, follow).map_err(|e| format!("cannot verify the descriptor for {}: {e}", self.path))?;
+		if descriptor.is_some_and(|was| *was != now) {
+			return Err(format!("{} no longer names the descriptor it used", self.path));
+		}
+		Ok(now)
+	}
+
+	/// What filesystem state a lookup would read, before checking its descriptor provenance.
+	fn observe_path(&self, path: &Path, look: Look) -> Result<String, String> {
 		let read = |e: std::io::Error| format!("cannot read {}: {e}", self.path);
 		let failed = |e: &std::io::Error| format!("error {}", e.raw_os_error().unwrap_or(-1));
-		let nofollow = matches!(look, Look::Contents) && self.flags & O_NOFOLLOW != 0;
+		let nofollow = matches!(look, Look::Contents | Look::Quota) && self.flags & O_NOFOLLOW != 0;
 		let meta = match look {
 			Look::Metadata { follow: false } | Look::Link => std::fs::symlink_metadata(path),
 			_ if nofollow => std::fs::symlink_metadata(path),
@@ -720,12 +1104,18 @@ impl Entry {
 			return Ok("error 40".to_owned());
 		}
 		match look {
-			Look::Contents if meta.is_file() => match hash_file(path) {
-				Ok(hash) => Ok(format!("file {hash}")),
+			Look::Contents | Look::Quota if meta.is_file() => match hash_file(path) {
+				Ok(hash) if matches!(look, Look::Quota) => Ok(format!("file {hash} {}", meta.len())),
+				#[cfg(unix)]
+				Ok(hash) => Ok(format!("file {} {} {hash}", meta.dev(), meta.ino())),
+				#[cfg(not(unix))]
+				Ok(_) => Err("observing file identity needs Unix".to_owned()),
 				Err(e) if e.raw_os_error().is_some() => Ok(failed(&e)),
 				Err(e) => Err(read(e)),
 			},
+			Look::Quota => Err(format!("{} is not a regular file", self.path)),
 			Look::Contents if !meta.is_dir() => Err(format!("{} is not a regular file", self.path)),
+			#[cfg(unix)]
 			Look::Contents | Look::Members => match std::fs::read_dir(path) {
 				Ok(dir) => {
 					// In the order the directory yields them, which a setup that takes the first may depend on.
@@ -737,31 +1127,183 @@ impl Entry {
 					}
 					let mut hash = Digest::new();
 					for (name, kind) in members {
-						hash.field(name.as_bytes());
+						hash.field(name.as_encoded_bytes());
 						hash.field(kind.as_bytes());
 					}
-					Ok(format!("members {}", hash.finish()))
+					Ok(format!("members {} {} {}", meta.dev(), meta.ino(), hash.finish()))
 				}
 				Err(e) => Ok(failed(&e)),
 			},
+			#[cfg(not(unix))]
+			Look::Contents | Look::Members | Look::Metadata { .. } => Err("observing file identity needs Unix".to_owned()),
+			#[cfg(unix)]
 			Look::Metadata { .. } => {
 				let kind = meta.file_type();
-				let mut seen = format!("{kind:?} {:o} {} {}", meta.mode(), meta.uid(), meta.gid());
-				if !kind.is_dir() && !kind.is_char_device() && !kind.is_block_device() {
-					seen += &format!(" {} {}.{}", meta.size(), meta.mtime(), meta.mtime_nsec());
+				let mut seen = format!(
+					"{kind:?} {:o} {} {} {} {}",
+					meta.mode(),
+					meta.uid(),
+					meta.gid(),
+					meta.dev(),
+					meta.ino()
+				);
+				if kind.is_char_device() || kind.is_block_device() {
+					seen += &format!(" {}", meta.rdev());
+				} else if !kind.is_dir() {
+					seen += &format!(
+						" {} {} {} {} {} {} {} {} {}",
+						meta.nlink(),
+						meta.len(),
+						meta.mtime(),
+						meta.mtime_nsec(),
+						meta.ctime(),
+						meta.ctime_nsec(),
+						meta.blocks(),
+						meta.blksize(),
+						meta.rdev()
+					);
 				}
 				Ok(seen)
 			}
 			Look::Link => match std::fs::read_link(path) {
-				Ok(target) => Ok(format!("link {}", digest(target.as_os_str().as_bytes()))),
+				Ok(target) => Ok(format!("link {}", digest(target.as_os_str().as_encoded_bytes()))),
 				Err(e) => Ok(failed(&e)),
 			},
 			Look::Resolved => match std::fs::canonicalize(path) {
-				Ok(real) => Ok(format!("real {}", digest(real.as_os_str().as_bytes()))),
+				Ok(real) => Ok(format!("real {}", digest(real.as_os_str().as_encoded_bytes()))),
 				Err(e) => Ok(failed(&e)),
 			},
+			Look::Access { .. } | Look::PathStat { .. } | Look::Statx { .. } => unreachable!("already replayed"),
 		}
 	}
+}
+
+/// The name and identity of the replay's descriptor, from the same kernel object.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn open_target(path: &Path, follow: bool) -> std::io::Result<inputs::Descriptor> {
+	use std::os::fd::AsRawFd;
+	use std::os::unix::fs::OpenOptionsExt;
+
+	let flags = if follow { O_PATH } else { O_PATH | O_NOFOLLOW };
+	let fd = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path)?;
+	let fd = fd.as_raw_fd();
+	let name = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
+	if !name.is_absolute() || name.as_os_str().as_encoded_bytes().ends_with(b" (deleted)") {
+		return Err(std::io::Error::other("the open has no replayable path"));
+	}
+	let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
+	let mask = libc::STATX_INO | libc::STATX_MNT_ID_UNIQUE;
+	// SAFETY: fd is live, c"" is NUL-terminated, and stat is a writable Linux statx buffer.
+	let result = unsafe {
+		libc::syscall(
+			libc::SYS_statx,
+			fd,
+			c"".as_ptr(),
+			libc::AT_EMPTY_PATH,
+			mask,
+			stat.as_mut_ptr(),
+		)
+	};
+	if result != 0 {
+		return Err(std::io::Error::last_os_error());
+	}
+	// SAFETY: stat was zeroed and the statx call succeeded.
+	let stat = unsafe { stat.assume_init() };
+	if stat.stx_mask & mask != mask {
+		return Err(std::io::Error::other(
+			"the kernel did not return an inode and unique mount ID",
+		));
+	}
+	Ok(inputs::Descriptor {
+		path: name,
+		inode: stat.stx_ino,
+		device: u64::from(stat.stx_dev_major) | (u64::from(stat.stx_dev_minor) << 32),
+		mount: stat.stx_mnt_id,
+	})
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn open_target(_path: &Path, _follow: bool) -> std::io::Result<inputs::Descriptor> {
+	Err(std::io::Error::other("unique mount IDs require Linux"))
+}
+
+#[cfg(target_os = "linux")]
+fn replay_access(path: &Path, mode: i32, flags: Option<i32>) -> Result<String, String> {
+	let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+		.map_err(|e| format!("cannot replay access to {}: {e}", path.display()))?;
+	// SAFETY: name is an absolute, NUL-terminated path, so faccessat ignores the directory fd.
+	let result = unsafe {
+		match flags {
+			Some(flags) => libc::faccessat(libc::AT_FDCWD, name.as_ptr(), mode, flags),
+			None => libc::access(name.as_ptr(), mode),
+		}
+	};
+	if result == 0 {
+		Ok("access".to_owned())
+	} else {
+		Ok(format!(
+			"error {}",
+			std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+		))
+	}
+}
+
+#[cfg(not(target_os = "linux"))]
+fn replay_access(path: &Path, _mode: i32, _flags: Option<i32>) -> Result<String, String> {
+	Err(format!("cannot replay access to {}", path.display()))
+}
+
+fn stat_value(snapshot: &[u8]) -> String {
+	format!("stat {}", digest(snapshot))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn replay_path_stat(path: &Path, flags: i32) -> Result<String, String> {
+	let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+		.map_err(|e| format!("cannot replay stat on {}: {e}", path.display()))?;
+	let mut meta = std::mem::MaybeUninit::<libc::stat>::uninit();
+	// SAFETY: the path is absolute and NUL-terminated, and meta is writable.
+	if unsafe { libc::fstatat(libc::AT_FDCWD, name.as_ptr(), meta.as_mut_ptr(), flags) } != 0 {
+		return Ok(format!(
+			"error {}",
+			std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+		));
+	}
+	// SAFETY: fstatat initialized the defined fields of the output buffer.
+	Ok(stat_value(&unsafe { stat::legacy(meta.as_ptr().cast()) }))
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+fn replay_path_stat(path: &Path, _flags: i32) -> Result<String, String> {
+	Err(format!("cannot replay stat on {}", path.display()))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn replay_statx(path: &Path, flags: i32, mask: u32) -> Result<String, String> {
+	let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+		.map_err(|e| format!("cannot replay statx on {}: {e}", path.display()))?;
+	let mut meta = std::mem::MaybeUninit::<libc::statx>::uninit();
+	// SAFETY: the path is absolute and NUL-terminated, and meta is writable.
+	if unsafe { libc::statx(libc::AT_FDCWD, name.as_ptr(), flags, mask, meta.as_mut_ptr()) } != 0 {
+		return Ok(format!(
+			"error {}",
+			std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+		));
+	}
+	// SAFETY: statx initialized the defined fields of the output buffer.
+	unsafe { stat::extended(meta.as_ptr().cast(), mask) }
+		.map(|snapshot| stat_value(&snapshot))
+		.ok_or_else(|| {
+			format!(
+				"statx returned or requested fields swole cannot check for {}",
+				path.display()
+			)
+		})
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+fn replay_statx(path: &Path, _flags: i32, _mask: u32) -> Result<String, String> {
+	Err(format!("cannot replay statx on {}", path.display()))
 }
 
 /// The unit a record names, as the one `'static` string every measure holds. The few a run makes
@@ -828,6 +1370,22 @@ fn encode(found: &Found) -> Result<Value, String> {
 		.iter()
 		.map(|(function, costs)| json!([function.name, function.object, costs.0]))
 		.collect();
+	let callers: Vec<Value> = found
+		.callers
+		.iter()
+		.flat_map(|(callee, callers)| {
+			callers.iter().map(move |(caller, call)| {
+				json!([
+					callee.name,
+					callee.object,
+					caller.name,
+					caller.object,
+					call.count,
+					call.costs.0
+				])
+			})
+		})
+		.collect();
 	let stacks: Vec<Value> = found
 		.stacks
 		.iter()
@@ -860,10 +1418,12 @@ fn encode(found: &Found) -> Result<Value, String> {
 		},
 		"allocs": allocs,
 		"functions": functions,
+		"callers": callers,
 		"stacks": stacks,
 		"env": values(&trace.env),
 		"first": values(&trace.first),
 		"files": trace.files,
+		"opens": trace.opened.values().flatten().map(|opened| &opened.line).collect::<Vec<_>>(),
 	}))
 }
 
@@ -890,6 +1450,21 @@ fn decode(value: &Value) -> Result<Found, String> {
 			},
 			callgrind::Costs(costs.try_into().map_err(|_| bad("function cost"))?),
 		);
+	}
+	let mut callers = callgrind::Callers::new();
+	for edge in value["callers"].as_array().ok_or_else(|| bad("caller list"))? {
+		let function = |at: usize| -> Result<callgrind::Function, String> {
+			Ok(callgrind::Function {
+				name: edge[at].as_str().ok_or_else(|| bad("caller"))?.to_owned(),
+				object: edge[at + 1].as_str().ok_or_else(|| bad("caller"))?.to_owned(),
+			})
+		};
+		let costs: Vec<u64> = serde_json::from_value(edge[5].clone()).map_err(|_| bad("call cost"))?;
+		let call = callgrind::Call {
+			count: edge[4].as_u64().ok_or_else(|| bad("call count"))?,
+			costs: callgrind::Costs(costs.try_into().map_err(|_| bad("call cost"))?),
+		};
+		callers.entry(function(0)?).or_default().insert(function(2)?, call);
 	}
 	let mut stacks = sites::Stacks::new();
 	for stack in value["stacks"].as_array().ok_or_else(|| bad("stack list"))? {
@@ -920,6 +1495,16 @@ fn decode(value: &Value) -> Result<Found, String> {
 		},
 	};
 	let files: BTreeSet<String> = serde_json::from_value(value["files"].clone()).map_err(|_| bad("file list"))?;
+	let lines: Vec<String> = serde_json::from_value(value["opens"].clone()).map_err(|_| bad("open list"))?;
+	let mut trace = inputs::Trace::default();
+	trace.parse(
+		&lines
+			.into_iter()
+			.chain(["end".to_owned()])
+			.collect::<Vec<_>>()
+			.join("\n"),
+		None,
+	)?;
 	Ok(Found {
 		name: value["name"].as_str().ok_or_else(|| bad("name"))?.to_owned(),
 		count: value["count"].as_u64().ok_or_else(|| bad("count"))?,
@@ -930,11 +1515,18 @@ fn decode(value: &Value) -> Result<Found, String> {
 		allocs,
 		heap_input_error: None,
 		functions,
+		callers,
 		stacks,
 		inputs: inputs::Trace {
 			env: values(&value["env"])?,
 			first: values(&value["first"])?,
 			files,
+			opened: trace.opened,
+			evidence: BTreeMap::new(),
+			cache_partial: false,
+			quota_callers: BTreeMap::new(),
+			cgroup_callers: BTreeSet::new(),
+			cgroup_stat_callers: BTreeSet::new(),
 			measured: BTreeSet::new(),
 			window: true,
 			processes: 1,
@@ -942,7 +1534,7 @@ fn decode(value: &Value) -> Result<Found, String> {
 	})
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
 	use super::*;
 
@@ -966,17 +1558,60 @@ mod tests {
 		assert_eq!((open.errno, open.flags, open.path.as_str()), (2, 0x80000, "/a"));
 		let fopen = entry("fopen 0 /a mode=rb");
 		assert_eq!((fopen.path.as_str(), fopen.mode.as_deref()), ("/a", Some("rb")));
+		let access = entry("faccessat 13 /a flags=0x1 mode=4 flags=0x100");
+		assert_eq!(
+			(access.path.as_str(), access.mode.as_deref(), access.flags),
+			("/a flags=0x1", Some("4"), 0x100)
+		);
+		let statx = entry("statx 0 /a mask=2047 flags=0x100");
+		assert_eq!(
+			(statx.path.as_str(), statx.mask, statx.flags),
+			("/a", Some(2047), 0x100)
+		);
 		assert!(Entry::parse("open").is_none());
 		assert!(Entry::parse("open x /a").is_none());
 	}
 
+	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	#[test]
+	fn statx_replay_observes_requested_directory_and_device_fields() {
+		for kind in [libc::S_IFDIR, libc::S_IFCHR, libc::S_IFBLK] {
+			// SAFETY: zero is valid for every statx field. The fixture sets the returned fields below.
+			let mut meta: libc::statx = unsafe { std::mem::zeroed() };
+			meta.stx_mode = (kind | 0o700) as u16;
+			meta.stx_mask = libc::STATX_BASIC_STATS | libc::STATX_MNT_ID;
+			meta.stx_nlink = 2;
+			meta.stx_mnt_id = 21;
+			let snapshot = |meta: &libc::statx, mask| {
+				// SAFETY: meta is initialized and has the Linux statx layout.
+				unsafe { stat::extended(std::ptr::from_ref(meta).cast(), mask) }
+			};
+			let requested = libc::STATX_NLINK | libc::STATX_MNT_ID;
+			let before = snapshot(&meta, requested).unwrap();
+			let mode_only = snapshot(&meta, libc::STATX_MODE).unwrap();
+			meta.stx_atime.tv_sec = 100;
+			assert_eq!(snapshot(&meta, requested | libc::STATX_ATIME).unwrap(), before);
+			meta.stx_nlink += 1;
+			assert_ne!(snapshot(&meta, requested).unwrap(), before);
+			meta.stx_nlink -= 1;
+			meta.stx_mnt_id += 1;
+			assert_ne!(snapshot(&meta, requested).unwrap(), before);
+			meta.stx_mnt_id -= 1;
+			meta.stx_mask ^= libc::STATX_MNT_ID;
+			assert_ne!(snapshot(&meta, requested).unwrap(), before);
+			assert_eq!(snapshot(&meta, libc::STATX_MODE).unwrap(), mode_only);
+			assert!(snapshot(&meta, 0x4000_0000).is_none());
+		}
+	}
+
+	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 	#[test]
 	fn observes_what_a_read_depends_on_and_notices_each_change() {
 		let dir = temp("observe");
 		let file = dir.join("fixture");
-		let at = |line: String| entry(&line).observe();
+		let at = |line: String| entry(&line).observe(None);
 		let open = format!("open 0 {} flags=0x80000", file.display());
-		let missing = format!("statx 2 {}", file.display());
+		let missing = format!("stat 2 {}", file.display());
 		let stat = format!("stat 0 {}", file.display());
 		let list = format!("opendir 0 {}", dir.display());
 		// A path that is missing stays missing until it exists.
@@ -985,6 +1620,10 @@ mod tests {
 		let empty = at(list.clone()).unwrap();
 		std::fs::write(&file, "one").unwrap();
 		assert_ne!(at(missing).unwrap(), "error 2");
+		let mut descriptor = open_target(&file, true).unwrap();
+		assert!(entry(&open).observe(Some(&descriptor)).is_ok());
+		descriptor.mount ^= 1;
+		assert!(entry(&open).observe(Some(&descriptor)).is_err());
 		let one = (at(open.clone()).unwrap(), at(stat.clone()).unwrap());
 		assert_ne!(at(list.clone()).unwrap(), empty);
 		// Contents, and metadata with them, follow the file.
@@ -992,6 +1631,21 @@ mod tests {
 		assert_ne!(at(open.clone()).unwrap(), one.0);
 		std::fs::write(&file, "one").unwrap();
 		assert_eq!(at(open.clone()).unwrap(), one.0);
+		// A hard link changes what stat returns while leaving both the size and mtime alone.
+		let before = at(stat.clone()).unwrap();
+		let alias = dir.join("alias");
+		std::fs::hard_link(&file, &alias).unwrap();
+		assert_ne!(at(stat).unwrap(), before);
+		// The path chosen by an open matters even when both names lead to the same inode.
+		let redirect = dir.join("redirect");
+		std::os::unix::fs::symlink(&file, &redirect).unwrap();
+		let open_redirect = format!("open 0 {} flags=0x80000", redirect.display());
+		let before = at(open_redirect.clone()).unwrap();
+		std::fs::remove_file(&redirect).unwrap();
+		std::os::unix::fs::symlink(&alias, &redirect).unwrap();
+		assert_ne!(at(open_redirect).unwrap(), before);
+		std::fs::remove_file(redirect).unwrap();
+		std::fs::remove_file(alias).unwrap();
 		// A listing follows names, not contents.
 		let listed = at(list.clone()).unwrap();
 		std::fs::write(&file, "three").unwrap();
@@ -1007,6 +1661,44 @@ mod tests {
 	}
 
 	#[test]
+	fn replays_only_the_quota_walks_leaf_in_a_new_scope() {
+		let dir = temp("scopes");
+		let old = dir.join("old.scope");
+		let new = dir.join("new.scope");
+		let controllers = |scope: &Path| scope.join("cgroup.controllers");
+		let quota = |scope: &Path| scope.join("cpu.max");
+		for scope in [&old, &new] {
+			std::fs::create_dir(scope).unwrap();
+			std::fs::write(controllers(scope), "cpu memory").unwrap();
+			std::fs::write(quota(scope), "200000 100000").unwrap();
+		}
+		let stat = entry(&format!("stat 0 {}", controllers(&old).display()));
+		let open = entry(&format!("open 0 {} flags=0x80000", quota(&old).display()));
+		let fd_stat = entry(&format!("fstat 0 {} flags=0x1100", quota(&old).display()));
+		let kept = cgroup_quota(&old).unwrap();
+		assert_eq!(open.observe_scoped(Some(&old), None).unwrap(), kept);
+		#[cfg(all(target_os = "linux", target_env = "gnu"))]
+		{
+			let descriptor = open_target(&quota(&old), true).unwrap();
+			assert_eq!(open.observe_scoped(Some(&old), Some(&descriptor)).unwrap(), kept);
+			assert!(open.observe_scoped(Some(&new), Some(&descriptor)).is_err());
+			assert_ne!(open.observe(Some(&descriptor)).unwrap(), kept);
+		}
+		std::fs::remove_dir_all(&old).unwrap();
+		#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+		assert_eq!(stat.observe(None).unwrap(), "error 2");
+		assert_eq!(stat.observe_scoped(Some(&new), None).unwrap(), "present");
+		assert_eq!(open.observe_scoped(Some(&new), None).unwrap(), kept);
+		assert_eq!(fd_stat.observe_scoped(Some(&new), None).unwrap(), kept);
+		std::fs::write(quota(&new), "100000 100000").unwrap();
+		assert_ne!(open.observe_scoped(Some(&new), None).unwrap(), kept);
+		std::fs::remove_file(controllers(&new)).unwrap();
+		assert_eq!(stat.observe_scoped(Some(&new), None).unwrap(), "error 2");
+		assert!(open.observe_scoped(Some(&dir.join("moved/other.scope")), None).is_err());
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
 	fn refuses_what_it_cannot_observe_again() {
 		for line in [
 			"open 0 /tmp/x flags=0x41",
@@ -1015,11 +1707,14 @@ mod tests {
 			"open 0 /dev/null",
 			"open 0 relative/path",
 			"open 0 ?",
+			"access 0 /tmp/x",
+			"faccessat 0  mode=4 flags=0x1000",
+			"statx 0 /tmp/x",
 			"recvfrom 0 /tmp/x",
 		] {
-			assert!(entry(line).observe().is_err(), "{line}");
+			assert!(entry(line).observe(None).is_err(), "{line}");
 		}
-		assert!(entry("open 0 /dev/null flags=0x80000").observe().is_err());
+		assert!(entry("open 0 /dev/null flags=0x80000").observe(None).is_err());
 	}
 
 	#[test]
@@ -1050,6 +1745,22 @@ mod tests {
 				},
 				callgrind::Costs([1; callgrind::EVENTS.len()]),
 			)]),
+			callers: callgrind::Callers::from([(
+				callgrind::Function {
+					name: "f".to_owned(),
+					object: "o".to_owned(),
+				},
+				BTreeMap::from([(
+					callgrind::Function {
+						name: "g".to_owned(),
+						object: "bench".to_owned(),
+					},
+					callgrind::Call {
+						count: 3,
+						costs: callgrind::Costs([2; callgrind::EVENTS.len()]),
+					},
+				)]),
+			)]),
 			stacks: sites::Stacks::from([(
 				vec![
 					sites::Frame {
@@ -1067,6 +1778,12 @@ mod tests {
 				env: BTreeMap::from([("A".to_owned(), BTreeSet::from([None, Some("x".to_owned())]))]),
 				first: BTreeMap::from([("A".to_owned(), BTreeSet::from([None]))]),
 				files: BTreeSet::from(["stat 0 /etc".to_owned()]),
+				opened: BTreeMap::new(),
+				evidence: BTreeMap::new(),
+				cache_partial: false,
+				quota_callers: BTreeMap::new(),
+				cgroup_callers: BTreeSet::new(),
+				cgroup_stat_callers: BTreeSet::new(),
 				measured: BTreeSet::new(),
 				window: true,
 				processes: 1,
@@ -1076,6 +1793,7 @@ mod tests {
 		assert_eq!(encode(&back).unwrap(), encode(&found).unwrap());
 		assert_eq!((back.count, back.details.len(), back.functions.len()), (1234, 2, 1));
 		assert_eq!(back.stacks, found.stacks);
+		assert_eq!(back.callers, found.callers);
 		assert_eq!(back.details[1].spread, Some((0.1, 0.3)));
 		assert_eq!(back.allocs, found.allocs);
 		assert_eq!(back.throughput, found.throughput);
@@ -1107,7 +1825,7 @@ mod tests {
 			std::fs::create_dir_all(dir.join(name)).unwrap();
 			std::fs::write(dir.join(name).join("a.json"), "{}").unwrap();
 			if let Some(whose) = whose {
-				std::fs::write(dir.join(name).join(WHERE), whose.as_os_str().as_bytes()).unwrap();
+				std::fs::write(dir.join(name).join(WHERE), whose.as_os_str().as_encoded_bytes()).unwrap();
 			}
 		}
 		prune(&dir).unwrap();

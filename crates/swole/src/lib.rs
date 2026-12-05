@@ -46,8 +46,7 @@ const RAN: &str = "swole ran ";
 /// before `bytes` or `items`, how many, and its name.
 const THROUGHPUT: &str = "swole throughput ";
 
-/// What a timed run of a benchmark that times itself prints, with its name, after its throughput,
-/// since a rate over the time it returns is not its calls' wall clock.
+/// What a benchmark that times itself prints before its first sample, with its name.
 const OWN_TIMER: &str = "swole timer own ";
 
 /// What a timed run prints, alone on a line, before each sample's nanoseconds.
@@ -117,7 +116,7 @@ const COUNTED_CALLS: u64 = 64;
 const RUSAGE: &str = "swole rusage ";
 
 /// What a timed run prints before the nanoseconds of wall clock its `swole rusage` line covers.
-#[cfg(all(unix, target_pointer_width = "64"))]
+#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 const WALL: &str = "swole wall ";
 
 /// What a run swole measures prints before the name of a benchmark beside which the process had
@@ -139,11 +138,13 @@ const ALLOCS: &str = "swole allocs ";
 /// What a count of heap allocations prints, beside [`ALLOCS`], before the bytes the call allocated
 /// less every byte it freed, and the benchmark's name: a line of its own, since a name may hold
 /// spaces.
+#[cfg(any(unix, windows))]
 const RETAINED: &str = "swole retained ";
 
 /// What a count of heap allocations prints, beside [`ALLOCS`], before the bytes allocated less
 /// every byte freed from just before the case's setup to just before its counted call, and the
 /// benchmark's name.
+#[cfg(any(unix, windows))]
 const SETUP: &str = "swole setup ";
 
 #[cfg(target_os = "linux")]
@@ -151,8 +152,12 @@ mod perf;
 
 #[cfg(all(unix, target_pointer_width = "64"))]
 mod rusage;
+#[cfg(windows)]
+mod windows;
+#[cfg(all(windows, target_pointer_width = "64"))]
+use windows as rusage;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod heap;
 
 #[cfg(target_os = "macos")]
@@ -188,7 +193,10 @@ fn run() -> Result<(), String> {
 	if std::env::var_os(LIST).is_some() || std::env::var_os(ONLY).is_some() {
 		same_release(std::env::var_os(VERSION))?;
 	}
-	let mut cases = cases(inventory::iter::<__private::Bench>)?;
+	#[cfg(windows)]
+	if std::env::var_os(ONLY).is_some() && std::env::var_os(LIST).is_none() {
+		windows::baseline()?;
+	}
 	let only = match std::env::var(ONLY) {
 		Ok(only) => Some(only),
 		Err(std::env::VarError::NotPresent) => None,
@@ -211,7 +219,7 @@ fn run() -> Result<(), String> {
 			{
 				return Err(format!("{LIST} runs no benchmark, which {key} measures"));
 			}
-			// `cases` has already evaluated every benchmark's args and checked each name.
+			let cases = cases(inventory::iter::<__private::Bench>, None)?;
 			let mut out = std::io::stdout().lock();
 			// On a fresh line, as a record always starts, since a target's own output may not
 			// have ended one.
@@ -227,6 +235,7 @@ fn run() -> Result<(), String> {
 	}
 	// What swole runs, it watches: whether other threads ran, and natively, what it used.
 	let watched = only.is_some();
+	let mut cases = cases(inventory::iter::<__private::Bench>, only.as_deref())?;
 	if let Some(only) = only {
 		let case = cases
 			.remove(&only)
@@ -249,16 +258,17 @@ fn run() -> Result<(), String> {
 	if timed {
 		let (name, case) = cases.pop_first().expect("one case is left");
 		let sampler = (case.build)();
-		let throughput = case.throughput.as_ref().and_then(|throughput| {
-			let n = throughput.amount?;
-			let own = if sampler.self_timed() {
-				format!("\n{OWN_TIMER}{name}")
-			} else {
-				String::new()
-			};
-			Some(format!("\n{THROUGHPUT}{} {n} {name}{own}", throughput.unit))
-		});
-		let mut first = throughput.unwrap_or_default();
+		let mut first = case
+			.throughput
+			.as_ref()
+			.and_then(|throughput| {
+				let n = throughput.amount?;
+				Some(format!("\n{THROUGHPUT}{} {n} {name}", throughput.unit))
+			})
+			.unwrap_or_default();
+		if sampler.self_timed() {
+			first.push_str(&format!("\n{OWN_TIMER}{name}"));
+		}
 		if profiled {
 			first.push_str(&format!("\n{PROFILES}{}", sampler.window()));
 		}
@@ -318,16 +328,15 @@ fn run() -> Result<(), String> {
 		// benchmark does once a process, such as a library's lazy setup reading the environment
 		// or probing a file, lands outside the count, as it would outside a timed sample. A
 		// borrowed input stays kept across both, as it does across `bench`'s uncounted calls.
-		if watched && warm.is_none() {
-			sampler.time(1);
+		if watched {
+			time_sample(sampler.as_mut(), 1);
 		}
 		if warm.is_some() {
 			// Counted as bench times it: after the samples that warm it up, uncounted, one call
-			// that waits out its setup, then batches doubled from one up to the iterations.
-			sampler.time(1);
+			// above that waits out its setup, then batches doubled from one up to the iterations.
 			let mut batch = 1;
 			loop {
-				sampler.time(batch);
+				time_sample(sampler.as_mut(), batch);
 				if batch >= iterations {
 					break;
 				}
@@ -369,11 +378,11 @@ fn run() -> Result<(), String> {
 			record(format_args!("{ALLOCS}bypassed {name}"))?;
 		}
 		// Elsewhere no allocation interposer counts, so its counts are uninhabited.
-		#[cfg(not(unix))]
+		#[cfg(not(any(unix, windows)))]
 		if let Some(never) = watch.allocs {
 			match never {}
 		}
-		#[cfg(unix)]
+		#[cfg(any(unix, windows))]
 		if let Some(allocs) = watch.allocs {
 			record(format_args!(
 				"{ALLOCS}{} {} {} {name}",
@@ -464,26 +473,26 @@ fn profiling() -> Result<(), String> {
 }
 
 /// The allocation interposer's controls, which swole preloaded.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn hooks() -> Result<Hooks, String> {
 	Hooks::find()
 }
 
 /// Elsewhere swole preloads no interposer.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn hooks() -> Result<Hooks, String> {
-	Err(format!("{HEAP}: swole's allocation interposer is Unix's"))
+	Err(format!("{HEAP}: swole's allocation interposer is Unix's and Windows'"))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use heap::Hooks;
 
 /// Elsewhere there is no interposer to count with.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[derive(Clone, Copy)]
 enum Hooks {}
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl Hooks {
 	fn reaches(&self) -> bool {
 		match *self {}
@@ -499,10 +508,10 @@ fn open(_: (usize, usize), _: bool) -> Result<Counters, String> {
 #[cfg(target_os = "linux")]
 use perf::Counters;
 
-/// How many threads swole's preload, or on macOS its interposer, saw the process start, when it
-/// loaded: a thread a case starts and joins within its call is gone before the case's end can list
+/// How many threads swole's preload, on macOS its interposer, or on Windows its injected library,
+/// saw the process start, when it loaded: a thread a case starts and joins within its call is gone before the case's end can list
 /// it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn started() -> Option<u64> {
 	static STARTED: std::sync::OnceLock<Option<extern "C" fn() -> u64>> = std::sync::OnceLock::new();
 	let started = *STARTED.get_or_init(|| {
@@ -514,7 +523,7 @@ fn started() -> Option<u64> {
 }
 
 /// Elsewhere swole preloads nothing.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn started() -> Option<u64> {
 	None
 }
@@ -534,7 +543,9 @@ fn threads() -> Result<usize, String> {
 	return perf::threads();
 	#[cfg(target_os = "macos")]
 	return macos::threads();
-	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	#[cfg(windows)]
+	return windows::threads();
+	#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 	Ok(1)
 }
 
@@ -564,14 +575,20 @@ fn number(key: &str) -> Result<Option<u64>, String> {
 	}
 }
 
+/// Measures one timed sample with fresh recorded counts, even when the caller discards them.
+fn time_sample(sampler: &mut dyn __private::Sampler, iterations: u64) -> u64 {
+	recorded::reset();
+	sampler.time(iterations)
+}
+
 /// Times `sampler` once for each line of `commands`, an iteration count, printing each sample's
 /// nanoseconds to `out` until `commands` ends, after what the process used over it. Each sample's
 /// line starts a line of its own, so a benchmark's own unfinished line never runs into it.
 fn serve(
 	name: &str,
 	mut sampler: Box<dyn __private::Sampler>,
-	// What each call processes, a line before the first sample's, or nothing.
-	mut throughput: String,
+	// The benchmark's metadata before the first sample.
+	mut first: String,
 	commands: impl BufRead,
 	mut out: impl Write,
 	watch_threads: bool,
@@ -587,15 +604,14 @@ fn serve(
 			.ok_or(format!("cannot sample {line:?} iterations"))?;
 		let before_live = watch_threads && !reported_threaded && threads()? > 1;
 		let before_started = (watch_threads && !reported_threaded).then(started).flatten();
-		#[cfg(all(unix, target_pointer_width = "64"))]
+		#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 		let (window, start) = (std::time::Instant::now(), rusage::Usage::now());
-		recorded::reset();
-		let nanos = sampler.time(iterations);
+		let nanos = time_sample(sampler.as_mut(), iterations);
 		let values = recorded::values();
 		recorded::check().map_err(|err| format!("{name}: {err}"))?;
 		// What the process used, and over how long, goes before the sample's line, which ends what
 		// the runner reads of a sample.
-		#[cfg(all(unix, target_pointer_width = "64"))]
+		#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 		let used = {
 			// Both ends together, so no delay between them counts in one and not the other.
 			let (end, wall) = (rusage::Usage::now(), window.elapsed());
@@ -610,9 +626,9 @@ fn serve(
 				format!("\n{RUSAGE}{}", used.fields())
 			}
 		};
-		#[cfg(not(all(unix, target_pointer_width = "64")))]
+		#[cfg(not(all(any(unix, windows), target_pointer_width = "64")))]
 		let used = "";
-		let throughput = std::mem::take(&mut throughput);
+		let first = std::mem::take(&mut first);
 		let libc_line = if watch_threads && !reported_libc {
 			reported_libc = true;
 			libc()?.map_or_else(String::new, |libc| format!("\n{LIBC}{libc}"))
@@ -638,7 +654,7 @@ fn serve(
 		// cannot write between the records.
 		write!(
 			out,
-			"{throughput}{libc_line}{threaded_line}{used}{recorded}\n{SAMPLE}{nanos}\n"
+			"{first}{libc_line}{threaded_line}{used}{recorded}\n{SAMPLE}{nanos}\n"
 		)
 		.and_then(|()| out.flush())
 		.map_err(|e| format!("cannot write a sample: {e}"))?;
@@ -664,14 +680,23 @@ fn split(key: &str) -> Result<Option<(usize, usize)>, String> {
 		.ok_or(format!("{key} is {value}, expected <rdpmc>+<read> counters"))
 }
 
-/// Each case of `benches` by its name. Every benchmark's args are evaluated here, once, and
-/// each argument moves into its case, so a name always holds the argument its case runs.
+/// Each case by its name, expanding only the functions that can produce `only` when set.
+/// Each argument moves into its case, so the case always runs the argument it names.
 fn cases<'a>(
 	benches: impl IntoIterator<Item = &'a __private::Bench>,
+	only: Option<&str>,
 ) -> Result<BTreeMap<String, __private::Case>, String> {
 	let mut cases = BTreeMap::new();
 	for bench in benches {
 		let base = bench.base();
+		if let Some(only) = only
+			&& only != base
+			&& !only
+				.strip_prefix(&base)
+				.is_some_and(|suffix| suffix.starts_with('[') && suffix.ends_with(']'))
+		{
+			continue;
+		}
 		// Empty args, such as a row the host lacks, are no cases.
 		for case in (bench.cases)() {
 			let name = match &case.arg {
@@ -775,9 +800,15 @@ pub mod __private {
 		/// Its name before any argument: the file, the module path within the crate, then
 		/// the function, as CodSpeed's crates name theirs by file, group, and function.
 		pub(crate) fn base(&self) -> String {
+			// `file!()` separates with `\` on Windows, and a name is the same on every host.
+			let file = if cfg!(windows) {
+				std::borrow::Cow::Owned(self.file.replace('\\', "/"))
+			} else {
+				std::borrow::Cow::Borrowed(self.file)
+			};
 			match self.module.split_once("::") {
-				Some((_, path)) => format!("{}::{path}::{}", self.file, self.name),
-				None => format!("{}::{}", self.file, self.name),
+				Some((_, path)) => format!("{file}::{path}::{}", self.name),
+				None => format!("{file}::{}", self.name),
 			}
 		}
 	}
@@ -861,9 +892,11 @@ pub mod __private {
 		pub(crate) heap: Option<crate::Hooks>,
 		/// The heap's net change from the case's setup to its first counted call, when the
 		/// interposer counts.
+		#[cfg(any(unix, windows))]
 		setup: std::cell::Cell<Option<i64>>,
 		/// The threads the process had started as the case's setup began, when the interposer
 		/// counts it.
+		#[cfg(any(unix, windows))]
 		setup_started: std::cell::Cell<Option<u64>>,
 		/// The bytes of the box the harness holds the case's sampler in, which the setup's
 		/// window counts and [`Meter::start`] takes back out.
@@ -881,9 +914,9 @@ pub mod __private {
 		/// Each perf counter's value, when they count.
 		pub counted: Option<Vec<u64>>,
 		/// What the allocation interposer counted, when it counts.
-		#[cfg(unix)]
+		#[cfg(any(unix, windows))]
 		pub allocs: Option<crate::heap::Counted>,
-		#[cfg(not(unix))]
+		#[cfg(not(any(unix, windows)))]
 		pub allocs: Option<std::convert::Infallible>,
 	}
 
@@ -897,7 +930,7 @@ pub mod __private {
 		last_started: Option<u64>,
 		/// How many threads the preload saw start before the current call.
 		started: Option<u64>,
-		#[cfg(all(unix, target_pointer_width = "64"))]
+		#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 		usage: Option<(crate::rusage::Usage, crate::rusage::Usage)>,
 		/// Why a call could not be watched.
 		error: Option<String>,
@@ -913,7 +946,7 @@ pub mod __private {
 			record_usage: bool,
 		) -> Result<Self, String> {
 			let name = CString::new(name).map_err(|_| format!("{name:?} holds a NUL"))?;
-			#[cfg(not(all(unix, target_pointer_width = "64")))]
+			#[cfg(not(all(any(unix, windows), target_pointer_width = "64")))]
 			let _ = record_usage;
 			let watch = watched.then(|| {
 				RefCell::new(Watching {
@@ -921,7 +954,7 @@ pub mod __private {
 					checked: false,
 					last_started: None,
 					started: None,
-					#[cfg(all(unix, target_pointer_width = "64"))]
+					#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 					usage: record_usage.then(Default::default),
 					error: None,
 				})
@@ -930,7 +963,9 @@ pub mod __private {
 				name,
 				counters,
 				heap: None,
+				#[cfg(any(unix, windows))]
 				setup: std::cell::Cell::new(None),
+				#[cfg(any(unix, windows))]
 				setup_started: std::cell::Cell::new(None),
 				boxed: std::cell::Cell::new(0),
 				watch,
@@ -941,7 +976,7 @@ pub mod __private {
 		/// steps, and uncounted call leave, when the interposer counts: every thread's, so another
 		/// one there already, or started before the call, makes it a sample.
 		pub(crate) fn open_setup(&self) {
-			#[cfg(unix)]
+			#[cfg(any(unix, windows))]
 			if let Some(heap) = &self.heap {
 				if let Some(watch) = &self.watch {
 					watch.borrow_mut().look();
@@ -968,7 +1003,7 @@ pub mod __private {
 			}
 			// Last, so nothing the meter does itself, such as listing the process's threads,
 			// counts as the call's.
-			#[cfg(unix)]
+			#[cfg(any(unix, windows))]
 			if let Some(heap) = &self.heap {
 				if self.setup.get().is_none() {
 					self.setup.set(Some(heap.retained() - self.boxed.get()));
@@ -986,7 +1021,7 @@ pub mod __private {
 		/// Stops counting and dumps the count under the case's name.
 		#[inline(always)]
 		pub fn stop(&self) {
-			#[cfg(unix)]
+			#[cfg(any(unix, windows))]
 			if let Some(heap) = &self.heap {
 				heap.stop();
 			}
@@ -1031,9 +1066,9 @@ pub mod __private {
 			if let Some(err) = watch.error {
 				return Err(err);
 			}
-			#[cfg(all(unix, target_pointer_width = "64"))]
+			#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 			let usage = watch.usage.map(|(_, used)| used.fields());
-			#[cfg(not(all(unix, target_pointer_width = "64")))]
+			#[cfg(not(all(any(unix, windows), target_pointer_width = "64")))]
 			let usage = None;
 			// A threaded case's counters of the calling thread alone missed the other threads, so
 			// swole discards them, and a failed read of them must not cost the case its times;
@@ -1046,7 +1081,7 @@ pub mod __private {
 				.transpose()?;
 			#[cfg(not(target_os = "linux"))]
 			let counted = self.counters.map(|counters| match counters {});
-			#[cfg(unix)]
+			#[cfg(any(unix, windows))]
 			let allocs = self
 				.heap
 				.map(|heap| {
@@ -1054,7 +1089,7 @@ pub mod __private {
 					Ok::<_, &str>(heap.read(setup))
 				})
 				.transpose()?;
-			#[cfg(not(unix))]
+			#[cfg(not(any(unix, windows)))]
 			let allocs = self.heap.map(|heap| match heap {});
 			Ok(Watched {
 				threaded: Some(watch.threaded),
@@ -1067,11 +1102,12 @@ pub mod __private {
 
 	impl Watching {
 		/// Checks `/proc/self/task` once initially, and again only when no preload is active or
-		/// when `swole_threads_started()` changed since the last scan.
+		/// when `swole_threads_started()` changed since the last scan; on Windows, every time,
+		/// since the loader starts threads of its own that no library is told of.
 		#[inline(always)]
 		fn check_threads(&mut self) -> Option<u64> {
 			let now = crate::started();
-			if !self.checked || now.is_none() || now != self.last_started {
+			if !self.checked || now.is_none() || now != self.last_started || cfg!(windows) {
 				self.look();
 				self.checked = true;
 				self.last_started = now;
@@ -1082,7 +1118,7 @@ pub mod __private {
 		/// Before a counted call: whether another thread is there already, and what was used so far.
 		fn before(&mut self) {
 			self.started = self.check_threads();
-			#[cfg(all(unix, target_pointer_width = "64"))]
+			#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 			if let Some((start, _)) = &mut self.usage {
 				*start = crate::rusage::Usage::now();
 			}
@@ -1090,7 +1126,7 @@ pub mod __private {
 
 		/// After a counted call: what it used, and whether another thread is there, or was started and is gone.
 		fn after(&mut self) {
-			#[cfg(all(unix, target_pointer_width = "64"))]
+			#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 			if let Some((start, used)) = &mut self.usage {
 				crate::rusage::Usage::now().add_since(*start, used);
 			}
@@ -1642,7 +1678,7 @@ mod tests {
 				cases: || each(["16", "1024"], |_| (None, nothing)),
 			},
 		];
-		let cases = cases(&benches).unwrap();
+		let cases = cases(&benches, None).unwrap();
 		let names: Vec<&str> = cases.keys().map(String::as_str).collect();
 		assert_eq!(
 			names,
@@ -1655,6 +1691,16 @@ mod tests {
 		);
 	}
 
+	#[cfg(windows)]
+	#[test]
+	fn names_a_windows_file_with_forward_slashes() {
+		let bench = Bench {
+			file: "benches\\a.rs",
+			..bench("a", "f")
+		};
+		assert_eq!(bench.base(), "benches/a.rs::f");
+	}
+
 	#[test]
 	fn refuses_two_cases_of_one_name_and_args_of_none() {
 		let twice = [Bench {
@@ -1664,8 +1710,14 @@ mod tests {
 			cases: || each([1, 1], |_| (None, nothing)),
 		}];
 		assert_eq!(
-			cases(&twice).err().unwrap(),
+			cases(&twice, None).err().unwrap(),
 			"two benchmarks are named benches/a.rs::f[1]"
+		);
+		// Two registrations of the same function both match a selected case.
+		let registrations = [bench("a", "f"), bench("a", "f")];
+		assert_eq!(
+			cases(&registrations, Some("benches/a.rs::f")).err().unwrap(),
+			"two benchmarks are named benches/a.rs::f"
 		);
 		let lines = [Bench {
 			file: "benches/a.rs",
@@ -1673,14 +1725,14 @@ mod tests {
 			name: "f",
 			cases: || each(["a\nb"], |_| (None, nothing)),
 		}];
-		assert!(cases(&lines).err().unwrap().contains("control character"));
+		assert!(cases(&lines, None).err().unwrap().contains("control character"));
 		let empty = [Bench {
 			file: "benches/a.rs",
 			module: "a",
 			name: "f",
 			cases: || each(Vec::<u8>::new(), |_| (None, nothing)),
 		}];
-		assert!(cases(&empty).unwrap().is_empty());
+		assert!(cases(&empty, None).unwrap().is_empty());
 		// A count each call processes must be positive and fit a u64.
 		let nothing_processed = [Bench {
 			file: "benches/a.rs",
@@ -1689,11 +1741,11 @@ mod tests {
 			cases: || each([0, -1, 2], |n| (Some(__private::bytes(n)), nothing)),
 		}];
 		assert_eq!(
-			cases(&nothing_processed).err().unwrap(),
+			cases(&nothing_processed, None).err().unwrap(),
 			"benches/a.rs::f[0]: its bytes is not a positive count, which each call must process"
 		);
 		// A target whose benchmarks are all compiled out, such as on another OS, lists none.
-		assert!(cases(&[]).unwrap().is_empty());
+		assert!(cases(&[], None).unwrap().is_empty());
 	}
 
 	#[test]
@@ -1877,16 +1929,25 @@ mod tests {
 			.lines()
 			.filter(|line| !line.is_empty() && !line.starts_with(RECORDED))
 			.collect();
-		#[cfg(all(unix, target_pointer_width = "64"))]
+		#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 		{
 			// What the process used over each sample comes before its line; a benchmark's own timer
 			// covers less than the sample, so no wall clock comes with it.
 			assert_eq!(lines.len(), 4, "{out}");
 			assert_eq!([lines[1], lines[3]], ["swole sample 10", "swole sample 40"]);
 			for usage in [lines[0], lines[2]] {
-				let fields = usage.strip_prefix(RUSAGE).unwrap().split(' ');
-				let fields: Vec<u64> = fields.map(|n| n.parse().unwrap()).collect();
-				assert_eq!(fields.len(), 7, "{usage}");
+				let fields = usage.strip_prefix(RUSAGE).unwrap();
+				#[cfg(windows)]
+				let fields = fields.strip_prefix("windows ").unwrap();
+				// Minor faults, the fourth of Unix's seven, are `-` where macOS's count fell.
+				let fields: Vec<&str> = fields.split(' ').collect();
+				for (i, field) in fields.iter().enumerate() {
+					assert!(
+						field.parse::<u64>().is_ok() || (cfg!(unix) && i == 3 && *field == "-"),
+						"{usage}"
+					);
+				}
+				assert_eq!(fields.len(), if cfg!(windows) { 5 } else { 7 }, "{usage}");
 			}
 			// One clock around the whole sample says over how long.
 			let mut out = Vec::new();
@@ -1909,7 +1970,7 @@ mod tests {
 			let wall: u64 = lines[1].strip_prefix(WALL).unwrap().parse().unwrap();
 			assert!(wall > 0, "{out}");
 		}
-		#[cfg(not(all(unix, target_pointer_width = "64")))]
+		#[cfg(not(all(any(unix, windows), target_pointer_width = "64")))]
 		assert_eq!(lines, ["swole sample 10", "swole sample 40"]);
 		for bad in ["0\n", "x\n", " 1\n"] {
 			let err = serve("a", nothing(), String::new(), bad.as_bytes(), Vec::new(), false).unwrap_err();
@@ -1958,6 +2019,23 @@ mod tests {
 				.unwrap()
 				.contains("swole recorded 5 test_turns a")
 		);
+	}
+
+	#[test]
+	fn a_counter_can_overflow_across_calls_in_one_sample() {
+		static TOTAL: Counter = Counter::new("test_sample_total");
+		let _serial = serial();
+		let mut sampler = kept((), |_: &mut ()| TOTAL.add(1 << 63), None, None);
+		// Keeping the sampler through calibration must still give each sample its own total.
+		for _ in 0..2 {
+			time_sample(sampler.as_mut(), 1);
+			recorded::check().unwrap();
+		}
+		let mut out = Vec::new();
+		let err = serve("a", sampler, String::new(), "2\n".as_bytes(), &mut out, false);
+		recorded::forgive();
+		assert_eq!(err.unwrap_err(), "a: the swole::Counter test_sample_total overflowed");
+		assert!(out.is_empty(), "a failed sample must emit no count");
 	}
 
 	#[test]

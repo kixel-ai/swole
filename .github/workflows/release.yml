@@ -34,8 +34,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Crabx's dry run builds this commit's binaries on every target binaries.yml publishes, so a
+  # version whose binaries fail to build never reaches crates.io, where it can't be replaced. A
+  # release PR's commit that `just release` replays later is built only once published.
+  check:
+    if: github.repository_owner == 'kixel-ai' && github.ref == 'refs/heads/main'
+    uses: kixel-ai/crabx/.github/workflows/crabx-dry-run.yml@eaa6420d4ab136af922ef5b8e9cd6f7a367ba756 # pipeline-v1.3.0
+
   release:
     name: Plz
+    needs: check
     runs-on: ubuntu-24.04
     if: github.repository_owner == 'kixel-ai' && github.ref == 'refs/heads/main'
     # Holds the GitHub App key and is what crates.io trusts; only main may deploy to it.
@@ -48,7 +56,7 @@ jobs:
       # A GitHub App token, so release-plz can push the release branch and tags and open its PR, with
       # the repository's GITHUB_TOKEN kept read-only.
       - name: Generate GitHub token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         id: generate-token
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}

@@ -11,7 +11,7 @@ categories = ["development-tools::profiling"]
 [dependencies]
 inventory = "0.3.25"
 # Pinned exactly: the attribute expands to the harness's private items, which no semver covers.
-swole-macros = { version = "=0.1.0", path = "../swole-macros" }
+swole-macros = { version = "=0.1.2", path = "../swole-macros" }
 
 [[bench]]
 name = "fixture"

@@ -1,6 +1,7 @@
-//! Builds preload.rs, the library swole preloads into every counted process, and on macOS
-//! interpose.rs, the one it inserts into an allocation pass, which swole embeds: each is a cdylib,
-//! which Cargo cannot build as a dependency of a binary.
+//! Builds preload.rs, the library swole preloads into every counted process, on macOS
+//! interpose.rs, the one it inserts into an allocation pass, and on Windows inject.rs, the one it
+//! injects into one, which swole embeds: each is a cdylib, which Cargo cannot build as a dependency
+//! of a binary.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -19,11 +20,20 @@ const LIBRARIES: [(&str, &[&str]); 5] = [
 
 fn main() {
 	println!("cargo::rustc-check-cfg=cfg(swole_supported)");
-	for source in ["preload.rs", "allocs.rs", "trace.rs", "interpose.rs", "mapped_libc.rs"] {
+	for source in [
+		"preload.rs",
+		"allocs.rs",
+		"trace.rs",
+		"stat.rs",
+		"test_shim.rs",
+		"interpose.rs",
+		"inject.rs",
+		"mapped_libc.rs",
+	] {
 		println!("cargo::rerun-if-changed={source}");
 	}
-	let target = std::env::var("TARGET").expect("Cargo sets TARGET");
 	let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+	let target = std::env::var("TARGET").expect("Cargo sets TARGET");
 	let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
 	let build = |name: &str, source: &str, args: &[&str]| {
 		let output = Command::new(&rustc)
@@ -57,6 +67,18 @@ fn main() {
 		}
 	};
 	let empty = |name: &str| std::fs::write(out.join(name), []).expect("OUT_DIR is writable");
+	if matches!(
+		target.as_str(),
+		"x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"
+	) {
+		build(
+			"test-preload.so",
+			"preload.rs",
+			&["-Clinker=rust-lld", "-Clinker-flavor=ld.lld", "--cfg=test_shim"],
+		);
+	} else {
+		empty("test-preload.so");
+	}
 	match target.as_str() {
 		"x86_64-unknown-linux-gnu" => {
 			for (name, cfgs) in LIBRARIES {
@@ -67,6 +89,8 @@ fn main() {
 				build(name, "preload.rs", &args);
 			}
 		}
+		// macOS has `bench` alone, whose allocation pass inserts the interposer, which counts
+		// threads too.
 		target if target.ends_with("-apple-darwin") => {
 			for (name, _) in LIBRARIES {
 				if name != "heap-threads.so" {
@@ -75,6 +99,30 @@ fn main() {
 			}
 			build(LIBRARIES[3].0, "interpose.rs", &[]);
 		}
+		// Windows has `bench` alone too, whose allocation pass injects a library that counts
+		// threads too. Linked by the toolchain's lld, with `raw-dylib` imports and no C runtime, so
+		// it builds wherever the target's standard library is, as Linux's cross-clippy needs; and
+		// reproducibly, since its hash names the allocation series.
+		"x86_64-pc-windows-msvc" => {
+			for (name, _) in LIBRARIES {
+				if name != "heap-threads.so" {
+					empty(name);
+				}
+			}
+			build(
+				LIBRARIES[3].0,
+				"inject.rs",
+				&[
+					"-Clinker=rust-lld",
+					"-Clinker-flavor=lld-link",
+					"-Cdebuginfo=0",
+					"-Clink-arg=/ENTRY:DllMain",
+					"-Clink-arg=/NODEFAULTLIB",
+					"-Clink-arg=/DEBUG:NONE",
+					"-Clink-arg=/Brepro",
+				],
+			);
+		}
 		// `test` and wall-clock `bench` can run without a preload. `quick` requires
 		// rdpmc and `sim` requires the x86_64 CPU fingerprint.
 		"aarch64-unknown-linux-gnu" => {
@@ -82,6 +130,8 @@ fn main() {
 				empty(name);
 			}
 		}
+		// Every other target leaves swole_supported unset, so the binaries fail with their own
+		// compile_error!, which crabx's pipeline reads as the target ruled out.
 		_ => return,
 	}
 	println!("cargo::rustc-cfg=swole_supported");

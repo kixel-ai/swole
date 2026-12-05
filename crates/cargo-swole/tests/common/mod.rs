@@ -7,8 +7,13 @@ use std::path::{Path, PathBuf};
 /// the checkout. Names are unique across every test binary, so no test removes another's.
 pub struct Scratch(PathBuf);
 
+/// Cargo supplies a build-time directory. A sandbox supplies its writable directory at launch.
+pub fn tmpdir() -> PathBuf {
+	std::env::var_os("CARGO_TARGET_TMPDIR").map_or_else(|| env!("CARGO_TARGET_TMPDIR").into(), PathBuf::from)
+}
+
 pub fn scratch(name: &str) -> Scratch {
-	let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+	let dir = tmpdir().join(name);
 	let _ = std::fs::remove_dir_all(&dir);
 	std::fs::create_dir_all(&dir).unwrap();
 	Scratch(dir)
@@ -40,4 +45,21 @@ impl Drop for Scratch {
 			let _ = std::fs::remove_dir_all(&self.0);
 		}
 	}
+}
+
+/// Writes an executable script at `path` from a child process, so this process never holds a
+/// writable descriptor to it: a process another test thread forks meanwhile would keep one until
+/// it execs, and running the script then fails with `ETXTBSY`.
+#[cfg(unix)]
+#[allow(dead_code, reason = "not every test binary writes a script")]
+pub fn script(path: &Path, text: &str) {
+	use std::io::Write;
+	let mut child = std::process::Command::new("sh")
+		.args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+		.arg(path)
+		.stdin(std::process::Stdio::piped())
+		.spawn()
+		.unwrap();
+	child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+	assert!(child.wait().unwrap().success(), "cannot write {}", path.display());
 }

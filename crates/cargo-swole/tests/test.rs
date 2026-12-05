@@ -1,6 +1,15 @@
 //! `swole test` end to end, on a fixture workspace whose tests hang, crash, fail, and leak state.
 
+#![cfg(unix)]
+
 mod common;
+#[cfg(all(
+	target_os = "linux",
+	target_env = "gnu",
+	any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[path = "common/mbx.rs"]
+mod mbx;
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -174,17 +183,28 @@ fn fixture(name: &str, extra: &str) -> Scratch {
 
 /// `swole test` in `dir` with `args`, outside any mbx reservation.
 fn swole(dir: &Path, args: &[&str]) -> Command {
-	installed(Path::new(env!("CARGO_BIN_EXE_swole")), dir, args)
+	// These fixtures intentionally inherit failure switches, write a PID file outside TMPDIR
+	// and sleep against a real watchdog.
+	let mut flags = vec!["--no-sandbox", "--real-time"];
+	flags.extend(args);
+	installed(Path::new(env!("CARGO_BIN_EXE_swole")), dir, &flags)
 }
 
-/// `swole test` run from `program`, a copy of swole.
+/// `swole test` run from `program`, a copy of swole, with a test cache of the fixture's own and
+/// no remote one.
 fn installed(program: &Path, dir: &Path, args: &[&str]) -> Command {
-	let mut command = Command::new(program);
+	isolated(Command::new(program), dir, args)
+}
+
+/// `command`, which runs swole, running `swole test` in `dir` with `args`, as [`installed`] does.
+fn isolated(mut command: Command, dir: &Path, args: &[&str]) -> Command {
 	command
 		.arg("test")
 		.args(args)
 		.current_dir(dir)
 		.env("MBX_SCHED_DISABLE", "1")
+		.env("XDG_CACHE_HOME", dir.join("target/swole-cache"))
+		.env("MBX_REMOTE_URL", "")
 		.env_remove("CARGO_TARGET_DIR");
 	command
 }
@@ -430,16 +450,15 @@ fn lints_before_testing() {
 #[test]
 fn chains_the_configured_runner_and_signals_through_it() {
 	let dir = fixture("swole-test-runner", "");
-	let log = dir.join("runner.log");
+	let logs = dir.join("runner-logs");
+	std::fs::create_dir_all(&logs).unwrap();
 	let runner = dir.join("runner.sh");
-	// A runner that passes SIGTERM on, as `simctl spawn` does.
-	std::fs::write(
+	// A runner that passes SIGTERM on, as `simctl spawn` does. Each launch logs to its own file,
+	// since launches run at once and a long PATH is no atomic append.
+	common::script(
 		&runner,
-		"#!/bin/sh\necho \"launch $*\" >> \"$FX_LOG\"\necho \"path $PATH\" >> \"$FX_LOG\"\n\"$@\" &\nchild=$!\ntrap 'echo TERM >> \"$FX_LOG\"; kill -TERM $child' TERM\nwait $child\nstatus=$?\nwait $child 2>/dev/null\nexit $status\n",
-	)
-	.unwrap();
-	use std::os::unix::fs::PermissionsExt;
-	std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+		"#!/bin/sh\nFX_LOG=\"$FX_LOG/$$\"\necho \"launch $*\" >> \"$FX_LOG\"\necho \"path $PATH\" >> \"$FX_LOG\"\n\"$@\" &\nchild=$!\ntrap 'echo TERM >> \"$FX_LOG\"; kill -TERM $child' TERM\nwait $child\nstatus=$?\nwait $child 2>/dev/null\nexit $status\n",
+	);
 	let rustc = Command::new("rustc").arg("-vV").output().unwrap();
 	let host = String::from_utf8(rustc.stdout).unwrap();
 	let host = host.lines().find_map(|line| line.strip_prefix("host: ")).unwrap();
@@ -464,7 +483,7 @@ fn chains_the_configured_runner_and_signals_through_it() {
 		&dir.join("src"),
 		&["--timeout", "2s", "a_passes", "b_hangs"],
 	)
-	.env("FX_LOG", &log)
+	.env("FX_LOG", &logs)
 	.env("FX_PIDS", dir.join("pids"))
 	.output()
 	.unwrap();
@@ -472,7 +491,10 @@ fn chains_the_configured_runner_and_signals_through_it() {
 	assert!(!out.status.success(), "{text}");
 	assert!(failure(&text, "tests::b_hangs").contains("ran past 2s"), "{text}");
 	assert!(text.contains("1 passed, 1 failed"), "{text}");
-	let log = std::fs::read_to_string(&log).unwrap();
+	let log: String = std::fs::read_dir(&logs)
+		.unwrap()
+		.map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+		.collect();
 	assert!(log.contains(" --list --format terse\n"), "{log}");
 	assert!(
 		log.contains(" --test-threads=1 --format=pretty --color=never --exact tests::a_passes\n"),
@@ -491,14 +513,11 @@ fn runs_each_binary_through_cross_with_init() {
 	// cross runs Cargo in a container; this one runs it here, recording what it was given.
 	let bin = dir.join("bin");
 	std::fs::create_dir_all(&bin).unwrap();
-	std::fs::write(
-		bin.join("cross"),
+	common::script(
+		&bin.join("cross"),
 		// Its build reports each manifest under `/project`, where cross 0.2.5 mounts the workspace.
 		"#!/usr/bin/env bash\nset -o pipefail\necho \"opts=[$CROSS_CONTAINER_OPTS] $*\" >> \"$FX_LOG\"\ncase \" $* \" in\n*\" --no-run \"*) cargo \"$@\" | sed \"s#\\\"manifest_path\\\":\\\"$(pwd -P)#\\\"manifest_path\\\":\\\"/project#g\" ;;\n*) exec cargo \"$@\" ;;\nesac\n",
-	)
-	.unwrap();
-	use std::os::unix::fs::PermissionsExt;
-	std::fs::set_permissions(bin.join("cross"), std::fs::Permissions::from_mode(0o755)).unwrap();
+	);
 	let rustc = Command::new("rustc").arg("-vV").output().unwrap();
 	let host = String::from_utf8(rustc.stdout).unwrap();
 	let host = host
@@ -538,4 +557,881 @@ fn runs_each_binary_through_cross_with_init() {
 		runs.lines().all(|line| line.starts_with("opts=[--init] test ")),
 		"{log}"
 	);
+}
+
+#[test]
+fn shuffles_batch_membership_and_supported_libtest_order_by_seed() {
+	let mut source = String::from(
+		r#"
+#[cfg(test)]
+mod order {
+	fn record(name: &str) {
+		use std::io::Write;
+		let path = std::env::var_os("FX_ORDER").unwrap();
+		let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+		file.write_all(format!("{} {name}\n", std::process::id()).as_bytes()).unwrap();
+	}
+"#,
+	);
+	for name in 'a'..='h' {
+		source.push_str(&format!("#[test] fn {name}() {{ record(\"{name}\"); }}\n"));
+	}
+	source.push('}');
+	let dir = fixture("swole-test-shuffle", &source);
+	let log = dir.join("order");
+	let run = |seed: &str, jobs: &str, unstable: bool| {
+		std::fs::write(&log, "").unwrap();
+		let mut cmd = swole(&dir, &["--no-clippy", "--jobs", jobs, "--shuffle", seed, "order::"]);
+		cmd.env("FX_ORDER", &log).env_remove("RUSTC_BOOTSTRAP");
+		if unstable {
+			// libtest's runtime switch permits the same -Z flags as the nightly compiler.
+			cmd.env("RUSTC_BOOTSTRAP", "1");
+		}
+		let out = cmd.output().unwrap();
+		assert!(out.status.success(), "{}", text(&out));
+		let mut groups = std::collections::BTreeMap::<String, String>::new();
+		for line in std::fs::read_to_string(&log).unwrap().lines() {
+			let (pid, name) = line.split_once(' ').unwrap();
+			groups.entry(pid.to_owned()).or_default().push_str(name);
+		}
+		let mut groups: Vec<_> = groups.into_values().collect();
+		groups.sort();
+		groups
+	};
+	let first = run("7", "2", false);
+	assert_eq!(first.len(), 2);
+	assert_eq!(first, run("7", "2", false));
+	assert_ne!(first, run("8", "2", false));
+	let one = run("7", "1", true);
+	assert_eq!(one, run("7", "1", true));
+	assert_ne!(one, run("8", "1", true));
+}
+
+#[cfg(all(
+	target_os = "linux",
+	target_env = "gnu",
+	any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod native {
+	use super::*;
+
+	fn strict(dir: &Path, args: &[&str]) -> Command {
+		installed(Path::new(env!("CARGO_BIN_EXE_swole")), dir, args)
+	}
+
+	/// A host that blocks unprivileged user namespaces, which the sandbox needs, still runs tests
+	/// through a configured runner, which needs none.
+	#[test]
+	fn runs_through_a_runner_where_user_namespaces_are_blocked() {
+		let dir = fixture("swole-test-no-userns", "");
+		std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+		std::fs::write(
+			dir.join(".cargo/config.toml"),
+			"[target.'cfg(all())']\nrunner = \"./runner.sh\"\n",
+		)
+		.unwrap();
+		// swole runs as root of a user namespace of its own, which then allows none below it, unless
+		// the host already blocks user namespaces or can't set that limit, where it runs directly.
+		let block = "echo 0 > /proc/sys/user/max_user_namespaces";
+		let blockable = Command::new("unshare")
+			.args(["--user", "--map-root-user", "sh", "-c", block])
+			.output()
+			.unwrap()
+			.status
+			.success();
+		// The shell writes the runner, so no write descriptor of it is open here for another test's
+		// fork to inherit, which would fail its exec with ETXTBSY.
+		let script = format!(
+			"printf '#!/bin/sh\\nexec \"$@\"\\n' > runner.sh && chmod 755 runner.sh && {} && exec \"$@\"",
+			if blockable { block } else { "true" }
+		);
+		let mut command = if blockable {
+			let mut unshare = Command::new("unshare");
+			unshare.args(["--user", "--map-root-user", "sh"]);
+			unshare
+		} else {
+			Command::new("sh")
+		};
+		command.args(["-c", &script, "sh", env!("CARGO_BIN_EXE_swole")]);
+		let out = isolated(command, &dir, &["--no-clippy", "a_passes"]).output().unwrap();
+		let text = text(&out);
+		assert!(out.status.success() && text.contains("1 passed"), "{text}");
+	}
+
+	#[test]
+	fn rejects_expired_waits_and_allows_ready_io_and_paused_time() {
+		let dir = fixture(
+			"swole-test-clock",
+			r#"
+#[cfg(test)]
+mod clock {
+	use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+	const MS: Duration = Duration::from_millis(1);
+
+	#[test]
+	fn native_sleep() { std::thread::sleep(MS); }
+
+	#[tokio::test]
+	async fn async_sleep() { tokio::time::sleep(MS).await; }
+
+	#[tokio::test(start_paused = true)]
+	async fn paused() { tokio::time::sleep(Duration::from_secs(3600)).await; }
+
+	#[tokio::test]
+	async fn ready_io() {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		tokio::time::timeout(Duration::from_secs(5), async {
+			let (client, server) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+			client.unwrap();
+			server.unwrap();
+		}).await.unwrap();
+	}
+
+	#[test]
+	fn random_clock() {
+		let mut bytes = [0_u8; 8];
+		assert_eq!(unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) }, 0);
+		let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+		assert_eq!(since.as_secs(), 1767225600);
+		let a = Instant::now();
+		let b = Instant::now();
+		let step = b.duration_since(a).as_nanos();
+		assert!(step > 0);
+		if let Some(path) = std::env::var_os("FX_SAMPLE") {
+			std::fs::write(path, format!("{bytes:?} {step}")).unwrap();
+		}
+	}
+
+	#[test]
+	fn random_batch_a() { batch_sample("a"); }
+	#[test]
+	fn random_batch_b() { batch_sample("b"); }
+	fn batch_sample(name: &str) {
+		if let Some(dir) = std::env::var_os("FX_BATCH_SAMPLES") {
+			let mut word = 0_u64;
+			assert_eq!(unsafe { libc::getentropy((&mut word as *mut u64).cast(), 8) }, 0);
+			std::fs::write(std::path::Path::new(&dir).join(name), word.to_le_bytes()).unwrap();
+		}
+	}
+
+	#[test]
+	fn expired_poll() {
+		unsafe { libc::poll(std::ptr::null_mut(), 0, 1); }
+	}
+
+	#[test]
+	fn expired_epoll_mask() {
+		unsafe {
+			let fd = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+			assert!(fd >= 0);
+			let mut event: libc::epoll_event = std::mem::zeroed();
+			libc::epoll_pwait(fd, &mut event, 1, 1, std::ptr::null());
+		}
+	}
+
+	#[test]
+	fn clock_sleep() {
+		let span = libc::timespec { tv_sec: 0, tv_nsec: 1_000_000 };
+		unsafe { libc::clock_nanosleep(libc::CLOCK_MONOTONIC, 0, &span, std::ptr::null_mut()); }
+	}
+
+	#[test]
+	fn past_sleep() {
+		let at = libc::timespec { tv_sec: 1, tv_nsec: 0 };
+		assert_eq!(unsafe { libc::clock_nanosleep(libc::CLOCK_MONOTONIC, libc::TIMER_ABSTIME, &at, std::ptr::null_mut()) }, 0);
+	}
+
+	#[test]
+	fn expired_semaphore() {
+		unsafe {
+			let mut sem = std::mem::zeroed();
+			assert_eq!(libc::sem_init(&mut sem, 0, 0), 0);
+			let mut at = std::mem::zeroed();
+			assert_eq!(libc::clock_gettime(libc::CLOCK_REALTIME, &mut at), 0);
+			libc::sem_timedwait(&mut sem, &at);
+		}
+	}
+
+	#[test]
+	fn expired_clockwait() {
+		unsafe extern "C" {
+			fn pthread_cond_clockwait(cond: *mut libc::pthread_cond_t, mutex: *mut libc::pthread_mutex_t,
+				clock: libc::clockid_t, at: *const libc::timespec) -> i32;
+		}
+		unsafe {
+			let mut cond = libc::PTHREAD_COND_INITIALIZER;
+			let mut mutex = libc::PTHREAD_MUTEX_INITIALIZER;
+			libc::pthread_mutex_lock(&mut mutex);
+			let mut at: libc::timespec = std::mem::zeroed();
+			libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut at);
+			pthread_cond_clockwait(&mut cond, &mut mutex, libc::CLOCK_MONOTONIC, &at);
+		}
+	}
+
+	#[test]
+	fn expired_futex() {
+		let value = 0_i32;
+		let span = libc::timespec { tv_sec: 0, tv_nsec: 1_000_000 };
+		unsafe { libc::syscall(libc::SYS_futex, &value, libc::FUTEX_WAIT, 0, &span, 0, 0); }
+	}
+
+	#[test]
+	fn armed_timerfd() {
+		unsafe {
+			let fd = libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_CLOEXEC);
+			assert!(fd >= 0);
+			let mut timer: libc::itimerspec = std::mem::zeroed();
+			assert_eq!(libc::timerfd_settime(fd, 0, &timer, std::ptr::null_mut()), 0);
+			timer.it_value.tv_nsec = 1_000_000;
+			libc::timerfd_settime(fd, 0, &timer, std::ptr::null_mut());
+		}
+	}
+
+	#[test]
+	fn armed_timer() {
+		unsafe {
+			let mut id: libc::timer_t = std::ptr::null_mut();
+			assert_eq!(libc::timer_create(libc::CLOCK_MONOTONIC, std::ptr::null_mut(), &mut id), 0);
+			let mut timer: libc::itimerspec = std::mem::zeroed();
+			timer.it_value.tv_sec = 100;
+			libc::timer_settime(id, 0, &timer, std::ptr::null_mut());
+		}
+	}
+
+	#[test]
+	fn expired_cond() {
+		unsafe {
+			let mut cond = libc::PTHREAD_COND_INITIALIZER;
+			let mut mutex = libc::PTHREAD_MUTEX_INITIALIZER;
+			libc::pthread_mutex_lock(&mut mutex);
+			let mut at: libc::timespec = std::mem::zeroed();
+			libc::clock_gettime(libc::CLOCK_REALTIME, &mut at);
+			libc::pthread_cond_timedwait(&mut cond, &mut mutex, &at);
+		}
+	}
+}
+"#,
+		);
+		std::fs::write(dir.join("Cargo.toml"), format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\ntokio = {{ version = \"=1.54.1\", features = [\"rt\", \"macros\", \"net\", \"time\", \"test-util\"] }}\n")).unwrap();
+		let out = strict(&dir, &["--no-clippy", "--no-sandbox", "--jobs", "1", "clock::"])
+			.output()
+			.unwrap();
+		let report = text(&out);
+		assert!(!out.status.success(), "{report}");
+		for (name, call) in [
+			("native_sleep", "nanosleep"),
+			("async_sleep", "epoll_"),
+			("expired_poll", "poll"),
+			("expired_futex", "SYS_FUTEX"),
+			("armed_timerfd", "timerfd_settime"),
+			("armed_timer", "timer_settime"),
+			("expired_cond", "pthread_cond_timedwait"),
+			("expired_clockwait", "pthread_cond_clockwait"),
+			("expired_epoll_mask", "epoll_pwait"),
+			("clock_sleep", "clock_nanosleep"),
+			("expired_semaphore", "sem_timedwait"),
+		] {
+			let result = failure(&report, &format!("clock::{name}"));
+			assert!(result.contains(call) && result.contains("--real-time"), "{result}");
+		}
+		assert!(report.contains("6 passed, 11 failed"), "{report}");
+		let out = strict(
+			&dir,
+			&[
+				"--no-clippy",
+				"--no-sandbox",
+				"--real-time",
+				"native_sleep",
+				"async_sleep",
+			],
+		)
+		.output()
+		.unwrap();
+		assert!(
+			out.status.success() && text(&out).contains("2 passed"),
+			"{}",
+			text(&out)
+		);
+		let sample = |warp: bool, seed: &str| {
+			let path = dir.join("sample");
+			let mut args = vec!["--no-clippy", "--no-sandbox", "--shuffle", seed, "random_clock"];
+			if warp {
+				args.push("--time-warp");
+			}
+			let out = strict(&dir, &args).env("FX_SAMPLE", &path).output().unwrap();
+			assert!(out.status.success(), "{}", text(&out));
+			std::fs::read_to_string(path).unwrap()
+		};
+		let batches = strict(&dir, &["--no-clippy", "--no-sandbox", "--jobs", "2", "random_batch"])
+			.env("FX_BATCH_SAMPLES", &*dir)
+			.output()
+			.unwrap();
+		assert!(batches.status.success(), "{}", text(&batches));
+		assert_ne!(
+			std::fs::read(dir.join("a")).unwrap(),
+			std::fs::read(dir.join("b")).unwrap()
+		);
+		let fixed = sample(false, "7");
+		assert!(fixed.ends_with(" 1000"), "{fixed}");
+		let warped = sample(true, "7");
+		assert_eq!(warped, sample(true, "7"));
+		assert_ne!(warped, sample(true, "8"));
+		assert_eq!(fixed.rsplit_once(' ').unwrap().0, warped.rsplit_once(' ').unwrap().0);
+	}
+
+	#[test]
+	fn detects_an_expired_wait_that_also_submits_io() {
+		let dir = fixture("swole-test-ring", include_str!("test/ring.rs.in"));
+		std::fs::write(
+			dir.join("Cargo.toml"),
+			format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\nio-uring = \"=0.7.17\"\n"),
+		)
+		.unwrap();
+		let out = strict(&dir, &["--no-clippy", "--no-sandbox", "ring::"])
+			.output()
+			.unwrap();
+		let report = text(&out);
+		if dir.join("ring-unavailable").exists() {
+			assert!(out.status.success() && report.contains("3 passed"), "{report}");
+		} else {
+			assert!(
+				!out.status.success() && report.contains("2 passed, 1 failed"),
+				"{report}"
+			);
+			assert!(
+				failure(&report, "ring::expired").contains("io_uring_enter waited on real time"),
+				"{report}"
+			);
+		}
+	}
+
+	#[test]
+	fn isolates_the_network_files_and_environment_of_each_batch() {
+		let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let port = holder.local_addr().unwrap().port();
+		let dir = fixture(
+			"swole-test-isolation",
+			&format!(
+				r#"
+#[cfg(test)]
+mod isolation {{
+	fn isolated() {{
+		use std::net::{{TcpListener, TcpStream}};
+		let _private = TcpListener::bind(("localhost", {port})).unwrap();
+		std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap();
+		assert!(std::fs::read_dir("/proc/self/fd").unwrap().next().is_some());
+		assert_eq!(TcpStream::connect("192.0.2.1:1").unwrap_err().raw_os_error(), Some(101));
+		assert!(std::env::var_os("FX_HOST_ONLY").is_none());
+		assert_eq!(std::env::var("FX_CAPTURED").unwrap(), "cargo");
+		assert_eq!(std::fs::read_to_string("fixture").unwrap(), "read only");
+		use std::os::unix::fs::PermissionsExt;
+		let denied = |result: std::io::Result<()>| assert!(matches!(result.unwrap_err().raw_os_error(), Some(13 | 30)));
+		denied(std::fs::write("fixture", "changed"));
+		denied(std::fs::set_permissions("fixture", std::fs::Permissions::from_mode(0o600)));
+		denied(std::fs::File::open("fixture").unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH));
+		let tmp = std::env::temp_dir();
+		let writable = std::fs::File::create_new(tmp.join("batch-private")).unwrap();
+		writable.set_permissions(std::fs::Permissions::from_mode(0o600)).unwrap();
+		writable.set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+		assert_eq!(tmp, std::path::PathBuf::from(std::env::var_os("CARGO_TARGET_TMPDIR").unwrap()));
+	}}
+	#[test] fn first() {{ isolated(); }}
+	#[test] fn second() {{ isolated(); }}
+}}
+"#
+			),
+		);
+		std::fs::write(dir.join("fixture"), "read only").unwrap();
+		let before = std::fs::metadata(dir.join("fixture")).unwrap();
+		std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+		std::fs::write(dir.join(".cargo/config.toml"), "[env]\nFX_CAPTURED = \"cargo\"\n").unwrap();
+		let out = strict(&dir, &["--no-clippy", "--jobs", "2", "isolation::"])
+			.env("FX_HOST_ONLY", "private")
+			.output()
+			.unwrap();
+		let report = text(&out);
+		// On a distribution that restricts unprivileged user namespaces, verify fail-closed
+		// against an independent probe of the kernel, including UID mapping.
+		if report.contains("cannot set up the test namespaces") {
+			let probe = Command::new("unshare")
+				.args(["--user", "--map-current-user", "--net", "--ipc", "--mount", "true"])
+				.output()
+				.unwrap();
+			assert!(!probe.status.success(), "namespace probe succeeded: {report}");
+			assert!(!out.status.success() && report.contains("--no-sandbox"), "{report}");
+		} else if report.contains("cannot restrict the test filesystem") {
+			// LANDLOCK_CREATE_RULESET_VERSION queries the highest ABI without installing a policy.
+			let abi = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0usize, 1u32) };
+			assert!(
+				abi < 3 && !out.status.success() && report.contains("--no-sandbox"),
+				"{report}"
+			);
+		} else {
+			assert!(out.status.success() && report.contains("2 passed"), "{report}");
+		}
+		assert_eq!(std::fs::read_to_string(dir.join("fixture")).unwrap(), "read only");
+		let after = std::fs::metadata(dir.join("fixture")).unwrap();
+		assert_eq!(after.permissions(), before.permissions());
+		assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+	}
+
+	/// Each of the cache fixture's tests reads the workspace differently: a file's contents, a
+	/// path's absence, and a directory's entries.
+	const CACHED: &str = r#"
+#[cfg(test)]
+mod cached {
+	fn dir() -> std::path::PathBuf {
+		std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("fixtures")
+	}
+	#[test] fn reads_a_file() { assert_eq!(std::fs::read_to_string(dir().join("data")).unwrap(), "1"); }
+	#[test] fn checks_an_absent_path() { assert!(!dir().join("flag").exists()); }
+	#[test] fn lists_a_directory() { assert_eq!(std::fs::read_dir(dir().join("list")).unwrap().count(), 1); }
+	#[test] fn counts_cores() { assert!(std::thread::available_parallelism().unwrap().get() >= 1); }
+	#[test] #[ignore] fn ignored() {}
+}
+"#;
+
+	fn cached_fixture(name: &str) -> Scratch {
+		let dir = fixture(name, CACHED);
+		std::fs::create_dir_all(dir.join("fixtures/list")).unwrap();
+		std::fs::write(dir.join("fixtures/data"), "1").unwrap();
+		std::fs::write(dir.join("fixtures/list/one"), "").unwrap();
+		dir
+	}
+
+	const REPLAYED: &str = "1 of 1 batch passed before with the same inputs";
+
+	#[test]
+	fn caches_passing_batches_across_checkouts_until_an_input_changes() {
+		let server = mbx::serve();
+		let dir = cached_fixture("swole-test-cache");
+		// A Nix shell entered in each checkout links its binaries with that checkout's `$out/lib`.
+		let shell = std::env::var("out").map(|out| format!("{out}/lib"));
+		let run = |dir: &Path, args: &[&str]| {
+			let mut flags = vec!["--no-clippy", "--jobs", "1"];
+			flags.extend(args);
+			flags.push("cached::");
+			let mut linked = vec![format!("-rpath {}/outputs/out/lib", dir.display())];
+			let inherited = std::env::var("NIX_LDFLAGS").unwrap_or_default();
+			let mut words = inherited.split_whitespace();
+			while let Some(word) = words.next() {
+				match (word, words.clone().next()) {
+					("-rpath", Some(dir)) if shell.as_deref() == Ok(dir) => _ = words.next(),
+					_ => linked.push(word.to_owned()),
+				}
+			}
+			let out = strict(dir, &flags)
+				.env("NIX_LDFLAGS", linked.join(" "))
+				.env("MBX_REMOTE_URL", &server.url)
+				.env("MBX_REMOTE_NAMESPACE", "fx")
+				.env("MBX_REMOTE_TRUST_WRITES", "true")
+				.env_remove("MBX_REMOTE_TOKEN")
+				.env_remove("MBX_REMOTE_TOKEN_FILE")
+				.env("MBX_REMOTE_MODE", "read-write")
+				// mbx's rustc cache keys no linker flags, so it would hand back a binary another
+				// run linked with its own checkout's rpath, which this test checks swole drops.
+				.env_remove("RUSTC_WRAPPER")
+				.output()
+				.unwrap();
+			(out.status.success(), text(&out))
+		};
+		let results = || server.state.lock().unwrap().results("swole test");
+		let (passed, report) = run(&dir, &[]);
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			// The sandbox's own test covers a host without it; nothing here runs cached.
+			return;
+		}
+		assert!(
+			passed && report.contains("4 passed, 0 failed, 1 ignored") && !report.contains("replayed"),
+			"{report}"
+		);
+		assert_eq!(results(), 1, "{report}");
+		let (passed, report) = run(&dir, &[]);
+		assert!(
+			passed && report.contains(REPLAYED) && report.contains("4 passed, 0 failed, 1 ignored"),
+			"{report}"
+		);
+
+		// Another checkout at another path, with a cache of its own, finds the pass remotely: its
+		// build remapped the checkout's path, so it built the same binary.
+		let other = cached_fixture("swole-test-cache-other");
+		let (passed, report) = run(&other, &[]);
+		assert!(passed && report.contains(REPLAYED), "{report}");
+		assert_eq!(results(), 1);
+
+		// An edited file, a path that appeared, and a new directory entry each run the batch again,
+		// whose test then fails, so nothing is recorded; restoring each replays the pass.
+		// Each path either holds a file the test reads, edited, or is one that appears.
+		for (path, edited) in [
+			("fixtures/data", true),
+			("fixtures/flag", false),
+			("fixtures/list/two", false),
+		] {
+			let path = other.join(path);
+			std::fs::write(&path, "2").unwrap();
+			let (passed, report) = run(&other, &[]);
+			assert!(
+				!passed && report.contains("1 failed") && !report.contains("replayed"),
+				"{report}"
+			);
+			match edited {
+				true => std::fs::write(&path, "1").unwrap(),
+				false => std::fs::remove_file(&path).unwrap(),
+			}
+			let (passed, report) = run(&other, &[]);
+			assert!(passed && report.contains(REPLAYED), "{report}");
+		}
+		assert_eq!(results(), 1);
+
+		// A stricter timeout is another key, recorded apart.
+		let (passed, report) = run(&other, &["--timeout", "30s"]);
+		assert!(passed && !report.contains("replayed"), "{report}");
+		assert_eq!(results(), 2);
+
+		// Runs whose results the host can move neither replay nor record.
+		let writes = || server.state.lock().unwrap().requests.len();
+		let before = writes();
+		for args in [
+			&["--no-cache"][..],
+			&["--no-sandbox"],
+			&["--real-time"],
+			&["--shuffle", "1"],
+		] {
+			let (passed, report) = run(&other, args);
+			assert!(passed && !report.contains("replayed"), "{args:?}: {report}");
+		}
+		assert_eq!(writes(), before);
+	}
+
+	#[test]
+	fn notes_a_binary_holding_the_checkouts_path_and_replays_it_here() {
+		let dir = fixture(
+			"swole-test-cache-path",
+			r#"
+#[cfg(test)]
+mod embeds {
+	#[test] fn compiled_in() { assert!(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).is_dir()); }
+}
+"#,
+		);
+		let out = strict(&dir, &["--no-clippy", "embeds::"]).output().unwrap();
+		let report = text(&out);
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		let note = "fx holds the checkout's path";
+		assert!(
+			out.status.success() && report.contains(note) && report.contains("1 passed"),
+			"{report}"
+		);
+		let out = strict(&dir, &["--no-clippy", "embeds::"]).output().unwrap();
+		let report = text(&out);
+		assert!(
+			out.status.success() && report.contains(note) && report.contains(REPLAYED),
+			"{report}"
+		);
+	}
+
+	/// A workspace of two packages, `app` depending on `lib` by path, whose builds read what Cargo
+	/// reruns on each way it does: sources, a file `include_str!` reads, a variable `option_env!`
+	/// reads, a build script's `rerun-if-changed` file and `rerun-if-env-changed` variable, and a
+	/// build script that names nothing, which reruns on its whole package. Its member glob lists
+	/// `crates`. With `warns`, `app` holds an unused variable.
+	fn packages_fixture(name: &str, warns: bool) -> Scratch {
+		let dir = scratch(name);
+		let write = |path: &str, text: &str| {
+			let path = dir.join(path);
+			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+			std::fs::write(path, text).unwrap();
+		};
+		write(
+			"Cargo.toml",
+			"[workspace]\nmembers = [\"crates/*\"]\nresolver = \"3\"\n",
+		);
+		write("README.md", "a workspace\n");
+		write(
+			"crates/app/Cargo.toml",
+			"[package]\nname = \"app\"\nedition = \"2024\"\n\n[dependencies]\nlib = { path = \"../lib\" }\n\n[features]\nextra = []\n",
+		);
+		write(
+			"crates/app/build.rs",
+			"fn main() {\n\tprintln!(\"cargo::rerun-if-changed=build.rs\");\n\tprintln!(\"cargo::rerun-if-changed=gen.txt\");\n\tprintln!(\"cargo::rerun-if-env-changed=FX_SCRIPT\");\n}\n",
+		);
+		write("crates/app/gen.txt", "generated\n");
+		write("crates/app/data.txt", "data\n");
+		write(
+			"crates/app/src/lib.rs",
+			&format!(
+				"pub const DATA: &str = include_str!(\"../data.txt\");\npub const BUILT: Option<&str> = option_env!(\"FX_BUILT\");\n{}\n#[test]\nfn app() {{ assert!(lib::one() == 1 && !DATA.is_empty()); }}\n",
+				if warns {
+					"pub fn warns() { let unused = 1; }"
+				} else {
+					""
+				}
+			),
+		);
+		write(
+			"crates/lib/Cargo.toml",
+			"[package]\nname = \"lib\"\nedition = \"2024\"\n",
+		);
+		write("crates/lib/build.rs", "fn main() {}\n");
+		write("crates/lib/notes.txt", "notes\n");
+		write(
+			"crates/lib/src/lib.rs",
+			"pub fn one() -> usize { 1 }\n\n#[test]\nfn lib() { assert_eq!(one(), 1); }\n",
+		);
+		dir
+	}
+
+	/// `swole test` of the packages fixture `dir` with `args`, the test cache in `cache`, and
+	/// `env` set, whether it passed, and what it printed.
+	fn packages_run(dir: &Path, cache: &Path, args: &[&str], env: &[(&str, &str)]) -> (bool, String) {
+		let mut command = strict(dir, args);
+		command
+			.env("XDG_CACHE_HOME", cache)
+			.env_remove("FX_BUILT")
+			.env_remove("FX_SCRIPT")
+			.envs(env.iter().copied());
+		let out = command.output().unwrap();
+		(out.status.success(), text(&out))
+	}
+
+	const SKIPPED: &str = "so Cargo did not run";
+
+	#[test]
+	fn replays_a_build_without_cargo_from_another_checkout_for_the_same_request_alone() {
+		let dir = packages_fixture("swole-test-packages", true);
+		let cache = dir.join("cache");
+		let run = |dir: &Path, args: &[&str]| packages_run(dir, &cache, args, &[]);
+		let (passed, report) = run(&dir, &["--no-clippy", "--allow-warnings"]);
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(
+			passed && report.contains("2 passed") && !report.contains(SKIPPED),
+			"{report}"
+		);
+		let (passed, report) = run(&dir, &["--no-clippy", "--allow-warnings"]);
+		assert!(
+			passed && report.contains(SKIPPED) && report.contains("2 passed"),
+			"{report}"
+		);
+
+		// Another checkout of the same files and lockfile, with no target directory, replays the
+		// build.
+		let other = packages_fixture("swole-test-packages-other", true);
+		std::fs::copy(dir.join("Cargo.lock"), other.join("Cargo.lock")).unwrap();
+		let (passed, report) = run(&other, &["--no-clippy", "--allow-warnings"]);
+		assert!(passed && report.contains(SKIPPED), "{report}");
+		assert!(!other.join("target").exists());
+
+		// Denying warnings, as a plain run does, is another request: its build fails.
+		let (passed, report) = run(&other, &["--no-clippy"]);
+		assert!(!passed && !report.contains(SKIPPED), "{report}");
+		// So is another feature selection, which builds.
+		let (passed, report) = run(
+			&other,
+			&["--no-clippy", "--allow-warnings", "--", "--features", "app/extra"],
+		);
+		assert!(passed && !report.contains(SKIPPED), "{report}");
+	}
+
+	/// What an edit is called, the edit, the variables and arguments its run takes, and whether
+	/// Cargo leaves the build fresh.
+	type Case = (
+		&'static str,
+		Edit,
+		&'static [(&'static str, &'static str)],
+		&'static [&'static str],
+		bool,
+	);
+
+	/// A change to a workspace, which `apply` makes or undoes.
+	enum Edit {
+		None,
+		/// Text appended to a file.
+		Append(&'static str, &'static str),
+		/// A directory created with files.
+		Create(&'static str, &'static [(&'static str, &'static str)]),
+	}
+
+	impl Edit {
+		fn apply(&self, dir: &Path, apply: bool) {
+			match (self, apply) {
+				(Edit::None, _) => {}
+				(Edit::Append(path, text), _) => {
+					let path = dir.join(path);
+					let now = std::fs::read_to_string(&path).unwrap();
+					let edited = match apply {
+						true => format!("{now}{text}"),
+						false => now.strip_suffix(text).unwrap().to_owned(),
+					};
+					std::fs::write(&path, edited).unwrap();
+				}
+				(Edit::Create(path, files), true) => {
+					for (name, text) in *files {
+						let file = dir.join(path).join(name);
+						std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+						std::fs::write(file, text).unwrap();
+					}
+				}
+				(Edit::Create(path, _), false) => std::fs::remove_dir_all(dir.join(path)).unwrap(),
+			}
+		}
+	}
+
+	/// Each edit Cargo rebuilds on also misses the recorded build, which a real Cargo build
+	/// decides: after each, a run that skipped Cargo is checked against Cargo's own freshness, by a
+	/// run with an empty test cache from a target directory built for the unedited workspace.
+	#[test]
+	fn misses_the_recorded_build_whenever_cargo_rebuilds() {
+		let dir = packages_fixture("swole-test-packages-differential", false);
+		let cache = dir.join("cache");
+		let oracle = dir.join("oracle-cache");
+		let args = ["--no-clippy"];
+		let run = |env: &[(&str, &str)], args: &[&str]| packages_run(&dir, &cache, args, env);
+		// Cargo's own run, with no recorded build to skip it, which builds what is stale.
+		let cargo = |env: &[(&str, &str)], args: &[&str]| {
+			let _ = std::fs::remove_dir_all(&oracle);
+			let (passed, report) = packages_run(&dir, &oracle, args, env);
+			assert!(passed && !report.contains(SKIPPED), "{report}");
+			report.contains("Compiling ")
+		};
+		let (passed, report) = run(&[], &args);
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(passed, "{report}");
+		// Each edit, the variables and arguments it runs with, and whether Cargo leaves the build
+		// fresh, which the recorded build should then match.
+		let edits: [Case; 14] = [
+			("nothing", Edit::None, &[], &[], true),
+			(
+				"a file outside every package",
+				Edit::Append("README.md", "more\n"),
+				&[],
+				&[],
+				true,
+			),
+			(
+				"a source",
+				Edit::Append("crates/app/src/lib.rs", "// more\n"),
+				&[],
+				&[],
+				false,
+			),
+			(
+				"an included file",
+				Edit::Append("crates/app/data.txt", "!"),
+				&[],
+				&[],
+				false,
+			),
+			(
+				"a dependency's source",
+				Edit::Append("crates/lib/src/lib.rs", "// more\n"),
+				&[],
+				&[],
+				false,
+			),
+			(
+				"a rerun-if-changed file",
+				Edit::Append("crates/app/gen.txt", "more\n"),
+				&[],
+				&[],
+				false,
+			),
+			(
+				"a file of a package whose script names none",
+				Edit::Append("crates/lib/notes.txt", "more\n"),
+				&[],
+				&[],
+				false,
+			),
+			(
+				"a manifest",
+				Edit::Append("crates/app/Cargo.toml", "default = [\"extra\"]\n"),
+				&[],
+				&[],
+				false,
+			),
+			(
+				"a new member",
+				Edit::Create(
+					"crates/new",
+					&[
+						("Cargo.toml", "[package]\nname = \"new\"\nedition = \"2024\"\n"),
+						("src/lib.rs", "#[test]\nfn new() {}\n"),
+					],
+				),
+				&[],
+				&[],
+				false,
+			),
+			(
+				"a config file",
+				Edit::Create(
+					".cargo",
+					&[("config.toml", "[build]\nrustflags = [\"--cfg\", \"fx\"]\n")],
+				),
+				&[],
+				&[],
+				false,
+			),
+			(
+				"a new test target",
+				Edit::Create("crates/app/tests", &[("new.rs", "#[test]\nfn new() {}\n")]),
+				&[],
+				&[],
+				false,
+			),
+			("an option_env! variable", Edit::None, &[("FX_BUILT", "1")], &[], false),
+			(
+				"a rerun-if-env-changed variable",
+				Edit::None,
+				&[("FX_SCRIPT", "1")],
+				&[],
+				false,
+			),
+			("a feature", Edit::None, &[], &["--", "--features", "app/extra"], false),
+		];
+		let mut matched = 0;
+		for (what, edit, env, extra, fresh) in edits {
+			let all: Vec<&str> = args.iter().chain(extra).copied().collect();
+			edit.apply(&dir, true);
+			let (passed, report) = run(env, &all);
+			assert!(passed, "{what}: {report}");
+			let skipped = report.contains(SKIPPED);
+			// A run that built is Cargo's own verdict; one that skipped it is checked against Cargo's.
+			let rebuilt = match skipped {
+				true => cargo(env, &all),
+				false => report.contains("Compiling "),
+			};
+			assert!(
+				!(skipped && rebuilt),
+				"{what}: the recorded build matched where Cargo rebuilt"
+			);
+			assert_eq!(
+				!rebuilt,
+				fresh,
+				"{what}: Cargo {} the build",
+				if rebuilt { "rebuilt" } else { "kept" }
+			);
+			matched += usize::from(skipped);
+			edit.apply(&dir, false);
+			// Leaves the target directory built for the unedited workspace.
+			cargo(&[], &args);
+		}
+		// Only the edits Cargo ignores matched.
+		assert_eq!(matched, 2);
+	}
 }

@@ -39,11 +39,12 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 	disassembler()?;
 	crate::fits(
 		&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?,
+		crate::LAUNCH + crate::VALGRIND_ROOM,
 	)?;
 	let checkout = base.map(|base| Checkout::new(base, &options)).transpose()?;
 	let (before, head) = match &checkout {
 		Some(checkout) => {
-			let sides = checkout.select(&options)?;
+			let sides = checkout.select(&options, None)?;
 			(sides.base, sides.head)
 		}
 		None => (None, Some(options.cargo.clone())),
@@ -155,8 +156,15 @@ fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), 
 	let dir = dir
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-	let jobs = cargo::jobs(&dir, &cargo::Build { args: cargo })?;
-	let job = pick(jobs, query, &dir)?;
+	// Listed under Valgrind, as `sim` lists, so a name its report holds is one this profiles.
+	let mut found = cargo::discover(&dir, &cargo::Build { args: cargo }, None)?;
+	let skipped = found.under_valgrind()?;
+	// A whole name only the host lists, before any that holds it could be picked in its place.
+	let (Name::Part(whole) | Name::Whole(whole)) = query;
+	if skipped.contains(whole) {
+		return Err(crate::vanished(&[whole], &crate::hidden_cpu_features()?));
+	}
+	let job = pick(found.jobs(), query, &dir)?;
 	let name = job.expect.clone().expect("a picked job names its benchmark");
 	let exe = PathBuf::from(job.command.get_program());
 	let elf = Elf::load(&exe)?;
@@ -164,7 +172,7 @@ fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), 
 	let work = crate::work(&dir)?;
 	let run = work.join("0");
 	eprintln!("swole: profiling {name} by line and instruction");
-	let profiled = crate::profile(&job, &run, &preload, Dump::Instruction)?;
+	let profiled = crate::profile(&job, &run, &preload, Dump::Instruction, crate::sim_cpu()?)?;
 	let pids: Vec<&str> = profiled.pids.iter().map(String::as_str).collect();
 	let trace = inputs::Trace::read(&run, &pids, &job.label)?;
 	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
@@ -369,7 +377,7 @@ impl Side {
 			None => PathBuf::from(path),
 		};
 		if let Ok(rest) = real.strip_prefix(&self.repo) {
-			return rest.to_string_lossy().into_owned();
+			return rest.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
 		}
 		if let Some((_, rest)) = path.split_once("/lib/rustlib/src/rust/") {
 			return rest.to_owned();
@@ -1283,6 +1291,7 @@ mod tests {
 				name: "b".to_owned(),
 				costs: ir(15),
 				functions: [(function.clone(), ir(15))].into(),
+				callers: Default::default(),
 				stacks: Default::default(),
 				detail: [(function, hot)].into(),
 			},
@@ -1388,6 +1397,7 @@ mod tests {
 				name: "b".to_owned(),
 				costs: ir(12),
 				functions: [(function.clone(), ir(12))].into(),
+				callers: Default::default(),
 				stacks: Default::default(),
 				detail: [(function, hot)].into(),
 			},
@@ -1438,6 +1448,8 @@ mod tests {
 					rustflags: Default::default(),
 					build: Default::default(),
 					owned: Default::default(),
+					scratch: Default::default(),
+					valgrind_only: false,
 				})
 				.into()
 		};
@@ -1471,6 +1483,7 @@ mod tests {
 				name: "b".to_owned(),
 				costs: ir,
 				functions: BTreeMap::new(),
+				callers: Default::default(),
 				stacks: Default::default(),
 				detail: BTreeMap::new(),
 			},

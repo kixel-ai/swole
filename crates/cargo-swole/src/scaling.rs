@@ -1,5 +1,5 @@
-//! How a benchmark's measures grow with its numeric argument: the complexity class each sweep of
-//! `#[bench(args = [..])]` cases fits, and a change of it between a base and the working tree.
+//! How a benchmark's measures grow with its numeric argument, and whether that growth fits a
+//! supported complexity class on either side of a comparison.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -18,7 +18,10 @@ const MARGIN: f64 = 2.0;
 /// measures that vary between runs, which no fit can be more exact than.
 const EXACT: f64 = 0.01;
 const SAMPLED: f64 = 0.05;
-/// How many times `shared` narrows its search for a growth, each to two thirds of the range.
+/// Each observation must be within this factor of the curve in either direction. This leaves
+/// room for cache-tier and allocation steps while rejecting sweeps with a different shape.
+const MAX_RATIO: f64 = 1.5;
+/// How many times a ternary search narrows its interval, each to two thirds of the range.
 const SEARCH: usize = 100;
 
 /// What a sweep's measure grows as with its size `n`, from the least to the most, so a greater
@@ -41,16 +44,14 @@ impl Class {
 		Class::Quadratic,
 	];
 
-	/// The shape this class grows in, beyond its constant term.
-	fn growth(self, n: f64) -> f64 {
-		// One past, so a size under 1 grows from zero rather than below it.
-		let log = (n + 1.0).ln();
+	/// The log of the class's shape, including at sizes whose square would overflow.
+	fn log_shape(self, n: f64) -> f64 {
 		match self {
 			Class::Constant => 0.0,
-			Class::Logarithmic => log,
-			Class::Linear => n,
-			Class::Linearithmic => n * log,
-			Class::Quadratic => n * n,
+			Class::Logarithmic => n.ln_1p().ln(),
+			Class::Linear => n.ln(),
+			Class::Linearithmic => n.ln() + n.ln_1p().ln(),
+			Class::Quadratic => 2.0 * n.ln(),
 		}
 	}
 
@@ -65,68 +66,135 @@ impl Class {
 	}
 }
 
-/// What each class scored on `points`, each a size and the measure at it, as `a + b·growth(n)`
-/// with neither term negative: its BIC, and its growth, `b` scaled to the largest size, in the
-/// measure's own units. A class whose best fit shrinks has no score, and a constant no growth.
-/// None when they are not a sweep: fewer than three distinct sizes, less than a tenfold span of
-/// them, or a measure that is not positive. Fits relative error, so the largest size does not
-/// decide it alone, with errors under `floor` taken as noise.
-fn scores(points: &[(f64, f64)], floor: f64) -> Option<Vec<(Class, f64, f64)>> {
-	let (least, most) = points.iter().fold((f64::INFINITY, 0.0f64), |(least, most), &(n, _)| {
-		(least.min(n), most.max(n))
-	});
-	let sizes = points.iter().map(|&(n, _)| n.to_bits()).collect::<BTreeSet<_>>();
-	if sizes.len() < SIZES || most < least * SPAN || points.iter().any(|&(_, y)| !(y > 0.0 && y.is_finite())) {
-		return None;
-	}
-	let m = points.len() as f64;
-	Some(
-		Class::ALL
-			.iter()
-			.filter_map(|&class| {
-				// Weighted so each residual is relative to its measure: minimize Σ(1 − (a + b·g)/y)².
-				let top = points.iter().map(|&(n, _)| class.growth(n)).fold(0.0, f64::max);
-				let (mut su, mut sv, mut suu, mut suv, mut svv) = (0.0, 0.0, 0.0, 0.0, 0.0);
-				for &(n, y) in points {
-					let (u, v) = (1.0 / y, if top > 0.0 { class.growth(n) / top / y } else { 0.0 });
-					(su, sv, suu, suv, svv) = (su + u, sv + v, suu + u * u, suv + u * v, svv + v * v);
-				}
-				let (a, b, free) = if class == Class::Constant {
-					(su / suu, 0.0, 1.0)
-				} else {
-					let det = suu * svv - suv * suv;
-					if det <= 1e-12 * suu * svv {
-						return None;
-					}
-					let (a, b) = ((su * svv - sv * suv) / det, (suu * sv - suv * su) / det);
-					if a < 0.0 { (0.0, sv / svv, 1.0) } else { (a, b, 2.0) }
-				};
-				// A shrinking curve is the constant's, or none of these.
-				if class != Class::Constant && b <= 0.0 {
-					return None;
-				}
-				let rss: f64 = points
-					.iter()
-					.map(|&(n, y)| {
-						let v = if top > 0.0 { class.growth(n) / top } else { 0.0 };
-						(1.0 - (a + b * v) / y).powi(2)
-					})
-					.sum();
-				Some((class, m * (rss / m).max(floor * floor).ln() + free * m.ln(), b))
-			})
-			.collect(),
-	)
+/// The result for a sweep with enough valid observations to attempt a fit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fit {
+	Class(Class),
+	Unfitted,
 }
 
-/// The least class that fits `points`, as `scores` says: the simplest within the margin of the
-/// best, since the classes run from the simplest.
-fn fit(points: &[(f64, f64)], floor: f64) -> Option<Class> {
-	let scores = scores(points, floor)?;
-	let best = scores.iter().map(|&(_, bic, _)| bic).fold(f64::INFINITY, f64::min);
-	scores
+/// The bracket where a monotone predicate flips from true to false.
+fn bisect(mut lo: f64, mut hi: f64, in_left: impl Fn(f64) -> bool) -> (f64, f64) {
+	for _ in 0..f64::MANTISSA_DIGITS {
+		let mid = lo.midpoint(hi);
+		if in_left(mid) {
+			lo = mid;
+		} else {
+			hi = mid;
+		}
+	}
+	(lo, hi)
+}
+
+/// The lowest value of a quasiconvex error over a closed interval.
+fn minimize(mut lo: f64, mut hi: f64, error: impl Fn(f64) -> f64) -> f64 {
+	for _ in 0..SEARCH {
+		let (x, y) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+		if error(x) <= error(y) {
+			hi = y;
+		} else {
+			lo = x;
+		}
+	}
+	error(lo.midpoint(hi))
+}
+
+/// BIC of the best squared log error attainable within the ratio bound.
+fn score(points: &[(f64, f64)], floor: f64, class: Class) -> Option<f64> {
+	let logs: Vec<_> = points.iter().map(|&(n, y)| (class.log_shape(n), y.ln())).collect();
+	// A ratio on the boundary can round outward when computed with logarithms.
+	let limit = MAX_RATIO.ln() + f64::EPSILON.sqrt();
+	let m = points.len() as f64;
+	let bic = |rss: f64, free: f64| m * (rss / m).max(floor.ln_1p().powi(2)).ln() + free * m.ln();
+
+	// Write the curve as scale · (setup + shape). In log space the scale is an additive shift.
+	let residuals = |log_setup: Option<f64>| {
+		logs.iter().map(move |&(shape, measure)| {
+			let log_prediction =
+				log_setup.map_or(shape, |setup| shape.max(setup) + (-(shape - setup).abs()).exp().ln_1p());
+			log_prediction - measure
+		})
+	};
+	let squared_error = |log_setup| {
+		let (least, most, sum) = residuals(log_setup)
+			.fold((f64::INFINITY, f64::NEG_INFINITY, 0.0), |(least, most, sum), r| {
+				(least.min(r), most.max(r), sum + r)
+			});
+		// Subtract the mean residual, constrained by the scale that keeps each error in bounds.
+		let center = (sum / m).max(most - limit).min(least + limit);
+		residuals(log_setup).map(|r| (r - center).powi(2)).sum::<f64>()
+	};
+	let spread = |log_setup| {
+		let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
+		let (mut rise, mut fall) = (0.0f64, 0.0f64);
+		for r in residuals(log_setup) {
+			rise = rise.max(r - least);
+			fall = fall.max(most - r);
+			least = least.min(r);
+			most = most.max(r);
+		}
+		(rise, fall)
+	};
+
+	let (rise, fall) = spread(None);
+	let pure = (rise.max(fall) <= 2.0 * limit).then(|| bic(squared_error(None), 1.0));
+	if class == Class::Constant {
+		return pure;
+	}
+
+	// A scale fits when the log residuals span at most twice the bound. In size order,
+	// adding setup reduces all rises and increases all falls, bracketing all feasible setups.
+	let precision = -f64::EPSILON.ln();
+	let lo = logs.first()?.0 - precision;
+	let hi = logs.last()?.0 + precision;
+	let too_much_rise = |setup| spread(Some(setup)).0 > 2.0 * limit;
+	let too_much_fall = |setup| spread(Some(setup)).1 > 2.0 * limit;
+	if too_much_fall(lo) || too_much_rise(hi) {
+		return pure;
+	}
+	let lo = if too_much_rise(lo) {
+		bisect(lo, hi, too_much_rise).1
+	} else {
+		lo
+	};
+	if too_much_fall(lo) {
+		return pure;
+	}
+	let hi = if too_much_fall(hi) {
+		bisect(lo, hi, |setup| !too_much_fall(setup)).0
+	} else {
+		hi
+	};
+	// Squared log error is convex in the prediction within the ratio bound. Interpolating
+	// any two feasible curves stays feasible and spans their setup-to-growth ratios, so
+	// the best error at each ratio is quasiconvex.
+	let with_setup = bic(minimize(lo, hi, |setup| squared_error(Some(setup))), 2.0);
+	Some(pure.map_or(with_setup, |pure| pure.min(with_setup)))
+}
+
+/// The simplest accepted class within the score margin, or unfitted. None means the observations
+/// do not form a sweep: too few distinct sizes, too little span, or an invalid measure.
+fn fit(points: &[(f64, f64)], floor: f64) -> Option<Fit> {
+	let mut points = points.to_vec();
+	points.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+	let sizes = 1 + points.windows(2).filter(|pair| pair[0].0 != pair[1].0).count();
+	if sizes < SIZES
+		|| points.last()?.0 < points.first()?.0 * SPAN
+		|| points.iter().any(|&(_, y)| !(y > 0.0 && y.is_finite()))
+	{
+		return None;
+	}
+	let scores: Vec<_> = Class::ALL
 		.into_iter()
-		.find(|&(_, bic, _)| bic <= best + MARGIN)
-		.map(|(class, _, _)| class)
+		.filter_map(|class| Some((class, score(&points, floor, class)?)))
+		.collect();
+	let best = scores.iter().map(|&(_, bic)| bic).fold(f64::INFINITY, f64::min);
+	Some(
+		scores
+			.into_iter()
+			.find(|&(_, bic)| bic <= best + MARGIN)
+			.map_or(Fit::Unfitted, |(class, _)| Fit::Class(class)),
+	)
 }
 
 /// Whether one curve of `class`, with a fixed cost of its own on each side, explains each sweep
@@ -141,12 +209,9 @@ fn shared(before: &[(f64, f64)], after: &[(f64, f64)], floor: f64, class: Class)
 	let top = before
 		.iter()
 		.chain(after)
-		.map(|&(n, _)| class.growth(n))
-		.fold(0.0, f64::max);
-	if top <= 0.0 {
-		return false;
-	}
-	let shape = |n: f64| class.growth(n) / top;
+		.map(|&(n, _)| class.log_shape(n))
+		.fold(f64::NEG_INFINITY, f64::max);
+	let shape = |n: f64| (class.log_shape(n) - top).exp();
 	// Each side's Σ(1/y)², Σ(shape/y)(1/y), Σ(1/y): the normal equations that solve its fixed cost.
 	let sums = |points: &[(f64, f64)]| {
 		points.iter().fold((0.0, 0.0, 0.0), |(uu, uv, u), &(n, y)| {
@@ -166,19 +231,8 @@ fn shared(before: &[(f64, f64)], after: &[(f64, f64)], floor: f64, class: Class)
 	let (sb, sa) = (sums(before), sums(after));
 	let worst = |b: f64| error(before, sb, b).max(error(after, sa, b));
 	// A growth past twice the largest count misses its own largest size by far more than any floor.
-	let (mut lo, mut hi) = (
-		0.0,
-		2.0 * before.iter().chain(after).map(|&(_, y)| y).fold(0.0, f64::max),
-	);
-	for _ in 0..SEARCH {
-		let (x, y) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
-		if worst(x) <= worst(y) {
-			hi = y;
-		} else {
-			lo = x;
-		}
-	}
-	worst((lo + hi) / 2.0) <= floor
+	let hi = 2.0 * before.iter().chain(after).map(|&(_, y)| y).fold(0.0, f64::max);
+	minimize(0.0, hi, worst) <= floor
 }
 
 /// The measures a sweep fits, as the name each is shown by and the names a benchmark may count
@@ -252,71 +306,189 @@ fn noise(sampled: bool) -> f64 {
 	if sampled { SAMPLED } else { EXACT }
 }
 
-fn shown(class: Class, sampled: bool) -> String {
-	format!("{}{}", if sampled { crate::metrics::SAMPLED } else { "" }, class.name())
+fn name(fit: Fit) -> &'static str {
+	match fit {
+		Fit::Class(class) => class.name(),
+		Fit::Unfitted => "unfitted",
+	}
 }
 
-/// Each sweep of numeric `args` cases in `after`, with the class its measures fit, as a Markdown
-/// table; with `before`, the base's, only those whose class changed, at the sizes both counted,
-/// both against the noise of the noisier, and a note of how many held theirs or share too few
-/// sizes to compare. Every numeric argument reads as a size. Empty when no benchmark sweeps.
-pub fn table(before: Option<&BTreeMap<String, Vec<Measure>>>, after: &BTreeMap<String, Vec<Measure>>) -> String {
+fn shown(fit: Fit, sampled: bool) -> String {
+	format!("{}{}", if sampled { crate::metrics::SAMPLED } else { "" }, name(fit))
+}
+
+/// One side's fit of a sweep, over how many sizes.
+#[derive(Clone, Copy, Debug)]
+struct Side {
+	fit: Fit,
+	sizes: usize,
+}
+
+/// How a paired sweep's class moved between the base and the head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+	Held,
+	Regressed,
+	Improved,
+	/// Each side fits alone, but their sizes overlap too little to compare.
+	Apart,
+}
+
+impl Change {
+	fn name(self) -> &'static str {
+		match self {
+			Change::Held => "held",
+			Change::Regressed => "regressed",
+			Change::Improved => "improved",
+			Change::Apart => "apart",
+		}
+	}
+}
+
+/// What one sweep fit on each side, whether its noise floor was a sampled one, and, where both
+/// sides fit, how the class moved.
+struct Assessed<'a> {
+	sweep: Sweep<'a>,
+	base: Option<Side>,
+	head: Option<Side>,
+	sampled: bool,
+	change: Option<Change>,
+}
+
+/// The fit of one side's sweep alone, over each size it ran, and whether it is sampled.
+fn alone(sides: &BTreeMap<u64, (f64, bool)>) -> (Option<Side>, bool) {
+	let (points, sampled) = points(sides, None);
+	let side = fit(&points, noise(sampled)).map(|fit| Side {
+		fit,
+		sizes: sides.len(),
+	});
+	(side, sampled)
+}
+
+/// Each sweep either side ran that fits. Paired sweeps fit at the sizes both counted, against the
+/// noisier side's noise floor, and each side alone when those sizes overlap too little.
+fn assess<'a>(
+	before: Option<&'a BTreeMap<String, Vec<Measure>>>,
+	after: &'a BTreeMap<String, Vec<Measure>>,
+) -> Vec<Assessed<'a>> {
 	let head = sweeps(after);
-	let Some(before) = before else {
+	let base = before.map(sweeps).unwrap_or_default();
+	let keys: BTreeSet<Sweep<'a>> = head.keys().chain(base.keys()).copied().collect();
+	let mut out = Vec::new();
+	for sweep in keys {
+		let (before, after) = (base.get(&sweep), head.get(&sweep));
+		let paired = before.zip(after).and_then(|(before, after)| {
+			// The sizes both ran, so a changed argument list does not change the class by itself.
+			let common: BTreeSet<u64> = before.keys().filter(|n| after.contains_key(n)).copied().collect();
+			let ((b_points, b_sampled), (a_points, a_sampled)) =
+				(points(before, Some(&common)), points(after, Some(&common)));
+			// One noise floor for both, so a side that turned exact or sampled is no change by itself.
+			let sampled = b_sampled || a_sampled;
+			let floor = noise(sampled);
+			let (b, a) = (fit(&b_points, floor)?, fit(&a_points, floor)?);
+			let change = match (b, a) {
+				(Fit::Class(b), Fit::Class(a)) => Some(if a == b || shared(&b_points, &a_points, floor, a.max(b)) {
+					Change::Held
+				} else if a > b {
+					Change::Regressed
+				} else {
+					Change::Improved
+				}),
+				_ => None,
+			};
+			let sizes = common.len();
+			Some(Assessed {
+				sweep,
+				base: Some(Side { fit: b, sizes }),
+				head: Some(Side { fit: a, sizes }),
+				sampled,
+				change,
+			})
+		});
+		if let Some(paired) = paired {
+			out.push(paired);
+			continue;
+		}
+		let (b, b_sampled) = before.map_or((None, false), alone);
+		let (a, a_sampled) = after.map_or((None, false), alone);
+		if b.is_none() && a.is_none() {
+			continue;
+		}
+		out.push(Assessed {
+			sweep,
+			base: b,
+			head: a,
+			// Only a side that fit sets the floor, so a sampled side too short to fit does not.
+			sampled: (b.is_some() && b_sampled) || (a.is_some() && a_sampled),
+			change: (b.is_some() && a.is_some()).then_some(Change::Apart),
+		});
+	}
+	out
+}
+
+/// Each sweep of numeric `args` cases, as a Markdown table. Paired sweeps show class changes and
+/// unfitted sides at the sizes both counted, against the noisier side's noise floor. Counts
+/// summarize the sweeps that held a class or share too few sizes to compare.
+pub fn table(before: Option<&BTreeMap<String, Vec<Measure>>>, after: &BTreeMap<String, Vec<Measure>>) -> String {
+	let assessed = assess(before, after);
+	if before.is_none() {
 		let mut rows = String::new();
-		for ((name, measure), sides) in &head {
-			let (points, sampled) = points(sides, None);
-			if let Some(class) = fit(&points, noise(sampled)) {
-				writeln!(
-					rows,
-					"| {} | {measure} | {} | {} |",
-					name.replace('|', "\\|"),
-					shown(class, sampled),
-					sides.len()
-				)
-				.expect("a String takes every write");
-			}
+		for Assessed {
+			sweep: (name, measure),
+			head,
+			sampled,
+			..
+		} in &assessed
+		{
+			let Some(head) = head else { continue };
+			writeln!(
+				rows,
+				"| {} | {measure} | {} | {} |",
+				name.replace('|', "\\|"),
+				shown(head.fit, *sampled),
+				head.sizes
+			)
+			.expect("a String takes every write");
 		}
 		return if rows.is_empty() {
 			rows
 		} else {
 			format!("\n| benchmark | measure | scaling | sizes |\n|---|---|---|---:|\n{rows}")
 		};
-	};
-	let base = sweeps(before);
+	}
 	let (mut rows, mut held, mut apart) = (String::new(), BTreeSet::new(), BTreeSet::new());
 	let mut held_measures = 0usize;
-	for ((name, measure), after) in &head {
-		let Some(before) = base.get(&(*name, *measure)) else {
+	for Assessed {
+		sweep: (name, measure),
+		base,
+		head,
+		sampled,
+		change,
+	} in &assessed
+	{
+		// A sweep only one side fits, such as one the head added, has nothing to compare.
+		let (Some(base), Some(head)) = (base, head) else {
 			continue;
 		};
-		// The sizes both ran, so a changed argument list does not change the class by itself.
-		let common: BTreeSet<u64> = before.keys().filter(|n| after.contains_key(n)).copied().collect();
-		let ((b_points, b_sampled), (a_points, a_sampled)) =
-			(points(before, Some(&common)), points(after, Some(&common)));
-		// One noise floor for both, so a side that turned exact or sampled is no change by itself.
-		let sampled = b_sampled || a_sampled;
-		let floor = noise(sampled);
-		let (Some(b), Some(a)) = (fit(&b_points, floor), fit(&a_points, floor)) else {
-			// Each fits alone, but their sizes no longer overlap enough to compare.
-			let (alone_b, alone_a) = (points(before, None), points(after, None));
-			if fit(&alone_b.0, noise(alone_b.1)).is_some() && fit(&alone_a.0, noise(alone_a.1)).is_some() {
-				apart.insert(*name);
+		let verdict = match change {
+			Some(Change::Held) => {
+				held.insert(*name);
+				held_measures += 1;
+				continue;
 			}
-			continue;
+			Some(Change::Apart) => {
+				apart.insert(*name);
+				continue;
+			}
+			Some(change) => change.name(),
+			None => "",
 		};
-		if a == b || shared(&b_points, &a_points, floor, a.max(b)) {
-			held.insert(*name);
-			held_measures += 1;
-			continue;
-		}
-		let verdict = if a > b { "regressed" } else { "improved" };
 		writeln!(
 			rows,
 			"| {} | {measure} | {} → {} | {verdict} |",
 			name.replace('|', "\\|"),
-			shown(b, sampled),
-			shown(a, sampled)
+			shown(base.fit, *sampled),
+			shown(head.fit, *sampled)
 		)
 		.expect("a String takes every write");
 	}
@@ -352,6 +524,45 @@ pub fn table(before: Option<&BTreeMap<String, Vec<Measure>>>, after: &BTreeMap<S
 	out
 }
 
+/// Each sweep's classes by benchmark and measure, as `--report` holds them, or none when no sweep
+/// fits: each side's class, or `unfitted`, with how many sizes it was fitted over, whether its
+/// noise floor was a sampled one, and, where both sides fit, how the class moved.
+pub fn report(
+	before: Option<&BTreeMap<String, Vec<Measure>>>,
+	after: &BTreeMap<String, Vec<Measure>>,
+) -> Option<serde_json::Value> {
+	let mut out = serde_json::Map::new();
+	for Assessed {
+		sweep: (benchmark, measure),
+		base,
+		head,
+		sampled,
+		change,
+	} in assess(before, after)
+	{
+		let mut entry = serde_json::Map::new();
+		for (side, fitted) in [("base", base), ("head", head)] {
+			if let Some(Side { fit, sizes }) = fitted {
+				entry.insert(
+					side.to_owned(),
+					serde_json::json!({ "class": name(fit), "sizes": sizes }),
+				);
+			}
+		}
+		entry.insert("sampled".to_owned(), sampled.into());
+		if let Some(change) = change {
+			entry.insert("change".to_owned(), change.name().into());
+		}
+		if let serde_json::Value::Object(measures) = out
+			.entry(benchmark.to_owned())
+			.or_insert_with(|| serde_json::Map::new().into())
+		{
+			measures.insert(measure.to_owned(), entry.into());
+		}
+	}
+	(!out.is_empty()).then(|| out.into())
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -360,7 +571,10 @@ mod tests {
 
 	fn series(class: Class, scale: f64, sizes: &[f64]) -> Vec<(f64, f64)> {
 		// A constant setup cost beside the growth, as a benchmark's own has.
-		sizes.iter().map(|&n| (n, 500.0 + scale * class.growth(n))).collect()
+		sizes
+			.iter()
+			.map(|&n| (n, 500.0 + scale * class.log_shape(n).exp()))
+			.collect()
 	}
 
 	#[test]
@@ -369,7 +583,11 @@ mod tests {
 			for class in Class::ALL {
 				for scale in [100.0, 750.0, 1e6] {
 					let points = series(class, scale, sizes);
-					assert_eq!(fit(&points, EXACT), Some(class), "{class:?} x{scale} at {sizes:?}");
+					assert_eq!(
+						fit(&points, EXACT),
+						Some(Fit::Class(class)),
+						"{class:?} x{scale} at {sizes:?}"
+					);
 				}
 			}
 		}
@@ -383,18 +601,51 @@ mod tests {
 				.zip([1.004, 0.996, 1.003, 0.997])
 				.map(|((n, y), wobble)| (n, y * wobble))
 				.collect();
-			assert_eq!(fit(&wobbled, SAMPLED), Some(class), "{class:?}");
+			assert_eq!(fit(&wobbled, SAMPLED), Some(Fit::Class(class)), "{class:?}");
 		}
 	}
 
 	#[test]
 	fn fits_a_vector_pushing_its_allocations_as_logarithmic() {
 		// A Vec doubles its capacity, so n pushes allocate ⌈log₂ n⌉ + 1 times.
-		let points: Vec<(f64, f64)> = [16.0f64, 64.0, 256.0, 1024.0, 4096.0]
-			.iter()
-			.map(|&n| (n, n.log2().ceil() + 1.0))
-			.collect();
-		assert_eq!(fit(&points, EXACT), Some(Class::Logarithmic));
+		for sizes in [
+			[16.0f64, 64.0, 256.0, 1024.0, 4096.0],
+			[17.0, 64.0, 257.0, 1024.0, 4097.0],
+		] {
+			let points = sizes.map(|n| (n, n.log2().ceil() + 1.0));
+			assert_eq!(fit(&points, EXACT), Some(Fit::Class(Class::Logarithmic)));
+		}
+	}
+
+	#[test]
+	fn fits_linear_growth_through_a_cache_tier_step() {
+		let points = [32.0, 128.0, 512.0, 2048.0, 8192.0, 32768.0]
+			.map(|n| (n, 500.0 + if n < 2048.0 { 3.0 * n } else { 4.0 * n }));
+		assert_eq!(fit(&points, EXACT), Some(Fit::Class(Class::Linear)));
+	}
+
+	#[test]
+	fn leaves_unsupported_shapes_unfitted() {
+		let sizes = [1.0f64, 2.0, 4.0, 8.0, 16.0];
+		for points in [
+			sizes.map(|n| (n, (1u64 << n as u32) as f64)),
+			sizes.map(|n| (n, n.powi(3))),
+			sizes.map(|n| (n, 1.0 / n)),
+			sizes.map(|n| (n, if n < 8.0 { 1.0 } else { 100.0 })),
+		] {
+			assert_eq!(fit(&points, EXACT), Some(Fit::Unfitted), "{points:?}");
+		}
+	}
+
+	#[test]
+	fn the_ratio_bound_treats_reciprocal_errors_alike() {
+		for scale in [1e-200, 1.0, 1e200] {
+			for direction in [1, -1] {
+				let points = |ratio: f64| [(1.0, scale), (10.0, scale), (100.0, scale * ratio.powi(direction))];
+				assert!(score(&points(2.25), EXACT, Class::Constant).is_some());
+				assert!(score(&points(2.3), EXACT, Class::Constant).is_none());
+			}
+		}
 	}
 
 	#[test]
@@ -410,6 +661,7 @@ mod tests {
 			None,
 			"a measure of zero"
 		);
+		assert_eq!(fit(&[(1.0, 5.0), (10.0, f64::INFINITY), (100.0, 5.0)], EXACT), None);
 		assert_eq!(
 			fit(&[(1.0, 5.0), (1.0, 5.0), (100.0, 5.0)], EXACT),
 			None,
@@ -420,7 +672,14 @@ mod tests {
 	#[test]
 	fn prefers_the_simpler_class_for_a_flat_sweep_with_noise() {
 		let flat = [(10.0, 1000.0), (100.0, 1004.0), (1000.0, 998.0), (10_000.0, 1001.0)];
-		assert_eq!(fit(&flat, EXACT), Some(Class::Constant));
+		assert_eq!(fit(&flat, EXACT), Some(Fit::Class(Class::Constant)));
+	}
+
+	#[test]
+	fn a_small_outlier_in_a_flat_sweep_does_not_suggest_growth() {
+		let points =
+			[1.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0].map(|n| (n, if n == 1.0 { 966.0 } else { 1000.0 }));
+		assert_eq!(fit(&points, EXACT), Some(Fit::Class(Class::Constant)));
 	}
 
 	fn measures(cases: &[(&str, f64)], name: &str) -> BTreeMap<String, Vec<Measure>> {
@@ -433,7 +692,7 @@ mod tests {
 	fn sweep(base: &str, class: Class, name: &str) -> BTreeMap<String, Vec<Measure>> {
 		let cases: Vec<(String, f64)> = [100.0, 1_000.0, 10_000.0]
 			.iter()
-			.map(|&n| (format!("{base}[{n}]"), 500.0 + class.growth(n)))
+			.map(|&n| (format!("{base}[{n}]"), 500.0 + class.log_shape(n).exp()))
 			.collect();
 		measures(
 			&cases.iter().map(|(case, y)| (case.as_str(), *y)).collect::<Vec<_>>(),
@@ -471,6 +730,28 @@ mod tests {
 			better.contains("| scan | instructions | O(n²) → O(n) | improved |"),
 			"{better}"
 		);
+	}
+
+	#[test]
+	fn only_fitted_sides_have_a_class_verdict() {
+		let fitted = line("scan", &[1.0, 10.0, 100.0], 0.0, 1.0);
+		let unfitted = measures(
+			&[("scan[1]", 100.0), ("scan[10]", 10.0), ("scan[100]", 1.0)],
+			"instructions",
+		);
+		for (before, after, change) in [
+			(&fitted, &unfitted, "O(n) → unfitted"),
+			(&unfitted, &fitted, "unfitted → O(n)"),
+			(&unfitted, &unfitted, "unfitted → unfitted"),
+		] {
+			let out = table(Some(before), after);
+			assert!(
+				out.ends_with(&format!("| scan | instructions | {change} |  |\n")),
+				"{out}"
+			);
+		}
+		let sampled = measures(&[("scan[1]", 100.0), ("scan[10]", 10.0), ("scan[100]", 1.0)], "time");
+		assert!(table(None, &sampled).ends_with("| scan | time | ~unfitted | 3 |\n"));
 	}
 
 	#[test]
@@ -526,7 +807,7 @@ mod tests {
 				],
 				EXACT
 			),
-			Some(Class::Constant)
+			Some(Fit::Class(Class::Constant))
 		);
 		for (base, head) in [(&heavy, &light), (&light, &heavy)] {
 			assert_eq!(
@@ -655,6 +936,66 @@ mod tests {
 		assert_eq!(
 			table(Some(&before), &after),
 			"\n1 sweep share too few sizes with the base to compare.\n"
+		);
+	}
+
+	#[test]
+	fn reports_each_sweeps_classes_by_benchmark_and_measure() {
+		use serde_json::json;
+		assert_eq!(report(None, &BTreeMap::new()), None);
+		assert_eq!(report(None, &measures(&[("plain", 1.0)], "instructions")), None);
+
+		let mut before = sweep("scan", Class::Linear, "instructions");
+		let mut after = sweep("scan", Class::Quadratic, "instructions");
+		before.extend(sweep("sort", Class::Linearithmic, "instructions"));
+		after.extend(sweep("sort", Class::Linearithmic, "instructions"));
+		// A sweep that matches no class, and one the head added.
+		let falling = [("fall[1]", 100.0), ("fall[10]", 10.0), ("fall[100]", 1.0)];
+		before.extend(measures(&falling, "instructions"));
+		after.extend(measures(&falling, "instructions"));
+		after.extend(sweep("new", Class::Constant, "instructions"));
+		let side = |class: &str| json!({ "class": class, "sizes": 3 });
+		assert_eq!(
+			report(Some(&before), &after),
+			Some(json!({
+				"fall": { "instructions": { "base": side("unfitted"), "head": side("unfitted"), "sampled": false } },
+				"new": { "instructions": { "head": side("O(1)"), "sampled": false } },
+				"scan": { "instructions": {
+					"base": side("O(n)"), "head": side("O(n²)"), "sampled": false, "change": "regressed",
+				} },
+				"sort": { "instructions": {
+					"base": side("O(n log n)"), "head": side("O(n log n)"), "sampled": false, "change": "held",
+				} },
+			}))
+		);
+
+		let run = report(None, &measures(&falling, "time")).unwrap();
+		assert_eq!(
+			run,
+			json!({ "fall": { "time": { "head": side("unfitted"), "sampled": true } } })
+		);
+
+		// A sampled head too short to fit leaves the base's exact fit exact.
+		let mut short = measures(&falling[..2], "instructions");
+		short.values_mut().for_each(|m| m[0].spread = Some((1.0, 200.0)));
+		assert_eq!(
+			report(Some(&measures(&falling, "instructions")), &short).unwrap()["fall"]["instructions"],
+			json!({ "base": side("unfitted"), "sampled": false })
+		);
+	}
+
+	#[test]
+	fn reports_each_side_alone_where_they_share_too_few_sizes() {
+		let before = line("scan", &[100.0, 1_000.0, 10_000.0], 0.0, 1.0);
+		let after = line("scan", &[128.0, 2_048.0, 16_384.0], 0.0, 1.0);
+		assert_eq!(
+			report(Some(&before), &after).unwrap()["scan"]["instructions"],
+			serde_json::json!({
+				"base": { "class": "O(n)", "sizes": 3 },
+				"head": { "class": "O(n)", "sizes": 3 },
+				"sampled": false,
+				"change": "apart",
+			})
 		);
 	}
 

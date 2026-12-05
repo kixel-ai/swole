@@ -62,13 +62,13 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 			let mut options = both.clone();
 			options.cargo = args.clone();
 			options.slot = "head";
-			let (counted, jobs) = crate::prepare(&dir, &options, &counter)?;
-			Some((options, counted, jobs))
+			let prepared = crate::prepare(&dir, &options, &counter)?;
+			Some((options, prepared))
 		}
 		None => None,
 	};
 	let mut after = match &head_jobs {
-		Some((options, counted, jobs)) => crate::measure_jobs(counted, jobs, options, &counter, false)?,
+		Some((options, prepared)) => crate::measure_jobs(prepared, options, &counter, false)?,
 		None => {
 			eprintln!("swole: the working tree has nothing the cargo args select, so counts none");
 			Counts::none(&counter)
@@ -82,7 +82,7 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 		// Whose benchmarks they are: every worktree and no other clone of the repository shares it.
 		let repo = git(&top, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
 		let floors = noise::Floors::learn(&after, &repo, |names| {
-			let (options, counted, jobs) = head_jobs
+			let (options, prepared) = head_jobs
 				.as_ref()
 				.expect("a tree that counted a benchmark has its jobs");
 			let mut options = options.clone();
@@ -90,7 +90,7 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 			// A kept result would repeat the first count exactly and learn no noise, and a recount is
 			// one of many, which is no result to keep.
 			options.no_cache = true;
-			crate::measure_jobs(counted, jobs, &options, &counter, false)
+			crate::measure_jobs(prepared, &options, &counter, false)
 		})?;
 		// A benchmark that counted in another series on each side has no floor for either.
 		let mut floors = floors;
@@ -105,6 +105,15 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 	};
 	drop(lock);
 	if let Some(wanted) = &options.benchmarks {
+		// Even where the other side counted it, which would otherwise read as added or removed.
+		let vanished: Vec<&str> = wanted
+			.iter()
+			.filter(|name| before.skipped.contains(*name) || after.skipped.contains(*name))
+			.map(String::as_str)
+			.collect();
+		if !vanished.is_empty() {
+			return Err(crate::vanished(&vanished, &counter.hidden_cpu_features()));
+		}
 		missing(wanted, |name| {
 			before.counts.contains_key(name) || after.counts.contains_key(name)
 		})?;
@@ -182,30 +191,95 @@ pub struct Checkout {
 	pub sha: String,
 	/// Where to build it: the same place within the worktree as the run is within the repository.
 	pub dir: PathBuf,
+	/// The root of the detached worktree.
+	pub root: PathBuf,
+	/// The original repository root, before moving into the detached worktree.
+	pub source: PathBuf,
 	/// The options to build it with, its Cargo args moved into the worktree and its target
 	/// directory there.
 	pub options: Options,
 	/// Held until dropped, so no other compare or time checks out another commit under this one.
-	_lock: std::fs::File,
+	_held: Held,
+}
+
+enum Held {
+	Cached { _lock: std::fs::File },
+	Fresh { _tree: Fresh },
+}
+
+struct Fresh {
+	top: PathBuf,
+	root: PathBuf,
+	_scratch: crate::cargo::Scratch,
+}
+
+impl Drop for Fresh {
+	fn drop(&mut self) {
+		if let Some(root) = self.root.to_str()
+			&& let Err(err) = git(&self.top, &["worktree", "remove", "--force", root])
+		{
+			eprintln!("swole: {err}");
+		}
+	}
 }
 
 impl Checkout {
 	/// Checks `base` out, waiting for any other compare or time of this repository to finish.
 	pub fn new(base: &str, options: &Options) -> Result<Self, String> {
+		Self::open(base, options, false)
+	}
+
+	/// Checks a clean HEAD out in a fresh worktree so ignored files cannot configure an export.
+	pub fn export(options: &Options) -> Result<Self, String> {
+		Self::open("HEAD", options, true)
+	}
+
+	fn open(base: &str, options: &Options, export: bool) -> Result<Self, String> {
 		let top = PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"])?);
 		let prefix = git(Path::new("."), &["rev-parse", "--show-prefix"])?;
 		let sha = git(
 			Path::new("."),
-			&["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+			&[
+				"rev-parse",
+				"--verify",
+				"--end-of-options",
+				&format!("{base}^{{commit}}"),
+			],
 		)?;
 		let real = top
 			.canonicalize()
 			.map_err(|e| format!("cannot resolve {}: {e}", top.display()))?;
-		let tree = worktree(&real)?;
-		let lock = tree.with_extension("lock");
-		let lock = std::fs::File::create(&lock).map_err(|e| format!("cannot create {}: {e}", lock.display()))?;
-		lock.lock()
-			.map_err(|e| format!("cannot lock compare's worktree: {e}"))?;
+		let cached = worktree(&real)?;
+		let (tree, held) = if export {
+			let status = git(
+				&top,
+				&[
+					"status",
+					"--porcelain=v1",
+					"--untracked-files=all",
+					"--ignore-submodules=none",
+				],
+			)?;
+			if !status.is_empty() || git(&top, &["rev-parse", "HEAD"])? != sha {
+				return Err(
+					"--save-builds requires a clean working tree at HEAD (including untracked files)".to_owned(),
+				);
+			}
+			let scratch = crate::cargo::Scratch::in_dir(cached.parent().expect("the cache has a directory"))?;
+			let root = scratch.0.join("checkout");
+			let fresh = Fresh {
+				top: top.clone(),
+				root: root.clone(),
+				_scratch: scratch,
+			};
+			(root, Held::Fresh { _tree: fresh })
+		} else {
+			let lock = cached.with_extension("lock");
+			let lock = std::fs::File::create(&lock).map_err(|e| format!("cannot create {}: {e}", lock.display()))?;
+			lock.lock()
+				.map_err(|e| format!("cannot lock compare's worktree: {e}"))?;
+			(cached, Held::Cached { _lock: lock })
+		};
 		checkout(&top, &tree, &sha)?;
 		let mut moved = options.clone();
 		// The base builds into the worktree's own target directory, kept warm with it: one the
@@ -219,8 +293,10 @@ impl Checkout {
 			base: base.to_owned(),
 			sha,
 			dir: tree.join(prefix),
+			root: tree,
+			source: real,
 			options: moved,
-			_lock: lock,
+			_held: held,
 		})
 	}
 
@@ -231,11 +307,12 @@ impl Checkout {
 
 	/// What the base and the working tree where the run is each build of their Cargo args, the
 	/// working tree's those of `options`, as compare selects each side.
-	pub fn select(&self, options: &Options) -> Result<Sides, String> {
-		let (base, head) = (parse(&self.options.cargo)?, parse(&options.cargo)?);
+	pub fn select(&self, options: &Options, head: Option<&Self>) -> Result<Sides, String> {
+		let (head_dir, head_options) = head.map_or((Path::new("."), options), |head| (&head.dir, &head.options));
+		let (base, head) = (parse(&self.options.cargo)?, parse(&head_options.cargo)?);
 		let before = pick(&self.dir, &self.options, &base, &self.base)?;
 		// The run's own directory is the working tree's whether or not Git tracks it yet.
-		let after = pick_in(Path::new("."), options, &head, "the working tree")?;
+		let after = pick_in(head_dir, head_options, &head, "the working tree")?;
 		neither(&self.base, &before, &after)?;
 		Ok(Sides {
 			base: before.args,
@@ -360,6 +437,21 @@ fn parse(args: &[String]) -> Result<Vec<Arg>, String> {
 		});
 	}
 	Ok(out)
+}
+
+/// Spells selectors the same way for exports with and without a paired base.
+pub(crate) fn normalize_selectors(args: &[String]) -> Result<Vec<String>, String> {
+	let mut normalized = Vec::new();
+	for arg in parse(args)? {
+		match arg {
+			Arg::Package(name) => normalized.extend(["-p".to_owned(), name]),
+			Arg::Bench(name) => normalized.extend(["--bench".to_owned(), name]),
+			Arg::Exclude(name) => normalized.extend(["--exclude".to_owned(), name]),
+			Arg::Features(names) => normalized.extend(["--features".to_owned(), names.join(",")]),
+			Arg::Other(arg) => normalized.push(arg),
+		}
+	}
+	Ok(normalized)
 }
 
 /// What one side builds: the Cargo args, or none when it has nothing they select, and what of
@@ -650,7 +742,11 @@ fn dirty_submodules(status: &str) -> Result<(), String> {
 /// where it builds, and only each side's own may configure its build. `top` is canonical.
 fn worktree(top: &Path) -> Result<PathBuf, String> {
 	let cache = crate::cache()?;
-	if cache.starts_with(top) {
+	if cache
+		.canonicalize()
+		.map_err(|e| format!("cannot resolve {}: {e}", cache.display()))?
+		.starts_with(top)
+	{
 		return Err(format!(
 			"the cache {} is inside the repository, where its .cargo/config.toml would configure the base: point XDG_CACHE_HOME outside it",
 			cache.display()
@@ -686,10 +782,23 @@ fn rebase(args: &[String], top: &Path, tree: &Path) -> Result<Vec<String>, Strin
 			out.push(arg.clone());
 			continue;
 		};
-		let rebased = if Path::new(path).is_absolute() {
+		let manifest = Path::new(path);
+		#[cfg(windows)]
+		let resolved = if manifest.has_root() || matches!(manifest.components().next(), Some(std::path::Component::Prefix(_)))
+		{
+			Some(std::path::absolute(manifest).map_err(|e| format!("cannot resolve {path}: {e}"))?)
+		} else {
+			None
+		};
+		#[cfg(windows)]
+		let manifest = resolved.as_deref().unwrap_or(manifest);
+		let rebased = if manifest.is_absolute() {
 			// The nearest directory up that exists, since the manifest may be only the base's.
-			let path = Path::new(path);
-			let existing = path.ancestors().find(|dir| dir.exists()).expect("the root exists");
+			let path = manifest;
+			let existing = path
+				.ancestors()
+				.find(|dir| dir.exists())
+				.ok_or_else(|| format!("cannot locate --manifest-path {}", path.display()))?;
 			let canonical = existing
 				.canonicalize()
 				.map_err(|e| format!("cannot resolve {}: {e}", existing.display()))?
@@ -927,7 +1036,7 @@ mod tests {
 			rebased,
 			args(&[
 				"--manifest-path",
-				"/base/Cargo.toml",
+				tree.join("Cargo.toml").to_str().unwrap(),
 				"--locked",
 				"--",
 				"--manifest-path",
@@ -937,7 +1046,7 @@ mod tests {
 		let equals = format!("--manifest-path={manifest}");
 		assert_eq!(
 			rebase(&args(&[&equals]), &top, tree).unwrap(),
-			args(&["--manifest-path=/base/Cargo.toml"])
+			args(&[&format!("--manifest-path={}", tree.join("Cargo.toml").display())])
 		);
 		assert_eq!(
 			rebase(&args(&["--manifest-path", "Cargo.toml"]), &top, tree).unwrap(),
@@ -947,7 +1056,10 @@ mod tests {
 		let gone = top.join("gone/Cargo.toml");
 		assert_eq!(
 			rebase(&args(&["--manifest-path", gone.to_str().unwrap()]), &top, tree).unwrap(),
-			args(&["--manifest-path", "/base/gone/Cargo.toml"])
+			args(&[
+				"--manifest-path",
+				tree.join("gone").join("Cargo.toml").to_str().unwrap()
+			])
 		);
 		let err = rebase(&args(&["--manifest-path", manifest]), &top.join("src"), tree).unwrap_err();
 		assert!(err.contains("outside the repository"), "{err}");
@@ -964,11 +1076,13 @@ mod tests {
 			reused: BTreeSet::new(),
 			details: BTreeMap::new(),
 			functions: BTreeMap::new(),
+			callers: BTreeMap::new(),
 			sites: BTreeMap::new(),
 			throughput: BTreeMap::new(),
 			text: BTreeMap::new(),
 			env: BTreeMap::new(),
 			files: BTreeMap::new(),
+			skipped: BTreeSet::new(),
 		}
 	}
 

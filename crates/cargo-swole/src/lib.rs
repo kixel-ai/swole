@@ -10,6 +10,7 @@ mod attribution;
 	allow(dead_code, reason = "elsewhere it neither profiles nor traces")
 )]
 mod bench;
+mod bench_builds;
 mod bisect;
 mod callgrind;
 mod cargo;
@@ -50,8 +51,13 @@ mod cores {
 }
 mod fingerprint;
 mod heap;
+mod hot;
+#[cfg(windows)]
+mod inject;
 mod inputs;
 mod inspect;
+#[cfg(unix)]
+mod mbx;
 mod metrics;
 mod noise;
 #[cfg_attr(
@@ -68,10 +74,15 @@ mod preload;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "elsewhere nothing profiles"))]
 mod profile;
 mod recorded;
+#[cfg_attr(windows, allow(dead_code, reason = "Windows cannot reuse measured counts"))]
 mod reuse;
 mod scaling;
 mod sites;
+#[cfg(unix)]
 mod test;
+mod timing;
+#[cfg(windows)]
+mod windows;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -117,13 +128,17 @@ name a line, as --benchmarks reads them. CodSpeed targets run their benchmarks t
 
 options:
   --benchmarks <file>  measure only the benchmarks it names, one a line; any it names that no
-                       benchmark has fails the run
+                       benchmark has, or that only the host and not sim's Valgrind lists, fails
+                       the run
   --allow-missing      with --benchmarks, report each name no benchmark has and measure the
                        rest, failing only when none is there, as a bisect step needs (no <base>)
   --out <file>         write the headline measures as Kixel Quest's metrics.json: instructions
                        for quick, instructions and estimated cycles for sim, time for bench,
                        with heap allocations and recorded counts (sim and quick: no <base>)
-  --report <file>      write every measure of every benchmark as JSON
+  --report <file>      write every measure of every benchmark as JSON, or for bisect, the
+                       steps and culprit attribution
+  --save-builds <dir>  export a clean HEAD's linked executables (bench on Linux and macOS)
+  --base-builds <dir>  reuse trusted linked executables (paired bench on Linux and macOS)
   --no-cache           measure every benchmark fresh, and keep nothing (quick and sim reuse a
                        result whose executable, libraries, launch, and everything its processes
                        read are as they were)
@@ -146,11 +161,18 @@ pub fn main() -> ExitCode {
 		print!("{}", fingerprint::cpu());
 		return ExitCode::SUCCESS;
 	}
-	if args.first().map(String::as_str) == Some(test::GRANTED) {
+	#[cfg(unix)]
+	if matches!(args.first().map(String::as_str), Some(test::GRANTED | test::BATCH)) {
 		// Returns only when it could not become the batch, which, like any program swole runs,
 		// gets none of the capabilities a wrapper raised.
 		let err = perf::drop_ambient()
-			.and_then(|()| test::granted(&args[1..]))
+			.and_then(|()| {
+				if args[0] == test::BATCH {
+					test::batch(&args[1..])
+				} else {
+					test::granted(&args[1..])
+				}
+			})
 			.unwrap_err();
 		eprintln!("swole: {err}");
 		return ExitCode::FAILURE;
@@ -206,6 +228,12 @@ impl Mode {
 fn cli(args: &[String]) -> Result<(), String> {
 	let (command, rest) = args.split_first().ok_or(USAGE)?;
 	if let Some(mode) = Mode::parse(command) {
+		#[cfg(windows)]
+		match mode {
+			Mode::Quick => return Err("swole quick needs Linux perf counters and pinned inputs".into()),
+			Mode::Sim => return Err("swole sim needs Linux with Valgrind Callgrind".into()),
+			Mode::Bench => {}
+		}
 		// A base is a commit, and no commit's name starts with a dash.
 		let (base, rest) = match rest.split_first() {
 			Some((base, rest)) if !base.starts_with('-') => (Some(base.as_str()), rest),
@@ -227,6 +255,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 					false,
 				);
 				print!("{}", metrics::details(None, &counts.shown(), &BTreeMap::new(), &pick));
+				print!("{}", hot::table(&counts, options.all_details));
 				print!("{}", scaling::table(None, &counts.shown()));
 				if let Some(out) = &options.out {
 					metrics::File::counts(&counts, &counter)?.write(out)?;
@@ -241,7 +270,10 @@ fn cli(args: &[String]) -> Result<(), String> {
 		};
 	}
 	match command.as_str() {
+		#[cfg(unix)]
 		"test" => test::test(rest),
+		#[cfg(not(unix))]
+		"test" => Err("swole test needs Unix process groups".to_owned()),
 		"inspect" => inspect::inspect(rest),
 		"bisect" => bisect::bisect(rest),
 		"list" => {
@@ -250,9 +282,13 @@ fn cli(args: &[String]) -> Result<(), String> {
 				Some((dashes, cargo)) if dashes == "--" => cargo,
 				Some(_) => return Err(USAGE.to_owned()),
 			};
+			// Resolved, so Cargo reads its config from the parents swole checks for a runner, and on
+			// Windows without the verbatim `\\?\` prefix.
 			let dir = Path::new(".")
 				.canonicalize()
 				.map_err(|e| format!("cannot resolve the working directory: {e}"))?;
+			#[cfg(windows)]
+			let dir = windows::ordinary(&dir)?;
 			let names = cargo::names(&dir, &cargo::Build { args: cargo })?;
 			// A listing that finds none fails as a run that measures none does.
 			if names.is_empty() {
@@ -318,6 +354,8 @@ pub(crate) struct Options {
 	allow_missing: bool,
 	out: Option<PathBuf>,
 	report: Option<PathBuf>,
+	save_builds: Option<PathBuf>,
+	base_builds: Option<PathBuf>,
 	/// Whether stdout prints every measure of every benchmark, rather than only what moved.
 	all_details: bool,
 	/// How many jobs run at once, when given.
@@ -339,6 +377,8 @@ impl Options {
 			allow_missing: false,
 			out: None,
 			report: None,
+			save_builds: None,
+			base_builds: None,
 			all_details: false,
 			jobs: None,
 			no_cache: false,
@@ -359,6 +399,8 @@ impl Options {
 				"--allow-missing" => options.allow_missing = true,
 				"--out" => options.out = Some(PathBuf::from(value()?)),
 				"--report" => options.report = Some(PathBuf::from(value()?)),
+				"--save-builds" => options.save_builds = Some(PathBuf::from(value()?)),
+				"--base-builds" => options.base_builds = Some(PathBuf::from(value()?)),
 				"--all-details" => options.all_details = true,
 				"--no-cache" => options.no_cache = true,
 				"--jobs" => {
@@ -377,6 +419,17 @@ impl Options {
 			}
 		}
 		let name = mode.name();
+		if mode != Mode::Bench && options.save_builds.is_some() {
+			return Err("--save-builds requires swole bench".to_owned());
+		}
+		if (mode != Mode::Bench || !base) && options.base_builds.is_some() {
+			return Err("--base-builds requires swole bench <base>".to_owned());
+		}
+		if !cfg!(any(target_os = "linux", target_os = "macos"))
+			&& (options.save_builds.is_some() || options.base_builds.is_some())
+		{
+			return Err("--save-builds and --base-builds need Linux or macOS".to_owned());
+		}
 		if options.allow_missing && options.benchmarks.is_none() {
 			return Err("--allow-missing tolerates names --benchmarks lists: give it one".to_owned());
 		}
@@ -434,13 +487,27 @@ pub(crate) struct Job {
 	/// Each variable its build read, as [`inputs::Units::env`] names it.
 	build: BTreeSet<String>,
 	/// Each directory whose paths belong to the checkout or the build, not the host.
-	owned: BTreeSet<PathBuf>,
+	owned: BTreeMap<PathBuf, String>,
+	/// Where setup writes scratch files under the build, as [`inputs::Units::scratch`] names it.
+	scratch: BTreeSet<PathBuf>,
 	/// The rustflags the host gave its build, which its count depends on, none for a program
 	/// built elsewhere.
 	rustflags: fingerprint::HostFlags,
+	/// Whether only Valgrind lists its benchmark, as a fallback for a CPU feature it hides, so no
+	/// native pass beside its count can run it.
+	valgrind_only: bool,
 }
 
 impl Job {
+	fn input_roots<'a>(&'a self, dir: &'a Path) -> inputs::Roots<'a> {
+		let temp = match self.command.get_envs().find(|(key, _)| *key == "TMPDIR") {
+			Some((_, value)) => PathBuf::from(value.unwrap_or(OsStr::new("/tmp"))),
+			None => std::env::temp_dir(),
+		};
+		let temp = self.command.get_current_dir().unwrap_or(dir).join(temp);
+		inputs::Roots::new(&self.owned, dir, self.scratch.iter().cloned().chain([temp]))
+	}
+
 	/// Whether swole's harness runs it with `SWOLE_BENCH` naming its benchmark, which then says
 	/// whether another thread ran beside it: CodSpeed's crates and a program say nothing.
 	pub(crate) fn watched(&self) -> bool {
@@ -449,19 +516,185 @@ impl Job {
 
 	/// A new command that launches the job as its own does, so a job can run more than once.
 	pub(crate) fn command(&self) -> Command {
-		let mut command = Command::new(self.command.get_program());
-		command.args(self.command.get_args());
-		for (key, value) in self.command.get_envs() {
-			match value {
-				Some(value) => command.env(key, value),
-				None => command.env_remove(key),
-			};
-		}
-		if let Some(dir) = self.command.get_current_dir() {
-			command.current_dir(dir);
-		}
-		command
+		relaunch(&self.command, self.command.get_program())
 	}
+
+	/// A new command that launches the job as its own does, but runs `program` in its place.
+	#[cfg(unix)]
+	pub(crate) fn command_running(&self, program: &Path) -> Command {
+		relaunch(&self.command, program.as_os_str())
+	}
+}
+
+/// A new command that launches `program` with `command`'s arguments, environment, and directory.
+fn relaunch(command: &Command, program: &OsStr) -> Command {
+	let mut new = Command::new(program);
+	new.args(command.get_args());
+	for (key, value) in command.get_envs() {
+		match value {
+			Some(value) => new.env(key, value),
+			None => new.env_remove(key),
+		};
+	}
+	if let Some(dir) = command.get_current_dir() {
+		new.current_dir(dir);
+	}
+	new
+}
+
+/// A `sim` job's executable as it launches: a hardlink to it, or a copy where one cannot link, at a
+/// path of one length wherever the executable is, since its path, as `argv[0]` and `AT_EXECFN`,
+/// sits on the initial stack, and a program copies `argv[0]` to its heap, where a longer one can
+/// take another size class. Not a symlink, since `/proc/self/exe` and `/proc/self/maps` would
+/// still name the real path, and glibc reads the latter into a heap buffer as it starts a Rust
+/// program's main thread, moving every address after it with the checkout's length. Under
+/// `/tmp`, whose path, unlike `$TMPDIR`'s, is the same on every host, and whose reads
+/// [`inputs`] counts as the launch's. Named as the executable is, which a multi-call program such
+/// as `sh` reads. Removed when dropped.
+pub(crate) struct Launch {
+	dir: PathBuf,
+	path: PathBuf,
+}
+
+impl Launch {
+	/// Only `sim` launches so, which needs Linux.
+	#[cfg(not(unix))]
+	pub(crate) fn new(_: &Command) -> Result<Self, String> {
+		Err("swole sim needs Linux with Valgrind Callgrind".to_owned())
+	}
+
+	/// Links or copies the program `command` launches, found on its `PATH` as `exec` would find it.
+	#[cfg(unix)]
+	pub(crate) fn new(command: &Command) -> Result<Self, String> {
+		use std::os::unix::fs::DirBuilderExt;
+		static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+		let program = executable(command)?;
+		let name = program
+			.file_name()
+			.ok_or_else(|| format!("{} names no file", program.display()))?;
+		// Linking a symlink, such as Debian's `sh` to `dash`, would link the symlink itself,
+		// whose relative target then names a file beside the link that does not exist.
+		let target =
+			std::fs::canonicalize(&program).map_err(|e| format!("cannot resolve {}: {e}", program.display()))?;
+		noexec()?;
+		loop {
+			let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			// A pid fits in 8 hex digits, so every link's path is as long.
+			let dir = PathBuf::from(format!("/tmp/swole-{:08x}{n:08x}", std::process::id()));
+			match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+				Ok(()) => {}
+				// Another run's, or one a crashed run left.
+				Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+				Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
+			}
+			let launch = Self {
+				path: dir.join(name),
+				dir,
+			};
+			match std::fs::hard_link(&target, &launch.path) {
+				Ok(()) => {}
+				// `/tmp` on another filesystem, or a file another user owns under
+				// `fs.protected_hardlinks`, such as a Nix store's `sh`.
+				Err(e)
+					if matches!(
+						e.kind(),
+						std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::PermissionDenied
+					) =>
+				{
+					copy(&target, &launch.path)?;
+				}
+				Err(e) => {
+					return Err(format!(
+						"cannot link {} to {}: {e}",
+						launch.path.display(),
+						target.display()
+					));
+				}
+			}
+			return Ok(launch);
+		}
+	}
+
+	/// `command`, launched through the link or copy. Keeps no `pre_exec` hook `command` has, so
+	/// build it before adding one.
+	pub(crate) fn command(&self, command: &Command) -> Command {
+		relaunch(command, self.path.as_os_str())
+	}
+}
+
+impl Drop for Launch {
+	fn drop(&mut self) {
+		let _ = std::fs::remove_file(&self.path);
+		let _ = std::fs::remove_dir(&self.dir);
+	}
+}
+
+/// Copies the executable `from` to `to` with a `cp` of its own: were swole to hold the copy's
+/// writable descriptor, a process another of swole's threads forked meanwhile would keep it until
+/// that process execs, failing any exec of the copy with `ETXTBSY`.
+#[cfg(unix)]
+pub(crate) fn copy(from: &Path, to: &Path) -> Result<(), String> {
+	let out = Command::new("cp")
+		.arg("--")
+		.arg(from)
+		.arg(to)
+		.stdin(std::process::Stdio::null())
+		.output()
+		.map_err(|e| format!("cannot run cp: {e}"))?;
+	if !out.status.success() {
+		return Err(format!(
+			"cannot copy {} to {} ({}): {}",
+			from.display(),
+			to.display(),
+			out.status,
+			String::from_utf8_lossy(&out.stderr).trim()
+		));
+	}
+	Ok(())
+}
+
+/// Fails when `/tmp` is mounted `noexec`, where no executable [`Launch`] places there can run.
+#[cfg(unix)]
+fn noexec() -> Result<(), String> {
+	#[cfg(target_os = "linux")]
+	{
+		let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+		// SAFETY: the path is a NUL-terminated literal and `stat` is written before it is read.
+		if unsafe { libc::statvfs(c"/tmp".as_ptr(), stat.as_mut_ptr()) } != 0 {
+			return Err(format!("cannot stat /tmp: {}", std::io::Error::last_os_error()));
+		}
+		// SAFETY: statvfs returned 0, so it filled `stat`.
+		if unsafe { stat.assume_init() }.f_flag & libc::ST_NOEXEC != 0 {
+			return Err(
+				"/tmp is mounted noexec, and `sim` launches each benchmark from there so its path is as long on every checkout".to_owned(),
+			);
+		}
+	}
+	Ok(())
+}
+
+/// The absolute path of the executable `command` launches: its program, beside its directory
+/// when relative, or the first executable of that name on its `PATH` when a bare name.
+#[cfg(unix)]
+fn executable(command: &Command) -> Result<PathBuf, String> {
+	use std::os::unix::fs::PermissionsExt;
+	let program = Path::new(command.get_program());
+	let cwd = match command.get_current_dir() {
+		Some(dir) => dir.to_owned(),
+		None => std::env::current_dir().map_err(|e| format!("cannot read the working directory: {e}"))?,
+	};
+	if program.components().count() > 1 || program.is_absolute() {
+		return Ok(cwd.join(program));
+	}
+	let path = match command.get_envs().find(|(key, _)| *key == "PATH") {
+		Some((_, path)) => path.map(OsStr::to_owned),
+		None => std::env::var_os("PATH"),
+	}
+	.unwrap_or_default();
+	std::env::split_paths(&path)
+		.map(|dir| cwd.join(dir).join(program))
+		.find(|file| std::fs::metadata(file).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0))
+		.ok_or_else(|| format!("cannot find {} on PATH", program.display()))
 }
 
 /// One measure of a benchmark beside its headline, in its unit.
@@ -508,6 +741,8 @@ pub(crate) struct Counts {
 	pub details: BTreeMap<String, Vec<Measure>>,
 	/// The self cost of each function in a benchmark's first run, from sim's Callgrind profiles.
 	pub functions: BTreeMap<String, callgrind::Functions>,
+	/// Each function's callers in a benchmark's first run, from sim's Callgrind profiles.
+	pub callers: BTreeMap<String, callgrind::Callers>,
 	/// Where the allocations of a benchmark's first run came from, from sim's Callgrind profiles,
 	/// of each benchmark with allocation counts.
 	pub sites: BTreeMap<String, sites::Sites>,
@@ -520,6 +755,9 @@ pub(crate) struct Counts {
 	/// Each path each benchmark's processes read outside its measured calls, relative to the
 	/// directory swole counted in when under it.
 	pub files: BTreeMap<String, Vec<String>>,
+	/// The benchmarks the host lists and Valgrind does not, whose args check a CPU feature Valgrind
+	/// hides, which `sim` skips.
+	pub skipped: BTreeSet<String>,
 }
 
 impl Counts {
@@ -535,11 +773,13 @@ impl Counts {
 			reused: BTreeSet::new(),
 			details: BTreeMap::new(),
 			functions: BTreeMap::new(),
+			callers: BTreeMap::new(),
 			sites: BTreeMap::new(),
 			throughput: BTreeMap::new(),
 			text: BTreeMap::new(),
 			env: BTreeMap::new(),
 			files: BTreeMap::new(),
+			skipped: BTreeSet::new(),
 		}
 	}
 
@@ -610,6 +850,14 @@ impl Counter {
 		let counter = match mode {
 			Mode::Sim => {
 				let fingerprint = Fingerprint::probe()?;
+				let hidden = fingerprint.hidden_cpu_features();
+				if !hidden.is_empty() {
+					eprintln!(
+						"swole: Valgrind hides this host's CPU features {}, so code that picks a path by them counts \
+						 its fallback under sim",
+						hidden.join(", ")
+					);
+				}
 				Self {
 					fingerprint: fingerprint.label(),
 					host: fingerprint.describe(),
@@ -669,6 +917,15 @@ impl Counter {
 				format!("instructions:u ({fingerprint})"),
 				"instructions",
 			)],
+		}
+	}
+
+	/// The CPU features this host has and the CPU a count sees lacks: Valgrind's hidden ones under
+	/// `sim`, none natively.
+	pub(crate) fn hidden_cpu_features(&self) -> Vec<&'static str> {
+		match &self.kind {
+			CounterKind::Valgrind(fingerprint) => fingerprint.hidden_cpu_features(),
+			CounterKind::Perf { .. } => Vec::new(),
 		}
 	}
 
@@ -775,6 +1032,49 @@ fn valgrind(detail: Dump) -> Result<Command, String> {
 	Ok(command)
 }
 
+/// `command` under the Valgrind every count runs under, writing no profile, so it sees the CPU a
+/// count does: a harness target's listing under it names the benchmarks `sim` can count.
+/// It runs as a count does, on one CPU with the preload that serves it one, so args that size by
+/// the CPUs list as they evaluate counted.
+pub(crate) fn under_valgrind(command: &Command, label: &str, preload: &Path) -> Result<Command, String> {
+	let mut command = clone(command);
+	resolve_valgrind_lib(&mut command)?;
+	command.env(ONE_CPU, "1");
+	let mut valgrind = valgrind(Dump::Function)?;
+	perf::pin_command(&mut valgrind, &[sim_cpu()?]);
+	valgrind
+		.arg("--callgrind-out-file=/dev/null")
+		.arg(command.get_program())
+		.args(command.get_args());
+	if let Some(cwd) = command.get_current_dir() {
+		valgrind.current_dir(cwd);
+	}
+	let env = environment(&command, preload, label, false)?;
+	valgrind.env_clear().envs(env).stdin(std::process::Stdio::null());
+	Ok(valgrind)
+}
+
+/// `command`'s program, arguments, directory, and environment, in a command of their own.
+fn clone(command: &Command) -> Command {
+	let mut copy = Command::new(command.get_program());
+	copy.args(command.get_args());
+	if let Some(cwd) = command.get_current_dir() {
+		copy.current_dir(cwd);
+	}
+	for (key, value) in command.get_envs() {
+		match value {
+			Some(value) => copy.env(key, value),
+			None => copy.env_remove(key),
+		};
+	}
+	copy
+}
+
+/// The host's CPU features the CPU Valgrind presents hides, as `sim` probes it.
+pub(crate) fn hidden_cpu_features() -> Result<Vec<&'static str>, String> {
+	Ok(Fingerprint::probe()?.hidden_cpu_features())
+}
+
 /// Resolves a relative Valgrind library override before a job changes directory.
 fn resolve_valgrind_lib(command: &mut Command) -> Result<(), String> {
 	const KEY: &str = "VALGRIND_LIB";
@@ -791,15 +1091,37 @@ fn resolve_valgrind_lib(command: &mut Command) -> Result<(), String> {
 
 /// swole's directory in the user's cache, created when missing, as a canonical path.
 pub(crate) fn cache() -> Result<PathBuf, String> {
-	let cache = std::env::var_os("XDG_CACHE_HOME")
+	let cache = match std::env::var_os("XDG_CACHE_HOME")
+		.or_else(|| cfg!(windows).then(|| std::env::var_os("LOCALAPPDATA")).flatten())
 		.map(PathBuf::from)
 		.or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".cache")))
-		.ok_or("neither XDG_CACHE_HOME nor HOME is set, so swole's cache has nowhere to go")?
-		.join("swole");
-	std::fs::create_dir_all(&cache).map_err(|e| format!("cannot create {}: {e}", cache.display()))?;
-	cache
+	{
+		Some(cache) => {
+			let cache = cache.join("swole");
+			std::fs::create_dir_all(&cache).map_err(|e| format!("cannot create {}: {e}", cache.display()))?;
+			cache
+		}
+		// An account run without a profile, as `runas /noprofile` does, may set none of them: the
+		// directory captures go in, its `TEMP` once only it and the system can replace that, which
+		// other accounts may still add to, so the cache there is this account's alone.
+		#[cfg(windows)]
+		None => {
+			let cache = windows::capture_parent()
+				.map_err(|e| format!("none of XDG_CACHE_HOME, LOCALAPPDATA, or HOME is set, and {e}"))?
+				.join("swole");
+			windows::kept_directory(&cache)?;
+			cache
+		}
+		#[cfg(not(windows))]
+		None => return Err("neither XDG_CACHE_HOME nor HOME is set, so swole's cache has nowhere to go".to_owned()),
+	};
+	let canonical = cache
 		.canonicalize()
-		.map_err(|e| format!("cannot resolve {}: {e}", cache.display()))
+		.map_err(|e| format!("cannot resolve {}: {e}", cache.display()))?;
+	#[cfg(windows)]
+	return windows::ordinary(&canonical);
+	#[cfg(not(windows))]
+	Ok(canonical)
 }
 
 /// Valgrind on swole's own `PATH`, found once, so the fingerprint and every count run
@@ -814,6 +1136,12 @@ pub(crate) fn valgrind_version() -> Result<&'static str, String> {
 	found_valgrind().map(|(_, version)| version.as_str())
 }
 
+#[cfg(not(unix))]
+fn found_valgrind() -> Result<&'static (PathBuf, String), String> {
+	Err("swole sim needs Linux with Valgrind Callgrind".to_owned())
+}
+
+#[cfg(unix)]
 fn found_valgrind() -> Result<&'static (PathBuf, String), String> {
 	static VALGRIND: std::sync::OnceLock<Result<(PathBuf, String), String>> = std::sync::OnceLock::new();
 	VALGRIND
@@ -854,6 +1182,7 @@ fn found_valgrind() -> Result<&'static (PathBuf, String), String> {
 
 /// Fails with what to do unless `version`, as `valgrind --version` prints it, is 3.20 or later,
 /// which added the `--enable-debuginfod` option every launch passes.
+#[cfg(any(unix, test))]
 fn supported(version: &str) -> Result<(), String> {
 	let found = version.strip_prefix("valgrind-").and_then(|v| {
 		let mut parts = v.split('.').map(|part| part.parse::<u32>().ok());
@@ -869,6 +1198,7 @@ fn supported(version: &str) -> Result<(), String> {
 
 /// The executable `program` that `PATH` finds, if any: absolute, since what runs it may run in a
 /// directory of its own.
+#[cfg(unix)]
 pub(crate) fn which(program: &str) -> Option<PathBuf> {
 	use std::os::unix::fs::PermissionsExt;
 	std::env::split_paths(&std::env::var_os("PATH")?)
@@ -883,20 +1213,34 @@ pub(crate) fn which(program: &str) -> Option<PathBuf> {
 /// Counts the benchmarks in `dir` with `counter`: builds them, then runs each job. When
 /// `strict`, a wanted benchmark `dir` lacks fails it; a compare checks that across both trees.
 pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: bool) -> Result<Counts, String> {
-	let (dir, jobs) = prepare(dir, options, counter)?;
-	measure_jobs(&dir, &jobs, options, counter, strict)
+	let prepared = prepare(dir, options, counter)?;
+	measure_jobs(&prepared, options, counter, strict)
+}
+
+/// What [`prepare`] found: the jobs of the benchmarks in `dir`.
+pub(crate) struct Prepared {
+	pub(crate) dir: PathBuf,
+	pub(crate) jobs: Vec<Job>,
+	/// The benchmarks the host lists and Valgrind does not, which `sim` skips.
+	pub(crate) skipped: BTreeSet<String>,
 }
 
 /// The jobs of the benchmarks in `dir`: builds them and lists what each runs, for
 /// [`measure_jobs`] to count as often as it is asked, without building or listing them again.
-pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Result<(PathBuf, Vec<Job>), String> {
+/// Under `sim`, a harness target lists under Valgrind too, and its jobs are what Valgrind lists.
+pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Result<Prepared, String> {
 	// Absolute, since each job runs in a directory of its own choosing.
 	let dir = dir
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
 	let dir = &dir;
+	let mut skipped = BTreeSet::new();
 	let jobs = if options.programs.is_empty() {
-		cargo::jobs(dir, &cargo::Build { args: &options.cargo })?
+		let mut found = cargo::discover(dir, &cargo::Build { args: &options.cargo }, None)?;
+		if matches!(counter.kind, CounterKind::Valgrind(_)) {
+			skipped = found.under_valgrind()?;
+		}
+		found.jobs()
 	} else {
 		if let Some(build) = &options.build {
 			eprintln!("swole: {build}");
@@ -918,8 +1262,10 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 				expect: None,
 				codspeed: false,
 				build: BTreeSet::new(),
-				owned: BTreeSet::new(),
+				owned: BTreeMap::new(),
+				scratch: BTreeSet::new(),
 				rustflags: fingerprint::HostFlags::default(),
+				valgrind_only: false,
 			})
 			.collect()
 	};
@@ -929,27 +1275,66 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 			job.label
 		));
 	}
-	Ok((dir.clone(), jobs))
+	Ok(Prepared {
+		dir: dir.clone(),
+		jobs,
+		skipped,
+	})
+}
+
+/// Why `sim` cannot count `names`, which the host lists and Valgrind does not, CPU features
+/// `hidden` from it.
+pub(crate) fn vanished(names: &[&str], hidden: &[&str]) -> String {
+	let why = if hidden.is_empty() {
+		"its CPU differs from the host's".to_owned()
+	} else {
+		format!("Valgrind hides host CPU features {}", hidden.join(", "))
+	};
+	format!("{} listed natively, absent under Valgrind; {why}", names.join(", "))
 }
 
 /// Counts the benchmarks of `jobs`, from [`prepare`] in `dir`, that `options` wants. When
 /// `strict`, a wanted benchmark none has fails it.
 pub(crate) fn measure_jobs(
-	dir: &Path,
-	jobs: &[Job],
+	prepared: &Prepared,
 	options: &Options,
 	counter: &Counter,
 	strict: bool,
 ) -> Result<Counts, String> {
+	let Prepared { dir, jobs, skipped } = prepared;
 	let valgrind = matches!(counter.kind, CounterKind::Valgrind(_));
 	let preload = if valgrind { preload::sim()? } else { preload::install()? };
-	fits(&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?)?;
+	fits(
+		&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?,
+		LAUNCH + VALGRIND_ROOM,
+	)?;
 	let mut jobs: Vec<&Job> = jobs.iter().collect();
+	// A benchmark Valgrind lists none of is skipped, said so; one --benchmarks names fails the run
+	// unless --allow-missing.
+	let skipped: BTreeSet<String> = skipped
+		.iter()
+		.filter(|name| options.benchmarks.as_ref().is_none_or(|wanted| wanted.contains(*name)))
+		.cloned()
+		.collect();
+	if !skipped.is_empty() {
+		let names: Vec<&str> = skipped.iter().map(String::as_str).collect();
+		let why = vanished(&names, &counter.hidden_cpu_features());
+		if options.benchmarks.is_none() || options.allow_missing {
+			eprintln!("swole: warning: skipped {why}");
+		} else if strict {
+			return Err(why);
+		}
+		// Otherwise a compare fails on it, once both sides are counted.
+	}
 	if let Some(wanted) = &options.benchmarks {
 		// Where every job names its benchmark, a name none has fails before any runs.
 		if strict && jobs.iter().all(|job| job.expect.is_some()) {
 			let known: BTreeSet<&String> = jobs.iter().filter_map(|job| job.expect.as_ref()).collect();
-			absent(wanted, |name| known.contains(name), options.allow_missing)?;
+			absent(
+				wanted,
+				|name| known.contains(name) || skipped.contains(name),
+				options.allow_missing,
+			)?;
 		}
 		// A job that runs one known benchmark runs only when wanted; a program runs
 		// whichever it holds.
@@ -968,7 +1353,14 @@ pub(crate) fn measure_jobs(
 	let mut why: BTreeMap<String, Vec<String>> = BTreeMap::new();
 	let mut unkept: BTreeMap<String, Vec<String>> = BTreeMap::new();
 	for job in &jobs {
-		let (hit, plan) = match reuse.as_ref().map(|reuse| reuse.lookup(job, &preload)).transpose()? {
+		let (hit, plan) = match reuse
+			.as_ref()
+			// One only Valgrind lists keeps no result, which would hold no allocations once the
+			// host lists it too.
+			.filter(|_| !job.valgrind_only)
+			.map(|reuse| reuse.lookup(job, &preload, dir))
+			.transpose()?
+		{
 			Some(reuse::Lookup::Hit(found)) => (Some(*found), None),
 			Some(reuse::Lookup::Fresh(because, plan)) => {
 				why.entry(because).or_default().push(job.label.clone());
@@ -1049,6 +1441,7 @@ pub(crate) fn measure_jobs(
 		}
 	}
 	let mut counts = Counts::none(counter);
+	counts.skipped = skipped.clone();
 	counts.reused = reused_names;
 	// Every job has the build's flags, and with no job nothing counts under a fingerprint.
 	let rustflags = jobs.first().map(|job| job.rustflags.clone()).unwrap_or_default();
@@ -1199,11 +1592,13 @@ pub(crate) fn measure_jobs(
 			allocs.insert(found.name.clone(), measures);
 		}
 		if !found.functions.is_empty() {
+			counts.callers.insert(found.name.clone(), found.callers);
 			counts.functions.insert(found.name, found.functions);
 		}
 	}
 	let mut unpinned = Vec::new();
 	let mut unwatched = Vec::new();
+	let mut digests = inputs::Digests::new();
 	for (name, taken) in samples {
 		let details: Vec<Vec<Measure>> = taken.iter().map(|(_, details)| details.clone()).collect();
 		let mut details = summarize(&details).map_err(|err| format!("{name}: {err}"))?;
@@ -1229,11 +1624,11 @@ pub(crate) fn measure_jobs(
 				unwatched.push(name.clone());
 			}
 			let build = &job.build;
-			let outside: Vec<&Path> = std::iter::once(dir)
-				.chain(job.owned.iter().map(PathBuf::as_path))
-				.collect();
+			let outside = job.input_roots(dir);
 			counts.files.insert(name.clone(), trace.files(dir));
-			let host = trace.host(&outside);
+			let host = trace
+				.host(&outside, taken.len() == 1, &mut digests)
+				.map_err(|err| format!("{name}: {err}"))?;
 			counts.env.insert(
 				name.clone(),
 				inputs::Env {
@@ -1272,7 +1667,11 @@ pub(crate) fn measure_jobs(
 	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
 	if let Some(wanted) = &options.benchmarks {
 		if strict {
-			let absent = absent(wanted, |name| counts.counts.contains_key(name), options.allow_missing)?;
+			let absent = absent(
+				wanted,
+				|name| counts.counts.contains_key(name) || skipped.contains(name),
+				options.allow_missing,
+			)?;
 			if !absent.is_empty() {
 				report(&absent)?;
 			}
@@ -1282,6 +1681,7 @@ pub(crate) fn measure_jobs(
 		counts.threaded.retain(|name| wanted.contains(name));
 		counts.details.retain(|name, _| wanted.contains(name));
 		counts.functions.retain(|name, _| wanted.contains(name));
+		counts.callers.retain(|name, _| wanted.contains(name));
 		counts.sites.retain(|name, _| wanted.contains(name));
 		counts.throughput.retain(|name, _| wanted.contains(name));
 		counts.text.retain(|name, _| wanted.contains(name));
@@ -1459,29 +1859,60 @@ fn run(
 						};
 						let started = Instant::now();
 						let dir = work.join(index.to_string());
+						// The one CPU a `sim` job's processes run on: wherever the scheduler put this
+						// worker, so jobs of this run and of runs beside it spread as it spreads them.
+						let cpu = match &counter.kind {
+							CounterKind::Valgrind(_) => match sim_cpu() {
+								Ok(cpu) => Some(cpu),
+								Err(err) => {
+									failed.store(true, Ordering::Relaxed);
+									results.push((index, Err(err)));
+									break;
+								}
+							},
+							CounterKind::Perf { .. } => None,
+						};
 						let mut result = match &counter.kind {
-							CounterKind::Valgrind(probe) => one(job, &dir, preload, &probe.valgrind_dir),
+							CounterKind::Valgrind(probe) => one(
+								job,
+								&dir,
+								preload,
+								&probe.valgrind_dir,
+								cpu.expect("sim has a CPU per worker"),
+							),
 							CounterKind::Perf { pmu, passes, .. } => native(job, &dir, preload, pmu, passes, threaded),
 						};
 						// A harness job measures its one benchmark, whose allocations its own pass counts.
+						// One only Valgrind lists runs natively as no benchmark, so has no allocations counted.
+						if let (Ok([found]), true) = (result.as_deref(), job.valgrind_only) {
+							eprintln!(
+								"swole: warning: counted no allocations of {}, which only Valgrind lists, as a fallback for a \
+								 CPU feature it hides, so the native allocation pass cannot run it",
+								found.name
+							);
+						}
 						if let (Ok([found]), Some(heap)) = (result.as_deref_mut(), preloads.heap)
-							&& job.watched()
+							&& job.watched() && !job.valgrind_only
 						{
 							let pass = heap::Pass {
 								library: heap,
 								padded: true,
-								cpus: match &counter.kind {
-									CounterKind::Perf { pmu, .. } => Some(&pmu.cpus),
-									CounterKind::Valgrind(_) => None,
+								linked: matches!(counter.kind, CounterKind::Valgrind(_)),
+								cpus: match (&counter.kind, &cpu) {
+									(CounterKind::Perf { pmu, .. }, _) => Some(&pmu.cpus),
+									(CounterKind::Valgrind(_), cpu) => cpu.as_ref().map(std::slice::from_ref),
 								},
+								one_cpu: matches!(counter.kind, CounterKind::Valgrind(_)),
 							};
 							match heap::measure(job, pass, found.throughput, &dir) {
 								Ok(measurement) => {
+									if let Some(trace) = measurement.trace {
+										let exact = matches!(measurement.allocs, heap::Allocs::Counted(_))
+											&& !measurement.allocs.sampled();
+										found.inputs.extend_observations(&trace, Some(exact));
+									}
 									found.allocs = Some(measurement.allocs);
 									found.heap_input_error = measurement.input_error;
-									if let Some(trace) = measurement.trace {
-										found.inputs.extend_observations(&trace);
-									}
 								}
 								Err(err) => result = Err(err),
 							}
@@ -1532,33 +1963,32 @@ const PADS: usize = 16;
 
 /// How many bytes [`pad`] brings a job's arguments and environment to: room for a dev shell's
 /// several hundred KiB, and half the 2 MiB Linux takes in all under the default stack limit.
-const LAUNCH: usize = 1024 * 1024;
+pub(crate) const LAUNCH: usize = 1024 * 1024;
 
 /// How far a program's initial stack pointer sits below its strings, as Valgrind lays them out:
 /// each argument and variable with its NUL, the program's path once more for `AT_EXECFN`, and a
 /// pointer for each argument and variable. The rest it adds is the same for every job.
 fn launch(env: &BTreeMap<OsString, OsString>, args: &[&OsStr]) -> usize {
-	use std::os::unix::ffi::OsStrExt;
-	let strings = args.iter().map(|arg| arg.as_bytes().len() + 1).sum::<usize>()
-		+ args.first().map_or(0, |program| program.as_bytes().len() + 1)
+	let strings = args.iter().map(|arg| arg.as_encoded_bytes().len() + 1).sum::<usize>()
+		+ args.first().map_or(0, |program| program.as_encoded_bytes().len() + 1)
 		+ env
 			.iter()
-			.map(|(key, value)| key.as_bytes().len() + value.as_bytes().len() + 2)
+			.map(|(key, value)| key.as_encoded_bytes().len() + value.as_encoded_bytes().len() + 2)
 			.sum::<usize>();
 	strings + 8 * (args.len() + env.len())
 }
 
-/// Adds [`PADS`] variables to `env`, sized so the job's arguments and environment take
-/// [`LAUNCH`] bytes, so its initial stack, and every address a count could depend on, sits at the
-/// same place however long the checkout's path is or however large the host's environment.
-fn pad(env: &mut BTreeMap<OsString, OsString>, args: &[&OsStr]) -> Result<(), String> {
-	use std::os::unix::ffi::OsStrExt;
-	env.retain(|key, _| !key.as_bytes().starts_with(PAD.as_bytes()));
+/// Adds [`PADS`] variables to `env`, sized so the job's arguments and environment take `size`
+/// bytes, [`LAUNCH`] for a count, so its initial stack, and every address a count could depend on,
+/// sits at the same place however long the checkout's path is or however large the host's
+/// environment.
+fn pad(env: &mut BTreeMap<OsString, OsString>, args: &[&OsStr], size: usize) -> Result<(), String> {
+	env.retain(|key, _| !key.as_encoded_bytes().starts_with(PAD.as_bytes()));
 	let name = |i: usize| format!("{PAD}{i:02}");
 	// Each variable's name, `=`, NUL, and pointer.
 	let used = launch(env, args) + (0..PADS).map(|i| name(i).len() + 2 + 8).sum::<usize>();
-	let fill = LAUNCH.checked_sub(used).ok_or(format!(
-		"its arguments and environment take {used} bytes, more than the {LAUNCH} swole pads every job's to"
+	let fill = size.checked_sub(used).ok_or(format!(
+		"its arguments and environment take {used} bytes, more than the {size} swole pads every job's to"
 	))?;
 	for i in 0..PADS {
 		let size = fill / PADS + usize::from(i < fill % PADS);
@@ -1568,11 +1998,11 @@ fn pad(env: &mut BTreeMap<OsString, OsString>, args: &[&OsStr]) -> Result<(), St
 }
 
 /// Room beside [`LAUNCH`] for Valgrind's own path and options, which name the job's directory.
-const VALGRIND_ROOM: usize = 64 * 1024;
+pub(crate) const VALGRIND_ROOM: usize = 64 * 1024;
 
 /// Fails unless the stack limit `limits` (`/proc/self/limits`) gives `exec` room for a padded
 /// launch: Linux takes arguments and environment up to a quarter of the limit, at most 6 MiB.
-fn fits(limits: &str) -> Result<(), String> {
+fn fits(limits: &str, launch: usize) -> Result<(), String> {
 	let soft = limits
 		.lines()
 		.find_map(|line| line.strip_prefix("Max stack size"))
@@ -1586,13 +2016,13 @@ fn fits(limits: &str) -> Result<(), String> {
 			/ 4)
 		.min(6 << 20),
 	};
-	if room < LAUNCH + VALGRIND_ROOM {
+	if room < launch {
 		return Err(format!(
 			"the stack limit (ulimit -s) leaves exec {} KiB for a job's arguments and environment, less than the {} KiB a \
 			 padded job's launch takes: raise it to at least {} KiB",
 			room / 1024,
-			(LAUNCH + VALGRIND_ROOM) / 1024,
-			4 * (LAUNCH + VALGRIND_ROOM) / 1024
+			launch / 1024,
+			4 * launch / 1024
 		));
 	}
 	Ok(())
@@ -1617,6 +2047,8 @@ struct Found {
 	heap_input_error: Option<String>,
 	/// The self cost of each function that ran, when Callgrind profiled it.
 	functions: callgrind::Functions,
+	/// Each function's callers, when Callgrind profiled it.
+	callers: callgrind::Callers,
 	/// The stacks its allocations came from, when Callgrind profiled it.
 	stacks: sites::Stacks,
 	/// What its processes read of the host.
@@ -1633,6 +2065,22 @@ const PRELOAD: &str = if cfg!(target_os = "macos") {
 	"LD_PRELOAD"
 };
 
+/// The whole environment `command` launches with: this process's, as `command` changes it.
+pub(crate) fn launched(command: &Command) -> BTreeMap<OsString, OsString> {
+	let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+	for (key, value) in command.get_envs() {
+		// Windows names variables case-insensitively, so `PATH` replaces an inherited `Path`, which
+		// would otherwise sort after it and win once the map is applied.
+		#[cfg(windows)]
+		env.retain(|inherited, _| !inherited.eq_ignore_ascii_case(key));
+		match value {
+			Some(value) => env.insert(key.to_owned(), value.to_owned()),
+			None => env.remove(key),
+		};
+	}
+	env
+}
+
 /// The whole environment `command` launches with, with `preload` first in `LD_PRELOAD`, and when
 /// `padded`, padded to [`LAUNCH`] bytes so a counted process starts at the same stack address.
 pub(crate) fn environment(
@@ -1641,13 +2089,7 @@ pub(crate) fn environment(
 	label: &str,
 	padded: bool,
 ) -> Result<BTreeMap<OsString, OsString>, String> {
-	let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-	for (key, value) in command.get_envs() {
-		match value {
-			Some(value) => env.insert(key.to_owned(), value.to_owned()),
-			None => env.remove(key),
-		};
-	}
+	let mut env = launched(command);
 	// First, so its randomness and clock stand in front of any other preload's.
 	let mut preloads = preload.as_os_str().to_owned();
 	if let Some(others) = env.get(OsStr::new(PRELOAD)).filter(|others| !others.is_empty()) {
@@ -1668,7 +2110,7 @@ pub(crate) fn environment(
 		let args: Vec<&OsStr> = std::iter::once(command.get_program())
 			.chain(command.get_args())
 			.collect();
-		pad(&mut env, &args).map_err(|err| format!("{label}: {err}"))?;
+		pad(&mut env, &args, LAUNCH).map_err(|err| format!("{label}: {err}"))?;
 	}
 	Ok(env)
 }
@@ -1819,6 +2261,7 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 		allocs: None,
 		heap_input_error: None,
 		functions: callgrind::Functions::new(),
+		callers: callgrind::Callers::new(),
 		stacks: sites::Stacks::new(),
 		inputs: trace,
 	}])
@@ -1833,20 +2276,44 @@ struct Profiled {
 	loader: Option<preload::Loader>,
 }
 
-/// Runs one job under Valgrind with the library at `preload` in every process, its profiles and
-/// output in `dir`, and reads what it profiled, as finely as `detail` says.
-fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump) -> Result<Profiled, String> {
+/// The variable that has the preload fail a process unless Rust's `available_parallelism` would
+/// count one CPU, and serve it an empty cgroup membership, set on each process `sim` pins.
+pub(crate) const ONE_CPU: &str = "SWOLE_ONE_CPU";
+
+/// The CPU a `sim` count started now is pinned to, so a benchmark that sizes its work by the CPUs
+/// it may use counts the same on every host: the one the calling thread runs on, which swole may
+/// use, and which spreads counts as the scheduler spreads their threads. Any one counts the same.
+pub(crate) fn sim_cpu() -> Result<usize, String> {
+	#[cfg(target_os = "linux")]
+	{
+		unsafe extern "C" {
+			fn sched_getcpu() -> i32;
+		}
+		// SAFETY: it takes nothing.
+		let cpu = unsafe { sched_getcpu() };
+		usize::try_from(cpu)
+			.map_err(|_| format!("cannot find the CPU swole runs on: {}", std::io::Error::last_os_error()))
+	}
+	#[cfg(not(target_os = "linux"))]
+	Err("sim pins its counts to a CPU on Linux alone".to_owned())
+}
+
+/// Runs one job under Valgrind on `cpu` alone with the library at `preload` in every process, its
+/// profiles and output in `dir`, and reads what it profiled, as finely as `detail` says.
+fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump, cpu: usize) -> Result<Profiled, String> {
 	let label = &job.label;
 	let mut command = job.command();
 	resolve_valgrind_lib(&mut command)?;
 	// Set before the launch is padded, which then takes up whatever length the path has.
-	command.env(inputs::DIR, dir);
+	command.env(inputs::DIR, dir).env(ONE_CPU, "1");
 	// A `--program`'s shell inherits swole's environment, whose counter settings are a native count's.
 	// Removed before the launch is padded, which they would otherwise leave shorter than it was sized.
 	command
 		.env_remove(perf::COUNTERS)
 		.env_remove(perf::INHERIT)
 		.env_remove(perf::ITERATIONS);
+	let launch = Launch::new(&command).map_err(|err| format!("{label}: {err}"))?;
+	let command = launch.command(&command);
 	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	let file = |name: &str| {
 		std::fs::File::create(dir.join(name)).map_err(|e| format!("cannot create {}: {e}", dir.join(name).display()))
@@ -1854,6 +2321,7 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump) -> Result<Profil
 	// Valgrind expands every `%` in a file name, so one in the directory's stands for itself.
 	let escaped = dir.to_str().ok_or("a job's directory is not UTF-8")?.replace('%', "%%");
 	let mut valgrind = valgrind(detail)?;
+	perf::pin_command(&mut valgrind, &[cpu]);
 	valgrind
 		.arg(format!("--callgrind-out-file={escaped}/callgrind.%p"))
 		.arg(format!("--log-file={escaped}/valgrind.%p.log"))
@@ -1926,14 +2394,14 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump) -> Result<Profil
 }
 
 /// Runs one job under Valgrind, as [`profile`] does, and reads what it measured.
-fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str) -> Measured {
+fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str, cpu: usize) -> Measured {
 	let label = &job.label;
 	let Profiled {
 		stdout,
 		benchmarks,
 		pids,
 		loader,
-	} = profile(job, dir, preload, Dump::Function)?;
+	} = profile(job, dir, preload, Dump::Function, cpu)?;
 	if let Some(loader) = &loader
 		&& loader.valgrind != valgrind_dir
 	{
@@ -1962,6 +2430,7 @@ fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str) -> Measured {
 			allocs: None,
 			heap_input_error: None,
 			functions: benchmark.functions,
+			callers: benchmark.callers,
 			stacks: benchmark.stacks,
 			inputs: inputs::Trace::default(),
 		});
@@ -1994,9 +2463,56 @@ fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str) -> Measured {
 	Ok(measured)
 }
 
+/// Writes an executable script at `path` from a child process, so this process never holds a
+/// writable descriptor to it: a process another test thread forks meanwhile would keep one until
+/// it execs, and running the script then fails with `ETXTBSY`.
+#[cfg(all(test, unix))]
+fn script(path: &Path, text: &str) {
+	use std::io::Write;
+	let mut child = Command::new("sh")
+		.args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+		.arg(path)
+		.stdin(std::process::Stdio::piped())
+		.spawn()
+		.unwrap();
+	child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+	assert!(child.wait().unwrap().success(), "cannot write {}", path.display());
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(windows)]
+	#[test]
+	fn launched_overrides_a_variable_in_any_case() {
+		let mut command = Command::new("swole");
+		command.env("pATh", "override").env_remove("sYSTEMrOOT");
+		let env = launched(&command);
+		let named = |name: &str| {
+			env.iter()
+				.filter(|(key, _)| key.eq_ignore_ascii_case(name))
+				.map(|(_, value)| value.as_os_str())
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(named("Path"), [OsStr::new("override")]);
+		assert!(named("SystemRoot").is_empty());
+	}
+
+	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	pub(super) fn harness_job(command: Command) -> Job {
+		Job {
+			label: "fixture".to_owned(),
+			command,
+			expect: Some("fixture".to_owned()),
+			codspeed: false,
+			build: Default::default(),
+			owned: Default::default(),
+			scratch: Default::default(),
+			rustflags: Default::default(),
+			valgrind_only: false,
+		}
+	}
 
 	#[test]
 	fn needs_the_valgrind_that_turns_debuginfod_off() {
@@ -2081,10 +2597,14 @@ mod tests {
 	#[test]
 	fn refuses_a_stack_limit_too_small_to_pad_under() {
 		let limits = |soft: &str| format!("Limit Soft Limit Hard Limit Units\nMax stack size {soft} unlimited bytes\n");
-		assert!(fits(&limits("8388608")).is_ok());
-		assert!(fits(&limits("unlimited")).is_ok());
-		assert!(fits(&limits("2097152")).unwrap_err().contains("ulimit -s"));
-		assert!(fits("Max open files 1024 1024 files\n").is_err());
+		let sim = LAUNCH + VALGRIND_ROOM;
+		assert!(fits(&limits("8388608"), sim).is_ok());
+		assert!(fits(&limits("unlimited"), sim).is_ok());
+		assert!(fits(&limits("2097152"), sim).unwrap_err().contains("ulimit -s"));
+		assert!(fits("Max open files 1024 1024 files\n", sim).is_err());
+		// A launch with no Valgrind beside it, as bench's, fits a limit that sim's does not.
+		assert!(fits(&limits("4194304"), sim).is_err());
+		assert!(fits(&limits("4194304"), 960 * 1024).is_ok());
 	}
 
 	#[test]
@@ -2097,13 +2617,96 @@ mod tests {
 			("CARGO_MANIFEST_DIR", "/a/much/longer/checkout/rs/net"),
 			("GITHUB_REF", "refs/heads/kixel-bisect/1/abc"),
 		]);
-		pad(&mut short, &[OsStr::new("/a/bench"), OsStr::new("--bench")]).unwrap();
-		pad(&mut long, &[OsStr::new("/a/much/longer/checkout/bench")]).unwrap();
+		pad(&mut short, &[OsStr::new("/a/bench"), OsStr::new("--bench")], LAUNCH).unwrap();
+		pad(&mut long, &[OsStr::new("/a/much/longer/checkout/bench")], LAUNCH).unwrap();
 		assert_eq!(launch(&short, &[OsStr::new("/a/bench"), OsStr::new("--bench")]), LAUNCH);
 		assert_eq!(launch(&long, &[OsStr::new("/a/much/longer/checkout/bench")]), LAUNCH);
 		assert_eq!(short.len(), 1 + PADS);
 		let mut huge = env(&[("BIG", &"x".repeat(LAUNCH))]);
-		assert!(pad(&mut huge, &[OsStr::new("/a/bench")]).is_err());
+		assert!(pad(&mut huge, &[OsStr::new("/a/bench")], LAUNCH).is_err());
+	}
+
+	#[test]
+	#[cfg(unix)]
+	fn launches_every_executable_through_one_length_of_path() {
+		let root = std::env::temp_dir().join(format!("swole-launch-test-{}", std::process::id()));
+		let short = root.join("a");
+		let long = root.join("a/much/longer/checkout/target/release/deps");
+		std::fs::create_dir_all(&long).unwrap();
+		let mut paths = Vec::new();
+		for dir in [&short, &long] {
+			let exe = dir.join("bench");
+			script(&exe, "#!/bin/sh\nprintf %s \"$0\"\n");
+			let mut relative = Command::new("./bench");
+			relative.current_dir(dir);
+			let mut searched = Command::new("bench");
+			searched.env("PATH", format!("/nonexistent:{}", dir.display()));
+			for command in [Command::new(&exe), relative, searched] {
+				let launch = Launch::new(&command).unwrap();
+				assert!(!std::fs::symlink_metadata(&launch.path).unwrap().is_symlink());
+				assert_eq!(std::fs::read(&launch.path).unwrap(), std::fs::read(&exe).unwrap());
+				assert_eq!(launch.path.file_name().unwrap(), "bench");
+				let out = launch.command(&command).output().unwrap();
+				assert_eq!(out.stdout, launch.path.as_os_str().as_encoded_bytes());
+				paths.push(launch.path.clone());
+				let dir = launch.dir.clone();
+				drop(launch);
+				assert!(!dir.exists());
+			}
+		}
+		assert!(paths.iter().all(|path| path.starts_with("/tmp")));
+		assert!(
+			paths
+				.iter()
+				.all(|path| path.as_os_str().len() == paths[0].as_os_str().len())
+		);
+		let link = short.join("linked");
+		std::os::unix::fs::symlink("bench", &link).unwrap();
+		let launch = Launch::new(&Command::new(&link)).unwrap();
+		assert_eq!(launch.path.file_name().unwrap(), "linked");
+		assert!(!std::fs::symlink_metadata(&launch.path).unwrap().is_symlink());
+		assert_eq!(
+			launch.command(&Command::new(&link)).output().unwrap().stdout,
+			launch.path.as_os_str().as_encoded_bytes()
+		);
+		drop(launch);
+		let mut missing = Command::new("bench");
+		missing.env("PATH", "/nonexistent");
+		assert!(Launch::new(&missing).is_err());
+		std::fs::remove_dir_all(&root).unwrap();
+	}
+
+	/// Copies made and run while other threads make and run theirs, as parallel `sim` jobs do:
+	/// a copy swole wrote itself beside forking threads would fail such an exec with `ETXTBSY`.
+	#[test]
+	#[cfg(target_os = "linux")]
+	fn runs_copies_made_while_other_threads_fork() {
+		// `true` from a root-owned directory, such as a Nix store's or `/usr/bin`, copies rather than
+		// links under `fs.protected_hardlinks`; one on `/dev/shm` copies across filesystems. Named
+		// `true` still, which a multi-call `true`, such as Nix's coreutils, reads.
+		let dir = Path::new("/dev/shm").join(format!("swole-launch-copy-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let shm = dir.join("true");
+		std::fs::copy(executable(&Command::new("true")).unwrap(), &shm).unwrap();
+		let commands = [Command::new("true"), Command::new(&shm)];
+		std::thread::scope(|scope| {
+			for _ in 0..8 {
+				scope.spawn(|| {
+					for _ in 0..200 {
+						for command in &commands {
+							let launch = Launch::new(command).unwrap();
+							let original = std::fs::canonicalize(executable(command).unwrap()).unwrap();
+							assert_eq!(std::fs::read(&launch.path).unwrap(), std::fs::read(&original).unwrap());
+							assert!(launch.command(command).status().unwrap().success());
+							let dir = launch.dir.clone();
+							drop(launch);
+							assert!(!dir.exists());
+						}
+					}
+				});
+			}
+		});
+		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]

@@ -9,8 +9,12 @@
 //! failure no rerun clears. Two tests can still deceive it: one that calls `exit(0)` itself, and
 //! one that hands its own harness arguments to a child it runs.
 
+mod cache;
 mod libtest;
+mod packages;
 mod process;
+#[cfg(target_os = "linux")]
+mod sandbox;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -18,7 +22,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
@@ -38,6 +42,19 @@ others reruns alone, to tell a test that broke from one an earlier test's state 
 filters, runs only the tests whose names contain one. Cargo's configured target runner runs
 each binary.
 
+Native Linux batches get private loopback and IPC, a fresh writable TMPDIR and Cargo's test
+environment with ambient variables removed. Private mounts and Landlock restrict file changes to
+TMPDIR. Dynamically linked GNU x86_64 and aarch64 tests and the programs they launch inherit a
+deterministic clock and RNG. Sleeps, armed timers and expired timed waits (including background
+library waits) abort that process. Cross, configured target runners and non-Linux hosts use their own environment.
+
+A batch that passed there is cached with the workspace files its processes read, in swole's
+cache directory and mbx's remote cache (when mbx's settings name one), and replays while those
+files hold what they held, from any checkout of the workspace. A batch whose processes read host
+files outside the workspace fails instead. A cached build is recorded with the files and
+variables it read, so a run of the same request, from any checkout, whose every package still
+reads the same and whose every batch replays skips Cargo too.
+
 options:
   --timeout <dur>   how long each test, and each binary's start-up, may run, as 500ms, 60s, or
                     5m (default: 60s); a test that runs a libtest harness of its own on the
@@ -46,7 +63,13 @@ options:
   --jobs <n>        how many batches run at once (default: every core)
   --no-clippy       build without clippy-driver's lints
   --allow-warnings  let a build that warns run its tests
+  --no-sandbox      use the host network, filesystem and environment on native Linux
+  --real-time       use the host clock and randomness, allowing sleeps and elapsed waits
+  --time-warp       vary virtual clock steps and yield around waits (seeded by --shuffle)
+  --shuffle <seed>  shuffle batch membership and dispatch order; nightly libtest also
+                    shuffles within batches (stable libtest runs exact matches by name)
   --ignored         run only the tests marked #[ignore], such as those needing hardware
+  --no-cache        neither replay nor record passing batches
   --cross           build and run through cross, whose containers get --init so a signal
                     reaches the test (needs --target)";
 
@@ -60,6 +83,11 @@ struct Options {
 	/// Whether to run only the ignored tests, as libtest's `--ignored`.
 	ignored: bool,
 	cross: bool,
+	sandbox: bool,
+	strict: bool,
+	warp: bool,
+	shuffle: Option<u64>,
+	cache: bool,
 	cargo: Vec<String>,
 }
 
@@ -73,6 +101,11 @@ impl Options {
 			allow_warnings: false,
 			ignored: false,
 			cross: false,
+			sandbox: true,
+			strict: true,
+			warp: false,
+			shuffle: None,
+			cache: true,
 			cargo: Vec::new(),
 		};
 		let mut args = args.iter();
@@ -93,6 +126,17 @@ impl Options {
 				"--allow-warnings" => options.allow_warnings = true,
 				"--ignored" => options.ignored = true,
 				"--cross" => options.cross = true,
+				"--no-sandbox" => options.sandbox = false,
+				"--real-time" => options.strict = false,
+				"--time-warp" => options.warp = true,
+				"--no-cache" => options.cache = false,
+				"--shuffle" => {
+					options.shuffle = Some(
+						value()?
+							.parse()
+							.map_err(|_| "--shuffle takes an unsigned 64-bit seed")?,
+					)
+				}
 				"--" => options.cargo = args.by_ref().cloned().collect(),
 				_ if arg.starts_with('-') => return Err(format!("unknown argument {arg}\n\n{USAGE}")),
 				_ => options.filters.push(arg.clone()),
@@ -114,7 +158,23 @@ impl Options {
 		if options.cross && targets(&options.cargo).is_empty() {
 			return Err("--cross runs another target's tests: name it with -- --target <triple>".to_owned());
 		}
+		if options.warp && !options.strict {
+			return Err("--time-warp needs the virtual clock: remove --real-time".into());
+		}
 		Ok(options)
+	}
+
+	/// Whether passing batches replay and are recorded: only those run where nothing of the
+	/// host's moves them, on native Linux in the sandbox under the preload's clock and randomness,
+	/// in an order no seed varies. A binary a configured runner launches is not cached either.
+	fn caches(&self) -> bool {
+		cfg!(target_os = "linux")
+			&& self.cache
+			&& self.sandbox
+			&& self.strict
+			&& !self.warp
+			&& self.shuffle.is_none()
+			&& !self.cross
 	}
 }
 
@@ -161,6 +221,11 @@ enum Launch {
 	/// directory, with the environment Cargo gives it.
 	Native {
 		executable: PathBuf,
+		/// The target it was built for.
+		triple: String,
+		/// The manifest of the package that built it.
+		manifest: PathBuf,
+		local: bool,
 		runner: Vec<OsString>,
 		dir: PathBuf,
 		env: BTreeMap<String, String>,
@@ -176,7 +241,14 @@ struct Binary {
 	/// Whether libtest is its harness, which lists and runs its tests one at a time; one that is
 	/// not runs whole, as one test.
 	libtest: bool,
+	shuffle: bool,
 	launch: Launch,
+}
+
+impl Binary {
+	fn native_linux(&self) -> bool {
+		cfg!(target_os = "linux") && matches!(&self.launch, Launch::Native { local: true, .. })
+	}
 }
 
 /// What every launch shares.
@@ -186,11 +258,20 @@ struct Run<'a> {
 	mbx: Option<PathBuf>,
 	/// swole itself, which runs a batch mbx granted.
 	exe: PathBuf,
+	workspace: Option<PathBuf>,
+	preload: Option<PathBuf>,
+	cache: Option<cache::Cache>,
 }
 
 impl Run<'_> {
 	/// How to run `binary` with `args`.
-	fn command(&self, binary: &Binary, args: &[String], reserve: bool) -> Command {
+	fn spawn(
+		&self,
+		binary: &Binary,
+		args: &[String],
+		reserve: bool,
+		trace: bool,
+	) -> Result<(Option<cargo::Scratch>, process::Child), String> {
 		let (mut argv, dir): (Vec<OsString>, Option<&Path>) = match &binary.launch {
 			Launch::Native {
 				executable,
@@ -211,6 +292,30 @@ impl Run<'_> {
 			}
 		};
 		argv.extend(args.iter().map(Into::into));
+		let mut scratch = None;
+		if binary.native_linux() && (self.workspace.is_some() || self.preload.is_some()) {
+			let batch = cargo::Scratch::create()?;
+			let batch_dir = batch
+				.0
+				.canonicalize()
+				.map_err(|e| format!("cannot resolve test scratch: {e}"))?;
+			let mut prefix: Vec<OsString> = vec![
+				self.exe.clone().into(),
+				BATCH.into(),
+				batch_dir.into(),
+				self.workspace.as_deref().unwrap_or(Path::new("")).into(),
+				self.preload.as_deref().unwrap_or(Path::new("")).into(),
+				if self.options.warp {
+					self.options.shuffle.unwrap_or(0).to_string().into()
+				} else {
+					OsString::new()
+				},
+				if trace { "trace".into() } else { OsString::new() },
+			];
+			prefix.append(&mut argv);
+			argv = prefix;
+			scratch = Some(batch);
+		}
 		if reserve && let Some(mbx) = &self.mbx {
 			let prefix: [OsString; 6] = [
 				mbx.into(),
@@ -229,7 +334,15 @@ impl Run<'_> {
 		}
 		match &binary.launch {
 			Launch::Native { env, .. } => {
-				command.env_clear().envs(env);
+				if self.workspace.is_some() && binary.native_linux() {
+					// mbx needs its real environment to reserve the core. Only the test reads Cargo's
+					// scrubbed environment, after the reservation and before executing any test code.
+					let path = scratch.as_ref().expect("sandbox has scratch").0.join("env.json");
+					let bytes = serde_json::to_vec(env).map_err(|e| format!("cannot encode batch environment: {e}"))?;
+					std::fs::write(path, bytes).map_err(|e| format!("cannot write batch environment: {e}"))?;
+				} else {
+					command.env_clear().envs(env);
+				}
 			}
 			Launch::Cross { .. } => {
 				// A container's first process is otherwise a shell that ignores SIGTERM.
@@ -248,7 +361,20 @@ impl Run<'_> {
 		] {
 			command.env_remove(name);
 		}
-		command
+		Ok((scratch, process::spawn(command)?))
+	}
+}
+
+pub const BATCH: &str = "__test-batch";
+
+/// Applies native Linux batch isolation inside the reservation, immediately before exec.
+pub fn batch(args: &[String]) -> Result<(), String> {
+	#[cfg(target_os = "linux")]
+	return sandbox::exec(args);
+	#[cfg(not(target_os = "linux"))]
+	{
+		let _ = args;
+		Err("native test isolation needs Linux".into())
 	}
 }
 
@@ -276,32 +402,113 @@ pub fn test(args: &[String]) -> Result<(), String> {
 	}
 	let options = Options::parse(args)?;
 	let started = Instant::now();
-	let dir = Path::new(".");
-	let binaries = build(dir, &options)?;
+	// What a build reads must not change after this, for its record to hold what Cargo read.
+	let since = SystemTime::now();
 	let jobs = match options.jobs {
 		Some(jobs) => jobs,
 		None => std::thread::available_parallelism()
 			.map_err(|e| format!("cannot count this host's cores: {e}"))?
 			.get(),
 	};
+	let request = match options.caches() {
+		true => packages::Request::new(&options.cargo, options.clippy, options.allow_warnings)?,
+		false => None,
+	};
+	if let Some(request) = &request
+		&& replay(&options, request, jobs, started)?
+	{
+		return Ok(());
+	}
+	let dir = Path::new(".");
+	let layout = options.caches().then(|| layout(dir, &options.cargo)).transpose()?;
+	let mut units = packages::Built::default();
+	let mut binaries = build(
+		dir,
+		&options,
+		layout.as_ref().map(|(workspace, _)| workspace.as_path()),
+		&mut units,
+	)?;
+	let built = started.elapsed();
+	let local = binaries.iter().any(Binary::native_linux);
+	if options.shuffle.is_some() {
+		// Cargo reports artifacts as their builds finish, which a cached build can reorder.
+		binaries.sort_by(|a, b| a.label.cmp(&b.label));
+	}
+	let preload = (local && options.strict).then(crate::preload::test).transpose()?;
+	let cache = match (&layout, &preload) {
+		(Some((workspace, target)), Some(preload)) if local => Some(cache::Cache::new(
+			cache::Roots::new(workspace, Some(target))?,
+			preload,
+			cache::io_uring()?,
+			&options,
+		)?),
+		_ => None,
+	};
 	let run = Run {
 		options: &options,
 		mbx: mbx(),
 		exe: crate::perf::helper()?,
+		workspace: (local && options.sandbox)
+			.then(|| cargo::workspace_root(dir, &options.cargo))
+			.transpose()?,
+		preload,
+		cache,
 	};
-	let listed = parallel(jobs, &binaries, |binary| list(&run, binary));
+	let digests: Vec<Option<(String, bool)>> = parallel(jobs, &binaries, |binary| digest(&run, binary))
+		.into_iter()
+		.collect::<Result<_, _>>()?;
+	pinned(
+		binaries
+			.iter()
+			.zip(&digests)
+			.filter(|(_, digest)| digest.as_ref().is_some_and(|(_, pinned)| *pinned))
+			.map(|(binary, _)| binary.label.as_str()),
+	);
+	let listed = parallel(jobs, &binaries, |binary| list(&run, binary, options.shuffle.is_some()));
+	let mut seed = options.shuffle;
 	let mut selected = Vec::new();
-	for (index, (binary, tests)) in binaries.iter().zip(listed).enumerate() {
-		let tests: Vec<String> = tests?
-			.into_iter()
-			.filter(|name| {
-				let shown = if binary.libtest { name } else { &binary.label };
-				options.filters.is_empty() || options.filters.iter().any(|filter| shown.contains(filter.as_str()))
-			})
-			.collect();
+	let mut recorded = Vec::new();
+	for (index, (binary, tests)) in binaries.iter_mut().zip(listed).enumerate() {
+		let (tests, shuffle) = tests?;
+		binary.shuffle = shuffle;
+		if let (
+			Some(cache),
+			Some((digest, pinned)),
+			Launch::Native {
+				triple,
+				manifest,
+				dir,
+				env,
+				..
+			},
+		) = (&run.cache, &digests[index], &binary.launch)
+		{
+			recorded.push(packages::Binary {
+				label: binary.label.clone(),
+				libtest: binary.libtest,
+				triple: triple.clone(),
+				digest: digest.clone(),
+				dir: cache.roots().portable(&dir.to_string_lossy()),
+				env: cache.environment(env),
+				tests: tests.clone(),
+				checkout: pinned.then(|| cache.roots().checkout()[0].clone()),
+				manifest: manifest.clone(),
+			});
+		}
+		let mut tests = select(&options.filters, binary.libtest, &binary.label, tests);
 		if !tests.is_empty() {
+			if let Some(seed) = &mut seed {
+				shuffle_order(&mut tests, seed);
+			}
 			selected.push((index, tests));
 		}
+	}
+	// A build whose every binary the cache keys is recorded, so the next run of the same request
+	// finds what it made without building.
+	if let (Some(cache), Some(request)) = (&run.cache, &request)
+		&& recorded.len() == binaries.len()
+	{
+		packages::record(cache, request, &units, &recorded, since, built)?;
 	}
 	let total: usize = selected.iter().map(|(_, tests)| tests.len()).sum();
 	if total == 0 {
@@ -311,7 +518,10 @@ pub fn test(args: &[String]) -> Result<(), String> {
 			format!("no test's name contains {}", options.filters.join(" or "))
 		});
 	}
-	let batches = batches(selected, jobs);
+	let mut batches = batches(selected, jobs);
+	if let Some(seed) = &mut seed {
+		shuffle_order(&mut batches, seed);
+	}
 	eprintln!(
 		"swole: running {total} test{} in {} batch{} from {} binar{}, {jobs} at once, each bounded by {}",
 		plural(total, "", "s"),
@@ -327,15 +537,14 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		let (sender, receiver) = std::sync::mpsc::channel();
 		for _ in 0..jobs.min(batches.len()) {
 			let sender = sender.clone();
-			let (run, batches, binaries, next) = (&run, &batches, &binaries, &next);
+			let (run, batches, binaries, next, digests) = (&run, &batches, &binaries, &next, &digests);
 			scope.spawn(move || {
 				loop {
 					let index = next.fetch_add(1, Ordering::SeqCst);
 					let Some(batch) = batches.get(index) else { break };
 					let binary = &binaries[batch.binary];
-					let result = run_batch(binary, batch.binary, &batch.tests, run.options.timeout, |tests| {
-						attempt(run, binary, tests)
-					});
+					let digest = digests[batch.binary].as_ref().map(|(digest, _)| digest.as_str());
+					let result = dispatch(run, binary, batch.binary, &batch.tests, digest);
 					let failed = result.is_err();
 					if sender.send(result).is_err() || failed {
 						// Stop taking batches: the run already failed.
@@ -358,6 +567,16 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		Ok(())
 	})?;
 	process::yield_to_interrupt();
+	if let Some(cache) = &run.cache {
+		let hits = cache.hits.load(Ordering::Relaxed);
+		if hits > 0 {
+			eprintln!(
+				"swole: {hits} of {} batch{} passed before with the same inputs, so their passes replayed from the test cache",
+				batches.len(),
+				plural(batches.len(), "", "es")
+			);
+		}
+	}
 	let count = |want: fn(&Verdict) -> bool| outcomes.iter().filter(|o| want(&o.verdict)).count();
 	let failed = count(|v| matches!(v, Verdict::Failed(_)));
 	println!(
@@ -376,6 +595,113 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		}
 	}
 	Err(format!("{failed} test{} failed", plural(failed, "", "s")))
+}
+
+/// The tests of a binary, `tests`, that `filters` select: each whose name, or for a binary
+/// libtest does not run its label, contains one.
+fn select(filters: &[String], libtest: bool, label: &str, tests: Vec<String>) -> Vec<String> {
+	tests
+		.into_iter()
+		.filter(|name| {
+			let shown = if libtest { name } else { label };
+			filters.is_empty() || filters.iter().any(|filter| shown.contains(filter.as_str()))
+		})
+		.collect()
+}
+
+/// Says which test binaries, `labels`, hold the checkout's path, whose passes replay only here.
+fn pinned<'a>(labels: impl Iterator<Item = &'a str>) {
+	let labels: Vec<&str> = labels.collect();
+	if !labels.is_empty() {
+		eprintln!(
+			"swole: {} hold{} the checkout's path, as env!(\"CARGO_MANIFEST_DIR\") compiles it in, so {} passes \
+			 replay only in this checkout: read it at run time, as std::env::var(\"CARGO_MANIFEST_DIR\")",
+			labels.join(", "),
+			plural(labels.len(), "s", ""),
+			plural(labels.len(), "its", "their")
+		);
+	}
+}
+
+/// Replays the run without building, when the test cache holds a build of `request` whose every
+/// package still holds what it did, and a pass of every batch the run would launch of what it
+/// made; whether it did.
+fn replay(options: &Options, request: &packages::Request, jobs: usize, started: Instant) -> Result<bool, String> {
+	let Ok(preload) = crate::preload::test() else {
+		return Ok(false);
+	};
+	// A host that cannot sandbox a test may still run every test through a configured runner,
+	// which only Cargo's build tells, so a failed probe is a miss here rather than an error.
+	let Ok(io_uring) = cache::io_uring() else {
+		return Ok(false);
+	};
+	let roots = cache::Roots::new(&request.root, None)?;
+	let mut cache = cache::Cache::new(roots, &preload, io_uring, options)?;
+	let Some(binaries) = packages::lookup(&mut cache, request)? else {
+		return Ok(false);
+	};
+	let mut selected = Vec::new();
+	for (index, binary) in binaries.iter().enumerate() {
+		let tests = select(&options.filters, binary.libtest, &binary.label, binary.tests.clone());
+		if !tests.is_empty() {
+			selected.push((index, tests));
+		}
+	}
+	let total: usize = selected.iter().map(|(_, tests)| tests.len()).sum();
+	if total == 0 {
+		return Ok(false);
+	}
+	let batches = batches(selected, jobs);
+	let replayed = parallel(jobs, &batches, |batch| {
+		let binary = &binaries[batch.binary];
+		let launch = cache::Launch {
+			hash: &binary.digest,
+			triple: &binary.triple,
+			dir: &binary.dir,
+			env: &binary.env,
+		};
+		cache.lookup(&cache.key(&launch, &batch.tests))
+	});
+	let mut outcomes = Vec::new();
+	for (batch, replayed) in batches.iter().zip(replayed) {
+		let Some(statuses) = replayed? else {
+			return Ok(false);
+		};
+		outcomes.extend(statuses.into_iter().map(|(_, status)| (batch.binary, status)));
+	}
+	let packages: BTreeSet<&Path> = binaries.iter().map(|binary| binary.manifest.as_path()).collect();
+	eprintln!(
+		"swole: the build's inputs match a recorded build of {} package{}, so Cargo did not run",
+		packages.len(),
+		plural(packages.len(), "", "s")
+	);
+	pinned(
+		binaries
+			.iter()
+			.filter(|binary| binary.checkout.is_some())
+			.map(|binary| binary.label.as_str()),
+	);
+	eprintln!(
+		"swole: running {total} test{} in {} batch{} from {} binar{}, {jobs} at once, each bounded by {}",
+		plural(total, "", "s"),
+		batches.len(),
+		plural(batches.len(), "", "es"),
+		binaries.len(),
+		plural(binaries.len(), "y", "ies"),
+		seconds(options.timeout)
+	);
+	eprintln!(
+		"swole: {0} of {0} batch{1} passed before with the same inputs, so their passes replayed from the test cache",
+		batches.len(),
+		plural(batches.len(), "", "es")
+	);
+	let ignored = outcomes.iter().filter(|(_, status)| *status == Status::Ignored).count();
+	println!(
+		"swole: {} passed, 0 failed, {ignored} ignored in {}",
+		outcomes.len() - ignored,
+		seconds(started.elapsed())
+	);
+	Ok(true)
 }
 
 fn plural(n: usize, one: &'static str, many: &'static str) -> &'static str {
@@ -576,8 +902,9 @@ fn shared_args(options: &Options, config: &cargo_config2::Config) -> Result<Vec<
 	Ok(args)
 }
 
-/// Runs `cargo` with `args`, returning each test binary its messages report built.
-fn artifacts(mut cargo: Command) -> Result<Vec<Artifact>, String> {
+/// Runs `cargo` with `args`, returning each test binary its messages report built, and noting
+/// every unit they report in `units`.
+fn artifacts(mut cargo: Command, units: &mut packages::Built) -> Result<Vec<Artifact>, String> {
 	let mut child = cargo
 		.stdout(Stdio::piped())
 		.spawn()
@@ -590,6 +917,7 @@ fn artifacts(mut cargo: Command) -> Result<Vec<Artifact>, String> {
 			let message: Value =
 				serde_json::from_str(&line).map_err(|e| format!("cargo printed a line not JSON ({e}): {line}"))?;
 			built.extend(artifact(&message)?);
+			units.note(&message)?;
 		}
 		Ok::<_, String>(built)
 	})();
@@ -608,8 +936,41 @@ fn artifacts(mut cargo: Command) -> Result<Vec<Artifact>, String> {
 	Ok(built)
 }
 
-/// Builds the tests of the workspace in `dir`, and returns how to launch each test binary.
-fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
+/// The root of the workspace in `dir` and its target directory, as Cargo names them.
+fn layout(dir: &Path, cargo: &[String]) -> Result<(PathBuf, PathBuf), String> {
+	let mut command = Command::new("cargo");
+	command.args(["metadata", "--no-deps", "--format-version", "1"]);
+	if let Some(path) = cargo::manifest_path(cargo) {
+		command.args(["--manifest-path", path]);
+	}
+	let out = command
+		.current_dir(dir)
+		.stderr(Stdio::inherit())
+		.output()
+		.map_err(|e| format!("cannot run cargo metadata: {e}"))?;
+	if !out.status.success() {
+		return Err(format!("cargo metadata failed ({})", out.status));
+	}
+	let metadata: Value =
+		serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata printed no JSON: {e}"))?;
+	let path = |key: &str| {
+		metadata[key]
+			.as_str()
+			.map(PathBuf::from)
+			.ok_or(format!("cargo metadata named no {key}"))
+	};
+	Ok((path("workspace_root")?, path("target_directory")?))
+}
+
+/// Builds the tests of the workspace in `dir`, and returns how to launch each test binary,
+/// noting each unit the build reports in `units`. With `remap`, the workspace's root, everything
+/// rustc writes names it by a placeholder instead, so another checkout builds the same binaries.
+fn build(
+	dir: &Path,
+	options: &Options,
+	remap: Option<&Path>,
+	units: &mut packages::Built,
+) -> Result<Vec<Binary>, String> {
 	// From the absolute directory, so the library walks up to every config Cargo reads.
 	let absolute = dir
 		.canonicalize()
@@ -679,8 +1040,26 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 	let env: BTreeMap<String, String> = std::env::vars_os()
 		.filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
 		.collect();
+	let configured_env = if cfg!(target_os = "linux") && options.sandbox {
+		cargo::launch_env_keys(dir, &options.cargo, &env)?
+	} else {
+		BTreeSet::new()
+	};
 	let mut command = Command::new("cargo");
 	command.args(["test", "--message-format=json-render-diagnostics"]);
+	// Only a native Linux test without a runner is cached, so a build for no such target leaves
+	// the rustflags to Cargo. A proc-macro's host tests in a build for another target then miss
+	// across checkouts.
+	let cacheable =
+		cfg!(target_os = "linux") && triples.contains(&host) && runners.get(&host).is_some_and(Vec::is_empty);
+	let (remapped, linked) = match remap.filter(|_| cacheable) {
+		Some(root) => (
+			cargo::add_rustflags(&mut command, dir, &options.cargo, &env, &cargo::remap(root)?)?,
+			cargo::unused_rpaths(&env, root)?,
+		),
+		None => (None, BTreeMap::new()),
+	};
+	command.envs(&linked);
 	for triple in &launched {
 		// The triple's own key on the command line wins over the environment's and every config
 		// file's, string, array, or `cfg`, and only this Cargo reads it, not one a build script
@@ -726,7 +1105,7 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 		.args(&options.cargo)
 		.env(cargo::CAPTURE_DIR, &captures.0)
 		.current_dir(dir);
-	let built = artifacts(command)?;
+	let built = artifacts(command, units)?;
 	let mut launches = cargo::launches(&captures.0)?;
 	let mut binaries = Vec::new();
 	for artifact in built {
@@ -744,14 +1123,66 @@ fn build(dir: &Path, options: &Options) -> Result<Vec<Binary>, String> {
 		if launched.len() > 1 {
 			label = format!("{label} ({triple})");
 		}
+		let local = triple == host && runners[&triple].is_empty();
+		let mut launch_env = without_mbx_session(launch.env)?;
+		// Cargo hands the test the rustflags swole built with, where the caller's belong.
+		if remapped.is_some() && launch_env.get("CARGO_ENCODED_RUSTFLAGS") == remapped.as_ref() {
+			match env.get("CARGO_ENCODED_RUSTFLAGS") {
+				Some(caller) => launch_env.insert("CARGO_ENCODED_RUSTFLAGS".to_owned(), caller.clone()),
+				None => launch_env.remove("CARGO_ENCODED_RUSTFLAGS"),
+			};
+		}
+		for (name, ours) in &linked {
+			if launch_env.get(name) == Some(ours) {
+				launch_env.insert(name.clone(), env[name].clone());
+			}
+		}
+		if cfg!(target_os = "linux") && local && options.sandbox {
+			// Cargo prepends its build and sysroot directories to the ambient loader path.
+			// Only its additions get Landlock read access, even when the caller includes "/".
+			if let Some(inherited) = env.get("LD_LIBRARY_PATH")
+				&& !configured_env.contains("LD_LIBRARY_PATH")
+				&& let Some(paths) = launch_env.get_mut("LD_LIBRARY_PATH")
+			{
+				let inherited: BTreeSet<_> = std::env::split_paths(inherited).collect();
+				let cargo = std::env::split_paths(paths).filter(|p| !inherited.contains(p));
+				*paths = std::env::join_paths(cargo)
+					.map_err(|e| format!("cannot isolate Cargo's library paths: {e}"))?
+					.into_string()
+					.map_err(|_| "Cargo's library path is not UTF-8")?;
+			}
+			launch_env.retain(|name, value| {
+				matches!(
+					name.as_str(),
+					"PATH" | "LD_LIBRARY_PATH" | "CARGO" | "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH"
+				) || name.starts_with("CARGO_PKG_")
+					|| name.starts_with("CARGO_BIN_EXE_")
+					|| configured_env.contains(name)
+					|| env.get(name) != Some(value)
+			});
+			for name in [
+				"LD_PRELOAD",
+				"LD_AUDIT",
+				"RUST_TEST_NOCAPTURE",
+				"RUST_TEST_THREADS",
+				"RUST_TEST_SHUFFLE",
+				"RUST_TEST_SHUFFLE_SEED",
+			] {
+				launch_env.remove(name);
+			}
+		}
 		binaries.push(Binary {
 			label,
 			libtest,
+			shuffle: false,
 			launch: Launch::Native {
 				executable: artifact.executable,
+				triple: triple.clone(),
+				manifest: artifact.manifest,
+				local,
 				runner: runners[&triple].clone(),
 				dir: launch.dir,
-				env: without_mbx_session(launch.env)?,
+				env: launch_env,
 			},
 		});
 	}
@@ -782,7 +1213,7 @@ fn cross(
 		.args(["test", "--no-run", "--message-format=json-render-diagnostics"])
 		.args(shared)
 		.args(&options.cargo);
-	let built = artifacts(command)?;
+	let built = artifacts(command, &mut packages::Built::default())?;
 	unchainable(
 		host,
 		triples,
@@ -826,6 +1257,7 @@ fn cross(
 		binaries.push(Binary {
 			label: label(&package, &artifact),
 			libtest,
+			shuffle: false,
 			launch: Launch::Cross { args },
 		});
 	}
@@ -957,15 +1389,18 @@ fn quote(text: &str) -> String {
 }
 
 /// The tests `binary` lists, or its own label when libtest is not its harness.
-fn list(run: &Run, binary: &Binary) -> Result<Vec<String>, String> {
+fn list(run: &Run, binary: &Binary, probe_shuffle: bool) -> Result<(Vec<String>, bool), String> {
 	if !binary.libtest {
-		return Ok(vec![binary.label.clone()]);
+		return Ok((vec![binary.label.clone()], false));
 	}
 	let mut args = ["--list", "--format", "terse"].map(str::to_owned).to_vec();
 	if run.options.ignored {
 		args.push("--ignored".to_owned());
 	}
-	let mut child = process::spawn(run.command(binary, &args, false))?;
+	if probe_shuffle {
+		args.extend(shuffle_args(run.options.shuffle.expect("probe has a seed")));
+	}
+	let (scratch, mut child) = run.spawn(binary, &args, false, false)?;
 	let deadline = Instant::now() + run.options.timeout;
 	let mut out = Vec::new();
 	let mut err = Vec::new();
@@ -990,25 +1425,51 @@ fn list(run: &Run, binary: &Binary) -> Result<Vec<String>, String> {
 	};
 	let out = String::from_utf8_lossy(&out);
 	if timed_out || !status.success() {
+		if probe_shuffle
+			&& !timed_out
+			&& String::from_utf8_lossy(&err).lines().any(|line| {
+				line == "error: the option `Z` is only accepted on the nightly compiler"
+					|| line == "error: Unrecognized option: 'shuffle'"
+					|| line == "error: Unrecognized option: 'shuffle-seed'"
+			}) {
+			return list(run, binary, false);
+		}
 		let why = if timed_out {
 			format!("ran past {}", seconds(run.options.timeout))
 		} else {
 			process::describe(status)
 		};
+		let hint = if run.workspace.is_some() && binary.native_linux() {
+			" (pass --no-sandbox if the binary needs host files or environment)"
+		} else {
+			""
+		};
 		return Err(format!(
-			"test binary {} failed listing its tests ({why}):\n{}{}",
+			"test binary {} failed listing its tests ({why}){hint}:\n{}{}",
 			binary.label,
 			indent(&out),
 			indent(&String::from_utf8_lossy(&err))
 		));
 	}
-	Ok(libtest::listed(&out))
+	verify_preload(run, binary, scratch.as_ref())?;
+	Ok((libtest::listed(&out), probe_shuffle))
 }
 
 /// Some of one binary's tests, which run in one process at a time.
 struct Batch {
 	binary: usize,
 	tests: Vec<String>,
+}
+
+/// Fisher-Yates with a seeded SplitMix64 stream, independent of host word size.
+fn shuffle_order<T>(values: &mut [T], seed: &mut u64) {
+	for i in (1..values.len()).rev() {
+		*seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+		let mut x = *seed;
+		x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+		x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+		values.swap(i, ((x ^ (x >> 31)) % (i as u64 + 1)) as usize);
+	}
 }
 
 /// Splits each binary's `tests` into a batch for each of `jobs`, or one a test when it has
@@ -1117,6 +1578,8 @@ struct Attempt {
 	parser: Parser,
 	/// The last the process wrote to stderr.
 	errors: Vec<u8>,
+	/// What the process and its children observed, when traced.
+	trace: Option<cache::Trace>,
 }
 
 impl Attempt {
@@ -1165,9 +1628,35 @@ impl Attempt {
 	}
 }
 
-/// Runs `tests` of `binary` in one process, one at a time, each under the bound.
-fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, String> {
-	let args: Vec<String> = if binary.libtest {
+fn shuffle_args(seed: u64) -> [String; 5] {
+	[
+		"-Z".into(),
+		"unstable-options".into(),
+		"--shuffle".into(),
+		"--shuffle-seed".into(),
+		seed.to_string(),
+	]
+}
+
+/// The dynamic loader can ignore LD_PRELOAD, including for static binaries. The constructor
+/// must confirm it loaded before a successful process can count as a pass.
+fn verify_preload(run: &Run, binary: &Binary, scratch: Option<&cargo::Scratch>) -> Result<(), String> {
+	if binary.native_linux()
+		&& run.preload.is_some()
+		&& !std::fs::read(scratch.expect("strict batch has scratch").0.join("loaded")).is_ok_and(|b| b == b"1")
+	{
+		return Err(format!(
+			"{} never loaded the test preload: use a dynamically linked GNU/Linux test or pass --real-time",
+			binary.label
+		));
+	}
+	Ok(())
+}
+
+/// Runs `tests` of `binary` in one process, one at a time, each under the bound, with the
+/// preload tracing what the process observes when `trace`.
+fn attempt(run: &Run, binary: &Binary, tests: &[String], trace: bool) -> Result<Attempt, String> {
+	let mut args: Vec<String> = if binary.libtest {
 		// Pretty, whatever `--quiet` a Cargo under cross passes on, since it names each test, and
 		// plain, though a runner may give the test a terminal.
 		["--test-threads=1", "--format=pretty", "--color=never", "--exact"]
@@ -1179,7 +1668,10 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 	} else {
 		Vec::new()
 	};
-	let mut child = process::spawn(run.command(binary, &args, true))?;
+	if binary.shuffle {
+		args.extend(shuffle_args(run.options.shuffle.expect("shuffle has a seed")));
+	}
+	let (scratch, mut child) = run.spawn(binary, &args, true, trace)?;
 	let start = Instant::now();
 	let timeout = run.options.timeout;
 	let mut parser = Parser::default();
@@ -1280,6 +1772,28 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 		Some(code) if !timed_out => process::exited(code),
 		_ => status,
 	};
+	if status.success() {
+		verify_preload(run, binary, scratch.as_ref())?;
+	}
+	let trace = match &scratch {
+		Some(scratch) if trace => {
+			let dir = scratch
+				.0
+				.canonicalize()
+				.map_err(|e| format!("cannot resolve test scratch: {e}"))?;
+			let records = match std::fs::read(dir.join("trace")) {
+				Ok(records) => records,
+				// A batch that never started its binary traced nothing, and passed nothing either.
+				Err(_) if !status.success() => Vec::new(),
+				Err(e) => return Err(format!("{} left no trace of what it read: {e}", binary.label)),
+			};
+			Some(cache::Trace {
+				records,
+				tmp: dir.join("tmp"),
+			})
+		}
+		_ => None,
+	};
 	Ok(Attempt {
 		results,
 		running: running.map(|(name, start)| (name, start.elapsed())),
@@ -1289,6 +1803,7 @@ fn attempt(run: &Run, binary: &Binary, tests: &[String]) -> Result<Attempt, Stri
 		elapsed: start.elapsed(),
 		parser,
 		errors,
+		trace,
 	})
 }
 
@@ -1328,6 +1843,134 @@ struct Owed {
 	why: String,
 	tail: String,
 	unresolved: Vec<String>,
+}
+
+/// The digest of `binary` the test cache keys its batches by, when it caches them, and whether
+/// the binary holds the checkout's path where it can read it at run time, as a path `env!`
+/// compiled in, which its build's remap of the workspace's paths cannot reach: its bytes, and so
+/// its passes, are then this checkout's alone.
+fn digest(run: &Run, binary: &Binary) -> Result<Option<(String, bool)>, String> {
+	use object::{Object, ObjectSection};
+	use std::os::unix::ffi::OsStrExt;
+	let (Some(cache), Launch::Native { executable, .. }) = (&run.cache, &binary.launch) else {
+		return Ok(None);
+	};
+	if !binary.native_linux() {
+		return Ok(None);
+	}
+	let file = std::fs::File::open(executable).map_err(|e| format!("cannot read {}: {e}", executable.display()))?;
+	// SAFETY: Cargo is done writing the binary, and nothing of swole's writes it.
+	let bytes =
+		unsafe { memmap2::Mmap::map(&file) }.map_err(|e| format!("cannot map {}: {e}", executable.display()))?;
+	let file = object::File::parse(&*bytes).map_err(|e| format!("cannot parse {}: {e}", executable.display()))?;
+	let pinned = file.sections().any(|section| {
+		// Debug info names the build's own paths, which the run never reads.
+		let loaded = match section.flags() {
+			object::SectionFlags::Elf { sh_flags, .. } => sh_flags.0 & object::elf::SHF_ALLOC.0 != 0,
+			_ => true,
+		};
+		loaded
+			&& section.data().is_ok_and(|data| {
+				cache
+					.roots()
+					.checkout()
+					.iter()
+					.any(|root| memchr::memmem::find(data, root.as_os_str().as_bytes()).is_some())
+			})
+	});
+	Ok(Some((blake3::hash(&bytes).to_hex().to_string(), pinned)))
+}
+
+/// Runs a batch, or replays the pass the test cache holds for it, which `digest` keys when the
+/// binary is cached; and records a pass it can, failing the batch when what its processes
+/// observed cannot be keyed.
+fn dispatch(
+	run: &Run,
+	binary: &Binary,
+	index: usize,
+	tests: &[String],
+	digest: Option<&str>,
+) -> Result<Vec<Outcome>, String> {
+	let cached = match (&run.cache, digest, &binary.launch) {
+		(Some(cache), Some(hash), Launch::Native { triple, dir, env, .. }) => {
+			let dir = &dir.to_string_lossy();
+			let env = &cache.environment(env);
+			Some((cache, cache.key(&cache::Launch { hash, triple, dir, env }, tests)))
+		}
+		_ => None,
+	};
+	if let Some((cache, key)) = &cached
+		&& let Some(statuses) = cache.lookup(key)?
+	{
+		return Ok(statuses
+			.into_iter()
+			.map(|(test, status)| Outcome {
+				binary: index,
+				test,
+				verdict: match status {
+					Status::Ignored => Verdict::Ignored,
+					_ => Verdict::Passed,
+				},
+				time: Duration::ZERO,
+			})
+			.collect());
+	}
+	let started = Instant::now();
+	let since = SystemTime::now();
+	let mut traces = Vec::new();
+	let mut outcomes = run_batch(binary, index, tests, run.options.timeout, |tests| {
+		let mut attempt = attempt(run, binary, tests, cached.is_some())?;
+		traces.extend(attempt.trace.take());
+		Ok(attempt)
+	})?;
+	let Some((cache, key)) = &cached else {
+		return Ok(outcomes);
+	};
+	let mut statuses: BTreeMap<&str, Status> = BTreeMap::new();
+	for outcome in &outcomes {
+		match outcome.verdict {
+			Verdict::Passed => statuses.insert(&outcome.test, Status::Ok),
+			Verdict::Ignored => statuses.insert(&outcome.test, Status::Ignored),
+			Verdict::Failed(_) => return Ok(outcomes),
+		};
+	}
+	// libtest runs a batch's tests in its own order; the pass records them in the batch's.
+	let Some(statuses) = tests
+		.iter()
+		.map(|test| Some((test.clone(), *statuses.get(test.as_str())?)))
+		.collect::<Option<Vec<_>>>()
+	else {
+		return Ok(outcomes);
+	};
+	// The library and program directories the launch searches hold the host's toolchain, which a
+	// test reaches without naming it; a directory holding the checkout would let anything in.
+	let mut host = Vec::new();
+	if let Launch::Native { env, .. } = &binary.launch {
+		for name in ["LD_LIBRARY_PATH", "PATH"] {
+			for dir in env.get(name).map(std::env::split_paths).into_iter().flatten() {
+				if !dir.is_absolute() || cache.roots().checkout().iter().any(|root| root.starts_with(&dir)) {
+					continue;
+				}
+				host.extend(dir.canonicalize().ok());
+				host.push(dir);
+			}
+		}
+	}
+	if let Err(why) = cache.record(key, &traces, &host, &statuses, since, started.elapsed()) {
+		outcomes.push(Outcome {
+			binary: index,
+			test: String::new(),
+			verdict: Verdict::Failed(Failure {
+				why,
+				output: String::new(),
+				alone: None,
+				lost: false,
+				hidden: false,
+			}),
+			time: started.elapsed(),
+		});
+	}
+	Ok(outcomes)
 }
 
 /// Runs a batch: `tests` of `binary`, its `index`, each `launch`ed in as many processes as
@@ -1576,6 +2219,7 @@ mod tests {
 			elapsed: Duration::ZERO,
 			parser,
 			errors: Vec::new(),
+			trace: None,
 		}
 	}
 
@@ -1603,6 +2247,7 @@ mod tests {
 		let binary = Binary {
 			label: "fx".to_owned(),
 			libtest: true,
+			shuffle: false,
 			launch: Launch::Cross { args: Vec::new() },
 		};
 		let mut first = Some(first);

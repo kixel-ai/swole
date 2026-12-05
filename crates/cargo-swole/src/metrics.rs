@@ -14,6 +14,8 @@ const LIMIT: usize = 1 << 20;
 const NAME_LIMIT: usize = 1024;
 /// The longest measure name Kixel Quest takes, in characters.
 const MEASURE_LIMIT: usize = 64;
+/// The exclusive magnitude limit for exact whole numbers in Kixel Quest's metrics and reports.
+pub(crate) const WHOLE_LIMIT: u64 = 9_000_000_000_000_000;
 
 /// The version of `--report`'s JSON, which changes only when a field changes meaning or goes;
 /// a new field keeps it.
@@ -278,7 +280,7 @@ impl File {
 /// A count, which is whole, as a JSON number: negative only for a net change, as
 /// `retained_bytes` and `setup_bytes`.
 fn whole(value: f64) -> Result<Number, String> {
-	if value.fract() != 0.0 || value.abs() >= 9e15 {
+	if value.fract() != 0.0 || value.abs() >= WHOLE_LIMIT as f64 {
 		return Err(format!("{value} is not a count"));
 	}
 	Ok((value as i64).into())
@@ -303,12 +305,14 @@ pub struct ReportBase<'a> {
 
 impl Report {
 	/// A report of a `mode` run under `fingerprint`, whose host `describe`s itself so, against the
-	/// commit `base` when it has one, of each benchmark's measures by side.
+	/// commit `base` when it has one, of each benchmark's measures by side, and of each sweep's
+	/// complexity class when any benchmark swept a numeric argument.
 	pub fn new(
 		mode: crate::Mode,
 		(fingerprint, host): (&str, &str),
 		base: Option<ReportBase<'_>>,
 		benchmarks: BTreeMap<String, Map<String, Value>>,
+		scaling: Option<Value>,
 	) -> Self {
 		let mut report = json!({
 			"schema_version": SCHEMA_VERSION,
@@ -324,13 +328,21 @@ impl Report {
 				report["base_host"] = json!(host.lines().collect::<Vec<_>>());
 			}
 		}
+		if let Some(scaling) = scaling {
+			report["scaling"] = scaling;
+		}
 		Self(report)
 	}
 
 	/// Writes the report at `path`.
 	pub fn write(&self, path: &Path) -> Result<(), String> {
-		write(path, &format!("{:#}\n", self.0))
+		write_report(path, &self.0)
 	}
+}
+
+/// Writes a JSON report at `path`, creating its parent directory if needed.
+pub fn write_report(path: &Path, report: &Value) -> Result<(), String> {
+	write(path, &format!("{report:#}\n"))
 }
 
 /// Each measure of `measures` as a report holds it: its value and unit by name, and the least and
@@ -344,7 +356,7 @@ pub fn side(measures: &[Measure]) -> Value {
 				// One rule for all three, which rounding keeps in order, so the bounds hold the median.
 				let exact = [least, measure.value, most]
 					.iter()
-					.all(|v| v.fract() == 0.0 && v.abs() < 9e15);
+					.all(|v| v.fract() == 0.0 && v.abs() < WHOLE_LIMIT as f64);
 				let number = |value: f64| if exact { number(value) } else { rounded(value) };
 				json!({
 					"value": number(measure.value),
@@ -402,6 +414,10 @@ pub fn report(
 		if let Some(text) = text_bytes(base.and_then(|base| base.text.get(name)), counts.text.get(name)) {
 			entry.insert("text_bytes".to_owned(), text);
 		}
+		// A standalone run's own triage; a comparison's attribution names what moved instead.
+		if let Some(hot) = crate::hot::report(counts, name).filter(|_| base.is_none()) {
+			entry.insert("functions".to_owned(), hot);
+		}
 		// Known only where a side saw another thread, or every side watched: a count sampled but
 		// never seen threaded is one swole could not watch.
 		let threaded = counts.threaded.contains(name) || base.is_some_and(|base| base.threaded.contains(name));
@@ -411,8 +427,31 @@ pub fn report(
 		}
 		benchmarks.insert(name.clone(), entry);
 	}
-	let base = sha.map(|commit| ReportBase { commit, host: None });
-	Report::new(counter.mode(), (&counts.fingerprint, &counts.host), base, benchmarks)
+	let scaling = crate::scaling::report(base.map(Counts::shown).as_ref(), &counts.shown());
+	let base_sha = sha.map(|commit| ReportBase { commit, host: None });
+	let mut report = Report::new(
+		counter.mode(),
+		(&counts.fingerprint, &counts.host),
+		base_sha,
+		benchmarks,
+		scaling,
+	);
+	if counter.mode() == crate::Mode::Sim {
+		valgrind_hid(&mut report, counter, counts, base);
+	}
+	report
+}
+
+/// What Valgrind hid from a `sim` run into its `report`: the host's CPU features its CPU lacks,
+/// and the benchmarks either side lists natively alone, which no count has.
+fn valgrind_hid(report: &mut Report, counter: &Counter, head: &Counts, base: Option<&Counts>) {
+	let skipped: BTreeSet<&String> = head
+		.skipped
+		.iter()
+		.chain(base.into_iter().flat_map(|base| &base.skipped))
+		.collect();
+	report.0["hidden_cpu_features"] = json!(counter.hidden_cpu_features());
+	report.0["skipped_by_valgrind"] = json!(skipped);
 }
 
 /// The size in bytes of the `.text` of the executable a benchmark ran on each side, as a report
@@ -472,7 +511,7 @@ fn inputs(entry: &mut Map<String, Value>, head: &Counts, base: Option<&Counts>, 
 /// A measure's value as JSON: a whole number as one, else five significant digits, more than any
 /// run resolves.
 pub fn number(value: f64) -> Value {
-	if value.fract() == 0.0 && value.abs() < 9e15 {
+	if value.fract() == 0.0 && value.abs() < WHOLE_LIMIT as f64 {
 		return (value as i64).into();
 	}
 	rounded(value)
@@ -701,7 +740,7 @@ pub fn headline(header: &str, align: &str, mut rows: Vec<Row>) -> (String, Vec<(
 
 /// How many benchmarks a suite may hold for its details to print every one's: a larger one's
 /// print only those whose headline moved.
-const SMALL: usize = 10;
+pub(crate) const SMALL: usize = 10;
 
 /// Which benchmarks a details table prints, in the order the headline's table shows them, and
 /// whether every row of each or only those that moved.
@@ -950,11 +989,13 @@ mod tests {
 				.map(|(name, ir)| ((*name).to_owned(), details(*ir)))
 				.collect(),
 			functions: Default::default(),
+			callers: Default::default(),
 			sites: Default::default(),
 			throughput: Default::default(),
 			text: Default::default(),
 			env: Default::default(),
 			files: Default::default(),
+			skipped: Default::default(),
 		}
 	}
 
@@ -1250,6 +1291,27 @@ mod tests {
 		assert!(report["benchmarks"]["b"]["head"].get("instructions/byte").is_none());
 		assert!(report["benchmarks"]["a"]["head"]["estimated cycles/byte"].is_object());
 		assert!(report["benchmarks"]["a"]["head"]["data reads/byte"].is_object());
+		// No benchmark swept a numeric argument.
+		assert!(report.get("scaling").is_none());
+	}
+
+	#[test]
+	fn reports_each_sweeps_class_beside_the_benchmarks() {
+		let (base, head) = (
+			counts(&[("scan[10]", 10), ("scan[100]", 100), ("scan[1000]", 1000)]),
+			counts(&[("scan[10]", 100), ("scan[100]", 10_000), ("scan[1000]", 1_000_000)]),
+		);
+		let Report(report) = report(&head, Some(&base), &sim(), Some("abc"), None);
+		assert_eq!(report["schema_version"], SCHEMA_VERSION);
+		assert_eq!(
+			report["scaling"]["scan"]["instructions"],
+			json!({
+				"base": { "class": "O(n)", "sizes": 3 },
+				"head": { "class": "O(n²)", "sizes": 3 },
+				"sampled": false,
+				"change": "regressed",
+			})
+		);
 	}
 
 	#[test]

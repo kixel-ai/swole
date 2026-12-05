@@ -49,6 +49,16 @@ pub fn install() -> Result<PathBuf, String> {
 	write("preload", LIBRARY)
 }
 
+/// Installs the deterministic test preload for this host.
+#[cfg(unix)]
+pub fn test() -> Result<PathBuf, String> {
+	let library = include_bytes!(concat!(env!("OUT_DIR"), "/test-preload.so"));
+	if library.is_empty() {
+		return Err("swole test needs a GNU x86_64 or aarch64 Linux preload: pass --real-time on this host".into());
+	}
+	write("test-preload", library)
+}
+
 /// Writes the preload that also verifies the loader of every measured Valgrind process.
 pub fn sim() -> Result<PathBuf, String> {
 	write("sim", SIM)
@@ -60,7 +70,8 @@ pub fn threads() -> Result<PathBuf, String> {
 }
 
 /// Writes the library that also counts heap allocations, the whole one when `shimmed`, else the
-/// one that counts threads alone, as [`install`] writes the whole one: on macOS, interpose.rs.
+/// one that counts threads alone, as [`install`] writes the whole one: on macOS, interpose.rs, and
+/// on Windows, inject.rs.
 pub fn heap(shimmed: bool) -> Result<PathBuf, String> {
 	if shimmed {
 		write("heap", HEAP)
@@ -78,10 +89,17 @@ fn write(name: &str, library: &[u8]) -> Result<PathBuf, String> {
 	if library.is_empty() {
 		return Err("swole's preload is built for x86_64 Linux alone, where it counts".to_owned());
 	}
-	let extension = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+	let extension = if cfg!(target_os = "macos") {
+		"dylib"
+	} else if cfg!(windows) {
+		"dll"
+	} else {
+		"so"
+	};
 	let path = crate::cache()?.join(format!("{name}-{}.{extension}", digest(library)));
-	// The loader splits LD_PRELOAD at each, and dyld DYLD_INSERT_LIBRARIES at a ':'.
-	if path.to_string_lossy().contains([':', ' ']) {
+	// The loader splits LD_PRELOAD at each, and dyld DYLD_INSERT_LIBRARIES at a ':'; Windows
+	// injects the library by its path alone.
+	if cfg!(unix) && path.to_string_lossy().contains([':', ' ']) {
 		return Err(format!(
 			"the preload's path {} holds a ':' or a space, which LD_PRELOAD cannot: point XDG_CACHE_HOME elsewhere",
 			path.display()
@@ -93,7 +111,14 @@ fn write(name: &str, library: &[u8]) -> Result<PathBuf, String> {
 	// Written aside, then renamed, so a run beside this one never loads a partial library.
 	let partial = path.with_extension(format!("{extension}.{}", std::process::id()));
 	std::fs::write(&partial, library).map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
-	std::fs::rename(&partial, &path).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+	if let Err(e) = std::fs::rename(&partial, &path) {
+		let _ = std::fs::remove_file(&partial);
+		// Windows refuses to replace a library a process has loaded, as a run beside this one that
+		// wrote the same bytes first may have.
+		if !std::fs::read(&path).is_ok_and(|bytes| bytes == library) {
+			return Err(format!("cannot write {}: {e}", path.display()));
+		}
+	}
 	Ok(path)
 }
 
@@ -171,5 +196,46 @@ mod tests {
 		// A log Valgrind never wrote proves nothing either.
 		assert!(Loader::read(&dir, "2", "a").unwrap_err().contains("cannot read"));
 		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	/// A process `sim` pins reads its cgroup membership as empty, and fails unless Rust's
+	/// `available_parallelism` would count the one CPU it was pinned to, or if it asks for more.
+	#[test]
+	fn a_process_sim_pins_sees_one_cpu_and_no_cgroup() {
+		let library = heap(true).unwrap();
+		let cat = |cpus: &[usize], one: bool| {
+			let mut command = std::process::Command::new("cat");
+			command.arg("/proc/self/cgroup").env("LD_PRELOAD", &library);
+			if one {
+				command.env(crate::ONE_CPU, "1");
+			}
+			crate::perf::pin_command(&mut command, cpus);
+			command.output().unwrap()
+		};
+		let allowed = crate::perf::allowed().unwrap();
+		let host = cat(&allowed[..1], false);
+		assert!(host.status.success() && !host.stdout.is_empty(), "{host:?}");
+		let pinned = cat(&allowed[..1], true);
+		assert!(pinned.status.success() && pinned.stdout.is_empty(), "{pinned:?}");
+		// Two CPUs need a host that lets swole use two.
+		assert!(
+			allowed.len() > 1,
+			"this test needs two CPUs to pin to, but may use {allowed:?}"
+		);
+		let spread = cat(&allowed[..2], true);
+		assert!(!spread.status.success(), "{spread:?}");
+		let err = String::from_utf8_lossy(&spread.stderr);
+		assert!(err.contains("more than the one CPU sim pins"), "{err}");
+		// A pinned process that later widens its own affinity fails too.
+		let mut command = std::process::Command::new("taskset");
+		command
+			.args(["-c", &format!("{},{}", allowed[0], allowed[1]), "true"])
+			.env("LD_PRELOAD", &library)
+			.env(crate::ONE_CPU, "1");
+		crate::perf::pin_command(&mut command, &allowed[..1]);
+		let widened = command.output().unwrap();
+		assert!(!widened.status.success(), "{widened:?}");
+		let err = String::from_utf8_lossy(&widened.stderr);
+		assert!(err.contains("the benchmark asks for more than the one CPU"), "{err}");
 	}
 }

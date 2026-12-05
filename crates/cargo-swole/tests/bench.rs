@@ -22,7 +22,13 @@ fn succeeded(out: &Output) {
 	);
 }
 
-/// A `metrics.json` with timing series and allocation series where the host counts them.
+/// The kind of time a timing series records.
+fn timing_kind(series: &str) -> Option<&str> {
+	let (kind, _) = series.split_once(" (")?;
+	matches!(kind, "time" | "own time").then_some(kind)
+}
+
+/// Reads the metrics file and checks the series it declares.
 fn read(path: &Path) -> Value {
 	let metrics: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
 	let units = metrics["units"].as_object().unwrap();
@@ -34,8 +40,8 @@ fn read(path: &Path) -> Value {
 			"{series}"
 		);
 		match name {
-			"time" => assert_eq!(unit, "ns"),
-			"spins" => (),
+			"time" | "own time" => assert_eq!(unit, "ns", "{series}"),
+			"spins" | "timer" => (),
 			_ => {
 				others.insert(name);
 			}
@@ -57,19 +63,20 @@ fn read(path: &Path) -> Value {
 }
 
 /// Each benchmark's time in a sample, a bare value: a time of one side has no interval.
-fn times(sample: &Value) -> Vec<(String, f64)> {
+fn times<'a>(sample: &Value, kind: impl Fn(&str) -> &'a str) -> Vec<(String, f64)> {
 	sample["metrics"]
 		.as_object()
 		.unwrap()
 		.iter()
 		.map(|(name, measures)| {
-			let mut times = measures
+			let mut timing = measures
 				.as_object()
 				.unwrap()
 				.iter()
-				.filter(|(series, _)| series.starts_with("time ("));
-			let (_, time) = times.next().unwrap_or_else(|| panic!("{name}: {measures}"));
-			assert!(times.next().is_none(), "{name}: {measures}");
+				.filter(|(key, _)| timing_kind(key).is_some());
+			let (series, time) = timing.next().unwrap_or_else(|| panic!("{name}: {measures}"));
+			assert_eq!(timing_kind(series), Some(kind(name)), "{name}");
+			assert!(timing.next().is_none(), "{name}: {measures}");
 			let time = time.as_object().unwrap();
 			assert_eq!(time.len(), 1, "{name}: {time:?}");
 			let value = time["value"].as_f64().unwrap();
@@ -87,10 +94,7 @@ fn fixture(args: &[&std::ffi::OsStr]) -> Output {
 		.args(["--", "-p", "swole", "--bench", "fixture"])
 		.current_dir(env!("CARGO_MANIFEST_DIR"))
 		// The target directory the count tests build the fixture in, apart from this test's own.
-		.env(
-			"CARGO_TARGET_DIR",
-			Path::new(env!("CARGO_TARGET_TMPDIR")).join("harness-target"),
-		)
+		.env("CARGO_TARGET_DIR", common::tmpdir().join("harness-target"))
 		.output()
 		.unwrap()
 }
@@ -115,7 +119,13 @@ fn times_each_harness_benchmark() {
 	let samples = metrics["samples"].as_array().unwrap();
 	assert_eq!(samples.len(), 1);
 	assert!(samples[0].get("commit").is_none());
-	let times = times(&samples[0]);
+	let times = times(&samples[0], |name| {
+		if name == format!("{file}timed") {
+			"own time"
+		} else {
+			"time"
+		}
+	});
 	let names: Vec<&str> = times.iter().map(|(name, _)| name.strip_prefix(file).unwrap()).collect();
 	assert_eq!(
 		names,
@@ -154,15 +164,27 @@ fn times_each_harness_benchmark() {
 	// has perf counters, each one's share of a call.
 	let report: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
 	assert_eq!(report["mode"], "bench");
-	let measure = format!("time ({})", report["fingerprint"].as_str().unwrap());
-	assert_eq!(metrics["units"][measure], "ns");
+	let host = report["fingerprint"].as_str().unwrap();
+	for kind in ["time", "own time"] {
+		assert_eq!(metrics["units"][format!("{kind} ({host})")], "ns");
+	}
 	let head = |name: &str| report["benchmarks"][format!("{file}{name}")]["head"].clone();
 	for name in &names {
+		let timer = if *name == "timed" { "own" } else { "wall" };
+		assert_eq!(
+			report["benchmarks"][format!("{file}{name}")]["timers"],
+			serde_json::json!({"head": timer})
+		);
 		let head = head(name);
 		assert_eq!(head["time"]["unit"], "ns", "{name}: {head}");
 		assert!(head["max RSS"]["value"].as_f64().unwrap() > 0.0, "{name}: {head}");
 		// Sampled within the least and most one sample used, as the tick splits it from system time.
-		assert!(head["user time"]["lower"].is_number(), "{name}: {head}");
+		// macOS can move a process's CPU time from user to system between two reads, which leaves
+		// out its split.
+		assert!(
+			head["user time"]["lower"].is_number() || cfg!(target_os = "macos") && head["user time"].is_null(),
+			"{name}: {head}"
+		);
 		assert!(
 			head["CPUs busy"].is_null() || head["CPUs busy"]["unit"] == "CPUs",
 			"{name}: {head}"
@@ -364,6 +386,24 @@ fn spins(work: u64, extra: &str) -> String {
 	)
 }
 
+/// Two timer kinds, with known self-reported durations and a counter named `timer`.
+fn timer_cases(wall: &str, own: &str, only: &str, millis: u64) -> String {
+	format!(
+		"use std::time::Duration;\n\
+		 use swole::Iterations;\n\
+		 static TIMER: swole::Counter = swole::Counter::new(\"timer\");\n\
+		 #[bench] fn {wall}() -> u64 {{ TIMER.add(3); spin(1000) }}\n\
+		 fn own(iterations: Iterations) -> Duration {{\n\
+		     let mut total = Duration::ZERO;\n\
+		     for _ in iterations {{ TIMER.add(7); black_box(spin(1000)); total += Duration::from_millis({millis}); }}\n\
+		     total\n\
+		 }}\n\
+		 #[bench] fn {own}(iterations: Iterations) -> Duration {{ own(iterations) }}\n\
+		 #[bench] fn own_to_own(iterations: Iterations) -> Duration {{ own(iterations) }}\n\
+		 #[bench] fn {only}(iterations: Iterations) -> Duration {{ own(iterations) }}\n"
+	)
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
 	let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
 	succeeded(&out);
@@ -391,7 +431,11 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		repo.join("Cargo.lock"),
 	)
 	.unwrap();
-	std::fs::write(repo.join("benches/spin.rs"), spins(1000, "gone")).unwrap();
+	std::fs::write(
+		repo.join("benches/spin.rs"),
+		spins(1000, "gone") + &timer_cases("wall_to_own", "own_to_wall", "own_gone", 2),
+	)
+	.unwrap();
 	std::fs::write(repo.join(".gitignore"), "/target\n").unwrap();
 	git(&repo, &["init", "--quiet"]);
 	git(&repo, &["add", "."]);
@@ -429,53 +473,132 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		let report: Value = serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
 		(metrics, report, out)
 	};
-	let name = "benches/spin.rs::work";
-	std::fs::write(repo.join("selected"), format!("{name}\n")).unwrap();
+	let benchmark = |name: &str| format!("benches/spin.rs::{name}");
+	let work = benchmark("work");
+	let wall_to_own = benchmark("wall_to_own");
+	std::fs::write(repo.join("selected"), format!("{work}\n{wall_to_own}\n")).unwrap();
 	let selected = ["--benchmarks", "selected"];
 	let (base_metrics, base_report, _) = run(&selected);
 	// The working tree spins twice as long in `work`, and trades `gone` for `new`.
-	std::fs::write(repo.join("benches/spin.rs"), spins(2000, "new")).unwrap();
+	std::fs::write(
+		repo.join("benches/spin.rs"),
+		spins(2000, "new") + &timer_cases("own_to_wall", "wall_to_own", "own_new", 4),
+	)
+	.unwrap();
 
 	let (metrics, report, out) = run(&["HEAD"]);
 	assert!(report.get("base_fingerprint").is_none(), "{report}");
 	assert!(report.get("base_host").is_none(), "{report}");
-	let samples = metrics["samples"].as_array().unwrap();
-	assert_eq!(samples.len(), 2);
-	assert_eq!(samples[0]["commit"], base);
-	assert!(samples[1].get("commit").is_none());
-	let (before, after) = (times(&samples[0]), times(&samples[1]));
-	let names = |times: &[(String, f64)]| times.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
-	assert_eq!(
-		names(&before),
-		[
-			"benches/spin.rs::gone",
-			"benches/spin.rs::same",
-			"benches/spin.rs::work"
-		]
-	);
-	assert_eq!(
-		names(&after),
-		["benches/spin.rs::new", "benches/spin.rs::same", "benches/spin.rs::work"]
-	);
-	// Twice the spins, which no load makes look like under half again.
-	assert!(after[2].1 > 1.5 * before[2].1, "{before:?} {after:?}");
 	let table = String::from_utf8(out.stdout).unwrap();
 	assert!(!table.contains("environment changed"), "{table}");
 	let row = |name: &str| {
 		table
 			.lines()
-			.find(|line| line.starts_with(&format!("| benches/spin.rs::{name} |")))
+			.find(|line| line.starts_with(&format!("| {} |", benchmark(name))))
 			.unwrap_or_else(|| panic!("{table}"))
-			.to_owned()
 	};
+	assert_eq!(report["schema_version"], 1);
+	for (name, base, head) in [("wall_to_own", "wall", "own"), ("own_to_wall", "own", "wall")] {
+		let cells: Vec<_> = row(name).split('|').map(str::trim).collect();
+		assert!(
+			!matches!(cells[2], "" | "-") && !matches!(cells[3], "" | "-"),
+			"{cells:?}"
+		);
+		assert_eq!(&cells[4..6], &["timer changed", ""], "{cells:?}");
+		assert!(cells[6..].iter().all(|cell| cell.is_empty()), "{cells:?}");
+		let reported = &report["benchmarks"][benchmark(name)];
+		assert_eq!(reported["timers"], serde_json::json!({"base": base, "head": head}));
+		assert!(
+			reported.get("change").is_none() && reported.get("functions").is_none(),
+			"{reported}"
+		);
+		for (side, timer) in [("base", base), ("head", head)] {
+			let measures = &reported[side];
+			assert!(measures["time"]["value"].as_f64().unwrap() > 0.0, "{measures}");
+			assert_eq!(
+				measures["timer"]["value"].as_f64(),
+				Some(if timer == "own" { 7.0 } else { 3.0 })
+			);
+		}
+	}
+	for (name, kind) in [("work", "wall"), ("own_to_own", "own")] {
+		let reported = &report["benchmarks"][benchmark(name)];
+		assert_eq!(reported["timers"], serde_json::json!({"base": kind, "head": kind}));
+		assert_eq!(reported["change"]["unit"], "head/base", "{reported}");
+		assert!(row(name).contains('%'), "{}", row(name));
+	}
+	assert_eq!(report["benchmarks"][benchmark("own_to_own")]["change"]["value"], 2.0);
+	// Each paired change judged against the floor eight A/A pairs taught a cache that had none: a
+	// self-timed benchmark whose pairs never strayed flags any change, as its row says.
+	for name in ["work", "own_to_own"] {
+		let reported = &report["benchmarks"][benchmark(name)];
+		assert_eq!(reported["change"]["verdict"], "slower", "{reported}");
+		assert!(reported["change"]["cutoff"].as_f64().unwrap() >= 1.0, "{reported}");
+		assert_eq!(reported["noise"]["pairs"], 8, "{reported}");
+	}
+	assert_eq!(report["benchmarks"][benchmark("own_to_own")]["noise"]["deviation"], 0.0);
+	assert!(
+		row("own_to_own").contains("(no noise observed)"),
+		"{}",
+		row("own_to_own")
+	);
+	for (name, side, state) in [("own_gone", "base", "removed"), ("own_new", "head", "added")] {
+		let reported = &report["benchmarks"][benchmark(name)];
+		assert_eq!(reported["timers"], serde_json::json!({side: "own"}));
+		assert!(row(name).contains(&format!("| {state} |")), "{}", row(name));
+	}
+	let samples = metrics["samples"].as_array().unwrap();
+	assert_eq!(samples.len(), 2);
+	assert_eq!(samples[0]["commit"], base);
+	assert!(samples[1].get("commit").is_none());
+	let before = times(&samples[0], |name| match name {
+		"benches/spin.rs::own_gone" | "benches/spin.rs::own_to_own" | "benches/spin.rs::own_to_wall" => "own time",
+		_ => "time",
+	});
+	let after = times(&samples[1], |name| match name {
+		"benches/spin.rs::own_new" | "benches/spin.rs::own_to_own" | "benches/spin.rs::wall_to_own" => "own time",
+		_ => "time",
+	});
+	let names = |times: &[(String, f64)]| times.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
+	assert_eq!(
+		names(&before),
+		[
+			"benches/spin.rs::gone",
+			"benches/spin.rs::own_gone",
+			"benches/spin.rs::own_to_own",
+			"benches/spin.rs::own_to_wall",
+			"benches/spin.rs::same",
+			"benches/spin.rs::wall_to_own",
+			"benches/spin.rs::work"
+		]
+	);
+	assert_eq!(
+		names(&after),
+		[
+			"benches/spin.rs::new",
+			"benches/spin.rs::own_new",
+			"benches/spin.rs::own_to_own",
+			"benches/spin.rs::own_to_wall",
+			"benches/spin.rs::same",
+			"benches/spin.rs::wall_to_own",
+			"benches/spin.rs::work"
+		]
+	);
+	// Twice the spins, which no load makes look like under half again.
+	assert!(
+		after.last().unwrap().1 > 1.5 * before.last().unwrap().1,
+		"{before:?} {after:?}"
+	);
 	assert!(row("gone").contains("| removed |"), "{table}");
 	assert!(row("new").contains("| added |"), "{table}");
-	// `+NN.NN%`, then its interval.
+	// `+NN.NN%` and how it compares with its floor, then its interval.
 	let change: f64 = row("work")
 		.split('|')
 		.nth(4)
 		.unwrap()
-		.trim()
+		.split_whitespace()
+		.next()
+		.unwrap()
 		.trim_end_matches('%')
 		.parse()
 		.unwrap();
@@ -533,11 +656,19 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	assert!(
 		table
 			.lines()
-			.any(|row| row.starts_with(&format!("| {name} |")) && row.contains(", environment changed")),
+			.any(|row| row.starts_with(&format!("| {work} |")) && row.contains(", environment changed")),
 		"{table}"
 	);
+	assert!(
+		table.lines().any(|row| row.starts_with(&format!("| {wall_to_own} |"))
+			&& row.contains("| timer changed, environment changed |")),
+		"{table}"
+	);
+	let changed = &report["benchmarks"][&wall_to_own];
+	assert_eq!(changed["timers"], serde_json::json!({"base": "wall", "head": "own"}));
+	assert!(changed.get("change").is_none(), "{changed}");
 
-	let series = |sample: &Value| {
+	let series = |sample: &Value, name: &str| {
 		sample["metrics"][name]
 			.as_object()
 			.unwrap()
@@ -550,19 +681,23 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	assert_eq!(samples.len(), 2);
 	assert_eq!(samples[0]["commit"], base);
 	assert!(samples[1].get("commit").is_none());
-	for (sample, (alone, report)) in samples
-		.iter()
-		.zip([(&base_metrics, &base_report), (&head_metrics, &head_report)])
-	{
+	for (sample, (alone, report, kind)) in samples.iter().zip([
+		(&base_metrics, &base_report, "time"),
+		(&head_metrics, &head_report, "own time"),
+	]) {
 		let fingerprint = report["fingerprint"].as_str().unwrap();
-		let series = series(sample);
-		assert_eq!(series, alone["units"].as_object().unwrap().keys().cloned().collect());
-		assert!(series.contains(&format!("time ({fingerprint})")), "{series:?}");
-		assert!(series.contains(&format!("spins ({fingerprint})")), "{series:?}");
+		let standalone = &alone["samples"][0];
+		for (name, timing, counter) in [(&work, "time", "spins"), (&wall_to_own, kind, "timer")] {
+			let keys = series(sample, name);
+			assert_eq!(keys, series(standalone, name));
+			assert!(keys.contains(&format!("{timing} ({fingerprint})")), "{keys:?}");
+			assert!(keys.contains(&format!("{counter} ({fingerprint})")), "{keys:?}");
+		}
 		if cfg!(any(
 			all(target_os = "linux", target_arch = "x86_64"),
 			target_os = "macos"
 		)) {
+			let keys = series(sample, &work);
 			for alloc in [
 				"alloc_bytes",
 				"alloc_count",
@@ -571,10 +706,9 @@ fn pairs_a_base_commit_with_the_working_tree() {
 				"setup_bytes",
 			] {
 				assert!(
-					series
-						.iter()
+					keys.iter()
 						.any(|key| key.starts_with(&format!("{alloc} ({fingerprint}+"))),
-					"{series:?}"
+					"{keys:?}"
 				);
 			}
 		}
@@ -692,4 +826,512 @@ fn times_a_selection_only_one_side_has() {
 	assert!(!out.status.success());
 	assert!(err.contains("neither HEAD nor the working tree has -p c"), "{err}");
 	assert!(!err.contains("building"), "{err}");
+}
+
+#[test]
+fn refuses_to_save_builds_with_a_feature_selected_external_path_dependency() {
+	use std::fs;
+
+	let dir = scratch("time-external-build-dep");
+	let external = dir.join("external");
+	fs::create_dir_all(external.join("src")).unwrap();
+	fs::write(
+		external.join("Cargo.toml"),
+		"[package]\nname = \"external\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n",
+	)
+	.unwrap();
+	fs::write(external.join("src/lib.rs"), "").unwrap();
+	let repo = dir.join("repo");
+	fs::create_dir_all(repo.join("benches")).unwrap();
+	fs::write(
+		repo.join("Cargo.toml"),
+		format!(
+			"[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+			 [features]\nextra = [\"dep:external\"]\n\
+			 [dependencies]\nexternal = {{ path = {:?}, optional = true }}\n\
+			 [[bench]]\nname = \"fixture\"\nharness = false\n[workspace]\n",
+			external
+		),
+	)
+	.unwrap();
+	fs::write(repo.join("benches/fixture.rs"), "fn main() {}\n").unwrap();
+	succeeded(
+		&Command::new("cargo")
+			.args(["generate-lockfile", "--offline"])
+			.current_dir(&repo)
+			.output()
+			.unwrap(),
+	);
+	git(&repo, &["init", "--quiet"]);
+	git(&repo, &["add", "."]);
+	git(
+		&repo,
+		&[
+			"-c",
+			"user.name=t",
+			"-c",
+			"user.email=t@t",
+			"-c",
+			"commit.gpgsign=false",
+			"commit",
+			"--quiet",
+			"-m",
+			"base",
+		],
+	);
+	let artifact = dir.join("builds");
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["bench", "--save-builds"])
+		.arg(&artifact)
+		.args(["--", "--features", "extra"])
+		.current_dir(&repo)
+		.env("XDG_CACHE_HOME", dir.join("cache"))
+		.env("CARGO_NET_OFFLINE", "true")
+		.output()
+		.unwrap();
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success(), "{stderr}");
+	assert!(
+		stderr.contains("path dependency") && stderr.contains("is outside the checkout"),
+		"{stderr}"
+	);
+	assert!(!artifact.exists());
+}
+
+#[test]
+fn reuses_a_clean_commits_linked_benchmarks_with_its_package_fixtures() {
+	use std::fs;
+
+	fn copy_crate(from: &Path, to: &Path) {
+		fs::create_dir_all(to).unwrap();
+		for entry in fs::read_dir(from).unwrap() {
+			let entry = entry.unwrap();
+			let dest = to.join(entry.file_name());
+			if entry.file_type().unwrap().is_dir() {
+				copy_crate(&entry.path(), &dest);
+			} else {
+				fs::copy(entry.path(), dest).unwrap();
+			}
+		}
+	}
+
+	let dir = scratch("time-reuse-builds");
+	let repo = dir.join("repo");
+	let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+	for name in ["swole", "swole-macros"] {
+		copy_crate(&crate_dir.join("..").join(name), &repo.join("crates").join(name));
+	}
+	let manifest = include_str!("../../../Cargo.toml")
+		.replace("members = [\"crates/*\"]", "members = [\"crates/*\", \"consumer\"]");
+	fs::write(repo.join("Cargo.toml"), manifest).unwrap();
+	fs::write(
+		repo.join(".gitignore"),
+		"/target\n/.cargo/local.toml\n/.cargo/config.toml\n",
+	)
+	.unwrap();
+	let consumer = repo.join("consumer");
+	fs::create_dir_all(consumer.join("benches")).unwrap();
+	fs::write(
+		consumer.join("Cargo.toml"),
+		"[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+		 [dev-dependencies]\nswole = { path = \"../crates/swole\" }\nnative-fixture = { path = \"../crates/native-fixture\" }\n\
+		 [[bench]]\nname = \"fixture\"\nharness = false\n",
+	)
+	.unwrap();
+	fs::write(consumer.join("fixture"), "2").unwrap();
+	let native = dir.join("native");
+	fs::create_dir(&native).unwrap();
+	std::os::unix::fs::symlink(&native, repo.join("workspace-native")).unwrap();
+	let archive = native.join("libfixture.a");
+	fs::write(&archive, b"!<arch>\n").unwrap();
+	let missing = dir.join("optional-native");
+	let pc_dir = dir.join("pkgconfig");
+	fs::create_dir(&pc_dir).unwrap();
+	let pc = pc_dir.join("fixture.pc");
+	let metadata = format!("libdir={}\n", native.display());
+	fs::write(&pc, &metadata).unwrap();
+	let internal_pc = dir.join("internal-pkgconfig");
+	fs::create_dir(&internal_pc).unwrap();
+	fs::write(internal_pc.join("fixture.pc"), &metadata).unwrap();
+	let vendor = dir.join("vendor");
+	for release in ["v1", "v2"] {
+		fs::create_dir_all(vendor.join(release).join("sysroot")).unwrap();
+		fs::create_dir(vendor.join(release).join("pkgconfig")).unwrap();
+		fs::write(vendor.join(release).join("pkgconfig/fixture.pc"), &metadata).unwrap();
+		fs::write(vendor.join(release).join("sysroot/fixture.h"), release).unwrap();
+	}
+	std::os::unix::fs::symlink("v1", vendor.join("current")).unwrap();
+	let extra_pc = vendor.join("current/sysroot/../pkgconfig");
+	let pkg_config = dir.join("fixture-pkg-config");
+	common::script(
+		&pkg_config,
+		r#"#!/bin/sh
+case $1 in
+--version) echo 1.0;;
+--variable=pc_path) echo '';;
+--variable=libdir)
+    IFS=:
+    for dir in $PKG_CONFIG_PATH; do
+        if [ -f "$dir/fixture.pc" ]; then
+            exec sed -n 's/^libdir=//p' "$dir/fixture.pc"
+        fi
+    done
+    exit 1;;
+*) exit 1;;
+esac
+"#,
+	);
+	let dependency = repo.join("crates/native-fixture");
+	fs::create_dir_all(dependency.join("src")).unwrap();
+	fs::create_dir(dependency.join("metadata-files")).unwrap();
+	fs::write(dependency.join("metadata-files/relative.pc"), "Name: relative\n").unwrap();
+	std::os::unix::fs::symlink("metadata-files", dependency.join("metadata")).unwrap();
+	fs::write(
+		dependency.join("Cargo.toml"),
+		"[package]\nname = \"native-fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+	)
+	.unwrap();
+	fs::write(dependency.join("src/lib.rs"), "").unwrap();
+	fs::write(
+		dependency.join("build.rs"),
+		r#"fn main() {
+    println!("cargo:rerun-if-env-changed=NATIVE_FIXTURE_OPTIONAL");
+    println!("cargo:rerun-if-env-changed=NATIVE_FIXTURE_INTERNAL_PKG_CONFIG");
+    println!("cargo:rerun-if-env-changed=NATIVE_FIXTURE_DECLARED_PKG_CONFIG");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+    let search = if let Some(path) = std::env::var_os("NATIVE_FIXTURE_INTERNAL_PKG_CONFIG") {
+        // An internal override can choose different metadata without changing the inherited environment.
+        path
+    } else {
+        let paths = std::env::var_os("PKG_CONFIG_PATH").unwrap();
+        for path in std::env::split_paths(&paths) {
+            assert!(path.is_dir(), "{} must resolve from the build script's package", path.display());
+            println!("cargo:rerun-if-changed={}", path.canonicalize().unwrap().display());
+        }
+        let extra = std::path::PathBuf::from(std::env::var_os("NATIVE_FIXTURE_DECLARED_PKG_CONFIG").unwrap());
+        println!("cargo:rerun-if-changed={}", extra.display());
+        std::env::join_paths(std::iter::once(extra).chain(std::env::split_paths(&paths))).unwrap()
+    };
+    let out = std::process::Command::new(std::env::var_os("PKG_CONFIG").unwrap())
+        .env("PKG_CONFIG_PATH", search).args(["--variable=libdir", "fixture"]).output().unwrap();
+    assert!(out.status.success());
+    let dir = std::str::from_utf8(&out.stdout).unwrap().trim();
+    println!("cargo:rustc-link-search=native={}", std::env::var("NATIVE_FIXTURE_OPTIONAL").unwrap());
+    println!("cargo:rustc-link-search=native=workspace-native");
+    println!("cargo:rustc-link-search=native={dir}");
+}
+"#,
+	)
+	.unwrap();
+	fs::write(
+		consumer.join("benches/fixture.rs"),
+		r#"
+use std::time::Duration;
+static FIXTURE: swole::Counter = swole::Counter::new("fixture");
+#[swole::bench]
+fn fixture(iterations: swole::Iterations) -> Duration {
+    let path = std::path::Path::new("fixture");
+    assert_eq!(path.canonicalize().unwrap(), std::path::Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join(path).canonicalize().unwrap());
+    let value: u64 = std::fs::read_to_string(path).unwrap().parse().unwrap();
+    let mut time = Duration::ZERO;
+    for _ in iterations {
+        FIXTURE.add(value);
+        time += Duration::from_millis(value);
+    }
+    time
+}
+fn main() { swole::main(); }
+"#,
+	).unwrap();
+	succeeded(
+		&Command::new("cargo")
+			.args(["generate-lockfile", "--offline"])
+			.current_dir(&repo)
+			.output()
+			.unwrap(),
+	);
+	git(&repo, &["init", "--quiet"]);
+	git(&repo, &["add", "."]);
+	git(
+		&repo,
+		&[
+			"-c",
+			"user.name=t",
+			"-c",
+			"user.email=t@t",
+			"-c",
+			"commit.gpgsign=false",
+			"commit",
+			"--quiet",
+			"-m",
+			"base",
+		],
+	);
+	let base = git(&repo, &["rev-parse", "HEAD"]);
+	let artifact = dir.join("builds");
+	let unverified = dir.join("unverified-builds");
+	let report = artifact.join("report.json");
+	let tunables = "glibc.malloc.trim_threshold=131072";
+	let config = format!("env.GLIBC_TUNABLES={tunables:?}");
+	let artifact_path = artifact.to_str().unwrap();
+	let search = std::env::join_paths([Path::new("metadata"), &pc_dir]).unwrap();
+	let command = |cwd: &Path, args: &[&str], selectors: &[&str], flags: &str, output: &Path| {
+		let swole = env!("CARGO_BIN_EXE_swole");
+		let mut command = if cfg!(target_os = "macos") && args == ["--save-builds", artifact_path] {
+			// Exercise an artifact destination that allows file creation but denies hard links.
+			let path = serde_json::to_string(&dir.canonicalize().unwrap().join("builds")).unwrap();
+			let profile = format!("(version 1) (allow default) (deny file-link (subpath {path}))");
+			let mut command = Command::new("/usr/bin/sandbox-exec");
+			command.args(["-p", &profile, "/usr/bin/env"]);
+			// Apple platform binaries strip dyld variables from their environment on exec.
+			for name in ["DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"] {
+				if let Ok(value) = std::env::var(name) {
+					command.arg(format!("{name}={value}"));
+				}
+			}
+			command.arg(swole);
+			command
+		} else {
+			Command::new(swole)
+		};
+		command
+			.arg("bench")
+			.args(args)
+			.arg("--report")
+			.arg(output)
+			.arg("--")
+			.args(selectors)
+			.current_dir(cwd)
+			.env("XDG_CACHE_HOME", dir.join("cache"))
+			.env("CARGO_TARGET_DIR", dir.join("target"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.env("CARGO_PKG_FIXTURE_PRIVATE", "external-env-value")
+			.env("NATIVE_FIXTURE_OPTIONAL", &missing)
+			.env("NATIVE_FIXTURE_DECLARED_PKG_CONFIG", &extra_pc)
+			.env("PKG_CONFIG", &pkg_config)
+			.env("PKG_CONFIG_PATH", &search)
+			.env_remove("NATIVE_FIXTURE_INTERNAL_PKG_CONFIG")
+			.env_remove("CARGO_ENCODED_RUSTFLAGS")
+			.env("RUSTFLAGS", flags);
+		if cfg!(target_os = "linux") {
+			command.args(["--config", &config]).env("GLIBC_TUNABLES", tunables);
+		}
+		command
+	};
+	let run_at = |cwd: &Path, args: &[&str], selectors: &[&str], flags: &str| {
+		command(cwd, args, selectors, flags, &report).output().unwrap()
+	};
+	let run_unverified = |args: &[&str]| {
+		command(&repo, args, &["-p", "consumer", "--bench", "fixture"], "", &report)
+			.env("NATIVE_FIXTURE_INTERNAL_PKG_CONFIG", &internal_pc)
+			.output()
+			.unwrap()
+	};
+	let run = |args: &[&str], selectors: &[&str], flags: &str| run_at(&repo, args, selectors, flags);
+	let save = ["--save-builds", artifact_path];
+	let selectors = ["-p", "consumer", "--bench", "fixture"];
+	// Even an ignored config at the invocation directory must stay out of the export.
+	fs::create_dir(repo.join(".cargo")).unwrap();
+	fs::write(
+		repo.join(".cargo/config.toml"),
+		"[target.'cfg(all())']\nrunner = ['ignored-runner']\n",
+	)
+	.unwrap();
+	succeeded(&run(&save, &["--locked", "-p", "consumer", "--bench=fixture"], ""));
+	fs::remove_file(repo.join(".cargo/config.toml")).unwrap();
+	let exists = run(&save, &selectors, "");
+	let stderr = String::from_utf8_lossy(&exists.stderr);
+	assert!(
+		!exists.status.success() && stderr.contains("already exists"),
+		"{stderr}"
+	);
+	assert!(!stderr.contains("building benchmarks in"), "{stderr}");
+	fs::remove_file(&report).unwrap();
+	let bad_destination = dir.join("missing-parent/builds");
+	let failed_export = run(&["--save-builds", bad_destination.to_str().unwrap()], &selectors, "");
+	let stderr = String::from_utf8_lossy(&failed_export.stderr);
+	assert!(
+		!failed_export.status.success() && stderr.contains("cannot create build artifact directory"),
+		"{stderr}"
+	);
+	assert!(String::from_utf8_lossy(&failed_export.stdout).contains("consumer/benches/fixture.rs::fixture"));
+	assert!(
+		report.is_file(),
+		"the finished run's report must survive an export error"
+	);
+	let collision = dir.join("manifest-collision");
+	let report_at_manifest = collision.join("manifest.json");
+	let out = command(
+		&repo,
+		&["--save-builds", collision.to_str().unwrap()],
+		&selectors,
+		"",
+		&report_at_manifest,
+	)
+	.output()
+	.unwrap();
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	assert!(
+		!out.status.success() && stderr.contains(&format!("cannot create {}", report_at_manifest.display())),
+		"{stderr}"
+	);
+	let data: Value = serde_json::from_slice(&fs::read(&report_at_manifest).unwrap()).unwrap();
+	assert!(
+		data["benchmarks"]["consumer/benches/fixture.rs::fixture"].is_object(),
+		"{data}"
+	);
+	assert_eq!(fs::read_dir(collision).unwrap().count(), 1);
+
+	let save_unverified = run_unverified(&["--save-builds", unverified.to_str().unwrap()]);
+	succeeded(&save_unverified);
+	let manifest_path = artifact.join("manifest.json");
+	let original = fs::read(&manifest_path).unwrap();
+	assert!(!String::from_utf8_lossy(&original).contains("external-env-value"));
+	let manifest: Value = serde_json::from_slice(&original).unwrap();
+	assert_eq!(manifest["commit"], base);
+	let directories = &manifest["pkg_config"]["verified"][0]["directories"];
+	let relative = &directories["crates/native-fixture/metadata"];
+	assert_eq!(relative["resolved"], "crates/native-fixture/metadata-files");
+	assert!(relative["files"]["relative.pc"].is_string());
+	assert_eq!(
+		directories[extra_pc.to_str().unwrap()]["resolved"],
+		vendor.join("v1/pkgconfig").canonicalize().unwrap().to_str().unwrap()
+	);
+	assert!(manifest["native_archives"]["workspace-native"]["libfixture.a"].is_string());
+	let exe = artifact.join(manifest["executables"][0]["path"].as_str().unwrap());
+
+	fs::write(repo.join("untracked"), "dirty").unwrap();
+	let dirty = run(&save, &selectors, "");
+	assert!(!dirty.status.success());
+	assert!(String::from_utf8_lossy(&dirty.stderr).contains("requires a clean working tree at HEAD"));
+	fs::remove_file(repo.join("untracked")).unwrap();
+	fs::write(consumer.join("fixture"), "4").unwrap();
+
+	let reuse = [base.as_str(), "--base-builds", artifact_path];
+	#[cfg(unix)]
+	{
+		// GitHub Actions downloads recorded executables without their original mode.
+		fs::set_permissions(
+			&exe,
+			<std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o644),
+		)
+		.unwrap();
+	}
+	let used = command(&repo, &reuse, &selectors, "", &report)
+		.env("NIX_BUILD_TOP", &dir)
+		.output()
+		.unwrap();
+	succeeded(&used);
+	let stderr = String::from_utf8_lossy(&used.stderr);
+	assert!(stderr.contains("reusing linked benchmarks"), "{stderr}");
+	assert_eq!(stderr.matches("building benchmarks in").count(), 1, "{stderr}");
+	let data: Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+	let paired = &data["benchmarks"]["consumer/benches/fixture.rs::fixture"];
+	assert_eq!(paired["base"]["fixture"]["value"], 2.0, "{data}");
+	assert_eq!(paired["head"]["fixture"]["value"], 4.0, "{data}");
+	assert_eq!(paired["change"]["value"], 2.0, "{data}");
+	if cfg!(target_os = "linux") {
+		let changed = command(&repo, &reuse, &selectors, "", &report)
+			.env_remove("GLIBC_TUNABLES")
+			.output()
+			.unwrap();
+		let stderr = String::from_utf8_lossy(&changed.stderr);
+		assert!(!changed.status.success(), "{stderr}");
+		assert!(
+			stderr.contains("skipping saved base builds") && stderr.contains("GLIBC_TUNABLES"),
+			"{stderr}"
+		);
+	}
+
+	// Keep the original library directory intact while internally selected metadata changes.
+	fs::write(
+		internal_pc.join("fixture.pc"),
+		format!("libdir={}\n", missing.display()),
+	)
+	.unwrap();
+	let skipped = run_unverified(&[base.as_str(), "--base-builds", unverified.to_str().unwrap()]);
+	succeeded(&skipped);
+	let stderr = String::from_utf8_lossy(&skipped.stderr);
+	assert!(
+		stderr.contains("skipping saved base builds") && stderr.contains("cannot verify pkg-config library discovery"),
+		"{stderr}"
+	);
+	assert_eq!(stderr.matches("building benchmarks in").count(), 2, "{stderr}");
+
+	let fallback = |reason: &str, selectors: &[&str], flags: &str| {
+		let out = run(&reuse, selectors, flags);
+		succeeded(&out);
+		let stderr = String::from_utf8_lossy(&out.stderr);
+		assert!(
+			stderr.contains("skipping saved base builds") && stderr.contains(reason),
+			"{stderr}"
+		);
+		assert_eq!(stderr.matches("building benchmarks in").count(), 2, "{stderr}");
+	};
+	let subdir = run_at(&consumer, &reuse, &selectors, "");
+	succeeded(&subdir);
+	let stderr = String::from_utf8_lossy(&subdir.stderr);
+	assert!(stderr.contains("invocation directory differs"), "{stderr}");
+	fs::write(&archive, b"changed archive").unwrap();
+	fallback("native archives", &selectors, "");
+	fs::write(&archive, b"!<arch>\n").unwrap();
+	fs::create_dir(&missing).unwrap();
+	fallback("native archives", &selectors, "");
+	fs::remove_dir(&missing).unwrap();
+	fs::write(&pc, "libdir=/new/version\n").unwrap();
+	fallback(
+		"pkg-config's library metadata or search directories differ",
+		&selectors,
+		"",
+	);
+	fs::write(&pc, &metadata).unwrap();
+	// Both releases publish identical metadata, but the selected headers differ.
+	fs::remove_file(vendor.join("current")).unwrap();
+	std::os::unix::fs::symlink("v2", vendor.join("current")).unwrap();
+	fallback(
+		"pkg-config's library metadata or search directories differ",
+		&selectors,
+		"",
+	);
+	fs::remove_file(vendor.join("current")).unwrap();
+	std::os::unix::fs::symlink("v1", vendor.join("current")).unwrap();
+	for (field, value, reason) in [
+		("commit", serde_json::json!("deadbeef"), "manifest commit"),
+		("harness", serde_json::json!("0.0.0"), "harness version"),
+	] {
+		let mut changed = manifest.clone();
+		changed[field] = value;
+		fs::write(&manifest_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+		fallback(reason, &selectors, "");
+	}
+	let mut changed = manifest.clone();
+	changed["build"]["resolved target CPU/features"] = serde_json::json!({});
+	fs::write(&manifest_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+	fallback("resolved target CPU/features differs", &selectors, "");
+	fs::write(&manifest_path, &original).unwrap();
+	fallback("Cargo selectors differs", &["-p", "consumer"], "");
+	fallback("rustflags differs", &selectors, "--cfg artifact_mismatch");
+
+	fs::write(&exe, "tampered").unwrap();
+	fallback("executable digest differs", &selectors, "");
+	#[cfg(unix)]
+	{
+		// This target still lists successfully but exits on the first timing request.
+		let name = manifest["executables"][0]["names"][0].as_str().unwrap();
+		fs::write(&exe, format!("#!/bin/sh\nif [ -n \"$SWOLE_LIST\" ]; then\nprintf '%s\\n' 'swole version {}' 'swole ran {name}'\nelse\necho 'swole: incompatible' >&2\nexit 23\nfi\n", env!("CARGO_PKG_VERSION"))).unwrap();
+		let digest = git(&repo, &["hash-object", "--no-filters", "--", exe.to_str().unwrap()]);
+		let mut changed = manifest.clone();
+		changed["executables"][0]["digest"] = serde_json::json!(digest);
+		fs::write(&manifest_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+		let out = run(&reuse, &selectors, "");
+		succeeded(&out);
+		let stderr = String::from_utf8_lossy(&out.stderr);
+		assert!(
+			stderr.contains("skipping saved base builds") && stderr.contains("incompatible"),
+			"{stderr}"
+		);
+	}
+	fs::remove_file(&manifest_path).unwrap();
+	fallback("cannot read", &selectors, "");
 }

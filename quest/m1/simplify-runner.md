@@ -49,6 +49,6 @@ Re-check each item against current code and drop any item that no longer holds:
   - `Kept`'s batching condition is written twice; `Fresh` has `batched()`.
   - `Fresh::count`'s two branches repeat one loop.
   - `fresh` and `cloned` differ in one bool.
-  - `Watching::begin_uncounted` is a single-use wrapper. Keep `hooks()`'s `cfg(unix)` / non-Unix seam clean because [Windows allocations](/quest/m1/windows/allocs.md) plans to implement it on Windows.
+  - `Watching::begin_uncounted` is a single-use wrapper.
 
   Prove the harness changes keep sim's counts with the tests.

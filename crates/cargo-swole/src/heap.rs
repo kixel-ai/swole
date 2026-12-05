@@ -74,10 +74,11 @@ impl Allocs {
 }
 
 /// The interposer for a pass beside a count, with its randomness and clock when `shimmed`, or
-/// beside a time, without them; `None` where swole has none to load: macOS has only a time's.
+/// beside a time, without them; `None` where swole has none to load: macOS and x86_64 MSVC Windows
+/// have only a time's, which build.rs builds.
 pub fn library(shimmed: bool) -> Result<Option<PathBuf>, String> {
 	let built = cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))
-		|| cfg!(target_os = "macos") && !shimmed;
+		|| (cfg!(target_os = "macos") || cfg!(all(target_arch = "x86_64", target_env = "msvc", windows))) && !shimmed;
 	built.then(|| crate::preload::heap(shimmed)).transpose()
 }
 
@@ -88,9 +89,13 @@ pub struct Pass<'a> {
 	pub library: &'a Path,
 	/// Whether the launch is padded, as a count's.
 	pub padded: bool,
+	/// Whether it launches through a [`crate::Launch`], as `sim`'s count does.
+	pub linked: bool,
 	/// The CPUs the pass beside it runs on, if pinned, so a benchmark that sizes its work by the
 	/// CPUs it may use allocates for the same work.
 	pub cpus: Option<&'a [usize]>,
+	/// Whether the pass must run on one CPU alone, as `sim`'s does, which its preload checks.
+	pub one_cpu: bool,
 }
 
 /// What an allocation pass measured and observed.
@@ -200,15 +205,36 @@ fn once(
 		.env_remove(perf::COUNTERS)
 		.env_remove(perf::INHERIT)
 		.env_remove(perf::ITERATIONS);
-	if let Some(cpus) = pass.cpus {
-		perf::pin_command(&mut command, cpus);
+	if pass.one_cpu {
+		command.env(crate::ONE_CPU, "1");
 	}
 	if pass.padded {
 		command.env(inputs::DIR, dir);
 	} else {
 		command.env_remove(inputs::DIR);
 	}
+	let launch = pass
+		.linked
+		.then(|| crate::Launch::new(&command))
+		.transpose()
+		.map_err(|err| format!("{}: {err}", job.label))?;
+	let mut command = match &launch {
+		Some(launch) => launch.command(&command),
+		None => command,
+	};
+	// On the command that runs, since a launch's copy keeps none of the original's hooks.
+	if let Some(cpus) = pass.cpus {
+		perf::pin_command(&mut command, cpus);
+	}
+	#[cfg(unix)]
 	let env = crate::environment(&command, pass.library, &job.label, pass.padded)?;
+	// Windows has no variable that loads a library: swole injects it into the process, which
+	// starts suspended until it has.
+	#[cfg(windows)]
+	let env = {
+		crate::inject::suspended(&mut command);
+		crate::launched(&command)
+	};
 	let mut child = command
 		.env_clear()
 		.envs(env)
@@ -217,6 +243,9 @@ fn once(
 		.stderr(file("stderr")?)
 		.spawn()
 		.map_err(|e| format!("cannot run {}: {e}", job.label))?;
+	#[cfg(windows)]
+	crate::inject::inject(&mut child, pass.library)
+		.map_err(|err| format!("{}: {err}; its output is in {}", job.label, dir.display()))?;
 	let pid = child.id().to_string();
 	let status = child.wait().map_err(|e| format!("cannot run {}: {e}", job.label))?;
 	if !status.success() {
@@ -383,6 +412,41 @@ pub fn series<'a>(measures: &'a [Measure], fingerprint: &str) -> Vec<(String, &'
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	#[test]
+	fn allocation_pass_rejects_failed_launch_exit_and_throughput() {
+		let dir = crate::work(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+		let library = library(false).unwrap().unwrap();
+		let pass = Pass {
+			library: &library,
+			padded: false,
+			linked: false,
+			cpus: None,
+			one_cpu: false,
+		};
+		let record = "echo 'swole allocs bypassed fixture'";
+		for (command, reason) in [
+			(std::process::Command::new(dir.join("absent")), "cannot run fixture"),
+			(
+				crate::shell(&format!("{record}; echo 'swole: fixture failed' >&2; exit 7"), &dir),
+				"failed counting allocations (exit status: 7): fixture failed",
+			),
+			(
+				crate::shell(record, &dir),
+				"declared another throughput (or none) counting allocations than measuring",
+			),
+			(
+				crate::shell(&format!("echo 'swole throughput items 8 fixture'; {record}"), &dir),
+				"declared another throughput (or none) counting allocations than measuring",
+			),
+		] {
+			let job = crate::tests::harness_job(command);
+			let err = once(&job, pass, Some(crate::metrics::Throughput::Bytes(8)), &dir, "fixture").unwrap_err();
+			assert!(err.contains(reason), "{err}");
+		}
+		std::fs::remove_dir_all(dir).unwrap();
+	}
 
 	#[test]
 	fn parses_the_one_record_of_its_benchmark() {

@@ -1,6 +1,5 @@
 //! `swole sim` end to end on sweeps of numeric args: the complexity class each fits in a scratch
-//! repository, then a `<base>` compare after a linear scan becomes a quadratic one, under the
-//! Valgrind on PATH.
+//! repository, then a `<base>` compare with changed growth curves, under the Valgrind on PATH.
 
 // Valgrind, and the fingerprint, are x86_64 Linux's here.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -17,20 +16,19 @@ fn git(dir: &Path, args: &[&str]) -> String {
 	String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-/// A benchmark target with a sweep of each class, `scan` being the one the compare changes: a
-/// pass over the input, or with `nested`, a pass over it for each of its words. The data is
-/// read from a `black_box`ed vector and mixed with a multiply, so the optimizer finds no closed
-/// form for any loop.
+/// Benchmark sweeps with `scan` and `grow` turning quadratic and exponential on the head.
 fn target(nested: bool) -> String {
 	let scan = if nested {
 		"for x in data.iter() {\n\t\tfor y in data.iter() {\n\t\t\ttotal = total.wrapping_mul(31).wrapping_add(x ^ y);\n\t\t}\n\t}"
 	} else {
 		"for x in data.iter() {\n\t\ttotal = total.wrapping_mul(31).wrapping_add(*x);\n\t}"
 	};
+	let work = if nested { "1usize << bits" } else { "bits" };
 	format!(
 		"use std::hint::black_box;\n\
 		 use swole::bench;\n\
 		 const SIZES: [usize; 4] = [16, 64, 256, 1024];\n\
+		 const BITS: [usize; 4] = [1, 4, 8, 16];\n\
 		 fn words(n: usize) -> Vec<u32> {{\n\
 		 \tlet mut state = 12345u32;\n\
 		 \t(0..n).map(|_| {{ state = state.wrapping_mul(1664525).wrapping_add(1013904223); state >> 8 }}).collect()\n\
@@ -52,6 +50,15 @@ fn target(nested: bool) -> String {
 		 \tdata.sort_unstable();\n\
 		 \tdata\n\
 		 }}\n\
+		 fn spin(work: usize) -> usize {{\n\
+		 \tlet mut total = 0usize;\n\
+		 \tfor i in 0..black_box(work) {{ total = black_box(total.wrapping_add(i)); }}\n\
+		 \ttotal\n\
+		 }}\n\
+		 #[bench(args = BITS)]\n\
+		 fn grow(bits: usize) -> usize {{ spin({work}) }}\n\
+		 #[bench(args = BITS)]\n\
+		 fn shrink(bits: usize) -> usize {{ spin(1024 / black_box(bits)) }}\n\
 		 fn main() {{ swole::main(); }}\n"
 	)
 }
@@ -71,7 +78,7 @@ fn sim(repo: &Path, cache: &Path, target_dir: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
-fn fits_each_sweeps_class_and_flags_a_scan_that_turned_quadratic() {
+fn scaling_reports_fitted_and_unfitted_sweeps_and_their_changes() {
 	let dir = scratch("scaling");
 	let repo = dir.join("repo");
 	std::fs::create_dir_all(repo.join("benches")).unwrap();
@@ -129,6 +136,14 @@ fn fits_each_sweeps_class_and_flags_a_scan_that_turned_quadratic() {
 		out.contains("| benches/sweeps.rs::peek | instructions | O(1) | 4 |"),
 		"{out}"
 	);
+	assert!(
+		out.contains("| benches/sweeps.rs::grow | instructions | O(n) | 4 |"),
+		"{out}"
+	);
+	assert!(
+		out.contains("| benches/sweeps.rs::shrink | instructions | unfitted | 4 |"),
+		"{out}"
+	);
 
 	std::fs::write(repo.join("benches/sweeps.rs"), target(true)).unwrap();
 	let paired = sim(&repo, &cache, &target_dir, &["HEAD"]);
@@ -141,6 +156,14 @@ fn fits_each_sweeps_class_and_flags_a_scan_that_turned_quadratic() {
 	);
 	assert!(
 		out.contains("| benches/sweeps.rs::scan | estimated cycles | O(n) → O(n²) | regressed |"),
+		"{out}"
+	);
+	assert!(
+		out.contains("| benches/sweeps.rs::grow | instructions | O(n) → unfitted |  |"),
+		"{out}"
+	);
+	assert!(
+		out.contains("| benches/sweeps.rs::shrink | instructions | unfitted → unfitted |  |"),
 		"{out}"
 	);
 	assert!(
