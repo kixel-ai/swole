@@ -42,16 +42,6 @@ pub fn options() -> impl Iterator<Item = String> {
 	ENTRIES
 		.iter()
 		.map(|entry| format!("--separate-callers{CALLERS}={entry}"))
-		// The free stack can include both realloc and reallocarray before the outer callers.
-		.chain(
-			FREE.iter()
-				.map(|entry| format!("--separate-callers{}={entry}", CALLERS + 2)),
-		)
-}
-
-/// Whether Callgrind gives the function a distinct name for each caller stack.
-pub fn separated(name: &str) -> bool {
-	ENTRIES.contains(&name) || FREE.contains(&name)
 }
 
 /// Whether an edge from glibc's realloc to free is worth checking as a zero-size resize.

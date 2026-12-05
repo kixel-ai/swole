@@ -494,9 +494,6 @@ pub(crate) struct Job {
 	/// The rustflags the host gave its build, which its count depends on, none for a program
 	/// built elsewhere.
 	rustflags: fingerprint::HostFlags,
-	/// Whether only Valgrind lists its benchmark, as a fallback for a CPU feature it hides, so no
-	/// native pass beside its count can run it.
-	valgrind_only: bool,
 }
 
 impl Job {
@@ -1269,7 +1266,6 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 				owned: BTreeMap::new(),
 				scratch: BTreeSet::new(),
 				rustflags: fingerprint::HostFlags::default(),
-				valgrind_only: false,
 			})
 			.collect()
 	};
@@ -1359,9 +1355,6 @@ pub(crate) fn measure_jobs(
 	for job in &jobs {
 		let (hit, plan) = match reuse
 			.as_ref()
-			// One only Valgrind lists keeps no result, which would hold no allocations once the
-			// host lists it too.
-			.filter(|_| !job.valgrind_only)
 			.map(|reuse| reuse.lookup(job, &preload, dir))
 			.transpose()?
 		{
@@ -1888,16 +1881,8 @@ fn run(
 							CounterKind::Perf { pmu, passes, .. } => native(job, &dir, preload, pmu, passes, threaded),
 						};
 						// A harness job measures its one benchmark, whose allocations its own pass counts.
-						// One only Valgrind lists runs natively as no benchmark, so has no allocations counted.
-						if let (Ok([found]), true) = (result.as_deref(), job.valgrind_only) {
-							eprintln!(
-								"swole: warning: counted no allocations of {}, which only Valgrind lists, as a fallback for a \
-								 CPU feature it hides, so the native allocation pass cannot run it",
-								found.name
-							);
-						}
 						if let (Ok([found]), Some(heap)) = (result.as_deref_mut(), preloads.heap)
-							&& job.watched() && !job.valgrind_only
+							&& job.watched()
 						{
 							let pass = heap::Pass {
 								library: heap,
@@ -2514,7 +2499,6 @@ mod tests {
 			owned: Default::default(),
 			scratch: Default::default(),
 			rustflags: Default::default(),
-			valgrind_only: false,
 		}
 	}
 

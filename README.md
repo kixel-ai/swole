@@ -373,9 +373,9 @@ each harness target under the Valgrind it counts under too, and counts what that
 benchmark only the host lists is skipped, named on stderr with the features Valgrind hides; one
 `--benchmarks` names fails the run, unless `--allow-missing`, which skips it with the same
 warning. A `sim` report holds both as `hidden_cpu_features` and `skipped_by_valgrind`. A
-benchmark only Valgrind lists, such as such a feature's fallback, is counted, without
-[allocations](#allocations), whose pass runs natively, and says so. `swole inspect` lists the
-same way.
+benchmark only Valgrind lists, such as such a feature's fallback, is counted, its
+[allocations](#allocations) too, since `sim`'s allocation pass runs under the same Valgrind.
+`swole inspect` lists the same way.
 
 ## Fingerprints
 

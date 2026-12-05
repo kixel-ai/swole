@@ -200,12 +200,12 @@ fn level(name: &str) -> &str {
 	}
 }
 
-/// The function Callgrind's `name` is: an allocating or freeing function is a function of its own
-/// to Callgrind for each of its callers' stacks, `malloc'caller'caller`, and any function one for
+/// The function Callgrind's `name` is: an allocating function is a function of its own to
+/// Callgrind for each of its callers' stacks, `malloc'caller'caller`, and any function one for
 /// each recursion level, `name'2`.
 fn merged(name: &str) -> &str {
 	match name.split_once('\'') {
-		Some((base, _)) if sites::separated(base) => base,
+		Some((base, _)) if sites::ENTRIES.contains(&base) => base,
 		_ => level(name),
 	}
 }
@@ -214,7 +214,7 @@ fn merged(name: &str) -> &str {
 /// already running further up the stack.
 fn recursed(name: &str) -> bool {
 	match name.split_once('\'') {
-		Some((base, _)) if sites::separated(base) => false,
+		Some((base, _)) if sites::ENTRIES.contains(&base) => false,
 		_ => level(name) != name,
 	}
 }
@@ -275,6 +275,8 @@ struct Reader {
 	columns: Vec<Option<usize>>,
 	/// The function whose cost lines are being read.
 	current: Option<Function>,
+	/// Its name as Callgrind gave it, with its callers when an allocating function's.
+	current_named: String,
 	/// The function a call calls, how many times, and whether that call counts toward its
 	/// callers, when the next cost line is its inclusive cost, which is not the caller's own.
 	call: Option<(Function, u64, bool)>,
@@ -324,6 +326,7 @@ impl Reader {
 				name: merged(&name).to_owned(),
 				object: self.object.clone(),
 			});
+			self.current_named = name;
 			// What a call named belongs to the function it was named in.
 			self.callee_object = None;
 			self.call = None;
@@ -360,12 +363,17 @@ impl Reader {
 				.next()
 				.and_then(|count| count.parse::<u64>().ok())
 				.ok_or_else(|| format!("{what}: {line} is not a call"))?;
-			let entry = callee.split('\'').next().unwrap_or_default();
-			if sites::ENTRIES.contains(&entry) || sites::resize_free(entry, &caller.name, &caller.object) {
+			if sites::ENTRIES.contains(&callee.split('\'').next().unwrap_or_default()) {
 				*self
 					.allocating
 					.entry((callee.clone(), caller.name.clone()))
 					.or_default() += count;
+			} else if sites::resize_free(&callee, &caller.name, &caller.object) {
+				// The `realloc` that frees is named by its callers' stack, so its free is named by
+				// that stack too, as Callgrind names an allocating function's calls.
+				let named = format!("{callee}'{}", self.current_named);
+				self.declared.insert(named.clone(), object.clone());
+				*self.allocating.entry((named, caller.name.clone())).or_default() += count;
 			}
 			let counted = !recursed(&callee);
 			let callee = Function {
@@ -467,7 +475,10 @@ impl Reader {
 			.names
 			.iter()
 			.map(String::as_str)
-			.filter(|name| name.split_once('\'').is_none_or(|(base, _)| !sites::separated(base)))
+			.filter(|name| {
+				name.split_once('\'')
+					.is_none_or(|(base, _)| !sites::ENTRIES.contains(&base))
+			})
 			.collect();
 		let objects: BTreeMap<&str, &str> = self
 			.functions
@@ -971,6 +982,28 @@ mod tests {
 		// A `malloc` named in the benchmark's own object is not glibc's.
 		let text = functions("fn=f\n0 1\ncfn=malloc'f\ncalls=1 0\n0 3\nfn=malloc'f\n0 3\n", "4");
 		assert!(parse(&text, "p").unwrap()[0].stacks.is_empty());
+	}
+
+	#[test]
+	fn leaves_out_a_resize_to_zero() {
+		// One of `a::shrink`'s two `realloc`s frees its block, a resize to zero, as one through
+		// `reallocarray` does `a::g`'s only one: each frees through glibc's `free`, named once.
+		let text = functions(
+			"fn=a::shrink\n0 1\ncob=/lib/libc.so.6\ncfn=realloc'a::shrink\ncalls=2 0\n0 20\n\
+			 fn=a::g\n0 1\ncob=/lib/libc.so.6\ncfn=reallocarray'a::g\ncalls=1 0\n0 12\n\
+			 ob=/lib/libc.so.6\nfn=realloc'a::shrink\n0 15\ncfn=free\ncalls=1 0\n0 5\n\
+			 fn=reallocarray'a::g\n0 2\ncfn=realloc'reallocarray'a::g\ncalls=1 0\n0 10\n\
+			 fn=realloc'reallocarray'a::g\n0 7\ncfn=free\ncalls=1 0\n0 3\nfn=free\n0 8\n",
+			"34",
+		);
+		let found = parse(&text, "p").unwrap();
+		assert_eq!(
+			found[0].stacks,
+			Stacks::from([(
+				vec![Frame::new("realloc", "libc.so.6"), Frame::new("a::shrink", "bench")],
+				1
+			)])
+		);
 	}
 
 	#[test]

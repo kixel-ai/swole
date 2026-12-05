@@ -1729,10 +1729,6 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(out.status.success(), "{err}");
 	assert!(err.contains(&skipped), "{err}");
-	assert!(
-		err.contains("counted no allocations of a/benches/y.rs::slow[2], which only Valgrind lists"),
-		"{err}"
-	);
 	let table = String::from_utf8_lossy(&out.stdout);
 	assert!(
 		table.contains("| a/benches/x.rs::spin |")
@@ -1745,6 +1741,9 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	assert_eq!(report["schema_version"], 1);
 	assert_eq!(report["skipped_by_valgrind"], serde_json::json!([gated]));
 	assert!(report["hidden_cpu_features"].is_array(), "{report}");
+	// The allocation pass runs under Valgrind too, so it counts the fallback only Valgrind lists.
+	let slow = &report["benchmarks"]["a/benches/y.rs::slow[2]"]["head"];
+	assert_eq!(slow["alloc_count"]["value"], 0, "{slow}");
 
 	std::fs::write(repo.join("list"), format!("{gated}\na/benches/x.rs::spin\n")).unwrap();
 	let out = run(&["sim", "--no-cache", "--benchmarks", "list"]);
