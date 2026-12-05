@@ -966,7 +966,7 @@ fn reuses_a_clean_commits_linked_benchmarks_with_its_package_fixtures() {
 	std::os::unix::fs::symlink("v1", vendor.join("current")).unwrap();
 	let extra_pc = vendor.join("current/sysroot/../pkgconfig");
 	let pkg_config = dir.join("fixture-pkg-config");
-	fs::write(
+	common::script(
 		&pkg_config,
 		r#"#!/bin/sh
 case $1 in
@@ -983,10 +983,7 @@ case $1 in
 *) exit 1;;
 esac
 "#,
-	)
-	.unwrap();
-	use std::os::unix::fs::PermissionsExt;
-	fs::set_permissions(&pkg_config, fs::Permissions::from_mode(0o700)).unwrap();
+	);
 	let dependency = repo.join("crates/native-fixture");
 	fs::create_dir_all(dependency.join("src")).unwrap();
 	fs::create_dir(dependency.join("metadata-files")).unwrap();
@@ -1218,7 +1215,11 @@ fn main() { swole::main(); }
 	#[cfg(unix)]
 	{
 		// GitHub Actions downloads recorded executables without their original mode.
-		fs::set_permissions(&exe, fs::Permissions::from_mode(0o644)).unwrap();
+		fs::set_permissions(
+			&exe,
+			<std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o644),
+		)
+		.unwrap();
 	}
 	let used = command(&repo, &reuse, &selectors, "", &report)
 		.env("NIX_BUILD_TOP", &dir)

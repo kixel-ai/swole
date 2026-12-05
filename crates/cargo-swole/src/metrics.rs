@@ -336,8 +336,13 @@ impl Report {
 
 	/// Writes the report at `path`.
 	pub fn write(&self, path: &Path) -> Result<(), String> {
-		write(path, &format!("{:#}\n", self.0))
+		write_report(path, &self.0)
 	}
+}
+
+/// Writes a JSON report at `path`, creating its parent directory if needed.
+pub fn write_report(path: &Path, report: &Value) -> Result<(), String> {
+	write(path, &format!("{report:#}\n"))
 }
 
 /// Each measure of `measures` as a report holds it: its value and unit by name, and the least and
