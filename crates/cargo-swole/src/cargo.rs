@@ -2876,13 +2876,11 @@ mod tests {
 	/// A `rustc` that names `cpu` as the host's, as a host whose real CPU is one would.
 	#[cfg(unix)]
 	fn fake_rustc(fixture: &Fixture, cpu: &str) -> PathBuf {
-		use std::os::unix::fs::PermissionsExt;
 		let script = fixture.root.join("rustc");
 		let text = format!(
 			"#!/bin/sh\ncase \"$*\" in\n*target-cpus*) echo '    native - Select the CPU of the current host (currently {cpu}).';;\nesac\n"
 		);
-		std::fs::write(&script, text).unwrap();
-		std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+		crate::script(&script, &text);
 		script
 	}
 
