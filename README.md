@@ -30,8 +30,9 @@ Three crates:
 - `cargo-swole`, the runner, installed as both `swole` and `cargo swole`.
 
 ```bash
+# On x86_64 or aarch64 Linux with glibc, macOS, or x86_64 Windows with MSVC:
 cargo install --locked cargo-swole
-# Or install an attested prebuilt binary, from releases after 0.1.2 on glibc Linux, macOS, or x86_64 Windows:
+# Or install an attested prebuilt binary, from releases after 0.1.2:
 cargo binstall cargo-swole
 # Or run it from Nix, pinning a revision with github:kixel-ai/swole/<rev>:
 nix run github:kixel-ai/swole -- sim --out metrics.json
@@ -40,7 +41,7 @@ nix run github:kixel-ai/swole -- sim --out metrics.json
 Use a runner and harness from the same release: the runner refuses a harness whose crate
 version differs from its own, and `cargo install --locked cargo-swole@<version>` pins one. A Git
 or Nix build of a revision pairs with the harness at that same revision, since two revisions
-sharing a version pass the check. With a Cargo install, put Valgrind 3.20 or later on `PATH`
+sharing a version pass the check. Outside Nix, put Valgrind 3.20 or later on `PATH`
 for `sim` and `inspect`, and `objdump` for `inspect`.
 
 The commands below show usage with swole harness targets. CodSpeed targets execute their
