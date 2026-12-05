@@ -49,8 +49,13 @@ mod cores {
 }
 mod fingerprint;
 mod heap;
+mod hot;
+#[cfg(windows)]
+mod inject;
 mod inputs;
 mod inspect;
+#[cfg(unix)]
+mod mbx;
 mod metrics;
 mod noise;
 #[cfg_attr(
@@ -73,6 +78,7 @@ mod scaling;
 mod sites;
 #[cfg(unix)]
 mod test;
+mod timing;
 #[cfg(windows)]
 mod windows;
 
@@ -130,7 +136,8 @@ options:
   --out <file>         write the headline measures as Kixel Quest's metrics.json: instructions
                        for quick, instructions and estimated cycles for sim, time for bench,
                        with heap allocations and recorded counts (sim and quick: no <base>)
-  --report <file>      write every measure of every benchmark as JSON
+  --report <file>      write every measure of every benchmark as JSON, or for bisect, the
+                       steps and culprit attribution
   --save-builds <dir>  export a clean HEAD's linked executables (bench on Linux and macOS)
   --base-builds <dir>  reuse trusted linked executables (paired bench on Linux and macOS)
   --no-cache           measure every benchmark fresh, and keep nothing (quick and sim reuse a
@@ -249,6 +256,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 					false,
 				);
 				print!("{}", metrics::details(None, &counts.shown(), &BTreeMap::new(), &pick));
+				print!("{}", hot::table(&counts, options.all_details));
 				print!("{}", scaling::table(None, &counts.shown()));
 				if let Some(out) = &options.out {
 					metrics::File::counts(&counts, &counter)?.write(out)?;
@@ -275,9 +283,13 @@ fn cli(args: &[String]) -> Result<(), String> {
 				Some((dashes, cargo)) if dashes == "--" => cargo,
 				Some(_) => return Err(USAGE.to_owned()),
 			};
+			// Resolved, so Cargo reads its config from the parents swole checks for a runner, and on
+			// Windows without the verbatim `\\?\` prefix.
 			let dir = Path::new(".")
 				.canonicalize()
 				.map_err(|e| format!("cannot resolve the working directory: {e}"))?;
+			#[cfg(windows)]
+			let dir = windows::ordinary(&dir)?;
 			let names = cargo::names(&dir, &cargo::Build { args: cargo })?;
 			// A listing that finds none fails as a run that measures none does.
 			if names.is_empty() {
@@ -507,6 +519,12 @@ impl Job {
 	pub(crate) fn command(&self) -> Command {
 		relaunch(&self.command, self.command.get_program())
 	}
+
+	/// A new command that launches the job as its own does, but runs `program` in its place.
+	#[cfg(unix)]
+	pub(crate) fn command_running(&self, program: &Path) -> Command {
+		relaunch(&self.command, program.as_os_str())
+	}
 }
 
 /// A new command that launches `program` with `command`'s arguments, environment, and directory.
@@ -584,8 +602,7 @@ impl Launch {
 						std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::PermissionDenied
 					) =>
 				{
-					std::fs::copy(&target, &launch.path)
-						.map_err(|e| format!("cannot copy {} to {}: {e}", target.display(), launch.path.display()))?;
+					copy(&target, &launch.path)?;
 				}
 				Err(e) => {
 					return Err(format!(
@@ -611,6 +628,30 @@ impl Drop for Launch {
 		let _ = std::fs::remove_file(&self.path);
 		let _ = std::fs::remove_dir(&self.dir);
 	}
+}
+
+/// Copies the executable `from` to `to` with a `cp` of its own: were swole to hold the copy's
+/// writable descriptor, a process another of swole's threads forked meanwhile would keep it until
+/// that process execs, failing any exec of the copy with `ETXTBSY`.
+#[cfg(unix)]
+pub(crate) fn copy(from: &Path, to: &Path) -> Result<(), String> {
+	let out = Command::new("cp")
+		.arg("--")
+		.arg(from)
+		.arg(to)
+		.stdin(std::process::Stdio::null())
+		.output()
+		.map_err(|e| format!("cannot run cp: {e}"))?;
+	if !out.status.success() {
+		return Err(format!(
+			"cannot copy {} to {} ({}): {}",
+			from.display(),
+			to.display(),
+			out.status,
+			String::from_utf8_lossy(&out.stderr).trim()
+		));
+	}
+	Ok(())
 }
 
 /// Fails when `/tmp` is mounted `noexec`, where no executable [`Launch`] places there can run.
@@ -701,6 +742,8 @@ pub(crate) struct Counts {
 	pub details: BTreeMap<String, Vec<Measure>>,
 	/// The self cost of each function in a benchmark's first run, from sim's Callgrind profiles.
 	pub functions: BTreeMap<String, callgrind::Functions>,
+	/// Each function's callers in a benchmark's first run, from sim's Callgrind profiles.
+	pub callers: BTreeMap<String, callgrind::Callers>,
 	/// Where the allocations of a benchmark's first run came from, from sim's Callgrind profiles,
 	/// of each benchmark with allocation counts.
 	pub sites: BTreeMap<String, sites::Sites>,
@@ -731,6 +774,7 @@ impl Counts {
 			reused: BTreeSet::new(),
 			details: BTreeMap::new(),
 			functions: BTreeMap::new(),
+			callers: BTreeMap::new(),
 			sites: BTreeMap::new(),
 			throughput: BTreeMap::new(),
 			text: BTreeMap::new(),
@@ -1261,7 +1305,10 @@ pub(crate) fn measure_jobs(
 	let Prepared { dir, jobs, skipped } = prepared;
 	let valgrind = matches!(counter.kind, CounterKind::Valgrind(_));
 	let preload = if valgrind { preload::sim()? } else { preload::install()? };
-	fits(&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?)?;
+	fits(
+		&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?,
+		LAUNCH + VALGRIND_ROOM,
+	)?;
 	let mut jobs: Vec<&Job> = jobs.iter().collect();
 	// A benchmark Valgrind lists none of is skipped, said so; one --benchmarks names fails the run
 	// unless --allow-missing.
@@ -1546,6 +1593,7 @@ pub(crate) fn measure_jobs(
 			allocs.insert(found.name.clone(), measures);
 		}
 		if !found.functions.is_empty() {
+			counts.callers.insert(found.name.clone(), found.callers);
 			counts.functions.insert(found.name, found.functions);
 		}
 	}
@@ -1634,6 +1682,7 @@ pub(crate) fn measure_jobs(
 		counts.threaded.retain(|name| wanted.contains(name));
 		counts.details.retain(|name, _| wanted.contains(name));
 		counts.functions.retain(|name, _| wanted.contains(name));
+		counts.callers.retain(|name, _| wanted.contains(name));
 		counts.sites.retain(|name, _| wanted.contains(name));
 		counts.throughput.retain(|name, _| wanted.contains(name));
 		counts.text.retain(|name, _| wanted.contains(name));
@@ -1915,7 +1964,7 @@ const PADS: usize = 16;
 
 /// How many bytes [`pad`] brings a job's arguments and environment to: room for a dev shell's
 /// several hundred KiB, and half the 2 MiB Linux takes in all under the default stack limit.
-const LAUNCH: usize = 1024 * 1024;
+pub(crate) const LAUNCH: usize = 1024 * 1024;
 
 /// How far a program's initial stack pointer sits below its strings, as Valgrind lays them out:
 /// each argument and variable with its NUL, the program's path once more for `AT_EXECFN`, and a
@@ -1930,16 +1979,17 @@ fn launch(env: &BTreeMap<OsString, OsString>, args: &[&OsStr]) -> usize {
 	strings + 8 * (args.len() + env.len())
 }
 
-/// Adds [`PADS`] variables to `env`, sized so the job's arguments and environment take
-/// [`LAUNCH`] bytes, so its initial stack, and every address a count could depend on, sits at the
-/// same place however long the checkout's path is or however large the host's environment.
-fn pad(env: &mut BTreeMap<OsString, OsString>, args: &[&OsStr]) -> Result<(), String> {
+/// Adds [`PADS`] variables to `env`, sized so the job's arguments and environment take `size`
+/// bytes, [`LAUNCH`] for a count, so its initial stack, and every address a count could depend on,
+/// sits at the same place however long the checkout's path is or however large the host's
+/// environment.
+fn pad(env: &mut BTreeMap<OsString, OsString>, args: &[&OsStr], size: usize) -> Result<(), String> {
 	env.retain(|key, _| !key.as_encoded_bytes().starts_with(PAD.as_bytes()));
 	let name = |i: usize| format!("{PAD}{i:02}");
 	// Each variable's name, `=`, NUL, and pointer.
 	let used = launch(env, args) + (0..PADS).map(|i| name(i).len() + 2 + 8).sum::<usize>();
-	let fill = LAUNCH.checked_sub(used).ok_or(format!(
-		"its arguments and environment take {used} bytes, more than the {LAUNCH} swole pads every job's to"
+	let fill = size.checked_sub(used).ok_or(format!(
+		"its arguments and environment take {used} bytes, more than the {size} swole pads every job's to"
 	))?;
 	for i in 0..PADS {
 		let size = fill / PADS + usize::from(i < fill % PADS);
@@ -1949,11 +1999,11 @@ fn pad(env: &mut BTreeMap<OsString, OsString>, args: &[&OsStr]) -> Result<(), St
 }
 
 /// Room beside [`LAUNCH`] for Valgrind's own path and options, which name the job's directory.
-const VALGRIND_ROOM: usize = 64 * 1024;
+pub(crate) const VALGRIND_ROOM: usize = 64 * 1024;
 
 /// Fails unless the stack limit `limits` (`/proc/self/limits`) gives `exec` room for a padded
 /// launch: Linux takes arguments and environment up to a quarter of the limit, at most 6 MiB.
-fn fits(limits: &str) -> Result<(), String> {
+fn fits(limits: &str, launch: usize) -> Result<(), String> {
 	let soft = limits
 		.lines()
 		.find_map(|line| line.strip_prefix("Max stack size"))
@@ -1967,13 +2017,13 @@ fn fits(limits: &str) -> Result<(), String> {
 			/ 4)
 		.min(6 << 20),
 	};
-	if room < LAUNCH + VALGRIND_ROOM {
+	if room < launch {
 		return Err(format!(
 			"the stack limit (ulimit -s) leaves exec {} KiB for a job's arguments and environment, less than the {} KiB a \
 			 padded job's launch takes: raise it to at least {} KiB",
 			room / 1024,
-			(LAUNCH + VALGRIND_ROOM) / 1024,
-			4 * (LAUNCH + VALGRIND_ROOM) / 1024
+			launch / 1024,
+			4 * launch / 1024
 		));
 	}
 	Ok(())
@@ -1998,6 +2048,8 @@ struct Found {
 	heap_input_error: Option<String>,
 	/// The self cost of each function that ran, when Callgrind profiled it.
 	functions: callgrind::Functions,
+	/// Each function's callers, when Callgrind profiled it.
+	callers: callgrind::Callers,
 	/// The stacks its allocations came from, when Callgrind profiled it.
 	stacks: sites::Stacks,
 	/// What its processes read of the host.
@@ -2014,6 +2066,22 @@ const PRELOAD: &str = if cfg!(target_os = "macos") {
 	"LD_PRELOAD"
 };
 
+/// The whole environment `command` launches with: this process's, as `command` changes it.
+pub(crate) fn launched(command: &Command) -> BTreeMap<OsString, OsString> {
+	let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+	for (key, value) in command.get_envs() {
+		// Windows names variables case-insensitively, so `PATH` replaces an inherited `Path`, which
+		// would otherwise sort after it and win once the map is applied.
+		#[cfg(windows)]
+		env.retain(|inherited, _| !inherited.eq_ignore_ascii_case(key));
+		match value {
+			Some(value) => env.insert(key.to_owned(), value.to_owned()),
+			None => env.remove(key),
+		};
+	}
+	env
+}
+
 /// The whole environment `command` launches with, with `preload` first in `LD_PRELOAD`, and when
 /// `padded`, padded to [`LAUNCH`] bytes so a counted process starts at the same stack address.
 pub(crate) fn environment(
@@ -2022,13 +2090,7 @@ pub(crate) fn environment(
 	label: &str,
 	padded: bool,
 ) -> Result<BTreeMap<OsString, OsString>, String> {
-	let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-	for (key, value) in command.get_envs() {
-		match value {
-			Some(value) => env.insert(key.to_owned(), value.to_owned()),
-			None => env.remove(key),
-		};
-	}
+	let mut env = launched(command);
 	// First, so its randomness and clock stand in front of any other preload's.
 	let mut preloads = preload.as_os_str().to_owned();
 	if let Some(others) = env.get(OsStr::new(PRELOAD)).filter(|others| !others.is_empty()) {
@@ -2049,7 +2111,7 @@ pub(crate) fn environment(
 		let args: Vec<&OsStr> = std::iter::once(command.get_program())
 			.chain(command.get_args())
 			.collect();
-		pad(&mut env, &args).map_err(|err| format!("{label}: {err}"))?;
+		pad(&mut env, &args, LAUNCH).map_err(|err| format!("{label}: {err}"))?;
 	}
 	Ok(env)
 }
@@ -2200,6 +2262,7 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 		allocs: None,
 		heap_input_error: None,
 		functions: callgrind::Functions::new(),
+		callers: callgrind::Callers::new(),
 		stacks: sites::Stacks::new(),
 		inputs: trace,
 	}])
@@ -2368,6 +2431,7 @@ fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str, cpu: usize) ->
 			allocs: None,
 			heap_input_error: None,
 			functions: benchmark.functions,
+			callers: benchmark.callers,
 			stacks: benchmark.stacks,
 			inputs: inputs::Trace::default(),
 		});
@@ -2400,9 +2464,41 @@ fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str, cpu: usize) ->
 	Ok(measured)
 }
 
+/// Writes an executable script at `path` from a child process, so this process never holds a
+/// writable descriptor to it: a process another test thread forks meanwhile would keep one until
+/// it execs, and running the script then fails with `ETXTBSY`.
+#[cfg(all(test, unix))]
+fn script(path: &Path, text: &str) {
+	use std::io::Write;
+	let mut child = Command::new("sh")
+		.args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+		.arg(path)
+		.stdin(std::process::Stdio::piped())
+		.spawn()
+		.unwrap();
+	child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+	assert!(child.wait().unwrap().success(), "cannot write {}", path.display());
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(windows)]
+	#[test]
+	fn launched_overrides_a_variable_in_any_case() {
+		let mut command = Command::new("swole");
+		command.env("pATh", "override").env_remove("sYSTEMrOOT");
+		let env = launched(&command);
+		let named = |name: &str| {
+			env.iter()
+				.filter(|(key, _)| key.eq_ignore_ascii_case(name))
+				.map(|(_, value)| value.as_os_str())
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(named("Path"), [OsStr::new("override")]);
+		assert!(named("SystemRoot").is_empty());
+	}
 
 	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 	pub(super) fn harness_job(command: Command) -> Job {
@@ -2502,10 +2598,14 @@ mod tests {
 	#[test]
 	fn refuses_a_stack_limit_too_small_to_pad_under() {
 		let limits = |soft: &str| format!("Limit Soft Limit Hard Limit Units\nMax stack size {soft} unlimited bytes\n");
-		assert!(fits(&limits("8388608")).is_ok());
-		assert!(fits(&limits("unlimited")).is_ok());
-		assert!(fits(&limits("2097152")).unwrap_err().contains("ulimit -s"));
-		assert!(fits("Max open files 1024 1024 files\n").is_err());
+		let sim = LAUNCH + VALGRIND_ROOM;
+		assert!(fits(&limits("8388608"), sim).is_ok());
+		assert!(fits(&limits("unlimited"), sim).is_ok());
+		assert!(fits(&limits("2097152"), sim).unwrap_err().contains("ulimit -s"));
+		assert!(fits("Max open files 1024 1024 files\n", sim).is_err());
+		// A launch with no Valgrind beside it, as bench's, fits a limit that sim's does not.
+		assert!(fits(&limits("4194304"), sim).is_err());
+		assert!(fits(&limits("4194304"), 960 * 1024).is_ok());
 	}
 
 	#[test]
@@ -2518,19 +2618,18 @@ mod tests {
 			("CARGO_MANIFEST_DIR", "/a/much/longer/checkout/rs/net"),
 			("GITHUB_REF", "refs/heads/kixel-bisect/1/abc"),
 		]);
-		pad(&mut short, &[OsStr::new("/a/bench"), OsStr::new("--bench")]).unwrap();
-		pad(&mut long, &[OsStr::new("/a/much/longer/checkout/bench")]).unwrap();
+		pad(&mut short, &[OsStr::new("/a/bench"), OsStr::new("--bench")], LAUNCH).unwrap();
+		pad(&mut long, &[OsStr::new("/a/much/longer/checkout/bench")], LAUNCH).unwrap();
 		assert_eq!(launch(&short, &[OsStr::new("/a/bench"), OsStr::new("--bench")]), LAUNCH);
 		assert_eq!(launch(&long, &[OsStr::new("/a/much/longer/checkout/bench")]), LAUNCH);
 		assert_eq!(short.len(), 1 + PADS);
 		let mut huge = env(&[("BIG", &"x".repeat(LAUNCH))]);
-		assert!(pad(&mut huge, &[OsStr::new("/a/bench")]).is_err());
+		assert!(pad(&mut huge, &[OsStr::new("/a/bench")], LAUNCH).is_err());
 	}
 
 	#[test]
 	#[cfg(unix)]
 	fn launches_every_executable_through_one_length_of_path() {
-		use std::os::unix::fs::PermissionsExt;
 		let root = std::env::temp_dir().join(format!("swole-launch-test-{}", std::process::id()));
 		let short = root.join("a");
 		let long = root.join("a/much/longer/checkout/target/release/deps");
@@ -2538,8 +2637,7 @@ mod tests {
 		let mut paths = Vec::new();
 		for dir in [&short, &long] {
 			let exe = dir.join("bench");
-			std::fs::write(&exe, "#!/bin/sh\nprintf %s \"$0\"\n").unwrap();
-			std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+			script(&exe, "#!/bin/sh\nprintf %s \"$0\"\n");
 			let mut relative = Command::new("./bench");
 			relative.current_dir(dir);
 			let mut searched = Command::new("bench");
@@ -2577,6 +2675,39 @@ mod tests {
 		missing.env("PATH", "/nonexistent");
 		assert!(Launch::new(&missing).is_err());
 		std::fs::remove_dir_all(&root).unwrap();
+	}
+
+	/// Copies made and run while other threads make and run theirs, as parallel `sim` jobs do:
+	/// a copy swole wrote itself beside forking threads would fail such an exec with `ETXTBSY`.
+	#[test]
+	#[cfg(target_os = "linux")]
+	fn runs_copies_made_while_other_threads_fork() {
+		// `true` from a root-owned directory, such as a Nix store's or `/usr/bin`, copies rather than
+		// links under `fs.protected_hardlinks`; one on `/dev/shm` copies across filesystems. Named
+		// `true` still, which a multi-call `true`, such as Nix's coreutils, reads.
+		let dir = Path::new("/dev/shm").join(format!("swole-launch-copy-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let shm = dir.join("true");
+		std::fs::copy(executable(&Command::new("true")).unwrap(), &shm).unwrap();
+		let commands = [Command::new("true"), Command::new(&shm)];
+		std::thread::scope(|scope| {
+			for _ in 0..8 {
+				scope.spawn(|| {
+					for _ in 0..200 {
+						for command in &commands {
+							let launch = Launch::new(command).unwrap();
+							let original = std::fs::canonicalize(executable(command).unwrap()).unwrap();
+							assert_eq!(std::fs::read(&launch.path).unwrap(), std::fs::read(&original).unwrap());
+							assert!(launch.command(command).status().unwrap().success());
+							let dir = launch.dir.clone();
+							drop(launch);
+							assert!(!dir.exists());
+						}
+					}
+				});
+			}
+		});
+		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]

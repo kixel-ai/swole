@@ -1,6 +1,7 @@
-//! Builds preload.rs, the library swole preloads into every counted process, and on macOS
-//! interpose.rs, the one it inserts into an allocation pass, which swole embeds: each is a cdylib,
-//! which Cargo cannot build as a dependency of a binary.
+//! Builds preload.rs, the library swole preloads into every counted process, on macOS
+//! interpose.rs, the one it inserts into an allocation pass, and on Windows inject.rs, the one it
+//! injects into one, which swole embeds: each is a cdylib, which Cargo cannot build as a dependency
+//! of a binary.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -25,6 +26,7 @@ fn main() {
 		"stat.rs",
 		"test_shim.rs",
 		"interpose.rs",
+		"inject.rs",
 		"mapped_libc.rs",
 	] {
 		println!("cargo::rerun-if-changed={source}");
@@ -95,6 +97,30 @@ fn main() {
 				}
 			}
 			build(LIBRARIES[3].0, "interpose.rs", &[]);
+		}
+		// Windows has `bench` alone too, whose allocation pass injects a library that counts
+		// threads too. Linked by the toolchain's lld, with `raw-dylib` imports and no C runtime, so
+		// it builds wherever the target's standard library is, as Linux's cross-clippy needs; and
+		// reproducibly, since its hash names the allocation series.
+		"x86_64-pc-windows-msvc" => {
+			for (name, _) in LIBRARIES {
+				if name != "heap-threads.so" {
+					empty(name);
+				}
+			}
+			build(
+				LIBRARIES[3].0,
+				"inject.rs",
+				&[
+					"-Clinker=rust-lld",
+					"-Clinker-flavor=lld-link",
+					"-Cdebuginfo=0",
+					"-Clink-arg=/ENTRY:DllMain",
+					"-Clink-arg=/NODEFAULTLIB",
+					"-Clink-arg=/DEBUG:NONE",
+					"-Clink-arg=/Brepro",
+				],
+			);
 		}
 		// Only x86_64 Linux is fingerprinted, which fails the run first; an empty library keeps
 		// the runner building elsewhere, as its unit tests do.

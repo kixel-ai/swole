@@ -39,6 +39,7 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 	disassembler()?;
 	crate::fits(
 		&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?,
+		crate::LAUNCH + crate::VALGRIND_ROOM,
 	)?;
 	let checkout = base.map(|base| Checkout::new(base, &options)).transpose()?;
 	let (before, head) = match &checkout {
@@ -1290,6 +1291,7 @@ mod tests {
 				name: "b".to_owned(),
 				costs: ir(15),
 				functions: [(function.clone(), ir(15))].into(),
+				callers: Default::default(),
 				stacks: Default::default(),
 				detail: [(function, hot)].into(),
 			},
@@ -1395,6 +1397,7 @@ mod tests {
 				name: "b".to_owned(),
 				costs: ir(12),
 				functions: [(function.clone(), ir(12))].into(),
+				callers: Default::default(),
 				stacks: Default::default(),
 				detail: [(function, hot)].into(),
 			},
@@ -1480,6 +1483,7 @@ mod tests {
 				name: "b".to_owned(),
 				costs: ir,
 				functions: BTreeMap::new(),
+				callers: Default::default(),
 				stacks: Default::default(),
 				detail: BTreeMap::new(),
 			},

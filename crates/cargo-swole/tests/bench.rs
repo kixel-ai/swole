@@ -179,7 +179,12 @@ fn times_each_harness_benchmark() {
 		assert_eq!(head["time"]["unit"], "ns", "{name}: {head}");
 		assert!(head["max RSS"]["value"].as_f64().unwrap() > 0.0, "{name}: {head}");
 		// Sampled within the least and most one sample used, as the tick splits it from system time.
-		assert!(head["user time"]["lower"].is_number(), "{name}: {head}");
+		// macOS can move a process's CPU time from user to system between two reads, which leaves
+		// out its split.
+		assert!(
+			head["user time"]["lower"].is_number() || cfg!(target_os = "macos") && head["user time"].is_null(),
+			"{name}: {head}"
+		);
 		assert!(
 			head["CPUs busy"].is_null() || head["CPUs busy"]["unit"] == "CPUs",
 			"{name}: {head}"
@@ -523,6 +528,20 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		assert!(row(name).contains('%'), "{}", row(name));
 	}
 	assert_eq!(report["benchmarks"][benchmark("own_to_own")]["change"]["value"], 2.0);
+	// Each paired change judged against the floor eight A/A pairs taught a cache that had none: a
+	// self-timed benchmark whose pairs never strayed flags any change, as its row says.
+	for name in ["work", "own_to_own"] {
+		let reported = &report["benchmarks"][benchmark(name)];
+		assert_eq!(reported["change"]["verdict"], "slower", "{reported}");
+		assert!(reported["change"]["cutoff"].as_f64().unwrap() >= 1.0, "{reported}");
+		assert_eq!(reported["noise"]["pairs"], 8, "{reported}");
+	}
+	assert_eq!(report["benchmarks"][benchmark("own_to_own")]["noise"]["deviation"], 0.0);
+	assert!(
+		row("own_to_own").contains("(no noise observed)"),
+		"{}",
+		row("own_to_own")
+	);
 	for (name, side, state) in [("own_gone", "base", "removed"), ("own_new", "head", "added")] {
 		let reported = &report["benchmarks"][benchmark(name)];
 		assert_eq!(reported["timers"], serde_json::json!({side: "own"}));
@@ -572,12 +591,14 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	);
 	assert!(row("gone").contains("| removed |"), "{table}");
 	assert!(row("new").contains("| added |"), "{table}");
-	// `+NN.NN%`, then its interval.
+	// `+NN.NN%` and how it compares with its floor, then its interval.
 	let change: f64 = row("work")
 		.split('|')
 		.nth(4)
 		.unwrap()
-		.trim()
+		.split_whitespace()
+		.next()
+		.unwrap()
 		.trim_end_matches('%')
 		.parse()
 		.unwrap();
@@ -942,7 +963,7 @@ fn reuses_a_clean_commits_linked_benchmarks_with_its_package_fixtures() {
 	std::os::unix::fs::symlink("v1", vendor.join("current")).unwrap();
 	let extra_pc = vendor.join("current/sysroot/../pkgconfig");
 	let pkg_config = dir.join("fixture-pkg-config");
-	fs::write(
+	common::script(
 		&pkg_config,
 		r#"#!/bin/sh
 case $1 in
@@ -959,10 +980,7 @@ case $1 in
 *) exit 1;;
 esac
 "#,
-	)
-	.unwrap();
-	use std::os::unix::fs::PermissionsExt;
-	fs::set_permissions(&pkg_config, fs::Permissions::from_mode(0o700)).unwrap();
+	);
 	let dependency = repo.join("crates/native-fixture");
 	fs::create_dir_all(dependency.join("src")).unwrap();
 	fs::create_dir(dependency.join("metadata-files")).unwrap();
@@ -1194,7 +1212,11 @@ fn main() { swole::main(); }
 	#[cfg(unix)]
 	{
 		// GitHub Actions downloads recorded executables without their original mode.
-		fs::set_permissions(&exe, fs::Permissions::from_mode(0o644)).unwrap();
+		fs::set_permissions(
+			&exe,
+			<std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o644),
+		)
+		.unwrap();
 	}
 	let used = command(&repo, &reuse, &selectors, "", &report)
 		.env("NIX_BUILD_TOP", &dir)

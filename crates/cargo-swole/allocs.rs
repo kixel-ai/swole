@@ -56,19 +56,73 @@ const REMOVED: usize = 1;
 static TABLE: Shared<Table> = Shared(UnsafeCell::new(Table::new()));
 static LOCK: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 unsafe extern "C" {
 	fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
 	fn munmap(addr: *mut c_void, len: usize) -> c_int;
 }
 
+#[cfg(unix)]
 const PROT_READ: c_int = 1;
+#[cfg(unix)]
 const PROT_WRITE: c_int = 2;
+#[cfg(unix)]
 const MAP_PRIVATE: c_int = 2;
 #[cfg(target_os = "linux")]
 const MAP_ANONYMOUS: c_int = 0x20;
 #[cfg(target_os = "macos")]
 const MAP_ANONYMOUS: c_int = 0x1000;
+#[cfg(unix)]
 const MAP_FAILED: *mut c_void = !0 as *mut c_void;
+
+#[cfg(windows)]
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+	fn VirtualAlloc(addr: *mut c_void, len: usize, kind: u32, protect: u32) -> *mut c_void;
+	fn VirtualFree(addr: *mut c_void, len: usize, kind: u32) -> c_int;
+}
+
+/// `len` bytes of zeroed pages of the table's own, or null.
+fn map(len: usize) -> *mut c_void {
+	// SAFETY: a private anonymous mapping, which starts zeroed.
+	#[cfg(unix)]
+	unsafe {
+		let pages = mmap(
+			core::ptr::null_mut(),
+			len,
+			PROT_READ | PROT_WRITE,
+			MAP_PRIVATE | MAP_ANONYMOUS,
+			-1,
+			0,
+		);
+		if pages == MAP_FAILED { core::ptr::null_mut() } else { pages }
+	}
+	// SAFETY: committed pages of a new reservation, which start zeroed: MEM_COMMIT | MEM_RESERVE,
+	// PAGE_READWRITE.
+	#[cfg(windows)]
+	unsafe {
+		VirtualAlloc(core::ptr::null_mut(), len, 0x3000, 0x04)
+	}
+}
+
+/// Unmaps the `len` bytes [`map`] returned at `pages`.
+///
+/// # Safety
+///
+/// Nothing reaches the pages once unmapped.
+unsafe fn unmap(pages: *mut c_void, len: usize) {
+	// SAFETY: the caller's mapping.
+	#[cfg(unix)]
+	unsafe {
+		munmap(pages, len);
+	}
+	// SAFETY: the caller's reservation, released whole: MEM_RELEASE takes no length.
+	#[cfg(windows)]
+	unsafe {
+		let _ = len;
+		VirtualFree(pages, 0, 0x8000);
+	}
+}
 
 /// Runs `f` on the table, under its lock.
 fn locked<R>(f: impl FnOnce(&mut Table) -> R) -> R {
@@ -156,18 +210,9 @@ impl Table {
 	fn grow(&mut self) {
 		let capacity = ((self.len + 1) * 4).next_power_of_two().max(4096);
 		let bytes = capacity * core::mem::size_of::<Slot>();
-		// SAFETY: a private anonymous mapping, which starts zeroed, so every slot EMPTY.
-		let slots = unsafe {
-			mmap(
-				core::ptr::null_mut(),
-				bytes,
-				PROT_READ | PROT_WRITE,
-				MAP_PRIVATE | MAP_ANONYMOUS,
-				-1,
-				0,
-			)
-		};
-		if slots == MAP_FAILED {
+		// Zeroed, so every slot EMPTY.
+		let slots = map(bytes);
+		if slots.is_null() {
 			refuse(b"swole preload: cannot map the table of live allocations\n\0");
 		}
 		let (old, old_capacity) = (self.slots, self.capacity);
@@ -184,7 +229,7 @@ impl Table {
 		}
 		if old_capacity > 0 {
 			// SAFETY: the old mapping, which nothing reaches once replaced.
-			unsafe { munmap(old.cast(), old_capacity * core::mem::size_of::<Slot>()) };
+			unsafe { unmap(old.cast(), old_capacity * core::mem::size_of::<Slot>()) };
 		}
 	}
 

@@ -2,7 +2,7 @@
 //! by counting the working tree again, so a compare says how a change compares with it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
@@ -152,11 +152,7 @@ impl Floors {
 	/// empty when no run has learned any: another repository's benchmark of the same name has its
 	/// own noise.
 	fn open(fingerprint: &str, repo: &str) -> Result<Self, String> {
-		let mut hash = Fnv::default();
-		hash.write(&VERSION.to_string());
-		hash.write(fingerprint);
-		hash.write(repo);
-		let path = crate::cache()?.join("noise").join(format!("{:016x}.json", hash.0));
+		let path = store(&[&VERSION.to_string(), fingerprint, repo])?;
 		let mut floors = Self {
 			path,
 			fingerprint: fingerprint.to_owned(),
@@ -303,13 +299,7 @@ impl Floors {
 	/// Holds the store's lock until the file it returns drops, so two runs, such as those of a
 	/// repository's worktrees, never lose each other's groups.
 	fn lock(&self) -> Result<std::fs::File, String> {
-		let dir = self.path.parent().expect("a store lives in a directory");
-		std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-		let path = self.path.with_extension("lock");
-		let file = std::fs::File::create(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-		file.lock()
-			.map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
-		Ok(file)
+		lock(&self.path)
 	}
 
 	/// Gives `name` no floor, as a benchmark whose two sides counted in different series has none.
@@ -392,12 +382,7 @@ impl Floors {
 	/// Writes the store whole at its path, through a file of its own, so a run reading it never
 	/// sees half of one.
 	fn save(&self) -> Result<(), String> {
-		let text = self.encode(LIMIT / 2);
-		let dir = self.path.parent().expect("a store lives in a directory");
-		std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-		let partial = self.path.with_extension(format!("{}.partial", std::process::id()));
-		std::fs::write(&partial, text).map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
-		std::fs::rename(&partial, &self.path).map_err(|e| format!("cannot write {}: {e}", self.path.display()))
+		save(&self.path, &self.encode(LIMIT / 2))
 	}
 
 	/// The store as JSON of at most about `limit` bytes, the most recently counted benchmarks first
@@ -567,6 +552,38 @@ impl Floors {
 	}
 }
 
+/// Where a store of floors keyed by `keys`, such as its format, fingerprint, and repository, lives:
+/// one file in `~/.cache/swole/noise` for each.
+pub(crate) fn store(keys: &[&str]) -> Result<PathBuf, String> {
+	let mut hash = Fnv::default();
+	for key in keys {
+		hash.write(key);
+	}
+	Ok(crate::cache()?.join("noise").join(format!("{:016x}.json", hash.0)))
+}
+
+/// Holds the lock of the store at `path` until the file it returns drops, so two runs, such as
+/// those of a repository's worktrees, never lose each other's floors.
+pub(crate) fn lock(path: &Path) -> Result<std::fs::File, String> {
+	let dir = path.parent().expect("a store lives in a directory");
+	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+	let path = path.with_extension("lock");
+	let file = std::fs::File::create(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+	file.lock()
+		.map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+	Ok(file)
+}
+
+/// Writes `text` whole at `path`, through a file of its own, so a run reading it never sees half
+/// of one.
+pub(crate) fn save(path: &Path, text: &str) -> Result<(), String> {
+	let dir = path.parent().expect("a store lives in a directory");
+	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+	let partial = path.with_extension(format!("{}.partial", std::process::id()));
+	std::fs::write(&partial, text).map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
+	std::fs::rename(&partial, path).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
 /// What a benchmark's floors are kept under: its series label and its name.
 fn series(label: &str, name: &str) -> String {
 	format!("{label}\n{name}")
@@ -639,6 +656,7 @@ mod tests {
 			},
 			details: BTreeMap::from([("b".to_owned(), measures)]),
 			functions: BTreeMap::new(),
+			callers: BTreeMap::new(),
 			sites: BTreeMap::new(),
 			throughput: BTreeMap::new(),
 			text: BTreeMap::new(),

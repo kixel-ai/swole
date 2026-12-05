@@ -5,6 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+use serde_json::{Map, Value, json};
+
 use crate::Counts;
 use crate::callgrind::{Costs, Function, Functions};
 use crate::sites::Site;
@@ -40,13 +42,7 @@ pub fn table(before: &Counts, after: &Counts, names: &[String]) -> String {
 		};
 		let measures = Costs::default().counts().map(|(measure, _, _)| measure);
 		for (index, measure) in measures.into_iter().enumerate() {
-			let measure_of = |functions: &Functions| -> BTreeMap<Function, u64> {
-				functions
-					.iter()
-					.map(|(function, costs)| (function.clone(), costs.counts()[index].1))
-					.collect()
-			};
-			let (base, head) = (measure_of(base), measure_of(head));
+			let (base, head) = (function_costs(base, index), function_costs(head, index));
 			let was: u64 = base.values().sum();
 			for Row {
 				function,
@@ -92,15 +88,8 @@ pub fn sites(before: &Counts, after: &Counts, names: &[String]) -> String {
 		let (Some(base), Some(head)) = (before.sites.get(name), after.sites.get(name)) else {
 			continue;
 		};
-		let sampled = |counts: &Counts| {
-			counts.details.get(name).is_some_and(|details| {
-				details
-					.iter()
-					.any(|measure| measure.name == "alloc_count" && measure.spread.is_some())
-			})
-		};
 		let shown = name.replace('|', "\\|");
-		let shown = if sampled(before) || sampled(after) {
+		let shown = if allocations_sampled(before, name) || allocations_sampled(after, name) {
 			format!("{shown} (first run)")
 		} else {
 			shown
@@ -132,6 +121,66 @@ pub fn sites(before: &Counts, after: &Counts, names: &[String]) -> String {
 		}
 	}
 	out
+}
+
+/// The same changes as the tables, with their function and site identities as fields.
+pub fn report(before: &Counts, after: &Counts, name: &str) -> Value {
+	let mut report = Map::new();
+	if let (Some(base), Some(head)) = (before.functions.get(name), after.functions.get(name)) {
+		let mut rows = Vec::new();
+		for (index, (measure, _, _)) in Costs::default().counts().into_iter().enumerate() {
+			let (base, head) = (function_costs(base, index), function_costs(head, index));
+			rows.extend(changes(&base, &head, |function, _, _, _| {
+				json!({
+					"measure": measure,
+					"function": function.name,
+					"object": function.object,
+					"base": base.get(function),
+					"head": head.get(function),
+				})
+			}));
+		}
+		report.insert(
+			"functions".to_owned(),
+			json!({
+				"sampled": before.spread.contains_key(name) || after.spread.contains_key(name),
+				"changes": rows,
+			}),
+		);
+	}
+	if let (Some(base), Some(head)) = (before.sites.get(name), after.sites.get(name)) {
+		let rows = changes(base, head, |site, _, _, _| {
+			json!({
+				"function": site.function,
+				"calling": site.calling,
+				"base": base.get(site),
+				"head": head.get(site),
+			})
+		});
+		report.insert(
+			"alloc_sites".to_owned(),
+			json!({
+				"sampled": allocations_sampled(before, name) || allocations_sampled(after, name),
+				"changes": rows,
+			}),
+		);
+	}
+	Value::Object(report)
+}
+
+fn function_costs(functions: &Functions, index: usize) -> BTreeMap<Function, u64> {
+	functions
+		.iter()
+		.map(|(function, costs)| (function.clone(), costs.counts()[index].1))
+		.collect()
+}
+
+fn allocations_sampled(counts: &Counts, name: &str) -> bool {
+	counts.details.get(name).is_some_and(|details| {
+		details
+			.iter()
+			.any(|measure| measure.name == "alloc_count" && measure.spread.is_some())
+	})
 }
 
 /// What a row of a table names, among every one either side has.
@@ -199,6 +248,26 @@ pub struct Row<C> {
 /// majority of the benchmark's change. Empty when the benchmark's cost, its functions' added,
 /// did not move.
 pub fn shifted<K: Label, C: Cost>(base: &BTreeMap<K, C>, head: &BTreeMap<K, C>) -> Vec<Row<C>> {
+	changes(base, head, |function, names, before, after| {
+		// A function one side's profile lacks entirely, not merely idle there, may only have gone unseen.
+		let kind = match (base.contains_key(function), head.contains_key(function)) {
+			(false, _) => " (not in base)",
+			(_, false) => " (not in head)",
+			_ => "",
+		};
+		Row {
+			function: format!("{}{kind}", function.label(names)),
+			before,
+			after,
+		}
+	})
+}
+
+fn changes<K: Ord, C: Cost, R>(
+	base: &BTreeMap<K, C>,
+	head: &BTreeMap<K, C>,
+	mut row: impl FnMut(&K, &BTreeSet<&K>, C, C) -> R,
+) -> Vec<R> {
 	let (was, now): (C, C) = (base.values().copied().sum(), head.values().copied().sum());
 	let names: BTreeSet<&K> = base.keys().chain(head.keys()).collect();
 	let zero = was.gap(was);
@@ -229,17 +298,7 @@ pub fn shifted<K: Label, C: Cost>(base: &BTreeMap<K, C>, head: &BTreeMap<K, C>) 
 			break;
 		}
 		explained = explained + before.gap(after);
-		// A function one side's profile lacks entirely, not merely idle there, may only have gone unseen.
-		let kind = match (base.contains_key(function), head.contains_key(function)) {
-			(false, _) => " (not in base)",
-			(_, false) => " (not in head)",
-			_ => "",
-		};
-		shown.push(Row {
-			function: format!("{}{kind}", function.label(&names)),
-			before,
-			after,
-		});
+		shown.push(row(function, &names, before, after));
 	}
 	shown
 }
@@ -289,6 +348,7 @@ mod tests {
 			env: BTreeMap::new(),
 			files: BTreeMap::new(),
 			functions: BTreeMap::from([("bench".to_owned(), functions(costs))]),
+			callers: BTreeMap::new(),
 			sites: BTreeMap::new(),
 			skipped: Default::default(),
 		};
