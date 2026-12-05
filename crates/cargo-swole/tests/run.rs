@@ -1356,6 +1356,54 @@ fn names_the_function_whose_work_changed_beside_each_changed_benchmark() {
 		rows[0].starts_with("| a/benches/x.rs::kept | `a::keep` → `") && rows[0].ends_with("| 3 | 7 | +4 (+133.33%) |"),
 		"{sites}"
 	);
+
+	// Alone, the working tree's run names each benchmark's hottest functions and their callers,
+	// from the records the comparison kept.
+	let report = repo.join("report.json");
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["sim", "--report", report.to_str().unwrap()])
+		.current_dir(&repo)
+		.env("XDG_CACHE_HOME", &cache)
+		.env("CARGO_TARGET_DIR", common::tmpdir().join("compare-functions-target"))
+		.env("CARGO_NET_OFFLINE", "true")
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let stdout = String::from_utf8(out.stdout).unwrap();
+	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+	let hot = report["benchmarks"]["a/benches/x.rs::codec"]["functions"]
+		.as_array()
+		.unwrap_or_else(|| panic!("{report}"))
+		.clone();
+	// `decode` does three times `encode`'s work, each called once by the benchmark, and the shares,
+	// hottest first, are of the benchmark's estimated cycles.
+	let named: Vec<&str> = hot.iter().map(|hot| hot["function"].as_str().unwrap()).collect();
+	assert_eq!(named[..2], ["a::decode", "a::encode"], "{hot:#?}");
+	let decode = &hot[0];
+	assert_eq!(decode["object"], "x", "{decode}");
+	let caller = &decode["callers"][0];
+	assert_eq!(
+		(&caller["function"], &caller["calls"]),
+		(&"x::codec".into(), &1.into()),
+		"{decode}"
+	);
+	assert!(
+		caller["inclusive"]["estimated cycles"].as_u64() >= decode["self"]["estimated cycles"].as_u64(),
+		"{decode}"
+	);
+	let shares: Vec<f64> = hot.iter().map(|hot| hot["share"].as_f64().unwrap()).collect();
+	assert!(
+		shares.is_sorted_by(|a, b| a >= b) && shares.iter().sum::<f64>() <= 1.0,
+		"{shares:?}"
+	);
+	assert!(shares[0] > 0.5, "{shares:?}");
+	assert!(
+		stdout
+			.lines()
+			.any(|row| row.starts_with("| a/benches/x.rs::codec | a::decode | x | ")
+				&& row.ends_with("| x::codec (1 call) |")),
+		"{stdout}"
+	);
 }
 
 #[test]
