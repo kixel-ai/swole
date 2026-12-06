@@ -152,6 +152,9 @@ pub struct Pass<'a> {
 	pub padded: bool,
 	/// Whether it runs as a Valgrind guest, as `sim`'s count does.
 	pub valgrind: bool,
+	/// The run's copies of its executables, which a native pass launches; a Valgrind guest
+	/// launches its own [`crate::Launch`].
+	pub staged: &'a crate::Staged,
 	/// The CPUs the pass beside it runs on, if pinned, so a benchmark that sizes its work by the
 	/// CPUs it may use allocates for the same work.
 	pub cpus: Option<&'a [usize]>,
@@ -268,7 +271,11 @@ fn once(
 	let file = |name: &str| {
 		std::fs::File::create(dir.join(name)).map_err(|e| format!("cannot create {}: {e}", dir.join(name).display()))
 	};
-	let mut command = job.command();
+	let mut command = if pass.valgrind {
+		job.command()
+	} else {
+		pass.staged.command(job)?
+	};
 	command
 		.env(HEAP, "1")
 		.env_remove(perf::COUNTERS)
@@ -549,10 +556,12 @@ mod tests {
 	fn allocation_pass_rejects_failed_launch_exit_and_throughput() {
 		let dir = crate::work(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
 		let library = library(false).unwrap().unwrap();
+		let staged = crate::Staged::new(&dir.join("exe"));
 		let pass = Pass {
 			library: &library,
 			padded: false,
 			valgrind: false,
+			staged: &staged,
 			cpus: None,
 		};
 		let record = "echo 'swole allocs bypassed fixture'";

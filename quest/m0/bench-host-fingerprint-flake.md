@@ -30,5 +30,4 @@ Implementation guidance:
 
 ## Related
 
-- [Fix bench perf-sampling throttle failures and pairing spin flake](/quest/m0/bench-perf-throttle-and-pairing-flake.md) - touches the same test in `crates/cargo-swole/tests/bench.rs`
 - [Host check command (swole doctor) and degraded-host hints](/quest/m1/agent-profiling/doctor.md) - reuses `perf::Host::probe` without leasing a core
