@@ -487,7 +487,7 @@ portable data, as with the sizing stat in Rust's `std::fs::read`.
 Runners using the same 32-byte key file at `SWOLE_SIM_ENV_KEY_FILE` can also share results
 that depend on named environment variables. The remote receives keyed digests for those inputs.
 This host's copy, under `~/.cache/swole/sim-cache` (and `swole test`'s under `~/.cache/swole/test`),
-keeps itself under 1 GiB each, evicting the least recently used results first; the remote is never pruned.
+keeps its files to about 1 GiB each, evicting the least recently used results once over it (files from the last 10 minutes stay); the remote is never pruned.
 
 A result in `quick` is the one measured earlier, native counters and all; reuse it when that
 suffices and pass `--no-cache` when a fresh count is the point. `--no-cache` reads and writes no

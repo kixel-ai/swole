@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -355,10 +355,16 @@ struct Store {
 	dir: PathBuf,
 	cap: u64,
 	fresh: Duration,
-	/// Bytes this process wrote since it last checked whether a sweep is due.
-	written: AtomicU64,
-	/// When this process last checked, so most writes skip even the stamp's `stat`.
-	checked: Mutex<Option<Instant>>,
+	throttle: Mutex<Throttle>,
+}
+
+/// What this process wrote since it last checked whether a sweep is due.
+#[derive(Default)]
+struct Throttle {
+	/// When it last checked, so most writes skip even the stamp's `stat`.
+	checked: Option<Instant>,
+	/// Bytes written since.
+	written: u64,
 }
 
 /// One file a sweep found.
@@ -370,10 +376,10 @@ struct Found {
 
 impl Store {
 	fn new(dir: PathBuf) -> Result<Self, String> {
-		Self::with(dir, CAP, FRESH)
+		Self::bounded(dir, CAP, FRESH)
 	}
 
-	fn with(dir: PathBuf, cap: u64, fresh: Duration) -> Result<Self, String> {
+	fn bounded(dir: PathBuf, cap: u64, fresh: Duration) -> Result<Self, String> {
 		for sub in ["blobs", "results", "manifests"] {
 			let path = dir.join(sub);
 			std::fs::create_dir_all(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
@@ -382,8 +388,7 @@ impl Store {
 			dir,
 			cap,
 			fresh,
-			written: AtomicU64::new(0),
-			checked: Mutex::new(None),
+			throttle: Mutex::default(),
 		})
 	}
 
@@ -458,16 +463,19 @@ impl Store {
 	/// Sweeps when this store's stamp says one is due, or this process alone wrote an eighth of
 	/// the cap since it last checked.
 	fn after_write(&self, len: u64) {
-		let written = self.written.fetch_add(len, Ordering::Relaxed).saturating_add(len);
-		let burst = written >= self.cap / 8;
-		{
-			let mut checked = self.checked.lock().unwrap_or_else(|e| e.into_inner());
-			if !burst && checked.is_some_and(|at| at.elapsed() < SWEEP_EVERY) {
+		let burst = {
+			let mut throttle = self.throttle.lock().unwrap_or_else(|e| e.into_inner());
+			throttle.written = throttle.written.saturating_add(len);
+			let burst = throttle.written >= self.cap / 8;
+			if !burst && throttle.checked.is_some_and(|at| at.elapsed() < SWEEP_EVERY) {
 				return;
 			}
-			*checked = Some(Instant::now());
-		}
-		self.written.store(0, Ordering::Relaxed);
+			*throttle = Throttle {
+				checked: Some(Instant::now()),
+				written: 0,
+			};
+			burst
+		};
 		let Ok(stamp) = std::fs::File::options()
 			.create(true)
 			.truncate(false)
@@ -490,8 +498,13 @@ impl Store {
 		}
 	}
 
-	/// Evicts the least recently used manifests and results until the store holds three quarters
-	/// of its cap, then unlinks every blob none of the rest names. Fresh files stay.
+	/// Whether a file modified at `modified` was written or hit within [`Self::fresh`].
+	fn fresh(&self, modified: SystemTime) -> bool {
+		modified.elapsed().map_or(true, |age| age < self.fresh)
+	}
+
+	/// Over the cap, evicts the least recently used manifests and results until the store holds
+	/// three quarters of it, and unlinks every blob none of the rest names. Fresh files stay.
 	fn sweep(&self) {
 		let list = |sub: &str| -> Vec<Found> {
 			let Ok(entries) = std::fs::read_dir(self.dir.join(sub)) else {
@@ -509,13 +522,19 @@ impl Store {
 				})
 				.collect()
 		};
-		let fresh = |found: &Found| found.modified.elapsed().map_or(true, |age| age < self.fresh);
+		// Unlinks `path` unless a writer or hit refreshed it since the listing.
+		let remove = |path: &Path| {
+			let refreshed = std::fs::metadata(path)
+				.and_then(|meta| meta.modified())
+				.map_or(true, |modified| self.fresh(modified));
+			if !refreshed {
+				let _ = std::fs::remove_file(path);
+			}
+			!refreshed
+		};
 		let mut total = 0u64;
 		let mut blobs = BTreeMap::new();
 		let mut entries = Vec::new();
-		// Entries go before the blobs they name, so no reader finds one missing its blobs.
-		let mut evicted = Vec::new();
-		let mut doomed = Vec::new();
 		for (sub, is_blob) in [("blobs", true), ("results", false), ("manifests", false)] {
 			for found in list(sub) {
 				let tmp = found
@@ -523,14 +542,14 @@ impl Store {
 					.extension()
 					.is_some_and(|ext| ext.to_string_lossy().starts_with("tmp-"));
 				if tmp {
-					// A writer that died between its write and its rename left this.
-					if !fresh(&found) {
-						doomed.push(found.path);
-					} else {
+					// A writer that died between its write and its rename left a stale one.
+					if self.fresh(found.modified) || !remove(&found.path) {
 						total += found.len;
 					}
-				} else if is_blob {
-					total += found.len;
+					continue;
+				}
+				total += found.len;
+				if is_blob {
 					let name = found
 						.path
 						.file_name()
@@ -539,10 +558,13 @@ impl Store {
 						.into_owned();
 					blobs.insert(name, (found, 0usize));
 				} else {
-					total += found.len;
 					entries.push((found, sub == "manifests"));
 				}
 			}
+		}
+		// Under the cap, a sweep keeps even orphans, such as the inputs a remote manifest named.
+		if total <= self.cap {
+			return;
 		}
 		// Every entry's blobs, counted before choosing any to evict, so a fresh entry keeps its own.
 		let names: Vec<Vec<String>> = entries
@@ -566,14 +588,15 @@ impl Store {
 				names
 			})
 			.collect();
+		let mut doomed = Vec::new();
 		let mut drop_blob = |name: &str, blobs: &mut BTreeMap<String, (Found, usize)>, total: &mut u64| {
 			if let Some((found, refs)) = blobs.get(name)
 				&& *refs == 0
-				&& !fresh(found)
+				&& !self.fresh(found.modified)
 			{
 				*total = total.saturating_sub(found.len);
 				let (found, _) = blobs.remove(name).expect("just found");
-				doomed.push(found.path);
+				doomed.push((name.to_owned(), found.path));
 			}
 		};
 		let orphans: Vec<String> = blobs
@@ -585,30 +608,35 @@ impl Store {
 			drop_blob(&name, &mut blobs, &mut total);
 		}
 		let low = self.cap / 4 * 3;
-		if total > self.cap {
-			let mut order: Vec<usize> = (0..entries.len()).filter(|&i| !fresh(&entries[i].0)).collect();
-			order.sort_by_key(|&i| entries[i].0.modified);
-			for i in order {
-				if total <= low {
-					break;
+		let mut order: Vec<usize> = (0..entries.len())
+			.filter(|&i| !self.fresh(entries[i].0.modified))
+			.collect();
+		order.sort_by_key(|&i| entries[i].0.modified);
+		let mut evicted = Vec::new();
+		for i in order {
+			if total <= low {
+				break;
+			}
+			total = total.saturating_sub(entries[i].0.len);
+			for name in &names[i] {
+				if let Some((_, refs)) = blobs.get_mut(name) {
+					*refs = refs.saturating_sub(1);
 				}
-				total = total.saturating_sub(entries[i].0.len);
-				for name in &names[i] {
-					if let Some((_, refs)) = blobs.get_mut(name) {
-						*refs = refs.saturating_sub(1);
-					}
-					drop_blob(name, &mut blobs, &mut total);
-				}
-				evicted.push(entries[i].0.path.clone());
+				drop_blob(name, &mut blobs, &mut total);
+			}
+			evicted.push(i);
+		}
+		// Entries go before the blobs they name, so no reader finds one missing its blobs; an entry
+		// a hit refreshed since the listing stays, and so do its blobs.
+		let mut kept = std::collections::BTreeSet::new();
+		for i in evicted {
+			if !remove(&entries[i].0.path) {
+				kept.extend(&names[i]);
 			}
 		}
-		for path in evicted.into_iter().chain(doomed) {
-			// A writer may have replaced it since the listing; a fresh file stays.
-			let replaced = std::fs::metadata(&path)
-				.and_then(|meta| meta.modified())
-				.is_ok_and(|modified| modified.elapsed().map_or(true, |age| age < self.fresh));
-			if !replaced {
-				let _ = std::fs::remove_file(&path);
+		for (name, path) in doomed {
+			if !kept.contains(&name) {
+				remove(&path);
 			}
 		}
 	}
@@ -650,7 +678,7 @@ mod tests {
 
 	fn cache(dir: &Path, cap: u64, fresh: Duration) -> TaskCache {
 		TaskCache {
-			store: Store::with(dir.to_owned(), cap, fresh).unwrap(),
+			store: Store::bounded(dir.to_owned(), cap, fresh).unwrap(),
 			adapter: "test",
 			remote: OnceLock::from(Ok(None)),
 		}
@@ -764,7 +792,10 @@ mod tests {
 		assert_eq!(find(&sweeper, 0), Some(output(0)));
 		assert_eq!(find(&sweeper, 1), None);
 		assert_eq!(find(&sweeper, 19), Some(output(19)));
-		// Under the cap, a sweep keeps everything.
+		// Under the cap, a sweep keeps everything, even a blob only a remote manifest named.
+		let orphan = Digest::blake3(b"remote inputs");
+		sweeper.store.put_blob(&orphan, b"remote inputs");
+		set_time(&sweeper.store.path("blobs", &orphan), SystemTime::UNIX_EPOCH);
 		let kept = files(&dir.0).len();
 		sweeper.store.sweep();
 		assert_eq!(files(&dir.0).len(), kept);
