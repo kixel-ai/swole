@@ -1362,7 +1362,7 @@ allocations' per byte or item beside it, such as `estimated cycles/byte` or `ins
 and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchmark that times itself, whose returned time is not wall clock:
 
 ```json
-{"schema_version":1,"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"base":"<the base's full commit ID>",
+{"schema_version":2,"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"base":"<the base's full commit ID>",
  "benchmarks":{"benches/varint.rs::encode[300]":{
    "base":{"time":{"value":20.3,"unit":"ns"},"instructions:u":{"value":81.0,"unit":"events"},"user time":{"value":20.1,"unit":"ns"}},
    "head":{"time":{"value":19.2,"unit":"ns"},"instructions:u":{"value":77.0,"unit":"events"},"user time":{"value":19.0,"unit":"ns"}},
@@ -1379,9 +1379,11 @@ A `sim` report also holds `hidden_cpu_features`, the host's CPU features Valgrin
 `skipped_by_valgrind`, the benchmarks either side lists natively alone, as
 [CPU features Valgrind hides](#cpu-features-valgrind-hides) says.
 
-`schema_version` is 1, and moves only when a field it holds changes meaning or goes away: a
-reader that knows its version reads every field it knows the same way, and ignores one it does
-not, which a new measure or field may add without moving it.
+`schema_version` is 2 for `bench` and 1 for `quick` and `sim`. In `bench` v2, AMD IBS
+function profile values are dispatch samples per call. In `bench` v1, they were scaled
+by the sampling period and labeled cycles. Read the version and the profile's `unit` when
+comparing reports. A version moves when an existing field changes meaning or goes away.
+New fields can be ignored by readers of the same version.
 
 A benchmark's name is the one its hooks dump, which for CodSpeed's crates is the file
 relative to the repository, then its group, function, and parameter: the same name CodSpeed
