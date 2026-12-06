@@ -716,8 +716,10 @@ pub(crate) fn workspace_layout(dir: &Path, args: &[String]) -> Result<(PathBuf, 
 			.ok_or_else(|| format!("cargo metadata returned no {name}"))
 	};
 	let target = match arg_value(args, "--target-dir") {
-		Some(target) => std::path::absolute(dir.join(target))
-			.map_err(|e| format!("cannot resolve target directory {target}: {e}"))?,
+		// Cargo preserves the argument's spelling in OUT_DIR.
+		Some(target) => std::path::absolute(dir)
+			.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?
+			.join(target),
 		None => path("target_directory")?,
 	};
 	Ok((path("workspace_root")?, target))
@@ -2363,6 +2365,16 @@ mod tests {
 	}
 
 	use super::*;
+
+	#[cfg(unix)]
+	#[test]
+	fn workspace_layout_keeps_the_spelling_of_an_explicit_target_directory() {
+		let fixture = Fixture::new(&[]);
+		let dir = fixture.dir();
+		let args = ["--target-dir".to_owned(), "./custom".to_owned()];
+		let (_, target) = workspace_layout(&dir, &args).unwrap();
+		assert_eq!(target.as_os_str(), dir.join("./custom").as_os_str());
+	}
 
 	#[test]
 	fn pairs_a_benchmark_named_with_backslashes() {

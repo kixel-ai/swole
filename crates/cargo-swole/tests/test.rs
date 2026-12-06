@@ -1350,6 +1350,41 @@ fn reads_generated() {
 	}
 
 	#[test]
+	fn rebuilds_when_a_source_in_the_target_directory_changes() {
+		let dir = root_fixture("swole-test-target-source", false);
+		let cache = scratch("swole-test-target-source-cache");
+		let source = dir.join("custom/schema.txt");
+		std::fs::create_dir(source.parent().unwrap()).unwrap();
+		std::fs::write(&source, "original").unwrap();
+		std::fs::write(
+			dir.join("src/lib.rs"),
+			r#"#[test]
+fn reads_schema() {
+	assert_eq!(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/custom/schema.txt")), "original");
+}
+"#,
+		)
+		.unwrap();
+		let flags = ["--no-clippy", "--", "--target-dir", "custom"];
+		let (passed, report) = packages_run(&dir, &cache, &flags, &[]);
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(passed, "{report}");
+		let (passed, report) = packages_run(&dir, &cache, &flags, &[]);
+		assert!(passed && report.contains(SKIPPED), "{report}");
+
+		std::fs::write(source, "changed").unwrap();
+		let (passed, report) = packages_run(&dir, &cache, &flags, &[]);
+		assert!(
+			!passed && report.contains("reads_schema") && !report.contains(SKIPPED),
+			"{report}"
+		);
+	}
+
+	#[test]
 	fn replays_a_build_without_cargo_from_another_checkout_for_the_same_request_alone() {
 		let dir = packages_fixture("swole-test-packages", true);
 		let cache = dir.join("cache");

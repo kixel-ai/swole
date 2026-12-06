@@ -21,7 +21,7 @@ use crate::test::cache::{Roots, current, unsettled};
 use crate::test::packages::{Built, Request};
 use crate::{Counter, Counts, Found, Job, Options, Prepared, Replay, cargo, inspect, preload};
 
-const INDEX: &str = "swole-sim-pkg-v2";
+const INDEX: &str = "swole-sim-pkg-v3";
 const BENCHMARK: &str = "swole-sim-bench-v2";
 const KEY_FILE: &str = "SWOLE_SIM_ENV_KEY_FILE";
 

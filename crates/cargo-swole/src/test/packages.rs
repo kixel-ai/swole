@@ -24,12 +24,12 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
-use super::cache::{Cache, Roots, observe, tree, variable};
+use super::cache::{Cache, Roots, observe, tree, unsettled, variable};
 use crate::inputs::{Artifact, ArtifactDirs, build_script_output};
 use crate::task_cache::{Input, Key};
 
 /// Names the scheme the keys and results below follow; a change to any of them changes it.
-pub(super) const SCHEMA: &str = "swole-test-pkg-v1";
+pub(super) const SCHEMA: &str = "swole-test-pkg-v2";
 
 /// What the workspace's task is named, among packages' manifest paths.
 const WORKSPACE: &str = "workspace";
@@ -337,8 +337,8 @@ pub(crate) struct Built {
 	artifacts: ArtifactDirs,
 	/// Each local package's manifest, by Cargo's package id.
 	local: BTreeMap<String, PathBuf>,
-	/// Each build script's `OUT_DIR`, by package id, with the variables it sets.
-	scripts: BTreeMap<String, (PathBuf, BTreeSet<String>)>,
+	/// Each package's build-script executions, keyed by `OUT_DIR`, with the variables each sets.
+	scripts: BTreeMap<String, BTreeMap<PathBuf, BTreeSet<String>>>,
 }
 
 impl Built {
@@ -373,7 +373,10 @@ impl Built {
 					.iter()
 					.filter_map(|pair| pair.get(0)?.as_str().map(str::to_owned))
 					.collect();
-				self.scripts.insert(id.to_owned(), (PathBuf::from(out), set));
+				self.scripts
+					.entry(id.to_owned())
+					.or_default()
+					.insert(PathBuf::from(out), set);
 			}
 			_ => {}
 		}
@@ -388,7 +391,7 @@ impl Built {
 		request: &Request,
 		environment: impl Fn(&str) -> Option<Input>,
 	) -> Result<Vec<Input>, String> {
-		for (out, _) in self.scripts.values() {
+		for out in self.scripts.values().flat_map(BTreeMap::keys) {
 			let (output, text) = build_script_output(out)?;
 			// A static archive selected by the script is invisible to the guest loader and
 			// rustc's dep-info. Cargo's actual executable still qualifies for per-row replay.
@@ -475,7 +478,7 @@ pub(super) fn record(
 		.packages
 		.values()
 		.chain([&workspace])
-		.find_map(|inputs| cache.unsettled(inputs, since))
+		.find_map(|inputs| unsettled(roots, inputs, since, false))
 	{
 		eprintln!(
 			"swole: the next run builds before replaying any pass, since {} changed while this one built",
@@ -619,12 +622,11 @@ fn inputs(
 		let Some(inputs) = packages.get_mut(manifest) else {
 			continue;
 		};
-		let set = built
+		let scripts = built
 			.local
 			.iter()
 			.find(|(_, local)| *local == manifest)
-			.and_then(|(id, _)| built.scripts.get(id))
-			.map(|(_, set)| set);
+			.and_then(|(id, _)| built.scripts.get(id));
 		let text =
 			std::fs::read_to_string(path).map_err(|e| Unkeyed(format!("cannot read {}: {e}", path.display())))?;
 		for line in text.lines() {
@@ -632,7 +634,7 @@ fn inputs(
 				let var = dep.split_once('=').map_or(dep, |(name, _)| name);
 				// Cargo sets `CARGO_*` and `OUT_DIR` for each unit, from what the request keys.
 				let cargo = var.starts_with("CARGO") || var == "OUT_DIR";
-				if !cargo && !set.is_some_and(|set| set.contains(var)) {
+				if !cargo && !scripts.is_some_and(|runs| runs.values().all(|set| set.contains(var))) {
 					inputs.insert(environment(var)?);
 				}
 				continue;
@@ -643,7 +645,14 @@ fn inputs(
 			for source in depinfo_paths(line) {
 				// rustc names a workspace's sources relative to its root, where Cargo runs it.
 				let source = root.join(source);
-				if roots.target().iter().any(|target| source.starts_with(target)) || pinned(&source) {
+				// The target directory can also hold sources. Only Cargo's reported OUT_DIRs
+				// hold generated files whose inputs the build scripts key instead.
+				let generated = built
+					.scripts
+					.values()
+					.flat_map(BTreeMap::keys)
+					.any(|out| source.starts_with(out));
+				if generated || pinned(&source) {
 					continue;
 				}
 				inputs.extend(file(&source));
@@ -653,7 +662,11 @@ fn inputs(
 	// What a dependency's script reruns on under the target directory, which each package's task
 	// keys, since the workspace's is found before the target directory is known.
 	let mut built_reruns = Vec::new();
-	for (id, (out, _)) in &built.scripts {
+	for (id, out) in built
+		.scripts
+		.iter()
+		.flat_map(|(id, runs)| runs.keys().map(move |out| (id, out)))
+	{
 		let (_, text) = build_script_output(out).map_err(Unkeyed)?;
 		let Some(manifest) = built.local.get(id) else {
 			// A dependency's script reruns on what it says, as a local one does, beside the sources
@@ -813,7 +826,9 @@ mod tests {
 		};
 		let output = root.join("output");
 		let mut built = Built::default();
-		built.scripts.insert("sdk".into(), (root.join("out"), BTreeSet::new()));
+		built
+			.scripts
+			.insert("sdk".into(), BTreeMap::from([(root.join("out"), BTreeSet::new())]));
 		for directives in [
 			"cargo::rustc-link-search=native=/opt/sdk/lib\ncargo::rustc-link-lib=static=codec\n",
 			"cargo:rustc-flags=-L /opt/sdk/lib -l static=codec\n",
