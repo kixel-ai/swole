@@ -6,7 +6,9 @@
 
 ## Plan
 
-Decided 2026-12-03 (maintainer, `/quest-plan`): ✅ ship read-only `swole doctor` with both text and `--json` output, plus inline stderr hints and structured `capabilities` in `--report` (rejected: text-only `swole doctor` without `--json` or `--report` capabilities; auto-mutating host sysctls or mounts). Everything but this check shipped in the PR that rewrote this quest; follow `crates/cargo-swole/src/doctor.rs`'s other checks.
+Decided 2026-12-03 (maintainer, `/quest-plan`): ✅ ship read-only `swole doctor` with both text and `--json` output, plus inline stderr hints and structured `capabilities` / `environment_hints` in `--report` (rejected: text-only `swole doctor` without `--json` or `--report` capabilities; auto-mutating host sysctls or mounts).
+
+Everything but this check shipped in the PR that rewrote this quest, which folded `environment_hints` into each check's `fix` pending the maintainer's pick there; follow `crates/cargo-swole/src/doctor.rs`'s other checks.
 
 ## Required
 

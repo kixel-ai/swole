@@ -681,18 +681,21 @@ counter some other user of the PMU still crowded out fails the run.
 ### Doctor
 
 `swole doctor` reports every optional capability this host gives swole, with the probes the runs
-themselves use, and changes nothing: it leases no core, writes no cpufreq policy, and builds or
-runs no benchmark. It names the executable it probed and whether that holds `CAP_PERFMON`, and
+themselves use, and changes no host setting: it leases no core, writes no cpufreq policy, and
+builds or runs no benchmark, though like any `sim` its Valgrind probe caches its preload under
+swole's own cache. It names the executable it probed and whether that holds `CAP_PERFMON`, and
 notes when `cargo swole` runs a `cargo-swole` without the capability a `swole` beside it holds.
 Each check is `available`, `denied` (a permission or setting grants it), `unsupported` (the
 hardware, the kernel, or a missing tool lacks it), or `indeterminate` (a probe it needs could not
 run), and each that is not available says what it would unlock and the commands that grant it:
 `sysctl`, `setcap` or a NixOS wrapper, a tracefs mount, a cpufreq `tmpfiles.d` rule, `ulimit -s`,
-or an AppArmor profile that lets swole alone create user namespaces.
+or an AppArmor profile that lets swole's test batches alone create user namespaces. It probes the
+test sandbox through the executable batches run through, whose confinement decides it.
 
 | check | for | probes |
 | --- | --- | --- |
-| `perf_counters` | `quick`, `bench` | the counters `quick` and `bench` open |
+| `quick_counters` | `quick` | the counters `quick` opens, on its own PMU |
+| `bench_counters` | `bench` | the counters `bench` opens, on its own PMU |
 | `perf_kernel` | `bench` | tier L1, the kernel's counts |
 | `sampling` | `bench` | `cycles:pp`, for [hot functions](#functions) |
 | `offcpu_tracing` | `bench` | tier L-1, [off-CPU waits](#off-cpu-waits) |

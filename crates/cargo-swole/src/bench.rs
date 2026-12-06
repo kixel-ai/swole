@@ -183,10 +183,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	}
 	// What traces where each benchmark's threads wait off the CPU.
 	let tracing = crate::offcpu::Tracing::probe();
-	let capabilities = crate::doctor::timed(&native.host, &tracing.as_ref().map(drop).map_err(Clone::clone));
-	if let Ok(checks) = &capabilities {
-		crate::doctor::warn(checks);
-	}
+	let untraced = tracing.as_ref().err().cloned();
 	let tracing = match tracing {
 		Ok(tracing) => {
 			eprintln!(
@@ -325,6 +322,10 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		None => {
 			eprintln!("swole: timing on whichever CPUs the host schedules, since swole leases a core on Linux alone")
 		}
+	}
+	let capabilities = crate::doctor::timed(&native.host, untraced.as_ref(), reservation.as_ref());
+	if let Ok(checks) = &capabilities {
+		crate::doctor::warn(checks);
 	}
 	let exclusive = reservation.as_ref().map(|reservation| vec![reservation.cpu()]);
 	// What two processes of the same code differ by, which a paired change is judged against: one

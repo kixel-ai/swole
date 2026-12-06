@@ -213,7 +213,7 @@ fn times_each_harness_benchmark() {
 	assert_eq!(
 		names,
 		[
-			"perf_counters",
+			"bench_counters",
 			"perf_kernel",
 			"sampling",
 			"offcpu_tracing",

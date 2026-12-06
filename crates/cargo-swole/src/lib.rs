@@ -185,6 +185,15 @@ pub fn main() -> ExitCode {
 		eprintln!("swole: {err}");
 		return ExitCode::FAILURE;
 	}
+	#[cfg(target_os = "linux")]
+	if args.first().map(String::as_str) == Some(test::sandbox::PROBE) {
+		// As a batch would, with no capability a wrapper raised.
+		if let Err(err) = perf::drop_ambient() {
+			eprintln!("swole: {err}");
+			return ExitCode::FAILURE;
+		}
+		return test::sandbox::probe_here();
+	}
 	if args.first().map(String::as_str) == Some(cargo::CAPTURE) {
 		return match cargo::capture(&args[1..]) {
 			Ok(()) => ExitCode::SUCCESS,
@@ -897,7 +906,10 @@ impl Counter {
 			}
 			Mode::Bench => unreachable!("bench times rather than counts"),
 		};
-		doctor::warn(&doctor::counted(&counter)?);
+		// Advice alone: a run that cannot say what limits it still counts, and its report says why.
+		if let Ok(checks) = doctor::counted(&counter) {
+			doctor::warn(&checks);
+		}
 		Ok(counter)
 	}
 

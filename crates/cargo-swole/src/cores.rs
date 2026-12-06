@@ -48,6 +48,8 @@ pub struct Reservation {
 	sys: PathBuf,
 	/// Whether the kernel keeps the CPU out of scheduler load balancing (`isolcpus`).
 	isolated: bool,
+	/// Whether swole may set the core's governor, whatever the run then did.
+	cpufreq: Cpufreq,
 	governor: Governor,
 	/// What to write back on drop, before the lease's lock is released.
 	restore: Option<Box<Restore>>,
@@ -138,6 +140,11 @@ impl Reservation {
 	/// The CPU every benchmark process runs on.
 	pub fn cpu(&self) -> usize {
 		self.cpu
+	}
+
+	/// Whether swole may set the core's governor.
+	pub fn cpufreq(&self) -> &Cpufreq {
+		&self.cpufreq
 	}
 
 	/// The governor active while the run times, as the fingerprint names it.
@@ -319,7 +326,8 @@ fn reserve_in(sys: &Path, leases: &Path, candidates: &[usize]) -> Result<Reserva
 		Ok(list) => perf::cpus(&list)?.contains(&cpu),
 		Err(_) => false,
 	};
-	let (governor, restore) = tune(sys, &core, cpu, &journal)?;
+	let cpufreq = eligible(sys, &core, cpu)?;
+	let (governor, restore) = tune(sys, &core, cpu, &cpufreq, &journal)?;
 	Ok(Reservation {
 		cpu,
 		core,
@@ -328,6 +336,7 @@ fn reserve_in(sys: &Path, leases: &Path, candidates: &[usize]) -> Result<Reserva
 		leases: leases.to_owned(),
 		sys: sys.to_owned(),
 		isolated,
+		cpufreq,
 		governor,
 		restore,
 		lease,
@@ -735,20 +744,31 @@ fn owned_journal(journal: &Path, cpu: usize, owner: u32, euid: u32) -> Result<Op
 /// Sets `performance` on every cpufreq policy of `core`, recording in `journal` what each held
 /// first, where every one is the core's alone and swole may write it: the governor the run times
 /// under on `cpu`, and what to restore.
-fn tune(sys: &Path, core: &[usize], cpu: usize, journal: &Path) -> Result<(Governor, Option<Box<Restore>>), String> {
+fn tune(
+	sys: &Path,
+	core: &[usize],
+	cpu: usize,
+	cpufreq: &Cpufreq,
+	journal: &Path,
+) -> Result<(Governor, Option<Box<Restore>>), String> {
 	let read = |path: &Path| {
 		std::fs::read_to_string(path)
 			.map(|text| text.trim().to_owned())
 			.map_err(|e| format!("cannot read {}: {e}", path.display()))
 	};
-	let policies = policies_of(sys, core)?;
-	// The timing CPU's own policy names the governor kept, since its siblings' may differ; without
-	// one, as in a restricted sysfs view, the run leaves its siblings' alone too.
-	let own = sys.join(format!("cpu{cpu}/cpufreq"));
-	if policies.is_empty() || !own.exists() {
-		return Ok((Governor::Absent, None));
-	}
-	let governor = read(&own.join(TUNED[0]))?;
+	let why = match cpufreq {
+		Cpufreq::Absent => return Ok((Governor::Absent, None)),
+		Cpufreq::Writable => None,
+		Cpufreq::Shared(other) => Some(format!(
+			"since its cpufreq policy also sets CPU {other}, which another run may time on"
+		)),
+		Cpufreq::NoPerformance(_) => Some(format!("since its cpufreq driver has no {PERFORMANCE} governor")),
+		Cpufreq::Denied(path) => Some(format!(
+			"since swole may not write {}: grant it as the README's Cores says",
+			path.display()
+		)),
+	};
+	let governor = read(&sys.join(format!("cpu{cpu}/cpufreq")).join(TUNED[0]))?;
 	let kept = |why: String| -> Result<(Governor, Option<Box<Restore>>), String> {
 		Ok((
 			Governor::Kept {
@@ -758,31 +778,14 @@ fn tune(sys: &Path, core: &[usize], cpu: usize, journal: &Path) -> Result<(Gover
 			None,
 		))
 	};
+	if let Some(why) = why {
+		return kept(why);
+	}
+	let policies = policies_of(sys, core)?;
 	let mut entries = Vec::new();
 	for policy in &policies {
-		let related = words(&read(&policy.join("related_cpus"))?)?;
-		if let Some(other) = related.iter().find(|cpu| !core.contains(cpu)) {
-			return kept(format!(
-				"since its cpufreq policy also sets CPU {other}, which another run may time on"
-			));
-		}
-		let available = read(&policy.join("scaling_available_governors"))?;
-		if !available.split_whitespace().any(|name| name == PERFORMANCE) {
-			return kept(format!("since its cpufreq driver has no {PERFORMANCE} governor"));
-		}
-		for name in TUNED {
-			let path = policy.join(name);
-			if name != TUNED[0] && !path.exists() {
-				continue;
-			}
-			let value = read(&path)?;
-			if !writable(&path)? {
-				return kept(format!(
-					"since swole may not write {}: grant it as the README's Cores says",
-					path.display()
-				));
-			}
-			entries.push((cstring(&path), value.into_bytes()));
+		for path in tuned(policy) {
+			entries.push((cstring(&path), read(&path)?.into_bytes()));
 		}
 	}
 	let governors: Vec<String> = policies
@@ -860,12 +863,25 @@ fn writable(path: &Path) -> Result<bool, String> {
 	}
 }
 
-/// Whether a `bench` run may switch the cores it may time on to the `performance` governor, read
-/// without leasing a core or writing a policy.
-#[derive(Debug, PartialEq)]
+/// The files of `policy` a run changes, of [`TUNED`] those it has: every policy has a governor,
+/// and only some drivers an energy preference.
+fn tuned(policy: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+	TUNED
+		.iter()
+		.map(|name| policy.join(name))
+		.enumerate()
+		.filter(|(i, path)| *i == 0 || path.exists())
+		.map(|(_, path)| path)
+}
+
+/// Whether a run that leases a core may switch it to the `performance` governor, read without
+/// writing a policy.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Cpufreq {
-	/// No CPU swole may time on has a cpufreq policy, as in many VMs.
+	/// The timing CPU has no cpufreq policy, as in many VMs.
 	Absent,
+	/// Its policy also sets this CPU outside the core, which another run may time on.
+	Shared(usize),
 	/// The policy's driver offers no `performance` governor.
 	NoPerformance(PathBuf),
 	/// swole may not write this policy file.
@@ -874,7 +890,38 @@ pub enum Cpufreq {
 	Writable,
 }
 
-/// [`Cpufreq`] for the CPUs [`reserve`] leases from.
+/// [`Cpufreq`] of the core `core`, timed on `cpu`, as [`tune`] decides it.
+fn eligible(sys: &Path, core: &[usize], cpu: usize) -> Result<Cpufreq, String> {
+	let read = |path: &Path| {
+		std::fs::read_to_string(path)
+			.map(|text| text.trim().to_owned())
+			.map_err(|e| format!("cannot read {}: {e}", path.display()))
+	};
+	let policies = policies_of(sys, core)?;
+	// The timing CPU's own policy names the governor kept, since its siblings' may differ; without
+	// one, as in a restricted sysfs view, the run leaves its siblings' alone too.
+	if policies.is_empty() || !sys.join(format!("cpu{cpu}/cpufreq")).exists() {
+		return Ok(Cpufreq::Absent);
+	}
+	for policy in &policies {
+		let related = words(&read(&policy.join("related_cpus"))?)?;
+		if let Some(&other) = related.iter().find(|cpu| !core.contains(cpu)) {
+			return Ok(Cpufreq::Shared(other));
+		}
+		let available = read(&policy.join("scaling_available_governors"))?;
+		if !available.split_whitespace().any(|name| name == PERFORMANCE) {
+			return Ok(Cpufreq::NoPerformance(policy.clone()));
+		}
+		for path in tuned(policy) {
+			if !writable(&path)? {
+				return Ok(Cpufreq::Denied(path));
+			}
+		}
+	}
+	Ok(Cpufreq::Writable)
+}
+
+/// [`Cpufreq`] of the core a run leases first while no other run holds one, read without leasing.
 pub fn cpufreq(pmu: Option<&perf::Pmu>) -> Result<Cpufreq, String> {
 	let candidates = match pmu {
 		Some(pmu) => pmu.cpus.clone(),
@@ -885,27 +932,13 @@ pub fn cpufreq(pmu: Option<&perf::Pmu>) -> Result<Cpufreq, String> {
 
 /// [`cpufreq`] with the kernel's CPUs described under `sys`.
 fn cpufreq_in(sys: &Path, candidates: &[usize]) -> Result<Cpufreq, String> {
-	let policies = policies_of(sys, candidates)?;
-	if policies.is_empty() {
-		return Ok(Cpufreq::Absent);
-	}
-	for policy in policies {
-		let path = policy.join("scaling_available_governors");
-		let available = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-		if !available.split_whitespace().any(|name| name == PERFORMANCE) {
-			return Ok(Cpufreq::NoPerformance(policy));
-		}
-		for name in TUNED {
-			let path = policy.join(name);
-			if name != TUNED[0] && !path.exists() {
-				continue;
-			}
-			if !writable(&path)? {
-				return Ok(Cpufreq::Denied(path));
-			}
-		}
-	}
-	Ok(Cpufreq::Writable)
+	let cores = cores(sys, candidates)?;
+	let core = &cores[0];
+	let cpu = *core
+		.iter()
+		.find(|cpu| candidates.contains(cpu))
+		.expect("a core holds a candidate");
+	eligible(sys, core, cpu)
 }
 
 /// The CPUs a cpufreq list such as `related_cpus` names, which separates them by spaces.
@@ -1052,7 +1085,16 @@ mod tests {
 		if unsafe { libc::geteuid() } != 0 {
 			assert_eq!(cpufreq_in(&sys, &[0]).unwrap(), Cpufreq::Denied(file));
 		}
-		assert_eq!(cpufreq_in(&sys, &[5]).unwrap(), Cpufreq::Absent);
+		// A driver without an energy preference has only its governor to write.
+		let policy0 = sys.join("cpufreq/policy0");
+		std::fs::remove_file(policy0.join("energy_performance_preference")).unwrap();
+		std::fs::set_permissions(policy0.join("scaling_governor"), std::fs::Permissions::from_mode(0o644)).unwrap();
+		assert_eq!(cpufreq_in(&sys, &[0]).unwrap(), Cpufreq::Writable);
+		// A policy that also sets a CPU outside the core is left alone, as a lease leaves it.
+		std::fs::write(policy0.join("related_cpus"), "0 1\n").unwrap();
+		assert_eq!(cpufreq_in(&sys, &[0]).unwrap(), Cpufreq::Shared(1));
+		std::fs::remove_file(sys.join("cpu0/cpufreq")).unwrap();
+		assert_eq!(cpufreq_in(&sys, &[0]).unwrap(), Cpufreq::Absent);
 	}
 
 	#[test]

@@ -4356,7 +4356,8 @@ fn doctor_reports_each_check_and_changes_nothing() {
 	let checks = doctor["checks"].as_array().unwrap();
 	let names: Vec<&str> = checks.iter().map(|check| check["name"].as_str().unwrap()).collect();
 	for name in [
-		"perf_counters",
+		"quick_counters",
+		"bench_counters",
 		"perf_kernel",
 		"sampling",
 		"offcpu_tracing",
