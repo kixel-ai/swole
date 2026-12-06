@@ -1987,7 +1987,8 @@ fn build(
 	}
 	cargo.args(args).current_dir(dir).stdout(Stdio::piped());
 	// The linker variables changed for the build, which a launch gets back as the caller set them.
-	let mut relinked = BTreeSet::new();
+	#[cfg_attr(not(unix), expect(unused_mut, reason = "only a Unix build drops rpaths"))]
+	let mut relinked: BTreeSet<String> = BTreeSet::new();
 	// A Nix shell's empty `$out/lib` rpath would bake the checkout's path into each benchmark. The
 	// shell's `$out` is `<dir>/outputs/out` under the directory it was entered from, which a base
 	// `bench` builds in another worktree shares with the working tree's build, so both drop it.
