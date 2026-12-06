@@ -107,13 +107,6 @@ pub fn probe() -> Result<Result<Probed, Unprobed>, String> {
 		Err(Refused::Denied(why)) => return Ok(Err(Unprobed::denied(why))),
 		Err(refused) => return Err(refused.why()),
 	}
-	// Each pass's stop reads who owns the counters, which takes a privilege an elevated token can
-	// lack, as an S4U task's does.
-	match query_owners(0) {
-		Ok(_) => {}
-		Err(status @ ERROR_PRIVILEGE_NOT_HELD) => return Ok(Err(Unprobed::denied(unelevated(error(status))))),
-		Err(status) => return Err(format!("cannot read who owns CPU 0's counters: {}", error(status))),
-	}
 	let listed = sources()?;
 	let (wanted, absent): (Vec<_>, Vec<_>) = super::EVENTS
 		.iter()
@@ -138,6 +131,13 @@ pub fn probe() -> Result<Result<Probed, Unprobed>, String> {
 				.collect::<Vec<_>>()
 				.join(", ")
 		))));
+	}
+	// Each pass's stop reads who owns the counters, which takes a privilege an elevated token can
+	// lack, as an S4U task's does: asked once the host lists a counter to own.
+	match query_owners(0) {
+		Ok(_) => {}
+		Err(status @ ERROR_PRIVILEGE_NOT_HELD) => return Ok(Err(Unprobed::denied(unelevated(error(status))))),
+		Err(status) => return Err(format!("cannot read who owns CPU 0's counters: {}", error(status))),
 	}
 	match crate::windows::primary_group()? {
 		Some(0) => {}
