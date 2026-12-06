@@ -2,7 +2,7 @@
 
 ## Goal
 
-Determine with measured speed, repeatability, and complexity evidence whether a built-in x86_64-to-x86_64 Rust dynamic binary translator (`SwoleSim`) can replace Valgrind Callgrind in `swole sim` and `swole inspect` with faster runs, cross-host bit-exact counts, full modern host ISA support, and zero external Valgrind dependency. Non-goal: shipping the production backend inside `cargo-swole` yet, supporting non-x86_64 Linux hosts, or matching Callgrind's exact event definitions.
+Determine with measured speed, repeatability, and complexity evidence whether a built-in x86_64-to-x86_64 Rust dynamic binary translator (`SwoleSim`) can replace Valgrind Callgrind in `swole sim` and `swole inspect` with faster runs, bit-exact counts across hosts with matching guest-visible CPUID, full modern host ISA support, and zero external Valgrind dependency. Non-goal: shipping the production backend inside `cargo-swole` yet, supporting non-x86_64 Linux hosts, or matching Callgrind's exact event definitions.
 
 ## Plan
 
@@ -10,7 +10,7 @@ Decided 2026-12-06 (maintainer, `/quest-plan`):
 
 - ✅ Run a measured end-to-end prototype spike on a throwaway tag (`spike/swole-sim`) and record the verdict in `docs/sim-backends.md` before committing to a full Valgrind-replacement epic (rejected: skipping the spike and committing directly to a full rewrite; running a speed-only micro-spike that defers the deterministic loader and `rind`; wiring an experimental backend flag in-tree).
 - ✅ Schedule in `m1` so a go verdict avoids sinking further effort into Valgrind-only plumbing (rejected: `m2`).
-- ✅ Expose host CPUID features (minus non-deterministic `RDRAND`/`RDSEED`), fingerprinted per ISA tier as `sim` already fingerprints CPUID leaves, so benchmarks exercise modern host ISA paths (`AVX-512`, `ADX`, `SHA`, `VAES`, `VPCLMULQDQ`, `GFNI`) that Valgrind hides (rejected: pinning one fixed modern baseline CPUID; matching Valgrind's fixed Haswell CPUID).
+- ✅ Expose host CPUID features (minus non-deterministic `RDRAND`/`RDSEED`) and fingerprint the full normalized guest-visible CPUID leaves (vendor/family/model/stepping and feature state, matching `sim`'s existing CPUID-leaf fingerprint, with ISA tiers as display labels only) so benchmarks exercise modern host ISA paths (`AVX-512`, `ADX`, `SHA`, `VAES`, `VPCLMULQDQ`, `GFNI`) without conflating microarchitectures that pick different kernels by CPU family/model (e.g. `rind` ruling out IFMA for short ChaCha20-Poly1305 seals on Zen 4 vs Zen 5) (rejected: pinning one fixed modern baseline CPUID; matching Valgrind's fixed Haswell CPUID; fingerprinting by ISA feature flags alone).
 
 Why revisit after the earlier no-go spike ([docs/sim-backends.md](/docs/sim-backends.md), `14916d2`): QEMU TCG and DynamoRIO both failed on host-chosen `mmap`/ASLR addresses and client/callback overhead, not because Valgrind is near a speed limit. In `docs/sim-backends.md`, Valgrind's uninstrumented core took 218 ms of 255 ms (85%) on `moq bounded[10000]` (and `sim` pays Valgrind twice per uncached benchmark for counting + heap passes), whereas DynamoRIO's uninstrumented copy-through x86_64-to-x86_64 translation ran `bzip2` at 1.33x native.
 
