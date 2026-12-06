@@ -1,5 +1,5 @@
 {
-  description = "swole: Rust benchmarks counted under stock Valgrind and timed in pairs";
+  description = "swole: Rust benchmarks counted under Valgrind and timed in pairs";
 
   inputs = {
     # quest's nixpkgs, so every repository's dev shell gets the same C compiler and mbx

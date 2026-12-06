@@ -35,8 +35,8 @@ unsafe extern "C" {
 /// The fixture: runs each benchmark `FIXTURE` names as a loop of its iterations, between
 /// the requests CodSpeed's hooks make. One whose name starts with `noisy` runs up to 2,000
 /// more, as many as std's random `HashMap` seed and the clock choose. One whose name starts
-/// with `hardware` runs up to 1,000 more, as many as the time stamp counter chooses, and up to
-/// 1,000 more as RDRAND does, if the CPU offers it, which it panics on. One whose name starts
+/// with `hardware` runs up to 1,000 more, as many as the time stamp counter chooses, and panics
+/// if the CPU offers RDRAND or RDSEED. One whose name starts
 /// with `abstimer` first arms a timer at an absolute time, repeating every 2^64 ns and more,
 /// which the kernel takes though the span overflows a count of nanoseconds. One whose name
 /// starts with `cwd` runs as many more as its working directory's path has bytes. One whose name
@@ -62,12 +62,6 @@ fn fixture() {
 		if name.starts_with("hardware") {
 			// SAFETY: RDTSC reads a counter and has no other effect.
 			iterations += unsafe { std::arch::x86_64::_rdtsc() } % 1000;
-			if std::arch::is_x86_feature_detected!("rdrand") {
-				let mut random = 0u64;
-				// SAFETY: the CPU says it has RDRAND.
-				unsafe { std::arch::x86_64::_rdrand64_step(&mut random) };
-				iterations += random % 1000;
-			}
 			assert!(
 				!std::arch::is_x86_feature_detected!("rdrand") && !std::arch::is_x86_feature_detected!("rdseed"),
 				"the CPU offers RDRAND or RDSEED"

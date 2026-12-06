@@ -1,5 +1,5 @@
 //! swole: counts each benchmark's instructions natively with Linux perf counters (`quick`) or
-//! under stock Valgrind, simulating its caches and branches (`sim`), one process a job, in parallel, and times each by wall clock with
+//! under Valgrind, simulating its caches and branches (`sim`), one process a job, in parallel, and times each by wall clock with
 //! every counter the host allows (`bench`), alone or beside a base commit's.
 
 #![cfg(swole_supported)]
@@ -1208,7 +1208,8 @@ fn supported(version: &str) -> Result<(), String> {
 	match found {
 		Some(found) if found >= (3, 20) => Ok(()),
 		_ => Err(format!(
-			"{version} is not supported: swole needs Valgrind 3.20 or later; install a newer one on PATH"
+			"{version} is not supported: swole needs Valgrind 3.27.1 built with its \
+			 nix/valgrind-guest-rdtsc-rdrand.patch, as its flake ships (`nix run github:kixel-ai/swole`); put one on PATH"
 		)),
 	}
 }
@@ -2564,7 +2565,7 @@ mod tests {
 	#[test]
 	fn needs_the_valgrind_that_turns_debuginfod_off() {
 		for old in ["valgrind-3.18.1", "valgrind-3.19.0", "valgrind", ""] {
-			assert!(supported(old).unwrap_err().contains("3.20 or later"), "{old}");
+			assert!(supported(old).unwrap_err().contains("built with its"), "{old}");
 		}
 		for new in ["valgrind-3.20.0", "valgrind-3.27.1", "valgrind-4.0.0.SVN"] {
 			supported(new).unwrap();

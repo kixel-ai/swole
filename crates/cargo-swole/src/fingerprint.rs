@@ -52,8 +52,8 @@ pub struct Fingerprint {
 	pub libc: String,
 	/// `GLIBC_TUNABLES` as the benchmarks inherit it, when set.
 	pub tunables: Option<String>,
-	/// What the CPU identifies as under Valgrind, one line a leaf, then the probe's first two
-	/// [`tsc`] reads, which name how the patched Valgrind pins them.
+	/// What the CPU identifies as under Valgrind, one line a leaf, then two [`tsc`] reads in the
+	/// probe, which name how the patched Valgrind pins them.
 	pub cpu: String,
 	/// What the CPU identifies as natively, read where this was probed, for the features Valgrind hides.
 	/// Not an input: no count depends on it.
@@ -900,6 +900,8 @@ pub fn hidden_cpu_features(host: &str, guest: &str) -> Vec<&'static str> {
 			};
 			has(&host) && !has(&guest)
 		})
+		// Those swole's Valgrind hides on purpose, and code falls back from them to `getrandom`.
+		.filter(|(name, ..)| !matches!(*name, "rdrand" | "rdseed"))
 		.map(|(name, ..)| *name)
 		.collect()
 }

@@ -37,6 +37,10 @@ const USAGE: &str = "usage: swole inspect <benchmark> [<base>] [-- cargo bench a
 pub fn inspect(args: &[String]) -> Result<(), String> {
 	let (query, base, options) = arguments(args)?;
 	disassembler()?;
+	// What `sim` checks first, before a build that a Valgrind without swole's patch would waste.
+	#[cfg(target_arch = "x86_64")]
+	crate::fingerprint::Fingerprint::probe()?;
+	#[cfg(not(target_arch = "x86_64"))]
 	crate::valgrind_version()?;
 	crate::fits(
 		&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?,

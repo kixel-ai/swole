@@ -1,6 +1,6 @@
 [package]
 name = "cargo-swole"
-description = "Count each benchmark's instructions under stock Valgrind or with perf counters, in parallel, and time them with every counter, paired with a base commit's"
+description = "Count each benchmark's instructions under Valgrind or with perf counters, in parallel, and time them with every counter, paired with a base commit's"
 readme = "../../README.md"
 version.workspace = true
 edition.workspace = true

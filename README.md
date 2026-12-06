@@ -253,7 +253,8 @@ benchmark that only set aws-lc up in its setup still started its count from a he
 every run. Valgrind runs those instructions on the host, so swole's Valgrind carries a
 [patch](https://github.com/kixel-ai/swole/blob/main/nix/valgrind-guest-rdtsc-rdrand.patch) whose
 options every count passes: `--vex-guest-rdtsc=counter` has `rdtsc` and `rdtscp` read a
-per-process counter that each read advances by 1 to 4,096 in a fixed pseudorandom order (moving
+per-process counter (one for all its threads, so exact only as its threads' order is, as a
+[threaded](#what-it-counts) count is already sampled) that each read advances by 1 to 4,096 in a fixed pseudorandom order (moving
 and varying, as code that waits on it or tests its jitter needs; `rdtscp`'s processor ID reads
 as 0), and `--vex-guest-rdrand=no` takes RDRAND and RDSEED out of the guest's CPUID, so code draws
 from `getrandom` above instead, and one that executes either anyway dies of an illegal
@@ -386,7 +387,8 @@ escapes the trace, as it escapes the preload's clock.
 ## CPU features Valgrind hides
 
 Valgrind's CPU lacks features the host's may have: on a recent x86_64 host, ADX, SHA, VAES,
-VPCLMULQDQ, GFNI, and AVX-512. A `sim` run names the ones it hides on stderr as it starts, and
+VPCLMULQDQ, GFNI, and AVX-512. swole's Valgrind also hides RDRAND and RDSEED on
+[purpose](#the-cpus-own-randomness-and-clock), which it leaves out of what follows. A `sim` run names the ones it hides on stderr as it starts, and
 code that picks a path by one, such as an RSA library's ADX multiply, counts its fallback. A
 harness benchmark whose args check one lists natively and not under Valgrind, so `sim` lists
 each harness target under the Valgrind it counts under too, and counts what that lists. A
@@ -406,8 +408,8 @@ tunables, which mask features under the same CPU; so can another preload, whose 
 inside a count and whose seed and clock steer it; so can another simulated cache, and another
 cycle model moves the estimated cycles; so can the rustflags the host gives the build, such as
 `-C target-cpu=native` in `~/.cargo/config.toml`. So each run fingerprints its environment:
-the architecture, every CPUID leaf a probe reads under the same Valgrind and its first two
-`rdtsc` reads, which name the patch's counter, `GLIBC_TUNABLES` as
+the architecture, every CPUID leaf a probe reads under the same Valgrind and two
+`rdtsc` reads in it, which name the patch's counter, `GLIBC_TUNABLES` as
 the benchmarks inherit it, the benchmark processes' mapped libc (by ELF build ID),
 `valgrind --version`, the library directory Valgrind adds to the guest's
 `LD_PRELOAD`, the preload's bytes, the
