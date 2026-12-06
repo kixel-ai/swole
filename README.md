@@ -1262,7 +1262,8 @@ a watched harness leaves no measured window. It prints:
 Valgrind cannot run code paths that need CPU features it lacks, such as AVX-512, and it models
 a fixed cache and branch predictor, so it cannot show what real hardware does. `swole inspect
 --native <benchmark>` does instead: it builds and times the benchmark as `bench` does, on a leased
-core, then samples a second of its timed calls, some 20,000 samples, with precise cycles
+core, then samples a second of its timed calls, some 20,000 samples at 5 GHz (fewer at the coarser
+periods it takes while the kernel throttles it), with precise cycles
 (`cycles:pp`) that Intel's PEBS lands on the instruction that stalled, and prints each function's,
 source line's, and instruction's share of every sample, the three hottest symbols disassembled,
 `global_asm!` code with no line table and shared libraries' among them. Shares move with the
