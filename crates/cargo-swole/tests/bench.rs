@@ -200,6 +200,19 @@ fn times_each_harness_benchmark() {
 	let busy = |name: &str| head(name)["CPUs busy"]["value"].as_f64().unwrap();
 	assert!(busy("slept") < 0.5, "{}", busy("slept"));
 	assert!(busy("unstable[8000]") > busy("slept"), "{}", busy("unstable[8000]"));
+	// A standalone run flags the wait, naming what it waits on where a trace splits it.
+	let findings = row("slept")["findings"]
+		.as_array()
+		.unwrap_or_else(|| panic!("{}", row("slept")))
+		.clone();
+	assert!(
+		findings.iter().any(|finding| matches!(
+			finding["kind"].as_str().unwrap(),
+			"off-cpu" | "blocked" | "runnable" | "futex-wait" | "lock-contention"
+		)),
+		"{findings:?}"
+	);
+	assert!(table.contains("\nFindings to investigate"), "{table}");
 	assert_eq!(report["schema_version"], 1);
 	// A benchmark that declares what each call processes reports how many it processes a second,
 	// from its time.

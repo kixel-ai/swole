@@ -488,6 +488,42 @@ fn counts_allocations_as_a_global_allocator_does() {
 			assert_eq!(profile(name)["realloc_moved_count"], counted[4], "{name}");
 		}
 	}
+	// A standalone run flags where to look: the string's 200 small formatted pieces, and nothing of
+	// a call's net change to the heap, which a returned or a dropped value makes.
+	let kinds = |name: &str| -> Vec<String> {
+		row(name)["findings"]
+			.as_array()
+			.unwrap_or_else(|| panic!("{name}: {}", row(name)))
+			.iter()
+			.map(|finding| finding["kind"].as_str().unwrap().to_owned())
+			.collect()
+	};
+	assert!(
+		kinds("string").iter().any(|kind| kind == "tiny-allocs"),
+		"{}",
+		row("string")
+	);
+	let tiny = row("string")["findings"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|finding| finding["kind"] == "tiny-allocs")
+		.unwrap()
+		.clone();
+	assert_eq!(tiny["evidence"][0]["direction"], "above", "{tiny}");
+	assert!(tiny["impact"].as_f64().unwrap() > 1.0, "{tiny}");
+	for name in ["warmed", "dropped", "grown"] {
+		assert!(
+			kinds(name)
+				.iter()
+				.all(|kind| !matches!(kind.as_str(), "alloc-churn" | "alloc-count" | "tiny-allocs")),
+			"{name}: {:?}",
+			kinds(name)
+		);
+	}
+	let table = String::from_utf8_lossy(&out.stdout);
+	assert!(table.contains("\nFindings to investigate"), "{table}");
+	assert!(table.contains("allocs.rs::string | "), "{table}");
 	// The setup's vector the call regrows keeps only its growth, 64 u64s to 128, and the input
 	// the call drops leaves it holding less than before.
 	assert_eq!(allocs(&side("grown")).0[3], (128 - 64) * 8);

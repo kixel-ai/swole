@@ -422,6 +422,557 @@ pub fn cause(base: &[Measure], head: &[Measure], timed: Option<f64>) -> Option<S
 	(!causes.is_empty()).then(|| causes.into_iter().take(2).collect::<Vec<_>>().join("; "))
 }
 
+/// The thresholds past which a single run flags a measure for investigation: far enough from what
+/// well-behaved code measures that a flag names a real opportunity, each a rule of thumb an agent
+/// can check against the evidence a finding cites.
+mod flag {
+	/// Bytes allocated per byte of the most a call held at once: past it, the call allocates and
+	/// frees the same memory over and over, where a reused buffer or an arena would do.
+	pub const CHURN: f64 = 10.0;
+	/// Allocations per thousand instructions: an allocation and its free cost some 50 to 100
+	/// instructions, so past one the allocator takes a tenth of the call.
+	pub const ALLOCS: f64 = 1.0;
+	/// The share of allocations of 64 bytes or fewer, and the fewest such allocations, past which
+	/// a `SmallVec`, the stack, or an arena would save most of them.
+	pub const TINY: (f64, u64) = (50.0, 100);
+	/// The reallocations that moved their block, past which a capacity reserved up front saves the
+	/// copies.
+	pub const MOVED: u64 = 16;
+	/// Major page faults per call: one every hundred calls is a steady trip to the disk, where a
+	/// run's one cold page-in, spread over its every call, is not.
+	pub const MAJOR_FAULTS: f64 = 0.01;
+	/// Minor page faults per call: steady state faults none, so one a call is memory the call maps
+	/// and unmaps, as glibc does for each allocation over 128 KiB.
+	pub const MINOR_FAULTS: f64 = 1.0;
+	/// TLB misses per thousand instructions.
+	pub const TLB_MPKI: f64 = 1.0;
+	/// Last-level cache misses per thousand instructions, each a trip to memory.
+	pub const LL_MPKI: f64 = 1.0;
+	/// First-level data cache misses per thousand instructions.
+	pub const L1D_MPKI: f64 = 20.0;
+	/// First-level instruction cache misses per thousand instructions.
+	pub const L1I_MPKI: f64 = 5.0;
+	/// The branch miss rate, in percent, and misses per thousand instructions.
+	pub const MISS_RATE: f64 = 5.0;
+	pub const BRANCH_MPKI: f64 = 5.0;
+	/// The kernel's share of the instructions or CPU time, in percent.
+	pub const KERNEL: f64 = 20.0;
+	/// The CPUs busy under which a call waits off the CPU.
+	pub const BUSY: f64 = 0.9;
+	/// Instructions per cycle under which the core stalls more than it retires.
+	pub const IPC: f64 = 1.0;
+	/// The fewest misses a single counted call must take for its misses per thousand instructions to
+	/// flag: one call after one warm-up starts with caches and predictors that hold little of it, so
+	/// a short call's first touches alone put it past every MPKI threshold. Ten thousand last-level
+	/// misses are some 640 KiB the call brings in, worth a look however cold.
+	pub const COLD_MISSES: f64 = 10_000.0;
+	/// The fewest instructions a single counted call must run for its IPC to flag: a cold call's
+	/// first touches cost some million cycles, which ten million instructions outweigh.
+	pub const COLD_INSTRUCTIONS: f64 = 10_000_000.0;
+	/// The share of a benchmark's first-level instruction misses one function must hold to name it.
+	pub const HOT_CODE: f64 = 0.5;
+	/// The impact of a finding with no threshold to be past: a fault that reads the disk, or growth
+	/// that outruns any constant.
+	pub const CATEGORICAL: f64 = 4.0;
+	/// The impact at and past which a finding is high, and medium.
+	pub const HIGH: f64 = 4.0;
+	pub const MEDIUM: f64 = 2.0;
+	/// The most impact a finding has, so one whose bound is zero still ranks.
+	pub const MOST: f64 = 100.0;
+}
+
+/// A measure a finding cites, and the threshold it is past, which `above` it must exceed and
+/// otherwise stay under.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Evidence {
+	pub measure: Measure,
+	pub threshold: Option<(f64, bool)>,
+}
+
+/// One area a single run flags for investigation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Finding {
+	/// What it flags, as a stable kebab-case name.
+	pub kind: &'static str,
+	/// How far past its threshold its evidence is, its conservative bound over the threshold, or
+	/// the reverse for a measure that must stay over it: what findings rank by.
+	pub impact: f64,
+	pub summary: String,
+	pub evidence: Vec<Evidence>,
+}
+
+impl Finding {
+	pub fn severity(&self) -> &'static str {
+		if self.impact >= flag::HIGH {
+			"high"
+		} else if self.impact >= flag::MEDIUM {
+			"medium"
+		} else {
+			"low"
+		}
+	}
+
+	/// The finding as `--report` writes it.
+	pub fn report(&self) -> serde_json::Value {
+		let evidence: Vec<serde_json::Value> = self
+			.evidence
+			.iter()
+			.map(|evidence| {
+				let mut side = crate::metrics::side(std::slice::from_ref(&evidence.measure));
+				let mut entry = side
+					.as_object_mut()
+					.and_then(|side| side.remove(&evidence.measure.name))
+					.unwrap_or_default();
+				entry["measure"] = evidence.measure.name.clone().into();
+				if let Some((threshold, above)) = evidence.threshold {
+					entry["threshold"] = crate::metrics::number(threshold);
+					entry["direction"] = if above { "above" } else { "below" }.into();
+				}
+				entry
+			})
+			.collect();
+		serde_json::json!({
+			"kind": self.kind,
+			"severity": self.severity(),
+			"impact": crate::metrics::number(round(self.impact)),
+			"summary": self.summary,
+			"evidence": evidence,
+		})
+	}
+}
+
+/// `value` to three decimals, which ranks no differently.
+fn round(value: f64) -> f64 {
+	(value * 1000.0).round() / 1000.0
+}
+
+/// What a single run measured of one benchmark, beside its measures.
+#[derive(Default)]
+pub struct Single<'a> {
+	pub measures: &'a [Measure],
+	/// Its allocation pass's size buckets and resize counts.
+	pub profile: Option<&'a crate::heap::Profile>,
+	/// The measures whose sweep grows quadratically at this, its largest size.
+	pub quadratic: &'a [&'static str],
+	/// The function that holds the most of its first-level instruction misses, by sim's profile,
+	/// with its share of them.
+	pub hot_code: Option<(&'a str, f64)>,
+	/// Whether its counts are of one call, as `sim` and `quick` count, rather than many warm ones.
+	pub cold: bool,
+	/// Whether counters every thread inherits counted it, which hold the kernel's work to start and
+	/// stop them.
+	pub inherited: bool,
+}
+
+/// The first of `names` among `single`'s measures, in misses per thousand instructions, that a
+/// counted call took enough misses for, or any of them over many warm calls.
+fn mpki<'a>(single: &Single<'a>, names: &[&str]) -> Option<&'a Measure> {
+	let measure = named(single.measures, names)?;
+	if !single.cold {
+		return Some(measure);
+	}
+	// The misses the ratio divides, the least a sample took: each event's least, summed.
+	let native = NATIVE
+		.iter()
+		.find(|(_, name)| format!("{name}:u") == measure.name)
+		.and_then(|(event, _)| find(single.measures, &format!("{event}:u")));
+	let simulated = SIMULATED
+		.iter()
+		.find(|(_, name)| *name == measure.name)
+		.and_then(|(events, _)| sum(single.measures, events));
+	native
+		.or(simulated)
+		.is_some_and(|misses| misses.least >= flag::COLD_MISSES)
+		.then_some(measure)
+}
+
+/// The kernel's share of `single`'s call past its threshold, the strongest of its CPU time's, which
+/// covers a sample's setup too, and its instructions', unless inherited counters counted them,
+/// which add the kernel's own work to start and stop counting each thread.
+fn kernel(single: &Single<'_>) -> Option<(Evidence, f64)> {
+	let instructions = named(single.measures, &["kernel instruction share"]).filter(|_| !single.inherited);
+	[named(single.measures, &["kernel time share"]), instructions]
+		.into_iter()
+		.flatten()
+		.filter_map(|share| past(share, flag::KERNEL, true))
+		.max_by(|(_, a), (_, b)| a.total_cmp(b))
+}
+
+/// The first of `names` among `measures`, by any unit.
+fn named<'a>(measures: &'a [Measure], names: &[&str]) -> Option<&'a Measure> {
+	names
+		.iter()
+		.find_map(|name| measures.iter().find(|measure| measure.name == *name))
+}
+
+/// `measure` as a finding's evidence past `threshold`, and the impact of it, when its whole spread
+/// is past: over it when `above`, else under it.
+fn past(measure: &Measure, threshold: f64, above: bool) -> Option<(Evidence, f64)> {
+	let span = Span::of(measure);
+	let impact = if above {
+		(span.least > threshold).then(|| span.least / threshold)?
+	} else {
+		(span.most < threshold).then(|| {
+			if span.most > 0.0 {
+				threshold / span.most
+			} else {
+				flag::MOST
+			}
+		})?
+	};
+	let evidence = Evidence {
+		measure: measure.clone(),
+		threshold: Some((threshold, above)),
+	};
+	Some((evidence, impact.min(flag::MOST)))
+}
+
+/// A finding of `kind` when the evidence `found` is past its threshold, its summary from `summary`
+/// given the evidence as shown.
+fn flagged(kind: &'static str, found: Option<(Evidence, f64)>, summary: &dyn Fn(&str) -> String) -> Option<Finding> {
+	let (evidence, impact) = found?;
+	let shown = format!(
+		"{} {}",
+		evidence.measure.name,
+		shown(evidence.measure.value, evidence.measure.unit)
+	);
+	Some(Finding {
+		kind,
+		impact,
+		summary: summary(&shown),
+		evidence: vec![evidence],
+	})
+}
+
+/// Each area a single run of one benchmark flags for investigation, the likeliest payoff first: by
+/// how far past its threshold each one's evidence is, its sampled spread's bound nearest the
+/// threshold, so noise never flags one. A net change to the heap flags nothing: a returned value
+/// the harness drops after the call retains it, and a dropped input frees it, so only growth across
+/// calls would say the call leaks, which one call cannot show.
+pub fn findings(single: &Single<'_>) -> Vec<Finding> {
+	let measures = single.measures;
+	let mut out = Vec::new();
+	let alloc = |name: &str| measures.iter().find(|measure| measure.name == name).map(Span::of);
+
+	// Heap and allocations.
+	let churn = alloc("alloc_bytes")
+		.zip(alloc("peak_live_bytes"))
+		.and_then(|(bytes, peak)| bytes.over(peak, 1.0))
+		.map(|churn| churn.measure("alloc_churn", "bytes/peak byte"));
+	out.extend(flagged(
+		"alloc-churn",
+		churn.as_ref().and_then(|churn| past(churn, flag::CHURN, true)),
+		&|shown| format!("allocates many times what it holds at once ({shown}): reuse a buffer or an arena"),
+	));
+	let per_thousand = alloc("alloc_count")
+		.zip(find(measures, "instructions").or_else(|| find(measures, "instructions:u")))
+		.and_then(|(count, instructions)| count.over(instructions, 1000.0))
+		.map(|rate| rate.measure("allocations per 1000 instructions", "allocations"));
+	out.extend(flagged(
+		"alloc-count",
+		per_thousand.as_ref().and_then(|rate| past(rate, flag::ALLOCS, true)),
+		&|shown| format!("the allocator takes a large share of the call ({shown}): allocate less often"),
+	));
+	// A sampled profile is one window of several, whose shares the others may not share.
+	if let Some(profile) = single.profile.filter(|profile| !profile.sampled()) {
+		let (tiny, total) = (profile.tiny(), profile.total());
+		if total > 0 && tiny >= flag::TINY.1 {
+			let share = Measure::new(
+				"allocations of 64 bytes or fewer",
+				100.0 * tiny as f64 / total as f64,
+				"%",
+			);
+			out.extend(flagged("tiny-allocs", past(&share, flag::TINY.0, true), &|shown| {
+				format!(
+					"most allocations are tiny ({shown}, {tiny} of {total}): use a SmallVec, the stack, or an arena"
+				)
+			}));
+		}
+		// The interposer counts a move on any resize that changed address, a shrink's too.
+		let moved = Measure::new("realloc moved", profile.moved() as f64, "events");
+		let growth = profile.growth();
+		out.extend(flagged(
+			"realloc-moves",
+			past(&moved, flag::MOVED as f64, true),
+			&|shown| {
+				format!(
+					"resized blocks move and copy their contents ({shown}, {growth} resizes grew): reserve capacity up front, as \
+				 Vec::with_capacity, and shrink less often"
+				)
+			},
+		));
+	}
+
+	// The OS and memory.
+	// Usage covers a sample's setup beside its calls, so a fault may be either's.
+	if let Some((evidence, _)) =
+		named(measures, &["major faults"]).and_then(|major| past(major, flag::MAJOR_FAULTS, true))
+	{
+		out.push(Finding {
+			kind: "major-faults",
+			impact: flag::CATEGORICAL,
+			summary: format!(
+				"the call or its setup waits on the disk ({} {} a call): page in or read the input before timing",
+				evidence.measure.name,
+				shown(evidence.measure.value, evidence.measure.unit)
+			),
+			evidence: vec![evidence],
+		});
+	}
+	out.extend(flagged(
+		"minor-faults",
+		named(measures, &["minor faults"]).and_then(|minor| past(minor, flag::MINOR_FAULTS, true)),
+		&|shown| {
+			format!(
+				"the call or its setup maps fresh memory each time ({shown} a call): glibc maps each allocation over 128 \
+				 KiB, so reuse large buffers"
+			)
+		},
+	));
+	for name in ["dTLB MPKI:u", "iTLB MPKI:u"] {
+		let kind = if name.starts_with('d') {
+			"dtlb-misses"
+		} else {
+			"itlb-misses"
+		};
+		out.extend(flagged(
+			kind,
+			mpki(single, &[name]).and_then(|mpki| past(mpki, flag::TLB_MPKI, true)),
+			&|shown| format!("TLB misses ({shown}): touch fewer pages, or back hot data with huge pages"),
+		));
+	}
+
+	// The CPU and its microarchitecture.
+	out.extend(flagged(
+		"ll-misses",
+		mpki(single, &["LLC MPKI:u", "LL MPKI"]).and_then(|mpki| past(mpki, flag::LL_MPKI, true)),
+		&|shown| format!("last-level cache misses go to memory ({shown}): shrink or reorder the data the call touches"),
+	));
+	out.extend(flagged(
+		"l1d-misses",
+		mpki(single, &["L1d MPKI:u", "L1d MPKI"]).and_then(|mpki| past(mpki, flag::L1D_MPKI, true)),
+		&|shown| format!("first-level data cache misses ({shown}): pack hot fields and access memory in order"),
+	));
+	let l1i = mpki(single, &["L1i MPKI:u", "L1i MPKI"]).and_then(|mpki| past(mpki, flag::L1I_MPKI, true));
+	if let Some((evidence, impact)) = &l1i
+		&& let Some((function, share)) = single.hot_code.filter(|&(_, share)| share >= flag::HOT_CODE)
+	{
+		out.push(Finding {
+			kind: "hot-code-bloat",
+			impact: *impact,
+			summary: format!(
+				"{function} holds {:.0}% of the instruction cache misses ({} {}): split its cold paths out, or inline less into it",
+				share * 100.0,
+				evidence.measure.name,
+				shown(evidence.measure.value, evidence.measure.unit)
+			),
+			evidence: vec![
+				evidence.clone(),
+				Evidence {
+					measure: Measure::new("hot code share of I1 misses", share * 100.0, "%"),
+					threshold: Some((flag::HOT_CODE * 100.0, true)),
+				},
+			],
+		});
+	} else {
+		out.extend(flagged("l1i-misses", l1i, &|shown| {
+			format!("instruction cache misses ({shown}): the hot loop's code is too large or too scattered")
+		}));
+	}
+	// A cold call's predictor has learned little, so its miss rate counts only past the misses its
+	// MPKI must take.
+	let enough = !single.cold || mpki(single, &["branch MPKI:u", "branch MPKI"]).is_some();
+	let branches = named(measures, &["branch miss rate:u", "branch miss rate"])
+		.filter(|_| enough)
+		.and_then(|rate| past(rate, flag::MISS_RATE, true))
+		.or_else(|| {
+			mpki(single, &["branch MPKI:u", "branch MPKI"]).and_then(|mpki| past(mpki, flag::BRANCH_MPKI, true))
+		});
+	out.extend(flagged("branch-misses", branches, &|shown| {
+		format!("mispredicted branches ({shown}): make the hot branches predictable or branchless")
+	}));
+	out.extend(flagged("kernel", kernel(single), &|shown| {
+		format!("the kernel runs much of the call ({shown}): batch or avoid its syscalls and faults")
+	}));
+	if let Some((evidence, impact)) = named(measures, &["CPUs busy"]).and_then(|busy| past(busy, flag::BUSY, false)) {
+		let wait = waited(measures);
+		let (kind, why) = match &wait {
+			Some((label, _)) => (*label, format!("it waits on {}", label.replace('-', " "))),
+			None => ("off-cpu", "it waits off the CPU".to_owned()),
+		};
+		let summary = format!(
+			"{why} ({} {}): find what it blocks on",
+			evidence.measure.name,
+			shown(evidence.measure.value, evidence.measure.unit)
+		);
+		let mut cited = vec![evidence];
+		cited.extend(wait.map(|(_, measure)| Evidence {
+			measure: measure.clone(),
+			threshold: None,
+		}));
+		out.push(Finding {
+			kind,
+			impact,
+			summary,
+			evidence: cited,
+		});
+	}
+	// A cold call stalls on its first touches, which only a long one outweighs.
+	let warm = !single.cold
+		|| named(measures, &["instructions:u", "instructions"]).is_some_and(|i| i.value >= flag::COLD_INSTRUCTIONS);
+	if let Some((evidence, impact)) = named(measures, &["IPC:u"])
+		.filter(|_| warm)
+		.and_then(|ipc| past(ipc, flag::IPC, false))
+	{
+		let bucket = bound(measures);
+		let (kind, why) = match &bucket {
+			Some((kind, _)) => (*kind, format!("the core stalls, {}", kind.replace('-', " "))),
+			None => ("low-ipc", "the core stalls more than it retires".to_owned()),
+		};
+		let summary = format!(
+			"{why} ({} {}{})",
+			evidence.measure.name,
+			shown(evidence.measure.value, evidence.measure.unit),
+			bucket.as_ref().map_or(String::new(), |(_, share)| format!(
+				", {} {}",
+				share.name,
+				shown(share.value, share.unit)
+			))
+		);
+		let mut cited = vec![evidence];
+		cited.extend(bucket.map(|(_, share)| Evidence {
+			measure: share.clone(),
+			threshold: None,
+		}));
+		out.push(Finding {
+			kind,
+			impact,
+			summary,
+			evidence: cited,
+		});
+	}
+	for measure in single.quadratic {
+		out.push(Finding {
+			kind: "quadratic-scaling",
+			impact: flag::CATEGORICAL,
+			summary: format!("its {measure} fit O(n²) in its argument: look for a nested loop or a repeated scan"),
+			// The measure at this, the sweep's largest size, by the name the sweep fits it under.
+			evidence: named(
+				measures,
+				match *measure {
+					"instructions" => &["instructions", "instructions:u"],
+					"allocations" => &["alloc_count"],
+					_ => std::slice::from_ref(measure),
+				},
+			)
+			.map(|measure| Evidence {
+				measure: measure.clone(),
+				threshold: None,
+			})
+			.into_iter()
+			.collect(),
+		});
+	}
+	// Stable, so equal impacts keep the order above: the heap first, whose fixes are the most local.
+	out.sort_by(|a, b| b.impact.total_cmp(&a.impact));
+	out
+}
+
+/// The narrowest wait that holds half or more of a call's time off the CPU, as a trace splits it,
+/// named as a finding's kind.
+fn waited(measures: &[Measure]) -> Option<(&'static str, &Measure)> {
+	let value = |name: &str| named(measures, &[name]).map_or(0.0, |measure| measure.value);
+	let off = value("blocked time") + value("runnable time");
+	[
+		("lock-contention", "lock wait time"),
+		("futex-wait", "futex wait time"),
+		("blocked", "blocked time"),
+		("runnable", "runnable time"),
+	]
+	.into_iter()
+	.find_map(|(label, name)| {
+		let measure = named(measures, &[name])?;
+		(off > 0.0 && measure.value >= moved::WAIT * off).then_some((label, measure))
+	})
+}
+
+/// The top-down share that holds the most of a call's slots apart from retiring, named as a
+/// finding's kind, and narrowed to its second level's larger half where the PMU splits it.
+fn bound(measures: &[Measure]) -> Option<(&'static str, &Measure)> {
+	let [_, speculation, frontend, backend] = crate::perf::LEVEL_ONE;
+	let (name, share) = [speculation, frontend, backend]
+		.into_iter()
+		.filter_map(|name| Some((name, named(measures, &[name])?)))
+		.max_by(|(_, a), (_, b)| a.value.total_cmp(&b.value))?;
+	let narrower = |pair: [&'static str; 2], kinds: [&'static str; 2]| {
+		let [a, b] = pair.map(|name| named(measures, &[name]));
+		match (a, b) {
+			(Some(a), Some(b)) if a.value >= b.value => Some((kinds[0], a)),
+			(Some(_), Some(b)) => Some((kinds[1], b)),
+			_ => None,
+		}
+	};
+	let [_, mispredicts, fetch, memory] = crate::perf::LEVEL_TWO;
+	let level_two = if name == backend {
+		narrower(memory, ["memory-bound", "core-bound"])
+	} else if name == speculation {
+		narrower(mispredicts, ["branch-mispredicts", "machine-clears"])
+	} else {
+		narrower(fetch, ["fetch-latency", "fetch-bandwidth"])
+	};
+	level_two.or(Some((
+		match name {
+			n if n == backend => "backend-bound",
+			n if n == speculation => "bad-speculation",
+			_ => "frontend-bound",
+		},
+		share,
+	)))
+}
+
+/// Each benchmark's `findings`, the likeliest first, as a Markdown table: every one of a suite of
+/// at most [`crate::metrics::SMALL`] benchmarks or with `all`, else each one's likeliest alone.
+/// Empty when none has any.
+pub fn table(findings: &std::collections::BTreeMap<String, Vec<Finding>>, all: bool) -> String {
+	use std::fmt::Write as _;
+	let each = if all || findings.len() <= crate::metrics::SMALL {
+		usize::MAX
+	} else {
+		1
+	};
+	let mut rows = String::new();
+	let mut left_out = false;
+	for (name, found) in findings {
+		left_out |= found.len() > each;
+		for finding in found.iter().take(each) {
+			writeln!(
+				rows,
+				"| {} | {} | {} | {} |",
+				name.replace('|', "\\|"),
+				finding.severity(),
+				finding.kind,
+				finding.summary.replace('|', "\\|"),
+			)
+			.expect("a String takes every write");
+		}
+	}
+	if rows.is_empty() {
+		return rows;
+	}
+	let mut out = format!(
+		"\nFindings to investigate, each benchmark's likeliest first; --report writes each with its evidence:\n\n\
+		 | benchmark | severity | kind | finding |\n|---|---|---|---|\n{rows}"
+	);
+	if left_out {
+		writeln!(
+			out,
+			"\nEach benchmark's likeliest finding alone shows: --all-details prints them all."
+		)
+		.expect("a String takes every write");
+	}
+	out
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -736,5 +1287,287 @@ mod tests {
 			"memory-bound (topdown memory bound 20.00% → 30.00%); \
 			 branch mispredicts (topdown branch mispredicts 4.00% → 9.00%)"
 		);
+	}
+
+	/// The kinds a single run with `measures` alone flags, likeliest first.
+	fn kinds(measures: &[Measure]) -> Vec<&'static str> {
+		findings(&Single {
+			measures,
+			..Single::default()
+		})
+		.iter()
+		.map(|finding| finding.kind)
+		.collect()
+	}
+
+	#[test]
+	fn flags_each_measure_past_its_threshold_and_none_short_of_it() {
+		for (name, unit, short, past, kind) in [
+			("LLC MPKI:u", "MPKI", 0.9, 1.5, "ll-misses"),
+			("LL MPKI", "MPKI", 0.9, 1.5, "ll-misses"),
+			("L1d MPKI:u", "MPKI", 19.0, 25.0, "l1d-misses"),
+			("L1i MPKI", "MPKI", 4.0, 6.0, "l1i-misses"),
+			("dTLB MPKI:u", "MPKI", 0.5, 2.0, "dtlb-misses"),
+			("iTLB MPKI:u", "MPKI", 0.5, 2.0, "itlb-misses"),
+			("branch miss rate:u", "%", 4.0, 8.0, "branch-misses"),
+			("branch MPKI", "MPKI", 4.0, 8.0, "branch-misses"),
+			("kernel time share", "%", 10.0, 30.0, "kernel"),
+			("minor faults", "faults", 0.5, 3.0, "minor-faults"),
+			("major faults", "faults", 0.005, 0.05, "major-faults"),
+		] {
+			assert!(kinds(&[Measure::new(name, short, unit)]).is_empty(), "{name} {short}");
+			assert_eq!(kinds(&[Measure::new(name, past, unit)]), [kind], "{name} {past}");
+		}
+		// Under its threshold, for a measure that must stay over it.
+		assert!(kinds(&[Measure::new("CPUs busy", 0.95, "CPUs")]).is_empty());
+		assert_eq!(kinds(&[Measure::new("CPUs busy", 0.5, "CPUs")]), ["off-cpu"]);
+		assert!(kinds(&[Measure::new("IPC:u", 1.5, "instructions/cycle")]).is_empty());
+		assert_eq!(kinds(&[Measure::new("IPC:u", 0.5, "instructions/cycle")]), ["low-ipc"]);
+	}
+
+	#[test]
+	fn a_single_cold_call_flags_misses_only_past_a_floor() {
+		// A call's ratios past each threshold, from `misses` of each kind, the least a sample took
+		// `least`, split across the events each ratio sums.
+		let call = |misses: f64, least: f64| {
+			let half = |name: &str| sampled(name, misses / 2.0, (least / 2.0, misses / 2.0), "events");
+			vec![
+				Measure::new("LL MPKI", 10.0, "MPKI"),
+				Measure::new("branch MPKI", 10.0, "MPKI"),
+				Measure::new("branch miss rate", 20.0, "%"),
+				half("LL read misses"),
+				half("LL write misses"),
+				Measure::new("LL instruction misses", 0.0, "events"),
+				half("conditional mispredicts"),
+				half("indirect mispredicts"),
+			]
+		};
+		let cold = |measures: &[Measure]| {
+			findings(&Single {
+				measures,
+				cold: true,
+				..Single::default()
+			})
+			.into_iter()
+			.map(|finding| finding.kind)
+			.collect::<Vec<_>>()
+		};
+		// A short call's first touches: past each threshold, but some thousand misses.
+		let short = call(1000.0, 1000.0);
+		assert_eq!(kinds(&short), ["ll-misses", "branch-misses"]);
+		assert!(cold(&short).is_empty());
+		// Ten thousand misses or more in every sample flag however cold.
+		assert_eq!(cold(&call(12_000.0, 10_000.0)), ["ll-misses", "branch-misses"]);
+		assert!(cold(&call(12_000.0, 8_000.0)).is_empty());
+		// Without the misses the ratio divides, a cold call flags none.
+		assert!(cold(&short[..3]).is_empty());
+		// A native ratio's own event, in its ring.
+		let native = [
+			Measure::new("LLC MPKI:u", 5.0, "MPKI"),
+			Measure::new("LLC-load-misses:u", 20_000.0, "events"),
+		];
+		assert_eq!(cold(&native), ["ll-misses"]);
+		assert!(cold(&native[..1]).is_empty());
+		// Nor a low IPC, which a short cold call's first touches give it.
+		let stalled = |instructions: f64| {
+			vec![
+				Measure::new("instructions:u", instructions, "events"),
+				Measure::new("IPC:u", 0.5, "instructions/cycle"),
+			]
+		};
+		assert!(cold(&stalled(1_000_000.0)).is_empty());
+		assert_eq!(cold(&stalled(20_000_000.0)), ["low-ipc"]);
+	}
+
+	#[test]
+	fn a_sampled_measure_flags_only_when_its_whole_spread_is_past() {
+		// Above: the least must exceed it.
+		assert!(kinds(&[sampled("LLC MPKI:u", 2.0, (0.8, 3.0), "MPKI")]).is_empty());
+		assert_eq!(kinds(&[sampled("LLC MPKI:u", 2.0, (1.2, 3.0), "MPKI")]), ["ll-misses"]);
+		// Below: the most must stay under it.
+		assert!(kinds(&[sampled("CPUs busy", 0.5, (0.3, 0.95), "CPUs")]).is_empty());
+		assert_eq!(kinds(&[sampled("CPUs busy", 0.5, (0.3, 0.8), "CPUs")]), ["off-cpu"]);
+		assert!(kinds(&[sampled("major faults", 1.0, (0.0, 2.0), "faults")]).is_empty());
+		// The kernel's strongest share past its threshold, of the instructions only where no
+		// inherited counter added its own work to them.
+		let shares = [
+			Measure::new("kernel instruction share", 30.0, "%"),
+			Measure::new("kernel time share", 10.0, "%"),
+		];
+		let cited = |inherited: bool| {
+			findings(&Single {
+				measures: &shares,
+				inherited,
+				..Single::default()
+			})
+			.into_iter()
+			.map(|finding| finding.evidence[0].measure.name.clone())
+			.collect::<Vec<_>>()
+		};
+		assert_eq!(cited(false), ["kernel instruction share"]);
+		assert!(cited(true).is_empty());
+		// The impact is the bound nearest the threshold over it.
+		let found = findings(&Single {
+			measures: &[sampled("LLC MPKI:u", 3.0, (2.0, 5.0), "MPKI")],
+			..Single::default()
+		});
+		assert_eq!(found[0].impact, 2.0);
+		assert_eq!(found[0].severity(), "medium");
+		let report = found[0].report();
+		assert_eq!(report["evidence"][0]["measure"], "LLC MPKI:u");
+		assert_eq!(report["evidence"][0]["lower"], 2);
+		assert_eq!(report["evidence"][0]["threshold"], 1);
+		assert_eq!(report["evidence"][0]["direction"], "above");
+		assert_eq!(report["severity"], "medium");
+	}
+
+	#[test]
+	fn flags_the_heap_from_its_measures_and_profile() {
+		let heap = |count: f64, bytes: f64, peak: f64, retained: f64| {
+			vec![
+				Measure::new("instructions", 100_000.0, "instructions"),
+				Measure::new("alloc_count", count, "allocations"),
+				Measure::new("alloc_bytes", bytes, "bytes"),
+				Measure::new("peak_live_bytes", peak, "bytes"),
+				Measure::new("retained_bytes", retained, "bytes"),
+			]
+		};
+		assert!(kinds(&heap(10.0, 4096.0, 1024.0, 0.0)).is_empty());
+		assert_eq!(kinds(&heap(10.0, 40_960.0, 1024.0, 0.0)), ["alloc-churn"]);
+		assert_eq!(kinds(&heap(1000.0, 4096.0, 1024.0, 0.0)), ["alloc-count"]);
+		// A net change to the heap, either way, flags nothing.
+		assert!(kinds(&heap(10.0, 4096.0, 4096.0, 4096.0)).is_empty());
+		assert!(kinds(&heap(10.0, 0.0, 0.0, -1_000_000.0)).is_empty());
+		let profile = |counts: [u64; 9]| -> crate::heap::Profile {
+			serde_json::from_value(serde_json::json!({ "counts": counts, "sampled": false })).unwrap()
+		};
+		let found = |counts| {
+			let profile = profile(counts);
+			findings(&Single {
+				profile: Some(&profile),
+				..Single::default()
+			})
+			.into_iter()
+			.map(|finding| (finding.kind, finding.summary))
+			.collect::<Vec<_>>()
+		};
+		// Tiny: 64 bytes or fewer, most of a hundred or more.
+		assert!(found([40, 30, 80, 0, 0, 0, 0, 0, 0]).is_empty());
+		assert!(found([40, 50, 10, 0, 0, 0, 0, 0, 0]).is_empty());
+		let tiny = found([100, 50, 10, 0, 0, 0, 0, 0, 0]);
+		assert_eq!(tiny[0].0, "tiny-allocs");
+		assert!(tiny[0].1.contains("150 of 160"), "{tiny:?}");
+		let moved = found([0, 0, 0, 0, 0, 0, 0, 40, 20]);
+		assert_eq!(moved[0].0, "realloc-moves");
+		assert!(moved[0].1.contains("realloc moved 20, 40 resizes grew"), "{moved:?}");
+		assert!(found([0, 0, 0, 0, 0, 0, 0, 40, 16]).is_empty());
+		// One window of several says nothing of the others' shares.
+		let sampled: crate::heap::Profile =
+			serde_json::from_value(serde_json::json!({ "counts": [100, 50, 10, 0, 0, 0, 0, 40, 20], "sampled": true }))
+				.unwrap();
+		assert!(
+			findings(&Single {
+				profile: Some(&sampled),
+				..Single::default()
+			})
+			.is_empty()
+		);
+	}
+
+	#[test]
+	fn names_what_a_call_waits_on_and_where_the_core_stalls() {
+		let busy = Measure::new("CPUs busy", 0.4, "CPUs");
+		let waits = |futex: f64, lock: f64| {
+			vec![
+				busy.clone(),
+				Measure::new("blocked time", 1000.0, "ns"),
+				Measure::new("runnable time", 0.0, "ns"),
+				Measure::new("futex wait time", futex, "ns"),
+				Measure::new("lock wait time", lock, "ns"),
+			]
+		};
+		assert_eq!(kinds(&waits(900.0, 800.0)), ["lock-contention"]);
+		assert_eq!(kinds(&waits(900.0, 10.0)), ["futex-wait"]);
+		assert_eq!(kinds(&waits(100.0, 10.0)), ["blocked"]);
+		let stalled = |backend: f64, memory: Option<f64>| {
+			let mut measures = vec![
+				Measure::new("IPC:u", 0.4, "instructions/cycle"),
+				Measure::new("topdown retiring", 20.0, "%"),
+				Measure::new("topdown bad speculation", 10.0, "%"),
+				Measure::new("topdown frontend bound", 30.0, "%"),
+				Measure::new("topdown backend bound", backend, "%"),
+			];
+			if let Some(memory) = memory {
+				measures.push(Measure::new("topdown memory bound", memory, "%"));
+				measures.push(Measure::new("topdown core bound", backend - memory, "%"));
+			}
+			measures
+		};
+		assert_eq!(kinds(&stalled(40.0, Some(30.0))), ["memory-bound"]);
+		assert_eq!(kinds(&stalled(40.0, Some(10.0))), ["core-bound"]);
+		assert_eq!(kinds(&stalled(40.0, None)), ["backend-bound"]);
+		assert_eq!(kinds(&stalled(20.0, None)), ["frontend-bound"]);
+		// A core that retires well flags no stall, whatever its breakdown.
+		let mut retiring = stalled(40.0, Some(30.0));
+		retiring[0].value = 2.5;
+		assert!(kinds(&retiring).is_empty());
+	}
+
+	#[test]
+	fn names_hot_code_and_quadratic_growth_and_ranks_by_impact() {
+		let measures = [
+			Measure::new("L1i MPKI", 10.0, "MPKI"),
+			Measure::new("LL MPKI", 1.5, "MPKI"),
+			Measure::new("L1d MPKI", 60.0, "MPKI"),
+		];
+		let found = |hot_code, quadratic: &[&'static str]| {
+			findings(&Single {
+				measures: &measures,
+				quadratic,
+				hot_code,
+				..Single::default()
+			})
+		};
+		let kinds = |found: Vec<Finding>| found.into_iter().map(|finding| finding.kind).collect::<Vec<_>>();
+		// L1d 3x, L1i 2x, LL 1.5x past their thresholds.
+		assert_eq!(kinds(found(None, &[])), ["l1d-misses", "l1i-misses", "ll-misses"]);
+		assert_eq!(
+			kinds(found(Some(("codec::decode", 0.3)), &[])),
+			["l1d-misses", "l1i-misses", "ll-misses"]
+		);
+		let hot = found(Some(("codec::decode", 0.8)), &["instructions"]);
+		assert_eq!(
+			kinds(hot.clone()),
+			["quadratic-scaling", "l1d-misses", "hot-code-bloat", "ll-misses"]
+		);
+		assert!(
+			hot[2].summary.starts_with("codec::decode holds 80%"),
+			"{}",
+			hot[2].summary
+		);
+		assert_eq!(hot[0].severity(), "high");
+		assert_eq!(hot[3].severity(), "low");
+	}
+
+	#[test]
+	fn tables_each_benchmarks_findings_or_its_likeliest_in_a_large_suite() {
+		let finding = |kind| Finding {
+			kind,
+			impact: 2.0,
+			summary: "a | b".to_owned(),
+			evidence: Vec::new(),
+		};
+		let small = std::collections::BTreeMap::from([("a".to_owned(), vec![finding("kernel"), finding("ll-misses")])]);
+		let table = table(&small, false);
+		assert!(table.contains("| a | medium | kernel | a \\| b |\n"), "{table}");
+		assert!(table.contains("| a | medium | ll-misses |"), "{table}");
+		let large: std::collections::BTreeMap<String, Vec<Finding>> = (0..=crate::metrics::SMALL)
+			.map(|i| (format!("b{i}"), vec![finding("kernel"), finding("ll-misses")]))
+			.collect();
+		let table = super::table(&large, false);
+		assert!(!table.contains("ll-misses"), "{table}");
+		assert!(table.contains("--all-details prints them all"), "{table}");
+		assert!(super::table(&large, true).contains("ll-misses"));
+		assert!(super::table(&std::collections::BTreeMap::new(), false).is_empty());
 	}
 }
