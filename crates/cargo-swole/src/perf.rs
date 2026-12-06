@@ -1920,7 +1920,7 @@ fn readable(event: &Event, pmu: &Pmu) -> Result<(), String> {
 
 /// Pins the calling thread to `cpus`.
 #[cfg(target_os = "linux")]
-fn pin(cpus: &[usize]) -> std::io::Result<()> {
+pub(crate) fn pin(cpus: &[usize]) -> std::io::Result<()> {
 	set_affinity(&mask(cpus))
 }
 

@@ -494,6 +494,12 @@ mod tests {
 		assert!(derive(&measures, false).iter().all(|m| m.name != "estimated clock:u"));
 		let referenced = [&measures[..], &[Measure::new("cycles/ref-cycles:u", 1.1, "ratio")]].concat();
 		assert!(derive(&referenced, true).iter().all(|m| m.name != "estimated clock:u"));
+		// User time that spans zero may be none at all, so no clock is estimated over it.
+		let sub_tick = [
+			Measure::new("cycles:u", 1000.0, "events"),
+			sampled("user time", 100.0, (0.0, 250.0), "ns"),
+		];
+		assert!(derive(&sub_tick, true).iter().all(|m| m.name != "estimated clock:u"));
 		// Nothing to divide by, nothing derived.
 		assert!(derive(&[Measure::new("instructions:u", 0.0, "events")], true).is_empty());
 	}
