@@ -353,6 +353,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		);
 	}
 	let work = work(Path::new("."))?;
+	let staged = crate::Staged::new(&work.join("exe"));
 	let spawn = |side: Which, job: &Job, cpus: Option<&[usize]>, dir: &Path| {
 		let artifact = loaded.as_ref().filter(|_| matches!(side, Which::Base));
 		let process = Process::spawn(job, cpus, preload.as_deref(), dir).inspect_err(|_| {
@@ -626,6 +627,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 							library: heap,
 							padded: false,
 							valgrind: false,
+							staged: &staged,
 							cpus: cpus.as_deref().or(perf.map(|perf| &perf.pmu.cpus[..])),
 						},
 						declared[i],
