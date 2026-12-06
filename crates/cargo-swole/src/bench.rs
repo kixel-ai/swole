@@ -177,7 +177,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		eprintln!(
 			"swole: sampling {which} with {} by {}, every {} cycles, or {} while the kernel throttles it, for {what}",
 			perf::Sampling::NAME,
-			sampling.by,
+			sampling.sampler.name(),
 			perf::PERIODS[0],
 			perf::PERIODS[1..]
 				.iter()
@@ -989,10 +989,10 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		findings(&times, head_details, &alloc_profiles[1], &head_timed, &every)
 	};
 	if let Some(sampling) = &sampling {
-		print!("{}", crate::profile::table(&profiles, pick.names(), sampling));
+		print!("{}", crate::profile::table(&profiles, pick.names(), sampling.sampler));
 		print!(
 			"{}",
-			crate::profile::hottest(&hot, times.len(), options.all_details, sampling)
+			crate::profile::hottest(&hot, times.len(), options.all_details, sampling.sampler)
 		);
 	}
 	print!("{}", crate::diagnose::table(&findings, options.all_details));
@@ -1255,8 +1255,7 @@ impl From<String> for Failure {
 
 /// Runs `attempt` at each of `perf::PERIODS` from the `at`th on, coarser while the kernel
 /// throttles its sampling, leaving `at` at the period that took: what it found there. Fails closed
-/// when even the coarsest is throttled, since a profile missing the throttled stretches would let
-/// the other functions claim their cycles.
+/// when even the coarsest is throttled, since omitting the throttled stretches skews function shares.
 fn backoff<T>(at: &mut usize, mut attempt: impl FnMut(u64) -> Result<T, Failure>) -> Result<T, String> {
 	loop {
 		match attempt(perf::PERIODS[*at]) {
@@ -1333,7 +1332,8 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, Failure> {
 		let executable = std::fs::canonicalize(command.get_program()).ok();
 		let armed = crate::profile::arm(&mut command, how.sampling, how.cpus)?;
 		let mut process = Process::start(&job.label, command, dir)?;
-		let mut rings = armed.rings(process.child.id())?;
+		let sampler = how.sampling.sampler;
+		let mut rings = armed.rings(process.child.id(), sampler)?;
 		let Some(window) = process.profiles.take() else {
 			let failure = profiled_nothing(&job.label, &process.dir);
 			process.finish()?;
@@ -1354,7 +1354,7 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, Failure> {
 		let warm = rings.times()?;
 		let started = Instant::now();
 		let mut calls = 0;
-		let mut samples = crate::profile::Samples::default();
+		let mut samples = crate::profile::Samples::new(sampler);
 		while timed(calls, how.call) < PROFILED && started.elapsed() < PROFILE_WALL {
 			let (sample, taken) = rings.during(|| process.sample(how.iterations))?;
 			sample?;
@@ -1370,17 +1370,17 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, Failure> {
 			Some(share) if share < 1.0 => {
 				return Err(Failure::Other(format!(
 					"{}: the PMU sampled it for only {:.1}% of the time its sampling was on, as when another perf \
-					 event holds {}, so its profile misses cycles",
+					 event holds {}, so its profile is incomplete",
 					job.label,
 					share * 100.0,
-					how.sampling.by
+					sampler.name()
 				)));
 			}
 			Some(_) => {}
 			None => return Err(Failure::Other(format!("{}: its sampling never started", job.label))),
 		}
-		// A sample missed is cycles no function holds, and the rest would claim them. A throttled
-		// one may take at a coarser period, whose interrupts come slower.
+		// A missed sample skews the shares toward the functions still represented. A throttled
+		// profile can retry with a coarser period, whose interrupts come slower.
 		let failure = if samples.throttled > 0 {
 			Failure::Throttled
 		} else {
@@ -1389,7 +1389,7 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, Failure> {
 		if samples.lost > 0 || samples.throttled > 0 {
 			return Err(failure(format!(
 				"{}: the kernel dropped {} samples and stopped sampling {} times while profiling it, so its profile \
-				 misses cycles: its interrupts took too long, as kernel.perf_event_max_sample_rate shows",
+				 is incomplete: its interrupts took too long, as kernel.perf_event_max_sample_rate shows",
 				job.label, samples.lost, samples.throttled
 			)));
 		}
@@ -1397,7 +1397,7 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, Failure> {
 		// later room to say it dropped.
 		if samples.filled > 0 {
 			return Err(Failure::Other(format!(
-				"{}: a sample of {} calls filled a CPU's ring buffer faster than swole read it while profiling it, so its profile may miss cycles",
+				"{}: a sample of {} calls filled a CPU's ring buffer faster than swole read it while profiling it, so its profile may be incomplete",
 				job.label, how.iterations
 			)));
 		}

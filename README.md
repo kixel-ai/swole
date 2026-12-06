@@ -929,15 +929,16 @@ support names its benchmarks' files with `\`, which `bench` pairs and `--benchma
 ### Functions
 
 When a paired benchmark's time changes, its interval leaving out no change, `swole bench <base>`
-compares each side's sampled CPU cycles by function: a threaded benchmark can finish sooner on
-more cycles, so the functions it names are where its cycles moved, not always its time. On the CPUs its times took, it runs each side once more, in a
-timed process of its own, over a quarter second of calls, sampling `cycles:pp`: precise cycles,
-which the kernel takes with AMD's IBS op or Intel's PEBS, every 250,007 cycles, some 20,000
-times a second. Intel's samples land on the instruction its cycles end on; AMD's land on the op
-IBS tagged as it dispatched, which tracks the op mix more than where a stall's cycles go
-([#196](https://github.com/kixel-ai/swole/issues/196)). It samples each of those CPUs
-whole and keeps the process's samples alone, since an event each thread inherited would start its
-period afresh with every thread and miss a worker that lives shorter than one. The harness starts
+compares each side's function profile. On the CPUs it timed, it runs each side once more in a
+timed process of its own over a quarter second of calls, sampling `cycles:pp` at an initial period
+of 250,007. Intel PEBS reports sampled CPU cycles, using each sample's period as its weight.
+AMD IBS reports dispatch samples, with one count for each tagged op. The AMD shares follow
+the op mix across calls. In the audit a cheap caller received about 87% of the samples while
+a DRAM load in its callee dominated the runtime.
+[AMD attribution audit](docs/native-inspect.md#cross-function-attribution-in-bench)
+
+swole samples each of those CPUs whole and keeps the process's samples alone, since an event each
+thread inherited would start its period afresh and miss a worker that lives shorter than one. The harness starts
 the sampling as its clock starts and stops it as the clock stops, so setup, steps, and inputs
 built between calls stay out of a profile as they stay out of a time, and neither the times nor
 the counters share a process with it. swole resolves each sample's instruction pointer against
@@ -946,25 +947,28 @@ benchmarks with (rustc's `-Cdebuginfo=limited -Cstrip=none`, after its Cargo pro
 which leave both the code it times and what Cargo tells build scripts as they are), and names the
 innermost function inlined there that is not Rust's standard library's, whose generic helpers
 count as the code that called them; a sample in the kernel counts as `[kernel]`. A table under
-the measures prints the three to five functions whose sampled self cycles a call (`~`), on every
-thread, moved the benchmark's cycles most its way, past three only until they explain the
-majority of that change, and `--report` writes every function of each side under the
-benchmark's `functions`. A profile whose sampling the kernel stopped for a while, since its
-interrupts came faster than `kernel.perf_event_max_sample_rate` allows, runs again at about twice
-the period, then four times it, which the run's later profiles start from, and a paired side runs
-again at the coarser period the other ended at, so both sides compare at one resolution. A sample the kernel dropped, a stretch it stopped sampling
-even at the coarsest period, or a ring buffer that filled fails the run where the final verdict flags the change, since the other
-functions would claim its cycles; elsewhere the benchmark names no functions, and says why. A benchmark
-that times itself names no functions, since its calls may hold work its time leaves out, nor does
-one whose two sides' clocks bracket unlike windows, such as a sample's calls in one and each call
-alone in the other.
+the measures prints the three to five functions whose sampled self cost per call (`~`), on every
+thread, moved most in the same direction as the profile's total, past three only until they
+explain the majority of that change. `--report` writes every function of each side under the
+benchmark's `functions`. Each function's `value` is per call in the profile's `unit`, `cycles`
+for PEBS and `samples` for IBS. If the kernel throttles sampling because interrupts arrive faster
+than `kernel.perf_event_max_sample_rate` allows, the profile retries at about twice the initial
+period, then four times it. Later profiles start at the coarser period. In a pair, whichever side
+used a finer period reruns at the coarser one so both sides compare at one resolution. A coarser
+period can lower AMD dispatch samples per call even when the benchmark does the same work.
+Use the paired comparison for per-call deltas, since separate runs can settle on different
+periods. A sample the kernel dropped, throttling at the coarsest period, or a full ring buffer
+fails the run where the final verdict flags the change. Elsewhere the benchmark names no
+functions and says why. A benchmark that times itself names no functions, since its calls may
+hold work its time leaves out, nor does one whose two sides' clocks bracket unlike windows,
+such as a sample's calls in one and each call alone in the other.
 
 `swole bench` without a base profiles every benchmark the same way, after timing and counting
-it, and prints each one's hottest functions by sampled self cycles a call, with their share of
-the benchmark's sampled cycles, in the table shape standalone `sim` triages with: up to three
+it, and prints each one's hottest functions by sampled self cost per call, with their share of
+the profile total, in the table shape standalone `sim` triages with: up to three
 each in a suite of at most 10 benchmarks or with `--all-details`, else each one's hottest alone.
 A benchmark timed a call at a time shows no `[kernel]` row, since the syscalls that start and stop
-its sampling around each call put cycles of their own there. `--report` writes every function
+its sampling around each call put samples of their own there. `--report` writes every function
 under the benchmark's `functions.head`, in the paired shape. A profile that misses samples fails
 the run, as does one the PMU sampled for less than all the time its sampling was on, as when
 another perf event holds IBS or PEBS; one whose calls ran too few cycles to take any, as calls
@@ -1447,7 +1451,7 @@ allocations' per byte or item beside it, such as `estimated cycles/byte` or `ins
 and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchmark that times itself, whose returned time is not wall clock:
 
 ```json
-{"schema_version":1,"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"base":"<the base's full commit ID>",
+{"schema_version":2,"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"base":"<the base's full commit ID>",
  "benchmarks":{"benches/varint.rs::encode[300]":{
    "base":{"time":{"value":20.3,"unit":"ns"},"instructions:u":{"value":81.0,"unit":"events"},"user time":{"value":20.1,"unit":"ns"}},
    "head":{"time":{"value":19.2,"unit":"ns"},"instructions:u":{"value":77.0,"unit":"events"},"user time":{"value":19.0,"unit":"ns"}},
@@ -1466,9 +1470,11 @@ A `sim` report also holds `hidden_cpu_features`, the host's CPU features Valgrin
 `skipped_by_valgrind`, the benchmarks either side lists natively alone, as
 [CPU features Valgrind hides](#cpu-features-valgrind-hides) says.
 
-`schema_version` is 1, and moves only when a field it holds changes meaning or goes away: a
-reader that knows its version reads every field it knows the same way, and ignores one it does
-not, which a new measure or field may add without moving it.
+`schema_version` is 2 for `bench` and 1 for `quick` and `sim`. In `bench` v2, AMD IBS
+function profile values are dispatch samples per call. In `bench` v1, they were scaled
+by the sampling period and labeled cycles. Read the version and the profile's `unit` when
+comparing reports. A version moves when an existing field changes meaning or goes away.
+New fields can be ignored by readers of the same version.
 
 A benchmark's name is the one its hooks dump, which for CodSpeed's crates is the file
 relative to the repository, then its group, function, and parameter: the same name CodSpeed

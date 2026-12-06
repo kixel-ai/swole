@@ -388,7 +388,10 @@ fn bench_counters(host: &perf::Host, exe: &Executable) -> [Check; 3] {
 			.fix(privilege(host, exe, 1))
 	};
 	let sampling = match &perf.sampling {
-		Ok(by) => sampling.found(State::Available, format!("{} by {}", perf::Sampling::NAME, by.by)),
+		Ok(found) => sampling.found(
+			State::Available,
+			format!("{} by {}", perf::Sampling::NAME, found.sampler.name()),
+		),
 		Err(why) if grants(host, 0) => sampling.found(State::Unsupported, why.clone()),
 		Err(why) => sampling.found(State::Denied, why.clone()).fix(privilege(host, exe, 0)),
 	};
