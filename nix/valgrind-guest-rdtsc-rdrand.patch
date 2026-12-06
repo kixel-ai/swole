@@ -1,0 +1,168 @@
+diff --git a/VEX/priv/guest_amd64_helpers.c b/VEX/priv/guest_amd64_helpers.c
+index 69446a4..c652852 100644
+--- a/VEX/priv/guest_amd64_helpers.c
++++ b/VEX/priv/guest_amd64_helpers.c
+@@ -3863,11 +3863,30 @@ ULong amd64g_calculate_pclmul(ULong a, ULong b, ULong which)
+ }
+ 
+ 
++/* What --vex-guest-rdtsc=counter reads: a per-process count that each
++   read advances by 1 to 4096, the low 12 bits of SplitMix64's next output
++   from a fixed seed. */
++static ULong amd64g_counter_tsc_reads = 0;
++static ULong amd64g_counter_tsc = 0;
++
++static ULong amd64g_next_counter_tsc ( void )
++{
++   ULong z = 0x7473635f636f756eULL
++             + (++amd64g_counter_tsc_reads) * 0x9E3779B97F4A7C15ULL;
++   z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
++   z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
++   z ^= z >> 31;
++   amd64g_counter_tsc += 1 + (z & 0xFFF);
++   return amd64g_counter_tsc;
++}
++
+ /* CALLED FROM GENERATED CODE */
+ /* DIRTY HELPER (non-referentially-transparent) */
+ /* Horrible hack.  On non-amd64 platforms, return 1. */
+ ULong amd64g_dirtyhelper_RDTSC ( void )
+ {
++   if (vex_control.guest_rdtsc_counter)
++      return amd64g_next_counter_tsc();
+ #  if defined(__x86_64__)
+    UInt  eax, edx;
+    __asm__ __volatile__("rdtsc" : "=a" (eax), "=d" (edx));
+@@ -3886,6 +3905,13 @@ ULong amd64g_dirtyhelper_RDTSC ( void )
+    on amd64. */
+ void amd64g_dirtyhelper_RDTSCP ( VexGuestAMD64State* st )
+ {
++   if (vex_control.guest_rdtsc_counter) {
++      ULong tsc = amd64g_next_counter_tsc();
++      st->guest_RAX = tsc & 0xFFFFFFFFULL;
++      st->guest_RCX = 0;
++      st->guest_RDX = tsc >> 32;
++      return;
++   }
+ #  if defined(__x86_64__)
+    UInt eax, ecx, edx;
+    __asm__ __volatile__("rdtscp" : "=a" (eax), "=d" (edx), "=c" (ecx));
+diff --git a/VEX/priv/guest_amd64_toIR.c b/VEX/priv/guest_amd64_toIR.c
+index c30bd17..16a6005 100644
+--- a/VEX/priv/guest_amd64_toIR.c
++++ b/VEX/priv/guest_amd64_toIR.c
+@@ -21958,8 +21958,10 @@ Long dis_ESC_0F (
+       if (fAddr == &amd64g_dirtyhelper_CPUID_avx2
+           || fAddr == &amd64g_dirtyhelper_CPUID_avx_and_cx16) {
+          Bool hasF16C   = (archinfo->hwcaps & VEX_HWCAPS_AMD64_F16C) != 0;
+-         Bool hasRDRAND = (archinfo->hwcaps & VEX_HWCAPS_AMD64_RDRAND) != 0;
+-         Bool hasRDSEED = (archinfo->hwcaps & VEX_HWCAPS_AMD64_RDSEED) != 0;
++         Bool hasRDRAND = (archinfo->hwcaps & VEX_HWCAPS_AMD64_RDRAND) != 0
++                          && vex_control.guest_rdrand;
++         Bool hasRDSEED = (archinfo->hwcaps & VEX_HWCAPS_AMD64_RDSEED) != 0
++                          && vex_control.guest_rdrand;
+          args = mkIRExprVec_4(IRExpr_GSPTR(),
+                               mkIRExpr_HWord(hasF16C ? 1 : 0),
+                               mkIRExpr_HWord(hasRDRAND ? 1 : 0),
+@@ -22341,6 +22343,7 @@ Long dis_ESC_0F (
+       int insn = gregLO3ofRM(modrm);
+       if (((insn == 6 && (archinfo->hwcaps & VEX_HWCAPS_AMD64_RDRAND))
+            || (insn == 7 && (archinfo->hwcaps & VEX_HWCAPS_AMD64_RDSEED)))
++          && vex_control.guest_rdrand
+           && epartIsReg(modrm) && haveNoF2noF3(pfx)
+           && (sz == 8 || sz == 4 || sz == 2)) {
+ 
+diff --git a/VEX/priv/main_main.c b/VEX/priv/main_main.c
+index 5e3cb7a..c38a44d 100644
+--- a/VEX/priv/main_main.c
++++ b/VEX/priv/main_main.c
+@@ -203,6 +203,8 @@ void LibVEX_default_VexControl ( /*OUT*/ VexControl* vcon )
+    vcon->iropt_unroll_thresh            = 120;
+    vcon->guest_max_insns                = 60;
+    vcon->guest_chase                    = True;
++   vcon->guest_rdtsc_counter            = False;
++   vcon->guest_rdrand                   = True;
+    vcon->regalloc_version               = 3;
+    vcon->iropt_fold_expr                = True;
+ }
+@@ -246,6 +248,9 @@ void LibVEX_Init (
+    vassert(vcon->guest_max_insns >= 1);
+    vassert(vcon->guest_max_insns <= 100);
+    vassert(vcon->guest_chase == False || vcon->guest_chase == True);
++   vassert(vcon->guest_rdtsc_counter == False
++           || vcon->guest_rdtsc_counter == True);
++   vassert(vcon->guest_rdrand == False || vcon->guest_rdrand == True);
+    vassert(vcon->regalloc_version == 2 || vcon->regalloc_version == 3);
+ 
+    /* Check that Vex has been built with sizes of basic types as
+diff --git a/VEX/pub/libvex.h b/VEX/pub/libvex.h
+index c7de627..130d3a9 100644
+--- a/VEX/pub/libvex.h
++++ b/VEX/pub/libvex.h
+@@ -548,6 +548,21 @@ typedef
+          improves performance a bit, and also is important for avoiding certain
+          kinds of false positives in Memcheck.  Default=True.  */
+       Bool guest_chase;
++      /* What the guest's RDTSC and RDTSCP read (amd64 guests).  False
++         (default): the host's time stamp counter.  True: a per-process
++         counter that each read advances by a pseudo-random step of 1 to
++         4096 from a fixed seed, so a guest that times itself, or draws
++         entropy from timing jitter, runs the same way every time, while
++         one that waits for the counter to pass a value, or tests its
++         deltas for variation, still sees it move and vary.  RDTSCP's
++         TSC_AUX reads as 0. */
++      Bool guest_rdtsc_counter;
++      /* Whether the guest's CPUID offers RDRAND and RDSEED where the host
++         has them (amd64 guests).  Default=True.  When False, CPUID clears
++         both bits and both instructions decode as undefined, so a guest
++         takes its randomness from the kernel, where a tool can intercept
++         it. */
++      Bool guest_rdrand;
+       /* Register allocator version. Allowed values are:
+          - '2': previous, good and slow implementation.
+          - '3': current, faster implementation; perhaps producing slightly worse
+diff --git a/coregrind/m_main.c b/coregrind/m_main.c
+index 9a6bf04..febaa76 100644
+--- a/coregrind/m_main.c
++++ b/coregrind/m_main.c
+@@ -301,6 +301,11 @@ static void usage_NORETURN ( int need_help )
+ "    --vex-iropt-fold-expr=no|yes           [yes]\n"
+ "    --vex-guest-max-insns=<1..100>         [50]\n"
+ "    --vex-guest-chase=no|yes               [yes]\n"
++"    --vex-guest-rdtsc=host|counter         [host]\n"
++"        what RDTSC and RDTSCP read: the host's time stamp counter, or a\n"
++"        per-process counter advancing by fixed pseudo-random steps\n"
++"    --vex-guest-rdrand=no|yes              [yes]\n"
++"        offer RDRAND and RDSEED in the guest's CPUID where the host has them\n"
+ "    Precise exception control.  Possible values for 'mode' are as follows\n"
+ "      and specify the minimum set of registers guaranteed to be correct\n"
+ "      immediately prior to memory access instructions:\n"
+@@ -811,6 +816,12 @@ static void process_option (Clo_Mode mode,
+                        VG_(clo_vex_control).guest_max_insns, 1, 100) {}
+    else if VG_BOOL_CLO(arg, "--vex-guest-chase",
+                        VG_(clo_vex_control).guest_chase) {}
++   else if VG_XACT_CLO(arg, "--vex-guest-rdtsc=host",
++                       VG_(clo_vex_control).guest_rdtsc_counter, False) {}
++   else if VG_XACT_CLO(arg, "--vex-guest-rdtsc=counter",
++                       VG_(clo_vex_control).guest_rdtsc_counter, True) {}
++   else if VG_BOOL_CLO(arg, "--vex-guest-rdrand",
++                       VG_(clo_vex_control).guest_rdrand) {}
+ 
+    else if VG_INT_CLO(arg, "--log-fd", pos->tmp_log_fd) {
+       pos->log_to = VgLogTo_Fd;
+diff --git a/none/tests/cmdline2.stdout.exp b/none/tests/cmdline2.stdout.exp
+index 7490a57..3cbf7da 100644
+--- a/none/tests/cmdline2.stdout.exp
++++ b/none/tests/cmdline2.stdout.exp
+@@ -211,6 +211,11 @@ usage: valgrind [options] prog-and-args
+     --vex-iropt-fold-expr=no|yes           [yes]
+     --vex-guest-max-insns=<1..100>         [50]
+     --vex-guest-chase=no|yes               [yes]
++    --vex-guest-rdtsc=host|counter         [host]
++        what RDTSC and RDTSCP read: the host's time stamp counter, or a
++        per-process counter advancing by fixed pseudo-random steps
++    --vex-guest-rdrand=no|yes              [yes]
++        offer RDRAND and RDSEED in the guest's CPUID where the host has them
+     Precise exception control.  Possible values for 'mode' are as follows
+       and specify the minimum set of registers guaranteed to be correct
+       immediately prior to memory access instructions:

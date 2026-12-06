@@ -5,7 +5,8 @@ writes the measures as Kixel Quest's `metrics.json`, or compares a base commit w
 tree:
 
 - `swole sim`, what gates a merge, counts its instructions and [simulates](#simulated-cycles) its caches and
-  branches under stock Valgrind, one Valgrind process a job, in
+  branches under Valgrind, [patched](#the-cpus-own-randomness-and-clock) to pin the guest's time stamp
+  counter and hide its random number instructions, one Valgrind process a job, in
   parallel across the host's cores, the same on any x86_64 Linux host that shares its
   [fingerprint](#fingerprints): hosted CI, a self-hosted runner, or an agent's own, with no
   third-party service in the loop. It replaces CodSpeed's runner over the benchmarks as they are
@@ -41,8 +42,9 @@ nix run github:kixel-ai/swole -- sim --out metrics.json
 Use a runner and harness from the same release: the runner refuses a harness whose crate
 version differs from its own, and `cargo install --locked cargo-swole@<version>` pins one. A Git
 or Nix build of a revision pairs with the harness at that same revision, since two revisions
-sharing a version pass the check. Outside Nix, put Valgrind 3.20 or later on `PATH`
-for `sim` and `inspect`, and `objdump` for `inspect`.
+sharing a version pass the check. Outside Nix, put Valgrind 3.27.1 built with swole's
+[patch](https://github.com/kixel-ai/swole/blob/main/nix/valgrind-guest-rdtsc-rdrand.patch) on `PATH`
+for `sim` and `inspect` (both refuse a Valgrind without it), and `objdump` for `inspect`.
 
 The commands below show usage with swole harness targets. CodSpeed targets execute their
 benchmarks during discovery, including `swole list`. Run `swole --help` for the installed
@@ -243,6 +245,21 @@ environment drops `LD_PRELOAD`. A process that reaches the kernel without glibc,
 runtime does, reads the host's randomness and clock for what it does so. Load still decides
 whether a real timeout or I/O comes first, so a benchmark that races them can still move.
 
+### The CPU's own randomness and clock
+
+Some code reads the hardware directly, with no call to intercept: aws-lc's jitter entropy times
+itself with `rdtsc` and loops by what it reads, and reads `rdrand` where the CPU offers it, so a
+benchmark that only set aws-lc up in its setup still started its count from a heap that differed
+every run. Valgrind runs those instructions on the host, so swole's Valgrind carries a
+[patch](https://github.com/kixel-ai/swole/blob/main/nix/valgrind-guest-rdtsc-rdrand.patch) whose
+options every count passes: `--vex-guest-rdtsc=counter` has `rdtsc` and `rdtscp` read a
+per-process counter that each read advances by 1 to 4,096 in a fixed pseudorandom order (moving
+and varying, as code that waits on it or tests its jitter needs; `rdtscp`'s processor ID reads
+as 0), and `--vex-guest-rdrand=no` takes RDRAND and RDSEED out of the guest's CPUID, so code draws
+from `getrandom` above instead, and one that executes either anyway dies of an illegal
+instruction rather than counting the host's randomness. A Valgrind without the patch refuses
+those options, so `sim` fails naming it.
+
 ## Paths and the environment
 
 The same binary counts differently when its process starts with a longer path or a larger
@@ -389,7 +406,8 @@ tunables, which mask features under the same CPU; so can another preload, whose 
 inside a count and whose seed and clock steer it; so can another simulated cache, and another
 cycle model moves the estimated cycles; so can the rustflags the host gives the build, such as
 `-C target-cpu=native` in `~/.cargo/config.toml`. So each run fingerprints its environment:
-the architecture, every CPUID leaf a probe reads under the same Valgrind, `GLIBC_TUNABLES` as
+the architecture, every CPUID leaf a probe reads under the same Valgrind and its first two
+`rdtsc` reads, which name the patch's counter, `GLIBC_TUNABLES` as
 the benchmarks inherit it, the benchmark processes' mapped libc (by ELF build ID),
 `valgrind --version`, the library directory Valgrind adds to the guest's
 `LD_PRELOAD`, the preload's bytes, the

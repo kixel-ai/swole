@@ -51,7 +51,8 @@ pub struct Fingerprint {
 	pub libc: String,
 	/// `GLIBC_TUNABLES` as the benchmarks inherit it, when set.
 	pub tunables: Option<String>,
-	/// What the CPU identifies as under Valgrind, one line a leaf.
+	/// What the CPU identifies as under Valgrind, one line a leaf, then the probe's first two
+	/// [`tsc`] reads, which name how the patched Valgrind pins them.
 	pub cpu: String,
 	/// What the CPU identifies as natively, read where this was probed, for the features Valgrind hides.
 	/// Not an input: no count depends on it.
@@ -95,7 +96,14 @@ impl Fingerprint {
 			.arg(&exe)
 			.arg(crate::PROBE)
 			.env("LD_PRELOAD", &preload);
-		let out = run(probe, "the CPU probe under Valgrind")?;
+		let out = probe
+			.output()
+			.map_err(|e| format!("cannot run the CPU probe under Valgrind: {e}"))?;
+		if !out.status.success() {
+			let stderr = String::from_utf8_lossy(&out.stderr);
+			return Err(crate::unpatched(std::path::Path::new(probe.get_program()), &stderr)
+				.unwrap_or_else(|| format!("the CPU probe under Valgrind failed ({}): {stderr}", out.status)));
+		}
 		let log = std::str::from_utf8(&out.stderr).map_err(|_| "the CPU probe's Valgrind log is not UTF-8")?;
 		let loader =
 			crate::preload::Loader::parse(log).map_err(|why| format!("the CPU probe under Valgrind: {why}"))?;
@@ -779,18 +787,6 @@ fn model() -> Result<String, String> {
 	Err("swole names CPUs on Linux and macOS alone".to_owned())
 }
 
-fn run(command: &mut Command, what: &str) -> Result<std::process::Output, String> {
-	let out = command.output().map_err(|e| format!("cannot run {what}: {e}"))?;
-	if !out.status.success() {
-		return Err(format!(
-			"{what} failed ({}): {}",
-			out.status,
-			String::from_utf8_lossy(&out.stderr)
-		));
-	}
-	Ok(out)
-}
-
 /// The CPU's identification, every CPUID leaf and its first 16 subleaves, one line each,
 /// with the fields that name the core it ran on masked, since those change from one run to
 /// the next on a host that passes them through.
@@ -834,6 +830,15 @@ pub fn cpu() -> String {
 #[cfg(not(target_arch = "x86_64"))]
 pub fn cpu() -> String {
 	unreachable!("probe refuses every other architecture first")
+}
+
+/// Two reads of the time stamp counter, as the probe prints them: under a count's Valgrind, a
+/// counter whose steps the patch seeds, so another revision of it starts another fingerprint.
+#[cfg(target_arch = "x86_64")]
+pub fn tsc() -> String {
+	// SAFETY: RDTSC reads a counter and has no other effect.
+	let (first, second) = unsafe { (std::arch::x86_64::_rdtsc(), std::arch::x86_64::_rdtsc()) };
+	format!("rdtsc {first} {second}")
 }
 
 /// The x86_64 features a benchmark commonly picks a path by, each as `is_x86_feature_detected!`

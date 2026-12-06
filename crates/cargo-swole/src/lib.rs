@@ -163,6 +163,8 @@ pub fn main() -> ExitCode {
 	}
 	if args.first().map(String::as_str) == Some(PROBE) {
 		print!("{}", fingerprint::cpu());
+		#[cfg(target_arch = "x86_64")]
+		println!("{}", fingerprint::tsc());
 		return ExitCode::SUCCESS;
 	}
 	#[cfg(unix)]
@@ -1010,11 +1012,34 @@ pub(crate) enum Dump {
 	Instruction,
 }
 
+/// The options of swole's patched Valgrind (`nix/valgrind-guest-rdtsc-rdrand.patch`) that pin
+/// what a guest's RDTSC, RDTSCP, RDRAND and RDSEED read, which is otherwise the host's hardware
+/// and beyond any preload: aws-lc's jitter entropy, for one, then runs and allocates differently
+/// in every process. RDTSC and RDTSCP read a per-process counter advancing by seeded
+/// pseudo-random steps, and the guest's CPUID offers no RDRAND or RDSEED, so code takes its
+/// randomness from `getrandom`, which the preload pins. A Valgrind without the patch refuses them.
+pub(crate) const PINNED_CPU: [&str; 2] = ["--vex-guest-rdtsc=counter", "--vex-guest-rdrand=no"];
+
+/// What to do about the Valgrind at `valgrind`, when `stderr`, what it printed as it failed, says
+/// it lacks the options in [`PINNED_CPU`].
+pub(crate) fn unpatched(valgrind: &Path, stderr: &str) -> Option<String> {
+	stderr.contains("Unknown option: --vex-guest-rd").then(|| {
+		format!(
+			"{} lacks swole's patch pinning a guest's RDTSC, RDRAND and RDSEED, without which a count that \
+			 reads them would not repeat: run swole from its flake (`nix run github:kixel-ai/swole`), whose \
+			 Valgrind carries it, or put a Valgrind 3.27.1 built with swole's \
+			 nix/valgrind-guest-rdtsc-rdrand.patch on PATH",
+			valgrind.display()
+		)
+	})
+}
+
 /// The Valgrind every count and the fingerprint's probe run under: Callgrind, counting only
 /// what the hooks bracket, following each exec, so a program a shell or `just` execs is
 /// measured, leaving the exit code the program's, and simulating caches and branches, naming each
-/// function outright in its profile, which no order of its dump can leave unnamed. It reads
-/// no options from a `.valgrindrc` or `VALGRIND_OPTS`, which the fingerprint never sees.
+/// function outright in its profile, which no order of its dump can leave unnamed, with the guest's
+/// CPU [pinned](PINNED_CPU). It reads no options from a `.valgrindrc` or `VALGRIND_OPTS`, which the
+/// fingerprint never sees.
 fn valgrind(detail: Dump) -> Result<Command, String> {
 	let mut command = Command::new(valgrind_path()?);
 	command.args([
@@ -1029,6 +1054,7 @@ fn valgrind(detail: Dump) -> Result<Command, String> {
 		// and the launch would depend on the network. The variable itself stays the benchmark's.
 		"--enable-debuginfod=no",
 	]);
+	command.args(PINNED_CPU);
 	command.args(match detail {
 		Dump::Function => &["--dump-line=no"][..],
 		Dump::Instruction => &["--dump-line=yes", "--dump-instr=yes"],

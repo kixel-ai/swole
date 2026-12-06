@@ -282,6 +282,8 @@ fn once(
 				"--trace-children=yes",
 				"--quiet",
 			])
+			// The same guest CPU as a count's, whose RDTSC and RDRAND would otherwise steer what it allocates.
+			.args(crate::PINNED_CPU)
 			.arg(command.get_program())
 			.args(command.get_args());
 		if let Some(cwd) = command.get_current_dir() {
