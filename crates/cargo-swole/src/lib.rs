@@ -685,7 +685,7 @@ impl Launch {
 }
 
 /// The variable naming the directories the loader searches first.
-const LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
+pub(crate) const LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
 
 impl Drop for Launch {
 	fn drop(&mut self) {
@@ -2520,7 +2520,8 @@ fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str, cpu: usize) ->
 	}
 	// Every process of the job read what its benchmarks depend on, a shell's as a program's.
 	let pids: Vec<&str> = pids.iter().map(String::as_str).collect();
-	let trace = inputs::Trace::read(dir, &pids, label)?;
+	let mut trace = inputs::Trace::read(dir, &pids, label)?;
+	trace.linked_library_path();
 	for found in &mut measured {
 		found.inputs = trace.clone();
 	}

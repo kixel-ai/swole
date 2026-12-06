@@ -255,16 +255,14 @@ impl Opened {
 
 /// Whether a variable is one swole's harness, its launch, or Cargo's sets for the process or its
 /// build, describing the run or the checkout rather than the host: `CARGO_MANIFEST_DIR` and
-/// `OUT_DIR` name where the checkout is, which no series may, `LD_PRELOAD` names swole's own
-/// library, whose hash the fingerprint already holds, and `LD_LIBRARY_PATH` names Cargo's
-/// directories, through a `sim` launch's links to them.
+/// `OUT_DIR` name where the checkout is, which no series may, and `LD_PRELOAD` names swole's own
+/// library, whose hash the fingerprint already holds.
 pub(crate) fn launched(name: &str) -> bool {
 	["SWOLE_", "CODSPEED_", "CARGO_"]
 		.iter()
 		.any(|prefix| name.starts_with(prefix))
 		|| name == "OUT_DIR"
 		|| name == "LD_PRELOAD"
-		|| name == "LD_LIBRARY_PATH"
 }
 
 /// Whether Cargo gives each build script a variable, at a value of its own rather than the
@@ -659,6 +657,17 @@ impl Trace {
 
 	/// What the processes of a job whose output is in `dir` read, each process's trace an
 	/// `inputs.<pid>` file, requiring one from each process of `pids`, which measured.
+	/// Counts a read of `LD_LIBRARY_PATH` as one of a launch variable, as a `sim` launch sets it:
+	/// through links in a directory of its own, whose path no series may hold. Reuse keys on the
+	/// value Cargo gave the launch instead.
+	pub(crate) fn linked_library_path(&mut self) {
+		let name = crate::LIBRARY_PATH;
+		if self.env.remove(name).is_some() {
+			self.first.remove(name);
+			self.launched_env.insert(name.to_owned());
+		}
+	}
+
 	pub fn read(dir: &Path, pids: &[&str], label: &str) -> Result<Self, String> {
 		let mut trace = Self::default();
 		let mut found = BTreeSet::new();
@@ -1775,6 +1784,14 @@ mod tests {
 
 	#[test]
 	fn refuses_a_partial_trace() {
+		let mut linked = Trace::default();
+		linked
+			.parse("setup getenv 1 0 LD_LIBRARY_PATH 0000000000000001\nend\n", None)
+			.unwrap();
+		assert!(linked.env.contains_key("LD_LIBRARY_PATH"));
+		linked.linked_library_path();
+		assert!(linked.env.is_empty() && linked.first.is_empty());
+		assert!(linked.launched_env.contains("LD_LIBRARY_PATH"));
 		assert!(Trace::default().parse("setup getenv 0 0 A\n", None).is_err());
 		assert!(Trace::default().parse("setup getenv 0 0 A\nfull\n", None).is_err());
 		assert!(Trace::default().parse("setup getenv\nend\n", None).is_err());

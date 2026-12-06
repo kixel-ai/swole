@@ -338,10 +338,13 @@ fn once(
 		Record::Counted(counted, _) => Record::Counted(counted, perf::threads(&stdout).contains(name)),
 		Record::Bypassed => Record::Bypassed,
 	};
-	let trace = pass
+	let mut trace = pass
 		.padded
 		.then(|| inputs::Trace::read(dir, &[&pid], &job.label))
 		.transpose()?;
+	if let Some(trace) = trace.as_mut().filter(|_| pass.valgrind) {
+		trace.linked_library_path();
+	}
 	Ok((record, trace))
 }
 

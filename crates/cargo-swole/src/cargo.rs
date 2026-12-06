@@ -1986,9 +1986,22 @@ fn build(
 		cargo.arg("--benches");
 	}
 	cargo.args(args).current_dir(dir).stdout(Stdio::piped());
-	// A Nix shell's empty `$out/lib` rpath would bake the checkout's path into each benchmark.
+	// A Nix shell's empty `$out/lib` rpath would bake the checkout's path into each benchmark. The
+	// shell's `$out` is `<dir>/outputs/out` under the directory it was entered from, which a base
+	// `bench` builds in another worktree shares with the working tree's build, so both drop it.
 	#[cfg(unix)]
-	cargo.envs(unused_rpaths(&env, workspace)?);
+	{
+		let shell = env
+			.get("out")
+			.and_then(|out| Path::new(out).parent()?.parent())
+			.filter(|dir| dir.is_dir());
+		let mut linked = env.clone();
+		for root in std::iter::once(workspace).chain(shell) {
+			let changed = unused_rpaths(&linked, root)?;
+			linked.extend(changed.clone());
+			cargo.envs(changed);
+		}
+	}
 	let rustflags = rustflags(&mut cargo, dir, args, &env, &bench_flags(workspace)?)?;
 	eprintln!("swole: building benchmarks in {}", dir.display());
 	let mut child = cargo.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
