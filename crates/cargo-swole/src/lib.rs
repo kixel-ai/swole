@@ -726,6 +726,20 @@ impl Staged {
 	}
 }
 
+/// Removes each copy once no process of the run is left to launch it.
+#[cfg(unix)]
+impl Drop for Staged {
+	fn drop(&mut self) {
+		let copies = self.copies.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+		for copy in copies.values() {
+			let _ = std::fs::remove_file(copy);
+			if let Some(dir) = copy.parent() {
+				let _ = std::fs::remove_dir(dir);
+			}
+		}
+	}
+}
+
 /// Fails when `/tmp` is mounted `noexec`, where no executable [`Launch`] places there can run.
 #[cfg(unix)]
 fn noexec() -> Result<(), String> {
