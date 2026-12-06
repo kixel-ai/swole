@@ -11,6 +11,7 @@
 //! names the fingerprint of all of them, so counts from two environments never share a series.
 
 use std::collections::BTreeMap;
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
 use std::process::Command;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
