@@ -1,11 +1,11 @@
 //! Shared task manifests and action results on top of the mbx-cache v1 client.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
@@ -334,31 +334,66 @@ fn merged(
 	}
 }
 
+/// The most bytes a [`Store`] keeps before a sweep evicts its least recently used entries.
+const CAP: u64 = 1 << 30;
+/// How long a written or hit entry stays fresh: a sweep never deletes a fresh file, so a writer's
+/// blobs outlive the gap before its result and manifest name them, and a hit refreshes an entry's
+/// time only once it is this old.
+const FRESH: Duration = Duration::from_secs(10 * 60);
+/// How often a sweep runs while writes keep coming, across every process sharing a store.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
+const STAMP: &str = "sweep";
+
 /// This host's own cache, under swole's cache directory: blobs by digest, results by action, and
 /// manifests by task identity, each written whole by a rename, so a reader never sees half of one
 /// and concurrent writers each leave a whole one.
+///
+/// Writes keep it near [`CAP`] bytes: every [`SWEEP_EVERY`], or sooner after a burst of writes,
+/// the process that takes the stamp file's lock evicts the least recently used manifests and
+/// results, then the blobs none still names. A reader that loses an entry to a sweep sees a miss.
 struct Store {
 	dir: PathBuf,
+	cap: u64,
+	fresh: Duration,
+	/// Bytes this process wrote since it last checked whether a sweep is due.
+	written: AtomicU64,
+	/// When this process last checked, so most writes skip even the stamp's `stat`.
+	checked: Mutex<Option<Instant>>,
+}
+
+/// One file a sweep found.
+struct Found {
+	path: PathBuf,
+	len: u64,
+	modified: SystemTime,
 }
 
 impl Store {
 	fn new(dir: PathBuf) -> Result<Self, String> {
+		Self::with(dir, CAP, FRESH)
+	}
+
+	fn with(dir: PathBuf, cap: u64, fresh: Duration) -> Result<Self, String> {
 		for sub in ["blobs", "results", "manifests"] {
 			let path = dir.join(sub);
 			std::fs::create_dir_all(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
 		}
-		Ok(Self { dir })
+		Ok(Self {
+			dir,
+			cap,
+			fresh,
+			written: AtomicU64::new(0),
+			checked: Mutex::new(None),
+		})
 	}
 
 	fn path(&self, sub: &str, digest: &Digest) -> PathBuf {
-		self.dir
-			.join(sub)
-			.join(format!("{}-{}-{}", digest.algorithm, digest.hash, digest.size))
+		self.dir.join(sub).join(name(digest))
 	}
 
 	/// Writes `bytes` to `path` whole. The local cache is an optimization: a failed write loses
 	/// an entry, which costs a later run a miss.
-	fn write(path: &Path, bytes: &[u8]) {
+	fn write(&self, path: &Path, bytes: &[u8]) {
 		static NEXT: AtomicUsize = AtomicUsize::new(0);
 		let tmp = path.with_extension(format!(
 			"tmp-{}-{}",
@@ -368,7 +403,25 @@ impl Store {
 		let written = std::fs::File::create(&tmp).and_then(|mut file| file.write_all(bytes));
 		if written.and_then(|()| std::fs::rename(&tmp, path)).is_err() {
 			let _ = std::fs::remove_file(&tmp);
+			return;
 		}
+		let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+		self.after_write(len);
+	}
+
+	/// Reads `path`, refreshing its time when a hit finds it stale, so a sweep keeps it.
+	fn read(&self, path: &Path) -> Option<Vec<u8>> {
+		let mut file = std::fs::File::open(path).ok()?;
+		let mut bytes = Vec::new();
+		file.read_to_end(&mut bytes).ok()?;
+		let stale = file
+			.metadata()
+			.and_then(|meta| meta.modified())
+			.is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age >= self.fresh));
+		if stale && let Ok(file) = std::fs::File::options().write(true).open(path) {
+			let _ = file.set_modified(SystemTime::now());
+		}
+		Some(bytes)
 	}
 
 	fn blob(&self, digest: &Digest) -> Option<Vec<u8>> {
@@ -377,11 +430,11 @@ impl Store {
 	}
 
 	fn put_blob(&self, digest: &Digest, bytes: &[u8]) {
-		Self::write(&self.path("blobs", digest), bytes);
+		self.write(&self.path("blobs", digest), bytes);
 	}
 
 	fn result(&self, action: &Digest) -> Option<ActionResult> {
-		let bytes = std::fs::read(self.path("results", action)).ok()?;
+		let bytes = self.read(&self.path("results", action))?;
 		serde_json::from_slice(&bytes)
 			.ok()
 			.filter(|result: &ActionResult| result.action == *action)
@@ -389,23 +442,345 @@ impl Store {
 
 	fn put_result(&self, result: &ActionResult) {
 		let bytes = serde_json::to_vec(result).expect("an action result serializes");
-		Self::write(&self.path("results", &result.action), &bytes);
+		self.write(&self.path("results", &result.action), &bytes);
 	}
 
 	fn manifest(&self, identity: &str) -> Option<TaskActionManifest> {
-		let bytes = std::fs::read(self.dir.join("manifests").join(identity)).ok()?;
+		let bytes = self.read(&self.dir.join("manifests").join(identity))?;
 		serde_json::from_slice(&bytes).ok()
 	}
 
 	fn put_manifest(&self, manifest: &TaskActionManifest) {
 		let bytes = serde_json::to_vec(manifest).expect("a manifest serializes");
-		Self::write(&self.dir.join("manifests").join(&manifest.task), &bytes);
+		self.write(&self.dir.join("manifests").join(&manifest.task), &bytes);
 	}
+
+	/// Sweeps when this store's stamp says one is due, or this process alone wrote an eighth of
+	/// the cap since it last checked.
+	fn after_write(&self, len: u64) {
+		let written = self.written.fetch_add(len, Ordering::Relaxed).saturating_add(len);
+		let burst = written >= self.cap / 8;
+		{
+			let mut checked = self.checked.lock().unwrap_or_else(|e| e.into_inner());
+			if !burst && checked.is_some_and(|at| at.elapsed() < SWEEP_EVERY) {
+				return;
+			}
+			*checked = Some(Instant::now());
+		}
+		self.written.store(0, Ordering::Relaxed);
+		let Ok(stamp) = std::fs::File::options()
+			.create(true)
+			.truncate(false)
+			.write(true)
+			.open(self.dir.join(STAMP))
+		else {
+			return;
+		};
+		// Another process sweeping now covers this write too.
+		if stamp.try_lock().is_err() {
+			return;
+		}
+		let due = stamp
+			.metadata()
+			.and_then(|meta| meta.modified())
+			.map_or(true, |at| at.elapsed().map_or(true, |age| age >= SWEEP_EVERY));
+		if burst || due {
+			self.sweep();
+			let _ = stamp.set_modified(SystemTime::now());
+		}
+	}
+
+	/// Evicts the least recently used manifests and results until the store holds three quarters
+	/// of its cap, then unlinks every blob none of the rest names. Fresh files stay.
+	fn sweep(&self) {
+		let list = |sub: &str| -> Vec<Found> {
+			let Ok(entries) = std::fs::read_dir(self.dir.join(sub)) else { return Vec::new() };
+			entries
+				.filter_map(|entry| {
+					let entry = entry.ok()?;
+					let meta = entry.metadata().ok()?;
+					meta.is_file().then(|| Found {
+						path: entry.path(),
+						len: meta.len(),
+						modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+					})
+				})
+				.collect()
+		};
+		let fresh = |found: &Found| found.modified.elapsed().map_or(true, |age| age < self.fresh);
+		let mut total = 0u64;
+		let mut blobs = BTreeMap::new();
+		let mut entries = Vec::new();
+		// Entries go before the blobs they name, so no reader finds one missing its blobs.
+		let mut evicted = Vec::new();
+		let mut doomed = Vec::new();
+		for (sub, is_blob) in [("blobs", true), ("results", false), ("manifests", false)] {
+			for found in list(sub) {
+				let tmp = found.path.extension().is_some_and(|ext| ext.to_string_lossy().starts_with("tmp-"));
+				if tmp {
+					// A writer that died between its write and its rename left this.
+					if !fresh(&found) {
+						doomed.push(found.path);
+					} else {
+						total += found.len;
+					}
+				} else if is_blob {
+					total += found.len;
+					let name = found.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+					blobs.insert(name, (found, 0usize));
+				} else {
+					total += found.len;
+					entries.push((found, sub == "manifests"));
+				}
+			}
+		}
+		// Every entry's blobs, counted before choosing any to evict, so a fresh entry keeps its own.
+		let names: Vec<Vec<String>> = entries
+			.iter()
+			.map(|(found, manifest)| {
+				let names = std::fs::read(&found.path)
+					.ok()
+					.map(|bytes| if *manifest { manifest_blobs(&bytes) } else { result_blobs(&bytes) })
+					.unwrap_or_default();
+				for name in &names {
+					if let Some((_, refs)) = blobs.get_mut(name) {
+						*refs += 1;
+					}
+				}
+				names
+			})
+			.collect();
+		let mut drop_blob = |name: &str, blobs: &mut BTreeMap<String, (Found, usize)>, total: &mut u64| {
+			if let Some((found, refs)) = blobs.get(name)
+				&& *refs == 0
+				&& !fresh(found)
+			{
+				*total = total.saturating_sub(found.len);
+				let (found, _) = blobs.remove(name).expect("just found");
+				doomed.push(found.path);
+			}
+		};
+		let orphans: Vec<String> = blobs.iter().filter(|(_, (_, refs))| *refs == 0).map(|(n, _)| n.clone()).collect();
+		for name in orphans {
+			drop_blob(&name, &mut blobs, &mut total);
+		}
+		let low = self.cap / 4 * 3;
+		if total > self.cap {
+			let mut order: Vec<usize> = (0..entries.len()).filter(|&i| !fresh(&entries[i].0)).collect();
+			order.sort_by_key(|&i| entries[i].0.modified);
+			for i in order {
+				if total <= low {
+					break;
+				}
+				total = total.saturating_sub(entries[i].0.len);
+				for name in &names[i] {
+					if let Some((_, refs)) = blobs.get_mut(name) {
+						*refs = refs.saturating_sub(1);
+					}
+					drop_blob(name, &mut blobs, &mut total);
+				}
+				evicted.push(entries[i].0.path.clone());
+			}
+		}
+		for path in evicted.into_iter().chain(doomed) {
+			// A writer may have replaced it since the listing; a fresh file stays.
+			let replaced = std::fs::metadata(&path)
+				.and_then(|meta| meta.modified())
+				.is_ok_and(|modified| modified.elapsed().map_or(true, |age| age < self.fresh));
+			if !replaced {
+				let _ = std::fs::remove_file(&path);
+			}
+		}
+	}
+}
+
+/// A file name in a [`Store`]'s directory for `digest`.
+fn name(digest: &Digest) -> String {
+	format!("{}-{}-{}", digest.algorithm, digest.hash, digest.size)
+}
+
+/// The blobs a stored manifest names: each prediction's inputs.
+fn manifest_blobs(bytes: &[u8]) -> Vec<String> {
+	serde_json::from_slice::<TaskActionManifest>(bytes)
+		.map(|manifest| manifest.predictions.iter().map(|p| name(&p.invocation)).collect())
+		.unwrap_or_default()
+}
+
+/// The blobs a stored result names: its descriptor, which the action digest hashes, its metadata,
+/// and its output tree.
+fn result_blobs(bytes: &[u8]) -> Vec<String> {
+	serde_json::from_slice::<ActionResult>(bytes)
+		.map(|result| {
+			[Some(&result.action), result.metadata.as_ref(), result.output_root.as_ref()]
+				.into_iter()
+				.flatten()
+				.map(name)
+				.collect()
+		})
+		.unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	fn cache(dir: &Path, cap: u64, fresh: Duration) -> TaskCache {
+		TaskCache {
+			store: Store::with(dir.to_owned(), cap, fresh).unwrap(),
+			adapter: "test",
+			remote: OnceLock::from(Ok(None)),
+		}
+	}
+
+	fn key(n: usize) -> Key {
+		Key::new("task", &[n.to_string()], serde_json::Map::new(), BTreeMap::new())
+	}
+
+	fn inputs(n: usize) -> Vec<Input> {
+		vec![Input {
+			path: format!("{WORKSPACE}/input"),
+			seen: format!("file:{n}"),
+		}]
+	}
+
+	/// The output `n` records: big enough that metadata outweighs the rest.
+	fn output(n: usize) -> Vec<String> {
+		vec![format!("{n}:{}", "x".repeat(4096))]
+	}
+
+	fn find(cache: &TaskCache, n: usize) -> Option<Vec<String>> {
+		cache
+			.find(&key(n), |input| Some(input.seen.clone()), |_, lines| Some(lines.to_vec()))
+			.unwrap()
+	}
+
+	fn files(dir: &Path) -> Vec<PathBuf> {
+		["blobs", "results", "manifests"]
+			.iter()
+			.flat_map(|sub| std::fs::read_dir(dir.join(sub)).unwrap())
+			.map(|entry| entry.unwrap().path())
+			.collect()
+	}
+
+	fn bytes(dir: &Path) -> u64 {
+		files(dir).iter().map(|path| std::fs::metadata(path).unwrap().len()).sum()
+	}
+
+	fn set_time(path: &Path, at: SystemTime) {
+		std::fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+	}
+
+	/// Every surviving manifest and result names only blobs the store still holds, and every blob
+	/// is named by one of them.
+	fn assert_reachable(dir: &Path) {
+		let mut named = std::collections::BTreeSet::new();
+		for (sub, blobs) in [("manifests", manifest_blobs as fn(&[u8]) -> Vec<String>), ("results", result_blobs)] {
+			for entry in std::fs::read_dir(dir.join(sub)).unwrap() {
+				let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+				named.extend(blobs(&bytes));
+			}
+		}
+		let held: std::collections::BTreeSet<String> = std::fs::read_dir(dir.join("blobs"))
+			.unwrap()
+			.map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+			.collect();
+		// A result's descriptor blob is named by its action and written with it.
+		assert!(named.is_superset(&held), "orphaned blobs: {:?}", held.difference(&named));
+		assert!(held.is_superset(&named), "missing blobs: {:?}", named.difference(&held));
+	}
+
+	#[test]
+	fn sweeps_least_recently_used_entries_to_three_quarters_of_the_cap() {
+		let dir = crate::cargo::Scratch::create().unwrap();
+		let writer = cache(&dir.0, u64::MAX, Duration::ZERO);
+		for n in 0..20 {
+			writer.store(&key(n), &inputs(n), &output(n), Duration::ZERO).unwrap();
+			// Task n was last used n hours after the epoch, so task 0 is the least recent.
+			let at = SystemTime::UNIX_EPOCH + Duration::from_secs(3600 * (n as u64 + 1));
+			for path in files(&dir.0) {
+				if std::fs::metadata(&path).unwrap().modified().unwrap() > at {
+					set_time(&path, at);
+				}
+			}
+		}
+		assert_reachable(&dir.0);
+		let before = bytes(&dir.0);
+		let cap = before / 2;
+		let sweeper = cache(&dir.0, cap, Duration::ZERO);
+		// A hit makes task 0 the most recent.
+		assert_eq!(find(&sweeper, 0), Some(output(0)));
+		sweeper.store.sweep();
+		let after = bytes(&dir.0);
+		assert!(after <= cap / 4 * 3, "{after} bytes left over a cap of {cap}");
+		// Each task holds about a twentieth: eviction stops once it reaches the low-water mark.
+		assert!(after + before / 20 > cap / 4 * 3, "{after} bytes left, evicted too much");
+		assert_reachable(&dir.0);
+		assert_eq!(find(&sweeper, 0), Some(output(0)));
+		assert_eq!(find(&sweeper, 1), None);
+		assert_eq!(find(&sweeper, 19), Some(output(19)));
+		// Under the cap, a sweep keeps everything.
+		let kept = files(&dir.0).len();
+		sweeper.store.sweep();
+		assert_eq!(files(&dir.0).len(), kept);
+	}
+
+	#[test]
+	fn keeps_a_shared_blob_until_its_last_entry_goes() {
+		let dir = crate::cargo::Scratch::create().unwrap();
+		let hour = Duration::from_secs(3600);
+		let writer = cache(&dir.0, u64::MAX, hour);
+		// Both tasks observed the same inputs, so their manifests share the inputs' blob.
+		writer.store(&key(0), &inputs(7), &output(0), Duration::ZERO).unwrap();
+		for path in files(&dir.0) {
+			set_time(&path, SystemTime::UNIX_EPOCH);
+		}
+		writer.store(&key(1), &inputs(7), &output(1), Duration::ZERO).unwrap();
+		// Only task 1's entries are fresh: its blobs, the shared one included, stay by reference.
+		for entry in std::fs::read_dir(dir.0.join("blobs")).unwrap() {
+			set_time(&entry.unwrap().path(), SystemTime::UNIX_EPOCH);
+		}
+		let shared = dir
+			.0
+			.join("blobs")
+			.join(name(&Digest::blake3(&serde_json::to_vec(&[["${workspace}/input", "file:7"]]).unwrap())));
+		assert!(shared.exists());
+		// A sweep down to nothing evicts only task 0, and keeps the blobs task 1 names.
+		let sweeper = cache(&dir.0, 0, hour);
+		sweeper.store.sweep();
+		assert_reachable(&dir.0);
+		assert!(shared.exists());
+		assert_eq!(find(&sweeper, 0), None);
+		assert_eq!(find(&sweeper, 1), Some(output(1)));
+		for path in files(&dir.0) {
+			set_time(&path, SystemTime::UNIX_EPOCH);
+		}
+		sweeper.store.sweep();
+		assert_eq!(files(&dir.0), Vec::<PathBuf>::new());
+	}
+
+	#[test]
+	fn concurrent_writes_and_finds_survive_sweeps() {
+		let dir = crate::cargo::Scratch::create().unwrap();
+		// A zero cap sweeps everything stale on every write.
+		let cache = cache(&dir.0, 0, Duration::ZERO);
+		std::thread::scope(|scope| {
+			for thread in 0..4 {
+				let cache = &cache;
+				scope.spawn(move || {
+					for round in 0..50 {
+						let n = thread * 1000 + round % 5;
+						cache.store(&key(n), &inputs(n), &output(n), Duration::ZERO).unwrap();
+						// A hit returns what was stored; a sweep can only turn it into a miss.
+						if let Some(found) = find(cache, n) {
+							assert_eq!(found, output(n));
+						}
+					}
+				});
+			}
+		});
+		cache.store.sweep();
+		assert_eq!(files(&dir.0), Vec::<PathBuf>::new());
+	}
 
 	#[test]
 	fn keeps_the_newest_predictions() {
