@@ -187,11 +187,13 @@ pub struct Sampling {
 	pub(crate) attr: Attr,
 }
 
-/// The cycles each sample stands for: some 20,000 samples a second at 5 GHz, 5,000 over the quarter
-/// second of calls a profile takes. A fixed period, since the kernel starts one it adjusts toward a
-/// rate at a single cycle, and stops a CPU's sampling for a while as such a burst comes in. Prime,
-/// so no loop's length divides it and lands every sample on the same instruction.
-pub const PERIOD: u64 = 250_007;
+/// The cycles each sample stands for, in the order a profile tries them while the kernel stops a
+/// CPU's sampling for a while because its interrupts came too fast: the first some 20,000 samples
+/// a second at 5 GHz, 5,000 over the quarter second of calls a profile takes, and each about twice
+/// the last. Fixed periods, since the kernel starts one it adjusts toward a rate at a single cycle,
+/// and throttles as such a burst comes in. Prime, so no loop's length divides one and lands every
+/// sample on the same instruction.
+pub const PERIODS: [u64; 3] = [250_007, 500_009, 1_000_003];
 
 impl Sampling {
 	/// The event's name, as perf spells it.
@@ -213,7 +215,7 @@ impl Sampling {
 				size: size_of::<Attr>() as u32,
 				// Cycles, of this PMU on a host with several.
 				config: u64::from(pmu.extended) << PERF_PMU_TYPE_SHIFT,
-				sample_period: PERIOD,
+				sample_period: PERIODS[0],
 				sample_type: PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_PERIOD,
 				// Read once a profile ends, to check the PMU ran it whole while it was enabled.
 				read_format: PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING,
@@ -244,6 +246,13 @@ impl Sampling {
 	#[cfg(not(target_os = "linux"))]
 	fn probe(_: &Pmu) -> Result<Self, String> {
 		Err("sampling is Linux's".to_owned())
+	}
+
+	/// The same event, sampling every `period` cycles.
+	pub(crate) fn every(&self, period: u64) -> Self {
+		let mut sampling = self.clone();
+		sampling.attr.sample_period = period;
+		sampling
 	}
 
 	/// Opens the event, stopped, on `cpu` whole, owned by the calling thread, which starts and
@@ -1787,7 +1796,7 @@ fn readable(event: &Event, pmu: &Pmu) -> Result<(), String> {
 
 /// Pins the calling thread to `cpus`.
 #[cfg(target_os = "linux")]
-fn pin(cpus: &[usize]) -> std::io::Result<()> {
+pub(crate) fn pin(cpus: &[usize]) -> std::io::Result<()> {
 	set_affinity(&mask(cpus))
 }
 

@@ -487,6 +487,8 @@ Directory listings and metadata lookups stay local unless swole can prove the ca
 portable data, as with the sizing stat in Rust's `std::fs::read`.
 Runners using the same 32-byte key file at `SWOLE_SIM_ENV_KEY_FILE` can also share results
 that depend on named environment variables. The remote receives keyed digests for those inputs.
+This host's copy, under `~/.cache/swole/sim-cache` (and `swole test`'s under `~/.cache/swole/test`),
+keeps its files to about 1 GiB each, evicting the least recently used results once over it (files from the last 10 minutes stay); the remote is never pruned.
 
 A result in `quick` is the one measured earlier, native counters and all; reuse it when that
 suffices and pass `--no-cache` when a fresh count is the point. `--no-cache` reads and writes no
@@ -606,7 +608,12 @@ loop glibc picks by alignment would follow, and pinned to the CPUs of one core P
 whose cores are of two kinds, such as Intel's P- and E-cores, each kind has its own PMU, which
 counts only on its own cores and whose cores report their own cache sizes, from which glibc
 sizes its copies; so every job runs on the kind with the most cores, and `--jobs` defaults to
-how many there are. A job takes one process for each pass of counters the probe packed.
+how many there are. A job takes one process for each pass of counters the probe packed. Every
+process of a run, the [allocation pass](#allocations)'s too, launches the run's one copy of its
+target's executable, made in the run's own directory, so a build that relinks the target mid-run,
+as another `cargo` sharing its target directory can, neither fails a launch nor changes what a
+later process counts. On Windows, each runs its original executable, so a DLL beside it still
+loads.
 
 swole opens each job's counters itself, in the job's process just before it `exec`s the target,
 each counting the thread that runs the benchmark. The harness starts them after the case's setup
@@ -942,8 +949,11 @@ count as the code that called them; a sample in the kernel counts as `[kernel]`.
 the measures prints the three to five functions whose sampled self cycles a call (`~`), on every
 thread, moved the benchmark's cycles most its way, past three only until they explain the
 majority of that change, and `--report` writes every function of each side under the
-benchmark's `functions`. A sample the kernel dropped, a stretch it stopped sampling, or a ring
-buffer that filled fails the run where the final verdict flags the change, since the other
+benchmark's `functions`. A profile whose sampling the kernel stopped for a while, since its
+interrupts came faster than `kernel.perf_event_max_sample_rate` allows, runs again at about twice
+the period, then four times it, which the run's later profiles start from, and a paired side runs
+again at the coarser period the other ended at, so both sides compare at one resolution. A sample the kernel dropped, a stretch it stopped sampling
+even at the coarsest period, or a ring buffer that filled fails the run where the final verdict flags the change, since the other
 functions would claim its cycles; elsewhere the benchmark names no functions, and says why. A benchmark
 that times itself names no functions, since its calls may hold work its time leaves out, nor does
 one whose two sides' clocks bracket unlike windows, such as a sample's calls in one and each call
@@ -1233,6 +1243,43 @@ moved 1 to 3% with its instructions, branches, and some MPKI counted on both sid
 and the breakdown's frontend bound, where it counts one, grown past its spread,
 `likely code alignment`: the same code at other addresses, as an unrelated change can shift it.
 A sampled measure counts only past its spread, a side counted once past its one value.
+
+### Findings
+
+A standalone `sim`, `quick`, or `bench` run flags where each benchmark is worth investigating,
+after its other tables: a `Findings to investigate` table, every finding of a suite of at most ten
+benchmarks or with `--all-details`, else each one's likeliest, and in `--report` each benchmark's
+`findings`, the likeliest first. Each holds its `kind`, its `impact` (how far past its threshold its
+evidence is, the bound nearest the threshold over it, or the reverse for a measure that must stay
+over one), its `severity` (`high` from 4, `medium` from 2, else `low`), a `summary` saying where to
+look, and the `evidence` it cites, each measure as the report holds it, with the `threshold` it is
+past and its `direction`, `above` or `below`. A sampled measure flags only when its whole spread
+is past: its least above a threshold, its most below one.
+
+| kind | flags |
+|---|---|
+| `alloc-churn` | `alloc_churn`, `alloc_bytes` over `peak_live_bytes`, above 10 |
+| `alloc-count` | above 1 allocation per 1000 instructions |
+| `tiny-allocs` | above 50% of 100 or more allocations at 64 bytes or fewer, from an exact `alloc_profile` |
+| `realloc-moves` | above 16 resizes that moved their block, from an exact `alloc_profile` |
+| `major-faults` | above 0.01 major faults a call, always `high` |
+| `minor-faults` | above 1 minor fault a call, as glibc's `mmap` of each allocation over 128 KiB takes |
+| `dtlb-misses`, `itlb-misses` | `dTLB MPKI:u` or `iTLB MPKI:u` above 1 |
+| `ll-misses`, `l1d-misses`, `l1i-misses` | last-level MPKI above 1, L1 data above 20, L1 instruction above 5 |
+| `hot-code-bloat` | under `sim`, `l1i-misses` with one function holding half or more of the I1 misses, which it names |
+| `branch-misses` | a branch miss rate above 5%, or branch MPKI above 5 |
+| `kernel` | the kernel's share of a sample's CPU time, or of the instructions unless inherited counters counted them, above 20% |
+| `off-cpu` | `CPUs busy` below 0.9, as `lock-contention`, `futex-wait`, `blocked`, or `runnable` where a trace names the wait |
+| `low-ipc` | `IPC:u` below 1, as the dominant top-down share where the PMU counts one: `memory-bound`, `core-bound`, `backend-bound`, `branch-mispredicts`, `machine-clears`, `bad-speculation`, `fetch-latency`, `fetch-bandwidth`, or `frontend-bound` |
+| `quadratic-scaling` | a sweep fit as `O(n²)`, on its largest size, always `high` |
+
+`sim` and `quick` count one call after one warm-up, whose cold caches and predictors put a short
+call past every MPKI threshold, so there an MPKI or branch miss rate flags only once the call took
+10,000 misses or more in every sample, and a low IPC only once it ran 10,000,000 instructions. A fault's count
+covers a sample's setup beside its calls, so its finding names either, and `bench` reports each
+fault count with the least and most a sample took a call. A call's `retained_bytes` flags nothing: the harness drops a returned value
+after the call, and a dropped input frees memory, so only growth across calls would show a leak.
+A comparison names causes instead, and writes no `findings`.
 
 ## Scaling
 

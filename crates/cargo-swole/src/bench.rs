@@ -175,10 +175,15 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			("each benchmark", "its hot functions")
 		};
 		eprintln!(
-			"swole: sampling {which} with {} by {}, every {} cycles, for {what}",
+			"swole: sampling {which} with {} by {}, every {} cycles, or {} while the kernel throttles it, for {what}",
 			perf::Sampling::NAME,
 			sampling.by,
-			perf::PERIOD
+			perf::PERIODS[0],
+			perf::PERIODS[1..]
+				.iter()
+				.map(u64::to_string)
+				.collect::<Vec<_>>()
+				.join(" then ")
 		);
 	}
 	// What traces where each benchmark's threads wait off the CPU.
@@ -413,6 +418,9 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	let mut unprofiled = BTreeMap::new();
 	// Each benchmark's profile, on a standalone run, and whether its clock brackets each call alone.
 	let mut hot = BTreeMap::new();
+	// The index of the sampling period in `perf::PERIODS` each profile starts at: the coarsest one
+	// a profile took after the kernel throttled a finer one, as it likely would again this run.
+	let mut period = 0;
 	let total = names.len();
 	for (index, name) in names.into_iter().enumerate() {
 		let started = Instant::now();
@@ -632,6 +640,9 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 							library: heap,
 							padded: false,
 							valgrind: false,
+							// A copy of its own, made now as each timing process's is, so both
+							// passes of this side measure the build Cargo's path holds now.
+							staged: &crate::Staged::new(&dir.join(side.name()).join("exe")),
 							cpus: cpus.as_deref().or(perf.map(|perf| &perf.pmu.cpus[..])),
 						},
 						declared[i],
@@ -775,25 +786,36 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 					iterations: calls.0.iterations,
 					call: calls.0.nanos,
 				};
-				// The head's only once the base's can be compared with it. A failure waits for the
-				// final verdict, which fails the run only for a change it flags.
-				let profiled = profile(base, how, &dir.join("base").join("profile"))
-					.and_then(Profiled::required)
-					.map_err(|err| (Which::Base, err))
-					.and_then(|base| match base {
-						Some(base) => Ok(profile(
+				// The head's only once the base's can be compared with it, and both at one period.
+				// A failure waits for the final verdict, which fails the run only for a change it flags.
+				let profiled = profile_pair(
+					&mut period,
+					|period| {
+						profile(
+							base,
+							Profiling {
+								sampling: &sampling.every(period),
+								..how
+							},
+							&dir.join("base").join("profile"),
+						)?
+						.required()
+						.map_err(Failure::Other)
+					},
+					|period| {
+						profile(
 							head,
 							Profiling {
+								sampling: &sampling.every(period),
 								call: calls.1.nanos,
 								..how
 							},
 							&dir.join("head").join("profile"),
-						)
-						.and_then(Profiled::required)
-						.map_err(|err| (Which::Head, err))?
-						.map(|head| (base, head))),
-						None => Ok(None),
-					});
+						)?
+						.required()
+						.map_err(Failure::Other)
+					},
+				);
 				let profiled = profiled.unwrap_or_else(|failed| {
 					unprofiled.insert(name.clone(), failed);
 					None
@@ -833,7 +855,17 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 					iterations: time.iterations,
 					call: time.nanos,
 				};
-				match profile(head, how, &dir.join("head").join("profile"))? {
+				let profiled = backoff(&mut period, |period| {
+					profile(
+						head,
+						Profiling {
+							sampling: &sampling.every(period),
+							..how
+						},
+						&dir.join("head").join("profile"),
+					)
+				})?;
+				match profiled {
 					Profiled::Sampled { window, profile } => {
 						hot.insert(name.clone(), (window == "call", profile));
 					}
@@ -950,6 +982,12 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	);
 	let [base_timed, head_timed] = swept(&times, &details);
 	print!("{}", crate::scaling::table(paired.then_some(&base_timed), &head_timed));
+	// A standalone run's own findings; a paired run's causes say why it moved instead.
+	let findings = if paired {
+		BTreeMap::new()
+	} else {
+		findings(&times, head_details, &alloc_profiles[1], &head_timed, &every)
+	};
 	if let Some(sampling) = &sampling {
 		print!("{}", crate::profile::table(&profiles, pick.names(), sampling));
 		print!(
@@ -957,6 +995,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			crate::profile::hottest(&hot, times.len(), options.all_details, sampling)
 		);
 	}
+	print!("{}", crate::diagnose::table(&findings, options.all_details));
 	let sha = checkout.as_ref().map(|checkout| checkout.sha.as_str());
 	if let Some(out) = &options.out {
 		file(&times, &details, [&base_host, &head_host], sha)?.write(out)?;
@@ -967,6 +1006,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		let profiles = BenchProfiles {
 			functions: &functions,
 			allocations: &alloc_profiles,
+			findings: &findings,
 		};
 		let mut report = report(
 			&times,
@@ -1013,9 +1053,10 @@ fn narrow(
 
 /// What the process used over `samples`, each a call's share of its sample's, user and system
 /// time sampled within the least and most one sample used, since the tick splits a sample's CPU
-/// time between them, leaving out, but on Windows, a sample that used none of one, which the tick's split gives a
-/// short run's samples and a clock estimated over user time could not divide by, the kernel's share of it, and how busy it kept the CPUs, when its harness
-/// says what it used, and says over how long.
+/// time between them, a sample charged none of one included, so a short run's side overlaps the
+/// ones it reads the same as and a clock estimated over user time is left out where that spans
+/// zero, the kernel's share of it, and how busy it kept the CPUs, when its harness says what it
+/// used, and says over how long.
 fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Option<Vec<Measure>> {
 	let mut total = perf::Usage::default();
 	let mut count = 0;
@@ -1023,23 +1064,24 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 	let mut pairs = Vec::new();
 	let (mut faults, mut cycles) = ((u64::MAX, 0), (u64::MAX, 0));
 	let (mut user, mut system) = ((u64::MAX, 0), (u64::MAX, 0));
+	let (mut minor, mut major) = ((u64::MAX, 0), (u64::MAX, 0));
 	for sample in samples {
 		let used = sample.usage?;
 		total.add(&used);
+		for (range, count) in [(&mut minor, used.minor_faults), (&mut major, used.major_faults)] {
+			if let Some(count) = count {
+				*range = (range.0.min(count), range.1.max(count));
+			}
+		}
 		if let Some((f, c)) = used.windows {
 			faults = (faults.0.min(f), faults.1.max(f));
 			cycles = (cycles.0.min(c), cycles.1.max(c));
 		}
 		count += 1;
-		// Windows charges whole ticks, so a sample charged none used less than one, a reading the
-		// range keeps, and no ratio here divides by it.
-		let zero = used.windows.is_some();
-		if used.user_ns > 0 || zero {
-			user = (user.0.min(used.user_ns), user.1.max(used.user_ns));
-		}
-		if used.system_ns > 0 || zero {
-			system = (system.0.min(used.system_ns), system.1.max(used.system_ns));
-		}
+		// Ticks are whole, so a sample charged none used less than one, a reading the range keeps;
+		// a ratio over it leaves itself out where the range reaches zero.
+		user = (user.0.min(used.user_ns), user.1.max(used.user_ns));
+		system = (system.0.min(used.system_ns), system.1.max(used.system_ns));
 		pairs.push((used.user_ns, used.system_ns));
 		windows = windows.zip(sample.window).map(|(mut windows, window)| {
 			windows.push((used.user_ns + used.system_ns, window.as_nanos()));
@@ -1059,6 +1101,8 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 			"process cycles" => ends(cycles),
 			"user time" => ends(user),
 			"system time" => ends(system),
+			"minor faults" => ends(minor),
+			"major faults" => ends(major),
 			_ => continue,
 		};
 		// Held to the total's own mean, which the samples left out pull below their least.
@@ -1195,6 +1239,72 @@ impl Profiled {
 	}
 }
 
+/// Why a profile failed: the kernel throttled its sampling, which a coarser period may avoid, or
+/// anything else, which none would.
+#[derive(Debug, PartialEq)]
+enum Failure {
+	Throttled(String),
+	Other(String),
+}
+
+impl From<String> for Failure {
+	fn from(err: String) -> Self {
+		Self::Other(err)
+	}
+}
+
+/// Runs `attempt` at each of `perf::PERIODS` from the `at`th on, coarser while the kernel
+/// throttles its sampling, leaving `at` at the period that took: what it found there. Fails closed
+/// when even the coarsest is throttled, since a profile missing the throttled stretches would let
+/// the other functions claim their cycles.
+fn backoff<T>(at: &mut usize, mut attempt: impl FnMut(u64) -> Result<T, Failure>) -> Result<T, String> {
+	loop {
+		match attempt(perf::PERIODS[*at]) {
+			Ok(found) => return Ok(found),
+			Err(Failure::Throttled(err)) if *at + 1 == perf::PERIODS.len() => {
+				return Err(format!("{err}, even every {} cycles", perf::PERIODS[*at]));
+			}
+			Err(Failure::Throttled(_)) => *at += 1,
+			Err(Failure::Other(err)) => return Err(err),
+		}
+	}
+}
+
+/// Profiles the base, then the head, from the `at`th of `perf::PERIODS` on, until both took at the
+/// same period, which it leaves `at` at, so their functions' shares compare at one resolution:
+/// whichever side was throttled into a coarser period than the other's takes the other again at
+/// that one. None once either side names no functions, and which side failed otherwise.
+fn profile_pair<T, U>(
+	at: &mut usize,
+	mut base: impl FnMut(u64) -> Result<Option<T>, Failure>,
+	mut head: impl FnMut(u64) -> Result<Option<U>, Failure>,
+) -> Result<Option<(T, U)>, (Which, String)> {
+	let Some(mut base_found) = backoff(at, &mut base).map_err(|err| (Which::Base, err))? else {
+		return Ok(None);
+	};
+	let mut based = *at;
+	let Some(mut head_found) = backoff(at, &mut head).map_err(|err| (Which::Head, err))? else {
+		return Ok(None);
+	};
+	let mut headed = *at;
+	// Each side only ever moves coarser, from the other's period, so this ends at the last period
+	// at the latest.
+	while based != headed {
+		if based < headed {
+			let Some(found) = backoff(at, &mut base).map_err(|err| (Which::Base, err))? else {
+				return Ok(None);
+			};
+			(based, base_found) = (*at, found);
+		} else {
+			let Some(found) = backoff(at, &mut head).map_err(|err| (Which::Head, err))? else {
+				return Ok(None);
+			};
+			(headed, head_found) = (*at, found);
+		}
+	}
+	Ok(Some((base_found, head_found)))
+}
+
 /// Fails with the first of `unprofiled`'s profile failures, by benchmark and with the side that
 /// failed, whose change `times`'s final verdict flags, and says why each other one has no profile.
 fn unprofiled_flagged(
@@ -1214,7 +1324,7 @@ fn unprofiled_flagged(
 /// whose clock starts and stops the sampling, so its samples take neither the time's nor the
 /// counters' place: what its clock brackets, and the profile. None when the benchmark times itself,
 /// whose calls may hold work its time leaves out.
-fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, String> {
+fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, Failure> {
 	#[cfg(target_os = "linux")]
 	{
 		// Kept until its symbols are resolved, and removed however the profile ends.
@@ -1227,7 +1337,7 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, String> {
 		let Some(window) = process.profiles.take() else {
 			let failure = profiled_nothing(&job.label, &process.dir);
 			process.finish()?;
-			return Err(failure);
+			return Err(failure.into());
 		};
 		if window == "own" {
 			process.finish()?;
@@ -1258,32 +1368,38 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, String> {
 		// took no samples then, though the kernel reports none lost.
 		match rings.scheduled(&warm)? {
 			Some(share) if share < 1.0 => {
-				return Err(format!(
+				return Err(Failure::Other(format!(
 					"{}: the PMU sampled it for only {:.1}% of the time its sampling was on, as when another perf \
 					 event holds {}, so its profile misses cycles",
 					job.label,
 					share * 100.0,
 					how.sampling.by
-				));
+				)));
 			}
 			Some(_) => {}
-			None => return Err(format!("{}: its sampling never started", job.label)),
+			None => return Err(Failure::Other(format!("{}: its sampling never started", job.label))),
 		}
-		// A sample missed is cycles no function holds, and the rest would claim them.
+		// A sample missed is cycles no function holds, and the rest would claim them. A throttled
+		// one may take at a coarser period, whose interrupts come slower.
+		let failure = if samples.throttled > 0 {
+			Failure::Throttled
+		} else {
+			Failure::Other
+		};
 		if samples.lost > 0 || samples.throttled > 0 {
-			return Err(format!(
+			return Err(failure(format!(
 				"{}: the kernel dropped {} samples and stopped sampling {} times while profiling it, so its profile \
 				 misses cycles: its interrupts took too long, as kernel.perf_event_max_sample_rate shows",
 				job.label, samples.lost, samples.throttled
-			));
+			)));
 		}
 		// A ring that filled, though read as it filled, may have dropped samples the kernel had no
 		// later room to say it dropped.
 		if samples.filled > 0 {
-			return Err(format!(
+			return Err(Failure::Other(format!(
 				"{}: a sample of {} calls filled a CPU's ring buffer faster than swole read it while profiling it, so its profile may miss cycles",
 				job.label, how.iterations
-			));
+			)));
 		}
 		if samples.count() == 0 {
 			return Ok(Profiled::Unsampled(format!(
@@ -2226,6 +2342,12 @@ fn report(
 		if let Some(functions) = profiles.functions.get(name) {
 			entry.insert("functions".to_owned(), functions.clone());
 		}
+		if let Some(found) = profiles.findings.get(name) {
+			entry.insert(
+				"findings".to_owned(),
+				found.iter().map(crate::diagnose::Finding::report).collect(),
+			);
+		}
 		if let Times::Both { ratio, judged, .. } = timed {
 			let mut change = serde_json::json!({
 				"value": metrics::number(ratio.value),
@@ -2268,6 +2390,36 @@ struct BenchProfiles<'a> {
 	// Each profiled benchmark's functions, as [`functions`] writes them.
 	functions: &'a BTreeMap<String, serde_json::Value>,
 	allocations: &'a [BTreeMap<String, crate::heap::Profile>; 2],
+	// Each benchmark's findings, of a standalone run alone.
+	findings: &'a BTreeMap<String, Vec<crate::diagnose::Finding>>,
+}
+
+/// What a standalone run flags of each timed benchmark, the likeliest first: from its time and
+/// `details`, its allocation pass's `profiles`, and the growth of its sweep in `timed`, which
+/// [`swept`] gives.
+fn findings(
+	times: &BTreeMap<String, Times>,
+	details: &BTreeMap<String, Vec<Measure>>,
+	profiles: &BTreeMap<String, crate::heap::Profile>,
+	timed: &BTreeMap<String, Vec<Measure>>,
+	// The benchmarks counted with counters every thread inherits.
+	inherited: &std::collections::BTreeSet<String>,
+) -> BTreeMap<String, Vec<crate::diagnose::Finding>> {
+	let quadratic = crate::scaling::quadratic(timed);
+	times
+		.keys()
+		.map(|name| {
+			let single = crate::diagnose::Single {
+				measures: details.get(name).map_or(&[], Vec::as_slice),
+				profile: profiles.get(name),
+				quadratic: quadratic.get(name).map_or(&[], Vec::as_slice),
+				hot_code: None,
+				cold: false,
+				inherited: inherited.contains(name),
+			};
+			(name.clone(), crate::diagnose::findings(&single))
+		})
+		.collect()
 }
 
 /// Each side's measures with its wall-clock time, which a sweep's scaling fits beside them.
@@ -3030,7 +3182,7 @@ mod tests {
 	}
 
 	#[test]
-	fn spreads_user_time_over_the_samples_that_used_any() {
+	fn spreads_user_time_over_every_sample_including_those_charged_no_tick() {
 		let sample = |user_ns| Sample {
 			nanos: 1,
 			wall: Duration::from_millis(1),
@@ -3045,22 +3197,50 @@ mod tests {
 		let samples = [sample(0), sample(4), sample(10)];
 		let measures = usage(samples.iter(), 1).unwrap();
 		let spread = |name: &str| measures.iter().find(|m| m.name == name).unwrap().spread;
-		// A sample the tick gave none of its user time bounds nothing a ratio over it could use.
-		assert_eq!(spread("user time"), Some((4.0, 10.0)));
-		let value = measures.iter().find(|m| m.name == "user time").unwrap().value;
-		assert!((4.0..=10.0).contains(&value), "{value}");
+		// A sample the tick gave none of its user time used less than one, so the range reaches zero.
+		assert_eq!(spread("user time"), Some((0.0, 10.0)));
 		assert_eq!(spread("system time"), Some((3.0, 3.0)));
-		// The total's mean stays inside its own spread, where samples left out pull it below.
 		let mostly = [sample(0), sample(0), sample(9)];
 		let measures = usage(mostly.iter(), 1).unwrap();
 		let user = measures.iter().find(|m| m.name == "user time").unwrap();
-		assert_eq!((user.value, user.spread), (3.0, Some((3.0, 9.0))));
+		assert_eq!((user.value, user.spread), (3.0, Some((0.0, 9.0))));
 		let none = [sample(0)];
 		let measures = usage(none.iter(), 1).unwrap();
 		assert_eq!(
 			measures.iter().find(|m| m.name == "user time").unwrap().spread,
 			Some((0.0, 0.0))
 		);
+	}
+
+	#[test]
+	fn compares_sub_tick_user_time_by_its_spread() {
+		const TICK: u64 = 4_000_000;
+		let sample = |user_ns| Sample {
+			nanos: 1,
+			wall: Duration::from_millis(1),
+			usage: Some(perf::Usage {
+				user_ns,
+				..Default::default()
+			}),
+			window: None,
+			recorded: Vec::new(),
+		};
+		// A side's user time as a table reads it: its value and spread.
+		let side = |ticks: &[u64]| {
+			let samples: Vec<_> = ticks.iter().map(|&ticks| sample(ticks * TICK)).collect();
+			let measures = usage(samples.iter(), 1).unwrap();
+			let user = measures.into_iter().find(|m| m.name == "user time").unwrap();
+			(user.value, user.spread)
+		};
+		let change = |base: &[u64], head: &[u64]| crate::metrics::change(side(base), side(head));
+		// Mostly-zero sides read the same, whichever way round, not a drop to nothing.
+		for (base, head) in [(&[0, 0, 1][..], &[0, 0, 0][..]), (&[0, 0, 0], &[0, 0, 1])] {
+			let change = change(base, head);
+			assert!(change.ends_with("(within spread)"), "{change}");
+		}
+		// Sides whose samples all used ticks still flag a change past their spreads.
+		assert!(change(&[2, 2, 3], &[6, 7, 7]).ends_with("(beyond spread)"));
+		assert!(change(&[6, 7, 7], &[2, 2, 3]).ends_with("(beyond spread)"));
 	}
 
 	#[test]
@@ -3412,5 +3592,104 @@ mod tests {
 		assert!(json["samples"][0]["metrics"]["a"].get(allocs).is_none());
 		assert_eq!(json["samples"][1]["metrics"]["new|x"][measure]["value"], 12_346_000.0);
 		assert!(json["samples"][1]["metrics"].get("gone").is_none());
+	}
+
+	/// A profile that the kernel throttles at every period finer than `coarsest`, logging each
+	/// period it tried.
+	fn throttled_below(coarsest: u64, tried: &mut Vec<u64>) -> impl FnMut(u64) -> Result<Option<u64>, Failure> + '_ {
+		move |period| {
+			tried.push(period);
+			if period < coarsest {
+				Err(Failure::Throttled(format!("throttled every {period} cycles")))
+			} else {
+				Ok(Some(period))
+			}
+		}
+	}
+
+	#[test]
+	fn backs_off_to_a_coarser_period_while_throttled() {
+		let mut tried = Vec::new();
+		let mut at = 0;
+		let found = backoff(&mut at, throttled_below(perf::PERIODS[1], &mut tried));
+		assert_eq!((at, found), (1, Ok(Some(perf::PERIODS[1]))));
+		assert_eq!(tried, perf::PERIODS[..2]);
+		// A later profile starts where this one ended.
+		tried.clear();
+		let found = backoff(&mut at, throttled_below(0, &mut tried));
+		assert_eq!(
+			(at, found, tried),
+			(1, Ok(Some(perf::PERIODS[1])), vec![perf::PERIODS[1]])
+		);
+	}
+
+	#[test]
+	fn fails_closed_when_every_period_is_throttled() {
+		let mut tried = Vec::new();
+		let err = backoff(&mut 0, throttled_below(u64::MAX, &mut tried)).unwrap_err();
+		assert_eq!(tried, perf::PERIODS);
+		let last = perf::PERIODS[perf::PERIODS.len() - 1];
+		assert_eq!(err, format!("throttled every {last} cycles, even every {last} cycles"));
+	}
+
+	#[test]
+	fn retries_no_other_failure() {
+		let mut tried = 0;
+		let err = backoff(&mut 0, |_| -> Result<(), _> {
+			tried += 1;
+			Err(Failure::Other("lost samples".to_owned()))
+		})
+		.unwrap_err();
+		assert_eq!((tried, err.as_str()), (1, "lost samples"));
+	}
+
+	#[test]
+	fn profiles_both_sides_at_the_head_s_coarser_period() {
+		let (mut base, mut head) = (Vec::new(), Vec::new());
+		let mut at = 0;
+		let profiled = profile_pair(
+			&mut at,
+			throttled_below(0, &mut base),
+			throttled_below(perf::PERIODS[2], &mut head),
+		);
+		assert_eq!((at, profiled), (2, Ok(Some((perf::PERIODS[2], perf::PERIODS[2])))));
+		// The base again at the head's period, and the head's profile there kept.
+		assert_eq!(base, [perf::PERIODS[0], perf::PERIODS[2]]);
+		assert_eq!(head, perf::PERIODS);
+	}
+
+	#[test]
+	fn profiles_the_head_again_at_the_base_s_coarser_period() {
+		let (mut base, mut head) = (Vec::new(), Vec::new());
+		// The base throttles only once the head moved it on, as a load that rose would.
+		let mut calls = 0;
+		let mut at = 0;
+		let profiled = profile_pair(
+			&mut at,
+			|period| {
+				base.push(period);
+				calls += 1;
+				if calls == 2 && period < perf::PERIODS[2] {
+					Err(Failure::Throttled("throttled".to_owned()))
+				} else {
+					Ok(Some(period))
+				}
+			},
+			throttled_below(perf::PERIODS[1], &mut head),
+		);
+		assert_eq!((at, profiled), (2, Ok(Some((perf::PERIODS[2], perf::PERIODS[2])))));
+		assert_eq!(base, [perf::PERIODS[0], perf::PERIODS[1], perf::PERIODS[2]]);
+		assert_eq!(head, [perf::PERIODS[0], perf::PERIODS[1], perf::PERIODS[2]]);
+	}
+
+	#[test]
+	fn names_the_side_whose_sampling_stayed_throttled() {
+		let (mut base, mut head) = (Vec::new(), Vec::new());
+		let profiled = profile_pair(
+			&mut 0,
+			throttled_below(0, &mut base),
+			throttled_below(u64::MAX, &mut head),
+		);
+		assert!(matches!(profiled, Err((Which::Head, _))), "{profiled:?}");
 	}
 }
