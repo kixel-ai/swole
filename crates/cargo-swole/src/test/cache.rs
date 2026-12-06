@@ -211,7 +211,7 @@ pub(super) fn cpu() -> Result<String, String> {
 /// the sandbox runs a test: under `kernel.io_uring_disabled` 1 that loses a privileged runner's
 /// `CAP_SYS_ADMIN` and keeps a member of `kernel.io_uring_group` its group, as the test does.
 /// A host that cannot create one cannot sandbox a test either.
-pub(super) fn io_uring() -> Result<bool, String> {
+pub(crate) fn io_uring() -> Result<bool, String> {
 	#[cfg(target_os = "linux")]
 	{
 		// SAFETY: the child makes only raw system calls before it exits, as a fork of a process

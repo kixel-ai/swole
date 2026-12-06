@@ -119,6 +119,69 @@ pub(super) fn exec(args: &[String]) -> Result<(), String> {
 	Err(format!("cannot execute test {executable}: {error}"))
 }
 
+/// The step of the test sandbox a host refused.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Step {
+	/// Unprivileged user, network, IPC, and mount namespaces.
+	Namespaces,
+	/// Read-only mounts outside scratch, in the new mount namespace.
+	Mounts,
+	/// Landlock ABI 2's filesystem policy.
+	Landlock,
+}
+
+/// Whether this host lets a batch set up the sandbox `swole test` runs it in, as [`exec`] does:
+/// its namespaces, the read-only mounts outside scratch, and Landlock, tried in a child that exits
+/// after, so nothing outside it changes. Call it only while no other thread runs, since the child
+/// allocates after the fork. The outer error is the probe's own.
+pub(crate) fn probe() -> Result<Result<(), (Step, String)>, String> {
+	use std::io::{Read, Write};
+	let tmp = std::env::temp_dir();
+	let workspace = std::env::current_dir().map_err(|e| format!("cannot read the working directory: {e}"))?;
+	let exe = std::env::current_exe().map_err(|e| format!("cannot locate swole itself: {e}"))?;
+	let (mut reader, mut writer) = io::pipe().map_err(|e| format!("cannot probe the test sandbox: {e}"))?;
+	// SAFETY: the caller runs no other thread, so the child may allocate.
+	let pid = unsafe { libc::fork() };
+	if pid == 0 {
+		drop(reader);
+		let result = namespaces()
+			.map_err(|e| (1, e.to_string()))
+			.and_then(|()| private_mounts(&tmp).map_err(|e| (2, e.to_string())))
+			.and_then(|()| filesystem(&workspace, &exe, "", &tmp, None).map_err(|e| (3, e.to_string())));
+		let code = match result {
+			Ok(()) => 0,
+			Err((code, why)) => {
+				let _ = writer.write_all(why.as_bytes());
+				code
+			}
+		};
+		// SAFETY: ends the child without running the parent's exit handlers.
+		unsafe { libc::_exit(code) };
+	}
+	if pid == -1 {
+		return Err(format!("cannot probe the test sandbox: {}", io::Error::last_os_error()));
+	}
+	drop(writer);
+	let mut why = String::new();
+	let read = reader.read_to_string(&mut why);
+	let mut status = 0;
+	// SAFETY: the child just forked, which only this waits for.
+	while unsafe { libc::waitpid(pid, &mut status, 0) } == -1 {
+		let err = io::Error::last_os_error();
+		if err.kind() != io::ErrorKind::Interrupted {
+			return Err(format!("cannot probe the test sandbox: {err}"));
+		}
+	}
+	read.map_err(|e| format!("cannot probe the test sandbox: {e}"))?;
+	Ok(match libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status)) {
+		Some(0) => Ok(()),
+		Some(1) => Err((Step::Namespaces, why)),
+		Some(2) => Err((Step::Mounts, why)),
+		Some(3) => Err((Step::Landlock, why)),
+		_ => return Err(format!("the test sandbox probe ended abnormally ({status})")),
+	})
+}
+
 fn namespaces() -> io::Result<()> {
 	// SAFETY: these calls affect only this single-threaded batch launcher.
 	let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };

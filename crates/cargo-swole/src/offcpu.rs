@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::Measure;
 
 /// Where tracefs lists the kernel's tracepoints, mounted on its own or under debugfs.
-const TRACEFS: [&str; 2] = ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"];
+pub(crate) const TRACEFS: [&str; 2] = ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"];
 
 /// The futex operations that wait, of its command less its private and clock flags: `FUTEX_WAIT`,
 /// `FUTEX_LOCK_PI`, `FUTEX_WAIT_BITSET`, `FUTEX_WAIT_REQUEUE_PI`, and `FUTEX_LOCK_PI2`.
@@ -34,7 +34,7 @@ const FUTEX_FLAGS: u64 = FUTEX_PRIVATE | 256;
 
 /// The inode of the first PID namespace's `/proc/self/ns/pid`, which Linux fixes as
 /// `PROC_PID_INIT_INO`.
-const INIT_PID_NAMESPACE: &str = "pid:[4026531836]";
+pub(crate) const INIT_PID_NAMESPACE: &str = "pid:[4026531836]";
 
 /// `PR_TASK_PERF_EVENTS_DISABLE`, which the harness stops its events with as its clock stops.
 const STOP: u64 = 31;

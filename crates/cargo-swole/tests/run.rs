@@ -1743,6 +1743,19 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	assert_eq!(report["schema_version"], 1);
 	assert_eq!(report["skipped_by_valgrind"], serde_json::json!([gated]));
 	assert!(report["hidden_cpu_features"].is_array(), "{report}");
+	// The run's capabilities name the features Valgrind hides, as swole doctor does.
+	let capabilities = &report["capabilities"];
+	assert_eq!(capabilities["schema_version"], 1, "{capabilities}");
+	assert_eq!(
+		capabilities["checks"][0]["name"], "valgrind_cpu_features",
+		"{capabilities}"
+	);
+	let hidden = report["hidden_cpu_features"].as_array().unwrap();
+	assert_eq!(
+		capabilities["degraded"].as_array().unwrap().is_empty(),
+		hidden.is_empty(),
+		"{capabilities}"
+	);
 	// The allocation pass runs under Valgrind too, so it counts the fallback only Valgrind lists.
 	let slow = &report["benchmarks"]["a/benches/y.rs::slow[2]"]["head"];
 	assert_eq!(slow["alloc_count"]["value"], 0, "{slow}");
@@ -4245,4 +4258,56 @@ fn a_sim_compare_reuses_the_other_sides_count_when_nothing_it_read_differs() {
 	let (fresh, _, _) = compare(&["--no-cache"]);
 	assert_eq!(changed, fresh);
 	assert_eq!(repeated, fresh);
+}
+
+#[test]
+fn doctor_reports_each_check_and_changes_nothing() {
+	let dir = scratch("doctor");
+	let out = swole(&dir, &["doctor", "--json"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let doctor: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+	assert_eq!(doctor["schema_version"], 1, "{doctor}");
+	assert!(doctor["executable"]["path"].is_string(), "{doctor}");
+	let checks = doctor["checks"].as_array().unwrap();
+	let names: Vec<&str> = checks.iter().map(|check| check["name"].as_str().unwrap()).collect();
+	for name in [
+		"perf_counters",
+		"perf_kernel",
+		"sampling",
+		"offcpu_tracing",
+		"cpufreq_governor",
+		"valgrind",
+		"valgrind_cpu_features",
+		"stack_limit",
+		"tmp_exec",
+		"objdump",
+		"test_sandbox",
+		"test_io_uring",
+	] {
+		assert!(names.contains(&name), "{name}: {doctor}");
+	}
+	let mut degraded = Vec::new();
+	for check in checks {
+		let state = check["state"].as_str().unwrap();
+		assert!(
+			["available", "denied", "unsupported", "indeterminate"].contains(&state),
+			"{check}"
+		);
+		assert!(!check["unlocks"].as_str().unwrap().is_empty(), "{check}");
+		// A denied check is one the host can grant, so it says how.
+		if state == "denied" {
+			assert!(!check["fix"].as_array().unwrap().is_empty(), "{check}");
+		}
+		if state != "available" {
+			degraded.push(check["name"].clone());
+		}
+	}
+	assert_eq!(doctor["degraded"], serde_json::Value::from(degraded), "{doctor}");
+	// The text form names every check too, and the probes leave the scratch checkout as it was.
+	let text = swole(&dir, &["doctor"]);
+	assert!(text.status.success(), "{}", String::from_utf8_lossy(&text.stderr));
+	let text = String::from_utf8(text.stdout).unwrap();
+	assert!(names.iter().all(|name| text.contains(name)), "{text}");
+	assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0);
+	assert!(!swole(&dir, &["doctor", "--yaml"]).status.success());
 }

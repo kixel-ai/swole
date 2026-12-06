@@ -14,7 +14,7 @@ mod libtest;
 pub(crate) mod packages;
 mod process;
 #[cfg(target_os = "linux")]
-mod sandbox;
+pub(crate) mod sandbox;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;

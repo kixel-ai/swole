@@ -18,6 +18,7 @@ mod compare;
 #[cfg(target_os = "linux")]
 mod cores;
 mod diagnose;
+mod doctor;
 /// No host but Linux leases a core.
 #[cfg(not(target_os = "linux"))]
 mod cores {
@@ -110,12 +111,15 @@ usage: swole quick [<base>] [options] [-- cargo bench args...]
        swole list [-- cargo bench args...]
        swole test [<filter>...] [options] [-- cargo test args...]
        swole fingerprint quick|sim|bench
+       swole doctor [--json]
 
 quick counts each benchmark once, natively, with this host's perf counters, and with <base>
 again to learn its noise; sim counts each under Valgrind, the same on any host that shares its
 fingerprint; bench times each by wall clock, with every perf counter this host allows. With
 <base>, a commit, each measures <base> too, in a worktree of its own under ~/.cache/swole, and
-prints each change. test runs the workspace's tests instead (swole test --help).
+prints each change. test runs the workspace's tests instead (swole test --help). doctor
+reports what this host lets swole measure and test, and how to grant what it lacks; a run this
+host limits prints a `hint:` line naming each limit (swole doctor --help).
 
 inspect runs one benchmark under Valgrind (Linux, with objdump) and prints its hottest source
 lines and functions, each function's code size, and annotated disassembly, or with <base> what
@@ -279,6 +283,11 @@ fn cli(args: &[String]) -> Result<(), String> {
 		#[cfg(not(unix))]
 		"test" => Err("swole test needs Unix process groups".to_owned()),
 		"inspect" => inspect::inspect(rest),
+		"doctor" if rest.iter().any(|arg| arg == "--help" || arg == "-h") => {
+			println!("{}", doctor::USAGE);
+			Ok(())
+		}
+		"doctor" => doctor::doctor(rest),
 		"bisect" => bisect::bisect(rest),
 		"list" => {
 			let cargo = match rest.split_first() {
@@ -888,7 +897,16 @@ impl Counter {
 			}
 			Mode::Bench => unreachable!("bench times rather than counts"),
 		};
+		doctor::warn(&doctor::counted(&counter)?);
 		Ok(counter)
+	}
+
+	/// What the host lets swole count natively, for a counter that counts so.
+	pub(crate) fn host(&self) -> Option<&perf::Host> {
+		match &self.kind {
+			CounterKind::Valgrind(_) => None,
+			CounterKind::Perf { native, .. } => Some(&native.host),
+		}
 	}
 
 	/// The fingerprint and its inputs, a line each, of counts of benchmarks built with `rustflags`.

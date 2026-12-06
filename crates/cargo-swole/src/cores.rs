@@ -776,14 +776,11 @@ fn tune(sys: &Path, core: &[usize], cpu: usize, journal: &Path) -> Result<(Gover
 				continue;
 			}
 			let value = read(&path)?;
-			if let Err(e) = File::options().write(true).open(&path) {
-				return match e.kind() {
-					std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => kept(format!(
-						"since swole may not write {}: grant it as the README's Cores says",
-						path.display()
-					)),
-					_ => Err(format!("cannot open {}: {e}", path.display())),
-				};
+			if !writable(&path)? {
+				return kept(format!(
+					"since swole may not write {}: grant it as the README's Cores says",
+					path.display()
+				));
 			}
 			entries.push((cstring(&path), value.into_bytes()));
 		}
@@ -845,6 +842,70 @@ fn policies_of(sys: &Path, core: &[usize]) -> Result<Vec<PathBuf>, String> {
 		}
 	}
 	Ok(policies)
+}
+
+/// Whether swole may write `path`, opened for writing and closed again without a write.
+fn writable(path: &Path) -> Result<bool, String> {
+	match File::options().write(true).open(path) {
+		Ok(_) => Ok(true),
+		Err(e)
+			if matches!(
+				e.kind(),
+				std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+			) =>
+		{
+			Ok(false)
+		}
+		Err(e) => Err(format!("cannot open {}: {e}", path.display())),
+	}
+}
+
+/// Whether a `bench` run may switch the cores it may time on to the `performance` governor, read
+/// without leasing a core or writing a policy.
+#[derive(Debug, PartialEq)]
+pub enum Cpufreq {
+	/// No CPU swole may time on has a cpufreq policy, as in many VMs.
+	Absent,
+	/// The policy's driver offers no `performance` governor.
+	NoPerformance(PathBuf),
+	/// swole may not write this policy file.
+	Denied(PathBuf),
+	/// swole may write every policy file a run changes.
+	Writable,
+}
+
+/// [`Cpufreq`] for the CPUs [`reserve`] leases from.
+pub fn cpufreq(pmu: Option<&perf::Pmu>) -> Result<Cpufreq, String> {
+	let candidates = match pmu {
+		Some(pmu) => pmu.cpus.clone(),
+		None => performance()?,
+	};
+	cpufreq_in(Path::new(SYS), &candidates)
+}
+
+/// [`cpufreq`] with the kernel's CPUs described under `sys`.
+fn cpufreq_in(sys: &Path, candidates: &[usize]) -> Result<Cpufreq, String> {
+	let policies = policies_of(sys, candidates)?;
+	if policies.is_empty() {
+		return Ok(Cpufreq::Absent);
+	}
+	for policy in policies {
+		let path = policy.join("scaling_available_governors");
+		let available = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+		if !available.split_whitespace().any(|name| name == PERFORMANCE) {
+			return Ok(Cpufreq::NoPerformance(policy));
+		}
+		for name in TUNED {
+			let path = policy.join(name);
+			if name != TUNED[0] && !path.exists() {
+				continue;
+			}
+			if !writable(&path)? {
+				return Ok(Cpufreq::Denied(path));
+			}
+		}
+	}
+	Ok(Cpufreq::Writable)
 }
 
 /// The CPUs a cpufreq list such as `related_cpus` names, which separates them by spaces.
@@ -972,6 +1033,26 @@ mod tests {
 			.unwrap()
 			.trim()
 			.to_owned()
+	}
+
+	#[test]
+	fn probes_the_governor_without_writing_it() {
+		use std::os::unix::fs::PermissionsExt;
+		let dir = scratch("cpufreq");
+		let sys = sys(&dir, 2, 1, "powersave");
+		assert_eq!(cpufreq_in(&sys, &[0, 1]).unwrap(), Cpufreq::Writable);
+		assert_eq!(governor(&sys, 0), "powersave");
+		let policy = sys.join("cpufreq/policy1").canonicalize().unwrap();
+		std::fs::write(policy.join("scaling_available_governors"), "powersave\n").unwrap();
+		assert_eq!(cpufreq_in(&sys, &[1]).unwrap(), Cpufreq::NoPerformance(policy.clone()));
+		let file = sys.join("cpufreq/policy0/scaling_governor").canonicalize().unwrap();
+		std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+		// Root writes a file whatever its mode says.
+		// SAFETY: geteuid only reads the process's credentials.
+		if unsafe { libc::geteuid() } != 0 {
+			assert_eq!(cpufreq_in(&sys, &[0]).unwrap(), Cpufreq::Denied(file));
+		}
+		assert_eq!(cpufreq_in(&sys, &[5]).unwrap(), Cpufreq::Absent);
 	}
 
 	#[test]

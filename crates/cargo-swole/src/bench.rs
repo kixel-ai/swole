@@ -182,7 +182,12 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		);
 	}
 	// What traces where each benchmark's threads wait off the CPU.
-	let tracing = match crate::offcpu::Tracing::probe() {
+	let tracing = crate::offcpu::Tracing::probe();
+	let capabilities = crate::doctor::timed(&native.host, &tracing.as_ref().map(drop).map_err(Clone::clone));
+	if let Ok(checks) = &capabilities {
+		crate::doctor::warn(checks);
+	}
+	let tracing = match tracing {
 		Ok(tracing) => {
 			eprintln!(
 				"swole: tracing each benchmark's context switches, wakeups, and futex calls, for where its threads wait off the CPU"
@@ -962,7 +967,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			functions: &functions,
 			allocations: &alloc_profiles,
 		};
-		report(
+		let mut report = report(
 			&times,
 			&details,
 			&texts,
@@ -970,8 +975,9 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			profiles,
 			[(&base_host, &base_native), (&head_host, &head_native)],
 			sha,
-		)
-		.write(path)?;
+		);
+		report.capabilities(capabilities);
+		report.write(path)?;
 		eprintln!("swole: wrote {}", path.display());
 	}
 	if let Some((destination, export)) = publication {
