@@ -208,9 +208,10 @@ second is what profile.rs already takes.
 - **Fail** when there is no precise PMU, and never fall back to non-precise `cycles`.
 - **Before AMD ships:** repeated latency-weighted runs to set the sample count, and a check
   of whether the weights are fit to show as cycle shares or only as a latency diagnostic.
-- **Shipped AMD profiles:** the [cross-function audit](#cross-function-attribution-in-bench)
-  found that `bench`'s unweighted IBS samples can credit a cheap function with most of the
-  sample share during a stall in a neighboring function.
+- **AMD bench profiles:** `bench` reports dispatch samples per call. The
+  [cross-function audit](#cross-function-attribution-in-bench) found that unweighted IBS
+  samples can credit a cheap function with most of the sample share during a stall in a
+  neighboring function.
 - **Tracked in:** [#210](https://github.com/kixel-ai/swole/issues/210) (Intel PEBS, refusing AMD)
   and [#211](https://github.com/kixel-ai/swole/issues/211) (AMD IBS, latency-weighted).
 - **Leave out:** miss-event views until a consumer needs them. On Intel they would be cheap
@@ -219,8 +220,8 @@ second is what profile.rs already takes.
 
 ## Cross-function attribution in bench
 
-On a Ryzen 9 9950X (Zen 5), the hot-function table credited about 87% of sampled cycles to
-the cheap caller and its inlined work while its callee spent the time chasing a pointer in DRAM.
+On a Ryzen 9 9950X (Zen 5), the old hot-function table labeled samples as cycles and credited
+about 87% to the cheap caller and its inlined work while its callee chased a pointer in DRAM.
 The table showed 74.29% for `cheap_caller`, 12.82% for its inlined `cheap` adds, and 12.34%
 for the callee's inlined `chase` load, from 5,048 samples. This was a standalone
 `swole bench --report` run of the same loop body, wrapped in a harness benchmark with the
@@ -261,7 +262,7 @@ instructions.
 ### Audit setup
 
 - On Zen 5, perf 7.3.7 recorded `cycles:pp -R` at the shipped period of 250,007 on CPU 2,
-  with paranoid −1. The fixed period made sample-count shares equivalent to the table's
+  with paranoid −1. The fixed period made sample-count shares equivalent to the old table's
   period-weighted shares. Each recording held 9,528–13,277 samples. For the latency
   comparison, subtract `IbsOpData[15:0]` (completion to retirement) from
   `IbsOpData[31:16]` (tag to retirement) and sum by function. Samples without a matching raw

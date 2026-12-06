@@ -182,12 +182,29 @@ pub struct Perf {
 /// worker that lives shorter than a period would go unseen.
 #[derive(Clone, Debug)]
 pub struct Sampling {
-	/// What takes the samples, for the run's log.
-	pub by: &'static str,
+	/// What takes the samples and how to interpret them.
+	pub sampler: Sampler,
 	pub(crate) attr: Attr,
 }
 
-/// The cycles each sample stands for: some 20,000 samples a second at 5 GHz, 5,000 over the quarter
+/// The PMU backend for `cycles:pp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sampler {
+	Ibs,
+	Pebs,
+}
+
+impl Sampler {
+	/// The backend's name in the run's output.
+	pub fn name(self) -> &'static str {
+		match self {
+			Self::Ibs => "AMD IBS op",
+			Self::Pebs => "PEBS",
+		}
+	}
+}
+
+/// The fixed sampling period: some 20,000 samples a second at 5 GHz, 5,000 over the quarter
 /// second of calls a profile takes. A fixed period, since the kernel starts one it adjusts toward a
 /// rate at a single cycle, and stops a CPU's sampling for a while as such a burst comes in. Prime,
 /// so no loop's length divides it and lands every sample on the same instruction.
@@ -201,13 +218,13 @@ impl Sampling {
 	/// buffer as large as each CPU's in a profile.
 	#[cfg(target_os = "linux")]
 	fn probe(pmu: &Pmu) -> Result<Self, String> {
-		let by = if Path::new(PMUS).join("ibs_op").is_dir() {
-			"AMD IBS op"
+		let sampler = if Path::new(PMUS).join("ibs_op").is_dir() {
+			Sampler::Ibs
 		} else {
-			"PEBS"
+			Sampler::Pebs
 		};
 		let sampling = Self {
-			by,
+			sampler,
 			attr: Attr {
 				kind: PERF_TYPE_HARDWARE,
 				size: size_of::<Attr>() as u32,

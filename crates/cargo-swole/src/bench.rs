@@ -177,7 +177,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		eprintln!(
 			"swole: sampling {which} with {} by {}, every {} cycles, for {what}",
 			perf::Sampling::NAME,
-			sampling.by,
+			sampling.sampler.name(),
 			perf::PERIOD
 		);
 	}
@@ -945,10 +945,10 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	let [base_timed, head_timed] = swept(&times, &details);
 	print!("{}", crate::scaling::table(paired.then_some(&base_timed), &head_timed));
 	if let Some(sampling) = &sampling {
-		print!("{}", crate::profile::table(&profiles, pick.names(), sampling));
+		print!("{}", crate::profile::table(&profiles, pick.names(), sampling.sampler));
 		print!(
 			"{}",
-			crate::profile::hottest(&hot, times.len(), options.all_details, sampling)
+			crate::profile::hottest(&hot, times.len(), options.all_details, sampling.sampler)
 		);
 	}
 	let sha = checkout.as_ref().map(|checkout| checkout.sha.as_str());
@@ -1216,7 +1216,8 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, String> {
 		let executable = std::fs::canonicalize(command.get_program()).ok();
 		let armed = crate::profile::arm(&mut command, how.sampling, how.cpus)?;
 		let mut process = Process::start(&job.label, command, dir)?;
-		let mut rings = armed.rings(process.child.id())?;
+		let sampler = how.sampling.sampler;
+		let mut rings = armed.rings(process.child.id(), sampler)?;
 		let Some(window) = process.profiles.take() else {
 			let failure = profiled_nothing(&job.label, &process.dir);
 			process.finish()?;
@@ -1237,7 +1238,7 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, String> {
 		let warm = rings.times()?;
 		let started = Instant::now();
 		let mut calls = 0;
-		let mut samples = crate::profile::Samples::default();
+		let mut samples = crate::profile::Samples::new(sampler);
 		while timed(calls, how.call) < PROFILED && started.elapsed() < PROFILE_WALL {
 			let (sample, taken) = rings.during(|| process.sample(how.iterations))?;
 			sample?;
@@ -1253,20 +1254,20 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, String> {
 			Some(share) if share < 1.0 => {
 				return Err(format!(
 					"{}: the PMU sampled it for only {:.1}% of the time its sampling was on, as when another perf \
-					 event holds {}, so its profile misses cycles",
+					 event holds {}, so its profile is incomplete",
 					job.label,
 					share * 100.0,
-					how.sampling.by
+					sampler.name()
 				));
 			}
 			Some(_) => {}
 			None => return Err(format!("{}: its sampling never started", job.label)),
 		}
-		// A sample missed is cycles no function holds, and the rest would claim them.
+		// A missed sample skews the shares toward the functions still represented.
 		if samples.lost > 0 || samples.throttled > 0 {
 			return Err(format!(
 				"{}: the kernel dropped {} samples and stopped sampling {} times while profiling it, so its profile \
-				 misses cycles: its interrupts took too long, as kernel.perf_event_max_sample_rate shows",
+				 is incomplete: its interrupts took too long, as kernel.perf_event_max_sample_rate shows",
 				job.label, samples.lost, samples.throttled
 			));
 		}
@@ -1274,7 +1275,7 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, String> {
 		// later room to say it dropped.
 		if samples.filled > 0 {
 			return Err(format!(
-				"{}: a sample of {} calls filled a CPU's ring buffer faster than swole read it while profiling it, so its profile may miss cycles",
+				"{}: a sample of {} calls filled a CPU's ring buffer faster than swole read it while profiling it, so its profile may be incomplete",
 				job.label, how.iterations
 			));
 		}
