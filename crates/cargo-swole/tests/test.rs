@@ -1272,6 +1272,65 @@ mod embeds {
 	const SKIPPED: &str = "so Cargo did not run";
 
 	#[test]
+	fn records_and_replays_builds_in_custom_target_directories() {
+		let scratch = scratch("swole-test-custom-target");
+		let outside = scratch.join("outside");
+		std::fs::create_dir(&outside).unwrap();
+		let outside_arg = format!("--target-dir={}", outside.display());
+		for (name, args, target) in [
+			("relative", &["--target-dir", "custom"][..], Path::new("custom")),
+			("outside", &[outside_arg.as_str()][..], outside.as_path()),
+			(
+				"config",
+				&["--config", "build.target-dir='custom'"][..],
+				Path::new("custom"),
+			),
+		] {
+			let dir = scratch.join(name);
+			std::fs::create_dir_all(dir.join("src")).unwrap();
+			std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"fx\"\nedition = \"2024\"\n").unwrap();
+			std::fs::write(
+				dir.join("build.rs"),
+				r#"fn main() {
+	println!("cargo::rerun-if-changed=build.rs");
+	let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+	std::fs::write(out.join("value.txt"), "generated").unwrap();
+}
+"#,
+			)
+			.unwrap();
+			std::fs::write(
+				dir.join("src/lib.rs"),
+				r#"#[test]
+fn reads_generated() {
+	assert_eq!(include_str!(concat!(env!("OUT_DIR"), "/value.txt")), "generated");
+}
+"#,
+			)
+			.unwrap();
+			let cache = scratch.join(format!("{name}-cache"));
+			let mut flags = vec!["--no-clippy", "--"];
+			flags.extend_from_slice(args);
+			let (passed, report) = packages_run(&dir, &cache, &flags, &[]);
+			if report.contains("cannot set up the test namespaces")
+				|| report.contains("cannot restrict the test filesystem")
+			{
+				return;
+			}
+			assert!(
+				passed && !report.contains("changed while this one built"),
+				"{name}: {report}"
+			);
+			// The generated file was a build output, so replay does not need it or the binary.
+			let target = dir.join(target);
+			std::fs::remove_dir_all(&target).unwrap();
+			let (passed, report) = packages_run(&dir, &cache, &flags, &[]);
+			assert!(passed && report.contains(SKIPPED), "{name}: {report}");
+			assert!(!target.exists(), "{name}: {report}");
+		}
+	}
+
+	#[test]
 	fn replays_a_build_without_cargo_from_another_checkout_for_the_same_request_alone() {
 		let dir = packages_fixture("swole-test-packages", true);
 		let cache = dir.join("cache");

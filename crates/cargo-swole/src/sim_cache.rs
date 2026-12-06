@@ -80,7 +80,7 @@ impl Cache {
 				return None;
 			}
 		};
-		let (workspace, target) = cargo::sim_workspace(dir, &options.cargo).ok()?;
+		let (workspace, target) = cargo::workspace_layout(dir, &options.cargo).ok()?;
 		let request = Request::sim(dir, &options.cargo, &target).ok()??;
 		if workspace.canonicalize().ok()? != request.root {
 			return None;

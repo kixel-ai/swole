@@ -421,7 +421,10 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		return Ok(());
 	}
 	let dir = Path::new(".");
-	let layout = options.caches().then(|| layout(dir, &options.cargo)).transpose()?;
+	let layout = options
+		.caches()
+		.then(|| cargo::workspace_layout(dir, &options.cargo))
+		.transpose()?;
 	let mut units = packages::Built::default();
 	let mut binaries = build(
 		dir,
@@ -935,32 +938,6 @@ fn artifacts(mut cargo: Command, units: &mut packages::Built) -> Result<Vec<Arti
 		return Err(format!("the build failed ({status})"));
 	}
 	Ok(built)
-}
-
-/// The root of the workspace in `dir` and its target directory, as Cargo names them.
-fn layout(dir: &Path, cargo: &[String]) -> Result<(PathBuf, PathBuf), String> {
-	let mut command = Command::new("cargo");
-	command.args(["metadata", "--no-deps", "--format-version", "1"]);
-	if let Some(path) = cargo::manifest_path(cargo) {
-		command.args(["--manifest-path", path]);
-	}
-	let out = command
-		.current_dir(dir)
-		.stderr(Stdio::inherit())
-		.output()
-		.map_err(|e| format!("cannot run cargo metadata: {e}"))?;
-	if !out.status.success() {
-		return Err(format!("cargo metadata failed ({})", out.status));
-	}
-	let metadata: Value =
-		serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata printed no JSON: {e}"))?;
-	let path = |key: &str| {
-		metadata[key]
-			.as_str()
-			.map(PathBuf::from)
-			.ok_or(format!("cargo metadata named no {key}"))
-	};
-	Ok((path("workspace_root")?, path("target_directory")?))
 }
 
 /// Builds the tests of the workspace in `dir`, and returns how to launch each test binary,

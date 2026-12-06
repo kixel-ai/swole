@@ -705,9 +705,9 @@ fn workspace_metadata(dir: &Path, args: &[String]) -> Result<Value, String> {
 	serde_json::from_slice(&out).map_err(|e| format!("cargo metadata printed something not JSON: {e}"))
 }
 
-/// The workspace and target selected by the same Cargo request as a sim build.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn sim_workspace(dir: &Path, args: &[String]) -> Result<(PathBuf, PathBuf), String> {
+/// The workspace and target directory selected by the Cargo build request.
+#[cfg(unix)]
+pub(crate) fn workspace_layout(dir: &Path, args: &[String]) -> Result<(PathBuf, PathBuf), String> {
 	let metadata = workspace_metadata(dir, args)?;
 	let path = |name: &str| {
 		metadata[name]
@@ -716,7 +716,8 @@ pub(crate) fn sim_workspace(dir: &Path, args: &[String]) -> Result<(PathBuf, Pat
 			.ok_or_else(|| format!("cargo metadata returned no {name}"))
 	};
 	let target = match arg_value(args, "--target-dir") {
-		Some(target) => dir.join(target),
+		Some(target) => std::path::absolute(dir.join(target))
+			.map_err(|e| format!("cannot resolve target directory {target}: {e}"))?,
 		None => path("target_directory")?,
 	};
 	Ok((path("workspace_root")?, target))
