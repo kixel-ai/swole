@@ -2649,7 +2649,8 @@ mod tests {
 				local: false,
 				runner: ["sh", "-c", script, "sh"].map(OsString::from).to_vec(),
 				dir: PathBuf::from("."),
-				env: BTreeMap::new(),
+				// The launch clears the environment, and sleep is found through PATH.
+				env: BTreeMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap())]),
 			},
 		}
 	}
@@ -2676,7 +2677,7 @@ mod tests {
 	#[cfg(unix)]
 	fn lists_a_slow_runner_past_a_short_timeout() {
 		// The runner takes longer to list than --timeout gives a test.
-		let binary = slow_binary("sleep 0.5; echo 'tests::a: test'");
+		let binary = slow_binary("sleep 0.5 && echo 'tests::a: test'");
 		assert_eq!(list_under("100ms", &binary, list_budget).unwrap(), ["tests::a"]);
 	}
 
