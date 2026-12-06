@@ -903,9 +903,9 @@ the measures prints the three to five functions whose sampled self cycles a call
 thread, moved the benchmark's cycles most its way, past three only until they explain the
 majority of that change, and `--report` writes every function of each side under the
 benchmark's `functions`. A profile whose sampling the kernel stopped for a while, since its
-interrupts came faster than `kernel.perf_event_max_sample_rate` allows, runs again every 500,009
-cycles, then every 1,000,003, and a paired base runs again at the period its head ended at, so
-both sides compare at one resolution. A sample the kernel dropped, a stretch it stopped sampling
+interrupts came faster than `kernel.perf_event_max_sample_rate` allows, runs again at about twice
+the period, then four times it, which the run's later profiles start from, and a paired side runs
+again at the coarser period the other ended at, so both sides compare at one resolution. A sample the kernel dropped, a stretch it stopped sampling
 even at the coarsest period, or a ring buffer that filled fails the run where the final verdict flags the change, since the other
 functions would claim its cycles; elsewhere the benchmark names no functions, and says why. A benchmark
 that times itself names no functions, since its calls may hold work its time leaves out, nor does

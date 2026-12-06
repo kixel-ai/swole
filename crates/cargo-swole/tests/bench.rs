@@ -625,7 +625,7 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		.trim_end_matches('%')
 		.parse()
 		.unwrap();
-	assert!(change > 50.0, "{table}");
+	assert!(change > 300.0, "{table}");
 	// What `work` recorded pairs as its time does, each pair's ratio exact, and reaches `--out` as a
 	// count a call, with its interval.
 	assert!(
