@@ -25,6 +25,7 @@ use std::time::{Duration, SystemTime};
 use serde_json::{Value, json};
 
 use super::cache::{Cache, Roots, observe, tree, variable};
+use crate::inputs::{Artifact, ArtifactDirs, build_script_output};
 use crate::task_cache::{Input, Key};
 
 /// Names the scheme the keys and results below follow; a change to any of them changes it.
@@ -331,14 +332,12 @@ fn parse(line: &str, roots: &Roots) -> Option<Binary> {
 pub(crate) struct Built {
 	/// Each unit's dep-info, rustc's beside its output, with its package's manifest.
 	deps: Vec<(PathBuf, PathBuf)>,
-	/// Each output Cargo copied up out of rustc's directory, with its package's manifest, whose
-	/// dep-info is rustc's beside the file it copied.
-	copied: Vec<(PathBuf, PathBuf)>,
-	/// Each directory rustc wrote a unit to.
-	dirs: BTreeSet<PathBuf>,
+	/// Each local output Cargo copied out of rustc's directory, with its package id.
+	copied: Vec<(String, PathBuf)>,
+	artifacts: ArtifactDirs,
 	/// Each local package's manifest, by Cargo's package id.
 	local: BTreeMap<String, PathBuf>,
-	/// Each build script's output, by its package id, with the variables it set for its package.
+	/// Each build script's `OUT_DIR`, by package id, with the variables it sets.
 	scripts: BTreeMap<String, (PathBuf, BTreeSet<String>)>,
 }
 
@@ -355,50 +354,26 @@ impl Built {
 						.as_str()
 						.ok_or("cargo reported an artifact without its manifest")?,
 				);
-				let filenames = message["filenames"]
-					.as_array()
-					.ok_or("cargo reported an artifact without filenames")?;
-				let first = filenames
-					.first()
-					.and_then(Value::as_str)
-					.ok_or("cargo reported an artifact without filenames")?;
-				for name in filenames.iter().filter_map(Value::as_str) {
-					if let Some(dir) = Path::new(name).parent()
-						&& dir.file_name().is_some_and(|dir| dir == "deps")
-					{
-						self.dirs.insert(dir.to_owned());
-					}
-				}
+				let artifact = self.artifacts.note(message)?;
 				if id.starts_with("path+") {
 					self.local.insert(id.to_owned(), manifest.clone());
-				}
-				let first = Path::new(first);
-				let rustcs = first
-					.parent()
-					.and_then(Path::file_name)
-					.is_some_and(|dir| dir == "deps")
-					|| first
-						.file_name()
-						.and_then(|name| name.to_str())
-						.is_some_and(|name| name.starts_with("build-script-"));
-				match rustcs {
-					true => self.deps.push((manifest, crate::inputs::dep_info(first))),
-					false => self.copied.push((manifest, first.to_owned())),
+					match artifact {
+						Artifact::DepInfo(path) => self.deps.push((manifest, path)),
+						Artifact::Copied(path) => self.copied.push((id.to_owned(), path)),
+					}
 				}
 			}
 			Some("build-script-executed") => {
 				let out = message["out_dir"]
 					.as_str()
 					.ok_or("cargo reported a build script run without its OUT_DIR")?;
-				let out = Path::new(out);
 				let set = message["env"]
 					.as_array()
 					.ok_or("cargo reported a build script run without the variables it set")?
 					.iter()
 					.filter_map(|pair| pair.get(0)?.as_str().map(str::to_owned))
 					.collect();
-				self.scripts
-					.insert(id.to_owned(), (out.parent().unwrap_or(out).join("output"), set));
+				self.scripts.insert(id.to_owned(), (PathBuf::from(out), set));
 			}
 			_ => {}
 		}
@@ -413,8 +388,8 @@ impl Built {
 		request: &Request,
 		environment: impl Fn(&str) -> Option<Input>,
 	) -> Result<Vec<Input>, String> {
-		for (output, _) in self.scripts.values() {
-			let text = std::fs::read_to_string(output).map_err(|e| format!("cannot read {}: {e}", output.display()))?;
+		for (out, _) in self.scripts.values() {
+			let (output, text) = build_script_output(out)?;
 			// A static archive selected by the script is invisible to the guest loader and
 			// rustc's dep-info. Cargo's actual executable still qualifies for per-row replay.
 			if text.lines().filter_map(directive).any(|line| {
@@ -636,11 +611,9 @@ fn inputs(
 		}
 	}
 	let mut deps = built.deps.clone();
-	for (manifest, output) in &built.copied {
-		if packages.contains_key(manifest) {
-			let copied = crate::inputs::copied_from(output, &built.dirs).map_err(Unkeyed)?;
-			deps.push((manifest.clone(), crate::inputs::dep_info(&copied)));
-		}
+	for (id, output) in &built.copied {
+		let dep = built.artifacts.copied_dep_info(id, output).map_err(Unkeyed)?;
+		deps.push((built.local[id].clone(), dep));
 	}
 	for (manifest, path) in &deps {
 		let Some(inputs) = packages.get_mut(manifest) else {
@@ -680,12 +653,11 @@ fn inputs(
 	// What a dependency's script reruns on under the target directory, which each package's task
 	// keys, since the workspace's is found before the target directory is known.
 	let mut built_reruns = Vec::new();
-	for (id, (output, _)) in &built.scripts {
+	for (id, (out, _)) in &built.scripts {
+		let (_, text) = build_script_output(out).map_err(Unkeyed)?;
 		let Some(manifest) = built.local.get(id) else {
 			// A dependency's script reruns on what it says, as a local one does, beside the sources
 			// its lockfile pins; whichever package it builds for, the workspace keys it.
-			let text = std::fs::read_to_string(output)
-				.map_err(|e| Unkeyed(format!("cannot read {}: {e}", output.display())))?;
 			for directive in text.lines().filter_map(directive) {
 				if let Some(var) = directive.strip_prefix("rerun-if-env-changed=") {
 					workspace.push(environment(var)?);
@@ -711,8 +683,6 @@ fn inputs(
 		};
 		let dir = manifest.parent().unwrap_or(manifest);
 		let inputs = packages.entry(manifest.clone()).or_default();
-		let text =
-			std::fs::read_to_string(output).map_err(|e| Unkeyed(format!("cannot read {}: {e}", output.display())))?;
 		let mut reruns = false;
 		for directive in text.lines().filter_map(directive) {
 			if let Some(path) = directive.strip_prefix("rerun-if-changed=") {
@@ -843,7 +813,7 @@ mod tests {
 		};
 		let output = root.join("output");
 		let mut built = Built::default();
-		built.scripts.insert("sdk".into(), (output.clone(), BTreeSet::new()));
+		built.scripts.insert("sdk".into(), (root.join("out"), BTreeSet::new()));
 		for directives in [
 			"cargo::rustc-link-search=native=/opt/sdk/lib\ncargo::rustc-link-lib=static=codec\n",
 			"cargo:rustc-flags=-L /opt/sdk/lib -l static=codec\n",
@@ -899,7 +869,8 @@ mod tests {
 		let root = scratch.0.join("ws");
 		let target = root.join("target");
 		let header = target.join("gen/h.h");
-		let output = target.join("debug/build/dep-1/output");
+		let unit = target.join("debug/build/dep/1");
+		let output = unit.join("run/stdout");
 		std::fs::create_dir_all(header.parent().unwrap()).unwrap();
 		std::fs::create_dir_all(output.parent().unwrap()).unwrap();
 		std::fs::create_dir_all(root.join("app/src")).unwrap();
@@ -916,10 +887,14 @@ mod tests {
 		let manifest = root.join("app/Cargo.toml");
 		let mut built = Built::default();
 		built.local.insert("path+file:///ws/app#0.1.0".into(), manifest.clone());
-		built.scripts.insert(
-			"registry+https://github.com/rust-lang/crates.io-index#dep@1.0.0".into(),
-			(output, BTreeSet::new()),
-		);
+		built
+			.note(&json!({
+				"reason": "build-script-executed",
+				"package_id": "registry+https://github.com/rust-lang/crates.io-index#dep@1.0.0",
+				"out_dir": unit.join("out"),
+				"env": [],
+			}))
+			.unwrap();
 		let Ok(inputs) = inputs(&roots, &request, &built, |var| Ok(env(&roots, var))) else {
 			panic!("the build is keyed");
 		};
