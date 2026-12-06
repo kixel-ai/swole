@@ -1986,6 +1986,8 @@ fn build(
 		cargo.arg("--benches");
 	}
 	cargo.args(args).current_dir(dir).stdout(Stdio::piped());
+	// The linker variables changed for the build, which a launch gets back as the caller set them.
+	let mut relinked = BTreeSet::new();
 	// A Nix shell's empty `$out/lib` rpath would bake the checkout's path into each benchmark. The
 	// shell's `$out` is `<dir>/outputs/out` under the directory it was entered from, which a base
 	// `bench` builds in another worktree shares with the working tree's build, so both drop it.
@@ -1998,6 +2000,7 @@ fn build(
 		let mut linked = env.clone();
 		for root in std::iter::once(workspace).chain(shell) {
 			let changed = unused_rpaths(&linked, root)?;
+			relinked.extend(changed.keys().cloned());
 			linked.extend(changed.clone());
 			cargo.envs(changed);
 		}
@@ -2041,6 +2044,14 @@ fn build(
 	}
 	let (native_paths, pkg_config_scripts) = native.resolve(export_root.unwrap_or(dir), workspace)?;
 	let mut launches = launches(captures)?;
+	for launch in launches.values_mut() {
+		for name in &relinked {
+			match env.get(name) {
+				Some(value) => launch.env.insert(name.clone(), value.clone()),
+				None => launch.env.remove(name),
+			};
+		}
+	}
 	// The fingerprint reads GLIBC_TUNABLES from swole's environment, so a Cargo `[env]`
 	// that sets another would count under a label that does not describe it.
 	let tunables = std::env::var("GLIBC_TUNABLES").ok();
