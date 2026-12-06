@@ -941,21 +941,8 @@ fn artifacts(mut cargo: Command, units: &mut packages::Built) -> Result<Vec<Arti
 
 /// The root of the workspace in `dir` and its target directory, as Cargo names them.
 fn layout(dir: &Path, cargo: &[String]) -> Result<(PathBuf, PathBuf), String> {
-	let mut command = Command::new("cargo");
-	command.args(["metadata", "--no-deps", "--format-version", "1"]);
-	if let Some(path) = cargo::manifest_path(cargo) {
-		command.args(["--manifest-path", path]);
-	}
-	let out = command
-		.current_dir(dir)
-		.stderr(Stdio::inherit())
-		.output()
-		.map_err(|e| format!("cannot run cargo metadata: {e}"))?;
-	if !out.status.success() {
-		return Err(format!("cargo metadata failed ({})", out.status));
-	}
-	let metadata: Value =
-		serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata printed no JSON: {e}"))?;
+	let out = cargo::workspace(dir, cargo, &["metadata", "--no-deps", "--format-version", "1"])?;
+	let metadata: Value = serde_json::from_slice(&out).map_err(|e| format!("cargo metadata printed no JSON: {e}"))?;
 	let path = |key: &str| {
 		metadata[key]
 			.as_str()
@@ -975,15 +962,16 @@ fn settle(dir: &Path, cargo: &[String], workspace: &Path, target: &Path) {
 	if workspace.join("Cargo.lock").exists() || args().any(|arg| arg == "--locked" || arg == "--frozen") {
 		return;
 	}
+	// Resolves as the build does, without downloading any crate it may not build.
 	let mut command = Command::new("cargo");
-	command.args(["metadata", "--format-version", "1"]);
+	command.arg("generate-lockfile");
 	if let Some(path) = cargo::manifest_path(cargo) {
 		command.args(["--manifest-path", path]);
 	}
 	let mut rest = args();
 	while let Some(arg) = rest.next() {
 		match arg.as_str() {
-			"--offline" => _ = command.arg(arg),
+			"--offline" | "--ignore-rust-version" => _ = command.arg(arg),
 			"--config" => _ = command.arg(arg).args(rest.next()),
 			_ if arg.starts_with("--config=") => _ = command.arg(arg),
 			_ => {}
