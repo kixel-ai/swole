@@ -42,7 +42,7 @@ Use a runner and harness from the same release: the runner refuses a harness who
 version differs from its own, and `cargo install --locked cargo-swole@<version>` pins one. A Git
 or Nix build of a revision pairs with the harness at that same revision, since two revisions
 sharing a version pass the check. Outside Nix, put Valgrind 3.20 or later on `PATH`
-for `sim` and `inspect`, and `objdump` for `inspect`.
+for `sim` and `inspect` (but not `inspect --native`), and `objdump` for `inspect`.
 
 The commands below show usage with swole harness targets. CodSpeed targets execute their
 benchmarks during discovery, including `swole list`. Run `swole --help` for the installed
@@ -52,7 +52,7 @@ runner's full command and option list.
 swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
 swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
 swole bench [<base>] [--save-builds <dir>] [--base-builds <dir>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
-swole inspect <benchmark> [<base>] [-- <cargo bench args>]
+swole inspect [--native] <benchmark> [<base>] [-- <cargo bench args>]
 swole bisect <good> <bad> [--mode quick|sim] [--benchmarks <file>] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
 swole list [-- <cargo bench args>]   # each benchmark's name a line, as --benchmarks reads them, none run
 swole fingerprint sim|quick|bench
@@ -194,11 +194,13 @@ instructions, and two layouts or branch patterns that run the same instructions 
 Simulating takes Callgrind two to three times as long as counting alone: 2.2 times, 5.5 s to 12.3 s,
 on a debug build's loop of 20 million loads and stores.
 
-Callgrind stays the simulator because no alternative beats it by enough. A prototype QEMU TCG
-plugin measured slower than Callgrind on moq's benchmarks, and a DynamoRIO client is estimated
-at about 3 times as fast at best. Both would count at addresses the host kernel picks, so their
-misses would stop repeating across hosts. [docs/sim-backends.md](https://github.com/kixel-ai/swole/blob/main/docs/sim-backends.md) records the
-numbers.
+Callgrind is the simulator today. A QEMU TCG plugin and a DynamoRIO client do not beat it by
+enough, and both would count at addresses the host kernel picks, so their misses would stop
+repeating across hosts. A prototype built-in x86_64 translator counted moq's, rind's, and swole's
+benchmarks 5 to 14 times faster, basic heap totals included in the same pass, and the 8 it
+compared repeated exactly across runs and across two hosts presented the same CPUID and libc. It
+does not yet run threads, deliver signals, or attribute costs to callers and lines. [docs/sim-backends.md](https://github.com/kixel-ai/swole/blob/main/docs/sim-backends.md)
+records the numbers.
 
 ### Hot functions
 
@@ -1364,7 +1366,7 @@ fits alone). Unlike the table, it keeps the sweeps that held, and those only one
 
 ## Inspect
 
-`swole inspect <benchmark> [<base>] [-- <cargo bench args>]` says where one benchmark's simulated
+`swole inspect [--native] <benchmark> [<base>] [-- <cargo bench args>]` says where one benchmark's simulated
 cost falls inside its hot functions, so a missed vectorization, an inlining change, a bounds
 check, or bloated code reads off one command. It builds the benchmarks with symbols and line
 tables, like `bench`, and runs the one named, a whole name or any part that names only one,
@@ -1384,9 +1386,21 @@ a watched harness leaves no measured window. It prints:
   more ran.
 
 Valgrind cannot run code paths that need CPU features it lacks, such as AVX-512, and it models
-a fixed cache and branch predictor, so `inspect` cannot show what real hardware does.
-[docs/native-inspect.md](https://github.com/kixel-ai/swole/blob/main/docs/native-inspect.md) records a
-spike that measured precise AMD IBS and Intel PEBS samples for a native mode instead.
+a fixed cache and branch predictor, so it cannot show what real hardware does. `swole inspect
+--native <benchmark>` does instead: it builds and times the benchmark as `bench` does, on a leased
+core, then samples a second of its timed calls, some 20,000 samples at 5 GHz (fewer at the coarser
+periods it takes while the kernel throttles it), with precise cycles
+(`cycles:pp`) that Intel's PEBS lands on the instruction that stalled, and prints each function's,
+source line's, and instruction's share of every sample, the three hottest symbols disassembled,
+`global_asm!` code with no line table and shared libraries' among them. Shares move with the
+host's load and the core's other hardware thread, so the report says they are one run's. It needs
+what `bench`'s [function sampling](#functions) needs, `perf_event_paranoid` at most 0 or
+`CAP_PERFMON` ([Privileges](#privileges)), and fails rather than sample imprecise cycles,
+whose samples land past the stalled instruction: on a host with no precise PMU, on any CPU but
+Intel's, and on AMD, whose IBS samples need latency weighting first
+([#211](https://github.com/kixel-ai/swole/issues/211)). It takes no `<base>`.
+[docs/native-inspect.md](https://github.com/kixel-ai/swole/blob/main/docs/native-inspect.md) records
+the spike that measured both vendors' samples.
 
 With `<base>`, a commit, it profiles `<base>` in compare's worktree too, and instead prints each
 count, symbol size, and `.text` as base → head, the source lines whose cost moved most, and for
