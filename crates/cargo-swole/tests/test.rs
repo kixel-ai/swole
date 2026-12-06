@@ -981,8 +981,12 @@ mod isolation {{
 	/// with, and neither variable rebuilds.
 	#[test]
 	fn forwards_the_callers_diagnostics_and_keys_only_rust_log() {
-		let dir = fixture(
-			"swole-test-diagnostics",
+		// One package of one library, so a run whose build inputs match replays without Cargo.
+		let dir = scratch("swole-test-diagnostics");
+		std::fs::create_dir_all(dir.join("src")).unwrap();
+		std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"fx\"\nedition = \"2024\"\n").unwrap();
+		std::fs::write(
+			dir.join("src/lib.rs"),
 			r#"
 #[cfg(test)]
 mod diagnostics {
@@ -995,7 +999,8 @@ mod diagnostics {
 	}
 }
 "#,
-		);
+		)
+		.unwrap();
 		let cache = dir.join("cache");
 		let run = |env: &[(&str, &str)]| {
 			let mut command = strict(&dir, &["--no-clippy", "--jobs", "1", "diagnostics::"]);
