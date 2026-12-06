@@ -518,7 +518,7 @@ pub fn test(args: &[String]) -> Result<(), String> {
 			format!("no test's name contains {}", options.filters.join(" or "))
 		});
 	}
-	let mut batches = batches(selected, jobs);
+	let mut batches = batches(selected, jobs, |binary| digests[binary].is_some());
 	if let Some(seed) = &mut seed {
 		shuffle_order(&mut batches, seed);
 	}
@@ -651,7 +651,7 @@ fn replay(options: &Options, request: &packages::Request, jobs: usize, started: 
 	if total == 0 {
 		return Ok(false);
 	}
-	let batches = batches(selected, jobs);
+	let batches = batches(selected, jobs, |_| true);
 	let replayed = parallel(jobs, &batches, |batch| {
 		let binary = &binaries[batch.binary];
 		let launch = cache::Launch {
@@ -1472,16 +1472,22 @@ fn shuffle_order<T>(values: &mut [T], seed: &mut u64) {
 	}
 }
 
+/// How many batches the test cache keys a binary's tests by, whatever `--jobs` is, so hosts of any
+/// core count share passes: a batch is keyed by its exact tests. A slow binary still fills 32 cores
+/// on a cold run.
+const CACHED_BATCHES: usize = 32;
+
 /// Splits each binary's `tests` into a batch for each of `jobs`, or one a test when it has
 /// fewer: how long a test runs is unknown, and one slow test should not hold others behind it,
-/// while a process launch costs little beside a test. Each batch takes every `count`th test, so
-/// a module of slow tests spreads across batches rather than filling one. The batches take turns
-/// across binaries, so each binary starts early rather than one binary's batches holding every
-/// core.
-fn batches(selected: Vec<(usize, Vec<String>)>, jobs: usize) -> Vec<Batch> {
+/// while a process launch costs little beside a test. A binary whose passes the test cache keys
+/// (`cached`) splits into `CACHED_BATCHES` rather than `jobs`, so its batches do not depend on the
+/// host. Each batch takes every `count`th test, so a module of slow tests spreads across batches
+/// rather than filling one. The batches take turns across binaries, so each binary starts early
+/// rather than one binary's batches holding every core.
+fn batches(selected: Vec<(usize, Vec<String>)>, jobs: usize, cached: impl Fn(usize) -> bool) -> Vec<Batch> {
 	let mut split: Vec<std::vec::IntoIter<Batch>> = Vec::new();
 	for (binary, tests) in selected {
-		let count = jobs.min(tests.len());
+		let count = if cached(binary) { CACHED_BATCHES } else { jobs }.min(tests.len());
 		let chunks: Vec<Batch> = (0..count)
 			.map(|first| Batch {
 				binary,
@@ -2477,7 +2483,7 @@ mod tests {
 
 	#[test]
 	fn splits_each_binary_across_cores() {
-		let batches = batches(vec![(0, names(400)), (1, names(3)), (2, names(1))], 8);
+		let batches = batches(vec![(0, names(400)), (1, names(3)), (2, names(1))], 8, |_| false);
 		let of = |binary: usize| {
 			batches
 				.iter()
@@ -2505,7 +2511,34 @@ mod tests {
 	}
 
 	fn batches_of(selected: Vec<(usize, Vec<String>)>, jobs: usize) -> usize {
-		batches(selected, jobs).len()
+		batches(selected, jobs, |_| false).len()
+	}
+
+	#[test]
+	fn splits_a_cached_binary_the_same_whatever_the_jobs() {
+		let selected = || vec![(0, names(400)), (1, names(100)), (2, names(3))];
+		// Binary 1 is uncached, so it follows `--jobs`.
+		let cached = |binary: usize| binary != 1;
+		let of = |jobs: usize, binary: usize| -> Vec<Vec<String>> {
+			batches(selected(), jobs, cached)
+				.into_iter()
+				.filter(|batch| batch.binary == binary)
+				.map(|batch| batch.tests)
+				.collect()
+		};
+		for binary in [0, 2] {
+			let one = of(1, binary);
+			assert_eq!(one.len(), CACHED_BATCHES.min(selected()[binary].1.len()));
+			for jobs in [2, 4, 64] {
+				assert_eq!(of(jobs, binary), one);
+			}
+		}
+		assert_eq!(of(1, 1).len(), 1);
+		assert_eq!(of(4, 1).len(), 4);
+		// Every test still runs once.
+		let mut all: Vec<_> = of(1, 0).concat();
+		all.sort();
+		assert_eq!(all, names(400));
 	}
 
 	#[test]

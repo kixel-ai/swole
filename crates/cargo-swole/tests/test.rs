@@ -1044,7 +1044,8 @@ mod cached {
 		dir
 	}
 
-	const REPLAYED: &str = "1 of 1 batch passed before with the same inputs";
+	/// Each of the cache fixture's five tests is a batch of its own, whatever `--jobs` is.
+	const REPLAYED: &str = "5 of 5 batches passed before with the same inputs";
 
 	#[test]
 	fn caches_passing_batches_across_checkouts_until_an_input_changes() {
@@ -1052,8 +1053,8 @@ mod cached {
 		let dir = cached_fixture("swole-test-cache");
 		// A Nix shell entered in each checkout links its binaries with that checkout's `$out/lib`.
 		let shell = std::env::var("out").map(|out| format!("{out}/lib"));
-		let run = |dir: &Path, args: &[&str]| {
-			let mut flags = vec!["--no-clippy", "--jobs", "1"];
+		let run_jobs = |dir: &Path, jobs: &str, args: &[&str]| {
+			let mut flags = vec!["--no-clippy", "--jobs", jobs];
 			flags.extend(args);
 			flags.push("cached::");
 			let mut linked = vec![format!("-rpath {}/outputs/out/lib", dir.display())];
@@ -1080,6 +1081,7 @@ mod cached {
 				.unwrap();
 			(out.status.success(), text(&out))
 		};
+		let run = |dir: &Path, args: &[&str]| run_jobs(dir, "1", args);
 		let results = || server.state.lock().unwrap().results("swole test");
 		let (passed, report) = run(&dir, &[]);
 		if report.contains("cannot set up the test namespaces")
@@ -1092,22 +1094,30 @@ mod cached {
 			passed && report.contains("4 passed, 0 failed, 1 ignored") && !report.contains("replayed"),
 			"{report}"
 		);
-		assert_eq!(results(), 1, "{report}");
+		assert_eq!(results(), 5, "{report}");
 		let (passed, report) = run(&dir, &[]);
 		assert!(
 			passed && report.contains(REPLAYED) && report.contains("4 passed, 0 failed, 1 ignored"),
 			"{report}"
 		);
+		// A host with more cores, or another `--jobs`, replays the same batches rather than
+		// splitting the tests afresh.
+		for jobs in ["4", "64"] {
+			let (passed, report) = run_jobs(&dir, jobs, &[]);
+			assert!(passed && report.contains(REPLAYED), "--jobs {jobs}: {report}");
+		}
+		assert_eq!(results(), 5);
 
 		// Another checkout at another path, with a cache of its own, finds the pass remotely: its
 		// build remapped the checkout's path, so it built the same binary.
 		let other = cached_fixture("swole-test-cache-other");
 		let (passed, report) = run(&other, &[]);
 		assert!(passed && report.contains(REPLAYED), "{report}");
-		assert_eq!(results(), 1);
+		assert_eq!(results(), 5);
 
-		// An edited file, a path that appeared, and a new directory entry each run the batch again,
-		// whose test then fails, so nothing is recorded; restoring each replays the pass.
+		// An edited file, a path that appeared, and a new directory entry each run the one batch
+		// that read it again, whose test then fails, so nothing is recorded and the other four replay;
+		// restoring each replays the pass.
 		// Each path either holds a file the test reads, edited, or is one that appears.
 		for (path, edited) in [
 			("fixtures/data", true),
@@ -1118,7 +1128,7 @@ mod cached {
 			std::fs::write(&path, "2").unwrap();
 			let (passed, report) = run(&other, &[]);
 			assert!(
-				!passed && report.contains("1 failed") && !report.contains("replayed"),
+				!passed && report.contains("1 failed") && report.contains("4 of 5 batches passed before"),
 				"{report}"
 			);
 			match edited {
@@ -1128,12 +1138,17 @@ mod cached {
 			let (passed, report) = run(&other, &[]);
 			assert!(passed && report.contains(REPLAYED), "{report}");
 		}
-		assert_eq!(results(), 1);
+		assert_eq!(results(), 5);
 
 		// A stricter timeout is another key, recorded apart.
-		let (passed, report) = run(&other, &["--timeout", "30s"]);
+		let (passed, report) = run_jobs(&other, "8", &["--timeout", "30s"]);
 		assert!(passed && !report.contains("replayed"), "{report}");
-		assert_eq!(results(), 2);
+		assert_eq!(results(), 10);
+
+		// A host with fewer cores replays what one with more recorded.
+		let (passed, report) = run(&other, &["--timeout", "30s"]);
+		assert!(passed && report.contains(REPLAYED), "{report}");
+		assert_eq!(results(), 10);
 
 		// Runs whose results the host can move neither replay nor record.
 		let writes = || server.state.lock().unwrap().requests.len();
