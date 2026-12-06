@@ -1128,6 +1128,7 @@ fn valgrind(detail: Dump) -> Result<Command, String> {
 pub(crate) fn under_valgrind(command: &Command, label: &str, preload: &Path) -> Result<Command, String> {
 	let mut command = clone(command);
 	resolve_valgrind_lib(&mut command)?;
+	mask_rdrand(&mut command, label)?;
 	command.env(ONE_CPU, "1");
 	let mut valgrind = valgrind(Dump::Function)?;
 	perf::pin_command(&mut valgrind, &[sim_cpu()?]);
@@ -2185,6 +2186,28 @@ pub(crate) fn launched(command: &Command) -> BTreeMap<OsString, OsString> {
 	env
 }
 
+/// The variable OpenSSL, BoringSSL, and aws-lc read the CPU's features from, ahead of CPUID.
+pub(crate) const IA32CAP: &str = "OPENSSL_ia32cap";
+
+/// [`IA32CAP`]'s value under Valgrind: every feature CPUID reports but RDRAND (CPUID.1:ECX bit 30),
+/// which those libraries would otherwise mix into each draw of randomness, inside a measured call
+/// too, where the preload cannot answer it; without it they draw from `getrandom`, which it pins.
+pub(crate) const NO_RDRAND: &str = "~0x4000000000000000";
+
+/// Sets [`IA32CAP`] to [`NO_RDRAND`] on a command Valgrind runs, failing when the target sets it
+/// itself, since its value would decide which code a count runs.
+pub(crate) fn mask_rdrand(command: &mut Command, label: &str) -> Result<(), String> {
+	if let Some(value) = launched(command).get(OsStr::new(IA32CAP)) {
+		return Err(format!(
+			"{label}: {IA32CAP} is set to {}, but sim sets it to {NO_RDRAND} itself, hiding RDRAND from \
+			 OpenSSL-family libraries so their randomness repeats: unset it",
+			value.to_string_lossy()
+		));
+	}
+	command.env(IA32CAP, NO_RDRAND);
+	Ok(())
+}
+
 /// The whole environment `command` launches with, with `preload` first in `LD_PRELOAD`, and when
 /// `padded`, padded to [`LAUNCH`] bytes so a counted process starts at the same stack address.
 pub(crate) fn environment(
@@ -2425,6 +2448,7 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump, cpu: usize) -> R
 	let label = &job.label;
 	let mut command = job.command();
 	resolve_valgrind_lib(&mut command)?;
+	mask_rdrand(&mut command, label)?;
 	// Set before the launch is padded, which then takes up whatever length the path has.
 	command.env(inputs::DIR, dir).env(ONE_CPU, "1");
 	// A `--program`'s shell inherits swole's environment, whose counter settings are a native count's.

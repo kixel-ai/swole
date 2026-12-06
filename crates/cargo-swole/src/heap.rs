@@ -251,6 +251,7 @@ fn once(
 		.env_remove(perf::ITERATIONS);
 	if pass.valgrind {
 		crate::resolve_valgrind_lib(&mut command)?;
+		crate::mask_rdrand(&mut command, &job.label)?;
 		command.env(crate::ONE_CPU, "1");
 	}
 	if pass.padded {

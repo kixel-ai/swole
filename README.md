@@ -251,7 +251,10 @@ runs a copy, never the one Cargo built, with `ud2` over each. The preload answer
 each raises as setup reads it, from a counter that steps 1 to 4096 ticks a read and a fixed-seed
 stream, and hands every other `SIGILL` to the process's own handler. One that a measured call
 reaches fails the run, naming the instruction and its address, since the handler's own
-instructions would enter the count. A library the executable loads that holds one fails the
+instructions would enter the count. OpenSSL, BoringSSL, and aws-lc mix `rdrand` into each draw
+of randomness, inside a measured call too, so every process Valgrind runs gets
+`OPENSSL_ia32cap=~0x4000000000000000`, which hides RDRAND from them alone, and they draw from
+the preload's `getrandom` instead; a target that sets `OPENSSL_ia32cap` itself fails the run. A library the executable loads that holds one fails the
 run too, but for the dynamic loader's startup timer, which only `LD_DEBUG=statistics` prints,
 and glibc's mutexes' back-off from a lock another thread holds. A `--program`, and a
 target of CodSpeed's crates, which say nothing of which call they measure, run as built:

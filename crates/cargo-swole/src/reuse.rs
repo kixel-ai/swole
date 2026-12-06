@@ -413,8 +413,11 @@ impl Reuse {
 		let Some(name) = job.expect.as_ref().filter(|_| !job.codspeed) else {
 			return Ok(Lookup::Skip);
 		};
-		let command = job.command();
+		let mut command = job.command();
 		// Whatever the run would refuse, a reused result is refused too.
+		if self.mode == crate::Mode::Sim.name() {
+			crate::mask_rdrand(&mut command, &job.label)?;
+		}
 		let mut env = crate::environment(&command, preload, &job.label, true)?;
 		env.retain(|key, _| !key.as_encoded_bytes().starts_with(crate::PAD.as_bytes()));
 		let program = Path::new(command.get_program());

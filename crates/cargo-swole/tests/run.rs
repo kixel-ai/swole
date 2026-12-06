@@ -1175,7 +1175,7 @@ fn counted(report: &Path) -> Vec<(String, f64, f64)> {
 /// and `rdseed` say, and fails unless its own `SIGILL` handler gets the `ud2` it runs, so its counts
 /// repeat only when sim patches those instructions, emulates them, and forwards every other `SIGILL`;
 /// its jobs patch at once on the second run, where a staged binary held open for writing would fail
-/// with `ETXTBSY`.
+/// with `ETXTBSY`. Its `mask` benchmark spins only when its process sees sim's RDRAND mask.
 #[test]
 fn repeats_counts_whose_setup_reads_the_cpus_clock_and_randomness() {
 	let dir = scratch("hardware");
@@ -1191,8 +1191,11 @@ fn repeats_counts_whose_setup_reads_the_cpus_clock_and_randomness() {
 		counted(&report)
 	};
 	let first = run("1");
-	assert_eq!(first.len(), 4, "{first:?}");
+	assert_eq!(first.len(), 5, "{first:?}");
 	assert_eq!(first, run("4"));
+	// The process saw the RDRAND mask, so its setup made the call spin a thousand times.
+	let (_, masked, _) = first.iter().find(|(name, _, _)| name.ends_with("::mask")).unwrap();
+	assert!(*masked > 1000.0, "{first:?}");
 	// The patches went into a copy: the executable Cargo built still reads the CPU itself.
 	let deps = common::tmpdir().join("harness-target/release/deps");
 	let built: Vec<_> = std::fs::read_dir(&deps)
@@ -1217,6 +1220,21 @@ fn repeats_counts_whose_setup_reads_the_cpus_clock_and_randomness() {
 			);
 		}
 	}
+}
+
+/// A target that sets the variable sim masks RDRAND with would pick its own code under the count.
+#[test]
+fn fails_on_a_target_that_sets_the_rdrand_mask_itself() {
+	let out = target("hardware", &["sim", "--jobs", "1"])
+		.env("OPENSSL_ia32cap", "~0x200000000000000")
+		.output()
+		.unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success(), "{err}");
+	assert!(
+		err.contains("OPENSSL_ia32cap is set to ~0x200000000000000, but sim sets it to ~0x4000000000000000"),
+		"{err}"
+	);
 }
 
 /// An emulated read inside a measured call would count the handler's instructions, so it fails.

@@ -1,7 +1,7 @@
 //! Benchmarks whose setup reads the CPU's clock and randomness through its own instructions,
 //! which `sim` patches out and answers with fixed values, and whose spins follow what it read, so
 //! a host value would move their counts; the setup also raises a `SIGILL` of its own, which its
-//! own handler must still get.
+//! own handler must still get. One spins only when it sees the RDRAND mask `sim` sets.
 
 #[cfg(target_arch = "x86_64")]
 mod read {
@@ -141,6 +141,16 @@ fn drawn(case: u64) -> u64 {
 #[swole::bench(args = [1, 2, 3, 4], setup = drawn)]
 fn spun(n: &u64) -> u64 {
 	(0..*n).map(std::hint::black_box).sum()
+}
+
+/// One spin when the process sees the OpenSSL-family RDRAND mask sim sets, none otherwise.
+fn masked() -> u64 {
+	u64::from(std::env::var_os("OPENSSL_ia32cap").is_some_and(|value| value == "~0x4000000000000000"))
+}
+
+#[swole::bench(setup = masked)]
+fn mask(n: &u64) -> u64 {
+	(0..*n * 1000).map(std::hint::black_box).sum()
 }
 
 fn main() {
