@@ -1636,6 +1636,20 @@ impl Attempt {
 		}
 	}
 
+	/// What libtest captured of the test `name`, with the last its process wrote straight to
+	/// stderr, as a logger does, which other tests of a batch share; or the last the process
+	/// printed when libtest captured nothing.
+	fn output(&self, name: &str) -> String {
+		match (self.parser.captured.get(name), self.errors.is_empty()) {
+			(Some(captured), true) => captured.clone(),
+			(Some(captured), false) => format!(
+				"{captured}\nstderr of its process:\n{}",
+				String::from_utf8_lossy(&self.errors)
+			),
+			(None, _) => self.tail(),
+		}
+	}
+
 	/// The last the process printed, without mbx's grant.
 	fn tail(&self) -> String {
 		let out: String = String::from_utf8_lossy(&self.parser.tail)
@@ -1844,13 +1858,7 @@ fn alone(attempt: &Attempt, name: &str, timeout: &str) -> Result<Status, (String
 		});
 	}
 	if attempt.failing() {
-		let output = attempt
-			.parser
-			.captured
-			.get(name)
-			.cloned()
-			.unwrap_or_else(|| attempt.tail());
-		return Err(("failed".to_owned(), output));
+		return Err(("failed".to_owned(), attempt.output(name)));
 	}
 	let why = match result {
 		Some(_) => format!("its process then {}", attempt.ended(timeout)),
@@ -2059,10 +2067,14 @@ fn run_batch(
 					..passed(name, *time)
 				},
 				Status::Failed => {
-					let captured = attempt.parser.captured.get(name);
-					let mut outcome = failed(name, "failed".to_owned(), captured.cloned().unwrap_or_default(), *time);
+					let lost = !attempt.parser.captured.contains_key(name);
+					let output = match lost {
+						true => String::new(),
+						false => attempt.output(name),
+					};
+					let mut outcome = failed(name, "failed".to_owned(), output, *time);
 					if let Verdict::Failed(failure) = &mut outcome.verdict {
-						failure.lost = captured.is_none();
+						failure.lost = lost;
 					}
 					outcome
 				}
@@ -2088,13 +2100,10 @@ fn run_batch(
 			let time = running
 				.filter(|(test, _)| test == name)
 				.map_or(Duration::ZERO, |(_, time)| *time);
-			let output = attempt
-				.parser
-				.captured
-				.get(name)
-				.cloned()
-				.unwrap_or_else(|| attempt.tail());
-			outcomes.push((failed(name, "failed".to_owned(), output, time), remaining.len() > 1));
+			outcomes.push((
+				failed(name, "failed".to_owned(), attempt.output(name), time),
+				remaining.len() > 1,
+			));
 		}
 		if let Some((name, time)) = running
 			&& !done.contains(name)

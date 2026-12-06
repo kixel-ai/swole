@@ -977,7 +977,7 @@ mod isolation {{
 	}
 
 	/// A failing test sees the caller's `RUST_BACKTRACE` and `RUST_LOG` but no other variable of
-	/// its; a pass replays whatever `RUST_BACKTRACE` says, but only under the `RUST_LOG` it ran
+	/// its, and what it logs straight to stderr shows; a pass replays whatever `RUST_BACKTRACE` says, but only under the `RUST_LOG` it ran
 	/// with, and neither variable rebuilds.
 	#[test]
 	fn forwards_the_callers_diagnostics_and_keys_only_rust_log() {
@@ -994,6 +994,8 @@ mod diagnostics {
 	#[test] fn shows() {
 		let var = |name| std::env::var(name).unwrap_or_else(|_| "absent".to_owned());
 		if var("RUST_LOG") == "fail" {
+			// As a logger does, past libtest's capture.
+			std::io::Write::write_all(&mut std::io::stderr(), b"logged straight to stderr\n").unwrap();
 			panic!("seen backtrace={} log=fail host={}", var("RUST_BACKTRACE"), var("FX_HOST_ONLY"));
 		}
 	}
@@ -1051,7 +1053,9 @@ mod diagnostics {
 		let (passed, report) = run(&[("RUST_BACKTRACE", "1"), ("RUST_LOG", "fail")]);
 		assert!(!passed, "{report}");
 		assert!(
-			report.contains("seen backtrace=1 log=fail host=absent") && report.contains("stack backtrace"),
+			report.contains("seen backtrace=1 log=fail host=absent")
+				&& report.contains("stack backtrace")
+				&& report.contains("logged straight to stderr"),
 			"{report}"
 		);
 	}
