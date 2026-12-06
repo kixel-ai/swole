@@ -193,11 +193,13 @@ instructions, and two layouts or branch patterns that run the same instructions 
 Simulating takes Callgrind two to three times as long as counting alone: 2.2 times, 5.5 s to 12.3 s,
 on a debug build's loop of 20 million loads and stores.
 
-Callgrind stays the simulator because no alternative beats it by enough. A prototype QEMU TCG
-plugin measured slower than Callgrind on moq's benchmarks, and a DynamoRIO client is estimated
-at about 3 times as fast at best. Both would count at addresses the host kernel picks, so their
-misses would stop repeating across hosts. [docs/sim-backends.md](https://github.com/kixel-ai/swole/blob/main/docs/sim-backends.md) records the
-numbers.
+Callgrind is the simulator today. A QEMU TCG plugin and a DynamoRIO client do not beat it by
+enough, and both would count at addresses the host kernel picks, so their misses would stop
+repeating across hosts. A prototype built-in x86_64 translator counted moq's, rind's, and swole's
+benchmarks 5 to 14 times faster, heap included in the same pass, and repeated exactly across runs
+and hosts, but it does not yet run threads, deliver signals, or attribute costs to callers and
+lines. [docs/sim-backends.md](https://github.com/kixel-ai/swole/blob/main/docs/sim-backends.md)
+records the numbers.
 
 ### Hot functions
 
