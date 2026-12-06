@@ -883,7 +883,7 @@ support names its benchmarks' files with `\`, which `bench` pairs and `--benchma
 
 When a paired benchmark's time changes, its interval leaving out no change, `swole bench <base>`
 compares each side's function profile. On the CPUs it timed, it runs each side once more in a
-timed process of its own over a quarter second of calls, sampling `cycles:pp` at a fixed period
+timed process of its own over a quarter second of calls, sampling `cycles:pp` at an initial period
 of 250,007. Intel PEBS reports sampled CPU cycles, using each sample's period as its weight.
 AMD IBS reports dispatch samples, with one count for each tagged op. The AMD shares follow
 the op mix across calls. In the audit a cheap caller received about 87% of the samples while
@@ -904,12 +904,15 @@ the measures prints the three to five functions whose sampled self cost per call
 thread, moved most in the same direction as the profile's total, past three only until they
 explain the majority of that change. `--report` writes every function of each side under the
 benchmark's `functions`. Each function's `value` is per call in the profile's `unit`, `cycles`
-for PEBS and `samples` for IBS. A sample the kernel dropped, a stretch it stopped sampling, or a
-ring buffer that filled fails the run where the final verdict flags the change. Elsewhere the
-benchmark names no functions and says why. A benchmark
-that times itself names no functions, since its calls may hold work its time leaves out, nor does
-one whose two sides' clocks bracket unlike windows, such as a sample's calls in one and each call
-alone in the other.
+for PEBS and `samples` for IBS. If the kernel throttles sampling because interrupts arrive faster
+than `kernel.perf_event_max_sample_rate` allows, the profile retries at about twice the initial
+period, then four times it. Later profiles start at the coarser period. In a pair, whichever side
+used a finer period reruns at the coarser one so both sides compare at one resolution. A sample
+the kernel dropped, throttling at the coarsest period, or a full ring buffer fails the run where
+the final verdict flags the change. Elsewhere the benchmark names no functions and says why. A
+benchmark that times itself names no functions, since its calls may hold work its time leaves
+out, nor does one whose two sides' clocks bracket unlike windows, such as a sample's calls in
+one and each call alone in the other.
 
 `swole bench` without a base profiles every benchmark the same way, after timing and counting
 it, and prints each one's hottest functions by sampled self cost per call, with their share of
