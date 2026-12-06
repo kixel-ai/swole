@@ -2790,7 +2790,10 @@ mod tests {
 			let dir = launch.dir.display();
 			assert_eq!(
 				value,
-				format!("{dir}/.lib/0:/usr/lib:{dir}/.lib/2;{dir}/.lib/3:{}/$LIB", profile.display())
+				format!(
+					"{dir}/.lib/0:/usr/lib:{dir}/.lib/2;{dir}/.lib/3:{}/$LIB",
+					profile.display()
+				)
 			);
 			let entries: Vec<_> = value.split([':', ';']).map(PathBuf::from).collect();
 			// The loader finds what the directory holds, and nothing where it held nothing.
