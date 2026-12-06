@@ -223,18 +223,7 @@ impl Sampling {
 			},
 		};
 		let cpu = pmu.cpus[0] as i32;
-		let fd = sampling.open(cpu).map_err(|err| match err.raw_os_error() {
-			Some(EACCES | EPERM) => format!(
-				"sampling {} needs kernel.perf_event_paranoid at most 0 or CAP_PERFMON, since it samples whole CPUs \
-					 ({err})",
-				Self::NAME
-			),
-			_ if unsupported(&err) => format!(
-				"PMU {} takes no precise samples, as a VM without AMD IBS or Intel PEBS does ({err})",
-				pmu.name
-			),
-			_ => format!("cannot sample {}: {err}", Self::NAME),
-		})?;
+		let fd = sampling.open(cpu).map_err(|err| Self::refused(&err, &pmu.name))?;
 		// SAFETY: the kernel returned a new descriptor, which nothing else owns.
 		let fd = unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) };
 		crate::profile::Ring::map(fd).map(drop)?;
@@ -244,6 +233,22 @@ impl Sampling {
 	#[cfg(not(target_os = "linux"))]
 	fn probe(_: &Pmu) -> Result<Self, String> {
 		Err("sampling is Linux's".to_owned())
+	}
+
+	/// Why the PMU `pmu` refused to open the event with `err`.
+	#[cfg(target_os = "linux")]
+	fn refused(err: &std::io::Error, pmu: &str) -> String {
+		match err.raw_os_error() {
+			Some(EACCES | EPERM) => format!(
+				"sampling {} needs kernel.perf_event_paranoid at most 0 or CAP_PERFMON, since it samples whole CPUs \
+				 ({err})",
+				Self::NAME
+			),
+			_ if unsupported(err) => {
+				format!("PMU {pmu} takes no precise samples, as a VM without AMD IBS or Intel PEBS does ({err})")
+			}
+			_ => format!("cannot sample {}: {err}", Self::NAME),
+		}
 	}
 
 	/// Opens the event, stopped, on `cpu` whole, owned by the calling thread, which starts and
@@ -1824,6 +1829,30 @@ pub fn allowed() -> Result<Vec<usize>, String> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn says_why_precise_cycles_cannot_be_sampled() {
+		let refused = |errno| Sampling::refused(&std::io::Error::from_raw_os_error(errno), "cpu_core");
+		// A host that lets a user sample only their own processes, and no CPU whole.
+		for errno in [EACCES, EPERM] {
+			assert!(
+				refused(errno)
+					.starts_with("sampling cycles:pp needs kernel.perf_event_paranoid at most 0 or CAP_PERFMON"),
+				"{}",
+				refused(errno)
+			);
+		}
+		// A PMU with no precise sampling, as a VM's, refuses it as an event it lacks.
+		for errno in [ENOENT, EOPNOTSUPP, EINVAL] {
+			assert!(
+				refused(errno).starts_with("PMU cpu_core takes no precise samples"),
+				"{}",
+				refused(errno)
+			);
+		}
+		assert!(refused(16).starts_with("cannot sample cycles:pp: "), "{}", refused(16));
+	}
 
 	#[test]
 	fn reads_and_writes_a_cpu_list() {

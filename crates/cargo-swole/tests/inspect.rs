@@ -256,3 +256,73 @@ fn diagnoses_input_dependent_profiles_and_refuses_invalid_traces() {
 		assert!(invalid.stdout.is_empty(), "{mode} printed a profile");
 	}
 }
+
+/// A benchmark target whose loop stalls on a dependent 64-bit divide among dependent adds.
+const DIVIDE: &str = "use std::hint::black_box;\n\
+                      use swole::bench;\n\
+                      #[bench]\n\
+                      fn divide() -> u64 {\n\
+                      \tlet d = black_box(7u64);\n\
+                      \tlet mut x = black_box(u64::MAX);\n\
+                      \tfor _ in 0..10_000 {\n\
+                      \t\tx = x / d;\n\
+                      \t\tx = x.wrapping_add(1).wrapping_add(2).wrapping_add(3) | (1 << 63);\n\
+                      \t}\n\
+                      \tx\n\
+                      }\n\
+                      fn main() { swole::main(); }\n";
+
+#[test]
+fn samples_a_stall_on_the_instruction_that_stalls() {
+	let dir = scratch("inspect-native");
+	let repo = dir.join("repo");
+	workspace(&repo);
+	std::fs::write(repo.join("benches/loops.rs"), DIVIDE).unwrap();
+	let native = swole(&dir).args(["inspect", "--native", "divide"]).output().unwrap();
+	let stderr = String::from_utf8_lossy(&native.stderr);
+	// An AMD host is refused until its IBS samples are weighted by latency.
+	if Path::new("/sys/bus/event_source/devices/ibs_op").exists() {
+		assert!(!native.status.success(), "{stderr}");
+		assert!(stderr.contains("samples Intel's PEBS alone for now"), "{stderr}");
+		return;
+	}
+	// So is a host with no precise sampling, or none a user may take, rather than sampled imprecisely.
+	if !stderr.contains("swole: sampling with cycles:pp by PEBS") {
+		assert!(!native.status.success(), "{stderr}");
+		assert!(stderr.contains("swole: swole inspect --native samples "), "{stderr}");
+		eprintln!("this host takes no precise samples, so none is inspected here: {stderr}");
+		return;
+	}
+	assert!(native.status.success(), "{stderr}");
+	let out = String::from_utf8(native.stdout).unwrap();
+	assert!(out.starts_with("benches/loops.rs::divide: "), "{out}");
+	assert!(out.contains("so they are one run's, not exact."), "{out}");
+	let share = |line: &str| -> f64 {
+		let cell = line.rsplit('|').nth(1).unwrap_or_else(|| panic!("{line}"));
+		cell.trim().trim_end_matches('%').parse().unwrap()
+	};
+	// PEBS puts the stall's samples on the divide's line, and in the listing on a `div`.
+	let line = out
+		.lines()
+		.find(|line| line.starts_with("| benches/loops.rs:8 | `x = x / d;` |"))
+		.unwrap_or_else(|| panic!("{out}"));
+	assert!(share(line) > 50.0, "{out}");
+	let listing = out.split("\n```\n").nth(1).unwrap_or_else(|| panic!("{out}"));
+	let hottest = listing
+		.lines()
+		.filter_map(|line| {
+			let mut fields = line.split_whitespace();
+			let share: f64 = fields.nth(1)?.strip_suffix('%')?.parse().ok()?;
+			Some((share, line))
+		})
+		.max_by(|a, b| a.0.total_cmp(&b.0))
+		.unwrap_or_else(|| panic!("{out}"));
+	assert!(hottest.1.contains(" div "), "{listing}");
+	// A base is a compare, which a native sample of one tree takes none of.
+	let based = swole(&dir)
+		.args(["inspect", "--native", "divide", "HEAD"])
+		.output()
+		.unwrap();
+	assert!(!based.status.success());
+	assert!(String::from_utf8_lossy(&based.stderr).contains("takes no <base> (HEAD)"));
+}

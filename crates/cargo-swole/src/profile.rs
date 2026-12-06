@@ -61,42 +61,23 @@ impl Samples {
 		self.count
 	}
 
+	/// Samples of `user`'s instruction pointers and their cycles, a sample each, and the kernel's.
+	#[cfg(test)]
+	pub(crate) fn of(user: &[(u64, u64)], kernel: u64) -> Self {
+		Self {
+			user: user.iter().copied().collect(),
+			kernel,
+			count: user.len() as u64 + u64::from(kernel > 0),
+			..Self::default()
+		}
+	}
+
 	/// The functions behind its samples, over `calls` calls, given the process's `/proc/<pid>/maps`.
 	pub fn resolve(&self, maps: &str, calls: u64) -> Result<Profile, String> {
-		let mappings = mappings(maps)?;
-		let mut objects: HashMap<&str, Option<Object>> = HashMap::new();
-		let mut bare = BTreeSet::new();
+		let located = self.locate(maps)?;
 		let mut cycles: BTreeMap<Function, u64> = BTreeMap::new();
-		if self.kernel > 0 {
-			*cycles.entry(function(KERNEL, "kernel")).or_default() += self.kernel;
-		}
-		for (&ip, &weight) in &self.user {
-			let found = match mapped(&mappings, ip) {
-				Some(mapping) => {
-					let shown = object(&mapping.path);
-					let object = objects.entry(&mapping.path).or_insert_with(|| {
-						mapping
-							.path
-							.starts_with('/')
-							.then(|| Object::load(&mapping.path))
-							.flatten()
-					});
-					// A mapping of no file, such as `[vdso]`, names its samples itself.
-					if object.as_ref().is_some_and(|object| object.bare) {
-						bare.insert(mapping.path.clone());
-					}
-					let name = match object {
-						Some(object) => object
-							.function(ip - mapping.start + mapping.offset)
-							.unwrap_or_else(|| "[unknown]".to_owned()),
-						None if !mapping.path.starts_with('/') => mapping.path.clone(),
-						None => "[unknown]".to_owned(),
-					};
-					Function { name, object: shown }
-				}
-				None => function("[unmapped]", ""),
-			};
-			*cycles.entry(found).or_default() += weight;
+		for site in located.sites {
+			*cycles.entry(site.function).or_default() += site.cycles;
 		}
 		Ok(Profile {
 			functions: cycles
@@ -104,9 +85,109 @@ impl Samples {
 				.map(|(function, cycles)| (function, cycles as f64 / calls as f64))
 				.collect(),
 			samples: self.count,
-			bare,
+			bare: located.bare,
 		})
 	}
+
+	/// Where each of its samples lies, given the process's `/proc/<pid>/maps`: a site for each
+	/// instruction pointer, and one for the kernel's.
+	pub fn locate(&self, maps: &str) -> Result<Located, String> {
+		let mappings = mappings(maps)?;
+		let mut objects: HashMap<&str, Option<Object>> = HashMap::new();
+		let mut bare = BTreeSet::new();
+		let mut sites = Vec::new();
+		if self.kernel > 0 {
+			sites.push(Site::bare(function(KERNEL, "kernel"), self.kernel));
+		}
+		for (&ip, &weight) in &self.user {
+			let Some(mapping) = mapped(&mappings, ip) else {
+				sites.push(Site::bare(function("[unmapped]", ""), weight));
+				continue;
+			};
+			let shown = object(&mapping.path);
+			let object = objects.entry(&mapping.path).or_insert_with(|| {
+				mapping
+					.path
+					.starts_with('/')
+					.then(|| Object::load(&mapping.path))
+					.flatten()
+			});
+			// A mapping of no file, such as `[vdso]`, names its samples itself.
+			let Some(object) = object else {
+				let name = if mapping.path.starts_with('/') {
+					"[unknown]"
+				} else {
+					&mapping.path
+				};
+				sites.push(Site {
+					path: Some(mapping.path.clone()),
+					..Site::bare(function(name, &shown), weight)
+				});
+				continue;
+			};
+			if object.bare {
+				bare.insert(mapping.path.clone());
+			}
+			let found = object.locate(ip - mapping.start + mapping.offset);
+			sites.push(Site {
+				function: function(found.function.as_deref().unwrap_or("[unknown]"), &shown),
+				path: Some(mapping.path.clone()),
+				address: found.address,
+				line: found.line,
+				symbol: found.symbol,
+				cycles: weight,
+			});
+		}
+		Ok(Located { sites, bare })
+	}
+}
+
+/// Where a profile's samples lie.
+#[derive(Debug)]
+pub struct Located {
+	pub sites: Vec<Site>,
+	/// The files sampled that hold neither a symbol table nor debug info, whose samples name no function.
+	pub bare: BTreeSet<String>,
+}
+
+/// One sampled instruction pointer, or the kernel's samples, and what its samples stand for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Site {
+	/// The function it counts in, as [`Profile::functions`] names it.
+	pub function: Function,
+	/// The file mapped there, as the kernel names it, such as `[vdso]` for one of no file.
+	pub path: Option<String>,
+	/// Its address in that ELF file, as `objdump` lists it.
+	pub address: Option<u64>,
+	/// Its source file and line, as [`Object::locate`] finds them.
+	pub line: Option<(String, u64)>,
+	/// The symbol whose bytes hold it: its address, size, and demangled name.
+	pub symbol: Option<(u64, u64, String)>,
+	/// The cycles its samples stand for.
+	pub cycles: u64,
+}
+
+impl Site {
+	/// A site that is no place in a file, such as the kernel's.
+	fn bare(function: Function, cycles: u64) -> Self {
+		Self {
+			function,
+			path: None,
+			address: None,
+			line: None,
+			symbol: None,
+			cycles,
+		}
+	}
+}
+
+/// What [`Object::locate`] finds at an offset.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Found {
+	pub address: Option<u64>,
+	pub function: Option<String>,
+	pub line: Option<(String, u64)>,
+	pub symbol: Option<(u64, u64, String)>,
 }
 
 fn function(name: &str, object: &str) -> Function {
@@ -243,32 +324,48 @@ impl Object {
 		names
 	}
 
-	/// The function at `offset` in the file: the innermost frame inlined there that is not Rust's
-	/// standard library's, whose generic helpers belong to the code that called them, or the
-	/// outermost when every frame is; else the symbol there.
-	fn function(&self, offset: u64) -> Option<String> {
-		let probe = self.address(offset)?;
+	/// What is at `offset` in the file: its address, and the innermost frame inlined there that is
+	/// not Rust's standard library's, whose generic helpers belong to the code that called them, or
+	/// the outermost when every frame is, else the symbol there, with that frame's source line; and
+	/// the symbol whose bytes hold it.
+	pub(crate) fn locate(&self, offset: u64) -> Found {
+		let Some(probe) = self.address(offset) else {
+			return Found::default();
+		};
+		let i = self.symbols.partition_point(|&(address, _, _)| address <= probe);
+		let symbol = i
+			.checked_sub(1)
+			.map(|i| &self.symbols[i])
+			.filter(|&&(address, size, _)| probe < address + size)
+			.map(|(address, size, name)| (*address, *size, demangle(name)));
+		let mut found = Found {
+			address: Some(probe),
+			symbol,
+			..Found::default()
+		};
 		if let Ok(mut frames) = self.loader.find_frames(probe) {
 			let mut outermost = None;
 			while let Ok(Some(frame)) = frames.next() {
 				let Some(name) = frame.function.as_ref().and_then(|name| name.raw_name().ok()) else {
 					continue;
 				};
-				let standard = frame
-					.location
-					.as_ref()
-					.and_then(|location| location.file)
-					.is_some_and(standard);
-				if !standard {
-					return Some(demangle(&name));
+				let location = frame.location.as_ref();
+				let line = location.and_then(|location| Some((location.file?.to_owned(), u64::from(location.line?))));
+				if !location.and_then(|location| location.file).is_some_and(standard) {
+					found.function = Some(demangle(&name));
+					found.line = line;
+					return found;
 				}
-				outermost = Some(name.into_owned());
+				outermost = Some((name.into_owned(), line));
 			}
-			if let Some(name) = outermost {
-				return Some(demangle(&name));
+			if let Some((name, line)) = outermost {
+				found.function = Some(demangle(&name));
+				found.line = line;
+				return found;
 			}
 		}
-		self.loader.find_symbol(probe).map(demangle)
+		found.function = self.loader.find_symbol(probe).map(demangle);
+		found
 	}
 }
 
@@ -422,8 +519,61 @@ pub fn report(profile: &Profile) -> serde_json::Value {
 pub use linux::{Ring, arm, hand, watch};
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
+
+	// A function with no line table, as `global_asm!` writes one: `lea` (4 bytes), then `ret`.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	std::arch::global_asm!(
+		".globl swole_profile_bare",
+		".type swole_profile_bare, @function",
+		"swole_profile_bare:",
+		"lea rax, [rdi + 1]",
+		"ret",
+		".size swole_profile_bare, . - swole_profile_bare",
+	);
+
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	unsafe extern "C" {
+		fn swole_profile_bare(n: u64) -> u64;
+		/// libc's, which a shared object maps.
+		fn getpid() -> i32;
+	}
+
+	/// The address of `swole_profile_bare`'s `ret`, and of libc's `getpid`, each called once.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	pub(crate) fn bare_and_library() -> (u64, u64) {
+		// SAFETY: each reads its argument alone, or nothing.
+		assert_eq!(unsafe { swole_profile_bare(1) }, 2);
+		assert!(unsafe { getpid() } > 0);
+		(swole_profile_bare as *const () as u64 + 4, getpid as *const () as u64)
+	}
+
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	#[test]
+	fn locates_code_with_no_line_table_and_a_shared_objects() {
+		let (bare, library) = bare_and_library();
+		let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+		let located = Samples::of(&[(bare, 7), (library, 5)], 0).locate(&maps).unwrap();
+		let site = |cycles| located.sites.iter().find(|site| site.cycles == cycles).unwrap();
+		// Named by its symbol, with no line, at its address in the executable's ELF file.
+		let asm = site(7);
+		assert_eq!(asm.function.name, "swole_profile_bare");
+		assert_eq!(asm.line, None);
+		let (start, size, name) = asm.symbol.clone().unwrap();
+		assert_eq!((size, name.as_str()), (5, "swole_profile_bare"));
+		assert_eq!(asm.address, Some(start + 4));
+		let exe = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+		assert_eq!(asm.path.as_deref(), exe.to_str());
+		// A shared object's, by its dynamic symbols, at its address in the library's ELF file.
+		let libc = site(5);
+		assert_eq!(libc.function.object, "libc.so.6", "{libc:?}");
+		assert!(libc.function.name.contains("getpid"), "{libc:?}");
+		let (start, _, name) = libc.symbol.clone().unwrap();
+		assert!(name.contains("getpid"), "{libc:?}");
+		assert_eq!(libc.address, Some(start), "{libc:?}");
+		assert!(libc.address.unwrap() < library, "{libc:?}");
+	}
 
 	#[cfg(target_os = "linux")]
 	#[test]

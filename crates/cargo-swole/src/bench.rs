@@ -104,6 +104,13 @@ const PROFILED: Duration = Duration::from_millis(250);
 /// steps between calls take far longer than the calls.
 const PROFILE_WALL: Duration = Duration::from_secs(2);
 
+/// How much of its calls' time `swole inspect --native` samples, some 20,000 samples' worth: what a
+/// profile takes for every top source line's share to land within about a point of another run's.
+const INSPECTED: Duration = Duration::from_secs(1);
+
+/// How long `swole inspect --native`'s profile may take in all, before its calls fill [`INSPECTED`].
+const INSPECT_WALL: Duration = Duration::from_secs(10);
+
 /// How much of its calls' time a trace of one side records, as timing's median call took: some
 /// hundred samples of a slice.
 const TRACED: Duration = Duration::from_millis(100);
@@ -764,6 +771,8 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			{
 				let how = Profiling {
 					sampling,
+					span: PROFILED,
+					wall: PROFILE_WALL,
 					cpus: cpus.as_deref().unwrap_or(&perf.pmu.cpus),
 					preload,
 					iterations: calls.0.iterations,
@@ -822,6 +831,8 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 				}
 				let how = Profiling {
 					sampling,
+					span: PROFILED,
+					wall: PROFILE_WALL,
 					cpus: cpus.as_deref().unwrap_or(&perf.pmu.cpus),
 					preload,
 					iterations: time.iterations,
@@ -1153,6 +1164,9 @@ fn timed(calls: u64, call: f64) -> Duration {
 #[derive(Clone, Copy)]
 struct Profiling<'a> {
 	sampling: &'a perf::Sampling,
+	/// How much of its calls' time it samples, and how long it may take in all before they fill that.
+	span: Duration,
+	wall: Duration,
 	/// The CPUs its times took, which it samples on.
 	cpus: &'a [usize],
 	/// The library its process runs under, as a timed one does.
@@ -1164,16 +1178,27 @@ struct Profiling<'a> {
 }
 
 /// What a profile found, when none of its samples went missing.
-enum Profiled {
+enum Profiled<T = crate::profile::Profile> {
 	/// The benchmark times itself, so its samples could hold work its time leaves out.
 	Own,
 	/// Its calls ran too few cycles for a sample, as this says.
 	Unsampled(String),
-	/// What its clock brackets, `sample` or `call`, and its profile.
-	Sampled {
-		window: String,
-		profile: crate::profile::Profile,
-	},
+	/// What its clock brackets, `sample` or `call`, and what its samples resolve to.
+	Sampled { window: String, profile: T },
+}
+
+/// A profile's samples, as [`sample`] hands them to be resolved.
+pub(crate) struct Taken<'a> {
+	pub samples: &'a crate::profile::Samples,
+	/// The process's `/proc/<pid>/maps`.
+	pub maps: &'a str,
+	/// How many calls its samples took, and what they took at timing's median call.
+	pub calls: u64,
+	pub timed: Duration,
+	/// The executable the process ran, a copy of the job's that exists until resolving ends.
+	pub executable: Option<&'a Path>,
+	/// Whether another thread ran beside the benchmark.
+	pub threaded: bool,
 }
 
 impl Profiled {
@@ -1205,9 +1230,33 @@ fn unprofiled_flagged(
 
 /// Profiles `job`'s benchmark as `how` says, its output under `dir`, in a timed process of its own
 /// whose clock starts and stops the sampling, so its samples take neither the time's nor the
-/// counters' place: what its clock brackets, and the profile. None when the benchmark times itself,
-/// whose calls may hold work its time leaves out.
+/// counters' place: what its clock brackets, and the functions behind its samples. None when the
+/// benchmark times itself, whose calls may hold work its time leaves out.
 fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, String> {
+	sample(job, how, dir, |taken| {
+		let profile = taken.samples.resolve(taken.maps, taken.calls)?;
+		if profile
+			.bare
+			.iter()
+			.any(|object| Some(Path::new(object)) == taken.executable)
+		{
+			eprintln!(
+				"swole: {} has neither symbols nor debug info, so its samples name no function: a profile that sets \
+				 `strip` past what bench builds with removes them",
+				job.label
+			);
+		}
+		Ok(profile)
+	})
+}
+
+/// Samples `job`'s benchmark as [`profile`] does, and what `resolve` makes of the samples.
+fn sample<T>(
+	job: &Job,
+	how: Profiling,
+	dir: &Path,
+	resolve: impl FnOnce(&Taken) -> Result<T, String>,
+) -> Result<Profiled<T>, String> {
 	#[cfg(target_os = "linux")]
 	{
 		// Kept until its symbols are resolved, and removed however the profile ends.
@@ -1238,7 +1287,7 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, String> {
 		let started = Instant::now();
 		let mut calls = 0;
 		let mut samples = crate::profile::Samples::default();
-		while timed(calls, how.call) < PROFILED && started.elapsed() < PROFILE_WALL {
+		while timed(calls, how.call) < how.span && started.elapsed() < how.wall {
 			let (sample, taken) = rings.during(|| process.sample(how.iterations))?;
 			sample?;
 			calls += how.iterations;
@@ -1246,6 +1295,7 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, String> {
 		}
 		let path = format!("/proc/{}/maps", process.child.id());
 		let maps = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
+		let threaded = process.threaded;
 		process.finish()?;
 		// An event the PMU left off for a while, as another holding its precise sampling would,
 		// took no samples then, though the kernel reports none lost.
@@ -1285,24 +1335,58 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, String> {
 				timed(calls, how.call).as_millis()
 			)));
 		}
-		let profile = samples.resolve(&maps, calls)?;
-		if profile
-			.bare
-			.iter()
-			.any(|object| Some(Path::new(object)) == executable.as_deref())
-		{
-			eprintln!(
-				"swole: {} has neither symbols nor debug info, so its samples name no function: a profile that sets \
-				 `strip` past what bench builds with removes them",
-				job.label
-			);
-		}
+		let profile = resolve(&Taken {
+			samples: &samples,
+			maps: &maps,
+			calls,
+			timed: timed(calls, how.call),
+			executable: executable.as_deref(),
+			threaded,
+		})?;
 		Ok(Profiled::Sampled { window, profile })
 	}
 	#[cfg(not(target_os = "linux"))]
 	{
-		let _ = (job, how, dir);
+		let _ = (job, how, dir, resolve);
 		unreachable!("sampling is Linux's")
+	}
+}
+
+/// What `swole inspect --native` samples of `job`'s benchmark, run on `cpu` under `preload`, its
+/// output under `dir`: timed alone first, as `bench` times it, then sampled with `sampling` over
+/// [`INSPECTED`] of its calls, which `resolve` makes something of while the executable they ran is
+/// there to read.
+pub(crate) fn inspect<T>(
+	job: &Job,
+	sampling: &perf::Sampling,
+	cpu: usize,
+	preload: &Path,
+	dir: &Path,
+	resolve: impl FnOnce(&Taken) -> Result<T, String>,
+) -> Result<T, String> {
+	let cpus = [cpu];
+	let mut process = Process::spawn(job, Some(&cpus), Some(preload), &dir.join("time"))?;
+	let timed = time_one(&mut process);
+	let finished = process.finish();
+	let Single { time, .. } = timed?;
+	finished?;
+	let how = Profiling {
+		sampling,
+		span: INSPECTED,
+		wall: INSPECT_WALL,
+		cpus: &cpus,
+		preload,
+		iterations: time.iterations,
+		call: time.nanos,
+	};
+	match sample(job, how, &dir.join("profile"), resolve)? {
+		Profiled::Sampled { profile, .. } => Ok(profile),
+		Profiled::Unsampled(why) => Err(why),
+		Profiled::Own => Err(format!(
+			"{} times itself, so its samples could hold work its time leaves out: swole inspect --native samples \
+			 only what swole's clock brackets",
+			job.label
+		)),
 	}
 }
 
