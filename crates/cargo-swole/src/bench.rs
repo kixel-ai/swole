@@ -175,10 +175,11 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			("each benchmark", "its hot functions")
 		};
 		eprintln!(
-			"swole: sampling {which} with {} by {}, every {} cycles, for {what}",
+			"swole: sampling {which} with {} by {}, every {} cycles, or {} while the kernel throttles it, for {what}",
 			perf::Sampling::NAME,
 			sampling.by,
-			perf::PERIOD
+			perf::PERIODS[0],
+			perf::PERIODS[1..].iter().map(u64::to_string).collect::<Vec<_>>().join(" then ")
 		);
 	}
 	// What traces where each benchmark's threads wait off the CPU.
@@ -769,25 +770,35 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 					iterations: calls.0.iterations,
 					call: calls.0.nanos,
 				};
-				// The head's only once the base's can be compared with it. A failure waits for the
-				// final verdict, which fails the run only for a change it flags.
-				let profiled = profile(base, how, &dir.join("base").join("profile"))
-					.and_then(Profiled::required)
-					.map_err(|err| (Which::Base, err))
-					.and_then(|base| match base {
-						Some(base) => Ok(profile(
+				// The head's only once the base's can be compared with it, and both at one period.
+				// A failure waits for the final verdict, which fails the run only for a change it flags.
+				let profiled = profile_pair(
+					|period| {
+						profile(
+							base,
+							Profiling {
+								sampling: &sampling.every(period),
+								..how
+							},
+							&dir.join("base").join("profile"),
+						)?
+						.required()
+						.map_err(Failure::Other)
+					},
+					|period| {
+						profile(
 							head,
 							Profiling {
+								sampling: &sampling.every(period),
 								call: calls.1.nanos,
 								..how
 							},
 							&dir.join("head").join("profile"),
-						)
-						.and_then(Profiled::required)
-						.map_err(|err| (Which::Head, err))?
-						.map(|head| (base, head))),
-						None => Ok(None),
-					});
+						)?
+						.required()
+						.map_err(Failure::Other)
+					},
+				);
 				let profiled = profiled.unwrap_or_else(|failed| {
 					unprofiled.insert(name.clone(), failed);
 					None
@@ -827,7 +838,17 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 					iterations: time.iterations,
 					call: time.nanos,
 				};
-				match profile(head, how, &dir.join("head").join("profile"))? {
+				let profiled = backoff(0, |period| {
+					profile(
+						head,
+						Profiling {
+							sampling: &sampling.every(period),
+							..how
+						},
+						&dir.join("head").join("profile"),
+					)
+				});
+				match profiled?.1 {
 					Profiled::Sampled { window, profile } => {
 						hot.insert(name.clone(), (window == "call", profile));
 					}
@@ -1188,6 +1209,62 @@ impl Profiled {
 	}
 }
 
+/// Why a profile failed: the kernel throttled its sampling, which a coarser period may avoid, or
+/// anything else, which none would.
+#[derive(Debug, PartialEq)]
+enum Failure {
+	Throttled(String),
+	Other(String),
+}
+
+impl From<String> for Failure {
+	fn from(err: String) -> Self {
+		Self::Other(err)
+	}
+}
+
+/// Runs `attempt` at each of `perf::PERIODS` from the `from`th on, coarser while the kernel
+/// throttles its sampling: the index of the period that took, and what it found. Fails closed
+/// when even the coarsest is throttled, since a profile missing the throttled stretches would let
+/// the other functions claim their cycles.
+fn backoff<T>(from: usize, mut attempt: impl FnMut(u64) -> Result<T, Failure>) -> Result<(usize, T), String> {
+	let mut throttled = None;
+	for (at, &period) in perf::PERIODS.iter().enumerate().skip(from) {
+		match attempt(period) {
+			Ok(found) => return Ok((at, found)),
+			Err(Failure::Throttled(err)) => throttled = Some(err),
+			Err(Failure::Other(err)) => return Err(err),
+		}
+	}
+	Err(throttled.map_or_else(
+		|| "no sampling period is left to try".to_owned(),
+		|err| format!("{err}, even every {} cycles", perf::PERIODS[perf::PERIODS.len() - 1]),
+	))
+}
+
+/// Profiles the base, then the head, at the same period, so their functions' shares compare at
+/// one resolution: a head throttled into a coarser period than the base's takes the base again at
+/// that one. None once either side names no functions, and which side failed otherwise.
+fn profile_pair<T, U>(
+	mut base: impl FnMut(u64) -> Result<Option<T>, Failure>,
+	mut head: impl FnMut(u64) -> Result<Option<U>, Failure>,
+) -> Result<Option<(T, U)>, (Which, String)> {
+	let mut from = 0;
+	loop {
+		let (at, Some(based)) = backoff(from, &mut base).map_err(|err| (Which::Base, err))? else {
+			return Ok(None);
+		};
+		let (headed, Some(found)) = backoff(at, &mut head).map_err(|err| (Which::Head, err))? else {
+			return Ok(None);
+		};
+		if headed == at {
+			return Ok(Some((based, found)));
+		}
+		// Only ever coarser, so this ends with the last period at the latest.
+		from = headed;
+	}
+}
+
 /// Fails with the first of `unprofiled`'s profile failures, by benchmark and with the side that
 /// failed, whose change `times`'s final verdict flags, and says why each other one has no profile.
 fn unprofiled_flagged(
@@ -1207,7 +1284,7 @@ fn unprofiled_flagged(
 /// whose clock starts and stops the sampling, so its samples take neither the time's nor the
 /// counters' place: what its clock brackets, and the profile. None when the benchmark times itself,
 /// whose calls may hold work its time leaves out.
-fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, String> {
+fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, Failure> {
 	#[cfg(target_os = "linux")]
 	{
 		// Kept until its symbols are resolved, and removed however the profile ends.
@@ -1220,7 +1297,7 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, String> {
 		let Some(window) = process.profiles.take() else {
 			let failure = profiled_nothing(&job.label, &process.dir);
 			process.finish()?;
-			return Err(failure);
+			return Err(failure.into());
 		};
 		if window == "own" {
 			process.finish()?;
@@ -1251,32 +1328,38 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, String> {
 		// took no samples then, though the kernel reports none lost.
 		match rings.scheduled(&warm)? {
 			Some(share) if share < 1.0 => {
-				return Err(format!(
+				return Err(Failure::Other(format!(
 					"{}: the PMU sampled it for only {:.1}% of the time its sampling was on, as when another perf \
 					 event holds {}, so its profile misses cycles",
 					job.label,
 					share * 100.0,
 					how.sampling.by
-				));
+				)));
 			}
 			Some(_) => {}
-			None => return Err(format!("{}: its sampling never started", job.label)),
+			None => return Err(Failure::Other(format!("{}: its sampling never started", job.label))),
 		}
-		// A sample missed is cycles no function holds, and the rest would claim them.
+		// A sample missed is cycles no function holds, and the rest would claim them. A throttled
+		// one may take at a coarser period, whose interrupts come slower.
+		let failure = if samples.throttled > 0 {
+			Failure::Throttled
+		} else {
+			Failure::Other
+		};
 		if samples.lost > 0 || samples.throttled > 0 {
-			return Err(format!(
+			return Err(failure(format!(
 				"{}: the kernel dropped {} samples and stopped sampling {} times while profiling it, so its profile \
 				 misses cycles: its interrupts took too long, as kernel.perf_event_max_sample_rate shows",
 				job.label, samples.lost, samples.throttled
-			));
+			)));
 		}
 		// A ring that filled, though read as it filled, may have dropped samples the kernel had no
 		// later room to say it dropped.
 		if samples.filled > 0 {
-			return Err(format!(
+			return Err(Failure::Other(format!(
 				"{}: a sample of {} calls filled a CPU's ring buffer faster than swole read it while profiling it, so its profile may miss cycles",
 				job.label, how.iterations
-			));
+			)));
 		}
 		if samples.count() == 0 {
 			return Ok(Profiled::Unsampled(format!(
@@ -3405,5 +3488,68 @@ mod tests {
 		assert!(json["samples"][0]["metrics"]["a"].get(allocs).is_none());
 		assert_eq!(json["samples"][1]["metrics"]["new|x"][measure]["value"], 12_346_000.0);
 		assert!(json["samples"][1]["metrics"].get("gone").is_none());
+	}
+
+	/// A profile that the kernel throttles at every period finer than `coarsest`, logging each
+	/// period it tried.
+	fn throttled_below(coarsest: u64, tried: &mut Vec<u64>) -> impl FnMut(u64) -> Result<Option<u64>, Failure> + '_ {
+		move |period| {
+			tried.push(period);
+			if period < coarsest {
+				Err(Failure::Throttled(format!("throttled every {period} cycles")))
+			} else {
+				Ok(Some(period))
+			}
+		}
+	}
+
+	#[test]
+	fn backs_off_to_a_coarser_period_while_throttled() {
+		let mut tried = Vec::new();
+		assert_eq!(
+			backoff(0, throttled_below(perf::PERIODS[1], &mut tried)),
+			Ok((1, Some(perf::PERIODS[1])))
+		);
+		assert_eq!(tried, perf::PERIODS[..2]);
+	}
+
+	#[test]
+	fn fails_closed_when_every_period_is_throttled() {
+		let mut tried = Vec::new();
+		let err = backoff(0, throttled_below(u64::MAX, &mut tried)).unwrap_err();
+		assert_eq!(tried, perf::PERIODS);
+		let last = perf::PERIODS[perf::PERIODS.len() - 1];
+		assert_eq!(err, format!("throttled every {last} cycles, even every {last} cycles"));
+	}
+
+	#[test]
+	fn retries_no_other_failure() {
+		let mut tried = 0;
+		let err = backoff(0, |_| -> Result<(), _> {
+			tried += 1;
+			Err(Failure::Other("lost samples".to_owned()))
+		})
+		.unwrap_err();
+		assert_eq!((tried, err.as_str()), (1, "lost samples"));
+	}
+
+	#[test]
+	fn profiles_both_sides_at_the_head_s_coarser_period() {
+		let (mut base, mut head) = (Vec::new(), Vec::new());
+		let profiled = profile_pair(
+			throttled_below(0, &mut base),
+			throttled_below(perf::PERIODS[2], &mut head),
+		);
+		assert_eq!(profiled, Ok(Some((perf::PERIODS[2], perf::PERIODS[2]))));
+		// The base again at the head's period, which the head starts from without retrying finer.
+		assert_eq!(base, [perf::PERIODS[0], perf::PERIODS[2]]);
+		assert_eq!(head, [perf::PERIODS[0], perf::PERIODS[1], perf::PERIODS[2], perf::PERIODS[2]]);
+	}
+
+	#[test]
+	fn names_the_side_whose_sampling_stayed_throttled() {
+		let (mut base, mut head) = (Vec::new(), Vec::new());
+		let profiled = profile_pair(throttled_below(0, &mut base), throttled_below(u64::MAX, &mut head));
+		assert!(matches!(profiled, Err((Which::Head, _))), "{profiled:?}");
 	}
 }
