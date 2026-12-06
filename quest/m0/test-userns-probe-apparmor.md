@@ -2,7 +2,7 @@
 
 ## Goal
 
-`cargo test --locked -p cargo-swole --test test isolates_the_network_files_and_environment_of_each_batch` passes on hosts where AppArmor grants user namespaces per executable (such as Ubuntu with `kernel.apparmor_restrict_unprivileged_userns=1` and a profile covering only Nix's `unshare`), because its independent kernel probe runs under the confinement of the dev shell's `unshare` instead of swole's own binary, which sets up the namespaces, so `just ci` and `.githooks/pre-push` stop failing there. Non-goal: changing swole's own fail-closed namespace setup or its `--no-sandbox` hint, which already behave correctly.
+`cargo test --locked -p cargo-swole --test test isolates_the_network_files_and_environment_of_each_batch` passes on hosts where AppArmor grants user namespaces per executable (such as Ubuntu with `kernel.apparmor_restrict_unprivileged_userns=1` and a profile covering only Nix's `unshare`), because its independent kernel probe is confined as swole's own binary, which sets up the namespaces, is rather than as the dev shell's `unshare`, so `just ci` and `.githooks/pre-push` stop failing there. Non-goal: changing swole's own fail-closed namespace setup or its `--no-sandbox` hint, which already behave correctly.
 
 ## Plan
 
