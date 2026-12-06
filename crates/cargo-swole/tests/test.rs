@@ -813,7 +813,30 @@ mod clock {
 }
 "#,
 		);
-		std::fs::write(dir.join("Cargo.toml"), format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\ntokio = {{ version = \"=1.54.1\", features = [\"rt\", \"macros\", \"net\", \"time\", \"test-util\"] }}\n")).unwrap();
+		std::fs::write(dir.join("Cargo.toml"), format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\ntokio = {{ version = \"=1.54.1\", features = [\"rt\", \"macros\", \"net\", \"time\", \"test-util\"] }}\n\n[[test]]\nname = \"warp\"\nharness = false\n")).unwrap();
+		// libtest's main thread reads the clock and locks beside the test, so exact clock steps are
+		// sampled by a harness of one thread.
+		std::fs::write(
+			dir.join("tests/warp.rs"),
+			r#"use std::time::Instant;
+fn main() {
+	let a = Instant::now();
+	if std::env::var_os("FX_LOCK").is_some() {
+		// A lock draws a scheduling perturbation, which must not move the clock's steps.
+		unsafe {
+			let mut mutex = libc::PTHREAD_MUTEX_INITIALIZER;
+			libc::pthread_mutex_lock(&mut mutex);
+			libc::pthread_mutex_unlock(&mut mutex);
+		}
+	}
+	let b = Instant::now();
+	let step = b.duration_since(a).as_nanos();
+	assert!(step > 0);
+	std::fs::write(std::env::var_os("FX_SAMPLE").unwrap(), step.to_string()).unwrap();
+}
+"#,
+		)
+		.unwrap();
 		let out = strict(&dir, &["--no-clippy", "--no-sandbox", "--jobs", "1", "clock::"])
 			.output()
 			.unwrap();
@@ -874,10 +897,31 @@ mod clock {
 		);
 		let fixed = sample(false, "7");
 		assert!(fixed.ends_with(" 1000"), "{fixed}");
+		// The entropy replays under libtest's threads; the clock's steps only without them, and
+		// follow the seed.
+		let entropy = |sample: &str| sample.rsplit_once(' ').unwrap().0.to_owned();
 		let warped = sample(true, "7");
-		assert_eq!(warped, sample(true, "7"));
-		assert_ne!(warped, sample(true, "8"));
-		assert_eq!(fixed.rsplit_once(' ').unwrap().0, warped.rsplit_once(' ').unwrap().0);
+		assert_eq!(entropy(&warped), entropy(&sample(true, "7")));
+		assert_eq!(entropy(&fixed), entropy(&warped));
+		let steps = |seed: &str, lock: bool| {
+			let path = dir.join("steps");
+			let mut command = strict(
+				&dir,
+				&["--no-clippy", "--no-sandbox", "--shuffle", seed, "warp", "--time-warp"],
+			);
+			command.env("FX_SAMPLE", &path);
+			if lock {
+				command.env("FX_LOCK", "1");
+			}
+			let out = command.output().unwrap();
+			assert!(out.status.success(), "{}", text(&out));
+			std::fs::read_to_string(path).unwrap()
+		};
+		let stepped = steps("7", false);
+		assert_eq!(stepped, steps("7", false));
+		assert_ne!(stepped, steps("8", false));
+		// A lock between the reads draws from the scheduler's counter alone.
+		assert_eq!(stepped, steps("7", true));
 	}
 
 	#[test]
