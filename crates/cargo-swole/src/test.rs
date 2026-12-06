@@ -403,8 +403,6 @@ pub fn test(args: &[String]) -> Result<(), String> {
 	}
 	let options = Options::parse(args)?;
 	let started = Instant::now();
-	// What a build reads must not change after this, for its record to hold what Cargo read.
-	let since = SystemTime::now();
 	let jobs = match options.jobs {
 		Some(jobs) => jobs,
 		None => std::thread::available_parallelism()
@@ -425,6 +423,11 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		.caches()
 		.then(|| cargo::workspace_layout(dir, &options.cargo))
 		.transpose()?;
+	if let Some((workspace, target)) = &layout {
+		settle(dir, &options.cargo, workspace, target);
+	}
+	// What a build reads must not change after this, for its record to hold what Cargo read.
+	let since = SystemTime::now();
 	let mut units = packages::Built::default();
 	let mut binaries = build(
 		dir,
@@ -938,6 +941,38 @@ fn artifacts(mut cargo: Command, units: &mut packages::Built) -> Result<Vec<Arti
 		return Err(format!("the build failed ({status})"));
 	}
 	Ok(built)
+}
+
+/// Writes what Cargo writes into a fresh checkout as it builds, a missing target directory and
+/// `Cargo.lock`, before the build the record's window opens on, since those change the workspace
+/// root, which an absent input there, such as `benches`, is keyed by. A failure is left to the build
+/// to report. With `--locked` or `--frozen`, Cargo writes no lockfile, so none is resolved.
+fn settle(dir: &Path, cargo: &[String], workspace: &Path, target: &Path) {
+	let _ = std::fs::create_dir_all(target);
+	let args = || cargo.iter().take_while(|arg| *arg != "--");
+	if workspace.join("Cargo.lock").exists() || args().any(|arg| arg == "--locked" || arg == "--frozen") {
+		return;
+	}
+	// Resolves as the build does, without downloading any crate it may not build.
+	let mut command = Command::new("cargo");
+	command.arg("generate-lockfile");
+	if let Some(path) = cargo::manifest_path(cargo) {
+		command.args(["--manifest-path", path]);
+	}
+	let mut rest = args();
+	while let Some(arg) = rest.next() {
+		match arg.as_str() {
+			"--offline" | "--ignore-rust-version" => _ = command.arg(arg),
+			"--config" => _ = command.arg(arg).args(rest.next()),
+			_ if arg.starts_with("--config=") => _ = command.arg(arg),
+			_ => {}
+		}
+	}
+	let _ = command
+		.current_dir(dir)
+		.stdout(Stdio::null())
+		.stderr(Stdio::null())
+		.status();
 }
 
 /// Builds the tests of the workspace in `dir`, and returns how to launch each test binary,
