@@ -10,7 +10,7 @@ The maintainer writes the announcement; agents leave copy as a stub. Notes on wh
 
 - What swole is: plain `#[bench]` functions measured three ways (`quick`, `sim`, `bench`).
 - Install: `cargo install --locked cargo-swole`, and `cargo add --dev swole`; the runner refuses a harness from another release, so install both from the latest one.
-- Valgrind 3.20 or later on `PATH` for `sim` and `inspect`.
+- For `sim` and `inspect`, swole's patched Valgrind: `nix run github:kixel-ai/swole`, or Valgrind 3.27.1 built with `nix/valgrind-guest-rdtsc-rdrand.patch` on `PATH` (the README's install note).
 - Prebuilt, attested binaries from the first release after 0.1.2: `cargo binstall cargo-swole` or crabx, for glibc Linux and macOS (x86_64 and aarch64) and x86_64 Windows.
 
 ## Waiting
