@@ -2414,6 +2414,150 @@ fn executable(dir: &Path) -> PathBuf {
 	found.into_iter().next().unwrap()
 }
 
+/// Two target directories at paths of different lengths count a benchmark the same, though
+/// Cargo's `LD_LIBRARY_PATH` names a build script's `OUT_DIR` and `deps` under them, and the
+/// loader copies each entry to its heap, moving this thread's TLS block and the heap after it,
+/// whose addresses `x` spins by, through its startup and a `dlopen` that searches every entry. `y`
+/// still finds the libraries in the `OUT_DIR` through the loader's search path: one it links, one
+/// it opens by name.
+#[test]
+fn sim_counts_the_same_whatever_the_target_directory_path() {
+	let dir = scratch("sim-target-dirs");
+	checkout(&dir);
+	let manifest = dir.join("a/Cargo.toml");
+	let source = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(manifest, source + "\n[[bench]]\nname = \"y\"\nharness = false\n").unwrap();
+	std::fs::write(
+		dir.join("a/build.rs"),
+		r#"fn main() {
+	let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+	for (name, source) in [
+		("needed", "unsigned long needed(void) { return 7; }\n"),
+		("plugin", "unsigned long plugin(void) { return 11; }\n"),
+	] {
+		let c = out.join(format!("{name}.c"));
+		std::fs::write(&c, source).unwrap();
+		let status = std::process::Command::new(std::env::var("CC").unwrap_or("cc".to_owned()))
+			.args(["-shared", "-fPIC", "-o"])
+			.arg(out.join(format!("lib{name}.so")))
+			.arg(&c)
+			.status()
+			.unwrap();
+		assert!(status.success());
+	}
+	println!("cargo::rustc-link-search=native={}", out.display());
+	println!("cargo::rerun-if-changed=build.rs");
+}
+"#,
+	)
+	.unwrap();
+	let dl = r#"use std::ffi::{c_char, c_void};
+
+unsafe extern "C" {
+	fn dlopen(name: *const c_char, flags: i32) -> *mut c_void;
+	fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+}
+
+/// The library `name` as the loader finds it, `RTLD_NOW`.
+fn open(name: &std::ffi::CStr) -> *mut c_void {
+	// SAFETY: a NUL-terminated name.
+	unsafe { dlopen(name.as_ptr(), 2) }
+}
+"#;
+	std::fs::write(
+		dir.join("a/benches/x.rs"),
+		format!(
+			"{dl}{}",
+			r#"
+thread_local! {
+	static SLOT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread's TLS, which the loader placed after its own allocations, and the heap after a
+/// `dlopen` that searched every entry for a library no entry has.
+fn placed() -> (usize, usize) {
+	let tls = SLOT.with(|slot| slot.as_ptr() as usize);
+	assert!(open(c"libswole-absent.so").is_null());
+	(tls, Box::into_raw(Box::new(0u64)) as usize)
+}
+
+#[swole::bench(setup = placed)]
+fn addresses(placed: &(usize, usize)) -> u64 {
+	let spins = ((placed.0 ^ placed.1) >> 4) & 255;
+	(0..spins as u64).map(std::hint::black_box).sum()
+}
+
+fn main() {
+	swole::main();
+}
+"#
+		),
+	)
+	.unwrap();
+	std::fs::write(
+		dir.join("a/benches/y.rs"),
+		format!(
+			"{dl}{}",
+			r#"
+#[link(name = "needed")]
+unsafe extern "C" {
+	fn needed() -> u64;
+}
+
+/// What the library `dlopen` found returns.
+fn plugin() -> u64 {
+	let handle = open(c"libplugin.so");
+	assert!(!handle.is_null(), "libplugin.so is not on the loader's search path");
+	// SAFETY: a NUL-terminated name in a handle `dlopen` returned.
+	let plugin = unsafe { dlsym(handle, c"plugin".as_ptr()) };
+	assert!(!plugin.is_null());
+	// SAFETY: `plugin` takes nothing and returns an unsigned long.
+	let plugin: extern "C" fn() -> u64 = unsafe { std::mem::transmute(plugin) };
+	plugin()
+}
+
+#[swole::bench(setup = plugin)]
+fn libraries(plugin: &u64) -> u64 {
+	// SAFETY: `needed` takes nothing and returns an unsigned long.
+	std::hint::black_box(*plugin + unsafe { needed() })
+}
+
+fn main() {
+	swole::main();
+}
+"#
+		),
+	)
+	.unwrap();
+	// Each entry hundreds of bytes longer, which moves the loader's allocations past an alignment.
+	let long = vec!["x".repeat(200); 4].join("/");
+	let mut counts = Vec::new();
+	for target in ["t", &long] {
+		let metrics = dir.join("metrics.json");
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(["sim", "--no-cache", "--out", metrics.to_str().unwrap()])
+			.current_dir(&dir)
+			.env("CARGO_TARGET_DIR", dir.join(target))
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.output()
+			.unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let metrics: serde_json::Value = serde_json::from_slice(&std::fs::read(metrics).unwrap()).unwrap();
+		let metrics = &metrics["samples"][0]["metrics"];
+		assert!(metrics["a/benches/y.rs::libraries"].is_object(), "{metrics}");
+		let metrics = metrics["a/benches/x.rs::addresses"].clone();
+		for measure in ["instructions", "estimated cycles"] {
+			assert!(
+				metrics.as_object().unwrap().keys().any(|key| key.starts_with(measure)),
+				"{metrics}"
+			);
+		}
+		counts.push(metrics);
+	}
+	assert_eq!(counts[0], counts[1]);
+}
+
 /// Every mode builds the benchmarks the same way, and the build records the workspace as
 /// `${workspace}`: switching modes recompiles nothing, and two checkouts at paths of different
 /// lengths build the same binary and count the same, whatever the profile asks for debuginfo,

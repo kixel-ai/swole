@@ -553,22 +553,30 @@ fn relaunch(command: &Command, program: &OsStr) -> Command {
 /// program's main thread, moving every address after it with the checkout's length. Under
 /// `/tmp`, whose path, unlike `$TMPDIR`'s, is the same on every host, and whose reads
 /// [`inputs`] counts as the launch's. Named as the executable is, which a multi-call program such
-/// as `sh` reads. Removed when dropped.
+/// as `sh` reads. The loader's search path (`LD_LIBRARY_PATH`) reaches each directory the build
+/// owns, such as Cargo's `deps` and each build script's `OUT_DIR`, through a link of one length
+/// beside it, since the loader copies every entry to its heap, moving the addresses, and so the
+/// simulated cache misses, of what comes after with the target directory's length. Each entry
+/// stays in its place, a link resolving as the directory it stands for, so the loader finds the
+/// same libraries, and `dlopen` too. Removed when dropped.
 pub(crate) struct Launch {
 	dir: PathBuf,
 	path: PathBuf,
+	/// The loader's search path through the links, when the command sets one.
+	library_path: Option<OsString>,
 }
 
 impl Launch {
 	/// Only `sim` launches so, which needs Linux.
 	#[cfg(not(unix))]
-	pub(crate) fn new(_: &Command) -> Result<Self, String> {
+	pub(crate) fn new(_: &Command, _: &BTreeMap<PathBuf, String>) -> Result<Self, String> {
 		Err("swole sim needs Linux with Valgrind Callgrind".to_owned())
 	}
 
-	/// Links or copies the program `command` launches, found on its `PATH` as `exec` would find it.
+	/// Links or copies the program `command` launches, found on its `PATH` as `exec` would find it,
+	/// and links each entry of its loader's search path under one of the directories `owned`.
 	#[cfg(unix)]
-	pub(crate) fn new(command: &Command) -> Result<Self, String> {
+	pub(crate) fn new(command: &Command, owned: &BTreeMap<PathBuf, String>) -> Result<Self, String> {
 		use std::os::unix::fs::DirBuilderExt;
 		static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 		let program = executable(command)?;
@@ -590,9 +598,10 @@ impl Launch {
 				Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
 				Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
 			}
-			let launch = Self {
+			let mut launch = Self {
 				path: dir.join(name),
 				dir,
+				library_path: None,
 			};
 			match std::fs::hard_link(&target, &launch.path) {
 				Ok(()) => {}
@@ -614,21 +623,67 @@ impl Launch {
 					));
 				}
 			}
+			if let Some(paths) = launched(command).get(OsStr::new(LIBRARY_PATH)) {
+				launch.library_path = Some(launch.link_libraries(paths, owned)?);
+			}
 			return Ok(launch);
 		}
 	}
 
-	/// `command`, launched through the link or copy. Keeps no `pre_exec` hook `command` has, so
-	/// build it before adding one.
+	/// `paths`, with each entry under a directory `owned` replaced by a link to it at
+	/// `.lib/<index>` in the launch's directory, its index padded to the width of the last one's,
+	/// so every such entry is as long wherever the build is.
+	#[cfg(unix)]
+	fn link_libraries(&self, paths: &OsStr, owned: &BTreeMap<PathBuf, String>) -> Result<OsString, String> {
+		use std::os::unix::fs::DirBuilderExt;
+		let links = self.dir.join(".lib");
+		let entries: Vec<PathBuf> = std::env::split_paths(paths).collect();
+		let width = entries.len().saturating_sub(1).to_string().len();
+		let mut linked = Vec::with_capacity(entries.len());
+		for (i, entry) in entries.into_iter().enumerate() {
+			// An entry may reach the build through a link, or a `..` past one.
+			let real = entry.canonicalize().ok();
+			let ours = entry.is_absolute()
+				&& owned
+					.keys()
+					.any(|root| entry.starts_with(root) || real.as_ref().is_some_and(|real| real.starts_with(root)));
+			if !ours {
+				linked.push(entry);
+				continue;
+			}
+			if !links.exists() {
+				std::fs::DirBuilder::new()
+					.mode(0o700)
+					.create(&links)
+					.map_err(|e| format!("cannot create {}: {e}", links.display()))?;
+			}
+			let link = links.join(format!("{i:0width$}"));
+			// The entry as given, which the kernel resolves as the loader would have.
+			std::os::unix::fs::symlink(&entry, &link)
+				.map_err(|e| format!("cannot link {} to {}: {e}", link.display(), entry.display()))?;
+			linked.push(link);
+		}
+		std::env::join_paths(linked).map_err(|e| format!("cannot join the loader's search path: {e}"))
+	}
+
+	/// `command`, launched through the link or copy, and the loader's search path through its
+	/// links. Keeps no `pre_exec` hook `command` has, so build it before adding one.
 	pub(crate) fn command(&self, command: &Command) -> Command {
-		relaunch(command, self.path.as_os_str())
+		let mut command = relaunch(command, self.path.as_os_str());
+		if let Some(paths) = &self.library_path {
+			command.env(LIBRARY_PATH, paths);
+		}
+		command
 	}
 }
 
+/// The variable naming the directories the loader searches first.
+const LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
+
 impl Drop for Launch {
 	fn drop(&mut self) {
-		let _ = std::fs::remove_file(&self.path);
-		let _ = std::fs::remove_dir(&self.dir);
+		// Only the launch's own files: the executable's link or copy, and links to directories.
+		let _ = std::fs::remove_dir_all(&self.dir);
 	}
 }
 
@@ -2333,7 +2388,7 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump, cpu: usize) -> R
 		.env_remove(perf::COUNTERS)
 		.env_remove(perf::INHERIT)
 		.env_remove(perf::ITERATIONS);
-	let launch = Launch::new(&command).map_err(|err| format!("{label}: {err}"))?;
+	let launch = Launch::new(&command, &job.owned).map_err(|err| format!("{label}: {err}"))?;
 	let command = launch.command(&command);
 	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	let file = |name: &str| {
@@ -2663,7 +2718,7 @@ mod tests {
 			let mut searched = Command::new("bench");
 			searched.env("PATH", format!("/nonexistent:{}", dir.display()));
 			for command in [Command::new(&exe), relative, searched] {
-				let launch = Launch::new(&command).unwrap();
+				let launch = Launch::new(&command, &BTreeMap::new()).unwrap();
 				assert!(!std::fs::symlink_metadata(&launch.path).unwrap().is_symlink());
 				assert_eq!(std::fs::read(&launch.path).unwrap(), std::fs::read(&exe).unwrap());
 				assert_eq!(launch.path.file_name().unwrap(), "bench");
@@ -2683,7 +2738,7 @@ mod tests {
 		);
 		let link = short.join("linked");
 		std::os::unix::fs::symlink("bench", &link).unwrap();
-		let launch = Launch::new(&Command::new(&link)).unwrap();
+		let launch = Launch::new(&Command::new(&link), &BTreeMap::new()).unwrap();
 		assert_eq!(launch.path.file_name().unwrap(), "linked");
 		assert!(!std::fs::symlink_metadata(&launch.path).unwrap().is_symlink());
 		assert_eq!(
@@ -2693,7 +2748,45 @@ mod tests {
 		drop(launch);
 		let mut missing = Command::new("bench");
 		missing.env("PATH", "/nonexistent");
-		assert!(Launch::new(&missing).is_err());
+		assert!(Launch::new(&missing, &BTreeMap::new()).is_err());
+		std::fs::remove_dir_all(&root).unwrap();
+	}
+
+	/// Each loader search entry under a directory the build owns becomes a link of one length to
+	/// it, in its place, whatever the build's path; any other entry stays as it is.
+	#[test]
+	#[cfg(unix)]
+	fn links_the_build_s_library_directories_at_one_length() {
+		let root = std::env::temp_dir().join(format!("swole-launch-libraries-{}", std::process::id()));
+		let mut paths = Vec::new();
+		for target in ["t", "a/much/longer/target/directory"] {
+			let profile = root.join(target).join("release");
+			let out = profile.join("build/a-0123/out");
+			std::fs::create_dir_all(&out).unwrap();
+			std::fs::write(out.join("liba.so"), "a").unwrap();
+			let owned = BTreeMap::from([(profile.clone(), "profile/release".to_owned())]);
+			let mut command = Command::new("true");
+			let missing = profile.join("missing");
+			command.env(
+				LIBRARY_PATH,
+				std::env::join_paths([out.as_path(), Path::new("/usr/lib"), &missing, &profile.join("deps")]).unwrap(),
+			);
+			let launch = Launch::new(&command, &owned).unwrap();
+			let launched = launched(&launch.command(&command));
+			let entries: Vec<_> = std::env::split_paths(&launched[OsStr::new(LIBRARY_PATH)]).collect();
+			assert_eq!(entries[0], launch.dir.join(".lib/0"));
+			assert_eq!(entries[1], Path::new("/usr/lib"));
+			assert_eq!(entries[2], launch.dir.join(".lib/2"));
+			// The loader finds what the directory holds, and nothing where it held nothing.
+			assert_eq!(std::fs::read(entries[0].join("liba.so")).unwrap(), b"a");
+			assert!(!entries[2].exists());
+			paths.push(launched[OsStr::new(LIBRARY_PATH)].len());
+			let dir = launch.dir.clone();
+			drop(launch);
+			assert!(!dir.exists());
+			assert!(out.join("liba.so").exists());
+		}
+		assert_eq!(paths[0], paths[1]);
 		std::fs::remove_dir_all(&root).unwrap();
 	}
 
@@ -2715,7 +2808,7 @@ mod tests {
 				scope.spawn(|| {
 					for _ in 0..200 {
 						for command in &commands {
-							let launch = Launch::new(command).unwrap();
+							let launch = Launch::new(command, &BTreeMap::new()).unwrap();
 							let original = std::fs::canonicalize(executable(command).unwrap()).unwrap();
 							assert_eq!(std::fs::read(&launch.path).unwrap(), std::fs::read(&original).unwrap());
 							assert!(launch.command(command).status().unwrap().success());

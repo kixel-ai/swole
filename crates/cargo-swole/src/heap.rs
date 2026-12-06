@@ -260,7 +260,7 @@ fn once(
 	}
 	let launch = pass
 		.valgrind
-		.then(|| crate::Launch::new(&command))
+		.then(|| crate::Launch::new(&command, &job.owned))
 		.transpose()
 		.map_err(|err| format!("{}: {err}", job.label))?;
 	let command = match &launch {

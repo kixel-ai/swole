@@ -1986,6 +1986,9 @@ fn build(
 		cargo.arg("--benches");
 	}
 	cargo.args(args).current_dir(dir).stdout(Stdio::piped());
+	// A Nix shell's empty `$out/lib` rpath would bake the checkout's path into each benchmark.
+	#[cfg(unix)]
+	cargo.envs(unused_rpaths(&env, workspace)?);
 	let rustflags = rustflags(&mut cargo, dir, args, &env, &bench_flags(workspace)?)?;
 	eprintln!("swole: building benchmarks in {}", dir.display());
 	let mut child = cargo.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
