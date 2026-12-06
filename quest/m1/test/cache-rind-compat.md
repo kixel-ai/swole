@@ -11,7 +11,7 @@ Decided 2026-12-05 (maintainer, `/quest-import`): ✅ allow `/dev/sysgenid` as a
 Implementation guidance:
 
 - In `crates/cargo-swole/src/test/cache.rs:77-85, 541-561`:
-  - Add `/dev/sysgenid` to `PSEUDO` (or accept it only when `sandbox.rs` is active, where Landlock at `sandbox.rs:296` only grants access to `/dev/null`, `/dev/zero`, `/dev/full`, ensuring `/dev/sysgenid` can never return readable host bytes even on EC2). Confirm the sandbox's actual open result (`ENOENT` / `EACCES`) and ensure a readable host `/dev/sysgenid` outside the sandbox is never cached.
+  - Ignore failed opens (`tag == b'M'` or `tag == b'F'`, never a readable open) of `/dev/sysgenid` when `sandbox.rs` is active, where Landlock at `sandbox.rs:296` only grants access to `/dev/null`, `/dev/zero`, `/dev/full`, ensuring `open("/dev/sysgenid")` fails (`fd < 0`) on every host (both non-EC2 `ENOENT` and EC2 `EACCES`) and `aws-lc` takes the same unavailable-device branch. Keep a readable host `/dev/sysgenid` failing loud.
   - Extend the strict workspace-ancestor check (`cache.rs:554-561`) to also ignore missing-only (`tag == b'M'`) probes whose parent is a strict ancestor of `workspace` and whose filename is `lib.rs` or `main.rs`. Keep existing-file reads (`tag != b'M'`) and any other filenames failing loud.
 - Add tests covering: (a) missing `<ancestor>/lib.rs` and `<ancestor>/main.rs` probes cache cleanly, (b) an existing file read or an unrelated missing filename in an ancestor still fails loud, and (c) opening `/dev/sysgenid` inside the sandbox caches cleanly. Verify on `kixel-ai/rind` (`swole test -- -p rind`) if available locally.
 

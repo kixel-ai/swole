@@ -14,8 +14,8 @@ Implementation guidance:
 - Confirmed gaps on `main`:
   - `crates/cargo-swole/src/cargo.rs:109-126` and `crates/cargo-swole/src/lib.rs:2107-2137, 2324-2358` pass Cargo's `LD_LIBRARY_PATH` (`<target_dir>/release/deps:...`) verbatim into Valgrind without normalizing it; `ld-linux-x86-64.so.2`'s `_dl_init_paths` then shifts loader/heap cache-line alignment and Callgrind `D1mr`/`D1mw`.
   - `cargo::unused_rpaths` (`cargo.rs:341-374`) is wired into `swole test` but not into `cargo::build` (`cargo.rs:1950-1991`), allowing Nix dev-shell builds to bake checkout-length-dependent `DT_RUNPATH` entries into benchmark ELFs.
-- Normalize `LD_LIBRARY_PATH` for `sim` (for example dropping `CARGO_TARGET_DIR` entries that resolve no `DT_NEEDED` shared library, and staging any needed target-dir `.so` into the normalized `/tmp/swole-<16 hex>` launch directory), wire `unused_rpaths` into `cargo::build`, and bump `fingerprint::LAUNCH` (`fingerprint.rs:33-36`) if launch layout changes.
-- Add a regression test asserting identical `instructions` and `estimated_cycles` across two different-length `CARGO_TARGET_DIR` paths (including a test exercising a needed shared library). If binary SHA-256 differs due to C `OUT_DIR` embeds, surface that separately rather than silently injecting invasive C compiler flags.
+- Normalize `LD_LIBRARY_PATH` for `sim` without breaking runtime `dlopen()` lookups: preserve the effective library search order (for example by mapping each existing target-dir search entry into a fixed-length directory symlink inside `/tmp/swole-<16 hex>` rather than dropping directories that match no `DT_NEEDED`), wire `unused_rpaths` into `cargo::build`, and bump `fingerprint::LAUNCH` (`fingerprint.rs:33-36`) if launch layout changes.
+- Add a regression test asserting identical `instructions` and `estimated_cycles` across two different-length `CARGO_TARGET_DIR` paths (including both `DT_NEEDED` and runtime `dlopen()` library lookup). If binary SHA-256 differs due to C `OUT_DIR` embeds, surface that separately rather than silently injecting invasive C compiler flags.
 
 ## Hosts
 

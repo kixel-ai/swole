@@ -18,9 +18,9 @@ Culprits:
 
 Implementation guidance:
 
-- In `crates/cargo-swole/src/bench.rs` (`profile()`), when `samples.throttled > 0` (and `samples.lost == 0`, or when resampling after throttle), retry a bounded number of times at progressively coarser periods (e.g. `2 * period`, `4 * period`, respecting `kernel.perf_event_max_sample_rate` if readable). Keep the hard fail-closed error when retries still throttle or lose samples, and keep paired base/head profile comparisons on a complete untruncated profile.
+- In `crates/cargo-swole/src/bench.rs` (`profile()`), when `samples.throttled > 0` (and `samples.lost == 0`, or when resampling after throttle), retry a bounded number of times at progressively coarser periods (e.g. `2 * period`, `4 * period`, respecting `kernel.perf_event_max_sample_rate` if readable). Keep the hard fail-closed error when retries still throttle or lose samples, and in paired runs ensure both sides of the pair use the same final (coarsest) period so paired hot-function shares compare equal resolution.
 - Add unit/integration test coverage for throttle backoff and for still failing closed when throttling persists (using a test seam or short period, never loading host CPU).
-- In `crates/cargo-swole/tests/bench.rs:508,633,648`, bump head's `spins(2000, "new")` to `spins(8000, "new")` (updating the exact `spins` counter assertions accordingly; `calibrate()` still targets `SLICE = 1ms`, so runtime is unchanged).
+- In `crates/cargo-swole/tests/bench.rs:439,508,610-614,633,648`, bump head's `spins(2000, "new")` to `spins(8000, "new")`, update the stale `"Twice the spins"` comment and `> 1.5 *` threshold at lines `610-614` (e.g. to `> 2.0 *`, matching `tests/bench.rs:155`), and update the exact `spins` counter assertions at `633` and `648` (`calibrate()` still targets `SLICE = 1ms`, so runtime is unchanged).
 
 ## Hosts
 

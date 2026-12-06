@@ -13,10 +13,11 @@ Implementation guidance:
 - Implement bounded eviction inside `crates/cargo-swole/src/task_cache.rs` (`Store`, lines `340-404`) so both `~/.cache/swole/test` and `~/.cache/swole/sim-cache` inherit it automatically.
 - Touch entry mtimes (throttled, e.g. only when older than a grace interval) on cache hits so active manifests/results stay hot without extra syscalls on every lookup.
 - Trigger eviction only on writes and throttle scans (e.g. via a lock/stamp file) so read-only replay runs never scan `blobs/` or `results/`.
-- Coordinate eviction with a file lock (or non-blocking try-lock so concurrent runs skip competing sweeps) and preserve reachability:
-  1. Evict oldest `manifests/` and `results/` entries (skipping files modified within a short active-write grace window) until total size drops below a low-water mark (e.g. 75-80% of the 1 GiB cap).
-  2. Scan remaining `manifests/` and `results/` to collect live blob digests, then delete only unreferenced `blobs/` outside the grace window.
-  3. Ensure a concurrent lookup that hits a concurrently deleted local entry falls back cleanly to a cache miss / remote `mbx-cache` fetch.
+- Coordinate eviction with a file lock (or non-blocking try-lock so concurrent runs skip competing sweeps) and preserve reachability while accounting for blob bytes before evicting more entries:
+  1. Build a reference count (and byte size) for each blob across all `manifests/` and `results/` (skipping files modified within a short active-write grace window).
+  2. Walk eligible `manifests/` and `results/` oldest-first: as each entry is selected for eviction, credit its own bytes plus the bytes of any blob whose reference count drops to zero, and stop as soon as remaining bytes reach the low-water mark (e.g. 75-80% of the 1 GiB cap) so hot entries are never evicted just because blobs haven't been unlinked yet.
+  3. Unlink the selected manifests/results first, then unlink the unreferenced (plus any already-orphaned) blobs outside the grace window.
+  4. Ensure a concurrent lookup that hits a concurrently deleted local entry falls back cleanly to a cache miss / remote `mbx-cache` fetch.
 - Add tests with a small injected byte cap proving eviction reclaims space, shared blobs stay live until their last referencing result/manifest is evicted, and concurrent reads/writes survive cleanly.
 
 ## Closes

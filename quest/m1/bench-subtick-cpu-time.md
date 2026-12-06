@@ -12,7 +12,7 @@ Implementation guidance:
 
 - In `crates/cargo-swole/src/bench.rs:1009-1069`, remove the Unix-only exclusion of `0` samples (`if used.user_ns > 0 || zero`, `if used.system_ns > 0 || zero`) so zero-tick observations enter `user time` and `system time` spreads identically across Linux, macOS, and Windows.
 - Verify `diagnose.rs:154-161` (`estimated clock:u` via `Span::over` at `diagnose.rs:38-45`) handles a `0.0` lower bound cleanly by omitting `estimated clock:u` rather than dividing by zero or producing an overconfident interval.
-- Update the existing unit test at `crates/cargo-swole/src/bench.rs:3047-3056` and add paired comparison tests covering zero/one-tick, swapped-baseline, and long-window (non-zero) cases to prove 1-tick vs 0-tick reads `within spread` while genuine multi-tick regressions still flag `beyond spread`.
+- Update the existing unit test at `crates/cargo-swole/src/bench.rs:3047-3056` and add paired comparison tests covering overlapping zero/one-tick samples (e.g. `[0, 0, 1 tick]` vs `[0, 0, 0]`, which read `within spread` once zeros are retained), swapped baselines, and disjoint multi-tick / all-nonzero regressions (which still flag `beyond spread`).
 
 ## Closes
 

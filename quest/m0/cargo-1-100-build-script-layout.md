@@ -14,7 +14,7 @@ Implementation guidance:
   1. `crates/cargo-swole/src/inputs.rs:1000-1004` (`Units::note`, used by `sim`, `quick`, `bench`, `list`, `inspect`, `bisect`),
   2. `crates/cargo-swole/src/cargo.rs:2148-2156` (`NativeInputs::resolve`, used by `bench --save-builds`), and
   3. `crates/cargo-swole/src/test/packages.rs:390-402` (`Built::note`, used by `swole test` and `sim_cache`, missed by the original issue).
-- Check `run/stdout` beside `out` and legacy `output` beside `out`, falling back only on `NotFound` (never silently ignoring unreadable/invalid data or missing logs when neither exists). Handle an upgraded shared `target/` that contains both files deterministically (for example preferring `run/stdout` or newest mtime).
+- Resolve `run/stdout` if present, else `output` beside `out`, at the point the file is read (note `inputs.rs:1004` records the path for a later read), falling back only on `NotFound` (never silently ignoring unreadable/invalid data or missing logs when neither exists). Preferring `run/stdout` deterministically avoids stale-file ambiguity in an upgraded `target/` without relying on mtimes.
 - Test end-to-end against an actual Cargo 1.100+ toolchain with and without `--target` to verify whether `inputs.rs` (`deps/`, `build-script-*.d`, `copied_from`, `tmp/`) or `test/packages.rs` have any other Build Dir Layout v2 breakage, and fix any found in the same PR.
 - Add tests covering both `run/stdout` and legacy `output` layouts with a dependency build script and explicit `--target`, asserting both benchmark discovery and recorded build-script directives, plus a missing-log failure test.
 
