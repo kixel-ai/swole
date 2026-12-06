@@ -6,8 +6,9 @@ per-function attribution:
 
 - **SwoleSim, a built-in x86_64 translator (2026-12-06): go.** A 2.5K-line prototype counted every
   measured benchmark process 5 to 14 times faster than Callgrind, and 10 to 29 times faster than
-  the Callgrind and Valgrind heap passes `sim` runs today (for the heap totals it tracked), with
-  byte-identical results across fresh runs, ASLR, and an Intel and an AMD host. What it does not do yet is listed under
+  the Callgrind and Valgrind heap passes `sim` runs today (for the heap totals it tracked). The 8
+  benchmarks compared for repeatability gave byte-identical results across fresh runs, ASLR, and an
+  Intel and an AMD host presented the same CPUID and libc. What it does not do yet is listed under
   [production risks](#production-risks).
 - **QEMU TCG and DynamoRIO (2026-11-29): no-go.** Neither reaches 3 times Callgrind's speed on the
   processes `sim` runs, and both count at addresses the host kernel picks.
@@ -236,11 +237,11 @@ Its README lists how each workload was built.
 
 ## QEMU TCG and DynamoRIO (2026-11-29)
 
-A measured spike (2026-11-29) asked whether a QEMU
-TCG plugin or a DynamoRIO client could replace it at 3 to 8 times the speed while keeping exact
-repeatability, the cache and branch simulation, and per-function attribution. **Verdict: no-go
-for both.** Neither reaches 3 times on the processes `sim` actually runs, and both would give up
-the cross-host exactness that only `sim` promises.
+A measured spike (2026-11-29) asked whether a QEMU TCG plugin or a DynamoRIO client could
+replace Callgrind at 3 to 8 times the speed while keeping exact repeatability, the cache and
+branch simulation, and per-function attribution. **Verdict: no-go for both.** Neither reaches 3
+times on the processes `sim` actually runs, and both would give up the cross-host exactness that
+only `sim` promises.
 
 - **QEMU TCG** starts faster than Valgrind but translates code no faster than Valgrind's core,
   so on moq's benchmark processes it is no faster. A minimal plugin that does what `sim` needs
