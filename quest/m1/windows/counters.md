@@ -8,6 +8,8 @@ With an elevated ETW session on Windows, `swole bench` counts each benchmark's m
 
 Settled in [the epic](/quest/m1/windows/README.md): ETW PMC collection, needing an elevated session and no driver, and only that session elevated.
 
+Status: the spike passed on the maintainer's host, and [#244](https://github.com/kixel-ai/swole/pull/244) counts with `swole` elevated; running Cargo, build scripts, and benchmarks de-elevated, and its test, wait on the decisions under Waiting.
+
 PMC values reach a trace only attached to the kernel events the session lists, and they are per-CPU running counts. Context switches alone don't bound a call: a 2 µs call usually starts and ends inside one quantum, so the delta between switches would also hold setup, the harness's loop, other calls, and interrupt work. A count needs an event at each edge of its window.
 
 Start with a spike on this repository's maintainer host (Intel Core Ultra 7 260K, a hybrid CPU, with virtualization-based security on), and stop and ask the maintainer if any of these fails:
@@ -25,6 +27,16 @@ Privilege (decided 2026-12-01, maintainer, `/quest-import`, [kixel-ai/swole#103]
 Then build it the way Linux's tiers work: probe once at setup, list in the run's capabilities which counters Windows granted, and pack counters into passes that fit the PMU so none shares it by turns. Fail the run on lost events (the session reports lost buffers or events), on a window whose opening or closing edge went unseen, on a benchmark thread whose switch-in or switch-out inside a window went unseen, and on a counter another session took over (`TracePmcCounterOwners`). Each of these failures gets a test that triggers it wherever triggering needs no PMU (the AGENTS.md exception covers the rest). Cover a standard-user launch, a non-interactive unelevated launch, and an elevated launch with de-elevated children. The hosted `windows` job in `.github/workflows/check.yml` runs elevated: let it run the counter tests where its VM exposes counters, and skip them, saying why, where it doesn't.
 
 The spike and counter tests need an elevated terminal: if an agent picks up this quest from an unelevated terminal, ask the maintainer to relaunch elevated during the session rather than parking the quest.
+
+## Waiting
+
+- Maintainer: How should an elevated `swole` run Cargo, build scripts, and benchmarks de-elevated, the part of this quest's privilege plan still open ([#103](https://github.com/kixel-ai/swole/issues/103))? Counters already work with `swole` elevated; until this lands, an elevated `swole` runs everything with its own token, as accepted for [#125](https://github.com/kixel-ai/swole/pull/125).
+  - Broker split (Recommended) - the elevated `swole` only holds ETW sessions and relaunches itself de-elevated for the whole run, which asks it over a pipe to start and stop each pass's session; every other launch stays on `std::process::Command` unchanged
+  - Per-launch tokens - `swole` stays elevated and starts each Cargo, build-script, and benchmark process with `CreateProcessAsUserW`, replacing `std::process::Command` at every launch site and its pipes
+- Maintainer: Which token should the de-elevated run use? The plan names `TokenLinkedToken` first, but Windows hands an elevated process its linked token only at identification level, which no process can start under without `SeTcbPrivilege`, and the maintainer's elevated SSH session has none at all (error 1312).
+  - Restricted token always (Recommended) - Administrators deny-only, privileges dropped, medium integrity; it needs no privilege to launch, works with UAC on or off, and ETW refuses it a session (verified: Access is denied)
+  - Linked token where UAC split one, restricted otherwise - as the plan says, but launching under the linked token needs borrowing the interactive shell's token, and the restricted token still covers UAC off
+- Maintainer (PC): Check a standard-user launch from a UAC-limited terminal, which an elevated SSH session cannot make: open an unelevated PowerShell, `cd` to a swole checkout, and run `cargo run --release --bin swole -- bench --benchmarks <file naming crates/swole/benches/fixture.rs::alone> -- -p swole --bench fixture`. Verify stderr says `elevated: no` and `no perf counters, since Windows lets only an elevated process start the ETW session that reads hardware counters (this terminal is not elevated)`, and the run still prints a time.
 
 ## Hosts
 
