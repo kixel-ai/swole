@@ -1,5 +1,5 @@
 {
-  description = "swole: Rust benchmarks counted under Valgrind and timed in pairs";
+  description = "swole: Rust benchmarks counted under stock Valgrind and timed in pairs";
 
   inputs = {
     # quest's nixpkgs, so every repository's dev shell gets the same C compiler and mbx
@@ -47,18 +47,11 @@
           quest-cli = quest.packages.${system}.default;
           # The Valgrind swole counts under. Another can count differently, so a nixpkgs bump
           # that moves it fails here, and moves only by editing the version, a visible change;
-          # its version also starts new series through each count's fingerprint. It carries
-          # nix/valgrind-guest-rdtsc-rdrand.patch, whose `--vex-guest-rdtsc=counter` and
-          # `--vex-guest-rdrand=no` every count passes: a guest's RDTSC, RDRAND and RDSEED
-          # otherwise read the host's hardware, which no preload can intercept.
+          # its version also starts new series through each count's fingerprint.
           valgrind =
             lib.throwIfNot (pkgs.valgrind.version == "3.27.1")
               "nixpkgs moved Valgrind to ${pkgs.valgrind.version}: bump the version flake.nix pins for swole"
-              (
-                pkgs.valgrind.overrideAttrs (old: {
-                  patches = (old.patches or [ ]) ++ [ ./nix/valgrind-guest-rdtsc-rdrand.patch ];
-                })
-              );
+              pkgs.valgrind;
           # The runner, both of its binaries, with its Valgrind on Linux, the one place it
           # counts, and the binutils `swole inspect` disassembles with; it times anywhere.
           cargo-swole =

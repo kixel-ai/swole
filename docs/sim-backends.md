@@ -1,9 +1,6 @@
-# Why `sim` stays on Valgrind
+# Why `sim` stays on stock Valgrind
 
-`sim` counts under Valgrind Callgrind, which swole's flake builds with
-[one small patch](/nix/valgrind-guest-rdtsc-rdrand.patch) pinning the guest's `rdtsc` and hiding
-`rdrand` (see the [README](/README.md#the-cpus-own-randomness-and-clock)). This spike measured
-stock Valgrind, as it was then. A measured spike (2026-11-29) asked whether a QEMU
+`sim` counts under stock Valgrind Callgrind. A measured spike (2026-11-29) asked whether a QEMU
 TCG plugin or a DynamoRIO client could replace it at 3 to 8 times the speed while keeping exact
 repeatability, the cache and branch simulation, and per-function attribution. **Verdict: no-go
 for both.** Neither reaches 3 times on the processes `sim` actually runs, and both would give up
@@ -133,7 +130,7 @@ ceiling before dispatch, symbols, and output, and it sits at the bottom of the t
 | Per-function self cost (what swole reads) | DWARF names, every object | ELF symbols of the executable and the loader only; libc unnamed | `drsyms` can do it; to write |
 | Another architecture on this host | no | yes: `qemu-aarch64` runs aarch64 code on x86_64 (not measured; the request decoding is x86_64-only) | no |
 | Nix | the dev shell's `valgrind`, version pinned | nixpkgs `qemu` plus a plugin built against its header | not in nixpkgs: package the release tarball |
-| Maintenance | none when measured; now one small patch to rebase on each bump | a C plugin against an API whose version 7 changed every callback's signature | a C or C++ client; no stable release since January 2025, only weekly builds |
+| Maintenance | none, it is stock | a C plugin against an API whose version 7 changed every callback's signature | a C or C++ client; no stable release since January 2025, only weekly builds |
 
 The one thing QEMU offers that Valgrind cannot is counting another architecture's build on the
 same host. It is not worth a backend while QEMU is no faster and its counts are not exact.

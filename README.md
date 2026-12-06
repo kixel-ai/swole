@@ -5,8 +5,7 @@ writes the measures as Kixel Quest's `metrics.json`, or compares a base commit w
 tree:
 
 - `swole sim`, what gates a merge, counts its instructions and [simulates](#simulated-cycles) its caches and
-  branches under Valgrind, [patched](#the-cpus-own-randomness-and-clock) to pin the guest's time stamp
-  counter and hide its random number instructions, one Valgrind process a job, in
+  branches under stock Valgrind, one Valgrind process a job, in
   parallel across the host's cores, the same on any x86_64 Linux host that shares its
   [fingerprint](#fingerprints): hosted CI, a self-hosted runner, or an agent's own, with no
   third-party service in the loop. It replaces CodSpeed's runner over the benchmarks as they are
@@ -42,9 +41,8 @@ nix run github:kixel-ai/swole -- sim --out metrics.json
 Use a runner and harness from the same release: the runner refuses a harness whose crate
 version differs from its own, and `cargo install --locked cargo-swole@<version>` pins one. A Git
 or Nix build of a revision pairs with the harness at that same revision, since two revisions
-sharing a version pass the check. Outside Nix, put Valgrind 3.27.1 built with swole's
-[patch](https://github.com/kixel-ai/swole/blob/main/nix/valgrind-guest-rdtsc-rdrand.patch) on `PATH`
-for `sim` and `inspect` (both refuse a Valgrind without it), and `objdump` for `inspect`.
+sharing a version pass the check. Outside Nix, put Valgrind 3.20 or later on `PATH`
+for `sim` and `inspect`, and `objdump` for `inspect`.
 
 The commands below show usage with swole harness targets. CodSpeed targets execute their
 benchmarks during discovery, including `swole list`. Run `swole --help` for the installed
@@ -245,22 +243,6 @@ environment drops `LD_PRELOAD`. A process that reaches the kernel without glibc,
 runtime does, reads the host's randomness and clock for what it does so. Load still decides
 whether a real timeout or I/O comes first, so a benchmark that races them can still move.
 
-### The CPU's own randomness and clock
-
-Some code reads the hardware directly, with no call to intercept: aws-lc's jitter entropy times
-itself with `rdtsc` and loops by what it reads, and reads `rdrand` where the CPU offers it, so a
-benchmark that only set aws-lc up in its setup still started its count from a heap that differed
-every run. Valgrind runs those instructions on the host, so swole's Valgrind carries a
-[patch](https://github.com/kixel-ai/swole/blob/main/nix/valgrind-guest-rdtsc-rdrand.patch) whose
-options every count passes: `--vex-guest-rdtsc=counter` has `rdtsc` and `rdtscp` read a
-per-process counter (one for all its threads, so exact only as its threads' order is, as a
-[threaded](#what-it-counts) count is already sampled) that each read advances by 1 to 4,096 in a fixed pseudorandom order (moving
-and varying, as code that waits on it or tests its jitter needs; `rdtscp`'s processor ID reads
-as 0), and `--vex-guest-rdrand=no` takes RDRAND and RDSEED out of the guest's CPUID, so code draws
-from `getrandom` above instead, and one that executes either anyway dies of an illegal
-instruction rather than counting the host's randomness. A Valgrind without the patch refuses
-those options, so `sim` fails naming it.
-
 ## Paths and the environment
 
 The same binary counts differently when its process starts with a longer path or a larger
@@ -387,8 +369,7 @@ escapes the trace, as it escapes the preload's clock.
 ## CPU features Valgrind hides
 
 Valgrind's CPU lacks features the host's may have: on a recent x86_64 host, ADX, SHA, VAES,
-VPCLMULQDQ, GFNI, and AVX-512. swole's Valgrind also hides RDRAND and RDSEED on
-[purpose](#the-cpus-own-randomness-and-clock), which it leaves out of what follows. A `sim` run names the ones it hides on stderr as it starts, and
+VPCLMULQDQ, GFNI, and AVX-512. A `sim` run names the ones it hides on stderr as it starts, and
 code that picks a path by one, such as an RSA library's ADX multiply, counts its fallback. A
 harness benchmark whose args check one lists natively and not under Valgrind, so `sim` lists
 each harness target under the Valgrind it counts under too, and counts what that lists. A
@@ -408,8 +389,7 @@ tunables, which mask features under the same CPU; so can another preload, whose 
 inside a count and whose seed and clock steer it; so can another simulated cache, and another
 cycle model moves the estimated cycles; so can the rustflags the host gives the build, such as
 `-C target-cpu=native` in `~/.cargo/config.toml`. So each run fingerprints its environment:
-the architecture, every CPUID leaf a probe reads under the same Valgrind and two
-`rdtsc` reads in it, which name the patch's counter, `GLIBC_TUNABLES` as
+the architecture, every CPUID leaf a probe reads under the same Valgrind, `GLIBC_TUNABLES` as
 the benchmarks inherit it, the benchmark processes' mapped libc (by ELF build ID),
 `valgrind --version`, the library directory Valgrind adds to the guest's
 `LD_PRELOAD`, the preload's bytes, the
@@ -922,8 +902,11 @@ count as the code that called them; a sample in the kernel counts as `[kernel]`.
 the measures prints the three to five functions whose sampled self cycles a call (`~`), on every
 thread, moved the benchmark's cycles most its way, past three only until they explain the
 majority of that change, and `--report` writes every function of each side under the
-benchmark's `functions`. A sample the kernel dropped, a stretch it stopped sampling, or a ring
-buffer that filled fails the run where the final verdict flags the change, since the other
+benchmark's `functions`. A profile whose sampling the kernel stopped for a while, since its
+interrupts came faster than `kernel.perf_event_max_sample_rate` allows, runs again at about twice
+the period, then four times it, which the run's later profiles start from, and a paired side runs
+again at the coarser period the other ended at, so both sides compare at one resolution. A sample the kernel dropped, a stretch it stopped sampling
+even at the coarsest period, or a ring buffer that filled fails the run where the final verdict flags the change, since the other
 functions would claim its cycles; elsewhere the benchmark names no functions, and says why. A benchmark
 that times itself names no functions, since its calls may hold work its time leaves out, nor does
 one whose two sides' clocks bracket unlike windows, such as a sample's calls in one and each call

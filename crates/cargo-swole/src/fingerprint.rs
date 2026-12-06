@@ -11,7 +11,6 @@
 //! names the fingerprint of all of them, so counts from two environments never share a series.
 
 use std::collections::BTreeMap;
-#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
 use std::process::Command;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -52,8 +51,7 @@ pub struct Fingerprint {
 	pub libc: String,
 	/// `GLIBC_TUNABLES` as the benchmarks inherit it, when set.
 	pub tunables: Option<String>,
-	/// What the CPU identifies as under Valgrind, one line a leaf, then two [`tsc`] reads in the
-	/// probe, which name how the patched Valgrind pins them.
+	/// What the CPU identifies as under Valgrind, one line a leaf.
 	pub cpu: String,
 	/// What the CPU identifies as natively, read where this was probed, for the features Valgrind hides.
 	/// Not an input: no count depends on it.
@@ -97,14 +95,7 @@ impl Fingerprint {
 			.arg(&exe)
 			.arg(crate::PROBE)
 			.env("LD_PRELOAD", &preload);
-		let out = probe
-			.output()
-			.map_err(|e| format!("cannot run the CPU probe under Valgrind: {e}"))?;
-		if !out.status.success() {
-			let stderr = String::from_utf8_lossy(&out.stderr);
-			return Err(crate::unpatched(std::path::Path::new(probe.get_program()), &stderr)
-				.unwrap_or_else(|| format!("the CPU probe under Valgrind failed ({}): {stderr}", out.status)));
-		}
+		let out = run(probe, "the CPU probe under Valgrind")?;
 		let log = std::str::from_utf8(&out.stderr).map_err(|_| "the CPU probe's Valgrind log is not UTF-8")?;
 		let loader =
 			crate::preload::Loader::parse(log).map_err(|why| format!("the CPU probe under Valgrind: {why}"))?;
@@ -788,6 +779,18 @@ fn model() -> Result<String, String> {
 	Err("swole names CPUs on Linux and macOS alone".to_owned())
 }
 
+fn run(command: &mut Command, what: &str) -> Result<std::process::Output, String> {
+	let out = command.output().map_err(|e| format!("cannot run {what}: {e}"))?;
+	if !out.status.success() {
+		return Err(format!(
+			"{what} failed ({}): {}",
+			out.status,
+			String::from_utf8_lossy(&out.stderr)
+		));
+	}
+	Ok(out)
+}
+
 /// The CPU's identification, every CPUID leaf and its first 16 subleaves, one line each,
 /// with the fields that name the core it ran on masked, since those change from one run to
 /// the next on a host that passes them through.
@@ -833,13 +836,46 @@ pub fn cpu() -> String {
 	unreachable!("probe refuses every other architecture first")
 }
 
-/// Two reads of the time stamp counter, as the probe prints them: under a count's Valgrind, a
-/// counter whose steps the patch seeds, so another revision of it starts another fingerprint.
-#[cfg(target_arch = "x86_64")]
-pub fn tsc() -> String {
-	// SAFETY: RDTSC reads a counter and has no other effect.
-	let (first, second) = unsafe { (std::arch::x86_64::_rdtsc(), std::arch::x86_64::_rdtsc()) };
-	format!("rdtsc {first} {second}")
+/// The CPUID leaves describing the core a read ran on rather than the instructions it runs:
+/// its caches, TLBs, power and frequency, tracing, branch records, performance monitoring, and
+/// topology, which differ between a hybrid CPU's cores and with the scheduler's pick.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const CORE_LEAVES: &[u32] = &[
+	0x4,
+	0x6,
+	0xb,
+	0x10,
+	0x14,
+	0x16,
+	0x18,
+	0x1a,
+	0x1c,
+	0x1f,
+	0x23,
+	0x8000_0005,
+	0x8000_0006,
+	0x8000_001d,
+	0x8000_001e,
+	0x8000_0026,
+];
+
+/// The host's [`cpu`] without its [`CORE_LEAVES`], the same on every core it may run on.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn host_cpu() -> String {
+	host_leaves(&cpu())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn host_leaves(cpu: &str) -> String {
+	cpu.lines()
+		.filter(|line| {
+			let leaf = line
+				.split_once('.')
+				.and_then(|(leaf, _)| u32::from_str_radix(leaf, 16).ok());
+			leaf.is_none_or(|leaf| !CORE_LEAVES.contains(&leaf))
+		})
+		.flat_map(|line| [line, "\n"])
+		.collect()
 }
 
 /// The x86_64 features a benchmark commonly picks a path by, each as `is_x86_feature_detected!`
@@ -900,8 +936,6 @@ pub fn hidden_cpu_features(host: &str, guest: &str) -> Vec<&'static str> {
 			};
 			has(&host) && !has(&guest)
 		})
-		// Those swole's Valgrind hides on purpose, and code falls back from them to `getrandom`.
-		.filter(|(name, ..)| !matches!(*name, "rdrand" | "rdseed"))
 		.map(|(name, ..)| *name)
 		.collect()
 }
@@ -979,6 +1013,45 @@ impl Fingerprint {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	#[test]
+	fn host_cpu_drops_the_leaves_describing_a_core() {
+		let cpu = "00000001.0 000b0671 00800800 7ffafbff bfebfbff\n\
+			00000004.0 fc004121 02c0003f 0000003f 00000000\n\
+			00000006.0 00dfcff7 00000002 00000409 00170003\n\
+			00000007.0 00000002 239c27eb 984007ac fc1cc410\n\
+			80000006.0 00000000 00000000 08007040 00000000\n";
+		assert_eq!(
+			host_leaves(cpu),
+			"00000001.0 000b0671 00800800 7ffafbff bfebfbff\n00000007.0 00000002 239c27eb 984007ac fc1cc410\n"
+		);
+	}
+
+	/// A hybrid CPU's cores answer CPUID differently, so a key on one core's answer would miss
+	/// on the next run's.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	#[test]
+	fn host_cpu_is_the_same_on_every_core() {
+		let read = |cpu: usize| {
+			std::thread::spawn(move || {
+				crate::perf::pin(&[cpu]).unwrap();
+				host_cpu()
+			})
+			.join()
+			.unwrap()
+		};
+		let cpus = crate::perf::allowed().unwrap();
+		let first = read(cpus[0]);
+		for cpu in &cpus[1..] {
+			assert_eq!(
+				read(*cpu),
+				first,
+				"CPU {cpu} answers CPUID differently from CPU {}",
+				cpus[0]
+			);
+		}
+	}
 
 	fn given(flags: &[&str], resolved: &[&str]) -> HostFlags {
 		let owned = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();

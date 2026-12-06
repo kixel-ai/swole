@@ -35,8 +35,6 @@ unsafe extern "C" {
 /// The fixture: runs each benchmark `FIXTURE` names as a loop of its iterations, between
 /// the requests CodSpeed's hooks make. One whose name starts with `noisy` runs up to 2,000
 /// more, as many as std's random `HashMap` seed and the clock choose. One whose name starts
-/// with `hardware` runs up to 1,000 more, as many as the time stamp counter chooses, and panics
-/// if the CPU offers RDRAND or RDSEED. One whose name starts
 /// with `abstimer` first arms a timer at an absolute time, repeating every 2^64 ns and more,
 /// which the kernel takes though the span overflows a count of nanoseconds. One whose name
 /// starts with `cwd` runs as many more as its working directory's path has bytes. One whose name
@@ -58,14 +56,6 @@ fn fixture() {
 				.subsec_nanos() as u64
 				% 1000;
 			iterations += seeded + clock;
-		}
-		if name.starts_with("hardware") {
-			// SAFETY: RDTSC reads a counter and has no other effect.
-			iterations += unsafe { std::arch::x86_64::_rdtsc() } % 1000;
-			assert!(
-				!std::arch::is_x86_feature_detected!("rdrand") && !std::arch::is_x86_feature_detected!("rdseed"),
-				"the CPU offers RDRAND or RDSEED"
-			);
 		}
 		if name.starts_with("cwd") {
 			iterations += std::env::current_dir().unwrap().as_os_str().len() as u64;
@@ -1142,56 +1132,6 @@ fn repeats_a_count_that_reads_randomness_and_the_clock() {
 	};
 	// Each run would otherwise draw one of a million counts.
 	assert_eq!(count("one.json"), count("two.json"));
-}
-
-#[test]
-fn repeats_a_count_that_reads_the_time_stamp_counter_and_hides_rdrand() {
-	let dir = scratch("hardware");
-	let count = |out: &str| {
-		let run = bench(&dir, "hardware=1000", "", &["--out", out]);
-		assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
-		std::fs::read(dir.join(out)).unwrap()
-	};
-	// Each run would otherwise draw one of a thousand counts from the host's counter.
-	assert_eq!(count("one.json"), count("two.json"));
-}
-
-#[test]
-fn fails_under_a_valgrind_without_the_patch_pinning_rdtsc() {
-	let dir = scratch("unpatched");
-	// A Valgrind that refuses the patch's options as a stock one does, and runs the patched one
-	// for anything else.
-	let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-		.map(|dir| dir.join("valgrind"))
-		.find(|file| file.is_file())
-		.unwrap();
-	let bin = dir.join("bin");
-	std::fs::create_dir_all(&bin).unwrap();
-	let fake = bin.join("valgrind");
-	std::fs::write(
-		&fake,
-		format!(
-			"#!/bin/sh\nfor arg; do case $arg in --vex-guest-rd*) echo \"valgrind: Unknown option: $arg\" >&2; exit 1;; esac; done\nexec '{}' \"$@\"\n",
-			real.display()
-		),
-	)
-	.unwrap();
-	use std::os::unix::fs::PermissionsExt;
-	std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-	let path = std::env::join_paths(
-		std::iter::once(bin.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-	)
-	.unwrap();
-	let out = command(&dir, "a=10", "", &[]).env("PATH", path).output().unwrap();
-	assert!(!out.status.success());
-	let err = String::from_utf8_lossy(&out.stderr);
-	assert!(
-		err.contains(&format!(
-			"{} lacks swole's patch pinning a guest's RDTSC",
-			fake.display()
-		)),
-		"{err}"
-	);
 }
 
 #[test]
@@ -3047,9 +2987,12 @@ fn sim_shares_contents_across_checkouts() {
 	std::fs::create_dir_all(&source).unwrap();
 	package(&source, "a", "main", &[]);
 	let member = source.join("a");
-	std::fs::copy(
-		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+	// Written rather than copied, so its mode follows the umask as the `HEAD` checkout's does:
+	// a copy keeps this checkout's mode, which differs from it under a umask other than this
+	// checkout's, and the build's Cargo.lock input would never match across the two.
+	std::fs::write(
 		member.join("Cargo.lock"),
+		std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock")).unwrap(),
 	)
 	.unwrap();
 	std::fs::write(member.join("data"), [7; 64]).unwrap();

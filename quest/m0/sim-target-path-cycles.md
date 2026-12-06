@@ -24,3 +24,7 @@ Implementation guidance:
 ## Closes
 
 - [#179](https://github.com/kixel-ai/swole/issues/179)
+
+## Related
+
+- [Eliminate sim instruction and cycle drift on fresh rind Rustls runs](/quest/m0/sim-rustls-repeatability.md) - same-checkout instruction and cycle drift
