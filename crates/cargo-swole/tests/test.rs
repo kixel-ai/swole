@@ -1001,11 +1001,12 @@ mod diagnostics {
 "#,
 		)
 		.unwrap();
-		let cache = dir.join("cache");
+		// Outside the workspace, whose files it would otherwise move while the first run builds.
+		let cache = scratch("swole-test-diagnostics-cache");
 		let run = |env: &[(&str, &str)]| {
 			let mut command = strict(&dir, &["--no-clippy", "--jobs", "1", "diagnostics::"]);
 			command
-				.env("XDG_CACHE_HOME", &cache)
+				.env("XDG_CACHE_HOME", &*cache)
 				.env_remove("RUST_BACKTRACE")
 				.env_remove("RUST_LOG")
 				.env("FX_HOST_ONLY", "private")
