@@ -403,8 +403,6 @@ pub fn test(args: &[String]) -> Result<(), String> {
 	}
 	let options = Options::parse(args)?;
 	let started = Instant::now();
-	// What a build reads must not change after this, for its record to hold what Cargo read.
-	let since = SystemTime::now();
 	let jobs = match options.jobs {
 		Some(jobs) => jobs,
 		None => std::thread::available_parallelism()
@@ -422,6 +420,11 @@ pub fn test(args: &[String]) -> Result<(), String> {
 	}
 	let dir = Path::new(".");
 	let layout = options.caches().then(|| layout(dir, &options.cargo)).transpose()?;
+	if let Some((workspace, target)) = &layout {
+		settle(dir, &options.cargo, workspace, target);
+	}
+	// What a build reads must not change after this, for its record to hold what Cargo read.
+	let since = SystemTime::now();
 	let mut units = packages::Built::default();
 	let mut binaries = build(
 		dir,
@@ -939,21 +942,8 @@ fn artifacts(mut cargo: Command, units: &mut packages::Built) -> Result<Vec<Arti
 
 /// The root of the workspace in `dir` and its target directory, as Cargo names them.
 fn layout(dir: &Path, cargo: &[String]) -> Result<(PathBuf, PathBuf), String> {
-	let mut command = Command::new("cargo");
-	command.args(["metadata", "--no-deps", "--format-version", "1"]);
-	if let Some(path) = cargo::manifest_path(cargo) {
-		command.args(["--manifest-path", path]);
-	}
-	let out = command
-		.current_dir(dir)
-		.stderr(Stdio::inherit())
-		.output()
-		.map_err(|e| format!("cannot run cargo metadata: {e}"))?;
-	if !out.status.success() {
-		return Err(format!("cargo metadata failed ({})", out.status));
-	}
-	let metadata: Value =
-		serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata printed no JSON: {e}"))?;
+	let out = cargo::workspace(dir, cargo, &["metadata", "--no-deps", "--format-version", "1"])?;
+	let metadata: Value = serde_json::from_slice(&out).map_err(|e| format!("cargo metadata printed no JSON: {e}"))?;
 	let path = |key: &str| {
 		metadata[key]
 			.as_str()
@@ -961,6 +951,38 @@ fn layout(dir: &Path, cargo: &[String]) -> Result<(PathBuf, PathBuf), String> {
 			.ok_or(format!("cargo metadata named no {key}"))
 	};
 	Ok((path("workspace_root")?, path("target_directory")?))
+}
+
+/// Writes what Cargo writes into a fresh checkout as it builds, a missing target directory and
+/// `Cargo.lock`, before the build the record's window opens on, since those change the workspace
+/// root, which an absent input there, such as `benches`, is keyed by. A failure is left to the build
+/// to report. With `--locked` or `--frozen`, Cargo writes no lockfile, so none is resolved.
+fn settle(dir: &Path, cargo: &[String], workspace: &Path, target: &Path) {
+	let _ = std::fs::create_dir_all(target);
+	let args = || cargo.iter().take_while(|arg| *arg != "--");
+	if workspace.join("Cargo.lock").exists() || args().any(|arg| arg == "--locked" || arg == "--frozen") {
+		return;
+	}
+	// Resolves as the build does, without downloading any crate it may not build.
+	let mut command = Command::new("cargo");
+	command.arg("generate-lockfile");
+	if let Some(path) = cargo::manifest_path(cargo) {
+		command.args(["--manifest-path", path]);
+	}
+	let mut rest = args();
+	while let Some(arg) = rest.next() {
+		match arg.as_str() {
+			"--offline" | "--ignore-rust-version" => _ = command.arg(arg),
+			"--config" => _ = command.arg(arg).args(rest.next()),
+			_ if arg.starts_with("--config=") => _ = command.arg(arg),
+			_ => {}
+		}
+	}
+	let _ = command
+		.current_dir(dir)
+		.stdout(Stdio::null())
+		.stderr(Stdio::null())
+		.status();
 }
 
 /// Builds the tests of the workspace in `dir`, and returns how to launch each test binary,

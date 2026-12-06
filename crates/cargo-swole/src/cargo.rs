@@ -1547,7 +1547,7 @@ pub fn crates(dir: &Path, args: &[String]) -> Result<BTreeSet<String>, String> {
 
 /// The stdout of `cargo <command>` on the workspace the build `args` select from `dir`: their
 /// manifest, and their configs, since a config may move the workspace.
-fn workspace(dir: &Path, args: &[String], command: &[&str]) -> Result<Vec<u8>, String> {
+pub(crate) fn workspace(dir: &Path, args: &[String], command: &[&str]) -> Result<Vec<u8>, String> {
 	let mut cargo = Command::new("cargo");
 	cargo.args(command);
 	if let Some(manifest) = manifest_path(args) {
