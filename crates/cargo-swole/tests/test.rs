@@ -998,11 +998,7 @@ mod isolation {{
 		// On a distribution that restricts unprivileged user namespaces, verify fail-closed
 		// against an independent probe of the kernel, including UID mapping.
 		if report.contains("cannot set up the test namespaces") {
-			let probe = Command::new("unshare")
-				.args(["--user", "--map-current-user", "--net", "--ipc", "--mount", "true"])
-				.output()
-				.unwrap();
-			assert!(!probe.status.success(), "namespace probe succeeded: {report}");
+			assert!(!user_namespaces_available(), "namespace probe succeeded: {report}");
 			assert!(!out.status.success() && report.contains("--no-sandbox"), "{report}");
 		} else if report.contains("cannot restrict the test filesystem") {
 			// LANDLOCK_CREATE_RULESET_VERSION queries the highest ABI without installing a policy.
@@ -1018,6 +1014,34 @@ mod isolation {{
 		let after = std::fs::metadata(dir.join("fixture")).unwrap();
 		assert_eq!(after.permissions(), before.permissions());
 		assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+	}
+
+	/// Whether a fork of this test binary may create the user, network, IPC, and mount namespaces a
+	/// batch runs in and map its user into them, the first steps of swole's own setup. AppArmor
+	/// grants user namespaces per executable, so `unshare` from the dev shell may succeed where an
+	/// executable without its own profile, as swole's binary and this one both are, is refused.
+	fn user_namespaces_available() -> bool {
+		// Formatted before the fork, after which the child makes system calls alone.
+		let uid = unsafe { libc::geteuid() };
+		let map = format!("{uid} {uid} 1");
+		let path = c"/proc/self/uid_map";
+		let flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWIPC | libc::CLONE_NEWNS;
+		// SAFETY: the child makes only async-signal-safe calls on memory allocated before the fork.
+		unsafe {
+			let pid = libc::fork();
+			assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+			if pid == 0 {
+				if libc::unshare(flags) == -1 {
+					libc::_exit(1);
+				}
+				let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+				let written = fd >= 0 && libc::write(fd, map.as_ptr().cast(), map.len()) == map.len() as isize;
+				libc::_exit(if written { 0 } else { 1 });
+			}
+			let mut status = 0;
+			assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+			libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+		}
 	}
 
 	/// Each of the cache fixture's tests reads the workspace differently: a file's contents, a
