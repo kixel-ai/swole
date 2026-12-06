@@ -1477,13 +1477,13 @@ fn shuffle_order<T>(values: &mut [T], seed: &mut u64) {
 /// on a cold run.
 const CACHED_BATCHES: usize = 32;
 
-/// Splits each binary's `tests` into a batch for each of `jobs`, or one a test when it has
-/// fewer: how long a test runs is unknown, and one slow test should not hold others behind it,
-/// while a process launch costs little beside a test. A binary whose passes the test cache keys
-/// (`cached`) splits into `CACHED_BATCHES` rather than `jobs`, so its batches do not depend on the
-/// host. Each batch takes every `count`th test, so a module of slow tests spreads across batches
-/// rather than filling one. The batches take turns across binaries, so each binary starts early
-/// rather than one binary's batches holding every core.
+/// Splits each binary's `tests` into a batch for each of `jobs` (`CACHED_BATCHES` for a cached
+/// binary), or one a test when it has fewer: how long a test runs is unknown, and one slow test
+/// should not hold others behind it, while a process launch costs little beside a test. A binary
+/// whose passes the test cache keys (`cached`) gets batches that do not depend on the host. Each
+/// batch takes every `count`th test, so a module of slow tests spreads across batches rather than
+/// filling one. The batches take turns across binaries, so each binary starts early rather than
+/// one binary's batches holding every core.
 fn batches(selected: Vec<(usize, Vec<String>)>, jobs: usize, cached: impl Fn(usize) -> bool) -> Vec<Batch> {
 	let mut split: Vec<std::vec::IntoIter<Batch>> = Vec::new();
 	for (binary, tests) in selected {
