@@ -326,11 +326,32 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			eprintln!("swole: {}", reservation.describe());
 			native.governor = Some(reservation.governor().to_owned());
 		}
+		#[cfg(not(windows))]
 		None => {
 			eprintln!("swole: timing on whichever CPUs the host schedules, since swole leases a core on Linux alone")
 		}
+		#[cfg(windows)]
+		None => {}
 	}
+	#[cfg(not(windows))]
 	let exclusive = reservation.as_ref().map(|reservation| vec![reservation.cpu()]);
+	// Windows leases no core, but on a hybrid host every pass runs on the performance cores, as its
+	// counts do, so a time and the counts that explain it share one kind of core.
+	#[cfg(windows)]
+	let exclusive = {
+		let performance = crate::windows::hybrid_cores()?;
+		match &performance {
+			Some(cpus) => eprintln!(
+				"swole: timing on performance cores {}, on whichever of them Windows schedules, since swole leases a \
+				 core on Linux alone",
+				perf::list(cpus)
+			),
+			None => eprintln!(
+				"swole: timing on whichever CPUs the host schedules, since swole leases a core on Linux alone"
+			),
+		}
+		performance
+	};
 	// What two processes of the same code differ by, which a paired change is judged against: one
 	// store for each repository, whose worktrees share it, and the head's fingerprint, opened once
 	// the first paired benchmark's processes say which libc they loaded.
@@ -966,7 +987,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		};
 		// Windows' session counts each thread's stretches on a CPU, which no counter inherits.
 		let how = if cfg!(windows) {
-			"each thread's stretches on a CPU"
+			"each thread's stretches on a CPU, of one that ran across a call's edge its share by time"
 		} else {
 			"counters each inherits"
 		};
@@ -1323,7 +1344,7 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, Failure> {
 		// The kernel names a mapping by its real path, which is the copy's.
 		let executable = std::fs::canonicalize(command.get_program()).ok();
 		let armed = crate::profile::arm(&mut command, how.sampling, how.cpus)?;
-		let mut process = Process::start(&job.label, command, dir)?;
+		let mut process = Process::start(&job.label, command, None, dir)?;
 		let mut rings = armed.rings(process.child.id())?;
 		let Some(window) = process.profiles.take() else {
 			let failure = profiled_nothing(&job.label, &process.dir);
@@ -1459,7 +1480,7 @@ fn trace(job: &Job, how: Tracing, dir: &Path) -> Result<Vec<Measure>, String> {
 			crate::offcpu::Tracing::EVENTS,
 			move |cpu, fds| tracing.open(cpu, fds),
 		)?;
-		let mut process = Process::start(&job.label, command, dir)?;
+		let mut process = Process::start(&job.label, command, None, dir)?;
 		let mut rings = crate::offcpu::Rings::new(how.tracing, armed.receive()?, process.child.id())?;
 		let Some(window) = process.profiles.take() else {
 			let failure = profiled_nothing(&job.label, &process.dir);
@@ -1596,8 +1617,7 @@ fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_threa
 			.stdout(file("stdout")?)
 			.stderr(file("stderr")?);
 		#[cfg(windows)]
-		let (status, trace, process) =
-			crate::etw::session::run(command, cpus, pass, &dir).map_err(|err| format!("{}: {err}", job.label))?;
+		let (status, ran) = crate::etw::broker::run(command, cpus, pass).map_err(|err| format!("{}: {err}", job.label))?;
 		#[cfg(not(windows))]
 		let status = command.status().map_err(|e| format!("cannot run {}: {e}", job.label))?;
 		if !status.success() {
@@ -1640,7 +1660,8 @@ fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_threa
 				}
 				// The counts the session holds between the windows' edges, where another thread may run too.
 				#[cfg(windows)]
-				let reading = &crate::etw::resolve(reading, &trace, process, pass.len(), every_thread)
+				let reading = &ran
+					.count(reading, every_thread)
 					.map_err(|err| format!("{}: {err}; its output is in {}", job.label, dir.display()))?;
 				#[cfg(windows)]
 				if reading.threaded && !every_thread {
@@ -2462,7 +2483,7 @@ impl Process {
 	/// takes it in.
 	fn spawn(job: &Job, cpus: Option<&[usize]>, preload: Option<&Path>, dir: &Path) -> Result<Self, String> {
 		let (command, copied) = Self::command(job, cpus, preload, dir, false)?;
-		let mut process = Self::start(&job.label, command, dir)?;
+		let mut process = Self::start(&job.label, command, cpus, dir)?;
 		process.copy = copied;
 		Ok(process)
 	}
@@ -2507,6 +2528,9 @@ impl Process {
 
 		if let Some(cpus) = cpus {
 			perf::pin_command(&mut command, cpus);
+			// Windows pins a process once it exists: it starts suspended, for [`Process::start`].
+			#[cfg(windows)]
+			crate::inject::suspended(&mut command);
 		}
 		command.env(cargo::HARNESS_TIME, "1");
 		// Before the padding, which leaves no room for a variable after it.
@@ -2555,8 +2579,14 @@ impl Process {
 		Ok((job.command(), None))
 	}
 
-	/// Runs `command`, a target timing the benchmark `label`, as [`Process::spawn`] says.
-	fn start(label: &str, mut command: std::process::Command, dir: &Path) -> Result<Self, String> {
+	/// Runs `command`, a target timing the benchmark `label`, as [`Process::spawn`] says: on
+	/// Windows, pinned to `cpus` once it exists, which [`Process::command`] started suspended.
+	fn start(
+		label: &str,
+		mut command: std::process::Command,
+		cpus: Option<&[usize]>,
+		dir: &Path,
+	) -> Result<Self, String> {
 		let label = label.to_owned();
 		std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 		let file = |name: &str| {
@@ -2569,6 +2599,12 @@ impl Process {
 			.stderr(file("stderr")?)
 			.spawn()
 			.map_err(|e| format!("cannot run {label}: {e}"))?;
+		#[cfg(windows)]
+		if let Some(cpus) = cpus {
+			crate::windows::pin(&mut child, cpus).map_err(|err| format!("{label}: {err}"))?;
+		}
+		#[cfg(not(windows))]
+		let _ = cpus;
 		let stdin = child.stdin.take().expect("stdin is piped");
 		let stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
 		let mut process = Self {

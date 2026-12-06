@@ -681,15 +681,18 @@ what each job gets; the native [fingerprint](#fingerprints) holds all of it.
   marks, each a wait on a half-millisecond timer that switches its thread out and back in, and its
   count sums each of its threads' stretches on a CPU from the switch in after the opening edge to
   the switch out at the closing one: a worker the call starts, or one that was there before it,
-  counts too, and marks the benchmark threaded. The count holds the edges' own kernel work, some
+  counts too, and marks the benchmark threaded. A thread that stays on its CPU across a call's
+  edge, as one that spins beside every call does, counts the share of that stretch the call's span
+  covers by time, since the counters say nothing finer. The count holds the edges' own kernel work, some
   six thousand instructions a call on an Intel Core Ultra 7 260K, which the run prints
   as the probe measured it rather than subtracting it, and which moves with the kernel's work
   there, so each counter is the median of five counts, with their least and most. A count fails
   the run where the session lost events, missed the switch at either edge of a call or one of a
-  thread it sums inside it, saw such a thread stay on a CPU across an edge, which leaves its work
-  unsplit between the call and what ran beside it, or lost a counter to another tool. A thread
+  thread it sums inside it, or lost a counter to another tool. A thread
   outside the counted calls goes unseen, so a benchmark no count saw a worker in leaves its
-  report's `threaded` out. Without elevation, or where Windows lists no PMC source that
+  report's `threaded` out. Only the session runs elevated: an elevated swole runs everything else
+  unelevated, as [Privileges](#privileges) says. Without elevation, or where Windows lists no PMC
+  source that
   counts instructions, as in a VM without its PMU passed through, `bench` times by wall clock with
   process usage, saying why. `quick` fails on Windows, which has no shim to pin its clock and
   randomness.
@@ -738,12 +741,17 @@ sudo mount -o remount,gid=10,mode=0750 /sys/kernel/tracing   # now, for group 10
 # tracefs  /sys/kernel/tracing  tracefs  gid=10,mode=0750  0 0
 ```
 
-On Windows, swole never asks for elevation: run it from an elevated terminal for counters, and it
-starts the session itself, named `swole`, one a host at a time. Interrupted from its console, swole
-stops the session; one killed otherwise mid-count leaves it running, writing at most 4 GiB, which
-the next run fails on, naming it: `logman stop swole -ets` stops it. An
-elevated swole still runs Cargo, build scripts, and benchmarks with its own elevated token, so run
-it elevated only on code you trust.
+On Windows, swole never asks for elevation: run it from an elevated terminal for counters. The
+elevated swole runs nothing itself. It relaunches itself under a restricted token, with
+Administrators for denying alone, every privilege but change notify dropped, and medium
+integrity, which Windows starts no ETW session for. That unelevated run builds and runs everything:
+Cargo, build scripts, and benchmarks, as a standard user would. The elevated process only starts
+and stops the sessions it asks for over a pair of anonymous pipes, which nothing the run starts
+inherits. Each trace stays in the elevated process's own scratch directory, and only the counts
+cross back. The session is named `swole`, and a host's swoles take turns at it. Interrupted from
+its console, swole stops the session, as it does once its unelevated run exits however it ended.
+One killed otherwise mid-count leaves it running, writing at most 4 GiB, which the next run fails
+on, naming it: `logman stop swole -ets` stops it.
 
 glibc starts a program that holds a capability in its secure mode, which drops `LD_LIBRARY_PATH`,
 `GLIBC_TUNABLES`, and the loader's other variables from its environment, so a granted swole and
@@ -1025,6 +1033,10 @@ another thread would have its
 threads serialized on one CPU, so it keeps those cores until it is counted, and the run says so;
 its counter passes run there too, and count every thread, as above. One whose threads start only
 later is timed and counted again on them.
+
+Windows leases no core: on a hybrid host, every pass, timed, counted, or counting allocations,
+runs on the performance cores, as its counts do, elevated or not, on whichever of them Windows
+schedules; on a host with one kind of core, anywhere.
 
 The lease keeps other `swole bench` runs off the core, not the host's other processes, which
 the run says unless the kernel excludes the CPU from scheduler load balancing (`isolcpus`, listed in

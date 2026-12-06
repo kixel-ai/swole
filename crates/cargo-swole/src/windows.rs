@@ -5,21 +5,40 @@ use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
+use std::os::windows::io::AsRawHandle;
+
 use windows_sys::Win32::{
-	Foundation::{ERROR_INSUFFICIENT_BUFFER, GENERIC_ALL, GENERIC_WRITE, HANDLE, LocalFree},
+	Foundation::{
+		CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INSUFFICIENT_BUFFER, GENERIC_ALL, GENERIC_WRITE,
+		HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+	},
 	Security::{
 		ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
 		Authorization::{
-			ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
-			SDDL_REVISION_1, SE_FILE_OBJECT,
+			ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+			GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
 		},
-		DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation, INHERIT_ONLY_ACE, OWNER_SECURITY_INFORMATION, PSID,
-		SECURITY_ATTRIBUTES, TOKEN_USER, TokenUser,
+		CreateRestrictedToken, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, GetAce, GetTokenInformation,
+		INHERIT_ONLY_ACE, LUA_TOKEN, OWNER_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
+		SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION,
+		TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenIntegrityLevel, TokenUser,
 	},
 	Storage::FileSystem::{
 		CreateDirectoryW, DELETE, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, WRITE_DAC, WRITE_OWNER,
 	},
-	System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
+	System::{
+		Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+		Environment::GetCommandLineW,
+		SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION},
+		SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, SE_GROUP_INTEGRITY},
+		Threading::{
+			CreateProcessAsUserW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+			GetExitCodeProcess, GetProcessAffinityMask, INFINITE, InitializeProcThreadAttributeList,
+			LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
+			STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, SetProcessAffinityMask, UpdateProcThreadAttribute,
+			WaitForSingleObject,
+		},
+	},
 	UI::Shell::GetUserProfileDirectoryW,
 };
 
@@ -322,6 +341,392 @@ fn verbatim(dir: &Path) -> std::io::Result<PathBuf> {
 		Some(share) => format!(r"\\?\UNC\{share}"),
 		None => format!(r"\\?\{raw}"),
 	}))
+}
+
+/// The CPUs swole times and counts a benchmark on: on a hybrid host, the performance cores of
+/// the first processor group swole may run on, so every pass runs on one kind of core, as the
+/// counts' events mean one microarchitecture's; none on a host with one kind, whose scheduler
+/// may place a benchmark anywhere.
+pub(crate) fn hybrid_cores() -> Result<Option<Vec<usize>>, String> {
+	let (performance, hybrid) = performance()?;
+	Ok(hybrid.then_some(performance))
+}
+
+/// The first processor group's CPUs swole may run on of its most efficient class, the
+/// performance cores of a hybrid host, and whether the host has another class.
+pub(crate) fn performance() -> Result<(Vec<usize>, bool), String> {
+	let (mut process, mut system) = (0usize, 0usize);
+	// SAFETY: the pseudo-handle names this process, and both masks are writable.
+	if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } == 0 {
+		return Err(format!(
+			"cannot read the CPUs swole may run on: {}",
+			std::io::Error::last_os_error()
+		));
+	}
+	let cpus: Vec<(u8, usize)> = cpu_sets()?
+		.into_iter()
+		.filter(|&(_, index)| process & 1 << index != 0)
+		.collect();
+	let Some(&(best, _)) = cpus.iter().max() else {
+		return Err("swole may run on none of the first processor group's CPUs".to_owned());
+	};
+	let hybrid = cpus.iter().any(|&(class, _)| class != best);
+	let mut performance: Vec<usize> = cpus
+		.into_iter()
+		.filter(|&(class, _)| class == best)
+		.map(|(_, index)| index)
+		.collect();
+	performance.sort_unstable();
+	Ok((performance, hybrid))
+}
+
+/// Each CPU of the first processor group, by its efficiency class and logical index, which an
+/// affinity mask covers.
+pub(crate) fn cpu_sets() -> Result<Vec<(u8, usize)>, String> {
+	let mut len = 0;
+	// SAFETY: the first call asks for the length, the second fills a buffer that long, aligned
+	// for SYSTEM_CPU_SET_INFORMATION since it is made of u64s.
+	let mut buffer = unsafe {
+		GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut len, std::ptr::null_mut(), 0);
+		let mut buffer = vec![0u64; (len as usize).div_ceil(8)];
+		if GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), len, &mut len, std::ptr::null_mut(), 0) == 0 {
+			return Err(format!("cannot list the CPU sets: {}", std::io::Error::last_os_error()));
+		}
+		buffer
+	};
+	let base = buffer.as_mut_ptr().cast::<u8>();
+	let mut cpus = Vec::new();
+	let mut offset = 0;
+	while offset < len as usize {
+		// SAFETY: each entry lies within what Windows wrote, and a CPU set entry's union holds its CpuSet.
+		let (size, set) = unsafe {
+			let info = &*base.add(offset).cast::<SYSTEM_CPU_SET_INFORMATION>();
+			(info.Size as usize, info.Anonymous.CpuSet)
+		};
+		let index = usize::from(set.LogicalProcessorIndex);
+		if set.Group == 0 && index < usize::BITS as usize {
+			cpus.push((set.EfficiencyClass, index));
+		}
+		if size == 0 {
+			break;
+		}
+		offset += size;
+	}
+	Ok(cpus)
+}
+
+/// Pins `child`, which started suspended, to `cpus`, then lets it run; or ends it, so none of its
+/// threads runs elsewhere.
+pub(crate) fn pin(child: &mut std::process::Child, cpus: &[usize]) -> Result<(), String> {
+	let process = child.as_raw_handle() as HANDLE;
+	let pinned = set_affinity(process, cpus).and_then(|()| crate::inject::resume(process));
+	if let Err(err) = pinned {
+		let _ = child.kill();
+		let _ = child.wait();
+		return Err(err);
+	}
+	Ok(())
+}
+
+/// Pins `process`, which has not yet run, to `cpus`.
+pub(crate) fn set_affinity(process: HANDLE, cpus: &[usize]) -> Result<(), String> {
+	if cpus.iter().any(|&cpu| cpu >= usize::BITS as usize) {
+		return Err(format!(
+			"cannot pin a process to CPUs {cpus:?}, past the first processor group"
+		));
+	}
+	let mask = cpus.iter().fold(0usize, |mask, &cpu| mask | 1 << cpu);
+	// SAFETY: a process handle the caller holds open.
+	if unsafe { SetProcessAffinityMask(process, mask) } == 0 {
+		return Err(format!(
+			"cannot pin it to CPUs {}: {}",
+			crate::perf::list(cpus),
+			std::io::Error::last_os_error()
+		));
+	}
+	Ok(())
+}
+
+/// Whether this process's token is elevated.
+pub(crate) fn elevated() -> Result<bool, String> {
+	let mut elevation = TOKEN_ELEVATION::default();
+	let mut len = 0;
+	// SAFETY: the pseudo-handle names this process's token, and the buffer is a TOKEN_ELEVATION.
+	let read = unsafe {
+		GetTokenInformation(
+			PROCESS_TOKEN,
+			TokenElevation,
+			(&raw mut elevation).cast(),
+			size_of::<TOKEN_ELEVATION>() as u32,
+			&mut len,
+		)
+	};
+	if read == 0 {
+		return Err(format!(
+			"cannot read whether swole runs elevated: {}",
+			std::io::Error::last_os_error()
+		));
+	}
+	Ok(elevation.TokenIsElevated != 0)
+}
+
+/// A handle this module opened, closed once dropped.
+struct Owned(HANDLE);
+
+impl Drop for Owned {
+	fn drop(&mut self) {
+		// SAFETY: a handle this module opened, closed once.
+		unsafe { CloseHandle(self.0) };
+	}
+}
+
+/// A SID `ConvertStringSidToSidW` allocated, freed once dropped.
+struct Sid(PSID);
+
+impl Sid {
+	fn parse(text: &str) -> Result<Self, String> {
+		let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+		let mut sid = std::ptr::null_mut();
+		// SAFETY: the string is terminated, and the SID out is freed by drop.
+		if unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) } == 0 {
+			return Err(format!("cannot parse SID {text}: {}", std::io::Error::last_os_error()));
+		}
+		Ok(Self(sid))
+	}
+}
+
+impl Drop for Sid {
+	fn drop(&mut self) {
+		// SAFETY: ConvertStringSidToSidW allocated it with LocalAlloc.
+		unsafe { LocalFree(self.0) };
+	}
+}
+
+/// This process's token as an unelevated one of the same account: Administrators for denying
+/// alone (`LUA_TOKEN`), every privilege but change notify dropped, and medium integrity. Windows
+/// starts no ETW session for it, and it needs no privilege to launch under, with UAC on or off,
+/// unlike the linked token UAC splits off, which an elevated process gets only to identify with.
+fn restricted_token() -> Result<Owned, String> {
+	let mut own: HANDLE = std::ptr::null_mut();
+	// SAFETY: the pseudo-handle names this process, and the token out is closed by drop.
+	if unsafe {
+		OpenProcessToken(
+			GetCurrentProcess(),
+			TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
+			&mut own,
+		)
+	} == 0
+	{
+		return Err(format!(
+			"cannot open swole's token: {}",
+			std::io::Error::last_os_error()
+		));
+	}
+	let own = Owned(own);
+	let administrators = Sid::parse("S-1-5-32-544")?;
+	let deny = SID_AND_ATTRIBUTES {
+		Sid: administrators.0,
+		Attributes: 0,
+	};
+	let mut token: HANDLE = std::ptr::null_mut();
+	// SAFETY: the SID outlives the call, and the token out is closed by drop.
+	if unsafe {
+		CreateRestrictedToken(
+			own.0,
+			LUA_TOKEN | DISABLE_MAX_PRIVILEGE,
+			1,
+			&deny,
+			0,
+			std::ptr::null(),
+			0,
+			std::ptr::null(),
+			&mut token,
+		)
+	} == 0
+	{
+		return Err(format!(
+			"cannot restrict swole's token: {}",
+			std::io::Error::last_os_error()
+		));
+	}
+	let token = Owned(token);
+	let medium = Sid::parse("S-1-16-8192")?;
+	let label = TOKEN_MANDATORY_LABEL {
+		Label: SID_AND_ATTRIBUTES {
+			Sid: medium.0,
+			Attributes: SE_GROUP_INTEGRITY as u32,
+		},
+	};
+	// SAFETY: the label and its SID outlive the call.
+	if unsafe {
+		SetTokenInformation(
+			token.0,
+			TokenIntegrityLevel,
+			(&raw const label).cast(),
+			size_of::<TOKEN_MANDATORY_LABEL>() as u32,
+		)
+	} == 0
+	{
+		return Err(format!(
+			"cannot lower the restricted token's integrity: {}",
+			std::io::Error::last_os_error()
+		));
+	}
+	Ok(token)
+}
+
+/// An inheritable copy of `handle`, for [`relaunch`] to hand on.
+pub(crate) fn inheritable(handle: HANDLE) -> Result<std::os::windows::io::OwnedHandle, String> {
+	let mut copy: HANDLE = std::ptr::null_mut();
+	// SAFETY: duplicates a handle this process holds into itself, owned by the result.
+	if unsafe {
+		DuplicateHandle(
+			GetCurrentProcess(),
+			handle,
+			GetCurrentProcess(),
+			&mut copy,
+			0,
+			1,
+			DUPLICATE_SAME_ACCESS,
+		)
+	} == 0
+	{
+		return Err(format!(
+			"cannot copy a handle to hand on: {}",
+			std::io::Error::last_os_error()
+		));
+	}
+	// SAFETY: the copy is this process's, and nothing else owns it.
+	Ok(unsafe { <std::os::windows::io::OwnedHandle as std::os::windows::io::FromRawHandle>::from_raw_handle(copy) })
+}
+
+/// A process [`relaunch`] started.
+pub(crate) struct Relaunched(Owned);
+
+impl Relaunched {
+	/// Waits for it to exit, and its exit code.
+	pub(crate) fn wait(self) -> Result<u32, String> {
+		// SAFETY: the process's handle, open until self drops.
+		if unsafe { WaitForSingleObject(self.0.0, INFINITE) } != WAIT_OBJECT_0 {
+			return Err(format!(
+				"cannot wait for swole's unelevated run: {}",
+				std::io::Error::last_os_error()
+			));
+		}
+		let mut code = 0;
+		// SAFETY: as above.
+		if unsafe { GetExitCodeProcess(self.0.0, &mut code) } == 0 {
+			return Err(format!(
+				"cannot read the exit code of swole's unelevated run: {}",
+				std::io::Error::last_os_error()
+			));
+		}
+		Ok(code)
+	}
+}
+
+/// Runs this executable again with this process's command line under [`restricted_token`], on
+/// this console and standard handles, with only those and `inherit` for it to inherit: no other
+/// handle this process holds reaches it.
+pub(crate) fn relaunch(inherit: &[HANDLE]) -> Result<Relaunched, String> {
+	let token = restricted_token()?;
+	let exe = std::env::current_exe().map_err(|e| format!("cannot find swole's executable: {e}"))?;
+	let exe: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+	// SAFETY: the process's command line, terminated, which lives as long as the process.
+	let mut line: Vec<u16> = unsafe {
+		let line = GetCommandLineW();
+		let len = (0..).take_while(|&i| *line.add(i) != 0).count();
+		std::slice::from_raw_parts(line, len)
+			.iter()
+			.copied()
+			.chain([0])
+			.collect()
+	};
+	// Inheritable copies of the standard handles, which the list below admits alone with `inherit`.
+	let mut copies = Vec::new();
+	let mut standard = [std::ptr::null_mut(); 3];
+	for (slot, which) in standard
+		.iter_mut()
+		.zip([STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE])
+	{
+		// SAFETY: reads this process's standard handle.
+		let handle = unsafe { GetStdHandle(which) };
+		if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+			continue;
+		}
+		let copy = inheritable(handle)?;
+		*slot = copy.as_raw_handle() as HANDLE;
+		copies.push(copy);
+	}
+	let handles: Vec<HANDLE> = copies
+		.iter()
+		.map(|copy| copy.as_raw_handle() as HANDLE)
+		.chain(inherit.iter().copied())
+		.collect();
+	let mut size = 0;
+	// SAFETY: the first call asks for the size of a list of one attribute.
+	unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
+	let mut list = vec![0u64; size.div_ceil(8)];
+	let attributes: LPPROC_THREAD_ATTRIBUTE_LIST = list.as_mut_ptr().cast();
+	// SAFETY: the list is as large as Windows asked for, and `handles` outlives its use below.
+	unsafe {
+		if InitializeProcThreadAttributeList(attributes, 1, 0, &mut size) == 0 {
+			return Err(format!(
+				"cannot list the handles to hand on: {}",
+				std::io::Error::last_os_error()
+			));
+		}
+		if UpdateProcThreadAttribute(
+			attributes,
+			0,
+			PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+			handles.as_ptr().cast(),
+			handles.len() * size_of::<HANDLE>(),
+			std::ptr::null_mut(),
+			std::ptr::null(),
+		) == 0
+		{
+			let err = std::io::Error::last_os_error();
+			DeleteProcThreadAttributeList(attributes);
+			return Err(format!("cannot list the handles to hand on: {err}"));
+		}
+	}
+	let startup = STARTUPINFOEXW {
+		StartupInfo: STARTUPINFOW {
+			cb: size_of::<STARTUPINFOEXW>() as u32,
+			dwFlags: STARTF_USESTDHANDLES,
+			hStdInput: standard[0],
+			hStdOutput: standard[1],
+			hStdError: standard[2],
+			..Default::default()
+		},
+		lpAttributeList: attributes,
+	};
+	let mut process = PROCESS_INFORMATION::default();
+	// SAFETY: every buffer and handle outlives the call, and the list names only inheritable handles.
+	let created = unsafe {
+		CreateProcessAsUserW(
+			token.0,
+			exe.as_ptr(),
+			line.as_mut_ptr(),
+			std::ptr::null(),
+			std::ptr::null(),
+			1,
+			EXTENDED_STARTUPINFO_PRESENT,
+			std::ptr::null(),
+			std::ptr::null(),
+			(&raw const startup).cast(),
+			&mut process,
+		)
+	};
+	let err = std::io::Error::last_os_error();
+	// SAFETY: the list was initialized above.
+	unsafe { DeleteProcThreadAttributeList(attributes) };
+	if created == 0 {
+		return Err(format!("cannot run swole unelevated: {err}"));
+	}
+	drop(Owned(process.hThread));
+	Ok(Relaunched(Owned(process.hProcess)))
 }
 
 #[cfg(test)]

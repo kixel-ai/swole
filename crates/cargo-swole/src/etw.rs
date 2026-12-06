@@ -11,6 +11,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(windows)]
+pub mod broker;
+#[cfg(windows)]
 pub mod session;
 
 /// The counters swole asks ETW for, by the name perf gives each, in the order passes pack them:
@@ -112,7 +114,7 @@ pub fn windows(values: &[u64]) -> Result<(u32, Vec<Window>), String> {
 }
 
 /// What one pass counted over a benchmark's calls.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct Count {
 	/// Each counter's sum over the windows, in the pass's order.
 	pub values: Vec<u64>,
@@ -140,9 +142,9 @@ struct Gap {
 
 /// Sums what `counters` counters counted over `windows`, each of `thread` in `process`: its own
 /// stretches on a CPU, and when `every_thread`, those of the process's other threads that overlap
-/// a window too. Fails where the trace cannot bound a window: it lost events, missed the switch at
-/// one of its edges, missed a switch of a thread it sums inside it, or saw such a thread stay on a
-/// CPU across an edge.
+/// a window too, each the share of its stretch that ran beside the call where it ran across an
+/// edge. Fails where the trace cannot bound a window: it lost events, missed the switch at one of
+/// its edges, or missed a switch of a thread it sums inside it.
 pub fn count(
 	trace: &Trace,
 	process: u32,
@@ -197,29 +199,29 @@ pub fn count(
 			return Err(missed());
 		}
 		for stretch in &stretches {
-			let summed = if stretch.thread == thread {
-				stretch.start >= start && stretch.end <= end
-			} else if stretch.start <= window.closed && stretch.end >= window.opened {
-				threaded = true;
-				// Windows never overlap, so a stretch inside one's edges is summed once. One that began
-				// before the calling thread switched back in ran work no call of this window started;
-				// one may end in the closing edge, as a worker winding down after handing back its
-				// result does.
-				if every_thread && (stretch.start < start || stretch.end > window.after) {
-					return Err(format!(
-						"thread {} ran across counted call {n}'s edge without switching out, so its count cannot be \
-						 split between the call and what ran beside it",
-						stretch.thread
-					));
+			if stretch.thread == thread {
+				if stretch.start >= start && stretch.end <= end {
+					for (value, counted) in values.iter_mut().zip(&stretch.counted) {
+						*value += counted;
+					}
 				}
-				every_thread
-			} else {
-				false
-			};
-			if summed {
-				for (value, counted) in values.iter_mut().zip(&stretch.counted) {
-					*value += counted;
-				}
+				continue;
+			}
+			// What of another thread's stretch ran while the call did, from its thread's switch in
+			// to its switch out: all of one inside, or of one that ran across either, its share by
+			// time, since the counters say nothing finer. Windows never overlap, so no stretch adds
+			// more than it counted.
+			let (from, to) = (stretch.start.max(start), stretch.end.min(end));
+			if to <= from {
+				continue;
+			}
+			threaded = true;
+			if !every_thread {
+				continue;
+			}
+			let (share, of) = ((to - from) as u128, (stretch.end - stretch.start) as u128);
+			for (value, counted) in values.iter_mut().zip(&stretch.counted) {
+				*value += (u128::from(*counted) * share / of) as u64;
 			}
 		}
 		for gap in &gaps {
@@ -402,28 +404,6 @@ pub fn held(owners: &[(u32, Vec<Owner>)], sources: &[(String, u32)]) -> Result<(
 	Ok(())
 }
 
-/// `reading`, a pass's harness record, with the counts `trace` holds between its windows'
-/// edges in place of its windows, as one of a process `process` counting `counters` counters.
-#[cfg(windows)]
-pub fn resolve(
-	reading: &crate::perf::Reading,
-	trace: &Trace,
-	process: u32,
-	counters: usize,
-	every_thread: bool,
-) -> Result<crate::perf::Reading, String> {
-	let (thread, windows) = windows(&reading.values)?;
-	let count = count(trace, process, thread, &windows, counters, every_thread)?;
-	Ok(crate::perf::Reading {
-		name: reading.name.clone(),
-		values: count.values,
-		calls: reading.calls,
-		usage: reading.usage,
-		threaded: reading.threaded || count.threaded,
-		libc: reading.libc.clone(),
-	})
-}
-
 /// The median of each counter's values over `counts`, as the edges' own cost is reported.
 pub fn median(counts: &[Vec<u64>]) -> Vec<u64> {
 	let counters = counts.first().map_or(0, Vec::len);
@@ -544,7 +524,7 @@ mod tests {
 	}
 
 	#[test]
-	fn fails_on_a_worker_that_ran_across_an_edge_for_every_thread() {
+	fn shares_a_worker_stretch_across_edges_by_time() {
 		let second = Window {
 			before: 110,
 			opened: 120,
@@ -555,16 +535,21 @@ mod tests {
 		records.extend([
 			switch(115, 0, OTHER, THREAD, 1600),
 			switch(205, 0, THREAD, OTHER, 1700),
-			// A worker spinning on its own CPU across both calls and the work between them.
-			started(5, WORKER),
-			switch(8, 2, OTHER, WORKER, 10),
-			switch(208, 2, WORKER, OTHER, 9000),
+			// A worker spinning on its own CPU across both calls and the work between them, from 5 to
+			// 205: 200 ticks counting 2000 and 4000, so 10 and 20 a tick.
+			started(1, WORKER),
+			switch(5, 2, OTHER, WORKER, 0),
+			switch(205, 2, WORKER, OTHER, 2000),
 		]);
 		let windows = [WINDOW, second];
-		let err = count(&trace(records.clone()), PROCESS, THREAD, &windows, 2, true).unwrap_err();
-		assert!(
-			err.contains(&format!("thread {WORKER} ran across counted call 1's edge")),
-			"{err}"
+		// The calls ran from 15 to 105 and from 115 to 205: 90 ticks each, 180 in all.
+		let every = count(&trace(records.clone()), PROCESS, THREAD, &windows, 2, true).unwrap();
+		assert_eq!(
+			every,
+			Count {
+				values: vec![600 + 1800, 1200 + 3600],
+				threaded: true
+			}
 		);
 		let alone = count(&trace(records), PROCESS, THREAD, &windows, 2, false).unwrap();
 		assert_eq!(
@@ -573,21 +558,6 @@ mod tests {
 				values: vec![600, 1200],
 				threaded: true
 			}
-		);
-		// One that woke in the second call's opening edge, before its thread switched back in at
-		// 115, and ran into the call.
-		let mut records = bounded();
-		records.extend([
-			switch(115, 0, OTHER, THREAD, 1600),
-			switch(205, 0, THREAD, OTHER, 1700),
-			started(5, WORKER),
-			switch(112, 2, OTHER, WORKER, 10),
-			switch(150, 2, WORKER, OTHER, 40),
-		]);
-		let err = count(&trace(records), PROCESS, THREAD, &windows, 2, true).unwrap_err();
-		assert!(
-			err.contains(&format!("thread {WORKER} ran across counted call 2's edge")),
-			"{err}"
 		);
 	}
 

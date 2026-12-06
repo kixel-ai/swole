@@ -192,6 +192,11 @@ pub fn main() -> ExitCode {
 			}
 		};
 	}
+	// An elevated swole runs nothing itself: it serves its own unelevated run's ETW sessions.
+	#[cfg(windows)]
+	if let Some(code) = etw::broker::enter() {
+		return code;
+	}
 	match perf::drop_ambient().and_then(|()| cli(&args)) {
 		Ok(()) => ExitCode::SUCCESS,
 		Err(err) => {

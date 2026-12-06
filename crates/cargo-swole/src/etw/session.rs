@@ -8,17 +8,17 @@
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_sys::Win32::{
-	Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BUSY, HANDLE, WAIT_OBJECT_0},
-	Security::{GetTokenInformation, TOKEN_ELEVATION, TokenElevation},
+	Foundation::{
+		CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BUSY, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
+		WAIT_TIMEOUT,
+	},
 	System::{
-		Console::SetConsoleCtrlHandler,
+		Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler},
 		Diagnostics::Etw::{
 			CLASSIC_EVENT_ID, CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_HEADER_EXT_TYPE_PMC_COUNTERS,
 			EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FILE_MODE_SEQUENTIAL, EVENT_TRACE_FLAG_CSWITCH,
@@ -29,11 +29,10 @@ use windows_sys::Win32::{
 			TraceSystemTraceEnableFlagsInfo, WNODE_FLAG_TRACED_GUID,
 		},
 		Performance::QueryPerformanceCounter,
-		SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION},
 		Threading::{
-			CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentProcess, GetCurrentProcessId,
-			GetCurrentThread, GetCurrentThreadId, GetProcessAffinityMask, INFINITE, SetProcessAffinityMask,
-			SetThreadAffinityMask, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForSingleObject,
+			CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateMutexW, CreateWaitableTimerExW, GetCurrentProcessId,
+			GetCurrentThread, GetCurrentThreadId, INFINITE, ReleaseMutex, SetThreadAffinityMask, SetWaitableTimer,
+			TIMER_ALL_ACCESS, WaitForSingleObject,
 		},
 	},
 };
@@ -51,13 +50,11 @@ const ENDED: u8 = 2;
 const THERE: u8 = 3;
 const SWITCH: u8 = 36;
 
-// GetCurrentProcessToken() is the Windows SDK pseudo-handle for the process access token.
-const PROCESS_TOKEN: HANDLE = -4isize as HANDLE;
-
 /// How many empty windows the probe marks to measure the edges' own count.
 const EMPTY_WINDOWS: usize = 16;
 
 /// What this host lets swole count on Windows.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct Probed {
 	/// Every PMC source Windows lists, by its name.
 	pub sources: Vec<String>,
@@ -80,7 +77,7 @@ pub struct Probed {
 /// lets swole count nothing, which a bench times by wall clock for. What fails outside, such as a
 /// session another swole left running, fails the run.
 pub fn probe() -> Result<Result<Probed, String>, String> {
-	if !elevated()? {
+	if !crate::windows::elevated()? {
 		return Ok(Err(unelevated("this terminal is not elevated")));
 	}
 	// A token elevated but restricted otherwise may still be refused a session, which comes first,
@@ -116,7 +113,7 @@ pub fn probe() -> Result<Result<Probed, String>, String> {
 				.join(", ")
 		)));
 	}
-	let (cpus, hybrid) = performance()?;
+	let (cpus, hybrid) = crate::windows::performance()?;
 	let passes = fit(&wanted, &scratch.0.join("fit.etl"))?;
 	let edges = edges(&passes[0], &cpus, &scratch.0.join("edges.etl"))?;
 	Ok(Ok(Probed {
@@ -135,30 +132,6 @@ fn unelevated(detail: impl std::fmt::Display) -> String {
 		"Windows lets only an elevated process start the ETW session that reads hardware counters ({detail}): run \
 		 swole from an elevated terminal for them"
 	)
-}
-
-/// Whether this process's token is elevated, as an ETW session's PMC sources need; a token
-/// restricted otherwise may still be refused one, which [`Session::start`] says.
-pub fn elevated() -> Result<bool, String> {
-	let mut elevation = TOKEN_ELEVATION::default();
-	let mut len = 0;
-	// SAFETY: the pseudo-handle names this process's token, and the buffer is a TOKEN_ELEVATION.
-	let read = unsafe {
-		GetTokenInformation(
-			PROCESS_TOKEN,
-			TokenElevation,
-			(&raw mut elevation).cast(),
-			size_of::<TOKEN_ELEVATION>() as u32,
-			&mut len,
-		)
-	};
-	if read == 0 {
-		return Err(format!(
-			"cannot read whether swole runs elevated: {}",
-			std::io::Error::last_os_error()
-		));
-	}
-	Ok(elevation.TokenIsElevated != 0)
 }
 
 /// Each PMC source Windows lists, by its ID.
@@ -200,69 +173,6 @@ fn sources() -> Result<Vec<(u32, String)>, String> {
 		offset += info.NextEntryOffset as usize;
 	}
 	Ok(listed)
-}
-
-/// The CPUs of the most performant kind swole may run on, and whether the host has several kinds,
-/// in the first processor group, which an affinity mask names.
-fn performance() -> Result<(Vec<usize>, bool), String> {
-	let (mut process, mut system) = (0usize, 0usize);
-	// SAFETY: the pseudo-handle names this process, and both masks are writable.
-	if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } == 0 {
-		return Err(format!(
-			"cannot read the CPUs swole may run on: {}",
-			std::io::Error::last_os_error()
-		));
-	}
-	let cpus: Vec<(u8, usize)> = cpu_sets()?
-		.into_iter()
-		.filter(|&(_, index)| process & 1 << index != 0)
-		.collect();
-	let Some(&(best, _)) = cpus.iter().max() else {
-		return Err("swole may run on none of the first processor group's CPUs".to_owned());
-	};
-	let hybrid = cpus.iter().any(|&(class, _)| class != best);
-	let mut performance: Vec<usize> = cpus
-		.into_iter()
-		.filter(|&(class, _)| class == best)
-		.map(|(_, index)| index)
-		.collect();
-	performance.sort_unstable();
-	Ok((performance, hybrid))
-}
-
-/// Each CPU of the first processor group, by its efficiency class and logical index, which an
-/// affinity mask covers.
-fn cpu_sets() -> Result<Vec<(u8, usize)>, String> {
-	let mut len = 0;
-	// SAFETY: the first call asks for the length, the second fills a buffer that long, aligned
-	// for SYSTEM_CPU_SET_INFORMATION since it is made of u64s.
-	let mut buffer = unsafe {
-		GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut len, std::ptr::null_mut(), 0);
-		let mut buffer = vec![0u64; (len as usize).div_ceil(8)];
-		if GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), len, &mut len, std::ptr::null_mut(), 0) == 0 {
-			return Err(format!("cannot list the CPU sets: {}", std::io::Error::last_os_error()));
-		}
-		buffer
-	};
-	let base = buffer.as_mut_ptr().cast::<u8>();
-	let mut cpus = Vec::new();
-	let mut offset = 0;
-	while offset < len as usize {
-		// SAFETY: each entry lies within what Windows wrote, and a CPU set entry's union holds its CpuSet.
-		let (size, set) = unsafe {
-			let info = &*base.add(offset).cast::<SYSTEM_CPU_SET_INFORMATION>();
-			(info.Size as usize, info.Anonymous.CpuSet)
-		};
-		let index = usize::from(set.LogicalProcessorIndex);
-		if set.Group == 0 && index < usize::BITS as usize {
-			cpus.push((set.EfficiencyClass, index));
-		}
-		if size == 0 {
-			break;
-		}
-		offset += size;
-	}
-	Ok(cpus)
 }
 
 /// `wanted`'s events packed into passes in order, each as many as the PMU takes at once.
@@ -343,48 +253,8 @@ fn edges(pass: &[(String, u32)], cpus: &[usize], file: &Path) -> Result<Vec<u64>
 	Ok(super::median(&counts))
 }
 
-/// Runs `command`, which counts `pass`, on `cpus`, recording what a session counts meanwhile,
-/// its trace under `dir`: its exit status, its trace, and its process's ID.
-pub fn run(
-	mut command: Command,
-	cpus: &[usize],
-	pass: &crate::perf::Pass,
-	dir: &Path,
-) -> Result<(ExitStatus, Trace, u32), String> {
-	let sources: Vec<(String, u32)> = pass
-		.events()
-		.map(|event| (event.name.clone(), event.source()))
-		.collect();
-	let sources = &sources[..];
-	let file =
-		std::path::absolute(dir.join("trace.etl")).map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-	let session = Session::start(&file, sources).map_err(|refused| refused.why())?;
-	// Pinned before it runs, so none of its threads starts elsewhere.
-	crate::inject::suspended(&mut command);
-	let mut child = command.spawn().map_err(|e| format!("cannot run it: {e}"))?;
-	let process = child.as_raw_handle() as HANDLE;
-	let mask = cpus.iter().fold(0usize, |mask, &cpu| mask | 1 << cpu);
-	// SAFETY: the process's own handle, which `child` holds open.
-	let started = if unsafe { SetProcessAffinityMask(process, mask) } == 0 {
-		Err(format!(
-			"cannot pin it to CPUs {cpus:?}: {}",
-			std::io::Error::last_os_error()
-		))
-	} else {
-		crate::inject::resume(process)
-	};
-	if let Err(err) = started {
-		let _ = child.kill();
-		let _ = child.wait();
-		return Err(err);
-	}
-	let status = child.wait().map_err(|e| format!("cannot wait for it: {e}"))?;
-	let trace = session.stop(cpus)?;
-	Ok((status, trace, child.id()))
-}
-
 /// Why a session did not start.
-enum Refused {
+pub(super) enum Refused {
 	/// The PMU cannot count its sources at once, or another tool holds its counters.
 	Unfit(String),
 	/// This process may not start a session, for want of elevation.
@@ -393,7 +263,7 @@ enum Refused {
 }
 
 impl Refused {
-	fn why(self) -> String {
+	pub(super) fn why(self) -> String {
 		match self {
 			Self::Unfit(why) => {
 				format!("the PMU cannot count them at once, or another tool holds its counters ({why})")
@@ -404,13 +274,15 @@ impl Refused {
 }
 
 /// A running session, which writes its file until [`Session::stop`]; dropped, it stops unread.
-struct Session {
+pub(super) struct Session {
 	handle: CONTROLTRACE_HANDLE,
 	/// Its `EVENT_TRACE_PROPERTIES`, then its name and file's, in u64s for alignment.
 	properties: Vec<u64>,
 	file: PathBuf,
 	sources: Vec<(String, u32)>,
 	stopped: bool,
+	/// This process's turn at the session's name, released once the session stops.
+	_turn: Turn,
 }
 
 /// Where in its properties a session's name and file's lie, in u16s: up to 32 for the name.
@@ -419,7 +291,8 @@ const FILE_AT: usize = NAME_AT + 32 * 2;
 
 impl Session {
 	/// Starts the session writing `file`, counting `sources` at every context switch, or none.
-	fn start(file: &Path, sources: &[(String, u32)]) -> Result<Self, Refused> {
+	pub(super) fn start(file: &Path, sources: &[(String, u32)]) -> Result<Self, Refused> {
+		let turn = Turn::take()?;
 		let path: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
 		let size = FILE_AT + path.len() * 2;
 		let mut session = Self {
@@ -429,6 +302,7 @@ impl Session {
 			sources: sources.to_vec(),
 			// Not yet started, so not stopped on drop.
 			stopped: true,
+			_turn: turn,
 		};
 		let properties = session.properties();
 		// SAFETY: the buffer holds the properties, then room for the name and the file's path.
@@ -459,16 +333,13 @@ impl Session {
 			0 => {
 				session.stopped = false;
 				RUNNING.store(true, Ordering::SeqCst);
-				static HANDLER: Once = Once::new();
-				// SAFETY: the handler is a function for the process's whole life.
-				HANDLER.call_once(|| unsafe {
-					SetConsoleCtrlHandler(Some(interrupted), 1);
-				});
+				handle_interrupts();
 			}
 			ERROR_ALREADY_EXISTS => {
+				// This process holds the turn every swole takes, so no swole runs the session.
 				return Err(Refused::Failed(format!(
-					"an ETW session named {NAME} already runs: another swole counts, or one killed mid-count left it \
-					 running, which `logman stop {NAME} -ets` stops once no swole counts"
+					"an ETW session named {NAME} already runs, which a swole killed mid-count left running, or another \
+					 tool started: `logman stop {NAME} -ets` stops it"
 				)));
 			}
 			ERROR_ACCESS_DENIED => return Err(Refused::Denied(unelevated(error(status)))),
@@ -537,7 +408,7 @@ impl Session {
 
 	/// Stops the session, then fails unless ETW held its counters on `cpus` to the end, and
 	/// reads its trace.
-	fn stop(mut self, cpus: &[usize]) -> Result<Trace, String> {
+	pub(super) fn stop(mut self, cpus: &[usize]) -> Result<Trace, String> {
 		let owners = cpus
 			.iter()
 			.map(|&cpu| owners(cpu as u32).map(|owners| (cpu as u32, owners)))
@@ -566,15 +437,83 @@ impl Session {
 	}
 }
 
+/// A process's turn at running the session, a mutex of every logon session's, so two swoles on a
+/// host take turns rather than fail, and one that finds the session running with its turn knows
+/// no swole runs it. A swole killed holding it leaves it abandoned, which the next takes.
+struct Turn(HANDLE);
+
+impl Turn {
+	const NAME: &str = "Global\\swole-etw-session";
+
+	fn take() -> Result<Self, Refused> {
+		let name = wide(Self::NAME);
+		// SAFETY: the name is terminated; the handle is closed by drop.
+		let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+		if mutex.is_null() {
+			let err = std::io::Error::last_os_error();
+			return Err(if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+				Refused::Denied(unelevated(err))
+			} else {
+				Refused::Failed(format!("cannot open {}: {err}", Self::NAME))
+			});
+		}
+		let turn = Self(mutex);
+		// SAFETY: the mutex's handle, open until drop.
+		let mut waited = unsafe { WaitForSingleObject(mutex, 0) };
+		if waited == WAIT_TIMEOUT {
+			eprintln!("swole: waiting for another swole's ETW session to stop");
+			// SAFETY: as above.
+			waited = unsafe { WaitForSingleObject(mutex, INFINITE) };
+		}
+		match waited {
+			WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(turn),
+			_ => Err(Refused::Failed(format!(
+				"cannot wait for {}: {}",
+				Self::NAME,
+				std::io::Error::last_os_error()
+			))),
+		}
+	}
+}
+
+impl Drop for Turn {
+	fn drop(&mut self) {
+		// SAFETY: this thread took the mutex, whose handle is closed once.
+		unsafe {
+			ReleaseMutex(self.0);
+			CloseHandle(self.0);
+		}
+	}
+}
+
 /// The most a session's file holds, in MB, some minutes of a busy host's context switches.
 const MAXIMUM_FILE_MB: u32 = 4096;
 
 /// Whether this process runs the session, which [`interrupted`] then stops.
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
+/// Whether this process is the broker, which outlives an interrupt until the unelevated run it
+/// started exits, and forwards how that exited.
+static BROKER: AtomicBool = AtomicBool::new(false);
+
+/// Has this process, the broker, hold on through the console's interrupts, which stop its session.
+pub(super) fn hold_interrupts() {
+	BROKER.store(true, Ordering::SeqCst);
+	handle_interrupts();
+}
+
+fn handle_interrupts() {
+	static HANDLER: Once = Once::new();
+	// SAFETY: the handler is a function for the process's whole life.
+	HANDLER.call_once(|| unsafe {
+		SetConsoleCtrlHandler(Some(interrupted), 1);
+	});
+}
+
 /// Stops the session by its name as the console interrupts or closes swole, whose default handler
-/// then exits without running a drop, so no session outlives the swole that started it.
-unsafe extern "system" fn interrupted(_event: u32) -> windows_sys::core::BOOL {
+/// then exits without running a drop, so no session outlives the swole that started it. The
+/// broker then holds on through Ctrl-C and Ctrl-Break, which reach its unelevated run too.
+unsafe extern "system" fn interrupted(event: u32) -> windows_sys::core::BOOL {
 	if RUNNING.swap(false, Ordering::SeqCst) {
 		// Room for the properties, the name, and any file's path, which the stop writes back.
 		let mut properties = vec![0u64; (FILE_AT + 65536).div_ceil(8)];
@@ -593,8 +532,8 @@ unsafe extern "system" fn interrupted(_event: u32) -> windows_sys::core::BOOL {
 			);
 		}
 	}
-	// The default handler then exits swole.
-	0
+	// Otherwise the default handler then exits swole.
+	(BROKER.load(Ordering::SeqCst) && matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT)).into()
 }
 
 impl Drop for Session {
@@ -853,7 +792,7 @@ mod tests {
 		let Some(probed) = probed() else { return };
 		let instructions = vec![probed.passes[0][0].clone()];
 		assert_eq!(instructions[0].0, "instructions");
-		let all = cpu_sets().unwrap();
+		let all = crate::windows::cpu_sets().unwrap();
 		const TURNS: u64 = 50_000_000;
 		let scratch = crate::cargo::Scratch::create().unwrap();
 		let session = Session::start(&scratch.0.join("loop.etl"), &instructions)
