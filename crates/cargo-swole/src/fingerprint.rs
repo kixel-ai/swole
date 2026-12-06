@@ -832,6 +832,48 @@ pub fn cpu() -> String {
 	unreachable!("probe refuses every other architecture first")
 }
 
+/// The CPUID leaves describing the core a read ran on rather than the instructions it runs:
+/// its caches, TLBs, power and frequency, tracing, branch records, performance monitoring, and
+/// topology, which differ between a hybrid CPU's cores and with the scheduler's pick.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const CORE_LEAVES: &[u32] = &[
+	0x4,
+	0x6,
+	0xb,
+	0x10,
+	0x14,
+	0x16,
+	0x18,
+	0x1a,
+	0x1c,
+	0x1f,
+	0x23,
+	0x8000_0005,
+	0x8000_0006,
+	0x8000_001d,
+	0x8000_001e,
+	0x8000_0026,
+];
+
+/// The host's [`cpu`] without its [`CORE_LEAVES`], the same on every core it may run on.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn host_cpu() -> String {
+	host_leaves(&cpu())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn host_leaves(cpu: &str) -> String {
+	cpu.lines()
+		.filter(|line| {
+			let leaf = line
+				.split_once('.')
+				.and_then(|(leaf, _)| u32::from_str_radix(leaf, 16).ok());
+			leaf.is_none_or(|leaf| !CORE_LEAVES.contains(&leaf))
+		})
+		.flat_map(|line| [line, "\n"])
+		.collect()
+}
+
 /// The x86_64 features a benchmark commonly picks a path by, each as `is_x86_feature_detected!`
 /// names it, with the CPUID leaf, subleaf, register (0 to 3 for eax to edx), and bit reporting it.
 const FEATURES: &[(&str, u32, u32, usize, u32)] = &[
@@ -966,6 +1008,45 @@ impl Fingerprint {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	#[test]
+	fn host_cpu_drops_the_leaves_describing_a_core() {
+		let cpu = "00000001.0 000b0671 00800800 7ffafbff bfebfbff\n\
+			00000004.0 fc004121 02c0003f 0000003f 00000000\n\
+			00000006.0 00dfcff7 00000002 00000409 00170003\n\
+			00000007.0 00000002 239c27eb 984007ac fc1cc410\n\
+			80000006.0 00000000 00000000 08007040 00000000\n";
+		assert_eq!(
+			host_leaves(cpu),
+			"00000001.0 000b0671 00800800 7ffafbff bfebfbff\n00000007.0 00000002 239c27eb 984007ac fc1cc410\n"
+		);
+	}
+
+	/// A hybrid CPU's cores answer CPUID differently, so a key on one core's answer would miss
+	/// on the next run's.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	#[test]
+	fn host_cpu_is_the_same_on_every_core() {
+		let read = |cpu: usize| {
+			std::thread::spawn(move || {
+				crate::perf::pin(&[cpu]).unwrap();
+				host_cpu()
+			})
+			.join()
+			.unwrap()
+		};
+		let cpus = crate::perf::allowed().unwrap();
+		let first = read(cpus[0]);
+		for cpu in &cpus[1..] {
+			assert_eq!(
+				read(*cpu),
+				first,
+				"CPU {cpu} answers CPUID differently from CPU {}",
+				cpus[0]
+			);
+		}
+	}
 
 	fn given(flags: &[&str], resolved: &[&str]) -> HostFlags {
 		let owned = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
