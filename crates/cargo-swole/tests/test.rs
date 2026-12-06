@@ -1025,6 +1025,10 @@ mod diagnostics {
 			"{report}"
 		);
 
+		// The first build of a fresh workspace, whose target directory it creates, is not recorded.
+		let (passed, report) = run(&[]);
+		assert!(passed && report.contains(REPLAYED), "{report}");
+
 		// A variable the tests read but no build does leaves the recorded build and pass standing.
 		let (passed, report) = run(&[("RUST_BACKTRACE", "1")]);
 		assert!(
