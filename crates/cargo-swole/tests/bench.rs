@@ -502,10 +502,10 @@ fn pairs_a_base_commit_with_the_working_tree() {
 			"{functions}"
 		);
 	}
-	// The working tree spins twice as long in `work`, and trades `gone` for `new`.
+	// The working tree spins eight times as long in `work`, and trades `gone` for `new`.
 	std::fs::write(
 		repo.join("benches/spin.rs"),
-		spins(2000, "new") + &timer_cases("own_to_wall", "wall_to_own", "own_new", 4),
+		spins(8000, "new") + &timer_cases("own_to_wall", "wall_to_own", "own_new", 4),
 	)
 	.unwrap();
 
@@ -607,9 +607,9 @@ fn pairs_a_base_commit_with_the_working_tree() {
 			"benches/spin.rs::work"
 		]
 	);
-	// Twice the spins, which no load makes look like under half again.
+	// Eight times the spins, which no load makes look like under twice.
 	assert!(
-		after.last().unwrap().1 > 1.5 * before.last().unwrap().1,
+		after.last().unwrap().1 > 2.0 * before.last().unwrap().1,
 		"{before:?} {after:?}"
 	);
 	assert!(row("gone").contains("| removed |"), "{table}");
@@ -625,12 +625,12 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		.trim_end_matches('%')
 		.parse()
 		.unwrap();
-	assert!(change > 50.0, "{table}");
+	assert!(change > 300.0, "{table}");
 	// What `work` recorded pairs as its time does, each pair's ratio exact, and reaches `--out` as a
 	// count a call, with its interval.
 	assert!(
 		table.contains(
-			"| benches/spin.rs::work | spins | ~1000 (1000 to 1000) | ~2000 (2000 to 2000) | +100.00% (+100.00% to +100.00%) |\n"
+			"| benches/spin.rs::work | spins | ~1000 (1000 to 1000) | ~8000 (8000 to 8000) | +700.00% (+700.00% to +700.00%) |\n"
 		),
 		"{table}"
 	);
@@ -645,10 +645,10 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	};
 	let head = spins(&samples[1]);
 	for field in ["value", "lower_value", "upper_value"] {
-		assert_eq!(head[field].as_f64(), Some(2000.0), "{head}");
+		assert_eq!(head[field].as_f64(), Some(8000.0), "{head}");
 	}
 	assert_eq!(spins(&samples[0])["value"].as_f64(), Some(1000.0));
-	// On a host that samples precise cycles, the function whose spins doubled leads those behind
+	// On a host that samples precise cycles, the function whose spins grew eightfold leads those behind
 	// the change, inlined though it is, by the symbols and line tables bench builds with.
 	if String::from_utf8_lossy(&out.stderr).contains("swole: sampling each changed benchmark with cycles:pp") {
 		let first = table
