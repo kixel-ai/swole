@@ -106,7 +106,7 @@ const USAGE: &str = "\
 usage: swole quick [<base>] [options] [-- cargo bench args...]
        swole sim [<base>] [options] [-- cargo bench args...]
        swole bench [<base>] [options] [-- cargo bench args...]
-       swole inspect <benchmark> [<base>] [-- cargo bench args...]
+       swole inspect [--native] <benchmark> [<base>] [-- cargo bench args...]
        swole bisect <good> <bad> [--mode quick|sim] [options] [-- cargo bench args...]
        swole list [-- cargo bench args...]
        swole test [<filter>...] [options] [-- cargo test args...]
@@ -123,7 +123,10 @@ host limits prints a `hint:` line naming each limit (swole doctor --help).
 
 inspect runs one benchmark under Valgrind (Linux, with objdump) and prints its hottest source
 lines and functions, each function's code size, and annotated disassembly, or with <base> what
-changed from it. <benchmark> is a name, or any part of one that names only one.
+changed from it. <benchmark> is a name, or any part of one that names only one. With --native,
+it instead samples a second of the benchmark's calls on this host with precise cycles (Intel
+PEBS alone; AMD is refused for now) and prints each function's, line's, and instruction's share,
+which can move with load; it takes no <base>.
 
 bisect finds the first commit on <bad>'s first-parent history after <good> that counts as <bad>
 does, for the headline that rose most between them (or of the benchmarks --benchmarks names), in
