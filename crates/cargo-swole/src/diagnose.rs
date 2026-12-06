@@ -166,18 +166,14 @@ pub fn derive(measures: &[Measure], timed: bool) -> Vec<Measure> {
 		"kernel instruction share",
 	));
 	// Without reference cycles, user time is the only clock: it covers what a sample ran between
-	// calls, and the timed process rather than the counted one, so it only estimates.
-	let ring = user(measures);
-	if timed
-		&& !measures
-			.iter()
-			.any(|measure| measure.name == format!("cycles/ref-cycles:{ring}"))
-	{
+	// calls, and the timed process rather than the counted one, so it only estimates. Only user
+	// space's cycles divide by it, so Windows' `uk` cycles estimate none.
+	if timed && !measures.iter().any(|measure| measure.name == "cycles/ref-cycles:u") {
 		out.extend(
-			find(measures, &format!("cycles:{ring}"))
+			find(measures, "cycles:u")
 				.zip(find(measures, "user time"))
 				.and_then(|(cycles, user)| cycles.over(user, 1.0))
-				.map(|clock| clock.measure(&format!("estimated clock:{ring}"), "GHz")),
+				.map(|clock| clock.measure("estimated clock:u", "GHz")),
 		);
 	}
 	out
@@ -517,7 +513,7 @@ mod tests {
 		assert_eq!(value("LLC MPKI:uk"), 2.0);
 		assert_eq!(value("branch MPKI:uk"), 4.0);
 		assert_eq!(value("branch miss rate:uk"), 2.0);
-		assert_eq!(value("estimated clock:uk"), 4.0);
+		assert!(derived.iter().all(|m| !m.name.starts_with("estimated clock")));
 		let base = [Measure::new("instructions:uk", 1000.0, "events")];
 		let head = [Measure::new("instructions:uk", 1200.0, "events")];
 		assert_eq!(

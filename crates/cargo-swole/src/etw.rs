@@ -201,9 +201,11 @@ pub fn count(
 				stretch.start >= start && stretch.end <= end
 			} else if stretch.start <= window.closed && stretch.end >= window.opened {
 				threaded = true;
-				// Windows never overlap, so a stretch inside one's edges is summed once, and holds only
-				// what ran there.
-				if every_thread && (stretch.start < window.before || stretch.end > window.after) {
+				// Windows never overlap, so a stretch inside one's edges is summed once. One that began
+				// before the calling thread switched back in ran work no call of this window started;
+				// one may end in the closing edge, as a worker winding down after handing back its
+				// result does.
+				if every_thread && (stretch.start < start || stretch.end > window.after) {
 					return Err(format!(
 						"thread {} ran across counted call {n}'s edge without switching out, so its count cannot be \
 						 split between the call and what ran beside it",
@@ -571,6 +573,21 @@ mod tests {
 				values: vec![600, 1200],
 				threaded: true
 			}
+		);
+		// One that woke in the second call's opening edge, before its thread switched back in at
+		// 115, and ran into the call.
+		let mut records = bounded();
+		records.extend([
+			switch(115, 0, OTHER, THREAD, 1600),
+			switch(205, 0, THREAD, OTHER, 1700),
+			started(5, WORKER),
+			switch(112, 2, OTHER, WORKER, 10),
+			switch(150, 2, WORKER, OTHER, 40),
+		]);
+		let err = count(&trace(records), PROCESS, THREAD, &windows, 2, true).unwrap_err();
+		assert!(
+			err.contains(&format!("thread {WORKER} ran across counted call 2's edge")),
+			"{err}"
 		);
 	}
 
