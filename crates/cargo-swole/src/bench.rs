@@ -179,7 +179,11 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			perf::Sampling::NAME,
 			sampling.by,
 			perf::PERIODS[0],
-			perf::PERIODS[1..].iter().map(u64::to_string).collect::<Vec<_>>().join(" then ")
+			perf::PERIODS[1..]
+				.iter()
+				.map(u64::to_string)
+				.collect::<Vec<_>>()
+				.join(" then ")
 		);
 	}
 	// What traces where each benchmark's threads wait off the CPU.
@@ -3543,7 +3547,10 @@ mod tests {
 		assert_eq!(profiled, Ok(Some((perf::PERIODS[2], perf::PERIODS[2]))));
 		// The base again at the head's period, which the head starts from without retrying finer.
 		assert_eq!(base, [perf::PERIODS[0], perf::PERIODS[2]]);
-		assert_eq!(head, [perf::PERIODS[0], perf::PERIODS[1], perf::PERIODS[2], perf::PERIODS[2]]);
+		assert_eq!(
+			head,
+			[perf::PERIODS[0], perf::PERIODS[1], perf::PERIODS[2], perf::PERIODS[2]]
+		);
 	}
 
 	#[test]
