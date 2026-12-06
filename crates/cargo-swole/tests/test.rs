@@ -987,6 +987,9 @@ mod cached {
 	#[test] fn reads_a_file() { assert_eq!(std::fs::read_to_string(dir().join("data")).unwrap(), "1"); }
 	#[test] fn checks_an_absent_path() { assert!(!dir().join("flag").exists()); }
 	#[test] fn lists_a_directory() { assert_eq!(std::fs::read_dir(dir().join("list")).unwrap().count(), 1); }
+	// What `aws-lc` and `proptest` do, which the cache keys without a host file to read.
+	#[test] fn probes_sysgenid() { assert!(std::fs::File::open("/dev/sysgenid").is_err()); }
+	#[test] fn probes_ancestors() { assert!(!dir().parent().unwrap().parent().unwrap().join("lib.rs").exists()); }
 	#[test] fn counts_cores() { assert!(std::thread::available_parallelism().unwrap().get() >= 1); }
 	#[test] #[ignore] fn ignored() {}
 }
@@ -1045,13 +1048,13 @@ mod cached {
 			return;
 		}
 		assert!(
-			passed && report.contains("4 passed, 0 failed, 1 ignored") && !report.contains("replayed"),
+			passed && report.contains("6 passed, 0 failed, 1 ignored") && !report.contains("replayed"),
 			"{report}"
 		);
 		assert_eq!(results(), 1, "{report}");
 		let (passed, report) = run(&dir, &[]);
 		assert!(
-			passed && report.contains(REPLAYED) && report.contains("4 passed, 0 failed, 1 ignored"),
+			passed && report.contains(REPLAYED) && report.contains("6 passed, 0 failed, 1 ignored"),
 			"{report}"
 		);
 
