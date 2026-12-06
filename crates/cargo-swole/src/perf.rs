@@ -28,6 +28,11 @@ const COUNTED: &str = "swole counted ";
 /// What a harness target prints before what the process used over the benchmark's calls.
 pub const RUSAGE: &str = "swole rusage ";
 
+/// What a harness target prints on Windows, in place of [`COUNTED`]'s values, before the ID of the
+/// thread that called the benchmark, each counted call's clock reads around its edges, and the
+/// benchmark's name, which swole's ETW session counts between.
+const WINDOWS: &str = "swole windows ";
+
 /// What a harness target prints before the name of a benchmark beside which it had another thread.
 pub const THREADED: &str = "swole threaded ";
 
@@ -67,6 +72,27 @@ pub struct Event {
 }
 
 impl Event {
+	/// A counter an ETW session counts with PMC source `source`, in every ring, as perf names an
+	/// event with no ring.
+	#[cfg(windows)]
+	fn etw(name: &str, source: u32) -> Self {
+		Self {
+			name: name.to_owned(),
+			kind: source,
+			config: 0,
+			config1: 0,
+			kernel: false,
+			hardware: true,
+			scale: 1,
+		}
+	}
+
+	/// Its PMC source, of an event an ETW session counts.
+	#[cfg(windows)]
+	pub fn source(&self) -> u32 {
+		self.kind
+	}
+
 	/// The `perf_event_attr` that opens it, stopped, counting only the thread that opens it,
 	/// since the kernel lets no process read a counter its threads inherit in user space, or with
 	/// `every_thread`, every thread it starts too.
@@ -258,6 +284,15 @@ impl Host {
 	/// Probes this host's counters for `mode`, quick's or bench's, once, as each job will open
 	/// them: on a thread pinned to the PMU's CPUs, with swole's own privileges.
 	pub fn probe(mode: crate::Mode) -> Result<Self, String> {
+		#[cfg(windows)]
+		return Ok(Perf::etw(mode));
+		#[cfg(not(windows))]
+		Self::perf(mode)
+	}
+
+	/// Probes perf's counters, where the kernel has perf events.
+	#[cfg(not(windows))]
+	fn perf(mode: crate::Mode) -> Result<Self, String> {
 		let pmus = match std::fs::read_dir(PMUS) {
 			Ok(entries) => {
 				let mut names = entries
@@ -290,12 +325,29 @@ impl Host {
 	/// What the probe found, a line each, as the fingerprint hashes it and the run prints it.
 	pub fn describe(&self) -> String {
 		let mut out = String::new();
-		let paranoid = self.paranoid.map_or("(none)".to_owned(), |level| level.to_string());
-		writeln!(out, "kernel.perf_event_paranoid: {paranoid}").expect("a String takes every write");
 		let perfmon = if self.perfmon { "yes" } else { "no" };
-		writeln!(out, "CAP_PERFMON: {perfmon}").expect("a String takes every write");
-		writeln!(out, "PMUs: {}", self.pmus.join(" ")).expect("a String takes every write");
+		if cfg!(windows) {
+			writeln!(out, "elevated: {perfmon}").expect("a String takes every write");
+			writeln!(out, "ETW PMC sources: {}", self.pmus.join(" ")).expect("a String takes every write");
+		} else {
+			let paranoid = self.paranoid.map_or("(none)".to_owned(), |level| level.to_string());
+			writeln!(out, "kernel.perf_event_paranoid: {paranoid}").expect("a String takes every write");
+			writeln!(out, "CAP_PERFMON: {perfmon}").expect("a String takes every write");
+			writeln!(out, "PMUs: {}", self.pmus.join(" ")).expect("a String takes every write");
+		}
 		match &self.perf {
+			Ok(perf) if cfg!(windows) => {
+				writeln!(out, "perf: ETW, counting user space and the kernel").expect("a String takes every write");
+				writeln!(out, "PMU: {} on CPUs {}", perf.pmu.name, list(&perf.pmu.cpus))
+					.expect("a String takes every write");
+				for (i, pass) in perf.passes.iter().enumerate() {
+					let names: Vec<&str> = pass.events().map(|event| event.name.as_str()).collect();
+					writeln!(out, "pass {}: {}", i + 1, names.join(" ")).expect("a String takes every write");
+				}
+				if !perf.absent.is_empty() {
+					writeln!(out, "absent: {}", perf.absent.join(" ")).expect("a String takes every write");
+				}
+			}
 			Ok(perf) => {
 				let tier = if self.perfmon || self.paranoid.is_some_and(|level| level <= 1) {
 					"L1"
@@ -335,6 +387,60 @@ impl Host {
 }
 
 impl Perf {
+	/// What an ETW session lets swole count on Windows, for `bench` alone, and whether swole runs
+	/// elevated, as the session needs.
+	#[cfg(windows)]
+	fn etw(mode: crate::Mode) -> Host {
+		let perf = if mode == crate::Mode::Quick {
+			Err("Windows has no shim to pin a quick count's clock and randomness, as quick promises".to_owned())
+		} else {
+			crate::etw::session::probe()
+		};
+		let (sources, perf) = match perf {
+			Ok(probed) => {
+				let passes = probed
+					.passes
+					.iter()
+					.map(|pass| Pass {
+						groups: vec![pass.iter().map(|(name, source)| Event::etw(name, *source)).collect()],
+						read: true,
+					})
+					.collect();
+				let edges: Vec<String> = probed.passes[0]
+					.iter()
+					.zip(&probed.edges)
+					.map(|((name, _), count)| format!("{count} {name}"))
+					.collect();
+				eprintln!(
+					"swole: the edges ETW counts each call between hold about {} of their own, which each count holds",
+					edges.join(", ")
+				);
+				let perf = Perf {
+					pmu: Pmu {
+						name: if probed.hybrid { "performance cores" } else { "cpu" }.to_owned(),
+						extended: 0,
+						dir: None,
+						cpus: probed.cpus,
+					},
+					kernel: true,
+					// ETW lists no counter count, and refuses a pass that does not fit.
+					slots: None,
+					passes,
+					absent: probed.absent,
+					sampling: Err("sampling is Linux's".to_owned()),
+				};
+				(probed.sources, Ok(perf))
+			}
+			Err(why) => (Vec::new(), Err(why)),
+		};
+		Host {
+			paranoid: None,
+			perfmon: crate::etw::session::elevated().unwrap_or(false),
+			pmus: sources,
+			perf,
+		}
+	}
+
 	/// The counters this host lets swole open, or why none: for a `quick` count, only [`QUICK`]'s.
 	#[cfg(target_os = "linux")]
 	fn probe(paranoid: Option<i32>, perfmon: bool, quick: bool) -> Result<Self, String> {
@@ -364,7 +470,7 @@ impl Perf {
 		})
 	}
 
-	#[cfg(not(target_os = "linux"))]
+	#[cfg(not(any(target_os = "linux", windows)))]
 	fn probe(_: Option<i32>, _: bool, _: bool) -> Result<Self, String> {
 		Err("perf counters are Linux's".to_owned())
 	}
@@ -980,6 +1086,27 @@ pub fn readings(stdout: &str, counters: usize) -> Result<Vec<Reading>, String> {
 				.and_then(|(n, name)| Some((n.parse::<u64>().ok().filter(|&n| n > 0)?, name)))
 				.ok_or_else(|| format!("a harness target printed {CALLS}{rest}, which no harness prints"))?;
 			calls = Some((name, n));
+		} else if let Some(rest) = line.strip_prefix(WINDOWS) {
+			// The thread's ID, then four clock reads a window, up to the name.
+			let fields: Vec<&str> = rest.split(' ').collect();
+			let numbers = fields.iter().take_while(|field| field.parse::<u64>().is_ok()).count();
+			let malformed = || format!("a harness target printed {WINDOWS}{rest}, which no harness prints");
+			if numbers < 5 || (numbers - 1) % 4 != 0 || numbers == fields.len() {
+				return Err(malformed());
+			}
+			let values = fields[..numbers]
+				.iter()
+				.map(|field| field.parse().map_err(|_| malformed()))
+				.collect::<Result<Vec<u64>, String>>()?;
+			let name = fields[numbers..].join(" ");
+			readings.push(Reading {
+				calls: calls.take().filter(|&(of, _)| of == name).map(|(_, n)| n),
+				usage: usage.take(),
+				threaded: threads.contains(&name),
+				libc: libc.clone(),
+				name,
+				values,
+			});
 		} else if let Some(rest) = line.strip_prefix(COUNTED) {
 			let malformed =
 				|| format!("a harness target printed {COUNTED}{rest}, which no harness prints for {counters} counters");
@@ -1224,14 +1351,20 @@ pub fn measures<'a>(passes: &[Pass], values: impl IntoIterator<Item = &'a PassCo
 		.map(|&(name, value)| crate::Measure::new(name, value, "events"))
 		.collect();
 	let together = Together(&groups);
-	for ring in ["u", "k"] {
+	// Unsuffixed, an event counts every ring, as Windows' do.
+	for ring in ["u", "k", ""] {
+		let suffix = if ring.is_empty() {
+			String::new()
+		} else {
+			format!(":{ring}")
+		};
 		let [instructions, cycles, reference] =
-			["instructions", "cycles", "ref-cycles"].map(|name| format!("{name}:{ring}"));
+			["instructions", "cycles", "ref-cycles"].map(|name| format!("{name}{suffix}"));
 		if let Some([instructions, cycles]) = together.find([instructions.as_str(), cycles.as_str()])
 			&& cycles > 0.0
 		{
 			out.push(crate::Measure::new(
-				&format!("IPC:{ring}"),
+				&format!("IPC{suffix}"),
 				instructions / cycles,
 				"instructions/cycle",
 			));
@@ -1240,7 +1373,7 @@ pub fn measures<'a>(passes: &[Pass], values: impl IntoIterator<Item = &'a PassCo
 			&& reference > 0.0
 		{
 			out.push(crate::Measure::new(
-				&format!("cycles/ref-cycles:{ring}"),
+				&format!("cycles/ref-cycles{suffix}"),
 				cycles / reference,
 				"ratio",
 			));
@@ -1283,7 +1416,7 @@ pub fn sampled_measures(passes: &[Pass], values: &[Vec<PassCounts>]) -> Result<V
 /// Whether `name` is a ratio `measures` derives, which a count leaves out where its denominator
 /// counted nothing, unlike a counter, which every count of a pass reads.
 pub fn derived(name: &str) -> bool {
-	name.starts_with("IPC:") || name.starts_with("cycles/ref-cycles:") || topdown_share(name)
+	name.starts_with("IPC") || name.starts_with("cycles/ref-cycles") || topdown_share(name)
 }
 
 /// Whether this measure is a percentage of the top-down slot budget.

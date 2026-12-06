@@ -18,6 +18,8 @@ mod compare;
 #[cfg(target_os = "linux")]
 mod cores;
 mod diagnose;
+#[cfg(any(windows, test))]
+mod etw;
 /// No host but Linux leases a core.
 #[cfg(not(target_os = "linux"))]
 mod cores {

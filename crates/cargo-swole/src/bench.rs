@@ -199,7 +199,11 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	// Both timed and counting passes run under the preload built to count threads alone when perf
 	// is available, which detects even short-lived workers spawned and joined inside a timed sample
 	// or counter pass while keeping the host's clock and randomness untouched.
-	let preload = perf.map(|_| crate::preload::threads()).transpose()?;
+	// Windows loads no library a variable names, and its ETW session sees every thread itself.
+	let preload = perf
+		.filter(|_| cfg!(not(windows)))
+		.map(|_| crate::preload::threads())
+		.transpose()?;
 	// Held until the base is timed, so no other compare checks out another commit under it.
 	let checkout = base.map(|base| Checkout::new(base, options)).transpose()?;
 	// Each side builds only the packages and targets of the Cargo args its revision has.
@@ -579,13 +583,13 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 					saw_worker[i] = true;
 				}
 				let mut measures = match (perf, &preload) {
-					(Some(perf), Some(preload)) => {
+					(Some(perf), preload) if preload.is_some() || cfg!(windows) => {
 						let (counted, count_libc) = count(
 							job,
 							perf,
 							Counting {
 								cpus: cpus.as_deref().unwrap_or(&perf.pmu.cpus),
-								preload,
+								preload: preload.as_deref(),
 								iterations: time.iterations,
 								throughput: declared[i],
 								threaded: timed_threaded[i],
@@ -853,8 +857,9 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			#[cfg(windows)]
 			eprintln!("swole: {name}: other threads observed");
 			seen.insert(name.clone(), true);
-		} else if cfg!(windows) {
-			// Snapshots miss a worker that starts and finishes inside a sample, so seeing none
+		} else if cfg!(windows) && !watched {
+			// Without the ETW session's counts, which see every thread beside a counted call,
+			// snapshots miss a worker that starts and finishes inside a sample, so seeing none
 			// leaves the report's `threaded` out rather than saying the benchmark ran alone.
 			if [&base, &head].into_iter().flatten().all(|job| job.watched()) {
 				eprintln!("swole: {name}: thread coverage unknown (snapshots only)");
@@ -922,15 +927,23 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		let names: Vec<&str> = every.iter().map(String::as_str).collect();
 		// The kernel's work to start and stop counting stays in an inherited count, which no
 		// read in user space keeps out, and a floor would take other threads' work with it.
-		let kernel = if kernel {
+		let kernel = if cfg!(windows) {
+			""
+		} else if kernel {
 			" Each :k count of theirs also holds the kernel's own work to start and stop counting, some 10,000 to \
 			 20,000 instructions a call, and more with each thread alive."
 		} else {
 			""
 		};
+		// Windows' session counts each thread's stretches on a CPU, which no counter inherits.
+		let how = if cfg!(windows) {
+			"each thread's stretches on a CPU"
+		} else {
+			"counters each inherits"
+		};
 		println!(
-			"\nOther threads ran beside {}, so bench counted every thread with counters each inherits, each counter the \
-			 median of {SAMPLES} counts, with their least and most ({}), which the scheduler moves.{kernel}",
+			"\nOther threads ran beside {}, so bench counted every thread with {how}, each counter the median of \
+			 {SAMPLES} counts, with their least and most ({}), which the scheduler moves.{kernel}",
 			names.join(", "),
 			metrics::SAMPLED
 		);
@@ -1094,8 +1107,8 @@ struct Counted {
 struct Counting<'a> {
 	/// The CPUs each pass runs on.
 	cpus: &'a [usize],
-	/// The library each pass runs under.
-	preload: &'a Path,
+	/// The library each pass runs under, where one counts threads.
+	preload: Option<&'a Path>,
 	/// How many calls each pass counts over.
 	iterations: u64,
 	/// What each call processes, as the timed process declared it, which each pass must too.
@@ -1470,15 +1483,21 @@ fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_threa
 		);
 		command.env(perf::ITERATIONS, iterations.to_string());
 		// Bench keeps ASLR and unpadded stacks; preload threads.so without 1 MiB padding.
-		let env = crate::environment(&command, preload, &job.label, false)?;
-		let status = command
+		let env = match preload {
+			Some(preload) => crate::environment(&command, preload, &job.label, false)?,
+			None => crate::launched(&command),
+		};
+		command
 			.env_clear()
 			.envs(env)
 			.stdin(Stdio::null())
 			.stdout(file("stdout")?)
-			.stderr(file("stderr")?)
-			.status()
-			.map_err(|e| format!("cannot run {}: {e}", job.label))?;
+			.stderr(file("stderr")?);
+		#[cfg(windows)]
+		let (status, trace, process) =
+			crate::etw::session::run(command, cpus, pass, &dir).map_err(|err| format!("{}: {err}", job.label))?;
+		#[cfg(not(windows))]
+		let status = command.status().map_err(|e| format!("cannot run {}: {e}", job.label))?;
 		if !status.success() {
 			return Err(format!(
 				"{} failed counting ({status}){}; its output is in {}",
@@ -1514,6 +1533,14 @@ fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_threa
 					.map(crate::fingerprint::validate_libc_record)
 					.transpose()?;
 				libcs.push((job.label.clone(), verified));
+				if reading.threaded && !every_thread {
+					return Ok(Passes::Threaded);
+				}
+				// The counts the session holds between the windows' edges, where another thread may run too.
+				#[cfg(windows)]
+				let reading = &crate::etw::resolve(reading, &trace, process, pass.len(), every_thread)
+					.map_err(|err| format!("{}: {err}; its output is in {}", job.label, dir.display()))?;
+				#[cfg(windows)]
 				if reading.threaded && !every_thread {
 					return Ok(Passes::Threaded);
 				}
@@ -2665,7 +2692,7 @@ mod tests {
 		let dir = crate::work(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
 		let how = Counting {
 			cpus: &perf::allowed().unwrap(),
-			preload: &crate::preload::threads().unwrap(),
+			preload: Some(&crate::preload::threads().unwrap()),
 			iterations: 1,
 			throughput: Some(metrics::Throughput::Bytes(8)),
 			threaded: false,

@@ -671,6 +671,24 @@ what each job gets; the native [fingerprint](#fingerprints) holds all of it.
   `quick` fails. An x86_64 Linux host without a usable PMU still traces off-CPU waits where it grants
   the L-1 row's privilege and tracefs.
 
+- Tier W on x86_64 Windows, from an elevated terminal: an ETW system-logger session attaches the
+  CPU's counters to every context switch, and `bench` counts instructions, cycles and instructions
+  a cycle, reference cycles, branches and mispredicts, and last-level cache references and misses,
+  each in user space and the kernel at once, as perf names an event with no ring. The probe prints
+  whether swole runs elevated, the PMC sources Windows lists, the CPUs a pass runs on (a hybrid
+  host's performance cores), and the passes. Each counted call runs between two edges the harness
+  marks, each a wait on a half-millisecond timer that switches its thread out and back in, and its
+  count sums each of its threads' stretches on a CPU from the switch in after the opening edge to
+  the switch out at the closing one: a worker the call starts, or one that was there before it,
+  counts too, and marks the benchmark threaded. The count holds the edges' own kernel work, some
+  six thousand instructions a call on an Intel Core Ultra 7 260K, which the run prints
+  as the probe measured it rather than subtracting it. A count fails the run where the session
+  lost events, missed the switch at either edge of a call or one of a thread it sums inside it, or
+  lost a counter to another tool. Without elevation, or where Windows lists no PMC source that
+  counts instructions, as in a VM without its PMU passed through, `bench` times by wall clock with
+  process usage, saying why. `quick` fails on Windows, which has no shim to pin its clock and
+  randomness.
+
 A PMU holds only so many counters at once, and the kernel shares more among them by turns,
 scaling each up by a guess. swole never lets it: the probe packs the counters into groups that
 each fit the PMU, by opening them together and checking every one counted the whole time, and
@@ -714,6 +732,12 @@ sudo mount -o remount,gid=10,mode=0750 /sys/kernel/tracing   # now, for group 10
 # /etc/fstab, at boot:
 # tracefs  /sys/kernel/tracing  tracefs  gid=10,mode=0750  0 0
 ```
+
+On Windows, swole never asks for elevation: run it from an elevated terminal for counters, and it
+starts the session itself, named `swole`, one a host at a time. A swole killed mid-count leaves its
+session running, which the next fails on, naming it: `logman stop swole -ets` stops it. An
+elevated swole still runs Cargo, build scripts, and benchmarks with its own elevated token, so run
+it elevated only on code you trust.
 
 glibc starts a program that holds a capability in its secure mode, which drops `LD_LIBRARY_PATH`,
 `GLIBC_TUNABLES`, and the loader's other variables from its environment, so a granted swole and
