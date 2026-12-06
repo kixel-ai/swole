@@ -813,7 +813,30 @@ mod clock {
 }
 "#,
 		);
-		std::fs::write(dir.join("Cargo.toml"), format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\ntokio = {{ version = \"=1.54.1\", features = [\"rt\", \"macros\", \"net\", \"time\", \"test-util\"] }}\n")).unwrap();
+		std::fs::write(dir.join("Cargo.toml"), format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\ntokio = {{ version = \"=1.54.1\", features = [\"rt\", \"macros\", \"net\", \"time\", \"test-util\"] }}\n\n[[test]]\nname = \"warp\"\nharness = false\n")).unwrap();
+		// libtest's main thread reads the clock and locks beside the test, so exact clock steps are
+		// sampled by a harness of one thread.
+		std::fs::write(
+			dir.join("tests/warp.rs"),
+			r#"use std::time::Instant;
+fn main() {
+	let a = Instant::now();
+	if std::env::var_os("FX_LOCK").is_some() {
+		// A lock draws a scheduling perturbation, which must not move the clock's steps.
+		unsafe {
+			let mut mutex = libc::PTHREAD_MUTEX_INITIALIZER;
+			libc::pthread_mutex_lock(&mut mutex);
+			libc::pthread_mutex_unlock(&mut mutex);
+		}
+	}
+	let b = Instant::now();
+	let step = b.duration_since(a).as_nanos();
+	assert!(step > 0);
+	std::fs::write(std::env::var_os("FX_SAMPLE").unwrap(), step.to_string()).unwrap();
+}
+"#,
+		)
+		.unwrap();
 		let out = strict(&dir, &["--no-clippy", "--no-sandbox", "--jobs", "1", "clock::"])
 			.output()
 			.unwrap();
@@ -874,10 +897,31 @@ mod clock {
 		);
 		let fixed = sample(false, "7");
 		assert!(fixed.ends_with(" 1000"), "{fixed}");
+		// The entropy replays under libtest's threads; the clock's steps only without them, and
+		// follow the seed.
+		let entropy = |sample: &str| sample.rsplit_once(' ').unwrap().0.to_owned();
 		let warped = sample(true, "7");
-		assert_eq!(warped, sample(true, "7"));
-		assert_ne!(warped, sample(true, "8"));
-		assert_eq!(fixed.rsplit_once(' ').unwrap().0, warped.rsplit_once(' ').unwrap().0);
+		assert_eq!(entropy(&warped), entropy(&sample(true, "7")));
+		assert_eq!(entropy(&fixed), entropy(&warped));
+		let steps = |seed: &str, lock: bool| {
+			let path = dir.join("steps");
+			let mut command = strict(
+				&dir,
+				&["--no-clippy", "--no-sandbox", "--shuffle", seed, "warp", "--time-warp"],
+			);
+			command.env("FX_SAMPLE", &path);
+			if lock {
+				command.env("FX_LOCK", "1");
+			}
+			let out = command.output().unwrap();
+			assert!(out.status.success(), "{}", text(&out));
+			std::fs::read_to_string(path).unwrap()
+		};
+		let stepped = steps("7", false);
+		assert_eq!(stepped, steps("7", false));
+		assert_ne!(stepped, steps("8", false));
+		// A lock between the reads draws from the scheduler's counter alone.
+		assert_eq!(stepped, steps("7", true));
 	}
 
 	#[test]
@@ -954,11 +998,7 @@ mod isolation {{
 		// On a distribution that restricts unprivileged user namespaces, verify fail-closed
 		// against an independent probe of the kernel, including UID mapping.
 		if report.contains("cannot set up the test namespaces") {
-			let probe = Command::new("unshare")
-				.args(["--user", "--map-current-user", "--net", "--ipc", "--mount", "true"])
-				.output()
-				.unwrap();
-			assert!(!probe.status.success(), "namespace probe succeeded: {report}");
+			assert!(!user_namespaces_available(), "namespace probe succeeded: {report}");
 			assert!(!out.status.success() && report.contains("--no-sandbox"), "{report}");
 		} else if report.contains("cannot restrict the test filesystem") {
 			// LANDLOCK_CREATE_RULESET_VERSION queries the highest ABI without installing a policy.
@@ -974,6 +1014,34 @@ mod isolation {{
 		let after = std::fs::metadata(dir.join("fixture")).unwrap();
 		assert_eq!(after.permissions(), before.permissions());
 		assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+	}
+
+	/// Whether a fork of this test binary may create the user, network, IPC, and mount namespaces a
+	/// batch runs in and map its user into them, the first steps of swole's own setup. AppArmor
+	/// grants user namespaces per executable, so `unshare` from the dev shell may succeed where an
+	/// executable without its own profile, as swole's binary and this one both are, is refused.
+	fn user_namespaces_available() -> bool {
+		// Formatted before the fork, after which the child makes system calls alone.
+		let uid = unsafe { libc::geteuid() };
+		let map = format!("{uid} {uid} 1");
+		let path = c"/proc/self/uid_map";
+		let flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWIPC | libc::CLONE_NEWNS;
+		// SAFETY: the child makes only async-signal-safe calls on memory allocated before the fork.
+		unsafe {
+			let pid = libc::fork();
+			assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+			if pid == 0 {
+				if libc::unshare(flags) == -1 {
+					libc::_exit(1);
+				}
+				let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+				let written = fd >= 0 && libc::write(fd, map.as_ptr().cast(), map.len()) == map.len() as isize;
+				libc::_exit(if written { 0 } else { 1 });
+			}
+			let mut status = 0;
+			assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+			libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+		}
 	}
 
 	/// Each of the cache fixture's tests reads the workspace differently: a file's contents, a

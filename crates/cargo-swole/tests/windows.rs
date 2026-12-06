@@ -82,7 +82,8 @@ fn counts_allocations_as_a_global_allocator_does() {
 	.unwrap();
 	succeeded(&out);
 	let report = read(&path);
-	let side = |name: &str| report["benchmarks"][format!("crates/swole/benches/allocs.rs::{name}")]["head"].clone();
+	let row = |name: &str| report["benchmarks"][format!("crates/swole/benches/allocs.rs::{name}")].clone();
+	let side = |name: &str| row(name)["head"].clone();
 	// Not `aligned`: Rust's allocator asks Windows' heap for room to align a block itself, more
 	// than the layout a global allocator sees.
 	for name in ["vec", "boxes", "string", "grown", "dropped", "warmed"] {
@@ -95,9 +96,16 @@ fn counts_allocations_as_a_global_allocator_does() {
 		assert!(!sampled, "{name}");
 		assert_eq!(
 			&values[..4],
-			counted,
+			&counted[..4],
 			"{name}: the injected library against the global allocator"
 		);
+		if matches!(name, "vec" | "string" | "grown") {
+			assert_eq!(
+				row(name)["alloc_profile"]["head"]["realloc_moved_count"],
+				counted[4],
+				"{name}"
+			);
+		}
 	}
 	assert_eq!(allocs(&side("grown")).0[4], 64 * 8);
 	assert_eq!(allocs(&side("dropped")).0[4], 4096);
