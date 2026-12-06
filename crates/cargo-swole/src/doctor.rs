@@ -625,19 +625,19 @@ fn test() -> Result<[Check; 2], String> {
 				format!("{} cannot set up the test namespaces: {why}", helper.display()),
 			)
 			.fix(userns(&helper))
-			.fix([opt_out]),
+			.fix([opt_out.clone()]),
 		Err((Step::Mounts, why)) => sandbox
 			.found(
 				State::Unsupported,
 				format!("cannot make the test filesystem read-only outside TMPDIR: {why}"),
 			)
-			.fix([opt_out]),
+			.fix([opt_out.clone()]),
 		Err((Step::Landlock, why)) => sandbox
 			.found(
 				State::Unsupported,
 				format!("cannot restrict the test filesystem with Landlock ABI 2: {why}"),
 			)
-			.fix([opt_out]),
+			.fix([opt_out.clone()]),
 	};
 	let uring = match crate::test::cache::io_uring() {
 		Ok(true) => uring.found(State::Available, "a sandboxed test may set up an io_uring"),
@@ -653,7 +653,12 @@ fn test() -> Result<[Check; 2], String> {
 			State::Unsupported,
 			"io_uring_setup fails in a user namespace, as under a seccomp filter or a kernel without io_uring",
 		),
-		Err(why) => uring.found(State::Indeterminate, why),
+		// This executable probes io_uring in a user namespace of its own, which its confinement may
+		// refuse though the batch helper's allows one, as when only `cargo-swole` holds a profile.
+		Err(why) => uring
+			.found(State::Indeterminate, why)
+			.fix(userns(&helper))
+			.fix([opt_out]),
 	};
 	Ok([sandbox, uring])
 }
