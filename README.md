@@ -196,9 +196,9 @@ on a debug build's loop of 20 million loads and stores.
 Callgrind is the simulator today. A QEMU TCG plugin and a DynamoRIO client do not beat it by
 enough, and both would count at addresses the host kernel picks, so their misses would stop
 repeating across hosts. A prototype built-in x86_64 translator counted moq's, rind's, and swole's
-benchmarks 5 to 14 times faster, heap included in the same pass, and repeated exactly across runs
-and hosts, but it does not yet run threads, deliver signals, or attribute costs to callers and
-lines. [docs/sim-backends.md](https://github.com/kixel-ai/swole/blob/main/docs/sim-backends.md)
+benchmarks 5 to 14 times faster, basic heap totals included in the same pass, and repeated
+exactly across runs and hosts, but it does not yet run threads, deliver signals, or attribute
+costs to callers and lines. [docs/sim-backends.md](https://github.com/kixel-ai/swole/blob/main/docs/sim-backends.md)
 records the numbers.
 
 ### Hot functions

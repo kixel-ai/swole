@@ -6,8 +6,8 @@ per-function attribution:
 
 - **SwoleSim, a built-in x86_64 translator (2026-12-06): go.** A 2.5K-line prototype counted every
   measured benchmark process 5 to 14 times faster than Callgrind, and 10 to 29 times faster than
-  the Callgrind and Valgrind heap passes `sim` runs today, with byte-identical results across fresh
-  runs, ASLR, and an Intel and an AMD host. What it does not do yet is listed under
+  the Callgrind and Valgrind heap passes `sim` runs today (for the heap totals it tracked), with
+  byte-identical results across fresh runs, ASLR, and an Intel and an AMD host. What it does not do yet is listed under
   [production risks](#production-risks).
 - **QEMU TCG and DynamoRIO (2026-11-29): no-go.** Neither reaches 3 times Callgrind's speed on the
   processes `sim` runs, and both count at addresses the host kernel picks.
@@ -18,24 +18,25 @@ per-function attribution:
 below before it does.
 
 - **Speed.** Counting alone, the prototype ran moq's, rind's, and swole's benchmark processes 5.1
-  to 13.6 times faster than Callgrind. Counting and heap tracking together, which takes `sim` a
-  Callgrind pass plus a Valgrind `--tool=none` pass, ran 9.9 to 29.2 times faster than those two
-  passes. Instrumented throughout, `bzip2 -9` ran 2.9 times faster, its time mostly in the cache
+  to 13.6 times faster than Callgrind. Counting plus allocation count, bytes, and peak, which takes
+  `sim` a Callgrind pass plus a Valgrind `--tool=none` pass, ran 9.9 to 29.2 times faster than
+  those two passes. Instrumented throughout, `bzip2 -9` ran 2.9 times faster, its time mostly in the cache
   simulator.
-- **Repeatability.** Every measured benchmark repeated byte-identical (all 13 events, the heap
-  counts, and each function's costs) across three fresh runs, with ASLR on and off, and across an
-  Intel Arrow Lake and an AMD Zen 3 host presented the same CPUID. That includes rind's rustls
-  benchmarks with aws-lc's jitter entropy and `RDRAND` left on, which make stock Callgrind's counts
-  [drift](/quest/m0/sim-rustls-repeatability.md).
+- **Repeatability.** Each of the 8 benchmarks compared repeated byte-identical (all 13 events, the
+  heap counts, and each function's costs) across three fresh runs, with ASLR on and off, and across
+  an Intel Arrow Lake and an AMD Zen 3 host presented the same CPUID and running the same Nix-store
+  libc. That includes rind's rustls benchmarks with aws-lc's jitter entropy on, which makes stock
+  Callgrind's counts [drift](/quest/m0/sim-rustls-repeatability.md); `RDRAND` was hidden from the
+  guest's CPUID, so aws-lc skipped it.
 - **Why it wins where QEMU and DynamoRIO did not.** It copies guest code through nearly unchanged,
   instruments only between `START_INSTRUMENTATION` and `STOP_INSTRUMENTATION`, places every guest
   mapping itself, and answers every input that varies (`cpuid`, `rdtsc`, `rdrand`, clocks,
   `getrandom`) in the translator instead of in a preload.
 - **What it costs.** About 2,500 lines of Rust on `iced-x86` and `object`, against today's Valgrind
-  pin, its preload, launch padding, and the `ud2` patching
-  [#232](https://github.com/kixel-ai/swole/pull/232) adds. A production backend still needs
-  threads, signals, per-call and per-line attribution, and allocation sites, which the prototype
-  does not have.
+  pin, its preload, launch padding, and the `ud2` patching planned in
+  [#232](https://github.com/kixel-ai/swole/pull/232). A production backend still needs threads,
+  signals, per-call and per-line attribution, allocation sites, and heap tracking across setup,
+  which the prototype does not have.
 
 ### The prototype
 
@@ -54,8 +55,8 @@ the call's allocations, and each function's self costs.
   stays the guest's. There are two caches, uninstrumented and instrumented, and Callgrind's client
   requests (`xchg rbx, rbx`) switch between them, so setup runs at near-native speed.
 - **Pinned inputs.** `cpuid` returns the host's leaves with `RDRAND` and `RDSEED` hidden and the
-  per-core leaves (caches, topology, hybrid core type, the same list swole's fingerprint leaves out)
-  zeroed, so a hybrid host's P- and E-cores present the same CPUID; `--cpuid` presents another
+  per-core leaves (caches, topology, hybrid core type, the same list swole's native-listing key
+  leaves out) zeroed, so a hybrid host's P- and E-cores present the same CPUID; `--cpuid` presents another
   host's. `rdtsc` and `rdtscp` read a seeded counter that advances by 1 to 4096 per read, `rdrand`
   and `rdseed` a seeded stream, and `getrandom`, the clocks, `getpid`, and `sched_getaffinity`
   return pinned values. `rseq` is refused, signal handlers are recorded but never installed, and
@@ -65,9 +66,9 @@ the call's allocations, and each function's self costs.
   with Cachegrind's LRU caches (I1 and D1 32 KiB 8-way, LL 8 MiB 16-way) and a gshare predictor
   with a 512-entry BTB. What a block counts the same on every execution (Ir, Dr, Dw, Bc, Bi) is its
   static count times its executions.
-- **Heap.** libc's `malloc`, `calloc`, `realloc`, `free`, `posix_memalign`, `aligned_alloc`, and
-  `memalign` exit to the translator on entry and return through it, so allocations are counted in
-  the same pass, with nothing loaded into the guest.
+- **Heap.** Inside the bracket, libc's `malloc`, `calloc`, `realloc`, `free`, `posix_memalign`,
+  `aligned_alloc`, and `memalign` exit to the translator on entry and return through it, so
+  allocations are counted in the same pass, with nothing loaded into the guest.
 - **Symbols.** Each object's ELF symbol table, read lazily for the functions a dump costs, as
   Callgrind's `fn=` names them.
 
@@ -85,14 +86,15 @@ the call's allocations, and each function's self costs.
   - moq's `moq-json` `codec` benchmarks (moq `13e3ad8a2b`, CodSpeed's crates, built with
     `--cfg=codspeed`);
   - swole's fixture `sized[4000]`;
-  - rind's `rustls` full handshakes (rind `43d7717`), with aws-lc's jitter entropy and the host's
-    `RDRAND` on, as rind builds them outside `sim`;
+  - rind's `rustls` full handshakes (rind `43d7717`), built as outside `sim`, with aws-lc's jitter
+    entropy on and `RDRAND` advertised by the host (the prototype hides it from the guest);
   - `bzip2 -9` on 2 MB, instrumented throughout (`--instr-atstart=yes`) and never instrumented.
 
 ### Speed
 
 Milliseconds. "Callgrind + Nulgrind" adds the two passes' minimums, which is what `sim` pays per
-uncached benchmark today. SwoleSim counts and tracks the heap in one pass.
+uncached benchmark today. SwoleSim counts and tracks the heap in one pass. The ratios come from
+the unrounded minimums, so a few differ from the rounded columns in the last digit.
 
 | process | native | Nulgrind | Callgrind | Callgrind + Nulgrind | SwoleSim | vs Callgrind | vs both passes |
 |---|---|---|---|---|---|---|---|
@@ -131,13 +133,17 @@ backend would still restart every existing `sim` series.
   iteration, which is consistent with `bzip2`'s 0.13% fewer Ir (775.49M against 776.50M).
 - **rind** is not comparable: Valgrind's CPUID hides ADX and other features the host has, so
   aws-lc runs other code under Callgrind. Stock Callgrind's own `key[ml-dsa-44/rind]` Ir moved between 3.04M and
-  3.78M across 8 runs, the drift [#232](https://github.com/kixel-ai/swole/pull/232) fixes.
+  3.78M across 8 runs, the drift [#232](https://github.com/kixel-ai/swole/pull/232) sets out to
+  fix.
 
 ### Heap in the same pass
 
 On rind's `key[ml-dsa-44/rind]`, the hooks counted 233 allocations of 214,836 bytes with a peak
 of 66,206 live, exactly what swole's own `heap.so` interposer reports for the same benchmark run
-natively. Loading that interposer under the translator instead raised the benchmark's Ir to
+natively. Only those totals were compared: the hooks start at the bracket, so a measured call
+that frees an allocation from setup (the fixture's `dropped`) would lose `sim`'s `retained_bytes`
+and `setup_bytes`. Tracking every allocation from the process's start is a production
+requirement. Loading that interposer under the translator instead raised the benchmark's Ir to
 2.32M, which is why `sim` runs its heap pass separately under Valgrind and SwoleSim need not.
 
 ### Repeatability
@@ -147,10 +153,10 @@ Each comparison below hashed the full dump of every row: the fixture, moq's `bou
 
 | comparison | result |
 |---|---|
-| 3 fresh runs | all 8 byte-identical, rind included, with no entropy or `RDRAND` workaround |
+| 3 fresh runs | all 8 byte-identical, rind included, with jitter entropy on and guest `RDRAND` hidden |
 | ASLR on against `setarch -R` | all 8 byte-identical |
 | P-core against E-core of the hybrid host | the same guest CPUID, so the same counts |
-| Intel host against Zen 3 host, both presented the Zen 3 CPUID | all 8 byte-identical |
+| Intel host against Zen 3 host, both presented the Zen 3 CPUID, with the same Nix-store libc and binaries | all 8 byte-identical |
 | Intel host against Zen 3 host, each its own CPUID | fixture and moq `bounded[10000]` identical; the rest differ, as their code picks kernels by CPUID, and the CPUID fingerprint differs |
 | byte-identical fixture binaries in two checkouts of different path lengths | identical |
 | moq built in two checkouts of different path lengths | Ir identical; D1mr 42,357 against 49,589 |
@@ -172,8 +178,15 @@ What the prototype leaves out, each failing loud today unless noted.
 
 - **Threads (`clone`).** No guest threads. `sim` runs multithreaded benchmarks today; the fixture's
   `handed` stops under the prototype, since the guest sees one CPU. A production backend needs one
-  translated context per guest thread and a deterministic scheduler, as Valgrind's serializing
-  lock gives today.
+  translated context per guest thread. Valgrind runs one thread at a time in an order that can vary,
+  so `sim` resamples threaded benchmarks and labels them; a deterministic scheduler is needed only to
+  report them as exact.
+- **Absolute scratch state.** The translator's state sits at fixed addresses below 2 GiB, which a
+  non-PIE executable, a guest `MAP_FIXED` or `MAP_32BIT` mapping could collide with (the prototype
+  loads PIE only), and which one thread at a time can use. Per-thread state needs a segment base or
+  a per-thread region.
+- **Heap across setup.** Allocation hooks run only inside the bracket, so frees of setup allocations
+  are lost; `sim`'s `retained_bytes` and `setup_bytes` need them tracked from the start.
 - **Signals and `rt_sigreturn`.** Handlers are recorded and never delivered, which is enough for
   the measured benchmarks but not for `SIGSEGV`-driven guard pages, timers, or a benchmark that
   raises a signal. Delivery needs a signal frame built at a translated block boundary.
@@ -191,7 +204,8 @@ What the prototype leaves out, each failing loud today unless noted.
   need a shadow call stack in the simulator, which the trace's block entries already allow; lines
   need DWARF lookups (`addr2line`) for the executed PCs at dump time. Neither was measured.
 - **Self-modifying and JIT code** is noticed only through `munmap` and `mprotect`.
-- **Pass-through syscalls** (`uname`, file reads) stay host-dependent, as they are under Valgrind.
+- **Pass-through syscalls** (`uname`, file reads) and the libraries the guest loads stay
+  host-dependent, as under Valgrind, so they must stay in the fingerprint or be pinned.
 - **The code cache is writable and executable**, and translation runs single-threaded.
 - **Guest CPUID hides caches.** With the per-core leaves zeroed, glibc picks its default memcpy
   thresholds instead of the host's. Synthesizing those leaves from the simulated geometry would
@@ -202,17 +216,17 @@ What the prototype leaves out, each failing loud today unless noted.
 | criterion | Callgrind (today) | SwoleSim prototype |
 |---|---|---|
 | Speed on benchmark processes, counting | 1 | 5.1 to 13.6× measured |
-| Speed, counting and heap | 1 (two Valgrind passes) | 9.9 to 29.2× measured |
+| Speed, counting and heap totals | 1 (two Valgrind passes) | 9.9 to 29.2× measured |
 | Speed, instrumented throughout | 1 | 2.9× measured |
-| Exact across fresh runs | not for rind until [#232](https://github.com/kixel-ai/swole/pull/232) | yes, rind included |
+| Exact across fresh runs | not for rind; [#232](https://github.com/kixel-ai/swole/pull/232) is the planned fix | yes for the 8 rows, rind included |
 | Exact across ASLR and kernels | yes; Valgrind places the program | yes; the translator places the program |
-| Exact across hosts | with a matching fingerprint | with the same presented CPUID, by design, across vendors |
+| Exact across hosts | with a matching fingerprint | measured for the 8 rows across vendors with the same presented CPUID and libc; the rest of the fingerprint still applies |
 | Host ISA | Valgrind's CPUID, without ADX and other host features | the host's, so rind's real kernels |
 | Cache and branch simulation | built in | Cachegrind's caches; its own predictor |
 | Per-function self cost | yes | yes, from ELF symbols |
 | Callers, lines, allocation sites | yes | not built |
 | Threads, signals, exec | yes | not built |
-| Maintenance | stock Valgrind, pinned; preload, padding, and `ud2` patching around it | about 2,500 lines of Rust in `cargo-swole`; no C, no GPL |
+| Maintenance | stock Valgrind, pinned; preload and padding around it, and `ud2` patching planned | about 2,500 lines of Rust in `cargo-swole`; no C, no GPL |
 
 ### Reproduce
 
@@ -222,8 +236,7 @@ Its README lists how each workload was built.
 
 ## QEMU TCG and DynamoRIO (2026-11-29)
 
-
-`sim` counts under stock Valgrind Callgrind. A measured spike (2026-11-29) asked whether a QEMU
+A measured spike (2026-11-29) asked whether a QEMU
 TCG plugin or a DynamoRIO client could replace it at 3 to 8 times the speed while keeping exact
 repeatability, the cache and branch simulation, and per-function attribution. **Verdict: no-go
 for both.** Neither reaches 3 times on the processes `sim` actually runs, and both would give up
