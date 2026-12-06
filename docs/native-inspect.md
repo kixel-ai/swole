@@ -208,16 +208,114 @@ second is what profile.rs already takes.
 - **Fail** when there is no precise PMU, and never fall back to non-precise `cycles`.
 - **Before AMD ships:** repeated latency-weighted runs to set the sample count, and a check
   of whether the weights are fit to show as cycle shares or only as a latency diagnostic.
-- **Open question for what already ships:** `bench`'s hot-function table takes the same
-  unweighted AMD `cycles:pp` samples. Dispatch sampling could move a stall's samples to the
-  function whose ops dispatch next, as when a callee follows a stalled load. The spike measured
-  function shares only for stability, never against ground truth across a call
-  ([#196](https://github.com/kixel-ai/swole/issues/196)).
+- **Shipped AMD profiles:** the [cross-function audit](#cross-function-attribution-in-bench)
+  found that `bench`'s unweighted IBS samples can credit a cheap function with most of the
+  sample share during a stall in a neighboring function.
 - **Tracked in:** [#210](https://github.com/kixel-ai/swole/issues/210) (Intel PEBS, refusing AMD)
   and [#211](https://github.com/kixel-ai/swole/issues/211) (AMD IBS, latency-weighted).
 - **Leave out:** miss-event views until a consumer needs them. On Intel they would be cheap
   through the generic events, while on AMD they need IBS decoding plus a per-family table for
   the data source.
+
+## Cross-function attribution in bench
+
+On a Ryzen 9 9950X (Zen 5), the hot-function table credited about 87% of sampled cycles to
+the cheap caller and its inlined work while its callee spent the time chasing a pointer in DRAM.
+The table showed 74.29% for `cheap_caller`, 12.82% for its inlined `cheap` adds, and 12.34%
+for the callee's inlined `chase` load, from 5,048 samples. This was a standalone
+`swole bench --report` run of the same loop body, wrapped in a harness benchmark with the
+allocation and warmup in setup.
+
+The [standalone fixture](amd-ibs-boundary.rs) keeps a serial pointer chase and eight cheap
+register adds in separate `#[inline(never)]` functions. In one orientation, the caller loads
+and then calls the add function. In the other orientation, the caller calls the load function
+and then adds. Disassembly confirmed both calls, the single chase load, and the same eight
+adds per iteration. Each orientation runs the same loop over a 256 MiB DRAM chain and a
+16 KiB L1 control. The cheap adds form their own dependency chain.
+
+Ranges are from three recordings per configuration. Shares are for the function containing
+the load, with out-of-function samples included in the denominator.
+
+| Chase location and working set | Zen 5 IBS sample share | Zen 5 tag-to-complete share | Zen 5 wall ns per step | Zen 5 cycles per step | Arrow Lake PEBS sample share |
+|---|---:|---:|---:|---:|---:|
+| Caller, DRAM | 43.5–62.1% | 98.5–99.8% | 102.6–122.8 | 458–655 | 99.0–99.2% |
+| Callee, DRAM | 12.5–12.7% | 99.5–99.7% | 102.4–108.6 | 449–610 | 98.8–99.3% |
+| Caller, L1 | 48.0–49.7% | 6.5–7.0% | 1.40–1.44 | 8.00 | 47.0–48.6% |
+| Callee, L1 | 12.1–14.0% | 4.2–9.7% | 1.40–1.47 | 8.00–8.26 | 25.3–26.3% |
+
+The cycle cost rose by more than 50 times when the same chase left L1. Retired instructions
+stayed at 15 per step with the load in the caller and 14 with the load in the callee. Every
+sampled chase load in the Zen 5 DRAM runs had its IBS L1D miss bit set, and 95.9–99.4%
+reported DRAM as the data source. Intel PEBS put
+98.4–99.3% of the DRAM runs' samples on the chase load itself. The cheap function still
+received 37.5–56.2% of the unweighted Zen 5 samples with the load in the caller and 86.6–87.1%
+with the load in the callee.
+
+Tag-to-complete weighting localized both chase stalls. Each weight includes time waiting for
+operands, and ops in flight can accumulate that time together. The weights should therefore
+be read as sampled latency. The chase result gives evidence for that diagnostic on this
+workload. The L1 control has different weighted shares from PEBS, and the dependent divide
+in the [earlier spike](#skid-on-tight-loops-and-inlined-rust) spread its weight over dependent
+instructions.
+
+### Audit setup
+
+- On Zen 5, perf 7.3.7 recorded `cycles:pp -R` at the shipped period of 250,007 on CPU 2,
+  with paranoid −1. The fixed period made sample-count shares equivalent to the table's
+  period-weighted shares. Each recording held 9,528–13,277 samples. For the latency
+  comparison, subtract `IbsOpData[15:0]` (completion to retirement) from
+  `IbsOpData[31:16]` (tag to retirement) and sum by function. Samples without a matching raw
+  IP or nonnegative latency remained in the count comparison. These accounted for at most
+  0.33% of any synthetic recording.
+- On a Core Ultra 7 270K Plus, perf 7.0.14 recorded `cpu_core/cycles/pp` on P-core 2. The
+  initial runs throttled at the shipped period under this host's 1,000 Hz limit. The table
+  uses the runs at 8,000,009 cycles, with double the iterations and 406–834 samples per run.
+  These and the Zen 5 recordings in the table had zero loss or throttle records.
+- Perf control FIFOs on both hosts enabled sampling after setup and a full warmup traversal
+  and disabled it after the loop. A separate `perf stat` pass over the same window
+  measured wall time and grouped user cycles and instructions, with 100% counter running
+  time. On Intel, both events were bound to `cpu_core`. On Zen 5, the event group was
+  `{cycles:u,instructions:u}`.
+
+To reproduce the Zen 5 caller run, use Rust 1.98.1 and a core allowed to sample IBS.
+Use `callee` for the reverse orientation and `256 400000000` for either L1 control.
+
+```sh
+rustc -C opt-level=3 -C debuginfo=1 -C relocation-model=static -o boundary docs/amd-ibs-boundary.rs
+mkfifo ctl ack
+perf record -e cycles:pp -R -c 250007 -D -1 --control=fifo:ctl,ack -- \
+  taskset -c 2 ./boundary caller 4194304 5000000 ctl ack
+```
+
+Find the function boundaries with `nm -S boundary` and inspect the call and load with
+`objdump -d boundary`. Use `perf script -F ip,sym,period` for the sample counts and
+`perf report -D` for the raw IBS records. For the counter control, run
+`perf stat -e '{cycles:u,instructions:u}'` with the same delay, control FIFOs and workload.
+
+### Consumer rows
+
+Three Zen 5 recordings per row used the same IBS event and period. For these recordings,
+perf followed the process from launch and grouped samples by ELF symbol. The rind rows used
+150,000 calls through swole's timed protocol (about 0.9 s). The moq row used Criterion's
+one-second profile mode and a benchmark binary built with symbols.
+
+| Consumer row | Top ELF symbol | IBS sample share | Tag-to-complete share | Function TVD |
+|---|---|---:|---:|---:|
+| rind SHA-256 16 KiB, rind | `sha256_compress_blocks_shaext` | 98.4–98.5% | 98.6–99.5% | 0.004–0.011 |
+| rind SHA-256 16 KiB, RustCrypto | `sha2::sha256::x86_sha::compress` | 99.3–99.5% | 99.7% | 0.003–0.004 |
+| moq Lite-07 video varint decode | `moq_net::fuzz::LiteSample::decode` | 98.2–98.3% | 97.5–98.1% | 0.002–0.008 |
+
+The two ways of counting agreed on the top symbol and moved its share by at most 1.1
+percentage points. Each of these rows spends almost all of its samples in one symbol.
+The call-boundary audit shows how much the distributions can differ when work and stalls
+fall in different functions.
+
+The rind `sha2` release artifact had SHA-256
+`b094c607e3e5ccf57528a47a78ae438bc95cf57711585a9df70f4a1ce9f8bd07`. The moq binary was
+the `moq-net` `varint` benchmark at
+[`5370d20287`](https://github.com/moq-dev/moq/commit/5370d202872e90291a442218f10b72ea8bcf9b28),
+built with the `fuzz` feature and `-Cstrip=none -Cdebuginfo=1`, and run with
+`--bench --exact --profile-time 1 lite_varint/decode/Video/moq-lite-07`.
 
 ## Reproduce
 

@@ -886,9 +886,12 @@ compares each side's sampled CPU cycles by function: a threaded benchmark can fi
 more cycles, so the functions it names are where its cycles moved, not always its time. On the CPUs its times took, it runs each side once more, in a
 timed process of its own, over a quarter second of calls, sampling `cycles:pp`: precise cycles,
 which the kernel takes with AMD's IBS op or Intel's PEBS, every 250,007 cycles, some 20,000
-times a second. Intel's samples land on the instruction its cycles end on; AMD's land on the op
-IBS tagged as it dispatched, which tracks the op mix more than where a stall's cycles go
-([#196](https://github.com/kixel-ai/swole/issues/196)). It samples each of those CPUs
+times a second. Intel's samples land on the instruction its cycles end on. AMD's land on the op
+IBS tagged at dispatch. This follows the op mix across calls: a cheap caller received about 87%
+of the samples while a DRAM load in its callee dominated the runtime.
+[AMD attribution audit](docs/native-inspect.md#cross-function-attribution-in-bench)
+
+swole samples each of those CPUs
 whole and keeps the process's samples alone, since an event each thread inherited would start its
 period afresh with every thread and miss a worker that lives shorter than one. The harness starts
 the sampling as its clock starts and stops it as the clock stops, so setup, steps, and inputs
