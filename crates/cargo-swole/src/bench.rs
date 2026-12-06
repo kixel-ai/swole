@@ -1024,9 +1024,15 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 	let mut pairs = Vec::new();
 	let (mut faults, mut cycles) = ((u64::MAX, 0), (u64::MAX, 0));
 	let (mut user, mut system) = ((u64::MAX, 0), (u64::MAX, 0));
+	let (mut minor, mut major) = ((u64::MAX, 0), (u64::MAX, 0));
 	for sample in samples {
 		let used = sample.usage?;
 		total.add(&used);
+		for (range, count) in [(&mut minor, used.minor_faults), (&mut major, used.major_faults)] {
+			if let Some(count) = count {
+				*range = (range.0.min(count), range.1.max(count));
+			}
+		}
 		if let Some((f, c)) = used.windows {
 			faults = (faults.0.min(f), faults.1.max(f));
 			cycles = (cycles.0.min(c), cycles.1.max(c));
@@ -1060,6 +1066,8 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 			"process cycles" => ends(cycles),
 			"user time" => ends(user),
 			"system time" => ends(system),
+			"minor faults" => ends(minor),
+			"major faults" => ends(major),
 			_ => continue,
 		};
 		// Held to the total's own mean, which the samples left out pull below their least.

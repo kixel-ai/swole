@@ -571,17 +571,31 @@ fn mpki<'a>(single: &Single<'a>, names: &[&str]) -> Option<&'a Measure> {
 	if !single.cold {
 		return Some(measure);
 	}
-	let instructions = named(single.measures, &["instructions", "instructions:u"])?;
-	// The medians' product, as the misses' own bounds are not at hand.
-	(measure.value * instructions.value / 1000.0 >= flag::COLD_MISSES).then_some(measure)
+	// The misses the ratio divides, the least a sample took: each event's least, summed.
+	let native = NATIVE
+		.iter()
+		.find(|(_, name)| format!("{name}:u") == measure.name)
+		.and_then(|(event, _)| find(single.measures, &format!("{event}:u")));
+	let simulated = SIMULATED
+		.iter()
+		.find(|(_, name)| *name == measure.name)
+		.and_then(|(events, _)| sum(single.measures, events));
+	native
+		.or(simulated)
+		.is_some_and(|misses| misses.least >= flag::COLD_MISSES)
+		.then_some(measure)
 }
 
-/// The kernel's share of `single`'s call: of its CPU time where a run timed it, whose samples split
-/// it as the kernel charged it, else of its instructions, unless inherited counters counted them,
+/// The kernel's share of `single`'s call past its threshold, the strongest of its CPU time's, which
+/// covers a sample's setup too, and its instructions', unless inherited counters counted them,
 /// which add the kernel's own work to start and stop counting each thread.
-fn kernel<'a>(single: &Single<'a>) -> Option<&'a Measure> {
-	named(single.measures, &["kernel time share"])
-		.or_else(|| named(single.measures, &["kernel instruction share"]).filter(|_| !single.inherited))
+fn kernel(single: &Single<'_>) -> Option<(Evidence, f64)> {
+	let instructions = named(single.measures, &["kernel instruction share"]).filter(|_| !single.inherited);
+	[named(single.measures, &["kernel time share"]), instructions]
+		.into_iter()
+		.flatten()
+		.filter_map(|share| past(share, flag::KERNEL, true))
+		.max_by(|(_, a), (_, b)| a.total_cmp(b))
 }
 
 /// The first of `names` among `measures`, by any unit.
@@ -777,11 +791,9 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 	out.extend(flagged("branch-misses", branches, &|shown| {
 		format!("mispredicted branches ({shown}): make the hot branches predictable or branchless")
 	}));
-	out.extend(flagged(
-		"kernel",
-		kernel(single).and_then(|share| past(share, flag::KERNEL, true)),
-		&|shown| format!("the kernel runs much of the call ({shown}): batch or avoid its syscalls and faults"),
-	));
+	out.extend(flagged("kernel", kernel(single), &|shown| {
+		format!("the kernel runs much of the call ({shown}): batch or avoid its syscalls and faults")
+	}));
 	if let Some((evidence, impact)) = named(measures, &["CPUs busy"]).and_then(|busy| past(busy, flag::BUSY, false)) {
 		let wait = waited(measures);
 		let (kind, why) = match &wait {
@@ -1309,12 +1321,19 @@ mod tests {
 
 	#[test]
 	fn a_single_cold_call_flags_misses_only_past_a_floor() {
-		let call = |instructions: f64, mpki: f64, rate: f64| {
+		// A call's ratios past each threshold, from `misses` of each kind, the least a sample took
+		// `least`, split across the events each ratio sums.
+		let call = |misses: f64, least: f64| {
+			let half = |name: &str| sampled(name, misses / 2.0, (least / 2.0, misses / 2.0), "events");
 			vec![
-				Measure::new("instructions", instructions, "instructions"),
-				Measure::new("LL MPKI", mpki, "MPKI"),
-				Measure::new("branch MPKI", mpki, "MPKI"),
-				Measure::new("branch miss rate", rate, "%"),
+				Measure::new("LL MPKI", 10.0, "MPKI"),
+				Measure::new("branch MPKI", 10.0, "MPKI"),
+				Measure::new("branch miss rate", 20.0, "%"),
+				half("LL read misses"),
+				half("LL write misses"),
+				Measure::new("LL instruction misses", 0.0, "events"),
+				half("conditional mispredicts"),
+				half("indirect mispredicts"),
 			]
 		};
 		let cold = |measures: &[Measure]| {
@@ -1328,13 +1347,21 @@ mod tests {
 			.collect::<Vec<_>>()
 		};
 		// A short call's first touches: past each threshold, but some thousand misses.
-		let short = call(100_000.0, 10.0, 20.0);
+		let short = call(1000.0, 1000.0);
 		assert_eq!(kinds(&short), ["ll-misses", "branch-misses"]);
 		assert!(cold(&short).is_empty());
-		// Ten thousand misses or more flag however cold.
-		assert_eq!(cold(&call(1_000_000.0, 10.0, 20.0)), ["ll-misses", "branch-misses"]);
-		// Without instructions to count the misses by, a cold call flags none.
-		assert!(cold(&short[1..]).is_empty());
+		// Ten thousand misses or more in every sample flag however cold.
+		assert_eq!(cold(&call(12_000.0, 10_000.0)), ["ll-misses", "branch-misses"]);
+		assert!(cold(&call(12_000.0, 8_000.0)).is_empty());
+		// Without the misses the ratio divides, a cold call flags none.
+		assert!(cold(&short[..3]).is_empty());
+		// A native ratio's own event, in its ring.
+		let native = [
+			Measure::new("LLC MPKI:u", 5.0, "MPKI"),
+			Measure::new("LLC-load-misses:u", 20_000.0, "events"),
+		];
+		assert_eq!(cold(&native), ["ll-misses"]);
+		assert!(cold(&native[..1]).is_empty());
 		// Nor a low IPC, which a short cold call's first touches give it.
 		let stalled = |instructions: f64| {
 			vec![
@@ -1355,20 +1382,24 @@ mod tests {
 		assert!(kinds(&[sampled("CPUs busy", 0.5, (0.3, 0.95), "CPUs")]).is_empty());
 		assert_eq!(kinds(&[sampled("CPUs busy", 0.5, (0.3, 0.8), "CPUs")]), ["off-cpu"]);
 		assert!(kinds(&[sampled("major faults", 1.0, (0.0, 2.0), "faults")]).is_empty());
-		// The kernel's share of the time first, and of the instructions only where no inherited
-		// counter added its own work to them.
+		// The kernel's strongest share past its threshold, of the instructions only where no
+		// inherited counter added its own work to them.
 		let shares = [
 			Measure::new("kernel instruction share", 30.0, "%"),
 			Measure::new("kernel time share", 10.0, "%"),
 		];
-		assert!(kinds(&shares).is_empty());
-		assert_eq!(kinds(&shares[..1]), ["kernel"]);
-		let inherited = findings(&Single {
-			measures: &shares[..1],
-			inherited: true,
-			..Single::default()
-		});
-		assert!(inherited.is_empty(), "{inherited:?}");
+		let cited = |inherited: bool| {
+			findings(&Single {
+				measures: &shares,
+				inherited,
+				..Single::default()
+			})
+			.into_iter()
+			.map(|finding| finding.evidence[0].measure.name.clone())
+			.collect::<Vec<_>>()
+		};
+		assert_eq!(cited(false), ["kernel instruction share"]);
+		assert!(cited(true).is_empty());
 		// The impact is the bound nearest the threshold over it.
 		let found = findings(&Single {
 			measures: &[sampled("LLC MPKI:u", 3.0, (2.0, 5.0), "MPKI")],

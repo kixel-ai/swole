@@ -1218,15 +1218,16 @@ is past: its least above a threshold, its most below one.
 | `ll-misses`, `l1d-misses`, `l1i-misses` | last-level MPKI above 1, L1 data above 20, L1 instruction above 5 |
 | `hot-code-bloat` | under `sim`, `l1i-misses` with one function holding half or more of the I1 misses, which it names |
 | `branch-misses` | a branch miss rate above 5%, or branch MPKI above 5 |
-| `kernel` | the kernel's share of the CPU time, or where no run timed it, of the instructions, unless inherited counters counted them, above 20% |
+| `kernel` | the kernel's share of a sample's CPU time, or of the instructions unless inherited counters counted them, above 20% |
 | `off-cpu` | `CPUs busy` below 0.9, as `lock-contention`, `futex-wait`, `blocked`, or `runnable` where a trace names the wait |
 | `low-ipc` | `IPC:u` below 1, as the dominant top-down share where the PMU counts one: `memory-bound`, `core-bound`, `backend-bound`, `branch-mispredicts`, `machine-clears`, `bad-speculation`, `fetch-latency`, `fetch-bandwidth`, or `frontend-bound` |
 | `quadratic-scaling` | a sweep fit as `O(n²)`, on its largest size, always `high` |
 
 `sim` and `quick` count one call after one warm-up, whose cold caches and predictors put a short
 call past every MPKI threshold, so there an MPKI or branch miss rate flags only once the call took
-10,000 misses or more, and a low IPC only once it ran 10,000,000 instructions. A fault's count
-covers a sample's setup beside its calls, so its finding names either. A call's `retained_bytes` flags nothing: the harness drops a returned value
+10,000 misses or more in every sample, and a low IPC only once it ran 10,000,000 instructions. A fault's count
+covers a sample's setup beside its calls, so its finding names either, and `bench` reports each
+fault count with the least and most a sample took a call. A call's `retained_bytes` flags nothing: the harness drops a returned value
 after the call, and a dropped input frees memory, so only growth across calls would show a leak.
 A comparison names causes instead, and writes no `findings`.
 
