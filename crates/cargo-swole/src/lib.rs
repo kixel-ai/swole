@@ -121,7 +121,7 @@ inspect runs one benchmark under Valgrind (Linux, with objdump) and prints its h
 lines and functions, each function's code size, and annotated disassembly, or with <base> what
 changed from it. <benchmark> is a name, or any part of one that names only one. With --native,
 it instead samples a second of the benchmark's calls on this host with precise cycles (Intel
-PEBS; AMD is refused for now) and prints each function's, line's, and instruction's share,
+PEBS alone; AMD is refused for now) and prints each function's, line's, and instruction's share,
 which can move with load; it takes no <base>.
 
 bisect finds the first commit on <bad>'s first-parent history after <good> that counts as <bad>

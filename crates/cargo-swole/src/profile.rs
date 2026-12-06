@@ -346,11 +346,13 @@ impl Object {
 		if let Ok(mut frames) = self.loader.find_frames(probe) {
 			let mut outermost = None;
 			while let Ok(Some(frame)) = frames.next() {
-				let Some(name) = frame.function.as_ref().and_then(|name| name.raw_name().ok()) else {
-					continue;
-				};
 				let location = frame.location.as_ref();
 				let line = location.and_then(|location| Some((location.file?.to_owned(), u64::from(location.line?))));
+				// A line table's row with no function around it, as assembly has, still says where it is.
+				let Some(name) = frame.function.as_ref().and_then(|name| name.raw_name().ok()) else {
+					found.line = found.line.or(line);
+					continue;
+				};
 				if !location.and_then(|location| location.file).is_some_and(standard) {
 					found.function = Some(demangle(&name));
 					found.line = line;

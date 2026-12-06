@@ -42,7 +42,7 @@ Use a runner and harness from the same release: the runner refuses a harness who
 version differs from its own, and `cargo install --locked cargo-swole@<version>` pins one. A Git
 or Nix build of a revision pairs with the harness at that same revision, since two revisions
 sharing a version pass the check. Outside Nix, put Valgrind 3.20 or later on `PATH`
-for `sim` and `inspect`, and `objdump` for `inspect`.
+for `sim` and `inspect` (but not `inspect --native`), and `objdump` for `inspect`.
 
 The commands below show usage with swole harness targets. CodSpeed targets execute their
 benchmarks during discovery, including `swole list`. Run `swole --help` for the installed
@@ -1230,7 +1230,7 @@ fits alone). Unlike the table, it keeps the sweeps that held, and those only one
 
 ## Inspect
 
-`swole inspect <benchmark> [<base>] [-- <cargo bench args>]` says where one benchmark's simulated
+`swole inspect [--native] <benchmark> [<base>] [-- <cargo bench args>]` says where one benchmark's simulated
 cost falls inside its hot functions, so a missed vectorization, an inlining change, a bounds
 check, or bloated code reads off one command. It builds the benchmarks with symbols and line
 tables, like `bench`, and runs the one named, a whole name or any part that names only one,
@@ -1257,10 +1257,10 @@ core, then samples a second of its timed calls, some 20,000 samples, with precis
 source line's, and instruction's share of every sample, the three hottest symbols disassembled,
 `global_asm!` code with no line table and shared libraries' among them. Shares move with the
 host's load and the core's other hardware thread, so the report says they are one run's. It needs
-what `bench`'s [hot functions](#hot-functions) need, `perf_event_paranoid` at most 0 or
+what `bench`'s [function sampling](#functions) needs, `perf_event_paranoid` at most 0 or
 `CAP_PERFMON` ([Privileges](#privileges)), and fails rather than sample imprecise cycles,
-whose samples land past the stalled instruction: on a host with no precise PMU, and on AMD, whose
-IBS samples need latency weighting first
+whose samples land past the stalled instruction: on a host with no precise PMU, on any CPU but
+Intel's, and on AMD, whose IBS samples need latency weighting first
 ([#211](https://github.com/kixel-ai/swole/issues/211)). It takes no `<base>`.
 [docs/native-inspect.md](https://github.com/kixel-ai/swole/blob/main/docs/native-inspect.md) records
 the spike that measured both vendors' samples.

@@ -1192,6 +1192,8 @@ pub(crate) struct Taken<'a> {
 	pub samples: &'a crate::profile::Samples,
 	/// The process's `/proc/<pid>/maps`.
 	pub maps: &'a str,
+	/// What its clock brackets: `sample`, a sample's calls at once, or `call`, each call alone.
+	pub window: &'a str,
 	/// How many calls its samples took, and what they took at timing's median call.
 	pub calls: u64,
 	pub timed: Duration,
@@ -1233,7 +1235,7 @@ fn unprofiled_flagged(
 /// counters' place: what its clock brackets, and the functions behind its samples. None when the
 /// benchmark times itself, whose calls may hold work its time leaves out.
 fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, String> {
-	sample(job, how, dir, |taken| {
+	let profiled = sample(job, how, dir, |taken| {
 		let profile = taken.samples.resolve(taken.maps, taken.calls)?;
 		if profile
 			.bare
@@ -1247,7 +1249,14 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, String> {
 			);
 		}
 		Ok(profile)
-	})
+	})?;
+	if let Profiled::Own = profiled {
+		eprintln!(
+			"swole: {} times itself, so its samples could hold work its time leaves out, and name no functions",
+			job.label
+		);
+	}
+	Ok(profiled)
 }
 
 /// Samples `job`'s benchmark as [`profile`] does, and what `resolve` makes of the samples.
@@ -1273,10 +1282,6 @@ fn sample<T>(
 		};
 		if window == "own" {
 			process.finish()?;
-			eprintln!(
-				"swole: {} times itself, so its samples could hold work its time leaves out, and name no functions",
-				job.label
-			);
 			return Ok(Profiled::Own);
 		}
 		// A sample to warm up, as timing's calibration does, which the profile drops with setup's.
@@ -1338,6 +1343,7 @@ fn sample<T>(
 		let profile = resolve(&Taken {
 			samples: &samples,
 			maps: &maps,
+			window: &window,
 			calls,
 			timed: timed(calls, how.call),
 			executable: executable.as_deref(),

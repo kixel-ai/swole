@@ -235,6 +235,20 @@ impl Sampling {
 		Err("sampling is Linux's".to_owned())
 	}
 
+	/// The PMU a `bench` samples on, and the precise sampling it takes, probed alone: what reads
+	/// samples from ring buffers alone needs none of the counters `rdpmc` reads.
+	#[cfg(target_os = "linux")]
+	pub fn precise() -> Result<(Pmu, Self), String> {
+		let pmu = Pmu::find(false)?;
+		let sampling = Self::probe(&pmu)?;
+		Ok((pmu, sampling))
+	}
+
+	#[cfg(not(target_os = "linux"))]
+	pub fn precise() -> Result<(Pmu, Self), String> {
+		Err("sampling is Linux's".to_owned())
+	}
+
 	/// Why the PMU `pmu` refused to open the event with `err`.
 	#[cfg(target_os = "linux")]
 	fn refused(err: &std::io::Error, pmu: &str) -> String {
