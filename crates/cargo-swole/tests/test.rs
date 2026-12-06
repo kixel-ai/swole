@@ -976,6 +976,76 @@ mod isolation {{
 		assert_eq!(after.modified().unwrap(), before.modified().unwrap());
 	}
 
+	/// A failing test sees the caller's `RUST_BACKTRACE` and `RUST_LOG` but no other variable of
+	/// its; a pass replays whatever `RUST_BACKTRACE` says, but only under the `RUST_LOG` it ran
+	/// with, and neither variable rebuilds.
+	#[test]
+	fn forwards_the_callers_diagnostics_and_keys_only_rust_log() {
+		let dir = fixture(
+			"swole-test-diagnostics",
+			r#"
+#[cfg(test)]
+mod diagnostics {
+	#[test] fn passes() {}
+	#[test] fn shows() {
+		let var = |name| std::env::var(name).unwrap_or_else(|_| "absent".to_owned());
+		if var("RUST_LOG") == "fail" {
+			panic!("seen backtrace={} log=fail host={}", var("RUST_BACKTRACE"), var("FX_HOST_ONLY"));
+		}
+	}
+}
+"#,
+		);
+		let cache = dir.join("cache");
+		let run = |env: &[(&str, &str)]| {
+			let mut command = strict(&dir, &["--no-clippy", "--jobs", "1", "diagnostics::"]);
+			command
+				.env("XDG_CACHE_HOME", &cache)
+				.env_remove("RUST_BACKTRACE")
+				.env_remove("RUST_LOG")
+				.env("FX_HOST_ONLY", "private")
+				.envs(env.iter().copied());
+			let out = command.output().unwrap();
+			(out.status.success(), text(&out))
+		};
+		let (passed, report) = run(&[]);
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(
+			passed && report.contains("2 passed") && !report.contains("replayed"),
+			"{report}"
+		);
+
+		// A variable the tests read but no build does leaves the recorded build and pass standing.
+		let (passed, report) = run(&[("RUST_BACKTRACE", "1")]);
+		assert!(
+			passed && report.contains(SKIPPED) && report.contains(REPLAYED),
+			"{report}"
+		);
+
+		// Another `RUST_LOG` runs the batch again, without rebuilding, and records it apart.
+		let (passed, report) = run(&[("RUST_LOG", "debug")]);
+		assert!(passed && !report.contains("replayed"), "{report}");
+		assert!(!report.contains("Compiling "), "{report}");
+		let (passed, report) = run(&[("RUST_LOG", "debug")]);
+		assert!(
+			passed && report.contains(SKIPPED) && report.contains(REPLAYED),
+			"{report}"
+		);
+
+		// Both reach a failing test, whose pass under no `RUST_LOG` does not replay, and the
+		// caller's other variables do not.
+		let (passed, report) = run(&[("RUST_BACKTRACE", "1"), ("RUST_LOG", "fail")]);
+		assert!(!passed, "{report}");
+		assert!(
+			report.contains("seen backtrace=1 log=fail host=absent") && report.contains("stack backtrace"),
+			"{report}"
+		);
+	}
+
 	/// Each of the cache fixture's tests reads the workspace differently: a file's contents, a
 	/// path's absence, and a directory's entries.
 	const CACHED: &str = r#"

@@ -637,9 +637,22 @@ fn replay(options: &Options, request: &packages::Request, jobs: usize, started: 
 	};
 	let roots = cache::Roots::new(&request.root, None)?;
 	let mut cache = cache::Cache::new(roots, &preload, io_uring, options)?;
-	let Some(binaries) = packages::lookup(&mut cache, request)? else {
+	let Some(mut binaries) = packages::lookup(&mut cache, request)? else {
 		return Ok(false);
 	};
+	// The build's key holds no `RUST_LOG`, which each test inherits from the caller as Cargo
+	// passes it on, so the batch keys take the caller's rather than the recorded build's.
+	if let Some(log) = request.log() {
+		let log = cache.environment(
+			&log.map(|log| ("RUST_LOG".to_owned(), log.to_owned()))
+				.into_iter()
+				.collect(),
+		);
+		for binary in &mut binaries {
+			binary.env.remove("RUST_LOG");
+			binary.env.extend(log.clone());
+		}
+	}
 	let mut selected = Vec::new();
 	for (index, binary) in binaries.iter().enumerate() {
 		let tests = select(&options.filters, binary.libtest, &binary.label, binary.tests.clone());
@@ -1151,10 +1164,16 @@ fn build(
 					.into_string()
 					.map_err(|_| "Cargo's library path is not UTF-8")?;
 			}
+			// The caller's diagnostics reach a failing test: `RUST_BACKTRACE` only prints on a
+			// panic, so the test cache keys it not; `RUST_LOG` can move what a test does, so it does.
 			launch_env.retain(|name, value| {
 				matches!(
 					name.as_str(),
-					"PATH" | "LD_LIBRARY_PATH" | "CARGO" | "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH"
+					"PATH"
+						| "LD_LIBRARY_PATH"
+						| "CARGO" | "CARGO_MANIFEST_DIR"
+						| "CARGO_MANIFEST_PATH"
+						| "RUST_BACKTRACE" | "RUST_LOG"
 				) || name.starts_with("CARGO_PKG_")
 					|| name.starts_with("CARGO_BIN_EXE_")
 					|| configured_env.contains(name)

@@ -372,9 +372,12 @@ impl Cache {
 
 	/// The key of running `tests` of the binary `launch` describes.
 	pub(super) fn key(&self, launch: &Launch, tests: &[String]) -> Key {
+		// A backtrace prints only when a test panics, and a batch whose test panicked is never
+		// recorded, so the caller's `RUST_BACKTRACE` neither splits nor misses the cache.
 		let env: BTreeMap<String, Value> = launch
 			.env
 			.iter()
+			.filter(|(name, _)| name.as_str() != "RUST_BACKTRACE")
 			.map(|(name, value)| (name.clone(), Value::from(value.as_str())))
 			.collect();
 		let mut vars = self.shared(SCHEMA);
