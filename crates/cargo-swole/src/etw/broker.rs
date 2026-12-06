@@ -7,8 +7,9 @@
 //! The protocol takes no path, so the unelevated run, which builds untrusted code, never names a
 //! file the elevated broker writes: each trace lives in the broker's own scratch directory, which
 //! only administrators may open or replace, and only its counts cross back. It counts only a
-//! process the run could read itself: one of this account, unelevated, at medium integrity. The run marks its pipe handles uninheritable before it starts
-//! anything, and the broker stops any session once the pipe closes, however the run ended.
+//! process the run started, which runs as this account, unelevated, at medium integrity. The run
+//! marks its pipe handles uninheritable before it starts anything, and the broker stops any
+//! session once the pipe closes, however the run ended.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
