@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_sys::Win32::{
 	Foundation::{
-		CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BUSY, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
-		WAIT_TIMEOUT,
+		CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BUSY, ERROR_PRIVILEGE_NOT_HELD, HANDLE,
+		WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 	},
 	System::{
 		Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler},
@@ -72,13 +72,31 @@ pub struct Probed {
 	pub edges: Vec<u64>,
 }
 
+/// Why this host lets swole count nothing, and whether that is Windows refusing the session for
+/// want of privilege, which an elevated terminal grants, rather than the host lacking a counter.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub struct Unprobed {
+	pub why: String,
+	pub denied: bool,
+}
+
+impl Unprobed {
+	fn denied(why: String) -> Self {
+		Self { why, denied: true }
+	}
+
+	fn lacking(why: String) -> Self {
+		Self { why, denied: false }
+	}
+}
+
 /// Probes once what this host lets swole count, as each pass will: an elevated session, whose
 /// sources fit the PMU at once, and whose edges a pass's count holds; or, inside, why this host
 /// lets swole count nothing, which a bench times by wall clock for. What fails outside, such as a
 /// session another swole left running, fails the run.
-pub fn probe() -> Result<Result<Probed, String>, String> {
+pub fn probe() -> Result<Result<Probed, Unprobed>, String> {
 	if !crate::windows::elevated()? {
-		return Ok(Err(unelevated("this terminal is not elevated")));
+		return Ok(Err(Unprobed::denied(unelevated("this terminal is not elevated"))));
 	}
 	// A token elevated but restricted otherwise may still be refused a session, which comes first,
 	// whatever the PMU lists.
@@ -86,8 +104,15 @@ pub fn probe() -> Result<Result<Probed, String>, String> {
 	let scratch = crate::cargo::Scratch::administrators()?;
 	match Session::start(&scratch.0.join("access.etl"), &[]) {
 		Ok(session) => drop(session),
-		Err(Refused::Denied(why)) => return Ok(Err(why)),
+		Err(Refused::Denied(why)) => return Ok(Err(Unprobed::denied(why))),
 		Err(refused) => return Err(refused.why()),
+	}
+	// Each pass's stop reads who owns the counters, which takes a privilege an elevated token can
+	// lack, as an S4U task's does.
+	match query_owners(0) {
+		Ok(_) => {}
+		Err(status @ ERROR_PRIVILEGE_NOT_HELD) => return Ok(Err(Unprobed::denied(unelevated(error(status))))),
+		Err(status) => return Err(format!("cannot read who owns CPU 0's counters: {}", error(status))),
 	}
 	let listed = sources()?;
 	let (wanted, absent): (Vec<_>, Vec<_>) = super::EVENTS
@@ -105,27 +130,27 @@ pub fn probe() -> Result<Result<Probed, String>, String> {
 		.collect();
 	let absent: Vec<String> = absent.into_iter().map(|(name, _)| name).collect();
 	if wanted.first().is_none_or(|(name, _)| name != "instructions") {
-		return Ok(Err(format!(
+		return Ok(Err(Unprobed::lacking(format!(
 			"Windows lists no PMC source that counts instructions ({}), as a VM without its PMU passed through",
 			listed
 				.iter()
 				.map(|(_, name)| name.as_str())
 				.collect::<Vec<_>>()
 				.join(", ")
-		)));
+		))));
 	}
 	match crate::windows::primary_group()? {
 		Some(0) => {}
 		Some(group) => {
-			return Ok(Err(format!(
+			return Ok(Err(Unprobed::lacking(format!(
 				"Windows runs swole in processor group {group}, and swole counts on the first group's CPUs alone"
-			)));
+			))));
 		}
 		None => {
-			return Ok(Err(
+			return Ok(Err(Unprobed::lacking(
 				"Windows runs swole across several processor groups, and swole counts on the first group's CPUs alone"
 					.to_owned(),
-			));
+			)));
 		}
 	}
 	let (cpus, hybrid) = crate::windows::performance()?;
@@ -357,7 +382,7 @@ impl Session {
 					 tool started: `logman stop {NAME} -ets` stops it"
 				)));
 			}
-			ERROR_ACCESS_DENIED => return Err(Refused::Denied(unelevated(error(status)))),
+			ERROR_ACCESS_DENIED | ERROR_PRIVILEGE_NOT_HELD => return Err(Refused::Denied(unelevated(error(status)))),
 			status => {
 				return Err(Refused::Failed(format!(
 					"cannot start an ETW session writing {}: {}",
@@ -565,6 +590,11 @@ impl Drop for Session {
 
 /// Who owns each counter of `cpu`.
 fn owners(cpu: u32) -> Result<Vec<Owner>, String> {
+	query_owners(cpu).map_err(|status| format!("cannot read who owns CPU {cpu}'s counters: {}", error(status)))
+}
+
+/// Who owns each counter of `cpu`, or the status Windows refused the query with.
+fn query_owners(cpu: u32) -> Result<Vec<Owner>, u32> {
 	// The CPU in, then its count and each owner's three words out.
 	let mut buffer = vec![0u32; 2 + 3 * 64];
 	buffer[0] = cpu;
@@ -580,7 +610,7 @@ fn owners(cpu: u32) -> Result<Vec<Owner>, String> {
 		)
 	};
 	if status != 0 {
-		return Err(format!("cannot read who owns CPU {cpu}'s counters: {}", error(status)));
+		return Err(status);
 	}
 	let count = (buffer[1] as usize).min(64);
 	Ok(buffer[2..2 + 3 * count]
@@ -783,7 +813,7 @@ mod tests {
 	fn probed() -> Option<Probed> {
 		match probe().unwrap() {
 			Ok(probed) => Some(probed),
-			Err(why) => {
+			Err(Unprobed { why, .. }) => {
 				eprintln!("skipped: this host counts no hardware events, since {why}");
 				None
 			}

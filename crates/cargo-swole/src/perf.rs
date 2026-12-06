@@ -176,7 +176,8 @@ pub struct Pmu {
 pub struct Host {
 	/// `kernel.perf_event_paranoid`, when the kernel has one.
 	pub paranoid: Option<i32>,
-	/// Whether swole holds `CAP_PERFMON`, or `CAP_SYS_ADMIN`, which also grants it.
+	/// Whether swole holds `CAP_PERFMON`, or `CAP_SYS_ADMIN`, which also grants it; on Windows,
+	/// whether it runs elevated with a token Windows lets start the ETW session.
 	pub perfmon: bool,
 	/// The PMUs the kernel lists.
 	pub pmus: Vec<String>,
@@ -445,7 +446,12 @@ impl Perf {
 			)
 		} else {
 			let probe = crate::etw::broker::probe()?;
-			(probe.elevated, probe.probed?)
+			// A token elevated but stripped of administrators, as `runas /trustlevel` makes, is
+			// refused the session like an unelevated one, and so holds what neither grants.
+			match probe.probed? {
+				Ok(probed) => (probe.elevated, Ok(probed)),
+				Err(unprobed) => (probe.elevated && !unprobed.denied, Err(unprobed.why)),
+			}
 		};
 		let (sources, perf) = match perf {
 			Ok(probed) => {

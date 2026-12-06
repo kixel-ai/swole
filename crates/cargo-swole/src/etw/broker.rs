@@ -18,7 +18,7 @@ use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
 
-use super::session::{self, Probed, Refused, Session};
+use super::session::{self, Probed, Refused, Session, Unprobed};
 
 /// The variable that names the run's ends of its pipes to the broker, as `<read>,<write>`.
 const VARIABLE: &str = "SWOLE_BROKER";
@@ -49,7 +49,7 @@ enum Request {
 #[derive(serde::Deserialize, serde::Serialize)]
 pub struct Probe {
 	pub elevated: bool,
-	pub probed: Result<Result<Probed, String>, String>,
+	pub probed: Result<Result<Probed, Unprobed>, String>,
 }
 
 /// Runs first in swole: in an elevated process, relaunches swole unelevated and serves it until it

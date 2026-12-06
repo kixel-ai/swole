@@ -120,6 +120,21 @@ fn an_unelevated_launch_times_by_wall_clock_and_says_why() {
 		err.contains("no perf counters, since Windows lets only an elevated process start the ETW session"),
 		"{err}"
 	);
+	// Elevation grants the counters, so the run says so rather than that the host lacks them.
+	assert!(
+		err.contains("hint: this host limits the run (bench_counters denied, perf_kernel denied)"),
+		"{err}"
+	);
+	let document: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+	for check in document["capabilities"]["checks"].as_array().unwrap() {
+		if ["bench_counters", "perf_kernel"].contains(&check["name"].as_str().unwrap()) {
+			assert_eq!(check["state"], "denied", "{check}");
+			assert!(
+				check["fix"][0].as_str().unwrap().contains("elevated terminal"),
+				"{check}"
+			);
+		}
+	}
 	for row in rows(&report) {
 		assert!(
 			row["head"]["time"].is_object() && row["head"].get("instructions:uk").is_none(),
