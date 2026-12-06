@@ -1,0 +1,18 @@
+[package]
+name = "swole-sim"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Spike: a same-ISA x86_64 DBT that counts swole's bracketed benchmarks without Valgrind"
+
+[dependencies]
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "encoder", "instr_info", "code_asm"] }
+libc = "0.2"
+object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
+rustc-demangle = "0.1"
+
+[profile.release]
+debug = 1
+panic = "abort"
+
+[workspace]

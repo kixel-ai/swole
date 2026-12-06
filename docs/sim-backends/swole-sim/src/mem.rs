@@ -1,0 +1,140 @@
+//! The guest's address space: every mapping at an address the DBT chose deterministically.
+
+use std::collections::BTreeMap;
+
+use crate::state::*;
+
+#[derive(Clone)]
+pub struct Map {
+	pub end: u64,
+	pub prot: i32,
+	/// The file and the offset of `start` in it, for file mappings.
+	pub file: Option<(String, u64)>,
+}
+
+#[derive(Default)]
+pub struct Mem {
+	pub maps: BTreeMap<u64, Map>,
+	pub brk_start: u64,
+	pub brk: u64,
+	/// Executable regions dropped since the dispatcher last flushed translations.
+	pub code_dropped: bool,
+}
+
+pub const PAGE: u64 = 4096;
+
+pub fn up(x: u64) -> u64 {
+	(x + PAGE - 1) & !(PAGE - 1)
+}
+
+pub fn down(x: u64) -> u64 {
+	x & !(PAGE - 1)
+}
+
+impl Mem {
+	/// Records [start, end) with `prot`, splitting whatever it overlaps.
+	pub fn insert(&mut self, start: u64, end: u64, prot: i32, file: Option<(String, u64)>) {
+		self.remove(start, end);
+		self.maps.insert(start, Map { end, prot, file });
+	}
+
+	pub fn remove(&mut self, start: u64, end: u64) {
+		let overlapping: Vec<u64> = self
+			.maps
+			.range(..end)
+			.filter(|(s, m)| m.end > start && **s < end)
+			.map(|(s, _)| *s)
+			.collect();
+		for s in overlapping {
+			let m = self.maps.remove(&s).unwrap();
+			if m.prot & libc::PROT_EXEC != 0 {
+				self.code_dropped = true;
+			}
+			if s < start {
+				self.maps.insert(s, Map { end: start, ..m.clone() });
+			}
+			if m.end > end {
+				let file = m.file.clone().map(|(p, off)| (p, off + (end - s)));
+				self.maps.insert(end, Map { end: m.end, prot: m.prot, file });
+			}
+		}
+	}
+
+	pub fn protect(&mut self, start: u64, end: u64, prot: i32) {
+		let parts: Vec<(u64, Map)> = self
+			.maps
+			.range(..end)
+			.filter(|(s, m)| m.end > start && **s < end)
+			.map(|(s, m)| (*s, m.clone()))
+			.collect();
+		for (s, m) in parts {
+			let (a, b) = (s.max(start), m.end.min(end));
+			let file = m.file.clone().map(|(p, off)| (p, off + (a - s)));
+			if m.prot & libc::PROT_EXEC != 0 && prot & libc::PROT_EXEC == 0 {
+				self.code_dropped = true;
+			}
+			self.insert(a, b, prot, file);
+		}
+	}
+
+	pub fn find(&self, addr: u64) -> Option<(u64, &Map)> {
+		self.maps
+			.range(..=addr)
+			.next_back()
+			.filter(|(_, m)| m.end > addr)
+			.map(|(s, m)| (*s, m))
+	}
+
+	/// The lowest free gap of `len` bytes in [lo, hi): first fit, so the same requests always land
+	/// at the same addresses.
+	pub fn gap(&self, lo: u64, hi: u64, len: u64) -> Option<u64> {
+		// A mapping starting below lo may extend into it.
+		let mut at = match self.maps.range(..lo).next_back() {
+			Some((_, m)) => lo.max(m.end),
+			None => lo,
+		};
+		for (s, m) in self.maps.range(lo..hi) {
+			if *s >= at + len {
+				return Some(at);
+			}
+			at = at.max(m.end);
+		}
+		(at + len <= hi).then_some(at)
+	}
+
+	/// What the guest reads as /proc/self/maps: its own mappings alone.
+	pub fn proc_maps(&self) -> String {
+		let mut out = String::new();
+		for (s, m) in &self.maps {
+			let p = |bit, c| if m.prot & bit != 0 { c } else { '-' };
+			let (path, off) = match &m.file {
+				Some((p, off)) => (p.as_str(), *off),
+				None if *s >= STACK_TOP - STACK_SIZE && m.end <= STACK_TOP => ("[stack]", 0),
+				None if *s == self.brk_start => ("[heap]", 0),
+				None => ("", 0),
+			};
+			out += &format!(
+				"{:x}-{:x} {}{}{}p {:08x} 00:00 0 {}\n",
+				s,
+				m.end,
+				p(libc::PROT_READ, 'r'),
+				p(libc::PROT_WRITE, 'w'),
+				p(libc::PROT_EXEC, 'x'),
+				off,
+				path
+			);
+		}
+		out
+	}
+}
+
+/// mmap that must land exactly at `addr`.
+pub fn map_fixed(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: u64) -> Result<(), i64> {
+	// SAFETY: the guest region is ours to lay out; MAP_FIXED only replaces guest mappings.
+	let got = unsafe { libc::mmap(addr as *mut _, len as usize, prot, flags | libc::MAP_FIXED, fd, off as i64) };
+	if got == libc::MAP_FAILED {
+		return Err(-(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL) as i64));
+	}
+	assert_eq!(got as u64, addr);
+	Ok(())
+}
