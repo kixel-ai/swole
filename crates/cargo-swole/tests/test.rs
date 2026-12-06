@@ -1071,8 +1071,6 @@ mod cached {
 		dir
 	}
 
-	/// Each of the cache fixture's five tests is a batch of its own, whatever `--jobs` is.
-	const REPLAYED: &str = "5 of 5 batches passed before with the same inputs";
 	/// The path fixture's one test is a single batch.
 	const REPLAYED_ONE: &str = "1 of 1 batch passed before with the same inputs";
 
@@ -1080,6 +1078,11 @@ mod cached {
 	fn caches_passing_batches_across_checkouts_until_an_input_changes() {
 		let server = mbx::serve();
 		let dir = cached_fixture("swole-test-cache");
+		// Each fixture test, including the ignored one, gets its own batch.
+		let batches = 7;
+		let totals = format!("{} passed, 0 failed, 1 ignored", batches - 1);
+		let replayed = format!("{batches} of {batches} batches passed before with the same inputs");
+		let partially_replayed = format!("{} of {batches} batches passed before", batches - 1);
 		// A Nix shell entered in each checkout links its binaries with that checkout's `$out/lib`.
 		let shell = std::env::var("out").map(|out| format!("{out}/lib"));
 		let run_jobs = |dir: &Path, jobs: &str, args: &[&str]| {
@@ -1120,30 +1123,30 @@ mod cached {
 			return;
 		}
 		assert!(
-			passed && report.contains("6 passed, 0 failed, 1 ignored") && !report.contains("replayed"),
+			passed && report.contains(&totals) && !report.contains("replayed"),
 			"{report}"
 		);
-		assert_eq!(results(), 5, "{report}");
+		assert_eq!(results(), batches, "{report}");
 		let (passed, report) = run(&dir, &[]);
 		assert!(
-			passed && report.contains(REPLAYED) && report.contains("6 passed, 0 failed, 1 ignored"),
+			passed && report.contains(&replayed) && report.contains(&totals),
 			"{report}"
 		);
 		// A host with more cores, or another `--jobs`, replays the same batches rather than
 		// splitting the tests afresh.
 		let (passed, report) = run_jobs(&dir, "4", &[]);
-		assert!(passed && report.contains(REPLAYED), "{report}");
-		assert_eq!(results(), 5);
+		assert!(passed && report.contains(&replayed), "{report}");
+		assert_eq!(results(), batches);
 
 		// Another checkout at another path, with a cache of its own, finds the pass remotely: its
 		// build remapped the checkout's path, so it built the same binary.
 		let other = cached_fixture("swole-test-cache-other");
 		let (passed, report) = run(&other, &[]);
-		assert!(passed && report.contains(REPLAYED), "{report}");
-		assert_eq!(results(), 5);
+		assert!(passed && report.contains(&replayed), "{report}");
+		assert_eq!(results(), batches);
 
 		// An edited file, a path that appeared, and a new directory entry each run the one batch
-		// that read it again, whose test then fails, so nothing is recorded and the other four replay;
+		// that read it again, whose test then fails, so nothing is recorded and the other batches replay;
 		// restoring each replays the pass.
 		// Each path either holds a file the test reads, edited, or is one that appears.
 		for (path, edited) in [
@@ -1155,7 +1158,7 @@ mod cached {
 			std::fs::write(&path, "2").unwrap();
 			let (passed, report) = run(&other, &[]);
 			assert!(
-				!passed && report.contains("1 failed") && report.contains("4 of 5 batches passed before"),
+				!passed && report.contains("1 failed") && report.contains(&partially_replayed),
 				"{report}"
 			);
 			match edited {
@@ -1163,19 +1166,19 @@ mod cached {
 				false => std::fs::remove_file(&path).unwrap(),
 			}
 			let (passed, report) = run(&other, &[]);
-			assert!(passed && report.contains(REPLAYED), "{report}");
+			assert!(passed && report.contains(&replayed), "{report}");
 		}
-		assert_eq!(results(), 5);
+		assert_eq!(results(), batches);
 
 		// A stricter timeout is another key, recorded apart.
 		let (passed, report) = run_jobs(&other, "8", &["--timeout", "30s"]);
 		assert!(passed && !report.contains("replayed"), "{report}");
-		assert_eq!(results(), 10);
+		assert_eq!(results(), 2 * batches);
 
 		// A host with fewer cores replays what one with more recorded.
 		let (passed, report) = run(&other, &["--timeout", "30s"]);
-		assert!(passed && report.contains(REPLAYED), "{report}");
-		assert_eq!(results(), 10);
+		assert!(passed && report.contains(&replayed), "{report}");
+		assert_eq!(results(), 2 * batches);
 
 		// Runs whose results the host can move neither replay nor record.
 		let writes = || server.state.lock().unwrap().requests.len();
