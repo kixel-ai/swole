@@ -862,15 +862,24 @@ mod tests {
 		let trace = session.stop(&used).unwrap();
 		// SAFETY: it reads this process's ID.
 		let process = unsafe { GetCurrentProcessId() };
+		let (stretches, _) = super::super::stretches(&trace, process, 1).unwrap();
 		for (class, thread, window) in marked {
 			let count = super::super::count(&trace, process, thread, &[window], 1, false).unwrap();
 			let expected = 2 * TURNS;
 			let off = count.values[0].abs_diff(expected);
-			// The edges, the wait off the CPU, the move, and interrupts the CPUs took meanwhile, which a
-			// count holds: well under the quarter a stretch missed or summed twice would move it.
+			// Each stretch past the first holds a switch's kernel work, as an edge does, which the
+			// count holds: more of them the more the CPU is contended, as by the tests beside.
+			let switched = stretches
+				.iter()
+				.filter(|stretch| {
+					stretch.thread == thread && stretch.start >= window.opened && stretch.end <= window.closed
+				})
+				.count() as u64;
+			// The wait off the CPU, the move, and interrupts the CPUs took meanwhile, which a count
+			// holds too: well under the quarter a stretch missed or summed twice would move it.
 			assert!(
-				off < expected / 200,
-				"efficiency class {class}: counted {} instructions of {expected}",
+				off < expected / 200 + switched.saturating_sub(1) * probed.edges[0],
+				"efficiency class {class}: counted {} instructions of {expected} over {switched} stretches",
 				count.values[0]
 			);
 		}

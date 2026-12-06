@@ -770,6 +770,8 @@ mod tests {
 		}
 	}
 
+	// `perf_event_paranoid` and `CAP_PERFMON` are Linux's; Windows' counters take elevation.
+	#[cfg(not(windows))]
 	#[test]
 	fn a_paranoid_kernel_denies_every_counter_and_says_how_to_grant_each() {
 		let host3 = host(Some(3), false, "above 2");
@@ -904,6 +906,7 @@ mod tests {
 		let checks = [available, hidden(&["sha"])];
 		// Nothing a host grants changes what Valgrind hides, so no hint.
 		assert_eq!(hint(&checks), None);
+		// Denied, by `perf_event_paranoid` on Linux, or on Windows for want of elevation.
 		let [counted, ..] = bench_counters(&host(Some(3), false, "above 2"), &exe("/usr/bin/swole"));
 		let hint = hint(&[checks[1].clone(), counted]).unwrap();
 		assert!(hint.starts_with("hint: "), "{hint}");
@@ -917,7 +920,7 @@ mod tests {
 		let exe = exe("/usr/bin/swole");
 		assert_eq!(
 			super::document(Some(&exe), &checks)["executable"],
-			json!({ "path": "/usr/bin/swole", "cap_perfmon": false })
+			json!({ "path": "/usr/bin/swole", if cfg!(windows) { "elevated" } else { "cap_perfmon" }: false })
 		);
 	}
 }
