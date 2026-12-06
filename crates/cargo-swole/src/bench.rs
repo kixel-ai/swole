@@ -177,7 +177,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		eprintln!(
 			"swole: sampling {which} with {} by {}, every {} cycles, or {} while the kernel throttles it, for {what}",
 			perf::Sampling::NAME,
-			sampling.by,
+			sampling.sampler.name(),
 			perf::PERIODS[0],
 			perf::PERIODS[1..]
 				.iter()
@@ -187,7 +187,9 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		);
 	}
 	// What traces where each benchmark's threads wait off the CPU.
-	let tracing = match crate::offcpu::Tracing::probe() {
+	let tracing = crate::offcpu::Tracing::probe();
+	let untraced = tracing.as_ref().err().cloned();
+	let tracing = match tracing {
 		Ok(tracing) => {
 			eprintln!(
 				"swole: tracing each benchmark's context switches, wakeups, and futex calls, for where its threads wait off the CPU"
@@ -332,6 +334,10 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		}
 		#[cfg(windows)]
 		None => {}
+	}
+	let capabilities = crate::doctor::timed(&native.host, untraced.as_ref(), reservation.as_ref());
+	if let Ok(checks) = &capabilities {
+		crate::doctor::warn(checks);
 	}
 	#[cfg(not(windows))]
 	let exclusive = reservation.as_ref().map(|reservation| vec![reservation.cpu()]);
@@ -659,6 +665,9 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 							library: heap,
 							padded: false,
 							valgrind: false,
+							// A copy of its own, made now as each timing process's is, so both
+							// passes of this side measure the build Cargo's path holds now.
+							staged: &crate::Staged::new(&dir.join(side.name()).join("exe")),
 							cpus: cpus.as_deref().or(perf.map(|perf| &perf.pmu.cpus[..])),
 						},
 						declared[i],
@@ -1011,13 +1020,20 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	);
 	let [base_timed, head_timed] = swept(&times, &details);
 	print!("{}", crate::scaling::table(paired.then_some(&base_timed), &head_timed));
+	// A standalone run's own findings; a paired run's causes say why it moved instead.
+	let findings = if paired {
+		BTreeMap::new()
+	} else {
+		findings(&times, head_details, &alloc_profiles[1], &head_timed, &every)
+	};
 	if let Some(sampling) = &sampling {
-		print!("{}", crate::profile::table(&profiles, pick.names(), sampling));
+		print!("{}", crate::profile::table(&profiles, pick.names(), sampling.sampler));
 		print!(
 			"{}",
-			crate::profile::hottest(&hot, times.len(), options.all_details, sampling)
+			crate::profile::hottest(&hot, times.len(), options.all_details, sampling.sampler)
 		);
 	}
+	print!("{}", crate::diagnose::table(&findings, options.all_details));
 	let sha = checkout.as_ref().map(|checkout| checkout.sha.as_str());
 	if let Some(out) = &options.out {
 		file(&times, &details, [&base_host, &head_host], sha)?.write(out)?;
@@ -1028,8 +1044,9 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		let profiles = BenchProfiles {
 			functions: &functions,
 			allocations: &alloc_profiles,
+			findings: &findings,
 		};
-		report(
+		let mut report = report(
 			&times,
 			&details,
 			&texts,
@@ -1037,8 +1054,9 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			profiles,
 			[(&base_host, &base_native), (&head_host, &head_native)],
 			sha,
-		)
-		.write(path)?;
+		);
+		report.capabilities(capabilities);
+		report.write(path)?;
 		eprintln!("swole: wrote {}", path.display());
 	}
 	if let Some((destination, export)) = publication {
@@ -1084,9 +1102,15 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 	let mut pairs = Vec::new();
 	let (mut faults, mut cycles) = ((u64::MAX, 0), (u64::MAX, 0));
 	let (mut user, mut system) = ((u64::MAX, 0), (u64::MAX, 0));
+	let (mut minor, mut major) = ((u64::MAX, 0), (u64::MAX, 0));
 	for sample in samples {
 		let used = sample.usage?;
 		total.add(&used);
+		for (range, count) in [(&mut minor, used.minor_faults), (&mut major, used.major_faults)] {
+			if let Some(count) = count {
+				*range = (range.0.min(count), range.1.max(count));
+			}
+		}
 		if let Some((f, c)) = used.windows {
 			faults = (faults.0.min(f), faults.1.max(f));
 			cycles = (cycles.0.min(c), cycles.1.max(c));
@@ -1115,6 +1139,8 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 			"process cycles" => ends(cycles),
 			"user time" => ends(user),
 			"system time" => ends(system),
+			"minor faults" => ends(minor),
+			"major faults" => ends(major),
 			_ => continue,
 		};
 		// Held to the total's own mean, which the samples left out pull below their least.
@@ -1267,8 +1293,7 @@ impl From<String> for Failure {
 
 /// Runs `attempt` at each of `perf::PERIODS` from the `at`th on, coarser while the kernel
 /// throttles its sampling, leaving `at` at the period that took: what it found there. Fails closed
-/// when even the coarsest is throttled, since a profile missing the throttled stretches would let
-/// the other functions claim their cycles.
+/// when even the coarsest is throttled, since omitting the throttled stretches skews function shares.
 fn backoff<T>(at: &mut usize, mut attempt: impl FnMut(u64) -> Result<T, Failure>) -> Result<T, String> {
 	loop {
 		match attempt(perf::PERIODS[*at]) {
@@ -1345,7 +1370,8 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, Failure> {
 		let executable = std::fs::canonicalize(command.get_program()).ok();
 		let armed = crate::profile::arm(&mut command, how.sampling, how.cpus)?;
 		let mut process = Process::start(&job.label, command, None, dir)?;
-		let mut rings = armed.rings(process.child.id())?;
+		let sampler = how.sampling.sampler;
+		let mut rings = armed.rings(process.child.id(), sampler)?;
 		let Some(window) = process.profiles.take() else {
 			let failure = profiled_nothing(&job.label, &process.dir);
 			process.finish()?;
@@ -1366,7 +1392,7 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, Failure> {
 		let warm = rings.times()?;
 		let started = Instant::now();
 		let mut calls = 0;
-		let mut samples = crate::profile::Samples::default();
+		let mut samples = crate::profile::Samples::new(sampler);
 		while timed(calls, how.call) < PROFILED && started.elapsed() < PROFILE_WALL {
 			let (sample, taken) = rings.during(|| process.sample(how.iterations))?;
 			sample?;
@@ -1382,17 +1408,17 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, Failure> {
 			Some(share) if share < 1.0 => {
 				return Err(Failure::Other(format!(
 					"{}: the PMU sampled it for only {:.1}% of the time its sampling was on, as when another perf \
-					 event holds {}, so its profile misses cycles",
+					 event holds {}, so its profile is incomplete",
 					job.label,
 					share * 100.0,
-					how.sampling.by
+					sampler.name()
 				)));
 			}
 			Some(_) => {}
 			None => return Err(Failure::Other(format!("{}: its sampling never started", job.label))),
 		}
-		// A sample missed is cycles no function holds, and the rest would claim them. A throttled
-		// one may take at a coarser period, whose interrupts come slower.
+		// A missed sample skews the shares toward the functions still represented. A throttled
+		// profile can retry with a coarser period, whose interrupts come slower.
 		let failure = if samples.throttled > 0 {
 			Failure::Throttled
 		} else {
@@ -1401,7 +1427,7 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, Failure> {
 		if samples.lost > 0 || samples.throttled > 0 {
 			return Err(failure(format!(
 				"{}: the kernel dropped {} samples and stopped sampling {} times while profiling it, so its profile \
-				 misses cycles: its interrupts took too long, as kernel.perf_event_max_sample_rate shows",
+				 is incomplete: its interrupts took too long, as kernel.perf_event_max_sample_rate shows",
 				job.label, samples.lost, samples.throttled
 			)));
 		}
@@ -1409,7 +1435,7 @@ fn profile(job: &Job, how: Profiling, dir: &Path) -> Result<Profiled, Failure> {
 		// later room to say it dropped.
 		if samples.filled > 0 {
 			return Err(Failure::Other(format!(
-				"{}: a sample of {} calls filled a CPU's ring buffer faster than swole read it while profiling it, so its profile may miss cycles",
+				"{}: a sample of {} calls filled a CPU's ring buffer faster than swole read it while profiling it, so its profile may be incomplete",
 				job.label, how.iterations
 			)));
 		}
@@ -2369,6 +2395,12 @@ fn report(
 		if let Some(functions) = profiles.functions.get(name) {
 			entry.insert("functions".to_owned(), functions.clone());
 		}
+		if let Some(found) = profiles.findings.get(name) {
+			entry.insert(
+				"findings".to_owned(),
+				found.iter().map(crate::diagnose::Finding::report).collect(),
+			);
+		}
 		if let Times::Both { ratio, judged, .. } = timed {
 			let mut change = serde_json::json!({
 				"value": metrics::number(ratio.value),
@@ -2411,6 +2443,36 @@ struct BenchProfiles<'a> {
 	// Each profiled benchmark's functions, as [`functions`] writes them.
 	functions: &'a BTreeMap<String, serde_json::Value>,
 	allocations: &'a [BTreeMap<String, crate::heap::Profile>; 2],
+	// Each benchmark's findings, of a standalone run alone.
+	findings: &'a BTreeMap<String, Vec<crate::diagnose::Finding>>,
+}
+
+/// What a standalone run flags of each timed benchmark, the likeliest first: from its time and
+/// `details`, its allocation pass's `profiles`, and the growth of its sweep in `timed`, which
+/// [`swept`] gives.
+fn findings(
+	times: &BTreeMap<String, Times>,
+	details: &BTreeMap<String, Vec<Measure>>,
+	profiles: &BTreeMap<String, crate::heap::Profile>,
+	timed: &BTreeMap<String, Vec<Measure>>,
+	// The benchmarks counted with counters every thread inherits.
+	inherited: &std::collections::BTreeSet<String>,
+) -> BTreeMap<String, Vec<crate::diagnose::Finding>> {
+	let quadratic = crate::scaling::quadratic(timed);
+	times
+		.keys()
+		.map(|name| {
+			let single = crate::diagnose::Single {
+				measures: details.get(name).map_or(&[], Vec::as_slice),
+				profile: profiles.get(name),
+				quadratic: quadratic.get(name).map_or(&[], Vec::as_slice),
+				hot_code: None,
+				cold: false,
+				inherited: inherited.contains(name),
+			};
+			(name.clone(), crate::diagnose::findings(&single))
+		})
+		.collect()
 }
 
 /// Each side's measures with its wall-clock time, which a sweep's scaling fits beside them.

@@ -27,7 +27,3 @@ Implementation guidance (see [docs/native-inspect.md](/docs/native-inspect.md)):
 ## Closes
 
 - [#211](https://github.com/kixel-ai/swole/issues/211)
-
-## Related
-
-- [Audit AMD bench hot-function table for cross-function stall misattribution](/quest/m1/native-inspect/amd-bench-attribution-audit.md) - shares AMD IBS latency-weighting analysis

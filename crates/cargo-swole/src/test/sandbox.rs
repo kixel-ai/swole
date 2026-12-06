@@ -119,6 +119,79 @@ pub(super) fn exec(args: &[String]) -> Result<(), String> {
 	Err(format!("cannot execute test {executable}: {error}"))
 }
 
+/// The step of the test sandbox a host refused.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Step {
+	/// Unprivileged user, network, IPC, and mount namespaces.
+	Namespaces,
+	/// Read-only mounts outside scratch, in the new mount namespace.
+	Mounts,
+	/// Landlock ABI 2's filesystem policy.
+	Landlock,
+}
+
+/// The hidden argument that runs this executable as [`probe`]'s child.
+pub(crate) const PROBE: &str = "__sandbox";
+
+impl Step {
+	/// The exit status a probe's child ends with when this step fails.
+	fn code(self) -> u8 {
+		match self {
+			Self::Namespaces => 2,
+			Self::Mounts => 3,
+			Self::Landlock => 4,
+		}
+	}
+}
+
+/// Sets up the sandbox in this process, as [`exec`] does before a batch, and exits: [`PROBE`]'s
+/// child, with the failed step's status and its error on stderr.
+pub(crate) fn probe_here() -> std::process::ExitCode {
+	let tmp = std::env::temp_dir();
+	let result = (|| {
+		let workspace = std::env::current_dir().map_err(|e| (Step::Namespaces, e.to_string()))?;
+		let exe = std::env::current_exe().map_err(|e| (Step::Namespaces, e.to_string()))?;
+		namespaces().map_err(|e| (Step::Namespaces, e.to_string()))?;
+		private_mounts(&tmp).map_err(|e| (Step::Mounts, e.to_string()))?;
+		filesystem(&workspace, &exe, "", &tmp, None).map_err(|e| (Step::Landlock, e.to_string()))
+	})();
+	match result {
+		Ok(()) => std::process::ExitCode::SUCCESS,
+		Err((step, why)) => {
+			eprint!("{why}");
+			std::process::ExitCode::from(step.code())
+		}
+	}
+}
+
+/// Whether this host lets a batch set up the sandbox `swole test` runs it in, tried in a child of
+/// `helper`, the executable batches run through, whose confinement, such as an AppArmor profile,
+/// decides it. The outer error is the probe's own.
+pub(crate) fn probe(helper: &Path) -> Result<Result<(), (Step, String)>, String> {
+	let out = Command::new(helper)
+		.arg(PROBE)
+		.stdin(std::process::Stdio::null())
+		.output()
+		.map_err(|e| format!("cannot run {} to probe the test sandbox: {e}", helper.display()))?;
+	let why = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+	Ok(match out.status.code() {
+		Some(0) => Ok(()),
+		Some(code) => match [Step::Namespaces, Step::Mounts, Step::Landlock]
+			.into_iter()
+			.find(|step| i32::from(step.code()) == code)
+		{
+			Some(step) => Err((step, why)),
+			None => return Err(format!("the test sandbox probe failed ({}): {why}", out.status)),
+		},
+		None => {
+			return Err(format!(
+				"the test sandbox probe ended abnormally ({}): {why}",
+				out.status
+			));
+		}
+	})
+}
+
 fn namespaces() -> io::Result<()> {
 	// SAFETY: these calls affect only this single-threaded batch launcher.
 	let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
