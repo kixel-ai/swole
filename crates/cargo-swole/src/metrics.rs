@@ -20,6 +20,8 @@ pub(crate) const WHOLE_LIMIT: u64 = 9_000_000_000_000_000;
 /// The version of `--report`'s JSON, which changes only when a field changes meaning or goes;
 /// a new field keeps it.
 const SCHEMA_VERSION: u64 = 1;
+/// Bench reports use dispatch samples per call for AMD IBS function profiles.
+const BENCH_SCHEMA_VERSION: u64 = 2;
 
 /// What a harness target prints before what each call of a benchmark processes.
 pub const THROUGHPUT: &str = "swole throughput ";
@@ -315,7 +317,7 @@ impl Report {
 		scaling: Option<Value>,
 	) -> Self {
 		let mut report = json!({
-			"schema_version": SCHEMA_VERSION,
+			"schema_version": if mode == crate::Mode::Bench { BENCH_SCHEMA_VERSION } else { SCHEMA_VERSION },
 			"mode": mode.name(),
 			"fingerprint": fingerprint,
 			"host": host.lines().collect::<Vec<_>>(),
@@ -332,6 +334,14 @@ impl Report {
 			report["scaling"] = scaling;
 		}
 		Self(report)
+	}
+
+	/// Records what the host let the run do, as `swole doctor --json` prints it, or why that is unknown.
+	pub fn capabilities(&mut self, checks: Result<Vec<crate::doctor::Check>, String>) {
+		self.0["capabilities"] = match checks {
+			Ok(checks) => crate::doctor::document(None, &checks),
+			Err(why) => json!({ "schema_version": crate::doctor::SCHEMA_VERSION, "error": why }),
+		};
 	}
 
 	/// Writes the report at `path`.
@@ -387,9 +397,21 @@ pub fn report(
 		.keys()
 		.chain(base.into_iter().flat_map(|base| base.counts.keys()))
 		.collect();
+	// A standalone run's own findings; a comparison's causes say why it moved instead.
+	let mut findings = if base.is_none() {
+		counts.findings()
+	} else {
+		BTreeMap::new()
+	};
 	let mut benchmarks = BTreeMap::new();
 	for name in names {
 		let mut entry = Map::new();
+		if let Some(found) = findings.remove(name) {
+			entry.insert(
+				"findings".to_owned(),
+				found.iter().map(crate::diagnose::Finding::report).collect(),
+			);
+		}
 		if let Some(base) = base.and_then(|base| point(base, name)) {
 			entry.insert("base".to_owned(), base);
 		}
@@ -444,6 +466,7 @@ pub fn report(
 	if counter.mode() == crate::Mode::Sim {
 		valgrind_hid(&mut report, counter, counts, base);
 	}
+	report.capabilities(crate::doctor::counted(counter));
 	report
 }
 

@@ -145,22 +145,71 @@ impl Waits {
 	}
 }
 
+/// Why this host lets swole trace nothing, and what would change it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cause {
+	/// The architecture, the kernel, or a nested PID namespace lacks it, which no setting grants.
+	Unsupported,
+	/// The kernel mounts no tracefs.
+	Unmounted,
+	/// tracefs is mounted, but swole may not read its tracepoints' IDs.
+	Unreadable,
+	/// Tracing whole CPUs needs `kernel.perf_event_paranoid` at most -1 or `CAP_PERFMON`.
+	Unprivileged,
+}
+
+/// Why a trace cannot run: its [`Cause`], and the probe's own words.
+#[derive(Clone, Debug)]
+pub struct Untraced {
+	pub cause: Cause,
+	pub why: String,
+}
+
+impl std::fmt::Display for Untraced {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.why)
+	}
+}
+
+/// An [`Untraced`] no setting changes.
+fn unsupported(why: impl Into<String>) -> Untraced {
+	Untraced {
+		cause: Cause::Unsupported,
+		why: why.into(),
+	}
+}
+
 impl Tracing {
 	/// The tracepoints this host lets swole trace its own processes with, opened as a trace opens
 	/// them, or why it cannot.
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-	pub fn probe() -> Result<Self, String> {
+	pub fn probe() -> Result<Self, Untraced> {
+		// Checked first, so no setting is suggested that a kernel too old to trace would waste.
+		let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+			.map_err(|err| unsupported(format!("cannot read the kernel's release: {err}")))?;
+		let major = release
+			.split('.')
+			.next()
+			.and_then(|major| major.trim().parse::<u32>().ok());
+		if major.is_some_and(|major| major < 6) {
+			return Err(unsupported(format!(
+				"Linux {} cannot trace, since it counts the records a trace loses only from 6.0 on",
+				release.trim()
+			)));
+		}
 		// A wakeup's record names the thread it woke by its ID in the first PID namespace, and a
 		// context switch's by its ID in swole's, which differ in a nested one. A container may mount
 		// a /proc of its own, whose status names the one ID it sees, but not hide its namespace.
-		let namespace = std::fs::read_link("/proc/self/ns/pid")
-			.map_err(|err| format!("cannot read /proc/self/ns/pid, for swole's PID namespace: {err}"))?;
+		let namespace = std::fs::read_link("/proc/self/ns/pid").map_err(|err| {
+			unsupported(format!(
+				"cannot read /proc/self/ns/pid, for swole's PID namespace: {err}"
+			))
+		})?;
 		if namespace.as_os_str() != INIT_PID_NAMESPACE {
-			return Err(
+			return Err(unsupported(
 				"swole runs in a nested PID namespace, as a container's, where a wakeup names a thread by an ID its \
-				 context switches do not"
-					.to_owned(),
-			);
+				 context switches do not",
+			));
 		}
 		// An empty mount point where tracefs is not mounted has no events; one swole may not read
 		// is kept, so the read below says how to grant it.
@@ -168,38 +217,48 @@ impl Tracing {
 			.iter()
 			.map(std::path::Path::new)
 			.find(|dir| dir.join("events").try_exists().unwrap_or(true))
-			.ok_or("this kernel mounts no tracefs, whose tracepoints name a futex call")?;
+			.ok_or(Untraced {
+				cause: Cause::Unmounted,
+				why: "this kernel mounts no tracefs, whose tracepoints name a futex call".to_owned(),
+			})?;
 		let read = |event: &str, file: &str| {
 			let path = root.join("events").join(event).join(file);
 			std::fs::read_to_string(&path).map_err(|err| match err.kind() {
-				std::io::ErrorKind::PermissionDenied => format!(
-					"swole may not read {}, its tracepoint's ID: grant its user tracefs as the README's Privileges says",
-					path.display()
-				),
-				_ => format!(
+				std::io::ErrorKind::PermissionDenied => Untraced {
+					cause: Cause::Unreadable,
+					why: format!(
+						"swole may not read {}, its tracepoint's ID: grant its user tracefs as the README's Privileges says",
+						path.display()
+					),
+				},
+				_ => unsupported(format!(
 					"cannot read {} ({err}), its tracepoint's ID, as a kernel without syscall or scheduler tracepoints lacks",
 					path.display()
-				),
+				)),
 			})
 		};
-		let id = |event: &str| -> Result<u64, String> {
+		let id = |event: &str| -> Result<u64, Untraced> {
 			let text = read(event, "id")?;
 			text.trim()
 				.parse()
-				.map_err(|_| format!("{event}'s tracepoint ID is {text:?}"))
+				.map_err(|_| unsupported(format!("{event}'s tracepoint ID is {text:?}")))
 		};
+		let field = |event: &str, name: &str| offset(&read(event, "format")?, name).map_err(unsupported);
 		let tracing = Self {
 			enter: id("syscalls/sys_enter_futex")?,
 			exit: id("syscalls/sys_exit_futex")?,
 			prctl: id("syscalls/sys_enter_prctl")?,
 			prctled: id("syscalls/sys_exit_prctl")?,
 			wakeup: id("sched/sched_wakeup")?,
-			op: offset(&read("syscalls/sys_enter_futex", "format")?, "op")?,
-			option: offset(&read("syscalls/sys_enter_prctl", "format")?, "option")?,
-			woken: offset(&read("sched/sched_wakeup", "format")?, "pid")?,
+			op: field("syscalls/sys_enter_futex", "op")?,
+			option: field("syscalls/sys_enter_prctl", "option")?,
+			woken: field("sched/sched_wakeup", "pid")?,
 		};
 		// Opened as a trace opens them, on a CPU swole may run on, and its ring mapped.
-		let cpu = *crate::perf::allowed()?.first().ok_or("swole may run on no CPU")?;
+		let cpu = *crate::perf::allowed()
+			.map_err(unsupported)?
+			.first()
+			.ok_or_else(|| unsupported("swole may run on no CPU"))?;
 		let mut fds = [-1i32; Self::EVENTS];
 		let opened = tracing.open(cpu as i32, &mut fds);
 		// SAFETY: the kernel returned each new descriptor, which nothing else owns.
@@ -209,24 +268,27 @@ impl Tracing {
 			.map(|fd| unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) })
 			.collect();
 		opened.map_err(|err| match err.raw_os_error() {
-			Some(EINVAL) => format!(
+			Some(EINVAL) => unsupported(format!(
 				"cannot trace context switches and futex calls ({err}): Linux counts the records a trace loses from 6.0 on"
-			),
-			Some(EACCES | EPERM) => format!(
-				"tracing context switches and futex calls needs kernel.perf_event_paranoid at most -1 or CAP_PERFMON, \
-				 since it traces whole CPUs ({err})"
-			),
-			_ => format!("cannot trace context switches and futex calls: {err}"),
+			)),
+			Some(EACCES | EPERM) => Untraced {
+				cause: Cause::Unprivileged,
+				why: format!(
+					"tracing context switches and futex calls needs kernel.perf_event_paranoid at most -1 or CAP_PERFMON, \
+					 since it traces whole CPUs ({err})"
+				),
+			},
+			_ => unsupported(format!("cannot trace context switches and futex calls: {err}")),
 		})?;
-		Rings::new(&tracing, fds, std::process::id())?;
+		Rings::new(&tracing, fds, std::process::id()).map_err(unsupported)?;
 		Ok(tracing)
 	}
 
 	/// Elsewhere a futex call's caller is not the word atop its stack, as on AArch64, where it is
 	/// in a register, and no tier counts.
 	#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-	pub fn probe() -> Result<Self, String> {
-		Err("tracing is x86_64 Linux's".to_owned())
+	pub fn probe() -> Result<Self, Untraced> {
+		Err(unsupported("tracing is x86_64 Linux's"))
 	}
 
 	/// How many events it opens on each CPU.

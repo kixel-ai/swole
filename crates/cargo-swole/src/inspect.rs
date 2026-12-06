@@ -1,6 +1,9 @@
 //! `swole inspect`: where a benchmark's simulated cost falls inside its hot functions, by source
 //! line and by instruction, and what each function's code weighs, beside a base commit's when
-//! given, from one run of the benchmark under Callgrind dumping every line and instruction.
+//! given, from one run of the benchmark under Callgrind dumping every line and instruction; or with
+//! `--native`, where its sampled cycles fall on this host's hardware.
+
+mod native;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -31,11 +34,22 @@ const RESEMBLANCE: f64 = 0.5;
 /// What `swole inspect` runs to disassemble, which binutils ships.
 const OBJDUMP: &str = "objdump";
 
-const USAGE: &str = "usage: swole inspect <benchmark> [<base>] [-- cargo bench args...]";
+const USAGE: &str = "usage: swole inspect [--native] <benchmark> [<base>] [-- cargo bench args...]";
+
+/// The flag that samples the benchmark on this host's hardware rather than simulating it.
+const NATIVE: &str = "--native";
 
 /// Runs `swole inspect`: `args` follow the subcommand.
 pub fn inspect(args: &[String]) -> Result<(), String> {
-	let (query, base, options) = arguments(args)?;
+	let Arguments {
+		query,
+		base,
+		native,
+		options,
+	} = arguments(args)?;
+	if native {
+		return native::inspect(&query, &options);
+	}
 	disassembler()?;
 	crate::valgrind_version()?;
 	crate::fits(
@@ -75,23 +89,46 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 	Ok(())
 }
 
-/// The benchmark to inspect, the commit to inspect it against, and the options that build it.
-fn arguments(args: &[String]) -> Result<(String, Option<&str>, Options), String> {
+/// What `swole inspect` was asked.
+struct Arguments<'a> {
+	/// The benchmark to inspect, the commit to inspect it against, and whether to sample it natively.
+	query: String,
+	base: Option<&'a str>,
+	native: bool,
+	/// What builds it.
+	options: Options,
+}
+
+/// Reads `swole inspect`'s arguments.
+fn arguments(args: &[String]) -> Result<Arguments<'_>, String> {
 	let split = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
 	let (names, cargo) = args.split_at(split);
-	let mut names = names.iter();
+	let native = names.iter().any(|name| name == NATIVE);
+	let mut names = names.iter().filter(|name| *name != NATIVE);
 	let query = names.next().filter(|name| !name.starts_with('-')).ok_or(USAGE)?;
 	let base = names.next().map(String::as_str);
 	if names.next().is_some() || base.is_some_and(|base| base.starts_with('-')) {
 		return Err(USAGE.to_owned());
 	}
-	// The same parser every mode reads `-- cargo args` with.
-	let options = Options::parse(cargo, Mode::Sim, base.is_some())?;
-	Ok((query.clone(), base, options))
+	if native && let Some(base) = base {
+		return Err(format!(
+			"swole inspect --native samples one tree, so it takes no <base> ({base}): compare natively with swole bench \
+			 {base}, or by line and instruction under Valgrind with swole inspect <benchmark> {base}"
+		));
+	}
+	// The same parser every mode reads `-- cargo args` with: a native sample builds as bench does.
+	let mode = if native { Mode::Bench } else { Mode::Sim };
+	let options = Options::parse(cargo, mode, base.is_some())?;
+	Ok(Arguments {
+		query: query.clone(),
+		base,
+		native,
+		options,
+	})
 }
 
 /// Fails unless `objdump` runs, before a build or a profile is spent on a run that cannot finish.
-fn disassembler() -> Result<(), String> {
+pub(crate) fn disassembler() -> Result<(), String> {
 	match Command::new(OBJDUMP).arg("--version").output() {
 		Ok(out) if out.status.success() => Ok(()),
 		_ => Err(format!(
@@ -134,10 +171,7 @@ fn pick(jobs: Vec<Job>, name: Name, tree: &Path) -> Result<Job, String> {
 
 /// Everything one side's profile gives.
 struct Side {
-	/// The Cargo workspace's root, which a build records as a placeholder, and the git
-	/// repository's top, which a source outside the workspace's remap, such as C's, is named by.
-	workspace: PathBuf,
-	repo: PathBuf,
+	tree: Tree,
 	benchmark: Benchmark,
 	/// Whether another thread ran beside the benchmark, which Valgrind counts too, and whether its
 	/// harness says, as CodSpeed's does not.
@@ -184,27 +218,8 @@ fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), 
 		.ok_or(format!("{name} measured nothing"))?;
 	let threaded = crate::perf::threads(&profiled.stdout).contains(&name);
 	let watched = job.watched();
-	// A build records the workspace as a placeholder, which its sources are read through.
-	let workspace = cargo::workspace_root(&dir, cargo)?
-		.canonicalize()
-		.map_err(|e| format!("cannot resolve the workspace's root: {e}"))?;
-	// The repository holds the workspace, which may be a directory of it; outside one, the workspace is it.
-	let repo = Command::new("git")
-		.args(["rev-parse", "--show-toplevel"])
-		.current_dir(&workspace)
-		.output()
-		.ok()
-		.filter(|out| out.status.success())
-		.and_then(|out| {
-			PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
-				.canonicalize()
-				.ok()
-		})
-		.filter(|repo| workspace.starts_with(repo))
-		.unwrap_or_else(|| workspace.clone());
 	let side = Side {
-		workspace,
-		repo,
+		tree: Tree::find(&dir, cargo)?,
 		benchmark,
 		threaded,
 		watched,
@@ -229,6 +244,85 @@ fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), 
 		));
 	}
 	Ok((name, side))
+}
+
+/// Where a benchmark's sources are: the Cargo workspace's root, which a build records as a
+/// placeholder, and the git repository's top, which a source outside the workspace's remap, such
+/// as C's, is named by.
+struct Tree {
+	workspace: PathBuf,
+	repo: PathBuf,
+}
+
+impl Tree {
+	/// The sources of the workspace in `dir` that `cargo` selects.
+	fn find(dir: &Path, cargo: &[String]) -> Result<Self, String> {
+		let workspace = cargo::workspace_root(dir, cargo)?
+			.canonicalize()
+			.map_err(|e| format!("cannot resolve the workspace's root: {e}"))?;
+		// The repository holds the workspace, which may be a directory of it; outside one, the
+		// workspace is it.
+		let repo = Command::new("git")
+			.args(["rev-parse", "--show-toplevel"])
+			.current_dir(&workspace)
+			.output()
+			.ok()
+			.filter(|out| out.status.success())
+			.and_then(|out| {
+				PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
+					.canonicalize()
+					.ok()
+			})
+			.filter(|repo| workspace.starts_with(repo))
+			.unwrap_or_else(|| workspace.clone());
+		Ok(Self { workspace, repo })
+	}
+
+	/// What `path` is called in the tables: relative to the repository, or under Rust's library or
+	/// a registry's crate, so a base's worktree and the working tree name a file alike.
+	fn shown(&self, path: &str) -> String {
+		// Relative to the repository, whichever way the file is named: through the workspace
+		// placeholder, or by an absolute path a remap of rustc's does not reach, as C code built
+		// with debuginfo records.
+		let real = match path.strip_prefix(cargo::WORKSPACE) {
+			Some(rest) => self.workspace.join(rest.trim_start_matches('/')),
+			None => PathBuf::from(path),
+		};
+		if let Ok(rest) = real.strip_prefix(&self.repo) {
+			return rest.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+		}
+		if let Some((_, rest)) = path.split_once("/lib/rustlib/src/rust/") {
+			return rest.to_owned();
+		}
+		if let Some(rest) = path.strip_prefix("/rustc/") {
+			return rest.split_once('/').map_or(rest, |(_, rest)| rest).to_owned();
+		}
+		if let Some((_, rest)) = path.split_once("/registry/src/") {
+			return rest.split_once('/').map_or(rest, |(_, rest)| rest).to_owned();
+		}
+		path.to_owned()
+	}
+
+	/// The source text of line `line` of the file a profile names `file`, trimmed, or nothing when
+	/// it cannot be read.
+	fn source(&self, cache: &mut BTreeMap<String, Option<Vec<String>>>, file: &str, line: u64) -> String {
+		let path = match file.strip_prefix(cargo::WORKSPACE) {
+			Some(rest) => format!("{}{rest}", self.workspace.display()),
+			None => file.to_owned(),
+		};
+		let text = cache
+			.entry(path.clone())
+			.or_insert_with(|| Some(std::fs::read_to_string(path).ok()?.lines().map(str::to_owned).collect()));
+		let text = text
+			.as_ref()
+			.and_then(|lines| lines.get((line as usize).checked_sub(1)?))
+			.map_or("", |text| text.trim());
+		let mut cut: String = text.chars().take(70).collect();
+		if text.chars().count() > 70 {
+			cut.push('…');
+		}
+		cut
+	}
 }
 
 /// An executable's function symbols and `.text`.
@@ -367,38 +461,13 @@ impl Side {
 		spots
 	}
 
-	/// What `path` is called in the tables: relative to the repository, or under Rust's library or
-	/// a registry's crate, so a base's worktree and the working tree name a file alike.
-	fn shown(&self, path: &str) -> String {
-		// Relative to the repository, whichever way the file is named: through the workspace
-		// placeholder, or by an absolute path a remap of rustc's does not reach, as C code built
-		// with debuginfo records.
-		let real = match path.strip_prefix(cargo::WORKSPACE) {
-			Some(rest) => self.workspace.join(rest.trim_start_matches('/')),
-			None => PathBuf::from(path),
-		};
-		if let Ok(rest) = real.strip_prefix(&self.repo) {
-			return rest.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
-		}
-		if let Some((_, rest)) = path.split_once("/lib/rustlib/src/rust/") {
-			return rest.to_owned();
-		}
-		if let Some(rest) = path.strip_prefix("/rustc/") {
-			return rest.split_once('/').map_or(rest, |(_, rest)| rest).to_owned();
-		}
-		if let Some((_, rest)) = path.split_once("/registry/src/") {
-			return rest.split_once('/').map_or(rest, |(_, rest)| rest).to_owned();
-		}
-		path.to_owned()
-	}
-
 	/// Each source line's cost, summed over functions that share it, by shown path and line, with
 	/// the file as the profile names it; code with no source location is left out.
 	fn lines(&self) -> BTreeMap<(String, u64), Line<'_>> {
 		let mut lines: BTreeMap<(String, u64), Line> = BTreeMap::new();
 		for hot in self.benchmark.detail.values() {
 			for ((file, line), costs) in hot.lines.iter().filter(|((file, _), _)| file != UNKNOWN) {
-				let entry = lines.entry((self.shown(file), *line)).or_insert_with(|| Line {
+				let entry = lines.entry((self.tree.shown(file), *line)).or_insert_with(|| Line {
 					costs: Costs::default(),
 					file,
 				});
@@ -417,27 +486,6 @@ impl Side {
 			}
 		}
 		sum
-	}
-
-	/// The source text of line `line` of the file the profile names `file`, trimmed, or nothing when
-	/// it cannot be read.
-	fn source(&self, cache: &mut BTreeMap<String, Option<Vec<String>>>, file: &str, line: u64) -> String {
-		let path = match file.strip_prefix(cargo::WORKSPACE) {
-			Some(rest) => format!("{}{rest}", self.workspace.display()),
-			None => file.to_owned(),
-		};
-		let text = cache
-			.entry(path.clone())
-			.or_insert_with(|| Some(std::fs::read_to_string(path).ok()?.lines().map(str::to_owned).collect()));
-		let text = text
-			.as_ref()
-			.and_then(|lines| lines.get((line as usize).checked_sub(1)?))
-			.map_or("", |text| text.trim());
-		let mut cut: String = text.chars().take(70).collect();
-		if text.chars().count() > 70 {
-			cut.push('…');
-		}
-		cut
 	}
 }
 
@@ -826,7 +874,9 @@ fn source(out: &mut String, base: Option<&Side>, head: &Side, cache: &mut BTreeM
 			Some(found) => Some((head, found)),
 			None => base.zip(was.as_ref().and_then(|was| was.get(key))),
 		};
-		let text = found.map_or(String::new(), |(side, found)| side.source(cache, found.file, *line));
+		let text = found.map_or(String::new(), |(side, found)| {
+			side.tree.source(cache, found.file, *line)
+		});
 		let show = |pick: fn(&Costs) -> u64| {
 			let of = |lines: &Lines| lines.get(key).map_or(0, |line| pick(&line.costs));
 			match &was {
@@ -854,11 +904,30 @@ struct Insn {
 /// `spot`'s instructions as objdump disassembles its symbol in `side`'s executable.
 fn disassemble(side: &Side, spot: &Spot) -> Result<Vec<Insn>, String> {
 	let (start, size) = spot.symbol.expect("only a function with a symbol is disassembled");
+	let insns = objdump(&side.elf.path, start, size)?;
+	// Every instruction the profile costs is one the disassembly has, or one of them was misread.
+	let ran: u64 = insns
+		.iter()
+		.filter_map(|insn| spot.instrs.get(&insn.address))
+		.map(|instr| instr.costs.ir())
+		.sum();
+	if ran != spot.costs.ir() {
+		return Err(format!(
+			"the profile of {} ran {} instructions at addresses {OBJDUMP} lists {ran} of",
+			spot.name(),
+			spot.costs.ir()
+		));
+	}
+	Ok(insns)
+}
+
+/// The instructions objdump disassembles in the `size` bytes at address `start` of the ELF file `path`.
+fn objdump(path: &Path, start: u64, size: u64) -> Result<Vec<Insn>, String> {
 	let out = Command::new(OBJDUMP)
 		.args(["--disassemble", "--demangle", "--no-show-raw-insn", "--wide"])
 		.arg(format!("--start-address={start:#x}"))
 		.arg(format!("--stop-address={:#x}", start + size))
-		.arg(&side.elf.path)
+		.arg(path)
 		.output()
 		.map_err(|e| format!("cannot run {OBJDUMP}: {e}"))?;
 	if !out.status.success() {
@@ -879,29 +948,22 @@ fn disassemble(side: &Side, spot: &Spot) -> Result<Vec<Insn>, String> {
 		})
 		.collect();
 	if insns.is_empty() {
-		return Err(format!("{OBJDUMP} listed no instruction at {start:#x}"));
-	}
-	// Every instruction the profile costs is one the disassembly has, or one of them was misread.
-	let ran: u64 = insns
-		.iter()
-		.filter_map(|insn| spot.instrs.get(&insn.address))
-		.map(|instr| instr.costs.ir())
-		.sum();
-	if ran != spot.costs.ir() {
 		return Err(format!(
-			"the profile of {} ran {} instructions at addresses {OBJDUMP} lists {ran} of",
-			spot.name(),
-			spot.costs.ir()
+			"{OBJDUMP} listed no instruction at {start:#x} in {}",
+			path.display()
 		));
 	}
 	Ok(insns)
 }
 
 /// An instruction without objdump's `<symbol+offset>` after a jump inside its own function, which
-/// its address already says.
+/// its address already says. A `#` before the symbol starts objdump's comment on an operand, while
+/// one inside it is the symbol's, as a closure's `{closure#0}` is.
 fn shown(text: &str) -> String {
 	match text.find(" <") {
-		Some(at) if text[at..].contains("+0x") && text.ends_with('>') && !text.contains('#') => text[..at].to_owned(),
+		Some(at) if text[at..].contains("+0x") && text.ends_with('>') && !text[..at].contains('#') => {
+			text[..at].to_owned()
+		}
 		_ => text.to_owned(),
 	}
 }
@@ -1036,7 +1098,7 @@ fn listing(out: &mut String, side: &Side, spot: &Spot, insns: Vec<Insn>, note: &
 			group(instr.costs.ir()),
 			group(instr.costs.cycles()),
 			insn.text,
-			side.shown(file),
+			side.tree.shown(file),
 			line
 		);
 	}
@@ -1148,7 +1210,7 @@ fn diff(
 				format!(
 					"{} cycles, {}:{}",
 					group(instr.costs.cycles()),
-					side.shown(&instr.at.0),
+					side.tree.shown(&instr.at.0),
 					instr.at.1
 				)
 			});
@@ -1187,6 +1249,21 @@ mod tests {
 		assert_eq!(moved(None, 1500), "1,500");
 		assert_eq!(moved(Some(1000), 1500), "1,000 → 1,500 (+50.0%)");
 		assert_eq!(moved(Some(0), 4), "0 → 4");
+	}
+
+	#[test]
+	fn drops_the_symbol_of_a_jump_within_its_function() {
+		assert_eq!(shown("jne    1c4a0 <loops::sum+0xb0>"), "jne    1c4a0");
+		assert_eq!(
+			shown("jne    1eff0 <<a::Fresh<b::{closure#0}> as a::Sampler>::time+0x240>"),
+			"jne    1eff0"
+		);
+		// A call names its callee, and a comment the symbol an operand reads.
+		assert_eq!(shown("call   1d400 <__rust_alloc>"), "call   1d400 <__rust_alloc>");
+		assert_eq!(
+			shown("lea    0x2f6e(%rip),%rax        # 4f3a0 <x+0x10>"),
+			"lea    0x2f6e(%rip),%rax        # 4f3a0 <x+0x10>"
+		);
 	}
 
 	#[test]
@@ -1255,13 +1332,37 @@ mod tests {
 	fn takes_a_benchmark_and_a_base() {
 		let args = |list: &[&str]| strings(list);
 		let given = args(&["a::b", "main", "--", "-p", "x"]);
-		let (query, base, options) = arguments(&given).unwrap();
-		assert_eq!((query.as_str(), base), ("a::b", Some("main")));
-		assert_eq!(options.cargo, ["-p", "x"]);
-		assert_eq!(arguments(&args(&["a::b"])).unwrap().1, None);
+		let parsed = arguments(&given).unwrap();
+		assert_eq!(
+			(parsed.query.as_str(), parsed.base, parsed.native),
+			("a::b", Some("main"), false)
+		);
+		assert_eq!(parsed.options.cargo, ["-p", "x"]);
+		assert_eq!(arguments(&args(&["a::b"])).unwrap().base, None);
 		assert!(arguments(&args(&[])).is_err());
 		assert!(arguments(&args(&["--out", "x"])).is_err());
 		assert!(arguments(&args(&["a", "b", "c"])).is_err());
+		// Sampled natively, the flag before or after the name, with cargo's args.
+		for given in [
+			&["--native", "a::b", "--", "-p", "x"][..],
+			&["a::b", "--native", "--", "-p", "x"],
+		] {
+			let given = args(given);
+			let parsed = arguments(&given).unwrap();
+			assert_eq!(
+				(parsed.query.as_str(), parsed.base, parsed.native),
+				("a::b", None, true)
+			);
+			assert_eq!(parsed.options.cargo, ["-p", "x"]);
+		}
+		assert!(arguments(&args(&["--native"])).is_err());
+		// A native sample of one tree takes no base.
+		let based = args(&["--native", "a::b", "main"]);
+		let based = arguments(&based).err().unwrap();
+		assert!(
+			based.starts_with("swole inspect --native samples one tree, so it takes no <base> (main)"),
+			"{based}"
+		);
 	}
 
 	#[test]
@@ -1286,8 +1387,10 @@ mod tests {
 			lines: BTreeMap::new(),
 		};
 		let side = Side {
-			workspace: PathBuf::new(),
-			repo: PathBuf::new(),
+			tree: Tree {
+				workspace: PathBuf::new(),
+				repo: PathBuf::new(),
+			},
 			benchmark: Benchmark {
 				name: "b".to_owned(),
 				costs: ir(15),
@@ -1392,8 +1495,10 @@ mod tests {
 			lines: BTreeMap::new(),
 		};
 		let side = Side {
-			workspace: PathBuf::new(),
-			repo: PathBuf::new(),
+			tree: Tree {
+				workspace: PathBuf::new(),
+				repo: PathBuf::new(),
+			},
 			benchmark: Benchmark {
 				name: "b".to_owned(),
 				costs: ir(12),
@@ -1478,8 +1583,10 @@ mod tests {
 			costs
 		};
 		let side = |workspace: &str, repo: &str| Side {
-			workspace: PathBuf::from(workspace),
-			repo: PathBuf::from(repo),
+			tree: Tree {
+				workspace: PathBuf::from(workspace),
+				repo: PathBuf::from(repo),
+			},
 			benchmark: Benchmark {
 				name: "b".to_owned(),
 				costs: ir,
@@ -1507,14 +1614,17 @@ mod tests {
 		// A file of the workspace by its placeholder, and one outside the workspace's remap, such as
 		// C a build script compiled in the repository beside it, read alike on both sides.
 		for side in [&base, &head] {
-			assert_eq!(side.shown("${workspace}/src/a.rs"), "rs/src/a.rs");
+			assert_eq!(side.tree.shown("${workspace}/src/a.rs"), "rs/src/a.rs");
 			assert_eq!(
-				side.shown(&format!("{}/src/a.rs", side.workspace.display())),
+				side.tree.shown(&format!("{}/src/a.rs", side.tree.workspace.display())),
 				"rs/src/a.rs"
 			);
-			assert_eq!(side.shown(&format!("{}/native/b.c", side.repo.display())), "native/b.c");
+			assert_eq!(
+				side.tree.shown(&format!("{}/native/b.c", side.tree.repo.display())),
+				"native/b.c"
+			);
 		}
 		// Whole path components only.
-		assert_eq!(head.shown("/home/me/repo-utils/a.c"), "/home/me/repo-utils/a.c");
+		assert_eq!(head.tree.shown("/home/me/repo-utils/a.c"), "/home/me/repo-utils/a.c");
 	}
 }

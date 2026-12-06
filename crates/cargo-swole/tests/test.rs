@@ -1016,6 +1016,90 @@ mod isolation {{
 		assert_eq!(after.modified().unwrap(), before.modified().unwrap());
 	}
 
+	/// A failing test sees the caller's `RUST_BACKTRACE` and `RUST_LOG` but no other variable of
+	/// its, and what it logs straight to stderr shows; a pass replays whatever `RUST_BACKTRACE`
+	/// says, but only under the `RUST_LOG` it ran with, and neither variable rebuilds.
+	#[test]
+	fn forwards_the_callers_diagnostics_and_keys_only_rust_log() {
+		// One package of one library, so a run whose build inputs match replays without Cargo.
+		let dir = scratch("swole-test-diagnostics");
+		std::fs::create_dir_all(dir.join("src")).unwrap();
+		std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"fx\"\nedition = \"2024\"\n").unwrap();
+		std::fs::write(
+			dir.join("src/lib.rs"),
+			r#"
+#[cfg(test)]
+mod diagnostics {
+	#[test] fn passes() {}
+	#[test] fn shows() {
+		let var = |name| std::env::var(name).unwrap_or_else(|_| "absent".to_owned());
+		if var("RUST_LOG") == "fail" {
+			// As a logger does, past libtest's capture.
+			std::io::Write::write_all(&mut std::io::stderr(), b"logged straight to stderr\n").unwrap();
+			panic!("seen backtrace={} log=fail host={}", var("RUST_BACKTRACE"), var("FX_HOST_ONLY"));
+		}
+	}
+}
+"#,
+		)
+		.unwrap();
+		// Outside the workspace, whose files it would otherwise move while the first run builds.
+		let cache = scratch("swole-test-diagnostics-cache");
+		let run = |env: &[(&str, &str)]| {
+			let mut command = strict(&dir, &["--no-clippy", "--jobs", "1", "diagnostics::"]);
+			command
+				.env("XDG_CACHE_HOME", &*cache)
+				.env_remove("RUST_BACKTRACE")
+				.env_remove("RUST_LOG")
+				.env("FX_HOST_ONLY", "private")
+				.envs(env.iter().copied());
+			let out = command.output().unwrap();
+			(out.status.success(), text(&out))
+		};
+		let (passed, report) = run(&[]);
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(
+			passed && report.contains("2 passed") && !report.contains("replayed"),
+			"{report}"
+		);
+
+		// The first build of a fresh workspace is not recorded, since files appear in it as it builds.
+		let (passed, report) = run(&[]);
+		assert!(passed && report.contains(REPLAYED), "{report}");
+
+		// A variable the tests read but no build does leaves the recorded build and pass standing.
+		let (passed, report) = run(&[("RUST_BACKTRACE", "1")]);
+		assert!(
+			passed && report.contains(SKIPPED) && report.contains(REPLAYED),
+			"{report}"
+		);
+
+		// Another `RUST_LOG` runs the batch again, without rebuilding, and records it apart.
+		let (passed, report) = run(&[("RUST_LOG", "debug")]);
+		assert!(passed && !report.contains("replayed"), "{report}");
+		assert!(!report.contains("Compiling "), "{report}");
+		let (passed, report) = run(&[("RUST_LOG", "debug")]);
+		assert!(
+			passed && report.contains(SKIPPED) && report.contains(REPLAYED),
+			"{report}"
+		);
+
+		// Both reach a failing test, whose pass under no `RUST_LOG` does not replay, and the
+		// caller's other variables do not.
+		let (passed, report) = run(&[("RUST_BACKTRACE", "1"), ("RUST_LOG", "fail")]);
+		assert!(!passed, "{report}");
+		assert!(
+			report.contains("seen backtrace=1 log=fail host=absent")
+				&& report.contains("stack backtrace")
+				&& report.contains("logged straight to stderr"),
+			"{report}"
+		);
+	}
+
 	/// Whether a fork of this test binary may create the user, network, IPC, and mount namespaces a
 	/// batch runs in and map its user into them, the first steps of swole's own setup. AppArmor
 	/// grants user namespaces per executable, so `unshare` from the dev shell may succeed where an
@@ -1071,7 +1155,10 @@ mod cached {
 		dir
 	}
 
-	const REPLAYED: &str = "1 of 1 batch passed before with the same inputs";
+	/// Each of the cache fixture's five tests is a batch of its own, whatever `--jobs` is.
+	const REPLAYED: &str = "5 of 5 batches passed before with the same inputs";
+	/// The path fixture's one test is a single batch.
+	const REPLAYED_ONE: &str = "1 of 1 batch passed before with the same inputs";
 
 	#[test]
 	fn caches_passing_batches_across_checkouts_until_an_input_changes() {
@@ -1079,8 +1166,8 @@ mod cached {
 		let dir = cached_fixture("swole-test-cache");
 		// A Nix shell entered in each checkout links its binaries with that checkout's `$out/lib`.
 		let shell = std::env::var("out").map(|out| format!("{out}/lib"));
-		let run = |dir: &Path, args: &[&str]| {
-			let mut flags = vec!["--no-clippy", "--jobs", "1"];
+		let run_jobs = |dir: &Path, jobs: &str, args: &[&str]| {
+			let mut flags = vec!["--no-clippy", "--jobs", jobs];
 			flags.extend(args);
 			flags.push("cached::");
 			let mut linked = vec![format!("-rpath {}/outputs/out/lib", dir.display())];
@@ -1107,6 +1194,7 @@ mod cached {
 				.unwrap();
 			(out.status.success(), text(&out))
 		};
+		let run = |dir: &Path, args: &[&str]| run_jobs(dir, "1", args);
 		let results = || server.state.lock().unwrap().results("swole test");
 		let (passed, report) = run(&dir, &[]);
 		if report.contains("cannot set up the test namespaces")
@@ -1119,22 +1207,28 @@ mod cached {
 			passed && report.contains("6 passed, 0 failed, 1 ignored") && !report.contains("replayed"),
 			"{report}"
 		);
-		assert_eq!(results(), 1, "{report}");
+		assert_eq!(results(), 5, "{report}");
 		let (passed, report) = run(&dir, &[]);
 		assert!(
 			passed && report.contains(REPLAYED) && report.contains("6 passed, 0 failed, 1 ignored"),
 			"{report}"
 		);
+		// A host with more cores, or another `--jobs`, replays the same batches rather than
+		// splitting the tests afresh.
+		let (passed, report) = run_jobs(&dir, "4", &[]);
+		assert!(passed && report.contains(REPLAYED), "{report}");
+		assert_eq!(results(), 5);
 
 		// Another checkout at another path, with a cache of its own, finds the pass remotely: its
 		// build remapped the checkout's path, so it built the same binary.
 		let other = cached_fixture("swole-test-cache-other");
 		let (passed, report) = run(&other, &[]);
 		assert!(passed && report.contains(REPLAYED), "{report}");
-		assert_eq!(results(), 1);
+		assert_eq!(results(), 5);
 
-		// An edited file, a path that appeared, and a new directory entry each run the batch again,
-		// whose test then fails, so nothing is recorded; restoring each replays the pass.
+		// An edited file, a path that appeared, and a new directory entry each run the one batch
+		// that read it again, whose test then fails, so nothing is recorded and the other four replay;
+		// restoring each replays the pass.
 		// Each path either holds a file the test reads, edited, or is one that appears.
 		for (path, edited) in [
 			("fixtures/data", true),
@@ -1145,7 +1239,7 @@ mod cached {
 			std::fs::write(&path, "2").unwrap();
 			let (passed, report) = run(&other, &[]);
 			assert!(
-				!passed && report.contains("1 failed") && !report.contains("replayed"),
+				!passed && report.contains("1 failed") && report.contains("4 of 5 batches passed before"),
 				"{report}"
 			);
 			match edited {
@@ -1155,12 +1249,17 @@ mod cached {
 			let (passed, report) = run(&other, &[]);
 			assert!(passed && report.contains(REPLAYED), "{report}");
 		}
-		assert_eq!(results(), 1);
+		assert_eq!(results(), 5);
 
 		// A stricter timeout is another key, recorded apart.
-		let (passed, report) = run(&other, &["--timeout", "30s"]);
+		let (passed, report) = run_jobs(&other, "8", &["--timeout", "30s"]);
 		assert!(passed && !report.contains("replayed"), "{report}");
-		assert_eq!(results(), 2);
+		assert_eq!(results(), 10);
+
+		// A host with fewer cores replays what one with more recorded.
+		let (passed, report) = run(&other, &["--timeout", "30s"]);
+		assert!(passed && report.contains(REPLAYED), "{report}");
+		assert_eq!(results(), 10);
 
 		// Runs whose results the host can move neither replay nor record.
 		let writes = || server.state.lock().unwrap().requests.len();
@@ -1203,7 +1302,7 @@ mod embeds {
 		let out = strict(&dir, &["--no-clippy", "embeds::"]).output().unwrap();
 		let report = text(&out);
 		assert!(
-			out.status.success() && report.contains(note) && report.contains(REPLAYED),
+			out.status.success() && report.contains(note) && report.contains(REPLAYED_ONE),
 			"{report}"
 		);
 	}

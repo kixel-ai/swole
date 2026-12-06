@@ -42,7 +42,7 @@ Use a runner and harness from the same release: the runner refuses a harness who
 version differs from its own, and `cargo install --locked cargo-swole@<version>` pins one. A Git
 or Nix build of a revision pairs with the harness at that same revision, since two revisions
 sharing a version pass the check. Outside Nix, put Valgrind 3.20 or later on `PATH`
-for `sim` and `inspect`, and `objdump` for `inspect`.
+for `sim` and `inspect` (but not `inspect --native`), and `objdump` for `inspect`.
 
 The commands below show usage with swole harness targets. CodSpeed targets execute their
 benchmarks during discovery, including `swole list`. Run `swole --help` for the installed
@@ -52,10 +52,11 @@ runner's full command and option list.
 swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
 swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
 swole bench [<base>] [--save-builds <dir>] [--base-builds <dir>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
-swole inspect <benchmark> [<base>] [-- <cargo bench args>]
+swole inspect [--native] <benchmark> [<base>] [-- <cargo bench args>]
 swole bisect <good> <bad> [--mode quick|sim] [--benchmarks <file>] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
 swole list [-- <cargo bench args>]   # each benchmark's name a line, as --benchmarks reads them, none run
 swole fingerprint sim|quick|bench
+swole doctor [--json]   # what this host lets swole measure and test, and how to grant the rest
 ```
 
 With `<base>`, a commit, each mode measures `<base>` as well as the working tree and prints
@@ -193,11 +194,13 @@ instructions, and two layouts or branch patterns that run the same instructions 
 Simulating takes Callgrind two to three times as long as counting alone: 2.2 times, 5.5 s to 12.3 s,
 on a debug build's loop of 20 million loads and stores.
 
-Callgrind stays the simulator because no alternative beats it by enough. A prototype QEMU TCG
-plugin measured slower than Callgrind on moq's benchmarks, and a DynamoRIO client is estimated
-at about 3 times as fast at best. Both would count at addresses the host kernel picks, so their
-misses would stop repeating across hosts. [docs/sim-backends.md](https://github.com/kixel-ai/swole/blob/main/docs/sim-backends.md) records the
-numbers.
+Callgrind is the simulator today. A QEMU TCG plugin and a DynamoRIO client do not beat it by
+enough, and both would count at addresses the host kernel picks, so their misses would stop
+repeating across hosts. A prototype built-in x86_64 translator counted moq's, rind's, and swole's
+benchmarks 5 to 14 times faster, basic heap totals included in the same pass, and the 8 it
+compared repeated exactly across runs and across two hosts presented the same CPUID and libc. It
+does not yet run threads, deliver signals, or attribute costs to callers and lines. [docs/sim-backends.md](https://github.com/kixel-ai/swole/blob/main/docs/sim-backends.md)
+records the numbers.
 
 ### Hot functions
 
@@ -610,7 +613,12 @@ loop glibc picks by alignment would follow, and pinned to the CPUs of one core P
 whose cores are of two kinds, such as Intel's P- and E-cores, each kind has its own PMU, which
 counts only on its own cores and whose cores report their own cache sizes, from which glibc
 sizes its copies; so every job runs on the kind with the most cores, and `--jobs` defaults to
-how many there are. A job takes one process for each pass of counters the probe packed.
+how many there are. A job takes one process for each pass of counters the probe packed. Every
+process of a run, the [allocation pass](#allocations)'s too, launches the run's one copy of its
+target's executable, made in the run's own directory, so a build that relinks the target mid-run,
+as another `cargo` sharing its target directory can, neither fails a launch nor changes what a
+later process counts. On Windows, each runs its original executable, so a DLL beside it still
+loads.
 
 swole opens each job's counters itself, in the job's process just before it `exec`s the target,
 each counting the thread that runs the benchmark. The harness starts them after the case's setup
@@ -681,6 +689,45 @@ scaling each up by a guess. swole never lets it: the probe packs the counters in
 each fit the PMU, by opening them together and checking every one counted the whole time, and
 a job runs one pass for each group, so no counter shares the PMU with another of the run's. A
 counter some other user of the PMU still crowded out fails the run.
+
+### Doctor
+
+`swole doctor` reports every optional capability this host gives swole, with the probes the runs
+themselves use, and changes nothing: it leases no core, writes no cpufreq policy or cache, and
+builds or runs no benchmark. It names the executable it probed and whether that holds `CAP_PERFMON`, and
+notes when `cargo swole` runs a `cargo-swole` without the capability a `swole` beside it holds.
+Each check is `available`, `denied` (a permission or setting grants it), `unsupported` (the
+hardware, the kernel, or a missing tool lacks it), or `indeterminate` (a probe it needs could not
+run), and each that is not available says what it would unlock and the commands that grant it:
+`sysctl`, `setcap` or a NixOS wrapper, a tracefs mount, a cpufreq `tmpfiles.d` rule, `ulimit -s`,
+or an AppArmor profile that lets swole's test batches alone create user namespaces. It probes the
+test sandbox through the executable batches run through, whose confinement decides it.
+
+| check | for | probes |
+| --- | --- | --- |
+| `quick_counters` | `quick` | the counters `quick` opens, on its own PMU |
+| `bench_counters` | `bench` | the counters `bench` opens, on its own PMU |
+| `perf_kernel` | `bench` | tier L1, the kernel's counts |
+| `sampling` | `bench` | `cycles:pp`, for [hot functions](#functions) |
+| `offcpu_tracing` | `bench` | tier L-1, [off-CPU waits](#off-cpu-waits) |
+| `cpufreq_governor` | `bench` | the `performance` governor, as [Cores](#cores) sets it |
+| `valgrind` | `sim`, `inspect`, `bisect` | Valgrind's version |
+| `valgrind_cpu_features` | `sim` | the [CPU features Valgrind hides](#cpu-features-valgrind-hides) |
+| `stack_limit` | `quick`, `sim`, `bench` | room for a padded launch |
+| `tmp_exec` | `sim` | an executable `/tmp` |
+| `objdump` | `inspect` | the disassembler |
+| `test_sandbox` | `test` | `swole test`'s namespaces, read-only mounts, and Landlock |
+| `test_io_uring` | `test` | an io_uring inside the sandbox |
+
+`--json` prints the same as one object: `schema_version`, `executable` (`path`, `cap_perfmon`,
+and any `note`), the names of the checks not available under `degraded`, and `checks`, each with
+its `name`, `state`, `affects`, `detail`, `unlocks`, and `fix` commands. It exits 0 whatever is
+missing, and fails only when a probe itself errs.
+
+A `quick`, `sim`, or `bench` run that a capability the host could grant limits (one `denied` or
+`indeterminate`) prints one line on stderr naming each, `hint: this host limits the run (sampling
+denied, ...): ...`, and its `--report` holds the checks that run depends on as `capabilities`,
+the same object without `executable`, whose `degraded` lists every check not available.
 
 ### Privileges
 
@@ -887,15 +934,16 @@ support names its benchmarks' files with `\`, which `bench` pairs and `--benchma
 ### Functions
 
 When a paired benchmark's time changes, its interval leaving out no change, `swole bench <base>`
-compares each side's sampled CPU cycles by function: a threaded benchmark can finish sooner on
-more cycles, so the functions it names are where its cycles moved, not always its time. On the CPUs its times took, it runs each side once more, in a
-timed process of its own, over a quarter second of calls, sampling `cycles:pp`: precise cycles,
-which the kernel takes with AMD's IBS op or Intel's PEBS, every 250,007 cycles, some 20,000
-times a second. Intel's samples land on the instruction its cycles end on; AMD's land on the op
-IBS tagged as it dispatched, which tracks the op mix more than where a stall's cycles go
-([#196](https://github.com/kixel-ai/swole/issues/196)). It samples each of those CPUs
-whole and keeps the process's samples alone, since an event each thread inherited would start its
-period afresh with every thread and miss a worker that lives shorter than one. The harness starts
+compares each side's function profile. On the CPUs it timed, it runs each side once more in a
+timed process of its own over a quarter second of calls, sampling `cycles:pp` at an initial period
+of 250,007. Intel PEBS reports sampled CPU cycles, using each sample's period as its weight.
+AMD IBS reports dispatch samples, with one count for each tagged op. The AMD shares follow
+the op mix across calls. In the audit a cheap caller received about 87% of the samples while
+a DRAM load in its callee dominated the runtime.
+[AMD attribution audit](docs/native-inspect.md#cross-function-attribution-in-bench)
+
+swole samples each of those CPUs whole and keeps the process's samples alone, since an event each
+thread inherited would start its period afresh and miss a worker that lives shorter than one. The harness starts
 the sampling as its clock starts and stops it as the clock stops, so setup, steps, and inputs
 built between calls stay out of a profile as they stay out of a time, and neither the times nor
 the counters share a process with it. swole resolves each sample's instruction pointer against
@@ -904,25 +952,28 @@ benchmarks with (rustc's `-Cdebuginfo=limited -Cstrip=none`, after its Cargo pro
 which leave both the code it times and what Cargo tells build scripts as they are), and names the
 innermost function inlined there that is not Rust's standard library's, whose generic helpers
 count as the code that called them; a sample in the kernel counts as `[kernel]`. A table under
-the measures prints the three to five functions whose sampled self cycles a call (`~`), on every
-thread, moved the benchmark's cycles most its way, past three only until they explain the
-majority of that change, and `--report` writes every function of each side under the
-benchmark's `functions`. A profile whose sampling the kernel stopped for a while, since its
-interrupts came faster than `kernel.perf_event_max_sample_rate` allows, runs again at about twice
-the period, then four times it, which the run's later profiles start from, and a paired side runs
-again at the coarser period the other ended at, so both sides compare at one resolution. A sample the kernel dropped, a stretch it stopped sampling
-even at the coarsest period, or a ring buffer that filled fails the run where the final verdict flags the change, since the other
-functions would claim its cycles; elsewhere the benchmark names no functions, and says why. A benchmark
-that times itself names no functions, since its calls may hold work its time leaves out, nor does
-one whose two sides' clocks bracket unlike windows, such as a sample's calls in one and each call
-alone in the other.
+the measures prints the three to five functions whose sampled self cost per call (`~`), on every
+thread, moved most in the same direction as the profile's total, past three only until they
+explain the majority of that change. `--report` writes every function of each side under the
+benchmark's `functions`. Each function's `value` is per call in the profile's `unit`, `cycles`
+for PEBS and `samples` for IBS. If the kernel throttles sampling because interrupts arrive faster
+than `kernel.perf_event_max_sample_rate` allows, the profile retries at about twice the initial
+period, then four times it. Later profiles start at the coarser period. In a pair, whichever side
+used a finer period reruns at the coarser one so both sides compare at one resolution. A coarser
+period can lower AMD dispatch samples per call even when the benchmark does the same work.
+Use the paired comparison for per-call deltas, since separate runs can settle on different
+periods. A sample the kernel dropped, throttling at the coarsest period, or a full ring buffer
+fails the run where the final verdict flags the change. Elsewhere the benchmark names no
+functions and says why. A benchmark that times itself names no functions, since its calls may
+hold work its time leaves out, nor does one whose two sides' clocks bracket unlike windows,
+such as a sample's calls in one and each call alone in the other.
 
 `swole bench` without a base profiles every benchmark the same way, after timing and counting
-it, and prints each one's hottest functions by sampled self cycles a call, with their share of
-the benchmark's sampled cycles, in the table shape standalone `sim` triages with: up to three
+it, and prints each one's hottest functions by sampled self cost per call, with their share of
+the profile total, in the table shape standalone `sim` triages with: up to three
 each in a suite of at most 10 benchmarks or with `--all-details`, else each one's hottest alone.
 A benchmark timed a call at a time shows no `[kernel]` row, since the syscalls that start and stop
-its sampling around each call put cycles of their own there. `--report` writes every function
+its sampling around each call put samples of their own there. `--report` writes every function
 under the benchmark's `functions.head`, in the paired shape. A profile that misses samples fails
 the run, as does one the PMU sampled for less than all the time its sampling was on, as when
 another perf event holds IBS or PEBS; one whose calls ran too few cycles to take any, as calls
@@ -1202,6 +1253,43 @@ and the breakdown's frontend bound, where it counts one, grown past its spread,
 `likely code alignment`: the same code at other addresses, as an unrelated change can shift it.
 A sampled measure counts only past its spread, a side counted once past its one value.
 
+### Findings
+
+A standalone `sim`, `quick`, or `bench` run flags where each benchmark is worth investigating,
+after its other tables: a `Findings to investigate` table, every finding of a suite of at most ten
+benchmarks or with `--all-details`, else each one's likeliest, and in `--report` each benchmark's
+`findings`, the likeliest first. Each holds its `kind`, its `impact` (how far past its threshold its
+evidence is, the bound nearest the threshold over it, or the reverse for a measure that must stay
+over one), its `severity` (`high` from 4, `medium` from 2, else `low`), a `summary` saying where to
+look, and the `evidence` it cites, each measure as the report holds it, with the `threshold` it is
+past and its `direction`, `above` or `below`. A sampled measure flags only when its whole spread
+is past: its least above a threshold, its most below one.
+
+| kind | flags |
+|---|---|
+| `alloc-churn` | `alloc_churn`, `alloc_bytes` over `peak_live_bytes`, above 10 |
+| `alloc-count` | above 1 allocation per 1000 instructions |
+| `tiny-allocs` | above 50% of 100 or more allocations at 64 bytes or fewer, from an exact `alloc_profile` |
+| `realloc-moves` | above 16 resizes that moved their block, from an exact `alloc_profile` |
+| `major-faults` | above 0.01 major faults a call, always `high` |
+| `minor-faults` | above 1 minor fault a call, as glibc's `mmap` of each allocation over 128 KiB takes |
+| `dtlb-misses`, `itlb-misses` | `dTLB MPKI:u` or `iTLB MPKI:u` above 1 |
+| `ll-misses`, `l1d-misses`, `l1i-misses` | last-level MPKI above 1, L1 data above 20, L1 instruction above 5 |
+| `hot-code-bloat` | under `sim`, `l1i-misses` with one function holding half or more of the I1 misses, which it names |
+| `branch-misses` | a branch miss rate above 5%, or branch MPKI above 5 |
+| `kernel` | the kernel's share of a sample's CPU time, or of the instructions unless inherited counters counted them, above 20% |
+| `off-cpu` | `CPUs busy` below 0.9, as `lock-contention`, `futex-wait`, `blocked`, or `runnable` where a trace names the wait |
+| `low-ipc` | `IPC:u` below 1, as the dominant top-down share where the PMU counts one: `memory-bound`, `core-bound`, `backend-bound`, `branch-mispredicts`, `machine-clears`, `bad-speculation`, `fetch-latency`, `fetch-bandwidth`, or `frontend-bound` |
+| `quadratic-scaling` | a sweep fit as `O(n²)`, on its largest size, always `high` |
+
+`sim` and `quick` count one call after one warm-up, whose cold caches and predictors put a short
+call past every MPKI threshold, so there an MPKI or branch miss rate flags only once the call took
+10,000 misses or more in every sample, and a low IPC only once it ran 10,000,000 instructions. A fault's count
+covers a sample's setup beside its calls, so its finding names either, and `bench` reports each
+fault count with the least and most a sample took a call. A call's `retained_bytes` flags nothing: the harness drops a returned value
+after the call, and a dropped input frees memory, so only growth across calls would show a leak.
+A comparison names causes instead, and writes no `findings`.
+
 ## Scaling
 
 A benchmark whose `#[bench(args = [..])]` are positive numbers, such as `[100, 1_000, 10_000]`, or
@@ -1238,7 +1326,7 @@ fits alone). Unlike the table, it keeps the sweeps that held, and those only one
 
 ## Inspect
 
-`swole inspect <benchmark> [<base>] [-- <cargo bench args>]` says where one benchmark's simulated
+`swole inspect [--native] <benchmark> [<base>] [-- <cargo bench args>]` says where one benchmark's simulated
 cost falls inside its hot functions, so a missed vectorization, an inlining change, a bounds
 check, or bloated code reads off one command. It builds the benchmarks with symbols and line
 tables, like `bench`, and runs the one named, a whole name or any part that names only one,
@@ -1258,9 +1346,21 @@ a watched harness leaves no measured window. It prints:
   more ran.
 
 Valgrind cannot run code paths that need CPU features it lacks, such as AVX-512, and it models
-a fixed cache and branch predictor, so `inspect` cannot show what real hardware does.
-[docs/native-inspect.md](https://github.com/kixel-ai/swole/blob/main/docs/native-inspect.md) records a
-spike that measured precise AMD IBS and Intel PEBS samples for a native mode instead.
+a fixed cache and branch predictor, so it cannot show what real hardware does. `swole inspect
+--native <benchmark>` does instead: it builds and times the benchmark as `bench` does, on a leased
+core, then samples a second of its timed calls, some 20,000 samples at 5 GHz (fewer at the coarser
+periods it takes while the kernel throttles it), with precise cycles
+(`cycles:pp`) that Intel's PEBS lands on the instruction that stalled, and prints each function's,
+source line's, and instruction's share of every sample, the three hottest symbols disassembled,
+`global_asm!` code with no line table and shared libraries' among them. Shares move with the
+host's load and the core's other hardware thread, so the report says they are one run's. It needs
+what `bench`'s [function sampling](#functions) needs, `perf_event_paranoid` at most 0 or
+`CAP_PERFMON` ([Privileges](#privileges)), and fails rather than sample imprecise cycles,
+whose samples land past the stalled instruction: on a host with no precise PMU, on any CPU but
+Intel's, and on AMD, whose IBS samples need latency weighting first
+([#211](https://github.com/kixel-ai/swole/issues/211)). It takes no `<base>`.
+[docs/native-inspect.md](https://github.com/kixel-ai/swole/blob/main/docs/native-inspect.md) records
+the spike that measured both vendors' samples.
 
 With `<base>`, a commit, it profiles `<base>` in compare's worktree too, and instead prints each
 count, symbol size, and `.text` as base → head, the source lines whose cost moved most, and for
@@ -1368,7 +1468,7 @@ allocations' per byte or item beside it, such as `estimated cycles/byte` or `ins
 and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchmark that times itself, whose returned time is not wall clock:
 
 ```json
-{"schema_version":1,"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"base":"<the base's full commit ID>",
+{"schema_version":2,"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"base":"<the base's full commit ID>",
  "benchmarks":{"benches/varint.rs::encode[300]":{
    "base":{"time":{"value":20.3,"unit":"ns"},"instructions:u":{"value":81.0,"unit":"events"},"user time":{"value":20.1,"unit":"ns"}},
    "head":{"time":{"value":19.2,"unit":"ns"},"instructions:u":{"value":77.0,"unit":"events"},"user time":{"value":19.0,"unit":"ns"}},
@@ -1381,13 +1481,17 @@ In a paired `bench` report, `fingerprint` and `host` describe the working tree's
 When the base's build fingerprint differs, the report adds `base_fingerprint` and `base_host`.
 If the working tree builds no selected benchmarks, `fingerprint` and `host` describe the base.
 Each sweep's complexity class is under `scaling`, as [Scaling](#scaling) says.
+A `quick`, `sim`, or `bench` report holds the host checks the run depends on under
+`capabilities`, as [Doctor](#doctor) says.
 A `sim` report also holds `hidden_cpu_features`, the host's CPU features Valgrind hides, and
 `skipped_by_valgrind`, the benchmarks either side lists natively alone, as
 [CPU features Valgrind hides](#cpu-features-valgrind-hides) says.
 
-`schema_version` is 1, and moves only when a field it holds changes meaning or goes away: a
-reader that knows its version reads every field it knows the same way, and ignores one it does
-not, which a new measure or field may add without moving it.
+`schema_version` is 2 for `bench` and 1 for `quick` and `sim`. In `bench` v2, AMD IBS
+function profile values are dispatch samples per call. In `bench` v1, they were scaled
+by the sampling period and labeled cycles. Read the version and the profile's `unit` when
+comparing reports. A version moves when an existing field changes meaning or goes away.
+New fields can be ignored by readers of the same version.
 
 A benchmark's name is the one its hooks dump, which for CodSpeed's crates is the file
 relative to the repository, then its group, function, and parameter: the same name CodSpeed

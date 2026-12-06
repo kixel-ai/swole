@@ -44,4 +44,4 @@ Implementation guidance:
 
 ## Related
 
-- [Spike a built-in x86_64 same-ISA DBT simulator (SwoleSim)](/quest/m1/swole-sim-spike.md) - long-term Valgrind replacement spike
+- [SwoleSim spike verdict](/docs/sim-backends.md#swolesim-2026-12-06) - a built-in translator pins `rdtsc` and `rdrand` without Valgrind

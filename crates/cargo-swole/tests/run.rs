@@ -488,6 +488,42 @@ fn counts_allocations_as_a_global_allocator_does() {
 			assert_eq!(profile(name)["realloc_moved_count"], counted[4], "{name}");
 		}
 	}
+	// A standalone run flags where to look: the string's 200 small formatted pieces, and nothing of
+	// a call's net change to the heap, which a returned or a dropped value makes.
+	let kinds = |name: &str| -> Vec<String> {
+		row(name)["findings"]
+			.as_array()
+			.unwrap_or_else(|| panic!("{name}: {}", row(name)))
+			.iter()
+			.map(|finding| finding["kind"].as_str().unwrap().to_owned())
+			.collect()
+	};
+	assert!(
+		kinds("string").iter().any(|kind| kind == "tiny-allocs"),
+		"{}",
+		row("string")
+	);
+	let tiny = row("string")["findings"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|finding| finding["kind"] == "tiny-allocs")
+		.unwrap()
+		.clone();
+	assert_eq!(tiny["evidence"][0]["direction"], "above", "{tiny}");
+	assert!(tiny["impact"].as_f64().unwrap() > 1.0, "{tiny}");
+	for name in ["warmed", "dropped", "grown"] {
+		assert!(
+			kinds(name)
+				.iter()
+				.all(|kind| !matches!(kind.as_str(), "alloc-churn" | "alloc-count" | "tiny-allocs")),
+			"{name}: {:?}",
+			kinds(name)
+		);
+	}
+	let table = String::from_utf8_lossy(&out.stdout);
+	assert!(table.contains("\nFindings to investigate"), "{table}");
+	assert!(table.contains("allocs.rs::string | "), "{table}");
 	// The setup's vector the call regrows keeps only its growth, 64 u64s to 128, and the input
 	// the call drops leaves it holding less than before.
 	assert_eq!(allocs(&side("grown")).0[3], (128 - 64) * 8);
@@ -1320,6 +1356,85 @@ fn main() {
 	}
 }
 
+/// `quick` runs each benchmark target from a copy of its own, made once per run: a build that
+/// relinks the executable Cargo built mid-run, as a concurrent `cargo` of a shared target
+/// directory can, then neither fails a later process's exec with `ETXTBSY` in the linker's
+/// rename-to-close window nor swaps the binary that process measures. Here the first process that
+/// measures replaces Cargo's executable with a script that fails, as the linker renames a new one
+/// over it, before the native heap pass and any later pass launch.
+#[test]
+fn quick_runs_a_copy_of_a_target_relinked_mid_run() {
+	use std::io::Write;
+
+	let dir = scratch("quick-relinked");
+	package(&dir, "relinked", "x", &[]);
+	let repo = dir.join("relinked");
+	// Cargo's default target/tmp places this scratch package inside swole's workspace.
+	std::fs::OpenOptions::new()
+		.append(true)
+		.open(repo.join("Cargo.toml"))
+		.unwrap()
+		.write_all(b"\n[workspace]\n")
+		.unwrap();
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("benches/x.rs"),
+		r##"
+#[swole::bench]
+fn spin() -> u64 { std::hint::black_box(42) }
+
+fn main() {
+	if std::env::var_os("SWOLE_LIST").is_none() {
+		let deps = std::path::PathBuf::from(std::env::var_os("SWOLE_TEST_RELINK").unwrap());
+		let built = std::fs::read_dir(&deps)
+			.unwrap()
+			.map(|entry| entry.unwrap().path())
+			.find(|path| {
+				let name = path.file_name().unwrap().to_str().unwrap();
+				name.starts_with("x-") && !name.contains('.')
+			})
+			.unwrap();
+		let first = std::fs::read(&built).unwrap() != b"#!/bin/sh\nexit 3\n";
+		if first {
+			use std::os::unix::fs::PermissionsExt;
+			let next = deps.join("relinked.tmp");
+			std::fs::write(&next, "#!/bin/sh\nexit 3\n").unwrap();
+			std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755)).unwrap();
+			std::fs::rename(&next, &built).unwrap();
+		}
+	}
+	swole::main();
+}
+"##,
+	)
+	.unwrap();
+	let target = dir.join("target");
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["quick", "--no-cache"])
+		.current_dir(&repo)
+		.env("CARGO_TARGET_DIR", &target)
+		.env("CARGO_NET_OFFLINE", "true")
+		.env("SWOLE_TEST_RELINK", target.join("release/deps"))
+		.output()
+		.unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	if !out.status.success() && err.contains("quick counts with perf counters, and") {
+		return;
+	}
+	assert!(out.status.success(), "{err}");
+	// The relink happened, so every process after the first ran swole's copy.
+	let relinked = std::fs::read_dir(target.join("release/deps"))
+		.unwrap()
+		.map(|entry| entry.unwrap().path())
+		.filter(|path| std::fs::read(path).is_ok_and(|bytes| bytes == b"#!/bin/sh\nexit 3\n"))
+		.count();
+	assert_eq!(relinked, 1, "{err}");
+}
+
 /// The library of a package whose benchmark calls `encode` and `decode`, the second spending
 /// `rounds` on each call, neither inlined.
 fn codec(rounds: u64) -> String {
@@ -1743,6 +1858,19 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	assert_eq!(report["schema_version"], 1);
 	assert_eq!(report["skipped_by_valgrind"], serde_json::json!([gated]));
 	assert!(report["hidden_cpu_features"].is_array(), "{report}");
+	// The run's capabilities name the features Valgrind hides, as swole doctor does.
+	let capabilities = &report["capabilities"];
+	assert_eq!(capabilities["schema_version"], 1, "{capabilities}");
+	assert_eq!(
+		capabilities["checks"][0]["name"], "valgrind_cpu_features",
+		"{capabilities}"
+	);
+	let hidden = report["hidden_cpu_features"].as_array().unwrap();
+	assert_eq!(
+		capabilities["degraded"].as_array().unwrap().is_empty(),
+		hidden.is_empty(),
+		"{capabilities}"
+	);
 	// The allocation pass runs under Valgrind too, so it counts the fallback only Valgrind lists.
 	let slow = &report["benchmarks"]["a/benches/y.rs::slow[2]"]["head"];
 	assert_eq!(slow["alloc_count"]["value"], 0, "{slow}");
@@ -4521,4 +4649,73 @@ fn a_sim_compare_reuses_the_other_sides_count_when_nothing_it_read_differs() {
 	let (fresh, _, _) = compare(&["--no-cache"]);
 	assert_eq!(changed, fresh);
 	assert_eq!(repeated, fresh);
+}
+
+#[test]
+fn doctor_reports_each_check_and_changes_nothing() {
+	let dir = scratch("doctor");
+	// Its cache is the scratch checkout, which the probes leave as empty as they found it.
+	let run = |args: &[&str]| {
+		Command::new(env!("CARGO_BIN_EXE_swole"))
+			.arg("doctor")
+			.args(args)
+			.current_dir(&*dir)
+			.env("XDG_CACHE_HOME", &*dir)
+			.output()
+			.unwrap()
+	};
+	let out = run(&["--json"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let doctor: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+	assert_eq!(doctor["schema_version"], 1, "{doctor}");
+	assert!(doctor["executable"]["path"].is_string(), "{doctor}");
+	let checks = doctor["checks"].as_array().unwrap();
+	let names: Vec<&str> = checks.iter().map(|check| check["name"].as_str().unwrap()).collect();
+	for name in [
+		"quick_counters",
+		"bench_counters",
+		"perf_kernel",
+		"sampling",
+		"offcpu_tracing",
+		"cpufreq_governor",
+		"valgrind",
+		"valgrind_cpu_features",
+		"stack_limit",
+		"tmp_exec",
+		"objdump",
+		"test_sandbox",
+		"test_io_uring",
+	] {
+		assert!(names.contains(&name), "{name}: {doctor}");
+	}
+	let mut degraded = Vec::new();
+	for check in checks {
+		let state = check["state"].as_str().unwrap();
+		assert!(
+			["available", "denied", "unsupported", "indeterminate"].contains(&state),
+			"{check}"
+		);
+		assert!(!check["unlocks"].as_str().unwrap().is_empty(), "{check}");
+		// A denied check is one the host can grant, so it says how.
+		if state == "denied" {
+			assert!(!check["fix"].as_array().unwrap().is_empty(), "{check}");
+		}
+		if state != "available" {
+			degraded.push(check["name"].clone());
+		}
+	}
+	assert_eq!(doctor["degraded"], serde_json::Value::from(degraded), "{doctor}");
+	// The dev shell's Valgrind presents its CPU without the cache any count writes.
+	let features = checks
+		.iter()
+		.find(|check| check["name"] == "valgrind_cpu_features")
+		.unwrap();
+	assert_ne!(features["state"], "indeterminate", "{features}");
+	// The text form names every check too.
+	let text = run(&[]);
+	assert!(text.status.success(), "{}", String::from_utf8_lossy(&text.stderr));
+	let text = String::from_utf8(text.stdout).unwrap();
+	assert!(names.iter().all(|name| text.contains(name)), "{text}");
+	assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0);
+	assert!(!run(&["--yaml"]).status.success());
 }

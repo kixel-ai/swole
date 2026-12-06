@@ -221,7 +221,7 @@ pub(super) fn cpu() -> Result<String, String> {
 /// the sandbox runs a test: under `kernel.io_uring_disabled` 1 that loses a privileged runner's
 /// `CAP_SYS_ADMIN` and keeps a member of `kernel.io_uring_group` its group, as the test does.
 /// A host that cannot create one cannot sandbox a test either.
-pub(super) fn io_uring() -> Result<bool, String> {
+pub(crate) fn io_uring() -> Result<bool, String> {
 	#[cfg(target_os = "linux")]
 	{
 		// SAFETY: the child makes only raw system calls before it exits, as a fork of a process
@@ -382,9 +382,12 @@ impl Cache {
 
 	/// The key of running `tests` of the binary `launch` describes.
 	pub(super) fn key(&self, launch: &Launch, tests: &[String]) -> Key {
+		// A backtrace prints only when a test panics, and a batch whose test panicked is never
+		// recorded, so the caller's `RUST_BACKTRACE` neither splits nor misses the cache.
 		let env: BTreeMap<String, Value> = launch
 			.env
 			.iter()
+			.filter(|(name, _)| name.as_str() != "RUST_BACKTRACE")
 			.map(|(name, value)| (name.clone(), Value::from(value.as_str())))
 			.collect();
 		let mut vars = self.shared(SCHEMA);
