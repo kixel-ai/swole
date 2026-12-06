@@ -187,7 +187,9 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		);
 	}
 	// What traces where each benchmark's threads wait off the CPU.
-	let tracing = match crate::offcpu::Tracing::probe() {
+	let tracing = crate::offcpu::Tracing::probe();
+	let untraced = tracing.as_ref().err().cloned();
+	let tracing = match tracing {
 		Ok(tracing) => {
 			eprintln!(
 				"swole: tracing each benchmark's context switches, wakeups, and futex calls, for where its threads wait off the CPU"
@@ -325,6 +327,10 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		None => {
 			eprintln!("swole: timing on whichever CPUs the host schedules, since swole leases a core on Linux alone")
 		}
+	}
+	let capabilities = crate::doctor::timed(&native.host, untraced.as_ref(), reservation.as_ref());
+	if let Ok(checks) = &capabilities {
+		crate::doctor::warn(checks);
 	}
 	let exclusive = reservation.as_ref().map(|reservation| vec![reservation.cpu()]);
 	// What two processes of the same code differ by, which a paired change is judged against: one
@@ -1002,7 +1008,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			allocations: &alloc_profiles,
 			findings: &findings,
 		};
-		report(
+		let mut report = report(
 			&times,
 			&details,
 			&texts,
@@ -1010,8 +1016,9 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			profiles,
 			[(&base_host, &base_native), (&head_host, &head_native)],
 			sha,
-		)
-		.write(path)?;
+		);
+		report.capabilities(capabilities);
+		report.write(path)?;
 		eprintln!("swole: wrote {}", path.display());
 	}
 	if let Some((destination, export)) = publication {

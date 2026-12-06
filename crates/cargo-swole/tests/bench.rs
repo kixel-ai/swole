@@ -214,6 +214,40 @@ fn times_each_harness_benchmark() {
 	);
 	assert!(table.contains("\nFindings to investigate"), "{table}");
 	assert_eq!(report["schema_version"], 1);
+	// What the host let the run do, each check bench depends on, and the hint naming any it lacked.
+	let capabilities = &report["capabilities"];
+	assert_eq!(capabilities["schema_version"], 1, "{capabilities}");
+	let names: Vec<&str> = capabilities["checks"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|check| check["name"].as_str().unwrap())
+		.collect();
+	assert_eq!(
+		names,
+		[
+			"bench_counters",
+			"perf_kernel",
+			"sampling",
+			"offcpu_tracing",
+			"cpufreq_governor"
+		],
+		"{capabilities}"
+	);
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	// A hint only for what the host could grant.
+	let grantable = capabilities["checks"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.any(|check| check["state"] == "denied" || check["state"] == "indeterminate");
+	assert_eq!(
+		stderr
+			.lines()
+			.any(|line| line.starts_with("hint: ") && line.contains("swole doctor")),
+		grantable,
+		"{stderr}"
+	);
 	// A benchmark that declares what each call processes reports how many it processes a second,
 	// from its time.
 	for (name, unit, amount) in [("sized[2000]", "bytes/s", 2000.0), ("alone", "items/s", 1000.0)] {

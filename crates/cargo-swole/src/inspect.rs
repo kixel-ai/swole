@@ -91,7 +91,7 @@ fn arguments(args: &[String]) -> Result<(String, Option<&str>, Options), String>
 }
 
 /// Fails unless `objdump` runs, before a build or a profile is spent on a run that cannot finish.
-fn disassembler() -> Result<(), String> {
+pub(crate) fn disassembler() -> Result<(), String> {
 	match Command::new(OBJDUMP).arg("--version").output() {
 		Ok(out) if out.status.success() => Ok(()),
 		_ => Err(format!(

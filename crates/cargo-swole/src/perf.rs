@@ -1472,11 +1472,17 @@ pub fn helper() -> Result<std::path::PathBuf, String> {
 /// mode, or carries file capabilities the kernel ignored, as on a `nosuid` mount.
 #[cfg(target_os = "linux")]
 fn secure(exe: &std::path::Path) -> bool {
-	use std::os::unix::ffi::OsStrExt;
 	// SAFETY: getauxval reads the auxiliary vector alone.
 	if unsafe { getauxval(AT_SECURE) } != 0 {
 		return true;
 	}
+	capable(exe)
+}
+
+/// Whether the file `exe` carries file capabilities, as `setcap` grants them.
+#[cfg(target_os = "linux")]
+pub fn capable(exe: &std::path::Path) -> bool {
+	use std::os::unix::ffi::OsStrExt;
 	let Ok(path) = std::ffi::CString::new(exe.as_os_str().as_bytes()) else {
 		return false;
 	};

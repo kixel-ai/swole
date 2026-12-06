@@ -56,6 +56,7 @@ swole inspect <benchmark> [<base>] [-- <cargo bench args>]
 swole bisect <good> <bad> [--mode quick|sim] [--benchmarks <file>] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
 swole list [-- <cargo bench args>]   # each benchmark's name a line, as --benchmarks reads them, none run
 swole fingerprint sim|quick|bench
+swole doctor [--json]   # what this host lets swole measure and test, and how to grant the rest
 ```
 
 With `<base>`, a commit, each mode measures `<base>` as well as the working tree and prints
@@ -683,6 +684,45 @@ scaling each up by a guess. swole never lets it: the probe packs the counters in
 each fit the PMU, by opening them together and checking every one counted the whole time, and
 a job runs one pass for each group, so no counter shares the PMU with another of the run's. A
 counter some other user of the PMU still crowded out fails the run.
+
+### Doctor
+
+`swole doctor` reports every optional capability this host gives swole, with the probes the runs
+themselves use, and changes nothing: it leases no core, writes no cpufreq policy or cache, and
+builds or runs no benchmark. It names the executable it probed and whether that holds `CAP_PERFMON`, and
+notes when `cargo swole` runs a `cargo-swole` without the capability a `swole` beside it holds.
+Each check is `available`, `denied` (a permission or setting grants it), `unsupported` (the
+hardware, the kernel, or a missing tool lacks it), or `indeterminate` (a probe it needs could not
+run), and each that is not available says what it would unlock and the commands that grant it:
+`sysctl`, `setcap` or a NixOS wrapper, a tracefs mount, a cpufreq `tmpfiles.d` rule, `ulimit -s`,
+or an AppArmor profile that lets swole's test batches alone create user namespaces. It probes the
+test sandbox through the executable batches run through, whose confinement decides it.
+
+| check | for | probes |
+| --- | --- | --- |
+| `quick_counters` | `quick` | the counters `quick` opens, on its own PMU |
+| `bench_counters` | `bench` | the counters `bench` opens, on its own PMU |
+| `perf_kernel` | `bench` | tier L1, the kernel's counts |
+| `sampling` | `bench` | `cycles:pp`, for [hot functions](#functions) |
+| `offcpu_tracing` | `bench` | tier L-1, [off-CPU waits](#off-cpu-waits) |
+| `cpufreq_governor` | `bench` | the `performance` governor, as [Cores](#cores) sets it |
+| `valgrind` | `sim`, `inspect`, `bisect` | Valgrind's version |
+| `valgrind_cpu_features` | `sim` | the [CPU features Valgrind hides](#cpu-features-valgrind-hides) |
+| `stack_limit` | `quick`, `sim`, `bench` | room for a padded launch |
+| `tmp_exec` | `sim` | an executable `/tmp` |
+| `objdump` | `inspect` | the disassembler |
+| `test_sandbox` | `test` | `swole test`'s namespaces, read-only mounts, and Landlock |
+| `test_io_uring` | `test` | an io_uring inside the sandbox |
+
+`--json` prints the same as one object: `schema_version`, `executable` (`path`, `cap_perfmon`,
+and any `note`), the names of the checks not available under `degraded`, and `checks`, each with
+its `name`, `state`, `affects`, `detail`, `unlocks`, and `fix` commands. It exits 0 whatever is
+missing, and fails only when a probe itself errs.
+
+A `quick`, `sim`, or `bench` run that a capability the host could grant limits (one `denied` or
+`indeterminate`) prints one line on stderr naming each, `hint: this host limits the run (sampling
+denied, ...): ...`, and its `--report` holds the checks that run depends on as `capabilities`,
+the same object without `executable`, whose `degraded` lists every check not available.
 
 ### Privileges
 
@@ -1420,6 +1460,8 @@ In a paired `bench` report, `fingerprint` and `host` describe the working tree's
 When the base's build fingerprint differs, the report adds `base_fingerprint` and `base_host`.
 If the working tree builds no selected benchmarks, `fingerprint` and `host` describe the base.
 Each sweep's complexity class is under `scaling`, as [Scaling](#scaling) says.
+A `quick`, `sim`, or `bench` report holds the host checks the run depends on under
+`capabilities`, as [Doctor](#doctor) says.
 A `sim` report also holds `hidden_cpu_features`, the host's CPU features Valgrind hides, and
 `skipped_by_valgrind`, the benchmarks either side lists natively alone, as
 [CPU features Valgrind hides](#cpu-features-valgrind-hides) says.
