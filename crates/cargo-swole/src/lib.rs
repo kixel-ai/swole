@@ -261,6 +261,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 				print!("{}", metrics::details(None, &counts.shown(), &BTreeMap::new(), &pick));
 				print!("{}", hot::table(&counts, options.all_details));
 				print!("{}", scaling::table(None, &counts.shown()));
+				print!("{}", diagnose::table(&counts.findings(), options.all_details));
 				if let Some(out) = &options.out {
 					metrics::File::counts(&counts, &counter)?.write(out)?;
 					eprintln!("swole: wrote {}", out.display());
@@ -816,6 +817,32 @@ impl Counts {
 			Some(env) => env.label(&self.fingerprint),
 			None => self.fingerprint.clone(),
 		}
+	}
+
+	/// What a standalone run flags of each counted benchmark, the likeliest first: from its
+	/// measures, its allocation pass's profile, its sweep's growth, and sim's profile of where its
+	/// instruction cache misses fall.
+	pub(crate) fn findings(&self) -> BTreeMap<String, Vec<diagnose::Finding>> {
+		let shown = self.shown();
+		let quadratic = scaling::quadratic(&shown);
+		shown
+			.iter()
+			.map(|(name, measures)| {
+				let hot_code = self.functions.get(name).and_then(|functions| {
+					let total: u64 = functions.values().map(callgrind::Costs::i1_misses).sum();
+					let (function, costs) = functions.iter().max_by_key(|(_, costs)| costs.i1_misses())?;
+					(total > 0).then(|| (function.name.as_str(), costs.i1_misses() as f64 / total as f64))
+				});
+				let single = diagnose::Single {
+					measures,
+					profile: self.alloc_profiles.get(name),
+					quadratic: quadratic.get(name).map_or(&[], Vec::as_slice),
+					hot_code,
+					cold: true,
+				};
+				(name.clone(), diagnose::findings(&single))
+			})
+			.collect()
 	}
 
 	/// Every measure of each counted benchmark, as a table shows them below the headline counts.

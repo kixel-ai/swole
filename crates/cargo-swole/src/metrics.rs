@@ -387,9 +387,21 @@ pub fn report(
 		.keys()
 		.chain(base.into_iter().flat_map(|base| base.counts.keys()))
 		.collect();
+	// A standalone run's own findings; a comparison's causes say why it moved instead.
+	let mut findings = if base.is_none() {
+		counts.findings()
+	} else {
+		BTreeMap::new()
+	};
 	let mut benchmarks = BTreeMap::new();
 	for name in names {
 		let mut entry = Map::new();
+		if let Some(found) = findings.remove(name) {
+			entry.insert(
+				"findings".to_owned(),
+				found.iter().map(crate::diagnose::Finding::report).collect(),
+			);
+		}
 		if let Some(base) = base.and_then(|base| point(base, name)) {
 			entry.insert("base".to_owned(), base);
 		}

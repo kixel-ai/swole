@@ -88,6 +88,26 @@ impl Profile {
 			"sampled": self.sampled,
 		})
 	}
+
+	/// The allocations of 64 bytes or fewer: the histogram's first two buckets.
+	pub fn tiny(&self) -> u64 {
+		self.counts[0] + self.counts[1]
+	}
+
+	/// Every allocation the histogram buckets.
+	pub fn total(&self) -> u64 {
+		self.counts[..7].iter().sum()
+	}
+
+	/// The reallocations that grew their block.
+	pub fn growth(&self) -> u64 {
+		self.counts[7]
+	}
+
+	/// The reallocations that moved their block to grow it.
+	pub fn moved(&self) -> u64 {
+		self.counts[8]
+	}
 }
 
 /// What a benchmark's allocation pass found.

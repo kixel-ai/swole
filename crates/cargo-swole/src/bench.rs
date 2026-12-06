@@ -944,6 +944,12 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	);
 	let [base_timed, head_timed] = swept(&times, &details);
 	print!("{}", crate::scaling::table(paired.then_some(&base_timed), &head_timed));
+	// A standalone run's own findings; a paired run's causes say why it moved instead.
+	let findings = if paired {
+		BTreeMap::new()
+	} else {
+		findings(&times, head_details, &alloc_profiles[1], &head_timed)
+	};
 	if let Some(sampling) = &sampling {
 		print!("{}", crate::profile::table(&profiles, pick.names(), sampling));
 		print!(
@@ -951,6 +957,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			crate::profile::hottest(&hot, times.len(), options.all_details, sampling)
 		);
 	}
+	print!("{}", crate::diagnose::table(&findings, options.all_details));
 	let sha = checkout.as_ref().map(|checkout| checkout.sha.as_str());
 	if let Some(out) = &options.out {
 		file(&times, &details, [&base_host, &head_host], sha)?.write(out)?;
@@ -961,6 +968,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		let profiles = BenchProfiles {
 			functions: &functions,
 			allocations: &alloc_profiles,
+			findings: &findings,
 		};
 		report(
 			&times,
@@ -2219,6 +2227,12 @@ fn report(
 		if let Some(functions) = profiles.functions.get(name) {
 			entry.insert("functions".to_owned(), functions.clone());
 		}
+		if let Some(found) = profiles.findings.get(name) {
+			entry.insert(
+				"findings".to_owned(),
+				found.iter().map(crate::diagnose::Finding::report).collect(),
+			);
+		}
 		if let Times::Both { ratio, judged, .. } = timed {
 			let mut change = serde_json::json!({
 				"value": metrics::number(ratio.value),
@@ -2261,6 +2275,33 @@ struct BenchProfiles<'a> {
 	// Each profiled benchmark's functions, as [`functions`] writes them.
 	functions: &'a BTreeMap<String, serde_json::Value>,
 	allocations: &'a [BTreeMap<String, crate::heap::Profile>; 2],
+	// Each benchmark's findings, of a standalone run alone.
+	findings: &'a BTreeMap<String, Vec<crate::diagnose::Finding>>,
+}
+
+/// What a standalone run flags of each timed benchmark, the likeliest first: from its time and
+/// `details`, its allocation pass's `profiles`, and the growth of its sweep in `timed`, which
+/// [`swept`] gives.
+fn findings(
+	times: &BTreeMap<String, Times>,
+	details: &BTreeMap<String, Vec<Measure>>,
+	profiles: &BTreeMap<String, crate::heap::Profile>,
+	timed: &BTreeMap<String, Vec<Measure>>,
+) -> BTreeMap<String, Vec<crate::diagnose::Finding>> {
+	let quadratic = crate::scaling::quadratic(timed);
+	times
+		.keys()
+		.map(|name| {
+			let single = crate::diagnose::Single {
+				measures: details.get(name).map_or(&[], Vec::as_slice),
+				profile: profiles.get(name),
+				quadratic: quadratic.get(name).map_or(&[], Vec::as_slice),
+				hot_code: None,
+				cold: false,
+			};
+			(name.clone(), crate::diagnose::findings(&single))
+		})
+		.collect()
 }
 
 /// Each side's measures with its wall-clock time, which a sweep's scaling fits beside them.
