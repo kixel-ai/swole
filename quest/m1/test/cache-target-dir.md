@@ -20,7 +20,3 @@ Implementation guidance:
 ## Closes
 
 - [#245](https://github.com/kixel-ai/swole/issues/245)
-
-## Related
-
-- [Record a fresh checkout's first swole test build](/quest/m1/test/cache-first-build-recording.md) - both touch `swole test` cache setup in `crates/cargo-swole/src/test.rs:406-425`, and its target-dir pre-creation (in [kixel-ai/swole#240](https://github.com/kixel-ai/swole/pull/240)) must create the effective target directory

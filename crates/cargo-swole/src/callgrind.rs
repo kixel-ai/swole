@@ -85,6 +85,11 @@ impl Costs {
 		self.get("Ir")
 	}
 
+	/// First-level instruction cache misses.
+	pub fn i1_misses(&self) -> u64 {
+		self.get("I1mr")
+	}
+
 	/// The cycles a core like the simulated one would take, by [`CYCLES`]'s model.
 	pub fn cycles(&self) -> u64 {
 		let sum = |events: &[&str]| events.iter().map(|event| self.get(event)).sum::<u64>();

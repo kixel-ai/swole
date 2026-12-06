@@ -45,4 +45,4 @@ Implementation guidance:
 ## Related
 
 - [Make sim estimated cycles independent of CARGO_TARGET_DIR](/quest/m0/sim-target-path-cycles.md) - cross-checkout cycle drift with identical instruction counts
-- [Spike a built-in x86_64 same-ISA DBT simulator (SwoleSim)](/quest/m1/swole-sim-spike.md) - long-term Valgrind replacement spike
+- [SwoleSim spike verdict](/docs/sim-backends.md#swolesim-2026-12-06) - a built-in translator pins `rdtsc` and `rdrand` without Valgrind
