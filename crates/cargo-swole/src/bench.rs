@@ -187,7 +187,9 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		);
 	}
 	// What traces where each benchmark's threads wait off the CPU.
-	let tracing = match crate::offcpu::Tracing::probe() {
+	let tracing = crate::offcpu::Tracing::probe();
+	let untraced = tracing.as_ref().err().cloned();
+	let tracing = match tracing {
 		Ok(tracing) => {
 			eprintln!(
 				"swole: tracing each benchmark's context switches, wakeups, and futex calls, for where its threads wait off the CPU"
@@ -325,6 +327,10 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		None => {
 			eprintln!("swole: timing on whichever CPUs the host schedules, since swole leases a core on Linux alone")
 		}
+	}
+	let capabilities = crate::doctor::timed(&native.host, untraced.as_ref(), reservation.as_ref());
+	if let Ok(checks) = &capabilities {
+		crate::doctor::warn(checks);
 	}
 	let exclusive = reservation.as_ref().map(|reservation| vec![reservation.cpu()]);
 	// What two processes of the same code differ by, which a paired change is judged against: one
@@ -634,6 +640,9 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 							library: heap,
 							padded: false,
 							valgrind: false,
+							// A copy of its own, made now as each timing process's is, so both
+							// passes of this side measure the build Cargo's path holds now.
+							staged: &crate::Staged::new(&dir.join(side.name()).join("exe")),
 							cpus: cpus.as_deref().or(perf.map(|perf| &perf.pmu.cpus[..])),
 						},
 						declared[i],
@@ -973,6 +982,12 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	);
 	let [base_timed, head_timed] = swept(&times, &details);
 	print!("{}", crate::scaling::table(paired.then_some(&base_timed), &head_timed));
+	// A standalone run's own findings; a paired run's causes say why it moved instead.
+	let findings = if paired {
+		BTreeMap::new()
+	} else {
+		findings(&times, head_details, &alloc_profiles[1], &head_timed, &every)
+	};
 	if let Some(sampling) = &sampling {
 		print!("{}", crate::profile::table(&profiles, pick.names(), sampling));
 		print!(
@@ -980,6 +995,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			crate::profile::hottest(&hot, times.len(), options.all_details, sampling)
 		);
 	}
+	print!("{}", crate::diagnose::table(&findings, options.all_details));
 	let sha = checkout.as_ref().map(|checkout| checkout.sha.as_str());
 	if let Some(out) = &options.out {
 		file(&times, &details, [&base_host, &head_host], sha)?.write(out)?;
@@ -990,8 +1006,9 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		let profiles = BenchProfiles {
 			functions: &functions,
 			allocations: &alloc_profiles,
+			findings: &findings,
 		};
-		report(
+		let mut report = report(
 			&times,
 			&details,
 			&texts,
@@ -999,8 +1016,9 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			profiles,
 			[(&base_host, &base_native), (&head_host, &head_native)],
 			sha,
-		)
-		.write(path)?;
+		);
+		report.capabilities(capabilities);
+		report.write(path)?;
 		eprintln!("swole: wrote {}", path.display());
 	}
 	if let Some((destination, export)) = publication {
@@ -1035,9 +1053,10 @@ fn narrow(
 
 /// What the process used over `samples`, each a call's share of its sample's, user and system
 /// time sampled within the least and most one sample used, since the tick splits a sample's CPU
-/// time between them, leaving out, but on Windows, a sample that used none of one, which the tick's split gives a
-/// short run's samples and a clock estimated over user time could not divide by, the kernel's share of it, and how busy it kept the CPUs, when its harness
-/// says what it used, and says over how long.
+/// time between them, a sample charged none of one included, so a short run's side overlaps the
+/// ones it reads the same as and a clock estimated over user time is left out where that spans
+/// zero, the kernel's share of it, and how busy it kept the CPUs, when its harness says what it
+/// used, and says over how long.
 fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Option<Vec<Measure>> {
 	let mut total = perf::Usage::default();
 	let mut count = 0;
@@ -1045,23 +1064,24 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 	let mut pairs = Vec::new();
 	let (mut faults, mut cycles) = ((u64::MAX, 0), (u64::MAX, 0));
 	let (mut user, mut system) = ((u64::MAX, 0), (u64::MAX, 0));
+	let (mut minor, mut major) = ((u64::MAX, 0), (u64::MAX, 0));
 	for sample in samples {
 		let used = sample.usage?;
 		total.add(&used);
+		for (range, count) in [(&mut minor, used.minor_faults), (&mut major, used.major_faults)] {
+			if let Some(count) = count {
+				*range = (range.0.min(count), range.1.max(count));
+			}
+		}
 		if let Some((f, c)) = used.windows {
 			faults = (faults.0.min(f), faults.1.max(f));
 			cycles = (cycles.0.min(c), cycles.1.max(c));
 		}
 		count += 1;
-		// Windows charges whole ticks, so a sample charged none used less than one, a reading the
-		// range keeps, and no ratio here divides by it.
-		let zero = used.windows.is_some();
-		if used.user_ns > 0 || zero {
-			user = (user.0.min(used.user_ns), user.1.max(used.user_ns));
-		}
-		if used.system_ns > 0 || zero {
-			system = (system.0.min(used.system_ns), system.1.max(used.system_ns));
-		}
+		// Ticks are whole, so a sample charged none used less than one, a reading the range keeps;
+		// a ratio over it leaves itself out where the range reaches zero.
+		user = (user.0.min(used.user_ns), user.1.max(used.user_ns));
+		system = (system.0.min(used.system_ns), system.1.max(used.system_ns));
 		pairs.push((used.user_ns, used.system_ns));
 		windows = windows.zip(sample.window).map(|(mut windows, window)| {
 			windows.push((used.user_ns + used.system_ns, window.as_nanos()));
@@ -1081,6 +1101,8 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 			"process cycles" => ends(cycles),
 			"user time" => ends(user),
 			"system time" => ends(system),
+			"minor faults" => ends(minor),
+			"major faults" => ends(major),
 			_ => continue,
 		};
 		// Held to the total's own mean, which the samples left out pull below their least.
@@ -2320,6 +2342,12 @@ fn report(
 		if let Some(functions) = profiles.functions.get(name) {
 			entry.insert("functions".to_owned(), functions.clone());
 		}
+		if let Some(found) = profiles.findings.get(name) {
+			entry.insert(
+				"findings".to_owned(),
+				found.iter().map(crate::diagnose::Finding::report).collect(),
+			);
+		}
 		if let Times::Both { ratio, judged, .. } = timed {
 			let mut change = serde_json::json!({
 				"value": metrics::number(ratio.value),
@@ -2362,6 +2390,36 @@ struct BenchProfiles<'a> {
 	// Each profiled benchmark's functions, as [`functions`] writes them.
 	functions: &'a BTreeMap<String, serde_json::Value>,
 	allocations: &'a [BTreeMap<String, crate::heap::Profile>; 2],
+	// Each benchmark's findings, of a standalone run alone.
+	findings: &'a BTreeMap<String, Vec<crate::diagnose::Finding>>,
+}
+
+/// What a standalone run flags of each timed benchmark, the likeliest first: from its time and
+/// `details`, its allocation pass's `profiles`, and the growth of its sweep in `timed`, which
+/// [`swept`] gives.
+fn findings(
+	times: &BTreeMap<String, Times>,
+	details: &BTreeMap<String, Vec<Measure>>,
+	profiles: &BTreeMap<String, crate::heap::Profile>,
+	timed: &BTreeMap<String, Vec<Measure>>,
+	// The benchmarks counted with counters every thread inherits.
+	inherited: &std::collections::BTreeSet<String>,
+) -> BTreeMap<String, Vec<crate::diagnose::Finding>> {
+	let quadratic = crate::scaling::quadratic(timed);
+	times
+		.keys()
+		.map(|name| {
+			let single = crate::diagnose::Single {
+				measures: details.get(name).map_or(&[], Vec::as_slice),
+				profile: profiles.get(name),
+				quadratic: quadratic.get(name).map_or(&[], Vec::as_slice),
+				hot_code: None,
+				cold: false,
+				inherited: inherited.contains(name),
+			};
+			(name.clone(), crate::diagnose::findings(&single))
+		})
+		.collect()
 }
 
 /// Each side's measures with its wall-clock time, which a sweep's scaling fits beside them.
@@ -3124,7 +3182,7 @@ mod tests {
 	}
 
 	#[test]
-	fn spreads_user_time_over_the_samples_that_used_any() {
+	fn spreads_user_time_over_every_sample_including_those_charged_no_tick() {
 		let sample = |user_ns| Sample {
 			nanos: 1,
 			wall: Duration::from_millis(1),
@@ -3139,22 +3197,50 @@ mod tests {
 		let samples = [sample(0), sample(4), sample(10)];
 		let measures = usage(samples.iter(), 1).unwrap();
 		let spread = |name: &str| measures.iter().find(|m| m.name == name).unwrap().spread;
-		// A sample the tick gave none of its user time bounds nothing a ratio over it could use.
-		assert_eq!(spread("user time"), Some((4.0, 10.0)));
-		let value = measures.iter().find(|m| m.name == "user time").unwrap().value;
-		assert!((4.0..=10.0).contains(&value), "{value}");
+		// A sample the tick gave none of its user time used less than one, so the range reaches zero.
+		assert_eq!(spread("user time"), Some((0.0, 10.0)));
 		assert_eq!(spread("system time"), Some((3.0, 3.0)));
-		// The total's mean stays inside its own spread, where samples left out pull it below.
 		let mostly = [sample(0), sample(0), sample(9)];
 		let measures = usage(mostly.iter(), 1).unwrap();
 		let user = measures.iter().find(|m| m.name == "user time").unwrap();
-		assert_eq!((user.value, user.spread), (3.0, Some((3.0, 9.0))));
+		assert_eq!((user.value, user.spread), (3.0, Some((0.0, 9.0))));
 		let none = [sample(0)];
 		let measures = usage(none.iter(), 1).unwrap();
 		assert_eq!(
 			measures.iter().find(|m| m.name == "user time").unwrap().spread,
 			Some((0.0, 0.0))
 		);
+	}
+
+	#[test]
+	fn compares_sub_tick_user_time_by_its_spread() {
+		const TICK: u64 = 4_000_000;
+		let sample = |user_ns| Sample {
+			nanos: 1,
+			wall: Duration::from_millis(1),
+			usage: Some(perf::Usage {
+				user_ns,
+				..Default::default()
+			}),
+			window: None,
+			recorded: Vec::new(),
+		};
+		// A side's user time as a table reads it: its value and spread.
+		let side = |ticks: &[u64]| {
+			let samples: Vec<_> = ticks.iter().map(|&ticks| sample(ticks * TICK)).collect();
+			let measures = usage(samples.iter(), 1).unwrap();
+			let user = measures.into_iter().find(|m| m.name == "user time").unwrap();
+			(user.value, user.spread)
+		};
+		let change = |base: &[u64], head: &[u64]| crate::metrics::change(side(base), side(head));
+		// Mostly-zero sides read the same, whichever way round, not a drop to nothing.
+		for (base, head) in [(&[0, 0, 1][..], &[0, 0, 0][..]), (&[0, 0, 0], &[0, 0, 1])] {
+			let change = change(base, head);
+			assert!(change.ends_with("(within spread)"), "{change}");
+		}
+		// Sides whose samples all used ticks still flag a change past their spreads.
+		assert!(change(&[2, 2, 3], &[6, 7, 7]).ends_with("(beyond spread)"));
+		assert!(change(&[6, 7, 7], &[2, 2, 3]).ends_with("(beyond spread)"));
 	}
 
 	#[test]

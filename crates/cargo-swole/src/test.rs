@@ -14,7 +14,7 @@ mod libtest;
 pub(crate) mod packages;
 mod process;
 #[cfg(target_os = "linux")]
-mod sandbox;
+pub(crate) mod sandbox;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -405,8 +405,6 @@ pub fn test(args: &[String]) -> Result<(), String> {
 	}
 	let options = Options::parse(args)?;
 	let started = Instant::now();
-	// What a build reads must not change after this, for its record to hold what Cargo read.
-	let since = SystemTime::now();
 	let jobs = match options.jobs {
 		Some(jobs) => jobs,
 		None => std::thread::available_parallelism()
@@ -424,6 +422,11 @@ pub fn test(args: &[String]) -> Result<(), String> {
 	}
 	let dir = Path::new(".");
 	let layout = options.caches().then(|| layout(dir, &options.cargo)).transpose()?;
+	if let Some((workspace, target)) = &layout {
+		settle(dir, &options.cargo, workspace, target);
+	}
+	// What a build reads must not change after this, for its record to hold what Cargo read.
+	let since = SystemTime::now();
 	let mut units = packages::Built::default();
 	let mut binaries = build(
 		dir,
@@ -521,7 +524,7 @@ pub fn test(args: &[String]) -> Result<(), String> {
 			format!("no test's name contains {}", options.filters.join(" or "))
 		});
 	}
-	let mut batches = batches(selected, jobs);
+	let mut batches = batches(selected, jobs, |binary| digests[binary].is_some());
 	if let Some(seed) = &mut seed {
 		shuffle_order(&mut batches, seed);
 	}
@@ -667,7 +670,7 @@ fn replay(options: &Options, request: &packages::Request, jobs: usize, started: 
 	if total == 0 {
 		return Ok(false);
 	}
-	let batches = batches(selected, jobs);
+	let batches = batches(selected, jobs, |_| true);
 	let replayed = parallel(jobs, &batches, |batch| {
 		let binary = &binaries[batch.binary];
 		let launch = cache::Launch {
@@ -954,21 +957,8 @@ fn artifacts(mut cargo: Command, units: &mut packages::Built) -> Result<Vec<Arti
 
 /// The root of the workspace in `dir` and its target directory, as Cargo names them.
 fn layout(dir: &Path, cargo: &[String]) -> Result<(PathBuf, PathBuf), String> {
-	let mut command = Command::new("cargo");
-	command.args(["metadata", "--no-deps", "--format-version", "1"]);
-	if let Some(path) = cargo::manifest_path(cargo) {
-		command.args(["--manifest-path", path]);
-	}
-	let out = command
-		.current_dir(dir)
-		.stderr(Stdio::inherit())
-		.output()
-		.map_err(|e| format!("cannot run cargo metadata: {e}"))?;
-	if !out.status.success() {
-		return Err(format!("cargo metadata failed ({})", out.status));
-	}
-	let metadata: Value =
-		serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata printed no JSON: {e}"))?;
+	let out = cargo::workspace(dir, cargo, &["metadata", "--no-deps", "--format-version", "1"])?;
+	let metadata: Value = serde_json::from_slice(&out).map_err(|e| format!("cargo metadata printed no JSON: {e}"))?;
 	let path = |key: &str| {
 		metadata[key]
 			.as_str()
@@ -976,6 +966,38 @@ fn layout(dir: &Path, cargo: &[String]) -> Result<(PathBuf, PathBuf), String> {
 			.ok_or(format!("cargo metadata named no {key}"))
 	};
 	Ok((path("workspace_root")?, path("target_directory")?))
+}
+
+/// Writes what Cargo writes into a fresh checkout as it builds, a missing target directory and
+/// `Cargo.lock`, before the build the record's window opens on, since those change the workspace
+/// root, which an absent input there, such as `benches`, is keyed by. A failure is left to the build
+/// to report. With `--locked` or `--frozen`, Cargo writes no lockfile, so none is resolved.
+fn settle(dir: &Path, cargo: &[String], workspace: &Path, target: &Path) {
+	let _ = std::fs::create_dir_all(target);
+	let args = || cargo.iter().take_while(|arg| *arg != "--");
+	if workspace.join("Cargo.lock").exists() || args().any(|arg| arg == "--locked" || arg == "--frozen") {
+		return;
+	}
+	// Resolves as the build does, without downloading any crate it may not build.
+	let mut command = Command::new("cargo");
+	command.arg("generate-lockfile");
+	if let Some(path) = cargo::manifest_path(cargo) {
+		command.args(["--manifest-path", path]);
+	}
+	let mut rest = args();
+	while let Some(arg) = rest.next() {
+		match arg.as_str() {
+			"--offline" | "--ignore-rust-version" => _ = command.arg(arg),
+			"--config" => _ = command.arg(arg).args(rest.next()),
+			_ if arg.starts_with("--config=") => _ = command.arg(arg),
+			_ => {}
+		}
+	}
+	let _ = command
+		.current_dir(dir)
+		.stdout(Stdio::null())
+		.stderr(Stdio::null())
+		.status();
 }
 
 /// Builds the tests of the workspace in `dir`, and returns how to launch each test binary,
@@ -1513,16 +1535,22 @@ fn shuffle_order<T>(values: &mut [T], seed: &mut u64) {
 	}
 }
 
-/// Splits each binary's `tests` into a batch for each of `jobs`, or one a test when it has
-/// fewer: how long a test runs is unknown, and one slow test should not hold others behind it,
-/// while a process launch costs little beside a test. Each batch takes every `count`th test, so
-/// a module of slow tests spreads across batches rather than filling one. The batches take turns
-/// across binaries, so each binary starts early rather than one binary's batches holding every
-/// core.
-fn batches(selected: Vec<(usize, Vec<String>)>, jobs: usize) -> Vec<Batch> {
+/// How many batches the test cache keys a binary's tests by, whatever `--jobs` is, so hosts of any
+/// core count share passes: a batch is keyed by its exact tests. A slow binary still fills 32 cores
+/// on a cold run.
+const CACHED_BATCHES: usize = 32;
+
+/// Splits each binary's `tests` into a batch for each of `jobs` (`CACHED_BATCHES` for a cached
+/// binary), or one a test when it has fewer: how long a test runs is unknown, and one slow test
+/// should not hold others behind it, while a process launch costs little beside a test. A binary
+/// whose passes the test cache keys (`cached`) gets batches that do not depend on the host. Each
+/// batch takes every `count`th test, so a module of slow tests spreads across batches rather than
+/// filling one. The batches take turns across binaries, so each binary starts early rather than
+/// one binary's batches holding every core.
+fn batches(selected: Vec<(usize, Vec<String>)>, jobs: usize, cached: impl Fn(usize) -> bool) -> Vec<Batch> {
 	let mut split: Vec<std::vec::IntoIter<Batch>> = Vec::new();
 	for (binary, tests) in selected {
-		let count = jobs.min(tests.len());
+		let count = if cached(binary) { CACHED_BATCHES } else { jobs }.min(tests.len());
 		let chunks: Vec<Batch> = (0..count)
 			.map(|first| Batch {
 				binary,
@@ -2527,7 +2555,7 @@ mod tests {
 
 	#[test]
 	fn splits_each_binary_across_cores() {
-		let batches = batches(vec![(0, names(400)), (1, names(3)), (2, names(1))], 8);
+		let batches = batches(vec![(0, names(400)), (1, names(3)), (2, names(1))], 8, |_| false);
 		let of = |binary: usize| {
 			batches
 				.iter()
@@ -2555,7 +2583,34 @@ mod tests {
 	}
 
 	fn batches_of(selected: Vec<(usize, Vec<String>)>, jobs: usize) -> usize {
-		batches(selected, jobs).len()
+		batches(selected, jobs, |_| false).len()
+	}
+
+	#[test]
+	fn splits_a_cached_binary_the_same_whatever_the_jobs() {
+		let selected = || vec![(0, names(400)), (1, names(100)), (2, names(3))];
+		// Binary 1 is uncached, so it follows `--jobs`.
+		let cached = |binary: usize| binary != 1;
+		let of = |jobs: usize, binary: usize| -> Vec<Vec<String>> {
+			batches(selected(), jobs, cached)
+				.into_iter()
+				.filter(|batch| batch.binary == binary)
+				.map(|batch| batch.tests)
+				.collect()
+		};
+		for binary in [0, 2] {
+			let one = of(1, binary);
+			assert_eq!(one.len(), CACHED_BATCHES.min(selected()[binary].1.len()));
+			for jobs in [2, 4, 64] {
+				assert_eq!(of(jobs, binary), one);
+			}
+		}
+		assert_eq!(of(1, 1).len(), 1);
+		assert_eq!(of(4, 1).len(), 4);
+		// Every test still runs once.
+		let mut all: Vec<_> = of(1, 0).concat();
+		all.sort();
+		assert_eq!(all, names(400));
 	}
 
 	#[test]

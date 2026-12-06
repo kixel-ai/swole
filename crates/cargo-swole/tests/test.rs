@@ -1139,6 +1139,9 @@ mod cached {
 	#[test] fn reads_a_file() { assert_eq!(std::fs::read_to_string(dir().join("data")).unwrap(), "1"); }
 	#[test] fn checks_an_absent_path() { assert!(!dir().join("flag").exists()); }
 	#[test] fn lists_a_directory() { assert_eq!(std::fs::read_dir(dir().join("list")).unwrap().count(), 1); }
+	// What `aws-lc` and `proptest` do, which the cache keys without a host file to read.
+	#[test] fn probes_sysgenid() { assert!(std::fs::File::open("/dev/sysgenid").is_err()); }
+	#[test] fn probes_ancestors() { assert!(!dir().parent().unwrap().parent().unwrap().join("lib.rs").exists()); }
 	#[test] fn counts_cores() { assert!(std::thread::available_parallelism().unwrap().get() >= 1); }
 	#[test] #[ignore] fn ignored() {}
 }
@@ -1152,7 +1155,10 @@ mod cached {
 		dir
 	}
 
-	const REPLAYED: &str = "1 of 1 batch passed before with the same inputs";
+	/// Each of the cache fixture's five tests is a batch of its own, whatever `--jobs` is.
+	const REPLAYED: &str = "5 of 5 batches passed before with the same inputs";
+	/// The path fixture's one test is a single batch.
+	const REPLAYED_ONE: &str = "1 of 1 batch passed before with the same inputs";
 
 	#[test]
 	fn caches_passing_batches_across_checkouts_until_an_input_changes() {
@@ -1160,8 +1166,8 @@ mod cached {
 		let dir = cached_fixture("swole-test-cache");
 		// A Nix shell entered in each checkout links its binaries with that checkout's `$out/lib`.
 		let shell = std::env::var("out").map(|out| format!("{out}/lib"));
-		let run = |dir: &Path, args: &[&str]| {
-			let mut flags = vec!["--no-clippy", "--jobs", "1"];
+		let run_jobs = |dir: &Path, jobs: &str, args: &[&str]| {
+			let mut flags = vec!["--no-clippy", "--jobs", jobs];
 			flags.extend(args);
 			flags.push("cached::");
 			let mut linked = vec![format!("-rpath {}/outputs/out/lib", dir.display())];
@@ -1188,6 +1194,7 @@ mod cached {
 				.unwrap();
 			(out.status.success(), text(&out))
 		};
+		let run = |dir: &Path, args: &[&str]| run_jobs(dir, "1", args);
 		let results = || server.state.lock().unwrap().results("swole test");
 		let (passed, report) = run(&dir, &[]);
 		if report.contains("cannot set up the test namespaces")
@@ -1197,25 +1204,31 @@ mod cached {
 			return;
 		}
 		assert!(
-			passed && report.contains("4 passed, 0 failed, 1 ignored") && !report.contains("replayed"),
+			passed && report.contains("6 passed, 0 failed, 1 ignored") && !report.contains("replayed"),
 			"{report}"
 		);
-		assert_eq!(results(), 1, "{report}");
+		assert_eq!(results(), 5, "{report}");
 		let (passed, report) = run(&dir, &[]);
 		assert!(
-			passed && report.contains(REPLAYED) && report.contains("4 passed, 0 failed, 1 ignored"),
+			passed && report.contains(REPLAYED) && report.contains("6 passed, 0 failed, 1 ignored"),
 			"{report}"
 		);
+		// A host with more cores, or another `--jobs`, replays the same batches rather than
+		// splitting the tests afresh.
+		let (passed, report) = run_jobs(&dir, "4", &[]);
+		assert!(passed && report.contains(REPLAYED), "{report}");
+		assert_eq!(results(), 5);
 
 		// Another checkout at another path, with a cache of its own, finds the pass remotely: its
 		// build remapped the checkout's path, so it built the same binary.
 		let other = cached_fixture("swole-test-cache-other");
 		let (passed, report) = run(&other, &[]);
 		assert!(passed && report.contains(REPLAYED), "{report}");
-		assert_eq!(results(), 1);
+		assert_eq!(results(), 5);
 
-		// An edited file, a path that appeared, and a new directory entry each run the batch again,
-		// whose test then fails, so nothing is recorded; restoring each replays the pass.
+		// An edited file, a path that appeared, and a new directory entry each run the one batch
+		// that read it again, whose test then fails, so nothing is recorded and the other four replay;
+		// restoring each replays the pass.
 		// Each path either holds a file the test reads, edited, or is one that appears.
 		for (path, edited) in [
 			("fixtures/data", true),
@@ -1226,7 +1239,7 @@ mod cached {
 			std::fs::write(&path, "2").unwrap();
 			let (passed, report) = run(&other, &[]);
 			assert!(
-				!passed && report.contains("1 failed") && !report.contains("replayed"),
+				!passed && report.contains("1 failed") && report.contains("4 of 5 batches passed before"),
 				"{report}"
 			);
 			match edited {
@@ -1236,12 +1249,17 @@ mod cached {
 			let (passed, report) = run(&other, &[]);
 			assert!(passed && report.contains(REPLAYED), "{report}");
 		}
-		assert_eq!(results(), 1);
+		assert_eq!(results(), 5);
 
 		// A stricter timeout is another key, recorded apart.
-		let (passed, report) = run(&other, &["--timeout", "30s"]);
+		let (passed, report) = run_jobs(&other, "8", &["--timeout", "30s"]);
 		assert!(passed && !report.contains("replayed"), "{report}");
-		assert_eq!(results(), 2);
+		assert_eq!(results(), 10);
+
+		// A host with fewer cores replays what one with more recorded.
+		let (passed, report) = run(&other, &["--timeout", "30s"]);
+		assert!(passed && report.contains(REPLAYED), "{report}");
+		assert_eq!(results(), 10);
 
 		// Runs whose results the host can move neither replay nor record.
 		let writes = || server.state.lock().unwrap().requests.len();
@@ -1284,7 +1302,7 @@ mod embeds {
 		let out = strict(&dir, &["--no-clippy", "embeds::"]).output().unwrap();
 		let report = text(&out);
 		assert!(
-			out.status.success() && report.contains(note) && report.contains(REPLAYED),
+			out.status.success() && report.contains(note) && report.contains(REPLAYED_ONE),
 			"{report}"
 		);
 	}
@@ -1392,6 +1410,98 @@ mod embeds {
 			&other,
 			&["--no-clippy", "--allow-warnings", "--", "--features", "app/extra"],
 		);
+		assert!(passed && !report.contains(SKIPPED), "{report}");
+	}
+
+	/// A workspace whose root is a package with one test and no `benches` directory, so the
+	/// recorded build keys that directory's absence by the root's own change time. With `script`, a
+	/// build script creates and removes it during the build.
+	fn root_fixture(name: &str, script: bool) -> Scratch {
+		let dir = scratch(name);
+		let write = |path: &str, text: &str| {
+			let path = dir.join(path);
+			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+			std::fs::write(path, text).unwrap();
+		};
+		write(
+			"Cargo.toml",
+			"[package]\nname = \"root\"\nedition = \"2024\"\n\n[workspace]\n",
+		);
+		write("src/lib.rs", "#[test]\nfn root() {}\n");
+		if script {
+			write(
+				"build.rs",
+				"fn main() {\n\tstd::fs::create_dir(\"benches\").unwrap();\n\tstd::fs::remove_dir(\"benches\").unwrap();\n}\n",
+			);
+		}
+		dir
+	}
+
+	/// Cargo's own first-run writes to the workspace root, a missing `Cargo.lock` and a target
+	/// directory inside it, are not edits: the first build of a fresh checkout records and replays.
+	#[test]
+	fn records_the_first_build_of_a_fresh_checkout() {
+		let probe = root_fixture("swole-test-first-probe", false);
+		let (passed, report) = packages_run(&probe, &probe.join("cache"), &["--no-clippy"], &[]);
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(passed, "{report}");
+		for (name, lock, target) in [
+			("swole-test-first-fresh", false, false),
+			("swole-test-first-no-target", true, false),
+			("swole-test-first-no-lock", false, true),
+		] {
+			let dir = root_fixture(name, false);
+			if lock {
+				let status = Command::new("cargo")
+					.arg("generate-lockfile")
+					.current_dir(&dir)
+					.status()
+					.unwrap();
+				assert!(status.success());
+			}
+			if target {
+				std::fs::create_dir(dir.join("target")).unwrap();
+			}
+			let cache = dir.join("cache");
+			let (passed, report) = packages_run(&dir, &cache, &["--no-clippy"], &[]);
+			assert!(passed && !report.contains("changed while"), "{name}: {report}");
+			let (passed, report) = packages_run(&dir, &cache, &["--no-clippy"], &[]);
+			assert!(passed && report.contains(SKIPPED), "{name}: {report}");
+		}
+	}
+
+	/// Where Cargo may not write the lockfile, it fails the build itself, and no run writes one.
+	#[test]
+	fn leaves_a_missing_lockfile_to_a_locked_build() {
+		let dir = root_fixture("swole-test-first-locked", false);
+		let (passed, report) = packages_run(&dir, &dir.join("cache"), &["--no-clippy", "--", "--locked"], &[]);
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(!passed && report.contains("--locked"), "{report}");
+		assert!(!dir.join("Cargo.lock").exists());
+	}
+
+	/// An absent input that appears and disappears while Cargo builds is still an edit, even in
+	/// a checkout with the lockfile and target directory Cargo would otherwise write.
+	#[test]
+	fn does_not_record_a_build_whose_absent_input_flickered() {
+		let dir = root_fixture("swole-test-first-flicker", true);
+		let cache = dir.join("cache");
+		let (passed, report) = packages_run(&dir, &cache, &["--no-clippy"], &[]);
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(passed && report.contains("changed while this one built"), "{report}");
+		let (passed, report) = packages_run(&dir, &cache, &["--no-clippy"], &[]);
 		assert!(passed && !report.contains(SKIPPED), "{report}");
 	}
 

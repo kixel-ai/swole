@@ -334,6 +334,14 @@ impl Report {
 		Self(report)
 	}
 
+	/// Records what the host let the run do, as `swole doctor --json` prints it, or why that is unknown.
+	pub fn capabilities(&mut self, checks: Result<Vec<crate::doctor::Check>, String>) {
+		self.0["capabilities"] = match checks {
+			Ok(checks) => crate::doctor::document(None, &checks),
+			Err(why) => json!({ "schema_version": crate::doctor::SCHEMA_VERSION, "error": why }),
+		};
+	}
+
 	/// Writes the report at `path`.
 	pub fn write(&self, path: &Path) -> Result<(), String> {
 		write_report(path, &self.0)
@@ -387,9 +395,21 @@ pub fn report(
 		.keys()
 		.chain(base.into_iter().flat_map(|base| base.counts.keys()))
 		.collect();
+	// A standalone run's own findings; a comparison's causes say why it moved instead.
+	let mut findings = if base.is_none() {
+		counts.findings()
+	} else {
+		BTreeMap::new()
+	};
 	let mut benchmarks = BTreeMap::new();
 	for name in names {
 		let mut entry = Map::new();
+		if let Some(found) = findings.remove(name) {
+			entry.insert(
+				"findings".to_owned(),
+				found.iter().map(crate::diagnose::Finding::report).collect(),
+			);
+		}
 		if let Some(base) = base.and_then(|base| point(base, name)) {
 			entry.insert("base".to_owned(), base);
 		}
@@ -444,6 +464,7 @@ pub fn report(
 	if counter.mode() == crate::Mode::Sim {
 		valgrind_hid(&mut report, counter, counts, base);
 	}
+	report.capabilities(crate::doctor::counted(counter));
 	report
 }
 
