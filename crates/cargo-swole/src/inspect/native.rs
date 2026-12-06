@@ -33,7 +33,7 @@ pub(super) fn inspect(query: &str, options: &Options) -> Result<(), String> {
 	eprintln!(
 		"swole: sampling with {} by {} on PMU {}, every {} cycles, or {} while the kernel throttles it",
 		perf::Sampling::NAME,
-		sampling.by,
+		sampling.sampler.name(),
 		pmu.name,
 		perf::PERIODS[0],
 		perf::PERIODS[1..]
@@ -74,7 +74,7 @@ pub(super) fn inspect(query: &str, options: &Options) -> Result<(), String> {
 	};
 	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
 	let how = How {
-		by: sampling.by,
+		by: sampling.sampler.name(),
 		pmu: &pmu.name,
 		cpu,
 	};

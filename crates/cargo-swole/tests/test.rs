@@ -1016,6 +1016,90 @@ mod isolation {{
 		assert_eq!(after.modified().unwrap(), before.modified().unwrap());
 	}
 
+	/// A failing test sees the caller's `RUST_BACKTRACE` and `RUST_LOG` but no other variable of
+	/// its, and what it logs straight to stderr shows; a pass replays whatever `RUST_BACKTRACE`
+	/// says, but only under the `RUST_LOG` it ran with, and neither variable rebuilds.
+	#[test]
+	fn forwards_the_callers_diagnostics_and_keys_only_rust_log() {
+		// One package of one library, so a run whose build inputs match replays without Cargo.
+		let dir = scratch("swole-test-diagnostics");
+		std::fs::create_dir_all(dir.join("src")).unwrap();
+		std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"fx\"\nedition = \"2024\"\n").unwrap();
+		std::fs::write(
+			dir.join("src/lib.rs"),
+			r#"
+#[cfg(test)]
+mod diagnostics {
+	#[test] fn passes() {}
+	#[test] fn shows() {
+		let var = |name| std::env::var(name).unwrap_or_else(|_| "absent".to_owned());
+		if var("RUST_LOG") == "fail" {
+			// As a logger does, past libtest's capture.
+			std::io::Write::write_all(&mut std::io::stderr(), b"logged straight to stderr\n").unwrap();
+			panic!("seen backtrace={} log=fail host={}", var("RUST_BACKTRACE"), var("FX_HOST_ONLY"));
+		}
+	}
+}
+"#,
+		)
+		.unwrap();
+		// Outside the workspace, whose files it would otherwise move while the first run builds.
+		let cache = scratch("swole-test-diagnostics-cache");
+		let run = |env: &[(&str, &str)]| {
+			let mut command = strict(&dir, &["--no-clippy", "--jobs", "1", "diagnostics::"]);
+			command
+				.env("XDG_CACHE_HOME", &*cache)
+				.env_remove("RUST_BACKTRACE")
+				.env_remove("RUST_LOG")
+				.env("FX_HOST_ONLY", "private")
+				.envs(env.iter().copied());
+			let out = command.output().unwrap();
+			(out.status.success(), text(&out))
+		};
+		let (passed, report) = run(&[]);
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(
+			passed && report.contains("2 passed") && !report.contains("replayed"),
+			"{report}"
+		);
+
+		// The first build of a fresh workspace is not recorded, since files appear in it as it builds.
+		let (passed, report) = run(&[]);
+		assert!(passed && report.contains(REPLAYED), "{report}");
+
+		// A variable the tests read but no build does leaves the recorded build and pass standing.
+		let (passed, report) = run(&[("RUST_BACKTRACE", "1")]);
+		assert!(
+			passed && report.contains(SKIPPED) && report.contains(REPLAYED),
+			"{report}"
+		);
+
+		// Another `RUST_LOG` runs the batch again, without rebuilding, and records it apart.
+		let (passed, report) = run(&[("RUST_LOG", "debug")]);
+		assert!(passed && !report.contains("replayed"), "{report}");
+		assert!(!report.contains("Compiling "), "{report}");
+		let (passed, report) = run(&[("RUST_LOG", "debug")]);
+		assert!(
+			passed && report.contains(SKIPPED) && report.contains(REPLAYED),
+			"{report}"
+		);
+
+		// Both reach a failing test, whose pass under no `RUST_LOG` does not replay, and the
+		// caller's other variables do not.
+		let (passed, report) = run(&[("RUST_BACKTRACE", "1"), ("RUST_LOG", "fail")]);
+		assert!(!passed, "{report}");
+		assert!(
+			report.contains("seen backtrace=1 log=fail host=absent")
+				&& report.contains("stack backtrace")
+				&& report.contains("logged straight to stderr"),
+			"{report}"
+		);
+	}
+
 	/// Whether a fork of this test binary may create the user, network, IPC, and mount namespaces a
 	/// batch runs in and map its user into them, the first steps of swole's own setup. AppArmor
 	/// grants user namespaces per executable, so `unshare` from the dev shell may succeed where an

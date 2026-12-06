@@ -22,5 +22,4 @@ Implementation guidance:
 
 ## Required
 
-- [Emit ranked single-run investigation flags in stdout and reports](/quest/m1/agent-profiling/single-run-findings.md) - provides the standalone `diagnose.rs` findings analyzer
 - [Add swole doctor and structured degraded-host hints](/quest/m1/agent-profiling/doctor.md) - reports `tracefs` readiness

@@ -182,12 +182,29 @@ pub struct Perf {
 /// worker that lives shorter than a period would go unseen.
 #[derive(Clone, Debug)]
 pub struct Sampling {
-	/// What takes the samples, for the run's log.
-	pub by: &'static str,
+	/// What takes the samples and how to interpret them.
+	pub sampler: Sampler,
 	pub(crate) attr: Attr,
 }
 
-/// The cycles each sample stands for, in the order a profile tries them while the kernel stops a
+/// The PMU backend for `cycles:pp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sampler {
+	Ibs,
+	Pebs,
+}
+
+impl Sampler {
+	/// The backend's name in the run's output.
+	pub fn name(self) -> &'static str {
+		match self {
+			Self::Ibs => "AMD IBS op",
+			Self::Pebs => "PEBS",
+		}
+	}
+}
+
+/// The sampling periods in cycles, in the order a profile tries them while the kernel stops a
 /// CPU's sampling for a while because its interrupts came too fast: the first some 20,000 samples
 /// a second at 5 GHz, 5,000 over the quarter second of calls a profile takes, and each about twice
 /// the last. Fixed periods, since the kernel starts one it adjusts toward a rate at a single cycle,
@@ -203,13 +220,13 @@ impl Sampling {
 	/// buffer as large as each CPU's in a profile.
 	#[cfg(target_os = "linux")]
 	fn probe(pmu: &Pmu) -> Result<Self, String> {
-		let by = if Path::new(PMUS).join("ibs_op").is_dir() {
-			"AMD IBS op"
+		let sampler = if Path::new(PMUS).join("ibs_op").is_dir() {
+			Sampler::Ibs
 		} else {
-			"PEBS"
+			Sampler::Pebs
 		};
 		let sampling = Self {
-			by,
+			sampler,
 			attr: Attr {
 				kind: PERF_TYPE_HARDWARE,
 				size: size_of::<Attr>() as u32,
@@ -1491,11 +1508,17 @@ pub fn helper() -> Result<std::path::PathBuf, String> {
 /// mode, or carries file capabilities the kernel ignored, as on a `nosuid` mount.
 #[cfg(target_os = "linux")]
 fn secure(exe: &std::path::Path) -> bool {
-	use std::os::unix::ffi::OsStrExt;
 	// SAFETY: getauxval reads the auxiliary vector alone.
 	if unsafe { getauxval(AT_SECURE) } != 0 {
 		return true;
 	}
+	capable(exe)
+}
+
+/// Whether the file `exe` carries file capabilities, as `setcap` grants them.
+#[cfg(target_os = "linux")]
+pub fn capable(exe: &std::path::Path) -> bool {
+	use std::os::unix::ffi::OsStrExt;
 	let Ok(path) = std::ffi::CString::new(exe.as_os_str().as_bytes()) else {
 		return false;
 	};
