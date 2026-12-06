@@ -32,6 +32,10 @@ The spike and counter tests need an elevated terminal: if an agent picks up this
 
 - Maintainer (PC): Check a standard-user launch from a UAC-limited terminal, which an elevated SSH session cannot make: open an unelevated PowerShell, `cd` to a swole checkout, and run `cargo run --release --bin swole -- bench --benchmarks <file naming crates/swole/benches/fixture.rs::alone> -- -p swole --bench fixture`. Verify stderr says `elevated: no` and `no perf counters, since Windows lets only an elevated process start the ETW session that reads hardware counters (this terminal is not elevated)`, and the run still prints a time.
 - Maintainer (PC): Check that Ctrl-C stops an elevated run's ETW session, which needs an interactive console an SSH session lacks: in an elevated PowerShell in a swole checkout, start `cargo run --release --bin swole -- bench -- -p swole --bench fixture`, press Ctrl-C after its first `swole: [1/` progress line, and verify the prompt returns only once the run exits, and `logman query -ets` then lists no `swole` session.
+- Maintainer: `tests/etw.rs::counts_hardware_events_and_the_workers_of_each_call` asserts `fixture.rs::alone` leaves `threaded` out. On the Windows host under other agents' build load, the harness's live-thread snapshot (main's `crates/swole/src/windows.rs`, unchanged here) sees a thread `ntdll.dll` starts after its baseline, labels `alone` threaded, and the test fails. It passed on a quiet host at this PR's last three heads, and failed in four of five loaded runs at both the pre- and post-merge heads ([#257](https://github.com/kixel-ai/swole/issues/257)). The label errs safe, and the hosted `windows` job's VM likely lacks counters, so the test skips there.
+  - Land as is and fix the harness under #257 (Recommended) - keeps the assertion that catches the false label, and the harness fix needs its own design choice.
+  - Fix the harness's Windows thread snapshot in this PR - widens a large security-sensitive PR into the harness, which every consumer depends on.
+  - Drop the `alone` assertion - stops the failure by testing less.
 
 ## Hosts
 
