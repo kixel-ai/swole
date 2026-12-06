@@ -72,12 +72,12 @@ pub struct Event {
 }
 
 impl Event {
-	/// A counter an ETW session counts with PMC source `source`, in every ring, as perf names an
-	/// event with no ring.
+	/// A counter an ETW session counts with PMC source `source`, in both rings, as perf's `:uk`
+	/// names one, which keeps it out of the names a recorded counter may take.
 	#[cfg(windows)]
 	fn etw(name: &str, source: u32) -> Self {
 		Self {
-			name: name.to_owned(),
+			name: format!("{name}:uk"),
 			kind: source,
 			config: 0,
 			config1: 0,
@@ -285,7 +285,7 @@ impl Host {
 	/// them: on a thread pinned to the PMU's CPUs, with swole's own privileges.
 	pub fn probe(mode: crate::Mode) -> Result<Self, String> {
 		#[cfg(windows)]
-		return Ok(Perf::etw(mode));
+		return Perf::etw(mode);
 		#[cfg(not(windows))]
 		Self::perf(mode)
 	}
@@ -390,11 +390,11 @@ impl Perf {
 	/// What an ETW session lets swole count on Windows, for `bench` alone, and whether swole runs
 	/// elevated, as the session needs.
 	#[cfg(windows)]
-	fn etw(mode: crate::Mode) -> Host {
+	fn etw(mode: crate::Mode) -> Result<Host, String> {
 		let perf = if mode == crate::Mode::Quick {
 			Err("Windows has no shim to pin a quick count's clock and randomness, as quick promises".to_owned())
 		} else {
-			crate::etw::session::probe()
+			crate::etw::session::probe()?
 		};
 		let (sources, perf) = match perf {
 			Ok(probed) => {
@@ -426,19 +426,19 @@ impl Perf {
 					// ETW lists no counter count, and refuses a pass that does not fit.
 					slots: None,
 					passes,
-					absent: probed.absent,
+					absent: probed.absent.iter().map(|name| format!("{name}:uk")).collect(),
 					sampling: Err("sampling is Linux's".to_owned()),
 				};
 				(probed.sources, Ok(perf))
 			}
 			Err(why) => (Vec::new(), Err(why)),
 		};
-		Host {
+		Ok(Host {
 			paranoid: None,
-			perfmon: crate::etw::session::elevated().unwrap_or(false),
+			perfmon: crate::etw::session::elevated()?,
 			pmus: sources,
 			perf,
-		}
+		})
 	}
 
 	/// The counters this host lets swole open, or why none: for a `quick` count, only [`QUICK`]'s.
@@ -1351,20 +1351,15 @@ pub fn measures<'a>(passes: &[Pass], values: impl IntoIterator<Item = &'a PassCo
 		.map(|&(name, value)| crate::Measure::new(name, value, "events"))
 		.collect();
 	let together = Together(&groups);
-	// Unsuffixed, an event counts every ring, as Windows' do.
-	for ring in ["u", "k", ""] {
-		let suffix = if ring.is_empty() {
-			String::new()
-		} else {
-			format!(":{ring}")
-		};
+	// `uk` counts both rings, as Windows' events do.
+	for ring in ["u", "k", "uk"] {
 		let [instructions, cycles, reference] =
-			["instructions", "cycles", "ref-cycles"].map(|name| format!("{name}{suffix}"));
+			["instructions", "cycles", "ref-cycles"].map(|name| format!("{name}:{ring}"));
 		if let Some([instructions, cycles]) = together.find([instructions.as_str(), cycles.as_str()])
 			&& cycles > 0.0
 		{
 			out.push(crate::Measure::new(
-				&format!("IPC{suffix}"),
+				&format!("IPC:{ring}"),
 				instructions / cycles,
 				"instructions/cycle",
 			));
@@ -1373,7 +1368,7 @@ pub fn measures<'a>(passes: &[Pass], values: impl IntoIterator<Item = &'a PassCo
 			&& reference > 0.0
 		{
 			out.push(crate::Measure::new(
-				&format!("cycles/ref-cycles{suffix}"),
+				&format!("cycles/ref-cycles:{ring}"),
 				cycles / reference,
 				"ratio",
 			));
@@ -1416,7 +1411,7 @@ pub fn sampled_measures(passes: &[Pass], values: &[Vec<PassCounts>]) -> Result<V
 /// Whether `name` is a ratio `measures` derives, which a count leaves out where its denominator
 /// counted nothing, unlike a counter, which every count of a pass reads.
 pub fn derived(name: &str) -> bool {
-	name.starts_with("IPC") || name.starts_with("cycles/ref-cycles") || topdown_share(name)
+	name.starts_with("IPC:") || name.starts_with("cycles/ref-cycles:") || topdown_share(name)
 }
 
 /// Whether this measure is a percentage of the top-down slot budget.

@@ -582,8 +582,8 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 					threaded.insert(name.clone());
 					saw_worker[i] = true;
 				}
-				let mut measures = match (perf, &preload) {
-					(Some(perf), preload) if preload.is_some() || cfg!(windows) => {
+				let mut measures = match perf {
+					Some(perf) => {
 						let (counted, count_libc) = count(
 							job,
 							perf,
@@ -615,7 +615,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 						}
 						counted.measures
 					}
-					_ => {
+					None => {
 						watched = false;
 						Vec::new()
 					}
@@ -857,10 +857,10 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			#[cfg(windows)]
 			eprintln!("swole: {name}: other threads observed");
 			seen.insert(name.clone(), true);
-		} else if cfg!(windows) && !watched {
-			// Without the ETW session's counts, which see every thread beside a counted call,
-			// snapshots miss a worker that starts and finishes inside a sample, so seeing none
-			// leaves the report's `threaded` out rather than saying the benchmark ran alone.
+		} else if cfg!(windows) {
+			// Snapshots, and the ETW session's counts, which see only the calls they count, miss a
+			// worker that starts and finishes inside a sample, so seeing none leaves the report's
+			// `threaded` out rather than saying the benchmark ran alone.
 			if [&base, &head].into_iter().flatten().all(|job| job.watched()) {
 				eprintln!("swole: {name}: thread coverage unknown (snapshots only)");
 			}
@@ -1439,7 +1439,8 @@ enum Passes {
 }
 
 /// Counts each pass in its own process under `dir`. A single-threaded count repeats only the
-/// passes needed for the top-down spread. The caller repeats inherited counts as whole rounds.
+/// passes needed for the top-down spread, and on Windows every pass, whose counts hold the kernel's
+/// work at each call's edges. The caller repeats inherited counts as whole rounds.
 fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_thread: bool) -> Result<Passes, String> {
 	let Counting {
 		cpus,
@@ -1451,7 +1452,7 @@ fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_threa
 	let mut values: Vec<Vec<_>> = Vec::with_capacity(plan.len());
 	let mut libcs: Vec<(String, Option<String>)> = Vec::new();
 	let passes = plan.iter().enumerate().flat_map(|(i, pass)| {
-		let samples = if !every_thread && pass.has_topdown() {
+		let samples = if !every_thread && (cfg!(windows) || pass.has_topdown()) {
 			SAMPLES
 		} else {
 			1

@@ -11,11 +11,14 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_sys::Win32::{
 	Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BUSY, HANDLE, WAIT_OBJECT_0},
 	Security::{GetTokenInformation, TOKEN_ELEVATION, TokenElevation},
 	System::{
+		Console::SetConsoleCtrlHandler,
 		Diagnostics::Etw::{
 			CLASSIC_EVENT_ID, CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_HEADER_EXT_TYPE_PMC_COUNTERS,
 			EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FILE_MODE_SEQUENTIAL, EVENT_TRACE_FLAG_CSWITCH,
@@ -73,15 +76,21 @@ pub struct Probed {
 }
 
 /// Probes once what this host lets swole count, as each pass will: an elevated session, whose
-/// sources fit the PMU at once, and whose edges a pass's count holds.
-pub fn probe() -> Result<Probed, String> {
+/// sources fit the PMU at once, and whose edges a pass's count holds; or, inside, why this host
+/// lets swole count nothing, which a bench times by wall clock for. What fails outside, such as a
+/// session another swole left running, fails the run.
+pub fn probe() -> Result<Result<Probed, String>, String> {
 	if !elevated()? {
-		return Err(unelevated("this terminal is not elevated"));
+		return Ok(Err(unelevated("this terminal is not elevated")));
 	}
 	// A token elevated but restricted otherwise may still be refused a session, which comes first,
 	// whatever the PMU lists.
 	let scratch = crate::cargo::Scratch::create()?;
-	drop(Session::start(&scratch.0.join("access.etl"), &[]).map_err(Refused::why)?);
+	match Session::start(&scratch.0.join("access.etl"), &[]) {
+		Ok(session) => drop(session),
+		Err(Refused::Denied(why)) => return Ok(Err(why)),
+		Err(refused) => return Err(refused.why()),
+	}
 	let listed = sources()?;
 	let (wanted, absent): (Vec<_>, Vec<_>) = super::EVENTS
 		.iter()
@@ -98,26 +107,26 @@ pub fn probe() -> Result<Probed, String> {
 		.collect();
 	let absent: Vec<String> = absent.into_iter().map(|(name, _)| name).collect();
 	if wanted.first().is_none_or(|(name, _)| name != "instructions") {
-		return Err(format!(
+		return Ok(Err(format!(
 			"Windows lists no PMC source that counts instructions ({}), as a VM without its PMU passed through",
 			listed
 				.iter()
 				.map(|(_, name)| name.as_str())
 				.collect::<Vec<_>>()
 				.join(", ")
-		));
+		)));
 	}
 	let (cpus, hybrid) = performance()?;
 	let passes = fit(&wanted, &scratch.0.join("fit.etl"))?;
 	let edges = edges(&passes[0], &cpus, &scratch.0.join("edges.etl"))?;
-	Ok(Probed {
+	Ok(Ok(Probed {
 		sources: listed.into_iter().map(|(_, name)| name).collect(),
 		cpus,
 		hybrid,
 		passes,
 		absent,
 		edges,
-	})
+	}))
 }
 
 /// Why swole counts nothing for want of elevation: `detail`, as Windows said it.
@@ -196,17 +205,6 @@ fn sources() -> Result<Vec<(u32, String)>, String> {
 /// The CPUs of the most performant kind swole may run on, and whether the host has several kinds,
 /// in the first processor group, which an affinity mask names.
 fn performance() -> Result<(Vec<usize>, bool), String> {
-	let mut len = 0;
-	// SAFETY: the first call asks for the length, the second fills a buffer that long, aligned
-	// for SYSTEM_CPU_SET_INFORMATION since it is made of u64s.
-	let mut buffer = unsafe {
-		GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut len, std::ptr::null_mut(), 0);
-		let mut buffer = vec![0u64; (len as usize).div_ceil(8)];
-		if GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), len, &mut len, std::ptr::null_mut(), 0) == 0 {
-			return Err(format!("cannot list the CPU sets: {}", std::io::Error::last_os_error()));
-		}
-		buffer
-	};
 	let (mut process, mut system) = (0usize, 0usize);
 	// SAFETY: the pseudo-handle names this process, and both masks are writable.
 	if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } == 0 {
@@ -215,24 +213,10 @@ fn performance() -> Result<(Vec<usize>, bool), String> {
 			std::io::Error::last_os_error()
 		));
 	}
-	let base = buffer.as_mut_ptr().cast::<u8>();
-	let mut cpus = Vec::new();
-	let mut offset = 0;
-	while offset < len as usize {
-		// SAFETY: each entry lies within what Windows wrote, and a CPU set entry's union holds its CpuSet.
-		let (size, set) = unsafe {
-			let info = &*base.add(offset).cast::<SYSTEM_CPU_SET_INFORMATION>();
-			(info.Size as usize, info.Anonymous.CpuSet)
-		};
-		let index = usize::from(set.LogicalProcessorIndex);
-		if set.Group == 0 && index < usize::BITS as usize && process & 1 << index != 0 {
-			cpus.push((set.EfficiencyClass, index));
-		}
-		if size == 0 {
-			break;
-		}
-		offset += size;
-	}
+	let cpus: Vec<(u8, usize)> = cpu_sets()?
+		.into_iter()
+		.filter(|&(_, index)| process & 1 << index != 0)
+		.collect();
 	let Some(&(best, _)) = cpus.iter().max() else {
 		return Err("swole may run on none of the first processor group's CPUs".to_owned());
 	};
@@ -244,6 +228,41 @@ fn performance() -> Result<(Vec<usize>, bool), String> {
 		.collect();
 	performance.sort_unstable();
 	Ok((performance, hybrid))
+}
+
+/// Each CPU of the first processor group, by its efficiency class and logical index, which an
+/// affinity mask covers.
+fn cpu_sets() -> Result<Vec<(u8, usize)>, String> {
+	let mut len = 0;
+	// SAFETY: the first call asks for the length, the second fills a buffer that long, aligned
+	// for SYSTEM_CPU_SET_INFORMATION since it is made of u64s.
+	let mut buffer = unsafe {
+		GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut len, std::ptr::null_mut(), 0);
+		let mut buffer = vec![0u64; (len as usize).div_ceil(8)];
+		if GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), len, &mut len, std::ptr::null_mut(), 0) == 0 {
+			return Err(format!("cannot list the CPU sets: {}", std::io::Error::last_os_error()));
+		}
+		buffer
+	};
+	let base = buffer.as_mut_ptr().cast::<u8>();
+	let mut cpus = Vec::new();
+	let mut offset = 0;
+	while offset < len as usize {
+		// SAFETY: each entry lies within what Windows wrote, and a CPU set entry's union holds its CpuSet.
+		let (size, set) = unsafe {
+			let info = &*base.add(offset).cast::<SYSTEM_CPU_SET_INFORMATION>();
+			(info.Size as usize, info.Anonymous.CpuSet)
+		};
+		let index = usize::from(set.LogicalProcessorIndex);
+		if set.Group == 0 && index < usize::BITS as usize {
+			cpus.push((set.EfficiencyClass, index));
+		}
+		if size == 0 {
+			break;
+		}
+		offset += size;
+	}
+	Ok(cpus)
 }
 
 /// `wanted`'s events packed into passes in order, each as many as the PMU takes at once.
@@ -265,7 +284,7 @@ fn fit(wanted: &[(String, u32)], file: &Path) -> Result<Vec<Vec<(String, u32)>>,
 					.map_err(|refused| format!("the PMU cannot count {} even alone: {}", event.0, refused.why()))?;
 			}
 			Err(Refused::Unfit(why)) => return Err(format!("the PMU cannot count {} even alone: {why}", event.0)),
-			Err(Refused::Failed(why)) => return Err(why),
+			Err(refused) => return Err(refused.why()),
 		}
 	}
 	passes.push(pass);
@@ -368,6 +387,8 @@ pub fn run(
 enum Refused {
 	/// The PMU cannot count its sources at once, or another tool holds its counters.
 	Unfit(String),
+	/// This process may not start a session, for want of elevation.
+	Denied(String),
 	Failed(String),
 }
 
@@ -377,7 +398,7 @@ impl Refused {
 			Self::Unfit(why) => {
 				format!("the PMU cannot count them at once, or another tool holds its counters ({why})")
 			}
-			Self::Failed(why) => why,
+			Self::Denied(why) | Self::Failed(why) => why,
 		}
 	}
 }
@@ -419,6 +440,9 @@ impl Session {
 			(*properties).BufferSize = 1024;
 			(*properties).MinimumBuffers = 64;
 			(*properties).MaximumBuffers = 1024;
+			// In MB: logging every context switch of the host, a session a killed swole left running
+			// stops writing here, and a count that reached it fails for the events it then lost.
+			(*properties).MaximumFileSize = MAXIMUM_FILE_MB;
 			(*properties).LogFileMode = EVENT_TRACE_FILE_MODE_SEQUENTIAL | EVENT_TRACE_SYSTEM_LOGGER_MODE;
 			(*properties).LoggerNameOffset = NAME_AT as u32;
 			(*properties).LogFileNameOffset = FILE_AT as u32;
@@ -432,14 +456,22 @@ impl Session {
 		// SAFETY: the name is terminated, and the properties as StartTraceW needs them.
 		let status = unsafe { StartTraceW(&mut session.handle, name.as_ptr(), properties) };
 		match status {
-			0 => session.stopped = false,
+			0 => {
+				session.stopped = false;
+				RUNNING.store(true, Ordering::SeqCst);
+				static HANDLER: Once = Once::new();
+				// SAFETY: the handler is a function for the process's whole life.
+				HANDLER.call_once(|| unsafe {
+					SetConsoleCtrlHandler(Some(interrupted), 1);
+				});
+			}
 			ERROR_ALREADY_EXISTS => {
 				return Err(Refused::Failed(format!(
 					"an ETW session named {NAME} already runs: another swole counts, or one killed mid-count left it \
 					 running, which `logman stop {NAME} -ets` stops once no swole counts"
 				)));
 			}
-			ERROR_ACCESS_DENIED => return Err(Refused::Failed(unelevated(error(status)))),
+			ERROR_ACCESS_DENIED => return Err(Refused::Denied(unelevated(error(status)))),
 			status => {
 				return Err(Refused::Failed(format!(
 					"cannot start an ETW session writing {}: {}",
@@ -511,6 +543,7 @@ impl Session {
 			.map(|&cpu| owners(cpu as u32).map(|owners| (cpu as u32, owners)))
 			.collect::<Result<Vec<_>, _>>();
 		self.stopped = true;
+		RUNNING.store(false, Ordering::SeqCst);
 		let properties = self.properties();
 		// SAFETY: the session's own handle and properties.
 		let status = unsafe { ControlTraceW(self.handle, std::ptr::null(), properties, EVENT_TRACE_CONTROL_STOP) };
@@ -533,9 +566,41 @@ impl Session {
 	}
 }
 
+/// The most a session's file holds, in MB, some minutes of a busy host's context switches.
+const MAXIMUM_FILE_MB: u32 = 4096;
+
+/// Whether this process runs the session, which [`interrupted`] then stops.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Stops the session by its name as the console interrupts or closes swole, whose default handler
+/// then exits without running a drop, so no session outlives the swole that started it.
+unsafe extern "system" fn interrupted(_event: u32) -> windows_sys::core::BOOL {
+	if RUNNING.swap(false, Ordering::SeqCst) {
+		// Room for the properties, the name, and any file's path, which the stop writes back.
+		let mut properties = vec![0u64; (FILE_AT + 65536).div_ceil(8)];
+		let at = properties.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
+		let name = wide(NAME);
+		// SAFETY: the properties are as long as they say, and the name is terminated.
+		unsafe {
+			(*at).Wnode.BufferSize = (properties.len() * 8) as u32;
+			(*at).LoggerNameOffset = NAME_AT as u32;
+			(*at).LogFileNameOffset = FILE_AT as u32;
+			ControlTraceW(
+				CONTROLTRACE_HANDLE { Value: 0 },
+				name.as_ptr(),
+				at,
+				EVENT_TRACE_CONTROL_STOP,
+			);
+		}
+	}
+	// The default handler then exits swole.
+	0
+}
+
 impl Drop for Session {
 	fn drop(&mut self) {
 		if !self.stopped {
+			RUNNING.store(false, Ordering::SeqCst);
 			let properties = self.properties();
 			// SAFETY: the session's own handle and properties.
 			unsafe { ControlTraceW(self.handle, std::ptr::null(), properties, EVENT_TRACE_CONTROL_STOP) };
@@ -762,7 +827,7 @@ mod tests {
 	/// What `probe` found, or why the host counts nothing, which skips these tests: an unelevated
 	/// terminal, or a VM without its PMU passed through, as a hosted runner may be.
 	fn probed() -> Option<Probed> {
-		match probe() {
+		match probe().unwrap() {
 			Ok(probed) => Some(probed),
 			Err(why) => {
 				eprintln!("skipped: this host counts no hardware events, since {why}");
@@ -788,7 +853,7 @@ mod tests {
 		let Some(probed) = probed() else { return };
 		let instructions = vec![probed.passes[0][0].clone()];
 		assert_eq!(instructions[0].0, "instructions");
-		let (all, _) = cpus().unwrap();
+		let all = cpu_sets().unwrap();
 		const TURNS: u64 = 50_000_000;
 		let scratch = crate::cargo::Scratch::create().unwrap();
 		let session = Session::start(&scratch.0.join("loop.etl"), &instructions)
@@ -855,37 +920,5 @@ mod tests {
 				count.values[0]
 			);
 		}
-	}
-
-	/// Every CPU of the first group swole may run on, by efficiency class, as `performance` reads them.
-	fn cpus() -> Result<(Vec<(u8, usize)>, bool), String> {
-		let (performance, hybrid) = performance()?;
-		let mut len = 0;
-		// SAFETY: as in `performance`.
-		let mut buffer = unsafe {
-			GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut len, std::ptr::null_mut(), 0);
-			let mut buffer = vec![0u64; (len as usize).div_ceil(8)];
-			assert_ne!(
-				GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), len, &mut len, std::ptr::null_mut(), 0),
-				0
-			);
-			buffer
-		};
-		let base = buffer.as_mut_ptr().cast::<u8>();
-		let mut all = Vec::new();
-		let mut offset = 0;
-		while offset < len as usize {
-			// SAFETY: as in `performance`.
-			let (size, set) = unsafe {
-				let info = &*base.add(offset).cast::<SYSTEM_CPU_SET_INFORMATION>();
-				(info.Size as usize, info.Anonymous.CpuSet)
-			};
-			if set.Group == 0 && usize::from(set.LogicalProcessorIndex) < usize::BITS as usize {
-				all.push((set.EfficiencyClass, usize::from(set.LogicalProcessorIndex)));
-			}
-			offset += size.max(1);
-		}
-		assert!(performance.iter().all(|cpu| all.iter().any(|&(_, of)| of == *cpu)));
-		Ok((all, hybrid))
 	}
 }

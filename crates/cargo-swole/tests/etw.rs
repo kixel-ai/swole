@@ -84,15 +84,16 @@ fn counts_hardware_events_and_the_workers_of_each_call() {
 	);
 	let rows = rows(&report);
 	let instructions = |row: &Value| {
-		row["head"]["instructions"]["value"]
+		row["head"]["instructions:uk"]["value"]
 			.as_f64()
 			.unwrap_or_else(|| panic!("{row}"))
 	};
 	let [alone, few, many, handed] = [0, 1, 2, 3].map(|i| &rows[i]);
-	assert_eq!(alone["threaded"], false, "{alone}");
+	// Its counts see only the calls they count, so no worker seen leaves its coverage unknown.
+	assert!(alone.get("threaded").is_none(), "{alone}");
 	for row in [few, many, handed] {
 		assert_eq!(row["threaded"], true, "{row}");
-		assert!(row["head"]["IPC"]["value"].as_f64().is_some(), "{row}");
+		assert!(row["head"]["IPC:uk"]["value"].as_f64().is_some(), "{row}");
 	}
 	// A worker's 90,000 more turns, each at least its add and its loop's branch, which counters
 	// of the calling thread alone would miss.
@@ -118,7 +119,7 @@ fn an_unelevated_launch_times_by_wall_clock_and_says_why() {
 	);
 	for row in rows(&report) {
 		assert!(
-			row["head"]["time"].is_object() && row["head"].get("instructions").is_none(),
+			row["head"]["time"].is_object() && row["head"].get("instructions:uk").is_none(),
 			"{row}"
 		);
 	}

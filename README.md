@@ -674,7 +674,8 @@ what each job gets; the native [fingerprint](#fingerprints) holds all of it.
 - Tier W on x86_64 Windows, from an elevated terminal: an ETW system-logger session attaches the
   CPU's counters to every context switch, and `bench` counts instructions, cycles and instructions
   a cycle, reference cycles, branches and mispredicts, and last-level cache references and misses,
-  each in user space and the kernel at once, as perf names an event with no ring. The probe prints
+  each in user space and the kernel at once, as perf's `:uk` names them (`instructions:uk`), and
+  derives each ratio and diagnosis a native count does in that ring. The probe prints
   whether swole runs elevated, the PMC sources Windows lists, the CPUs a pass runs on (a hybrid
   host's performance cores), and the passes. Each counted call runs between two edges the harness
   marks, each a wait on a half-millisecond timer that switches its thread out and back in, and its
@@ -682,9 +683,13 @@ what each job gets; the native [fingerprint](#fingerprints) holds all of it.
   the switch out at the closing one: a worker the call starts, or one that was there before it,
   counts too, and marks the benchmark threaded. The count holds the edges' own kernel work, some
   six thousand instructions a call on an Intel Core Ultra 7 260K, which the run prints
-  as the probe measured it rather than subtracting it. A count fails the run where the session
-  lost events, missed the switch at either edge of a call or one of a thread it sums inside it, or
-  lost a counter to another tool. Without elevation, or where Windows lists no PMC source that
+  as the probe measured it rather than subtracting it, and which moves with the kernel's work
+  there, so each counter is the median of five counts, with their least and most. A count fails
+  the run where the session lost events, missed the switch at either edge of a call or one of a
+  thread it sums inside it, saw such a thread stay on a CPU across an edge, which leaves its work
+  unsplit between the call and what ran beside it, or lost a counter to another tool. A thread
+  outside the counted calls goes unseen, so a benchmark no count saw a worker in leaves its
+  report's `threaded` out. Without elevation, or where Windows lists no PMC source that
   counts instructions, as in a VM without its PMU passed through, `bench` times by wall clock with
   process usage, saying why. `quick` fails on Windows, which has no shim to pin its clock and
   randomness.
@@ -734,8 +739,9 @@ sudo mount -o remount,gid=10,mode=0750 /sys/kernel/tracing   # now, for group 10
 ```
 
 On Windows, swole never asks for elevation: run it from an elevated terminal for counters, and it
-starts the session itself, named `swole`, one a host at a time. A swole killed mid-count leaves its
-session running, which the next fails on, naming it: `logman stop swole -ets` stops it. An
+starts the session itself, named `swole`, one a host at a time. Interrupted from its console, swole
+stops the session; one killed otherwise mid-count leaves it running, writing at most 4 GiB, which
+the next run fails on, naming it: `logman stop swole -ets` stops it. An
 elevated swole still runs Cargo, build scripts, and benchmarks with its own elevated token, so run
 it elevated only on code you trust.
 

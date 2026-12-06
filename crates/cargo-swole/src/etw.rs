@@ -141,7 +141,8 @@ struct Gap {
 /// Sums what `counters` counters counted over `windows`, each of `thread` in `process`: its own
 /// stretches on a CPU, and when `every_thread`, those of the process's other threads that overlap
 /// a window too. Fails where the trace cannot bound a window: it lost events, missed the switch at
-/// one of its edges, or missed a switch of a thread it sums inside it.
+/// one of its edges, missed a switch of a thread it sums inside it, or saw such a thread stay on a
+/// CPU across an edge.
 pub fn count(
 	trace: &Trace,
 	process: u32,
@@ -153,7 +154,7 @@ pub fn count(
 	if trace.lost_events > 0 || trace.lost_buffers > 0 {
 		return Err(format!(
 			"the ETW session lost {} events and {} buffers, which could hold a counted call's edges or context \
-			 switches: the disk, or what reads the trace, kept up too slowly",
+			 switches: the disk kept up too slowly, or the pass outran the trace's size bound",
 			trace.lost_events, trace.lost_buffers
 		));
 	}
@@ -200,6 +201,15 @@ pub fn count(
 				stretch.start >= start && stretch.end <= end
 			} else if stretch.start <= window.closed && stretch.end >= window.opened {
 				threaded = true;
+				// Windows never overlap, so a stretch inside one's edges is summed once, and holds only
+				// what ran there.
+				if every_thread && (stretch.start < window.before || stretch.end > window.after) {
+					return Err(format!(
+						"thread {} ran across counted call {n}'s edge without switching out, so its count cannot be \
+						 split between the call and what ran beside it",
+						stretch.thread
+					));
+				}
 				every_thread
 			} else {
 				false
@@ -298,7 +308,8 @@ fn stretches(trace: &Trace, process: u32, counters: usize) -> Result<(Vec<Stretc
 				values,
 			} => {
 				let (at, cpu) = (*at, *cpu);
-				if values.len() != counters {
+				let ours = |thread| owner.get(thread) == Some(&process);
+				if (ours(old) || ours(new)) && values.len() != counters {
 					return Err(format!(
 						"a context switch on CPU {cpu} carried {} counter values, not the {counters} the session counts",
 						values.len()
@@ -528,6 +539,39 @@ mod tests {
 		);
 		let every = count(&trace(records), PROCESS, THREAD, &windows, 2, true).unwrap();
 		assert_eq!(every.values, vec![630, 1260]);
+	}
+
+	#[test]
+	fn fails_on_a_worker_that_ran_across_an_edge_for_every_thread() {
+		let second = Window {
+			before: 110,
+			opened: 120,
+			closed: 200,
+			after: 210,
+		};
+		let mut records = bounded();
+		records.extend([
+			switch(115, 0, OTHER, THREAD, 1600),
+			switch(205, 0, THREAD, OTHER, 1700),
+			// A worker spinning on its own CPU across both calls and the work between them.
+			started(5, WORKER),
+			switch(8, 2, OTHER, WORKER, 10),
+			switch(208, 2, WORKER, OTHER, 9000),
+		]);
+		let windows = [WINDOW, second];
+		let err = count(&trace(records.clone()), PROCESS, THREAD, &windows, 2, true).unwrap_err();
+		assert!(
+			err.contains(&format!("thread {WORKER} ran across counted call 1's edge")),
+			"{err}"
+		);
+		let alone = count(&trace(records), PROCESS, THREAD, &windows, 2, false).unwrap();
+		assert_eq!(
+			alone,
+			Count {
+				values: vec![600, 1200],
+				threaded: true
+			}
+		);
 	}
 
 	#[test]

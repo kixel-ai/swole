@@ -81,10 +81,12 @@ fn sum(measures: &[Measure], names: &[&str]) -> Option<Span> {
 }
 
 /// Each native cache or branch miss counter, and its misses per thousand instructions.
-const NATIVE: [(&str, &str); 6] = [
+const NATIVE: [(&str, &str); 7] = [
 	("L1-dcache-load-misses", "L1d MPKI"),
 	("L1-icache-load-misses", "L1i MPKI"),
 	("LLC-load-misses", "LLC MPKI"),
+	// Windows' LLC misses, which count every request that missed it, not loads alone.
+	("cache-misses", "LLC MPKI"),
 	("dTLB-load-misses", "dTLB MPKI"),
 	("iTLB-load-misses", "iTLB MPKI"),
 	("branch-misses", "branch MPKI"),
@@ -101,6 +103,20 @@ const SIMULATED: [(&[&str], &str); 4] = [
 	(&["conditional mispredicts", "indirect mispredicts"], "branch MPKI"),
 ];
 
+/// The rings a native count names its events and ratios in: perf's user space and kernel, and
+/// `uk`, both at once, as Windows' ETW session counts.
+const RINGS: [&str; 3] = ["u", "k", "uk"];
+
+/// The ring that holds a native count's user-space work in `measures`: Windows' `uk`, which counts
+/// it with the kernel's, where it counted that, else perf's `u`.
+fn user(measures: &[Measure]) -> &'static str {
+	if measures.iter().any(|measure| measure.name == "instructions:uk") {
+		"uk"
+	} else {
+		"u"
+	}
+}
+
 /// The ratios that derive from a benchmark's `measures`, each where the run took what it divides:
 /// misses per thousand instructions and the branch miss rate, natively in each ring or as
 /// Callgrind simulates them, and the kernel's share of the instructions; and when `timed`, as
@@ -114,7 +130,7 @@ pub fn derive(measures: &[Measure], timed: bool) -> Vec<Measure> {
 			out.push(mpki.measure(name, "MPKI"));
 		}
 	};
-	for ring in ["u", "k"] {
+	for ring in RINGS {
 		let instructions = find(measures, &format!("instructions:{ring}"));
 		for (event, name) in NATIVE {
 			per_thousand(
@@ -131,7 +147,7 @@ pub fn derive(measures: &[Measure], timed: bool) -> Vec<Measure> {
 	let rate = |misses: Option<Span>, branches: Option<Span>, name: &str| {
 		Some(misses?.over(branches?, 100.0)?.measure(name, "%"))
 	};
-	for ring in ["u", "k"] {
+	for ring in RINGS {
 		out.extend(rate(
 			find(measures, &format!("branch-misses:{ring}")),
 			find(measures, &format!("branches:{ring}")),
@@ -151,12 +167,17 @@ pub fn derive(measures: &[Measure], timed: bool) -> Vec<Measure> {
 	));
 	// Without reference cycles, user time is the only clock: it covers what a sample ran between
 	// calls, and the timed process rather than the counted one, so it only estimates.
-	if timed && !measures.iter().any(|measure| measure.name == "cycles/ref-cycles:u") {
+	let ring = user(measures);
+	if timed
+		&& !measures
+			.iter()
+			.any(|measure| measure.name == format!("cycles/ref-cycles:{ring}"))
+	{
 		out.extend(
-			find(measures, "cycles:u")
+			find(measures, &format!("cycles:{ring}"))
 				.zip(find(measures, "user time"))
 				.and_then(|(cycles, user)| cycles.over(user, 1.0))
-				.map(|clock| clock.measure("estimated clock:u", "GHz")),
+				.map(|clock| clock.measure(&format!("estimated clock:{ring}"), "GHz")),
 		);
 	}
 	out
@@ -330,6 +351,8 @@ impl Sides<'_> {
 /// counts only past its spread.
 pub fn cause(base: &[Measure], head: &[Measure], timed: Option<f64>) -> Option<String> {
 	let sides = Sides { base, head };
+	let ring = user(head);
+	let at = |name: &str| format!("{name}:{ring}");
 	let mut causes: Vec<String> = Vec::new();
 	let mut add = |label: &str, evidence: Option<String>| {
 		if let Some(evidence) = evidence {
@@ -339,7 +362,7 @@ pub fn cause(base: &[Measure], head: &[Measure], timed: Option<f64>) -> Option<S
 	if timed.is_some() {
 		// Only a clock counted beside its reference: the estimate's user time is another process's,
 		// and holds what a sample runs between calls, which a slower hook moves at the same clock.
-		add("throttled", sides.fell(&["cycles/ref-cycles:u"], moved::CLOCK));
+		add("throttled", sides.fell(&[&at("cycles/ref-cycles")], moved::CLOCK));
 		if let Some(busy) = sides.get("CPUs busy").filter(|busy| {
 			let (lost, under) = moved::BUSY;
 			busy.beyond() && -busy.delta() >= lost && busy.head.value < under
@@ -351,7 +374,7 @@ pub fn cause(base: &[Measure], head: &[Measure], timed: Option<f64>) -> Option<S
 		}
 		add(
 			"more instructions",
-			sides.grew(&["instructions:u"], (moved::INSTRUCTIONS, 0.0)),
+			sides.grew(&[&at("instructions")], (moved::INSTRUCTIONS, 0.0)),
 		);
 	}
 	// Misses first, which say where the time went, then the breakdown's share, which says only how
@@ -359,7 +382,13 @@ pub fn cause(base: &[Measure], head: &[Measure], timed: Option<f64>) -> Option<S
 	// arithmetic too, and bad speculation with machine clears.
 	let memory = sides
 		.grew(
-			&["LLC MPKI:u", "LL MPKI", "L1d MPKI:u", "L1d MPKI", "dTLB MPKI:u"],
+			&[
+				&at("LLC MPKI"),
+				"LL MPKI",
+				&at("L1d MPKI"),
+				"L1d MPKI",
+				&at("dTLB MPKI"),
+			],
 			moved::MPKI,
 		)
 		.or_else(|| sides.gained(&["topdown memory bound"], moved::TOPDOWN));
@@ -370,8 +399,8 @@ pub fn cause(base: &[Measure], head: &[Measure], timed: Option<f64>) -> Option<S
 	add("memory-bound", memory);
 	add("backend-bound", backend);
 	let mispredicts = sides
-		.gained(&["branch miss rate:u", "branch miss rate"], moved::MISS_RATE)
-		.or_else(|| sides.grew(&["branch MPKI:u", "branch MPKI"], moved::MPKI))
+		.gained(&[&at("branch miss rate"), "branch miss rate"], moved::MISS_RATE)
+		.or_else(|| sides.grew(&[&at("branch MPKI"), "branch MPKI"], moved::MPKI))
 		.or_else(|| sides.gained(&["topdown branch mispredicts"], moved::TOPDOWN));
 	let speculation = mispredicts
 		.is_none()
@@ -382,7 +411,7 @@ pub fn cause(base: &[Measure], head: &[Measure], timed: Option<f64>) -> Option<S
 	add(
 		"frontend-bound",
 		sides
-			.grew(&["L1i MPKI:u", "L1i MPKI", "iTLB MPKI:u"], moved::MPKI)
+			.grew(&[&at("L1i MPKI"), "L1i MPKI", &at("iTLB MPKI")], moved::MPKI)
 			.or_else(|| sides.gained(&["topdown fetch latency", "topdown frontend bound"], moved::TOPDOWN)),
 	);
 	// The kernel's share last: it moves with the faults a larger input takes, beside the misses
@@ -396,14 +425,14 @@ pub fn cause(base: &[Measure], head: &[Measure], timed: Option<f64>) -> Option<S
 	if let Some(change) = timed
 		&& causes.is_empty()
 		&& (moved::ALIGNMENT.0..=moved::ALIGNMENT.1).contains(&change)
-		&& ["instructions:u", "branches:u"]
+		&& ["instructions", "branches"]
 			.iter()
-			.all(|name| sides.held(name, (moved::SAME, 0.0)))
+			.all(|name| sides.held(&at(name), (moved::SAME, 0.0)))
 		// The same misses, which says nothing unless both sides counted some.
 		&& {
 			let misses: Vec<String> = NATIVE
 				.iter()
-				.map(|(_, name)| format!("{name}:u"))
+				.map(|(_, name)| at(name))
 				.filter(|name| sides.get(name).is_some())
 				.collect();
 			!misses.is_empty() && misses.iter().all(|name| sides.held(name, moved::SAME_MPKI))
@@ -471,6 +500,30 @@ mod tests {
 		assert!(derive(&referenced, true).iter().all(|m| m.name != "estimated clock:u"));
 		// Nothing to divide by, nothing derived.
 		assert!(derive(&[Measure::new("instructions:u", 0.0, "events")], true).is_empty());
+	}
+
+	#[test]
+	fn derives_and_explains_windows_counts_of_both_rings() {
+		let measures = [
+			Measure::new("instructions:uk", 2000.0, "events"),
+			Measure::new("cache-misses:uk", 4.0, "events"),
+			Measure::new("branches:uk", 400.0, "events"),
+			Measure::new("branch-misses:uk", 8.0, "events"),
+			Measure::new("cycles:uk", 1000.0, "events"),
+			Measure::new("user time", 250.0, "ns"),
+		];
+		let derived = derive(&measures, true);
+		let value = |name: &str| get(&derived, name).value;
+		assert_eq!(value("LLC MPKI:uk"), 2.0);
+		assert_eq!(value("branch MPKI:uk"), 4.0);
+		assert_eq!(value("branch miss rate:uk"), 2.0);
+		assert_eq!(value("estimated clock:uk"), 4.0);
+		let base = [Measure::new("instructions:uk", 1000.0, "events")];
+		let head = [Measure::new("instructions:uk", 1200.0, "events")];
+		assert_eq!(
+			cause(&base, &head, Some(0.2)).unwrap(),
+			"more instructions (instructions:uk 1000 → 1200)"
+		);
 	}
 
 	#[test]
