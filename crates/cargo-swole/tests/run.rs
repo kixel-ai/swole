@@ -2657,6 +2657,34 @@ fn main() {
 		counts[0]
 	);
 	assert_ne!(labels(&counts[0]), labels(&counts[2]));
+
+	// `y` opens its library by name without reading the search path, so its local reuse keys on the
+	// path Cargo set: the same one reuses its count, and another entry of the caller's measures
+	// afresh. An entry of the caller's own keeps the cross-host cache out of it.
+	let names = dir.join("names");
+	std::fs::write(&names, "a/benches/y.rs::libraries\n").unwrap();
+	let reused = |caller: &str| {
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.env("LD_LIBRARY_PATH", caller)
+			.arg("sim")
+			.arg("--benchmarks")
+			.arg(&names)
+			.current_dir(&dir)
+			.env("CARGO_TARGET_DIR", dir.join("t"))
+			.env("XDG_CACHE_HOME", dir.join("cache"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.output()
+			.unwrap();
+		let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+		assert!(out.status.success(), "{stderr}");
+		stderr
+	};
+	reused("/opt/swole-sdk-1/lib");
+	let again = reused("/opt/swole-sdk-1/lib");
+	assert!(again.contains("[reused]"), "{again}");
+	let other = reused("/opt/swole-sdk-2/lib");
+	assert!(!other.contains("[reused]"), "{other}");
 }
 
 /// Every mode builds the benchmarks the same way, and the build records the workspace as

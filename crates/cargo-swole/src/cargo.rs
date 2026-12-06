@@ -373,6 +373,20 @@ pub(crate) fn unused_rpaths(env: &BTreeMap<String, String>, root: &Path) -> Resu
 	Ok(changed)
 }
 
+/// Gives `launch` back each linker variable `set` changed for the build as `caller` set it, where
+/// the launch still holds the value the build got: one a Cargo `[env]` sets in its place stays.
+fn unlink(launch: &mut BTreeMap<String, String>, caller: &BTreeMap<String, String>, set: &BTreeMap<String, String>) {
+	for (name, value) in set {
+		if launch.get(name) != Some(value) {
+			continue;
+		}
+		match caller.get(name) {
+			Some(value) => launch.insert(name.clone(), value.clone()),
+			None => launch.remove(name),
+		};
+	}
+}
+
 /// The rustflags a build gives Cargo, around those the environment sets.
 pub(crate) struct Flags {
 	/// Flags before the environment's, which they give way to: rustc takes the last remap that
@@ -1986,9 +2000,10 @@ fn build(
 		cargo.arg("--benches");
 	}
 	cargo.args(args).current_dir(dir).stdout(Stdio::piped());
-	// The linker variables changed for the build, which a launch gets back as the caller set them.
+	// The linker variables changed for the build, at the values the build got, which a launch
+	// gets back as the caller set them.
 	#[cfg_attr(not(unix), expect(unused_mut, reason = "only a Unix build drops rpaths"))]
-	let mut relinked: BTreeSet<String> = BTreeSet::new();
+	let mut relinked: BTreeMap<String, String> = BTreeMap::new();
 	// A Nix shell's empty `$out/lib` rpath would bake the checkout's path into each benchmark. The
 	// shell's `$out` is `<dir>/outputs/out` under the directory it was entered from, which a base
 	// `bench` builds in another worktree shares with the working tree's build, so both drop it.
@@ -2001,7 +2016,7 @@ fn build(
 		let mut linked = env.clone();
 		for root in std::iter::once(workspace).chain(shell) {
 			let changed = unused_rpaths(&linked, root)?;
-			relinked.extend(changed.keys().cloned());
+			relinked.extend(changed.clone());
 			linked.extend(changed.clone());
 			cargo.envs(changed);
 		}
@@ -2046,12 +2061,7 @@ fn build(
 	let (native_paths, pkg_config_scripts) = native.resolve(export_root.unwrap_or(dir), workspace)?;
 	let mut launches = launches(captures)?;
 	for launch in launches.values_mut() {
-		for name in &relinked {
-			match env.get(name) {
-				Some(value) => launch.env.insert(name.clone(), value.clone()),
-				None => launch.env.remove(name),
-			};
-		}
+		unlink(&mut launch.env, &env, &relinked);
 	}
 	// The fingerprint reads GLIBC_TUNABLES from swole's environment, so a Cargo `[env]`
 	// that sets another would count under a label that does not describe it.
@@ -2535,6 +2545,27 @@ mod tests {
 		.map(|(name, value)| (name.to_owned(), value))
 		.collect();
 		assert_eq!(changed, expected);
+	}
+
+	#[test]
+	fn gives_a_launch_back_only_the_linker_flags_swole_changed() {
+		let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+			pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+		};
+		let caller = map(&[("NIX_LDFLAGS", "-rpath /w/outputs/out/lib -L/x"), ("OTHER", "1")]);
+		let set = map(&[("NIX_LDFLAGS", "-L/x"), ("NIX_LDFLAGS_FOR_BUILD", "-L/y")]);
+		// The build's values reached the launch: it gets the caller's back, or none it had none of.
+		let mut launch = map(&[
+			("NIX_LDFLAGS", "-L/x"),
+			("NIX_LDFLAGS_FOR_BUILD", "-L/y"),
+			("OTHER", "1"),
+		]);
+		unlink(&mut launch, &caller, &set);
+		assert_eq!(launch, caller);
+		// A Cargo `[env]` that sets its own value keeps it.
+		let mut launch = map(&[("NIX_LDFLAGS", "-L/configured"), ("OTHER", "1")]);
+		unlink(&mut launch, &caller, &set);
+		assert_eq!(launch, map(&[("NIX_LDFLAGS", "-L/configured"), ("OTHER", "1")]));
 	}
 
 	#[test]
