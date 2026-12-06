@@ -53,6 +53,9 @@ pub struct Fingerprint {
 	pub tunables: Option<String>,
 	/// What the CPU identifies as under Valgrind, one line a leaf.
 	pub cpu: String,
+	/// What the CPU identifies as natively, read where this was probed, for the features Valgrind hides.
+	/// Not an input: no count depends on it.
+	pub host_cpu: String,
 	/// The hash of the library every count preloads, its seed and clock compiled in.
 	pub preload: String,
 	/// The simulated caches and branch predictor, and the cycles estimated from them.
@@ -122,6 +125,7 @@ impl Fingerprint {
 			libc: record.libc,
 			tunables: std::env::var("GLIBC_TUNABLES").ok(),
 			cpu: record.cpu,
+			host_cpu: cpu(),
 			preload: crate::preload::sim_hash(),
 			simulation: simulation(),
 			launch: LAUNCH,
@@ -957,7 +961,7 @@ impl Fingerprint {
 	/// The CPU features this host has and Valgrind hides from what `sim` counts, as
 	/// [`hidden_cpu_features`] names them.
 	pub fn hidden_cpu_features(&self) -> Vec<&'static str> {
-		hidden_cpu_features(&cpu(), &self.cpu)
+		hidden_cpu_features(&self.host_cpu, &self.cpu)
 	}
 }
 
@@ -996,6 +1000,7 @@ impl Fingerprint {
 			libc: "glibc 2.44 (build-id ab01)".to_owned(),
 			tunables: None,
 			cpu: "00000000.0 0000000d 756e6547 6c65746e 49656e69\n".to_owned(),
+			host_cpu: "00000000.0 0000000d 756e6547 6c65746e 49656e69\n".to_owned(),
 			preload: "0123456789ab".to_owned(),
 			simulation: simulation(),
 			launch: LAUNCH,
@@ -1164,6 +1169,16 @@ mod tests {
 		assert_eq!(hidden_cpu_features(host, host), Vec::<&str>::new());
 		// A feature only the guest reports is not hidden.
 		assert_eq!(hidden_cpu_features(guest, host), Vec::<&str>::new());
+	}
+
+	#[test]
+	fn a_fingerprint_names_hidden_features_from_the_cpu_it_probed() {
+		// Not the live host's: on a host with features Valgrind hides, or off x86_64 where the live
+		// CPUID has none to read, this still reads the fixture's.
+		let mut fixture = Fingerprint::fixture();
+		assert_eq!(fixture.hidden_cpu_features(), Vec::<&str>::new());
+		fixture.host_cpu = "00000007.0 00000000 00080000 00000000 00000000\n".to_owned();
+		assert_eq!(fixture.hidden_cpu_features(), ["adx"]);
 	}
 
 	#[test]
