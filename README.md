@@ -681,9 +681,8 @@ counter some other user of the PMU still crowded out fails the run.
 ### Doctor
 
 `swole doctor` reports every optional capability this host gives swole, with the probes the runs
-themselves use, and changes no host setting: it leases no core, writes no cpufreq policy, and
-builds or runs no benchmark, though like any `sim` its Valgrind probe caches its preload under
-swole's own cache. It names the executable it probed and whether that holds `CAP_PERFMON`, and
+themselves use, and changes nothing: it leases no core, writes no cpufreq policy or cache, and
+builds or runs no benchmark. It names the executable it probed and whether that holds `CAP_PERFMON`, and
 notes when `cargo swole` runs a `cargo-swole` without the capability a `swole` beside it holds.
 Each check is `available`, `denied` (a permission or setting grants it), `unsupported` (the
 hardware, the kernel, or a missing tool lacks it), or `indeterminate` (a probe it needs could not

@@ -519,9 +519,7 @@ fn valgrind() -> Vec<Check> {
 				])];
 			}
 		};
-	// The CPU it presents, from the probe sim fingerprints, which caches its preload under swole's
-	// own cache, as every sim run does.
-	let features = match crate::hidden_cpu_features() {
+	let features = match crate::fingerprint::Fingerprint::probe_hidden_cpu_features() {
 		Ok(features) => hidden(&features),
 		Err(why) => Check::new(FEATURES, &["sim"], FEATURES_UNLOCK).found(State::Indeterminate, why),
 	};
@@ -645,14 +643,12 @@ fn test() -> Result<[Check; 2], String> {
 		Ok(true) => uring.found(State::Available, "a sandboxed test may set up an io_uring"),
 		// The setting explains a refusal only where it refuses; a seccomp filter or a kernel
 		// without io_uring is nothing a host setting grants.
-		Ok(false) if std::fs::read_to_string("/proc/sys/kernel/io_uring_disabled").is_ok_and(|on| on.trim() != "0") => {
-			uring
-				.found(
-					State::Denied,
-					"kernel.io_uring_disabled refuses a sandboxed test an io_uring",
-				)
-				.fix(["sudo sysctl kernel.io_uring_disabled=0".to_owned()])
-		}
+		Ok(false) if uring_disabled() => uring
+			.found(
+				State::Denied,
+				"kernel.io_uring_disabled refuses a sandboxed test an io_uring",
+			)
+			.fix(["sudo sysctl kernel.io_uring_disabled=0".to_owned()]),
 		Ok(false) => uring.found(
 			State::Unsupported,
 			"io_uring_setup fails in a user namespace, as under a seccomp filter or a kernel without io_uring",
@@ -668,17 +664,54 @@ fn test() -> Result<[Check; 1], String> {
 		.found(State::Unsupported, "swole test sandboxes batches on Linux alone")])
 }
 
-/// The settings that grant `helper` an unprivileged user namespace, by which refuses it.
+/// Whether `kernel.io_uring_disabled` refuses this process's credentials an io_uring: 2 refuses
+/// everyone, and 1 everyone outside `kernel.io_uring_group`, which a sandboxed test keeps.
+#[cfg(target_os = "linux")]
+fn uring_disabled() -> bool {
+	let read = |path: &str| std::fs::read_to_string(path).ok().map(|text| text.trim().to_owned());
+	match read("/proc/sys/kernel/io_uring_disabled").as_deref() {
+		Some("1") => {
+			let Some(group) = read("/proc/sys/kernel/io_uring_group").and_then(|gid| gid.parse::<u32>().ok()) else {
+				return true;
+			};
+			// SAFETY: a null buffer of no size only asks how many groups there are, and the second
+			// call writes at most as many as the buffer holds.
+			let groups = unsafe {
+				let count = libc::getgroups(0, std::ptr::null_mut());
+				let mut groups = vec![0; count.max(0) as usize];
+				let count = libc::getgroups(count.max(0), groups.as_mut_ptr());
+				groups.truncate(count.max(0) as usize);
+				groups
+			};
+			gid() != group && !groups.contains(&group)
+		}
+		Some("2") => true,
+		_ => false,
+	}
+}
+
+/// The settings that grant swole's test runs an unprivileged user namespace, by which refuses it:
+/// this executable probes io_uring in one, and `helper` sets up each batch's.
 #[cfg(target_os = "linux")]
 fn userns(helper: &Path) -> Vec<String> {
 	let read = |path: &str| std::fs::read_to_string(path).ok().map(|text| text.trim().to_owned());
 	let mut fix = Vec::new();
 	if read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").as_deref() == Some("1") {
+		let mut exes = vec![helper.to_owned()];
+		if let Ok(exe) = std::env::current_exe()
+			&& exe != helper
+		{
+			exes.push(exe);
+		}
+		let profiles: Vec<String> = exes
+			.iter()
+			.enumerate()
+			.map(|(i, exe)| format!("profile swole{i} {} flags=(unconfined) {{ userns, }}", exe.display()))
+			.collect();
 		fix.push(format!(
-			"AppArmor restricts unprivileged user namespaces: allow swole's batches alone with /etc/apparmor.d/swole \
-			 holding `abi <abi/4.0>, include <tunables/global> profile swole {} flags=(unconfined) {{ userns, }}`, then \
-			 sudo apparmor_parser -r /etc/apparmor.d/swole",
-			helper.display()
+			"AppArmor restricts unprivileged user namespaces: allow swole alone with /etc/apparmor.d/swole holding \
+			 `abi <abi/4.0>, include <tunables/global> {}`, then sudo apparmor_parser -r /etc/apparmor.d/swole",
+			profiles.join(" ")
 		));
 		fix.push("or for every program: sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0".to_owned());
 	}

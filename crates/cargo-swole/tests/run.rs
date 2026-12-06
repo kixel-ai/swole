@@ -4348,7 +4348,17 @@ fn a_sim_compare_reuses_the_other_sides_count_when_nothing_it_read_differs() {
 #[test]
 fn doctor_reports_each_check_and_changes_nothing() {
 	let dir = scratch("doctor");
-	let out = swole(&dir, &["doctor", "--json"]);
+	// Its cache is the scratch checkout, which the probes leave as empty as they found it.
+	let run = |args: &[&str]| {
+		Command::new(env!("CARGO_BIN_EXE_swole"))
+			.arg("doctor")
+			.args(args)
+			.current_dir(&*dir)
+			.env("XDG_CACHE_HOME", &*dir)
+			.output()
+			.unwrap()
+	};
+	let out = run(&["--json"]);
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	let doctor: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
 	assert_eq!(doctor["schema_version"], 1, "{doctor}");
@@ -4389,11 +4399,17 @@ fn doctor_reports_each_check_and_changes_nothing() {
 		}
 	}
 	assert_eq!(doctor["degraded"], serde_json::Value::from(degraded), "{doctor}");
-	// The text form names every check too, and the probes leave the scratch checkout as it was.
-	let text = swole(&dir, &["doctor"]);
+	// The dev shell's Valgrind presents its CPU without the cache any count writes.
+	let features = checks
+		.iter()
+		.find(|check| check["name"] == "valgrind_cpu_features")
+		.unwrap();
+	assert_ne!(features["state"], "indeterminate", "{features}");
+	// The text form names every check too.
+	let text = run(&[]);
 	assert!(text.status.success(), "{}", String::from_utf8_lossy(&text.stderr));
 	let text = String::from_utf8(text.stdout).unwrap();
 	assert!(names.iter().all(|name| text.contains(name)), "{text}");
 	assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0);
-	assert!(!swole(&dir, &["doctor", "--yaml"]).status.success());
+	assert!(!run(&["--yaml"]).status.success());
 }
