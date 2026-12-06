@@ -31,11 +31,16 @@ pub(super) fn inspect(query: &str, options: &Options) -> Result<(), String> {
 	disassembler()?;
 	let (pmu, sampling) = precise(perf::Sampling::precise())?;
 	eprintln!(
-		"swole: sampling with {} by {} on PMU {}, every {} cycles",
+		"swole: sampling with {} by {} on PMU {}, every {} cycles, or {} while the kernel throttles it",
 		perf::Sampling::NAME,
 		sampling.by,
 		pmu.name,
-		perf::PERIOD
+		perf::PERIODS[0],
+		perf::PERIODS[1..]
+			.iter()
+			.map(u64::to_string)
+			.collect::<Vec<_>>()
+			.join(" then ")
 	);
 	let preload = crate::preload::threads()?;
 	eprintln!("swole: building the working tree");
@@ -140,11 +145,13 @@ struct How<'a> {
 /// What a benchmark's samples say, each share of every sampled cycle, so samples no line or
 /// instruction holds still count against those that one does.
 struct Profile {
-	/// How many samples, over how many calls, what those took, and the cycles the samples stand for.
+	/// How many samples, over how many calls, what those took, the cycles the samples stand for, and
+	/// the cycles each one stands for.
 	samples: u64,
 	calls: u64,
 	timed: Duration,
 	cycles: u64,
+	period: u64,
 	/// Whether another thread ran beside the benchmark, and whether its clock brackets each call
 	/// alone, so the `prctl`s that start and stop the sampling around every call put kernel cycles
 	/// of their own in it.
@@ -245,6 +252,7 @@ impl Profile {
 			calls: taken.calls,
 			timed: taken.timed,
 			cycles,
+			period: taken.period,
 			threaded: taken.threaded,
 			each_call: taken.window == "call",
 			functions,
@@ -268,7 +276,7 @@ impl Profile {
 			group(self.samples),
 			perf::Sampling::NAME,
 			how.by,
-			group(perf::PERIOD),
+			group(self.period),
 			self.timed.as_secs_f64(),
 			group(self.calls),
 			how.cpu,
@@ -405,7 +413,7 @@ mod tests {
 	fn disassembles_code_with_no_line_table_and_a_shared_objects() {
 		let (bare, library) = crate::profile::tests::bare_and_library();
 		let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-		let period = perf::PERIOD;
+		let period = perf::PERIODS[0];
 		let samples = crate::profile::Samples::of(&[(bare, 3 * period), (library, period)], period);
 		let located = samples.locate(&maps).unwrap();
 		let taken = crate::bench::Taken {
@@ -414,6 +422,7 @@ mod tests {
 			window: "sample",
 			calls: 1000,
 			timed: Duration::from_millis(1000),
+			period,
 			executable: None,
 			threaded: false,
 		};

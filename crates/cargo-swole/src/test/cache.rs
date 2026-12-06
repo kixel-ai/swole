@@ -13,7 +13,8 @@
 //! workspace, its temporary directory and the host's immutable system paths, a raw directory
 //! enumeration, and a program the preload cannot follow. A file the test reached by a path the
 //! preload does not see, such as through glibc's internal opens or io_uring, is outside what any
-//! preload can observe.
+//! preload can observe. Two host probes are exempt: `/dev/sysgenid`, which a pass keys on the
+//! existence of, and a missing `lib.rs` or `main.rs` directly in a workspace ancestor.
 //!
 //! The same two steps find a build's package manifests (packages.rs), whose inputs are the files
 //! and variables a build read, and whose results name the test binaries it made.
@@ -83,6 +84,15 @@ const PSEUDO: &[&str] = &[
 	"/dev/zero",
 	"/dev/full",
 ];
+
+/// The device `aws-lc` probes for virtual-machine snapshots. The sandbox lets a test stat it but
+/// not open it, so a test cannot read it, yet whether it exists changes the errno of that open, so
+/// a pass keys on whether it does here.
+const SYSGENID: &str = "/dev/sysgenid";
+
+/// Source files `proptest` looks for in every ancestor of the workspace, which a test cannot
+/// depend on missing.
+const ANCESTOR_SOURCES: &[&str] = &["lib.rs", "main.rs"];
 
 /// The roots a key names paths under, each as Cargo spells it and as it resolves.
 pub(crate) struct Roots {
@@ -538,6 +548,9 @@ impl Cache {
 				 environment without the preload's variables"
 			));
 		}
+		if path == Path::new(SYSGENID) && matches!(tag, b'F' | b'M') {
+			return Ok(Some((SYSGENID.to_owned(), false)));
+		}
 		if path.starts_with("/proc") || path.starts_with("/sys") || path.starts_with("/dev") {
 			if PSEUDO.iter().any(|allowed| path.starts_with(allowed)) {
 				return Ok(None);
@@ -557,6 +570,19 @@ impl Cache {
 			.iter()
 			.any(|root| root.starts_with(&path) && *root != path)
 		{
+			return Ok(None);
+		}
+		// `proptest` probes each ancestor for the source file of the crate it finds a failure in.
+		if tag == b'M'
+			&& path
+				.file_name()
+				.is_some_and(|name| ANCESTOR_SOURCES.iter().any(|source| name == *source))
+			&& path.parent().is_some_and(|parent| {
+				self.roots
+					.workspace
+					.iter()
+					.any(|root| root.starts_with(parent) && root != parent)
+			}) {
 			return Ok(None);
 		}
 		if path.starts_with(tmp) {
@@ -1084,6 +1110,52 @@ mod tests {
 		// The checkout's ancestors, which a shell stats finding its way, key nothing.
 		let ancestor = trace(&[(b'F', scratch.0.as_path()), (b'M', Path::new("/"))], &tmp);
 		assert!(cache.inputs(&[ancestor], &[]).unwrap().is_empty());
+		// So does `proptest` looking in each of them for the source of a crate, when it finds none;
+		// a file there, or any other name, is a host file outside the workspace.
+		let missing = |name: &str| {
+			trace(
+				&[(b'M', &scratch.0.join(name)), (b'M', &Path::new("/").join(name))],
+				&tmp,
+			)
+		};
+		for name in ["lib.rs", "main.rs"] {
+			assert!(cache.inputs(&[missing(name)], &[]).unwrap().is_empty());
+		}
+		assert!(refused(b'F', &scratch.0.join("lib.rs"), &[]).contains("outside the workspace"));
+		assert!(refused(b'M', &scratch.0.join("build.rs"), &[]).contains("outside the workspace"));
+		assert!(refused(b'M', &scratch.0.join("deep/lib.rs"), &[]).contains("outside the workspace"));
+		// A missing `lib.rs` inside the workspace is an input, which creating it changes.
+		let inside = cache
+			.inputs(&[trace(&[(b'M', &root.join("lib.rs"))], &tmp)], &[])
+			.unwrap();
+		assert_eq!(inside.len(), 1);
+	}
+
+	#[test]
+	fn keys_a_pass_on_whether_sysgenid_exists_without_reading_it() {
+		let (scratch, roots) = workspace();
+		let cache = Cache::with(&scratch.0.join("store"), None, roots);
+		let tmp = scratch.0.join("tmp");
+		let device = Path::new(SYSGENID);
+		// A host with the device stats it and is denied its open; one without finds nothing.
+		for tag in *b"FM" {
+			let inputs = cache.inputs(&[trace(&[(tag, device)], &tmp)], &[]).unwrap();
+			assert_eq!(inputs.len(), 1);
+			assert_eq!(inputs[0].path, SYSGENID);
+			assert_eq!(
+				current(&cache.roots, &inputs[0]).as_deref(),
+				Some(inputs[0].seen.as_str())
+			);
+		}
+		// Listing it, or any other device the host has, is still refused.
+		for (tag, path) in [(b'D', SYSGENID), (b'F', "/dev/kmsg"), (b'F', "/dev/sysgenid/x")] {
+			assert!(
+				cache
+					.inputs(&[trace(&[(tag, Path::new(path))], &tmp)], &[])
+					.is_err_and(|why| why.contains("outside the workspace")),
+				"{path}"
+			);
+		}
 	}
 
 	#[test]
