@@ -82,7 +82,8 @@ pub fn probe() -> Result<Result<Probed, String>, String> {
 	}
 	// A token elevated but restricted otherwise may still be refused a session, which comes first,
 	// whatever the PMU lists.
-	let scratch = crate::cargo::Scratch::create()?;
+	// Out of the reach of an unelevated run, whose account could replace a profile's entries.
+	let scratch = crate::cargo::Scratch::administrators()?;
 	match Session::start(&scratch.0.join("access.etl"), &[]) {
 		Ok(session) => drop(session),
 		Err(Refused::Denied(why)) => return Ok(Err(why)),
@@ -111,6 +112,12 @@ pub fn probe() -> Result<Result<Probed, String>, String> {
 				.map(|(_, name)| name.as_str())
 				.collect::<Vec<_>>()
 				.join(", ")
+		)));
+	}
+	let group = crate::windows::primary_group()?;
+	if group != 0 {
+		return Ok(Err(format!(
+			"Windows runs swole in processor group {group}, and swole counts on the first group's CPUs alone"
 		)));
 	}
 	let (cpus, hybrid) = crate::windows::performance()?;

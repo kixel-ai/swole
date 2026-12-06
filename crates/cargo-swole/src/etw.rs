@@ -16,7 +16,7 @@ pub mod broker;
 pub mod session;
 
 /// The counters swole asks ETW for, by the name perf gives each, in the order passes pack them:
-/// each with the PMC sources that count it, the first Windows lists winning. The clock's events
+/// each with the PMC sources that count it, the first of them Windows lists winning. The clock's events
 /// lead, so a pass counts them together and their ratios hold.
 #[cfg(windows)]
 pub const EVENTS: [(&str, &[&str]); 7] = [
@@ -32,7 +32,7 @@ pub const EVENTS: [(&str, &[&str]); 7] = [
 	("branches", &["BranchInstructionRetired", "BranchInstructions"]),
 	("branch-misses", &["BranchMispredictsRetired", "BranchMispredictions"]),
 	("cache-references", &["LLCReference"]),
-	("cache-misses", &["LLCMisses", "CacheMisses"]),
+	("cache-misses", &["LLCMisses"]),
 ];
 
 /// The tag ETW owns the counters of its sessions under, `Etwp`, in `TracePmcCounterOwners`.

@@ -5,12 +5,12 @@ use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use windows_sys::Win32::{
 	Foundation::{
-		CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INSUFFICIENT_BUFFER, GENERIC_ALL, GENERIC_WRITE,
-		HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+		DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INSUFFICIENT_BUFFER, GENERIC_ALL, GENERIC_WRITE, HANDLE,
+		INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
 	},
 	Security::{
 		ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
@@ -21,7 +21,8 @@ use windows_sys::Win32::{
 		CreateRestrictedToken, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, GetAce, GetTokenInformation,
 		INHERIT_ONLY_ACE, LUA_TOKEN, OWNER_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
 		SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION,
-		TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenIntegrityLevel, TokenUser,
+		TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenIntegrityLevel,
+		TokenUser,
 	},
 	Storage::FileSystem::{
 		CreateDirectoryW, DELETE, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, WRITE_DAC, WRITE_OWNER,
@@ -29,14 +30,20 @@ use windows_sys::Win32::{
 	System::{
 		Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
 		Environment::GetCommandLineW,
-		SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION},
+		JobObjects::{
+			AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+			JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+		},
+		SystemInformation::{GetSystemCpuSetInformation, GetSystemWindowsDirectoryW, SYSTEM_CPU_SET_INFORMATION},
+		SystemServices::SECURITY_MANDATORY_MEDIUM_RID,
 		SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, SE_GROUP_INTEGRITY},
 		Threading::{
-			CreateProcessAsUserW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-			GetExitCodeProcess, GetProcessAffinityMask, INFINITE, InitializeProcThreadAttributeList,
-			LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
-			STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, SetProcessAffinityMask, UpdateProcThreadAttribute,
-			WaitForSingleObject,
+			CREATE_SUSPENDED, CreateProcessAsUserW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+			GetCurrentProcess, GetExitCodeProcess, GetProcessAffinityMask, GetProcessGroupAffinity, INFINITE,
+			InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, OpenProcessToken,
+			PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread,
+			STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, SetProcessAffinityMask, TerminateProcess,
+			UpdateProcThreadAttribute, WaitForSingleObject,
 		},
 	},
 	UI::Shell::GetUserProfileDirectoryW,
@@ -240,13 +247,19 @@ fn replaceable(dir: &Path, user: &str, rights: u32, inherited: bool) -> Result<(
 
 /// The SID of the account this process runs as.
 fn user_sid() -> std::io::Result<String> {
+	token_sid(PROCESS_TOKEN, TokenUser)
+}
+
+/// The SID `token`'s `class`, `TokenUser` or `TokenIntegrityLevel`, holds, as a string: each is a
+/// SID and its attributes, as TOKEN_USER and TOKEN_MANDATORY_LABEL lay them out alike.
+fn token_sid(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> std::io::Result<String> {
 	let mut len = 0;
 	// SAFETY: the first call asks for the buffer length, the second fills a buffer that long,
 	// aligned for TOKEN_USER since it is made of u64s.
 	unsafe {
-		GetTokenInformation(PROCESS_TOKEN, TokenUser, std::ptr::null_mut(), 0, &mut len);
+		GetTokenInformation(token, class, std::ptr::null_mut(), 0, &mut len);
 		let mut buffer = vec![0u64; (len as usize).div_ceil(8)];
-		if GetTokenInformation(PROCESS_TOKEN, TokenUser, buffer.as_mut_ptr().cast(), len, &mut len) == 0 {
+		if GetTokenInformation(token, class, buffer.as_mut_ptr().cast(), len, &mut len) == 0 {
 			return Err(std::io::Error::last_os_error());
 		}
 		sid_string((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid)
@@ -290,6 +303,28 @@ fn profile_directory() -> std::io::Result<PathBuf> {
 /// environment variables stay private whatever its parent grants.
 pub(crate) fn private_directory(dir: &Path) -> std::io::Result<()> {
 	directory(dir, windows_sys::w!("D:P(A;OICI;FA;;;OW)"))
+}
+
+/// Creates `dir` for SYSTEM and Administrators alone, which a token with Administrators for
+/// denying alone, as swole's unelevated run holds, cannot open.
+pub(crate) fn administrators_directory(dir: &Path) -> std::io::Result<()> {
+	directory(dir, windows_sys::w!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"))
+}
+
+/// The Windows directory's `Temp`, by the system's own word rather than a variable: a directory
+/// whose entries, and what holds it, only administrators may replace, unlike a user profile,
+/// whose own account may rename any entry of it, as an unelevated build script can.
+pub(crate) fn system_temp() -> Result<PathBuf, String> {
+	let mut buffer = vec![0u16; 1024];
+	// SAFETY: the buffer is as long as it says.
+	let len = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+	if len == 0 || len >= buffer.len() {
+		return Err(format!(
+			"cannot find the Windows directory: {}",
+			std::io::Error::last_os_error()
+		));
+	}
+	Ok(PathBuf::from(OsString::from_wide(&buffer[..len])).join("Temp"))
 }
 
 fn directory(dir: &Path, sddl: *const u16) -> std::io::Result<()> {
@@ -348,12 +383,34 @@ fn verbatim(dir: &Path) -> std::io::Result<PathBuf> {
 /// counts' events mean one microarchitecture's; none on a host with one kind, whose scheduler
 /// may place a benchmark anywhere.
 pub(crate) fn hybrid_cores() -> Result<Option<Vec<usize>>, String> {
+	if primary_group()? != 0 {
+		return Ok(None);
+	}
 	let (performance, hybrid) = performance()?;
 	Ok(hybrid.then_some(performance))
 }
 
-/// The first processor group's CPUs swole may run on of its most efficient class, the
-/// performance cores of a hybrid host, and whether the host has another class.
+/// The processor group Windows runs swole in, whose CPUs its affinity mask covers: the first,
+/// unless the host has more than 64 logical processors.
+pub(crate) fn primary_group() -> Result<u16, String> {
+	let mut groups = [0u16; 4];
+	let mut count = groups.len() as u16;
+	// SAFETY: the buffer holds as many groups as `count` says.
+	if unsafe { GetProcessGroupAffinity(GetCurrentProcess(), &mut count, groups.as_mut_ptr()) } == 0 {
+		return Err(format!(
+			"cannot read the processor groups swole runs in: {}",
+			std::io::Error::last_os_error()
+		));
+	}
+	match &groups[..usize::from(count)] {
+		[group] => Ok(*group),
+		groups => Err(format!("swole runs in processor groups {groups:?}, not one")),
+	}
+}
+
+/// The first processor group's CPUs swole may run on of its highest efficiency class, the
+/// performance cores of a hybrid host, and whether the host has another class. Swole must run in
+/// that group, as [`primary_group`] says, for its affinity mask to name them.
 pub(crate) fn performance() -> Result<(Vec<usize>, bool), String> {
 	let (mut process, mut system) = (0usize, 0usize);
 	// SAFETY: the pseudo-handle names this process, and both masks are writable.
@@ -449,12 +506,17 @@ pub(crate) fn set_affinity(process: HANDLE, cpus: &[usize]) -> Result<(), String
 
 /// Whether this process's token is elevated.
 pub(crate) fn elevated() -> Result<bool, String> {
+	token_elevated(PROCESS_TOKEN)
+}
+
+/// Whether `token` is elevated.
+fn token_elevated(token: HANDLE) -> Result<bool, String> {
 	let mut elevation = TOKEN_ELEVATION::default();
 	let mut len = 0;
-	// SAFETY: the pseudo-handle names this process's token, and the buffer is a TOKEN_ELEVATION.
+	// SAFETY: the token is open for query, and the buffer is a TOKEN_ELEVATION.
 	let read = unsafe {
 		GetTokenInformation(
-			PROCESS_TOKEN,
+			token,
 			TokenElevation,
 			(&raw mut elevation).cast(),
 			size_of::<TOKEN_ELEVATION>() as u32,
@@ -470,14 +532,10 @@ pub(crate) fn elevated() -> Result<bool, String> {
 	Ok(elevation.TokenIsElevated != 0)
 }
 
-/// A handle this module opened, closed once dropped.
-struct Owned(HANDLE);
-
-impl Drop for Owned {
-	fn drop(&mut self) {
-		// SAFETY: a handle this module opened, closed once.
-		unsafe { CloseHandle(self.0) };
-	}
+/// `handle`, which this module opened, closed once dropped.
+fn owned(handle: HANDLE) -> OwnedHandle {
+	// SAFETY: a handle this module opened, which nothing else owns.
+	unsafe { OwnedHandle::from_raw_handle(handle) }
 }
 
 /// A SID `ConvertStringSidToSidW` allocated, freed once dropped.
@@ -506,7 +564,7 @@ impl Drop for Sid {
 /// alone (`LUA_TOKEN`), every privilege but change notify dropped, and medium integrity. Windows
 /// starts no ETW session for it, and it needs no privilege to launch under, with UAC on or off,
 /// unlike the linked token UAC splits off, which an elevated process gets only to identify with.
-fn restricted_token() -> Result<Owned, String> {
+fn restricted_token() -> Result<OwnedHandle, String> {
 	let mut own: HANDLE = std::ptr::null_mut();
 	// SAFETY: the pseudo-handle names this process, and the token out is closed by drop.
 	if unsafe {
@@ -522,7 +580,7 @@ fn restricted_token() -> Result<Owned, String> {
 			std::io::Error::last_os_error()
 		));
 	}
-	let own = Owned(own);
+	let own = owned(own);
 	let administrators = Sid::parse("S-1-5-32-544")?;
 	let deny = SID_AND_ATTRIBUTES {
 		Sid: administrators.0,
@@ -532,7 +590,7 @@ fn restricted_token() -> Result<Owned, String> {
 	// SAFETY: the SID outlives the call, and the token out is closed by drop.
 	if unsafe {
 		CreateRestrictedToken(
-			own.0,
+			own.as_raw_handle() as HANDLE,
 			LUA_TOKEN | DISABLE_MAX_PRIVILEGE,
 			1,
 			&deny,
@@ -549,7 +607,7 @@ fn restricted_token() -> Result<Owned, String> {
 			std::io::Error::last_os_error()
 		));
 	}
-	let token = Owned(token);
+	let token = owned(token);
 	let medium = Sid::parse("S-1-16-8192")?;
 	let label = TOKEN_MANDATORY_LABEL {
 		Label: SID_AND_ATTRIBUTES {
@@ -560,7 +618,7 @@ fn restricted_token() -> Result<Owned, String> {
 	// SAFETY: the label and its SID outlive the call.
 	if unsafe {
 		SetTokenInformation(
-			token.0,
+			token.as_raw_handle() as HANDLE,
 			TokenIntegrityLevel,
 			(&raw const label).cast(),
 			size_of::<TOKEN_MANDATORY_LABEL>() as u32,
@@ -576,7 +634,7 @@ fn restricted_token() -> Result<Owned, String> {
 }
 
 /// An inheritable copy of `handle`, for [`relaunch`] to hand on.
-pub(crate) fn inheritable(handle: HANDLE) -> Result<std::os::windows::io::OwnedHandle, String> {
+pub(crate) fn inheritable(handle: HANDLE) -> Result<OwnedHandle, String> {
 	let mut copy: HANDLE = std::ptr::null_mut();
 	// SAFETY: duplicates a handle this process holds into itself, owned by the result.
 	if unsafe {
@@ -596,18 +654,22 @@ pub(crate) fn inheritable(handle: HANDLE) -> Result<std::os::windows::io::OwnedH
 			std::io::Error::last_os_error()
 		));
 	}
-	// SAFETY: the copy is this process's, and nothing else owns it.
-	Ok(unsafe { <std::os::windows::io::OwnedHandle as std::os::windows::io::FromRawHandle>::from_raw_handle(copy) })
+	Ok(owned(copy))
 }
 
-/// A process [`relaunch`] started.
-pub(crate) struct Relaunched(Owned);
+/// A process [`relaunch`] started, and the job that ends it and all it started once this process
+/// closes it, however this process ends.
+pub(crate) struct Relaunched {
+	process: OwnedHandle,
+	_job: OwnedHandle,
+}
 
 impl Relaunched {
 	/// Waits for it to exit, and its exit code.
 	pub(crate) fn wait(self) -> Result<u32, String> {
+		let process = self.process.as_raw_handle() as HANDLE;
 		// SAFETY: the process's handle, open until self drops.
-		if unsafe { WaitForSingleObject(self.0.0, INFINITE) } != WAIT_OBJECT_0 {
+		if unsafe { WaitForSingleObject(process, INFINITE) } != WAIT_OBJECT_0 {
 			return Err(format!(
 				"cannot wait for swole's unelevated run: {}",
 				std::io::Error::last_os_error()
@@ -615,7 +677,7 @@ impl Relaunched {
 		}
 		let mut code = 0;
 		// SAFETY: as above.
-		if unsafe { GetExitCodeProcess(self.0.0, &mut code) } == 0 {
+		if unsafe { GetExitCodeProcess(process, &mut code) } == 0 {
 			return Err(format!(
 				"cannot read the exit code of swole's unelevated run: {}",
 				std::io::Error::last_os_error()
@@ -706,13 +768,14 @@ pub(crate) fn relaunch(inherit: &[HANDLE]) -> Result<Relaunched, String> {
 	// SAFETY: every buffer and handle outlives the call, and the list names only inheritable handles.
 	let created = unsafe {
 		CreateProcessAsUserW(
-			token.0,
+			token.as_raw_handle() as HANDLE,
 			exe.as_ptr(),
 			line.as_mut_ptr(),
 			std::ptr::null(),
 			std::ptr::null(),
 			1,
-			EXTENDED_STARTUPINFO_PRESENT,
+			// Suspended until it is in its job, so nothing it starts escapes it.
+			EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
 			std::ptr::null(),
 			std::ptr::null(),
 			(&raw const startup).cast(),
@@ -725,8 +788,88 @@ pub(crate) fn relaunch(inherit: &[HANDLE]) -> Result<Relaunched, String> {
 	if created == 0 {
 		return Err(format!("cannot run swole unelevated: {err}"));
 	}
-	drop(Owned(process.hThread));
-	Ok(Relaunched(Owned(process.hProcess)))
+	let (thread, process) = (owned(process.hThread), owned(process.hProcess));
+	let job = killed_with(&process);
+	if let Err(err) = job {
+		// SAFETY: the suspended process's own handle.
+		unsafe { TerminateProcess(process.as_raw_handle() as HANDLE, 1) };
+		return Err(err);
+	}
+	// SAFETY: the suspended process's first thread.
+	if unsafe { ResumeThread(thread.as_raw_handle() as HANDLE) } == u32::MAX {
+		return Err(format!(
+			"cannot start swole's unelevated run: {}",
+			std::io::Error::last_os_error()
+		));
+	}
+	Ok(Relaunched { process, _job: job? })
+}
+
+/// A job holding `process`, which ends it and everything it starts once its last handle closes.
+fn killed_with(process: &OwnedHandle) -> Result<OwnedHandle, String> {
+	// SAFETY: an unnamed job, closed by drop.
+	let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+	if job.is_null() {
+		return Err(format!("cannot create a job: {}", std::io::Error::last_os_error()));
+	}
+	let job = owned(job);
+	let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+	limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+	// SAFETY: the limits are the class's structure, and both handles are open.
+	unsafe {
+		if SetInformationJobObject(
+			job.as_raw_handle() as HANDLE,
+			JobObjectExtendedLimitInformation,
+			(&raw const limits).cast(),
+			size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+		) == 0 || AssignProcessToJobObject(job.as_raw_handle() as HANDLE, process.as_raw_handle() as HANDLE) == 0
+		{
+			return Err(format!(
+				"cannot hold swole's unelevated run in a job: {}",
+				std::io::Error::last_os_error()
+			));
+		}
+	}
+	Ok(job)
+}
+
+/// `process`, open so its ID names it until dropped, once it runs as this account unelevated,
+/// at medium integrity or lower: a process swole's unelevated run could open itself, so counting
+/// it tells the run nothing it could not read already.
+pub(crate) fn unelevated_process(id: u32) -> Result<OwnedHandle, String> {
+	// SAFETY: opens a process by ID for query alone, closed by drop.
+	let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id) };
+	if process.is_null() {
+		return Err(format!("cannot open process {id}: {}", std::io::Error::last_os_error()));
+	}
+	let process = owned(process);
+	let mut token: HANDLE = std::ptr::null_mut();
+	// SAFETY: the process is open, and the token out is closed by drop.
+	if unsafe { OpenProcessToken(process.as_raw_handle() as HANDLE, TOKEN_QUERY, &mut token) } == 0 {
+		return Err(format!(
+			"cannot read process {id}'s token: {}",
+			std::io::Error::last_os_error()
+		));
+	}
+	let token = owned(token);
+	let token = token.as_raw_handle() as HANDLE;
+	let read = |e: std::io::Error| format!("cannot read process {id}'s token: {e}");
+	let user = token_sid(token, TokenUser).map_err(read)?;
+	if user != user_sid().map_err(read)? {
+		return Err(format!("process {id} runs as another account, {user}"));
+	}
+	if token_elevated(token)? {
+		return Err(format!("process {id} runs elevated"));
+	}
+	let integrity = token_sid(token, TokenIntegrityLevel).map_err(read)?;
+	let medium = integrity
+		.strip_prefix("S-1-16-")
+		.and_then(|rid| rid.parse::<u32>().ok())
+		.is_some_and(|rid| rid <= SECURITY_MANDATORY_MEDIUM_RID as u32);
+	if !medium {
+		return Err(format!("process {id} runs above medium integrity ({integrity})"));
+	}
+	Ok(process)
 }
 
 #[cfg(test)]

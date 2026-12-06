@@ -400,12 +400,16 @@ impl Perf {
 	/// elevated, as the session needs: an elevated swole's broker, whose unelevated run asks it.
 	#[cfg(windows)]
 	fn etw(mode: crate::Mode) -> Result<Host, String> {
-		// The broker's, which holds the sessions of an elevated swole's unelevated run.
-		let probe = crate::etw::broker::probe()?;
-		let perf = if mode == crate::Mode::Quick {
-			Err("Windows has no shim to pin a quick count's clock and randomness, as quick promises".to_owned())
+		// The broker's, which holds the sessions of an elevated swole's unelevated run; quick, which
+		// counts nothing on Windows, probes no session.
+		let (elevated, perf) = if mode == crate::Mode::Quick {
+			(
+				crate::etw::broker::elevated()?,
+				Err("Windows has no shim to pin a quick count's clock and randomness, as quick promises".to_owned()),
+			)
 		} else {
-			probe.probed?
+			let probe = crate::etw::broker::probe()?;
+			(probe.elevated, probe.probed?)
 		};
 		let (sources, perf) = match perf {
 			Ok(probed) => {
@@ -446,7 +450,7 @@ impl Perf {
 		};
 		Ok(Host {
 			paranoid: None,
-			perfmon: probe.elevated,
+			perfmon: elevated,
 			pmus: sources,
 			perf,
 		})

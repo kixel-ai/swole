@@ -912,7 +912,11 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			// worker that starts and finishes inside a sample, so seeing none leaves the report's
 			// `threaded` out rather than saying the benchmark ran alone.
 			if [&base, &head].into_iter().flatten().all(|job| job.watched()) {
-				eprintln!("swole: {name}: thread coverage unknown (snapshots only)");
+				if watched {
+					eprintln!("swole: {name}: thread coverage unknown (snapshots and counted calls only)");
+				} else {
+					eprintln!("swole: {name}: thread coverage unknown (snapshots only)");
+				}
 			}
 		} else if watched {
 			seen.insert(name.clone(), false);
