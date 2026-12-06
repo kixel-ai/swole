@@ -96,7 +96,9 @@ impl Cache {
 		// Sim reports the difference between the native and guest listings.
 		insert(
 			"native_cpu",
-			blake3::hash(crate::fingerprint::cpu().as_bytes()).to_hex().to_string(),
+			blake3::hash(crate::fingerprint::host_cpu().as_bytes())
+				.to_hex()
+				.to_string(),
 		);
 		insert("rustflags", flags_key(&roots, &flags));
 		insert("heap", preload::heap_hash(true));
