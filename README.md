@@ -607,7 +607,12 @@ loop glibc picks by alignment would follow, and pinned to the CPUs of one core P
 whose cores are of two kinds, such as Intel's P- and E-cores, each kind has its own PMU, which
 counts only on its own cores and whose cores report their own cache sizes, from which glibc
 sizes its copies; so every job runs on the kind with the most cores, and `--jobs` defaults to
-how many there are. A job takes one process for each pass of counters the probe packed.
+how many there are. A job takes one process for each pass of counters the probe packed. Every
+process of a run, the [allocation pass](#allocations)'s too, launches the run's one copy of its
+target's executable, made in the run's own directory, so a build that relinks the target mid-run,
+as another `cargo` sharing its target directory can, neither fails a launch nor changes what a
+later process counts. On Windows, each runs its original executable, so a DLL beside it still
+loads.
 
 swole opens each job's counters itself, in the job's process just before it `exec`s the target,
 each counting the thread that runs the benchmark. The harness starts them after the case's setup

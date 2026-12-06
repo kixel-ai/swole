@@ -634,6 +634,9 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 							library: heap,
 							padded: false,
 							valgrind: false,
+							// A copy of its own, made now as each timing process's is, so both
+							// passes of this side measure the build Cargo's path holds now.
+							staged: &crate::Staged::new(&dir.join(side.name()).join("exe")),
 							cpus: cpus.as_deref().or(perf.map(|perf| &perf.pmu.cpus[..])),
 						},
 						declared[i],
