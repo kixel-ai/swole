@@ -750,8 +750,8 @@ integrity, which Windows starts no ETW session for. That unelevated run builds a
 Cargo, build scripts, and benchmarks, as a standard user would. The elevated process only starts
 and stops the sessions it asks for over a pair of anonymous pipes, which nothing the run starts
 inherits. Each trace stays in the elevated process's own scratch directory under the Windows
-`Temp`, which only administrators may open, and only the counts cross back. It counts only the
-run's own processes: the same user's, unelevated, at most medium integrity. The session is named `swole`, and a host's swoles take turns at it. Interrupted from
+`Temp`, which only administrators may open, and only the counts cross back. It counts only a
+process the run started, which runs as the same user, unelevated, at most medium integrity. The session is named `swole`, and a host's swoles take turns at it. Interrupted from
 its console, swole stops the session, as it does once its unelevated run exits however it ended.
 One killed otherwise mid-count leaves it running, writing at most 4 GiB, which the next run fails
 on, naming it: `logman stop swole -ets` stops it.

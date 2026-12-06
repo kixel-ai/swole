@@ -31,7 +31,7 @@ use windows_sys::Win32::{
 		Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
 		Environment::GetCommandLineW,
 		JobObjects::{
-			AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+			AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 			JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
 		},
 		SystemInformation::{GetSystemCpuSetInformation, GetSystemWindowsDirectoryW, SYSTEM_CPU_SET_INFORMATION},
@@ -383,7 +383,7 @@ fn verbatim(dir: &Path) -> std::io::Result<PathBuf> {
 /// counts' events mean one microarchitecture's; none on a host with one kind, whose scheduler
 /// may place a benchmark anywhere.
 pub(crate) fn hybrid_cores() -> Result<Option<Vec<usize>>, String> {
-	if primary_group()? != 0 {
+	if primary_group()? != Some(0) {
 		return Ok(None);
 	}
 	let (performance, hybrid) = performance()?;
@@ -391,21 +391,22 @@ pub(crate) fn hybrid_cores() -> Result<Option<Vec<usize>>, String> {
 }
 
 /// The processor group Windows runs swole in, whose CPUs its affinity mask covers: the first,
-/// unless the host has more than 64 logical processors.
-pub(crate) fn primary_group() -> Result<u16, String> {
+/// unless the host has more than 64 logical processors, and none when swole spans several.
+pub(crate) fn primary_group() -> Result<Option<u16>, String> {
 	let mut groups = [0u16; 4];
 	let mut count = groups.len() as u16;
 	// SAFETY: the buffer holds as many groups as `count` says.
 	if unsafe { GetProcessGroupAffinity(GetCurrentProcess(), &mut count, groups.as_mut_ptr()) } == 0 {
-		return Err(format!(
-			"cannot read the processor groups swole runs in: {}",
-			std::io::Error::last_os_error()
-		));
+		let e = std::io::Error::last_os_error();
+		if e.raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+			return Ok(None);
+		}
+		return Err(format!("cannot read the processor groups swole runs in: {e}"));
 	}
-	match &groups[..usize::from(count)] {
-		[group] => Ok(*group),
-		groups => Err(format!("swole runs in processor groups {groups:?}, not one")),
-	}
+	Ok(match &groups[..usize::from(count)] {
+		[group] => Some(*group),
+		_ => None,
+	})
 }
 
 /// The first processor group's CPUs swole may run on of its highest efficiency class, the
@@ -661,10 +662,30 @@ pub(crate) fn inheritable(handle: HANDLE) -> Result<OwnedHandle, String> {
 /// closes it, however this process ends.
 pub(crate) struct Relaunched {
 	process: OwnedHandle,
-	_job: OwnedHandle,
+	job: OwnedHandle,
 }
 
 impl Relaunched {
+	/// Whether `process` is the run or one it started, which its job holds.
+	pub(crate) fn holds(&self, process: &OwnedHandle) -> Result<bool, String> {
+		let mut held = 0;
+		// SAFETY: both handles are open, the process's with query access.
+		if unsafe {
+			IsProcessInJob(
+				process.as_raw_handle() as HANDLE,
+				self.job.as_raw_handle() as HANDLE,
+				&mut held,
+			)
+		} == 0
+		{
+			return Err(format!(
+				"cannot tell whether swole's unelevated run started a process: {}",
+				std::io::Error::last_os_error()
+			));
+		}
+		Ok(held != 0)
+	}
+
 	/// Waits for it to exit, and its exit code.
 	pub(crate) fn wait(self) -> Result<u32, String> {
 		let process = self.process.as_raw_handle() as HANDLE;
@@ -802,7 +823,7 @@ pub(crate) fn relaunch(inherit: &[HANDLE]) -> Result<Relaunched, String> {
 			std::io::Error::last_os_error()
 		));
 	}
-	Ok(Relaunched { process, _job: job? })
+	Ok(Relaunched { process, job: job? })
 }
 
 /// A job holding `process`, which ends it and everything it starts once its last handle closes.

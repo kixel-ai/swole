@@ -114,11 +114,19 @@ pub fn probe() -> Result<Result<Probed, String>, String> {
 				.join(", ")
 		)));
 	}
-	let group = crate::windows::primary_group()?;
-	if group != 0 {
-		return Ok(Err(format!(
-			"Windows runs swole in processor group {group}, and swole counts on the first group's CPUs alone"
-		)));
+	match crate::windows::primary_group()? {
+		Some(0) => {}
+		Some(group) => {
+			return Ok(Err(format!(
+				"Windows runs swole in processor group {group}, and swole counts on the first group's CPUs alone"
+			)));
+		}
+		None => {
+			return Ok(Err(
+				"Windows runs swole across several processor groups, and swole counts on the first group's CPUs alone"
+					.to_owned(),
+			));
+		}
 	}
 	let (cpus, hybrid) = crate::windows::performance()?;
 	let passes = fit(&wanted, &scratch.0.join("fit.etl"))?;

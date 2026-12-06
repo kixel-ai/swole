@@ -254,7 +254,11 @@ fn serve() -> Result<u32, String> {
 	// The run holds its ends now, so the requests end once it does.
 	drop((ends, answers, asks));
 	let run = run?;
-	let mut broker = Broker { session: None, scratch };
+	let mut broker = Broker {
+		session: None,
+		scratch,
+		run: &run,
+	};
 	let mut requests = BufReader::new(requests);
 	let mut replies = replies;
 	// Served until the run closes its end, or a reply finds it gone; either way it is ending.
@@ -268,11 +272,13 @@ fn serve() -> Result<u32, String> {
 	run.wait()
 }
 
-/// The broker's state: the session running, if one does, and its scratch directory, where each
-/// trace lives, which drops after the session, once the session's file is closed.
-struct Broker {
+/// The broker's state: the session running, if one does, its scratch directory, where each
+/// trace lives, which drops after the session, once the session's file is closed, and the run it
+/// serves.
+struct Broker<'a> {
 	session: Option<Counting>,
 	scratch: crate::cargo::Scratch,
+	run: &'a crate::windows::Relaunched,
 }
 
 /// A running session, how many counters it counts, and the process it counts, held open so its
@@ -284,7 +290,7 @@ struct Counting {
 	_process: std::os::windows::io::OwnedHandle,
 }
 
-impl Broker {
+impl Broker<'_> {
 	fn answer(&mut self, request: Request, to: &mut impl Write) -> std::io::Result<()> {
 		match request {
 			Request::Probe => send(
@@ -318,8 +324,12 @@ impl Broker {
 				sources.len()
 			));
 		}
-		// Only a process the run could read itself, so the elevated session tells it nothing more.
+		// Only a process the run started and could read itself, so the elevated session tells it
+		// nothing more.
 		let process = crate::windows::unelevated_process(id)?;
+		if !self.run.holds(&process)? {
+			return Err(format!("process {id} is not one swole's unelevated run started"));
+		}
 		let session = Session::start(&self.scratch.0.join("trace.etl"), &sources).map_err(Refused::why)?;
 		self.session = Some(Counting {
 			session,
