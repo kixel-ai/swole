@@ -907,12 +907,14 @@ benchmark's `functions`. Each function's `value` is per call in the profile's `u
 for PEBS and `samples` for IBS. If the kernel throttles sampling because interrupts arrive faster
 than `kernel.perf_event_max_sample_rate` allows, the profile retries at about twice the initial
 period, then four times it. Later profiles start at the coarser period. In a pair, whichever side
-used a finer period reruns at the coarser one so both sides compare at one resolution. A sample
-the kernel dropped, throttling at the coarsest period, or a full ring buffer fails the run where
-the final verdict flags the change. Elsewhere the benchmark names no functions and says why. A
-benchmark that times itself names no functions, since its calls may hold work its time leaves
-out, nor does one whose two sides' clocks bracket unlike windows, such as a sample's calls in
-one and each call alone in the other.
+used a finer period reruns at the coarser one so both sides compare at one resolution. A coarser
+period can lower AMD dispatch samples per call even when the benchmark does the same work.
+Use the paired comparison for per-call deltas, since separate runs can settle on different
+periods. A sample the kernel dropped, throttling at the coarsest period, or a full ring buffer
+fails the run where the final verdict flags the change. Elsewhere the benchmark names no
+functions and says why. A benchmark that times itself names no functions, since its calls may
+hold work its time leaves out, nor does one whose two sides' clocks bracket unlike windows,
+such as a sample's calls in one and each call alone in the other.
 
 `swole bench` without a base profiles every benchmark the same way, after timing and counting
 it, and prints each one's hottest functions by sampled self cost per call, with their share of
