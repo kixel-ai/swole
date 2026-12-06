@@ -2987,9 +2987,12 @@ fn sim_shares_contents_across_checkouts() {
 	std::fs::create_dir_all(&source).unwrap();
 	package(&source, "a", "main", &[]);
 	let member = source.join("a");
-	std::fs::copy(
-		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+	// Written rather than copied, so its mode follows the umask as the `HEAD` checkout's does:
+	// a copy keeps this checkout's mode, which differs from it under a umask other than this
+	// checkout's, and the build's Cargo.lock input would never match across the two.
+	std::fs::write(
 		member.join("Cargo.lock"),
+		std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock")).unwrap(),
 	)
 	.unwrap();
 	std::fs::write(member.join("data"), [7; 64]).unwrap();
