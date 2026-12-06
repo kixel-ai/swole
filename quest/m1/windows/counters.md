@@ -36,6 +36,10 @@ The spike and counter tests need an elevated terminal: if an agent picks up this
   - Land as is and fix the harness under #257 (Recommended) - keeps the assertion that catches the false label, and the harness fix needs its own design choice.
   - Fix the harness's Windows thread snapshot in this PR - widens a large security-sensitive PR into the harness, which every consumer depends on.
   - Drop the `alone` assertion - stops the failure by testing less.
+- Maintainer: Review round 5 on the merge with origin/main stopped at `next decide` with two medium findings from codex, where main's new code meets Windows' ETW counters. (1) `swole doctor` and `bench --report`'s `capabilities` mark an unelevated Windows terminal's `bench_counters` and `perf_kernel` `unsupported` with no fix, since `doctor::uncounted` knows only Linux's `perf_event_paranoid`, so no `hint:` line prints; an elevated swole also reports `cap_perfmon: true`, as Windows keeps elevation in `Host::perfmon`. (2) Standalone findings (`diagnose.rs`, from [#239](https://github.com/kixel-ai/swole/pull/239)) look up only `LLC MPKI:u`, `:u` branch misses, and `:u` IPC, so Windows' `:uk` counters never raise `ll-misses` and the like. Claude, the second reviewer, found the first as a note and the second not at all.
+  - Fix both as the reviewers recommend (Recommended) - mark an unelevated Windows probe `denied` with "run swole from an elevated terminal" and keep elevation out of `cap_perfmon`, and pick the ring with the existing `user(measures)` in the standalone lookups; both are small.
+  - Accept them - land now and file follow-ups, leaving Windows' capability report and standalone findings incomplete.
+  - Run `/quest-advice` - a fresh look before more review rounds.
 
 ## Hosts
 
