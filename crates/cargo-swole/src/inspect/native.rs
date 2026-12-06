@@ -218,10 +218,13 @@ impl Profile {
 			let (path, start, size) = held;
 			let sites = &symbols[held];
 			let insns = objdump(Path::new(path), *start, *size)?;
-			let sampled: BTreeMap<u64, (u64, Option<(String, u64)>)> = sites
-				.iter()
-				.filter_map(|site| Some((site.address?, (site.cycles, site.line.clone()))))
-				.collect();
+			// By address, which two mappings of one file share.
+			let mut sampled: BTreeMap<u64, (u64, Option<(String, u64)>)> = BTreeMap::new();
+			for site in sites {
+				if let Some(address) = site.address {
+					sampled.entry(address).or_insert_with(|| (0, site.line.clone())).0 += site.cycles;
+				}
+			}
 			// A sample's address that starts no instruction objdump lists was misread.
 			if let Some(stray) = sampled
 				.keys()
@@ -430,7 +433,18 @@ mod tests {
 			workspace: "/nowhere".into(),
 			repo: "/nowhere".into(),
 		};
-		let profile = Profile::new(located.sites, &taken, &tree).unwrap();
+		// The assembly's samples as two mappings of one file take them, at one address apiece.
+		let mut sites = located.sites;
+		let at = sites
+			.iter()
+			.position(|site| site.function.name == "swole_profile_bare")
+			.unwrap();
+		sites[at].cycles = 2 * period;
+		sites.push(crate::profile::Site {
+			cycles: period,
+			..sites[at].clone()
+		});
+		let profile = Profile::new(sites, &taken, &tree).unwrap();
 		let how = How {
 			by: "PEBS",
 			pmu: "cpu_core",

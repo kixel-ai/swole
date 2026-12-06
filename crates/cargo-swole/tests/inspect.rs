@@ -278,6 +278,8 @@ fn samples_a_stall_on_the_instruction_that_stalls() {
 	let repo = dir.join("repo");
 	workspace(&repo);
 	std::fs::write(repo.join("benches/loops.rs"), DIVIDE).unwrap();
+	// Its own repository, so its paths show from it even where the scratch directory is in swole's.
+	commit_base(&repo);
 	let native = swole(&dir).args(["inspect", "--native", "divide"]).output().unwrap();
 	let stderr = String::from_utf8_lossy(&native.stderr);
 	// An AMD host is refused until its IBS samples are weighted by latency.
