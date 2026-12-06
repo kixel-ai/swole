@@ -43,17 +43,19 @@ filters, runs only the tests whose names contain one. Cargo's configured target 
 each binary.
 
 Native Linux batches get private loopback and IPC, a fresh writable TMPDIR and Cargo's test
-environment with ambient variables removed. Private mounts and Landlock restrict file changes to
-TMPDIR. Dynamically linked GNU x86_64 and aarch64 tests and the programs they launch inherit a
-deterministic clock and RNG. Sleeps, armed timers and expired timed waits (including background
-library waits) abort that process. Cross, configured target runners and non-Linux hosts use their own environment.
+environment with ambient variables removed, but for RUST_BACKTRACE and RUST_LOG. Private mounts
+and Landlock restrict file changes to TMPDIR. Dynamically linked GNU x86_64 and aarch64 tests
+and the programs they launch inherit a deterministic clock and RNG. Sleeps, armed timers and
+expired timed waits (including background library waits) abort that process. Cross, configured
+target runners and non-Linux hosts use their own environment.
 
 A batch that passed there is cached with the workspace files its processes read, in swole's
 cache directory and mbx's remote cache (when mbx's settings name one), and replays while those
-files hold what they held, from any checkout of the workspace. A batch whose processes read host
-files outside the workspace fails instead. A cached build is recorded with the files and
-variables it read, so a run of the same request, from any checkout, whose every package still
-reads the same and whose every batch replays skips Cargo too.
+files hold what they held, and RUST_LOG what it held, from any checkout of the workspace.
+RUST_BACKTRACE, which prints only on a failure, never misses the cache. A batch whose processes
+read host files outside the workspace fails instead. A cached build is recorded with the files
+and variables it read, so a run of the same request, from any checkout, whose every package
+still reads the same and whose every batch replays skips Cargo too.
 
 options:
   --timeout <dur>   how long each test, and each binary's start-up, may run, as 500ms, 60s, or
@@ -641,9 +643,22 @@ fn replay(options: &Options, request: &packages::Request, jobs: usize, started: 
 	};
 	let roots = cache::Roots::new(&request.root, None)?;
 	let mut cache = cache::Cache::new(roots, &preload, io_uring, options)?;
-	let Some(binaries) = packages::lookup(&mut cache, request)? else {
+	let Some(mut binaries) = packages::lookup(&mut cache, request)? else {
 		return Ok(false);
 	};
+	// The build's key holds no `RUST_LOG`, which each test inherits from the caller as Cargo
+	// passes it on, so the batch keys take the caller's rather than the recorded build's.
+	if let Some(log) = request.log() {
+		let log = cache.environment(
+			&log.map(|log| ("RUST_LOG".to_owned(), log.to_owned()))
+				.into_iter()
+				.collect(),
+		);
+		for binary in &mut binaries {
+			binary.env.remove("RUST_LOG");
+			binary.env.extend(log.clone());
+		}
+	}
 	let mut selected = Vec::new();
 	for (index, binary) in binaries.iter().enumerate() {
 		let tests = select(&options.filters, binary.libtest, &binary.label, binary.tests.clone());
@@ -1174,10 +1189,16 @@ fn build(
 					.into_string()
 					.map_err(|_| "Cargo's library path is not UTF-8")?;
 			}
+			// The caller's diagnostics reach a failing test: `RUST_BACKTRACE` only prints on a
+			// panic, so the test cache keys it not; `RUST_LOG` can move what a test does, so it does.
 			launch_env.retain(|name, value| {
 				matches!(
 					name.as_str(),
-					"PATH" | "LD_LIBRARY_PATH" | "CARGO" | "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH"
+					"PATH"
+						| "LD_LIBRARY_PATH"
+						| "CARGO" | "CARGO_MANIFEST_DIR"
+						| "CARGO_MANIFEST_PATH"
+						| "RUST_BACKTRACE" | "RUST_LOG"
 				) || name.starts_with("CARGO_PKG_")
 					|| name.starts_with("CARGO_BIN_EXE_")
 					|| configured_env.contains(name)
@@ -1663,6 +1684,20 @@ impl Attempt {
 		}
 	}
 
+	/// What libtest captured of the test `name`, with the last its process wrote straight to
+	/// stderr, as a logger does, which other tests of a batch share; or the last the process
+	/// printed when libtest captured nothing.
+	fn output(&self, name: &str) -> String {
+		match (self.parser.captured.get(name), self.errors.is_empty()) {
+			(Some(captured), true) => captured.clone(),
+			(Some(captured), false) => format!(
+				"{captured}\nstderr of its process:\n{}",
+				String::from_utf8_lossy(&self.errors)
+			),
+			(None, _) => self.tail(),
+		}
+	}
+
 	/// The last the process printed, without mbx's grant.
 	fn tail(&self) -> String {
 		let out: String = String::from_utf8_lossy(&self.parser.tail)
@@ -1871,13 +1906,7 @@ fn alone(attempt: &Attempt, name: &str, timeout: &str) -> Result<Status, (String
 		});
 	}
 	if attempt.failing() {
-		let output = attempt
-			.parser
-			.captured
-			.get(name)
-			.cloned()
-			.unwrap_or_else(|| attempt.tail());
-		return Err(("failed".to_owned(), output));
+		return Err(("failed".to_owned(), attempt.output(name)));
 	}
 	let why = match result {
 		Some(_) => format!("its process then {}", attempt.ended(timeout)),
@@ -2086,10 +2115,14 @@ fn run_batch(
 					..passed(name, *time)
 				},
 				Status::Failed => {
-					let captured = attempt.parser.captured.get(name);
-					let mut outcome = failed(name, "failed".to_owned(), captured.cloned().unwrap_or_default(), *time);
+					let lost = !attempt.parser.captured.contains_key(name);
+					let output = match lost {
+						true => String::new(),
+						false => attempt.output(name),
+					};
+					let mut outcome = failed(name, "failed".to_owned(), output, *time);
 					if let Verdict::Failed(failure) = &mut outcome.verdict {
-						failure.lost = captured.is_none();
+						failure.lost = lost;
 					}
 					outcome
 				}
@@ -2115,13 +2148,10 @@ fn run_batch(
 			let time = running
 				.filter(|(test, _)| test == name)
 				.map_or(Duration::ZERO, |(_, time)| *time);
-			let output = attempt
-				.parser
-				.captured
-				.get(name)
-				.cloned()
-				.unwrap_or_else(|| attempt.tail());
-			outcomes.push((failed(name, "failed".to_owned(), output, time), remaining.len() > 1));
+			outcomes.push((
+				failed(name, "failed".to_owned(), attempt.output(name), time),
+				remaining.len() > 1,
+			));
 		}
 		if let Some((name, time)) = running
 			&& !done.contains(name)
