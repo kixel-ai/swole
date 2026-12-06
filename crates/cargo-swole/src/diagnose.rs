@@ -597,10 +597,11 @@ fn mpki<'a>(single: &Single<'a>, names: &[&str]) -> Option<&'a Measure> {
 		return Some(measure);
 	}
 	// The misses the ratio divides, the least a sample took: each event's least, summed.
+	let ring = user(single.measures);
 	let native = NATIVE
 		.iter()
-		.find(|(_, name)| format!("{name}:u") == measure.name)
-		.and_then(|(event, _)| find(single.measures, &format!("{event}:u")));
+		.find(|(_, name)| format!("{name}:{ring}") == measure.name)
+		.and_then(|(event, _)| find(single.measures, &format!("{event}:{ring}")));
 	let simulated = SIMULATED
 		.iter()
 		.find(|(_, name)| *name == measure.name)
@@ -676,6 +677,9 @@ fn flagged(kind: &'static str, found: Option<(Evidence, f64)>, summary: &dyn Fn(
 /// calls would say the call leaks, which one call cannot show.
 pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 	let measures = single.measures;
+	// Native counts by the ring the run counted: user space alone, or on Windows, both rings.
+	let ring = user(measures);
+	let at = |name: &str| format!("{name}:{ring}");
 	let mut out = Vec::new();
 	let alloc = |name: &str| measures.iter().find(|measure| measure.name == name).map(Span::of);
 
@@ -690,7 +694,7 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 		&|shown| format!("allocates many times what it holds at once ({shown}): reuse a buffer or an arena"),
 	));
 	let per_thousand = alloc("alloc_count")
-		.zip(find(measures, "instructions").or_else(|| find(measures, "instructions:u")))
+		.zip(find(measures, "instructions").or_else(|| find(measures, &at("instructions"))))
 		.and_then(|(count, instructions)| count.over(instructions, 1000.0))
 		.map(|rate| rate.measure("allocations per 1000 instructions", "allocations"));
 	out.extend(flagged(
@@ -754,7 +758,7 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 			)
 		},
 	));
-	for name in ["dTLB MPKI:u", "iTLB MPKI:u"] {
+	for name in [at("dTLB MPKI"), at("iTLB MPKI")] {
 		let kind = if name.starts_with('d') {
 			"dtlb-misses"
 		} else {
@@ -762,7 +766,7 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 		};
 		out.extend(flagged(
 			kind,
-			mpki(single, &[name]).and_then(|mpki| past(mpki, flag::TLB_MPKI, true)),
+			mpki(single, &[&name]).and_then(|mpki| past(mpki, flag::TLB_MPKI, true)),
 			&|shown| format!("TLB misses ({shown}): touch fewer pages, or back hot data with huge pages"),
 		));
 	}
@@ -770,15 +774,15 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 	// The CPU and its microarchitecture.
 	out.extend(flagged(
 		"ll-misses",
-		mpki(single, &["LLC MPKI:u", "LL MPKI"]).and_then(|mpki| past(mpki, flag::LL_MPKI, true)),
+		mpki(single, &[&at("LLC MPKI"), "LL MPKI"]).and_then(|mpki| past(mpki, flag::LL_MPKI, true)),
 		&|shown| format!("last-level cache misses go to memory ({shown}): shrink or reorder the data the call touches"),
 	));
 	out.extend(flagged(
 		"l1d-misses",
-		mpki(single, &["L1d MPKI:u", "L1d MPKI"]).and_then(|mpki| past(mpki, flag::L1D_MPKI, true)),
+		mpki(single, &[&at("L1d MPKI"), "L1d MPKI"]).and_then(|mpki| past(mpki, flag::L1D_MPKI, true)),
 		&|shown| format!("first-level data cache misses ({shown}): pack hot fields and access memory in order"),
 	));
-	let l1i = mpki(single, &["L1i MPKI:u", "L1i MPKI"]).and_then(|mpki| past(mpki, flag::L1I_MPKI, true));
+	let l1i = mpki(single, &[&at("L1i MPKI"), "L1i MPKI"]).and_then(|mpki| past(mpki, flag::L1I_MPKI, true));
 	if let Some((evidence, impact)) = &l1i
 		&& let Some((function, share)) = single.hot_code.filter(|&(_, share)| share >= flag::HOT_CODE)
 	{
@@ -806,12 +810,12 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 	}
 	// A cold call's predictor has learned little, so its miss rate counts only past the misses its
 	// MPKI must take.
-	let enough = !single.cold || mpki(single, &["branch MPKI:u", "branch MPKI"]).is_some();
-	let branches = named(measures, &["branch miss rate:u", "branch miss rate"])
+	let enough = !single.cold || mpki(single, &[&at("branch MPKI"), "branch MPKI"]).is_some();
+	let branches = named(measures, &[&at("branch miss rate"), "branch miss rate"])
 		.filter(|_| enough)
 		.and_then(|rate| past(rate, flag::MISS_RATE, true))
 		.or_else(|| {
-			mpki(single, &["branch MPKI:u", "branch MPKI"]).and_then(|mpki| past(mpki, flag::BRANCH_MPKI, true))
+			mpki(single, &[&at("branch MPKI"), "branch MPKI"]).and_then(|mpki| past(mpki, flag::BRANCH_MPKI, true))
 		});
 	out.extend(flagged("branch-misses", branches, &|shown| {
 		format!("mispredicted branches ({shown}): make the hot branches predictable or branchless")
@@ -844,8 +848,8 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 	}
 	// A cold call stalls on its first touches, which only a long one outweighs.
 	let warm = !single.cold
-		|| named(measures, &["instructions:u", "instructions"]).is_some_and(|i| i.value >= flag::COLD_INSTRUCTIONS);
-	if let Some((evidence, impact)) = named(measures, &["IPC:u"])
+		|| named(measures, &[&at("instructions"), "instructions"]).is_some_and(|i| i.value >= flag::COLD_INSTRUCTIONS);
+	if let Some((evidence, impact)) = named(measures, &[&at("IPC")])
 		.filter(|_| warm)
 		.and_then(|ipc| past(ipc, flag::IPC, false))
 	{
@@ -876,6 +880,8 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 			evidence: cited,
 		});
 	}
+	let instructions = at("instructions");
+	let instructions = ["instructions", instructions.as_str()];
 	for measure in single.quadratic {
 		out.push(Finding {
 			kind: "quadratic-scaling",
@@ -885,7 +891,7 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 			evidence: named(
 				measures,
 				match *measure {
-					"instructions" => &["instructions", "instructions:u"],
+					"instructions" => &instructions,
 					"allocations" => &["alloc_count"],
 					_ => std::slice::from_ref(measure),
 				},
@@ -1372,6 +1378,29 @@ mod tests {
 		assert_eq!(kinds(&[Measure::new("CPUs busy", 0.5, "CPUs")]), ["off-cpu"]);
 		assert!(kinds(&[Measure::new("IPC:u", 1.5, "instructions/cycle")]).is_empty());
 		assert_eq!(kinds(&[Measure::new("IPC:u", 0.5, "instructions/cycle")]), ["low-ipc"]);
+	}
+
+	#[test]
+	fn flags_windows_counts_in_both_rings() {
+		// Windows counts user space and the kernel together, which its instructions' ring says.
+		let instructions = Measure::new("instructions:uk", 20_000.0, "events");
+		for (name, unit, short, past, kind) in [
+			("LLC MPKI:uk", "MPKI", 0.9, 1.5, "ll-misses"),
+			("branch miss rate:uk", "%", 4.0, 8.0, "branch-misses"),
+			("branch MPKI:uk", "MPKI", 4.0, 8.0, "branch-misses"),
+		] {
+			let at = |value| kinds(&[instructions.clone(), Measure::new(name, value, unit)]);
+			assert!(at(short).is_empty(), "{name} {short}");
+			assert_eq!(at(past), [kind], "{name} {past}");
+		}
+		let ipc = |value| {
+			kinds(&[
+				instructions.clone(),
+				Measure::new("IPC:uk", value, "instructions/cycle"),
+			])
+		};
+		assert!(ipc(1.5).is_empty());
+		assert_eq!(ipc(0.5), ["low-ipc"]);
 	}
 
 	#[test]

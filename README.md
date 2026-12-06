@@ -717,8 +717,9 @@ counter some other user of the PMU still crowded out fails the run.
 
 `swole doctor` reports every optional capability this host gives swole, with the probes the runs
 themselves use, and changes nothing: it leases no core, writes no cpufreq policy or cache, and
-builds or runs no benchmark. It names the executable it probed and whether that holds `CAP_PERFMON`, and
-notes when `cargo swole` runs a `cargo-swole` without the capability a `swole` beside it holds.
+builds or runs no benchmark. It names the executable it probed and whether that holds `CAP_PERFMON`
+(on Windows, whether it runs elevated, which counters need there: an unelevated terminal's are
+`denied`, fixed by running swole from an elevated one), and notes when `cargo swole` runs a `cargo-swole` without the capability a `swole` beside it holds.
 Each check is `available`, `denied` (a permission or setting grants it), `unsupported` (the
 hardware, the kernel, or a missing tool lacks it), or `indeterminate` (a probe it needs could not
 run), and each that is not available says what it would unlock and the commands that grant it:
@@ -743,7 +744,7 @@ test sandbox through the executable batches run through, whose confinement decid
 | `test_io_uring` | `test` | an io_uring inside the sandbox |
 
 `--json` prints the same as one object: `schema_version`, `executable` (`path`, `cap_perfmon`,
-and any `note`), the names of the checks not available under `degraded`, and `checks`, each with
+or `elevated` on Windows, and any `note`), the names of the checks not available under `degraded`, and `checks`, each with
 its `name`, `state`, `affects`, `detail`, `unlocks`, and `fix` commands. It exits 0 whatever is
 missing, and fails only when a probe itself errs.
 

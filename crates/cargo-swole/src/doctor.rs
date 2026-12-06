@@ -105,7 +105,7 @@ impl Check {
 #[derive(Clone, Debug)]
 pub struct Executable {
 	pub path: PathBuf,
-	/// Whether it holds `CAP_PERFMON` or `CAP_SYS_ADMIN`.
+	/// Whether it holds `CAP_PERFMON` or `CAP_SYS_ADMIN`, or on Windows, runs elevated.
 	pub perfmon: bool,
 	/// The executable to grant `CAP_PERFMON`: this one, or for `cargo-swole` the `swole` beside it.
 	grant: PathBuf,
@@ -162,7 +162,9 @@ impl Executable {
 	}
 
 	fn json(&self) -> Value {
-		let mut value = json!({ "path": self.path, "cap_perfmon": self.perfmon });
+		// Windows has no capability to hold, only elevation, which the ETW session needs.
+		let held = if cfg!(windows) { "elevated" } else { "cap_perfmon" };
+		let mut value = json!({ "path": self.path, held: self.perfmon });
 		if let Some(note) = &self.note {
 			value["note"] = note.clone().into();
 		}
@@ -275,7 +277,8 @@ pub fn document(exe: Option<&Executable>, checks: &[Check]) -> Value {
 fn text(exe: &Executable, checks: &[Check]) -> String {
 	let mut out = String::new();
 	let perfmon = if exe.perfmon { "yes" } else { "no" };
-	writeln!(out, "executable: {} (CAP_PERFMON: {perfmon})", exe.path.display()).expect("a String takes every write");
+	let held = if cfg!(windows) { "elevated" } else { "CAP_PERFMON" };
+	writeln!(out, "executable: {} ({held}: {perfmon})", exe.path.display()).expect("a String takes every write");
 	if let Some(note) = &exe.note {
 		writeln!(out, "note: {note}").expect("a String takes every write");
 	}
@@ -301,6 +304,9 @@ fn text(exe: &Executable, checks: &[Check]) -> String {
 	writeln!(out, "{degraded} of {} checks not available", checks.len()).expect("a String takes every write");
 	out
 }
+
+/// What grants Windows' counters, whose ETW session only an elevated process may start.
+const ELEVATE: &str = "run swole from an elevated terminal (Run as administrator)";
 
 /// `kernel.perf_event_paranoid` lowered to `level`.
 fn paranoid(level: i32) -> String {
@@ -364,6 +370,16 @@ fn bench_counters(host: &perf::Host, exe: &Executable) -> [Check; 3] {
 	);
 	let perf = match &host.perf {
 		Ok(perf) => perf,
+		// Windows counts through an ETW session only an elevated swole may start.
+		Err(why) if cfg!(windows) && !host.perfmon => {
+			let why = format!("no perf counters, since {why}");
+			let elevate = |check: Check| check.found(State::Denied, why.clone()).fix(vec![ELEVATE.to_owned()]);
+			return [
+				elevate(counters),
+				elevate(kernel),
+				sampling.found(State::Unsupported, "sampling is Linux's"),
+			];
+		}
 		Err(why) => {
 			let why = format!("no perf counters, since {why}");
 			return [
@@ -781,6 +797,25 @@ mod tests {
 				assert!(check.fix.is_empty(), "{check:?}");
 			}
 		}
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn an_unelevated_windows_terminal_is_denied_counters_and_told_to_elevate() {
+		let swole = exe("swole.exe");
+		let [counted, kernel, sampling] = bench_counters(&host(None, false, "not elevated"), &swole);
+		for check in [&counted, &kernel] {
+			assert_eq!(check.state, State::Denied, "{check:?}");
+			assert_eq!(check.fix, [ELEVATE], "{check:?}");
+		}
+		assert_eq!(sampling.state, State::Unsupported, "{sampling:?}");
+		assert!(hint(&[counted, kernel, sampling]).is_some());
+		// Elevated, a refused probe is the host's, which no elevation grants.
+		for check in bench_counters(&host(None, true, "no PMU"), &swole) {
+			assert_eq!(check.state, State::Unsupported, "{check:?}");
+		}
+		assert_eq!(swole.json()["elevated"], false);
+		assert!(swole.json().get("cap_perfmon").is_none());
 	}
 
 	#[test]
