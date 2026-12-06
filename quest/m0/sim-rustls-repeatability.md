@@ -26,7 +26,3 @@ Implementation guidance:
 ## Closes
 
 - [#189](https://github.com/kixel-ai/swole/issues/189)
-
-## Related
-
-- [Make sim estimated cycles independent of CARGO_TARGET_DIR](/quest/m0/sim-target-path-cycles.md) - cross-checkout cycle drift with identical instruction counts
