@@ -791,7 +791,9 @@ sudo mount -o remount,gid=10,mode=0750 /sys/kernel/tracing   # now, for group 10
 # tracefs  /sys/kernel/tracing  tracefs  gid=10,mode=0750  0 0
 ```
 
-On Windows, swole never asks for elevation: run it from an elevated terminal for counters. The
+On Windows, swole never asks for elevation: run it from an elevated terminal for counters. A token
+that Windows still refuses the session, as `runas /trustlevel` makes one elevated but stripped of
+Administrators, counts as unelevated, and its counters as denied. The
 elevated swole runs nothing itself. It relaunches itself under a restricted token, with
 Administrators for denying alone, every privilege but change notify dropped, and medium
 integrity, which Windows starts no ETW session for. That unelevated run builds and runs everything:
