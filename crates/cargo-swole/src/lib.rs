@@ -673,6 +673,29 @@ impl Launch {
 		Ok(OsString::from_vec(linked))
 	}
 
+	/// The loader's search path the launch set, when it set one, as a trace hashes a read of it,
+	/// and the series hash of the same read: the value with the launch's directory, which differs
+	/// each run, replaced by a placeholder, keeping every other entry as it was.
+	pub(crate) fn library_path_read(&self) -> Option<inputs::LibraryPathRead> {
+		let linked = self.library_path.as_ref()?.as_encoded_bytes();
+		let dir = self.dir.as_os_str().as_encoded_bytes();
+		let mut normalized = Vec::with_capacity(linked.len());
+		let mut rest = linked;
+		while !rest.is_empty() {
+			if rest.starts_with(dir) {
+				normalized.extend_from_slice(b"${swole-launch}");
+				rest = &rest[dir.len()..];
+			} else {
+				normalized.push(rest[0]);
+				rest = &rest[1..];
+			}
+		}
+		Some(inputs::LibraryPathRead {
+			traced: inputs::traced_hash(linked),
+			series: inputs::traced_hash(&normalized),
+		})
+	}
+
 	/// `command`, launched through the link or copy, and the loader's search path through its
 	/// links. Keeps no `pre_exec` hook `command` has, so build it before adding one.
 	pub(crate) fn command(&self, command: &Command) -> Command {
@@ -2357,6 +2380,8 @@ struct Profiled {
 	/// The processes that measured a benchmark.
 	pids: Vec<String>,
 	loader: Option<preload::Loader>,
+	/// How a read of the loader's search path the launch set is traced, and labels a series.
+	library_path: Option<inputs::LibraryPathRead>,
 }
 
 /// The variable that has the preload fail a process unless Rust's `available_parallelism` would
@@ -2473,6 +2498,7 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump, cpu: usize) -> R
 		benchmarks,
 		pids,
 		loader,
+		library_path: launch.library_path_read(),
 	})
 }
 
@@ -2484,6 +2510,7 @@ fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str, cpu: usize) ->
 		benchmarks,
 		pids,
 		loader,
+		library_path,
 	} = profile(job, dir, preload, Dump::Function, cpu)?;
 	if let Some(loader) = &loader
 		&& loader.valgrind != valgrind_dir
@@ -2521,7 +2548,7 @@ fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str, cpu: usize) ->
 	// Every process of the job read what its benchmarks depend on, a shell's as a program's.
 	let pids: Vec<&str> = pids.iter().map(String::as_str).collect();
 	let mut trace = inputs::Trace::read(dir, &pids, label)?;
-	trace.linked_library_path();
+	trace.linked_library_path(library_path.as_ref());
 	for found in &mut measured {
 		found.inputs = trace.clone();
 	}
@@ -2767,6 +2794,7 @@ mod tests {
 	fn links_the_build_s_library_directories_at_one_length() {
 		let root = std::env::temp_dir().join(format!("swole-launch-libraries-{}", std::process::id()));
 		let mut paths = Vec::new();
+		let mut series = Vec::new();
 		for target in ["t", "a/much/longer/target/directory"] {
 			let profile = root.join(target).join("release");
 			let out = profile.join("build/a-0123/out");
@@ -2796,6 +2824,23 @@ mod tests {
 					profile.display()
 				)
 			);
+			assert_eq!(
+				launch.library_path_read().unwrap().traced,
+				inputs::traced_hash(value.as_bytes())
+			);
+			// A read labels its series by the entries the caller gave, not by where the build is.
+			for user in ["/usr/lib", "/opt/sdk/lib"] {
+				let mut command = Command::new("true");
+				command.env(LIBRARY_PATH, format!("{}:{user}", out.display()));
+				series.push((
+					user,
+					Launch::new(&command, &owned)
+						.unwrap()
+						.library_path_read()
+						.unwrap()
+						.series,
+				));
+			}
 			let entries: Vec<_> = value.split([':', ';']).map(PathBuf::from).collect();
 			// The loader finds what the directory holds, and nothing where it held nothing.
 			assert_eq!(std::fs::read(entries[0].join("liba.so")).unwrap(), b"a");
@@ -2808,6 +2853,9 @@ mod tests {
 			assert!(out.join("liba.so").exists());
 		}
 		assert_eq!(paths[0], paths[1]);
+		assert_eq!(series[0], series[2]);
+		assert_eq!(series[1], series[3]);
+		assert_ne!(series[0].1, series[1].1);
 		std::fs::remove_dir_all(&root).unwrap();
 	}
 

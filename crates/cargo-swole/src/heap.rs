@@ -342,8 +342,8 @@ fn once(
 		.padded
 		.then(|| inputs::Trace::read(dir, &[&pid], &job.label))
 		.transpose()?;
-	if let Some(trace) = trace.as_mut().filter(|_| pass.valgrind) {
-		trace.linked_library_path();
+	if let Some(trace) = &mut trace {
+		trace.linked_library_path(launch.as_ref().and_then(crate::Launch::library_path_read).as_ref());
 	}
 	Ok((record, trace))
 }

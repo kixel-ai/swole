@@ -2559,8 +2559,10 @@ thread_local! {
 }
 
 /// This thread's TLS, which the loader placed after its own allocations, and the heap after a
-/// `dlopen` that searched every entry for a library no entry has.
+/// `dlopen` that searched every entry for a library no entry has. It reads the loader's search
+/// path too, which labels its series.
 fn placed() -> (usize, usize) {
+	assert!(std::env::var_os("LD_LIBRARY_PATH").is_some());
 	let tls = SLOT.with(|slot| slot.as_ptr() as usize);
 	assert!(open(c"libswole-absent.so").is_null());
 	(tls, Box::into_raw(Box::new(0u64)) as usize)
@@ -2617,9 +2619,16 @@ fn main() {
 	// Each entry hundreds of bytes longer, which moves the loader's allocations past an alignment.
 	let long = vec!["x".repeat(200); 4].join("/");
 	let mut counts = Vec::new();
-	for target in ["t", &long] {
+	// The third run adds an entry of the caller's own, which the benchmark's read of the search
+	// path labels a series of its own, wherever the build is.
+	for (target, caller) in [("t", None), (long.as_str(), None), ("t", Some("/opt/swole-sdk/lib"))] {
 		let metrics = dir.join("metrics.json");
-		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		match caller {
+			Some(caller) => command.env("LD_LIBRARY_PATH", caller),
+			None => command.env_remove("LD_LIBRARY_PATH"),
+		};
+		let out = command
 			.args(["sim", "--no-cache", "--out", metrics.to_str().unwrap()])
 			.current_dir(&dir)
 			.env("CARGO_TARGET_DIR", dir.join(target))
@@ -2641,6 +2650,13 @@ fn main() {
 		counts.push(metrics);
 	}
 	assert_eq!(counts[0], counts[1]);
+	let labels = |metrics: &serde_json::Value| metrics.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+	assert!(
+		labels(&counts[0]).iter().all(|label| label.contains(" env ")),
+		"{}",
+		counts[0]
+	);
+	assert_ne!(labels(&counts[0]), labels(&counts[2]));
 }
 
 /// Every mode builds the benchmarks the same way, and the build records the workspace as
