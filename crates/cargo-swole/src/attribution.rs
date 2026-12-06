@@ -215,7 +215,7 @@ impl Label for Site {
 	}
 }
 
-/// A cost a function's row reports: sim's exact counts, or bench's sampled cycles a call.
+/// A cost a function's row reports: sim's exact counts, or bench's sampled cost per call.
 pub trait Cost: Copy + PartialOrd + std::iter::Sum + std::ops::Add<Output = Self> {
 	/// How far apart `self` and `other` are.
 	fn gap(self, other: Self) -> Self;

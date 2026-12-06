@@ -40,6 +40,9 @@ pub(crate) struct Request {
 	pub(crate) root: PathBuf,
 	vars: serde_json::Map<String, Value>,
 	env: BTreeMap<String, Value>,
+	/// The caller's `RUST_LOG`, which its tests inherit; `None` when Cargo's `[env]` sets it,
+	/// which `env` then keys.
+	log: Option<Option<String>>,
 }
 
 /// A test binary a recorded build made, with its tests, as a batch's key names it.
@@ -88,8 +91,13 @@ fn builds(name: &str) -> bool {
 		"NIX_NO_",
 		"NIX_IGNORE",
 	];
-	// Secrets never move a build, and are never keyed, even as a digest.
-	if name.ends_with("_TOKEN") || name.ends_with("_SECRET") || name.contains("PASSWORD") {
+	// Secrets never move a build, and are never keyed, even as a digest. Only a test reads the
+	// diagnostics variables, unless a build script says it reruns on them, which keys them.
+	if matches!(name, "RUST_BACKTRACE" | "RUST_LOG")
+		|| name.ends_with("_TOKEN")
+		|| name.ends_with("_SECRET")
+		|| name.contains("PASSWORD")
+	{
 		return false;
 	}
 	NAMES.contains(&name) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
@@ -243,7 +251,13 @@ impl Request {
 			)
 			.map(|(name, value)| (name, Value::from(variable(&roots, value))))
 			.collect();
-		Ok(Some(Self { root, vars, env }))
+		let log = (!configured.contains("RUST_LOG")).then(|| caller.get("RUST_LOG").cloned());
+		Ok(Some(Self { root, vars, env, log }))
+	}
+
+	/// The caller's `RUST_LOG` each test inherits, set or not, unless Cargo's `[env]` sets it.
+	pub(crate) fn log(&self) -> Option<Option<&str>> {
+		self.log.as_ref().map(Option::as_deref)
 	}
 
 	fn key(&self, cache: &Cache, package: &str) -> Key {
@@ -810,6 +824,8 @@ mod tests {
 			root: root.clone(),
 			vars: Default::default(),
 			env: BTreeMap::new(),
+
+			log: Some(None),
 		};
 		let output = root.join("output");
 		let mut built = Built::default();
@@ -843,6 +859,8 @@ mod tests {
 			"CARGO_REGISTRY_TOKEN",
 			"TERM",
 			"MBX_REMOTE_URL",
+			"RUST_BACKTRACE",
+			"RUST_LOG",
 		] {
 			assert!(!builds(name), "{name}");
 		}
@@ -883,6 +901,8 @@ mod tests {
 			root: root.clone(),
 			vars: Default::default(),
 			env: Default::default(),
+
+			log: Some(None),
 		};
 		let manifest = root.join("app/Cargo.toml");
 		let mut built = Built::default();
