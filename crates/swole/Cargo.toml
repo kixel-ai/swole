@@ -32,5 +32,15 @@ harness = false
 name = "recorded"
 harness = false
 
+# Setups that read the CPU's clock and randomness instructions, which sim emulates.
+[[bench]]
+name = "hardware"
+harness = false
+
+# Measured calls that read them, which sim refuses.
+[[bench]]
+name = "hardware_measured"
+harness = false
+
 [lints]
 workspace = true

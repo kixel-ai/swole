@@ -260,7 +260,10 @@ fn once(
 	}
 	let launch = pass
 		.valgrind
-		.then(|| crate::Launch::new(&command))
+		.then(|| {
+			let patches = crate::patches(job, &mut command)?;
+			crate::Launch::new(&command, &patches)
+		})
 		.transpose()
 		.map_err(|err| format!("{}: {err}", job.label))?;
 	let command = match &launch {

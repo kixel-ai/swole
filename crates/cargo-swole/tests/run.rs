@@ -1153,6 +1153,94 @@ fn fails_on_a_timer_armed_at_an_absolute_time() {
 	);
 }
 
+/// Each benchmark's instructions and estimated cycles in a `--report`.
+fn counted(report: &Path) -> Vec<(String, f64, f64)> {
+	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(report).unwrap()).unwrap();
+	let benchmarks = report["benchmarks"].as_object().unwrap();
+	benchmarks
+		.iter()
+		.map(|(name, side)| {
+			let head = &side["head"];
+			let value = |measure: &str| {
+				head[measure]["value"]
+					.as_f64()
+					.unwrap_or_else(|| panic!("{name}: {head}"))
+			};
+			(name.clone(), value("instructions"), value("estimated cycles"))
+		})
+		.collect()
+}
+
+/// The harness's `hardware` target spins as many times as its setup's `rdtsc`, `rdtscp`, `rdrand`,
+/// and `rdseed` say, and fails unless its own `SIGILL` handler gets the `ud2` it runs, so its counts
+/// repeat only when sim patches those instructions, emulates them, and forwards every other `SIGILL`;
+/// its jobs patch at once on the second run, where a staged binary held open for writing would fail
+/// with `ETXTBSY`.
+#[test]
+fn repeats_counts_whose_setup_reads_the_cpus_clock_and_randomness() {
+	let dir = scratch("hardware");
+	let run = |jobs: &str| {
+		let report = dir.join(format!("jobs-{jobs}.json"));
+		let out = target(
+			"hardware",
+			&["sim", "--jobs", jobs, "--report", report.to_str().unwrap()],
+		)
+		.output()
+		.unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		counted(&report)
+	};
+	let first = run("1");
+	assert_eq!(first.len(), 4, "{first:?}");
+	assert_eq!(first, run("4"));
+	// The patches went into a copy: the executable Cargo built still reads the CPU itself.
+	let deps = common::tmpdir().join("harness-target/release/deps");
+	let built: Vec<_> = std::fs::read_dir(&deps)
+		.unwrap()
+		.map(|entry| entry.unwrap().path())
+		.filter(|path| {
+			let name = path.file_name().unwrap().to_str().unwrap();
+			name.starts_with("hardware-") && path.extension().is_none()
+		})
+		.collect();
+	assert!(!built.is_empty(), "no hardware executable in {}", deps.display());
+	for exe in built {
+		let out = Command::new("objdump").arg("-d").arg(&exe).output().unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let text = String::from_utf8_lossy(&out.stdout);
+		for instruction in ["rdtsc", "rdtscp", "rdrand", "rdseed"] {
+			assert!(
+				text.lines()
+					.any(|line| line.split_whitespace().any(|word| word == instruction)),
+				"{} lost its {instruction}",
+				exe.display()
+			);
+		}
+	}
+}
+
+/// An emulated read inside a measured call would count the handler's instructions, so it fails.
+#[test]
+fn fails_on_a_cpu_clock_or_randomness_read_inside_a_measured_call() {
+	let dir = scratch("hardware-measured");
+	for (bench, instruction) in [("clock", "rdtsc"), ("random", "rdrand")] {
+		let list = dir.join(bench);
+		std::fs::write(&list, format!("crates/swole/benches/hardware_measured.rs::{bench}\n")).unwrap();
+		let out = target(
+			"hardware_measured",
+			&["sim", "--jobs", "1", "--benchmarks", list.to_str().unwrap()],
+		)
+		.output()
+		.unwrap();
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success(), "{err}");
+		assert!(
+			err.contains(&format!("{instruction} at 0x")) && err.contains("ran inside a measured call"),
+			"{err}"
+		);
+	}
+}
+
 /// Runs git in `dir` under a fixed identity, returning its stdout.
 fn git(dir: &Path, args: &[&str]) -> String {
 	let out = Command::new("git")

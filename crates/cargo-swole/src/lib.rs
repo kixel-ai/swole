@@ -65,6 +65,8 @@ mod noise;
 	allow(dead_code, reason = "elsewhere it only says the host traces nothing")
 )]
 mod offcpu;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod patch;
 #[cfg_attr(
 	not(target_os = "linux"),
 	allow(dead_code, reason = "elsewhere it only says the host has no perf counters")
@@ -100,6 +102,10 @@ use fingerprint::{Fingerprint, Native};
 
 /// The hidden argument that runs this executable as the fingerprint's CPU probe.
 const PROBE: &str = "__cpu";
+
+/// The hidden argument that runs this executable as [`write_patched`]'s child.
+#[cfg(unix)]
+const PATCH: &str = "__patch";
 
 const USAGE: &str = "\
 usage: swole quick [<base>] [options] [-- cargo bench args...]
@@ -164,6 +170,16 @@ pub fn main() -> ExitCode {
 	if args.first().map(String::as_str) == Some(PROBE) {
 		print!("{}", fingerprint::cpu());
 		return ExitCode::SUCCESS;
+	}
+	#[cfg(unix)]
+	if args.first().map(String::as_str) == Some(PATCH) {
+		return match patched(&args[1..]) {
+			Ok(()) => ExitCode::SUCCESS,
+			Err(err) => {
+				eprintln!("swole: {err}");
+				ExitCode::FAILURE
+			}
+		};
 	}
 	#[cfg(unix)]
 	if matches!(args.first().map(String::as_str), Some(test::GRANTED | test::BATCH)) {
@@ -562,13 +578,14 @@ pub(crate) struct Launch {
 impl Launch {
 	/// Only `sim` launches so, which needs Linux.
 	#[cfg(not(unix))]
-	pub(crate) fn new(_: &Command) -> Result<Self, String> {
+	pub(crate) fn new(_: &Command, _: &[(u64, Vec<u8>)]) -> Result<Self, String> {
 		Err("swole sim needs Linux with Valgrind Callgrind".to_owned())
 	}
 
-	/// Links or copies the program `command` launches, found on its `PATH` as `exec` would find it.
+	/// Links or copies the program `command` launches, found on its `PATH` as `exec` would find it,
+	/// or with `patches`, each a file offset and the bytes to write there, writes a patched copy.
 	#[cfg(unix)]
-	pub(crate) fn new(command: &Command) -> Result<Self, String> {
+	pub(crate) fn new(command: &Command, patches: &[(u64, Vec<u8>)]) -> Result<Self, String> {
 		use std::os::unix::fs::DirBuilderExt;
 		static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 		let program = executable(command)?;
@@ -594,6 +611,10 @@ impl Launch {
 				path: dir.join(name),
 				dir,
 			};
+			if !patches.is_empty() {
+				write_patched(&target, &launch.path, patches)?;
+				return Ok(launch);
+			}
 			match std::fs::hard_link(&target, &launch.path) {
 				Ok(()) => {}
 				// `/tmp` on another filesystem, or a file another user owns under
@@ -656,6 +677,68 @@ pub(crate) fn copy(from: &Path, to: &Path) -> Result<(), String> {
 	Ok(())
 }
 
+/// Writes a copy of the executable `from` at `to`, a new file, with each of `patches`' bytes at its
+/// file offset, from a child of its own, as [`copy`] does, never through a link to `from`.
+#[cfg(unix)]
+fn write_patched(from: &Path, to: &Path, patches: &[(u64, Vec<u8>)]) -> Result<(), String> {
+	let out = Command::new(perf::helper()?)
+		.arg(PATCH)
+		.arg(from)
+		.arg(to)
+		.args(patches.iter().map(|(offset, bytes)| {
+			let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+			format!("{offset}:{hex}")
+		}))
+		.stdin(std::process::Stdio::null())
+		.output()
+		.map_err(|e| format!("cannot run swole's patch helper: {e}"))?;
+	if !out.status.success() {
+		return Err(format!(
+			"cannot write {} patched from {} ({}): {}",
+			to.display(),
+			from.display(),
+			out.status,
+			String::from_utf8_lossy(&out.stderr).trim()
+		));
+	}
+	Ok(())
+}
+
+/// [`write_patched`]'s child: `args` are the source, the new file, and each `offset:hex bytes`.
+#[cfg(unix)]
+fn patched(args: &[String]) -> Result<(), String> {
+	use std::io::Write;
+	use std::os::unix::fs::OpenOptionsExt;
+	let [from, to, patches @ ..] = args else {
+		return Err(format!("usage: {PATCH} <from> <to> <offset:hex>..."));
+	};
+	let mut bytes = std::fs::read(from).map_err(|e| format!("cannot read {from}: {e}"))?;
+	for patch in patches {
+		let (offset, new) = patch
+			.split_once(':')
+			.and_then(|(offset, hex)| {
+				let new = (0..hex.len())
+					.step_by(2)
+					.map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+					.collect::<Option<Vec<u8>>>()?;
+				Some((offset.parse::<usize>().ok()?, new))
+			})
+			.filter(|(_, new)| !new.is_empty())
+			.ok_or_else(|| format!("{patch} is no offset:hex"))?;
+		bytes
+			.get_mut(offset..offset + new.len())
+			.ok_or_else(|| format!("{patch} is past the end of {from}"))?
+			.copy_from_slice(&new);
+	}
+	let mut file = std::fs::OpenOptions::new()
+		.write(true)
+		.create_new(true)
+		.mode(0o755)
+		.open(to)
+		.map_err(|e| format!("cannot create {to}: {e}"))?;
+	file.write_all(&bytes).map_err(|e| format!("cannot write {to}: {e}"))
+}
+
 /// Fails when `/tmp` is mounted `noexec`, where no executable [`Launch`] places there can run.
 #[cfg(unix)]
 fn noexec() -> Result<(), String> {
@@ -679,7 +762,7 @@ fn noexec() -> Result<(), String> {
 /// The absolute path of the executable `command` launches: its program, beside its directory
 /// when relative, or the first executable of that name on its `PATH` when a bare name.
 #[cfg(unix)]
-fn executable(command: &Command) -> Result<PathBuf, String> {
+pub(crate) fn executable(command: &Command) -> Result<PathBuf, String> {
 	use std::os::unix::fs::PermissionsExt;
 	let program = Path::new(command.get_program());
 	let cwd = match command.get_current_dir() {
@@ -2319,6 +2402,23 @@ pub(crate) fn sim_cpu() -> Result<usize, String> {
 	Err("sim pins its counts to a CPU on Linux alone".to_owned())
 }
 
+/// The sites a Valgrind run of `job` patches, each a file offset and the bytes written there, with
+/// [`patch::PATCHES`] set on `command` to name them to the preload: those of a harness benchmark,
+/// whose harness tells the preload which call it measures, so a site inside one fails the run.
+/// A program and CodSpeed's crates say no such thing, and run as they are built.
+pub(crate) fn patches(job: &Job, command: &mut Command) -> Result<Vec<(u64, Vec<u8>)>, String> {
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	if job.watched() {
+		let patch = patch::prepare(command)?;
+		if !patch.sites.is_empty() {
+			command.env(patch::PATCHES, patch.table());
+		}
+		return Ok(patch.writes());
+	}
+	let _ = (job, command);
+	Ok(Vec::new())
+}
+
 /// Runs one job under Valgrind on `cpu` alone with the library at `preload` in every process, its
 /// profiles and output in `dir`, and reads what it profiled, as finely as `detail` says.
 fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump, cpu: usize) -> Result<Profiled, String> {
@@ -2333,7 +2433,8 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump, cpu: usize) -> R
 		.env_remove(perf::COUNTERS)
 		.env_remove(perf::INHERIT)
 		.env_remove(perf::ITERATIONS);
-	let launch = Launch::new(&command).map_err(|err| format!("{label}: {err}"))?;
+	let patches = patches(job, &mut command).map_err(|err| format!("{label}: {err}"))?;
+	let launch = Launch::new(&command, &patches).map_err(|err| format!("{label}: {err}"))?;
 	let command = launch.command(&command);
 	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	let file = |name: &str| {
@@ -2663,7 +2764,7 @@ mod tests {
 			let mut searched = Command::new("bench");
 			searched.env("PATH", format!("/nonexistent:{}", dir.display()));
 			for command in [Command::new(&exe), relative, searched] {
-				let launch = Launch::new(&command).unwrap();
+				let launch = Launch::new(&command, &[]).unwrap();
 				assert!(!std::fs::symlink_metadata(&launch.path).unwrap().is_symlink());
 				assert_eq!(std::fs::read(&launch.path).unwrap(), std::fs::read(&exe).unwrap());
 				assert_eq!(launch.path.file_name().unwrap(), "bench");
@@ -2683,7 +2784,7 @@ mod tests {
 		);
 		let link = short.join("linked");
 		std::os::unix::fs::symlink("bench", &link).unwrap();
-		let launch = Launch::new(&Command::new(&link)).unwrap();
+		let launch = Launch::new(&Command::new(&link), &[]).unwrap();
 		assert_eq!(launch.path.file_name().unwrap(), "linked");
 		assert!(!std::fs::symlink_metadata(&launch.path).unwrap().is_symlink());
 		assert_eq!(
@@ -2693,7 +2794,7 @@ mod tests {
 		drop(launch);
 		let mut missing = Command::new("bench");
 		missing.env("PATH", "/nonexistent");
-		assert!(Launch::new(&missing).is_err());
+		assert!(Launch::new(&missing, &[]).is_err());
 		std::fs::remove_dir_all(&root).unwrap();
 	}
 
@@ -2715,7 +2816,7 @@ mod tests {
 				scope.spawn(|| {
 					for _ in 0..200 {
 						for command in &commands {
-							let launch = Launch::new(command).unwrap();
+							let launch = Launch::new(command, &[]).unwrap();
 							let original = std::fs::canonicalize(executable(command).unwrap()).unwrap();
 							assert_eq!(std::fs::read(&launch.path).unwrap(), std::fs::read(&original).unwrap());
 							assert!(launch.command(command).status().unwrap().success());

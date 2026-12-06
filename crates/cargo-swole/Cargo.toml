@@ -26,6 +26,11 @@ path = "src/bin/cargo-swole.rs"
 landlock = "0.4.8"
 libc = { workspace = true }
 
+# What `sim` decodes a benchmark's code and unwind entries with, to find the instructions it patches.
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+gimli = { version = "0.34.0", default-features = false, features = ["read", "std"] }
+iced-x86 = { version = "1.22.0", default-features = false, features = ["decoder", "std"] }
+
 # What `swole test`'s cache needs, which only Unix hosts build.
 [target.'cfg(unix)'.dependencies]
 blake3 = "1.8.9"

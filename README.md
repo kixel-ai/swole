@@ -243,6 +243,20 @@ environment drops `LD_PRELOAD`. A process that reaches the kernel without glibc,
 runtime does, reads the host's randomness and clock for what it does so. Load still decides
 whether a real timeout or I/O comes first, so a benchmark that races them can still move.
 
+Code can also read the CPU's own clock and randomness, with `rdtsc`, `rdtscp`, `rdrand`, and
+`rdseed`, which Valgrind runs on the host, as aws-lc's entropy sources do in a setup that builds
+a TLS config. So before `sim` runs a harness benchmark under Valgrind, it finds each of those
+instructions in the executable, decoding each function from its symbol or unwind entry, and
+runs a copy, never the one Cargo built, with `ud2` over each. The preload answers the `SIGILL`
+each raises as setup reads it, from a counter that steps 1 to 4096 ticks a read and a fixed-seed
+stream, and hands every other `SIGILL` to the process's own handler. One that a measured call
+reaches fails the run, naming the instruction and its address, since the handler's own
+instructions would enter the count. A library the executable loads that holds one fails the
+run too, but for the dynamic loader's startup timer, which only `LD_DEBUG=statistics` prints,
+and glibc's mutexes' back-off from a lock another thread holds. A `--program`, and a
+target of CodSpeed's crates, which say nothing of which call they measure, run as built:
+their counts are sampled (`~`) already, never exact.
+
 ## Paths and the environment
 
 The same binary counts differently when its process starts with a longer path or a larger
