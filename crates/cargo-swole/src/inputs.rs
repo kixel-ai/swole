@@ -255,14 +255,16 @@ impl Opened {
 
 /// Whether a variable is one swole's harness, its launch, or Cargo's sets for the process or its
 /// build, describing the run or the checkout rather than the host: `CARGO_MANIFEST_DIR` and
-/// `OUT_DIR` name where the checkout is, which no series may, and `LD_PRELOAD` names swole's own
-/// library, whose hash the fingerprint already holds.
+/// `OUT_DIR` name where the checkout is, which no series may, `LD_PRELOAD` names swole's own
+/// library, whose hash the fingerprint already holds, and `LD_LIBRARY_PATH` names Cargo's
+/// directories, through a `sim` launch's links to them.
 pub(crate) fn launched(name: &str) -> bool {
 	["SWOLE_", "CODSPEED_", "CARGO_"]
 		.iter()
 		.any(|prefix| name.starts_with(prefix))
 		|| name == "OUT_DIR"
 		|| name == "LD_PRELOAD"
+		|| name == "LD_LIBRARY_PATH"
 }
 
 /// Whether Cargo gives each build script a variable, at a value of its own rather than the

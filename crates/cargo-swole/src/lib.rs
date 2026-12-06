@@ -632,38 +632,45 @@ impl Launch {
 
 	/// `paths`, with each entry under a directory `owned` replaced by a link to it at
 	/// `.lib/<index>` in the launch's directory, its index padded to the width of the last one's,
-	/// so every such entry is as long wherever the build is.
+	/// so every such entry is as long wherever the build is. Split as glibc splits it, on `:` and
+	/// `;`, each separator kept; an entry naming a token the loader expands, such as `$LIB`, stays.
 	#[cfg(unix)]
 	fn link_libraries(&self, paths: &OsStr, owned: &BTreeMap<PathBuf, String>) -> Result<OsString, String> {
+		use std::os::unix::ffi::{OsStrExt, OsStringExt};
 		use std::os::unix::fs::DirBuilderExt;
 		let links = self.dir.join(".lib");
-		let entries: Vec<PathBuf> = std::env::split_paths(paths).collect();
+		let bytes = paths.as_bytes();
+		let entries: Vec<&[u8]> = bytes.split(|byte| matches!(byte, b':' | b';')).collect();
 		let width = entries.len().saturating_sub(1).to_string().len();
-		let mut linked = Vec::with_capacity(entries.len());
-		for (i, entry) in entries.into_iter().enumerate() {
+		let mut linked = Vec::with_capacity(bytes.len());
+		let mut separators = bytes.iter().filter(|byte| matches!(byte, b':' | b';'));
+		for (i, raw) in entries.into_iter().enumerate() {
+			let entry = Path::new(OsStr::from_bytes(raw));
 			// An entry may reach the build through a link, or a `..` past one.
 			let real = entry.canonicalize().ok();
 			let ours = entry.is_absolute()
+				&& !raw.contains(&b'$')
 				&& owned
 					.keys()
 					.any(|root| entry.starts_with(root) || real.as_ref().is_some_and(|real| real.starts_with(root)));
-			if !ours {
-				linked.push(entry);
-				continue;
+			if ours {
+				if !links.exists() {
+					std::fs::DirBuilder::new()
+						.mode(0o700)
+						.create(&links)
+						.map_err(|e| format!("cannot create {}: {e}", links.display()))?;
+				}
+				let link = links.join(format!("{i:0width$}"));
+				// The entry as given, which the kernel resolves as the loader would have.
+				std::os::unix::fs::symlink(entry, &link)
+					.map_err(|e| format!("cannot link {} to {}: {e}", link.display(), entry.display()))?;
+				linked.extend_from_slice(link.as_os_str().as_bytes());
+			} else {
+				linked.extend_from_slice(raw);
 			}
-			if !links.exists() {
-				std::fs::DirBuilder::new()
-					.mode(0o700)
-					.create(&links)
-					.map_err(|e| format!("cannot create {}: {e}", links.display()))?;
-			}
-			let link = links.join(format!("{i:0width$}"));
-			// The entry as given, which the kernel resolves as the loader would have.
-			std::os::unix::fs::symlink(&entry, &link)
-				.map_err(|e| format!("cannot link {} to {}: {e}", link.display(), entry.display()))?;
-			linked.push(link);
+			linked.extend(separators.next());
 		}
-		std::env::join_paths(linked).map_err(|e| format!("cannot join the loader's search path: {e}"))
+		Ok(OsString::from_vec(linked))
 	}
 
 	/// `command`, launched through the link or copy, and the loader's search path through its
@@ -2769,18 +2776,28 @@ mod tests {
 			let missing = profile.join("missing");
 			command.env(
 				LIBRARY_PATH,
-				std::env::join_paths([out.as_path(), Path::new("/usr/lib"), &missing, &profile.join("deps")]).unwrap(),
+				format!(
+					"{}:/usr/lib:{};{}:{}/$LIB",
+					out.display(),
+					missing.display(),
+					profile.join("deps").display(),
+					profile.display()
+				),
 			);
 			let launch = Launch::new(&command, &owned).unwrap();
 			let launched = launched(&launch.command(&command));
-			let entries: Vec<_> = std::env::split_paths(&launched[OsStr::new(LIBRARY_PATH)]).collect();
-			assert_eq!(entries[0], launch.dir.join(".lib/0"));
-			assert_eq!(entries[1], Path::new("/usr/lib"));
-			assert_eq!(entries[2], launch.dir.join(".lib/2"));
+			let value = launched[OsStr::new(LIBRARY_PATH)].to_str().unwrap();
+			let dir = launch.dir.display();
+			assert_eq!(
+				value,
+				format!("{dir}/.lib/0:/usr/lib:{dir}/.lib/2;{dir}/.lib/3:{}/$LIB", profile.display())
+			);
+			let entries: Vec<_> = value.split([':', ';']).map(PathBuf::from).collect();
 			// The loader finds what the directory holds, and nothing where it held nothing.
 			assert_eq!(std::fs::read(entries[0].join("liba.so")).unwrap(), b"a");
 			assert!(!entries[2].exists());
-			paths.push(launched[OsStr::new(LIBRARY_PATH)].len());
+			// All but the token-bearing entry, which names the profile's path as given.
+			paths.push(value.len() - profile.as_os_str().len());
 			let dir = launch.dir.clone();
 			drop(launch);
 			assert!(!dir.exists());
