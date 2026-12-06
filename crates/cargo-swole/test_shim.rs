@@ -41,7 +41,12 @@ fn fatal(line: &[u8]) -> ! {
 }
 
 static WARP: AtomicBool = AtomicBool::new(false);
-static STEP: AtomicU64 = AtomicU64::new(0);
+/// The clock's and the scheduler's draws advance separate counters, so how often threads contend
+/// on a lock never changes the steps the clock takes.
+static TICK_STEP: AtomicU64 = AtomicU64::new(0);
+static PERTURB_STEP: AtomicU64 = AtomicU64::new(0);
+/// Keeps the scheduler's draws from repeating the clock's under one seed.
+const PERTURB_SALT: u64 = 0xd1b5_4a32_d192_ed03;
 
 fn decimal(bytes: &[u8]) -> Option<u64> {
 	if bytes.is_empty() {
@@ -88,7 +93,8 @@ extern "C" fn init() {
 		super::DRAWN.store(seed, Relaxed);
 	}
 	if let Some(seed) = seed(c"SWOLE_TEST_WARP") {
-		STEP.store(seed, Relaxed);
+		TICK_STEP.store(seed, Relaxed);
+		PERTURB_STEP.store(seed ^ PERTURB_SALT, Relaxed);
 		WARP.store(true, Relaxed);
 	}
 	// Checked now, so a process that lost the trace fails even if it never reads a path.
@@ -99,8 +105,8 @@ extern "C" fn init() {
 #[unsafe(link_section = ".init_array")]
 static INIT: extern "C" fn() = init;
 
-fn draw() -> u64 {
-	let mut z = STEP.fetch_add(0x9e37_79b9_7f4a_7c15, Relaxed);
+fn draw(step: &AtomicU64) -> u64 {
+	let mut z = step.fetch_add(0x9e37_79b9_7f4a_7c15, Relaxed);
 	z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
 	z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
 	z ^ (z >> 31)
@@ -108,14 +114,14 @@ fn draw() -> u64 {
 
 pub(super) fn tick() -> u64 {
 	if WARP.load(Relaxed) {
-		1 + draw() % (2 * TICK)
+		1 + draw(&TICK_STEP) % (2 * TICK)
 	} else {
 		TICK
 	}
 }
 
 pub(super) fn perturb() {
-	if WARP.load(Relaxed) && draw() & 3 == 0 {
+	if WARP.load(Relaxed) && draw(&PERTURB_STEP) & 3 == 0 {
 		unsafe { sched_yield() };
 	}
 }
