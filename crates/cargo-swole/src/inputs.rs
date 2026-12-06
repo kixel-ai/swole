@@ -921,7 +921,7 @@ impl Env {
 pub struct Units {
 	/// Each unit's dep-info, rustc's `.d` beside its first output, with its package.
 	deps: BTreeSet<(String, PathBuf)>,
-	/// Each build script's output, Cargo's `output` beside its `OUT_DIR`.
+	/// Each build script's `OUT_DIR`, beside its stdout log.
 	scripts: BTreeSet<PathBuf>,
 	/// The variables each package's build script set for its units (`cargo::rustc-env`), which
 	/// are the build's own, such as a path under its `OUT_DIR`.
@@ -929,8 +929,7 @@ pub struct Units {
 	/// Each output Cargo copied up out of rustc's directory, with its package, as it reports a
 	/// binary or a dynamic library, found among `dirs` once the build is done.
 	copied: BTreeSet<(String, PathBuf)>,
-	/// Each directory rustc wrote a unit to, under Cargo's build directory, wherever that is.
-	dirs: BTreeSet<PathBuf>,
+	artifacts: ArtifactDirs,
 	/// Each package's directory, where `CARGO_MANIFEST_DIR` points a benchmark at its fixtures:
 	/// a path dependency beside the workspace, or a registry or git source under Cargo's home.
 	packages: BTreeMap<PathBuf, String>,
@@ -942,13 +941,7 @@ impl Units {
 		let package = message["package_id"].as_str().unwrap_or_default().to_owned();
 		match message["reason"].as_str() {
 			Some("compiler-artifact") => {
-				let filenames = message["filenames"]
-					.as_array()
-					.ok_or("cargo reported an artifact without filenames")?;
-				let first = filenames
-					.first()
-					.and_then(Value::as_str)
-					.ok_or("cargo reported an artifact without filenames")?;
+				let artifact = self.artifacts.note(message)?;
 				if let Some(dir) = message["manifest_path"]
 					.as_str()
 					.and_then(|path| Path::new(path).parent())
@@ -974,34 +967,16 @@ impl Units {
 					};
 					self.packages.insert(dir.to_owned(), format!("package/{label}"));
 				}
-				for name in filenames.iter().filter_map(Value::as_str) {
-					if let Some(dir) = Path::new(name).parent()
-						&& dir.file_name().is_some_and(|dir| dir == "deps")
-					{
-						self.dirs.insert(dir.to_owned());
-					}
-				}
-				let first = Path::new(first);
-				let rustcs = first
-					.parent()
-					.and_then(Path::file_name)
-					.is_some_and(|dir| dir == "deps")
-					|| first
-						.file_name()
-						.and_then(|name| name.to_str())
-						.is_some_and(|name| name.starts_with("build-script-"));
-				if rustcs {
-					self.deps.insert((package, dep_info(first)));
-				} else {
-					self.copied.insert((package, first.to_owned()));
-				}
+				match artifact {
+					Artifact::DepInfo(path) => self.deps.insert((package, path)),
+					Artifact::Copied(path) => self.copied.insert((package, path)),
+				};
 			}
 			Some("build-script-executed") => {
 				let out = message["out_dir"]
 					.as_str()
 					.ok_or("cargo reported a build script run without its OUT_DIR")?;
-				let out = Path::new(out);
-				self.scripts.insert(out.parent().unwrap_or(out).join("output"));
+				self.scripts.insert(PathBuf::from(out));
 				let set = message["env"]
 					.as_array()
 					.ok_or("cargo reported a build script run without the variables it set")?;
@@ -1013,23 +988,21 @@ impl Units {
 		Ok(())
 	}
 
-	/// The directories the build owns: those it wrote its units under, each the one above a `deps`
-	/// directory (the profile's, holding its `build` scripts' `OUT_DIR`s and `examples` too,
-	/// wherever Cargo put it), and its packages', each also as it resolves through a symlink.
+	/// The build's profiles and package directories, including their symlink targets.
 	pub fn outputs(&self) -> BTreeMap<PathBuf, String> {
-		let profiles: Vec<_> = self.dirs.iter().filter_map(|dir| dir.parent()).collect();
+		let profiles = &self.artifacts.profiles;
 		// Native and cross profiles share Cargo's output tree. Strip the shared host prefix
 		// while retaining, for example, release and aarch64-unknown-linux-gnu/release.
-		let parent = profiles.first().and_then(|p| p.parent()).and_then(|p| {
+		let parent = profiles.keys().next().and_then(|p| p.parent()).and_then(|p| {
 			p.ancestors()
-				.find(|root| profiles.iter().all(|profile| profile.starts_with(root)))
+				.find(|root| profiles.keys().all(|profile| profile.starts_with(root)))
 		});
 		let mut roots = self.packages.clone();
-		for &profile in &profiles {
-			let name = profile.file_name().map(Path::new).unwrap_or(profile);
+		for profile in profiles.keys() {
+			let name = profile.file_name().map(Path::new).unwrap_or(profile.as_path());
 			let relative = if profiles
-				.iter()
-				.any(|&other| other != profile && other.file_name() == profile.file_name())
+				.keys()
+				.any(|other| other != profile && other.file_name() == profile.file_name())
 			{
 				parent.and_then(|root| profile.strip_prefix(root).ok()).unwrap_or(name)
 			} else {
@@ -1049,9 +1022,10 @@ impl Units {
 	/// is. It comes from the profile's path as Cargo reports it, before any symlink resolves,
 	/// since a symlinked profile's `tmp` is beside the link, not beside its target.
 	pub fn scratch(&self) -> BTreeSet<PathBuf> {
-		self.dirs
-			.iter()
-			.filter_map(|dir| Some(dir.parent()?.parent()?.join("tmp")))
+		self.artifacts
+			.profiles
+			.keys()
+			.filter_map(|profile| Some(profile.parent()?.join("tmp")))
 			.collect()
 	}
 
@@ -1059,8 +1033,8 @@ impl Units {
 	/// itself, such as `CARGO_CFG_*`, `OUT_DIR`, and `TARGET`.
 	pub fn reruns(&self) -> Result<BTreeSet<String>, String> {
 		let mut names = BTreeSet::new();
-		for path in &self.scripts {
-			let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+		for out in &self.scripts {
+			let (_, text) = build_script_output(out)?;
 			for line in text.lines() {
 				// Cargo trims each line, so a name with spaces after it is the same name.
 				let line = line.trim();
@@ -1087,7 +1061,7 @@ impl Units {
 		let mut read = BTreeSet::new();
 		let mut deps = self.deps.clone();
 		for (package, output) in &self.copied {
-			deps.insert((package.clone(), dep_info(&copied_from(output, &self.dirs)?)));
+			deps.insert((package.clone(), self.artifacts.copied_dep_info(package, output)?));
 		}
 		for (package, path) in &deps {
 			let set = self.set.get(package);
@@ -1112,9 +1086,123 @@ impl Units {
 	}
 }
 
+/// Reads a build script's stdout, preferring Cargo's v2 log over a possibly stale legacy log.
+pub(crate) fn build_script_output(out: &Path) -> Result<(PathBuf, String), String> {
+	let parent = out.parent().unwrap_or(out);
+	let mut path = parent.join("run/stdout");
+	let text = std::fs::read_to_string(&path).or_else(|err| {
+		if err.kind() != std::io::ErrorKind::NotFound {
+			return Err(err);
+		}
+		path = parent.join("output");
+		std::fs::read_to_string(&path)
+	});
+	let text = text.map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+	Ok((path, text))
+}
+
+/// Cargo's build profiles, as reported by the artifacts written under them.
+#[derive(Default)]
+pub(crate) struct ArtifactDirs {
+	profiles: BTreeMap<PathBuf, BuildLayout>,
+}
+
+enum BuildLayout {
+	Legacy,
+	V2,
+}
+
+/// An artifact either names its own dep-info or needs to be followed back to rustc's output.
+pub(crate) enum Artifact {
+	DepInfo(PathBuf),
+	Copied(PathBuf),
+}
+
+impl ArtifactDirs {
+	/// Records the profiles in a `compiler-artifact` message and resolves what it names first.
+	pub(crate) fn note(&mut self, message: &Value) -> Result<Artifact, String> {
+		let filenames = message["filenames"]
+			.as_array()
+			.ok_or("cargo reported an artifact without filenames")?;
+		let first = filenames
+			.first()
+			.and_then(Value::as_str)
+			.map(Path::new)
+			.ok_or("cargo reported an artifact without filenames")?;
+		for path in filenames.iter().filter_map(Value::as_str).map(Path::new) {
+			if let Some((profile, layout)) = build_profile(path) {
+				self.profiles.insert(profile.to_owned(), layout);
+			}
+		}
+		let legacy_script = first
+			.file_name()
+			.and_then(|name| name.to_str())
+			.is_some_and(|name| name.starts_with("build-script-"));
+		if build_profile(first).is_some() || legacy_script {
+			Ok(Artifact::DepInfo(dep_info(first)))
+		} else {
+			Ok(Artifact::Copied(first.to_owned()))
+		}
+	}
+
+	/// Finds dep-info for an artifact Cargo copied out of its build directory.
+	pub(crate) fn copied_dep_info(&self, package_id: &str, output: &Path) -> Result<PathBuf, String> {
+		let mut dirs = BTreeSet::new();
+		for (profile, layout) in &self.profiles {
+			match layout {
+				BuildLayout::Legacy => {
+					dirs.insert(profile.join("deps"));
+					dirs.insert(profile.join("examples"));
+				}
+				BuildLayout::V2 => {
+					let package = cargo_package_name(package_id)
+						.ok_or_else(|| format!("cannot find the package name in Cargo's id {package_id:?}"))?;
+					let dir = profile.join("build").join(package);
+					let units = match std::fs::read_dir(&dir) {
+						Ok(units) => units,
+						Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+						Err(err) => return Err(format!("cannot read {}: {err}", dir.display())),
+					};
+					for unit in units {
+						let unit = unit.map_err(|err| format!("cannot read {}: {err}", dir.display()))?;
+						dirs.insert(unit.path().join("out"));
+					}
+				}
+			}
+		}
+		Ok(dep_info(&copied_from(output, &dirs)?))
+	}
+}
+
+/// A rustc output in `<profile>/deps` or `<profile>/build/<package>/<hash>/out`.
+fn build_profile(path: &Path) -> Option<(&Path, BuildLayout)> {
+	let dir = path.parent()?;
+	match dir.file_name()?.to_str()? {
+		"deps" => Some((dir.parent()?, BuildLayout::Legacy)),
+		"out" => {
+			let build = dir.ancestors().nth(3)?;
+			if build.file_name()? == "build" {
+				return Some((build.parent()?, BuildLayout::V2));
+			}
+			None
+		}
+		_ => None,
+	}
+}
+
+/// The name in a Cargo package spec, which uses the last URL segment when the fragment omits it.
+fn cargo_package_name(id: &str) -> Option<&str> {
+	let (url, fragment) = id.rsplit_once('#')?;
+	let name = match fragment.split_once('@') {
+		Some((name, _)) => name,
+		None => url.split('?').next()?.rsplit('/').next()?,
+	};
+	(Path::new(name).file_name()?.to_str()? == name).then_some(name)
+}
+
 /// Where rustc wrote the dep-info of the unit whose output, in its own directory, is `output`:
 /// beside it, named as it is less a library's `lib` and the extension.
-pub(crate) fn dep_info(output: &Path) -> PathBuf {
+fn dep_info(output: &Path) -> PathBuf {
 	let name = output
 		.file_name()
 		.map(|name| name.to_string_lossy())
@@ -1142,18 +1230,17 @@ pub(crate) fn dep_info(output: &Path) -> PathBuf {
 	output.with_file_name(format!("{stem}.d"))
 }
 
-/// rustc's output that Cargo copied up to `output`, from one of `dirs` or the `examples` beside
-/// it: the file it hard-links, or, where Cargo copied it across filesystems, the one file of the
+/// rustc's output that Cargo copied up to `output`, from one of `dirs`:
+/// the file it hard-links, or, where Cargo copied it across filesystems, the one file of the
 /// same bytes. rustc names it by the crate, with `_` for `-`, and a library's may carry no hash,
 /// so no name is assumed.
-pub(crate) fn copied_from(output: &Path, dirs: &BTreeSet<PathBuf>) -> Result<PathBuf, String> {
+fn copied_from(output: &Path, dirs: &BTreeSet<PathBuf>) -> Result<PathBuf, String> {
 	#[cfg(unix)]
 	use std::os::unix::fs::MetadataExt;
 	let meta = std::fs::metadata(output).map_err(|e| format!("cannot read {}: {e}", output.display()))?;
 	let mut sized = Vec::new();
-	let examples = dirs.iter().filter_map(|dir| Some(dir.parent()?.join("examples")));
-	for dir in dirs.iter().cloned().chain(examples) {
-		let Ok(entries) = std::fs::read_dir(&dir) else {
+	for dir in dirs {
+		let Ok(entries) = std::fs::read_dir(dir) else {
 			continue;
 		};
 		for entry in entries {
@@ -1854,12 +1941,38 @@ mod tests {
 	}
 
 	#[test]
+	fn reads_build_script_stdout_from_either_layout() {
+		let scratch = crate::cargo::Scratch::create().unwrap();
+		let out = scratch.0.join("out");
+		let legacy = scratch.0.join("output");
+		let v2 = scratch.0.join("run/stdout");
+		let mut units = Units::default();
+		units
+			.note(&serde_json::json!({
+				"reason": "build-script-executed",
+				"package_id": "dep",
+				"out_dir": out,
+				"env": [],
+			}))
+			.unwrap();
+		assert!(units.reruns().unwrap_err().contains(&legacy.display().to_string()));
+		std::fs::write(&legacy, "cargo:rerun-if-env-changed=LEGACY\n").unwrap();
+		assert_eq!(units.reruns().unwrap(), BTreeSet::from(["LEGACY".to_owned()]));
+		std::fs::create_dir(v2.parent().unwrap()).unwrap();
+		std::fs::write(&v2, "cargo::rerun-if-env-changed=V2\n").unwrap();
+		assert_eq!(units.reruns().unwrap(), BTreeSet::from(["V2".to_owned()]));
+		std::fs::write(&v2, [0xff]).unwrap();
+		assert!(units.reruns().unwrap_err().contains(&v2.display().to_string()));
+	}
+
+	#[test]
 	fn names_the_profile_directories_the_build_wrote_under() {
 		let mut units = Units::default();
 		for file in [
 			"/t/x/release/deps/liba-0a.rlib",
 			"/t/x/release/deps/b-0b",
-			"/ext/target/debug/deps/c-0c",
+			"/ext/target/debug/build/c/0c/out/c-0c",
+			"/ext/target/debug/build/d/0d/out/build_script_build",
 		] {
 			units
 				.note(&serde_json::json!({ "reason": "compiler-artifact", "package_id": "p", "filenames": [file] }))
@@ -1903,6 +2016,10 @@ mod tests {
 			("/t/deps/libmacro-0a.so", "/t/deps/macro-0a.d"),
 			("/t/deps/fixture-0a", "/t/deps/fixture-0a.d"),
 			(
+				"/t/release/build/foo/0a/out/build_script_build.exe",
+				"/t/release/build/foo/0a/out/build_script_build.d",
+			),
+			(
 				"/t/build/foo-0a/build-script-build.exe",
 				"/t/build/foo-0a/build_script_build-0a.d",
 			),
@@ -1928,8 +2045,11 @@ mod tests {
 		let deps = dir.join("build/deps");
 		std::fs::create_dir_all(&deps).unwrap();
 		std::fs::create_dir_all(dir.join("build/examples")).unwrap();
-		let dirs = BTreeSet::from([deps.clone()]);
-		let found = |output: &str| copied_from(&dir.join(output), &dirs).map(|path| dep_info(&path));
+		let mut artifacts = ArtifactDirs::default();
+		artifacts
+			.note(&serde_json::json!({ "filenames": [deps.join("my_tool-0a")] }))
+			.unwrap();
+		let found = |output: &str| artifacts.copied_dep_info("path+file:///tool#0.1.0", &dir.join(output));
 		// A hyphenated binary, which rustc names with `_`, beside an older build's.
 		std::fs::write(deps.join("my_tool-0a"), "new").unwrap();
 		std::fs::write(deps.join("my_tool-0b"), "old").unwrap();
@@ -1953,6 +2073,22 @@ mod tests {
 		assert!(!same_bytes(&dir.join("big-a"), &dir.join("big-b")).unwrap());
 		std::fs::write(dir.join("unlinked"), "nothing like it").unwrap();
 		assert!(found("unlinked").is_err());
+
+		// A v2 uplift never reports the unit directory that contains the original.
+		let dep = dir.join("v2/build/tool/0a/out");
+		std::fs::create_dir_all(&dep).unwrap();
+		std::fs::write(dep.join("my_tool"), "v2").unwrap();
+		std::fs::hard_link(dep.join("my_tool"), dir.join("v2/my-tool")).unwrap();
+		let mut artifacts = ArtifactDirs::default();
+		artifacts
+			.note(&serde_json::json!({ "filenames": [dir.join("v2/build/other/0b/out/libother.rlib")] }))
+			.unwrap();
+		for id in ["path+file:///tool#0.1.0", "path+file:///custom-dir#tool@0.1.0"] {
+			assert_eq!(
+				artifacts.copied_dep_info(id, &dir.join("v2/my-tool")).unwrap(),
+				dep.join("my_tool.d")
+			);
+		}
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 }
