@@ -59,7 +59,8 @@ options:
   --timeout <dur>   how long each test, and each binary's start-up, may run, as 500ms, 60s, or
                     5m (default: 60s); a test that runs a libtest harness of its own on the
                     same stdout, each of that harness's tests; a binary that is not libtest's
-                    is bounded whole
+                    is bounded whole; listing a binary's tests gets at least 30s, so a short
+                    value does not time out a slow runner before any test runs
   --jobs <n>        how many batches run at once (default: every core)
   --no-clippy       build without clippy-driver's lints
   --allow-warnings  let a build that warns run its tests
@@ -402,8 +403,6 @@ pub fn test(args: &[String]) -> Result<(), String> {
 	}
 	let options = Options::parse(args)?;
 	let started = Instant::now();
-	// What a build reads must not change after this, for its record to hold what Cargo read.
-	let since = SystemTime::now();
 	let jobs = match options.jobs {
 		Some(jobs) => jobs,
 		None => std::thread::available_parallelism()
@@ -421,6 +420,11 @@ pub fn test(args: &[String]) -> Result<(), String> {
 	}
 	let dir = Path::new(".");
 	let layout = options.caches().then(|| layout(dir, &options.cargo)).transpose()?;
+	if let Some((workspace, target)) = &layout {
+		settle(dir, &options.cargo, workspace, target);
+	}
+	// What a build reads must not change after this, for its record to hold what Cargo read.
+	let since = SystemTime::now();
 	let mut units = packages::Built::default();
 	let mut binaries = build(
 		dir,
@@ -938,21 +942,8 @@ fn artifacts(mut cargo: Command, units: &mut packages::Built) -> Result<Vec<Arti
 
 /// The root of the workspace in `dir` and its target directory, as Cargo names them.
 fn layout(dir: &Path, cargo: &[String]) -> Result<(PathBuf, PathBuf), String> {
-	let mut command = Command::new("cargo");
-	command.args(["metadata", "--no-deps", "--format-version", "1"]);
-	if let Some(path) = cargo::manifest_path(cargo) {
-		command.args(["--manifest-path", path]);
-	}
-	let out = command
-		.current_dir(dir)
-		.stderr(Stdio::inherit())
-		.output()
-		.map_err(|e| format!("cannot run cargo metadata: {e}"))?;
-	if !out.status.success() {
-		return Err(format!("cargo metadata failed ({})", out.status));
-	}
-	let metadata: Value =
-		serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata printed no JSON: {e}"))?;
+	let out = cargo::workspace(dir, cargo, &["metadata", "--no-deps", "--format-version", "1"])?;
+	let metadata: Value = serde_json::from_slice(&out).map_err(|e| format!("cargo metadata printed no JSON: {e}"))?;
 	let path = |key: &str| {
 		metadata[key]
 			.as_str()
@@ -960,6 +951,38 @@ fn layout(dir: &Path, cargo: &[String]) -> Result<(PathBuf, PathBuf), String> {
 			.ok_or(format!("cargo metadata named no {key}"))
 	};
 	Ok((path("workspace_root")?, path("target_directory")?))
+}
+
+/// Writes what Cargo writes into a fresh checkout as it builds, a missing target directory and
+/// `Cargo.lock`, before the build the record's window opens on, since those change the workspace
+/// root, which an absent input there, such as `benches`, is keyed by. A failure is left to the build
+/// to report. With `--locked` or `--frozen`, Cargo writes no lockfile, so none is resolved.
+fn settle(dir: &Path, cargo: &[String], workspace: &Path, target: &Path) {
+	let _ = std::fs::create_dir_all(target);
+	let args = || cargo.iter().take_while(|arg| *arg != "--");
+	if workspace.join("Cargo.lock").exists() || args().any(|arg| arg == "--locked" || arg == "--frozen") {
+		return;
+	}
+	// Resolves as the build does, without downloading any crate it may not build.
+	let mut command = Command::new("cargo");
+	command.arg("generate-lockfile");
+	if let Some(path) = cargo::manifest_path(cargo) {
+		command.args(["--manifest-path", path]);
+	}
+	let mut rest = args();
+	while let Some(arg) = rest.next() {
+		match arg.as_str() {
+			"--offline" | "--ignore-rust-version" => _ = command.arg(arg),
+			"--config" => _ = command.arg(arg).args(rest.next()),
+			_ if arg.starts_with("--config=") => _ = command.arg(arg),
+			_ => {}
+		}
+	}
+	let _ = command
+		.current_dir(dir)
+		.stdout(Stdio::null())
+		.stderr(Stdio::null())
+		.status();
 }
 
 /// Builds the tests of the workspace in `dir`, and returns how to launch each test binary,
@@ -1388,8 +1411,27 @@ fn quote(text: &str) -> String {
 	format!("'{}'", text.replace('\'', "'\\''"))
 }
 
+/// The least time listing a binary's tests gets: a short `--timeout` bounds each test, but a
+/// runner such as `simctl spawn` may take longer than that just to start the binary.
+const LIST_TIMEOUT_FLOOR: Duration = Duration::from_secs(30);
+
+/// How long listing a binary's tests may run under `--timeout`, still finite for a hung runner.
+fn list_budget(timeout: Duration) -> Duration {
+	timeout.max(LIST_TIMEOUT_FLOOR)
+}
+
 /// The tests `binary` lists, or its own label when libtest is not its harness.
 fn list(run: &Run, binary: &Binary, probe_shuffle: bool) -> Result<(Vec<String>, bool), String> {
+	list_within(run, binary, probe_shuffle, list_budget(run.options.timeout))
+}
+
+/// `list`, failing if the binary's listing runs past `budget`.
+fn list_within(
+	run: &Run,
+	binary: &Binary,
+	probe_shuffle: bool,
+	budget: Duration,
+) -> Result<(Vec<String>, bool), String> {
 	if !binary.libtest {
 		return Ok((vec![binary.label.clone()], false));
 	}
@@ -1401,7 +1443,7 @@ fn list(run: &Run, binary: &Binary, probe_shuffle: bool) -> Result<(Vec<String>,
 		args.extend(shuffle_args(run.options.shuffle.expect("probe has a seed")));
 	}
 	let (scratch, mut child) = run.spawn(binary, &args, false, false)?;
-	let deadline = Instant::now() + run.options.timeout;
+	let deadline = Instant::now() + budget;
 	let mut out = Vec::new();
 	let mut err = Vec::new();
 	// A runner may exit zero once terminated, which lists only part of the tests.
@@ -1432,10 +1474,10 @@ fn list(run: &Run, binary: &Binary, probe_shuffle: bool) -> Result<(Vec<String>,
 					|| line == "error: Unrecognized option: 'shuffle'"
 					|| line == "error: Unrecognized option: 'shuffle-seed'"
 			}) {
-			return list(run, binary, false);
+			return list_within(run, binary, false, budget);
 		}
 		let why = if timed_out {
-			format!("ran past {}", seconds(run.options.timeout))
+			format!("ran past {}", seconds(budget))
 		} else {
 			process::describe(status)
 		};
@@ -2638,5 +2680,67 @@ mod tests {
 		assert_eq!(seconds(Duration::from_secs(60)), "60s");
 		assert_eq!(seconds(Duration::from_millis(1500)), "1.5s");
 		assert_eq!(seconds(Duration::from_millis(1)), "0.001s");
+	}
+
+	#[test]
+	fn lists_for_at_least_the_floor() {
+		let floor = Duration::from_secs(30);
+		assert_eq!(list_budget(Duration::from_millis(200)), floor);
+		assert_eq!(list_budget(floor), floor);
+		assert_eq!(list_budget(Duration::from_secs(60)), Duration::from_secs(60));
+	}
+
+	/// A libtest binary whose runner, a shell script, first runs `script`.
+	#[cfg(unix)]
+	fn slow_binary(script: &str) -> Binary {
+		Binary {
+			label: "fx".to_owned(),
+			libtest: true,
+			shuffle: false,
+			launch: Launch::Native {
+				executable: PathBuf::from("fx"),
+				triple: String::new(),
+				manifest: PathBuf::new(),
+				local: false,
+				runner: ["sh", "-c", script, "sh"].map(OsString::from).to_vec(),
+				dir: PathBuf::from("."),
+				// The launch clears the environment, and sleep is found through PATH.
+				env: BTreeMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap())]),
+			},
+		}
+	}
+
+	#[cfg(unix)]
+	fn list_under(
+		timeout: &str,
+		binary: &Binary,
+		budget: impl Fn(Duration) -> Duration,
+	) -> Result<Vec<String>, String> {
+		let options = Options::parse(&args(&["--timeout", timeout])).unwrap();
+		let run = Run {
+			options: &options,
+			mbx: None,
+			exe: PathBuf::new(),
+			workspace: None,
+			preload: None,
+			cache: None,
+		};
+		list_within(&run, binary, false, budget(options.timeout)).map(|(tests, _)| tests)
+	}
+
+	#[test]
+	#[cfg(unix)]
+	fn lists_a_slow_runner_past_a_short_timeout() {
+		// The runner takes longer to list than --timeout gives a test.
+		let binary = slow_binary("sleep 0.5 && echo 'tests::a: test'");
+		assert_eq!(list_under("100ms", &binary, list_budget).unwrap(), ["tests::a"]);
+	}
+
+	#[test]
+	#[cfg(unix)]
+	fn fails_a_listing_that_runs_past_its_budget() {
+		let binary = slow_binary("exec sleep 30; echo 'tests::a: test'");
+		let err = list_under("100ms", &binary, |_| Duration::from_millis(300)).unwrap_err();
+		assert!(err.contains("failed listing its tests (ran past 0.3s)"), "{err}");
 	}
 }
