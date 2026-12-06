@@ -13,7 +13,8 @@
 //! workspace, its temporary directory and the host's immutable system paths, a raw directory
 //! enumeration, and a program the preload cannot follow. A file the test reached by a path the
 //! preload does not see, such as through glibc's internal opens or io_uring, is outside what any
-//! preload can observe.
+//! preload can observe. Two host probes are exempt: `/dev/sysgenid`, which a pass keys on the
+//! existence of, and a missing `lib.rs` or `main.rs` directly in a workspace ancestor.
 //!
 //! The same two steps find a build's package manifests (packages.rs), whose inputs are the files
 //! and variables a build read, and whose results name the test binaries it made.
