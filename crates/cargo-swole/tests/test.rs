@@ -1025,7 +1025,7 @@ mod diagnostics {
 			"{report}"
 		);
 
-		// The first build of a fresh workspace, whose target directory it creates, is not recorded.
+		// The first build of a fresh workspace is not recorded, since files appear in it as it builds.
 		let (passed, report) = run(&[]);
 		assert!(passed && report.contains(REPLAYED), "{report}");
 

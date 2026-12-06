@@ -43,17 +43,19 @@ filters, runs only the tests whose names contain one. Cargo's configured target 
 each binary.
 
 Native Linux batches get private loopback and IPC, a fresh writable TMPDIR and Cargo's test
-environment with ambient variables removed. Private mounts and Landlock restrict file changes to
-TMPDIR. Dynamically linked GNU x86_64 and aarch64 tests and the programs they launch inherit a
-deterministic clock and RNG. Sleeps, armed timers and expired timed waits (including background
-library waits) abort that process. Cross, configured target runners and non-Linux hosts use their own environment.
+environment with ambient variables removed, but for RUST_BACKTRACE and RUST_LOG. Private mounts
+and Landlock restrict file changes to TMPDIR. Dynamically linked GNU x86_64 and aarch64 tests
+and the programs they launch inherit a deterministic clock and RNG. Sleeps, armed timers and
+expired timed waits (including background library waits) abort that process. Cross, configured
+target runners and non-Linux hosts use their own environment.
 
 A batch that passed there is cached with the workspace files its processes read, in swole's
 cache directory and mbx's remote cache (when mbx's settings name one), and replays while those
-files hold what they held, from any checkout of the workspace. A batch whose processes read host
-files outside the workspace fails instead. A cached build is recorded with the files and
-variables it read, so a run of the same request, from any checkout, whose every package still
-reads the same and whose every batch replays skips Cargo too.
+files hold what they held, and RUST_LOG what it held, from any checkout of the workspace.
+RUST_BACKTRACE, which prints only on a failure, never misses the cache. A batch whose processes
+read host files outside the workspace fails instead. A cached build is recorded with the files
+and variables it read, so a run of the same request, from any checkout, whose every package
+still reads the same and whose every batch replays skips Cargo too.
 
 options:
   --timeout <dur>   how long each test, and each binary's start-up, may run, as 500ms, 60s, or
