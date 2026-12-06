@@ -481,11 +481,11 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	let wall_to_own = benchmark("wall_to_own");
 	std::fs::write(repo.join("selected"), format!("{work}\n{wall_to_own}\n")).unwrap();
 	let selected = ["--benchmarks", "selected"];
-	let (base_metrics, base_report, out) = run(&selected);
+	let (base_metrics, base_report, base_out) = run(&selected);
 	// On a host that samples precise cycles, a standalone run names each benchmark's hottest
 	// functions, `work`'s spin leading, inlined though it is.
-	if String::from_utf8_lossy(&out.stderr).contains("swole: sampling each benchmark with cycles:pp") {
-		let table = String::from_utf8(out.stdout).unwrap();
+	if String::from_utf8_lossy(&base_out.stderr).contains("swole: sampling each benchmark with cycles:pp") {
+		let table = String::from_utf8(base_out.stdout).unwrap();
 		let (_, hottest) = table
 			.split_once("\nHottest functions")
 			.unwrap_or_else(|| panic!("{table}"));
@@ -666,16 +666,25 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		"[build]\nrustflags = [\"--cfg\", \"audit_side\"]\n",
 	)
 	.unwrap();
-	let (head_metrics, head_report, _) = run(&selected);
+	let (head_metrics, head_report, head_out) = run(&selected);
 	assert_ne!(base_report["fingerprint"], head_report["fingerprint"]);
 	let (paired, report, out) = run(&["HEAD", selected[0], selected[1]]);
 	let table = String::from_utf8(out.stdout).unwrap();
 	assert_eq!(report["schema_version"], 1);
 	assert_eq!(report["base"], base);
-	assert_eq!(report["base_fingerprint"], base_report["fingerprint"]);
-	assert_eq!(report["base_host"], base_report["host"]);
-	assert_eq!(report["fingerprint"], head_report["fingerprint"]);
-	assert_eq!(report["host"], head_report["host"]);
+	let paired_stderr = String::from_utf8_lossy(&out.stderr);
+	assert_eq!(
+		(&report["base_fingerprint"], &report["base_host"]),
+		(&base_report["fingerprint"], &base_report["host"]),
+		"standalone base stderr:\n{}\npaired stderr:\n{paired_stderr}",
+		String::from_utf8_lossy(&base_out.stderr)
+	);
+	assert_eq!(
+		(&report["fingerprint"], &report["host"]),
+		(&head_report["fingerprint"], &head_report["host"]),
+		"standalone head stderr:\n{}\npaired stderr:\n{paired_stderr}",
+		String::from_utf8_lossy(&head_out.stderr)
+	);
 	assert!(
 		table
 			.lines()

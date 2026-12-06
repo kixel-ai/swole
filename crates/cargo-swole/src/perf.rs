@@ -5,8 +5,8 @@
 //! swole opens every counter itself, in the job's process between `fork` and `exec`, with the
 //! privileges it holds, such as a `CAP_PERFMON` it was granted, which `exec`ing an ordinary
 //! benchmark target drops: the counters stay open across `exec`, and the target only starts,
-//! stops, and reads them. The probe opens the same counters with the same privileges, so what it
-//! finds is what each job gets.
+//! stops, and reads them. The probe opens the same events with the same privileges to find which
+//! groups fit the PMU.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -264,8 +264,8 @@ impl Sampling {
 }
 
 impl Host {
-	/// Probes this host's counters for `mode`, quick's or bench's, once, as each job will open
-	/// them: on a thread pinned to the PMU's CPUs, with swole's own privileges.
+	/// Probes this host's counters for `mode`, quick's or bench's, on a thread pinned to the
+	/// PMU's CPUs and with the same privileges as a measurement.
 	pub fn probe(mode: crate::Mode) -> Result<Self, String> {
 		let pmus = match std::fs::read_dir(PMUS) {
 			Ok(entries) => {
@@ -1569,6 +1569,8 @@ const PERF_PMU_TYPE_SHIFT: u32 = 32;
 const PERF_FORMAT_TOTAL_TIME_ENABLED: u64 = 1;
 const PERF_FORMAT_TOTAL_TIME_RUNNING: u64 = 2;
 pub(crate) const DISABLED: u64 = 1 << 0;
+#[cfg(target_os = "linux")]
+const PINNED: u64 = 1 << 2;
 /// Wakes a reader by the bytes its ring holds, `wakeup_events` being their count.
 pub(crate) const WATERMARK: u64 = 1 << 14;
 /// The bytes a ring holds before it wakes its reader: a quarter of a profile's ring, which a
@@ -1704,33 +1706,43 @@ pub(crate) fn redirect(fd: &impl std::os::fd::AsRawFd, output: &impl std::os::fd
 	Ok(())
 }
 
-/// Opens `events` as one group on the calling thread, counts a loop with them, and says whether
-/// the PMU scheduled every one the whole time, or why one would not open.
+/// Checks whether the PMU can schedule a group on the calling thread.
 #[cfg(target_os = "linux")]
 fn trial(events: &[Event]) -> std::io::Result<bool> {
+	use std::fs::File;
 	use std::io::Read;
-	use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-	let mut fds: Vec<OwnedFd> = Vec::new();
+	use std::os::fd::{AsRawFd, FromRawFd};
+	let pinned = events[0].hardware;
+	let mut fds: Vec<File> = Vec::new();
 	for event in events {
 		let group = fds.first().map_or(-1, AsRawFd::as_raw_fd);
-		let fd = open(&event.attr(false), group, PERF_FLAG_FD_CLOEXEC)?;
+		let mut attr = event.attr(false);
+		// A pinned task group takes precedence over flexible CPU-wide events, which can
+		// otherwise make a group that fits the PMU look too large.
+		if fds.is_empty() && pinned {
+			attr.flags |= PINNED;
+		}
+		let fd = open(&attr, group, PERF_FLAG_FD_CLOEXEC)?;
 		// SAFETY: the kernel returned a new descriptor, which nothing else owns.
-		fds.push(unsafe { OwnedFd::from_raw_fd(fd) });
+		fds.push(unsafe { File::from_raw_fd(fd) });
 	}
 	let leader = fds[0].as_raw_fd();
 	// SAFETY: the leader is a perf event descriptor; the flag is an integer.
 	if unsafe { ioctl(leader, PERF_EVENT_IOC_ENABLE, PERF_IOC_FLAG_GROUP) } != 0 {
 		return Err(std::io::Error::last_os_error());
 	}
-	let mut sum = 0u64;
-	for i in 0..100_000u64 {
-		sum = std::hint::black_box(sum.wrapping_add(i));
-	}
 	// SAFETY: as above.
-	unsafe { ioctl(leader, PERF_EVENT_IOC_DISABLE, PERF_IOC_FLAG_GROUP) };
-	for fd in &fds {
+	if unsafe { ioctl(leader, PERF_EVENT_IOC_DISABLE, PERF_IOC_FLAG_GROUP) } != 0 {
+		return Err(std::io::Error::last_os_error());
+	}
+	for (i, mut fd) in fds.iter().enumerate() {
 		let mut bytes = [0u8; 24];
-		std::fs::File::from(fd.try_clone()?).read_exact(&mut bytes)?;
+		match fd.read(&mut bytes)? {
+			// perf_event_open(2) defines EOF on a pinned leader that could not schedule.
+			0 if i == 0 && pinned => return Ok(false),
+			n if n == bytes.len() => {}
+			_ => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+		}
 		let [_, enabled, running] =
 			std::array::from_fn(|i| u64::from_ne_bytes(bytes[i * 8..i * 8 + 8].try_into().expect("8 bytes")));
 		if running == 0 || running != enabled {
@@ -1833,6 +1845,45 @@ pub fn allowed() -> Result<Vec<usize>, String> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn probe_fits_the_same_group_beside_a_flexible_cpu_event() {
+		use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+		std::thread::spawn(|| {
+			let Ok(pmu) = Pmu::find(false) else { return };
+			let cpu = pmu.cpus[0];
+			let branches = generic(&pmu, "branches", PERF_TYPE_HARDWARE, 4, false);
+			let blocker = match traced(&branches.attr(false), cpu as i32) {
+				Ok(fd) => fd,
+				Err(err) if unsupported(&err) || matches!(err.raw_os_error(), Some(EACCES | EPERM)) => return,
+				Err(err) => panic!("cannot open a flexible CPU-wide counter: {err}"),
+			};
+			// SAFETY: the kernel returned a new descriptor, which nothing else owns.
+			let blocker = unsafe { OwnedFd::from_raw_fd(blocker) };
+			pin(&[cpu]).unwrap();
+			let group = vec![branches; MOST_SLOTS];
+			let fits = |n| match trial(&group[..n]) {
+				Ok(fits) => fits,
+				Err(err) if unsupported(&err) => false,
+				Err(err) => panic!("cannot probe {n} branch counters: {err}"),
+			};
+			let slots = (1..=MOST_SLOTS).take_while(|&n| fits(n)).count();
+			assert!(slots > 0 && slots < MOST_SLOTS, "probed {slots} branch counters");
+			// SAFETY: the kernel returned this perf descriptor, and the flag is an integer.
+			let enabled = unsafe { ioctl(blocker.as_raw_fd(), PERF_EVENT_IOC_ENABLE, 0) };
+			assert_eq!(enabled, 0, "{}", std::io::Error::last_os_error());
+			let still_fits = fits(slots);
+			drop(blocker);
+			assert!(
+				still_fits,
+				"a flexible CPU-wide event changed the fit of {slots} counters"
+			);
+		})
+		.join()
+		.unwrap();
+	}
 
 	#[test]
 	fn reads_and_writes_a_cpu_list() {
