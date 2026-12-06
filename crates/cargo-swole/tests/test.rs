@@ -1288,7 +1288,11 @@ mod embeds {
 		] {
 			let dir = scratch.join(name);
 			std::fs::create_dir_all(dir.join("src")).unwrap();
-			std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"fx\"\nedition = \"2024\"\n").unwrap();
+			std::fs::write(
+				dir.join("Cargo.toml"),
+				"[package]\nname = \"fx\"\nedition = \"2024\"\n[workspace]\n",
+			)
+			.unwrap();
 			std::fs::write(
 				dir.join("build.rs"),
 				r#"fn main() {
