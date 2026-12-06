@@ -948,7 +948,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	let findings = if paired {
 		BTreeMap::new()
 	} else {
-		findings(&times, head_details, &alloc_profiles[1], &head_timed)
+		findings(&times, head_details, &alloc_profiles[1], &head_timed, &every)
 	};
 	if let Some(sampling) = &sampling {
 		print!("{}", crate::profile::table(&profiles, pick.names(), sampling));
@@ -2287,6 +2287,8 @@ fn findings(
 	details: &BTreeMap<String, Vec<Measure>>,
 	profiles: &BTreeMap<String, crate::heap::Profile>,
 	timed: &BTreeMap<String, Vec<Measure>>,
+	// The benchmarks counted with counters every thread inherits.
+	inherited: &std::collections::BTreeSet<String>,
 ) -> BTreeMap<String, Vec<crate::diagnose::Finding>> {
 	let quadratic = crate::scaling::quadratic(timed);
 	times
@@ -2298,6 +2300,7 @@ fn findings(
 				quadratic: quadratic.get(name).map_or(&[], Vec::as_slice),
 				hot_code: None,
 				cold: false,
+				inherited: inherited.contains(name),
 			};
 			(name.clone(), crate::diagnose::findings(&single))
 		})

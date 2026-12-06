@@ -438,6 +438,9 @@ mod flag {
 	/// The reallocations that moved their block, past which a capacity reserved up front saves the
 	/// copies.
 	pub const MOVED: u64 = 16;
+	/// Major page faults per call: one every hundred calls is a steady trip to the disk, where a
+	/// run's one cold page-in, spread over its every call, is not.
+	pub const MAJOR_FAULTS: f64 = 0.01;
 	/// Minor page faults per call: steady state faults none, so one a call is memory the call maps
 	/// and unmaps, as glibc does for each allocation over 128 KiB.
 	pub const MINOR_FAULTS: f64 = 1.0;
@@ -463,6 +466,9 @@ mod flag {
 	/// a short call's first touches alone put it past every MPKI threshold. Ten thousand last-level
 	/// misses are some 640 KiB the call brings in, worth a look however cold.
 	pub const COLD_MISSES: f64 = 10_000.0;
+	/// The fewest instructions a single counted call must run for its IPC to flag: a cold call's
+	/// first touches cost some million cycles, which ten million instructions outweigh.
+	pub const COLD_INSTRUCTIONS: f64 = 10_000_000.0;
 	/// The share of a benchmark's first-level instruction misses one function must hold to name it.
 	pub const HOT_CODE: f64 = 0.5;
 	/// The impact of a finding with no threshold to be past: a fault that reads the disk, or growth
@@ -553,6 +559,9 @@ pub struct Single<'a> {
 	pub hot_code: Option<(&'a str, f64)>,
 	/// Whether its counts are of one call, as `sim` and `quick` count, rather than many warm ones.
 	pub cold: bool,
+	/// Whether counters every thread inherits counted it, which hold the kernel's work to start and
+	/// stop them.
+	pub inherited: bool,
 }
 
 /// The first of `names` among `single`'s measures, in misses per thousand instructions, that a
@@ -563,7 +572,16 @@ fn mpki<'a>(single: &Single<'a>, names: &[&str]) -> Option<&'a Measure> {
 		return Some(measure);
 	}
 	let instructions = named(single.measures, &["instructions", "instructions:u"])?;
-	(Span::of(measure).least * Span::of(instructions).least / 1000.0 >= flag::COLD_MISSES).then_some(measure)
+	// The medians' product, as the misses' own bounds are not at hand.
+	(measure.value * instructions.value / 1000.0 >= flag::COLD_MISSES).then_some(measure)
+}
+
+/// The kernel's share of `single`'s call: of its CPU time where a run timed it, whose samples split
+/// it as the kernel charged it, else of its instructions, unless inherited counters counted them,
+/// which add the kernel's own work to start and stop counting each thread.
+fn kernel<'a>(single: &Single<'a>) -> Option<&'a Measure> {
+	named(single.measures, &["kernel time share"])
+		.or_else(|| named(single.measures, &["kernel instruction share"]).filter(|_| !single.inherited))
 }
 
 /// The first of `names` among `measures`, by any unit.
@@ -641,7 +659,8 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 		per_thousand.as_ref().and_then(|rate| past(rate, flag::ALLOCS, true)),
 		&|shown| format!("the allocator takes a large share of the call ({shown}): allocate less often"),
 	));
-	if let Some(profile) = single.profile {
+	// A sampled profile is one window of several, whose shares the others may not share.
+	if let Some(profile) = single.profile.filter(|profile| !profile.sampled()) {
 		let (tiny, total) = (profile.tiny(), profile.total());
 		if total > 0 && tiny >= flag::TINY.1 {
 			let share = Measure::new(
@@ -655,29 +674,35 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 				)
 			}));
 		}
+		// The interposer counts a move on any resize that changed address, a shrink's too.
 		let moved = Measure::new("realloc moved", profile.moved() as f64, "events");
 		let growth = profile.growth();
-		out.extend(flagged("realloc-moves", past(&moved, flag::MOVED as f64, true), &|shown| {
-			format!("growing buffers copy their contents ({shown} of {growth} growths): reserve capacity up front, as Vec::with_capacity")
-		}));
+		out.extend(flagged(
+			"realloc-moves",
+			past(&moved, flag::MOVED as f64, true),
+			&|shown| {
+				format!(
+					"resized blocks move and copy their contents ({shown}, {growth} resizes grew): reserve capacity up front, as \
+				 Vec::with_capacity, and shrink less often"
+				)
+			},
+		));
 	}
 
 	// The OS and memory.
-	if let Some(major) = named(measures, &["major faults"])
-		&& Span::of(major).least > 0.0
+	// Usage covers a sample's setup beside its calls, so a fault may be either's.
+	if let Some((evidence, _)) =
+		named(measures, &["major faults"]).and_then(|major| past(major, flag::MAJOR_FAULTS, true))
 	{
 		out.push(Finding {
 			kind: "major-faults",
 			impact: flag::CATEGORICAL,
 			summary: format!(
-				"the call waits on the disk ({} {}): page in or read its input before the call",
-				major.name,
-				shown(major.value, major.unit)
+				"the call or its setup waits on the disk ({} {} a call): page in or read the input before timing",
+				evidence.measure.name,
+				shown(evidence.measure.value, evidence.measure.unit)
 			),
-			evidence: vec![Evidence {
-				measure: major.clone(),
-				threshold: Some((0.0, true)),
-			}],
+			evidence: vec![evidence],
 		});
 	}
 	out.extend(flagged(
@@ -685,7 +710,8 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 		named(measures, &["minor faults"]).and_then(|minor| past(minor, flag::MINOR_FAULTS, true)),
 		&|shown| {
 			format!(
-				"the call maps fresh memory each time ({shown} a call): glibc maps each allocation over 128 KiB, so reuse large buffers"
+				"the call or its setup maps fresh memory each time ({shown} a call): glibc maps each allocation over 128 \
+				 KiB, so reuse large buffers"
 			)
 		},
 	));
@@ -753,8 +779,7 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 	}));
 	out.extend(flagged(
 		"kernel",
-		named(measures, &["kernel instruction share", "kernel time share"])
-			.and_then(|share| past(share, flag::KERNEL, true)),
+		kernel(single).and_then(|share| past(share, flag::KERNEL, true)),
 		&|shown| format!("the kernel runs much of the call ({shown}): batch or avoid its syscalls and faults"),
 	));
 	if let Some((evidence, impact)) = named(measures, &["CPUs busy"]).and_then(|busy| past(busy, flag::BUSY, false)) {
@@ -780,7 +805,13 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 			evidence: cited,
 		});
 	}
-	if let Some((evidence, impact)) = named(measures, &["IPC:u"]).and_then(|ipc| past(ipc, flag::IPC, false)) {
+	// A cold call stalls on its first touches, which only a long one outweighs.
+	let warm = !single.cold
+		|| named(measures, &["instructions:u", "instructions"]).is_some_and(|i| i.value >= flag::COLD_INSTRUCTIONS);
+	if let Some((evidence, impact)) = named(measures, &["IPC:u"])
+		.filter(|_| warm)
+		.and_then(|ipc| past(ipc, flag::IPC, false))
+	{
 		let bucket = bound(measures);
 		let (kind, why) = match &bucket {
 			Some((kind, _)) => (*kind, format!("the core stalls, {}", kind.replace('-', " "))),
@@ -808,14 +839,26 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 			evidence: cited,
 		});
 	}
-	for &measure in single.quadratic {
+	for measure in single.quadratic {
 		out.push(Finding {
 			kind: "quadratic-scaling",
 			impact: flag::CATEGORICAL,
-			summary: format!(
-				"its {measure} grow as O(n²) with its argument: look for a nested loop or a repeated scan"
-			),
-			evidence: Vec::new(),
+			summary: format!("its {measure} fit O(n²) in its argument: look for a nested loop or a repeated scan"),
+			// The measure at this, the sweep's largest size, by the name the sweep fits it under.
+			evidence: named(
+				measures,
+				match *measure {
+					"instructions" => &["instructions", "instructions:u"],
+					"allocations" => &["alloc_count"],
+					_ => std::slice::from_ref(measure),
+				},
+			)
+			.map(|measure| Evidence {
+				measure: measure.clone(),
+				threshold: None,
+			})
+			.into_iter()
+			.collect(),
 		});
 	}
 	// Stable, so equal impacts keep the order above: the heap first, whose fixes are the most local.
@@ -1252,7 +1295,7 @@ mod tests {
 			("branch MPKI", "MPKI", 4.0, 8.0, "branch-misses"),
 			("kernel time share", "%", 10.0, 30.0, "kernel"),
 			("minor faults", "faults", 0.5, 3.0, "minor-faults"),
-			("major faults", "faults", 0.0, 0.01, "major-faults"),
+			("major faults", "faults", 0.005, 0.05, "major-faults"),
 		] {
 			assert!(kinds(&[Measure::new(name, short, unit)]).is_empty(), "{name} {short}");
 			assert_eq!(kinds(&[Measure::new(name, past, unit)]), [kind], "{name} {past}");
@@ -1292,6 +1335,15 @@ mod tests {
 		assert_eq!(cold(&call(1_000_000.0, 10.0, 20.0)), ["ll-misses", "branch-misses"]);
 		// Without instructions to count the misses by, a cold call flags none.
 		assert!(cold(&short[1..]).is_empty());
+		// Nor a low IPC, which a short cold call's first touches give it.
+		let stalled = |instructions: f64| {
+			vec![
+				Measure::new("instructions:u", instructions, "events"),
+				Measure::new("IPC:u", 0.5, "instructions/cycle"),
+			]
+		};
+		assert!(cold(&stalled(1_000_000.0)).is_empty());
+		assert_eq!(cold(&stalled(20_000_000.0)), ["low-ipc"]);
 	}
 
 	#[test]
@@ -1303,6 +1355,20 @@ mod tests {
 		assert!(kinds(&[sampled("CPUs busy", 0.5, (0.3, 0.95), "CPUs")]).is_empty());
 		assert_eq!(kinds(&[sampled("CPUs busy", 0.5, (0.3, 0.8), "CPUs")]), ["off-cpu"]);
 		assert!(kinds(&[sampled("major faults", 1.0, (0.0, 2.0), "faults")]).is_empty());
+		// The kernel's share of the time first, and of the instructions only where no inherited
+		// counter added its own work to them.
+		let shares = [
+			Measure::new("kernel instruction share", 30.0, "%"),
+			Measure::new("kernel time share", 10.0, "%"),
+		];
+		assert!(kinds(&shares).is_empty());
+		assert_eq!(kinds(&shares[..1]), ["kernel"]);
+		let inherited = findings(&Single {
+			measures: &shares[..1],
+			inherited: true,
+			..Single::default()
+		});
+		assert!(inherited.is_empty(), "{inherited:?}");
 		// The impact is the bound nearest the threshold over it.
 		let found = findings(&Single {
 			measures: &[sampled("LLC MPKI:u", 3.0, (2.0, 5.0), "MPKI")],
@@ -1356,8 +1422,19 @@ mod tests {
 		assert!(tiny[0].1.contains("150 of 160"), "{tiny:?}");
 		let moved = found([0, 0, 0, 0, 0, 0, 0, 40, 20]);
 		assert_eq!(moved[0].0, "realloc-moves");
-		assert!(moved[0].1.contains("20 of 40 growths"), "{moved:?}");
+		assert!(moved[0].1.contains("realloc moved 20, 40 resizes grew"), "{moved:?}");
 		assert!(found([0, 0, 0, 0, 0, 0, 0, 40, 16]).is_empty());
+		// One window of several says nothing of the others' shares.
+		let sampled: crate::heap::Profile =
+			serde_json::from_value(serde_json::json!({ "counts": [100, 50, 10, 0, 0, 0, 0, 40, 20], "sampled": true }))
+				.unwrap();
+		assert!(
+			findings(&Single {
+				profile: Some(&sampled),
+				..Single::default()
+			})
+			.is_empty()
+		);
 	}
 
 	#[test]

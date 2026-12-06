@@ -839,6 +839,7 @@ impl Counts {
 					quadratic: quadratic.get(name).map_or(&[], Vec::as_slice),
 					hot_code,
 					cold: true,
+					inherited: self.threaded.contains(name),
 				};
 				(name.clone(), diagnose::findings(&single))
 			})

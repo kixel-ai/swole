@@ -1210,22 +1210,23 @@ is past: its least above a threshold, its most below one.
 |---|---|
 | `alloc-churn` | `alloc_churn`, `alloc_bytes` over `peak_live_bytes`, above 10 |
 | `alloc-count` | above 1 allocation per 1000 instructions |
-| `tiny-allocs` | above 50% of 100 or more allocations at 64 bytes or fewer, from `alloc_profile` |
-| `realloc-moves` | above 16 `realloc` calls that moved their block |
-| `major-faults` | any major fault, always `high` |
+| `tiny-allocs` | above 50% of 100 or more allocations at 64 bytes or fewer, from an exact `alloc_profile` |
+| `realloc-moves` | above 16 resizes that moved their block, from an exact `alloc_profile` |
+| `major-faults` | above 0.01 major faults a call, always `high` |
 | `minor-faults` | above 1 minor fault a call, as glibc's `mmap` of each allocation over 128 KiB takes |
 | `dtlb-misses`, `itlb-misses` | `dTLB MPKI:u` or `iTLB MPKI:u` above 1 |
 | `ll-misses`, `l1d-misses`, `l1i-misses` | last-level MPKI above 1, L1 data above 20, L1 instruction above 5 |
 | `hot-code-bloat` | under `sim`, `l1i-misses` with one function holding half or more of the I1 misses, which it names |
 | `branch-misses` | a branch miss rate above 5%, or branch MPKI above 5 |
-| `kernel` | the kernel's share of the instructions or CPU time above 20% |
+| `kernel` | the kernel's share of the CPU time, or where no run timed it, of the instructions, unless inherited counters counted them, above 20% |
 | `off-cpu` | `CPUs busy` below 0.9, as `lock-contention`, `futex-wait`, `blocked`, or `runnable` where a trace names the wait |
 | `low-ipc` | `IPC:u` below 1, as the dominant top-down share where the PMU counts one: `memory-bound`, `core-bound`, `backend-bound`, `branch-mispredicts`, `machine-clears`, `bad-speculation`, `fetch-latency`, `fetch-bandwidth`, or `frontend-bound` |
 | `quadratic-scaling` | a sweep fit as `O(n²)`, on its largest size, always `high` |
 
 `sim` and `quick` count one call after one warm-up, whose cold caches and predictors put a short
 call past every MPKI threshold, so there an MPKI or branch miss rate flags only once the call took
-10,000 misses or more. A call's `retained_bytes` flags nothing: the harness drops a returned value
+10,000 misses or more, and a low IPC only once it ran 10,000,000 instructions. A fault's count
+covers a sample's setup beside its calls, so its finding names either. A call's `retained_bytes` flags nothing: the harness drops a returned value
 after the call, and a dropped input frees memory, so only growth across calls would show a leak.
 A comparison names causes instead, and writes no `findings`.
 

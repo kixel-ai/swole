@@ -89,6 +89,11 @@ impl Profile {
 		})
 	}
 
+	/// Whether the profile is one window of several, its call beside another thread.
+	pub fn sampled(&self) -> bool {
+		self.sampled
+	}
+
 	/// The allocations of 64 bytes or fewer: the histogram's first two buckets.
 	pub fn tiny(&self) -> u64 {
 		self.counts[0] + self.counts[1]
