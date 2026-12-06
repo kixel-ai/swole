@@ -2193,6 +2193,91 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 }
 
 #[test]
+fn discovers_benchmarks_and_dependency_build_inputs_in_both_cargo_layouts() {
+	use std::io::Write;
+
+	let dir = scratch("cargo-layout");
+	let repo = dir.join("repo");
+	package(&repo, "app", "fixture", &[]);
+	std::fs::write(
+		repo.join("Cargo.toml"),
+		"[workspace]\nmembers = [\"app\", \"dep\"]\nresolver = \"3\"\n",
+	)
+	.unwrap();
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::OpenOptions::new()
+		.append(true)
+		.open(repo.join("app/Cargo.toml"))
+		.unwrap()
+		.write_all(b"\n[dependencies]\nlayout-dep = { path = \"../dep\" }\n")
+		.unwrap();
+	std::fs::create_dir_all(repo.join("dep/src")).unwrap();
+	std::fs::write(
+		repo.join("dep/Cargo.toml"),
+		"[package]\nname = \"layout-dep\"\nedition = \"2024\"\n",
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("dep/build.rs"),
+		"fn main() { println!(\"cargo::rerun-if-env-changed=LAYOUT_SCRIPT\"); }\n",
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("dep/src/lib.rs"),
+		"pub const BUILT: &str = env!(\"LAYOUT_RUSTC\");\n",
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("app/benches/fixture.rs"),
+		"#[swole::bench]\nfn spin() -> usize { std::hint::black_box(layout_dep::BUILT).len() }\n\
+		 fn main() { swole::main(); }\n",
+	)
+	.unwrap();
+	let rustc = Command::new("rustc").arg("-vV").output().unwrap();
+	let version = String::from_utf8(rustc.stdout).unwrap();
+	let host = version.lines().find_map(|line| line.strip_prefix("host: ")).unwrap();
+	let report = dir.join("report.json");
+	for layout in ["false", "true"] {
+		let target = dir.join(layout);
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(["sim", "--no-cache", "--report"])
+			.arg(&report)
+			.args(["--", "--package", "app", "--bench", "fixture", "--target", host])
+			.current_dir(&repo)
+			.env("CARGO_TARGET_DIR", &target)
+			.env("CARGO_NET_OFFLINE", "true")
+			// Enable Cargo 1.98's unstable layout switch in this build alone.
+			.env("__CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS", "nightly")
+			.env("CARGO_UNSTABLE_BUILD_DIR_NEW_LAYOUT", layout)
+			.env("LAYOUT_SCRIPT", "script")
+			.env("LAYOUT_RUSTC", "rustc")
+			.output()
+			.unwrap();
+		assert!(
+			out.status.success(),
+			"{layout}: {}",
+			String::from_utf8_lossy(&out.stderr)
+		);
+		assert_eq!(
+			target.join(host).join("release/build/layout-dep").is_dir(),
+			layout == "true"
+		);
+		let data: serde_json::Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+		let vars = &data["benchmarks"]["app/benches/fixture.rs::spin"]["build_variables"];
+		for name in ["LAYOUT_RUSTC", "LAYOUT_SCRIPT"] {
+			assert!(
+				vars.as_array().is_some_and(|vars| vars.contains(&name.into())),
+				"{layout}: {vars}"
+			);
+		}
+	}
+}
+
+#[test]
 fn lists_benchmarks_without_running_a_setup_or_a_call() {
 	let repo = scratch("list");
 	git(&repo, &["init", "--quiet"]);

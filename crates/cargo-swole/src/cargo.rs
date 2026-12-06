@@ -2151,12 +2151,10 @@ impl NativeInputs {
 			let out = message["out_dir"]
 				.as_str()
 				.ok_or("cargo reported a build script without OUT_DIR")?;
+			let (_, text) = inputs::build_script_output(Path::new(out))?;
 			let out = Path::new(out)
 				.canonicalize()
 				.map_err(|e| format!("cannot resolve {out}: {e}"))?;
-			let output = out.with_file_name("output");
-			let text =
-				std::fs::read_to_string(&output).map_err(|e| format!("cannot read {}: {e}", output.display()))?;
 			let mut variables = BTreeSet::new();
 			let mut watched = BTreeSet::new();
 			for line in text.lines().map(str::trim) {
