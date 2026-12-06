@@ -494,7 +494,9 @@ impl Store {
 	/// of its cap, then unlinks every blob none of the rest names. Fresh files stay.
 	fn sweep(&self) {
 		let list = |sub: &str| -> Vec<Found> {
-			let Ok(entries) = std::fs::read_dir(self.dir.join(sub)) else { return Vec::new() };
+			let Ok(entries) = std::fs::read_dir(self.dir.join(sub)) else {
+				return Vec::new();
+			};
 			entries
 				.filter_map(|entry| {
 					let entry = entry.ok()?;
@@ -516,7 +518,10 @@ impl Store {
 		let mut doomed = Vec::new();
 		for (sub, is_blob) in [("blobs", true), ("results", false), ("manifests", false)] {
 			for found in list(sub) {
-				let tmp = found.path.extension().is_some_and(|ext| ext.to_string_lossy().starts_with("tmp-"));
+				let tmp = found
+					.path
+					.extension()
+					.is_some_and(|ext| ext.to_string_lossy().starts_with("tmp-"));
 				if tmp {
 					// A writer that died between its write and its rename left this.
 					if !fresh(&found) {
@@ -526,7 +531,12 @@ impl Store {
 					}
 				} else if is_blob {
 					total += found.len;
-					let name = found.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+					let name = found
+						.path
+						.file_name()
+						.unwrap_or_default()
+						.to_string_lossy()
+						.into_owned();
 					blobs.insert(name, (found, 0usize));
 				} else {
 					total += found.len;
@@ -540,7 +550,13 @@ impl Store {
 			.map(|(found, manifest)| {
 				let names = std::fs::read(&found.path)
 					.ok()
-					.map(|bytes| if *manifest { manifest_blobs(&bytes) } else { result_blobs(&bytes) })
+					.map(|bytes| {
+						if *manifest {
+							manifest_blobs(&bytes)
+						} else {
+							result_blobs(&bytes)
+						}
+					})
 					.unwrap_or_default();
 				for name in &names {
 					if let Some((_, refs)) = blobs.get_mut(name) {
@@ -560,7 +576,11 @@ impl Store {
 				doomed.push(found.path);
 			}
 		};
-		let orphans: Vec<String> = blobs.iter().filter(|(_, (_, refs))| *refs == 0).map(|(n, _)| n.clone()).collect();
+		let orphans: Vec<String> = blobs
+			.iter()
+			.filter(|(_, (_, refs))| *refs == 0)
+			.map(|(n, _)| n.clone())
+			.collect();
 		for name in orphans {
 			drop_blob(&name, &mut blobs, &mut total);
 		}
@@ -611,11 +631,15 @@ fn manifest_blobs(bytes: &[u8]) -> Vec<String> {
 fn result_blobs(bytes: &[u8]) -> Vec<String> {
 	serde_json::from_slice::<ActionResult>(bytes)
 		.map(|result| {
-			[Some(&result.action), result.metadata.as_ref(), result.output_root.as_ref()]
-				.into_iter()
-				.flatten()
-				.map(name)
-				.collect()
+			[
+				Some(&result.action),
+				result.metadata.as_ref(),
+				result.output_root.as_ref(),
+			]
+			.into_iter()
+			.flatten()
+			.map(name)
+			.collect()
 		})
 		.unwrap_or_default()
 }
@@ -650,7 +674,11 @@ mod tests {
 
 	fn find(cache: &TaskCache, n: usize) -> Option<Vec<String>> {
 		cache
-			.find(&key(n), |input| Some(input.seen.clone()), |_, lines| Some(lines.to_vec()))
+			.find(
+				&key(n),
+				|input| Some(input.seen.clone()),
+				|_, lines| Some(lines.to_vec()),
+			)
 			.unwrap()
 	}
 
@@ -663,18 +691,29 @@ mod tests {
 	}
 
 	fn bytes(dir: &Path) -> u64 {
-		files(dir).iter().map(|path| std::fs::metadata(path).unwrap().len()).sum()
+		files(dir)
+			.iter()
+			.map(|path| std::fs::metadata(path).unwrap().len())
+			.sum()
 	}
 
 	fn set_time(path: &Path, at: SystemTime) {
-		std::fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+		std::fs::File::options()
+			.write(true)
+			.open(path)
+			.unwrap()
+			.set_modified(at)
+			.unwrap();
 	}
 
 	/// Every surviving manifest and result names only blobs the store still holds, and every blob
 	/// is named by one of them.
 	fn assert_reachable(dir: &Path) {
 		let mut named = std::collections::BTreeSet::new();
-		for (sub, blobs) in [("manifests", manifest_blobs as fn(&[u8]) -> Vec<String>), ("results", result_blobs)] {
+		for (sub, blobs) in [
+			("manifests", manifest_blobs as fn(&[u8]) -> Vec<String>),
+			("results", result_blobs),
+		] {
 			for entry in std::fs::read_dir(dir.join(sub)).unwrap() {
 				let bytes = std::fs::read(entry.unwrap().path()).unwrap();
 				named.extend(blobs(&bytes));
@@ -685,7 +724,11 @@ mod tests {
 			.map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
 			.collect();
 		// A result's descriptor blob is named by its action and written with it.
-		assert!(named.is_superset(&held), "orphaned blobs: {:?}", held.difference(&named));
+		assert!(
+			named.is_superset(&held),
+			"orphaned blobs: {:?}",
+			held.difference(&named)
+		);
 		assert!(held.is_superset(&named), "missing blobs: {:?}", named.difference(&held));
 	}
 
@@ -713,7 +756,10 @@ mod tests {
 		let after = bytes(&dir.0);
 		assert!(after <= cap / 4 * 3, "{after} bytes left over a cap of {cap}");
 		// Each task holds about a twentieth: eviction stops once it reaches the low-water mark.
-		assert!(after + before / 20 > cap / 4 * 3, "{after} bytes left, evicted too much");
+		assert!(
+			after + before / 20 > cap / 4 * 3,
+			"{after} bytes left, evicted too much"
+		);
 		assert_reachable(&dir.0);
 		assert_eq!(find(&sweeper, 0), Some(output(0)));
 		assert_eq!(find(&sweeper, 1), None);
@@ -739,10 +785,9 @@ mod tests {
 		for entry in std::fs::read_dir(dir.0.join("blobs")).unwrap() {
 			set_time(&entry.unwrap().path(), SystemTime::UNIX_EPOCH);
 		}
-		let shared = dir
-			.0
-			.join("blobs")
-			.join(name(&Digest::blake3(&serde_json::to_vec(&[["${workspace}/input", "file:7"]]).unwrap())));
+		let shared = dir.0.join("blobs").join(name(&Digest::blake3(
+			&serde_json::to_vec(&[["${workspace}/input", "file:7"]]).unwrap(),
+		)));
 		assert!(shared.exists());
 		// A sweep down to nothing evicts only task 0, and keeps the blobs task 1 names.
 		let sweeper = cache(&dir.0, 0, hour);
