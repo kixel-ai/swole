@@ -1046,6 +1046,8 @@ mod cached {
 
 	/// Each of the cache fixture's five tests is a batch of its own, whatever `--jobs` is.
 	const REPLAYED: &str = "5 of 5 batches passed before with the same inputs";
+	/// The path fixture's one test is a single batch.
+	const REPLAYED_ONE: &str = "1 of 1 batch passed before with the same inputs";
 
 	#[test]
 	fn caches_passing_batches_across_checkouts_until_an_input_changes() {
@@ -1189,7 +1191,7 @@ mod embeds {
 		let out = strict(&dir, &["--no-clippy", "embeds::"]).output().unwrap();
 		let report = text(&out);
 		assert!(
-			out.status.success() && report.contains(note) && report.contains(REPLAYED),
+			out.status.success() && report.contains(note) && report.contains(REPLAYED_ONE),
 			"{report}"
 		);
 	}
