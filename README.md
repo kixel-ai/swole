@@ -885,12 +885,14 @@ of the sorted selection from the `i`th, so each parameterized family spreads acr
 Every shard builds and lists the whole suite and judges its slice as one run of it would: its
 fewest pairs, its [floors'](#timing-floors) keys, and its significance all take the whole suite's
 compared count, never the slice's. Each shard's `--report` adds `shard` (`index`, `total`,
-`suite_compared`, and `suite_names_hash`, a digest of the suite's names and the sides each is on),
-`head_tree`, the Git tree of the working tree it built, every file Git would add included, so
-write each report outside the checkout or to an ignored path, and each benchmark's exact times and pair
+`suite_compared`, `suite_names_hash`, a digest of the suite's names and the sides each is on, and
+`cargo_args_hash`, a digest of the cargo bench args),
+`head_tree`, the Git tree of the working tree it built (the clean commit's with `--save-builds`),
+every file Git would add included, so write each report outside the checkout or to an ignored
+path, and each benchmark's exact times and pair
 ratios under `shard`.
 
-`swole bench --merge ../shard-*.json --report merged.json` then prints the suite's table and writes
+`swole bench --merge ../shard-*.json --report ../merged.json` then prints the suite's table and writes
 its report, as one run's `--report` reads, keeping `head_tree`. It fails unless the reports are
 shards `1` to `n` of one suite, each once, of one base, one working tree, and one fingerprint on
 each side, built with the same cargo bench args, and together hold every benchmark of the suite

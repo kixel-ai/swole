@@ -54,8 +54,9 @@ pub struct Suite {
 	pub suite_compared: usize,
 	/// The [`digest`] of the whole suite's names and sides.
 	pub suite_names_hash: String,
-	/// The cargo bench args each side built with, which pick features and profiles names miss.
-	pub cargo_args: Vec<String>,
+	/// The [`args`] digest of the cargo bench args each side built with, which pick features and
+	/// profiles names miss.
+	pub cargo_args_hash: String,
 }
 
 /// A digest of each benchmark of a suite and which sides, the base's then the head's, have it.
@@ -69,6 +70,16 @@ pub fn digest<'a>(suite: impl IntoIterator<Item = (&'a str, [bool; 2])>) -> Stri
 			(false, true) => "head",
 			(false, false) => "none",
 		});
+	}
+	format!("{:016x}", hash.0)
+}
+
+/// A digest of cargo bench `args`, which a report keeps rather than the args, as they may hold a
+/// credential, such as a proxy's in a `--config`.
+pub fn args(args: &[String]) -> String {
+	let mut hash = Fnv::default();
+	for arg in args {
+		hash.write(arg);
 	}
 	format!("{:016x}", hash.0)
 }
@@ -262,7 +273,7 @@ fn merged(mut shards: Vec<Report>) -> Result<Merged, String> {
 				return Err(differs(key));
 			}
 		}
-		if shard.suite.cargo_args != first.suite.cargo_args {
+		if shard.suite.cargo_args_hash != first.suite.cargo_args_hash {
 			return Err(differs("the cargo bench args they built with"));
 		}
 		if shard.suite.suite_compared != first.suite.suite_compared
@@ -274,7 +285,7 @@ fn merged(mut shards: Vec<Report>) -> Result<Merged, String> {
 	// Sorted and distinct, so the first index past its place names the first one missing.
 	for (position, shard) in shards.iter().enumerate() {
 		match shard.suite.index {
-			index if index == position + 1 => {}
+			index if index == position + 1 && index <= total => {}
 			index if index > position + 1 && index <= total => {
 				return Err(format!("missing shard {}/{total}", position + 1));
 			}
@@ -486,7 +497,7 @@ mod tests {
 					total,
 					suite_compared: compared,
 					suite_names_hash: names.clone(),
-					cargo_args: vec!["-p".to_owned(), "net".to_owned()],
+					cargo_args_hash: args(&["-p".to_owned(), "net".to_owned()]),
 				};
 				let value = json!({
 					"schema_version": SCHEMA,
@@ -580,12 +591,19 @@ mod tests {
 		zero[0].suite.index = 0;
 		let err = merged(zero).err().unwrap();
 		assert!(err.contains("is shard 0/3, not of 1 to 3"), "{err}");
+		// One more past the last, numbered in turn.
+		let mut extra = shards(&suite(), 2);
+		let mut third = parse(Path::new("shard-3.json"), extra[1].value.clone()).unwrap();
+		third.suite.index = 3;
+		extra.push(third);
+		let err = merged(extra).err().unwrap();
+		assert!(err.contains("is shard 3/2, not of 1 to 2"), "{err}");
 	}
 
 	#[test]
 	fn refuses_shards_built_with_other_cargo_args() {
 		let mut shards = shards(&suite(), 3);
-		shards[2].suite.cargo_args.push("--features=fast".to_owned());
+		shards[2].suite.cargo_args_hash = args(&["--features=fast".to_owned()]);
 		let err = merged(shards).err().unwrap();
 		assert!(err.contains("differ in the cargo bench args"), "{err}");
 	}

@@ -943,7 +943,7 @@ fn merges_shards_into_what_one_run_of_the_suite_reports() {
 				"total": 3,
 				"suite_compared": 5,
 				"suite_names_hash": hash,
-				"cargo_args": [],
+				"cargo_args_hash": "cbf29ce484222325",
 			})
 		);
 		assert_eq!(shard["head_tree"], merged["head_tree"]);

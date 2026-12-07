@@ -303,10 +303,14 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	};
 	// Once the head is built, so a shard names the working tree its build read, a lockfile Cargo
 	// rewrote included, for its report to name to the merge.
+	// An exported head builds the clean commit's checkout, whatever the working tree became since.
 	let head_tree = options
 		.shard
 		.filter(|_| options.report.is_some())
-		.map(|_| crate::compare::working_tree())
+		.map(|_| match &export {
+			Some(head) => crate::compare::git(&head.dir, &["rev-parse", "--verify", "HEAD^{tree}"]),
+			None => crate::compare::working_tree(),
+		})
 		.transpose()?;
 	if let Some(job) = after.values().find(|job| job.codspeed) {
 		return Err(format!(
@@ -339,7 +343,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		total: shard.total,
 		suite_compared: compared,
 		suite_names_hash: crate::shard::digest(names.iter().map(|name| (name.as_str(), sides(name)))),
-		cargo_args: options.cargo.clone(),
+		cargo_args_hash: crate::shard::args(&options.cargo),
 	});
 	let names = match options.shard {
 		Some(shard) => {
