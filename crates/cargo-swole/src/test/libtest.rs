@@ -41,6 +41,18 @@ pub enum Event {
 	Finished(String, Status),
 }
 
+/// What libtest is printing, which its own headings move between.
+#[derive(Default)]
+enum Phase {
+	/// Its tests' start and result lines.
+	#[default]
+	Tests,
+	/// Its failures' captured output, in the section of the failed test named, once one began.
+	Captured(Option<String>),
+	/// Its failed tests' names, after their captured output.
+	Listing,
+}
+
 /// The state of one process's output.
 #[derive(Default)]
 pub struct Parser {
@@ -51,14 +63,10 @@ pub struct Parser {
 	pending: Option<String>,
 	/// Each enclosing libtest run's pending test, while a run a test started prints its own.
 	enclosing: Vec<Option<String>>,
-	/// Whether libtest is printing its failures' captured output.
-	failures: bool,
-	/// The failed test whose captured output is being read.
-	section: Option<String>,
+	/// What libtest is printing.
+	phase: Phase,
 	/// Each failed test's captured output, as libtest printed it after the tests.
 	pub captured: BTreeMap<String, String>,
-	/// Whether libtest is listing its failed tests' names, after their captured output.
-	listing: bool,
 	/// The tests the last libtest run to list its failures listed.
 	pub listed: BTreeSet<String>,
 	/// The last of everything the process printed.
@@ -83,7 +91,7 @@ impl Parser {
 		}
 		// libtest ends a start line only when its test ends. Captured output is not its own.
 		if self.started.is_none()
-			&& !self.failures
+			&& !matches!(self.phase, Phase::Captured(_))
 			&& let Some(name) = String::from_utf8_lossy(&self.line)
 				.strip_prefix("test ")
 				.and_then(|rest| rest.split_once(" ... "))
@@ -109,27 +117,25 @@ impl Parser {
 			events.push(Event::Exited(code));
 			return;
 		}
-		if self.listing {
+		if let Phase::Listing = self.phase {
 			match line.strip_prefix("    ") {
 				Some(name) => {
 					self.listed.insert(name.to_owned());
 					return;
 				}
-				None => self.listing = false,
+				None => self.phase = Phase::Tests,
 			}
 		}
-		if self.failures {
+		if let Phase::Captured(section) = &mut self.phase {
 			if line == "failures:" {
 				// The list of names that ends the captured output. libtest prints its own last,
 				// just before its summary, so it replaces any a closed nested run printed.
-				self.failures = false;
-				self.section = None;
-				self.listing = true;
+				self.phase = Phase::Listing;
 				self.listed.clear();
 			} else if let Some(name) = line.strip_prefix("---- ").and_then(|l| l.strip_suffix(" stdout ----")) {
-				self.section = Some(name.to_owned());
+				*section = Some(name.to_owned());
 				self.captured.insert(name.to_owned(), String::new());
-			} else if let Some(name) = &self.section {
+			} else if let Some(name) = section {
 				let kept = self.captured.get_mut(name).expect("a section has its entry");
 				if kept.len() < MAX_KEPT {
 					// What fits beside the newline, cut at a character.
@@ -142,7 +148,7 @@ impl Parser {
 		}
 		// libtest prints its failures once no test runs, so while one does, the line is its own.
 		if line == "failures:" && self.pending.is_none() {
-			self.failures = true;
+			self.phase = Phase::Captured(None);
 		} else if header(&plain(line)) {
 			self.enclosing.push(self.pending.take());
 			events.push(Event::Running);

@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::bench::Estimate;
 
@@ -22,9 +22,6 @@ pub const FIRST: usize = 8;
 
 /// How many deviations a benchmark keeps, the newest, so older code's noise ages out.
 const WINDOW: usize = 32;
-
-/// The most a store file may hold, which a run reads whole.
-const LIMIT: u64 = 1 << 24;
 
 /// The format of a store file, which a change to what it holds bumps.
 const VERSION: &str = "bench 1";
@@ -161,29 +158,14 @@ impl Store {
 			repo: repo.to_owned(),
 			..Self::default()
 		};
-		let file = match std::fs::File::open(&store.path) {
-			Ok(file) => file,
-			Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-			Err(e) => return Err(format!("cannot read {}: {e}", store.path.display())),
+		let header = crate::noise::Header {
+			version: VERSION.into(),
+			fingerprint,
+			repo,
 		};
-		let fail = |why: &str| {
-			format!(
-				"{} is {why}: delete it to learn bench's noise floors again",
-				store.path.display()
-			)
-		};
-		let size = file
-			.metadata()
-			.map_err(|e| format!("cannot read {}: {e}", store.path.display()))?
-			.len();
-		if size > LIMIT {
-			return Err(fail("larger than any store swole writes"));
+		if let Some(parsed) = crate::noise::load(&store.path, &header, "bench's noise floors", parse)? {
+			(store.run, store.benchmarks) = parsed;
 		}
-		let value: Value = serde_json::from_reader(file).map_err(|e| fail(&format!("not a store ({e})")))?;
-		if value["version"] != VERSION || value["fingerprint"] != fingerprint || value["repo"] != repo {
-			return Err(fail("another version's, fingerprint's, or repository's"));
-		}
-		(store.run, store.benchmarks) = parse(&value).ok_or_else(|| fail("malformed"))?;
 		Ok(store)
 	}
 
@@ -224,28 +206,22 @@ impl Store {
 		}
 	}
 
-	/// The store as JSON, the most recently timed benchmarks first kept, within half the limit.
+	/// The store as JSON within half the limit, as [`crate::noise::encode`] keeps it.
 	fn encode(&self) -> String {
-		let mut entries: Vec<(&String, &Entry)> = self.benchmarks.iter().collect();
-		entries.sort_by(|a, b| b.1.last.cmp(&a.1.last).then(a.0.cmp(b.0)));
-		let mut size = 0;
-		let kept: Map<String, Value> = entries
-			.into_iter()
-			.map(|(name, entry)| (name, json!({ "last": entry.last, "deviations": entry.deviations })))
-			.take_while(|(name, value)| {
-				size += name.len() + value.to_string().len();
-				size as u64 <= LIMIT / 2
+		let header = crate::noise::Header {
+			version: VERSION.into(),
+			fingerprint: &self.fingerprint,
+			repo: &self.repo,
+		};
+		let entries = self
+			.benchmarks
+			.iter()
+			.map(|(name, entry)| {
+				let value = json!({ "last": entry.last, "deviations": entry.deviations });
+				(name.as_str(), entry.last, value)
 			})
-			.map(|(name, value)| (name.clone(), value))
 			.collect();
-		json!({
-			"version": VERSION,
-			"fingerprint": self.fingerprint,
-			"repo": self.repo,
-			"run": self.run,
-			"benchmarks": kept,
-		})
-		.to_string()
+		crate::noise::encode(&header, self.run, entries, crate::noise::LIMIT / 2)
 	}
 }
 

@@ -18,7 +18,7 @@ pub(crate) mod sandbox;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -923,32 +923,12 @@ fn shared_args(options: &Options, config: &cargo_config2::Config) -> Result<Vec<
 
 /// Runs `cargo` with `args`, returning each test binary its messages report built, and noting
 /// every unit they report in `units`.
-fn artifacts(mut cargo: Command, units: &mut packages::Built) -> Result<Vec<Artifact>, String> {
-	let mut child = cargo
-		.stdout(Stdio::piped())
-		.spawn()
-		.map_err(|e| format!("cannot run {:?}: {e}", cargo.get_program()))?;
-	let stdout = child.stdout.take().expect("stdout is piped");
-	let built = (|| {
-		let mut built = Vec::new();
-		for line in BufReader::new(stdout).lines() {
-			let line = line.map_err(|e| format!("cannot read cargo's output: {e}"))?;
-			let message: Value =
-				serde_json::from_str(&line).map_err(|e| format!("cargo printed a line not JSON ({e}): {line}"))?;
-			built.extend(artifact(&message)?);
-			units.note(&message)?;
-		}
-		Ok::<_, String>(built)
-	})();
-	let built = match built {
-		Ok(built) => built,
-		Err(err) => {
-			let _ = child.kill();
-			let _ = child.wait();
-			return Err(err);
-		}
-	};
-	let status = child.wait().map_err(|e| format!("cannot wait for cargo: {e}"))?;
+fn artifacts(cargo: Command, units: &mut packages::Built) -> Result<Vec<Artifact>, String> {
+	let mut built = Vec::new();
+	let status = cargo::messages(cargo, |message| {
+		built.extend(artifact(&message)?);
+		units.note(&message)
+	})?;
 	if !status.success() {
 		return Err(format!("the build failed ({status})"));
 	}
