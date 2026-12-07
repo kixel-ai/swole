@@ -1231,10 +1231,11 @@ impl Counter {
 			Mode::Sim => {
 				let fingerprint = Fingerprint::probe()?;
 				let hidden = fingerprint.hidden_cpu_features();
-				if fingerprint.valgrind_dir().is_some() && !hidden.is_empty() {
+				if !hidden.is_empty() {
 					eprintln!(
-						"swole: Valgrind hides this host's CPU features {}, so code that picks a path by them counts \
-						 its fallback under sim",
+						"swole: {} hides this host's CPU features {}, so code that picks a path by them counts its \
+						 fallback under sim",
+						fingerprint.simulator(),
 						hidden.join(", ")
 					);
 				}
@@ -1312,20 +1313,25 @@ impl Counter {
 		}
 	}
 
-	/// The CPU features Valgrind hides from a benchmark.
+	/// The CPU features `sim`'s simulator hides from a benchmark.
 	pub(crate) fn hidden_cpu_features(&self) -> Vec<&'static str> {
 		match &self.kind {
-			CounterKind::Sim(fingerprint) if fingerprint.valgrind_dir().is_some() => fingerprint.hidden_cpu_features(),
-			_ => Vec::new(),
+			CounterKind::Sim(fingerprint) => fingerprint.hidden_cpu_features(),
+			CounterKind::Perf { .. } => Vec::new(),
+		}
+	}
+
+	/// The simulator `sim` counts under, or none for `quick`.
+	pub(crate) fn simulator(&self) -> Option<&'static str> {
+		match &self.kind {
+			CounterKind::Sim(fingerprint) => Some(fingerprint.simulator()),
+			CounterKind::Perf { .. } => None,
 		}
 	}
 
 	fn vanished(&self, names: &[&str]) -> String {
-		if matches!(&self.kind, CounterKind::Sim(probe) if probe.valgrind_dir().is_none()) {
-			format!("{} listed natively, absent under SwoleSim", names.join(", "))
-		} else {
-			vanished(names, &self.hidden_cpu_features())
-		}
+		let simulator = self.simulator().expect("only sim skips a benchmark the host lists");
+		vanished(simulator, names, &self.hidden_cpu_features())
 	}
 
 	/// The mode that counts so.
@@ -1681,15 +1687,15 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 	})
 }
 
-/// Why `sim` cannot count `names`, which the host lists and Valgrind does not, CPU features
+/// Why `sim` cannot count `names`, which the host lists and `simulator` does not, CPU features
 /// `hidden` from it.
-pub(crate) fn vanished(names: &[&str], hidden: &[&str]) -> String {
+pub(crate) fn vanished(simulator: &str, names: &[&str], hidden: &[&str]) -> String {
 	let why = if hidden.is_empty() {
 		"its CPU differs from the host's".to_owned()
 	} else {
-		format!("Valgrind hides host CPU features {}", hidden.join(", "))
+		format!("{simulator} hides host CPU features {}", hidden.join(", "))
 	};
-	format!("{} listed natively, absent under Valgrind; {why}", names.join(", "))
+	format!("{} listed natively, absent under {simulator}; {why}", names.join(", "))
 }
 
 /// Counts the benchmarks of `jobs`, from [`prepare`] in `dir`, that `options` wants. When

@@ -195,7 +195,10 @@ What the prototype leaves out, each failing loud today unless noted.
   early still count the whole range, and a backward (`DF=1`) copy is costed as forward. Silent.
 - **AVX-512 and AVX2 gather and scatter** copy through and run correctly, but their addresses
   are not simulated; the dump counts them as `unsimulated`. Neither host has AVX-512, so no
-  AVX-512 code was measured. Silent beyond that count.
+  AVX-512 code was measured. Silent beyond that count. The prototype passed the host's AVX-512
+  through; SwoleSim now hides AVX-512, AVX10, AMX and APX from the guest's CPUID (`POLICY` v2), as
+  their masked and tile accesses fail the translator, so code dispatched at runtime counts its
+  fallback and `sim` names the hidden features. Code built with them enabled still fails.
 - **`execve` and `--program`.** No exec. `sim --program` runs benchmarks inside a program a shell
   command starts, which needs the translator to follow `execve` and every child process, loading
   each image again in place.
