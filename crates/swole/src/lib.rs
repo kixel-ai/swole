@@ -123,8 +123,10 @@ const WALL: &str = "swole wall ";
 /// What a count on Windows prints, in place of [`COUNTED`]'s values, before the ID of the thread
 /// that called the benchmark, the threads the harness was told started, each counted call's clock
 /// reads around its edges, and the benchmark's name: swole's ETW session counts between the edges.
+/// Its prefix differs from 0.1.3's `swole windows `, which listed no threads, so the runner tells
+/// an older base's harness apart.
 #[cfg(windows)]
-const WINDOWS: &str = "swole windows ";
+const WINDOWS: &str = "swole windows-told ";
 
 /// What a run swole measures prints before the name of a benchmark beside which the process had
 /// another thread; a benchmark it names none for ran alone.
