@@ -35,7 +35,7 @@ Decided 2026-11-27 (maintainer, `/quest-plan` in `kixel-ai/rust2`): ✅ add [swo
 
 Decided 2026-11-28 (maintainer, `/quest-run`, from what [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854)'s move from Criterion lost): ✅ plan the heap a call still holds when it returns (`retained_bytes`) and counts a benchmark records itself (`swole::Counter`) in m0 (rejected: a `swole::untimed` region inside a call, which only moq-json `window::push` wanted and which `sim` cannot exclude exactly).
 
-Decided 2026-12-01 (maintainer, `/quest-plan`): ✅ add native Windows `bench` to m1 (landed by [#244](https://github.com/kixel-ai/swole/pull/244)): wall clock and process usage, hardware counters through ETW when elevated, and heap allocations through an injected DLL, while `quick`, `sim`, and `swole test` fail on Windows naming what they need (rejected: WSL; macOS-level `bench` parity alone; dropping Windows).
+Decided 2026-12-01 (maintainer, `/quest-plan`): ✅ add [native Windows `bench`](/quest/m1/windows/README.md) to m1: wall clock and process usage, hardware counters through ETW when elevated, and heap allocations through an injected DLL, while `quick`, `sim`, and `swole test` fail on Windows naming what they need (rejected: WSL; macOS-level `bench` parity alone; dropping Windows).
 
 Decided 2026-12-01 (maintainer, `/quest-import`):
 
