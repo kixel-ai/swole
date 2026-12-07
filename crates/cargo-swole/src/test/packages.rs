@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
-use super::cache::{Cache, Roots, observe, source, tree, unsettled, variable};
+use super::cache::{Cache, Roots, observe, tree, unsettled, variable};
 use crate::inputs::{Artifact, ArtifactDirs, build_script_output};
 use crate::task_cache::{Input, Key};
 
@@ -418,7 +418,7 @@ impl Built {
 			}
 		}
 		// sim's pre-build cache is shared across checkouts, which a umask leaves with different modes.
-		let inputs = inputs(roots, request, self, source, |name| {
+		let inputs = inputs(roots, request, self, super::cache::source, |name| {
 			environment(name).ok_or_else(|| Unkeyed(format!("cannot verify build environment variable {name}")))
 		})
 		.map_err(|Unkeyed(why)| why)?;
@@ -826,7 +826,7 @@ fn members(root: &Path) -> Result<Vec<PathBuf>, Unkeyed> {
 mod tests {
 	use super::*;
 	use crate::cargo::Scratch;
-	use crate::test::cache::current;
+	use crate::test::cache::{current, source};
 
 	#[test]
 	fn reads_every_prerequisite_a_dep_info_line_names() {

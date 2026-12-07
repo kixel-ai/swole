@@ -111,6 +111,15 @@ impl Fingerprint {
 		}
 	}
 
+	/// The simulator `sim` counts under, as messages name it.
+	pub(crate) fn simulator(&self) -> &'static str {
+		match &self.backend {
+			Backend::Valgrind { .. } => "Valgrind",
+			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+			Backend::SwoleSim => "SwoleSim",
+		}
+	}
+
 	pub(crate) fn valgrind_dir(&self) -> Option<&str> {
 		match &self.backend {
 			Backend::Valgrind { dir, .. } => Some(dir),
@@ -1052,7 +1061,7 @@ fn cpuid(text: &str) -> BTreeMap<(u32, u32), [u32; 4]> {
 }
 
 impl Fingerprint {
-	/// The CPU features this host has and Valgrind hides from what `sim` counts, as
+	/// The CPU features this host has and the simulator hides from what `sim` counts, as
 	/// [`hidden_cpu_features`] names them.
 	pub fn hidden_cpu_features(&self) -> Vec<&'static str> {
 		hidden_cpu_features(&self.host_cpu, &self.cpu)

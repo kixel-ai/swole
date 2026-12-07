@@ -5269,7 +5269,35 @@ fn main() {
 	let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
 	assert!(report["benchmarks"]["benches/main.rs::fixture"]["head"]["instructions"].is_object());
 	assert_eq!(report["skipped_by_valgrind"], serde_json::json!([]));
-	assert_eq!(report["hidden_cpu_features"], serde_json::json!([]));
+	// SwoleSim names what its pinned CPUID hides: the random sources, and the ISA it can't translate.
+	let hidden: Vec<&str> = report["hidden_cpu_features"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|feature| feature.as_str().unwrap())
+		.collect();
+	assert!(
+		hidden
+			.iter()
+			.all(|feature| ["rdrand", "rdseed"].contains(feature) || feature.starts_with("avx512")),
+		"{hidden:?}"
+	);
+	assert_eq!(
+		hidden.contains(&"rdrand"),
+		std::arch::is_x86_feature_detected!("rdrand"),
+		"{hidden:?}"
+	);
+	assert_eq!(
+		hidden.contains(&"avx512f"),
+		std::arch::is_x86_feature_detected!("avx512f"),
+		"{hidden:?}"
+	);
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	assert_eq!(
+		stderr.contains("SwoleSim hides this host's CPU features"),
+		!hidden.is_empty(),
+		"{stderr}"
+	);
 }
 
 #[test]
