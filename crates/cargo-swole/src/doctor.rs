@@ -451,12 +451,12 @@ fn tracing(host: &perf::Host, exe: &Executable, refused: Option<&crate::offcpu::
 	check.found(State::Denied, refused.why.clone()).fix(fix)
 }
 
-/// The effective group, which the remediations grant tracefs and cpufreq to.
+/// The effective group, which the remediations grant tracefs and cpufreq to, both Linux-only.
 fn gid() -> u32 {
-	#[cfg(unix)]
+	#[cfg(target_os = "linux")]
 	// SAFETY: getegid only reads the process's credentials.
 	return unsafe { libc::getegid() };
-	#[cfg(not(unix))]
+	#[cfg(not(target_os = "linux"))]
 	0
 }
 
