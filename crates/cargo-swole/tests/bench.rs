@@ -907,6 +907,103 @@ fn times_a_selection_only_one_side_has() {
 	assert!(!err.contains("building"), "{err}");
 }
 
+/// A Nix shell whose `NIX_LDFLAGS` holds only its unused `$out/lib` rpath, which swole drops for the
+/// build, leaving it empty. A Cargo `[env]` that names the variable decides what each launch gets
+/// back, as Cargo resolves it: a forced `""` stays empty, and an unforced `""`, which Cargo leaves
+/// to the shell, gets the shell's value back. Either way `--save-builds` finds each launch as
+/// Cargo's own probe does.
+#[cfg(target_os = "linux")]
+#[test]
+fn saves_builds_whose_cargo_env_names_a_dropped_linker_variable() {
+	use std::fs;
+
+	fn copy_crate(from: &Path, to: &Path) {
+		fs::create_dir_all(to).unwrap();
+		for entry in fs::read_dir(from).unwrap() {
+			let entry = entry.unwrap();
+			let dest = to.join(entry.file_name());
+			if entry.file_type().unwrap().is_dir() {
+				copy_crate(&entry.path(), &dest);
+			} else {
+				fs::copy(entry.path(), dest).unwrap();
+			}
+		}
+	}
+
+	let dir = scratch("time-env-linker");
+	let repo = dir.join("repo");
+	let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+	for name in ["swole", "swole-macros"] {
+		copy_crate(&crate_dir.join("..").join(name), &repo.join("crates").join(name));
+	}
+	let manifest = include_str!("../../../Cargo.toml")
+		.replace("members = [\"crates/*\"]", "members = [\"crates/*\", \"consumer\"]");
+	fs::write(repo.join("Cargo.toml"), manifest).unwrap();
+	fs::write(repo.join(".gitignore"), "/target\n").unwrap();
+	let consumer = repo.join("consumer");
+	fs::create_dir_all(consumer.join("benches")).unwrap();
+	fs::write(
+		consumer.join("Cargo.toml"),
+		"[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+		 [dev-dependencies]\nswole = { path = \"../crates/swole\" }\n\
+		 [[bench]]\nname = \"fixture\"\nharness = false\n",
+	)
+	.unwrap();
+	fs::write(
+		consumer.join("benches/fixture.rs"),
+		"#[swole::bench]\nfn spin() -> u64 {\n\t(0..100u64).map(std::hint::black_box).sum()\n}\n\n\
+		 fn main() {\n\tswole::main();\n}\n",
+	)
+	.unwrap();
+	succeeded(
+		&Command::new("cargo")
+			.args(["generate-lockfile", "--offline"])
+			.current_dir(&repo)
+			.output()
+			.unwrap(),
+	);
+	git(&repo, &["init", "--quiet"]);
+	let shell = format!("-rpath {}/outputs/out/lib", repo.display());
+	for (name, env) in [
+		("forced", "[env]\nNIX_LDFLAGS = { value = \"\", force = true }\n"),
+		("unforced", "[env]\nNIX_LDFLAGS = \"\"\n"),
+	] {
+		fs::create_dir_all(repo.join(".cargo")).unwrap();
+		fs::write(repo.join(".cargo/config.toml"), env).unwrap();
+		git(&repo, &["add", "."]);
+		git(
+			&repo,
+			&[
+				"-c",
+				"user.name=t",
+				"-c",
+				"user.email=t@t",
+				"-c",
+				"commit.gpgsign=false",
+				"commit",
+				"--quiet",
+				"-m",
+				name,
+			],
+		);
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(["bench", "--save-builds"])
+			.arg(dir.join(format!("builds-{name}")))
+			.args(["--", "-p", "consumer", "--bench", "fixture"])
+			.current_dir(&repo)
+			.env("XDG_CACHE_HOME", dir.join("cache"))
+			.env("CARGO_TARGET_DIR", dir.join("target"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.env("NIX_LDFLAGS", &shell)
+			.env("out", repo.join("outputs/out"))
+			.output()
+			.unwrap();
+		let stderr = String::from_utf8_lossy(&out.stderr);
+		assert!(!stderr.contains("unsupported launch variable"), "{name}: {stderr}");
+		succeeded(&out);
+	}
+}
+
 #[test]
 fn refuses_to_save_builds_with_a_feature_selected_external_path_dependency() {
 	use std::fs;

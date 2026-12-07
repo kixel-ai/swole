@@ -373,21 +373,16 @@ pub(crate) fn unused_rpaths(env: &BTreeMap<String, String>, root: &Path) -> Resu
 	Ok(changed)
 }
 
-/// Gives `launch` back each linker variable `set` changed for the build as `caller` set it, where
-/// the launch still holds the value the build got. One a Cargo `[env]` names in `configured` keeps
-/// the launch's value, even one equal to the build's, as a forced empty `NIX_LDFLAGS` is.
+/// Gives `launch` back each linker variable `set` changed for the build, where the launch still
+/// holds the value the build got, at its value in `restore`: what the launch would have held
+/// without the change.
 #[cfg(unix)]
-fn unlink(
-	launch: &mut BTreeMap<String, String>,
-	caller: &BTreeMap<String, String>,
-	set: &BTreeMap<String, String>,
-	configured: &BTreeSet<String>,
-) {
+fn unlink(launch: &mut BTreeMap<String, String>, restore: &BTreeMap<String, String>, set: &BTreeMap<String, String>) {
 	for (name, value) in set {
-		if configured.contains(name) || launch.get(name) != Some(value) {
+		if launch.get(name) != Some(value) {
 			continue;
 		}
-		match caller.get(name) {
+		match restore.get(name) {
 			Some(value) => launch.insert(name.clone(), value.clone()),
 			None => launch.remove(name),
 		};
@@ -2069,9 +2064,28 @@ fn build(
 	let mut launches = launches(captures)?;
 	#[cfg(unix)]
 	if !relinked.is_empty() {
+		// A launch holds the caller's value, unless a Cargo `[env]` names the variable: Cargo then
+		// resolves it by rules swole leaves to Cargo, so a probe with the caller's environment says
+		// what the launch would have held.
 		let configured = launch_env_keys(dir, args, &env)?;
+		let overlap: Vec<String> = relinked
+			.keys()
+			.filter(|name| configured.contains(*name))
+			.cloned()
+			.collect();
+		let mut restore = env.clone();
+		if !overlap.is_empty() {
+			let probed = probe_with_env(dir, args, &env, &overlap)?;
+			let first = probed.first().ok_or("cargo ran no build script for the probe")?;
+			for name in &overlap {
+				match first.launch.get(name) {
+					Some(value) => restore.insert(name.clone(), value.clone()),
+					None => restore.remove(name),
+				};
+			}
+		}
 		for launch in launches.values_mut() {
-			unlink(&mut launch.env, &env, &relinked, &configured);
+			unlink(&mut launch.env, &restore, &relinked);
 		}
 	}
 	// The fingerprint reads GLIBC_TUNABLES from swole's environment, so a Cargo `[env]`
@@ -2572,22 +2586,12 @@ mod tests {
 			("NIX_LDFLAGS_FOR_BUILD", "-L/y"),
 			("OTHER", "1"),
 		]);
-		unlink(&mut launch, &caller, &set, &BTreeSet::new());
+		unlink(&mut launch, &caller, &set);
 		assert_eq!(launch, caller);
-		// A Cargo `[env]` that sets its own value keeps it.
+		// A launch whose value is no longer the build's, as one a Cargo `[env]` set, keeps it.
 		let mut launch = map(&[("NIX_LDFLAGS", "-L/configured"), ("OTHER", "1")]);
-		unlink(&mut launch, &caller, &set, &BTreeSet::new());
+		unlink(&mut launch, &caller, &set);
 		assert_eq!(launch, map(&[("NIX_LDFLAGS", "-L/configured"), ("OTHER", "1")]));
-		// So does one that forces `NIX_LDFLAGS = ""` where the shell's flags were only its unused
-		// rpath, so the build's stripped value is empty too.
-		let caller = map(&[("NIX_LDFLAGS", "-rpath /w/outputs/out/lib")]);
-		let set = map(&[("NIX_LDFLAGS", "")]);
-		let configured = BTreeSet::from(["NIX_LDFLAGS".to_owned()]);
-		let mut launch = map(&[("NIX_LDFLAGS", "")]);
-		unlink(&mut launch, &caller, &set, &configured);
-		assert_eq!(launch, map(&[("NIX_LDFLAGS", "")]));
-		unlink(&mut launch, &caller, &set, &BTreeSet::new());
-		assert_eq!(launch, caller);
 	}
 
 	#[test]
