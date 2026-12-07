@@ -238,23 +238,24 @@ enum Library {
 /// `rdseed` never. The loader times its own start-up before any preload's constructor can install
 /// a handler, but only `LD_DEBUG=statistics` prints what it read, and the arithmetic is the same
 /// whatever it read. glibc's adaptive mutexes read the counter only to back off a lock another
-/// thread holds, which a count other threads ran beside already samples: in a libc that keeps its
-/// `.symtab`, a site those functions cover, under any of their aliases; in a stripped one, which
-/// names only what it exports, a site no exported symbol covers, as those internal functions are,
-/// while one inside an exported function, such as `random`, still fails.
+/// thread holds, which a count other threads ran beside already samples: a site those functions
+/// cover, under any of their aliases, and in a stripped libc, which names only what it exports and
+/// so not its internal `__pthread_mutex_cond_lock`, also a site no exported symbol covers, while
+/// one inside another exported function, such as `random`, still fails.
 fn exempt(library: Library, symtab: bool, site: &Site) -> bool {
 	if site.kind != Kind::Rdtsc {
 		return false;
 	}
 	match library {
 		Library::Loader => true,
-		Library::Libc if symtab => site.functions.iter().any(|function| {
-			matches!(
-				function.trim_start_matches('_'),
-				"pthread_mutex_lock" | "pthread_mutex_cond_lock"
-			)
-		}),
-		Library::Libc => site.functions.is_empty(),
+		Library::Libc => {
+			site.functions.iter().any(|function| {
+				matches!(
+					function.trim_start_matches('_'),
+					"pthread_mutex_lock" | "pthread_mutex_cond_lock"
+				)
+			}) || !symtab && site.functions.is_empty()
+		}
 		Library::Other => false,
 	}
 }
@@ -519,8 +520,10 @@ mod tests {
 		assert!(exempt(Libc, true, &at(Kind::Rdtsc, &["__pthread_mutex_cond_lock"])));
 		assert!(!exempt(Libc, true, &at(Kind::Rdtsc, &["pthread_mutex_unlock"])));
 		assert!(!exempt(Libc, true, &at(Kind::Rdtsc, &[])));
-		// A stripped libc: internal code no export covers, but never an exported function.
+		// A stripped libc: the exported mutexes, and internal code no export covers, but no other
+		// exported function.
 		assert!(exempt(Libc, false, &at(Kind::Rdtsc, &[])));
+		assert!(exempt(Libc, false, &at(Kind::Rdtsc, &["pthread_mutex_lock"])));
 		assert!(!exempt(Libc, false, &at(Kind::Rdtsc, &["random"])));
 		// Any other library, never.
 		assert!(!exempt(Other, false, &at(Kind::Rdtsc, &[])));
