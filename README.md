@@ -51,7 +51,8 @@ runner's full command and option list.
 ```text
 swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
 swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
-swole bench [<base>] [--save-builds <dir>] [--base-builds <dir>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
+swole bench [<base>] [--save-builds <dir>] [--base-builds <dir>] [--shard <i>/<n>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
+swole bench --merge <shard.json>... [--report <file>]
 swole inspect [--native] <benchmark> [<base>] [-- <cargo bench args>]
 swole bisect <good> <bad> [--mode quick|sim] [--benchmarks <file>] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
 swole list [-- <cargo bench args>]   # each benchmark's name a line, as --benchmarks reads them, none run
@@ -875,6 +876,25 @@ and launches each base benchmark from its package directory, then measures both 
 library discovery cannot be verified, or validation or launch fails, it logs the reason and builds
 the base normally.
 **Only point `--base-builds` at trusted build artifacts. Swole executes binaries from the directory.**
+
+### Shards
+
+A suite too slow for one runner splits across `n` with `swole bench <base> --shard <i>/<n>
+--report shard-<i>.json` on each, `i` from 1: shard `i` times both sides of every `n`th benchmark
+of the sorted selection from the `i`th, so each parameterized family spreads across the runners.
+Every shard builds and lists the whole suite and judges its slice as one run of it would: its
+fewest pairs, its [floors'](#timing-floors) keys, and its significance all take the whole suite's
+compared count, never the slice's. Each shard's `--report` adds `shard` (`index`, `total`,
+`suite_compared`, and `suite_names_hash`, a digest of the suite's names and the sides each is on),
+`head_tree`, the Git tree of the working tree it timed, and each benchmark's exact times and pair
+ratios under `shard`.
+
+`swole bench --merge shard-*.json --report merged.json` then prints the suite's table and writes
+its report, as one run's `--report` reads, keeping `head_tree`. It fails unless the reports are
+shards `1` to `n` of one suite, each once, of one base, one working tree, and one fingerprint on
+each side, and together hold every benchmark of the suite once. It judges every pair again at the
+significance all the shards' pairs split, as one run's last pass does. Run every shard on one
+class of host: their floors are each runner's own, never pooled.
 
 ### Timing floors
 

@@ -344,6 +344,21 @@ impl Report {
 		};
 	}
 
+	/// Records which shard of its suite a bench run timed, of the working tree `head_tree`, and
+	/// each benchmark's exact times and pairs, which merging the suite's shards judges again.
+	pub fn shard(
+		&mut self,
+		suite: &crate::shard::Suite,
+		head_tree: &str,
+		entries: BTreeMap<String, crate::shard::Entry>,
+	) {
+		self.0["shard"] = serde_json::to_value(suite).expect("a shard serializes");
+		self.0[crate::shard::HEAD_TREE] = head_tree.into();
+		for (name, entry) in entries {
+			self.0["benchmarks"][&name]["shard"] = serde_json::to_value(entry).expect("a shard entry serializes");
+		}
+	}
+
 	/// Writes the report at `path`.
 	pub fn write(&self, path: &Path) -> Result<(), String> {
 		write_report(path, &self.0)
