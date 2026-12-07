@@ -246,6 +246,29 @@ environment drops `LD_PRELOAD`. A process that reaches the kernel without glibc,
 runtime does, reads the host's randomness and clock for what it does so. Load still decides
 whether a real timeout or I/O comes first, so a benchmark that races them can still move.
 
+Code can also read the CPU's own clock and randomness, with `rdtsc`, `rdtscp`, `rdrand`, and
+`rdseed`, which Valgrind runs on the host, as aws-lc's entropy sources do in a setup that builds
+a TLS config. So before `sim` runs a harness benchmark under Valgrind, it finds each of those
+instructions in the executable, decoding each function from its symbol or unwind entry, and
+runs a copy, never the one Cargo built, with `ud2` over each. The preload answers the `SIGILL`
+each raises as setup reads it, from a counter that steps 1 to 4096 ticks a read and a fixed-seed
+stream, and hands every other `SIGILL` to the process's own handler. One that a measured call
+reaches fails the run, naming the instruction and its address, since the handler's own
+instructions would enter the count. OpenSSL, BoringSSL, and aws-lc mix `rdrand` into each draw
+of randomness, inside a measured call too, so every process Valgrind runs gets
+`OPENSSL_ia32cap=~0x4000000000000000`, which hides RDRAND from them alone, and they draw from
+the preload's `getrandom` instead; a target that sets `OPENSSL_ia32cap` itself fails the run.
+
+A library the executable loads runs as installed, so one that holds any of those instructions
+fails the run, but for two kinds of `rdtsc` that move no count: anywhere in the dynamic loader
+the executable names, whose startup timer only `LD_DEBUG=statistics` prints, and in glibc's
+`libc.so.6` inside `pthread_mutex_lock` or `pthread_mutex_cond_lock`, which read it only to back
+off a lock another thread holds, or, in a stripped libc that names only what it exports, outside
+every exported function. Their `rdtscp`, `rdrand`, and `rdseed` fail it as any other library's
+do. A `--program`, and a
+target of CodSpeed's crates, which say nothing of which call they measure, run as built:
+their counts are sampled (`~`) already, never exact.
+
 ## Paths and the environment
 
 The same binary counts differently when its process starts with a longer path or a larger

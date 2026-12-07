@@ -27,7 +27,7 @@ below before it does.
   heap counts, and each function's costs) across three fresh runs, with ASLR on and off, and across
   an Intel Arrow Lake and an AMD Zen 3 host presented the same CPUID and running the same Nix-store
   libc. That includes rind's rustls benchmarks with aws-lc's jitter entropy on, which makes stock
-  Callgrind's counts [drift](/quest/m0/sim-rustls-repeatability.md); `RDRAND` was hidden from the
+  Callgrind's counts [drift](https://github.com/kixel-ai/swole/issues/189); `RDRAND` was hidden from the
   guest's CPUID, so aws-lc skipped it.
 - **Why it wins where QEMU and DynamoRIO did not.** It copies guest code through nearly unchanged,
   instruments only between `START_INSTRUMENTATION` and `STOP_INSTRUMENTATION`, places every guest
