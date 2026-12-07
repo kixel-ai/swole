@@ -1620,7 +1620,7 @@ If the working tree builds no selected benchmarks, `fingerprint` and `host` desc
 Each sweep's complexity class is under `scaling`, as [Scaling](#scaling) says.
 A `quick`, `sim`, or `bench` report holds the host checks the run depends on under
 `capabilities`, as [Doctor](#doctor) says.
-A `sim` report also holds `hidden_cpu_features`, the host's CPU features Valgrind hides, and
+A `sim` report also holds `hidden_cpu_features`, the host's CPU features its simulator hides, and
 `skipped_by_valgrind`, the benchmarks either side lists natively alone, as
 [CPU features Valgrind hides](#cpu-features-valgrind-hides) says.
 

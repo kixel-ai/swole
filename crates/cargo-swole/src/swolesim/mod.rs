@@ -67,7 +67,8 @@ const CORE_LEAVES: &[u32] = &[
 ];
 
 // EVEX, AMX and APX code uses masked and tile memory accesses the translator cannot trace exactly,
-// so hiding these keeps glibc's ifuncs and Rust's feature detection on VEX and SSE paths. XCR0 and
+// so hiding these keeps glibc's ifuncs and Rust's runtime feature detection on VEX and SSE paths
+// (code compiled with them enabled still reaches the translator's refusal). XCR0 and
 // leaf 0xd still report the state the hardware saves, since a guest's native XSAVEC writes it all.
 /// AVX512F, DQ, IFMA, PF, ER, CD, BW and VL.
 const AVX512_7_0_EBX: u32 = 1 << 16 | 1 << 17 | 1 << 21 | 1 << 26 | 1 << 27 | 1 << 28 | 1 << 30 | 1 << 31;

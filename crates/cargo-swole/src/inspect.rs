@@ -197,7 +197,7 @@ fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), 
 	// A whole name only the host lists, before any that holds it could be picked in its place.
 	let (Name::Part(whole) | Name::Whole(whole)) = query;
 	if skipped.contains(whole) {
-		return Err(crate::vanished(&[whole], &crate::hidden_cpu_features()?));
+		return Err(crate::vanished("Valgrind", &[whole], &crate::hidden_cpu_features()?));
 	}
 	let job = pick(found.jobs(), query, &dir)?;
 	let name = job.expect.clone().expect("a picked job names its benchmark");

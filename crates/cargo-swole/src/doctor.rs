@@ -207,7 +207,10 @@ pub fn doctor(args: &[String]) -> Result<(), String> {
 pub fn counted(counter: &crate::Counter) -> Result<Vec<Check>, String> {
 	Ok(match counter.host() {
 		Some(host) => vec![quick_counters(host, &Executable::current(host.perfmon)?)],
-		None => vec![hidden(&counter.hidden_cpu_features())],
+		None => vec![hidden(
+			counter.simulator().expect("a counter without a host is sim's"),
+			&counter.hidden_cpu_features(),
+		)],
 	})
 }
 
@@ -543,7 +546,7 @@ fn valgrind() -> Vec<Check> {
 			}
 		};
 	let features = match crate::fingerprint::Fingerprint::probe_hidden_cpu_features() {
-		Ok(features) => hidden(&features),
+		Ok(features) => hidden("Valgrind", &features),
 		Err(why) => Check::new(FEATURES, &["sim"], FEATURES_UNLOCK).found(State::Indeterminate, why),
 	};
 	vec![check.found(State::Available, version), features]
@@ -553,17 +556,20 @@ const FEATURES: &str = "valgrind_cpu_features";
 const FEATURES_UNLOCK: &str =
 	"sim counts the paths code picks by every CPU feature this host has, and lists every benchmark the host does";
 
-/// The host's CPU features the CPU Valgrind presents lacks.
-fn hidden(features: &[&str]) -> Check {
+/// The host's CPU features the CPU `simulator` presents lacks.
+fn hidden(simulator: &str, features: &[&str]) -> Check {
 	let check = Check::new(FEATURES, &["sim"], FEATURES_UNLOCK);
 	if features.is_empty() {
-		return check.found(State::Available, "Valgrind's CPU shows every feature this host has");
+		return check.found(
+			State::Available,
+			format!("{simulator}'s CPU shows every feature this host has"),
+		);
 	}
-	// Valgrind's emulated CPU, which no host setting changes.
+	// The simulator's CPU, which no host setting changes.
 	check.found(
 		State::Unsupported,
 		format!(
-			"Valgrind hides {}, so sim counts code's fallback paths and skips benchmarks gated on them",
+			"{simulator} hides {}, so sim counts code's fallback paths and lists no benchmark gated on them",
 			features.join(", ")
 		),
 	)
@@ -897,8 +903,8 @@ mod tests {
 
 	#[test]
 	fn hidden_cpu_features_degrade_sim_with_nothing_to_grant() {
-		assert_eq!(hidden(&[]).state, State::Available);
-		let check = hidden(&["sha", "gfni"]);
+		assert_eq!(hidden("Valgrind", &[]).state, State::Available);
+		let check = hidden("Valgrind", &["sha", "gfni"]);
 		assert_eq!(check.state, State::Unsupported);
 		assert!(check.detail.contains("sha, gfni"), "{check:?}");
 		assert!(check.fix.is_empty());
@@ -906,8 +912,8 @@ mod tests {
 
 	#[test]
 	fn hints_and_documents_only_what_is_not_available() {
-		let available = hidden(&[]);
-		let checks = [available, hidden(&["sha"])];
+		let available = hidden("Valgrind", &[]);
+		let checks = [available, hidden("Valgrind", &["sha"])];
 		// Nothing a host grants changes what Valgrind hides, so no hint.
 		assert_eq!(hint(&checks), None);
 		// Denied, by `perf_event_paranoid` on Linux, or on Windows for want of elevation.
