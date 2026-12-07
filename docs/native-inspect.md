@@ -334,8 +334,9 @@ code measured what those weights are fit to show and how many samples they need.
 ### Setup
 
 - **Host:** a Ryzen 9 5900XT (Zen 3), kernel 6.18.63, `perf_event_paranoid` 1, with `CAP_PERFMON`
-  granted to the swole binary alone. No Zen 5 host was free, so these runs are Zen 3's. The tag
-  and completion counters have kept their bits since family 10h.
+  granted to the swole binary alone. No Zen 5 host was free then, so these runs are Zen 3's; a
+  later [Zen 5 check](#zen-5-check) confirmed the decode there. The tag and completion counters
+  have kept their bits since family 10h.
 - **Throttling:** the kernel had lowered `perf_event_max_sample_rate` to 15,000, so it throttled
   250,007 and swole backed off to 1,000,003 in most runs, 500,009 in the rest. That took 4,200 to
   9,400 samples a second of calls, where PEBS takes about 20,000.
@@ -401,6 +402,18 @@ The report labels them that way.
 So `inspect --native` samples until it holds **20,000 samples** on either vendor, rather than
 for a fixed second. That is about a second of PEBS, and 2 to 5 s of IBS on a host that throttles
 it as this one does, capped at 10 s of wall time.
+
+### Zen 5 check
+
+On a Ryzen 9 9950X (Zen 5, `ibs_op` with `zen4_ibs_extensions`), Fedora kernel 7.3.3,
+`perf_event_paranoid` 1, with `CAP_PERFMON` granted to the swole binary alone, the shipped code
+read every sample's raw data with the Zen 3 layout: each valid `IbsOpRip` matched its sample's IP,
+and no record overran swole's budget. The end-to-end DRAM-chase test in `tests/inspect.rs` sampled
+and passed. rind `9c945bbb`'s `rsa2048_pkcs1_sha256_sign::ring` took 20,030 samples in 0.89 s of
+calls at the shipped period of 250,007, unthrottled, with 30 (0.15%) weighing nothing. Its latency
+landed 58.2% in `bn_sqrx8x_internal`, 30.0% in `mulx4x_internal`, and 7.5% in the kernel, spread
+over `adcx`/`adox` lines of 1.4% or less. The host ran other agents' builds at a load of about 45
+on 32 hardware threads.
 
 ## Reproduce
 
