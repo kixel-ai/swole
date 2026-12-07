@@ -97,6 +97,21 @@ fn counts_hardware_events_and_the_workers_of_each_call() {
 	let [alone, few, many, handed] = [0, 1, 2, 3].map(|i| &rows[i]);
 	// Its counts see only the calls they count, so no worker seen leaves its coverage unknown.
 	assert!(alone.get("threaded").is_none(), "{alone}");
+	// A call of a microsecond, whose counts are mostly the edges' own work, which no finding reads.
+	assert!(
+		alone["head"]["edge instructions:uk"]["value"].as_f64().is_some(),
+		"{alone}"
+	);
+	assert!(
+		err.contains("fixture.rs::alone: no diagnosis reads its counts"),
+		"{err}"
+	);
+	for finding in alone["findings"].as_array().into_iter().flatten() {
+		assert!(
+			!["ll-misses", "low-ipc", "branch-misses"].contains(&finding["kind"].as_str().unwrap()),
+			"{finding}"
+		);
+	}
 	for row in [few, many, handed] {
 		assert_eq!(row["threaded"], true, "{row}");
 		assert!(row["head"]["IPC:uk"]["value"].as_f64().is_some(), "{row}");

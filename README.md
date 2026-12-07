@@ -696,15 +696,20 @@ what each job gets; the native [fingerprint](#fingerprints) holds all of it.
   covers by time, since the counters say nothing finer. The count holds the edges' own kernel work, some
   six thousand instructions a call on an Intel Core Ultra 7 260K, which the run prints
   as the probe measured it rather than subtracting it, and which moves with the kernel's work
-  there, so each counter is the median of five counts, with their least and most. A count fails
+  there, so each counter is the median of five counts, with their least and most. Each
+  benchmark's counts carry that cost beside them (`edge instructions:uk` and `edge cycles:uk`),
+  and no diagnosis, cause, or scaling fit reads a benchmark's counts where it holds more than 5%
+  of its least instructions or cycles, as on a call of under some 120 thousand instructions
+  there: its ratios would say more of the edges' kernel work than of the call. The run names each
+  such benchmark and the share. A count fails
   the run where the session lost events, missed the switch at either edge of a call or one of a
   thread it sums inside it, or lost a counter to another tool. A thread
   outside the counted calls goes unseen, so a benchmark no count saw a worker in leaves its
   report's `threaded` out. Only the session runs elevated: an elevated swole runs everything else
-  unelevated, as [Privileges](#privileges) says. Without elevation, or where Windows lists no PMC
-  source that
-  counts instructions, as in a VM without its PMU passed through, `bench` times by wall clock with
-  process usage, saying why. `quick` fails on Windows, which has no shim to pin its clock and
+  unelevated, as [Privileges](#privileges) says. Without elevation, or where Windows lists none of
+  the PMC sources swole counts instructions with, as in a VM without its PMU passed through or on a
+  CPU whose sources swole does not know yet (AMD's are not validated), `bench` times by wall clock
+  with process usage, saying why. `quick` fails on Windows, which has no shim to pin its clock and
   randomness.
 
 A PMU holds only so many counters at once, and the kernel shares more among them by turns,
@@ -744,7 +749,7 @@ test sandbox through the executable batches run through, whose confinement decid
 | `test_io_uring` | `test` | an io_uring inside the sandbox |
 
 `--json` prints the same as one object: `schema_version`, `executable` (`path`, `cap_perfmon`,
-or `elevated` on Windows, and any `note`), the names of the checks not available under `degraded`, and `checks`, each with
+and on Windows `elevated`, and any `note`), the names of the checks not available under `degraded`, and `checks`, each with
 its `name`, `state`, `affects`, `detail`, `unlocks`, and `fix` commands. It exits 0 whatever is
 missing, and fails only when a probe itself errs.
 
@@ -794,14 +799,24 @@ sudo mount -o remount,gid=10,mode=0750 /sys/kernel/tracing   # now, for group 10
 On Windows, swole never asks for elevation: run it from an elevated terminal for counters. A token
 that Windows still refuses the session, as `runas /trustlevel` makes one elevated but stripped of
 Administrators, counts as unelevated, and its counters as denied. The
-elevated swole runs nothing itself. It relaunches itself under a restricted token, with
-Administrators for denying alone, every privilege but change notify dropped, and medium
-integrity, which Windows starts no ETW session for. That unelevated run builds and runs everything:
-Cargo, build scripts, and benchmarks, as a standard user would. The elevated process only starts
-and stops the sessions it asks for over a pair of anonymous pipes, which nothing the run starts
-inherits. Each trace stays in the elevated process's own scratch directory under the Windows
-`Temp`, which only administrators may open, and only the counts cross back. It counts only a
-process the run started, which runs as the same user, unelevated, at most medium integrity. The session is named `swole`, and a host's swoles take turns at it. Interrupted from
+elevated swole runs nothing itself. It relaunches itself under a restricted token, which runs
+everything: Cargo, build scripts, and benchmarks. What the split promises:
+
+- The run's token is unelevated: Administrators for denying alone, every privilege but change
+  notify dropped, medium integrity, and the account as the owner and, beside SYSTEM, the grantee
+  of what it creates. Windows starts no ETW session for it.
+- It holds no handle or path into the elevated process, which only starts and stops the sessions
+  it asks for over a pair of anonymous pipes, which nothing the run starts inherits, and accepts
+  nothing but probe, start, stop, and abort. It counts only a process the run started, which runs
+  as the same user, unelevated, at most medium integrity.
+- The elevated process's files are out of the run's reach. Each trace stays in its own scratch
+  directory under the Windows `Temp`, which only administrators may open and whose owner may not
+  re-ACL, and only the counts cross back.
+
+It promises no more. The run shares the terminal's console: it sees its output and can read input
+typed while it runs, though Windows refuses it writing input there. It shares the account's
+profile. And any process of the account can hold up a host's swoles through the session's name or
+its `Global\swole-etw-session` mutex. The session is named `swole`, and a host's swoles take turns at it. Interrupted from
 its console, swole stops the session, as it does once its unelevated run exits however it ended.
 One killed otherwise mid-count leaves it running, writing at most 4 GiB, which the next run fails
 on, naming it: `logman stop swole -ets` stops it.

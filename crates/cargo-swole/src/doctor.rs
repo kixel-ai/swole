@@ -162,9 +162,13 @@ impl Executable {
 	}
 
 	fn json(&self) -> Value {
-		// Windows has no capability to hold, only elevation, which the ETW session needs.
-		let held = if cfg!(windows) { "elevated" } else { "cap_perfmon" };
-		let mut value = json!({ "path": self.path, held: self.perfmon });
+		// Windows has no capability to hold, only elevation, which the ETW session needs: it reports
+		// `elevated` beside a `cap_perfmon` it never holds, so schema version 1's key stays.
+		let mut value = if cfg!(windows) {
+			json!({ "path": self.path, "cap_perfmon": false, "elevated": self.perfmon })
+		} else {
+			json!({ "path": self.path, "cap_perfmon": self.perfmon })
+		};
 		if let Some(note) = &self.note {
 			value["note"] = note.clone().into();
 		}
@@ -817,7 +821,7 @@ mod tests {
 			assert_eq!(check.state, State::Unsupported, "{check:?}");
 		}
 		assert_eq!(swole.json()["elevated"], false);
-		assert!(swole.json().get("cap_perfmon").is_none());
+		assert_eq!(swole.json()["cap_perfmon"], false);
 	}
 
 	#[test]
@@ -920,7 +924,11 @@ mod tests {
 		let exe = exe("/usr/bin/swole");
 		assert_eq!(
 			super::document(Some(&exe), &checks)["executable"],
-			json!({ "path": "/usr/bin/swole", if cfg!(windows) { "elevated" } else { "cap_perfmon" }: false })
+			if cfg!(windows) {
+				json!({ "path": "/usr/bin/swole", "cap_perfmon": false, "elevated": false })
+			} else {
+				json!({ "path": "/usr/bin/swole", "cap_perfmon": false })
+			}
 		);
 	}
 }

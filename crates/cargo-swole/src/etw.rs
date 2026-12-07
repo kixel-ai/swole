@@ -12,6 +12,36 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(windows)]
 pub mod broker;
+
+/// The instructions and cycles the probe measured an empty window's edges at, which each count of
+/// this run holds, by event, once probed.
+#[cfg(windows)]
+static EDGES: std::sync::OnceLock<Vec<(String, u64)>> = std::sync::OnceLock::new();
+
+/// Keeps what the probe measured the first pass's `events`' edges at.
+#[cfg(windows)]
+pub fn measured(events: &[(String, u32)], edges: &[u64]) {
+	let _ = EDGES.set(
+		events
+			.iter()
+			.map(|(name, _)| name.clone())
+			.zip(edges.iter().copied())
+			.collect(),
+	);
+}
+
+/// A call's edges' own instructions and cycles, which each of its counts holds, as measures beside
+/// them (`edge instructions:uk`), for a diagnosis to weigh: none before a probe.
+#[cfg(windows)]
+pub(crate) fn edges() -> Vec<crate::Measure> {
+	EDGES
+		.get()
+		.into_iter()
+		.flatten()
+		.filter(|(name, _)| ["instructions", "cycles"].contains(&name.as_str()))
+		.map(|(name, count)| crate::Measure::new(&format!("edge {name}:uk"), *count as f64, "events/call"))
+		.collect()
+}
 #[cfg(windows)]
 pub mod session;
 

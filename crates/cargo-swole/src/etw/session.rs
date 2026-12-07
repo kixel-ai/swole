@@ -123,8 +123,11 @@ pub fn probe() -> Result<Result<Probed, Unprobed>, String> {
 		.collect();
 	let absent: Vec<String> = absent.into_iter().map(|(name, _)| name).collect();
 	if wanted.first().is_none_or(|(name, _)| name != "instructions") {
+		// AMD's sources, which may name retired instructions otherwise, are not validated yet.
 		return Ok(Err(Unprobed::lacking(format!(
-			"Windows lists no PMC source that counts instructions ({}), as a VM without its PMU passed through",
+			"Windows lists none of the PMC sources swole counts instructions with ({}), only {}: a VM without \
+			 its PMU passed through lists none, and a CPU whose sources swole does not know yet lists others",
+			super::EVENTS[0].1.join(", "),
 			listed
 				.iter()
 				.map(|(_, name)| name.as_str())

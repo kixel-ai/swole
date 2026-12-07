@@ -1029,6 +1029,17 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		"{}",
 		metrics::details(paired.then_some(base_details), head_details, &changes, &pick)
 	);
+	// Each benchmark whose Windows counts are mostly the edges' own work, which no diagnosis,
+	// cause, or scaling fit reads, said rather than left silent.
+	for (name, measures) in head_details {
+		if let Some(share) = crate::diagnose::edge_share(measures) {
+			eprintln!(
+				"swole: {name}: no diagnosis reads its counts, {:.0}% of which is the edges' own work, past {:.0}%",
+				100.0 * share,
+				100.0 * crate::diagnose::EDGES
+			);
+		}
+	}
 	let [base_timed, head_timed] = swept(&times, &details);
 	print!("{}", crate::scaling::table(paired.then_some(&base_timed), &head_timed));
 	// A standalone run's own findings; a paired run's causes say why it moved instead.
@@ -1821,6 +1832,9 @@ fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_threa
 		cfg!(target_os = "linux"),
 	)?;
 	let measures = perf::sampled_measures(plan, &values).map_err(|err| format!("{}: {err}", job.label))?;
+	// The edges' own work each count holds, which decides whether a diagnosis reads them.
+	#[cfg(windows)]
+	let measures = [measures, crate::etw::edges()].concat();
 	Ok(Passes::Measures(measures, libc))
 }
 

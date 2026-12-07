@@ -274,8 +274,14 @@ fn sweeps<'a>(measures: &'a BTreeMap<String, Vec<Measure>>) -> Sides<'a> {
 	let mut out = Sides::new();
 	for (name, measures) in measures {
 		let Some((base, n)) = size(name) else { continue };
+		// A size's Windows counts, where mostly the edges' own work, which no growth fits.
+		let gated = crate::diagnose::edge_share(measures).is_some();
 		for (shown, names) in FITTED {
-			let Some(found) = names.iter().find_map(|name| measures.iter().find(|m| m.name == *name)) else {
+			let Some(found) = names
+				.iter()
+				.filter(|name| !(gated && name.contains(":uk")))
+				.find_map(|name| measures.iter().find(|m| m.name == *name))
+			else {
 				continue;
 			};
 			// Wall-clock moves between runs, as a measure of several samples does.

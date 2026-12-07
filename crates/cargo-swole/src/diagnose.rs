@@ -107,6 +107,41 @@ const SIMULATED: [(&[&str], &str); 4] = [
 /// `uk`, both at once, as Windows' ETW session counts.
 const RINGS: [&str; 3] = ["u", "k", "uk"];
 
+/// The most of a call's least `instructions:uk` or `cycles:uk` that the edges' own work, which each
+/// Windows count holds and which `edge instructions:uk` and `edge cycles:uk` measure, may be for a
+/// diagnosis to read Windows' counts: past it, a short call's instructions a cycle, misses per
+/// thousand instructions, and miss rates say more of the edges' kernel work than of the call.
+pub const EDGES: f64 = 0.05;
+
+/// The share of a call's Windows counts the edges' own work holds, the larger of its instructions'
+/// and cycles', where it is past [`EDGES`].
+pub fn edge_share(measures: &[Measure]) -> Option<f64> {
+	let get = |name: &str| measures.iter().find(|measure| measure.name == name);
+	["instructions", "cycles"]
+		.into_iter()
+		.filter_map(|name| {
+			let edge = get(&format!("edge {name}:uk"))?.value;
+			let least = Span::of(get(&format!("{name}:uk"))?).least;
+			Some(if least > 0.0 { edge / least } else { f64::INFINITY })
+		})
+		.reduce(f64::max)
+		.filter(|&share| share > EDGES)
+}
+
+/// `measures` as a diagnosis reads them: with `gated`, without Windows' `uk` counts and what
+/// derives from them.
+fn ungated(measures: &[Measure], gated: bool) -> std::borrow::Cow<'_, [Measure]> {
+	if gated {
+		measures
+			.iter()
+			.filter(|measure| !measure.name.contains(":uk"))
+			.cloned()
+			.collect()
+	} else {
+		measures.into()
+	}
+}
+
 /// The ring that holds a native count's user-space work in `measures`: Windows' `uk`, which counts
 /// it with the kernel's, where it counted that, else perf's `u`.
 fn user(measures: &[Measure]) -> &'static str {
@@ -346,6 +381,10 @@ impl Sides<'_> {
 /// pairs it; without, a count's regression, whose headline is its instructions. A sampled measure
 /// counts only past its spread.
 pub fn cause(base: &[Measure], head: &[Measure], timed: Option<f64>) -> Option<String> {
+	// Neither side's counts, where either's are mostly its edges'.
+	let gated = edge_share(base).is_some() || edge_share(head).is_some();
+	let (base, head) = (ungated(base, gated), ungated(head, gated));
+	let (base, head) = (&*base, &*head);
 	let sides = Sides { base, head };
 	let ring = user(head);
 	let at = |name: &str| format!("{name}:{ring}");
@@ -676,6 +715,11 @@ fn flagged(kind: &'static str, found: Option<(Evidence, f64)>, summary: &dyn Fn(
 /// the harness drops after the call retains it, and a dropped input frees it, so only growth across
 /// calls would say the call leaks, which one call cannot show.
 pub fn findings(single: &Single<'_>) -> Vec<Finding> {
+	let measures = ungated(single.measures, edge_share(single.measures).is_some());
+	let single = &Single {
+		measures: &measures,
+		..*single
+	};
 	let measures = single.measures;
 	// Native counts by the ring the run counted: user space alone, or on Windows, both rings.
 	let ring = user(measures);
@@ -1647,5 +1691,68 @@ mod tests {
 		assert!(table.contains("--all-details prints them all"), "{table}");
 		assert!(super::table(&large, true).contains("ll-misses"));
 		assert!(super::table(&std::collections::BTreeMap::new(), false).is_empty());
+	}
+
+	/// A Windows count of a call whose own work is `own` instructions at IPC 3, beside the edges'
+	/// 6,100 instructions and 9,100 cycles a call, the probe's on the maintainer's host.
+	fn windows_call(own: f64, misses: f64) -> Vec<Measure> {
+		let (instructions, cycles) = (own + 6100.0, own / 3.0 + 9100.0);
+		derive_all(&[
+			Measure::new("instructions:uk", instructions, "events"),
+			Measure::new("cycles:uk", cycles, "events"),
+			Measure::new("cache-misses:uk", misses, "events"),
+			// As perf::measures derives it from the same pass.
+			Measure::new("IPC:uk", instructions / cycles, "instructions/cycle"),
+			Measure::new("edge instructions:uk", 6100.0, "events/call"),
+			Measure::new("edge cycles:uk", 9100.0, "events/call"),
+		])
+	}
+
+	fn derive_all(measures: &[Measure]) -> Vec<Measure> {
+		let mut all = measures.to_vec();
+		all.extend(derive(measures, true));
+		all
+	}
+
+	#[test]
+	fn reads_no_diagnosis_from_counts_mostly_the_edges() {
+		// 2,000 instructions at IPC 3 count as IPC 0.63 beside the edges, which would read as low IPC.
+		let short = windows_call(2000.0, 4.0);
+		assert!(edge_share(&short).is_some_and(|share| share > 0.9));
+		let single = Single {
+			measures: &short,
+			profile: None,
+			quadratic: &[],
+			hot_code: None,
+			cold: false,
+			inherited: false,
+		};
+		assert!(findings(&single).is_empty());
+		// Read without its edges, as before the gate, the same count flags the call.
+		let blind: Vec<Measure> = short
+			.iter()
+			.filter(|measure| !measure.name.starts_with("edge "))
+			.cloned()
+			.collect();
+		let kinds: Vec<&str> = findings(&Single {
+			measures: &blind,
+			..single
+		})
+		.iter()
+		.map(|finding| finding.kind)
+		.collect();
+		assert!(kinds.contains(&"low-ipc"), "{kinds:?}");
+		// 500 to 520 instructions, slower: neither a cause from the counts nor code alignment.
+		let (base, head) = (windows_call(500.0, 0.0), windows_call(520.0, 0.0));
+		assert_eq!(cause(&base, &head, Some(0.03)), None);
+		// A million instructions with LLC MPKI 1.5 still reads as missing to memory.
+		let long = windows_call(1_000_000.0, 1500.0);
+		assert_eq!(edge_share(&long), None);
+		let single = Single {
+			measures: &long,
+			..single
+		};
+		let kinds: Vec<&str> = findings(&single).iter().map(|finding| finding.kind).collect();
+		assert!(kinds.contains(&"ll-misses"), "{kinds:?}");
 	}
 }
