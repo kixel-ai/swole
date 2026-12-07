@@ -150,8 +150,6 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			Err(err) => return Err(format!("cannot check build artifact path {}: {err}", path.display())),
 		}
 	}
-	// Taken first, so a shard names the working tree as it was when its run started.
-	let head_tree = options.shard.map(|_| crate::compare::working_tree()).transpose()?;
 	// Probed before anything builds, so the run says first what it can measure.
 	let mut native = Native::probe(Mode::Bench)?;
 	eprint!("{}", crate::indent(&native.host.describe()));
@@ -303,6 +301,13 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			BTreeMap::new()
 		}
 	};
+	// Once the head is built, so a shard names the working tree its build read, a lockfile Cargo
+	// rewrote included, for its report to name to the merge.
+	let head_tree = options
+		.shard
+		.filter(|_| options.report.is_some())
+		.map(|_| crate::compare::working_tree())
+		.transpose()?;
 	if let Some(job) = after.values().find(|job| job.codspeed) {
 		return Err(format!(
 			"{} is a benchmark of CodSpeed's crates, which only a count measures: write it with swole, \
@@ -334,10 +339,18 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		total: shard.total,
 		suite_compared: compared,
 		suite_names_hash: crate::shard::digest(names.iter().map(|name| (name.as_str(), sides(name)))),
+		cargo_args: options.cargo.clone(),
 	});
 	let names = match options.shard {
 		Some(shard) => {
 			let all = names.len();
+			// An empty shard would spawn no process to say which libc the suite's fingerprint holds.
+			if shard.total > all {
+				return Err(format!(
+					"--shard {}/{} splits {all} benchmarks into more shards than it has: shard by {all} or fewer",
+					shard.index, shard.total
+				));
+			}
 			let names: BTreeSet<String> = names
 				.into_iter()
 				.enumerate()
@@ -982,6 +995,11 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	if let Some(store) = store {
 		store.learn(&deviations)?;
 	}
+	// Each shard's, for the merge to fail on as this run does, should it flag the change.
+	let unprofiled_why: BTreeMap<String, String> = unprofiled
+		.iter()
+		.map(|(name, (_, err))| (name.clone(), err.clone()))
+		.collect();
 	// Before the output it names is removed, and the saved builds are blamed only for the base's.
 	unprofiled_flagged(&times, unprofiled).map_err(|(side, err)| {
 		failed_base(side == Which::Base);
@@ -1069,7 +1087,10 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 				head_tree,
 				times
 					.iter()
-					.map(|(name, times)| (name.clone(), crate::shard::Entry::of(times, ratios.get(name))))
+					.map(|(name, times)| {
+						let entry = crate::shard::Entry::of(times, ratios.get(name), unprofiled_why.get(name));
+						(name.clone(), entry)
+					})
 					.collect(),
 			);
 		}
@@ -2211,7 +2232,7 @@ impl Times {
 
 	/// Whether it ranks as moved: past its floor by its verdict where it has one, and by its raw
 	/// interval otherwise.
-	fn flagged(&self) -> bool {
+	pub(crate) fn flagged(&self) -> bool {
 		match self {
 			Self::Both {
 				judged: Some((_, judged)),

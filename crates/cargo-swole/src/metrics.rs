@@ -21,7 +21,7 @@ pub(crate) const WHOLE_LIMIT: u64 = 9_000_000_000_000_000;
 /// a new field keeps it.
 const SCHEMA_VERSION: u64 = 1;
 /// Bench reports use dispatch samples per call for AMD IBS function profiles.
-const BENCH_SCHEMA_VERSION: u64 = 2;
+pub(crate) const BENCH_SCHEMA_VERSION: u64 = 2;
 
 /// What a harness target prints before what each call of a benchmark processes.
 pub const THROUGHPUT: &str = "swole throughput ";

@@ -16,8 +16,7 @@ use crate::timing::Floor;
 /// The key of a shard's report that names the working tree it timed, as a Git tree.
 pub const HEAD_TREE: &str = "head_tree";
 
-/// The schema of the bench reports a merge reads and writes.
-const SCHEMA: u64 = 2;
+use crate::metrics::BENCH_SCHEMA_VERSION as SCHEMA;
 
 /// Which slice of the suite a run times: the `index`th, from 1, of `total`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,6 +54,8 @@ pub struct Suite {
 	pub suite_compared: usize,
 	/// The [`digest`] of the whole suite's names and sides.
 	pub suite_names_hash: String,
+	/// The cargo bench args each side built with, which pick features and profiles names miss.
+	pub cargo_args: Vec<String>,
 }
 
 /// A digest of each benchmark of a suite and which sides, the base's then the head's, have it.
@@ -82,6 +83,9 @@ pub struct Entry {
 	/// Its pairs, when both sides timed it by one timer.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	paired: Option<Paired>,
+	/// Why its change has no profile, which fails the merge should it flag the change.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	unprofiled: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -104,7 +108,7 @@ struct Paired {
 
 impl Entry {
 	/// The entry of `times`, whose pairs' log ratios are `ratios` when both sides paired.
-	pub fn of(times: &Times, ratios: Option<&Vec<f64>>) -> Self {
+	pub fn of(times: &Times, ratios: Option<&Vec<f64>>, unprofiled: Option<&String>) -> Self {
 		let side = |time: Option<Time>| {
 			time.map(|time| Side {
 				nanos: time.nanos,
@@ -124,6 +128,7 @@ impl Entry {
 			base: side(times.base()),
 			head: side(times.head()),
 			paired,
+			unprofiled: unprofiled.cloned(),
 		}
 	}
 
@@ -257,26 +262,32 @@ fn merged(mut shards: Vec<Report>) -> Result<Merged, String> {
 				return Err(differs(key));
 			}
 		}
+		if shard.suite.cargo_args != first.suite.cargo_args {
+			return Err(differs("the cargo bench args they built with"));
+		}
 		if shard.suite.suite_compared != first.suite.suite_compared
 			|| shard.suite.suite_names_hash != first.suite.suite_names_hash
 		{
 			return Err(differs("the suite they split"));
 		}
 	}
-	let present: BTreeSet<usize> = shards.iter().map(|shard| shard.suite.index).collect();
-	let missing: Vec<String> = (1..=total)
-		.filter(|index| !present.contains(index))
-		.map(|index| format!("{index}/{total}"))
-		.collect();
-	if !missing.is_empty() {
-		return Err(format!("missing shard {}", missing.join(", ")));
+	// Sorted and distinct, so the first index past its place names the first one missing.
+	for (position, shard) in shards.iter().enumerate() {
+		match shard.suite.index {
+			index if index == position + 1 => {}
+			index if index > position + 1 && index <= total => {
+				return Err(format!("missing shard {}/{total}", position + 1));
+			}
+			index => {
+				return Err(format!(
+					"{} is shard {index}/{total}, not of 1 to {total}",
+					shard.path.display()
+				));
+			}
+		}
 	}
-	if let Some(shard) = shards.iter().find(|shard| shard.suite.index > total) {
-		return Err(format!(
-			"{} is shard {}/{total}, past the last",
-			shard.path.display(),
-			shard.suite.index
-		));
+	if shards.len() < total {
+		return Err(format!("missing shard {}/{total}", shards.len() + 1));
 	}
 	// Every shard's benchmarks, each from the one shard that timed it.
 	let mut benchmarks: BTreeMap<String, (Value, Entry)> = BTreeMap::new();
@@ -324,6 +335,10 @@ fn merged(mut shards: Vec<Report>) -> Result<Merged, String> {
 	let mut reported = serde_json::Map::new();
 	for (name, (mut value, entry)) in benchmarks {
 		let timed = entry.times(paired).map_err(|err| format!("{name}: {err}"))?;
+		// As one run of the suite fails on a change its last pass flags but could not profile.
+		if let Some(err) = entry.unprofiled.as_ref().filter(|_| timed.flagged()) {
+			return Err(err.clone());
+		}
 		if let Times::Both {
 			judged: Some((_, judged)),
 			..
@@ -355,14 +370,14 @@ fn merged(mut shards: Vec<Report>) -> Result<Merged, String> {
 	Ok(Merged { report, times, details })
 }
 
-/// The measures of one side of a reported benchmark, but its time, which its times hold, with
-/// each unit from `units`, which keeps one copy of each for the run.
+/// The measures of one side of a reported benchmark as its run measured them, with each unit from `units`, which keeps one copy of each for the run.
 fn measures(side: &Value, units: &mut BTreeSet<&'static str>) -> Vec<Measure> {
 	let Some(side) = side.as_object() else {
 		return Vec::new();
 	};
 	side.iter()
-		.filter(|(name, _)| *name != "time")
+		// Its time, which its times hold, and a churn the report alone derives.
+		.filter(|(name, _)| !matches!(name.as_str(), "time" | "alloc_churn"))
 		.filter_map(|(name, measure)| {
 			let value = measure["value"].as_f64()?;
 			let unit = measure["unit"].as_str()?;
@@ -426,6 +441,7 @@ mod tests {
 				log_ratios: logs.to_vec(),
 				floor: Some(Floor { deviation, pairs: 8 }),
 			}),
+			unprofiled: None,
 		}
 	}
 
@@ -439,6 +455,7 @@ mod tests {
 			base: if base { side } else { None },
 			head: if base { None } else { side },
 			paired: None,
+			unprofiled: None,
 		}
 	}
 
@@ -469,6 +486,7 @@ mod tests {
 					total,
 					suite_compared: compared,
 					suite_names_hash: names.clone(),
+					cargo_args: vec!["-p".to_owned(), "net".to_owned()],
 				};
 				let value = json!({
 					"schema_version": SCHEMA,
@@ -547,6 +565,42 @@ mod tests {
 		shards.remove(1);
 		let err = merged(shards).err().unwrap();
 		assert!(err.contains("missing shard 2/3"), "{err}");
+	}
+
+	#[test]
+	fn refuses_shards_numbered_out_of_their_suite() {
+		// Three shards that claim a total far past them: named without listing each one missing.
+		let mut huge = shards(&suite(), 3);
+		for shard in &mut huge {
+			shard.suite.total = usize::MAX;
+		}
+		let err = merged(huge).err().unwrap();
+		assert_eq!(err, format!("missing shard 4/{}", usize::MAX));
+		let mut zero = shards(&suite(), 3);
+		zero[0].suite.index = 0;
+		let err = merged(zero).err().unwrap();
+		assert!(err.contains("is shard 0/3, not of 1 to 3"), "{err}");
+	}
+
+	#[test]
+	fn refuses_shards_built_with_other_cargo_args() {
+		let mut shards = shards(&suite(), 3);
+		shards[2].suite.cargo_args.push("--features=fast".to_owned());
+		let err = merged(shards).err().unwrap();
+		assert!(err.contains("differ in the cargo bench args"), "{err}");
+	}
+
+	#[test]
+	fn fails_on_a_change_it_flags_that_a_shard_could_not_profile() {
+		let flagged = |logs: Vec<f64>| {
+			let mut entry = both(&logs, 0.001);
+			entry.unprofiled = Some("x: no samples".to_owned());
+			vec![("added", one(false)), ("x", entry)]
+		};
+		let err = merged(shards(&flagged(vec![0.03; 21]), 2)).err().unwrap();
+		assert_eq!(err, "x: no samples");
+		// One its verdict leaves unchanged keeps no profile, as one run's does.
+		assert!(merged(shards(&flagged(vec![0.0; 21]), 2)).is_ok());
 	}
 
 	#[test]

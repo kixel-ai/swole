@@ -875,8 +875,8 @@ fn merges_shards_into_what_one_run_of_the_suite_reports() {
 	// The head doubles `slow`, trades `gone` for `new`, and times `flip` by its own clock.
 	std::fs::write(repo.join("benches/spin.rs"), shard_cases(4, "new", true)).unwrap();
 	// One cache, so every run keeps its A/A floors in one store, keyed as the suite is.
-	let swole = |args: &[&str]| {
-		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+	let run = |args: &[&str]| {
+		Command::new(env!("CARGO_BIN_EXE_swole"))
 			.arg("bench")
 			.args(args)
 			.current_dir(&repo)
@@ -886,7 +886,10 @@ fn merges_shards_into_what_one_run_of_the_suite_reports() {
 			.env_remove("CARGO_ENCODED_RUSTFLAGS")
 			.env_remove("RUSTFLAGS")
 			.output()
-			.unwrap();
+			.unwrap()
+	};
+	let swole = |args: &[&str]| {
+		let out = run(args);
 		succeeded(&out);
 		String::from_utf8(out.stdout).unwrap()
 	};
@@ -898,6 +901,14 @@ fn merges_shards_into_what_one_run_of_the_suite_reports() {
 	for (i, shard) in shards.iter().enumerate() {
 		swole(&["HEAD", "--shard", &format!("{}/3", i + 1), "--report", &path(shard)]);
 	}
+	// More shards than benchmarks would leave one empty, which no process fingerprints.
+	let out = run(&["HEAD", "--shard", "8/8", "--report", &path("empty.json")]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success());
+	assert!(
+		err.contains("splits 7 benchmarks into more shards than it has"),
+		"{err}"
+	);
 	let mut merge = vec!["--merge"];
 	let paths: Vec<String> = shards.iter().map(|shard| path(shard)).collect();
 	// In any order.
@@ -932,6 +943,7 @@ fn merges_shards_into_what_one_run_of_the_suite_reports() {
 				"total": 3,
 				"suite_compared": 5,
 				"suite_names_hash": hash,
+				"cargo_args": [],
 			})
 		);
 		assert_eq!(shard["head_tree"], merged["head_tree"]);

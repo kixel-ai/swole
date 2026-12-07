@@ -752,7 +752,7 @@ fn dirty_submodules(status: &str) -> Result<(), String> {
 			&& (*m == b'M' || *u == b'U')
 		{
 			return Err(format!(
-				"submodule {path} has uncommitted changes, which compare cannot count: commit them in it"
+				"submodule {path} has uncommitted changes, which swole cannot snapshot: commit them in it"
 			));
 		}
 	}

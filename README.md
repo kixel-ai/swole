@@ -880,20 +880,22 @@ the base normally.
 ### Shards
 
 A suite too slow for one runner splits across `n` with `swole bench <base> --shard <i>/<n>
---report shard-<i>.json` on each, `i` from 1: shard `i` times both sides of every `n`th benchmark
+--report ../shard-<i>.json` on each, `i` from 1, `n` no more than the suite's benchmarks: shard `i` times both sides of every `n`th benchmark
 of the sorted selection from the `i`th, so each parameterized family spreads across the runners.
 Every shard builds and lists the whole suite and judges its slice as one run of it would: its
 fewest pairs, its [floors'](#timing-floors) keys, and its significance all take the whole suite's
 compared count, never the slice's. Each shard's `--report` adds `shard` (`index`, `total`,
 `suite_compared`, and `suite_names_hash`, a digest of the suite's names and the sides each is on),
-`head_tree`, the Git tree of the working tree it timed, and each benchmark's exact times and pair
+`head_tree`, the Git tree of the working tree it built, every file Git would add included, so
+write each report outside the checkout or to an ignored path, and each benchmark's exact times and pair
 ratios under `shard`.
 
-`swole bench --merge shard-*.json --report merged.json` then prints the suite's table and writes
+`swole bench --merge ../shard-*.json --report merged.json` then prints the suite's table and writes
 its report, as one run's `--report` reads, keeping `head_tree`. It fails unless the reports are
 shards `1` to `n` of one suite, each once, of one base, one working tree, and one fingerprint on
-each side, and together hold every benchmark of the suite once. It judges every pair again at the
-significance all the shards' pairs split, as one run's last pass does. Run every shard on one
+each side, built with the same cargo bench args, and together hold every benchmark of the suite
+once. It judges every pair again at the significance all the shards' pairs split, as one run's
+last pass does, failing on a change it flags whose profile a shard could not take. Run every shard on one
 class of host: their floors are each runner's own, never pooled.
 
 ### Timing floors
