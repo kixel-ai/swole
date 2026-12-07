@@ -1,4 +1,6 @@
-//! Native Windows process accounting and live thread observations.
+//! Native Windows process accounting, live thread observations, and the edges of each counted
+//! call that swole's ETW session counts between.
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::io;
@@ -25,7 +27,28 @@ unsafe extern "system" {
 	fn K32GetProcessMemoryInfo(process: Handle, memory: *mut Memory, size: u32) -> i32;
 	fn GetThreadId(thread: Handle) -> u32;
 	fn CloseHandle(handle: Handle) -> i32;
+	fn GetCurrentThreadId() -> u32;
+	fn QueryPerformanceCounter(count: *mut i64) -> i32;
+	fn CreateWaitableTimerExW(attributes: *const c_void, name: *const u16, flags: u32, access: u32) -> Handle;
+	fn SetWaitableTimer(
+		timer: Handle,
+		due: *const i64,
+		period: i32,
+		routine: *const c_void,
+		argument: *const c_void,
+		resume: i32,
+	) -> i32;
+	fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
 }
+
+/// `CreateWaitableTimerExW`'s flag for a timer that expires at a finer grain than the system tick.
+const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x2;
+/// The access that sets and waits on a timer.
+const TIMER_ALL_ACCESS: u32 = 0x1F_0003;
+/// What `WaitForSingleObject` returns once the object is signaled.
+const WAIT_OBJECT_0: u32 = 0;
+/// `WaitForSingleObject`'s timeout that never ends.
+const INFINITE: u32 = u32::MAX;
 
 // Undocumented but stable since Vista: it walks one process's threads, where a Toolhelp snapshot
 // copies every thread on the host, which on a busy one takes tens of milliseconds a sample.
@@ -95,6 +118,107 @@ fn snapshot() -> Result<BTreeSet<u32>, String> {
 		return Err("found none of this process's threads".to_owned());
 	}
 	Ok(ids)
+}
+
+/// The edges of each counted call, which swole pairs with the hardware counts its ETW session
+/// attaches to every context switch: each edge has the calling thread wait on a timer, so the
+/// scheduler switches it out and back in, and a call's count runs from the switch in at its start
+/// to the switch out at its end. The harness reads no counter itself.
+pub struct Counters {
+	/// A high-resolution timer, whose wait takes about half a millisecond, where `Sleep(1)` takes a
+	/// whole system tick.
+	timer: Handle,
+	thread: u32,
+	/// The open window's first two clock reads, before and after its opening edge.
+	opened: Cell<[i64; 2]>,
+	/// Each closed window's four clock reads: before and after its opening edge, then before and
+	/// after its closing one.
+	windows: RefCell<Vec<[i64; 4]>>,
+}
+
+impl Counters {
+	pub fn open() -> Result<Self, String> {
+		// SAFETY: no attributes or name, and the access the edges need.
+		let timer = unsafe {
+			CreateWaitableTimerExW(
+				std::ptr::null(),
+				std::ptr::null(),
+				CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+				TIMER_ALL_ACCESS,
+			)
+		};
+		if timer.is_null() {
+			return Err(format!(
+				"cannot create a high-resolution timer for the count's edges: {}",
+				io::Error::last_os_error()
+			));
+		}
+		Ok(Self {
+			timer,
+			// SAFETY: it reads the calling thread's ID, which runs every counted call.
+			thread: unsafe { GetCurrentThreadId() },
+			opened: Cell::new([0; 2]),
+			windows: RefCell::new(Vec::with_capacity(crate::COUNTED_CALLS as usize)),
+		})
+	}
+
+	/// Opens a window: the switch back in after the edge is where its count starts.
+	#[inline(always)]
+	pub fn start(&self) {
+		let before = now();
+		self.edge();
+		self.opened.set([before, now()]);
+	}
+
+	/// Closes the window: the switch out at the edge is where its count ends.
+	#[inline(always)]
+	pub fn stop(&self) {
+		let before = now();
+		self.edge();
+		let after = now();
+		let [first, opened] = self.opened.get();
+		self.windows.borrow_mut().push([first, opened, before, after]);
+	}
+
+	/// The calling thread's ID, then each window's clock reads.
+	pub fn read(self) -> Result<Vec<u64>, String> {
+		let windows = self.windows.borrow();
+		Ok(std::iter::once(u64::from(self.thread))
+			.chain(windows.iter().flatten().map(|&at| at as u64))
+			.collect())
+	}
+
+	/// Waits on the timer, set half a millisecond out, so the thread switches out and back in: one
+	/// due sooner may expire at a tick just ahead, before the wait has switched the thread out.
+	fn edge(&self) {
+		let due: i64 = -5000;
+		// SAFETY: the timer is this one's, and the due time a valid relative 500 µs.
+		let waited = unsafe {
+			SetWaitableTimer(self.timer, &due, 0, std::ptr::null(), std::ptr::null(), 0) != 0
+				&& WaitForSingleObject(self.timer, INFINITE) == WAIT_OBJECT_0
+		};
+		assert!(
+			waited,
+			"cannot wait on the count's timer: {}",
+			io::Error::last_os_error()
+		);
+	}
+}
+
+impl Drop for Counters {
+	fn drop(&mut self) {
+		// SAFETY: the handle is this one's, and closed once.
+		unsafe { CloseHandle(self.timer) };
+	}
+}
+
+/// The performance counter, the clock ETW stamps swole's session's events with.
+#[inline(always)]
+fn now() -> i64 {
+	let mut count = 0;
+	// SAFETY: it writes one i64, and cannot fail from Windows XP on.
+	unsafe { QueryPerformanceCounter(&mut count) };
+	count
 }
 
 #[derive(Clone, Copy, Default)]
