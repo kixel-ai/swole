@@ -116,11 +116,11 @@ sweeps, and write `--report` JSON and `--out` metrics.
 
 | | swole | Criterion | CodSpeed | gungraun (iai-callgrind) | cargo-flamegraph |
 |---|:-:|:-:|:-:|:-:|:-:|
-| Deterministic instruction counts | ✅ | ❌ | ✅ | ✅ | ❌ |
+| Deterministic CPU simulation | ✅ | ❌ | ✅ | ✅ | ❌ |
 | Wall-clock timing | ✅ paired | ✅ | ✅ | ❌ | ❌ |
 | Compare a commit locally, in one command | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Likely cause of a regression | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Hot functions | ✅ | ❌ | ✅ | ✅ | ✅ |
+| Likely cause of a regression | ✅ local, in each compare | ❌ | ✅ hosted AI agent, on request | ❌ | ❌ |
+| Hot functions | ✅ | ❌ | ✅ flamegraphs | ✅ Callgrind profiles | ✅ flamegraphs |
 | Assembly diff against a base | ✅ | ❌ | ❌ | ❌ | ❌ |
 | No external service | ✅ | ✅ | ❌ | ✅ | ✅ |
 
