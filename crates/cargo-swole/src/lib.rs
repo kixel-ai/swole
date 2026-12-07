@@ -2350,14 +2350,19 @@ pub(crate) const NO_RDRAND: &str = "~0x4000000000000000";
 /// itself, since its value would decide which code a count runs.
 pub(crate) fn mask_rdrand(command: &mut Command, label: &str) -> Result<(), String> {
 	if let Some(value) = launched(command).get(OsStr::new(IA32CAP)) {
-		return Err(format!(
-			"{label}: {IA32CAP} is set to {}, but sim sets it to {NO_RDRAND} itself, hiding RDRAND from \
-			 OpenSSL-family libraries so their randomness repeats: unset it",
-			value.to_string_lossy()
-		));
+		return Err(format!("{label}: {}", ia32cap_set(value)));
 	}
 	command.env(IA32CAP, NO_RDRAND);
 	Ok(())
+}
+
+/// Why a run with [`IA32CAP`] set to `value` fails.
+pub(crate) fn ia32cap_set(value: &OsStr) -> String {
+	format!(
+		"{IA32CAP} is set to {}, but sim sets it to {NO_RDRAND} itself, hiding RDRAND from OpenSSL-family \
+		 libraries so their randomness repeats: unset it",
+		value.to_string_lossy()
+	)
 }
 
 /// The whole environment `command` launches with, with `preload` first in `LD_PRELOAD`, and when

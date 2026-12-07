@@ -1274,18 +1274,68 @@ fn fails_on_a_target_that_sets_the_rdrand_mask_itself() {
 }
 
 /// An emulated read inside a measured call would count the handler's instructions, so it fails.
+/// A scratch package of its own, since a target that always fails would fail any `sim` of
+/// swole's workspace.
 #[test]
 fn fails_on_a_cpu_clock_or_randomness_read_inside_a_measured_call() {
+	use std::io::Write;
+
 	let dir = scratch("hardware-measured");
+	package(&dir, "measured", "x", &[]);
+	let repo = dir.join("measured");
+	std::fs::OpenOptions::new()
+		.append(true)
+		.open(repo.join("Cargo.toml"))
+		.unwrap()
+		.write_all(b"\n[workspace]\n")
+		.unwrap();
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("benches/x.rs"),
+		r#"
+#[swole::bench]
+fn clock() -> u64 {
+	let (lo, hi): (u32, u32);
+	// SAFETY: rdtsc only writes edx:eax.
+	unsafe { std::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack)) };
+	u64::from(hi) << 32 | u64::from(lo)
+}
+
+#[swole::bench]
+fn random() -> u64 {
+	let value: u64;
+	// SAFETY: rdrand writes its register and the flags alone; a failed read returns zero.
+	unsafe { std::arch::asm!("rdrand {v}", v = out(reg) value, options(nomem, nostack)) };
+	value
+}
+
+fn main() {
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
 	for (bench, instruction) in [("clock", "rdtsc"), ("random", "rdrand")] {
 		let list = dir.join(bench);
-		std::fs::write(&list, format!("crates/swole/benches/hardware_measured.rs::{bench}\n")).unwrap();
-		let out = target(
-			"hardware_measured",
-			&["sim", "--jobs", "1", "--benchmarks", list.to_str().unwrap()],
-		)
-		.output()
-		.unwrap();
+		std::fs::write(&list, format!("benches/x.rs::{bench}\n")).unwrap();
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args([
+				"sim",
+				"--no-cache",
+				"--jobs",
+				"1",
+				"--benchmarks",
+				list.to_str().unwrap(),
+			])
+			.current_dir(&repo)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("hardware-measured-target"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.output()
+			.unwrap();
 		let err = String::from_utf8_lossy(&out.stderr);
 		assert!(!out.status.success(), "{err}");
 		assert!(
@@ -3351,6 +3401,15 @@ fn sampled() -> u64 {
 	std::thread::spawn(|| std::hint::black_box(1)).join().unwrap()
 }
 
+fn ia32cap() -> u64 {
+	std::env::var_os("OPENSSL_ia32cap").map_or(3, |value| value.len() as u64)
+}
+
+#[swole::bench(setup = ia32cap)]
+fn masked(n: &u64) -> u64 {
+	(0..*n).map(std::hint::black_box).sum()
+}
+
 fn main() { swole::main(); }
 "#,
 	)
@@ -3475,6 +3534,40 @@ fn main() { swole::main(); }
 	assert!(stderr.contains("building benchmarks"), "{stderr}");
 	assert!(stderr.contains("[reused] benches/main.rs::read"), "{stderr}");
 	assert!(reuse_line(&stderr).starts_with("1 of 2"), "{stderr}");
+
+	// A benchmark that reads sim's RDRAND mask publishes without an environment key, replays
+	// before and after a build, and fails against the warm cache once the variable is exported.
+	let masked = &["benches/main.rs::masked"];
+	let previous_results = results();
+	let (cold, stderr) = run(&member, &cache_a, masked, &[], &[]);
+	assert_eq!(results(), previous_results + 1, "{stderr}");
+	let (replayed, stderr) = run(&other, &cache_b, masked, &[], &[]);
+	assert!(
+		stderr.contains("[reused]") && !stderr.contains("building benchmarks"),
+		"{stderr}"
+	);
+	assert_eq!(replayed["benchmarks"], cold["benchmarks"]);
+	let (_, stderr) = run(
+		&other,
+		&home.join("cache-masked"),
+		&[masked[0], "benches/main.rs::sampled"],
+		&[],
+		&[],
+	);
+	assert!(stderr.contains("building benchmarks"), "{stderr}");
+	assert!(stderr.contains("[reused] benches/main.rs::masked"), "{stderr}");
+	let selection = cache_b.join("selection");
+	std::fs::write(&selection, masked[0]).unwrap();
+	let exported = command(&other, &cache_b)
+		.env("OPENSSL_ia32cap", "~0x0")
+		.arg("--benchmarks")
+		.arg(selection)
+		.args(["--", "--target-dir", "custom-target", "--bench", "main"])
+		.output()
+		.unwrap();
+	let stderr = String::from_utf8_lossy(&exported.stderr);
+	assert!(!exported.status.success(), "{stderr}");
+	assert!(stderr.contains("OPENSSL_ia32cap is set to ~0x0"), "{stderr}");
 
 	let key = ("SWOLE_SIM_ENV_KEY_FILE", key.to_str().unwrap());
 	let list = |repo: &Path, cache: &Path, row: Option<&str>| {

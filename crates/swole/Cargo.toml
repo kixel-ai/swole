@@ -37,10 +37,5 @@ harness = false
 name = "hardware"
 harness = false
 
-# Measured calls that read them, which sim refuses.
-[[bench]]
-name = "hardware_measured"
-harness = false
-
 [lints]
 workspace = true

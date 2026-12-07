@@ -7,7 +7,7 @@
 //! `SIGILL` handler emulates from a fixed seed during setup and refuses inside a measured call.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -55,8 +55,8 @@ pub(crate) struct Site {
 	/// `rax` to 15 for `r15`), and its width in bytes; zero for the others.
 	pub register: u8,
 	pub width: u8,
-	/// The function it is in.
-	pub function: String,
+	/// The name of each symbol whose range covers it, none in a stripped file's internal code.
+	pub functions: Vec<String>,
 }
 
 impl Site {
@@ -112,19 +112,63 @@ impl Patch {
 	}
 }
 
-/// The patch for `program`, which `command` runs, read once a run: its sites, after checking
-/// that no library it loads reads the counter or the generator where swole cannot leave it.
+/// Where a site is, for an error: its function, or its address alone where no symbol covers it.
+fn place(site: &Site) -> String {
+	match site.functions.first() {
+		Some(name) => format!("{name} at {:#x}", site.vaddr),
+		None => format!("{:#x}", site.vaddr),
+	}
+}
+
+/// What one ELF file holds: its sites, and whether it keeps a full symbol table, `.symtab`, which a
+/// stripped distribution library drops, leaving only the symbols it exports.
+struct Scan {
+	sites: Vec<Site>,
+	symtab: bool,
+}
+
+/// The scan of the file at `path`, read once a run for each contents it has, so a binary rebuilt
+/// at the same path, as each step of `swole bisect` builds one, is scanned again.
+fn scanned(path: &Path) -> Result<(blake3::Hash, Arc<Scan>), String> {
+	static SCANS: Mutex<BTreeMap<[u8; 32], Arc<Scan>>> = Mutex::new(BTreeMap::new());
+	let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+	let hash = blake3::hash(&bytes);
+	if let Some(scan) = SCANS.lock().expect("never poisoned").get(hash.as_bytes()) {
+		return Ok((hash, scan.clone()));
+	}
+	let scan = Arc::new(scan(&bytes).map_err(|e| format!("{}: {e}", path.display()))?);
+	SCANS
+		.lock()
+		.expect("never poisoned")
+		.insert(*hash.as_bytes(), scan.clone());
+	Ok((hash, scan))
+}
+
+/// The patch for `program`, which `command` runs: its sites, after checking that no library it
+/// loads reads the counter or the generator where swole cannot leave it. Each check is made once a
+/// run for the executable's contents, its directory, and the library path it loads by.
 pub(crate) fn prepare(command: &Command) -> Result<Arc<Patch>, String> {
-	static PATCHES: Mutex<BTreeMap<PathBuf, Arc<Patch>>> = Mutex::new(BTreeMap::new());
+	type Key = ([u8; 32], PathBuf, Option<OsString>);
+	static PATCHES: Mutex<BTreeMap<Key, Arc<Patch>>> = Mutex::new(BTreeMap::new());
 	let program = crate::executable(command)?;
 	let program = program
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", program.display()))?;
-	if let Some(patch) = PATCHES.lock().expect("never poisoned").get(&program) {
+	let (hash, scan) = scanned(&program)?;
+	let cwd = match command.get_current_dir() {
+		Some(dir) => dir.to_owned(),
+		None => std::env::current_dir().map_err(|e| format!("cannot read the working directory: {e}"))?,
+	};
+	let env: BTreeMap<OsString, OsString> = crate::launched(command).into_iter().collect();
+	let key = (
+		*hash.as_bytes(),
+		cwd.clone(),
+		env.get(OsStr::new("LD_LIBRARY_PATH")).cloned(),
+	);
+	if let Some(patch) = PATCHES.lock().expect("never poisoned").get(&key) {
 		return Ok(patch.clone());
 	}
-	let bytes = std::fs::read(&program).map_err(|e| format!("cannot read {}: {e}", program.display()))?;
-	let sites = sites(&bytes).map_err(|e| format!("{}: {e}", program.display()))?;
+	let sites = scan.sites.clone();
 	if sites.len() > MAX_SITES {
 		return Err(format!(
 			"{} has {} rdtsc, rdtscp, rdrand and rdseed instructions, more than the {MAX_SITES} swole's preload can emulate",
@@ -132,39 +176,39 @@ pub(crate) fn prepare(command: &Command) -> Result<Arc<Patch>, String> {
 			sites.len()
 		));
 	}
-	libraries(&program, command)?;
+	libraries(&program, &cwd, &env)?;
 	let patch = Arc::new(Patch { sites });
-	PATCHES.lock().expect("never poisoned").insert(program, patch.clone());
+	PATCHES.lock().expect("never poisoned").insert(key, patch.clone());
 	Ok(patch)
 }
 
 /// Fails unless each site in a library `program` loads is one swole knows leaves a count as it
 /// was: a copy of a system library would move `/proc/self/maps` and the libc the fingerprint names.
-fn libraries(program: &Path, command: &Command) -> Result<(), String> {
-	if crate::reuse::glibc_loader(program)?.is_none() {
+fn libraries(program: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> Result<(), String> {
+	let Some(loader) = crate::reuse::glibc_loader(program)? else {
 		return Ok(());
-	}
-	let cwd = match command.get_current_dir() {
-		Some(dir) => dir.to_owned(),
-		None => std::env::current_dir().map_err(|e| format!("cannot read the working directory: {e}"))?,
 	};
-	let env: BTreeMap<OsString, OsString> = crate::launched(command).into_iter().collect();
-	let mut list = crate::reuse::library_command(program, &cwd, &env);
+	let loader = std::fs::canonicalize(&loader).map_err(|e| format!("cannot resolve {loader}: {e}"))?;
+	let mut list = crate::reuse::library_command(program, cwd, env);
 	list.env_remove("LD_PRELOAD").env("LD_TRACE_LOADED_OBJECTS", "1");
 	let mut refused = Vec::new();
-	for path in crate::reuse::library_paths(&mut list, &cwd)?
+	for path in crate::reuse::library_paths(&mut list, cwd)?
 		.into_iter()
 		.collect::<BTreeSet<_>>()
 	{
 		let path = PathBuf::from(path);
-		for site in library_sites(&path)?.iter() {
-			if !exempt(&path, &site.function) {
-				refused.push(format!(
-					"{} in {} at {:#x}",
-					site.kind.name(),
-					site.function,
-					site.vaddr
-				));
+		let resolved = std::fs::canonicalize(&path).map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
+		let library = if resolved == loader {
+			Library::Loader
+		} else if path.file_name().is_some_and(|name| name == "libc.so.6") {
+			Library::Libc
+		} else {
+			Library::Other
+		};
+		let (_, scan) = scanned(&resolved)?;
+		for site in &scan.sites {
+			if !exempt(library, scan.symtab, site) {
+				refused.push(format!("{} in {}", site.kind.name(), place(site)));
 			}
 		}
 		if !refused.is_empty() {
@@ -180,44 +224,48 @@ fn libraries(program: &Path, command: &Command) -> Result<(), String> {
 	Ok(())
 }
 
-/// The sites of a library, read once a run.
-fn library_sites(path: &Path) -> Result<Arc<Vec<Site>>, String> {
-	static SITES: Mutex<BTreeMap<PathBuf, Arc<Vec<Site>>>> = Mutex::new(BTreeMap::new());
-	if let Some(sites) = SITES.lock().expect("never poisoned").get(path) {
-		return Ok(sites.clone());
-	}
-	let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-	let found = Arc::new(sites(&bytes).map_err(|e| format!("{}: {e}", path.display()))?);
-	SITES
-		.lock()
-		.expect("never poisoned")
-		.insert(path.to_owned(), found.clone());
-	Ok(found)
+/// Which system library a site is in, as [`exempt`] judges it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Library {
+	/// The loader the executable names (`PT_INTERP`).
+	Loader,
+	/// glibc's `libc.so.6`.
+	Libc,
+	Other,
 }
 
-/// Whether a site in the library at `path`, in `function`, leaves every count as it was. The
-/// loader times its own start-up (`_dl_start`, `dl_main`) before any preload's constructor can
-/// install a handler, but only `LD_DEBUG=statistics` prints what it read, and the arithmetic is
-/// the same whatever it read. glibc's adaptive mutexes read the counter only to back off a lock
-/// another thread holds, which a count other threads ran beside already samples.
-fn exempt(path: &Path, function: &str) -> bool {
-	let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+/// Whether a site leaves every count as it was. Only `rdtsc` ever does; `rdtscp`, `rdrand` and
+/// `rdseed` never. The loader times its own start-up before any preload's constructor can install
+/// a handler, but only `LD_DEBUG=statistics` prints what it read, and the arithmetic is the same
+/// whatever it read. glibc's adaptive mutexes read the counter only to back off a lock another
+/// thread holds, which a count other threads ran beside already samples: in a libc that keeps its
+/// `.symtab`, a site those functions cover, under any of their aliases; in a stripped one, which
+/// names only what it exports, a site no exported symbol covers, as those internal functions are,
+/// while one inside an exported function, such as `random`, still fails.
+fn exempt(library: Library, symtab: bool, site: &Site) -> bool {
+	if site.kind != Kind::Rdtsc {
 		return false;
-	};
-	// glibc names one function by several aliases, which differ in their leading underscores alone.
-	let function = function.trim_start_matches('_');
-	if name.starts_with("ld-linux") {
-		return matches!(function, "dl_start" | "dl_main");
 	}
-	name == "libc.so.6" && matches!(function, "pthread_mutex_lock" | "pthread_mutex_cond_lock")
+	match library {
+		Library::Loader => true,
+		Library::Libc if symtab => site.functions.iter().any(|function| {
+			matches!(
+				function.trim_start_matches('_'),
+				"pthread_mutex_lock" | "pthread_mutex_cond_lock"
+			)
+		}),
+		Library::Libc => site.functions.is_empty(),
+		Library::Other => false,
+	}
 }
 
 /// Every `rdtsc`, `rdtscp`, `rdrand` and `rdseed` in the code of the ELF file `bytes`, found by
 /// decoding each function from where its symbol or its unwind entry says it starts, never by
 /// searching the bytes, so a constant that happens to hold one is left alone. A site counts only
 /// when every function covering it decodes the same instruction there.
-pub(crate) fn sites(bytes: &[u8]) -> Result<Vec<Site>, String> {
+fn scan(bytes: &[u8]) -> Result<Scan, String> {
 	let file = object::File::parse(bytes).map_err(|e| format!("cannot parse it as ELF: {e}"))?;
+	let symtab = file.symbol_table().is_some();
 	// Each executable section's address range and file offset.
 	let code: Vec<(u64, u64, u64)> = file
 		.sections()
@@ -227,26 +275,33 @@ pub(crate) fn sites(bytes: &[u8]) -> Result<Vec<Site>, String> {
 			Some((section.address(), size.min(section.size()), offset))
 		})
 		.collect();
-	// Each function's start and end, by name where a symbol names it.
-	let mut names = BTreeMap::new();
+	// Each function's start and end, and each symbol's name with its range.
+	let mut named: Vec<(u64, u64, String)> = Vec::new();
 	let mut ranges = BTreeSet::new();
 	for symbol in file.symbols().chain(file.dynamic_symbols()) {
 		if symbol.kind() != SymbolKind::Text || symbol.size() == 0 {
 			continue;
 		}
-		let start = symbol.address();
-		ranges.insert((start, start + symbol.size()));
+		let (start, end) = (symbol.address(), symbol.address() + symbol.size());
+		ranges.insert((start, end));
 		if let Ok(name) = symbol.name() {
-			let name = name.split('@').next().unwrap_or(name);
-			names.entry(start).or_insert_with(|| name.to_owned());
+			named.push((start, end, name.split('@').next().unwrap_or(name).to_owned()));
 		}
 	}
+	named.sort();
+	named.dedup();
 	ranges.extend(unwound(&file)?);
-	let name = |address: u64| -> String {
+	// Only a symbol whose range holds the address names it: an unwind entry for unnamed code
+	// after an exported function is not that function.
+	let names = |address: u64| -> Vec<String> {
+		let mut names: Vec<String> = named
+			.iter()
+			.take_while(|(start, _, _)| *start <= address)
+			.filter(|(_, end, _)| address < *end)
+			.map(|(_, _, name)| name.clone())
+			.collect();
+		names.dedup();
 		names
-			.range(..=address)
-			.next_back()
-			.map_or_else(|| format!("{address:#x}"), |(_, name)| name.clone())
 	};
 	// Each site's decoding by every range covering it, which must agree.
 	let mut found: BTreeMap<u64, Site> = BTreeMap::new();
@@ -294,7 +349,7 @@ pub(crate) fn sites(bytes: &[u8]) -> Result<Vec<Site>, String> {
 				kind,
 				register,
 				width,
-				function: name(ip),
+				functions: names(ip),
 			};
 			match found.get(&ip) {
 				Some(seen) if *seen != site => {
@@ -327,7 +382,10 @@ pub(crate) fn sites(bytes: &[u8]) -> Result<Vec<Site>, String> {
 			found[ip].kind.name()
 		));
 	}
-	Ok(found.into_values().collect())
+	Ok(Scan {
+		sites: found.into_values().collect(),
+		symtab,
+	})
 }
 
 /// Each function range the `.eh_frame` unwind entries cover.
@@ -370,8 +428,9 @@ mod tests {
 	fn finds_each_instruction_with_its_length_and_register() {
 		let bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
 		// This test binary links no rdrand of its own, but its rdtsc reads must decode.
-		let found = sites(&bytes).unwrap();
-		for site in &found {
+		let found = scan(&bytes).unwrap();
+		assert!(found.symtab);
+		for site in &found.sites {
 			let at = site.offset as usize;
 			let code = &bytes[at..at + site.len];
 			match site.kind {
@@ -383,9 +442,11 @@ mod tests {
 		// Inlined into it, or in core's `_rdtsc` where a debug build calls it.
 		assert!(
 			found
+				.sites
 				.iter()
-				.any(|site| site.kind == Kind::Rdtsc && site.function.contains("rdtsc")),
-			"{found:?}"
+				.any(|site| site.kind == Kind::Rdtsc && site.functions.iter().any(|name| name.contains("rdtsc"))),
+			"{:?}",
+			found.sites
 		);
 	}
 
@@ -396,19 +457,74 @@ mod tests {
 		unsafe { std::arch::x86_64::_rdtsc() }
 	}
 
+	/// A copy of this test binary at one path, scanned, then stripped in place and scanned again:
+	/// the second scan sees the new contents, a stripped file, whose internal code no symbol names.
 	#[test]
-	fn exempts_only_the_loaders_and_glibcs_known_sites() {
-		let loader = Path::new("/lib64/ld-linux-x86-64.so.2");
-		let libc = Path::new("/lib/libc.so.6");
-		assert!(exempt(loader, "_dl_start"));
-		assert!(exempt(loader, "dl_main"));
-		assert!(!exempt(loader, "_dl_relocate_object"));
-		assert!(exempt(libc, "__pthread_mutex_lock"));
-		assert!(exempt(libc, "___pthread_mutex_lock"));
-		assert!(!exempt(libc, "pthread_mutex_unlock"));
-		assert!(!exempt(libc, "random"));
-		assert!(!exempt(Path::new("/lib/libssl.so.3"), "_dl_start"));
+	fn rescans_a_file_rewritten_at_its_path_and_names_no_code_a_stripped_file_hides() {
+		let dir = std::env::temp_dir().join(format!("swole-patch-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("bench");
+		std::fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
+		let (before, full) = scanned(&path).unwrap();
+		assert!(full.symtab);
+		let status = Command::new("strip").arg(&path).status().unwrap();
+		assert!(status.success());
+		let (after, stripped) = scanned(&path).unwrap();
+		assert_ne!(before, after);
+		assert!(!stripped.symtab);
+		let site = |scan: &Scan| {
+			scan.sites
+				.iter()
+				.find(|site| site.kind == Kind::Rdtsc)
+				.map(|site| (site.vaddr, site.functions.clone()))
+				.unwrap()
+		};
+		let (at, named) = site(&full);
+		assert!(!named.is_empty());
+		assert_eq!(site(&stripped), (at, Vec::new()));
+		std::fs::remove_dir_all(&dir).unwrap();
 		std::hint::black_box(rdtsc_for_test());
+	}
+
+	fn at(kind: Kind, functions: &[&str]) -> Site {
+		Site {
+			vaddr: 0x1000,
+			offset: 0,
+			len: 2,
+			kind,
+			register: 0,
+			width: 0,
+			functions: functions.iter().map(|name| (*name).to_owned()).collect(),
+		}
+	}
+
+	#[test]
+	fn exempts_only_the_loaders_and_glibcs_mutex_rdtsc() {
+		use Library::*;
+		// The loader's rdtsc anywhere, named or stripped, but no other instruction.
+		assert!(exempt(Loader, false, &at(Kind::Rdtsc, &[])));
+		assert!(exempt(Loader, true, &at(Kind::Rdtsc, &["_dl_relocate_object"])));
+		for kind in [Kind::Rdtscp, Kind::Rdrand, Kind::Rdseed] {
+			assert!(!exempt(Loader, false, &at(kind, &[])));
+			assert!(!exempt(Libc, false, &at(kind, &[])));
+			assert!(!exempt(Libc, true, &at(kind, &["__pthread_mutex_lock"])));
+		}
+		// A libc with its symbols: the mutexes alone, under any alias.
+		assert!(exempt(Libc, true, &at(Kind::Rdtsc, &["___pthread_mutex_lock"])));
+		assert!(exempt(
+			Libc,
+			true,
+			&at(Kind::Rdtsc, &["pthread_mutex_lock", "__pthread_mutex_lock"])
+		));
+		assert!(exempt(Libc, true, &at(Kind::Rdtsc, &["__pthread_mutex_cond_lock"])));
+		assert!(!exempt(Libc, true, &at(Kind::Rdtsc, &["pthread_mutex_unlock"])));
+		assert!(!exempt(Libc, true, &at(Kind::Rdtsc, &[])));
+		// A stripped libc: internal code no export covers, but never an exported function.
+		assert!(exempt(Libc, false, &at(Kind::Rdtsc, &[])));
+		assert!(!exempt(Libc, false, &at(Kind::Rdtsc, &["random"])));
+		// Any other library, never.
+		assert!(!exempt(Other, false, &at(Kind::Rdtsc, &[])));
+		assert!(!exempt(Other, true, &at(Kind::Rdtsc, &["pthread_mutex_lock"])));
 	}
 
 	#[test]
@@ -420,7 +536,7 @@ mod tests {
 			kind,
 			register,
 			width,
-			function: String::new(),
+			functions: Vec::new(),
 		};
 		let patch = Patch {
 			sites: vec![site(0x1a2b, Kind::Rdtsc, 2, 0, 0), site(0x30, Kind::Rdrand, 5, 9, 2)],

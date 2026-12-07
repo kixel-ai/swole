@@ -257,9 +257,15 @@ reaches fails the run, naming the instruction and its address, since the handler
 instructions would enter the count. OpenSSL, BoringSSL, and aws-lc mix `rdrand` into each draw
 of randomness, inside a measured call too, so every process Valgrind runs gets
 `OPENSSL_ia32cap=~0x4000000000000000`, which hides RDRAND from them alone, and they draw from
-the preload's `getrandom` instead; a target that sets `OPENSSL_ia32cap` itself fails the run. A library the executable loads that holds one fails the
-run too, but for the dynamic loader's startup timer, which only `LD_DEBUG=statistics` prints,
-and glibc's mutexes' back-off from a lock another thread holds. A `--program`, and a
+the preload's `getrandom` instead; a target that sets `OPENSSL_ia32cap` itself fails the run.
+
+A library the executable loads runs as installed, so one that holds any of those instructions
+fails the run, but for two kinds of `rdtsc` that move no count: anywhere in the dynamic loader
+the executable names, whose startup timer only `LD_DEBUG=statistics` prints, and in glibc's
+`libc.so.6` inside `pthread_mutex_lock` or `pthread_mutex_cond_lock`, which read it only to back
+off a lock another thread holds, or, in a stripped libc that names only what it exports, outside
+every exported function. Their `rdtscp`, `rdrand`, and `rdseed` fail it as any other library's
+do. A `--program`, and a
 target of CodSpeed's crates, which say nothing of which call they measure, run as built:
 their counts are sampled (`~`) already, never exact.
 
