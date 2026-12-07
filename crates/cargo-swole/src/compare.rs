@@ -520,7 +520,8 @@ impl Resolve for Side<'_> {
 /// nothing. A feature stays when a package Cargo builds, or the dependency a `package/feature`
 /// names, declares it, as `resolve` tells of a dependency outside the workspace; a named target
 /// stays when the features the side keeps enable its `required-features`, as `resolve` tells when
-/// its own features alone do not, and fails when only some of the packages with the name do. It refuses a
+/// its own features alone do not, and fails when only some of the packages with the name do,
+/// unless beside `--benches` or `--all-targets`. It refuses a
 /// `package/feature` under resolver 1, which applies it to the current package too, so the side
 /// could count it where the other does not.
 fn select(args: &[Arg], members: &Members, resolve: &mut dyn Resolve) -> Result<Selection, String> {
