@@ -29,9 +29,9 @@ use serde_json::{Map, Value, json};
 
 use crate::{Counter, Found, Job, Measure, callgrind, heap, inputs, metrics, sites};
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "../stat.rs"]
-mod stat;
+pub(crate) mod stat;
 
 /// A 128-bit hash with no dependency, stable for one build of the runner, whose own hash heads
 /// every record, so another build never reads this one's.
@@ -67,7 +67,7 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 /// The hash of the file at `path`'s contents, read a block at a time.
-fn hash_file(path: &Path) -> std::io::Result<String> {
+pub(crate) fn hash_file(path: &Path) -> std::io::Result<String> {
 	hash_contents(&mut std::fs::File::open(path)?)
 }
 
@@ -329,7 +329,7 @@ impl Reuse {
 		};
 		common.insert("Linux boot ID".to_owned(), boot.trim_end().to_owned());
 		common.insert("allocation library".to_owned(), crate::preload::heap_hash(true));
-		if counter.mode() == crate::Mode::Sim {
+		if matches!(&counter.kind, crate::CounterKind::Sim(probe) if probe.valgrind_dir().is_some()) {
 			// The fingerprint holds Valgrind's version; another install of it may load other tools and
 			// preloads, which sit beside the launcher.
 			let valgrind = crate::valgrind_path()?
@@ -411,16 +411,19 @@ impl Reuse {
 	}
 
 	/// The record of `job`'s benchmark if it holds, or the plan for a fresh measure.
-	pub(crate) fn lookup(&self, job: &Job, preload: &Path, dir: &Path) -> Result<Lookup, String> {
+	pub(crate) fn lookup(&self, job: &Job, preload: Option<&Path>, dir: &Path) -> Result<Lookup, String> {
 		let Some(name) = job.expect.as_ref().filter(|_| !job.codspeed) else {
 			return Ok(Lookup::Skip);
 		};
 		let mut command = job.command();
 		// Whatever the run would refuse, a reused result is refused too.
-		if self.mode == crate::Mode::Sim.name() {
+		if self.launcher.is_some() {
 			crate::mask_rdrand(&mut command, &job.label)?;
 		}
-		let mut env = crate::environment(&command, preload, &job.label, true)?;
+		let mut env = match preload {
+			Some(preload) => crate::environment(&command, preload, &job.label, true)?,
+			None => crate::launched(&command),
+		};
 		env.retain(|key, _| !key.as_encoded_bytes().starts_with(crate::PAD.as_bytes()));
 		let program = Path::new(command.get_program());
 		let args: Vec<&OsStr> = command.get_args().collect();
@@ -452,16 +455,36 @@ impl Reuse {
 		}
 		parts.insert("launch".to_owned(), launch.finish());
 		let mut set = Digest::new();
-		for (key, value) in env.iter().filter(|(key, _)| launched(&key.to_string_lossy())) {
+		for (key, value) in &env {
+			let relevant = launched(&key.to_string_lossy());
+			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+			let relevant = relevant
+				|| (self.mode == "sim"
+					&& self.launcher.is_none()
+					&& crate::swolesim::loader_variable(key.as_encoded_bytes()));
+			if !relevant {
+				continue;
+			}
 			set.field(key.as_encoded_bytes());
 			set.field(value.as_encoded_bytes());
 		}
 		parts.insert("harness, Cargo, and CodSpeed variables".to_owned(), set.finish());
+		let translated = self.mode == "sim" && self.launcher.is_none();
+		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		if translated {
+			parts.insert(
+				"environment layout".to_owned(),
+				crate::swolesim::launch_layout(env.keys().map(OsString::as_os_str)),
+			);
+		}
 		// A directory for each working directory, so a record of a checkout that is gone goes with it.
 		let place = self.dir.join(digest(cwd.as_os_str().as_encoded_bytes()));
 		let record = |slot: &str| {
 			let mut which = Digest::new();
 			which.field(self.mode.as_bytes());
+			if translated {
+				which.field(b"swolesim");
+			}
 			which.field(slot.as_bytes());
 			which.field(program.as_os_str().as_encoded_bytes());
 			which.field(cwd.as_os_str().as_encoded_bytes());
@@ -476,7 +499,7 @@ impl Reuse {
 				return Ok(Lookup::Fresh(why, None));
 			}
 		};
-		if let Some(path) = libraries.opaque_environment {
+		if let Some(path) = libraries.opaque_environment.filter(|_| preload.is_some()) {
 			return Ok(Lookup::Fresh(
 				format!("{} can read environ directly", path.display()),
 				None,
@@ -572,6 +595,12 @@ impl Reuse {
 			}
 		}
 		let found = decode(&record["found"]).map_err(|why| format!("{}: {why}; delete it", file.display()))?;
+		for (path, was) in &found.inputs.libraries {
+			if hash_file(path).ok().as_ref() != Some(was) {
+				return Ok(Err(format!("a loaded library changed: {}", path.display())));
+			}
+		}
+
 		// An open's file is checked against the open that recorded it, whichever side's record it is.
 		if let Some(opened) = found
 			.inputs
@@ -612,6 +641,9 @@ impl Reuse {
 			return Err("other threads may have run beside it".to_owned());
 		}
 		let trace = &found.inputs;
+		if !trace.environment_arrays.is_empty() {
+			return Err("it read the environment array directly".to_owned());
+		}
 		if !trace.window || !trace.measured.is_empty() {
 			return Err("it read the host in a measured call".to_owned());
 		}
@@ -976,6 +1008,7 @@ pub(crate) enum PortableFile {
 	Missing,
 	Size,
 	Contents,
+	LoaderStat,
 }
 
 impl Entry {
@@ -1109,6 +1142,14 @@ impl Entry {
 			}
 			_ => None,
 		}
+	}
+
+	/// Whether the loader stat follows the path to a file or a directory.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	pub(crate) fn loader_stat(&self) -> bool {
+		self.errno == 0
+			&& matches!(self.call.as_str(), "stat" | "fstat" | "fstatat")
+			&& matches!(self.flags, 0 | AT_EMPTY_PATH)
 	}
 
 	/// Replay the leaf of Rust's cgroup v2 quota walk in the current scope. The other files
@@ -1528,6 +1569,8 @@ pub(crate) fn encode(found: &Found) -> Result<Value, String> {
 		"env": values(&trace.env),
 		"first": values(&trace.first),
 		"files": trace.files,
+		"libraries": trace.libraries,
+		"metadata": trace.metadata,
 		"opens": trace.opened.values().flatten().map(|opened| &opened.line).collect::<Vec<_>>(),
 	}))
 }
@@ -1602,6 +1645,17 @@ pub(crate) fn decode(value: &Value) -> Result<Found, String> {
 			_ => return Err(bad("throughput")),
 		},
 	};
+	let libraries = if value["libraries"].is_null() {
+		BTreeMap::new()
+	} else {
+		serde_json::from_value(value["libraries"].clone()).map_err(|_| bad("loaded libraries"))?
+	};
+	let metadata = if value["metadata"].is_null() {
+		BTreeSet::new()
+	} else {
+		serde_json::from_value(value["metadata"].clone()).map_err(|_| bad("metadata digests"))?
+	};
+
 	let files: BTreeSet<String> = serde_json::from_value(value["files"].clone()).map_err(|_| bad("file list"))?;
 	let lines: Vec<String> = serde_json::from_value(value["opens"].clone()).map_err(|_| bad("open list"))?;
 	let mut trace = inputs::Trace::default();
@@ -1629,6 +1683,8 @@ pub(crate) fn decode(value: &Value) -> Result<Found, String> {
 			env: values(&value["env"])?,
 			first: values(&value["first"])?,
 			files,
+			libraries,
+			metadata,
 			opened: trace.opened,
 			window: true,
 			processes: 1,

@@ -46,6 +46,12 @@ pub struct Trace {
 	/// (`-> <target>`), an open or access mode (`mode=<mode>`), a statx mask (`mask=<mask>`),
 	/// and the call's flags (`flags=<hex>`). A process's look under `/proc/self/` at itself is left out.
 	pub files: BTreeSet<String>,
+	/// Loaded object bytes, including the ELF interpreter, outside the benchmark itself.
+	pub(crate) libraries: BTreeMap<PathBuf, String>,
+	/// The launch's full environment identity when setup read its pointer array directly.
+	pub(crate) environment_arrays: BTreeSet<String>,
+	/// Digests of the setup file metadata SwoleSim returned to benchmark code.
+	pub(crate) metadata: BTreeSet<String>,
 	/// Open-time observations indexed by the entry kept in the human-readable file list.
 	pub(crate) opened: BTreeMap<String, BTreeSet<Opened>>,
 	/// Cache evidence from successful calls, by file record.
@@ -95,7 +101,7 @@ pub type Digests = BTreeMap<(PathBuf, String), String>;
 
 /// A file's open-time identity, as swole's preload writes it; only Linux produces these.
 #[cfg(unix)]
-fn stamp(meta: &std::fs::Metadata) -> String {
+pub(crate) fn stamp(meta: &std::fs::Metadata) -> String {
 	use std::os::unix::fs::MetadataExt;
 	format!(
 		"{:016x}{:016x}{:016x}{:016x}{:016x}{:016x}{:016x}",
@@ -757,6 +763,10 @@ impl Trace {
 				.extend(values.iter().cloned());
 		}
 		self.files.extend(other.files.iter().cloned());
+		self.libraries
+			.extend(other.libraries.iter().map(|(path, hash)| (path.clone(), hash.clone())));
+		self.environment_arrays.extend(other.environment_arrays.iter().cloned());
+		self.metadata.extend(other.metadata.iter().cloned());
 		for (entry, opens) in &other.opened {
 			self.opened
 				.entry(entry.clone())
@@ -839,6 +849,16 @@ impl Trace {
 				Some(host)
 			})
 			.collect();
+		for (path, hash) in &self.libraries {
+			let name = path.file_name().unwrap_or(path.as_os_str());
+			host.insert(format!("library {} digest={hash}", name.to_string_lossy()));
+		}
+		for hash in &self.environment_arrays {
+			host.insert(format!("environment array digest={hash}"));
+		}
+		for hash in &self.metadata {
+			host.insert(format!("metadata digest={hash}"));
+		}
 		// Other opens stay path-only in `files`: a descriptor's target, such as stdin's terminal or
 		// pipe, can differ between runs.
 		for opened in self.opened.values().flatten().filter(|opened| opened.hashes(roots)) {

@@ -2,12 +2,12 @@
 
 ## Goal
 
-swole counts under Valgrind 3.28.0 (released 2026-10-23): `flake.nix` pins `3.28.0`, and the README's description of the CPU Valgrind presents matches what 3.28 reports.
+swole counts under Valgrind 3.28.0 (released 2026-10-23): `flake.nix` pins `3.28.0`, and the [reference](/docs/reference.md#fingerprints)'s description of the CPU Valgrind presents matches what 3.28 reports.
 
 ## Plan
 
 - swole's nixpkgs follows `quest/nixpkgs` (`flake.nix`), so the `quest` bump that first brings in a nixpkgs with Valgrind 3.28 fails evaluation, since `flake.nix` throws on any version but its pin; take this quest in that PR's place, or on that PR.
-- 3.28 advertises LZCNT on amd64 through its CPUID emulation, so code that picks an implementation at runtime may count differently: the fingerprint's Valgrind version starts new series, as intended. Re-check the README's `GenuineIntel` family/model paragraph against a run under 3.28.
+- 3.28 advertises LZCNT on amd64 through its CPUID emulation, so code that picks an implementation at runtime may count differently: the fingerprint's Valgrind version starts new series, as intended. Re-check the reference's `GenuineIntel` family/model paragraph against a run under 3.28.
 - Its new `VALGRIND_RUNNING_VERSION` client request adds nothing swole needs: the fingerprint already reads `valgrind --version`.
 - Maintainer kept this follow-up when picking https://github.com/kixel-ai/swole/pull/8 to merge (2026-11-26).
 

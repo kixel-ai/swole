@@ -22,10 +22,6 @@ Implementation guidance:
 
 - linux - x86_64 Linux instruction simulation
 
-## Required
-
-- [Core SwoleSim translator, single-pass heap, and opt-in sim integration](/quest/m1/swole-sim/core.md) - supplies the translator and cache simulator
-
 ## Related
 
 - [#256](https://github.com/kixel-ai/swole/issues/256)
