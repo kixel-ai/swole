@@ -35,14 +35,7 @@ pub fn suspended(command: &mut Command) {
 /// library did not load.
 pub fn inject(child: &mut Child, library: &Path) -> Result<(), String> {
 	let process = child.as_raw_handle() as HANDLE;
-	let loaded = load(process, library).and_then(|()| {
-		// SAFETY: the process's own handle, which `child` holds open.
-		let status = unsafe { NtResumeProcess(process) };
-		if status < 0 {
-			return Err(format!("cannot resume it (NTSTATUS {status:#x})"));
-		}
-		Ok(())
-	});
+	let loaded = load(process, library).and_then(|()| resume(process));
 	if let Err(err) = loaded {
 		let _ = child.kill();
 		let status = child.wait().map(|status| format!(" ({status})")).unwrap_or_default();
@@ -50,6 +43,16 @@ pub fn inject(child: &mut Child, library: &Path) -> Result<(), String> {
 			"swole's allocation library {} never loaded into the benchmark process{status}: {err}",
 			library.display()
 		));
+	}
+	Ok(())
+}
+
+/// Lets `process`, which [`suspended`] started, run.
+pub fn resume(process: HANDLE) -> Result<(), String> {
+	// SAFETY: a process handle, which the caller holds open.
+	let status = unsafe { NtResumeProcess(process) };
+	if status < 0 {
+		return Err(format!("cannot resume it (NTSTATUS {status:#x})"));
 	}
 	Ok(())
 }

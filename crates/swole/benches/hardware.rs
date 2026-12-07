@@ -1,9 +1,10 @@
 //! Benchmarks whose setup reads the CPU's clock and randomness through its own instructions,
 //! which `sim` patches out and answers with fixed values, and whose spins follow what it read, so
 //! a host value would move their counts; the setup also raises a `SIGILL` of its own, which its
-//! own handler must still get. One spins only when it sees the RDRAND mask `sim` sets.
+//! own handler must still get, through glibc's `sigaction`, so they build on x86_64 Linux alone.
+//! One spins only when it sees the RDRAND mask `sim` sets.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod read {
 	use std::arch::asm;
 	use std::ffi::c_void;
@@ -124,7 +125,7 @@ mod read {
 }
 
 /// How many times a case spins: what the reads returned, as a number under a thousand.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn drawn(case: u64) -> u64 {
 	assert!(
 		std::arch::is_x86_feature_detected!("rdrand") && std::arch::is_x86_feature_detected!("rdseed"),
@@ -137,7 +138,7 @@ fn drawn(case: u64) -> u64 {
 	(n ^ case) % 1000
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[swole::bench(args = [1, 2, 3, 4], setup = drawn)]
 fn spun(n: &u64) -> u64 {
 	(0..*n).map(std::hint::black_box).sum()

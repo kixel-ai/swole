@@ -192,8 +192,27 @@ impl Scratch {
 		Self::in_dir(&parent)
 	}
 
+	/// Creates scratch that only SYSTEM and Administrators may open, under a directory only they may
+	/// replace entries of, as an elevated process's files must be, out of an unelevated run's reach.
+	#[cfg(windows)]
+	pub(crate) fn administrators() -> Result<Self, String> {
+		Self::made(
+			&crate::windows::system_temp()?,
+			crate::windows::administrators_directory,
+		)
+	}
+
 	/// Creates scratch under the given parent.
 	pub(crate) fn in_dir(parent: &Path) -> Result<Self, String> {
+		#[cfg(unix)]
+		let create = |dir: &Path| std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(dir);
+		#[cfg(windows)]
+		let create = crate::windows::private_directory;
+		Self::made(parent, create)
+	}
+
+	/// Creates scratch under `parent` with `create`.
+	fn made(parent: &Path, create: impl Fn(&Path) -> std::io::Result<()>) -> Result<Self, String> {
 		static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 		// A directory already there may be another user's, or one a killed run left to a process
 		// whose ID this one now has, so it is never reused, and the next name is tried instead.
@@ -201,11 +220,7 @@ impl Scratch {
 		for _ in 0..64 {
 			let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 			let dir = parent.join(format!("swole-scratch-{}-{n}", std::process::id()));
-			#[cfg(unix)]
-			let created = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir);
-			#[cfg(windows)]
-			let created = crate::windows::private_directory(&dir);
-			match created {
+			match create(&dir) {
 				Ok(()) => return Ok(Self(dir)),
 				Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = dir,
 				Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
