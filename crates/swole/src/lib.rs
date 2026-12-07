@@ -319,11 +319,15 @@ fn run() -> Result<(), String> {
 			meter.heap = heap;
 		}
 		meter.open_setup();
+		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		valgrind::request(valgrind::SWOLE_SETUP, 0);
 		let built = std::mem::size_of_val(&*case.build) as i64;
 		let mut sampler = (case.build)();
 		// The box that holds the sampler, its kept input inline, and the one that held its
 		// builder, which the window frees, are the harness's, not the setup's.
 		meter.boxed.set(std::mem::size_of_val(&*sampler) as i64 - built);
+		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		valgrind::request(valgrind::SWOLE_SAMPLER, meter.boxed.get() as usize);
 		// Run by swole, a count of one call follows one call it does not count, so what a
 		// benchmark does once a process, such as a library's lazy setup reading the environment
 		// or probing a file, lands outside the count, as it would outside a timed sample. A
@@ -365,7 +369,9 @@ fn run() -> Result<(), String> {
 			};
 			writeln!(out, "{line}").map_err(|e| format!("cannot write to stdout: {e}"))
 		};
-		if counting && let Some(libc) = libc()? {
+		if (counting || swolesim())
+			&& let Some(libc) = libc()?
+		{
 			record(format_args!("{LIBC}{libc}"))?;
 		}
 		if watch.threaded == Some(true) {
@@ -518,6 +524,9 @@ use perf::Counters;
 /// it.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn started() -> Option<u64> {
+	if swolesim() {
+		return Some(0);
+	}
 	static STARTED: std::sync::OnceLock<Option<extern "C" fn() -> u64>> = std::sync::OnceLock::new();
 	let started = *STARTED.get_or_init(|| {
 		// SAFETY: the preload and the interposer define the symbol as a function of this signature.
@@ -537,13 +546,30 @@ fn started() -> Option<u64> {
 #[inline(always)]
 fn measuring(on: bool) {
 	#[cfg(target_os = "linux")]
-	perf::measuring(on);
+	if !swolesim() {
+		perf::measuring(on);
+	}
 	#[cfg(not(target_os = "linux"))]
 	let _ = on;
 }
 
+/// Whether the guest runs in the simulator that rejects thread creation.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn swolesim() -> bool {
+	valgrind::request(valgrind::SWOLE_SIM, 0) != 0
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn swolesim() -> bool {
+	false
+}
+
 /// How many threads the process has, as far as the harness can tell.
 fn threads() -> Result<usize, String> {
+	if swolesim() {
+		// SwoleSim rejects thread creation before a guest thread can start.
+		return Ok(1);
+	}
 	#[cfg(target_os = "linux")]
 	return perf::threads();
 	#[cfg(target_os = "macos")]
@@ -1590,12 +1616,20 @@ mod valgrind {
 	pub const DUMP_STATS_AT: usize = BASE + 3;
 	pub const START_INSTRUMENTATION: usize = BASE + 4;
 	pub const STOP_INSTRUMENTATION: usize = BASE + 5;
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	pub const SWOLE_SETUP: usize = 0x5357_0001;
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	pub const SWOLE_SAMPLER: usize = 0x5357_0002;
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	pub const SWOLE_SIM: usize = 0x5357_0003;
 
 	/// A client request: Valgrind's magic preamble, a no-op on the CPU, then the request,
 	/// which Valgrind reads from `args`.
 	#[inline(always)]
-	pub fn request(code: usize, arg: usize) {
+	pub fn request(code: usize, arg: usize) -> usize {
 		let args = [code, arg, 0, 0, 0, 0];
+		#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+		let result;
 		#[cfg(target_arch = "x86_64")]
 		// SAFETY: the rotations sum to 128, leaving rdi as it was, and `xchg rbx, rbx` changes
 		// nothing; under Valgrind, the request reads `args` and writes rdx.
@@ -1603,7 +1637,7 @@ mod valgrind {
 			std::arch::asm!(
 				"rol rdi, 3", "rol rdi, 13", "rol rdi, 61", "rol rdi, 51", "xchg rbx, rbx",
 				in("rax") args.as_ptr(),
-				inout("rdx") 0usize => _,
+				inout("rdx") 0usize => result,
 				options(nostack),
 			);
 		}
@@ -1615,13 +1649,17 @@ mod valgrind {
 				"ror x12, x12, #3", "ror x12, x12, #13", "ror x12, x12, #51", "ror x12, x12, #61",
 				"orr x10, x10, x10",
 				in("x4") args.as_ptr(),
-				inout("x3") 0usize => _,
+				inout("x3") 0usize => result,
 				options(nostack),
 			);
 		}
 		// Elsewhere Valgrind cannot run, so there is nothing to request.
 		#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-		let _ = args;
+		let result = {
+			let _ = args;
+			0
+		};
+		result
 	}
 }
 

@@ -247,7 +247,7 @@ mod tests {
 			),
 		]);
 		let mut counts = crate::Counts::none(&crate::Counter {
-			kind: crate::CounterKind::Valgrind(Box::new(crate::Fingerprint::fixture())),
+			kind: crate::CounterKind::Sim(Box::new(crate::Fingerprint::fixture())),
 			fingerprint: String::new(),
 			host: String::new(),
 		});

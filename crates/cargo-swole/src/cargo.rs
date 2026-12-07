@@ -1091,20 +1091,32 @@ impl Discovered {
 	/// counts what Valgrind lists; this returns the benchmarks only the host lists, which it skips.
 	/// A target of CodSpeed's crates runs every benchmark to list, so it keeps its native listing.
 	pub(crate) fn under_valgrind(&mut self) -> Result<BTreeSet<String>, String> {
+		let preload = crate::preload::sim()?;
+		self.relist("Valgrind", |native, label| {
+			crate::under_valgrind(native, label, &preload)?
+				.output()
+				.map_err(|e| format!("cannot run benchmark target {label} under Valgrind: {e}"))
+		})
+	}
+
+	/// Uses the names each harness target lists on the selected guest CPU.
+	pub(crate) fn relist(
+		&mut self,
+		backend: &str,
+		run: impl Fn(&Command, &str) -> Result<std::process::Output, String> + Sync,
+	) -> Result<BTreeSet<String>, String> {
 		let root = &self.root;
 		let listed = &self.listed;
-		// Installed once, before the listings that load it run at once.
-		let preload = crate::preload::sim()?;
 		let relist = |listed: &Listed| -> Relisted {
 			if listed.harness != Harness::Swole {
 				return Ok(None);
 			}
 			let native = list_command(&listed.target, &listed.launch, root);
-			let mut command = crate::under_valgrind(&native, &listed.target.name, &preload)?;
-			match run_list(&listed.target, &mut command, " under Valgrind")? {
+			let out = run(&native, &listed.target.name)?;
+			match listed_output(&listed.target, out, &format!(" under {backend}"))? {
 				Some((Harness::Swole, names)) => Ok(Some(names)),
 				_ => Err(format!(
-					"benchmark target {} lists through swole's harness natively, and not under Valgrind",
+					"benchmark target {} lists through swole's harness natively, and not under {backend}",
 					listed.target.name
 				)),
 			}
@@ -2346,6 +2358,14 @@ fn run_list(target: &Target, command: &mut Command, under: &str) -> Result<Optio
 	let out = command
 		.output()
 		.map_err(|e| format!("cannot run benchmark target {}{under}: {e}", target.name))?;
+	listed_output(target, out, under)
+}
+
+fn listed_output(
+	target: &Target,
+	out: std::process::Output,
+	under: &str,
+) -> Result<Option<(Harness, Vec<String>)>, String> {
 	if !out.status.success() {
 		return Err(format!(
 			"benchmark target {} failed listing its benchmarks{under} ({}):\n{}{}",

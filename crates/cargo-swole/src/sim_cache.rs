@@ -41,6 +41,8 @@ struct Target {
 	libc_path: PathBuf,
 	/// Inputs to loader selection, including absent earlier search candidates.
 	libraries: BTreeMap<String, Option<String>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	loader_settings: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -102,7 +104,10 @@ impl Cache {
 		);
 		insert("rustflags", flags_key(&roots, &flags));
 		insert("heap", preload::heap_hash(true));
-		let tools = reuse::tools(Path::new(&probe.valgrind_dir)).ok()?;
+		let tools = match probe.valgrind_dir() {
+			Some(dir) => reuse::tools(Path::new(dir)).ok()?,
+			None => crate::swolesim::BACKEND.to_owned(),
+		};
 		insert("tools", tools.clone());
 		insert(
 			"selection",
@@ -111,14 +116,18 @@ impl Cache {
 				.to_string(),
 		);
 		request.sim_key(&mut vars);
-		let primary = cargo::sim_default_linker(dir, &options.cargo)
-			.ok()
-			.filter(|default| *default)
-			.and_then(|_| build_tools(dir, &flags))
-			.map(|tools| {
-				vars.insert("build_tools".to_owned(), tools.into());
-				Key::new("swole sim build", &[], vars, BTreeMap::new())
-			});
+		// The pre-build index needs a portable attestation of both native and guest
+		// listings. SwoleSim currently replays each measured benchmark after discovery.
+		let primary = probe.valgrind_dir().and_then(|_| {
+			cargo::sim_default_linker(dir, &options.cargo)
+				.ok()
+				.filter(|default| *default)
+				.and_then(|_| build_tools(dir, &flags))
+				.map(|tools| {
+					vars.insert("build_tools".to_owned(), tools.into());
+					Key::new("swole sim build", &[], vars, BTreeMap::new())
+				})
+		});
 		let env_key = std::env::var_os(KEY_FILE).and_then(|path| {
 			let key = read_key(Path::new(&path));
 			if key.is_none() {
@@ -152,7 +161,7 @@ impl Cache {
 		counter: &Counter,
 		strict: bool,
 	) -> Option<Result<Counts, String>> {
-		let crate::CounterKind::Valgrind(probe) = &counter.kind else {
+		let crate::CounterKind::Sim(probe) = &counter.kind else {
 			return None;
 		};
 		if options.no_cache || !options.programs.is_empty() {
@@ -165,7 +174,9 @@ impl Cache {
 
 	fn count(&mut self, dir: &Path, options: &Options, counter: &Counter, strict: bool) -> Result<Counts, String> {
 		// A fresh count refuses it as each job launches; a replay, before any job does.
-		if let Some(value) = std::env::var_os(crate::IA32CAP) {
+		if self.probe.valgrind_dir().is_some()
+			&& let Some(value) = std::env::var_os(crate::IA32CAP)
+		{
 			return Err(crate::ia32cap_set(&value));
 		}
 		if let Some((prepared, hits)) = self.before_build(dir, options)? {
@@ -204,7 +215,12 @@ impl Cache {
 				Some(inputs)
 			});
 		}
-		let skipped = discovered.under_valgrind()?;
+		let preload = self.probe.valgrind_dir().map(|_| preload::sim()).transpose()?;
+		let skipped = if preload.is_some() {
+			discovered.under_valgrind()?
+		} else {
+			crate::swolesim::relist(&mut discovered, &self.probe.cpu)?
+		};
 		// Check the build before measurement makes target/swole for its own scratch files.
 		// With --target-dir elsewhere, that first mkdir can change a source directory's ctime.
 		self.sources = self
@@ -216,7 +232,6 @@ impl Cache {
 			jobs: discovered.jobs(),
 			skipped,
 		};
-		let preload = preload::sim()?;
 		let mut hits = BTreeMap::new();
 		let mut candidates = BTreeMap::new();
 		for job in prepared.jobs.iter().filter(|job| wanted(options, &job.label)) {
@@ -225,7 +240,7 @@ impl Cache {
 				continue;
 			}
 			if !self.targets.contains_key(&program) {
-				let target = self.target(job, &preload);
+				let target = self.target(job, preload.as_deref());
 				self.targets.insert(program.clone(), target);
 			}
 			if let Some(Some(target)) = self.targets.get(&program)
@@ -252,7 +267,7 @@ impl Cache {
 			},
 		)?;
 		let selected = prepared.jobs.iter().filter(|job| wanted(options, &job.label)).count();
-		self.publish(&discovered, prepared.skipped, candidates, selected, &preload)?;
+		self.publish(&discovered, prepared.skipped, candidates, selected, preload.as_deref())?;
 		Ok(counts)
 	}
 
@@ -366,7 +381,11 @@ impl Cache {
 			return Some("compiler:unset".to_owned());
 		}
 		// Unset, as a count requires, sim sets its own mask, which needs no secret either.
-		if matches!(phase, "run" | "list") && name == crate::IA32CAP && value.is_none() {
+		if self.probe.valgrind_dir().is_some()
+			&& matches!(phase, "run" | "list")
+			&& name == crate::IA32CAP
+			&& value.is_none()
+		{
 			return Some("ia32cap:masked".to_owned());
 		}
 		let mut hash = blake3::Hasher::new_keyed(self.env_key.as_ref()?);
@@ -381,7 +400,7 @@ impl Cache {
 	}
 
 	fn key(&self, name: &str, target: &Target) -> Key {
-		let vars = json!({
+		let mut vars = json!({
 			"schema": BENCHMARK,
 			"binary": target.binary,
 			"cwd": target.cwd,
@@ -390,6 +409,9 @@ impl Cache {
 			"heap": preload::heap_hash(true),
 			"tools": self.tools,
 		});
+		if let Some(settings) = &target.loader_settings {
+			vars["loader_settings"] = Value::from(settings.clone());
+		}
 		Key::new(
 			"swole sim",
 			&[name.to_owned()],
@@ -398,8 +420,39 @@ impl Cache {
 		)
 	}
 
-	fn target(&self, job: &Job, preload: &Path) -> Option<Target> {
-		self.loader_target(&job.command, &job.owned, preload)
+	fn target(&self, job: &Job, preload: Option<&Path>) -> Option<Target> {
+		if let Some(preload) = preload {
+			return self.loader_target(&job.command, &job.owned, preload);
+		}
+		// The worker records and verifies actual loaded objects alongside the other
+		// setup inputs. Its result may only replay with the same guest libc.
+		let mut loader_settings = blake3::Hasher::new();
+		for (name, value) in crate::launched(&job.command) {
+			let name = name.as_encoded_bytes();
+			if crate::swolesim::loader_variable(name) {
+				loader_settings.update(name);
+				loader_settings.update(b"\0");
+				loader_settings.update(value.as_encoded_bytes());
+				loader_settings.update(b"\0");
+			}
+		}
+		Some(Target {
+			binary: self.binary(Path::new(job.command.get_program()))?,
+			cwd: self.roots.relative(job.command.get_current_dir()?)?,
+			owned: BTreeMap::new(),
+			libc: self.probe.libc.clone(),
+			libc_path: PathBuf::new(),
+			libraries: BTreeMap::new(),
+			loader_settings: Some(loader_settings.finalize().to_hex().to_string()),
+		})
+	}
+
+	fn guest_traced(&self, name: &str, value: Option<&OsStr>) -> Option<String> {
+		if self.probe.valgrind_dir().is_some() && name == crate::IA32CAP && value.is_none() {
+			traced(Some(OsStr::new(crate::NO_RDRAND)))
+		} else {
+			traced(value)
+		}
 	}
 
 	fn loader_target(&self, command: &Command, owned: &BTreeMap<PathBuf, String>, preload: &Path) -> Option<Target> {
@@ -416,14 +469,15 @@ impl Cache {
 			return None;
 		}
 		let loader = PathBuf::from(reuse::glibc_loader(program).ok()??);
-		let guest = GuestLibraries::resolve(program, preload, Path::new(&self.probe.valgrind_dir), cwd, &env)?;
+		let guest = GuestLibraries::resolve(program, preload, Path::new(self.probe.valgrind_dir()?), cwd, &env)?;
 		let mapped = guest.paths.iter().map(PathBuf::from).collect::<BTreeSet<_>>();
 		let libc_path = mapped
 			.iter()
 			.find(|path| path.file_name().is_some_and(|name| name == "libc.so.6"))?
 			.clone();
 		for path in &mapped {
-			if path == preload || path == &libc_path || path == &loader || path.starts_with(&self.probe.valgrind_dir) {
+			if path == preload || path == &libc_path || path == &loader || path.starts_with(self.probe.valgrind_dir()?)
+			{
 				continue;
 			}
 			if reuse::imports_environ(path).ok()? {
@@ -447,6 +501,7 @@ impl Cache {
 			libc: guest.libc,
 			libc_path,
 			libraries,
+			loader_settings: None,
 		})
 	}
 
@@ -540,7 +595,7 @@ impl Cache {
 		}
 		let cached = loader_input(&cache)?;
 		let mut paths = BTreeSet::from([loader.to_owned(), cache.clone(), system_preload]);
-		paths.insert(Path::new(&self.probe.valgrind_dir).join("vgpreload_callgrind-amd64-linux.so"));
+		paths.insert(Path::new(self.probe.valgrind_dir()?).join("vgpreload_callgrind-amd64-linux.so"));
 		if cached.is_some() {
 			let tool = crate::which("ldconfig").unwrap_or_else(|| PathBuf::from("/sbin/ldconfig"));
 			let out = Command::new(tool)
@@ -616,6 +671,9 @@ impl Cache {
 				if let Some(name) = input.path.strip_prefix("run:") {
 					return self.environment("run", name, env.get(OsStr::new(name)).map(OsString::as_os_str));
 				}
+				if let Some(path) = input.path.strip_prefix("library:") {
+					return reuse::hash_file(&self.roots.absolute(path)?).ok();
+				}
 				let observed: FileInput = serde_json::from_str(&input.path).ok()?;
 				observed.current(&self.roots)
 			},
@@ -630,12 +688,17 @@ impl Cache {
 				}
 				for input in inputs {
 					if let Some(name) = input.path.strip_prefix("run:") {
-						let value = guest_traced(name, env.get(OsStr::new(name)).map(OsString::as_os_str));
+						let value = self.guest_traced(name, env.get(OsStr::new(name)).map(OsString::as_os_str));
 						found
 							.inputs
 							.env
 							.insert(name.to_owned(), BTreeSet::from([value.clone()]));
 						found.inputs.first.insert(name.to_owned(), BTreeSet::from([value]));
+					} else if let Some(path) = input.path.strip_prefix("library:") {
+						found
+							.inputs
+							.libraries
+							.insert(self.roots.absolute(path)?, input.seen.clone());
 					} else {
 						let file: FileInput = serde_json::from_str(&input.path).ok()?;
 						file.replay(&self.roots, &mut found.inputs)?;
@@ -662,6 +725,7 @@ impl Cache {
 	fn portable(&self, job: &Job, found: &Found, target: &Target) -> Option<(Vec<Input>, String)> {
 		if found.libc.as_deref() != Some(&target.libc)
 			|| found.inputs.opaque_input
+			|| (self.probe.valgrind_dir().is_none() && found.inputs.cache_partial)
 			|| !found.inputs.cgroup_callers.is_empty()
 			|| !found.inputs.cgroup_stat_callers.is_empty()
 			|| !found.inputs.quota_callers.is_empty()
@@ -683,9 +747,19 @@ impl Cache {
 			}
 		}
 		let mut observed = Vec::new();
+		for (path, hash) in &found.inputs.libraries {
+			if reuse::hash_file(path).ok().as_ref() != Some(hash) {
+				return None;
+			}
+			let portable = self.roots.relative(path).unwrap_or(path.to_str()?.to_owned());
+			observed.push(Input {
+				path: format!("library:{portable}"),
+				seen: hash.clone(),
+			});
+		}
 		for (name, seen) in &found.inputs.env {
 			let value = env.get(OsStr::new(name)).map(OsString::as_os_str);
-			if value != std::env::var_os(name).as_deref() || seen != &BTreeSet::from([guest_traced(name, value)]) {
+			if value != std::env::var_os(name).as_deref() || seen != &BTreeSet::from([self.guest_traced(name, value)]) {
 				return None;
 			}
 			observed.push(Input {
@@ -708,7 +782,9 @@ impl Cache {
 							.all(|caller| caller.as_deref().is_some_and(|caller| sizing.proves(&entry, caller)))
 				})
 			});
-			let kind = entry.portable(has_proof)?;
+			let kind = entry
+				.portable(has_proof)
+				.or_else(|| self.probe.valgrind_dir().is_none().then_some(PortableFile::Snapshot))?;
 			let resolved = if kind == PortableFile::Contents {
 				let mut paths = found.inputs.opened.get(line)?.iter().map(Opened::portable);
 				let path = paths.next()??;
@@ -750,6 +826,7 @@ impl Cache {
 		encoded["first"] = json!({});
 		encoded["files"] = json!([]);
 		encoded["opens"] = json!([]);
+		encoded["libraries"] = json!({});
 		let text = inspect::Texts::default().of(job)?;
 		Some((observed, json!({ "found": encoded, "text": text }).to_string()))
 	}
@@ -760,13 +837,13 @@ impl Cache {
 		skipped: BTreeSet<String>,
 		candidates: BTreeMap<String, PathBuf>,
 		selected: usize,
-		preload: &Path,
+		preload: Option<&Path>,
 	) -> Result<(), String> {
 		// Per-benchmark results name an actual executable even when its build or listing is opaque.
 		for (key, inputs, result) in self.pending.drain(..) {
 			self.tasks.store(&key, &inputs, &[result], Duration::ZERO)?;
 		}
-		let (Some(primary), Some(mut inputs)) = (&self.primary, self.sources.take()) else {
+		let (Some(primary), Some(mut inputs), Some(preload)) = (&self.primary, self.sources.take(), preload) else {
 			return Ok(());
 		};
 		if candidates.is_empty() || candidates.len() != selected {
@@ -847,7 +924,7 @@ impl Cache {
 				for (name, values) in trace.env {
 					let value = std::env::var_os(&name);
 					let seen = match is_guest {
-						true => guest_traced(&name, value.as_deref()),
+						true => self.guest_traced(&name, value.as_deref()),
 						false => traced(value.as_deref()),
 					};
 					if values != BTreeSet::from([seen]) || env.get(OsStr::new(&name)) != value.as_ref() {
@@ -893,6 +970,10 @@ impl FileInput {
 		let mut entry = Entry::parse(&self.line)?;
 		let path = roots.absolute(&entry.path)?;
 		match self.kind {
+			PortableFile::Snapshot => {
+				entry.path = path.to_str()?.to_owned();
+				entry.observe(None).ok()
+			}
 			PortableFile::Missing => {
 				entry.path = path.to_str()?.to_owned();
 				(entry.errno != 0 && entry.observe(None).ok()? == format!("error {}", entry.errno))
@@ -1110,15 +1191,6 @@ fn traced(value: Option<&OsStr>) -> Option<String> {
 	value.map(|value| crate::inputs::traced_hash(value.as_encoded_bytes()))
 }
 
-/// What a Valgrind guest reads of a variable the job's environment holds as `value`: sim's own
-/// RDRAND mask in place of an unset [`crate::IA32CAP`], which [`crate::mask_rdrand`] sets.
-fn guest_traced(name: &str, value: Option<&OsStr>) -> Option<String> {
-	match value {
-		None if name == crate::IA32CAP => traced(Some(OsStr::new(crate::NO_RDRAND))),
-		value => traced(value),
-	}
-}
-
 fn pseudo(path: &Path) -> bool {
 	["/proc", "/sys", "/dev"].iter().any(|root| path.starts_with(root))
 }
@@ -1133,6 +1205,7 @@ fn harness_var(name: &str) -> bool {
 			| "SWOLE_PROFILE"
 			| "SWOLE_COUNTERS"
 			| "SWOLE_INHERIT"
+			| "SWOLE_ONE_CPU"
 			| "SWOLE_ITERATIONS"
 			| "SWOLE_HEAP"
 	)
