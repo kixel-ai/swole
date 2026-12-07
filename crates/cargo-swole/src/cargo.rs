@@ -1674,10 +1674,21 @@ pub fn dependencies(dir: &Path, args: &[String]) -> Result<BTreeMap<String, Vec<
 /// `cargo tree`, which holds the features its dependencies, dev-dependencies included, unify into
 /// its target build.
 pub fn enabled(dir: &Path, args: &[String], tree: &[String]) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+	// Without a `--target`, `cargo tree` shares one node between a package's host and target
+	// builds when their features match, so the inverse cannot tell them apart; the build's own
+	// targets, configured or the host's, keep them separate as the build does.
+	let mut targets = Vec::new();
+	if !tree.iter().any(|arg| arg == "--target" || arg.starts_with("--target=")) {
+		let env = std::env::vars().collect();
+		for probed in probe(dir, args, &env)? {
+			targets.extend(["--target".to_owned(), probed.target]);
+		}
+	}
 	let run = |extra: &[&str]| {
 		let mut command = vec!["tree", "--color", "never", "--charset", "ascii", "--format", "{p}|{f}"];
 		command.extend(reach(args));
 		command.extend(tree.iter().map(String::as_str));
+		command.extend(targets.iter().map(String::as_str));
 		command.extend(extra);
 		let out = workspace(dir, args, &command)?;
 		String::from_utf8(out).map_err(|_| "cargo tree printed something not UTF-8".to_owned())
@@ -3818,6 +3829,45 @@ mod tests {
 		)
 		.unwrap();
 		assert_eq!(on["o"], BTreeSet::from(["f".to_owned()]), "{on:?}");
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn tells_a_target_build_from_a_host_build_sharing_a_dependent() {
+		let dir = std::env::temp_dir().join(format!("swole-shared-host-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		let write = |path: &str, contents: &str| {
+			let path = dir.join(path);
+			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+			std::fs::write(path, contents).unwrap();
+		};
+		write(
+			"Cargo.toml",
+			"[workspace]\nmembers = [\"b\", \"s\", \"z\"]\nresolver = \"3\"\n",
+		);
+		write(
+			"b/Cargo.toml",
+			"[package]\nname = \"b\"\nedition = \"2024\"\n\n[features]\nbench = []\nextra = []\n",
+		);
+		// `s` turns on `b`'s `bench` both where it is a normal dependency and where it is `z`'s
+		// build-dependency, which also turns on `extra`, so `b` is rooted twice and `s` once per
+		// build only when `cargo tree` is given the target.
+		write(
+			"s/Cargo.toml",
+			"[package]\nname = \"s\"\nedition = \"2024\"\n\n\
+			 [dependencies]\nb = { path = \"../b\", features = [\"bench\"] }\n",
+		);
+		write(
+			"z/Cargo.toml",
+			"[package]\nname = \"z\"\nedition = \"2024\"\n\n\
+			 [build-dependencies]\ns = { path = \"../s\" }\nb = { path = \"../b\", features = [\"extra\"] }\n",
+		);
+		for package in ["b", "s", "z"] {
+			write(&format!("{package}/src/lib.rs"), "");
+		}
+		write("z/build.rs", "fn main() {}\n");
+		let on = enabled(&dir, &[], &["-p", "b", "-p", "s", "-p", "z"].map(str::to_owned)).unwrap();
+		assert_eq!(on["b"], BTreeSet::from(["bench".to_owned()]), "{on:?}");
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 }
