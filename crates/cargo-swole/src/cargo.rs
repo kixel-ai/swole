@@ -1435,17 +1435,35 @@ pub(crate) fn workspace_root(dir: &Path, args: &[String]) -> Result<PathBuf, Str
 /// The members of a workspace, as a build selects among them.
 #[derive(Default)]
 pub struct Members {
-	/// Each member by name, with the names of its benchmark targets.
-	pub benches: BTreeMap<String, BTreeSet<String>>,
+	/// Each member by name.
+	pub packages: BTreeMap<String, Member>,
 	/// The members a build selects without `-p` or `--workspace`: the workspace's default
 	/// members from its root, or else the package of the manifest the build finds.
 	pub default: BTreeSet<String>,
-	/// Each member by name, with the names its manifest calls its dependencies, which a
-	/// `--features dependency/feature` may name.
-	pub dependencies: BTreeMap<String, BTreeSet<String>>,
 	/// Whether the workspace uses Cargo's resolver 1, which applies `--features` to the current
 	/// package too.
 	pub legacy: bool,
+}
+
+/// One workspace member, as a build selects its targets and features.
+#[derive(Default)]
+pub struct Member {
+	/// Each benchmark target by name, with its `required-features`.
+	pub benches: BTreeMap<String, Vec<String>>,
+	/// Each feature with what it enables, as Cargo lists them: the manifest's own and each
+	/// optional dependency's implicit one that no `dep:` suppresses.
+	pub features: BTreeMap<String, Vec<String>>,
+	/// Each dependency by the name its manifest calls it, which a `--features dependency/feature`
+	/// may name.
+	pub dependencies: BTreeMap<String, Dependency>,
+}
+
+/// A member's dependency, as a `--features dependency/feature` resolves it.
+pub struct Dependency {
+	/// The package's own name.
+	pub package: String,
+	/// Whether it is a path dependency, which may be another member.
+	pub path: bool,
 }
 
 /// The members of the workspace the build `args` select from `dir`.
@@ -1509,12 +1527,25 @@ pub fn members(dir: &Path, args: &[String]) -> Result<Members, String> {
 		Some(resolver) => resolver == "1",
 		None => package(&root)?.is_none_or(|package| matches!(package["edition"].as_str(), Some("2015" | "2018"))),
 	};
-	let (mut benches, mut dependencies) = (BTreeMap::new(), BTreeMap::new());
+	let mut members = BTreeMap::new();
 	for package in packages {
 		let name = package["name"]
 			.as_str()
 			.ok_or("cargo metadata listed a package without a name")?;
-		let targets = package["targets"]
+		let strings = |value: &Value, what: &str| -> Result<Vec<String>, String> {
+			value
+				.as_array()
+				.ok_or(format!("cargo metadata listed {what} of {name} that is no list"))?
+				.iter()
+				.map(|item| {
+					item.as_str()
+						.map(str::to_owned)
+						.ok_or(format!("cargo metadata listed {what} of {name} that is no string"))
+				})
+				.collect()
+		};
+		let mut benches = BTreeMap::new();
+		for target in package["targets"]
 			.as_array()
 			.ok_or(format!("cargo metadata listed package {name} without targets"))?
 			.iter()
@@ -1522,35 +1553,189 @@ pub fn members(dir: &Path, args: &[String]) -> Result<Members, String> {
 				target["kind"]
 					.as_array()
 					.is_some_and(|kinds| kinds.iter().any(|kind| kind == "bench"))
-			})
-			.map(|target| {
-				target["name"]
-					.as_str()
-					.map(str::to_owned)
-					.ok_or(format!("cargo metadata listed a target of {name} without a name"))
-			})
+			}) {
+			let bench = target["name"]
+				.as_str()
+				.ok_or(format!("cargo metadata listed a target of {name} without a name"))?;
+			// Cargo omits the key for a target that requires none.
+			let required = match &target["required-features"] {
+				Value::Null => Vec::new(),
+				required => strings(required, "a target's required features")?,
+			};
+			benches.insert(bench.to_owned(), required);
+		}
+		let features = package["features"]
+			.as_object()
+			.ok_or(format!("cargo metadata listed package {name} without features"))?
+			.iter()
+			.map(|(feature, enables)| Ok((feature.clone(), strings(enables, "a feature")?)))
 			.collect::<Result<_, String>>()?;
-		let named = package["dependencies"]
+		let dependencies = package["dependencies"]
 			.as_array()
 			.ok_or(format!("cargo metadata listed package {name} without dependencies"))?
 			.iter()
 			.map(|dependency| {
-				dependency["rename"]
+				let package = dependency["name"]
 					.as_str()
-					.or(dependency["name"].as_str())
-					.map(str::to_owned)
-					.ok_or(format!("cargo metadata listed a dependency of {name} without a name"))
+					.ok_or(format!("cargo metadata listed a dependency of {name} without a name"))?;
+				let called = dependency["rename"].as_str().unwrap_or(package);
+				let path = dependency["path"].is_string();
+				Ok((
+					called.to_owned(),
+					Dependency {
+						package: package.to_owned(),
+						path,
+					},
+				))
 			})
 			.collect::<Result<_, String>>()?;
-		benches.insert(name.to_owned(), targets);
-		dependencies.insert(name.to_owned(), named);
+		members.insert(
+			name.to_owned(),
+			Member {
+				benches,
+				features,
+				dependencies,
+			},
+		);
 	}
 	Ok(Members {
-		benches,
+		packages: members,
 		default,
-		dependencies,
 		legacy,
 	})
+}
+
+/// A member's resolved dependency, as Cargo's whole metadata lists it.
+pub struct Edge {
+	/// The package's own name.
+	pub package: String,
+	/// The name the member's code calls it, a `-` in it a `_`.
+	pub called: String,
+	/// The features the package declares.
+	pub features: BTreeSet<String>,
+}
+
+/// Each member's dependencies of the workspace the build `args` select from `dir`, as Cargo
+/// resolves them with every feature on, from its whole metadata: so only a
+/// `--features dependency/feature` naming one outside the workspace reads it.
+pub fn dependencies(dir: &Path, args: &[String]) -> Result<BTreeMap<String, Vec<Edge>>, String> {
+	let mut command = vec!["metadata", "--format-version", "1", "--all-features"];
+	command.extend(reach(args));
+	let out = workspace(dir, args, &command)?;
+	let metadata: Value =
+		serde_json::from_slice(&out).map_err(|e| format!("cargo metadata printed something not JSON: {e}"))?;
+	let packages: BTreeMap<&str, &Value> = metadata["packages"]
+		.as_array()
+		.ok_or("cargo metadata listed no packages")?
+		.iter()
+		.map(|package| {
+			Ok((
+				package["id"]
+					.as_str()
+					.ok_or("cargo metadata listed a package without an ID")?,
+				package,
+			))
+		})
+		.collect::<Result<_, String>>()?;
+	let name = |package: &Value| -> Result<String, String> {
+		package["name"]
+			.as_str()
+			.map(str::to_owned)
+			.ok_or("cargo metadata listed a package without a name".to_owned())
+	};
+	let members = metadata["workspace_members"]
+		.as_array()
+		.ok_or("cargo metadata listed no workspace members")?;
+	let mut edges = BTreeMap::new();
+	for node in metadata["resolve"]["nodes"]
+		.as_array()
+		.ok_or("cargo metadata listed no resolved nodes")?
+	{
+		if !members.contains(&node["id"]) {
+			continue;
+		}
+		let member = packages
+			.get(node["id"].as_str().unwrap_or_default())
+			.ok_or("cargo metadata resolved a member it does not list")?;
+		let mut found = Vec::new();
+		for dependency in node["deps"]
+			.as_array()
+			.ok_or("cargo metadata resolved a node without deps")?
+		{
+			let package = packages
+				.get(dependency["pkg"].as_str().unwrap_or_default())
+				.ok_or("cargo metadata resolved a dependency it does not list")?;
+			found.push(Edge {
+				package: name(package)?,
+				called: dependency["name"]
+					.as_str()
+					.ok_or("cargo metadata resolved a dependency without a name")?
+					.to_owned(),
+				features: package["features"]
+					.as_object()
+					.ok_or("cargo metadata listed a package without features")?
+					.keys()
+					.cloned()
+					.collect(),
+			});
+		}
+		edges.insert(name(member)?, found);
+	}
+	Ok(edges)
+}
+
+/// The features of each root row `cargo tree` prints for each member it builds of the workspace
+/// from `dir`, as the build `args` select it and `tree`, the selectors of one side, narrow it.
+/// A member's target build holds the features its dependencies, dev-dependencies included, unify
+/// into it, but a member a build script or proc macro also uses is rooted again for its host
+/// build, and `cargo tree` names neither row's kind, so a caller trusts only what every row agrees on.
+pub fn enabled(
+	dir: &Path,
+	args: &[String],
+	tree: &[String],
+) -> Result<BTreeMap<String, BTreeSet<BTreeSet<String>>>, String> {
+	let mut command = vec!["tree", "--depth", "0", "--color", "never", "--format", "{p}|{f}"];
+	command.extend(reach(args));
+	command.extend(tree.iter().map(String::as_str));
+	let out = workspace(dir, args, &command)?;
+	let out = String::from_utf8(out).map_err(|_| "cargo tree printed something not UTF-8".to_owned())?;
+	Ok(roots(&out))
+}
+
+/// The distinct feature sets of each path package's root rows in `out`, what
+/// `cargo tree --depth 0 --format {p}|{f}` printed.
+fn roots(out: &str) -> BTreeMap<String, BTreeSet<BTreeSet<String>>> {
+	let mut roots: BTreeMap<String, BTreeSet<BTreeSet<String>>> = BTreeMap::new();
+	for line in out.lines() {
+		let Some((package, features)) = line.split_once('|') else {
+			continue;
+		};
+		// A member is a path package, named `name v1.0.0 (/path)`; a registry's or Git's source
+		// is a URL.
+		let mut words = package.splitn(3, ' ');
+		let (Some(name), Some(_), Some(source)) = (words.next(), words.next(), words.next()) else {
+			continue;
+		};
+		if !source.starts_with('(') || source.contains("://") {
+			continue;
+		}
+		let features = features
+			.split(',')
+			.filter(|f| !f.is_empty())
+			.map(str::to_owned)
+			.collect();
+		roots.entry(name.to_owned()).or_default().insert(features);
+	}
+	roots
+}
+
+/// The flags of the build `args` that bound what Cargo may fetch, so a lookup reaches no further
+/// than the build may.
+fn reach(args: &[String]) -> Vec<&'static str> {
+	["--locked", "--offline", "--frozen"]
+		.into_iter()
+		.filter(|flag| args.iter().take_while(|arg| *arg != "--").any(|arg| arg == flag))
+		.collect()
 }
 
 /// The crates of the workspace the build `args` select from `dir`, as rustc names them in its
@@ -2446,6 +2631,60 @@ fn same_release(harness: Option<&str>) -> Result<(), String> {
 		 requirement to \"={runner}\" (`cargo update -p swole` cannot move an exact pin) or install the matching \
 		 runner with `cargo install cargo-swole --version {install}`"
 	))
+}
+
+/// Writes to `dir` a workspace of members `a`, `h`, `m`, and `o`, beside a package `ext` outside
+/// it: `a` has benchmarks, features, and renamed, `dep:`-suppressed, and outside dependencies,
+/// and `o`'s benchmark `w` requires its feature `f`, which only the proc macro `m`'s build script
+/// turns on, in `o`'s host build.
+#[cfg(test)]
+pub(crate) fn fixture(dir: &Path) {
+	let _ = std::fs::remove_dir_all(dir);
+	let write = |path: &str, contents: &str| {
+		let path = dir.join(path);
+		std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+		std::fs::write(path, contents).unwrap();
+	};
+	write(
+		"Cargo.toml",
+		"[workspace]\nmembers = [\"a\", \"h\", \"m\", \"o\"]\nexclude = [\"ext\"]\nresolver = \"3\"\n",
+	);
+	write(
+		"a/Cargo.toml",
+		"[package]\nname = \"a\"\nedition = \"2024\"\n\n\
+		 [dependencies]\no = { path = \"../o\", optional = true }\n\
+		 hidden = { path = \"../h\", package = \"h\", optional = true }\n\
+		 renamed = { path = \"../ext\", package = \"ext\" }\n\n\
+		 [features]\ndefault = [\"bench\"]\nbench = []\nquiet = [\"dep:hidden\"]\n\n\
+		 [[bench]]\nname = \"x\"\nharness = false\nrequired-features = [\"bench\"]\n\n\
+		 [[bench]]\nname = \"y\"\nharness = false\n",
+	);
+	write("a/src/lib.rs", "");
+	write("a/benches/x.rs", "fn main() {}\n");
+	write("a/benches/y.rs", "fn main() {}\n");
+	write(
+		"o/Cargo.toml",
+		"[package]\nname = \"o\"\nedition = \"2024\"\n\n[features]\nf = []\n\n\
+		 [[bench]]\nname = \"w\"\nharness = false\nrequired-features = [\"f\"]\n",
+	);
+	write("o/src/lib.rs", "");
+	write("o/benches/w.rs", "fn main() {}\n");
+	// A proc macro whose build script alone turns on `o`'s feature `f`, in `o`'s host build.
+	write(
+		"m/Cargo.toml",
+		"[package]\nname = \"m\"\nedition = \"2024\"\n\n[lib]\nproc-macro = true\n\n\
+		 [dependencies]\no = { path = \"../o\" }\n\n\
+		 [build-dependencies]\no = { path = \"../o\", features = [\"f\"] }\n",
+	);
+	write("m/src/lib.rs", "");
+	write("m/build.rs", "fn main() {}\n");
+	write("h/Cargo.toml", "[package]\nname = \"h\"\nedition = \"2024\"\n");
+	write("h/src/lib.rs", "");
+	write(
+		"ext/Cargo.toml",
+		"[package]\nname = \"ext\"\nedition = \"2024\"\n\n[features]\ne = []\n",
+	);
+	write("ext/src/lib.rs", "");
 }
 
 #[cfg(test)]
@@ -3480,6 +3719,82 @@ mod tests {
 		assert!(legacy(None, "edition = \"2018\"\n"));
 		assert!(!legacy(None, edition));
 		assert!(legacy(None, "edition = \"2021\"\nresolver = \"1\"\n"));
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn reads_each_roots_features() {
+		// `l` is rooted twice, beside a build script that uses it; a registry package is no member.
+		let out = "l v0.1.0 (/w/l)|a\n\n\
+			l v0.1.0 (/w/l)|a,serde\n\n\
+			p v0.1.0 (proc-macro) (/w/p)|\n\n\
+			r v0.1.0 (/w/r)|x\n\n\
+			s v1.0.0 (registry+https://github.com/rust-lang/crates.io-index)|std\n";
+		let set = |list: &[&str]| list.iter().map(|f| (*f).to_owned()).collect::<BTreeSet<_>>();
+		assert_eq!(
+			roots(out),
+			BTreeMap::from([
+				("l".to_owned(), BTreeSet::from([set(&["a"]), set(&["a", "serde"])])),
+				("p".to_owned(), BTreeSet::from([set(&[])])),
+				("r".to_owned(), BTreeSet::from([set(&["x"])])),
+			])
+		);
+	}
+
+	#[test]
+	fn reads_each_members_features_and_required_features() {
+		let dir = std::env::temp_dir().join(format!("swole-features-{}", std::process::id()));
+		super::fixture(&dir);
+
+		let members = members(&dir, &[]).unwrap();
+		let a = &members.packages["a"];
+		assert_eq!(
+			a.benches,
+			BTreeMap::from([("x".to_owned(), vec!["bench".to_owned()]), ("y".to_owned(), Vec::new())])
+		);
+		// Cargo lists the implicit feature of `o`, and none of `hidden`, which `dep:` suppresses.
+		assert_eq!(
+			a.features.keys().map(String::as_str).collect::<Vec<_>>(),
+			["bench", "default", "o", "quiet"]
+		);
+		assert_eq!(a.features["default"], ["bench"]);
+		assert_eq!(a.features["o"], ["dep:o"]);
+		assert_eq!(a.dependencies["hidden"].package, "h");
+		assert!(a.dependencies["hidden"].path);
+		assert_eq!(a.dependencies["renamed"].package, "ext");
+		assert!(!members.packages.contains_key("ext"));
+		// A dependency outside the workspace resolves only from the whole metadata, by the name
+		// the member's code calls it.
+		let edges = dependencies(&dir, &[]).unwrap();
+		let ext = edges["a"].iter().find(|edge| edge.package == "ext").unwrap();
+		assert_eq!(ext.called, "renamed");
+		assert_eq!(ext.features, BTreeSet::from(["e".to_owned()]));
+		// Cargo turns on `a`'s defaults, and `o`'s feature `f` only once a feature asks for it.
+		let set = |list: &[&str]| list.iter().map(|f| (*f).to_owned()).collect::<BTreeSet<_>>();
+		let on = enabled(&dir, &[], &["-p".to_owned(), "a".to_owned()]).unwrap();
+		assert_eq!(on["a"], BTreeSet::from([set(&["bench", "default"])]));
+		let on = enabled(
+			&dir,
+			&[],
+			&["-p", "a", "-p", "o", "--features", "o/f"].map(str::to_owned),
+		)
+		.unwrap();
+		assert!(on["a"].iter().all(|row| row.contains("o")), "{on:?}");
+		assert_eq!(on["o"], BTreeSet::from([set(&["f"])]));
+		// Only the packages selected are roots, as each that owns a benchmark is.
+		let on = enabled(&dir, &[], &["-p", "a"].map(str::to_owned)).unwrap();
+		assert!(!on.contains_key("o"), "{on:?}");
+		// `cargo tree` roots `o` twice beside `m`, its target build without `f` and its host build
+		// with it, and names neither row's kind.
+		let on = enabled(&dir, &[], &["-p", "o", "-p", "m"].map(str::to_owned)).unwrap();
+		assert_eq!(on["o"], BTreeSet::from([set(&[]), set(&["f"])]), "{on:?}");
+		let on = enabled(
+			&dir,
+			&[],
+			&["-p", "o", "-p", "m", "--features", "o/f"].map(str::to_owned),
+		)
+		.unwrap();
+		assert_eq!(on["o"], BTreeSet::from([set(&["f"])]), "{on:?}");
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 }
