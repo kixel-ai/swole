@@ -574,8 +574,9 @@ checkout, leaving out each `--features` none of the packages it builds declares,
 prints each it left out; a `--bench` is looked for among the packages
 Cargo builds, every member `--workspace` does not `--exclude`, which overrides `-p`, else those
 `-p` selects, else the default ones, and is left out, saying why, when the features the side keeps,
-its defaults, and `--all-features` do not enable its `required-features`, so a target a head adds
-with the feature it requires counts as added. A side left with none of the packages, or under
+its defaults, `--all-features`, and what other members' dependencies unify into it (from `cargo
+tree`) do not enable its `required-features`, so a target a head adds with the feature it requires
+counts as added; a name whose targets in two packages differ so fails, asking for one `-p`. A side left with none of the packages, or under
 `--workspace` none `--exclude` leaves, or none of the targets, unless beside `--benches` or
 `--all-targets`, or without the directory compare runs from or the manifest `--manifest-path`
 names, counts none, and its benchmarks read as added or removed. A selector neither side has
