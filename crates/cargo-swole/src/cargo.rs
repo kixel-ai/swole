@@ -1656,12 +1656,14 @@ pub fn dependencies(dir: &Path, args: &[String]) -> Result<BTreeMap<String, Vec<
 
 /// The features Cargo turns on for each member it builds of the workspace from `dir`, as the build
 /// `args` select it and `tree`, the selectors of one side, narrow it: from `cargo tree`, so with
-/// the features its dependencies, dev-dependencies included, unify into it.
+/// the features its dependencies, dev-dependencies included, unify into it. Build-dependencies and
+/// proc-macros stay out, since what they turn on is the host's build of a package, not the one
+/// a benchmark runs.
 pub fn enabled(dir: &Path, args: &[String], tree: &[String]) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
 	let mut command = vec![
 		"tree",
 		"--edges",
-		"normal,build,dev",
+		"normal,dev,no-proc-macro",
 		"--prefix",
 		"none",
 		"--format",
@@ -1677,8 +1679,7 @@ pub fn enabled(dir: &Path, args: &[String], tree: &[String]) -> Result<BTreeMap<
 			continue;
 		};
 		// A member is a path package, named `name v1.0.0 (/path)`; a registry's or Git's source
-		// is a URL. A package Cargo builds for both the host and the target lists its features
-		// once for each, and either may enable a target's `required-features`.
+		// is a URL.
 		let (name, source) = package.split_once(' ').unwrap_or((package, ""));
 		if !source.contains(" (") || source.contains("://") {
 			continue;

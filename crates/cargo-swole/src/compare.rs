@@ -706,7 +706,10 @@ fn select(args: &[Arg], members: &Members, resolve: &mut dyn Resolve) -> Result<
 				let lacked = format!("--bench {name}");
 				if offs.is_empty() {
 					selection.lacks.insert(lacked);
-				} else if offs.iter().all(|(_, off)| off.is_none()) {
+				} else if offs.iter().all(|(_, off)| off.is_none())
+					// Beside `--benches` or `--all-targets`, Cargo builds whichever of them it can.
+					|| (every_bench && offs.iter().any(|(_, off)| off.is_none()))
+				{
 					has_bench = true;
 					out.extend(["--bench".to_owned(), name.clone()]);
 				} else if let [(_, Some(off)), ..] = &offs[..]
@@ -1839,6 +1842,13 @@ mod tests {
 			err,
 			"--bench x names a target a builds and one c lacks the required features of: select one package with -p"
 		);
+		assert_eq!(
+			select(&["-p", "a", "-p", "c", "--bench", "x", "--benches"])
+				.unwrap()
+				.args
+				.unwrap(),
+			["-p", "a", "-p", "c", "--bench", "x", "--benches"]
+		);
 		let picked = select(&["-p", "c", "--bench", "x", "-F", "c/fuzz"]).unwrap();
 		assert_eq!(
 			picked.args.unwrap(),
@@ -1849,6 +1859,8 @@ mod tests {
 			cargo.asked,
 			[
 				strings(&["-p", "a", "-p", "b", "--target", "t"]),
+				strings(&["-p", "a", "-p", "c"]),
+				strings(&["-p", "a", "-p", "c"]),
 				strings(&["-p", "a", "-p", "c"]),
 				strings(&["-p", "a", "-p", "c"]),
 			]
