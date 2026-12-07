@@ -293,8 +293,16 @@ fn edges(pass: &[(String, u32)], cpus: &[usize], file: &Path) -> Result<Vec<[u64
 	let counts = windows
 		.iter()
 		.map(|window| {
-			super::count(&trace, process, thread, std::slice::from_ref(window), pass.len(), false)
-				.map(|count| count.values)
+			super::count(
+				&trace,
+				process,
+				thread,
+				&super::Told::Every,
+				std::slice::from_ref(window),
+				pass.len(),
+				false,
+			)
+			.map(|count| count.values)
 		})
 		.collect::<Result<Vec<_>, _>>()
 		.map_err(|err| format!("the probe's empty windows: {err}"))?;
@@ -908,7 +916,8 @@ mod tests {
 		let process = unsafe { GetCurrentProcessId() };
 		let (stretches, _) = super::super::stretches(&trace, process, 1).unwrap();
 		for (class, thread, window) in marked {
-			let count = super::super::count(&trace, process, thread, &[window], 1, false).unwrap();
+			let count =
+				super::super::count(&trace, process, thread, &super::super::Told::Every, &[window], 1, false).unwrap();
 			let expected = 2 * TURNS;
 			let off = count.values[0].abs_diff(expected);
 			// Each stretch past the first holds a switch's kernel work, as an edge does, which the
