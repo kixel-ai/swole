@@ -509,7 +509,11 @@ system calls are outside the input trace.
 
 With an mbx-cache remote configured, `sim` can reuse exact results across checkouts before
 building. The shared cache verifies the build and listing inputs, guest libraries, setup fixture contents,
-and missing paths. Unverified linker arguments or native library search paths require a build.
+and missing paths. Cargo's and rustc's own inputs (manifests, the lockfile, sources, and the
+directories Cargo lists) are verified by contents and a file's executable bit alone, as Git
+tracks them, so checkouts written under different umasks share a hit; what a build script
+reruns on keeps every permission bit, since a script can read them.
+Unverified linker arguments or native library search paths require a build.
 A run that needs to build can still replay individual exact results against the executables Cargo produced.
 Directory listings and metadata lookups stay local unless swole can prove the caller consumes only
 portable data, as with the sizing stat in Rust's `std::fs::read`.

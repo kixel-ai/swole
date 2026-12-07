@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
-use super::cache::{Cache, Roots, observe, tree, variable};
+use super::cache::{Cache, Roots, observe, source, tree, variable};
 use crate::inputs::{Artifact, ArtifactDirs, build_script_output};
 use crate::task_cache::{Input, Key};
 
@@ -414,7 +414,8 @@ impl Built {
 				return Err(format!("{} passes opaque arguments to the linker", output.display()));
 			}
 		}
-		let inputs = inputs(roots, request, self, |name| {
+		// sim's pre-build cache is shared across checkouts, which a umask leaves with different modes.
+		let inputs = inputs(roots, request, self, source, |name| {
 			environment(name).ok_or_else(|| Unkeyed(format!("cannot verify build environment variable {name}")))
 		})
 		.map_err(|Unkeyed(why)| why)?;
@@ -468,7 +469,7 @@ pub(super) fn record(
 	if !roots.checkout().contains(&request.root) {
 		return Ok(());
 	}
-	let inputs = match inputs(roots, request, built, |var| Ok(env(roots, var))) {
+	let inputs = match inputs(roots, request, built, observe, |var| Ok(env(roots, var))) {
 		Ok(inputs) => inputs,
 		Err(Unkeyed(why)) => {
 			eprintln!(
@@ -549,11 +550,13 @@ struct Inputs {
 	packages: BTreeMap<PathBuf, Vec<Input>>,
 }
 
-/// The inputs of the build `built` reports.
+/// The inputs of the build `built` reports, each pure Cargo or rustc one as `observe` says: what
+/// a build script reruns on is always [`tree`]'s, which keeps every permission bit.
 fn inputs(
 	roots: &Roots,
 	request: &Request,
 	built: &Built,
+	observe: fn(&Path, bool) -> String,
 	environment: impl Fn(&str) -> Result<Input, Unkeyed>,
 ) -> Result<Inputs, Unkeyed> {
 	let file = |path: &Path| -> Option<Input> {
@@ -802,6 +805,7 @@ fn members(root: &Path) -> Result<Vec<PathBuf>, Unkeyed> {
 mod tests {
 	use super::*;
 	use crate::cargo::Scratch;
+	use crate::test::cache::current;
 
 	#[test]
 	fn reads_every_path_a_dep_info_line_names() {
@@ -915,13 +919,68 @@ mod tests {
 				"env": [],
 			}))
 			.unwrap();
-		let Ok(inputs) = inputs(&roots, &request, &built, |var| Ok(env(&roots, var))) else {
+		let Ok(inputs) = inputs(&roots, &request, &built, observe, |var| Ok(env(&roots, var))) else {
 			panic!("the build is keyed");
 		};
 		// The workspace's task is found before the target directory is known, and a package's after.
 		let named = roots.relative(&header).unwrap();
 		assert!(!inputs.workspace.iter().any(|input| input.path == named));
 		assert!(inputs.packages[&manifest].iter().any(|input| input.path == named));
+	}
+
+	#[test]
+	fn sim_keys_what_a_script_watches_with_its_umask_bits() {
+		use std::os::unix::fs::PermissionsExt;
+		let scratch = Scratch::create().unwrap();
+		let root = scratch.0.join("ws");
+		let target = root.join("target");
+		let unit = target.join("debug/build/app/1");
+		let output = unit.join("run/stdout");
+		std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+		std::fs::create_dir_all(root.join("app/src")).unwrap();
+		std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\n").unwrap();
+		let manifest = root.join("app/Cargo.toml");
+		let fixture = root.join("app/fixture");
+		std::fs::write(&manifest, "").unwrap();
+		std::fs::write(&fixture, "fixture").unwrap();
+		std::fs::write(&output, "cargo:rerun-if-changed=fixture\n").unwrap();
+		let roots = Roots::new(&root, Some(&target)).unwrap();
+		let request = Request {
+			root: root.clone(),
+			vars: Default::default(),
+			env: Default::default(),
+			log: Some(None),
+		};
+		let id = "path+file:///ws/app#0.1.0";
+		let mut built = Built::default();
+		built.local.insert(id.into(), manifest.clone());
+		built
+			.note(&json!({
+				"reason": "build-script-executed",
+				"package_id": id,
+				"out_dir": unit.join("out"),
+				"env": [],
+			}))
+			.unwrap();
+		let mode = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+		mode(&manifest, 0o644);
+		mode(&fixture, 0o644);
+		let Ok(inputs) = inputs(&roots, &request, &built, source, |var| Ok(env(&roots, var))) else {
+			panic!("the build is keyed");
+		};
+		let package = &inputs.packages[&manifest];
+		let input = |path: &Path| {
+			let named = roots.relative(path).unwrap();
+			package.iter().find(|input| input.path == named).unwrap()
+		};
+		let (manifest_input, fixture_input) = (input(&manifest), input(&fixture));
+		assert!(manifest_input.seen.starts_with("source:"), "{}", manifest_input.seen);
+		assert!(fixture_input.seen.starts_with("file:"), "{}", fixture_input.seen);
+		// A umask's group-write bit misses only where the script, which can embed it, watches.
+		mode(&manifest, 0o664);
+		mode(&fixture, 0o664);
+		assert_eq!(current(&roots, manifest_input).as_ref(), Some(&manifest_input.seen));
+		assert_ne!(current(&roots, fixture_input).as_ref(), Some(&fixture_input.seen));
 	}
 
 	fn members_of(root: &Path) -> Result<Vec<PathBuf>, String> {
