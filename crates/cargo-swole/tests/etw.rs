@@ -167,38 +167,78 @@ fn an_elevated_swole_builds_and_runs_benchmarks_unelevated() {
 	)
 	.unwrap();
 	std::fs::create_dir_all(dir.join("benches")).unwrap();
-	// A source of its own each run, so no build cache replays the build script rather than run it.
-	let nonce = std::time::SystemTime::now()
-		.duration_since(std::time::UNIX_EPOCH)
-		.unwrap()
-		.as_nanos();
-	std::fs::write(dir.join("build.rs"), format!("// {nonce}\n{CHECK}\n{BUILD}")).unwrap();
-	std::fs::write(dir.join("benches/elevation.rs"), format!("{CHECK}\n{BENCH}")).unwrap();
-	let records = dir.join("records");
-	std::fs::create_dir_all(&records).unwrap();
-	let swole = |args: &[&std::ffi::OsStr]| {
-		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
-			.args(args)
-			.current_dir(&*dir)
-			.env("CARGO_TARGET_DIR", dir.join("target"))
-			.env("SWOLE_TEST_ELEVATION", &records)
-			.output()
-			.unwrap();
-		succeeded(&out)
-	};
-	swole(&["list".as_ref()]);
-	let report = dir.join("report.json");
-	swole(&["bench".as_ref(), "--report".as_ref(), report.as_os_str()]);
-	let mut kinds = std::collections::BTreeSet::new();
-	for entry in std::fs::read_dir(&records).unwrap() {
-		let entry = entry.unwrap();
-		let name = entry.file_name().into_string().unwrap();
-		let record = std::fs::read_to_string(entry.path()).unwrap();
-		// Not elevated, and refused a session for want of it: ERROR_ACCESS_DENIED.
-		assert_eq!(record, "elevated=0 trace=5", "{name}");
-		kinds.insert(name.split('-').next().unwrap().to_owned());
+	std::fs::write(
+		dir.join("benches/elevation.rs"),
+		format!(
+			"{CHECK}
+{BENCH}"
+		),
+	)
+	.unwrap();
+	// Each shape of elevated token a terminal can hold, since the run's token and the broker's files
+	// take their defaults from it: this process's own; UAC consent's, which leaves Administrators the
+	// default owner; and the built-in Administrator's or one with UAC off, which leaves the account.
+	let shapes = [
+		("own", duplicate as fn() -> HANDLE),
+		("consented", consented),
+		("account-owned", || {
+			let token = duplicate();
+			owned_by(token, user());
+			token
+		}),
+	];
+	for (shape, token) in shapes {
+		// A source of its own each run, so no build cache replays the build script rather than run it.
+		let nonce = std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.unwrap()
+			.as_nanos();
+		std::fs::write(
+			dir.join("build.rs"),
+			format!(
+				"// {nonce}
+{CHECK}
+{BUILD}"
+			),
+		)
+		.unwrap();
+		let records = dir.join(format!("records-{shape}"));
+		std::fs::create_dir_all(&records).unwrap();
+		let swole = |args: &[&std::ffi::OsStr]| {
+			let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+			command
+				.args(args)
+				.current_dir(&*dir)
+				.env("CARGO_TARGET_DIR", dir.join("target"))
+				.env("SWOLE_TEST_ELEVATION", &records);
+			let out = run_as(token(), command, &dir);
+			let err = String::from_utf8_lossy(&out.stderr).into_owned();
+			assert!(
+				out.status.success(),
+				"{shape}: {}
+{err}",
+				String::from_utf8_lossy(&out.stdout)
+			);
+		};
+		swole(&["list".as_ref()]);
+		let report = dir.join("report.json");
+		swole(&["bench".as_ref(), "--report".as_ref(), report.as_os_str()]);
+		let mut kinds = std::collections::BTreeSet::new();
+		for entry in std::fs::read_dir(&records).unwrap() {
+			let entry = entry.unwrap();
+			let name = entry.file_name().into_string().unwrap();
+			let record = std::fs::read_to_string(entry.path()).unwrap();
+			// Not elevated, refused a session for want of it (ERROR_ACCESS_DENIED), and refused the
+			// right to re-ACL the broker's scratch directory.
+			assert_eq!(record, "elevated=0 trace=5 scratch=refused", "{shape}: {name}");
+			kinds.insert(name.split('-').next().unwrap().to_owned());
+		}
+		assert_eq!(
+			kinds,
+			["bench", "build"].map(str::to_owned).into(),
+			"{shape}: {records:?}"
+		);
 	}
-	assert_eq!(kinds, ["bench", "build"].map(str::to_owned).into(), "{records:?}");
 }
 
 #[test]
@@ -264,6 +304,71 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
 	fn GetCurrentProcess() -> *mut c_void;
+	fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> *mut c_void;
+	fn Process32FirstW(snapshot: *mut c_void, entry: *mut Entry) -> i32;
+	fn Process32NextW(snapshot: *mut c_void, entry: *mut Entry) -> i32;
+	fn CreateFileW(name: *const u16, access: u32, share: u32, security: *mut c_void, disposition: u32, flags: u32, template: *mut c_void) -> *mut c_void;
+	fn CloseHandle(handle: *mut c_void) -> i32;
+	fn GetLastError() -> u32;
+}
+
+/// PROCESSENTRY32W.
+#[repr(C)]
+struct Entry {
+	size: u32,
+	usage: u32,
+	process: u32,
+	heap: usize,
+	module: u32,
+	threads: u32,
+	parent: u32,
+	priority: i32,
+	flags: u32,
+	exe: [u16; 260],
+}
+
+/// What opening, to re-ACL it, each broker scratch directory an ancestor of this process made
+/// did: `open` once Windows allowed one, `refused` when it denied every one there, `missing`
+/// when there was none. Each is named for the broker's PID and a count, since this process may
+/// not list the Windows `Temp`: a name not there is not found, and one there but denied refused.
+fn scratch() -> &'static str {
+	let mut parents = std::collections::HashMap::new();
+	unsafe {
+		// TH32CS_SNAPPROCESS
+		let snapshot = CreateToolhelp32Snapshot(2, 0);
+		let mut entry: Entry = std::mem::zeroed();
+		entry.size = size_of::<Entry>() as u32;
+		let mut more = Process32FirstW(snapshot, &mut entry);
+		while more != 0 {
+			parents.insert(entry.process, entry.parent);
+			more = Process32NextW(snapshot, &mut entry);
+		}
+		CloseHandle(snapshot);
+	}
+	let temp = std::path::Path::new(&std::env::var_os("SystemRoot").unwrap()).join("Temp");
+	let (mut found, mut process) = (false, std::process::id());
+	// The broker is at most a few generations up; a reused PID could otherwise loop.
+	for _ in 0..16 {
+		let Some(&parent) = parents.get(&process) else { break };
+		process = parent;
+		for n in 0..64 {
+			let path: Vec<u16> = temp
+				.join(format!("swole-scratch-{process}-{n}"))
+				.to_string_lossy()
+				.encode_utf16()
+				.chain([0])
+				.collect();
+			// WRITE_DAC, sharing all, OPEN_EXISTING, and FILE_FLAG_BACKUP_SEMANTICS, which opens a directory.
+			let handle = unsafe { CreateFileW(path.as_ptr(), 0x40000, 7, std::ptr::null_mut(), 3, 0x0200_0000, std::ptr::null_mut()) };
+			if handle as isize != -1 {
+				unsafe { CloseHandle(handle) };
+				return "open";
+			}
+			// ERROR_ACCESS_DENIED
+			found |= unsafe { GetLastError() } == 5;
+		}
+	}
+	if found { "refused" } else { "missing" }
 }
 
 fn record(kind: &str) {
@@ -294,7 +399,7 @@ fn record(kind: &str) {
 			ControlTraceW(handle, std::ptr::null(), properties.as_mut_ptr().cast(), 1);
 		}
 		let path = std::path::Path::new(&dir).join(format!("{kind}-{}", std::process::id()));
-		std::fs::write(path, format!("elevated={elevated} trace={status}")).unwrap();
+		std::fs::write(path, format!("elevated={elevated} trace={status} scratch={}", scratch())).unwrap();
 	}
 }
 "#;
@@ -430,12 +535,9 @@ fn user() -> PSID {
 	}
 }
 
-/// This process's elevated token as a terminal's UAC consent gives it, whatever elevated this
-/// process: `SeSystemProfilePrivilege` held but disabled, and Administrators the owner and, beside
-/// SYSTEM, the sole grantee of what it creates.
-fn consented() -> HANDLE {
-	// SAFETY: every handle and buffer outlives the calls that use it, and each handle opened here
-	// but the token returned is closed.
+/// A primary copy of this process's token, which the caller closes.
+fn duplicate() -> HANDLE {
+	// SAFETY: the pseudo-handle names this process, and the token opened here is closed.
 	unsafe {
 		let mut own: HANDLE = std::ptr::null_mut();
 		assert_ne!(OpenProcessToken(-1isize as HANDLE, TOKEN_ALL_ACCESS, &mut own), 0);
@@ -454,6 +556,17 @@ fn consented() -> HANDLE {
 			std::io::Error::last_os_error()
 		);
 		CloseHandle(own);
+		token
+	}
+}
+
+/// This process's elevated token as a terminal's UAC consent gives it, whatever elevated this
+/// process: `SeSystemProfilePrivilege` held but disabled, and Administrators the owner and, beside
+/// SYSTEM, the sole grantee of what it creates.
+fn consented() -> HANDLE {
+	let token = duplicate();
+	// SAFETY: the token is open for all access, and every buffer outlives the call that uses it.
+	unsafe {
 		let mut privileges = TOKEN_PRIVILEGES {
 			PrivilegeCount: 1,
 			Privileges: [LUID_AND_ATTRIBUTES {

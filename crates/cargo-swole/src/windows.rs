@@ -308,10 +308,15 @@ pub(crate) fn private_directory(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Creates `dir` for SYSTEM and Administrators alone, which a token with Administrators for
-/// denying alone, as swole's unelevated run holds, cannot open.
+/// denying alone, as swole's unelevated run holds, cannot open. Its owner, which is this account
+/// where the elevated token's default owner is, as the built-in Administrator's or one with UAC
+/// off, holds only READ_CONTROL (OWNER RIGHTS), so the run never re-ACLs it by the owner's implicit
+/// WRITE_DAC, whether or not Windows withholds that from the run's token.
 pub(crate) fn administrators_directory(dir: &Path) -> std::io::Result<()> {
-	directory(dir, windows_sys::w!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"))
+	directory(dir, ADMINISTRATORS)
 }
+
+const ADMINISTRATORS: *const u16 = windows_sys::w!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RC;;;OW)");
 
 /// The Windows directory's `Temp`, by the system's own word rather than a variable: a directory
 /// whose entries, and what holds it, only administrators may replace, unlike a user profile,
