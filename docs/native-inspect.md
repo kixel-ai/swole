@@ -98,7 +98,7 @@ and RustCrypto SHA-256 0.038 at 2k and 0.014 at 20k.
 Recommended default for Intel: **1 s of timed calls at a period of 250,007**, about 20,000
 samples, reported as shares with the sample count. For AMD, the same default was provisional,
 since these counts are unweighted; the [repeated weighted runs](#amd-ibs-latency-weighting-in-inspect---native)
-later settled both vendors on 20,000 samples, however long they take.
+later settled both vendors on a target of 20,000 samples, within a 10 s limit.
 
 ## Skid on tight loops and inlined Rust
 

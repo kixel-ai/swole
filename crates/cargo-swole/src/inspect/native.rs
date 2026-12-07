@@ -70,8 +70,9 @@ pub(super) fn inspect(query: &str, options: &Options) -> Result<(), String> {
 		eprintln!("swole: {}", reservation.describe());
 		let cpu = reservation.cpu();
 		eprintln!(
-			"swole: timing {name}, then sampling its calls until it holds {} samples",
-			group(crate::bench::INSPECTED)
+			"swole: timing {name}, then sampling its calls, aiming for {} samples within {} s",
+			group(crate::bench::INSPECTED),
+			crate::bench::INSPECT_WALL.as_secs()
 		);
 		let sampled = crate::bench::inspect(&job, &sampling, cpu, &preload, &work, |taken| {
 			let located = taken.samples.locate(taken.maps)?;
