@@ -11,6 +11,7 @@ your working tree, and says *why* a benchmark got slower, in output an agent can
 
 - 🎯 **Deterministic.** `sim` counts instructions and simulated cycles under Valgrind: the same
   count on every x86_64 Linux host that shares a fingerprint, so even a tiny change is real.
+  A benchmark other threads ran beside is sampled instead, marked `~` with its spread.
 - ⚡ **Fast.** `quick` counts natively with perf counters, 20 to 50 times faster, for the inner
   edit loop.
 - 🔬 **Real silicon.** `bench` times the working tree paired with a base commit, beside every
@@ -70,7 +71,7 @@ cargo install --locked cargo-swole   # the runner, as `swole` and `cargo swole`
 cargo add --dev swole                # the harness, in the crate with benchmarks
 ```
 
-Or `cargo binstall cargo-swole`, or `nix run github:kixel-ai/swole`. Keep the runner and harness
+Or `cargo binstall cargo-swole`, or run it without installing as `nix run github:kixel-ai/swole -- sim`. Keep the runner and harness
 on one release; outside Nix, `sim` and `inspect` need Valgrind 3.20+ and `objdump` on `PATH`.
 
 ```toml
@@ -95,7 +96,8 @@ fn main() {
 ```
 
 ```bash
-swole sim main      # every benchmark's change from main
+swole sim           # count every benchmark in the working tree
+swole sim main      # once main has them: each one's change from main
 ```
 
 ## Commands
@@ -105,12 +107,12 @@ swole sim main      # every benchmark's change from main
 | `swole quick [<base>]` | native instruction counts, judged against learned noise floors | Linux with perf counters |
 | `swole sim [<base>]` | exact Valgrind instruction and simulated cycle counts, for merge gates | x86_64 Linux |
 | `swole bench [<base>]` | paired wall-clock timing with every hardware counter, for releases | Linux, macOS, Windows |
-| `swole inspect <bench> [<base>]` | hot functions, source lines, and annotated disassembly | Linux |
-| `swole bisect <good> <bad>` | the first commit that regressed a benchmark | Linux |
+| `swole inspect <bench> [<base>]` | hot functions, source lines, and annotated disassembly | x86_64 Linux |
+| `swole bisect <good> <bad>` | the first commit that regressed a benchmark | x86_64 Linux |
 | `swole doctor` | what this host lets swole measure, and how to grant the rest | anywhere |
 
 `quick`, `sim`, and `bench` also count heap allocations, fit complexity classes over argument
-sweeps, and write `--report` JSON and `--out` metrics.
+sweeps, and write `--report` JSON, and run alone, `--out` metrics.
 
 ## Compared
 
