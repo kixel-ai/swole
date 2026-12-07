@@ -874,10 +874,9 @@ mod tests {
 		std::fs::create_dir_all(root.join("real/out")).unwrap();
 		std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
 		let mut built = Built::default();
-		built.scripts.insert(
-			"dep".into(),
-			BTreeMap::from([(root.join("link/out"), BTreeSet::new())]),
-		);
+		built
+			.scripts
+			.insert("dep".into(), BTreeMap::from([(root.join("link/out"), BTreeSet::new())]));
 		let dirs = built.out_dirs();
 		assert_eq!(dirs, [root.join("link/out"), root.join("real/out")]);
 	}

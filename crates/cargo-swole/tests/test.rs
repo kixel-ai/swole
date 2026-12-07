@@ -1353,6 +1353,8 @@ mod diagnostics {
 		)
 		.unwrap();
 		// Outside the workspace, whose files it would otherwise move while the first run builds.
+		// Each of its two tests is a batch of its own, whatever `--jobs` is.
+		let replayed = "2 of 2 batches passed before with the same inputs";
 		let cache = scratch("swole-test-diagnostics-cache");
 		let run = |env: &[(&str, &str)]| {
 			let mut command = strict(&dir, &["--no-clippy", "--jobs", "1", "diagnostics::"]);
@@ -1378,12 +1380,12 @@ mod diagnostics {
 
 		// The first build of a fresh workspace is not recorded, since files appear in it as it builds.
 		let (passed, report) = run(&[]);
-		assert!(passed && report.contains(REPLAYED), "{report}");
+		assert!(passed && report.contains(replayed), "{report}");
 
 		// A variable the tests read but no build does leaves the recorded build and pass standing.
 		let (passed, report) = run(&[("RUST_BACKTRACE", "1")]);
 		assert!(
-			passed && report.contains(SKIPPED) && report.contains(REPLAYED),
+			passed && report.contains(SKIPPED) && report.contains(replayed),
 			"{report}"
 		);
 
@@ -1393,7 +1395,7 @@ mod diagnostics {
 		assert!(!report.contains("Compiling "), "{report}");
 		let (passed, report) = run(&[("RUST_LOG", "debug")]);
 		assert!(
-			passed && report.contains(SKIPPED) && report.contains(REPLAYED),
+			passed && report.contains(SKIPPED) && report.contains(replayed),
 			"{report}"
 		);
 
