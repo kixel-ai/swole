@@ -243,11 +243,15 @@ pub(crate) fn worker() -> Result<(), String> {
 		hwcap: cpuid.get(&(1, 0)).map_or(0, |r| r[3] as u64),
 		minsigstksz: cpuid.get(&(0xd, 0)).map_or(2048, |r| r[1] as u64 + 1024),
 	};
+	let aliases = result
+		.as_ref()
+		.and_then(|_| Path::new(program).parent())
+		.map(|dir| dir.join(".lib"));
 	let mut d = Dbt::new(cpuid, result, code.as_ptr() as u64);
 	let loaded = loader::load(program, &argv, &envp, aux, &mut d.mem);
+	d.observe = observe::Observations::new(&envp, &loaded, aliases);
 	d.exe = loaded.exe;
 	d.dynamic = loaded.interpreter_path.is_some();
-	d.observe = observe::Observations::new(&envp, loaded.environ, loaded.interpreter);
 	if let Some(path) = loaded.interpreter_path {
 		d.observe.library(Path::new(&path), Path::new(&path));
 	}

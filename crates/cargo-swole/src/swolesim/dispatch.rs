@@ -647,7 +647,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 				unsafe { std::ptr::copy_nonoverlapping(exe.as_ptr(), buf as *mut u8, n) };
 				n as i64
 			} else {
-				let path = observe::path(dir, name);
+				let path = d.observe.path(dir, name);
 				assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
 				let ret = raw(nr, a);
 				// SAFETY: a successful readlink wrote exactly ret bytes to the guest's buffer.
@@ -681,7 +681,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 			} else if matches!(name, b"/proc/self/cgroup" | b"/proc/thread-self/cgroup") {
 				virtual_file(d, "/proc/self/cgroup", b"")
 			} else {
-				let path = observe::path(dir, name);
+				let path = d.observe.path(dir, name);
 				assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
 				let ret = raw(nr, a);
 				d.observe.open(false, call, ret, flags, &path);
@@ -711,7 +711,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 				);
 				return virtual_stat(file, output, call == "statx");
 			}
-			let path = observe::path(dir, name);
+			let path = d.observe.path(dir, name);
 			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
 			let ret = raw(nr, a);
 			let mask = (a[3] as i32).to_string();
@@ -755,7 +755,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 					"faccessat",
 				)
 			};
-			let path = observe::path(dir, path_bytes(&d.mem, ptr));
+			let path = d.observe.path(dir, path_bytes(&d.mem, ptr));
 			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
 			let ret = raw(nr, a);
 			d.observe

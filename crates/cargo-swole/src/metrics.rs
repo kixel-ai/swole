@@ -463,7 +463,7 @@ pub fn report(
 		benchmarks,
 		scaling,
 	);
-	if matches!(&counter.kind, crate::CounterKind::Sim(probe) if probe.valgrind_dir().is_some()) {
+	if counter.mode() == crate::Mode::Sim {
 		valgrind_hid(&mut report, counter, counts, base);
 	}
 	report.capabilities(crate::doctor::counted(counter));

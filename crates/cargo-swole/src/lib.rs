@@ -1687,8 +1687,7 @@ fn measure_jobs_with(
 		)?;
 	}
 	let mut jobs: Vec<&Job> = jobs.iter().collect();
-	// A benchmark the simulator cannot list is skipped; one --benchmarks names fails the run
-	// unless --allow-missing.
+	// Valgrind may skip native-only benchmarks. SwoleSim fails if it cannot list a selected one.
 	let skipped: BTreeSet<String> = skipped
 		.iter()
 		.filter(|name| options.benchmarks.as_ref().is_none_or(|wanted| wanted.contains(*name)))
@@ -1697,6 +1696,9 @@ fn measure_jobs_with(
 	if !skipped.is_empty() {
 		let names: Vec<&str> = skipped.iter().map(String::as_str).collect();
 		let why = counter.vanished(&names);
+		if translated {
+			return Err(why);
+		}
 		if options.benchmarks.is_none() || options.allow_missing {
 			eprintln!("swole: warning: skipped {why}");
 		} else if strict {

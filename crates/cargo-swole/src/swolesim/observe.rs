@@ -32,6 +32,7 @@ pub struct Observations {
 	pub enumerated: bool,
 	pub metadata: BTreeSet<String>,
 	pub cache_partial: bool,
+	aliases: Option<PathBuf>,
 	launch: Vec<(Vec<u8>, String)>,
 	environ: std::ops::Range<u64>,
 	interpreter: std::ops::Range<u64>,
@@ -62,44 +63,14 @@ pub fn pseudo(path: &Path) -> bool {
 	["/proc", "/sys", "/dev"].iter().any(|root| path.starts_with(root))
 }
 
-/// Resolves the path against the directory the syscall uses.
-pub fn path(dir: i32, name: &[u8]) -> PathBuf {
-	let name = Path::new(std::ffi::OsStr::from_bytes(name));
-	let base = if name.is_absolute() {
-		PathBuf::new()
-	} else if dir == libc::AT_FDCWD {
-		std::env::current_dir().expect("cannot resolve the guest working directory")
-	} else {
-		fd_path(dir)
-	};
-	if name.as_os_str().is_empty() {
-		return base;
-	}
-	let joined = base.join(name);
-	// The loader stats search directories with a trailing slash, including the
-	// launch's temporary links to Cargo's library directories.
-	let normalized: PathBuf = joined.components().collect();
-	if let Ok(target) = std::fs::read_link(&normalized)
-		&& normalized
-			.parent()
-			.and_then(Path::file_name)
-			.is_some_and(|part| part == ".lib")
-		&& target.is_absolute()
-	{
-		return target;
-	}
-	let Some(parent) = joined.parent() else { return joined };
-	// Keep the leaf as requested by openat/readlinkat, while removing per-launch
-	// directory symlinks even when a subsequent search component is absent.
-	let root = parent.ancestors().find_map(|ancestor| {
-		let resolved = ancestor.canonicalize().ok()?;
-		Some(resolved.join(joined.strip_prefix(ancestor).ok()?))
-	});
-	root.unwrap_or(joined)
+/// glibc identifies itself independently of the filename its loader resolved.
+pub fn is_glibc<'data>(elf: &impl Object<'data>) -> bool {
+	elf.dynamic_symbols()
+		.any(|s| !s.is_undefined() && matches!(s.name(), Ok("gnu_get_libc_version")))
 }
 
 impl Observations {
-	pub fn new(env: &[CString], environ: std::ops::Range<u64>, interpreter: std::ops::Range<u64>) -> Self {
+	pub fn new(env: &[CString], loaded: &super::loader::Loaded, aliases: Option<PathBuf>) -> Self {
 		let launch = env
 			.iter()
 			.map(|var| {
@@ -110,8 +81,9 @@ impl Observations {
 			.collect();
 		let mut observed = Self {
 			launch,
-			environ,
-			interpreter,
+			environ: loaded.environ.clone(),
+			interpreter: loaded.interpreter.clone(),
+			aliases,
 			..Self::default()
 		};
 		// Resolver choices are observed at the actual paths they visit. The library path
@@ -122,6 +94,38 @@ impl Observations {
 			}
 		}
 		observed
+	}
+
+	/// Keeps the requested path so replay can verify its current resolution.
+	pub fn path(&self, dir: i32, name: &[u8]) -> PathBuf {
+		let name = Path::new(std::ffi::OsStr::from_bytes(name));
+		let base = if name.is_absolute() {
+			PathBuf::new()
+		} else if dir == libc::AT_FDCWD {
+			std::env::current_dir().expect("cannot resolve the guest working directory")
+		} else {
+			fd_path(dir)
+		};
+		if name.as_os_str().is_empty() {
+			return base;
+		}
+		let joined = base.join(name);
+		// Expand only the launch's temporary link. Leave subsequent components as
+		// the caller passed them, including symlinks that can be retargeted.
+		if let Some(aliases) = &self.aliases
+			&& let Ok(suffix) = joined.strip_prefix(aliases)
+			&& let Some(std::path::Component::Normal(name)) = suffix.components().next()
+			&& let Ok(target) = std::fs::read_link(aliases.join(name))
+			&& target.is_absolute()
+		{
+			let rest = suffix.strip_prefix(name).expect("the first path component");
+			return if rest.as_os_str().is_empty() {
+				target
+			} else {
+				target.join(rest)
+			};
+		}
+		joined
 	}
 
 	/// Hashes the actual loaded object through its descriptor, independently of a pathname lookup.
@@ -138,15 +142,17 @@ impl Observations {
 				name.display()
 			);
 		}
-		if name.file_name().is_some_and(|file| {
-			let file = file.as_bytes();
-			file.starts_with(b"libc.so") || file.starts_with(b"ld-musl-")
-		}) {
-			let id = descriptor
-				.to_str()
-				.and_then(super::symbols::map)
-				.and_then(|data| object::File::parse(data).ok())
-				.and_then(|elf| elf.build_id().ok().flatten())
+		let cache = object::read::ReadCache::new(file);
+		if let Ok(elf) = object::File::parse(&cache)
+			&& (is_glibc(&elf)
+				|| name
+					.file_name()
+					.is_some_and(|file| file.as_bytes().starts_with(b"ld-musl-")))
+		{
+			let id = elf
+				.build_id()
+				.ok()
+				.flatten()
 				.unwrap_or_else(|| panic!("loaded libc {} has no ELF build ID", name.display()));
 			let mut identity = String::from("build-id ");
 			use std::fmt::Write as _;

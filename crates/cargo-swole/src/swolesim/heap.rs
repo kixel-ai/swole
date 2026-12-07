@@ -69,11 +69,11 @@ impl Heap {
 
 	/// Registers the allocator of the libc at `path`, mapped at `base`.
 	pub fn note_map(&mut self, path: &str, base: u64) {
-		if !path.rsplit('/').next().is_some_and(|n| n.starts_with("libc.so")) {
-			return;
-		}
 		let Some(data) = super::symbols::map(path) else { return };
 		let Ok(file) = object::File::parse(data) else { return };
+		if !super::observe::is_glibc(&file) {
+			return;
+		}
 		for s in file.dynamic_symbols() {
 			let Ok(name) = s.name() else { continue };
 			let name = name.split('@').next().unwrap_or(name);
