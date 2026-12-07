@@ -10,7 +10,7 @@ Decided 2026-12-03 (maintainer, `/quest-plan`): ✅ ship `swole report` over `--
 
 Implementation guidance:
 
-- Read `schema_version: 1` `--report` JSON files (`sim`, `quick`, `bench`, standalone or `<base>` compares) cleanly without re-running benchmarks.
+- Read `--report` JSON files (`schema_version: 1` for `sim` and `quick`, `schema_version: 2` for `bench`, standalone or `<base>` compares, including merged sharded `bench` reports) cleanly without re-running benchmarks.
 - Record the measured source snapshot identity (e.g., git tree/snapshot SHA of the measured head, plus base commit SHA) as an additive field in `sim`, `quick`, and `bench` `--report` JSON so `swole report` can verify both modes measured the exact same source state.
 - When both a `sim` compare and a paired `bench` compare are supplied:
   - Verify that both reports share the same `base` and measured head source snapshot identity; withhold cross-mode badges (noting the mismatch or missing snapshot identity) if they differ or either is unavailable.
