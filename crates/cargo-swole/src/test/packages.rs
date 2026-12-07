@@ -415,7 +415,9 @@ impl Built {
 	}
 }
 
-/// The paths a dep-info line names, its target's and its dependencies', with `\ ` for a space.
+/// The prerequisites a dep-info line names, with `\ ` for a space. Its targets are outputs Cargo
+/// wrote, in the target directory or beside it, and an empty rule repeats a prerequisite listed
+/// by the rule that names them.
 fn depinfo_paths(line: &str) -> Vec<String> {
 	let mut paths = Vec::new();
 	let mut current = String::new();
@@ -428,14 +430,11 @@ fn depinfo_paths(line: &str) -> Vec<String> {
 		}
 	}
 	paths.extend((!current.is_empty()).then_some(current));
-	// The target ends in the colon that splits it from its dependencies.
-	if let Some(first) = paths.first_mut()
-		&& let Some(target) = first.strip_suffix(':')
-	{
-		*first = target.to_owned();
+	// The last target ends in the colon that splits the targets from their prerequisites.
+	match paths.iter().position(|path| path.ends_with(':')) {
+		Some(colon) => paths.split_off(colon + 1),
+		None => Vec::new(),
 	}
-	paths.retain(|path| path != ":");
-	paths
 }
 
 /// Why a build's manifests are not recorded: something Cargo reruns on that they cannot key.
@@ -803,12 +802,12 @@ mod tests {
 	use crate::cargo::Scratch;
 
 	#[test]
-	fn reads_every_path_a_dep_info_line_names() {
+	fn reads_every_prerequisite_a_dep_info_line_names() {
 		assert_eq!(
-			depinfo_paths("/t/deps/a-1.d: src/lib.rs src/a\\ b.rs /abs/c.rs"),
-			["/t/deps/a-1.d", "src/lib.rs", "src/a b.rs", "/abs/c.rs"]
+			depinfo_paths("/t/deps/a-1.d /t/deps/liba-1.rlib: src/lib.rs src/a\\ b.rs /abs/c.rs"),
+			["src/lib.rs", "src/a b.rs", "/abs/c.rs"]
 		);
-		assert_eq!(depinfo_paths("src/lib.rs:"), ["src/lib.rs"]);
+		assert!(depinfo_paths("src/lib.rs:").is_empty());
 		assert!(depinfo_paths("").is_empty());
 	}
 
