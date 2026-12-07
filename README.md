@@ -71,8 +71,8 @@ cargo install --locked cargo-swole   # the runner, as `swole` and `cargo swole`
 cargo add --dev swole                # the harness, in the crate with benchmarks
 ```
 
-Or `cargo binstall cargo-swole`, or run it without installing as `nix run github:kixel-ai/swole -- sim`. Keep the runner and harness
-on one release; outside Nix, `sim` and `inspect` need Valgrind 3.20+ and `objdump` on `PATH`.
+Or `cargo binstall cargo-swole`, or skip installing the runner and replace `swole` below with
+`nix run github:kixel-ai/swole --`. Keep the runner and harness on one release; outside Nix, `sim` and `inspect` need Valgrind 3.20+ and `objdump` on `PATH`.
 
 ```toml
 # Cargo.toml
@@ -112,7 +112,7 @@ swole sim main      # once main has them: each one's change from main
 | `swole doctor` | what this host lets swole measure, and how to grant the rest | anywhere |
 
 `quick`, `sim`, and `bench` also count heap allocations, fit complexity classes over argument
-sweeps, and write `--report` JSON, and run alone, `--out` metrics.
+sweeps, and write `--report` JSON and `--out` metrics (with a base, `bench` alone takes `--out`).
 
 ## Compared
 
