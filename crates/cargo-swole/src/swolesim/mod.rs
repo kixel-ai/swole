@@ -26,7 +26,8 @@ pub(crate) const BACKEND: &str = "SwoleSim v1";
 pub(crate) const CACHE: &str = "SwoleSim cache v2";
 pub(crate) const EVENTS: &str =
 	"block cache fetch, 32 KiB 8-way I1/D1, 8 MiB 16-way LL, 64-byte lines, gshare and 512-entry BTB v1";
-pub(crate) const POLICY: &str = "host CPUID with pinned topology and random features hidden v1";
+pub(crate) const POLICY: &str =
+	"host CPUID with pinned topology and random features, AVX-512, AVX10, AMX and APX hidden v2";
 
 /// Variables libc and its loader consume directly, including before the first getenv hook.
 pub(crate) fn loader_variable(name: &[u8]) -> bool {
@@ -65,6 +66,22 @@ const CORE_LEAVES: &[u32] = &[
 	0x8000_0026,
 ];
 
+// EVEX, AMX and APX code uses masked and tile memory accesses the translator cannot trace exactly,
+// so hiding these keeps glibc's ifuncs and Rust's feature detection on VEX and SSE paths. XCR0 and
+// leaf 0xd still report the state the hardware saves, since a guest's native XSAVEC writes it all.
+/// AVX512F, DQ, IFMA, PF, ER, CD, BW and VL.
+const AVX512_7_0_EBX: u32 = 1 << 16 | 1 << 17 | 1 << 21 | 1 << 26 | 1 << 27 | 1 << 28 | 1 << 30 | 1 << 31;
+/// AVX512_VBMI, VBMI2, VNNI, BITALG and VPOPCNTDQ.
+const AVX512_7_0_ECX: u32 = 1 << 1 | 1 << 6 | 1 << 11 | 1 << 12 | 1 << 14;
+/// AVX512_4VNNIW, 4FMAPS, VP2INTERSECT and FP16.
+const AVX512_7_0_EDX: u32 = 1 << 2 | 1 << 3 | 1 << 8 | 1 << 23;
+/// AMX-BF16, AMX-TILE and AMX-INT8.
+const AMX_7_0_EDX: u32 = 1 << 22 | 1 << 24 | 1 << 25;
+/// AVX512_BF16 and AMX-FP16.
+const HIDDEN_7_1_EAX: u32 = 1 << 5 | 1 << 21;
+/// AMX-COMPLEX, AVX10 and APX_F.
+const HIDDEN_7_1_EDX: u32 = 1 << 8 | 1 << 19 | 1 << 21;
+
 fn cpuid() -> Cpuid {
 	let read = std::arch::x86_64::__cpuid_count;
 	let mut table = Cpuid::new();
@@ -78,8 +95,26 @@ fn cpuid() -> Cpuid {
 						r.ebx &= 0x0000_ffff; // APIC ID and maximum addressable logical IDs
 						r.ecx &= !(1 << 30); // RDRAND
 					}
-					7 if sub == 0 => r.ebx &= !(1 << 18), // RDSEED
-					0x8000_0008 => r.ecx &= !0xf0ff,      // core count and APIC ID size
+					7 if sub == 0 => {
+						r.ebx &= !(1 << 18); // RDSEED
+						r.ebx &= !AVX512_7_0_EBX;
+						r.ecx &= !AVX512_7_0_ECX;
+						r.edx &= !(AVX512_7_0_EDX | AMX_7_0_EDX);
+					}
+					7 if sub == 1 => {
+						r.eax &= !HIDDEN_7_1_EAX;
+						r.edx &= !HIDDEN_7_1_EDX;
+					}
+					// AMX tile and TMUL parameters, and AVX10's version and vector lengths.
+					0x1d | 0x1e | 0x24 => {
+						r = std::arch::x86_64::CpuidResult {
+							eax: 0,
+							ebx: 0,
+							ecx: 0,
+							edx: 0,
+						}
+					}
+					0x8000_0008 => r.ecx &= !0xf0ff, // core count and APIC ID size
 					_ => {}
 				}
 				table.insert((leaf, sub), [r.eax, r.ebx, r.ecx, r.edx]);

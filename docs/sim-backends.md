@@ -55,7 +55,8 @@ the call's allocations, and each function's self costs.
   guest's flags or stack: its scratch state sits at absolute addresses below 2 GiB, so the red zone
   stays the guest's. There are two caches, uninstrumented and instrumented, and Callgrind's client
   requests (`xchg rbx, rbx`) switch between them, so setup runs at near-native speed.
-- **Pinned inputs.** `cpuid` returns the host's leaves with `RDRAND` and `RDSEED` hidden and the
+- **Pinned inputs.** `cpuid` returns the host's leaves with `RDRAND` and `RDSEED` hidden, as are
+  AVX-512, AVX10, AMX, and APX, whose masked and tile accesses the translator cannot trace, and the
   per-core leaves (caches, topology, hybrid core type, the same list swole's native-listing key
   leaves out) zeroed, so a hybrid host's P- and E-cores present the same CPUID; `--cpuid` presents another
   host's. `rdtsc` and `rdtscp` read a seeded counter that advances by 1 to 4096 per read, `rdrand`
