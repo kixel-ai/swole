@@ -979,8 +979,10 @@ and the kernel's share where either fell, as macOS lets them when it moves CPU t
 `bench` says which it left out.
 On x86_64 Windows it reports user and kernel CPU time (normally accounted in 15.625 ms ticks),
 cycles charged to the process by Windows, total page faults, and the peak working set in bytes.
-Thread snapshots identify workers still live at a sample boundary. When no worker was observed,
-thread coverage is unknown because a worker can start and finish within one sample.
+A benchmark is `threaded` when another thread ran inside a sample: one whose cycles grew, or that
+started or ended there, so an idle worker the loader adds under load does not count. When none
+was seen, thread coverage is unknown, because a thread created to skip the loader's attach
+notifications can start and finish within one sample unseen.
 Each covers a sample's whole, steps and inputs built between calls included, which the clock
 leaves out. Where the host has perf counters, `bench` times and counts on the same
 [core](#cores), and counts each side's benchmark with every counter the [probe](#capabilities) found, one process for

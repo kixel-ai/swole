@@ -572,6 +572,37 @@ fn threads() -> Result<usize, String> {
 	Ok(1)
 }
 
+/// What the harness can tell of the process's other threads at one moment, which another,
+/// later, compares against: whether one was there at either, or, under swole's preload, one
+/// started between.
+#[cfg(not(windows))]
+struct Activity {
+	live: bool,
+	started: Option<u64>,
+}
+
+#[cfg(not(windows))]
+impl Activity {
+	fn now() -> Result<Self, String> {
+		Ok(Self {
+			live: threads()? > 1,
+			started: started(),
+		})
+	}
+
+	fn ran_since(&self, before: &Self) -> bool {
+		before.live
+			|| self.live
+			|| before
+				.started
+				.is_some_and(|before| self.started.is_some_and(|after| after > before))
+	}
+}
+
+/// On Windows, which threads ran cycles, or started or ended, between the two.
+#[cfg(windows)]
+use windows::Activity;
+
 /// The mapped libc identity of this benchmark process on Linux.
 fn libc() -> Result<Option<String>, String> {
 	#[cfg(target_os = "linux")]
@@ -625,8 +656,7 @@ fn serve(
 			.ok()
 			.filter(|&n| n > 0)
 			.ok_or(format!("cannot sample {line:?} iterations"))?;
-		let before_live = watch_threads && !reported_threaded && threads()? > 1;
-		let before_started = (watch_threads && !reported_threaded).then(started).flatten();
+		let before = (watch_threads && !reported_threaded).then(Activity::now).transpose()?;
 		#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 		let (window, start) = (std::time::Instant::now(), rusage::Usage::now());
 		let nanos = time_sample(sampler.as_mut(), iterations);
@@ -658,11 +688,10 @@ fn serve(
 		} else {
 			String::new()
 		};
-		let saw_thread = watch_threads
-			&& !reported_threaded
-			&& (before_live
-				|| threads()? > 1
-				|| before_started.is_some_and(|before| started().is_some_and(|after| after > before)));
+		let saw_thread = match &before {
+			Some(before) => Activity::now()?.ran_since(before),
+			None => false,
+		};
 		let threaded_line = if saw_thread {
 			reported_threaded = true;
 			format!("\n{THREADED}{name}")
@@ -947,12 +976,18 @@ pub mod __private {
 	struct Watching {
 		threaded: bool,
 		/// Whether `/proc/self/task` has been scanned at least once.
+		#[cfg(not(windows))]
 		checked: bool,
 		/// Last observed `swole_threads_started()` count, so `/proc/self/task` is rescanned only
 		/// when a new thread was created or when no preload is loaded.
+		#[cfg(not(windows))]
 		last_started: Option<u64>,
 		/// How many threads the preload saw start before the current call.
+		#[cfg(not(windows))]
 		started: Option<u64>,
+		/// What the other threads had run as the current call started.
+		#[cfg(windows)]
+		since: Option<crate::Activity>,
 		#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 		usage: Option<(crate::rusage::Usage, crate::rusage::Usage)>,
 		/// Why a call could not be watched.
@@ -974,9 +1009,14 @@ pub mod __private {
 			let watch = watched.then(|| {
 				RefCell::new(Watching {
 					threaded: false,
+					#[cfg(not(windows))]
 					checked: false,
+					#[cfg(not(windows))]
 					last_started: None,
+					#[cfg(not(windows))]
 					started: None,
+					#[cfg(windows)]
+					since: None,
 					#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 					usage: record_usage.then(Default::default),
 					error: None,
@@ -1085,7 +1125,11 @@ pub mod __private {
 				});
 			};
 			let mut watch = watch.into_inner();
-			watch.look();
+			// On Windows, a thread there at the end ran inside no call, so only a heap pass, whose
+			// interposer would count its allocations, looks for one.
+			if cfg!(not(windows)) || self.heap.is_some() {
+				watch.look();
+			}
 			if let Some(err) = watch.error {
 				return Err(err);
 			}
@@ -1128,12 +1172,12 @@ pub mod __private {
 
 	impl Watching {
 		/// Checks `/proc/self/task` once initially, and again only when no preload is active or
-		/// when `swole_threads_started()` changed since the last scan; on Windows, every time,
-		/// since the loader starts threads of its own that no library is told of.
+		/// when `swole_threads_started()` changed since the last scan.
+		#[cfg(not(windows))]
 		#[inline(always)]
 		fn check_threads(&mut self) -> Option<u64> {
 			let now = crate::started();
-			if !self.checked || now.is_none() || now != self.last_started || cfg!(windows) {
+			if !self.checked || now.is_none() || now != self.last_started {
 				self.look();
 				self.checked = true;
 				self.last_started = now;
@@ -1143,7 +1187,14 @@ pub mod __private {
 
 		/// Before a counted call: whether another thread is there already, and what was used so far.
 		fn before(&mut self) {
-			self.started = self.check_threads();
+			#[cfg(not(windows))]
+			{
+				self.started = self.check_threads();
+			}
+			#[cfg(windows)]
+			{
+				self.since = self.activity();
+			}
 			#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 			if let Some((start, _)) = &mut self.usage {
 				*start = crate::rusage::Usage::now();
@@ -1156,23 +1207,66 @@ pub mod __private {
 			if let Some((start, used)) = &mut self.usage {
 				crate::rusage::Usage::now().add_since(*start, used);
 			}
-			let now = self.check_threads();
-			if now != self.started {
+			#[cfg(not(windows))]
+			if self.check_threads() != self.started {
 				self.threaded = true;
+			}
+			#[cfg(windows)]
+			{
+				let before = self.since.take();
+				self.ran(before);
 			}
 		}
 
+		#[cfg(not(windows))]
 		#[inline(always)]
 		fn begin_uncounted(&mut self) -> Option<u64> {
 			self.check_threads()
 		}
 
+		#[cfg(not(windows))]
 		#[inline(always)]
 		fn end_uncounted(&mut self, before: Option<u64>) {
 			let now = crate::started();
 			if now != before {
 				self.threaded = true;
 				self.last_started = now;
+			}
+		}
+
+		#[cfg(windows)]
+		#[inline(always)]
+		fn begin_uncounted(&mut self) -> Option<crate::Activity> {
+			self.activity()
+		}
+
+		#[cfg(windows)]
+		#[inline(always)]
+		fn end_uncounted(&mut self, before: Option<crate::Activity>) {
+			self.ran(before);
+		}
+
+		/// What the other threads have run, as a call starts.
+		#[cfg(windows)]
+		fn activity(&mut self) -> Option<crate::Activity> {
+			crate::Activity::now()
+				.map_err(|err| {
+					self.error.get_or_insert(err);
+				})
+				.ok()
+		}
+
+		/// Notes whether another thread ran since `before`, as a call ends.
+		#[cfg(windows)]
+		fn ran(&mut self, before: Option<crate::Activity>) {
+			let Some(before) = before else {
+				return;
+			};
+			match crate::Activity::now() {
+				Ok(now) => self.threaded |= now.ran_since(&before),
+				Err(err) => {
+					self.error.get_or_insert(err);
+				}
 			}
 		}
 

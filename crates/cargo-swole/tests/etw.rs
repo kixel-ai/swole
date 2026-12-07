@@ -32,7 +32,7 @@ use windows_sys::Win32::{
 	},
 };
 
-const FIXTURES: [&str; 4] = ["alone", "spawned[10000]", "spawned[100000]", "handed"];
+const FIXTURES: [&str; 5] = ["alone", "spawned[10000]", "spawned[100000]", "handed", "pooled"];
 
 /// `swole bench` of the harness's fixtures `FIXTURES` names, reported to `report`.
 fn bench(dir: &Path, report: &Path) -> Command {
@@ -94,7 +94,7 @@ fn counts_hardware_events_and_the_workers_of_each_call() {
 			.as_f64()
 			.unwrap_or_else(|| panic!("{row}"))
 	};
-	let [alone, few, many, handed] = [0, 1, 2, 3].map(|i| &rows[i]);
+	let [alone, few, many, handed, pooled] = [0, 1, 2, 3, 4].map(|i| &rows[i]);
 	// Its counts see only the calls they count, so no worker seen leaves its coverage unknown.
 	assert!(alone.get("threaded").is_none(), "{alone}");
 	// A call of a microsecond, whose counts are mostly the edges' own work, which no finding reads.
@@ -112,7 +112,7 @@ fn counts_hardware_events_and_the_workers_of_each_call() {
 			"{finding}"
 		);
 	}
-	for row in [few, many, handed] {
+	for row in [few, many, handed, pooled] {
 		assert_eq!(row["threaded"], true, "{row}");
 		assert!(row["head"]["IPC:uk"]["value"].as_f64().is_some(), "{row}");
 	}
@@ -124,8 +124,11 @@ fn counts_hardware_events_and_the_workers_of_each_call() {
 		instructions(few),
 		instructions(many)
 	);
-	// A worker there before the call, which spins 100,000 turns for it.
-	assert!(instructions(handed) > 200_000.0, "{}", instructions(handed));
+	// A worker there before the call, which spins 100,000 turns for it, and the system thread
+	// pool's, which does the same.
+	for row in [handed, pooled] {
+		assert!(instructions(row) > 200_000.0, "{}", instructions(row));
+	}
 }
 
 #[test]
@@ -153,11 +156,18 @@ fn an_unelevated_launch_times_by_wall_clock_and_says_why() {
 			);
 		}
 	}
-	for row in rows(&report) {
+	let rows = rows(&report);
+	for row in &rows {
 		assert!(
 			row["head"]["time"].is_object() && row["head"].get("instructions:uk").is_none(),
 			"{row}"
 		);
+	}
+	// Timed alone, the harness still sees each worker that ran inside a sample, one started and
+	// joined there included, and no idle thread the loader added.
+	assert!(rows[0].get("threaded").is_none(), "{}", rows[0]);
+	for row in &rows[1..] {
+		assert_eq!(row["threaded"], true, "{row}");
 	}
 }
 

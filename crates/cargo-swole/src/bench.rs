@@ -928,14 +928,17 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			eprintln!("swole: {name}: other threads observed");
 			seen.insert(name.clone(), true);
 		} else if cfg!(windows) {
-			// Snapshots, and the ETW session's counts, which see only the calls they count, miss a
-			// worker that starts and finishes inside a sample, so seeing none leaves the report's
-			// `threaded` out rather than saying the benchmark ran alone.
+			// The harness sees a thread run inside a sample by its cycles or its attach and detach
+			// notifications, which miss one created to skip them that starts and finishes inside a
+			// sample, and the ETW session's counts see only the calls they count, so seeing none
+			// leaves the report's `threaded` out rather than saying the benchmark ran alone.
 			if [&base, &head].into_iter().flatten().all(|job| job.watched()) {
 				if watched {
-					eprintln!("swole: {name}: thread coverage unknown (snapshots and counted calls only)");
+					eprintln!(
+						"swole: {name}: thread coverage unknown (thread cycles and starts, and counted calls only)"
+					);
 				} else {
-					eprintln!("swole: {name}: thread coverage unknown (snapshots only)");
+					eprintln!("swole: {name}: thread coverage unknown (thread cycles and starts only)");
 				}
 			}
 		} else if watched {
