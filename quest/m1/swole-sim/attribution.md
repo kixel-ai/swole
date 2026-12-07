@@ -24,10 +24,6 @@ Implementation guidance:
 
 - linux - x86_64 Linux translator attribution
 
-## Required
-
-- [Core SwoleSim translator, single-pass heap, and opt-in sim integration](/quest/m1/swole-sim/core.md) - supplies the translator, trace stream, and allocator hooks
-
 ## Related
 
 - [#256](https://github.com/kixel-ai/swole/issues/256)

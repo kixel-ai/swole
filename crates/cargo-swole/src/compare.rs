@@ -114,7 +114,7 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 			.map(String::as_str)
 			.collect();
 		if !vanished.is_empty() {
-			return Err(crate::vanished(&vanished, &counter.hidden_cpu_features()));
+			return Err(counter.vanished(&vanished));
 		}
 		missing(wanted, |name| {
 			before.counts.contains_key(name) || after.counts.contains_key(name)
@@ -887,6 +887,40 @@ fn count(
 /// it, else a commit on `HEAD` of every file Git tracks or would add, staged or not. It is built
 /// in the scratch index at `index`, so the caller's index and stash stay as they were.
 fn snapshot(top: &Path, index: &Path) -> Result<String, String> {
+	let tree = tree(top, index)?;
+	let head = git(top, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+	if tree == git(top, &["rev-parse", "--verify", "HEAD^{tree}"])? {
+		return Ok(head);
+	}
+	// A fixed identity, since the host's Git may have none.
+	let out = Command::new("git")
+		.args(["commit-tree", &tree, "-p", &head, "-m", "swole: the working tree"])
+		.current_dir(top)
+		.env("GIT_AUTHOR_NAME", "swole")
+		.env("GIT_AUTHOR_EMAIL", "swole@localhost")
+		.env("GIT_COMMITTER_NAME", "swole")
+		.env("GIT_COMMITTER_EMAIL", "swole@localhost")
+		.output()
+		.map_err(|e| format!("cannot run git: {e}"))?;
+	output(&["commit-tree"], out)
+}
+
+/// The working tree of the repository the run is in as the Git tree [`snapshot`] commits, which
+/// names the same files alike on any host, unlike a commit, whose time differs.
+pub(crate) fn working_tree() -> Result<String, String> {
+	let top = PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"])?);
+	let real = top
+		.canonicalize()
+		.map_err(|e| format!("cannot resolve {}: {e}", top.display()))?;
+	tree(
+		&top,
+		&worktree(&real)?.with_extension(format!("index-{}", std::process::id())),
+	)
+}
+
+/// The working tree of the repository at `top` as a Git tree of every file Git tracks or would
+/// add, staged or not, built in the scratch index at `index`.
+fn tree(top: &Path, index: &Path) -> Result<String, String> {
 	if top.join(".gitmodules").exists() {
 		dirty_submodules(&git(
 			top,
@@ -930,21 +964,7 @@ fn snapshot(top: &Path, index: &Path) -> Result<String, String> {
 	staged(&["add", "--all", "--", ":/"])?;
 	let tree = staged(&["write-tree"])?;
 	std::fs::remove_file(index).map_err(|e| format!("cannot remove {}: {e}", index.display()))?;
-	let head = git(top, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-	if tree == git(top, &["rev-parse", "--verify", "HEAD^{tree}"])? {
-		return Ok(head);
-	}
-	// A fixed identity, since the host's Git may have none.
-	let out = Command::new("git")
-		.args(["commit-tree", &tree, "-p", &head, "-m", "swole: the working tree"])
-		.current_dir(top)
-		.env("GIT_AUTHOR_NAME", "swole")
-		.env("GIT_AUTHOR_EMAIL", "swole@localhost")
-		.env("GIT_COMMITTER_NAME", "swole")
-		.env("GIT_COMMITTER_EMAIL", "swole@localhost")
-		.output()
-		.map_err(|e| format!("cannot run git: {e}"))?;
-	output(&["commit-tree"], out)
+	Ok(tree)
 }
 
 /// Refuses a submodule with uncommitted or untracked changes, from `git status
@@ -971,7 +991,7 @@ fn dirty_submodules(status: &str) -> Result<(), String> {
 			&& (*m == b'M' || *u == b'U')
 		{
 			return Err(format!(
-				"submodule {path} has uncommitted changes, which compare cannot count: commit them in it"
+				"submodule {path} has uncommitted changes, which swole cannot snapshot: commit them in it"
 			));
 		}
 	}

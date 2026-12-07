@@ -45,10 +45,7 @@ pub const CPUS: &str = "one allowed CPU, cgroup membership empty";
 #[derive(Clone)]
 pub struct Fingerprint {
 	pub arch: &'static str,
-	/// `valgrind --version`.
-	pub valgrind: String,
-	/// The directory Valgrind adds to the guest's `LD_PRELOAD`, as spelled in that environment.
-	pub valgrind_dir: String,
+	backend: Backend,
 	/// The libc build mapped in the benchmark processes.
 	pub libc: String,
 	/// `GLIBC_TUNABLES` as the benchmarks inherit it, when set.
@@ -58,8 +55,6 @@ pub struct Fingerprint {
 	/// What the CPU identifies as natively, read where this was probed, for the features Valgrind hides.
 	/// Not an input: no count depends on it.
 	pub host_cpu: String,
-	/// The hash of the library every count preloads, its seed and clock compiled in.
-	pub preload: String,
 	/// The simulated caches and branch predictor, and the cycles estimated from them.
 	pub simulation: String,
 	/// How swole launches a counted process, [`LAUNCH`] when probed.
@@ -71,10 +66,60 @@ pub struct Fingerprint {
 	pub rustflags: HostFlags,
 }
 
+#[derive(Clone)]
+enum Backend {
+	Valgrind {
+		version: String,
+		dir: String,
+		preload: String,
+	},
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	SwoleSim,
+}
+
 impl Fingerprint {
 	/// Probes this environment: runs this executable's [`cpu`] under the same Valgrind tool
 	/// and options the benchmarks run under.
 	pub fn probe() -> Result<Self, String> {
+		match std::env::var_os("SWOLE_SIM_BACKEND") {
+			None => Self::probe_valgrind(),
+			Some(value) if value == "swolesim" => {
+				#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+				{
+					let libc = libc()?.ok_or("cannot identify the worker's libc")?;
+					let libc = libc
+						.split_once(" (build-id ")
+						.and_then(|(_, id)| id.strip_suffix(')'))
+						.map_or_else(|| libc.clone(), |id| format!("build-id {id}"));
+					Ok(Self {
+						arch: std::env::consts::ARCH,
+						backend: Backend::SwoleSim,
+						libc,
+						tunables: std::env::var("GLIBC_TUNABLES").ok(),
+						cpu: crate::swolesim::cpu(),
+						host_cpu: cpu(),
+						simulation: format!("{}; {}", crate::swolesim::EVENTS, crate::callgrind::CYCLES),
+						launch: "fixed guest mappings and stack, no vDSO",
+						cpus: CPUS,
+						rustflags: HostFlags::default(),
+					})
+				}
+				#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+				Err("SwoleSim requires x86-64 Linux".to_owned())
+			}
+			Some(value) => Err(format!("unsupported SWOLE_SIM_BACKEND={value:?}; expected swolesim")),
+		}
+	}
+
+	pub(crate) fn valgrind_dir(&self) -> Option<&str> {
+		match &self.backend {
+			Backend::Valgrind { dir, .. } => Some(dir),
+			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+			Backend::SwoleSim => None,
+		}
+	}
+
+	fn probe_valgrind() -> Result<Self, String> {
 		let arch = std::env::consts::ARCH;
 		if arch != "x86_64" {
 			return Err(format!(
@@ -142,13 +187,15 @@ impl Fingerprint {
 	fn from_probe(record: ProbeRecord) -> Self {
 		Self {
 			arch: std::env::consts::ARCH,
-			valgrind: record.valgrind,
-			valgrind_dir: record.valgrind_dir,
+			backend: Backend::Valgrind {
+				version: record.valgrind,
+				dir: record.valgrind_dir,
+				preload: crate::preload::sim_hash(),
+			},
 			libc: record.libc,
 			tunables: std::env::var("GLIBC_TUNABLES").ok(),
 			cpu: record.cpu,
 			host_cpu: cpu(),
-			preload: crate::preload::sim_hash(),
 			simulation: simulation(),
 			launch: LAUNCH,
 			cpus: CPUS,
@@ -173,14 +220,26 @@ impl Fingerprint {
 
 	/// Every input, a line each, but the CPU's, a line a leaf.
 	pub fn describe(&self) -> String {
+		let (backend, preload) = match &self.backend {
+			Backend::Valgrind { version, dir, preload } => (
+				format!("valgrind: {version}\nvalgrind library directory: {dir}\n"),
+				format!("preload: {preload}\n"),
+			),
+			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+			Backend::SwoleSim => (
+				format!(
+					"backend: {}\nguest CPUID policy: {}\n",
+					crate::swolesim::BACKEND,
+					crate::swolesim::POLICY
+				),
+				String::new(),
+			),
+		};
 		format!(
-			"arch: {}\nvalgrind: {}\nvalgrind library directory: {}\nlibc: {}\nGLIBC_TUNABLES: {}\npreload: {}\nsimulation: {}\nlaunch: {}\ncpus: {}\n{}cpu:\n{}",
+			"arch: {}\n{backend}libc: {}\nGLIBC_TUNABLES: {}\n{preload}simulation: {}\nlaunch: {}\ncpus: {}\n{}cpu:\n{}",
 			self.arch,
-			self.valgrind,
-			self.valgrind_dir,
 			self.libc,
 			self.tunables.as_deref().unwrap_or("(unset)"),
-			self.preload,
 			self.simulation,
 			self.launch,
 			self.cpus,
@@ -193,15 +252,28 @@ impl Fingerprint {
 	pub fn label(&self) -> String {
 		let mut hash = Fnv::default();
 		hash.write(self.arch);
-		hash.write(&self.valgrind);
-		hash.write(&self.valgrind_dir);
+		match &self.backend {
+			Backend::Valgrind { version, dir, .. } => {
+				hash.write(version);
+				hash.write(dir);
+			}
+			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+			Backend::SwoleSim => {
+				hash.write(crate::swolesim::BACKEND);
+				hash.write(crate::swolesim::POLICY);
+			}
+		}
 		hash.write(&self.libc);
 		match &self.tunables {
 			Some(tunables) => hash.write(&format!("GLIBC_TUNABLES={tunables}")),
 			None => hash.write("GLIBC_TUNABLES unset"),
 		}
 		hash.write(&self.cpu);
-		hash.write(&self.preload);
+		match &self.backend {
+			Backend::Valgrind { preload, .. } => hash.write(preload),
+			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+			Backend::SwoleSim => {}
+		}
 		hash.write(&self.simulation);
 		hash.write(self.launch);
 		hash.write(self.cpus);
@@ -1017,13 +1089,15 @@ impl Fingerprint {
 	pub fn fixture() -> Self {
 		Fingerprint {
 			arch: "x86_64",
-			valgrind: "valgrind-3.27.1".to_owned(),
-			valgrind_dir: "/usr/libexec/valgrind".to_owned(),
+			backend: Backend::Valgrind {
+				version: "valgrind-3.27.1".to_owned(),
+				dir: "/usr/libexec/valgrind".to_owned(),
+				preload: "0123456789ab".to_owned(),
+			},
 			libc: "glibc 2.44 (build-id ab01)".to_owned(),
 			tunables: None,
 			cpu: "00000000.0 0000000d 756e6547 6c65746e 49656e69\n".to_owned(),
 			host_cpu: "00000000.0 0000000d 756e6547 6c65746e 49656e69\n".to_owned(),
-			preload: "0123456789ab".to_owned(),
 			simulation: simulation(),
 			launch: LAUNCH,
 			cpus: CPUS,
@@ -1098,16 +1172,22 @@ mod tests {
 		let base = Fingerprint::fixture().label();
 		let mut tuned = Fingerprint::fixture();
 		tuned.tunables = Some(String::new());
-		let mut other = Fingerprint::fixture();
-		other.valgrind = "valgrind-3.28.0".to_owned();
-		let mut relocated = Fingerprint::fixture();
-		relocated.valgrind_dir = "/opt/libexec/valgrind".to_owned();
+		let valgrind = |edit: fn(&mut String, &mut String, &mut String)| {
+			let mut fingerprint = Fingerprint::fixture();
+			match &mut fingerprint.backend {
+				Backend::Valgrind { version, dir, preload } => edit(version, dir, preload),
+				#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+				Backend::SwoleSim => unreachable!("fixture uses Valgrind"),
+			}
+			fingerprint
+		};
+		let other = valgrind(|version, _, _| *version = "valgrind-3.28.0".to_owned());
+		let relocated = valgrind(|_, dir, _| *dir = "/opt/libexec/valgrind".to_owned());
 		let mut libc = Fingerprint::fixture();
 		libc.libc = "glibc 2.44 (build-id ab02)".to_owned();
 		let mut cpu = Fingerprint::fixture();
 		cpu.cpu.push('\n');
-		let mut preload = Fingerprint::fixture();
-		preload.preload = "ba9876543210".to_owned();
+		let preload = valgrind(|_, _, preload| *preload = "ba9876543210".to_owned());
 		let mut simulated = Fingerprint::fixture();
 		simulated.simulation = simulation().replace("--LL=8388608", "--LL=16777216");
 		let mut launched = Fingerprint::fixture();
