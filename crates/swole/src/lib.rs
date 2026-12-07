@@ -102,6 +102,7 @@ const ITERATIONS: &str = "SWOLE_ITERATIONS";
 
 /// What a count with perf counters prints before each counter's value, in the order swole opened
 /// them, and the benchmark's name.
+#[cfg(not(windows))]
 const COUNTED: &str = "swole counted ";
 
 /// What a count over [`ITERATIONS`] prints before how many calls its values cover, and the
@@ -118,6 +119,12 @@ const RUSAGE: &str = "swole rusage ";
 /// What a timed run prints before the nanoseconds of wall clock its `swole rusage` line covers.
 #[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 const WALL: &str = "swole wall ";
+
+/// What a count on Windows prints, in place of [`COUNTED`]'s values, before the ID of the thread
+/// that called the benchmark, each counted call's clock reads around its edges, and the
+/// benchmark's name: swole's ETW session counts between the edges.
+#[cfg(windows)]
+const WINDOWS: &str = "swole windows ";
 
 /// What a run swole measures prints before the name of a benchmark beside which the process had
 /// another thread; a benchmark it names none for ran alone.
@@ -410,6 +417,9 @@ fn run() -> Result<(), String> {
 			if warm.is_some() {
 				record(format_args!("{CALLS}{calls} {name}"))?;
 			}
+			#[cfg(windows)]
+			record(format_args!("{WINDOWS}{} {name}", values.join(" ")))?;
+			#[cfg(not(windows))]
 			record(format_args!("{COUNTED}{} {name}", values.join(" ")))?;
 		}
 		// A count over iterations is bench's counter pass, which reads no recorded counts.
@@ -513,14 +523,22 @@ impl Hooks {
 	}
 }
 
-/// Elsewhere swole opens none.
-#[cfg(not(target_os = "linux"))]
+/// On Windows swole's ETW session counts every thread, between the edges the harness marks.
+#[cfg(windows)]
 fn open(_: (usize, usize), _: bool) -> Result<Counters, String> {
-	Err(format!("{COUNTERS}: perf counters are Linux's"))
+	Counters::open()
+}
+
+/// Elsewhere swole opens none.
+#[cfg(not(any(target_os = "linux", windows)))]
+fn open(_: (usize, usize), _: bool) -> Result<Counters, String> {
+	Err(format!("{COUNTERS}: perf counters are Linux's and Windows'"))
 }
 
 #[cfg(target_os = "linux")]
 use perf::Counters;
+#[cfg(windows)]
+use windows::Counters;
 
 /// How many threads swole's preload, on macOS its interposer, or on Windows its injected library,
 /// saw the process start, when it loaded: a thread a case starts and joins within its call is gone before the case's end can list
@@ -592,7 +610,7 @@ fn libc() -> Result<Option<String>, String> {
 }
 
 /// Elsewhere swole opens no perf counters.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 enum Counters {}
 
 /// The positive number the variable `key` holds, when set.
@@ -1031,7 +1049,7 @@ pub mod __private {
 			crate::measuring(true);
 			crate::valgrind::request(crate::valgrind::ZERO_STATS, 0);
 			crate::valgrind::request(crate::valgrind::START_INSTRUMENTATION, 0);
-			#[cfg(target_os = "linux")]
+			#[cfg(any(target_os = "linux", windows))]
 			if let Some(counters) = &self.counters {
 				counters.start();
 			}
@@ -1059,7 +1077,7 @@ pub mod __private {
 			if let Some(heap) = &self.heap {
 				heap.stop();
 			}
-			#[cfg(target_os = "linux")]
+			#[cfg(any(target_os = "linux", windows))]
 			if let Some(counters) = &self.counters {
 				counters.stop();
 			}
@@ -1113,7 +1131,10 @@ pub mod __private {
 				.filter(|counters| counters.every_thread() || !watch.threaded)
 				.map(|counters| counters.read())
 				.transpose()?;
-			#[cfg(not(target_os = "linux"))]
+			// swole's session sees every thread, so it says which ran beside a call.
+			#[cfg(windows)]
+			let counted = self.counters.map(crate::Counters::read).transpose()?;
+			#[cfg(not(any(target_os = "linux", windows)))]
 			let counted = self.counters.map(|counters| match counters {});
 			#[cfg(any(unix, windows))]
 			let allocs = self
