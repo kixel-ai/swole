@@ -70,6 +70,8 @@ pub struct Probed {
 	/// What an empty window of the first pass counted, the edges' own work, which each counted
 	/// call holds.
 	pub edges: Vec<u64>,
+	/// The least and most of each event over those empty windows, since the edges' work moves.
+	pub edges_spread: Vec<(u64, u64)>,
 }
 
 /// Why this host lets swole count nothing, and whether that is Windows refusing the session for
@@ -158,7 +160,9 @@ pub fn probe() -> Result<Result<Probed, Unprobed>, String> {
 	}
 	let (cpus, hybrid) = crate::windows::performance()?;
 	let passes = fit(&wanted, &scratch.0.join("fit.etl"))?;
-	let edges = edges(&passes[0], &cpus, &scratch.0.join("edges.etl"))?;
+	let measured = edges(&passes[0], &cpus, &scratch.0.join("edges.etl"))?;
+	let edges = measured.iter().map(|&[median, ..]| median).collect();
+	let edges_spread = measured.iter().map(|&[_, least, most]| (least, most)).collect();
 	Ok(Ok(Probed {
 		sources: listed.into_iter().map(|(_, name)| name).collect(),
 		cpus,
@@ -166,6 +170,7 @@ pub fn probe() -> Result<Result<Probed, Unprobed>, String> {
 		passes,
 		absent,
 		edges,
+		edges_spread,
 	}))
 }
 
@@ -244,9 +249,9 @@ fn fit(wanted: &[(String, u32)], file: &Path) -> Result<Vec<Vec<(String, u32)>>,
 	Ok(passes)
 }
 
-/// What each of `pass`'s counters counted over an empty window, the median of several, which the
-/// edges' own work is.
-fn edges(pass: &[(String, u32)], cpus: &[usize], file: &Path) -> Result<Vec<u64>, String> {
+/// What each of `pass`'s counters counted over an empty window, which the edges' own work is: the
+/// median of several, then their least and most, since that work moves with the kernel's.
+fn edges(pass: &[(String, u32)], cpus: &[usize], file: &Path) -> Result<Vec<[u64; 3]>, String> {
 	let session = Session::start(file, pass).map_err(|refused| refused.why())?;
 	let cpu = cpus[0];
 	let marked = std::thread::scope(|scope| {
@@ -293,7 +298,13 @@ fn edges(pass: &[(String, u32)], cpus: &[usize], file: &Path) -> Result<Vec<u64>
 		})
 		.collect::<Result<Vec<_>, _>>()
 		.map_err(|err| format!("the probe's empty windows: {err}"))?;
-	Ok(super::median(&counts))
+	let median = super::median(&counts);
+	Ok((0..pass.len())
+		.map(|i| {
+			let values = counts.iter().map(|count| count[i]);
+			[median[i], values.clone().min().unwrap_or(0), values.max().unwrap_or(0)]
+		})
+		.collect())
 }
 
 /// Why a session did not start.

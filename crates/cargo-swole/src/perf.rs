@@ -472,7 +472,7 @@ impl Perf {
 					"swole: the edges ETW counts each call between hold about {} of their own, which each count holds",
 					edges.join(", ")
 				);
-				crate::etw::measured(&probed.passes[0], &probed.edges);
+				crate::etw::measured(&probed.passes[0], &probed.edges, &probed.edges_spread);
 				let perf = Perf {
 					pmu: Pmu {
 						name: if probed.hybrid { "performance cores" } else { "cpu" }.to_owned(),

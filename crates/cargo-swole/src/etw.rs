@@ -13,35 +13,41 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(windows)]
 pub mod broker;
 
-/// The instructions and cycles the probe measured an empty window's edges at, which each count of
-/// this run holds, by event, once probed.
+/// What the probe measured an empty window's edges at, which each count of this run holds, by
+/// event: the median, and the least and most, once probed.
 #[cfg(windows)]
-static EDGES: std::sync::OnceLock<Vec<(String, u64)>> = std::sync::OnceLock::new();
+static EDGES: std::sync::OnceLock<Vec<(String, [u64; 3])>> = std::sync::OnceLock::new();
 
-/// Keeps what the probe measured the first pass's `events`' edges at.
+/// Keeps what the probe measured the first pass's `events`' edges at, with their `spread`.
 #[cfg(windows)]
-pub fn measured(events: &[(String, u32)], edges: &[u64]) {
+pub fn measured(events: &[(String, u32)], edges: &[u64], spread: &[(u64, u64)]) {
 	let _ = EDGES.set(
 		events
 			.iter()
-			.map(|(name, _)| name.clone())
-			.zip(edges.iter().copied())
+			.zip(edges.iter().zip(spread))
+			.map(|((name, _), (&count, &(least, most)))| (name.clone(), [count, least, most]))
 			.collect(),
 	);
 }
 
 /// A call's edges' own instructions and cycles, which each of its counts holds, as measures beside
-/// them (`edge instructions:uk`), for a diagnosis to weigh: none before a probe.
+/// them (`edge instructions:uk`), for a diagnosis to weigh: none before a probe. Sampled, since
+/// the edges' work moves with the kernel's.
 #[cfg(windows)]
 pub(crate) fn edges() -> Vec<crate::Measure> {
 	EDGES
 		.get()
 		.into_iter()
 		.flatten()
-		.filter(|(name, _)| ["instructions", "cycles"].contains(&name.as_str()))
-		.map(|(name, count)| crate::Measure::new(&format!("edge {name}:uk"), *count as f64, "events/call"))
+		.filter(|(name, ..)| ["instructions", "cycles"].contains(&name.as_str()))
+		.map(|(name, [count, least, most])| {
+			let mut measure = crate::Measure::new(&format!("edge {name}:uk"), *count as f64, "events/call");
+			measure.spread = Some((*least as f64, *most as f64));
+			measure
+		})
 		.collect()
 }
+
 #[cfg(windows)]
 pub mod session;
 

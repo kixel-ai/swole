@@ -1032,13 +1032,20 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	// Each benchmark whose Windows counts are mostly the edges' own work, which no diagnosis,
 	// cause, or scaling fit reads, said rather than left silent.
 	for (name, measures) in head_details {
-		if let Some(share) = crate::diagnose::edge_share(measures) {
-			eprintln!(
-				"swole: {name}: no diagnosis reads its counts, {:.0}% of which is the edges' own work, past {:.0}%",
-				100.0 * share,
-				100.0 * crate::diagnose::EDGES
-			);
-		}
+		let base = base_details
+			.get(name)
+			.filter(|_| paired)
+			.and_then(|measures| crate::diagnose::edge_share(measures));
+		let (side, share) = match (crate::diagnose::edge_share(measures), base) {
+			(Some(share), _) => ("its counts", share),
+			(None, Some(share)) => ("its base's counts", share),
+			(None, None) => continue,
+		};
+		eprintln!(
+			"swole: {name}: no diagnosis reads {side}: the edges' own work is {:.0}% of the least, past {:.0}%",
+			100.0 * share,
+			100.0 * crate::diagnose::EDGES
+		);
 	}
 	let [base_timed, head_timed] = swept(&times, &details);
 	print!("{}", crate::scaling::table(paired.then_some(&base_timed), &head_timed));
