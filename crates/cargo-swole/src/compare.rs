@@ -1630,7 +1630,7 @@ mod tests {
 			Self {
 				enabled: packages
 					.iter()
-					.map(|package| ((*package).to_owned(), BTreeSet::from([BTreeSet::new()]))))
+					.map(|package| ((*package).to_owned(), BTreeSet::from([BTreeSet::new()])))
 					.collect(),
 				..Self::default()
 			}
