@@ -25,10 +25,6 @@ Implementation guidance:
 
 - windows - requires measuring Windows threadpool behavior and running Windows harness/ETW tests
 
-## Required
-
-- [Hardware counters in Windows bench through ETW](/quest/m1/windows/counters.md) - shares `crates/swole/src/windows.rs` and `tests/etw.rs`
-
 ## Closes
 
 - [#257](https://github.com/kixel-ai/swole/issues/257)
