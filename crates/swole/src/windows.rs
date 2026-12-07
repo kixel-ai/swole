@@ -107,6 +107,14 @@ static ATTACHED: [AtomicU32; ATTACHABLE] = [const { AtomicU32::new(0) }; ATTACHA
 /// Whether a thread found the table full, after which every thread counts as told of.
 static OVERFLOWED: AtomicBool = AtomicBool::new(false);
 
+/// The ID of every thread the TLS callback was told started, each once, filled in order: unlike
+/// [`ATTACHED`], it keeps a thread that ended, which swole's ETW session must still know of where
+/// it ran inside a counted call. Fixed for the same reason.
+static TOLD: [AtomicU32; ATTACHABLE] = [const { AtomicU32::new(0) }; ATTACHABLE];
+
+/// Whether a thread found [`TOLD`] full, after which every thread counts as told of.
+static TOLD_FULL: AtomicBool = AtomicBool::new(false);
+
 unsafe extern "system" fn lifetime(_: *mut c_void, reason: u32, _: *mut c_void) {
 	let (from, to) = match reason {
 		THREAD_ATTACH => (0, current()),
@@ -118,9 +126,34 @@ unsafe extern "system" fn lifetime(_: *mut c_void, reason: u32, _: *mut c_void) 
 		slot.compare_exchange(from, to, Ordering::Relaxed, Ordering::Relaxed)
 			.is_ok()
 	});
-	if !held && reason == THREAD_ATTACH {
+	if reason != THREAD_ATTACH {
+		return;
+	}
+	if !held {
 		OVERFLOWED.store(true, Ordering::Relaxed);
 	}
+	// Slots fill in order and never empty, so a reused ID is found before the first empty slot.
+	let kept = TOLD.iter().any(
+		|slot| match slot.compare_exchange(0, to, Ordering::Relaxed, Ordering::Relaxed) {
+			Ok(_) => true,
+			Err(id) => id == to,
+		},
+	);
+	if !kept {
+		TOLD_FULL.store(true, Ordering::Relaxed);
+	}
+}
+
+/// The IDs of every thread the TLS callback was told started, or `None` once too many did to keep.
+fn told() -> Option<impl Iterator<Item = u32>> {
+	if TOLD_FULL.load(Ordering::Relaxed) {
+		return None;
+	}
+	Some(
+		TOLD.iter()
+			.map(|slot| slot.load(Ordering::Relaxed))
+			.take_while(|&id| id != 0),
+	)
 }
 
 /// The loader calls each TLS callback in this section of the executable, as std's own.
@@ -296,10 +329,22 @@ impl Counters {
 		self.windows.borrow_mut().push([first, opened, before, after]);
 	}
 
-	/// The calling thread's ID, then each window's clock reads.
+	/// The calling thread's ID; how many threads the TLS callback was told started, or `u64::MAX`
+	/// once too many did to keep, then their IDs; then each window's clock reads. Only a thread
+	/// told of marks a call threaded where swole's ETW session sees it run inside, as for
+	/// [`Activity`].
 	pub fn read(self) -> Result<Vec<u64>, String> {
+		let (count, told) = match told() {
+			Some(ids) => {
+				let ids: Vec<u64> = ids.map(u64::from).collect();
+				(ids.len() as u64, ids)
+			}
+			None => (u64::MAX, Vec::new()),
+		};
 		let windows = self.windows.borrow();
-		Ok(std::iter::once(u64::from(self.thread))
+		Ok([u64::from(self.thread), count]
+			.into_iter()
+			.chain(told)
 			.chain(windows.iter().flatten().map(|&at| at as u64))
 			.collect())
 	}
@@ -510,9 +555,17 @@ mod tests {
 			spin(1_000_000);
 		}));
 		// Started and joined inside, so no look at the live threads finds it.
+		let mut spawned = 0;
 		assert!(ran(|| {
-			std::thread::spawn(|| spin(10_000)).join().unwrap();
+			spawned = std::thread::spawn(|| {
+				spin(10_000);
+				current()
+			})
+			.join()
+			.unwrap();
 		}));
+		// Kept for swole's ETW session after it ended.
+		assert!(told().unwrap().any(|id| id == spawned));
 		// One that starts and runs on past the window without telling the TLS callback, as the
 		// loader's own workers do.
 		let stop = AtomicBool::new(false);
@@ -539,6 +592,9 @@ mod tests {
 			assert_eq!(status, 0, "NtCreateThreadEx: {status:#x}");
 			spin(1_000_000);
 		}));
+		// SAFETY: the handle is the thread's, still open.
+		let untold_id = unsafe { GetThreadId(untold_thread) };
+		assert!(!told().unwrap().any(|id| id == untold_id));
 		stop.store(true, Ordering::Relaxed);
 		// SAFETY: the handle is the thread's, waited on and closed once.
 		unsafe {

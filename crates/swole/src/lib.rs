@@ -121,8 +121,8 @@ const RUSAGE: &str = "swole rusage ";
 const WALL: &str = "swole wall ";
 
 /// What a count on Windows prints, in place of [`COUNTED`]'s values, before the ID of the thread
-/// that called the benchmark, each counted call's clock reads around its edges, and the
-/// benchmark's name: swole's ETW session counts between the edges.
+/// that called the benchmark, the threads the harness was told started, each counted call's clock
+/// reads around its edges, and the benchmark's name: swole's ETW session counts between the edges.
 #[cfg(windows)]
 const WINDOWS: &str = "swole windows ";
 
