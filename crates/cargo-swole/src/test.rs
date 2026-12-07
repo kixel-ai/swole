@@ -46,9 +46,9 @@ each binary.
 Native Linux batches get private loopback and IPC, a fresh writable TMPDIR and Cargo's test
 environment with ambient variables removed, but for RUST_BACKTRACE and RUST_LOG. Private mounts
 and Landlock restrict file changes to TMPDIR. Dynamically linked GNU x86_64 and aarch64 Linux
-tests and native macOS tests, and the programs they launch, inherit a deterministic clock and
-RNG. Sleeps, armed timers and expired timed waits (including background library waits) abort
-that process. Cross, configured target runners and other hosts use their own environment, as
+tests and native macOS tests, and the programs they launch (on macOS, those SIP does not strip
+DYLD_INSERT_LIBRARIES from), inherit a deterministic clock and RNG. Sleeps, armed timers (on
+Linux) and expired timed waits (including background library waits) abort that process. Cross, configured target runners and other hosts use their own environment, as
 macOS's tests do apart from that clock and RNG.
 
 A batch that passed in Linux's sandbox is cached with the workspace files its processes read, in swole's

@@ -8,7 +8,9 @@
 //! `bench`'s allocation pass, which redirects every other image's calls, while this library's own
 //! calls reach the originals. `mach_absolute_time` and `mach_continuous_time` stay the host's:
 //! libdispatch derives the kernel deadlines of its own timed waits from them, which a virtual
-//! reading would move; std's `Instant` reads `clock_gettime`.
+//! reading would move; std's `Instant` reads `clock_gettime`. A `dispatch_walltime` deadline is
+//! built from the virtual wall clock, which lies behind the host's, so a wait on one expires at
+//! once and aborts.
 //!
 //! The clock and the stream repeat preload.rs's, whose bytes enter `sim`'s fingerprint and so
 //! cannot share code with this one.
@@ -382,7 +384,11 @@ unsafe extern "C" fn fixed_clock_gettime_nsec_np(clock: c_int) -> u64 {
 	}
 }
 
-unsafe extern "C" fn fixed_gettimeofday(out: *mut Timeval, _zone: *mut c_void) -> c_int {
+unsafe extern "C" fn fixed_gettimeofday(out: *mut Timeval, zone: *mut c_void) -> c_int {
+	if !zone.is_null() {
+		// SAFETY: the caller hands a struct timezone, two ints, to write: UTC, no DST.
+		unsafe { *zone.cast::<[c_int; 2]>() = [0, 0] };
+	}
 	if !out.is_null() {
 		let ns = read(REALTIME);
 		// SAFETY: the caller hands a timeval to write.
@@ -486,13 +492,15 @@ unsafe extern "C" fn perturbed_mutex_lock(mutex: *mut c_void) -> c_int {
 unsafe extern "C" fn strict_cond_timedwait(cond: *mut c_void, mutex: *mut c_void, at: *const Timespec) -> c_int {
 	perturb();
 	// SAFETY: when not null, the caller hands a timespec to read.
-	let Some(deadline) = unsafe { at.as_ref() }.and_then(Timespec::ns) else {
-		// SAFETY: the caller's arguments, which the real call refuses.
-		return unsafe { pthread_cond_timedwait(cond, mutex, at) };
+	let woke = match unsafe { at.as_ref() }.and_then(Timespec::ns) {
+		Some(deadline) => {
+			let span = Timespec::from_ns(deadline.saturating_sub(REALTIME + ELAPSED.load(Relaxed)));
+			// SAFETY: the caller's condition and mutex, with the wait's remaining span.
+			unsafe { pthread_cond_timedwait_relative_np(cond, mutex, &span) }
+		}
+		// SAFETY: the caller's arguments, which the real call refuses or finds already past.
+		None => unsafe { pthread_cond_timedwait(cond, mutex, at) },
 	};
-	let span = Timespec::from_ns(deadline.saturating_sub(REALTIME + ELAPSED.load(Relaxed)));
-	// SAFETY: the caller's condition and mutex, with the wait's remaining span.
-	let woke = unsafe { pthread_cond_timedwait_relative_np(cond, mutex, &span) };
 	if woke == ETIMEDOUT {
 		denied(b"pthread_cond_timedwait");
 	}

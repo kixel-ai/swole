@@ -62,10 +62,7 @@ pub fn test() -> Result<PathBuf, String> {
 	{
 		let library = include_bytes!(concat!(env!("OUT_DIR"), "/test-preload.so"));
 		if library.is_empty() {
-			return Err(
-				"swole test needs a GNU x86_64 or aarch64 Linux or a macOS preload: pass --real-time on this host"
-					.into(),
-			);
+			return Err("swole test needs a GNU x86_64 or aarch64 Linux preload: pass --real-time on this host".into());
 		}
 		write("test-preload", library)
 	}
@@ -109,11 +106,12 @@ fn write(name: &str, library: &[u8]) -> Result<PathBuf, String> {
 		"so"
 	};
 	let path = crate::cache()?.join(format!("{name}-{}.{extension}", digest(library)));
-	// The loader splits LD_PRELOAD at each, and dyld DYLD_INSERT_LIBRARIES at a ':'; Windows
-	// injects the library by its path alone.
-	if cfg!(unix) && path.to_string_lossy().contains([':', ' ']) {
+	// The loader splits LD_PRELOAD at each, and dyld DYLD_INSERT_LIBRARIES at a ':' alone;
+	// Windows injects the library by its path alone.
+	let separators: &[char] = if cfg!(target_os = "macos") { &[':'] } else { &[':', ' '] };
+	if cfg!(unix) && path.to_string_lossy().contains(separators) {
 		return Err(format!(
-			"the preload's path {} holds a ':' or a space, which LD_PRELOAD cannot: point XDG_CACHE_HOME elsewhere",
+			"the preload's path {} holds a separator of the loader's library list ({separators:?}): point XDG_CACHE_HOME elsewhere",
 			path.display()
 		));
 	}
