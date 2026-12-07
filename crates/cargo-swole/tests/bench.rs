@@ -805,6 +805,191 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	assert_eq!(paired["units"], Value::Object(units));
 }
 
+/// Self-timed benchmarks of fixed durations, which time alike in every run: three that take 2 ms
+/// a call, `slow`, which takes `slow` ms, `extra`, and `flip`, by its own clock when `own_flip`
+/// and the wall's otherwise.
+fn shard_cases(slow: u64, extra: &str, own_flip: bool) -> String {
+	let flip = if own_flip {
+		"#[bench] fn flip(iterations: Iterations) -> Duration { own(iterations, 2) }"
+	} else {
+		"#[bench] fn flip() -> u64 { black_box(1) }"
+	};
+	format!(
+		"use std::hint::black_box;\n\
+		 use std::time::Duration;\n\
+		 use swole::{{bench, Iterations}};\n\
+		 fn own(iterations: Iterations, millis: u64) -> Duration {{\n\
+		     let mut total = Duration::ZERO;\n\
+		     for _ in iterations {{ black_box(millis); total += Duration::from_millis(millis); }}\n\
+		     total\n\
+		 }}\n\
+		 #[bench] fn same_a(iterations: Iterations) -> Duration {{ own(iterations, 2) }}\n\
+		 #[bench] fn same_b(iterations: Iterations) -> Duration {{ own(iterations, 2) }}\n\
+		 #[bench] fn same_c(iterations: Iterations) -> Duration {{ own(iterations, 2) }}\n\
+		 #[bench] fn slow(iterations: Iterations) -> Duration {{ own(iterations, {slow}) }}\n\
+		 #[bench] fn {extra}(iterations: Iterations) -> Duration {{ own(iterations, 2) }}\n\
+		 {flip}\n\
+		 fn main() {{ swole::main(); }}\n"
+	)
+}
+
+#[test]
+fn merges_shards_into_what_one_run_of_the_suite_reports() {
+	let dir = scratch("time-sharded");
+	let repo = dir.join("repo");
+	std::fs::create_dir_all(repo.join("benches")).unwrap();
+	let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../swole");
+	std::fs::write(
+		repo.join("Cargo.toml"),
+		format!(
+			"[package]\nname = \"sharded\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n\n\
+			 [dev-dependencies]\nswole = {{ path = {:?} }}\n\n[[bench]]\nname = \"spin\"\nharness = false\n",
+			harness.to_str().unwrap()
+		),
+	)
+	.unwrap();
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(repo.join("benches/spin.rs"), shard_cases(2, "gone", false)).unwrap();
+	std::fs::write(repo.join(".gitignore"), "/target\n").unwrap();
+	git(&repo, &["init", "--quiet"]);
+	git(&repo, &["add", "."]);
+	git(
+		&repo,
+		&[
+			"-c",
+			"user.name=t",
+			"-c",
+			"user.email=t@t",
+			"-c",
+			"commit.gpgsign=false",
+			"commit",
+			"--quiet",
+			"-m",
+			"base",
+		],
+	);
+	// The head doubles `slow`, trades `gone` for `new`, and times `flip` by its own clock.
+	std::fs::write(repo.join("benches/spin.rs"), shard_cases(4, "new", true)).unwrap();
+	// One cache, so every run keeps its A/A floors in one store, keyed as the suite is.
+	let run = |args: &[&str]| {
+		Command::new(env!("CARGO_BIN_EXE_swole"))
+			.arg("bench")
+			.args(args)
+			.current_dir(&repo)
+			.env("XDG_CACHE_HOME", dir.join("cache"))
+			.env("CARGO_TARGET_DIR", dir.join("target"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("CARGO_ENCODED_RUSTFLAGS")
+			.env_remove("RUSTFLAGS")
+			.output()
+			.unwrap()
+	};
+	let swole = |args: &[&str]| {
+		let out = run(args);
+		succeeded(&out);
+		String::from_utf8(out.stdout).unwrap()
+	};
+	let report = |name: &str| -> Value { serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap() };
+	let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+	let whole_table = swole(&["HEAD", "--report", &path("whole.json")]);
+	let whole = report("whole.json");
+	let shards: Vec<String> = (1..=3).map(|i| format!("shard-{i}.json")).collect();
+	for (i, shard) in shards.iter().enumerate() {
+		swole(&["HEAD", "--shard", &format!("{}/3", i + 1), "--report", &path(shard)]);
+	}
+	// More shards than benchmarks would leave one empty, which no process fingerprints.
+	let out = run(&["HEAD", "--shard", "8/8", "--report", &path("empty.json")]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success());
+	assert!(
+		err.contains("splits 7 benchmarks into more shards than it has"),
+		"{err}"
+	);
+	let mut merge = vec!["--merge"];
+	let paths: Vec<String> = shards.iter().map(|shard| path(shard)).collect();
+	// In any order.
+	merge.extend(paths.iter().rev().map(String::as_str));
+	let merged_report = path("merged.json");
+	merge.extend(["--report", &merged_report]);
+	let merged_table = swole(&merge);
+	let merged = report("merged.json");
+
+	let benchmark = |name: &str| format!("benches/spin.rs::{name}");
+	let all = ["flip", "gone", "new", "same_a", "same_b", "same_c", "slow"].map(benchmark);
+	let names = |report: &Value| {
+		report["benchmarks"]
+			.as_object()
+			.unwrap()
+			.keys()
+			.cloned()
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(names(&whole), all);
+	assert_eq!(names(&merged), all);
+	let mut covered = Vec::new();
+	let hash = report(&shards[0])["shard"]["suite_names_hash"].clone();
+	assert!(hash.is_string(), "{hash}");
+	for (i, shard) in shards.iter().enumerate() {
+		let shard = report(shard);
+		// Each shard judged its slice as one of the suite's five compared benchmarks.
+		assert_eq!(
+			shard["shard"],
+			serde_json::json!({
+				"index": i + 1,
+				"total": 3,
+				"suite_compared": 5,
+				"suite_names_hash": hash,
+				"cargo_args_hash": "cbf29ce484222325",
+			})
+		);
+		assert_eq!(shard["head_tree"], merged["head_tree"]);
+		// Round-robin over the sorted suite.
+		let slice: Vec<String> = all.iter().skip(i).step_by(3).cloned().collect();
+		assert_eq!(names(&shard), slice);
+		covered.extend(slice);
+	}
+	covered.sort();
+	assert_eq!(covered, all);
+	assert!(merged.get("shard").is_none(), "{merged}");
+	assert_eq!(merged["base"], whole["base"]);
+	assert_eq!(merged["fingerprint"], whole["fingerprint"]);
+	for name in &all {
+		let (whole, merged) = (&whole["benchmarks"][name], &merged["benchmarks"][name]);
+		assert!(merged.get("shard").is_none(), "{merged}");
+		assert_eq!(whole["timers"], merged["timers"], "{name}");
+		assert_eq!(whole.get("change"), merged.get("change"), "{name}");
+	}
+	for name in ["same_a", "same_b", "same_c", "slow"].map(benchmark) {
+		let verdict = if name.ends_with("slow") { "slower" } else { "unchanged" };
+		assert_eq!(merged["benchmarks"][&name]["change"]["verdict"], verdict, "{merged}");
+		// The whole run learned eight A/A pairs under the suite's key, and each shard, keyed as one
+		// of the suite's five rather than of its own slice, drew one more beside them.
+		assert_eq!(whole["benchmarks"][&name]["noise"]["pairs"], 8, "{whole}");
+		assert_eq!(merged["benchmarks"][&name]["noise"]["pairs"], 9, "{merged}");
+	}
+	for name in ["flip", "gone", "new"].map(benchmark) {
+		assert!(merged["benchmarks"][&name].get("change").is_none(), "{merged}");
+	}
+	// The same table, but `flip`'s base, which the wall clock times as load moves it, and the likely
+	// cause of a change, which live counters name.
+	let rows = |table: &str| -> Vec<String> {
+		table
+			.split("\n\n")
+			.next()
+			.unwrap()
+			.lines()
+			.filter(|row| !row.starts_with(&format!("| {} |", benchmark("flip"))))
+			.map(|row| row.split('|').take(6).collect::<Vec<_>>().join("|"))
+			.collect()
+	};
+	assert_eq!(rows(&merged_table), rows(&whole_table), "{merged_table}");
+	assert_eq!(rows(&merged_table).len(), 2 + 6, "{merged_table}");
+}
+
 /// Writes a workspace package `name` under `repo` with one harness benchmark target, `bench`.
 fn package(repo: &Path, name: &str, bench: &str) {
 	let dir = repo.join(name);

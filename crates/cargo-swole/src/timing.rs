@@ -50,7 +50,7 @@ impl Verdict {
 /// How far a benchmark's A/A pairs strayed from no change: the root mean square of their median
 /// ratios' logarithms, about zero, so a pair whose two processes differ by a fixed offset reads as
 /// the noise it is, and how many pairs.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Floor {
 	pub deviation: f64,
 	pub pairs: usize,
