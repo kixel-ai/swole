@@ -1,4 +1,4 @@
-# Native hardware inspection and AMD IBS attribution
+# [S] Native hardware inspection and AMD IBS attribution
 
 ## Goal
 

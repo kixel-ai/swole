@@ -135,9 +135,9 @@ host limits prints a `hint:` line naming each limit (swole doctor --help).
 inspect runs one benchmark under Valgrind (Linux, with objdump) and prints its hottest source
 lines and functions, each function's code size, and annotated disassembly, or with <base> what
 changed from it. <benchmark> is a name, or any part of one that names only one. With --native,
-it instead samples a second of the benchmark's calls on this host with precise cycles (Intel
-PEBS alone; AMD is refused for now) and prints each function's, line's, and instruction's share,
-which can move with load; it takes no <base>.
+it instead samples the benchmark's calls on this host, aiming for 20,000 samples within 10 s,
+with precise cycles (Intel PEBS, or AMD IBS op weighted by each op's latency) and prints each
+function's, line's, and instruction's share, which can move with load; it takes no <base>.
 
 bisect finds the first commit on <bad>'s first-parent history after <good> that counts as <bad>
 does, for the headline that rose most between them (or of the benchmarks --benchmarks names), in

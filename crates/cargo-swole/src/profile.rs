@@ -1,6 +1,7 @@
 //! A pass of its own profiles each side's timed calls with `cycles:pp`, resolving each sample's
 //! instruction pointer against the executable or library mapped there, inlined frames included.
-//! Intel PEBS contributes its period in cycles and AMD IBS counts each tagged dispatch once.
+//! Intel PEBS contributes its period in cycles and AMD IBS counts each tagged dispatch once, or,
+//! for `inspect --native`, its op's tag-to-complete latency, decoded from the raw `IbsOpData`.
 //!
 //! swole opens a sampling event for each CPU the pass runs on in the benchmark's process, just
 //! before it `exec`s, as it opens counters, and hands each to itself over a socket, so it reads
@@ -42,6 +43,9 @@ pub struct Samples {
 	/// How often swole's reading fell behind: a drain found a ring buffer full, which may have
 	/// dropped samples unsaid, or the kernel reported samples dropped for want of room in one.
 	pub filled: u64,
+	/// The latency-weighted IBS samples that weigh nothing, since the hardware recorded no address or
+	/// no consistent latency for their op.
+	pub unweighed: u64,
 }
 
 impl Samples {
@@ -55,21 +59,35 @@ impl Samples {
 			lost: 0,
 			throttled: 0,
 			filled: 0,
+			unweighed: 0,
 		}
 	}
 
+	/// Adds a sample at `ip`, in user space when `user`, standing for `period` cycles, with the
+	/// PMU's `raw` data (past its size) when the sampler asked for it.
 	#[cfg(target_os = "linux")]
-	fn record(&mut self, ip: Option<u64>, period: u64) {
+	fn record(&mut self, ip: u64, user: bool, period: u64, raw: Option<&[u8]>) -> Result<(), String> {
 		let weight = match self.sampler {
 			Sampler::Ibs => 1,
 			Sampler::Pebs => period,
+			Sampler::IbsLatency => {
+				let raw = raw.ok_or("an IBS op sample carries no raw data, though asked to")?;
+				ibs_latency(raw, ip)?.unwrap_or_else(|| {
+					self.unweighed += 1;
+					0
+				})
+			}
 		};
-		if let Some(ip) = ip {
+		self.count += 1;
+		if weight == 0 {
+			return Ok(());
+		}
+		if user {
 			*self.user.entry(ip).or_default() += weight;
 		} else {
 			self.kernel += weight;
 		}
-		self.count += 1;
+		Ok(())
 	}
 
 	/// Adds `other`'s.
@@ -83,6 +101,7 @@ impl Samples {
 		self.lost += other.lost;
 		self.throttled += other.throttled;
 		self.filled += other.filled;
+		self.unweighed += other.unweighed;
 	}
 
 	/// How many samples it holds.
@@ -90,14 +109,20 @@ impl Samples {
 		self.count
 	}
 
-	/// Samples of `user`'s instruction pointers and their cycles, a sample each, and the kernel's.
+	/// What took its samples, and so what each weighs.
+	pub fn sampler(&self) -> Sampler {
+		self.sampler
+	}
+
+	/// `sampler`'s samples of `user`'s instruction pointers and their weights, a sample each, and the
+	/// kernel's.
 	#[cfg(test)]
-	pub(crate) fn of(user: &[(u64, u64)], kernel: u64) -> Self {
+	pub(crate) fn of(sampler: Sampler, user: &[(u64, u64)], kernel: u64) -> Self {
 		Self {
 			user: user.iter().copied().collect(),
 			kernel,
 			count: user.len() as u64 + u64::from(kernel > 0),
-			..Self::new(Sampler::Pebs)
+			..Self::new(sampler)
 		}
 	}
 
@@ -408,6 +433,49 @@ fn standard(path: &str) -> bool {
 	path.starts_with("/rustc/") || path.starts_with("/rust/deps/") || path.contains("/lib/rustlib/src/rust/")
 }
 
+/// Where IBS op's raw data holds `IbsOpRip` and `IbsOpData`: past the capabilities' `u32` and
+/// `IbsOpCtl`, as the kernel's driver writes them in order.
+#[cfg(target_os = "linux")]
+const IBS_OP_RIP: usize = 12;
+#[cfg(target_os = "linux")]
+const IBS_OP_DATA: usize = 20;
+/// `IbsOpData`'s bit saying `IbsOpRip` is not the op's.
+#[cfg(target_os = "linux")]
+const IBS_RIP_INVALID: u64 = 1 << 38;
+
+/// The tag-to-complete latency in cycles of the IBS op whose raw data, past its size, is `raw`,
+/// and whose sample's instruction pointer is `ip`: `IbsOpData`'s tag-to-retire cycles (bits 31:16)
+/// less its completion-to-retire ones (15:0), the cycles the op spent from dispatch until its result
+/// was ready, waiting on operands included. None when the hardware did not record the op's address,
+/// as `IbsRipInvalid` says, so the kernel took the sample's from where its interrupt landed, or when
+/// its 16-bit counters say it completed after it retired, as one that outlasts them may. Data too
+/// short to hold both registers, or whose valid `IbsOpRip` is not the sample's instruction pointer,
+/// is misread, and fails.
+#[cfg(target_os = "linux")]
+pub(crate) fn ibs_latency(raw: &[u8], ip: u64) -> Result<Option<u64>, String> {
+	let register = |at: usize| {
+		raw.get(at..at + 8)
+			.map(|bytes| u64::from_ne_bytes(bytes.try_into().expect("8 bytes")))
+			.ok_or(format!(
+				"an IBS op sample's raw data holds {} bytes, too few for IbsOpRip and IbsOpData",
+				raw.len()
+			))
+	};
+	let (rip, data) = (register(IBS_OP_RIP)?, register(IBS_OP_DATA)?);
+	if data & IBS_RIP_INVALID != 0 {
+		return Ok(None);
+	}
+	if rip != ip {
+		return Err(format!(
+			"an IBS op sample at {ip:#x} carries IbsOpRip {rip:#x} and IbsOpData {data:#x}, which swole cannot \
+			 read as its op's"
+		));
+	}
+	let tag_to_retire = (data >> 16) & 0xffff;
+	let complete_to_retire = data & 0xffff;
+	Ok(tag_to_retire.checked_sub(complete_to_retire))
+}
+
 /// A Rust symbol's path without its hash, or any other name without the version a shared
 /// library's dynamic symbol carries, such as `pthread_create@@GLIBC_2.34`.
 pub(crate) fn demangle(name: &str) -> String {
@@ -419,6 +487,7 @@ impl Sampler {
 	fn measure(self) -> &'static str {
 		match self {
 			Self::Ibs => "dispatch samples",
+			Self::IbsLatency => "sampled latency",
 			Self::Pebs => "cycles",
 		}
 	}
@@ -426,7 +495,7 @@ impl Sampler {
 	fn shown(self, value: f64) -> String {
 		match self {
 			Self::Ibs => crate::metrics::number(value).to_string(),
-			Self::Pebs => format!("{value:.0}"),
+			Self::IbsLatency | Self::Pebs => format!("{value:.0}"),
 		}
 	}
 }
@@ -552,6 +621,7 @@ pub fn report(profile: &Profile) -> serde_json::Value {
 		"samples": profile.samples,
 		"unit": match profile.sampler {
 			Sampler::Ibs => "samples",
+			Sampler::IbsLatency => "latency cycles",
 			Sampler::Pebs => "cycles",
 		},
 		"functions": functions
@@ -604,7 +674,9 @@ pub(crate) mod tests {
 	fn locates_code_with_no_line_table_and_a_shared_objects() {
 		let (bare, library) = bare_and_library();
 		let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-		let located = Samples::of(&[(bare, 7), (library, 5)], 0).locate(&maps).unwrap();
+		let located = Samples::of(Sampler::Pebs, &[(bare, 7), (library, 5)], 0)
+			.locate(&maps)
+			.unwrap();
 		let site = |cycles| located.sites.iter().find(|site| site.cycles == cycles).unwrap();
 		// Named by its symbol, with no line, at its address in the executable's ELF file.
 		let asm = site(7);
@@ -710,9 +782,9 @@ pub(crate) mod tests {
 		let ip = marker as *const () as u64;
 		let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
 		let mut samples = Samples::new(Sampler::Pebs);
-		samples.record(Some(ip + 1), 300);
-		samples.record(Some(16), 20);
-		samples.record(None, 100);
+		samples.record(ip + 1, true, 300, None).unwrap();
+		samples.record(16, true, 20, None).unwrap();
+		samples.record(0xffff_ffff_8100_0000, false, 100, None).unwrap();
 		let profile = samples.resolve(&maps, 10).unwrap();
 		let exe = std::env::current_exe().unwrap();
 		let object = super::object(exe.to_str().unwrap());
@@ -735,11 +807,11 @@ pub(crate) mod tests {
 	#[test]
 	fn reports_ibs_dispatch_samples_per_call() {
 		let mut samples = Samples::new(Sampler::Ibs);
-		samples.record(Some(0x1000), 250_007);
+		samples.record(0x1000, true, 250_007, None).unwrap();
 		let maps = "1000-2000 r-xp 0 00:00 0 [code]\n";
 		let base = samples.resolve(maps, 4).unwrap();
-		samples.record(Some(0x1000), 500_011);
-		samples.record(None, 750_013);
+		samples.record(0x1000, true, 500_011, None).unwrap();
+		samples.record(0xffff_ffff_8100_0000, false, 750_013, None).unwrap();
 		let head = samples.resolve(maps, 4).unwrap();
 		assert_eq!(
 			report(&head),
@@ -956,9 +1028,10 @@ mod linux {
 	use super::{Samples, Times};
 	use crate::perf::{Sampler, Sampling};
 
-	/// Pages of each CPU's ring buffer past its header page: 256 KiB, some 8,000 samples, within the
-	/// half MiB a CPU the kernel lets any user lock. A reader woken at a quarter of it has the rest
-	/// to fill, a third of a second of one CPU's samples at 6 GHz, before a ring is full.
+	/// Pages of each CPU's ring buffer past its header page: 256 KiB, some 8,000 samples, or 2,400
+	/// with IBS op's raw data, within the half MiB a CPU the kernel lets any user lock. A reader woken
+	/// at a quarter of it has the rest to fill, a third of a second of one CPU's samples at 6 GHz, or a
+	/// tenth with raw data, before a ring is full.
 	const PAGES: usize = 64;
 
 	/// The most descriptors one message hands over, well under the kernel's 253.
@@ -1249,6 +1322,64 @@ mod linux {
 		}
 	}
 
+	/// The `u64` at `at` in a record of kind `kind`.
+	fn field(kind: u32, record: &[u8], at: usize) -> Result<u64, String> {
+		record
+			.get(at..at + 8)
+			.map(|bytes| u64::from_ne_bytes(bytes.try_into().expect("8 bytes")))
+			.ok_or(format!(
+				"a sampling ring buffer holds a record of kind {kind} too short to read"
+			))
+	}
+
+	impl Samples {
+		/// The largest record its sampler's event writes.
+		fn most(&self) -> usize {
+			match self.sampler {
+				Sampler::IbsLatency => MOST_RAW_RECORD,
+				Sampler::Ibs | Sampler::Pebs => MOST_RECORD,
+			}
+		}
+
+		/// Adds the sample `record`, whose header's `misc` is `misc`, when the process `pid` took it.
+		fn take(&mut self, misc: u16, record: &[u8], pid: u32) -> Result<(), String> {
+			// The instruction pointer, the process and thread, then the period.
+			let (ip, period) = (
+				field(PERF_RECORD_SAMPLE, record, 8)?,
+				field(PERF_RECORD_SAMPLE, record, 24)?,
+			);
+			// A record past the largest swole reckons with, any process's, would let a full ring pass unseen.
+			if record.len() > self.most() {
+				return Err(format!(
+					"a sampling ring buffer holds a sample of {} bytes, past the {} swole reads",
+					record.len(),
+					self.most()
+				));
+			}
+			let task = u32::from_ne_bytes(record[16..20].try_into().expect("4 bytes"));
+			// Another process's, which ran on one of the CPUs meanwhile.
+			if task != pid {
+				return Ok(());
+			}
+			let raw = match self.sampler {
+				Sampler::IbsLatency => {
+					let size = record
+						.get(MOST_RECORD..RAW)
+						.map(|bytes| u32::from_ne_bytes(bytes.try_into().expect("4 bytes")) as usize)
+						.ok_or("an IBS op sample holds no raw data")?;
+					let raw = record.get(RAW..RAW + size).ok_or(format!(
+						"an IBS op sample of {} bytes holds less than its {size} bytes of raw data",
+						record.len()
+					))?;
+					Some(raw)
+				}
+				Sampler::Ibs | Sampler::Pebs => None,
+			};
+			let user = misc & PERF_RECORD_MISC_CPUMODE_MASK == PERF_RECORD_MISC_USER;
+			self.record(ip, user, period, raw)
+		}
+	}
+
 	/// A sampling event's ring buffer, mapped: a header page, then the data the kernel writes.
 	pub struct Ring {
 		fd: OwnedFd,
@@ -1269,6 +1400,13 @@ mod linux {
 	/// The largest record a profile's event writes: a sample's header, instruction pointer,
 	/// process and thread, and period.
 	const MOST_RECORD: usize = 32;
+
+	/// The largest with IBS op's raw data too: its size, the capabilities, and the driver's registers,
+	/// at most 12 of them, more than any kernel reads.
+	const MOST_RAW_RECORD: usize = MOST_RECORD + 8 + 12 * 8;
+
+	/// Where a sample record's raw data starts past its size, which follows the period.
+	const RAW: usize = MOST_RECORD + 4;
 
 	/// The records a profile reads.
 	const PERF_RECORD_LOST: u32 = 2;
@@ -1346,30 +1484,12 @@ mod linux {
 
 		/// Adds every record of the process `pid` since the last drain to `samples`, and frees its room.
 		fn drain(&mut self, pid: u32, samples: &mut Samples) -> Result<(), String> {
-			let filled = self.records(MOST_RECORD, |kind, misc, record| {
-				let field = |at: usize| {
-					record
-						.get(at..at + 8)
-						.map(|bytes| u64::from_ne_bytes(bytes.try_into().expect("8 bytes")))
-						.ok_or(format!(
-							"a sampling ring buffer holds a record of kind {kind} too short to read"
-						))
-				};
+			let filled = self.records(samples.most(), |kind, misc, record| {
 				match kind {
-					PERF_RECORD_SAMPLE => {
-						// The instruction pointer, the process and thread, then the period.
-						let (ip, period) = (field(8)?, field(24)?);
-						let task = u32::from_ne_bytes(record[16..20].try_into().expect("4 bytes"));
-						// Another process's, which ran on one of the CPUs meanwhile.
-						if task != pid {
-							return Ok(());
-						}
-						let user = misc & PERF_RECORD_MISC_CPUMODE_MASK == PERF_RECORD_MISC_USER;
-						samples.record(user.then_some(ip), period);
-					}
+					PERF_RECORD_SAMPLE => samples.take(misc, record, pid)?,
 					// Written once room returns after a ring overflowed, so the reader fell behind.
 					PERF_RECORD_LOST => samples.filled += 1,
-					PERF_RECORD_LOST_SAMPLES => samples.lost += field(8)?,
+					PERF_RECORD_LOST_SAMPLES => samples.lost += field(kind, record, 8)?,
 					PERF_RECORD_THROTTLE => samples.throttled += 1,
 					_ => {}
 				}
@@ -1488,6 +1608,7 @@ mod linux {
 
 	#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 	mod tests {
+		use std::collections::HashMap;
 		use std::sync::mpsc;
 		use std::time::{Duration, Instant};
 
@@ -1503,6 +1624,118 @@ mod linux {
 
 		/// Bounds the test if either the kernel or reader stops making progress.
 		const WATCHDOG: Duration = Duration::from_secs(300);
+
+		/// A sample record of the process `pid` at `ip`, user space's, with IBS op's raw data as
+		/// the kernel writes it: its size, the capabilities, then 8 registers, `IbsOpRip` and
+		/// `IbsOpData` second and third, padded to 8 bytes.
+		fn ibs(pid: u32, ip: u64, rip: u64, data: u64) -> Vec<u8> {
+			let mut raw = 0x3ffu32.to_ne_bytes().to_vec();
+			for register in [0x1_0000_0000, rip, data, 0, 0, 0, 0, 0u64] {
+				raw.extend(register.to_ne_bytes());
+			}
+			let mut record = Vec::new();
+			record.extend(PERF_RECORD_SAMPLE.to_ne_bytes());
+			record.extend(PERF_RECORD_MISC_USER.to_ne_bytes());
+			record.extend(((RAW + raw.len()) as u16).to_ne_bytes());
+			record.extend(ip.to_ne_bytes());
+			record.extend(pid.to_ne_bytes());
+			record.extend(pid.to_ne_bytes());
+			record.extend(250_007u64.to_ne_bytes());
+			record.extend((raw.len() as u32).to_ne_bytes());
+			record.extend(raw);
+			assert_eq!(record.len() % 8, 0);
+			record
+		}
+
+		/// `IbsOpData` with these tag-to-retire and completion-to-retire cycles.
+		fn data(tag_to_retire: u64, complete_to_retire: u64) -> u64 {
+			tag_to_retire << 16 | complete_to_retire
+		}
+
+		#[test]
+		fn weighs_each_ibs_op_by_its_tag_to_complete_latency() {
+			let mut samples = Samples::new(Sampler::IbsLatency);
+			// A load that waited 571 cycles for DRAM, then 9 to retire, and an add that waited 3.
+			samples
+				.take(PERF_RECORD_MISC_USER, &ibs(7, 0x1000, 0x1000, data(580, 9)), 7)
+				.unwrap();
+			samples
+				.take(PERF_RECORD_MISC_USER, &ibs(7, 0x1004, 0x1004, data(12, 9)), 7)
+				.unwrap();
+			// The other bits of `IbsOpData`, such as a mispredict, weigh nothing.
+			samples
+				.take(
+					PERF_RECORD_MISC_USER,
+					&ibs(7, 0x1000, 0x1000, 1 << 34 | data(10, 10)),
+					7,
+				)
+				.unwrap();
+			// The kernel's weigh their latency too, in one total.
+			let kernel = ibs(7, 0xffff_ffff_8100_0000, 0xffff_ffff_8100_0000, data(40, 0));
+			samples.take(1, &kernel, 7).unwrap();
+			// Another process's is left out unread.
+			samples.take(PERF_RECORD_MISC_USER, &ibs(8, 0x1008, 0, 0), 7).unwrap();
+			// One whose address the hardware did not record, at where the interrupt landed instead,
+			// and one whose counters say it completed after it retired: both weigh nothing, but count.
+			samples
+				.take(
+					PERF_RECORD_MISC_USER,
+					&ibs(7, 0x1100, 0x6000, 1 << 38 | data(900, 0)),
+					7,
+				)
+				.unwrap();
+			samples
+				.take(PERF_RECORD_MISC_USER, &ibs(7, 0x1008, 0x1008, data(3, 5)), 7)
+				.unwrap();
+			assert_eq!(samples.count(), 6);
+			assert_eq!(samples.unweighed, 2);
+			assert_eq!(samples.user, HashMap::from([(0x1000, 571), (0x1004, 3)]));
+			assert_eq!(samples.kernel, 40);
+		}
+
+		#[test]
+		fn refuses_an_ibs_sample_it_cannot_read() {
+			let take = |record: &[u8]| Samples::new(Sampler::IbsLatency).take(PERF_RECORD_MISC_USER, record, 7);
+			let fine = ibs(7, 0x1000, 0x1000, data(20, 2));
+			take(&fine).unwrap();
+			// Registers read from the wrong place, whose `IbsOpRip` is not the sample's.
+			let refused = take(&ibs(7, 0x1000, 0x2000, data(20, 2))).unwrap_err();
+			assert_eq!(
+				refused,
+				"an IBS op sample at 0x1000 carries IbsOpRip 0x2000 and IbsOpData 0x140002, which swole cannot read \
+				 as its op's"
+			);
+			// Raw data too short to hold `IbsOpData`.
+			let mut short = fine[..RAW + 20].to_vec();
+			short[MOST_RECORD..RAW].copy_from_slice(&20u32.to_ne_bytes());
+			let refused = take(&short).unwrap_err();
+			assert_eq!(
+				refused,
+				"an IBS op sample's raw data holds 20 bytes, too few for IbsOpRip and IbsOpData"
+			);
+			// A size past the record's end.
+			let mut overrun = fine.clone();
+			overrun[MOST_RECORD..RAW].copy_from_slice(&200u32.to_ne_bytes());
+			let refused = take(&overrun).unwrap_err();
+			assert_eq!(
+				refused,
+				"an IBS op sample of 104 bytes holds less than its 200 bytes of raw data"
+			);
+			// No raw data at all, as a sample without `PERF_SAMPLE_RAW` has.
+			let refused = take(&fine[..MOST_RECORD]).unwrap_err();
+			assert_eq!(refused, "an IBS op sample holds no raw data");
+			// A record past the largest swole reckons with, which a full ring could hide.
+			let mut long = fine.clone();
+			long.resize(MOST_RAW_RECORD + 8, 0);
+			let refused = take(&long).unwrap_err();
+			assert_eq!(
+				refused,
+				format!(
+					"a sampling ring buffer holds a sample of {} bytes, past the {MOST_RAW_RECORD} swole reads",
+					MOST_RAW_RECORD + 8
+				)
+			);
+		}
 
 		#[test]
 		fn reads_a_call_that_takes_more_samples_than_a_ring_holds() {

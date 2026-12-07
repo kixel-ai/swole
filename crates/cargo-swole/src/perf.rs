@@ -222,10 +222,14 @@ pub struct Sampling {
 	pub(crate) attr: Attr,
 }
 
-/// The PMU backend for `cycles:pp`.
+/// The PMU backend for `cycles:pp`, and what each of its samples weighs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sampler {
+	/// AMD IBS op, each sample one tagged dispatch.
 	Ibs,
+	/// AMD IBS op, each sample its op's tag-to-complete latency, from the raw `IbsOpData` it carries.
+	IbsLatency,
+	/// Intel PEBS, each sample its period in cycles.
 	Pebs,
 }
 
@@ -233,7 +237,7 @@ impl Sampler {
 	/// The backend's name in the run's output.
 	pub fn name(self) -> &'static str {
 		match self {
-			Self::Ibs => "AMD IBS op",
+			Self::Ibs | Self::IbsLatency => "AMD IBS op",
 			Self::Pebs => "PEBS",
 		}
 	}
@@ -255,12 +259,18 @@ impl Sampling {
 	/// buffer as large as each CPU's in a profile.
 	#[cfg(target_os = "linux")]
 	fn probe(pmu: &Pmu) -> Result<Self, String> {
+		Self::new(pmu).check(pmu)
+	}
+
+	/// `pmu`'s precise cycles, unopened: IBS op's on a host that has it, PEBS's otherwise.
+	#[cfg(target_os = "linux")]
+	fn new(pmu: &Pmu) -> Self {
 		let sampler = if Path::new(PMUS).join("ibs_op").is_dir() {
 			Sampler::Ibs
 		} else {
 			Sampler::Pebs
 		};
-		let sampling = Self {
+		Self {
 			sampler,
 			attr: Attr {
 				kind: PERF_TYPE_HARDWARE,
@@ -275,13 +285,29 @@ impl Sampling {
 				wakeup_events: WAKE_AT,
 				..Attr::default()
 			},
-		};
+		}
+	}
+
+	/// The same sampling, whose IBS samples each carry their op's raw `IbsOpData` and weigh its
+	/// tag-to-complete latency rather than one dispatch; PEBS's already weigh their cycles.
+	#[cfg(target_os = "linux")]
+	fn latency(mut self) -> Self {
+		if self.sampler == Sampler::Ibs {
+			self.sampler = Sampler::IbsLatency;
+			self.attr.sample_type |= PERF_SAMPLE_RAW;
+		}
+		self
+	}
+
+	/// The sampling, once it opened on `pmu`'s first CPU and mapped a ring buffer there.
+	#[cfg(target_os = "linux")]
+	fn check(self, pmu: &Pmu) -> Result<Self, String> {
 		let cpu = pmu.cpus[0] as i32;
-		let fd = sampling.open(cpu).map_err(|err| Self::refused(&err, &pmu.name))?;
+		let fd = self.open(cpu).map_err(|err| Self::refused(&err, &pmu.name))?;
 		// SAFETY: the kernel returned a new descriptor, which nothing else owns.
 		let fd = unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) };
 		crate::profile::Ring::map(fd).map(drop)?;
-		Ok(sampling)
+		Ok(self)
 	}
 
 	#[cfg(not(target_os = "linux"))]
@@ -290,11 +316,12 @@ impl Sampling {
 	}
 
 	/// The PMU a `bench` samples on, and the precise sampling it takes, probed alone: what reads
-	/// samples from ring buffers alone needs none of the counters `rdpmc` reads.
+	/// samples from ring buffers alone needs none of the counters `rdpmc` reads. IBS samples weigh
+	/// their latency, since counting them finds where ops dispatch, not where they wait.
 	#[cfg(target_os = "linux")]
 	pub fn precise() -> Result<(Pmu, Self), String> {
 		let pmu = Pmu::find(false)?;
-		let sampling = Self::probe(&pmu)?;
+		let sampling = Self::new(&pmu).latency().check(&pmu)?;
 		Ok((pmu, sampling))
 	}
 
@@ -1785,6 +1812,9 @@ const PRECISE: u64 = 2 << 15;
 pub(crate) const PERF_SAMPLE_IP: u64 = 1 << 0;
 pub(crate) const PERF_SAMPLE_TID: u64 = 1 << 1;
 pub(crate) const PERF_SAMPLE_PERIOD: u64 = 1 << 8;
+/// The PMU's raw data for each sample, such as IBS op's registers.
+#[cfg(target_os = "linux")]
+pub(crate) const PERF_SAMPLE_RAW: u64 = 1 << 10;
 
 #[cfg(target_os = "linux")]
 mod sys {
