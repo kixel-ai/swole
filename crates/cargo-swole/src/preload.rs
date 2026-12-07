@@ -49,14 +49,26 @@ pub fn install() -> Result<PathBuf, String> {
 	write("preload", LIBRARY)
 }
 
-/// Installs the deterministic test preload for this host.
+/// Installs the deterministic test preload for this host: on macOS, test_interpose.rs, which
+/// `DYLD_INSERT_LIBRARIES` inserts.
 #[cfg(unix)]
 pub fn test() -> Result<PathBuf, String> {
-	let library = include_bytes!(concat!(env!("OUT_DIR"), "/test-preload.so"));
-	if library.is_empty() {
-		return Err("swole test needs a GNU x86_64 or aarch64 Linux preload: pass --real-time on this host".into());
+	#[cfg(target_os = "macos")]
+	return write(
+		"test-interpose",
+		include_bytes!(concat!(env!("OUT_DIR"), "/test-interpose.dylib")),
+	);
+	#[cfg(not(target_os = "macos"))]
+	{
+		let library = include_bytes!(concat!(env!("OUT_DIR"), "/test-preload.so"));
+		if library.is_empty() {
+			return Err(
+				"swole test needs a GNU x86_64 or aarch64 Linux or a macOS preload: pass --real-time on this host"
+					.into(),
+			);
+		}
+		write("test-preload", library)
 	}
-	write("test-preload", library)
 }
 
 /// Writes the preload that also verifies the loader of every measured Valgrind process.

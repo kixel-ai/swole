@@ -12,6 +12,7 @@
 pub(crate) mod cache;
 mod libtest;
 pub(crate) mod packages;
+mod preload;
 mod process;
 #[cfg(target_os = "linux")]
 pub(crate) mod sandbox;
@@ -44,12 +45,13 @@ each binary.
 
 Native Linux batches get private loopback and IPC, a fresh writable TMPDIR and Cargo's test
 environment with ambient variables removed, but for RUST_BACKTRACE and RUST_LOG. Private mounts
-and Landlock restrict file changes to TMPDIR. Dynamically linked GNU x86_64 and aarch64 tests
-and the programs they launch inherit a deterministic clock and RNG. Sleeps, armed timers and
-expired timed waits (including background library waits) abort that process. Cross, configured
-target runners and non-Linux hosts use their own environment.
+and Landlock restrict file changes to TMPDIR. Dynamically linked GNU x86_64 and aarch64 Linux
+tests and native macOS tests, and the programs they launch, inherit a deterministic clock and
+RNG. Sleeps, armed timers and expired timed waits (including background library waits) abort
+that process. Cross, configured target runners and other hosts use their own environment, as
+macOS's tests do apart from that clock and RNG.
 
-A batch that passed there is cached with the workspace files its processes read, in swole's
+A batch that passed in Linux's sandbox is cached with the workspace files its processes read, in swole's
 cache directory and mbx's remote cache (when mbx's settings name one), and replays while those
 files hold what they held, and RUST_LOG what it held, from any checkout of the workspace.
 RUST_BACKTRACE, which prints only on a failure, never misses the cache. A batch whose processes
@@ -250,7 +252,15 @@ struct Binary {
 
 impl Binary {
 	fn native_linux(&self) -> bool {
-		cfg!(target_os = "linux") && matches!(&self.launch, Launch::Native { local: true, .. })
+		cfg!(target_os = "linux") && self.preloads()
+	}
+
+	/// Whether the test preload can load into the binary: one built for this Linux or macOS host
+	/// and run with no runner, which may run it elsewhere or strip the loader's variables, as
+	/// `xcrun simctl spawn` does.
+	fn preloads(&self) -> bool {
+		cfg!(any(target_os = "linux", target_os = "macos"))
+			&& matches!(&self.launch, Launch::Native { local: true, .. })
 	}
 }
 
@@ -296,7 +306,7 @@ impl Run<'_> {
 		};
 		argv.extend(args.iter().map(Into::into));
 		let mut scratch = None;
-		if binary.native_linux() && (self.workspace.is_some() || self.preload.is_some()) {
+		if binary.preloads() && (self.workspace.is_some() || self.preload.is_some()) {
 			let batch = cargo::Scratch::create()?;
 			let batch_dir = batch
 				.0
@@ -370,15 +380,13 @@ impl Run<'_> {
 
 pub const BATCH: &str = "__test-batch";
 
-/// Applies native Linux batch isolation inside the reservation, immediately before exec.
+/// Applies native batch isolation inside the reservation, immediately before exec: Linux's
+/// sandbox and preload, or macOS's preload alone.
 pub fn batch(args: &[String]) -> Result<(), String> {
 	#[cfg(target_os = "linux")]
 	return sandbox::exec(args);
 	#[cfg(not(target_os = "linux"))]
-	{
-		let _ = args;
-		Err("native test isolation needs Linux".into())
-	}
+	return preload::exec(args);
 }
 
 /// Runs as the command mbx reserved a core for: says so, then becomes the batch.
@@ -436,11 +444,12 @@ pub fn test(args: &[String]) -> Result<(), String> {
 	)?;
 	let built = started.elapsed();
 	let local = binaries.iter().any(Binary::native_linux);
+	let preloaded = binaries.iter().any(Binary::preloads);
 	if options.shuffle.is_some() {
 		// Cargo reports artifacts as their builds finish, which a cached build can reorder.
 		binaries.sort_by(|a, b| a.label.cmp(&b.label));
 	}
-	let preload = (local && options.strict).then(crate::preload::test).transpose()?;
+	let preload = (preloaded && options.strict).then(crate::preload::test).transpose()?;
 	let cache = match (&layout, &preload) {
 		(Some((workspace, target)), Some(preload)) if local => Some(cache::Cache::new(
 			cache::Roots::new(workspace, Some(target))?,
@@ -1721,15 +1730,21 @@ fn shuffle_args(seed: u64) -> [String; 5] {
 	]
 }
 
-/// The dynamic loader can ignore LD_PRELOAD, including for static binaries. The constructor
-/// must confirm it loaded before a successful process can count as a pass.
+/// The dynamic loader can ignore LD_PRELOAD, including for static binaries, and dyld
+/// DYLD_INSERT_LIBRARIES, for a binary with the hardened runtime. The constructor must confirm it
+/// loaded before a successful process can count as a pass.
 fn verify_preload(run: &Run, binary: &Binary, scratch: Option<&cargo::Scratch>) -> Result<(), String> {
-	if binary.native_linux()
+	if binary.preloads()
 		&& run.preload.is_some()
-		&& !std::fs::read(scratch.expect("strict batch has scratch").0.join("loaded")).is_ok_and(|b| b == b"1")
+		&& !std::fs::read(scratch.expect("strict batch has scratch").0.join(preload::WITNESS)).is_ok_and(|b| b == b"1")
 	{
+		let fix = if cfg!(target_os = "macos") {
+			"sign it without the hardened runtime"
+		} else {
+			"use a dynamically linked GNU/Linux test"
+		};
 		return Err(format!(
-			"{} never loaded the test preload: use a dynamically linked GNU/Linux test or pass --real-time",
+			"{} never loaded the test preload: {fix} or pass --real-time",
 			binary.label
 		));
 	}
