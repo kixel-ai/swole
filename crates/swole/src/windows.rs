@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::io;
 use std::mem::size_of;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 type Handle = *mut c_void;
 
@@ -91,14 +91,39 @@ const THREAD_ATTACH: u32 = 2;
 const THREAD_DETACH: u32 = 3;
 
 /// How many threads started or ended since the process did, as this executable's TLS callback was
-/// told. The loader's own workers start without telling it, so an idle one it adds under load is
-/// no worker of the benchmark's, while a thread the benchmark or the system thread pool starts is.
+/// told. The loader's own workers start and end without telling it, so one it adds or retires
+/// under load is no worker of the benchmark's, while a thread the benchmark or the system thread
+/// pool starts is.
 static LIFETIMES: AtomicU64 = AtomicU64::new(0);
 
+/// The IDs of the threads the TLS callback was told started and not yet told ended, each in a
+/// slot of its own, 0 where empty, since no thread's ID is 0. A fixed table, since the callback
+/// must not allocate: a heap pass counts every allocation.
+static ATTACHED: [AtomicU32; 1024] = [const { AtomicU32::new(0) }; 1024];
+
+/// Whether a thread found the table full, after which every thread counts as told of.
+static OVERFLOWED: AtomicBool = AtomicBool::new(false);
+
 unsafe extern "system" fn lifetime(_: *mut c_void, reason: u32, _: *mut c_void) {
-	if matches!(reason, THREAD_ATTACH | THREAD_DETACH) {
-		LIFETIMES.fetch_add(1, Ordering::Relaxed);
+	let (from, to) = match reason {
+		THREAD_ATTACH => (0, current()),
+		THREAD_DETACH => (current(), 0),
+		_ => return,
+	};
+	LIFETIMES.fetch_add(1, Ordering::Relaxed);
+	let held = ATTACHED.iter().any(|slot| {
+		slot.compare_exchange(from, to, Ordering::Relaxed, Ordering::Relaxed)
+			.is_ok()
+	});
+	if !held && reason == THREAD_ATTACH {
+		OVERFLOWED.store(true, Ordering::Relaxed);
 	}
+}
+
+/// The calling thread's ID.
+fn current() -> u32 {
+	// SAFETY: it takes no arguments and cannot fail.
+	unsafe { GetCurrentThreadId() }
 }
 
 /// The loader calls each TLS callback in this section of the executable, as std's own.
@@ -106,10 +131,11 @@ unsafe extern "system" fn lifetime(_: *mut c_void, reason: u32, _: *mut c_void) 
 #[unsafe(link_section = ".CRT$XLB")]
 static LIFETIME: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = lifetime;
 
-/// What the process's threads other than the calling one had run by a moment: their cycles, which
-/// grow only while a thread runs, and how many threads started or ended. Two of them around a
-/// sample tell whether another thread ran inside it, where a thread's mere presence does not: the
-/// loader adds idle workers of its own whenever it is starved of CPU.
+/// What the threads the TLS callback was told of, other than the calling one, had run by a moment:
+/// their cycles, which grow only while a thread runs, and how many threads started or ended. Two
+/// of them around a sample tell whether another thread ran inside it, where a thread's mere
+/// presence does not, and leave out the loader's own workers, which it starts late, and runs,
+/// whenever it is starved of CPU.
 pub struct Activity {
 	lifetimes: u64,
 	cycles: BTreeMap<u32, u64>,
@@ -121,15 +147,18 @@ impl Activity {
 		// SAFETY: the static is a valid, initialized function pointer.
 		let _ = unsafe { std::ptr::read_volatile(&raw const LIFETIME) };
 		let lifetimes = LIFETIMES.load(Ordering::Relaxed);
-		// SAFETY: it takes no arguments and cannot fail.
-		let me = unsafe { GetCurrentThreadId() };
+		let me = current();
 		let mut cycles = snapshot()?;
+		if !OVERFLOWED.load(Ordering::Relaxed) {
+			let attached: BTreeSet<u32> = ATTACHED.iter().map(|slot| slot.load(Ordering::Relaxed)).collect();
+			cycles.retain(|id, _| attached.contains(id));
+		}
 		cycles.remove(&me);
 		Ok(Self { lifetimes, cycles })
 	}
 
-	/// Whether another thread ran between `before` and this: one started or ended, or one alive
-	/// at this one's moment ran cycles since `before`'s, all of them if it had not started yet.
+	/// Whether another thread ran between `before` and this: one started or ended, or one told of
+	/// at this one's moment ran cycles since `before`'s, all of them if it was not told of then.
 	pub fn ran_since(&self, before: &Self) -> bool {
 		self.lifetimes != before.lifetimes
 			|| self
@@ -383,23 +412,36 @@ mod tests {
 		) -> i32;
 	}
 
-	#[link(name = "kernel32")]
+	#[link(name = "ntdll", kind = "raw-dylib")]
 	unsafe extern "system" {
-		fn CreateThread(
+		fn NtCreateThreadEx(
+			thread: *mut Handle,
+			access: u32,
 			attributes: *const c_void,
-			stack: usize,
+			process: Handle,
 			start: unsafe extern "system" fn(*mut c_void) -> u32,
-			parameter: *mut c_void,
+			argument: *mut c_void,
 			flags: u32,
-			id: *mut u32,
-		) -> Handle;
-		fn ResumeThread(thread: Handle) -> u32;
+			zero_bits: usize,
+			stack: usize,
+			maximum_stack: usize,
+			attributes_list: *const c_void,
+		) -> i32;
 	}
 
-	/// `CreateThread`'s flag for a thread that waits to start until resumed.
-	const CREATE_SUSPENDED: u32 = 0x4;
+	/// Every access to a thread.
+	const THREAD_ALL_ACCESS: u32 = 0x1F_FFFF;
+	/// `NtCreateThreadEx`'s flag for a thread that calls no attach or detach notification, as the
+	/// loader starts its workers with.
+	const THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH: u32 = 0x2;
 
-	unsafe extern "system" fn nothing(_: *mut c_void) -> u32 {
+	/// Spins until the `AtomicBool` at `stop` is set.
+	unsafe extern "system" fn untold(stop: *mut c_void) -> u32 {
+		// SAFETY: the test passes a flag that outlives the thread.
+		let stop = unsafe { &*stop.cast::<AtomicBool>() };
+		while !stop.load(Ordering::Relaxed) {
+			spin(1000);
+		}
 		0
 	}
 
@@ -444,28 +486,37 @@ mod tests {
 		assert!(ran(|| {
 			std::thread::spawn(|| spin(10_000)).join().unwrap();
 		}));
-		// One there, but never run, as the loader's idle worker: a suspended thread has not yet
-		// started, so it has neither run a cycle nor told the TLS callback.
-		// SAFETY: a valid start routine, which takes no argument, and no attributes.
-		let idle = unsafe {
-			CreateThread(
-				std::ptr::null(),
-				0,
-				nothing,
-				std::ptr::null_mut(),
-				CREATE_SUSPENDED,
-				std::ptr::null_mut(),
-			)
-		};
-		assert!(!idle.is_null(), "{}", io::Error::last_os_error());
+		// One that starts and runs on past the window without telling the TLS callback, as the
+		// loader's own workers do.
+		let stop = AtomicBool::new(false);
+		let mut untold_thread: Handle = std::ptr::null_mut();
 		assert!(!ran(|| {
+			// SAFETY: a start routine that touches no thread-local storage, which a thread that
+			// skips its attach notifications has none of, a flag that outlives it, and a writable
+			// handle.
+			let status = unsafe {
+				NtCreateThreadEx(
+					&mut untold_thread,
+					THREAD_ALL_ACCESS,
+					std::ptr::null(),
+					GetCurrentProcess(),
+					untold,
+					(&raw const stop).cast_mut().cast(),
+					THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH,
+					0,
+					0,
+					0,
+					std::ptr::null(),
+				)
+			};
+			assert_eq!(status, 0, "NtCreateThreadEx: {status:#x}");
 			spin(1_000_000);
 		}));
-		// SAFETY: the handle is the suspended thread's, waited on once it runs, then closed.
+		stop.store(true, Ordering::Relaxed);
+		// SAFETY: the handle is the thread's, waited on and closed once.
 		unsafe {
-			assert_ne!(ResumeThread(idle), u32::MAX);
-			assert_eq!(WaitForSingleObject(idle, INFINITE), WAIT_OBJECT_0);
-			CloseHandle(idle);
+			assert_eq!(WaitForSingleObject(untold_thread, INFINITE), WAIT_OBJECT_0);
+			CloseHandle(untold_thread);
 		}
 		// One there before, handed work.
 		let (work, recv) = std::sync::mpsc::channel::<u64>();
