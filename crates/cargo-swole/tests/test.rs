@@ -1353,6 +1353,8 @@ mod diagnostics {
 		)
 		.unwrap();
 		// Outside the workspace, whose files it would otherwise move while the first run builds.
+		// Each of its two tests is a batch of its own, whatever `--jobs` is.
+		let replayed = "2 of 2 batches passed before with the same inputs";
 		let cache = scratch("swole-test-diagnostics-cache");
 		let run = |env: &[(&str, &str)]| {
 			let mut command = strict(&dir, &["--no-clippy", "--jobs", "1", "diagnostics::"]);
@@ -1378,12 +1380,12 @@ mod diagnostics {
 
 		// The first build of a fresh workspace is not recorded, since files appear in it as it builds.
 		let (passed, report) = run(&[]);
-		assert!(passed && report.contains(REPLAYED), "{report}");
+		assert!(passed && report.contains(replayed), "{report}");
 
 		// A variable the tests read but no build does leaves the recorded build and pass standing.
 		let (passed, report) = run(&[("RUST_BACKTRACE", "1")]);
 		assert!(
-			passed && report.contains(SKIPPED) && report.contains(REPLAYED),
+			passed && report.contains(SKIPPED) && report.contains(replayed),
 			"{report}"
 		);
 
@@ -1393,7 +1395,7 @@ mod diagnostics {
 		assert!(!report.contains("Compiling "), "{report}");
 		let (passed, report) = run(&[("RUST_LOG", "debug")]);
 		assert!(
-			passed && report.contains(SKIPPED) && report.contains(REPLAYED),
+			passed && report.contains(SKIPPED) && report.contains(replayed),
 			"{report}"
 		);
 
@@ -1464,8 +1466,6 @@ mod cached {
 		dir
 	}
 
-	/// Each of the cache fixture's five tests is a batch of its own, whatever `--jobs` is.
-	const REPLAYED: &str = "5 of 5 batches passed before with the same inputs";
 	/// The path fixture's one test is a single batch.
 	const REPLAYED_ONE: &str = "1 of 1 batch passed before with the same inputs";
 
@@ -1473,6 +1473,11 @@ mod cached {
 	fn caches_passing_batches_across_checkouts_until_an_input_changes() {
 		let server = mbx::serve();
 		let dir = cached_fixture("swole-test-cache");
+		// Each fixture test, including the ignored one, gets its own batch.
+		let batches = 7;
+		let totals = format!("{} passed, 0 failed, 1 ignored", batches - 1);
+		let replayed = format!("{batches} of {batches} batches passed before with the same inputs");
+		let partially_replayed = format!("{} of {batches} batches passed before", batches - 1);
 		// A Nix shell entered in each checkout links its binaries with that checkout's `$out/lib`.
 		let shell = std::env::var("out").map(|out| format!("{out}/lib"));
 		let run_jobs = |dir: &Path, jobs: &str, args: &[&str]| {
@@ -1513,30 +1518,30 @@ mod cached {
 			return;
 		}
 		assert!(
-			passed && report.contains("6 passed, 0 failed, 1 ignored") && !report.contains("replayed"),
+			passed && report.contains(&totals) && !report.contains("replayed"),
 			"{report}"
 		);
-		assert_eq!(results(), 5, "{report}");
+		assert_eq!(results(), batches, "{report}");
 		let (passed, report) = run(&dir, &[]);
 		assert!(
-			passed && report.contains(REPLAYED) && report.contains("6 passed, 0 failed, 1 ignored"),
+			passed && report.contains(&replayed) && report.contains(&totals),
 			"{report}"
 		);
 		// A host with more cores, or another `--jobs`, replays the same batches rather than
 		// splitting the tests afresh.
 		let (passed, report) = run_jobs(&dir, "4", &[]);
-		assert!(passed && report.contains(REPLAYED), "{report}");
-		assert_eq!(results(), 5);
+		assert!(passed && report.contains(&replayed), "{report}");
+		assert_eq!(results(), batches);
 
 		// Another checkout at another path, with a cache of its own, finds the pass remotely: its
 		// build remapped the checkout's path, so it built the same binary.
 		let other = cached_fixture("swole-test-cache-other");
 		let (passed, report) = run(&other, &[]);
-		assert!(passed && report.contains(REPLAYED), "{report}");
-		assert_eq!(results(), 5);
+		assert!(passed && report.contains(&replayed), "{report}");
+		assert_eq!(results(), batches);
 
 		// An edited file, a path that appeared, and a new directory entry each run the one batch
-		// that read it again, whose test then fails, so nothing is recorded and the other four replay;
+		// that read it again, whose test then fails, so nothing is recorded and the other batches replay;
 		// restoring each replays the pass.
 		// Each path either holds a file the test reads, edited, or is one that appears.
 		for (path, edited) in [
@@ -1548,7 +1553,7 @@ mod cached {
 			std::fs::write(&path, "2").unwrap();
 			let (passed, report) = run(&other, &[]);
 			assert!(
-				!passed && report.contains("1 failed") && report.contains("4 of 5 batches passed before"),
+				!passed && report.contains("1 failed") && report.contains(&partially_replayed),
 				"{report}"
 			);
 			match edited {
@@ -1556,19 +1561,19 @@ mod cached {
 				false => std::fs::remove_file(&path).unwrap(),
 			}
 			let (passed, report) = run(&other, &[]);
-			assert!(passed && report.contains(REPLAYED), "{report}");
+			assert!(passed && report.contains(&replayed), "{report}");
 		}
-		assert_eq!(results(), 5);
+		assert_eq!(results(), batches);
 
 		// A stricter timeout is another key, recorded apart.
 		let (passed, report) = run_jobs(&other, "8", &["--timeout", "30s"]);
 		assert!(passed && !report.contains("replayed"), "{report}");
-		assert_eq!(results(), 10);
+		assert_eq!(results(), 2 * batches);
 
 		// A host with fewer cores replays what one with more recorded.
 		let (passed, report) = run(&other, &["--timeout", "30s"]);
-		assert!(passed && report.contains(REPLAYED), "{report}");
-		assert_eq!(results(), 10);
+		assert!(passed && report.contains(&replayed), "{report}");
+		assert_eq!(results(), 2 * batches);
 
 		// Runs whose results the host can move neither replay nor record.
 		let writes = || server.state.lock().unwrap().requests.len();
@@ -1681,6 +1686,98 @@ mod embeds {
 	}
 
 	const SKIPPED: &str = "so Cargo did not run";
+
+	#[test]
+	fn records_and_replays_builds_in_custom_target_directories() {
+		let scratch = scratch("swole-test-custom-target");
+		let outside = scratch.join("outside");
+		std::fs::create_dir(&outside).unwrap();
+		let outside_arg = format!("--target-dir={}", outside.display());
+		for (name, args, target) in [
+			("relative", &["--target-dir", "custom"][..], Path::new("custom")),
+			("outside", &[outside_arg.as_str()][..], outside.as_path()),
+			(
+				"config",
+				&["--config", "build.target-dir='custom'"][..],
+				Path::new("custom"),
+			),
+		] {
+			let dir = root_fixture(&format!("swole-test-custom-target-{name}"), false);
+			std::fs::write(
+				dir.join("build.rs"),
+				r#"fn main() {
+	println!("cargo::rerun-if-changed=build.rs");
+	let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+	std::fs::write(out.join("value.txt"), "generated").unwrap();
+}
+"#,
+			)
+			.unwrap();
+			std::fs::write(
+				dir.join("src/lib.rs"),
+				r#"#[test]
+fn reads_generated() {
+	assert_eq!(include_str!(concat!(env!("OUT_DIR"), "/value.txt")), "generated");
+}
+"#,
+			)
+			.unwrap();
+			let cache = scratch.join(format!("{name}-cache"));
+			let mut flags = vec!["--no-clippy", "--"];
+			flags.extend_from_slice(args);
+			let (passed, report) = packages_run(&dir, &cache, &flags, &[]);
+			if report.contains("cannot set up the test namespaces")
+				|| report.contains("cannot restrict the test filesystem")
+			{
+				return;
+			}
+			assert!(
+				passed && !report.contains("changed while this one built"),
+				"{name}: {report}"
+			);
+			// The generated file was a build output, so replay does not need it or the binary.
+			let target = dir.join(target);
+			std::fs::remove_dir_all(&target).unwrap();
+			let (passed, report) = packages_run(&dir, &cache, &flags, &[]);
+			assert!(passed && report.contains(SKIPPED), "{name}: {report}");
+			assert!(!target.exists(), "{name}: {report}");
+		}
+	}
+
+	#[test]
+	fn rebuilds_when_a_source_in_the_target_directory_changes() {
+		let dir = root_fixture("swole-test-target-source", false);
+		let cache = scratch("swole-test-target-source-cache");
+		let source = dir.join("custom/schema.txt");
+		std::fs::create_dir(source.parent().unwrap()).unwrap();
+		std::fs::write(&source, "original").unwrap();
+		std::fs::write(
+			dir.join("src/lib.rs"),
+			r#"#[test]
+fn reads_schema() {
+	assert_eq!(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/custom/schema.txt")), "original");
+}
+"#,
+		)
+		.unwrap();
+		let flags = ["--no-clippy", "--", "--target-dir", "custom"];
+		let (passed, report) = packages_run(&dir, &cache, &flags, &[]);
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(passed, "{report}");
+		let (passed, report) = packages_run(&dir, &cache, &flags, &[]);
+		assert!(passed && report.contains(SKIPPED), "{report}");
+
+		std::fs::write(source, "changed").unwrap();
+		let (passed, report) = packages_run(&dir, &cache, &flags, &[]);
+		assert!(
+			!passed && report.contains("reads_schema") && !report.contains(SKIPPED),
+			"{report}"
+		);
+	}
 
 	#[test]
 	fn replays_a_build_without_cargo_from_another_checkout_for_the_same_request_alone() {

@@ -1,7 +1,7 @@
 //! The benchmarks swole's tests count and time: a loop of known length alone, by argument, with
 //! an output to drop, in a module, in an order that changes, behind a setup and between steps
-//! whose own work must go uncounted, across a sleep, on another thread, which must count, and
-//! timing itself, some declaring what each call processes.
+//! whose own work must go uncounted, across a sleep, on another thread or on Windows the system
+//! thread pool, which must count, and timing itself, some declaring what each call processes.
 
 use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -160,6 +160,35 @@ fn worker() -> Worker {
 fn handed(worker: &Worker) -> u64 {
 	worker.send.send(100_000).unwrap();
 	worker.recv.recv().unwrap()
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+	fn TrySubmitThreadpoolCallback(
+		callback: unsafe extern "system" fn(*mut std::ffi::c_void, *mut std::ffi::c_void),
+		context: *mut std::ffi::c_void,
+		environment: *const std::ffi::c_void,
+	) -> i32;
+}
+
+/// Spins 100,000 times on the system thread pool's worker, sending the sum back.
+#[cfg(windows)]
+unsafe extern "system" fn pool(_: *mut std::ffi::c_void, done: *mut std::ffi::c_void) {
+	// SAFETY: `pooled` passes a box of the sender, which this takes back once.
+	let done = unsafe { Box::from_raw(done.cast::<std::sync::mpsc::Sender<u64>>()) };
+	done.send(spin(100_000)).unwrap();
+}
+
+/// Spins 100,000 times on the system thread pool, which a count includes.
+#[cfg(windows)]
+#[bench]
+fn pooled() -> u64 {
+	let (send, recv) = std::sync::mpsc::channel();
+	let done = Box::into_raw(Box::new(send)).cast();
+	// SAFETY: a callback of the pool's signature, whose context it takes ownership of.
+	assert_ne!(unsafe { TrySubmitThreadpoolCallback(pool, done, std::ptr::null()) }, 0);
+	recv.recv().unwrap()
 }
 
 mod inner {
