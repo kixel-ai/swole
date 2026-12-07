@@ -3472,7 +3472,7 @@ fn sim_shares_contents_across_checkouts() {
 	let source = std::fs::read_to_string(&manifest).unwrap();
 	std::fs::write(
 		manifest,
-		source + "\n[[bench]]\nname = \"hidden\"\nharness = false\n\n[[bench]]\nname = \"listing\"\nharness = false\n",
+		source + "\n[[bench]]\nname = \"hidden\"\nharness = false\n\n[[bench]]\nname = \"listing\"\nharness = false\n\n[workspace]\n",
 	)
 	.unwrap();
 	std::fs::write(
