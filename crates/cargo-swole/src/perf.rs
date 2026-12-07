@@ -29,9 +29,17 @@ const COUNTED: &str = "swole counted ";
 pub const RUSAGE: &str = "swole rusage ";
 
 /// What a harness target prints on Windows, in place of [`COUNTED`]'s values, before the ID of the
-/// thread that called the benchmark, each counted call's clock reads around its edges, and the
-/// benchmark's name, which swole's ETW session counts between.
-const WINDOWS: &str = "swole windows ";
+/// thread that called the benchmark, the threads it was told started, each counted call's clock
+/// reads around its edges, and the benchmark's name, which swole's ETW session counts between.
+const WINDOWS: &str = "swole windows-told ";
+
+/// What a harness before [`WINDOWS`] (0.1.3 and older) prints in its place, with no told threads,
+/// so every thread counts: a paired `bench` builds its base with that base's own harness.
+const UNTOLD_WINDOWS: &str = "swole windows ";
+
+/// The told-thread count in a [`WINDOWS`] record from a harness that kept too many to list, which
+/// a record of [`UNTOLD_WINDOWS`] reads as: every thread counts.
+pub const EVERY_TOLD: u64 = u64::MAX;
 
 /// What a harness target prints before the name of a benchmark beside which it had another thread.
 pub const THREADED: &str = "swole threaded ";
@@ -1144,18 +1152,24 @@ pub fn readings(stdout: &str, counters: usize) -> Result<Vec<Reading>, String> {
 				.and_then(|(n, name)| Some((n.parse::<u64>().ok().filter(|&n| n > 0)?, name)))
 				.ok_or_else(|| format!("a harness target printed {CALLS}{rest}, which no harness prints"))?;
 			calls = Some((name, n));
-		} else if let Some(rest) = line.strip_prefix(WINDOWS) {
-			// The thread's ID, then four clock reads a window, up to the name.
+		} else if let Some((prefix, rest)) = [WINDOWS, UNTOLD_WINDOWS]
+			.into_iter()
+			.find_map(|prefix| Some((prefix, line.strip_prefix(prefix)?)))
+		{
+			// Numbers up to the name, whose shape `etw::windows` reads.
 			let fields: Vec<&str> = rest.split(' ').collect();
 			let numbers = fields.iter().take_while(|field| field.parse::<u64>().is_ok()).count();
-			let malformed = || format!("a harness target printed {WINDOWS}{rest}, which no harness prints");
-			if numbers < 5 || (numbers - 1) % 4 != 0 || numbers == fields.len() {
+			let malformed = || format!("a harness target printed {prefix}{rest}, which no harness prints");
+			if numbers == 0 || numbers == fields.len() {
 				return Err(malformed());
 			}
-			let values = fields[..numbers]
+			let mut values = fields[..numbers]
 				.iter()
 				.map(|field| field.parse().map_err(|_| malformed()))
 				.collect::<Result<Vec<u64>, String>>()?;
+			if prefix == UNTOLD_WINDOWS {
+				values.insert(1, EVERY_TOLD);
+			}
 			let name = fields[numbers..].join(" ");
 			readings.push(Reading {
 				calls: calls.take().filter(|&(of, _)| of == name).map(|(_, n)| n),
@@ -2195,6 +2209,22 @@ mod tests {
 				libc: Some("static".to_owned()),
 			}]
 		);
+		// An older base's harness prints its counted calls' windows with no told threads.
+		let windows = |out| {
+			readings(out, 2)
+				.unwrap()
+				.into_iter()
+				.map(|reading| (reading.name, reading.values))
+		};
+		assert!(
+			windows("swole windows-told 7 1 8 10 20 100 110 a.rs::f[1 2]\n")
+				.eq([("a.rs::f[1 2]".to_owned(), vec![7, 1, 8, 10, 20, 100, 110])])
+		);
+		assert!(
+			windows("swole windows 7 10 20 100 110 a.rs::f[1 2]\n")
+				.eq([("a.rs::f[1 2]".to_owned(), vec![7, u64::MAX, 10, 20, 100, 110])])
+		);
+		assert!(readings("swole windows a.rs::f\n", 2).is_err());
 		assert!(readings("swole counted 1 a.rs::f\n", 2).is_err());
 		assert!(readings("swole calls 0 a.rs::f\nswole counted 1 2 a.rs::f\n", 2).is_err());
 		// A count record of another name, such as a benchmark's own line, covers nothing.

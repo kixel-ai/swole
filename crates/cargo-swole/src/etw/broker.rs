@@ -349,7 +349,15 @@ impl Broker<'_> {
 			return Err(format!("a pass runs on the first processor group's CPUs, not {cpus:?}"));
 		}
 		let trace = counting.session.stop(cpus)?;
-		let (thread, windows) = super::windows(values)?;
-		super::count(&trace, counting.id, thread, &windows, counting.counters, every_thread)
+		let (thread, told, windows) = super::windows(values)?;
+		super::count(
+			&trace,
+			counting.id,
+			thread,
+			&told,
+			&windows,
+			counting.counters,
+			every_thread,
+		)
 	}
 }

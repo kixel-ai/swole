@@ -120,17 +120,51 @@ pub struct Window {
 	pub after: i64,
 }
 
-/// What a harness's `swole windows` values say: the thread that called the benchmark, and each
-/// counted call's window.
-pub fn windows(values: &[u64]) -> Result<(u32, Vec<Window>), String> {
+/// Which of the process's other threads the harness's TLS callback was told started: only those
+/// mark a counted call threaded where they run inside it, as for the harness's own look, since the
+/// loader starts its own workers without telling, and runs them whenever it is starved of CPU.
+#[derive(Debug, PartialEq)]
+pub enum Told {
+	/// Too many started for the harness to keep, so every thread counts.
+	Every,
+	Only(BTreeSet<u32>),
+}
+
+impl Told {
+	fn of(&self, thread: u32) -> bool {
+		match self {
+			Self::Every => true,
+			Self::Only(ids) => ids.contains(&thread),
+		}
+	}
+}
+
+/// What a harness's `swole windows-told` values say: the thread that called the benchmark, the threads
+/// it was told started, and each counted call's window.
+pub fn windows(values: &[u64]) -> Result<(u32, Told, Vec<Window>), String> {
 	let malformed = || format!("the harness marked counted calls as {values:?}, which no harness prints");
-	let [thread, reads @ ..] = values else {
+	let [thread, count, rest @ ..] = values else {
 		return Err(malformed());
+	};
+	let thread = u32::try_from(*thread).map_err(|_| malformed())?;
+	let (told, reads) = if *count == crate::perf::EVERY_TOLD {
+		(Told::Every, rest)
+	} else {
+		let count = usize::try_from(*count)
+			.ok()
+			.filter(|&count| count <= rest.len())
+			.ok_or_else(malformed)?;
+		let (ids, reads) = rest.split_at(count);
+		let ids = ids
+			.iter()
+			.map(|&id| u32::try_from(id).ok().filter(|&id| id != 0))
+			.collect::<Option<BTreeSet<_>>>()
+			.ok_or_else(malformed)?;
+		(Told::Only(ids), reads)
 	};
 	if reads.is_empty() || reads.len() % 4 != 0 {
 		return Err(malformed());
 	}
-	let thread = u32::try_from(*thread).map_err(|_| malformed())?;
 	let windows = reads
 		.as_chunks::<4>()
 		.0
@@ -146,7 +180,7 @@ pub fn windows(values: &[u64]) -> Result<(u32, Vec<Window>), String> {
 		})
 		.collect::<Option<Vec<_>>>()
 		.ok_or_else(malformed)?;
-	Ok((thread, windows))
+	Ok((thread, told, windows))
 }
 
 /// What one pass counted over a benchmark's calls.
@@ -179,12 +213,14 @@ struct Gap {
 /// Sums what `counters` counters counted over `windows`, each of `thread` in `process`: its own
 /// stretches on a CPU, and when `every_thread`, those of the process's other threads that overlap
 /// a window too, each the share of its stretch that ran beside the call where it ran across an
-/// edge. Fails where the trace cannot bound a window: it lost events, missed the switch at one of
-/// its edges, or missed a switch of a thread it sums inside it.
+/// edge. Of those, only a thread in `told` marks the count threaded. Fails where the trace cannot
+/// bound a window: it lost events, missed the switch at one of its edges, or missed a switch of a
+/// thread it sums inside it.
 pub fn count(
 	trace: &Trace,
 	process: u32,
 	thread: u32,
+	told: &Told,
 	windows: &[Window],
 	counters: usize,
 	every_thread: bool,
@@ -251,7 +287,7 @@ pub fn count(
 			if to <= from {
 				continue;
 			}
-			threaded = true;
+			threaded |= told.of(stretch.thread);
 			if !every_thread {
 				continue;
 			}
@@ -269,7 +305,7 @@ pub fn count(
 						gap.thread
 					));
 				}
-				threaded = true;
+				threaded |= told.of(gap.thread);
 			}
 		}
 	}
@@ -515,7 +551,7 @@ mod tests {
 			switch(50, 3, OTHER, THREAD, 9000),
 			switch(105, 3, THREAD, OTHER, 9300),
 		]);
-		let count = count(&trace(records), PROCESS, THREAD, &[WINDOW], 2, false).unwrap();
+		let count = count(&trace(records), PROCESS, THREAD, &Told::Every, &[WINDOW], 2, false).unwrap();
 		assert_eq!(
 			count,
 			Count {
@@ -547,7 +583,16 @@ mod tests {
 			after: 210,
 		};
 		let windows = [WINDOW, second];
-		let alone = count(&trace(records.clone()), PROCESS, THREAD, &windows, 2, false).unwrap();
+		let alone = count(
+			&trace(records.clone()),
+			PROCESS,
+			THREAD,
+			&Told::Every,
+			&windows,
+			2,
+			false,
+		)
+		.unwrap();
 		assert_eq!(
 			alone,
 			Count {
@@ -555,8 +600,33 @@ mod tests {
 				threaded: true
 			}
 		);
-		let every = count(&trace(records), PROCESS, THREAD, &windows, 2, true).unwrap();
+		let every = count(
+			&trace(records.clone()),
+			PROCESS,
+			THREAD,
+			&Told::Every,
+			&windows,
+			2,
+			true,
+		)
+		.unwrap();
 		assert_eq!(every.values, vec![630, 1260]);
+		// Only a thread the harness was told started marks it: the loader starts its own untold.
+		let told = Told::Only(BTreeSet::from([WORKER]));
+		assert!(
+			count(&trace(records.clone()), PROCESS, THREAD, &told, &windows, 2, false)
+				.unwrap()
+				.threaded
+		);
+		let untold = Told::Only(BTreeSet::new());
+		let alone = count(&trace(records), PROCESS, THREAD, &untold, &windows, 2, false).unwrap();
+		assert_eq!(
+			alone,
+			Count {
+				values: vec![600, 1200],
+				threaded: false
+			}
+		);
 	}
 
 	#[test]
@@ -579,7 +649,16 @@ mod tests {
 		]);
 		let windows = [WINDOW, second];
 		// The calls ran from 15 to 105 and from 115 to 205: 90 ticks each, 180 in all.
-		let every = count(&trace(records.clone()), PROCESS, THREAD, &windows, 2, true).unwrap();
+		let every = count(
+			&trace(records.clone()),
+			PROCESS,
+			THREAD,
+			&Told::Every,
+			&windows,
+			2,
+			true,
+		)
+		.unwrap();
 		assert_eq!(
 			every,
 			Count {
@@ -587,7 +666,7 @@ mod tests {
 				threaded: true
 			}
 		);
-		let alone = count(&trace(records), PROCESS, THREAD, &windows, 2, false).unwrap();
+		let alone = count(&trace(records), PROCESS, THREAD, &Told::Every, &windows, 2, false).unwrap();
 		assert_eq!(
 			alone,
 			Count {
@@ -606,7 +685,7 @@ mod tests {
 			switch(15, 0, THREAD, THREAD, 1000),
 			switch(105, 0, THREAD, OTHER, 1500),
 		];
-		let count = count(&trace(records), PROCESS, THREAD, &[WINDOW], 2, false).unwrap();
+		let count = count(&trace(records), PROCESS, THREAD, &Told::Every, &[WINDOW], 2, false).unwrap();
 		assert_eq!(count.values, vec![500, 1000]);
 	}
 
@@ -617,14 +696,14 @@ mod tests {
 			lost_events: 1,
 			lost_buffers: 0,
 		};
-		let err = count(&lost, PROCESS, THREAD, &[WINDOW], 2, false).unwrap_err();
+		let err = count(&lost, PROCESS, THREAD, &Told::Every, &[WINDOW], 2, false).unwrap_err();
 		assert!(err.contains("lost 1 events"), "{err}");
 		let lost = Trace {
 			records: bounded(),
 			lost_events: 0,
 			lost_buffers: 2,
 		};
-		let err = count(&lost, PROCESS, THREAD, &[WINDOW], 2, false).unwrap_err();
+		let err = count(&lost, PROCESS, THREAD, &Told::Every, &[WINDOW], 2, false).unwrap_err();
 		assert!(err.contains("2 buffers"), "{err}");
 	}
 
@@ -634,7 +713,7 @@ mod tests {
 		let mut records = bounded();
 		records.remove(3);
 		records.remove(2);
-		let err = count(&trace(records), PROCESS, THREAD, &[WINDOW], 2, false).unwrap_err();
+		let err = count(&trace(records), PROCESS, THREAD, &Told::Every, &[WINDOW], 2, false).unwrap_err();
 		assert!(err.contains("opening edge"), "{err}");
 	}
 
@@ -642,12 +721,12 @@ mod tests {
 	fn fails_on_an_unseen_closing_edge() {
 		let mut records = bounded();
 		records[4] = switch(115, 0, THREAD, OTHER, 1500);
-		let err = count(&trace(records), PROCESS, THREAD, &[WINDOW], 2, false).unwrap_err();
+		let err = count(&trace(records), PROCESS, THREAD, &Told::Every, &[WINDOW], 2, false).unwrap_err();
 		assert!(err.contains("closing edge"), "{err}");
 		// The trace ended with the thread on its CPU.
 		let mut records = bounded();
 		records.pop();
-		let err = count(&trace(records), PROCESS, THREAD, &[WINDOW], 2, false).unwrap_err();
+		let err = count(&trace(records), PROCESS, THREAD, &Told::Every, &[WINDOW], 2, false).unwrap_err();
 		assert!(err.contains("closing edge"), "{err}");
 	}
 
@@ -656,23 +735,47 @@ mod tests {
 		// Switched in twice with no switch out between, so a stretch went unseen.
 		let mut records = bounded();
 		records.insert(4, switch(50, 1, OTHER, THREAD, 5000));
-		let err = count(&trace(records), PROCESS, THREAD, &[WINDOW], 2, false).unwrap_err();
+		let err = count(&trace(records), PROCESS, THREAD, &Told::Every, &[WINDOW], 2, false).unwrap_err();
 		assert!(err.contains("missed a context switch of the thread"), "{err}");
 		// A worker whose switch in the trace missed fails a count of every thread, and marks one of
 		// the calling thread alone threaded.
 		let mut records = bounded();
 		records.extend([started(30, WORKER), switch(60, 2, WORKER, OTHER, 10)]);
-		let err = count(&trace(records.clone()), PROCESS, THREAD, &[WINDOW], 2, true).unwrap_err();
+		let err = count(
+			&trace(records.clone()),
+			PROCESS,
+			THREAD,
+			&Told::Every,
+			&[WINDOW],
+			2,
+			true,
+		)
+		.unwrap_err();
 		assert!(err.contains(&format!("thread {WORKER}")), "{err}");
-		let alone = count(&trace(records), PROCESS, THREAD, &[WINDOW], 2, false).unwrap();
+		let alone = count(
+			&trace(records.clone()),
+			PROCESS,
+			THREAD,
+			&Told::Every,
+			&[WINDOW],
+			2,
+			false,
+		)
+		.unwrap();
 		assert!(alone.threaded);
+		let untold = Told::Only(BTreeSet::new());
+		assert!(
+			!count(&trace(records), PROCESS, THREAD, &untold, &[WINDOW], 2, false)
+				.unwrap()
+				.threaded
+		);
 	}
 
 	#[test]
 	fn fails_on_a_counter_that_fell() {
 		let mut records = bounded();
 		records[4] = switch(105, 0, THREAD, OTHER, 10);
-		let err = count(&trace(records), PROCESS, THREAD, &[WINDOW], 2, false).unwrap_err();
+		let err = count(&trace(records), PROCESS, THREAD, &Told::Every, &[WINDOW], 2, false).unwrap_err();
 		assert!(err.contains("fell"), "{err}");
 	}
 
@@ -686,7 +789,7 @@ mod tests {
 			new: THREAD,
 			values: Vec::new(),
 		};
-		let err = count(&trace(records), PROCESS, THREAD, &[WINDOW], 2, false).unwrap_err();
+		let err = count(&trace(records), PROCESS, THREAD, &Told::Every, &[WINDOW], 2, false).unwrap_err();
 		assert!(err.contains("carried 0 counter values"), "{err}");
 	}
 
@@ -706,17 +809,35 @@ mod tests {
 			},
 			switch(130, 1, OTHER, THREAD, 0),
 		]);
-		let count = count(&trace(records), PROCESS, THREAD, &[WINDOW], 2, false).unwrap();
+		let count = count(&trace(records), PROCESS, THREAD, &Told::Every, &[WINDOW], 2, false).unwrap();
 		assert_eq!(count.values, vec![500, 1000]);
 	}
 
 	#[test]
 	fn reads_the_harness_windows() {
 		assert_eq!(
-			windows(&[THREAD as u64, 10, 20, 100, 110]).unwrap(),
-			(THREAD, vec![WINDOW])
+			windows(&[THREAD as u64, 0, 10, 20, 100, 110]).unwrap(),
+			(THREAD, Told::Only(BTreeSet::new()), vec![WINDOW])
 		);
-		for malformed in [&[][..], &[1], &[1, 2, 3], &[1, 20, 10, 100, 110]] {
+		assert_eq!(
+			windows(&[THREAD as u64, 1, WORKER as u64, 10, 20, 100, 110]).unwrap(),
+			(THREAD, Told::Only(BTreeSet::from([WORKER])), vec![WINDOW])
+		);
+		assert_eq!(
+			windows(&[THREAD as u64, u64::MAX, 10, 20, 100, 110]).unwrap(),
+			(THREAD, Told::Every, vec![WINDOW])
+		);
+		// An older harness's record, as `perf::readings` passes it on, lets every thread count.
+		let old = crate::perf::readings("swole windows 7 10 20 100 110 a.rs::f\n", 2).unwrap();
+		assert_eq!(windows(&old[0].values).unwrap(), (7, Told::Every, vec![WINDOW]));
+		for malformed in [
+			&[][..],
+			&[1],
+			&[1, 0, 2, 3],
+			&[1, 0, 20, 10, 100, 110],
+			&[1, 5, 10, 20, 100, 110],
+			&[1, 1, 0, 10, 20, 100, 110],
+		] {
 			assert!(windows(malformed).is_err(), "{malformed:?}");
 		}
 	}
