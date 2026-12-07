@@ -49,14 +49,23 @@ pub fn install() -> Result<PathBuf, String> {
 	write("preload", LIBRARY)
 }
 
-/// Installs the deterministic test preload for this host.
+/// Installs the deterministic test preload for this host: on macOS, test_interpose.rs, which
+/// `DYLD_INSERT_LIBRARIES` inserts.
 #[cfg(unix)]
 pub fn test() -> Result<PathBuf, String> {
-	let library = include_bytes!(concat!(env!("OUT_DIR"), "/test-preload.so"));
-	if library.is_empty() {
-		return Err("swole test needs a GNU x86_64 or aarch64 Linux preload: pass --real-time on this host".into());
+	#[cfg(target_os = "macos")]
+	return write(
+		"test-interpose",
+		include_bytes!(concat!(env!("OUT_DIR"), "/test-interpose.dylib")),
+	);
+	#[cfg(not(target_os = "macos"))]
+	{
+		let library = include_bytes!(concat!(env!("OUT_DIR"), "/test-preload.so"));
+		if library.is_empty() {
+			return Err("swole test needs a GNU x86_64 or aarch64 Linux preload: pass --real-time on this host".into());
+		}
+		write("test-preload", library)
 	}
-	write("test-preload", library)
 }
 
 /// Writes the preload that also verifies the loader of every measured Valgrind process.
@@ -97,11 +106,12 @@ fn write(name: &str, library: &[u8]) -> Result<PathBuf, String> {
 		"so"
 	};
 	let path = crate::cache()?.join(format!("{name}-{}.{extension}", digest(library)));
-	// The loader splits LD_PRELOAD at each, and dyld DYLD_INSERT_LIBRARIES at a ':'; Windows
-	// injects the library by its path alone.
-	if cfg!(unix) && path.to_string_lossy().contains([':', ' ']) {
+	// The loader splits LD_PRELOAD at each, and dyld DYLD_INSERT_LIBRARIES at a ':' alone;
+	// Windows injects the library by its path alone.
+	let separators: &[char] = if cfg!(target_os = "macos") { &[':'] } else { &[':', ' '] };
+	if cfg!(unix) && path.to_string_lossy().contains(separators) {
 		return Err(format!(
-			"the preload's path {} holds a ':' or a space, which LD_PRELOAD cannot: point XDG_CACHE_HOME elsewhere",
+			"the preload's path {} holds a separator of the loader's library list ({separators:?}): point XDG_CACHE_HOME elsewhere",
 			path.display()
 		));
 	}

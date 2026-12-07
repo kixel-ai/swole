@@ -266,6 +266,14 @@ calls it that many times, counting a deterministic stratified subset of up to 64
 counts cover, or a benchmark that times itself once, for that many iterations. See the
 [reference](../../docs/reference.md#quick).
 
+On Windows, `SWOLE_COUNTERS` has the harness read no counter: swole's elevated ETW session
+counts every thread of the process at each context switch. The harness marks each counted call's
+edges, a wait on a half-millisecond timer before the call and after it, so its thread switches out
+and back in, and reads the performance counter, the clock ETW stamps its events with, before and
+after each wait. It prints `swole windows <thread> <reads>... <name>` in place of
+`swole counted`: the ID of the thread that called the benchmark, then each counted call's four
+reads, from which swole sums the call's count.
+
 With `SWOLE_HEAP=1`, under the allocation interposer swole preloads (or on macOS, inserts, and on
 Windows, injects), it
 first allocates once through the program's global allocator to see that the interposer counts
