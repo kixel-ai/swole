@@ -29,11 +29,11 @@ iced-x86 = { version = "1.22.0", default-features = false, features = ["decoder"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.8"
-libc = { workspace = true }
 
-# What `swole test`'s cache needs, which only Unix hosts build.
+# What `swole test`'s preload and cache need, which only Unix hosts build.
 [target.'cfg(unix)'.dependencies]
 blake3 = "1.8.9"
+libc = { workspace = true }
 mbx-cache-protocol = "0.5.23"
 memchr = "2.8.3"
 memmap2 = "0.9.12"
