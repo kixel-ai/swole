@@ -2,7 +2,7 @@
 
 ## Goal
 
-`swole bench` measures validated vendor instruction-cache refill events beside generic `L1-icache-load-misses`, and paired `swole bench <base>` measures hardware counters across executable copies on the same leased core to report each side's direct between-copy placement spread alongside timing's A/A floor, closing [kixel-ai/swole#276](https://github.com/kixel-ai/swole/issues/276) so `moq`'s `kuic` benchmarks no longer need a separate `perf stat` wrapper.
+`swole bench` measures validated vendor instruction-cache refill events beside generic `L1-icache-load-misses`, and on Linux paired `swole bench <base>` measures hardware counters across executable copies on the timing CPU set to report each side's direct between-copy placement spread separately from within-copy comparison bounds, closing [kixel-ai/swole#276](https://github.com/kixel-ai/swole/issues/276) so `moq`'s `kuic` benchmarks no longer need a separate `perf stat` wrapper.
 
 ## Plan
 
