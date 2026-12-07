@@ -12,7 +12,7 @@ Settled in [the epic](/quest/m1/swole-sim/README.md): keep Valgrind's conservati
 
 Implementation guidance:
 
-- **Threads (`clone`):** allocate a per-thread translator context (building on `core.md`'s non-fixed scratch layout) and synchronize shared code-cache lookups/translations and arena allocations across guest threads. Keep `sim`'s threaded detection so any benchmark where another thread ran is resampled (`SAMPLES`) and labeled `threaded`, never reported as exact.
+- **Threads (`clone`):** allocate scratch for each guest thread and synchronize shared code-cache lookups/translations and arena allocations across guest threads. Keep `sim`'s threaded detection so any benchmark where another thread ran is resampled (`SAMPLES`) and labeled `threaded`, never reported as exact.
 - **Signals and `rt_sigreturn`:** install translator signal handlers so synchronous signals (such as stack guard-page `SIGSEGV` or benchmark-raised `SIGUSR1`/`SIGALRM`) are delivered cleanly to guest-registered handlers by constructing a guest signal frame at a translated block boundary and restoring guest state on `rt_sigreturn`.
 - **`execve` and `--program`:** intercept `execve` (and `fork`/`vfork` + `execve` patterns used by `sim --program` wrapper commands) to re-enter SwoleSim's loader in place so benchmarks running inside an external command are translated and counted end-to-end.
 - Verify with integration tests under `SWOLE_SIM_BACKEND=swolesim`:
@@ -23,10 +23,6 @@ Implementation guidance:
 ## Hosts
 
 - linux - x86_64 Linux runtime lifecycle
-
-## Required
-
-- [Core SwoleSim translator, single-pass heap, and opt-in sim integration](/quest/m1/swole-sim/core.md) - supplies the translator and per-thread scratch layout
 
 ## Related
 

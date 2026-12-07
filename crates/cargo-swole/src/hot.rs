@@ -36,6 +36,8 @@ struct Hot<'a> {
 fn hottest<'a>(functions: &'a Functions, callers: Option<&'a Callers>, most: usize) -> Vec<Hot<'a>> {
 	// Self costs partition the run's, so their sum is its total.
 	let total: u64 = functions.values().map(Costs::cycles).sum();
+	// Round each share down to an exact binary fraction so the reported shares sum to at most one.
+	const SHARE_SCALE: u128 = 1 << 32;
 	let mut ranked: Vec<(&Function, &Costs)> = functions.iter().filter(|(_, costs)| costs.cycles() > 0).collect();
 	ranked.sort_by_key(|&(function, costs)| (Reverse(costs.cycles()), function));
 	ranked.truncate(most);
@@ -52,7 +54,7 @@ fn hottest<'a>(functions: &'a Functions, callers: Option<&'a Callers>, most: usi
 			Hot {
 				function,
 				costs,
-				share: costs.cycles() as f64 / total as f64,
+				share: (u128::from(costs.cycles()) * SHARE_SCALE / u128::from(total)) as f64 / SHARE_SCALE as f64,
 				callers: by,
 			}
 		})
@@ -92,7 +94,7 @@ pub fn report(counts: &Counts, name: &str) -> Option<Value> {
 				json!({
 					"function": hot.function.name,
 					"object": hot.function.object,
-					"share": crate::metrics::number(hot.share),
+					"share": hot.share,
 					"self": own,
 					"callers": callers,
 				})
@@ -247,7 +249,7 @@ mod tests {
 			),
 		]);
 		let mut counts = crate::Counts::none(&crate::Counter {
-			kind: crate::CounterKind::Valgrind(Box::new(crate::Fingerprint::fixture())),
+			kind: crate::CounterKind::Sim(Box::new(crate::Fingerprint::fixture())),
 			fingerprint: String::new(),
 			host: String::new(),
 		});
@@ -297,6 +299,28 @@ mod tests {
 		assert_eq!(report[1]["callers"], json!([]));
 		// quick profiles no function.
 		assert_eq!(super::report(&counts, "b"), None);
+	}
+
+	#[test]
+	fn reported_function_shares_do_not_exceed_the_whole_run() {
+		let mut counts = counts(&["a"]);
+		counts.functions.insert(
+			"a".to_owned(),
+			Functions::from([
+				(function("first"), costs(697_878, 0)),
+				(function("second"), costs(240_668, 0)),
+				(function("third"), costs(36_117, 0)),
+				(function("fourth"), costs(25_337, 0)),
+			]),
+		);
+		let report = report(&counts, "a").unwrap();
+		let sum: f64 = report
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|row| row["share"].as_f64().unwrap())
+			.sum();
+		assert!(sum <= 1.0, "{sum}: {report}");
 	}
 
 	#[test]
