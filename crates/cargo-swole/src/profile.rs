@@ -43,9 +43,9 @@ pub struct Samples {
 	/// How often swole's reading fell behind: a drain found a ring buffer full, which may have
 	/// dropped samples unsaid, or the kernel reported samples dropped for want of room in one.
 	pub filled: u64,
-	/// The latency-weighted IBS samples whose op's address the hardware did not record, so the
-	/// kernel took the sample's from where its interrupt landed, which weigh nothing.
-	pub unplaced: u64,
+	/// The latency-weighted IBS samples that weigh nothing, since the hardware recorded no address or
+	/// no consistent latency for their op.
+	pub unweighed: u64,
 }
 
 impl Samples {
@@ -59,7 +59,7 @@ impl Samples {
 			lost: 0,
 			throttled: 0,
 			filled: 0,
-			unplaced: 0,
+			unweighed: 0,
 		}
 	}
 
@@ -73,7 +73,7 @@ impl Samples {
 			Sampler::IbsLatency => {
 				let raw = raw.ok_or("an IBS op sample carries no raw data, though asked to")?;
 				ibs_latency(raw, ip)?.unwrap_or_else(|| {
-					self.unplaced += 1;
+					self.unweighed += 1;
 					0
 				})
 			}
@@ -101,7 +101,7 @@ impl Samples {
 		self.lost += other.lost;
 		self.throttled += other.throttled;
 		self.filled += other.filled;
-		self.unplaced += other.unplaced;
+		self.unweighed += other.unweighed;
 	}
 
 	/// How many samples it holds.
@@ -447,9 +447,10 @@ const IBS_RIP_INVALID: u64 = 1 << 38;
 /// and whose sample's instruction pointer is `ip`: `IbsOpData`'s tag-to-retire cycles (bits 31:16)
 /// less its completion-to-retire ones (15:0), the cycles the op spent from dispatch until its result
 /// was ready, waiting on operands included. None when the hardware did not record the op's address,
-/// as `IbsRipInvalid` says, so the kernel took the sample's from where its interrupt landed. Data
-/// too short to hold both registers, whose valid `IbsOpRip` is not the sample's instruction pointer,
-/// or whose op completed after it retired, is misread, and fails.
+/// as `IbsRipInvalid` says, so the kernel took the sample's from where its interrupt landed, or when
+/// its 16-bit counters say it completed after it retired, as one that outlasts them may. Data too
+/// short to hold both registers, or whose valid `IbsOpRip` is not the sample's instruction pointer,
+/// is misread, and fails.
 #[cfg(target_os = "linux")]
 pub(crate) fn ibs_latency(raw: &[u8], ip: u64) -> Result<Option<u64>, String> {
 	let register = |at: usize| {
@@ -464,15 +465,15 @@ pub(crate) fn ibs_latency(raw: &[u8], ip: u64) -> Result<Option<u64>, String> {
 	if data & IBS_RIP_INVALID != 0 {
 		return Ok(None);
 	}
-	let tag_to_retire = (data >> 16) & 0xffff;
-	let complete_to_retire = data & 0xffff;
-	if rip != ip || complete_to_retire > tag_to_retire {
+	if rip != ip {
 		return Err(format!(
 			"an IBS op sample at {ip:#x} carries IbsOpRip {rip:#x} and IbsOpData {data:#x}, which swole cannot \
 			 read as its op's"
 		));
 	}
-	Ok(Some(tag_to_retire - complete_to_retire))
+	let tag_to_retire = (data >> 16) & 0xffff;
+	let complete_to_retire = data & 0xffff;
+	Ok(tag_to_retire.checked_sub(complete_to_retire))
 }
 
 /// A Rust symbol's path without its hash, or any other name without the version a shared
@@ -1027,9 +1028,10 @@ mod linux {
 	use super::{Samples, Times};
 	use crate::perf::{Sampler, Sampling};
 
-	/// Pages of each CPU's ring buffer past its header page: 256 KiB, some 8,000 samples, within the
-	/// half MiB a CPU the kernel lets any user lock. A reader woken at a quarter of it has the rest
-	/// to fill, a third of a second of one CPU's samples at 6 GHz, before a ring is full.
+	/// Pages of each CPU's ring buffer past its header page: 256 KiB, some 8,000 samples, or 2,400
+	/// with IBS op's raw data, within the half MiB a CPU the kernel lets any user lock. A reader woken
+	/// at a quarter of it has the rest to fill, a third of a second of one CPU's samples at 6 GHz, or a
+	/// tenth with raw data, before a ring is full.
 	const PAGES: usize = 64;
 
 	/// The most descriptors one message hands over, well under the kernel's 253.
@@ -1346,18 +1348,18 @@ mod linux {
 				field(PERF_RECORD_SAMPLE, record, 8)?,
 				field(PERF_RECORD_SAMPLE, record, 24)?,
 			);
-			let task = u32::from_ne_bytes(record[16..20].try_into().expect("4 bytes"));
-			// Another process's, which ran on one of the CPUs meanwhile.
-			if task != pid {
-				return Ok(());
-			}
-			// A record past the largest swole reckons with would let a full ring pass unseen.
+			// A record past the largest swole reckons with, any process's, would let a full ring pass unseen.
 			if record.len() > self.most() {
 				return Err(format!(
 					"a sampling ring buffer holds a sample of {} bytes, past the {} swole reads",
 					record.len(),
 					self.most()
 				));
+			}
+			let task = u32::from_ne_bytes(record[16..20].try_into().expect("4 bytes"));
+			// Another process's, which ran on one of the CPUs meanwhile.
+			if task != pid {
+				return Ok(());
 			}
 			let raw = match self.sampler {
 				Sampler::IbsLatency => {
@@ -1673,7 +1675,8 @@ mod linux {
 			samples.take(1, &kernel, 7).unwrap();
 			// Another process's is left out unread.
 			samples.take(PERF_RECORD_MISC_USER, &ibs(8, 0x1008, 0, 0), 7).unwrap();
-			// One whose address the hardware did not record, at where the interrupt landed instead.
+			// One whose address the hardware did not record, at where the interrupt landed instead,
+			// and one whose counters say it completed after it retired: both weigh nothing, but count.
 			samples
 				.take(
 					PERF_RECORD_MISC_USER,
@@ -1681,8 +1684,11 @@ mod linux {
 					7,
 				)
 				.unwrap();
-			assert_eq!(samples.count(), 5);
-			assert_eq!(samples.unplaced, 1);
+			samples
+				.take(PERF_RECORD_MISC_USER, &ibs(7, 0x1008, 0x1008, data(3, 5)), 7)
+				.unwrap();
+			assert_eq!(samples.count(), 6);
+			assert_eq!(samples.unweighed, 2);
 			assert_eq!(samples.user, HashMap::from([(0x1000, 571), (0x1004, 3)]));
 			assert_eq!(samples.kernel, 40);
 		}
@@ -1699,9 +1705,6 @@ mod linux {
 				"an IBS op sample at 0x1000 carries IbsOpRip 0x2000 and IbsOpData 0x140002, which swole cannot read \
 				 as its op's"
 			);
-			// An op that completed after it retired, by its counts, which no op does.
-			let refused = take(&ibs(7, 0x1008, 0x1008, data(3, 5))).unwrap_err();
-			assert!(refused.contains("which swole cannot read as its op's"), "{refused}");
 			// Raw data too short to hold `IbsOpData`.
 			let mut short = fine[..RAW + 20].to_vec();
 			short[MOST_RECORD..RAW].copy_from_slice(&20u32.to_ne_bytes());

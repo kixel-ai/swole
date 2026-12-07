@@ -111,7 +111,7 @@ const PROFILE_WALL: Duration = Duration::from_secs(2);
 pub(crate) const INSPECTED: u64 = 20_000;
 
 /// How long `swole inspect --native`'s profile may take in all, before it takes [`INSPECTED`].
-const INSPECT_WALL: Duration = Duration::from_secs(10);
+pub(crate) const INSPECT_WALL: Duration = Duration::from_secs(10);
 
 /// How much of its calls' time a trace of one side records, as timing's median call took: some
 /// hundred samples of a slice.
@@ -1432,7 +1432,8 @@ fn sample<T>(
 		let started = Instant::now();
 		let mut calls = 0;
 		let mut samples = crate::profile::Samples::new(sampler);
-		while !how.enough.reached(calls, how.call, &samples) && started.elapsed() < how.wall {
+		// A throttled profile is retried at a coarser period, so sampling on would only waste its time.
+		while !how.enough.reached(calls, how.call, &samples) && samples.throttled == 0 && started.elapsed() < how.wall {
 			let (sample, taken) = rings.during(|| process.sample(how.iterations))?;
 			sample?;
 			calls += how.iterations;

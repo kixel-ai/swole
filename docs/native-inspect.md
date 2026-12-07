@@ -325,9 +325,10 @@ built with the `fuzz` feature and `-Cstrip=none -Cdebuginfo=1`, and run with
 `swole inspect --native` on an IBS host asks each `cycles:pp` sample for its raw data
 (`PERF_SAMPLE_RAW`), reads `IbsOpRip` and `IbsOpData` from it, and weighs the sample by its op's
 tag-to-retire cycles less its completion-to-retire cycles. A sample whose `IbsOpRip` is not its
-own instruction pointer, whose op completed after it retired, or whose raw data is too short
-fails the run, as misread. One with `IbsRipInvalid` set is kept by the kernel at the address its
-interrupt landed on, so it weighs nothing and the report counts it. Repeated runs of the shipped
+own instruction pointer, or whose raw data is too short, fails the run, as misread. One with
+`IbsRipInvalid` set is kept by the kernel at the address its interrupt landed on, and one whose
+16-bit counters say its op completed after it retired, as an op that outlasts them may, has no
+latency to read; both weigh nothing, and the report counts them. Repeated runs of the shipped
 code measured what those weights are fit to show and how many samples they need.
 
 ### Setup

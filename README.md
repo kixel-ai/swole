@@ -1372,7 +1372,8 @@ Valgrind cannot run code paths that need CPU features it lacks, such as AVX-512,
 a fixed cache and branch predictor, so it cannot show what real hardware does. `swole inspect
 --native <benchmark>` does instead: it builds and times the benchmark as `bench` does, on a leased
 core, then samples its timed calls with precise cycles (`cycles:pp`) until it holds 20,000 samples
-(about a second at 5 GHz, longer at the coarser periods it takes while the kernel throttles it), and
+(about a second at 5 GHz, longer at the coarser periods it takes while the kernel throttles it), or
+for 10 s at most, saying so when that leaves it short, and
 prints each function's, source line's, and instruction's share, the three hottest symbols
 disassembled, `global_asm!` code with no line table and shared libraries' among them. Intel's PEBS
 lands each sample on the instruction that stalled, and each stands for its period's cycles. AMD's
@@ -1388,7 +1389,8 @@ sampling](#functions) needs, `perf_event_paranoid` at most 0 or `CAP_PERFMON`
 ([Privileges](#privileges)), and fails rather than sample imprecise cycles, whose samples land past
 the stalled instruction: on a host with neither IBS op nor an Intel CPU, and on one with no precise
 PMU. It also fails on an IBS sample whose raw data it cannot read as its op's, or when every sample
-weighs nothing. It takes no `<base>`.
+weighs nothing; IBS samples with no recorded address or no consistent latency weigh nothing, and
+the report counts them. It takes no `<base>`.
 [docs/native-inspect.md](https://github.com/kixel-ai/swole/blob/main/docs/native-inspect.md) records
 the spike that measured both vendors' samples.
 

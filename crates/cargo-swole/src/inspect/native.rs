@@ -75,7 +75,7 @@ pub(super) fn inspect(query: &str, options: &Options) -> Result<(), String> {
 		);
 		let sampled = crate::bench::inspect(&job, &sampling, cpu, &preload, &work, |taken| {
 			let located = taken.samples.locate(taken.maps)?;
-			Profile::new(located.sites, taken, &tree)
+			Profile::new(located.sites, taken, &tree).map_err(|why| format!("{name}: {why}"))
 		})?;
 		(sampled, cpu)
 	};
@@ -161,8 +161,9 @@ struct Profile {
 	timed: Duration,
 	cycles: u64,
 	period: u64,
-	/// The IBS samples whose op's address the hardware did not record, which weigh nothing.
-	unplaced: u64,
+	/// The IBS samples that weigh nothing, since the hardware recorded no address or no consistent
+	/// latency for their op.
+	unweighed: u64,
 	/// Whether another thread ran beside the benchmark, and whether its clock brackets each call
 	/// alone, so the `prctl`s that start and stop the sampling around every call put kernel cycles
 	/// of their own in it.
@@ -275,7 +276,7 @@ impl Profile {
 			timed: taken.timed,
 			cycles,
 			period: taken.period,
-			unplaced: taken.samples.unplaced,
+			unweighed: taken.samples.unweighed,
 			threaded: taken.threaded,
 			each_call: taken.window == "call",
 			functions,
@@ -335,12 +336,23 @@ impl Profile {
 				 load and with whatever runs on the core's other hardware thread, so they are one run's, not exact.\n"
 			}
 		});
-		if self.unplaced > 0 {
+		if self.samples < crate::bench::INSPECTED {
 			let _ = writeln!(
 				out,
-				"{} of the samples ({:.2}%) weigh nothing, since the hardware did not record their op's address.",
-				group(self.unplaced),
-				self.unplaced as f64 / self.samples as f64 * 100.0
+				"Sampling stopped at its {} s limit with {} of the {} samples it aims for, so shares can move further \
+				 between runs.",
+				crate::bench::INSPECT_WALL.as_secs(),
+				group(self.samples),
+				group(crate::bench::INSPECTED)
+			);
+		}
+		if self.unweighed > 0 {
+			let _ = writeln!(
+				out,
+				"{} of the samples ({:.2}%) weigh nothing, since the hardware recorded no address or no consistent \
+				 latency for their op.",
+				group(self.unweighed),
+				self.unweighed as f64 / self.samples as f64 * 100.0
 			);
 		}
 		if self.threaded {
@@ -567,7 +579,7 @@ mod tests {
 		// Each sample its op's latency in cycles, one at no address the hardware recorded, which
 		// weighs nothing.
 		let mut samples = crate::profile::Samples::of(Sampler::IbsLatency, &[(bare, 900), (library, 100)], 0);
-		samples.unplaced = 1;
+		samples.unweighed = 1;
 		let taken = crate::bench::Taken {
 			samples: &samples,
 			maps: &maps,
@@ -604,10 +616,14 @@ mod tests {
 		assert!(out.contains("so they are one run's, not exact."), "{out}");
 		assert!(!out.contains("of every sampled cycle"), "{out}");
 		assert!(
-			out.contains("1 of the samples (50.00%) weigh nothing, since the hardware did not record"),
+			out.contains("1 of the samples (50.00%) weigh nothing, since the hardware recorded no address"),
 			"{out}"
 		);
 		assert!(out.contains("whose latency these shares hold too"), "{out}");
+		assert!(
+			out.contains("Sampling stopped at its 10 s limit with 2 of the 20,000 samples it aims for"),
+			"{out}"
+		);
 		assert!(out.contains("Hottest functions by sampled self latency"), "{out}");
 		assert!(out.contains("| swole_profile_bare | cargo_swole | 90.00% |"), "{out}");
 		assert!(out.contains("90.00% of sampled latency):"), "{out}");
@@ -618,7 +634,7 @@ mod tests {
 		assert!(out.contains("put latency of their own in the kernel"), "{out}");
 		// Samples that all weigh nothing place nothing, which fails rather than divide by none.
 		let mut none = crate::profile::Samples::of(Sampler::IbsLatency, &[], 0);
-		none.unplaced = 3;
+		none.unweighed = 3;
 		let taken = crate::bench::Taken {
 			samples: &none,
 			..taken
