@@ -535,8 +535,8 @@ impl Perf {
 			Some(level) if level <= 2 => false,
 			Some(level) => {
 				return Err(format!(
-					"kernel.perf_event_paranoid is {level}, above 2, and swole lacks CAP_PERFMON: grant it as the README's \
-					 Privileges says, or lower the setting"
+					"kernel.perf_event_paranoid is {level}, above 2, and swole lacks CAP_PERFMON: grant it as swole's \
+					 reference says (https://github.com/kixel-ai/swole/blob/main/docs/reference.md#privileges), or lower the setting"
 				));
 			}
 			None => return Err("this kernel has no perf events".to_owned()),

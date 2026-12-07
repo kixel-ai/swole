@@ -111,7 +111,7 @@ package candidate ahead of the build, recovering both build and Valgrind
 time for already-measured inputs, including across fresh worktrees. A cache
 miss still builds and measures, and sampled rows stay outside the shared
 cache. The `swole test` cache applies to test results.
-[Shared sim cache](/README.md#reuse) ·
+[Shared sim cache](/docs/reference.md#reuse) ·
 [Test cache PR](https://github.com/kixel-ai/swole/pull/168)
 
 ## Paired native endpoints
