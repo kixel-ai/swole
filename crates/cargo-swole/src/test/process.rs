@@ -133,13 +133,24 @@ pub struct Child {
 	queued: Option<(Instant, Message)>,
 	/// When the process exited, which [`Message::Exited`] may still be queued behind output for.
 	exited: Arc<OnceLock<Instant>>,
-	status: Option<ExitStatus>,
+	state: State,
 	/// How many of stdout and stderr closed.
 	closed: usize,
-	/// When output stops being waited for, once the process exited.
-	drain: Option<Instant>,
-	/// When the group gets SIGKILL, once it got SIGTERM.
-	kill: Option<Instant>,
+}
+
+/// Where a [`Child`] is in its life, as the runner has handled it.
+#[derive(Clone, Copy)]
+enum State {
+	Running,
+	/// Sent SIGTERM, its group gets SIGKILL at `kill`.
+	Terminated {
+		kill: Instant,
+	},
+	/// Reaped, its output waited for until `drain`.
+	Exited {
+		status: ExitStatus,
+		drain: Instant,
+	},
 }
 
 /// Sends each read of `reader` as `wrap` makes it, then [`Message::Closed`].
@@ -223,10 +234,8 @@ pub fn spawn(mut command: Command) -> Result<Child, String> {
 		messages,
 		queued: None,
 		exited,
-		status: None,
+		state: State::Running,
 		closed: 0,
-		drain: None,
-		kill: None,
 	})
 }
 
@@ -242,8 +251,8 @@ impl Child {
 	pub fn next(&mut self, deadline: Instant) -> Result<Next, String> {
 		loop {
 			let now = Instant::now();
-			if let Some(status) = self.status
-				&& (self.closed == 2 || self.drain.is_some_and(|drain| now >= drain))
+			if let State::Exited { status, drain } = self.state
+				&& (self.closed == 2 || now >= drain)
 			{
 				return Ok(Next::Done(status));
 			}
@@ -254,23 +263,28 @@ impl Child {
 					Err(TryRecvError::Disconnected) => return Err("lost track of a test process".to_owned()),
 				}
 			}
-			if self.status.is_none() {
+			match self.state {
 				// As of the next thing the process did, or of now when it did nothing since.
-				let at = self.queued.as_ref().map_or(now, |(at, _)| *at);
-				match self.kill {
-					None if timed_out(at, self.exited.get().copied(), deadline) => return Ok(Next::Timeout),
-					Some(kill) if now >= kill => self.signal(SIGKILL),
-					_ => {}
+				State::Running
+					if timed_out(
+						self.queued.as_ref().map_or(now, |(at, _)| *at),
+						self.exited.get().copied(),
+						deadline,
+					) =>
+				{
+					return Ok(Next::Timeout);
 				}
+				State::Terminated { kill } if now >= kill => self.signal(SIGKILL),
+				_ => {}
 			}
 			let Some((_, message)) = self.queued.take() else {
-				let until = match (self.status, self.kill) {
-					(Some(_), _) => self.drain.expect("an exited process drains"),
-					(None, Some(kill)) if now < kill => kill,
-					(None, Some(_)) => now + GRACE,
+				let until = match self.state {
+					State::Exited { drain, .. } => drain,
+					State::Terminated { kill } if now < kill => kill,
+					State::Terminated { .. } => now + GRACE,
 					// It exited in time, and its exit is on the way.
-					(None, None) if self.exited.get().is_some() => now + GRACE,
-					(None, None) => deadline,
+					State::Running if self.exited.get().is_some() => now + GRACE,
+					State::Running => deadline,
 				};
 				match self.messages.recv_timeout(until.saturating_duration_since(now)) {
 					Ok(queued) => self.queued = Some(queued),
@@ -288,15 +302,17 @@ impl Child {
 					// while what it passed the signal to still winds down, so its group keeps the
 					// grace: the watcher's while swole is interrupted, else the bound's.
 					yield_to_interrupt();
-					if let Some(kill) = self.kill {
+					if let State::Terminated { kill } = self.state {
 						std::thread::sleep(kill.saturating_duration_since(Instant::now()));
 					}
 					// Whatever it left behind in its group dies with it.
 					self.signal(SIGKILL);
 					let status = self.child.wait().map_err(|e| format!("cannot wait for a test: {e}"))?;
 					GROUPS[self.slot].store(-1, Ordering::SeqCst);
-					self.status = Some(status);
-					self.drain = Some(Instant::now() + GRACE);
+					self.state = State::Exited {
+						status,
+						drain: Instant::now() + GRACE,
+					};
 				}
 			}
 		}
@@ -305,9 +321,11 @@ impl Child {
 	/// Sends the group SIGTERM, then SIGKILL once its grace runs out; [`Child::next`] reports it
 	/// done.
 	pub fn terminate(&mut self) {
-		if self.status.is_none() && self.kill.is_none() {
+		if let State::Running = self.state {
 			self.signal(SIGTERM);
-			self.kill = Some(Instant::now() + GRACE);
+			self.state = State::Terminated {
+				kill: Instant::now() + GRACE,
+			};
 		}
 	}
 }
@@ -321,7 +339,7 @@ fn timed_out(at: Instant, exited: Option<Instant>, deadline: Instant) -> bool {
 
 impl Drop for Child {
 	fn drop(&mut self) {
-		if self.status.is_none() {
+		if !matches!(self.state, State::Exited { .. }) {
 			self.signal(SIGKILL);
 			let _ = self.child.wait();
 		}

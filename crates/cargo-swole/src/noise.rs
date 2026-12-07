@@ -28,7 +28,7 @@ const WINDOW: u64 = 28;
 
 /// The most a store file may hold, which a run reads whole: a save keeps the most recently counted
 /// benchmarks that fit in half of it.
-const LIMIT: usize = 1 << 24;
+pub(crate) const LIMIT: usize = 1 << 24;
 
 /// How far a change's mean may stray from a group's mean for the group to judge it: a spread
 /// learned at one count says nothing of a count far larger, where more varies, or far smaller.
@@ -159,30 +159,9 @@ impl Floors {
 			repo: repo.to_owned(),
 			..Self::default()
 		};
-		let file = match std::fs::File::open(&floors.path) {
-			Ok(file) => file,
-			Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(floors),
-			Err(e) => return Err(format!("cannot read {}: {e}", floors.path.display())),
-		};
-		let fail = |why: &str| {
-			format!(
-				"{} is {why}: delete it to learn the noise floors again",
-				floors.path.display()
-			)
-		};
-		let size = file
-			.metadata()
-			.map_err(|e| format!("cannot read {}: {e}", floors.path.display()))?
-			.len();
-		if size > LIMIT as u64 {
-			return Err(fail("larger than any store swole writes"));
+		if let Some(parsed) = load(&floors.path, &floors.header(), "the noise floors", parse)? {
+			(floors.run, floors.benchmarks) = parsed;
 		}
-		let value: Value = serde_json::from_reader(file).map_err(|e| fail(&format!("not a store ({e})")))?;
-		if value["version"] != VERSION || value["fingerprint"] != fingerprint || value["repo"] != repo {
-			return Err(fail("another version's, fingerprint's, or repository's"));
-		}
-		let parsed = parse(&value).ok_or_else(|| fail("malformed"))?;
-		(floors.run, floors.benchmarks) = parsed;
 		Ok(floors)
 	}
 
@@ -385,10 +364,18 @@ impl Floors {
 		save(&self.path, &self.encode(LIMIT / 2))
 	}
 
-	/// The store as JSON of at most about `limit` bytes, the most recently counted benchmarks first
-	/// kept, so a host that counts more benchmarks than fit forgets the longest unseen.
+	/// What this store is.
+	fn header(&self) -> Header<'_> {
+		Header {
+			version: VERSION.into(),
+			fingerprint: &self.fingerprint,
+			repo: &self.repo,
+		}
+	}
+
+	/// The store as JSON of at most about `limit` bytes, as [`encode`] keeps it.
 	fn encode(&self, limit: usize) -> String {
-		let mut entries: Vec<(&String, &Entry, String)> = self
+		let entries = self
 			.benchmarks
 			.iter()
 			.map(|(name, entry)| {
@@ -403,28 +390,11 @@ impl Floors {
 						(measure.clone(), groups.into())
 					})
 					.collect();
-				let text = json!({ "last": entry.last, "measures": measures }).to_string();
-				(name, entry, text)
+				let value = json!({ "last": entry.last, "measures": measures });
+				(name.as_str(), entry.last, value)
 			})
 			.collect();
-		entries.sort_by(|a, b| b.1.last.cmp(&a.1.last).then(a.0.cmp(b.0)));
-		let mut size = 0;
-		let kept: Map<String, Value> = entries
-			.into_iter()
-			.take_while(|(name, _, text)| {
-				size += name.len() + text.len();
-				size <= limit
-			})
-			.map(|(name, _, text)| (name.clone(), serde_json::from_str(&text).expect("it was just written")))
-			.collect();
-		json!({
-			"version": VERSION,
-			"fingerprint": self.fingerprint,
-			"repo": self.repo,
-			"run": self.run,
-			"benchmarks": kept,
-		})
-		.to_string()
+		encode(&self.header(), self.run, entries, limit)
 	}
 
 	/// How far two counts of `measure` of the benchmark `name` differ when their mean is `at`: the
@@ -560,6 +530,67 @@ pub(crate) fn store(keys: &[&str]) -> Result<PathBuf, String> {
 		hash.write(key);
 	}
 	Ok(crate::cache()?.join("noise").join(format!("{:016x}.json", hash.0)))
+}
+
+/// What a store is: its format's version, and the host fingerprint and repository it learns for.
+pub(crate) struct Header<'a> {
+	pub version: Value,
+	pub fingerprint: &'a str,
+	pub repo: &'a str,
+}
+
+/// What `parse` reads of the store at `path`, none until a run writes one, failing on one of
+/// another header or that `parse` finds malformed, with a note to delete it and learn `floors`
+/// again.
+pub(crate) fn load<T>(
+	path: &Path,
+	header: &Header<'_>,
+	floors: &str,
+	parse: impl FnOnce(&Value) -> Option<T>,
+) -> Result<Option<T>, String> {
+	let file = match std::fs::File::open(path) {
+		Ok(file) => file,
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+		Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+	};
+	let fail = |why: &str| format!("{} is {why}: delete it to learn {floors} again", path.display());
+	let size = file
+		.metadata()
+		.map_err(|e| format!("cannot read {}: {e}", path.display()))?
+		.len();
+	if size > LIMIT as u64 {
+		return Err(fail("larger than any store swole writes"));
+	}
+	let value: Value = serde_json::from_reader(file).map_err(|e| fail(&format!("not a store ({e})")))?;
+	if value["version"] != header.version || value["fingerprint"] != header.fingerprint || value["repo"] != header.repo
+	{
+		return Err(fail("another version's, fingerprint's, or repository's"));
+	}
+	parse(&value).map(Some).ok_or_else(|| fail("malformed"))
+}
+
+/// `header`'s store after `run` runs as JSON of at most about `limit` bytes of `entries`, each a
+/// benchmark's name, the run that last added to it, and what it holds: the most recently added
+/// kept first, so a host with more benchmarks than fit forgets the longest unseen.
+pub(crate) fn encode(header: &Header<'_>, run: u64, mut entries: Vec<(&str, u64, Value)>, limit: usize) -> String {
+	entries.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+	let mut size = 0;
+	let kept: Map<String, Value> = entries
+		.into_iter()
+		.take_while(|(name, _, value)| {
+			size += name.len() + value.to_string().len();
+			size <= limit
+		})
+		.map(|(name, _, value)| (name.to_owned(), value))
+		.collect();
+	json!({
+		"version": header.version,
+		"fingerprint": header.fingerprint,
+		"repo": header.repo,
+		"run": run,
+		"benchmarks": kept,
+	})
+	.to_string()
 }
 
 /// Holds the lock of the store at `path` until the file it returns drops, so two runs, such as

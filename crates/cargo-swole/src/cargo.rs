@@ -2001,7 +2001,7 @@ fn build(
 	{
 		cargo.arg("--benches");
 	}
-	cargo.args(args).current_dir(dir).stdout(Stdio::piped());
+	cargo.args(args).current_dir(dir);
 	// The linker variables changed for the build, at the values the build got, which a launch
 	// gets back as the caller set them.
 	#[cfg(unix)]
@@ -2025,38 +2025,19 @@ fn build(
 	}
 	let rustflags = rustflags(&mut cargo, dir, args, &env, &bench_flags(workspace)?)?;
 	eprintln!("swole: building benchmarks in {}", dir.display());
-	let mut child = cargo.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
-	let stdout = child.stdout.take().expect("stdout is piped");
 	let mut units = inputs::Units::default();
 	let mut native = NativeInputs::default();
-	let built = (|| {
-		let mut targets = Vec::new();
-		for line in BufReader::new(stdout).lines() {
-			let line = line.map_err(|e| format!("cannot read cargo's output: {e}"))?;
-			let message: Value =
-				serde_json::from_str(&line).map_err(|e| format!("cargo printed a line not JSON ({e}): {line}"))?;
-			note(&message)?;
-			if let Some(root) = export_root {
-				check_package(&message, root)?;
-				native.note(&message)?;
-			}
-			units.note(&message)?;
-			if let Some(target) = bench(&message)? {
-				targets.push(target);
-			}
+	let mut built = Vec::new();
+	let status = messages(cargo, |message| {
+		note(&message)?;
+		if let Some(root) = export_root {
+			check_package(&message, root)?;
+			native.note(&message)?;
 		}
-		Ok::<_, String>(targets)
-	})();
-	let built = match built {
-		Ok(built) => built,
-		Err(err) => {
-			// Stop the build rather than leave it writing the target directory the next step uses.
-			let _ = child.kill();
-			let _ = child.wait();
-			return Err(err);
-		}
-	};
-	let status = child.wait().map_err(|e| format!("cannot wait for cargo: {e}"))?;
+		units.note(&message)?;
+		built.extend(bench(&message)?);
+		Ok(())
+	})?;
 	if !status.success() {
 		return Err(format!("cargo bench failed ({status})"));
 	}
@@ -2277,6 +2258,30 @@ fn bench_flags(workspace: &Path) -> Result<Flags, String> {
 		fallback: remap(workspace)?,
 		last: FLAGS.iter().map(|flag| (*flag).to_owned()).collect(),
 	})
+}
+
+/// Runs `cargo`, handing `note` each JSON message it prints, and returns how it
+/// exited. The first failure, of reading a message or of `note`, stops the build rather than
+/// leave it writing the target directory the next step uses.
+pub(crate) fn messages(
+	mut cargo: Command,
+	mut note: impl FnMut(Value) -> Result<(), String>,
+) -> Result<std::process::ExitStatus, String> {
+	let mut child = cargo
+		.stdout(Stdio::piped())
+		.spawn()
+		.map_err(|e| format!("cannot run {:?}: {e}", cargo.get_program()))?;
+	let stdout = child.stdout.take().expect("stdout is piped");
+	let noted = BufReader::new(stdout).lines().try_for_each(|line| {
+		let line = line.map_err(|e| format!("cannot read cargo's output: {e}"))?;
+		note(serde_json::from_str(&line).map_err(|e| format!("cargo printed a line not JSON ({e}): {line}"))?)
+	});
+	if let Err(err) = noted {
+		let _ = child.kill();
+		let _ = child.wait();
+		return Err(err);
+	}
+	child.wait().map_err(|e| format!("cannot wait for cargo: {e}"))
 }
 
 /// The benchmark target a cargo message reports built, if it reports one.

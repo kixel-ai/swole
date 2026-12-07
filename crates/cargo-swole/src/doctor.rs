@@ -66,24 +66,31 @@ pub struct Check {
 	pub fix: Vec<String>,
 }
 
-impl Check {
+/// A check not yet probed, which only [`Probe::found`] turns into a [`Check`] to report.
+struct Probe {
+	name: &'static str,
+	affects: &'static [&'static str],
+	unlocks: &'static str,
+}
+
+impl Probe {
 	fn new(name: &'static str, affects: &'static [&'static str], unlocks: &'static str) -> Self {
-		Self {
-			name,
-			affects,
-			state: State::Available,
-			detail: String::new(),
-			unlocks,
+		Self { name, affects, unlocks }
+	}
+
+	fn found(self, state: State, detail: impl Into<String>) -> Check {
+		Check {
+			name: self.name,
+			affects: self.affects,
+			state,
+			detail: detail.into(),
+			unlocks: self.unlocks,
 			fix: Vec::new(),
 		}
 	}
+}
 
-	fn found(mut self, state: State, detail: impl Into<String>) -> Self {
-		self.state = state;
-		self.detail = detail.into();
-		self
-	}
-
+impl Check {
 	fn fix(mut self, fix: impl IntoIterator<Item = String>) -> Self {
 		self.fix.extend(fix);
 		self
@@ -323,7 +330,7 @@ fn privilege(host: &perf::Host, exe: &Executable, level: i32) -> Vec<String> {
 
 /// A check that needs the counters `host` could not open: denied where the setting refuses every
 /// counter and a grant at `level` would fix it, else unsupported.
-fn uncounted(check: Check, host: &perf::Host, exe: &Executable, level: i32, why: &str) -> Check {
+fn uncounted(check: Probe, host: &perf::Host, exe: &Executable, level: i32, why: &str) -> Check {
 	// Above 2 the kernel refuses every counter; otherwise the PMU or the kernel lacks one.
 	if host.paranoid.is_some_and(|paranoid| paranoid > 2) && !host.perfmon {
 		check.found(State::Denied, why).fix(privilege(host, exe, level))
@@ -334,7 +341,7 @@ fn uncounted(check: Check, host: &perf::Host, exe: &Executable, level: i32, why:
 
 /// `quick`'s counters, from the probe of its own PMU, which on a hybrid host may differ from bench's.
 fn quick_counters(host: &perf::Host, exe: &Executable) -> Check {
-	let check = Check::new("quick_counters", &["quick"], "quick's native instruction counts");
+	let check = Probe::new("quick_counters", &["quick"], "quick's native instruction counts");
 	match &host.perf {
 		Ok(perf) => check.found(
 			State::Available,
@@ -347,17 +354,17 @@ fn quick_counters(host: &perf::Host, exe: &Executable) -> Check {
 /// `bench`'s counters, the kernel's among them, and `cycles:pp` sampling, each with the setting it
 /// needs: 2 for user space's counters, 1 for the kernel's, and 0 for sampling whole CPUs.
 fn bench_counters(host: &perf::Host, exe: &Executable) -> [Check; 3] {
-	let counters = Check::new(
+	let counters = Probe::new(
 		"bench_counters",
 		&["bench"],
 		"bench's hardware counters beside its times, and the top-down breakdown",
 	);
-	let kernel = Check::new(
+	let kernel = Probe::new(
 		"perf_kernel",
 		&["bench"],
 		"tier L1: bench counts the kernel's share of each counter, context switches, and CPU migrations",
 	);
-	let sampling = Check::new(
+	let sampling = Probe::new(
 		"sampling",
 		&["bench"],
 		"bench's hot functions, and the functions behind a changed time, from cycles:pp samples",
@@ -402,7 +409,7 @@ fn bench_counters(host: &perf::Host, exe: &Executable) -> [Check; 3] {
 /// refused, if it did.
 fn tracing(host: &perf::Host, exe: &Executable, refused: Option<&crate::offcpu::Untraced>) -> Check {
 	use crate::offcpu::Cause;
-	let check = Check::new(
+	let check = Probe::new(
 		"offcpu_tracing",
 		&["bench"],
 		"tier L-1: bench's off-CPU waits, where each benchmark's threads block on futexes and wakeups",
@@ -450,7 +457,7 @@ fn governor(host: &perf::Host) -> Check {
 	let pmu = host.perf.as_ref().ok().map(|perf| &perf.pmu);
 	match crate::cores::cpufreq(pmu) {
 		Ok(found) => cpufreq(&found),
-		Err(why) => Check::new(GOVERNOR, &["bench"], GOVERNOR_UNLOCKS).found(State::Indeterminate, why),
+		Err(why) => Probe::new(GOVERNOR, &["bench"], GOVERNOR_UNLOCKS).found(State::Indeterminate, why),
 	}
 }
 
@@ -461,14 +468,14 @@ fn governor(_: &perf::Host) -> Check {
 
 /// The governor where swole sets none.
 fn ungoverned() -> Check {
-	Check::new(GOVERNOR, &["bench"], GOVERNOR_UNLOCKS).found(State::Unsupported, "swole sets a governor on Linux alone")
+	Probe::new(GOVERNOR, &["bench"], GOVERNOR_UNLOCKS).found(State::Unsupported, "swole sets a governor on Linux alone")
 }
 
 /// The governor check of what a lease found of its core.
 #[cfg(target_os = "linux")]
 fn cpufreq(found: &crate::cores::Cpufreq) -> Check {
 	use crate::cores::Cpufreq;
-	let check = Check::new(GOVERNOR, &["bench"], GOVERNOR_UNLOCKS);
+	let check = Probe::new(GOVERNOR, &["bench"], GOVERNOR_UNLOCKS);
 	match found {
 		Cpufreq::Writable => check.found(State::Available, "swole may set the performance governor"),
 		Cpufreq::Absent => check.found(State::Unsupported, "the CPU swole times on has no cpufreq policy"),
@@ -508,7 +515,7 @@ fn cpufreq(found: &crate::cores::Cpufreq) -> Check {
 
 /// Valgrind, which `sim` and `inspect` count under, and the CPU features it hides.
 fn valgrind() -> Vec<Check> {
-	let check = Check::new(
+	let check = Probe::new(
 		"valgrind",
 		&["sim", "inspect", "bisect"],
 		"sim's deterministic counts, and inspect's annotated hot code",
@@ -524,7 +531,7 @@ fn valgrind() -> Vec<Check> {
 		};
 	let features = match crate::fingerprint::Fingerprint::probe_hidden_cpu_features() {
 		Ok(features) => hidden(&features),
-		Err(why) => Check::new(FEATURES, &["sim"], FEATURES_UNLOCK).found(State::Indeterminate, why),
+		Err(why) => Probe::new(FEATURES, &["sim"], FEATURES_UNLOCK).found(State::Indeterminate, why),
 	};
 	vec![check.found(State::Available, version), features]
 }
@@ -535,7 +542,7 @@ const FEATURES_UNLOCK: &str =
 
 /// The host's CPU features the CPU Valgrind presents lacks.
 fn hidden(features: &[&str]) -> Check {
-	let check = Check::new(FEATURES, &["sim"], FEATURES_UNLOCK);
+	let check = Probe::new(FEATURES, &["sim"], FEATURES_UNLOCK);
 	if features.is_empty() {
 		return check.found(State::Available, "Valgrind's CPU shows every feature this host has");
 	}
@@ -551,7 +558,7 @@ fn hidden(features: &[&str]) -> Check {
 
 /// Whether the stack limit lets `exec` take a padded `sim` or `quick` launch.
 fn stack() -> Check {
-	let check = Check::new(
+	let check = Probe::new(
 		"stack_limit",
 		&["quick", "sim", "bench"],
 		"a padded job's launch, which every run pads so its addresses repeat",
@@ -573,7 +580,7 @@ fn stack() -> Check {
 
 /// Whether `/tmp` lets `sim` launch each benchmark from it.
 fn tmp() -> Check {
-	let check = Check::new(
+	let check = Probe::new(
 		"tmp_exec",
 		&["sim"],
 		"sim launches each benchmark from /tmp, so its path is as long on every checkout",
@@ -591,7 +598,7 @@ fn tmp() -> Check {
 
 /// Whether `inspect` can disassemble.
 fn objdump() -> Check {
-	let check = Check::new("objdump", &["inspect"], "inspect's annotated disassembly");
+	let check = Probe::new("objdump", &["inspect"], "inspect's annotated disassembly");
 	match crate::inspect::disassembler() {
 		Ok(()) => check.found(State::Available, "objdump runs"),
 		Err(why) => check
@@ -604,12 +611,12 @@ fn objdump() -> Check {
 #[cfg(target_os = "linux")]
 fn test() -> Result<[Check; 2], String> {
 	use crate::test::sandbox::Step;
-	let sandbox = Check::new(
+	let sandbox = Probe::new(
 		"test_sandbox",
 		&["test"],
 		"swole test isolates each batch's network, filesystem, and environment, so a test cannot reach the host",
 	);
-	let uring = Check::new(
+	let uring = Probe::new(
 		"test_io_uring",
 		&["test"],
 		"a sandboxed test that sets up an io_uring runs it, rather than passing vacuously without one",
@@ -668,7 +675,7 @@ fn test() -> Result<[Check; 2], String> {
 
 #[cfg(not(target_os = "linux"))]
 fn test() -> Result<[Check; 1], String> {
-	Ok([Check::new("test_sandbox", &["test"], "swole test isolates each batch")
+	Ok([Probe::new("test_sandbox", &["test"], "swole test isolates each batch")
 		.found(State::Unsupported, "swole test sandboxes batches on Linux alone")])
 }
 

@@ -991,9 +991,9 @@ pub mod __private {
 			}
 		}
 
-		/// Zeroes the counts and starts counting.
+		/// Zeroes the counts and starts counting, until the returned count stops.
 		#[inline(always)]
-		pub fn start(&self) {
+		pub fn start(&self) -> Counting<'_> {
 			crate::recorded::open();
 			if let Some(watch) = &self.watch {
 				watch.borrow_mut().before();
@@ -1021,28 +1021,38 @@ pub mod __private {
 				}
 				heap.start();
 			}
+			Counting(self)
 		}
+	}
 
+	/// A meter counting a call, which only [`Counting::stop`] ends.
+	#[must_use = "a count runs until it stops"]
+	pub struct Counting<'a>(&'a Meter);
+
+	impl Counting<'_> {
 		/// Stops counting and dumps the count under the case's name.
 		#[inline(always)]
-		pub fn stop(&self) {
+		pub fn stop(self) {
+			let meter = self.0;
 			#[cfg(any(unix, windows))]
-			if let Some(heap) = &self.heap {
+			if let Some(heap) = &meter.heap {
 				heap.stop();
 			}
 			#[cfg(target_os = "linux")]
-			if let Some(counters) = &self.counters {
+			if let Some(counters) = &meter.counters {
 				counters.stop();
 			}
 			crate::valgrind::request(crate::valgrind::STOP_INSTRUMENTATION, 0);
-			crate::valgrind::request(crate::valgrind::DUMP_STATS_AT, self.name.as_ptr() as usize);
+			crate::valgrind::request(crate::valgrind::DUMP_STATS_AT, meter.name.as_ptr() as usize);
 			crate::measuring(false);
-			if let Some(watch) = &self.watch {
+			if let Some(watch) = &meter.watch {
 				watch.borrow_mut().after();
 			}
 			crate::recorded::close();
 		}
+	}
 
+	impl Meter {
 		/// Watches an uncounted call (skipped by stratified sampling) for worker threads without
 		/// opening counters or scanning `/proc/self/task` unless a new thread was started.
 		#[inline(always)]
@@ -1271,9 +1281,9 @@ pub mod __private {
 						meter.uncounted(|| black_box((self.call)(input)));
 						continue;
 					}
-					meter.start();
+					let counting = meter.start();
 					black_box((self.call)(input));
-					meter.stop();
+					counting.stop();
 					calls += 1;
 				}
 				return calls;
@@ -1285,9 +1295,9 @@ pub mod __private {
 					drop(output);
 					continue;
 				}
-				meter.start();
+				let counting = meter.start();
 				let output = black_box((self.call)(input));
-				meter.stop();
+				counting.stop();
 				drop(output);
 				calls += 1;
 			}
@@ -1359,9 +1369,9 @@ pub mod __private {
 					before(&mut self.input);
 				}
 				let output = if pick.take(i) {
-					meter.start();
+					let counting = meter.start();
 					let output = black_box((self.call)(&mut self.input));
-					meter.stop();
+					counting.stop();
 					calls += 1;
 					output
 				} else {
@@ -1433,9 +1443,9 @@ pub mod __private {
 		fn count(&mut self, meter: &Meter, iterations: u64) -> u64 {
 			// It runs its iterations itself, so one count covers them all.
 			let input = (self.make)();
-			meter.start();
+			let counting = meter.start();
 			black_box((self.call)(input, Iterations(iterations)));
-			meter.stop();
+			counting.stop();
 			iterations
 		}
 
@@ -1463,9 +1473,9 @@ pub mod __private {
 	impl<I, F: FnMut(&mut I, Iterations) -> Duration> Sampler for KeptTimed<I, F> {
 		fn count(&mut self, meter: &Meter, iterations: u64) -> u64 {
 			// It runs its iterations itself, so one count covers them all.
-			meter.start();
+			let counting = meter.start();
 			black_box((self.call)(&mut self.input, Iterations(iterations)));
-			meter.stop();
+			counting.stop();
 			iterations
 		}
 
