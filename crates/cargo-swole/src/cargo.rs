@@ -736,9 +736,9 @@ fn workspace_metadata(dir: &Path, args: &[String]) -> Result<Value, String> {
 	serde_json::from_slice(&out).map_err(|e| format!("cargo metadata printed something not JSON: {e}"))
 }
 
-/// The workspace and target selected by the same Cargo request as a sim build.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn sim_workspace(dir: &Path, args: &[String]) -> Result<(PathBuf, PathBuf), String> {
+/// The workspace and target directory selected by the Cargo build request.
+#[cfg(unix)]
+pub(crate) fn workspace_layout(dir: &Path, args: &[String]) -> Result<(PathBuf, PathBuf), String> {
 	let metadata = workspace_metadata(dir, args)?;
 	let path = |name: &str| {
 		metadata[name]
@@ -747,7 +747,10 @@ pub(crate) fn sim_workspace(dir: &Path, args: &[String]) -> Result<(PathBuf, Pat
 			.ok_or_else(|| format!("cargo metadata returned no {name}"))
 	};
 	let target = match arg_value(args, "--target-dir") {
-		Some(target) => dir.join(target),
+		// Cargo preserves the argument's spelling in OUT_DIR.
+		Some(target) => std::path::absolute(dir)
+			.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?
+			.join(target),
 		None => path("target_directory")?,
 	};
 	Ok((path("workspace_root")?, target))
@@ -1576,7 +1579,7 @@ pub fn crates(dir: &Path, args: &[String]) -> Result<BTreeSet<String>, String> {
 
 /// The stdout of `cargo <command>` on the workspace the build `args` select from `dir`: their
 /// manifest, and their configs, since a config may move the workspace.
-pub(crate) fn workspace(dir: &Path, args: &[String], command: &[&str]) -> Result<Vec<u8>, String> {
+fn workspace(dir: &Path, args: &[String], command: &[&str]) -> Result<Vec<u8>, String> {
 	let mut cargo = Command::new("cargo");
 	cargo.args(command);
 	if let Some(manifest) = manifest_path(args) {
@@ -2460,6 +2463,16 @@ mod tests {
 	}
 
 	use super::*;
+
+	#[cfg(unix)]
+	#[test]
+	fn workspace_layout_keeps_the_spelling_of_an_explicit_target_directory() {
+		let fixture = Fixture::new(&[]);
+		let dir = fixture.dir();
+		let args = ["--target-dir".to_owned(), "./custom".to_owned()];
+		let (_, target) = workspace_layout(&dir, &args).unwrap();
+		assert_eq!(target.as_os_str(), dir.join("./custom").as_os_str());
+	}
 
 	#[test]
 	fn pairs_a_benchmark_named_with_backslashes() {
