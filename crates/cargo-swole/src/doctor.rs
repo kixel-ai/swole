@@ -105,7 +105,7 @@ impl Check {
 #[derive(Clone, Debug)]
 pub struct Executable {
 	pub path: PathBuf,
-	/// Whether it holds `CAP_PERFMON` or `CAP_SYS_ADMIN`.
+	/// Whether it holds `CAP_PERFMON` or `CAP_SYS_ADMIN`, or on Windows, runs elevated.
 	pub perfmon: bool,
 	/// The executable to grant `CAP_PERFMON`: this one, or for `cargo-swole` the `swole` beside it.
 	grant: PathBuf,
@@ -162,7 +162,13 @@ impl Executable {
 	}
 
 	fn json(&self) -> Value {
-		let mut value = json!({ "path": self.path, "cap_perfmon": self.perfmon });
+		// Windows has no capability to hold, only elevation, which the ETW session needs: it reports
+		// `elevated` beside a `cap_perfmon` it never holds, so schema version 1's key stays.
+		let mut value = if cfg!(windows) {
+			json!({ "path": self.path, "cap_perfmon": false, "elevated": self.perfmon })
+		} else {
+			json!({ "path": self.path, "cap_perfmon": self.perfmon })
+		};
 		if let Some(note) = &self.note {
 			value["note"] = note.clone().into();
 		}
@@ -275,7 +281,8 @@ pub fn document(exe: Option<&Executable>, checks: &[Check]) -> Value {
 fn text(exe: &Executable, checks: &[Check]) -> String {
 	let mut out = String::new();
 	let perfmon = if exe.perfmon { "yes" } else { "no" };
-	writeln!(out, "executable: {} (CAP_PERFMON: {perfmon})", exe.path.display()).expect("a String takes every write");
+	let held = if cfg!(windows) { "elevated" } else { "CAP_PERFMON" };
+	writeln!(out, "executable: {} ({held}: {perfmon})", exe.path.display()).expect("a String takes every write");
 	if let Some(note) = &exe.note {
 		writeln!(out, "note: {note}").expect("a String takes every write");
 	}
@@ -301,6 +308,9 @@ fn text(exe: &Executable, checks: &[Check]) -> String {
 	writeln!(out, "{degraded} of {} checks not available", checks.len()).expect("a String takes every write");
 	out
 }
+
+/// What grants Windows' counters, whose ETW session only an elevated process may start.
+const ELEVATE: &str = "run swole from an elevated terminal (Run as administrator)";
 
 /// `kernel.perf_event_paranoid` lowered to `level`.
 fn paranoid(level: i32) -> String {
@@ -364,6 +374,16 @@ fn bench_counters(host: &perf::Host, exe: &Executable) -> [Check; 3] {
 	);
 	let perf = match &host.perf {
 		Ok(perf) => perf,
+		// Windows counts through an ETW session only an elevated swole may start.
+		Err(why) if cfg!(windows) && !host.perfmon => {
+			let why = format!("no perf counters, since {why}");
+			let elevate = |check: Check| check.found(State::Denied, why.clone()).fix(vec![ELEVATE.to_owned()]);
+			return [
+				elevate(counters),
+				elevate(kernel),
+				sampling.found(State::Unsupported, "sampling is Linux's"),
+			];
+		}
 		Err(why) => {
 			let why = format!("no perf counters, since {why}");
 			return [
@@ -431,12 +451,12 @@ fn tracing(host: &perf::Host, exe: &Executable, refused: Option<&crate::offcpu::
 	check.found(State::Denied, refused.why.clone()).fix(fix)
 }
 
-/// The effective group, which the remediations grant tracefs and cpufreq to.
+/// The effective group, which the remediations grant tracefs and cpufreq to, both Linux-only.
 fn gid() -> u32 {
-	#[cfg(unix)]
+	#[cfg(target_os = "linux")]
 	// SAFETY: getegid only reads the process's credentials.
 	return unsafe { libc::getegid() };
-	#[cfg(not(unix))]
+	#[cfg(not(target_os = "linux"))]
 	0
 }
 
@@ -754,6 +774,8 @@ mod tests {
 		}
 	}
 
+	// `perf_event_paranoid` and `CAP_PERFMON` are Linux's; Windows' counters take elevation.
+	#[cfg(not(windows))]
 	#[test]
 	fn a_paranoid_kernel_denies_every_counter_and_says_how_to_grant_each() {
 		let host3 = host(Some(3), false, "above 2");
@@ -781,6 +803,25 @@ mod tests {
 				assert!(check.fix.is_empty(), "{check:?}");
 			}
 		}
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn an_unelevated_windows_terminal_is_denied_counters_and_told_to_elevate() {
+		let swole = exe("swole.exe");
+		let [counted, kernel, sampling] = bench_counters(&host(None, false, "not elevated"), &swole);
+		for check in [&counted, &kernel] {
+			assert_eq!(check.state, State::Denied, "{check:?}");
+			assert_eq!(check.fix, [ELEVATE], "{check:?}");
+		}
+		assert_eq!(sampling.state, State::Unsupported, "{sampling:?}");
+		assert!(hint(&[counted, kernel, sampling]).is_some());
+		// Elevated, a refused probe is the host's, which no elevation grants.
+		for check in bench_counters(&host(None, true, "no PMU"), &swole) {
+			assert_eq!(check.state, State::Unsupported, "{check:?}");
+		}
+		assert_eq!(swole.json()["elevated"], false);
+		assert_eq!(swole.json()["cap_perfmon"], false);
 	}
 
 	#[test]
@@ -869,6 +910,7 @@ mod tests {
 		let checks = [available, hidden(&["sha"])];
 		// Nothing a host grants changes what Valgrind hides, so no hint.
 		assert_eq!(hint(&checks), None);
+		// Denied, by `perf_event_paranoid` on Linux, or on Windows for want of elevation.
 		let [counted, ..] = bench_counters(&host(Some(3), false, "above 2"), &exe("/usr/bin/swole"));
 		let hint = hint(&[checks[1].clone(), counted]).unwrap();
 		assert!(hint.starts_with("hint: "), "{hint}");
@@ -882,7 +924,11 @@ mod tests {
 		let exe = exe("/usr/bin/swole");
 		assert_eq!(
 			super::document(Some(&exe), &checks)["executable"],
-			json!({ "path": "/usr/bin/swole", "cap_perfmon": false })
+			if cfg!(windows) {
+				json!({ "path": "/usr/bin/swole", "cap_perfmon": false, "elevated": false })
+			} else {
+				json!({ "path": "/usr/bin/swole", "cap_perfmon": false })
+			}
 		);
 	}
 }

@@ -22,13 +22,18 @@ path = "src/bin/swole.rs"
 name = "cargo-swole"
 path = "src/bin/cargo-swole.rs"
 
+# What `sim` decodes a benchmark's code and unwind entries with, to find the instructions it patches.
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+gimli = { version = "0.34.0", default-features = false, features = ["read", "std"] }
+iced-x86 = { version = "1.22.0", default-features = false, features = ["decoder", "std"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.8"
-libc = { workspace = true }
 
-# What `swole test`'s cache needs, which only Unix hosts build.
+# What `swole test`'s preload and cache need, which only Unix hosts build.
 [target.'cfg(unix)'.dependencies]
 blake3 = "1.8.9"
+libc = { workspace = true }
 mbx-cache-protocol = "0.5.23"
 memchr = "2.8.3"
 memmap2 = "0.9.12"
@@ -40,12 +45,19 @@ ureq = { version = "3.5.2", default-features = false }
 windows-sys = { version = "0.101.0", features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Environment",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Performance",
     "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_UI_Shell",
 ] }
 

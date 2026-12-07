@@ -19,6 +19,8 @@ mod compare;
 mod cores;
 mod diagnose;
 mod doctor;
+#[cfg(any(windows, test))]
+mod etw;
 /// No host but Linux leases a core.
 #[cfg(not(target_os = "linux"))]
 mod cores {
@@ -66,6 +68,8 @@ mod noise;
 	allow(dead_code, reason = "elsewhere it only says the host traces nothing")
 )]
 mod offcpu;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod patch;
 #[cfg_attr(
 	not(target_os = "linux"),
 	allow(dead_code, reason = "elsewhere it only says the host has no perf counters")
@@ -78,6 +82,7 @@ mod recorded;
 #[cfg_attr(windows, allow(dead_code, reason = "Windows cannot reuse measured counts"))]
 mod reuse;
 mod scaling;
+mod shard;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod sim_cache;
 mod sites;
@@ -101,6 +106,10 @@ use fingerprint::{Fingerprint, Native};
 
 /// The hidden argument that runs this executable as the fingerprint's CPU probe.
 const PROBE: &str = "__cpu";
+
+/// The hidden argument that runs this executable as [`write_patched`]'s child.
+#[cfg(unix)]
+const PATCH: &str = "__patch";
 
 const USAGE: &str = "\
 usage: swole quick [<base>] [options] [-- cargo bench args...]
@@ -150,6 +159,10 @@ options:
                        steps and culprit attribution
   --save-builds <dir>  export a clean HEAD's linked executables (bench on Linux and macOS)
   --base-builds <dir>  reuse trusted linked executables (paired bench on Linux and macOS)
+  --shard <i>/<n>      time only every nth benchmark of the suite from the ith, judging each at
+                       the whole suite's significance, for a runner of n (paired bench)
+  --merge <file>...    merge every shard's --report into the suite's, printing its table and
+                       writing it to --report (bench, no <base> and no other option)
   --no-cache           measure every benchmark fresh, and keep nothing (quick and sim reuse a
                        result whose executable, libraries, launch, and everything its processes
                        read are as they were)
@@ -171,6 +184,16 @@ pub fn main() -> ExitCode {
 	if args.first().map(String::as_str) == Some(PROBE) {
 		print!("{}", fingerprint::cpu());
 		return ExitCode::SUCCESS;
+	}
+	#[cfg(unix)]
+	if args.first().map(String::as_str) == Some(PATCH) {
+		return match patched(&args[1..]) {
+			Ok(()) => ExitCode::SUCCESS,
+			Err(err) => {
+				eprintln!("swole: {err}");
+				ExitCode::FAILURE
+			}
+		};
 	}
 	#[cfg(unix)]
 	if matches!(args.first().map(String::as_str), Some(test::GRANTED | test::BATCH)) {
@@ -205,6 +228,11 @@ pub fn main() -> ExitCode {
 				ExitCode::FAILURE
 			}
 		};
+	}
+	// An elevated swole runs nothing itself: it serves its own unelevated run's ETW sessions.
+	#[cfg(windows)]
+	if let Some(code) = etw::broker::enter() {
+		return code;
 	}
 	match perf::drop_ambient().and_then(|()| cli(&args)) {
 		Ok(()) => ExitCode::SUCCESS,
@@ -261,6 +289,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 		};
 		let options = Options::parse(rest, mode, base.is_some())?;
 		return match (mode, base) {
+			(Mode::Bench, None) if !options.merge.is_empty() => shard::merge(&options.merge, options.report.as_deref()),
 			(Mode::Bench, base) => bench::bench(base, &options),
 			(_, Some(base)) => compare::compare(base, &options, mode),
 			(_, None) => {
@@ -382,6 +411,10 @@ pub(crate) struct Options {
 	report: Option<PathBuf>,
 	save_builds: Option<PathBuf>,
 	base_builds: Option<PathBuf>,
+	/// The slice of a paired bench's suite this run times, when it shards the suite.
+	shard: Option<shard::Shard>,
+	/// The shard reports a bench merges into its suite's, when it merges rather than times.
+	merge: Vec<PathBuf>,
 	/// Whether stdout prints every measure of every benchmark, rather than only what moved.
 	all_details: bool,
 	/// How many jobs run at once, when given.
@@ -405,6 +438,8 @@ impl Options {
 			report: None,
 			save_builds: None,
 			base_builds: None,
+			shard: None,
+			merge: Vec::new(),
 			all_details: false,
 			jobs: None,
 			no_cache: false,
@@ -427,6 +462,16 @@ impl Options {
 				"--report" => options.report = Some(PathBuf::from(value()?)),
 				"--save-builds" => options.save_builds = Some(PathBuf::from(value()?)),
 				"--base-builds" => options.base_builds = Some(PathBuf::from(value()?)),
+				"--shard" => options.shard = Some(shard::Shard::parse(value()?)?),
+				"--merge" => {
+					while let Some(path) = args.as_slice().first().filter(|arg| !arg.starts_with("--")) {
+						options.merge.push(PathBuf::from(path));
+						args.next();
+					}
+					if options.merge.is_empty() {
+						return Err(format!("--merge takes the shard reports to merge\n\n{USAGE}"));
+					}
+				}
 				"--all-details" => options.all_details = true,
 				"--no-cache" => options.no_cache = true,
 				"--jobs" => {
@@ -447,6 +492,26 @@ impl Options {
 		let name = mode.name();
 		if mode != Mode::Bench && options.save_builds.is_some() {
 			return Err("--save-builds requires swole bench".to_owned());
+		}
+		if (mode != Mode::Bench || !base) && options.shard.is_some() {
+			return Err("--shard splits a paired suite: it requires swole bench <base>".to_owned());
+		}
+		if !options.merge.is_empty() {
+			if mode != Mode::Bench || base {
+				return Err(
+					"--merge merges bench shard reports: swole bench --merge <shard.json>... [--report <file>]"
+						.to_owned(),
+				);
+			}
+			if options.benchmarks.is_some()
+				|| options.out.is_some()
+				|| options.save_builds.is_some()
+				|| options.shard.is_some()
+				|| options.all_details
+				|| !options.cargo.is_empty()
+			{
+				return Err("--merge takes no option but --report: each shard's run already chose them".to_owned());
+			}
 		}
 		if (mode != Mode::Bench || !base) && options.base_builds.is_some() {
 			return Err("--base-builds requires swole bench <base>".to_owned());
@@ -591,14 +656,19 @@ pub(crate) struct Launch {
 impl Launch {
 	/// Only `sim` launches so, which needs Linux.
 	#[cfg(not(unix))]
-	pub(crate) fn new(_: &Command, _: &BTreeMap<PathBuf, String>) -> Result<Self, String> {
+	pub(crate) fn new(_: &Command, _: &BTreeMap<PathBuf, String>, _: &[(u64, Vec<u8>)]) -> Result<Self, String> {
 		Err("swole sim needs Linux with Valgrind Callgrind".to_owned())
 	}
 
 	/// Links or copies the program `command` launches, found on its `PATH` as `exec` would find it,
+	/// or with `patches`, each a file offset and the bytes to write there, writes a patched copy,
 	/// and links each entry of its loader's search path under one of the directories `owned`.
 	#[cfg(unix)]
-	pub(crate) fn new(command: &Command, owned: &BTreeMap<PathBuf, String>) -> Result<Self, String> {
+	pub(crate) fn new(
+		command: &Command,
+		owned: &BTreeMap<PathBuf, String>,
+		patches: &[(u64, Vec<u8>)],
+	) -> Result<Self, String> {
 		use std::os::unix::fs::DirBuilderExt;
 		static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 		let program = executable(command)?;
@@ -625,7 +695,14 @@ impl Launch {
 				dir,
 				library_path: None,
 			};
-			match std::fs::hard_link(&target, &launch.path) {
+			let linked = match patches.is_empty() {
+				true => std::fs::hard_link(&target, &launch.path),
+				false => {
+					write_patched(&target, &launch.path, patches)?;
+					Ok(())
+				}
+			};
+			match linked {
 				Ok(()) => {}
 				// `/tmp` on another filesystem, or a file another user owns under
 				// `fs.protected_hardlinks`, such as a Nix store's `sh`.
@@ -763,6 +840,68 @@ pub(crate) fn copy(from: &Path, to: &Path) -> Result<(), String> {
 	Ok(())
 }
 
+/// Writes a copy of the executable `from` at `to`, a new file, with each of `patches`' bytes at its
+/// file offset, from a child of its own, as [`copy`] does, never through a link to `from`.
+#[cfg(unix)]
+fn write_patched(from: &Path, to: &Path, patches: &[(u64, Vec<u8>)]) -> Result<(), String> {
+	let out = Command::new(perf::helper()?)
+		.arg(PATCH)
+		.arg(from)
+		.arg(to)
+		.args(patches.iter().map(|(offset, bytes)| {
+			let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+			format!("{offset}:{hex}")
+		}))
+		.stdin(std::process::Stdio::null())
+		.output()
+		.map_err(|e| format!("cannot run swole's patch helper: {e}"))?;
+	if !out.status.success() {
+		return Err(format!(
+			"cannot write {} patched from {} ({}): {}",
+			to.display(),
+			from.display(),
+			out.status,
+			String::from_utf8_lossy(&out.stderr).trim()
+		));
+	}
+	Ok(())
+}
+
+/// [`write_patched`]'s child: `args` are the source, the new file, and each `offset:hex bytes`.
+#[cfg(unix)]
+fn patched(args: &[String]) -> Result<(), String> {
+	use std::io::Write;
+	use std::os::unix::fs::OpenOptionsExt;
+	let [from, to, patches @ ..] = args else {
+		return Err(format!("usage: {PATCH} <from> <to> <offset:hex>..."));
+	};
+	let mut bytes = std::fs::read(from).map_err(|e| format!("cannot read {from}: {e}"))?;
+	for patch in patches {
+		let (offset, new) = patch
+			.split_once(':')
+			.and_then(|(offset, hex)| {
+				let new = (0..hex.len())
+					.step_by(2)
+					.map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+					.collect::<Option<Vec<u8>>>()?;
+				Some((offset.parse::<usize>().ok()?, new))
+			})
+			.filter(|(_, new)| !new.is_empty())
+			.ok_or_else(|| format!("{patch} is no offset:hex"))?;
+		bytes
+			.get_mut(offset..offset + new.len())
+			.ok_or_else(|| format!("{patch} is past the end of {from}"))?
+			.copy_from_slice(&new);
+	}
+	let mut file = std::fs::OpenOptions::new()
+		.write(true)
+		.create_new(true)
+		.mode(0o755)
+		.open(to)
+		.map_err(|e| format!("cannot create {to}: {e}"))?;
+	file.write_all(&bytes).map_err(|e| format!("cannot write {to}: {e}"))
+}
+
 /// The copies of the executables a run's native processes launch, each made once on first use, so
 /// a build that relinks one in its shared target directory mid-run, as another `cargo` of that
 /// directory can, neither fails an exec inside the linker's rename-to-close window with `ETXTBSY`
@@ -870,7 +1009,7 @@ fn noexec() -> Result<(), String> {
 /// The absolute path of the executable `command` launches: its program, beside its directory
 /// when relative, or the first executable of that name on its `PATH` when a bare name.
 #[cfg(unix)]
-fn executable(command: &Command) -> Result<PathBuf, String> {
+pub(crate) fn executable(command: &Command) -> Result<PathBuf, String> {
 	use std::os::unix::fs::PermissionsExt;
 	let program = Path::new(command.get_program());
 	let cwd = match command.get_current_dir() {
@@ -1275,6 +1414,7 @@ fn valgrind(detail: Dump) -> Result<Command, String> {
 pub(crate) fn under_valgrind(command: &Command, label: &str, preload: &Path) -> Result<Command, String> {
 	let mut command = clone(command);
 	resolve_valgrind_lib(&mut command)?;
+	mask_rdrand(&mut command, label)?;
 	command.env(ONE_CPU, "1");
 	let mut valgrind = valgrind(Dump::Function)?;
 	perf::pin_command(&mut valgrind, &[sim_cpu()?]);
@@ -2339,6 +2479,33 @@ pub(crate) fn launched(command: &Command) -> BTreeMap<OsString, OsString> {
 	env
 }
 
+/// The variable OpenSSL, BoringSSL, and aws-lc read the CPU's features from, ahead of CPUID.
+pub(crate) const IA32CAP: &str = "OPENSSL_ia32cap";
+
+/// [`IA32CAP`]'s value under Valgrind: every feature CPUID reports but RDRAND (CPUID.1:ECX bit 30),
+/// which those libraries would otherwise mix into each draw of randomness, inside a measured call
+/// too, where the preload cannot answer it; without it they draw from `getrandom`, which it pins.
+pub(crate) const NO_RDRAND: &str = "~0x4000000000000000";
+
+/// Sets [`IA32CAP`] to [`NO_RDRAND`] on a command Valgrind runs, failing when the target sets it
+/// itself, since its value would decide which code a count runs.
+pub(crate) fn mask_rdrand(command: &mut Command, label: &str) -> Result<(), String> {
+	if let Some(value) = launched(command).get(OsStr::new(IA32CAP)) {
+		return Err(format!("{label}: {}", ia32cap_set(value)));
+	}
+	command.env(IA32CAP, NO_RDRAND);
+	Ok(())
+}
+
+/// Why a run with [`IA32CAP`] set to `value` fails.
+pub(crate) fn ia32cap_set(value: &OsStr) -> String {
+	format!(
+		"{IA32CAP} is set to {}, but sim sets it to {NO_RDRAND} itself, hiding RDRAND from OpenSSL-family \
+		 libraries so their randomness repeats: unset it",
+		value.to_string_lossy()
+	)
+}
+
 /// The whole environment `command` launches with, with `preload` first in `LD_PRELOAD`, and when
 /// `padded`, padded to [`LAUNCH`] bytes so a counted process starts at the same stack address.
 pub(crate) fn environment(
@@ -2566,12 +2733,30 @@ pub(crate) fn sim_cpu() -> Result<usize, String> {
 	Err("sim pins its counts to a CPU on Linux alone".to_owned())
 }
 
+/// The sites a Valgrind run of `job` patches, each a file offset and the bytes written there, with
+/// [`patch::PATCHES`] set on `command` to name them to the preload: those of a harness benchmark,
+/// whose harness tells the preload which call it measures, so a site inside one fails the run.
+/// A program and CodSpeed's crates say no such thing, and run as they are built.
+pub(crate) fn patches(job: &Job, command: &mut Command) -> Result<Vec<(u64, Vec<u8>)>, String> {
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	if job.watched() {
+		let patch = patch::prepare(command)?;
+		if !patch.sites.is_empty() {
+			command.env(patch::PATCHES, patch.table());
+		}
+		return Ok(patch.writes());
+	}
+	let _ = (job, command);
+	Ok(Vec::new())
+}
+
 /// Runs one job under Valgrind on `cpu` alone with the library at `preload` in every process, its
 /// profiles and output in `dir`, and reads what it profiled, as finely as `detail` says.
 fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump, cpu: usize) -> Result<Profiled, String> {
 	let label = &job.label;
 	let mut command = job.command();
 	resolve_valgrind_lib(&mut command)?;
+	mask_rdrand(&mut command, label)?;
 	// Set before the launch is padded, which then takes up whatever length the path has.
 	command.env(inputs::DIR, dir).env(ONE_CPU, "1");
 	// A `--program`'s shell inherits swole's environment, whose counter settings are a native count's.
@@ -2580,7 +2765,8 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump, cpu: usize) -> R
 		.env_remove(perf::COUNTERS)
 		.env_remove(perf::INHERIT)
 		.env_remove(perf::ITERATIONS);
-	let launch = Launch::new(&command, &job.owned).map_err(|err| format!("{label}: {err}"))?;
+	let patches = patches(job, &mut command).map_err(|err| format!("{label}: {err}"))?;
+	let launch = Launch::new(&command, &job.owned, &patches).map_err(|err| format!("{label}: {err}"))?;
 	let command = launch.command(&command);
 	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	let file = |name: &str| {
@@ -2913,7 +3099,7 @@ mod tests {
 			let mut searched = Command::new("bench");
 			searched.env("PATH", format!("/nonexistent:{}", dir.display()));
 			for command in [Command::new(&exe), relative, searched] {
-				let launch = Launch::new(&command, &BTreeMap::new()).unwrap();
+				let launch = Launch::new(&command, &BTreeMap::new(), &[]).unwrap();
 				assert!(!std::fs::symlink_metadata(&launch.path).unwrap().is_symlink());
 				assert_eq!(std::fs::read(&launch.path).unwrap(), std::fs::read(&exe).unwrap());
 				assert_eq!(launch.path.file_name().unwrap(), "bench");
@@ -2933,7 +3119,7 @@ mod tests {
 		);
 		let link = short.join("linked");
 		std::os::unix::fs::symlink("bench", &link).unwrap();
-		let launch = Launch::new(&Command::new(&link), &BTreeMap::new()).unwrap();
+		let launch = Launch::new(&Command::new(&link), &BTreeMap::new(), &[]).unwrap();
 		assert_eq!(launch.path.file_name().unwrap(), "linked");
 		assert!(!std::fs::symlink_metadata(&launch.path).unwrap().is_symlink());
 		assert_eq!(
@@ -2943,7 +3129,7 @@ mod tests {
 		drop(launch);
 		let mut missing = Command::new("bench");
 		missing.env("PATH", "/nonexistent");
-		assert!(Launch::new(&missing, &BTreeMap::new()).is_err());
+		assert!(Launch::new(&missing, &BTreeMap::new(), &[]).is_err());
 		std::fs::remove_dir_all(&root).unwrap();
 	}
 
@@ -2973,7 +3159,7 @@ mod tests {
 					profile.display()
 				),
 			);
-			let launch = Launch::new(&command, &owned).unwrap();
+			let launch = Launch::new(&command, &owned, &[]).unwrap();
 			let launched = launched(&launch.command(&command));
 			let value = launched[OsStr::new(LIBRARY_PATH)].to_str().unwrap();
 			let dir = launch.dir.display();
@@ -2994,7 +3180,7 @@ mod tests {
 				command.env(LIBRARY_PATH, format!("{}:{user}", out.display()));
 				series.push((
 					user,
-					Launch::new(&command, &owned)
+					Launch::new(&command, &owned, &[])
 						.unwrap()
 						.library_path_read()
 						.unwrap()
@@ -3037,7 +3223,7 @@ mod tests {
 				scope.spawn(|| {
 					for _ in 0..200 {
 						for command in &commands {
-							let launch = Launch::new(command, &BTreeMap::new()).unwrap();
+							let launch = Launch::new(command, &BTreeMap::new(), &[]).unwrap();
 							let original = std::fs::canonicalize(executable(command).unwrap()).unwrap();
 							assert_eq!(std::fs::read(&launch.path).unwrap(), std::fs::read(&original).unwrap());
 							assert!(launch.command(command).status().unwrap().success());
@@ -3073,6 +3259,36 @@ mod tests {
 		assert!(Options::parse(&args(&["--program", "a"]), Mode::Quick, false).is_err());
 		assert!(Options::parse(&args(&["--program", "a"]), Mode::Bench, false).is_err());
 		assert!(Options::parse(&args(&["--jobs", "2"]), Mode::Bench, false).is_err());
+	}
+
+	#[test]
+	fn options_shard_a_paired_bench_and_merge_its_reports_alone() {
+		let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+		let bench = |list: &[&str], base| Options::parse(&args(list), Mode::Bench, base);
+		let sharded = bench(&["--shard", "2/3", "--report", "r.json"], true).unwrap();
+		assert_eq!(sharded.shard, Some(shard::Shard { index: 2, total: 3 }));
+		for bad in ["0/3", "4/3", "3/0", "x"] {
+			assert!(bench(&["--shard", bad], true).is_err(), "{bad}");
+		}
+		// A shard of no suite: a standalone run, or a count.
+		assert!(bench(&["--shard", "1/2"], false).is_err());
+		assert!(Options::parse(&args(&["--shard", "1/2"]), Mode::Sim, true).is_err());
+		let merging = bench(&["--merge", "a.json", "b.json", "--report", "m.json"], false).unwrap();
+		assert_eq!(merging.merge, [PathBuf::from("a.json"), PathBuf::from("b.json")]);
+		assert_eq!(merging.report, Some(PathBuf::from("m.json")));
+		assert!(bench(&["--merge"], false).is_err());
+		assert!(bench(&["--merge", "a.json"], true).is_err());
+		assert!(Options::parse(&args(&["--merge", "a.json"]), Mode::Quick, false).is_err());
+		for other in [
+			&["--out", "m.json"][..],
+			&["--shard", "1/2"],
+			&["--all-details"],
+			&["--", "-p", "x"],
+		] {
+			let mut list = vec!["--merge", "a.json"];
+			list.extend(other);
+			assert!(bench(&list, false).is_err(), "{other:?}");
+		}
 	}
 
 	/// Options a user's `VALGRIND_OPTS` or `.valgrindrc` hold would move a count the fingerprint

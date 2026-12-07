@@ -95,6 +95,8 @@ impl TaskCache {
 		})
 	}
 
+	/// A store whose remote is already known, as `sim`'s cache and the tests set it.
+	#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
 	pub(crate) fn with(dir: PathBuf, adapter: &'static str, remote: Option<Remote>) -> Result<Self, String> {
 		Ok(Self {
 			store: Store::new(dir)?,

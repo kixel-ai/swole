@@ -283,6 +283,7 @@ fn once(
 		.env_remove(perf::ITERATIONS);
 	if pass.valgrind {
 		crate::resolve_valgrind_lib(&mut command)?;
+		crate::mask_rdrand(&mut command, &job.label)?;
 		command.env(crate::ONE_CPU, "1");
 	}
 	if pass.padded {
@@ -292,7 +293,10 @@ fn once(
 	}
 	let launch = pass
 		.valgrind
-		.then(|| crate::Launch::new(&command, &job.owned))
+		.then(|| {
+			let patches = crate::patches(job, &mut command)?;
+			crate::Launch::new(&command, &job.owned, &patches)
+		})
 		.transpose()
 		.map_err(|err| format!("{}: {err}", job.label))?;
 	let command = match &launch {
@@ -342,6 +346,17 @@ fn once(
 		.stderr(file("stderr")?)
 		.spawn()
 		.map_err(|e| format!("cannot run {}: {e}", job.label))?;
+	// Pinned before the library loads, and so before the process runs.
+	#[cfg(windows)]
+	if let Some(cpus) = pass.cpus
+		&& let Err(err) = crate::windows::set_affinity(
+			std::os::windows::io::AsRawHandle::as_raw_handle(&child) as windows_sys::Win32::Foundation::HANDLE,
+			cpus,
+		) {
+		let _ = child.kill();
+		let _ = child.wait();
+		return Err(format!("{}: {err}", job.label));
+	}
 	#[cfg(windows)]
 	crate::inject::inject(&mut child, pass.library)
 		.map_err(|err| format!("{}: {err}; its output is in {}", job.label, dir.display()))?;

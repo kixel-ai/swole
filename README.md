@@ -51,7 +51,8 @@ runner's full command and option list.
 ```text
 swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
 swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
-swole bench [<base>] [--save-builds <dir>] [--base-builds <dir>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
+swole bench [<base>] [--save-builds <dir>] [--base-builds <dir>] [--shard <i>/<n>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
+swole bench --merge <shard.json>... [--report <file>]
 swole inspect [--native] <benchmark> [<base>] [-- <cargo bench args>]
 swole bisect <good> <bad> [--mode quick|sim] [--benchmarks <file>] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
 swole list [-- <cargo bench args>]   # each benchmark's name a line, as --benchmarks reads them, none run
@@ -245,6 +246,29 @@ a benchmark without it fails the run: a static executable never loads it, nor do
 environment drops `LD_PRELOAD`. A process that reaches the kernel without glibc, as Go's
 runtime does, reads the host's randomness and clock for what it does so. Load still decides
 whether a real timeout or I/O comes first, so a benchmark that races them can still move.
+
+Code can also read the CPU's own clock and randomness, with `rdtsc`, `rdtscp`, `rdrand`, and
+`rdseed`, which Valgrind runs on the host, as aws-lc's entropy sources do in a setup that builds
+a TLS config. So before `sim` runs a harness benchmark under Valgrind, it finds each of those
+instructions in the executable, decoding each function from its symbol or unwind entry, and
+runs a copy, never the one Cargo built, with `ud2` over each. The preload answers the `SIGILL`
+each raises as setup reads it, from a counter that steps 1 to 4096 ticks a read and a fixed-seed
+stream, and hands every other `SIGILL` to the process's own handler. One that a measured call
+reaches fails the run, naming the instruction and its address, since the handler's own
+instructions would enter the count. OpenSSL, BoringSSL, and aws-lc mix `rdrand` into each draw
+of randomness, inside a measured call too, so every process Valgrind runs gets
+`OPENSSL_ia32cap=~0x4000000000000000`, which hides RDRAND from them alone, and they draw from
+the preload's `getrandom` instead; a target that sets `OPENSSL_ia32cap` itself fails the run.
+
+A library the executable loads runs as installed, so one that holds any of those instructions
+fails the run, but for two kinds of `rdtsc` that move no count: anywhere in the dynamic loader
+the executable names, whose startup timer only `LD_DEBUG=statistics` prints, and in glibc's
+`libc.so.6` inside `pthread_mutex_lock` or `pthread_mutex_cond_lock`, which read it only to back
+off a lock another thread holds, or, in a stripped libc that names only what it exports, outside
+every exported function. Their `rdtscp`, `rdrand`, and `rdseed` fail it as any other library's
+do. A `--program`, and a
+target of CodSpeed's crates, which say nothing of which call they measure, run as built:
+their counts are sampled (`~`) already, never exact.
 
 ## Paths and the environment
 
@@ -486,7 +510,11 @@ system calls are outside the input trace.
 
 With an mbx-cache remote configured, `sim` can reuse exact results across checkouts before
 building. The shared cache verifies the build and listing inputs, guest libraries, setup fixture contents,
-and missing paths. Unverified linker arguments or native library search paths require a build.
+and missing paths. Cargo's and rustc's own inputs (manifests, the lockfile, sources, and the
+directories Cargo lists) are verified by contents and a file's executable bit alone, as Git
+tracks them, so checkouts written under different umasks share a hit; what a build script
+reruns on keeps every permission bit, since a script can read them.
+Unverified linker arguments or native library search paths require a build.
 A run that needs to build can still replay individual exact results against the executables Cargo produced.
 Directory listings and metadata lookups stay local unless swole can prove the caller consumes only
 portable data, as with the sizing stat in Rust's `std::fs::read`.
@@ -684,6 +712,37 @@ what each job gets; the native [fingerprint](#fingerprints) holds all of it.
   `quick` fails. An x86_64 Linux host without a usable PMU still traces off-CPU waits where it grants
   the L-1 row's privilege and tracefs.
 
+- Tier W on x86_64 Windows, from an elevated terminal: an ETW system-logger session attaches the
+  CPU's counters to every context switch, and `bench` counts instructions, cycles and instructions
+  a cycle, reference cycles, branches and mispredicts, and last-level cache references and misses,
+  each in user space and the kernel at once, as perf's `:uk` names them (`instructions:uk`), and
+  derives each ratio and diagnosis a native count does in that ring. The probe prints
+  whether swole runs elevated, the PMC sources Windows lists, the CPUs a pass runs on (a hybrid
+  host's performance cores), and the passes. Each counted call runs between two edges the harness
+  marks, each a wait on a half-millisecond timer that switches its thread out and back in, and its
+  count sums each of its threads' stretches on a CPU from the switch in after the opening edge to
+  the switch out at the closing one: a worker the call starts, or one that was there before it,
+  counts too, and marks the benchmark threaded. A thread that stays on its CPU across a call's
+  edge, as one that spins beside every call does, counts the share of that stretch the call's span
+  covers by time, since the counters say nothing finer. The count holds the edges' own kernel work, some
+  six thousand instructions a call on an Intel Core Ultra 7 260K, which the run prints
+  as the probe measured it rather than subtracting it, and which moves with the kernel's work
+  there, so each counter is the median of five counts, with their least and most. Each
+  benchmark's counts carry that cost beside them (`edge instructions:uk` and `edge cycles:uk`),
+  and no diagnosis, cause, or scaling fit reads a benchmark's counts where it holds more than 5%
+  of its least instructions or cycles, as on a call of under some 120 thousand instructions
+  there: its ratios would say more of the edges' kernel work than of the call. The run names each
+  such benchmark and the share. A count fails
+  the run where the session lost events, missed the switch at either edge of a call or one of a
+  thread it sums inside it, or lost a counter to another tool. A thread
+  outside the counted calls goes unseen, so a benchmark no count saw a worker in leaves its
+  report's `threaded` out. Only the session runs elevated: an elevated swole runs everything else
+  unelevated, as [Privileges](#privileges) says. Without elevation, or where Windows lists none of
+  the PMC sources swole counts instructions with, as in a VM without its PMU passed through or on a
+  CPU whose sources swole does not know yet (AMD's are not validated), `bench` times by wall clock
+  with process usage, saying why. `quick` fails on Windows, which has no shim to pin its clock and
+  randomness.
+
 A PMU holds only so many counters at once, and the kernel shares more among them by turns,
 scaling each up by a guess. swole never lets it: the probe packs the counters into groups that
 each fit the PMU, by opening them together and checking every one counted the whole time, and
@@ -694,8 +753,9 @@ counter some other user of the PMU still crowded out fails the run.
 
 `swole doctor` reports every optional capability this host gives swole, with the probes the runs
 themselves use, and changes nothing: it leases no core, writes no cpufreq policy or cache, and
-builds or runs no benchmark. It names the executable it probed and whether that holds `CAP_PERFMON`, and
-notes when `cargo swole` runs a `cargo-swole` without the capability a `swole` beside it holds.
+builds or runs no benchmark. It names the executable it probed and whether that holds `CAP_PERFMON`
+(on Windows, whether it runs elevated, which counters need there: an unelevated terminal's are
+`denied`, fixed by running swole from an elevated one), and notes when `cargo swole` runs a `cargo-swole` without the capability a `swole` beside it holds.
 Each check is `available`, `denied` (a permission or setting grants it), `unsupported` (the
 hardware, the kernel, or a missing tool lacks it), or `indeterminate` (a probe it needs could not
 run), and each that is not available says what it would unlock and the commands that grant it:
@@ -720,7 +780,7 @@ test sandbox through the executable batches run through, whose confinement decid
 | `test_io_uring` | `test` | an io_uring inside the sandbox |
 
 `--json` prints the same as one object: `schema_version`, `executable` (`path`, `cap_perfmon`,
-and any `note`), the names of the checks not available under `degraded`, and `checks`, each with
+and on Windows `elevated`, and any `note`), the names of the checks not available under `degraded`, and `checks`, each with
 its `name`, `state`, `affects`, `detail`, `unlocks`, and `fix` commands. It exits 0 whatever is
 missing, and fails only when a probe itself errs.
 
@@ -766,6 +826,31 @@ sudo mount -o remount,gid=10,mode=0750 /sys/kernel/tracing   # now, for group 10
 # /etc/fstab, at boot:
 # tracefs  /sys/kernel/tracing  tracefs  gid=10,mode=0750  0 0
 ```
+
+On Windows, swole never asks for elevation: run it from an elevated terminal for counters. A token
+that Windows still refuses the session, as `runas /trustlevel` makes one elevated but stripped of
+Administrators, counts as unelevated, and its counters as denied. The
+elevated swole runs nothing itself. It relaunches itself under a restricted token, which runs
+everything: Cargo, build scripts, and benchmarks. What the split promises:
+
+- The run's token is unelevated: Administrators for denying alone, every privilege but change
+  notify dropped, medium integrity, and the account as the owner and, beside SYSTEM, the grantee
+  of what it creates. Windows starts no ETW session for it.
+- It holds no handle or path into the elevated process, which only starts and stops the sessions
+  it asks for over a pair of anonymous pipes, which nothing the run starts inherits, and accepts
+  nothing but probe, start, stop, and abort. It counts only a process the run started, which runs
+  as the same user, unelevated, at most medium integrity.
+- The elevated process's files are out of the run's reach. Each trace stays in its own scratch
+  directory under the Windows `Temp`, which only administrators may open and whose owner may not
+  re-ACL, and only the counts cross back.
+
+It promises no more. The run shares the terminal's console: it sees its output and can read input
+typed while it runs, though Windows refuses it writing input there. It shares the account's
+profile. And any process of the account can hold up a host's swoles through the session's name or
+its `Global\swole-etw-session` mutex. The session is named `swole`, and a host's swoles take turns at it. Interrupted from
+its console, swole stops the session, as it does once its unelevated run exits however it ended.
+One killed otherwise mid-count leaves it running, writing at most 4 GiB, which the next run fails
+on, naming it: `logman stop swole -ets` stops it.
 
 glibc starts a program that holds a capability in its secure mode, which drops `LD_LIBRARY_PATH`,
 `GLIBC_TUNABLES`, and the loader's other variables from its environment, so a granted swole and
@@ -852,6 +937,29 @@ and launches each base benchmark from its package directory, then measures both 
 library discovery cannot be verified, or validation or launch fails, it logs the reason and builds
 the base normally.
 **Only point `--base-builds` at trusted build artifacts. Swole executes binaries from the directory.**
+
+### Shards
+
+A suite too slow for one runner splits across `n` with `swole bench <base> --shard <i>/<n>
+--report ../shard-<i>.json` on each, `i` from 1, `n` no more than the suite's benchmarks: shard `i` times both sides of every `n`th benchmark
+of the sorted selection from the `i`th, so each parameterized family spreads across the runners.
+Every shard builds and lists the whole suite and judges its slice as one run of it would: its
+fewest pairs, its [floors'](#timing-floors) keys, and its significance all take the whole suite's
+compared count, never the slice's. Each shard's `--report` adds `shard` (`index`, `total`,
+`suite_compared`, `suite_names_hash`, a digest of the suite's names and the sides each is on, and
+`cargo_args_hash`, a digest of the cargo bench args),
+`head_tree`, the Git tree of the working tree it built (the clean commit's with `--save-builds`),
+every file Git would add included, so write each report outside the checkout or to an ignored
+path, and each benchmark's exact times and pair
+ratios under `shard`.
+
+`swole bench --merge ../shard-*.json --report ../merged.json` then prints the suite's table and writes
+its report, as one run's `--report` reads, keeping `head_tree`. It fails unless the reports are
+shards `1` to `n` of one suite, each once, of one base, one working tree, and one fingerprint on
+each side, built with the same cargo bench args, and together hold every benchmark of the suite
+once. It judges every pair again at the significance all the shards' pairs split, as one run's
+last pass does, failing on a change it flags whose profile a shard could not take. Run every shard on one
+class of host: their floors are each runner's own, never pooled.
 
 ### Timing floors
 
@@ -1051,6 +1159,10 @@ another thread would have its
 threads serialized on one CPU, so it keeps those cores until it is counted, and the run says so;
 its counter passes run there too, and count every thread, as above. One whose threads start only
 later is timed and counted again on them.
+
+Windows leases no core: on a hybrid host, every pass, timed, counted, or counting allocations,
+runs on the performance cores, as its counts do, elevated or not, on whichever of them Windows
+schedules; on a host with one kind of core, anywhere.
 
 The lease keeps other `swole bench` runs off the core, not the host's other processes, which
 the run says unless the kernel excludes the CPU from scheduler load balancing (`isolcpus`, listed in
