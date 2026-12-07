@@ -114,7 +114,7 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 			.map(String::as_str)
 			.collect();
 		if !vanished.is_empty() {
-			return Err(crate::vanished(&vanished, &counter.hidden_cpu_features()));
+			return Err(counter.vanished(&vanished));
 		}
 		missing(wanted, |name| {
 			before.counts.contains_key(name) || after.counts.contains_key(name)

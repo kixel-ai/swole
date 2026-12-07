@@ -5018,6 +5018,42 @@ fn low_mappings() -> u8 {
 	}
 }
 
+#[swole::bench]
+fn short_loop_branches() {
+	let mut result: u32;
+	// SAFETY: the loop only changes its declared outputs and flags.
+	unsafe {
+		std::arch::asm!(
+			"xor eax, eax", "mov ecx, 3", "2:", "lea eax, [eax + 1]", "loope 2b",
+			"mov ecx, 4", "test ecx, ecx", "3:", "lea eax, [eax + 1]", "loopne 3b",
+			out("eax") result, out("ecx") _, options(nomem, nostack),
+		);
+	}
+	assert_eq!(result, 7);
+}
+
+#[swole::bench]
+fn absolute_sleep() {
+	use std::time::{Duration, SystemTime, UNIX_EPOCH};
+	unsafe extern "C" {
+		fn clock_nanosleep(clock: i32, flags: i32, deadline: *const [i64; 2], remain: *mut [i64; 2]) -> i32;
+	}
+	let clock = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+	let now = clock();
+	let deadline = now + Duration::from_secs(2);
+	let sleep = |deadline: Duration| {
+		let ts = [deadline.as_secs() as i64, deadline.subsec_nanos() as i64];
+		// SAFETY: ts is an initialized Linux x86-64 timespec. Absolute sleep ignores remain.
+		let result = unsafe { clock_nanosleep(0, 1, &ts, std::ptr::null_mut()) };
+		assert_eq!(result, 0);
+	};
+	sleep(deadline);
+	let later = clock();
+	assert_eq!(later - deadline, Duration::from_micros(1));
+	sleep(now);
+	assert_eq!(clock() - later, Duration::from_micros(1));
+}
+
 fn main() { swole::main(); }
 "#,
 	)
@@ -5114,8 +5150,10 @@ fn main() { swole::main(); }
 	}
 	assert_eq!(first["head"]["retained_bytes"]["value"], -10);
 	assert_ne!(first["env"], success(true, true, "longer")["env"]);
-	let (err, row) = run("low_mappings", true, true, "abc");
-	assert!(row.is_some(), "{err}");
+	for name in ["low_mappings", "short_loop_branches", "absolute_sleep"] {
+		let (err, row) = run(name, true, true, "abc");
+		assert!(row.is_some(), "{err}");
+	}
 
 	for (name, expected) in [
 		("getenv", "its measured call read the environment variable SIM_UNPINNED"),
@@ -5129,6 +5167,69 @@ fn main() { swole::main(); }
 		let (err, row) = run(name, true, true, "abc");
 		assert!(row.is_none() && err.contains(expected), "{err}");
 	}
+}
+
+#[test]
+fn swolesim_reports_a_bypassed_allocator() {
+	let dir = scratch("swolesim-bypass");
+	let path = dir.join("report.json");
+	let out = target("bypass", &["sim", "--report", path.to_str().unwrap()])
+		.env("SWOLE_SIM_BACKEND", "swolesim")
+		.output()
+		.unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert!(err.contains("never reaches SwoleSim's libc hooks"), "{err}");
+	let report: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+	let head = &report["benchmarks"]["crates/swole/benches/bypass.rs::bumped"]["head"];
+	assert!(
+		head["instructions"].is_object() && head.get("alloc_count").is_none(),
+		"{head}"
+	);
+}
+
+#[test]
+fn swolesim_identifies_libc_without_a_harness_record() {
+	let dir = scratch("swolesim-codspeed");
+	package(&dir, "fixture", "main", &[]);
+	let repo = dir.join("fixture");
+	let manifest = repo.join("Cargo.toml");
+	let text = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(manifest, text + "\n[workspace]\n").unwrap();
+	std::fs::write(repo.join("benches/callgrind.rs"), include_str!("common/callgrind.rs")).unwrap();
+	std::fs::write(
+		repo.join("benches/main.rs"),
+		r#"mod callgrind;
+use callgrind::*;
+
+fn main() {
+	if std::env::var_os("CODSPEED_ISOLATED_BENCHMARK").is_none() {
+		println!("Harness: codspeed-fixture v1.0.0\nChecked: benches/main.rs::fixture");
+		return;
+	}
+	request(ZERO_STATS, 0);
+	request(START_INSTRUMENTATION, 0);
+	std::hint::black_box(3);
+	request(STOP_INSTRUMENTATION, 0);
+	request(DUMP_STATS_AT, c"benches/main.rs::fixture".as_ptr() as u64);
+}
+"#,
+	)
+	.unwrap();
+	let report = dir.join("report.json");
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.current_dir(&repo)
+		.args(["sim", "--no-cache", "--report"])
+		.arg(&report)
+		.args(["--", "--bench", "main"])
+		.env("SWOLE_SIM_BACKEND", "swolesim")
+		.env("CARGO_NET_OFFLINE", "true")
+		.env_remove("GITHUB_STEP_SUMMARY")
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+	assert!(report["benchmarks"]["benches/main.rs::fixture"]["head"]["instructions"].is_object());
 }
 
 #[test]
@@ -5167,18 +5268,19 @@ fn main() { swole::main(); }
 	let key = home.join("key");
 	std::fs::write(&key, [7; 32]).unwrap();
 	let report = home.join("report.json");
-	let run = |cache: &str, value: &str| {
+	let run = |cache: &str, target: &str, value: &str, extra: bool| {
 		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
 			.args(["sim", "--report"])
 			.arg(&report)
 			.args(["--", "--bench", "main"])
 			.current_dir(&repo)
-			.env("CARGO_TARGET_DIR", repo.join("target"))
+			.env("CARGO_TARGET_DIR", repo.join(target))
 			.env("CARGO_NET_OFFLINE", "true")
 			.env("XDG_CACHE_HOME", home.join(cache))
 			.env("SWOLE_SIM_BACKEND", "swolesim")
 			.env("SWOLE_SIM_ENV_KEY_FILE", &key)
 			.env("SWOLESIM_TEST_INPUT", value)
+			.envs(extra.then_some(("A_SWOLESIM_EXTRA", "1")))
 			.env("MBX_REMOTE_URL", &server.url)
 			.env("MBX_REMOTE_NAMESPACE", "fixture")
 			.env("MBX_REMOTE_TRUST_WRITES", "true")
@@ -5194,23 +5296,26 @@ fn main() { swole::main(); }
 		let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
 		(json["benchmarks"]["benches/main.rs::spin"].clone(), err)
 	};
-	let (cold, err) = run("cold", "first");
+	let (cold, err) = run("cold", "target", "first", false);
 	assert_eq!(
 		server.state.lock().unwrap().results("swole sim"),
 		1,
 		"{err}\n{}",
 		cold["files"],
 	);
-	let (replayed, err) = run("warm", "first");
+	let (replayed, err) = run("warm", "target-at-another-path", "first", false);
 	assert!(err.contains("[reused] benches/main.rs::spin"), "{err}");
 	assert_eq!(cold["head"], replayed["head"]);
 	assert_eq!(cold["functions"], replayed["functions"]);
 	assert_eq!(cold["env"], replayed["env"]);
-	let (changed_env, err) = run("changed-env", "longer-value");
+	let (changed_layout, err) = run("changed-layout", "target", "first", true);
+	assert!(!err.contains("[reused]"), "{err}");
+	assert_ne!(cold["env"], changed_layout["env"]);
+	let (changed_env, err) = run("changed-env", "target", "longer-value", false);
 	assert!(!err.contains("[reused]"), "{err}");
 	assert_ne!(cold["head"], changed_env["head"]);
 	std::fs::write(&data, [31]).unwrap();
-	let (changed_file, err) = run("changed-file", "first");
+	let (changed_file, err) = run("changed-file", "target", "first", false);
 	assert!(!err.contains("[reused]"), "{err}");
 	assert_ne!(cold["head"], changed_file["head"]);
 }

@@ -28,6 +28,7 @@ struct Lookup {
 pub struct Observations {
 	pub hooks: BTreeMap<u64, EnvCall>,
 	pub libraries: BTreeMap<PathBuf, String>,
+	pub libc: Option<String>,
 	pub enumerated: bool,
 	pub metadata: BTreeSet<String>,
 	pub cache_partial: bool,
@@ -136,6 +137,25 @@ impl Observations {
 				"loaded object {} changed while running",
 				name.display()
 			);
+		}
+		if name.file_name().is_some_and(|file| {
+			let file = file.as_bytes();
+			file.starts_with(b"libc.so") || file.starts_with(b"ld-musl-")
+		}) {
+			let id = descriptor
+				.to_str()
+				.and_then(super::symbols::map)
+				.and_then(|data| object::File::parse(data).ok())
+				.and_then(|elf| elf.build_id().ok().flatten())
+				.unwrap_or_else(|| panic!("loaded libc {} has no ELF build ID", name.display()));
+			let mut identity = String::from("build-id ");
+			use std::fmt::Write as _;
+			for byte in id {
+				write!(identity, "{byte:02x}").unwrap();
+			}
+			if let Some(previous) = self.libc.replace(identity.clone()) {
+				assert_eq!(previous, identity, "multiple guest libc identities");
+			}
 		}
 	}
 

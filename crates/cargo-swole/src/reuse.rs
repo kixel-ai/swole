@@ -469,11 +469,22 @@ impl Reuse {
 			set.field(value.as_encoded_bytes());
 		}
 		parts.insert("harness, Cargo, and CodSpeed variables".to_owned(), set.finish());
+		let translated = self.mode == "sim" && self.launcher.is_none();
+		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		if translated {
+			parts.insert(
+				"environment layout".to_owned(),
+				crate::swolesim::launch_layout(env.keys().map(OsString::as_os_str)),
+			);
+		}
 		// A directory for each working directory, so a record of a checkout that is gone goes with it.
 		let place = self.dir.join(digest(cwd.as_os_str().as_encoded_bytes()));
 		let record = |slot: &str| {
 			let mut which = Digest::new();
 			which.field(self.mode.as_bytes());
+			if translated {
+				which.field(b"swolesim");
+			}
 			which.field(slot.as_bytes());
 			which.field(program.as_os_str().as_encoded_bytes());
 			which.field(cwd.as_os_str().as_encoded_bytes());
@@ -997,7 +1008,7 @@ pub(crate) enum PortableFile {
 	Missing,
 	Size,
 	Contents,
-	Snapshot,
+	LoaderStat,
 }
 
 impl Entry {
@@ -1131,6 +1142,14 @@ impl Entry {
 			}
 			_ => None,
 		}
+	}
+
+	/// Whether the loader stat follows the path to a file or a directory.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	pub(crate) fn loader_stat(&self) -> bool {
+		self.errno == 0
+			&& matches!(self.call.as_str(), "stat" | "fstat" | "fstatat")
+			&& matches!(self.flags, 0 | AT_EMPTY_PATH)
 	}
 
 	/// Replay the leaf of Rust's cgroup v2 quota walk in the current scope. The other files

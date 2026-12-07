@@ -154,7 +154,15 @@ pub fn load(exe: &str, argv: &[CString], envp: &[CString], aux: Auxv, mem: &mut 
 		.iter()
 		.find(|p| p.kind == 6)
 		.map(|p| base + p.vaddr)
-		.unwrap_or(base + u64_at(elf.data, 32));
+		.or_else(|| {
+			let off = u64_at(elf.data, 32);
+			let len = u16_at(elf.data, 54) * u16_at(elf.data, 56);
+			phdrs.iter().filter(|p| p.kind == 1).find_map(|p| {
+				let delta = off.checked_sub(p.off)?;
+				(delta.checked_add(len)? <= p.filesz).then_some(base + p.vaddr + delta)
+			})
+		})
+		.unwrap_or_else(|| panic!("{} does not map its ELF program headers", elf.path));
 
 	let interpreter_path = elf.interp();
 	let (interp_base, start, interpreter) = match &interpreter_path {

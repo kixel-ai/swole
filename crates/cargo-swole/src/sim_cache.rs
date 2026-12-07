@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -43,6 +44,8 @@ struct Target {
 	libraries: BTreeMap<String, Option<String>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	loader_settings: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	launch_layout: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -412,6 +415,9 @@ impl Cache {
 		if let Some(settings) = &target.loader_settings {
 			vars["loader_settings"] = Value::from(settings.clone());
 		}
+		if let Some(layout) = &target.launch_layout {
+			vars["launch_layout"] = Value::from(layout.clone());
+		}
 		Key::new(
 			"swole sim",
 			&[name.to_owned()],
@@ -426,13 +432,29 @@ impl Cache {
 		}
 		// The worker records and verifies actual loaded objects alongside the other
 		// setup inputs. Its result may only replay with the same guest libc.
+		let env = crate::launched(&job.command);
 		let mut loader_settings = blake3::Hasher::new();
-		for (name, value) in crate::launched(&job.command) {
+		for (name, value) in &env {
 			let name = name.as_encoded_bytes();
 			if crate::swolesim::loader_variable(name) {
 				loader_settings.update(name);
 				loader_settings.update(b"\0");
-				loader_settings.update(value.as_encoded_bytes());
+				if name == crate::LIBRARY_PATH.as_bytes() {
+					let paths = value.as_bytes();
+					let separator = |byte: &u8| matches!(byte, b':' | b';');
+					let mut separators = paths.iter().filter(|byte| separator(byte));
+					for raw in paths.split(separator) {
+						let path = Path::new(OsStr::from_bytes(raw));
+						// Only launch aliases have a length independent of the checkout.
+						let owned = crate::Launch::links_library_path(path, &job.owned);
+						let portable = if owned { self.roots.relative(path) } else { None };
+						loader_settings.update(if owned { b"link\0" } else { b"path\0" });
+						loader_settings.update(portable.as_deref().map_or(raw, str::as_bytes));
+						loader_settings.update(&[separators.next().copied().unwrap_or(0)]);
+					}
+				} else {
+					loader_settings.update(value.as_encoded_bytes());
+				}
 				loader_settings.update(b"\0");
 			}
 		}
@@ -444,6 +466,7 @@ impl Cache {
 			libc_path: PathBuf::new(),
 			libraries: BTreeMap::new(),
 			loader_settings: Some(loader_settings.finalize().to_hex().to_string()),
+			launch_layout: Some(crate::swolesim::launch_layout(env.keys().map(OsString::as_os_str))),
 		})
 	}
 
@@ -502,6 +525,7 @@ impl Cache {
 			libc_path,
 			libraries,
 			loader_settings: None,
+			launch_layout: None,
 		})
 	}
 
@@ -768,6 +792,7 @@ impl Cache {
 			});
 		}
 		let sizing = (!found.inputs.stat_callers.is_empty()).then(|| Sizing::load(program));
+		let mut loader_objects = BTreeMap::new();
 		for line in &found.inputs.files {
 			let entry = Entry::parse(line)?;
 			let path = Path::new(&entry.path);
@@ -782,9 +807,10 @@ impl Cache {
 							.all(|caller| caller.as_deref().is_some_and(|caller| sizing.proves(&entry, caller)))
 				})
 			});
-			let kind = entry
-				.portable(has_proof)
-				.or_else(|| self.probe.valgrind_dir().is_none().then_some(PortableFile::Snapshot))?;
+			let kind = entry.portable(has_proof).or_else(|| {
+				// A successful stat outside the loader makes the SwoleSim trace partial.
+				(self.probe.valgrind_dir().is_none() && entry.loader_stat()).then_some(PortableFile::LoaderStat)
+			})?;
 			let resolved = if kind == PortableFile::Contents {
 				let mut paths = found.inputs.opened.get(line)?.iter().map(Opened::portable);
 				let path = paths.next()??;
@@ -803,7 +829,21 @@ impl Cache {
 				kind,
 				resolved,
 			};
-			let seen = input.current(&self.roots)?;
+			let seen = if kind == PortableFile::LoaderStat {
+				let (resolved, digest) = loader_stat(&self.roots, path)?;
+				// The loader compares regular-file identities to deduplicate objects. With
+				// distinct digests, different canonical paths cannot alias the same inode.
+				if let Some(digest) = &digest
+					&& loader_objects
+						.insert(digest.clone(), resolved.clone())
+						.is_some_and(|was| was != resolved)
+				{
+					return None;
+				}
+				serde_json::to_string(&(resolved, digest)).ok()?
+			} else {
+				input.current(&self.roots)?
+			};
 			if kind == PortableFile::Contents
 				&& found
 					.inputs
@@ -970,9 +1010,9 @@ impl FileInput {
 		let mut entry = Entry::parse(&self.line)?;
 		let path = roots.absolute(&entry.path)?;
 		match self.kind {
-			PortableFile::Snapshot => {
-				entry.path = path.to_str()?.to_owned();
-				entry.observe(None).ok()
+			PortableFile::LoaderStat => {
+				let (resolved, digest) = loader_stat(roots, &path)?;
+				serde_json::to_string(&(resolved, digest)).ok()
 			}
 			PortableFile::Missing => {
 				entry.path = path.to_str()?.to_owned();
@@ -1007,6 +1047,26 @@ impl FileInput {
 		trace.files.insert(line);
 		Some(())
 	}
+}
+
+/// Loader metadata is portable when it identifies a regular object or a search directory.
+fn loader_stat(roots: &Roots, path: &Path) -> Option<(String, Option<String>)> {
+	let resolved = path.canonicalize().ok()?;
+	if pseudo(&resolved) {
+		return None;
+	}
+	let meta = resolved.metadata().ok()?;
+	let digest = if meta.is_file() {
+		Some(hash_file(&resolved)?)
+	} else if meta.is_dir() {
+		None
+	} else {
+		return None;
+	};
+	Some((
+		roots.relative(&resolved).unwrap_or(resolved.to_str()?.to_owned()),
+		digest,
+	))
 }
 
 /// Overrides can select drivers and files outside the default toolchain closure.

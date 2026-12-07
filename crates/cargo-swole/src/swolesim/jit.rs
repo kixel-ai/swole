@@ -623,6 +623,8 @@ impl Jit {
 			e.store(slot::S0, RCX);
 			if matches!(m.base(), Register::RIP | Register::EIP) {
 				e.ins(Instruction::with2(Code::Mov_r64_imm64, Register::RCX, i.ip_rel_memory_address()).unwrap());
+			} else if m.base() == Register::None && m.index() == Register::None {
+				e.ins(Instruction::with2(Code::Mov_r64_imm64, Register::RCX, m.displacement()).unwrap());
 			} else {
 				let mut op = MemoryOperand::with_base_index_scale_displ_size(
 					m.base(),
@@ -691,7 +693,7 @@ impl Jit {
 				let fall = i.next_ip();
 				// The rel32 that reaches the taken path, patched once the fall-through path is out.
 				let (patch, patch_end);
-				if matches!(i.condition_code(), ConditionCode::None) {
+				if i.code().is_loopcc() || matches!(i.condition_code(), ConditionCode::None) {
 					// jrcxz/jecxz/loop*: rel8 only, so hop to a jmp rel32 just past a short jmp.
 					let mut j = *i;
 					j.set_near_branch64(e.ip() + i.len() as u64 + 2);

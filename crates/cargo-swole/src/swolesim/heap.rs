@@ -62,6 +62,11 @@ pub struct Heap {
 }
 
 impl Heap {
+	/// Checks whether a live Rust allocation was served by a hooked allocator.
+	pub fn contains(&self, ptr: u64) -> bool {
+		self.live_map.contains_key(&ptr)
+	}
+
 	/// Registers the allocator of the libc at `path`, mapped at `base`.
 	pub fn note_map(&mut self, path: &str, base: u64) {
 		if !path.rsplit('/').next().is_some_and(|n| n.starts_with("libc.so")) {

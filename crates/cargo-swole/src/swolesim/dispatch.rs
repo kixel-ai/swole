@@ -28,6 +28,8 @@ pub struct Dbt {
 	pub mode: usize,
 	pub cpuid: Cpuid,
 	pub exe: String,
+	pub dynamic: bool,
+	allocator_reaches: Option<bool>,
 	file_fds: HashSet<i32>,
 	virtual_fds: HashMap<i32, VirtualFile>,
 	out: Option<std::path::PathBuf>,
@@ -67,6 +69,8 @@ impl Dbt {
 			mode: 0,
 			cpuid,
 			exe: String::new(),
+			dynamic: false,
+			allocator_reaches: None,
 			file_fds: HashSet::new(),
 			virtual_fds: HashMap::new(),
 			out,
@@ -221,6 +225,11 @@ impl Dbt {
 					enumerated: self.observe.enumerated,
 					metadata,
 					cache_partial: self.observe.cache_partial,
+					allocator_reaches: self.allocator_reaches,
+					libc: self.observe.libc.take().unwrap_or_else(|| {
+						assert!(!self.dynamic, "cannot identify the guest's dynamically linked libc");
+						"static".to_owned()
+					}),
 				},
 			)
 			.expect("cannot write SwoleSim result");
@@ -403,6 +412,7 @@ fn client(d: &mut Dbt, s: &mut State, next: u64) {
 		0x5357_0001 => d.heap.setup(),
 		0x5357_0002 => d.heap.sampler(args[1] as i64),
 		0x5357_0003 => s.gpr[reg::RDX] = 1,
+		0x5357_0004 => d.allocator_reaches = Some(d.heap.contains(args[1])),
 		x if x == CT + 1 => {
 			d.drain(s);
 			d.sim.zero();
@@ -562,10 +572,25 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 			t as i64
 		}
 		libc::SYS_clock_nanosleep | libc::SYS_nanosleep => {
-			let ts = if nr as i64 == libc::SYS_nanosleep { a[0] } else { a[2] };
+			let (ts, absolute) = if nr as i64 == libc::SYS_nanosleep {
+				(a[0], false)
+			} else {
+				assert!(matches!(a[1], 0 | 1), "unsupported clock_nanosleep flags {}", a[1]);
+				(a[2], a[1] == libc::TIMER_ABSTIME as u64)
+			};
 			// SAFETY: the guest's timespec.
-			let [sec, ns] = unsafe { *(ts as *const [u64; 2]) };
-			d.clock += sec * 1_000_000_000 + ns;
+			let [sec, ns] = unsafe { (ts as *const [u64; 2]).read_unaligned() };
+			let Some(nanos) = sec.checked_mul(1_000_000_000).and_then(|sec| sec.checked_add(ns)) else {
+				return -(libc::EINVAL as i64);
+			};
+			if ns >= 1_000_000_000 {
+				return -(libc::EINVAL as i64);
+			}
+			d.clock = if absolute {
+				d.clock.max(nanos)
+			} else {
+				d.clock.checked_add(nanos).expect("guest clock overflow")
+			};
 			0
 		}
 		libc::SYS_sched_getaffinity => {

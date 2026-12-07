@@ -173,7 +173,7 @@ options:
 pub fn main() -> ExitCode {
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(swolesim::WORKER)) {
-		return match perf::drop_ambient().and_then(|()| swolesim::worker()) {
+		return match swolesim::worker() {
 			Ok(()) => ExitCode::SUCCESS,
 			Err(err) => {
 				eprintln!("swole: {err}");
@@ -708,14 +708,7 @@ impl Launch {
 		let mut separators = bytes.iter().filter(|byte| matches!(byte, b':' | b';'));
 		for (i, raw) in entries.into_iter().enumerate() {
 			let entry = Path::new(OsStr::from_bytes(raw));
-			// An entry may reach the build through a link, or a `..` past one.
-			let real = entry.canonicalize().ok();
-			let ours = entry.is_absolute()
-				&& !raw.contains(&b'$')
-				&& owned
-					.keys()
-					.any(|root| entry.starts_with(root) || real.as_ref().is_some_and(|real| real.starts_with(root)));
-			if ours {
+			if Self::links_library_path(entry, owned) {
 				if !links.exists() {
 					std::fs::DirBuilder::new()
 						.mode(0o700)
@@ -733,6 +726,18 @@ impl Launch {
 			linked.extend(separators.next());
 		}
 		Ok(OsString::from_vec(linked))
+	}
+
+	#[cfg(unix)]
+	fn links_library_path(entry: &Path, owned: &BTreeMap<PathBuf, String>) -> bool {
+		if !entry.is_absolute() || entry.as_os_str().as_encoded_bytes().contains(&b'$') {
+			return false;
+		}
+		// An entry may reach the build through a link, or a `..` past one.
+		let real = entry.canonicalize().ok();
+		owned
+			.keys()
+			.any(|root| entry.starts_with(root) || real.as_ref().is_some_and(|real| real.starts_with(root)))
 	}
 
 	/// The loader's search path the launch set, when it set one, as a trace hashes a read of it,
@@ -1258,12 +1263,19 @@ impl Counter {
 		}
 	}
 
-	/// The CPU features this host has and the CPU a count sees lacks: Valgrind's hidden ones under
-	/// `sim`, none natively.
+	/// The CPU features Valgrind hides from a benchmark.
 	pub(crate) fn hidden_cpu_features(&self) -> Vec<&'static str> {
 		match &self.kind {
-			CounterKind::Sim(fingerprint) => fingerprint.hidden_cpu_features(),
-			CounterKind::Perf { .. } => Vec::new(),
+			CounterKind::Sim(fingerprint) if fingerprint.valgrind_dir().is_some() => fingerprint.hidden_cpu_features(),
+			_ => Vec::new(),
+		}
+	}
+
+	fn vanished(&self, names: &[&str]) -> String {
+		if matches!(&self.kind, CounterKind::Sim(probe) if probe.valgrind_dir().is_none()) {
+			format!("{} listed natively, absent under SwoleSim", names.join(", "))
+		} else {
+			vanished(names, &self.hidden_cpu_features())
 		}
 	}
 
@@ -1549,13 +1561,13 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 pub(crate) struct Prepared {
 	pub(crate) dir: PathBuf,
 	pub(crate) jobs: Vec<Job>,
-	/// The benchmarks the host lists and Valgrind does not, which `sim` skips.
+	/// The benchmarks the host lists and the `sim` backend does not.
 	pub(crate) skipped: BTreeSet<String>,
 }
 
 /// The jobs of the benchmarks in `dir`: builds them and lists what each runs, for
 /// [`measure_jobs`] to count as often as it is asked, without building or listing them again.
-/// Under `sim`, a harness target lists under Valgrind too, and its jobs are what Valgrind lists.
+/// Under `sim`, a harness target lists under the selected simulator too.
 pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Result<Prepared, String> {
 	// Absolute, since each job runs in a directory of its own choosing.
 	let dir = dir
@@ -1675,7 +1687,7 @@ fn measure_jobs_with(
 		)?;
 	}
 	let mut jobs: Vec<&Job> = jobs.iter().collect();
-	// A benchmark Valgrind lists none of is skipped, said so; one --benchmarks names fails the run
+	// A benchmark the simulator cannot list is skipped; one --benchmarks names fails the run
 	// unless --allow-missing.
 	let skipped: BTreeSet<String> = skipped
 		.iter()
@@ -1684,7 +1696,7 @@ fn measure_jobs_with(
 		.collect();
 	if !skipped.is_empty() {
 		let names: Vec<&str> = skipped.iter().map(String::as_str).collect();
-		let why = vanished(&names, &counter.hidden_cpu_features());
+		let why = counter.vanished(&names);
 		if options.benchmarks.is_none() || options.allow_missing {
 			eprintln!("swole: warning: skipped {why}");
 		} else if strict {

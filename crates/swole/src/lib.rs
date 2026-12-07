@@ -303,6 +303,11 @@ fn run() -> Result<(), String> {
 	}
 	// Whether the program's allocations reach the interposer, found once, before any case.
 	let reaches = heap.as_ref().map(Hooks::reaches);
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	if swolesim() {
+		let probe = std::hint::black_box(Box::new(0u8));
+		valgrind::request(valgrind::SWOLE_HEAP_PROBE, std::ptr::from_ref(&*probe).addr());
+	}
 	if warm.is_some() && counters.is_none() {
 		return Err(format!(
 			"{ITERATIONS} counts with perf counters, which {COUNTERS} has swole open"
@@ -369,9 +374,7 @@ fn run() -> Result<(), String> {
 			};
 			writeln!(out, "{line}").map_err(|e| format!("cannot write to stdout: {e}"))
 		};
-		if (counting || swolesim())
-			&& let Some(libc) = libc()?
-		{
+		if counting && let Some(libc) = libc()? {
 			record(format_args!("{LIBC}{libc}"))?;
 		}
 		if watch.threaded == Some(true) {
@@ -1622,6 +1625,8 @@ mod valgrind {
 	pub const SWOLE_SAMPLER: usize = 0x5357_0002;
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	pub const SWOLE_SIM: usize = 0x5357_0003;
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	pub const SWOLE_HEAP_PROBE: usize = 0x5357_0004;
 
 	/// A client request: Valgrind's magic preamble, a no-op on the CPU, then the request,
 	/// which Valgrind reads from `args`.

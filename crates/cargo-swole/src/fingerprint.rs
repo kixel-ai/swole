@@ -86,10 +86,15 @@ impl Fingerprint {
 			Some(value) if value == "swolesim" => {
 				#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 				{
+					let libc = libc()?.ok_or("cannot identify the worker's libc")?;
+					let libc = libc
+						.split_once(" (build-id ")
+						.and_then(|(_, id)| id.strip_suffix(')'))
+						.map_or_else(|| libc.clone(), |id| format!("build-id {id}"));
 					Ok(Self {
 						arch: std::env::consts::ARCH,
 						backend: Backend::SwoleSim,
-						libc: libc()?.ok_or("cannot identify the worker's libc")?,
+						libc,
 						tunables: std::env::var("GLIBC_TUNABLES").ok(),
 						cpu: crate::swolesim::cpu(),
 						host_cpu: cpu(),

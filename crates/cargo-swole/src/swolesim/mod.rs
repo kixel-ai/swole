@@ -11,7 +11,7 @@ mod state;
 mod symbols;
 
 use std::collections::BTreeSet;
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::io::Read as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
@@ -31,6 +31,16 @@ pub(crate) fn loader_variable(name: &[u8]) -> bool {
 	name == b"GLIBC_TUNABLES"
 		|| name.starts_with(b"MALLOC_")
 		|| (name.starts_with(b"LD_") && !matches!(name, b"LD_FOR_BUILD" | b"LD_FOR_HOST" | b"LD_FOR_TARGET"))
+}
+
+/// Names determine the slots of later environment strings, even if setup ignores their values.
+pub(crate) fn launch_layout<'a>(names: impl IntoIterator<Item = &'a OsStr>) -> String {
+	let mut hash = blake3::Hasher::new();
+	for name in names {
+		hash.update(name.as_bytes());
+		hash.update(b"\0");
+	}
+	hash.finalize().to_hex().to_string()
 }
 
 // These leaves describe the core, so they can vary within one host.
@@ -116,6 +126,8 @@ struct Report {
 	enumerated: bool,
 	metadata: BTreeSet<String>,
 	cache_partial: bool,
+	allocator_reaches: Option<bool>,
+	libc: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -177,6 +189,24 @@ fn run(command: &Command, result: Option<&Path>, cpu: usize, policy: &str) -> Re
 }
 
 pub(crate) fn worker() -> Result<(), String> {
+	#[repr(C)]
+	struct CapHeader {
+		version: u32,
+		pid: i32,
+	}
+	let header = CapHeader {
+		version: 0x2008_0522,
+		pid: 0,
+	};
+	let data = [[0u32; 3]; 2];
+	// SAFETY: Linux capability ABI v3 takes two effective/permitted/inheritable triplets.
+	// The worker may have been invoked directly from a file-capability-bearing binary.
+	if unsafe { libc::syscall(libc::SYS_capset, &raw const header, data.as_ptr()) } != 0 {
+		return Err(format!(
+			"cannot clear SwoleSim worker capabilities: {}",
+			std::io::Error::last_os_error()
+		));
+	}
 	std::panic::set_hook(Box::new(|err| {
 		eprintln!("swole: SwoleSim {err}");
 		// SAFETY: an error in translated code must never unwind across the context switch.
@@ -216,6 +246,7 @@ pub(crate) fn worker() -> Result<(), String> {
 	let mut d = Dbt::new(cpuid, result, code.as_ptr() as u64);
 	let loaded = loader::load(program, &argv, &envp, aux, &mut d.mem);
 	d.exe = loaded.exe;
+	d.dynamic = loaded.interpreter_path.is_some();
 	d.observe = observe::Observations::new(&envp, loaded.environ, loaded.interpreter);
 	if let Some(path) = loaded.interpreter_path {
 		d.observe.library(Path::new(&path), Path::new(&path));
@@ -246,6 +277,7 @@ pub(crate) fn count(job: &crate::Job, dir: &Path, cpu: usize, policy: &str) -> c
 	let result = dir.join("counts.jsonl");
 	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	let mut command = job.command();
+	let layout = launch_layout(crate::launched(&command).keys().map(|name| name.as_os_str()));
 	command
 		.env_remove("SWOLE_SIM_BACKEND")
 		.env_remove(crate::perf::COUNTERS)
@@ -265,8 +297,10 @@ pub(crate) fn count(job: &crate::Job, dir: &Path, cpu: usize, policy: &str) -> c
 		evidence,
 		libraries,
 		enumerated,
-		metadata,
+		mut metadata,
 		cache_partial,
+		allocator_reaches,
+		libc,
 	} = serde_json::from_reader(std::fs::File::open(&result).map_err(|e| e.to_string())?)
 		.map_err(|e| format!("cannot read {}: {e}", result.display()))?;
 	let [dump] = dumps.as_slice() else {
@@ -290,7 +324,15 @@ pub(crate) fn count(job: &crate::Job, dir: &Path, cpu: usize, policy: &str) -> c
 	if let Some(name) = recorded.keys().next() {
 		return Err(format!("{} recorded counts for unmeasured {name}", job.label));
 	}
-	let allocs = if job.watched() {
+	let allocs = if !job.watched() {
+		None
+	} else if !allocator_reaches.ok_or_else(|| format!("{}: harness did not probe its global allocator", job.label))? {
+		eprintln!(
+			"swole: {}'s global allocator never reaches SwoleSim's libc hooks",
+			job.label
+		);
+		Some(crate::heap::Allocs::Bypassed)
+	} else {
 		let setup = dump
 			.heap
 			.setup
@@ -310,8 +352,6 @@ pub(crate) fn count(job: &crate::Job, dir: &Path, cpu: usize, policy: &str) -> c
 			measures,
 			profile: None,
 		})
-	} else {
-		None
 	};
 	let functions = dump
 		.functions
@@ -326,11 +366,8 @@ pub(crate) fn count(job: &crate::Job, dir: &Path, cpu: usize, policy: &str) -> c
 			)
 		})
 		.collect();
-	let libc = stdout
-		.lines()
-		.find_map(|line| line.strip_prefix(crate::perf::LIBC))
-		.map(crate::fingerprint::validate_libc_record)
-		.transpose()?;
+	let libc = Some(crate::fingerprint::validate_libc_record(&libc)?);
+	metadata.insert(layout);
 	let mut inputs = crate::inputs::Trace {
 		processes: 1,
 		libraries,
