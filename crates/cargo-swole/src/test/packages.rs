@@ -24,12 +24,12 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
-use super::cache::{Cache, Roots, observe, source, tree, variable};
+use super::cache::{Cache, Roots, observe, source, tree, unsettled, variable};
 use crate::inputs::{Artifact, ArtifactDirs, build_script_output};
 use crate::task_cache::{Input, Key};
 
 /// Names the scheme the keys and results below follow; a change to any of them changes it.
-pub(super) const SCHEMA: &str = "swole-test-pkg-v1";
+pub(super) const SCHEMA: &str = "swole-test-pkg-v2";
 
 /// What the workspace's task is named, among packages' manifest paths.
 const WORKSPACE: &str = "workspace";
@@ -351,8 +351,8 @@ pub(crate) struct Built {
 	artifacts: ArtifactDirs,
 	/// Each local package's manifest, by Cargo's package id.
 	local: BTreeMap<String, PathBuf>,
-	/// Each build script's `OUT_DIR`, by package id, with the variables it sets.
-	scripts: BTreeMap<String, (PathBuf, BTreeSet<String>)>,
+	/// Each package's build-script executions, keyed by `OUT_DIR`, with the variables each sets.
+	scripts: BTreeMap<String, BTreeMap<PathBuf, BTreeSet<String>>>,
 }
 
 impl Built {
@@ -387,7 +387,10 @@ impl Built {
 					.iter()
 					.filter_map(|pair| pair.get(0)?.as_str().map(str::to_owned))
 					.collect();
-				self.scripts.insert(id.to_owned(), (PathBuf::from(out), set));
+				self.scripts
+					.entry(id.to_owned())
+					.or_default()
+					.insert(PathBuf::from(out), set);
 			}
 			_ => {}
 		}
@@ -402,7 +405,7 @@ impl Built {
 		request: &Request,
 		environment: impl Fn(&str) -> Option<Input>,
 	) -> Result<Vec<Input>, String> {
-		for (out, _) in self.scripts.values() {
+		for out in self.scripts.values().flat_map(BTreeMap::keys) {
 			let (output, text) = build_script_output(out)?;
 			// A static archive selected by the script is invisible to the guest loader and
 			// rustc's dep-info. Cargo's actual executable still qualifies for per-row replay.
@@ -427,7 +430,22 @@ impl Built {
 	}
 }
 
-/// The paths a dep-info line names, its target's and its dependencies', with `\ ` for a space.
+impl Built {
+	/// Each build script's `OUT_DIR`, as Cargo reports it and as it resolves: a script can write
+	/// either spelling into a generated source, such as one that canonicalizes its `OUT_DIR`.
+	fn out_dirs(&self) -> Vec<PathBuf> {
+		let mut dirs: Vec<PathBuf> = self.scripts.values().flat_map(BTreeMap::keys).cloned().collect();
+		let resolved: Vec<PathBuf> = dirs.iter().map(|out| crate::cargo::resolve(out)).collect();
+		dirs.extend(resolved);
+		dirs.sort();
+		dirs.dedup();
+		dirs
+	}
+}
+
+/// The prerequisites a dep-info line names, with `\ ` for a space. Its targets are outputs Cargo
+/// wrote, in the target directory or beside it, and an empty rule repeats a prerequisite listed
+/// by the rule that names them.
 fn depinfo_paths(line: &str) -> Vec<String> {
 	let mut paths = Vec::new();
 	let mut current = String::new();
@@ -440,14 +458,11 @@ fn depinfo_paths(line: &str) -> Vec<String> {
 		}
 	}
 	paths.extend((!current.is_empty()).then_some(current));
-	// The target ends in the colon that splits it from its dependencies.
-	if let Some(first) = paths.first_mut()
-		&& let Some(target) = first.strip_suffix(':')
-	{
-		*first = target.to_owned();
+	// The last target ends in the colon that splits the targets from their prerequisites.
+	match paths.iter().position(|path| path.ends_with(':')) {
+		Some(colon) => paths.split_off(colon + 1),
+		None => Vec::new(),
 	}
-	paths.retain(|path| path != ":");
-	paths
 }
 
 /// Why a build's manifests are not recorded: something Cargo reruns on that they cannot key.
@@ -490,7 +505,7 @@ pub(super) fn record(
 		.packages
 		.values()
 		.chain([&workspace])
-		.find_map(|inputs| cache.unsettled(inputs, since))
+		.find_map(|inputs| unsettled(roots, inputs, since, false))
 	{
 		eprintln!(
 			"swole: the next run builds before replaying any pass, since {} changed while this one built",
@@ -632,16 +647,16 @@ fn inputs(
 		let dep = built.artifacts.copied_dep_info(id, output).map_err(Unkeyed)?;
 		deps.push((built.local[id].clone(), dep));
 	}
+	let outputs = built.out_dirs();
 	for (manifest, path) in &deps {
 		let Some(inputs) = packages.get_mut(manifest) else {
 			continue;
 		};
-		let set = built
+		let scripts = built
 			.local
 			.iter()
 			.find(|(_, local)| *local == manifest)
-			.and_then(|(id, _)| built.scripts.get(id))
-			.map(|(_, set)| set);
+			.and_then(|(id, _)| built.scripts.get(id));
 		let text =
 			std::fs::read_to_string(path).map_err(|e| Unkeyed(format!("cannot read {}: {e}", path.display())))?;
 		for line in text.lines() {
@@ -649,7 +664,7 @@ fn inputs(
 				let var = dep.split_once('=').map_or(dep, |(name, _)| name);
 				// Cargo sets `CARGO_*` and `OUT_DIR` for each unit, from what the request keys.
 				let cargo = var.starts_with("CARGO") || var == "OUT_DIR";
-				if !cargo && !set.is_some_and(|set| set.contains(var)) {
+				if !cargo && !scripts.is_some_and(|runs| runs.values().all(|set| set.contains(var))) {
 					inputs.insert(environment(var)?);
 				}
 				continue;
@@ -660,7 +675,9 @@ fn inputs(
 			for source in depinfo_paths(line) {
 				// rustc names a workspace's sources relative to its root, where Cargo runs it.
 				let source = root.join(source);
-				if roots.target().iter().any(|target| source.starts_with(target)) || pinned(&source) {
+				// The target directory can also hold sources. Only Cargo's reported OUT_DIRs
+				// hold generated files whose inputs the build scripts key instead.
+				if outputs.iter().any(|out| source.starts_with(out)) || pinned(&source) {
 					continue;
 				}
 				inputs.extend(file(&source));
@@ -670,7 +687,11 @@ fn inputs(
 	// What a dependency's script reruns on under the target directory, which each package's task
 	// keys, since the workspace's is found before the target directory is known.
 	let mut built_reruns = Vec::new();
-	for (id, (out, _)) in &built.scripts {
+	for (id, out) in built
+		.scripts
+		.iter()
+		.flat_map(|(id, runs)| runs.keys().map(move |out| (id, out)))
+	{
 		let (_, text) = build_script_output(out).map_err(Unkeyed)?;
 		let Some(manifest) = built.local.get(id) else {
 			// A dependency's script reruns on what it says, as a local one does, beside the sources
@@ -808,12 +829,12 @@ mod tests {
 	use crate::test::cache::current;
 
 	#[test]
-	fn reads_every_path_a_dep_info_line_names() {
+	fn reads_every_prerequisite_a_dep_info_line_names() {
 		assert_eq!(
-			depinfo_paths("/t/deps/a-1.d: src/lib.rs src/a\\ b.rs /abs/c.rs"),
-			["/t/deps/a-1.d", "src/lib.rs", "src/a b.rs", "/abs/c.rs"]
+			depinfo_paths("/t/deps/a-1.d /t/deps/liba-1.rlib: src/lib.rs src/a\\ b.rs /abs/c.rs"),
+			["src/lib.rs", "src/a b.rs", "/abs/c.rs"]
 		);
-		assert_eq!(depinfo_paths("src/lib.rs:"), ["src/lib.rs"]);
+		assert!(depinfo_paths("src/lib.rs:").is_empty());
 		assert!(depinfo_paths("").is_empty());
 	}
 
@@ -833,7 +854,9 @@ mod tests {
 		};
 		let output = root.join("output");
 		let mut built = Built::default();
-		built.scripts.insert("sdk".into(), (root.join("out"), BTreeSet::new()));
+		built
+			.scripts
+			.insert("sdk".into(), BTreeMap::from([(root.join("out"), BTreeSet::new())]));
 		for directives in [
 			"cargo::rustc-link-search=native=/opt/sdk/lib\ncargo::rustc-link-lib=static=codec\n",
 			"cargo:rustc-flags=-L /opt/sdk/lib -l static=codec\n",
@@ -842,6 +865,20 @@ mod tests {
 			let why = built.sim_inputs(&roots, &request, |_| None).unwrap_err();
 			assert!(why.contains("opaque arguments to the linker"), "{why}");
 		}
+	}
+
+	#[test]
+	fn names_an_out_dir_as_reported_and_as_resolved() {
+		let scratch = Scratch::create().unwrap();
+		let root = scratch.0.canonicalize().unwrap();
+		std::fs::create_dir_all(root.join("real/out")).unwrap();
+		std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+		let mut built = Built::default();
+		built
+			.scripts
+			.insert("dep".into(), BTreeMap::from([(root.join("link/out"), BTreeSet::new())]));
+		let dirs = built.out_dirs();
+		assert_eq!(dirs, [root.join("link/out"), root.join("real/out")]);
 	}
 
 	#[test]

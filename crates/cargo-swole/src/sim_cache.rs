@@ -22,7 +22,7 @@ use crate::test::cache::{Roots, current, unsettled};
 use crate::test::packages::{Built, Request};
 use crate::{Counter, Counts, Found, Job, Options, Prepared, Replay, cargo, inspect, preload};
 
-const INDEX: &str = "swole-sim-pkg-v3";
+const INDEX: &str = "swole-sim-pkg-v4";
 const BENCHMARK: &str = "swole-sim-bench-v2";
 const KEY_FILE: &str = "SWOLE_SIM_ENV_KEY_FILE";
 
@@ -85,7 +85,7 @@ impl Cache {
 				return None;
 			}
 		};
-		let (workspace, target) = cargo::sim_workspace(dir, &options.cargo).ok()?;
+		let (workspace, target) = cargo::workspace_layout(dir, &options.cargo).ok()?;
 		let request = Request::sim(dir, &options.cargo, &target).ok()??;
 		if workspace.canonicalize().ok()? != request.root {
 			return None;

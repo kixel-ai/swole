@@ -1,4 +1,4 @@
-# swole test: configless deterministic Rust test runner
+# [M] swole test: configless deterministic Rust test runner
 
 ## Goal
 

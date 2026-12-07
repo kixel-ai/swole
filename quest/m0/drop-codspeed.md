@@ -2,7 +2,7 @@
 
 ## Goal
 
-swole runs only its own harness's benchmarks and programs that bracket theirs with Callgrind's client requests: it drops what it keeps for CodSpeed's crates and instrument hooks, `--cfg codspeed`, `CODSPEED_ISOLATED_BENCHMARK`, the `Metadata: ...` dump rule, and the `ADD_DESC` note, and its README and the harness's stop describing them.
+swole runs only its own harness's benchmarks and programs that bracket theirs with Callgrind's client requests: it drops what it keeps for CodSpeed's crates and instrument hooks, `--cfg codspeed`, `CODSPEED_ISOLATED_BENCHMARK`, the `Metadata: ...` dump rule, and the `ADD_DESC` note, and its README, `docs/reference.md`, and the harness's README stop describing them.
 
 ## Plan
 
