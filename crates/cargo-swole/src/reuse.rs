@@ -288,8 +288,10 @@ pub(crate) struct Reuse {
 /// differs per run, a trace's directory and the launch's padding, and what the fingerprint holds,
 /// the preload, is left out.
 fn launched(name: &str) -> bool {
-	// Valgrind's own tool directory, which the stack's layout depends on.
+	// Valgrind's own tool directory, which the stack's layout depends on, and the loader's search
+	// path as Cargo set it, which a `dlopen` searches without any read a trace records.
 	name == "VALGRIND_LIB"
+		|| name == crate::LIBRARY_PATH
 		|| inputs::launched(name)
 			&& name != inputs::DIR
 			&& name != "LD_PRELOAD"
