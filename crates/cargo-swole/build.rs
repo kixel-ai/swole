@@ -29,6 +29,7 @@ fn main() {
 		"interpose.rs",
 		"inject.rs",
 		"mapped_libc.rs",
+		"emulate.rs",
 	] {
 		println!("cargo::rerun-if-changed={source}");
 	}

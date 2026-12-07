@@ -283,6 +283,7 @@ fn once(
 		.env_remove(perf::ITERATIONS);
 	if pass.valgrind {
 		crate::resolve_valgrind_lib(&mut command)?;
+		crate::mask_rdrand(&mut command, &job.label)?;
 		command.env(crate::ONE_CPU, "1");
 	}
 	if pass.padded {
@@ -292,7 +293,10 @@ fn once(
 	}
 	let launch = pass
 		.valgrind
-		.then(|| crate::Launch::new(&command))
+		.then(|| {
+			let patches = crate::patches(job, &mut command)?;
+			crate::Launch::new(&command, &job.owned, &patches)
+		})
 		.transpose()
 		.map_err(|err| format!("{}: {err}", job.label))?;
 	let command = match &launch {
@@ -381,10 +385,13 @@ fn once(
 		Record::Counted(counted, _) => Record::Counted(counted, perf::threads(&stdout).contains(name)),
 		Record::Bypassed => Record::Bypassed,
 	};
-	let trace = pass
+	let mut trace = pass
 		.padded
 		.then(|| inputs::Trace::read(dir, &[&pid], &job.label))
 		.transpose()?;
+	if let Some(trace) = &mut trace {
+		trace.linked_library_path(launch.as_ref().and_then(crate::Launch::library_path_read).as_ref());
+	}
 	Ok((record, trace))
 }
 

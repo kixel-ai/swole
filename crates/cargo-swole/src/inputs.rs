@@ -253,6 +253,22 @@ impl Opened {
 	}
 }
 
+/// How the preload hashes a variable's value in a trace: 64-bit FNV-1a, as 16 hex digits.
+pub(crate) fn traced_hash(value: &[u8]) -> String {
+	let hash = value.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+		(hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+	});
+	format!("{hash:016x}")
+}
+
+/// A read of the loader's search path a `sim` launch set: its hash as traced, and as a series
+/// holds it, with the launch's own directory left out.
+#[derive(Clone, Debug)]
+pub(crate) struct LibraryPathRead {
+	pub traced: String,
+	pub series: String,
+}
+
 /// Whether a variable is one swole's harness, its launch, or Cargo's sets for the process or its
 /// build, describing the run or the checkout rather than the host: `CARGO_MANIFEST_DIR` and
 /// `OUT_DIR` name where the checkout is, which no series may, and `LD_PRELOAD` names swole's own
@@ -657,6 +673,22 @@ impl Trace {
 
 	/// What the processes of a job whose output is in `dir` read, each process's trace an
 	/// `inputs.<pid>` file, requiring one from each process of `pids`, which measured.
+	/// Labels a read of the loader's search path a `sim` launch set, which names links in a
+	/// directory of the launch's own, by `read`'s series hash, so each run's directory never
+	/// splits a series while the entries the caller gave still do. A read of any other value
+	/// stays as it was.
+	pub(crate) fn linked_library_path(&mut self, read: Option<&LibraryPathRead>) {
+		let Some(read) = read else { return };
+		for values in [&mut self.env, &mut self.first]
+			.into_iter()
+			.filter_map(|map| map.get_mut(crate::LIBRARY_PATH))
+		{
+			if values.remove(&Some(read.traced.clone())) {
+				values.insert(Some(read.series.clone()));
+			}
+		}
+	}
+
 	pub fn read(dir: &Path, pids: &[&str], label: &str) -> Result<Self, String> {
 		let mut trace = Self::default();
 		let mut found = BTreeSet::new();
@@ -1773,6 +1805,30 @@ mod tests {
 
 	#[test]
 	fn refuses_a_partial_trace() {
+		// A read of the value the launch set labels its series by the value without the launch's
+		// directory; a read of another value, a child's own, stays.
+		let read = LibraryPathRead {
+			traced: traced_hash(b"/tmp/swole-1/.lib/0:/opt/sdk/lib"),
+			series: traced_hash(b"${swole-launch}/.lib/0:/opt/sdk/lib"),
+		};
+		let mut linked = Trace::default();
+		linked
+			.parse(
+				&format!(
+					"setup getenv 1 0 LD_LIBRARY_PATH {}\nsetup getenv 1 0 LD_LIBRARY_PATH 0000000000000001\nend\n",
+					read.traced
+				),
+				None,
+			)
+			.unwrap();
+		linked.linked_library_path(Some(&read));
+		let values = BTreeSet::from([Some(read.series.clone()), Some("0000000000000001".to_owned())]);
+		assert_eq!(linked.env["LD_LIBRARY_PATH"], values);
+		assert_eq!(
+			linked.first["LD_LIBRARY_PATH"],
+			BTreeSet::from([Some(read.series.clone())])
+		);
+		assert!(linked.launched_env.is_empty());
 		assert!(Trace::default().parse("setup getenv 0 0 A\n", None).is_err());
 		assert!(Trace::default().parse("setup getenv 0 0 A\nfull\n", None).is_err());
 		assert!(Trace::default().parse("setup getenv\nend\n", None).is_err());

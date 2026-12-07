@@ -221,6 +221,11 @@ pub fn native_input(name: &[u8]) {
 	}
 }
 
+/// Whether the harness has a call measured now.
+pub fn measuring() -> bool {
+	MEASURING.load(Relaxed)
+}
+
 /// Whether the harness ever had a call measured, which CodSpeed's crates never say.
 static MEASURED: AtomicBool = AtomicBool::new(false);
 
