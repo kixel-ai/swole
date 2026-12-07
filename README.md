@@ -285,7 +285,10 @@ filesystem or the file is another user's, so its `argv[0]`, `/proc/self/exe`, an
 whatever its checkout's or target directory's path. So `sim` fails where `/tmp` is mounted
 `noexec`, and `$ORIGIN` names `/tmp`'s directory, so a `sim` benchmark finds no library beside
 its executable through it; Cargo passes its own library directories on `LD_LIBRARY_PATH`
-instead. Each `sim` job, and its allocation pass, also runs pinned to one CPU swole may run on,
+instead. The loader copies each of those entries to its heap, so each entry under the build's
+own directories, such as Cargo's `deps` and a build script's `OUT_DIR`, reaches it through a
+symlink at `/tmp/swole-<16 hex digits>/.lib/<index>`, in its place, and finds the same
+libraries, by `DT_NEEDED` or `dlopen`, as long whatever the target directory's path. Each `sim` job, and its allocation pass, also runs pinned to one CPU swole may run on,
 the one its worker thread is on as it starts, so counts spread as the scheduler spreads them, and `std::thread::available_parallelism` counts one CPU on every host,
 whatever its cores, affinity, or cgroup quota; Valgrind runs the guest's threads one at a time
 anyway, and scaling across cores is `bench`'s to measure. The preload fails a process unless the

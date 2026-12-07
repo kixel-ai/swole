@@ -1107,13 +1107,7 @@ fn loader_input(path: &Path) -> Option<Option<String>> {
 }
 
 fn traced(value: Option<&OsStr>) -> Option<String> {
-	value.map(|value| {
-		let mut hash = 0xcbf2_9ce4_8422_2325u64;
-		for &byte in value.as_encoded_bytes() {
-			hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
-		}
-		format!("{hash:016x}")
-	})
+	value.map(|value| crate::inputs::traced_hash(value.as_encoded_bytes()))
 }
 
 /// What a Valgrind guest reads of a variable the job's environment holds as `value`: sim's own

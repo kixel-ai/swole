@@ -33,7 +33,9 @@ pub struct HostFlags {
 /// How swole launches each counted process, which places its stack and so moves its counts.
 /// Change it, appending to it, whenever the launch changes, so counts from before and after
 /// never share a series or cache key.
-pub const LAUNCH: &str = "hardlink or copy at /tmp/swole-<16 hex>/<name>, a harness benchmark's rdtsc, rdtscp, rdrand, and rdseed written as ud2 and emulated, OPENSSL_ia32cap=~0x4000000000000000";
+pub const LAUNCH: &str = "hardlink or copy at /tmp/swole-<16 hex>/<name>, owned LD_LIBRARY_PATH entries as links at \
+	.lib/<index> beside it, a harness benchmark's rdtsc, rdtscp, rdrand, and rdseed written as ud2 and emulated, \
+	OPENSSL_ia32cap=~0x4000000000000000";
 
 /// The CPUs each counted process may run on, as `available_parallelism` sees them, which a
 /// benchmark can size its work by. Change it whenever that changes, as [`LAUNCH`].

@@ -295,7 +295,7 @@ fn once(
 		.valgrind
 		.then(|| {
 			let patches = crate::patches(job, &mut command)?;
-			crate::Launch::new(&command, &patches)
+			crate::Launch::new(&command, &job.owned, &patches)
 		})
 		.transpose()
 		.map_err(|err| format!("{}: {err}", job.label))?;
@@ -374,10 +374,13 @@ fn once(
 		Record::Counted(counted, _) => Record::Counted(counted, perf::threads(&stdout).contains(name)),
 		Record::Bypassed => Record::Bypassed,
 	};
-	let trace = pass
+	let mut trace = pass
 		.padded
 		.then(|| inputs::Trace::read(dir, &[&pid], &job.label))
 		.transpose()?;
+	if let Some(trace) = &mut trace {
+		trace.linked_library_path(launch.as_ref().and_then(crate::Launch::library_path_read).as_ref());
+	}
 	Ok((record, trace))
 }
 
