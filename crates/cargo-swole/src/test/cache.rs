@@ -288,6 +288,10 @@ enum Mode {
 	Tree,
 	/// A package's files, as Cargo checks them for a build script that names none it reruns on.
 	Package,
+	/// A pure Cargo or rustc input's contents, as [`source`] observes it.
+	Source,
+	/// A pure Cargo or rustc input directory's entries, as [`source`] observes it.
+	SourceListing,
 }
 
 impl Mode {
@@ -296,6 +300,8 @@ impl Mode {
 			Some("list") => Self::Listing,
 			Some("tree") => Self::Tree,
 			Some("package") => Self::Package,
+			Some("source") => Self::Source,
+			Some("srclist") => Self::SourceListing,
 			_ => Self::Plain,
 		}
 	}
@@ -631,6 +637,8 @@ pub(crate) fn current(roots: &Roots, input: &Input) -> Option<String> {
 		Mode::Listing => observe(&path, true),
 		Mode::Tree => tree(&path, false, roots),
 		Mode::Package => tree(&path, true, roots),
+		Mode::Source => source(&path, false),
+		Mode::SourceListing => source(&path, true),
 	})
 }
 
@@ -658,7 +666,7 @@ pub(crate) fn unsettled<'a>(
 			return false;
 		};
 		match Mode::of(&input.seen) {
-			Mode::Plain | Mode::Listing => after(&path),
+			Mode::Plain | Mode::Listing | Mode::Source | Mode::SourceListing => after(&path),
 			Mode::Tree | Mode::Package => {
 				after(&path)
 					|| walk(&path, Mode::of(&input.seen) == Mode::Package, roots, |_, full, _| {
@@ -724,7 +732,29 @@ fn touched(path: &Path, changed: &dyn Fn(&std::fs::Metadata) -> bool) -> bool {
 /// What `path` holds now, as an input records it: what [`held`] says, following symlinks, and
 /// where `path` is itself a symlink, what it points to, which a test reading the link sees.
 pub(super) fn observe(path: &Path, listing: bool) -> String {
-	let seen = held(path, listing);
+	linked(path, held(path, listing, Bits::All))
+}
+
+/// What a pure Cargo or rustc input holds now, as [`observe`] says but keeping only the owner's
+/// executable bit of a file's mode, as Git does, and none of a directory's: neither Cargo nor rustc
+/// reads the rest, which follow the umask a checkout was written under, so two checkouts of one
+/// commit share what it observes. What a build script watches keeps [`observe`]'s, since a script
+/// can read and embed any of a path's mode.
+pub(super) fn source(path: &Path, listing: bool) -> String {
+	linked(path, held(path, listing, Bits::Exec))
+}
+
+/// Which of a file's or directory's permission bits [`held`] records.
+#[derive(Clone, Copy)]
+enum Bits {
+	/// All of them, which a test can read.
+	All,
+	/// Only a file's owner executable bit.
+	Exec,
+}
+
+/// `seen` with, where `path` is itself a symlink, what it points to.
+fn linked(path: &Path, seen: String) -> String {
 	match std::fs::symlink_metadata(path) {
 		Ok(metadata) if metadata.file_type().is_symlink() => match std::fs::read_link(path) {
 			Ok(link) => format!("{seen}|link:{}", link.display()),
@@ -736,8 +766,8 @@ pub(super) fn observe(path: &Path, listing: bool) -> String {
 
 /// What `path` holds now, following symlinks: missing, a directory's permissions (with a digest
 /// of its entries' names and types when `listing`), a file's digest, size and permissions, or
-/// what else it is.
-fn held(path: &Path, listing: bool) -> String {
+/// what else it is, keeping the permission `bits` say.
+fn held(path: &Path, listing: bool, bits: Bits) -> String {
 	let metadata = match std::fs::metadata(path) {
 		Ok(metadata) => metadata,
 		Err(err)
@@ -754,7 +784,10 @@ fn held(path: &Path, listing: bool) -> String {
 	let mode = metadata.mode() & 0o7777;
 	if metadata.is_dir() {
 		if !listing {
-			return format!("dir:{mode:o}");
+			return match bits {
+				Bits::All => format!("dir:{mode:o}"),
+				Bits::Exec => "source:dir".to_owned(),
+			};
 		}
 		let Ok(entries) = std::fs::read_dir(path) else {
 			return "error:list".to_owned();
@@ -780,7 +813,10 @@ fn held(path: &Path, listing: bool) -> String {
 			hash.update(&name);
 			hash.update(&[kind as u8]);
 		}
-		return format!("list:{}:{mode:o}", hash.finalize().to_hex());
+		return match bits {
+			Bits::All => format!("list:{}:{mode:o}", hash.finalize().to_hex()),
+			Bits::Exec => format!("srclist:{}", hash.finalize().to_hex()),
+		};
 	}
 	if metadata.is_file() {
 		let mut hash = blake3::Hasher::new();
@@ -788,7 +824,15 @@ fn held(path: &Path, listing: bool) -> String {
 			Ok(file) => file,
 			Err(err) => return format!("error:{:?}", err.kind()),
 		}) {
-			Ok(_) => format!("file:{}:{}:{mode:o}", hash.finalize().to_hex(), metadata.len()),
+			Ok(_) => match bits {
+				Bits::All => format!("file:{}:{}:{mode:o}", hash.finalize().to_hex(), metadata.len()),
+				Bits::Exec => format!(
+					"source:{}:{}:{}",
+					hash.finalize().to_hex(),
+					metadata.len(),
+					if mode & 0o100 != 0 { 'x' } else { '-' }
+				),
+			},
 			Err(err) => format!("error:{:?}", err.kind()),
 		};
 	}
@@ -1195,6 +1239,48 @@ mod tests {
 		assert_ne!(observe(&dir, true), listed);
 		assert_eq!(observe(&dir.join("absent"), false), "missing");
 		assert_eq!(observe(&dir.join("a/below-a-file"), false), "missing");
+	}
+
+	#[test]
+	fn a_source_ignores_the_umask_but_not_its_executable_bit() {
+		let (scratch, roots) = workspace();
+		let dir = scratch.0.join("ws/fixtures");
+		use std::os::unix::fs::PermissionsExt;
+		let mode = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+		let file = dir.join("a");
+		// What a checkout under umask 0022 and one under 0002 write.
+		mode(&file, 0o644);
+		mode(&dir, 0o755);
+		let seen = [source(&file, false), source(&dir, false), source(&dir, true)];
+		let exact = [observe(&file, false), tree(&dir, false, &roots)];
+		assert!(
+			seen[0].starts_with("source:") && seen[0].ends_with(":1:-"),
+			"{}",
+			seen[0]
+		);
+		assert_eq!(seen[1], "source:dir");
+		assert!(seen[2].starts_with("srclist:"), "{}", seen[2]);
+		mode(&file, 0o664);
+		mode(&dir, 0o775);
+		assert_eq!([source(&file, false), source(&dir, false), source(&dir, true)], seen);
+		// A test, and a build script, can read any bit.
+		assert_ne!([observe(&file, false), tree(&dir, false, &roots)], exact);
+		// Each re-observes as it was recorded.
+		for (path, seen) in [&file, &dir, &dir].into_iter().zip(&seen) {
+			let input = Input {
+				path: roots.relative(path).unwrap(),
+				seen: seen.clone(),
+			};
+			assert_eq!(current(&roots, &input).as_ref(), Some(seen));
+		}
+		mode(&file, 0o764);
+		assert!(source(&file, false).ends_with(":1:x"));
+		mode(&file, 0o664);
+		std::fs::write(dir.join("b"), "").unwrap();
+		assert_ne!(source(&dir, true), seen[2]);
+		std::fs::write(&file, "b").unwrap();
+		assert_ne!(source(&file, false), seen[0]);
+		assert_eq!(source(&dir.join("absent"), false), "missing");
 	}
 
 	#[test]

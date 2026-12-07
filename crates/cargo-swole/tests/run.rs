@@ -3459,9 +3459,6 @@ fn sim_shares_contents_across_checkouts() {
 	std::fs::create_dir_all(&source).unwrap();
 	package(&source, "a", "main", &[]);
 	let member = source.join("a");
-	// Written rather than copied, so its mode follows the umask as the `HEAD` checkout's does:
-	// a copy keeps this checkout's mode, which differs from it under a umask other than this
-	// checkout's, and the build's Cargo.lock input would never match across the two.
 	std::fs::write(
 		member.join("Cargo.lock"),
 		std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock")).unwrap(),
@@ -3617,6 +3614,30 @@ fn main() { swole::main(); }
 	git(&member, &["commit", "-qm", "benchmarks"]);
 	let other = home.join("other");
 	git(&member, &["clone", "-q", ".", other.to_str().unwrap()]);
+	// One checkout as umask 0022 writes it, the other as 0002 does, which share a pre-build hit.
+	let chmod = |repo: &Path, file: u32, dir: u32| {
+		use std::os::unix::fs::PermissionsExt;
+		let mut pending = vec![repo.to_owned()];
+		while let Some(dir_path) = pending.pop() {
+			std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(dir)).unwrap();
+			for entry in std::fs::read_dir(&dir_path).unwrap() {
+				let entry = entry.unwrap();
+				if entry.file_name() == ".git" {
+					continue;
+				}
+				match entry.file_type().unwrap().is_dir() {
+					true => pending.push(entry.path()),
+					false => std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(file)).unwrap(),
+				}
+			}
+		}
+	};
+	chmod(&member, 0o644, 0o755);
+	chmod(&other, 0o664, 0o775);
+	let chmod_one = |path: &Path, mode: u32| {
+		use std::os::unix::fs::PermissionsExt;
+		std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+	};
 
 	let key = home.join("key");
 	std::fs::write(&key, [7; 32]).unwrap();
@@ -3678,6 +3699,15 @@ fn main() { swole::main(); }
 	let (_, stderr) = run(&other, &cache_b, read, &["HEAD"], &[]);
 	assert_eq!(stderr.matches("[reused]").count(), 2, "{stderr}");
 	assert!(!stderr.contains("building benchmarks"), "{stderr}");
+	// An executable bit Git tracks is a build input, which Cargo then builds the same benchmark from.
+	let lib = other.join("src/lib.rs");
+	let (_, stderr) = run(&other, &cache_b, read, &[], &[]);
+	assert!(!stderr.contains("building benchmarks"), "{stderr}");
+	chmod_one(&lib, 0o775);
+	let (_, stderr) = run(&other, &cache_b, read, &[], &[]);
+	assert!(stderr.contains("building benchmarks"), "{stderr}");
+	assert!(stderr.contains("[reused] benches/main.rs::read"), "{stderr}");
+	chmod_one(&lib, 0o664);
 	let previous_requests = server.state.lock().unwrap().requests.len();
 	let (fresh, _) = run(&other, &cache_b, read, &["--no-cache"], &[]);
 	assert_eq!(server.state.lock().unwrap().requests.len(), previous_requests);
