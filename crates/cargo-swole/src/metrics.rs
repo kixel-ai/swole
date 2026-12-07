@@ -21,7 +21,7 @@ pub(crate) const WHOLE_LIMIT: u64 = 9_000_000_000_000_000;
 /// a new field keeps it.
 const SCHEMA_VERSION: u64 = 1;
 /// Bench reports use dispatch samples per call for AMD IBS function profiles.
-const BENCH_SCHEMA_VERSION: u64 = 2;
+pub(crate) const BENCH_SCHEMA_VERSION: u64 = 2;
 
 /// What a harness target prints before what each call of a benchmark processes.
 pub const THROUGHPUT: &str = "swole throughput ";
@@ -342,6 +342,21 @@ impl Report {
 			Ok(checks) => crate::doctor::document(None, &checks),
 			Err(why) => json!({ "schema_version": crate::doctor::SCHEMA_VERSION, "error": why }),
 		};
+	}
+
+	/// Records which shard of its suite a bench run timed, of the working tree `head_tree`, and
+	/// each benchmark's exact times and pairs, which merging the suite's shards judges again.
+	pub fn shard(
+		&mut self,
+		suite: &crate::shard::Suite,
+		head_tree: &str,
+		entries: BTreeMap<String, crate::shard::Entry>,
+	) {
+		self.0["shard"] = serde_json::to_value(suite).expect("a shard serializes");
+		self.0[crate::shard::HEAD_TREE] = head_tree.into();
+		for (name, entry) in entries {
+			self.0["benchmarks"][&name]["shard"] = serde_json::to_value(entry).expect("a shard entry serializes");
+		}
 	}
 
 	/// Writes the report at `path`.
