@@ -10,19 +10,21 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows_sys::Win32::{
 	Foundation::{
 		DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INSUFFICIENT_BUFFER, GENERIC_ALL, GENERIC_WRITE, HANDLE,
-		INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+		INVALID_HANDLE_VALUE, LUID, LocalFree, WAIT_OBJECT_0,
 	},
 	Security::{
-		ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+		ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAccessAllowedAce, AdjustTokenPrivileges,
 		Authorization::{
 			ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
 			GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
 		},
-		CreateRestrictedToken, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, GetAce, GetTokenInformation,
-		INHERIT_ONLY_ACE, LUA_TOKEN, OWNER_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
-		SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION,
-		TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenIntegrityLevel,
-		TokenUser,
+		CreateRestrictedToken, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, GetAce, GetLengthSid,
+		GetTokenInformation, INHERIT_ONLY_ACE, InitializeAcl, LUA_TOKEN, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+		OWNER_SECURITY_INFORMATION, PSID, SE_PRIVILEGE_ENABLED, SE_SYSTEM_PROFILE_NAME, SECURITY_ATTRIBUTES,
+		SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY,
+		TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL,
+		TOKEN_OWNER, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenDefaultDacl, TokenElevation, TokenIntegrityLevel,
+		TokenOwner, TokenUser,
 	},
 	Storage::FileSystem::{
 		CreateDirectoryW, DELETE, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, WRITE_DAC, WRITE_OWNER,
@@ -505,6 +507,60 @@ pub(crate) fn set_affinity(process: HANDLE, cpus: &[usize]) -> Result<(), String
 	Ok(())
 }
 
+/// Enables this process's `SeSystemProfilePrivilege`, which reading who owns the counters takes.
+/// A UAC-consented token holds it disabled; a token without it is left as is, for the probe to
+/// report denied.
+pub(crate) fn enable_profiling() -> Result<(), String> {
+	let mut token: HANDLE = std::ptr::null_mut();
+	// SAFETY: the pseudo-handle names this process, and the token out is closed by drop.
+	if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token) } == 0 {
+		return Err(format!(
+			"cannot open swole's token to enable profiling: {}",
+			std::io::Error::last_os_error()
+		));
+	}
+	let token = owned(token);
+	let mut privileges = TOKEN_PRIVILEGES {
+		PrivilegeCount: 1,
+		Privileges: [LUID_AND_ATTRIBUTES {
+			Luid: LUID::default(),
+			Attributes: SE_PRIVILEGE_ENABLED,
+		}],
+	};
+	// SAFETY: the name is terminated, and the LUID out lives in `privileges`.
+	if unsafe {
+		LookupPrivilegeValueW(
+			std::ptr::null(),
+			SE_SYSTEM_PROFILE_NAME,
+			&mut privileges.Privileges[0].Luid,
+		)
+	} == 0
+	{
+		return Err(format!(
+			"cannot look up SeSystemProfilePrivilege: {}",
+			std::io::Error::last_os_error()
+		));
+	}
+	// SAFETY: the token is open to adjust privileges, and the state is one privilege long.
+	let adjusted = unsafe {
+		AdjustTokenPrivileges(
+			token.as_raw_handle() as HANDLE,
+			0,
+			&privileges,
+			0,
+			std::ptr::null_mut(),
+			std::ptr::null_mut(),
+		)
+	};
+	// It succeeds without the privilege, then says so through the last error, which the probe
+	// reports in its own words.
+	let err = std::io::Error::last_os_error();
+	if adjusted == 0 {
+		return Err(format!("cannot enable SeSystemProfilePrivilege: {err}"));
+	}
+	Ok(())
+}
+
 /// Whether this process's token is elevated.
 pub(crate) fn elevated() -> Result<bool, String> {
 	token_elevated(PROCESS_TOKEN)
@@ -628,6 +684,66 @@ fn restricted_token() -> Result<OwnedHandle, String> {
 	{
 		return Err(format!(
 			"cannot lower the restricted token's integrity: {}",
+			std::io::Error::last_os_error()
+		));
+	}
+	// A UAC-elevated token makes Administrators the owner and sole grantee, besides SYSTEM, of what
+	// it creates, which leaves the run, where Administrators only deny, unable to start a process.
+	// The account owns and is granted what the run creates instead, as an unelevated token's is.
+	let user = Sid::parse(&user_sid().map_err(|e| format!("cannot read swole's account: {e}"))?)?;
+	let system = Sid::parse("S-1-5-18")?;
+	let owner = TOKEN_OWNER { Owner: user.0 };
+	// SAFETY: the owner's SID outlives the call.
+	if unsafe {
+		SetTokenInformation(
+			token.as_raw_handle() as HANDLE,
+			TokenOwner,
+			(&raw const owner).cast(),
+			size_of::<TOKEN_OWNER>() as u32,
+		)
+	} == 0
+	{
+		return Err(format!(
+			"cannot make the account the restricted token's owner: {}",
+			std::io::Error::last_os_error()
+		));
+	}
+	let sids = [user.0, system.0];
+	// SAFETY: both SIDs are valid.
+	let len = size_of::<ACL>()
+		+ sids
+			.iter()
+			.map(|&sid| size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>() + unsafe { GetLengthSid(sid) } as usize)
+			.sum::<usize>();
+	// u32s, so the ACL is aligned as Windows requires.
+	let mut acl = vec![0u32; len.div_ceil(4)];
+	let acl = acl.as_mut_ptr().cast::<ACL>();
+	// SAFETY: the buffer holds `len` bytes, room for the header and both ACEs.
+	unsafe {
+		if InitializeAcl(acl, len as u32, ACL_REVISION) == 0
+			|| sids
+				.iter()
+				.any(|&sid| AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, sid) == 0)
+		{
+			return Err(format!(
+				"cannot build the restricted token's default DACL: {}",
+				std::io::Error::last_os_error()
+			));
+		}
+	}
+	let dacl = TOKEN_DEFAULT_DACL { DefaultDacl: acl };
+	// SAFETY: the ACL outlives the call.
+	if unsafe {
+		SetTokenInformation(
+			token.as_raw_handle() as HANDLE,
+			TokenDefaultDacl,
+			(&raw const dacl).cast(),
+			size_of::<TOKEN_DEFAULT_DACL>() as u32,
+		)
+	} == 0
+	{
+		return Err(format!(
+			"cannot set the restricted token's default DACL: {}",
 			std::io::Error::last_os_error()
 		));
 	}

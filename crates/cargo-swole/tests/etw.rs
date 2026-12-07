@@ -15,11 +15,14 @@ use common::scratch;
 
 use serde_json::Value;
 use windows_sys::Win32::{
-	Foundation::{CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0},
+	Foundation::{CloseHandle, GENERIC_ALL, HANDLE, HANDLE_FLAG_INHERIT, LUID, SetHandleInformation, WAIT_OBJECT_0},
 	Security::{
-		Authorization::ConvertStringSidToSidW, CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, GetTokenInformation,
-		LUA_TOKEN, SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL,
-		TokenElevation, TokenIntegrityLevel,
+		ACL, ACL_REVISION, AddAccessAllowedAce, AdjustTokenPrivileges, Authorization::ConvertStringSidToSidW,
+		CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx, GetTokenInformation, InitializeAcl, LUA_TOKEN,
+		LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, PSID, SE_SYSTEM_PROFILE_NAME, SID_AND_ATTRIBUTES,
+		SecurityImpersonation, SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_DEFAULT_DACL, TOKEN_ELEVATION,
+		TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_PRIVILEGES, TOKEN_USER, TokenDefaultDacl, TokenElevation,
+		TokenIntegrityLevel, TokenOwner, TokenPrimary, TokenUser,
 	},
 	System::Diagnostics::Etw::EVENT_TRACE_PROPERTIES,
 	System::SystemServices::SE_GROUP_INTEGRITY,
@@ -198,6 +201,35 @@ fn an_elevated_swole_builds_and_runs_benchmarks_unelevated() {
 	assert_eq!(kinds, ["bench", "build"].map(str::to_owned).into(), "{records:?}");
 }
 
+#[test]
+fn a_terminal_elevated_through_uac_consent_counts() {
+	if !elevated() {
+		eprintln!("skipped: this test runs swole elevated, which this process is not");
+		return;
+	}
+	let dir = scratch("etw-consented");
+	let report = dir.join("report.json");
+	let out = run_as(consented(), bench(&dir, &report), &dir);
+	// Its unelevated run starts Cargo, though Administrators, which it holds for denying alone,
+	// would own and alone be granted what that run creates.
+	let err = succeeded(&out);
+	// And the broker enables the profiling privilege the token holds disabled, which reading who
+	// owns the counters takes.
+	assert!(!err.contains("only an elevated process"), "{err}");
+	assert!(!err.contains("elevated: no"), "{err}");
+	if let Some(why) = err
+		.lines()
+		.find_map(|line| line.strip_prefix("swole: no perf counters, since "))
+	{
+		eprintln!("skipped counting: this host counts no hardware events, since {why}");
+		return;
+	}
+	assert!(err.contains("elevated: yes"), "{err}");
+	for row in rows(&report) {
+		assert!(row["head"]["instructions:uk"]["value"].as_f64().is_some(), "{row}");
+	}
+}
+
 /// Whether this process runs elevated.
 fn elevated() -> bool {
 	let mut elevation = TOKEN_ELEVATION::default();
@@ -292,6 +324,174 @@ fn main() {
 /// the Administrators group for denying alone, no privilege but change notify, and medium
 /// integrity, as swole's own unelevated run does; its output in files under `dir`.
 fn unelevated(command: Command, dir: &Path) -> Output {
+	// SAFETY: every handle and buffer outlives the calls that use it, and each handle opened here
+	// is closed.
+	unsafe {
+		let mut own: HANDLE = std::ptr::null_mut();
+		assert_ne!(OpenProcessToken(-1isize as HANDLE, TOKEN_ALL_ACCESS, &mut own), 0);
+		let administrators = sid("S-1-5-32-544");
+		let deny = SID_AND_ATTRIBUTES {
+			Sid: administrators,
+			Attributes: 0,
+		};
+		let mut token: HANDLE = std::ptr::null_mut();
+		assert_ne!(
+			CreateRestrictedToken(
+				own,
+				LUA_TOKEN | DISABLE_MAX_PRIVILEGE,
+				1,
+				&deny,
+				0,
+				std::ptr::null(),
+				0,
+				std::ptr::null(),
+				&mut token
+			),
+			0,
+			"{}",
+			std::io::Error::last_os_error()
+		);
+		CloseHandle(own);
+		let label = TOKEN_MANDATORY_LABEL {
+			Label: SID_AND_ATTRIBUTES {
+				Sid: sid("S-1-16-8192"),
+				Attributes: SE_GROUP_INTEGRITY as u32,
+			},
+		};
+		assert_ne!(
+			SetTokenInformation(
+				token,
+				TokenIntegrityLevel,
+				(&raw const label).cast(),
+				size_of::<TOKEN_MANDATORY_LABEL>() as u32
+			),
+			0,
+			"{}",
+			std::io::Error::last_os_error()
+		);
+		// As swole's own unelevated run is, the account owns and is granted what it creates, which
+		// an elevated token through UAC consent leaves to Administrators.
+		owned_by(token, user());
+		run_as(token, command, dir)
+	}
+}
+
+/// Makes `owner` the owner and, beside SYSTEM, the sole grantee of what `token` creates.
+fn owned_by(token: HANDLE, owner: PSID) {
+	// SAFETY: the token is open for all access, and the SIDs and the ACL outlive the calls.
+	unsafe {
+		let owner_info = TOKEN_OWNER { Owner: owner };
+		assert_ne!(
+			SetTokenInformation(
+				token,
+				TokenOwner,
+				(&raw const owner_info).cast(),
+				size_of::<TOKEN_OWNER>() as u32
+			),
+			0,
+			"{}",
+			std::io::Error::last_os_error()
+		);
+		let mut acl = [0u32; 64];
+		let acl = acl.as_mut_ptr().cast::<ACL>();
+		assert_ne!(InitializeAcl(acl, 256, ACL_REVISION), 0);
+		for grantee in [owner, sid("S-1-5-18")] {
+			assert_ne!(AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, grantee), 0);
+		}
+		let dacl = TOKEN_DEFAULT_DACL { DefaultDacl: acl };
+		assert_ne!(
+			SetTokenInformation(
+				token,
+				TokenDefaultDacl,
+				(&raw const dacl).cast(),
+				size_of::<TOKEN_DEFAULT_DACL>() as u32
+			),
+			0,
+			"{}",
+			std::io::Error::last_os_error()
+		);
+	}
+}
+
+/// The SID of the account this process runs as, which lives as long as the test.
+fn user() -> PSID {
+	// TOKEN_USER and its SID, aligned for it since it is made of u64s, never freed.
+	let buffer: &'static mut [u64; 16] = Box::leak(Box::new([0; 16]));
+	let mut len = 0;
+	// SAFETY: the pseudo-handle names this process's token, and the buffer is as long as it says.
+	unsafe {
+		assert_ne!(
+			GetTokenInformation(-4isize as HANDLE, TokenUser, buffer.as_mut_ptr().cast(), 128, &mut len),
+			0,
+			"{}",
+			std::io::Error::last_os_error()
+		);
+		(*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid
+	}
+}
+
+/// This process's elevated token as a terminal's UAC consent gives it, whatever elevated this
+/// process: `SeSystemProfilePrivilege` held but disabled, and Administrators the owner and, beside
+/// SYSTEM, the sole grantee of what it creates.
+fn consented() -> HANDLE {
+	// SAFETY: every handle and buffer outlives the calls that use it, and each handle opened here
+	// but the token returned is closed.
+	unsafe {
+		let mut own: HANDLE = std::ptr::null_mut();
+		assert_ne!(OpenProcessToken(-1isize as HANDLE, TOKEN_ALL_ACCESS, &mut own), 0);
+		let mut token: HANDLE = std::ptr::null_mut();
+		assert_ne!(
+			DuplicateTokenEx(
+				own,
+				TOKEN_ALL_ACCESS,
+				std::ptr::null(),
+				SecurityImpersonation,
+				TokenPrimary,
+				&mut token
+			),
+			0,
+			"{}",
+			std::io::Error::last_os_error()
+		);
+		CloseHandle(own);
+		let mut privileges = TOKEN_PRIVILEGES {
+			PrivilegeCount: 1,
+			Privileges: [LUID_AND_ATTRIBUTES {
+				Luid: LUID::default(),
+				Attributes: 0,
+			}],
+		};
+		assert_ne!(
+			LookupPrivilegeValueW(
+				std::ptr::null(),
+				SE_SYSTEM_PROFILE_NAME,
+				&mut privileges.Privileges[0].Luid
+			),
+			0
+		);
+		assert_ne!(
+			AdjustTokenPrivileges(token, 0, &privileges, 0, std::ptr::null_mut(), std::ptr::null_mut()),
+			0,
+			"{}",
+			std::io::Error::last_os_error()
+		);
+		owned_by(token, sid("S-1-5-32-544"));
+		token
+	}
+}
+
+/// The SID `text` names, which lives as long as the test.
+fn sid(text: &str) -> PSID {
+	let mut sid = std::ptr::null_mut();
+	let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+	// SAFETY: the string is terminated; the SID is never freed.
+	assert_ne!(unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) }, 0);
+	sid
+}
+
+/// Runs `command` under `token`, which it closes, and waits for it: its output, in files under
+/// `dir`.
+fn run_as(token: HANDLE, command: Command, dir: &Path) -> Output {
 	let quote = |arg: &std::ffi::OsStr| format!("\"{}\"", arg.to_string_lossy());
 	let line: Vec<String> = std::iter::once(quote(command.get_program()))
 		.chain(command.get_args().map(quote))
@@ -321,52 +521,6 @@ fn unelevated(command: Command, dir: &Path) -> Output {
 	// SAFETY: every handle and buffer outlives the calls that use it, and each handle opened here
 	// is closed.
 	unsafe {
-		let mut own: HANDLE = std::ptr::null_mut();
-		assert_ne!(OpenProcessToken(-1isize as HANDLE, TOKEN_ALL_ACCESS, &mut own), 0);
-		let mut administrators = std::ptr::null_mut();
-		let sid: Vec<u16> = "S-1-5-32-544".encode_utf16().chain([0]).collect();
-		assert_ne!(ConvertStringSidToSidW(sid.as_ptr(), &mut administrators), 0);
-		let deny = SID_AND_ATTRIBUTES {
-			Sid: administrators,
-			Attributes: 0,
-		};
-		let mut token: HANDLE = std::ptr::null_mut();
-		assert_ne!(
-			CreateRestrictedToken(
-				own,
-				LUA_TOKEN | DISABLE_MAX_PRIVILEGE,
-				1,
-				&deny,
-				0,
-				std::ptr::null(),
-				0,
-				std::ptr::null(),
-				&mut token
-			),
-			0,
-			"{}",
-			std::io::Error::last_os_error()
-		);
-		let mut medium = std::ptr::null_mut();
-		let sid: Vec<u16> = "S-1-16-8192".encode_utf16().chain([0]).collect();
-		assert_ne!(ConvertStringSidToSidW(sid.as_ptr(), &mut medium), 0);
-		let label = TOKEN_MANDATORY_LABEL {
-			Label: SID_AND_ATTRIBUTES {
-				Sid: medium,
-				Attributes: SE_GROUP_INTEGRITY as u32,
-			},
-		};
-		assert_ne!(
-			SetTokenInformation(
-				token,
-				TokenIntegrityLevel,
-				(&raw const label).cast(),
-				size_of::<TOKEN_MANDATORY_LABEL>() as u32
-			),
-			0,
-			"{}",
-			std::io::Error::last_os_error()
-		);
 		for file in &files {
 			SetHandleInformation(file.as_raw_handle() as HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
 		}
@@ -400,7 +554,7 @@ fn unelevated(command: Command, dir: &Path) -> Output {
 		assert_eq!(WaitForSingleObject(process.hProcess, INFINITE), WAIT_OBJECT_0);
 		let mut code = 0;
 		assert_ne!(GetExitCodeProcess(process.hProcess, &mut code), 0);
-		for handle in [process.hProcess, process.hThread, token, own] {
+		for handle in [process.hProcess, process.hThread, token] {
 			CloseHandle(handle);
 		}
 		drop(files);

@@ -237,6 +237,7 @@ impl Drop for Ran {
 /// waits for it: its exit code.
 fn serve() -> Result<u32, String> {
 	session::hold_interrupts();
+	crate::windows::enable_profiling()?;
 	// Before the run starts, so a broker that cannot serve it never leaves it running alone.
 	let scratch = crate::cargo::Scratch::administrators()?;
 	let pipe = || std::io::pipe().map_err(|e| format!("cannot open a pipe to swole's unelevated run: {e}"));
