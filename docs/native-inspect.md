@@ -363,7 +363,9 @@ code measured what those weights are fit to show and how many samples they need.
 
 Tag-to-complete counts the cycles an op waits for its operands, so every op that consumes a
 stalled result inherits the stall. In the spike's C chase, the load's only consumer was the next
-load, and it took 99.3%. Rust's bounds check reads each loaded index, so it takes half. On the
+load, and it took 99.3%. Rust's bounds check reads each loaded index, so it takes half. PEBS on
+the same Rust chase (Core Ultra 7 270K, 20,002 samples) put 99.7% on the loads and none on the
+`cmp`. On the
 divide, PEBS put 82% on the `div` itself, and the weights leave it under a fifth.
 Function shares hold (99.85% on the chase function), and line shares hold where each load
 and its consumer share a line. Where they do not, as in this chase, where rustc gave the loads
