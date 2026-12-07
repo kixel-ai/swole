@@ -18,7 +18,7 @@ Implementation guidance:
   - `swole inspect` (line + disassembly diffs) and allocation sites/histograms/`retained_bytes`/`setup_bytes`,
   - `sim_cache` isolation (confirming zero collisions with previous Valgrind cache keys).
 - Make SwoleSim the unconditional `sim` backend and delete the temporary `SWOLE_SIM_BACKEND` env var.
-- Remove Valgrind-only code and dependencies: `flake.nix` Valgrind pin, `valgrind_version()` checks, Valgrind-only preload/launch-padding/`ud2` patching/`OPENSSL_ia32cap` workarounds, and Valgrind-under-listing/hidden-CPU-feature skip machinery (checking `README.md`, `AGENTS.md`, `docs/sim-backends.md`, and `swole doctor` so docs and diagnostics reflect SwoleSim accurately).
+- Remove Valgrind-only code and dependencies: `flake.nix` Valgrind pin, `valgrind_version()` checks, Valgrind-only preload/launch-padding/`ud2` patching/`OPENSSL_ia32cap` workarounds, and Valgrind-under-listing/hidden-CPU-feature skip machinery (checking `README.md`, `docs/reference.md`, `docs/agent-workflow.md`, `AGENTS.md`, `docs/sim-backends.md`, and `swole doctor` so docs and diagnostics reflect SwoleSim accurately).
 - Retire `quest/m0/valgrind-3-28.md` if it is still open when this lands.
 
 ## Hosts

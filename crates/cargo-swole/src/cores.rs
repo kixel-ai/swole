@@ -764,7 +764,7 @@ fn tune(
 		)),
 		Cpufreq::NoPerformance(_) => Some(format!("since its cpufreq driver has no {PERFORMANCE} governor")),
 		Cpufreq::Denied(path) => Some(format!(
-			"since swole may not write {}: grant it as the README's Cores says",
+			"since swole may not write {}: grant it as swole's reference says (https://github.com/kixel-ai/swole/blob/main/docs/reference.md#cores)",
 			path.display()
 		)),
 	};
