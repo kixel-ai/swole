@@ -291,6 +291,16 @@ impl Checkout {
 		let target = tree.join("target");
 		let target = target.to_str().ok_or("compare's worktree path is not UTF-8")?;
 		moved.cargo = retarget(&rebase(&options.cargo, &real, &tree)?, target);
+		// An export builds with its committed lockfile, so no lookup before its build may rewrite it.
+		if export
+			&& !moved
+				.cargo
+				.iter()
+				.take_while(|arg| *arg != "--")
+				.any(|arg| matches!(arg.as_str(), "--locked" | "--frozen"))
+		{
+			moved.cargo.insert(0, "--locked".to_owned());
+		}
 		Ok(Self {
 			base: base.to_owned(),
 			sha,
@@ -769,27 +779,28 @@ fn select(args: &[Arg], members: &Members, resolve: &mut dyn Resolve) -> Result<
 /// Whether a side enables a benchmark target's `required-features`.
 enum Verdict {
 	On,
-	/// Off, with the features no row of the package's has.
+	/// Off, with the features some row of the package's lacks, as no row has them all.
 	Off(Vec<String>),
 	/// The package's root rows disagree, or it has none, so Cargo decides.
 	Undecided,
 }
 
 /// Whether the features `off`, which a package's own features leave off, are on in `rows`, its
-/// `cargo tree` root rows: on when every row has each, off when no row has one, and undecided
+/// `cargo tree` root rows: on when every row has them all, off when no row does, and undecided
 /// when the rows disagree, since `cargo tree` does not tell its target build from a host build.
+/// A `dependency/feature` is undecided too, since the rows list only the package's own features.
 fn unified(rows: Option<&BTreeSet<BTreeSet<String>>>, off: Vec<String>) -> Verdict {
 	let Some(rows) = rows.filter(|rows| !rows.is_empty()) else {
 		return Verdict::Undecided;
 	};
-	let none: Vec<String> = off
-		.iter()
-		.filter(|feature| rows.iter().all(|row| !row.contains(*feature)))
-		.cloned()
-		.collect();
-	if !none.is_empty() {
-		Verdict::Off(none)
-	} else if off.iter().all(|feature| rows.iter().all(|row| row.contains(feature))) {
+	let own: Vec<&String> = off.iter().filter(|feature| !feature.contains('/')).collect();
+	let has = |row: &BTreeSet<String>| own.iter().all(|feature| row.contains(*feature));
+	if !rows.iter().any(has) {
+		let missing = own
+			.into_iter()
+			.filter(|feature| rows.iter().any(|row| !row.contains(*feature)));
+		Verdict::Off(missing.cloned().collect())
+	} else if own.len() == off.len() && rows.iter().all(has) {
 		Verdict::On
 	} else {
 		Verdict::Undecided
@@ -1977,6 +1988,28 @@ mod tests {
 				strings(&["-p", "a", "-p", "c"]),
 			]
 		);
+	}
+
+	#[test]
+	fn needs_one_row_with_every_required_feature() {
+		let rows = |rows: &[&[&str]]| -> BTreeSet<BTreeSet<String>> {
+			rows.iter()
+				.map(|row| row.iter().map(|f| (*f).to_owned()).collect())
+				.collect()
+		};
+		let verdict = |found: &[&[&str]], off: &[&str]| match unified(Some(&rows(found)), strings(off)) {
+			Verdict::On => "on".to_owned(),
+			Verdict::Off(off) => format!("off {}", off.join(",")),
+			Verdict::Undecided => "undecided".to_owned(),
+		};
+		// One build with `a` and another with `b` has neither build with both.
+		assert_eq!(verdict(&[&["a"], &["b"]], &["a", "b"]), "off a,b");
+		assert_eq!(verdict(&[&["a", "b"], &["b"]], &["a", "b"]), "undecided");
+		assert_eq!(verdict(&[&["a", "b"]], &["a", "b"]), "on");
+		// The rows list no dependency's features, so a `dependency/feature` is Cargo's to decide.
+		assert_eq!(verdict(&[&["a"]], &["a", "dep/f"]), "undecided");
+		assert_eq!(verdict(&[&[]], &["a", "dep/f"]), "off a");
+		assert!(matches!(unified(None, strings(&["a"])), Verdict::Undecided));
 	}
 
 	#[test]
