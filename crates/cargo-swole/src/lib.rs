@@ -82,6 +82,7 @@ mod recorded;
 #[cfg_attr(windows, allow(dead_code, reason = "Windows cannot reuse measured counts"))]
 mod reuse;
 mod scaling;
+mod shard;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod sim_cache;
 mod sites;
@@ -158,6 +159,10 @@ options:
                        steps and culprit attribution
   --save-builds <dir>  export a clean HEAD's linked executables (bench on Linux and macOS)
   --base-builds <dir>  reuse trusted linked executables (paired bench on Linux and macOS)
+  --shard <i>/<n>      time only every nth benchmark of the suite from the ith, judging each at
+                       the whole suite's significance, for a runner of n (paired bench)
+  --merge <file>...    merge every shard's --report into the suite's, printing its table and
+                       writing it to --report (bench, no <base> and no other option)
   --no-cache           measure every benchmark fresh, and keep nothing (quick and sim reuse a
                        result whose executable, libraries, launch, and everything its processes
                        read are as they were)
@@ -284,6 +289,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 		};
 		let options = Options::parse(rest, mode, base.is_some())?;
 		return match (mode, base) {
+			(Mode::Bench, None) if !options.merge.is_empty() => shard::merge(&options.merge, options.report.as_deref()),
 			(Mode::Bench, base) => bench::bench(base, &options),
 			(_, Some(base)) => compare::compare(base, &options, mode),
 			(_, None) => {
@@ -405,6 +411,10 @@ pub(crate) struct Options {
 	report: Option<PathBuf>,
 	save_builds: Option<PathBuf>,
 	base_builds: Option<PathBuf>,
+	/// The slice of a paired bench's suite this run times, when it shards the suite.
+	shard: Option<shard::Shard>,
+	/// The shard reports a bench merges into its suite's, when it merges rather than times.
+	merge: Vec<PathBuf>,
 	/// Whether stdout prints every measure of every benchmark, rather than only what moved.
 	all_details: bool,
 	/// How many jobs run at once, when given.
@@ -428,6 +438,8 @@ impl Options {
 			report: None,
 			save_builds: None,
 			base_builds: None,
+			shard: None,
+			merge: Vec::new(),
 			all_details: false,
 			jobs: None,
 			no_cache: false,
@@ -450,6 +462,16 @@ impl Options {
 				"--report" => options.report = Some(PathBuf::from(value()?)),
 				"--save-builds" => options.save_builds = Some(PathBuf::from(value()?)),
 				"--base-builds" => options.base_builds = Some(PathBuf::from(value()?)),
+				"--shard" => options.shard = Some(shard::Shard::parse(value()?)?),
+				"--merge" => {
+					while let Some(path) = args.as_slice().first().filter(|arg| !arg.starts_with("--")) {
+						options.merge.push(PathBuf::from(path));
+						args.next();
+					}
+					if options.merge.is_empty() {
+						return Err(format!("--merge takes the shard reports to merge\n\n{USAGE}"));
+					}
+				}
 				"--all-details" => options.all_details = true,
 				"--no-cache" => options.no_cache = true,
 				"--jobs" => {
@@ -470,6 +492,26 @@ impl Options {
 		let name = mode.name();
 		if mode != Mode::Bench && options.save_builds.is_some() {
 			return Err("--save-builds requires swole bench".to_owned());
+		}
+		if (mode != Mode::Bench || !base) && options.shard.is_some() {
+			return Err("--shard splits a paired suite: it requires swole bench <base>".to_owned());
+		}
+		if !options.merge.is_empty() {
+			if mode != Mode::Bench || base {
+				return Err(
+					"--merge merges bench shard reports: swole bench --merge <shard.json>... [--report <file>]"
+						.to_owned(),
+				);
+			}
+			if options.benchmarks.is_some()
+				|| options.out.is_some()
+				|| options.save_builds.is_some()
+				|| options.shard.is_some()
+				|| options.all_details
+				|| !options.cargo.is_empty()
+			{
+				return Err("--merge takes no option but --report: each shard's run already chose them".to_owned());
+			}
 		}
 		if (mode != Mode::Bench || !base) && options.base_builds.is_some() {
 			return Err("--base-builds requires swole bench <base>".to_owned());
@@ -3217,6 +3259,36 @@ mod tests {
 		assert!(Options::parse(&args(&["--program", "a"]), Mode::Quick, false).is_err());
 		assert!(Options::parse(&args(&["--program", "a"]), Mode::Bench, false).is_err());
 		assert!(Options::parse(&args(&["--jobs", "2"]), Mode::Bench, false).is_err());
+	}
+
+	#[test]
+	fn options_shard_a_paired_bench_and_merge_its_reports_alone() {
+		let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+		let bench = |list: &[&str], base| Options::parse(&args(list), Mode::Bench, base);
+		let sharded = bench(&["--shard", "2/3", "--report", "r.json"], true).unwrap();
+		assert_eq!(sharded.shard, Some(shard::Shard { index: 2, total: 3 }));
+		for bad in ["0/3", "4/3", "3/0", "x"] {
+			assert!(bench(&["--shard", bad], true).is_err(), "{bad}");
+		}
+		// A shard of no suite: a standalone run, or a count.
+		assert!(bench(&["--shard", "1/2"], false).is_err());
+		assert!(Options::parse(&args(&["--shard", "1/2"]), Mode::Sim, true).is_err());
+		let merging = bench(&["--merge", "a.json", "b.json", "--report", "m.json"], false).unwrap();
+		assert_eq!(merging.merge, [PathBuf::from("a.json"), PathBuf::from("b.json")]);
+		assert_eq!(merging.report, Some(PathBuf::from("m.json")));
+		assert!(bench(&["--merge"], false).is_err());
+		assert!(bench(&["--merge", "a.json"], true).is_err());
+		assert!(Options::parse(&args(&["--merge", "a.json"]), Mode::Quick, false).is_err());
+		for other in [
+			&["--out", "m.json"][..],
+			&["--shard", "1/2"],
+			&["--all-details"],
+			&["--", "-p", "x"],
+		] {
+			let mut list = vec!["--merge", "a.json"];
+			list.extend(other);
+			assert!(bench(&list, false).is_err(), "{other:?}");
+		}
 	}
 
 	/// Options a user's `VALGRIND_OPTS` or `.valgrindrc` hold would move a count the fingerprint
