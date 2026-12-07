@@ -164,6 +164,10 @@ impl Cache {
 	}
 
 	fn count(&mut self, dir: &Path, options: &Options, counter: &Counter, strict: bool) -> Result<Counts, String> {
+		// A fresh count refuses it as each job launches; a replay, before any job does.
+		if let Some(value) = std::env::var_os(crate::IA32CAP) {
+			return Err(crate::ia32cap_set(&value));
+		}
 		if let Some((prepared, hits)) = self.before_build(dir, options)? {
 			return crate::measure_jobs_with(&prepared, options, counter, strict, Replay { hits, record: None });
 		}
@@ -360,6 +364,10 @@ impl Cache {
 		// rustc always declares this dependency itself. Its default mode needs no secret.
 		if phase == "build" && name == "RUSTC_BOOTSTRAP" && value.is_none() {
 			return Some("compiler:unset".to_owned());
+		}
+		// Unset, as a count requires, sim sets its own mask, which needs no secret either.
+		if matches!(phase, "run" | "list") && name == crate::IA32CAP && value.is_none() {
+			return Some("ia32cap:masked".to_owned());
 		}
 		let mut hash = blake3::Hasher::new_keyed(self.env_key.as_ref()?);
 		for field in [phase.as_bytes(), name.as_bytes()] {
@@ -622,7 +630,7 @@ impl Cache {
 				}
 				for input in inputs {
 					if let Some(name) = input.path.strip_prefix("run:") {
-						let value = traced(env.get(OsStr::new(name)).map(OsString::as_os_str));
+						let value = guest_traced(name, env.get(OsStr::new(name)).map(OsString::as_os_str));
 						found
 							.inputs
 							.env
@@ -677,7 +685,7 @@ impl Cache {
 		let mut observed = Vec::new();
 		for (name, seen) in &found.inputs.env {
 			let value = env.get(OsStr::new(name)).map(OsString::as_os_str);
-			if value != std::env::var_os(name).as_deref() || seen != &BTreeSet::from([traced(value)]) {
+			if value != std::env::var_os(name).as_deref() || seen != &BTreeSet::from([guest_traced(name, value)]) {
 				return None;
 			}
 			observed.push(Input {
@@ -838,9 +846,11 @@ impl Cache {
 				let env = crate::launched(&command);
 				for (name, values) in trace.env {
 					let value = std::env::var_os(&name);
-					if values != BTreeSet::from([traced(value.as_deref())])
-						|| env.get(OsStr::new(&name)) != value.as_ref()
-					{
+					let seen = match is_guest {
+						true => guest_traced(&name, value.as_deref()),
+						false => traced(value.as_deref()),
+					};
+					if values != BTreeSet::from([seen]) || env.get(OsStr::new(&name)) != value.as_ref() {
 						return None;
 					}
 					observed.push(self.env_input("list", "list", &name)?);
@@ -1097,13 +1107,16 @@ fn loader_input(path: &Path) -> Option<Option<String>> {
 }
 
 fn traced(value: Option<&OsStr>) -> Option<String> {
-	value.map(|value| {
-		let mut hash = 0xcbf2_9ce4_8422_2325u64;
-		for &byte in value.as_encoded_bytes() {
-			hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
-		}
-		format!("{hash:016x}")
-	})
+	value.map(|value| crate::inputs::traced_hash(value.as_encoded_bytes()))
+}
+
+/// What a Valgrind guest reads of a variable the job's environment holds as `value`: sim's own
+/// RDRAND mask in place of an unset [`crate::IA32CAP`], which [`crate::mask_rdrand`] sets.
+fn guest_traced(name: &str, value: Option<&OsStr>) -> Option<String> {
+	match value {
+		None if name == crate::IA32CAP => traced(Some(OsStr::new(crate::NO_RDRAND))),
+		value => traced(value),
+	}
 }
 
 fn pseudo(path: &Path) -> bool {

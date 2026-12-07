@@ -1,6 +1,7 @@
 //! Builds preload.rs, the library swole preloads into every counted process, on macOS
-//! interpose.rs, the one it inserts into an allocation pass, and on Windows inject.rs, the one it
-//! injects into one, which swole embeds: each is a cdylib, which Cargo cannot build as a dependency
+//! interpose.rs, the one it inserts into an allocation pass, and test_interpose.rs, the one
+//! `swole test` inserts into a test, and on Windows inject.rs, the one it injects into an
+//! allocation pass, which swole embeds: each is a cdylib, which Cargo cannot build as a dependency
 //! of a binary.
 
 use std::path::PathBuf;
@@ -27,8 +28,10 @@ fn main() {
 		"stat.rs",
 		"test_shim.rs",
 		"interpose.rs",
+		"test_interpose.rs",
 		"inject.rs",
 		"mapped_libc.rs",
+		"emulate.rs",
 	] {
 		println!("cargo::rerun-if-changed={source}");
 	}
@@ -89,8 +92,8 @@ fn main() {
 				build(name, "preload.rs", &args);
 			}
 		}
-		// macOS has `bench` alone, whose allocation pass inserts the interposer, which counts
-		// threads too.
+		// macOS's `bench` inserts the interposer into its allocation pass, which counts threads
+		// too, and `test` inserts its own, apart, so the allocation series keep their names.
 		target if target.ends_with("-apple-darwin") => {
 			for (name, _) in LIBRARIES {
 				if name != "heap-threads.so" {
@@ -98,6 +101,7 @@ fn main() {
 				}
 			}
 			build(LIBRARIES[3].0, "interpose.rs", &[]);
+			build("test-interpose.dylib", "test_interpose.rs", &[]);
 		}
 		// Windows has `bench` alone too, whose allocation pass injects a library that counts
 		// threads too. Linked by the toolchain's lld, with `raw-dylib` imports and no C runtime, so

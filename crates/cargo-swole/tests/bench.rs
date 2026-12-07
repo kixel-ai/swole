@@ -200,7 +200,54 @@ fn times_each_harness_benchmark() {
 	let busy = |name: &str| head(name)["CPUs busy"]["value"].as_f64().unwrap();
 	assert!(busy("slept") < 0.5, "{}", busy("slept"));
 	assert!(busy("unstable[8000]") > busy("slept"), "{}", busy("unstable[8000]"));
-	assert_eq!(report["schema_version"], 1);
+	// A standalone run flags the wait, naming what it waits on where a trace splits it.
+	let findings = row("slept")["findings"]
+		.as_array()
+		.unwrap_or_else(|| panic!("{}", row("slept")))
+		.clone();
+	assert!(
+		findings.iter().any(|finding| matches!(
+			finding["kind"].as_str().unwrap(),
+			"off-cpu" | "blocked" | "runnable" | "futex-wait" | "lock-contention"
+		)),
+		"{findings:?}"
+	);
+	assert!(table.contains("\nFindings to investigate"), "{table}");
+	assert_eq!(report["schema_version"], 2);
+	// What the host let the run do, each check bench depends on, and the hint naming any it lacked.
+	let capabilities = &report["capabilities"];
+	assert_eq!(capabilities["schema_version"], 1, "{capabilities}");
+	let names: Vec<&str> = capabilities["checks"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|check| check["name"].as_str().unwrap())
+		.collect();
+	assert_eq!(
+		names,
+		[
+			"bench_counters",
+			"perf_kernel",
+			"sampling",
+			"offcpu_tracing",
+			"cpufreq_governor"
+		],
+		"{capabilities}"
+	);
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	// A hint only for what the host could grant.
+	let grantable = capabilities["checks"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.any(|check| check["state"] == "denied" || check["state"] == "indeterminate");
+	assert_eq!(
+		stderr
+			.lines()
+			.any(|line| line.starts_with("hint: ") && line.contains("swole doctor")),
+		grantable,
+		"{stderr}"
+	);
 	// A benchmark that declares what each call processes reports how many it processes a second,
 	// from its time.
 	for (name, unit, amount) in [("sized[2000]", "bytes/s", 2000.0), ("alone", "items/s", 1000.0)] {
@@ -481,11 +528,11 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	let wall_to_own = benchmark("wall_to_own");
 	std::fs::write(repo.join("selected"), format!("{work}\n{wall_to_own}\n")).unwrap();
 	let selected = ["--benchmarks", "selected"];
-	let (base_metrics, base_report, out) = run(&selected);
+	let (base_metrics, base_report, base_out) = run(&selected);
 	// On a host that samples precise cycles, a standalone run names each benchmark's hottest
 	// functions, `work`'s spin leading, inlined though it is.
-	if String::from_utf8_lossy(&out.stderr).contains("swole: sampling each benchmark with cycles:pp") {
-		let table = String::from_utf8(out.stdout).unwrap();
+	if String::from_utf8_lossy(&base_out.stderr).contains("swole: sampling each benchmark with cycles:pp") {
+		let table = String::from_utf8(base_out.stdout).unwrap();
 		let (_, hottest) = table
 			.split_once("\nHottest functions")
 			.unwrap_or_else(|| panic!("{table}"));
@@ -520,7 +567,7 @@ fn pairs_a_base_commit_with_the_working_tree() {
 			.find(|line| line.starts_with(&format!("| {} |", benchmark(name))))
 			.unwrap_or_else(|| panic!("{table}"))
 	};
-	assert_eq!(report["schema_version"], 1);
+	assert_eq!(report["schema_version"], 2);
 	for (name, base, head) in [("wall_to_own", "wall", "own"), ("own_to_wall", "own", "wall")] {
 		let cells: Vec<_> = row(name).split('|').map(str::trim).collect();
 		assert!(
@@ -648,14 +695,23 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		assert_eq!(head[field].as_f64(), Some(8000.0), "{head}");
 	}
 	assert_eq!(spins(&samples[0])["value"].as_f64(), Some(1000.0));
-	// On a host that samples precise cycles, the function whose spins grew eightfold leads those behind
-	// the change, inlined though it is, by the symbols and line tables bench builds with.
-	if String::from_utf8_lossy(&out.stderr).contains("swole: sampling each changed benchmark with cycles:pp") {
+	// The function whose spins grew eightfold leads those behind the change, even though it was inlined.
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	if let Some((_, backend)) = stderr.split_once("swole: sampling each changed benchmark with cycles:pp by ") {
+		let (measure, unit) = match backend.split_once(',').map(|(name, _)| name) {
+			Some("AMD IBS op") => ("dispatch samples", "samples"),
+			Some("PEBS") => ("cycles", "cycles"),
+			_ => panic!("unexpected sampling backend: {backend}"),
+		};
 		let first = table
 			.lines()
-			.find(|line| line.starts_with("| benches/spin.rs::work | cycles |"))
+			.find(|line| line.starts_with(&format!("| {work} | {measure} |")))
 			.unwrap_or_else(|| panic!("{table}"));
 		assert!(first.contains("| `spin::spin` |"), "{table}");
+		let functions = &report["benchmarks"][&work]["functions"];
+		for side in ["base", "head"] {
+			assert_eq!(functions[side]["unit"], unit, "{functions}");
+		}
 	}
 
 	// Add rustflags only to the working tree. Each paired side should export the same series as it
@@ -666,16 +722,25 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		"[build]\nrustflags = [\"--cfg\", \"audit_side\"]\n",
 	)
 	.unwrap();
-	let (head_metrics, head_report, _) = run(&selected);
+	let (head_metrics, head_report, head_out) = run(&selected);
 	assert_ne!(base_report["fingerprint"], head_report["fingerprint"]);
 	let (paired, report, out) = run(&["HEAD", selected[0], selected[1]]);
 	let table = String::from_utf8(out.stdout).unwrap();
-	assert_eq!(report["schema_version"], 1);
+	assert_eq!(report["schema_version"], 2);
 	assert_eq!(report["base"], base);
-	assert_eq!(report["base_fingerprint"], base_report["fingerprint"]);
-	assert_eq!(report["base_host"], base_report["host"]);
-	assert_eq!(report["fingerprint"], head_report["fingerprint"]);
-	assert_eq!(report["host"], head_report["host"]);
+	let paired_stderr = String::from_utf8_lossy(&out.stderr);
+	assert_eq!(
+		(&report["base_fingerprint"], &report["base_host"]),
+		(&base_report["fingerprint"], &base_report["host"]),
+		"standalone base stderr:\n{}\npaired stderr:\n{paired_stderr}",
+		String::from_utf8_lossy(&base_out.stderr)
+	);
+	assert_eq!(
+		(&report["fingerprint"], &report["host"]),
+		(&head_report["fingerprint"], &head_report["host"]),
+		"standalone head stderr:\n{}\npaired stderr:\n{paired_stderr}",
+		String::from_utf8_lossy(&head_out.stderr)
+	);
 	assert!(
 		table
 			.lines()
@@ -849,6 +914,103 @@ fn times_a_selection_only_one_side_has() {
 	assert!(!out.status.success());
 	assert!(err.contains("neither HEAD nor the working tree has -p c"), "{err}");
 	assert!(!err.contains("building"), "{err}");
+}
+
+/// A Nix shell whose `NIX_LDFLAGS` holds only its unused `$out/lib` rpath, which swole drops for the
+/// build, leaving it empty. A Cargo `[env]` that names the variable decides what each launch gets
+/// back, as Cargo resolves it: a forced `""` stays empty, and an unforced `""`, which Cargo leaves
+/// to the shell, gets the shell's value back. Either way `--save-builds` finds each launch as
+/// Cargo's own probe does.
+#[cfg(target_os = "linux")]
+#[test]
+fn saves_builds_whose_cargo_env_names_a_dropped_linker_variable() {
+	use std::fs;
+
+	fn copy_crate(from: &Path, to: &Path) {
+		fs::create_dir_all(to).unwrap();
+		for entry in fs::read_dir(from).unwrap() {
+			let entry = entry.unwrap();
+			let dest = to.join(entry.file_name());
+			if entry.file_type().unwrap().is_dir() {
+				copy_crate(&entry.path(), &dest);
+			} else {
+				fs::copy(entry.path(), dest).unwrap();
+			}
+		}
+	}
+
+	let dir = scratch("time-env-linker");
+	let repo = dir.join("repo");
+	let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+	for name in ["swole", "swole-macros"] {
+		copy_crate(&crate_dir.join("..").join(name), &repo.join("crates").join(name));
+	}
+	let manifest = include_str!("../../../Cargo.toml")
+		.replace("members = [\"crates/*\"]", "members = [\"crates/*\", \"consumer\"]");
+	fs::write(repo.join("Cargo.toml"), manifest).unwrap();
+	fs::write(repo.join(".gitignore"), "/target\n").unwrap();
+	let consumer = repo.join("consumer");
+	fs::create_dir_all(consumer.join("benches")).unwrap();
+	fs::write(
+		consumer.join("Cargo.toml"),
+		"[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+		 [dev-dependencies]\nswole = { path = \"../crates/swole\" }\n\
+		 [[bench]]\nname = \"fixture\"\nharness = false\n",
+	)
+	.unwrap();
+	fs::write(
+		consumer.join("benches/fixture.rs"),
+		"#[swole::bench]\nfn spin() -> u64 {\n\t(0..100u64).map(std::hint::black_box).sum()\n}\n\n\
+		 fn main() {\n\tswole::main();\n}\n",
+	)
+	.unwrap();
+	succeeded(
+		&Command::new("cargo")
+			.args(["generate-lockfile", "--offline"])
+			.current_dir(&repo)
+			.output()
+			.unwrap(),
+	);
+	git(&repo, &["init", "--quiet"]);
+	let shell = format!("-rpath {}/outputs/out/lib", repo.display());
+	for (name, env) in [
+		("forced", "[env]\nNIX_LDFLAGS = { value = \"\", force = true }\n"),
+		("unforced", "[env]\nNIX_LDFLAGS = \"\"\n"),
+	] {
+		fs::create_dir_all(repo.join(".cargo")).unwrap();
+		fs::write(repo.join(".cargo/config.toml"), env).unwrap();
+		git(&repo, &["add", "."]);
+		git(
+			&repo,
+			&[
+				"-c",
+				"user.name=t",
+				"-c",
+				"user.email=t@t",
+				"-c",
+				"commit.gpgsign=false",
+				"commit",
+				"--quiet",
+				"-m",
+				name,
+			],
+		);
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(["bench", "--save-builds"])
+			.arg(dir.join(format!("builds-{name}")))
+			.args(["--", "-p", "consumer", "--bench", "fixture"])
+			.current_dir(&repo)
+			.env("XDG_CACHE_HOME", dir.join("cache"))
+			.env("CARGO_TARGET_DIR", dir.join("target"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.env("NIX_LDFLAGS", &shell)
+			.env("out", repo.join("outputs/out"))
+			.output()
+			.unwrap();
+		let stderr = String::from_utf8_lossy(&out.stderr);
+		assert!(!stderr.contains("unsupported launch variable"), "{name}: {stderr}");
+		succeeded(&out);
+	}
 }
 
 #[test]

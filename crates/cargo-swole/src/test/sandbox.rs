@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -22,20 +21,9 @@ pub(super) fn exec(args: &[String]) -> Result<(), String> {
 	};
 	let batch = Path::new(batch);
 	let mut command = Command::new(executable);
-	command
-		.args(args)
-		.env_remove("SWOLE_TEST_SEED")
-		.env_remove("SWOLE_TEST_WARP")
-		.env_remove("SWOLE_TEST_LOADED_FD")
-		.env_remove("SWOLE_TEST_TRACE_FD")
-		.env_remove("SWOLE_TEST_TRACE_ID");
-	let marker = if preload.is_empty() {
-		None
-	} else {
-		let marker =
-			File::create_new(batch.join("loaded")).map_err(|e| format!("cannot create preload witness: {e}"))?;
-		Some(marker)
-	};
+	command.args(args);
+	super::preload::scrub(&mut command);
+	let marker = super::preload::witness(batch, preload)?;
 	// The preload appends what each process of the batch observes, so every process inherits it, created
 	// before the mounts outside TMPDIR turn read-only.
 	let trace = if trace.is_empty() {
@@ -96,27 +84,92 @@ pub(super) fn exec(args: &[String]) -> Result<(), String> {
 			.env("SWOLE_TEST_TRACE_ID", format!("{}:{}", id.dev(), id.ino()));
 	}
 	if let Some(marker) = &marker {
-		let fd = marker.as_raw_fd();
-		// SAFETY: a live writable descriptor, inherited only until the preload constructor closes it.
-		if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } == -1 {
-			return Err(format!("cannot pass preload witness: {}", io::Error::last_os_error()));
-		}
-		command
-			.env("LD_PRELOAD", preload)
-			.env("SWOLE_TEST_LOADED_FD", fd.to_string());
-		if workspace.is_empty() {
-			// Batches sharing host scratch and ports need distinct, replayable random streams.
-			let mut seed = DefaultHasher::new();
-			Path::new(executable).file_name().hash(&mut seed);
-			args.hash(&mut seed);
-			command.env("SWOLE_TEST_SEED", seed.finish().to_string());
-		}
-		if !warp.is_empty() {
-			command.env("SWOLE_TEST_WARP", warp);
-		}
+		// A batch outside the sandbox shares the host's scratch and ports.
+		super::preload::load(
+			&mut command,
+			marker,
+			preload,
+			executable,
+			args,
+			workspace.is_empty(),
+			warp,
+		)?;
 	}
 	let error = command.exec();
 	Err(format!("cannot execute test {executable}: {error}"))
+}
+
+/// The step of the test sandbox a host refused.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Step {
+	/// Unprivileged user, network, IPC, and mount namespaces.
+	Namespaces,
+	/// Read-only mounts outside scratch, in the new mount namespace.
+	Mounts,
+	/// Landlock ABI 2's filesystem policy.
+	Landlock,
+}
+
+/// The hidden argument that runs this executable as [`probe`]'s child.
+pub(crate) const PROBE: &str = "__sandbox";
+
+impl Step {
+	/// The exit status a probe's child ends with when this step fails.
+	fn code(self) -> u8 {
+		match self {
+			Self::Namespaces => 2,
+			Self::Mounts => 3,
+			Self::Landlock => 4,
+		}
+	}
+}
+
+/// Sets up the sandbox in this process, as [`exec`] does before a batch, and exits: [`PROBE`]'s
+/// child, with the failed step's status and its error on stderr.
+pub(crate) fn probe_here() -> std::process::ExitCode {
+	let tmp = std::env::temp_dir();
+	let result = (|| {
+		let workspace = std::env::current_dir().map_err(|e| (Step::Namespaces, e.to_string()))?;
+		let exe = std::env::current_exe().map_err(|e| (Step::Namespaces, e.to_string()))?;
+		namespaces().map_err(|e| (Step::Namespaces, e.to_string()))?;
+		private_mounts(&tmp).map_err(|e| (Step::Mounts, e.to_string()))?;
+		filesystem(&workspace, &exe, "", &tmp, None).map_err(|e| (Step::Landlock, e.to_string()))
+	})();
+	match result {
+		Ok(()) => std::process::ExitCode::SUCCESS,
+		Err((step, why)) => {
+			eprint!("{why}");
+			std::process::ExitCode::from(step.code())
+		}
+	}
+}
+
+/// Whether this host lets a batch set up the sandbox `swole test` runs it in, tried in a child of
+/// `helper`, the executable batches run through, whose confinement, such as an AppArmor profile,
+/// decides it. The outer error is the probe's own.
+pub(crate) fn probe(helper: &Path) -> Result<Result<(), (Step, String)>, String> {
+	let out = Command::new(helper)
+		.arg(PROBE)
+		.stdin(std::process::Stdio::null())
+		.output()
+		.map_err(|e| format!("cannot run {} to probe the test sandbox: {e}", helper.display()))?;
+	let why = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+	Ok(match out.status.code() {
+		Some(0) => Ok(()),
+		Some(code) => match [Step::Namespaces, Step::Mounts, Step::Landlock]
+			.into_iter()
+			.find(|step| i32::from(step.code()) == code)
+		{
+			Some(step) => Err((step, why)),
+			None => return Err(format!("the test sandbox probe failed ({}): {why}", out.status)),
+		},
+		None => {
+			return Err(format!(
+				"the test sandbox probe ended abnormally ({}): {why}",
+				out.status
+			));
+		}
+	})
 }
 
 fn namespaces() -> io::Result<()> {

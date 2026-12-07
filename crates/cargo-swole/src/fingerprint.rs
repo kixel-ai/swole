@@ -33,7 +33,9 @@ pub struct HostFlags {
 /// How swole launches each counted process, which places its stack and so moves its counts.
 /// Change it, appending to it, whenever the launch changes, so counts from before and after
 /// never share a series or cache key.
-pub const LAUNCH: &str = "hardlink or copy at /tmp/swole-<16 hex>/<name>";
+pub const LAUNCH: &str = "hardlink or copy at /tmp/swole-<16 hex>/<name>, owned LD_LIBRARY_PATH entries as links at \
+	.lib/<index> beside it, a harness benchmark's rdtsc, rdtscp, rdrand, and rdseed written as ud2 and emulated, \
+	OPENSSL_ia32cap=~0x4000000000000000";
 
 /// The CPUs each counted process may run on, as `available_parallelism` sees them, which a
 /// benchmark can size its work by. Change it whenever that changes, as [`LAUNCH`].
@@ -115,6 +117,26 @@ impl Fingerprint {
 			record.write(&key.path);
 		}
 		Ok(Self::from_probe(record))
+	}
+
+	/// The host's CPU features the CPU Valgrind presents lacks, from [`cpu`] run under the Valgrind
+	/// options every count runs under but without the preload or the probe's cache, so it writes
+	/// nothing: Valgrind presents one CPU whatever the guest loads.
+	pub fn probe_hidden_cpu_features() -> Result<Vec<&'static str>, String> {
+		let arch = std::env::consts::ARCH;
+		if arch != "x86_64" {
+			return Err(format!("{arch} is not supported: only x86_64's CPU is compared"));
+		}
+		let mut probe = crate::valgrind(crate::Dump::Function)?;
+		crate::resolve_valgrind_lib(&mut probe)?;
+		let probe = probe
+			.arg("--callgrind-out-file=/dev/null")
+			.arg(crate::perf::helper()?)
+			.arg(crate::PROBE);
+		let out = run(probe, "the CPU probe under Valgrind")?;
+		let guest =
+			String::from_utf8(out.stdout).map_err(|_| "the CPU probe under Valgrind printed something not UTF-8")?;
+		Ok(hidden_cpu_features(&cpu(), &guest))
 	}
 
 	fn from_probe(record: ProbeRecord) -> Self {

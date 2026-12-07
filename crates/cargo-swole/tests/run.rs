@@ -488,6 +488,42 @@ fn counts_allocations_as_a_global_allocator_does() {
 			assert_eq!(profile(name)["realloc_moved_count"], counted[4], "{name}");
 		}
 	}
+	// A standalone run flags where to look: the string's 200 small formatted pieces, and nothing of
+	// a call's net change to the heap, which a returned or a dropped value makes.
+	let kinds = |name: &str| -> Vec<String> {
+		row(name)["findings"]
+			.as_array()
+			.unwrap_or_else(|| panic!("{name}: {}", row(name)))
+			.iter()
+			.map(|finding| finding["kind"].as_str().unwrap().to_owned())
+			.collect()
+	};
+	assert!(
+		kinds("string").iter().any(|kind| kind == "tiny-allocs"),
+		"{}",
+		row("string")
+	);
+	let tiny = row("string")["findings"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|finding| finding["kind"] == "tiny-allocs")
+		.unwrap()
+		.clone();
+	assert_eq!(tiny["evidence"][0]["direction"], "above", "{tiny}");
+	assert!(tiny["impact"].as_f64().unwrap() > 1.0, "{tiny}");
+	for name in ["warmed", "dropped", "grown"] {
+		assert!(
+			kinds(name)
+				.iter()
+				.all(|kind| !matches!(kind.as_str(), "alloc-churn" | "alloc-count" | "tiny-allocs")),
+			"{name}: {:?}",
+			kinds(name)
+		);
+	}
+	let table = String::from_utf8_lossy(&out.stdout);
+	assert!(table.contains("\nFindings to investigate"), "{table}");
+	assert!(table.contains("allocs.rs::string | "), "{table}");
 	// The setup's vector the call regrows keeps only its growth, 64 u64s to 128, and the input
 	// the call drops leaves it holding less than before.
 	assert_eq!(allocs(&side("grown")).0[3], (128 - 64) * 8);
@@ -1153,6 +1189,162 @@ fn fails_on_a_timer_armed_at_an_absolute_time() {
 	);
 }
 
+/// Each benchmark's instructions and estimated cycles in a `--report`.
+fn counted(report: &Path) -> Vec<(String, f64, f64)> {
+	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(report).unwrap()).unwrap();
+	let benchmarks = report["benchmarks"].as_object().unwrap();
+	benchmarks
+		.iter()
+		.map(|(name, side)| {
+			let head = &side["head"];
+			let value = |measure: &str| {
+				head[measure]["value"]
+					.as_f64()
+					.unwrap_or_else(|| panic!("{name}: {head}"))
+			};
+			(name.clone(), value("instructions"), value("estimated cycles"))
+		})
+		.collect()
+}
+
+/// The harness's `hardware` target spins as many times as its setup's `rdtsc`, `rdtscp`, `rdrand`,
+/// and `rdseed` say, and fails unless its own `SIGILL` handler gets the `ud2` it runs, so its counts
+/// repeat only when sim patches those instructions, emulates them, and forwards every other `SIGILL`;
+/// its jobs patch at once on the second run, where a staged binary held open for writing would fail
+/// with `ETXTBSY`. Its `mask` benchmark spins only when its process sees sim's RDRAND mask.
+#[test]
+fn repeats_counts_whose_setup_reads_the_cpus_clock_and_randomness() {
+	let dir = scratch("hardware");
+	let run = |jobs: &str| {
+		let report = dir.join(format!("jobs-{jobs}.json"));
+		let out = target(
+			"hardware",
+			&["sim", "--jobs", jobs, "--report", report.to_str().unwrap()],
+		)
+		.output()
+		.unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		counted(&report)
+	};
+	let first = run("1");
+	assert_eq!(first.len(), 5, "{first:?}");
+	assert_eq!(first, run("4"));
+	// The process saw the RDRAND mask, so its setup made the call spin a thousand times.
+	let (_, masked, _) = first.iter().find(|(name, _, _)| name.ends_with("::mask")).unwrap();
+	assert!(*masked > 1000.0, "{first:?}");
+	// The patches went into a copy: the executable Cargo built still reads the CPU itself.
+	let deps = common::tmpdir().join("harness-target/release/deps");
+	let built: Vec<_> = std::fs::read_dir(&deps)
+		.unwrap()
+		.map(|entry| entry.unwrap().path())
+		.filter(|path| {
+			let name = path.file_name().unwrap().to_str().unwrap();
+			name.starts_with("hardware-") && path.extension().is_none()
+		})
+		.collect();
+	assert!(!built.is_empty(), "no hardware executable in {}", deps.display());
+	for exe in built {
+		let out = Command::new("objdump").arg("-d").arg(&exe).output().unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let text = String::from_utf8_lossy(&out.stdout);
+		for instruction in ["rdtsc", "rdtscp", "rdrand", "rdseed"] {
+			assert!(
+				text.lines()
+					.any(|line| line.split_whitespace().any(|word| word == instruction)),
+				"{} lost its {instruction}",
+				exe.display()
+			);
+		}
+	}
+}
+
+/// A target that sets the variable sim masks RDRAND with would pick its own code under the count.
+#[test]
+fn fails_on_a_target_that_sets_the_rdrand_mask_itself() {
+	let out = target("hardware", &["sim", "--jobs", "1"])
+		.env("OPENSSL_ia32cap", "~0x200000000000000")
+		.output()
+		.unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success(), "{err}");
+	assert!(
+		err.contains("OPENSSL_ia32cap is set to ~0x200000000000000, but sim sets it to ~0x4000000000000000"),
+		"{err}"
+	);
+}
+
+/// An emulated read inside a measured call would count the handler's instructions, so it fails.
+/// A scratch package of its own, since a target that always fails would fail any `sim` of
+/// swole's workspace.
+#[test]
+fn fails_on_a_cpu_clock_or_randomness_read_inside_a_measured_call() {
+	use std::io::Write;
+
+	let dir = scratch("hardware-measured");
+	package(&dir, "measured", "x", &[]);
+	let repo = dir.join("measured");
+	std::fs::OpenOptions::new()
+		.append(true)
+		.open(repo.join("Cargo.toml"))
+		.unwrap()
+		.write_all(b"\n[workspace]\n")
+		.unwrap();
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("benches/x.rs"),
+		r#"
+#[swole::bench]
+fn clock() -> u64 {
+	let (lo, hi): (u32, u32);
+	// SAFETY: rdtsc only writes edx:eax.
+	unsafe { std::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack)) };
+	u64::from(hi) << 32 | u64::from(lo)
+}
+
+#[swole::bench]
+fn random() -> u64 {
+	let value: u64;
+	// SAFETY: rdrand writes its register and the flags alone; a failed read returns zero.
+	unsafe { std::arch::asm!("rdrand {v}", v = out(reg) value, options(nomem, nostack)) };
+	value
+}
+
+fn main() {
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
+	for (bench, instruction) in [("clock", "rdtsc"), ("random", "rdrand")] {
+		let list = dir.join(bench);
+		std::fs::write(&list, format!("benches/x.rs::{bench}\n")).unwrap();
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args([
+				"sim",
+				"--no-cache",
+				"--jobs",
+				"1",
+				"--benchmarks",
+				list.to_str().unwrap(),
+			])
+			.current_dir(&repo)
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("hardware-measured-target"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.output()
+			.unwrap();
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success(), "{err}");
+		assert!(
+			err.contains(&format!("{instruction} at 0x")) && err.contains("ran inside a measured call"),
+			"{err}"
+		);
+	}
+}
+
 /// Runs git in `dir` under a fixed identity, returning its stdout.
 fn git(dir: &Path, args: &[&str]) -> String {
 	let out = Command::new("git")
@@ -1318,6 +1510,85 @@ fn main() {
 		let err = String::from_utf8_lossy(&out.stderr);
 		assert!(!out.status.success() && err.contains(reason), "{err}");
 	}
+}
+
+/// `quick` runs each benchmark target from a copy of its own, made once per run: a build that
+/// relinks the executable Cargo built mid-run, as a concurrent `cargo` of a shared target
+/// directory can, then neither fails a later process's exec with `ETXTBSY` in the linker's
+/// rename-to-close window nor swaps the binary that process measures. Here the first process that
+/// measures replaces Cargo's executable with a script that fails, as the linker renames a new one
+/// over it, before the native heap pass and any later pass launch.
+#[test]
+fn quick_runs_a_copy_of_a_target_relinked_mid_run() {
+	use std::io::Write;
+
+	let dir = scratch("quick-relinked");
+	package(&dir, "relinked", "x", &[]);
+	let repo = dir.join("relinked");
+	// Cargo's default target/tmp places this scratch package inside swole's workspace.
+	std::fs::OpenOptions::new()
+		.append(true)
+		.open(repo.join("Cargo.toml"))
+		.unwrap()
+		.write_all(b"\n[workspace]\n")
+		.unwrap();
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("benches/x.rs"),
+		r##"
+#[swole::bench]
+fn spin() -> u64 { std::hint::black_box(42) }
+
+fn main() {
+	if std::env::var_os("SWOLE_LIST").is_none() {
+		let deps = std::path::PathBuf::from(std::env::var_os("SWOLE_TEST_RELINK").unwrap());
+		let built = std::fs::read_dir(&deps)
+			.unwrap()
+			.map(|entry| entry.unwrap().path())
+			.find(|path| {
+				let name = path.file_name().unwrap().to_str().unwrap();
+				name.starts_with("x-") && !name.contains('.')
+			})
+			.unwrap();
+		let first = std::fs::read(&built).unwrap() != b"#!/bin/sh\nexit 3\n";
+		if first {
+			use std::os::unix::fs::PermissionsExt;
+			let next = deps.join("relinked.tmp");
+			std::fs::write(&next, "#!/bin/sh\nexit 3\n").unwrap();
+			std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755)).unwrap();
+			std::fs::rename(&next, &built).unwrap();
+		}
+	}
+	swole::main();
+}
+"##,
+	)
+	.unwrap();
+	let target = dir.join("target");
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["quick", "--no-cache"])
+		.current_dir(&repo)
+		.env("CARGO_TARGET_DIR", &target)
+		.env("CARGO_NET_OFFLINE", "true")
+		.env("SWOLE_TEST_RELINK", target.join("release/deps"))
+		.output()
+		.unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	if !out.status.success() && err.contains("quick counts with perf counters, and") {
+		return;
+	}
+	assert!(out.status.success(), "{err}");
+	// The relink happened, so every process after the first ran swole's copy.
+	let relinked = std::fs::read_dir(target.join("release/deps"))
+		.unwrap()
+		.map(|entry| entry.unwrap().path())
+		.filter(|path| std::fs::read(path).is_ok_and(|bytes| bytes == b"#!/bin/sh\nexit 3\n"))
+		.count();
+	assert_eq!(relinked, 1, "{err}");
 }
 
 /// The library of a package whose benchmark calls `encode` and `decode`, the second spending
@@ -1743,6 +2014,19 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	assert_eq!(report["schema_version"], 1);
 	assert_eq!(report["skipped_by_valgrind"], serde_json::json!([gated]));
 	assert!(report["hidden_cpu_features"].is_array(), "{report}");
+	// The run's capabilities name the features Valgrind hides, as swole doctor does.
+	let capabilities = &report["capabilities"];
+	assert_eq!(capabilities["schema_version"], 1, "{capabilities}");
+	assert_eq!(
+		capabilities["checks"][0]["name"], "valgrind_cpu_features",
+		"{capabilities}"
+	);
+	let hidden = report["hidden_cpu_features"].as_array().unwrap();
+	assert_eq!(
+		capabilities["degraded"].as_array().unwrap().is_empty(),
+		hidden.is_empty(),
+		"{capabilities}"
+	);
 	// The allocation pass runs under Valgrind too, so it counts the fallback only Valgrind lists.
 	let slow = &report["benchmarks"]["a/benches/y.rs::slow[2]"]["head"];
 	assert_eq!(slow["alloc_count"]["value"], 0, "{slow}");
@@ -2499,6 +2783,194 @@ fn executable(dir: &Path) -> PathBuf {
 	found.into_iter().next().unwrap()
 }
 
+/// Two target directories at paths of different lengths count a benchmark the same, though
+/// Cargo's `LD_LIBRARY_PATH` names a build script's `OUT_DIR` and `deps` under them, and the
+/// loader copies each entry to its heap, moving this thread's TLS block and the heap after it,
+/// whose addresses `x` spins by, through its startup and a `dlopen` that searches every entry. `y`
+/// still finds the libraries in the `OUT_DIR` through the loader's search path: one it links, one
+/// it opens by name.
+#[test]
+fn sim_counts_the_same_whatever_the_target_directory_path() {
+	let dir = scratch("sim-target-dirs");
+	checkout(&dir);
+	let manifest = dir.join("a/Cargo.toml");
+	let source = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(manifest, source + "\n[[bench]]\nname = \"y\"\nharness = false\n").unwrap();
+	std::fs::write(
+		dir.join("a/build.rs"),
+		r#"fn main() {
+	let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+	for (name, source) in [
+		("needed", "unsigned long needed(void) { return 7; }\n"),
+		("plugin", "unsigned long plugin(void) { return 11; }\n"),
+	] {
+		let c = out.join(format!("{name}.c"));
+		std::fs::write(&c, source).unwrap();
+		let status = std::process::Command::new(std::env::var("CC").unwrap_or("cc".to_owned()))
+			.args(["-shared", "-fPIC", "-o"])
+			.arg(out.join(format!("lib{name}.so")))
+			.arg(&c)
+			.status()
+			.unwrap();
+		assert!(status.success());
+	}
+	println!("cargo::rustc-link-search=native={}", out.display());
+	println!("cargo::rerun-if-changed=build.rs");
+}
+"#,
+	)
+	.unwrap();
+	let dl = r#"use std::ffi::{c_char, c_void};
+
+unsafe extern "C" {
+	fn dlopen(name: *const c_char, flags: i32) -> *mut c_void;
+	fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+}
+
+/// The library `name` as the loader finds it, `RTLD_NOW`.
+fn open(name: &std::ffi::CStr) -> *mut c_void {
+	// SAFETY: a NUL-terminated name.
+	unsafe { dlopen(name.as_ptr(), 2) }
+}
+"#;
+	std::fs::write(
+		dir.join("a/benches/x.rs"),
+		format!(
+			"{dl}{}",
+			r#"
+thread_local! {
+	static SLOT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread's TLS, which the loader placed after its own allocations, and the heap after a
+/// `dlopen` that searched every entry for a library no entry has. It reads the loader's search
+/// path too, which labels its series.
+fn placed() -> (usize, usize) {
+	assert!(std::env::var_os("LD_LIBRARY_PATH").is_some());
+	let tls = SLOT.with(|slot| slot.as_ptr() as usize);
+	assert!(open(c"libswole-absent.so").is_null());
+	(tls, Box::into_raw(Box::new(0u64)) as usize)
+}
+
+#[swole::bench(setup = placed)]
+fn addresses(placed: &(usize, usize)) -> u64 {
+	let spins = ((placed.0 ^ placed.1) >> 4) & 255;
+	(0..spins as u64).map(std::hint::black_box).sum()
+}
+
+fn main() {
+	swole::main();
+}
+"#
+		),
+	)
+	.unwrap();
+	std::fs::write(
+		dir.join("a/benches/y.rs"),
+		format!(
+			"{dl}{}",
+			r#"
+#[link(name = "needed")]
+unsafe extern "C" {
+	fn needed() -> u64;
+}
+
+/// What the library `dlopen` found returns.
+fn plugin() -> u64 {
+	let handle = open(c"libplugin.so");
+	assert!(!handle.is_null(), "libplugin.so is not on the loader's search path");
+	// SAFETY: a NUL-terminated name in a handle `dlopen` returned.
+	let plugin = unsafe { dlsym(handle, c"plugin".as_ptr()) };
+	assert!(!plugin.is_null());
+	// SAFETY: `plugin` takes nothing and returns an unsigned long.
+	let plugin: extern "C" fn() -> u64 = unsafe { std::mem::transmute(plugin) };
+	plugin()
+}
+
+#[swole::bench(setup = plugin)]
+fn libraries(plugin: &u64) -> u64 {
+	// SAFETY: `needed` takes nothing and returns an unsigned long.
+	std::hint::black_box(*plugin + unsafe { needed() })
+}
+
+fn main() {
+	swole::main();
+}
+"#
+		),
+	)
+	.unwrap();
+	// Each entry hundreds of bytes longer, which moves the loader's allocations past an alignment.
+	let long = vec!["x".repeat(200); 4].join("/");
+	let mut counts = Vec::new();
+	// The third run adds an entry of the caller's own, which the benchmark's read of the search
+	// path labels a series of its own, wherever the build is.
+	for (target, caller) in [("t", None), (long.as_str(), None), ("t", Some("/opt/swole-sdk/lib"))] {
+		let metrics = dir.join("metrics.json");
+		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
+		match caller {
+			Some(caller) => command.env("LD_LIBRARY_PATH", caller),
+			None => command.env_remove("LD_LIBRARY_PATH"),
+		};
+		let out = command
+			.args(["sim", "--no-cache", "--out", metrics.to_str().unwrap()])
+			.current_dir(&dir)
+			.env("CARGO_TARGET_DIR", dir.join(target))
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.output()
+			.unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let metrics: serde_json::Value = serde_json::from_slice(&std::fs::read(metrics).unwrap()).unwrap();
+		let metrics = &metrics["samples"][0]["metrics"];
+		assert!(metrics["a/benches/y.rs::libraries"].is_object(), "{metrics}");
+		let metrics = metrics["a/benches/x.rs::addresses"].clone();
+		for measure in ["instructions", "estimated cycles"] {
+			assert!(
+				metrics.as_object().unwrap().keys().any(|key| key.starts_with(measure)),
+				"{metrics}"
+			);
+		}
+		counts.push(metrics);
+	}
+	assert_eq!(counts[0], counts[1]);
+	let labels = |metrics: &serde_json::Value| metrics.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+	assert!(
+		labels(&counts[0]).iter().all(|label| label.contains(" env ")),
+		"{}",
+		counts[0]
+	);
+	assert_ne!(labels(&counts[0]), labels(&counts[2]));
+
+	// `y` opens its library by name without reading the search path, so its local reuse keys on the
+	// path Cargo set: the same one reuses its count, and another entry of the caller's measures
+	// afresh. An entry of the caller's own keeps the cross-host cache out of it.
+	let names = dir.join("names");
+	std::fs::write(&names, "a/benches/y.rs::libraries\n").unwrap();
+	let reused = |caller: &str| {
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.env("LD_LIBRARY_PATH", caller)
+			.arg("sim")
+			.arg("--benchmarks")
+			.arg(&names)
+			.current_dir(&dir)
+			.env("CARGO_TARGET_DIR", dir.join("t"))
+			.env("XDG_CACHE_HOME", dir.join("cache"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.output()
+			.unwrap();
+		let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+		assert!(out.status.success(), "{stderr}");
+		stderr
+	};
+	reused("/opt/swole-sdk-1/lib");
+	let again = reused("/opt/swole-sdk-1/lib");
+	assert!(again.contains("[reused]"), "{again}");
+	let other = reused("/opt/swole-sdk-2/lib");
+	assert!(!other.contains("[reused]"), "{other}");
+}
+
 /// Every mode builds the benchmarks the same way, and the build records the workspace as
 /// `${workspace}`: switching modes recompiles nothing, and two checkouts at paths of different
 /// lengths build the same binary and count the same, whatever the profile asks for debuginfo,
@@ -2987,9 +3459,6 @@ fn sim_shares_contents_across_checkouts() {
 	std::fs::create_dir_all(&source).unwrap();
 	package(&source, "a", "main", &[]);
 	let member = source.join("a");
-	// Written rather than copied, so its mode follows the umask as the `HEAD` checkout's does:
-	// a copy keeps this checkout's mode, which differs from it under a umask other than this
-	// checkout's, and the build's Cargo.lock input would never match across the two.
 	std::fs::write(
 		member.join("Cargo.lock"),
 		std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock")).unwrap(),
@@ -3000,7 +3469,7 @@ fn sim_shares_contents_across_checkouts() {
 	let source = std::fs::read_to_string(&manifest).unwrap();
 	std::fs::write(
 		manifest,
-		source + "\n[[bench]]\nname = \"hidden\"\nharness = false\n\n[[bench]]\nname = \"listing\"\nharness = false\n",
+		source + "\n[[bench]]\nname = \"hidden\"\nharness = false\n\n[[bench]]\nname = \"listing\"\nharness = false\n\n[workspace]\n",
 	)
 	.unwrap();
 	std::fs::write(
@@ -3117,6 +3586,15 @@ fn sampled() -> u64 {
 	std::thread::spawn(|| std::hint::black_box(1)).join().unwrap()
 }
 
+fn ia32cap() -> u64 {
+	std::env::var_os("OPENSSL_ia32cap").map_or(3, |value| value.len() as u64)
+}
+
+#[swole::bench(setup = ia32cap)]
+fn masked(n: &u64) -> u64 {
+	(0..*n).map(std::hint::black_box).sum()
+}
+
 fn main() { swole::main(); }
 "#,
 	)
@@ -3136,6 +3614,30 @@ fn main() { swole::main(); }
 	git(&member, &["commit", "-qm", "benchmarks"]);
 	let other = home.join("other");
 	git(&member, &["clone", "-q", ".", other.to_str().unwrap()]);
+	// One checkout as umask 0022 writes it, the other as 0002 does, which share a pre-build hit.
+	let chmod = |repo: &Path, file: u32, dir: u32| {
+		use std::os::unix::fs::PermissionsExt;
+		let mut pending = vec![repo.to_owned()];
+		while let Some(dir_path) = pending.pop() {
+			std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(dir)).unwrap();
+			for entry in std::fs::read_dir(&dir_path).unwrap() {
+				let entry = entry.unwrap();
+				if entry.file_name() == ".git" {
+					continue;
+				}
+				match entry.file_type().unwrap().is_dir() {
+					true => pending.push(entry.path()),
+					false => std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(file)).unwrap(),
+				}
+			}
+		}
+	};
+	chmod(&member, 0o644, 0o755);
+	chmod(&other, 0o664, 0o775);
+	let chmod_one = |path: &Path, mode: u32| {
+		use std::os::unix::fs::PermissionsExt;
+		std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+	};
 
 	let key = home.join("key");
 	std::fs::write(&key, [7; 32]).unwrap();
@@ -3197,6 +3699,15 @@ fn main() { swole::main(); }
 	let (_, stderr) = run(&other, &cache_b, read, &["HEAD"], &[]);
 	assert_eq!(stderr.matches("[reused]").count(), 2, "{stderr}");
 	assert!(!stderr.contains("building benchmarks"), "{stderr}");
+	// An executable bit Git tracks is a build input, which Cargo then builds the same benchmark from.
+	let lib = other.join("src/lib.rs");
+	let (_, stderr) = run(&other, &cache_b, read, &[], &[]);
+	assert!(!stderr.contains("building benchmarks"), "{stderr}");
+	chmod_one(&lib, 0o775);
+	let (_, stderr) = run(&other, &cache_b, read, &[], &[]);
+	assert!(stderr.contains("building benchmarks"), "{stderr}");
+	assert!(stderr.contains("[reused] benches/main.rs::read"), "{stderr}");
+	chmod_one(&lib, 0o664);
 	let previous_requests = server.state.lock().unwrap().requests.len();
 	let (fresh, _) = run(&other, &cache_b, read, &["--no-cache"], &[]);
 	assert_eq!(server.state.lock().unwrap().requests.len(), previous_requests);
@@ -3241,6 +3752,40 @@ fn main() { swole::main(); }
 	assert!(stderr.contains("building benchmarks"), "{stderr}");
 	assert!(stderr.contains("[reused] benches/main.rs::read"), "{stderr}");
 	assert!(reuse_line(&stderr).starts_with("1 of 2"), "{stderr}");
+
+	// A benchmark that reads sim's RDRAND mask publishes without an environment key, replays
+	// before and after a build, and fails against the warm cache once the variable is exported.
+	let masked = &["benches/main.rs::masked"];
+	let previous_results = results();
+	let (cold, stderr) = run(&member, &cache_a, masked, &[], &[]);
+	assert_eq!(results(), previous_results + 1, "{stderr}");
+	let (replayed, stderr) = run(&other, &cache_b, masked, &[], &[]);
+	assert!(
+		stderr.contains("[reused]") && !stderr.contains("building benchmarks"),
+		"{stderr}"
+	);
+	assert_eq!(replayed["benchmarks"], cold["benchmarks"]);
+	let (_, stderr) = run(
+		&other,
+		&home.join("cache-masked"),
+		&[masked[0], "benches/main.rs::sampled"],
+		&[],
+		&[],
+	);
+	assert!(stderr.contains("building benchmarks"), "{stderr}");
+	assert!(stderr.contains("[reused] benches/main.rs::masked"), "{stderr}");
+	let selection = cache_b.join("selection");
+	std::fs::write(&selection, masked[0]).unwrap();
+	let exported = command(&other, &cache_b)
+		.env("OPENSSL_ia32cap", "~0x0")
+		.arg("--benchmarks")
+		.arg(selection)
+		.args(["--", "--target-dir", "custom-target", "--bench", "main"])
+		.output()
+		.unwrap();
+	let stderr = String::from_utf8_lossy(&exported.stderr);
+	assert!(!exported.status.success(), "{stderr}");
+	assert!(stderr.contains("OPENSSL_ia32cap is set to ~0x0"), "{stderr}");
 
 	let key = ("SWOLE_SIM_ENV_KEY_FILE", key.to_str().unwrap());
 	let list = |repo: &Path, cache: &Path, row: Option<&str>| {
@@ -4333,4 +4878,73 @@ fn a_sim_compare_reuses_the_other_sides_count_when_nothing_it_read_differs() {
 	let (fresh, _, _) = compare(&["--no-cache"]);
 	assert_eq!(changed, fresh);
 	assert_eq!(repeated, fresh);
+}
+
+#[test]
+fn doctor_reports_each_check_and_changes_nothing() {
+	let dir = scratch("doctor");
+	// Its cache is the scratch checkout, which the probes leave as empty as they found it.
+	let run = |args: &[&str]| {
+		Command::new(env!("CARGO_BIN_EXE_swole"))
+			.arg("doctor")
+			.args(args)
+			.current_dir(&*dir)
+			.env("XDG_CACHE_HOME", &*dir)
+			.output()
+			.unwrap()
+	};
+	let out = run(&["--json"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let doctor: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+	assert_eq!(doctor["schema_version"], 1, "{doctor}");
+	assert!(doctor["executable"]["path"].is_string(), "{doctor}");
+	let checks = doctor["checks"].as_array().unwrap();
+	let names: Vec<&str> = checks.iter().map(|check| check["name"].as_str().unwrap()).collect();
+	for name in [
+		"quick_counters",
+		"bench_counters",
+		"perf_kernel",
+		"sampling",
+		"offcpu_tracing",
+		"cpufreq_governor",
+		"valgrind",
+		"valgrind_cpu_features",
+		"stack_limit",
+		"tmp_exec",
+		"objdump",
+		"test_sandbox",
+		"test_io_uring",
+	] {
+		assert!(names.contains(&name), "{name}: {doctor}");
+	}
+	let mut degraded = Vec::new();
+	for check in checks {
+		let state = check["state"].as_str().unwrap();
+		assert!(
+			["available", "denied", "unsupported", "indeterminate"].contains(&state),
+			"{check}"
+		);
+		assert!(!check["unlocks"].as_str().unwrap().is_empty(), "{check}");
+		// A denied check is one the host can grant, so it says how.
+		if state == "denied" {
+			assert!(!check["fix"].as_array().unwrap().is_empty(), "{check}");
+		}
+		if state != "available" {
+			degraded.push(check["name"].clone());
+		}
+	}
+	assert_eq!(doctor["degraded"], serde_json::Value::from(degraded), "{doctor}");
+	// The dev shell's Valgrind presents its CPU without the cache any count writes.
+	let features = checks
+		.iter()
+		.find(|check| check["name"] == "valgrind_cpu_features")
+		.unwrap();
+	assert_ne!(features["state"], "indeterminate", "{features}");
+	// The text form names every check too.
+	let text = run(&[]);
+	assert!(text.status.success(), "{}", String::from_utf8_lossy(&text.stderr));
+	let text = String::from_utf8(text.stdout).unwrap();
+	assert!(names.iter().all(|name| text.contains(name)), "{text}");
+	assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0);
+	assert!(!run(&["--yaml"]).status.success());
 }

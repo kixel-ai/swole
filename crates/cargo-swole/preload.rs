@@ -342,6 +342,8 @@ extern "C" fn init() {
 	unsafe { __register_atfork(None, None, Some(loaded), core::ptr::null_mut()) };
 	#[cfg(not(threads))]
 	{
+		#[cfg(target_arch = "x86_64")]
+		emulate::init();
 		trace::init();
 		trace::prime();
 		// SAFETY: as above.
@@ -1057,6 +1059,10 @@ pub unsafe extern "C" fn thrd_create(
 // What the process reads of its host, for every library that pins its clock and randomness.
 #[cfg(not(any(threads, test_shim)))]
 mod trace;
+
+// The clock and randomness instructions swole patches out of an executable it runs under Valgrind.
+#[cfg(all(target_arch = "x86_64", not(any(threads, test_shim))))]
+mod emulate;
 
 // Heap allocations: built with `--cfg heap`, the library also counts the allocations the process
 // makes while the harness's meter has it count, for swole's allocation pass alone, so no other

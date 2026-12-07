@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
-use super::cache::{Cache, Roots, observe, tree, unsettled, variable};
+use super::cache::{Cache, Roots, observe, source, tree, unsettled, variable};
 use crate::inputs::{Artifact, ArtifactDirs, build_script_output};
 use crate::task_cache::{Input, Key};
 
@@ -40,6 +40,9 @@ pub(crate) struct Request {
 	pub(crate) root: PathBuf,
 	vars: serde_json::Map<String, Value>,
 	env: BTreeMap<String, Value>,
+	/// The caller's `RUST_LOG`, which its tests inherit; `None` when Cargo's `[env]` sets it,
+	/// which `env` then keys.
+	log: Option<Option<String>>,
 }
 
 /// A test binary a recorded build made, with its tests, as a batch's key names it.
@@ -88,8 +91,13 @@ fn builds(name: &str) -> bool {
 		"NIX_NO_",
 		"NIX_IGNORE",
 	];
-	// Secrets never move a build, and are never keyed, even as a digest.
-	if name.ends_with("_TOKEN") || name.ends_with("_SECRET") || name.contains("PASSWORD") {
+	// Secrets never move a build, and are never keyed, even as a digest. Only a test reads the
+	// diagnostics variables, unless a build script says it reruns on them, which keys them.
+	if matches!(name, "RUST_BACKTRACE" | "RUST_LOG")
+		|| name.ends_with("_TOKEN")
+		|| name.ends_with("_SECRET")
+		|| name.contains("PASSWORD")
+	{
 		return false;
 	}
 	NAMES.contains(&name) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
@@ -243,7 +251,13 @@ impl Request {
 			)
 			.map(|(name, value)| (name, Value::from(variable(&roots, value))))
 			.collect();
-		Ok(Some(Self { root, vars, env }))
+		let log = (!configured.contains("RUST_LOG")).then(|| caller.get("RUST_LOG").cloned());
+		Ok(Some(Self { root, vars, env, log }))
+	}
+
+	/// The caller's `RUST_LOG` each test inherits, set or not, unless Cargo's `[env]` sets it.
+	pub(crate) fn log(&self) -> Option<Option<&str>> {
+		self.log.as_ref().map(Option::as_deref)
 	}
 
 	fn key(&self, cache: &Cache, package: &str) -> Key {
@@ -403,7 +417,8 @@ impl Built {
 				return Err(format!("{} passes opaque arguments to the linker", output.display()));
 			}
 		}
-		let inputs = inputs(roots, request, self, |name| {
+		// sim's pre-build cache is shared across checkouts, which a umask leaves with different modes.
+		let inputs = inputs(roots, request, self, source, |name| {
 			environment(name).ok_or_else(|| Unkeyed(format!("cannot verify build environment variable {name}")))
 		})
 		.map_err(|Unkeyed(why)| why)?;
@@ -412,6 +427,19 @@ impl Built {
 			.into_iter()
 			.chain(inputs.packages.into_values().flatten())
 			.collect())
+	}
+}
+
+impl Built {
+	/// Each build script's `OUT_DIR`, as Cargo reports it and as it resolves: a script can write
+	/// either spelling into a generated source, such as one that canonicalizes its `OUT_DIR`.
+	fn out_dirs(&self) -> Vec<PathBuf> {
+		let mut dirs: Vec<PathBuf> = self.scripts.values().flat_map(BTreeMap::keys).cloned().collect();
+		let resolved: Vec<PathBuf> = dirs.iter().map(|out| crate::cargo::resolve(out)).collect();
+		dirs.extend(resolved);
+		dirs.sort();
+		dirs.dedup();
+		dirs
 	}
 }
 
@@ -456,7 +484,7 @@ pub(super) fn record(
 	if !roots.checkout().contains(&request.root) {
 		return Ok(());
 	}
-	let inputs = match inputs(roots, request, built, |var| Ok(env(roots, var))) {
+	let inputs = match inputs(roots, request, built, observe, |var| Ok(env(roots, var))) {
 		Ok(inputs) => inputs,
 		Err(Unkeyed(why)) => {
 			eprintln!(
@@ -537,11 +565,13 @@ struct Inputs {
 	packages: BTreeMap<PathBuf, Vec<Input>>,
 }
 
-/// The inputs of the build `built` reports.
+/// The inputs of the build `built` reports, each pure Cargo or rustc one as `observe` says: what
+/// a build script reruns on is always [`tree`]'s, which keeps every permission bit.
 fn inputs(
 	roots: &Roots,
 	request: &Request,
 	built: &Built,
+	observe: fn(&Path, bool) -> String,
 	environment: impl Fn(&str) -> Result<Input, Unkeyed>,
 ) -> Result<Inputs, Unkeyed> {
 	let file = |path: &Path| -> Option<Input> {
@@ -617,6 +647,7 @@ fn inputs(
 		let dep = built.artifacts.copied_dep_info(id, output).map_err(Unkeyed)?;
 		deps.push((built.local[id].clone(), dep));
 	}
+	let outputs = built.out_dirs();
 	for (manifest, path) in &deps {
 		let Some(inputs) = packages.get_mut(manifest) else {
 			continue;
@@ -646,12 +677,7 @@ fn inputs(
 				let source = root.join(source);
 				// The target directory can also hold sources. Only Cargo's reported OUT_DIRs
 				// hold generated files whose inputs the build scripts key instead.
-				let generated = built
-					.scripts
-					.values()
-					.flat_map(BTreeMap::keys)
-					.any(|out| source.starts_with(out));
-				if generated || pinned(&source) {
+				if outputs.iter().any(|out| source.starts_with(out)) || pinned(&source) {
 					continue;
 				}
 				inputs.extend(file(&source));
@@ -800,6 +826,7 @@ fn members(root: &Path) -> Result<Vec<PathBuf>, Unkeyed> {
 mod tests {
 	use super::*;
 	use crate::cargo::Scratch;
+	use crate::test::cache::current;
 
 	#[test]
 	fn reads_every_prerequisite_a_dep_info_line_names() {
@@ -822,6 +849,8 @@ mod tests {
 			root: root.clone(),
 			vars: Default::default(),
 			env: BTreeMap::new(),
+
+			log: Some(None),
 		};
 		let output = root.join("output");
 		let mut built = Built::default();
@@ -836,6 +865,21 @@ mod tests {
 			let why = built.sim_inputs(&roots, &request, |_| None).unwrap_err();
 			assert!(why.contains("opaque arguments to the linker"), "{why}");
 		}
+	}
+
+	#[test]
+	fn names_an_out_dir_as_reported_and_as_resolved() {
+		let scratch = Scratch::create().unwrap();
+		let root = scratch.0.canonicalize().unwrap();
+		std::fs::create_dir_all(root.join("real/out")).unwrap();
+		std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+		let mut built = Built::default();
+		built.scripts.insert(
+			"dep".into(),
+			BTreeMap::from([(root.join("link/out"), BTreeSet::new())]),
+		);
+		let dirs = built.out_dirs();
+		assert_eq!(dirs, [root.join("link/out"), root.join("real/out")]);
 	}
 
 	#[test]
@@ -857,6 +901,8 @@ mod tests {
 			"CARGO_REGISTRY_TOKEN",
 			"TERM",
 			"MBX_REMOTE_URL",
+			"RUST_BACKTRACE",
+			"RUST_LOG",
 		] {
 			assert!(!builds(name), "{name}");
 		}
@@ -897,6 +943,8 @@ mod tests {
 			root: root.clone(),
 			vars: Default::default(),
 			env: Default::default(),
+
+			log: Some(None),
 		};
 		let manifest = root.join("app/Cargo.toml");
 		let mut built = Built::default();
@@ -909,13 +957,68 @@ mod tests {
 				"env": [],
 			}))
 			.unwrap();
-		let Ok(inputs) = inputs(&roots, &request, &built, |var| Ok(env(&roots, var))) else {
+		let Ok(inputs) = inputs(&roots, &request, &built, observe, |var| Ok(env(&roots, var))) else {
 			panic!("the build is keyed");
 		};
 		// The workspace's task is found before the target directory is known, and a package's after.
 		let named = roots.relative(&header).unwrap();
 		assert!(!inputs.workspace.iter().any(|input| input.path == named));
 		assert!(inputs.packages[&manifest].iter().any(|input| input.path == named));
+	}
+
+	#[test]
+	fn sim_keys_what_a_script_watches_with_its_umask_bits() {
+		use std::os::unix::fs::PermissionsExt;
+		let scratch = Scratch::create().unwrap();
+		let root = scratch.0.join("ws");
+		let target = root.join("target");
+		let unit = target.join("debug/build/app/1");
+		let output = unit.join("run/stdout");
+		std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+		std::fs::create_dir_all(root.join("app/src")).unwrap();
+		std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\n").unwrap();
+		let manifest = root.join("app/Cargo.toml");
+		let fixture = root.join("app/fixture");
+		std::fs::write(&manifest, "").unwrap();
+		std::fs::write(&fixture, "fixture").unwrap();
+		std::fs::write(&output, "cargo:rerun-if-changed=fixture\n").unwrap();
+		let roots = Roots::new(&root, Some(&target)).unwrap();
+		let request = Request {
+			root: root.clone(),
+			vars: Default::default(),
+			env: Default::default(),
+			log: Some(None),
+		};
+		let id = "path+file:///ws/app#0.1.0";
+		let mut built = Built::default();
+		built.local.insert(id.into(), manifest.clone());
+		built
+			.note(&json!({
+				"reason": "build-script-executed",
+				"package_id": id,
+				"out_dir": unit.join("out"),
+				"env": [],
+			}))
+			.unwrap();
+		let mode = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+		mode(&manifest, 0o644);
+		mode(&fixture, 0o644);
+		let Ok(inputs) = inputs(&roots, &request, &built, source, |var| Ok(env(&roots, var))) else {
+			panic!("the build is keyed");
+		};
+		let package = &inputs.packages[&manifest];
+		let input = |path: &Path| {
+			let named = roots.relative(path).unwrap();
+			package.iter().find(|input| input.path == named).unwrap()
+		};
+		let (manifest_input, fixture_input) = (input(&manifest), input(&fixture));
+		assert!(manifest_input.seen.starts_with("source:"), "{}", manifest_input.seen);
+		assert!(fixture_input.seen.starts_with("file:"), "{}", fixture_input.seen);
+		// A umask's group-write bit misses only where the script, which can embed it, watches.
+		mode(&manifest, 0o664);
+		mode(&fixture, 0o664);
+		assert_eq!(current(&roots, manifest_input).as_ref(), Some(&manifest_input.seen));
+		assert_ne!(current(&roots, fixture_input).as_ref(), Some(&fixture_input.seen));
 	}
 
 	fn members_of(root: &Path) -> Result<Vec<PathBuf>, String> {

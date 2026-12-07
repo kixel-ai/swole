@@ -607,6 +607,315 @@ mod order {
 	assert_ne!(one, run("8", "1", true));
 }
 
+#[cfg(target_os = "macos")]
+mod macos {
+	use super::*;
+
+	fn strict(dir: &Path, args: &[&str]) -> Command {
+		installed(Path::new(env!("CARGO_BIN_EXE_swole")), dir, args)
+	}
+
+	/// The test interposer's clock, randomness, and wait checks, on the waits std, tokio, and
+	/// libSystem's callers reach; that a runner opts out of it; and that no pass is cached.
+	#[test]
+	fn rejects_expired_waits_and_allows_ready_io_and_paused_time() {
+		let dir = fixture(
+			"swole-test-macos-clock",
+			r#"
+#[cfg(test)]
+mod clock {
+	use std::cell::UnsafeCell;
+	use std::hash::BuildHasher;
+	use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+	use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+	const MS: Duration = Duration::from_millis(1);
+	const SPAN: libc::timespec = libc::timespec { tv_sec: 0, tv_nsec: 1_000_000 };
+
+	#[test]
+	fn native_sleep() { std::thread::sleep(MS); }
+
+	#[tokio::test]
+	async fn async_sleep() { tokio::time::sleep(MS).await; }
+
+	#[tokio::test(start_paused = true)]
+	async fn paused() { tokio::time::sleep(Duration::from_secs(3600)).await; }
+
+	#[tokio::test]
+	async fn ready_io() {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		tokio::time::timeout(Duration::from_secs(5), async {
+			let (client, server) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+			client.unwrap();
+			server.unwrap();
+		}).await.unwrap();
+	}
+
+	#[test]
+	fn random_clock() {
+		let mut bytes = [0_u8; 8];
+		assert_eq!(unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) }, 0);
+		let mut more = [0_u8; 8];
+		unsafe { libc::arc4random_buf(more.as_mut_ptr().cast(), more.len()) };
+		let words = unsafe { [libc::arc4random(), libc::arc4random_uniform(1000)] };
+		// std's `HashMap` seeds from CCRandomGenerateBytes.
+		let hashed = std::collections::hash_map::RandomState::new().hash_one(1_u8);
+		let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+		assert_eq!(since.as_secs(), 1767225600);
+		let a = Instant::now();
+		let b = Instant::now();
+		let step = b.duration_since(a).as_nanos();
+		assert!(step > 0);
+		if let Some(path) = std::env::var_os("FX_SAMPLE") {
+			std::fs::write(path, format!("{bytes:?} {more:?} {words:?} {hashed} {step}")).unwrap();
+		}
+	}
+
+	#[test]
+	fn random_batch_a() { batch_sample("a"); }
+	#[test]
+	fn random_batch_b() { batch_sample("b"); }
+	fn batch_sample(name: &str) {
+		if let Some(dir) = std::env::var_os("FX_BATCH_SAMPLES") {
+			let mut word = 0_u64;
+			assert_eq!(unsafe { libc::getentropy((&mut word as *mut u64).cast(), 8) }, 0);
+			std::fs::write(std::path::Path::new(&dir).join(name), word.to_le_bytes()).unwrap();
+		}
+	}
+
+	#[test]
+	fn expired_poll() {
+		unsafe { libc::poll(std::ptr::null_mut(), 0, 1); }
+	}
+
+	fn kqueue() -> i32 {
+		let kq = unsafe { libc::kqueue() };
+		assert!(kq >= 0);
+		kq
+	}
+
+	#[test]
+	fn expired_kevent() {
+		let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+		unsafe { libc::kevent(kqueue(), std::ptr::null(), 0, &mut event, 1, &SPAN); }
+	}
+
+	#[test]
+	fn expired_kevent64() {
+		let mut event: libc::kevent64_s = unsafe { std::mem::zeroed() };
+		unsafe { libc::kevent64(kqueue(), std::ptr::null(), 0, &mut event, 1, 0, &SPAN); }
+	}
+
+	/// A call that only registers changes returns at once, whatever its timeout.
+	#[test]
+	fn registers_changes() {
+		assert_eq!(unsafe { libc::kevent(kqueue(), std::ptr::null(), 0, std::ptr::null_mut(), 0, &SPAN) }, 0);
+	}
+
+	#[test]
+	fn expired_cond() {
+		unsafe {
+			let mut cond = libc::PTHREAD_COND_INITIALIZER;
+			let mut mutex = libc::PTHREAD_MUTEX_INITIALIZER;
+			libc::pthread_mutex_lock(&mut mutex);
+			let mut at: libc::timespec = std::mem::zeroed();
+			libc::clock_gettime(libc::CLOCK_REALTIME, &mut at);
+			libc::pthread_cond_timedwait(&mut cond, &mut mutex, &at);
+		}
+	}
+
+	/// The deadline is on the virtual clock, months before the host's: a wait for it that another
+	/// thread ends passes, rather than expire at once.
+	#[test]
+	fn woken_cond() {
+		struct Shared {
+			cond: UnsafeCell<libc::pthread_cond_t>,
+			mutex: UnsafeCell<libc::pthread_mutex_t>,
+			ready: AtomicBool,
+		}
+		unsafe impl Sync for Shared {}
+		let shared: &'static Shared = Box::leak(Box::new(Shared {
+			cond: UnsafeCell::new(libc::PTHREAD_COND_INITIALIZER),
+			mutex: UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER),
+			ready: AtomicBool::new(false),
+		}));
+		unsafe {
+			libc::pthread_mutex_lock(shared.mutex.get());
+			let signaler = std::thread::spawn(move || {
+				libc::pthread_mutex_lock(shared.mutex.get());
+				shared.ready.store(true, SeqCst);
+				libc::pthread_cond_signal(shared.cond.get());
+				libc::pthread_mutex_unlock(shared.mutex.get());
+			});
+			let mut at: libc::timespec = std::mem::zeroed();
+			libc::clock_gettime(libc::CLOCK_REALTIME, &mut at);
+			at.tv_sec += 30;
+			while !shared.ready.load(SeqCst) {
+				assert_eq!(libc::pthread_cond_timedwait(shared.cond.get(), shared.mutex.get(), &at), 0);
+			}
+			libc::pthread_mutex_unlock(shared.mutex.get());
+			signaler.join().unwrap();
+		}
+	}
+
+	#[test]
+	fn expired_condvar() {
+		let mutex = std::sync::Mutex::new(());
+		let condvar = std::sync::Condvar::new();
+		let _ = condvar.wait_timeout(mutex.lock().unwrap(), MS).unwrap();
+	}
+
+	#[test]
+	fn expired_park() { std::thread::park_timeout(MS); }
+
+	#[test]
+	fn woken_park() {
+		let main = std::thread::current();
+		let ready = std::sync::Arc::new(AtomicBool::new(false));
+		let flag = ready.clone();
+		let unparker = std::thread::spawn(move || {
+			flag.store(true, SeqCst);
+			main.unpark();
+		});
+		while !ready.load(SeqCst) {
+			std::thread::park_timeout(Duration::from_secs(30));
+		}
+		unparker.join().unwrap();
+	}
+}
+"#,
+		);
+		std::fs::write(dir.join("Cargo.toml"), format!("{MANIFEST}\n[dev-dependencies]\nlibc = \"0.2\"\ntokio = {{ version = \"=1.54.1\", features = [\"rt\", \"macros\", \"net\", \"time\", \"test-util\"] }}\n\n[[test]]\nname = \"warp\"\nharness = false\n")).unwrap();
+		// libtest's main thread reads the clock and locks beside the test, so exact clock steps are
+		// sampled by a harness of one thread.
+		std::fs::write(
+			dir.join("tests/warp.rs"),
+			r#"use std::time::Instant;
+fn main() {
+	let a = Instant::now();
+	if std::env::var_os("FX_LOCK").is_some() {
+		// A lock draws a scheduling perturbation, which must not move the clock's steps.
+		unsafe {
+			let mut mutex = libc::PTHREAD_MUTEX_INITIALIZER;
+			libc::pthread_mutex_lock(&mut mutex);
+			libc::pthread_mutex_unlock(&mut mutex);
+		}
+	}
+	let b = Instant::now();
+	let step = b.duration_since(a).as_nanos();
+	assert!(step > 0);
+	std::fs::write(std::env::var_os("FX_SAMPLE").unwrap(), step.to_string()).unwrap();
+}
+"#,
+		)
+		.unwrap();
+		let out = strict(&dir, &["--no-clippy", "--jobs", "1", "clock::"])
+			.output()
+			.unwrap();
+		let report = text(&out);
+		assert!(!out.status.success(), "{report}");
+		for (name, call) in [
+			("native_sleep", "nanosleep"),
+			("async_sleep", "kevent"),
+			("expired_poll", "poll"),
+			("expired_kevent", "kevent"),
+			("expired_kevent64", "kevent64"),
+			("expired_cond", "pthread_cond_timedwait"),
+			("expired_condvar", "pthread_cond_timedwait_relative_np"),
+			("expired_park", "dispatch_semaphore_wait"),
+		] {
+			let result = failure(&report, &format!("clock::{name}"));
+			assert!(result.contains(call) && result.contains("--real-time"), "{result}");
+		}
+		assert!(report.contains("8 passed, 8 failed"), "{report}");
+		// The interposer was installed, and no pass was cached: macOS has no sandbox to keep a
+		// test from the host's network and files.
+		let cache = dir.join("target/swole-cache/swole");
+		let installed: Vec<_> = std::fs::read_dir(&cache)
+			.unwrap()
+			.map(|entry| entry.unwrap().file_name().into_string().unwrap())
+			.collect();
+		assert!(
+			installed
+				.iter()
+				.any(|name| name.starts_with("test-interpose-") && name.ends_with(".dylib")),
+			"{installed:?}"
+		);
+		assert!(!cache.join("test").exists(), "{installed:?}");
+		let out = strict(&dir, &["--no-clippy", "--real-time", "native_sleep", "async_sleep"])
+			.output()
+			.unwrap();
+		assert!(
+			out.status.success() && text(&out).contains("2 passed"),
+			"{}",
+			text(&out)
+		);
+		let sample = |warp: bool, seed: &str| {
+			let path = dir.join("sample");
+			let mut args = vec!["--no-clippy", "--shuffle", seed, "random_clock"];
+			if warp {
+				args.push("--time-warp");
+			}
+			let out = strict(&dir, &args).env("FX_SAMPLE", &path).output().unwrap();
+			assert!(out.status.success(), "{}", text(&out));
+			std::fs::read_to_string(path).unwrap()
+		};
+		let batches = strict(&dir, &["--no-clippy", "--jobs", "2", "random_batch"])
+			.env("FX_BATCH_SAMPLES", &*dir)
+			.output()
+			.unwrap();
+		assert!(batches.status.success(), "{}", text(&batches));
+		assert_ne!(
+			std::fs::read(dir.join("a")).unwrap(),
+			std::fs::read(dir.join("b")).unwrap()
+		);
+		let fixed = sample(false, "7");
+		assert!(fixed.ends_with(" 1000"), "{fixed}");
+		// The randomness replays under libtest's threads; the clock's steps only without them, and
+		// follow the seed.
+		let entropy = |sample: &str| sample.rsplit_once(' ').unwrap().0.to_owned();
+		let warped = sample(true, "7");
+		assert_eq!(entropy(&warped), entropy(&sample(true, "7")));
+		assert_eq!(entropy(&fixed), entropy(&warped));
+		let steps = |seed: &str, lock: bool| {
+			let path = dir.join("steps");
+			let mut command = strict(&dir, &["--no-clippy", "--shuffle", seed, "warp", "--time-warp"]);
+			command.env("FX_SAMPLE", &path);
+			if lock {
+				command.env("FX_LOCK", "1");
+			}
+			let out = command.output().unwrap();
+			assert!(out.status.success(), "{}", text(&out));
+			std::fs::read_to_string(path).unwrap()
+		};
+		let stepped = steps("7", false);
+		assert_eq!(stepped, steps("7", false));
+		assert_ne!(stepped, steps("8", false));
+		// A lock between the reads draws from the scheduler's counter alone.
+		assert_eq!(stepped, steps("7", true));
+		// A configured runner, as `xcrun simctl spawn` is, may run the test elsewhere, so the test
+		// runs without the interposer, and its sleep passes.
+		std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+		std::fs::write(dir.join("runner.sh"), "#!/bin/sh\nexec \"$@\"\n").unwrap();
+		std::fs::set_permissions(
+			dir.join("runner.sh"),
+			std::os::unix::fs::PermissionsExt::from_mode(0o755),
+		)
+		.unwrap();
+		std::fs::write(
+			dir.join(".cargo/config.toml"),
+			"[target.'cfg(all())']\nrunner = \"./runner.sh\"\n",
+		)
+		.unwrap();
+		let out = strict(&dir, &["--no-clippy", "native_sleep"]).output().unwrap();
+		assert!(
+			out.status.success() && text(&out).contains("1 passed"),
+			"{}",
+			text(&out)
+		);
+	}
+}
+
 #[cfg(all(
 	target_os = "linux",
 	target_env = "gnu",
@@ -1014,6 +1323,90 @@ mod isolation {{
 		let after = std::fs::metadata(dir.join("fixture")).unwrap();
 		assert_eq!(after.permissions(), before.permissions());
 		assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+	}
+
+	/// A failing test sees the caller's `RUST_BACKTRACE` and `RUST_LOG` but no other variable of
+	/// its, and what it logs straight to stderr shows; a pass replays whatever `RUST_BACKTRACE`
+	/// says, but only under the `RUST_LOG` it ran with, and neither variable rebuilds.
+	#[test]
+	fn forwards_the_callers_diagnostics_and_keys_only_rust_log() {
+		// One package of one library, so a run whose build inputs match replays without Cargo.
+		let dir = scratch("swole-test-diagnostics");
+		std::fs::create_dir_all(dir.join("src")).unwrap();
+		std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"fx\"\nedition = \"2024\"\n").unwrap();
+		std::fs::write(
+			dir.join("src/lib.rs"),
+			r#"
+#[cfg(test)]
+mod diagnostics {
+	#[test] fn passes() {}
+	#[test] fn shows() {
+		let var = |name| std::env::var(name).unwrap_or_else(|_| "absent".to_owned());
+		if var("RUST_LOG") == "fail" {
+			// As a logger does, past libtest's capture.
+			std::io::Write::write_all(&mut std::io::stderr(), b"logged straight to stderr\n").unwrap();
+			panic!("seen backtrace={} log=fail host={}", var("RUST_BACKTRACE"), var("FX_HOST_ONLY"));
+		}
+	}
+}
+"#,
+		)
+		.unwrap();
+		// Outside the workspace, whose files it would otherwise move while the first run builds.
+		let cache = scratch("swole-test-diagnostics-cache");
+		let run = |env: &[(&str, &str)]| {
+			let mut command = strict(&dir, &["--no-clippy", "--jobs", "1", "diagnostics::"]);
+			command
+				.env("XDG_CACHE_HOME", &*cache)
+				.env_remove("RUST_BACKTRACE")
+				.env_remove("RUST_LOG")
+				.env("FX_HOST_ONLY", "private")
+				.envs(env.iter().copied());
+			let out = command.output().unwrap();
+			(out.status.success(), text(&out))
+		};
+		let (passed, report) = run(&[]);
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(
+			passed && report.contains("2 passed") && !report.contains("replayed"),
+			"{report}"
+		);
+
+		// The first build of a fresh workspace is not recorded, since files appear in it as it builds.
+		let (passed, report) = run(&[]);
+		assert!(passed && report.contains(REPLAYED), "{report}");
+
+		// A variable the tests read but no build does leaves the recorded build and pass standing.
+		let (passed, report) = run(&[("RUST_BACKTRACE", "1")]);
+		assert!(
+			passed && report.contains(SKIPPED) && report.contains(REPLAYED),
+			"{report}"
+		);
+
+		// Another `RUST_LOG` runs the batch again, without rebuilding, and records it apart.
+		let (passed, report) = run(&[("RUST_LOG", "debug")]);
+		assert!(passed && !report.contains("replayed"), "{report}");
+		assert!(!report.contains("Compiling "), "{report}");
+		let (passed, report) = run(&[("RUST_LOG", "debug")]);
+		assert!(
+			passed && report.contains(SKIPPED) && report.contains(REPLAYED),
+			"{report}"
+		);
+
+		// Both reach a failing test, whose pass under no `RUST_LOG` does not replay, and the
+		// caller's other variables do not.
+		let (passed, report) = run(&[("RUST_BACKTRACE", "1"), ("RUST_LOG", "fail")]);
+		assert!(!passed, "{report}");
+		assert!(
+			report.contains("seen backtrace=1 log=fail host=absent")
+				&& report.contains("stack backtrace")
+				&& report.contains("logged straight to stderr"),
+			"{report}"
+		);
 	}
 
 	/// Whether a fork of this test binary may create the user, network, IPC, and mount namespaces a

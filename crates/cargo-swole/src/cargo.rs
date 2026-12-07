@@ -192,8 +192,27 @@ impl Scratch {
 		Self::in_dir(&parent)
 	}
 
+	/// Creates scratch that only SYSTEM and Administrators may open, under a directory only they may
+	/// replace entries of, as an elevated process's files must be, out of an unelevated run's reach.
+	#[cfg(windows)]
+	pub(crate) fn administrators() -> Result<Self, String> {
+		Self::made(
+			&crate::windows::system_temp()?,
+			crate::windows::administrators_directory,
+		)
+	}
+
 	/// Creates scratch under the given parent.
 	pub(crate) fn in_dir(parent: &Path) -> Result<Self, String> {
+		#[cfg(unix)]
+		let create = |dir: &Path| std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(dir);
+		#[cfg(windows)]
+		let create = crate::windows::private_directory;
+		Self::made(parent, create)
+	}
+
+	/// Creates scratch under `parent` with `create`.
+	fn made(parent: &Path, create: impl Fn(&Path) -> std::io::Result<()>) -> Result<Self, String> {
 		static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 		// A directory already there may be another user's, or one a killed run left to a process
 		// whose ID this one now has, so it is never reused, and the next name is tried instead.
@@ -201,11 +220,7 @@ impl Scratch {
 		for _ in 0..64 {
 			let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 			let dir = parent.join(format!("swole-scratch-{}-{n}", std::process::id()));
-			#[cfg(unix)]
-			let created = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir);
-			#[cfg(windows)]
-			let created = crate::windows::private_directory(&dir);
-			match created {
+			match create(&dir) {
 				Ok(()) => return Ok(Self(dir)),
 				Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = dir,
 				Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
@@ -371,6 +386,22 @@ pub(crate) fn unused_rpaths(env: &BTreeMap<String, String>, root: &Path) -> Resu
 		}
 	}
 	Ok(changed)
+}
+
+/// Gives `launch` back each linker variable `set` changed for the build, where the launch still
+/// holds the value the build got, at its value in `restore`: what the launch would have held
+/// without the change.
+#[cfg(unix)]
+fn unlink(launch: &mut BTreeMap<String, String>, restore: &BTreeMap<String, String>, set: &BTreeMap<String, String>) {
+	for (name, value) in set {
+		if launch.get(name) != Some(value) {
+			continue;
+		}
+		match restore.get(name) {
+			Some(value) => launch.insert(name.clone(), value.clone()),
+			None => launch.remove(name),
+		};
+	}
 }
 
 /// The rustflags a build gives Cargo, around those the environment sets.
@@ -1989,6 +2020,27 @@ fn build(
 		cargo.arg("--benches");
 	}
 	cargo.args(args).current_dir(dir).stdout(Stdio::piped());
+	// The linker variables changed for the build, at the values the build got, which a launch
+	// gets back as the caller set them.
+	#[cfg(unix)]
+	let mut relinked: BTreeMap<String, String> = BTreeMap::new();
+	// A Nix shell's empty `$out/lib` rpath would bake the checkout's path into each benchmark. The
+	// shell's `$out` is `<dir>/outputs/out` under the directory it was entered from, which a base
+	// `bench` builds in another worktree shares with the working tree's build, so both drop it.
+	#[cfg(unix)]
+	{
+		let shell = env
+			.get("out")
+			.and_then(|out| Path::new(out).parent()?.parent())
+			.filter(|dir| dir.is_dir());
+		let mut linked = env.clone();
+		for root in std::iter::once(workspace).chain(shell) {
+			let changed = unused_rpaths(&linked, root)?;
+			relinked.extend(changed.clone());
+			linked.extend(changed.clone());
+			cargo.envs(changed);
+		}
+	}
 	let rustflags = rustflags(&mut cargo, dir, args, &env, &bench_flags(workspace)?)?;
 	eprintln!("swole: building benchmarks in {}", dir.display());
 	let mut child = cargo.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
@@ -2028,6 +2080,32 @@ fn build(
 	}
 	let (native_paths, pkg_config_scripts) = native.resolve(export_root.unwrap_or(dir), workspace)?;
 	let mut launches = launches(captures)?;
+	#[cfg(unix)]
+	if !relinked.is_empty() {
+		// A launch holds the caller's value, unless a Cargo `[env]` names the variable: Cargo then
+		// resolves it by rules swole leaves to Cargo, so a probe with the caller's environment says
+		// what the launch would have held.
+		let configured = launch_env_keys(dir, args, &env)?;
+		let overlap: Vec<String> = relinked
+			.keys()
+			.filter(|name| configured.contains(*name))
+			.cloned()
+			.collect();
+		let mut restore = env.clone();
+		if !overlap.is_empty() {
+			let probed = probe_with_env(dir, args, &env, &overlap)?;
+			let first = probed.first().ok_or("cargo ran no build script for the probe")?;
+			for name in &overlap {
+				match first.launch.get(name) {
+					Some(value) => restore.insert(name.clone(), value.clone()),
+					None => restore.remove(name),
+				};
+			}
+		}
+		for launch in launches.values_mut() {
+			unlink(&mut launch.env, &restore, &relinked);
+		}
+	}
 	// The fingerprint reads GLIBC_TUNABLES from swole's environment, so a Cargo `[env]`
 	// that sets another would count under a label that does not describe it.
 	let tunables = std::env::var("GLIBC_TUNABLES").ok();
@@ -2520,6 +2598,28 @@ mod tests {
 		.map(|(name, value)| (name.to_owned(), value))
 		.collect();
 		assert_eq!(changed, expected);
+	}
+
+	#[test]
+	#[cfg(unix)]
+	fn gives_a_launch_back_only_the_linker_flags_swole_changed() {
+		let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+			pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+		};
+		let caller = map(&[("NIX_LDFLAGS", "-rpath /w/outputs/out/lib -L/x"), ("OTHER", "1")]);
+		let set = map(&[("NIX_LDFLAGS", "-L/x"), ("NIX_LDFLAGS_FOR_BUILD", "-L/y")]);
+		// The build's values reached the launch: it gets the caller's back, or none it had none of.
+		let mut launch = map(&[
+			("NIX_LDFLAGS", "-L/x"),
+			("NIX_LDFLAGS_FOR_BUILD", "-L/y"),
+			("OTHER", "1"),
+		]);
+		unlink(&mut launch, &caller, &set);
+		assert_eq!(launch, caller);
+		// A launch whose value is no longer the build's, as one a Cargo `[env]` set, keeps it.
+		let mut launch = map(&[("NIX_LDFLAGS", "-L/configured"), ("OTHER", "1")]);
+		unlink(&mut launch, &caller, &set);
+		assert_eq!(launch, map(&[("NIX_LDFLAGS", "-L/configured"), ("OTHER", "1")]));
 	}
 
 	#[test]

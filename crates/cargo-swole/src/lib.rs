@@ -18,6 +18,9 @@ mod compare;
 #[cfg(target_os = "linux")]
 mod cores;
 mod diagnose;
+mod doctor;
+#[cfg(any(windows, test))]
+mod etw;
 /// No host but Linux leases a core.
 #[cfg(not(target_os = "linux"))]
 mod cores {
@@ -65,6 +68,8 @@ mod noise;
 	allow(dead_code, reason = "elsewhere it only says the host traces nothing")
 )]
 mod offcpu;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod patch;
 #[cfg_attr(
 	not(target_os = "linux"),
 	allow(dead_code, reason = "elsewhere it only says the host has no perf counters")
@@ -101,25 +106,35 @@ use fingerprint::{Fingerprint, Native};
 /// The hidden argument that runs this executable as the fingerprint's CPU probe.
 const PROBE: &str = "__cpu";
 
+/// The hidden argument that runs this executable as [`write_patched`]'s child.
+#[cfg(unix)]
+const PATCH: &str = "__patch";
+
 const USAGE: &str = "\
 usage: swole quick [<base>] [options] [-- cargo bench args...]
        swole sim [<base>] [options] [-- cargo bench args...]
        swole bench [<base>] [options] [-- cargo bench args...]
-       swole inspect <benchmark> [<base>] [-- cargo bench args...]
+       swole inspect [--native] <benchmark> [<base>] [-- cargo bench args...]
        swole bisect <good> <bad> [--mode quick|sim] [options] [-- cargo bench args...]
        swole list [-- cargo bench args...]
        swole test [<filter>...] [options] [-- cargo test args...]
        swole fingerprint quick|sim|bench
+       swole doctor [--json]
 
 quick counts each benchmark once, natively, with this host's perf counters, and with <base>
 again to learn its noise; sim counts each under Valgrind, the same on any host that shares its
 fingerprint; bench times each by wall clock, with every perf counter this host allows. With
 <base>, a commit, each measures <base> too, in a worktree of its own under ~/.cache/swole, and
-prints each change. test runs the workspace's tests instead (swole test --help).
+prints each change. test runs the workspace's tests instead (swole test --help). doctor
+reports what this host lets swole measure and test, and how to grant what it lacks; a run this
+host limits prints a `hint:` line naming each limit (swole doctor --help).
 
 inspect runs one benchmark under Valgrind (Linux, with objdump) and prints its hottest source
 lines and functions, each function's code size, and annotated disassembly, or with <base> what
-changed from it. <benchmark> is a name, or any part of one that names only one.
+changed from it. <benchmark> is a name, or any part of one that names only one. With --native,
+it instead samples a second of the benchmark's calls on this host with precise cycles (Intel
+PEBS alone; AMD is refused for now) and prints each function's, line's, and instruction's share,
+which can move with load; it takes no <base>.
 
 bisect finds the first commit on <bad>'s first-parent history after <good> that counts as <bad>
 does, for the headline that rose most between them (or of the benchmarks --benchmarks names), in
@@ -166,6 +181,16 @@ pub fn main() -> ExitCode {
 		return ExitCode::SUCCESS;
 	}
 	#[cfg(unix)]
+	if args.first().map(String::as_str) == Some(PATCH) {
+		return match patched(&args[1..]) {
+			Ok(()) => ExitCode::SUCCESS,
+			Err(err) => {
+				eprintln!("swole: {err}");
+				ExitCode::FAILURE
+			}
+		};
+	}
+	#[cfg(unix)]
 	if matches!(args.first().map(String::as_str), Some(test::GRANTED | test::BATCH)) {
 		// Returns only when it could not become the batch, which, like any program swole runs,
 		// gets none of the capabilities a wrapper raised.
@@ -181,6 +206,15 @@ pub fn main() -> ExitCode {
 		eprintln!("swole: {err}");
 		return ExitCode::FAILURE;
 	}
+	#[cfg(target_os = "linux")]
+	if args.first().map(String::as_str) == Some(test::sandbox::PROBE) {
+		// As a batch would, with no capability a wrapper raised.
+		if let Err(err) = perf::drop_ambient() {
+			eprintln!("swole: {err}");
+			return ExitCode::FAILURE;
+		}
+		return test::sandbox::probe_here();
+	}
 	if args.first().map(String::as_str) == Some(cargo::CAPTURE) {
 		return match cargo::capture(&args[1..]) {
 			Ok(()) => ExitCode::SUCCESS,
@@ -189,6 +223,11 @@ pub fn main() -> ExitCode {
 				ExitCode::FAILURE
 			}
 		};
+	}
+	// An elevated swole runs nothing itself: it serves its own unelevated run's ETW sessions.
+	#[cfg(windows)]
+	if let Some(code) = etw::broker::enter() {
+		return code;
 	}
 	match perf::drop_ambient().and_then(|()| cli(&args)) {
 		Ok(()) => ExitCode::SUCCESS,
@@ -261,6 +300,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 				print!("{}", metrics::details(None, &counts.shown(), &BTreeMap::new(), &pick));
 				print!("{}", hot::table(&counts, options.all_details));
 				print!("{}", scaling::table(None, &counts.shown()));
+				print!("{}", diagnose::table(&counts.findings(), options.all_details));
 				if let Some(out) = &options.out {
 					metrics::File::counts(&counts, &counter)?.write(out)?;
 					eprintln!("swole: wrote {}", out.display());
@@ -279,6 +319,11 @@ fn cli(args: &[String]) -> Result<(), String> {
 		#[cfg(not(unix))]
 		"test" => Err("swole test needs Unix process groups".to_owned()),
 		"inspect" => inspect::inspect(rest),
+		"doctor" if rest.iter().any(|arg| arg == "--help" || arg == "-h") => {
+			println!("{}", doctor::USAGE);
+			Ok(())
+		}
+		"doctor" => doctor::doctor(rest),
 		"bisect" => bisect::bisect(rest),
 		"list" => {
 			let cargo = match rest.split_first() {
@@ -553,22 +598,35 @@ fn relaunch(command: &Command, program: &OsStr) -> Command {
 /// program's main thread, moving every address after it with the checkout's length. Under
 /// `/tmp`, whose path, unlike `$TMPDIR`'s, is the same on every host, and whose reads
 /// [`inputs`] counts as the launch's. Named as the executable is, which a multi-call program such
-/// as `sh` reads. Removed when dropped.
+/// as `sh` reads. The loader's search path (`LD_LIBRARY_PATH`) reaches each directory the build
+/// owns, such as Cargo's `deps` and each build script's `OUT_DIR`, through a link of one length
+/// beside it, since the loader copies every entry to its heap, moving the addresses, and so the
+/// simulated cache misses, of what comes after with the target directory's length. Each entry
+/// stays in its place, a link resolving as the directory it stands for, so the loader finds the
+/// same libraries, and `dlopen` too. Removed when dropped.
 pub(crate) struct Launch {
 	dir: PathBuf,
 	path: PathBuf,
+	/// The loader's search path through the links, when the command sets one.
+	library_path: Option<OsString>,
 }
 
 impl Launch {
 	/// Only `sim` launches so, which needs Linux.
 	#[cfg(not(unix))]
-	pub(crate) fn new(_: &Command) -> Result<Self, String> {
+	pub(crate) fn new(_: &Command, _: &BTreeMap<PathBuf, String>, _: &[(u64, Vec<u8>)]) -> Result<Self, String> {
 		Err("swole sim needs Linux with Valgrind Callgrind".to_owned())
 	}
 
-	/// Links or copies the program `command` launches, found on its `PATH` as `exec` would find it.
+	/// Links or copies the program `command` launches, found on its `PATH` as `exec` would find it,
+	/// or with `patches`, each a file offset and the bytes to write there, writes a patched copy,
+	/// and links each entry of its loader's search path under one of the directories `owned`.
 	#[cfg(unix)]
-	pub(crate) fn new(command: &Command) -> Result<Self, String> {
+	pub(crate) fn new(
+		command: &Command,
+		owned: &BTreeMap<PathBuf, String>,
+		patches: &[(u64, Vec<u8>)],
+	) -> Result<Self, String> {
 		use std::os::unix::fs::DirBuilderExt;
 		static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 		let program = executable(command)?;
@@ -590,11 +648,19 @@ impl Launch {
 				Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
 				Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
 			}
-			let launch = Self {
+			let mut launch = Self {
 				path: dir.join(name),
 				dir,
+				library_path: None,
 			};
-			match std::fs::hard_link(&target, &launch.path) {
+			let linked = match patches.is_empty() {
+				true => std::fs::hard_link(&target, &launch.path),
+				false => {
+					write_patched(&target, &launch.path, patches)?;
+					Ok(())
+				}
+			};
+			match linked {
 				Ok(()) => {}
 				// `/tmp` on another filesystem, or a file another user owns under
 				// `fs.protected_hardlinks`, such as a Nix store's `sh`.
@@ -614,21 +680,97 @@ impl Launch {
 					));
 				}
 			}
+			if let Some(paths) = launched(command).get(OsStr::new(LIBRARY_PATH)) {
+				launch.library_path = Some(launch.link_libraries(paths, owned)?);
+			}
 			return Ok(launch);
 		}
 	}
 
-	/// `command`, launched through the link or copy. Keeps no `pre_exec` hook `command` has, so
-	/// build it before adding one.
+	/// `paths`, with each entry under a directory `owned` replaced by a link to it at
+	/// `.lib/<index>` in the launch's directory, its index padded to the width of the last one's,
+	/// so every such entry is as long wherever the build is. Split as glibc splits it, on `:` and
+	/// `;`, each separator kept; an entry naming a token the loader expands, such as `$LIB`, stays.
+	#[cfg(unix)]
+	fn link_libraries(&self, paths: &OsStr, owned: &BTreeMap<PathBuf, String>) -> Result<OsString, String> {
+		use std::os::unix::ffi::{OsStrExt, OsStringExt};
+		use std::os::unix::fs::DirBuilderExt;
+		let links = self.dir.join(".lib");
+		let bytes = paths.as_bytes();
+		let entries: Vec<&[u8]> = bytes.split(|byte| matches!(byte, b':' | b';')).collect();
+		let width = entries.len().saturating_sub(1).to_string().len();
+		let mut linked = Vec::with_capacity(bytes.len());
+		let mut separators = bytes.iter().filter(|byte| matches!(byte, b':' | b';'));
+		for (i, raw) in entries.into_iter().enumerate() {
+			let entry = Path::new(OsStr::from_bytes(raw));
+			// An entry may reach the build through a link, or a `..` past one.
+			let real = entry.canonicalize().ok();
+			let ours = entry.is_absolute()
+				&& !raw.contains(&b'$')
+				&& owned
+					.keys()
+					.any(|root| entry.starts_with(root) || real.as_ref().is_some_and(|real| real.starts_with(root)));
+			if ours {
+				if !links.exists() {
+					std::fs::DirBuilder::new()
+						.mode(0o700)
+						.create(&links)
+						.map_err(|e| format!("cannot create {}: {e}", links.display()))?;
+				}
+				let link = links.join(format!("{i:0width$}"));
+				// The entry as given, which the kernel resolves as the loader would have.
+				std::os::unix::fs::symlink(entry, &link)
+					.map_err(|e| format!("cannot link {} to {}: {e}", link.display(), entry.display()))?;
+				linked.extend_from_slice(link.as_os_str().as_bytes());
+			} else {
+				linked.extend_from_slice(raw);
+			}
+			linked.extend(separators.next());
+		}
+		Ok(OsString::from_vec(linked))
+	}
+
+	/// The loader's search path the launch set, when it set one, as a trace hashes a read of it,
+	/// and the series hash of the same read: the value with the launch's directory, which differs
+	/// each run, replaced by a placeholder, keeping every other entry as it was.
+	pub(crate) fn library_path_read(&self) -> Option<inputs::LibraryPathRead> {
+		let linked = self.library_path.as_ref()?.as_encoded_bytes();
+		let dir = self.dir.as_os_str().as_encoded_bytes();
+		let mut normalized = Vec::with_capacity(linked.len());
+		let mut rest = linked;
+		while !rest.is_empty() {
+			if rest.starts_with(dir) {
+				normalized.extend_from_slice(b"${swole-launch}");
+				rest = &rest[dir.len()..];
+			} else {
+				normalized.push(rest[0]);
+				rest = &rest[1..];
+			}
+		}
+		Some(inputs::LibraryPathRead {
+			traced: inputs::traced_hash(linked),
+			series: inputs::traced_hash(&normalized),
+		})
+	}
+
+	/// `command`, launched through the link or copy, and the loader's search path through its
+	/// links. Keeps no `pre_exec` hook `command` has, so build it before adding one.
 	pub(crate) fn command(&self, command: &Command) -> Command {
-		relaunch(command, self.path.as_os_str())
+		let mut command = relaunch(command, self.path.as_os_str());
+		if let Some(paths) = &self.library_path {
+			command.env(LIBRARY_PATH, paths);
+		}
+		command
 	}
 }
 
+/// The variable naming the directories the loader searches first.
+pub(crate) const LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
+
 impl Drop for Launch {
 	fn drop(&mut self) {
-		let _ = std::fs::remove_file(&self.path);
-		let _ = std::fs::remove_dir(&self.dir);
+		// Only the launch's own files: the executable's link or copy, and links to directories.
+		let _ = std::fs::remove_dir_all(&self.dir);
 	}
 }
 
@@ -656,6 +798,152 @@ pub(crate) fn copy(from: &Path, to: &Path) -> Result<(), String> {
 	Ok(())
 }
 
+/// Writes a copy of the executable `from` at `to`, a new file, with each of `patches`' bytes at its
+/// file offset, from a child of its own, as [`copy`] does, never through a link to `from`.
+#[cfg(unix)]
+fn write_patched(from: &Path, to: &Path, patches: &[(u64, Vec<u8>)]) -> Result<(), String> {
+	let out = Command::new(perf::helper()?)
+		.arg(PATCH)
+		.arg(from)
+		.arg(to)
+		.args(patches.iter().map(|(offset, bytes)| {
+			let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+			format!("{offset}:{hex}")
+		}))
+		.stdin(std::process::Stdio::null())
+		.output()
+		.map_err(|e| format!("cannot run swole's patch helper: {e}"))?;
+	if !out.status.success() {
+		return Err(format!(
+			"cannot write {} patched from {} ({}): {}",
+			to.display(),
+			from.display(),
+			out.status,
+			String::from_utf8_lossy(&out.stderr).trim()
+		));
+	}
+	Ok(())
+}
+
+/// [`write_patched`]'s child: `args` are the source, the new file, and each `offset:hex bytes`.
+#[cfg(unix)]
+fn patched(args: &[String]) -> Result<(), String> {
+	use std::io::Write;
+	use std::os::unix::fs::OpenOptionsExt;
+	let [from, to, patches @ ..] = args else {
+		return Err(format!("usage: {PATCH} <from> <to> <offset:hex>..."));
+	};
+	let mut bytes = std::fs::read(from).map_err(|e| format!("cannot read {from}: {e}"))?;
+	for patch in patches {
+		let (offset, new) = patch
+			.split_once(':')
+			.and_then(|(offset, hex)| {
+				let new = (0..hex.len())
+					.step_by(2)
+					.map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+					.collect::<Option<Vec<u8>>>()?;
+				Some((offset.parse::<usize>().ok()?, new))
+			})
+			.filter(|(_, new)| !new.is_empty())
+			.ok_or_else(|| format!("{patch} is no offset:hex"))?;
+		bytes
+			.get_mut(offset..offset + new.len())
+			.ok_or_else(|| format!("{patch} is past the end of {from}"))?
+			.copy_from_slice(&new);
+	}
+	let mut file = std::fs::OpenOptions::new()
+		.write(true)
+		.create_new(true)
+		.mode(0o755)
+		.open(to)
+		.map_err(|e| format!("cannot create {to}: {e}"))?;
+	file.write_all(&bytes).map_err(|e| format!("cannot write {to}: {e}"))
+}
+
+/// The copies of the executables a run's native processes launch, each made once on first use, so
+/// a build that relinks one in its shared target directory mid-run, as another `cargo` of that
+/// directory can, neither fails an exec inside the linker's rename-to-close window with `ETXTBSY`
+/// nor swaps the binary a later pass measures. Under the run's work directory, which the checkout
+/// owns.
+pub(crate) struct Staged {
+	#[cfg(unix)]
+	dir: PathBuf,
+	/// Each executable's copy, by its original's path.
+	#[cfg(unix)]
+	copies: Mutex<BTreeMap<PathBuf, PathBuf>>,
+}
+
+impl Staged {
+	/// Copies to make under `dir`.
+	pub(crate) fn new(dir: &Path) -> Self {
+		#[cfg(windows)]
+		let _ = dir;
+		Self {
+			#[cfg(unix)]
+			dir: dir.to_owned(),
+			#[cfg(unix)]
+			copies: Mutex::default(),
+		}
+	}
+
+	/// `job`'s command, launching the run's copy of its executable, named as the original is,
+	/// which a profile names its functions' object by.
+	#[cfg(unix)]
+	pub(crate) fn command(&self, job: &Job) -> Result<Command, String> {
+		let staged = self
+			.copy(job)
+			.map_err(|err| format!("cannot run {}: {err}", job.label))?;
+		Ok(job.command_running(&staged))
+	}
+
+	/// The run's copy of `job`'s executable.
+	#[cfg(unix)]
+	fn copy(&self, job: &Job) -> Result<PathBuf, String> {
+		let original = executable(&job.command)?;
+		let mut copies = self.copies.lock().expect("the copies' lock is never poisoned");
+		let n = copies.len();
+		let staged = match copies.entry(original) {
+			std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
+			std::collections::btree_map::Entry::Vacant(entry) => {
+				let name = entry
+					.key()
+					.file_name()
+					.ok_or_else(|| format!("{} names no file", entry.key().display()))?;
+				// A directory each, since two targets' executables can share a name.
+				let dir = self.dir.join(n.to_string());
+				std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+				// Absolute, since the process runs in its package's directory.
+				let staged = std::path::absolute(dir.join(name))
+					.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+				copy(entry.key(), &staged)?;
+				entry.insert(staged).clone()
+			}
+		};
+		Ok(staged)
+	}
+
+	/// The original executable on Windows, which loads a DLL from beside it, where a copy alone in
+	/// its directory would fail to start.
+	#[cfg(windows)]
+	pub(crate) fn command(&self, job: &Job) -> Result<Command, String> {
+		Ok(job.command())
+	}
+}
+
+/// Removes each copy once no process of the run is left to launch it.
+#[cfg(unix)]
+impl Drop for Staged {
+	fn drop(&mut self) {
+		let copies = self.copies.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+		for copy in copies.values() {
+			let _ = std::fs::remove_file(copy);
+			if let Some(dir) = copy.parent() {
+				let _ = std::fs::remove_dir(dir);
+			}
+		}
+	}
+}
+
 /// Fails when `/tmp` is mounted `noexec`, where no executable [`Launch`] places there can run.
 #[cfg(unix)]
 fn noexec() -> Result<(), String> {
@@ -679,7 +967,7 @@ fn noexec() -> Result<(), String> {
 /// The absolute path of the executable `command` launches: its program, beside its directory
 /// when relative, or the first executable of that name on its `PATH` when a bare name.
 #[cfg(unix)]
-fn executable(command: &Command) -> Result<PathBuf, String> {
+pub(crate) fn executable(command: &Command) -> Result<PathBuf, String> {
 	use std::os::unix::fs::PermissionsExt;
 	let program = Path::new(command.get_program());
 	let cwd = match command.get_current_dir() {
@@ -818,6 +1106,33 @@ impl Counts {
 		}
 	}
 
+	/// What a standalone run flags of each counted benchmark, the likeliest first: from its
+	/// measures, its allocation pass's profile, its sweep's growth, and sim's profile of where its
+	/// instruction cache misses fall.
+	pub(crate) fn findings(&self) -> BTreeMap<String, Vec<diagnose::Finding>> {
+		let shown = self.shown();
+		let quadratic = scaling::quadratic(&shown);
+		shown
+			.iter()
+			.map(|(name, measures)| {
+				let hot_code = self.functions.get(name).and_then(|functions| {
+					let total: u64 = functions.values().map(callgrind::Costs::i1_misses).sum();
+					let (function, costs) = functions.iter().max_by_key(|(_, costs)| costs.i1_misses())?;
+					(total > 0).then(|| (function.name.as_str(), costs.i1_misses() as f64 / total as f64))
+				});
+				let single = diagnose::Single {
+					measures,
+					profile: self.alloc_profiles.get(name),
+					quadratic: quadratic.get(name).map_or(&[], Vec::as_slice),
+					hot_code,
+					cold: true,
+					inherited: self.threaded.contains(name),
+				};
+				(name.clone(), diagnose::findings(&single))
+			})
+			.collect()
+	}
+
 	/// Every measure of each counted benchmark, as a table shows them below the headline counts.
 	pub(crate) fn shown(&self) -> BTreeMap<String, Vec<Measure>> {
 		self.counts
@@ -888,7 +1203,19 @@ impl Counter {
 			}
 			Mode::Bench => unreachable!("bench times rather than counts"),
 		};
+		// Advice alone: a run that cannot say what limits it still counts, and its report says why.
+		if let Ok(checks) = doctor::counted(&counter) {
+			doctor::warn(&checks);
+		}
 		Ok(counter)
+	}
+
+	/// What the host lets swole count natively, for a counter that counts so.
+	pub(crate) fn host(&self) -> Option<&perf::Host> {
+		match &self.kind {
+			CounterKind::Valgrind(_) => None,
+			CounterKind::Perf { native, .. } => Some(&native.host),
+		}
 	}
 
 	/// The fingerprint and its inputs, a line each, of counts of benchmarks built with `rustflags`.
@@ -1045,6 +1372,7 @@ fn valgrind(detail: Dump) -> Result<Command, String> {
 pub(crate) fn under_valgrind(command: &Command, label: &str, preload: &Path) -> Result<Command, String> {
 	let mut command = clone(command);
 	resolve_valgrind_lib(&mut command)?;
+	mask_rdrand(&mut command, label)?;
 	command.env(ONE_CPU, "1");
 	let mut valgrind = valgrind(Dump::Function)?;
 	perf::pin_command(&mut valgrind, &[sim_cpu()?]);
@@ -1359,6 +1687,7 @@ fn measure_jobs_with(
 		CounterKind::Valgrind(_) => std::thread::available_parallelism().map_or(1, usize::from),
 	});
 	let work = work(dir)?;
+	let staged = Staged::new(&work.join("exe"));
 	// A benchmark whose result was kept, and whose every input is as it was, is not measured:
 	// the rest are, and keep their results once the run is whole.
 	let reuse = reuse::Reuse::new(counter, options)?;
@@ -1415,6 +1744,7 @@ fn measure_jobs_with(
 		},
 		parallel,
 		counter,
+		&staged,
 		false,
 	)?
 	.into_iter();
@@ -1528,6 +1858,7 @@ fn measure_jobs_with(
 			},
 			parallel,
 			counter,
+			&staged,
 			true,
 		)?;
 		// Each job counts again exactly what its first round did, so every median is of
@@ -1869,6 +2200,7 @@ fn run(
 	preloads: Preloads,
 	parallel: usize,
 	counter: &Counter,
+	staged: &Staged,
 	threaded: bool,
 ) -> Result<Vec<Vec<Found>>, String> {
 	let preload = preloads.count;
@@ -1910,7 +2242,9 @@ fn run(
 								&probe.valgrind_dir,
 								cpu.expect("sim has a CPU per worker"),
 							),
-							CounterKind::Perf { pmu, passes, .. } => native(job, &dir, preload, pmu, passes, threaded),
+							CounterKind::Perf { pmu, passes, .. } => {
+								native(job, &dir, preload, pmu, passes, staged, threaded)
+							}
 						};
 						// A harness job measures its one benchmark, whose allocations its own pass counts.
 						if let (Ok([found]), Some(heap)) = (result.as_deref_mut(), preloads.heap)
@@ -1920,6 +2254,7 @@ fn run(
 								library: heap,
 								padded: true,
 								valgrind: matches!(counter.kind, CounterKind::Valgrind(_)),
+								staged,
 								cpus: match (&counter.kind, &cpu) {
 									(CounterKind::Perf { pmu, .. }, _) => Some(&pmu.cpus),
 									(CounterKind::Valgrind(_), cpu) => cpu.as_ref().map(std::slice::from_ref),
@@ -2102,6 +2437,33 @@ pub(crate) fn launched(command: &Command) -> BTreeMap<OsString, OsString> {
 	env
 }
 
+/// The variable OpenSSL, BoringSSL, and aws-lc read the CPU's features from, ahead of CPUID.
+pub(crate) const IA32CAP: &str = "OPENSSL_ia32cap";
+
+/// [`IA32CAP`]'s value under Valgrind: every feature CPUID reports but RDRAND (CPUID.1:ECX bit 30),
+/// which those libraries would otherwise mix into each draw of randomness, inside a measured call
+/// too, where the preload cannot answer it; without it they draw from `getrandom`, which it pins.
+pub(crate) const NO_RDRAND: &str = "~0x4000000000000000";
+
+/// Sets [`IA32CAP`] to [`NO_RDRAND`] on a command Valgrind runs, failing when the target sets it
+/// itself, since its value would decide which code a count runs.
+pub(crate) fn mask_rdrand(command: &mut Command, label: &str) -> Result<(), String> {
+	if let Some(value) = launched(command).get(OsStr::new(IA32CAP)) {
+		return Err(format!("{label}: {}", ia32cap_set(value)));
+	}
+	command.env(IA32CAP, NO_RDRAND);
+	Ok(())
+}
+
+/// Why a run with [`IA32CAP`] set to `value` fails.
+pub(crate) fn ia32cap_set(value: &OsStr) -> String {
+	format!(
+		"{IA32CAP} is set to {}, but sim sets it to {NO_RDRAND} itself, hiding RDRAND from OpenSSL-family \
+		 libraries so their randomness repeats: unset it",
+		value.to_string_lossy()
+	)
+}
+
 /// The whole environment `command` launches with, with `preload` first in `LD_PRELOAD`, and when
 /// `padded`, padded to [`LAUNCH`] bytes so a counted process starts at the same stack address.
 pub(crate) fn environment(
@@ -2140,7 +2502,15 @@ pub(crate) fn environment(
 /// counters of `pmu` on its CPUs, with the library at `preload`, each pass's output under `dir`,
 /// and reads what they counted: with counters every thread inherits when `threaded`, or once a
 /// pass sees another thread run beside a call, whose work counters of the calling thread miss.
-fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf::Pass], threaded: bool) -> Measured {
+fn native(
+	job: &Job,
+	dir: &Path,
+	preload: &Path,
+	pmu: &perf::Pmu,
+	passes: &[perf::Pass],
+	staged: &Staged,
+	threaded: bool,
+) -> Measured {
 	let label = &job.label;
 	let mut every_thread = threaded;
 	let (values, first, libcs, throughput, runs, trace) = 'count: loop {
@@ -2160,7 +2530,7 @@ fn native(job: &Job, dir: &Path, preload: &Path, pmu: &perf::Pmu, passes: &[perf
 			let errors = dir.join("stderr");
 			let stderr =
 				std::fs::File::create(&errors).map_err(|e| format!("cannot create {}: {e}", errors.display()))?;
-			let mut command = job.command();
+			let mut command = staged.command(job)?;
 			perf::launch(
 				&mut command,
 				&pmu.cpus,
@@ -2295,6 +2665,8 @@ struct Profiled {
 	/// The processes that measured a benchmark.
 	pids: Vec<String>,
 	loader: Option<preload::Loader>,
+	/// How a read of the loader's search path the launch set is traced, and labels a series.
+	library_path: Option<inputs::LibraryPathRead>,
 }
 
 /// The variable that has the preload fail a process unless Rust's `available_parallelism` would
@@ -2319,12 +2691,30 @@ pub(crate) fn sim_cpu() -> Result<usize, String> {
 	Err("sim pins its counts to a CPU on Linux alone".to_owned())
 }
 
+/// The sites a Valgrind run of `job` patches, each a file offset and the bytes written there, with
+/// [`patch::PATCHES`] set on `command` to name them to the preload: those of a harness benchmark,
+/// whose harness tells the preload which call it measures, so a site inside one fails the run.
+/// A program and CodSpeed's crates say no such thing, and run as they are built.
+pub(crate) fn patches(job: &Job, command: &mut Command) -> Result<Vec<(u64, Vec<u8>)>, String> {
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	if job.watched() {
+		let patch = patch::prepare(command)?;
+		if !patch.sites.is_empty() {
+			command.env(patch::PATCHES, patch.table());
+		}
+		return Ok(patch.writes());
+	}
+	let _ = (job, command);
+	Ok(Vec::new())
+}
+
 /// Runs one job under Valgrind on `cpu` alone with the library at `preload` in every process, its
 /// profiles and output in `dir`, and reads what it profiled, as finely as `detail` says.
 fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump, cpu: usize) -> Result<Profiled, String> {
 	let label = &job.label;
 	let mut command = job.command();
 	resolve_valgrind_lib(&mut command)?;
+	mask_rdrand(&mut command, label)?;
 	// Set before the launch is padded, which then takes up whatever length the path has.
 	command.env(inputs::DIR, dir).env(ONE_CPU, "1");
 	// A `--program`'s shell inherits swole's environment, whose counter settings are a native count's.
@@ -2333,7 +2723,8 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump, cpu: usize) -> R
 		.env_remove(perf::COUNTERS)
 		.env_remove(perf::INHERIT)
 		.env_remove(perf::ITERATIONS);
-	let launch = Launch::new(&command).map_err(|err| format!("{label}: {err}"))?;
+	let patches = patches(job, &mut command).map_err(|err| format!("{label}: {err}"))?;
+	let launch = Launch::new(&command, &job.owned, &patches).map_err(|err| format!("{label}: {err}"))?;
 	let command = launch.command(&command);
 	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	let file = |name: &str| {
@@ -2411,6 +2802,7 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump, cpu: usize) -> R
 		benchmarks,
 		pids,
 		loader,
+		library_path: launch.library_path_read(),
 	})
 }
 
@@ -2422,6 +2814,7 @@ fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str, cpu: usize) ->
 		benchmarks,
 		pids,
 		loader,
+		library_path,
 	} = profile(job, dir, preload, Dump::Function, cpu)?;
 	if let Some(loader) = &loader
 		&& loader.valgrind != valgrind_dir
@@ -2458,7 +2851,8 @@ fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str, cpu: usize) ->
 	}
 	// Every process of the job read what its benchmarks depend on, a shell's as a program's.
 	let pids: Vec<&str> = pids.iter().map(String::as_str).collect();
-	let trace = inputs::Trace::read(dir, &pids, label)?;
+	let mut trace = inputs::Trace::read(dir, &pids, label)?;
+	trace.linked_library_path(library_path.as_ref());
 	for found in &mut measured {
 		found.inputs = trace.clone();
 	}
@@ -2663,7 +3057,7 @@ mod tests {
 			let mut searched = Command::new("bench");
 			searched.env("PATH", format!("/nonexistent:{}", dir.display()));
 			for command in [Command::new(&exe), relative, searched] {
-				let launch = Launch::new(&command).unwrap();
+				let launch = Launch::new(&command, &BTreeMap::new(), &[]).unwrap();
 				assert!(!std::fs::symlink_metadata(&launch.path).unwrap().is_symlink());
 				assert_eq!(std::fs::read(&launch.path).unwrap(), std::fs::read(&exe).unwrap());
 				assert_eq!(launch.path.file_name().unwrap(), "bench");
@@ -2683,7 +3077,7 @@ mod tests {
 		);
 		let link = short.join("linked");
 		std::os::unix::fs::symlink("bench", &link).unwrap();
-		let launch = Launch::new(&Command::new(&link)).unwrap();
+		let launch = Launch::new(&Command::new(&link), &BTreeMap::new(), &[]).unwrap();
 		assert_eq!(launch.path.file_name().unwrap(), "linked");
 		assert!(!std::fs::symlink_metadata(&launch.path).unwrap().is_symlink());
 		assert_eq!(
@@ -2693,7 +3087,79 @@ mod tests {
 		drop(launch);
 		let mut missing = Command::new("bench");
 		missing.env("PATH", "/nonexistent");
-		assert!(Launch::new(&missing).is_err());
+		assert!(Launch::new(&missing, &BTreeMap::new(), &[]).is_err());
+		std::fs::remove_dir_all(&root).unwrap();
+	}
+
+	/// Each loader search entry under a directory the build owns becomes a link of one length to
+	/// it, in its place, whatever the build's path; any other entry stays as it is.
+	#[test]
+	#[cfg(unix)]
+	fn links_the_build_s_library_directories_at_one_length() {
+		let root = std::env::temp_dir().join(format!("swole-launch-libraries-{}", std::process::id()));
+		let mut paths = Vec::new();
+		let mut series = Vec::new();
+		for target in ["t", "a/much/longer/target/directory"] {
+			let profile = root.join(target).join("release");
+			let out = profile.join("build/a-0123/out");
+			std::fs::create_dir_all(&out).unwrap();
+			std::fs::write(out.join("liba.so"), "a").unwrap();
+			let owned = BTreeMap::from([(profile.clone(), "profile/release".to_owned())]);
+			let mut command = Command::new("true");
+			let missing = profile.join("missing");
+			command.env(
+				LIBRARY_PATH,
+				format!(
+					"{}:/usr/lib:{};{}:{}/$LIB",
+					out.display(),
+					missing.display(),
+					profile.join("deps").display(),
+					profile.display()
+				),
+			);
+			let launch = Launch::new(&command, &owned, &[]).unwrap();
+			let launched = launched(&launch.command(&command));
+			let value = launched[OsStr::new(LIBRARY_PATH)].to_str().unwrap();
+			let dir = launch.dir.display();
+			assert_eq!(
+				value,
+				format!(
+					"{dir}/.lib/0:/usr/lib:{dir}/.lib/2;{dir}/.lib/3:{}/$LIB",
+					profile.display()
+				)
+			);
+			assert_eq!(
+				launch.library_path_read().unwrap().traced,
+				inputs::traced_hash(value.as_bytes())
+			);
+			// A read labels its series by the entries the caller gave, not by where the build is.
+			for user in ["/usr/lib", "/opt/sdk/lib"] {
+				let mut command = Command::new("true");
+				command.env(LIBRARY_PATH, format!("{}:{user}", out.display()));
+				series.push((
+					user,
+					Launch::new(&command, &owned, &[])
+						.unwrap()
+						.library_path_read()
+						.unwrap()
+						.series,
+				));
+			}
+			let entries: Vec<_> = value.split([':', ';']).map(PathBuf::from).collect();
+			// The loader finds what the directory holds, and nothing where it held nothing.
+			assert_eq!(std::fs::read(entries[0].join("liba.so")).unwrap(), b"a");
+			assert!(!entries[2].exists());
+			// All but the token-bearing entry, which names the profile's path as given.
+			paths.push(value.len() - profile.as_os_str().len());
+			let dir = launch.dir.clone();
+			drop(launch);
+			assert!(!dir.exists());
+			assert!(out.join("liba.so").exists());
+		}
+		assert_eq!(paths[0], paths[1]);
+		assert_eq!(series[0], series[2]);
+		assert_eq!(series[1], series[3]);
+		assert_ne!(series[0].1, series[1].1);
 		std::fs::remove_dir_all(&root).unwrap();
 	}
 
@@ -2715,7 +3181,7 @@ mod tests {
 				scope.spawn(|| {
 					for _ in 0..200 {
 						for command in &commands {
-							let launch = Launch::new(command).unwrap();
+							let launch = Launch::new(command, &BTreeMap::new(), &[]).unwrap();
 							let original = std::fs::canonicalize(executable(command).unwrap()).unwrap();
 							assert_eq!(std::fs::read(&launch.path).unwrap(), std::fs::read(&original).unwrap());
 							assert!(launch.command(command).status().unwrap().success());

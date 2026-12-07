@@ -5,8 +5,8 @@
 //! swole opens every counter itself, in the job's process between `fork` and `exec`, with the
 //! privileges it holds, such as a `CAP_PERFMON` it was granted, which `exec`ing an ordinary
 //! benchmark target drops: the counters stay open across `exec`, and the target only starts,
-//! stops, and reads them. The probe opens the same counters with the same privileges, so what it
-//! finds is what each job gets.
+//! stops, and reads them. The probe opens the same events with the same privileges to find which
+//! groups fit the PMU.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -27,6 +27,11 @@ const COUNTED: &str = "swole counted ";
 
 /// What a harness target prints before what the process used over the benchmark's calls.
 pub const RUSAGE: &str = "swole rusage ";
+
+/// What a harness target prints on Windows, in place of [`COUNTED`]'s values, before the ID of the
+/// thread that called the benchmark, each counted call's clock reads around its edges, and the
+/// benchmark's name, which swole's ETW session counts between.
+const WINDOWS: &str = "swole windows ";
 
 /// What a harness target prints before the name of a benchmark beside which it had another thread.
 pub const THREADED: &str = "swole threaded ";
@@ -67,6 +72,27 @@ pub struct Event {
 }
 
 impl Event {
+	/// A counter an ETW session counts with PMC source `source`, in both rings, as perf's `:uk`
+	/// names one, which keeps it out of the names a recorded counter may take.
+	#[cfg(windows)]
+	fn etw(name: &str, source: u32) -> Self {
+		Self {
+			name: format!("{name}:uk"),
+			kind: source,
+			config: 0,
+			config1: 0,
+			kernel: false,
+			hardware: true,
+			scale: 1,
+		}
+	}
+
+	/// Its PMC source, of an event an ETW session counts.
+	#[cfg(windows)]
+	pub fn source(&self) -> u32 {
+		self.kind
+	}
+
 	/// The `perf_event_attr` that opens it, stopped, counting only the thread that opens it,
 	/// since the kernel lets no process read a counter its threads inherit in user space, or with
 	/// `every_thread`, every thread it starts too.
@@ -150,7 +176,8 @@ pub struct Pmu {
 pub struct Host {
 	/// `kernel.perf_event_paranoid`, when the kernel has one.
 	pub paranoid: Option<i32>,
-	/// Whether swole holds `CAP_PERFMON`, or `CAP_SYS_ADMIN`, which also grants it.
+	/// Whether swole holds `CAP_PERFMON`, or `CAP_SYS_ADMIN`, which also grants it; on Windows,
+	/// whether it runs elevated with a token Windows lets start the ETW session.
 	pub perfmon: bool,
 	/// The PMUs the kernel lists.
 	pub pmus: Vec<String>,
@@ -182,12 +209,29 @@ pub struct Perf {
 /// worker that lives shorter than a period would go unseen.
 #[derive(Clone, Debug)]
 pub struct Sampling {
-	/// What takes the samples, for the run's log.
-	pub by: &'static str,
+	/// What takes the samples and how to interpret them.
+	pub sampler: Sampler,
 	pub(crate) attr: Attr,
 }
 
-/// The cycles each sample stands for, in the order a profile tries them while the kernel stops a
+/// The PMU backend for `cycles:pp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sampler {
+	Ibs,
+	Pebs,
+}
+
+impl Sampler {
+	/// The backend's name in the run's output.
+	pub fn name(self) -> &'static str {
+		match self {
+			Self::Ibs => "AMD IBS op",
+			Self::Pebs => "PEBS",
+		}
+	}
+}
+
+/// The sampling periods in cycles, in the order a profile tries them while the kernel stops a
 /// CPU's sampling for a while because its interrupts came too fast: the first some 20,000 samples
 /// a second at 5 GHz, 5,000 over the quarter second of calls a profile takes, and each about twice
 /// the last. Fixed periods, since the kernel starts one it adjusts toward a rate at a single cycle,
@@ -203,13 +247,13 @@ impl Sampling {
 	/// buffer as large as each CPU's in a profile.
 	#[cfg(target_os = "linux")]
 	fn probe(pmu: &Pmu) -> Result<Self, String> {
-		let by = if Path::new(PMUS).join("ibs_op").is_dir() {
-			"AMD IBS op"
+		let sampler = if Path::new(PMUS).join("ibs_op").is_dir() {
+			Sampler::Ibs
 		} else {
-			"PEBS"
+			Sampler::Pebs
 		};
 		let sampling = Self {
-			by,
+			sampler,
 			attr: Attr {
 				kind: PERF_TYPE_HARDWARE,
 				size: size_of::<Attr>() as u32,
@@ -225,18 +269,7 @@ impl Sampling {
 			},
 		};
 		let cpu = pmu.cpus[0] as i32;
-		let fd = sampling.open(cpu).map_err(|err| match err.raw_os_error() {
-			Some(EACCES | EPERM) => format!(
-				"sampling {} needs kernel.perf_event_paranoid at most 0 or CAP_PERFMON, since it samples whole CPUs \
-					 ({err})",
-				Self::NAME
-			),
-			_ if unsupported(&err) => format!(
-				"PMU {} takes no precise samples, as a VM without AMD IBS or Intel PEBS does ({err})",
-				pmu.name
-			),
-			_ => format!("cannot sample {}: {err}", Self::NAME),
-		})?;
+		let fd = sampling.open(cpu).map_err(|err| Self::refused(&err, &pmu.name))?;
 		// SAFETY: the kernel returned a new descriptor, which nothing else owns.
 		let fd = unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) };
 		crate::profile::Ring::map(fd).map(drop)?;
@@ -246,6 +279,36 @@ impl Sampling {
 	#[cfg(not(target_os = "linux"))]
 	fn probe(_: &Pmu) -> Result<Self, String> {
 		Err("sampling is Linux's".to_owned())
+	}
+
+	/// The PMU a `bench` samples on, and the precise sampling it takes, probed alone: what reads
+	/// samples from ring buffers alone needs none of the counters `rdpmc` reads.
+	#[cfg(target_os = "linux")]
+	pub fn precise() -> Result<(Pmu, Self), String> {
+		let pmu = Pmu::find(false)?;
+		let sampling = Self::probe(&pmu)?;
+		Ok((pmu, sampling))
+	}
+
+	#[cfg(not(target_os = "linux"))]
+	pub fn precise() -> Result<(Pmu, Self), String> {
+		Err("sampling is Linux's".to_owned())
+	}
+
+	/// Why the PMU `pmu` refused to open the event with `err`.
+	#[cfg(target_os = "linux")]
+	fn refused(err: &std::io::Error, pmu: &str) -> String {
+		match err.raw_os_error() {
+			Some(EACCES | EPERM) => format!(
+				"sampling {} needs kernel.perf_event_paranoid at most 0 or CAP_PERFMON, since it samples whole CPUs \
+				 ({err})",
+				Self::NAME
+			),
+			_ if unsupported(err) => {
+				format!("PMU {pmu} takes no precise samples, as a VM without AMD IBS or Intel PEBS does ({err})")
+			}
+			_ => format!("cannot sample {}: {err}", Self::NAME),
+		}
 	}
 
 	/// The same event, sampling every `period` cycles.
@@ -264,9 +327,18 @@ impl Sampling {
 }
 
 impl Host {
-	/// Probes this host's counters for `mode`, quick's or bench's, once, as each job will open
-	/// them: on a thread pinned to the PMU's CPUs, with swole's own privileges.
+	/// Probes this host's counters for `mode`, quick's or bench's, on a thread pinned to the
+	/// PMU's CPUs and with the same privileges as a measurement.
 	pub fn probe(mode: crate::Mode) -> Result<Self, String> {
+		#[cfg(windows)]
+		return Perf::etw(mode);
+		#[cfg(not(windows))]
+		Self::perf(mode)
+	}
+
+	/// Probes perf's counters, where the kernel has perf events.
+	#[cfg(not(windows))]
+	fn perf(mode: crate::Mode) -> Result<Self, String> {
 		let pmus = match std::fs::read_dir(PMUS) {
 			Ok(entries) => {
 				let mut names = entries
@@ -299,12 +371,29 @@ impl Host {
 	/// What the probe found, a line each, as the fingerprint hashes it and the run prints it.
 	pub fn describe(&self) -> String {
 		let mut out = String::new();
-		let paranoid = self.paranoid.map_or("(none)".to_owned(), |level| level.to_string());
-		writeln!(out, "kernel.perf_event_paranoid: {paranoid}").expect("a String takes every write");
 		let perfmon = if self.perfmon { "yes" } else { "no" };
-		writeln!(out, "CAP_PERFMON: {perfmon}").expect("a String takes every write");
-		writeln!(out, "PMUs: {}", self.pmus.join(" ")).expect("a String takes every write");
+		if cfg!(windows) {
+			writeln!(out, "elevated: {perfmon}").expect("a String takes every write");
+			writeln!(out, "ETW PMC sources: {}", self.pmus.join(" ")).expect("a String takes every write");
+		} else {
+			let paranoid = self.paranoid.map_or("(none)".to_owned(), |level| level.to_string());
+			writeln!(out, "kernel.perf_event_paranoid: {paranoid}").expect("a String takes every write");
+			writeln!(out, "CAP_PERFMON: {perfmon}").expect("a String takes every write");
+			writeln!(out, "PMUs: {}", self.pmus.join(" ")).expect("a String takes every write");
+		}
 		match &self.perf {
+			Ok(perf) if cfg!(windows) => {
+				writeln!(out, "perf: ETW, counting user space and the kernel").expect("a String takes every write");
+				writeln!(out, "PMU: {} on CPUs {}", perf.pmu.name, list(&perf.pmu.cpus))
+					.expect("a String takes every write");
+				for (i, pass) in perf.passes.iter().enumerate() {
+					let names: Vec<&str> = pass.events().map(|event| event.name.as_str()).collect();
+					writeln!(out, "pass {}: {}", i + 1, names.join(" ")).expect("a String takes every write");
+				}
+				if !perf.absent.is_empty() {
+					writeln!(out, "absent: {}", perf.absent.join(" ")).expect("a String takes every write");
+				}
+			}
 			Ok(perf) => {
 				let tier = if self.perfmon || self.paranoid.is_some_and(|level| level <= 1) {
 					"L1"
@@ -344,6 +433,72 @@ impl Host {
 }
 
 impl Perf {
+	/// What an ETW session lets swole count on Windows, for `bench` alone, and whether swole runs
+	/// elevated, as the session needs: an elevated swole's broker, whose unelevated run asks it.
+	#[cfg(windows)]
+	fn etw(mode: crate::Mode) -> Result<Host, String> {
+		// The broker's, which holds the sessions of an elevated swole's unelevated run; quick, which
+		// counts nothing on Windows, probes no session.
+		let (elevated, perf) = if mode == crate::Mode::Quick {
+			(
+				crate::etw::broker::elevated()?,
+				Err("Windows has no shim to pin a quick count's clock and randomness, as quick promises".to_owned()),
+			)
+		} else {
+			let probe = crate::etw::broker::probe()?;
+			// A token elevated but stripped of administrators, as `runas /trustlevel` makes, is
+			// refused the session like an unelevated one, and so holds what neither grants.
+			match probe.probed? {
+				Ok(probed) => (probe.elevated, Ok(probed)),
+				Err(unprobed) => (probe.elevated && !unprobed.denied, Err(unprobed.why)),
+			}
+		};
+		let (sources, perf) = match perf {
+			Ok(probed) => {
+				let passes = probed
+					.passes
+					.iter()
+					.map(|pass| Pass {
+						groups: vec![pass.iter().map(|(name, source)| Event::etw(name, *source)).collect()],
+						read: true,
+					})
+					.collect();
+				let edges: Vec<String> = probed.passes[0]
+					.iter()
+					.zip(&probed.edges)
+					.map(|((name, _), count)| format!("{count} {name}"))
+					.collect();
+				eprintln!(
+					"swole: the edges ETW counts each call between hold about {} of their own, which each count holds",
+					edges.join(", ")
+				);
+				crate::etw::measured(&probed.passes[0], &probed.edges, &probed.edges_spread);
+				let perf = Perf {
+					pmu: Pmu {
+						name: if probed.hybrid { "performance cores" } else { "cpu" }.to_owned(),
+						extended: 0,
+						dir: None,
+						cpus: probed.cpus,
+					},
+					kernel: true,
+					// ETW lists no counter count, and refuses a pass that does not fit.
+					slots: None,
+					passes,
+					absent: probed.absent.iter().map(|name| format!("{name}:uk")).collect(),
+					sampling: Err("sampling is Linux's".to_owned()),
+				};
+				(probed.sources, Ok(perf))
+			}
+			Err(why) => (Vec::new(), Err(why)),
+		};
+		Ok(Host {
+			paranoid: None,
+			perfmon: elevated,
+			pmus: sources,
+			perf,
+		})
+	}
+
 	/// The counters this host lets swole open, or why none: for a `quick` count, only [`QUICK`]'s.
 	#[cfg(target_os = "linux")]
 	fn probe(paranoid: Option<i32>, perfmon: bool, quick: bool) -> Result<Self, String> {
@@ -373,7 +528,7 @@ impl Perf {
 		})
 	}
 
-	#[cfg(not(target_os = "linux"))]
+	#[cfg(not(any(target_os = "linux", windows)))]
 	fn probe(_: Option<i32>, _: bool, _: bool) -> Result<Self, String> {
 		Err("perf counters are Linux's".to_owned())
 	}
@@ -989,6 +1144,27 @@ pub fn readings(stdout: &str, counters: usize) -> Result<Vec<Reading>, String> {
 				.and_then(|(n, name)| Some((n.parse::<u64>().ok().filter(|&n| n > 0)?, name)))
 				.ok_or_else(|| format!("a harness target printed {CALLS}{rest}, which no harness prints"))?;
 			calls = Some((name, n));
+		} else if let Some(rest) = line.strip_prefix(WINDOWS) {
+			// The thread's ID, then four clock reads a window, up to the name.
+			let fields: Vec<&str> = rest.split(' ').collect();
+			let numbers = fields.iter().take_while(|field| field.parse::<u64>().is_ok()).count();
+			let malformed = || format!("a harness target printed {WINDOWS}{rest}, which no harness prints");
+			if numbers < 5 || (numbers - 1) % 4 != 0 || numbers == fields.len() {
+				return Err(malformed());
+			}
+			let values = fields[..numbers]
+				.iter()
+				.map(|field| field.parse().map_err(|_| malformed()))
+				.collect::<Result<Vec<u64>, String>>()?;
+			let name = fields[numbers..].join(" ");
+			readings.push(Reading {
+				calls: calls.take().filter(|&(of, _)| of == name).map(|(_, n)| n),
+				usage: usage.take(),
+				threaded: threads.contains(&name),
+				libc: libc.clone(),
+				name,
+				values,
+			});
 		} else if let Some(rest) = line.strip_prefix(COUNTED) {
 			let malformed =
 				|| format!("a harness target printed {COUNTED}{rest}, which no harness prints for {counters} counters");
@@ -1233,7 +1409,8 @@ pub fn measures<'a>(passes: &[Pass], values: impl IntoIterator<Item = &'a PassCo
 		.map(|&(name, value)| crate::Measure::new(name, value, "events"))
 		.collect();
 	let together = Together(&groups);
-	for ring in ["u", "k"] {
+	// `uk` counts both rings, as Windows' events do.
+	for ring in ["u", "k", "uk"] {
 		let [instructions, cycles, reference] =
 			["instructions", "cycles", "ref-cycles"].map(|name| format!("{name}:{ring}"));
 		if let Some([instructions, cycles]) = together.find([instructions.as_str(), cycles.as_str()])
@@ -1472,11 +1649,17 @@ pub fn helper() -> Result<std::path::PathBuf, String> {
 /// mode, or carries file capabilities the kernel ignored, as on a `nosuid` mount.
 #[cfg(target_os = "linux")]
 fn secure(exe: &std::path::Path) -> bool {
-	use std::os::unix::ffi::OsStrExt;
 	// SAFETY: getauxval reads the auxiliary vector alone.
 	if unsafe { getauxval(AT_SECURE) } != 0 {
 		return true;
 	}
+	capable(exe)
+}
+
+/// Whether the file `exe` carries file capabilities, as `setcap` grants them.
+#[cfg(target_os = "linux")]
+pub fn capable(exe: &std::path::Path) -> bool {
+	use std::os::unix::ffi::OsStrExt;
 	let Ok(path) = std::ffi::CString::new(exe.as_os_str().as_bytes()) else {
 		return false;
 	};
@@ -1569,6 +1752,8 @@ const PERF_PMU_TYPE_SHIFT: u32 = 32;
 const PERF_FORMAT_TOTAL_TIME_ENABLED: u64 = 1;
 const PERF_FORMAT_TOTAL_TIME_RUNNING: u64 = 2;
 pub(crate) const DISABLED: u64 = 1 << 0;
+#[cfg(target_os = "linux")]
+const PINNED: u64 = 1 << 2;
 /// Wakes a reader by the bytes its ring holds, `wakeup_events` being their count.
 pub(crate) const WATERMARK: u64 = 1 << 14;
 /// The bytes a ring holds before it wakes its reader: a quarter of a profile's ring, which a
@@ -1704,33 +1889,43 @@ pub(crate) fn redirect(fd: &impl std::os::fd::AsRawFd, output: &impl std::os::fd
 	Ok(())
 }
 
-/// Opens `events` as one group on the calling thread, counts a loop with them, and says whether
-/// the PMU scheduled every one the whole time, or why one would not open.
+/// Checks whether the PMU can schedule a group on the calling thread.
 #[cfg(target_os = "linux")]
 fn trial(events: &[Event]) -> std::io::Result<bool> {
+	use std::fs::File;
 	use std::io::Read;
-	use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-	let mut fds: Vec<OwnedFd> = Vec::new();
+	use std::os::fd::{AsRawFd, FromRawFd};
+	let pinned = events[0].hardware;
+	let mut fds: Vec<File> = Vec::new();
 	for event in events {
 		let group = fds.first().map_or(-1, AsRawFd::as_raw_fd);
-		let fd = open(&event.attr(false), group, PERF_FLAG_FD_CLOEXEC)?;
+		let mut attr = event.attr(false);
+		// A pinned task group takes precedence over flexible CPU-wide events, which can
+		// otherwise make a group that fits the PMU look too large.
+		if fds.is_empty() && pinned {
+			attr.flags |= PINNED;
+		}
+		let fd = open(&attr, group, PERF_FLAG_FD_CLOEXEC)?;
 		// SAFETY: the kernel returned a new descriptor, which nothing else owns.
-		fds.push(unsafe { OwnedFd::from_raw_fd(fd) });
+		fds.push(unsafe { File::from_raw_fd(fd) });
 	}
 	let leader = fds[0].as_raw_fd();
 	// SAFETY: the leader is a perf event descriptor; the flag is an integer.
 	if unsafe { ioctl(leader, PERF_EVENT_IOC_ENABLE, PERF_IOC_FLAG_GROUP) } != 0 {
 		return Err(std::io::Error::last_os_error());
 	}
-	let mut sum = 0u64;
-	for i in 0..100_000u64 {
-		sum = std::hint::black_box(sum.wrapping_add(i));
-	}
 	// SAFETY: as above.
-	unsafe { ioctl(leader, PERF_EVENT_IOC_DISABLE, PERF_IOC_FLAG_GROUP) };
-	for fd in &fds {
+	if unsafe { ioctl(leader, PERF_EVENT_IOC_DISABLE, PERF_IOC_FLAG_GROUP) } != 0 {
+		return Err(std::io::Error::last_os_error());
+	}
+	for (i, mut fd) in fds.iter().enumerate() {
 		let mut bytes = [0u8; 24];
-		std::fs::File::from(fd.try_clone()?).read_exact(&mut bytes)?;
+		match fd.read(&mut bytes)? {
+			// perf_event_open(2) defines EOF on a pinned leader that could not schedule.
+			0 if i == 0 && pinned => return Ok(false),
+			n if n == bytes.len() => {}
+			_ => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+		}
 		let [_, enabled, running] =
 			std::array::from_fn(|i| u64::from_ne_bytes(bytes[i * 8..i * 8 + 8].try_into().expect("8 bytes")));
 		if running == 0 || running != enabled {
@@ -1833,6 +2028,69 @@ pub fn allowed() -> Result<Vec<usize>, String> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn probe_fits_the_same_group_beside_a_flexible_cpu_event() {
+		use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+		std::thread::spawn(|| {
+			let Ok(pmu) = Pmu::find(false) else { return };
+			let cpu = pmu.cpus[0];
+			let branches = generic(&pmu, "branches", PERF_TYPE_HARDWARE, 4, false);
+			let blocker = match traced(&branches.attr(false), cpu as i32) {
+				Ok(fd) => fd,
+				Err(err) if unsupported(&err) || matches!(err.raw_os_error(), Some(EACCES | EPERM)) => return,
+				Err(err) => panic!("cannot open a flexible CPU-wide counter: {err}"),
+			};
+			// SAFETY: the kernel returned a new descriptor, which nothing else owns.
+			let blocker = unsafe { OwnedFd::from_raw_fd(blocker) };
+			pin(&[cpu]).unwrap();
+			let group = vec![branches; MOST_SLOTS];
+			let fits = |n| match trial(&group[..n]) {
+				Ok(fits) => fits,
+				Err(err) if unsupported(&err) => false,
+				Err(err) => panic!("cannot probe {n} branch counters: {err}"),
+			};
+			let slots = (1..=MOST_SLOTS).take_while(|&n| fits(n)).count();
+			assert!(slots > 0 && slots < MOST_SLOTS, "probed {slots} branch counters");
+			// SAFETY: the kernel returned this perf descriptor, and the flag is an integer.
+			let enabled = unsafe { ioctl(blocker.as_raw_fd(), PERF_EVENT_IOC_ENABLE, 0) };
+			assert_eq!(enabled, 0, "{}", std::io::Error::last_os_error());
+			let still_fits = fits(slots);
+			drop(blocker);
+			assert!(
+				still_fits,
+				"a flexible CPU-wide event changed the fit of {slots} counters"
+			);
+		})
+		.join()
+		.unwrap();
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn says_why_precise_cycles_cannot_be_sampled() {
+		let refused = |errno| Sampling::refused(&std::io::Error::from_raw_os_error(errno), "cpu_core");
+		// A host that lets a user sample only their own processes, and no CPU whole.
+		for errno in [EACCES, EPERM] {
+			assert!(
+				refused(errno)
+					.starts_with("sampling cycles:pp needs kernel.perf_event_paranoid at most 0 or CAP_PERFMON"),
+				"{}",
+				refused(errno)
+			);
+		}
+		// A PMU with no precise sampling, as a VM's, refuses it as an event it lacks.
+		for errno in [ENOENT, EOPNOTSUPP, EINVAL] {
+			assert!(
+				refused(errno).starts_with("PMU cpu_core takes no precise samples"),
+				"{}",
+				refused(errno)
+			);
+		}
+		assert!(refused(16).starts_with("cannot sample cycles:pp: "), "{}", refused(16));
+	}
 
 	#[test]
 	fn reads_and_writes_a_cpu_list() {

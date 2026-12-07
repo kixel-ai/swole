@@ -288,8 +288,10 @@ pub(crate) struct Reuse {
 /// differs per run, a trace's directory and the launch's padding, and what the fingerprint holds,
 /// the preload, is left out.
 fn launched(name: &str) -> bool {
-	// Valgrind's own tool directory, which the stack's layout depends on.
+	// Valgrind's own tool directory, which the stack's layout depends on, and the loader's search
+	// path as Cargo set it, which a `dlopen` searches without any read a trace records.
 	name == "VALGRIND_LIB"
+		|| name == crate::LIBRARY_PATH
 		|| inputs::launched(name)
 			&& name != inputs::DIR
 			&& name != "LD_PRELOAD"
@@ -413,8 +415,11 @@ impl Reuse {
 		let Some(name) = job.expect.as_ref().filter(|_| !job.codspeed) else {
 			return Ok(Lookup::Skip);
 		};
-		let command = job.command();
+		let mut command = job.command();
 		// Whatever the run would refuse, a reused result is refused too.
+		if self.mode == crate::Mode::Sim.name() {
+			crate::mask_rdrand(&mut command, &job.label)?;
+		}
 		let mut env = crate::environment(&command, preload, &job.label, true)?;
 		env.retain(|key, _| !key.as_encoded_bytes().starts_with(crate::PAD.as_bytes()));
 		let program = Path::new(command.get_program());

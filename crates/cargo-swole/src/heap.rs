@@ -88,6 +88,31 @@ impl Profile {
 			"sampled": self.sampled,
 		})
 	}
+
+	/// Whether the profile is one window of several, its call beside another thread.
+	pub fn sampled(&self) -> bool {
+		self.sampled
+	}
+
+	/// The allocations of 64 bytes or fewer: the histogram's first two buckets.
+	pub fn tiny(&self) -> u64 {
+		self.counts[0] + self.counts[1]
+	}
+
+	/// Every allocation the histogram buckets.
+	pub fn total(&self) -> u64 {
+		self.counts[..7].iter().sum()
+	}
+
+	/// The reallocations that grew their block.
+	pub fn growth(&self) -> u64 {
+		self.counts[7]
+	}
+
+	/// The reallocations that moved their block to grow it.
+	pub fn moved(&self) -> u64 {
+		self.counts[8]
+	}
 }
 
 /// What a benchmark's allocation pass found.
@@ -127,6 +152,9 @@ pub struct Pass<'a> {
 	pub padded: bool,
 	/// Whether it runs as a Valgrind guest, as `sim`'s count does.
 	pub valgrind: bool,
+	/// The run's copies of its executables, which a native pass launches; a Valgrind guest
+	/// launches its own [`crate::Launch`].
+	pub staged: &'a crate::Staged,
 	/// The CPUs the pass beside it runs on, if pinned, so a benchmark that sizes its work by the
 	/// CPUs it may use allocates for the same work.
 	pub cpus: Option<&'a [usize]>,
@@ -243,7 +271,11 @@ fn once(
 	let file = |name: &str| {
 		std::fs::File::create(dir.join(name)).map_err(|e| format!("cannot create {}: {e}", dir.join(name).display()))
 	};
-	let mut command = job.command();
+	let mut command = if pass.valgrind {
+		job.command()
+	} else {
+		pass.staged.command(job)?
+	};
 	command
 		.env(HEAP, "1")
 		.env_remove(perf::COUNTERS)
@@ -251,6 +283,7 @@ fn once(
 		.env_remove(perf::ITERATIONS);
 	if pass.valgrind {
 		crate::resolve_valgrind_lib(&mut command)?;
+		crate::mask_rdrand(&mut command, &job.label)?;
 		command.env(crate::ONE_CPU, "1");
 	}
 	if pass.padded {
@@ -260,7 +293,10 @@ fn once(
 	}
 	let launch = pass
 		.valgrind
-		.then(|| crate::Launch::new(&command))
+		.then(|| {
+			let patches = crate::patches(job, &mut command)?;
+			crate::Launch::new(&command, &job.owned, &patches)
+		})
 		.transpose()
 		.map_err(|err| format!("{}: {err}", job.label))?;
 	let command = match &launch {
@@ -310,6 +346,17 @@ fn once(
 		.stderr(file("stderr")?)
 		.spawn()
 		.map_err(|e| format!("cannot run {}: {e}", job.label))?;
+	// Pinned before the library loads, and so before the process runs.
+	#[cfg(windows)]
+	if let Some(cpus) = pass.cpus
+		&& let Err(err) = crate::windows::set_affinity(
+			std::os::windows::io::AsRawHandle::as_raw_handle(&child) as windows_sys::Win32::Foundation::HANDLE,
+			cpus,
+		) {
+		let _ = child.kill();
+		let _ = child.wait();
+		return Err(format!("{}: {err}", job.label));
+	}
 	#[cfg(windows)]
 	crate::inject::inject(&mut child, pass.library)
 		.map_err(|err| format!("{}: {err}; its output is in {}", job.label, dir.display()))?;
@@ -338,10 +385,13 @@ fn once(
 		Record::Counted(counted, _) => Record::Counted(counted, perf::threads(&stdout).contains(name)),
 		Record::Bypassed => Record::Bypassed,
 	};
-	let trace = pass
+	let mut trace = pass
 		.padded
 		.then(|| inputs::Trace::read(dir, &[&pid], &job.label))
 		.transpose()?;
+	if let Some(trace) = &mut trace {
+		trace.linked_library_path(launch.as_ref().and_then(crate::Launch::library_path_read).as_ref());
+	}
 	Ok((record, trace))
 }
 
@@ -524,10 +574,12 @@ mod tests {
 	fn allocation_pass_rejects_failed_launch_exit_and_throughput() {
 		let dir = crate::work(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
 		let library = library(false).unwrap().unwrap();
+		let staged = crate::Staged::new(&dir.join("exe"));
 		let pass = Pass {
 			library: &library,
 			padded: false,
 			valgrind: false,
+			staged: &staged,
 			cpus: None,
 		};
 		let record = "echo 'swole allocs bypassed fixture'";

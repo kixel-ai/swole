@@ -238,7 +238,7 @@ fn shared(before: &[(f64, f64)], after: &[(f64, f64)], floor: f64, class: Class)
 /// The measures a sweep fits, as the name each is shown by and the names a benchmark may count
 /// it as, the first found winning: native counters carry a ring, and only a sim run has cycles.
 const FITTED: [(&str, &[&str]); 4] = [
-	("instructions", &["instructions", "instructions:u"]),
+	("instructions", &["instructions", "instructions:u", "instructions:uk"]),
 	("estimated cycles", &[crate::callgrind::ESTIMATED]),
 	("allocations", &["alloc_count"]),
 	("time", &["time"]),
@@ -274,8 +274,14 @@ fn sweeps<'a>(measures: &'a BTreeMap<String, Vec<Measure>>) -> Sides<'a> {
 	let mut out = Sides::new();
 	for (name, measures) in measures {
 		let Some((base, n)) = size(name) else { continue };
+		// A size's Windows counts, where mostly the edges' own work, which no growth fits.
+		let gated = crate::diagnose::edge_share(measures).is_some();
 		for (shown, names) in FITTED {
-			let Some(found) = names.iter().find_map(|name| measures.iter().find(|m| m.name == *name)) else {
+			let Some(found) = names
+				.iter()
+				.filter(|name| !(gated && name.contains(":uk")))
+				.find_map(|name| measures.iter().find(|m| m.name == *name))
+			else {
 				continue;
 			};
 			// Wall-clock moves between runs, as a measure of several samples does.
@@ -563,6 +569,39 @@ pub fn report(
 	(!out.is_empty()).then(|| out.into())
 }
 
+/// The measures each benchmark's sweep grows as O(n²) in, by the name of the sweep's largest size,
+/// where the growth costs the most: of a standalone run's `measures`.
+pub fn quadratic(measures: &BTreeMap<String, Vec<Measure>>) -> BTreeMap<String, Vec<&'static str>> {
+	let mut largest: BTreeMap<&str, (f64, &str)> = BTreeMap::new();
+	for name in measures.keys() {
+		if let Some((base, n)) = size(name) {
+			let entry = largest.entry(base).or_insert((n, name));
+			if n > entry.0 {
+				*entry = (n, name);
+			}
+		}
+	}
+	let mut out: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
+	for Assessed {
+		sweep: (base, measure),
+		head,
+		..
+	} in assess(None, measures)
+	{
+		if let (
+			Some(Side {
+				fit: Fit::Class(Class::Quadratic),
+				..
+			}),
+			Some((_, name)),
+		) = (head, largest.get(base))
+		{
+			out.entry((*name).to_owned()).or_default().push(measure);
+		}
+	}
+	out
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -575,6 +614,28 @@ mod tests {
 			.iter()
 			.map(|&n| (n, 500.0 + scale * class.log_shape(n).exp()))
 			.collect()
+	}
+
+	#[test]
+	fn names_a_quadratic_sweep_at_its_largest_size() {
+		let swept = |class: Class, name: &str| -> BTreeMap<String, Vec<Measure>> {
+			series(class, 3.0, &SIZES)
+				.into_iter()
+				.map(|(n, y)| {
+					(
+						format!("{name}[{n}]"),
+						vec![Measure::new("instructions", y.round(), "instructions")],
+					)
+				})
+				.collect()
+		};
+		let mut measures = swept(Class::Quadratic, "pairs");
+		measures.extend(swept(Class::Linear, "scan"));
+		let quadratic = quadratic(&measures);
+		assert_eq!(
+			quadratic,
+			BTreeMap::from([("pairs[100000]".to_owned(), vec!["instructions"])])
+		);
 	}
 
 	#[test]
