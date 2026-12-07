@@ -165,7 +165,7 @@ Each comparison below hashed the full dump of every row: the fixture, moq's `bou
 
 - The checkout rows are the workloads', not the translator's. moq's CodSpeed harness allocates its
   benchmark's name from the workspace path, which moves the heap and with it the data misses, the
-  class of drift [sim-target-path-cycles](/quest/m0/sim-target-path-cycles.md) chases under
+  class of drift [kixel-ai/swole#227](https://github.com/kixel-ai/swole/pull/227) fixed for the target directory's path under
   Valgrind. rind's binaries themselves differ, since the benchmark formats `CARGO_MANIFEST_DIR`
   into its allocations. A translator that answers every path the guest sees could hide both.
 - `argv[0]` is guest input: running the same binary by a relative and by an absolute path changed
@@ -259,7 +259,7 @@ only `sim` promises.
 What makes `sim` slow is fixed cost per process: Valgrind's start-up (76 ms for `/bin/true`)
 plus the target's own start-up at Valgrind's core speed, paid once for each benchmark. A faster
 simulator does not remove that, but not running Valgrind does:
-[local and cross-host reuse](/README.md#reuse)
+[local and cross-host reuse](/docs/reference.md#reuse)
 of exact results skip it for every unchanged benchmark, and
 [dropping CodSpeed](/quest/m0/drop-codspeed.md) ends the median of 5 runs that a CodSpeed
 target's benchmarks take today.

@@ -227,7 +227,7 @@ impl Tracing {
 				std::io::ErrorKind::PermissionDenied => Untraced {
 					cause: Cause::Unreadable,
 					why: format!(
-						"swole may not read {}, its tracepoint's ID: grant its user tracefs as the README's Privileges says",
+						"swole may not read {}, its tracepoint's ID: grant its user tracefs as swole's reference says (https://github.com/kixel-ai/swole/blob/main/docs/reference.md#privileges)",
 						path.display()
 					),
 				},
