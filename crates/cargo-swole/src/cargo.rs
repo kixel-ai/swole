@@ -1681,52 +1681,28 @@ pub fn dependencies(dir: &Path, args: &[String]) -> Result<BTreeMap<String, Vec<
 	Ok(edges)
 }
 
-/// The features Cargo turns on for each member it builds of the workspace from `dir`, as the build
-/// `args` select it and `tree`, the selectors of one side, narrow it: each member's root row in
-/// `cargo tree`, which holds the features its dependencies, dev-dependencies included, unify into
-/// its target build.
-pub fn enabled(dir: &Path, args: &[String], tree: &[String]) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
-	// Without a `--target`, `cargo tree` shares one node between a package's host and target
-	// builds when their features match, so the inverse cannot tell them apart; the build's own
-	// targets, configured or the host's, keep them separate as the build does.
-	let mut targets = Vec::new();
-	if !tree.iter().any(|arg| arg == "--target" || arg.starts_with("--target=")) {
-		let env = std::env::vars().collect();
-		for probed in probe(dir, args, &env)? {
-			targets.extend(["--target".to_owned(), probed.target]);
-		}
-	}
-	let run = |extra: &[&str]| {
-		let mut command = vec!["tree", "--color", "never", "--charset", "ascii", "--format", "{p}|{f}"];
-		command.extend(reach(args));
-		command.extend(tree.iter().map(String::as_str));
-		command.extend(targets.iter().map(String::as_str));
-		command.extend(extra);
-		let out = workspace(dir, args, &command)?;
-		String::from_utf8(out).map_err(|_| "cargo tree printed something not UTF-8".to_owned())
-	};
-	let out = run(&["--depth", "0"])?;
-	let mut enabled = BTreeMap::new();
-	for (name, (version, rows)) in roots(&out) {
-		let features = if rows.len() == 1 {
-			rows.into_iter().next().unwrap_or_default()
-		} else {
-			// A package a build script or proc macro also uses is rooted twice, once for its host
-			// build, and `cargo tree` names neither row's kind; its inverse tells them apart.
-			let inverse = run(&["--invert", &format!("{name}@{version}")])?;
-			let features =
-				target(&inverse).map_err(|e| format!("cannot tell the target build of {name} in cargo tree: {e}"))?;
-			features.into_iter().map(str::to_owned).collect()
-		};
-		enabled.insert(name.to_owned(), features);
-	}
-	Ok(enabled)
+/// The features of each root row `cargo tree` prints for each member it builds of the workspace
+/// from `dir`, as the build `args` select it and `tree`, the selectors of one side, narrow it.
+/// A member's target build holds the features its dependencies, dev-dependencies included, unify
+/// into it, but a member a build script or proc macro also uses is rooted again for its host
+/// build, and `cargo tree` names neither row's kind, so a caller trusts only what every row agrees on.
+pub fn enabled(
+	dir: &Path,
+	args: &[String],
+	tree: &[String],
+) -> Result<BTreeMap<String, BTreeSet<BTreeSet<String>>>, String> {
+	let mut command = vec!["tree", "--depth", "0", "--color", "never", "--format", "{p}|{f}"];
+	command.extend(reach(args));
+	command.extend(tree.iter().map(String::as_str));
+	let out = workspace(dir, args, &command)?;
+	let out = String::from_utf8(out).map_err(|_| "cargo tree printed something not UTF-8".to_owned())?;
+	Ok(roots(&out))
 }
 
-/// The version and the distinct feature sets of each path package's root rows in `out`, what
+/// The distinct feature sets of each path package's root rows in `out`, what
 /// `cargo tree --depth 0 --format {p}|{f}` printed.
-fn roots(out: &str) -> BTreeMap<&str, (&str, BTreeSet<BTreeSet<String>>)> {
-	let mut roots: BTreeMap<&str, (&str, BTreeSet<BTreeSet<String>>)> = BTreeMap::new();
+fn roots(out: &str) -> BTreeMap<String, BTreeSet<BTreeSet<String>>> {
+	let mut roots: BTreeMap<String, BTreeSet<BTreeSet<String>>> = BTreeMap::new();
 	for line in out.lines() {
 		let Some((package, features)) = line.split_once('|') else {
 			continue;
@@ -1734,7 +1710,7 @@ fn roots(out: &str) -> BTreeMap<&str, (&str, BTreeSet<BTreeSet<String>>)> {
 		// A member is a path package, named `name v1.0.0 (/path)`; a registry's or Git's source
 		// is a URL.
 		let mut words = package.splitn(3, ' ');
-		let (Some(name), Some(version), Some(source)) = (words.next(), words.next(), words.next()) else {
+		let (Some(name), Some(_), Some(source)) = (words.next(), words.next(), words.next()) else {
 			continue;
 		};
 		if !source.starts_with('(') || source.contains("://") {
@@ -1745,45 +1721,9 @@ fn roots(out: &str) -> BTreeMap<&str, (&str, BTreeSet<BTreeSet<String>>)> {
 			.filter(|f| !f.is_empty())
 			.map(str::to_owned)
 			.collect();
-		roots
-			.entry(name)
-			.or_insert((version.trim_start_matches('v'), BTreeSet::new()))
-			.1
-			.insert(features);
+		roots.entry(name.to_owned()).or_default().insert(features);
 	}
 	roots
-}
-
-/// The features of the one root in `out`, what `cargo tree --invert --charset ascii --format
-/// {p}|{f}` printed for a package rooted twice, that is its target build: the host build's
-/// dependents reach a proc macro or a build script, and the target build's never do.
-fn target(out: &str) -> Result<BTreeSet<&str>, String> {
-	let mut roots: Vec<(BTreeSet<&str>, bool)> = Vec::new();
-	for line in out.lines() {
-		let row = line.trim_start_matches(['|', '`', '-', ' ']);
-		if row.is_empty() {
-			continue;
-		}
-		if row.len() == line.len() && !row.starts_with('[') {
-			let (_, features) = row.split_once('|').ok_or_else(|| format!("unexpected row {row:?}"))?;
-			roots.push((features.split(',').filter(|f| !f.is_empty()).collect(), false));
-			continue;
-		}
-		let host = row == "[build-dependencies]"
-			|| row
-				.split_once('|')
-				.is_some_and(|(package, _)| package.contains(" (proc-macro) "));
-		if host && let Some((_, on_host)) = roots.last_mut() {
-			*on_host = true;
-		}
-	}
-	let mut target = roots.into_iter().filter(|(_, host)| !host);
-	match (target.next(), target.next()) {
-		(Some((features, _)), None) => Ok(features),
-		_ => Err(format!(
-			"expected one root without a proc macro or build script above it in {out:?}"
-		)),
-	}
 }
 
 /// The flags of the build `args` that bound what Cargo may fetch, so a lookup reaches no further
@@ -2688,6 +2628,60 @@ fn same_release(harness: Option<&str>) -> Result<(), String> {
 		 requirement to \"={runner}\" (`cargo update -p swole` cannot move an exact pin) or install the matching \
 		 runner with `cargo install cargo-swole --version {install}`"
 	))
+}
+
+/// Writes to `dir` a workspace of members `a`, `h`, `m`, and `o`, beside a package `ext` outside
+/// it: `a` has benchmarks, features, and renamed, `dep:`-suppressed, and outside dependencies,
+/// and `o`'s benchmark `w` requires its feature `f`, which only the proc macro `m`'s build script
+/// turns on, in `o`'s host build.
+#[cfg(test)]
+pub(crate) fn fixture(dir: &Path) {
+	let _ = std::fs::remove_dir_all(dir);
+	let write = |path: &str, contents: &str| {
+		let path = dir.join(path);
+		std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+		std::fs::write(path, contents).unwrap();
+	};
+	write(
+		"Cargo.toml",
+		"[workspace]\nmembers = [\"a\", \"h\", \"m\", \"o\"]\nexclude = [\"ext\"]\nresolver = \"3\"\n",
+	);
+	write(
+		"a/Cargo.toml",
+		"[package]\nname = \"a\"\nedition = \"2024\"\n\n\
+		 [dependencies]\no = { path = \"../o\", optional = true }\n\
+		 hidden = { path = \"../h\", package = \"h\", optional = true }\n\
+		 renamed = { path = \"../ext\", package = \"ext\" }\n\n\
+		 [features]\ndefault = [\"bench\"]\nbench = []\nquiet = [\"dep:hidden\"]\n\n\
+		 [[bench]]\nname = \"x\"\nharness = false\nrequired-features = [\"bench\"]\n\n\
+		 [[bench]]\nname = \"y\"\nharness = false\n",
+	);
+	write("a/src/lib.rs", "");
+	write("a/benches/x.rs", "fn main() {}\n");
+	write("a/benches/y.rs", "fn main() {}\n");
+	write(
+		"o/Cargo.toml",
+		"[package]\nname = \"o\"\nedition = \"2024\"\n\n[features]\nf = []\n\n\
+		 [[bench]]\nname = \"w\"\nharness = false\nrequired-features = [\"f\"]\n",
+	);
+	write("o/src/lib.rs", "");
+	write("o/benches/w.rs", "fn main() {}\n");
+	// A proc macro whose build script alone turns on `o`'s feature `f`, in `o`'s host build.
+	write(
+		"m/Cargo.toml",
+		"[package]\nname = \"m\"\nedition = \"2024\"\n\n[lib]\nproc-macro = true\n\n\
+		 [dependencies]\no = { path = \"../o\" }\n\n\
+		 [build-dependencies]\no = { path = \"../o\", features = [\"f\"] }\n",
+	);
+	write("m/src/lib.rs", "");
+	write("m/build.rs", "fn main() {}\n");
+	write("h/Cargo.toml", "[package]\nname = \"h\"\nedition = \"2024\"\n");
+	write("h/src/lib.rs", "");
+	write(
+		"ext/Cargo.toml",
+		"[package]\nname = \"ext\"\nedition = \"2024\"\n\n[features]\ne = []\n",
+	);
+	write("ext/src/lib.rs", "");
 }
 
 #[cfg(test)]
@@ -3716,90 +3710,28 @@ mod tests {
 	}
 
 	#[test]
-	fn reads_each_roots_target_features() {
+	fn reads_each_roots_features() {
 		// `l` is rooted twice, beside a build script that uses it; a registry package is no member.
 		let out = "l v0.1.0 (/w/l)|a\n\n\
 			l v0.1.0 (/w/l)|a,serde\n\n\
-			p v0.1.0 (proc-macro) (/w/p)|\n\
-			[build-dependencies]\n\n\
+			p v0.1.0 (proc-macro) (/w/p)|\n\n\
 			r v0.1.0 (/w/r)|x\n\n\
 			s v1.0.0 (registry+https://github.com/rust-lang/crates.io-index)|std\n";
 		let set = |list: &[&str]| list.iter().map(|f| (*f).to_owned()).collect::<BTreeSet<_>>();
 		assert_eq!(
 			roots(out),
 			BTreeMap::from([
-				("l", ("0.1.0", BTreeSet::from([set(&["a"]), set(&["a", "serde"])]))),
-				("p", ("0.1.0", BTreeSet::from([set(&[])]))),
-				("r", ("0.1.0", BTreeSet::from([set(&["x"])]))),
+				("l".to_owned(), BTreeSet::from([set(&["a"]), set(&["a", "serde"])])),
+				("p".to_owned(), BTreeSet::from([set(&[])])),
+				("r".to_owned(), BTreeSet::from([set(&["x"])])),
 			])
 		);
-		// The host build is the root whose dependents reach a build script, here through `q`, or a
-		// proc macro; deduplicated rows below change nothing.
-		let inverse = "l v0.1.0 (/w/l)|a,serde\n\
-			`-- q v0.1.0 (/w/q)|\n    \
-			    [build-dependencies]\n    \
-			    `-- n v0.1.0 (/w/n)|\n\n\
-			l v0.1.0 (/w/l)|a\n\
-			|-- n v0.1.0 (/w/n)|\n\
-			`-- r v0.1.0 (/w/r)|x (*)\n\
-			[dev-dependencies]\n\
-			`-- t v0.1.0 (/w/t)|\n";
-		assert_eq!(target(inverse), Ok(BTreeSet::from(["a"])));
-		let inverse = "l v0.1.0 (/w/l)|a\n\n\
-			l v0.1.0 (/w/l)|a,serde\n\
-			`-- p v0.1.0 (proc-macro) (/w/p)|\n";
-		assert_eq!(target(inverse), Ok(BTreeSet::from(["a"])));
-		// Two roots that neither reach a host build is a case swole cannot settle, so it fails.
-		assert!(target("l v0.1.0 (/w/l)|a\n\nl v0.1.0 (/w/l)|b\n").is_err());
 	}
 
 	#[test]
 	fn reads_each_members_features_and_required_features() {
 		let dir = std::env::temp_dir().join(format!("swole-features-{}", std::process::id()));
-		let _ = std::fs::remove_dir_all(&dir);
-		let write = |path: &str, contents: &str| {
-			let path = dir.join(path);
-			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-			std::fs::write(path, contents).unwrap();
-		};
-		write(
-			"Cargo.toml",
-			"[workspace]\nmembers = [\"a\", \"h\", \"m\", \"o\"]\nexclude = [\"ext\"]\nresolver = \"3\"\n",
-		);
-		write(
-			"a/Cargo.toml",
-			"[package]\nname = \"a\"\nedition = \"2024\"\n\n\
-			 [dependencies]\no = { path = \"../o\", optional = true }\n\
-			 hidden = { path = \"../h\", package = \"h\", optional = true }\n\
-			 renamed = { path = \"../ext\", package = \"ext\" }\n\n\
-			 [features]\ndefault = [\"bench\"]\nbench = []\nquiet = [\"dep:hidden\"]\n\n\
-			 [[bench]]\nname = \"x\"\nharness = false\nrequired-features = [\"bench\"]\n\n\
-			 [[bench]]\nname = \"y\"\nharness = false\n",
-		);
-		write("a/src/lib.rs", "");
-		write("a/benches/x.rs", "fn main() {}\n");
-		write("a/benches/y.rs", "fn main() {}\n");
-		write(
-			"o/Cargo.toml",
-			"[package]\nname = \"o\"\nedition = \"2024\"\n\n[features]\nf = []\n",
-		);
-		write("o/src/lib.rs", "");
-		// A proc macro whose build script alone turns on `o`'s feature `f`, in `o`'s host build.
-		write(
-			"m/Cargo.toml",
-			"[package]\nname = \"m\"\nedition = \"2024\"\n\n[lib]\nproc-macro = true\n\n\
-			 [dependencies]\no = { path = \"../o\" }\n\n\
-			 [build-dependencies]\no = { path = \"../o\", features = [\"f\"] }\n",
-		);
-		write("m/src/lib.rs", "");
-		write("m/build.rs", "fn main() {}\n");
-		write("h/Cargo.toml", "[package]\nname = \"h\"\nedition = \"2024\"\n");
-		write("h/src/lib.rs", "");
-		write(
-			"ext/Cargo.toml",
-			"[package]\nname = \"ext\"\nedition = \"2024\"\n\n[features]\ne = []\n",
-		);
-		write("ext/src/lib.rs", "");
+		super::fixture(&dir);
 
 		let members = members(&dir, &[]).unwrap();
 		let a = &members.packages["a"];
@@ -3825,69 +3757,31 @@ mod tests {
 		assert_eq!(ext.called, "renamed");
 		assert_eq!(ext.features, BTreeSet::from(["e".to_owned()]));
 		// Cargo turns on `a`'s defaults, and `o`'s feature `f` only once a feature asks for it.
+		let set = |list: &[&str]| list.iter().map(|f| (*f).to_owned()).collect::<BTreeSet<_>>();
 		let on = enabled(&dir, &[], &["-p".to_owned(), "a".to_owned()]).unwrap();
-		assert_eq!(on["a"], BTreeSet::from(["bench".to_owned(), "default".to_owned()]));
+		assert_eq!(on["a"], BTreeSet::from([set(&["bench", "default"])]));
 		let on = enabled(
 			&dir,
 			&[],
 			&["-p", "a", "-p", "o", "--features", "o/f"].map(str::to_owned),
 		)
 		.unwrap();
-		assert!(on["a"].contains("o"), "{on:?}");
-		assert_eq!(on["o"], BTreeSet::from(["f".to_owned()]));
+		assert!(on["a"].iter().all(|row| row.contains("o")), "{on:?}");
+		assert_eq!(on["o"], BTreeSet::from([set(&["f"])]));
 		// Only the packages selected are roots, as each that owns a benchmark is.
 		let on = enabled(&dir, &[], &["-p", "a"].map(str::to_owned)).unwrap();
 		assert!(!on.contains_key("o"), "{on:?}");
-		// `cargo tree` roots `o` twice beside `m`, its host build with `f`, which the target build
-		// a benchmark of `o` runs lacks.
+		// `cargo tree` roots `o` twice beside `m`, its target build without `f` and its host build
+		// with it, and names neither row's kind.
 		let on = enabled(&dir, &[], &["-p", "o", "-p", "m"].map(str::to_owned)).unwrap();
-		assert_eq!(on["o"], BTreeSet::new(), "{on:?}");
+		assert_eq!(on["o"], BTreeSet::from([set(&[]), set(&["f"])]), "{on:?}");
 		let on = enabled(
 			&dir,
 			&[],
 			&["-p", "o", "-p", "m", "--features", "o/f"].map(str::to_owned),
 		)
 		.unwrap();
-		assert_eq!(on["o"], BTreeSet::from(["f".to_owned()]), "{on:?}");
-		std::fs::remove_dir_all(&dir).unwrap();
-	}
-
-	#[test]
-	fn tells_a_target_build_from_a_host_build_sharing_a_dependent() {
-		let dir = std::env::temp_dir().join(format!("swole-shared-host-{}", std::process::id()));
-		let _ = std::fs::remove_dir_all(&dir);
-		let write = |path: &str, contents: &str| {
-			let path = dir.join(path);
-			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-			std::fs::write(path, contents).unwrap();
-		};
-		write(
-			"Cargo.toml",
-			"[workspace]\nmembers = [\"b\", \"s\", \"z\"]\nresolver = \"3\"\n",
-		);
-		write(
-			"b/Cargo.toml",
-			"[package]\nname = \"b\"\nedition = \"2024\"\n\n[features]\nbench = []\nextra = []\n",
-		);
-		// `s` turns on `b`'s `bench` both where it is a normal dependency and where it is `z`'s
-		// build-dependency, which also turns on `extra`, so `b` is rooted twice and `s` once per
-		// build only when `cargo tree` is given the target.
-		write(
-			"s/Cargo.toml",
-			"[package]\nname = \"s\"\nedition = \"2024\"\n\n\
-			 [dependencies]\nb = { path = \"../b\", features = [\"bench\"] }\n",
-		);
-		write(
-			"z/Cargo.toml",
-			"[package]\nname = \"z\"\nedition = \"2024\"\n\n\
-			 [build-dependencies]\ns = { path = \"../s\" }\nb = { path = \"../b\", features = [\"extra\"] }\n",
-		);
-		for package in ["b", "s", "z"] {
-			write(&format!("{package}/src/lib.rs"), "");
-		}
-		write("z/build.rs", "fn main() {}\n");
-		let on = enabled(&dir, &[], &["-p", "b", "-p", "s", "-p", "z"].map(str::to_owned)).unwrap();
-		assert_eq!(on["b"], BTreeSet::from(["bench".to_owned()]), "{on:?}");
+		assert_eq!(on["o"], BTreeSet::from([set(&["f"])]), "{on:?}");
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 }

@@ -579,10 +579,14 @@ checkout, leaving out each `--features` none of the packages it builds declares,
 prints each it left out; a `--bench` is looked for among the packages
 Cargo builds, every member `--workspace` does not `--exclude`, which overrides `-p`, else those
 `-p` selects, else the default ones, and is left out, saying why, when the features the side keeps,
-its defaults, `--all-features`, and what other members' dependencies unify into it (from `cargo
-tree`) do not enable its `required-features`, so a target a head adds with the feature it requires
-counts as added; a name whose targets in two packages differ so fails, asking for one `-p`,
-unless beside `--benches` or `--all-targets`, where Cargo builds those it can. A side left with none of the packages, or under
+its defaults, and `--all-features` leave one of its `required-features` off and so does every
+row `cargo tree` roots its package at, which holds what other members' dependencies unify into it,
+so a target a head adds with the feature it requires counts as added. It is kept when every
+row has them, and also, saying swole cannot tell, when the rows disagree (`cargo tree` roots a
+package a build script or proc macro also uses again for that host build, without saying which
+row is which), leaving Cargo to decide. A name whose targets in two packages are one on and one
+off fails, asking for one `-p`, unless beside `--benches` or `--all-targets`, where Cargo builds
+those it can. A side left with none of the packages, or under
 `--workspace` none `--exclude` leaves, or none of the targets, unless beside `--benches` or
 `--all-targets`, or without the directory compare runs from or the manifest `--manifest-path`
 names, counts none, and its benchmarks read as added or removed. A selector neither side has

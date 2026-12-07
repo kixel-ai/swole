@@ -465,14 +465,17 @@ struct Selection {
 	/// Each `--bench name` in `lacks` whose target the side has, with the `required-features` its
 	/// selection leaves off.
 	unmet: BTreeMap<String, Vec<String>>,
+	/// Each `--bench name` kept though swole cannot tell whether the side enables its
+	/// `required-features`, which Cargo then decides.
+	undecided: BTreeSet<String>,
 }
 
 /// What a side's selection asks of Cargo beyond its members' metadata.
 trait Resolve {
 	/// The features of the package `package`, which `member`'s manifest calls `called`.
 	fn dependency(&mut self, member: &str, called: &str, package: &str) -> Result<BTreeSet<String>, String>;
-	/// The features Cargo turns on for each member it builds of the selectors `tree`.
-	fn enabled(&mut self, tree: &[String]) -> Result<BTreeMap<String, BTreeSet<String>>, String>;
+	/// The features of each `cargo tree` root row of each member Cargo builds of the selectors `tree`.
+	fn enabled(&mut self, tree: &[String]) -> Result<BTreeMap<String, BTreeSet<BTreeSet<String>>>, String>;
 }
 
 /// The side in `dir`, built with `args`, as Cargo resolves it, each read once and only when asked.
@@ -480,7 +483,7 @@ struct Side<'a> {
 	dir: &'a Path,
 	args: &'a [String],
 	dependencies: Option<BTreeMap<String, Vec<crate::cargo::Edge>>>,
-	enabled: Option<BTreeMap<String, BTreeSet<String>>>,
+	enabled: Option<BTreeMap<String, BTreeSet<BTreeSet<String>>>>,
 }
 
 impl Resolve for Side<'_> {
@@ -507,7 +510,7 @@ impl Resolve for Side<'_> {
 		}
 	}
 
-	fn enabled(&mut self, tree: &[String]) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+	fn enabled(&mut self, tree: &[String]) -> Result<BTreeMap<String, BTreeSet<BTreeSet<String>>>, String> {
 		if self.enabled.is_none() {
 			self.enabled = Some(crate::cargo::enabled(self.dir, self.args, tree)?);
 		}
@@ -520,8 +523,8 @@ impl Resolve for Side<'_> {
 /// nothing. A feature stays when a package Cargo builds, or the dependency a `package/feature`
 /// names, declares it, as `resolve` tells of a dependency outside the workspace; a named target
 /// stays when the features the side keeps enable its `required-features`, as `resolve` tells when
-/// its own features alone do not, and fails when only some of the packages with the name do,
-/// unless beside `--benches` or `--all-targets`. It refuses a
+/// its own features alone do not, and when `resolve` cannot tell, and fails when only some of the
+/// packages with the name do, unless beside `--benches` or `--all-targets`. It refuses a
 /// `package/feature` under resolver 1, which applies it to the current package too, so the side
 /// could count it where the other does not.
 fn select(args: &[Arg], members: &Members, resolve: &mut dyn Resolve) -> Result<Selection, String> {
@@ -609,6 +612,7 @@ fn select(args: &[Arg], members: &Members, resolve: &mut dyn Resolve) -> Result<
 		args: None,
 		lacks: BTreeSet::new(),
 		unmet: BTreeMap::new(),
+		undecided: BTreeSet::new(),
 	};
 	// Each `--features` as the side keeps it, read first, since a target's `required-features`
 	// may come from one after it.
@@ -684,50 +688,58 @@ fn select(args: &[Arg], members: &Members, resolve: &mut dyn Resolve) -> Result<
 				selection.lacks.insert(format!("-p {name}"));
 			}
 			Arg::Bench(name) => {
-				let mut offs = Vec::new();
+				let mut verdicts = Vec::new();
 				for (package, member) in &builds {
 					let Some(required) = member.benches.get(name) else {
 						continue;
 					};
-					let mut off = unmet(package, required);
-					// Features other members' dependencies unify into it may turn on the rest.
-					if off.is_some() {
-						let enabled = resolve.enabled(&tree)?;
-						let on = enabled.get(*package);
-						off = off
-							.map(|off| {
-								off.into_iter()
-									.filter(|r| !on.is_some_and(|on| on.contains(r)))
-									.collect::<Vec<_>>()
-							})
-							.filter(|off| !off.is_empty());
-					}
-					offs.push((*package, off));
+					let verdict = match unmet(package, required) {
+						None => Verdict::On,
+						// Features other members' dependencies unify into it may turn on the rest.
+						Some(off) => {
+							let enabled = resolve.enabled(&tree)?;
+							unified(enabled.get(*package), off)
+						}
+					};
+					verdicts.push((*package, verdict));
 				}
 				let lacked = format!("--bench {name}");
-				if offs.is_empty() {
+				let on: Vec<&str> = verdicts
+					.iter()
+					.filter(|(_, verdict)| matches!(verdict, Verdict::On))
+					.map(|(package, _)| *package)
+					.collect();
+				let off: Vec<(&str, &Vec<String>)> = verdicts
+					.iter()
+					.filter_map(|(package, verdict)| match verdict {
+						Verdict::Off(off) => Some((*package, off)),
+						_ => None,
+					})
+					.collect();
+				if verdicts.is_empty() {
 					selection.lacks.insert(lacked);
-				} else if offs.iter().all(|(_, off)| off.is_none())
+				} else if off.is_empty() || (every_bench && !on.is_empty()) {
 					// Beside `--benches` or `--all-targets`, Cargo builds whichever of them it can.
-					|| (every_bench && offs.iter().any(|(_, off)| off.is_none()))
-				{
+					if on.len() < verdicts.len() && !every_bench {
+						selection.undecided.insert(lacked);
+					}
 					has_bench = true;
 					out.extend(["--bench".to_owned(), name.clone()]);
-				} else if let [(_, Some(off)), ..] = &offs[..]
-					&& offs.iter().all(|(_, off)| off.is_some())
-				{
-					selection.unmet.insert(lacked.clone(), off.clone());
+				} else if on.is_empty() && off.len() == verdicts.len() {
+					selection.unmet.insert(lacked.clone(), off[0].1.clone());
 					selection.lacks.insert(lacked);
+				} else if on.is_empty() {
+					// Some are off and the rest undecided, which Cargo decides.
+					selection.undecided.insert(lacked);
+					has_bench = true;
+					out.extend(["--bench".to_owned(), name.clone()]);
 				} else {
 					// Cargo fails on a named target whose features are off, whichever package it is in.
-					let (on, off): (Vec<_>, Vec<_>) = offs.iter().partition(|(_, off)| off.is_none());
-					let names = |list: Vec<&(&str, Option<Vec<String>>)>| {
-						list.iter().map(|(package, _)| *package).collect::<Vec<_>>().join(", ")
-					};
+					let off: Vec<&str> = off.iter().map(|(package, _)| *package).collect();
 					return Err(format!(
 						"--bench {name} names a target {} builds and one {} lacks the required features of: select one package with -p",
-						names(on),
-						names(off)
+						on.join(", "),
+						off.join(", ")
 					));
 				}
 			}
@@ -752,6 +764,36 @@ fn select(args: &[Arg], members: &Members, resolve: &mut dyn Resolve) -> Result<
 		selection.args = Some(out);
 	}
 	Ok(selection)
+}
+
+/// Whether a side enables a benchmark target's `required-features`.
+enum Verdict {
+	On,
+	/// Off, with the features no row of the package's has.
+	Off(Vec<String>),
+	/// The package's root rows disagree, or it has none, so Cargo decides.
+	Undecided,
+}
+
+/// Whether the features `off`, which a package's own features leave off, are on in `rows`, its
+/// `cargo tree` root rows: on when every row has each, off when no row has one, and undecided
+/// when the rows disagree, since `cargo tree` does not tell its target build from a host build.
+fn unified(rows: Option<&BTreeSet<BTreeSet<String>>>, off: Vec<String>) -> Verdict {
+	let Some(rows) = rows.filter(|rows| !rows.is_empty()) else {
+		return Verdict::Undecided;
+	};
+	let none: Vec<String> = off
+		.iter()
+		.filter(|feature| rows.iter().all(|row| !row.contains(*feature)))
+		.cloned()
+		.collect();
+	if !none.is_empty() {
+		Verdict::Off(none)
+	} else if off.iter().all(|feature| rows.iter().all(|row| row.contains(feature))) {
+		Verdict::On
+	} else {
+		Verdict::Undecided
+	}
 }
 
 /// What `member`, the package `name`, has on of the features `kept` on the command line, with
@@ -806,6 +848,7 @@ fn pick(dir: &Path, options: &Options, args: &[Arg], side: &str) -> Result<Selec
 			args: Some(options.cargo.clone()),
 			lacks: BTreeSet::new(),
 			unmet: BTreeMap::new(),
+			undecided: BTreeSet::new(),
 		});
 	}
 	// A directory only one side has, such as a new package's, selects nothing on the other. The
@@ -840,6 +883,11 @@ fn pick_in(dir: &Path, options: &Options, args: &[Arg], side: &str) -> Result<Se
 			None => eprintln!("swole: {side} has no {lacked}, so builds without it"),
 		}
 	}
+	for name in &selection.undecided {
+		eprintln!(
+			"swole: {side} may lack the required features of {name}, which swole cannot tell from cargo tree, so Cargo decides"
+		);
+	}
 	Ok(selection)
 }
 
@@ -860,6 +908,7 @@ fn none(args: &[Arg], side: &str, absent: String) -> Result<Selection, String> {
 		args: None,
 		lacks,
 		unmet: BTreeMap::new(),
+		undecided: BTreeSet::new(),
 	})
 }
 
@@ -1570,9 +1619,22 @@ mod tests {
 	/// features it lists, and `bad`, which it fails to resolve; and the features it turns on.
 	#[derive(Default)]
 	struct Fake {
-		enabled: BTreeMap<String, BTreeSet<String>>,
+		enabled: BTreeMap<String, BTreeSet<BTreeSet<String>>>,
 		/// The selectors each `enabled` asked of, so a test sees Cargo asked only when needed.
 		asked: Vec<Vec<String>>,
+	}
+
+	impl Fake {
+		/// Cargo rooting each of `packages` once, with no feature another member unifies in.
+		fn bare(packages: &[&str]) -> Self {
+			Self {
+				enabled: packages
+					.iter()
+					.map(|package| ((*package).to_owned(), BTreeSet::from([BTreeSet::new()]))))
+					.collect(),
+				..Self::default()
+			}
+		}
 	}
 
 	impl Resolve for Fake {
@@ -1585,7 +1647,7 @@ mod tests {
 			}
 		}
 
-		fn enabled(&mut self, tree: &[String]) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+		fn enabled(&mut self, tree: &[String]) -> Result<BTreeMap<String, BTreeSet<BTreeSet<String>>>, String> {
 			self.asked.push(tree.to_vec());
 			Ok(self.enabled.clone())
 		}
@@ -1734,7 +1796,7 @@ mod tests {
 			legacy: false,
 		};
 		let select = |members: &Members, args: &[&str]| {
-			super::select(&parse(&strings(args)).unwrap(), members, &mut Fake::default()).unwrap()
+			super::select(&parse(&strings(args)).unwrap(), members, &mut Fake::bare(&["a"])).unwrap()
 		};
 		for (args, base_keeps, head_keeps) in [
 			(&["-F", "a/noq,a/quic"][..], "a/noq", "a/quic"),
@@ -1795,7 +1857,7 @@ mod tests {
 			legacy: false,
 		};
 		let select = |args: &[&str]| {
-			super::select(&parse(&strings(args)).unwrap(), &members, &mut Fake::default())
+			super::select(&parse(&strings(args)).unwrap(), &members, &mut Fake::bare(&["a"]))
 				.unwrap()
 				.args
 				.is_some()
@@ -1834,35 +1896,60 @@ mod tests {
 
 	#[test]
 	fn asks_cargo_for_features_other_members_unify() {
-		// `b`'s dev-dependency on `a` turns on `a`'s `fuzz`, which `a`'s target `x` requires, and
-		// `c`'s target `x` requires `fuzz` too, which nothing turns on.
+		// `b`'s dev-dependency on `a` turns on `a`'s `fuzz`, which `a`'s target `x` requires, in
+		// `a`'s one root row; `c`'s one row lacks it; and `d`'s rows disagree, as for a package a
+		// build script also uses, whose host build `cargo tree` does not tell from its target build.
 		let members = Members {
 			packages: BTreeMap::from([
 				member("a", &[("x", &["fuzz"])], &[("fuzz", &[])], &[]),
 				member("b", &[], &[], &[]),
 				member("c", &[("x", &["fuzz"])], &[("fuzz", &[])], &[]),
+				member("d", &[("x", &["fuzz"])], &[("fuzz", &[])], &[]),
 			]),
 			default: BTreeSet::new(),
 			legacy: false,
 		};
+		let rows = |rows: &[&[&str]]| -> BTreeSet<BTreeSet<String>> {
+			rows.iter()
+				.map(|row| row.iter().map(|f| (*f).to_owned()).collect())
+				.collect()
+		};
 		let mut cargo = Fake {
-			enabled: BTreeMap::from([("a".to_owned(), BTreeSet::from(["fuzz".to_owned()]))]),
+			enabled: BTreeMap::from([
+				("a".to_owned(), rows(&[&["fuzz"]])),
+				("b".to_owned(), rows(&[&[]])),
+				("c".to_owned(), rows(&[&[]])),
+				("d".to_owned(), rows(&[&[], &["fuzz"]])),
+			]),
 			..Fake::default()
 		};
 		let mut select = |args: &[&str]| super::select(&parse(&strings(args)).unwrap(), &members, &mut cargo);
+		// One row with the feature keeps the target.
+		let picked = select(&["-p", "a", "-p", "b", "--bench", "x", "--target", "t", "--locked"]).unwrap();
 		assert_eq!(
-			select(&["-p", "a", "-p", "b", "--bench", "x", "--target", "t", "--locked"])
-				.unwrap()
-				.args
-				.unwrap(),
+			picked.args.unwrap(),
 			["-p", "a", "-p", "b", "--bench", "x", "--target", "t", "--locked"]
 		);
-		// Only some of the packages with the name building it fails, as Cargo would.
+		assert!(picked.lacks.is_empty() && picked.undecided.is_empty());
+		// One row without it leaves the target out, naming the feature.
+		let picked = select(&["-p", "c", "--bench", "x"]).unwrap();
+		assert_eq!(picked.args, None);
+		assert_eq!(picked.lacks, BTreeSet::from(["--bench x".to_owned()]));
+		assert_eq!(picked.unmet["--bench x"], ["fuzz"]);
+		// Rows that disagree leave it to Cargo: the target is kept, not lacked.
+		let picked = select(&["-p", "d", "--bench", "x"]).unwrap();
+		assert_eq!(picked.args.unwrap(), ["-p", "d", "--bench", "x"]);
+		assert!(picked.lacks.is_empty());
+		assert_eq!(picked.undecided, BTreeSet::from(["--bench x".to_owned()]));
+		// Only some of the packages with the name building it fails, as Cargo would, but an
+		// undecided one beside one off leaves it to Cargo.
 		let err = select(&["-p", "a", "-p", "c", "--bench", "x"]).err().unwrap();
 		assert_eq!(
 			err,
 			"--bench x names a target a builds and one c lacks the required features of: select one package with -p"
 		);
+		let picked = select(&["-p", "c", "-p", "d", "--bench", "x"]).unwrap();
+		assert_eq!(picked.args.unwrap(), ["-p", "c", "-p", "d", "--bench", "x"]);
 		assert_eq!(
 			select(&["-p", "a", "-p", "c", "--bench", "x", "--benches"])
 				.unwrap()
@@ -1880,11 +1967,40 @@ mod tests {
 			cargo.asked,
 			[
 				strings(&["-p", "a", "-p", "b", "--target", "t"]),
+				strings(&["-p", "c"]),
+				strings(&["-p", "d"]),
 				strings(&["-p", "a", "-p", "c"]),
 				strings(&["-p", "a", "-p", "c"]),
+				strings(&["-p", "c", "-p", "d"]),
+				strings(&["-p", "c", "-p", "d"]),
 				strings(&["-p", "a", "-p", "c"]),
 				strings(&["-p", "a", "-p", "c"]),
 			]
 		);
+	}
+
+	#[test]
+	fn leaves_a_target_cargo_tree_roots_twice_to_cargo() {
+		// `o`'s benchmark `w` requires `f`, which only `m`'s build script turns on, in `o`'s host
+		// build, so `cargo tree` roots `o` twice with rows that disagree.
+		let dir = std::env::temp_dir().join(format!("swole-compare-rows-{}", std::process::id()));
+		crate::cargo::fixture(&dir);
+		let members = crate::cargo::members(&dir, &[]).unwrap();
+		let mut cargo = Side {
+			dir: &dir,
+			args: &[],
+			dependencies: None,
+			enabled: None,
+		};
+		let picked = select(
+			&parse(&strings(&["-p", "o", "-p", "m", "--bench", "w"])).unwrap(),
+			&members,
+			&mut cargo,
+		)
+		.unwrap();
+		assert_eq!(picked.args.unwrap(), ["-p", "o", "-p", "m", "--bench", "w"]);
+		assert!(picked.lacks.is_empty());
+		assert_eq!(picked.undecided, BTreeSet::from(["--bench w".to_owned()]));
+		std::fs::remove_dir_all(&dir).unwrap();
 	}
 }
