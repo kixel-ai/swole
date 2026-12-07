@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::cargo::Members;
+use crate::cargo::{Member, Members};
 use crate::fingerprint::Fnv;
 use crate::{Counter, Counts, Mode, Options, measure, metrics, missing, noise};
 
@@ -460,15 +460,24 @@ pub(crate) fn normalize_selectors(args: &[String]) -> Result<Vec<String>, String
 /// the selection it lacks.
 struct Selection {
 	args: Option<Vec<String>>,
-	/// Each `-p name`, `--bench name`, and `feature package/feature` the side lacks.
+	/// Each `-p name`, `--bench name`, and `feature name` the side lacks.
 	lacks: BTreeSet<String>,
+	/// Each `--bench name` in `lacks` whose target the side has, with the `required-features` its
+	/// selection leaves off.
+	unmet: BTreeMap<String, Vec<String>>,
 }
 
+/// The features of each version of a dependency outside the workspace, by its package's name.
+type Lookup<'a> = dyn FnMut(&str) -> Result<Vec<BTreeSet<String>>, String> + 'a;
+
 /// The Cargo `args` for a side whose workspace has `members`: each package, benchmark target,
-/// and package's feature it lacks is left out, and a selection left with no package or no
-/// target selects nothing. It refuses a `package/feature` under resolver 1, which applies it to
-/// the current package too, so the side could count it where the other does not.
-fn select(args: &[Arg], members: &Members) -> Result<Selection, String> {
+/// and feature it lacks is left out, and a selection left with no package or no target selects
+/// nothing. A feature stays when a package Cargo builds, or the dependency a `package/feature`
+/// names, declares it, as `lookup` tells of a dependency outside the workspace; a named target
+/// stays when the features the side keeps enable its `required-features`. It refuses a
+/// `package/feature` under resolver 1, which applies it to the current package too, so the side
+/// could count it where the other does not.
+fn select(args: &[Arg], members: &Members, lookup: &mut Lookup) -> Result<Selection, String> {
 	if members.legacy
 		&& let Some(feature) = args.iter().find_map(|arg| match arg {
 			Arg::Features(list) => list.iter().find(|feature| feature.contains('/')),
@@ -488,7 +497,7 @@ fn select(args: &[Arg], members: &Members) -> Result<Selection, String> {
 	let kept: BTreeSet<&str> = packages
 		.iter()
 		.map(|name| name.as_str())
-		.filter(|name| members.benches.contains_key(*name))
+		.filter(|name| members.packages.contains_key(*name))
 		.collect();
 	let flag = |names: &[&str]| {
 		args.iter()
@@ -508,35 +517,96 @@ fn select(args: &[Arg], members: &Members) -> Result<Selection, String> {
 		.collect();
 	// Cargo looks for `--bench` among the packages it builds: every member but those excluded
 	// under `--workspace`, which overrides `-p`, else those `-p` selects, else the default ones.
-	let builds = |name: &&String| {
-		if whole {
-			!excluded.contains(name.as_str())
-		} else if !packages.is_empty() {
-			kept.contains(name.as_str())
-		} else {
-			members.default.contains(*name)
+	let builds: BTreeMap<&str, &Member> = members
+		.packages
+		.iter()
+		.filter(|(name, _)| {
+			if whole {
+				!excluded.contains(name.as_str())
+			} else if !packages.is_empty() {
+				kept.contains(name.as_str())
+			} else {
+				members.default.contains(*name)
+			}
+		})
+		.map(|(name, member)| (name.as_str(), member))
+		.collect();
+	let mut has = |feature: &str| -> Result<bool, String> {
+		// `package/feature` or `package?/feature` names a package Cargo builds, or a dependency
+		// of one, which may be another member.
+		let Some((package, feature)) = feature.split_once('/') else {
+			// Resolver 1 gives a bare feature to the current package, whichever `-p` selects.
+			return Ok(members.legacy || builds.values().any(|member| member.features.contains_key(feature)));
+		};
+		let package = package.strip_suffix('?').unwrap_or(package);
+		if let Some(member) = builds.get(package) {
+			return Ok(member.features.contains_key(feature));
 		}
+		for dependency in builds.values().filter_map(|member| member.dependencies.get(package)) {
+			let declares = match members.packages.get(&dependency.package) {
+				Some(member) if dependency.path => member.features.contains_key(feature),
+				_ => {
+					let versions = lookup(&dependency.package)?;
+					let declaring = versions.iter().filter(|features| features.contains(feature)).count();
+					if versions.is_empty() || (declaring != 0 && declaring != versions.len()) {
+						return Err(format!(
+							"compare cannot tell whether dependency {package} has feature {feature}: cargo metadata lists {} versions of {}, {declaring} declaring it",
+							versions.len(),
+							dependency.package
+						));
+					}
+					declaring != 0
+				}
+			};
+			if declares {
+				return Ok(true);
+			}
+		}
+		Ok(false)
 	};
-	let benches: BTreeSet<&String> = members
-		.benches
-		.iter()
-		.filter(|(name, _)| builds(name))
-		.flat_map(|(_, benches)| benches)
-		.collect();
-	// A `package/feature` names a package Cargo builds, or one of their dependencies.
-	let featured: BTreeSet<&str> = members
-		.dependencies
-		.iter()
-		.filter(|(name, _)| builds(name))
-		.flat_map(|(name, dependencies)| [name].into_iter().chain(dependencies))
-		.map(String::as_str)
-		.collect();
 	let mut selection = Selection {
 		args: None,
 		lacks: BTreeSet::new(),
+		unmet: BTreeMap::new(),
+	};
+	// Each `--features` as the side keeps it, read first, since a target's `required-features`
+	// may come from one after it.
+	let mut kept_features = Vec::new();
+	for arg in args {
+		if let Arg::Features(list) = arg {
+			let mut kept = Vec::new();
+			for feature in list {
+				if has(feature)? {
+					kept.push(feature.as_str());
+				} else {
+					selection.lacks.insert(format!("feature {feature}"));
+				}
+			}
+			kept_features.push(kept);
+		}
+	}
+	let features: Vec<&str> = kept_features.iter().flatten().copied().collect();
+	let (all, no_default) = (flag(&["--all-features"]), flag(&["--no-default-features"]));
+	// The `required-features` of `package`'s target it leaves off, if any.
+	let unmet = |package: &str, required: &[String]| {
+		// A `package/feature` naming another member Cargo builds is that member's alone.
+		let own: Vec<&str> = features
+			.iter()
+			.copied()
+			.filter(|feature| {
+				feature.split_once('/').is_none_or(|(named, _)| {
+					let named = named.strip_suffix('?').unwrap_or(named);
+					named == package || !builds.contains_key(named)
+				})
+			})
+			.collect();
+		let on = activated(builds[package], package, &own, all, no_default);
+		let off: Vec<String> = required.iter().filter(|r| !on.contains(*r)).cloned().collect();
+		(!off.is_empty()).then_some(off)
 	};
 	let mut out = Vec::new();
-	let (mut wants_bench, mut has_bench) = (false, false);
+	let mut kept_features = kept_features.into_iter();
+	let mut has_bench = false;
 	for arg in args {
 		match arg {
 			Arg::Package(name) if kept.contains(name.as_str()) => out.extend(["-p".to_owned(), name.clone()]),
@@ -544,35 +614,42 @@ fn select(args: &[Arg], members: &Members) -> Result<Selection, String> {
 				selection.lacks.insert(format!("-p {name}"));
 			}
 			Arg::Bench(name) => {
-				wants_bench = true;
-				if benches.contains(name) {
-					has_bench = true;
-					out.extend(["--bench".to_owned(), name.clone()]);
-				} else {
+				let mut owners = builds
+					.iter()
+					.filter_map(|(package, member)| Some((*package, member.benches.get(name)?)));
+				let Some((package, required)) = owners.next() else {
 					selection.lacks.insert(format!("--bench {name}"));
+					continue;
+				};
+				// Cargo builds the target of whichever package that has it enables it.
+				match unmet(package, required)
+					.filter(|_| owners.all(|(package, required)| unmet(package, required).is_some()))
+				{
+					None => {
+						has_bench = true;
+						out.extend(["--bench".to_owned(), name.clone()]);
+					}
+					Some(off) => {
+						let lacked = format!("--bench {name}");
+						selection.unmet.insert(lacked.clone(), off);
+						selection.lacks.insert(lacked);
+					}
 				}
 			}
-			Arg::Features(list) => {
-				// `package/feature` or `package?/feature`.
-				let (features, gone): (Vec<&str>, Vec<&str>) = list.iter().map(String::as_str).partition(|feature| {
-					feature
-						.split_once('/')
-						.is_none_or(|(package, _)| featured.contains(package.strip_suffix('?').unwrap_or(package)))
-				});
-				selection
-					.lacks
-					.extend(gone.into_iter().map(|feature| format!("feature {feature}")));
-				if !features.is_empty() {
-					out.extend(["--features".to_owned(), features.join(",")]);
+			Arg::Features(_) => {
+				let kept = kept_features.next().expect("a kept list for each --features");
+				if !kept.is_empty() {
+					out.extend(["--features".to_owned(), kept.join(",")]);
 				}
 			}
 			Arg::Exclude(name) => out.extend(["--exclude".to_owned(), name.clone()]),
 			Arg::Other(arg) => out.push(arg.clone()),
 		}
 	}
+	let wants_bench = args.iter().any(|arg| matches!(arg, Arg::Bench(_)));
 	// Under `--workspace`, Cargo builds the members `--exclude` leaves, and fails with none left.
 	let built = if whole {
-		members.benches.keys().any(|name| !excluded.contains(name.as_str()))
+		members.packages.keys().any(|name| !excluded.contains(name.as_str()))
 	} else {
 		packages.is_empty() || !kept.is_empty()
 	};
@@ -580,6 +657,49 @@ fn select(args: &[Arg], members: &Members) -> Result<Selection, String> {
 		selection.args = Some(out);
 	}
 	Ok(selection)
+}
+
+/// What `member`, the package `name`, has on of the features `kept` on the command line, with
+/// `--all-features` and `--no-default-features` as `all` and `no_default` say: each feature Cargo
+/// activates, following what each enables, and each `dependency/feature` among them, as a target's
+/// `required-features` may name. Features other packages' dependencies enable stay out, so a target
+/// needing only those is left out rather than failing the side's build.
+fn activated(member: &Member, name: &str, kept: &[&str], all: bool, no_default: bool) -> BTreeSet<String> {
+	let mut queue: Vec<&str> = Vec::new();
+	if all {
+		queue.extend(member.features.keys().map(String::as_str));
+	}
+	if !no_default {
+		queue.push("default");
+	}
+	for feature in kept {
+		match feature.split_once('/') {
+			Some((package, feature)) if package.strip_suffix('?').unwrap_or(package) == name => queue.push(feature),
+			_ => queue.push(feature),
+		}
+	}
+	let mut on = BTreeSet::new();
+	while let Some(value) = queue.pop() {
+		if value.starts_with("dep:") {
+			continue;
+		}
+		if let Some((dependency, feature)) = value.split_once('/') {
+			// `dependency/feature` turns on the dependency's own implicit feature, if it has one,
+			// where `dependency?/feature` does not.
+			let dependency = dependency.strip_suffix('?').unwrap_or(dependency);
+			on.insert(format!("{dependency}/{feature}"));
+			if !value.contains("?/") {
+				queue.push(dependency);
+			}
+			continue;
+		}
+		if let Some(enables) = member.features.get(value)
+			&& on.insert(value.to_owned())
+		{
+			queue.extend(enables.iter().map(String::as_str));
+		}
+	}
+	on
 }
 
 /// What the side checked out under `dir`, which the log calls `side`, builds of `args`, the Cargo
@@ -590,6 +710,7 @@ fn pick(dir: &Path, options: &Options, args: &[Arg], side: &str) -> Result<Selec
 		return Ok(Selection {
 			args: Some(options.cargo.clone()),
 			lacks: BTreeSet::new(),
+			unmet: BTreeMap::new(),
 		});
 	}
 	// A directory only one side has, such as a new package's, selects nothing on the other. The
@@ -608,9 +729,25 @@ fn pick_in(dir: &Path, options: &Options, args: &[Arg], side: &str) -> Result<Se
 	{
 		return none(args, side, format!("--manifest-path {manifest}"));
 	}
-	let selection = select(args, &crate::cargo::members(dir, &options.cargo)?)?;
+	// Read only for a `dependency/feature` outside the workspace, and once per side.
+	let mut dependencies: BTreeMap<String, Vec<BTreeSet<String>>> = BTreeMap::new();
+	let mut lookup = |package: &str| -> Result<Vec<BTreeSet<String>>, String> {
+		if let Some(versions) = dependencies.get(package) {
+			return Ok(versions.clone());
+		}
+		let versions = crate::cargo::dependency_features(dir, &options.cargo, package)?;
+		dependencies.insert(package.to_owned(), versions.clone());
+		Ok(versions)
+	};
+	let selection = select(args, &crate::cargo::members(dir, &options.cargo)?, &mut lookup)?;
 	for lacked in &selection.lacks {
-		eprintln!("swole: {side} has no {lacked}, so builds without it");
+		match selection.unmet.get(lacked) {
+			Some(off) => eprintln!(
+				"swole: {side} has {lacked}, but not the required features {} it needs, so builds without it",
+				off.join(", ")
+			),
+			None => eprintln!("swole: {side} has no {lacked}, so builds without it"),
+		}
 	}
 	Ok(selection)
 }
@@ -619,9 +756,16 @@ fn pick_in(dir: &Path, options: &Options, args: &[Arg], side: &str) -> Result<Se
 fn none(args: &[Arg], side: &str, absent: String) -> Result<Selection, String> {
 	eprintln!("swole: {side} has no {absent}, so builds nothing");
 	// It lacks every selector too, so one the other side also lacks still fails.
-	let mut lacks = select(args, &Members::default())?.lacks;
+	let mut lacks = select(args, &Members::default(), &mut |_| {
+		unreachable!("no member to depend on")
+	})?
+	.lacks;
 	lacks.insert(absent);
-	Ok(Selection { args: None, lacks })
+	Ok(Selection {
+		args: None,
+		lacks,
+		unmet: BTreeMap::new(),
+	})
 }
 
 /// Counts the side checked out under `dir`, which the log calls `side`, with `counter`, building
@@ -1273,23 +1417,65 @@ mod tests {
 		}
 	}
 
+	/// A member `name` with its benchmark targets and their `required-features`, its features and
+	/// what each enables, and its dependencies, each by the name its manifest calls it and its
+	/// package's, none by path.
+	fn member(
+		name: &str,
+		benches: &[(&str, &[&str])],
+		features: &[(&str, &[&str])],
+		dependencies: &[(&str, &str)],
+	) -> (String, Member) {
+		let member = Member {
+			benches: benches
+				.iter()
+				.map(|(bench, required)| ((*bench).to_owned(), strings(required)))
+				.collect(),
+			features: features
+				.iter()
+				.map(|(feature, enables)| ((*feature).to_owned(), strings(enables)))
+				.collect(),
+			dependencies: dependencies
+				.iter()
+				.map(|(called, package)| {
+					(
+						(*called).to_owned(),
+						crate::cargo::Dependency {
+							package: (*package).to_owned(),
+							path: false,
+						},
+					)
+				})
+				.collect(),
+		};
+		(name.to_owned(), member)
+	}
+
+	/// The features of the dependencies outside the workspace: `dep`'s and `b`'s, and `two`'s two
+	/// versions, which disagree on `f`.
+	fn lookup(package: &str) -> Result<Vec<BTreeSet<String>>, String> {
+		let set = |features: &[&str]| features.iter().map(|f| (*f).to_owned()).collect();
+		Ok(match package {
+			"dep" => vec![set(&["f", "g"])],
+			"b" => vec![set(&["f"])],
+			"two" => vec![set(&["f"]), set(&[])],
+			_ => Vec::new(),
+		})
+	}
+
 	#[test]
 	fn selects_only_what_a_side_has() {
 		// Run from `a`'s directory, so `a` alone is the default.
+		// `c` calls a dependency `b`, as the other side calls a member.
 		let members = Members {
-			benches: [("a", &["x"][..]), ("c", &["z"])]
-				.into_iter()
-				.map(|(name, benches)| (name.to_owned(), benches.iter().map(|b| (*b).to_owned()).collect()))
-				.collect(),
+			packages: BTreeMap::from([
+				member("a", &[("x", &[])], &[("g", &[]), ("h", &[])], &[("dep", "dep")]),
+				member("c", &[("z", &[])], &[("g", &[])], &[("b", "b")]),
+			]),
 			default: BTreeSet::from(["a".to_owned()]),
 			legacy: false,
-			// `c` calls a dependency `b`, as the other side calls a member.
-			dependencies: [("a", "dep"), ("c", "b")]
-				.into_iter()
-				.map(|(name, dependency)| (name.to_owned(), BTreeSet::from([dependency.to_owned()])))
-				.collect(),
 		};
-		let select = |args: &[&str]| select(&parse(&strings(args)).unwrap(), &members).unwrap();
+		let select = |args: &[&str]| select(&parse(&strings(args)).unwrap(), &members, &mut lookup).unwrap();
 
 		// A package and its feature, and a target, only the other side has.
 		let picked = select(&[
@@ -1377,23 +1563,144 @@ mod tests {
 		let picked = super::select(
 			&parse(&strings(&["-p", "a", "--bench", "x", "-F", "a/g,h"])).unwrap(),
 			&Members::default(),
+			&mut lookup,
 		)
 		.unwrap();
 		assert_eq!(
 			picked.lacks,
-			strings(&["-p a", "--bench x", "feature a/g"]).into_iter().collect()
+			strings(&["-p a", "--bench x", "feature a/g", "feature h"])
+				.into_iter()
+				.collect()
 		);
 		// Under resolver 1, only a `package/feature` is refused.
 		let legacy = Members {
 			legacy: true,
 			..members
 		};
-		let select = |args: &[&str]| super::select(&parse(&strings(args)).unwrap(), &legacy);
+		let select = |args: &[&str]| super::select(&parse(&strings(args)).unwrap(), &legacy, &mut lookup);
 		let err = select(&["-p", "a", "-F", "h,a/g"]).err().unwrap();
 		assert!(err.contains("--features a/g"), "{err}");
 		assert_eq!(
 			select(&["-p", "a", "--bench", "x", "-F", "h"]).unwrap().args.unwrap(),
 			["-p", "a", "--bench", "x", "--features", "h"]
 		);
+	}
+
+	#[test]
+	fn keeps_only_the_features_a_side_declares() {
+		// The base calls a feature `noq` the head renamed `quic`, and only the head has `bench`
+		// and the target that requires it.
+		let base = Members {
+			packages: BTreeMap::from([member("a", &[("x", &[])], &[("noq", &[])], &[])]),
+			default: BTreeSet::from(["a".to_owned()]),
+			legacy: false,
+		};
+		let head = Members {
+			packages: BTreeMap::from([member(
+				"a",
+				&[("x", &[]), ("y", &["bench"])],
+				&[("quic", &[]), ("bench", &[])],
+				&[],
+			)]),
+			default: BTreeSet::from(["a".to_owned()]),
+			legacy: false,
+		};
+		let select = |members: &Members, args: &[&str]| {
+			super::select(&parse(&strings(args)).unwrap(), members, &mut lookup).unwrap()
+		};
+		for (args, base_keeps, head_keeps) in [
+			(&["-F", "a/noq,a/quic"][..], "a/noq", "a/quic"),
+			(&["-p", "a", "-F", "noq,quic"], "noq", "quic"),
+			(&["-F", "a?/noq,quic"], "a?/noq", "quic"),
+		] {
+			let before = select(&base, args);
+			let after = select(&head, args);
+			assert_eq!(before.args.as_ref().unwrap().last().unwrap(), base_keeps, "{args:?}");
+			assert_eq!(after.args.as_ref().unwrap().last().unwrap(), head_keeps, "{args:?}");
+			neither("HEAD", &before, &after).unwrap();
+		}
+		// A typo neither side declares fails the pair.
+		let before = select(&base, &["-p", "a", "-F", "noq,quik"]);
+		let after = select(&head, &["-p", "a", "-F", "quic,quik"]);
+		let err = neither("HEAD", &before, &after).unwrap_err();
+		assert_eq!(err, "neither HEAD nor the working tree has feature quik");
+
+		// The head-only target pairs as added: the base lacks it and the feature, the head both.
+		let args = ["-p", "a", "--bench", "y", "--features", "bench"];
+		let before = select(&base, &args);
+		assert!(before.args.is_none());
+		assert_eq!(
+			before.lacks,
+			strings(&["--bench y", "feature bench"]).into_iter().collect()
+		);
+		assert_eq!(select(&head, &args).args.unwrap(), args);
+		// Without the feature the head has the target but leaves it off, saying which it needs.
+		let picked = select(&head, &["-p", "a", "--bench", "y", "--bench", "x"]);
+		assert_eq!(picked.args.unwrap(), ["-p", "a", "--bench", "x"]);
+		assert_eq!(picked.unmet["--bench y"], ["bench"]);
+		// A later `--features` enables an earlier target too.
+		assert_eq!(
+			select(&head, &["--bench", "y", "-F", "a/bench"]).args.unwrap(),
+			["--bench", "y", "--features", "a/bench"]
+		);
+	}
+
+	#[test]
+	fn enables_required_features_as_cargo_does() {
+		// `default` enables `support`, which enables `bench`; `extra` is off by default and
+		// enables the optional dependency `opt`'s feature `f` without turning `opt` on.
+		let members = Members {
+			packages: BTreeMap::from([member(
+				"a",
+				&[("x", &["bench"]), ("y", &["extra"]), ("z", &["opt", "opt/f"])],
+				&[
+					("default", &["support"]),
+					("support", &["bench"]),
+					("bench", &[]),
+					("extra", &["opt?/f"]),
+					("opt", &["dep:opt"]),
+					("more", &["opt/f"]),
+				],
+				&[("opt", "opt")],
+			)]),
+			default: BTreeSet::from(["a".to_owned()]),
+			legacy: false,
+		};
+		let select = |args: &[&str]| {
+			super::select(&parse(&strings(args)).unwrap(), &members, &mut lookup)
+				.unwrap()
+				.args
+				.is_some()
+		};
+		assert!(select(&["--bench", "x"]));
+		assert!(!select(&["--bench", "x", "--no-default-features"]));
+		assert!(select(&["--bench", "x", "--no-default-features", "-F", "support"]));
+		assert!(!select(&["--bench", "y"]));
+		assert!(select(&["--bench", "y", "--all-features"]));
+		assert!(select(&["--bench", "y", "--no-default-features", "--all-features"]));
+		// `opt?/f` leaves `opt` off, where `opt/f` turns it on.
+		assert!(!select(&["--bench", "z", "-F", "extra"]));
+		assert!(select(&["--bench", "z", "-F", "more"]));
+		assert!(select(&["--bench", "z", "-F", "extra,opt"]));
+	}
+
+	#[test]
+	fn resolves_a_dependencys_feature_from_its_package() {
+		let members = Members {
+			packages: BTreeMap::from([member("a", &[], &[], &[("renamed", "dep"), ("two", "two")])]),
+			default: BTreeSet::from(["a".to_owned()]),
+			legacy: false,
+		};
+		let select = |args: &[&str]| super::select(&parse(&strings(args)).unwrap(), &members, &mut lookup);
+		// A renamed dependency goes by the name its manifest calls it.
+		let picked = select(&["-F", "renamed/f,renamed/h,dep/f"]).unwrap();
+		assert_eq!(picked.args.unwrap(), ["--features", "renamed/f"]);
+		assert_eq!(
+			picked.lacks,
+			strings(&["feature renamed/h", "feature dep/f"]).into_iter().collect()
+		);
+		// Versions that disagree fail rather than guess.
+		let err = select(&["-F", "two/f"]).err().unwrap();
+		assert!(err.contains("2 versions of two, 1 declaring it"), "{err}");
 	}
 }

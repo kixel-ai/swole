@@ -865,6 +865,14 @@ fn times_a_selection_only_one_side_has() {
 	)
 	.unwrap();
 	package(&repo, "b", "y");
+	// The head adds `a` a feature and a target that requires it.
+	let manifest = repo.join("a/Cargo.toml");
+	let mut a = std::fs::read_to_string(&manifest).unwrap();
+	a.push_str(
+		"\n[[bench]]\nname = \"w\"\nharness = false\nrequired-features = [\"bench\"]\n\n[features]\nbench = []\n",
+	);
+	std::fs::write(&manifest, a).unwrap();
+	std::fs::write(repo.join("a/benches/w.rs"), spins(1000, "other")).unwrap();
 	let time = |cargo: &[&str]| {
 		Command::new(env!("CARGO_BIN_EXE_swole"))
 			.args(["bench", "HEAD", "--"])
@@ -907,6 +915,27 @@ fn times_a_selection_only_one_side_has() {
 	let table = stdout.split("\n\n").next().unwrap();
 	assert_eq!(table.matches("| added |").count(), 3, "{table}");
 	assert_eq!(table.lines().count(), 2 + 3, "{table}");
+
+	// The head's feature and the target that requires it: the base, which has neither, times
+	// nothing, rather than failing its build.
+	let out = time(&["-p", "a", "--bench", "w", "--features", "bench"]);
+	let err = String::from_utf8_lossy(&out.stderr).into_owned();
+	assert!(out.status.success(), "{err}");
+	assert!(err.contains("HEAD has no feature bench"), "{err}");
+	assert!(err.contains("HEAD has no --bench w"), "{err}");
+	let stdout = String::from_utf8(out.stdout).unwrap();
+	let table = stdout.split("\n\n").next().unwrap();
+	assert_eq!(table.matches("| added |").count(), 3, "{table}");
+	assert_eq!(table.lines().count(), 2 + 3, "{table}");
+	// A feature neither side declares fails too.
+	let out = time(&["-p", "a", "--features", "quik"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success());
+	assert!(
+		err.contains("neither HEAD nor the working tree has feature quik"),
+		"{err}"
+	);
+	assert!(!err.contains("building"), "{err}");
 
 	// A selector neither side has still fails, before either side builds.
 	let out = time(&["-p", "a", "-p", "c"]);
