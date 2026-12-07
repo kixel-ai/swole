@@ -1333,7 +1333,11 @@ mod isolation {{
 		// One package of one library, so a run whose build inputs match replays without Cargo.
 		let dir = scratch("swole-test-diagnostics");
 		std::fs::create_dir_all(dir.join("src")).unwrap();
-		std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"fx\"\nedition = \"2024\"\n").unwrap();
+		std::fs::write(
+			dir.join("Cargo.toml"),
+			"[package]\nname = \"fx\"\nedition = \"2024\"\n\n[workspace]\n",
+		)
+		.unwrap();
 		std::fs::write(
 			dir.join("src/lib.rs"),
 			r#"
