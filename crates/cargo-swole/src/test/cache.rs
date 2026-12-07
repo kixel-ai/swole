@@ -849,8 +849,8 @@ fn held(path: &Path, listing: bool, bits: Bits) -> String {
 	format!("{kind}:{:o}", metadata.mode())
 }
 
-/// Everything under the directory `path` as one digest: each entry's path below it and what it
-/// holds, as [`observe`] says, never descending into the target directory or through a symlink.
+/// Everything under the directory `path` as one digest: what it and each entry below it hold,
+/// with the entry's path, as [`observe`] says, never descending into the target directory or through a symlink.
 /// As a `package`'s files, hidden entries and nested packages are left out, as Cargo leaves them
 /// out of what a build script with no `rerun-if-changed` reruns on. Anything but a directory is
 /// what [`observe`] says it is.
@@ -861,11 +861,13 @@ pub(super) fn tree(path: &Path, package: bool, roots: &Roots) -> String {
 	if !metadata.is_dir() {
 		return observe(path, false);
 	}
+	// A build script can read any directory's permissions as well as a file's, the root's included.
 	let mut hash = blake3::Hasher::new();
+	let root = observe(path, false);
+	hash.update(&(root.len() as u64).to_le_bytes());
+	hash.update(root.as_bytes());
 	let walked = walk(path, package, roots, |rel, full, kind| {
-		let seen = if kind.is_dir() {
-			"dir".to_owned()
-		} else if kind.is_symlink() {
+		let seen = if kind.is_symlink() {
 			match std::fs::read_link(full) {
 				Ok(link) => format!("link:{}", link.display()),
 				Err(_) => return false,
@@ -1263,8 +1265,13 @@ mod tests {
 		mode(&file, 0o664);
 		mode(&dir, 0o775);
 		assert_eq!([source(&file, false), source(&dir, false), source(&dir, true)], seen);
-		// A test, and a build script, can read any bit.
+		// A test, and a build script, can read any bit, a watched subdirectory's included.
 		assert_ne!([observe(&file, false), tree(&dir, false, &roots)], exact);
+		let watched = scratch.0.join("ws");
+		let before = tree(&watched, false, &roots);
+		mode(&dir, 0o755);
+		assert_ne!(tree(&watched, false, &roots), before);
+		mode(&dir, 0o775);
 		// Each re-observes as it was recorded.
 		for (path, seen) in [&file, &dir, &dir].into_iter().zip(&seen) {
 			let input = Input {
