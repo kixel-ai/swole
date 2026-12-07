@@ -1145,11 +1145,11 @@ pub fn readings(stdout: &str, counters: usize) -> Result<Vec<Reading>, String> {
 				.ok_or_else(|| format!("a harness target printed {CALLS}{rest}, which no harness prints"))?;
 			calls = Some((name, n));
 		} else if let Some(rest) = line.strip_prefix(WINDOWS) {
-			// The thread's ID, then four clock reads a window, up to the name.
+			// Numbers up to the name, whose shape `etw::windows` reads.
 			let fields: Vec<&str> = rest.split(' ').collect();
 			let numbers = fields.iter().take_while(|field| field.parse::<u64>().is_ok()).count();
 			let malformed = || format!("a harness target printed {WINDOWS}{rest}, which no harness prints");
-			if numbers < 5 || (numbers - 1) % 4 != 0 || numbers == fields.len() {
+			if numbers == 0 || numbers == fields.len() {
 				return Err(malformed());
 			}
 			let values = fields[..numbers]
