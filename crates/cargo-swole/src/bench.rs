@@ -104,11 +104,13 @@ const PROFILED: Duration = Duration::from_millis(250);
 /// steps between calls take far longer than the calls.
 const PROFILE_WALL: Duration = Duration::from_secs(2);
 
-/// How much of its calls' time `swole inspect --native` samples, some 20,000 samples' worth: what a
-/// profile takes for every top source line's share to land within about a point of another run's.
-const INSPECTED: Duration = Duration::from_secs(1);
+/// How many samples `swole inspect --native` takes: what a profile takes for every top source line's
+/// share to land within about a point of another run's, by PEBS's cycles or IBS's latency alike
+/// (docs/native-inspect.md). A count rather than a span, since a kernel that throttles IBS's raw
+/// samples to a coarser period takes a quarter as many a second.
+pub(crate) const INSPECTED: u64 = 20_000;
 
-/// How long `swole inspect --native`'s profile may take in all, before its calls fill [`INSPECTED`].
+/// How long `swole inspect --native`'s profile may take in all, before it takes [`INSPECTED`].
 const INSPECT_WALL: Duration = Duration::from_secs(10);
 
 /// How much of its calls' time a trace of one side records, as timing's median call took: some
@@ -788,7 +790,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			{
 				let how = Profiling {
 					sampling,
-					span: PROFILED,
+					enough: Enough::Span(PROFILED),
 					wall: PROFILE_WALL,
 					cpus: cpus.as_deref().unwrap_or(&perf.pmu.cpus),
 					preload,
@@ -859,7 +861,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 				}
 				let how = Profiling {
 					sampling,
-					span: PROFILED,
+					enough: Enough::Span(PROFILED),
 					wall: PROFILE_WALL,
 					cpus: cpus.as_deref().unwrap_or(&perf.pmu.cpus),
 					preload,
@@ -1215,8 +1217,8 @@ fn timed(calls: u64, call: f64) -> Duration {
 #[derive(Clone, Copy)]
 struct Profiling<'a> {
 	sampling: &'a perf::Sampling,
-	/// How much of its calls' time it samples, and how long it may take in all before they fill that.
-	span: Duration,
+	/// When it has sampled enough, and how long it may take in all before it has.
+	enough: Enough,
 	wall: Duration,
 	/// The CPUs its times took, which it samples on.
 	cpus: &'a [usize],
@@ -1226,6 +1228,25 @@ struct Profiling<'a> {
 	iterations: u64,
 	/// The side's median nanoseconds a call, as timing found.
 	call: f64,
+}
+
+/// When a profile has sampled enough of a benchmark's calls.
+#[derive(Clone, Copy)]
+enum Enough {
+	/// Once its calls took this long, as timing's median call says.
+	Span(Duration),
+	/// Once it holds this many samples.
+	Samples(u64),
+}
+
+impl Enough {
+	/// Whether `calls` calls of `call` nanoseconds each, which took `samples`, are enough.
+	fn reached(self, calls: u64, call: f64, samples: &crate::profile::Samples) -> bool {
+		match self {
+			Self::Span(span) => timed(calls, call) >= span,
+			Self::Samples(count) => samples.count() >= count,
+		}
+	}
 }
 
 /// What a profile found, when none of its samples went missing.
@@ -1411,7 +1432,7 @@ fn sample<T>(
 		let started = Instant::now();
 		let mut calls = 0;
 		let mut samples = crate::profile::Samples::new(sampler);
-		while timed(calls, how.call) < how.span && started.elapsed() < how.wall {
+		while !how.enough.reached(calls, how.call, &samples) && started.elapsed() < how.wall {
 			let (sample, taken) = rings.during(|| process.sample(how.iterations))?;
 			sample?;
 			calls += how.iterations;
@@ -1485,8 +1506,8 @@ fn sample<T>(
 }
 
 /// What `swole inspect --native` samples of `job`'s benchmark, run on `cpu` under `preload`, its
-/// output under `dir`: timed alone first, as `bench` times it, then sampled with `sampling` over
-/// [`INSPECTED`] of its calls, at a coarser period while the kernel throttles it, as `bench`'s
+/// output under `dir`: timed alone first, as `bench` times it, then sampled with `sampling` until it
+/// holds [`INSPECTED`] samples, at a coarser period while the kernel throttles it, as `bench`'s
 /// profiles are, which `resolve` makes something of while the executable they ran is there to read.
 pub(crate) fn inspect<T>(
 	job: &Job,
@@ -1504,7 +1525,7 @@ pub(crate) fn inspect<T>(
 	finished?;
 	let how = Profiling {
 		sampling,
-		span: INSPECTED,
+		enough: Enough::Samples(INSPECTED),
 		wall: INSPECT_WALL,
 		cpus: &cpus,
 		preload,

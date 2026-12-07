@@ -9,7 +9,9 @@ op, Intel PEBS) to source lines and `objdump` instructions well enough to ship.
 
 **Verdict: ship a narrowed mode that profiles cycles only, and leave miss events out. Intel is
 ready now. AMD ships only after repeated latency-weighted runs set its sample count and settle
-whether the weights read as cycle shares or only as a latency diagnostic.**
+whether the weights read as cycle shares or only as a latency diagnostic.** Both have since
+shipped; [the AMD runs](#amd-ibs-latency-weighting-in-inspect---native) found the weights fit
+only for a latency diagnostic, and set the sample count for both vendors at 20,000.
 
 - **Intel PEBS works as-is.** `cycles:pp` lands on the instruction that is stalling: 82% on a
   `div` and 81% on a load that misses to DRAM in synthetic loops. Its instruction-level
@@ -94,10 +96,9 @@ and RustCrypto SHA-256 0.038 at 2k and 0.014 at 20k.
   core, so the report must label them as able to move, never as exact.
 
 Recommended default for Intel: **1 s of timed calls at a period of 250,007**, about 20,000
-samples, reported as shares with the sample count. For AMD, the same default is provisional.
-These counts are unweighted, and the latency-weighted shares an AMD report would show were
-never repeated across runs. Repeated weighted runs must set the AMD sample count before it
-ships.
+samples, reported as shares with the sample count. For AMD, the same default was provisional,
+since these counts are unweighted; the [repeated weighted runs](#amd-ibs-latency-weighting-in-inspect---native)
+later settled both vendors on 20,000 samples, however long they take.
 
 ## Skid on tight loops and inlined Rust
 
@@ -207,7 +208,8 @@ second is what profile.rs already takes.
   - a label that native instruction shares move with SMT siblings and load.
 - **Fail** when there is no precise PMU, and never fall back to non-precise `cycles`.
 - **Before AMD ships:** repeated latency-weighted runs to set the sample count, and a check
-  of whether the weights are fit to show as cycle shares or only as a latency diagnostic.
+  of whether the weights are fit to show as cycle shares or only as a latency diagnostic. Both
+  are [done](#amd-ibs-latency-weighting-in-inspect---native).
 - **AMD bench profiles:** `bench` reports dispatch samples per call. The
   [cross-function audit](#cross-function-attribution-in-bench) found that unweighted IBS
   samples can credit a cheap function with most of the sample share during a stall in a
@@ -317,6 +319,85 @@ the `moq-net` `varint` benchmark at
 [`5370d20287`](https://github.com/moq-dev/moq/commit/5370d202872e90291a442218f10b72ea8bcf9b28),
 built with the `fuzz` feature and `-Cstrip=none -Cdebuginfo=1`, and run with
 `--bench --exact --profile-time 1 lite_varint/decode/Video/moq-lite-07`.
+
+## AMD IBS latency weighting in inspect --native
+
+`swole inspect --native` on an IBS host asks each `cycles:pp` sample for its raw data
+(`PERF_SAMPLE_RAW`), reads `IbsOpRip` and `IbsOpData` from it, and weighs the sample by its op's
+tag-to-retire cycles less its completion-to-retire cycles. A sample whose `IbsOpRip` is not its
+own instruction pointer, whose op completed after it retired, or whose raw data is too short
+fails the run, as misread. One with `IbsRipInvalid` set is kept by the kernel at the address its
+interrupt landed on, so it weighs nothing and the report counts it. Repeated runs of the shipped
+code measured what those weights are fit to show and how many samples they need.
+
+### Setup
+
+- **Host:** a Ryzen 9 5900XT (Zen 3), kernel 6.18.63, `perf_event_paranoid` 1, with `CAP_PERFMON`
+  granted to the swole binary alone. No Zen 5 host was free, so these runs are Zen 3's. The tag
+  and completion counters have kept their bits since family 10h.
+- **Throttling:** the kernel had lowered `perf_event_max_sample_rate` to 15,000, so it throttled
+  250,007 and swole backed off to 1,000,003 in most runs, 500,009 in the rest. That took 4,200 to
+  9,400 samples a second of calls, where PEBS takes about 20,000.
+- **Load:** the host was shared with other agents' proof builds, at a load of 10 to 58 on 32
+  hardware threads. swole leased CPU 15, but nothing controlled what ran on its SMT sibling, CPU 31.
+  No run loaded the sibling on purpose, so there is no controlled busy-SMT comparison.
+- **Benchmarks:** three synthetic loops through swole's timed protocol: a pointer chase through a
+  randomly ordered 128 MiB cycle (`at = chain.next[at]`, with its bounds check), the same chase
+  through 2,048 entries that stay in L1, and the dependent `div` loop from
+  `tests/inspect.rs`. The consumer rows were rind
+  `79e14423`'s `rsa_priv.rs`
+  `rsa2048_pkcs1_sha256_sign::{ring, rind, rustcrypto}` and `sha2.rs` `sha256::rind[16KB]`,
+  built against this harness. Each ran three times at a span of 1 s of calls, and the rind rows
+  three more times at 4 s.
+- **TVD:** taken between each pair of runs over what the report prints: its 5 functions, 10
+  lines, and up to 120 instructions of each of 3 symbols. So it bounds the shift in what a reader
+  sees, not the whole distribution.
+
+### Weights find waits, not cycles
+
+| loop (three runs at 1 s) | where the weight lands |
+|---|---|
+| DRAM chase | loads 50.1–50.4%, the `cmp` bounds check on each loaded index 49.5–49.8% |
+| L1 chase | loads 24.2–26.1%, `cmp` 25.4–26.0%, the `black_box` store 45.6–47.5% |
+| dependent `div` | both `div`s 17.9–19.4%; the `add`, `or`, `shr`, and `jne` that wait on them the rest |
+
+Tag-to-complete counts the cycles an op waits for its operands, so every op that consumes a
+stalled result inherits the stall. In the spike's C chase, the load's only consumer was the next
+load, and it took 99.3%. Rust's bounds check reads each loaded index, so it takes half. On the
+divide, PEBS put 82% on the `div` itself, and the weights leave it under a fifth.
+Function shares hold (99.85% on the chase function), and line shares hold where each load
+and its consumer share a line. Where they do not, as in this chase, where rustc gave the loads
+line 0, the line view splits the stall between the line and "no source line". The weights are
+therefore shares of sampled latency, a diagnostic of where ops wait, and never shares of cycles.
+The report labels them that way.
+
+### Sample count
+
+| benchmark | samples at 1 s | function / line / instruction TVD at 1 s | worst top-10 line at 1 s | samples at 4 s | function / line / instruction TVD at 4 s | worst top-10 line at 4 s |
+|---|---|---|---:|---|---|---:|
+| ring RSA-2048 sign | 4,517–5,125 | 0.009–0.021 / 0.028–0.055 / 0.169–0.180 | 1.42 points | 17,971–18,389 | 0.005–0.010 / 0.016–0.029 / 0.093–0.096 | 1.17 points |
+| rind RSA-2048 sign | 4,478–9,180 | 0.004–0.009 / 0.009–0.013 / 0.219–0.253 | 0.95 points | 17,629–23,450 | 0.035–0.151 / 0.042–0.136 / 0.172–0.208 | 10.50 points |
+| RustCrypto RSA-2048 sign | 4,385–4,604 | 0.003–0.021 / 0.017–0.052 / 0.092–0.116 | 2.34 points | 17,644–19,368 | 0.005–0.011 / 0.015–0.018 / 0.051–0.056 | 1.12 points |
+| rind SHA-256 16 KB | 9,292–9,353 | 0.002–0.004 / 0.003–0.004 / 0.094–0.100 | 0.33 points | 18,379–18,576 | 0.001–0.006 / 0.001–0.005 / 0.106–0.215 | 0.38 points |
+| DRAM chase | 4,209–4,569 | 0.000–0.001 / 0.001–0.002 / 0.016–0.027 | 0.35 points | | | |
+| L1 chase | 4,650–4,680 | 0.000 / 0.009–0.017 / 0.012–0.021 | 1.60 points | | | |
+| dependent `div` | 4,715–9,357 | 0.000–0.001 / 0.002–0.022 / 0.031–0.037 | 2.20 points | | | |
+
+- At about 18,000 samples, the multi-function rows land every top-10 line within about a point
+  of another run's, as the spike's unweighted IBS and PEBS profiles did at 20,000. ring's and
+  RustCrypto's line and instruction TVD about halve from 1 s. At 4,500 samples, RustCrypto's
+  lines move by up to 2.3 points.
+- One 4 s rind RSA run put 12.8% of its latency on `gather_columns`, the constant-time table
+  gather that no other run listed, and moved `bignum_emontredc_8n` from 54% to 45%. A miss
+  weighs hundreds of cycles where a hit weighs a few, so when the host's other work evicts
+  the table, the weights move further than cycles would. More samples cannot fix that; the
+  report's label that shares move with the host's load covers it.
+- The samples with no recorded address (`IbsRipInvalid`) were 0.01% to 2.5% of a run. No sample
+  had more completion-to-retire cycles than tag-to-retire cycles.
+
+So `inspect --native` samples until it holds **20,000 samples** on either vendor, rather than
+for a fixed second. That is about a second of PEBS, and 2 to 5 s of IBS on a host that throttles
+it as this one does, capped at 10 s of wall time.
 
 ## Reproduce
 

@@ -1,13 +1,15 @@
 //! `swole inspect --native`: where a benchmark's cycles fall on this host's hardware, by function,
-//! source line, and instruction, from precise cycle samples (`cycles:pp`) that Intel's PEBS takes
-//! over a second of its timed calls on one leased performance core.
+//! source line, and instruction, from precise cycle samples (`cycles:pp`) that Intel's PEBS or
+//! AMD's IBS op takes of its timed calls on one leased performance core, 20,000 of them.
 //!
 //! PEBS records the instruction that was retiring when its counter overflowed, so a stall's
-//! samples land on the stalled instruction rather than the next. AMD's IBS tags the next op the
-//! core dispatches instead, which spreads a stall's samples over the loop around it, so an AMD host
-//! is refused until its samples are weighted by their latency. Any other host is refused too, as is
-//! an Intel one whose PMU takes no precise samples: imprecise cycles land samples on the wrong
-//! instruction, and a PMU such as Arm's opens `cycles:pp` as imprecise cycles without a word.
+//! samples land on the stalled instruction rather than the next, and each stands for its period's
+//! cycles. IBS tags the next op the core dispatches instead, which spreads a stall's samples over
+//! the loop around it, so each IBS sample weighs its op's tag-to-complete latency: where ops wait,
+//! not a share of cycles, since ops in flight together each count the wait they share. Any other
+//! host is refused, as is one whose PMU takes no precise samples: imprecise cycles land samples on
+//! the wrong instruction, and a PMU such as Arm's opens `cycles:pp` as imprecise cycles without a
+//! word.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -16,10 +18,11 @@ use std::time::Duration;
 
 use super::{DISASSEMBLED, FUNCTIONS, Insn, LINES, LISTED, Name, Tree, disassembler, group, objdump, pick};
 use crate::callgrind::Function;
+use crate::perf::Sampler;
 use crate::profile::Site;
 use crate::{Options, cargo, perf};
 
-/// The PMU of AMD's instruction-based sampling, whose presence names an AMD host.
+/// The PMU of AMD's instruction-based sampling.
 const IBS: &str = "ibs_op";
 
 /// The function a sample in the kernel counts as.
@@ -27,14 +30,15 @@ const KERNEL: &str = "[kernel]";
 
 /// Samples the benchmark `query` names, or holds part of, and prints where its cycles fall.
 pub(super) fn inspect(query: &str, options: &Options) -> Result<(), String> {
-	intel(Path::new(perf::PMUS), vendor().as_deref())?;
+	supported(Path::new(perf::PMUS), vendor().as_deref())?;
 	disassembler()?;
 	let (pmu, sampling) = precise(perf::Sampling::precise())?;
 	eprintln!(
-		"swole: sampling with {} by {} on PMU {}, every {} cycles, or {} while the kernel throttles it",
+		"swole: sampling with {} by {} on PMU {}{}, every {} cycles, or {} while the kernel throttles it",
 		perf::Sampling::NAME,
 		sampling.sampler.name(),
 		pmu.name,
+		weighted(sampling.sampler),
 		perf::PERIODS[0],
 		perf::PERIODS[1..]
 			.iter()
@@ -65,7 +69,10 @@ pub(super) fn inspect(query: &str, options: &Options) -> Result<(), String> {
 			.ok_or("swole inspect --native samples on a leased core, which swole leases on Linux alone")?;
 		eprintln!("swole: {}", reservation.describe());
 		let cpu = reservation.cpu();
-		eprintln!("swole: timing {name}, then sampling a second of its calls");
+		eprintln!(
+			"swole: timing {name}, then sampling its calls until it holds {} samples",
+			group(crate::bench::INSPECTED)
+		);
 		let sampled = crate::bench::inspect(&job, &sampling, cpu, &preload, &work, |taken| {
 			let located = taken.samples.locate(taken.maps)?;
 			Profile::new(located.sites, taken, &tree)
@@ -97,28 +104,27 @@ fn vendor() -> Option<String> {
 	None
 }
 
-/// Fails unless the host is Intel's, by its CPU's `vendor`: an AMD host, whose PMUs under `pmus`
-/// include IBS, is refused with why.
-fn intel(pmus: &Path, vendor: Option<&str>) -> Result<(), String> {
-	if pmus.join(IBS).exists() {
-		return Err(
-			"swole inspect --native samples Intel's PEBS alone for now: AMD's IBS tags the op dispatched after \
-			 a stall rather than the stalled one, so its unweighted samples would misplace cycles. \
-			 Latency-weighted IBS samples are tracked in https://github.com/kixel-ai/swole/issues/211; until then, \
-			 inspect under Valgrind with swole inspect <benchmark>"
-				.to_owned(),
-		);
+/// Fails unless the host samples precisely, by its PMUs under `pmus` and its CPU's `vendor`: one
+/// with AMD's IBS op, whose raw data weighs each sample, or an Intel one, whose PEBS lands each.
+fn supported(pmus: &Path, vendor: Option<&str>) -> Result<(), String> {
+	if pmus.join(IBS).exists() || vendor == Some(INTEL) {
+		return Ok(());
 	}
-	if vendor != Some(INTEL) {
-		return Err(format!(
-			"swole inspect --native samples Intel's PEBS alone, and this host's CPU is {}: another PMU may open \
-			 {} as imprecise cycles, whose samples land past the instruction that took them. Inspect under \
-			 Valgrind with swole inspect <benchmark>",
-			vendor.unwrap_or("not x86_64"),
-			perf::Sampling::NAME
-		));
+	Err(format!(
+		"swole inspect --native samples Intel's PEBS or AMD's IBS op alone, and this host's CPU is {}, with no {IBS} \
+		 PMU: another PMU may open {} as imprecise cycles, whose samples land past the instruction that took them. \
+		 Inspect under Valgrind with swole inspect <benchmark>",
+		vendor.unwrap_or("not x86_64"),
+		perf::Sampling::NAME
+	))
+}
+
+/// How `sampler`'s samples are weighed, past the period's cycles each stands for.
+fn weighted(sampler: Sampler) -> &'static str {
+	match sampler {
+		Sampler::IbsLatency => ", each weighted by its op's tag-to-complete latency",
+		Sampler::Ibs | Sampler::Pebs => "",
 	}
-	Ok(())
 }
 
 /// What CPUID names Intel's CPUs.
@@ -142,16 +148,21 @@ struct How<'a> {
 	cpu: usize,
 }
 
-/// What a benchmark's samples say, each share of every sampled cycle, so samples no line or
+/// What a benchmark's samples say, each share of everything they weigh, so samples no line or
 /// instruction holds still count against those that one does.
 struct Profile {
-	/// How many samples, over how many calls, what those took, the cycles the samples stand for, and
+	/// What took the samples, and so what each weighs: PEBS's its period's cycles, IBS's its op's
+	/// latency in cycles.
+	sampler: Sampler,
+	/// How many samples, over how many calls, what those took, what the samples weigh in all, and
 	/// the cycles each one stands for.
 	samples: u64,
 	calls: u64,
 	timed: Duration,
 	cycles: u64,
 	period: u64,
+	/// The IBS samples whose op's address the hardware did not record, which weigh nothing.
+	unplaced: u64,
 	/// Whether another thread ran beside the benchmark, and whether its clock brackets each call
 	/// alone, so the `prctl`s that start and stop the sampling around every call put kernel cycles
 	/// of their own in it.
@@ -187,6 +198,13 @@ impl Profile {
 	/// the files `taken` ran are there to read.
 	fn new(sites: Vec<Site>, taken: &crate::bench::Taken, tree: &Tree) -> Result<Self, String> {
 		let cycles: u64 = sites.iter().map(|site| site.cycles).sum();
+		// Every sample weighed nothing, as IBS ops that all completed as they were tagged would.
+		if cycles == 0 {
+			return Err(format!(
+				"its {} samples weigh nothing in all, so they place nothing",
+				taken.samples.count()
+			));
+		}
 		let mut functions: BTreeMap<Function, u64> = BTreeMap::new();
 		// By the path the report shows, which one file named two ways in two units' debug info shares.
 		let mut lines: BTreeMap<(String, u64), (u64, String)> = BTreeMap::new();
@@ -251,11 +269,13 @@ impl Profile {
 		let mut lines: Vec<_> = lines.into_iter().collect();
 		lines.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
 		Ok(Self {
+			sampler: taken.samples.sampler(),
 			samples: taken.samples.count(),
 			calls: taken.calls,
 			timed: taken.timed,
 			cycles,
 			period: taken.period,
+			unplaced: taken.samples.unplaced,
 			threaded: taken.threaded,
 			each_call: taken.window == "call",
 			functions,
@@ -265,9 +285,25 @@ impl Profile {
 		})
 	}
 
-	/// `cycles` as a share of every sampled cycle.
+	/// `cycles` as a share of everything the samples weigh.
 	fn share(&self, cycles: u64) -> String {
 		format!("{:.2}%", cycles as f64 / self.cycles as f64 * 100.0)
+	}
+
+	/// What its samples weigh, as its report names it.
+	fn measure(&self) -> &'static str {
+		match self.sampler {
+			Sampler::IbsLatency => "latency",
+			Sampler::Ibs | Sampler::Pebs => "cycles",
+		}
+	}
+
+	/// What a share is of, after "{share} of".
+	fn whole(&self) -> &'static str {
+		match self.sampler {
+			Sampler::IbsLatency => "sampled latency",
+			Sampler::Ibs | Sampler::Pebs => "samples",
+		}
 	}
 
 	/// Everything `swole inspect --native` prints about the benchmark `name`, sampled as `how` says.
@@ -275,29 +311,50 @@ impl Profile {
 		let mut out = String::new();
 		let _ = writeln!(
 			out,
-			"{name}: {} samples of {} by {}, every {} cycles, over {:.2} s of {} calls on CPU {} (PMU {})\n",
+			"{name}: {} samples of {} by {}, every {} cycles{}, over {:.2} s of {} calls on CPU {} (PMU {})\n",
 			group(self.samples),
 			perf::Sampling::NAME,
 			how.by,
 			group(self.period),
+			weighted(self.sampler),
 			self.timed.as_secs_f64(),
 			group(self.calls),
 			how.cpu,
 			how.pmu,
 		);
-		out.push_str(
-			"Each share is of every sampled cycle, sampled on this host's hardware: shares move with the host's load \
-			 and with whatever runs on the core's other hardware thread, so they are one run's, not exact.\n",
-		);
+		out.push_str(match self.sampler {
+			Sampler::IbsLatency => {
+				"Each share is of the sampled ops' latency, each op's cycles from dispatch until its result was ready, \
+				 not of cycles: ops in flight together each count the wait they share, so an op waiting on a stalled \
+				 one's result takes part of its stall. Shares find where ops wait, such as on a load that misses the \
+				 cache. Sampled on this host's hardware, they move with the host's load and with whatever runs on the \
+				 core's other hardware thread, so they are one run's, not exact.\n"
+			}
+			Sampler::Ibs | Sampler::Pebs => {
+				"Each share is of every sampled cycle, sampled on this host's hardware: shares move with the host's \
+				 load and with whatever runs on the core's other hardware thread, so they are one run's, not exact.\n"
+			}
+		});
+		if self.unplaced > 0 {
+			let _ = writeln!(
+				out,
+				"{} of the samples ({:.2}%) weigh nothing, since the hardware did not record their op's address.",
+				group(self.unplaced),
+				self.unplaced as f64 / self.samples as f64 * 100.0
+			);
+		}
 		if self.threaded {
-			out.push_str(
-				"Another thread ran beside the benchmark, pinned to the same CPU, whose cycles these shares hold too.\n",
+			let _ = writeln!(
+				out,
+				"Another thread ran beside the benchmark, pinned to the same CPU, whose {} these shares hold too.",
+				self.measure()
 			);
 		}
 		let _ = writeln!(
 			out,
-			"\nHottest functions by sampled self cycles, each sample at its innermost inlined frame outside Rust's \
-			 standard library:\n\n| function | object | share |\n|---|---|---:|"
+			"\nHottest functions by sampled self {}, each sample at its innermost inlined frame outside Rust's \
+			 standard library:\n\n| function | object | share |\n|---|---|---:|",
+			self.measure()
 		);
 		let shown = self
 			.functions
@@ -316,8 +373,10 @@ impl Profile {
 			let _ = writeln!(
 				out,
 				"\nIts clock brackets each call alone, so the syscalls that start and stop its sampling around each \
-				 call put cycles of their own in the kernel: no {KERNEL} row shows, though each share still divides by \
-				 its cycles."
+				 call put {} of their own in the kernel: no {KERNEL} row shows, though each share still divides by \
+				 its {}.",
+				self.measure(),
+				self.measure()
 			);
 		}
 		let mut cache = BTreeMap::new();
@@ -341,9 +400,10 @@ impl Profile {
 		if self.unlined > 0 {
 			let _ = writeln!(
 				out,
-				"\n{} of samples have no source line, such as code with no line table (`global_asm!`), a library's \
-				 without debug info, or the kernel's.",
-				self.share(self.unlined)
+				"\n{} of {} is in code with no source line, such as code with no line table (`global_asm!`), a \
+				 library's without debug info, or the kernel's.",
+				self.share(self.unlined),
+				self.whole()
 			);
 		}
 		for listing in &self.listings {
@@ -360,11 +420,12 @@ impl Profile {
 	fn listing(&self, out: &mut String, listing: &Listing, tree: &Tree) {
 		let _ = writeln!(
 			out,
-			"\n{} in {} ({} code bytes, {} of samples):\n\n```",
+			"\n{} in {} ({} code bytes, {} of {}):\n\n```",
 			listing.name,
 			listing.object,
 			group(listing.size),
-			self.share(listing.cycles)
+			self.share(listing.cycles),
+			self.whole()
 		);
 		let sampled = |i: usize| listing.sampled.get(&listing.insns[i].address);
 		let mut kept: Vec<usize> = (0..listing.insns.len()).filter(|&i| sampled(i).is_some()).collect();
@@ -417,7 +478,7 @@ mod tests {
 		let (bare, library) = crate::profile::tests::bare_and_library();
 		let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
 		let period = perf::PERIODS[0];
-		let samples = crate::profile::Samples::of(&[(bare, 3 * period), (library, period)], period);
+		let samples = crate::profile::Samples::of(Sampler::Pebs, &[(bare, 3 * period), (library, period)], period);
 		let located = samples.locate(&maps).unwrap();
 		let taken = crate::bench::Taken {
 			samples: &samples,
@@ -464,8 +525,8 @@ mod tests {
 		assert!(out.contains("| swole_profile_bare | cargo_swole | 60.00% |"), "{out}");
 		assert!(out.contains("| [kernel] | kernel | 20.00% |"), "{out}");
 		assert!(
-			out.contains("100.00% of samples have no source line")
-				|| out.contains("80.00% of samples have no source line"),
+			out.contains("100.00% of samples is in code with no source line")
+				|| out.contains("80.00% of samples is in code with no source line"),
 			"{out}"
 		);
 		assert!(!out.contains("no [kernel] row"), "{out}");
@@ -498,27 +559,97 @@ mod tests {
 		assert!(out.contains("| swole_profile_bare | cargo_swole | 60.00% |"), "{out}");
 	}
 
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	#[test]
-	fn refuses_every_host_but_intels() {
+	fn labels_ibs_shares_as_sampled_latency_and_fails_on_none() {
+		let (bare, library) = crate::profile::tests::bare_and_library();
+		let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+		// Each sample its op's latency in cycles, one at no address the hardware recorded, which
+		// weighs nothing.
+		let mut samples = crate::profile::Samples::of(Sampler::IbsLatency, &[(bare, 900), (library, 100)], 0);
+		samples.unplaced = 1;
+		let taken = crate::bench::Taken {
+			samples: &samples,
+			maps: &maps,
+			window: "call",
+			calls: 1000,
+			timed: Duration::from_millis(1000),
+			period: perf::PERIODS[0],
+			executable: None,
+			threaded: true,
+		};
+		let tree = Tree {
+			workspace: "/nowhere".into(),
+			repo: "/nowhere".into(),
+		};
+		let how = How {
+			by: "AMD IBS op",
+			pmu: "cpu",
+			cpu: 2,
+		};
+		let located = samples.locate(&maps).unwrap();
+		let out = Profile::new(located.sites, &taken, &tree)
+			.unwrap()
+			.render("a.rs::b", &how, &tree);
+		assert!(
+			out.starts_with(
+				"a.rs::b: 2 samples of cycles:pp by AMD IBS op, every 250,007 cycles, each weighted by its op's \
+				 tag-to-complete latency, over 1.00 s of 1,000 calls on CPU 2 (PMU cpu)\n"
+			),
+			"{out}"
+		);
+		// Never a share of cycles, as ops in flight together count their wait more than once.
+		assert!(out.contains("Each share is of the sampled ops' latency"), "{out}");
+		assert!(out.contains("not of cycles"), "{out}");
+		assert!(out.contains("so they are one run's, not exact."), "{out}");
+		assert!(!out.contains("of every sampled cycle"), "{out}");
+		assert!(
+			out.contains("1 of the samples (50.00%) weigh nothing, since the hardware did not record"),
+			"{out}"
+		);
+		assert!(out.contains("whose latency these shares hold too"), "{out}");
+		assert!(out.contains("Hottest functions by sampled self latency"), "{out}");
+		assert!(out.contains("| swole_profile_bare | cargo_swole | 90.00% |"), "{out}");
+		assert!(out.contains("90.00% of sampled latency):"), "{out}");
+		assert!(
+			out.contains("of sampled latency is in code with no source line"),
+			"{out}"
+		);
+		assert!(out.contains("put latency of their own in the kernel"), "{out}");
+		// Samples that all weigh nothing place nothing, which fails rather than divide by none.
+		let mut none = crate::profile::Samples::of(Sampler::IbsLatency, &[], 0);
+		none.unplaced = 3;
+		let taken = crate::bench::Taken {
+			samples: &none,
+			..taken
+		};
+		let located = none.locate(&maps).unwrap();
+		let failed = Profile::new(located.sites, &taken, &tree).err().unwrap();
+		assert!(
+			failed.ends_with(" samples weigh nothing in all, so they place nothing"),
+			"{failed}"
+		);
+	}
+
+	#[test]
+	fn refuses_every_host_but_intels_and_ibs_ones() {
 		let dir = std::env::temp_dir().join(format!("swole-native-pmus-{}", std::process::id()));
 		std::fs::create_dir_all(dir.join("cpu")).unwrap();
-		intel(&dir, Some(INTEL)).unwrap();
-		// Arm's PMU, among others, opens `cycles:pp` as imprecise cycles.
-		for vendor in [None, Some("HygonGenuine")] {
-			let refused = intel(&dir, vendor).unwrap_err();
+		supported(&dir, Some(INTEL)).unwrap();
+		// Arm's PMU, among others, opens `cycles:pp` as imprecise cycles, as an AMD one with no IBS
+		// op, such as a VM's, takes none.
+		for vendor in [None, Some("HygonGenuine"), Some("AuthenticAMD")] {
+			let refused = supported(&dir, vendor).unwrap_err();
 			assert!(
-				refused.starts_with("swole inspect --native samples Intel's PEBS alone, and this host's CPU is "),
+				refused.starts_with(
+					"swole inspect --native samples Intel's PEBS or AMD's IBS op alone, and this host's CPU is "
+				),
 				"{refused}"
 			);
 		}
-		// An AMD host is refused until its IBS samples are weighted by latency.
+		// A host with IBS op weighs each sample by its op's latency.
 		std::fs::create_dir_all(dir.join(IBS)).unwrap();
-		let refused = intel(&dir, Some("AuthenticAMD")).unwrap_err();
-		assert!(
-			refused.starts_with("swole inspect --native samples Intel's PEBS alone for now")
-				&& refused.contains("https://github.com/kixel-ai/swole/issues/211"),
-			"{refused}"
-		);
+		supported(&dir, Some("AuthenticAMD")).unwrap();
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 

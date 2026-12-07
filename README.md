@@ -1371,17 +1371,24 @@ a watched harness leaves no measured window. It prints:
 Valgrind cannot run code paths that need CPU features it lacks, such as AVX-512, and it models
 a fixed cache and branch predictor, so it cannot show what real hardware does. `swole inspect
 --native <benchmark>` does instead: it builds and times the benchmark as `bench` does, on a leased
-core, then samples a second of its timed calls, some 20,000 samples at 5 GHz (fewer at the coarser
-periods it takes while the kernel throttles it), with precise cycles
-(`cycles:pp`) that Intel's PEBS lands on the instruction that stalled, and prints each function's,
-source line's, and instruction's share of every sample, the three hottest symbols disassembled,
-`global_asm!` code with no line table and shared libraries' among them. Shares move with the
-host's load and the core's other hardware thread, so the report says they are one run's. It needs
-what `bench`'s [function sampling](#functions) needs, `perf_event_paranoid` at most 0 or
-`CAP_PERFMON` ([Privileges](#privileges)), and fails rather than sample imprecise cycles,
-whose samples land past the stalled instruction: on a host with no precise PMU, on any CPU but
-Intel's, and on AMD, whose IBS samples need latency weighting first
-([#211](https://github.com/kixel-ai/swole/issues/211)). It takes no `<base>`.
+core, then samples its timed calls with precise cycles (`cycles:pp`) until it holds 20,000 samples
+(about a second at 5 GHz, longer at the coarser periods it takes while the kernel throttles it), and
+prints each function's, source line's, and instruction's share, the three hottest symbols
+disassembled, `global_asm!` code with no line table and shared libraries' among them. Intel's PEBS
+lands each sample on the instruction that stalled, and each stands for its period's cycles. AMD's
+IBS op tags whichever op dispatches next, so unweighted its samples track the mix of ops, not where
+time goes; each instead weighs its op's tag-to-complete latency, the cycles from dispatch until its
+result was ready, decoded from the sample's raw `IbsOpData`. Those are shares of sampled latency,
+not of cycles: ops in flight together each count the wait they share, so an op waiting on a stalled
+load's result (such as the bounds check after it) takes a share of the load's stall. They find where
+ops wait, and the report labels them so. Shares move with the host's load and the core's other
+hardware thread, latency-weighted ones most where the host's other work evicts the benchmark's
+cache, so the report says they are one run's. It needs what `bench`'s [function
+sampling](#functions) needs, `perf_event_paranoid` at most 0 or `CAP_PERFMON`
+([Privileges](#privileges)), and fails rather than sample imprecise cycles, whose samples land past
+the stalled instruction: on a host with neither IBS op nor an Intel CPU, and on one with no precise
+PMU. It also fails on an IBS sample whose raw data it cannot read as its op's, or when every sample
+weighs nothing. It takes no `<base>`.
 [docs/native-inspect.md](https://github.com/kixel-ai/swole/blob/main/docs/native-inspect.md) records
 the spike that measured both vendors' samples.
 
