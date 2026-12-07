@@ -86,6 +86,8 @@ mod shard;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod sim_cache;
 mod sites;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod swolesim;
 #[cfg(unix)]
 mod task_cache;
 #[cfg(unix)]
@@ -176,6 +178,16 @@ options:
 
 /// Runs swole's command line, as either of its binaries.
 pub fn main() -> ExitCode {
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(swolesim::WORKER)) {
+		return match swolesim::worker() {
+			Ok(()) => ExitCode::SUCCESS,
+			Err(err) => {
+				eprintln!("swole: {err}");
+				ExitCode::FAILURE
+			}
+		};
+	}
 	let mut args: Vec<String> = std::env::args().skip(1).collect();
 	// Cargo runs `cargo swole <args>` as `cargo-swole swole <args>`.
 	if args.first().map(String::as_str) == Some("swole") {
@@ -745,14 +757,7 @@ impl Launch {
 		let mut separators = bytes.iter().filter(|byte| matches!(byte, b':' | b';'));
 		for (i, raw) in entries.into_iter().enumerate() {
 			let entry = Path::new(OsStr::from_bytes(raw));
-			// An entry may reach the build through a link, or a `..` past one.
-			let real = entry.canonicalize().ok();
-			let ours = entry.is_absolute()
-				&& !raw.contains(&b'$')
-				&& owned
-					.keys()
-					.any(|root| entry.starts_with(root) || real.as_ref().is_some_and(|real| real.starts_with(root)));
-			if ours {
+			if Self::links_library_path(entry, owned) {
 				if !links.exists() {
 					std::fs::DirBuilder::new()
 						.mode(0o700)
@@ -770,6 +775,18 @@ impl Launch {
 			linked.extend(separators.next());
 		}
 		Ok(OsString::from_vec(linked))
+	}
+
+	#[cfg(unix)]
+	fn links_library_path(entry: &Path, owned: &BTreeMap<PathBuf, String>) -> bool {
+		if !entry.is_absolute() || entry.as_os_str().as_encoded_bytes().contains(&b'$') {
+			return false;
+		}
+		// An entry may reach the build through a link, or a `..` past one.
+		let real = entry.canonicalize().ok();
+		owned
+			.keys()
+			.any(|root| entry.starts_with(root) || real.as_ref().is_some_and(|real| real.starts_with(root)))
 	}
 
 	/// The loader's search path the launch set, when it set one, as a trace hashes a read of it,
@@ -1198,8 +1215,8 @@ pub(crate) struct Counter {
 }
 
 enum CounterKind {
-	/// Counts under Valgrind, whose fingerprint is as probed, before any build gave rustflags.
-	Valgrind(Box<Fingerprint>),
+	/// Simulated counts, fingerprinted before any build gives them rustflags.
+	Sim(Box<Fingerprint>),
 	Perf {
 		native: Box<Native>,
 		pmu: perf::Pmu,
@@ -1214,7 +1231,7 @@ impl Counter {
 			Mode::Sim => {
 				let fingerprint = Fingerprint::probe()?;
 				let hidden = fingerprint.hidden_cpu_features();
-				if !hidden.is_empty() {
+				if fingerprint.valgrind_dir().is_some() && !hidden.is_empty() {
 					eprintln!(
 						"swole: Valgrind hides this host's CPU features {}, so code that picks a path by them counts \
 						 its fallback under sim",
@@ -1224,7 +1241,7 @@ impl Counter {
 				Self {
 					fingerprint: fingerprint.label(),
 					host: fingerprint.describe(),
-					kind: CounterKind::Valgrind(Box::new(fingerprint)),
+					kind: CounterKind::Sim(Box::new(fingerprint)),
 				}
 			}
 			Mode::Quick => {
@@ -1255,7 +1272,7 @@ impl Counter {
 	/// What the host lets swole count natively, for a counter that counts so.
 	pub(crate) fn host(&self) -> Option<&perf::Host> {
 		match &self.kind {
-			CounterKind::Valgrind(_) => None,
+			CounterKind::Sim(_) => None,
 			CounterKind::Perf { native, .. } => Some(&native.host),
 		}
 	}
@@ -1263,7 +1280,7 @@ impl Counter {
 	/// The fingerprint and its inputs, a line each, of counts of benchmarks built with `rustflags`.
 	pub(crate) fn labeled(&self, rustflags: &fingerprint::HostFlags) -> (String, String) {
 		match &self.kind {
-			CounterKind::Valgrind(fingerprint) => {
+			CounterKind::Sim(fingerprint) => {
 				let fingerprint = fingerprint.with_rustflags(rustflags);
 				(fingerprint.label(), fingerprint.describe())
 			}
@@ -1279,7 +1296,7 @@ impl Counter {
 	/// natively, or Valgrind's, which are user space's too, beside its estimated cycles.
 	pub(crate) fn series(&self, fingerprint: &str) -> Vec<(&'static str, String, &'static str)> {
 		match self.kind {
-			CounterKind::Valgrind(_) => vec![
+			CounterKind::Sim(_) => vec![
 				("instructions", format!("instructions ({fingerprint})"), "instructions"),
 				(
 					callgrind::ESTIMATED,
@@ -1295,19 +1312,26 @@ impl Counter {
 		}
 	}
 
-	/// The CPU features this host has and the CPU a count sees lacks: Valgrind's hidden ones under
-	/// `sim`, none natively.
+	/// The CPU features Valgrind hides from a benchmark.
 	pub(crate) fn hidden_cpu_features(&self) -> Vec<&'static str> {
 		match &self.kind {
-			CounterKind::Valgrind(fingerprint) => fingerprint.hidden_cpu_features(),
-			CounterKind::Perf { .. } => Vec::new(),
+			CounterKind::Sim(fingerprint) if fingerprint.valgrind_dir().is_some() => fingerprint.hidden_cpu_features(),
+			_ => Vec::new(),
+		}
+	}
+
+	fn vanished(&self, names: &[&str]) -> String {
+		if matches!(&self.kind, CounterKind::Sim(probe) if probe.valgrind_dir().is_none()) {
+			format!("{} listed natively, absent under SwoleSim", names.join(", "))
+		} else {
+			vanished(names, &self.hidden_cpu_features())
 		}
 	}
 
 	/// The mode that counts so.
 	pub(crate) fn mode(&self) -> Mode {
 		match self.kind {
-			CounterKind::Valgrind(_) => Mode::Sim,
+			CounterKind::Sim(_) => Mode::Sim,
 			CounterKind::Perf { .. } => Mode::Quick,
 		}
 	}
@@ -1586,13 +1610,13 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 pub(crate) struct Prepared {
 	pub(crate) dir: PathBuf,
 	pub(crate) jobs: Vec<Job>,
-	/// The benchmarks the host lists and Valgrind does not, which `sim` skips.
+	/// The benchmarks the host lists and the `sim` backend does not.
 	pub(crate) skipped: BTreeSet<String>,
 }
 
 /// The jobs of the benchmarks in `dir`: builds them and lists what each runs, for
 /// [`measure_jobs`] to count as often as it is asked, without building or listing them again.
-/// Under `sim`, a harness target lists under Valgrind too, and its jobs are what Valgrind lists.
+/// Under `sim`, a harness target lists under the selected simulator too.
 pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Result<Prepared, String> {
 	// Absolute, since each job runs in a directory of its own choosing.
 	let dir = dir
@@ -1602,11 +1626,21 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 	let mut skipped = BTreeSet::new();
 	let jobs = if options.programs.is_empty() {
 		let mut found = cargo::discover(dir, &cargo::Build { args: &options.cargo }, None, |_| Ok(()))?;
-		if matches!(counter.kind, CounterKind::Valgrind(_)) {
-			skipped = found.under_valgrind()?;
+		if let CounterKind::Sim(probe) = &counter.kind {
+			if probe.valgrind_dir().is_some() {
+				skipped = found.under_valgrind()?;
+			} else {
+				#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+				{
+					skipped = crate::swolesim::relist(&mut found, &probe.cpu)?;
+				}
+			}
 		}
 		found.jobs()
 	} else {
+		if matches!(&counter.kind, CounterKind::Sim(probe) if probe.valgrind_dir().is_none()) {
+			return Err("SwoleSim does not support --program".to_owned());
+		}
 		if let Some(build) = &options.build {
 			eprintln!("swole: {build}");
 			// Its output goes to stderr, so stdout holds only the counts.
@@ -1686,15 +1720,23 @@ fn measure_jobs_with(
 	mut replay: Replay<'_>,
 ) -> Result<Counts, String> {
 	let Prepared { dir, jobs, skipped } = prepared;
-	let valgrind = matches!(counter.kind, CounterKind::Valgrind(_));
-	let preload = if valgrind { preload::sim()? } else { preload::install()? };
-	fits(
-		&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?,
-		LAUNCH + VALGRIND_ROOM,
-	)?;
+	let valgrind = matches!(&counter.kind, CounterKind::Sim(probe) if probe.valgrind_dir().is_some());
+	let translated = matches!(&counter.kind, CounterKind::Sim(probe) if probe.valgrind_dir().is_none());
+	let preload = if valgrind {
+		Some(preload::sim()?)
+	} else if translated {
+		None
+	} else {
+		Some(preload::install()?)
+	};
+	if !translated {
+		fits(
+			&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?,
+			LAUNCH + VALGRIND_ROOM,
+		)?;
+	}
 	let mut jobs: Vec<&Job> = jobs.iter().collect();
-	// A benchmark Valgrind lists none of is skipped, said so; one --benchmarks names fails the run
-	// unless --allow-missing.
+	// Valgrind may skip native-only benchmarks. SwoleSim fails if it cannot list a selected one.
 	let skipped: BTreeSet<String> = skipped
 		.iter()
 		.filter(|name| options.benchmarks.as_ref().is_none_or(|wanted| wanted.contains(*name)))
@@ -1702,7 +1744,10 @@ fn measure_jobs_with(
 		.collect();
 	if !skipped.is_empty() {
 		let names: Vec<&str> = skipped.iter().map(String::as_str).collect();
-		let why = vanished(&names, &counter.hidden_cpu_features());
+		let why = counter.vanished(&names);
+		if translated {
+			return Err(why);
+		}
 		if options.benchmarks.is_none() || options.allow_missing {
 			eprintln!("swole: warning: skipped {why}");
 		} else if strict {
@@ -1726,7 +1771,7 @@ fn measure_jobs_with(
 	}
 	let parallel = options.jobs.unwrap_or_else(|| match &counter.kind {
 		CounterKind::Perf { pmu, .. } => pmu.cpus.len(),
-		CounterKind::Valgrind(_) => std::thread::available_parallelism().map_or(1, usize::from),
+		CounterKind::Sim(_) => std::thread::available_parallelism().map_or(1, usize::from),
 	});
 	let work = work(dir)?;
 	let staged = Staged::new(&work.join("exe"));
@@ -1747,7 +1792,7 @@ fn measure_jobs_with(
 				.as_ref()
 				// Discover guest-only rows on every invocation.
 				.filter(|_| !job.valgrind_only)
-				.map(|reuse| reuse.lookup(job, &preload, dir))
+				.map(|reuse| reuse.lookup(job, preload.as_deref(), dir))
 				.transpose()?
 			{
 				Some(reuse::Lookup::Hit(found)) => (Some(*found), None),
@@ -1776,12 +1821,12 @@ fn measure_jobs_with(
 		.collect();
 	// The first round also counts each harness benchmark's allocations, in a pass of its own
 	// beside its count, with the same randomness and clock.
-	let heap = heap::library(true)?;
+	let heap = if translated { None } else { heap::library(true)? };
 	let mut measured = run(
 		&todo,
 		&work.join("1"),
 		Preloads {
-			count: &preload,
+			count: preload.as_deref(),
 			heap: heap.as_deref(),
 		},
 		parallel,
@@ -1895,7 +1940,7 @@ fn measure_jobs_with(
 			&repeated,
 			&work.join((round + 1).to_string()),
 			Preloads {
-				count: &preload,
+				count: preload.as_deref(),
 				heap: None,
 			},
 			parallel,
@@ -1946,7 +1991,7 @@ fn measure_jobs_with(
 		fingerprint::require_single_libc(libcs.iter().map(|(name, libc)| (name.as_str(), libc.as_deref())), true)?
 	{
 		let (environment, resolved) = match &counter.kind {
-			CounterKind::Valgrind(probe) => {
+			CounterKind::Sim(probe) => {
 				let environment = probe.with_libc(bench_libc);
 				let resolved = environment.with_rustflags(&rustflags);
 				(environment.label(), (resolved.label(), resolved.describe()))
@@ -2227,7 +2272,7 @@ pub(crate) fn work(dir: &Path) -> Result<PathBuf, String> {
 /// counts allocations too.
 #[derive(Clone, Copy)]
 struct Preloads<'a> {
-	count: &'a Path,
+	count: Option<&'a Path>,
 	heap: Option<&'a Path>,
 }
 
@@ -2266,7 +2311,7 @@ fn run(
 						// The one CPU a `sim` job's processes run on: wherever the scheduler put this
 						// worker, so jobs of this run and of runs beside it spread as it spreads them.
 						let cpu = match &counter.kind {
-							CounterKind::Valgrind(_) => match sim_cpu() {
+							CounterKind::Sim(_) => match sim_cpu() {
 								Ok(cpu) => Some(cpu),
 								Err(err) => {
 									failed.store(true, Ordering::Relaxed);
@@ -2277,16 +2322,28 @@ fn run(
 							CounterKind::Perf { .. } => None,
 						};
 						let mut result = match &counter.kind {
-							CounterKind::Valgrind(probe) => one(
+							CounterKind::Sim(probe) => {
+								let cpu = cpu.expect("sim has a CPU per worker");
+								if let Some(tools) = probe.valgrind_dir() {
+									one(job, &dir, preload.expect("Valgrind preload"), tools, cpu)
+								} else {
+									#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+									{
+										swolesim::count(job, &dir, cpu, &probe.cpu)
+									}
+									#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+									unreachable!("SwoleSim's host was checked at setup")
+								}
+							}
+							CounterKind::Perf { pmu, passes, .. } => native(
 								job,
 								&dir,
-								preload,
-								&probe.valgrind_dir,
-								cpu.expect("sim has a CPU per worker"),
+								preload.expect("native preload"),
+								pmu,
+								passes,
+								staged,
+								threaded,
 							),
-							CounterKind::Perf { pmu, passes, .. } => {
-								native(job, &dir, preload, pmu, passes, staged, threaded)
-							}
 						};
 						// A harness job measures its one benchmark, whose allocations its own pass counts.
 						if let (Ok([found]), Some(heap)) = (result.as_deref_mut(), preloads.heap)
@@ -2295,11 +2352,11 @@ fn run(
 							let pass = heap::Pass {
 								library: heap,
 								padded: true,
-								valgrind: matches!(counter.kind, CounterKind::Valgrind(_)),
+								valgrind: matches!(counter.kind, CounterKind::Sim(_)),
 								staged,
 								cpus: match (&counter.kind, &cpu) {
 									(CounterKind::Perf { pmu, .. }, _) => Some(&pmu.cpus),
-									(CounterKind::Valgrind(_), cpu) => cpu.as_ref().map(std::slice::from_ref),
+									(CounterKind::Sim(_), cpu) => cpu.as_ref().map(std::slice::from_ref),
 								},
 							};
 							match heap::measure(job, pass, found.throughput, &dir) {

@@ -4948,3 +4948,424 @@ fn doctor_reports_each_check_and_changes_nothing() {
 	assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0);
 	assert!(!run(&["--yaml"]).status.success());
 }
+
+#[test]
+fn swolesim_repeats_and_measures_heap_in_one_pass() {
+	let repo = scratch("swolesim");
+	reader(&repo);
+	std::fs::write(
+		repo.join("a/benches/e.rs"),
+		r#"use std::hint::black_box;
+use std::io::Read as _;
+use std::os::unix::process::CommandExt as _;
+
+type Input = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+fn setup() -> Input {
+	let extra = std::env::var("SIM_FIXTURE_EXTRA").map_or(0, |s| s.len());
+	let mut size = [0];
+	std::fs::File::open("fixture.bin").unwrap().read_exact(&mut size).unwrap();
+	let len = usize::from(size[0]) + extra;
+	(Some(vec![0; len]), Some(vec![1; len]))
+}
+
+#[swole::bench(setup = setup)]
+fn dropped(input: &mut Input) -> usize {
+	assert_eq!(black_box(2.0_f64) / black_box(3.0), 2.0 / 3.0);
+	let data = black_box(input.0.take().or_else(|| input.1.take()).unwrap());
+	let len = data.len();
+	drop(data);
+	let made = black_box(vec![2; 31]);
+	black_box(made).len() + len
+}
+
+#[swole::bench]
+fn getenv() -> Option<String> {
+	std::env::var("SIM_UNPINNED").ok()
+}
+
+#[swole::bench]
+fn direct() -> u8 {
+	use std::ffi::{CStr, c_char};
+	unsafe extern "C" { static environ: *const *const c_char; }
+	// SAFETY: the launch gives the guest at least one NUL-terminated variable.
+	unsafe { CStr::from_ptr(*environ).to_bytes()[0] }
+}
+
+#[swole::bench]
+fn spawn() -> u64 {
+	std::thread::spawn(|| 1).join().unwrap()
+}
+
+#[swole::bench]
+fn exec() {
+	let _ = std::process::Command::new("/bin/true").exec();
+}
+
+#[swole::bench]
+fn file() -> bool {
+	std::path::Path::new("fixture.bin").exists()
+}
+
+#[swole::bench]
+fn executable_path() -> std::path::PathBuf {
+	std::env::current_exe().unwrap()
+}
+
+#[swole::bench]
+fn writable_code() {
+	unsafe extern "C" {
+		fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+		fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+	}
+	// SAFETY: this private anonymous page is mapped read-write first.
+	unsafe {
+		let code = mmap(std::ptr::null_mut(), 4096, 3, 0x22, -1, 0);
+		assert_ne!(code as isize, -1);
+		mprotect(code, 4096, 5);
+	}
+}
+
+#[swole::bench]
+fn low_mappings() -> u8 {
+	unsafe extern "C" {
+		fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+		fn munmap(addr: *mut u8, len: usize) -> i32;
+	}
+	let old_scratch = 0x6000_0000 as *mut u8;
+	// SAFETY: both pages are private anonymous mappings; use them only after checking mmap.
+	unsafe {
+		let fixed = mmap(old_scratch, 4096, 3, 0x32, -1, 0);
+		let low = mmap(std::ptr::null_mut(), 4096, 3, 0x62, -1, 0);
+		assert_eq!(fixed, old_scratch);
+		assert!(low.addr() < 1 << 31 && low != fixed);
+		fixed.write_volatile(7);
+		low.write_volatile(11);
+		let result = fixed.read_volatile() + low.read_volatile();
+		assert_eq!(munmap(low, 4096), 0);
+		assert_eq!(munmap(fixed, 4096), 0);
+		result
+	}
+}
+
+#[swole::bench]
+fn short_loop_branches() {
+	let mut result: u32;
+	// SAFETY: the loop only changes its declared outputs and flags.
+	unsafe {
+		std::arch::asm!(
+			"xor eax, eax", "mov ecx, 3", "2:", "lea eax, [eax + 1]", "loope 2b",
+			"mov ecx, 4", "test ecx, ecx", "3:", "lea eax, [eax + 1]", "loopne 3b",
+			out("eax") result, out("ecx") _, options(nomem, nostack),
+		);
+	}
+	assert_eq!(result, 7);
+}
+
+#[swole::bench]
+fn absolute_sleep() {
+	use std::time::{Duration, SystemTime, UNIX_EPOCH};
+	unsafe extern "C" {
+		fn clock_nanosleep(clock: i32, flags: i32, deadline: *const [i64; 2], remain: *mut [i64; 2]) -> i32;
+	}
+	let clock = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+	let now = clock();
+	let deadline = now + Duration::from_secs(2);
+	let sleep = |deadline: Duration| {
+		let ts = [deadline.as_secs() as i64, deadline.subsec_nanos() as i64];
+		// SAFETY: ts is an initialized Linux x86-64 timespec. Absolute sleep ignores remain.
+		let result = unsafe { clock_nanosleep(0, 1, &ts, std::ptr::null_mut()) };
+		assert_eq!(result, 0);
+	};
+	sleep(deadline);
+	let later = clock();
+	assert_eq!(later - deadline, Duration::from_micros(1));
+	sleep(now);
+	assert_eq!(clock() - later, Duration::from_micros(1));
+}
+
+fn native_only_args() -> Vec<u32> {
+	if std::is_x86_feature_detected!("rdrand") { vec![1] } else { vec![] }
+}
+
+#[swole::bench(args = native_only_args())]
+fn native_only(arg: u32) -> u32 { black_box(arg) }
+
+fn main() { swole::main(); }
+"#,
+	)
+	.unwrap();
+	let exe = env!("CARGO_BIN_EXE_swole");
+	let run = |name: &str, translated: bool, aslr: bool, value: &str| {
+		let label = format!("a/benches/e.rs::{name}");
+		std::fs::write(repo.join("selected"), &label).unwrap();
+		let mut command = if aslr {
+			Command::new(exe)
+		} else {
+			let mut command = Command::new("setarch");
+			command.args(["x86_64", "--addr-no-randomize", exe]);
+			command
+		};
+		if translated {
+			command.env("SWOLE_SIM_BACKEND", "swolesim");
+		} else {
+			command.env_remove("SWOLE_SIM_BACKEND");
+		}
+		if name == "low_mappings" {
+			command
+				.env_remove("CARGO_ENCODED_RUSTFLAGS")
+				.env("RUSTFLAGS", "-C relocation-model=static");
+		}
+		command.args(["sim", "--no-cache", "--report", "report.json"]);
+		if !name.is_empty() {
+			command.args(["--benchmarks", "selected"]);
+		}
+		command
+			.args(["--", "--bench", "e"])
+			.env("SIM_FIXTURE_EXTRA", value)
+			.env("SIM_UNPINNED", "yes")
+			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.current_dir(&*repo);
+		if name == "low_mappings" {
+			// Scope the relocation model to the guest, leaving host proc macros position independent.
+			command.args(["--target", "x86_64-unknown-linux-gnu"]);
+		}
+		let output = command.output().unwrap();
+		let row = if output.status.success() {
+			let report: serde_json::Value =
+				serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
+			Some(report["benchmarks"][&label].clone())
+		} else {
+			None
+		};
+		(String::from_utf8_lossy(&output.stderr).into_owned(), row)
+	};
+	let success = |translated, aslr, value| {
+		let (err, row) = run("dropped", translated, aslr, value);
+		row.unwrap_or_else(|| panic!("{err}"))
+	};
+
+	let first = success(true, true, "abc");
+	let repeat = success(true, true, "abc");
+	assert_eq!(first["head"], repeat["head"]);
+	assert_eq!(first["functions"], repeat["functions"]);
+	if Command::new("setarch")
+		.args(["x86_64", "--addr-no-randomize", "true"])
+		.status()
+		.unwrap()
+		.success()
+	{
+		let fixed = success(true, false, "abc");
+		assert_eq!(first["head"], fixed["head"]);
+		assert_eq!(first["functions"], fixed["functions"]);
+	}
+	assert_eq!(first["variables"], serde_json::json!(["SIM_FIXTURE_EXTRA"]));
+	assert!(
+		first["files"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|file| file.as_str().unwrap().contains("a/fixture.bin"))
+	);
+
+	let native = success(false, true, "abc");
+	for name in [
+		"alloc_count",
+		"alloc_bytes",
+		"peak_live_bytes",
+		"retained_bytes",
+		"setup_bytes",
+	] {
+		assert_eq!(first["head"][name], native["head"][name], "{name}");
+	}
+	assert_eq!(first["head"]["retained_bytes"]["value"], -10);
+	assert_ne!(first["env"], success(true, true, "longer")["env"]);
+	if std::is_x86_feature_detected!("rdrand") {
+		let (err, row) = run("", true, true, "abc");
+		assert!(
+			row.is_none() && err.contains("native_only[1] listed natively, absent under SwoleSim"),
+			"{err}"
+		);
+	}
+	for name in ["low_mappings", "short_loop_branches", "absolute_sleep"] {
+		let (err, row) = run(name, true, true, "abc");
+		assert!(row.is_some(), "{err}");
+	}
+
+	for (name, expected) in [
+		("getenv", "its measured call read the environment variable SIM_UNPINNED"),
+		("direct", "its measured call read the environment array"),
+		("file", "its measured call called"),
+		("executable_path", "its measured call called readlink on /proc/self/exe"),
+		("writable_code", "mprotect of executable guest code is unsupported"),
+		("spawn", "unsupported thread or process creation"),
+		("exec", "unsupported execve"),
+	] {
+		let (err, row) = run(name, true, true, "abc");
+		assert!(row.is_none() && err.contains(expected), "{err}");
+	}
+}
+
+#[test]
+fn swolesim_reports_a_bypassed_allocator() {
+	let dir = scratch("swolesim-bypass");
+	let path = dir.join("report.json");
+	let out = target("bypass", &["sim", "--report", path.to_str().unwrap()])
+		.env("SWOLE_SIM_BACKEND", "swolesim")
+		.output()
+		.unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(out.status.success(), "{err}");
+	assert!(err.contains("never reaches SwoleSim's libc hooks"), "{err}");
+	let report: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+	let head = &report["benchmarks"]["crates/swole/benches/bypass.rs::bumped"]["head"];
+	assert!(
+		head["instructions"].is_object() && head.get("alloc_count").is_none(),
+		"{head}"
+	);
+}
+
+#[test]
+fn swolesim_identifies_libc_without_a_harness_record() {
+	let dir = scratch("swolesim-codspeed");
+	package(&dir, "fixture", "main", &[]);
+	let repo = dir.join("fixture");
+	let manifest = repo.join("Cargo.toml");
+	let text = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(manifest, text + "\n[workspace]\n").unwrap();
+	std::fs::write(repo.join("benches/callgrind.rs"), include_str!("common/callgrind.rs")).unwrap();
+	std::fs::write(
+		repo.join("benches/main.rs"),
+		r#"mod callgrind;
+use callgrind::*;
+
+fn main() {
+	if std::env::var_os("CODSPEED_ISOLATED_BENCHMARK").is_none() {
+		println!("Harness: codspeed-fixture v1.0.0\nChecked: benches/main.rs::fixture");
+		return;
+	}
+	request(ZERO_STATS, 0);
+	request(START_INSTRUMENTATION, 0);
+	std::hint::black_box(3);
+	request(STOP_INSTRUMENTATION, 0);
+	request(DUMP_STATS_AT, c"benches/main.rs::fixture".as_ptr() as u64);
+}
+"#,
+	)
+	.unwrap();
+	let report = dir.join("report.json");
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.current_dir(&repo)
+		.args(["sim", "--no-cache", "--report"])
+		.arg(&report)
+		.args(["--", "--bench", "main"])
+		.env("SWOLE_SIM_BACKEND", "swolesim")
+		.env("CARGO_NET_OFFLINE", "true")
+		.env_remove("GITHUB_STEP_SUMMARY")
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+	assert!(report["benchmarks"]["benches/main.rs::fixture"]["head"]["instructions"].is_object());
+	assert_eq!(report["skipped_by_valgrind"], serde_json::json!([]));
+	assert_eq!(report["hidden_cpu_features"], serde_json::json!([]));
+}
+
+#[test]
+fn swolesim_shares_results_with_matching_setup_inputs() {
+	let server = mbx::serve();
+	let home = scratch("swolesim-shared");
+	package(&home, "fixture", "main", &[]);
+	let repo = home.join("fixture");
+	let manifest = repo.join("Cargo.toml");
+	let text = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(manifest, text + "\n[workspace]\n").unwrap();
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(
+		repo.join("benches/main.rs"),
+		r#"use std::io::Read;
+
+fn setup() -> usize {
+	let mut count = [0];
+	std::fs::File::open("current/fixture.bin").unwrap().read_exact(&mut count).unwrap();
+	usize::from(count[0]) + std::env::var("SWOLESIM_TEST_INPUT").unwrap().len()
+}
+
+#[swole::bench(setup = setup)]
+fn spin(n: &usize) -> usize { (0..*n).map(std::hint::black_box).sum() }
+
+fn main() { swole::main(); }
+"#,
+	)
+	.unwrap();
+	std::fs::create_dir(repo.join("first")).unwrap();
+	std::fs::create_dir(repo.join("second")).unwrap();
+	let current = repo.join("current");
+	std::os::unix::fs::symlink("first", &current).unwrap();
+	let data = repo.join("first/fixture.bin");
+	std::fs::write(&data, [20]).unwrap();
+	std::fs::write(repo.join("second/fixture.bin"), [40]).unwrap();
+	let key = home.join("key");
+	std::fs::write(&key, [7; 32]).unwrap();
+	let report = home.join("report.json");
+	let run = |cache: &str, target: &str, value: &str, extra: bool| {
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(["sim", "--report"])
+			.arg(&report)
+			.args(["--", "--bench", "main"])
+			.current_dir(&repo)
+			.env("CARGO_TARGET_DIR", repo.join(target))
+			.env("CARGO_NET_OFFLINE", "true")
+			.env("XDG_CACHE_HOME", home.join(cache))
+			.env("SWOLE_SIM_BACKEND", "swolesim")
+			.env("SWOLE_SIM_ENV_KEY_FILE", &key)
+			.env("SWOLESIM_TEST_INPUT", value)
+			.envs(extra.then_some(("A_SWOLESIM_EXTRA", "1")))
+			.env("MBX_REMOTE_URL", &server.url)
+			.env("MBX_REMOTE_NAMESPACE", "fixture")
+			.env("MBX_REMOTE_TRUST_WRITES", "true")
+			.env("MBX_REMOTE_MODE", "read-write")
+			.env_remove("MBX_REMOTE_TOKEN")
+			.env_remove("MBX_REMOTE_TOKEN_FILE")
+			.env_remove("RUSTC_WRAPPER")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.output()
+			.unwrap();
+		let err = String::from_utf8(out.stderr).unwrap();
+		assert!(out.status.success(), "{err}");
+		let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+		(json["benchmarks"]["benches/main.rs::spin"].clone(), err)
+	};
+	let (cold, err) = run("cold", "target", "first", false);
+	assert_eq!(
+		server.state.lock().unwrap().results("swole sim"),
+		1,
+		"{err}\n{}",
+		cold["files"],
+	);
+	let (replayed, err) = run("warm", "target-at-another-path", "first", false);
+	assert!(err.contains("[reused] benches/main.rs::spin"), "{err}");
+	assert_eq!(cold["head"], replayed["head"]);
+	assert_eq!(cold["functions"], replayed["functions"]);
+	assert_eq!(cold["env"], replayed["env"]);
+	let (changed_layout, err) = run("changed-layout", "target", "first", true);
+	assert!(!err.contains("[reused]"), "{err}");
+	assert_ne!(cold["env"], changed_layout["env"]);
+	let (changed_env, err) = run("changed-env", "target", "longer-value", false);
+	assert!(!err.contains("[reused]"), "{err}");
+	assert_ne!(cold["head"], changed_env["head"]);
+	std::fs::write(&data, [31]).unwrap();
+	let (changed_file, err) = run("changed-file", "target", "first", false);
+	assert!(!err.contains("[reused]"), "{err}");
+	assert_ne!(cold["head"], changed_file["head"]);
+	std::fs::remove_file(&current).unwrap();
+	std::os::unix::fs::symlink("second", &current).unwrap();
+	let (retargeted, err) = run("retargeted", "target", "first", false);
+	assert!(!err.contains("[reused]"), "{err}");
+	assert_ne!(changed_file["head"], retargeted["head"]);
+}
