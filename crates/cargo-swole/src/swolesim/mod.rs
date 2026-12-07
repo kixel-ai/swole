@@ -22,6 +22,8 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const WORKER: &str = "__swolesim";
 pub(crate) const BACKEND: &str = "SwoleSim v1";
+/// Shared result-cache version, bumped when replay records change without moving counts.
+pub(crate) const CACHE: &str = "SwoleSim cache v2";
 pub(crate) const EVENTS: &str =
 	"block cache fetch, 32 KiB 8-way I1/D1, 8 MiB 16-way LL, 64-byte lines, gshare and 512-entry BTB v1";
 pub(crate) const POLICY: &str = "host CPUID with pinned topology and random features hidden v1";

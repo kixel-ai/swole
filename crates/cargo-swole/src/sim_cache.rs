@@ -109,7 +109,7 @@ impl Cache {
 		insert("heap", preload::heap_hash(true));
 		let tools = match probe.valgrind_dir() {
 			Some(dir) => reuse::tools(Path::new(dir)).ok()?,
-			None => crate::swolesim::BACKEND.to_owned(),
+			None => crate::swolesim::CACHE.to_owned(),
 		};
 		insert("tools", tools.clone());
 		insert(
