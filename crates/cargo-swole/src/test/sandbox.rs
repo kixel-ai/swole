@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -22,20 +21,9 @@ pub(super) fn exec(args: &[String]) -> Result<(), String> {
 	};
 	let batch = Path::new(batch);
 	let mut command = Command::new(executable);
-	command
-		.args(args)
-		.env_remove("SWOLE_TEST_SEED")
-		.env_remove("SWOLE_TEST_WARP")
-		.env_remove("SWOLE_TEST_LOADED_FD")
-		.env_remove("SWOLE_TEST_TRACE_FD")
-		.env_remove("SWOLE_TEST_TRACE_ID");
-	let marker = if preload.is_empty() {
-		None
-	} else {
-		let marker =
-			File::create_new(batch.join("loaded")).map_err(|e| format!("cannot create preload witness: {e}"))?;
-		Some(marker)
-	};
+	command.args(args);
+	super::preload::scrub(&mut command);
+	let marker = super::preload::witness(batch, preload)?;
 	// The preload appends what each process of the batch observes, so every process inherits it, created
 	// before the mounts outside TMPDIR turn read-only.
 	let trace = if trace.is_empty() {
@@ -96,24 +84,16 @@ pub(super) fn exec(args: &[String]) -> Result<(), String> {
 			.env("SWOLE_TEST_TRACE_ID", format!("{}:{}", id.dev(), id.ino()));
 	}
 	if let Some(marker) = &marker {
-		let fd = marker.as_raw_fd();
-		// SAFETY: a live writable descriptor, inherited only until the preload constructor closes it.
-		if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } == -1 {
-			return Err(format!("cannot pass preload witness: {}", io::Error::last_os_error()));
-		}
-		command
-			.env("LD_PRELOAD", preload)
-			.env("SWOLE_TEST_LOADED_FD", fd.to_string());
-		if workspace.is_empty() {
-			// Batches sharing host scratch and ports need distinct, replayable random streams.
-			let mut seed = DefaultHasher::new();
-			Path::new(executable).file_name().hash(&mut seed);
-			args.hash(&mut seed);
-			command.env("SWOLE_TEST_SEED", seed.finish().to_string());
-		}
-		if !warp.is_empty() {
-			command.env("SWOLE_TEST_WARP", warp);
-		}
+		// A batch outside the sandbox shares the host's scratch and ports.
+		super::preload::load(
+			&mut command,
+			marker,
+			preload,
+			executable,
+			args,
+			workspace.is_empty(),
+			warp,
+		)?;
 	}
 	let error = command.exec();
 	Err(format!("cannot execute test {executable}: {error}"))
