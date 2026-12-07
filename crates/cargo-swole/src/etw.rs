@@ -139,16 +139,6 @@ impl Told {
 	}
 }
 
-/// The values of a record from a harness before the told-thread list, the thread and then the
-/// windows' clock reads, in [`windows`]'s layout: too many told to keep, so every thread counts.
-pub fn untold(mut values: Vec<u64>) -> Vec<u64> {
-	values.insert(1.min(values.len()), EVERY);
-	values
-}
-
-/// The told-thread count of a harness that kept too many to list, or of one too old to list them.
-const EVERY: u64 = u64::MAX;
-
 /// What a harness's `swole windows-told` values say: the thread that called the benchmark, the threads
 /// it was told started, and each counted call's window.
 pub fn windows(values: &[u64]) -> Result<(u32, Told, Vec<Window>), String> {
@@ -157,7 +147,7 @@ pub fn windows(values: &[u64]) -> Result<(u32, Told, Vec<Window>), String> {
 		return Err(malformed());
 	};
 	let thread = u32::try_from(*thread).map_err(|_| malformed())?;
-	let (told, reads) = if *count == EVERY {
+	let (told, reads) = if *count == crate::perf::EVERY_TOLD {
 		(Told::Every, rest)
 	} else {
 		let count = usize::try_from(*count)
@@ -837,12 +827,9 @@ mod tests {
 			windows(&[THREAD as u64, u64::MAX, 10, 20, 100, 110]).unwrap(),
 			(THREAD, Told::Every, vec![WINDOW])
 		);
-		// An older harness's record lists no told threads, so every thread counts.
-		assert_eq!(
-			windows(&untold(vec![THREAD as u64, 10, 20, 100, 110])).unwrap(),
-			(THREAD, Told::Every, vec![WINDOW])
-		);
-		assert!(windows(&untold(vec![THREAD as u64])).is_err());
+		// An older harness's record, as `perf::readings` passes it on, lets every thread count.
+		let old = crate::perf::readings("swole windows 7 10 20 100 110 a.rs::f\n", 2).unwrap();
+		assert_eq!(windows(&old[0].values).unwrap(), (7, Told::Every, vec![WINDOW]));
 		for malformed in [
 			&[][..],
 			&[1],

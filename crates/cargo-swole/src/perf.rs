@@ -37,6 +37,10 @@ const WINDOWS: &str = "swole windows-told ";
 /// so every thread counts: a paired `bench` builds its base with that base's own harness.
 const UNTOLD_WINDOWS: &str = "swole windows ";
 
+/// The told-thread count in a [`WINDOWS`] record from a harness that kept too many to list, which
+/// a record of [`UNTOLD_WINDOWS`] reads as: every thread counts.
+pub const EVERY_TOLD: u64 = u64::MAX;
+
 /// What a harness target prints before the name of a benchmark beside which it had another thread.
 pub const THREADED: &str = "swole threaded ";
 
@@ -1164,7 +1168,7 @@ pub fn readings(stdout: &str, counters: usize) -> Result<Vec<Reading>, String> {
 				.map(|field| field.parse().map_err(|_| malformed()))
 				.collect::<Result<Vec<u64>, String>>()?;
 			if prefix == UNTOLD_WINDOWS {
-				values = crate::etw::untold(values);
+				values.insert(1, EVERY_TOLD);
 			}
 			let name = fields[numbers..].join(" ");
 			readings.push(Reading {
@@ -2206,15 +2210,20 @@ mod tests {
 			}]
 		);
 		// An older base's harness prints its counted calls' windows with no told threads.
-		let windows = |out| readings(out, 2).unwrap().into_iter().map(|reading| (reading.name, reading.values));
-		assert!(windows("swole windows-told 7 1 8 10 20 100 110 a.rs::f[1 2]\n").eq([(
-			"a.rs::f[1 2]".to_owned(),
-			vec![7, 1, 8, 10, 20, 100, 110]
-		)]));
-		assert!(windows("swole windows 7 10 20 100 110 a.rs::f[1 2]\n").eq([(
-			"a.rs::f[1 2]".to_owned(),
-			vec![7, u64::MAX, 10, 20, 100, 110]
-		)]));
+		let windows = |out| {
+			readings(out, 2)
+				.unwrap()
+				.into_iter()
+				.map(|reading| (reading.name, reading.values))
+		};
+		assert!(
+			windows("swole windows-told 7 1 8 10 20 100 110 a.rs::f[1 2]\n")
+				.eq([("a.rs::f[1 2]".to_owned(), vec![7, 1, 8, 10, 20, 100, 110])])
+		);
+		assert!(
+			windows("swole windows 7 10 20 100 110 a.rs::f[1 2]\n")
+				.eq([("a.rs::f[1 2]".to_owned(), vec![7, u64::MAX, 10, 20, 100, 110])])
+		);
 		assert!(readings("swole windows a.rs::f\n", 2).is_err());
 		assert!(readings("swole counted 1 a.rs::f\n", 2).is_err());
 		assert!(readings("swole calls 0 a.rs::f\nswole counted 1 2 a.rs::f\n", 2).is_err());
