@@ -1,7 +1,7 @@
 //! Native Windows process accounting, which other threads ran, and the edges of each counted
 //! call that swole's ETW session counts between.
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::io;
 use std::mem::size_of;
@@ -75,7 +75,7 @@ const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
 static BASELINE: OnceLock<BTreeSet<u32>> = OnceLock::new();
 
 pub fn baseline() -> Result<(), String> {
-	let _ = BASELINE.set(snapshot()?.into_keys().collect());
+	let _ = BASELINE.set(snapshot()?);
 	Ok(())
 }
 
@@ -83,7 +83,7 @@ pub fn baseline() -> Result<(), String> {
 /// interposer counts any thread's allocations: one there, even idle, may allocate.
 pub fn threads() -> Result<usize, String> {
 	let baseline = BASELINE.get().ok_or("missing initial thread snapshot")?;
-	Ok(1 + snapshot()?.keys().filter(|id| !baseline.contains(id)).count())
+	Ok(1 + snapshot()?.difference(baseline).count())
 }
 
 /// `DLL_THREAD_ATTACH` and `DLL_THREAD_DETACH`, a TLS callback's reasons for a thread's start and end.
@@ -96,10 +96,13 @@ const THREAD_DETACH: u32 = 3;
 /// pool starts is.
 static LIFETIMES: AtomicU64 = AtomicU64::new(0);
 
+/// How many threads [`ATTACHED`] holds at most.
+const ATTACHABLE: usize = 1024;
+
 /// The IDs of the threads the TLS callback was told started and not yet told ended, each in a
-/// slot of its own, 0 where empty, since no thread's ID is 0. A fixed table, since the callback
-/// must not allocate: a heap pass counts every allocation.
-static ATTACHED: [AtomicU32; 1024] = [const { AtomicU32::new(0) }; 1024];
+/// slot of its own, 0 where empty, since no thread's ID is 0. A fixed table, since neither the
+/// callback nor a look at the threads may allocate: a heap pass counts every allocation.
+static ATTACHED: [AtomicU32; ATTACHABLE] = [const { AtomicU32::new(0) }; ATTACHABLE];
 
 /// Whether a thread found the table full, after which every thread counts as told of.
 static OVERFLOWED: AtomicBool = AtomicBool::new(false);
@@ -120,25 +123,27 @@ unsafe extern "system" fn lifetime(_: *mut c_void, reason: u32, _: *mut c_void) 
 	}
 }
 
+/// The loader calls each TLS callback in this section of the executable, as std's own.
+#[used]
+#[unsafe(link_section = ".CRT$XLB")]
+static LIFETIME: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = lifetime;
+
 /// The calling thread's ID.
 fn current() -> u32 {
 	// SAFETY: it takes no arguments and cannot fail.
 	unsafe { GetCurrentThreadId() }
 }
 
-/// The loader calls each TLS callback in this section of the executable, as std's own.
-#[used]
-#[unsafe(link_section = ".CRT$XLB")]
-static LIFETIME: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = lifetime;
-
 /// What the threads the TLS callback was told of, other than the calling one, had run by a moment:
-/// their cycles, which grow only while a thread runs, and how many threads started or ended. Two
-/// of them around a sample tell whether another thread ran inside it, where a thread's mere
-/// presence does not, and leave out the loader's own workers, which it starts late, and runs,
-/// whenever it is starved of CPU.
+/// how many threads started or ended, and the sum of the cycles of those alive, which grow only
+/// while a thread runs. Two of them around a sample tell whether another thread ran inside it,
+/// where a thread's mere presence does not, and leave out the loader's own workers, which it starts
+/// late, and runs, whenever it is starved of CPU. Where the count of starts and ends holds, the
+/// threads told of are the same at both, so their sum grows only if one of them ran.
+#[derive(Clone, Copy)]
 pub struct Activity {
 	lifetimes: u64,
-	cycles: BTreeMap<u32, u64>,
+	cycles: u64,
 }
 
 impl Activity {
@@ -147,33 +152,57 @@ impl Activity {
 		// SAFETY: the static is a valid, initialized function pointer.
 		let _ = unsafe { std::ptr::read_volatile(&raw const LIFETIME) };
 		let lifetimes = LIFETIMES.load(Ordering::Relaxed);
-		let me = current();
-		let mut cycles = snapshot()?;
-		if !OVERFLOWED.load(Ordering::Relaxed) {
-			let attached: BTreeSet<u32> = ATTACHED.iter().map(|slot| slot.load(Ordering::Relaxed)).collect();
-			cycles.retain(|id, _| attached.contains(id));
+		let every = OVERFLOWED.load(Ordering::Relaxed);
+		let mut attached = [0u32; ATTACHABLE];
+		for (id, slot) in attached.iter_mut().zip(&ATTACHED) {
+			*id = slot.load(Ordering::Relaxed);
 		}
-		cycles.remove(&me);
+		attached.sort_unstable();
+		let me = current();
+		let mut cycles = 0u64;
+		each_thread(|thread, id| {
+			if id == me || !(every || attached.binary_search(&id).is_ok()) {
+				return Ok(());
+			}
+			let mut ran = 0;
+			// SAFETY: the handle is a thread's, open with the access this query needs.
+			if unsafe { QueryThreadCycleTime(thread, &mut ran) } == 0 {
+				return Err(format!(
+					"cannot read thread {id}'s cycles: {}",
+					io::Error::last_os_error()
+				));
+			}
+			cycles = cycles.wrapping_add(ran);
+			Ok(())
+		})?;
 		Ok(Self { lifetimes, cycles })
 	}
 
 	/// Whether another thread ran between `before` and this: one started or ended, or one told of
-	/// at this one's moment ran cycles since `before`'s, all of them if it was not told of then.
+	/// ran cycles.
 	pub fn ran_since(&self, before: &Self) -> bool {
-		self.lifetimes != before.lifetimes
-			|| self
-				.cycles
-				.iter()
-				.any(|(id, cycles)| *cycles > before.cycles.get(id).copied().unwrap_or(0))
+		self.lifetimes != before.lifetimes || self.cycles != before.cycles
 	}
 }
 
-/// The IDs of this process's threads, each with the cycles it has run.
-fn snapshot() -> Result<BTreeMap<u32, u64>, String> {
-	let mut ids = BTreeMap::new();
+/// The IDs of this process's threads.
+fn snapshot() -> Result<BTreeSet<u32>, String> {
+	let mut ids = BTreeSet::new();
+	each_thread(|_, id| {
+		ids.insert(id);
+		Ok(())
+	})?;
+	if ids.is_empty() {
+		return Err("found none of this process's threads".to_owned());
+	}
+	Ok(ids)
+}
+
+/// Calls `f` with each of this process's threads, open for limited queries, and its ID.
+fn each_thread(mut f: impl FnMut(Handle, u32) -> Result<(), String>) -> Result<(), String> {
 	let mut thread: Handle = std::ptr::null_mut();
 	// SAFETY: the pseudo-handle names this process, each handle it returns is closed once the next
-	// is taken from it, and `next` is a writable handle.
+	// is taken from it, or once `f` fails, and `next` is a writable handle.
 	unsafe {
 		let process = GetCurrentProcess();
 		loop {
@@ -184,29 +213,22 @@ fn snapshot() -> Result<BTreeMap<u32, u64>, String> {
 			}
 			match status {
 				0 => {}
-				NO_MORE_ENTRIES => break,
+				NO_MORE_ENTRIES => return Ok(()),
 				status => return Err(format!("cannot enumerate this process's threads: NTSTATUS {status:#x}")),
 			}
 			thread = next;
 			let id = GetThreadId(thread);
-			if id == 0 {
-				let err = io::Error::last_os_error();
+			let result = if id == 0 {
+				Err(format!("cannot read a thread's ID: {}", io::Error::last_os_error()))
+			} else {
+				f(thread, id)
+			};
+			if let Err(err) = result {
 				CloseHandle(thread);
-				return Err(format!("cannot read a thread's ID: {err}"));
+				return Err(err);
 			}
-			let mut cycles = 0;
-			if QueryThreadCycleTime(thread, &mut cycles) == 0 {
-				let err = io::Error::last_os_error();
-				CloseHandle(thread);
-				return Err(format!("cannot read thread {id}'s cycles: {err}"));
-			}
-			ids.insert(id, cycles);
 		}
 	}
-	if ids.is_empty() {
-		return Err("found none of this process's threads".to_owned());
-	}
-	Ok(ids)
 }
 
 /// The edges of each counted call, which swole pairs with the hardware counts its ETW session
@@ -244,8 +266,8 @@ impl Counters {
 		}
 		Ok(Self {
 			timer,
-			// SAFETY: it reads the calling thread's ID, which runs every counted call.
-			thread: unsafe { GetCurrentThreadId() },
+			// The calling thread runs every counted call.
+			thread: current(),
 			opened: Cell::new([0; 2]),
 			windows: RefCell::new(Vec::with_capacity(crate::COUNTED_CALLS as usize)),
 		})
@@ -389,18 +411,18 @@ mod tests {
 	#[test]
 	fn lists_a_running_thread_and_forgets_it_once_joined() {
 		let before = snapshot().unwrap();
-		assert!(before.contains_key(&unsafe { GetCurrentThreadId() }));
+		assert!(before.contains(&current()));
 		let (tx, rx) = std::sync::mpsc::channel::<()>();
 		let (ready_tx, ready_rx) = std::sync::mpsc::channel();
 		let thread = std::thread::spawn(move || {
-			ready_tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+			ready_tx.send(current()).unwrap();
 			rx.recv().unwrap();
 		});
 		let id = ready_rx.recv().unwrap();
-		assert!(snapshot().unwrap().contains_key(&id));
+		assert!(snapshot().unwrap().contains(&id));
 		tx.send(()).unwrap();
 		thread.join().unwrap();
-		assert!(!snapshot().unwrap().contains_key(&id));
+		assert!(!snapshot().unwrap().contains(&id));
 	}
 
 	#[link(name = "kernel32")]
