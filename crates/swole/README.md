@@ -238,8 +238,8 @@ interposer, one its call started. On Windows, where the loader adds idle workers
 load, it names a case only when another thread ran inside its sample or call: one whose cycles grew,
 or that started or ended, as the harness's TLS callback is told (a heap pass, whose allocation
 library counts every thread's, also names one there idle). Windows leaves coverage unknown when it
-names no thread, because a thread created to skip those notifications can start and finish inside
-a sample. With the thread-start interposer a case it names no thread for ran alone, so swole counts a case
+names no thread, because a thread created to skip those notifications goes unseen however long it
+lives. With the thread-start interposer a case it names no thread for ran alone, so swole counts a case
 again under Valgrind only when it names one, or when the program is CodSpeed's or a `--program`,
 whose threads swole cannot see.
 

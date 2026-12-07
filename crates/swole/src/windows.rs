@@ -146,12 +146,17 @@ pub struct Activity {
 	cycles: u64,
 }
 
+/// How many threads the TLS callback was told started or ended.
+pub fn lifetimes() -> u64 {
+	// Read through a volatile load, as std does, so the linker keeps the callback's section.
+	// SAFETY: the static is a valid, initialized function pointer.
+	let _ = unsafe { std::ptr::read_volatile(&raw const LIFETIME) };
+	LIFETIMES.load(Ordering::Relaxed)
+}
+
 impl Activity {
 	pub fn now() -> Result<Self, String> {
-		// Read through a volatile load, as std does, so the linker keeps the callback's section.
-		// SAFETY: the static is a valid, initialized function pointer.
-		let _ = unsafe { std::ptr::read_volatile(&raw const LIFETIME) };
-		let lifetimes = LIFETIMES.load(Ordering::Relaxed);
+		let lifetimes = lifetimes();
 		let every = OVERFLOWED.load(Ordering::Relaxed);
 		let mut attached = [0u32; ATTACHABLE];
 		for (id, slot) in attached.iter_mut().zip(&ATTACHED) {

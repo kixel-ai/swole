@@ -929,8 +929,8 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			seen.insert(name.clone(), true);
 		} else if cfg!(windows) {
 			// The harness sees a thread run inside a sample by its cycles or its attach and detach
-			// notifications, which miss one created to skip them that starts and finishes inside a
-			// sample, and the ETW session's counts see only the calls they count, so seeing none
+			// notifications, which miss one created to skip them however long it lives, and the ETW
+			// session's counts see only the calls they count, so seeing none
 			// leaves the report's `threaded` out rather than saying the benchmark ran alone.
 			if [&base, &head].into_iter().flatten().all(|job| job.watched()) {
 				if watched {

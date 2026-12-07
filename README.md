@@ -980,9 +980,10 @@ and the kernel's share where either fell, as macOS lets them when it moves CPU t
 On x86_64 Windows it reports user and kernel CPU time (normally accounted in 15.625 ms ticks),
 cycles charged to the process by Windows, total page faults, and the peak working set in bytes.
 A benchmark is `threaded` when another thread ran inside a sample: one whose cycles grew, or that
-started or ended there, so an idle worker the loader adds under load does not count. When none
-was seen, thread coverage is unknown, because a thread created to skip the loader's attach
-notifications can start and finish within one sample unseen.
+started or ended there, so an idle worker the loader adds under load does not count. Only threads
+the loader tells the harness of, by the attach notification it sends a thread as it starts, are
+checked, so when none was seen, thread coverage is unknown: a thread created to skip those
+notifications goes unseen however long it lives.
 Each covers a sample's whole, steps and inputs built between calls included, which the clock
 leaves out. Where the host has perf counters, `bench` times and counts on the same
 [core](#cores), and counts each side's benchmark with every counter the [probe](#capabilities) found, one process for

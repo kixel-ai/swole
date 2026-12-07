@@ -1054,7 +1054,15 @@ pub mod __private {
 		pub fn start(&self) {
 			crate::recorded::open();
 			if let Some(watch) = &self.watch {
-				watch.borrow_mut().before();
+				let mut watch = watch.borrow_mut();
+				watch.before();
+				// The interposer counts every thread's allocations, so on Windows, where the check
+				// above sees only threads that ran and told the harness so, a heap pass also looks
+				// for one there at all.
+				#[cfg(windows)]
+				if self.heap.is_some() {
+					watch.look();
+				}
 			}
 			// After the meter's own look at the process's threads, which is no read of the call's.
 			crate::measuring(true);
@@ -1096,7 +1104,12 @@ pub mod __private {
 			crate::valgrind::request(crate::valgrind::DUMP_STATS_AT, self.name.as_ptr() as usize);
 			crate::measuring(false);
 			if let Some(watch) = &self.watch {
-				watch.borrow_mut().after();
+				let mut watch = watch.borrow_mut();
+				watch.after();
+				#[cfg(windows)]
+				if self.heap.is_some() {
+					watch.look();
+				}
 			}
 			crate::recorded::close();
 		}
@@ -1234,16 +1247,20 @@ pub mod __private {
 			}
 		}
 
+		/// As elsewhere, an uncounted call checks only whether a thread started or ended, with no
+		/// look at the threads: a worker that runs in it runs in the counted calls too.
 		#[cfg(windows)]
 		#[inline(always)]
-		fn begin_uncounted(&mut self) -> Option<crate::Activity> {
-			self.activity()
+		fn begin_uncounted(&mut self) -> u64 {
+			crate::windows::lifetimes()
 		}
 
 		#[cfg(windows)]
 		#[inline(always)]
-		fn end_uncounted(&mut self, before: Option<crate::Activity>) {
-			self.ran(before);
+		fn end_uncounted(&mut self, before: u64) {
+			if crate::windows::lifetimes() != before {
+				self.threaded = true;
+			}
 		}
 
 		/// What the other threads have run, as a call starts.
