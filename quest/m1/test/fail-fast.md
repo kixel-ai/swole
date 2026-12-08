@@ -29,7 +29,7 @@ Implementation guidance:
   - Fresh-first ordering: with two test binaries where one is fresh (`fresh == true`) and one is rebuilt (`fresh == false`), and also when both are `fresh == true` with different executable `mtime`s (as after `swole check`), the newer/rebuilt binary's batches are dispatched first while preserving exact per-binary batch membership.
   - Fail-fast default: with `--jobs 1` and multiple batches where the first batch fails, later batches are not dispatched and the summary reports the failure without running them; with `--no-fail-fast`, all batches run and every failure is reported.
   - In-flight caching: a passing batch already running beside a failing batch still completes and caches its pass.
-  - Existing in-batch crash/timeout resumption tests continue to pass on the default path.
+  - Existing in-batch crash/timeout resumption tests continue to pass on the default path; update the full-suite multi-binary assertion in `crates/cargo-swole/tests/test.rs:267` to pass `--no-fail-fast` so it continues asserting that separate integration and custom-harness binaries run beside a failing library binary.
   - `--shuffle` continues to randomize batch dispatch order.
 
 ## Related

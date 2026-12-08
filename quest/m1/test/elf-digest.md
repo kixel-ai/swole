@@ -19,7 +19,7 @@ Implementation guidance:
 - In `crates/cargo-swole/src/test.rs` (`digest`, lines 1934 to 1964), replace `blake3::hash(&bytes)` with a deterministic loaded-ELF hash over the loader's segments (so binaries stripped with `--strip-section-headers` are still hashed completely):
   - ELF class, endianness, machine/architecture, and entry point (`e_entry`),
   - Every `PT_LOAD`, `PT_INTERP`, `PT_DYNAMIC`, `PT_TLS`, `PT_GNU_STACK`, and `PT_GNU_RELRO` program header's metadata (`p_type`, `p_flags`, `p_vaddr`, `p_memsz`, `p_filesz`),
-  - The file-backed bytes (`p_offset..p_offset + p_filesz`) of every `PT_LOAD` segment, excluding only the byte range of `.note.gnu.build-id` when section headers are present and place it inside a `PT_LOAD` segment (since linkers compute build-id over the full output including `.debug_*`).
+  - The file-backed bytes (`p_offset..p_offset + p_filesz`) of every `PT_LOAD` segment, normalizing (zeroing) the section-header-table fields in the mapped ELF header when a `PT_LOAD` segment covers file offset `0` (`e_shoff`, `e_shentsize`, `e_shnum`, `e_shstrndx`, which change whenever non-loaded sections are stripped or resized) and excluding only the byte range of `.note.gnu.build-id` when section headers are present and place it inside a `PT_LOAD` segment (since linkers compute build-id over the full output including `.debug_*`).
   - Fall back to whole-file `blake3::hash(&bytes)` if the file is not an ELF with `PT_LOAD` segments.
 - Bump `SCHEMA` in `crates/cargo-swole/src/test/cache.rs:38` (to `swole-test-v2`) and bump `SCHEMA` in `crates/cargo-swole/src/test/packages.rs:32` one step past whatever version is on `main` (coordinating with [check](/quest/m1/test/check.md)'s `swole-test-pkg-v3` bump so whichever lands second bumps to `swole-test-pkg-v4`) so old full-file digest manifests never hand a whole-file `packages::Binary.digest` to a loaded-ELF batch lookup.
 - In `crates/cargo-swole/test_shim.rs`:
@@ -30,7 +30,7 @@ Implementation guidance:
   - On batch lookup, validate `self:exe` against the **selected** executable's full-file digest (preventing stale hits when two retained build outputs share a loaded-ELF digest while differing in debuginfo). During pre-build `packages::replay` (when the selected executable is not built/available on disk), treat any cached batch containing a `self:exe` observation as a cache miss.
 - Update `docs/reference.md` where `swole test`'s cache key is described.
 - Cover with tests:
-  - Two ELF test binaries with identical `PT_LOAD` bytes that differ only in non-loaded sections (for example stripping `.debug_*`/`.comment`/`.symtab` or rewriting a `.debug_*` path) produce the same `digest()` and hit the test cache on the second run.
+  - Two ELF test binaries with identical `PT_LOAD` code/data that differ only in non-loaded sections (verified with an actual debug-stripped binary, for example `strip --strip-debug` or `objcopy --strip-debug`, where `e_shoff`/`e_shnum`/`e_shstrndx` move) produce the same `digest()` and hit the test cache on the second run.
   - A test binary stripped with `--strip-section-headers` still hashes its `PT_LOAD` bytes and changes `digest()` when a same-size code edit changes `.text`.
   - Modifying a `.text` or `.rodata` byte (including a `line!()` shift or assertion change) changes `digest()` and misses the cache.
   - A test that calls `std::env::current_exe()` (`readlink("/proc/self/exe")`) without opening the binary still hits the cache when non-loaded debug sections change.
