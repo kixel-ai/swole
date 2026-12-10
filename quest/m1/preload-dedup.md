@@ -23,4 +23,4 @@ Prove with the tests that the waits still time out as they did, that `quick`/`be
 
 ## Required
 
-- [Switch swole sim default to SwoleSim and remove Valgrind plumbing](/quest/m1/swole-sim/cutover.md) - removes Valgrind-only `sim.so` plumbing first so only surviving preload files are refactored
+- [Switch swole sim default to SwoleSim and remove Valgrind plumbing](/quest/m1/swole-sim/cutover.md) - removes Valgrind-only `sim.so` plumbing and switches SwoleSim's allocation series and `sim_cache` `"heap"` keys off `preload::heap_hash(true)` onto SwoleSim's backend identity so deduplicating preloads moves only `quick`/`bench` series

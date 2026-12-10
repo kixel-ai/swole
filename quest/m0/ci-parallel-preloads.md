@@ -2,9 +2,9 @@
 
 ## Goal
 
-`crates/cargo-swole/build.rs` compiles its embedded `cdylib` preload libraries in parallel using `std::thread::scope` and content-address-caches compiled outputs by `(rustc -vV, target, flags, source hashes)` so unchanged worktrees reuse preloads without invoking `rustc`, while preserving byte-exact `.so`/`.dylib`/`.dll` outputs, `sim` fingerprints, and `cargo::warning=` forwarding.
+`crates/cargo-swole/build.rs` compiles its embedded `cdylib` preload libraries in parallel using `std::thread::scope` on every platform, and on `rust-lld`-linked targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`) content-address-caches compiled outputs by `(rustc -vV, target, flags, source hashes)` inside local development builds without writing outside `OUT_DIR` during packaged `cargo install` builds, while preserving byte-exact `.so`/`.dylib`/`.dll` outputs, `sim` fingerprints, and `cargo::warning=` forwarding.
 
-Non-goals: changing any preload library's code or emitted bytes (which would move `sim` and `heap_hash` fingerprints); adding third-party build-dependency crates to `crates/cargo-swole`.
+Non-goals: changing any preload library's code or emitted bytes (which would move `sim` and `heap_hash` fingerprints); adding third-party build-dependency crates to `crates/cargo-swole`; caching Darwin dylibs across untrusted host SDK/linker changes.
 
 ## Plan
 
@@ -12,10 +12,11 @@ Decided 2026-12-10 (maintainer, `/quest-plan`, [#291](https://github.com/kixel-a
 
 Implementation guidance:
 
-- In `crates/cargo-swole/build.rs`, spawn the independent `rustc --crate-type=cdylib` builds (`test-preload.so` plus the 5 `LIBRARIES` on x86_64 Linux, or the two dylibs on macOS) concurrently via `std::thread::scope`, collecting stderr lines deterministically so `cargo::warning=` output remains reproducible and still fails `just clippy` / `just ci` on any preload warning.
-- Add a lightweight content-addressed cache under a user cache directory (respecting `XDG_CACHE_HOME` / platform cache dir, falling back cleanly to building directly into `OUT_DIR` when unwritable or disabled) keyed on `rustc -vV`, `TARGET`, compiler args, and the exact bytes of all preload source inputs (using a zero-dependency hash in `build.rs` so no `[build-dependencies]` are added), writing via atomic rename so concurrent `cargo` builds across worktrees never observe partial files.
-- Keep `cargo::warning=` behavior sound on cache hits (either only cache warning-free outputs, or persist and replay warnings alongside the cached binary).
-- Verify that every embedded preload binary (`preload.so`, `threads.so`, `heap.so`, `heap-threads.so`, `sim.so`, `test-preload.so`) is byte-for-byte identical before and after the change, that `sim` repeatability tests pass, and record cold vs warm `build.rs` wall time in the PR body.
+- In `crates/cargo-swole/build.rs`, spawn the independent `rustc --crate-type=cdylib` builds (`test-preload.so` plus the 5 `LIBRARIES` on x86_64 Linux, or the two dylibs on macOS) concurrently via `std::thread::scope`, collecting stderr lines deterministically so `cargo::warning=` output remains reproducible and still fails `just clippy` / `just test` on any preload warning.
+- Scope persistent cross-worktree caching strictly to the reproducible `rust-lld`-linked targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`), skipping persistent caching on Darwin (where `build.rs` links with the host `cc`/`ld` and outputs depend on `SDKROOT`, `MACOSX_DEPLOYMENT_TARGET`, and host linker version; Darwin still gets `std::thread::scope` parallelism).
+- Ensure a published crates.io `cargo install cargo-swole` build never writes outside `OUT_DIR` (gate persistent caching to local workspace checkouts or an explicit cache directory env var, falling back cleanly to building directly into `OUT_DIR` when unwritable or unset). Key the cache on `rustc -vV`, `TARGET`, compiler args, and the exact bytes of all preload source inputs (using a zero-dependency hash in `build.rs` so no `[build-dependencies]` are added), writing via atomic rename so concurrent `cargo` builds across worktrees never observe partial files.
+- Keep `cargo::warning=` behavior sound on cache hits (only cache warning-free outputs, or persist and replay warnings alongside the cached binary).
+- Verify that every embedded preload binary (`preload.so`, `threads.so`, `heap.so`, `heap-threads.so`, `sim.so`, `test-preload.so` on Linux, plus the macOS `interpose.rs` / `test_interpose.rs` dylibs and Windows `inject.rs` DLL) is byte-for-byte identical before and after the change, that `sim` repeatability tests pass, and record cold vs warm `build.rs` wall time in the PR body.
 
 ## Closes
 

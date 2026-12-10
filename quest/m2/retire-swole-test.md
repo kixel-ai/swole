@@ -16,8 +16,9 @@ Implementation guidance:
 
 - Once `vango test` replaces `swole test` and `swole check` across `moq-dev/moq`, `kixel-ai/rind`, `kixel-ai/rust2`, and `kixel-ai/swole`'s own `justfile` / workflows:
   - Switch `swole`'s own `just test` / CI off `swole test` onto `vango test` (or plain `cargo` where `vango` does not apply).
-  - Delete `crates/cargo-swole/src/test.rs`, `crates/cargo-swole/src/test/`, `crates/cargo-swole/test_shim.rs`, `crates/cargo-swole/test_interpose.rs`, their `build.rs` entries, test-only dependencies no longer used by `sim_cache` or benchmarking (check `landlock` and `cargo-config2` if still present), and `swole test` / `swole check` sections in `README.md`, `AGENTS.md`, and `docs/reference.md`.
-  - Verify `sim` fingerprints and `just ci` stay green with zero benchmark regressions.
+  - First extract the shared benchmark-cache primitives that `crates/cargo-swole/src/sim_cache.rs` imports from `crate::test` (`crate::test::cache::{Roots, current, unsettled}` and `crate::test::packages::{Built, Request}`) into a runner-level cache module, and retire the test-only `swole doctor` probes in `crates/cargo-swole/src/doctor.rs` (`crate::test::sandbox` and `crate::test::cache::io_uring`, bumping `doctor::SCHEMA_VERSION` if removing reported checks breaks readers).
+  - Then delete `crates/cargo-swole/src/test.rs`, `crates/cargo-swole/src/test/`, `crates/cargo-swole/test_shim.rs`, `crates/cargo-swole/test_interpose.rs`, their `build.rs` entries, test-only dependencies no longer used by `sim_cache` or benchmarking (check `landlock` and `cargo-config2` if still present), and `swole test` / `swole check` sections in `README.md`, `AGENTS.md`, and `docs/reference.md`.
+  - Verify `sim_cache` replay, `sim` fingerprints, and `just ci` stay green with zero benchmark regressions.
 
 ## Waiting
 

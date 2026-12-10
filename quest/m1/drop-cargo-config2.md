@@ -12,8 +12,9 @@ Decided 2026-12-10 (maintainer, `/quest-plan`, [#292](https://github.com/kixel-a
 
 Implementation guidance:
 
-- `crates/cargo-swole/src/test.rs` is the sole caller of `cargo_config2` (`clippy_driver`, `shared_args`, and `build` around lines 791, 888, and 1015-1067), using it only for:
+- `crates/cargo-swole/src/test.rs` is the sole caller of `cargo_config2` (`clippy_driver`, `shared_args`, and `build` around lines 791, 888-916, and 1015-1067), using it for:
   - locating `rustc` (and any `RUSTC_WRAPPER` / `build.rustc`) for `--print sysroot`,
+  - checking `build.rustc-workspace-wrapper` (from `.cargo/config.toml` hierarchy plus `RUSTC_WORKSPACE_WRAPPER` and `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER`) so `shared_args` (`test.rs:911`) preserves its refusal to silently replace a caller's configured workspace wrapper unless `--no-clippy` is passed (add a test covering this refusal),
   - reading the host triple (`rustc -vV` `host:`),
   - resolving `build.target` (including `host-tuple`) from `.cargo/config.toml` hierarchy + `CARGO_BUILD_TARGET` + `--target`,
   - resolving `target.<triple>.runner` and `target.'cfg(..)'.runner` (plus `CARGO_TARGET_<TRIPLE>_RUNNER`), honoring Cargo's ancestor config-file merge order and target-spec `cfg` evaluation.
