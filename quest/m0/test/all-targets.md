@@ -8,10 +8,10 @@ When invoked without explicit Cargo target-selection flags (`--lib`, `--bin`, `-
 
 Decided 2026-12-07 (maintainer, `/quest-plan` and review of [kixel-ai/swole#285](https://github.com/kixel-ai/swole/pull/285)):
 
-- ✅ Scope: ship opinionated build defaults for `swole test` only, keeping `swole check` and `swole build` out of scope and keeping `swole` bench builds on `-Cdebuginfo=limited -Cstrip=none` in `RUSTFLAGS` (rejected: adding `swole check`/`swole build`; moving bench builds to `line-tables-only` or `--config profile.bench.*`, which breaks inlined-frame attribution and flips `DEBUG=true` for C build scripts; narrowing bench builds to `build-override.debug = false` only; drop). Subsequently extended 2026-12-07 to share these defaults with [swole check](/quest/m1/test/check.md) (`swole test`'s `--emit=metadata,link` build with `--no-run`); `swole build` stays out of scope.
+- ✅ Scope: ship opinionated build defaults for `swole test` only, keeping `swole check` and `swole build` out of scope and keeping `swole` bench builds on `-Cdebuginfo=limited -Cstrip=none` in `RUSTFLAGS` (rejected: adding `swole check`/`swole build`; moving bench builds to `line-tables-only` or `--config profile.bench.*`, which breaks inlined-frame attribution and flips `DEBUG=true` for C build scripts; narrowing bench builds to `build-override.debug = false` only; drop). Subsequently extended 2026-12-07 to share these defaults with [swole check](/quest/m0/test/check.md) (`swole test`'s `--emit=metadata,link` build with `--no-run`); `swole build` stays out of scope.
 - ✅ Test target scope: keep `--tests` (honoring `test = false` on `[lib]`/`[[bin]]`) and add bench and example targets in the same Cargo build while skipping execution of `kind == "bench"` unless `--bench` or `--benches` is explicitly passed (rejected: passing `--all-targets`, which ignores `[lib] test = false` and links `rind-python` against `libpython`; keeping `--tests` alone without default bench/example linting; adding a second `cargo check` pass for `test = false` leaf crates; running `cargo test --doc` inside `swole test`).
 - ✅ Feature selection: leave feature selection to the caller (`--features`, `--all-features`) rather than auto-enabling targets' `required-features`, which can name mutually exclusive, OS-specific, or optional native-library features in arbitrary workspaces (rejected: opt-in `--required-features` flag; auto-enabling `required-features` by default).
-- ✅ Milestone: place in `quest/m1/test/` so it lands before the `swole test` epic wrap-up and consumer adoption (rejected: `quest/m0/`; separate `m1` epic).
+- ✅ Milestone: originally placed in `quest/m1/test/` so it lands before the `swole test` epic wrap-up and consumer adoption (rejected: `quest/m0/` outside the epic; separate `m1` epic); promoted with the `test/` epic to `quest/m0/test/` on 2026-12-10.
 
 Implementation guidance:
 
@@ -32,4 +32,4 @@ Implementation guidance:
 
 ## Related
 
-- [Default swole test to line-tables-only debuginfo and debugless build-overrides](/quest/m1/test/build-profile.md)
+- [Default swole test to line-tables-only debuginfo and debugless build-overrides](/quest/m0/test/build-profile.md)
