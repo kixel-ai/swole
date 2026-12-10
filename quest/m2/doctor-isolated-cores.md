@@ -10,6 +10,8 @@ Decided 2026-12-03 (maintainer, `/quest-plan`): ✅ ship read-only `swole doctor
 
 Everything but this check shipped in the PR that rewrote this quest, which folded `environment_hints` into each check's `fix` pending the maintainer's pick there; follow `crates/cargo-swole/src/doctor.rs`'s other checks.
 
+Decided 2026-12-10 (maintainer, `/quest-plan`): ✅ move this remaining `[XS]` check from `quest/m1/agent-profiling/doctor.md` to `m2` so `agent-profiling` can close in `m1` without waiting on an `isolcpus` host (while [isolated-bench-cores](/quest/m1/isolated-bench-cores.md) stays in `m1` while draft [kixel-ai/swole#124](https://github.com/kixel-ai/swole/pull/124) remains open) (rejected: keeping in `m1`).
+
 ## Required
 
 - [Host-isolated cores for bench](/quest/m1/isolated-bench-cores.md) - whole-core `isolcpus` eligibility

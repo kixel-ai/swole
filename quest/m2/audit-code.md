@@ -6,7 +6,7 @@ Run the `code` audit: `quest audit code` prints what it checks, what each findin
 
 ## Plan
 
-- Baseline: 2026-11-29 ([kixel-ai/swole#78](https://github.com/kixel-ai/swole/pull/78)). Its leftovers are [simplify-runner](/quest/m1/simplify-runner.md) and [preload-dedup](/quest/m1/preload-dedup.md); don't re-report them.
+- Baseline: 2026-11-29 ([kixel-ai/swole#78](https://github.com/kixel-ai/swole/pull/78)). Its remaining leftovers are [fix-runner-scrub-and-cores-error](/quest/m1/fix-runner-scrub-and-cores-error.md) and [preload-dedup](/quest/m1/preload-dedup.md) (the broader `simplify-runner` grab-bag was retired 2026-12-10); don't re-report those two.
 - Check first:
   - Every module is private, and clippy `-D warnings` already fails on dead items, so dead code hides only outside rustc's view. Look in the four preload sources `build.rs` compiles with rustc (`just clippy` fails on their warnings, which it forwards), in protocol strings between harness and runner, in `flake.nix` outputs, and in workflow steps.
   - Lint on macOS too (`nix develop --command just clippy` on mini, or the `macos` job in `check.yml`), and drop each module's `cfg_attr(not(target_os = "linux"), allow(dead_code))` in `cargo-swole/src/lib.rs` one at a time to check it is still needed.

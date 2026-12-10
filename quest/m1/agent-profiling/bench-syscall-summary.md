@@ -19,7 +19,3 @@ Implementation guidance:
 ## Hosts
 
 - linux - uses Linux `tracefs` raw syscall tracepoints on x86_64
-
-## Required
-
-- [Add swole doctor and structured degraded-host hints](/quest/m1/agent-profiling/doctor.md) - reports `tracefs` readiness

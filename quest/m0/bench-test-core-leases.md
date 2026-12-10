@@ -21,3 +21,7 @@ Implementation guidance:
 ## Closes
 
 - [#269](https://github.com/kixel-ai/swole/issues/269)
+
+## Related
+
+- [Collapse cargo-swole test and wrapper binary targets](/quest/m0/ci-collapse-targets.md) - merges `tests/bench.rs` and `tests/run.rs` into one integration test binary
