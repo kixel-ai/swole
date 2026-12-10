@@ -14,7 +14,7 @@ Baseline: 2026-11-29, main at `8fb0079`.
 - Rejected: caching the dev shell's Nix store on CI, and dropping `target/tmp`'s scratch directories from the cargo cache, which `scratch()` deletes at every run anyway (the shared `*-target` directories are worth keeping). Both only speed up a free post-merge job that nothing waits on (about 31 s, and at most the 6 s restore).
 - Check first:
   - Whether the kixel.quest merge queue is live here (it is once `.githooks/pre-push` has been deleted). Once it is, `check.yml` reruns the queue's `just ci` on the same tree, so delete it.
-  - Whether `just test` runs through `swole test` yet (the [swole test epic](/quest/m1/test/README.md)'s last step). If it does, re-measure how much its parallel binaries and fused clippy saved.
+  - Whether `just test` runs through `swole test` yet (the [swole test epic](/quest/m0/test/README.md)'s last step). If it does, re-measure how much its parallel binaries and fused clippy saved.
   - Whether the dev shell's `cargo` is still mbx's shim (`nix develop --command bash -c 'command -v cargo'`), and whether the fixture builds the tests spawn hit mbx's cache (the `mbx[cache]` line). Local `just ci` builds through mbx while `check.yml` uses plain cargo, so a failure only one of them shows points there.
 
 ## Audit

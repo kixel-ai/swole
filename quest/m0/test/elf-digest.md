@@ -10,9 +10,9 @@ Non-goals: altering Cargo's rebuild graph, weakening `PT_LOAD` `line!()`/`file!(
 
 Decided 2026-12-08 (maintainer, `/quest-plan`):
 
-- ✅ Goal: hash the loaded ELF image instead of non-loaded debug/symbol sections in `swole test`, alongside fresh-first batch scheduling and fail-fast in [fail-fast](/quest/m1/test/fail-fast.md) (rejected: fresh-first/fail-fast only; loaded-ELF hashing only; drop).
+- ✅ Goal: hash the loaded ELF image instead of non-loaded debug/symbol sections in `swole test`, alongside fresh-first batch scheduling and fail-fast in [fail-fast](/quest/m0/test/fail-fast.md) (rejected: fresh-first/fail-fast only; loaded-ELF hashing only; drop).
 - ✅ Self-reading soundness: record the full executable file digest as an observed input whenever a batch performs a content open on `/proc/self/exe`, `/proc/thread-self/exe`, or its own binary path, while keeping `readlink` probes (`std::env::current_exe()`) debuginfo-immune (rejected: leaving `/proc/self/exe` content opens exempt in `PSEUDO` and risking stale passes for DWARF-reading tests).
-- ✅ Milestone: place in `quest/m1/test/` so batch cache keys settle before epic wrap-up and consumer adoption (rejected: placing outside `quest/m1/test/`).
+- ✅ Milestone: place in `quest/m0/test/` so batch cache keys settle before epic wrap-up and consumer adoption (rejected: placing outside `quest/m0/test/`).
 
 Implementation guidance:
 
@@ -21,7 +21,7 @@ Implementation guidance:
   - Every `PT_LOAD`, `PT_INTERP`, `PT_DYNAMIC`, `PT_TLS`, `PT_GNU_STACK`, and `PT_GNU_RELRO` program header's metadata (`p_type`, `p_flags`, `p_vaddr`, `p_memsz`, `p_filesz`),
   - The file-backed bytes (`p_offset..p_offset + p_filesz`) of every `PT_LOAD` segment, normalizing (zeroing) the section-header-table fields in the mapped ELF header when a `PT_LOAD` segment covers file offset `0` (`e_shoff`, `e_shentsize`, `e_shnum`, `e_shstrndx`, which change whenever non-loaded sections are stripped or resized) and excluding only the byte range of `.note.gnu.build-id` when section headers are present and place it inside a `PT_LOAD` segment (since linkers compute build-id over the full output including `.debug_*`).
   - Fall back to whole-file `blake3::hash(&bytes)` if the file is not an ELF with `PT_LOAD` segments.
-- Bump `SCHEMA` in `crates/cargo-swole/src/test/cache.rs:38` (to `swole-test-v2`) and bump `SCHEMA` in `crates/cargo-swole/src/test/packages.rs:32` one step past whatever version is on `main` (coordinating with [check](/quest/m1/test/check.md)'s `swole-test-pkg-v3` bump so whichever lands second bumps to `swole-test-pkg-v4`) so old full-file digest manifests never hand a whole-file `packages::Binary.digest` to a loaded-ELF batch lookup.
+- Bump `SCHEMA` in `crates/cargo-swole/src/test/cache.rs:38` (to `swole-test-v2`) and bump `SCHEMA` in `crates/cargo-swole/src/test/packages.rs:32` one step past whatever version is on `main` (coordinating with [check](/quest/m0/test/check.md)'s `swole-test-pkg-v3` bump so whichever lands second bumps to `swole-test-pkg-v4`) so old full-file digest manifests never hand a whole-file `packages::Binary.digest` to a loaded-ELF batch lookup.
 - In `crates/cargo-swole/test_shim.rs`:
   - Only on actual content opens (`open`, `open64`, `openat`, `openat64`, `fopen`, `fopen64`, and raw `SYS_open`/`SYS_openat`/`SYS_openat2`, NOT `readlink`/`readlinkat`/`stat` probes), if the normalized path is `/proc/self/exe` or `/proc/thread-self/exe`, resolve `/proc/self/exe` via `real!("readlink")` inside that process before emitting the `b'F'` trace record.
   - Because `readlink("/proc/self/exe")` (used by `std::env::current_exe()` and `assert_cmd::Command::cargo_bin`) is not a content open, it stays `/proc/self/exe` (ignored by `PSEUDO`) and never adds a full-binary dependency; and when a spawned child opens `/proc/self/exe`, the trace records the child's own resolved binary path rather than the parent test binary.
@@ -39,6 +39,6 @@ Implementation guidance:
 
 ## Related
 
-- [Schedule freshly built test binaries first and default swole test to fail-fast](/quest/m1/test/fail-fast.md)
-- [Default swole test to line-tables-only debuginfo and debugless build-overrides](/quest/m1/test/build-profile.md)
-- [swole check: compile and lint using swole test's exact build without running tests](/quest/m1/test/check.md)
+- [Schedule freshly built test binaries first and default swole test to fail-fast](/quest/m0/test/fail-fast.md)
+- [Default swole test to line-tables-only debuginfo and debugless build-overrides](/quest/m0/test/build-profile.md)
+- [swole check: compile and lint using swole test's exact build without running tests](/quest/m0/test/check.md)

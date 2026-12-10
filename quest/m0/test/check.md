@@ -8,22 +8,22 @@ Non-goals: `swole build`; metadata-only `cargo check` wrapping (for linkerless c
 
 ## Plan
 
-Decided 2026-12-07 (maintainer, `/quest-plan`), superseding the `swole check` half of the 2026-11-28 decision in [quest/m1/test/README.md](/quest/m1/test/README.md) (which rejected metadata-only `cargo check` because `--emit=metadata` missed `swole test`'s `--emit=metadata,link` cache keys; `swole build` stays rejected):
+Decided 2026-12-07 (maintainer, `/quest-plan`), superseding the `swole check` half of the 2026-11-28 decision in [quest/m0/test/README.md](/quest/m0/test/README.md) (which rejected metadata-only `cargo check` because `--emit=metadata` missed `swole test`'s `--emit=metadata,link` cache keys; `swole build` stays rejected):
 
 - ✅ Goal: add top-level `swole check` (`cargo swole check`) running `swole test`'s exact `--emit=metadata,link` build without executing tests, so checking reuses and warms `swole test`'s `target/` and `mbx` cache keys (rejected: exposing `--no-run` on `swole test` instead of a top-level verb; dropping `swole check`).
 - ✅ CLI syntax: `swole check [--no-clippy] [--allow-warnings] [--no-cache] [--cross] [-- cargo test args...]`, matching `swole test` and every other `swole` subcommand so typos in `swole` options fail loudly (rejected: passing unrecognized bare Cargo flags without `--`).
 - ✅ Pre-build cache: reuse `swole test`'s pre-build package cache (`crates/cargo-swole/src/test/packages.rs`) read-only on native Linux to skip Cargo when a recorded build of the exact request still holds (with `--no-cache` to bypass and force a Cargo warm-up), never executing test binaries to record new entries (rejected: always invoking `cargo test --no-run` without checking `packages.rs`).
 - ✅ Host platforms: support `swole check` on Linux, macOS, and Windows by factoring the Cargo build-flag and target-selection helper out of Unix-only test execution (rejected: gating `swole check` on `#[cfg(unix)]` alongside `swole test`).
-- ✅ Milestone: place in `quest/m1/test/` requiring `all-targets` and `build-profile` so `swole check` ships with `swole test`'s epic wrap-up and consumer adoption (rejected: placing outside `quest/m1/test/`).
+- ✅ Milestone: place in `quest/m0/test/` requiring `all-targets` and `build-profile` so `swole check` ships with `swole test`'s epic wrap-up and consumer adoption (rejected: placing outside `quest/m0/test/`).
 
 Implementation guidance:
 
 - Extract a cross-platform `BuildConfig` (taking only the build-affecting fields: `clippy`, `allow_warnings`, `cross`, `remap`, and `cargo` args) and shared Cargo command builder from `crates/cargo-swole/src/test.rs` so `swole check` and `swole test` produce byte-for-byte identical `rustc` invocations and `mbx` compile cache keys:
-  - Target selection from [all-targets](/quest/m1/test/all-targets.md), `clippy-driver` + `build.warnings = "deny"`, and `dev`/`test` `line-tables-only` + `build-override.debug = false` from [build-profile](/quest/m1/test/build-profile.md).
+  - Target selection from [all-targets](/quest/m0/test/all-targets.md), `clippy-driver` + `build.warnings = "deny"`, and `dev`/`test` `line-tables-only` + `build-override.debug = false` from [build-profile](/quest/m0/test/build-profile.md).
   - Workspace path remapping (`cargo::add_rustflags` and `cargo::unused_rpaths` on native Linux when no target runner is configured for the host triple): both commands follow the exact same `remap` rule, enabling it when caching is on (default native Linux without `--no-cache` or `--cross`; for `swole test`, also requiring its sandboxed/cached mode `options.caches()`) and omitting it under `--no-cache` so `swole check --no-cache` followed by `swole test --no-cache` sends identical `CARGO_ENCODED_RUSTFLAGS`.
   - Keep test-execution-only fields (`sandbox`, `strict`, `timeout`, `ignored`, `warp`, `shuffle`, `jobs`, `filters`, and `configured_env` scrubbing for sandboxed launch environments) out of `BuildConfig`.
 - Separate pre-build package cache keys from test-execution settings in `crates/cargo-swole/src/test/cache.rs` and `crates/cargo-swole/src/test/packages.rs`:
-  - Bump `packages::SCHEMA` one step past whatever version is on `main` (coordinating with [elf-digest](/quest/m1/test/elf-digest.md)) and key `package_key` solely on build inputs (`schema` plus `packages::Request`'s `vars` and `env`), leaving test-execution settings (`cpu`, `io_uring`, `preload`, `timeout_ns`, `ignored`) in batch keys only.
+  - Bump `packages::SCHEMA` one step past whatever version is on `main` (coordinating with [elf-digest](/quest/m0/test/elf-digest.md)) and key `package_key` solely on build inputs (`schema` plus `packages::Request`'s `vars` and `env`), leaving test-execution settings (`cpu`, `io_uring`, `preload`, `timeout_ns`, `ignored`) in batch keys only.
   - Skip `packages` read/write in `swole test` when `--ignored` is passed (still caching batches) so recorded package manifests always hold the default non-ignored test list while remaining shareable across any `--timeout`, host `io_uring` capability, or preload digest.
   - Give `packages::lookup` a read-only build-cache entry point that opens `TaskCache` + `Roots` directly without calling `preload::test()` or `cache::io_uring()`.
 - Dispatch `"check"` in `crates/cargo-swole/src/lib.rs` on all supported targets (Linux, macOS, Windows) rather than inside `#[cfg(unix)]`, and document `swole check` in top-level `USAGE` and `docs/reference.md`.
@@ -40,5 +40,5 @@ Implementation guidance:
 
 ## Required
 
-- [Default swole test to compiling benches and examples alongside --tests while running only tests](/quest/m1/test/all-targets.md) - shares default target selection honoring `test = false`
-- [Default swole test to line-tables-only debuginfo and debugless build-overrides](/quest/m1/test/build-profile.md) - shares `dev`/`test` profile debuginfo and `build-override` defaults
+- [Default swole test to compiling benches and examples alongside --tests while running only tests](/quest/m0/test/all-targets.md) - shares default target selection honoring `test = false`
+- [Default swole test to line-tables-only debuginfo and debugless build-overrides](/quest/m0/test/build-profile.md) - shares `dev`/`test` profile debuginfo and `build-override` defaults
