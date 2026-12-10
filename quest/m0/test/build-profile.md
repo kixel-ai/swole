@@ -11,7 +11,7 @@ Decided 2026-12-07 (maintainer, `/quest-plan` and review of [kixel-ai/swole#285]
 - ✅ Debuginfo: default `swole test` to `debug = "line-tables-only"` and `build-override.debug = false` (matching what `moq` and `rind` currently hand-roll in `Cargo.toml` to shrink artifacts, speed up linking, and stop `libc` / `aws-lc-sys` build-deps from compiling twice), while leaving `swole` bench builds on `-Cdebuginfo=limited -Cstrip=none` in `RUSTFLAGS` (rejected: `debug = false` dropping panic backtrace lines; changing bench builds to `line-tables-only` or Cargo profile config).
 - ✅ Precedence and cache alignment: inject via Cargo `--config profile.<name>.<key>=...` so `rustc` receives the exact same flags as a repo's `Cargo.toml` (keeping `mbx` compile cache keys identical without duplicate `-Cdebuginfo=` flags), overriding `Cargo.toml` unless the caller explicitly sets that key (or `dev.debug` for inherited `test.debug`) via CLI `--config` or `CARGO_PROFILE_*` env (rejected: backing off on `Cargo.toml`; overriding unconditionally).
 - ✅ Dependency optimization: leave `profile.dev.package.*` `opt-level` to `Cargo.toml` so `mbx` cache keys stay aligned with plain `cargo` and targeted overrides like `moq`'s SIMD crates and `rind`'s `ctgrind` crates stay intact (rejected: defaulting `profile.dev.package."*".opt-level` to 1 or 2).
-- ✅ Milestone: place in `quest/m0/test/` so it lands before the `swole test` epic wrap-up and consumer adoption (rejected: `quest/m0/`; separate `m1` epic).
+- ✅ Milestone: originally placed in `quest/m1/test/` so it lands before the `swole test` epic wrap-up and consumer adoption (rejected: `quest/m0/` outside the epic; separate `m1` epic); promoted with the `test/` epic to `quest/m0/test/` on 2026-12-10.
 
 Implementation guidance:
 
