@@ -524,6 +524,8 @@ Runners using the same 32-byte key file at `SWOLE_SIM_ENV_KEY_FILE` can also sha
 that depend on named environment variables. The remote receives keyed digests for those inputs.
 This host's copy, under `~/.cache/swole/sim-cache` (and `swole test`'s under `~/.cache/swole/test`),
 keeps its files to about 1 GiB each, evicting the least recently used results once over it (files from the last 10 minutes stay); the remote is never pruned.
+`swole test` keys each native Linux batch on the test binary's loaded ELF image (class, endianness, architecture, entry point, loader program headers, and `PT_LOAD` segment bytes with ELF header section-table fields zeroed and `.note.gnu.build-id` excluded) rather than non-loaded debuginfo, symbol tables, or `.comment`.
+Whenever a process opens `/proc/self/exe`, `/proc/thread-self/exe`, or the batch's own executable for content (not a `readlink` probe such as `std::env::current_exe()`), the trace resolves it in that process and records a `self:exe` observation validated against the selected executable's full-file digest (missing pre-build replay when the binary is not on disk), keeping DWARF-reading tests sound while leaving `current_exe()` callers debuginfo-immune.
 
 A result in `quick` is the one measured earlier, native counters and all; reuse it when that
 suffices and pass `--no-cache` when a fresh count is the point. `--no-cache` reads and writes no

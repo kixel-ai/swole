@@ -3,11 +3,11 @@
 //! remote cache, and a later run that would launch the same batch of the same binary, whose
 //! observed files still hold what they held, replays the pass instead.
 //!
-//! A batch is found in two steps, as mbx finds a build: its task identity (the binary's bytes,
-//! the batch, and how it runs) selects a manifest of the input sets earlier passes observed, and
-//! the first set the workspace still matches names the action whose result is the pass. Inputs
-//! are named relative to the workspace and the target directory, so another checkout of the
-//! same commit, at another path, finds the same passes.
+//! A batch is found in two steps, as mbx finds a build: its task identity (the binary's loaded
+//! ELF image, the batch, and how it runs) selects a manifest of the input sets earlier passes
+//! observed, and the first set the workspace still matches names the action whose result is the
+//! pass. Inputs are named relative to the workspace and the target directory, so another checkout
+//! of the same commit, at another path, finds the same passes.
 //!
 //! What the cache cannot key fails the batch rather than being cached unseen: a read outside the
 //! workspace, its temporary directory and the host's immutable system paths, a raw directory
@@ -35,7 +35,12 @@ use crate::mbx::Remote;
 use crate::task_cache::{Input, Key, TaskCache};
 
 /// Names the scheme every key and blob below follows; a change to any of them changes it.
-const SCHEMA: &str = "swole-test-v1";
+const SCHEMA: &str = "swole-test-v2";
+
+/// Logical observation path for a batch that opened its own test executable for content (including
+/// via `/proc/self/exe` or `/proc/thread-self/exe`), validated against the selected binary's full
+/// file digest.
+const SELF_EXE: &str = "self:exe";
 
 /// The adapter that owns a prediction's payload.
 const ADAPTER: &str = "swole-test";
@@ -186,6 +191,32 @@ impl Roots {
 	}
 }
 
+/// The batch's selected test executable, in each spelling it can be opened under.
+struct Executable {
+	paths: Vec<PathBuf>,
+	relative: Option<String>,
+}
+
+impl Executable {
+	fn new(roots: &Roots, path: &Path) -> Self {
+		let cleaned = clean(path);
+		let resolved = resolve(&cleaned);
+		let relative = roots.relative(&cleaned).or_else(|| roots.relative(&resolved));
+		Self {
+			paths: spellings(cleaned, resolved),
+			relative,
+		}
+	}
+
+	fn matches(&self, roots: &Roots, path: &Path) -> bool {
+		self.paths.iter().any(|candidate| candidate == path)
+			|| self
+				.relative
+				.as_ref()
+				.is_some_and(|relative| roots.relative(path).as_deref() == Some(relative.as_str()))
+	}
+}
+
 /// A path as it is spelled and as it resolves, once each.
 fn spellings(spelled: PathBuf, resolved: PathBuf) -> Vec<PathBuf> {
 	let mut all = vec![spelled, resolved];
@@ -314,6 +345,16 @@ pub(super) struct Trace {
 	pub(super) tmp: PathBuf,
 }
 
+/// What a passing batch observed and produced, ready to record.
+pub(super) struct Pass<'a> {
+	pub(super) executable: &'a Path,
+	pub(super) traces: &'a [Trace],
+	pub(super) host: &'a [PathBuf],
+	pub(super) statuses: &'a [(String, Status)],
+	pub(super) since: SystemTime,
+	pub(super) elapsed: Duration,
+}
+
 /// What a test binary's launch adds to a key.
 pub(super) struct Launch<'a> {
 	pub(super) hash: &'a str,
@@ -416,9 +457,10 @@ impl Cache {
 	}
 
 	/// Each test of `key`'s batch with the status an earlier pass gave it, when one still holds:
-	/// its inputs hold what they held.
-	pub(super) fn lookup(&self, key: &Key) -> Result<Option<Vec<(String, Status)>>, String> {
-		let found = self.find(key, |lines| {
+	/// its inputs hold what they held. `executable` is the selected test binary on disk, or `None`
+	/// during pre-build replay (which treats any `self:exe` observation as a miss).
+	pub(super) fn lookup(&self, key: &Key, executable: Option<&Path>) -> Result<Option<Vec<(String, Status)>>, String> {
+		let found = self.find_with(key, executable, |lines| {
 			let replayed = statuses(lines)?;
 			// A result for any other set of tests is not this batch's.
 			let names: Vec<&String> = replayed.iter().map(|(name, _)| name).collect();
@@ -433,12 +475,24 @@ impl Cache {
 	/// What `accept` makes of the output an earlier run of `key`'s task recorded, from the first
 	/// of its input sets that still holds, here or else on the remote.
 	pub(super) fn find<T>(&self, key: &Key, accept: impl Fn(&[String]) -> Option<T>) -> Result<Option<T>, String> {
+		self.find_with(key, None, accept)
+	}
+
+	fn find_with<T>(
+		&self,
+		key: &Key,
+		executable: Option<&Path>,
+		accept: impl Fn(&[String]) -> Option<T>,
+	) -> Result<Option<T>, String> {
 		self.tasks
-			.find(key, |input| self.current(input), |_, lines| accept(lines))
+			.find(key, |input| self.current(input, executable), |_, lines| accept(lines))
 	}
 
 	/// What `input` holds now, observed as it was when recorded.
-	fn current(&self, input: &Input) -> Option<String> {
+	fn current(&self, input: &Input, executable: Option<&Path>) -> Option<String> {
+		if input.path == SELF_EXE {
+			return executable.map(|exe| observe(exe, false));
+		}
 		current(&self.roots, input)
 	}
 
@@ -452,28 +506,21 @@ impl Cache {
 		self.tasks.store(key, inputs, output, elapsed)
 	}
 
-	/// Records that `key`'s batch, started at `since`, passed with `statuses` in `elapsed`, having
-	/// observed `traces`, in which paths under the `host` directories, the launch's library and
-	/// program paths, key nothing: here, and on the remote where this host publishes. Errs, naming
-	/// what it observed, when the cache cannot key what it observed, which fails the batch.
-	pub(super) fn record(
-		&self,
-		key: &Key,
-		traces: &[Trace],
-		host: &[PathBuf],
-		statuses: &[(String, Status)],
-		since: SystemTime,
-		elapsed: Duration,
-	) -> Result<(), String> {
-		let inputs = self.inputs(traces, host)?;
-		if let Some(input) = self.unsettled(&inputs, since) {
+	/// Records that `key`'s batch passed as `pass` describes, in which paths under `pass.host`,
+	/// the launch's library and program paths, key nothing: here, and on the remote where this host
+	/// publishes. Errs, naming what it observed, when the cache cannot key what it observed, which
+	/// fails the batch.
+	pub(super) fn record(&self, key: &Key, pass: Pass<'_>) -> Result<(), String> {
+		let inputs = self.inputs(pass.traces, pass.host, pass.executable)?;
+		if let Some(input) = self.unsettled(&inputs, pass.since) {
 			eprintln!(
 				"swole: {} changed while a batch that read it ran, so its pass is not cached",
 				input.path
 			);
 			return Ok(());
 		}
-		let output: Vec<String> = statuses
+		let output: Vec<String> = pass
+			.statuses
 			.iter()
 			.map(|(name, status)| {
 				let status = match status {
@@ -484,7 +531,7 @@ impl Cache {
 				format!("test {name} ... {status}")
 			})
 			.collect();
-		self.store(key, &inputs, &output, elapsed)
+		self.store(key, &inputs, &output, pass.elapsed)
 	}
 
 	/// Records that `key`'s task printed `output` in `elapsed`, having observed `inputs`: here, and
@@ -498,7 +545,8 @@ impl Cache {
 	}
 
 	/// What the batch observed, as inputs, or why the cache cannot key it.
-	fn inputs(&self, traces: &[Trace], host: &[PathBuf]) -> Result<Vec<Input>, String> {
+	fn inputs(&self, traces: &[Trace], host: &[PathBuf], executable: &Path) -> Result<Vec<Input>, String> {
+		let exe = Executable::new(&self.roots, executable);
 		let mut paths: BTreeMap<String, bool> = BTreeMap::new();
 		let mut refused = Vec::new();
 		for trace in traces {
@@ -509,7 +557,7 @@ impl Cache {
 			{
 				let (&tag, raw) = record.split_first().expect("the record is not empty");
 				let raw = Path::new(std::ffi::OsStr::from_bytes(raw));
-				match self.classify(tag, raw, &trace.tmp, host) {
+				match self.classify(tag, raw, &trace.tmp, host, &exe) {
 					Ok(Some((path, listing))) => *paths.entry(path).or_default() |= listing,
 					Ok(None) => {}
 					Err(why) => refused.push(why),
@@ -532,11 +580,13 @@ impl Cache {
 		let mut inputs: Vec<Input> = paths
 			.into_iter()
 			.map(|(path, listing)| {
-				let absolute = self.roots.absolute(&path).expect("an input is under a root");
-				Input {
-					seen: observe(&absolute, listing),
-					path,
-				}
+				let seen = if path == SELF_EXE {
+					observe(executable, false)
+				} else {
+					let absolute = self.roots.absolute(&path).expect("an input is under a root");
+					observe(&absolute, listing)
+				};
+				Input { seen, path }
 			})
 			.collect();
 		inputs.sort();
@@ -545,7 +595,14 @@ impl Cache {
 
 	/// What a trace record says to key: a path and whether its listing was read, nothing for a
 	/// path that cannot move the result, or why the cache cannot key it.
-	fn classify(&self, tag: u8, raw: &Path, tmp: &Path, host: &[PathBuf]) -> Result<Option<(String, bool)>, String> {
+	fn classify(
+		&self,
+		tag: u8,
+		raw: &Path,
+		tmp: &Path,
+		host: &[PathBuf],
+		exe: &Executable,
+	) -> Result<Option<(String, bool)>, String> {
 		let shown = raw.display();
 		if !raw.is_absolute() {
 			return Err(format!("the preload traced a relative path, {shown}"));
@@ -598,6 +655,9 @@ impl Cache {
 			return Ok(None);
 		}
 		let resolved = resolve(&path);
+		if tag == b'F' && (exe.matches(&self.roots, &path) || exe.matches(&self.roots, &resolved)) {
+			return Ok(Some((SELF_EXE.to_owned(), false)));
+		}
 		let allowed = |path: &Path| {
 			path.starts_with(tmp)
 				|| SYSTEM.iter().any(|allowed| path.starts_with(allowed))
@@ -1022,6 +1082,9 @@ mod tests {
 	fn a_pass_replays_until_an_input_changes_and_from_another_checkout() {
 		let (scratch, roots) = workspace();
 		let root = scratch.0.join("ws");
+		let exe = root.join("target/debug/deps/fx-111");
+		std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+		std::fs::write(&exe, "bin").unwrap();
 		let store = scratch.0.join("store");
 		let cache = Cache::with(&store, None, roots);
 		let tests = vec!["a".to_owned(), "b".to_owned()];
@@ -1035,7 +1098,7 @@ mod tests {
 			},
 			&tests,
 		);
-		assert!(cache.lookup(&key).unwrap().is_none());
+		assert!(cache.lookup(&key, Some(&exe)).unwrap().is_none());
 		let tmp = scratch.0.join("tmp");
 		let records = [
 			(b'F', root.join("fixtures/./a")),
@@ -1043,6 +1106,7 @@ mod tests {
 			(b'D', root.join("fixtures")),
 			(b'F', tmp.join("scratch")),
 			(b'F', PathBuf::from("/proc/self/cgroup")),
+			(b'F', PathBuf::from("/proc/self/exe")),
 			(b'F', PathBuf::from("/nix/store/x/lib.so")),
 		];
 		let records: Vec<(u8, &Path)> = records.iter().map(|(tag, path)| (*tag, path.as_path())).collect();
@@ -1053,18 +1117,23 @@ mod tests {
 			cache
 				.record(
 					&key,
-					&[trace(&records, &tmp)],
-					&[],
-					&statuses,
-					since,
-					Duration::from_millis(5),
+					Pass {
+						executable: &exe,
+						traces: &[trace(&records, &tmp)],
+						host: &[],
+						statuses: &statuses,
+						since,
+						elapsed: Duration::from_millis(5),
+					},
 				)
 				.unwrap()
 		};
 		record(SystemTime::UNIX_EPOCH);
-		assert!(cache.lookup(&key).unwrap().is_none());
+		assert!(cache.lookup(&key, Some(&exe)).unwrap().is_none());
 		record(SystemTime::now());
-		assert_eq!(cache.lookup(&key).unwrap().unwrap(), statuses);
+		assert_eq!(cache.lookup(&key, Some(&exe)).unwrap().unwrap(), statuses);
+		// Pre-build lookup without an executable still hits when no `self:exe` was recorded.
+		assert_eq!(cache.lookup(&key, None).unwrap().unwrap(), statuses);
 		// Another checkout of the same files, at another path, with its own store pointed at the
 		// same one, finds it.
 		let other = scratch.0.join("other");
@@ -1082,19 +1151,19 @@ mod tests {
 			&tests,
 		);
 		assert_eq!(moved_key, key);
-		assert_eq!(moved.lookup(&moved_key).unwrap().unwrap(), statuses);
+		assert_eq!(moved.lookup(&moved_key, None).unwrap().unwrap(), statuses);
 		// An edited file, a file that appeared, and a new entry in a listed directory each miss.
 		std::fs::write(other.join("fixtures/a"), "edited").unwrap();
-		assert!(moved.lookup(&moved_key).unwrap().is_none());
+		assert!(moved.lookup(&moved_key, None).unwrap().is_none());
 		std::fs::write(other.join("fixtures/a"), "a").unwrap();
-		assert!(moved.lookup(&moved_key).unwrap().is_some());
+		assert!(moved.lookup(&moved_key, None).unwrap().is_some());
 		std::fs::create_dir(other.join("fixtures/absent")).unwrap();
-		assert!(moved.lookup(&moved_key).unwrap().is_none());
+		assert!(moved.lookup(&moved_key, None).unwrap().is_none());
 		std::fs::remove_dir(other.join("fixtures/absent")).unwrap();
 		std::fs::write(other.join("fixtures/new"), "").unwrap();
-		assert!(moved.lookup(&moved_key).unwrap().is_none());
+		assert!(moved.lookup(&moved_key, None).unwrap().is_none());
 		std::fs::remove_file(other.join("fixtures/new")).unwrap();
-		assert!(moved.lookup(&moved_key).unwrap().is_some());
+		assert!(moved.lookup(&moved_key, None).unwrap().is_some());
 		// Another binary, test list, timeout, CPU, or io_uring support is another key.
 		let env = cache.environment(&launch_env(&root));
 		let launch = Launch {
@@ -1130,14 +1199,80 @@ mod tests {
 	}
 
 	#[test]
+	fn self_exe_observation_validates_selected_executable_and_misses_prebuild_replay() {
+		let (scratch, roots) = workspace();
+		let root = scratch.0.join("ws");
+		let deps = root.join("target/debug/deps");
+		std::fs::create_dir_all(&deps).unwrap();
+		let exe_a = deps.join("fx-aaa");
+		let exe_b = deps.join("fx-bbb");
+		let child = root.join("target/debug/helper");
+		std::fs::write(&exe_a, "loaded-code+debug-v1").unwrap();
+		std::fs::write(&exe_b, "loaded-code+debug-v2").unwrap();
+		std::fs::write(&child, "child-bin").unwrap();
+
+		let store = scratch.0.join("store");
+		let cache = Cache::with(&store, None, roots);
+		let tmp = scratch.0.join("tmp");
+		let tests = vec!["reads_self".to_owned()];
+		let env = cache.environment(&launch_env(&root));
+		let key = cache.key(
+			&Launch {
+				hash: "same-loaded-elf",
+				triple: "x86_64-unknown-linux-gnu",
+				dir: root.to_str().unwrap(),
+				env: &env,
+			},
+			&tests,
+		);
+		let statuses = vec![("reads_self".to_owned(), Status::Ok)];
+
+		// Opening the batch's own executable records a logical `self:exe` observation, not a literal
+		// `target/debug/deps/<hash>` path.
+		let inputs = cache.inputs(&[trace(&[(b'F', &exe_a)], &tmp)], &[], &exe_a).unwrap();
+		assert_eq!(inputs.len(), 1);
+		assert_eq!(inputs[0].path, SELF_EXE);
+		assert_eq!(inputs[0].seen, observe(&exe_a, false));
+
+		cache
+			.record(
+				&key,
+				Pass {
+					executable: &exe_a,
+					traces: &[trace(&[(b'F', &exe_a)], &tmp)],
+					host: &[],
+					statuses: &statuses,
+					since: SystemTime::now(),
+					elapsed: Duration::from_millis(5),
+				},
+			)
+			.unwrap();
+
+		// Lookup with the same selected executable hits.
+		assert_eq!(cache.lookup(&key, Some(&exe_a)).unwrap().unwrap(), statuses);
+		// Lookup with a different executable (same loaded-ELF key, different full-file bytes) misses
+		// even though `exe_a` is still on disk.
+		assert!(cache.lookup(&key, Some(&exe_b)).unwrap().is_none());
+		// Pre-build replay (no selected executable on disk) misses.
+		assert!(cache.lookup(&key, None).unwrap().is_none());
+
+		// A child binary resolved from `/proc/self/exe` inside the child records the child's binary,
+		// not `self:exe`.
+		let child_inputs = cache.inputs(&[trace(&[(b'F', &child)], &tmp)], &[], &exe_a).unwrap();
+		assert_eq!(child_inputs.len(), 1);
+		assert_eq!(child_inputs[0].path, "${target}/debug/helper");
+	}
+
+	#[test]
 	fn refuses_what_it_cannot_key() {
 		let (scratch, roots) = workspace();
 		let root = scratch.0.join("ws");
+		let exe = root.join("target/debug/deps/fx-000");
 		let cache = Cache::with(&scratch.0.join("store"), None, roots);
 		let tmp = scratch.0.join("tmp");
 		let refused = |tag: u8, path: &Path, host: &[PathBuf]| {
 			cache
-				.inputs(&[trace(&[(tag, path)], &tmp)], host)
+				.inputs(&[trace(&[(tag, path)], &tmp)], host, &exe)
 				.expect_err(&path.display().to_string())
 		};
 		let outside = scratch.0.join("outside");
@@ -1145,7 +1280,11 @@ mod tests {
 		assert!(refused(b'F', &outside, &[]).contains("outside the workspace"));
 		assert!(
 			cache
-				.inputs(&[trace(&[(b'F', &outside)], &tmp)], std::slice::from_ref(&scratch.0))
+				.inputs(
+					&[trace(&[(b'F', &outside)], &tmp)],
+					std::slice::from_ref(&scratch.0),
+					&exe
+				)
 				.is_ok()
 		);
 		assert!(refused(b'F', Path::new("/dev/urandom"), &[]).contains("deterministic randomness"));
@@ -1158,7 +1297,7 @@ mod tests {
 		assert!(refused(b'F', Path::new("relative"), &[]).contains("relative"));
 		// The checkout's ancestors, which a shell stats finding its way, key nothing.
 		let ancestor = trace(&[(b'F', scratch.0.as_path()), (b'M', Path::new("/"))], &tmp);
-		assert!(cache.inputs(&[ancestor], &[]).unwrap().is_empty());
+		assert!(cache.inputs(&[ancestor], &[], &exe).unwrap().is_empty());
 		// So does `proptest` looking in each of them for the source of a crate, when it finds none;
 		// a file there, or any other name, is a host file outside the workspace.
 		let missing = |name: &str| {
@@ -1168,14 +1307,14 @@ mod tests {
 			)
 		};
 		for name in ["lib.rs", "main.rs"] {
-			assert!(cache.inputs(&[missing(name)], &[]).unwrap().is_empty());
+			assert!(cache.inputs(&[missing(name)], &[], &exe).unwrap().is_empty());
 		}
 		assert!(refused(b'F', &scratch.0.join("lib.rs"), &[]).contains("outside the workspace"));
 		assert!(refused(b'M', &scratch.0.join("build.rs"), &[]).contains("outside the workspace"));
 		assert!(refused(b'M', &scratch.0.join("deep/lib.rs"), &[]).contains("outside the workspace"));
 		// A missing `lib.rs` inside the workspace is an input, which creating it changes.
 		let inside = cache
-			.inputs(&[trace(&[(b'M', &root.join("lib.rs"))], &tmp)], &[])
+			.inputs(&[trace(&[(b'M', &root.join("lib.rs"))], &tmp)], &[], &exe)
 			.unwrap();
 		assert_eq!(inside.len(), 1);
 	}
@@ -1183,12 +1322,13 @@ mod tests {
 	#[test]
 	fn keys_a_pass_on_whether_sysgenid_exists_without_reading_it() {
 		let (scratch, roots) = workspace();
+		let exe = scratch.0.join("ws/target/debug/deps/fx-000");
 		let cache = Cache::with(&scratch.0.join("store"), None, roots);
 		let tmp = scratch.0.join("tmp");
 		let device = Path::new(SYSGENID);
 		// A host with the device stats it and is denied its open; one without finds nothing.
 		for tag in *b"FM" {
-			let inputs = cache.inputs(&[trace(&[(tag, device)], &tmp)], &[]).unwrap();
+			let inputs = cache.inputs(&[trace(&[(tag, device)], &tmp)], &[], &exe).unwrap();
 			assert_eq!(inputs.len(), 1);
 			assert_eq!(inputs[0].path, SYSGENID);
 			assert_eq!(
@@ -1200,7 +1340,7 @@ mod tests {
 		for (tag, path) in [(b'D', SYSGENID), (b'F', "/dev/kmsg"), (b'F', "/dev/sysgenid/x")] {
 			assert!(
 				cache
-					.inputs(&[trace(&[(tag, Path::new(path))], &tmp)], &[])
+					.inputs(&[trace(&[(tag, Path::new(path))], &tmp)], &[], &exe)
 					.is_err_and(|why| why.contains("outside the workspace")),
 				"{path}"
 			);

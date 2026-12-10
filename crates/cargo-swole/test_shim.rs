@@ -648,6 +648,10 @@ mod cache {
 			named
 		}
 
+		fn path(&self) -> &[u8] {
+			self.buf.get(1..self.len).unwrap_or_default()
+		}
+
 		fn emit(mut self, trace: c_int) {
 			self.push(&[0]);
 			// SAFETY: the record's bytes are initialized.
@@ -665,13 +669,36 @@ mod cache {
 		}
 	}
 
+	/// Whether an absolute path normalizes to `/proc/self/exe` or `/proc/thread-self/exe`.
+	fn is_self_exe(path: &[u8]) -> bool {
+		if path.first() != Some(&b'/') {
+			return false;
+		}
+		let mut parts = path.split(|&byte| byte == b'/').filter(|part| !part.is_empty() && *part != b".");
+		matches!(
+			(parts.next(), parts.next(), parts.next(), parts.next()),
+			(Some(b"proc"), Some(b"self" | b"thread-self"), Some(b"exe"), None)
+		)
+	}
+
 	/// Records `tag` for `path` as a call named it relative to `dir`, with `flags`'s
-	/// `AT_EMPTY_PATH` naming `dir` itself when `ok`.
+	/// `AT_EMPTY_PATH` naming `dir` itself when `ok`. On a content open of `/proc/self/exe` or
+	/// `/proc/thread-self/exe` (`resolve_self_exe`), resolves `/proc/self/exe` inside this process
+	/// so the runner observes the actual binary read (distinguishing the test binary from spawned
+	/// children without penalizing `readlink` probes like `std::env::current_exe()`).
 	///
 	/// # Safety
 	///
 	/// `path` is a C string or null whenever `tag` is some: the call read it.
-	unsafe fn note(trace: c_int, dir: c_int, path: *const c_char, flags: c_int, ok: bool, tag: Option<u8>) {
+	unsafe fn note(
+		trace: c_int,
+		dir: c_int,
+		path: *const c_char,
+		flags: c_int,
+		ok: bool,
+		tag: Option<u8>,
+		resolve_self_exe: bool,
+	) {
 		let Some(tag) = tag else { return };
 		if path.is_null() {
 			return;
@@ -692,6 +719,22 @@ mod cache {
 			record.push(b"/");
 		}
 		record.push(path);
+		if resolve_self_exe && tag == b'F' && is_self_exe(record.path()) {
+			let mut resolved = Record::new(tag);
+			let room = resolved.buf.get_mut(resolved.len..).unwrap_or_default();
+			let readlink = real!("readlink": unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> isize);
+			// SAFETY: the literal is NUL-terminated, and `room` is writable for its length.
+			let len = unsafe { readlink(c"/proc/self/exe".as_ptr(), room.as_mut_ptr().cast(), room.len()) };
+			if len < 0 {
+				fatal(b"swole test: cannot resolve /proc/self/exe for the cache trace: mount /proc or pass --no-cache\n");
+			}
+			if len as usize >= room.len() {
+				fatal(TOO_LONG);
+			}
+			resolved.len += len as usize;
+			resolved.emit(trace);
+			return;
+		}
 		record.emit(trace);
 	}
 
@@ -716,7 +759,7 @@ mod cache {
 
 	/// Defines functions that read a path: each forwards the call, then records what it saw.
 	macro_rules! reads {
-		($($name:ident $(@ $version:literal)? ($($arg:ident: $ty:ty),*) -> $ret:ty, $dir:expr, $path:ident, $flags:expr, $ok:expr;)*) => {$(
+		($($name:ident $(@ $version:literal)? ($($arg:ident: $ty:ty),*) -> $ret:ty, $dir:expr, $path:ident, $flags:expr, $ok:expr, $resolve_self_exe:expr;)*) => {$(
 			#[unsafe(no_mangle)]
 			pub unsafe extern "C" fn $name($($arg: $ty),*) -> $ret {
 				let real = real!(@load concat!(stringify!($name), "\0"), [$($version)?], unsafe extern "C" fn($($ty),*) -> $ret);
@@ -727,7 +770,7 @@ mod cache {
 					let ok: Ok<$ret> = $ok;
 					let ok = ok(&out, err);
 					// SAFETY: the call read the path unless it failed before looking it up.
-					unsafe { note(trace, $dir, $path, $flags, ok, seen(ok, err)) };
+					unsafe { note(trace, $dir, $path, $flags, ok, seen(ok, err), $resolve_self_exe) };
 					set_errno(err);
 				}
 				out
@@ -738,39 +781,39 @@ mod cache {
 	type Path = *const c_char;
 
 	reads! {
-		open(path: Path, flags: c_int, mode: c_uint) -> c_int, AT_FDCWD, path, 0, opened;
-		open64(path: Path, flags: c_int, mode: c_uint) -> c_int, AT_FDCWD, path, 0, opened;
-		__open_2(path: Path, flags: c_int) -> c_int, AT_FDCWD, path, 0, opened;
-		__open64_2(path: Path, flags: c_int) -> c_int, AT_FDCWD, path, 0, opened;
-		openat(dir: c_int, path: Path, flags: c_int, mode: c_uint) -> c_int, dir, path, 0, opened;
-		openat64(dir: c_int, path: Path, flags: c_int, mode: c_uint) -> c_int, dir, path, 0, opened;
-		__openat_2(dir: c_int, path: Path, flags: c_int) -> c_int, dir, path, 0, opened;
-		__openat64_2(dir: c_int, path: Path, flags: c_int) -> c_int, dir, path, 0, opened;
-		fopen(path: Path, mode: Path) -> *mut c_void, AT_FDCWD, path, 0, found;
-		fopen64(path: Path, mode: Path) -> *mut c_void, AT_FDCWD, path, 0, found;
-		stat(path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero;
-		stat64(path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero;
-		lstat(path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero;
-		lstat64(path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero;
-		fstatat(dir: c_int, path: Path, buf: *mut c_void, flags: c_int) -> c_int, dir, path, flags, zero;
-		fstatat64(dir: c_int, path: Path, buf: *mut c_void, flags: c_int) -> c_int, dir, path, flags, zero;
-		statx(dir: c_int, path: Path, flags: c_int, mask: c_uint, buf: *mut c_void) -> c_int, dir, path, flags, zero;
-		__xstat(ver: c_int, path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero;
-		__xstat64(ver: c_int, path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero;
-		__lxstat(ver: c_int, path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero;
-		__lxstat64(ver: c_int, path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero;
-		__fxstatat(ver: c_int, dir: c_int, path: Path, buf: *mut c_void, flags: c_int) -> c_int, dir, path, flags, zero;
-		__fxstatat64(ver: c_int, dir: c_int, path: Path, buf: *mut c_void, flags: c_int) -> c_int, dir, path, flags, zero;
-		access(path: Path, mode: c_int) -> c_int, AT_FDCWD, path, 0, zero;
-		eaccess(path: Path, mode: c_int) -> c_int, AT_FDCWD, path, 0, zero;
-		euidaccess(path: Path, mode: c_int) -> c_int, AT_FDCWD, path, 0, zero;
-		faccessat(dir: c_int, path: Path, mode: c_int, flags: c_int) -> c_int, dir, path, flags, zero;
-		readlink(path: Path, buf: *mut c_char, size: usize) -> isize, AT_FDCWD, path, 0, linked;
+		open(path: Path, flags: c_int, mode: c_uint) -> c_int, AT_FDCWD, path, 0, opened, true;
+		open64(path: Path, flags: c_int, mode: c_uint) -> c_int, AT_FDCWD, path, 0, opened, true;
+		__open_2(path: Path, flags: c_int) -> c_int, AT_FDCWD, path, 0, opened, true;
+		__open64_2(path: Path, flags: c_int) -> c_int, AT_FDCWD, path, 0, opened, true;
+		openat(dir: c_int, path: Path, flags: c_int, mode: c_uint) -> c_int, dir, path, 0, opened, true;
+		openat64(dir: c_int, path: Path, flags: c_int, mode: c_uint) -> c_int, dir, path, 0, opened, true;
+		__openat_2(dir: c_int, path: Path, flags: c_int) -> c_int, dir, path, 0, opened, true;
+		__openat64_2(dir: c_int, path: Path, flags: c_int) -> c_int, dir, path, 0, opened, true;
+		fopen(path: Path, mode: Path) -> *mut c_void, AT_FDCWD, path, 0, found, true;
+		fopen64(path: Path, mode: Path) -> *mut c_void, AT_FDCWD, path, 0, found, true;
+		stat(path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero, false;
+		stat64(path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero, false;
+		lstat(path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero, false;
+		lstat64(path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero, false;
+		fstatat(dir: c_int, path: Path, buf: *mut c_void, flags: c_int) -> c_int, dir, path, flags, zero, false;
+		fstatat64(dir: c_int, path: Path, buf: *mut c_void, flags: c_int) -> c_int, dir, path, flags, zero, false;
+		statx(dir: c_int, path: Path, flags: c_int, mask: c_uint, buf: *mut c_void) -> c_int, dir, path, flags, zero, false;
+		__xstat(ver: c_int, path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero, false;
+		__xstat64(ver: c_int, path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero, false;
+		__lxstat(ver: c_int, path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero, false;
+		__lxstat64(ver: c_int, path: Path, buf: *mut c_void) -> c_int, AT_FDCWD, path, 0, zero, false;
+		__fxstatat(ver: c_int, dir: c_int, path: Path, buf: *mut c_void, flags: c_int) -> c_int, dir, path, flags, zero, false;
+		__fxstatat64(ver: c_int, dir: c_int, path: Path, buf: *mut c_void, flags: c_int) -> c_int, dir, path, flags, zero, false;
+		access(path: Path, mode: c_int) -> c_int, AT_FDCWD, path, 0, zero, false;
+		eaccess(path: Path, mode: c_int) -> c_int, AT_FDCWD, path, 0, zero, false;
+		euidaccess(path: Path, mode: c_int) -> c_int, AT_FDCWD, path, 0, zero, false;
+		faccessat(dir: c_int, path: Path, mode: c_int, flags: c_int) -> c_int, dir, path, flags, zero, false;
+		readlink(path: Path, buf: *mut c_char, size: usize) -> isize, AT_FDCWD, path, 0, linked, false;
 		// An empty path reads the link `dir` itself is open on.
-		readlinkat(dir: c_int, path: Path, buf: *mut c_char, size: usize) -> isize, dir, path, AT_EMPTY_PATH, linked;
+		readlinkat(dir: c_int, path: Path, buf: *mut c_char, size: usize) -> isize, dir, path, AT_EMPTY_PATH, linked, false;
 		// The pre-2.3 version refuses a null buffer.
-		realpath @ "GLIBC_2.3" (path: Path, resolved: *mut c_char) -> *mut c_char, AT_FDCWD, path, 0, found;
-		canonicalize_file_name(path: Path) -> *mut c_char, AT_FDCWD, path, 0, found;
+		realpath @ "GLIBC_2.3" (path: Path, resolved: *mut c_char) -> *mut c_char, AT_FDCWD, path, 0, found, false;
+		canonicalize_file_name(path: Path) -> *mut c_char, AT_FDCWD, path, 0, found, false;
 	}
 
 	/// The raw calls of [`SYSCALLS`], recorded as their glibc functions are.
@@ -797,22 +840,25 @@ mod cache {
 		// SAFETY: each call took a path where this reads one.
 		unsafe {
 			match n {
-				sys::OPENAT | sys::OPENAT2 | sys::FACCESSAT => note(trace, dir, path, 0, ok, seen(ok, err)),
-				sys::NEWFSTATAT | sys::FACCESSAT2 => note(trace, dir, path, d as c_int, ok, seen(ok, err)),
-				sys::STATX => note(trace, dir, path, c as c_int, ok, seen(ok, err)),
+				sys::OPENAT | sys::OPENAT2 => note(trace, dir, path, 0, ok, seen(ok, err), true),
+				sys::FACCESSAT => note(trace, dir, path, 0, ok, seen(ok, err), false),
+				sys::NEWFSTATAT | sys::FACCESSAT2 => note(trace, dir, path, d as c_int, ok, seen(ok, err), false),
+				sys::STATX => note(trace, dir, path, c as c_int, ok, seen(ok, err), false),
 				sys::READLINKAT => {
 					let ok = linked(&(out as isize), err);
-					note(trace, dir, path, AT_EMPTY_PATH, ok, seen(ok, err));
+					note(trace, dir, path, AT_EMPTY_PATH, ok, seen(ok, err), false);
 				}
 				sys::GETDENTS64 if ok => described(trace, b'G', dir),
 				#[cfg(target_arch = "x86_64")]
 				sys::GETDENTS if ok => described(trace, b'G', dir),
 				#[cfg(target_arch = "x86_64")]
-				sys::OPEN | sys::STAT | sys::LSTAT | sys::ACCESS => note(trace, AT_FDCWD, a as Path, 0, ok, seen(ok, err)),
+				sys::OPEN => note(trace, AT_FDCWD, a as Path, 0, ok, seen(ok, err), true),
+				#[cfg(target_arch = "x86_64")]
+				sys::STAT | sys::LSTAT | sys::ACCESS => note(trace, AT_FDCWD, a as Path, 0, ok, seen(ok, err), false),
 				#[cfg(target_arch = "x86_64")]
 				sys::READLINK => {
 					let ok = linked(&(out as isize), err);
-					note(trace, AT_FDCWD, a as Path, 0, ok, seen(ok, err));
+					note(trace, AT_FDCWD, a as Path, 0, ok, seen(ok, err), false);
 				}
 				_ => {}
 			}
@@ -861,15 +907,15 @@ mod cache {
 		if probe < 0 {
 			let err = errno();
 			// SAFETY: the caller hands a C string.
-			unsafe { note(trace, dir, path, flags, false, seen(false, err)) };
+			unsafe { note(trace, dir, path, flags, false, seen(false, err), false) };
 			return;
 		}
 		// SAFETY: as above.
-		unsafe { note(trace, dir, path, flags, true, Some(b'F')) };
+		unsafe { note(trace, dir, path, flags, true, Some(b'F'), false) };
 		// SAFETY: the caller hands an environment or null.
 		if !unsafe { inherits(env) } || unfollowed(probe) {
 			// SAFETY: as above.
-			unsafe { note(trace, dir, path, flags, true, Some(b'X')) };
+			unsafe { note(trace, dir, path, flags, true, Some(b'X'), false) };
 		}
 		// SAFETY: the descriptor opened above.
 		unsafe { close(probe) };
@@ -1301,7 +1347,7 @@ mod cache {
 		if let Some(trace) = trace() {
 			let ok = !dir.is_null();
 			// SAFETY: the call read the path unless it failed before looking it up.
-			unsafe { note(trace, AT_FDCWD, path, 0, ok, if ok { Some(b'D') } else { seen(ok, err) }) };
+			unsafe { note(trace, AT_FDCWD, path, 0, ok, if ok { Some(b'D') } else { seen(ok, err) }, false) };
 			if ok {
 				let listing = list(dir);
 				locked(|table| table.insert(listing));
