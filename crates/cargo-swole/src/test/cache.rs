@@ -614,7 +614,7 @@ impl Cache {
 				 environment without the preload's variables"
 			));
 		}
-		if path == Path::new(SYSGENID) && matches!(tag, b'F' | b'M') {
+		if path == Path::new(SYSGENID) && matches!(tag, b'F' | b'M' | b'O') {
 			return Ok(Some((SYSGENID.to_owned(), false)));
 		}
 		if path.starts_with("/proc") || path.starts_with("/sys") || path.starts_with("/dev") {
@@ -655,7 +655,7 @@ impl Cache {
 			return Ok(None);
 		}
 		let resolved = resolve(&path);
-		if tag == b'F' && (exe.matches(&self.roots, &path) || exe.matches(&self.roots, &resolved)) {
+		if tag == b'O' && (exe.matches(&self.roots, &path) || exe.matches(&self.roots, &resolved)) {
 			return Ok(Some((SELF_EXE.to_owned(), false)));
 		}
 		let allowed = |path: &Path| {
@@ -680,7 +680,7 @@ impl Cache {
 			b'G' => Err(format!(
 				"listed {named} with a raw getdents64, whose order and entries the preload cannot track: use readdir, as std::fs::read_dir does"
 			)),
-			b'F' | b'M' => Ok(Some((named, false))),
+			b'F' | b'M' | b'O' => Ok(Some((named, false))),
 			b'D' => Ok(Some((named, true))),
 			tag => Err(format!("the preload traced {shown} with an unknown tag {tag}")),
 		}
@@ -1229,7 +1229,7 @@ mod tests {
 
 		// Opening the batch's own executable records a logical `self:exe` observation, not a literal
 		// `target/debug/deps/<hash>` path.
-		let inputs = cache.inputs(&[trace(&[(b'F', &exe_a)], &tmp)], &[], &exe_a).unwrap();
+		let inputs = cache.inputs(&[trace(&[(b'O', &exe_a)], &tmp)], &[], &exe_a).unwrap();
 		assert_eq!(inputs.len(), 1);
 		assert_eq!(inputs[0].path, SELF_EXE);
 		assert_eq!(inputs[0].seen, observe(&exe_a, false));
@@ -1239,7 +1239,7 @@ mod tests {
 				&key,
 				Pass {
 					executable: &exe_a,
-					traces: &[trace(&[(b'F', &exe_a)], &tmp)],
+					traces: &[trace(&[(b'O', &exe_a)], &tmp)],
 					host: &[],
 					statuses: &statuses,
 					since: SystemTime::now(),
@@ -1258,7 +1258,7 @@ mod tests {
 
 		// A child binary resolved from `/proc/self/exe` inside the child records the child's binary,
 		// not `self:exe`.
-		let child_inputs = cache.inputs(&[trace(&[(b'F', &child)], &tmp)], &[], &exe_a).unwrap();
+		let child_inputs = cache.inputs(&[trace(&[(b'O', &child)], &tmp)], &[], &exe_a).unwrap();
 		assert_eq!(child_inputs.len(), 1);
 		assert_eq!(child_inputs[0].path, "${target}/debug/helper");
 	}

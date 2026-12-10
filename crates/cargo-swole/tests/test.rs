@@ -2135,6 +2135,14 @@ fn reads_current_exe_link() {
 }
 
 #[test]
+fn probes_and_relaunches_own_exe() {
+	let exe = std::env::current_exe().unwrap();
+	assert!(std::fs::metadata(&exe).unwrap().is_file());
+	let listed = std::process::Command::new(exe).arg("--list").output().unwrap();
+	assert!(listed.status.success());
+}
+
+#[test]
 fn opens_proc_self_exe() {
 	let bytes = std::fs::read("/proc/self/exe").unwrap();
 	assert!(bytes.starts_with(b"\x7fELF"));
@@ -2176,7 +2184,7 @@ fn spawns_child_opening_proc_self_exe() {
 			return;
 		}
 		assert!(
-			passed && report.contains("6 passed") && !report.contains("replayed"),
+			passed && report.contains("7 passed") && !report.contains("replayed"),
 			"{report}"
 		);
 
@@ -2188,11 +2196,16 @@ fn spawns_child_opening_proc_self_exe() {
 			"{report}"
 		);
 
-		// A batch that only called `std::env::current_exe()` (`readlink`) or spawned a child
-		// opening `/proc/self/exe` did not record `self:exe`, so pre-build replay still hits.
-		let (passed, report) = run(&["plain", "reads_current_exe_link", "spawns_child"]);
+		// Link probes, stats and relaunches do not record `self:exe`. A child opening
+		// `/proc/self/exe` records its own binary. These batches all replay before Cargo.
+		let (passed, report) = run(&[
+			"plain",
+			"reads_current_exe_link",
+			"probes_and_relaunches_own_exe",
+			"spawns_child",
+		]);
 		assert!(
-			passed && report.contains(SKIPPED) && report.contains("3 of 3 batches passed before"),
+			passed && report.contains(SKIPPED) && report.contains("4 of 4 batches passed before"),
 			"{report}"
 		);
 
@@ -2222,24 +2235,22 @@ fn spawns_child_opening_proc_self_exe() {
 		assert_ne!(std::fs::read(binary).unwrap(), std::fs::read(&stripped).unwrap());
 		std::fs::rename(&stripped, binary).unwrap();
 
-		// Re-running all 6 tests forces post-build lookup (because `self:exe` misses pre-build
-		// replay). The 3 batches that did not open the test binary hit the cache on the stripped
-		// binary; the 3 that opened `/proc/self/exe`, `/proc/thread-self/exe`, or `current_exe()`
-		// miss because the selected binary's full-file digest changed.
+		// The three `self:exe` batches miss after the full-file digest changes, and the stat
+		// and relaunch batch misses because its path observation holds that digest too.
 		let (passed, report) = run(&[]);
 		assert!(
 			passed
 				&& !report.contains(SKIPPED)
-				&& report.contains("3 of 6 batches passed before")
-				&& report.contains("6 passed"),
+				&& report.contains("3 of 7 batches passed before")
+				&& report.contains("7 passed"),
 			"{report}"
 		);
 
-		// Now that the stripped binary's passes are recorded, all 6 batches hit on post-build
+		// Now that the stripped binary's passes are recorded, all batches hit on post-build
 		// lookup (while pre-build replay still skips Cargo only when no `self:exe` batch runs).
 		let (passed, report) = run(&[]);
 		assert!(
-			passed && !report.contains(SKIPPED) && report.contains("6 of 6 batches passed before"),
+			passed && !report.contains(SKIPPED) && report.contains("7 of 7 batches passed before"),
 			"{report}"
 		);
 

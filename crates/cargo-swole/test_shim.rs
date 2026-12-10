@@ -682,10 +682,9 @@ mod cache {
 	}
 
 	/// Records `tag` for `path` as a call named it relative to `dir`, with `flags`'s
-	/// `AT_EMPTY_PATH` naming `dir` itself when `ok`. On a content open of `/proc/self/exe` or
-	/// `/proc/thread-self/exe` (`resolve_self_exe`), resolves `/proc/self/exe` inside this process
-	/// so the runner observes the actual binary read (distinguishing the test binary from spawned
-	/// children without penalizing `readlink` probes like `std::env::current_exe()`).
+	/// `AT_EMPTY_PATH` naming `dir` itself when `ok`. Content opens use `O` instead of `F` so
+	/// the runner can distinguish them from exec and metadata probes. For an open of
+	/// `/proc/self/exe` or `/proc/thread-self/exe`, record the executable of this process.
 	///
 	/// # Safety
 	///
@@ -697,9 +696,13 @@ mod cache {
 		flags: c_int,
 		ok: bool,
 		tag: Option<u8>,
-		resolve_self_exe: bool,
+		content_open: bool,
 	) {
-		let Some(tag) = tag else { return };
+		let tag = match tag {
+			Some(b'F') if content_open => b'O',
+			Some(tag) => tag,
+			None => return,
+		};
 		if path.is_null() {
 			return;
 		}
@@ -719,7 +722,7 @@ mod cache {
 			record.push(b"/");
 		}
 		record.push(path);
-		if resolve_self_exe && tag == b'F' && is_self_exe(record.path()) {
+		if tag == b'O' && is_self_exe(record.path()) {
 			let mut resolved = Record::new(tag);
 			let room = resolved.buf.get_mut(resolved.len..).unwrap_or_default();
 			let readlink = real!("readlink": unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> isize);
