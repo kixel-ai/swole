@@ -10,7 +10,4 @@ Decided 2026-11-25 (maintainer, `/quest-plan` in kixel-ai/rust2, [kixel-ai/rust2
 
 - A base before a consumer's rewrite still has only CodSpeed's benchmarks, which paired wall-clock timing against a base times as none today; once this lands, such a target prints Criterion's output, which swole reads as a target that lists no benchmark, so it still counts as none.
 - Remove the reference to this quest from `docs/sim-backends.md` and keep the five-run cost scoped to the spike's historical measurements.
-
-## Waiting
-
-- moq-dev/moq: its Criterion benches rewritten to swole's `#[bench]`, its `quest/m9/bench-harness.md`; check `codspeed-criterion-compat` and `criterion` are gone from `Cargo.lock` on moq's `main`.
+- Verified 2026-12-10: `moq-dev/moq`'s `quest/m9/bench-harness.md` is gone on `main`, and `codspeed-criterion-compat` and `criterion` are absent from `Cargo.lock` across `moq-dev/moq`, `kixel-ai/rind`, and `moq-dev/kodecs`, clearing the previous `moq-dev/moq` wait.

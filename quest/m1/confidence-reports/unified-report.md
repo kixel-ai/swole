@@ -20,7 +20,3 @@ Implementation guidance:
   - Drill-down rows showing root cause (`likely cause`), top changed functions, and top changed allocation sites inline.
 - With `--html <file>`, render a clean, self-contained HTML file (inline CSS/SVG charts, zero external CDN requests, dark/light responsive) suitable as a CI/release-gate artifact or human review attachment.
 - Add unit and fixture tests covering `sim`-only, `bench`-only, combined `sim`+`bench` snapshot mismatch withholding, suite-wide verdict agreement and divergence detection, and self-contained HTML generation.
-
-## Required
-
-- [Add swole doctor and structured degraded-host hints](/quest/m1/agent-profiling/doctor.md) - supplies structured `capabilities` for the trust badge

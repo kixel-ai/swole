@@ -31,7 +31,7 @@ Implementation guidance:
   - In `crates/cargo-swole/src/doctor.rs`, drop the `valgrind` check, rename `valgrind_cpu_features` to `sim_cpu_features` (probing SwoleSim's hidden CPU features from host CPUID vs SwoleSim's guest CPUID without Valgrind), and bump `doctor::SCHEMA_VERSION` to 2 (which moves nested `capabilities.schema_version` to 2 across `sim`, `quick`, and `bench` reports). Update in-repo readers, docs (`docs/reference.md`), and tests (including `crates/cargo-swole/tests/bench.rs` and `swole report` if already landed) for `sim` and `doctor`/`capabilities` v2.
   - Add integration tests covering a SwoleSim feature-gated benchmark (e.g., gated on `is_x86_feature_detected!("rdrand")` or `"avx512f"`): whole-workspace skip with stderr warning and `skipped_by_sim` in `schema_version: 2`, `--benchmarks` failing without `--allow-missing`, `--benchmarks --allow-missing` skipping with warning, `swole inspect` failing on the native-only name, and `swole doctor --json` reporting `sim_cpu_features` at `schema_version: 2`.
 - Remove Valgrind-only code and dependencies: `flake.nix` Valgrind pin, `valgrind_version()` checks, Valgrind-only preload/launch-padding/`ud2` patching/`OPENSSL_ia32cap` workarounds, and `under_valgrind` listing (checking `README.md`, `docs/reference.md`, `docs/agent-workflow.md`, `AGENTS.md`, `docs/sim-backends.md`, and `swole doctor` so docs and diagnostics reflect SwoleSim, `skipped_by_sim`, `sim_cpu_features`, and `schema_version: 2` accurately).
-- Retire `quest/m0/valgrind-3-28.md` if it is still open when this lands.
+- Retire `quest/m2/valgrind-3-28.md` if it is still open when this lands.
 
 ## Hosts
 

@@ -16,7 +16,7 @@ Decided 2026-12-06 (maintainer approved recommendations, `/quest-import`, [#256]
 
 Staging:
 
-- Bring up the core single-thread translator, simulator, per-thread scratch layout, non-RWX dual-mapped code cache, startup-to-exit heap hooks, host-input observation/measured-read rejection (including pass-through syscalls, env reads, and loaded libraries), and versioned `sim` integration first.
+- Core single-thread translator, simulator, per-thread scratch layout, non-RWX dual-mapped code cache, startup-to-exit heap hooks, host-input observation/measured-read rejection, and versioned `sim` integration landed in [PR #265](https://github.com/kixel-ai/swole/pull/265).
 - Close attribution (shadow call stacks, DWARF lines, allocation-site stacks), instruction fidelity (`REP`, gather/scatter, SMC/JIT, synthesized cache CPUID leaves), and runtime features (`clone`, signals/`rt_sigreturn`, `execve`/`--program`) in parallel quests on top of core.
 - Finish with full parity verification across `swole`, `moq`, and `rind`, switching `sim` to SwoleSim and deleting Valgrind's pin, preload, launch padding, and `ud2` patching.
 
