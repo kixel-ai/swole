@@ -68,6 +68,16 @@ none's.
 
 `cargo swole <command>` is the same as `swole <command>`.
 
+## Test
+
+`swole test` builds Cargo tests with Clippy and denies warnings by default. It sets
+`profile.dev.debug` and `profile.test.debug` to line tables for panic backtraces and sets
+`profile.dev.build-override.debug` to false. The test profile inherits that build override
+unless it defines its own. Swole's defaults take precedence over `Cargo.toml` and Cargo config
+files. Explicit Cargo `--config` and `CARGO_PROFILE_*` overrides take precedence over swole's
+defaults, including `profile.dev.debug` inherited by the test profile. Release and custom
+profiles keep their configured settings.
+
 ## What it counts
 
 `swole sim` counts, in a Cargo workspace, its benchmark targets, written with [swole](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md)
