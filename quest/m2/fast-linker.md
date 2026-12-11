@@ -19,6 +19,8 @@ When it stabilizes:
 - A linker counts as configured when any of these names one: `target.<triple>.linker` or `target.'cfg(..)'.linker` in the merged config, `CARGO_TARGET_<TRIPLE>_LINKER`, or the resolved rustflags (read after normalizing `-C <opt>`, `-C<opt>`, `--codegen <opt>`, and `--codegen=<opt>`) holding `linker=`, `linker-features=`, `link-arg=-fuse-ld=`, `link-arg=--ld-path=`, or `link-args=` containing `-fuse-ld=` or `--ld-path=`. `probe` already reports the flags Cargo resolves, two-token forms such as `["-C", "link-arg=-fuse-ld=mold"]` included, and its build script can also dump `RUSTC_LINKER`, the linker Cargo resolved from `target.<triple>.linker`, `target.'cfg(..)'.linker`, and `CARGO_TARGET_<TRIPLE>_LINKER`, so no linker-key merge is written.
 - Keep the flags identical across `quick`, `sim`, `bench`, and `swole test`, and verify `sim` repeatability on any target where the linker changes: a different linker moves ELF section and PLT/GOT layout.
 
+Decided 2026-12-10 (maintainer, `/quest-plan`): ✅ move from `m0` to `m2` so the upstream `-Clinker-features` stabilization wait stops blocking `m0` closure and `m1` audits (rejected: deleting; keeping in `m0`).
+
 ## Waiting
 
 - rust-lang/rust: stabilize `-Clinker-features`; check that `rustc -Clinker-features=+lld -o /dev/null x.rs` on the pinned toolchain stops printing `is unstable`

@@ -2,4 +2,4 @@
 
 ## Goal
 
-The work under way now: the three modes, their counters, the first publish to crates.io, fixes to anything a consumer (`moq` and `rind` first) already depends on, and shipping [swole test](/quest/m0/test/README.md) as the immediate Rust test-cache bridge ahead of `vango` (without blocking the `0.1.0` publish).
+The work under way now: fixes and counters active consumers (`moq` and `rind` first) depend on, shipping [swole test](/quest/m0/test/README.md) as the immediate Rust test-cache bridge ahead of `vango`, retiring CodSpeed compatibility, closing out `swole inspect --native` docs, and cutting local and CI build/test CPU.
