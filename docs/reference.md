@@ -78,6 +78,14 @@ its required features enabled. Explicit target selectors after `--` replace the 
 Benchmark targets run only with `--bench <name>` or `--benches`. The default runs an example
 only if it declares `test = true`.
 
+The default build denies warnings. It sets
+`profile.dev.debug` and `profile.test.debug` to line tables for panic backtraces and sets
+`profile.dev.build-override.debug` to false. The test profile inherits that build override
+unless it defines its own. Swole's defaults take precedence over `Cargo.toml` and Cargo config
+files. Explicit Cargo `--config` and `CARGO_PROFILE_*` overrides take precedence over swole's
+defaults, including `profile.dev.debug` inherited by the test profile. Release and custom
+profiles keep their configured settings.
+
 ## What it counts
 
 `swole sim` counts, in a Cargo workspace, its benchmark targets, written with [swole](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md)
@@ -651,6 +659,16 @@ benchmark's groups as `noise`, by measure: the `absolute` spread, the `mean_leas
 `mean_most` of the counts that had it, and their `pairs`.
 `bench` judges its timing by [floors of its own](#timing-floors), and a `sim` compare learns no
 floors.
+
+## Test dispatch
+
+By default, `swole test` starts batches from newly compiled or relinked binaries before
+batches from untouched binaries. Within each group the most recently written binaries go
+first. `--shuffle <seed>` randomizes dispatch order.
+
+After a failed batch, swole stops starting new batches and reports how many it skipped.
+Dispatched batches finish, including resuming after a crash or timeout, and their passing
+results can still populate the test cache. Use `--no-fail-fast` to run every batch.
 
 ## Quick
 

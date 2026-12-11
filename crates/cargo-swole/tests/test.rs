@@ -233,11 +233,122 @@ fn alive(pid: &str) -> bool {
 }
 
 #[test]
+fn runs_the_relinked_test_first_and_stops_dispatching_after_it_fails() {
+	let dir = fixture("swole-test-fail-fast", "");
+	let run = |flags: &[&str], fail_it: bool| {
+		let mut args = vec!["--no-clippy", "--jobs", "1"];
+		args.extend(flags);
+		args.extend(["--", "--test", "it", "--test", "new"]);
+		let mut command = swole(&dir, &args);
+		if fail_it {
+			command.env("FX_FAIL_OLD", "1");
+		}
+		let out = command.output().unwrap();
+		(out.status.success(), text(&out))
+	};
+	std::fs::write(
+		dir.join("tests/it.rs"),
+		"#[test]\nfn old() { assert!(std::env::var_os(\"FX_FAIL_OLD\").is_none()); }\n",
+	)
+	.unwrap();
+	let new = dir.join("tests/new.rs");
+	std::fs::write(&new, "#[test]\nfn recent() {}\n").unwrap();
+	let (passed, report) = run(&[], false);
+	assert!(passed && report.contains("2 passed"), "{report}");
+
+	std::fs::write(&new, "#[test]\nfn recent() { panic!(\"broken edit\"); }\n").unwrap();
+	for relinked in [true, false] {
+		let (passed, report) = run(&[], true);
+		assert_eq!(report.contains("Compiling fx"), relinked, "{report}");
+		assert!(!passed && report.contains("skipped 1 batch"), "{report}");
+		assert!(
+			report.contains("fx::new recent:") && !report.contains("fx::it old:"),
+			"{report}"
+		);
+	}
+	let (passed, report) = run(&["--no-fail-fast"], true);
+	assert!(
+		!passed && report.contains("2 failed") && !report.contains("skipped 1 batch"),
+		"{report}"
+	);
+	assert!(
+		report.contains("fx::new recent:") && report.contains("fx::it old:"),
+		"{report}"
+	);
+}
+
+#[test]
+fn tests_keep_panic_lines_with_small_debug_info_and_honor_explicit_profiles() {
+	let dir = scratch("swole-test-profiles");
+	let manifest = "[package]\nname = 'fx_profile'\nversion = '0.1.0'\nedition = '2024'\n[workspace]\n";
+	let lib = dir.join("src/lib.rs");
+	std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+	let run = |i, settings, env: &[(&str, &str)], cargo: &[&str], debug: Option<&str>, checks_build_script| {
+		std::fs::write(dir.join("Cargo.toml"), format!("{manifest}{settings}")).unwrap();
+		// Make Cargo print a rustc invocation for this case, even when the profile stays the same.
+		std::fs::write(&lib, format!("#[test]\nfn broken() {{ panic!(\"broken {i}\"); }}\n")).unwrap();
+		if checks_build_script {
+			std::fs::write(dir.join("build.rs"), format!("fn main() {{ /* {i} */ }}\n")).unwrap();
+		}
+		let mut args = vec!["--no-clippy", "--", "-vv"];
+		args.extend(cargo);
+		let out = swole(&dir, &args)
+			.env("RUST_BACKTRACE", "1")
+			.env_remove("CARGO_PROFILE_DEV_DEBUG")
+			.env_remove("CARGO_PROFILE_TEST_DEBUG")
+			.env_remove("CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG")
+			.env_remove("CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG")
+			.envs(env.iter().copied())
+			.output()
+			.unwrap();
+		let report = text(&out);
+		let rustc = |name| {
+			report
+				.lines()
+				.find(|line| line.contains("Running `") && line.contains(name))
+				.unwrap_or_else(|| panic!("no compiler invocation for {name}:\n{report}"))
+		};
+		let flags = rustc("--crate-name fx_profile");
+		assert!(!out.status.success() && report.contains("src/lib.rs:2:"), "{report}");
+		assert_eq!(flags.contains("-C debuginfo="), debug.is_some(), "{flags}");
+		if let Some(debug) = debug {
+			assert!(flags.contains(debug), "{flags}");
+			assert!(
+				report
+					.lines()
+					.any(|line| { line.trim_start().starts_with("at ") && line.contains("src/lib.rs:2:") }),
+				"{report}"
+			);
+		}
+		if checks_build_script {
+			let flags = rustc("--crate-name build_script_build");
+			assert!(!flags.contains("-C debuginfo="), "{flags}");
+		}
+	};
+	let tables = Some("-C debuginfo=line-tables-only");
+	let full = Some("-C debuginfo=2");
+	run(0, "", &[], &[], tables, true);
+	run(
+		1,
+		"[profile.dev]\ndebug = true\n[profile.dev.build-override]\ndebug = true\n",
+		&[],
+		&[],
+		tables,
+		true,
+	);
+	run(2, "", &[("CARGO_PROFILE_DEV_DEBUG", "true")], &[], full, false);
+	run(3, "", &[("CARGO_PROFILE_TEST_DEBUG", "true")], &[], full, false);
+	run(4, "", &[], &["--config", "profile.dev.debug=true"], full, false);
+	run(5, "", &[], &["--release"], None, false);
+	run(6, "", &[], &["--profile=release"], None, false);
+}
+
+#[test]
 fn names_each_broken_test_and_runs_the_rest() {
 	let dir = fixture("swole-test-broken", "");
 	let pids = dir.join("pids");
 	// One batch a binary, so the leaking pair shares a process.
-	let out = swole(&dir, &["--timeout", "2s", "--jobs", "1"])
+	let out = swole(&dir, &["--timeout", "2s", "--jobs", "1", "--no-fail-fast"])
 		.env("FX_PIDS", &pids)
 		.env("FX_ABORT", "1")
 		.env("FX_FAIL", "1")
@@ -651,7 +762,16 @@ fn runs_each_binary_through_cross_with_init() {
 	// Two batches, so d_dirties and e_needs_clean never share a process.
 	let out = swole(
 		&dir,
-		&["--cross", "--no-clippy", "--jobs", "2", "--", "--target", &host],
+		&[
+			"--cross",
+			"--no-clippy",
+			"--no-fail-fast",
+			"--jobs",
+			"2",
+			"--",
+			"--target",
+			&host,
+		],
 	)
 	.env("PATH", path)
 	.env("FX_LOG", &log)
@@ -1604,7 +1724,7 @@ mod cached {
 		// A Nix shell entered in each checkout links its binaries with that checkout's `$out/lib`.
 		let shell = std::env::var("out").map(|out| format!("{out}/lib"));
 		let run_jobs = |dir: &Path, jobs: &str, args: &[&str]| {
-			let mut flags = vec!["--no-clippy", "--jobs", jobs];
+			let mut flags = vec!["--no-clippy", "--no-fail-fast", "--jobs", jobs];
 			flags.extend(args);
 			flags.push("cached::");
 			let mut linked = vec![format!("-rpath {}/outputs/out/lib", dir.display())];
@@ -1902,6 +2022,40 @@ name = "gated"
 	}
 
 	#[test]
+	fn caches_a_dispatched_pass_beside_a_failed_batch() {
+		let dir = root_fixture("swole-test-fail-fast-cache", false);
+		let cache = dir.join("target/swole-cache");
+		std::fs::create_dir(dir.join("tests")).unwrap();
+		let pass = dir.join("tests/pass.rs");
+		std::fs::write(&pass, "#[test] fn passing_batch() {}\n").unwrap();
+		std::fs::write(
+			dir.join("tests/fail.rs"),
+			"#[test] fn failing_batch() { panic!(\"batch failure\"); }\n",
+		)
+		.unwrap();
+		std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+		let run = |filter: &str| packages_run(&dir, &cache, &["--no-clippy", "--jobs", "2", filter], &[]);
+		let (passed, report) = run("passing_batch");
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(passed, "{report}");
+
+		// The rebuilt pass has the first queue slot, so it is dispatched by the time the
+		// untouched failure returns. The previous pass cannot supply this binary's result.
+		std::fs::write(&pass, "#[test] fn passing_batch() { std::hint::black_box(27); }\n").unwrap();
+		let (passed, report) = run("_batch");
+		assert!(
+			!passed && report.contains("1 passed, 1 failed") && !report.contains("passed before"),
+			"{report}"
+		);
+		let (passed, report) = run("passing_batch");
+		assert!(passed && report.contains(SKIPPED), "{report}");
+	}
+
+	#[test]
 	fn records_and_replays_builds_in_custom_target_directories() {
 		let scratch = scratch("swole-test-custom-target");
 		let outside = scratch.join("outside");
@@ -2029,6 +2183,23 @@ fn reads_schema() {
 		let (passed, report) = run(
 			&other,
 			&["--no-clippy", "--allow-warnings", "--", "--features", "app/extra"],
+		);
+		assert!(passed && !report.contains(SKIPPED), "{report}");
+
+		for name in ["CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG"] {
+			let (passed, report) =
+				packages_run(&other, &cache, &["--no-clippy", "--allow-warnings"], &[(name, "true")]);
+			assert!(passed && !report.contains(SKIPPED), "{report}");
+		}
+		let (passed, report) = run(
+			&other,
+			&[
+				"--no-clippy",
+				"--allow-warnings",
+				"--",
+				"--config",
+				"profile.dev.debug=true",
+			],
 		);
 		assert!(passed && !report.contains(SKIPPED), "{report}");
 	}
