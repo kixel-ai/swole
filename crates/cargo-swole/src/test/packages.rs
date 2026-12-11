@@ -29,7 +29,7 @@ use crate::inputs::{Artifact, ArtifactDirs, build_script_output};
 use crate::task_cache::{Input, Key};
 
 /// Names the scheme the keys and results below follow; a change to any of them changes it.
-pub(super) const SCHEMA: &str = "swole-test-pkg-v2";
+pub(super) const SCHEMA: &str = "swole-test-pkg-v3";
 
 /// What the workspace's task is named, among packages' manifest paths.
 const WORKSPACE: &str = "workspace";

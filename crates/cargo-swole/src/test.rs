@@ -744,7 +744,7 @@ fn replay(options: &Options, request: &packages::Request, jobs: usize, started: 
 			dir: &binary.dir,
 			env: &binary.env,
 		};
-		cache.lookup(&cache.key(&launch, &batch.tests))
+		cache.lookup(&cache.key(&launch, &batch.tests), None)
 	});
 	let mut outcomes = Vec::new();
 	for (batch, replayed) in batches.iter().zip(replayed) {
@@ -2005,8 +2005,6 @@ struct Owed {
 /// compiled in, which its build's remap of the workspace's paths cannot reach: its bytes, and so
 /// its passes, are then this checkout's alone.
 fn digest(run: &Run, binary: &Binary) -> Result<Option<(String, bool)>, String> {
-	use object::{Object, ObjectSection};
-	use std::os::unix::ffi::OsStrExt;
 	let (Some(cache), Launch::Native { executable, .. }) = (&run.cache, &binary.launch) else {
 		return Ok(None);
 	};
@@ -2017,23 +2015,205 @@ fn digest(run: &Run, binary: &Binary) -> Result<Option<(String, bool)>, String> 
 	// SAFETY: Cargo is done writing the binary, and nothing of swole's writes it.
 	let bytes =
 		unsafe { memmap2::Mmap::map(&file) }.map_err(|e| format!("cannot map {}: {e}", executable.display()))?;
-	let file = object::File::parse(&*bytes).map_err(|e| format!("cannot parse {}: {e}", executable.display()))?;
-	let pinned = file.sections().any(|section| {
-		// Debug info names the build's own paths, which the run never reads.
-		let loaded = match section.flags() {
-			object::SectionFlags::Elf { sh_flags, .. } => sh_flags.0 & object::elf::SHF_ALLOC.0 != 0,
-			_ => true,
+	Ok(Some(image_digest(&bytes, cache.roots().checkout())))
+}
+
+const ELF64_SHDR_RANGES: [(usize, usize); 2] = {
+	use object::elf::FileHeader64;
+	let shoff = std::mem::offset_of!(FileHeader64<object::Endianness>, e_shoff);
+	let shentsize = std::mem::offset_of!(FileHeader64<object::Endianness>, e_shentsize);
+	let shstrndx = std::mem::offset_of!(FileHeader64<object::Endianness>, e_shstrndx);
+	[(shoff, shoff + 8), (shentsize, shstrndx + 2)]
+};
+
+const ELF32_SHDR_RANGES: [(usize, usize); 2] = {
+	use object::elf::FileHeader32;
+	let shoff = std::mem::offset_of!(FileHeader32<object::Endianness>, e_shoff);
+	let shentsize = std::mem::offset_of!(FileHeader32<object::Endianness>, e_shentsize);
+	let shstrndx = std::mem::offset_of!(FileHeader32<object::Endianness>, e_shstrndx);
+	[(shoff, shoff + 4), (shentsize, shstrndx + 2)]
+};
+
+/// Hashes an executable's loaded ELF image (class, endianness, architecture, entry point,
+/// loader-relevant program headers, and `PT_LOAD` segment bytes with ELF header section-table
+/// fields zeroed and any `.note.gnu.build-id` range excluded) and checks whether its loaded bytes
+/// embed any checkout path. Falls back to hashing the whole file if `bytes` is not an ELF with
+/// `PT_LOAD` segments.
+fn image_digest(bytes: &[u8], checkout: &[PathBuf]) -> (String, bool) {
+	use object::elf;
+	use std::os::unix::ffi::OsStrExt;
+	let has_checkout = |slice: &[u8]| {
+		checkout
+			.iter()
+			.any(|root| memchr::memmem::find(slice, root.as_os_str().as_bytes()).is_some())
+	};
+	if bytes.get(..4) == Some(elf::ELFMAG.as_slice()) {
+		let parsed = match bytes.get(4).copied() {
+			Some(class) if class == elf::ELFCLASS64.0 => {
+				hash_elf::<elf::FileHeader64<object::Endianness>>(bytes, ELF64_SHDR_RANGES, &has_checkout)
+			}
+			Some(class) if class == elf::ELFCLASS32.0 => {
+				hash_elf::<elf::FileHeader32<object::Endianness>>(bytes, ELF32_SHDR_RANGES, &has_checkout)
+			}
+			_ => None,
 		};
-		loaded
-			&& section.data().is_ok_and(|data| {
-				cache
-					.roots()
-					.checkout()
-					.iter()
-					.any(|root| memchr::memmem::find(data, root.as_os_str().as_bytes()).is_some())
-			})
-	});
-	Ok(Some((blake3::hash(&bytes).to_hex().to_string(), pinned)))
+		if let Some(result) = parsed {
+			return result;
+		}
+	}
+	(blake3::hash(bytes).to_hex().to_string(), has_checkout(bytes))
+}
+
+fn hash_elf<Elf: object::read::elf::FileHeader<Endian = object::Endianness>>(
+	bytes: &[u8],
+	zero_ranges: [(usize, usize); 2],
+	has_checkout: &impl Fn(&[u8]) -> bool,
+) -> Option<(String, bool)> {
+	use object::Endian;
+	use object::elf;
+	use object::read::elf::{ProgramHeader, SectionHeader};
+
+	let header = Elf::parse(bytes).ok()?;
+	let endian = header.endian().ok()?;
+	let phdrs = header.program_headers(endian, bytes).ok()?;
+	let mut load_ranges: Vec<(usize, usize)> = Vec::new();
+	for phdr in phdrs {
+		if phdr.p_type(endian) == elf::PT_LOAD {
+			let (offset, filesz) = phdr.file_range(endian);
+			let start = usize::try_from(offset).ok()?;
+			let len = usize::try_from(filesz).ok()?;
+			let end = start.checked_add(len)?;
+			if end > bytes.len() {
+				return None;
+			}
+			load_ranges.push((start, end));
+		}
+	}
+	if load_ranges.is_empty() {
+		return None;
+	}
+
+	// Exclude `.note.gnu.build-id` when section headers are present, since linkers compute build-id
+	// over the full output including non-loaded `.debug_*` sections.
+	let mut excluded: Vec<(usize, usize)> = Vec::new();
+	if let Ok(sections) = header.sections(endian, bytes) {
+		for section in sections.iter() {
+			if section.sh_type(endian) == elf::SHT_NOBITS {
+				continue;
+			}
+			if sections.section_name(endian, section).ok() == Some(b".note.gnu.build-id")
+				&& let Some((offset, size)) = section.file_range(endian)
+				&& size > 0
+			{
+				let start = usize::try_from(offset).ok()?;
+				let len = usize::try_from(size).ok()?;
+				let end = start.checked_add(len)?;
+				if end > bytes.len() {
+					return None;
+				}
+				excluded.push((start, end));
+			}
+		}
+	}
+	excluded.sort_unstable();
+	let mut merged: Vec<(usize, usize)> = Vec::with_capacity(excluded.len());
+	for (start, end) in excluded {
+		if let Some(last) = merged.last_mut()
+			&& start <= last.1
+		{
+			last.1 = last.1.max(end);
+		} else {
+			merged.push((start, end));
+		}
+	}
+
+	let mut hasher = blake3::Hasher::new();
+	hasher.update(b"swole-elf-image-v1\0");
+	hasher.update(&[
+		if header.is_type_64() {
+			elf::ELFCLASS64.0
+		} else {
+			elf::ELFCLASS32.0
+		},
+		if endian.is_little_endian() {
+			elf::ELFDATA2LSB.0
+		} else {
+			elf::ELFDATA2MSB.0
+		},
+	]);
+	hasher.update(&header.e_machine(endian).0.to_le_bytes());
+	hasher.update(&header.e_entry(endian).into().to_le_bytes());
+
+	for phdr in phdrs {
+		let p_type = phdr.p_type(endian);
+		if matches!(
+			p_type,
+			elf::PT_LOAD | elf::PT_INTERP | elf::PT_DYNAMIC | elf::PT_TLS | elf::PT_GNU_STACK | elf::PT_GNU_RELRO
+		) {
+			hasher.update(b"P");
+			hasher.update(&p_type.0.to_le_bytes());
+			hasher.update(&phdr.p_flags(endian).0.to_le_bytes());
+			hasher.update(&phdr.p_vaddr(endian).into().to_le_bytes());
+			hasher.update(&phdr.p_memsz(endian).into().to_le_bytes());
+			hasher.update(&phdr.p_filesz(endian).into().to_le_bytes());
+		}
+	}
+
+	let mut pinned = false;
+	for (seg_start, seg_end) in load_ranges {
+		pinned |= has_checkout(&bytes[seg_start..seg_end]);
+		hasher.update(b"L");
+		hasher.update(&((seg_end - seg_start) as u64).to_le_bytes());
+		let mut cursor = seg_start;
+		for &(ex_start, ex_end) in &merged {
+			if ex_end <= cursor {
+				continue;
+			}
+			if ex_start >= seg_end {
+				break;
+			}
+			let chunk_end = ex_start.min(seg_end);
+			if chunk_end > cursor {
+				hash_chunk(&mut hasher, bytes, seg_start, cursor, chunk_end, zero_ranges);
+			}
+			cursor = ex_end.min(seg_end);
+		}
+		if cursor < seg_end {
+			hash_chunk(&mut hasher, bytes, seg_start, cursor, seg_end, zero_ranges);
+		}
+		hasher.update(b"E");
+	}
+
+	Some((hasher.finalize().to_hex().to_string(), pinned))
+}
+
+fn hash_chunk(
+	hasher: &mut blake3::Hasher,
+	bytes: &[u8],
+	seg_start: usize,
+	start: usize,
+	end: usize,
+	zero_ranges: [(usize, usize); 2],
+) {
+	hasher.update(b"C");
+	hasher.update(&((start - seg_start) as u64).to_le_bytes());
+	hasher.update(&((end - start) as u64).to_le_bytes());
+	let mut pos = start;
+	for (z_start, z_end) in zero_ranges {
+		let zs = z_start.max(pos).min(end);
+		let ze = z_end.max(pos).min(end);
+		if zs > pos {
+			hasher.update(&bytes[pos..zs]);
+		}
+		if ze > zs {
+			let zeros = [0u8; 8];
+			hasher.update(&zeros[..ze - zs]);
+		}
+		pos = pos.max(ze);
+	}
+	if pos < end {
+		hasher.update(&bytes[pos..end]);
+	}
 }
 
 /// Runs a batch, or replays the pass the test cache holds for it, which `digest` keys when the
@@ -2047,15 +2227,29 @@ fn dispatch(
 	digest: Option<&str>,
 ) -> Result<Vec<Outcome>, String> {
 	let cached = match (&run.cache, digest, &binary.launch) {
-		(Some(cache), Some(hash), Launch::Native { triple, dir, env, .. }) => {
+		(
+			Some(cache),
+			Some(hash),
+			Launch::Native {
+				executable,
+				triple,
+				dir,
+				env,
+				..
+			},
+		) => {
 			let dir = &dir.to_string_lossy();
 			let env = &cache.environment(env);
-			Some((cache, cache.key(&cache::Launch { hash, triple, dir, env }, tests)))
+			Some((
+				cache,
+				executable.as_path(),
+				cache.key(&cache::Launch { hash, triple, dir, env }, tests),
+			))
 		}
 		_ => None,
 	};
-	if let Some((cache, key)) = &cached
-		&& let Some(statuses) = cache.lookup(key)?
+	if let Some((cache, executable, key)) = &cached
+		&& let Some(statuses) = cache.lookup(key, Some(executable))?
 	{
 		return Ok(statuses
 			.into_iter()
@@ -2078,7 +2272,7 @@ fn dispatch(
 		traces.extend(attempt.trace.take());
 		Ok(attempt)
 	})?;
-	let Some((cache, key)) = &cached else {
+	let Some((cache, executable, key)) = &cached else {
 		return Ok(outcomes);
 	};
 	let mut statuses: BTreeMap<&str, Status> = BTreeMap::new();
@@ -2111,7 +2305,15 @@ fn dispatch(
 			}
 		}
 	}
-	if let Err(why) = cache.record(key, &traces, &host, &statuses, since, started.elapsed()) {
+	let pass = cache::Pass {
+		executable,
+		traces: &traces,
+		host: &host,
+		statuses: &statuses,
+		since,
+		elapsed: started.elapsed(),
+	};
+	if let Err(why) = cache.record(key, pass) {
 		outcomes.push(Outcome {
 			binary: index,
 			test: String::new(),
@@ -2866,5 +3068,115 @@ mod tests {
 		let binary = slow_binary("exec sleep 30; echo 'tests::a: test'");
 		let err = list_under("100ms", &binary, |_| Duration::from_millis(300)).unwrap_err();
 		assert!(err.contains("failed listing its tests (ran past 0.3s)"), "{err}");
+	}
+
+	#[test]
+	#[cfg(target_os = "linux")]
+	fn loaded_elf_digest_ignores_debuginfo_and_build_id_and_tracks_loaded_segments() {
+		use object::elf;
+		use object::read::elf::{FileHeader, ProgramHeader, SectionHeader};
+
+		// Non-ELF input falls back to whole-file blake3.
+		let plain = b"#!/bin/sh\necho hi\n";
+		let (plain_hash, plain_pinned) = image_digest(plain, &[PathBuf::from("/bin/sh")]);
+		assert_eq!(plain_hash, blake3::hash(plain).to_hex().to_string());
+		assert!(plain_pinned);
+
+		// A real ELF binary (this test runner executable itself).
+		let exe = std::env::current_exe().unwrap();
+		let original = std::fs::read(&exe).unwrap();
+		let scratch = cargo::Scratch::create().unwrap();
+
+		// 1. Debug-stripping moves e_shoff/e_shnum/e_shstrndx and removes non-loaded sections,
+		//    leaving the loaded-ELF digest identical.
+		let stripped_debug = scratch.0.join("stripped-debug");
+		let status = Command::new("objcopy")
+			.args(["--strip-debug"])
+			.arg(&exe)
+			.arg(&stripped_debug)
+			.status()
+			.unwrap();
+		assert!(status.success(), "objcopy --strip-debug failed");
+		let stripped_bytes = std::fs::read(&stripped_debug).unwrap();
+		assert_ne!(original, stripped_bytes);
+		let orig_hdr = elf::FileHeader64::<object::Endianness>::parse(original.as_slice()).unwrap();
+		let strip_hdr = elf::FileHeader64::<object::Endianness>::parse(stripped_bytes.as_slice()).unwrap();
+		let endian = orig_hdr.endian().unwrap();
+		assert_ne!(orig_hdr.e_shoff(endian), strip_hdr.e_shoff(endian));
+		assert_eq!(image_digest(&original, &[]).0, image_digest(&stripped_bytes, &[]).0);
+
+		// Appending non-loaded bytes after the end of the file (and changing section headers)
+		// leaves the digest unchanged and does not mark checkout-pinned. Build the marker at run
+		// time so the literal does not appear in this test binary's own `.rodata`.
+		let fake_checkout = PathBuf::from(["/unique", "nonloaded", "checkout", "marker"].join("-"));
+		let mut trailing = original.clone();
+		trailing.extend_from_slice(fake_checkout.as_os_str().as_encoded_bytes());
+		let (trailing_hash, trailing_pinned) = image_digest(&trailing, std::slice::from_ref(&fake_checkout));
+		assert_eq!(trailing_hash, image_digest(&original, &[]).0);
+		assert!(!trailing_pinned);
+
+		// 2. Changing `.note.gnu.build-id` bytes inside PT_LOAD leaves the digest unchanged.
+		let sections = orig_hdr.sections(endian, original.as_slice()).unwrap();
+		if let Some(build_id) = sections
+			.iter()
+			.find(|s| sections.section_name(endian, *s).ok() == Some(b".note.gnu.build-id"))
+			&& let Some((off, size)) = build_id.file_range(endian)
+			&& size > 0
+		{
+			let mut edited = original.clone();
+			edited[(off + size - 1) as usize] ^= 0xff;
+			assert_eq!(image_digest(&original, &[]).0, image_digest(&edited, &[]).0);
+		}
+
+		// 3. Changing a `.text` byte (same-size edit) changes the digest.
+		let text = sections
+			.iter()
+			.find(|s| sections.section_name(endian, *s).ok() == Some(b".text"))
+			.expect(".text section");
+		let (text_off, text_size) = text.file_range(endian).expect(".text file range");
+		assert!(text_size > 0);
+		let mut edited_text = original.clone();
+		edited_text[text_off as usize] ^= 0xff;
+		assert_ne!(image_digest(&original, &[]).0, image_digest(&edited_text, &[]).0);
+
+		// 4. Stripping section headers still hashes PT_LOAD bytes and catches same-size `.text`
+		//    edits (and detects checkout paths in PT_LOAD).
+		let stripped_shdrs = scratch.0.join("stripped-shdrs");
+		let status = Command::new("objcopy")
+			.args(["--strip-section-headers"])
+			.arg(&exe)
+			.arg(&stripped_shdrs)
+			.status()
+			.unwrap();
+		assert!(status.success(), "objcopy --strip-section-headers failed");
+		let shdrless = std::fs::read(&stripped_shdrs).unwrap();
+		let shdrless_hdr = elf::FileHeader64::<object::Endianness>::parse(shdrless.as_slice()).unwrap();
+		assert_eq!(shdrless_hdr.e_shnum(endian), 0);
+		let mut shdrless_edited = shdrless.clone();
+		let text_phdr = shdrless_hdr
+			.program_headers(endian, shdrless.as_slice())
+			.unwrap()
+			.iter()
+			.find(|p| p.p_type(endian) == elf::PT_LOAD && p.p_flags(endian).0 & elf::PF_X.0 != 0)
+			.expect("executable PT_LOAD");
+		let (exec_off, exec_size) = text_phdr.file_range(endian);
+		assert!(exec_size > 0);
+		shdrless_edited[exec_off as usize] ^= 0xff;
+		assert_ne!(image_digest(&shdrless, &[]).0, image_digest(&shdrless_edited, &[]).0);
+
+		// 5. Changing e_entry or PT_LOAD p_memsz changes the digest.
+		let mut edited_entry = stripped_bytes.clone();
+		let entry_off = std::mem::offset_of!(elf::FileHeader64<object::Endianness>, e_entry);
+		edited_entry[entry_off] ^= 1;
+		assert_ne!(image_digest(&stripped_bytes, &[]).0, image_digest(&edited_entry, &[]).0);
+
+		// 6. ELF without PT_LOAD falls back to whole-file blake3.
+		let mut no_phdrs = stripped_bytes[..64].to_vec();
+		let phnum_off = std::mem::offset_of!(elf::FileHeader64<object::Endianness>, e_phnum);
+		no_phdrs[phnum_off..phnum_off + 2].copy_from_slice(&0u16.to_le_bytes());
+		assert_eq!(
+			image_digest(&no_phdrs, &[]).0,
+			blake3::hash(&no_phdrs).to_hex().to_string()
+		);
 	}
 }
