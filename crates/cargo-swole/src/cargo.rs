@@ -22,6 +22,11 @@ use serde_json::Value;
 use crate::fingerprint::HostFlags;
 use crate::{Job, inputs};
 
+#[cfg(unix)]
+mod test_targets;
+#[cfg(unix)]
+pub(crate) use test_targets::default_test_targets;
+
 /// The cfg CodSpeed's compatibility crates take to run each benchmark once around its hooks.
 const CFG: &str = "--cfg=codspeed";
 
@@ -733,14 +738,20 @@ pub(crate) fn library_path() -> &'static str {
 
 /// Cargo's workspace metadata without resolving dependencies.
 pub(crate) fn workspace_metadata(dir: &Path, args: &[String]) -> Result<Value, String> {
-	let out = workspace(dir, args, &["metadata", "--format-version", "1", "--no-deps"])?;
+	let mut command = vec!["metadata", "--format-version", "1", "--no-deps"];
+	command.extend(reach(args));
+	let out = workspace(dir, args, &command)?;
 	serde_json::from_slice(&out).map_err(|e| format!("cargo metadata printed something not JSON: {e}"))
 }
 
 /// The workspace and target directory selected by the Cargo build request.
-#[cfg(unix)]
+#[cfg(all(unix, any(test, all(target_os = "linux", target_arch = "x86_64"))))]
 pub(crate) fn workspace_layout(dir: &Path, args: &[String]) -> Result<(PathBuf, PathBuf), String> {
-	let metadata = workspace_metadata(dir, args)?;
+	metadata_layout(dir, args, &workspace_metadata(dir, args)?)
+}
+
+#[cfg(unix)]
+pub(crate) fn metadata_layout(dir: &Path, args: &[String], metadata: &Value) -> Result<(PathBuf, PathBuf), String> {
 	let path = |name: &str| {
 		metadata[name]
 			.as_str()
@@ -755,6 +766,23 @@ pub(crate) fn workspace_layout(dir: &Path, args: &[String]) -> Result<(PathBuf, 
 		None => path("target_directory")?,
 	};
 	Ok((path("workspace_root")?, target))
+}
+
+/// The caller's explicit target selection leaves Cargo's other targets out.
+#[cfg(unix)]
+pub(crate) fn test_target_flag(arg: &str) -> bool {
+	matches!(
+		arg.split('=').next().unwrap_or(arg),
+		"--lib"
+			| "--bin" | "--bins"
+			| "--test"
+			| "--tests"
+			| "--bench"
+			| "--benches"
+			| "--example"
+			| "--examples"
+			| "--all-targets"
+	)
 }
 
 /// Whether the default linker can be attested by the shared sim index.
