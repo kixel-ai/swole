@@ -1831,12 +1831,8 @@ struct Config {
 	cli: Vec<Source>,
 }
 
-/// Reads the configuration Cargo has for a build of `args` in `dir`: every config file it reads
-/// from Cargo's home and from `dir` up, following each file's `include`s, and each `--config`.
-fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result<Config, String> {
-	let dir = dir
-		.canonicalize()
-		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+/// Reads Cargo's explicit `--config` overrides, including files and their includes.
+fn cli_config(dir: &Path, args: &[String]) -> Result<Vec<Source>, String> {
 	let mut cli = Vec::new();
 	let mut args = args.iter();
 	while let Some(arg) = args.next() {
@@ -1859,9 +1855,19 @@ fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result
 			let table: toml::Table = config
 				.parse()
 				.map_err(|e| format!("cannot parse --config {config}: {e}"))?;
-			add_table(table, &dir, format!("--config {config}"), &mut cli, &mut Vec::new())?;
+			add_table(table, dir, format!("--config {config}"), &mut cli, &mut Vec::new())?;
 		}
 	}
+	Ok(cli)
+}
+
+/// Reads the configuration Cargo has for a build of `args` in `dir`: every config file it reads
+/// from Cargo's home and from `dir` up, following each file's `include`s, and each `--config`.
+fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result<Config, String> {
+	let dir = dir
+		.canonicalize()
+		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+	let cli = cli_config(&dir, args)?;
 	// As Cargo finds its home: an empty CARGO_HOME is unset, a relative one is from `dir`, since
 	// Cargo runs there, and without HOME it is the account's.
 	let home = env
@@ -2067,6 +2073,56 @@ pub(crate) fn configured_cli(dir: &Path, args: &[String], setting: Setting) -> R
 				.is_some_and(|build| build.get("target").is_some()),
 		})
 		.map(|source| source.name.clone()))
+}
+
+/// Supplies line tables for test backtraces while keeping build dependencies debugless.
+#[cfg(unix)]
+pub(crate) fn test_profile_defaults(dir: &Path, args: &mut Vec<String>) -> Result<(), String> {
+	let mut cargo_args = args.iter().take_while(|arg| *arg != "--");
+	while let Some(arg) = cargo_args.next() {
+		let profile = match arg.as_str() {
+			"--release" | "-r" => return Ok(()),
+			"--profile" => cargo_args.next().map(String::as_str),
+			"--config" => {
+				cargo_args.next();
+				continue;
+			}
+			_ => arg.strip_prefix("--profile="),
+		};
+		if profile.is_some_and(|name| !matches!(name, "dev" | "test")) {
+			return Ok(());
+		}
+	}
+	let cli = cli_config(dir, args)?;
+	let sets = |path: &[&str], env: &str| {
+		std::env::var_os(env).is_some()
+			|| cli.iter().any(|source| {
+				let mut value = source.table.get(path[0]);
+				for key in &path[1..] {
+					value = value.and_then(|value| value.get(key));
+				}
+				value.is_some()
+			})
+	};
+	let dev = sets(&["profile", "dev", "debug"], "CARGO_PROFILE_DEV_DEBUG");
+	let test = sets(&["profile", "test", "debug"], "CARGO_PROFILE_TEST_DEBUG");
+	let build = sets(
+		&["profile", "dev", "build-override", "debug"],
+		"CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG",
+	) || sets(
+		&["profile", "test", "build-override", "debug"],
+		"CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG",
+	);
+	for (explicit, default) in [
+		(dev, r#"profile.dev.debug="line-tables-only""#),
+		(dev || test, r#"profile.test.debug="line-tables-only""#),
+		(build, "profile.dev.build-override.debug=false"),
+	] {
+		if !explicit {
+			args.extend(["--config".to_owned(), default.to_owned()]);
+		}
+	}
+	Ok(())
 }
 
 /// Whether the config file Cargo reads from `dir` that decides `triple`'s runner sets it as a
