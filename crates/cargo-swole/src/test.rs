@@ -43,6 +43,9 @@ others reruns alone, to tell a test that broke from one an earlier test's state 
 filters, runs only the tests whose names contain one. Cargo's configured target runner runs
 each binary.
 
+Dev and test builds default to line tables for panic backtraces and no debug info for build
+dependencies. Cargo --config and CARGO_PROFILE_* overrides take precedence.
+
 Native Linux batches get private loopback and IPC, a fresh writable TMPDIR and Cargo's test
 environment with ambient variables removed, but for RUST_BACKTRACE and RUST_LOG. Private mounts
 and Landlock restrict file changes to TMPDIR. Dynamically linked GNU x86_64 and aarch64 Linux
@@ -411,7 +414,10 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		println!("{USAGE}");
 		return Ok(());
 	}
-	let options = Options::parse(args)?;
+	let mut options = Options::parse(args)?;
+	// Key the injected Cargo flags alongside the caller's flags, including on a pre-build hit.
+	let dir = std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
+	cargo::test_profile_defaults(&dir, &mut options.cargo)?;
 	let started = Instant::now();
 	let jobs = match options.jobs {
 		Some(jobs) => jobs,
