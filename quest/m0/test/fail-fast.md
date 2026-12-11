@@ -10,7 +10,7 @@ Non-goals: killing already-running batch process groups on first failure; skippi
 
 Decided 2026-12-08 (maintainer, `/quest-plan`):
 
-- ✅ Goal: add fresh-first batch scheduling and fail-fast in `swole test`, alongside loaded-ELF binary hashing in [elf-digest](/quest/m0/test/elf-digest.md) (rejected: loaded-ELF hashing only; fresh-first/fail-fast only; drop).
+- ✅ Goal: add fresh-first batch scheduling and fail-fast in `swole test`, alongside loaded-ELF binary hashing (`elf-digest`) (rejected: loaded-ELF hashing only; fresh-first/fail-fast only; drop).
 - ✅ Fail-fast default: default `swole test` to fail-fast at batch dispatch (matching `cargo nextest` and reclaiming CPU on broken local edits) and add `--no-fail-fast` to run all batches (rejected: running all batches by default with opt-in `--fail-fast`).
 - ✅ In-flight batches: on the first `Verdict::Failed`, stop taking new batches from the queue and let already-running batches finish so passing results still populate local and `mbx-cache` caches without cancellation races (rejected: killing in-flight batch process groups immediately).
 - ✅ Milestone: place in `quest/m0/test/` so default CLI behavior settles before epic wrap-up and consumer adoption (rejected: placing outside `quest/m0/test/`).
@@ -31,7 +31,3 @@ Implementation guidance:
   - In-flight caching: a passing batch already running beside a failing batch still completes and caches its pass.
   - Existing in-batch crash/timeout resumption tests continue to pass on the default path; update the full-suite multi-binary assertion in `crates/cargo-swole/tests/test.rs:267` to pass `--no-fail-fast` so it continues asserting that separate integration and custom-harness binaries run beside a failing library binary.
   - `--shuffle` continues to randomize batch dispatch order.
-
-## Related
-
-- [Hash loaded ELF segments instead of debuginfo for swole test binary digests](/quest/m0/test/elf-digest.md)
