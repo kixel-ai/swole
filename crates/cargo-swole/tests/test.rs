@@ -559,6 +559,125 @@ fn lints_before_testing() {
 }
 
 #[test]
+fn targets_build_and_lint_benches_and_examples_without_running_benches() {
+	let dir = scratch("swole-test-targets");
+	let write = |path: &str, text: &str| {
+		let path = dir.join(path);
+		std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+		std::fs::write(path, text).unwrap();
+	};
+	write(
+		"Cargo.toml",
+		r#"
+[workspace]
+members = ["app", "extension"]
+resolver = "3"
+"#,
+	);
+	write(
+		"app/Cargo.toml",
+		r#"
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+[features]
+gated = []
+[[bench]]
+name = "custom"
+harness = false
+[[bench]]
+name = "gated"
+required-features = ["gated"]
+[[example]]
+name = "demo"
+harness = false
+[[example]]
+name = "documented"
+test = true
+"#,
+	);
+	write(
+		"extension/Cargo.toml",
+		r#"
+[package]
+name = "extension"
+version = "0.1.0"
+edition = "2024"
+[lib]
+crate-type = ["cdylib"]
+test = false
+[features]
+gated = []
+[[bench]]
+name = "gated"
+required-features = ["gated"]
+"#,
+	);
+	write(
+		"extension/src/lib.rs",
+		"#[cfg(test)] compile_error!(\"linked extension as a test\");",
+	);
+	write("app/src/lib.rs", "#[test] fn library() {}");
+	write("app/tests/integration.rs", "#[test] fn integration() {}");
+	write("app/benches/custom.rs", "fn main() { panic!(\"custom bench ran\"); }");
+	write(
+		"app/benches/libtest.rs",
+		"#[test] fn runnable() { panic!(\"libtest bench ran\"); }",
+	);
+	write("app/benches/gated.rs", "compile_error!(\"gated bench was compiled\");");
+	write("extension/benches/gated.rs", "");
+	write("app/examples/demo.rs", "fn main() { panic!(\"example ran\"); }");
+	write("app/examples/documented.rs", "#[test] fn documented() {}");
+	let run = |args: &[&str]| {
+		let out = swole(&dir, args).output().unwrap();
+		(out.status.success(), text(&out))
+	};
+	let (ok, report) = run(&[]);
+	assert!(ok && report.contains("3 passed"), "{report}");
+	let (ok, report) = run(&["--", "--offline", "--features", "app/gated"]);
+	assert!(ok && report.contains("3 passed"), "{report}");
+	let (ok, report) = run(&["--", "--all-features"]);
+	assert!(!ok && report.contains("gated bench was compiled"), "{report}");
+	let (ok, report) = run(&["--", "-papp", "--features=gated"]);
+	assert!(!ok && report.contains("gated bench was compiled"), "{report}");
+	let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+	write("Cargo.toml", &format!("{manifest}default-members = [\"app\"]\n"));
+	let (ok, report) = run(&["--", "--all"]);
+	assert!(ok && report.contains("3 passed"), "{report}");
+	write("Cargo.toml", &manifest);
+	for (selector, expected) in [
+		(&["--", "--bench", "libtest"][..], "libtest bench ran"),
+		(&["--", "-p", "app", "--benches"][..], "custom bench ran"),
+		(&["--", "--example", "demo"][..], "example ran"),
+	] {
+		let (ok, report) = run(selector);
+		assert!(!ok && report.contains(expected), "{report}");
+	}
+	write(
+		"app/benches/custom.rs",
+		"fn main() {}\npub fn lint() -> i32 { return 1; }",
+	);
+	let (ok, report) = run(&[]);
+	assert!(!ok && report.contains("needless_return"), "{report}");
+	write("app/benches/custom.rs", "fn main() {}");
+	write(
+		"app/examples/demo.rs",
+		"fn main() {}\npub fn lint() -> i32 { return 1; }",
+	);
+	let (ok, report) = run(&[]);
+	assert!(!ok && report.contains("needless_return"), "{report}");
+	for (selector, passed) in [
+		(&["--", "-p", "app", "--lib"][..], "1 passed"),
+		(&["--", "--tests"][..], "3 passed"),
+		(&["--", "--test", "integration"][..], "1 passed"),
+	] {
+		let (ok, report) = run(selector);
+		assert!(ok && report.contains(passed), "{report}");
+	}
+}
+
+#[test]
 fn chains_the_configured_runner_and_signals_through_it() {
 	let dir = fixture("swole-test-runner", "");
 	let logs = dir.join("runner-logs");
@@ -1810,6 +1929,106 @@ mod embeds {
 	}
 
 	const SKIPPED: &str = "so Cargo did not run";
+
+	#[test]
+	fn target_sources_invalidate_a_cached_build() {
+		let dir = root_fixture("swole-test-cache-target-sources", false);
+		let bench = dir.join("benches/b.rs");
+		let example = dir.join("examples/e.rs");
+		for (path, source) in [(&bench, ""), (&example, "fn main() {}")] {
+			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+			std::fs::write(path, source).unwrap();
+		}
+		let run = || packages_run(&dir, &dir.join("cache"), &["--no-clippy"], &[]);
+		let (passed, report) = run();
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(passed, "{report}");
+		let (passed, report) = run();
+		assert!(passed && report.contains(SKIPPED), "{report}");
+		for (path, source) in [(&bench, ""), (&example, "fn main() {}")] {
+			std::fs::write(path, "compile_error!(\"edited a lint-only target\");").unwrap();
+			let (passed, report) = run();
+			assert!(!passed && report.contains("edited a lint-only target"), "{report}");
+			std::fs::write(path, source).unwrap();
+		}
+	}
+
+	#[test]
+	fn a_reverted_target_plan_cannot_replay_packages_from_the_other_plan() {
+		let dir = root_fixture("swole-test-cache-reverted-plan", false);
+		let root = dir.join("Cargo.toml");
+		let manifest = std::fs::read_to_string(&root).unwrap();
+		std::fs::write(
+			root,
+			format!("{manifest}members = [\"extension\"]\nresolver = \"3\"\n[features]\ngated = []\n[[bench]]\nname = \"gated\"\nrequired-features = [\"gated\"]\n"),
+		).unwrap();
+		let extension = r#"
+[package]
+name = "extension"
+version = "0.1.0"
+edition = "2024"
+[lib]
+crate-type = ["cdylib"]
+test = false
+[features]
+gated = []
+[[bench]]
+name = "gated"
+"#;
+		for subdir in ["benches", "extension/benches", "extension/src"] {
+			std::fs::create_dir_all(dir.join(subdir)).unwrap();
+		}
+		let extension_manifest = dir.join("extension/Cargo.toml");
+		std::fs::write(&extension_manifest, extension).unwrap();
+		std::fs::write(
+			dir.join("extension/src/lib.rs"),
+			"#[cfg(test)] compile_error!(\"built extension test\");",
+		)
+		.unwrap();
+		std::fs::write(dir.join("extension/benches/gated.rs"), "").unwrap();
+		let bench = dir.join("benches/gated.rs");
+		std::fs::write(&bench, "").unwrap();
+		let run = || {
+			packages_run(
+				&dir,
+				&dir.join("cache"),
+				&["--no-clippy", "--", "--workspace", "--features", "root/gated"],
+				&[],
+			)
+		};
+		let (passed, report) = run();
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(passed && !report.contains("changed while"), "{report}");
+		let (passed, report) = run();
+		assert!(passed && report.contains(SKIPPED), "{report}");
+		std::fs::write(
+			&extension_manifest,
+			format!("{extension}required-features = [\"gated\"]\n"),
+		)
+		.unwrap();
+		let (passed, report) = run();
+		assert!(passed && !report.contains(SKIPPED), "{report}");
+		let (passed, report) = run();
+		assert!(passed && report.contains(SKIPPED), "{report}");
+
+		// The second plan's root package record did not read this source. Once the other
+		// manifest is reverted, only a record from the first plan can cover this benchmark.
+		std::fs::write(bench, "compile_error!(\"bench selected by the reverted plan\");").unwrap();
+		std::fs::write(extension_manifest, extension).unwrap();
+		let (passed, report) = run();
+		assert!(
+			!passed && report.contains("bench selected by the reverted plan"),
+			"{report}"
+		);
+	}
 
 	#[test]
 	fn caches_a_dispatched_pass_beside_a_failed_batch() {

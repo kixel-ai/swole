@@ -70,7 +70,17 @@ none's.
 
 ## Test
 
-`swole test` builds Cargo tests with Clippy and denies warnings by default. It sets
+By default, `swole test` compiles tests, examples and benchmarks in one Cargo build and lints
+them with Clippy. It observes Cargo's `required-features` and preserves library and binary
+`test = false` settings. When selected packages opt out of tests but still opt into benchmarks,
+benchmarks sharing a name are compiled only if every selected package defining that name has
+its required features enabled, including features on selected dependencies under their manifest
+aliases. The pre-build cache validates the workspace's target plan before replaying package
+records from that plan. Explicit target selectors after `--` replace the defaults.
+Benchmark targets run only with `--bench <name>` or `--benches`. The default runs an example
+only if it declares `test = true`.
+
+The default build denies warnings. It sets
 `profile.dev.debug` and `profile.test.debug` to line tables for panic backtraces and sets
 `profile.dev.build-override.debug` to false. The test profile inherits that build override
 unless it defines its own. Swole's defaults take precedence over `Cargo.toml` and Cargo config
