@@ -473,18 +473,27 @@ pub fn test(args: &[String]) -> Result<(), String> {
 	{
 		return Ok(());
 	}
+	// Target discovery reads manifests and directories before Cargo starts the build.
+	let mut since = SystemTime::now();
 	let dir = Path::new(".");
 	let default_targets = !options.selects_targets();
-	let metadata = (options.caches() || default_targets || options.cross)
+	let mut metadata = (options.caches() || default_targets || options.cross)
 		.then(|| cargo::workspace_metadata(dir, &options.cargo))
 		.transpose()?;
-	let layout = metadata
+	let mut layout = metadata
 		.as_ref()
 		.filter(|_| options.caches())
 		.map(|metadata| cargo::metadata_layout(dir, &options.cargo, metadata))
 		.transpose()?;
-	if let Some((workspace, target)) = &layout {
-		settle(dir, &options.cargo, workspace, target);
+	if let Some((workspace, target)) = &layout
+		&& settle(dir, &options.cargo, workspace, target)
+	{
+		// First-run writes can move missing target directories' observations. Start
+		// again after those writes so metadata and the build share the same inputs.
+		since = SystemTime::now();
+		let settled = cargo::workspace_metadata(dir, &options.cargo)?;
+		layout = Some(cargo::metadata_layout(dir, &options.cargo, &settled)?);
+		metadata = Some(settled);
 	}
 	let targets = metadata
 		.as_ref()
@@ -492,11 +501,9 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		.map(|metadata| cargo::default_test_targets(dir, &options.cargo, metadata))
 		.transpose()?
 		.unwrap_or_default();
-	// What a build reads must not change after this, for its record to hold what Cargo read.
-	let since = SystemTime::now();
 	let mut units = packages::Built::default();
-	if let (true, Some(metadata)) = (default_targets && request.is_some(), &metadata) {
-		units.note_planned(metadata)?;
+	if let (Some(_), Some(metadata)) = (&request, &metadata) {
+		units.note_planned(metadata, &targets)?;
 	}
 	let mut binaries = build(
 		dir,
@@ -1051,11 +1058,11 @@ fn artifacts(mut cargo: Command, units: &mut packages::Built) -> Result<Vec<Arti
 /// `Cargo.lock`, before the build the record's window opens on, since those change the workspace
 /// root, which an absent input there, such as `benches`, is keyed by. A failure is left to the build
 /// to report. With `--locked` or `--frozen`, Cargo writes no lockfile, so none is resolved.
-fn settle(dir: &Path, cargo: &[String], workspace: &Path, target: &Path) {
-	let _ = std::fs::create_dir_all(target);
+fn settle(dir: &Path, cargo: &[String], workspace: &Path, target: &Path) -> bool {
+	let created = !target.is_dir() && std::fs::create_dir_all(target).is_ok();
 	let args = || cargo.iter().take_while(|arg| *arg != "--");
 	if workspace.join("Cargo.lock").exists() || args().any(|arg| arg == "--locked" || arg == "--frozen") {
-		return;
+		return created;
 	}
 	// Resolves as the build does, without downloading any crate it may not build.
 	let mut command = Command::new("cargo");
@@ -1077,6 +1084,7 @@ fn settle(dir: &Path, cargo: &[String], workspace: &Path, target: &Path) {
 		.stdout(Stdio::null())
 		.stderr(Stdio::null())
 		.status();
+	created || workspace.join("Cargo.lock").exists()
 }
 
 /// Builds the tests of the workspace in `dir`, and returns how to launch each test binary,

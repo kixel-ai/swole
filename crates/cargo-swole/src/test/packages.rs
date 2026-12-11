@@ -5,9 +5,9 @@
 //! A run's request (Cargo's arguments, the lints, the toolchain, Cargo's and rustup's configuration
 //! files, and the variables Cargo, rustc and the linkers it runs read) keys two kinds of task in
 //! the test cache, each found as a batch is. The workspace's task observes what decides which
-//! packages the build has (the root manifest, the lockfile, the directories its member globs
-//! list) and names them and the target directory. Each local package's task observes its source
-//! closure, as Cargo decides a package is fresh: its manifest, every file rustc read compiling
+//! packages and targets the build has (manifests, the lockfile and Cargo's target discovery
+//! directories). Those observations key the packages together under the same plan. Each local
+//! package's task observes its source closure: every file rustc read compiling
 //! its units, and what its build script reruns on (its whole directory when it names nothing),
 //! with every variable rustc or the script read; and names the test binaries it built, by the
 //! digest their batches are keyed by, with each binary's tests. A dependency from a registry or
@@ -29,7 +29,7 @@ use crate::inputs::{Artifact, ArtifactDirs, build_script_output};
 use crate::task_cache::{Input, Key};
 
 /// Names the scheme the keys and results below follow; a change to any of them changes it.
-pub(super) const SCHEMA: &str = "swole-test-pkg-v4";
+pub(super) const SCHEMA: &str = "swole-test-pkg-v5";
 
 /// What the workspace's task is named, among packages' manifest paths.
 const WORKSPACE: &str = "workspace";
@@ -260,8 +260,12 @@ impl Request {
 		self.log.as_ref().map(Option::as_deref)
 	}
 
-	fn key(&self, cache: &Cache, package: &str) -> Key {
-		cache.package_key(package, self.vars.clone(), self.env.clone())
+	fn key(&self, cache: &Cache, package: &str, plan: Option<&str>) -> Key {
+		let mut vars = self.vars.clone();
+		if let Some(plan) = plan {
+			vars.insert("plan".to_owned(), plan.into());
+		}
+		cache.package_key(package, vars, self.env.clone())
 	}
 
 	/// The pre-build request of a sim invocation in its own checkout.
@@ -288,11 +292,17 @@ impl Request {
 /// The binaries the build `request` names made, with their tests, when every package it holds
 /// still holds what it did, which then names the target directory in `cache`.
 pub(super) fn lookup(cache: &mut Cache, request: &Request) -> Result<Option<Vec<Binary>>, String> {
-	let found = cache.find(&request.key(cache, WORKSPACE), |lines| {
-		let (target, packages) = lines.split_first()?;
-		Some((target.strip_prefix("target ")?.to_owned(), packages.to_vec()))
+	let found = cache.find(&request.key(cache, WORKSPACE, None), |lines| {
+		let [target, plan, packages @ ..] = lines else {
+			return None;
+		};
+		Some((
+			target.strip_prefix("target ")?.to_owned(),
+			plan.strip_prefix("plan ")?.to_owned(),
+			packages.to_vec(),
+		))
 	})?;
-	let Some((target, packages)) = found else {
+	let Some((target, plan, packages)) = found else {
 		return Ok(None);
 	};
 	let Some(target) = cache.roots().absolute(&target) else {
@@ -301,7 +311,7 @@ pub(super) fn lookup(cache: &mut Cache, request: &Request) -> Result<Option<Vec<
 	cache.roots_mut().set_target(&target);
 	let mut binaries = Vec::new();
 	for package in packages {
-		let found = cache.find(&request.key(cache, &package), |lines| {
+		let found = cache.find(&request.key(cache, &package, Some(&plan)), |lines| {
 			lines
 				.iter()
 				.map(|line| parse(line, cache.roots()))
@@ -351,23 +361,36 @@ pub(crate) struct Built {
 	artifacts: ArtifactDirs,
 	/// Each local package's manifest, by Cargo's package id.
 	local: BTreeMap<String, PathBuf>,
-	/// Manifests whose targets affected default selection, even if Cargo built no unit of them.
-	planned: BTreeSet<PathBuf>,
+	/// The target plan of a cached test build.
+	planned: Option<Plan>,
 	/// Each package's build-script executions, keyed by `OUT_DIR`, with the variables each sets.
 	scripts: BTreeMap<String, BTreeMap<PathBuf, BTreeSet<String>>>,
 }
 
+struct Plan {
+	/// Manifests whose targets affected selection, even if Cargo built no unit of them.
+	manifests: BTreeSet<PathBuf>,
+	/// The target filters swole added to the request.
+	targets: Vec<String>,
+}
+
 impl Built {
-	pub(super) fn note_planned(&mut self, metadata: &Value) -> Result<(), String> {
-		let packages = metadata["packages"]
+	pub(super) fn note_planned(&mut self, metadata: &Value, targets: &[String]) -> Result<(), String> {
+		let manifests = metadata["packages"]
 			.as_array()
-			.ok_or("cargo metadata listed no packages")?;
-		for package in packages {
-			let manifest = package["manifest_path"]
-				.as_str()
-				.ok_or("cargo metadata listed no manifest")?;
-			self.planned.insert(PathBuf::from(manifest));
-		}
+			.ok_or("cargo metadata listed no packages")?
+			.iter()
+			.map(|package| {
+				package["manifest_path"]
+					.as_str()
+					.map(PathBuf::from)
+					.ok_or("cargo metadata listed no manifest")
+			})
+			.collect::<Result<_, _>>()?;
+		self.planned = Some(Plan {
+			manifests,
+			targets: targets.to_vec(),
+		});
 		Ok(())
 	}
 
@@ -546,6 +569,15 @@ pub(super) fn record(
 		};
 		names.push(name);
 	}
+	let plan = built.planned.as_ref().ok_or("missing cached test target plan")?;
+	let observations: Vec<_> = inputs
+		.workspace
+		.iter()
+		.map(|input| (&input.path, &input.seen))
+		.collect();
+	let plan = blake3::hash(&serde_json::to_vec(&(&plan.targets, &observations)).expect("plan strings serialize"))
+		.to_hex()
+		.to_string();
 	for (manifest, name) in manifests.zip(&names) {
 		let lines: Vec<String> = binaries
 			.iter()
@@ -566,12 +598,12 @@ pub(super) fn record(
 			})
 			.collect();
 		let package = &inputs.packages[manifest];
-		cache.store(&request.key(cache, name), package, &lines, elapsed)?;
+		cache.store(&request.key(cache, name, Some(&plan)), package, &lines, elapsed)?;
 	}
 	// The workspace's last, as it names the packages a lookup then needs.
-	let mut lines = vec![format!("target {target}")];
+	let mut lines = vec![format!("target {target}"), format!("plan {plan}")];
 	lines.extend(names);
-	cache.store(&request.key(cache, WORKSPACE), &inputs.workspace, &lines, elapsed)
+	cache.store(&request.key(cache, WORKSPACE, None), &inputs.workspace, &lines, elapsed)
 }
 
 /// What the workspace's task and each package's observed.
@@ -631,9 +663,12 @@ fn inputs(
 				.is_some_and(|home| path.starts_with(home.join("registry")) || path.starts_with(home.join("git")))
 	};
 	let mut packages: BTreeMap<PathBuf, BTreeSet<Input>> = BTreeMap::new();
-	for manifest in built.local.values().chain(&built.planned).collect::<BTreeSet<_>>() {
+	let manifests = built.planned.iter().flat_map(|plan| &plan.manifests);
+	for manifest in built.local.values().chain(manifests).collect::<BTreeSet<_>>() {
 		let inputs = packages.entry(manifest.clone()).or_default();
-		inputs.extend(file(manifest));
+		// The workspace validates the entire target plan before looking up a package.
+		// It has yet to learn the target directory, so name paths without that placeholder.
+		let mut selection = vec![(manifest.clone(), false)];
 		// Cargo finds targets it is not told of by what these directories, and each directory in
 		// those holding targets, list: a new test file is a new test binary.
 		let dir = manifest.parent().unwrap_or(manifest);
@@ -649,11 +684,25 @@ fn inputs(
 					.map(|entry| entry.path())
 					.collect(),
 			};
-			for listed in std::iter::once(listed).chain(below) {
-				inputs.extend(name(roots, &listed).map(|path| Input {
-					seen: observe(&listed, true),
-					path,
-				}));
+			selection.extend(std::iter::once(listed).chain(below).map(|path| (path, true)));
+		}
+		if built.planned.is_none() {
+			inputs.extend(selection.into_iter().filter_map(|(path, listing)| {
+				Some(Input {
+					path: name(roots, &path)?,
+					seen: observe(&path, listing),
+				})
+			}));
+		} else {
+			for (path, listing) in selection {
+				let named = roots
+					.in_workspace(&path)
+					.or_else(|| path.to_str().map(str::to_owned))
+					.ok_or_else(|| Unkeyed(format!("cannot name plan input {}", path.display())))?;
+				workspace.push(Input {
+					path: named,
+					seen: observe(&path, listing),
+				});
 			}
 		}
 	}

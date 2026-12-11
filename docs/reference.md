@@ -74,7 +74,9 @@ By default, `swole test` compiles tests, examples and benchmarks in one Cargo bu
 them with Clippy. It observes Cargo's `required-features` and preserves library and binary
 `test = false` settings. When selected packages opt out of tests but still opt into benchmarks,
 benchmarks sharing a name are compiled only if every selected package defining that name has
-its required features enabled. Explicit target selectors after `--` replace the defaults.
+its required features enabled, including features on selected dependencies under their manifest
+aliases. The pre-build cache validates the workspace's target plan before replaying package
+records from that plan. Explicit target selectors after `--` replace the defaults.
 Benchmark targets run only with `--bench <name>` or `--benches`. The default runs an example
 only if it declares `test = true`.
 

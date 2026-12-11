@@ -22,6 +22,11 @@ use serde_json::Value;
 use crate::fingerprint::HostFlags;
 use crate::{Job, inputs};
 
+#[cfg(unix)]
+mod test_targets;
+#[cfg(unix)]
+pub(crate) use test_targets::default_test_targets;
+
 /// The cfg CodSpeed's compatibility crates take to run each benchmark once around its hooks.
 const CFG: &str = "--cfg=codspeed";
 
@@ -778,112 +783,6 @@ pub(crate) fn test_target_flag(arg: &str) -> bool {
 			| "--examples"
 			| "--all-targets"
 	)
-}
-
-/// Adds benches without making Cargo link a library or binary whose manifest disabled tests.
-#[cfg(unix)]
-pub(crate) fn default_test_targets(dir: &Path, args: &[String], metadata: &Value) -> Result<Vec<String>, String> {
-	let mut targets = vec!["--tests".to_owned(), "--examples".to_owned()];
-	let packages = metadata["packages"]
-		.as_array()
-		.ok_or("cargo metadata listed no packages")?;
-	let mut guarded = BTreeSet::new();
-	for package in packages {
-		// Cargo metadata reports the normalized test bit, but does not expose the bench bit.
-		if !package["targets"].as_array().is_some_and(|targets| {
-			targets.iter().any(|target| {
-				target["test"] == false
-					&& !matches!(
-						target["kind"][0].as_str(),
-						Some("example" | "bench" | "test" | "custom-build")
-					)
-			})
-		}) {
-			continue;
-		}
-		let path = package["manifest_path"]
-			.as_str()
-			.ok_or("cargo metadata named no manifest")?;
-		let table: toml::Table = std::fs::read_to_string(path)
-			.map_err(|e| format!("cannot read {path}: {e}"))?
-			.parse()
-			.map_err(|e| format!("cannot parse {path}: {e}"))?;
-		let opts_out = |value: &toml::Value| {
-			value.get("test").and_then(toml::Value::as_bool) == Some(false)
-				&& value.get("bench").and_then(toml::Value::as_bool) != Some(false)
-		};
-		if table.get("lib").is_some_and(opts_out)
-			|| table
-				.get("bin")
-				.and_then(toml::Value::as_array)
-				.is_some_and(|bins| bins.iter().any(opts_out))
-		{
-			guarded.insert(
-				package["name"]
-					.as_str()
-					.ok_or("cargo metadata listed an unnamed package")?,
-			);
-		}
-	}
-	if guarded.is_empty() {
-		targets.push("--benches".to_owned());
-		return Ok(targets);
-	}
-
-	// Cargo tree resolves the same package selectors and features (metadata cannot accept
-	// -p or --exclude). A target name must work for every selected package that defines it.
-	let mut selectors = Vec::new();
-	let mut rest = args.iter();
-	while let Some(arg) = rest.next() {
-		match arg.as_str() {
-			"--" => break,
-			"-p" | "--package" | "--exclude" | "-F" | "--features" | "--target" => {
-				selectors.push(arg.clone());
-				selectors.extend(rest.next().cloned());
-			}
-			"--all" => selectors.push("--workspace".to_owned()),
-			"--workspace" | "--all-features" | "--no-default-features" => selectors.push(arg.clone()),
-			_ if ["-p", "-F", "--package=", "--exclude=", "--features=", "--target="]
-				.iter()
-				.any(|prefix| arg.starts_with(prefix)) =>
-			{
-				selectors.push(arg.clone())
-			}
-			_ => {}
-		}
-	}
-	let features = enabled(dir, args, &selectors)?;
-	if guarded.iter().all(|name| !features.contains_key(*name)) {
-		targets.push("--benches".to_owned());
-		return Ok(targets);
-	}
-	let mut benches = BTreeMap::<&str, bool>::new();
-	for package in packages {
-		let name = package["name"]
-			.as_str()
-			.ok_or("cargo metadata listed an unnamed package")?;
-		let Some(rows) = features.get(name) else { continue };
-		let units = package["targets"]
-			.as_array()
-			.ok_or("cargo metadata listed a package without targets")?;
-		for bench in units.iter().filter(|target| target["kind"][0] == "bench") {
-			let name = bench["name"].as_str().ok_or("cargo metadata listed an unnamed bench")?;
-			let ready = bench["required-features"].as_array().is_none_or(|required| {
-				rows.iter().all(|row| {
-					required
-						.iter()
-						.all(|feature| feature.as_str().is_some_and(|feature| row.contains(feature)))
-				})
-			});
-			*benches.entry(name).or_insert(true) &= ready;
-		}
-	}
-	for (bench, ready) in benches {
-		if ready {
-			targets.extend(["--bench".to_owned(), bench.to_owned()]);
-		}
-	}
-	Ok(targets)
 }
 
 /// Whether the default linker can be attested by the shared sim index.

@@ -1958,8 +1958,8 @@ mod embeds {
 	}
 
 	#[test]
-	fn an_unbuilt_members_manifest_invalidates_a_cached_target_plan() {
-		let dir = root_fixture("swole-test-cache-unbuilt-member", false);
+	fn a_reverted_target_plan_cannot_replay_packages_from_the_other_plan() {
+		let dir = root_fixture("swole-test-cache-reverted-plan", false);
 		let root = dir.join("Cargo.toml");
 		let manifest = std::fs::read_to_string(&root).unwrap();
 		std::fs::write(
@@ -1983,22 +1983,15 @@ name = "gated"
 			std::fs::create_dir_all(dir.join(subdir)).unwrap();
 		}
 		let extension_manifest = dir.join("extension/Cargo.toml");
-		std::fs::write(
-			&extension_manifest,
-			format!("{extension}required-features = [\"gated\"]\n"),
-		)
-		.unwrap();
+		std::fs::write(&extension_manifest, extension).unwrap();
 		std::fs::write(
 			dir.join("extension/src/lib.rs"),
 			"#[cfg(test)] compile_error!(\"built extension test\");",
 		)
 		.unwrap();
 		std::fs::write(dir.join("extension/benches/gated.rs"), "").unwrap();
-		std::fs::write(
-			dir.join("benches/gated.rs"),
-			"compile_error!(\"bench selected by the new plan\");",
-		)
-		.unwrap();
+		let bench = dir.join("benches/gated.rs");
+		std::fs::write(&bench, "").unwrap();
 		let run = || {
 			packages_run(
 				&dir,
@@ -2013,12 +2006,28 @@ name = "gated"
 		{
 			return;
 		}
-		assert!(passed, "{report}");
+		assert!(passed && !report.contains("changed while"), "{report}");
 		let (passed, report) = run();
 		assert!(passed && report.contains(SKIPPED), "{report}");
+		std::fs::write(
+			&extension_manifest,
+			format!("{extension}required-features = [\"gated\"]\n"),
+		)
+		.unwrap();
+		let (passed, report) = run();
+		assert!(passed && !report.contains(SKIPPED), "{report}");
+		let (passed, report) = run();
+		assert!(passed && report.contains(SKIPPED), "{report}");
+
+		// The second plan's root package record did not read this source. Once the other
+		// manifest is reverted, only a record from the first plan can cover this benchmark.
+		std::fs::write(bench, "compile_error!(\"bench selected by the reverted plan\");").unwrap();
 		std::fs::write(extension_manifest, extension).unwrap();
 		let (passed, report) = run();
-		assert!(!passed && report.contains("bench selected by the new plan"), "{report}");
+		assert!(
+			!passed && report.contains("bench selected by the reverted plan"),
+			"{report}"
+		);
 	}
 
 	#[test]
