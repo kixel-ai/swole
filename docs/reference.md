@@ -70,11 +70,13 @@ none's.
 
 ## Test
 
-`swole test` builds Cargo tests with Clippy and denies warnings by default. The default
-dev and test profiles keep line tables for panic backtraces and omit debug info from
-build dependencies. These defaults override `Cargo.toml`. Explicit Cargo `--config` and
-`CARGO_PROFILE_*` overrides take precedence, including `profile.dev.debug` inherited by
-the test profile. Release and custom profiles keep their configured settings.
+`swole test` builds Cargo tests with Clippy and denies warnings by default. It sets
+`profile.dev.debug` and `profile.test.debug` to line tables for panic backtraces and sets
+`profile.dev.build-override.debug` to false. The test profile inherits that build override
+unless it defines its own. Swole's defaults take precedence over `Cargo.toml` and Cargo config
+files. Explicit Cargo `--config` and `CARGO_PROFILE_*` overrides take precedence over swole's
+defaults, including `profile.dev.debug` inherited by the test profile. Release and custom
+profiles keep their configured settings.
 
 ## What it counts
 
@@ -532,6 +534,15 @@ Runners using the same 32-byte key file at `SWOLE_SIM_ENV_KEY_FILE` can also sha
 that depend on named environment variables. The remote receives keyed digests for those inputs.
 This host's copy, under `~/.cache/swole/sim-cache` (and `swole test`'s under `~/.cache/swole/test`),
 keeps its files to about 1 GiB each, evicting the least recently used results once over it (files from the last 10 minutes stay); the remote is never pruned.
+`swole test` keys each native Linux batch on the test binary's loaded ELF image. The digest
+covers the ELF class, endianness, architecture, entry point, loader program headers, and
+`PT_LOAD` bytes, with the ELF header's section-table fields zeroed and `.note.gnu.build-id`
+excluded. Changes confined to non-loaded debug, symbol, or comment sections preserve this key.
+Content opens through `/proc/self/exe` and `/proc/thread-self/exe` track the executable of the
+process that made the call. A content open of the batch executable, including through its own
+path, records a `self:exe` dependency on that file's full contents. A batch with this dependency
+always misses pre-build replay. A link probe such as `std::env::current_exe()` adds no such
+dependency.
 
 A result in `quick` is the one measured earlier, native counters and all; reuse it when that
 suffices and pass `--no-cache` when a fresh count is the point. `--no-cache` reads and writes no
