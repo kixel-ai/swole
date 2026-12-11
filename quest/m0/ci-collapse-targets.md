@@ -2,7 +2,7 @@
 
 ## Goal
 
-Set `test = false` and `bench = false` on both thin `[[bin]]` wrappers (`swole` and `cargo-swole`) in `crates/cargo-swole/Cargo.toml`, update `just test` and `.github/workflows/check.yml`'s `windows` job so target selection honors those opt-outs while still compiling and running `crates/swole`'s fixture benches, and merge all eight top-level integration test targets in `crates/cargo-swole/tests/` (`bench.rs`, `bisect.rs`, `etw.rs`, `inspect.rs`, `run.rs`, `scaling.rs`, `test.rs`, `windows.rs`) into one `crates/cargo-swole/tests/integration/main.rs` binary with submodules, cutting dev/test compile and link CPU without dropping any test coverage.
+Set `test = false` and `bench = false` on both thin `[[bin]]` wrappers (`swole` and `cargo-swole`) in `crates/cargo-swole/Cargo.toml`, update `just test` and `.github/workflows/check.yml`'s `windows` job so target selection honors those opt-outs while still compiling and running `crates/swole`'s fixture benches, and merge all remaining top-level integration test targets in `crates/cargo-swole/tests/` into one `crates/cargo-swole/tests/integration/main.rs` binary with submodules, cutting dev/test compile and link CPU without dropping any test coverage.
 
 Non-goals: dropping `crates/swole`'s native benchmark fixture smoke test from `just test` unless equivalent coverage is preserved; changing `crates/cargo-swole`'s public CLI or test assertions.
 

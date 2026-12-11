@@ -1,4 +1,4 @@
-# swole: configless Rust benchmarking with full host counters
+# swole: configless Rust benchmarking
 
 ## Goal
 

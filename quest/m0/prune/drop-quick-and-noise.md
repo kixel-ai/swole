@@ -17,3 +17,8 @@ Implementation guidance:
 - Delete `crates/cargo-swole/src/noise.rs` and remove `Mode::Quick` and all `quick` branches across `lib.rs`, `compare.rs`, `perf.rs`, `fingerprint.rs`, `metrics.rs`, `doctor.rs` (`quick_counters`), `reuse.rs`, `diagnose.rs`, and `preload.rs` (dropping `quick`-only preload assumptions while keeping what `sim` and `bench` still need).
 - Remove `quick`-specific tests from `crates/cargo-swole/tests/` and update `README.md`, `AGENTS.md`, `docs/reference.md`, `docs/agent-workflow.md`, and `crates/swole/README.md` to document the two-mode (`sim` and `bench`) workflow.
 - Verify `just ci` passes with zero `quick` references remaining in active code and docs.
+
+## Required
+
+- [Replace core leasing with simple flock + pin and replace A/A timing floors with 95% CI + 2% threshold](/quest/m0/prune/simplify-cores-and-timing.md) - removes `timing.rs`, which imports `crate::noise::{store, lock, save}`
+- [Delete scaling curve fitting, swole bisect, and alloc_profile histograms](/quest/m0/prune/drop-scaling-bisect-alloc-profile.md) - removes `bisect.rs`, which selects `Mode::Quick`
