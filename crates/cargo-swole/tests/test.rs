@@ -233,11 +233,56 @@ fn alive(pid: &str) -> bool {
 }
 
 #[test]
+fn runs_the_relinked_test_first_and_stops_dispatching_after_it_fails() {
+	let dir = fixture("swole-test-fail-fast", "");
+	let run = |flags: &[&str], fail_it: bool| {
+		let mut args = vec!["--no-clippy", "--jobs", "1"];
+		args.extend(flags);
+		args.extend(["--", "--test", "it", "--test", "new"]);
+		let mut command = swole(&dir, &args);
+		if fail_it {
+			command.env("FX_FAIL_OLD", "1");
+		}
+		let out = command.output().unwrap();
+		(out.status.success(), text(&out))
+	};
+	std::fs::write(
+		dir.join("tests/it.rs"),
+		"#[test]\nfn old() { assert!(std::env::var_os(\"FX_FAIL_OLD\").is_none()); }\n",
+	)
+	.unwrap();
+	let new = dir.join("tests/new.rs");
+	std::fs::write(&new, "#[test]\nfn recent() {}\n").unwrap();
+	let (passed, report) = run(&[], false);
+	assert!(passed && report.contains("2 passed"), "{report}");
+
+	std::fs::write(&new, "#[test]\nfn recent() { panic!(\"broken edit\"); }\n").unwrap();
+	for relinked in [true, false] {
+		let (passed, report) = run(&[], true);
+		assert_eq!(report.contains("Compiling fx"), relinked, "{report}");
+		assert!(!passed && report.contains("skipped 1 batch"), "{report}");
+		assert!(
+			report.contains("fx::new recent:") && !report.contains("fx::it old:"),
+			"{report}"
+		);
+	}
+	let (passed, report) = run(&["--no-fail-fast"], true);
+	assert!(
+		!passed && report.contains("2 failed") && !report.contains("skipped 1 batch"),
+		"{report}"
+	);
+	assert!(
+		report.contains("fx::new recent:") && report.contains("fx::it old:"),
+		"{report}"
+	);
+}
+
+#[test]
 fn names_each_broken_test_and_runs_the_rest() {
 	let dir = fixture("swole-test-broken", "");
 	let pids = dir.join("pids");
 	// One batch a binary, so the leaking pair shares a process.
-	let out = swole(&dir, &["--timeout", "2s", "--jobs", "1"])
+	let out = swole(&dir, &["--timeout", "2s", "--jobs", "1", "--no-fail-fast"])
 		.env("FX_PIDS", &pids)
 		.env("FX_ABORT", "1")
 		.env("FX_FAIL", "1")
@@ -1690,6 +1735,40 @@ mod embeds {
 	}
 
 	const SKIPPED: &str = "so Cargo did not run";
+
+	#[test]
+	fn caches_a_dispatched_pass_beside_a_failed_batch() {
+		let dir = root_fixture("swole-test-fail-fast-cache", false);
+		let cache = dir.join("target/swole-cache");
+		std::fs::create_dir(dir.join("tests")).unwrap();
+		let pass = dir.join("tests/pass.rs");
+		std::fs::write(&pass, "#[test] fn passing_batch() {}\n").unwrap();
+		std::fs::write(
+			dir.join("tests/fail.rs"),
+			"#[test] fn failing_batch() { panic!(\"batch failure\"); }\n",
+		)
+		.unwrap();
+		std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+		let run = |filter: &str| packages_run(&dir, &cache, &["--no-clippy", "--jobs", "2", filter], &[]);
+		let (passed, report) = run("passing_batch");
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(passed, "{report}");
+
+		// A new pass artifact is queued before the untouched failure, so the failure cannot stop
+		// it from dispatching. The previous pass cannot supply this binary's result.
+		std::fs::write(&pass, "#[test] fn passing_batch() { std::hint::black_box(27); }\n").unwrap();
+		let (passed, report) = run("_batch");
+		assert!(
+			!passed && report.contains("1 passed, 1 failed") && !report.contains("passed before"),
+			"{report}"
+		);
+		let (passed, report) = run("passing_batch");
+		assert!(passed && report.contains(SKIPPED), "{report}");
+	}
 
 	#[test]
 	fn records_and_replays_builds_in_custom_target_directories() {

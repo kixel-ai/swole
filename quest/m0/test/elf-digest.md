@@ -10,7 +10,7 @@ Non-goals: altering Cargo's rebuild graph, weakening `PT_LOAD` `line!()`/`file!(
 
 Decided 2026-12-08 (maintainer, `/quest-plan`):
 
-- ✅ Goal: hash the loaded ELF image instead of non-loaded debug/symbol sections in `swole test`, alongside fresh-first batch scheduling and fail-fast in [fail-fast](/quest/m0/test/fail-fast.md) (rejected: fresh-first/fail-fast only; loaded-ELF hashing only; drop).
+- ✅ Goal: hash the loaded ELF image instead of non-loaded debug/symbol sections in `swole test`, alongside fresh-first batch scheduling and fail-fast (rejected: fresh-first/fail-fast only; loaded-ELF hashing only; drop).
 - ✅ Self-reading soundness: record the full executable file digest as an observed input whenever a batch performs a content open on `/proc/self/exe`, `/proc/thread-self/exe`, or its own binary path, while keeping `readlink` probes (`std::env::current_exe()`) debuginfo-immune (rejected: leaving `/proc/self/exe` content opens exempt in `PSEUDO` and risking stale passes for DWARF-reading tests).
 - ✅ Milestone: place in `quest/m0/test/` so batch cache keys settle before epic wrap-up and consumer adoption (rejected: placing outside `quest/m0/test/`).
 
@@ -39,6 +39,5 @@ Implementation guidance:
 
 ## Related
 
-- [Schedule freshly built test binaries first and default swole test to fail-fast](/quest/m0/test/fail-fast.md)
 - [Default swole test to line-tables-only debuginfo and debugless build-overrides](/quest/m0/test/build-profile.md)
 - [swole check: compile and lint using swole test's exact build without running tests](/quest/m0/test/check.md)
