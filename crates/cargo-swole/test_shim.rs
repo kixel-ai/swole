@@ -345,7 +345,8 @@ unsafe fn unregister(real: super::Syscall, ring: c_long, index: u32) {
 /// `glob`, `realpath`'s lookups, `execl`), inline `syscall` instructions (rustix's linux_raw
 /// backend, Go), io_uring, and static executables escape it. Tags:
 ///
-/// - `F`: the path exists, as a call that succeeded, or failed other than for a missing path, saw.
+/// - `F` records a path probe or exec lookup.
+/// - `O` records a content open. Like `F`, it can record failures that reached an existing path.
 /// - `M`: a call failed with `ENOENT` or `ENOTDIR`.
 /// - `D`: the directory was opened for listing.
 /// - `G`: a raw `getdents` listed the directory, which this module cannot sort.
