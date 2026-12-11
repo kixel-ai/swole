@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/kixel-ai/swole/compare/swole-macros-v0.1.3...swole-macros-v0.2.0) - 2026-12-11
+
+### Added
+
+- *(bench)* count hardware events on Windows through an elevated ETW session
+
+### Fixed
+
+- *(etw)* version the swole windows record so an older base harness still pairs
+- *(windows)* check only thread lifetimes in uncounted calls, and look for live threads at heap call edges
+- *(windows)* label threaded only when another thread ran inside a sample
+
+### Other
+
+- Merge remote-tracking branch 'origin/main' into quest/m1/windows/thread-activity
+- answer review round 1 of the README split
+- Merge remote-tracking branch 'origin/main' into quest/m1/readme-ai-first
+- split README into a landing page, reference, and agent workflow
+
 ## [0.1.2](https://github.com/kixel-ai/swole/compare/swole-macros-v0.1.1...swole-macros-v0.1.2) - 2026-12-05
 
 ### Added
