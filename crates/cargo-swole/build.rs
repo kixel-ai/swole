@@ -5,7 +5,7 @@
 //! of a binary.
 
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// Each library swole embeds, and the cfgs it is built with: the whole library; the one that only
 /// counts threads; and each of them also counting heap allocations, for the allocation pass beside
@@ -111,32 +111,32 @@ fn main() {
 	}
 	// The builds are independent, so they run at once; their output is read in order, so the
 	// warnings Cargo shows come out the same every run.
+	let (rustc, target, out) = (&rustc, &target, &out);
 	let outputs = std::thread::scope(|scope| {
 		let running: Vec<_> = builds
 			.iter()
 			.map(|(name, source, args)| {
-				let child = Command::new(&rustc)
-					.args([
-						"--crate-type=cdylib",
-						"--crate-name=swole_preload",
-						"--edition=2024",
-						"-Cpanic=abort",
-						"-Copt-level=3",
-						"-Cstrip=debuginfo",
-						"--error-format=short",
-						"--target",
-						&target,
-					])
-					.args(args)
-					.arg("-o")
-					.arg(out.join(name))
-					.arg(source)
-					.stdout(Stdio::null())
-					.stderr(Stdio::piped())
-					.spawn()
-					.expect("rustc runs");
-				// A thread per child drains its stderr, so a full pipe never stalls it.
-				scope.spawn(move || child.wait_with_output().expect("rustc runs"))
+				// Each thread reads its own child's pipes, so a full pipe never stalls it.
+				scope.spawn(move || {
+					Command::new(rustc)
+						.args([
+							"--crate-type=cdylib",
+							"--crate-name=swole_preload",
+							"--edition=2024",
+							"-Cpanic=abort",
+							"-Copt-level=3",
+							"-Cstrip=debuginfo",
+							"--error-format=short",
+							"--target",
+							target,
+						])
+						.args(args)
+						.arg("-o")
+						.arg(out.join(name))
+						.arg(source)
+						.output()
+						.expect("rustc runs")
+				})
 			})
 			.collect();
 		running
