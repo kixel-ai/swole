@@ -21,4 +21,4 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    uses: kixel-ai/crabx/.github/workflows/crabx.yml@eaa6420d4ab136af922ef5b8e9cd6f7a367ba756 # pipeline-v1.3.0
+    uses: kixel-ai/crabx/.github/workflows/crabx.yml@96b7b71f276a3eed35ab81273cf950d1851df263 # pipeline-v1.3.0
