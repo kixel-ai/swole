@@ -17,6 +17,7 @@ mod process;
 #[cfg(target_os = "linux")]
 pub(crate) mod sandbox;
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
@@ -42,6 +43,9 @@ a crash or hang names its test while the rest of its batch run on. A test that f
 others reruns alone, to tell a test that broke from one an earlier test's state broke. With
 filters, runs only the tests whose names contain one. Cargo's configured target runner runs
 each binary.
+
+Newly built binaries dispatch before untouched ones unless shuffled. Each group starts
+with the newest binaries. A failed batch stops dispatch without interrupting running batches.
 
 Dev and test builds default to line tables for panic backtraces and no debug info for build
 dependencies. Cargo --config and CARGO_PROFILE_* overrides take precedence.
@@ -69,6 +73,7 @@ options:
                     is bounded whole; listing a binary's tests gets at least 30s, so a short
                     value does not time out a slow runner before any test runs
   --jobs <n>        how many batches run at once (default: every core)
+  --no-fail-fast    keep starting batches after a failure (running batches always finish)
   --no-clippy       build without clippy-driver's lints
   --allow-warnings  let a build that warns run its tests
   --no-sandbox      use the host network, filesystem and environment on native Linux
@@ -86,6 +91,7 @@ struct Options {
 	filters: Vec<String>,
 	timeout: Duration,
 	jobs: Option<usize>,
+	fail_fast: bool,
 	clippy: bool,
 	allow_warnings: bool,
 	/// Whether to run only the ignored tests, as libtest's `--ignored`.
@@ -105,6 +111,7 @@ impl Options {
 			filters: Vec::new(),
 			timeout: Duration::from_secs(60),
 			jobs: None,
+			fail_fast: true,
 			clippy: true,
 			allow_warnings: false,
 			ignored: false,
@@ -131,6 +138,7 @@ impl Options {
 					);
 				}
 				"--no-clippy" => options.clippy = false,
+				"--no-fail-fast" => options.fail_fast = false,
 				"--allow-warnings" => options.allow_warnings = true,
 				"--ignored" => options.ignored = true,
 				"--cross" => options.cross = true,
@@ -242,10 +250,28 @@ enum Launch {
 	Cross { args: Vec<String> },
 }
 
+/// Cargo's rebuilt artifacts sort first, then the most recently written in each group.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct BuildPriority {
+	fresh: bool,
+	modified: Reverse<Option<SystemTime>>,
+}
+
+impl BuildPriority {
+	fn new(fresh: bool, executable: &Path) -> Self {
+		let modified = std::fs::metadata(executable).and_then(|stat| stat.modified()).ok();
+		Self {
+			fresh,
+			modified: Reverse(modified),
+		}
+	}
+}
+
 /// A test binary the build made.
 struct Binary {
 	/// The package and target, as a test's name is shown beside.
 	label: String,
+	priority: BuildPriority,
 	/// Whether libtest is its harness, which lists and runs its tests one at a time; one that is
 	/// not runs whole, as one test.
 	libtest: bool,
@@ -457,6 +483,8 @@ pub fn test(args: &[String]) -> Result<(), String> {
 	if options.shuffle.is_some() {
 		// Cargo reports artifacts as their builds finish, which a cached build can reorder.
 		binaries.sort_by(|a, b| a.label.cmp(&b.label));
+	} else {
+		binaries.sort_by_key(|binary| binary.priority);
 	}
 	let preload = (preloaded && options.strict).then(crate::preload::test).transpose()?;
 	let cache = match (&layout, &preload) {
@@ -542,10 +570,18 @@ pub fn test(args: &[String]) -> Result<(), String> {
 			format!("no test's name contains {}", options.filters.join(" or "))
 		});
 	}
-	let mut batches = batches(selected, jobs, |binary| digests[binary].is_some());
-	if let Some(seed) = &mut seed {
+	let cached = |binary: usize| digests[binary].is_some();
+	let batches = if let Some(seed) = &mut seed {
+		let mut batches = batches(selected, jobs, cached);
 		shuffle_order(&mut batches, seed);
-	}
+		batches
+	} else {
+		let first_untouched = selected.partition_point(|(index, _)| !binaries[*index].priority.fresh);
+		let untouched = selected.split_off(first_untouched);
+		let mut scheduled = batches(selected, jobs, cached);
+		scheduled.extend(batches(untouched, jobs, cached));
+		scheduled
+	};
 	eprintln!(
 		"swole: running {total} test{} in {} batch{} from {} binar{}, {jobs} at once, each bounded by {}",
 		plural(total, "", "s"),
@@ -556,6 +592,7 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		seconds(options.timeout)
 	);
 	let mut outcomes = Vec::new();
+	let mut finished = 0;
 	let next = AtomicUsize::new(0);
 	std::thread::scope(|scope| -> Result<(), String> {
 		let (sender, receiver) = std::sync::mpsc::channel();
@@ -569,10 +606,17 @@ pub fn test(args: &[String]) -> Result<(), String> {
 					let binary = &binaries[batch.binary];
 					let digest = digests[batch.binary].as_ref().map(|(digest, _)| digest.as_str());
 					let result = dispatch(run, binary, batch.binary, &batch.tests, digest);
-					let failed = result.is_err();
-					if sender.send(result).is_err() || failed {
+					let stop = result.as_ref().map_or(true, |outcomes| {
+						run.options.fail_fast
+							&& outcomes
+								.iter()
+								.any(|outcome| matches!(outcome.verdict, Verdict::Failed(_)))
+					});
+					if stop {
 						// Stop taking batches: the run already failed.
 						next.store(batches.len(), Ordering::SeqCst);
+					}
+					if sender.send(result).is_err() || stop {
 						break;
 					}
 				}
@@ -581,6 +625,7 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		drop(sender);
 		for result in receiver {
 			process::yield_to_interrupt();
+			finished += 1;
 			for outcome in result? {
 				if let Verdict::Failed(failure) = &outcome.verdict {
 					print!("{}", failure.show(&binaries[outcome.binary].label, &outcome));
@@ -595,16 +640,24 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		let hits = cache.hits.load(Ordering::Relaxed);
 		if hits > 0 {
 			eprintln!(
-				"swole: {hits} of {} batch{} passed before with the same inputs, so their passes replayed from the test cache",
-				batches.len(),
-				plural(batches.len(), "", "es")
+				"swole: {hits} of {finished} batch{} passed before with the same inputs, so their passes replayed from the test cache",
+				plural(finished, "", "es")
 			);
 		}
 	}
 	let count = |want: fn(&Verdict) -> bool| outcomes.iter().filter(|o| want(&o.verdict)).count();
 	let failed = count(|v| matches!(v, Verdict::Failed(_)));
+	let skipped = batches.len() - finished;
+	let skipped = if skipped == 0 {
+		String::new()
+	} else {
+		format!(
+			"; skipped {skipped} batch{} after a failure (--no-fail-fast runs all)",
+			plural(skipped, "", "es")
+		)
+	};
 	println!(
-		"swole: {} passed, {failed} failed, {} ignored in {}",
+		"swole: {} passed, {failed} failed, {} ignored in {}{skipped}",
 		count(|v| matches!(v, Verdict::Passed)),
 		count(|v| matches!(v, Verdict::Ignored)),
 		seconds(started.elapsed())
@@ -817,6 +870,7 @@ fn clippy_driver(config: &cargo_config2::Config) -> Result<PathBuf, String> {
 /// A test binary a Cargo message reports built.
 struct Artifact {
 	executable: PathBuf,
+	fresh: bool,
 	kind: String,
 	name: String,
 	manifest: PathBuf,
@@ -838,6 +892,7 @@ fn artifact(message: &Value) -> Result<Option<Artifact>, String> {
 	};
 	Ok(Some(Artifact {
 		executable: PathBuf::from(executable),
+		fresh: message["fresh"].as_bool().unwrap_or(false),
 		kind: field(&message["target"]["kind"][0], "a kind")?,
 		name: field(&message["target"]["name"], "a name")?,
 		manifest: PathBuf::from(field(&message["manifest_path"], "a manifest")?),
@@ -1220,8 +1275,13 @@ fn build(
 				launch_env.remove(name);
 			}
 		}
+		let priority = options
+			.shuffle
+			.is_none()
+			.then(|| BuildPriority::new(artifact.fresh, &artifact.executable));
 		binaries.push(Binary {
 			label,
+			priority: priority.unwrap_or_default(),
 			libtest,
 			shuffle: false,
 			launch: Launch::Native {
@@ -1256,7 +1316,18 @@ fn cross(
 		.map(|(triple, _)| triple.clone())
 		.collect();
 	unchainable(host, triples, &configured, false)?;
-	let members = members(options)?;
+	let metadata = cargo::workspace_metadata(Path::new("."), &options.cargo)?;
+	let workspace = Path::new(
+		metadata["workspace_root"]
+			.as_str()
+			.ok_or("cargo metadata named no workspace root")?,
+	);
+	let target = Path::new(
+		metadata["target_directory"]
+			.as_str()
+			.ok_or("cargo metadata named no target directory")?,
+	);
+	let members = members(&metadata, workspace)?;
 	let mut command = Command::new("cross");
 	command
 		.args(["test", "--no-run", "--message-format=json-render-diagnostics"])
@@ -1303,8 +1374,13 @@ fn cross(
 			args.push("--config".to_owned());
 			args.push(format!("target.{}.runner={runner}", toml::Value::from(triple.as_str())));
 		}
+		let priority = options.shuffle.is_none().then(|| {
+			let local = cross_artifact_on_host(&artifact.executable, workspace, target);
+			BuildPriority::new(artifact.fresh, &local)
+		});
 		binaries.push(Binary {
 			label: label(&package, &artifact),
+			priority: priority.unwrap_or_default(),
 			libtest,
 			shuffle: false,
 			launch: Launch::Cross { args },
@@ -1330,25 +1406,8 @@ fn unchainable(host: &str, triples: &[String], configured: &BTreeSet<String>, pr
 	Ok(())
 }
 
-/// The host's path of each workspace member's manifest, relative to the workspace's root.
-fn members(options: &Options) -> Result<Vec<(PathBuf, PathBuf)>, String> {
-	let mut command = Command::new("cargo");
-	command.args(["metadata", "--no-deps", "--format-version", "1"]);
-	if let Some(path) = cargo::manifest_path(&options.cargo) {
-		command.args(["--manifest-path", path]);
-	}
-	let out = command
-		.stderr(Stdio::inherit())
-		.output()
-		.map_err(|e| format!("cannot run cargo metadata: {e}"))?;
-	if !out.status.success() {
-		return Err(format!("cargo metadata failed ({})", out.status));
-	}
-	let metadata: Value =
-		serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata printed no JSON: {e}"))?;
-	let root = metadata["workspace_root"]
-		.as_str()
-		.ok_or("cargo metadata named no workspace root")?;
+/// The host's path of each workspace member's manifest and its path relative to the workspace.
+fn members(metadata: &Value, root: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
 	metadata["packages"]
 		.as_array()
 		.ok_or("cargo metadata listed no packages")?
@@ -1366,6 +1425,20 @@ fn members(options: &Options) -> Result<Vec<(PathBuf, PathBuf)>, String> {
 			Ok((path, relative))
 		})
 		.collect()
+}
+
+/// Translates cross's build-output mount, or its legacy project mount for an explicit target dir.
+fn cross_artifact_on_host(executable: &Path, workspace: &Path, target: &Path) -> PathBuf {
+	if executable.starts_with(target) || executable.starts_with(workspace) {
+		return executable.to_owned();
+	}
+	if let Ok(relative) = executable.strip_prefix("/target") {
+		target.join(relative)
+	} else if let Ok(relative) = executable.strip_prefix("/project") {
+		workspace.join(relative)
+	} else {
+		executable.to_owned()
+	}
 }
 
 /// The host's path of a member's `manifest`, wherever the workspace was mounted: the member whose
@@ -2537,6 +2610,7 @@ mod tests {
 	fn batch(first: Attempt, alone: Solo) -> (Vec<Outcome>, bool) {
 		let binary = Binary {
 			label: "fx".to_owned(),
+			priority: BuildPriority::default(),
 			libtest: true,
 			shuffle: false,
 			launch: Launch::Cross { args: Vec::new() },
@@ -2864,6 +2938,17 @@ mod tests {
 			Some("/home/me/ws/x/a/Cargo.toml".into())
 		);
 		assert_eq!(found("/project/b/Cargo.lock"), None);
+
+		let workspace = Path::new("/home/me/ws");
+		let target = Path::new("/home/me/build");
+		assert_eq!(
+			cross_artifact_on_host(Path::new("/target/triple/debug/deps/test"), workspace, target),
+			target.join("triple/debug/deps/test")
+		);
+		assert_eq!(
+			cross_artifact_on_host(Path::new("/project/custom/debug/deps/test"), workspace, target),
+			workspace.join("custom/debug/deps/test")
+		);
 	}
 
 	#[test]
@@ -2873,10 +2958,12 @@ mod tests {
 			"manifest_path": "/w/a/Cargo.toml",
 			"target": {"name": "run", "kind": ["test"]},
 			"profile": {"test": true},
+			"fresh": true,
 			"executable": "/w/target/debug/deps/run-0123",
 		});
 		let built = artifact(&message).unwrap().unwrap();
 		assert_eq!(built.executable, Path::new("/w/target/debug/deps/run-0123"));
+		assert!(built.fresh);
 		assert_eq!(label("a", &built), "a::run");
 		// A binary built for an integration test to run is no test binary.
 		let bin = serde_json::json!({
@@ -2900,6 +2987,7 @@ mod tests {
 		);
 		let of = |kind: &str, name: &str| Artifact {
 			executable: PathBuf::new(),
+			fresh: false,
 			kind: kind.to_owned(),
 			name: name.to_owned(),
 			manifest: path.clone(),
@@ -2937,6 +3025,7 @@ mod tests {
 	#[cfg(unix)]
 	fn slow_binary(script: &str) -> Binary {
 		Binary {
+			priority: BuildPriority::default(),
 			label: "fx".to_owned(),
 			libtest: true,
 			shuffle: false,

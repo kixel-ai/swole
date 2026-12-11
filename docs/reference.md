@@ -652,6 +652,16 @@ benchmark's groups as `noise`, by measure: the `absolute` spread, the `mean_leas
 `bench` judges its timing by [floors of its own](#timing-floors), and a `sim` compare learns no
 floors.
 
+## Test dispatch
+
+By default, `swole test` starts batches from newly compiled or relinked binaries before
+batches from untouched binaries. Within each group the most recently written binaries go
+first. `--shuffle <seed>` randomizes dispatch order.
+
+After a failed batch, swole stops starting new batches and reports how many it skipped.
+Dispatched batches finish, including resuming after a crash or timeout, and their passing
+results can still populate the test cache. Use `--no-fail-fast` to run every batch.
+
 ## Quick
 
 `swole quick`, an agent's local spot-check, counts each benchmark of
