@@ -463,6 +463,9 @@ pub fn test(args: &[String]) -> Result<(), String> {
 	// What a build reads must not change after this, for its record to hold what Cargo read.
 	let since = SystemTime::now();
 	let mut units = packages::Built::default();
+	if let (true, Some(metadata)) = (default_targets && request.is_some(), &metadata) {
+		units.note_planned(metadata)?;
+	}
 	let mut binaries = build(
 		dir,
 		&options,

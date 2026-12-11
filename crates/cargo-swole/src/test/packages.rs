@@ -351,11 +351,26 @@ pub(crate) struct Built {
 	artifacts: ArtifactDirs,
 	/// Each local package's manifest, by Cargo's package id.
 	local: BTreeMap<String, PathBuf>,
+	/// Manifests whose targets affected default selection, even if Cargo built no unit of them.
+	planned: BTreeSet<PathBuf>,
 	/// Each package's build-script executions, keyed by `OUT_DIR`, with the variables each sets.
 	scripts: BTreeMap<String, BTreeMap<PathBuf, BTreeSet<String>>>,
 }
 
 impl Built {
+	pub(super) fn note_planned(&mut self, metadata: &Value) -> Result<(), String> {
+		let packages = metadata["packages"]
+			.as_array()
+			.ok_or("cargo metadata listed no packages")?;
+		for package in packages {
+			let manifest = package["manifest_path"]
+				.as_str()
+				.ok_or("cargo metadata listed no manifest")?;
+			self.planned.insert(PathBuf::from(manifest));
+		}
+		Ok(())
+	}
+
 	/// Notes the unit a message of `cargo --message-format=json` reports, if any.
 	pub(crate) fn note(&mut self, message: &Value) -> Result<(), String> {
 		let Some(id) = message["package_id"].as_str() else {
@@ -513,7 +528,7 @@ pub(super) fn record(
 		);
 		return Ok(());
 	}
-	let manifests: BTreeSet<&PathBuf> = built.local.values().collect();
+	let manifests = inputs.packages.keys();
 	let Some(target) = roots.target().first().and_then(|target| {
 		roots
 			.in_workspace(target)
@@ -522,7 +537,7 @@ pub(super) fn record(
 		return Ok(());
 	};
 	let mut names = Vec::new();
-	for manifest in &manifests {
+	for manifest in manifests.clone() {
 		let Some(name) = roots
 			.relative(manifest)
 			.or_else(|| manifest.to_str().map(str::to_owned))
@@ -531,10 +546,10 @@ pub(super) fn record(
 		};
 		names.push(name);
 	}
-	for (manifest, name) in manifests.iter().zip(&names) {
+	for (manifest, name) in manifests.zip(&names) {
 		let lines: Vec<String> = binaries
 			.iter()
-			.filter(|binary| binary.manifest == **manifest)
+			.filter(|binary| binary.manifest == *manifest)
 			.map(|binary| {
 				json!({
 					"label": binary.label,
@@ -550,7 +565,7 @@ pub(super) fn record(
 				.to_string()
 			})
 			.collect();
-		let package = inputs.packages.get(*manifest).map_or(&[][..], Vec::as_slice);
+		let package = &inputs.packages[manifest];
 		cache.store(&request.key(cache, name), package, &lines, elapsed)?;
 	}
 	// The workspace's last, as it names the packages a lookup then needs.
@@ -616,7 +631,7 @@ fn inputs(
 				.is_some_and(|home| path.starts_with(home.join("registry")) || path.starts_with(home.join("git")))
 	};
 	let mut packages: BTreeMap<PathBuf, BTreeSet<Input>> = BTreeMap::new();
-	for manifest in built.local.values() {
+	for manifest in built.local.values().chain(&built.planned).collect::<BTreeSet<_>>() {
 		let inputs = packages.entry(manifest.clone()).or_default();
 		inputs.extend(file(manifest));
 		// Cargo finds targets it is not told of by what these directories, and each directory in

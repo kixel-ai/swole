@@ -840,7 +840,8 @@ pub(crate) fn default_test_targets(dir: &Path, args: &[String], metadata: &Value
 				selectors.push(arg.clone());
 				selectors.extend(rest.next().cloned());
 			}
-			"--workspace" | "--all" | "--all-features" | "--no-default-features" => selectors.push(arg.clone()),
+			"--all" => selectors.push("--workspace".to_owned()),
+			"--workspace" | "--all-features" | "--no-default-features" => selectors.push(arg.clone()),
 			_ if ["-p", "-F", "--package=", "--exclude=", "--features=", "--target="]
 				.iter()
 				.any(|prefix| arg.starts_with(prefix)) =>

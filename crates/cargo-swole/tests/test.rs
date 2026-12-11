@@ -530,6 +530,11 @@ required-features = ["gated"]
 	assert!(!ok && report.contains("gated bench was compiled"), "{report}");
 	let (ok, report) = run(&["--", "-papp", "--features=gated"]);
 	assert!(!ok && report.contains("gated bench was compiled"), "{report}");
+	let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+	write("Cargo.toml", &format!("{manifest}default-members = [\"app\"]\n"));
+	let (ok, report) = run(&["--", "--all"]);
+	assert!(ok && report.contains("3 passed"), "{report}");
+	write("Cargo.toml", &manifest);
 	for (selector, expected) in [
 		(&["--", "--bench", "libtest"][..], "libtest bench ran"),
 		(&["--", "-p", "app", "--benches"][..], "custom bench ran"),
@@ -1830,6 +1835,70 @@ mod embeds {
 			assert!(!passed && report.contains("edited a lint-only target"), "{report}");
 			std::fs::write(path, source).unwrap();
 		}
+	}
+
+	#[test]
+	fn an_unbuilt_members_manifest_invalidates_a_cached_target_plan() {
+		let dir = root_fixture("swole-test-cache-unbuilt-member", false);
+		let root = dir.join("Cargo.toml");
+		let manifest = std::fs::read_to_string(&root).unwrap();
+		std::fs::write(
+			root,
+			format!("{manifest}members = [\"extension\"]\nresolver = \"3\"\n[features]\ngated = []\n[[bench]]\nname = \"gated\"\nrequired-features = [\"gated\"]\n"),
+		).unwrap();
+		let extension = r#"
+[package]
+name = "extension"
+version = "0.1.0"
+edition = "2024"
+[lib]
+crate-type = ["cdylib"]
+test = false
+[features]
+gated = []
+[[bench]]
+name = "gated"
+"#;
+		for subdir in ["benches", "extension/benches", "extension/src"] {
+			std::fs::create_dir_all(dir.join(subdir)).unwrap();
+		}
+		let extension_manifest = dir.join("extension/Cargo.toml");
+		std::fs::write(
+			&extension_manifest,
+			format!("{extension}required-features = [\"gated\"]\n"),
+		)
+		.unwrap();
+		std::fs::write(
+			dir.join("extension/src/lib.rs"),
+			"#[cfg(test)] compile_error!(\"built extension test\");",
+		)
+		.unwrap();
+		std::fs::write(dir.join("extension/benches/gated.rs"), "").unwrap();
+		std::fs::write(
+			dir.join("benches/gated.rs"),
+			"compile_error!(\"bench selected by the new plan\");",
+		)
+		.unwrap();
+		let run = || {
+			packages_run(
+				&dir,
+				&dir.join("cache"),
+				&["--no-clippy", "--", "--workspace", "--features", "root/gated"],
+				&[],
+			)
+		};
+		let (passed, report) = run();
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(passed, "{report}");
+		let (passed, report) = run();
+		assert!(passed && report.contains(SKIPPED), "{report}");
+		std::fs::write(extension_manifest, extension).unwrap();
+		let (passed, report) = run();
+		assert!(!passed && report.contains("bench selected by the new plan"), "{report}");
 	}
 
 	#[test]
