@@ -68,6 +68,16 @@ none's.
 
 `cargo swole <command>` is the same as `swole <command>`.
 
+## Test
+
+By default, `swole test` compiles tests, examples and benchmarks in one Cargo build and lints
+them with Clippy. It observes Cargo's `required-features` and preserves library and binary
+`test = false` settings. When selected packages opt out of tests but still opt into benchmarks,
+benchmarks sharing a name are compiled only if every selected package defining that name has
+its required features enabled. Explicit target selectors after `--` replace the defaults.
+Benchmark targets run only with `--bench <name>` or `--benches`. The default runs an example
+only if it declares `test = true`.
+
 ## What it counts
 
 `swole sim` counts, in a Cargo workspace, its benchmark targets, written with [swole](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md)

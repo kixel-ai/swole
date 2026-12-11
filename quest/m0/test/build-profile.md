@@ -26,7 +26,3 @@ Implementation guidance:
   - A workspace without `[profile.dev]` (and one with `[profile.dev] debug = true` in `Cargo.toml`) builds with `line-tables-only` and `build-override.debug = false`, and a panicking test still prints `file:line` in its backtrace.
   - Explicit `CARGO_PROFILE_DEV_DEBUG=true` (alone, inherited by `test`), `CARGO_PROFILE_TEST_DEBUG=true`, and `--config profile.dev.debug=true` override `swole`'s default and do not reuse a `line-tables-only` pre-build cache entry.
   - `--release` and `--profile=release` leave release profile debug settings alone.
-
-## Related
-
-- [Default swole test to compiling benches and examples alongside --tests while running only tests](/quest/m0/test/all-targets.md)

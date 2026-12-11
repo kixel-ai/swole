@@ -43,6 +43,9 @@ others reruns alone, to tell a test that broke from one an earlier test's state 
 filters, runs only the tests whose names contain one. Cargo's configured target runner runs
 each binary.
 
+By default builds benches and examples alongside tests, with Cargo's required features
+and library and binary test opt-outs. Benches run only with Cargo --bench or --benches.
+
 Native Linux batches get private loopback and IPC, a fresh writable TMPDIR and Cargo's test
 environment with ambient variables removed, but for RUST_BACKTRACE and RUST_LOG. Private mounts
 and Landlock restrict file changes to TMPDIR. Dynamically linked GNU x86_64 and aarch64 Linux
@@ -97,6 +100,16 @@ struct Options {
 }
 
 impl Options {
+	fn selects_targets(&self) -> bool {
+		self.cargo.iter().any(|arg| cargo::test_target_flag(arg))
+	}
+
+	fn runs_benches(&self) -> bool {
+		self.cargo
+			.iter()
+			.any(|arg| arg == "--bench" || arg.starts_with("--bench=") || arg == "--benches")
+	}
+
 	fn parse(args: &[String]) -> Result<Self, String> {
 		let mut options = Options {
 			filters: Vec::new(),
@@ -429,19 +442,32 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		return Ok(());
 	}
 	let dir = Path::new(".");
-	let layout = options
-		.caches()
-		.then(|| cargo::workspace_layout(dir, &options.cargo))
+	let default_targets = !options.selects_targets();
+	let metadata = (options.caches() || default_targets || options.cross)
+		.then(|| cargo::workspace_metadata(dir, &options.cargo))
+		.transpose()?;
+	let layout = metadata
+		.as_ref()
+		.filter(|_| options.caches())
+		.map(|metadata| cargo::metadata_layout(dir, &options.cargo, metadata))
 		.transpose()?;
 	if let Some((workspace, target)) = &layout {
 		settle(dir, &options.cargo, workspace, target);
 	}
+	let targets = metadata
+		.as_ref()
+		.filter(|_| default_targets)
+		.map(|metadata| cargo::default_test_targets(dir, &options.cargo, metadata))
+		.transpose()?
+		.unwrap_or_default();
 	// What a build reads must not change after this, for its record to hold what Cargo read.
 	let since = SystemTime::now();
 	let mut units = packages::Built::default();
 	let mut binaries = build(
 		dir,
 		&options,
+		metadata.as_ref(),
+		targets,
 		layout.as_ref().map(|(workspace, _)| workspace.as_path()),
 		&mut units,
 	)?;
@@ -814,6 +840,17 @@ struct Artifact {
 	kind: String,
 	name: String,
 	manifest: PathBuf,
+	test: bool,
+}
+
+impl Artifact {
+	fn runs(&self, options: &Options) -> bool {
+		match self.kind.as_str() {
+			"bench" => options.runs_benches(),
+			"example" => self.test || options.selects_targets(),
+			_ => true,
+		}
+	}
 }
 
 /// The test binary a cargo message reports built, if it reports one.
@@ -835,6 +872,7 @@ fn artifact(message: &Value) -> Result<Option<Artifact>, String> {
 		kind: field(&message["target"]["kind"][0], "a kind")?,
 		name: field(&message["target"]["name"], "a name")?,
 		manifest: PathBuf::from(field(&message["manifest_path"], "a manifest")?),
+		test: message["target"]["test"] == true,
 	}))
 }
 
@@ -883,30 +921,8 @@ fn label(package: &str, artifact: &Artifact) -> String {
 	}
 }
 
-/// What swole adds to every cargo test it runs: the targets libtest runs unless the caller
-/// names some, and the lints.
-fn shared_args(options: &Options, config: &cargo_config2::Config) -> Result<Vec<String>, String> {
-	let mut args = Vec::new();
-	let selects = options.cargo.iter().any(|arg| {
-		let flag = arg.split('=').next().unwrap_or(arg);
-		[
-			"--lib",
-			"--bin",
-			"--bins",
-			"--test",
-			"--tests",
-			"--bench",
-			"--benches",
-			"--example",
-			"--examples",
-			"--all-targets",
-		]
-		.contains(&flag)
-	});
-	if !selects {
-		// Every target libtest runs, leaving out benchmarks, examples, and doc tests.
-		args.push("--tests".to_owned());
-	}
+/// What swole adds to every cargo test it runs, besides target selection.
+fn shared_args(options: &Options, config: &cargo_config2::Config, args: &mut Vec<String>) -> Result<(), String> {
 	if options.clippy {
 		if let Some(wrapper) = &config.build.rustc_workspace_wrapper {
 			return Err(format!(
@@ -930,7 +946,7 @@ fn shared_args(options: &Options, config: &cargo_config2::Config) -> Result<Vec<
 		args.push("--config".to_owned());
 		args.push("build.warnings=\"deny\"".to_owned());
 	}
-	Ok(args)
+	Ok(())
 }
 
 /// Runs `cargo` with `args`, returning each test binary its messages report built, and noting
@@ -1005,6 +1021,8 @@ fn settle(dir: &Path, cargo: &[String], workspace: &Path, target: &Path) {
 fn build(
 	dir: &Path,
 	options: &Options,
+	metadata: Option<&Value>,
+	mut shared: Vec<String>,
 	remap: Option<&Path>,
 	units: &mut packages::Built,
 ) -> Result<Vec<Binary>, String> {
@@ -1064,11 +1082,12 @@ fn build(
 		runners.insert(triple.clone(), runner);
 	}
 	let launched: Vec<String> = launched.into_iter().map(|(triple, _)| triple).collect();
-	let shared = shared_args(options, &config)?;
+	shared_args(options, &config, &mut shared)?;
 	let mut manifests = BTreeMap::new();
 	eprintln!("swole: building tests in {}", dir.display());
 	if options.cross {
-		return cross(options, &host, &triples, &launched, &runners, &shared, &mut manifests);
+		let members = members(metadata.expect("cross needs host workspace metadata"))?;
+		return cross(options, &host, &triples, &launched, &runners, &shared, &members);
 	}
 	let captures = cargo::Scratch::create()?;
 	let helper = crate::perf::helper()?;
@@ -1146,6 +1165,10 @@ fn build(
 	let mut launches = cargo::launches(&captures.0)?;
 	let mut binaries = Vec::new();
 	for artifact in built {
+		if !artifact.runs(options) {
+			launches.remove(&artifact.executable);
+			continue;
+		}
 		let (package, libtest) = manifest(&mut manifests, &artifact)?;
 		let mut label = label(&package, &artifact);
 		let launch = launches.remove(&artifact.executable).ok_or(format!(
@@ -1242,7 +1265,7 @@ fn cross(
 	launched: &[String],
 	runners: &BTreeMap<String, Vec<OsString>>,
 	shared: &[String],
-	manifests: &mut BTreeMap<PathBuf, toml::Table>,
+	members: &[(PathBuf, PathBuf)],
 ) -> Result<Vec<Binary>, String> {
 	let configured: BTreeSet<String> = runners
 		.iter()
@@ -1250,7 +1273,6 @@ fn cross(
 		.map(|(triple, _)| triple.clone())
 		.collect();
 	unchainable(host, triples, &configured, false)?;
-	let members = members(options)?;
 	let mut command = Command::new("cross");
 	command
 		.args(["test", "--no-run", "--message-format=json-render-diagnostics"])
@@ -1264,16 +1286,20 @@ fn cross(
 		built.iter().any(|artifact| artifact.kind == "proc-macro"),
 	)?;
 	let mut binaries = Vec::new();
+	let mut manifests = BTreeMap::new();
 	for mut artifact in built {
+		if !artifact.runs(options) {
+			continue;
+		}
 		// The container's Cargo reports each path under its own mount of the workspace, such as
 		// cross's `/project`. The executable runs there, but swole reads the manifest here.
-		artifact.manifest = on_host(&artifact.manifest, &members)
+		artifact.manifest = on_host(&artifact.manifest, members)
 			.ok_or(format!(
 				"cross built a test binary of {}, which is no member of the workspace here",
 				artifact.manifest.display()
 			))?
 			.to_owned();
-		let (package, libtest) = manifest(manifests, &artifact)?;
+		let (package, libtest) = manifest(&mut manifests, &artifact)?;
 		let executable = artifact
 			.executable
 			.to_str()
@@ -1325,21 +1351,7 @@ fn unchainable(host: &str, triples: &[String], configured: &BTreeSet<String>, pr
 }
 
 /// The host's path of each workspace member's manifest, relative to the workspace's root.
-fn members(options: &Options) -> Result<Vec<(PathBuf, PathBuf)>, String> {
-	let mut command = Command::new("cargo");
-	command.args(["metadata", "--no-deps", "--format-version", "1"]);
-	if let Some(path) = cargo::manifest_path(&options.cargo) {
-		command.args(["--manifest-path", path]);
-	}
-	let out = command
-		.stderr(Stdio::inherit())
-		.output()
-		.map_err(|e| format!("cannot run cargo metadata: {e}"))?;
-	if !out.status.success() {
-		return Err(format!("cargo metadata failed ({})", out.status));
-	}
-	let metadata: Value =
-		serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata printed no JSON: {e}"))?;
+fn members(metadata: &Value) -> Result<Vec<(PathBuf, PathBuf)>, String> {
 	let root = metadata["workspace_root"]
 		.as_str()
 		.ok_or("cargo metadata named no workspace root")?;
@@ -2897,6 +2909,7 @@ mod tests {
 			kind: kind.to_owned(),
 			name: name.to_owned(),
 			manifest: path.clone(),
+			test: true,
 		};
 		assert_eq!(
 			manifest(&mut manifests, &of("test", "custom")).unwrap(),
