@@ -731,7 +731,8 @@ pub(crate) fn library_path() -> &'static str {
 	}
 }
 
-fn workspace_metadata(dir: &Path, args: &[String]) -> Result<Value, String> {
+/// Cargo's workspace metadata without resolving dependencies.
+pub(crate) fn workspace_metadata(dir: &Path, args: &[String]) -> Result<Value, String> {
 	let out = workspace(dir, args, &["metadata", "--format-version", "1", "--no-deps"])?;
 	serde_json::from_slice(&out).map_err(|e| format!("cargo metadata printed something not JSON: {e}"))
 }

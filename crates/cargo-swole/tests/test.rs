@@ -577,7 +577,16 @@ fn runs_each_binary_through_cross_with_init() {
 	// Two batches, so d_dirties and e_needs_clean never share a process.
 	let out = swole(
 		&dir,
-		&["--cross", "--no-clippy", "--jobs", "2", "--", "--target", &host],
+		&[
+			"--cross",
+			"--no-clippy",
+			"--no-fail-fast",
+			"--jobs",
+			"2",
+			"--",
+			"--target",
+			&host,
+		],
 	)
 	.env("PATH", path)
 	.env("FX_LOG", &log)
@@ -1530,7 +1539,7 @@ mod cached {
 		// A Nix shell entered in each checkout links its binaries with that checkout's `$out/lib`.
 		let shell = std::env::var("out").map(|out| format!("{out}/lib"));
 		let run_jobs = |dir: &Path, jobs: &str, args: &[&str]| {
-			let mut flags = vec!["--no-clippy", "--jobs", jobs];
+			let mut flags = vec!["--no-clippy", "--no-fail-fast", "--jobs", jobs];
 			flags.extend(args);
 			flags.push("cached::");
 			let mut linked = vec![format!("-rpath {}/outputs/out/lib", dir.display())];
@@ -1758,8 +1767,8 @@ mod embeds {
 		}
 		assert!(passed, "{report}");
 
-		// A new pass artifact is queued before the untouched failure, so the failure cannot stop
-		// it from dispatching. The previous pass cannot supply this binary's result.
+		// The rebuilt pass has the first queue slot, so it is dispatched by the time the
+		// untouched failure returns. The previous pass cannot supply this binary's result.
 		std::fs::write(&pass, "#[test] fn passing_batch() { std::hint::black_box(27); }\n").unwrap();
 		let (passed, report) = run("_batch");
 		assert!(

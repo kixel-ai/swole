@@ -254,6 +254,16 @@ struct BuildPriority {
 	modified: Reverse<Option<SystemTime>>,
 }
 
+impl BuildPriority {
+	fn new(fresh: bool, executable: &Path) -> Self {
+		let modified = std::fs::metadata(executable).and_then(|stat| stat.modified()).ok();
+		Self {
+			fresh,
+			modified: Reverse(modified),
+		}
+	}
+}
+
 /// A test binary the build made.
 struct Binary {
 	/// The package and target, as a test's name is shown beside.
@@ -854,7 +864,7 @@ fn clippy_driver(config: &cargo_config2::Config) -> Result<PathBuf, String> {
 /// A test binary a Cargo message reports built.
 struct Artifact {
 	executable: PathBuf,
-	priority: BuildPriority,
+	fresh: bool,
 	kind: String,
 	name: String,
 	manifest: PathBuf,
@@ -874,14 +884,9 @@ fn artifact(message: &Value) -> Result<Option<Artifact>, String> {
 			.map(str::to_owned)
 			.ok_or(format!("cargo reported a test binary without {what}"))
 	};
-	let executable = PathBuf::from(executable);
-	let modified = std::fs::metadata(&executable).and_then(|stat| stat.modified()).ok();
 	Ok(Some(Artifact {
-		executable,
-		priority: BuildPriority {
-			fresh: message["fresh"].as_bool().unwrap_or(false),
-			modified: Reverse(modified),
-		},
+		executable: PathBuf::from(executable),
+		fresh: message["fresh"].as_bool().unwrap_or(false),
 		kind: field(&message["target"]["kind"][0], "a kind")?,
 		name: field(&message["target"]["name"], "a name")?,
 		manifest: PathBuf::from(field(&message["manifest_path"], "a manifest")?),
@@ -1264,9 +1269,13 @@ fn build(
 				launch_env.remove(name);
 			}
 		}
+		let priority = options
+			.shuffle
+			.is_none()
+			.then(|| BuildPriority::new(artifact.fresh, &artifact.executable));
 		binaries.push(Binary {
 			label,
-			priority: artifact.priority,
+			priority: priority.unwrap_or_default(),
 			libtest,
 			shuffle: false,
 			launch: Launch::Native {
@@ -1301,7 +1310,18 @@ fn cross(
 		.map(|(triple, _)| triple.clone())
 		.collect();
 	unchainable(host, triples, &configured, false)?;
-	let members = members(options)?;
+	let metadata = cargo::workspace_metadata(Path::new("."), &options.cargo)?;
+	let workspace = Path::new(
+		metadata["workspace_root"]
+			.as_str()
+			.ok_or("cargo metadata named no workspace root")?,
+	);
+	let target = Path::new(
+		metadata["target_directory"]
+			.as_str()
+			.ok_or("cargo metadata named no target directory")?,
+	);
+	let members = members(&metadata, workspace)?;
 	let mut command = Command::new("cross");
 	command
 		.args(["test", "--no-run", "--message-format=json-render-diagnostics"])
@@ -1348,9 +1368,13 @@ fn cross(
 			args.push("--config".to_owned());
 			args.push(format!("target.{}.runner={runner}", toml::Value::from(triple.as_str())));
 		}
+		let priority = options.shuffle.is_none().then(|| {
+			let local = cross_artifact_on_host(&artifact.executable, workspace, target);
+			BuildPriority::new(artifact.fresh, &local)
+		});
 		binaries.push(Binary {
 			label: label(&package, &artifact),
-			priority: artifact.priority,
+			priority: priority.unwrap_or_default(),
 			libtest,
 			shuffle: false,
 			launch: Launch::Cross { args },
@@ -1376,25 +1400,8 @@ fn unchainable(host: &str, triples: &[String], configured: &BTreeSet<String>, pr
 	Ok(())
 }
 
-/// The host's path of each workspace member's manifest, relative to the workspace's root.
-fn members(options: &Options) -> Result<Vec<(PathBuf, PathBuf)>, String> {
-	let mut command = Command::new("cargo");
-	command.args(["metadata", "--no-deps", "--format-version", "1"]);
-	if let Some(path) = cargo::manifest_path(&options.cargo) {
-		command.args(["--manifest-path", path]);
-	}
-	let out = command
-		.stderr(Stdio::inherit())
-		.output()
-		.map_err(|e| format!("cannot run cargo metadata: {e}"))?;
-	if !out.status.success() {
-		return Err(format!("cargo metadata failed ({})", out.status));
-	}
-	let metadata: Value =
-		serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata printed no JSON: {e}"))?;
-	let root = metadata["workspace_root"]
-		.as_str()
-		.ok_or("cargo metadata named no workspace root")?;
+/// The host's path of each workspace member's manifest and its path relative to the workspace.
+fn members(metadata: &Value, root: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
 	metadata["packages"]
 		.as_array()
 		.ok_or("cargo metadata listed no packages")?
@@ -1412,6 +1419,20 @@ fn members(options: &Options) -> Result<Vec<(PathBuf, PathBuf)>, String> {
 			Ok((path, relative))
 		})
 		.collect()
+}
+
+/// Translates cross's build-output mount, or its legacy project mount for an explicit target dir.
+fn cross_artifact_on_host(executable: &Path, workspace: &Path, target: &Path) -> PathBuf {
+	if executable.starts_with(target) || executable.starts_with(workspace) {
+		return executable.to_owned();
+	}
+	if let Ok(relative) = executable.strip_prefix("/target") {
+		target.join(relative)
+	} else if let Ok(relative) = executable.strip_prefix("/project") {
+		workspace.join(relative)
+	} else {
+		executable.to_owned()
+	}
 }
 
 /// The host's path of a member's `manifest`, wherever the workspace was mounted: the member whose
@@ -2709,6 +2730,17 @@ mod tests {
 			Some("/home/me/ws/x/a/Cargo.toml".into())
 		);
 		assert_eq!(found("/project/b/Cargo.lock"), None);
+
+		let workspace = Path::new("/home/me/ws");
+		let target = Path::new("/home/me/build");
+		assert_eq!(
+			cross_artifact_on_host(Path::new("/target/triple/debug/deps/test"), workspace, target),
+			target.join("triple/debug/deps/test")
+		);
+		assert_eq!(
+			cross_artifact_on_host(Path::new("/project/custom/debug/deps/test"), workspace, target),
+			workspace.join("custom/debug/deps/test")
+		);
 	}
 
 	#[test]
@@ -2723,7 +2755,7 @@ mod tests {
 		});
 		let built = artifact(&message).unwrap().unwrap();
 		assert_eq!(built.executable, Path::new("/w/target/debug/deps/run-0123"));
-		assert!(built.priority.fresh);
+		assert!(built.fresh);
 		assert_eq!(label("a", &built), "a::run");
 		// A binary built for an integration test to run is no test binary.
 		let bin = serde_json::json!({
@@ -2747,7 +2779,7 @@ mod tests {
 		);
 		let of = |kind: &str, name: &str| Artifact {
 			executable: PathBuf::new(),
-			priority: BuildPriority::default(),
+			fresh: false,
 			kind: kind.to_owned(),
 			name: name.to_owned(),
 			manifest: path.clone(),
