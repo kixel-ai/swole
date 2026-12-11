@@ -27,4 +27,3 @@ Implementation guidance:
 - [#292](https://github.com/kixel-ai/swole/issues/292) - closed by [drop-cargo-config2](/quest/m1/drop-cargo-config2.md) once both halves land
 - [swole test: configless deterministic Rust test runner](/quest/m0/test/README.md) - its wrap-up switches `just test` onto `swole test` once all children merge
 - [Collapse cargo-swole test and wrapper binary targets](/quest/m0/ci-collapse-targets.md) - companion `m0` CI/build speedup
-- [Parallelize and cache cargo-swole/build.rs preload builds](/quest/m0/ci-parallel-preloads.md) - companion `m0` CI/build speedup
