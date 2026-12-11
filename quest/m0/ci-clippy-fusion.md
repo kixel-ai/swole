@@ -22,6 +22,13 @@ Implementation guidance:
   - In `windows`, pass `--config 'build.rustc-workspace-wrapper="clippy-driver"' --config 'build.warnings="deny"'` to `cargo test --locked --workspace --all-targets` so Windows compiles and lints once without leaking env vars into child test processes.
 - Verify `just ci` passes locally (including all `swole test` `--no-clippy` and `--allow-warnings` integration fixtures), confirm a deliberate clippy warning in a workspace crate or preload source still fails `just test`, and record the local wall/CPU speedup in the PR body.
 
+## Waiting
+
+- Maintainer: Local `cargo` here is the mbx shim, and mbx 2.0.0 skips its cache entirely (`Cargo's compiler wrapper configuration cannot be resolved; running Cargo without the cache`) whenever `--config` sets `build.rustc-workspace-wrapper`. Measured on the agent host after a one-line edit to `crates/cargo-swole/src/lib.rs`, two-pass `clippy` + `test --no-run` + `doc` costs 43.3 s CPU (14.6 s wall), then 10.6 s CPU on the next edit with mbx's learned incremental, while the fused build costs 24.7 to 31.5 s CPU (7.5 to 10.7 s wall) every time; cold under plain cargo (CI), fusion cuts 82.4 s CPU / 19.0 s wall to 59.0 s / 10.9 s. The bypass also breaks `just test`: nested `swole bench --save-builds` runs go through mbx, which sets `CARGO_INCREMENTAL` and `PATH` the bypassed outer test process lacks, so `tests/bench.rs`'s `reuses_a_clean_commits_linked_benchmarks_with_its_package_fixtures` and `saves_builds_whose_cargo_env_names_a_dropped_linker_variable` fail with `unsupported launch variable`. How should fusion proceed?
+  - Wait for mbx (Recommended) - park fusion until mbx caches a `--config` clippy-driver workspace wrapper as it already does `cargo clippy`'s `RUSTC_WORKSPACE_WRAPPER` (needs an issue on jdx/mr-boxington, outside the authorized orgs); local pre-push `just ci` is the dominant CPU consumer, so fusing now costs more than it saves
+  - Fuse only in check.yml - pass the flags in the plain-cargo `macos` and `windows` jobs now and keep local `just ci` two-pass, splitting CI's commands from `just`'s
+  - Fuse everywhere now - accept the local mbx regression and make the nested-`swole bench` env comparison tolerate an mbx-bypassed parent
+
 ## Related
 
 - [#292](https://github.com/kixel-ai/swole/issues/292) - closed by [drop-cargo-config2](/quest/m1/drop-cargo-config2.md) once both halves land
