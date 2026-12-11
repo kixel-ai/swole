@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/kixel-ai/swole/compare/swole-v0.1.3...swole-v0.2.0) - 2026-12-11
+
+### Added
+
+- *(bench)* count hardware events on Windows through an elevated ETW session
+
+### Fixed
+
+- *(etw)* version the swole windows record so an older base harness still pairs
+- *(etw)* mark a counted call threaded only for threads the harness was told started
+- *(windows)* check only thread lifetimes in uncounted calls, and look for live threads at heap call edges
+- *(windows)* sum told-of threads' cycles without allocating, and finish the Windows epic
+- *(windows)* leave out threads the TLS callback is never told of, as the loader's workers
+- *(windows)* label threaded only when another thread ran inside a sample
+- *(bench)* build the hardware fixture's glibc parts on Linux alone
+- *(sim)* patch rdtsc, rdtscp, rdrand, and rdseed to ud2 and emulate them in setup ([#232](https://github.com/kixel-ai/swole/pull/232))
+
+### Other
+
+- Merge remote-tracking branch 'origin/main' into quest/m1/windows/thread-activity
+- Merge remote-tracking branch 'origin/main' into quest/m1/windows/thread-activity
+- Merge remote-tracking branch 'origin/main' into quest/m1/readme-ai-first
+- answer review round 1 of the README split
+- Merge remote-tracking branch 'origin/main' into quest/m1/readme-ai-first
+- Merge remote-tracking branch 'origin/main' into quest/m1/swole-sim/core
+- Fix SwoleSim accounting, guest execution, and cache replay findings
+- Add the opt-in SwoleSim translator and single-pass heap counts
+- Merge remote-tracking branch 'origin/main' into quest/m1/windows/counters
+- split README into a landing page, reference, and agent workflow
+
 ## [0.1.3](https://github.com/kixel-ai/swole/compare/swole-v0.1.2...swole-v0.1.3) - 2026-12-05
 
 ### Fixed
