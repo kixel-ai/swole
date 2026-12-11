@@ -1,2 +1,2 @@
 * text=auto eol=lf
-quest/** merge=quest
+quest/**/*.md merge=quest
