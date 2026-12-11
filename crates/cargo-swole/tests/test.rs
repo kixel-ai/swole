@@ -233,6 +233,72 @@ fn alive(pid: &str) -> bool {
 }
 
 #[test]
+fn tests_keep_panic_lines_with_small_debug_info_and_honor_explicit_profiles() {
+	let dir = scratch("swole-test-profiles");
+	let manifest = "[package]\nname = 'fx_profile'\nversion = '0.1.0'\nedition = '2024'\n[workspace]\n";
+	let lib = dir.join("src/lib.rs");
+	std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+	let run = |i, settings, env: &[(&str, &str)], cargo: &[&str], debug: Option<&str>, checks_build_script| {
+		std::fs::write(dir.join("Cargo.toml"), format!("{manifest}{settings}")).unwrap();
+		// Make Cargo print a rustc invocation for this case, even when the profile stays the same.
+		std::fs::write(&lib, format!("#[test]\nfn broken() {{ panic!(\"broken {i}\"); }}\n")).unwrap();
+		if checks_build_script {
+			std::fs::write(dir.join("build.rs"), format!("fn main() {{ /* {i} */ }}\n")).unwrap();
+		}
+		let mut args = vec!["--no-clippy", "--", "-vv"];
+		args.extend(cargo);
+		let out = swole(&dir, &args)
+			.env("RUST_BACKTRACE", "1")
+			.env_remove("CARGO_PROFILE_DEV_DEBUG")
+			.env_remove("CARGO_PROFILE_TEST_DEBUG")
+			.env_remove("CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG")
+			.env_remove("CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG")
+			.envs(env.iter().copied())
+			.output()
+			.unwrap();
+		let report = text(&out);
+		let rustc = |name| {
+			report
+				.lines()
+				.find(|line| line.contains("Running `") && line.contains(name))
+				.unwrap_or_else(|| panic!("no compiler invocation for {name}:\n{report}"))
+		};
+		let flags = rustc("--crate-name fx_profile");
+		assert!(!out.status.success() && report.contains("src/lib.rs:2:"), "{report}");
+		assert_eq!(flags.contains("-C debuginfo="), debug.is_some(), "{flags}");
+		if let Some(debug) = debug {
+			assert!(flags.contains(debug), "{flags}");
+			assert!(
+				report
+					.lines()
+					.any(|line| { line.trim_start().starts_with("at ") && line.contains("src/lib.rs:2:") }),
+				"{report}"
+			);
+		}
+		if checks_build_script {
+			let flags = rustc("--crate-name build_script_build");
+			assert!(!flags.contains("-C debuginfo="), "{flags}");
+		}
+	};
+	let tables = Some("-C debuginfo=line-tables-only");
+	let full = Some("-C debuginfo=2");
+	run(0, "", &[], &[], tables, true);
+	run(
+		1,
+		"[profile.dev]\ndebug = true\n[profile.dev.build-override]\ndebug = true\n",
+		&[],
+		&[],
+		tables,
+		true,
+	);
+	run(2, "", &[("CARGO_PROFILE_DEV_DEBUG", "true")], &[], full, false);
+	run(3, "", &[("CARGO_PROFILE_TEST_DEBUG", "true")], &[], full, false);
+	run(4, "", &[], &["--config", "profile.dev.debug=true"], full, false);
+	run(5, "", &[], &["--release"], None, false);
+	run(6, "", &[], &["--profile=release"], None, false);
+}
+
+#[test]
 fn names_each_broken_test_and_runs_the_rest() {
 	let dir = fixture("swole-test-broken", "");
 	let pids = dir.join("pids");
@@ -1819,6 +1885,23 @@ fn reads_schema() {
 		let (passed, report) = run(
 			&other,
 			&["--no-clippy", "--allow-warnings", "--", "--features", "app/extra"],
+		);
+		assert!(passed && !report.contains(SKIPPED), "{report}");
+
+		for name in ["CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG"] {
+			let (passed, report) =
+				packages_run(&other, &cache, &["--no-clippy", "--allow-warnings"], &[(name, "true")]);
+			assert!(passed && !report.contains(SKIPPED), "{report}");
+		}
+		let (passed, report) = run(
+			&other,
+			&[
+				"--no-clippy",
+				"--allow-warnings",
+				"--",
+				"--config",
+				"profile.dev.debug=true",
+			],
 		);
 		assert!(passed && !report.contains(SKIPPED), "{report}");
 	}

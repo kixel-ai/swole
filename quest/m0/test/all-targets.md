@@ -29,7 +29,3 @@ Implementation guidance:
   - A bench target (both `harness = false` and default-harness) that panics or aborts if executed is compiled and linted by plain `swole test` without running, and *does* run when `--benches` or `--bench <name>` is passed explicitly.
   - Explicit `--lib` / `--tests` / `--test <name>` still build only the requested targets.
   - Editing a bench or example source file invalidates the pre-build cache on a subsequent `swole test` run.
-
-## Related
-
-- [Default swole test to line-tables-only debuginfo and debugless build-overrides](/quest/m0/test/build-profile.md)

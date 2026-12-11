@@ -40,5 +40,4 @@ Implementation guidance:
 ## Related
 
 - [Schedule freshly built test binaries first and default swole test to fail-fast](/quest/m0/test/fail-fast.md)
-- [Default swole test to line-tables-only debuginfo and debugless build-overrides](/quest/m0/test/build-profile.md)
 - [swole check: compile and lint using swole test's exact build without running tests](/quest/m0/test/check.md)
