@@ -2106,4 +2106,197 @@ fn reads_schema() {
 		// Only the edits Cargo ignores matched.
 		assert_eq!(matched, 2);
 	}
+
+	#[test]
+	fn caches_loaded_elf_and_validates_self_exe_reads() {
+		let dir = scratch("swole-test-elf-digest");
+		std::fs::create_dir_all(dir.join("src/bin")).unwrap();
+		std::fs::create_dir_all(dir.join("tests")).unwrap();
+		std::fs::write(
+			dir.join("Cargo.toml"),
+			"[package]\nname = \"fx\"\nedition = \"2024\"\n\n[workspace]\n",
+		)
+		.unwrap();
+		std::fs::write(dir.join("src/lib.rs"), "pub fn val() -> i32 { 42 }\n").unwrap();
+		std::fs::write(
+			dir.join("src/bin/helper.rs"),
+			"fn main() {\n\tlet bytes = std::fs::read(\"/proc/self/exe\").unwrap();\n\tassert!(bytes.starts_with(b\"\\x7fELF\"));\n}\n",
+		)
+		.unwrap();
+		let suite = r#"#[test]
+fn plain() {
+	assert_eq!(fx::val(), 42);
+}
+
+#[test]
+fn reads_current_exe_link() {
+	let exe = std::env::current_exe().unwrap();
+	assert!(!exe.as_os_str().is_empty());
+}
+
+#[test]
+fn probes_and_relaunches_own_exe() {
+	let exe = std::env::current_exe().unwrap();
+	assert!(std::fs::metadata(&exe).unwrap().is_file());
+	let listed = std::process::Command::new(exe).arg("--list").output().unwrap();
+	assert!(listed.status.success());
+}
+
+#[test]
+fn opens_proc_self_exe() {
+	let bytes = std::fs::read("/proc/self/exe").unwrap();
+	assert!(bytes.starts_with(b"\x7fELF"));
+}
+
+#[test]
+fn opens_proc_thread_self_exe() {
+	let bytes = std::fs::read("/proc/thread-self/exe").unwrap();
+	assert!(bytes.starts_with(b"\x7fELF"));
+}
+
+#[test]
+fn opens_own_binary_path() {
+	let bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+	assert!(bytes.starts_with(b"\x7fELF"));
+}
+
+#[test]
+fn spawns_child_opening_proc_self_exe() {
+	let helper = std::env::var("CARGO_BIN_EXE_helper").unwrap();
+	let status = std::process::Command::new(helper).status().unwrap();
+	assert!(status.success());
+}
+"#;
+		std::fs::write(dir.join("tests/elf_digest.rs"), suite).unwrap();
+
+		let cache = dir.join("cache");
+		let run = |args: &[&str]| {
+			let mut flags = vec!["--no-clippy"];
+			flags.extend_from_slice(args);
+			flags.extend_from_slice(&["--", "--test", "elf_digest"]);
+			packages_run(&dir, &cache, &flags, &[])
+		};
+
+		let (passed, report) = run(&[]);
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(
+			passed && report.contains("7 passed") && !report.contains("replayed"),
+			"{report}"
+		);
+
+		// A batch that recorded `self:exe` always misses pre-build replay (even with nothing edited),
+		// then hits the post-build batch cache while the binary is unchanged.
+		let (passed, report) = run(&["opens_proc_self_exe"]);
+		assert!(
+			passed && !report.contains(SKIPPED) && report.contains(REPLAYED_ONE),
+			"{report}"
+		);
+
+		// Link probes, stats and relaunches do not record `self:exe`. A child opening
+		// `/proc/self/exe` records its own binary. These batches all replay before Cargo.
+		let (passed, report) = run(&[
+			"plain",
+			"reads_current_exe_link",
+			"probes_and_relaunches_own_exe",
+			"spawns_child",
+		]);
+		assert!(
+			passed && report.contains(SKIPPED) && report.contains("4 of 4 batches passed before"),
+			"{report}"
+		);
+
+		// Strip debuginfo from the built `elf_digest` test binary (keeping an unstripped copy on
+		// disk beside it): `e_shoff`/`e_shnum`/`e_shstrndx` move, yet `PT_LOAD` is unchanged.
+		let deps = dir.join("target/debug/deps");
+		let mut found = Vec::new();
+		for entry in std::fs::read_dir(&deps).unwrap() {
+			let path = entry.unwrap().path();
+			let name = path.file_name().unwrap().to_string_lossy();
+			if name.starts_with("elf_digest-") && !name.contains('.') && path.is_file() {
+				found.push(path);
+			}
+		}
+		assert_eq!(found.len(), 1, "expected one elf_digest test binary: {found:?}");
+		let binary = &found[0];
+		let backup = deps.join("elf_digest-unstripped");
+		std::fs::copy(binary, &backup).unwrap();
+		let stripped = deps.join("elf_digest-stripped");
+		let status = Command::new("objcopy")
+			.args(["--strip-debug"])
+			.arg(binary)
+			.arg(&stripped)
+			.status()
+			.unwrap();
+		assert!(status.success(), "objcopy --strip-debug failed");
+		assert_ne!(std::fs::read(binary).unwrap(), std::fs::read(&stripped).unwrap());
+		std::fs::rename(&stripped, binary).unwrap();
+
+		// The three `self:exe` batches miss after the full-file digest changes, and the stat
+		// and relaunch batch misses because its path observation holds that digest too.
+		let (passed, report) = run(&[]);
+		assert!(
+			passed
+				&& !report.contains(SKIPPED)
+				&& report.contains("3 of 7 batches passed before")
+				&& report.contains("7 passed"),
+			"{report}"
+		);
+
+		// Now that the stripped binary's passes are recorded, all batches hit on post-build
+		// lookup (while pre-build replay still skips Cargo only when no `self:exe` batch runs).
+		let (passed, report) = run(&[]);
+		assert!(
+			passed && !report.contains(SKIPPED) && report.contains("7 of 7 batches passed before"),
+			"{report}"
+		);
+
+		// Modifying the child binary invalidates `spawns_child_opening_proc_self_exe` (proving the
+		// child's `/proc/self/exe` open recorded the child binary, not the parent test binary).
+		// Overwrite `helper` in place so Cargo's hardlink to `deps/helper-<hash>` stays updated
+		// rather than being relinked back to the unstripped copy when Cargo checks freshness.
+		let helper = dir.join("target/debug/helper");
+		let helper_stripped = dir.join("target/debug/helper-stripped");
+		let status = Command::new("objcopy")
+			.args(["--strip-debug"])
+			.arg(&helper)
+			.arg(&helper_stripped)
+			.status()
+			.unwrap();
+		assert!(status.success(), "objcopy --strip-debug on helper failed");
+		let stripped_helper_bytes = std::fs::read(&helper_stripped).unwrap();
+		assert_ne!(std::fs::read(&helper).unwrap(), stripped_helper_bytes);
+		std::fs::remove_file(&helper_stripped).unwrap();
+		std::fs::write(&helper, &stripped_helper_bytes).unwrap();
+		for entry in std::fs::read_dir(&deps).unwrap() {
+			let path = entry.unwrap().path();
+			let name = path.file_name().unwrap().to_string_lossy();
+			if name.starts_with("helper-") && !name.contains('.') && path.is_file() {
+				std::fs::write(&path, &stripped_helper_bytes).unwrap();
+			}
+		}
+		let (passed, report) = run(&["spawns_child_opening_proc_self_exe"]);
+		assert!(
+			passed && !report.contains(SKIPPED) && !report.contains("replayed"),
+			"{report}"
+		);
+
+		// Shifting `line!()` in `.rodata` (prepending a blank line) changes the loaded-ELF digest
+		// and misses the cache for `plain`.
+		std::fs::write(dir.join("tests/elf_digest.rs"), format!("\n{suite}")).unwrap();
+		let (passed, report) = run(&["plain"]);
+		assert!(
+			passed && !report.contains(SKIPPED) && !report.contains("replayed"),
+			"{report}"
+		);
+
+		// Removing the selected binary from disk causes pre-build replay to miss for `self:exe`
+		// batches (falling back to Cargo).
+		std::fs::remove_dir_all(dir.join("target")).unwrap();
+		let (passed, report) = run(&["opens_proc_self_exe"]);
+		assert!(passed && !report.contains(SKIPPED), "{report}");
+	}
 }
