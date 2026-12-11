@@ -2,9 +2,9 @@
 
 ## Goal
 
-`swole` gives coding agents single-command, machine-readable root-cause profiling across whole workspaces: per-benchmark hot functions with caller context in standalone `sim` and `bench`, explicit visibility into Valgrind-hidden CPU features and native-only rows, reliable allocation sites with size histograms, actionable host readiness (`swole doctor` and degraded-host hints), ranked single-run investigation flags, and tracefs syscall summaries.
+`swole` gives coding agents single-command, machine-readable root-cause profiling across whole workspaces: per-benchmark hot functions with caller context in standalone `sim`, explicit visibility into Valgrind/SwoleSim-hidden CPU features and native-only rows, reliable allocation sites, actionable host readiness (`swole doctor` and degraded-host hints), and clean non-Linux and `sim` triage output.
 
-Non-goals: modifying Valgrind's emulated CPU, supporting CodSpeed allocation sites, auto-mutating host sysctls or mounts, or adding per-benchmark config knobs.
+Non-goals: modifying Valgrind's emulated CPU, supporting CodSpeed allocation sites, auto-mutating host sysctls or mounts, adding per-benchmark config knobs, or maintaining `bench` `cycles:pp` sampling, `alloc_profile` histograms, expanded single-run `findings`, or `tracefs` syscall summaries (dropped in [prune](/quest/m0/prune/README.md)).
 
 ## Plan
 
@@ -15,4 +15,4 @@ Decided 2026-12-03 (maintainer, `/quest-plan`):
 
 Epic closeout work (once all child quests merge):
 
-- Run an end-to-end verification pass on a real `rind` or `moq` workspace exercising `swole doctor`, standalone `swole sim --report`, and standalone `swole bench --report` to confirm the JSON schema stays additive (`schema_version: 1`), stdout triage is concise on large suites, and `sim` repeatability tests still hold.
+- Run an end-to-end verification pass on a real `rind` or `moq` workspace exercising `swole doctor`, standalone `swole sim --report`, and standalone `swole bench --report` to confirm stdout triage is concise on large suites and `sim` repeatability tests still hold.

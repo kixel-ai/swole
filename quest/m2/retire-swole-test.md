@@ -2,7 +2,7 @@
 
 ## Goal
 
-Remove `swole test`, `swole check`, and their test-only preload shims (`test-preload.so`, `test-interpose.dylib`, `test_shim.rs`, `test_interpose.rs`, `src/test.rs`, `src/test/*`, and their tests and docs) once `kixel-ai/rust2`'s `vango test` takes over Rust test execution and caching across `moq`, `rind`, and `rust2`, returning `swole` to its benchmarking charter (`quick`, `sim`, `bench`, `inspect`, `bisect`, `doctor`, `report`).
+Remove `swole test`, `swole check`, and their test-only preload shims and `mbx-cache` plumbing (`test-preload.so`, `test-interpose.dylib`, `test_shim.rs`, `test_interpose.rs`, `src/test.rs`, `src/test/*`, `src/task_cache.rs`, `src/mbx.rs`, and their tests and docs) once `kixel-ai/rust2`'s `vango test` takes over Rust test execution and caching across `moq`, `rind`, and `rust2`, returning `swole` to its benchmarking charter (`sim`, `bench`, `inspect`, `doctor`).
 
 Non-goals: touching `swole`'s benchmarking modes, benchmark `preload.so` fingerprints, or `crates/swole`; removing `swole test` before downstream consumers have migrated onto `vango test`.
 
@@ -16,9 +16,9 @@ Implementation guidance:
 
 - Once `vango test` replaces `swole test` and `swole check` across `moq-dev/moq`, `kixel-ai/rind`, `kixel-ai/rust2`, and `kixel-ai/swole`'s own `justfile` / workflows:
   - Switch `swole`'s own `just test` / CI off `swole test` onto `vango test` (or plain `cargo` where `vango` does not apply).
-  - First extract the shared benchmark-cache primitives that `crates/cargo-swole/src/sim_cache.rs` imports from `crate::test` (`crate::test::cache::{Roots, current, unsettled}` and `crate::test::packages::{Built, Request}`) into a runner-level cache module, and retire the test-only `swole doctor` probes in `crates/cargo-swole/src/doctor.rs` (`crate::test::sandbox` and `crate::test::cache::io_uring`, bumping `doctor::SCHEMA_VERSION` if removing reported checks breaks readers).
-  - Then delete `crates/cargo-swole/src/test.rs`, `crates/cargo-swole/src/test/`, `crates/cargo-swole/test_shim.rs`, `crates/cargo-swole/test_interpose.rs`, their `build.rs` entries, test-only dependencies no longer used by `sim_cache` or benchmarking (check `landlock` and `cargo-config2` if still present), and `swole test` / `swole check` sections in `README.md`, `AGENTS.md`, and `docs/reference.md`.
-  - Verify `sim_cache` replay, `sim` fingerprints, and `just ci` stay green with zero benchmark regressions.
+  - Retire the test-only `swole doctor` probes in `crates/cargo-swole/src/doctor.rs` (`crate::test::sandbox` and `crate::test::cache::io_uring`, bumping `doctor::SCHEMA_VERSION` if removing reported checks breaks readers).
+  - Delete `crates/cargo-swole/src/test.rs`, `crates/cargo-swole/src/test/`, `crates/cargo-swole/src/task_cache.rs`, `crates/cargo-swole/src/mbx.rs`, `crates/cargo-swole/src/cargo/test_targets.rs`, `crates/cargo-swole/test_shim.rs`, `crates/cargo-swole/test_interpose.rs`, `crates/cargo-swole/tests/common/mbx.rs`, their `build.rs` entries, test-only dependencies no longer used by benchmarking (`landlock`, `mbx-cache-protocol`, `ureq`, `blake3`, `memchr`, `memmap2`, `semver`, `cargo-config2` if still present), and `swole test` / `swole check` sections in `README.md`, `AGENTS.md`, and `docs/reference.md`. (Because [simplify-sim-cache-and-reuse](/quest/m0/prune/simplify-sim-cache-and-reuse.md) deletes `sim_cache.rs`, no `crate::test` cache primitives need to be extracted.)
+  - Verify `sim` fingerprints and `just ci` stay green with zero benchmark regressions.
 
 ## Waiting
 
