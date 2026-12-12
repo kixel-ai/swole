@@ -622,8 +622,7 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 			cycles = (cycles.0.min(c), cycles.1.max(c));
 		}
 		count += 1;
-		// Ticks are whole, so a sample charged none used less than one, a reading the range keeps;
-		// a ratio over it leaves itself out where the range reaches zero.
+		// Ticks are whole, so a sample charged none used less than one, a reading the range keeps.
 		user = (user.0.min(used.user_ns), user.1.max(used.user_ns));
 		system = (system.0.min(used.system_ns), system.1.max(used.system_ns));
 		pairs.push((used.user_ns, used.system_ns));

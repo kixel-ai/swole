@@ -1175,7 +1175,7 @@ is past: its least above a threshold, its most below one.
 
 `sim` counts one call after one warm-up, whose cold caches and predictors put a short
 call past every MPKI threshold, so there an MPKI or branch miss rate flags only once the call took
-10,000 misses or more in every sample, and a low IPC only once it ran 10,000,000 instructions. A fault's count
+10,000 misses or more in every sample. A fault's count
 covers a sample's setup beside its calls, so its finding names either, and `bench` reports each
 fault count with the least and most a sample took a call. A call's `retained_bytes` flags nothing: the harness drops a returned value
 after the call, and a dropped input frees memory, so only growth across calls would show a leak.

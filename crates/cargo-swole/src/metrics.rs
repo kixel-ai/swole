@@ -658,7 +658,7 @@ fn signed(value: f64) -> String {
 /// A measure's value as a table shows it, in its unit.
 pub fn shown(value: f64, unit: &str) -> String {
 	// A ratio reads alike whole or not.
-	let ratio = matches!(unit, "ratio" | "MPKI" | "CPUs" | "GHz" | "instructions/cycle");
+	let ratio = matches!(unit, "ratio" | "MPKI" | "CPUs" | "instructions/cycle");
 	let number = if ratio && value.abs() < 100.0 {
 		format!("{value:.3}")
 	} else if value.fract() == 0.0 {

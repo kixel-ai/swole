@@ -344,9 +344,6 @@ mod flag {
 	/// a short call's first touches alone put it past every MPKI threshold. Ten thousand last-level
 	/// misses are some 640 KiB the call brings in, worth a look however cold.
 	pub const COLD_MISSES: f64 = 10_000.0;
-	/// The fewest instructions a single counted call must run for its IPC to flag: a cold call's
-	/// first touches cost some million cycles, which ten million instructions outweigh.
-	pub const COLD_INSTRUCTIONS: f64 = 10_000_000.0;
 	/// The share of a benchmark's first-level instruction misses one function must hold to name it.
 	pub const HOT_CODE: f64 = 0.5;
 	/// The impact of a finding with no threshold to be past: a fault that reads the disk.
@@ -435,23 +432,17 @@ pub struct Single<'a> {
 }
 
 /// The first of `names` among `single`'s measures, in misses per thousand instructions, that a
-/// counted call took enough misses for, or any of them over many warm calls.
+/// counted call took enough simulated misses for, or any of them over many warm calls.
 fn mpki<'a>(single: &Single<'a>, names: &[&str]) -> Option<&'a Measure> {
 	let measure = named(single.measures, names)?;
 	if !single.cold {
 		return Some(measure);
 	}
 	// The misses the ratio divides, the least a sample took: each event's least, summed.
-	let native = NATIVE
+	SIMULATED
 		.iter()
 		.find(|(_, name)| *name == measure.name)
-		.and_then(|(event, _)| find(single.measures, event));
-	let simulated = SIMULATED
-		.iter()
-		.find(|(_, name)| *name == measure.name)
-		.and_then(|(events, _)| sum(single.measures, events));
-	native
-		.or(simulated)
+		.and_then(|(events, _)| sum(single.measures, events))
 		.is_some_and(|misses| misses.least >= flag::COLD_MISSES)
 		.then_some(measure)
 }
@@ -622,12 +613,7 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 	out.extend(flagged("off-cpu", busy, &|shown| {
 		format!("it waits off the CPU ({shown}): find what it blocks on")
 	}));
-	// A cold call stalls on its first touches, which only a long one outweighs.
-	let warm = !single.cold
-		|| named(measures, &[&at("instructions"), "instructions"]).is_some_and(|i| i.value >= flag::COLD_INSTRUCTIONS);
-	let ipc = named(measures, &[&at("IPC")])
-		.filter(|_| warm)
-		.and_then(|ipc| past(ipc, flag::IPC, false));
+	let ipc = named(measures, &[&at("IPC")]).and_then(|ipc| past(ipc, flag::IPC, false));
 	out.extend(flagged("low-ipc", ipc, &|shown| {
 		format!("the core stalls more than it retires ({shown})")
 	}));
@@ -704,8 +690,6 @@ mod tests {
 			Measure::new("cache-misses:u", 3.0, "events"),
 			Measure::new("branches:u", 400.0, "events"),
 			Measure::new("branch-misses:u", 8.0, "events"),
-			Measure::new("cycles:u", 1000.0, "events"),
-			Measure::new("user time", 250.0, "ns"),
 			// A count per byte divides nothing.
 			Measure::new("instructions:u/byte", 1.0, "events/byte"),
 		];
@@ -954,22 +938,6 @@ mod tests {
 		assert!(cold(&call(12_000.0, 8_000.0)).is_empty());
 		// Without the misses the ratio divides, a cold call flags none.
 		assert!(cold(&short[..3]).is_empty());
-		// A native ratio's own event.
-		let native = [
-			Measure::new("cache MPKI:u", 5.0, "MPKI"),
-			Measure::new("cache-misses:u", 20_000.0, "events"),
-		];
-		assert_eq!(cold(&native), ["cache-misses"]);
-		assert!(cold(&native[..1]).is_empty());
-		// Nor a low IPC, which a short cold call's first touches give it.
-		let stalled = |instructions: f64| {
-			vec![
-				Measure::new("instructions:u", instructions, "events"),
-				Measure::new("IPC:u", 0.5, "instructions/cycle"),
-			]
-		};
-		assert!(cold(&stalled(1_000_000.0)).is_empty());
-		assert_eq!(cold(&stalled(20_000_000.0)), ["low-ipc"]);
 	}
 
 	#[test]
