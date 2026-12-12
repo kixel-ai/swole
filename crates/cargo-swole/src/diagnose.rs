@@ -570,9 +570,16 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 		},
 	));
 	// The CPU and its microarchitecture.
+	// The generic event counts whichever level the CPU names its cache misses at: the last on
+	// Intel, L2 on AMD's Zen, so only the simulated one says the misses go to memory.
+	out.extend(flagged(
+		"cache-misses",
+		mpki(single, &[&at("cache MPKI")]).and_then(|mpki| past(mpki, flag::LL_MPKI, true)),
+		&|shown| format!("cache misses ({shown}): shrink or reorder the data the call touches"),
+	));
 	out.extend(flagged(
 		"ll-misses",
-		mpki(single, &[&at("cache MPKI"), "LL MPKI"]).and_then(|mpki| past(mpki, flag::LL_MPKI, true)),
+		mpki(single, &["LL MPKI"]).and_then(|mpki| past(mpki, flag::LL_MPKI, true)),
 		&|shown| format!("last-level cache misses go to memory ({shown}): shrink or reorder the data the call touches"),
 	));
 	out.extend(flagged(
@@ -922,7 +929,7 @@ mod tests {
 	#[test]
 	fn flags_each_measure_past_its_threshold_and_none_short_of_it() {
 		for (name, unit, short, past, kind) in [
-			("cache MPKI:u", "MPKI", 0.9, 1.5, "ll-misses"),
+			("cache MPKI:u", "MPKI", 0.9, 1.5, "cache-misses"),
 			("LL MPKI", "MPKI", 0.9, 1.5, "ll-misses"),
 			("L1d MPKI", "MPKI", 19.0, 25.0, "l1d-misses"),
 			("L1i MPKI", "MPKI", 4.0, 6.0, "l1i-misses"),
@@ -983,7 +990,7 @@ mod tests {
 			Measure::new("cache MPKI:u", 5.0, "MPKI"),
 			Measure::new("cache-misses:u", 20_000.0, "events"),
 		];
-		assert_eq!(cold(&native), ["ll-misses"]);
+		assert_eq!(cold(&native), ["cache-misses"]);
 		assert!(cold(&native[..1]).is_empty());
 		// Nor a low IPC, which a short cold call's first touches give it.
 		let stalled = |instructions: f64| {
@@ -1002,7 +1009,7 @@ mod tests {
 		assert!(kinds(&[sampled("cache MPKI:u", 2.0, (0.8, 3.0), "MPKI")]).is_empty());
 		assert_eq!(
 			kinds(&[sampled("cache MPKI:u", 2.0, (1.2, 3.0), "MPKI")]),
-			["ll-misses"]
+			["cache-misses"]
 		);
 		// Below: the most must stay under it.
 		assert!(kinds(&[sampled("CPUs busy", 0.5, (0.3, 0.95), "CPUs")]).is_empty());

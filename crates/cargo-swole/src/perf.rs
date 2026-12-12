@@ -327,6 +327,10 @@ impl Perf {
 	/// The counters this host lets swole open, or why none.
 	#[cfg(target_os = "linux")]
 	fn probe(paranoid: Option<i32>, perfmon: bool) -> Result<Self, String> {
+		// A count runs under the thread-counting preload, which swole builds for x86_64 alone.
+		if !cfg!(target_arch = "x86_64") {
+			return Err("perf counters are x86_64 Linux's, where swole's preload counts threads".to_owned());
+		}
 		match paranoid {
 			_ if perfmon => {}
 			Some(level) if level <= 2 => {}
@@ -374,8 +378,8 @@ impl Perf {
 			}
 		}
 		// One group, so no counter is multiplexed against another and the ratios between them
-		// hold; a PMU too small for it, or one another user holds counters of, fails the run
-		// rather than counting part of the time.
+		// hold; a PMU too small for it, or one another user holds counters of, leaves `bench`
+		// timing by wall clock alone, saying why, rather than counting part of the time.
 		match trial(&events) {
 			Ok(true) => {}
 			Ok(false) => {

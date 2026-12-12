@@ -708,7 +708,7 @@ struct Counting<'a> {
 /// scheduler runs beside a call moves the count, so it counts [`SAMPLES`] times.
 fn count(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path) -> Result<(Counted, Option<String>), String> {
 	if !how.threaded
-		&& let Some((values, libc)) = counted(job, &perf.events, how, dir, false)?
+		&& let Some((values, libc)) = counted(job, &perf.events, how, &dir.join("count"), false)?
 	{
 		let measures = perf::measures(&perf.events, &values, how.iterations);
 		let every_thread = false;

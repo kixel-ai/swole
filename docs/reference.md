@@ -606,7 +606,7 @@ counters it reads follow what the host lets swole count. So `bench` fingerprints
 architecture, the CPU's model as `/proc/cpuinfo` or macOS's `machdep.cpu.brand_string` names
 it, how many CPUs the run may use, and the build's rustflags as above; on Linux, everything the [capability probe](#capabilities) finds:
 `kernel.perf_event_paranoid`, whether swole holds `CAP_PERFMON`, the PMUs the kernel lists, the
-core PMU and its counters, and the passes the probe packed them into, the mapped libc
+core PMU and the counters it opens, the mapped libc
 image (by ELF build ID) loaded by the benchmark processes (refusing runs that mix libc builds or
 leave a process's libc unverified) and `GLIBC_TUNABLES`, which pick glibc's string and memory
 routines; and the cpufreq governor of the
@@ -787,8 +787,9 @@ all of it.
 
 A PMU holds only so many counters at once, and the kernel shares more among them by turns,
 scaling each up by a guess. swole never lets it: a job opens every counter in one group, which
-the PMU counts whole or not at all, and the probe checks the PMU schedules that group, failing
-the run when it cannot, as when the NMI watchdog or another perf session holds its counters. A
+the PMU counts whole or not at all, and the probe checks the PMU schedules that group, leaving
+`bench` timing by wall clock alone, saying why, when it cannot, as when the NMI watchdog or
+another perf session holds its counters. A
 counter some other user of the PMU still crowded out during a count fails the run.
 
 ### Doctor
@@ -1165,7 +1166,8 @@ is past: its least above a threshold, its most below one.
 | `alloc-count` | above 1 allocation per 1000 instructions |
 | `major-faults` | above 0.01 major faults a call, always `high` |
 | `minor-faults` | above 1 minor fault a call, as glibc's `mmap` of each allocation over 128 KiB takes |
-| `ll-misses`, `l1d-misses`, `l1i-misses` | `cache MPKI:u` or the simulated last-level MPKI above 1, the simulated L1 data above 20, L1 instruction above 5 |
+| `cache-misses` | `cache MPKI:u` above 1, which counts whichever cache level the CPU names its misses at (the last on Intel, L2 on AMD's Zen) |
+| `ll-misses`, `l1d-misses`, `l1i-misses` | under `sim`, the simulated last-level MPKI above 1, L1 data above 20, L1 instruction above 5 |
 | `hot-code-bloat` | under `sim`, `l1i-misses` with one function holding half or more of the I1 misses, which it names |
 | `branch-misses` | a branch miss rate above 5%, or branch MPKI above 5 |
 | `kernel` | the kernel's share of a sample's CPU time above 20% |

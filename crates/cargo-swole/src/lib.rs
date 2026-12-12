@@ -2005,10 +2005,9 @@ fn measure_jobs_with(
 	Ok(counts)
 }
 
-/// Each measure's median and observed spread, or the mean of the top-down shares across rounds.
-/// A sample's own spread is included.
-/// A ratio of counters a sample may leave undefined, as a top-down split when neither of its pair
-/// counted, is kept only when every sample defines it; any other measure every sample must have.
+/// Each measure's median and observed spread, a sample's own spread included.
+/// A ratio of counters a sample may leave undefined, as an IPC when no cycle counted, is kept only
+/// when every sample defines it; any other measure every sample must have.
 pub(crate) fn summarize(samples: &[Vec<Measure>]) -> Result<Vec<Measure>, String> {
 	let mut names: Vec<(&str, &'static str)> = Vec::new();
 	for measure in samples.iter().flatten() {
