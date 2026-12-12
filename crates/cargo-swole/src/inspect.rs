@@ -248,10 +248,12 @@ fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), 
 
 /// Where a benchmark's sources are: the Cargo workspace's root, which a build records as a
 /// placeholder, and the git repository's top, which a source outside the workspace's remap, such
-/// as C's, is named by.
+/// as C's, is named by, and Cargo's registry root, which a build that remaps it records as a
+/// placeholder too.
 struct Tree {
 	workspace: PathBuf,
 	repo: PathBuf,
+	registry: Option<PathBuf>,
 }
 
 impl Tree {
@@ -275,12 +277,19 @@ impl Tree {
 			})
 			.filter(|repo| workspace.starts_with(repo))
 			.unwrap_or_else(|| workspace.clone());
-		Ok(Self { workspace, repo })
+		Ok(Self {
+			workspace,
+			repo,
+			registry: cargo::registry(dir),
+		})
 	}
 
 	/// What `path` is called in the tables: relative to the repository, or under Rust's library or
 	/// a registry's crate, so a base's worktree and the working tree name a file alike.
 	fn shown(&self, path: &str) -> String {
+		if let Some(rest) = registry(path) {
+			return crate_file(rest).unwrap_or(rest).to_owned();
+		}
 		// Relative to the repository, whichever way the file is named: through the workspace
 		// placeholder, or by an absolute path a remap of rustc's does not reach, as C code built
 		// with debuginfo records.
@@ -303,12 +312,24 @@ impl Tree {
 		path.to_owned()
 	}
 
+	/// The file a profile names `file`, where it can be read: a placeholder expanded to the root it
+	/// stands for, or nothing when it is the registry's and Cargo has no home.
+	fn path(&self, file: &str) -> Option<PathBuf> {
+		if let Some(rest) = registry(file) {
+			return Some(self.registry.as_ref()?.join(rest));
+		}
+		Some(match file.strip_prefix(cargo::WORKSPACE) {
+			Some(rest) => self.workspace.join(rest.trim_start_matches('/')),
+			None => PathBuf::from(file),
+		})
+	}
+
 	/// The source text of line `line` of the file a profile names `file`, trimmed, or nothing when
 	/// it cannot be read.
-	fn source(&self, cache: &mut BTreeMap<String, Option<Vec<String>>>, file: &str, line: u64) -> String {
-		let path = match file.strip_prefix(cargo::WORKSPACE) {
-			Some(rest) => format!("{}{rest}", self.workspace.display()),
-			None => file.to_owned(),
+	fn source(&self, cache: &mut BTreeMap<PathBuf, Option<Vec<String>>>, file: &str, line: u64) -> String {
+		// Keyed by where the file is, since the base's and the head's name theirs alike.
+		let Some(path) = self.path(file) else {
+			return String::new();
 		};
 		let text = cache
 			.entry(path.clone())
@@ -323,6 +344,20 @@ impl Tree {
 		}
 		cut
 	}
+}
+
+/// The path under Cargo's registry root that `path` names through [`cargo::REGISTRY`], such as
+/// `src/<index>/<crate>-<version>/<file>`. A C or assembly unit whose directory and file name are
+/// both remapped joins them, as the placeholder is no absolute path, so the last one names it.
+fn registry(path: &str) -> Option<&str> {
+	let (_, rest) = path.rsplit_once(cargo::REGISTRY)?;
+	Some(rest.trim_start_matches('/'))
+}
+
+/// `<crate>-<version>/<file>` of a registry's `src/<index>/<crate>-<version>/<file>`, alike
+/// whichever index or home it came from.
+fn crate_file(rest: &str) -> Option<&str> {
+	rest.strip_prefix("src/")?.split_once('/').map(|(_, file)| file)
 }
 
 /// An executable's function symbols and `.text`.
@@ -568,7 +603,7 @@ fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String
 			out.push('\n');
 		}
 	}
-	let mut cache: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
+	let mut cache: BTreeMap<PathBuf, Option<Vec<String>>> = BTreeMap::new();
 	let spots = head.spots();
 	let base_spots = base.map(Side::spots);
 	let pairs = match (base, &base_spots) {
@@ -840,7 +875,7 @@ fn functions(out: &mut String, base: Option<&Side>, head: &Side, pairs: &Pairs) 
 }
 
 /// Tables the source lines whose cost is greatest, or that moved most from the base.
-fn source(out: &mut String, base: Option<&Side>, head: &Side, cache: &mut BTreeMap<String, Option<Vec<String>>>) {
+fn source(out: &mut String, base: Option<&Side>, head: &Side, cache: &mut BTreeMap<PathBuf, Option<Vec<String>>>) {
 	type Lines<'a> = BTreeMap<(String, u64), Line<'a>>;
 	let now = head.lines();
 	let was = base.map(Side::lines);
@@ -1390,6 +1425,7 @@ mod tests {
 			tree: Tree {
 				workspace: PathBuf::new(),
 				repo: PathBuf::new(),
+				registry: None,
 			},
 			benchmark: Benchmark {
 				name: "b".to_owned(),
@@ -1498,6 +1534,7 @@ mod tests {
 			tree: Tree {
 				workspace: PathBuf::new(),
 				repo: PathBuf::new(),
+				registry: None,
 			},
 			benchmark: Benchmark {
 				name: "b".to_owned(),
@@ -1586,6 +1623,7 @@ mod tests {
 			tree: Tree {
 				workspace: PathBuf::from(workspace),
 				repo: PathBuf::from(repo),
+				registry: None,
 			},
 			benchmark: Benchmark {
 				name: "b".to_owned(),
@@ -1626,5 +1664,58 @@ mod tests {
 		}
 		// Whole path components only.
 		assert_eq!(head.tree.shown("/home/me/repo-utils/a.c"), "/home/me/repo-utils/a.c");
+	}
+
+	#[test]
+	fn names_and_reads_a_remapped_registry_file() {
+		let home = cargo::Scratch::create().unwrap();
+		let registry = home.0.join("registry");
+		let index = "index.crates.io-1949cf8c6b5b557f";
+		let dir = registry.join(format!("src/{index}/ring-0.17.14/pregenerated"));
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join("x86_64-mont5-elf.S"), "first\n  second line  \n").unwrap();
+		let tree = Tree {
+			workspace: "/home/me/repo".into(),
+			repo: "/home/me/repo".into(),
+			registry: Some(registry),
+		};
+		let single = format!("${{cargo_registry}}/src/{index}/ring-0.17.14/pregenerated/x86_64-mont5-elf.S");
+		// An assembly unit's remapped directory and remapped file name, joined.
+		let doubled = format!("${{cargo_registry}}/src/{index}/ring-0.17.14/{single}");
+		let mut cache = BTreeMap::new();
+		for path in [&single, &doubled] {
+			assert_eq!(tree.shown(path), "ring-0.17.14/pregenerated/x86_64-mont5-elf.S");
+			assert_eq!(tree.source(&mut cache, path, 2), "second line");
+		}
+		// Another version of the crate is not this one, even beside it.
+		let other = format!("${{cargo_registry}}/src/{index}/ring-0.17.15/pregenerated/x86_64-mont5-elf.S");
+		assert_eq!(tree.shown(&other), "ring-0.17.15/pregenerated/x86_64-mont5-elf.S");
+		assert_eq!(tree.source(&mut cache, &other, 2), "");
+		// The base's and the head's checkouts name a workspace file alike, yet each reads its own.
+		let checkouts = ["base", "head"].map(|name| {
+			let dir = home.0.join(name);
+			std::fs::create_dir_all(&dir).unwrap();
+			std::fs::write(dir.join("a.rs"), format!("{name}\n")).unwrap();
+			Tree {
+				workspace: dir.clone(),
+				repo: dir,
+				registry: None,
+			}
+		});
+		for tree in &checkouts {
+			let name = tree.workspace.file_name().unwrap().to_str().unwrap();
+			assert_eq!(tree.source(&mut cache, "${workspace}/a.rs", 1), name);
+		}
+		// Without Cargo's home, nothing reads.
+		let homeless = Tree { registry: None, ..tree };
+		assert_eq!(homeless.source(&mut BTreeMap::new(), &single, 2), "");
+		// The workspace's own, an absolute registry path, and any other path read as before.
+		assert_eq!(homeless.shown("${workspace}/src/a.rs"), "src/a.rs");
+		assert_eq!(
+			homeless.shown(&format!("/home/me/.cargo/registry/src/{index}/ring-0.17.14/src/lib.rs")),
+			"ring-0.17.14/src/lib.rs"
+		);
+		assert_eq!(homeless.shown("src/lib.rs"), "src/lib.rs");
+		assert_eq!(homeless.shown("/usr/include/stdio.h"), "/usr/include/stdio.h");
 	}
 }
