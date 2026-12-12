@@ -36,10 +36,12 @@ cargo binstall cargo-swole
 nix run github:kixel-ai/swole -- sim --out metrics.json
 ```
 
-Use a runner and harness from the same release: the runner refuses a harness whose crate
-version differs from its own, and `cargo install --locked cargo-swole@<version>` pins one. A Git
-or Nix build of a revision pairs with the harness at that same revision, since two revisions
-sharing a version pass the check. Outside Nix, put Valgrind 3.20 or later on `PATH`
+The runner and harness share a wire protocol version rather than a release: the runner refuses a
+harness speaking another protocol, which only changes when their contract breaks, and the error
+names the side to upgrade. Between releases the protocol may change without a raise, so a Git or
+Nix build of a revision pairs with the harness at that same revision. An exact `swole = "=<version>"`
+requirement is no longer needed: a caret requirement lets `cargo update -p swole` and Dependabot
+move the harness. Outside Nix, put Valgrind 3.20 or later on `PATH`
 for `sim` and `inspect` (but not `inspect --native`), and `objdump` for `inspect`.
 
 Run `swole --help` for the installed runner's full command and option list; every subcommand
@@ -276,10 +278,11 @@ unstable `host` config's rustflags, which swole would not merge. Where nothing s
 Each target lists its benchmarks first: a harness target by evaluating their args without running
 a setup or a call (`SWOLE_LIST=1`); any other target, such as Criterion's, runs as its `main`
 does with no arguments, and lists none.
-swole runs a harness target only when the `swole` it was built with, whose version its listing
-prints, comes from swole's own release, and the harness refuses a swole of any other, which passes
-its version in `SWOLE_VERSION`: either fails before measuring anything, naming both versions and
-how to align them, since what the two say to each other changes in any release. Then each benchmark runs alone in
+swole runs a harness target only when the `swole` it was built with, whose wire protocol its
+listing prints (`swole protocol <n>`), speaks swole's own, and the harness refuses a swole of any
+other, which passes its protocol in `SWOLE_PROTOCOL`: either fails before measuring anything,
+naming both protocols and which side to upgrade. The protocol is an integer raised only when the
+environment and stdout contract between the two breaks, so releases that keep it pair freely. Then each benchmark runs alone in
 its own Valgrind process, through the harness's `SWOLE_BENCH`. A target that lists no benchmark
 through the harness, such as one whose `#[bench]`es are all compiled out on the host or have empty
 args, a plain `main`, or one written with Criterion, adds none, and swole names it on stderr; a run

@@ -1387,7 +1387,7 @@ fn main() {
 	if std::env::var_os("SWOLE_TEST_LIST_OTHER").is_some() {
 		// Lists `other`, then dumps its count under `spin`'s name.
 		if std::env::var_os("SWOLE_LIST").is_some() {
-			println!("swole version {}\nswole ran other", std::env::var("SWOLE_VERSION").unwrap());
+			println!("swole protocol {}\nswole ran other", std::env::var("SWOLE_PROTOCOL").unwrap());
 		} else {
 			use callgrind::*;
 			request(ZERO_STATS, 0);
@@ -2988,7 +2988,7 @@ fn main() {
 		.arg(format!("--callgrind-out-file={}.%p", profile.display()))
 		.arg(executable(&first))
 		.env("SWOLE_BENCH", "a/benches/x.rs::spin")
-		.env("SWOLE_VERSION", env!("CARGO_PKG_VERSION"))
+		.env("SWOLE_PROTOCOL", "1")
 		.output()
 		.unwrap();
 	assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
@@ -2999,6 +2999,32 @@ fn main() {
 		.map(|path| std::fs::read_to_string(path).unwrap())
 		.collect();
 	assert!(dumped.contains("fl=${workspace}/a/benches/x.rs"), "{dumped}");
+
+	// A runner of another protocol, or one that predates them, fails a listing or a run before
+	// it lists or runs anything.
+	for (only, protocol) in [
+		("SWOLE_BENCH", Some("2")),
+		("SWOLE_LIST", Some("0")),
+		("SWOLE_LIST", None),
+	] {
+		let mut command = Command::new(executable(&first));
+		command.env(
+			only,
+			if only == "SWOLE_LIST" {
+				"1"
+			} else {
+				"a/benches/x.rs::spin"
+			},
+		);
+		if let Some(protocol) = protocol {
+			command.env("SWOLE_PROTOCOL", protocol);
+		}
+		let out = command.output().unwrap();
+		let stderr = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success(), "{stderr}");
+		assert!(stderr.contains("protocol 1"), "{stderr}");
+		assert!(!String::from_utf8_lossy(&out.stdout).contains("swole "), "{stderr}");
+	}
 
 	// Timing builds the same flags, and so does counting natively where the host can.
 	let out = swole(&first, &["bench"]);

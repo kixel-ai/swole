@@ -70,7 +70,7 @@ cargo add --dev swole                # the harness, in the crate with benchmarks
 ```
 
 Or `cargo binstall cargo-swole`, or skip installing the runner and replace `swole` below with
-`nix run github:kixel-ai/swole --`. Keep the runner and harness on one release; outside Nix, `sim` and `inspect` need Valgrind 3.20+ and `objdump` on `PATH` (`inspect --native` needs only `objdump`).
+`nix run github:kixel-ai/swole --`. Keep the runner and harness on one wire protocol (the runner names the side to upgrade on a mismatch); outside Nix, `sim` and `inspect` need Valgrind 3.20+ and `objdump` on `PATH` (`inspect --native` needs only `objdump`).
 
 ```toml
 # Cargo.toml
