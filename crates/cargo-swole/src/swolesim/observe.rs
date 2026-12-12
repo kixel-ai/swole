@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use object::{Object, ObjectSymbol};
 
+use super::trace::{self, Access, Event, Record, Rw};
 use super::{jit, state};
 
 #[derive(Clone, Copy, Debug)]
@@ -250,48 +251,80 @@ impl Observations {
 	}
 
 	/// Records direct accesses to the original strings, including pointers saved during setup.
-	pub fn accesses(&mut self, trace: &[u64], events: &[jit::Event], infos: &[jit::BlockInfo], measured: bool) {
+	pub fn accesses(&mut self, trace: &[u64], events: &[Event], infos: &[jit::BlockInfo], measured: bool) {
 		if self.lookup.is_some() {
 			return;
 		}
-		let mut cursor = 0;
-		while cursor < trace.len() {
-			let block = &infos[events[trace[cursor] as usize].block as usize];
-			cursor += 1;
-			let first = block.first_event as usize + 1;
-			for event in &events[first..first + block.events as usize] {
-				let addr = trace[cursor];
-				cursor += 1;
-				let size = match event.kind {
-					jit::kind::READ | jit::kind::WRITE => u64::from(event.size),
-					jit::kind::RANGE_READ | jit::kind::RANGE_WRITE => {
-						let count = trace[cursor];
-						cursor += 1;
-						u64::from(event.size).saturating_mul(count)
+		struct Check<'a> {
+			obs: &'a mut Observations,
+			infos: &'a [jit::BlockInfo],
+			measured: bool,
+			skip: bool,
+		}
+		impl Check<'_> {
+			fn span(&mut self, span: std::ops::Range<u64>, rw: Rw) {
+				if !self.skip {
+					self.obs.access(span, rw == Rw::Write, self.measured);
+				}
+			}
+		}
+		impl trace::Visit for Check<'_> {
+			fn block(&mut self, block: u32) {
+				self.skip = self.obs.interpreter.contains(&self.infos[block as usize].addr);
+			}
+			fn access(&mut self, _: u32, a: Access) {
+				self.span(a.addr..a.addr.saturating_add(a.size), a.rw);
+			}
+			fn cond(&mut self, _: u32, _: bool) {}
+			fn indirect(&mut self, _: u32, _: u64) {}
+			fn stack(&mut self, _: u64) {}
+			fn record(&mut self, event: u32, record: Record) {
+				match record {
+					Record::Access(a) => self.access(event, a),
+					Record::NoAccess => {}
+					Record::Rep {
+						count, first, second, ..
+					} => {
+						if count > 0 {
+							for op in std::iter::once(first).chain(second) {
+								self.span(op.span(count), op.rw);
+							}
+						}
 					}
-					_ => continue,
-				};
-				if size == 0 || self.interpreter.contains(&block.addr) {
-					continue;
-				}
-				let write = matches!(event.kind, jit::kind::WRITE | jit::kind::RANGE_WRITE);
-				if addr < self.environ.end && addr.saturating_add(size) > self.environ.start {
-					assert!(!write, "unsupported guest environment mutation");
-					assert!(!measured, "its measured call read the environment array");
-					self.enumerated = true;
-				}
-				let start = addr.saturating_sub(state::ENV) / state::ENV_STRIDE;
-				let end = addr
-					.saturating_add(size)
-					.saturating_sub(state::ENV)
-					.div_ceil(state::ENV_STRIDE);
-				if start < end && start < self.launch.len() as u64 {
-					assert!(!write, "unsupported guest environment mutation");
-					for i in start as usize..(end as usize).min(self.launch.len()) {
-						let (name, hash) = self.launch[i].clone();
-						self.env(measured, EnvCall::Getenv, &name, Some(&hash));
+					Record::Gather { size, addrs, active } => {
+						for &addr in &addrs[..active] {
+							self.span(addr..addr.saturating_add(size), Rw::Read);
+						}
 					}
 				}
+			}
+		}
+		let mut v = Check {
+			obs: self,
+			infos,
+			measured,
+			skip: false,
+		};
+		trace::walk(trace, events, infos, &mut v);
+	}
+
+	fn access(&mut self, span: std::ops::Range<u64>, write: bool, measured: bool) {
+		let (addr, end) = (span.start, span.end);
+		if addr >= end {
+			return;
+		}
+		if addr < self.environ.end && end > self.environ.start {
+			assert!(!write, "unsupported guest environment mutation");
+			assert!(!measured, "its measured call read the environment array");
+			self.enumerated = true;
+		}
+		let start = addr.saturating_sub(state::ENV) / state::ENV_STRIDE;
+		let end = end.saturating_sub(state::ENV).div_ceil(state::ENV_STRIDE);
+		if start < end && start < self.launch.len() as u64 {
+			assert!(!write, "unsupported guest environment mutation");
+			for i in start as usize..(end as usize).min(self.launch.len()) {
+				let (name, hash) = self.launch[i].clone();
+				self.env(measured, EnvCall::Getenv, &name, Some(&hash));
 			}
 		}
 	}
