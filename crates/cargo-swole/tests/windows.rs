@@ -34,8 +34,11 @@ fn times_the_harness_fixture_alone() {
 	let report: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
 	let head = &report["benchmarks"]["crates/swole/benches/fixture.rs::alone"]["head"];
 	assert!(head["time"].is_object(), "{head}");
+	// Hardware counters carry a `:u`/`:uk` ring suffix or an `edge ` prefix.
 	assert!(
-		head.get("instructions").is_none() && head.get("alloc_count").is_none(),
+		head.as_object().unwrap().keys().all(|key| {
+			!key.contains(':') && !key.starts_with("edge ") && !key.starts_with("alloc")
+		}),
 		"{head}"
 	);
 }

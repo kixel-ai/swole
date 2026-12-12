@@ -1,5 +1,5 @@
-//! Heap allocation counts from swole's allocation interposer, which swole preloads, or on Windows
-//! injects, into a pass of its own: the meter has it count over each call, and reads what it
+//! Heap allocation counts from swole's allocation interposer, which swole preloads into a pass of its
+//! own: the meter has it count over each call, and reads what it
 //! counted.
 
 use std::ffi::{CStr, c_void};

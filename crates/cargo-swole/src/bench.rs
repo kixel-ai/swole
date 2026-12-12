@@ -818,11 +818,11 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			eprintln!("swole: {name}: other threads observed");
 			seen.insert(name.clone(), true);
 		} else if cfg!(windows) {
-			// The harness sees only the threads alive as a call starts or ends, which misses one a
-			// call starts and joins, so seeing none leaves the report's `threaded` out rather than
+			// The harness sees only the threads alive as a sample starts or ends, which misses one
+			// started and joined within the sample, so seeing none leaves the report's `threaded` out rather than
 			// saying the benchmark ran alone.
 			if [&base, &head].into_iter().flatten().all(|job| job.watched()) {
-				eprintln!("swole: {name}: thread coverage unknown (threads alive as each call starts and ends only)");
+				eprintln!("swole: {name}: thread coverage unknown (threads alive as each sample starts and ends only)");
 			}
 		} else if watched {
 			seen.insert(name.clone(), false);

@@ -20,7 +20,8 @@ tree:
   used and every perf counter the host's [capabilities](#capabilities) allow (none on Windows).
 
 Each mode also counts each harness benchmark's [heap allocations](#allocations), with no
-privilege, in a pass of its own.
+privilege, in a pass of its own, where swole has an allocation interposer (not on Windows or
+aarch64 Linux).
 
 Benchmarks are plain `#[bench]` functions written with [its harness](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md),
 or for `sim`, CodSpeed's compatibility crates.
@@ -850,7 +851,8 @@ sudo mount -o remount,gid=10,mode=0750 /sys/kernel/tracing   # now, for group 10
 ```
 
 On Windows, swole needs no privilege and counts no hardware counter, so it never asks for
-elevation.
+elevation. It drops none either: an elevated swole builds and runs both revisions' build scripts
+and benchmarks elevated, as `cargo bench` would, so run it from an unelevated terminal.
 
 glibc starts a program that holds a capability in its secure mode, which drops `LD_LIBRARY_PATH`,
 `GLIBC_TUNABLES`, and the loader's other variables from its environment, so a granted swole and
@@ -963,9 +965,9 @@ and the kernel's share where either fell, as macOS lets them when it moves CPU t
 `bench` says which it left out.
 On x86_64 Windows it reports user and kernel CPU time (normally accounted in 15.625 ms ticks),
 cycles charged to the process by Windows, total page faults, and the peak working set in bytes.
-A benchmark is `threaded` when the process had a thread it did not start with as a call started
-or ended, which a worker the loader adds under load may be. A thread a call starts and joins goes
-unseen, so when none was seen, thread coverage is unknown.
+A benchmark is `threaded` when the process had a thread it did not start with as a sample started
+or ended, which a worker the loader adds under load may be. A sample spans many calls, so a thread
+started and joined within one goes unseen, so when none was seen, thread coverage is unknown.
 Each covers a sample's whole, steps and inputs built between calls included, which the clock
 leaves out. Where the host has perf counters, `bench` times and counts on the same
 [core](#cores), and counts each side's benchmark with every counter the [probe](#capabilities) found, one process for

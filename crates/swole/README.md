@@ -235,8 +235,8 @@ setup instead.
 Run by swole, it prints `swole threaded <name>` for a case beside which the process had another
 thread: one there when its call started or ended, or, under swole's preload or its macOS
 interposer, one its call started. On Windows it names a case beside which the process had a thread
-it did not start with, when a call started or ended, and leaves coverage unknown when it names
-none, since a thread a call starts and joins goes unseen. With the thread-start interposer a case it names no thread for ran alone, so swole counts a case
+it did not start with, when a timed sample started or ended, and leaves coverage unknown when it
+names none, since a thread started and joined within a sample, which spans many calls, goes unseen. With the thread-start interposer a case it names no thread for ran alone, so swole counts a case
 again under Valgrind only when it names one, or when the program is CodSpeed's or a `--program`,
 whose threads swole cannot see.
 
