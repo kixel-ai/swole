@@ -1537,6 +1537,7 @@ pub(crate) fn encode(found: &Found) -> Result<Value, String> {
 	Ok(json!({
 		"name": found.name,
 		"count": found.count,
+		"self_timed": found.self_timed,
 		"libc": found.libc,
 		"details": measures(&found.details)?,
 		"throughput": match found.throughput {
@@ -1652,6 +1653,8 @@ pub(crate) fn decode(value: &Value) -> Result<Found, String> {
 		name: value["name"].as_str().ok_or_else(|| bad("name"))?.to_owned(),
 		count: value["count"].as_u64().ok_or_else(|| bad("count"))?,
 		threaded: false,
+		// A record a harness that declared no own timer kept says nothing, and none times itself.
+		self_timed: value["self_timed"].as_bool().unwrap_or(false),
 		libc: value["libc"].as_str().map(str::to_owned),
 		details: unmeasures(&value["details"])?,
 		throughput,
@@ -1916,6 +1919,7 @@ mod tests {
 			name: "a::b[1 2]".to_owned(),
 			count: 1234,
 			threaded: false,
+			self_timed: true,
 			libc: Some("static".to_owned()),
 			details: vec![
 				Measure::new("instructions", 1234.0, "instructions"),

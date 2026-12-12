@@ -20,5 +20,4 @@ Implementation guidance:
 
 ## Required
 
-- [Remove Windows ETW broker and DLL injection, keeping wall-clock bench](/quest/m0/prune/windows-etw-and-injection.md) - removes Windows ETW edge gating and diagnostics
 - [Simplify bench perf counters to plain read() over basic hardware events](/quest/m0/prune/simplify-perf-counters.md) - removes top-down and vendor-counter diagnostics

@@ -1,8 +1,7 @@
 //! Builds preload.rs, the library swole preloads into every counted process, on macOS
 //! interpose.rs, the one it inserts into an allocation pass, and test_interpose.rs, the one
-//! `swole test` inserts into a test, and on Windows inject.rs, the one it injects into an
-//! allocation pass, which swole embeds: each is a cdylib, which Cargo cannot build as a dependency
-//! of a binary.
+//! `swole test` inserts into a test, which swole embeds: each is a cdylib, which Cargo cannot build
+//! as a dependency of a binary.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -29,7 +28,6 @@ fn main() {
 		"test_shim.rs",
 		"interpose.rs",
 		"test_interpose.rs",
-		"inject.rs",
 		"mapped_libc.rs",
 		"emulate.rs",
 	] {
@@ -74,33 +72,9 @@ fn main() {
 			builds.push((LIBRARIES[3].0, "interpose.rs", Vec::new()));
 			builds.push(("test-interpose.dylib", "test_interpose.rs", Vec::new()));
 		}
-		// Windows has `bench` alone too, whose allocation pass injects a library that counts
-		// threads too. Linked by the toolchain's lld, with `raw-dylib` imports and no C runtime, so
-		// it builds wherever the target's standard library is, as Linux's cross-clippy needs; and
-		// reproducibly, since its hash names the allocation series.
-		"x86_64-pc-windows-msvc" => {
-			for (name, _) in LIBRARIES {
-				if name != "heap-threads.so" {
-					empty(name);
-				}
-			}
-			builds.push((
-				LIBRARIES[3].0,
-				"inject.rs",
-				vec![
-					"-Clinker=rust-lld",
-					"-Clinker-flavor=lld-link",
-					"-Cdebuginfo=0",
-					"-Clink-arg=/ENTRY:DllMain",
-					"-Clink-arg=/NODEFAULTLIB",
-					"-Clink-arg=/DEBUG:NONE",
-					"-Clink-arg=/Brepro",
-				],
-			));
-		}
-		// `test` and wall-clock `bench` can run without a preload. `sim` requires the x86_64
-		// CPU fingerprint.
-		"aarch64-unknown-linux-gnu" => {
+		// `test` and wall-clock `bench` can run without a preload. `sim` requires the x86_64 CPU
+		// fingerprint; Windows has wall-clock `bench` alone.
+		"aarch64-unknown-linux-gnu" | "x86_64-pc-windows-msvc" => {
 			for (name, _) in LIBRARIES {
 				empty(name);
 			}

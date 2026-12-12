@@ -834,6 +834,16 @@ fn counts_each_harness_benchmark_alone_without_its_setup() {
 	// but no rate, since sim measures no native time; one that declares none, neither.
 	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(report).unwrap()).unwrap();
 	assert_eq!(report["schema_version"], 2);
+	// A benchmark that times itself is labeled so, since its count spans what its clock leaves out.
+	let entry = |name: &str| report["benchmarks"][format!("crates/swole/benches/fixture.rs::{name}")].clone();
+	assert_eq!(entry("timed")["self_timed"], true, "{report:#}");
+	assert!(entry("alone").get("self_timed").is_none(), "{report:#}");
+	let stdout = String::from_utf8_lossy(&out.stdout);
+	assert!(
+		stdout.lines().any(|line| line.contains("fixture.rs::timed")
+			&& line.contains("time themselves, so each count spans the whole call")),
+		"{stdout}"
+	);
 	let head = |name: &str| report["benchmarks"][format!("crates/swole/benches/fixture.rs::{name}")]["head"].clone();
 	for (name, per, amount) in [("sized[2000]", "byte", 2000.0), ("alone", "item", 1000.0)] {
 		let head = head(name);
@@ -2029,6 +2039,23 @@ fn path() -> bool {
 	std::path::Path::new("/envfp-inside").exists()
 }
 
+/// Marks each process that sets it up, so a test can count how many ran.
+fn mark() {
+	if let Some(path) = std::env::var_os("ENVFP_MARKS") {
+		use std::io::Write;
+		let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+		file.write_all(b"ran\n").unwrap();
+	}
+}
+
+/// Reads the variable in its measured call, as `variable` does, but beside another thread, so
+/// its count is sampled and its spread stands for what the read moves.
+#[swole::bench(setup = mark)]
+fn threaded(_: &()) -> bool {
+	let read = std::env::var_os("ENVFP_INSIDE").is_some();
+	std::thread::spawn(move || read).join().unwrap()
+}
+
 fn main() {
 	swole::main();
 }
@@ -2057,7 +2084,14 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 			.env("CARGO_TARGET_DIR", common::tmpdir().join("env-target"))
 			.env("CARGO_NET_OFFLINE", "true")
 			.env_remove("GITHUB_STEP_SUMMARY");
-		for name in ["ENVFP_RUN", "ENVFP_ARGS", "ENVFP_MACRO", "ENVFP_BUILD", "ENVFP_INSIDE"] {
+		for name in [
+			"ENVFP_RUN",
+			"ENVFP_ARGS",
+			"ENVFP_MACRO",
+			"ENVFP_BUILD",
+			"ENVFP_INSIDE",
+			"ENVFP_MARKS",
+		] {
 			command.env_remove(name);
 		}
 		command.envs(vars.iter().copied());
@@ -2232,6 +2266,28 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 		"{err}"
 	);
 	assert!(!err.contains("inside.rs::once: its measured call"), "{err}");
+	assert!(!err.contains("inside.rs::threaded: its measured call"), "{err}");
+	// The first round alone shows the reads that fail the run, so a sampled benchmark beside them
+	// never counts again, while alone its read passes.
+	let marks = cache.join("marks");
+	let ran = |args: &[&str]| {
+		let _ = std::fs::remove_file(&marks);
+		let (out, _) = run(
+			"sim",
+			&repo,
+			&[("ENVFP_INSIDE", "1"), ("ENVFP_MARKS", marks.to_str().unwrap())],
+			args,
+		);
+		(out, std::fs::read_to_string(&marks).unwrap_or_default().lines().count())
+	};
+	let sampled = cache.join("sampled");
+	std::fs::write(&sampled, "a/benches/inside.rs::threaded\n").unwrap();
+	let (out, alone) = ran(&["--benchmarks", sampled.to_str().unwrap(), "--", "--bench", "inside"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let (out, beside) = ran(&["--", "--bench", "inside"]);
+	assert!(!out.status.success());
+	// Four repeat rounds, each a process of its own, ran alone and none beside the failures.
+	assert_eq!(beside + 4, alone, "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]
@@ -4840,6 +4896,85 @@ fn swolesim_reports_a_bypassed_allocator() {
 		head["instructions"].is_object() && head.get("alloc_count").is_none(),
 		"{head}"
 	);
+}
+
+#[test]
+fn swolesim_attributes_callers_and_allocation_sites_as_callgrind_does() {
+	let dir = scratch("swolesim-attribution");
+	let file = "crates/swole/benches/allocs.rs::";
+	let names = ["vec", "boxes", "string", "aligned", "grown", "dropped", "zero_resize"];
+	let list = dir.join("benchmarks");
+	std::fs::write(&list, names.map(|name| format!("{file}{name}")).join("\n")).unwrap();
+	let report = |translated: bool| {
+		let path = dir.join(if translated { "swolesim.json" } else { "valgrind.json" });
+		let mut command = target(
+			"allocs",
+			&[
+				"sim",
+				"--report",
+				path.to_str().unwrap(),
+				"--benchmarks",
+				list.to_str().unwrap(),
+			],
+		);
+		if translated {
+			command.env("SWOLE_SIM_BACKEND", "swolesim");
+		} else {
+			command.env_remove("SWOLE_SIM_BACKEND");
+		}
+		let out = command.output().unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()
+	};
+	let (swolesim, valgrind) = (report(true), report(false));
+	// Each hot function of the benchmark's own code, with the callers that called it and how often.
+	type Callers = std::collections::BTreeMap<String, std::collections::BTreeSet<(String, u64)>>;
+	let callers = |report: &serde_json::Value, label: &str| -> Callers {
+		report["benchmarks"][label]["functions"]
+			.as_array()
+			.unwrap_or_else(|| panic!("{label}: {report}"))
+			.iter()
+			.filter(|hot| hot["object"] == "allocs" && hot["callers"].as_array().unwrap().len() < 3)
+			.map(|hot| {
+				let callers = hot["callers"]
+					.as_array()
+					.unwrap()
+					.iter()
+					.map(|caller| {
+						(
+							caller["function"].as_str().unwrap().to_owned(),
+							caller["calls"].as_u64().unwrap(),
+						)
+					})
+					.collect();
+				(hot["function"].as_str().unwrap().to_owned(), callers)
+			})
+			.collect()
+	};
+	let mut compared = 0;
+	for name in names {
+		let label = format!("{file}{name}");
+		let sites = |report: &serde_json::Value| report["benchmarks"][&label]["alloc_sites"]["head"].clone();
+		// Taken from the same hooks that count, the sites add up to the count exactly.
+		let sited: u64 = sites(&swolesim)
+			.as_array()
+			.unwrap_or_else(|| panic!("{name}: {swolesim}"))
+			.iter()
+			.map(|site| site["allocations"].as_u64().unwrap())
+			.sum();
+		let counted = &swolesim["benchmarks"][&label]["head"]["alloc_count"]["value"];
+		assert_eq!(sited, counted.as_u64().unwrap(), "{name}");
+		assert_eq!(sites(&swolesim), sites(&valgrind), "{name}");
+		// Hot functions both rank, as their self costs inside glibc can differ between simulators.
+		let (ours, theirs) = (callers(&swolesim, &label), callers(&valgrind, &label));
+		for (function, called) in &ours {
+			if let Some(expected) = theirs.get(function) {
+				assert_eq!(called, expected, "{name}: {function}");
+				compared += usize::from(!called.is_empty());
+			}
+		}
+	}
+	assert!(compared >= names.len(), "{compared} caller lists compared");
 }
 
 #[test]
