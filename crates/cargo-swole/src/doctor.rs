@@ -177,16 +177,14 @@ pub fn doctor(args: &[String]) -> Result<(), String> {
 		[flag] if flag == "--json" => true,
 		_ => return Err(USAGE.to_owned()),
 	};
-	let quick = perf::Host::probe(crate::Mode::Quick)?;
-	let bench = perf::Host::probe(crate::Mode::Bench)?;
+	let bench = perf::Host::probe()?;
 	let exe = Executable::current(bench.perfmon)?;
-	let mut checks = vec![quick_counters(&quick, &exe)];
-	checks.extend(bench_counters(&bench, &exe));
+	let mut checks = Vec::from(bench_counters(&bench, &exe));
 	checks.push(sampling(&bench, &exe, crate::inspect::native::probe()));
-	checks.extend(valgrind());
+	checks.extend(valgrind(LINUX));
 	checks.push(stack());
 	checks.push(tmp());
-	checks.push(objdump());
+	checks.push(objdump(LINUX));
 	checks.extend(test()?);
 	if json {
 		println!("{:#}", document(Some(&exe), &checks));
@@ -196,15 +194,9 @@ pub fn doctor(args: &[String]) -> Result<(), String> {
 	Ok(())
 }
 
-/// The checks of a `quick` or `sim` run, from what its counter probed.
-pub fn counted(counter: &crate::Counter) -> Result<Vec<Check>, String> {
-	Ok(match counter.host() {
-		Some(host) => vec![quick_counters(host, &Executable::current(host.perfmon)?)],
-		None => vec![hidden(
-			counter.simulator().expect("a counter without a host is sim's"),
-			&counter.hidden_cpu_features(),
-		)],
-	})
+/// The checks of a `sim` run, from what its counter probed.
+pub fn counted(counter: &crate::Counter) -> Vec<Check> {
+	vec![hidden(counter.simulator(), &counter.hidden_cpu_features())]
 }
 
 /// The checks of a `bench` run, from what it probed: its counters.
@@ -264,8 +256,13 @@ pub fn document(exe: Option<&Executable>, checks: &[Check]) -> Value {
 /// what it unlocks and how to grant it.
 fn text(exe: &Executable, checks: &[Check]) -> String {
 	let mut out = String::new();
-	let perfmon = if exe.perfmon { "yes" } else { "no" };
-	writeln!(out, "executable: {} (CAP_PERFMON: {perfmon})", exe.path.display()).expect("a String takes every write");
+	if LINUX {
+		let perfmon = if exe.perfmon { "yes" } else { "no" };
+		writeln!(out, "executable: {} (CAP_PERFMON: {perfmon})", exe.path.display())
+	} else {
+		writeln!(out, "executable: {}", exe.path.display())
+	}
+	.expect("a String takes every write");
 	if let Some(note) = &exe.note {
 		writeln!(out, "note: {note}").expect("a String takes every write");
 	}
@@ -319,18 +316,6 @@ fn uncounted(check: Check, host: &perf::Host, exe: &Executable, level: i32, why:
 		check.found(State::Denied, why).fix(privilege(host, exe, level))
 	} else {
 		check.found(State::Unsupported, why)
-	}
-}
-
-/// `quick`'s counters, from the probe of its own PMU, which on a hybrid host may differ from bench's.
-fn quick_counters(host: &perf::Host, exe: &Executable) -> Check {
-	let check = Check::new("quick_counters", &["quick"], "quick's native instruction counts");
-	match &host.perf {
-		Ok(perf) => check.found(
-			State::Available,
-			format!("PMU {} on CPUs {}", perf.pmu.name, perf::list(&perf.pmu.cpus)),
-		),
-		Err(why) => uncounted(check, host, exe, 2, why),
 	}
 }
 
@@ -410,13 +395,20 @@ fn gid() -> u32 {
 	unsafe { libc::getegid() }
 }
 
-/// Valgrind, which `sim` and `inspect` count under, and the CPU features it hides.
-fn valgrind() -> Vec<Check> {
+/// Whether this host is Linux, the only one `sim` and `inspect` run on.
+const LINUX: bool = cfg!(target_os = "linux");
+
+/// Valgrind, which `sim` and `inspect` count under on `linux` alone, and the CPU features it hides.
+fn valgrind(linux: bool) -> Vec<Check> {
 	let check = Check::new(
 		"valgrind",
 		&["sim", "inspect"],
 		"sim's deterministic counts, and inspect's annotated hot code",
 	);
+	// No install fixes a host swole counts under Valgrind nowhere on.
+	if !linux {
+		return vec![check.found(State::Unsupported, "swole counts under Valgrind on Linux alone")];
+	}
 	let version =
 		match crate::valgrind_version() {
 			Ok(version) => version,
@@ -456,11 +448,11 @@ fn hidden(simulator: &str, features: &[&str]) -> Check {
 	)
 }
 
-/// Whether the stack limit lets `exec` take a padded `sim` or `quick` launch.
+/// Whether the stack limit lets `exec` take a padded `sim` launch.
 fn stack() -> Check {
 	let check = Check::new(
 		"stack_limit",
-		&["quick", "sim", "bench"],
+		&["sim", "bench"],
 		"a padded job's launch, which every run pads so its addresses repeat",
 	);
 	if !cfg!(target_os = "linux") {
@@ -485,20 +477,23 @@ fn tmp() -> Check {
 		&["sim"],
 		"sim launches each benchmark from /tmp, so its path is as long on every checkout",
 	);
-	#[cfg(unix)]
+	#[cfg(target_os = "linux")]
 	match crate::noexec() {
 		Ok(()) => check.found(State::Available, "/tmp lets swole execute"),
 		Err(why) => check
 			.found(State::Denied, why)
 			.fix(["sudo mount -o remount,exec /tmp".to_owned()]),
 	}
-	#[cfg(not(unix))]
+	#[cfg(not(target_os = "linux"))]
 	check.found(State::Unsupported, "sim needs Linux")
 }
 
-/// Whether `inspect` can disassemble.
-fn objdump() -> Check {
+/// Whether `inspect` can disassemble, which it does on `linux` alone.
+fn objdump(linux: bool) -> Check {
 	let check = Check::new("objdump", &["inspect"], "inspect's annotated disassembly");
+	if !linux {
+		return check.found(State::Unsupported, "swole inspect runs on Linux alone");
+	}
 	match crate::inspect::disassembler() {
 		Ok(()) => check.found(State::Available, "objdump runs"),
 		Err(why) => check
@@ -677,10 +672,6 @@ mod tests {
 			);
 		}
 		assert!(counted.detail.contains("above 2"), "{counted:?}");
-		assert_eq!(
-			quick_counters(&host3, &swole).fix,
-			bench_counters(&host3, &swole)[0].fix
-		);
 		// With the capability, or no perf events at all, no setting grants them.
 		for host in [host(Some(3), true, "no PMU"), host(None, false, "no perf events")] {
 			let [counted, kernel] = bench_counters(&host, &swole);
@@ -688,7 +679,6 @@ mod tests {
 				counted,
 				kernel,
 				sampling(&host, &swole, Err(perf::Unsampled::Unsupported("no PMU".to_owned()))),
-				quick_counters(&host, &swole),
 			] {
 				assert_eq!(check.state, State::Unsupported, "{check:?}");
 				assert!(check.fix.is_empty(), "{check:?}");
@@ -734,6 +724,17 @@ mod tests {
 		let fix = exe("/nix/store/abc-swole/bin/swole").grant();
 		assert!(fix[0].contains("security.wrappers.swole"), "{fix:?}");
 		assert!(!fix[0].contains("setcap"), "{fix:?}");
+	}
+
+	#[test]
+	fn off_linux_valgrind_and_objdump_are_unsupported_with_nothing_to_install() {
+		let checks = [valgrind(false), vec![objdump(false)]].concat();
+		assert_eq!(checks.len(), 2, "{checks:?}");
+		for check in checks {
+			assert_eq!(check.state, State::Unsupported, "{check:?}");
+			assert!(check.fix.is_empty(), "{check:?}");
+			assert!(check.detail.contains("Linux alone"), "{check:?}");
+		}
 	}
 
 	#[test]

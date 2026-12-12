@@ -647,12 +647,11 @@ fn simulation() -> String {
 	)
 }
 
-/// The environment a native measure, quick's count or bench's time, is comparable within: the
+/// The environment a native measure, bench's time, is comparable within: the
 /// CPU's model, how many CPUs swole may run on, and what the host lets swole count, the perf
 /// tier, PMU, and counters its probe found, so a series never mixes two kinds of host or two
 /// sets of counters; the loaded libc and glibc tunables every benchmark inherits, which pick its
-/// string and memory routines; for quick, the preload, whose code runs inside each count; and
-/// for bench, the cpufreq governor it times under.
+/// string and memory routines; and the cpufreq governor it times under.
 #[derive(Clone)]
 pub struct Native {
 	pub arch: &'static str,
@@ -665,8 +664,6 @@ pub struct Native {
 	pub libc: Option<String>,
 	/// `GLIBC_TUNABLES`, as every benchmark inherits it.
 	pub tunables: Option<String>,
-	/// The preload's hash, for a count that runs with it.
-	pub preload: Option<String>,
 	/// The cpufreq governor of the CPU a bench times on, read once it holds the bench lock.
 	pub governor: Option<String>,
 	/// The rustflags the host gives the benchmarks' build, known only once they are built.
@@ -674,18 +671,17 @@ pub struct Native {
 }
 
 impl Native {
-	/// Probes this host for `mode`, quick or bench.
-	pub fn probe(mode: crate::Mode) -> Result<Self, String> {
+	/// Probes this host for `bench`.
+	pub fn probe() -> Result<Self, String> {
 		Ok(Self {
 			arch: std::env::consts::ARCH,
 			model: model()?,
 			cpus: std::thread::available_parallelism()
 				.map_err(|e| format!("cannot count the CPUs: {e}"))?
 				.get(),
-			host: crate::perf::Host::probe(mode)?,
+			host: crate::perf::Host::probe()?,
 			libc: libc()?,
 			tunables: std::env::var("GLIBC_TUNABLES").ok(),
-			preload: (mode == crate::Mode::Quick).then(crate::preload::hash),
 			governor: None,
 			rustflags: HostFlags::default(),
 		})
@@ -708,30 +704,34 @@ impl Native {
 
 	/// Every input, a line each, as the label hashes them.
 	pub fn describe(&self) -> String {
-		let mut out = format!(
-			"arch: {}
-CPUs: {}
-GLIBC_TUNABLES: {}
-",
-			self.arch,
-			self.cpus,
-			self.tunables.as_deref().unwrap_or("(unset)")
-		);
+		self.describe_on(cfg!(target_os = "linux"))
+	}
+
+	/// [`Self::describe`] as a Linux host or another writes it: only Linux has glibc's tunables
+	/// and perf's settings, and names its CPU in `/proc/cpuinfo`'s lines rather than one brand.
+	fn describe_on(&self, linux: bool) -> String {
+		let mut out = format!("arch: {}\nCPUs: {}\n", self.arch, self.cpus);
+		if linux {
+			out.push_str(&format!(
+				"GLIBC_TUNABLES: {}\n",
+				self.tunables.as_deref().unwrap_or("(unset)")
+			));
+		}
 		if let Some(libc) = &self.libc {
 			out.push_str(&format!("libc: {libc}\n"));
 		}
-		out.push_str(&self.host.describe());
+		if linux {
+			out.push_str(&self.host.describe());
+		}
 		if let Some(governor) = &self.governor {
 			out.push_str(&format!("governor: {governor}\n"));
 		}
-		if let Some(preload) = &self.preload {
-			out.push_str(&format!(
-				"preload: {preload}
-"
-			));
-		}
 		out.push_str(&rustflags_line(&self.rustflags));
-		out.push_str(&format!("model:\n{}", self.model));
+		if linux {
+			out.push_str(&format!("model:\n{}", self.model));
+		} else {
+			out.push_str(&format!("model: {}\n", self.model.trim_end()));
+		}
 		out
 	}
 
@@ -1251,13 +1251,45 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn native_describes_linux_inputs_on_linux_alone() {
+		let native = Native {
+			arch: "x86_64",
+			model: "Intel(R) Core(TM) i9-14900K".to_owned(),
+			cpus: 32,
+			host: crate::perf::Host {
+				paranoid: Some(2),
+				perfmon: false,
+				pmus: vec!["cpu".to_owned()],
+				perf: Err("no PMU".to_owned()),
+			},
+			libc: None,
+			tunables: Some("glibc.malloc.arena_max=1".to_owned()),
+			governor: None,
+			rustflags: HostFlags::default(),
+		};
+		let other = native.describe_on(false);
+		assert!(other.ends_with("\nmodel: Intel(R) Core(TM) i9-14900K\n"), "{other}");
+		for linux_only in ["GLIBC_TUNABLES", "perf_event_paranoid", "CAP_PERFMON", "PMUs", "perf:"] {
+			assert!(!other.contains(linux_only), "{other}");
+		}
+		let linux = native.describe_on(true);
+		assert!(linux.ends_with("model:\nIntel(R) Core(TM) i9-14900K"), "{linux}");
+		for linux_only in [
+			"GLIBC_TUNABLES: glibc.malloc.arena_max=1\n",
+			"kernel.perf_event_paranoid: 2\n",
+		] {
+			assert!(linux.contains(linux_only), "{linux}");
+		}
+	}
+
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn native_fingerprint_includes_loaded_libc() {
 		let found = libc().unwrap().expect("expected mapped libc on Linux");
 		assert!(found.contains("build-id ") || found == "static", "{found}");
-		let mut a = Native::probe(crate::Mode::Bench).unwrap();
-		let mut b = Native::probe(crate::Mode::Bench).unwrap();
+		let mut a = Native::probe().unwrap();
+		let mut b = Native::probe().unwrap();
 		a.libc = Some("glibc 2.39 (build-id 000000000001)".to_owned());
 		b.libc = Some("glibc 2.40 (build-id 000000000002)".to_owned());
 		assert_ne!(a.label(), b.label());
@@ -1266,7 +1298,7 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn native_fingerprint_includes_rustflags() {
-		let host = Native::probe(crate::Mode::Quick).unwrap();
+		let host = Native::probe().unwrap();
 		let flags = |flags: &[&str]| host.with_rustflags(&given(flags, &[]));
 		let native = flags(&["-Ctarget-cpu=native"]);
 		assert_ne!(native.label(), host.label());
@@ -1327,7 +1359,7 @@ mod tests {
 		let mixed = require_single_libc([("x", Some(a.as_str())), ("y", Some(b.as_str()))], true).unwrap_err();
 		assert!(mixed.contains("different libc builds"), "{mixed}");
 
-		let base = Native::probe(crate::Mode::Bench).unwrap();
+		let base = Native::probe().unwrap();
 		assert_ne!(base.with_libc(Some(a)).label(), base.with_libc(Some(b)).label());
 	}
 }

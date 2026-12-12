@@ -378,15 +378,9 @@ pub fn side(measures: &[Measure]) -> Value {
 	Value::Object(side)
 }
 
-/// The report of a count, quick's or sim's, of the working tree, against `base`'s counts, from the
-/// commit `sha`, when given, with each benchmark's noise floors, when learned.
-pub fn report(
-	counts: &Counts,
-	base: Option<&Counts>,
-	counter: &Counter,
-	sha: Option<&str>,
-	floors: Option<&crate::noise::Floors>,
-) -> Report {
+/// The report of a `sim` count of the working tree, against `base`'s counts, from the commit
+/// `sha`, when given.
+pub fn report(counts: &Counts, base: Option<&Counts>, counter: &Counter, sha: Option<&str>) -> Report {
 	let point = |counts: &Counts, name: &str| -> Option<Value> { Some(side(&counts.measures(name)?)) };
 	let names: BTreeSet<&String> = counts
 		.counts
@@ -424,9 +418,6 @@ pub fn report(
 			entry.insert("alloc_sites".to_owned(), Value::Object(sites));
 		}
 		inputs(&mut entry, counts, base, name);
-		if let Some(noise) = floors.and_then(|floors| floors.report(name)) {
-			entry.insert("noise".to_owned(), noise);
-		}
 		if let Some(text) = text_bytes(base.and_then(|base| base.text.get(name)), counts.text.get(name)) {
 			entry.insert("text_bytes".to_owned(), text);
 		}
@@ -449,15 +440,13 @@ pub fn report(
 	}
 	let base_sha = sha.map(|commit| ReportBase { commit, host: None });
 	let mut report = Report::new(
-		counter.mode(),
+		crate::Mode::Sim,
 		(&counts.fingerprint, &counts.host),
 		base_sha,
 		benchmarks,
 	);
-	if counter.mode() == crate::Mode::Sim {
-		valgrind_hid(&mut report, counter, counts, base);
-	}
-	report.capabilities(crate::doctor::counted(counter));
+	valgrind_hid(&mut report, counter, counts, base);
+	report.capabilities(Ok(crate::doctor::counted(counter)));
 	report
 }
 
@@ -768,8 +757,6 @@ pub struct Pick {
 	every_row: bool,
 	/// How many benchmarks it leaves out, and why.
 	left_out: (usize, &'static str),
-	/// The noise floors each measure's change is judged by, where learned.
-	noise: Option<std::rc::Rc<crate::noise::Floors>>,
 }
 
 impl Pick {
@@ -794,15 +781,7 @@ impl Pick {
 			left_out: (total - names.len(), why),
 			names,
 			every_row: all,
-			noise: None,
 		}
-	}
-
-	/// The same benchmarks, each measure's change judged by `floors` where they know it, instead of
-	/// by a fixed threshold.
-	pub fn noise(mut self, floors: std::rc::Rc<crate::noise::Floors>) -> Self {
-		self.noise = Some(floors);
-		self
 	}
 }
 
@@ -872,40 +851,15 @@ pub fn details(
 			match base {
 				Some(base) => {
 					let paired = paired.get(name).and_then(|measures| measures.get(measure));
-					// A recorded counter a side never added to reads zero there, when the benchmark ran.
-					let counterpart = |side: &[Measure], other: Option<&Measure>| {
-						other.and_then(|other| {
-							crate::noise::zero(side, other).map(|value| Measure {
-								value,
-								spread: None,
-								..other.clone()
-							})
-						})
-					};
 					let (found_base, found_head) = (find(base, measure, unit), find(head, measure, unit));
-					// Only where floors judge the change; a count without them keeps its `added` and `removed`.
-					let floors = pick.noise.is_some();
-					let (zero_base, zero_head) = (
-						counterpart(base, found_head).filter(|_| floors && found_base.is_none()),
-						counterpart(head, found_base).filter(|_| floors && found_head.is_none()),
-					);
-					let change = match (found_base.or(zero_base.as_ref()), found_head.or(zero_head.as_ref())) {
+					let change = match (found_base, found_head) {
 						(Some(b), Some(a)) => {
-							// An exact count the benchmark's floor judges, in place of a fixed threshold.
-							let noise = pick
-								.noise
-								.as_ref()
-								.filter(|_| b.spread.is_none() && a.spread.is_none())
-								.and_then(|floors| floors.verdict(name, measure, b.value, a.value));
-							let held = paired.map_or_else(
-								|| noise.as_ref().map_or_else(|| held(b, a), |noise| !noise.moved),
-								|paired| paired.held,
-							);
+							let held = paired.map_or_else(|| held(b, a), |paired| paired.held);
 							if !pick.every_row && held {
 								held_rows += 1;
 								continue;
 							}
-							let change = match paired {
+							match paired {
 								// A paired measure's change is the one its pairing gives.
 								Some(paired) => paired.change.clone(),
 								None if unit == "%" => points((b.value, b.spread), (a.value, a.spread)),
@@ -913,10 +867,6 @@ pub fn details(
 									difference((b.value, b.spread), (a.value, a.spread))
 								}
 								None => change((b.value, b.spread), (a.value, a.spread)),
-							};
-							match noise.and_then(|noise| noise.note).filter(|_| paired.is_none()) {
-								Some(note) => format!("{change} ({note})"),
-								None => change,
 							}
 						}
 						(None, Some(_)) => "added".to_owned(),
@@ -926,8 +876,8 @@ pub fn details(
 					writeln!(
 						rows,
 						"| {shown_name} | {measure} | {} | {} | {change} |",
-						cell(found_base.or(zero_base.as_ref())),
-						cell(found_head.or(zero_head.as_ref()))
+						cell(found_base),
+						cell(found_head)
 					)
 				}
 				None if before.is_some() => {
@@ -1095,7 +1045,7 @@ mod tests {
 
 	fn sim() -> Counter {
 		Counter {
-			kind: crate::CounterKind::Sim(Box::new(crate::Fingerprint::fixture())),
+			probe: Box::new(crate::Fingerprint::fixture()),
 			fingerprint: String::new(),
 			host: String::new(),
 		}
@@ -1128,7 +1078,7 @@ mod tests {
 			"\n| benchmark | measure | value |\n|---|---|---:|\n| a | instructions | 10 |\n\
 			 | a | estimated cycles | ~30 (27 to 33) |\n| a | data reads | 1 |\n"
 		);
-		let report = report(&counts, None, &sim(), None, None);
+		let report = report(&counts, None, &sim(), None);
 		assert_eq!(
 			report.0["benchmarks"]["a"]["head"]["estimated cycles"],
 			json!({ "value": 30, "unit": "cycles", "lower": 27, "upper": 33 })
@@ -1302,7 +1252,7 @@ mod tests {
 		let mut counts = counts(&[("a", 300), ("b", 10)]);
 		counts.throughput.insert("a".to_owned(), Throughput::Bytes(3));
 		let counter = sim();
-		let Report(report) = report(&counts, None, &counter, None, None);
+		let Report(report) = report(&counts, None, &counter, None);
 		assert_eq!(report["schema_version"], 2);
 		assert_eq!(
 			report["benchmarks"]["a"]["head"]["instructions/byte"],
@@ -1390,7 +1340,7 @@ mod tests {
 		);
 		// A report gives each measure's spread, or with none to hold it, the count's.
 		sampled.details.remove("b");
-		let report = report(&sampled, None, &sim(), None, None);
+		let report = report(&sampled, None, &sim(), None);
 		assert_eq!(
 			report.0["benchmarks"]["b"]["head"]["instructions"],
 			json!({ "value": 200, "unit": "instructions", "lower": 190, "upper": 210 })

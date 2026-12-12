@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 use crate::fingerprint::Fnv;
 
-/// The library, which build.rs built for this target.
+/// The library, which build.rs built for this target, that `sim`'s cache lists benchmarks under.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/preload.so"));
 
 const SIM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sim.so"));
@@ -17,7 +18,7 @@ const SIM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sim.so"));
 /// The library built to count threads alone.
 const THREADS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/threads.so"));
 
-/// The whole library, also counting heap allocations, for `quick`'s and `sim`'s allocation pass.
+/// The whole library, also counting heap allocations, for `sim`'s allocation pass.
 const HEAP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/heap.so"));
 
 /// The library built to count threads alone, also counting heap allocations, for `bench`'s.
@@ -26,11 +27,6 @@ const HEAP_THREADS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/heap-threa
 /// What the library logs to Valgrind once it loads: preload.rs's `MARKER`, which a test keeps the
 /// same.
 const MARKER: &str = "swole preload: deterministic randomness and clock";
-
-/// The library's hash, which the fingerprint holds, since its code runs inside what is counted.
-pub fn hash() -> String {
-	digest(LIBRARY)
-}
 
 /// The hash of the preload used for each Valgrind count.
 pub fn sim_hash() -> String {
@@ -45,6 +41,7 @@ fn digest(library: &[u8]) -> String {
 
 /// Writes the library where every run on this host finds it at the same path, under the user's
 /// cache, and returns that path. Named by its hash, it is rewritten only when missing or altered.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn install() -> Result<PathBuf, String> {
 	write("preload", LIBRARY)
 }

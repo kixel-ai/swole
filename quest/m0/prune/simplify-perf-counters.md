@@ -17,8 +17,5 @@ Implementation guidance:
 - Remove `rdpmc` mmap page reading, `cap_user_rdpmc` probing, `<rdpmc>+<read>` protocol splitting, and Intel/AMD top-down event lists (`slots`, `de_no_dispatch_per_slot.*`, `ex_ret_ops`, 5-round top-down averaging, `cycles/ref-cycles`, TLB/L1i/L1d specialized passes) from `crates/cargo-swole/src/perf.rs` and `crates/swole/src/perf.rs`.
 - Open standard `PERF_TYPE_HARDWARE` counters (`instructions`, `cycles`, `branches`, `branch-misses`, `cache-misses` where supported by the host PMU) with `perf_event_open`, fail loudly if any opened counter is multiplexed (`time_running < time_enabled`), and read them with `read()` around `bench` batches (keeping `inherit` support for threaded benchmarks).
 - Shrink `crates/swole/src/perf.rs` to minimal `prctl` enable/disable + `read()` support so consumer `[dev-dependencies]` stays lean per `AGENTS.md`.
+- Delete the harness's single-call count, `SWOLE_COUNTERS` without `SWOLE_ITERATIONS` (one counted call after one uncounted), which only `swole quick` launched; since [kixel-ai/swole#331](https://github.com/kixel-ai/swole/pull/331) every runner launch sets both, so the harness can require `SWOLE_ITERATIONS` beside `SWOLE_COUNTERS`.
 - Update `fingerprint.rs`, `bench.rs`, `metrics.rs`, `diagnose.rs`, `doctor.rs`, `docs/reference.md`, and `crates/swole/README.md`, and verify `just ci` passes.
-
-## Required
-
-- [Delete swole quick mode and learned noise floors](/quest/m0/prune/drop-quick-and-noise.md) - removes the single-call `quick` path that required user-space `rdpmc`
