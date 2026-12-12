@@ -13,7 +13,7 @@ tree:
   third-party service in the loop.
 - `swole bench`, what gates a release, [times](#bench) them by wall clock on x86_64 or aarch64 Linux
   with glibc, macOS, or x86_64 Windows, alone or paired with a base commit's, beside what each process
-  used and every perf counter the host's [capabilities](#capabilities) allow (none on Windows).
+  used and the basic perf counters the host's [capabilities](#capabilities) allow (only on x86_64 Linux).
 
 Each mode also counts each harness benchmark's [heap allocations](#allocations), with no
 privilege, in a pass of its own, where swole has an allocation interposer (not on Windows or
@@ -658,8 +658,8 @@ one side's spread alone, it is marked `~` and gives no verdict. `sim` then names
 benchmark the details print, in their order, the three to five functions whose own cost moved it most, from the Callgrind profiles it already reads
 (the first run's, marked when the benchmark counts more than once), with a function one side's profile lacks
 marked, and then the [sites](#sites) behind each allocation change. `swole bench <base>` times
-both checkouts [paired](#bench). Both sides' harness targets must resolve `swole` to the runner's own
-release, as [What it counts](#what-it-counts) requires, so a base from before a `swole` upgrade
+both checkouts [paired](#bench). Both sides' harness targets must speak the runner's wire protocol, as
+[What it counts](#what-it-counts) requires, so a base whose `swole` predates a protocol raise
 fails the run. One directory
 counts both sides, so a path the build compiles in, such as a panic's location, is the same in
 each and moves neither count. The worktree sits outside the repository, so no
@@ -828,7 +828,7 @@ Windows, each runs its original executable, so a DLL beside it still loads.
 `swole bench <base>` builds `<base>` in the worktree a compare keeps, then the working tree,
 and times each benchmark both have in four processes of each side, the base's and the head's, alive together,
 so a benchmark whose setup holds much memory holds it eight times over while it is timed.
-Both sides' harnesses must match the runner's release or Git revision.
+Both sides' harnesses must speak the runner's wire protocol, as for `sim`.
 It pairs samples when both sides use the same kind of timer, taking one sample of each side in
 an order drawn anew for each pair, from a process of each side that takes turns so every base
 process pairs with every head process as often as any other, so load
@@ -936,7 +936,7 @@ PMU. Each benchmark starts on every CPU swole
 may time on, so one that checks at setup that it may use the host's CPUs can, and narrows to the
 one CPU, in a new process, once its first call runs no other thread. One whose first call runs
 another thread would have its threads serialized on one CPU, so it keeps every CPU, and the run
-says so; its counter passes run there too, and count every thread, as above. One whose threads
+says so; its counting processes run there too, and count every thread, as above. One whose threads
 start only later is timed and counted again on them.
 
 Windows pins no CPU: on a hybrid host, every timed pass runs on the performance cores, on
