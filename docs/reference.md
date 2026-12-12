@@ -426,8 +426,9 @@ of randomness, inside a measured call too, so every process Valgrind runs gets
 the preload's `getrandom` instead; a target that sets `OPENSSL_ia32cap` itself fails the run.
 
 A library the executable loads runs as installed, so one that holds any of those instructions
-fails the run, but for two kinds of `rdtsc` that move no count: anywhere in the dynamic loader
-the executable names, whose startup timer only `LD_DEBUG=statistics` prints, and in glibc's
+fails the run before any benchmark runs, but for two kinds of `rdtsc` that move no count:
+anywhere in the dynamic loader the executable names, whose startup timer only
+`LD_DEBUG=statistics` prints, and in glibc's
 `libc.so.6` inside `pthread_mutex_lock` or `pthread_mutex_cond_lock`, which read it only to back
 off a lock another thread holds, or, in a stripped libc that names only what it exports, outside
 every exported function. Their `rdtscp`, `rdrand`, and `rdseed` fail it as any other library's

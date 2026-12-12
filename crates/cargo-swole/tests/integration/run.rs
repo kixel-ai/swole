@@ -2826,6 +2826,73 @@ fn main() {
 	assert!(!other.contains("[reused]"), "{other}");
 }
 
+/// A library that reads the random number generator fails the run before any job runs, so a suite
+/// learns it at once, not after counting every benchmark ahead of the one that loads it: `x`,
+/// which loads no such library, runs first alone and still never starts.
+#[test]
+fn fails_on_a_loaded_library_that_reads_rdrand_before_any_job_runs() {
+	let dir = scratch("sim-library-rdrand");
+	checkout(&dir);
+	let manifest = dir.join("a/Cargo.toml");
+	let source = std::fs::read_to_string(&manifest).unwrap();
+	std::fs::write(manifest, source + "\n[[bench]]\nname = \"y\"\nharness = false\n").unwrap();
+	std::fs::write(
+		dir.join("a/build.rs"),
+		r#"fn main() {
+	let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+	let c = out.join("seeded.c");
+	std::fs::write(
+		&c,
+		"unsigned long seeded(void) { unsigned long v; __asm__ volatile(\"rdrand %0\" : \"=r\"(v)); return v; }\n",
+	)
+	.unwrap();
+	let status = std::process::Command::new(std::env::var("CC").unwrap_or("cc".to_owned()))
+		.args(["-shared", "-fPIC", "-o"])
+		.arg(out.join("libseeded.so"))
+		.arg(&c)
+		.status()
+		.unwrap();
+	assert!(status.success());
+	println!("cargo::rustc-link-search=native={}", out.display());
+	println!("cargo::rerun-if-changed=build.rs");
+}
+"#,
+	)
+	.unwrap();
+	std::fs::write(
+		dir.join("a/benches/y.rs"),
+		r#"
+#[link(name = "seeded")]
+unsafe extern "C" {
+	fn seeded() -> u64;
+}
+
+#[swole::bench]
+fn seeded_never() -> u64 {
+	// Never true, so the measured call never reads the generator: loading the library fails it.
+	if std::hint::black_box(false) {
+		// SAFETY: `seeded` takes nothing and returns an unsigned long.
+		return unsafe { seeded() };
+	}
+	0
+}
+
+fn main() {
+	swole::main();
+}
+"#,
+	)
+	.unwrap();
+	let out = swole(&dir, &["sim", "--jobs", "1"]);
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success(), "{stderr}");
+	assert!(
+		stderr.contains("libseeded.so") && stderr.contains("rdrand in"),
+		"{stderr}"
+	);
+	assert!(!stderr.contains("swole: [1/"), "{stderr}");
+}
+
 /// Every mode builds the benchmarks the same way, and the build records the workspace as
 /// `${workspace}`: switching modes recompiles nothing, and two checkouts at paths of different
 /// lengths build the same binary and count the same, whatever the profile asks for debuginfo,
