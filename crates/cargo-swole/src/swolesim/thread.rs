@@ -77,6 +77,8 @@ pub struct Thread {
 
 #[derive(Default)]
 pub struct Calls {
+	/// Stack pointers still inside the signal handler that interrupted these calls.
+	pub handler: Option<std::ops::RangeInclusive<u64>>,
 	pub shadow: super::sim::Shadow,
 	pub heap: Option<super::heap::Pending>,
 	pub lookup: Option<super::observe::Lookup>,

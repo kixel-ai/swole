@@ -21,7 +21,7 @@ pub enum EnvCall {
 /// An environment lookup in flight, which one guest thread made.
 pub struct Lookup {
 	target: u64,
-	rsp: u64,
+	pub rsp: u64,
 	call: EnvCall,
 	name: Vec<u8>,
 }

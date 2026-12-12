@@ -284,19 +284,38 @@ impl Dbt {
 			}
 			self.stats.sim_ns += t.elapsed().as_nanos() as u64;
 		}
-		Self::reset_trace(s);
+		// Allocation hooks can drain on every iteration of a busy loop. Only a
+		// scheduling check may replenish the thread's remaining block budget.
+		s.trace_ptr = start;
 	}
 
 	/// Replay this thread before any other thread or signal handler runs. Caches and
 	/// predictors are shared, but suspended calls must not accrue the next turn's costs.
-	pub fn park(&mut self, s: &mut State) {
+	pub fn park(&mut self, s: &mut State, handler: Option<std::ops::RangeInclusive<u64>>) {
 		self.drain(s);
 		let thread = self.threads.get_mut(&s.tid).expect("a registered guest thread");
 		thread.saved.push(thread::Calls {
 			shadow: std::mem::take(&mut self.sim.shadow),
 			heap: self.heap.pending.take(),
 			lookup: self.observe.lookup.take(),
+			handler,
 		});
+	}
+
+	/// An indirect jump out of a handler (siglongjmp) skips its rt_sigreturn.
+	/// Resume each interrupted chain the jump crossed and unwind the calls it left.
+	fn jump(&mut self, s: &mut State) {
+		let rsp = s.gpr[reg::RSP];
+		while let Some(range) = self.threads[&s.tid].saved.last().and_then(|c| c.handler.as_ref()) {
+			if range.contains(&rsp) {
+				break;
+			}
+			self.drain(s);
+			self.unpark(s);
+			self.sim.jump(rsp);
+			self.heap.pending = self.heap.pending.take().filter(|p| rsp < p.rsp);
+			self.observe.lookup = self.observe.lookup.take().filter(|p| rsp < p.rsp);
+		}
 	}
 
 	/// Resume suspended calls, or start with an empty stack on a thread's first turn.
@@ -507,7 +526,7 @@ impl Dbt {
 
 	/// Ends the calling guest thread, and the process with the last.
 	fn exit_thread(&mut self, s: &mut State, code: i32) -> Step {
-		self.park(s);
+		self.park(s, None);
 		let thread = self.threads.remove(&s.tid).expect("a registered guest thread");
 		if self.threads.is_empty() {
 			self.finish(s, code);
@@ -564,7 +583,7 @@ pub extern "C" fn dispatch() -> bool {
 						step = unblocked(d, s, blocked, -(libc::EINTR as i64));
 						continue;
 					}
-					d.park(s);
+					d.park(s, None);
 				}
 				thread::release();
 				let ret = blocked.run(before);
@@ -620,10 +639,14 @@ fn unblocked(d: &mut Dbt, s: &mut State, blocked: Blocked, ret: i64) -> Step {
 
 /// A syscall's return to the guest, as the `syscall` instruction leaves the registers.
 fn returned(d: &mut Dbt, s: &mut State, ret: i64, next: u64) -> Step {
+	set_result(s, ret, next);
+	d.go(s, next)
+}
+
+fn set_result(s: &mut State, ret: i64, next: u64) {
 	s.gpr[reg::RAX] = ret as u64;
 	s.gpr[reg::RCX] = next;
 	s.gpr[reg::R11] = s.rflags;
-	d.go(s, next)
 }
 
 fn exit(d: &mut Dbt, s: &mut State) -> Step {
@@ -631,6 +654,7 @@ fn exit(d: &mut Dbt, s: &mut State) -> Step {
 	match d.jit.exits[id] {
 		Exit::IblMiss => {
 			d.stats.ibl_miss += 1;
+			d.jump(s);
 			let target = s.ibl_target;
 			let code = d.code_for(target, d.mode);
 			let idx = (target & 0xffff) as usize;
@@ -639,7 +663,7 @@ fn exit(d: &mut Dbt, s: &mut State) -> Step {
 				d.drain(s);
 				d.observe.returned(&s.gpr);
 			}
-			if !d.heap.watching(target) && !d.observe.watching(target) {
+			if d.threads[&s.tid].saved.is_empty() && !d.heap.watching(target) && !d.observe.watching(target) {
 				// SAFETY: the IBL tables are the thread's, 2^16 entries each.
 				unsafe {
 					*((s.base() + state::ibl_tags(d.mode)) as *mut u64).add(idx) = target.wrapping_neg();
@@ -668,6 +692,7 @@ fn exit(d: &mut Dbt, s: &mut State) -> Step {
 		Exit::Flush { resume, key } => {
 			d.stats.flushes += 1;
 			d.drain(s);
+			Dbt::reset_trace(s);
 			if thread::contended() {
 				return Step::Unlocked(Blocked::Yield { key });
 			}
@@ -700,6 +725,7 @@ fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) -> Step {
 			return match outcome {
 				Outcome::Return(ret) => returned(d, s, ret, next),
 				Outcome::Jump(rip) => d.go(s, rip),
+				Outcome::Block(Blocked::Yield { key }) if !thread::contended() => d.go(s, key),
 				Outcome::Block(blocked) => Step::Unlocked(blocked),
 				Outcome::Exit(code) => d.exit_thread(s, code),
 			};
@@ -758,13 +784,13 @@ fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) -> Step {
 					.collect()
 			});
 			if let Some(ret) = d.heap.enter(f, &s.gpr, stack) {
-				unlink_return(s, d.mode, ret);
+				unlink_return(s, ret);
 			}
 		}
 		Special::Environment(call) => {
 			d.drain(s);
 			if let Some(ret) = d.observe.enter(call, &s.gpr, d.mode == 1) {
-				unlink_return(s, d.mode, ret);
+				unlink_return(s, ret);
 			}
 		}
 		Special::Trap { signal, rip } => {
@@ -779,13 +805,16 @@ fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) -> Step {
 }
 
 // A pending hook needs to see the call's return even if translated code already knows its target.
-fn unlink_return(s: &State, mode: usize, target: u64) {
+fn unlink_return(s: &State, target: u64) {
 	let idx = (target & 0xffff) as usize;
-	// SAFETY: this slot is in the active mode's indirect branch table.
-	unsafe {
-		let tag = ((s.base() + state::ibl_tags(mode)) as *mut u64).add(idx);
-		if *tag == target.wrapping_neg() {
-			*tag = 0;
+	// A peer can start or stop instrumentation while this call is parked.
+	for mode in 0..2 {
+		// SAFETY: this slot is in the thread's indirect branch table.
+		unsafe {
+			let tag = ((s.base() + state::ibl_tags(mode)) as *mut u64).add(idx);
+			if *tag == target.wrapping_neg() {
+				*tag = 0;
+			}
 		}
 	}
 }
@@ -1013,9 +1042,9 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			} else {
 				d.clock.checked_add(nanos).expect("guest clock overflow")
 			};
-			return yielded(next);
+			return yielded(s, next);
 		}
-		libc::SYS_sched_yield => return yielded(next),
+		libc::SYS_sched_yield => return yielded(s, next),
 		libc::SYS_sched_getaffinity => {
 			if a[0] != 0 && a[0] != vpid && !d.threads.contains_key(&a[0]) {
 				return Outcome::Return(-(libc::ESRCH as i64));
@@ -1445,18 +1474,11 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 	})
 }
 
-/// Returns 0 once every other guest thread waiting to run has had its turn.
-fn yielded(next: u64) -> Outcome {
-	if thread::contended() {
-		Outcome::Block(Blocked::Syscall {
-			nr: libc::SYS_sched_yield,
-			args: [0; 6],
-			next,
-			deadline: None,
-		})
-	} else {
-		Outcome::Return(0)
-	}
+/// The guest's sleep or yield already completed. Any signal after the handoff
+/// must resume after the syscall, even with SA_RESTART.
+fn yielded(s: &mut State, next: u64) -> Outcome {
+	set_result(s, 0, next);
+	Outcome::Block(Blocked::Yield { key: next })
 }
 
 /// A new thread, or a new process when the guest does not share its memory with it.

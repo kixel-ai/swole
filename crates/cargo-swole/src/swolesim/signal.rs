@@ -438,7 +438,6 @@ fn frame(
 	fault: Option<&Fault>,
 	[handler, flags, restorer, mask]: [u64; 4],
 ) -> u64 {
-	d.park(s);
 	let sp = s.gpr[reg::RSP];
 	let on = on_altstack(s, sp);
 	let switch = flags & libc::SA_ONSTACK as u64 != 0 && s.altstack[1] & libc::SS_DISABLE as u64 == 0 && !on;
@@ -450,6 +449,11 @@ fn frame(
 	let fpstate = (top - d.xsave_size) & !63;
 	let frame = ((fpstate - (8 + UC_SIZE + INFO_SIZE)) & !15) - 8;
 	let uc = frame + 8;
+	// The handler's ret leaves RSP at uc for the restorer. An indirect jump
+	// beyond it, or off the alternate stack, abandoned this frame instead.
+	let bottom = if switch || on { s.altstack[0] } else { 0 };
+	d.park(s, Some(bottom..=uc));
+	jit::Jit::clear_ibl(s.base());
 	let info_at = uc + UC_SIZE;
 	assert!(
 		d.mem.covers(frame, top),

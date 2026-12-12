@@ -586,17 +586,24 @@ impl Jit {
 
 	/// Drops every translation, after the guest unmapped code, and the indirect branch tables of
 	/// every guest thread's scratch at `bases`, none of which runs translated code meanwhile.
-	pub fn flush(&mut self, bases: impl Iterator<Item = u64> + Clone) {
+	pub fn flush(&mut self, bases: impl Iterator<Item = u64>) {
 		for (m, c) in self.caches.iter_mut().enumerate() {
 			c.cursor = c.start;
 			Self::emit_ibl(c, m);
-			for base in bases.clone() {
-				// SAFETY: the IBL tables are in each thread's scratch.
-				unsafe { std::ptr::write_bytes((base + state::ibl_tags(m)) as *mut u8, 0, 8 << state::IBL_BITS) };
-			}
 			self.blocks[m].clear();
 		}
+		for base in bases {
+			Self::clear_ibl(base);
+		}
 		self.points.clear();
+	}
+
+	/// Force indirect transfers back through the dispatcher in both modes.
+	pub fn clear_ibl(base: u64) {
+		for mode in 0..2 {
+			// SAFETY: the IBL tables are in this thread's scratch.
+			unsafe { std::ptr::write_bytes((base + state::ibl_tags(mode)) as *mut u8, 0, 8 << state::IBL_BITS) };
+		}
 	}
 
 	/// The guest instruction whose translation runs at `code`, if any. Called from a signal

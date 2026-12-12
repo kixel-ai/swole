@@ -246,6 +246,14 @@ impl Sim {
 		}
 	}
 
+	/// A nonlocal jump, including one from a handler on a separate stack.
+	pub fn jump(&mut self, rsp: u64) {
+		self.shadow.prev = None;
+		while self.shadow.frames.last().is_some_and(|frame| frame.rsp < rsp) {
+			self.pop();
+		}
+	}
+
 	/// Follows the control transfer into block `b` from the last block that had a function, as
 	/// Callgrind does: a call pushes a frame, a return or indirect jump pops every frame the stack
 	/// pointer has risen past (a `longjmp` or unwind included), and any other transfer to another
@@ -259,16 +267,7 @@ impl Sim {
 			let from = self.places[prev as usize].function;
 			match infos[prev as usize].flow {
 				Flow::Call => self.push(self.shadow.rsp, from, place.function),
-				Flow::Return | Flow::IndirectJump => {
-					while self
-						.shadow
-						.frames
-						.last()
-						.is_some_and(|frame| frame.rsp < self.shadow.rsp)
-					{
-						self.pop();
-					}
-				}
+				Flow::Return | Flow::IndirectJump => self.jump(self.shadow.rsp),
 				Flow::Other => {}
 			}
 			let tail = !matches!(infos[prev as usize].flow, Flow::Call | Flow::Return);

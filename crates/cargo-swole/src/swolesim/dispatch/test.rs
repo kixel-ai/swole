@@ -52,14 +52,14 @@ fn handoff_orders_cache_accesses_and_keeps_each_call_on_its_thread() {
 	let [call, load, ret, resume, worker] = ids;
 	d.unpark(a);
 	trace(a, &[call, 0x8000, 0x8000, load, 0x1000]);
-	d.park(a);
+	d.park(a, None);
 	d.unpark(b);
 	trace(b, &[worker, 0x1000]);
 	d.drain(b);
 	let (_, costs) = d.sim.block_costs(&d.jit.infos).find(|&(b, _)| b == 4).unwrap();
 	assert_eq!(costs.0[D1MR], 0, "the first thread warmed the line");
 	assert_eq!(d.sim.stack(), [4]);
-	d.park(b);
+	d.park(b, None);
 	d.unpark(a);
 	assert_eq!(d.sim.stack(), [1, 0]);
 	// A signal interrupts the same call. The handler runs on its own call chain,
@@ -79,9 +79,107 @@ fn handoff_orders_cache_accesses_and_keeps_each_call_on_its_thread() {
 	a.gpr[reg::RSP] += 8;
 	assert_eq!(signal::sigreturn(&mut d, a), 0x3000);
 	assert_eq!(d.sim.stack(), [1, 0]);
+	// Another handler leaves via siglongjmp, bypassing the restorer. Its indirect
+	// jump lands back in the interrupted function, still inside the call.
+	a.pending = signal::bit(libc::SIGUSR1);
+	assert_eq!(signal::deliver(&mut d, a, 0x3000), 0x4000);
+	trace(a, &[worker, 0x1000]);
+	a.gpr[reg::RSP] = 0x8000;
+	a.ibl_target = blocks[2].as_ptr() as u64;
+	a.exit = 0;
+	assert!(matches!(exit(&mut d, a), Step::Resume));
+	assert!(d.threads[&a.tid].saved.is_empty());
 	trace(a, &[ret, 0x8000, 0x8008, resume]);
 	d.drain(a);
 	assert_eq!(d.sim.calls[&1].costs.0[IR], 3, "only the load, syscall and return");
+}
+
+#[test]
+fn draining_for_attribution_does_not_extend_a_turn() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	// SAFETY: this test owns the thread's scratch.
+	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
+	s.blocks_left = 1;
+	d.drain(s);
+	assert_eq!(s.blocks_left, 1, "the next block must check for a waiting peer");
+}
+
+#[test]
+fn allocation_resuming_in_another_window_is_live_but_not_charged() {
+	use crate::swolesim::heap::Fn;
+	for measuring in [false, true] {
+		let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+		let mut d = dbt(&mut code);
+		let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+		// SAFETY: this test owns the thread's scratch.
+		let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
+		let ret = 0x4000u64;
+		s.gpr[reg::RSP] = (&raw const ret).addr() as u64;
+		s.gpr[reg::RDI] = 42;
+		d.heap.enter(Fn::Malloc, &s.gpr, None);
+		s.gpr[reg::RSP] += 8;
+		s.gpr[reg::RAX] = 0x7000;
+		d.heap.returned(ret, &s.gpr);
+		s.gpr[reg::RSP] -= 8;
+		if measuring {
+			d.heap.start();
+			s.gpr[reg::RDI] = 0x7000;
+			s.gpr[reg::RSI] = 84;
+			d.heap.enter(Fn::Realloc, &s.gpr, Some(vec![0]));
+		} else {
+			d.heap.enter(Fn::Malloc, &s.gpr, None);
+		}
+		d.park(s, None);
+		if measuring {
+			d.heap.stop();
+		}
+		d.heap.start();
+		d.unpark(s);
+		s.gpr[reg::RSP] += 8;
+		s.gpr[reg::RAX] = 0x8000;
+		d.heap.returned(ret, &s.gpr);
+		assert!(d.heap.contains(0x8000));
+		assert_eq!(d.heap.contains(0x7000), !measuring);
+		assert_eq!(d.heap.counts.allocs, 0);
+		assert_eq!(d.heap.counts.retained, 0);
+		assert!(d.heap.stacks.is_empty());
+	}
+}
+
+#[test]
+fn a_signal_during_a_yield_cannot_restart_a_completed_sleep() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	// SAFETY: this test owns the thread's scratch.
+	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
+	let mut stack = [0u64; 1024];
+	let base = stack.as_mut_ptr() as u64;
+	d.mem
+		.insert(base, base + 8192, libc::PROT_READ | libc::PROT_WRITE, None);
+	d.jit.blocks[0].insert(0x4000, state::CODE);
+	let ts = [0u64, 10_000_000];
+	for flags in [libc::SA_RESTART, 0] {
+		d.sigactions[libc::SIGUSR1 as usize - 1] = [0x4000, flags as u64, 0x5000, 0];
+		s.gpr[reg::RSP] = base + 8192;
+		s.gpr[reg::RAX] = libc::SYS_nanosleep as u64;
+		s.gpr[reg::RDI] = ts.as_ptr() as u64;
+		let before = d.clock;
+		let Outcome::Block(blocked) = syscall(&mut d, s, 0x3000) else {
+			panic!()
+		};
+		assert_eq!(d.clock - before, ts[1]);
+		s.pending = signal::bit(libc::SIGUSR1);
+		assert!(matches!(
+			unblocked(&mut d, s, blocked, -(libc::EINTR as i64)),
+			Step::Resume
+		));
+		s.gpr[reg::RSP] += 8;
+		assert_eq!(signal::sigreturn(&mut d, s), 0x3000);
+		assert_eq!(s.gpr[reg::RAX], 0);
+	}
 }
 
 #[test]
