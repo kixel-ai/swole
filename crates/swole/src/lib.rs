@@ -392,7 +392,7 @@ fn run() -> Result<(), String> {
 			record(format_args!("{THREADED}{name}"))?;
 		}
 		// A count spans the whole call, not only what the benchmark's own clock times.
-		if self_timed {
+		if watched && self_timed {
 			record(format_args!("{OWN_TIMER}{name}"))?;
 		}
 		if let Some(usage) = watch.usage {

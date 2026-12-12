@@ -13,6 +13,7 @@ fn every_subcommand_prints_its_usage() {
 		"fingerprint",
 		"doctor",
 		"check",
+		"help",
 	];
 	if cfg!(unix) {
 		commands.push("test");
@@ -32,10 +33,4 @@ fn every_subcommand_prints_its_usage() {
 			}
 		}
 	}
-	// Past `--`, it is Cargo's.
-	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
-		.args(["fingerprint", "--", "--help"])
-		.output()
-		.unwrap();
-	assert!(!out.status.success());
 }

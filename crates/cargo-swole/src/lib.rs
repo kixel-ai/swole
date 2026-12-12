@@ -281,7 +281,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 			#[cfg(not(unix))]
 			"test" => return Err("swole test needs Unix process groups".to_owned()),
 			"doctor" => doctor::USAGE,
-			"quick" | "sim" | "bench" | "inspect" | "list" | "fingerprint" => USAGE,
+			"quick" | "sim" | "bench" | "inspect" | "list" | "fingerprint" | "-h" | "--help" | "help" => USAGE,
 			_ => return Err(USAGE.to_owned()),
 		};
 		println!("{usage}");
@@ -425,24 +425,28 @@ fn untrusted(jobs: &[&Job], first: &[Vec<Found>], repeated: &[&Job]) -> Result<(
 			heap.extend(found.heap_input_error.clone());
 		}
 	}
+	// Every failure at once, so one run names all a suite must fix.
+	let mut errors = Vec::new();
 	if !unwatched.is_empty() {
-		return Err(format!(
+		errors.push(format!(
 			"{}\nnever said which call it measured, so swole cannot tell whether its count read the environment or \
 			 files",
 			unwatched.join("\n")
 		));
 	}
 	if !unpinned.is_empty() {
-		return Err(format!(
+		errors.push(format!(
 			"{}\nwhose cost moves with the host's environment and files, so an exact count would not repeat: make each \
 			 read in the benchmark's setup, which no count includes",
 			unpinned.join("\n")
 		));
 	}
-	if !heap.is_empty() {
-		return Err(heap.join("\n"));
+	errors.extend(heap);
+	if errors.is_empty() {
+		Ok(())
+	} else {
+		Err(errors.join("\n"))
 	}
-	Ok(())
 }
 
 /// Why a quick count cannot run on a host without perf counters, and what can.
