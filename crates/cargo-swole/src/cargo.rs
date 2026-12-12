@@ -1,15 +1,8 @@
-//! A Cargo workspace's benchmarks, written with swole's harness or CodSpeed's
-//! compatibility crates.
+//! A Cargo workspace's benchmarks, written with swole's harness.
 //!
 //! A harness target runs each benchmark once, printing `swole ran <name>` after it, or
 //! with `SWOLE_BENCH` set to a name, that benchmark alone. With `SWOLE_LIST=1` it prints each
-//! `swole ran <name>` without running any, so only CodSpeed's crates run to list.
-//!
-//! Built with `--cfg codspeed`, as `cargo codspeed build` builds them, a target of CodSpeed's
-//! crates runs each benchmark once around CodSpeed's instrument hooks, printing
-//! `Checked: <name>` where nothing measures it. With `CODSPEED_ISOLATED_BENCHMARK` set to a
-//! name it runs that benchmark alone, and with `CODSPEED_PROCESS_ISOLATION=false` it runs every
-//! benchmark in its own process rather than one child each.
+//! `swole ran <name>` without running any.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -22,13 +15,8 @@ use serde_json::Value;
 use crate::fingerprint::HostFlags;
 use crate::{Job, inputs};
 
-#[cfg(unix)]
 mod test_targets;
-#[cfg(unix)]
 pub(crate) use test_targets::default_test_targets;
-
-/// The cfg CodSpeed's compatibility crates take to run each benchmark once around its hooks.
-const CFG: &str = "--cfg=codspeed";
 
 /// The hidden argument that runs this executable as `cargo bench`'s runner, recording how
 /// Cargo launches each benchmark target instead of running it.
@@ -57,38 +45,6 @@ const HARNESS_VERSION: &str = "SWOLE_VERSION";
 /// What a harness target's listing prints before the crate version it was built with.
 const HARNESS_LISTED_VERSION: &str = "swole version ";
 
-/// What a target of CodSpeed's crates prints for each benchmark it ran unmeasured.
-const CODSPEED_CHECKED: &str = "Checked: ";
-
-/// What a target of CodSpeed's crates prints first, before the crate's name and version.
-const CODSPEED_HARNESS: &str = "Harness: codspeed-";
-
-/// What a target of CodSpeed's crates prints for each benchmark it leaves out, such as one of
-/// custom iterations.
-const CODSPEED_SKIPPED: &str = "Skipping: ";
-
-/// The variable naming the one benchmark a target of CodSpeed's crates runs.
-const CODSPEED_ONLY: &str = "CODSPEED_ISOLATED_BENCHMARK";
-
-/// What a benchmark target is written with, which says how to run one of its benchmarks.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Harness {
-	/// swole's `#[bench]` functions.
-	Swole,
-	/// CodSpeed's compatibility crates.
-	CodSpeed,
-}
-
-impl Harness {
-	/// The variable that names the one benchmark a target runs.
-	fn only(self) -> &'static str {
-		match self {
-			Harness::Swole => HARNESS_ONLY,
-			Harness::CodSpeed => CODSPEED_ONLY,
-		}
-	}
-}
-
 /// A benchmark target cargo built.
 pub(crate) struct Target {
 	pub(crate) name: String,
@@ -97,7 +53,7 @@ pub(crate) struct Target {
 
 /// How Cargo launches a benchmark target: its directory and its whole environment, with
 /// `[env]`, `CARGO_MANIFEST_DIR`, and the library path Cargo sets. Its arguments are kept
-/// only to check they are Cargo's own, which neither harness takes.
+/// only to check they are Cargo's own, which the harness does not take.
 #[derive(Clone)]
 pub(crate) struct Launch {
 	pub(crate) args: Vec<String>,
@@ -111,7 +67,7 @@ pub(crate) struct Launch {
 impl Launch {
 	/// `executable` as Cargo launches it, counting rather than timing, whatever the environment
 	/// says.
-	fn command(&self, executable: &Path, root: &Path) -> Command {
+	fn command(&self, executable: &Path) -> Command {
 		let mut command = Command::new(executable);
 		command
 			.current_dir(&self.dir)
@@ -119,7 +75,6 @@ impl Launch {
 			.env_remove(HARNESS_TIME)
 			.env_remove(HARNESS_LIST)
 			.env_remove("SWOLE_PROFILE")
-			.env("CODSPEED_CARGO_WORKSPACE_ROOT", root)
 			.env(HARNESS_VERSION, env!("CARGO_PKG_VERSION"))
 			// Only a native count sets them, on a job whose counters swole opened.
 			.env_remove(crate::perf::COUNTERS)
@@ -305,13 +260,16 @@ pub(crate) fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> 
 /// build the same bytes.
 pub(crate) const WORKSPACE: &str = "${workspace}";
 
+/// The placeholder a build that remaps Cargo's registry root names it by, which swole reads but
+/// does not set.
+pub(crate) const REGISTRY: &str = "${cargo_registry}";
+
 /// The rustc flags every benchmark of every mode builds with after the environment's, so one
-/// build serves them all: the cfg CodSpeed's crates take, and the symbols and debuginfo a profile
-/// names inlined functions by (`line-tables-only` drops the function entries that hold an inlined
+/// build serves them all: the symbols and debuginfo a profile names inlined functions by (`line-tables-only` drops the function entries that hold an inlined
 /// frame's name), which leave the code it times as it is, kept whatever its Cargo profile strips
 /// and the environment sets. As flags rather than the profile's settings, they leave what Cargo
 /// tells build scripts of the profile, such as `DEBUG`, as it is.
-const FLAGS: &[&str] = &[CFG, "-Cdebuginfo=limited", "-Cstrip=none"];
+const FLAGS: &[&str] = &["-Cdebuginfo=limited", "-Cstrip=none"];
 
 /// The flags that record the workspace at `root` as [`WORKSPACE`] in everything rustc writes, so
 /// binaries built from two checkout paths are the same bytes: one for the path Cargo names it by
@@ -603,139 +561,6 @@ struct Probed {
 	launch: BTreeMap<String, String>,
 }
 
-/// Cargo's view of a build before compiling its benchmark targets.
-pub(crate) struct ArtifactBuild {
-	pub(crate) cargo: String,
-	pub(crate) compilers: BTreeMap<String, String>,
-	pub(crate) flags: HostFlags,
-	pub(crate) features: Vec<String>,
-	pub(crate) config: Vec<(String, String)>,
-	pub(crate) launch: BTreeMap<String, String>,
-	pub(crate) sysroot: PathBuf,
-	pub(crate) workspace: PathBuf,
-	pub(crate) packages: BTreeMap<PathBuf, BTreeSet<String>>,
-}
-
-/// Probes Cargo's configuration, compiler and launch environment without building the workspace.
-pub(crate) fn artifact_build(
-	dir: &Path,
-	args: &[String],
-	repo: &Path,
-	source_repo: &Path,
-) -> Result<ArtifactBuild, String> {
-	let workspace = workspace_root(dir, args)?;
-	let lockfile = workspace.join("Cargo.lock");
-	let tracked = lockfile
-		.strip_prefix(repo)
-		.map_err(|_| "the Cargo workspace is outside the checkout")?;
-	let tracked = tracked.to_str().ok_or("the Cargo.lock path is not UTF-8")?;
-	crate::compare::git(repo, &["ls-files", "--error-unmatch", "--", tracked])
-		.map_err(|_| "saved builds require a tracked Cargo.lock".to_owned())?;
-	let metadata = workspace_metadata(dir, args)?;
-	let mut packages = BTreeMap::new();
-	for package in metadata["packages"]
-		.as_array()
-		.ok_or("cargo metadata listed no packages")?
-	{
-		if package["source"].is_null() {
-			let manifest = package["manifest_path"]
-				.as_str()
-				.ok_or("cargo metadata omitted a package manifest")?;
-			let resolved = Path::new(manifest)
-				.canonicalize()
-				.map_err(|e| format!("cannot resolve {manifest}: {e}"))?;
-			let relative = resolved
-				.strip_prefix(repo)
-				.map_err(|_| format!("workspace package {manifest} is outside the checkout"))?;
-			let targets = package["targets"]
-				.as_array()
-				.ok_or("cargo metadata omitted package targets")?;
-			packages.insert(
-				relative.parent().ok_or("package manifest has no directory")?.to_owned(),
-				targets
-					.iter()
-					.filter(|target| {
-						target["kind"]
-							.as_array()
-							.is_some_and(|kinds| kinds.iter().any(|kind| kind == "bench"))
-					})
-					.filter_map(|target| target["name"].as_str().map(str::to_owned))
-					.collect(),
-			);
-		}
-	}
-	let env = variables(std::env::vars_os());
-	if let Some(source) = configured_runner(dir, args, &env)? {
-		return Err(format!("{source} sets a runner in place of swole's"));
-	}
-	let config = config(dir, args, &env)?;
-	let sources: Vec<_> = config.files.iter().chain(&config.cli).collect();
-	let mut names = BTreeSet::from(["CARGO".to_owned()]);
-	for source in &sources {
-		if Path::new(&source.name)
-			.canonicalize()
-			.is_ok_and(|path| path.starts_with(source_repo))
-		{
-			return Err("saved builds cannot read Cargo configuration from the original working tree".to_owned());
-		}
-		if let Some(table) = source.table.get("env").and_then(toml::Value::as_table) {
-			for name in table.keys() {
-				if name.contains(['\r', '\n', '=']) || library_path() == name {
-					return Err(format!("saved builds cannot reconstruct Cargo's [env] {name:?}"));
-				}
-				names.insert(name.clone());
-			}
-		}
-	}
-	let found = probe_with_env(dir, args, &env, &names.into_iter().collect::<Vec<_>>())?;
-	let first = &found[0];
-	let mut flags_command = Command::new("cargo");
-	let flags = rustflags_with_probe(
-		&mut flags_command,
-		dir,
-		args,
-		&env,
-		&bench_flags(&workspace)?,
-		Some(found.clone()),
-	)?;
-	let mut launch = first.launch.clone();
-	for (key, value) in flags_command.get_envs() {
-		if let Some(value) = value {
-			launch.insert(key.to_string_lossy().into_owned(), value.to_string_lossy().into_owned());
-		}
-	}
-	let features = resolved(&found, &flags.flags, dir, &env)?;
-	let cargo = command(Path::new("cargo"), dir, &env, &["-vV"])?;
-	let compilers = found
-		.iter()
-		.map(|target| Ok((target.target.clone(), command(&target.rustc, dir, &env, &["-vV"])?)))
-		.collect::<Result<_, String>>()?;
-	let sysroot = PathBuf::from(command(&first.rustc, dir, &env, &["--print", "sysroot"])?.trim());
-	Ok(ArtifactBuild {
-		cargo,
-		compilers,
-		flags,
-		features,
-		sysroot,
-		workspace,
-		packages,
-		config: sources
-			.into_iter()
-			.map(|source| (source.name.clone(), source.table.to_string()))
-			.collect(),
-		launch,
-	})
-}
-
-/// Cargo's choice of dynamic library search variable for a native launch.
-pub(crate) fn library_path() -> &'static str {
-	if cfg!(target_os = "macos") {
-		"DYLD_FALLBACK_LIBRARY_PATH"
-	} else {
-		"LD_LIBRARY_PATH"
-	}
-}
-
 /// Cargo's workspace metadata without resolving dependencies.
 pub(crate) fn workspace_metadata(dir: &Path, args: &[String]) -> Result<Value, String> {
 	let mut command = vec!["metadata", "--format-version", "1", "--no-deps"];
@@ -750,7 +575,6 @@ pub(crate) fn workspace_layout(dir: &Path, args: &[String]) -> Result<(PathBuf, 
 	metadata_layout(dir, args, &workspace_metadata(dir, args)?)
 }
 
-#[cfg(unix)]
 pub(crate) fn metadata_layout(dir: &Path, args: &[String], metadata: &Value) -> Result<(PathBuf, PathBuf), String> {
 	let path = |name: &str| {
 		metadata[name]
@@ -769,7 +593,6 @@ pub(crate) fn metadata_layout(dir: &Path, args: &[String], metadata: &Value) -> 
 }
 
 /// The caller's explicit target selection leaves Cargo's other targets out.
-#[cfg(unix)]
 pub(crate) fn test_target_flag(arg: &str) -> bool {
 	matches!(
 		arg.split('=').next().unwrap_or(arg),
@@ -838,7 +661,8 @@ const PROBE: &str = r#"fn main() {
 /// the build's `--config`s and `--target`s and its environment, and reads what Cargo hands the
 /// crate's build script, once per target. Cargo resolves its own configuration (the files, their
 /// includes, the environment's keys, each `--config`, `cfg()` keys, `build.target`) so swole
-/// never models it. The crate has no dependencies, so it needs no network, and is built in a
+/// never models it. The crate has no dependencies, so it needs no network beyond the Git `[patch]`
+/// entries `dir`'s configuration names, which an offline build keeps it from, and is built in a
 /// directory of its own, so the script always runs; and each run's own `SWOLE_PROBE` value, which
 /// the script reads back, tells a dump of this run from one a cache of Cargo's (a configured
 /// `build.build-dir`, mbx) kept from another.
@@ -888,6 +712,14 @@ fn probe_with_env(
 		} else if arg.starts_with("--config=") || arg.starts_with("--target=") {
 			cargo.arg(arg);
 		}
+	}
+	// The configuration still reads from `dir`, whose Git `[patch]` entries Cargo fetches even for
+	// a crate with no dependencies, so a build that must not touch the network keeps the probe's
+	// from it. `--frozen` and `--locked` are not forwarded: the probe's crate has no `Cargo.lock`
+	// for them to check, and Cargo refuses to create one under either, while the build itself
+	// still enforces them.
+	if reach(args).iter().any(|flag| *flag != "--locked") {
+		cargo.arg("--offline");
 	}
 	let out = cargo
 		.current_dir(dir)
@@ -1083,7 +915,6 @@ pub struct Build<'a> {
 pub(crate) struct Listed {
 	pub(crate) target: Target,
 	pub(crate) launch: Launch,
-	harness: Harness,
 	pub(crate) names: Vec<String>,
 	valgrind_only: BTreeSet<String>,
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1092,7 +923,6 @@ pub(crate) struct Listed {
 
 /// What [`discover`] found.
 pub(crate) struct Discovered {
-	pub(crate) root: PathBuf,
 	pub(crate) listed: Vec<Listed>,
 	/// What the build read and wrote.
 	read: Read,
@@ -1105,38 +935,25 @@ pub(crate) struct Discovered {
 
 impl Discovered {
 	/// The environment Cargo's compilation units report reading.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	pub(crate) fn build_env(&self) -> &BTreeSet<String> {
 		&self.read.env
-	}
-
-	/// Native library directories belonging to the host rather than the checkout or build.
-	pub(crate) fn native_paths(&self) -> &BTreeSet<PathBuf> {
-		&self.read.native_paths
-	}
-
-	/// Build script declarations concerning pkg-config and its search directories.
-	pub(crate) fn pkg_config_scripts(&self) -> &[PkgConfigScript] {
-		&self.read.pkg_config_scripts
 	}
 
 	/// One runnable job per listed benchmark.
 	pub(crate) fn jobs(&self) -> Vec<Job> {
 		let mut jobs = Vec::new();
 		for listed in &self.listed {
-			jobs.extend(listed.jobs(&self.root, &self.read, &self.rustflags));
+			jobs.extend(listed.jobs(&self.read, &self.rustflags));
 		}
 		jobs
 	}
 }
 
-/// What a target lists under Valgrind: its benchmarks, or none for a target that keeps its native listing.
-type Relisted = Result<Option<Vec<String>>, String>;
-
 impl Discovered {
 	/// Lists each harness target again under the Valgrind `sim` counts under, whose CPU lacks
 	/// features the host's has, so a benchmark whose args check one lists differently. `sim`
 	/// counts what Valgrind lists; this returns the benchmarks only the host lists, which it skips.
-	/// A target of CodSpeed's crates runs every benchmark to list, so it keeps its native listing.
 	pub(crate) fn under_valgrind(&mut self) -> Result<BTreeSet<String>, String> {
 		let preload = crate::preload::sim()?;
 		self.relist("Valgrind", |native, label| {
@@ -1152,17 +969,13 @@ impl Discovered {
 		backend: &str,
 		run: impl Fn(&Command, &str) -> Result<std::process::Output, String> + Sync,
 	) -> Result<BTreeSet<String>, String> {
-		let root = &self.root;
 		let listed = &self.listed;
-		let relist = |listed: &Listed| -> Relisted {
-			if listed.harness != Harness::Swole {
-				return Ok(None);
-			}
-			let native = list_command(&listed.target, &listed.launch, root);
+		let relist = |listed: &Listed| -> Result<Vec<String>, String> {
+			let native = list_command(&listed.target, &listed.launch);
 			let out = run(&native, &listed.target.name)?;
 			match listed_output(&listed.target, out, &format!(" under {backend}"))? {
-				Some((Harness::Swole, names)) => Ok(Some(names)),
-				_ => Err(format!(
+				Some(names) => Ok(names),
+				None => Err(format!(
 					"benchmark target {} lists through swole's harness natively, and not under {backend}",
 					listed.target.name
 				)),
@@ -1173,7 +986,7 @@ impl Discovered {
 			.map_or(1, usize::from)
 			.min(listed.len());
 		let next = std::sync::atomic::AtomicUsize::new(0);
-		let mut relisted: Vec<(usize, Relisted)> = std::thread::scope(|scope| {
+		let mut relisted: Vec<(usize, Result<Vec<String>, String>)> = std::thread::scope(|scope| {
 			let handles: Vec<_> = (0..workers)
 				.map(|_| {
 					scope.spawn(|| {
@@ -1196,19 +1009,18 @@ impl Discovered {
 		let mut skipped = BTreeSet::new();
 		let mut seen = BTreeMap::new();
 		for (listed, relisted) in self.listed.iter_mut().zip(relisted) {
-			if let Some(names) = relisted? {
-				skipped.extend(listed.names.iter().filter(|name| !names.contains(name)).cloned());
-				listed.valgrind_only = names
-					.iter()
-					.filter(|name| !listed.names.contains(name))
-					.cloned()
-					.collect();
-				#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-				if listed.names != names {
-					listed.native_names = Some(listed.names.clone());
-				}
-				listed.names = names;
+			let names = relisted?;
+			skipped.extend(listed.names.iter().filter(|name| !names.contains(name)).cloned());
+			listed.valgrind_only = names
+				.iter()
+				.filter(|name| !listed.names.contains(name))
+				.cloned()
+				.collect();
+			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+			if listed.names != names {
+				listed.native_names = Some(listed.names.clone());
 			}
+			listed.names = names;
 			for name in &listed.names {
 				claim(&mut seen, name, key)?;
 			}
@@ -1218,27 +1030,16 @@ impl Discovered {
 }
 
 impl Listed {
-	/// Whether the target can be timed by the swole harness.
-	pub(crate) fn swole(&self) -> bool {
-		self.harness == Harness::Swole
-	}
-
 	/// How Cargo runs this target to list it, before swole wraps it in Valgrind.
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-	pub(crate) fn list_command(&self, root: &Path) -> Command {
-		list_command(&self.target, &self.launch, root)
+	pub(crate) fn list_command(&self) -> Command {
+		list_command(&self.target, &self.launch)
 	}
 
 	/// The original listing command and the names to match when tracing its inputs.
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-	pub(crate) fn attest(
-		&self,
-		root: &Path,
-		guest: bool,
-		preload: &Path,
-		trace: &Path,
-	) -> Option<crate::inputs::Trace> {
-		let native = self.list_command(root);
+	pub(crate) fn attest(&self, guest: bool, preload: &Path, trace: &Path) -> Option<crate::inputs::Trace> {
+		let native = self.list_command();
 		let (mut command, names) = if guest {
 			(
 				crate::under_valgrind(&native, &self.target.name, preload).ok()?,
@@ -1252,44 +1053,22 @@ impl Listed {
 		command.env(crate::inputs::DIR, trace);
 		let out = command.output().ok()?;
 		let ran = ran(std::str::from_utf8(&out.stdout).ok()?).ok()??;
-		if !out.status.success() || ran.0 != Harness::Swole || &ran.1 != names {
+		if !out.status.success() || &ran != names {
 			return None;
 		}
 		let trace = crate::inputs::Trace::read(trace, &[], &self.target.name).ok()?;
 		(trace.processes == 1).then_some(trace)
 	}
 
-	/// Lists a saved target using the same harness check as a fresh build.
-	pub(crate) fn saved(target: Target, launch: Launch, root: &Path, names: &[String]) -> Result<Self, String> {
-		match list(&target, &launch, root)? {
-			Some((Harness::Swole, listed)) if listed == names => Ok(Self {
-				target,
-				launch,
-				harness: Harness::Swole,
-				names: listed,
-				valgrind_only: BTreeSet::new(),
-				#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-				native_names: None,
-			}),
-			_ => Err(format!("{} listed different benchmarks than the manifest", target.name)),
-		}
-	}
-
-	/// One native job per benchmark in the target.
-	pub(crate) fn saved_jobs(self, root: &Path, rustflags: &HostFlags) -> Vec<Job> {
-		self.jobs(root, &Read::default(), rustflags).collect()
-	}
-
-	fn jobs(&self, root: &Path, read: &Read, rustflags: &HostFlags) -> impl Iterator<Item = Job> {
+	fn jobs(&self, read: &Read, rustflags: &HostFlags) -> impl Iterator<Item = Job> {
 		self.names.iter().cloned().map(move |name| {
-			let mut command = self.launch.command(&self.target.executable, root);
-			command.env(self.harness.only(), &name);
+			let mut command = self.launch.command(&self.target.executable);
+			command.env(HARNESS_ONLY, &name);
 			Job {
 				label: name.clone(),
 				command,
 				valgrind_only: self.valgrind_only.contains(&name),
 				expect: Some(name),
-				codspeed: self.harness == Harness::CodSpeed,
 				// Cargo's messages carry no unit's dependencies, so every variable the build read
 				// is each benchmark's.
 				build: read.env.clone(),
@@ -1308,13 +1087,11 @@ impl Listed {
 pub(crate) fn discover(
 	dir: &Path,
 	how: &Build,
-	export_root: Option<&Path>,
 	note: impl FnMut(&Value) -> Result<(), String>,
 ) -> Result<Discovered, String> {
 	let args = how.args;
 	let workspace = workspace_root(dir, args)?;
-	let root = codspeed_root(&workspace)?;
-	let (targets, mut read, rustflags) = build(dir, args, &workspace, export_root, note)?;
+	let (targets, mut read, rustflags) = build(dir, args, &workspace, note)?;
 	let canonical = workspace.canonicalize().unwrap_or_else(|_| workspace.clone());
 	// The whole checkout, not only the workspace: a nested one reads its repository's fixtures.
 	read.owned.insert(canonical.clone(), "workspace".to_owned());
@@ -1324,7 +1101,6 @@ pub(crate) fn discover(
 	if targets.is_empty() {
 		eprintln!("swole: cargo built no benchmark target");
 		return Ok(Discovered {
-			root,
 			listed: Vec::new(),
 			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 			unlisted: false,
@@ -1332,12 +1108,11 @@ pub(crate) fn discover(
 			rustflags,
 		});
 	}
-	// Every target lists its benchmarks at once: a harness target only evaluates their args,
-	// and one of CodSpeed's crates runs each natively, far faster than under Valgrind.
+	// Every target lists its benchmarks at once, each only evaluating their args.
 	let listed = std::thread::scope(|scope| {
 		let handles: Vec<_> = targets
 			.iter()
-			.map(|(target, launch)| scope.spawn(|| list(target, launch, &root)))
+			.map(|(target, launch)| scope.spawn(|| list(target, launch)))
 			.collect();
 		handles
 			.into_iter()
@@ -1349,15 +1124,9 @@ pub(crate) fn discover(
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	let mut unlisted = false;
 	for ((target, launch), listed) in targets.into_iter().zip(listed) {
-		let Some((harness, names)) = listed? else {
-			if export_root.is_some() {
-				return Err(format!(
-					"cannot export {}: the target did not identify a benchmark harness",
-					target.name
-				));
-			}
+		let Some(names) = listed? else {
 			eprintln!(
-				"swole: benchmark target {} lists no benchmark through swole or CodSpeed's crates, so adds none",
+				"swole: benchmark target {} lists no benchmark through swole's harness, so adds none",
 				target.name
 			);
 			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1367,16 +1136,9 @@ pub(crate) fn discover(
 			continue;
 		};
 		if names.is_empty() {
+			// It is kept, and may list some under `sim`'s Valgrind, as one whose benchmarks need
+			// a CPU feature the host lacks and a fallback has.
 			eprintln!("swole: benchmark target {} lists no benchmarks", target.name);
-			// A harness target is kept, which may list some under `sim`'s Valgrind, as one whose
-			// benchmarks need a CPU feature the host lacks and a fallback has.
-			if export_root.is_none() && harness != Harness::Swole {
-				#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-				{
-					unlisted = true;
-				}
-				continue;
-			}
 		}
 		for name in &names {
 			claim(&mut seen, name, key)?;
@@ -1384,7 +1146,6 @@ pub(crate) fn discover(
 		found.push(Listed {
 			target,
 			launch,
-			harness,
 			names,
 			valgrind_only: BTreeSet::new(),
 			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1392,7 +1153,6 @@ pub(crate) fn discover(
 		});
 	}
 	Ok(Discovered {
-		root,
 		listed: found,
 		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 		unlisted,
@@ -1430,13 +1190,13 @@ fn portable(name: &str) -> String {
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
 /// benchmarks each has as a job, one benchmark a process.
 pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
-	Ok(discover(dir, how, None, |_| Ok(()))?.jobs())
+	Ok(discover(dir, how, |_| Ok(()))?.jobs())
 }
 
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and names the
-/// benchmarks they have, sorted, without running any but CodSpeed's crates'.
+/// benchmarks they have, sorted, without running any.
 pub fn names(dir: &Path, how: &Build) -> Result<Vec<String>, String> {
-	let mut names: Vec<String> = discover(dir, how, None, |_| Ok(()))?
+	let mut names: Vec<String> = discover(dir, how, |_| Ok(()))?
 		.listed
 		.into_iter()
 		.flat_map(|listed| listed.names)
@@ -1445,8 +1205,7 @@ pub fn names(dir: &Path, how: &Build) -> Result<Vec<String>, String> {
 	Ok(names)
 }
 
-/// The root of the workspace in `dir`, which CodSpeed's crates name each benchmark's file
-/// relative to.
+/// The root of the workspace in `dir`.
 pub(crate) fn workspace_root(dir: &Path, args: &[String]) -> Result<PathBuf, String> {
 	let out = workspace(
 		dir,
@@ -1821,26 +1580,6 @@ fn workspace(dir: &Path, args: &[String], command: &[&str]) -> Result<Vec<u8>, S
 	Ok(out.stdout)
 }
 
-/// The workspace at `root` as CodSpeed's crates take it: relative to its Git repository, which
-/// they name each benchmark's file from. Given relative, it resolves to no file from a job's
-/// directory, so CodSpeed takes the name as it stands instead of resolving the checkout's path,
-/// whose length moves what the heap holds and so the count after it. A package at the
-/// repository's root still resolves, and so still moves with the path's length. Outside a
-/// repository CodSpeed names each file by its absolute path, so the root stays absolute.
-pub(crate) fn codspeed_root(root: &Path) -> Result<PathBuf, String> {
-	let root = root
-		.canonicalize()
-		.map_err(|e| format!("cannot resolve {}: {e}", root.display()))?;
-	// Where CodSpeed looks for the repository: the nearest directory up holding `.git`.
-	Ok(match root.ancestors().find(|dir| dir.join(".git").exists()) {
-		Some(repo) => root
-			.strip_prefix(repo)
-			.expect("an ancestor prefixes its descendant")
-			.to_owned(),
-		None => root,
-	})
-}
-
 /// One source of Cargo's configuration: a config file, or a `--config`.
 struct Source {
 	/// What an error calls it: a path, `--config <arg>`, or the environment.
@@ -1890,17 +1629,10 @@ fn cli_config(dir: &Path, args: &[String]) -> Result<Vec<Source>, String> {
 	Ok(cli)
 }
 
-/// Reads the configuration Cargo has for a build of `args` in `dir`: every config file it reads
-/// from Cargo's home and from `dir` up, following each file's `include`s, and each `--config`.
-fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result<Config, String> {
-	let dir = dir
-		.canonicalize()
-		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-	let cli = cli_config(&dir, args)?;
-	// As Cargo finds its home: an empty CARGO_HOME is unset, a relative one is from `dir`, since
-	// Cargo runs there, and without HOME it is the account's.
-	let home = env
-		.get("CARGO_HOME")
+/// Cargo's home for a build in `dir` under `env`, as Cargo finds it: an empty CARGO_HOME is unset,
+/// a relative one is from `dir`, since Cargo runs there, and without HOME it is the account's.
+pub(crate) fn home(dir: &Path, env: &BTreeMap<String, String>) -> Option<PathBuf> {
+	env.get("CARGO_HOME")
 		.filter(|home| !home.is_empty())
 		.map(|home| dir.join(home))
 		.or_else(|| {
@@ -1909,7 +1641,23 @@ fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result
 				.map(PathBuf::from)
 				.or_else(std::env::home_dir)
 				.map(|home| home.join(".cargo"))
-		});
+		})
+}
+
+/// The registry root under Cargo's home for a build in `dir`, which a build that remaps it names
+/// [`REGISTRY`].
+pub(crate) fn registry(dir: &Path) -> Option<PathBuf> {
+	home(dir, &variables(std::env::vars_os())).map(|home| home.join("registry"))
+}
+
+/// Reads the configuration Cargo has for a build of `args` in `dir`: every config file it reads
+/// from Cargo's home and from `dir` up, following each file's `include`s, and each `--config`.
+fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result<Config, String> {
+	let dir = dir
+		.canonicalize()
+		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+	let cli = cli_config(&dir, args)?;
+	let home = home(&dir, env);
 	let dirs: Vec<PathBuf> = dir.ancestors().map(|dir| dir.join(".cargo")).collect();
 	// The nearer a directory is to the build's, the higher its precedence; Cargo's home is lowest,
 	// and read once: where it is also one of the directories, as `~/.cargo` is for a workspace
@@ -2077,7 +1825,6 @@ fn configured_runner(dir: &Path, args: &[String], env: &BTreeMap<String, String>
 
 /// A setting [`configured_cli`] looks for.
 #[derive(Clone, Copy)]
-#[cfg(any(unix, test))]
 pub(crate) enum Setting {
 	/// A runner, for any target.
 	Runner,
@@ -2087,7 +1834,6 @@ pub(crate) enum Setting {
 
 /// Which `--config` among Cargo's `args`, run from `dir`, sets `setting`, if any: what
 /// cargo-config2, reading the files and the environment, cannot see.
-#[cfg(any(unix, test))]
 pub(crate) fn configured_cli(dir: &Path, args: &[String], setting: Setting) -> Result<Option<String>, String> {
 	let config = config(dir, args, &BTreeMap::new())?;
 	Ok(config
@@ -2105,7 +1851,6 @@ pub(crate) fn configured_cli(dir: &Path, args: &[String], setting: Setting) -> R
 }
 
 /// Supplies line tables for test backtraces while keeping build dependencies debugless.
-#[cfg(unix)]
 pub(crate) fn test_profile_defaults(dir: &Path, args: &mut Vec<String>) -> Result<(), String> {
 	let mut cargo_args = args.iter().take_while(|arg| *arg != "--");
 	while let Some(arg) = cargo_args.next() {
@@ -2259,15 +2004,13 @@ fn arg_value<'a>(args: &'a [String], option: &str) -> Option<&'a str> {
 	None
 }
 
-/// Builds every benchmark target with CodSpeed's cfg, as `cargo codspeed build` does, and
-/// returns each with how Cargo launches it: `cargo bench` runs each through this executable as
+/// Builds every benchmark target and returns each with how Cargo launches it: `cargo bench` runs each through this executable as
 /// its runner, which records the launch rather than running it. And each variable the build read,
 /// as [`inputs::Units::env`] names it, and the rustflags the host gave it.
 fn build(
 	dir: &Path,
 	args: &[String],
 	workspace: &Path,
-	export_root: Option<&Path>,
 	mut note: impl FnMut(&Value) -> Result<(), String>,
 ) -> Result<Built, String> {
 	let exe = crate::perf::helper()?;
@@ -2328,7 +2071,6 @@ fn build(
 	let mut child = cargo.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
 	let stdout = child.stdout.take().expect("stdout is piped");
 	let mut units = inputs::Units::default();
-	let mut native = NativeInputs::default();
 	let built = (|| {
 		let mut targets = Vec::new();
 		for line in BufReader::new(stdout).lines() {
@@ -2336,10 +2078,6 @@ fn build(
 			let message: Value =
 				serde_json::from_str(&line).map_err(|e| format!("cargo printed a line not JSON ({e}): {line}"))?;
 			note(&message)?;
-			if let Some(root) = export_root {
-				check_package(&message, root)?;
-				native.note(&message)?;
-			}
 			units.note(&message)?;
 			if let Some(target) = bench(&message)? {
 				targets.push(target);
@@ -2360,7 +2098,6 @@ fn build(
 	if !status.success() {
 		return Err(format!("cargo bench failed ({status})"));
 	}
-	let (native_paths, pkg_config_scripts) = native.resolve(export_root.unwrap_or(dir), workspace)?;
 	let mut launches = launches(captures)?;
 	#[cfg(unix)]
 	if !relinked.is_empty() {
@@ -2408,8 +2145,6 @@ fn build(
 		env: units.env(&env, &reruns)?,
 		owned: units.outputs(),
 		scratch: units.scratch(),
-		native_paths,
-		pkg_config_scripts,
 	};
 	let built = built
 		.into_iter()
@@ -2437,139 +2172,6 @@ fn build(
 		})
 		.collect::<Result<_, String>>()?;
 	Ok((built, read, rustflags))
-}
-
-fn check_package(message: &Value, root: &Path) -> Result<(), String> {
-	if message["reason"] != "compiler-artifact" {
-		return Ok(());
-	}
-	let id = message["package_id"]
-		.as_str()
-		.ok_or("cargo reported an artifact without a package id")?;
-	// A lockfile pins registry and Git dependencies. Cargo's build messages identify the path
-	// dependencies that the actual selectors activated, including those beyond the default features.
-	if id.starts_with("path+") {
-		let manifest = message["manifest_path"]
-			.as_str()
-			.ok_or("cargo reported a path package without a manifest")?;
-		let resolved = Path::new(manifest)
-			.canonicalize()
-			.map_err(|e| format!("cannot resolve {manifest}: {e}"))?;
-		if !resolved.starts_with(root) {
-			return Err(format!("path dependency {manifest} is outside the checkout"));
-		}
-	}
-	Ok(())
-}
-
-/// A build script that reports using pkg-config, and the inputs it declares to Cargo.
-#[derive(Clone)]
-pub(crate) struct PkgConfigScript {
-	pub(crate) package: PathBuf,
-	pub(crate) variables: BTreeSet<String>,
-	pub(crate) watched: BTreeSet<PathBuf>,
-}
-
-#[derive(Default)]
-struct NativeInputs {
-	packages: BTreeMap<String, PathBuf>,
-	scripts: Vec<Value>,
-}
-
-impl NativeInputs {
-	fn note(&mut self, message: &Value) -> Result<(), String> {
-		match message["reason"].as_str() {
-			Some("compiler-artifact") if message["target"]["kind"][0] == "custom-build" => {
-				let id = message["package_id"]
-					.as_str()
-					.ok_or("cargo omitted a build script's package id")?;
-				let manifest = message["manifest_path"]
-					.as_str()
-					.ok_or("cargo omitted a build script's manifest")?;
-				let package = Path::new(manifest)
-					.parent()
-					.ok_or("build script manifest has no package directory")?;
-				self.packages.insert(id.to_owned(), package.to_owned());
-			}
-			Some("build-script-executed") => self.scripts.push(message.clone()),
-			_ => {}
-		}
-		Ok(())
-	}
-
-	fn resolve(self, root: &Path, workspace: &Path) -> Result<(BTreeSet<PathBuf>, Vec<PkgConfigScript>), String> {
-		let mut paths = BTreeSet::new();
-		let mut pkg_config = Vec::new();
-		for message in self.scripts {
-			let id = message["package_id"]
-				.as_str()
-				.ok_or("cargo omitted a build script's package id")?;
-			let package = self
-				.packages
-				.get(id)
-				.ok_or_else(|| format!("cargo omitted the build script artifact for {id}"))?;
-			let out = message["out_dir"]
-				.as_str()
-				.ok_or("cargo reported a build script without OUT_DIR")?;
-			let (_, text) = inputs::build_script_output(Path::new(out))?;
-			let out = Path::new(out)
-				.canonicalize()
-				.map_err(|e| format!("cannot resolve {out}: {e}"))?;
-			let mut variables = BTreeSet::new();
-			let mut watched = BTreeSet::new();
-			for line in text.lines().map(str::trim) {
-				let directive = line.strip_prefix("cargo::").or_else(|| line.strip_prefix("cargo:"));
-				match directive.and_then(|line| line.split_once('=')) {
-					Some(("rerun-if-env-changed", name)) if pkg_config_var(name) => {
-						variables.insert(name.to_owned());
-					}
-					Some(("rerun-if-changed", path)) => {
-						watched.insert(package.join(path));
-					}
-					_ => {}
-				}
-			}
-			if !variables.is_empty() {
-				pkg_config.push(PkgConfigScript {
-					package: package.clone(),
-					variables,
-					watched,
-				});
-			}
-			let linked = message["linked_paths"]
-				.as_array()
-				.ok_or("cargo reported a build script without linked paths")?;
-			for entry in linked {
-				let entry = entry.as_str().ok_or("cargo reported a non-string link path")?;
-				let path = match entry.split_once('=') {
-					Some(("native" | "all", path)) => path,
-					Some(("dependency" | "crate" | "framework", _)) => continue,
-					_ => entry,
-				};
-				// Cargo invokes rustc from the workspace, even when a build script runs in its package.
-				let lookup = Path::new(path);
-				let path = workspace.join(lookup);
-				let resolved = match path.canonicalize() {
-					Ok(resolved) => resolved,
-					Err(err) if err.kind() == std::io::ErrorKind::NotFound => path.clone(),
-					Err(err) => return Err(format!("cannot resolve link path {}: {err}", path.display())),
-				};
-				if !resolved.starts_with(root) && !resolved.starts_with(&out) {
-					paths.insert(path.strip_prefix(workspace).unwrap_or(lookup).to_owned());
-				}
-			}
-		}
-		Ok((paths, pkg_config))
-	}
-}
-
-/// A variable that controls pkg-config, including the Rust pkg-config crate's targeted forms.
-pub(crate) fn pkg_config_var(name: &str) -> bool {
-	let base = name
-		.strip_prefix("HOST_")
-		.or_else(|| name.strip_prefix("TARGET_"))
-		.unwrap_or(name);
-	base == "PKG_CONFIG" || base.starts_with("PKG_CONFIG_") || name.ends_with("_NO_PKG_CONFIG")
 }
 
 fn bench_flags(workspace: &Path) -> Result<Flags, String> {
@@ -2616,44 +2218,33 @@ struct Read {
 	owned: BTreeMap<PathBuf, String>,
 	/// Where its benchmarks' setup writes scratch files, as [`inputs::Units::scratch`] names it.
 	scratch: BTreeSet<PathBuf>,
-	/// External native library directories reported by Cargo's build scripts during an export.
-	native_paths: BTreeSet<PathBuf>,
-	pkg_config_scripts: Vec<PkgConfigScript>,
 }
 
-/// What `target` is written with and the benchmarks it runs, as it names them when nothing
-/// measures it, or `None` when it ran none.
-fn list(target: &Target, launch: &Launch, root: &Path) -> Result<Option<(Harness, Vec<String>)>, String> {
-	run_list(target, &mut list_command(target, launch, root), "")
+/// The benchmarks `target` lists through swole's harness, or `None` when it lists none through
+/// it.
+fn list(target: &Target, launch: &Launch) -> Result<Option<Vec<String>>, String> {
+	run_list(target, &mut list_command(target, launch), "")
 }
 
 /// The command that has `target` list its benchmarks.
-fn list_command(target: &Target, launch: &Launch, root: &Path) -> Command {
-	let mut command = launch.command(&target.executable, root);
+fn list_command(target: &Target, launch: &Launch) -> Command {
+	let mut command = launch.command(&target.executable);
 	command
-		.env("CODSPEED_PROCESS_ISOLATION", "false")
-		// A harness target lists without running any benchmark; a target of CodSpeed's crates
-		// ignores it, and runs each once, which its listing is.
 		.env(HARNESS_LIST, "1")
-		.env_remove(CODSPEED_ONLY)
 		.env_remove(HARNESS_ONLY)
 		.stdin(Stdio::null());
 	command
 }
 
 /// Runs `command`, `target`'s listing, `under` whatever it runs under, and reads what it listed.
-fn run_list(target: &Target, command: &mut Command, under: &str) -> Result<Option<(Harness, Vec<String>)>, String> {
+fn run_list(target: &Target, command: &mut Command, under: &str) -> Result<Option<Vec<String>>, String> {
 	let out = command
 		.output()
 		.map_err(|e| format!("cannot run benchmark target {}{under}: {e}", target.name))?;
 	listed_output(target, out, under)
 }
 
-fn listed_output(
-	target: &Target,
-	out: std::process::Output,
-	under: &str,
-) -> Result<Option<(Harness, Vec<String>)>, String> {
+fn listed_output(target: &Target, out: std::process::Output, under: &str) -> Result<Option<Vec<String>>, String> {
 	if !out.status.success() {
 		return Err(format!(
 			"benchmark target {} failed listing its benchmarks{under} ({}):\n{}{}",
@@ -2666,36 +2257,25 @@ fn listed_output(
 	ran(&String::from_utf8_lossy(&out.stdout)).map_err(|err| format!("benchmark target {}: {err}", target.name))
 }
 
-/// What a target's output says it is written with, and the benchmarks it ran unmeasured, or
-/// `None` when it ran none. A target of CodSpeed's crates that skipped every benchmark it has
-/// runs none, but is still CodSpeed's.
-fn ran(stdout: &str) -> Result<Option<(Harness, Vec<String>)>, String> {
-	let names = |prefix: &str| -> Vec<String> {
-		stdout
-			.lines()
-			.filter_map(|line| line.strip_prefix(prefix))
-			.map(str::to_owned)
-			.collect()
-	};
-	let (harness, codspeed) = (names(HARNESS_RAN), names(CODSPEED_CHECKED));
+/// The benchmarks a target's output says swole's harness ran unmeasured, or `None` when the
+/// harness printed nothing.
+fn ran(stdout: &str) -> Result<Option<Vec<String>>, String> {
+	let names: Vec<String> = stdout
+		.lines()
+		.filter_map(|line| line.strip_prefix(HARNESS_RAN))
+		.map(str::to_owned)
+		.collect();
+	// The last, which the harness prints right before its names, after any line of a
+	// benchmark's own as its args evaluate.
 	let release = stdout
 		.lines()
 		.rev()
 		.find_map(|line| line.strip_prefix(HARNESS_LISTED_VERSION));
-	// A benchmark's own `Skipping:` line is not CodSpeed's, which follows CodSpeed's header.
-	let starts = |prefix: &str| stdout.lines().any(|line| line.starts_with(prefix));
-	let is_codspeed = !codspeed.is_empty() || (starts(CODSPEED_HARNESS) && starts(CODSPEED_SKIPPED));
-	match (!harness.is_empty() || release.is_some(), is_codspeed) {
-		(false, false) => Ok(None),
-		(true, false) => {
-			// The last, which the harness prints right before its names, after any line of a
-			// benchmark's own as its args evaluate.
-			same_release(release)?;
-			Ok(Some((Harness::Swole, harness)))
-		}
-		(false, true) => Ok(Some((Harness::CodSpeed, codspeed))),
-		(true, true) => Err("it ran benchmarks through both swole and CodSpeed's crates".to_owned()),
+	if names.is_empty() && release.is_none() {
+		return Ok(None);
 	}
+	same_release(release)?;
+	Ok(Some(names))
 }
 
 /// Fails unless `harness`, the version a harness target's listing printed, is this runner's own:
@@ -2854,28 +2434,19 @@ mod tests {
 
 	#[test]
 	fn lists_each_benchmark_a_target_ran() {
-		let out = "Harness: codspeed-criterion-compat v6.0.0\nChecked: benches/a.rs::g::f[1]\nSkipping: benches/a.rs::c (CodSpeed doesn't support custom iterations)\nChecked: benches/a.rs::g::h\n";
-		let (harness, names) = ran(out).unwrap().unwrap();
-		assert_eq!(harness, Harness::CodSpeed);
-		assert_eq!(names, ["benches/a.rs::g::f[1]", "benches/a.rs::g::h"]);
 		let version = format!("\nswole version {}\n", env!("CARGO_PKG_VERSION"));
-		assert_eq!(ran(&version).unwrap(), Some((Harness::Swole, Vec::new())));
+		assert_eq!(ran(&version).unwrap(), Some(Vec::new()));
 		let out = format!(
 			"a benchmark's own line{version}swole ran benches/a.rs::f[1]\nswole ran benches/a.rs::m::g\nlast time swole ran this benchmark\n"
 		);
-		let (harness, names) = ran(&out).unwrap().unwrap();
-		assert_eq!(harness, Harness::Swole);
-		assert_eq!(names, ["benches/a.rs::f[1]", "benches/a.rs::m::g"]);
-		assert_eq!(ran("Harness: codspeed-criterion-compat v6.0.0\n").unwrap(), None);
-		let skipped = "Harness: codspeed-criterion-compat v6.0.0\nSkipping: benches/a.rs::c (CodSpeed doesn't support custom iterations)\n";
-		assert_eq!(ran(skipped).unwrap(), Some((Harness::CodSpeed, Vec::new())));
-		let own = format!("Skipping: a warm-up{version}swole ran benches/a.rs::f\n");
 		assert_eq!(
-			ran(&own).unwrap(),
-			Some((Harness::Swole, vec!["benches/a.rs::f".to_owned()]))
+			ran(&out).unwrap().unwrap(),
+			["benches/a.rs::f[1]", "benches/a.rs::m::g"]
 		);
-		let both = "swole ran benches/a.rs::f\nChecked: benches/a.rs::g\n";
-		assert!(ran(both).unwrap_err().contains("both"));
+		// Criterion's output lists nothing through the harness.
+		assert_eq!(ran("Benchmarking a/f: Warming up for 3.0000 s\n").unwrap(), None);
+		let own = format!("Skipping: a warm-up{version}swole ran benches/a.rs::f\n");
+		assert_eq!(ran(&own).unwrap(), Some(vec!["benches/a.rs::f".to_owned()]));
 		let old = ran("swole ran benches/a.rs::f\n").unwrap_err();
 		assert!(old.contains("predates"), "{old}");
 		let other = ran("swole version 0.0.1\nswole ran benches/a.rs::f\n").unwrap_err();
@@ -2883,26 +2454,6 @@ mod tests {
 		let own = format!("swole version 0.0.1{version}swole ran benches/a.rs::f\n");
 		assert!(ran(&own).is_ok());
 		assert!(other.contains("--version 0.0.1"), "{other}");
-	}
-
-	#[test]
-	fn names_the_workspace_from_its_repository() {
-		let repo = std::env::temp_dir().join(format!("swole-root-{}", std::process::id()));
-		std::fs::create_dir_all(repo.join(".git")).unwrap();
-		std::fs::create_dir_all(repo.join("sub/ws")).unwrap();
-		let found = (codspeed_root(&repo), codspeed_root(&repo.join("sub/ws")));
-		std::fs::remove_dir_all(repo.join(".git")).unwrap();
-		let outside = codspeed_root(&repo.join("sub/ws"));
-		let canonical = repo.join("sub/ws").canonicalize().unwrap();
-		// A temporary directory inside a checkout still has that checkout's repository above it.
-		let expected = match canonical.ancestors().find(|dir| dir.join(".git").exists()) {
-			Some(above) => canonical.strip_prefix(above).unwrap().to_owned(),
-			None => canonical.clone(),
-		};
-		std::fs::remove_dir_all(&repo).unwrap();
-		assert_eq!(found.0.unwrap(), Path::new(""));
-		assert_eq!(found.1.unwrap(), Path::new("sub/ws"));
-		assert_eq!(outside.unwrap(), expected);
 	}
 
 	#[test]
@@ -3626,6 +3177,74 @@ mod tests {
 		// And a target's rustflags are those Cargo gives it.
 		let found = probe(&fixture.dir(), &args(&["--target", &host]), &fixture.env(&[])).unwrap();
 		assert_eq!(found[0].flags, ["--cfg=m_build"]);
+	}
+
+	// A Git URL in TOML, for a path Windows spells with backslashes, is more than this test needs.
+	#[cfg(unix)]
+	#[test]
+	fn probes_offline_when_the_build_is_offline_or_frozen() {
+		let fixture = Fixture::new(&[(
+			"ws/crate/.cargo/config.toml",
+			// A Git `[patch]`, which Cargo fetches whether or not anything depends on it.
+			"[patch.crates-io]\nswole-offline-dep = { git = \"file://REPO\" }\n",
+		)]);
+		let repo = fixture.root.join("repo");
+		let config = fixture.dir().join(".cargo/config.toml");
+		let text = std::fs::read_to_string(&config).unwrap();
+		std::fs::write(&config, text.replace("REPO", repo.to_str().unwrap())).unwrap();
+		std::fs::create_dir_all(repo.join("src")).unwrap();
+		std::fs::write(
+			repo.join("Cargo.toml"),
+			"[package]\nname = \"swole-offline-dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		)
+		.unwrap();
+		std::fs::write(repo.join("src/lib.rs"), "").unwrap();
+		for step in [
+			&["init", "-q"][..],
+			&["add", "."],
+			&[
+				"-c",
+				"user.name=swole",
+				"-c",
+				"user.email=swole@example.com",
+				"commit",
+				"-qm",
+				"dep",
+			],
+		] {
+			let status = Command::new("git").args(step).current_dir(&repo).status().unwrap();
+			assert!(status.success(), "git {step:?}");
+		}
+		let env = fixture.env(&[]);
+		// Online, once, to put the patch's repository in the Cargo home, then the network is gone.
+		let status = Command::new("cargo")
+			.arg("check")
+			.current_dir(fixture.dir())
+			.env_clear()
+			.envs(&env)
+			.status()
+			.unwrap();
+		assert!(status.success(), "cargo check");
+		std::fs::remove_dir_all(&repo).unwrap();
+		let lock = fixture.dir().join("Cargo.lock");
+		std::fs::remove_file(&lock).unwrap();
+
+		let probe = |flags: &[&str]| {
+			probe(
+				&fixture.dir(),
+				&flags.iter().map(|f| (*f).to_owned()).collect::<Vec<_>>(),
+				&env,
+			)
+		};
+		let err = probe(&[]).unwrap_err();
+		assert!(err.contains("swole-offline-dep") || err.contains("file://"), "{err}");
+		for flags in [&["--offline"][..], &["--frozen"], &["--locked", "--offline"]] {
+			probe(flags).unwrap_or_else(|err| panic!("{flags:?}: {err}"));
+		}
+		// Arguments after `--` are the benchmark's, not Cargo's.
+		probe(&["--", "--offline"]).unwrap_err();
+		// The probe's own crate has the lockfile, not the build's.
+		assert!(!lock.exists());
 	}
 
 	#[cfg(unix)]

@@ -876,7 +876,7 @@ pub mod __private {
 
 	impl Bench {
 		/// Its name before any argument: the file, the module path within the crate, then
-		/// the function, as CodSpeed's crates name theirs by file, group, and function.
+		/// the function.
 		pub(crate) fn base(&self) -> String {
 			// `file!()` separates with `\` on Windows, and a name is the same on every host.
 			let file = if cfg!(windows) {

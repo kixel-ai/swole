@@ -16,7 +16,9 @@
 //! Only a request every one of whose packages still holds skips Cargo, so no run ever builds part
 //! of a workspace, whose features Cargo unifies across the whole. A lint policy or feature set
 //! is part of the request, so neither `--no-clippy --allow-warnings` nor another selection of
-//! features satisfies a plain run.
+//! features satisfies a plain run. How tests then run (their timeout, the preload, the host's
+//! io_uring) keys only their batches, so `swole check` finds a build any `swole test` of the same
+//! request recorded; `--ignored`, whose binaries list other tests, records none.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -24,12 +26,12 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
-use super::cache::{Cache, Roots, observe, tree, unsettled, variable};
+use super::cache::{Roots, Store, observe, tree, unsettled, variable};
 use crate::inputs::{Artifact, ArtifactDirs, build_script_output};
 use crate::task_cache::{Input, Key};
 
 /// Names the scheme the keys and results below follow; a change to any of them changes it.
-pub(super) const SCHEMA: &str = "swole-test-pkg-v5";
+pub(super) const SCHEMA: &str = "swole-test-pkg-v6";
 
 /// What the workspace's task is named, among packages' manifest paths.
 const WORKSPACE: &str = "workspace";
@@ -46,7 +48,7 @@ pub(crate) struct Request {
 }
 
 /// A test binary a recorded build made, with its tests, as a batch's key names it.
-pub(super) struct Binary {
+pub(crate) struct Binary {
 	pub(super) label: String,
 	pub(super) libtest: bool,
 	pub(super) triple: String,
@@ -59,7 +61,7 @@ pub(super) struct Binary {
 	/// The checkout whose path the binary holds, which alone may replay its passes.
 	pub(super) checkout: Option<PathBuf>,
 	/// The manifest of the package that built it.
-	pub(super) manifest: PathBuf,
+	pub(crate) manifest: PathBuf,
 }
 
 /// Whether Cargo, rustc, or the compilers and linkers they run read `name`, which moves what a
@@ -185,7 +187,7 @@ fn root(start: &Path) -> Option<PathBuf> {
 impl Request {
 	/// The request of a run in the current directory with Cargo's `args`, linted by clippy when
 	/// `clippy` and with warnings denied unless `warnings`, or `None` where no manifest is found.
-	pub(super) fn new(args: &[String], clippy: bool, warnings: bool) -> Result<Option<Self>, String> {
+	pub(crate) fn new(args: &[String], clippy: bool, warnings: bool) -> Result<Option<Self>, String> {
 		let cwd = std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
 		Self::at(&cwd, args, clippy, warnings, None)
 	}
@@ -260,12 +262,12 @@ impl Request {
 		self.log.as_ref().map(Option::as_deref)
 	}
 
-	fn key(&self, cache: &Cache, package: &str, plan: Option<&str>) -> Key {
+	fn key(&self, store: &Store, package: &str, plan: Option<&str>) -> Key {
 		let mut vars = self.vars.clone();
 		if let Some(plan) = plan {
 			vars.insert("plan".to_owned(), plan.into());
 		}
-		cache.package_key(package, vars, self.env.clone())
+		store.package_key(package, vars, self.env.clone())
 	}
 
 	/// The pre-build request of a sim invocation in its own checkout.
@@ -290,9 +292,9 @@ impl Request {
 }
 
 /// The binaries the build `request` names made, with their tests, when every package it holds
-/// still holds what it did, which then names the target directory in `cache`.
-pub(super) fn lookup(cache: &mut Cache, request: &Request) -> Result<Option<Vec<Binary>>, String> {
-	let found = cache.find(&request.key(cache, WORKSPACE, None), |lines| {
+/// still holds what it did, which then names the target directory in `store`.
+pub(crate) fn lookup(store: &mut Store, request: &Request) -> Result<Option<Vec<Binary>>, String> {
+	let found = store.find(&request.key(store, WORKSPACE, None), |lines| {
 		let [target, plan, packages @ ..] = lines else {
 			return None;
 		};
@@ -305,22 +307,22 @@ pub(super) fn lookup(cache: &mut Cache, request: &Request) -> Result<Option<Vec<
 	let Some((target, plan, packages)) = found else {
 		return Ok(None);
 	};
-	let Some(target) = cache.roots().absolute(&target) else {
+	let Some(target) = store.roots().absolute(&target) else {
 		return Ok(None);
 	};
-	cache.roots_mut().set_target(&target);
+	store.roots_mut().set_target(&target);
 	let mut binaries = Vec::new();
 	for package in packages {
-		let found = cache.find(&request.key(cache, &package, Some(&plan)), |lines| {
+		let found = store.find(&request.key(store, &package, Some(&plan)), |lines| {
 			lines
 				.iter()
-				.map(|line| parse(line, cache.roots()))
+				.map(|line| parse(line, store.roots()))
 				.collect::<Option<Vec<_>>>()
 		})?;
 		let Some(found) = found else {
 			return Ok(None);
 		};
-		let checkout = cache.roots().checkout();
+		let checkout = store.roots().checkout();
 		if found
 			.iter()
 			.any(|binary| binary.checkout.as_ref().is_some_and(|path| !checkout.contains(path)))
@@ -506,19 +508,19 @@ fn depinfo_paths(line: &str) -> Vec<String> {
 /// Why a build's manifests are not recorded: something Cargo reruns on that they cannot key.
 struct Unkeyed(String);
 
-/// Records the build `request` named, started at `since`, which `built` reports, in `cache`,
+/// Records the build `request` named, started at `since`, which `built` reports, in `store`,
 /// whose roots name the workspace and target directory Cargo did, with the test binaries it made:
 /// unless the workspace Cargo found is not the one `request` guessed, the build reran on
 /// something no input keys, or an input changed while it ran, which leaves it to build again.
 pub(super) fn record(
-	cache: &Cache,
+	store: &Store,
 	request: &Request,
 	built: &Built,
 	binaries: &[Binary],
 	since: SystemTime,
 	elapsed: Duration,
 ) -> Result<(), String> {
-	let roots = cache.roots();
+	let roots = store.roots();
 	if !roots.checkout().contains(&request.root) {
 		return Ok(());
 	}
@@ -598,12 +600,12 @@ pub(super) fn record(
 			})
 			.collect();
 		let package = &inputs.packages[manifest];
-		cache.store(&request.key(cache, name, Some(&plan)), package, &lines, elapsed)?;
+		store.store(&request.key(store, name, Some(&plan)), package, &lines, elapsed)?;
 	}
 	// The workspace's last, as it names the packages a lookup then needs.
 	let mut lines = vec![format!("target {target}"), format!("plan {plan}")];
 	lines.extend(names);
-	cache.store(&request.key(cache, WORKSPACE, None), &inputs.workspace, &lines, elapsed)
+	store.store(&request.key(store, WORKSPACE, None), &inputs.workspace, &lines, elapsed)
 }
 
 /// What the workspace's task and each package's observed.

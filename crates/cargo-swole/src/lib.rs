@@ -10,9 +10,9 @@ mod attribution;
 	allow(dead_code, reason = "elsewhere it neither profiles nor traces")
 )]
 mod bench;
-mod bench_builds;
 mod callgrind;
 mod cargo;
+mod check;
 mod compare;
 #[cfg(target_os = "linux")]
 mod cores;
@@ -80,7 +80,6 @@ mod profile;
 mod recorded;
 #[cfg_attr(windows, allow(dead_code, reason = "Windows cannot reuse measured counts"))]
 mod reuse;
-mod shard;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod sim_cache;
 mod sites;
@@ -118,6 +117,7 @@ usage: swole quick [<base>] [options] [-- cargo bench args...]
        swole inspect [--native] <benchmark> [<base>] [-- cargo bench args...]
        swole list [-- cargo bench args...]
        swole test [<filter>...] [options] [-- cargo test args...]
+       swole check [options] [-- cargo test args...]
        swole fingerprint quick|sim|bench
        swole doctor [--json]
 
@@ -125,7 +125,8 @@ quick counts each benchmark once, natively, with this host's perf counters, and 
 again to learn its noise; sim counts each under Valgrind, the same on any host that shares its
 fingerprint; bench times each by wall clock, with every perf counter this host allows. With
 <base>, a commit, each measures <base> too, in a worktree of its own under ~/.cache/swole, and
-prints each change. test runs the workspace's tests instead (swole test --help). doctor
+prints each change. test runs the workspace's tests instead (swole test --help), and check
+builds and lints them as test does without running any (swole check --help). doctor
 reports what this host lets swole measure and test, and how to grant what it lacks; a run this
 host limits prints a `hint:` line naming each limit (swole doctor --help).
 
@@ -136,9 +137,8 @@ it instead samples the benchmark's calls on this host, aiming for 20,000 samples
 with precise cycles (Intel PEBS, or AMD IBS op weighted by each op's latency) and prints each
 function's, line's, and instruction's share, which can move with load; it takes no <base>.
 
-Benchmarks are the Cargo workspace's, written with swole's harness, or for sim, CodSpeed's
-compatibility crates, unless --program names them. list builds them and prints each one's
-name a line, as --benchmarks reads them. CodSpeed targets run their benchmarks to list them.
+Benchmarks are the Cargo workspace's, written with swole's harness, unless --program names
+them. list builds them and prints each one's name a line, as --benchmarks reads them.
 
 options:
   --benchmarks <file>  measure only the benchmarks it names, one a line; any it names that no
@@ -150,12 +150,6 @@ options:
                        for quick, instructions and estimated cycles for sim, time for bench,
                        with heap allocations and recorded counts (sim and quick: no <base>)
   --report <file>      write every measure of every benchmark as JSON
-  --save-builds <dir>  export a clean HEAD's linked executables (bench on Linux and macOS)
-  --base-builds <dir>  reuse trusted linked executables (paired bench on Linux and macOS)
-  --shard <i>/<n>      time only every nth benchmark of the suite from the ith, judging each at
-                       the whole suite's significance, for a runner of n (paired bench)
-  --merge <file>...    merge every shard's --report into the suite's, printing its table and
-                       writing it to --report (bench, no <base> and no other option)
   --no-cache           measure every benchmark fresh, and keep nothing (quick and sim reuse a
                        result whose executable, libraries, launch, and everything its processes
                        read are as they were)
@@ -165,7 +159,8 @@ options:
                        of the PMU it counts on; bench runs one at a time)
   --build <command>    a shell command that builds the programs, run first (sim, with --program)
   --program <command>  a shell command that runs a program whose benchmarks run through
-                       swole or CodSpeed's instrument hooks; repeat for each (sim)";
+                       swole or bracket themselves with Callgrind's client requests; repeat
+                       for each (sim)";
 
 /// Runs swole's command line, as either of its binaries.
 pub fn main() -> ExitCode {
@@ -292,7 +287,6 @@ fn cli(args: &[String]) -> Result<(), String> {
 		};
 		let options = Options::parse(rest, mode, base.is_some())?;
 		return match (mode, base) {
-			(Mode::Bench, None) if !options.merge.is_empty() => shard::merge(&options.merge, options.report.as_deref()),
 			(Mode::Bench, base) => bench::bench(base, &options),
 			(_, Some(base)) => compare::compare(base, &options, mode),
 			(_, None) => {
@@ -322,6 +316,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 		};
 	}
 	match command.as_str() {
+		"check" => check::check(rest),
 		#[cfg(unix)]
 		"test" => test::test(rest),
 		#[cfg(not(unix))]
@@ -410,12 +405,6 @@ pub(crate) struct Options {
 	allow_missing: bool,
 	out: Option<PathBuf>,
 	report: Option<PathBuf>,
-	save_builds: Option<PathBuf>,
-	base_builds: Option<PathBuf>,
-	/// The slice of a paired bench's suite this run times, when it shards the suite.
-	shard: Option<shard::Shard>,
-	/// The shard reports a bench merges into its suite's, when it merges rather than times.
-	merge: Vec<PathBuf>,
 	/// Whether stdout prints every measure of every benchmark, rather than only what moved.
 	all_details: bool,
 	/// How many jobs run at once, when given.
@@ -437,10 +426,6 @@ impl Options {
 			allow_missing: false,
 			out: None,
 			report: None,
-			save_builds: None,
-			base_builds: None,
-			shard: None,
-			merge: Vec::new(),
 			all_details: false,
 			jobs: None,
 			no_cache: false,
@@ -461,18 +446,6 @@ impl Options {
 				"--allow-missing" => options.allow_missing = true,
 				"--out" => options.out = Some(PathBuf::from(value()?)),
 				"--report" => options.report = Some(PathBuf::from(value()?)),
-				"--save-builds" => options.save_builds = Some(PathBuf::from(value()?)),
-				"--base-builds" => options.base_builds = Some(PathBuf::from(value()?)),
-				"--shard" => options.shard = Some(shard::Shard::parse(value()?)?),
-				"--merge" => {
-					while let Some(path) = args.as_slice().first().filter(|arg| !arg.starts_with("--")) {
-						options.merge.push(PathBuf::from(path));
-						args.next();
-					}
-					if options.merge.is_empty() {
-						return Err(format!("--merge takes the shard reports to merge\n\n{USAGE}"));
-					}
-				}
 				"--all-details" => options.all_details = true,
 				"--no-cache" => options.no_cache = true,
 				"--jobs" => {
@@ -491,37 +464,6 @@ impl Options {
 			}
 		}
 		let name = mode.name();
-		if mode != Mode::Bench && options.save_builds.is_some() {
-			return Err("--save-builds requires swole bench".to_owned());
-		}
-		if (mode != Mode::Bench || !base) && options.shard.is_some() {
-			return Err("--shard splits a paired suite: it requires swole bench <base>".to_owned());
-		}
-		if !options.merge.is_empty() {
-			if mode != Mode::Bench || base {
-				return Err(
-					"--merge merges bench shard reports: swole bench --merge <shard.json>... [--report <file>]"
-						.to_owned(),
-				);
-			}
-			if options.benchmarks.is_some()
-				|| options.out.is_some()
-				|| options.save_builds.is_some()
-				|| options.shard.is_some()
-				|| options.all_details
-				|| !options.cargo.is_empty()
-			{
-				return Err("--merge takes no option but --report: each shard's run already chose them".to_owned());
-			}
-		}
-		if (mode != Mode::Bench || !base) && options.base_builds.is_some() {
-			return Err("--base-builds requires swole bench <base>".to_owned());
-		}
-		if !cfg!(any(target_os = "linux", target_os = "macos"))
-			&& (options.save_builds.is_some() || options.base_builds.is_some())
-		{
-			return Err("--save-builds and --base-builds need Linux or macOS".to_owned());
-		}
 		if options.allow_missing && options.benchmarks.is_none() {
 			return Err("--allow-missing tolerates names --benchmarks lists: give it one".to_owned());
 		}
@@ -574,8 +516,6 @@ pub(crate) struct Job {
 	label: String,
 	command: Command,
 	expect: Option<String>,
-	/// Whether it runs a benchmark of CodSpeed's crates, which only Valgrind counts.
-	codspeed: bool,
 	/// Each variable its build read, as [`inputs::Units::env`] names it.
 	build: BTreeSet<String>,
 	/// Each directory whose paths belong to the checkout or the build, not the host.
@@ -600,9 +540,9 @@ impl Job {
 	}
 
 	/// Whether swole's harness runs it with `SWOLE_BENCH` naming its benchmark, which then says
-	/// whether another thread ran beside it: CodSpeed's crates and a program say nothing.
+	/// whether another thread ran beside it: a program says nothing.
 	pub(crate) fn watched(&self) -> bool {
-		self.expect.is_some() && !self.codspeed
+		self.expect.is_some()
 	}
 
 	/// A new command that launches the job as its own does, so a job can run more than once.
@@ -1571,15 +1511,15 @@ fn supported(version: &str) -> Result<(), String> {
 
 /// The executable `program` that `PATH` finds, if any: absolute, since what runs it may run in a
 /// directory of its own.
-#[cfg(unix)]
 pub(crate) fn which(program: &str) -> Option<PathBuf> {
-	use std::os::unix::fs::PermissionsExt;
+	#[cfg(unix)]
+	let executable = |m: &std::fs::Metadata| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0;
+	#[cfg(not(unix))]
+	let executable = |_: &std::fs::Metadata| true;
+	let program = format!("{program}{}", std::env::consts::EXE_SUFFIX);
 	std::env::split_paths(&std::env::var_os("PATH")?)
-		.map(|dir| dir.join(program))
-		.find(|file| {
-			file.metadata()
-				.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-		})
+		.map(|dir| dir.join(&program))
+		.find(|file| file.metadata().is_ok_and(|m| m.is_file() && executable(&m)))
 		.and_then(|file| std::path::absolute(file).ok())
 }
 
@@ -1613,7 +1553,7 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 	let dir = &dir;
 	let mut skipped = BTreeSet::new();
 	let jobs = if options.programs.is_empty() {
-		let mut found = cargo::discover(dir, &cargo::Build { args: &options.cargo }, None, |_| Ok(()))?;
+		let mut found = cargo::discover(dir, &cargo::Build { args: &options.cargo }, |_| Ok(()))?;
 		if let CounterKind::Sim(probe) = &counter.kind {
 			if probe.valgrind_dir().is_some() {
 				skipped = found.under_valgrind()?;
@@ -1647,7 +1587,6 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 				label: program.clone(),
 				command: shell(program, dir),
 				expect: None,
-				codspeed: false,
 				build: BTreeSet::new(),
 				owned: BTreeMap::new(),
 				scratch: BTreeSet::new(),
@@ -1656,12 +1595,6 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 			})
 			.collect()
 	};
-	if let (CounterKind::Perf { .. }, Some(job)) = (&counter.kind, jobs.iter().find(|job| job.codspeed)) {
-		return Err(format!(
-			"quick counts benchmarks of swole's harness, and {} is of CodSpeed's crates, which only sim counts",
-			job.label
-		));
-	}
 	Ok(Prepared {
 		dir: dir.clone(),
 		jobs,
@@ -1906,8 +1839,8 @@ fn measure_jobs_with(
 	}
 	// A job beside whose benchmarks other threads ran counts again, its samples' spread
 	// standing for what the scheduler moves: natively, with counters every thread inherits.
-	// Under Valgrind, so does one whose threads swole cannot see: CodSpeed's, and a program's,
-	// whose harness no `SWOLE_BENCH` watches.
+	// Under Valgrind, so does one whose threads swole cannot see: a program's, whose harness no
+	// `SWOLE_BENCH` watches.
 	// Each job repeated, with the names its first round measured.
 	let again: Vec<(&Job, Vec<&String>)> = jobs
 		.iter()
@@ -2777,7 +2710,7 @@ pub(crate) fn sim_cpu() -> Result<usize, String> {
 /// The sites a Valgrind run of `job` patches, each a file offset and the bytes written there, with
 /// [`patch::PATCHES`] set on `command` to name them to the preload: those of a harness benchmark,
 /// whose harness tells the preload which call it measures, so a site inside one fails the run.
-/// A program and CodSpeed's crates say no such thing, and run as they are built.
+/// A program says no such thing, and runs as it is built.
 pub(crate) fn patches(job: &Job, command: &mut Command) -> Result<Vec<(u64, Vec<u8>)>, String> {
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	if job.watched() {
@@ -3003,7 +2936,6 @@ mod tests {
 			label: "fixture".to_owned(),
 			command,
 			expect: Some("fixture".to_owned()),
-			codspeed: false,
 			build: Default::default(),
 			owned: Default::default(),
 			scratch: Default::default(),
@@ -3300,36 +3232,6 @@ mod tests {
 		assert!(Options::parse(&args(&["--program", "a"]), Mode::Quick, false).is_err());
 		assert!(Options::parse(&args(&["--program", "a"]), Mode::Bench, false).is_err());
 		assert!(Options::parse(&args(&["--jobs", "2"]), Mode::Bench, false).is_err());
-	}
-
-	#[test]
-	fn options_shard_a_paired_bench_and_merge_its_reports_alone() {
-		let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-		let bench = |list: &[&str], base| Options::parse(&args(list), Mode::Bench, base);
-		let sharded = bench(&["--shard", "2/3", "--report", "r.json"], true).unwrap();
-		assert_eq!(sharded.shard, Some(shard::Shard { index: 2, total: 3 }));
-		for bad in ["0/3", "4/3", "3/0", "x"] {
-			assert!(bench(&["--shard", bad], true).is_err(), "{bad}");
-		}
-		// A shard of no suite: a standalone run, or a count.
-		assert!(bench(&["--shard", "1/2"], false).is_err());
-		assert!(Options::parse(&args(&["--shard", "1/2"]), Mode::Sim, true).is_err());
-		let merging = bench(&["--merge", "a.json", "b.json", "--report", "m.json"], false).unwrap();
-		assert_eq!(merging.merge, [PathBuf::from("a.json"), PathBuf::from("b.json")]);
-		assert_eq!(merging.report, Some(PathBuf::from("m.json")));
-		assert!(bench(&["--merge"], false).is_err());
-		assert!(bench(&["--merge", "a.json"], true).is_err());
-		assert!(Options::parse(&args(&["--merge", "a.json"]), Mode::Quick, false).is_err());
-		for other in [
-			&["--out", "m.json"][..],
-			&["--shard", "1/2"],
-			&["--all-details"],
-			&["--", "-p", "x"],
-		] {
-			let mut list = vec!["--merge", "a.json"];
-			list.extend(other);
-			assert!(bench(&list, false).is_err(), "{other:?}");
-		}
 	}
 
 	/// Options a user's `VALGRIND_OPTS` or `.valgrindrc` hold would move a count the fingerprint

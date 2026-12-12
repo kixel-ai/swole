@@ -194,7 +194,7 @@ impl Cache {
 		}
 		let mut built = Built::default();
 		let mut source_error = None;
-		let mut discovered = cargo::discover(dir, &cargo::Build { args: &options.cargo }, None, |message| {
+		let mut discovered = cargo::discover(dir, &cargo::Build { args: &options.cargo }, |message| {
 			if source_error.is_none() {
 				source_error = built.note(message).err();
 			}
@@ -332,7 +332,6 @@ impl Cache {
 				label: name.clone(),
 				command,
 				expect: Some(name.clone()),
-				codspeed: false,
 				valgrind_only: false,
 				build: build.clone(),
 				owned,
@@ -934,11 +933,8 @@ impl Cache {
 		let mut listers = Vec::new();
 		let mut observed = Vec::new();
 		for listed in &found.listed {
-			let command = listed.list_command(&found.root);
+			let command = listed.list_command();
 			let program = Path::new(command.get_program());
-			if !listed.swole() {
-				return None;
-			}
 			let target = match self.targets.get(program) {
 				Some(target) => target.clone()?,
 				None => self.loader_target(&command, &BTreeMap::new(), guest)?,
@@ -949,7 +945,7 @@ impl Cache {
 			listers.push(target);
 			for (is_guest, preload) in [(false, native.as_path()), (true, guest)] {
 				let scratch = cargo::Scratch::create().ok()?;
-				let trace = listed.attest(&found.root, is_guest, preload, &scratch.0)?;
+				let trace = listed.attest(is_guest, preload, &scratch.0)?;
 				if trace.cache_partial
 					|| trace.opaque_input
 					|| !trace.files.is_empty()
