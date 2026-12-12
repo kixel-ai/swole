@@ -290,7 +290,20 @@ impl Dbt {
 	}
 
 	/// Notes that the guest wrote write-protected code, which drops its translations.
+	///
+	/// Panics if a dropped page holds a hooked entry point: retranslating would lose its hook and
+	/// silently stop counting the calls it sees.
 	fn code_written(&mut self) {
+		for &page in &self.mem.code_pages {
+			let range = page..page + mem::PAGE;
+			let heap = self.heap.hooks.iter().map(|(&at, f)| (at, format!("{f:?}")));
+			let observe = self.observe.hooks.iter().map(|(&at, f)| (at, format!("{f:?}")));
+			if let Some((at, name)) = heap.chain(observe).filter(|(at, _)| range.contains(at)).min() {
+				panic!(
+					"the guest wrote writable code on the page of its hooked {name} at {at:#x}, which SwoleSim cannot retranslate without losing the hook"
+				);
+			}
+		}
 		let pages = self.mem.code_pages.iter().map(|&page| page..page + mem::PAGE);
 		self.mem.dropped_code.extend(pages);
 	}
@@ -1783,10 +1796,11 @@ fn brk(d: &mut Dbt, want: u64) -> i64 {
 		if mem::map_new(old, new - old, rw, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0).is_err() {
 			return m.brk as i64;
 		}
-		// Coalesce with the heap so far.
+		// Coalesce with the heap so far, unless the guest reprotected its top, which keeps its own
+		// protection.
 		let start = m
 			.find(old.saturating_sub(1))
-			.filter(|(s, _)| *s >= m.brk_start)
+			.filter(|(s, map)| *s >= m.brk_start && map.prot == rw)
 			.map_or(old, |(s, _)| s);
 		m.insert(start, new, rw, None);
 	} else if new < old {

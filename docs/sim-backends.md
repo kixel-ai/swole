@@ -223,7 +223,8 @@ What the prototype leaves out, each failing loud today unless noted.
   block entry drops every translation and retranslates. Code on such pages translates as
   one-instruction blocks, so a store rewriting the code after it ends its own block first. A
   syscall writing a guest buffer there, or a signal frame, drops the translations first, as the
-  kernel would otherwise fail it with `EFAULT`.
+  kernel would otherwise fail it with `EFAULT`. Such a drop fails the run when a dropped page
+  holds a hooked allocator or environment entry point, whose hook retranslation would lose.
 - **Pass-through syscalls** (`uname`, file reads) and the libraries the guest loads stay
   host-dependent, as under Valgrind, so they must stay in the fingerprint or be pinned.
 - **Guest CPUID cache leaves** (closed): `0x2`, `0x4`, `0x8000_0005`, `0x8000_0006` and
