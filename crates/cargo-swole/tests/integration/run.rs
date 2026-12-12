@@ -7,11 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-#[path = "common/callgrind.rs"]
-mod callgrind;
-mod common;
-#[path = "common/mbx.rs"]
-mod mbx;
+use crate::common::{self, callgrind, mbx};
 use callgrind::{DUMP_STATS_AT, START_INSTRUMENTATION, STOP_INSTRUMENTATION, ZERO_STATS, request};
 use common::scratch;
 
@@ -43,6 +39,11 @@ unsafe extern "C" {
 /// pair runs the same instructions but for its caches' or branch predictor's hits.
 fn fixture() {
 	let Ok(list) = std::env::var(FIXTURE) else { return };
+	// A program counts as swole says, never as a caller's harness variable would have it time.
+	assert!(
+		std::env::var_os("SWOLE_TIME").is_none(),
+		"the program inherited SWOLE_TIME"
+	);
 	for bench in list.split(',').filter(|bench| !bench.is_empty()) {
 		let (name, iterations) = bench.split_once('=').expect("name=iterations");
 		let mut iterations: u64 = iterations.parse().expect("a count");
@@ -647,6 +648,33 @@ fn counts_allocations_as_a_global_allocator_does() {
 		text["head"].as_u64().unwrap() > 10_000 && text.get("base").is_none(),
 		"{text}"
 	);
+}
+
+/// A caller's `SWOLE_HEAP=1` belongs to the allocation pass alone: reaching a listing or a count, it
+/// would fail the run before anything is counted.
+#[test]
+fn counts_despite_a_stray_harness_variable() {
+	let dir = scratch("stray-harness");
+	let path = dir.join("report.json");
+	let out = target("bypass", &["sim", "--report", path.to_str().unwrap()])
+		.env("SWOLE_HEAP", "1")
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let report: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+	let head = &report["benchmarks"]["crates/swole/benches/bypass.rs::bumped"]["head"];
+	assert!(head["instructions"].is_object(), "{head}");
+}
+
+/// A caller's `SWOLE_TIME`, which the fixture refuses, never reaches a `--program`.
+#[test]
+fn a_program_inherits_no_harness_variable() {
+	let dir = scratch("stray-program");
+	let out = command(&dir, "a=1000", "", &["--out", "metrics.json"])
+		.env("SWOLE_TIME", "1")
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 /// A benchmark's recorded counts, through each of a count's outputs: the table, `--report`, and
@@ -5287,6 +5315,85 @@ fn swolesim_reports_a_bypassed_allocator() {
 		head["instructions"].is_object() && head.get("alloc_count").is_none(),
 		"{head}"
 	);
+}
+
+#[test]
+fn swolesim_attributes_callers_and_allocation_sites_as_callgrind_does() {
+	let dir = scratch("swolesim-attribution");
+	let file = "crates/swole/benches/allocs.rs::";
+	let names = ["vec", "boxes", "string", "aligned", "grown", "dropped", "zero_resize"];
+	let list = dir.join("benchmarks");
+	std::fs::write(&list, names.map(|name| format!("{file}{name}")).join("\n")).unwrap();
+	let report = |translated: bool| {
+		let path = dir.join(if translated { "swolesim.json" } else { "valgrind.json" });
+		let mut command = target(
+			"allocs",
+			&[
+				"sim",
+				"--report",
+				path.to_str().unwrap(),
+				"--benchmarks",
+				list.to_str().unwrap(),
+			],
+		);
+		if translated {
+			command.env("SWOLE_SIM_BACKEND", "swolesim");
+		} else {
+			command.env_remove("SWOLE_SIM_BACKEND");
+		}
+		let out = command.output().unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()
+	};
+	let (swolesim, valgrind) = (report(true), report(false));
+	// Each hot function of the benchmark's own code, with the callers that called it and how often.
+	type Callers = std::collections::BTreeMap<String, std::collections::BTreeSet<(String, u64)>>;
+	let callers = |report: &serde_json::Value, label: &str| -> Callers {
+		report["benchmarks"][label]["functions"]
+			.as_array()
+			.unwrap_or_else(|| panic!("{label}: {report}"))
+			.iter()
+			.filter(|hot| hot["object"] == "allocs" && hot["callers"].as_array().unwrap().len() < 3)
+			.map(|hot| {
+				let callers = hot["callers"]
+					.as_array()
+					.unwrap()
+					.iter()
+					.map(|caller| {
+						(
+							caller["function"].as_str().unwrap().to_owned(),
+							caller["calls"].as_u64().unwrap(),
+						)
+					})
+					.collect();
+				(hot["function"].as_str().unwrap().to_owned(), callers)
+			})
+			.collect()
+	};
+	let mut compared = 0;
+	for name in names {
+		let label = format!("{file}{name}");
+		let sites = |report: &serde_json::Value| report["benchmarks"][&label]["alloc_sites"]["head"].clone();
+		// Taken from the same hooks that count, the sites add up to the count exactly.
+		let sited: u64 = sites(&swolesim)
+			.as_array()
+			.unwrap_or_else(|| panic!("{name}: {swolesim}"))
+			.iter()
+			.map(|site| site["allocations"].as_u64().unwrap())
+			.sum();
+		let counted = &swolesim["benchmarks"][&label]["head"]["alloc_count"]["value"];
+		assert_eq!(sited, counted.as_u64().unwrap(), "{name}");
+		assert_eq!(sites(&swolesim), sites(&valgrind), "{name}");
+		// Hot functions both rank, as their self costs inside glibc can differ between simulators.
+		let (ours, theirs) = (callers(&swolesim, &label), callers(&valgrind, &label));
+		for (function, called) in &ours {
+			if let Some(expected) = theirs.get(function) {
+				assert_eq!(called, expected, "{name}: {function}");
+				compared += usize::from(!called.is_empty());
+			}
+		}
+	}
+	assert!(compared >= names.len(), "{compared} caller lists compared");
 }
 
 #[test]

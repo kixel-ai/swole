@@ -66,6 +66,15 @@ pub struct Fingerprint {
 	pub rustflags: HostFlags,
 }
 
+/// Whether `SWOLE_SIM_BACKEND` selects SwoleSim over Valgrind.
+pub(crate) fn swolesim() -> Result<bool, String> {
+	match std::env::var_os("SWOLE_SIM_BACKEND") {
+		None => Ok(false),
+		Some(value) if value == "swolesim" => Ok(true),
+		Some(value) => Err(format!("unsupported SWOLE_SIM_BACKEND={value:?}; expected swolesim")),
+	}
+}
+
 #[derive(Clone)]
 enum Backend {
 	Valgrind {
@@ -81,9 +90,9 @@ impl Fingerprint {
 	/// Probes this environment: runs this executable's [`cpu`] under the same Valgrind tool
 	/// and options the benchmarks run under.
 	pub fn probe() -> Result<Self, String> {
-		match std::env::var_os("SWOLE_SIM_BACKEND") {
-			None => Self::probe_valgrind(),
-			Some(value) if value == "swolesim" => {
+		match swolesim()? {
+			false => Self::probe_valgrind(),
+			true => {
 				#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 				{
 					let libc = libc()?.ok_or("cannot identify the worker's libc")?;
@@ -107,7 +116,6 @@ impl Fingerprint {
 				#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 				Err("SwoleSim requires x86-64 Linux".to_owned())
 			}
-			Some(value) => Err(format!("unsupported SWOLE_SIM_BACKEND={value:?}; expected swolesim")),
 		}
 	}
 

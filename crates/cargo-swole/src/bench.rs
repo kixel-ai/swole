@@ -82,11 +82,7 @@ const REPLICAS: usize = 4;
 /// The unit every time is in.
 const UNIT: &str = "ns";
 
-/// The variable that has a timed harness target start and stop every perf event swole opened on
-/// it with its clock, so a profile samples what a time holds alone.
-const PROFILE: &str = "SWOLE_PROFILE";
-
-/// What a harness target prints when it profiles as [`PROFILE`] asks, before what its clock
+/// What a harness target prints when it profiles as [`cargo::HARNESS_PROFILE`] asks, before what its clock
 /// brackets: `sample`, a sample's calls at once, `call`, each call alone, or `own`, each run of a
 /// benchmark that times itself.
 const PROFILES: &str = "swole profiles ";
@@ -1900,7 +1896,7 @@ impl Process {
 		command.env(cargo::HARNESS_TIME, "1");
 		// Before the padding, which leaves no room for a variable after it.
 		if profile {
-			command.env(PROFILE, "1");
+			command.env(cargo::HARNESS_PROFILE, "1");
 		}
 		let env = match preload {
 			Some(preload) => crate::environment(&command, preload, &job.label, false)?,

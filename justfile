@@ -27,8 +27,9 @@ clippy:
     cargo clippy --color=never --locked --workspace --all-targets -- -D warnings 2>&1 | awk '{ print > "/dev/stderr" } /^warning: cargo-swole@/ { found = 1 } END { exit found }'
 
 # Run the tests, which count under the dev shell's Valgrind, and the harness's fixture once natively.
+# Named target kinds, unlike `--all-targets`, honor a target's `test = false`.
 test *args:
-    cargo test --locked --workspace --all-targets {{ args }}
+    cargo test --locked --workspace --tests --benches --examples {{ args }}
 
 # Run the doc tests, whose `compile_fail` proves a counter's name is checked as it compiles.
 doc:
