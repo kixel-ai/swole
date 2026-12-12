@@ -130,8 +130,9 @@ backend would still restart every existing `sim` series.
   6.83M, and Bim 302 against 317. On moq's `bounded[10000]`, D1mr is 11% higher (42,357 against
   38,265), Bcm within 0.2%, and Bim identical (20,005). The prototype fetches a whole block before
   its data accesses and runs a different predictor; Callgrind interleaves per instruction.
-- **`REP` string instructions** count once with one ranged access, while Callgrind counts each
-  iteration, which is consistent with `bzip2`'s 0.13% fewer Ir (775.49M against 776.50M).
+- **`REP` string instructions** counted once with one ranged access in the prototype, while
+  Callgrind counts each iteration, which is consistent with `bzip2`'s 0.13% fewer Ir (775.49M
+  against 776.50M). SwoleSim now counts each iteration (see [Production risks](#production-risks)).
 - **rind** is not comparable: Valgrind's CPUID hides ADX and other features the host has, so
   aws-lc runs other code under Callgrind. Stock Callgrind's own `key[ml-dsa-44/rind]` Ir moved between 3.04M and
   3.78M across 8 runs, the drift [#232](https://github.com/kixel-ai/swole/pull/232) sets out to
@@ -212,7 +213,8 @@ What the prototype leaves out, each failing loud today unless noted.
   execute natively, and `mprotect`, `munmap` and `madvise(MADV_DONTNEED)` of executable memory drop
   the translations made from it. Memory both writable and executable fails the run, since a write
   to it would not reach its translations; trapping those writes is
-  [a follow-up](/quest/m1/swole-sim/smc.md).
+  [a follow-up](/quest/m1/swole-sim/smc.md). It does not block cutover: Rust benchmarks rarely
+  JIT, and cutover's full parity on `swole`, `moq` and `rind` fails on any that need it.
 - **Pass-through syscalls** (`uname`, file reads) and the libraries the guest loads stay
   host-dependent, as under Valgrind, so they must stay in the fingerprint or be pinned.
 - **The code cache is writable and executable**, and translation runs single-threaded.
