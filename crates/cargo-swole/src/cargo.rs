@@ -15,9 +15,7 @@ use serde_json::Value;
 use crate::fingerprint::HostFlags;
 use crate::{Job, inputs};
 
-#[cfg(unix)]
 mod test_targets;
-#[cfg(unix)]
 pub(crate) use test_targets::default_test_targets;
 
 /// The hidden argument that runs this executable as `cargo bench`'s runner, recording how
@@ -564,7 +562,6 @@ struct Probed {
 }
 
 /// Cargo's workspace metadata without resolving dependencies.
-#[cfg(unix)]
 pub(crate) fn workspace_metadata(dir: &Path, args: &[String]) -> Result<Value, String> {
 	let mut command = vec!["metadata", "--format-version", "1", "--no-deps"];
 	command.extend(reach(args));
@@ -578,7 +575,6 @@ pub(crate) fn workspace_layout(dir: &Path, args: &[String]) -> Result<(PathBuf, 
 	metadata_layout(dir, args, &workspace_metadata(dir, args)?)
 }
 
-#[cfg(unix)]
 pub(crate) fn metadata_layout(dir: &Path, args: &[String], metadata: &Value) -> Result<(PathBuf, PathBuf), String> {
 	let path = |name: &str| {
 		metadata[name]
@@ -597,7 +593,6 @@ pub(crate) fn metadata_layout(dir: &Path, args: &[String], metadata: &Value) -> 
 }
 
 /// The caller's explicit target selection leaves Cargo's other targets out.
-#[cfg(unix)]
 pub(crate) fn test_target_flag(arg: &str) -> bool {
 	matches!(
 		arg.split('=').next().unwrap_or(arg),
@@ -1830,7 +1825,6 @@ fn configured_runner(dir: &Path, args: &[String], env: &BTreeMap<String, String>
 
 /// A setting [`configured_cli`] looks for.
 #[derive(Clone, Copy)]
-#[cfg(any(unix, test))]
 pub(crate) enum Setting {
 	/// A runner, for any target.
 	Runner,
@@ -1840,7 +1834,6 @@ pub(crate) enum Setting {
 
 /// Which `--config` among Cargo's `args`, run from `dir`, sets `setting`, if any: what
 /// cargo-config2, reading the files and the environment, cannot see.
-#[cfg(any(unix, test))]
 pub(crate) fn configured_cli(dir: &Path, args: &[String], setting: Setting) -> Result<Option<String>, String> {
 	let config = config(dir, args, &BTreeMap::new())?;
 	Ok(config
@@ -1858,7 +1851,6 @@ pub(crate) fn configured_cli(dir: &Path, args: &[String], setting: Setting) -> R
 }
 
 /// Supplies line tables for test backtraces while keeping build dependencies debugless.
-#[cfg(unix)]
 pub(crate) fn test_profile_defaults(dir: &Path, args: &mut Vec<String>) -> Result<(), String> {
 	let mut cargo_args = args.iter().take_while(|arg| *arg != "--");
 	while let Some(arg) = cargo_args.next() {

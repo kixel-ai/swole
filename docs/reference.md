@@ -83,6 +83,22 @@ files. Explicit Cargo `--config` and `CARGO_PROFILE_*` overrides take precedence
 defaults, including `profile.dev.debug` inherited by the test profile. Release and custom
 profiles keep their configured settings.
 
+`swole check [--no-clippy] [--allow-warnings] [--no-cache] [--cross] [-- <cargo test args>...]`
+runs that same build, with `--no-run`, on Linux, macOS, and Windows: the same lints, targets,
+profile defaults, and, on native Linux without `--no-cache` or `--cross`, the same remap of the
+workspace's path. It runs no test, bench, or example, so a `swole test` after a check that ran Cargo,
+with the same options, compiles nothing. `swole test` remaps only when it caches, so check before a `swole test`
+with `--no-sandbox`, `--real-time`, `--time-warp`, `--shuffle`, or `--no-cache` with
+`swole check --no-cache`. It refuses what `swole test` refuses (`--doc`,
+`--message-format`, `--cross` without `--target`) and arguments after a second `--`; `--no-run`
+is accepted and ignored. On native Linux it first looks up the pre-build cache read-only: when
+a `swole test` of the same request recorded a build whose every package still holds, it says so
+and exits without running Cargo, leaving `target/` as it is; `--no-cache` skips the lookup and
+builds. It never records a
+build itself, since a record names each binary's tests, which only `swole test` lists. The
+build's record keys only what moves the build, so a `swole test` with any `--timeout`, preload,
+or io_uring support records one `swole check` finds; a `swole test --ignored` records none.
+
 ## What it counts
 
 `swole sim` counts, in a Cargo workspace, its benchmark targets, written with [swole](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md),
