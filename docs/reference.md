@@ -53,8 +53,7 @@ runner's full command and option list.
 ```text
 swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
 swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
-swole bench [<base>] [--save-builds <dir>] [--base-builds <dir>] [--shard <i>/<n>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
-swole bench --merge <shard.json>... [--report <file>]
+swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
 swole inspect [--native] <benchmark> [<base>] [-- <cargo bench args>]
 swole bisect <good> <bad> [--mode quick|sim] [--benchmarks <file>] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
 swole list [-- <cargo bench args>]   # each benchmark's name a line, as --benchmarks reads them, none run
@@ -952,50 +951,6 @@ times its benchmarks as added or removed, and a side left with none of them time
 selector neither side has fails before either side builds.
 The base's worktree stays locked until the last benchmark is timed.
 
-On Linux and macOS, use `swole bench --save-builds <dir>` on a clean commit to save its linked
-benchmark targets in a new directory. It builds in a separate checkout of `HEAD` with the tracked
-`Cargo.lock`. You can also save the head of a paired run. Keep the directory together when
-uploading it as a CI artifact.
-Exported builds need their path dependencies inside the repository and their runtime fixtures
-available from the package directory on the runner. Use package-relative paths or read
-`CARGO_MANIFEST_DIR` at runtime. Export rejects temporary checkout paths embedded in executable
-data or Mach-O loader search paths.
-
-On a later runner, pass that directory to `swole bench <base> --base-builds <dir>` with the same
-Cargo selectors. The runner checks the commit, build configuration, toolchain, resolved CPU and
-target features, harness version, host compatibility, the macOS C compiler and SDK, external native
-archives reported by Cargo's build scripts, pkg-config metadata and resolved search directories
-when used by those scripts, and executable digests. Pkg-config
-reuse needs the build script to declare its search directories to Cargo. Relative search paths
-resolve from the script's package and must stay within the checkout. Swole still checks out `<base>`
-and launches each base benchmark from its package directory, then measures both sides live. If
-library discovery cannot be verified, or validation or launch fails, it logs the reason and builds
-the base normally.
-**Only point `--base-builds` at trusted build artifacts. Swole executes binaries from the directory.**
-
-### Shards
-
-A suite too slow for one runner splits across `n` with `swole bench <base> --shard <i>/<n>
---report ../shard-<i>.json` on each, `i` from 1, `n` no more than the suite's benchmarks: shard `i` times both sides of every `n`th benchmark
-of the sorted selection from the `i`th, so each parameterized family spreads across the runners.
-Every shard builds and lists the whole suite and judges its slice as one run of it would: its
-fewest pairs, its [floors'](#timing-floors) keys, and its significance all take the whole suite's
-compared count, never the slice's. Each shard's `--report` adds `shard` (`index`, `total`,
-`suite_compared`, `suite_names_hash`, a digest of the suite's names and the sides each is on, and
-`cargo_args_hash`, a digest of the cargo bench args),
-`head_tree`, the Git tree of the working tree it built (the clean commit's with `--save-builds`),
-every file Git would add included, so write each report outside the checkout or to an ignored
-path, and each benchmark's exact times and pair
-ratios under `shard`.
-
-`swole bench --merge ../shard-*.json --report ../merged.json` then prints the suite's table and writes
-its report, as one run's `--report` reads, keeping `head_tree`. It fails unless the reports are
-shards `1` to `n` of one suite, each once, of one base, one working tree, and one fingerprint on
-each side, built with the same cargo bench args, and together hold every benchmark of the suite
-once. It judges every pair again at the significance all the shards' pairs split, as one run's
-last pass does. Run every shard on one
-class of host: their floors are each runner's own, never pooled.
-
 ### Timing floors
 
 A paired change's interval holds the noise of its own processes, not how far two
@@ -1392,7 +1347,10 @@ a watched harness leaves no measured window. It prints:
 - the benchmark's estimated cycles and instructions, and the hottest functions by self cost, each
   with the byte size of its symbol in the benchmark's executable, and that executable's whole
   `.text`;
-- the source lines whose cost is greatest, each with its text;
+- the source lines whose cost is greatest, each with its text, a file named relative to the
+  repository, under Rust's library, or as `<crate>-<version>/<file>` for a registry crate's,
+  including one a build remaps to `${cargo_registry}`, whose text is read from that exact version
+  under Cargo's home (`CARGO_HOME`, else `~/.cargo`) and left blank when absent;
 - the disassembly of the three hottest functions of the benchmark's own executable, each executed
   instruction with the instructions and cycles it cost and its source line, the hottest 120 when
   more ran.
@@ -1551,7 +1509,9 @@ A `sim` report also holds `hidden_cpu_features`, the host's CPU features its sim
 `schema_version` is 2 for `bench` and 1 for `quick` and `sim`. `bench` reports no longer hold
 `functions`, which v2 always left out where the host refused sampling. In `bench` v2, AMD IBS
 function profile values were dispatch samples per call. In `bench` v1, they were scaled by the
-sampling period and labeled cycles. A version moves when an existing field changes meaning or goes away.
+sampling period and labeled cycles. A version moves when a field its reports still write changes
+meaning or goes away; retired options' fields, such as the removed `--shard` reports' `shard` and
+`head_tree`, move none.
 New fields can be ignored by readers of the same version.
 
 A benchmark's name is the one its hooks dump, which for CodSpeed's crates is the file
