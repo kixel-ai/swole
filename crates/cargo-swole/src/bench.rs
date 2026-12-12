@@ -39,8 +39,8 @@ const CAP: Duration = Duration::from_secs(3);
 /// each side.
 const MIN_SAMPLES: usize = 10;
 
-/// How tight a median's interval must be to stop the samples, as half its width in logs, which is
-/// about a fraction of the median: 2%, below which a change is too small to gate on.
+/// How tight a lone side's median interval must be to stop its samples, as half its width in logs,
+/// which is about a fraction of the median: 2%.
 const TIGHT: f64 = 0.02;
 
 /// How long the first `MIN_SAMPLES` may take for a benchmark to be given more: ten samples leave an
@@ -337,8 +337,6 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let mut libcs: Vec<(String, Option<String>)> = Vec::new();
 	// Each changed benchmark's profile, by side, the base's first.
 	let mut profiles = BTreeMap::new();
-	// Why each changed benchmark that failed to profile has none, until its final verdict.
-	let mut unprofiled = BTreeMap::new();
 	// Each benchmark's profile, on a standalone run, and whether its clock brackets each call alone.
 	let mut hot = BTreeMap::new();
 	// The index of the sampling period in `perf::PERIODS` each profile starts at: the coarsest one
@@ -613,8 +611,8 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					iterations: calls.0.iterations,
 					call: calls.0.nanos,
 				};
-				// The head's only once the base's can be compared with it, and both at one period.
-				// A failure waits for the final verdict, which fails the run only for a change it flags.
+				// The head's only once the base's can be compared with it, and both at one period. A
+				// failure fails the run, as the verdict that flagged the change is final.
 				let profiled = profile_pair(
 					&mut period,
 					|period| {
@@ -642,11 +640,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						.required()
 						.map_err(Failure::Other)
 					},
-				);
-				let profiled = profiled.unwrap_or_else(|failed| {
-					unprofiled.insert(name.clone(), failed);
-					None
-				});
+				)?;
 				if let Some((base, head)) = profiled {
 					// The `prctl`s that start and stop sampling around each call put kernel cycles
 					// of their own in each, which a side sampling a whole sample at once lacks.
@@ -752,8 +746,6 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		Some(bench_libc) => native.with_libc(Some(bench_libc)),
 		None => native,
 	};
-	// Before the output it names is removed.
-	unprofiled_flagged(&times, unprofiled)?;
 	// Every process exited cleanly, so the run's output is no longer evidence.
 	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
 	let [base_native, head_native] = rustflags.each_ref().map(|flags| native.with_rustflags(flags));
@@ -1168,18 +1160,6 @@ fn profile_pair<T, U>(
 		}
 	}
 	Ok(Some((base_found, head_found)))
-}
-
-/// Fails with the first of `unprofiled`'s profile failures, by benchmark, whose change `times`'s
-/// final verdict flags, and says why each other one has no profile.
-fn unprofiled_flagged(times: &BTreeMap<String, Times>, unprofiled: BTreeMap<String, String>) -> Result<(), String> {
-	for (name, err) in unprofiled {
-		if times.get(&name).is_some_and(Times::flagged) {
-			return Err(err);
-		}
-		eprintln!("swole: {name} has no profile, which its unchanged verdict leaves out: {err}");
-	}
-	Ok(())
 }
 
 /// Profiles `job`'s benchmark as `how` says, its output under `dir`, in a timed process of its own
@@ -1730,12 +1710,16 @@ fn until<T>(judged: bool, mut take: impl FnMut() -> Result<(T, Duration, f64), S
 	}
 }
 
-/// Whether the interval around the median of `logs` is tight, or, when `judged`, the verdict that
-/// same interval gives flags a change, so pairs never stop on a change too slight for it.
+/// Whether the interval around the median of `logs` is tight, or, when `judged`, decides its
+/// verdict: past 2% of no change, or wholly within it, so pairs never stop on an interval that
+/// straddles the threshold and more pairs could still flag.
 fn settled(logs: &[f64], judged: bool) -> bool {
 	let interval = Estimate::median(logs.to_vec(), ALPHA);
-	(judged && Verdict::of(interval.map(f64::exp)) != Verdict::Unchanged)
-		|| (interval.upper - interval.lower) / 2.0 <= TIGHT
+	if judged {
+		let ratio = interval.map(f64::exp);
+		return Verdict::of(ratio) != Verdict::Unchanged || ratio.within_practical();
+	}
+	(interval.upper - interval.lower) / 2.0 <= TIGHT
 }
 
 /// Samples `side` alone until its time is known well enough.
@@ -1851,15 +1835,7 @@ impl Estimate {
 	/// The median of `values` and a distribution-free interval around it, with `alpha` the chance
 	/// it leaves the median out: the order statistics that a binomial count of values below the
 	/// median puts it between, which a few samples a spike of load stretched cannot move.
-	pub(crate) fn median(values: Vec<f64>, alpha: f64) -> Self {
-		let n = values.len();
-		Self::within(values, alpha)
-			.unwrap_or_else(|| panic!("{n} samples are too few for an interval of {alpha} significance"))
-	}
-
-	/// The [median](Self::median) of `values` and its interval, none when they are too few for an
-	/// interval of `alpha` significance.
-	pub(crate) fn within(mut values: Vec<f64>, alpha: f64) -> Option<Self> {
+	pub(crate) fn median(mut values: Vec<f64>, alpha: f64) -> Self {
 		values.sort_by(f64::total_cmp);
 		let n = values.len();
 		let value = if n % 2 == 1 {
@@ -1867,12 +1843,18 @@ impl Estimate {
 		} else {
 			(values[n / 2 - 1] + values[n / 2]) / 2.0
 		};
-		let k = rank(n, alpha)?;
-		Some(Self {
+		let k =
+			rank(n, alpha).unwrap_or_else(|| panic!("{n} samples are too few for an interval of {alpha} significance"));
+		Self {
 			value,
 			lower: values[k - 1],
 			upper: values[n - k],
-		})
+		}
+	}
+
+	/// Whether the whole interval, a ratio, lies within [`PRACTICAL`] of no change.
+	fn within_practical(&self) -> bool {
+		self.lower >= 1.0 - PRACTICAL && self.upper <= 1.0 + PRACTICAL
 	}
 
 	pub(crate) fn map(self, f: impl Fn(f64) -> f64) -> Self {
@@ -2089,7 +2071,7 @@ fn change(ratio: Estimate) -> String {
 }
 
 /// Each benchmark's time as a Markdown table, and with a base, the base's and the change: the
-/// largest changes whose interval excludes none first, then added, removed, or timer-changed
+/// largest changes whose verdict flags them first, then added, removed, or timer-changed
 /// benchmarks, then the rest, with a likely cause beside each regression its measures explain. And
 /// each benchmark in the table's order, with whether it moved.
 pub(crate) fn table(
@@ -2135,7 +2117,14 @@ pub(crate) fn table(
 			match times {
 				Times::Both { ratio, .. } => {
 					let moved = times.flagged();
-					let note = if moved { "" } else { " (unchanged)" };
+					// Unflagged, within 2% of no change, or too wide to tell.
+					let note = if moved {
+						""
+					} else if ratio.within_practical() {
+						" (unchanged)"
+					} else {
+						" (inconclusive)"
+					};
 					metrics::Row {
 						name,
 						cells: cells(
@@ -2497,7 +2486,7 @@ impl Process {
 	}
 
 	/// A command running a copy of `job`'s executable of its own in `dir`, so where the file's pages
-	/// land in memory is drawn anew for each process, as noise its interval holds, rather than fixed
+	/// land in memory is drawn anew for each process, as noise between processes, rather than fixed
 	/// for each side's executable for as long as the host caches it.
 	#[cfg(unix)]
 	fn copied(job: &Job, dir: &Path) -> Result<(std::process::Command, Option<Copied>), String> {
@@ -2944,6 +2933,13 @@ mod tests {
 		assert!(!settled(&logs(0.04), false));
 		// Past no change, but within 2% of it, which the verdict holds unchanged.
 		assert!(!settled(&logs(0.005), true));
+		// Tight enough for a lone side, but straddling 2%, so more pairs could still flag it.
+		let straddling: Vec<f64> = (0..14).map(|i| 0.01 + 0.02 * i as f64 / 13.0).collect();
+		assert!(settled(&straddling, false));
+		assert!(!settled(&straddling, true));
+		// Wholly within 2% of no change decides it unchanged.
+		let steady: Vec<f64> = (0..14).map(|i| -0.01 + 0.02 * i as f64 / 13.0).collect();
+		assert!(settled(&steady, true));
 	}
 
 	#[test]
@@ -3316,32 +3312,6 @@ mod tests {
 	}
 
 	#[test]
-	fn fails_for_a_profile_only_where_the_final_verdict_flags_its_change() {
-		let wall = Time {
-			nanos: 10.0,
-			timer: Timer::Wall,
-			iterations: 1,
-		};
-		let both = |lower| Times::Both {
-			base: wall,
-			head: wall,
-			ratio: Estimate {
-				value: 1.04,
-				lower,
-				upper: 1.06,
-			},
-		};
-		// The first's interval leaves out no change, but not past 2%.
-		let times = BTreeMap::from([("held".to_owned(), both(1.01)), ("slow".to_owned(), both(1.03))]);
-		let failed = |name: &str| BTreeMap::from([(name.to_owned(), format!("{name} dropped samples"))]);
-		assert_eq!(unprofiled_flagged(&times, failed("held")), Ok(()));
-		assert_eq!(
-			unprofiled_flagged(&times, failed("slow")),
-			Err("slow dropped samples".to_owned())
-		);
-	}
-
-	#[test]
 	fn estimates_a_median_its_extremes_cannot_move() {
 		let mut values: Vec<f64> = (1..=10).map(f64::from).collect();
 		values[9] = 1e9;
@@ -3437,6 +3407,18 @@ mod tests {
 				},
 			),
 			("unlike".to_owned(), unlike),
+			(
+				"steady".to_owned(),
+				Times::Both {
+					base: wall(10.0),
+					head: wall(10.05),
+					ratio: Estimate {
+						value: 1.005,
+						lower: 1.0,
+						upper: 1.01,
+					},
+				},
+			),
 		]);
 		sorted.extend(times.keys().map(|name| (name.clone(), Times::Head(wall(1.0)))).take(1));
 		let mpki = |value: f64| vec![Measure::new("LLC MPKI:u", value, "MPKI")];
@@ -3449,12 +3431,19 @@ mod tests {
 			 | slow | 10.00 ns | 12.00 ns | +20.00% | +8.00% to +32.00% | memory-bound (LLC MPKI:u 1.000 → 3.000) |\n\
 			 | a | - | 1.000 ns | added |  |  |\n\
 			 | unlike | 10.00 ns | 1.000 µs | timer changed |  |  |\n\
-			 | held | 10.00 ns | 10.10 ns | +1.00% (unchanged) | -9.10% to +11.10% |  |\n"
+			 | held | 10.00 ns | 10.10 ns | +1.00% (inconclusive) | -9.10% to +11.10% |  |\n\
+			 | steady | 10.00 ns | 10.05 ns | +0.50% (unchanged) | +0.00% to +1.00% |  |\n"
 		);
 		assert_eq!(
 			order,
-			[("slow", true), ("a", true), ("unlike", true), ("held", false)]
-				.map(|(name, shown)| (name.to_owned(), shown))
+			[
+				("slow", true),
+				("a", true),
+				("unlike", true),
+				("held", false),
+				("steady", false)
+			]
+			.map(|(name, shown)| (name.to_owned(), shown))
 		);
 		let mut details: [BTreeMap<String, Vec<Measure>>; 2] = Default::default();
 		let base = "c".repeat(40);

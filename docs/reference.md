@@ -950,8 +950,8 @@ quarter of the pairs, which the median leaves out, rather than the whole change,
 remains is why a [verdict](#verdicts) flags only a change past 2%. Each side's time is its own samples' median, and the change
 is the median of each pair's ratio, head over base, with a 95% confidence interval from the
 order statistics around it, whatever the ratios' distribution, printed as a Markdown
-table. The pairs stop once that interval's [verdict](#verdicts) flags a change or the interval is
-within about 2% either way, under the same checks, floor, and cap, and the interval is computed at
+table. The pairs stop once that interval decides its [verdict](#verdicts), past 2% of no change or
+wholly within it, under the same checks, floor, and cap, and the interval is computed at
 the significance the 5% leaves each of nine looks, so that the interval at whichever look stops them still holds the
 change with 95% confidence, as one checked after every pair would not. If one side uses wall-clock
 time and the other times itself, each side calibrates and times independently. The table shows both
@@ -972,10 +972,11 @@ interval, the one the pairs stop on: `slower` where the interval's lower bound i
 over base, `faster` where its upper bound is under 0.98, and `unchanged` otherwise, whether the
 interval sits within 2% of no change or is too wide to tell. Two processes of byte-identical code
 differ by a few tenths of a percent and now and then more, which no interval of their own pairs
-holds, so a change under 2% is never one to gate on. The table marks each unchanged change
-`(unchanged)`, and only a change its verdict flags ranks as moved and is profiled. A profile that
-fails, such as one whose samples the kernel dropped, fails the run; for a change its verdict holds
-unchanged there is none to take.
+holds, so a change under 2% is never one to gate on. Paired sampling stops only once the verdict
+is decided, past 2% or wholly within it, or at the cap. The table marks each unflagged change
+`(unchanged)` where its interval lies within 2% of no change and `(inconclusive)` where it is too
+wide to tell, and only a change its verdict flags ranks as moved and is profiled. A profile that
+fails, such as one whose samples the kernel dropped, fails the run.
 
 The `bench --out` series use the native [fingerprint](#fingerprints), with `time (<host>)` for
 wall-clock time and `own time (<host>)` for self-timed benchmarks, both in `ns` a call. Each
@@ -1028,7 +1029,7 @@ support names its benchmarks' files with `\`, which `bench` pairs and `--benchma
 
 ### Functions
 
-When a paired benchmark's time changes, its interval leaving out no change, `swole bench <base>`
+When a paired benchmark's [verdict](#verdicts) flags its time as changed, `swole bench <base>`
 compares each side's function profile. On the CPUs it timed, it runs each side once more in a
 timed process of its own over a quarter second of calls, sampling `cycles:pp` at an initial period
 of 250,007. Intel PEBS reports sampled CPU cycles, using each sample's period as its weight.

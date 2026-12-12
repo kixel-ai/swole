@@ -11,7 +11,7 @@ on:
         type: boolean
         default: false
       inject:
-        description: "`<case> <fraction>` slowing one chunk_interleaving case of the head, such as `ids_1/chunk_128/65536 0.024300`"
+        description: "`<case> <fraction>` slowing one chunk_interleaving case of the head, such as `ids_1/chunk_128/65536 0.050000`"
         type: string
         default: ""
 

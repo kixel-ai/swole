@@ -6,8 +6,7 @@
 //! runs off the host's CPUs, not the host's other processes: only the kernel's isolated CPUs keep
 //! those off, which the run says.
 
-use std::fs::File;
-use std::os::fd::AsRawFd;
+use std::fs::{File, TryLockError};
 use std::path::Path;
 
 use crate::perf;
@@ -69,7 +68,6 @@ pub fn reserve(pmu: Option<&perf::Pmu>) -> Result<Option<Reservation>, String> {
 		Some(pmu) => pmu.cpus.clone(),
 		None => performance()?,
 	};
-	let lock = Lock::wait(Path::new(LOCK))?;
 	let sys = Path::new(SYS);
 	let cpu = *cpus.last().ok_or("swole may run on no CPU to time on")?;
 	let isolated = match std::fs::read_to_string(sys.join("isolated")) {
@@ -78,6 +76,8 @@ pub fn reserve(pmu: Option<&perf::Pmu>) -> Result<Option<Reservation>, String> {
 	};
 	let governor = std::fs::read_to_string(sys.join(format!("cpu{cpu}/cpufreq/scaling_governor")))
 		.map_or_else(|_| "none".to_owned(), |governor| governor.trim().to_owned());
+	// Last, so a run that cannot time fails without waiting for another to finish.
+	let lock = Lock::wait(Path::new(LOCK))?;
 	Ok(Some(Reservation {
 		cpu,
 		cpus,
@@ -110,9 +110,14 @@ impl Lock {
 	/// Takes the lock at `path`, saying so and waiting while another run holds it.
 	fn wait(path: &Path) -> Result<Self, String> {
 		let file = open(path)?;
-		if !flock(&file, libc::LOCK_EX | libc::LOCK_NB).map_err(|e| format!("cannot lock {}: {e}", path.display()))? {
-			eprintln!("swole: another swole run holds {}, so waiting for it", path.display());
-			flock(&file, libc::LOCK_EX).map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+		let locked = |result: std::io::Result<()>| result.map_err(|e| format!("cannot lock {}: {e}", path.display()));
+		match file.try_lock() {
+			Ok(()) => {}
+			Err(TryLockError::WouldBlock) => {
+				eprintln!("swole: another swole run holds {}, so waiting for it", path.display());
+				locked(file.lock())?;
+			}
+			Err(TryLockError::Error(e)) => locked(Err(e))?,
 		}
 		Ok(Self(file))
 	}
@@ -121,47 +126,34 @@ impl Lock {
 	#[cfg(test)]
 	fn try_take(path: &Path) -> Result<Option<Self>, String> {
 		let file = open(path)?;
-		let taken =
-			flock(&file, libc::LOCK_EX | libc::LOCK_NB).map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
-		Ok(taken.then_some(Self(file)))
+		match file.try_lock() {
+			Ok(()) => Ok(Some(Self(file))),
+			Err(TryLockError::WouldBlock) => Ok(None),
+			Err(TryLockError::Error(e)) => Err(format!("cannot lock {}: {e}", path.display())),
+		}
 	}
 }
 
-/// Opens `path` to lock it, creating it where no run has yet. A lock needs no write access, so a
-/// file another user created opens read-only, as `fs.protected_regular` refuses creating opens of
-/// another user's file in a sticky directory such as `/dev/shm`.
+/// Opens `path` to lock it, creating it readable by every user where no run has yet. A lock needs
+/// no write access, so a file another user created opens read-only, as `fs.protected_regular`
+/// refuses creating opens of another user's file in a sticky directory such as `/dev/shm`.
 fn open(path: &Path) -> Result<File, String> {
-	use std::os::unix::fs::OpenOptionsExt;
-	let read = || File::open(path);
-	let file = match read() {
-		Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::OpenOptions::new()
-			.read(true)
-			.write(true)
-			.create(true)
-			.truncate(false)
-			.mode(0o644)
-			.open(path)
-			// Another user's run created it between the two opens.
-			.or_else(|_| read()),
-		file => file,
-	};
-	file.map_err(|e| format!("cannot open {}: {e}", path.display()))
-}
-
-/// `flock(2)` with `operation`, retried on a signal: whether it took the lock, false only where
-/// `LOCK_NB` found it held.
-fn flock(file: &File, operation: i32) -> std::io::Result<bool> {
-	loop {
-		// SAFETY: a descriptor `file` keeps open for the call.
-		if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
-			return Ok(true);
+	use std::os::unix::fs::PermissionsExt;
+	let failed = |e: std::io::Error| format!("cannot open {}: {e}", path.display());
+	match File::open(path) {
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+		file => return file.map_err(failed),
+	}
+	match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+		// Set on the descriptor, as the creator's umask narrows the mode a create asks for.
+		Ok(file) => {
+			file.set_permissions(std::fs::Permissions::from_mode(0o644))
+				.map_err(failed)?;
+			Ok(file)
 		}
-		let err = std::io::Error::last_os_error();
-		match err.raw_os_error() {
-			Some(libc::EWOULDBLOCK) => return Ok(false),
-			Some(libc::EINTR) => {}
-			_ => return Err(err),
-		}
+		// Another run created it between the two opens.
+		Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => File::open(path).map_err(failed),
+		Err(e) => Err(failed(e)),
 	}
 }
 

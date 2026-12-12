@@ -37,3 +37,32 @@ fn a_lock_file_another_user_made_read_only_still_locks() {
 	drop(held);
 	assert!(Lock::try_take(&path).unwrap().is_some());
 }
+
+#[test]
+fn a_lock_file_a_restrictive_umask_creates_is_still_readable_by_every_user() {
+	use std::os::unix::fs::PermissionsExt;
+	let path = scratch("umask").join("bench.lock");
+	// A child under umask 077 creates it, as the first run after boot might.
+	let swole = std::env::current_exe().unwrap();
+	let status = std::process::Command::new("sh")
+		.args([
+			"-c",
+			"umask 077 && exec \"$0\" --exact --nocapture cores::test::creates_the_lock_file_named_in_the_environment",
+		])
+		.arg(&swole)
+		.env(CREATE, &path)
+		.status()
+		.unwrap();
+	assert!(status.success());
+	assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o644);
+}
+
+const CREATE: &str = "SWOLE_TEST_CREATE_LOCK";
+
+/// The child of the umask test: creates the lock file `CREATE` names, and does nothing without it.
+#[test]
+fn creates_the_lock_file_named_in_the_environment() {
+	if let Some(path) = std::env::var_os(CREATE) {
+		drop(Lock::wait(std::path::Path::new(&path)).unwrap());
+	}
+}

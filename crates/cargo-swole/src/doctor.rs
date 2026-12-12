@@ -19,7 +19,8 @@ changing nothing: perf counters and their tier, cycles:pp sampling, off-CPU trac
 the CPU features it hides, objdump, the stack limit, an executable /tmp, and swole test's sandbox
 and io_uring. Each check is available, denied (a permission or setting grants it), unsupported
 (the hardware, kernel, or a missing tool lacks it), or indeterminate (a probe it needs could not
-run), and each that is not available says what it would unlock and the commands that grant it. Exits 0 whatever is missing, and fails only when a probe itself errs.
+run), and each that is not available says what it would unlock and the commands that grant it.
+Exits 0 whatever is missing, and fails only when a probe itself errs.
 
 options:
   --json  print the checks as JSON, as a run's --report holds them under `capabilities`";
