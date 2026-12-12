@@ -215,11 +215,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	// Both timed and counting passes run under the preload built to count threads alone when perf
 	// is available, which detects even short-lived workers spawned and joined inside a timed sample
 	// or counter pass while keeping the host's clock and randomness untouched.
-	// Windows loads no library a variable names, and its ETW session sees every thread itself.
-	let preload = perf
-		.filter(|_| cfg!(not(windows)))
-		.map(|_| crate::preload::threads())
-		.transpose()?;
+	let preload = perf.map(|_| crate::preload::threads()).transpose()?;
 	// Held until the base is timed, so no other compare checks out another commit under it.
 	let checkout = base.map(|base| Checkout::new(base, options)).transpose()?;
 	// Each side builds only the packages and targets of the Cargo args its revision has.
@@ -402,8 +398,8 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	}
 	#[cfg(not(windows))]
 	let exclusive = reservation.as_ref().map(|reservation| vec![reservation.cpu()]);
-	// Windows leases no core, but on a hybrid host every pass runs on the performance cores, as its
-	// counts do, so a time and the counts that explain it share one kind of core.
+	// Windows leases no core, but on a hybrid host every pass runs on the performance cores, so
+	// every time is of one kind of core.
 	#[cfg(windows)]
 	let exclusive = {
 		let performance = crate::windows::hybrid_cores()?;
@@ -440,7 +436,7 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 	let heap = crate::heap::library(false)?;
 	if heap.is_none() {
 		eprintln!(
-			"swole: no allocation counts, since swole's allocation interposer runs on x86_64 Linux, macOS, and x86_64 MSVC Windows alone"
+			"swole: no allocation counts, since swole's allocation interposer runs on x86_64 Linux and macOS alone"
 		);
 	}
 	let work = work(Path::new("."))?;
@@ -976,18 +972,11 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 			eprintln!("swole: {name}: other threads observed");
 			seen.insert(name.clone(), true);
 		} else if cfg!(windows) {
-			// The harness sees a thread run inside a sample by its cycles or its attach and detach
-			// notifications, which miss one created to skip them however long it lives, and the ETW
-			// session's counts see only the calls they count, so seeing none
-			// leaves the report's `threaded` out rather than saying the benchmark ran alone.
+			// The harness sees only the threads alive as a call starts or ends, which misses one a
+			// call starts and joins, so seeing none leaves the report's `threaded` out rather than
+			// saying the benchmark ran alone.
 			if [&base, &head].into_iter().flatten().all(|job| job.watched()) {
-				if watched {
-					eprintln!(
-						"swole: {name}: thread coverage unknown (thread cycles and starts, and counted calls only)"
-					);
-				} else {
-					eprintln!("swole: {name}: thread coverage unknown (thread cycles and starts only)");
-				}
+				eprintln!("swole: {name}: thread coverage unknown (threads alive as each call starts and ends only)");
 			}
 		} else if watched {
 			seen.insert(name.clone(), false);
@@ -1062,22 +1051,14 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		let names: Vec<&str> = every.iter().map(String::as_str).collect();
 		// The kernel's work to start and stop counting stays in an inherited count, which no
 		// read in user space keeps out, and a floor would take other threads' work with it.
-		let kernel = if cfg!(windows) {
-			""
-		} else if kernel {
+		let kernel = if kernel {
 			" Each :k count of theirs also holds the kernel's own work to start and stop counting, some 10,000 to \
 			 20,000 instructions a call, and more with each thread alive."
 		} else {
 			""
 		};
-		// Windows' session counts each thread's stretches on a CPU, which no counter inherits.
-		let how = if cfg!(windows) {
-			"each thread's stretches on a CPU, of one that ran across a call's edge its share by time"
-		} else {
-			"counters each inherits"
-		};
 		println!(
-			"\nOther threads ran beside {}, so bench counted every thread with {how}, each counter the median of \
+			"\nOther threads ran beside {}, so bench counted every thread with counters each inherits, each counter the median of \
 			 {SAMPLES} counts, with their least and most ({}), which the scheduler moves.{kernel}",
 			names.join(", "),
 			metrics::SAMPLED
@@ -1090,24 +1071,6 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		"{}",
 		metrics::details(paired.then_some(base_details), head_details, &changes, &pick)
 	);
-	// Each benchmark whose Windows counts are mostly the edges' own work, which no diagnosis,
-	// cause, or scaling fit reads, said rather than left silent.
-	for (name, measures) in head_details {
-		let base = base_details
-			.get(name)
-			.filter(|_| paired)
-			.and_then(|measures| crate::diagnose::edge_share(measures));
-		let (side, share) = match (crate::diagnose::edge_share(measures), base) {
-			(Some(share), _) => ("its counts", share),
-			(None, Some(share)) => ("its base's counts", share),
-			(None, None) => continue,
-		};
-		eprintln!(
-			"swole: {name}: no diagnosis reads {side}: the edges' own work is {:.0}% of the least, past {:.0}%",
-			100.0 * share,
-			100.0 * crate::diagnose::EDGES
-		);
-	}
 	let [base_timed, head_timed] = swept(&times, &details);
 	print!("{}", crate::scaling::table(paired.then_some(&base_timed), &head_timed));
 	// A standalone run's own findings; a paired run's causes say why it moved instead.
@@ -1803,8 +1766,7 @@ enum Passes {
 }
 
 /// Counts each pass in its own process under `dir`. A single-threaded count repeats only the
-/// passes needed for the top-down spread, and on Windows every pass, whose counts hold the kernel's
-/// work at each call's edges. The caller repeats inherited counts as whole rounds.
+/// passes needed for the top-down spread. The caller repeats inherited counts as whole rounds.
 fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_thread: bool) -> Result<Passes, String> {
 	let Counting {
 		cpus,
@@ -1816,7 +1778,7 @@ fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_threa
 	let mut values: Vec<Vec<_>> = Vec::with_capacity(plan.len());
 	let mut libcs: Vec<(String, Option<String>)> = Vec::new();
 	let passes = plan.iter().enumerate().flat_map(|(i, pass)| {
-		let samples = if !every_thread && (cfg!(windows) || pass.has_topdown()) {
+		let samples = if !every_thread && pass.has_topdown() {
 			SAMPLES
 		} else {
 			1
@@ -1858,9 +1820,6 @@ fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_threa
 			.stdin(Stdio::null())
 			.stdout(file("stdout")?)
 			.stderr(file("stderr")?);
-		#[cfg(windows)]
-		let (status, ran) = crate::etw::broker::run(command, cpus, pass).map_err(|err| format!("{}: {err}", job.label))?;
-		#[cfg(not(windows))]
 		let status = command.status().map_err(|e| format!("cannot run {}: {e}", job.label))?;
 		if !status.success() {
 			return Err(format!(
@@ -1900,15 +1859,6 @@ fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_threa
 				if reading.threaded && !every_thread {
 					return Ok(Passes::Threaded);
 				}
-				// The counts the session holds between the windows' edges, where another thread may run too.
-				#[cfg(windows)]
-				let reading = &ran
-					.count(reading, every_thread)
-					.map_err(|err| format!("{}: {err}; its output is in {}", job.label, dir.display()))?;
-				#[cfg(windows)]
-				if reading.threaded && !every_thread {
-					return Ok(Passes::Threaded);
-				}
 				// Over the calls the harness counted, stratified over the sample's iterations.
 				let calls = reading.calls.ok_or_else(|| {
 					format!(
@@ -1933,9 +1883,6 @@ fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_threa
 		cfg!(target_os = "linux"),
 	)?;
 	let measures = perf::sampled_measures(plan, &values).map_err(|err| format!("{}: {err}", job.label))?;
-	// The edges' own work each count holds, which decides whether a diagnosis reads them.
-	#[cfg(windows)]
-	let measures = [measures, crate::etw::edges()].concat();
 	Ok(Passes::Measures(measures, libc))
 }
 
@@ -2817,7 +2764,7 @@ impl Process {
 			perf::pin_command(&mut command, cpus);
 			// Windows pins a process once it exists: it starts suspended, for [`Process::start`].
 			#[cfg(windows)]
-			crate::inject::suspended(&mut command);
+			crate::windows::suspended(&mut command);
 		}
 		command.env(cargo::HARNESS_TIME, "1");
 		// Before the padding, which leaves no room for a variable after it.

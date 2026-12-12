@@ -78,13 +78,6 @@ const MAP_ANONYMOUS: c_int = 0x1000;
 #[cfg(unix)]
 const MAP_FAILED: *mut c_void = !0 as *mut c_void;
 
-#[cfg(windows)]
-#[link(name = "kernel32", kind = "raw-dylib")]
-unsafe extern "system" {
-	fn VirtualAlloc(addr: *mut c_void, len: usize, kind: u32, protect: u32) -> *mut c_void;
-	fn VirtualFree(addr: *mut c_void, len: usize, kind: u32) -> c_int;
-}
-
 /// `len` bytes of zeroed pages of the table's own, or null.
 fn map(len: usize) -> *mut c_void {
 	// SAFETY: a private anonymous mapping, which starts zeroed.
@@ -100,12 +93,6 @@ fn map(len: usize) -> *mut c_void {
 		);
 		if pages == MAP_FAILED { core::ptr::null_mut() } else { pages }
 	}
-	// SAFETY: committed pages of a new reservation, which start zeroed: MEM_COMMIT | MEM_RESERVE,
-	// PAGE_READWRITE.
-	#[cfg(windows)]
-	unsafe {
-		VirtualAlloc(core::ptr::null_mut(), len, 0x3000, 0x04)
-	}
 }
 
 /// Unmaps the `len` bytes [`map`] returned at `pages`.
@@ -118,12 +105,6 @@ unsafe fn unmap(pages: *mut c_void, len: usize) {
 	#[cfg(unix)]
 	unsafe {
 		munmap(pages, len);
-	}
-	// SAFETY: the caller's reservation, released whole: MEM_RELEASE takes no length.
-	#[cfg(windows)]
-	unsafe {
-		let _ = len;
-		VirtualFree(pages, 0, 0x8000);
 	}
 }
 

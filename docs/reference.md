@@ -17,7 +17,7 @@ tree:
   50 times faster, and comparable only on hosts like this one.
 - `swole bench`, what gates a release, [times](#bench) them by wall clock on x86_64 or aarch64 Linux
   with glibc, macOS, or x86_64 Windows, alone or paired with a base commit's, beside what each process
-  used and every perf counter the host's [capabilities](#capabilities) allow.
+  used and every perf counter the host's [capabilities](#capabilities) allow (none on Windows).
 
 Each mode also counts each harness benchmark's [heap allocations](#allocations), with no
 privilege, in a pass of its own.
@@ -763,37 +763,9 @@ what each job gets; the native [fingerprint](#fingerprints) holds all of it.
   or with `cap_user_rdpmc` off: `bench` times by wall clock with rusage alone, saying why, and
   `quick` fails. An x86_64 Linux host without a usable PMU still traces off-CPU waits where it grants
   the L-1 row's privilege and tracefs.
-
-- Tier W on x86_64 Windows, from an elevated terminal: an ETW system-logger session attaches the
-  CPU's counters to every context switch, and `bench` counts instructions, cycles and instructions
-  a cycle, reference cycles, branches and mispredicts, and last-level cache references and misses,
-  each in user space and the kernel at once, as perf's `:uk` names them (`instructions:uk`), and
-  derives each ratio and diagnosis a native count does in that ring. The probe prints
-  whether swole runs elevated, the PMC sources Windows lists, the CPUs a pass runs on (a hybrid
-  host's performance cores), and the passes. Each counted call runs between two edges the harness
-  marks, each a wait on a half-millisecond timer that switches its thread out and back in, and its
-  count sums each of its threads' stretches on a CPU from the switch in after the opening edge to
-  the switch out at the closing one: a worker the call starts, or one that was there before it,
-  counts too, and marks the benchmark threaded. A thread that stays on its CPU across a call's
-  edge, as one that spins beside every call does, counts the share of that stretch the call's span
-  covers by time, since the counters say nothing finer. The count holds the edges' own kernel work, some
-  six thousand instructions a call on an Intel Core Ultra 7 260K, which the run prints
-  as the probe measured it rather than subtracting it, and which moves with the kernel's work
-  there, so each counter is the median of five counts, with their least and most. Each
-  benchmark's counts carry that cost beside them (`edge instructions:uk` and `edge cycles:uk`),
-  and no diagnosis, cause, or scaling fit reads a benchmark's counts where it holds more than 5%
-  of its least instructions or cycles, as on a call of under some 120 thousand instructions
-  there: its ratios would say more of the edges' kernel work than of the call. The run names each
-  such benchmark and the share. A count fails
-  the run where the session lost events, missed the switch at either edge of a call or one of a
-  thread it sums inside it, or lost a counter to another tool. A thread
-  outside the counted calls goes unseen, so a benchmark no count saw a worker in leaves its
-  report's `threaded` out. Only the session runs elevated: an elevated swole runs everything else
-  unelevated, as [Privileges](#privileges) says. Without elevation, or where Windows lists none of
-  the PMC sources swole counts instructions with, as in a VM without its PMU passed through or on a
-  CPU whose sources swole does not know yet (AMD's are not validated), `bench` times by wall clock
-  with process usage, saying why. `quick` fails on Windows, which has no shim to pin its clock and
-  randomness.
+- No tier on x86_64 Windows, which swole counts no hardware counter on: `bench` times by wall
+  clock with process usage alone, and `quick` fails, since Windows has no shim to pin its clock
+  and randomness.
 
 A PMU holds only so many counters at once, and the kernel shares more among them by turns,
 scaling each up by a guess. swole never lets it: the probe packs the counters into groups that
@@ -805,9 +777,8 @@ counter some other user of the PMU still crowded out fails the run.
 
 `swole doctor` reports every optional capability this host gives swole, with the probes the runs
 themselves use, and changes nothing: it leases no core, writes no cpufreq policy or cache, and
-builds or runs no benchmark. It names the executable it probed and whether that holds `CAP_PERFMON`
-(on Windows, whether it runs elevated, which counters need there: an unelevated terminal's are
-`denied`, fixed by running swole from an elevated one), and notes when `cargo swole` runs a `cargo-swole` without the capability a `swole` beside it holds.
+builds or runs no benchmark. It names the executable it probed and whether that holds `CAP_PERFMON`,
+and notes when `cargo swole` runs a `cargo-swole` without the capability a `swole` beside it holds.
 Each check is `available`, `denied` (a permission or setting grants it), `unsupported` (the
 hardware, the kernel, or a missing tool lacks it), or `indeterminate` (a probe it needs could not
 run), and each that is not available says what it would unlock and the commands that grant it:
@@ -832,7 +803,7 @@ test sandbox through the executable batches run through, whose confinement decid
 | `test_io_uring` | `test` | an io_uring inside the sandbox |
 
 `--json` prints the same as one object: `schema_version`, `executable` (`path`, `cap_perfmon`,
-and on Windows `elevated`, and any `note`), the names of the checks not available under `degraded`, and `checks`, each with
+and any `note`), the names of the checks not available under `degraded`, and `checks`, each with
 its `name`, `state`, `affects`, `detail`, `unlocks`, and `fix` commands. It exits 0 whatever is
 missing, and fails only when a probe itself errs.
 
@@ -879,30 +850,8 @@ sudo mount -o remount,gid=10,mode=0750 /sys/kernel/tracing   # now, for group 10
 # tracefs  /sys/kernel/tracing  tracefs  gid=10,mode=0750  0 0
 ```
 
-On Windows, swole never asks for elevation: run it from an elevated terminal for counters. A token
-that Windows still refuses the session, as `runas /trustlevel` makes one elevated but stripped of
-Administrators, counts as unelevated, and its counters as denied. The
-elevated swole runs nothing itself. It relaunches itself under a restricted token, which runs
-everything: Cargo, build scripts, and benchmarks. What the split promises:
-
-- The run's token is unelevated: Administrators for denying alone, every privilege but change
-  notify dropped, medium integrity, and the account as the owner and, beside SYSTEM, the grantee
-  of what it creates. Windows starts no ETW session for it.
-- It holds no handle or path into the elevated process, which only starts and stops the sessions
-  it asks for over a pair of anonymous pipes, which nothing the run starts inherits, and accepts
-  nothing but probe, start, stop, and abort. It counts only a process the run started, which runs
-  as the same user, unelevated, at most medium integrity.
-- The elevated process's files are out of the run's reach. Each trace stays in its own scratch
-  directory under the Windows `Temp`, which only administrators may open and whose owner may not
-  re-ACL, and only the counts cross back.
-
-It promises no more. The run shares the terminal's console: it sees its output and can read input
-typed while it runs, though Windows refuses it writing input there. It shares the account's
-profile. And any process of the account can hold up a host's swoles through the session's name or
-its `Global\swole-etw-session` mutex. The session is named `swole`, and a host's swoles take turns at it. Interrupted from
-its console, swole stops the session, as it does once its unelevated run exits however it ended.
-One killed otherwise mid-count leaves it running, writing at most 4 GiB, which the next run fails
-on, naming it: `logman stop swole -ets` stops it.
+On Windows, swole needs no privilege and counts no hardware counter, so it never asks for
+elevation.
 
 glibc starts a program that holds a capability in its secure mode, which drops `LD_LIBRARY_PATH`,
 `GLIBC_TUNABLES`, and the loader's other variables from its environment, so a granted swole and
@@ -1059,11 +1008,9 @@ and the kernel's share where either fell, as macOS lets them when it moves CPU t
 `bench` says which it left out.
 On x86_64 Windows it reports user and kernel CPU time (normally accounted in 15.625 ms ticks),
 cycles charged to the process by Windows, total page faults, and the peak working set in bytes.
-A benchmark is `threaded` when another thread ran inside a sample: one whose cycles grew, or that
-started or ended there, so an idle worker the loader adds under load does not count. Only threads
-the loader tells the harness of, by the attach notification it sends a thread as it starts, are
-checked, so when none was seen, thread coverage is unknown: a thread created to skip those
-notifications goes unseen however long it lives.
+A benchmark is `threaded` when the process had a thread it did not start with as a call started
+or ended, which a worker the loader adds under load may be. A thread a call starts and joins goes
+unseen, so when none was seen, thread coverage is unknown.
 Each covers a sample's whole, steps and inputs built between calls included, which the clock
 leaves out. Where the host has perf counters, `bench` times and counts on the same
 [core](#cores), and counts each side's benchmark with every counter the [probe](#capabilities) found, one process for
@@ -1215,9 +1162,8 @@ threads serialized on one CPU, so it keeps those cores until it is counted, and 
 its counter passes run there too, and count every thread, as above. One whose threads start only
 later is timed and counted again on them.
 
-Windows leases no core: on a hybrid host, every pass, timed, counted, or counting allocations,
-runs on the performance cores, as its counts do, elevated or not, on whichever of them Windows
-schedules; on a host with one kind of core, anywhere.
+Windows leases no core: on a hybrid host, every timed pass runs on the performance cores, on
+whichever of them Windows schedules; on a host with one kind of core, anywhere.
 
 The lease keeps other `swole bench` runs off the core, not the host's other processes, which
 the run says unless the kernel excludes the CPU from scheduler load balancing (`isolcpus`, listed in
@@ -1266,17 +1212,8 @@ an allocation of its new size and a free of the old block. No other pass loads t
 its hooks' instructions are in no count, cycle, or time. Beside `quick` and `sim`, the pass runs
 under the [preload](#randomness-and-the-clock)'s randomness and clock and a padded launch, as
 their counts do; beside `bench`, under the host's, as its times do. On macOS, `bench` inserts an
-interposer of libSystem's allocator with `DYLD_INSERT_LIBRARIES`. On x86_64 Windows, `bench` starts
-the pass's process suspended and injects a library, with a thread of its own that calls
-`LoadLibraryW`, that rewrites the `HeapAlloc`, `HeapReAlloc`, and `HeapFree` entries of every
-module's import and delay-load tables, kernel32's or an API set's, and of every module the process
-loads later as the loader reports it, which Rust's allocator and the C runtime's `malloc` reach; a
-library that does not load fails the pass. A heap call that passes through none of those entries,
-as `LocalAlloc` or a direct call of ntdll's `RtlAllocateHeap` does, goes uncounted, and a private
-heap's `HeapDestroy` frees none of its blocks from the counts. The library also counts each thread
-that starts once it loaded, so a thread a call starts and joins still marks it, while the injecting
-thread, there before it loaded, does not. On aarch64 Linux, `bench` reports
-that allocation counts are unavailable.
+interposer of libSystem's allocator with `DYLD_INSERT_LIBRARIES`. On aarch64 Linux and Windows,
+`bench` reports that allocation counts are unavailable.
 
 A call no other thread ran beside, as the harness [watches](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#how-it-runs),
 counts exactly, the same on every run, but for one whose allocations follow an input the host
@@ -1294,9 +1231,7 @@ A benchmark whose global allocator never reaches glibc's `malloc`, as a `#[globa
 that maps memory of its own or a static allocator that defines `malloc` in the executable does,
 has no allocation counts rather than counts of none: the harness first allocates through the
 global allocator under the interposer and, when it sees nothing, says so, and swole names the
-benchmark on stderr. A static executable, which loads no interposer, fails the pass. On Windows,
-Rust's allocator asks the heap for room to align a block past 16 bytes itself, so such a block's
-`alloc_bytes` exceeds its layout's size.
+benchmark on stderr. A static executable, which loads no interposer, fails the pass.
 
 `--out` holds the five as `alloc_count (<fingerprint>+<interposer>)` and the rest, the mode's
 fingerprint followed by a hash of the interposer that counted them, since a change to how it

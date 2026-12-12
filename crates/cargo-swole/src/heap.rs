@@ -135,11 +135,11 @@ impl Allocs {
 }
 
 /// The interposer for a pass beside a count, with its randomness and clock when `shimmed`, or
-/// beside a time, without them; `None` where swole has none to load: macOS and x86_64 MSVC Windows
-/// have only a time's, which build.rs builds.
+/// beside a time, without them; `None` where swole has none to load: macOS has only a time's,
+/// which build.rs builds, and Windows none.
 pub fn library(shimmed: bool) -> Result<Option<PathBuf>, String> {
 	let built = cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))
-		|| (cfg!(target_os = "macos") || cfg!(all(target_arch = "x86_64", target_env = "msvc", windows))) && !shimmed;
+		|| cfg!(target_os = "macos") && !shimmed;
 	built.then(|| crate::preload::heap(shimmed)).transpose()
 }
 
@@ -304,7 +304,6 @@ fn once(
 		None => command,
 	};
 	// From the benchmark's own command, since a Valgrind guest launches it with this environment.
-	#[cfg(unix)]
 	let env = crate::environment(&command, pass.library, &job.label, pass.padded)?;
 	let mut command = if pass.valgrind {
 		// Nulgrind gives this pass the same guest CPU as Callgrind without profiling it
@@ -331,13 +330,6 @@ fn once(
 	if let Some(cpus) = pass.cpus {
 		perf::pin_command(&mut command, cpus);
 	}
-	// Windows has no variable that loads a library: swole injects it into the process, which
-	// starts suspended until it has.
-	#[cfg(windows)]
-	let env = {
-		crate::inject::suspended(&mut command);
-		crate::launched(&command)
-	};
 	let mut child = command
 		.env_clear()
 		.envs(env)
@@ -346,20 +338,6 @@ fn once(
 		.stderr(file("stderr")?)
 		.spawn()
 		.map_err(|e| format!("cannot run {}: {e}", job.label))?;
-	// Pinned before the library loads, and so before the process runs.
-	#[cfg(windows)]
-	if let Some(cpus) = pass.cpus
-		&& let Err(err) = crate::windows::set_affinity(
-			std::os::windows::io::AsRawHandle::as_raw_handle(&child) as windows_sys::Win32::Foundation::HANDLE,
-			cpus,
-		) {
-		let _ = child.kill();
-		let _ = child.wait();
-		return Err(format!("{}: {err}", job.label));
-	}
-	#[cfg(windows)]
-	crate::inject::inject(&mut child, pass.library)
-		.map_err(|err| format!("{}: {err}; its output is in {}", job.label, dir.display()))?;
 	let pid = child.id().to_string();
 	let status = child.wait().map_err(|e| format!("cannot run {}: {e}", job.label))?;
 	if !status.success() {

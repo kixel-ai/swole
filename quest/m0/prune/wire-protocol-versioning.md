@@ -22,7 +22,6 @@ Implementation guidance:
 
 ## Required
 
-- [Remove Windows ETW broker and DLL injection, keeping wall-clock bench](/quest/m0/prune/windows-etw-and-injection.md) - removes `swole windows-told` / `swole windows` harness records before locking `SWOLE_PROTOCOL=1`
 - [Delete scaling curve fitting, swole bisect, and alloc_profile histograms](/quest/m0/prune/drop-scaling-bisect-alloc-profile.md) - removes `alloc_profile` harness records before locking `SWOLE_PROTOCOL=1`
 - [Delete off-CPU tracefs tracing and bench cycles:pp function sampling](/quest/m0/prune/drop-privileged-bench-profiling.md) - settles surviving `SWOLE_PROFILE` wire behavior before locking `SWOLE_PROTOCOL=1`
 - [Simplify bench perf counters to plain read() over basic hardware events](/quest/m0/prune/simplify-perf-counters.md) - removes `<rdpmc>+<read>` counter-handoff syntax before locking `SWOLE_PROTOCOL=1`
