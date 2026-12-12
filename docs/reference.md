@@ -107,7 +107,7 @@ nothing: `--remap-path-prefix=<workspace>=${workspace}`, so a binary's bytes and
 move with the checkout's path (a path outside the workspace, such as a registry's under Cargo's
 home, and one a build script bakes in with `env!`, still do), then the environment's rustflags,
 which a remap of their own overrides, then the cfg and `-Cdebuginfo=limited -Cstrip=none`, which
-keep the symbols and line tables `sim` and `bench` attribute costs by whatever the Cargo profile
+keep the symbols and line tables `sim` and `inspect --native` attribute costs by whatever the Cargo profile
 or the environment strips, and so override the environment's own `-Cdebuginfo` and `-Cstrip`.
 The name is the one mbx's `share_workspace_root` gives the workspace, so a host with it and one
 without build the same bytes. Cargo takes rustflags from one source and ignores the rest, so
@@ -749,14 +749,9 @@ what each job gets; the native [fingerprint](#fingerprints) holds all of it.
   count holds the reads' few dozen user-space instructions once a sample rather than once a
   call.
   `quick` counts user space alone at any tier.
-- Tier L-1, `perf_event_paranoid` at most -1 or `CAP_PERFMON`, on x86_64, and the kernel's
-  syscall and scheduler tracepoints readable under tracefs, outside a nested PID namespace such as
-  a container's, whose thread IDs a wakeup's record does not use: `bench` traces where each benchmark's threads
-  [wait off the CPU](#off-cpu-waits), printing that it does or why it cannot.
 - No tier on aarch64 Linux or macOS, or on x86_64 Linux above 2 without `CAP_PERFMON`, without a PMU,
   or with `cap_user_rdpmc` off: `bench` times by wall clock with rusage alone, saying why, and
-  `quick` fails. An x86_64 Linux host without a usable PMU still traces off-CPU waits where it grants
-  the L-1 row's privilege and tracefs.
+  `quick` fails.
 
 - Tier W on x86_64 Windows, from an elevated terminal: an ETW system-logger session attaches the
   CPU's counters to every context switch, and `bench` counts instructions, cycles and instructions
@@ -805,7 +800,7 @@ builds or runs no benchmark. It names the executable it probed and whether that 
 Each check is `available`, `denied` (a permission or setting grants it), `unsupported` (the
 hardware, the kernel, or a missing tool lacks it), or `indeterminate` (a probe it needs could not
 run), and each that is not available says what it would unlock and the commands that grant it:
-`sysctl`, `setcap` or a NixOS wrapper, a tracefs mount, a cpufreq `tmpfiles.d` rule, `ulimit -s`,
+`sysctl`, `setcap` or a NixOS wrapper, a cpufreq `tmpfiles.d` rule, `ulimit -s`,
 or an AppArmor profile that lets swole's test batches alone create user namespaces. It probes the
 test sandbox through the executable batches run through, whose confinement decides it.
 
@@ -814,8 +809,7 @@ test sandbox through the executable batches run through, whose confinement decid
 | `quick_counters` | `quick` | the counters `quick` opens, on its own PMU |
 | `bench_counters` | `bench` | the counters `bench` opens, on its own PMU |
 | `perf_kernel` | `bench` | tier L1, the kernel's counts |
-| `sampling` | `bench` | `cycles:pp`, for [hot functions](#functions) |
-| `offcpu_tracing` | `bench` | tier L-1, [off-CPU waits](#off-cpu-waits) |
+| `sampling` | `inspect --native` | `cycles:pp`, for [native inspection](#inspect); a refusal on a host that already grants perf access, as a container's seccomp gives, is `indeterminate` |
 | `cpufreq_governor` | `bench` | the `performance` governor, as [Cores](#cores) sets it |
 | `valgrind` | `sim`, `inspect` | Valgrind's version |
 | `valgrind_cpu_features` | `sim` | the [CPU features Valgrind hides](#cpu-features-valgrind-hides) |
@@ -831,8 +825,8 @@ its `name`, `state`, `affects`, `detail`, `unlocks`, and `fix` commands. It exit
 missing, and fails only when a probe itself errs.
 
 A `quick`, `sim`, or `bench` run that a capability the host could grant limits (one `denied` or
-`indeterminate`) prints one line on stderr naming each, `hint: this host limits the run (sampling
-denied, ...): ...`, and its `--report` holds the checks that run depends on as `capabilities`,
+`indeterminate`) prints one line on stderr naming each, `hint: this host limits the run
+(perf_kernel denied, ...): ...`, and its `--report` holds the checks that run depends on as `capabilities`,
 the same object without `executable`, whose `degraded` lists every check not available.
 
 ### Privileges
@@ -846,6 +840,9 @@ run the granted binary can count what swole launches.
 ```bash
 sudo setcap cap_perfmon=ep "$(command -v swole)"   # a cargo-installed binary
 ```
+
+[`swole inspect --native`](#inspect) needs `perf_event_paranoid` at most 0 or `CAP_PERFMON` to
+sample, and fails rather than run without it.
 
 On NixOS, a wrapper holds the capability, since the store is read-only:
 
@@ -861,17 +858,6 @@ security.wrappers.swole = {
 `cargo swole` runs `cargo-swole` from `PATH`, which holds no capability: run `swole` instead.
 A `swole` given the capability itself runs its helpers through the `cargo-swole` installed beside
 it, since Valgrind refuses an executable that holds capabilities.
-
-A [trace of off-CPU waits](#off-cpu-waits) also reads the IDs of the syscall and scheduler tracepoints it opens
-from tracefs, which most distributions mount for root alone, and which no capability opens.
-Grant a group read access when mounting it, by its numeric ID, as the kernel's
-[perf security](https://docs.kernel.org/admin-guide/perf-security.html) guide does:
-
-```bash
-sudo mount -o remount,gid=10,mode=0750 /sys/kernel/tracing   # now, for group 10 (wheel)
-# /etc/fstab, at boot:
-# tracefs  /sys/kernel/tracing  tracefs  gid=10,mode=0750  0 0
-```
 
 On Windows, swole never asks for elevation: run it from an elevated terminal for counters. A token
 that Windows still refuses the session, as `runas /trustlevel` makes one elevated but stripped of
@@ -989,10 +975,7 @@ threshold and how far that interval reaches below its median, plus as far again 
 pairs fall short of the change. Below, rather than half the interval's width, since ratios that
 cluster by process can leave the median off the interval's middle. A slowdown just past the threshold is flagged only about half the time. The table
 marks each change against its floor, `+3.21% (1.4× noise)` past it, a multiple of its threshold,
-or `(within noise)` inside it, and only a change past its floor ranks as moved. Each change whose
-raw interval leaves out none is profiled, which takes in every one a verdict flags. A profile
-that fails, such as one whose samples the kernel dropped, fails the run only for a change its
-final verdict flags; for any other, swole says why it has none.
+or `(within noise)` inside it, and only a change past its floor ranks as moved.
 
 The `bench --out` series use the native [fingerprint](#fingerprints), with `time (<host>)` for
 wall-clock time and `own time (<host>)` for self-timed benchmarks, both in `ns` a call. Each
@@ -1045,102 +1028,9 @@ support names its benchmarks' files with `\`, which `bench` pairs and `--benchma
 
 ### Functions
 
-When a paired benchmark's time changes, its interval leaving out no change, `swole bench <base>`
-compares each side's function profile. On the CPUs it timed, it runs each side once more in a
-timed process of its own over a quarter second of calls, sampling `cycles:pp` at an initial period
-of 250,007. Intel PEBS reports sampled CPU cycles, using each sample's period as its weight.
-AMD IBS reports dispatch samples, with one count for each tagged op. The AMD shares follow
-the op mix across calls. In the audit a cheap caller received about 87% of the samples while
-a DRAM load in its callee dominated the runtime.
-[AMD attribution audit](native-inspect.md#cross-function-attribution-in-bench)
-
-swole samples each of those CPUs whole and keeps the process's samples alone, since an event each
-thread inherited would start its period afresh and miss a worker that lives shorter than one. The harness starts
-the sampling as its clock starts and stops it as the clock stops, so setup, steps, and inputs
-built between calls stay out of a profile as they stay out of a time, and neither the times nor
-the counters share a process with it. swole resolves each sample's instruction pointer against
-the executable or library mapped there, by the symbols and line tables every mode builds
-benchmarks with (rustc's `-Cdebuginfo=limited -Cstrip=none`, after its Cargo profile's own flags,
-which leave both the code it times and what Cargo tells build scripts as they are), and names the
-innermost function inlined there that is not Rust's standard library's, whose generic helpers
-count as the code that called them; a sample in the kernel counts as `[kernel]`. A table under
-the measures prints the three to five functions whose sampled self cost per call (`~`), on every
-thread, moved most in the same direction as the profile's total, past three only until they
-explain the majority of that change. `--report` writes every function of each side under the
-benchmark's `functions`. Each function's `value` is per call in the profile's `unit`, `cycles`
-for PEBS and `samples` for IBS. If the kernel throttles sampling because interrupts arrive faster
-than `kernel.perf_event_max_sample_rate` allows, the profile retries at about twice the initial
-period, then four times it. Later profiles start at the coarser period. In a pair, whichever side
-used a finer period reruns at the coarser one so both sides compare at one resolution. A coarser
-period can lower AMD dispatch samples per call even when the benchmark does the same work.
-Use the paired comparison for per-call deltas, since separate runs can settle on different
-periods. A sample the kernel dropped, throttling at the coarsest period, or a full ring buffer
-fails the run where the final verdict flags the change. Elsewhere the benchmark names no
-functions and says why. A benchmark that times itself names no functions, since its calls may
-hold work its time leaves out, nor does one whose two sides' clocks bracket unlike windows,
-such as a sample's calls in one and each call alone in the other.
-
-`swole bench` without a base profiles every benchmark the same way, after timing and counting
-it, and prints each one's hottest functions by sampled self cost per call, with their share of
-the profile total, in the table shape standalone `sim` triages with: up to three
-each in a suite of at most 10 benchmarks or with `--all-details`, else each one's hottest alone.
-A benchmark timed a call at a time shows no `[kernel]` row, since the syscalls that start and stop
-its sampling around each call put samples of their own there. `--report` writes every function
-under the benchmark's `functions.head`, in the paired shape. A profile that misses samples fails
-the run, as does one the PMU sampled for less than all the time its sampling was on, as when
-another perf event holds IBS or PEBS; one whose calls ran too few cycles to take any, as calls
-that mostly wait off the CPU, names no functions and says so.
-
-Sampling needs a PMU that takes precise samples, which a VM's often lacks, and, since it samples
-whole CPUs, `perf_event_paranoid` at most 0 or `CAP_PERFMON`, as [Privileges](#privileges)
-grants; a run without them says why and names no functions.
-
-### Off-CPU waits
-
-Where the host allows it, `bench` measures where each side's threads wait off the CPU, a call's
-share summed over every thread of the process, beside its time and `CPUs busy`. On the CPUs its
-times took, it runs each side once more, in a timed process of its own, over a tenth of a second
-of calls, recording each of the process's context switches and, by the kernel's
-`syscalls:sys_enter_futex` and `sys_exit_futex` tracepoints, its futex calls, and by
-`sched:sched_wakeup`, when each of its threads was woken, whatever woke it. As a
-[profile](#functions) does, it records each of those CPUs whole and keeps the process's records
-alone, since events every thread inherited would cost each thread the benchmark starts hundreds of
-microseconds, and the harness starts and stops them with its clock, so setup, steps, and inputs
-built between calls wait in none of them, and neither the times nor the counters share a process
-with it. The harness starts the events just after its clock starts and stops them just before the
-clock stops, and the window opens as its start of the events returns and closes as its stop begins,
-so it lies within the time, and what other CPUs record before the stop reaches them stays out. Each wait a thread began
-inside it counts until it ends or the window does, so a worker parked since before the window,
-waiting for work that never came, counts nothing, nor does a thread's last switch as it exits,
-which names no thread once Linux reaps it, though a block as it tears down counts:
-
-- `blocked time`: off the CPU, waiting on something, as a sleep, I/O, or a futex, until woken;
-- `runnable time`: off the CPU while runnable, waiting for one, as when the scheduler preempted
-  the thread or has yet to run it once woken, so a loaded CPU's delay counts in no futex or lock
-  wait. A wakeup another CPU than the traced ones records goes unseen, and its wait stays blocked;
-- `futex wait time`: the blocked time inside a futex call that waits, as a parked worker's or a
-  lock's;
-- `lock wait time`: the futex wait time at a call that takes a lock. swole resolves each call's
-  site and its caller, through libc's `syscall` wrapper, against the mapped executable and
-  libraries, as a profile's samples are resolved, and takes a site for a lock where a function
-  inlined there or holding it is std's `Mutex::lock_contended` or `RwLock`'s `read_contended` or
-  `write_contended`, glibc's `lll_lock_wait` or a `pthread_mutex_*lock` or
-  `pthread_rwlock_*(rd|wr)lock`, or the futex operation takes a priority-inheriting lock. A lock
-  of its own futex, as parking_lot's, counts as a futex wait alone, as does a wait on a futex
-  shared between processes that no traced wakeup ended, since another process may have woken it
-  on a CPU swole does not trace.
-
-Each is sampled, between the least and most one sample's calls waited. Samples grow from one call,
-doubling while one takes under 10 ms, to as many calls as a timed sample, and swole reads the rings
-while a sample runs, each time one holds 64 KiB. A sample whose events lost a record, as each
-counts, which a burst of other processes' records on its CPUs can cause as well as its own, counts
-nothing, and no later sample takes as many calls; a side left with no sample fails the run. A
-trace counts its losses from Linux 6.0 on. A
-benchmark that times itself has none, since its calls may hold waits its time leaves out. A sample whose records
-miss one of its clock's windows, as when the benchmark moves its thread off the CPUs swole traces,
-fails the run. A trace needs the host's tier L-1, as
-[Capabilities](#capabilities) says, and its tracepoints' IDs from tracefs, as
-[Privileges](#privileges) grants; a run without them says why and has no waits.
+`bench` samples no functions: a `sim` [compare](#compare) attributes a change to functions by
+exact counts, and [`swole inspect --native`](#inspect) samples one benchmark's source lines and
+instructions with `cycles:pp` on hardware `sim` cannot model.
 
 ### Cores
 
@@ -1352,9 +1242,7 @@ A paired `bench`'s regression, a slowdown whose whole interval lies above no cha
 compare's, a headline count, or `sim`'s estimated cycles, grown past its spread, names its likely cause in a column beside it, from the
 first two of these its measures show, each citing the measure on both sides: `throttled`
 (`cycles/ref-cycles:u` fell 2%; never the estimated clock alone), `off-CPU` (`CPUs busy` lost 0.1 and
-ended under 0.9), named, where a [trace](#off-cpu-waits) split it, for the narrowest wait that
-gained half or more of the off-CPU time a call gained, `lock contention`, `futex wait`, `blocked`,
-or `runnable`, citing it beside `CPUs busy`, `more instructions` (1% more), `memory-bound` (the last-level, L1 data, or data
+ended under 0.9), `more instructions` (1% more), `memory-bound` (the last-level, L1 data, or data
 TLB MPKI grew by a quarter and 0.1, or the breakdown's memory bound gained 3 points), else
 `backend-bound` (its backend bound did), `branch mispredicts` (its miss rate, MPKI, or share),
 else `bad speculation`, `frontend-bound`, `kernel` (its share gained 5 points), and for a time that
@@ -1386,7 +1274,7 @@ is past: its least above a threshold, its most below one.
 | `hot-code-bloat` | under `sim`, `l1i-misses` with one function holding half or more of the I1 misses, which it names |
 | `branch-misses` | a branch miss rate above 5%, or branch MPKI above 5 |
 | `kernel` | the kernel's share of a sample's CPU time, or of the instructions unless inherited counters counted them, above 20% |
-| `off-cpu` | `CPUs busy` below 0.9, as `lock-contention`, `futex-wait`, `blocked`, or `runnable` where a trace names the wait |
+| `off-cpu` | `CPUs busy` below 0.9 |
 | `low-ipc` | `IPC:u` below 1, as the dominant top-down share where the PMU counts one: `memory-bound`, `core-bound`, `backend-bound`, `branch-mispredicts`, `machine-clears`, `bad-speculation`, `fetch-latency`, `fetch-bandwidth`, or `frontend-bound` |
 
 `sim` and `quick` count one call after one warm-up, whose cold caches and predictors put a short
@@ -1437,9 +1325,9 @@ not of cycles: ops in flight together each count the wait they share, so an op w
 load's result (such as the bounds check after it) takes a share of the load's stall. They find where
 ops wait, and the report labels them so. Shares move with the host's load and the core's other
 hardware thread, latency-weighted ones most where the host's other work evicts the benchmark's
-cache, so the report says they are one run's. It needs what `bench`'s [function
-sampling](#functions) needs, `perf_event_paranoid` at most 0 or `CAP_PERFMON`
-([Privileges](#privileges)), and fails rather than sample imprecise cycles, whose samples land past
+cache, so the report says they are one run's. Since it samples whole CPUs, it needs
+`perf_event_paranoid` at most 0 or `CAP_PERFMON` ([Privileges](#privileges)), as `swole doctor`'s
+`sampling` check reports, and fails rather than sample imprecise cycles, whose samples land past
 the stalled instruction: on a host with neither IBS op nor an Intel CPU, and on one with no precise
 PMU. It also fails on an IBS sample whose raw data it cannot read as its op's, or when every sample
 weighs nothing; IBS samples with no recorded address or no consistent latency weigh nothing, and
@@ -1533,11 +1421,12 @@ A `sim` report also holds `hidden_cpu_features`, the host's CPU features its sim
 [CPU features Valgrind hides](#cpu-features-valgrind-hides) says.
 
 `schema_version` is 3 for `bench` and 2 for `quick` and `sim`. `bench` v3 and `quick` and
-`sim` v2 dropped `alloc_profile` and `scaling`. In `bench` v2 on, AMD IBS function profile
-values are dispatch samples per call. In `bench` v1, they were scaled by the sampling period
-and labeled cycles. Read the version and the profile's `unit` when comparing reports. A
-version moves when a field its reports still write changes meaning or goes away; retired
-options' fields, such as the removed `--shard` reports' `shard` and `head_tree`, move none.
+`sim` v2 dropped `alloc_profile` and `scaling`, and `bench` reports no longer hold `functions`,
+which v2 always left out where the host refused sampling. In `bench` v2, AMD IBS function profile
+values were dispatch samples per call. In `bench` v1, they were scaled by the sampling period and
+labeled cycles. A version moves when a field its reports still write changes meaning or goes
+away; retired options' fields, such as the removed `--shard` reports' `shard` and `head_tree`,
+move none.
 New fields can be ignored by readers of the same version.
 
 A benchmark's name is the one its hooks dump. The harness names its own by

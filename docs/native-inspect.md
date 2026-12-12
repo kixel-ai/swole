@@ -51,8 +51,8 @@ only for a latency diagnostic, and set the sample count for both vendors at 20,0
   pinned to one CPU, for 2 to 10 s per run. The same binaries ran on both vendors. Each
   recording followed the benchmark's process from `exec`, so it also took in start-up, setup,
   and teardown. Between 0.1% and 2% of each recording's samples fell outside the benchmark's
-  binary. It did not use profile.rs's whole-CPU
-  sampling, which the harness starts and stops with its clock.
+  binary. It did not use `inspect --native`'s whole-CPU sampling, which the harness starts and
+  stops with its clock.
 - **Synthetic loops:** a C program with one known-expensive instruction among eight dependent
   `add`s, either a 64-bit `div` or a pointer chase through a randomly ordered 256 MiB buffer.
   These are the ground truth for skid.
@@ -63,7 +63,7 @@ only for a latency diagnostic, and set the sample count for both vendors at 20,0
 Each benchmark ran at least twice. For the first N samples of each run, the spike compared the
 distribution with a reference run, using total variation distance (TVD; 0 means identical, 1
 means disjoint). Lines are each sample's innermost inlined frame outside Rust's standard
-library, as `profile.rs` already names functions. Without that rule, SHA-NI intrinsics land on
+library, as `inspect --native` names functions. Without that rule, SHA-NI intrinsics land on
 `core_arch/src/x86/sha.rs`.
 
 | benchmark (AMD IBS, unweighted) | function TVD at 2k / 20k | line TVD at 2k / 20k | worst top-10 line error at 5k / 20k |
@@ -173,7 +173,7 @@ The remaining samples in each chase loop fall in the setup that shuffles the buf
 
 ## Privileges
 
-- swole's `profile.rs` samples whole CPUs, which needs `perf_event_paranoid` of at most 0 or
+- `swole inspect --native` samples whole CPUs, which needs `perf_event_paranoid` of at most 0 or
   `CAP_PERFMON`. The measurements above did not use it: they ran under `perf record`, following
   the benchmark's process on one pinned CPU (see [Setup](#setup)).
 - At paranoid 2, a process may only sample itself in user space. Intel PEBS supports that with
@@ -193,13 +193,12 @@ ring's signing (2,000 calls each) varied by ±20% with or without sampling, and 
 `cycles:pp`, a 10 times shorter period, nor raw IBS records separated from that spread. Outside
 the binary, 0.4% of samples landed in the kernel and libraries. A quiet host is needed to
 measure overhead more precisely. The period was chosen for density, not cost: 20,000 samples a
-second is what profile.rs already takes.
+second is what `inspect --native` takes.
 
 ## What shipping would take
 
-- **Reuse:** profile.rs's per-CPU `cycles:pp` sampling, the harness's start and stop around its
-  clock, and the resolver that already walks inlined frames
-  (standalone `bench`'s [hot functions](/docs/reference.md#functions) reuse the same path).
+- **Reuse:** the per-CPU `cycles:pp` sampling, the harness's start and stop around its clock, and
+  the resolver that already walks inlined frames.
 - **Add:**
   - roll samples up by line as well as by function;
   - an annotated `objdump` of the hottest functions with sample shares, like `inspect`'s
@@ -210,24 +209,22 @@ second is what profile.rs already takes.
 - **Before AMD ships:** repeated latency-weighted runs to set the sample count, and a check
   of whether the weights are fit to show as cycle shares or only as a latency diagnostic. Both
   are [done](#amd-ibs-latency-weighting-in-inspect---native).
-- **AMD bench profiles:** `bench` reports dispatch samples per call. The
-  [cross-function audit](#cross-function-attribution-in-bench) found that unweighted IBS
-  samples can credit a cheap function with most of the sample share during a stall in a
-  neighboring function.
+- **AMD without weighting:** the [cross-function audit](#cross-function-attribution) found
+  that unweighted IBS samples can credit a cheap function with most of the sample share during a
+  stall in a neighboring function, so `inspect --native` always weights them.
 - **Tracked in:** [#210](https://github.com/kixel-ai/swole/issues/210) (Intel PEBS, refusing AMD)
   and [#211](https://github.com/kixel-ai/swole/issues/211) (AMD IBS, latency-weighted).
 - **Leave out:** miss-event views until a consumer needs them. On Intel they would be cheap
   through the generic events, while on AMD they need IBS decoding plus a per-family table for
   the data source.
 
-## Cross-function attribution in bench
+## Cross-function attribution
 
-On a Ryzen 9 9950X (Zen 5), the old hot-function table labeled samples as cycles and credited
-about 87% to the cheap caller and its inlined work while its callee chased a pointer in DRAM.
-The table showed 74.29% for `cheap_caller`, 12.82% for its inlined `cheap` adds, and 12.34%
-for the callee's inlined `chase` load, from 5,048 samples. This was a standalone
-`swole bench --report` run of the same loop body, wrapped in a harness benchmark with the
-allocation and warmup in setup.
+On a Ryzen 9 9950X (Zen 5), counting unweighted IBS samples as cycles credited about 87% to the
+cheap caller and its inlined work while its callee chased a pointer in DRAM: 74.29% for
+`cheap_caller`, 12.82% for its inlined `cheap` adds, and 12.34% for the callee's inlined `chase`
+load, from 5,048 samples. This was a sampled run of the same loop body, wrapped in a harness
+benchmark with the allocation and warmup in setup.
 
 The [standalone fixture](amd-ibs-boundary.rs) keeps a serial pointer chase and eight cheap
 register adds in separate `#[inline(never)]` functions. In one orientation, the caller loads
@@ -264,8 +261,7 @@ instructions.
 ### Audit setup
 
 - On Zen 5, perf 7.3.7 recorded `cycles:pp -R` at the shipped period of 250,007 on CPU 2,
-  with paranoid −1. The fixed period made sample-count shares equivalent to the old table's
-  period-weighted shares. Each recording held 9,528–13,277 samples. For the latency
+  with paranoid −1. The fixed period made sample-count shares equal to period-weighted shares. Each recording held 9,528–13,277 samples. For the latency
   comparison, subtract `IbsOpData[15:0]` (completion to retirement) from
   `IbsOpData[31:16]` (tag to retirement) and sum by function. Samples without a matching raw
   IP or nonnegative latency remained in the count comparison. These accounted for at most

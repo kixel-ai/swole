@@ -3,7 +3,7 @@
 //! given, from one run of the benchmark under Callgrind dumping every line and instruction; or with
 //! `--native`, where its sampled cycles fall on this host's hardware.
 
-mod native;
+pub(crate) mod native;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;

@@ -268,8 +268,6 @@ mod moved {
 	pub const CLOCK: f64 = 0.02;
 	/// What the CPUs busy must lose, and stay under, for a benchmark to wait off the CPU.
 	pub const BUSY: (f64, f64) = (0.1, 0.9);
-	/// The share of the off-CPU time a call gained that one kind of wait must hold to be named.
-	pub const WAIT: f64 = 0.5;
 	/// How little a count may move to be the same, and an MPKI.
 	pub const SAME: f64 = 0.005;
 	pub const SAME_MPKI: (f64, f64) = (0.1, 0.05);
@@ -350,25 +348,6 @@ impl Sides<'_> {
 		})
 	}
 
-	/// The narrowest kind of wait that holds half or more of the off-CPU time a call gained, as a
-	/// trace splits it, and how it moved: a lock's wait lies inside a futex's, inside the time it
-	/// blocked.
-	fn waited(&self) -> Option<(&'static str, Moved)> {
-		let gained = |name: &str| self.get(name).map_or(0.0, |moved| moved.delta());
-		let off = gained("blocked time") + gained("runnable time");
-		[
-			("lock contention", "lock wait time"),
-			("futex wait", "futex wait time"),
-			("blocked", "blocked time"),
-			("runnable", "runnable time"),
-		]
-		.into_iter()
-		.find_map(|(label, name)| {
-			let moved = self.get(name)?;
-			(off > 0.0 && moved.beyond() && moved.delta() >= moved::WAIT * off).then_some((label, moved))
-		})
-	}
-
 	/// Whether `name` held, within `share` of itself or `least`, on both sides.
 	fn held(&self, name: &str, (share, least): (f64, f64)) -> bool {
 		self.get(name)
@@ -402,10 +381,7 @@ pub fn cause(base: &[Measure], head: &[Measure], timed: Option<f64>) -> Option<S
 			let (lost, under) = moved::BUSY;
 			busy.beyond() && -busy.delta() >= lost && busy.head.value < under
 		}) {
-			match sides.waited() {
-				Some((label, wait)) => add(label, Some(format!("{}, {}", busy.cited(), wait.cited()))),
-				None => add("off-CPU", Some(busy.cited())),
-			}
+			add("off-CPU", Some(busy.cited()));
 		}
 		add(
 			"more instructions",
@@ -826,29 +802,10 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 	out.extend(flagged("kernel", kernel(single), &|shown| {
 		format!("the kernel runs much of the call ({shown}): batch or avoid its syscalls and faults")
 	}));
-	if let Some((evidence, impact)) = named(measures, &["CPUs busy"]).and_then(|busy| past(busy, flag::BUSY, false)) {
-		let wait = waited(measures);
-		let (kind, why) = match &wait {
-			Some((label, _)) => (*label, format!("it waits on {}", label.replace('-', " "))),
-			None => ("off-cpu", "it waits off the CPU".to_owned()),
-		};
-		let summary = format!(
-			"{why} ({} {}): find what it blocks on",
-			evidence.measure.name,
-			shown(evidence.measure.value, evidence.measure.unit)
-		);
-		let mut cited = vec![evidence];
-		cited.extend(wait.map(|(_, measure)| Evidence {
-			measure: measure.clone(),
-			threshold: None,
-		}));
-		out.push(Finding {
-			kind,
-			impact,
-			summary,
-			evidence: cited,
-		});
-	}
+	let busy = named(measures, &["CPUs busy"]).and_then(|busy| past(busy, flag::BUSY, false));
+	out.extend(flagged("off-cpu", busy, &|shown| {
+		format!("it waits off the CPU ({shown}): find what it blocks on")
+	}));
 	// A cold call stalls on its first touches, which only a long one outweighs.
 	let warm = !single.cold
 		|| named(measures, &[&at("instructions"), "instructions"]).is_some_and(|i| i.value >= flag::COLD_INSTRUCTIONS);
@@ -886,24 +843,6 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 	// Stable, so equal impacts keep the order above: the heap first, whose fixes are the most local.
 	out.sort_by(|a, b| b.impact.total_cmp(&a.impact));
 	out
-}
-
-/// The narrowest wait that holds half or more of a call's time off the CPU, as a trace splits it,
-/// named as a finding's kind.
-fn waited(measures: &[Measure]) -> Option<(&'static str, &Measure)> {
-	let value = |name: &str| named(measures, &[name]).map_or(0.0, |measure| measure.value);
-	let off = value("blocked time") + value("runnable time");
-	[
-		("lock-contention", "lock wait time"),
-		("futex-wait", "futex wait time"),
-		("blocked", "blocked time"),
-		("runnable", "runnable time"),
-	]
-	.into_iter()
-	.find_map(|(label, name)| {
-		let measure = named(measures, &[name])?;
-		(off > 0.0 && measure.value >= moved::WAIT * off).then_some((label, measure))
-	})
 }
 
 /// The top-down share that holds the most of a call's slots apart from retiring, named as a
@@ -1177,50 +1116,6 @@ mod tests {
 		assert_eq!(
 			cause(&base, &with("instructions:u", 1200.0), Some(0.2)).unwrap(),
 			"more instructions (instructions:u 1000 → 1200)"
-		);
-		// A trace names the wait the time off the CPU went to, the narrowest that holds most of it.
-		let traced = [
-			&base[..],
-			&side(&[
-				("blocked time", 1000.0, "ns"),
-				("runnable time", 0.0, "ns"),
-				("futex wait time", 800.0, "ns"),
-				("lock wait time", 10.0, "ns"),
-			]),
-		]
-		.concat();
-		let waited = |waits: [f64; 4]| {
-			let mut head = traced.clone();
-			head.iter_mut().find(|m| m.name == "CPUs busy").unwrap().value = 0.7;
-			for (name, value) in ["blocked time", "runnable time", "futex wait time", "lock wait time"]
-				.into_iter()
-				.zip(waits)
-			{
-				head.iter_mut().find(|m| m.name == name).unwrap().value = value;
-			}
-			cause(&traced, &head, Some(0.3)).unwrap()
-		};
-		assert_eq!(
-			waited([3000.0, 0.0, 2800.0, 1900.0]),
-			"lock contention (CPUs busy 0.980 CPUs → 0.700 CPUs, lock wait time 10 ns → 1900 ns)"
-		);
-		// Workers parked for work wait on a futex, but take no lock.
-		assert_eq!(
-			waited([3000.0, 0.0, 2800.0, 10.0]),
-			"futex wait (CPUs busy 0.980 CPUs → 0.700 CPUs, futex wait time 800 ns → 2800 ns)"
-		);
-		assert_eq!(
-			waited([3000.0, 0.0, 800.0, 10.0]),
-			"blocked (CPUs busy 0.980 CPUs → 0.700 CPUs, blocked time 1000 ns → 3000 ns)"
-		);
-		assert_eq!(
-			waited([1200.0, 1500.0, 800.0, 10.0]),
-			"runnable (CPUs busy 0.980 CPUs → 0.700 CPUs, runnable time 0 ns → 1500 ns)"
-		);
-		// Waits that held name nothing narrower.
-		assert_eq!(
-			waited([1000.0, 0.0, 800.0, 10.0]),
-			"off-CPU (CPUs busy 0.980 CPUs → 0.700 CPUs)"
 		);
 		// A count's headline is its instructions, which explain nothing more.
 		assert_eq!(cause(&base, &with("instructions:u", 1200.0), None), None);
@@ -1498,20 +1393,7 @@ mod tests {
 	}
 
 	#[test]
-	fn names_what_a_call_waits_on_and_where_the_core_stalls() {
-		let busy = Measure::new("CPUs busy", 0.4, "CPUs");
-		let waits = |futex: f64, lock: f64| {
-			vec![
-				busy.clone(),
-				Measure::new("blocked time", 1000.0, "ns"),
-				Measure::new("runnable time", 0.0, "ns"),
-				Measure::new("futex wait time", futex, "ns"),
-				Measure::new("lock wait time", lock, "ns"),
-			]
-		};
-		assert_eq!(kinds(&waits(900.0, 800.0)), ["lock-contention"]);
-		assert_eq!(kinds(&waits(900.0, 10.0)), ["futex-wait"]);
-		assert_eq!(kinds(&waits(100.0, 10.0)), ["blocked"]);
+	fn names_where_the_core_stalls() {
 		let stalled = |backend: f64, memory: Option<f64>| {
 			let mut measures = vec![
 				Measure::new("IPC:u", 0.4, "instructions/cycle"),
