@@ -9,7 +9,7 @@ use std::process::{Command, Output};
 
 use crate::common::{self, callgrind};
 use callgrind::{DUMP_STATS_AT, START_INSTRUMENTATION, STOP_INSTRUMENTATION, ZERO_STATS, request};
-use common::scratch;
+use common::{THREADED, scratch};
 
 /// The benchmarks the fixture runs, `name=iterations` comma-separated, when it is the program.
 const FIXTURE: &str = "SWOLE_FIXTURE";
@@ -44,6 +44,29 @@ fn fixture() {
 		std::env::var_os("SWOLE_TIME").is_none(),
 		"the program inherited SWOLE_TIME"
 	);
+	match list.as_str() {
+		"exit-main" => {
+			std::thread::spawn(|| {
+				request(START_INSTRUMENTATION, 0);
+				std::hint::black_box(42);
+				request(STOP_INSTRUMENTATION, 0);
+				request(DUMP_STATS_AT, c"worker".as_ptr() as u64);
+			});
+			// SAFETY: end only this thread, as pthread_exit does after cleanup.
+			unsafe { libc::syscall(libc::SYS_exit, 0) };
+			unreachable!();
+		}
+		"spawn-command" => {
+			assert!(Command::new("true").status().unwrap().success());
+			return;
+		}
+		"nonblocking" => {
+			// SAFETY: FIONBIO reads one int.
+			unsafe { libc::ioctl(1, libc::FIONBIO, &1) };
+			return;
+		}
+		_ => {}
+	}
 	for bench in list.split(',').filter(|bench| !bench.is_empty()) {
 		let (name, iterations) = bench.split_once('=').expect("name=iterations");
 		let mut iterations: u64 = iterations.parse().expect("a count");
@@ -3329,6 +3352,106 @@ fn exec() {
 	let _ = std::process::Command::new("/bin/true").exec();
 }
 
+static HANDLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GUARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+unsafe extern "C" {
+	fn signal(signal: i32, handler: usize) -> usize;
+	fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+	fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+	fn munmap(addr: *mut u8, len: usize) -> i32;
+	fn gettid() -> i32;
+}
+
+/// Counts each signal, and opens the guard page a store faulted on.
+extern "C" fn on_signal(signal: i32, info: *const u64, _: *mut u8) {
+	HANDLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	if signal == 11 {
+		// SAFETY: a SIGSEGV's siginfo holds the faulting address in its third word.
+		let addr = unsafe { *info.add(2) } as usize;
+		assert_eq!(addr, GUARD.load(std::sync::atomic::Ordering::Relaxed));
+		// SAFETY: the guard page is this benchmark's own mapping.
+		assert_eq!(unsafe { mprotect(addr as *mut u8, 4096, 3) }, 0);
+	}
+}
+
+#[swole::bench]
+fn signals() {
+	use std::sync::atomic::Ordering::Relaxed;
+	let (mut sent, mut stored) = ([0u64; 2], [0u64; 2]);
+	// SAFETY: the handlers touch only the statics and the guard page, which the call maps and
+	// unmaps; each asm block declares what it clobbers.
+	unsafe {
+		signal(10, on_signal as *const () as usize);
+		signal(11, on_signal as *const () as usize);
+		let guard = mmap(std::ptr::null_mut(), 4096, 0, 0x22, -1, 0);
+		GUARD.store(guard as usize, Relaxed);
+		// A raw tkill's SIGUSR1 runs its handler before the next instruction, which finds the
+		// registers the handler's frame and its call overwrite as they were.
+		std::arch::asm!(
+			"mov rdx, 0x5157", "movq xmm1, rdx", "syscall", "mov {kept}, rdx", "movq {vector}, xmm1",
+			kept = out(reg) sent[0], vector = out(reg) sent[1],
+			inlateout("rax") 200u64 => _, in("rdi") gettid(), in("rsi") 10,
+			out("rdx") _, out("rcx") _, out("r11") _, out("xmm1") _,
+		);
+		// The store faults on the guard page, and runs again once the handler opens it.
+		std::arch::asm!(
+			"mov rdi, 0x1234", "movq xmm2, rdi", "mov byte ptr [rsi], 7", "mov {kept}, rdi", "movq {vector}, xmm2",
+			in("rsi") guard, kept = out(reg) stored[0], vector = out(reg) stored[1],
+			out("rdi") _, out("xmm2") _,
+		);
+		assert_eq!(guard.read_volatile(), 7);
+		// A faulting REP hasn't emitted its operand trace yet. Roll back only the words
+		// already written, then count the copy once the handler opens the page.
+		assert_eq!(mprotect(guard, 4096, 0), 0);
+		std::arch::asm!(
+			"rep movsb",
+			inout("rdi") guard => _, inout("rsi") sent.as_ptr() => _, inout("rcx") 8usize => _,
+		);
+		assert_eq!(guard.cast::<u64>().read_volatile(), 0x5157);
+		assert_eq!(munmap(guard, 4096), 0);
+		signal(10, 0);
+		signal(11, 0);
+	}
+	assert_eq!((sent, stored), ([0x5157; 2], [0x1234; 2]));
+	assert_eq!(HANDLED.swap(0, Relaxed), 3);
+}
+
+#[expect(unconditional_recursion)]
+fn recurse(depth: u64) -> u64 {
+	let frame = black_box([depth; 64]);
+	frame[0] + recurse(depth + 1)
+}
+
+/// Overflows a small thread stack onto its guard page, which std's handler reports on its
+/// alternate stack before it aborts.
+#[swole::bench]
+fn overflow() -> u64 {
+	std::thread::Builder::new().stack_size(64 << 10).spawn(|| recurse(0)).unwrap().join().unwrap()
+}
+
+struct Worker {
+	send: std::sync::mpsc::Sender<u64>,
+	recv: std::sync::mpsc::Receiver<u64>,
+}
+
+fn worker() -> Worker {
+	let (send, work) = std::sync::mpsc::channel::<u64>();
+	let (done, recv) = std::sync::mpsc::channel();
+	std::thread::spawn(move || {
+		for n in work {
+			done.send((0..n).map(black_box).sum()).unwrap();
+		}
+	});
+	Worker { send, recv }
+}
+
+#[swole::bench(setup = worker)]
+fn handed(worker: &Worker) -> u64 {
+	worker.send.send(10_000).unwrap();
+	worker.recv.recv().unwrap()
+}
+
 #[swole::bench]
 fn file() -> bool {
 	std::path::Path::new("fixture.bin").exists()
@@ -3643,10 +3766,23 @@ fn main() { swole::main(); }
 		"absolute_sleep",
 		"jit_code",
 		"cache_geometry",
+		"signals",
 	] {
 		let (err, row) = run(name, true, true, "abc");
-		assert!(row.is_some(), "{err}");
+		let row = row.unwrap_or_else(|| panic!("{err}"));
+		assert_eq!(row["threaded"], false, "{row}");
 	}
+	// Another thread's work counts, as under Valgrind, and labels the count threaded.
+	for name in ["spawn", "handed"] {
+		let (err, row) = run(name, true, true, "abc");
+		let row = row.unwrap_or_else(|| panic!("{err}"));
+		assert_eq!(row["threaded"], true, "{row}");
+	}
+	let (_, handed) = run("handed", true, true, "abc");
+	assert!(
+		handed.unwrap()["head"]["instructions"]["value"].as_f64().unwrap() > 10_000.0,
+		"the worker's loop counts"
+	);
 	// A REP instruction counts an instruction and its accesses per iteration it ran (an empty one
 	// counts its instruction alone), backward as forward, and an early exit stops the count.
 	let counts = |name: &str| {
@@ -3670,12 +3806,143 @@ fn main() { swole::main(); }
 		("file", "its measured call called"),
 		("executable_path", "its measured call called readlink on /proc/self/exe"),
 		("writable_code", "writable and executable guest memory is unsupported"),
-		("spawn", "unsupported thread or process creation"),
-		("exec", "unsupported execve"),
+		("overflow", "has overflowed its stack"),
+		("overflow", "SwoleSim's guest died of signal 6"),
+		// Its first, unmeasured call replaces the harness with /bin/true.
+		(
+			"exec",
+			"SwoleSim should measure a/benches/e.rs::exec alone, but measured []",
+		),
 	] {
 		let (err, row) = run(name, true, true, "abc");
 		assert!(row.is_none() && err.contains(expected), "{err}");
 	}
+}
+
+/// SwoleSim counts what every guest thread runs while a benchmark counts, as Valgrind does, and
+/// labels such a count threaded.
+#[test]
+fn swolesim_counts_other_threads_and_labels_them() {
+	let dir = scratch("swolesim-threads");
+	let file = "crates/swole/benches/fixture.rs::";
+	let list = dir.join("threaded");
+	std::fs::write(&list, THREADED.map(|name| format!("{file}{name}\n")).concat()).unwrap();
+	let report = dir.join("report.json");
+	let out = target(
+		"fixture",
+		&[
+			"sim",
+			"--benchmarks",
+			list.to_str().unwrap(),
+			"--report",
+			report.to_str().unwrap(),
+		],
+	)
+	.env("SWOLE_SIM_BACKEND", "swolesim")
+	.output()
+	.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+	for name in THREADED {
+		let row = &report["benchmarks"][format!("{file}{name}")];
+		assert_eq!(row["threaded"], true, "{name}: {row}");
+		let count = row["head"]["instructions"]["value"].as_f64().unwrap();
+		// Each spins 100,000 times or 10,000 on its other thread, about four instructions a spin.
+		let spins = if name == "spawned[10000]" { 10_000.0 } else { 100_000.0 };
+		assert!(count > 4.0 * spins, "{name}: {count}");
+	}
+}
+
+#[test]
+fn swolesim_keeps_a_new_thread_alive_when_main_exits() {
+	let dir = scratch("swolesim-main-exit");
+	let out = command(&dir, "exit-main", "", &[])
+		.env("SWOLE_SIM_BACKEND", "swolesim")
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn swolesim_follows_posix_spawn() {
+	let dir = scratch("swolesim-spawn");
+	let program = format!("{} && {}", program("spawn-command", ""), program("done=1", ""));
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["sim", "--program", &program])
+		.current_dir(&dir)
+		.env("SWOLE_SIM_BACKEND", "swolesim")
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn swolesim_refuses_nonterminal_ioctls() {
+	let dir = scratch("swolesim-nonblocking");
+	let out = command(&dir, "nonblocking", "", &[])
+		.env("SWOLE_SIM_BACKEND", "swolesim")
+		.output()
+		.unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(
+		!out.status.success() && err.contains("unsupported ioctl request 0x5421"),
+		"{err}"
+	);
+}
+
+/// A program's shell forks and execs `env`, which execs one process, then execs a shell in its
+/// own place, which execs another: SwoleSim follows each, counting what every image measured, the same each run.
+/// A child's signal to its parent reaches the parent's handler, which names the last.
+#[test]
+fn swolesim_follows_every_process_a_program_starts() {
+	let dir = scratch("swolesim-program");
+	let me = std::env::current_exe().unwrap();
+	let me = me.to_str().unwrap().replace('\'', r"'\''");
+	let program = format!(
+		"b=missed; trap b=trapped USR1; sh -c 'kill -USR1 $PPID'; env {FIXTURE}=a=1000 '{me}'; \
+		 {FIXTURE}=$b=2000 exec sh -c 'exec \"$0\"' '{me}'"
+	);
+	let run = || {
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(["sim", "--report", "report.json", "--program", &program])
+			.current_dir(&dir)
+			.env("SWOLE_SIM_BACKEND", "swolesim")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.output()
+			.unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let report: serde_json::Value =
+			serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+		["a", "trapped"].map(|name| {
+			let row = &report["benchmarks"][name];
+			assert_eq!(row["threaded"], false, "{row}");
+			row["head"]["instructions"]["value"].as_f64().unwrap()
+		})
+	};
+	let [a, b] = run();
+	// The loop dominates each count, so twice the iterations is near twice the count.
+	assert!((1.9..2.1).contains(&(b / a)), "{a} {b}");
+	assert_eq!(run(), [a, b]);
+}
+
+/// A process SwoleSim cannot run fails the run, though the program's shell carries on past it
+/// to one that measures.
+#[test]
+fn swolesim_fails_a_program_whose_process_it_cannot_run() {
+	let dir = scratch("swolesim-program-failed");
+	let me = std::env::current_exe().unwrap();
+	let me = me.to_str().unwrap().replace('\'', r"'\''");
+	let program = format!("sh -c 'kill -STOP $$'; {FIXTURE}=a=1000 '{me}'");
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["sim", "--program", &program])
+		.current_dir(&dir)
+		.env("SWOLE_SIM_BACKEND", "swolesim")
+		.env_remove("GITHUB_STEP_SUMMARY")
+		.output()
+		.unwrap();
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success(), "{stderr}");
+	assert!(stderr.contains("unsupported guest stop by signal 19"), "{stderr}");
 }
 
 #[test]

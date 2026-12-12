@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use object::{Object, ObjectSymbol};
 
-use super::trace::{self, Access, Event, Record, Rw};
+use super::trace::{self, Access, Event, Record};
 use super::{jit, state};
 
 #[derive(Clone, Copy, Debug)]
@@ -18,9 +18,10 @@ pub enum EnvCall {
 	Change,
 }
 
-struct Lookup {
+/// An environment lookup in flight, which one guest thread made.
+pub struct Lookup {
 	target: u64,
-	rsp: u64,
+	pub rsp: u64,
 	call: EnvCall,
 	name: Vec<u8>,
 }
@@ -36,7 +37,8 @@ pub struct Observations {
 	launch: Vec<(Vec<u8>, String)>,
 	environ: std::ops::Range<u64>,
 	interpreter: std::ops::Range<u64>,
-	lookup: Option<Lookup>,
+	/// The running guest thread's lookup in flight.
+	pub lookup: Option<Lookup>,
 	lines: Vec<String>,
 	seen: BTreeSet<String>,
 }
@@ -192,7 +194,7 @@ impl Observations {
 		let call = match call {
 			EnvCall::Getenv => "getenv",
 			EnvCall::SecureGetenv => "secure_getenv",
-			EnvCall::Change => unreachable!("environment mutation fails on entry"),
+			EnvCall::Change => unreachable!("an environment change looks nothing up"),
 		};
 		self.record(format!(
 			"setup {call} {} 0 {} {}",
@@ -203,10 +205,13 @@ impl Observations {
 	}
 
 	pub fn enter(&mut self, call: EnvCall, gpr: &[u64; 16], measured: bool) -> Option<u64> {
-		assert!(
-			!matches!(call, EnvCall::Change),
-			"unsupported guest environment mutation"
-		);
+		if matches!(call, EnvCall::Change) {
+			assert!(!measured, "its measured call changed the environment");
+			// What the guest then reads of its environment may come from a variable the launch
+			// passed but no lookup named, so every variable becomes an input.
+			self.enumerated = true;
+			return None;
+		}
 		if self.lookup.is_some() {
 			return None;
 		}
@@ -259,9 +264,9 @@ impl Observations {
 			skip: bool,
 		}
 		impl Check<'_> {
-			fn span(&mut self, span: std::ops::Range<u64>, rw: Rw) {
+			fn span(&mut self, span: std::ops::Range<u64>) {
 				if !self.skip {
-					self.obs.access(span, rw == Rw::Write, self.measured);
+					self.obs.access(span, self.measured);
 				}
 			}
 		}
@@ -270,7 +275,7 @@ impl Observations {
 				self.skip = self.obs.interpreter.contains(&self.infos[block as usize].addr);
 			}
 			fn access(&mut self, _: u32, a: Access) {
-				self.span(a.addr..a.addr.saturating_add(a.size), a.rw);
+				self.span(a.addr..a.addr.saturating_add(a.size));
 			}
 			fn cond(&mut self, _: u32, _: bool) {}
 			fn indirect(&mut self, _: u32, _: u64) {}
@@ -284,13 +289,13 @@ impl Observations {
 					} => {
 						if count > 0 {
 							for op in std::iter::once(first).chain(second) {
-								self.span(op.span(count), op.rw);
+								self.span(op.span(count));
 							}
 						}
 					}
 					Record::Gather { size, addrs, active } => {
 						for &addr in &addrs[..active] {
-							self.span(addr..addr.saturating_add(size), Rw::Read);
+							self.span(addr..addr.saturating_add(size));
 						}
 					}
 				}
@@ -305,20 +310,18 @@ impl Observations {
 		trace::walk(trace, events, infos, &mut v);
 	}
 
-	fn access(&mut self, span: std::ops::Range<u64>, write: bool, measured: bool) {
+	fn access(&mut self, span: std::ops::Range<u64>, measured: bool) {
 		let (addr, end) = (span.start, span.end);
 		if addr >= end {
 			return;
 		}
 		if addr < self.environ.end && end > self.environ.start {
-			assert!(!write, "unsupported guest environment mutation");
 			assert!(!measured, "its measured call read the environment array");
 			self.enumerated = true;
 		}
 		let start = addr.saturating_sub(state::ENV) / state::ENV_STRIDE;
 		let end = end.saturating_sub(state::ENV).div_ceil(state::ENV_STRIDE);
 		if start < end && start < self.launch.len() as u64 {
-			assert!(!write, "unsupported guest environment mutation");
 			for i in start as usize..(end as usize).min(self.launch.len()) {
 				let (name, hash) = self.launch[i].clone();
 				self.env(measured, EnvCall::Getenv, &name, Some(&hash));
@@ -335,6 +338,11 @@ impl Observations {
 			field(path.as_os_str().as_bytes()),
 			field(detail)
 		))
+	}
+
+	/// Notes a process start, as swole's preload does, which no reuse replays.
+	pub fn started(&mut self, call: &str) {
+		self.record(format!("setup {call} 0 0 / "));
 	}
 
 	pub fn open(&mut self, measured: bool, call: &str, result: i64, flags: i32, path: &Path) {

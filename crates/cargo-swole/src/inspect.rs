@@ -274,8 +274,10 @@ fn measure(simulator: Simulator, dir: &Path, cargo: &[String], query: Name) -> R
 		}
 		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 		Simulator::SwoleSim => {
-			let (found, costs, detail) =
-				crate::swolesim::measure(&job, &run, crate::sim_cpu()?, &crate::swolesim::cpu(), true)?;
+			let [(found, costs, detail)] =
+				crate::swolesim::measure(&job, &run, crate::sim_cpu()?, &crate::swolesim::cpu(), true)?
+					.try_into()
+					.map_err(|_| "expected one benchmark for inspect")?;
 			Profiled {
 				benchmark: Benchmark {
 					costs,

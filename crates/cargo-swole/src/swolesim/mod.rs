@@ -6,9 +6,12 @@ mod jit;
 mod loader;
 mod mem;
 mod observe;
+mod process;
+mod signal;
 mod sim;
 mod state;
 mod symbols;
+mod thread;
 mod trace;
 
 use std::collections::BTreeSet;
@@ -248,18 +251,38 @@ fn xcr0() -> u64 {
 	}
 }
 
+/// The executable this worker runs, which a failure names.
+static IMAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// Where this image's failure is recorded, so a program's shell that carries on past the failed
+/// process still fails the run.
+static FAILED: std::sync::OnceLock<Failed> = std::sync::OnceLock::new();
+
+struct Failed {
+	reports: PathBuf,
+	image: u32,
+}
+
+impl Failed {
+	/// The file this image, in the calling process, records its failure in.
+	fn path(&self) -> PathBuf {
+		// SAFETY: getpid has no preconditions.
+		self.reports
+			.join(format!("{}-{}.failed", unsafe { libc::getpid() }, self.image))
+	}
+}
+
 #[derive(Serialize, Deserialize)]
 struct Request {
-	/// Full argv, starting with the guest executable.
+	/// The guest executable.
+	program: Vec<u8>,
+	/// Its full argv.
 	args: Vec<Vec<u8>>,
 	env: Vec<Vec<u8>>,
-	result: Option<PathBuf>,
-	cpu: String,
-	/// Whether to cost each instruction too, for `swole inspect`.
-	detail: bool,
+	launch: process::Launch,
 }
 
 #[derive(Deserialize, Serialize)]
+#[cfg_attr(test, derive(Default))]
 struct Report {
 	dumps: Vec<Dump>,
 	trace: String,
@@ -277,10 +300,13 @@ type Name = (String, String);
 type Instr = (u64, String, u64, [u64; 13]);
 
 #[derive(Deserialize, Serialize)]
+#[cfg_attr(test, derive(Default))]
 struct Dump {
 	name: String,
 	costs: [u64; 13],
 	heap: heap::Counts,
+	/// Whether another guest thread ran while it counted.
+	threaded: bool,
 	functions: Vec<(Name, [u64; 13])>,
 	/// Each (callee, caller)'s outermost calls: how many, and their inclusive costs.
 	calls: Vec<(Name, Name, u64, [u64; 13])>,
@@ -290,13 +316,14 @@ struct Dump {
 	detail: Vec<(Name, Vec<Instr>)>,
 }
 
-fn launch(command: &Command, result: Option<&Path>, cpu: &str, detail: bool) -> Result<(Command, Request), String> {
+fn launch(command: &Command, reports: Option<&Path>, cpu: &str, detail: bool) -> Result<(Command, Request), String> {
 	let mut worker = Command::new(crate::perf::helper()?);
 	worker.arg(WORKER).env_clear().stdin(Stdio::piped());
 	if let Some(cwd) = command.get_current_dir() {
 		worker.current_dir(cwd);
 	}
-	let args = std::iter::once(command.get_program())
+	let program = command.get_program();
+	let args = std::iter::once(program)
 		.chain(command.get_args())
 		.map(|arg| arg.as_bytes().to_vec())
 		.collect();
@@ -304,14 +331,17 @@ fn launch(command: &Command, result: Option<&Path>, cpu: &str, detail: bool) -> 
 		.iter()
 		.map(|(key, value)| [key.as_bytes(), b"=", value.as_bytes()].concat())
 		.collect();
+	// The launch's temporary library path aliases, beside the staged executable.
+	let aliases = reports
+		.and_then(|_| Path::new(program).parent())
+		.map(|dir| dir.join(".lib"));
 	Ok((
 		worker,
 		Request {
+			program: program.as_bytes().to_vec(),
 			args,
 			env,
-			result: result.map(Path::to_owned),
-			cpu: cpu.to_owned(),
-			detail,
+			launch: process::Launch::new(reports.map(Path::to_owned), aliases, cpu.to_owned(), detail),
 		},
 	))
 }
@@ -367,20 +397,34 @@ pub(crate) fn worker() -> Result<(), String> {
 		));
 	}
 	std::panic::set_hook(Box::new(|err| {
-		eprintln!("swole: SwoleSim {err}");
+		// A program's processes can run any image: name the one that failed.
+		let message = match IMAGE.get() {
+			Some(image) => format!("SwoleSim running {image} {err}"),
+			None => format!("SwoleSim {err}"),
+		};
+		eprintln!("swole: {message}");
+		if let Some(failed) = FAILED.get() {
+			let _ = std::fs::write(failed.path(), &message);
+		}
 		// SAFETY: an error in translated code must never unwind across the context switch.
 		unsafe { libc::_exit(125) };
 	}));
-	let mut packet = Vec::new();
-	std::io::stdin()
-		.read_to_end(&mut packet)
-		.map_err(|e| format!("cannot read guest launch: {e}"))?;
+	// The runner's launch comes on stdin, an `execve`'s in the descriptor it names.
+	let packet = match std::env::args_os().nth(2) {
+		Some(fd) => process::passed(&fd)?,
+		None => {
+			let mut packet = Vec::new();
+			std::io::stdin()
+				.read_to_end(&mut packet)
+				.map_err(|e| format!("cannot read guest launch: {e}"))?;
+			packet
+		}
+	};
 	let Request {
+		program,
 		args,
 		env,
-		result,
-		cpu,
-		detail,
+		mut launch,
 	} = serde_json::from_slice(&packet).map_err(|e| format!("cannot decode guest launch: {e}"))?;
 	let strings = |items: Vec<Vec<u8>>| {
 		items
@@ -391,32 +435,43 @@ pub(crate) fn worker() -> Result<(), String> {
 	};
 	let argv = strings(args)?;
 	let envp = strings(env)?;
-	let program = argv
-		.first()
-		.ok_or("SwoleSim requires a guest executable")?
-		.to_str()
-		.map_err(|_| "SwoleSim requires a UTF-8 guest executable path")?;
+	let program = String::from_utf8(program).map_err(|_| "SwoleSim requires a UTF-8 guest executable path")?;
+	let _ = IMAGE.set(program.clone());
+	if let Some(reports) = &launch.reports {
+		let _ = FAILED.set(Failed {
+			reports: reports.clone(),
+			image: launch.image,
+		});
+	}
 
-	let _scratch = state::install()?;
+	let scratch = state::install()?;
+	let altstack = signal::install();
 	let code = mem::code()?;
 	let cpuid = cpuid();
-	if cpu_description(&cpuid) != cpu {
+	if cpu_description(&cpuid) != launch.cpu {
 		return Err("SwoleSim worker's pinned CPU differs from the fingerprint".to_owned());
 	}
 	let aux = loader::Auxv {
 		hwcap: u64::from(cpuid.get(1, 0)[3]),
 		minsigstksz: u64::from(cpuid.get(0xd, 0)[1]) + 1024,
 	};
-	let aliases = result
-		.as_ref()
-		.and_then(|_| Path::new(program).parent())
-		.map(|dir| dir.join(".lib"));
-	let mut d = Dbt::new(cpuid, result, code.as_ptr() as u64);
-	if detail {
+	launch.ignored |= signal::host_ignored();
+	let exec = launch.image > 0;
+	let aliases = launch.aliases.clone();
+	let sigmask = launch.sigmask;
+	let ignored = launch.ignored;
+	let mut d = Dbt::new(cpuid, launch, code.as_ptr() as u64);
+	if d.launch.detail {
 		d.sim.detail = Some(Default::default());
 	}
-	let loaded = loader::load(program, &argv, &envp, aux, &mut d.mem);
+	signal::ignore(&mut d, ignored);
+	let loaded = loader::load(&program, &argv, &envp, aux, &mut d.mem);
 	d.observe = observe::Observations::new(&envp, &loaded, aliases);
+	if exec {
+		// The runner's own launch is the build's; an image a guest exec'd is the host's.
+		let exe = Path::new(&loaded.exe);
+		d.observe.library(exe, exe);
+	}
 	d.exe = loaded.exe;
 	d.dynamic = loaded.interpreter_path.is_some();
 	if let Some(path) = loaded.interpreter_path {
@@ -436,17 +491,71 @@ pub(crate) fn worker() -> Result<(), String> {
 	s.gpr[state::reg::RSP] = loaded.sp;
 	s.rflags = 0x202;
 	s.enter = state::swolesim_enter as *const () as u64;
-	s.next = d.code_for(loaded.entry, 0);
+	s.tid = d.vpid();
+	s.sigmask = sigmask;
+	s.altstack = [0, libc::SS_DISABLE as u64, 0];
+	d.next_tid = d.vpid() + 1;
+	d.threads.insert(s.tid, thread::Thread::new(s, 0));
 	Dbt::reset_trace(s);
-	s.dbt = Box::into_raw(Box::new(d));
-	// SAFETY: the guest's initial context and code cache are live until the child exits.
-	unsafe { state::swolesim_start() }
+	thread::acquire();
+	d.unpark(s);
+	let dbt = Box::into_raw(Box::new(d));
+	s.dbt = dbt;
+	// SAFETY: the lock is held, and the dispatcher was just installed.
+	let _ = unsafe { &mut *dbt }.go(s, loaded.entry);
+	// SAFETY: the guest's initial context and code cache are live until the process exits, which
+	// its last guest thread's exit does: this thread parks once its own guest thread ends.
+	unsafe { state::swolesim_run() };
+	drop((scratch, altstack, code));
+	unreachable!("the first guest thread's host thread outlives it")
 }
 
-/// Run the guest for one job and parse its single-pass result.
-pub(crate) fn count(job: &crate::Job, dir: &Path, cpu: usize, policy: &str) -> crate::Measured {
-	measure(job, dir, cpu, policy, false).map(|(found, ..)| vec![found])
+/// Each report the images of a job's processes wrote to `dir`, in file name order.
+fn reports(dir: &Path) -> Result<Vec<Report>, String> {
+	let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+		.map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+		.map(|entry| entry.map(|entry| entry.path()))
+		.collect::<Result<_, _>>()
+		.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+	paths.sort();
+	// A failed image's own error comes first: what the others measured is incomplete without it.
+	if let Some(failed) = paths
+		.iter()
+		.find(|path| path.extension().is_some_and(|ext| ext == "failed"))
+	{
+		return Err(std::fs::read_to_string(failed).map_err(|e| format!("cannot read {}: {e}", failed.display()))?);
+	}
+	paths
+		.iter()
+		.map(|path| {
+			let file = std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+			serde_json::from_reader(std::io::BufReader::new(file))
+				.map_err(|e| format!("cannot read {}: {e}", path.display()))
+		})
+		.collect()
 }
+
+/// Only measuring images share the job's fingerprint. A wrapper can use another libc.
+fn measured_libc(images: &[Report]) -> Result<Option<String>, String> {
+	let measured = images
+		.iter()
+		.filter_map(|image| Some((image.dumps.first()?.name.as_str(), Some(image.libc.as_str()))));
+	crate::fingerprint::require_single_libc(measured, true)?
+		.as_deref()
+		.map(crate::fingerprint::validate_libc_record)
+		.transpose()
+}
+
+/// Run the guest for one job, following every process it starts, and parse the single-pass
+/// result each image wrote.
+pub(crate) fn count(job: &crate::Job, dir: &Path, cpu: usize, policy: &str) -> crate::Measured {
+	Ok(measure(job, dir, cpu, policy, false)?
+		.into_iter()
+		.map(|(found, ..)| found)
+		.collect())
+}
+
+type Measurement = (crate::Found, crate::callgrind::Costs, crate::callgrind::Detail);
 
 /// Run the guest for one job, costing each instruction when `detail`, and parse its result: what
 /// it found, its costs, and that detail.
@@ -456,147 +565,175 @@ pub(crate) fn measure(
 	cpu: usize,
 	policy: &str,
 	detail: bool,
-) -> Result<(crate::Found, crate::callgrind::Costs, crate::callgrind::Detail), String> {
-	let result = dir.join("counts.jsonl");
-	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+) -> Result<Vec<Measurement>, String> {
+	let label = &job.label;
+	let results = dir.join("swolesim");
+	std::fs::create_dir_all(&results).map_err(|e| format!("cannot create {}: {e}", results.display()))?;
 	let mut command = job.command();
 	let layout = launch_layout(crate::launched(&command).keys().map(|name| name.as_os_str()));
 	command.env_remove("SWOLE_SIM_BACKEND").env(crate::ONE_CPU, "1");
 	let launch = crate::Launch::new(&command, &job.owned, &[])?;
 	let command = launch.command(&command);
-	let output = run(&command, Some(&result), cpu, policy, detail).map_err(|e| format!("{}: {e}", job.label))?;
+	let output = run(&command, Some(&results), cpu, policy, detail).map_err(|e| format!("{label}: {e}"))?;
 	std::fs::write(dir.join("stdout"), &output.stdout).map_err(|e| e.to_string())?;
 	std::fs::write(dir.join("stderr"), &output.stderr).map_err(|e| e.to_string())?;
 	let stdout = String::from_utf8_lossy(&output.stdout);
-	let Report {
-		dumps,
-		trace,
-		libraries,
-		enumerated,
-		mut metadata,
-		allocator_reaches,
-		libc,
-	} = serde_json::from_reader(std::fs::File::open(&result).map_err(|e| e.to_string())?)
-		.map_err(|e| format!("cannot read {}: {e}", result.display()))?;
-	let [dump] = dumps.as_slice() else {
-		return Err(format!(
-			"{}: SwoleSim expected one benchmark dump, got {}",
-			job.label,
-			dumps.len()
-		));
-	};
-	if job.expect.as_deref() != Some(dump.name.as_str()) || dump.costs[0] == 0 {
-		return Err(format!(
-			"{}: SwoleSim measured nothing or measured the wrong benchmark {:?}",
-			job.label, dump.name
-		));
-	}
-	let costs = crate::callgrind::Costs(dump.costs);
-	let mut details = costs.measures();
+	let images = reports(&results).map_err(|e| format!("{label}: {e}"))?;
 	let mut recorded = crate::recorded::parse(&stdout)?;
-	details.extend(recorded.remove(&dump.name).unwrap_or_default());
-	crate::recorded::distinct(&dump.name, &details)?;
-	if let Some(name) = recorded.keys().next() {
-		return Err(format!("{} recorded counts for unmeasured {name}", job.label));
-	}
-	let allocs = if !job.watched() {
-		None
-	} else if !allocator_reaches.ok_or_else(|| format!("{}: harness did not probe its global allocator", job.label))? {
-		eprintln!(
-			"swole: {}'s global allocator never reaches SwoleSim's libc hooks",
-			job.label
-		);
-		Some(crate::heap::Allocs::Bypassed)
-	} else {
-		let setup = dump
-			.heap
-			.setup
-			.ok_or_else(|| format!("{}: harness did not bracket its setup for SwoleSim", job.label))?;
-		let measures = crate::heap::MEASURES
-			.iter()
-			.zip([
-				dump.heap.allocs as f64,
-				dump.heap.bytes as f64,
-				dump.heap.peak as f64,
-				dump.heap.retained as f64,
-				setup as f64,
-			])
-			.map(|(&(name, unit), value)| crate::Measure::new(name, value, unit))
-			.collect();
-		Some(crate::heap::Allocs::Counted { measures })
-	};
-	let function = |(object, name): &Name| crate::callgrind::Function {
-		name: name.clone(),
-		object: object.clone(),
-	};
-	let functions = dump
-		.functions
-		.iter()
-		.map(|(name, costs)| (function(name), crate::callgrind::Costs(*costs)))
-		.collect();
-	let mut callers = crate::callgrind::Callers::new();
-	for (callee, caller, count, costs) in &dump.calls {
-		callers.entry(function(callee)).or_default().insert(
-			function(caller),
-			crate::callgrind::Call {
-				count: *count,
-				costs: crate::callgrind::Costs(*costs),
-			},
-		);
-	}
-	let stacks = dump
-		.stacks
-		.iter()
-		.map(|(stack, count)| {
-			let frames = stack
-				.iter()
-				.map(|(object, name)| crate::sites::Frame::new(name, object))
-				.collect();
-			(frames, *count)
-		})
-		.collect();
-	let detail = instructions(&dump.detail, &costs).map_err(|e| format!("{}: {e}", job.label))?;
-	let libc = Some(crate::fingerprint::validate_libc_record(&libc)?);
-	metadata.insert(layout);
+	let declared = crate::metrics::Throughput::declared(&stdout)?;
+	let self_timed = crate::perf::self_timed(&stdout);
 	let mut inputs = crate::inputs::Trace {
-		processes: 1,
-		libraries,
-		metadata,
+		window: true,
 		..Default::default()
 	};
-	inputs.parse(&trace)?;
-	inputs.linked_library_path(launch.library_path_read().as_ref());
-	if enumerated {
-		// The ordered set of names and values can affect an array scan even when it
-		// only tests pointers. Use the command before its temporary path aliases.
-		let mut hash = blake3::Hasher::new();
-		for (name, value) in crate::launched(&job.command) {
-			hash.update(name.as_encoded_bytes());
-			hash.update(b"\0");
-			hash.update(value.as_encoded_bytes());
-			hash.update(b"\0");
+	let libc = measured_libc(&images).map_err(|e| format!("{label}: {e}"))?;
+	let mut measured = Vec::new();
+	let processes = images.len();
+	for image in images {
+		let Report {
+			dumps,
+			trace,
+			libraries,
+			enumerated,
+			metadata,
+			allocator_reaches,
+			libc: _,
+		} = image;
+		let mut one = crate::inputs::Trace {
+			processes: 1,
+			libraries,
+			metadata,
+			..Default::default()
+		};
+		one.parse(&trace)?;
+		if enumerated {
+			// The ordered set of names and values can affect an array scan even when it
+			// only tests pointers. Use the command before its temporary path aliases.
+			let mut hash = blake3::Hasher::new();
+			for (name, value) in crate::launched(&job.command) {
+				hash.update(name.as_encoded_bytes());
+				hash.update(b"\0");
+				hash.update(value.as_encoded_bytes());
+				hash.update(b"\0");
+			}
+			one.environment_arrays.insert(hash.finalize().to_hex().to_string());
 		}
-		inputs.environment_arrays.insert(hash.finalize().to_hex().to_string());
+		// Only an image that measured says when it measured, and supplies the values its count
+		// started from.
+		if dumps.is_empty() {
+			one.first.clear();
+			one.window = true;
+		}
+		inputs.extend(&one);
+		for dump in dumps {
+			if dump.costs[0] == 0 {
+				return Err(format!("{label}: SwoleSim measured nothing for {:?}", dump.name));
+			}
+			let costs = crate::callgrind::Costs(dump.costs);
+			let mut details = costs.measures();
+			details.extend(recorded.remove(&dump.name).unwrap_or_default());
+			crate::recorded::distinct(&dump.name, &details)?;
+			let allocs = if !job.watched() {
+				None
+			} else if !allocator_reaches
+				.ok_or_else(|| format!("{label}: harness did not probe its global allocator"))?
+			{
+				eprintln!("swole: {label}'s global allocator never reaches SwoleSim's libc hooks");
+				Some(crate::heap::Allocs::Bypassed)
+			} else {
+				let setup = dump
+					.heap
+					.setup
+					.ok_or_else(|| format!("{label}: harness did not bracket its setup for SwoleSim"))?;
+				let measures = crate::heap::MEASURES
+					.iter()
+					.zip([
+						dump.heap.allocs as f64,
+						dump.heap.bytes as f64,
+						dump.heap.peak as f64,
+						dump.heap.retained as f64,
+						setup as f64,
+					])
+					.map(|(&(name, unit), value)| crate::Measure::new(name, value, unit))
+					.collect();
+				Some(crate::heap::Allocs::Counted { measures })
+			};
+			let function = |(object, name): &Name| crate::callgrind::Function {
+				name: name.clone(),
+				object: object.clone(),
+			};
+			let functions = dump
+				.functions
+				.iter()
+				.map(|(name, costs)| (function(name), crate::callgrind::Costs(*costs)))
+				.collect();
+			let mut callers = crate::callgrind::Callers::new();
+			for (callee, caller, count, costs) in &dump.calls {
+				callers.entry(function(callee)).or_default().insert(
+					function(caller),
+					crate::callgrind::Call {
+						count: *count,
+						costs: crate::callgrind::Costs(*costs),
+					},
+				);
+			}
+			let stacks = dump
+				.stacks
+				.iter()
+				.map(|(stack, count)| {
+					let frames = stack
+						.iter()
+						.map(|(object, name)| crate::sites::Frame::new(name, object))
+						.collect();
+					(frames, *count)
+				})
+				.collect();
+			let detail = instructions(&dump.detail, &costs).map_err(|e| format!("{}: {e}", job.label))?;
+			measured.push((
+				crate::Found {
+					self_timed: self_timed.contains(&dump.name),
+					throughput: declared.get(&dump.name).copied(),
+					name: dump.name,
+					count: costs.ir(),
+					threaded: dump.threaded,
+					libc: libc.clone(),
+					details,
+					allocs,
+					heap_input_error: None,
+					functions,
+					callers,
+					stacks,
+					inputs: Default::default(),
+				},
+				costs,
+				detail,
+			));
+		}
 	}
-	Ok((
-		crate::Found {
-			name: dump.name.clone(),
-			count: costs.ir(),
-			threaded: false,
-			self_timed: crate::perf::self_timed(&stdout).contains(&dump.name),
-			libc,
-			details,
-			throughput: crate::metrics::Throughput::declared(&stdout)?.get(&dump.name).copied(),
-			allocs,
-			heap_input_error: None,
-			functions,
-			callers,
-			stacks,
-			inputs,
+	match &job.expect {
+		Some(name) => match measured.as_slice() {
+			[(only, ..)] if only.name == *name => {}
+			_ => {
+				let found: Vec<&str> = measured.iter().map(|(found, ..)| found.name.as_str()).collect();
+				return Err(format!(
+					"{label}: SwoleSim should measure {name} alone, but measured [{}]",
+					found.join(", ")
+				));
+			}
 		},
-		costs,
-		detail,
-	))
+		None if measured.is_empty() => return Err(format!("{label} measured no benchmark")),
+		None => {}
+	}
+	if let Some(name) = recorded.keys().next() {
+		return Err(format!("{label} recorded counts for unmeasured {name}"));
+	}
+	inputs.processes = processes;
+	inputs.metadata.insert(layout);
+	inputs.linked_library_path(launch.library_path_read().as_ref());
+	for (found, ..) in &mut measured {
+		found.inputs = inputs.clone();
+	}
+	Ok(measured)
 }
 
 /// The [`crate::callgrind::Detail`] of a dump's instructions, which must add up to its `total`.
