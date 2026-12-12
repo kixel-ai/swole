@@ -52,7 +52,7 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 	}
 	disassembler()?;
 	let simulator = Simulator::select()?;
-	if let Simulator::Valgrind = simulator {
+	if matches!(simulator, Simulator::Valgrind) {
 		crate::valgrind_version()?;
 		crate::fits(
 			&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?,
