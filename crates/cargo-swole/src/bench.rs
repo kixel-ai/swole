@@ -117,8 +117,6 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		LAUNCH,
 	)?;
 	let perf = native.host.perf.as_ref().ok();
-	// Whether the counters count the kernel too, when there are counters, for the note on threads.
-	let kernel = perf.map(|perf| perf.kernel);
 	// Both timed and counting passes run under the preload built to count threads alone when perf
 	// is available, which detects even short-lived workers spawned and joined inside a timed sample
 	// or counter pass while keeping the host's clock and randomness untouched.
@@ -532,19 +530,11 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let environment_changed = base_host != head_host;
 	let (rendered, order) = table(&times, paired, &details, environment_changed);
 	print!("{rendered}");
-	if let Some(kernel) = kernel.filter(|_| !every.is_empty()) {
+	if !every.is_empty() {
 		let names: Vec<&str> = every.iter().map(String::as_str).collect();
-		// The kernel's work to start and stop counting stays in an inherited count, which no
-		// read in user space keeps out, and a floor would take other threads' work with it.
-		let kernel = if kernel {
-			" Each :k count of theirs also holds the kernel's own work to start and stop counting, some 10,000 to \
-			 20,000 instructions a call, and more with each thread alive."
-		} else {
-			""
-		};
 		println!(
 			"\nOther threads ran beside {}, so bench counted every thread with counters each inherits, each counter the median of \
-			 {SAMPLES} counts, with their least and most ({}), which the scheduler moves.{kernel}",
+			 {SAMPLES} counts, with their least and most ({}), which the scheduler moves.",
 			names.join(", "),
 			metrics::SAMPLED
 		);
@@ -559,7 +549,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let findings = if paired {
 		BTreeMap::new()
 	} else {
-		findings(&times, head_details, &every)
+		findings(&times, head_details)
 	};
 	print!("{}", crate::diagnose::table(&findings, options.all_details));
 	let sha = checkout.as_ref().map(|checkout| checkout.sha.as_str());
@@ -712,31 +702,26 @@ struct Counting<'a> {
 	threaded: bool,
 }
 
-/// Counts `job`'s benchmark with each of `perf`'s passes as `how` says, its output under `dir`:
-/// with counters every thread inherits when its samples saw another thread run, or once a pass of
-/// the calling thread's counters sees one, whose work they miss. Counted by every thread, what the
-/// scheduler runs beside a call moves the count, so each pass counts [`SAMPLES`] times.
+/// Counts `job`'s benchmark with `perf`'s counters as `how` says, its output under `dir`: with
+/// counters every thread inherits when its samples saw another thread run, or once a count of the
+/// calling thread's counters sees one, whose work they miss. Counted by every thread, what the
+/// scheduler runs beside a call moves the count, so it counts [`SAMPLES`] times.
 fn count(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path) -> Result<(Counted, Option<String>), String> {
-	if !how.threaded {
-		match passes(job, &perf.passes, how, dir, false)? {
-			Passes::Measures(measures, libc) => {
-				let every_thread = false;
-				return Ok((Counted { measures, every_thread }, libc));
-			}
-			Passes::Threaded => {}
-		}
+	if !how.threaded
+		&& let Some((values, libc)) = counted(job, &perf.events, how, dir, false)?
+	{
+		let measures = perf::measures(&perf.events, &values, how.iterations);
+		let every_thread = false;
+		return Ok((Counted { measures, every_thread }, libc));
 	}
 	let mut rounds = Vec::new();
 	let mut libcs: Vec<(String, Option<String>)> = Vec::new();
 	for round in 1..=SAMPLES {
 		let label = format!("{} (every thread, count {round})", job.label);
-		match passes(job, &perf.passes, how, &dir.join(format!("threads-{round}")), true)? {
-			Passes::Measures(measures, libc) => {
-				rounds.push(measures);
-				libcs.push((label, libc));
-			}
-			Passes::Threaded => unreachable!("counters every thread inherits count a threaded call"),
-		}
+		let (values, libc) = counted(job, &perf.events, how, &dir.join(format!("threads-{round}")), true)?
+			.expect("counters every thread inherits count a threaded call");
+		rounds.push(perf::measures(&perf.events, &values, how.iterations));
+		libcs.push((label, libc));
 	}
 	let libc = crate::fingerprint::require_single_libc(
 		libcs.iter().map(|(label, libc)| (label.as_str(), libc.as_deref())),
@@ -977,17 +962,19 @@ fn profiled_nothing(label: &str, dir: &Path) -> String {
 	)
 }
 
-/// What one round of passes, with extra samples for top-down counters, found.
-enum Passes {
-	/// Each counter's share of a call, and the benchmark's libc.
-	Measures(Vec<Measure>, Option<String>),
-	/// Another thread ran beside a call, whose work counters of the calling thread miss.
-	Threaded,
-}
+/// What one count read: each counter's value, and the benchmark's libc.
+type Count = (Vec<u64>, Option<String>);
 
-/// Counts each pass in its own process under `dir`. A single-threaded count repeats only the
-/// passes needed for the top-down spread. The caller repeats inherited counts as whole rounds.
-fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_thread: bool) -> Result<Passes, String> {
+/// Counts `job`'s benchmark once with `events`, in a process of its own under `dir`: each counter's
+/// value over the harness's counted sample of `how`'s iterations, and the benchmark's libc, or
+/// none when another thread ran beside counters of the calling thread alone, which miss its work.
+fn counted(
+	job: &Job,
+	events: &[perf::Event],
+	how: Counting,
+	dir: &Path,
+	every_thread: bool,
+) -> Result<Option<Count>, String> {
 	let Counting {
 		cpus,
 		preload,
@@ -995,107 +982,73 @@ fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_threa
 		throughput,
 		..
 	} = how;
-	let mut values: Vec<Vec<_>> = Vec::with_capacity(plan.len());
-	let mut libcs: Vec<(String, Option<String>)> = Vec::new();
-	let passes = plan.iter().enumerate().flat_map(|(i, pass)| {
-		let samples = if !every_thread && pass.has_topdown() {
-			SAMPLES
-		} else {
-			1
-		};
-		(0..samples).map(move |round| (i, pass, round))
-	});
-	for (i, pass, round) in passes {
-		let dir = dir.join(format!("pass-{}", i + 1));
-		let dir = if round == 0 {
-			values.push(Vec::new());
-			dir
-		} else {
-			dir.join(format!("sample-{}", round + 1))
-		};
-		std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-		let file = |name: &str| {
-			std::fs::File::create(dir.join(name))
-				.map_err(|e| format!("cannot create {}: {e}", dir.join(name).display()))
-		};
-		let mut command = job.command();
-		perf::launch(&mut command, cpus, pass, every_thread);
-		command.env(perf::ITERATIONS, iterations.to_string());
-		// Bench keeps ASLR and unpadded stacks; preload threads.so without 1 MiB padding.
-		let env = match preload {
-			Some(preload) => crate::environment(&command, preload, &job.label, false)?,
-			None => crate::launched(&command),
-		};
-		command
-			.env_clear()
-			.envs(env)
-			.stdin(Stdio::null())
-			.stdout(file("stdout")?)
-			.stderr(file("stderr")?);
-		let status = command.status().map_err(|e| format!("cannot run {}: {e}", job.label))?;
-		if !status.success() {
-			return Err(format!(
-				"{} failed counting ({status}){}; its output is in {}",
-				job.label,
-				crate::reason(&dir.join("stderr")),
-				dir.display()
-			));
-		}
-		let path = dir.join("stdout");
-		let text = crate::printed(&path)?;
-		let declared = metrics::Throughput::declared(&text).map_err(|err| format!("{}: {err}", job.label))?;
-		let declared = job.expect.as_ref().and_then(|name| declared.get(name).copied());
-		if declared != throughput {
-			return Err(format!(
-				"{} declared another throughput (or none) counting than timing; its output is in {}",
-				job.label,
-				dir.display()
-			));
-		}
-		let readings = perf::readings(&text, pass.len()).map_err(|err| format!("{}: {err}", job.label))?;
-		match readings.as_slice() {
-			[] => {
-				return Err(format!(
-					"{} printed no count; its output is in {}",
-					job.label,
-					dir.display()
-				));
-			}
-			[reading] => {
-				let verified = reading
-					.libc
-					.as_deref()
-					.map(crate::fingerprint::validate_libc_record)
-					.transpose()?;
-				libcs.push((job.label.clone(), verified));
-				if reading.threaded && !every_thread {
-					return Ok(Passes::Threaded);
-				}
-				// Over the calls the harness counted, stratified over the sample's iterations.
-				let calls = reading.calls.ok_or_else(|| {
-					format!(
-						"{} counted over {iterations} iterations but never said how many calls; its output is in {}",
-						job.label,
-						dir.display()
-					)
-				})?;
-				values[i].push((reading.values.clone(), calls));
-			}
-			_ => {
-				return Err(format!(
-					"{} counted more than one benchmark; its output is in {}",
-					job.label,
-					dir.display()
-				));
-			}
-		}
+	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+	let file = |name: &str| {
+		std::fs::File::create(dir.join(name)).map_err(|e| format!("cannot create {}: {e}", dir.join(name).display()))
+	};
+	let mut command = job.command();
+	perf::launch(&mut command, cpus, events, every_thread);
+	command.env(perf::ITERATIONS, iterations.to_string());
+	// Bench keeps ASLR and unpadded stacks; preload threads.so without 1 MiB padding.
+	let env = match preload {
+		Some(preload) => crate::environment(&command, preload, &job.label, false)?,
+		None => crate::launched(&command),
+	};
+	command
+		.env_clear()
+		.envs(env)
+		.stdin(Stdio::null())
+		.stdout(file("stdout")?)
+		.stderr(file("stderr")?);
+	let status = command.status().map_err(|e| format!("cannot run {}: {e}", job.label))?;
+	if !status.success() {
+		return Err(format!(
+			"{} failed counting ({status}){}; its output is in {}",
+			job.label,
+			crate::reason(&dir.join("stderr")),
+			dir.display()
+		));
 	}
-	let libc = crate::fingerprint::require_single_libc(
-		libcs.iter().map(|(label, libc)| (label.as_str(), libc.as_deref())),
-		cfg!(target_os = "linux"),
-	)?;
-	let measures = perf::sampled_measures(plan, &values).map_err(|err| format!("{}: {err}", job.label))?;
-	Ok(Passes::Measures(measures, libc))
+	let path = dir.join("stdout");
+	let text = crate::printed(&path)?;
+	let declared = metrics::Throughput::declared(&text).map_err(|err| format!("{}: {err}", job.label))?;
+	let declared = job.expect.as_ref().and_then(|name| declared.get(name).copied());
+	if declared != throughput {
+		return Err(format!(
+			"{} declared another throughput (or none) counting than timing; its output is in {}",
+			job.label,
+			dir.display()
+		));
+	}
+	let readings = perf::readings(&text, events.len()).map_err(|err| format!("{}: {err}", job.label))?;
+	let reading = match readings.as_slice() {
+		[] => {
+			return Err(format!(
+				"{} printed no count; its output is in {}",
+				job.label,
+				dir.display()
+			));
+		}
+		[reading] => reading,
+		_ => {
+			return Err(format!(
+				"{} counted more than one benchmark; its output is in {}",
+				job.label,
+				dir.display()
+			));
+		}
+	};
+	let libc = reading
+		.libc
+		.as_deref()
+		.map(crate::fingerprint::validate_libc_record)
+		.transpose()?;
+	if reading.threaded && !every_thread {
+		return Ok(None);
+	}
+	let libc =
+		crate::fingerprint::require_single_libc([(job.label.as_str(), libc.as_deref())], cfg!(target_os = "linux"))?;
+	Ok(Some((reading.values.clone(), libc)))
 }
 
 /// Jobs by the [`cargo::key`] of the benchmark each runs, which [`cargo::jobs`] keeps unique. The
@@ -1769,8 +1722,6 @@ struct BenchProfiles<'a> {
 fn findings(
 	times: &BTreeMap<String, Times>,
 	details: &BTreeMap<String, Vec<Measure>>,
-	// The benchmarks counted with counters every thread inherits.
-	inherited: &std::collections::BTreeSet<String>,
 ) -> BTreeMap<String, Vec<crate::diagnose::Finding>> {
 	times
 		.keys()
@@ -1779,7 +1730,6 @@ fn findings(
 				measures: details.get(name).map_or(&[], Vec::as_slice),
 				hot_code: None,
 				cold: false,
-				inherited: inherited.contains(name),
 			};
 			(name.clone(), crate::diagnose::findings(&single))
 		})
@@ -2188,13 +2138,9 @@ mod tests {
 			threaded: false,
 		};
 		// The fake harness needs no PMU descriptors to print its declaration.
-		let plan = [perf::Pass {
-			groups: vec![],
-			read: false,
-		}];
 		for script in [":", "echo 'swole throughput bytes 9 fixture'"] {
 			let job = crate::tests::harness_job(crate::shell(script, &dir));
-			let err = passes(&job, &plan, how, &dir, false).err().unwrap();
+			let err = counted(&job, &[], how, &dir, false).err().unwrap();
 			assert!(
 				err.contains("fixture declared another throughput (or none) counting than timing"),
 				"{err}"

@@ -2576,10 +2576,10 @@ fn main() { swole::main(); }
 	// counter pass counts every thread, sampled. Without perf counters, bench loads no such
 	// preload and times by wall clock alone, so it cannot see a worker joined inside a call.
 	let entry = &report["benchmarks"]["benches/workers.rs::late_worker"];
-	if host
-		.iter()
-		.any(|line| line.as_str().is_some_and(|line| line.starts_with("perf: tier")))
-	{
+	if host.iter().any(|line| {
+		line.as_str()
+			.is_some_and(|line| line.starts_with("perf: instructions:u"))
+	}) {
 		assert_eq!(entry["threaded"], true, "{entry}");
 		let instructions = &entry["head"]["instructions:u"];
 		assert!(
@@ -4614,7 +4614,6 @@ fn doctor_reports_each_check_and_changes_nothing() {
 	let names: Vec<&str> = checks.iter().map(|check| check["name"].as_str().unwrap()).collect();
 	for name in [
 		"bench_counters",
-		"perf_kernel",
 		"sampling",
 		"valgrind",
 		"valgrind_cpu_features",

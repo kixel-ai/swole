@@ -1139,7 +1139,6 @@ impl Counts {
 					measures,
 					hot_code,
 					cold: true,
-					inherited: self.threaded.contains(name),
 				};
 				(name.clone(), diagnose::findings(&single))
 			})
@@ -2038,14 +2037,7 @@ pub(crate) fn summarize(samples: &[Vec<Measure>]) -> Result<Vec<Measure>, String
 		}
 		values.sort_by(f64::total_cmp);
 		let (least, most) = (values[0], values[values.len() - 1]);
-		// Each round partitions its own slots. Taking a median separately for each share can
-		// combine different rounds into a partition that never occurred and exceeds 100%.
-		let value = if perf::topdown_share(name) {
-			(values.iter().sum::<f64>() / values.len() as f64).clamp(least, most)
-		} else {
-			values[values.len() / 2]
-		};
-		let mut measure = Measure::new(name, value, unit);
+		let mut measure = Measure::new(name, values[values.len() / 2], unit);
 		measure.spread = match bounds {
 			Some((l, m)) => Some((least.min(l), most.max(m))),
 			None => (values.len() > 1).then_some((least, most)),
@@ -2707,9 +2699,9 @@ mod tests {
 
 	#[test]
 	fn a_ratio_some_sample_leaves_undefined_drops_but_a_counter_fails() {
-		let split = |value| Measure::new("topdown branch mispredicts", value, "%");
+		let split = |value| Measure::new("IPC:u", value, "instructions/cycle");
 		let counter = |value| Measure::new("cycles:u", value, "events");
-		// Whichever round counted no mispredict or restart, the split goes and the counter stays.
+		// Whichever round counted no cycle, the ratio goes and the counter stays.
 		for samples in [
 			vec![
 				vec![counter(1.0)],
@@ -2738,21 +2730,6 @@ mod tests {
 		let several = summarize(&[vec![spread(5.0, Some((3.0, 5.0)))], vec![spread(4.0, None)]]).unwrap();
 		assert_eq!(several[0].spread, Some((3.0, 5.0)));
 		assert_eq!(summarize(&[vec![spread(5.0, None)]]).unwrap()[0].spread, None);
-	}
-
-	#[test]
-	fn summarizes_topdown_shares_as_one_partition() {
-		// The first three shares each have a median of 50% across these rounds.
-		let samples = [[50.0, 50.0, 0.0, 0.0], [50.0, 0.0, 50.0, 0.0], [0.0, 50.0, 50.0, 0.0]].map(|shares| {
-			perf::LEVEL_ONE
-				.into_iter()
-				.zip(shares)
-				.map(|(name, share)| Measure::new(name, share, "%"))
-				.collect()
-		});
-		let shares = summarize(&samples).unwrap();
-		assert_eq!(shares.iter().map(|share| share.value).sum::<f64>(), 100.0);
-		assert!(shares[..3].iter().all(|share| share.spread == Some((0.0, 50.0))));
 	}
 
 	#[test]

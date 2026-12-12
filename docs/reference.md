@@ -767,38 +767,29 @@ has counted both sides.
 
 `bench` probes once, before anything builds, what the host lets swole count, and
 print it: `kernel.perf_event_paranoid`, whether swole holds `CAP_PERFMON` (or `CAP_SYS_ADMIN`),
-the PMUs under `/sys/bus/event_source/devices`, the core PMU, how many general-purpose counters
-it schedules at once, and the counters it found, in passes. The probe opens each counter as a
-job will, on a thread pinned to the PMU's CPUs, with swole's own privileges, so what it finds is
-what each job gets; the native [fingerprint](#fingerprints) holds all of it.
+the PMUs under `/sys/bus/event_source/devices`, the core PMU, and the counters it found. The probe
+opens each counter as a job will, on a thread pinned to the PMU's CPUs, with swole's own
+privileges, so what it finds is what each job gets; the native [fingerprint](#fingerprints) holds
+all of it.
 
-- Tier L2, `perf_event_paranoid` at most 2: user-space instructions, cycles and instructions a
-  cycle, reference cycles (`ref-cycles`, cycles at the core's base frequency: Intel's fixed
-  counter, or AMD's from Zen 4 on; `bench` alone), each ring's three in one group where the PMU
-  fits them, a ratio derived only from counters it counted together, branches and mispredicts, L1
-  data and instruction, last-level, and data and instruction TLB misses, the
-  [top-down breakdown](#diagnostics), frontend and backend stall cycles where the PMU counts them,
-  and the kernel's `page-faults` taken in user space. The thread's time on a CPU, `task-clock`, is
-  left out: the reads would count in it.
-- Tier L1, `perf_event_paranoid` at most 1 or `CAP_PERFMON`: each hardware counter in the kernel
-  as well (`:k` beside `:u`), so a syscall's or `io_uring`'s cost shows apart from user space's,
-  `page-faults` in both, and `context-switches` and `cpu-migrations`, which the scheduler counts
-  in the kernel.
-  A count holds none of the kernel's work to start and stop counting, only what the call made
-  it do, and the interrupts that landed meanwhile.
-  Counting starts around each call, or each sample of a benchmark that times itself, whose
-  count holds the reads' few dozen user-space instructions once a sample rather than once a
-  call.
-- No tier on aarch64 Linux or macOS, or on x86_64 Linux above 2 without `CAP_PERFMON`, without a PMU,
-  or with `cap_user_rdpmc` off: `bench` times by wall clock with rusage alone, saying why.
-- No tier on x86_64 Windows, which swole counts no hardware counter on: `bench` times by wall
-  clock with process usage alone.
+- With `perf_event_paranoid` at most 2, or `CAP_PERFMON`: perf's generic hardware events
+  `instructions`, `cycles`, `branches`, `branch-misses`, and `cache-misses` (which the PMU maps
+  to its last-level, or on AMD its L2, cache misses), each counted in user space alone (`:u`),
+  and the instructions a cycle and [ratios](#diagnostics) they derive. A PMU that lacks one of
+  them counts the rest. The harness starts and stops them with `prctl` around its counted
+  sample, as its clock brackets it, so a count holds only the few dozen user-space instructions
+  either side of those system calls, once a sample, or once a call where the clock brackets each
+  call alone.
+- No counters on aarch64 Linux or macOS, or on x86_64 Linux above 2 without `CAP_PERFMON`, or
+  without a PMU: `bench` times by wall clock with rusage alone, saying why.
+- No counters on x86_64 Windows, which swole counts no hardware counter on: `bench` times by
+  wall clock with process usage alone.
 
 A PMU holds only so many counters at once, and the kernel shares more among them by turns,
-scaling each up by a guess. swole never lets it: the probe packs the counters into groups that
-each fit the PMU, by opening them together and checking every one counted the whole time, and
-a job runs one pass for each group, so no counter shares the PMU with another of the run's. A
-counter some other user of the PMU still crowded out fails the run.
+scaling each up by a guess. swole never lets it: a job opens every counter in one group, which
+the PMU counts whole or not at all, and the probe checks the PMU schedules that group, failing
+the run when it cannot, as when the NMI watchdog or another perf session holds its counters. A
+counter some other user of the PMU still crowded out during a count fails the run.
 
 ### Doctor
 
@@ -816,7 +807,6 @@ test sandbox through the executable batches run through, whose confinement decid
 | check | for | probes |
 | --- | --- | --- |
 | `bench_counters` | `bench` | the counters `bench` opens, on its own PMU |
-| `perf_kernel` | `bench` | tier L1, the kernel's counts |
 | `sampling` | `inspect --native` | `cycles:pp`, for [native inspection](#inspect); a refusal on a host that already grants perf access, as a container's seccomp gives, is `indeterminate` |
 | `valgrind` | `sim`, `inspect` | Valgrind's version |
 | `valgrind_cpu_features` | `sim` | the [CPU features Valgrind hides](#cpu-features-valgrind-hides) |
@@ -833,14 +823,14 @@ missing, and fails only when a probe itself errs.
 
 A `sim` or `bench` run that a capability the host could grant limits (one `denied` or
 `indeterminate`) prints one line on stderr naming each, `hint: this host limits the run
-(perf_kernel denied, ...): ...`, and its `--report` holds the checks that run depends on as `capabilities`,
+(bench_counters denied, ...): ...`, and its `--report` holds the checks that run depends on as `capabilities`,
 the same object without `executable`, whose `degraded` lists every check not available.
 
 ### Privileges
 
-On a host whose `perf_event_paranoid` stays at its default, grant `CAP_PERFMON` to swole alone,
-so its counters reach tier L1 while every benchmark target runs as an ordinary program: swole
-opens each job's counters before the target `exec`s, which drops the capability, and clears
+On a host whose `perf_event_paranoid` is above 2, as some distributions set it, or to sample
+with `inspect --native`, grant `CAP_PERFMON` to swole alone, so it counts while every benchmark
+target runs as an ordinary program: swole opens each job's counters before the target `exec`s, which drops the capability, and clears
 the ambient capabilities a wrapper may have raised, so no target inherits it. Anyone who can
 run the granted binary can count what swole launches.
 
@@ -964,25 +954,19 @@ or ended, which a worker the loader adds under load may be. A sample spans many 
 started and joined within one goes unseen, so when none was seen, thread coverage is unknown.
 Each covers a sample's whole, steps and inputs built between calls included, which the clock
 leaves out. Where the host has perf counters, `bench` times and counts on the same
-[core](#cores), and counts each side's benchmark with every counter the [probe](#capabilities) found, one process for
-each pass, each calling the benchmark as many times as a sample did and counting a deterministic
-stratified subset of up to 64 of those calls (the same calls in every pass and, for paired
-samples, on both sides), a counter's share of a call. Both the timing and counter processes run under the preload built to
-count the threads a process starts and nothing else (the counter processes unpadded), so their clock
-and randomness stay the host's while detecting even short-lived workers spawned and joined inside a
-timed sample or counter pass. Such a benchmark counts every thread: its counter passes open
-counters every thread inherits (perf's `inherit`, which the harness starts and stops around each
-call with the same `prctl`s and reads once after the last call with `read()`, summing every
-thread's count, a thread gone by then among them), when its timed samples saw
-another thread, or once a pass of the calling thread's counters sees one, and run five times.
-Counters and same-group ratios use the median of the five with their least and most, marked
-sampled (`~`) in the table and as `lower` and `upper` in `--report`. Paired results compare
-their spreads, and a note under the table names the threaded benchmarks. The
-[top-down percentages](#diagnostics) use the mean. Each `:k` count of such a benchmark also holds
-the kernel's own work to start and stop counting,
-which no read in user space keeps out: some 10,000 instructions a call on an AMD Ryzen 9 9950X, 18,000
-on an Intel E-core, and more with each other thread alive. swole leaves it in rather than subtract a
-floor, which would take the other threads' kernel work with it. A table after the times
+[core](#cores), and counts each side's benchmark with the counters the [probe](#capabilities)
+found, in one process that warms the benchmark up as a timed process does, then times one sample
+of as many calls as a sample took with the counters running inside its clock, a counter's share of
+a call. Both the timing and counter processes run under the preload built to count the threads a
+process starts and nothing else (the counter process unpadded), so their clock and randomness stay
+the host's while detecting even short-lived workers spawned and joined inside a timed or counted
+sample. Such a benchmark counts every thread: its counter processes open counters every thread
+inherits (perf's `inherit`, which the harness starts and stops with the same `prctl`s and reads
+with `read()` after its sample, summing every thread's count, a thread gone by then among them),
+when its timed samples saw another thread, or once a count of the calling thread's counters sees
+one, and count five times. Counters and same-group ratios use the median of the five with their
+least and most, marked sampled (`~`) in the table and as `lower` and `upper` in `--report`. Paired
+results compare their spreads, and a note under the table names the threaded benchmarks. A table after the times
 prints every measure of each benchmark that moved, beside the base's and its change when paired,
 with the [ratios they derive](#diagnostics), as [Output](#output) says, and `--report` writes
 them all.
@@ -1131,13 +1115,12 @@ count reaches `9,000,000,000,000,000`, the limit for reporting exact counts.
 Beside each measure a run takes, swole derives the ratios that say why a benchmark runs as it
 does, each where the run took what it divides, into the details table and `--report`:
 
-- misses per thousand instructions (`MPKI`): natively the L1 data and instruction, last-level,
-  and data and instruction TLB misses and the branch mispredicts, in each ring (`L1d MPKI:u`),
-  and under `sim` the simulated L1 instruction and data, last-level, and branch misses
-  (`LL MPKI`);
+- misses per thousand instructions (`MPKI`): natively the cache misses and branch mispredicts
+  (`cache MPKI:u`, `branch MPKI:u`), and under `sim` the simulated L1 instruction and data,
+  last-level, and branch misses (`LL MPKI`);
 - the branch miss rate, mispredicts over branches;
-- the kernel's share of the instructions, where tier L1 counts both rings, and under `bench`
-  except on Windows, which charges CPU time a whole tick at a time, of the CPU time, from rusage;
+- under `bench` except on Windows, which charges CPU time a whole tick at a time, the kernel's
+  share of the CPU time, from rusage;
 - under `bench`, where one clock times each whole sample, except on Windows, which charges CPU time
   a whole tick at a time, `CPUs busy`: the process's average CPU
   occupancy, the CPU time it used, user and system, over its samples' wall clock, as the harness
@@ -1145,44 +1128,23 @@ does, each where the run took what it divides, into the details table and `--rep
   and most one sample was, since the scheduler moves it. Under one, the process was off the CPU,
   as on a lock or I/O, or when the host ran something else; over one, it ran threads in parallel,
   any of the process's beside the benchmark's own included;
-- `cycles/ref-cycles` in each ring, counted in one group over one window, which falls as the core
-  throttles and rises with turbo; or, where the PMU counts no reference cycles, under `bench`, an
-  `estimated clock:u` in GHz, the counted cycles over the timed process's user time, which also
-  holds what a sample ran between calls. The estimate requires the user-time range to stay
-  above zero.
-- the top-down breakdown under `bench`, each a percentage of the dispatch slots: the first level's
-  retiring, bad speculation, frontend bound, and backend bound, and the second level's split of
-  each, heavy and light operations, branch mispredicts and machine clears, fetch latency and
-  bandwidth, and memory and core bound. Intel's performance cores count it as `slots` and its
-  top-down metrics, which `rdpmc` would read as fractions, so the harness reads that pass with
-  `read()` alone, marked `(read)` in the probe's passes. Intel's shares divide the first-level
-  events by their sum, as perf does, so rounding the performance cores' hardware fractions
-  cannot make the shares exceed the slots. On AMD Zen 4 and 5, swole counts the events perf's own
-  metrics divide (`de_no_dispatch_per_slot.*`, `ex_ret_ops`, and the rest, by perf's names).
-  It uses six or eight slots a cycle and includes the SMT sibling's share where the PMU has a
-  counter to spare. If the counted categories disagree with the budget at the window edges,
-  swole divides by the greater of the slots and the accounted total. The breakdown counts user
-  space alone and splits each AMD first-level share using a pair counted together. On AMD the
-  fetch latency estimate scales with the same slot budget as frontend bound.
-  Top-down percentages average five rounds, marked sampled (`~`) with the least and most
-  observed. Each round divides its own slots, and single-threaded benchmarks repeat only the
-  passes that feed the breakdown. Counters and same-group ratios from those passes also show
-  their observed range.
+- under `bench`, an `estimated clock:u` in GHz, the counted cycles over the timed process's user
+  time, which also holds what a sample ran between calls. The estimate requires the user-time
+  range to stay above zero.
 
 A ratio of a sampled measure is sampled, its spread the widest its inputs' allow. A percentage's
 change shows in points (`pp`).
 
 A paired `bench`'s regression, a slowdown whose whole interval lies above no change, and a
 compare's, a headline count, or `sim`'s estimated cycles, grown past its spread, names its likely cause in a column beside it, from the
-first two of these its measures show, each citing the measure on both sides: `throttled`
-(`cycles/ref-cycles:u` fell 2%; never the estimated clock alone), `off-CPU` (`CPUs busy` lost 0.1 and
-ended under 0.9), `more instructions` (1% more), `memory-bound` (the last-level, L1 data, or data
-TLB MPKI grew by a quarter and 0.1, or the breakdown's memory bound gained 3 points), else
-`backend-bound` (its backend bound did), `branch mispredicts` (its miss rate, MPKI, or share),
-else `bad speculation`, `frontend-bound`, `kernel` (its share gained 5 points), and for a time that
-moved 1 to 3% with its instructions, branches, and some MPKI counted on both sides the same,
-and the breakdown's frontend bound, where it counts one, grown past its spread,
-`likely code alignment`: the same code at other addresses, as an unrelated change can shift it.
+first two of these its measures show, each citing the measure on both sides: `off-CPU` (`CPUs
+busy` lost 0.1 and ended under 0.9), `more instructions` (1% more), `memory-bound` (the native
+cache, simulated last-level, or simulated L1 data MPKI grew by a quarter and 0.1), `branch
+mispredicts` (its miss rate gained half a point, or its MPKI grew as memory-bound's do),
+`frontend-bound` (the simulated L1 instruction MPKI did), `kernel` (its share gained 5 points),
+and for a time that moved 1 to 3% with its instructions, branches, and some MPKI counted on both
+sides the same, `likely code alignment`: the same code at other addresses, as an unrelated change
+can shift it.
 A sampled measure counts only past its spread, a side counted once past its one value.
 
 ### Findings
@@ -1203,13 +1165,12 @@ is past: its least above a threshold, its most below one.
 | `alloc-count` | above 1 allocation per 1000 instructions |
 | `major-faults` | above 0.01 major faults a call, always `high` |
 | `minor-faults` | above 1 minor fault a call, as glibc's `mmap` of each allocation over 128 KiB takes |
-| `dtlb-misses`, `itlb-misses` | `dTLB MPKI:u` or `iTLB MPKI:u` above 1 |
-| `ll-misses`, `l1d-misses`, `l1i-misses` | last-level MPKI above 1, L1 data above 20, L1 instruction above 5 |
+| `ll-misses`, `l1d-misses`, `l1i-misses` | `cache MPKI:u` or the simulated last-level MPKI above 1, the simulated L1 data above 20, L1 instruction above 5 |
 | `hot-code-bloat` | under `sim`, `l1i-misses` with one function holding half or more of the I1 misses, which it names |
 | `branch-misses` | a branch miss rate above 5%, or branch MPKI above 5 |
-| `kernel` | the kernel's share of a sample's CPU time, or of the instructions unless inherited counters counted them, above 20% |
+| `kernel` | the kernel's share of a sample's CPU time above 20% |
 | `off-cpu` | `CPUs busy` below 0.9 |
-| `low-ipc` | `IPC:u` below 1, as the dominant top-down share where the PMU counts one: `memory-bound`, `core-bound`, `backend-bound`, `branch-mispredicts`, `machine-clears`, `bad-speculation`, `fetch-latency`, `fetch-bandwidth`, or `frontend-bound` |
+| `low-ipc` | `IPC:u` below 1 |
 
 `sim` counts one call after one warm-up, whose cold caches and predictors put a short
 call past every MPKI threshold, so there an MPKI or branch miss rate flags only once the call took

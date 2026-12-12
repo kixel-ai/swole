@@ -14,10 +14,6 @@ Decided 2026-12-10 (maintainer, `/quest-plan`):
 
 Implementation guidance:
 
-- Remove dead single-run `findings` rules and `likely cause` branches in `crates/cargo-swole/src/diagnose.rs` that depended on deleted features (`offcpu`, `top-down`, `scaling`, `alloc_profile` histograms/realloc moves, `quick`, Windows ETW edge gating, `cycles/ref-cycles`, `dTLB`/`iTLB` MPKI), leaving crisp, readable diagnosis over surviving measures.
-- Audit `crates/cargo-swole/src/doctor.rs` and prune checks, text, and JSON fields for deleted features while keeping surviving checks (`bench_counters`, `perf_kernel`, `sampling` for `inspect --native`, `valgrind`/`valgrind_cpu_features`, `stack_limit`, `tmp_exec`, `objdump`, and the temporary `test_sandbox`/`test_io_uring` checks until `retire-swole-test` removes them).
+- Remove dead single-run `findings` rules and `likely cause` branches in `crates/cargo-swole/src/diagnose.rs` that depended on deleted features (`offcpu`, `scaling`, `alloc_profile` histograms/realloc moves, `quick`, Windows ETW edge gating; the top-down, `cycles/ref-cycles`, kernel-ring, and native TLB/L1 branches went with [kixel-ai/swole#337](https://github.com/kixel-ai/swole/pull/337)), leaving crisp, readable diagnosis over surviving measures.
+- Audit `crates/cargo-swole/src/doctor.rs` and prune checks, text, and JSON fields for deleted features while keeping surviving checks (`bench_counters`, `sampling` for `inspect --native`, `valgrind`/`valgrind_cpu_features`, `stack_limit`, `tmp_exec`, `objdump`, and the temporary `test_sandbox`/`test_io_uring` checks until `retire-swole-test` removes them).
 - Update `docs/reference.md`, `docs/agent-workflow.md`, and unit/integration tests, and verify `just ci` passes.
-
-## Required
-
-- [Simplify bench perf counters to plain read() over basic hardware events](/quest/m0/prune/simplify-perf-counters.md) - removes top-down and vendor-counter diagnostics

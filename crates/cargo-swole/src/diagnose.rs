@@ -44,17 +44,6 @@ impl Span {
 		})
 	}
 
-	/// `self`'s share of itself and `other`, as a percentage, its spread the widest they allow.
-	fn share(self, other: Self) -> Option<Self> {
-		let share = |part: f64, rest: f64| 100.0 * part / (part + rest);
-		(self.least + other.least > 0.0 && self.value + other.value > 0.0).then(|| Self {
-			value: share(self.value, other.value),
-			least: share(self.least, other.most),
-			most: share(self.most, other.least),
-			sampled: self.sampled || other.sampled,
-		})
-	}
-
 	fn measure(self, name: &str, unit: &'static str) -> Measure {
 		Measure {
 			spread: self.sampled.then_some((self.least, self.most)),
@@ -81,14 +70,7 @@ fn sum(measures: &[Measure], names: &[&str]) -> Option<Span> {
 }
 
 /// Each native cache or branch miss counter, and its misses per thousand instructions.
-const NATIVE: [(&str, &str); 6] = [
-	("L1-dcache-load-misses", "L1d MPKI"),
-	("L1-icache-load-misses", "L1i MPKI"),
-	("LLC-load-misses", "LLC MPKI"),
-	("dTLB-load-misses", "dTLB MPKI"),
-	("iTLB-load-misses", "iTLB MPKI"),
-	("branch-misses", "branch MPKI"),
-];
+const NATIVE: [(&str, &str); 2] = [("cache-misses:u", "cache MPKI:u"), ("branch-misses:u", "branch MPKI:u")];
 
 /// Each of Callgrind's simulated misses, and its misses per thousand instructions.
 const SIMULATED: [(&[&str], &str); 4] = [
@@ -101,14 +83,10 @@ const SIMULATED: [(&[&str], &str); 4] = [
 	(&["conditional mispredicts", "indirect mispredicts"], "branch MPKI"),
 ];
 
-/// The rings a native count names its events and ratios in: perf's user space and kernel.
-const RINGS: [&str; 2] = ["u", "k"];
-
 /// The ratios that derive from a benchmark's `measures`, each where the run took what it divides:
-/// misses per thousand instructions and the branch miss rate, natively in each ring or as
-/// Callgrind simulates them, and the kernel's share of the instructions; and when `timed`, as
-/// `bench` is, the clock its cycles over its user time estimate where it counted no reference
-/// cycles. A ratio of a sampled measure is sampled, its spread the widest its inputs'
+/// misses per thousand instructions and the branch miss rate, natively in user space or as
+/// Callgrind simulates them; and when `timed`, as `bench` is, the clock its cycles over its user
+/// time estimate. A ratio of a sampled measure is sampled, its spread the widest its inputs'
 /// allow.
 pub fn derive(measures: &[Measure], timed: bool) -> Vec<Measure> {
 	let mut out = Vec::new();
@@ -117,15 +95,9 @@ pub fn derive(measures: &[Measure], timed: bool) -> Vec<Measure> {
 			out.push(mpki.measure(name, "MPKI"));
 		}
 	};
-	for ring in RINGS {
-		let instructions = find(measures, &format!("instructions:{ring}"));
-		for (event, name) in NATIVE {
-			per_thousand(
-				find(measures, &format!("{event}:{ring}")),
-				instructions,
-				&format!("{name}:{ring}"),
-			);
-		}
+	let instructions = find(measures, "instructions:u");
+	for (event, name) in NATIVE {
+		per_thousand(find(measures, event), instructions, name);
 	}
 	let instructions = find(measures, "instructions");
 	for (events, name) in SIMULATED {
@@ -134,28 +106,19 @@ pub fn derive(measures: &[Measure], timed: bool) -> Vec<Measure> {
 	let rate = |misses: Option<Span>, branches: Option<Span>, name: &str| {
 		Some(misses?.over(branches?, 100.0)?.measure(name, "%"))
 	};
-	for ring in RINGS {
-		out.extend(rate(
-			find(measures, &format!("branch-misses:{ring}")),
-			find(measures, &format!("branches:{ring}")),
-			&format!("branch miss rate:{ring}"),
-		));
-	}
+	out.extend(rate(
+		find(measures, "branch-misses:u"),
+		find(measures, "branches:u"),
+		"branch miss rate:u",
+	));
 	out.extend(rate(
 		sum(measures, &["conditional mispredicts", "indirect mispredicts"]),
 		sum(measures, &["conditional branches", "indirect branches"]),
 		"branch miss rate",
 	));
-	let share = |part: Option<Span>, rest: Option<Span>, name: &str| Some(part?.share(rest?)?.measure(name, "%"));
-	out.extend(share(
-		find(measures, "instructions:k"),
-		find(measures, "instructions:u"),
-		"kernel instruction share",
-	));
-	// Without reference cycles, user time is the only clock: it covers what a sample ran between
-	// calls, and the timed process rather than the counted one, so it only estimates. Only user
-	// space's cycles divide by it.
-	if timed && !measures.iter().any(|measure| measure.name == "cycles/ref-cycles:u") {
+	// User time is the only clock: it covers what a sample ran between calls, and the timed process
+	// rather than the counted one, so it only estimates.
+	if timed {
 		out.extend(
 			find(measures, "cycles:u")
 				.zip(find(measures, "user time"))
@@ -206,8 +169,6 @@ pub fn kernel_share(samples: impl IntoIterator<Item = (u64, u64)>) -> Option<Mea
 /// How far a measure must move, by each rule, to say why a benchmark regressed: far past what a
 /// rerun moves it, so a rule fires on a cause rather than on noise.
 mod moved {
-	/// Points a top-down share must gain.
-	pub const TOPDOWN: f64 = 3.0;
 	/// Points the kernel's share must gain.
 	pub const KERNEL: f64 = 5.0;
 	/// Points the branch miss rate must gain.
@@ -216,8 +177,6 @@ mod moved {
 	pub const MPKI: (f64, f64) = (0.25, 0.1);
 	/// The share instructions must grow by, past which more work explains a slower time.
 	pub const INSTRUCTIONS: f64 = 0.01;
-	/// The share cycles a reference cycle must fall by.
-	pub const CLOCK: f64 = 0.02;
 	/// What the CPUs busy must lose, and stay under, for a benchmark to wait off the CPU.
 	pub const BUSY: (f64, f64) = (0.1, 0.9);
 	/// How little a count may move to be the same, and an MPKI.
@@ -292,14 +251,6 @@ impl Sides<'_> {
 		})
 	}
 
-	/// The first of `names` that fell by `share` of itself or more.
-	fn fell(&self, names: &[&str], share: f64) -> Option<String> {
-		names.iter().find_map(|name| {
-			let moved = self.get(name)?;
-			(moved.beyond() && -moved.delta() >= share * moved.base.value).then(|| moved.cited())
-		})
-	}
-
 	/// Whether `name` held, within `share` of itself or `least`, on both sides.
 	fn held(&self, name: &str, (share, least): (f64, f64)) -> bool {
 		self.get(name)
@@ -321,9 +272,6 @@ pub fn cause(base: &[Measure], head: &[Measure], timed: Option<f64>) -> Option<S
 		}
 	};
 	if timed.is_some() {
-		// Only a clock counted beside its reference: the estimate's user time is another process's,
-		// and holds what a sample runs between calls, which a slower hook moves at the same clock.
-		add("throttled", sides.fell(&[&at("cycles/ref-cycles")], moved::CLOCK));
 		if let Some(busy) = sides.get("CPUs busy").filter(|busy| {
 			let (lost, under) = moved::BUSY;
 			busy.beyond() && -busy.delta() >= lost && busy.head.value < under
@@ -335,51 +283,22 @@ pub fn cause(base: &[Measure], head: &[Measure], timed: Option<f64>) -> Option<S
 			sides.grew(&[&at("instructions")], (moved::INSTRUCTIONS, 0.0)),
 		);
 	}
-	// Misses first, which say where the time went, then the breakdown's share, which says only how
-	// much of it. A parent share names only its broad category: backend bound rises with core-bound
-	// arithmetic too, and bad speculation with machine clears.
-	let memory = sides
-		.grew(
-			&[
-				&at("LLC MPKI"),
-				"LL MPKI",
-				&at("L1d MPKI"),
-				"L1d MPKI",
-				&at("dTLB MPKI"),
-			],
-			moved::MPKI,
-		)
-		.or_else(|| sides.gained(&["topdown memory bound"], moved::TOPDOWN));
-	let backend = memory
-		.is_none()
-		.then(|| sides.gained(&["topdown backend bound"], moved::TOPDOWN))
-		.flatten();
-	add("memory-bound", memory);
-	add("backend-bound", backend);
-	let mispredicts = sides
-		.gained(&[&at("branch miss rate"), "branch miss rate"], moved::MISS_RATE)
-		.or_else(|| sides.grew(&[&at("branch MPKI"), "branch MPKI"], moved::MPKI))
-		.or_else(|| sides.gained(&["topdown branch mispredicts"], moved::TOPDOWN));
-	let speculation = mispredicts
-		.is_none()
-		.then(|| sides.gained(&["topdown bad speculation"], moved::TOPDOWN))
-		.flatten();
-	add("branch mispredicts", mispredicts);
-	add("bad speculation", speculation);
 	add(
-		"frontend-bound",
-		sides
-			.grew(&[&at("L1i MPKI"), "L1i MPKI", &at("iTLB MPKI")], moved::MPKI)
-			.or_else(|| sides.gained(&["topdown fetch latency", "topdown frontend bound"], moved::TOPDOWN)),
+		"memory-bound",
+		sides.grew(&[&at("cache MPKI"), "LL MPKI", "L1d MPKI"], moved::MPKI),
 	);
+	add(
+		"branch mispredicts",
+		sides
+			.gained(&[&at("branch miss rate"), "branch miss rate"], moved::MISS_RATE)
+			.or_else(|| sides.grew(&[&at("branch MPKI"), "branch MPKI"], moved::MPKI)),
+	);
+	add("frontend-bound", sides.grew(&["L1i MPKI"], moved::MPKI));
 	// The kernel's share last: it moves with the faults a larger input takes, beside the misses
 	// that explain more.
-	add(
-		"kernel",
-		sides.gained(&["kernel instruction share", "kernel time share"], moved::KERNEL),
-	);
-	// The same work, branches, and misses a little slower, the frontend busier where the PMU says:
-	// code that moved to other addresses, as an unrelated change shifts it.
+	add("kernel", sides.gained(&["kernel time share"], moved::KERNEL));
+	// The same work, branches, and misses a little slower: code that moved to other addresses, as an
+	// unrelated change shifts it.
 	if let Some(change) = timed
 		&& causes.is_empty()
 		&& (moved::ALIGNMENT.0..=moved::ALIGNMENT.1).contains(&change)
@@ -388,23 +307,14 @@ pub fn cause(base: &[Measure], head: &[Measure], timed: Option<f64>) -> Option<S
 			.all(|name| sides.held(&at(name), (moved::SAME, 0.0)))
 		// The same misses, which says nothing unless both sides counted some.
 		&& {
-			let misses: Vec<String> = NATIVE
+			let misses: Vec<&str> = NATIVE
 				.iter()
-				.map(|(_, name)| at(name))
+				.map(|&(_, name)| name)
 				.filter(|name| sides.get(name).is_some())
 				.collect();
 			!misses.is_empty() && misses.iter().all(|name| sides.held(name, moved::SAME_MPKI))
 		} {
-		let frontend = sides.get("topdown frontend bound");
-		if frontend
-			.as_ref()
-			.is_none_or(|frontend| frontend.beyond() && frontend.delta() > 0.0)
-		{
-			let evidence = frontend.map_or(String::new(), |frontend| format!("; {}", frontend.cited()));
-			causes.push(format!(
-				"likely code alignment (same instructions, branches, and misses{evidence})"
-			));
-		}
+		causes.push("likely code alignment (same instructions, branches, and misses)".to_owned());
 	}
 	(!causes.is_empty()).then(|| causes.into_iter().take(2).collect::<Vec<_>>().join("; "))
 }
@@ -425,8 +335,6 @@ mod flag {
 	/// Minor page faults per call: steady state faults none, so one a call is memory the call maps
 	/// and unmaps, as glibc does for each allocation over 128 KiB.
 	pub const MINOR_FAULTS: f64 = 1.0;
-	/// TLB misses per thousand instructions.
-	pub const TLB_MPKI: f64 = 1.0;
 	/// Last-level cache misses per thousand instructions, each a trip to memory.
 	pub const LL_MPKI: f64 = 1.0;
 	/// First-level data cache misses per thousand instructions.
@@ -535,9 +443,6 @@ pub struct Single<'a> {
 	pub hot_code: Option<(&'a str, f64)>,
 	/// Whether its counts are of one call, as `sim` counts, rather than many warm ones.
 	pub cold: bool,
-	/// Whether counters every thread inherits counted it, which hold the kernel's work to start and
-	/// stop them.
-	pub inherited: bool,
 }
 
 /// The first of `names` among `single`'s measures, in misses per thousand instructions, that a
@@ -550,8 +455,8 @@ fn mpki<'a>(single: &Single<'a>, names: &[&str]) -> Option<&'a Measure> {
 	// The misses the ratio divides, the least a sample took: each event's least, summed.
 	let native = NATIVE
 		.iter()
-		.find(|(_, name)| format!("{name}:u") == measure.name)
-		.and_then(|(event, _)| find(single.measures, &format!("{event}:u")));
+		.find(|(_, name)| *name == measure.name)
+		.and_then(|(event, _)| find(single.measures, event));
 	let simulated = SIMULATED
 		.iter()
 		.find(|(_, name)| *name == measure.name)
@@ -560,18 +465,6 @@ fn mpki<'a>(single: &Single<'a>, names: &[&str]) -> Option<&'a Measure> {
 		.or(simulated)
 		.is_some_and(|misses| misses.least >= flag::COLD_MISSES)
 		.then_some(measure)
-}
-
-/// The kernel's share of `single`'s call past its threshold, the strongest of its CPU time's, which
-/// covers a sample's setup too, and its instructions', unless inherited counters counted them,
-/// which add the kernel's own work to start and stop counting each thread.
-fn kernel(single: &Single<'_>) -> Option<(Evidence, f64)> {
-	let instructions = named(single.measures, &["kernel instruction share"]).filter(|_| !single.inherited);
-	[named(single.measures, &["kernel time share"]), instructions]
-		.into_iter()
-		.flatten()
-		.filter_map(|share| past(share, flag::KERNEL, true))
-		.max_by(|(_, a), (_, b)| a.total_cmp(b))
 }
 
 /// The first of `names` among `measures`, by any unit.
@@ -676,31 +569,18 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 			)
 		},
 	));
-	for name in [at("dTLB MPKI"), at("iTLB MPKI")] {
-		let kind = if name.starts_with('d') {
-			"dtlb-misses"
-		} else {
-			"itlb-misses"
-		};
-		out.extend(flagged(
-			kind,
-			mpki(single, &[&name]).and_then(|mpki| past(mpki, flag::TLB_MPKI, true)),
-			&|shown| format!("TLB misses ({shown}): touch fewer pages, or back hot data with huge pages"),
-		));
-	}
-
 	// The CPU and its microarchitecture.
 	out.extend(flagged(
 		"ll-misses",
-		mpki(single, &[&at("LLC MPKI"), "LL MPKI"]).and_then(|mpki| past(mpki, flag::LL_MPKI, true)),
+		mpki(single, &[&at("cache MPKI"), "LL MPKI"]).and_then(|mpki| past(mpki, flag::LL_MPKI, true)),
 		&|shown| format!("last-level cache misses go to memory ({shown}): shrink or reorder the data the call touches"),
 	));
 	out.extend(flagged(
 		"l1d-misses",
-		mpki(single, &[&at("L1d MPKI"), "L1d MPKI"]).and_then(|mpki| past(mpki, flag::L1D_MPKI, true)),
+		mpki(single, &["L1d MPKI"]).and_then(|mpki| past(mpki, flag::L1D_MPKI, true)),
 		&|shown| format!("first-level data cache misses ({shown}): pack hot fields and access memory in order"),
 	));
-	let l1i = mpki(single, &[&at("L1i MPKI"), "L1i MPKI"]).and_then(|mpki| past(mpki, flag::L1I_MPKI, true));
+	let l1i = mpki(single, &["L1i MPKI"]).and_then(|mpki| past(mpki, flag::L1I_MPKI, true));
 	if let Some((evidence, impact)) = &l1i
 		&& let Some((function, share)) = single.hot_code.filter(|&(_, share)| share >= flag::HOT_CODE)
 	{
@@ -738,7 +618,8 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 	out.extend(flagged("branch-misses", branches, &|shown| {
 		format!("mispredicted branches ({shown}): make the hot branches predictable or branchless")
 	}));
-	out.extend(flagged("kernel", kernel(single), &|shown| {
+	let kernel = named(measures, &["kernel time share"]).and_then(|share| past(share, flag::KERNEL, true));
+	out.extend(flagged("kernel", kernel, &|shown| {
 		format!("the kernel runs much of the call ({shown}): batch or avoid its syscalls and faults")
 	}));
 	let busy = named(measures, &["CPUs busy"]).and_then(|busy| past(busy, flag::BUSY, false));
@@ -748,74 +629,15 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 	// A cold call stalls on its first touches, which only a long one outweighs.
 	let warm = !single.cold
 		|| named(measures, &[&at("instructions"), "instructions"]).is_some_and(|i| i.value >= flag::COLD_INSTRUCTIONS);
-	if let Some((evidence, impact)) = named(measures, &[&at("IPC")])
+	let ipc = named(measures, &[&at("IPC")])
 		.filter(|_| warm)
-		.and_then(|ipc| past(ipc, flag::IPC, false))
-	{
-		let bucket = bound(measures);
-		let (kind, why) = match &bucket {
-			Some((kind, _)) => (*kind, format!("the core stalls, {}", kind.replace('-', " "))),
-			None => ("low-ipc", "the core stalls more than it retires".to_owned()),
-		};
-		let summary = format!(
-			"{why} ({} {}{})",
-			evidence.measure.name,
-			shown(evidence.measure.value, evidence.measure.unit),
-			bucket.as_ref().map_or(String::new(), |(_, share)| format!(
-				", {} {}",
-				share.name,
-				shown(share.value, share.unit)
-			))
-		);
-		let mut cited = vec![evidence];
-		cited.extend(bucket.map(|(_, share)| Evidence {
-			measure: share.clone(),
-			threshold: None,
-		}));
-		out.push(Finding {
-			kind,
-			impact,
-			summary,
-			evidence: cited,
-		});
-	}
+		.and_then(|ipc| past(ipc, flag::IPC, false));
+	out.extend(flagged("low-ipc", ipc, &|shown| {
+		format!("the core stalls more than it retires ({shown})")
+	}));
 	// Stable, so equal impacts keep the order above: the heap first, whose fixes are the most local.
 	out.sort_by(|a, b| b.impact.total_cmp(&a.impact));
 	out
-}
-
-/// The top-down share that holds the most of a call's slots apart from retiring, named as a
-/// finding's kind, and narrowed to its second level's larger half where the PMU splits it.
-fn bound(measures: &[Measure]) -> Option<(&'static str, &Measure)> {
-	let [_, speculation, frontend, backend] = crate::perf::LEVEL_ONE;
-	let (name, share) = [speculation, frontend, backend]
-		.into_iter()
-		.filter_map(|name| Some((name, named(measures, &[name])?)))
-		.max_by(|(_, a), (_, b)| a.value.total_cmp(&b.value))?;
-	let narrower = |pair: [&'static str; 2], kinds: [&'static str; 2]| {
-		let [a, b] = pair.map(|name| named(measures, &[name]));
-		match (a, b) {
-			(Some(a), Some(b)) if a.value >= b.value => Some((kinds[0], a)),
-			(Some(_), Some(b)) => Some((kinds[1], b)),
-			_ => None,
-		}
-	};
-	let [_, mispredicts, fetch, memory] = crate::perf::LEVEL_TWO;
-	let level_two = if name == backend {
-		narrower(memory, ["memory-bound", "core-bound"])
-	} else if name == speculation {
-		narrower(mispredicts, ["branch-mispredicts", "machine-clears"])
-	} else {
-		narrower(fetch, ["fetch-latency", "fetch-bandwidth"])
-	};
-	level_two.or(Some((
-		match name {
-			n if n == backend => "backend-bound",
-			n if n == speculation => "bad-speculation",
-			_ => "frontend-bound",
-		},
-		share,
-	)))
 }
 
 /// Each benchmark's `findings`, the likeliest first, as a Markdown table: every one of a suite of
@@ -880,12 +702,10 @@ mod tests {
 	}
 
 	#[test]
-	fn derives_each_native_ratio_in_its_ring() {
+	fn derives_each_native_ratio() {
 		let measures = [
 			Measure::new("instructions:u", 2000.0, "events"),
-			Measure::new("instructions:k", 500.0, "events"),
-			Measure::new("LLC-load-misses:u", 3.0, "events"),
-			Measure::new("L1-dcache-load-misses:k", 5.0, "events"),
+			Measure::new("cache-misses:u", 3.0, "events"),
 			Measure::new("branches:u", 400.0, "events"),
 			Measure::new("branch-misses:u", 8.0, "events"),
 			Measure::new("cycles:u", 1000.0, "events"),
@@ -896,18 +716,14 @@ mod tests {
 		];
 		let derived = derive(&measures, true);
 		let value = |name: &str| get(&derived, name).value;
-		assert_eq!(value("LLC MPKI:u"), 1.5);
-		assert_eq!(value("L1d MPKI:k"), 10.0);
+		assert_eq!(value("cache MPKI:u"), 1.5);
 		assert_eq!(value("branch MPKI:u"), 4.0);
 		assert_eq!(value("branch miss rate:u"), 2.0);
-		assert_eq!(value("kernel instruction share"), 20.0);
 		assert_eq!(value("estimated clock:u"), 4.0);
 		assert_eq!(get(&derived, "estimated clock:u").unit, "GHz");
 		assert!(derived.iter().all(|measure| measure.spread.is_none()));
-		// A count has no time to estimate a clock from, nor a run that counted reference cycles.
+		// A count has no time to estimate a clock from.
 		assert!(derive(&measures, false).iter().all(|m| m.name != "estimated clock:u"));
-		let referenced = [&measures[..], &[Measure::new("cycles/ref-cycles:u", 1.1, "ratio")]].concat();
-		assert!(derive(&referenced, true).iter().all(|m| m.name != "estimated clock:u"));
 		// User time that spans zero may be none at all, so no clock is estimated over it.
 		let sub_tick = [
 			Measure::new("cycles:u", 1000.0, "events"),
@@ -947,25 +763,22 @@ mod tests {
 	fn a_ratio_of_a_sampled_measure_is_sampled_with_the_widest_spread() {
 		let measures = [
 			sampled("instructions:u", 1000.0, (900.0, 1100.0), "events"),
-			Measure::new("L1-dcache-load-misses:u", 10.0, "events"),
-			sampled("instructions:k", 100.0, (0.0, 200.0), "events"),
+			Measure::new("cache-misses:u", 10.0, "events"),
 		];
 		let derived = derive(&measures, false);
-		let mpki = get(&derived, "L1d MPKI:u");
+		let mpki = get(&derived, "cache MPKI:u");
 		assert_eq!(mpki.value, 10.0);
 		let (least, most) = mpki.spread.unwrap();
 		assert!(
 			(least - 10.0 / 1.1).abs() < 1e-9 && (most - 10.0 / 0.9).abs() < 1e-9,
 			"{mpki:?}"
 		);
-		let share = get(&derived, "kernel instruction share");
-		assert_eq!(share.spread, Some((0.0, 100.0 * 200.0 / 1100.0)));
 		// A sampled denominator that may be zero bounds nothing.
 		assert!(
 			derive(
 				&[
 					sampled("instructions:u", 10.0, (0.0, 20.0), "events"),
-					Measure::new("LLC-load-misses:u", 1.0, "events"),
+					Measure::new("cache-misses:u", 1.0, "events"),
 				],
 				false
 			)
@@ -998,11 +811,9 @@ mod tests {
 		let base = side(&[
 			("instructions:u", 1000.0, "events"),
 			("branches:u", 100.0, "events"),
-			("LLC MPKI:u", 0.8, "MPKI"),
+			("cache MPKI:u", 0.8, "MPKI"),
 			("branch miss rate:u", 1.0, "%"),
-			("cycles/ref-cycles:u", 1.2, "ratio"),
 			("CPUs busy", 0.98, "CPUs"),
-			("topdown frontend bound", 10.0, "%"),
 		]);
 		let with = |name: &str, value: f64| {
 			let mut head = base.clone();
@@ -1011,18 +822,14 @@ mod tests {
 		};
 		assert_eq!(cause(&base, &base, Some(0.1)), None);
 		assert_eq!(
-			cause(&base, &with("LLC MPKI:u", 2.1), Some(0.1)).unwrap(),
-			"memory-bound (LLC MPKI:u 0.800 → 2.100)"
+			cause(&base, &with("cache MPKI:u", 2.1), Some(0.1)).unwrap(),
+			"memory-bound (cache MPKI:u 0.800 → 2.100)"
 		);
 		// Under a quarter more, or a tenth of a miss, is no cause.
-		assert_eq!(cause(&base, &with("LLC MPKI:u", 0.95), Some(0.1)), None);
+		assert_eq!(cause(&base, &with("cache MPKI:u", 0.95), Some(0.1)), None);
 		assert_eq!(
 			cause(&base, &with("branch miss rate:u", 3.4), Some(0.1)).unwrap(),
 			"branch mispredicts (branch miss rate:u 1.00% → 3.40%)"
-		);
-		assert_eq!(
-			cause(&base, &with("cycles/ref-cycles:u", 1.1), Some(0.05)).unwrap(),
-			"throttled (cycles/ref-cycles:u 1.200 → 1.100)"
 		);
 		assert_eq!(
 			cause(&base, &with("CPUs busy", 0.7), Some(0.3)).unwrap(),
@@ -1035,12 +842,12 @@ mod tests {
 		// A count's headline is its instructions, which explain nothing more.
 		assert_eq!(cause(&base, &with("instructions:u", 1200.0), None), None);
 		// Two causes at most, the likelier first.
-		let mut head = with("LLC MPKI:u", 2.1);
-		head.iter_mut().find(|m| m.name == "cycles/ref-cycles:u").unwrap().value = 1.0;
+		let mut head = with("cache MPKI:u", 2.1);
+		head.iter_mut().find(|m| m.name == "CPUs busy").unwrap().value = 0.7;
 		head.iter_mut().find(|m| m.name == "branch miss rate:u").unwrap().value = 3.0;
 		assert_eq!(
-			cause(&base, &head, Some(0.2)).unwrap(),
-			"throttled (cycles/ref-cycles:u 1.200 → 1.000); memory-bound (LLC MPKI:u 0.800 → 2.100)"
+			cause(&base, &head, Some(0.3)).unwrap(),
+			"off-CPU (CPUs busy 0.980 CPUs → 0.700 CPUs); memory-bound (cache MPKI:u 0.800 → 2.100)"
 		);
 	}
 
@@ -1049,29 +856,21 @@ mod tests {
 		let base = side(&[
 			("instructions:u", 1000.0, "events"),
 			("branches:u", 100.0, "events"),
-			("L1d MPKI:u", 2.0, "MPKI"),
-			("topdown frontend bound", 10.0, "%"),
+			("cache MPKI:u", 2.0, "MPKI"),
 		]);
-		let mut head = base.clone();
-		head[3].value = 12.0;
+		let head = base.clone();
 		assert_eq!(
 			cause(&base, &head, Some(0.02)).unwrap(),
-			"likely code alignment (same instructions, branches, and misses; topdown frontend bound 10.00% → 12.00%)"
+			"likely code alignment (same instructions, branches, and misses)"
 		);
-		// Past a few percent, or with more work or misses, or a frontend no busier, it is not one.
+		// Past a few percent, or with more work or misses, it is not one.
 		assert_eq!(cause(&base, &head, Some(0.1)), None);
-		assert_eq!(cause(&base, &base, Some(0.02)), None);
 		let mut more = head.clone();
 		more[0].value = 1007.0;
 		assert_eq!(cause(&base, &more, Some(0.02)), None);
 		let mut missed = head.clone();
 		missed[2].value = 2.3;
 		assert_eq!(cause(&base, &missed, Some(0.02)), None);
-		// A PMU without the breakdown says only the counts held.
-		assert_eq!(
-			cause(&base[..3], &head[..3], Some(0.02)).unwrap(),
-			"likely code alignment (same instructions, branches, and misses)"
-		);
 		// Nor without a miss counted on both sides to call the same.
 		let unmissed = |side: &[Measure]| [side[0].clone(), side[1].clone()];
 		assert_eq!(cause(&unmissed(&base), &unmissed(&head), Some(0.02)), None);
@@ -1096,41 +895,17 @@ mod tests {
 
 	#[test]
 	fn a_sampled_measure_counts_only_past_its_spread() {
-		let base = vec![sampled("LLC MPKI:u", 1.0, (0.5, 2.0), "MPKI")];
-		let within = vec![sampled("LLC MPKI:u", 1.9, (1.5, 2.5), "MPKI")];
-		let beyond = vec![sampled("LLC MPKI:u", 3.0, (2.5, 3.5), "MPKI")];
+		let base = vec![sampled("cache MPKI:u", 1.0, (0.5, 2.0), "MPKI")];
+		let within = vec![sampled("cache MPKI:u", 1.9, (1.5, 2.5), "MPKI")];
+		let beyond = vec![sampled("cache MPKI:u", 3.0, (2.5, 3.5), "MPKI")];
 		assert_eq!(cause(&base, &within, Some(0.1)), None);
 		assert!(cause(&base, &beyond, Some(0.1)).unwrap().starts_with("memory-bound"));
 		assert!(cause(&base, &beyond, None).unwrap().starts_with("memory-bound"));
 		// A side counted once, as before a benchmark gained a thread, is its one value.
-		let once = vec![Measure::new("LLC MPKI:u", 1.0, "MPKI")];
-		let wide = vec![sampled("LLC MPKI:u", 2.0, (0.8, 3.0), "MPKI")];
+		let once = vec![Measure::new("cache MPKI:u", 1.0, "MPKI")];
+		let wide = vec![sampled("cache MPKI:u", 2.0, (0.8, 3.0), "MPKI")];
 		assert_eq!(cause(&once, &wide, None), None);
 		assert!(cause(&once, &beyond, None).unwrap().starts_with("memory-bound"));
-	}
-
-	#[test]
-	fn a_parent_share_names_only_its_broad_category() {
-		let side = |backend, memory, bad, mispredicts| {
-			vec![
-				Measure::new("topdown backend bound", backend, "%"),
-				Measure::new("topdown memory bound", memory, "%"),
-				Measure::new("topdown bad speculation", bad, "%"),
-				Measure::new("topdown branch mispredicts", mispredicts, "%"),
-			]
-		};
-		let base = side(30.0, 20.0, 5.0, 4.0);
-		// Core-bound arithmetic and machine clears, the children that would be specific held.
-		assert_eq!(
-			cause(&base, &side(40.0, 20.0, 10.0, 4.0), None).unwrap(),
-			"backend-bound (topdown backend bound 30.00% → 40.00%); \
-			 bad speculation (topdown bad speculation 5.00% → 10.00%)"
-		);
-		assert_eq!(
-			cause(&base, &side(40.0, 30.0, 10.0, 9.0), None).unwrap(),
-			"memory-bound (topdown memory bound 20.00% → 30.00%); \
-			 branch mispredicts (topdown branch mispredicts 4.00% → 9.00%)"
-		);
 	}
 
 	/// The kinds a single run with `measures` alone flags, likeliest first.
@@ -1147,12 +922,10 @@ mod tests {
 	#[test]
 	fn flags_each_measure_past_its_threshold_and_none_short_of_it() {
 		for (name, unit, short, past, kind) in [
-			("LLC MPKI:u", "MPKI", 0.9, 1.5, "ll-misses"),
+			("cache MPKI:u", "MPKI", 0.9, 1.5, "ll-misses"),
 			("LL MPKI", "MPKI", 0.9, 1.5, "ll-misses"),
-			("L1d MPKI:u", "MPKI", 19.0, 25.0, "l1d-misses"),
+			("L1d MPKI", "MPKI", 19.0, 25.0, "l1d-misses"),
 			("L1i MPKI", "MPKI", 4.0, 6.0, "l1i-misses"),
-			("dTLB MPKI:u", "MPKI", 0.5, 2.0, "dtlb-misses"),
-			("iTLB MPKI:u", "MPKI", 0.5, 2.0, "itlb-misses"),
 			("branch miss rate:u", "%", 4.0, 8.0, "branch-misses"),
 			("branch MPKI", "MPKI", 4.0, 8.0, "branch-misses"),
 			("kernel time share", "%", 10.0, 30.0, "kernel"),
@@ -1205,10 +978,10 @@ mod tests {
 		assert!(cold(&call(12_000.0, 8_000.0)).is_empty());
 		// Without the misses the ratio divides, a cold call flags none.
 		assert!(cold(&short[..3]).is_empty());
-		// A native ratio's own event, in its ring.
+		// A native ratio's own event.
 		let native = [
-			Measure::new("LLC MPKI:u", 5.0, "MPKI"),
-			Measure::new("LLC-load-misses:u", 20_000.0, "events"),
+			Measure::new("cache MPKI:u", 5.0, "MPKI"),
+			Measure::new("cache-misses:u", 20_000.0, "events"),
 		];
 		assert_eq!(cold(&native), ["ll-misses"]);
 		assert!(cold(&native[..1]).is_empty());
@@ -1226,39 +999,24 @@ mod tests {
 	#[test]
 	fn a_sampled_measure_flags_only_when_its_whole_spread_is_past() {
 		// Above: the least must exceed it.
-		assert!(kinds(&[sampled("LLC MPKI:u", 2.0, (0.8, 3.0), "MPKI")]).is_empty());
-		assert_eq!(kinds(&[sampled("LLC MPKI:u", 2.0, (1.2, 3.0), "MPKI")]), ["ll-misses"]);
+		assert!(kinds(&[sampled("cache MPKI:u", 2.0, (0.8, 3.0), "MPKI")]).is_empty());
+		assert_eq!(
+			kinds(&[sampled("cache MPKI:u", 2.0, (1.2, 3.0), "MPKI")]),
+			["ll-misses"]
+		);
 		// Below: the most must stay under it.
 		assert!(kinds(&[sampled("CPUs busy", 0.5, (0.3, 0.95), "CPUs")]).is_empty());
 		assert_eq!(kinds(&[sampled("CPUs busy", 0.5, (0.3, 0.8), "CPUs")]), ["off-cpu"]);
 		assert!(kinds(&[sampled("major faults", 1.0, (0.0, 2.0), "faults")]).is_empty());
-		// The kernel's strongest share past its threshold, of the instructions only where no
-		// inherited counter added its own work to them.
-		let shares = [
-			Measure::new("kernel instruction share", 30.0, "%"),
-			Measure::new("kernel time share", 10.0, "%"),
-		];
-		let cited = |inherited: bool| {
-			findings(&Single {
-				measures: &shares,
-				inherited,
-				..Single::default()
-			})
-			.into_iter()
-			.map(|finding| finding.evidence[0].measure.name.clone())
-			.collect::<Vec<_>>()
-		};
-		assert_eq!(cited(false), ["kernel instruction share"]);
-		assert!(cited(true).is_empty());
 		// The impact is the bound nearest the threshold over it.
 		let found = findings(&Single {
-			measures: &[sampled("LLC MPKI:u", 3.0, (2.0, 5.0), "MPKI")],
+			measures: &[sampled("cache MPKI:u", 3.0, (2.0, 5.0), "MPKI")],
 			..Single::default()
 		});
 		assert_eq!(found[0].impact, 2.0);
 		assert_eq!(found[0].severity(), "medium");
 		let report = found[0].report();
-		assert_eq!(report["evidence"][0]["measure"], "LLC MPKI:u");
+		assert_eq!(report["evidence"][0]["measure"], "cache MPKI:u");
 		assert_eq!(report["evidence"][0]["lower"], 2);
 		assert_eq!(report["evidence"][0]["threshold"], 1);
 		assert_eq!(report["evidence"][0]["direction"], "above");
@@ -1282,32 +1040,6 @@ mod tests {
 		// A net change to the heap, either way, flags nothing.
 		assert!(kinds(&heap(10.0, 4096.0, 4096.0, 4096.0)).is_empty());
 		assert!(kinds(&heap(10.0, 0.0, 0.0, -1_000_000.0)).is_empty());
-	}
-
-	#[test]
-	fn names_where_the_core_stalls() {
-		let stalled = |backend: f64, memory: Option<f64>| {
-			let mut measures = vec![
-				Measure::new("IPC:u", 0.4, "instructions/cycle"),
-				Measure::new("topdown retiring", 20.0, "%"),
-				Measure::new("topdown bad speculation", 10.0, "%"),
-				Measure::new("topdown frontend bound", 30.0, "%"),
-				Measure::new("topdown backend bound", backend, "%"),
-			];
-			if let Some(memory) = memory {
-				measures.push(Measure::new("topdown memory bound", memory, "%"));
-				measures.push(Measure::new("topdown core bound", backend - memory, "%"));
-			}
-			measures
-		};
-		assert_eq!(kinds(&stalled(40.0, Some(30.0))), ["memory-bound"]);
-		assert_eq!(kinds(&stalled(40.0, Some(10.0))), ["core-bound"]);
-		assert_eq!(kinds(&stalled(40.0, None)), ["backend-bound"]);
-		assert_eq!(kinds(&stalled(20.0, None)), ["frontend-bound"]);
-		// A core that retires well flags no stall, whatever its breakdown.
-		let mut retiring = stalled(40.0, Some(30.0));
-		retiring[0].value = 2.5;
-		assert!(kinds(&retiring).is_empty());
 	}
 
 	#[test]
