@@ -85,10 +85,9 @@ const SIMULATED: [(&[&str], &str); 4] = [
 
 /// The ratios that derive from a benchmark's `measures`, each where the run took what it divides:
 /// misses per thousand instructions and the branch miss rate, natively in user space or as
-/// Callgrind simulates them; and when `timed`, as `bench` is, the clock its cycles over its user
-/// time estimate. A ratio of a sampled measure is sampled, its spread the widest its inputs'
-/// allow.
-pub fn derive(measures: &[Measure], timed: bool) -> Vec<Measure> {
+/// Callgrind simulates them. A ratio of a sampled measure is sampled, its spread the widest its
+/// inputs' allow.
+pub fn derive(measures: &[Measure]) -> Vec<Measure> {
 	let mut out = Vec::new();
 	let mut per_thousand = |misses: Option<Span>, instructions: Option<Span>, name: &str| {
 		if let Some(mpki) = misses.zip(instructions).and_then(|(m, i)| m.over(i, 1000.0)) {
@@ -116,16 +115,6 @@ pub fn derive(measures: &[Measure], timed: bool) -> Vec<Measure> {
 		sum(measures, &["conditional branches", "indirect branches"]),
 		"branch miss rate",
 	));
-	// User time is the only clock: it covers what a sample ran between calls, and the timed process
-	// rather than the counted one, so it only estimates.
-	if timed {
-		out.extend(
-			find(measures, "cycles:u")
-				.zip(find(measures, "user time"))
-				.and_then(|(cycles, user)| cycles.over(user, 1.0))
-				.map(|clock| clock.measure("estimated clock:u", "GHz")),
-		);
-	}
 	out
 }
 
@@ -717,28 +706,18 @@ mod tests {
 			Measure::new("branch-misses:u", 8.0, "events"),
 			Measure::new("cycles:u", 1000.0, "events"),
 			Measure::new("user time", 250.0, "ns"),
-			Measure::new("system time", 750.0, "ns"),
 			// A count per byte divides nothing.
 			Measure::new("instructions:u/byte", 1.0, "events/byte"),
 		];
-		let derived = derive(&measures, true);
+		let derived = derive(&measures);
 		let value = |name: &str| get(&derived, name).value;
 		assert_eq!(value("cache MPKI:u"), 1.5);
 		assert_eq!(value("branch MPKI:u"), 4.0);
 		assert_eq!(value("branch miss rate:u"), 2.0);
-		assert_eq!(value("estimated clock:u"), 4.0);
-		assert_eq!(get(&derived, "estimated clock:u").unit, "GHz");
+		assert_eq!(derived.len(), 3);
 		assert!(derived.iter().all(|measure| measure.spread.is_none()));
-		// A count has no time to estimate a clock from.
-		assert!(derive(&measures, false).iter().all(|m| m.name != "estimated clock:u"));
-		// User time that spans zero may be none at all, so no clock is estimated over it.
-		let sub_tick = [
-			Measure::new("cycles:u", 1000.0, "events"),
-			sampled("user time", 100.0, (0.0, 250.0), "ns"),
-		];
-		assert!(derive(&sub_tick, true).iter().all(|m| m.name != "estimated clock:u"));
 		// Nothing to divide by, nothing derived.
-		assert!(derive(&[Measure::new("instructions:u", 0.0, "events")], true).is_empty());
+		assert!(derive(&[Measure::new("instructions:u", 0.0, "events")]).is_empty());
 	}
 
 	#[test]
@@ -756,7 +735,7 @@ mod tests {
 			Measure::new("indirect branches", 100.0, "events"),
 			Measure::new("indirect mispredicts", 1.0, "events"),
 		];
-		let derived = derive(&measures, false);
+		let derived = derive(&measures);
 		let value = |name: &str| get(&derived, name).value;
 		assert_eq!(value("L1i MPKI"), 0.1);
 		assert_eq!(value("L1d MPKI"), 3.0);
@@ -772,7 +751,7 @@ mod tests {
 			sampled("instructions:u", 1000.0, (900.0, 1100.0), "events"),
 			Measure::new("cache-misses:u", 10.0, "events"),
 		];
-		let derived = derive(&measures, false);
+		let derived = derive(&measures);
 		let mpki = get(&derived, "cache MPKI:u");
 		assert_eq!(mpki.value, 10.0);
 		let (least, most) = mpki.spread.unwrap();
@@ -782,13 +761,10 @@ mod tests {
 		);
 		// A sampled denominator that may be zero bounds nothing.
 		assert!(
-			derive(
-				&[
-					sampled("instructions:u", 10.0, (0.0, 20.0), "events"),
-					Measure::new("cache-misses:u", 1.0, "events"),
-				],
-				false
-			)
+			derive(&[
+				sampled("instructions:u", 10.0, (0.0, 20.0), "events"),
+				Measure::new("cache-misses:u", 1.0, "events"),
+			])
 			.is_empty()
 		);
 	}
@@ -883,13 +859,6 @@ mod tests {
 		assert_eq!(cause(&unmissed(&base), &unmissed(&head), Some(0.02)), None);
 		// A count has no time to shift.
 		assert_eq!(cause(&base, &head, None), None);
-	}
-
-	#[test]
-	fn an_estimated_clock_alone_names_no_throttle() {
-		let base = [Measure::new("estimated clock:u", 4.0, "GHz")];
-		let head = [Measure::new("estimated clock:u", 3.0, "GHz")];
-		assert_eq!(cause(&base, &head, Some(0.2)), None);
 	}
 
 	#[test]

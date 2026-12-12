@@ -809,7 +809,7 @@ test sandbox through the executable batches run through, whose confinement decid
 
 | check | for | probes |
 | --- | --- | --- |
-| `bench_counters` | `bench` | the counters `bench` opens, on its own PMU |
+| `bench_counters` | `bench` | the counters `bench` opens, on its own PMU; `unsupported`, with nothing to grant, off x86_64 Linux |
 | `sampling` | `inspect --native` | `cycles:pp`, for [native inspection](#inspect); a refusal on a host that already grants perf access, as a container's seccomp gives, is `indeterminate` |
 | `valgrind` | `sim`, `inspect` | Valgrind's version |
 | `valgrind_cpu_features` | `sim` | the [CPU features Valgrind hides](#cpu-features-valgrind-hides) |
@@ -1130,10 +1130,7 @@ does, each where the run took what it divides, into the details table and `--rep
   measures both, sampled between the least
   and most one sample was, since the scheduler moves it. Under one, the process was off the CPU,
   as on a lock or I/O, or when the host ran something else; over one, it ran threads in parallel,
-  any of the process's beside the benchmark's own included;
-- under `bench`, an `estimated clock:u` in GHz, the counted cycles over the timed process's user
-  time, which also holds what a sample ran between calls. The estimate requires the user-time
-  range to stay above zero.
+  any of the process's beside the benchmark's own included.
 
 A ratio of a sampled measure is sampled, its spread the widest its inputs' allow. A percentage's
 change shows in points (`pp`).
