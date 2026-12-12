@@ -601,140 +601,8 @@ struct Probed {
 	launch: BTreeMap<String, String>,
 }
 
-/// Cargo's view of a build before compiling its benchmark targets.
-pub(crate) struct ArtifactBuild {
-	pub(crate) cargo: String,
-	pub(crate) compilers: BTreeMap<String, String>,
-	pub(crate) flags: HostFlags,
-	pub(crate) features: Vec<String>,
-	pub(crate) config: Vec<(String, String)>,
-	pub(crate) launch: BTreeMap<String, String>,
-	pub(crate) sysroot: PathBuf,
-	pub(crate) workspace: PathBuf,
-	pub(crate) packages: BTreeMap<PathBuf, BTreeSet<String>>,
-}
-
-/// Probes Cargo's configuration, compiler and launch environment without building the workspace.
-pub(crate) fn artifact_build(
-	dir: &Path,
-	args: &[String],
-	repo: &Path,
-	source_repo: &Path,
-) -> Result<ArtifactBuild, String> {
-	let workspace = workspace_root(dir, args)?;
-	let lockfile = workspace.join("Cargo.lock");
-	let tracked = lockfile
-		.strip_prefix(repo)
-		.map_err(|_| "the Cargo workspace is outside the checkout")?;
-	let tracked = tracked.to_str().ok_or("the Cargo.lock path is not UTF-8")?;
-	crate::compare::git(repo, &["ls-files", "--error-unmatch", "--", tracked])
-		.map_err(|_| "saved builds require a tracked Cargo.lock".to_owned())?;
-	let metadata = workspace_metadata(dir, args)?;
-	let mut packages = BTreeMap::new();
-	for package in metadata["packages"]
-		.as_array()
-		.ok_or("cargo metadata listed no packages")?
-	{
-		if package["source"].is_null() {
-			let manifest = package["manifest_path"]
-				.as_str()
-				.ok_or("cargo metadata omitted a package manifest")?;
-			let resolved = Path::new(manifest)
-				.canonicalize()
-				.map_err(|e| format!("cannot resolve {manifest}: {e}"))?;
-			let relative = resolved
-				.strip_prefix(repo)
-				.map_err(|_| format!("workspace package {manifest} is outside the checkout"))?;
-			let targets = package["targets"]
-				.as_array()
-				.ok_or("cargo metadata omitted package targets")?;
-			packages.insert(
-				relative.parent().ok_or("package manifest has no directory")?.to_owned(),
-				targets
-					.iter()
-					.filter(|target| {
-						target["kind"]
-							.as_array()
-							.is_some_and(|kinds| kinds.iter().any(|kind| kind == "bench"))
-					})
-					.filter_map(|target| target["name"].as_str().map(str::to_owned))
-					.collect(),
-			);
-		}
-	}
-	let env = variables(std::env::vars_os());
-	if let Some(source) = configured_runner(dir, args, &env)? {
-		return Err(format!("{source} sets a runner in place of swole's"));
-	}
-	let config = config(dir, args, &env)?;
-	let sources: Vec<_> = config.files.iter().chain(&config.cli).collect();
-	let mut names = BTreeSet::from(["CARGO".to_owned()]);
-	for source in &sources {
-		if Path::new(&source.name)
-			.canonicalize()
-			.is_ok_and(|path| path.starts_with(source_repo))
-		{
-			return Err("saved builds cannot read Cargo configuration from the original working tree".to_owned());
-		}
-		if let Some(table) = source.table.get("env").and_then(toml::Value::as_table) {
-			for name in table.keys() {
-				if name.contains(['\r', '\n', '=']) || library_path() == name {
-					return Err(format!("saved builds cannot reconstruct Cargo's [env] {name:?}"));
-				}
-				names.insert(name.clone());
-			}
-		}
-	}
-	let found = probe_with_env(dir, args, &env, &names.into_iter().collect::<Vec<_>>())?;
-	let first = &found[0];
-	let mut flags_command = Command::new("cargo");
-	let flags = rustflags_with_probe(
-		&mut flags_command,
-		dir,
-		args,
-		&env,
-		&bench_flags(&workspace)?,
-		Some(found.clone()),
-	)?;
-	let mut launch = first.launch.clone();
-	for (key, value) in flags_command.get_envs() {
-		if let Some(value) = value {
-			launch.insert(key.to_string_lossy().into_owned(), value.to_string_lossy().into_owned());
-		}
-	}
-	let features = resolved(&found, &flags.flags, dir, &env)?;
-	let cargo = command(Path::new("cargo"), dir, &env, &["-vV"])?;
-	let compilers = found
-		.iter()
-		.map(|target| Ok((target.target.clone(), command(&target.rustc, dir, &env, &["-vV"])?)))
-		.collect::<Result<_, String>>()?;
-	let sysroot = PathBuf::from(command(&first.rustc, dir, &env, &["--print", "sysroot"])?.trim());
-	Ok(ArtifactBuild {
-		cargo,
-		compilers,
-		flags,
-		features,
-		sysroot,
-		workspace,
-		packages,
-		config: sources
-			.into_iter()
-			.map(|source| (source.name.clone(), source.table.to_string()))
-			.collect(),
-		launch,
-	})
-}
-
-/// Cargo's choice of dynamic library search variable for a native launch.
-pub(crate) fn library_path() -> &'static str {
-	if cfg!(target_os = "macos") {
-		"DYLD_FALLBACK_LIBRARY_PATH"
-	} else {
-		"LD_LIBRARY_PATH"
-	}
-}
-
 /// Cargo's workspace metadata without resolving dependencies.
+#[cfg(unix)]
 pub(crate) fn workspace_metadata(dir: &Path, args: &[String]) -> Result<Value, String> {
 	let mut command = vec!["metadata", "--format-version", "1", "--no-deps"];
 	command.extend(reach(args));
@@ -1101,18 +969,9 @@ pub(crate) struct Discovered {
 
 impl Discovered {
 	/// The environment Cargo's compilation units report reading.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	pub(crate) fn build_env(&self) -> &BTreeSet<String> {
 		&self.read.env
-	}
-
-	/// Native library directories belonging to the host rather than the checkout or build.
-	pub(crate) fn native_paths(&self) -> &BTreeSet<PathBuf> {
-		&self.read.native_paths
-	}
-
-	/// Build script declarations concerning pkg-config and its search directories.
-	pub(crate) fn pkg_config_scripts(&self) -> &[PkgConfigScript] {
-		&self.read.pkg_config_scripts
 	}
 
 	/// One runnable job per listed benchmark.
@@ -1215,6 +1074,7 @@ impl Discovered {
 
 impl Listed {
 	/// Whether the target can be timed by the swole harness.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	pub(crate) fn swole(&self) -> bool {
 		self.harness == Harness::Swole
 	}
@@ -1255,27 +1115,6 @@ impl Listed {
 		(trace.processes == 1).then_some(trace)
 	}
 
-	/// Lists a saved target using the same harness check as a fresh build.
-	pub(crate) fn saved(target: Target, launch: Launch, root: &Path, names: &[String]) -> Result<Self, String> {
-		match list(&target, &launch, root)? {
-			Some((Harness::Swole, listed)) if listed == names => Ok(Self {
-				target,
-				launch,
-				harness: Harness::Swole,
-				names: listed,
-				valgrind_only: BTreeSet::new(),
-				#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-				native_names: None,
-			}),
-			_ => Err(format!("{} listed different benchmarks than the manifest", target.name)),
-		}
-	}
-
-	/// One native job per benchmark in the target.
-	pub(crate) fn saved_jobs(self, root: &Path, rustflags: &HostFlags) -> Vec<Job> {
-		self.jobs(root, &Read::default(), rustflags).collect()
-	}
-
 	fn jobs(&self, root: &Path, read: &Read, rustflags: &HostFlags) -> impl Iterator<Item = Job> {
 		self.names.iter().cloned().map(move |name| {
 			let mut command = self.launch.command(&self.target.executable, root);
@@ -1304,13 +1143,12 @@ impl Listed {
 pub(crate) fn discover(
 	dir: &Path,
 	how: &Build,
-	export_root: Option<&Path>,
 	note: impl FnMut(&Value) -> Result<(), String>,
 ) -> Result<Discovered, String> {
 	let args = how.args;
 	let workspace = workspace_root(dir, args)?;
 	let root = codspeed_root(&workspace)?;
-	let (targets, mut read, rustflags) = build(dir, args, &workspace, export_root, note)?;
+	let (targets, mut read, rustflags) = build(dir, args, &workspace, note)?;
 	let canonical = workspace.canonicalize().unwrap_or_else(|_| workspace.clone());
 	// The whole checkout, not only the workspace: a nested one reads its repository's fixtures.
 	read.owned.insert(canonical.clone(), "workspace".to_owned());
@@ -1346,12 +1184,6 @@ pub(crate) fn discover(
 	let mut unlisted = false;
 	for ((target, launch), listed) in targets.into_iter().zip(listed) {
 		let Some((harness, names)) = listed? else {
-			if export_root.is_some() {
-				return Err(format!(
-					"cannot export {}: the target did not identify a benchmark harness",
-					target.name
-				));
-			}
 			eprintln!(
 				"swole: benchmark target {} lists no benchmark through swole or CodSpeed's crates, so adds none",
 				target.name
@@ -1366,7 +1198,7 @@ pub(crate) fn discover(
 			eprintln!("swole: benchmark target {} lists no benchmarks", target.name);
 			// A harness target is kept, which may list some under `sim`'s Valgrind, as one whose
 			// benchmarks need a CPU feature the host lacks and a fallback has.
-			if export_root.is_none() && harness != Harness::Swole {
+			if harness != Harness::Swole {
 				#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 				{
 					unlisted = true;
@@ -1426,13 +1258,13 @@ fn portable(name: &str) -> String {
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
 /// benchmarks each has as a job, one benchmark a process.
 pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
-	Ok(discover(dir, how, None, |_| Ok(()))?.jobs())
+	Ok(discover(dir, how, |_| Ok(()))?.jobs())
 }
 
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and names the
 /// benchmarks they have, sorted, without running any but CodSpeed's crates'.
 pub fn names(dir: &Path, how: &Build) -> Result<Vec<String>, String> {
-	let mut names: Vec<String> = discover(dir, how, None, |_| Ok(()))?
+	let mut names: Vec<String> = discover(dir, how, |_| Ok(()))?
 		.listed
 		.into_iter()
 		.flat_map(|listed| listed.names)
@@ -2260,7 +2092,6 @@ fn build(
 	dir: &Path,
 	args: &[String],
 	workspace: &Path,
-	export_root: Option<&Path>,
 	mut note: impl FnMut(&Value) -> Result<(), String>,
 ) -> Result<Built, String> {
 	let exe = crate::perf::helper()?;
@@ -2321,7 +2152,6 @@ fn build(
 	let mut child = cargo.spawn().map_err(|e| format!("cannot run cargo: {e}"))?;
 	let stdout = child.stdout.take().expect("stdout is piped");
 	let mut units = inputs::Units::default();
-	let mut native = NativeInputs::default();
 	let built = (|| {
 		let mut targets = Vec::new();
 		for line in BufReader::new(stdout).lines() {
@@ -2329,10 +2159,6 @@ fn build(
 			let message: Value =
 				serde_json::from_str(&line).map_err(|e| format!("cargo printed a line not JSON ({e}): {line}"))?;
 			note(&message)?;
-			if let Some(root) = export_root {
-				check_package(&message, root)?;
-				native.note(&message)?;
-			}
 			units.note(&message)?;
 			if let Some(target) = bench(&message)? {
 				targets.push(target);
@@ -2353,7 +2179,6 @@ fn build(
 	if !status.success() {
 		return Err(format!("cargo bench failed ({status})"));
 	}
-	let (native_paths, pkg_config_scripts) = native.resolve(export_root.unwrap_or(dir), workspace)?;
 	let mut launches = launches(captures)?;
 	#[cfg(unix)]
 	if !relinked.is_empty() {
@@ -2401,8 +2226,6 @@ fn build(
 		env: units.env(&env, &reruns)?,
 		owned: units.outputs(),
 		scratch: units.scratch(),
-		native_paths,
-		pkg_config_scripts,
 	};
 	let built = built
 		.into_iter()
@@ -2430,139 +2253,6 @@ fn build(
 		})
 		.collect::<Result<_, String>>()?;
 	Ok((built, read, rustflags))
-}
-
-fn check_package(message: &Value, root: &Path) -> Result<(), String> {
-	if message["reason"] != "compiler-artifact" {
-		return Ok(());
-	}
-	let id = message["package_id"]
-		.as_str()
-		.ok_or("cargo reported an artifact without a package id")?;
-	// A lockfile pins registry and Git dependencies. Cargo's build messages identify the path
-	// dependencies that the actual selectors activated, including those beyond the default features.
-	if id.starts_with("path+") {
-		let manifest = message["manifest_path"]
-			.as_str()
-			.ok_or("cargo reported a path package without a manifest")?;
-		let resolved = Path::new(manifest)
-			.canonicalize()
-			.map_err(|e| format!("cannot resolve {manifest}: {e}"))?;
-		if !resolved.starts_with(root) {
-			return Err(format!("path dependency {manifest} is outside the checkout"));
-		}
-	}
-	Ok(())
-}
-
-/// A build script that reports using pkg-config, and the inputs it declares to Cargo.
-#[derive(Clone)]
-pub(crate) struct PkgConfigScript {
-	pub(crate) package: PathBuf,
-	pub(crate) variables: BTreeSet<String>,
-	pub(crate) watched: BTreeSet<PathBuf>,
-}
-
-#[derive(Default)]
-struct NativeInputs {
-	packages: BTreeMap<String, PathBuf>,
-	scripts: Vec<Value>,
-}
-
-impl NativeInputs {
-	fn note(&mut self, message: &Value) -> Result<(), String> {
-		match message["reason"].as_str() {
-			Some("compiler-artifact") if message["target"]["kind"][0] == "custom-build" => {
-				let id = message["package_id"]
-					.as_str()
-					.ok_or("cargo omitted a build script's package id")?;
-				let manifest = message["manifest_path"]
-					.as_str()
-					.ok_or("cargo omitted a build script's manifest")?;
-				let package = Path::new(manifest)
-					.parent()
-					.ok_or("build script manifest has no package directory")?;
-				self.packages.insert(id.to_owned(), package.to_owned());
-			}
-			Some("build-script-executed") => self.scripts.push(message.clone()),
-			_ => {}
-		}
-		Ok(())
-	}
-
-	fn resolve(self, root: &Path, workspace: &Path) -> Result<(BTreeSet<PathBuf>, Vec<PkgConfigScript>), String> {
-		let mut paths = BTreeSet::new();
-		let mut pkg_config = Vec::new();
-		for message in self.scripts {
-			let id = message["package_id"]
-				.as_str()
-				.ok_or("cargo omitted a build script's package id")?;
-			let package = self
-				.packages
-				.get(id)
-				.ok_or_else(|| format!("cargo omitted the build script artifact for {id}"))?;
-			let out = message["out_dir"]
-				.as_str()
-				.ok_or("cargo reported a build script without OUT_DIR")?;
-			let (_, text) = inputs::build_script_output(Path::new(out))?;
-			let out = Path::new(out)
-				.canonicalize()
-				.map_err(|e| format!("cannot resolve {out}: {e}"))?;
-			let mut variables = BTreeSet::new();
-			let mut watched = BTreeSet::new();
-			for line in text.lines().map(str::trim) {
-				let directive = line.strip_prefix("cargo::").or_else(|| line.strip_prefix("cargo:"));
-				match directive.and_then(|line| line.split_once('=')) {
-					Some(("rerun-if-env-changed", name)) if pkg_config_var(name) => {
-						variables.insert(name.to_owned());
-					}
-					Some(("rerun-if-changed", path)) => {
-						watched.insert(package.join(path));
-					}
-					_ => {}
-				}
-			}
-			if !variables.is_empty() {
-				pkg_config.push(PkgConfigScript {
-					package: package.clone(),
-					variables,
-					watched,
-				});
-			}
-			let linked = message["linked_paths"]
-				.as_array()
-				.ok_or("cargo reported a build script without linked paths")?;
-			for entry in linked {
-				let entry = entry.as_str().ok_or("cargo reported a non-string link path")?;
-				let path = match entry.split_once('=') {
-					Some(("native" | "all", path)) => path,
-					Some(("dependency" | "crate" | "framework", _)) => continue,
-					_ => entry,
-				};
-				// Cargo invokes rustc from the workspace, even when a build script runs in its package.
-				let lookup = Path::new(path);
-				let path = workspace.join(lookup);
-				let resolved = match path.canonicalize() {
-					Ok(resolved) => resolved,
-					Err(err) if err.kind() == std::io::ErrorKind::NotFound => path.clone(),
-					Err(err) => return Err(format!("cannot resolve link path {}: {err}", path.display())),
-				};
-				if !resolved.starts_with(root) && !resolved.starts_with(&out) {
-					paths.insert(path.strip_prefix(workspace).unwrap_or(lookup).to_owned());
-				}
-			}
-		}
-		Ok((paths, pkg_config))
-	}
-}
-
-/// A variable that controls pkg-config, including the Rust pkg-config crate's targeted forms.
-pub(crate) fn pkg_config_var(name: &str) -> bool {
-	let base = name
-		.strip_prefix("HOST_")
-		.or_else(|| name.strip_prefix("TARGET_"))
-		.unwrap_or(name);
-	base == "PKG_CONFIG" || base.starts_with("PKG_CONFIG_") || name.ends_with("_NO_PKG_CONFIG")
 }
 
 fn bench_flags(workspace: &Path) -> Result<Flags, String> {
@@ -2609,9 +2299,6 @@ struct Read {
 	owned: BTreeMap<PathBuf, String>,
 	/// Where its benchmarks' setup writes scratch files, as [`inputs::Units::scratch`] names it.
 	scratch: BTreeSet<PathBuf>,
-	/// External native library directories reported by Cargo's build scripts during an export.
-	native_paths: BTreeSet<PathBuf>,
-	pkg_config_scripts: Vec<PkgConfigScript>,
 }
 
 /// What `target` is written with and the benchmarks it runs, as it names them when nothing
