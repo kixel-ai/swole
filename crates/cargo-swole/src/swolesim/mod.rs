@@ -588,7 +588,6 @@ pub(crate) fn measure(
 	};
 	let libc = measured_libc(&images).map_err(|e| format!("{label}: {e}"))?;
 	let mut measured = Vec::new();
-	let processes = images.len();
 	for image in images {
 		let Report {
 			dumps,
@@ -600,7 +599,6 @@ pub(crate) fn measure(
 			libc: _,
 		} = image;
 		let mut one = crate::inputs::Trace {
-			processes: 1,
 			libraries,
 			metadata,
 			..Default::default()
@@ -727,7 +725,6 @@ pub(crate) fn measure(
 	if let Some(name) = recorded.keys().next() {
 		return Err(format!("{label} recorded counts for unmeasured {name}"));
 	}
-	inputs.processes = processes;
 	inputs.metadata.insert(layout);
 	inputs.linked_library_path(launch.library_path_read().as_ref());
 	for (found, ..) in &mut measured {

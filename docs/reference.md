@@ -539,8 +539,9 @@ The preload records each path a process opens, stats, lists, or resolves (`open`
 `readlinkat`, `access`, `faccessat`, and `realpath`, with their `64` and fortified forms), and
 `getcwd`, with the error it found, if any, and a link's target, relative to the directory swole
 runs in when under it; a process's look at itself, under
-`/proc/self`, is left out. It also lists, without a path, each process or socket setup starts
-(`fork`, `posix_spawn`, `system`, `popen`, and `socket`), which enters no hash; a child that loads
+`/proc/self`, is left out. It also marks, once per kind and without a path or result, that the
+benchmark tried to start a process or socket (`fork`, `posix_spawn`, `system`, `popen`, and
+`socket`), which enters no hash; a child that loads
 the preload traces its own reads. A read inside a measured call costs instructions that move with
 the host: glibc's `getenv` scans the environment in order, so another variable before it moves
 the count, and a file's contents are the host's. So an exact count whose call reads a variable, a

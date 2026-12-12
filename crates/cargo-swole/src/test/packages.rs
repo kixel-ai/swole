@@ -189,34 +189,24 @@ impl Request {
 	/// `clippy` and with warnings denied unless `warnings`, or `None` where no manifest is found.
 	pub(crate) fn new(args: &[String], clippy: bool, warnings: bool) -> Result<Option<Self>, String> {
 		let cwd = std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
-		Self::at(&cwd, args, clippy, warnings, None)
-	}
-
-	fn at(
-		cwd: &Path,
-		args: &[String],
-		clippy: bool,
-		warnings: bool,
-		target: Option<&Path>,
-	) -> Result<Option<Self>, String> {
 		let start = match crate::cargo::manifest_path(args) {
 			Some(path) => cwd
 				.join(path)
 				.parent()
 				.map(Path::to_owned)
-				.unwrap_or_else(|| cwd.to_owned()),
-			None => cwd.to_owned(),
+				.unwrap_or_else(|| cwd.clone()),
+			None => cwd.clone(),
 		};
 		let Some(root) = root(&start) else {
 			return Ok(None);
 		};
-		let roots = Roots::new(&root, target)?;
+		let roots = Roots::new(&root, None)?;
 		let caller: BTreeMap<String, String> = std::env::vars_os()
 			.filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
 			.collect();
 		// Cargo's own reading of its configuration, `--config` files and includes among them.
-		let (mut files, configured) = crate::cargo::config_files(cwd, args, &caller)?;
-		files.extend(toolchain_files(cwd));
+		let (mut files, configured) = crate::cargo::config_files(&cwd, args, &caller)?;
+		files.extend(toolchain_files(&cwd));
 		let configs: Vec<Value> = files
 			.iter()
 			.map(|path| {

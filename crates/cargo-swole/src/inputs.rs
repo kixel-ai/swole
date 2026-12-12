@@ -44,8 +44,6 @@ pub struct Trace {
 	/// Whether every process that measured said when it measured a call, which a program need
 	/// not.
 	pub window: bool,
-	/// How many processes left a trace, the most any one count of the benchmark had.
-	pub processes: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -189,26 +187,15 @@ impl Opened {
 	}
 }
 
-/// Streams a file's 128-bit digest, as a host line names it, from a descriptor whose identity the
-/// caller verified: two SipHashes, one keyed by a prefix, with no dependency.
+/// Streams a file's BLAKE3 digest, as a host line names it, from a descriptor whose identity the
+/// caller verified: a specified hash, so no `rustc` release moves a series.
 #[cfg(unix)]
 pub(crate) fn hash_contents(file: &mut std::fs::File) -> std::io::Result<String> {
-	use std::hash::{DefaultHasher, Hasher as _};
-	use std::io::Read as _;
-	let (mut first, mut second) = (DefaultHasher::new(), DefaultHasher::new());
-	second.write(b"swole");
-	let mut block = vec![0u8; 1 << 16];
-	loop {
-		match file.read(&mut block) {
-			Ok(0) => return Ok(format!("{:016x}{:016x}", first.finish(), second.finish())),
-			Ok(n) => {
-				first.write(&block[..n]);
-				second.write(&block[..n]);
-			}
-			Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-			Err(e) => return Err(e),
-		}
-	}
+	Ok(blake3::Hasher::new()
+		.update_reader(file)?
+		.finalize()
+		.to_hex()
+		.to_string())
 }
 
 /// How the preload hashes a variable's value in a trace: 64-bit FNV-1a, as 16 hex digits.
@@ -652,7 +639,6 @@ impl Trace {
 		}
 		// Only the processes that measured say so, not another the job ran beside them.
 		trace.window = !pids.is_empty() && pids.iter().all(|pid| windowed.contains(*pid));
-		trace.processes = found.len();
 		if let Some(pid) = pids.iter().find(|pid| !found.contains(**pid)) {
 			return Err(format!(
 				"{label} measured a benchmark in process {pid}, which left no trace of what it read: it exited \
@@ -695,7 +681,6 @@ impl Trace {
 					open
 				}));
 		}
-		self.processes = self.processes.max(other.processes);
 	}
 
 	/// Each host path read and the verified contents of regular files opened for reading.
@@ -1291,6 +1276,20 @@ mod tests {
 		assert_eq!(entry("statx 0 /a mask=2047 flags=0x100").path, "/a");
 		assert!(Entry::parse("open").is_none());
 		assert!(Entry::parse("open x /a").is_none());
+	}
+
+	/// A file's digest enters every series that opens it, so its algorithm is pinned.
+	#[cfg(unix)]
+	#[test]
+	fn digests_a_file_with_a_pinned_hash() {
+		let path = std::env::temp_dir().join(format!("swole-digest-{}", std::process::id()));
+		std::fs::write(&path, "abc").unwrap();
+		let digest = hash_contents(&mut std::fs::File::open(&path).unwrap()).unwrap();
+		std::fs::remove_file(&path).unwrap();
+		assert_eq!(
+			digest,
+			"6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+		);
 	}
 
 	#[test]

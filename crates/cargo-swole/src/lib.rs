@@ -1392,25 +1392,17 @@ pub(crate) fn which(program: &str) -> Option<PathBuf> {
 		.and_then(|file| std::path::absolute(file).ok())
 }
 
-/// Counts the benchmarks in `dir` with `counter`: builds them, then runs each job. When
-/// `strict`, a wanted benchmark `dir` lacks fails it; a compare checks that across both trees.
-pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: bool) -> Result<Counts, String> {
-	let prepared = prepare(dir, options, counter)?;
-	measure_jobs(&prepared, options, counter, strict)
-}
-
 /// What [`prepare`] found: the jobs of the benchmarks in `dir`.
-pub(crate) struct Prepared {
-	pub(crate) dir: PathBuf,
-	pub(crate) jobs: Vec<Job>,
+struct Prepared {
+	dir: PathBuf,
+	jobs: Vec<Job>,
 	/// The benchmarks the host lists and the `sim` backend does not.
-	pub(crate) skipped: BTreeSet<String>,
+	skipped: BTreeSet<String>,
 }
 
-/// The jobs of the benchmarks in `dir`: builds them and lists what each runs, for
-/// [`measure_jobs`] to count as often as it is asked, without building or listing them again.
-/// Under `sim`, a harness target lists under the selected simulator too.
-pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Result<Prepared, String> {
+/// The jobs of the benchmarks in `dir`: builds them and lists what each runs. Under `sim`, a
+/// harness target lists under the selected simulator too.
+fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Result<Prepared, String> {
 	// Absolute, since each job runs in a directory of its own choosing.
 	let dir = dir
 		.canonicalize()
@@ -1418,7 +1410,7 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 	let dir = &dir;
 	let mut skipped = BTreeSet::new();
 	let jobs = if options.programs.is_empty() {
-		let mut found = cargo::discover(dir, &cargo::Build { args: &options.cargo }, |_| Ok(()))?;
+		let mut found = cargo::discover(dir, &cargo::Build { args: &options.cargo })?;
 		if counter.probe.valgrind_dir().is_some() {
 			skipped = found.under_valgrind()?;
 		} else {
@@ -1472,15 +1464,12 @@ pub(crate) fn vanished(simulator: &str, names: &[&str], hidden: &[&str]) -> Stri
 	format!("{} listed natively, absent under {simulator}; {why}", names.join(", "))
 }
 
-/// Counts the benchmarks of `jobs`, from [`prepare`] in `dir`, that `options` wants. When
-/// `strict`, a wanted benchmark none has fails it.
-pub(crate) fn measure_jobs(
-	prepared: &Prepared,
-	options: &Options,
-	counter: &Counter,
-	strict: bool,
-) -> Result<Counts, String> {
-	let Prepared { dir, jobs, skipped } = prepared;
+/// Counts the benchmarks in `dir` with `counter`: builds them, then runs each job `options`
+/// wants. When `strict`, a wanted benchmark `dir` lacks fails it; a compare checks that across
+/// both trees.
+pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: bool) -> Result<Counts, String> {
+	let Prepared { dir, jobs, skipped } = prepare(dir, options, counter)?;
+	let dir = &dir;
 	let valgrind = counter.probe.valgrind_dir().is_some();
 	let translated = !valgrind;
 	let preload = if valgrind { Some(preload::sim()?) } else { None };

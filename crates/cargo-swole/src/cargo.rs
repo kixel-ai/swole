@@ -1002,14 +1002,10 @@ impl Listed {
 /// benchmarks each has, with the workspace's root. A target that lists none, such as one whose
 /// benchmarks are all compiled out on this host, is left out, and named on stderr: whoever
 /// measures the jobs fails a run left with no benchmark.
-pub(crate) fn discover(
-	dir: &Path,
-	how: &Build,
-	note: impl FnMut(&Value) -> Result<(), String>,
-) -> Result<Discovered, String> {
+pub(crate) fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 	let args = how.args;
 	let workspace = workspace_root(dir, args)?;
-	let (targets, mut read, rustflags) = build(dir, args, &workspace, note)?;
+	let (targets, mut read, rustflags) = build(dir, args, &workspace)?;
 	let canonical = workspace.canonicalize().unwrap_or_else(|_| workspace.clone());
 	// The whole checkout, not only the workspace: a nested one reads its repository's fixtures.
 	read.owned.insert(canonical.clone(), "workspace".to_owned());
@@ -1091,13 +1087,13 @@ fn portable(name: &str) -> String {
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
 /// benchmarks each has as a job, one benchmark a process.
 pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
-	Ok(discover(dir, how, |_| Ok(()))?.jobs())
+	Ok(discover(dir, how)?.jobs())
 }
 
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and names the
 /// benchmarks they have, sorted, without running any.
 pub fn names(dir: &Path, how: &Build) -> Result<Vec<String>, String> {
-	let mut names: Vec<String> = discover(dir, how, |_| Ok(()))?
+	let mut names: Vec<String> = discover(dir, how)?
 		.listed
 		.into_iter()
 		.flat_map(|listed| listed.names)
@@ -1908,12 +1904,7 @@ fn arg_value<'a>(args: &'a [String], option: &str) -> Option<&'a str> {
 /// Builds every benchmark target and returns each with how Cargo launches it: `cargo bench` runs each through this executable as
 /// its runner, which records the launch rather than running it. And each variable the build read,
 /// as [`inputs::Units::env`] names it, and the rustflags the host gave it.
-fn build(
-	dir: &Path,
-	args: &[String],
-	workspace: &Path,
-	mut note: impl FnMut(&Value) -> Result<(), String>,
-) -> Result<Built, String> {
+fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String> {
 	let exe = crate::perf::helper()?;
 	let exe = exe.to_str().ok_or("swole's own path is not UTF-8")?;
 	// A launch's environment holds whatever secrets the caller exported, so it goes to a
@@ -1978,7 +1969,6 @@ fn build(
 			let line = line.map_err(|e| format!("cannot read cargo's output: {e}"))?;
 			let message: Value =
 				serde_json::from_str(&line).map_err(|e| format!("cargo printed a line not JSON ({e}): {line}"))?;
-			note(&message)?;
 			units.note(&message)?;
 			if let Some(target) = bench(&message)? {
 				targets.push(target);
