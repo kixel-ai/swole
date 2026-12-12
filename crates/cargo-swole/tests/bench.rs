@@ -220,11 +220,7 @@ fn times_each_harness_benchmark() {
 		.iter()
 		.map(|check| check["name"].as_str().unwrap())
 		.collect();
-	assert_eq!(
-		names,
-		["bench_counters", "perf_kernel", "cpufreq_governor"],
-		"{capabilities}"
-	);
+	assert_eq!(names, ["bench_counters", "perf_kernel"], "{capabilities}");
 	let stderr = String::from_utf8_lossy(&out.stderr);
 	// A hint only for what the host could grant.
 	let grantable = capabilities["checks"]
@@ -574,20 +570,16 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		assert!(row(name).contains('%'), "{}", row(name));
 	}
 	assert_eq!(report["benchmarks"][benchmark("own_to_own")]["change"]["value"], 2.0);
-	// Each paired change judged against the floor eight A/A pairs taught a cache that had none: a
-	// self-timed benchmark whose pairs never strayed flags any change, as its row says.
+	// Each paired change past 2% across its whole interval is slower, a self-timed benchmark's
+	// exact.
 	for name in ["work", "own_to_own"] {
 		let reported = &report["benchmarks"][benchmark(name)];
 		assert_eq!(reported["change"]["verdict"], "slower", "{reported}");
-		assert!(reported["change"]["cutoff"].as_f64().unwrap() >= 1.0, "{reported}");
-		assert_eq!(reported["noise"]["pairs"], 8, "{reported}");
+		assert!(
+			reported.get("noise").is_none() && reported["change"].get("cutoff").is_none(),
+			"{reported}"
+		);
 	}
-	assert_eq!(report["benchmarks"][benchmark("own_to_own")]["noise"]["deviation"], 0.0);
-	assert!(
-		row("own_to_own").contains("(no noise observed)"),
-		"{}",
-		row("own_to_own")
-	);
 	for (name, side, state) in [("own_gone", "base", "removed"), ("own_new", "head", "added")] {
 		let reported = &report["benchmarks"][benchmark(name)];
 		assert_eq!(reported["timers"], serde_json::json!({side: "own"}));
@@ -637,7 +629,7 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	);
 	assert!(row("gone").contains("| removed |"), "{table}");
 	assert!(row("new").contains("| added |"), "{table}");
-	// `+NN.NN%` and how it compares with its floor, then its interval.
+	// `+NN.NN%`, then its interval.
 	let change: f64 = row("work")
 		.split('|')
 		.nth(4)

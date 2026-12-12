@@ -20,25 +20,21 @@ mod diagnose;
 mod doctor;
 #[cfg(any(windows, test))]
 mod etw;
-/// No host but Linux leases a core.
+/// No host but Linux holds the bench lock or pins a CPU.
 #[cfg(not(target_os = "linux"))]
 mod cores {
 	pub enum Reservation {}
-
-	pub struct Spread {
-		pub cpus: Vec<usize>,
-	}
 
 	impl Reservation {
 		pub fn cpu(&self) -> usize {
 			match *self {}
 		}
 
-		pub fn governor(&self) -> &str {
+		pub fn cpus(&self) -> &[usize] {
 			match *self {}
 		}
 
-		pub fn spread(&self) -> Result<Spread, String> {
+		pub fn governor(&self) -> &str {
 			match *self {}
 		}
 
@@ -84,7 +80,6 @@ mod swolesim;
 mod task_cache;
 #[cfg(unix)]
 mod test;
-mod timing;
 #[cfg(windows)]
 mod windows;
 
