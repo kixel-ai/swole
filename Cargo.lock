@@ -93,6 +93,7 @@ dependencies = [
  "memmap2",
  "object 0.41.0",
  "rustc-demangle",
+ "semver",
  "serde",
  "serde_json",
  "toml",
@@ -454,6 +455,12 @@ name = "ryu-js"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1f232fd0249f55adbe7f15bee58bbbd3d40708000b84e6482066d2ba599e08a9"
+
+[[package]]
+name = "semver"
+version = "1.0.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"

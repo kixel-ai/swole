@@ -10,8 +10,8 @@ Decided 2026-12-10 (maintainer, `/quest-plan`): ✅ move from `m1` to `m2` so th
 
 The maintainer writes the announcement; agents leave copy as a stub. Notes on what to cover:
 
-- What swole is: plain `#[bench]` functions measured three ways (`quick`, `sim`, `bench`).
-- Install: `cargo install --locked cargo-swole`, and `cargo add --dev swole`; the runner refuses a harness from another release, so install both from the latest one.
+- What swole is: plain `#[bench]` functions measured two ways (`sim` for deterministic instruction/cycle counts and `bench` for paired wall-clock timing with basic hardware counters), plus `inspect` (Callgrind and `--native` PEBS/IBS line/assembly diffs).
+- Install: `cargo install --locked cargo-swole`, and `cargo add --dev swole`; compatibility is governed by `SWOLE_PROTOCOL` (only breaking wire changes require upgrading both together).
 - Valgrind 3.20 or later on `PATH` for `sim` and `inspect` (until SwoleSim replaces it).
 - Prebuilt, attested binaries (`cargo binstall cargo-swole` or crabx) for glibc Linux and macOS (x86_64 and aarch64) and x86_64 Windows (shipped since `0.1.3`; `v0.2.0` release PR is [kixel-ai/swole#214](https://github.com/kixel-ai/swole/pull/214)).
 
