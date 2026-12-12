@@ -2,7 +2,7 @@
 
 ## Goal
 
-Run the `instructions` audit: `quest audit instructions` prints what it checks, what each finding becomes, and how to plan its next run.
+Every file agents load from this repository (`AGENTS.md`, `CONTRIBUTING.md`, skills, and hook context) is concise, consistent, aligned with current Claude Code and Codex guidance, and effective in evidence: review findings, `quest usage`, and `quest messages --since` across hosts. Cut contradictions, duplicates, broken commands, and rules ignored in evidence, replacing enforceable prose with structure; report `quest`-shipped files upstream as issues. Record the cutoff, hosts read, and sizes per harness in this quest's Plan for the next run.
 
 ## Plan
 
@@ -26,9 +26,9 @@ Check first:
 - the first Codex sessions and review records here;
 - if a `RISK.md` arrives, that no `## Automatic` class covers `AGENTS.md`, `CONTRIBUTING.md`, `.claude/`, or `.agents/`.
 
-## Audit
+## Role
 
-- instructions
+- advice
 
 ## Scheduled
 

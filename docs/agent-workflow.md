@@ -16,9 +16,12 @@ Benchmarks are `#[bench]` functions run by `swole`. Measure before and after eve
    reuse that SHA for every comparison below, even after committing the change.
 2. `swole sim --report target/swole-before.json` to see where time goes. Read each benchmark's
    `functions` (hottest by self cost, with callers) and `findings` (ranked hints such as
-   `alloc-churn`, `ll-misses`, `quadratic-scaling`).
+   `alloc-churn`, `ll-misses`, `hot-code-bloat`).
 3. `swole inspect <benchmark>` on the benchmark to improve: its hottest source lines and
-   annotated disassembly.
+   annotated disassembly. For code Valgrind cannot run (AVX-512 and the other features `sim`
+   skips) or real cache and branch behavior, `swole inspect --native <benchmark>` samples it on
+   the hardware with Intel PEBS or AMD IBS; it needs `perf_event_paranoid` at most 0 or
+   `CAP_PERFMON`, and takes no `<base>`.
 4. Edit the code.
 5. `swole quick <base>` for a fast native check of the working tree against `<base>`. Trust a change only beyond its noise (`1.3× noise`), never
    `within noise`.
@@ -30,8 +33,14 @@ Benchmarks are `#[bench]` functions run by `swole`. Measure before and after eve
    benchmark's `change.verdict` (`unchanged`, `slower`, or `faster`) and its interval in the
    report, not the point estimate.
 
-Report the `sim <base>` table in the PR. When a regression's commit is unknown, `swole bisect
-<good> <bad>` finds it.
+Report the `sim <base>` table in the PR. When a regression's commit is unknown, start from a clean
+working tree and `git bisect run` a script that deletes `report.json`, runs `swole sim --benchmarks
+<file> --allow-missing --report report.json`, and reads the measure that regressed:
+`benchmarks.<name>.head.instructions`, or `benchmarks.<name>.head["estimated cycles"]` when only the
+cycles moved, as a cache-locality change can. It exits 125 when the run fails, that key is missing, or the counts seen fall on both sides of the
+cutoff; else 0 when they are all on the good side and 1 when all on the bad side. An exact count is
+one `value`; a sampled one also has `lower` and `upper`, so judge it by those, never by `value`
+alone.
 ````
 
 ## Why this order
@@ -44,6 +53,9 @@ Report the `sim <base>` table in the PR. When a regression's commit is unknown, 
 - **`sim <base>` to confirm.** Its exact counts repeat bit for bit on any host sharing its
   fingerprint, so the number in the PR is the number CI gets. A `~` count is sampled, because
   other threads ran beside it: compare it by its spread.
+- **`inspect --native` for what Valgrind misses.** Its shares are one run's and move with the
+  host's load. On AMD they are shares of sampled latency, not cycles: they show where ops wait,
+  and a dependent op shares the stall of the load before it.
 - **`bench <base>` only when time is the point.** Wall clock moves with the host; `bench` pairs
   base and head samples to cancel that, and labels what it cannot.
 
@@ -57,4 +69,3 @@ Report the `sim <base>` table in the PR. When a regression's commit is unknown, 
 | sites table | `demo::fields` → `…` | the workspace function whose allocations changed, and what it called |
 | any value | `~` | sampled across runs because other threads ran: compare by spread, not as an exact count |
 | `--report` | `findings` | standalone runs only: where to look first, with `severity` and `evidence` |
-| `--report` | `scaling` | a sweep's complexity class, such as `O(n) → O(n²)` |

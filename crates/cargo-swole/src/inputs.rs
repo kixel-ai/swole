@@ -78,8 +78,8 @@ pub struct Trace {
 	/// `env` cannot tell apart when helpers read other values: those the harness or its launch
 	/// sets left out.
 	pub first: BTreeMap<String, BTreeSet<Option<String>>>,
-	/// Whether every process that measured said when it measured a call, which CodSpeed's crates
-	/// never do.
+	/// Whether every process that measured said when it measured a call, which a program need
+	/// not.
 	pub window: bool,
 	/// How many processes left a trace, the most any one count of the benchmark had.
 	pub processes: usize,
@@ -280,11 +280,7 @@ pub(crate) struct LibraryPathRead {
 /// `OUT_DIR` name where the checkout is, which no series may, and `LD_PRELOAD` names swole's own
 /// library, whose hash the fingerprint already holds.
 pub(crate) fn launched(name: &str) -> bool {
-	["SWOLE_", "CODSPEED_", "CARGO_"]
-		.iter()
-		.any(|prefix| name.starts_with(prefix))
-		|| name == "OUT_DIR"
-		|| name == "LD_PRELOAD"
+	["SWOLE_", "CARGO_"].iter().any(|prefix| name.starts_with(prefix)) || name == "OUT_DIR" || name == "LD_PRELOAD"
 }
 
 /// Whether Cargo gives each build script a variable, at a value of its own rather than the

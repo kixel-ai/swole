@@ -200,16 +200,13 @@ fn times_each_harness_benchmark() {
 	let busy = |name: &str| head(name)["CPUs busy"]["value"].as_f64().unwrap();
 	assert!(busy("slept") < 0.5, "{}", busy("slept"));
 	assert!(busy("unstable[8000]") > busy("slept"), "{}", busy("unstable[8000]"));
-	// A standalone run flags the wait, naming what it waits on where a trace splits it.
+	// A standalone run flags the wait.
 	let findings = row("slept")["findings"]
 		.as_array()
 		.unwrap_or_else(|| panic!("{}", row("slept")))
 		.clone();
 	assert!(
-		findings.iter().any(|finding| matches!(
-			finding["kind"].as_str().unwrap(),
-			"off-cpu" | "blocked" | "runnable" | "futex-wait" | "lock-contention"
-		)),
+		findings.iter().any(|finding| finding["kind"] == "off-cpu"),
 		"{findings:?}"
 	);
 	assert!(table.contains("\nFindings to investigate"), "{table}");
@@ -225,7 +222,7 @@ fn times_each_harness_benchmark() {
 		.collect();
 	assert_eq!(
 		names,
-		["bench_counters", "perf_kernel", "sampling", "offcpu_tracing"],
+		["bench_counters", "perf_kernel"],
 		"{capabilities}"
 	);
 	let stderr = String::from_utf8_lossy(&out.stderr);
@@ -265,10 +262,8 @@ fn times_each_harness_benchmark() {
 		assert_eq!(head("alone")["alloc_count"]["value"], 0);
 		assert_eq!(head("alone")["alloc_count"]["sampled"], false);
 		assert_eq!(head("alone")["retained_bytes"]["value"], 0);
-		assert_eq!(row("alone")["alloc_profile"]["head"]["size_histogram"][0]["count"], 0);
 		for name in THREADED {
 			assert_eq!(head(name)["alloc_bytes"]["sampled"], true, "{name}");
-			assert_eq!(row(name)["alloc_profile"]["head"]["sampled"], true, "{name}");
 		}
 	}
 	let host: Vec<&str> = report["host"]
@@ -523,26 +518,13 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	std::fs::write(repo.join("selected"), format!("{work}\n{wall_to_own}\n")).unwrap();
 	let selected = ["--benchmarks", "selected"];
 	let (base_metrics, base_report, base_out) = run(&selected);
-	// On a host that samples precise cycles, a standalone run names each benchmark's hottest
-	// functions, `work`'s spin leading, inlined though it is.
-	if String::from_utf8_lossy(&base_out.stderr).contains("swole: sampling each benchmark with cycles:pp") {
-		let table = String::from_utf8(base_out.stdout).unwrap();
-		let (_, hottest) = table
-			.split_once("\nHottest functions")
-			.unwrap_or_else(|| panic!("{table}"));
-		let first = hottest
-			.lines()
-			.find(|line| line.starts_with(&format!("| {work} |")))
-			.unwrap_or_else(|| panic!("{table}"));
-		assert!(first.starts_with(&format!("| {work} | spin::spin |")), "{table}");
-		let functions = &base_report["benchmarks"][&work]["functions"];
-		assert!(functions.get("base").is_none(), "{functions}");
-		assert_eq!(functions["head"]["event"], "cycles:pp", "{functions}");
-		assert_eq!(
-			functions["head"]["functions"][0]["function"], "spin::spin",
-			"{functions}"
-		);
-	}
+	// bench samples no functions: `swole inspect --native` does, and `sim` attributes them.
+	let base_table = String::from_utf8(base_out.stdout).unwrap();
+	assert!(!base_table.contains("Hottest functions"), "{base_table}");
+	assert!(
+		base_report["benchmarks"][&work].get("functions").is_none(),
+		"{base_report}"
+	);
 	// The working tree spins eight times as long in `work`, and trades `gone` for `new`.
 	std::fs::write(
 		repo.join("benches/spin.rs"),
@@ -685,24 +667,7 @@ fn pairs_a_base_commit_with_the_working_tree() {
 		assert_eq!(head[field].as_f64(), Some(8000.0), "{head}");
 	}
 	assert_eq!(spins(&samples[0])["value"].as_f64(), Some(1000.0));
-	// The function whose spins grew eightfold leads those behind the change, even though it was inlined.
-	let stderr = String::from_utf8_lossy(&out.stderr);
-	if let Some((_, backend)) = stderr.split_once("swole: sampling each changed benchmark with cycles:pp by ") {
-		let (measure, unit) = match backend.split_once(',').map(|(name, _)| name) {
-			Some("AMD IBS op") => ("dispatch samples", "samples"),
-			Some("PEBS") => ("cycles", "cycles"),
-			_ => panic!("unexpected sampling backend: {backend}"),
-		};
-		let first = table
-			.lines()
-			.find(|line| line.starts_with(&format!("| {work} | {measure} |")))
-			.unwrap_or_else(|| panic!("{table}"));
-		assert!(first.contains("| `spin::spin` |"), "{table}");
-		let functions = &report["benchmarks"][&work]["functions"];
-		for side in ["base", "head"] {
-			assert_eq!(functions[side]["unit"], unit, "{functions}");
-		}
-	}
+	assert!(report["benchmarks"][&work].get("functions").is_none(), "{report}");
 
 	// Add rustflags only to the working tree. Each paired side should export the same series as it
 	// did on its own, even when the other side builds with different flags.

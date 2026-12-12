@@ -1,6 +1,5 @@
 //! swole end to end, under the Valgrind on PATH: this test binary is also the program it
-//! counts, before libtest starts, which brackets each benchmark with Callgrind's client requests
-//! as CodSpeed's instrument hooks do.
+//! counts, before libtest starts, which brackets each benchmark with Callgrind's client requests.
 
 // Valgrind, and the fingerprint, are x86_64 Linux's here.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -33,7 +32,7 @@ unsafe extern "C" {
 }
 
 /// The fixture: runs each benchmark `FIXTURE` names as a loop of its iterations, between
-/// the requests CodSpeed's hooks make. One whose name starts with `noisy` runs up to 2,000
+/// Callgrind's client requests. One whose name starts with `noisy` runs up to 2,000
 /// more, as many as std's random `HashMap` seed and the clock choose. One whose name starts
 /// with `abstimer` first arms a timer at an absolute time, repeating every 2^64 ns and more,
 /// which the kernel takes though the span overflows a count of nanoseconds. One whose name
@@ -470,7 +469,6 @@ fn counts_allocations_as_a_global_allocator_does() {
 	let file = "crates/swole/benches/allocs.rs::";
 	let row = |name: &str| &report["benchmarks"][format!("{file}{name}")];
 	let side = |name: &str| row(name)["head"].clone();
-	let profile = |name: &str| &row(name)["alloc_profile"]["head"];
 	for name in ["vec", "boxes", "string", "aligned", "grown", "dropped", "warmed"] {
 		let counted: Vec<i64> = std::fs::read_to_string(dir.join(name))
 			.unwrap()
@@ -484,9 +482,6 @@ fn counts_allocations_as_a_global_allocator_does() {
 			&counted[..4],
 			"{name}: the interposer against the global allocator"
 		);
-		if matches!(name, "vec" | "string" | "grown") {
-			assert_eq!(profile(name)["realloc_moved_count"], counted[4], "{name}");
-		}
 	}
 	// A standalone run flags where to look: the string's 200 small formatted pieces, and nothing of
 	// a call's net change to the heap, which a returned or a dropped value makes.
@@ -499,24 +494,24 @@ fn counts_allocations_as_a_global_allocator_does() {
 			.collect()
 	};
 	assert!(
-		kinds("string").iter().any(|kind| kind == "tiny-allocs"),
+		kinds("string").iter().any(|kind| kind == "alloc-count"),
 		"{}",
 		row("string")
 	);
-	let tiny = row("string")["findings"]
+	let count = row("string")["findings"]
 		.as_array()
 		.unwrap()
 		.iter()
-		.find(|finding| finding["kind"] == "tiny-allocs")
+		.find(|finding| finding["kind"] == "alloc-count")
 		.unwrap()
 		.clone();
-	assert_eq!(tiny["evidence"][0]["direction"], "above", "{tiny}");
-	assert!(tiny["impact"].as_f64().unwrap() > 1.0, "{tiny}");
+	assert_eq!(count["evidence"][0]["direction"], "above", "{count}");
+	assert!(count["impact"].as_f64().unwrap() > 1.0, "{count}");
 	for name in ["warmed", "dropped", "grown"] {
 		assert!(
 			kinds(name)
 				.iter()
-				.all(|kind| !matches!(kind.as_str(), "alloc-churn" | "alloc-count" | "tiny-allocs")),
+				.all(|kind| !matches!(kind.as_str(), "alloc-churn" | "alloc-count")),
 			"{name}: {:?}",
 			kinds(name)
 		);
@@ -577,15 +572,8 @@ fn counts_allocations_as_a_global_allocator_does() {
 	assert_eq!(matched("zero_resize"), 2);
 	let zero = side("zero_resize");
 	assert_eq!(zero["retained_bytes"]["value"], 0);
-	assert_eq!(zero["realloc_moved_count"]["value"], 42);
-	let zero_profile = profile("zero_resize");
-	assert_eq!(zero_profile["realloc_growth_count"], 1);
-	assert!(zero_profile["realloc_moved_count"].as_u64().unwrap() <= 1);
-	assert_eq!(zero_profile["size_histogram"][0]["count"], 1);
-	assert_eq!(zero_profile["size_histogram"][1]["count"], 1);
 	let failed = row("failed_resize");
 	assert!(failed.get("alloc_sites").is_none(), "{failed}");
-	assert_eq!(profile("failed_resize")["realloc_growth_count"], 0);
 	let stderr = String::from_utf8_lossy(&out.stderr);
 	assert!(
 		stderr.contains(
@@ -598,18 +586,6 @@ fn counts_allocations_as_a_global_allocator_does() {
 	for name in ["spawned", "beside", "after"] {
 		assert!(allocs(&side(name)).1, "{name}");
 		assert!(row(name)["alloc_sites"]["head"].is_array(), "{name}: {}", row(name));
-	}
-	for name in ["vec", "aligned", "grown", "beside"] {
-		let head = side(name);
-		let (counts, sampled) = allocs(&head);
-		assert_eq!(profile(name)["sampled"], sampled, "{name}");
-		let total: u64 = profile(name)["size_histogram"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.map(|bin| bin["count"].as_u64().unwrap())
-			.sum();
-		assert_eq!(total, counts[0] as u64, "{name}");
 	}
 	// The CLI marks a sampled measure, and metrics.json holds each, with its spread when sampled.
 	let table = String::from_utf8_lossy(&out.stdout);
@@ -863,7 +839,7 @@ fn counts_each_harness_benchmark_alone_without_its_setup() {
 	// A benchmark that declares what each call processes reports its instructions per byte or item,
 	// but no rate, since sim measures no native time; one that declares none, neither.
 	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(report).unwrap()).unwrap();
-	assert_eq!(report["schema_version"], 1);
+	assert_eq!(report["schema_version"], 2);
 	let head = |name: &str| report["benchmarks"][format!("crates/swole/benches/fixture.rs::{name}")]["head"].clone();
 	for (name, per, amount) in [("sized[2000]", "byte", 2000.0), ("alone", "item", 1000.0)] {
 		let head = head(name);
@@ -1463,23 +1439,42 @@ fn sim_rejects_counts_for_another_benchmark() {
 		repo.join("Cargo.lock"),
 	)
 	.unwrap();
+	std::fs::create_dir_all(repo.join("benches/support")).unwrap();
+	std::fs::write(
+		repo.join("benches/support/callgrind.rs"),
+		include_str!("common/callgrind.rs"),
+	)
+	.unwrap();
 	let source = repo.join("benches/x.rs");
 	std::fs::write(
 		&source,
 		r#"
+#[path = "support/callgrind.rs"]
+mod callgrind;
+
 #[swole::bench]
 fn spin() -> u64 { std::hint::black_box(42) }
 
 fn main() {
-	let list_other = std::env::var_os("SWOLE_TEST_LIST_OTHER").is_some();
-	if list_other && std::env::var_os("SWOLE_LIST").is_some() {
-		println!("Checked: other");
+	if std::env::var_os("SWOLE_TEST_LIST_OTHER").is_some() {
+		// Lists `other`, then dumps its count under `spin`'s name.
+		if std::env::var_os("SWOLE_LIST").is_some() {
+			println!("swole version {}\nswole ran other", std::env::var("SWOLE_VERSION").unwrap());
+		} else {
+			use callgrind::*;
+			request(ZERO_STATS, 0);
+			request(START_INSTRUMENTATION, 0);
+			// Crosses a basic block once Callgrind instruments.
+			for i in 0..std::hint::black_box(100) {
+				std::hint::black_box(i);
+			}
+			request(STOP_INSTRUMENTATION, 0);
+			request(DUMP_STATS_AT, c"benches/x.rs::spin".as_ptr() as u64);
+		}
 		return;
 	}
 	swole::main();
-	if !list_other {
-		println!("swole recorded 1 turns unmeasured");
-	}
+	println!("swole recorded 1 turns unmeasured");
 }
 "#,
 	)
@@ -2011,7 +2006,7 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	);
 	let report: serde_json::Value =
 		serde_json::from_str(&std::fs::read_to_string(repo.join("report.json")).unwrap()).unwrap();
-	assert_eq!(report["schema_version"], 1);
+	assert_eq!(report["schema_version"], 2);
 	assert_eq!(report["skipped_by_valgrind"], serde_json::json!([gated]));
 	assert!(report["hidden_cpu_features"].is_array(), "{report}");
 	// The run's capabilities name the features Valgrind hides, as swole doctor does.
@@ -4905,7 +4900,6 @@ fn doctor_reports_each_check_and_changes_nothing() {
 		"bench_counters",
 		"perf_kernel",
 		"sampling",
-		"offcpu_tracing",
 		"valgrind",
 		"valgrind_cpu_features",
 		"stack_limit",
@@ -5226,33 +5220,13 @@ fn swolesim_reports_a_bypassed_allocator() {
 }
 
 #[test]
-fn swolesim_identifies_libc_without_a_harness_record() {
-	let dir = scratch("swolesim-codspeed");
+fn swolesim_names_the_cpu_features_it_hides() {
+	let dir = scratch("swolesim-hidden");
 	package(&dir, "fixture", "main", &[]);
 	let repo = dir.join("fixture");
 	let manifest = repo.join("Cargo.toml");
 	let text = std::fs::read_to_string(&manifest).unwrap();
 	std::fs::write(manifest, text + "\n[workspace]\n").unwrap();
-	std::fs::write(repo.join("benches/callgrind.rs"), include_str!("common/callgrind.rs")).unwrap();
-	std::fs::write(
-		repo.join("benches/main.rs"),
-		r#"mod callgrind;
-use callgrind::*;
-
-fn main() {
-	if std::env::var_os("CODSPEED_ISOLATED_BENCHMARK").is_none() {
-		println!("Harness: codspeed-fixture v1.0.0\nChecked: benches/main.rs::fixture");
-		return;
-	}
-	request(ZERO_STATS, 0);
-	request(START_INSTRUMENTATION, 0);
-	std::hint::black_box(3);
-	request(STOP_INSTRUMENTATION, 0);
-	request(DUMP_STATS_AT, c"benches/main.rs::fixture".as_ptr() as u64);
-}
-"#,
-	)
-	.unwrap();
 	let report = dir.join("report.json");
 	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
 		.current_dir(&repo)
@@ -5266,7 +5240,7 @@ fn main() {
 		.unwrap();
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
-	assert!(report["benchmarks"]["benches/main.rs::fixture"]["head"]["instructions"].is_object());
+	assert!(report["benchmarks"]["benches/main.rs::spin"]["head"]["instructions"].is_object());
 	assert_eq!(report["skipped_by_valgrind"], serde_json::json!([]));
 	// SwoleSim names what its pinned CPUID hides: the random sources, and the ISA it can't translate.
 	let hidden: Vec<&str> = report["hidden_cpu_features"]

@@ -20,7 +20,6 @@ static BYTES: AtomicU64 = AtomicU64::new(0);
 static LIVE: AtomicU64 = AtomicU64::new(0);
 static PEAK: AtomicU64 = AtomicU64::new(0);
 static RETAINED: AtomicI64 = AtomicI64::new(0);
-static REALLOC_MOVES: AtomicU64 = AtomicU64::new(0);
 
 /// The blocks allocated while counting, so a free subtracts only theirs: few, since only a
 /// single-threaded body records, so a list without allocating is enough.
@@ -90,9 +89,6 @@ unsafe impl GlobalAlloc for Counting {
 		// SAFETY: the caller's block, layout, and size.
 		let moved = unsafe { System.realloc(ptr, layout, size) };
 		if !moved.is_null() {
-			if moved != ptr && COUNTING.load(Relaxed) {
-				REALLOC_MOVES.fetch_add(1, Relaxed);
-			}
 			freed(ptr, layout.size());
 			allocated(moved, size);
 		}
@@ -108,7 +104,6 @@ struct Counted {
 	name: &'static str,
 	counts: [u64; 3],
 	retained: i64,
-	realloc_moves: u64,
 }
 
 impl Drop for Counted {
@@ -116,18 +111,14 @@ impl Drop for Counted {
 		if let Some(dir) = std::env::var_os("SWOLE_TEST_ALLOCS") {
 			let [count, bytes, peak] = self.counts;
 			let path = std::path::Path::new(&dir).join(self.name);
-			std::fs::write(
-				path,
-				format!("{count} {bytes} {peak} {} {}", self.retained, self.realloc_moves),
-			)
-			.unwrap();
+			std::fs::write(path, format!("{count} {bytes} {peak} {}", self.retained)).unwrap();
 		}
 	}
 }
 
 /// Runs `body` counting its allocations, as the interposer counts the call around it.
 fn counted<T>(name: &'static str, body: impl FnOnce() -> T) -> (T, Counted) {
-	for count in [&COUNT, &BYTES, &LIVE, &PEAK, &REALLOC_MOVES] {
+	for count in [&COUNT, &BYTES, &LIVE, &PEAK] {
 		count.store(0, Relaxed);
 	}
 	RETAINED.store(0, Relaxed);
@@ -138,16 +129,7 @@ fn counted<T>(name: &'static str, body: impl FnOnce() -> T) -> (T, Counted) {
 	COUNTING.store(false, Relaxed);
 	let counts = [COUNT.load(Relaxed), BYTES.load(Relaxed), PEAK.load(Relaxed)];
 	let retained = RETAINED.load(Relaxed);
-	let realloc_moves = REALLOC_MOVES.load(Relaxed);
-	(
-		out,
-		Counted {
-			name,
-			counts,
-			retained,
-			realloc_moves,
-		},
-	)
+	(out, Counted { name, counts, retained })
 }
 
 /// A vector grown a push at a time, reallocating as it doubles, and freed.
@@ -289,8 +271,6 @@ fn resize_and_release() {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[bench]
 fn zero_resize() {
-	static MOVED: swole::Counter = swole::Counter::new("realloc_moved_count");
-	MOVED.add(42);
 	resize_and_release();
 }
 
