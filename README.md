@@ -17,7 +17,7 @@ your working tree, and says *why* a benchmark got slower, in output an agent can
 - 🔬 **Real silicon.** `bench` times the working tree paired with a base commit, beside every
   hardware counter the host allows.
 - 🧭 **Explains itself.** A regression names its likely cause and the functions and allocation
-  sites behind it, and `inspect` diffs the hot assembly.
+  sites behind it, and `inspect` diffs the hot assembly, or samples it on real hardware with `--native`.
 - 🧩 **Zero config, zero SaaS.** No config file, no account, no service: one binary, local or
   in CI.
 
@@ -72,7 +72,7 @@ cargo add --dev swole                # the harness, in the crate with benchmarks
 ```
 
 Or `cargo binstall cargo-swole`, or skip installing the runner and replace `swole` below with
-`nix run github:kixel-ai/swole --`. Keep the runner and harness on one release; outside Nix, `sim` and `inspect` need Valgrind 3.20+ and `objdump` on `PATH`.
+`nix run github:kixel-ai/swole --`. Keep the runner and harness on one release; outside Nix, `sim` and `inspect` need Valgrind 3.20+ and `objdump` on `PATH` (`inspect --native` needs only `objdump`).
 
 ```toml
 # Cargo.toml
@@ -108,6 +108,7 @@ swole sim main      # once main has them: each one's change from main
 | `swole sim [<base>]` | exact Valgrind instruction and simulated cycle counts, for merge gates | x86_64 Linux |
 | `swole bench [<base>]` | paired wall-clock timing with every hardware counter, for releases | Linux, macOS, Windows |
 | `swole inspect <bench> [<base>]` | hot functions, source lines, and annotated disassembly | x86_64 Linux |
+| `swole inspect --native <bench>` | the same from Intel PEBS or AMD IBS samples on real hardware, for code Valgrind cannot run, such as AVX-512 | x86_64 Linux, `perf_event_paranoid` ≤ 0 or `CAP_PERFMON` |
 | `swole bisect <good> <bad>` | the first commit that regressed a benchmark | x86_64 Linux |
 | `swole doctor` | what this host lets swole measure, and how to grant the rest | anywhere |
 
