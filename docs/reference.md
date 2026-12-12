@@ -853,6 +853,9 @@ run the granted binary can count what swole launches.
 sudo setcap cap_perfmon=ep "$(command -v swole)"   # a cargo-installed binary
 ```
 
+[`swole inspect --native`](#inspect) needs `perf_event_paranoid` at most 0 or the capability to
+sample, and fails rather than run without it.
+
 On NixOS, a wrapper holds the capability, since the store is read-only:
 
 ```nix
