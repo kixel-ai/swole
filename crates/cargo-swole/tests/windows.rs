@@ -99,13 +99,6 @@ fn counts_allocations_as_a_global_allocator_does() {
 			&counted[..4],
 			"{name}: the injected library against the global allocator"
 		);
-		if matches!(name, "vec" | "string" | "grown") {
-			assert_eq!(
-				row(name)["alloc_profile"]["head"]["realloc_moved_count"],
-				counted[4],
-				"{name}"
-			);
-		}
 	}
 	assert_eq!(allocs(&side("grown")).0[4], 64 * 8);
 	assert_eq!(allocs(&side("dropped")).0[4], 4096);

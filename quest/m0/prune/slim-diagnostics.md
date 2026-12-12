@@ -21,5 +21,4 @@ Implementation guidance:
 ## Required
 
 - [Remove Windows ETW broker and DLL injection, keeping wall-clock bench](/quest/m0/prune/windows-etw-and-injection.md) - removes Windows ETW edge gating and diagnostics
-- [Delete scaling curve fitting, swole bisect, and alloc_profile histograms](/quest/m0/prune/drop-scaling-bisect-alloc-profile.md) - removes `scaling` and `alloc_profile` findings
 - [Simplify bench perf counters to plain read() over basic hardware events](/quest/m0/prune/simplify-perf-counters.md) - removes top-down and vendor-counter diagnostics

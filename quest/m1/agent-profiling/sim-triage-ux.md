@@ -11,7 +11,7 @@ Non-goals: refusing self-timed benchmarks in `sim`; changing the existing exempt
 Decided 2026-12-07 (maintainer, `/quest-plan`):
 
 - ✅ Label self-timed benchmarks (`FreshTimed` / `KeptTimed`) in `sim` and `quick` stdout and `--report` as including setup/teardown outside their own clock rather than failing the run (rejected: refusing self-timed benchmarks in `sim`/`quick`, which breaks whole-workspace `swole sim` on consumers like `moq`; leaving them unlabeled).
-- ✅ Validate round-1 exact-count `inputs` and `heap_input_error` in `sim` before running repeat rounds `1..SAMPLES` (fixing the multi-minute wasted repeat passes observed when a single-sample benchmark does measured file I/O in round 1), and accept `--help` / `-h` on all subcommands (`bench`, `sim`, `quick`, `inspect`, `bisect`, `list`, `fingerprint`) consistently with `doctor --help` and `test --help`.
+- ✅ Validate round-1 exact-count `inputs` and `heap_input_error` in `sim` before running repeat rounds `1..SAMPLES` (fixing the multi-minute wasted repeat passes observed when a single-sample benchmark does measured file I/O in round 1), and accept `--help` / `-h` on all subcommands (`bench`, `sim`, `quick`, `inspect`, `list`, `fingerprint`) consistently with `doctor --help` and `test --help`.
 
 Implementation guidance:
 

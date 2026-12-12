@@ -390,10 +390,7 @@ pub(crate) fn count(job: &crate::Job, dir: &Path, cpu: usize, policy: &str) -> c
 			])
 			.map(|(&(name, unit), value)| crate::Measure::new(name, value, unit))
 			.collect();
-		Some(crate::heap::Allocs::Counted {
-			measures,
-			profile: None,
-		})
+		Some(crate::heap::Allocs::Counted { measures })
 	};
 	let functions = dump
 		.functions

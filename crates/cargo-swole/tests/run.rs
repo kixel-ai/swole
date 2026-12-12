@@ -469,7 +469,6 @@ fn counts_allocations_as_a_global_allocator_does() {
 	let file = "crates/swole/benches/allocs.rs::";
 	let row = |name: &str| &report["benchmarks"][format!("{file}{name}")];
 	let side = |name: &str| row(name)["head"].clone();
-	let profile = |name: &str| &row(name)["alloc_profile"]["head"];
 	for name in ["vec", "boxes", "string", "aligned", "grown", "dropped", "warmed"] {
 		let counted: Vec<i64> = std::fs::read_to_string(dir.join(name))
 			.unwrap()
@@ -483,9 +482,6 @@ fn counts_allocations_as_a_global_allocator_does() {
 			&counted[..4],
 			"{name}: the interposer against the global allocator"
 		);
-		if matches!(name, "vec" | "string" | "grown") {
-			assert_eq!(profile(name)["realloc_moved_count"], counted[4], "{name}");
-		}
 	}
 	// A standalone run flags where to look: the string's 200 small formatted pieces, and nothing of
 	// a call's net change to the heap, which a returned or a dropped value makes.
@@ -498,24 +494,24 @@ fn counts_allocations_as_a_global_allocator_does() {
 			.collect()
 	};
 	assert!(
-		kinds("string").iter().any(|kind| kind == "tiny-allocs"),
+		kinds("string").iter().any(|kind| kind == "alloc-count"),
 		"{}",
 		row("string")
 	);
-	let tiny = row("string")["findings"]
+	let count = row("string")["findings"]
 		.as_array()
 		.unwrap()
 		.iter()
-		.find(|finding| finding["kind"] == "tiny-allocs")
+		.find(|finding| finding["kind"] == "alloc-count")
 		.unwrap()
 		.clone();
-	assert_eq!(tiny["evidence"][0]["direction"], "above", "{tiny}");
-	assert!(tiny["impact"].as_f64().unwrap() > 1.0, "{tiny}");
+	assert_eq!(count["evidence"][0]["direction"], "above", "{count}");
+	assert!(count["impact"].as_f64().unwrap() > 1.0, "{count}");
 	for name in ["warmed", "dropped", "grown"] {
 		assert!(
 			kinds(name)
 				.iter()
-				.all(|kind| !matches!(kind.as_str(), "alloc-churn" | "alloc-count" | "tiny-allocs")),
+				.all(|kind| !matches!(kind.as_str(), "alloc-churn" | "alloc-count")),
 			"{name}: {:?}",
 			kinds(name)
 		);
@@ -576,15 +572,8 @@ fn counts_allocations_as_a_global_allocator_does() {
 	assert_eq!(matched("zero_resize"), 2);
 	let zero = side("zero_resize");
 	assert_eq!(zero["retained_bytes"]["value"], 0);
-	assert_eq!(zero["realloc_moved_count"]["value"], 42);
-	let zero_profile = profile("zero_resize");
-	assert_eq!(zero_profile["realloc_growth_count"], 1);
-	assert!(zero_profile["realloc_moved_count"].as_u64().unwrap() <= 1);
-	assert_eq!(zero_profile["size_histogram"][0]["count"], 1);
-	assert_eq!(zero_profile["size_histogram"][1]["count"], 1);
 	let failed = row("failed_resize");
 	assert!(failed.get("alloc_sites").is_none(), "{failed}");
-	assert_eq!(profile("failed_resize")["realloc_growth_count"], 0);
 	let stderr = String::from_utf8_lossy(&out.stderr);
 	assert!(
 		stderr.contains(
@@ -597,18 +586,6 @@ fn counts_allocations_as_a_global_allocator_does() {
 	for name in ["spawned", "beside", "after"] {
 		assert!(allocs(&side(name)).1, "{name}");
 		assert!(row(name)["alloc_sites"]["head"].is_array(), "{name}: {}", row(name));
-	}
-	for name in ["vec", "aligned", "grown", "beside"] {
-		let head = side(name);
-		let (counts, sampled) = allocs(&head);
-		assert_eq!(profile(name)["sampled"], sampled, "{name}");
-		let total: u64 = profile(name)["size_histogram"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.map(|bin| bin["count"].as_u64().unwrap())
-			.sum();
-		assert_eq!(total, counts[0] as u64, "{name}");
 	}
 	// The CLI marks a sampled measure, and metrics.json holds each, with its spread when sampled.
 	let table = String::from_utf8_lossy(&out.stdout);
@@ -862,7 +839,7 @@ fn counts_each_harness_benchmark_alone_without_its_setup() {
 	// A benchmark that declares what each call processes reports its instructions per byte or item,
 	// but no rate, since sim measures no native time; one that declares none, neither.
 	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(report).unwrap()).unwrap();
-	assert_eq!(report["schema_version"], 1);
+	assert_eq!(report["schema_version"], 2);
 	let head = |name: &str| report["benchmarks"][format!("crates/swole/benches/fixture.rs::{name}")]["head"].clone();
 	for (name, per, amount) in [("sized[2000]", "byte", 2000.0), ("alone", "item", 1000.0)] {
 		let head = head(name);
@@ -2029,7 +2006,7 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	);
 	let report: serde_json::Value =
 		serde_json::from_str(&std::fs::read_to_string(repo.join("report.json")).unwrap()).unwrap();
-	assert_eq!(report["schema_version"], 1);
+	assert_eq!(report["schema_version"], 2);
 	assert_eq!(report["skipped_by_valgrind"], serde_json::json!([gated]));
 	assert!(report["hidden_cpu_features"].is_array(), "{report}");
 	// The run's capabilities name the features Valgrind hides, as swole doctor does.

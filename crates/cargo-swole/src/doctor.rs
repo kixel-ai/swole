@@ -507,7 +507,7 @@ fn cpufreq(found: &crate::cores::Cpufreq) -> Check {
 fn valgrind() -> Vec<Check> {
 	let check = Check::new(
 		"valgrind",
-		&["sim", "inspect", "bisect"],
+		&["sim", "inspect"],
 		"sim's deterministic counts, and inspect's annotated hot code",
 	);
 	let version =

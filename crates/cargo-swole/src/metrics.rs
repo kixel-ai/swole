@@ -19,9 +19,9 @@ pub(crate) const WHOLE_LIMIT: u64 = 9_000_000_000_000_000;
 
 /// The version of `--report`'s JSON, which changes only when a field changes meaning or goes;
 /// a new field keeps it.
-const SCHEMA_VERSION: u64 = 1;
+const SCHEMA_VERSION: u64 = 2;
 /// Bench reports use dispatch samples per call for AMD IBS function profiles.
-pub(crate) const BENCH_SCHEMA_VERSION: u64 = 2;
+pub(crate) const BENCH_SCHEMA_VERSION: u64 = 3;
 
 /// What a harness target prints before what each call of a benchmark processes.
 pub const THROUGHPUT: &str = "swole throughput ";
@@ -307,14 +307,12 @@ pub struct ReportBase<'a> {
 
 impl Report {
 	/// A report of a `mode` run under `fingerprint`, whose host `describe`s itself so, against the
-	/// commit `base` when it has one, of each benchmark's measures by side, and of each sweep's
-	/// complexity class when any benchmark swept a numeric argument.
+	/// commit `base` when it has one, of each benchmark's measures by side.
 	pub fn new(
 		mode: crate::Mode,
 		(fingerprint, host): (&str, &str),
 		base: Option<ReportBase<'_>>,
 		benchmarks: BTreeMap<String, Map<String, Value>>,
-		scaling: Option<Value>,
 	) -> Self {
 		let mut report = json!({
 			"schema_version": if mode == crate::Mode::Bench { BENCH_SCHEMA_VERSION } else { SCHEMA_VERSION },
@@ -329,9 +327,6 @@ impl Report {
 				report["base_fingerprint"] = fingerprint.into();
 				report["base_host"] = json!(host.lines().collect::<Vec<_>>());
 			}
-		}
-		if let Some(scaling) = scaling {
-			report["scaling"] = scaling;
 		}
 		Self(report)
 	}
@@ -419,20 +414,13 @@ pub fn report(
 			entry.insert("head".to_owned(), head);
 		}
 		let mut sites = Map::new();
-		let mut profiles = Map::new();
 		for (side, counts) in base.map(|base| ("base", base)).into_iter().chain([("head", counts)]) {
 			if let Some(found) = counts.sites.get(name) {
 				sites.insert(side.to_owned(), crate::sites::report(found));
 			}
-			if let Some(profile) = counts.alloc_profiles.get(name) {
-				profiles.insert(side.to_owned(), profile.report());
-			}
 		}
 		if !sites.is_empty() {
 			entry.insert("alloc_sites".to_owned(), Value::Object(sites));
-		}
-		if !profiles.is_empty() {
-			entry.insert("alloc_profile".to_owned(), Value::Object(profiles));
 		}
 		inputs(&mut entry, counts, base, name);
 		if let Some(noise) = floors.and_then(|floors| floors.report(name)) {
@@ -454,14 +442,12 @@ pub fn report(
 		}
 		benchmarks.insert(name.clone(), entry);
 	}
-	let scaling = crate::scaling::report(base.map(Counts::shown).as_ref(), &counts.shown());
 	let base_sha = sha.map(|commit| ReportBase { commit, host: None });
 	let mut report = Report::new(
 		counter.mode(),
 		(&counts.fingerprint, &counts.host),
 		base_sha,
 		benchmarks,
-		scaling,
 	);
 	if counter.mode() == crate::Mode::Sim {
 		valgrind_hid(&mut report, counter, counts, base);
@@ -1019,7 +1005,6 @@ mod tests {
 			functions: Default::default(),
 			callers: Default::default(),
 			sites: Default::default(),
-			alloc_profiles: Default::default(),
 			throughput: Default::default(),
 			text: Default::default(),
 			env: Default::default(),
@@ -1312,7 +1297,7 @@ mod tests {
 		counts.throughput.insert("a".to_owned(), Throughput::Bytes(3));
 		let counter = sim();
 		let Report(report) = report(&counts, None, &counter, None, None);
-		assert_eq!(report["schema_version"], 1);
+		assert_eq!(report["schema_version"], 2);
 		assert_eq!(
 			report["benchmarks"]["a"]["head"]["instructions/byte"],
 			json!({ "value": 100, "unit": "instructions/byte" })
@@ -1320,27 +1305,6 @@ mod tests {
 		assert!(report["benchmarks"]["b"]["head"].get("instructions/byte").is_none());
 		assert!(report["benchmarks"]["a"]["head"]["estimated cycles/byte"].is_object());
 		assert!(report["benchmarks"]["a"]["head"]["data reads/byte"].is_object());
-		// No benchmark swept a numeric argument.
-		assert!(report.get("scaling").is_none());
-	}
-
-	#[test]
-	fn reports_each_sweeps_class_beside_the_benchmarks() {
-		let (base, head) = (
-			counts(&[("scan[10]", 10), ("scan[100]", 100), ("scan[1000]", 1000)]),
-			counts(&[("scan[10]", 100), ("scan[100]", 10_000), ("scan[1000]", 1_000_000)]),
-		);
-		let Report(report) = report(&head, Some(&base), &sim(), Some("abc"), None);
-		assert_eq!(report["schema_version"], SCHEMA_VERSION);
-		assert_eq!(
-			report["scaling"]["scan"]["instructions"],
-			json!({
-				"base": { "class": "O(n)", "sizes": 3 },
-				"head": { "class": "O(n²)", "sizes": 3 },
-				"sampled": false,
-				"change": "regressed",
-			})
-		);
 	}
 
 	#[test]
