@@ -249,16 +249,22 @@ pub fn walk(trace: &[u64], events: &[Event], infos: &[BlockInfo], v: &mut impl V
 		for (id, ev) in (first as u32..).zip(&events[first..first + info.events as usize]) {
 			let e = trace[i];
 			match ev.kind {
-				Kind::Read(size) => v.access(id, Access {
-					addr: e,
-					size: size.into(),
-					rw: Rw::Read,
-				}),
-				Kind::Write(size) => v.access(id, Access {
-					addr: e,
-					size: size.into(),
-					rw: Rw::Write,
-				}),
+				Kind::Read(size) => v.access(
+					id,
+					Access {
+						addr: e,
+						size: size.into(),
+						rw: Rw::Read,
+					},
+				),
+				Kind::Write(size) => v.access(
+					id,
+					Access {
+						addr: e,
+						size: size.into(),
+						rw: Rw::Write,
+					},
+				),
 				Kind::Cond => v.cond(id, e != 0),
 				Kind::Indirect => v.indirect(id, e),
 				Kind::Stack => v.stack(e),

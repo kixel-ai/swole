@@ -2,7 +2,6 @@ use super::super::trace::{Event, Kind, Rw};
 use super::*;
 use crate::swolesim::jit::Flow;
 
-
 /// One block of one instruction recording `kind`, run once with `entries` after its BLOCK one.
 fn one(kind: Kind, reps: u32, entries: &[u64]) -> Costs {
 	let events = vec![
@@ -114,7 +113,6 @@ fn gather_counts_its_active_lanes() {
 	let c = one(gather, 0, &[0x20000, 8 << 32, 24 << 32 | 16, 1 << 63, 0, 0, 1 << 63]);
 	assert_eq!((c.0[IR], c.0[DR], c.0[D1MR]), (1, 2, 2));
 }
-
 
 /// A one-instruction block in function `function`, leaving by `flow` with the stack pointer at
 /// `rsp` for a call, return, or indirect jump.
