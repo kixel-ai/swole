@@ -32,8 +32,9 @@ Benchmarks are `#[bench]` functions run by `swole`. Measure before and after eve
 
 Report the `sim <base>` table in the PR. When a regression's commit is unknown, start from a clean
 working tree and `git bisect run` a script that deletes `report.json`, runs `swole sim --benchmarks
-<file> --allow-missing --report report.json`, and reads `benchmarks.<name>.head.instructions`. It
-exits 125 when the run fails, that key is missing, or the counts seen fall on both sides of the
+<file> --allow-missing --report report.json`, and reads the measure that regressed:
+`benchmarks.<name>.head.instructions`, or `benchmarks.<name>.head["estimated cycles"]` when only the
+cycles moved, as a cache-locality change can. It exits 125 when the run fails, that key is missing, or the counts seen fall on both sides of the
 cutoff; else 0 when they are all on the good side and 1 when all on the bad side. An exact count is
 one `value`; a sampled one also has `lower` and `upper`, so judge it by those, never by `value`
 alone.
