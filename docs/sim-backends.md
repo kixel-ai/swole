@@ -58,7 +58,7 @@ the call's allocations, and each function's self costs.
 - **Pinned inputs.** `cpuid` returns the host's leaves with `RDRAND` and `RDSEED` hidden and the
   per-core leaves (caches, topology, hybrid core type, the same list swole's native-listing key
   leaves out) zeroed, so a hybrid host's P- and E-cores present the same CPUID; `--cpuid` presents another
-  host's. `rdtsc` and `rdtscp` read a seeded counter that advances by 1 to 4096 per read, `rdrand`
+  host's. (Production SwoleSim describes the simulated caches in the cache leaves instead.) `rdtsc` and `rdtscp` read a seeded counter that advances by 1 to 4096 per read, `rdrand`
   and `rdseed` a seeded stream, and `getrandom`, the clocks, `getpid`, and `sched_getaffinity`
   return pinned values. `rseq` is refused, signal handlers are recorded but never installed, and
   `clone`, `fork`, and `execve` stop the run.
@@ -191,14 +191,15 @@ What the prototype leaves out, each failing loud today unless noted.
 - **Signals and `rt_sigreturn`.** Handlers are recorded and never delivered, which is enough for
   the measured benchmarks but not for `SIGSEGV`-driven guard pages, timers, or a benchmark that
   raises a signal. Delivery needs a signal frame built at a translated block boundary.
-- **`REP` string instructions** count one Ir and a range of addresses. `cmps` and `scas` that stop
-  early still count the whole range, and a backward (`DF=1`) copy is costed as forward. Silent.
-- **AVX-512 and AVX2 gather and scatter** copy through and run correctly, but their addresses
-  are not simulated; the dump counts them as `unsimulated`. Neither host has AVX-512, so no
-  AVX-512 code was measured. Silent beyond that count. The prototype passed the host's AVX-512
-  through; SwoleSim now hides AVX-512, AVX10, AMX and APX from the guest's CPUID (`POLICY` v2), as
-  their masked and tile accesses fail the translator, so code dispatched at runtime counts its
-  fallback and `sim` names the hidden features. Code built with them enabled still fails.
+- **`REP` string instructions** (closed): each counts one Ir per iteration it ran (one for a `REP`
+  that runs none) and one access per element of each operand, in iteration order, from the
+  addresses each operand stopped at, so `cmps` and `scas` that stop early and backward (`DF=1`)
+  copies cost what ran.
+- **Gather and masked vector accesses** (closed for AVX2): an AVX2 gather reads each lane its mask
+  selects, as one access each, and an SSE2, AVX or AVX2 masked load or store (`maskmovdqu`,
+  `vmaskmov*`, `vpmaskmov*`) is one access, missing only on the lines of the lanes its mask selects. Guest CPUID hides
+  AVX-512, AVX10, AMX and APX, whose masked, scatter and tile accesses, and MMX's `maskmovq`, still
+  fail the translator.
 - **`execve` and `--program`.** No exec. `sim --program` runs benchmarks inside a program a shell
   command starts, which needs the translator to follow `execve` and every child process, loading
   each image again in place.
@@ -207,13 +208,18 @@ What the prototype leaves out, each failing loud today unless noted.
   Callgrind's output. The prototype has self costs by function only. Callers and inclusive costs
   need a shadow call stack in the simulator, which the trace's block entries already allow; lines
   need DWARF lookups (`addr2line`) for the executed PCs at dump time. Neither was measured.
-- **Self-modifying and JIT code** is noticed only through `munmap` and `mprotect`.
+- **Self-modifying and JIT code.** Write-then-protect (W^X) JIT code runs: guest pages never
+  execute natively, and `mprotect`, `munmap` and `madvise(MADV_DONTNEED)` of executable memory drop
+  the translations made from it. Memory both writable and executable fails the run, since a write
+  to it would not reach its translations; trapping those writes is
+  [a follow-up](/quest/m1/swole-sim/smc.md).
 - **Pass-through syscalls** (`uname`, file reads) and the libraries the guest loads stay
   host-dependent, as under Valgrind, so they must stay in the fingerprint or be pinned.
 - **The code cache is writable and executable**, and translation runs single-threaded.
-- **Guest CPUID hides caches.** With the per-core leaves zeroed, glibc picks its default memcpy
-  thresholds instead of the host's. Synthesizing those leaves from the simulated geometry would
-  make them match what is simulated.
+- **Guest CPUID cache leaves** (closed): `0x2`, `0x4`, `0x8000_0005`, `0x8000_0006` and
+  `0x8000_001d` describe the simulated caches (`POLICY` v3), the last level as an unshared L2 with
+  no L3, so glibc's sizes and thresholds follow what is simulated rather than the host. glibc
+  still takes its vendor's path through them, and the vendor stays in the fingerprint.
 
 ### Against the criteria
 

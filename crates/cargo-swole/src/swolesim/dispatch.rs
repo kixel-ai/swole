@@ -1,7 +1,7 @@
 //! The dispatcher: every exit from translated code lands here, with the guest's registers in
 //! [`State`], to translate and link, run a pinned instruction, a syscall, or a client request.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use super::jit::{self, Exit, Jit, Special};
 use super::mem::{self, Mem};
@@ -9,14 +9,12 @@ use super::observe::{self, Observations};
 use super::sim::{Costs, Sim};
 use super::state::{self, State, reg};
 use super::symbols::Symbolizer;
-use super::{Dump, Report};
+use super::{Cpuid, Dump, Report};
 
 struct VirtualFile {
 	path: &'static str,
 	len: usize,
 }
-
-pub type Cpuid = BTreeMap<(u32, u32), [u32; 4]>;
 
 pub struct Dbt {
 	pub jit: Jit,
@@ -313,12 +311,7 @@ fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) {
 		}
 		Special::Cpuid => {
 			let (leaf, sub) = (g[reg::RAX] as u32, g[reg::RCX] as u32);
-			let r = d
-				.cpuid
-				.get(&(leaf, sub))
-				.or_else(|| d.cpuid.get(&(leaf, 0)))
-				.copied()
-				.unwrap_or([0; 4]);
+			let r = d.cpuid.get(leaf, sub);
 			g[reg::RAX] = r[0] as u64;
 			g[reg::RBX] = r[1] as u64;
 			g[reg::RCX] = r[2] as u64;
@@ -485,11 +478,8 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 				d.mem.covers(a[0], a[0] + mem::up(a[1])),
 				"mprotect outside guest memory"
 			);
-			assert!(
-				a[2] & libc::PROT_EXEC as u64 == 0,
-				"mprotect of executable guest code is unsupported"
-			);
-			let r = raw(nr, a);
+			// The guest's code runs from translations alone, so its pages never execute.
+			let r = raw(nr, [a[0], a[1], a[2] & !(libc::PROT_EXEC as u64), 0, 0, 0]);
 			if r == 0 {
 				d.mem.protect(a[0], a[0] + mem::up(a[1]), a[2] as i32);
 			}
@@ -877,14 +867,20 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 			}
 			assert!(d.mem.covers(a[0], a[0] + mem::up(a[1])), "madvise outside guest memory");
 			assert_eq!(advice, libc::MADV_DONTNEED, "unsupported madvise advice {advice}");
+			let end = a[0] + mem::up(a[1]);
 			assert!(
 				d.mem
 					.maps
-					.range(..a[0] + mem::up(a[1]))
+					.range(..end)
 					.all(|(_, map)| map.end <= a[0] || map.file.is_none()),
 				"unsupported madvise on a file mapping"
 			);
-			raw(nr, a)
+			let r = raw(nr, a);
+			if r == 0 {
+				// Discarded code reads back as zeros, so its translations are stale.
+				d.mem.discard(a[0], end);
+			}
+			r
 		}
 		libc::SYS_futex if a[1] & libc::FUTEX_CMD_MASK as u64 == libc::FUTEX_WAKE as u64 => 0,
 		libc::SYS_rt_sigprocmask => {
@@ -1002,10 +998,6 @@ fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 	} else {
 		libc::MAP_FIXED_NOREPLACE
 	};
-	assert!(
-		prot & libc::PROT_EXEC == 0 || (!anon && flags & libc::MAP_PRIVATE != 0 && prot & libc::PROT_WRITE == 0),
-		"untracked executable mapping"
-	);
 	// SAFETY: [at, at + len) is the guest's, free unless the guest asked for MAP_FIXED.
 	let got = unsafe { libc::mmap(at as *mut _, len as usize, prot & !libc::PROT_EXEC, f, fd, off as i64) };
 	if got == libc::MAP_FAILED {

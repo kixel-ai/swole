@@ -5010,15 +5010,137 @@ fn executable_path() -> std::path::PathBuf {
 fn writable_code() {
 	unsafe extern "C" {
 		fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
-		fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
 	}
-	// SAFETY: this private anonymous page is mapped read-write first.
+	// SAFETY: a private anonymous page, readable, writable and executable.
+	unsafe { assert_ne!(mmap(std::ptr::null_mut(), 4096, 7, 0x22, -1, 0) as isize, -1) };
+}
+
+// Write-then-protect JIT code: each rewrite must run, never a stale translation of the last.
+#[swole::bench]
+fn jit_code() -> i32 {
+	unsafe extern "C" {
+		fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+		fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+		fn munmap(addr: *mut u8, len: usize) -> i32;
+	}
+	// SAFETY: the page holds `mov eax, imm32; ret` whenever it is executable.
 	unsafe {
-		let code = mmap(std::ptr::null_mut(), 4096, 3, 0x22, -1, 0);
-		assert_ne!(code as isize, -1);
-		mprotect(code, 4096, 5);
+		let page = mmap(std::ptr::null_mut(), 4096, 3, 0x22, -1, 0);
+		assert_ne!(page as isize, -1);
+		let mut sum = 0;
+		for value in [42u8, 43] {
+			assert_eq!(mprotect(page, 4096, 3), 0);
+			page.copy_from_nonoverlapping([0xb8, value, 0, 0, 0, 0xc3].as_ptr(), 6);
+			assert_eq!(mprotect(page, 4096, 5), 0);
+			let f: extern "C" fn() -> i32 = std::mem::transmute(page);
+			assert_eq!(f(), i32::from(value));
+			sum += f();
+		}
+		assert_eq!(munmap(page, 4096), 0);
+		sum
 	}
 }
+
+// What glibc reads from the guest's CPUID: the simulated caches, on every host.
+#[swole::bench]
+fn cache_geometry() -> [i64; 10] {
+	unsafe extern "C" {
+		fn sysconf(name: i32) -> i64;
+	}
+	// SAFETY: _SC_LEVEL1_ICACHE_SIZE through _SC_LEVEL3_CACHE_SIZE.
+	let got = std::array::from_fn(|i| unsafe { sysconf(185 + i as i32) });
+	// glibc leaves the L1 instruction cache's ways unread on Intel, and reads no L3 as 0 or -1.
+	let [i_size, _, i_line, d_size, d_ways, d_line, l2_size, l2_ways, l2_line, l3_size] = got;
+	assert_eq!(
+		[i_size, i_line, d_size, d_ways, d_line, l2_size, l2_ways, l2_line],
+		[32768, 64, 32768, 8, 64, 8 << 20, 16, 64],
+		"{got:?}"
+	);
+	assert!(l3_size <= 0, "{got:?}");
+	got
+}
+
+// The same instructions around one REP string instruction each, so their counts differ by its
+// iterations alone. DST starts as SRC, which a copy keeps: a 1 at index 100 for `repne scasb`.
+static SRC: [u8; 4096] = {
+	let mut a = [0; 4096];
+	a[100] = 1;
+	a
+};
+static mut DST: [u8; 4096] = SRC;
+
+macro_rules! rep {
+	($name:ident, $dir:literal, $op:literal, $count:literal, $off:literal) => {
+		#[swole::bench]
+		fn $name() -> u64 {
+			let left: u64;
+			let (src, dst) = (black_box(SRC.as_ptr()), black_box(&raw mut DST).cast::<u8>());
+			// SAFETY: the operation stays within SRC and DST, and leaves DF clear.
+			unsafe {
+				std::arch::asm!(
+					$dir,
+					"lea rsi, [rsi + {off}]",
+					"lea rdi, [rdi + {off}]",
+					"mov eax, 1",
+					"mov ecx, {count}",
+					$op,
+					"cld",
+					off = const $off,
+					count = const $count,
+					inout("rsi") src => _,
+					inout("rdi") dst => _,
+					out("rax") _,
+					out("rcx") left,
+				);
+			}
+			left
+		}
+	};
+}
+rep!(rep_forward, "cld", "rep movsb", 4096, 0);
+rep!(rep_backward, "std", "rep movsb", 4096, 4095);
+rep!(rep_empty, "cld", "rep movsb", 0, 0);
+rep!(rep_scan, "cld", "repne scasb", 4096, 0);
+
+static TABLE: [u32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+static INDICES: [u32; 8] = [0, 2, 4, 6, 8, 10, 12, 14];
+
+macro_rules! gather {
+	($name:ident, $mask:ident, $expected:ident) => {
+		#[swole::bench]
+		fn $name() -> [u32; 8] {
+			let mut out = [0u32; 8];
+			if std::is_x86_feature_detected!("avx2") {
+				let mask = black_box(&$mask);
+				// SAFETY: AVX2 is present, and every index is within TABLE.
+				unsafe {
+					std::arch::asm!(
+						"vmovdqu ymm1, [{indices}]",
+						"vmovdqu ymm2, [{mask}]",
+						"vpxor ymm0, ymm0, ymm0",
+						"vpgatherdd ymm0, [{table} + ymm1 * 4], ymm2",
+						"vpmaskmovd ymm3, ymm2, [{table}]",
+						"vmovdqu [{out}], ymm0",
+						"vzeroupper",
+						indices = in(reg) INDICES.as_ptr(),
+						mask = in(reg) mask.as_ptr(),
+						table = in(reg) TABLE.as_ptr(),
+						out = in(reg) out.as_mut_ptr(),
+						out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
+					);
+				}
+				assert_eq!(out, *black_box(&$expected));
+			}
+			out
+		}
+	};
+}
+const ON: u32 = 1 << 31;
+static THREE: [u32; 8] = [ON, 0, ON, 0, 0, 0, 0, ON];
+static NONE: [u32; 8] = [0; 8];
+static GATHERED: [u32; 8] = [0, 0, 4, 0, 0, 0, 0, 14];
+gather!(gather_three, THREE, GATHERED);
+gather!(gather_none, NONE, NONE);
 
 #[swole::bench]
 fn low_mappings() -> u8 {
@@ -5182,9 +5304,31 @@ fn main() { swole::main(); }
 			"{err}"
 		);
 	}
-	for name in ["low_mappings", "short_loop_branches", "absolute_sleep"] {
+	for name in [
+		"low_mappings",
+		"short_loop_branches",
+		"absolute_sleep",
+		"jit_code",
+		"cache_geometry",
+	] {
 		let (err, row) = run(name, true, true, "abc");
 		assert!(row.is_some(), "{err}");
+	}
+	// A REP instruction counts an instruction and its accesses per iteration it ran (an empty one
+	// counts its instruction alone), backward as forward, and an early exit stops the count.
+	let counts = |name: &str| {
+		let (err, row) = run(name, true, true, "abc");
+		let head = &row.unwrap_or_else(|| panic!("{err}"))["head"];
+		["instructions", "data reads", "data writes"].map(|measure| head[measure]["value"].as_f64().unwrap() as i64)
+	};
+	let [forward, backward, empty, scan] = ["rep_forward", "rep_backward", "rep_empty", "rep_scan"].map(counts);
+	let less = |a: [i64; 3], b: [i64; 3]| std::array::from_fn::<i64, 3, _>(|i| a[i] - b[i]);
+	assert_eq!(less(forward, empty), [4095, 4096, 4096]);
+	assert_eq!(backward, forward);
+	assert_eq!(less(scan, empty), [100, 101, 0]);
+	if std::is_x86_feature_detected!("avx2") {
+		// A gather reads each active lane. Checking the lanes it gathered can branch apart.
+		assert_eq!(less(counts("gather_three"), counts("gather_none"))[1..], [3, 0]);
 	}
 
 	for (name, expected) in [
@@ -5192,7 +5336,7 @@ fn main() { swole::main(); }
 		("direct", "its measured call read the environment array"),
 		("file", "its measured call called"),
 		("executable_path", "its measured call called readlink on /proc/self/exe"),
-		("writable_code", "mprotect of executable guest code is unsupported"),
+		("writable_code", "writable and executable guest memory is unsupported"),
 		("spawn", "unsupported thread or process creation"),
 		("exec", "unsupported execve"),
 	] {
