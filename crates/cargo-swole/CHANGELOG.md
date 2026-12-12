@@ -7,6 +7,168 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.1.3...cargo-swole-v0.2.0) - 2026-12-12
+
+### Added
+
+- *(swolesim)* per-iteration REP, AVX2 gathers, W^X JIT code, and synthesized cache CPUID ([#329](https://github.com/kixel-ai/swole/pull/329))
+- SwoleSim callers, source lines, and allocation-site stacks ([#326](https://github.com/kixel-ai/swole/pull/326))
+- *(sim)* fail fast on round-1 measured I/O, label self-timed counts, --help on every subcommand ([#328](https://github.com/kixel-ai/swole/pull/328))
+- *(cargo-swole)* add swole check, sharing swole test's exact build ([#316](https://github.com/kixel-ai/swole/pull/316))
+- [**breaking**] drop CodSpeed compatibility ([#318](https://github.com/kixel-ai/swole/pull/318))
+- *(test)* lint benches and examples in the test build
+- *(test)* run rebuilt binaries first and stop dispatch on failure
+- *(test)* default to line tables and debugless build dependencies
+- *(test)* hash loaded ELF segments instead of debuginfo
+- *(test)* preload a deterministic clock, RNG, and wait checks into native macOS tests
+- swole inspect --native weighs AMD IBS samples by tag-to-complete latency
+- *(compare)* resolve --features and required-features per side
+- *(bench)* shard a paired suite across runners and merge its reports
+- swole inspect --native samples cycles:pp on Intel PEBS ([#230](https://github.com/kixel-ai/swole/pull/230))
+- add swole doctor and degraded-host hints ([#233](https://github.com/kixel-ai/swole/pull/233))
+- flag ranked single-run findings in standalone triage and --report ([#239](https://github.com/kixel-ai/swole/pull/239))
+- *(bench)* run an elevated swole's work unelevated through an ETW broker, and time on P-cores
+- *(cache)* bound local task caches with a throttled 1 GiB LRU sweep ([#237](https://github.com/kixel-ai/swole/pull/237))
+- *(bench)* count hardware events on Windows through an elevated ETW session
+
+### Fixed
+
+- [**breaking**] drop Linux-only diagnostics off Linux and lead stdout with the fingerprint ([#334](https://github.com/kixel-ai/swole/pull/334))
+- *(runner)* scrub SWOLE_HEAP and every harness variable from a launch ([#333](https://github.com/kixel-ai/swole/pull/333))
+- *(test)* resolve gated bench dependencies and bind cache records to plans
+- *(test)* key unbuilt target manifests and honor workspace alias
+- *(test)* order cross artifacts by host mtime and keep exhaustive test coverage
+- *(test)* reserve self-executable observations for content opens
+- *(test)* give the diagnostics fixture its own workspace
+- *(sim)* name SwoleSim's hidden CPU features in warnings, reports and errors
+- *(sim)* hide AVX-512, AVX10, AMX and APX from SwoleSim's guest cpuid; scope macOS-unused import
+- *(perf)* read the untold windows record where perf is compiled
+- *(compare)* need one row with every required feature, defer dependency features, lock exports
+- *(etw)* version the swole windows record so an older base harness still pairs
+- *(compare)* close the test helper's parens
+- *(compare)* leave a benchmark cargo tree cannot settle to Cargo
+- *(perf)* leave the swole windows record's shape to etw::windows
+- *(etw)* mark a counted call threaded only for threads the harness was told started
+- *(compare)* give cargo tree the build's target so host and target nodes stay apart
+- *(compare)* read benchmark owners' features from cargo tree roots and its inverse
+- *(test)* allow spaces in macOS preload paths and tighten interposer edges
+- *(windows)* check only thread lifetimes in uncounted calls, and look for live threads at heap call edges
+- *(windows)* label threaded only when another thread ran inside a sample
+- restore macOS clippy and the in-checkout sim fixture on main
+- *(inspect)* stop a throttled profile at once, flag one short of 20,000 samples, and count IBS ops with inverted counters
+- *(compare)* read required-features from each owner's target root in cargo tree
+- *(compare)* keep host-only features out and honor --benches beside a mixed --bench
+- *(bench)* hash shard cargo args, name an exported head's tree, refuse extra shards
+- *(test)* key watched directories' permissions in build-script trees
+- *(compare)* unify required-features via cargo tree and resolve dependency edges
+- *(bench)* refuse empty shards, check cargo args and profile failures on merge
+- *(sim)* ignore umask-only permission bits in the shared pre-build cache
+- *(etw)* label the edges' cost sampled, and name a paired base the gate skips
+- *(etw)* gate Windows diagnoses on the edges' share, and keep doctor's schema
+- *(etw)* deny the broker scratch's owner WRITE_DAC, and test every elevated token shape
+- *(etw)* count from a terminal elevated through UAC consent
+- *(sim)* patch rdtsc, rdtscp, rdrand, and rdseed to ud2 and emulate them in setup ([#232](https://github.com/kixel-ai/swole/pull/232))
+- *(etw)* ask who owns the counters only once the host lists one to count
+- *(etw)* report a token Windows refuses the session as denied, not elevated
+- *(bench)* stabilize PMU group probing under contention ([#253](https://github.com/kixel-ai/swole/pull/253))
+- *(doctor)* deny an unelevated Windows terminal's counters, and find Windows' both-ring counts
+- *(etw)* count only a process the run started, and time across processor groups
+- *(etw)* keep the broker's trace in an administrators-only directory, and count only the run's own processes
+- *(bench)* [**breaking**] report AMD IBS dispatch samples per call ([#241](https://github.com/kixel-ai/swole/pull/241))
+- *(test)* forward RUST_BACKTRACE and RUST_LOG through the Linux sandbox ([#236](https://github.com/kixel-ai/swole/pull/236))
+- *(quick)* run each target from a per-run copy ([#219](https://github.com/kixel-ai/swole/pull/219))
+- *(test)* honor the effective Cargo target directory in cache roots
+- *(test)* cache rind's aws-lc sysgenid and proptest ancestor probes ([#238](https://github.com/kixel-ai/swole/pull/238))
+- *(sim)* key the native listing on CPUID leaves every core shares ([#222](https://github.com/kixel-ai/swole/pull/222))
+- *(bench)* back off throttled perf sampling; 8x pairing spins ([#220](https://github.com/kixel-ai/swole/pull/220))
+- *(bench)* bound ETW worker counts at the caller's switch in
+- *(bench)* answer the first review of Windows' ETW counts
+- support Cargo 1.100 build directory layout ([#221](https://github.com/kixel-ai/swole/pull/221))
+- unbreak macOS and Windows CI tests on main ([#218](https://github.com/kixel-ai/swole/pull/218))
+
+### Other
+
+- Collapse heap::Pass's staging knobs now that only bench runs a native heap pass ([#338](https://github.com/kixel-ai/swole/pull/338))
+- [**breaking**] delete swole quick and its learned noise floors ([#331](https://github.com/kixel-ai/swole/pull/331))
+- link cargo-swole's integration tests as one binary and skip the wrapper bins' test harnesses ([#332](https://github.com/kixel-ai/swole/pull/332))
+- [**breaking**] remove Windows ETW broker and DLL injection, keep wall-clock bench ([#319](https://github.com/kixel-ai/swole/pull/319))
+- *(bench)* [**breaking**] replace core leasing with a flock and A/A floors with a 2% interval verdict ([#324](https://github.com/kixel-ai/swole/pull/324))
+- close out the swole test epic, documenting swole test and swole check ([#325](https://github.com/kixel-ai/swole/pull/325))
+- [**breaking**] delete scaling curve fitting, swole bisect, and alloc_profile histograms ([#317](https://github.com/kixel-ai/swole/pull/317))
+- document swole inspect --native ([#321](https://github.com/kixel-ai/swole/pull/321))
+- Delete off-CPU tracefs tracing and bench cycles:pp function sampling ([#320](https://github.com/kixel-ai/swole/pull/320))
+- Forward offline mode to cargo::probe_with_env's scratch check ([#322](https://github.com/kixel-ai/swole/pull/322))
+- Normalize and resolve remapped ${cargo_registry} DWARF paths in inspect ([#323](https://github.com/kixel-ai/swole/pull/323))
+- *(bench)* [**breaking**] delete bench build export/import and sharding flags ([#315](https://github.com/kixel-ai/swole/pull/315))
+- Merge remote-tracking branch 'origin/main' into quest/m0/test/all-targets
+- Merge remote-tracking branch 'origin/main' into quest/m0/test/fail-fast
+- Merge remote-tracking branch 'origin/main' into quest/m0/test/all-targets
+- Merge remote-tracking branch 'origin/main' into quest/m0/test/build-profile
+- Merge remote-tracking branch 'origin/main' into quest/m0/ci-parallel-preloads
+- *(cargo-swole)* run each preload rustc inside its scoped thread
+- Merge remote-tracking branch 'origin/main' into quest/m0/test/build-profile
+- Merge remote-tracking branch 'origin/main' into quest/m0/test/fail-fast
+- *(build)* compile cargo-swole's preload libraries in parallel
+- *(test)* document content-open trace records
+- Merge remote-tracking branch 'origin/main' into quest/m1/native-inspect/amd-ibs
+- Merge remote-tracking branch 'origin/main' into quest/m1/compare-side-features
+- Merge remote-tracking branch 'origin/main' into quest/m1/windows/thread-activity
+- *(compare)* say one root row must hold every required feature
+- Merge remote-tracking branch 'origin/main' into quest/m1/native-inspect/amd-ibs
+- Merge remote-tracking branch 'origin/main' into quest/m1/test/cache-target-dir
+- Merge remote-tracking branch 'origin/main' into quest/m1/windows/thread-activity
+- Merge remote-tracking branch 'origin/main' into quest/m1/readme-ai-first
+- Merge remote-tracking branch 'origin/main' into quest/m1/compare-side-features
+- Merge remote-tracking branch 'origin/main' into quest/m1/swole-sim/core
+- Merge remote-tracking branch 'origin/main' into quest/m1/readme-ai-first
+- *(readme)* place the Nix runner beside the commands, and keep paired bench --out
+- answer review round 1 of the README split
+- Bump the sim build index past the umask fix's version, which this PR's tracked sources also change
+- Treat a build script's OUT_DIR as generated in both spellings; size the finished test epic
+- *(readme)* match the comparison table to CodSpeed's and gungraun's current docs
+- Merge remote-tracking branch 'origin/main' into quest/m1/readme-ai-first
+- Merge remote-tracking branch 'origin/main' into quest/m1/native-inspect/amd-ibs
+- Merge remote-tracking branch 'origin/main' into quest/m1/windows/thread-activity
+- Merge remote-tracking branch 'origin/main' into quest/m1/swole-sim/core
+- Version SwoleSim's shared result key so earlier branch entries cannot replay
+- Merge origin/main into quest/m1/test/cache-target-dir
+- Merge remote-tracking branch 'origin/main' into quest/m1/bench-sharding
+- Merge remote-tracking branch 'origin/main' into quest/m1/test/macos-preload
+- Merge remote-tracking branch 'origin/main' into quest/m1/compare-side-features
+- Merge remote-tracking branch 'origin/main' into quest/m1/sim-cache-umask
+- Merge remote-tracking branch 'origin/main' into quest/m1/sim-cache-umask
+- Merge commit '69d720b07c627d1b771167f993559f2d0b28227a' into quest/m1/test/macos-preload
+- *(inspect)* call 20,000 samples a target in the progress line and spike summary
+- Verify guest file requests and identify libc by its exported symbol
+- Keep reported function shares within total cycles
+- Fix SwoleSim accounting, guest execution, and cache replay findings
+- Add the opt-in SwoleSim translator and single-pass heap counts
+- *(compare)* note the --benches exception to mixed --bench eligibility
+- Merge remote-tracking branch 'origin/main' into quest/m1/windows/counters
+- Key only a dep-info rule's prerequisites, not the outputs it names
+- split README into a landing page, reference, and agent workflow
+- Make sim estimated cycles independent of CARGO_TARGET_DIR ([#227](https://github.com/kixel-ai/swole/pull/227))
+- *(windows/counters)* one UAC-consent check waits on the maintainer, and a refused elevated token counts as unelevated
+- *(etw)* allow the known loop one edge's count for each switch the CPU's contention adds
+- Merge remote-tracking branch 'origin/main' into quest/m1/windows/counters
+- SwoleSim spike verdict, go for a built-in sim backend ([#252](https://github.com/kixel-ai/swole/pull/252))
+- Merge remote-tracking branch 'origin/main' into quest/m1/windows/counters
+- *(etw)* name the broker's job check in its module doc
+- Key source files in custom Cargo target directories
+- match cached batches to the expanded fixture
+- Merge remote-tracking branch 'origin/main' into quest/m1/test/cache-target-dir
+- Make cached swole test batch membership independent of --jobs ([#243](https://github.com/kixel-ai/swole/pull/243))
+- Merge remote-tracking branch 'origin/main' into quest/m1/test/cache-target-dir
+- Record a fresh checkout's first swole test build ([#240](https://github.com/kixel-ai/swole/pull/240))
+- Merge remote-tracking branch 'origin/main' into quest/m1/windows/counters
+- Include zero-tick samples in Unix bench user and system time spreads ([#231](https://github.com/kixel-ai/swole/pull/231))
+- keep custom target fixtures in their own workspaces
+- Merge remote-tracking branch 'origin/main' into quest/m1/windows/counters
+- Give swole test binary listing its own timeout floor ([#225](https://github.com/kixel-ai/swole/pull/225))
+- Probe user namespaces under the test binary's own AppArmor confinement ([#228](https://github.com/kixel-ai/swole/pull/228))
+- Make --time-warp clock steps independent of scheduling perturbations ([#234](https://github.com/kixel-ai/swole/pull/234))
+- Cross-host exact sim result caching via mbx-cache ([#206](https://github.com/kixel-ai/swole/pull/206))
+
 ## [0.1.3](https://github.com/kixel-ai/swole/compare/cargo-swole-v0.1.2...cargo-swole-v0.1.3) - 2026-12-05
 
 ### Added
