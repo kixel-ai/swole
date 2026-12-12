@@ -20,6 +20,8 @@ const SS_AUTODISARM: u64 = 1 << 31;
 const SI_TKILL: i32 = -6;
 const SI_KERNEL: i32 = 0x80;
 const ILL_ILLOPN: i32 = 2;
+/// A fault on a page mapped without the access it tried.
+const SEGV_ACCERR: i32 = 2;
 /// Linux's `struct ucontext`, `struct siginfo`, and where `uc_stack` and `uc_mcontext` start.
 const UC_SIZE: u64 = 304;
 const UC_STACK: u64 = 16;
@@ -459,6 +461,7 @@ fn frame(
 		d.mem.covers(frame, top),
 		"signal {signal}'s frame at {frame:#x} lies outside guest memory"
 	);
+	d.output(frame, top - frame);
 	write(frame, restorer);
 	write(uc, 0u64);
 	write(uc + 8, 0u64);
@@ -586,10 +589,11 @@ pub fn sigreturn(d: &mut Dbt, s: &mut State) -> u64 {
 }
 
 /// `sigaltstack`, for the calling guest thread.
-pub fn altstack(d: &Dbt, s: &mut State, new: u64, old: u64) -> i64 {
+pub fn altstack(d: &mut Dbt, s: &mut State, new: u64, old: u64) -> i64 {
 	let on = on_altstack(s, s.gpr[reg::RSP]);
 	if old != 0 {
 		assert!(d.mem.covers(old, old + 24), "sigaltstack outside guest memory");
+		d.output(old, 24);
 		let mut current = s.altstack;
 		if on {
 			current[1] |= libc::SS_ONSTACK as u64;
@@ -700,6 +704,32 @@ extern "C" fn faulted(signal: i32, info: *mut libc::siginfo_t, context: *mut lib
 	let s = unsafe { &mut *state::state() };
 	// SAFETY: the dispatcher is idle while its thread runs guest code.
 	let d = unsafe { &*s.dbt };
+	// A guest write to code it may write, which its host page refuses while translations of it
+	// live: let the write through, and leave at the next block's entry to drop what it made stale.
+	// The block runs to its end, its trace whole, as a block translated from writable code ends at
+	// its first instruction there.
+	if signal == libc::SIGSEGV && info.si_code == SEGV_ACCERR && g[libc::REG_ERR as usize] & 2 != 0 {
+		// SAFETY: a fault's siginfo holds its address.
+		let page = super::mem::down(unsafe { info.si_addr() } as u64);
+		if d.mem.code_pages.contains(&page) {
+			let guest_fs = state::swap_fs(s.dbt_fs);
+			// SAFETY: a guest page the guest may read and write; with the translator's FS base, as
+			// mprotect may set errno.
+			let ret = unsafe {
+				libc::mprotect(
+					page as *mut _,
+					super::mem::PAGE as usize,
+					libc::PROT_READ | libc::PROT_WRITE,
+				)
+			};
+			state::swap_fs(guest_fs);
+			if ret == 0 {
+				s.written = true;
+				s.blocks_left = 1;
+				return;
+			}
+		}
+	}
 	for (k, &r) in SIGCONTEXT.iter().enumerate() {
 		s.gpr[r] = g[k] as u64;
 	}

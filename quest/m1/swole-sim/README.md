@@ -18,7 +18,7 @@ Staging:
 
 - Core single-thread translator, simulator, per-thread scratch layout, non-RWX dual-mapped code cache, startup-to-exit heap hooks, host-input observation/measured-read rejection, and versioned `sim` integration landed in [PR #265](https://github.com/kixel-ai/swole/pull/265).
 - Close attribution (shadow call stacks, DWARF lines, allocation-site stacks), instruction fidelity (`REP`, gather/scatter, SMC/JIT, synthesized cache CPUID leaves), and runtime features (`clone`, signals/`rt_sigreturn`, `execve`/`--program`) in parallel quests on top of core.
-- Writable and executable guest memory fails loudly and is tracked by [smc.md](/quest/m1/swole-sim/smc.md), which does not block cutover: cutover's full parity on `swole`, `moq` and `rind` already blocks on any real benchmark that needs it (maintainer, 2026-12-12).
+- Writable and executable guest memory runs by write-protecting translated pages and trapping guest writes ([PR #340](https://github.com/kixel-ai/swole/pull/340)); it never blocked cutover (maintainer, 2026-12-12).
 - Finish with full parity verification across `swole`, `moq`, and `rind`, switching `sim` to SwoleSim and deleting Valgrind's pin, preload, launch padding, and `ud2` patching.
 
 ## Related
