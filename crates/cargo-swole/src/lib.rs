@@ -2090,8 +2090,9 @@ fn report(absent: &[&str]) -> Result<(), String> {
 /// `sh -c command` in `dir`.
 fn shell(command: &str, dir: &Path) -> Command {
 	let mut sh = Command::new("sh");
-	// A program lists nothing, so a `SWOLE_LIST` in the caller's environment must not reach it.
-	sh.arg("-c").arg(command).current_dir(dir).env_remove("SWOLE_LIST");
+	sh.arg("-c").arg(command).current_dir(dir);
+	// A program counts as swole says, so no harness variable of the caller's reaches it.
+	cargo::scrub(&mut sh);
 	sh
 }
 
@@ -2480,12 +2481,6 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump, cpu: usize) -> R
 	mask_rdrand(&mut command, label)?;
 	// Set before the launch is padded, which then takes up whatever length the path has.
 	command.env(inputs::DIR, dir).env(ONE_CPU, "1");
-	// A `--program`'s shell inherits swole's environment, whose counter settings are a native count's.
-	// Removed before the launch is padded, which they would otherwise leave shorter than it was sized.
-	command
-		.env_remove(perf::COUNTERS)
-		.env_remove(perf::INHERIT)
-		.env_remove(perf::ITERATIONS);
 	let patches = patches(job, &mut command).map_err(|err| format!("{label}: {err}"))?;
 	let launch = Launch::new(&command, &job.owned, &patches).map_err(|err| format!("{label}: {err}"))?;
 	let command = launch.command(&command);

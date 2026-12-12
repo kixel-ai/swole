@@ -1,7 +1,7 @@
 //! `swole check` end to end: it builds and lints what `swole test` builds, runs none of it, and
 //! leaves `swole test` nothing to compile.
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::process::{Command, Output};

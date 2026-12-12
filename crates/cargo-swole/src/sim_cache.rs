@@ -273,7 +273,7 @@ impl Cache {
 	}
 
 	fn before_build(&self, dir: &Path, options: &Options) -> Result<Option<(Prepared, Hits)>, String> {
-		if !self.can_discover || std::env::var_os("SWOLE_HEAP").is_some() {
+		if !self.can_discover {
 			return Ok(None);
 		}
 		let Some(primary) = &self.primary else { return Ok(None) };
@@ -1250,17 +1250,5 @@ fn pseudo(path: &Path) -> bool {
 }
 
 fn harness_var(name: &str) -> bool {
-	matches!(
-		name,
-		"SWOLE_BENCH"
-			| "SWOLE_LIST"
-			| "SWOLE_VERSION"
-			| "SWOLE_TIME"
-			| "SWOLE_PROFILE"
-			| "SWOLE_COUNTERS"
-			| "SWOLE_INHERIT"
-			| "SWOLE_ONE_CPU"
-			| "SWOLE_ITERATIONS"
-			| "SWOLE_HEAP"
-	)
+	crate::cargo::HARNESS_ENV.contains(&name)
 }

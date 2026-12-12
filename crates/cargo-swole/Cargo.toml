@@ -14,13 +14,18 @@ categories = ["development-tools::cargo-plugins", "development-tools::profiling"
 ignored-paths = ["allocs.rs", "interpose.rs", "preload.rs", "test_shim.rs", "trace.rs"]
 
 # One program under two names: `swole` on its own, and `cargo swole` as Cargo runs a subcommand.
+# Thin wrappers with nothing to test, so neither links a test harness.
 [[bin]]
 name = "swole"
 path = "src/bin/swole.rs"
+test = false
+bench = false
 
 [[bin]]
 name = "cargo-swole"
 path = "src/bin/cargo-swole.rs"
+test = false
+bench = false
 
 # What `sim` decodes a benchmark's code and unwind entries with, to find the instructions it patches.
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]

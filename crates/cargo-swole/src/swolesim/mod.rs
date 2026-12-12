@@ -361,13 +361,7 @@ pub(crate) fn measure(
 	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	let mut command = job.command();
 	let layout = launch_layout(crate::launched(&command).keys().map(|name| name.as_os_str()));
-	command
-		.env_remove("SWOLE_SIM_BACKEND")
-		.env_remove(crate::perf::COUNTERS)
-		.env_remove(crate::perf::INHERIT)
-		.env_remove(crate::perf::ITERATIONS)
-		.env_remove("SWOLE_HEAP")
-		.env(crate::ONE_CPU, "1");
+	command.env_remove("SWOLE_SIM_BACKEND").env(crate::ONE_CPU, "1");
 	let launch = crate::Launch::new(&command, &job.owned, &[])?;
 	let command = launch.command(&command);
 	let output = run(&command, Some(&result), cpu, policy, detail).map_err(|e| format!("{}: {e}", job.label))?;
