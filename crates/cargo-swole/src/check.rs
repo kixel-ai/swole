@@ -87,8 +87,9 @@ impl BuildConfig {
 
 	/// The Cargo build of the workspace in `dir`, with `targets` selecting what it builds where the
 	/// caller selects nothing: `cargo test`, or `cross test`, with every flag and variable that
-	/// moves what it compiles, before what only one command adds.
-	pub(crate) fn build(&self, dir: &Path, targets: Vec<String>) -> Result<Build, String> {
+	/// moves what it compiles, before what only one command adds. With `no_run`, Cargo runs none
+	/// of what it builds, which moves nothing it compiles.
+	pub(crate) fn build(&self, dir: &Path, targets: Vec<String>, no_run: bool) -> Result<Build, String> {
 		// From the absolute directory, so the library walks up to every config Cargo reads.
 		let absolute = dir
 			.canonicalize()
@@ -152,7 +153,11 @@ impl BuildConfig {
 			.filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
 			.collect();
 		let mut command = Command::new(if self.cross { "cross" } else { "cargo" });
-		command.args(["test", "--message-format=json-render-diagnostics"]);
+		command.arg("test");
+		if no_run {
+			command.arg("--no-run");
+		}
+		command.arg("--message-format=json-render-diagnostics");
 		// Only a native Linux test without a runner is cached, so a build for no such target leaves
 		// the rustflags to Cargo. A proc-macro's host tests in a build for another target then miss
 		// across checkouts.
@@ -351,11 +356,10 @@ pub fn check(args: &[String]) -> Result<(), String> {
 		options.build.remap = Some(cargo::metadata_layout(dir, &options.build.cargo, metadata)?.0);
 	}
 	eprintln!("swole: checking tests in {}", dir.display());
-	let mut build = options.build.build(dir, targets)?;
+	let mut build = options.build.build(dir, targets, true)?;
 	// Cargo's JSON messages hold nothing a check reports; the diagnostics render on stderr.
 	let status = build
 		.command
-		.arg("--no-run")
 		.stdout(Stdio::null())
 		.status()
 		.map_err(|e| format!("cannot run {:?}: {e}", build.command.get_program()))?;

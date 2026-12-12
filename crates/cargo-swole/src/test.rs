@@ -1015,7 +1015,8 @@ fn build(
 	units: &mut packages::Built,
 ) -> Result<Vec<Binary>, String> {
 	eprintln!("swole: building tests in {}", dir.display());
-	let build = options.build.build(dir, targets)?;
+	// Cross builds alone; natively, Cargo launches each binary through swole's capturing runner.
+	let build = options.build.build(dir, targets, options.build.cross)?;
 	if options.build.cross {
 		let metadata = metadata.expect("cross needs host workspace metadata");
 		return cross(options, build, metadata);
@@ -1185,7 +1186,7 @@ fn build(
 /// of the whole build, whose runner runs only that binary, so each launch selects the packages
 /// and features the build did. Its launched targets add the host, whose runner a proc-macro's
 /// tests take.
-fn cross(options: &Options, mut build: Build, metadata: &Value) -> Result<Vec<Binary>, String> {
+fn cross(options: &Options, build: Build, metadata: &Value) -> Result<Vec<Binary>, String> {
 	let (host, triples) = (&build.host, &build.triples);
 	let configured: BTreeSet<String> = build
 		.runners
@@ -1196,7 +1197,6 @@ fn cross(options: &Options, mut build: Build, metadata: &Value) -> Result<Vec<Bi
 	unchainable(host, triples, &configured, false)?;
 	let (workspace, target) = cargo::metadata_layout(Path::new("."), &options.build.cargo, metadata)?;
 	let members = members(metadata, &workspace)?;
-	build.command.arg("--no-run");
 	let built = artifacts(build.command, &mut packages::Built::default())?;
 	unchainable(
 		host,
