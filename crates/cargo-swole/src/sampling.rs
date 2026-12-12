@@ -624,30 +624,11 @@ mod linux {
 	const CHUNK: usize = 64;
 
 	/// Has `command` open a profile's sampling event on each of `cpus` just before it `exec`s, where
-	/// the target holds none of them, and hand each to swole: what receives them once it has run.
+	/// the target holds none of them, and hand each to swole, in the order of `cpus`: what receives
+	/// them once it has run. Each opens between fork and exec, by system calls alone, closed on exec.
 	pub fn arm(command: &mut std::process::Command, sampling: &Sampling, cpus: &[usize]) -> Result<Armed, String> {
-		let sampling = sampling.clone();
-		hand(command, cpus, 1, move |cpu, fds| {
-			fds[0] = sampling.open(cpu)?;
-			Ok(())
-		})
-	}
-
-	/// Has `command` open `per` events on each of `cpus` with `open`, which fills one CPU's
-	/// descriptors, just before it `exec`s, where the target holds none of them, and hand each to
-	/// swole, a CPU's in order: what receives them once it has run. `open` runs between fork and
-	/// exec, so it makes system calls alone, and opens each event closed on exec.
-	pub fn hand(
-		command: &mut std::process::Command,
-		cpus: &[usize],
-		per: usize,
-		open: impl Fn(i32, &mut [i32]) -> std::io::Result<()> + Send + Sync + 'static,
-	) -> Result<Armed, String> {
 		use std::os::unix::process::CommandExt;
-		assert!(
-			(1..=CHUNK).contains(&per),
-			"a message hands over a CPU's events at once"
-		);
+		let sampling = sampling.clone();
 		let mut pair = [0i32; 2];
 		// SAFETY: `pair` holds the two descriptors the call writes.
 		if unsafe { socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair.as_mut_ptr()) } != 0 {
@@ -660,18 +641,18 @@ mod linux {
 		let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) };
 		let sender = theirs.as_raw_fd();
 		let cpus: Vec<i32> = cpus.iter().map(|&cpu| cpu as i32).collect();
-		let count = cpus.len() * per;
+		let count = cpus.len();
 		// Built before the fork, which the child only writes into.
 		let mut control = vec![0u64; space(CHUNK) / 8];
 		let mut fds = vec![0i32; CHUNK];
 		// SAFETY: between fork and exec it makes only system calls, into buffers built before.
 		unsafe {
 			command.pre_exec(move || {
-				for chunk in cpus.chunks(CHUNK / per) {
-					for (fds, &cpu) in fds.chunks_mut(per).zip(chunk) {
-						open(cpu, fds)?;
+				for chunk in cpus.chunks(CHUNK) {
+					for (fd, &cpu) in fds.iter_mut().zip(chunk) {
+						*fd = sampling.open(cpu)?;
 					}
-					send(sender, &fds[..chunk.len() * per], &mut control)?;
+					send(sender, &fds[..chunk.len()], &mut control)?;
 				}
 				Ok(())
 			});

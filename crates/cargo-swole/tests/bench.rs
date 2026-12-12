@@ -210,7 +210,7 @@ fn times_each_harness_benchmark() {
 		"{findings:?}"
 	);
 	assert!(table.contains("\nFindings to investigate"), "{table}");
-	assert_eq!(report["schema_version"], 3);
+	assert_eq!(report["schema_version"], 2);
 	// What the host let the run do, each check bench depends on, and the hint naming any it lacked.
 	let capabilities = &report["capabilities"];
 	assert_eq!(capabilities["schema_version"], 1, "{capabilities}");
@@ -545,7 +545,7 @@ fn pairs_a_base_commit_with_the_working_tree() {
 			.find(|line| line.starts_with(&format!("| {} |", benchmark(name))))
 			.unwrap_or_else(|| panic!("{table}"))
 	};
-	assert_eq!(report["schema_version"], 3);
+	assert_eq!(report["schema_version"], 2);
 	for (name, base, head) in [("wall_to_own", "wall", "own"), ("own_to_wall", "own", "wall")] {
 		let cells: Vec<_> = row(name).split('|').map(str::trim).collect();
 		assert!(
@@ -687,7 +687,7 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	assert_ne!(base_report["fingerprint"], head_report["fingerprint"]);
 	let (paired, report, out) = run(&["HEAD", selected[0], selected[1]]);
 	let table = String::from_utf8(out.stdout).unwrap();
-	assert_eq!(report["schema_version"], 3);
+	assert_eq!(report["schema_version"], 2);
 	assert_eq!(report["base"], base);
 	let paired_stderr = String::from_utf8_lossy(&out.stderr);
 	assert_eq!(

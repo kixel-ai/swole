@@ -15,7 +15,8 @@ pub const USAGE: &str = "\
 usage: swole doctor [--json]
 
 Reports every optional capability this host gives swole, read with the probes the runs use and
-changing nothing: perf counters and their tier, inspect --native's sampling, the cpufreq governor, Valgrind and the CPU features it hides, objdump, the stack limit, an executable /tmp,
+changing nothing: perf counters and their tier, inspect --native's sampling, the cpufreq
+governor, Valgrind and the CPU features it hides, objdump, the stack limit, an executable /tmp,
 and swole test's sandbox and io_uring. Each check is available, denied (a permission or setting
 grants it), unsupported (the hardware, kernel, or a missing tool lacks it), or indeterminate (a
 probe it needs could not run), and each that is not available says what it would unlock and the
@@ -187,7 +188,11 @@ pub fn doctor(args: &[String]) -> Result<(), String> {
 	let exe = Executable::current(bench.perfmon)?;
 	let mut checks = vec![quick_counters(&quick, &exe)];
 	checks.extend(bench_counters(&bench, &exe));
-	checks.push(sampling(&bench, &exe));
+	checks.push(sampling(
+		&bench,
+		&exe,
+		perf::Sampling::precise().map(|(_, found)| found.sampler),
+	));
 	checks.push(governor(&bench));
 	checks.extend(valgrind());
 	checks.push(stack());
@@ -400,25 +405,22 @@ fn bench_counters(host: &perf::Host, exe: &Executable) -> [Check; 2] {
 	[counters, kernel]
 }
 
-/// `swole inspect --native`'s `cycles:pp` sampling, which samples whole CPUs, so needs setting 0.
-fn sampling(host: &perf::Host, exe: &Executable) -> Check {
+/// `swole inspect --native`'s `cycles:pp` sampling, from its own probe's `found` sampler or why
+/// it refused: it samples whole CPUs, so needs setting 0, and no counter `bench` reads.
+fn sampling(host: &perf::Host, exe: &Executable, found: Result<perf::Sampler, String>) -> Check {
 	let check = Check::new(
 		"sampling",
 		&["inspect --native"],
 		"inspect --native's source lines and instructions, from cycles:pp samples",
 	);
-	let perf = match &host.perf {
-		Ok(perf) => perf,
-		Err(_) if cfg!(windows) => return check.found(State::Unsupported, "sampling is Linux's"),
-		Err(why) => return uncounted(check, host, exe, 0, &format!("no perf counters, since {why}")),
-	};
-	match &perf.sampling {
-		Ok(found) => check.found(
+	match found {
+		Ok(sampler) => check.found(
 			State::Available,
-			format!("{} by {}", perf::Sampling::NAME, found.sampler.name()),
+			format!("{} by {}", perf::Sampling::NAME, sampler.name()),
 		),
-		Err(why) if grants(host, 0) => check.found(State::Unsupported, why.clone()),
-		Err(why) => check.found(State::Denied, why.clone()).fix(privilege(host, exe, 0)),
+		// No setting grants what the hardware, the kernel, or the platform lacks.
+		Err(why) if grants(host, 0) || host.paranoid.is_none() => check.found(State::Unsupported, why),
+		Err(why) => check.found(State::Denied, why).fix(privilege(host, exe, 0)),
 	}
 }
 
@@ -753,7 +755,7 @@ mod tests {
 		let host3 = host(Some(3), false, "above 2");
 		let swole = exe("/usr/bin/swole");
 		let [counted, kernel] = bench_counters(&host3, &swole);
-		let sampled = sampling(&host3, &swole);
+		let sampled = sampling(&host3, &swole, Err("denied".to_owned()));
 		// Each needs its own level: user space's counters 2, the kernel's 1, sampling whole CPUs 0.
 		for (check, level) in [(&counted, 2), (&kernel, 1), (&sampled, 0)] {
 			assert_eq!(check.state, State::Denied, "{check:?}");
@@ -771,7 +773,12 @@ mod tests {
 		// With the capability, or no perf events at all, no setting grants them.
 		for host in [host(Some(3), true, "no PMU"), host(None, false, "no perf events")] {
 			let [counted, kernel] = bench_counters(&host, &swole);
-			for check in [counted, kernel, sampling(&host, &swole), quick_counters(&host, &swole)] {
+			for check in [
+				counted,
+				kernel,
+				sampling(&host, &swole, Err("no PMU".to_owned())),
+				quick_counters(&host, &swole),
+			] {
 				assert_eq!(check.state, State::Unsupported, "{check:?}");
 				assert!(check.fix.is_empty(), "{check:?}");
 			}
@@ -784,7 +791,7 @@ mod tests {
 		let swole = exe("swole.exe");
 		let unelevated = host(None, false, "not elevated");
 		let [counted, kernel] = bench_counters(&unelevated, &swole);
-		let sampled = sampling(&unelevated, &swole);
+		let sampled = sampling(&unelevated, &swole, Err("sampling is Linux's".to_owned()));
 		for check in [&counted, &kernel] {
 			assert_eq!(check.state, State::Denied, "{check:?}");
 			assert_eq!(check.fix, [ELEVATE], "{check:?}");

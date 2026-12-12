@@ -885,7 +885,6 @@ fn run(base: Option<&str>, options: &Options, reuse_failed: &Cell<bool>) -> Resu
 		);
 	}
 	let [base_details, head_details] = &details;
-	// The functions behind each change follow the details, of the same benchmarks in their order.
 	let pick = metrics::Pick::new(order, options.all_details, paired);
 	print!(
 		"{}",
@@ -1147,16 +1146,6 @@ struct Profiling<'a> {
 	call: f64,
 }
 
-/// What a profile found, when none of its samples went missing.
-enum Profiled<T> {
-	/// The benchmark times itself, so its samples could hold work its time leaves out.
-	Own,
-	/// Its calls ran too few cycles for a sample, as this says.
-	Unsampled(String),
-	/// What its samples resolve to.
-	Sampled(T),
-}
-
 /// A profile's samples, as [`sample`] hands them to be resolved.
 pub(crate) struct Taken<'a> {
 	pub samples: &'a crate::sampling::Samples,
@@ -1187,31 +1176,33 @@ impl From<String> for Failure {
 	}
 }
 
-/// Runs `attempt` at each of `perf::PERIODS` from the `at`th on, coarser while the kernel
-/// throttles its sampling, leaving `at` at the period that took: what it found there. Fails closed
-/// when even the coarsest is throttled, since omitting the throttled stretches skews function shares.
-fn backoff<T>(at: &mut usize, mut attempt: impl FnMut(u64) -> Result<T, Failure>) -> Result<T, String> {
-	loop {
-		match attempt(perf::PERIODS[*at]) {
+/// Runs `attempt` at each of `perf::PERIODS` in turn, coarser while the kernel throttles its
+/// sampling: what it found at the first that took. Fails closed when even the coarsest is
+/// throttled, since omitting the throttled stretches skews the shares.
+fn backoff<T>(mut attempt: impl FnMut(u64) -> Result<T, Failure>) -> Result<T, String> {
+	for (at, &period) in perf::PERIODS.iter().enumerate() {
+		match attempt(period) {
 			Ok(found) => return Ok(found),
-			Err(Failure::Throttled(err)) if *at + 1 == perf::PERIODS.len() => {
-				return Err(format!("{err}, even every {} cycles", perf::PERIODS[*at]));
+			Err(Failure::Throttled(err)) if at + 1 == perf::PERIODS.len() => {
+				return Err(format!("{err}, even every {period} cycles"));
 			}
-			Err(Failure::Throttled(_)) => *at += 1,
+			Err(Failure::Throttled(_)) => {}
 			Err(Failure::Other(err)) => return Err(err),
 		}
 	}
+	unreachable!("the coarsest period returns")
 }
 
 /// Samples `job`'s benchmark as `how` says, its output under `dir`, in a timed process of its own
-/// whose clock starts and stops the sampling, and what `resolve` makes of the samples: none when
-/// the benchmark times itself, whose calls may hold work its time leaves out.
+/// whose clock starts and stops the sampling, and what `resolve` makes of the samples. Fails for a
+/// benchmark that times itself, whose calls may hold work its time leaves out, or one that took no
+/// samples.
 fn sample<T>(
 	job: &Job,
 	how: Profiling,
 	dir: &Path,
 	resolve: impl FnOnce(&Taken) -> Result<T, String>,
-) -> Result<Profiled<T>, Failure> {
+) -> Result<T, Failure> {
 	#[cfg(target_os = "linux")]
 	{
 		// Kept until its symbols are resolved, and removed however the profile ends.
@@ -1227,7 +1218,11 @@ fn sample<T>(
 		};
 		if window == "own" {
 			process.finish()?;
-			return Ok(Profiled::Own);
+			return Err(Failure::Other(format!(
+				"{} times itself, so its samples could hold work its time leaves out: swole inspect --native samples \
+				 only what swole's clock brackets",
+				job.label
+			)));
 		}
 		// A sample to warm up, as timing's calibration does, which the profile drops with setup's.
 		rings.during(|| process.sample(how.iterations))?.0?;
@@ -1286,7 +1281,7 @@ fn sample<T>(
 			)));
 		}
 		if samples.count() == 0 {
-			return Ok(Profiled::Unsampled(format!(
+			return Err(Failure::Other(format!(
 				"{}: profiling its calls for {} ms took no samples",
 				job.label,
 				timed(calls, how.call).as_millis()
@@ -1301,7 +1296,7 @@ fn sample<T>(
 			period: how.sampling.attr.sample_period,
 			threaded,
 		})?;
-		Ok(Profiled::Sampled(profile))
+		Ok(profile)
 	}
 	#[cfg(not(target_os = "linux"))]
 	{
@@ -1335,7 +1330,7 @@ pub(crate) fn inspect<T>(
 		iterations: time.iterations,
 		call: time.nanos,
 	};
-	let profiled = backoff(&mut 0, |period| {
+	backoff(|period| {
 		sample(
 			job,
 			Profiling {
@@ -1345,16 +1340,7 @@ pub(crate) fn inspect<T>(
 			&dir.join("profile"),
 			&mut resolve,
 		)
-	})?;
-	match profiled {
-		Profiled::Sampled(profile) => Ok(profile),
-		Profiled::Unsampled(why) => Err(why),
-		Profiled::Own => Err(format!(
-			"{} times itself, so its samples could hold work its time leaves out: swole inspect --native samples \
-			 only what swole's clock brackets",
-			job.label
-		)),
-	}
+	})
 }
 
 /// The failure of a harness target asked to profile that never said what its clock brackets.
@@ -3405,23 +3391,15 @@ mod tests {
 	#[test]
 	fn backs_off_to_a_coarser_period_while_throttled() {
 		let mut tried = Vec::new();
-		let mut at = 0;
-		let found = backoff(&mut at, throttled_below(perf::PERIODS[1], &mut tried));
-		assert_eq!((at, found), (1, Ok(Some(perf::PERIODS[1]))));
+		let found = backoff(throttled_below(perf::PERIODS[1], &mut tried));
+		assert_eq!(found, Ok(Some(perf::PERIODS[1])));
 		assert_eq!(tried, perf::PERIODS[..2]);
-		// A later profile starts where this one ended.
-		tried.clear();
-		let found = backoff(&mut at, throttled_below(0, &mut tried));
-		assert_eq!(
-			(at, found, tried),
-			(1, Ok(Some(perf::PERIODS[1])), vec![perf::PERIODS[1]])
-		);
 	}
 
 	#[test]
 	fn fails_closed_when_every_period_is_throttled() {
 		let mut tried = Vec::new();
-		let err = backoff(&mut 0, throttled_below(u64::MAX, &mut tried)).unwrap_err();
+		let err = backoff(throttled_below(u64::MAX, &mut tried)).unwrap_err();
 		assert_eq!(tried, perf::PERIODS);
 		let last = perf::PERIODS[perf::PERIODS.len() - 1];
 		assert_eq!(err, format!("throttled every {last} cycles, even every {last} cycles"));
@@ -3430,7 +3408,7 @@ mod tests {
 	#[test]
 	fn retries_no_other_failure() {
 		let mut tried = 0;
-		let err = backoff(&mut 0, |_| -> Result<(), _> {
+		let err = backoff(|_| -> Result<(), _> {
 			tried += 1;
 			Err(Failure::Other("lost samples".to_owned()))
 		})

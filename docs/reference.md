@@ -99,7 +99,7 @@ nothing: `--remap-path-prefix=<workspace>=${workspace}`, so a binary's bytes and
 move with the checkout's path (a path outside the workspace, such as a registry's under Cargo's
 home, and one a build script bakes in with `env!`, still do), then the environment's rustflags,
 which a remap of their own overrides, then the cfg and `-Cdebuginfo=limited -Cstrip=none`, which
-keep the symbols and line tables `sim` and `bench` attribute costs by whatever the Cargo profile
+keep the symbols and line tables `sim` and `inspect --native` attribute costs by whatever the Cargo profile
 or the environment strips, and so override the environment's own `-Cdebuginfo` and `-Cstrip`.
 The name is the one mbx's `share_workspace_root` gives the workspace, so a host with it and one
 without build the same bytes. Cargo takes rustflags from one source and ignores the rest, so
@@ -1529,7 +1529,7 @@ allocations' per byte or item beside it, such as `estimated cycles/byte` or `ins
 and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchmark that times itself, whose returned time is not wall clock:
 
 ```json
-{"schema_version":3,"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"base":"<the base's full commit ID>",
+{"schema_version":2,"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"base":"<the base's full commit ID>",
  "benchmarks":{"benches/varint.rs::encode[300]":{
    "base":{"time":{"value":20.3,"unit":"ns"},"instructions:u":{"value":81.0,"unit":"events"},"user time":{"value":20.1,"unit":"ns"}},
    "head":{"time":{"value":19.2,"unit":"ns"},"instructions:u":{"value":77.0,"unit":"events"},"user time":{"value":19.0,"unit":"ns"}},
@@ -1548,9 +1548,10 @@ A `sim` report also holds `hidden_cpu_features`, the host's CPU features its sim
 `skipped_by_valgrind`, the benchmarks either side lists natively alone, as
 [CPU features Valgrind hides](#cpu-features-valgrind-hides) says.
 
-`schema_version` is 3 for `bench` and 1 for `quick` and `sim`. `bench` v3 dropped each
-benchmark's sampled `functions`. In `bench` v2, AMD IBS function profile values were dispatch
-samples per call. In `bench` v1, they were scaled by the sampling period and labeled cycles. A version moves when an existing field changes meaning or goes away.
+`schema_version` is 2 for `bench` and 1 for `quick` and `sim`. `bench` reports no longer hold
+`functions`, which v2 always left out where the host refused sampling. In `bench` v2, AMD IBS
+function profile values were dispatch samples per call. In `bench` v1, they were scaled by the
+sampling period and labeled cycles. A version moves when an existing field changes meaning or goes away.
 New fields can be ignored by readers of the same version.
 
 A benchmark's name is the one its hooks dump, which for CodSpeed's crates is the file

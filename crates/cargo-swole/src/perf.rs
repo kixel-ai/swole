@@ -206,8 +206,6 @@ pub struct Perf {
 	pub passes: Vec<Pass>,
 	/// The events this PMU, or at tier L2 the kernel, does not count.
 	pub absent: Vec<String>,
-	/// The event `inspect --native` samples with, as `swole doctor` reports it, or why it cannot.
-	pub sampling: Result<Sampling, String>,
 }
 
 /// The event a profile samples instruction pointers with, `cycles:pp`: precise cycles, which the
@@ -243,21 +241,14 @@ impl Sampler {
 
 /// The sampling periods in cycles, in the order a profile tries them while the kernel stops a
 /// CPU's sampling for a while because its interrupts came too fast: the first some 20,000 samples
-/// a second at 5 GHz, and each about twice the last. Fixed periods, since the kernel starts one it adjusts toward a rate at a single cycle,
-/// and throttles as such a burst comes in. Prime, so no loop's length divides one and lands every
+/// a second at 5 GHz, and each about twice the last. Fixed periods, since the kernel starts one it
+/// adjusts toward a rate at a single cycle, and throttles as such a burst comes in. Prime, so no loop's length divides one and lands every
 /// sample on the same instruction.
 pub const PERIODS: [u64; 3] = [250_007, 500_009, 1_000_003];
 
 impl Sampling {
 	/// The event's name, as perf spells it.
 	pub const NAME: &str = "cycles:pp";
-
-	/// Whether this host lets swole sample `pmu`'s precise cycles on its CPUs, and into a ring
-	/// buffer as large as each CPU's in a profile.
-	#[cfg(target_os = "linux")]
-	fn probe(pmu: &Pmu) -> Result<Self, String> {
-		Self::new(pmu).check(pmu)
-	}
 
 	/// `pmu`'s precise cycles, unopened: IBS op's on a host that has it, each sample carrying its
 	/// op's raw `IbsOpData` to weigh its tag-to-complete latency, since counting dispatches finds where
@@ -296,11 +287,6 @@ impl Sampling {
 		let fd = unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) };
 		crate::sampling::Ring::map(fd).map(drop)?;
 		Ok(self)
-	}
-
-	#[cfg(not(target_os = "linux"))]
-	fn probe(_: &Pmu) -> Result<Self, String> {
-		Err("sampling is Linux's".to_owned())
 	}
 
 	/// The PMU `inspect --native` samples on, and the precise sampling it takes, probed alone: what
@@ -507,7 +493,6 @@ impl Perf {
 					slots: None,
 					passes,
 					absent: probed.absent.iter().map(|name| format!("{name}:uk")).collect(),
-					sampling: Err("sampling is Linux's".to_owned()),
 				};
 				(probed.sources, Ok(perf))
 			}
@@ -705,18 +690,12 @@ impl Perf {
 			passes[0].groups.push(vec![event]);
 		}
 		passes.extend(metrics);
-		let sampling = if quick {
-			Err("quick samples nothing".to_owned())
-		} else {
-			Sampling::probe(&pmu)
-		};
 		Ok(Self {
 			pmu,
 			kernel: kernel && !quick,
 			slots,
 			passes,
 			absent,
-			sampling,
 		})
 	}
 }

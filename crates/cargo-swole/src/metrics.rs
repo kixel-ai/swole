@@ -20,8 +20,8 @@ pub(crate) const WHOLE_LIMIT: u64 = 9_000_000_000_000_000;
 /// The version of `--report`'s JSON, which changes only when a field changes meaning or goes;
 /// a new field keeps it.
 const SCHEMA_VERSION: u64 = 1;
-/// Bench reports dropped their sampled `functions` in v3.
-pub(crate) const BENCH_SCHEMA_VERSION: u64 = 3;
+/// Bench reports use dispatch samples per call for AMD IBS function profiles.
+pub(crate) const BENCH_SCHEMA_VERSION: u64 = 2;
 
 /// What a harness target prints before what each call of a benchmark processes.
 pub const THROUGHPUT: &str = "swole throughput ";

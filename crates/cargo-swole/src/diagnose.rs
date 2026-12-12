@@ -843,19 +843,10 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 	out.extend(flagged("kernel", kernel(single), &|shown| {
 		format!("the kernel runs much of the call ({shown}): batch or avoid its syscalls and faults")
 	}));
-	if let Some((evidence, impact)) = named(measures, &["CPUs busy"]).and_then(|busy| past(busy, flag::BUSY, false)) {
-		let summary = format!(
-			"it waits off the CPU ({} {}): find what it blocks on",
-			evidence.measure.name,
-			shown(evidence.measure.value, evidence.measure.unit)
-		);
-		out.push(Finding {
-			kind: "off-cpu",
-			impact,
-			summary,
-			evidence: vec![evidence],
-		});
-	}
+	let busy = named(measures, &["CPUs busy"]).and_then(|busy| past(busy, flag::BUSY, false));
+	out.extend(flagged("off-cpu", busy, &|shown| {
+		format!("it waits off the CPU ({shown}): find what it blocks on")
+	}));
 	// A cold call stalls on its first touches, which only a long one outweighs.
 	let warm = !single.cold
 		|| named(measures, &[&at("instructions"), "instructions"]).is_some_and(|i| i.value >= flag::COLD_INSTRUCTIONS);
