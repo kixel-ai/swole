@@ -9,7 +9,7 @@ use std::process::{Command, Output};
 
 use crate::common::{self, callgrind, mbx};
 use callgrind::{DUMP_STATS_AT, START_INSTRUMENTATION, STOP_INSTRUMENTATION, ZERO_STATS, request};
-use common::scratch;
+use common::{THREADED, scratch};
 
 /// The benchmarks the fixture runs, `name=iterations` comma-separated, when it is the program.
 const FIXTURE: &str = "SWOLE_FIXTURE";

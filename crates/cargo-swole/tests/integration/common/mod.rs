@@ -11,6 +11,10 @@ use std::ffi::OsStr;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
+/// The fixture benchmarks whose measured calls run another thread.
+#[cfg(unix)]
+pub const THREADED: [&str; 3] = ["handed", "spawned[100000]", "spawned[10000]"];
+
 /// An empty directory under the target's tmp dir, removed when its test passes and kept when it
 /// panics, for debugging. A scratch repository left behind makes `quest worktree release` refuse
 /// the checkout. Names are unique across every test, so no test removes another's.
