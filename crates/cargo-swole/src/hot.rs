@@ -249,7 +249,7 @@ mod tests {
 			),
 		]);
 		let mut counts = crate::Counts::none(&crate::Counter {
-			kind: crate::CounterKind::Sim(Box::new(crate::Fingerprint::fixture())),
+			probe: Box::new(crate::Fingerprint::fixture()),
 			fingerprint: String::new(),
 			host: String::new(),
 		});
@@ -297,7 +297,7 @@ mod tests {
 			])
 		);
 		assert_eq!(report[1]["callers"], json!([]));
-		// quick profiles no function.
+		// A benchmark with no profiled function reports none.
 		assert_eq!(super::report(&counts, "b"), None);
 	}
 

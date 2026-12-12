@@ -283,7 +283,7 @@ impl Sampling {
 	/// reads samples from ring buffers alone needs none of the counters `rdpmc` reads.
 	#[cfg(target_os = "linux")]
 	pub fn precise() -> Result<(Pmu, Self), Unsampled> {
-		let pmu = Pmu::find(false).map_err(Unsampled::Unsupported)?;
+		let pmu = Pmu::find().map_err(Unsampled::Unsupported)?;
 		let sampling = Self::new(&pmu).check(&pmu)?;
 		Ok((pmu, sampling))
 	}
@@ -321,14 +321,14 @@ impl Sampling {
 }
 
 impl Host {
-	/// Probes this host's counters for `mode`, quick's or bench's, on a thread pinned to the
-	/// PMU's CPUs and with the same privileges as a measurement.
-	pub fn probe(mode: crate::Mode) -> Result<Self, String> {
-		Self::perf(mode)
+	/// Probes this host's counters for `bench`, on a thread pinned to the PMU's CPUs and with the
+	/// same privileges as a measurement.
+	pub fn probe() -> Result<Self, String> {
+		Self::perf()
 	}
 
 	/// Probes perf's counters, where the kernel has perf events.
-	fn perf(mode: crate::Mode) -> Result<Self, String> {
+	fn perf() -> Result<Self, String> {
 		let pmus = match std::fs::read_dir(PMUS) {
 			Ok(entries) => {
 				let mut names = entries
@@ -349,7 +349,7 @@ impl Host {
 			})
 			.transpose()?;
 		let perfmon = perfmon()?;
-		let perf = Perf::probe(paranoid, perfmon, mode == crate::Mode::Quick);
+		let perf = Perf::probe(paranoid, perfmon);
 		Ok(Self {
 			paranoid,
 			perfmon,
@@ -406,9 +406,9 @@ impl Host {
 }
 
 impl Perf {
-	/// The counters this host lets swole open, or why none: for a `quick` count, only [`QUICK`]'s.
+	/// The counters this host lets swole open, or why none.
 	#[cfg(target_os = "linux")]
-	fn probe(paranoid: Option<i32>, perfmon: bool, quick: bool) -> Result<Self, String> {
+	fn probe(paranoid: Option<i32>, perfmon: bool) -> Result<Self, String> {
 		let kernel = match paranoid {
 			_ if perfmon => true,
 			Some(level) if level <= 1 => true,
@@ -421,14 +421,14 @@ impl Perf {
 			}
 			None => return Err("this kernel has no perf events".to_owned()),
 		};
-		let pmu = Pmu::find(quick)?;
+		let pmu = Pmu::find()?;
 		let cpus = pmu.cpus.clone();
 		// Pinned as a job is, since a PMU of a hybrid host counts only on its own CPUs.
 		std::thread::scope(|scope| {
 			scope
 				.spawn(|| {
 					pin(&cpus).map_err(|e| format!("cannot pin the perf probe to CPUs {}: {e}", list(&cpus)))?;
-					Self::fit(pmu, kernel, quick)
+					Self::fit(pmu, kernel)
 				})
 				.join()
 				.expect("the perf probe never panics")
@@ -436,14 +436,13 @@ impl Perf {
 	}
 
 	#[cfg(not(target_os = "linux"))]
-	fn probe(_: Option<i32>, _: bool, _: bool) -> Result<Self, String> {
+	fn probe(_: Option<i32>, _: bool) -> Result<Self, String> {
 		Err("perf counters are Linux's".to_owned())
 	}
 
-	/// Which events `pmu` counts on this thread, every one or `quick`'s alone, and how they pack
-	/// into groups it schedules at once.
+	/// Which events `pmu` counts on this thread, and how they pack into groups it schedules at once.
 	#[cfg(target_os = "linux")]
-	fn fit(pmu: Pmu, kernel: bool, quick: bool) -> Result<Self, String> {
+	fn fit(pmu: Pmu, kernel: bool) -> Result<Self, String> {
 		let instructions = generic(&pmu, "instructions", PERF_TYPE_HARDWARE, 1, false);
 		// The one counter every tier needs: its failure is the host's, not one event's.
 		trial(std::slice::from_ref(&instructions)).map_err(|err| refused(&err))?;
@@ -454,14 +453,11 @@ impl Perf {
 				matches!(trial(&branches), Ok(true))
 			})
 			.last();
-		let rings: &[bool] = if kernel && !quick { &[false, true] } else { &[false] };
+		let rings: &[bool] = if kernel { &[false, true] } else { &[false] };
 		let mut absent = Vec::new();
 		// Each generic event the PMU counts, in each ring it counts it in, in `GENERIC`'s order.
 		let mut opened: Vec<Event> = Vec::new();
 		for (name, kind, config) in GENERIC {
-			if quick && !QUICK.contains(&name) {
-				continue;
-			}
 			for &ring in rings {
 				let event = generic(&pmu, name, kind, config, ring);
 				match trial(std::slice::from_ref(&event)) {
@@ -504,9 +500,7 @@ impl Perf {
 		// Intel's top-down metrics, which `rdpmc` reads as fractions of `slots`, take a pass the
 		// harness reads with `read()`; a PMU that counts its breakdown as events packs it as any.
 		let mut metrics = None;
-		// `quick` counts no breakdown, so it reads none of the PMU's event formats either.
-		let breakdown = if quick { None } else { topdown(&pmu)? };
-		match breakdown {
+		match topdown(&pmu)? {
 			None => {}
 			Some(Topdown::Metrics(group)) => match trial(&group) {
 				Ok(true) => {
@@ -569,7 +563,7 @@ impl Perf {
 				read: false,
 			})
 			.collect();
-		for (name, config, scheduler) in SOFTWARE.into_iter().filter(|_| !quick) {
+		for (name, config, scheduler) in SOFTWARE {
 			// The scheduler counts its events in the kernel, so they need its ring, as only tier L1
 			// opens; a page fault counts in the ring that took it.
 			if scheduler && !kernel {
@@ -592,23 +586,13 @@ impl Perf {
 		passes.extend(metrics);
 		Ok(Self {
 			pmu,
-			kernel: kernel && !quick,
+			kernel,
 			slots,
 			passes,
 			absent,
 		})
 	}
 }
-
-/// The events a quick count reads: the core ones, in user space alone.
-const QUICK: [&str; 6] = [
-	"instructions",
-	"cycles",
-	"branches",
-	"branch-misses",
-	"L1-dcache-load-misses",
-	"LLC-load-misses",
-];
 
 /// The generic hardware events: each name, perf type, and config.
 const GENERIC: [(&str, u32, u64); 12] = [
@@ -871,11 +855,11 @@ fn refused(err: &std::io::Error) -> String {
 }
 
 impl Pmu {
-	/// The core PMU of the most CPUs swole may run on, or for a `bench`, which times on one
-	/// core, the performance cores' when swole may run on one. On a host whose CPUs are of several
+	/// The core PMU `bench` times on: the performance cores' when swole may run on one, else that
+	/// of the most CPUs swole may run on. On a host whose CPUs are of several
 	/// kinds, such as Intel's P- and E-cores, each kind has its own PMU, which counts only on its CPUs.
 	#[cfg(target_os = "linux")]
-	fn find(quick: bool) -> Result<Self, String> {
+	fn find() -> Result<Self, String> {
 		let allowed = allowed()?;
 		let mut cores = Vec::new();
 		let entries = std::fs::read_dir(PMUS).map_err(|e| format!("cannot list {PMUS}: {e}"))?;
@@ -904,10 +888,9 @@ impl Pmu {
 		}
 		// The most CPUs, then the first name, so a host always picks the same one.
 		cores.sort_by(|a, b| b.cpus.len().cmp(&a.cpus.len()).then(a.name.cmp(&b.name)));
-		if !quick
-			&& let Some(i) = cores
-				.iter()
-				.position(|pmu| pmu.name == PERFORMANCE && !pmu.cpus.is_empty())
+		if let Some(i) = cores
+			.iter()
+			.position(|pmu| pmu.name == PERFORMANCE && !pmu.cpus.is_empty())
 		{
 			let performance = cores.remove(i);
 			cores.insert(0, performance);
@@ -949,21 +932,11 @@ pub fn pin_command(command: &mut std::process::Command, cpus: &[usize]) {
 	let _ = (command, cpus);
 }
 
-/// How a job's counters launch.
-#[derive(Clone, Copy, Debug)]
-pub struct Launch {
-	/// Whether the job runs at the addresses of its last run.
-	pub fixed: bool,
-	/// Whether every thread the job starts inherits its counters, which the harness then reads
-	/// with `read()` alone, rather than only the thread that runs the benchmark counting.
-	pub every_thread: bool,
-}
-
 /// Has `command` run on `cpus`, which the PMU counting `pass` must count on, and open `pass`'s
-/// counters on itself just before it `exec`s, as `how` says, telling the harness how many and how
-/// they count.
-pub fn launch(command: &mut std::process::Command, cpus: &[usize], pass: &Pass, how: Launch) {
-	let Launch { fixed, every_thread } = how;
+/// counters on itself just before it `exec`s, telling the harness how many and how they count:
+/// with `every_thread`, every thread the job starts inherits them, which the harness then reads
+/// with `read()` alone, rather than only the thread that runs the benchmark counting.
+pub fn launch(command: &mut std::process::Command, cpus: &[usize], pass: &Pass, every_thread: bool) {
 	let hardware = pass.hardware();
 	command.env(COUNTERS, format!("{hardware}+{}", pass.len() - hardware));
 	if every_thread {
@@ -990,12 +963,6 @@ pub fn launch(command: &mut std::process::Command, cpus: &[usize], pass: &Pass, 
 		unsafe {
 			command.pre_exec(move || {
 				set_affinity(&mask)?;
-				if fixed {
-					let persona = personality(0xffff_ffff);
-					if persona == -1 || personality(persona as u64 | ADDR_NO_RANDOMIZE) == -1 {
-						return Err(std::io::Error::last_os_error());
-					}
-				}
 				let mut leader = -1;
 				for (attr, leads) in &attrs {
 					// Not closed on exec, so the target holds them; each takes the lowest free
@@ -1010,7 +977,7 @@ pub fn launch(command: &mut std::process::Command, cpus: &[usize], pass: &Pass, 
 		}
 	}
 	#[cfg(not(target_os = "linux"))]
-	let _ = (command, cpus, fixed);
+	let _ = (command, cpus);
 }
 
 /// What one benchmark's count read: its counters' values in the order of its pass, what the
@@ -1666,7 +1633,6 @@ pub(crate) const PERF_SAMPLE_RAW: u64 = 1 << 10;
 
 #[cfg(target_os = "linux")]
 mod sys {
-	pub const ADDR_NO_RANDOMIZE: u64 = 0x0040000;
 	pub const PERF_FLAG_FD_CLOEXEC: u64 = 1 << 3;
 	pub const PERF_EVENT_IOC_ENABLE: u64 = 0x2400;
 	pub const PERF_EVENT_IOC_DISABLE: u64 = 0x2401;
@@ -1711,7 +1677,6 @@ mod sys {
 		) -> isize;
 		pub fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
 		pub fn sched_getaffinity(pid: i32, size: usize, mask: *mut u64) -> i32;
-		pub fn personality(persona: u64) -> i32;
 		#[cfg(target_arch = "x86_64")]
 		pub fn mmap(
 			addr: *mut std::ffi::c_void,
@@ -1911,7 +1876,7 @@ mod tests {
 		use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 		std::thread::spawn(|| {
-			let Ok(pmu) = Pmu::find(false) else { return };
+			let Ok(pmu) = Pmu::find() else { return };
 			let cpu = pmu.cpus[0];
 			let branches = generic(&pmu, "branches", PERF_TYPE_HARDWARE, 4, false);
 			let blocker = match traced(&branches.attr(false), cpu as i32) {
