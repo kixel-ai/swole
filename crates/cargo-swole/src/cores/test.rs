@@ -66,3 +66,14 @@ fn creates_the_lock_file_named_in_the_environment() {
 		drop(Lock::wait(std::path::Path::new(&path)).unwrap());
 	}
 }
+
+#[test]
+fn dropping_the_lock_releases_it_while_a_forked_child_still_shares_its_descriptor() {
+	let path = scratch("forked").join("bench.lock");
+	let held = Lock::wait(&path).unwrap();
+	// A child forked before it `exec`s shares the open file description, as a duplicate does.
+	let child = held.0.try_clone().unwrap();
+	drop(held);
+	assert!(Lock::try_take(&path).unwrap().is_some());
+	drop(child);
+}

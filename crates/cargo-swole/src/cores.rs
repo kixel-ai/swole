@@ -105,7 +105,17 @@ fn performance() -> Result<Vec<usize>, String> {
 }
 
 /// An exclusive `flock` on a file, which the kernel releases when its open file description closes.
-struct Lock(#[expect(dead_code, reason = "held for its open file description, which closing releases")] File);
+struct Lock(File);
+
+impl Drop for Lock {
+	/// Unlocks before the close, since a child forked meanwhile shares the open file description
+	/// until it `exec`s, which would hold the lock past the close until then.
+	fn drop(&mut self) {
+		if let Err(e) = self.0.unlock() {
+			eprintln!("swole: cannot release the bench lock, which closing it releases instead: {e}");
+		}
+	}
+}
 
 impl Lock {
 	/// Takes the lock at `path`, saying so and waiting while another run holds it.
