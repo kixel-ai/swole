@@ -403,7 +403,7 @@ fn run() -> Result<(), String> {
 fn same_protocol(runner: Option<std::ffi::OsString>) -> Result<(), String> {
 	let version = env!("CARGO_PKG_VERSION");
 	let upgrade_runner =
-		format!("install a runner that speaks it with `cargo install cargo-swole --version {version}`");
+		format!("install a runner that speaks it with `cargo install --locked cargo-swole --version {version}`");
 	let runner = match runner {
 		None => {
 			return Err(format!(

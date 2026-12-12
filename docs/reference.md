@@ -39,7 +39,9 @@ nix run github:kixel-ai/swole -- sim --out metrics.json
 The runner and harness share a wire protocol version rather than a release: the runner refuses a
 harness speaking another protocol, which only changes when their contract breaks, and the error
 names the side to upgrade. Between releases the protocol may change without a raise, so a Git or
-Nix build of a revision pairs with the harness at that same revision. Outside Nix, put Valgrind 3.20 or later on `PATH`
+Nix build of a revision pairs with the harness at that same revision. An exact `swole = "=<version>"`
+requirement is no longer needed: a caret requirement lets `cargo update -p swole` and Dependabot
+move the harness. Outside Nix, put Valgrind 3.20 or later on `PATH`
 for `sim` and `inspect` (but not `inspect --native`), and `objdump` for `inspect`.
 
 Run `swole --help` for the installed runner's full command and option list; every subcommand

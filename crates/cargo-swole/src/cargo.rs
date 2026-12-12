@@ -2305,7 +2305,7 @@ fn same_protocol(harness: Option<&str>) -> Result<(), String> {
 			Ok(protocol) if protocol == PROTOCOL => return Ok(()),
 			Ok(protocol) if protocol > PROTOCOL => (
 				format!("a swole harness speaking protocol {protocol}"),
-				"install a newer runner with `cargo install cargo-swole`".to_owned(),
+				"install a newer runner with `cargo install --locked cargo-swole`".to_owned(),
 			),
 			_ => (format!("a swole harness speaking protocol {harness}"), update_harness),
 		},
@@ -2474,7 +2474,7 @@ mod tests {
 		assert!(older.contains("cargo update -p swole"), "{older}");
 		let newer = ran("swole protocol 2\nswole ran benches/a.rs::f\n").unwrap_err();
 		assert!(newer.contains("speaking protocol 2"), "{newer}");
-		assert!(newer.contains("cargo install cargo-swole"), "{newer}");
+		assert!(newer.contains("cargo install --locked cargo-swole"), "{newer}");
 		// A benchmark's own line that looks like the record comes before the harness's.
 		let own = format!("swole protocol 0{version}swole ran benches/a.rs::f\n");
 		assert!(ran(&own).is_ok());
