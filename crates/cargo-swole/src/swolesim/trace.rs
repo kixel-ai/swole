@@ -10,6 +10,8 @@ use super::jit::BlockInfo;
 pub struct Event {
 	pub kind: Kind,
 	pub block: u32,
+	/// The instruction of the block it belongs to, by index.
+	pub instr: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +47,8 @@ pub enum Kind {
 	Cond,
 	/// An indirect jump or call; its entry is the target.
 	Indirect,
+	/// The guest's stack pointer after a call, return, or indirect jump; the entry is its value.
+	Stack,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +61,7 @@ impl Kind {
 	/// The trace entries one event of this kind appends.
 	pub const fn entries(self) -> usize {
 		match self {
-			Kind::Block | Kind::Read(_) | Kind::Write(_) | Kind::Cond | Kind::Indirect => 1,
+			Kind::Block | Kind::Read(_) | Kind::Write(_) | Kind::Cond | Kind::Indirect | Kind::Stack => 1,
 			Kind::Rep { second: None, .. } => 2,
 			Kind::Rep { second: Some(_), .. } => 4,
 			Kind::Gather {
@@ -220,13 +224,15 @@ fn decode_vector(kind: Kind, e: &[u64]) -> Record {
 }
 
 /// What [`walk`] decodes, record by record: plain accesses and branches stay inline in the
-/// hot loop, and what varies per execution arrives as a [`Record`].
+/// hot loop, and what varies per execution arrives as a [`Record`]. Each but a block names
+/// its event by index.
 pub trait Visit {
 	fn block(&mut self, block: u32);
-	fn access(&mut self, access: Access);
-	fn cond(&mut self, taken: bool);
-	fn indirect(&mut self, target: u64);
-	fn record(&mut self, record: Record);
+	fn access(&mut self, event: u32, access: Access);
+	fn cond(&mut self, event: u32, taken: bool);
+	fn indirect(&mut self, event: u32, target: u64);
+	fn stack(&mut self, rsp: u64);
+	fn record(&mut self, event: u32, record: Record);
 }
 
 /// Decodes `trace` in order into `v`.
@@ -240,25 +246,26 @@ pub fn walk(trace: &[u64], events: &[Event], infos: &[BlockInfo], v: &mut impl V
 		v.block(block.block);
 		let info = &infos[block.block as usize];
 		let first = info.first_event as usize + 1;
-		for ev in &events[first..first + info.events as usize] {
+		for (id, ev) in (first as u32..).zip(&events[first..first + info.events as usize]) {
 			let e = trace[i];
 			match ev.kind {
-				Kind::Read(size) => v.access(Access {
+				Kind::Read(size) => v.access(id, Access {
 					addr: e,
 					size: size.into(),
 					rw: Rw::Read,
 				}),
-				Kind::Write(size) => v.access(Access {
+				Kind::Write(size) => v.access(id, Access {
 					addr: e,
 					size: size.into(),
 					rw: Rw::Write,
 				}),
-				Kind::Cond => v.cond(e != 0),
-				Kind::Indirect => v.indirect(e),
+				Kind::Cond => v.cond(id, e != 0),
+				Kind::Indirect => v.indirect(id, e),
+				Kind::Stack => v.stack(e),
 				Kind::Block => unreachable!("a block event inside a block"),
 				kind => {
 					let n = kind.entries();
-					v.record(decode_vector(kind, &trace[i..i + n]));
+					v.record(id, decode_vector(kind, &trace[i..i + n]));
 					i += n - 1;
 				}
 			}

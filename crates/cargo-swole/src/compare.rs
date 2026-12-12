@@ -154,10 +154,11 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 	};
 	eprintln!("swole: fingerprint {}", after.fingerprint);
 	print!("{rendered}");
-	let mut threaded = Counts::none(&counter);
-	threaded.threaded = before.threaded.union(&after.threaded).cloned().collect();
-	threaded.spread = before.spread.clone().into_iter().chain(after.spread.clone()).collect();
-	print!("{}", crate::threaded(&threaded));
+	let mut caveats = Counts::none(&counter);
+	caveats.threaded = before.threaded.union(&after.threaded).cloned().collect();
+	caveats.self_timed = before.self_timed.union(&after.self_timed).cloned().collect();
+	caveats.spread = before.spread.clone().into_iter().chain(after.spread.clone()).collect();
+	print!("{}", crate::caveats(&caveats));
 	// The functions behind each change follow the details, of the same benchmarks in their order.
 	let pick = metrics::Pick::new(order, options.all_details, true);
 	let pick = match &floors {
@@ -1293,6 +1294,7 @@ mod tests {
 			counts: names.iter().map(|(name, ir)| ((*name).to_owned(), *ir)).collect(),
 			spread: BTreeMap::new(),
 			threaded: BTreeSet::new(),
+			self_timed: BTreeSet::new(),
 			reused: BTreeSet::new(),
 			details: BTreeMap::new(),
 			functions: BTreeMap::new(),

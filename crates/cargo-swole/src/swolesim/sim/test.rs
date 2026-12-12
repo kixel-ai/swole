@@ -1,19 +1,28 @@
 use super::super::trace::{Event, Kind, Rw};
 use super::*;
+use crate::swolesim::jit::Flow;
 
-/// One block of one instruction recording `kind`, plus the sim that ran `entries` once.
-fn run(kind: Kind, reps: u32, entries: &[u64]) -> Costs {
+
+/// One block of one instruction recording `kind`, run once with `entries` after its BLOCK one.
+fn one(kind: Kind, reps: u32, entries: &[u64]) -> Costs {
 	let events = vec![
 		Event {
 			kind: Kind::Block,
 			block: 0,
+			instr: 0,
 		},
-		Event { kind, block: 0 },
+		Event {
+			kind,
+			block: 0,
+			instr: 0,
+		},
 	];
 	let infos = vec![BlockInfo {
 		addr: 0x1000,
 		instrs: 1,
 		reps,
+		pcs: vec![0x1000],
+		flow: Flow::Other,
 		lines: vec![(0, 0x1000 >> 6)],
 		last: 0x1000,
 		reads: 0,
@@ -24,10 +33,26 @@ fn run(kind: Kind, reps: u32, entries: &[u64]) -> Costs {
 		first_event: 0,
 	}];
 	let mut sim = Sim::new();
+	sim.places = vec![Place {
+		function: 0,
+		entry: true,
+		skip: false,
+	}];
+	sim.detail = Some(Detail::default());
 	let trace: Vec<u64> = std::iter::once(0).chain(entries.iter().copied()).collect();
 	sim.process(&trace, &events, &infos);
 	let costs: Vec<_> = sim.block_costs(&infos).collect();
 	let [(0, c)] = costs[..] else { panic!() };
+	// The running total, which inclusive call costs grow from, counts the same.
+	assert_eq!(sim.total.0, c.0);
+	// So does the event's detail with the block's static counts, which `swole inspect` sums.
+	let d = sim.detail.as_ref().unwrap().events.get(&1).copied().unwrap_or_default();
+	let mut fixed = Costs::default();
+	fixed.0[IR] = u64::from(1 - reps);
+	fixed.0[I1MR] = c.0[I1MR];
+	fixed.0[ILMR] = c.0[ILMR];
+	fixed.add(&d);
+	assert_eq!(fixed.0, c.0);
 	c
 }
 
@@ -40,7 +65,7 @@ const MOVSB: Kind = Kind::Rep {
 #[test]
 fn rep_counts_an_instruction_and_an_access_per_iteration() {
 	// 256 bytes from 0x10000 to 0x20000: four lines each way.
-	let c = run(MOVSB, 1, &[0x10000, 0x10100, 0x20000, 0x20100]);
+	let c = one(MOVSB, 1, &[0x10000, 0x10100, 0x20000, 0x20100]);
 	assert_eq!(c.0[IR], 256);
 	assert_eq!((c.0[DR], c.0[DW]), (256, 256));
 	assert_eq!((c.0[D1MR], c.0[D1MW]), (4, 4));
@@ -50,11 +75,11 @@ fn rep_counts_an_instruction_and_an_access_per_iteration() {
 #[test]
 fn backward_rep_costs_the_lines_it_walked() {
 	// DF=1 from 0x100ff down to 0x10000 reads the same four lines as forward.
-	let c = run(MOVSB, 1, &[0x100ff, 0xffff, 0x200ff, 0x1ffff]);
+	let c = one(MOVSB, 1, &[0x100ff, 0xffff, 0x200ff, 0x1ffff]);
 	assert_eq!((c.0[IR], c.0[DR], c.0[DW]), (256, 256, 256));
 	assert_eq!((c.0[D1MR], c.0[D1MW]), (4, 4));
 	// Costed forward from the same start, a 64-byte copy would touch a second line.
-	let c = run(MOVSB, 1, &[0x1003f, 0xffff, 0x2003f, 0x1ffff]);
+	let c = one(MOVSB, 1, &[0x1003f, 0xffff, 0x2003f, 0x1ffff]);
 	assert_eq!((c.0[DR], c.0[D1MR], c.0[D1MW]), (64, 1, 1));
 }
 
@@ -66,13 +91,13 @@ fn early_exit_counts_only_iterations_run() {
 		first: Rw::Read,
 		second: None,
 	};
-	let c = run(scas, 1, &[0x10000, 0x10000 + 101]);
+	let c = one(scas, 1, &[0x10000, 0x10000 + 101]);
 	assert_eq!((c.0[IR], c.0[DR], c.0[D1MR]), (101, 101, 2));
 }
 
 #[test]
 fn rep_of_no_iterations_counts_its_instruction_alone() {
-	let c = run(MOVSB, 1, &[0x10000, 0x10000, 0x20000, 0x20000]);
+	let c = one(MOVSB, 1, &[0x10000, 0x10000, 0x20000, 0x20000]);
 	assert_eq!((c.0[IR], c.0[DR], c.0[DW], c.0[D1MR], c.0[D1MW]), (1, 0, 0, 0, 0));
 }
 
@@ -86,6 +111,234 @@ fn gather_counts_its_active_lanes() {
 		mask_bytes: 32,
 	};
 	// Indices 0, 8, 16, 24 (each a line apart); lanes 0 and 3 active.
-	let c = run(gather, 0, &[0x20000, 8 << 32, 24 << 32 | 16, 1 << 63, 0, 0, 1 << 63]);
+	let c = one(gather, 0, &[0x20000, 8 << 32, 24 << 32 | 16, 1 << 63, 0, 0, 1 << 63]);
 	assert_eq!((c.0[IR], c.0[DR], c.0[D1MR]), (1, 2, 2));
+}
+
+
+/// A one-instruction block in function `function`, leaving by `flow` with the stack pointer at
+/// `rsp` for a call, return, or indirect jump.
+struct Block {
+	function: u32,
+	entry: bool,
+	skip: bool,
+	flow: Flow,
+	rsp: u64,
+}
+
+fn block(function: u32, flow: Flow, rsp: u64) -> Block {
+	Block {
+		function,
+		entry: true,
+		skip: false,
+		flow,
+		rsp,
+	}
+}
+
+/// A block past its function's first instruction.
+fn body(function: u32, flow: Flow, rsp: u64) -> Block {
+	Block {
+		entry: false,
+		..block(function, flow, rsp)
+	}
+}
+
+fn stacked(flow: Flow) -> bool {
+	matches!(flow, Flow::Call | Flow::Return | Flow::IndirectJump)
+}
+
+/// Runs `order`, by index into `blocks`, returning the simulator.
+fn run(blocks: &[Block], order: &[usize]) -> Sim {
+	let infos: Vec<BlockInfo> = blocks
+		.iter()
+		.enumerate()
+		.map(|(b, block)| BlockInfo {
+			addr: 0x1000 * b as u64,
+			instrs: 1,
+			reps: 0,
+			pcs: vec![0x1000 * b as u64],
+			flow: block.flow,
+			lines: Vec::new(),
+			last: 0x1000 * b as u64,
+			reads: 0,
+			writes: 0,
+			conds: 0,
+			indirects: 0,
+			events: u32::from(stacked(block.flow)),
+			first_event: 2 * b as u32,
+		})
+		.collect();
+	// Each block's BLOCK event, then its STACK one, whether or not it has one.
+	let events: Vec<Event> = (0..blocks.len())
+		.flat_map(|b| {
+			[Kind::Block, Kind::Stack].map(|kind| Event {
+				kind,
+				block: b as u32,
+				instr: 0,
+			})
+		})
+		.collect();
+	let trace: Vec<u64> = order
+		.iter()
+		.flat_map(|&b| {
+			let block = &blocks[b];
+			std::iter::once(2 * b as u64).chain(stacked(block.flow).then_some(block.rsp))
+		})
+		.collect();
+	let mut sim = Sim::new();
+	sim.places = blocks
+		.iter()
+		.map(|block| Place {
+			function: block.function,
+			entry: block.entry,
+			skip: block.skip,
+		})
+		.collect();
+	sim.process(&trace, &events, &infos);
+	sim
+}
+
+/// Each (caller, callee)'s calls and their inclusive instructions.
+fn calls(sim: &Sim) -> Vec<((u32, u32), (u64, u64))> {
+	let mut calls: Vec<_> = sim
+		.calls
+		.iter()
+		.map(|(&edge, call)| (((edge >> 32) as u32, edge as u32), (call.count, call.costs.0[IR])))
+		.collect();
+	calls.sort_unstable();
+	calls
+}
+
+const MAIN: u32 = 0;
+const F: u32 = 1;
+const G: u32 = 2;
+
+// Stack pointers: MAIN's frame is the highest; each call pushes 8 below its caller's.
+const CALL_F: u64 = 0x7f00;
+const CALL_G: u64 = 0x7e00;
+const IN_F: u64 = CALL_F + 8;
+const IN_MAIN: u64 = 0x8000;
+
+#[test]
+fn costs_each_call_inclusively_from_entry_to_return() {
+	let blocks = [
+		block(MAIN, Flow::Call, CALL_F),
+		block(F, Flow::Call, CALL_G),
+		block(G, Flow::Return, CALL_G + 8),
+		body(F, Flow::Return, IN_F),
+		body(MAIN, Flow::Other, 0),
+	];
+	let sim = run(&blocks, &[0, 1, 2, 3, 4]);
+	assert_eq!(calls(&sim), [((MAIN, F), (1, 3)), ((F, G), (1, 1))]);
+	assert!(sim.frames.is_empty());
+}
+
+#[test]
+fn counts_a_recursion_in_its_outer_call_alone() {
+	let blocks = [
+		block(MAIN, Flow::Call, CALL_F),
+		block(F, Flow::Call, CALL_G),
+		body(F, Flow::Return, CALL_G + 8),
+		body(F, Flow::Return, IN_F),
+		body(MAIN, Flow::Other, 0),
+	];
+	let sim = run(&blocks, &[0, 1, 2, 3, 4]);
+	assert_eq!(calls(&sim), [((MAIN, F), (1, 3))]);
+	assert!(sim.running.iter().all(|&n| n == 0));
+}
+
+#[test]
+fn a_transfer_to_another_functions_entry_is_a_tail_call_that_returns_with_its_caller() {
+	// A direct jump, a conditional branch, and an indirect jump each tail call G.
+	for flow in [Flow::Other, Flow::IndirectJump] {
+		let blocks = [
+			block(MAIN, Flow::Call, CALL_F),
+			block(F, flow, CALL_F),
+			block(G, Flow::Return, IN_F),
+			body(MAIN, Flow::Other, 0),
+		];
+		let sim = run(&blocks, &[0, 1, 2, 3]);
+		assert_eq!(calls(&sim), [((MAIN, F), (1, 2)), ((F, G), (1, 1))], "{flow:?}");
+		assert!(sim.frames.is_empty(), "{flow:?}");
+	}
+}
+
+#[test]
+fn a_jump_within_a_function_or_past_an_entry_is_no_call() {
+	let blocks = [
+		block(MAIN, Flow::Call, CALL_F),
+		block(F, Flow::Other, 0),
+		// G's code, but not its first instruction.
+		body(G, Flow::Return, IN_F),
+		body(MAIN, Flow::Other, 0),
+	];
+	let sim = run(&blocks, &[0, 1, 2, 3]);
+	assert_eq!(calls(&sim), [((MAIN, F), (1, 2))]);
+}
+
+#[test]
+fn a_tail_call_with_no_frame_to_replace_opens_none() {
+	let blocks = [block(MAIN, Flow::Other, 0), block(G, Flow::Return, IN_MAIN)];
+	let sim = run(&blocks, &[0, 1]);
+	assert!(calls(&sim).is_empty());
+	assert!(sim.frames.is_empty() && sim.running.iter().all(|&n| n == 0));
+}
+
+#[test]
+fn a_call_through_a_plt_stub_is_a_call_of_its_target() {
+	let mut plt = block(3, Flow::IndirectJump, CALL_F);
+	plt.skip = true;
+	let blocks = [
+		block(MAIN, Flow::Call, CALL_F),
+		plt,
+		block(G, Flow::Return, IN_F),
+		body(MAIN, Flow::Other, 0),
+	];
+	let sim = run(&blocks, &[0, 1, 2, 3]);
+	assert_eq!(calls(&sim), [((MAIN, G), (1, 1))]);
+}
+
+#[test]
+fn a_longjmp_past_frames_closes_them_as_it_lands() {
+	let blocks = [
+		block(MAIN, Flow::Call, CALL_F),
+		block(F, Flow::Call, CALL_G),
+		// G jumps straight back into MAIN's frame, as longjmp and an unwind's landing do.
+		body(G, Flow::IndirectJump, IN_MAIN),
+		body(MAIN, Flow::Call, CALL_F),
+		block(F, Flow::Return, IN_F),
+		body(MAIN, Flow::Other, 0),
+	];
+	let sim = run(&blocks, &[0, 1, 2, 3, 4, 5]);
+	// The second call of F is an outer call again, not a recursion of the abandoned one.
+	assert_eq!(calls(&sim), [((MAIN, F), (2, 3)), ((F, G), (1, 1))]);
+	assert!(sim.frames.is_empty());
+}
+
+#[test]
+fn an_indirect_jump_inside_a_frame_closes_nothing() {
+	let blocks = [
+		block(MAIN, Flow::Call, CALL_F),
+		// A jump table in F, its locals below the return address.
+		block(F, Flow::IndirectJump, CALL_F - 32),
+		body(F, Flow::Return, IN_F),
+		body(MAIN, Flow::Other, 0),
+	];
+	let sim = run(&blocks, &[0, 1, 2, 3]);
+	assert_eq!(calls(&sim), [((MAIN, F), (1, 2))]);
+}
+
+#[test]
+fn names_the_stack_innermost_first_and_forgets_it_on_unwind() {
+	let blocks = [
+		block(MAIN, Flow::Call, CALL_F),
+		block(F, Flow::Call, CALL_G),
+		block(G, Flow::Other, 0),
+	];
+	let mut sim = run(&blocks, &[0, 1, 2]);
+	assert_eq!(sim.stack(), [G, F, MAIN]);
+	sim.unwind();
+	assert!(sim.stack().is_empty());
+	assert!(sim.running.iter().all(|&n| n == 0));
 }

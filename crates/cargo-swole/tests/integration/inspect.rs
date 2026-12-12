@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::process::Command;
 
-mod common;
+use crate::common;
 use common::scratch;
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -171,6 +171,60 @@ fn names_the_lines_instructions_and_code_a_change_moved() {
 	let none = swole(&dir).args(["inspect", "nothing"]).output().unwrap();
 	assert!(!none.status.success());
 	assert!(String::from_utf8_lossy(&none.stderr).contains("has no benchmark nothing"));
+}
+
+#[test]
+fn swolesim_costs_each_line_and_instruction_as_valgrind_does() {
+	let dir = scratch("inspect-swolesim");
+	let repo = dir.join("repo");
+	workspace(&repo);
+	std::fs::write(repo.join("benches/loops.rs"), target(true)).unwrap();
+	let inspect = |translated: bool| {
+		let mut command = swole(&dir);
+		command.args(["inspect", "sum"]);
+		if translated {
+			command.env("SWOLE_SIM_BACKEND", "swolesim");
+		} else {
+			command.env_remove("SWOLE_SIM_BACKEND");
+		}
+		let out = command.output().unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		String::from_utf8(out.stdout).unwrap()
+	};
+	let (swolesim, valgrind) = (inspect(true), inspect(false));
+	assert!(swolesim.contains("simulated by one run under SwoleSim"), "{swolesim}");
+	// The benchmark's own lines, by instructions, which both simulators count alike; cycles
+	// estimate from cache and branch models that differ.
+	let lines = |out: &str| -> Vec<(String, String)> {
+		out.lines()
+			.filter(|line| line.starts_with("| benches/loops.rs:"))
+			.map(|line| {
+				let cells: Vec<&str> = line.split(" | ").collect();
+				(
+					cells[0].to_owned(),
+					cells.last().unwrap().trim_end_matches(" |").to_owned(),
+				)
+			})
+			.collect()
+	};
+	assert!(!lines(&swolesim).is_empty(), "{swolesim}");
+	assert_eq!(lines(&swolesim), lines(&valgrind));
+	// And the function's listing executes each instruction as often.
+	let listing = |out: &str| -> Vec<String> {
+		let body = out.split("loops::sum (").nth(1).unwrap_or_else(|| panic!("{out}"));
+		body.split("```")
+			.nth(1)
+			.unwrap()
+			.lines()
+			.filter_map(|line| {
+				let cells: Vec<&str> = line.split_whitespace().collect();
+				(cells.len() > 2 && u64::from_str_radix(cells[0], 16).is_ok())
+					.then(|| format!("{} {}", cells[0], cells[1]))
+			})
+			.collect()
+	};
+	assert!(!listing(&swolesim).is_empty(), "{swolesim}");
+	assert_eq!(listing(&swolesim), listing(&valgrind));
 }
 
 #[test]

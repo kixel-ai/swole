@@ -38,7 +38,6 @@ Implementation guidance:
 
 ## Required
 
-- [SwoleSim callers, source lines, and allocation-site stacks](/quest/m1/swole-sim/attribution.md) - attribution parity before cutover
 - [SwoleSim threads, signals, and execve for --program](/quest/m1/swole-sim/runtime.md) - closes runtime lifecycle gaps before cutover
 
 ## Closes

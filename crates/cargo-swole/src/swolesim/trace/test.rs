@@ -4,12 +4,18 @@ use super::*;
 fn block(kinds: &[Kind]) -> (Vec<Event>, Vec<BlockInfo>) {
 	let events = std::iter::once(Kind::Block)
 		.chain(kinds.iter().copied())
-		.map(|kind| Event { kind, block: 0 })
+		.map(|kind| Event {
+			kind,
+			block: 0,
+			instr: 0,
+		})
 		.collect();
 	let info = BlockInfo {
 		addr: 0x1000,
 		instrs: 1,
 		reps: 0,
+		pcs: vec![0x1000],
+		flow: crate::swolesim::jit::Flow::Other,
 		lines: Vec::new(),
 		last: 0x1000,
 		reads: 0,
@@ -29,6 +35,7 @@ enum Seen {
 	Access(Access),
 	Cond(bool),
 	Indirect(u64),
+	Stack(u64),
 	Record(Record),
 }
 
@@ -36,16 +43,19 @@ impl Visit for Vec<Seen> {
 	fn block(&mut self, block: u32) {
 		self.push(Seen::Block(block));
 	}
-	fn access(&mut self, access: Access) {
+	fn access(&mut self, _: u32, access: Access) {
 		self.push(Seen::Access(access));
 	}
-	fn cond(&mut self, taken: bool) {
+	fn cond(&mut self, _: u32, taken: bool) {
 		self.push(Seen::Cond(taken));
 	}
-	fn indirect(&mut self, target: u64) {
+	fn indirect(&mut self, _: u32, target: u64) {
 		self.push(Seen::Indirect(target));
 	}
-	fn record(&mut self, record: Record) {
+	fn stack(&mut self, rsp: u64) {
+		self.push(Seen::Stack(rsp));
+	}
+	fn record(&mut self, _: u32, record: Record) {
 		self.push(Seen::Record(record));
 	}
 }
@@ -200,13 +210,15 @@ fn events_consume_exactly_their_entries() {
 			mask_bytes: 16,
 		},
 		Kind::Cond,
+		Kind::Stack,
 	];
-	let entries = [0x10, 0, 8, 0x20, 0x28, 0x30, 0, 0, 1, 0x40];
+	let entries = [0x10, 0, 8, 0x20, 0x28, 0x30, 0, 0, 1, 0x7f00, 0x40];
 	let found = seen(&[&kinds[..], &[Kind::Write(2)]].concat(), &entries);
-	assert_eq!(found.len(), 5);
+	assert_eq!(found.len(), 6);
 	assert_eq!(found[3], Seen::Cond(true));
+	assert_eq!(found[4], Seen::Stack(0x7f00));
 	assert_eq!(
-		found[4],
+		found[5],
 		Seen::Access(Access {
 			addr: 0x40,
 			size: 2,

@@ -272,14 +272,15 @@ impl Observations {
 			fn block(&mut self, block: u32) {
 				self.skip = self.obs.interpreter.contains(&self.infos[block as usize].addr);
 			}
-			fn access(&mut self, a: Access) {
+			fn access(&mut self, _: u32, a: Access) {
 				self.span(a.addr..a.addr.saturating_add(a.size), a.rw);
 			}
-			fn cond(&mut self, _: bool) {}
-			fn indirect(&mut self, _: u64) {}
-			fn record(&mut self, record: Record) {
+			fn cond(&mut self, _: u32, _: bool) {}
+			fn indirect(&mut self, _: u32, _: u64) {}
+			fn stack(&mut self, _: u64) {}
+			fn record(&mut self, event: u32, record: Record) {
 				match record {
-					Record::Access(a) => self.access(a),
+					Record::Access(a) => self.access(event, a),
 					Record::NoAccess => {}
 					Record::Rep {
 						count, first, second, ..

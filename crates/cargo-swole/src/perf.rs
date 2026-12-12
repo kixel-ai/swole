@@ -28,21 +28,11 @@ const COUNTED: &str = "swole counted ";
 /// What a harness target prints before what the process used over the benchmark's calls.
 pub const RUSAGE: &str = "swole rusage ";
 
-/// What a harness target prints on Windows, in place of [`COUNTED`]'s values, before the ID of the
-/// thread that called the benchmark, the threads it was told started, each counted call's clock
-/// reads around its edges, and the benchmark's name, which swole's ETW session counts between.
-const WINDOWS: &str = "swole windows-told ";
-
-/// What a harness before [`WINDOWS`] (0.1.3 and older) prints in its place, with no told threads,
-/// so every thread counts: a paired `bench` builds its base with that base's own harness.
-const UNTOLD_WINDOWS: &str = "swole windows ";
-
-/// The told-thread count in a [`WINDOWS`] record from a harness that kept too many to list, which
-/// a record of [`UNTOLD_WINDOWS`] reads as: every thread counts.
-pub const EVERY_TOLD: u64 = u64::MAX;
-
 /// What a harness target prints before the name of a benchmark beside which it had another thread.
 pub const THREADED: &str = "swole threaded ";
+
+/// What a harness target prints before the name of a benchmark that times itself.
+pub const OWN_TIMER: &str = "swole timer own ";
 
 /// What a harness target counting over iterations prints before how many calls its count covers.
 const CALLS: &str = "swole calls ";
@@ -80,27 +70,6 @@ pub struct Event {
 }
 
 impl Event {
-	/// A counter an ETW session counts with PMC source `source`, in both rings, as perf's `:uk`
-	/// names one, which keeps it out of the names a recorded counter may take.
-	#[cfg(windows)]
-	fn etw(name: &str, source: u32) -> Self {
-		Self {
-			name: format!("{name}:uk"),
-			kind: source,
-			config: 0,
-			config1: 0,
-			kernel: false,
-			hardware: true,
-			scale: 1,
-		}
-	}
-
-	/// Its PMC source, of an event an ETW session counts.
-	#[cfg(windows)]
-	pub fn source(&self) -> u32 {
-		self.kind
-	}
-
 	/// The `perf_event_attr` that opens it, stopped, counting only the thread that opens it,
 	/// since the kernel lets no process read a counter its threads inherit in user space, or with
 	/// `every_thread`, every thread it starts too.
@@ -184,8 +153,7 @@ pub struct Pmu {
 pub struct Host {
 	/// `kernel.perf_event_paranoid`, when the kernel has one.
 	pub paranoid: Option<i32>,
-	/// Whether swole holds `CAP_PERFMON`, or `CAP_SYS_ADMIN`, which also grants it; on Windows,
-	/// whether it runs elevated with a token Windows lets start the ETW session.
+	/// Whether swole holds `CAP_PERFMON`, or `CAP_SYS_ADMIN`, which also grants it.
 	pub perfmon: bool,
 	/// The PMUs the kernel lists.
 	pub pmus: Vec<String>,
@@ -356,14 +324,10 @@ impl Host {
 	/// Probes this host's counters for `mode`, quick's or bench's, on a thread pinned to the
 	/// PMU's CPUs and with the same privileges as a measurement.
 	pub fn probe(mode: crate::Mode) -> Result<Self, String> {
-		#[cfg(windows)]
-		return Perf::etw(mode);
-		#[cfg(not(windows))]
 		Self::perf(mode)
 	}
 
 	/// Probes perf's counters, where the kernel has perf events.
-	#[cfg(not(windows))]
 	fn perf(mode: crate::Mode) -> Result<Self, String> {
 		let pmus = match std::fs::read_dir(PMUS) {
 			Ok(entries) => {
@@ -398,28 +362,11 @@ impl Host {
 	pub fn describe(&self) -> String {
 		let mut out = String::new();
 		let perfmon = if self.perfmon { "yes" } else { "no" };
-		if cfg!(windows) {
-			writeln!(out, "elevated: {perfmon}").expect("a String takes every write");
-			writeln!(out, "ETW PMC sources: {}", self.pmus.join(" ")).expect("a String takes every write");
-		} else {
-			let paranoid = self.paranoid.map_or("(none)".to_owned(), |level| level.to_string());
-			writeln!(out, "kernel.perf_event_paranoid: {paranoid}").expect("a String takes every write");
-			writeln!(out, "CAP_PERFMON: {perfmon}").expect("a String takes every write");
-			writeln!(out, "PMUs: {}", self.pmus.join(" ")).expect("a String takes every write");
-		}
+		let paranoid = self.paranoid.map_or("(none)".to_owned(), |level| level.to_string());
+		writeln!(out, "kernel.perf_event_paranoid: {paranoid}").expect("a String takes every write");
+		writeln!(out, "CAP_PERFMON: {perfmon}").expect("a String takes every write");
+		writeln!(out, "PMUs: {}", self.pmus.join(" ")).expect("a String takes every write");
 		match &self.perf {
-			Ok(perf) if cfg!(windows) => {
-				writeln!(out, "perf: ETW, counting user space and the kernel").expect("a String takes every write");
-				writeln!(out, "PMU: {} on CPUs {}", perf.pmu.name, list(&perf.pmu.cpus))
-					.expect("a String takes every write");
-				for (i, pass) in perf.passes.iter().enumerate() {
-					let names: Vec<&str> = pass.events().map(|event| event.name.as_str()).collect();
-					writeln!(out, "pass {}: {}", i + 1, names.join(" ")).expect("a String takes every write");
-				}
-				if !perf.absent.is_empty() {
-					writeln!(out, "absent: {}", perf.absent.join(" ")).expect("a String takes every write");
-				}
-			}
 			Ok(perf) => {
 				let tier = if self.perfmon || self.paranoid.is_some_and(|level| level <= 1) {
 					"L1"
@@ -459,71 +406,6 @@ impl Host {
 }
 
 impl Perf {
-	/// What an ETW session lets swole count on Windows, for `bench` alone, and whether swole runs
-	/// elevated, as the session needs: an elevated swole's broker, whose unelevated run asks it.
-	#[cfg(windows)]
-	fn etw(mode: crate::Mode) -> Result<Host, String> {
-		// The broker's, which holds the sessions of an elevated swole's unelevated run; quick, which
-		// counts nothing on Windows, probes no session.
-		let (elevated, perf) = if mode == crate::Mode::Quick {
-			(
-				crate::etw::broker::elevated()?,
-				Err("Windows has no shim to pin a quick count's clock and randomness, as quick promises".to_owned()),
-			)
-		} else {
-			let probe = crate::etw::broker::probe()?;
-			// A token elevated but stripped of administrators, as `runas /trustlevel` makes, is
-			// refused the session like an unelevated one, and so holds what neither grants.
-			match probe.probed? {
-				Ok(probed) => (probe.elevated, Ok(probed)),
-				Err(unprobed) => (probe.elevated && !unprobed.denied, Err(unprobed.why)),
-			}
-		};
-		let (sources, perf) = match perf {
-			Ok(probed) => {
-				let passes = probed
-					.passes
-					.iter()
-					.map(|pass| Pass {
-						groups: vec![pass.iter().map(|(name, source)| Event::etw(name, *source)).collect()],
-						read: true,
-					})
-					.collect();
-				let edges: Vec<String> = probed.passes[0]
-					.iter()
-					.zip(&probed.edges)
-					.map(|((name, _), count)| format!("{count} {name}"))
-					.collect();
-				eprintln!(
-					"swole: the edges ETW counts each call between hold about {} of their own, which each count holds",
-					edges.join(", ")
-				);
-				crate::etw::measured(&probed.passes[0], &probed.edges, &probed.edges_spread);
-				let perf = Perf {
-					pmu: Pmu {
-						name: if probed.hybrid { "performance cores" } else { "cpu" }.to_owned(),
-						extended: 0,
-						dir: None,
-						cpus: probed.cpus,
-					},
-					kernel: true,
-					// ETW lists no counter count, and refuses a pass that does not fit.
-					slots: None,
-					passes,
-					absent: probed.absent.iter().map(|name| format!("{name}:uk")).collect(),
-				};
-				(probed.sources, Ok(perf))
-			}
-			Err(why) => (Vec::new(), Err(why)),
-		};
-		Ok(Host {
-			paranoid: None,
-			perfmon: elevated,
-			pmus: sources,
-			perf,
-		})
-	}
-
 	/// The counters this host lets swole open, or why none: for a `quick` count, only [`QUICK`]'s.
 	#[cfg(target_os = "linux")]
 	fn probe(paranoid: Option<i32>, perfmon: bool, quick: bool) -> Result<Self, String> {
@@ -553,7 +435,7 @@ impl Perf {
 		})
 	}
 
-	#[cfg(not(any(target_os = "linux", windows)))]
+	#[cfg(not(target_os = "linux"))]
 	fn probe(_: Option<i32>, _: bool, _: bool) -> Result<Self, String> {
 		Err("perf counters are Linux's".to_owned())
 	}
@@ -1163,33 +1045,6 @@ pub fn readings(stdout: &str, counters: usize) -> Result<Vec<Reading>, String> {
 				.and_then(|(n, name)| Some((n.parse::<u64>().ok().filter(|&n| n > 0)?, name)))
 				.ok_or_else(|| format!("a harness target printed {CALLS}{rest}, which no harness prints"))?;
 			calls = Some((name, n));
-		} else if let Some((prefix, rest)) = [WINDOWS, UNTOLD_WINDOWS]
-			.into_iter()
-			.find_map(|prefix| Some((prefix, line.strip_prefix(prefix)?)))
-		{
-			// Numbers up to the name, whose shape `etw::windows` reads.
-			let fields: Vec<&str> = rest.split(' ').collect();
-			let numbers = fields.iter().take_while(|field| field.parse::<u64>().is_ok()).count();
-			let malformed = || format!("a harness target printed {prefix}{rest}, which no harness prints");
-			if numbers == 0 || numbers == fields.len() {
-				return Err(malformed());
-			}
-			let mut values = fields[..numbers]
-				.iter()
-				.map(|field| field.parse().map_err(|_| malformed()))
-				.collect::<Result<Vec<u64>, String>>()?;
-			if prefix == UNTOLD_WINDOWS {
-				values.insert(1, EVERY_TOLD);
-			}
-			let name = fields[numbers..].join(" ");
-			readings.push(Reading {
-				calls: calls.take().filter(|&(of, _)| of == name).map(|(_, n)| n),
-				usage: usage.take(),
-				threaded: threads.contains(&name),
-				libc: libc.clone(),
-				name,
-				values,
-			});
 		} else if let Some(rest) = line.strip_prefix(COUNTED) {
 			let malformed =
 				|| format!("a harness target printed {COUNTED}{rest}, which no harness prints for {counters} counters");
@@ -1234,9 +1089,19 @@ pub fn readings(stdout: &str, counters: usize) -> Result<Vec<Reading>, String> {
 /// Each benchmark a harness target's output says had another thread beside it, as every other ran
 /// alone.
 pub fn threads(stdout: &str) -> std::collections::BTreeSet<String> {
+	named(stdout, THREADED)
+}
+
+/// Each benchmark a harness target's output says times itself, whose count spans more than its
+/// own clock does.
+pub fn self_timed(stdout: &str) -> std::collections::BTreeSet<String> {
+	named(stdout, OWN_TIMER)
+}
+
+fn named(stdout: &str, prefix: &str) -> std::collections::BTreeSet<String> {
 	stdout
 		.lines()
-		.filter_map(|line| line.strip_prefix(THREADED))
+		.filter_map(|line| line.strip_prefix(prefix))
 		.map(str::to_owned)
 		.collect()
 }
@@ -1434,8 +1299,7 @@ pub fn measures<'a>(passes: &[Pass], values: impl IntoIterator<Item = &'a PassCo
 		.map(|&(name, value)| crate::Measure::new(name, value, "events"))
 		.collect();
 	let together = Together(&groups);
-	// `uk` counts both rings, as Windows' events do.
-	for ring in ["u", "k", "uk"] {
+	for ring in ["u", "k"] {
 		let [instructions, cycles, reference] =
 			["instructions", "cycles", "ref-cycles"].map(|name| format!("{name}:{ring}"));
 		if let Some([instructions, cycles]) = together.find([instructions.as_str(), cycles.as_str()])
@@ -2210,22 +2074,6 @@ mod tests {
 				libc: Some("static".to_owned()),
 			}]
 		);
-		// An older base's harness prints its counted calls' windows with no told threads.
-		let windows = |out| {
-			readings(out, 2)
-				.unwrap()
-				.into_iter()
-				.map(|reading| (reading.name, reading.values))
-		};
-		assert!(
-			windows("swole windows-told 7 1 8 10 20 100 110 a.rs::f[1 2]\n")
-				.eq([("a.rs::f[1 2]".to_owned(), vec![7, 1, 8, 10, 20, 100, 110])])
-		);
-		assert!(
-			windows("swole windows 7 10 20 100 110 a.rs::f[1 2]\n")
-				.eq([("a.rs::f[1 2]".to_owned(), vec![7, u64::MAX, 10, 20, 100, 110])])
-		);
-		assert!(readings("swole windows a.rs::f\n", 2).is_err());
 		assert!(readings("swole counted 1 a.rs::f\n", 2).is_err());
 		assert!(readings("swole calls 0 a.rs::f\nswole counted 1 2 a.rs::f\n", 2).is_err());
 		// A count record of another name, such as a benchmark's own line, covers nothing.

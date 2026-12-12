@@ -45,11 +45,27 @@ pub enum Exit {
 	Flush { resume: u64 },
 }
 
+/// How a block leaves, which the simulator's shadow call stack follows. Calls, returns, and
+/// indirect jumps end with a [`Kind::Stack`] event in the instrumented cache.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Flow {
+	/// A direct or indirect call.
+	Call,
+	Return,
+	/// An indirect jump, as a `longjmp` or a tail call through a pointer.
+	IndirectJump,
+	/// A direct jump, conditional branch, fall-through, or exit to the dispatcher.
+	Other,
+}
+
 pub struct BlockInfo {
 	pub addr: u64,
 	pub instrs: u32,
 	/// Its `REP` string instructions, whose instructions the trace counts per iteration.
 	pub reps: u32,
+	/// Each instruction's address.
+	pub pcs: Vec<u64>,
+	pub flow: Flow,
 	/// The instruction-cache lines each instruction touches first, in order.
 	pub lines: Vec<(u16, u64)>,
 	pub last: u64,
@@ -554,8 +570,9 @@ impl Jit {
 		let mut decoder = Decoder::with_ip(64, bytes, rip, DecoderOptions::NONE);
 		let mut instrs: Vec<Instruction> = Vec::new();
 		let mut plans: Vec<Vec<Planned>> = Vec::new();
-		// The BLOCK entry and a terminal branch's.
-		let mut entries = 2u64;
+		// The BLOCK entry, and a terminal branch's with the stack pointer a call, return, or
+		// indirect jump records.
+		let mut entries = 3u64;
 		while decoder.can_decode() {
 			let i = decoder.decode();
 			if i.is_invalid() {
@@ -616,11 +633,24 @@ impl Jit {
 			}
 			last_line = b;
 		}
-		let last = instrs.last().unwrap().ip();
+		let last_i = instrs.last().unwrap();
+		let last = last_i.ip();
+		let flow = if !ends_block(last_i) || special(last_i).is_some() {
+			Flow::Other
+		} else {
+			match last_i.flow_control() {
+				FlowControl::Call | FlowControl::IndirectCall => Flow::Call,
+				FlowControl::Return => Flow::Return,
+				FlowControl::IndirectBranch => Flow::IndirectJump,
+				_ => Flow::Other,
+			}
+		};
 		self.infos.push(BlockInfo {
 			addr: rip,
 			instrs: instrs.len() as u32,
 			reps: 0,
+			pcs: instrs.iter().map(Instruction::ip).collect(),
+			flow,
 			lines,
 			last,
 			reads: 0,
@@ -641,10 +671,10 @@ impl Jit {
 		for (k, (i, plan)) in instrs.iter().zip(&plans).enumerate() {
 			let terminal = k == n - 1 && ends_block(i);
 			if special(i).is_none() {
-				self.emit_accesses(&mut e, i, plan, block);
+				self.emit_accesses(&mut e, i, plan, block, k as u16);
 			}
 			if terminal {
-				self.emit_terminal(&mut e, i, mode, block);
+				self.emit_terminal(&mut e, i, mode, block, k as u16);
 			} else {
 				if i.is_ip_rel_memory_operand() {
 					e.relocated(*i, self.info.info(i).used_registers());
@@ -656,7 +686,6 @@ impl Jit {
 				Self::emit_rep_after(&mut e, i, plan);
 			}
 		}
-		let last_i = instrs.last().unwrap();
 		if !ends_block(last_i) {
 			let target = last_i.next_ip();
 			let id = self.exits.len() as u32;
@@ -683,6 +712,19 @@ impl Jit {
 			mode,
 		});
 		Self::commit(&mut self.caches[mode], e)
+	}
+
+	/// Records the guest's stack pointer as a [`Kind::Stack`] event, leaving registers and flags.
+	fn stack_event(&mut self, e: &mut Emit, block: u32, instr: u16) {
+		self.new_event(Event {
+			kind: Kind::Stack,
+			block,
+			instr,
+		});
+		e.store(slot::S0 + 2, state::reg::RCX);
+		e.ins(Instruction::with2(Code::Mov_r64_rm64, Register::RCX, Register::RSP).unwrap());
+		e.record(&[Src::Rcx]);
+		e.load(state::reg::RCX, slot::S0 + 2);
 	}
 
 	/// The instrumented block's prologue: flush the trace when its budget runs out, then record
@@ -719,13 +761,14 @@ impl Jit {
 		let ev = self.new_event(Event {
 			kind: Kind::Block,
 			block,
+			instr: 0,
 		});
 		e.record(&[Src::Imm(ev)]);
 	}
 
 	/// Records `i`'s accesses before it runs: each address, or a `REP` operand's starting one,
 	/// which [`Self::emit_rep_after`] completes.
-	fn emit_accesses(&mut self, e: &mut Emit, i: &Instruction, plan: &[Planned], block: u32) {
+	fn emit_accesses(&mut self, e: &mut Emit, i: &Instruction, plan: &[Planned], block: u32, instr: u16) {
 		use state::reg::*;
 		for p in plan {
 			let info = &mut self.infos[block as usize];
@@ -736,9 +779,13 @@ impl Jit {
 				Kind::Masked { rw: Rw::Write, .. } => info.writes += 1,
 				Kind::Rep { .. } => info.reps += 1,
 				Kind::Gather { .. } => {}
-				Kind::Block | Kind::Cond | Kind::Indirect => unreachable!(),
+				Kind::Block | Kind::Cond | Kind::Indirect | Kind::Stack => unreachable!(),
 			}
-			self.new_event(Event { kind: p.kind, block });
+			self.new_event(Event {
+				kind: p.kind,
+				block,
+				instr,
+			});
 			if let Kind::Rep { .. } = p.kind {
 				for (k, m) in p.mem.iter().enumerate() {
 					e.store(slot::S0, RCX);
@@ -773,7 +820,7 @@ impl Jit {
 		}
 	}
 
-	fn emit_terminal(&mut self, e: &mut Emit, i: &Instruction, mode: usize, block: u32) {
+	fn emit_terminal(&mut self, e: &mut Emit, i: &Instruction, mode: usize, block: u32, instr: u16) {
 		use state::reg::*;
 		let instrumented = mode == 1;
 		if let Some(kind) = special(i) {
@@ -819,6 +866,7 @@ impl Jit {
 					self.new_event(Event {
 						kind: Kind::Cond,
 						block,
+						instr,
 					});
 				}
 				for (taken, dest) in [(false, fall), (true, target)] {
@@ -841,6 +889,9 @@ impl Jit {
 			FlowControl::Call => {
 				let target = i.near_branch_target();
 				push_return(e, i.next_ip());
+				if instrumented {
+					self.stack_event(e, block, instr);
+				}
 				let id = self.exits.len() as u32;
 				let stub = e.exit(id, true);
 				self.new_exit(Exit::Direct { target, stub, mode });
@@ -888,10 +939,13 @@ impl Jit {
 					e.load(RCX, slot::S0 + 1);
 				}
 				if instrumented {
+					// Recorded here, before the indirect branch lookup records the target.
+					self.stack_event(e, block, instr);
 					self.infos[block as usize].indirects += 1;
 					self.new_event(Event {
 						kind: Kind::Indirect,
 						block,
+						instr,
 					});
 					e.jmp(ibl_record);
 				} else {
@@ -917,6 +971,9 @@ impl Jit {
 					)
 					.unwrap(),
 				);
+				if instrumented {
+					self.stack_event(e, block, instr);
+				}
 				e.jmp(ibl);
 			}
 			f => panic!("cannot translate {:?} ({f:?}) at {:#x}", i.code(), i.ip()),

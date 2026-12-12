@@ -1,10 +1,19 @@
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod callgrind;
+// `run`'s sim cache and `test`'s cached runs.
+#[cfg(all(
+	target_os = "linux",
+	any(target_arch = "x86_64", all(target_arch = "aarch64", target_env = "gnu"))
+))]
+pub mod mbx;
+
 use std::ffi::OsStr;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 /// An empty directory under the target's tmp dir, removed when its test passes and kept when it
 /// panics, for debugging. A scratch repository left behind makes `quest worktree release` refuse
-/// the checkout. Names are unique across every test binary, so no test removes another's.
+/// the checkout. Names are unique across every test, so no test removes another's.
 pub struct Scratch(PathBuf);
 
 /// Cargo supplies a build-time directory. A sandbox supplies its writable directory at launch.
@@ -51,7 +60,6 @@ impl Drop for Scratch {
 /// writable descriptor to it: a process another test thread forks meanwhile would keep one until
 /// it execs, and running the script then fails with `ETXTBSY`.
 #[cfg(unix)]
-#[allow(dead_code, reason = "not every test binary writes a script")]
 pub fn script(path: &Path, text: &str) {
 	use std::io::Write;
 	let mut child = std::process::Command::new("sh")
