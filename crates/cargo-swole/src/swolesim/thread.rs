@@ -190,6 +190,7 @@ pub fn spawn(d: &mut Dbt, s: &State, clone: &Clone, next: u64) -> i64 {
 	] {
 		if set {
 			assert!(d.mem.covers(at, at + 4), "thread id pointer outside guest memory");
+			d.output(at, 4);
 			// SAFETY: a four-byte id in guest memory, which the new thread shares.
 			unsafe { (at as *mut u32).write_unaligned(tid as u32) };
 		}

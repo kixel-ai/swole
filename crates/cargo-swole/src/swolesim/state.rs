@@ -86,6 +86,8 @@ pub struct State {
 	pub altstack: [u64; 3],
 	/// What the last fault in translated code was, for its [`super::jit::Exit::Fault`].
 	pub fault: Fault,
+	/// Whether translated code wrote a write-protected code page since it last exited.
+	pub written: bool,
 }
 
 /// A hardware fault in translated code, with the guest's registers already in [`State`].
@@ -114,6 +116,16 @@ pub fn base() -> u64 {
 	// SAFETY: setup checks kernel FSGSBASE support before installing GS.
 	unsafe { std::arch::asm!("rdgsbase {}", out(reg) address, options(nomem, nostack, preserves_flags)) };
 	address
+}
+
+/// Installs `fs` as the calling thread's FS base, returning the one it replaces.
+pub fn swap_fs(fs: u64) -> u64 {
+	let old;
+	// SAFETY: setup checks kernel FSGSBASE support; the caller restores the FS base its code needs.
+	unsafe {
+		std::arch::asm!("rdfsbase {}", "wrfsbase {}", out(reg) old, in(reg) fs, options(nomem, nostack, preserves_flags))
+	};
+	old
 }
 
 pub fn state() -> *mut State {

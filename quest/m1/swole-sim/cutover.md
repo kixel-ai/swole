@@ -8,7 +8,7 @@ Non-goals: keeping Valgrind as a fallback or user-selectable backend; migrating 
 
 ## Plan
 
-Settled in [the epic](/quest/m1/swole-sim/README.md): cut over only after all production risks are closed (except RWX guest code, which fails loudly and is tracked by [smc.md](/quest/m1/swole-sim/smc.md) without blocking cutover) and full parity/repeatability passes, then delete Valgrind plumbing to keep `swole` configless and lean.
+Settled in [the epic](/quest/m1/swole-sim/README.md): cut over only after all production risks are closed (RWX guest code runs since [PR #340](https://github.com/kixel-ai/swole/pull/340), and never blocked cutover) and full parity/repeatability passes, then delete Valgrind plumbing to keep `swole` configless and lean.
 
 Decided 2026-12-08 (maintainer, `/quest-import`, [#282](https://github.com/kixel-ai/swole/issues/282)):
 
@@ -21,6 +21,7 @@ Implementation guidance:
   - single-threaded exactness across fresh runs, ASLR on/off, different checkout/target-dir path lengths, and Intel + AMD hosts,
   - multithreaded benchmarks (labeled and resampled), signal-handling workloads, and `sim --program`,
   - `swole inspect` (line + disassembly diffs) and allocation sites/`retained_bytes`/`setup_bytes`.
+  - a whole-workspace `swole sim` of `moq`, which Valgrind cannot count: its `moq-video` `openh264` and `moq-transcode` `ladder` targets load the Nix `libstdc++.so.6`, whose `std::random_device` holds `rdrand`/`rdseed` swole cannot patch in a library, so the run fails before counting (found by the agent-profiling verification, [#339](https://github.com/kixel-ai/swole/pull/339)); SwoleSim, which hides both from CPUID, should count it whole.
 - Make SwoleSim the unconditional `sim` backend and delete the temporary `SWOLE_SIM_BACKEND` env var.
 - Match Valgrind's skip-with-warning contract under SwoleSim and update schemas:
   - Drop the `if translated { return Err(why); }` branch in `crates/cargo-swole/src/lib.rs` (`measure_jobs_with`) so whole-workspace `swole sim` and `--benchmarks` with `--allow-missing` warn on stderr naming `hidden_cpu_features` and skip native-only benchmarks, while explicit `--benchmarks` without `--allow-missing` (including compares) and `swole inspect` (listing via `swolesim::relist`) fail loudly with `vanished`.
