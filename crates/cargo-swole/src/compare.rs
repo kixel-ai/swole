@@ -193,50 +193,16 @@ pub struct Checkout {
 	pub sha: String,
 	/// Where to build it: the same place within the worktree as the run is within the repository.
 	pub dir: PathBuf,
-	/// The root of the detached worktree.
-	pub root: PathBuf,
-	/// The original repository root, before moving into the detached worktree.
-	pub source: PathBuf,
 	/// The options to build it with, its Cargo args moved into the worktree and its target
 	/// directory there.
 	pub options: Options,
 	/// Held until dropped, so no other compare or time checks out another commit under this one.
-	_held: Held,
-}
-
-enum Held {
-	Cached { _lock: std::fs::File },
-	Fresh { _tree: Fresh },
-}
-
-struct Fresh {
-	top: PathBuf,
-	root: PathBuf,
-	_scratch: crate::cargo::Scratch,
-}
-
-impl Drop for Fresh {
-	fn drop(&mut self) {
-		if let Some(root) = self.root.to_str()
-			&& let Err(err) = git(&self.top, &["worktree", "remove", "--force", root])
-		{
-			eprintln!("swole: {err}");
-		}
-	}
+	_lock: std::fs::File,
 }
 
 impl Checkout {
 	/// Checks `base` out, waiting for any other compare or time of this repository to finish.
 	pub fn new(base: &str, options: &Options) -> Result<Self, String> {
-		Self::open(base, options, false)
-	}
-
-	/// Checks a clean HEAD out in a fresh worktree so ignored files cannot configure an export.
-	pub fn export(options: &Options) -> Result<Self, String> {
-		Self::open("HEAD", options, true)
-	}
-
-	fn open(base: &str, options: &Options, export: bool) -> Result<Self, String> {
 		let top = PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"])?);
 		let prefix = git(Path::new("."), &["rev-parse", "--show-prefix"])?;
 		let sha = git(
@@ -252,36 +218,11 @@ impl Checkout {
 			.canonicalize()
 			.map_err(|e| format!("cannot resolve {}: {e}", top.display()))?;
 		let cached = worktree(&real)?;
-		let (tree, held) = if export {
-			let status = git(
-				&top,
-				&[
-					"status",
-					"--porcelain=v1",
-					"--untracked-files=all",
-					"--ignore-submodules=none",
-				],
-			)?;
-			if !status.is_empty() || git(&top, &["rev-parse", "HEAD"])? != sha {
-				return Err(
-					"--save-builds requires a clean working tree at HEAD (including untracked files)".to_owned(),
-				);
-			}
-			let scratch = crate::cargo::Scratch::in_dir(cached.parent().expect("the cache has a directory"))?;
-			let root = scratch.0.join("checkout");
-			let fresh = Fresh {
-				top: top.clone(),
-				root: root.clone(),
-				_scratch: scratch,
-			};
-			(root, Held::Fresh { _tree: fresh })
-		} else {
-			let lock = cached.with_extension("lock");
-			let lock = std::fs::File::create(&lock).map_err(|e| format!("cannot create {}: {e}", lock.display()))?;
-			lock.lock()
-				.map_err(|e| format!("cannot lock compare's worktree: {e}"))?;
-			(cached, Held::Cached { _lock: lock })
-		};
+		let lock = cached.with_extension("lock");
+		let lock = std::fs::File::create(&lock).map_err(|e| format!("cannot create {}: {e}", lock.display()))?;
+		lock.lock()
+			.map_err(|e| format!("cannot lock compare's worktree: {e}"))?;
+		let tree = cached;
 		checkout(&top, &tree, &sha)?;
 		let mut moved = options.clone();
 		// The base builds into the worktree's own target directory, kept warm with it: one the
@@ -291,24 +232,12 @@ impl Checkout {
 		let target = tree.join("target");
 		let target = target.to_str().ok_or("compare's worktree path is not UTF-8")?;
 		moved.cargo = retarget(&rebase(&options.cargo, &real, &tree)?, target);
-		// An export builds with its committed lockfile, so no lookup before its build may rewrite it.
-		if export
-			&& !moved
-				.cargo
-				.iter()
-				.take_while(|arg| *arg != "--")
-				.any(|arg| matches!(arg.as_str(), "--locked" | "--frozen"))
-		{
-			moved.cargo.insert(0, "--locked".to_owned());
-		}
 		Ok(Self {
 			base: base.to_owned(),
 			sha,
 			dir: tree.join(prefix),
-			root: tree,
-			source: real,
 			options: moved,
-			_held: held,
+			_lock: lock,
 		})
 	}
 
@@ -319,12 +248,11 @@ impl Checkout {
 
 	/// What the base and the working tree where the run is each build of their Cargo args, the
 	/// working tree's those of `options`, as compare selects each side.
-	pub fn select(&self, options: &Options, head: Option<&Self>) -> Result<Sides, String> {
-		let (head_dir, head_options) = head.map_or((Path::new("."), options), |head| (&head.dir, &head.options));
-		let (base, head) = (parse(&self.options.cargo)?, parse(&head_options.cargo)?);
+	pub fn select(&self, options: &Options) -> Result<Sides, String> {
+		let (base, head) = (parse(&self.options.cargo)?, parse(&options.cargo)?);
 		let before = pick(&self.dir, &self.options, &base, &self.base)?;
 		// The run's own directory is the working tree's whether or not Git tracks it yet.
-		let after = pick_in(head_dir, head_options, &head, "the working tree")?;
+		let after = pick_in(Path::new("."), options, &head, "the working tree")?;
 		neither(&self.base, &before, &after)?;
 		Ok(Sides {
 			base: before.args,
@@ -449,21 +377,6 @@ fn parse(args: &[String]) -> Result<Vec<Arg>, String> {
 		});
 	}
 	Ok(out)
-}
-
-/// Spells selectors the same way for exports with and without a paired base.
-pub(crate) fn normalize_selectors(args: &[String]) -> Result<Vec<String>, String> {
-	let mut normalized = Vec::new();
-	for arg in parse(args)? {
-		match arg {
-			Arg::Package(name) => normalized.extend(["-p".to_owned(), name]),
-			Arg::Bench(name) => normalized.extend(["--bench".to_owned(), name]),
-			Arg::Exclude(name) => normalized.extend(["--exclude".to_owned(), name]),
-			Arg::Features(names) => normalized.extend(["--features".to_owned(), names.join(",")]),
-			Arg::Other(arg) => normalized.push(arg),
-		}
-	}
-	Ok(normalized)
 }
 
 /// What one side builds: the Cargo args, or none when it has nothing they select, and what of
@@ -963,19 +876,6 @@ fn snapshot(top: &Path, index: &Path) -> Result<String, String> {
 		.output()
 		.map_err(|e| format!("cannot run git: {e}"))?;
 	output(&["commit-tree"], out)
-}
-
-/// The working tree of the repository the run is in as the Git tree [`snapshot`] commits, which
-/// names the same files alike on any host, unlike a commit, whose time differs.
-pub(crate) fn working_tree() -> Result<String, String> {
-	let top = PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"])?);
-	let real = top
-		.canonicalize()
-		.map_err(|e| format!("cannot resolve {}: {e}", top.display()))?;
-	tree(
-		&top,
-		&worktree(&real)?.with_extension(format!("index-{}", std::process::id())),
-	)
 }
 
 /// The working tree of the repository at `top` as a Git tree of every file Git tracks or would

@@ -194,7 +194,7 @@ impl Cache {
 		}
 		let mut built = Built::default();
 		let mut source_error = None;
-		let mut discovered = cargo::discover(dir, &cargo::Build { args: &options.cargo }, None, |message| {
+		let mut discovered = cargo::discover(dir, &cargo::Build { args: &options.cargo }, |message| {
 			if source_error.is_none() {
 				source_error = built.note(message).err();
 			}
