@@ -1002,7 +1002,7 @@ impl Counts {
 		if let Some(throughput) = self.throughput.get(name) {
 			measures.extend(throughput.measures(&measures));
 		}
-		let derived = diagnose::derive(&measures, false);
+		let derived = diagnose::derive(&measures);
 		measures.extend(derived);
 		Some(measures)
 	}

@@ -742,7 +742,7 @@ test sandbox through the executable batches run through, whose confinement decid
 
 | check | for | probes |
 | --- | --- | --- |
-| `bench_counters` | `bench` | the counters `bench` opens, on its own PMU |
+| `bench_counters` | `bench` | the counters `bench` opens, on its own PMU; `unsupported`, with nothing to grant, off x86_64 Linux |
 | `sampling` | `inspect --native` | `cycles:pp`, for [native inspection](#inspect); a refusal on a host that already grants perf access, as a container's seccomp gives, is `indeterminate` |
 | `valgrind` | `sim`, `inspect` | Valgrind's version |
 | `valgrind_cpu_features` | `sim` | the [CPU features Valgrind hides](#cpu-features-valgrind-hides) |
@@ -1063,10 +1063,7 @@ does, each where the run took what it divides, into the details table and `--rep
   measures both, sampled between the least
   and most one sample was, since the scheduler moves it. Under one, the process was off the CPU,
   as on a lock or I/O, or when the host ran something else; over one, it ran threads in parallel,
-  any of the process's beside the benchmark's own included;
-- under `bench`, an `estimated clock:u` in GHz, the counted cycles over the timed process's user
-  time, which also holds what a sample ran between calls. The estimate requires the user-time
-  range to stay above zero.
+  any of the process's beside the benchmark's own included.
 
 A ratio of a sampled measure is sampled, its spread the widest its inputs' allow. A percentage's
 change shows in points (`pp`).
@@ -1111,7 +1108,7 @@ is past: its least above a threshold, its most below one.
 
 `sim` counts one call after one warm-up, whose cold caches and predictors put a short
 call past every MPKI threshold, so there an MPKI or branch miss rate flags only once the call took
-10,000 misses or more in every sample, and a low IPC only once it ran 10,000,000 instructions. A fault's count
+10,000 misses or more in every sample. A fault's count
 covers a sample's setup beside its calls, so its finding names either, and `bench` reports each
 fault count with the least and most a sample took a call. A call's `retained_bytes` flags nothing: the harness drops a returned value
 after the call, and a dropped input frees memory, so only growth across calls would show a leak.
