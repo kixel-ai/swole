@@ -389,7 +389,8 @@ estimated cycles, from the Callgrind profiles it already reads (the first run's,
 benchmark counts more than once), each with its share of the benchmark's estimated cycles and the
 direct caller whose calls cost most, so a suite triages without a `swole inspect` of each
 benchmark. A suite of more than 10 benchmarks prints each one's hottest alone, a line each, and
-`--all-details` all three. `--report` writes each benchmark's ten hottest as `functions`, hottest
+`--all-details` all three. Above 50 benchmarks, stdout's tables hold only the 50 costliest by
+estimated cycles (see [Output](#output)). `--report` writes each benchmark's ten hottest as `functions`, hottest
 first: each one's `function` and `object`, its `share`, its `self` count of every measure, and up
 to three `callers`, the costliest first, each with how many `calls` it made and their `inclusive`
 instructions and estimated cycles, what the callee and all it called in turn ran, leaving out a
@@ -1087,7 +1088,8 @@ A sampled measure counts only past its spread, a side counted once past its one 
 
 A standalone `sim` or `bench` run flags where each benchmark is worth investigating,
 after its other tables: a `Findings to investigate` table, every finding of a suite of at most ten
-benchmarks or with `--all-details`, else each one's likeliest, and in `--report` each benchmark's
+benchmarks or with `--all-details`, else each one's likeliest, of only a standalone `sim`'s 50
+costliest benchmarks above 50 (see [Output](#output)), and in `--report` each benchmark's
 `findings`, the likeliest first. Each holds its `kind`, its `impact` (how far past its threshold its
 evidence is, the bound nearest the threshold over it, or the reverse for a measure that must stay
 over one), its `severity` (`high` from 4, `medium` from 2, else `low`), a `summary` saying where to
@@ -1189,7 +1191,10 @@ by its change. The details table shows benchmarks that moved, were added or remo
 timer kind. Of each, it prints only the rows that moved, with a note of what it
 left out; a suite of at most ten benchmarks prints every one, and `--all-details` every row of
 every one. A run without a base moves nothing, so a suite of more than ten prints no details,
-and says so. `--report` holds them all. A change from an exact zero shows the absolute change, as
+and says so. A standalone `sim` of more than 50 benchmarks prints only the 50 costliest by
+estimated cycles, ties by instructions then name, in every table, the counts, caveats, hot
+functions, and findings alike, so stdout stays a size an agent reads whole; one line under the
+counts says how many it left out. `--all-details` prints every benchmark. `--report` holds them all. A change from an exact zero shows the absolute change, as
 `+3`, rather than a percentage of none.
 
 `--out` writes each benchmark's headline measures, available heap allocation measures, and

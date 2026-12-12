@@ -130,7 +130,8 @@ options:
                        and recorded counts (sim: no <base>)
   --report <file>      write every measure of every benchmark as JSON
   --all-details        print every measure of every benchmark, not only those that moved in a
-                       suite of more than 10 (without a base, none moved)
+                       suite of more than 10 (without a base, none moved), and every benchmark,
+                       not only sim's 50 costliest without a base
   --jobs <n>           how many jobs run at once (default: every core; bench runs one at a
                        time)
   --build <command>    a shell command that builds the programs, run first (sim, with --program)
@@ -277,24 +278,21 @@ fn cli(args: &[String]) -> Result<(), String> {
 			(_, None) => {
 				let counter = Counter::new()?;
 				let counts = measure(Path::new("."), &options, &counter, true)?;
-				print!("{}", fingerprint_line(&counts.fingerprint));
-				print!("{}", metrics::table(&counts));
-				print!("{}", caveats(&counts));
-				let pick = metrics::Pick::new(
-					counts.counts.keys().map(|name| (name.clone(), false)).collect(),
-					options.all_details,
-					false,
-				);
-				print!("{}", metrics::details(None, &counts.shown(), &BTreeMap::new(), &pick));
-				print!("{}", hot::table(&counts, options.all_details));
-				print!("{}", diagnose::table(&counts.findings(), options.all_details));
-				if let Some(out) = &options.out {
-					metrics::File::counts(&counts, &counter)?.write(out)?;
-					eprintln!("swole: wrote {}", out.display());
+				// The files hold every benchmark, stdout only the costliest.
+				let out = match &options.out {
+					Some(path) => Some((path, metrics::File::counts(&counts, &counter)?)),
+					None => None,
+				};
+				let report =
+					(options.report.as_ref()).map(|path| (path, metrics::report(&counts, None, &counter, None)));
+				print!("{}", standalone(counts, options.all_details));
+				if let Some((path, file)) = out {
+					file.write(path)?;
+					eprintln!("swole: wrote {}", path.display());
 				}
-				if let Some(report) = &options.report {
-					metrics::report(&counts, None, &counter, None).write(report)?;
-					eprintln!("swole: wrote {}", report.display());
+				if let Some((path, report)) = report {
+					report.write(path)?;
+					eprintln!("swole: wrote {}", path.display());
 				}
 				Ok(())
 			}
@@ -1038,6 +1036,55 @@ impl Counts {
 			.collect()
 	}
 
+	/// Keeps only the benchmarks `keep` names.
+	fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+		self.counts.retain(|name, _| keep(name));
+		self.spread.retain(|name, _| keep(name));
+		self.threaded.retain(|name| keep(name));
+		self.self_timed.retain(|name| keep(name));
+		self.details.retain(|name, _| keep(name));
+		self.functions.retain(|name, _| keep(name));
+		self.callers.retain(|name, _| keep(name));
+		self.sites.retain(|name, _| keep(name));
+		self.throughput.retain(|name, _| keep(name));
+		self.text.retain(|name, _| keep(name));
+		self.env.retain(|name, _| keep(name));
+		self.files.retain(|name, _| keep(name));
+	}
+
+	/// Keeps the `most` costliest benchmarks by estimated cycles, ties by instructions then name,
+	/// and returns how many it left out.
+	pub(crate) fn costliest(&mut self, most: usize) -> usize {
+		let cycles = |name: &str| {
+			self.details
+				.get(name)?
+				.iter()
+				.find(|measure| measure.name == callgrind::ESTIMATED)
+				.map(|measure| measure.value)
+		};
+		let mut ranked: Vec<(Option<f64>, u64, &str)> = self
+			.counts
+			.iter()
+			.map(|(name, &count)| (cycles(name), count, name.as_str()))
+			.collect();
+		// Costliest first: a benchmark without estimated cycles after every one with them.
+		ranked.sort_by(|a, b| {
+			let by_cycles = match (a.0, b.0) {
+				(Some(a), Some(b)) => b.total_cmp(&a),
+				(a, b) => b.is_some().cmp(&a.is_some()),
+			};
+			by_cycles.then(b.1.cmp(&a.1)).then(a.2.cmp(b.2))
+		});
+		let left_out = ranked.len().saturating_sub(most);
+		let kept: BTreeSet<String> = ranked
+			.into_iter()
+			.take(most)
+			.map(|(_, _, name)| name.to_owned())
+			.collect();
+		self.retain(|name| kept.contains(name));
+		left_out
+	}
+
 	/// Every measure of each counted benchmark, as a table shows them below the headline counts.
 	pub(crate) fn shown(&self) -> BTreeMap<String, Vec<Measure>> {
 		self.counts
@@ -1046,6 +1093,10 @@ impl Counts {
 			.collect()
 	}
 }
+
+/// How many benchmarks a standalone `sim` prints at most without `--all-details`, the costliest by
+/// estimated cycles, so a large suite's stdout stays a size an agent reads whole.
+pub(crate) const TRIAGED: usize = 50;
 
 /// How many times a benchmark beside which the process had another thread counts, or under sim,
 /// might have, since what the threads run while its call does depends on the scheduler: sim's
@@ -1148,6 +1199,35 @@ pub(crate) fn fingerprint_line(fingerprint: &str) -> String {
 
 pub(crate) fn indent(text: &str) -> String {
 	text.lines().map(|line| format!("swole: {line}\n")).collect()
+}
+
+/// A standalone run's stdout: its fingerprint, then the counts, measures, hot functions, and
+/// findings of each benchmark, or of the [`TRIAGED`] costliest unless `all`, with a line saying how
+/// many it left out.
+fn standalone(mut counts: Counts, all: bool) -> String {
+	let left_out = if all { 0 } else { counts.costliest(TRIAGED) };
+	let mut out = fingerprint_line(&counts.fingerprint);
+	out += &metrics::table(&counts);
+	if left_out > 0 {
+		let (left_out, are) = match left_out {
+			1 => ("1 more benchmark, cheaper".to_owned(), "is"),
+			n => (format!("{n} more benchmarks, each cheaper"), "are"),
+		};
+		out += &format!(
+			"\n{left_out} by estimated cycles than these {TRIAGED}, {are} left out of every table here: \
+			 --all-details prints them, and --report writes them.\n"
+		);
+	}
+	out += &caveats(&counts);
+	let pick = metrics::Pick::new(
+		counts.counts.keys().map(|name| (name.clone(), false)).collect(),
+		all,
+		false,
+	);
+	out += &metrics::details(None, &counts.shown(), &BTreeMap::new(), &pick);
+	out += &hot::table(&counts, all);
+	out += &diagnose::table(&counts.findings(), all);
+	out
 }
 
 /// Notes naming the benchmarks beside which other threads ran, or that time themselves, if any,
@@ -1737,18 +1817,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 				report(&absent)?;
 			}
 		}
-		counts.counts.retain(|name, _| wanted.contains(name));
-		counts.spread.retain(|name, _| wanted.contains(name));
-		counts.threaded.retain(|name| wanted.contains(name));
-		counts.self_timed.retain(|name| wanted.contains(name));
-		counts.details.retain(|name, _| wanted.contains(name));
-		counts.functions.retain(|name, _| wanted.contains(name));
-		counts.callers.retain(|name, _| wanted.contains(name));
-		counts.sites.retain(|name, _| wanted.contains(name));
-		counts.throughput.retain(|name, _| wanted.contains(name));
-		counts.text.retain(|name, _| wanted.contains(name));
-		counts.env.retain(|name, _| wanted.contains(name));
-		counts.files.retain(|name, _| wanted.contains(name));
+		counts.retain(|name| wanted.contains(name));
 	}
 	if strict && counts.counts.is_empty() {
 		return Err("no benchmark ran".to_owned());
