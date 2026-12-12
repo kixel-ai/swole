@@ -745,6 +745,7 @@ fn probe_with_env(
 		.arg("--target-dir")
 		.arg(root.join("target"));
 	let mut rest = args.iter();
+	let mut offline = false;
 	while let Some(arg) = rest.next() {
 		if arg == "--" {
 			break;
@@ -755,7 +756,17 @@ fn probe_with_env(
 			cargo.arg(arg).args(rest.next());
 		} else if arg.starts_with("--config=") || arg.starts_with("--target=") {
 			cargo.arg(arg);
+		} else if arg == "--offline" || arg == "--frozen" {
+			offline = true;
 		}
+	}
+	// The configuration still reads from `dir`, whose Git `[patch]` entries Cargo fetches even for
+	// a crate with no dependencies, so a build that must not touch the network keeps the probe's
+	// from it. `--frozen` and `--locked` are not forwarded: the probe's crate has no `Cargo.lock`
+	// for them to check, and Cargo refuses to create one under either, while the build itself
+	// still enforces them.
+	if offline {
+		cargo.arg("--offline");
 	}
 	let out = cargo
 		.current_dir(dir)
@@ -3313,6 +3324,72 @@ mod tests {
 		// And a target's rustflags are those Cargo gives it.
 		let found = probe(&fixture.dir(), &args(&["--target", &host]), &fixture.env(&[])).unwrap();
 		assert_eq!(found[0].flags, ["--cfg=m_build"]);
+	}
+
+	#[test]
+	fn probes_offline_when_the_build_is_offline_or_frozen() {
+		let fixture = Fixture::new(&[(
+			"ws/crate/.cargo/config.toml",
+			// A Git `[patch]`, which Cargo fetches whether or not anything depends on it.
+			"[patch.crates-io]\nswole-offline-dep = { git = \"file://REPO\" }\n",
+		)]);
+		let repo = fixture.root.join("repo");
+		let config = fixture.dir().join(".cargo/config.toml");
+		let text = std::fs::read_to_string(&config).unwrap();
+		std::fs::write(&config, text.replace("REPO", repo.to_str().unwrap())).unwrap();
+		std::fs::create_dir_all(repo.join("src")).unwrap();
+		std::fs::write(
+			repo.join("Cargo.toml"),
+			"[package]\nname = \"swole-offline-dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		)
+		.unwrap();
+		std::fs::write(repo.join("src/lib.rs"), "").unwrap();
+		for step in [
+			&["init", "-q"][..],
+			&["add", "."],
+			&[
+				"-c",
+				"user.name=swole",
+				"-c",
+				"user.email=swole@example.com",
+				"commit",
+				"-qm",
+				"dep",
+			],
+		] {
+			let status = Command::new("git").args(step).current_dir(&repo).status().unwrap();
+			assert!(status.success(), "git {step:?}");
+		}
+		let env = fixture.env(&[]);
+		// Online, once, to put the patch's repository in the Cargo home, then the network is gone.
+		let status = Command::new("cargo")
+			.arg("check")
+			.current_dir(fixture.dir())
+			.env_clear()
+			.envs(&env)
+			.status()
+			.unwrap();
+		assert!(status.success(), "cargo check");
+		std::fs::remove_dir_all(&repo).unwrap();
+		let lock = fixture.dir().join("Cargo.lock");
+		std::fs::remove_file(&lock).unwrap();
+
+		let probe = |flags: &[&str]| {
+			probe(
+				&fixture.dir(),
+				&flags.iter().map(|f| (*f).to_owned()).collect::<Vec<_>>(),
+				&env,
+			)
+		};
+		let err = probe(&[]).unwrap_err();
+		assert!(err.contains("swole-offline-dep") || err.contains("file://"), "{err}");
+		for flags in [&["--offline"][..], &["--frozen"], &["--locked", "--offline"]] {
+			probe(flags).unwrap_or_else(|err| panic!("{flags:?}: {err}"));
+		}
+		// Arguments after `--` are the benchmark's, not Cargo's.
+		probe(&["--", "--offline"]).unwrap_err();
+		// The probe's own crate has the lockfile, not the build's.
+		assert!(!lock.exists());
 	}
 
 	#[cfg(unix)]
