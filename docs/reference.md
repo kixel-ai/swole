@@ -48,7 +48,7 @@ Run `swole --help` for the installed runner's full command and option list; ever
 also takes `--help` or `-h`.
 
 ```text
-swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
+swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
 swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
 swole inspect [--native] <benchmark> [<base>] [-- <cargo bench args>]
 swole list [-- <cargo bench args>]   # each benchmark's name a line, as --benchmarks reads them, none run
@@ -204,8 +204,8 @@ A batch whose every test passed natively on Linux, in the sandbox, under the pre
 randomness, unshuffled and unwarped, with no runner and no `--cross` or `--no-cache`, is
 recorded with the workspace files its processes read, and replays while those files hold what
 they held, and `RUST_LOG` what it held, from any checkout of the workspace. `RUST_BACKTRACE`,
-which prints only on a failure, never misses. A batch is keyed by the test binary's [loaded ELF
-image](#reuse), its exact tests, and how it runs, and its inputs are named relative to the
+which prints only on a failure, never misses. A batch is keyed by the test binary's loaded ELF
+image, its exact tests, and how it runs, and its inputs are named relative to the
 workspace and the target directory, so another checkout of the same commit, at another path,
 finds the same passes; a binary that holds the checkout's path where it can read it at run
 time, as one built with `env!("CARGO_MANIFEST_DIR")`, replays only in that checkout, and the run
@@ -214,6 +214,15 @@ host's immutable system paths, enumerate a directory raw, or launch a program th
 follow fails, since the cache cannot key it. A cached build is recorded with the files and
 variables it read, so a run of the same request whose every package still reads the same and
 whose every batch replays skips Cargo too.
+
+The loaded ELF image's digest covers the ELF class, endianness, architecture, entry point, loader
+program headers, and `PT_LOAD` bytes, with the ELF header's section-table fields zeroed and
+`.note.gnu.build-id` excluded, so changes confined to non-loaded debug, symbol, or comment
+sections preserve the key. Content opens through `/proc/self/exe` and `/proc/thread-self/exe`
+track the executable of the process that made the call. A content open of the batch executable,
+including through its own path, records a `self:exe` dependency on that file's full contents. A
+batch with this dependency always misses pre-build replay. A link probe such as
+`std::env::current_exe()` adds no such dependency.
 
 The cache lives under `~/.cache/swole/test`, which keeps about 1 GiB, evicting the least
 recently used, and in mbx's remote cache when mbx's settings name one: `remote.url` (plain
@@ -431,8 +440,9 @@ of randomness, inside a measured call too, so every process Valgrind runs gets
 the preload's `getrandom` instead; a target that sets `OPENSSL_ia32cap` itself fails the run.
 
 A library the executable loads runs as installed, so one that holds any of those instructions
-fails the run, but for two kinds of `rdtsc` that move no count: anywhere in the dynamic loader
-the executable names, whose startup timer only `LD_DEBUG=statistics` prints, and in glibc's
+fails the run before any benchmark of its side runs, but for two kinds of `rdtsc` that move no count:
+anywhere in the dynamic loader the executable names, whose startup timer only
+`LD_DEBUG=statistics` prints, and in glibc's
 `libc.so.6` inside `pthread_mutex_lock` or `pthread_mutex_cond_lock`, which read it only to back
 off a lock another thread holds, or, in a stripped libc that names only what it exports, outside
 every exported function. Their `rdtscp`, `rdrand`, and `rdseed` fail it as any other library's
@@ -530,13 +540,16 @@ The path hash has four limits, each a read that can change a count while the has
 
 The preload records each path a process opens, stats, lists, or resolves (`open`, `openat`,
 `fopen`, `opendir`, `fdopendir`, `stat`, `lstat`, `fstat`, `fstatat`, `statx`, `readlink`,
-`readlinkat`, `access`, `faccessat`, and `realpath`, with their `64` and fortified forms), with
-the error it found, if any, and a link's target, relative to the directory swole runs in when
-under it; a process's look at itself, under
-`/proc/self`, is left out. A read inside a measured call costs instructions that move with the
-host: glibc's `getenv` scans the environment in order, so another variable before it moves the
-count, and a file's contents are the host's. So an exact count whose call reads a variable or a
-path fails the run, naming each read: read it in the benchmark's setup, which no count
+`readlinkat`, `access`, `faccessat`, and `realpath`, with their `64` and fortified forms), and
+`getcwd`, with the error it found, if any, and a link's target, relative to the directory swole
+runs in when under it; a process's look at itself, under
+`/proc/self`, is left out. It also marks, once per kind and without a path or result, that the
+benchmark tried to start a process or socket (`fork`, `posix_spawn`, `system`, `popen`, and
+`socket`), which enters no hash; a child that loads
+the preload traces its own reads. A read inside a measured call costs instructions that move with
+the host: glibc's `getenv` scans the environment in order, so another variable before it moves
+the count, and a file's contents are the host's. So an exact count whose call reads a variable, a
+path, or the working directory fails the run, naming each read: read it in the benchmark's setup, which no count
 includes. Every such failure, and an untrusted allocation pass, is found from the first round, so
 the run fails before it counts any sampled benchmark again. A count's call follows one the harness does not count, so a
 read a library makes once a process, as aws-lc's first draw of randomness stats
@@ -628,86 +641,6 @@ same features share a fingerprint when the other inputs match.
 
 The flake pins Valgrind: a nixpkgs bump that moves it fails evaluation until `flake.nix`'s
 version moves too, since a new Valgrind can count differently and starts new series.
-
-## Reuse
-
-`sim` keeps each benchmark's result under `~/.cache/swole/results`, one record per
-benchmark and checkout, and reuse it on the next run, measuring nothing, when everything the
-result depended on is as it was; the run says `reused N of M` and, for the rest, how many
-each reason holds back: `no kept result`, or the first input that differs, such as `executable
-changed` or `the variable X changed`. A result depends on:
-
-- swole itself and `sim`'s [fingerprint](#fingerprints), Valgrind's launcher, `callgrind`
-  tool and preload, and how many CPUs it may use (one);
-- the benchmark's executable, and the contents of every library the dynamic loader lists for it;
-- its launch: arguments, working directory, and the variables swole's harness and Cargo set, which [what a benchmark reads](#what-a-benchmark-reads) leaves out of its trace;
-- everything its processes read in setup during the counting and allocation passes, traced as
-  that section says and observed again: each variable's value, a file's contents, a directory's
-  members, a path's metadata, a link's target, a path that was missing, and the success or error
-  of each replayed `access` or `faccessat` permission check. Setup calls to `getcwd`, permission
-  checks on open descriptors, and empty-path stats on the process's current directory trigger a
-  fresh measurement.
-
-Regular file and symlink stats compare their metadata except access time, including the inode,
-link count, and change time. Legacy directory and device stats compare identity and permissions,
-including the device number. Directory and device `statx` calls also compare the requested
-non-atime fields and their availability, including mount IDs. A permission-only query can still
-reuse a count after unrelated directory writes or terminal I/O.
-
-Successful opens and descriptor stats must still match the path, device, inode, and mount of the
-benchmark's descriptor. Unique mount IDs require Linux 6.8 or newer and scope reuse to the
-current boot. Rust's CPU quota probe can reuse counts across scopes with matching quota bytes and
-file size, which Rust uses to reserve its read buffer.
-Before keeping a count, swole also checks that pathname stats replay the metadata returned to
-setup. If the cache-only trace fills or the evidence cannot be verified, swole measures fresh and
-keeps the full measurement trace.
-
-What swole cannot observe again is never kept: a path opened for writing, the contents of a device
-or another special file, a path the trace could not resolve, a read by a call it does not know,
-an input written as the run began, a setup that started a process or opened a socket (the
-preload records `fork`, `posix_spawn`, `system`, `popen`, and `socket`, so a child that loads no
-preload counts too). A benchmark beside which other threads ran is sampled fresh on every run.
-A measured host read, including `getcwd`, fails an exact pass and prevents reuse of a sampled result. An executable
-or startup library linked against `environ` measures fresh, including benchmarks that use
-`std::env::vars_os()`. Libraries loaded later with `dlopen`, `vfork`, `clone`, and raw
-system calls are outside the input trace.
-
-With an mbx-cache remote configured, `sim` can reuse exact results across checkouts before
-building. The shared cache verifies the build and listing inputs, guest libraries, setup fixture contents,
-and missing paths. Cargo's and rustc's own inputs (manifests, the lockfile, sources, and the
-directories Cargo lists) are verified by contents and a file's executable bit alone, as Git
-tracks them, so checkouts written under different umasks share a hit; what a build script
-reruns on keeps every permission bit, since a script can read them.
-Unverified linker arguments or native library search paths require a build.
-A run that needs to build can still replay individual exact results against the executables Cargo produced.
-Directory listings and metadata lookups stay local unless swole can prove the caller consumes only
-portable data, as with the sizing stat in Rust's `std::fs::read`.
-Runners using the same 32-byte key file at `SWOLE_SIM_ENV_KEY_FILE` can also share results
-that depend on named environment variables. The remote receives keyed digests for those inputs.
-This host's copy, under `~/.cache/swole/sim-cache` (and `swole test`'s under `~/.cache/swole/test`),
-keeps its files to about 1 GiB each, evicting the least recently used results once over it (files from the last 10 minutes stay); the remote is never pruned.
-`swole test` keys each native Linux batch on the test binary's loaded ELF image. The digest
-covers the ELF class, endianness, architecture, entry point, loader program headers, and
-`PT_LOAD` bytes, with the ELF header's section-table fields zeroed and `.note.gnu.build-id`
-excluded. Changes confined to non-loaded debug, symbol, or comment sections preserve this key.
-Content opens through `/proc/self/exe` and `/proc/thread-self/exe` track the executable of the
-process that made the call. A content open of the batch executable, including through its own
-path, records a `self:exe` dependency on that file's full contents. A batch with this dependency
-always misses pre-build replay. A link probe such as `std::env::current_exe()` adds no such
-dependency.
-
-`--no-cache` reads and writes no
-result and never relaxes a check: `sim` still fails a measured read. `bench` never reuses a
-result, and rejects the flag. A record is replaced by the benchmark's next result, so the
-cache holds at most one per benchmark and checkout, and a [compare](#compare) one per side;
-delete `~/.cache/swole/results` to clear it. When one side of a compare has no record that
-holds, it checks the other side's, so a benchmark whose inputs are the same on both sides counts
-under Valgrind once. Each side stays warm while its observations still match. A checkout that
-replaces an input can change its inode or metadata even when the bytes match that side's
-record, so swole measures the benchmark fresh. The reason a side with no record of its own
-measures fresh is then the other side's, `since the other side counted`. A
-change the trace misses (a `dlopen`ed library, a walk of `environ`) then shows as no change even
-on a first compare, so pass `--no-cache` for one.
 
 ## Compare
 
@@ -812,7 +745,7 @@ test sandbox through the executable batches run through, whose confinement decid
 
 | check | for | probes |
 | --- | --- | --- |
-| `bench_counters` | `bench` | the counters `bench` opens, on its own PMU |
+| `bench_counters` | `bench` | the counters `bench` opens, on its own PMU; `unsupported`, with nothing to grant, off x86_64 Linux |
 | `sampling` | `inspect --native` | `cycles:pp`, for [native inspection](#inspect); a refusal on a host that already grants perf access, as a container's seccomp gives, is `indeterminate` |
 | `valgrind` | `sim`, `inspect` | Valgrind's version |
 | `valgrind_cpu_features` | `sim` | the [CPU features Valgrind hides](#cpu-features-valgrind-hides) |
@@ -1133,10 +1066,7 @@ does, each where the run took what it divides, into the details table and `--rep
   measures both, sampled between the least
   and most one sample was, since the scheduler moves it. Under one, the process was off the CPU,
   as on a lock or I/O, or when the host ran something else; over one, it ran threads in parallel,
-  any of the process's beside the benchmark's own included;
-- under `bench`, an `estimated clock:u` in GHz, the counted cycles over the timed process's user
-  time, which also holds what a sample ran between calls. The estimate requires the user-time
-  range to stay above zero.
+  any of the process's beside the benchmark's own included.
 
 A ratio of a sampled measure is sampled, its spread the widest its inputs' allow. A percentage's
 change shows in points (`pp`).
@@ -1181,7 +1111,7 @@ is past: its least above a threshold, its most below one.
 
 `sim` counts one call after one warm-up, whose cold caches and predictors put a short
 call past every MPKI threshold, so there an MPKI or branch miss rate flags only once the call took
-10,000 misses or more in every sample, and a low IPC only once it ran 10,000,000 instructions. A fault's count
+10,000 misses or more in every sample. A fault's count
 covers a sample's setup beside its calls, so its finding names either, and `bench` reports each
 fault count with the least and most a sample took a call. A call's `retained_bytes` flags nothing: the harness drops a returned value
 after the call, and a dropped input frees memory, so only growth across calls would show a leak.

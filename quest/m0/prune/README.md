@@ -1,4 +1,4 @@
-# Prune unused and over-engineered features
+# [S] Prune unused and over-engineered features
 
 ## Goal
 

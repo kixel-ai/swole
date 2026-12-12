@@ -185,14 +185,14 @@ pub(crate) fn prepare(command: &Command) -> Result<Arc<Patch>, String> {
 /// Fails unless each site in a library `program` loads is one swole knows leaves a count as it
 /// was: a copy of a system library would move `/proc/self/maps` and the libc the fingerprint names.
 fn libraries(program: &Path, cwd: &Path, env: &BTreeMap<OsString, OsString>) -> Result<(), String> {
-	let Some(loader) = crate::reuse::glibc_loader(program)? else {
+	let Some(loader) = crate::fingerprint::glibc_loader(program)? else {
 		return Ok(());
 	};
 	let loader = std::fs::canonicalize(&loader).map_err(|e| format!("cannot resolve {loader}: {e}"))?;
-	let mut list = crate::reuse::library_command(program, cwd, env);
+	let mut list = crate::fingerprint::library_command(program, cwd, env);
 	list.env_remove("LD_PRELOAD").env("LD_TRACE_LOADED_OBJECTS", "1");
 	let mut refused = Vec::new();
-	for path in crate::reuse::library_paths(&mut list, cwd)?
+	for path in crate::fingerprint::library_paths(&mut list, cwd)?
 		.into_iter()
 		.collect::<BTreeSet<_>>()
 	{

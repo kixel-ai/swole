@@ -179,7 +179,7 @@ pub fn doctor(args: &[String]) -> Result<(), String> {
 	};
 	let bench = perf::Host::probe()?;
 	let exe = Executable::current(bench.perfmon)?;
-	let mut checks = vec![bench_counters(&bench, &exe)];
+	let mut checks = vec![bench_counters(&bench, &exe, perf::COUNTS)];
 	checks.push(sampling(&bench, &exe, crate::inspect::native::probe()));
 	checks.extend(valgrind(LINUX));
 	checks.push(stack());
@@ -202,7 +202,7 @@ pub fn counted(counter: &crate::Counter) -> Vec<Check> {
 /// The checks of a `bench` run, from what it probed: its counters.
 pub fn timed(host: &perf::Host) -> Result<Vec<Check>, String> {
 	let exe = Executable::current(host.perfmon)?;
-	Ok(vec![bench_counters(host, &exe)])
+	Ok(vec![bench_counters(host, &exe, perf::COUNTS)])
 }
 
 /// The `hint:` line a run prints when the host could grant any of `checks` it lacks, naming each:
@@ -307,8 +307,9 @@ fn privilege(host: &perf::Host, exe: &Executable, level: i32) -> Vec<String> {
 	[exe.grant(), vec![paranoid(level)]].concat()
 }
 
-/// `bench`'s counters of user space, which need `kernel.perf_event_paranoid` at most 2.
-fn bench_counters(host: &perf::Host, exe: &Executable) -> Check {
+/// `bench`'s counters of user space, which need `kernel.perf_event_paranoid` at most 2 on a target
+/// that `counts` them at all.
+fn bench_counters(host: &perf::Host, exe: &Executable, counts: bool) -> Check {
 	let check = Check::new(
 		"bench_counters",
 		&["bench"],
@@ -321,8 +322,9 @@ fn bench_counters(host: &perf::Host, exe: &Executable) -> Check {
 		}
 		Err(why) => format!("no perf counters, since {why}"),
 	};
-	// Above 2 the kernel refuses every counter; otherwise the PMU or the kernel lacks them.
-	if host.paranoid.is_some_and(|paranoid| paranoid > 2) && !host.perfmon {
+	// Above 2 the kernel refuses every counter; otherwise the target, the PMU, or the kernel lacks
+	// them, which no privilege grants.
+	if counts && host.paranoid.is_some_and(|paranoid| paranoid > 2) && !host.perfmon {
 		check.found(State::Denied, why).fix(privilege(host, exe, 2))
 	} else {
 		check.found(State::Unsupported, why)
@@ -630,7 +632,7 @@ mod tests {
 	fn a_paranoid_kernel_denies_every_counter_and_says_how_to_grant_each() {
 		let host3 = host(Some(3), false, "above 2");
 		let swole = exe("/usr/bin/swole");
-		let counted = bench_counters(&host3, &swole);
+		let counted = bench_counters(&host3, &swole, true);
 		let sampled = sampling(&host3, &swole, Err(perf::Unsampled::Denied("denied".to_owned())));
 		// Each needs its own level: user space's counters 2, sampling whole CPUs 0.
 		for (check, level) in [(&counted, 2), (&sampled, 0)] {
@@ -645,13 +647,17 @@ mod tests {
 		// With the capability, or no perf events at all, no setting grants them.
 		for host in [host(Some(3), true, "no PMU"), host(None, false, "no perf events")] {
 			for check in [
-				bench_counters(&host, &swole),
+				bench_counters(&host, &swole, true),
 				sampling(&host, &swole, Err(perf::Unsampled::Unsupported("no PMU".to_owned()))),
 			] {
 				assert_eq!(check.state, State::Unsupported, "{check:?}");
 				assert!(check.fix.is_empty(), "{check:?}");
 			}
 		}
+		// A target swole counts nothing on, as aarch64 Linux, is unsupported however paranoid.
+		let elsewhere = bench_counters(&host3, &swole, false);
+		assert_eq!(elsewhere.state, State::Unsupported, "{elsewhere:?}");
+		assert!(elsewhere.fix.is_empty(), "{elsewhere:?}");
 	}
 
 	// A host that already grants sampling, yet refuses it, as a default Podman container's seccomp
@@ -721,7 +727,7 @@ mod tests {
 		// Nothing a host grants changes what Valgrind hides, so no hint.
 		assert_eq!(hint(&checks), None);
 		// Denied by `perf_event_paranoid`.
-		let counted = bench_counters(&host(Some(3), false, "above 2"), &exe("/usr/bin/swole"));
+		let counted = bench_counters(&host(Some(3), false, "above 2"), &exe("/usr/bin/swole"), true);
 		let hint = hint(&[checks[1].clone(), counted]).unwrap();
 		assert!(hint.starts_with("hint: "), "{hint}");
 		assert!(hint.contains("(bench_counters denied)"), "{hint}");

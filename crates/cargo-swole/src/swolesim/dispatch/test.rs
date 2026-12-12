@@ -266,3 +266,37 @@ fn process_signal_wakes_an_unmasked_peer() {
 	assert_eq!(received, signal::WAKE);
 	assert_eq!(signal::restarts(&mut d, &mut peer), Some(false));
 }
+
+#[test]
+#[should_panic(expected = "hooked Malloc")]
+fn writing_code_beside_a_hook_fails() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let page = memmap2::MmapMut::map_anon(mem::PAGE as usize).unwrap();
+	let at = page.as_ptr() as u64;
+	let rwx = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+	d.mem.insert(at, at + mem::PAGE, rwx, None);
+	d.heap.hooks.insert(at + 16, crate::swolesim::heap::Fn::Malloc);
+	d.mem.code_pages.insert(at);
+	d.output(at + 64, 8);
+}
+
+#[test]
+fn growing_the_heap_keeps_a_reprotected_top() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let heap = memmap2::MmapMut::map_anon(2 * mem::PAGE as usize).unwrap();
+	let start = heap.as_ptr() as u64;
+	// SAFETY: the second page of this test's own mapping, which brk maps again.
+	unsafe { libc::munmap((start + mem::PAGE) as *mut _, mem::PAGE as usize) };
+	let rwx = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+	d.mem.brk_start = start;
+	d.mem.brk = start + mem::PAGE;
+	d.mem.insert(start, start + mem::PAGE, rwx, None);
+	assert_eq!(brk(&mut d, start + 2 * mem::PAGE), (start + 2 * mem::PAGE) as i64);
+	assert_eq!(d.mem.find(start).unwrap().1.prot, rwx);
+	assert_eq!(
+		d.mem.find(start + mem::PAGE).unwrap().1.prot,
+		libc::PROT_READ | libc::PROT_WRITE
+	);
+}

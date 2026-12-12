@@ -215,12 +215,16 @@ What the prototype leaves out, each failing loud today unless noted.
   `swole inspect`. Tests check against Callgrind, on swole's fixtures: allocation sites, the call
   counts of the benchmark's own hot functions' callers, and each line's and instruction's count.
   Inclusive costs into glibc still differ wherever the two count glibc's own instructions apart.
-- **Self-modifying and JIT code.** Write-then-protect (W^X) JIT code runs: guest pages never
-  execute natively, and `mprotect`, `munmap` and `madvise(MADV_DONTNEED)` of executable memory drop
-  the translations made from it. Memory both writable and executable fails the run, since a write
-  to it would not reach its translations; trapping those writes is
-  [a follow-up](/quest/m1/swole-sim/smc.md). It does not block cutover: Rust benchmarks rarely
-  JIT, and cutover's full parity on `swole`, `moq` and `rind` fails on any that need it.
+- **Self-modifying and JIT code.** Guest pages never execute natively, and `mprotect`, `munmap`
+  and `madvise(MADV_DONTNEED)` of executable memory drop the translations made from it, so
+  write-then-protect (W^X) JIT code runs. Memory both writable and executable (self-modifying code
+  and RWX JIT pages) is read-only on the host while a translation made from it lives: a guest
+  store there traps, the page turns writable, the store's block runs to its end, and the next
+  block entry drops every translation and retranslates. Code on such pages translates as
+  one-instruction blocks, so a store rewriting the code after it ends its own block first. A
+  syscall writing a guest buffer there, or a signal frame, drops the translations first, as the
+  kernel would otherwise fail it with `EFAULT`. Such a drop fails the run when a dropped page
+  holds a hooked allocator or environment entry point, whose hook retranslation would lose.
 - **Pass-through syscalls** (`uname`, file reads) and the libraries the guest loads stay
   host-dependent, as under Valgrind, so they must stay in the fingerprint or be pinned.
 - **Guest CPUID cache leaves** (closed): `0x2`, `0x4`, `0x8000_0005`, `0x8000_0006` and
@@ -275,8 +279,8 @@ only `sim` promises.
 What makes `sim` slow is fixed cost per process: Valgrind's start-up (76 ms for `/bin/true`)
 plus the target's own start-up at Valgrind's core speed, paid once for each benchmark. A faster
 simulator does not remove that, but not running Valgrind does:
-[local and cross-host reuse](/docs/reference.md#reuse)
-of exact results skip it for every unchanged benchmark. The CodSpeed targets measured here also
+[local](https://github.com/kixel-ai/swole/pull/65) and
+[cross-host](https://github.com/kixel-ai/swole/pull/206) reuse of exact results skipped it for every unchanged benchmark. The CodSpeed targets measured here also
 took the median of 5 runs each, which a harness benchmark that runs alone does not.
 
 ### Setup

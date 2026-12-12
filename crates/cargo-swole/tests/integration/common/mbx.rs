@@ -19,14 +19,6 @@ pub struct State {
 }
 
 impl State {
-	/// Whether any uploaded blob contains the supplied bytes.
-	#[allow(dead_code, reason = "only the sim cache fixture verifies secret-bearing inputs")]
-	pub fn contains(&self, bytes: &[u8]) -> bool {
-		self.blobs
-			.values()
-			.any(|blob| memchr::memmem::find(blob, bytes).is_some())
-	}
-
 	/// How many results it holds for `task`'s actions, whose descriptor blob each names it.
 	pub fn results(&self, task: &str) -> usize {
 		self.results

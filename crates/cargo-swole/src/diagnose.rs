@@ -85,10 +85,9 @@ const SIMULATED: [(&[&str], &str); 4] = [
 
 /// The ratios that derive from a benchmark's `measures`, each where the run took what it divides:
 /// misses per thousand instructions and the branch miss rate, natively in user space or as
-/// Callgrind simulates them; and when `timed`, as `bench` is, the clock its cycles over its user
-/// time estimate. A ratio of a sampled measure is sampled, its spread the widest its inputs'
-/// allow.
-pub fn derive(measures: &[Measure], timed: bool) -> Vec<Measure> {
+/// Callgrind simulates them. A ratio of a sampled measure is sampled, its spread the widest its
+/// inputs' allow.
+pub fn derive(measures: &[Measure]) -> Vec<Measure> {
 	let mut out = Vec::new();
 	let mut per_thousand = |misses: Option<Span>, instructions: Option<Span>, name: &str| {
 		if let Some(mpki) = misses.zip(instructions).and_then(|(m, i)| m.over(i, 1000.0)) {
@@ -116,16 +115,6 @@ pub fn derive(measures: &[Measure], timed: bool) -> Vec<Measure> {
 		sum(measures, &["conditional branches", "indirect branches"]),
 		"branch miss rate",
 	));
-	// User time is the only clock: it covers what a sample ran between calls, and the timed process
-	// rather than the counted one, so it only estimates.
-	if timed {
-		out.extend(
-			find(measures, "cycles:u")
-				.zip(find(measures, "user time"))
-				.and_then(|(cycles, user)| cycles.over(user, 1.0))
-				.map(|clock| clock.measure("estimated clock:u", "GHz")),
-		);
-	}
 	out
 }
 
@@ -355,9 +344,6 @@ mod flag {
 	/// a short call's first touches alone put it past every MPKI threshold. Ten thousand last-level
 	/// misses are some 640 KiB the call brings in, worth a look however cold.
 	pub const COLD_MISSES: f64 = 10_000.0;
-	/// The fewest instructions a single counted call must run for its IPC to flag: a cold call's
-	/// first touches cost some million cycles, which ten million instructions outweigh.
-	pub const COLD_INSTRUCTIONS: f64 = 10_000_000.0;
 	/// The share of a benchmark's first-level instruction misses one function must hold to name it.
 	pub const HOT_CODE: f64 = 0.5;
 	/// The impact of a finding with no threshold to be past: a fault that reads the disk.
@@ -446,23 +432,17 @@ pub struct Single<'a> {
 }
 
 /// The first of `names` among `single`'s measures, in misses per thousand instructions, that a
-/// counted call took enough misses for, or any of them over many warm calls.
+/// counted call took enough simulated misses for, or any of them over many warm calls.
 fn mpki<'a>(single: &Single<'a>, names: &[&str]) -> Option<&'a Measure> {
 	let measure = named(single.measures, names)?;
 	if !single.cold {
 		return Some(measure);
 	}
 	// The misses the ratio divides, the least a sample took: each event's least, summed.
-	let native = NATIVE
+	SIMULATED
 		.iter()
 		.find(|(_, name)| *name == measure.name)
-		.and_then(|(event, _)| find(single.measures, event));
-	let simulated = SIMULATED
-		.iter()
-		.find(|(_, name)| *name == measure.name)
-		.and_then(|(events, _)| sum(single.measures, events));
-	native
-		.or(simulated)
+		.and_then(|(events, _)| sum(single.measures, events))
 		.is_some_and(|misses| misses.least >= flag::COLD_MISSES)
 		.then_some(measure)
 }
@@ -633,12 +613,7 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 	out.extend(flagged("off-cpu", busy, &|shown| {
 		format!("it waits off the CPU ({shown}): find what it blocks on")
 	}));
-	// A cold call stalls on its first touches, which only a long one outweighs.
-	let warm = !single.cold
-		|| named(measures, &[&at("instructions"), "instructions"]).is_some_and(|i| i.value >= flag::COLD_INSTRUCTIONS);
-	let ipc = named(measures, &[&at("IPC")])
-		.filter(|_| warm)
-		.and_then(|ipc| past(ipc, flag::IPC, false));
+	let ipc = named(measures, &[&at("IPC")]).and_then(|ipc| past(ipc, flag::IPC, false));
 	out.extend(flagged("low-ipc", ipc, &|shown| {
 		format!("the core stalls more than it retires ({shown})")
 	}));
@@ -715,30 +690,18 @@ mod tests {
 			Measure::new("cache-misses:u", 3.0, "events"),
 			Measure::new("branches:u", 400.0, "events"),
 			Measure::new("branch-misses:u", 8.0, "events"),
-			Measure::new("cycles:u", 1000.0, "events"),
-			Measure::new("user time", 250.0, "ns"),
-			Measure::new("system time", 750.0, "ns"),
 			// A count per byte divides nothing.
 			Measure::new("instructions:u/byte", 1.0, "events/byte"),
 		];
-		let derived = derive(&measures, true);
+		let derived = derive(&measures);
 		let value = |name: &str| get(&derived, name).value;
 		assert_eq!(value("cache MPKI:u"), 1.5);
 		assert_eq!(value("branch MPKI:u"), 4.0);
 		assert_eq!(value("branch miss rate:u"), 2.0);
-		assert_eq!(value("estimated clock:u"), 4.0);
-		assert_eq!(get(&derived, "estimated clock:u").unit, "GHz");
+		assert_eq!(derived.len(), 3);
 		assert!(derived.iter().all(|measure| measure.spread.is_none()));
-		// A count has no time to estimate a clock from.
-		assert!(derive(&measures, false).iter().all(|m| m.name != "estimated clock:u"));
-		// User time that spans zero may be none at all, so no clock is estimated over it.
-		let sub_tick = [
-			Measure::new("cycles:u", 1000.0, "events"),
-			sampled("user time", 100.0, (0.0, 250.0), "ns"),
-		];
-		assert!(derive(&sub_tick, true).iter().all(|m| m.name != "estimated clock:u"));
 		// Nothing to divide by, nothing derived.
-		assert!(derive(&[Measure::new("instructions:u", 0.0, "events")], true).is_empty());
+		assert!(derive(&[Measure::new("instructions:u", 0.0, "events")]).is_empty());
 	}
 
 	#[test]
@@ -756,7 +719,7 @@ mod tests {
 			Measure::new("indirect branches", 100.0, "events"),
 			Measure::new("indirect mispredicts", 1.0, "events"),
 		];
-		let derived = derive(&measures, false);
+		let derived = derive(&measures);
 		let value = |name: &str| get(&derived, name).value;
 		assert_eq!(value("L1i MPKI"), 0.1);
 		assert_eq!(value("L1d MPKI"), 3.0);
@@ -772,7 +735,7 @@ mod tests {
 			sampled("instructions:u", 1000.0, (900.0, 1100.0), "events"),
 			Measure::new("cache-misses:u", 10.0, "events"),
 		];
-		let derived = derive(&measures, false);
+		let derived = derive(&measures);
 		let mpki = get(&derived, "cache MPKI:u");
 		assert_eq!(mpki.value, 10.0);
 		let (least, most) = mpki.spread.unwrap();
@@ -782,13 +745,10 @@ mod tests {
 		);
 		// A sampled denominator that may be zero bounds nothing.
 		assert!(
-			derive(
-				&[
-					sampled("instructions:u", 10.0, (0.0, 20.0), "events"),
-					Measure::new("cache-misses:u", 1.0, "events"),
-				],
-				false
-			)
+			derive(&[
+				sampled("instructions:u", 10.0, (0.0, 20.0), "events"),
+				Measure::new("cache-misses:u", 1.0, "events"),
+			])
 			.is_empty()
 		);
 	}
@@ -886,13 +846,6 @@ mod tests {
 	}
 
 	#[test]
-	fn an_estimated_clock_alone_names_no_throttle() {
-		let base = [Measure::new("estimated clock:u", 4.0, "GHz")];
-		let head = [Measure::new("estimated clock:u", 3.0, "GHz")];
-		assert_eq!(cause(&base, &head, Some(0.2)), None);
-	}
-
-	#[test]
 	fn cpus_busy_spans_its_samples() {
 		let busy = busy([(900, 1000), (500, 1000), (0, 0)]).unwrap();
 		assert_eq!(busy.value, 0.7);
@@ -985,22 +938,6 @@ mod tests {
 		assert!(cold(&call(12_000.0, 8_000.0)).is_empty());
 		// Without the misses the ratio divides, a cold call flags none.
 		assert!(cold(&short[..3]).is_empty());
-		// A native ratio's own event.
-		let native = [
-			Measure::new("cache MPKI:u", 5.0, "MPKI"),
-			Measure::new("cache-misses:u", 20_000.0, "events"),
-		];
-		assert_eq!(cold(&native), ["cache-misses"]);
-		assert!(cold(&native[..1]).is_empty());
-		// Nor a low IPC, which a short cold call's first touches give it.
-		let stalled = |instructions: f64| {
-			vec![
-				Measure::new("instructions:u", instructions, "events"),
-				Measure::new("IPC:u", 0.5, "instructions/cycle"),
-			]
-		};
-		assert!(cold(&stalled(1_000_000.0)).is_empty());
-		assert_eq!(cold(&stalled(20_000_000.0)), ["low-ipc"]);
 	}
 
 	#[test]

@@ -637,8 +637,11 @@ impl Jit {
 	}
 
 	/// Translates the block at `rip`, which `key` names, into the `mode` cache, returning its
-	/// code address.
-	pub fn translate(&mut self, key: u64, rip: u64, mode: usize, bytes: &[u8]) -> u64 {
+	/// code address and the guest address past its last instruction. An instruction reaching
+	/// `writable` on, memory the guest can write, ends the block before it, or after it when it
+	/// comes first: a store there then ends its block with the block's trace whole, before any
+	/// instruction translated from what it rewrote runs.
+	pub fn translate(&mut self, key: u64, rip: u64, mode: usize, bytes: &[u8], writable: Option<u64>) -> (u64, u64) {
 		self.translated += 1;
 		let mut decoder = Decoder::with_ip(64, bytes, rip, DecoderOptions::NONE);
 		let mut instrs: Vec<Instruction> = Vec::new();
@@ -682,13 +685,14 @@ impl Jit {
 			}
 			let plan = plan(&i, info);
 			let needed: u64 = plan.iter().map(|p| p.kind.entries() as u64).sum();
-			if !instrs.is_empty() && (instrs.len() >= MAX_INSTRS || entries + needed > MAX_ENTRIES) {
+			let rewritable = writable.is_some_and(|at| i.next_ip() > at);
+			if !instrs.is_empty() && (instrs.len() >= MAX_INSTRS || entries + needed > MAX_ENTRIES || rewritable) {
 				break;
 			}
 			entries += needed;
 			instrs.push(i);
 			plans.push(plan);
-			if ends_block(&i) {
+			if ends_block(&i) || rewritable {
 				break;
 			}
 		}
@@ -777,7 +781,7 @@ impl Jit {
 		}
 		let first = self.infos[block as usize].first_event;
 		self.infos[block as usize].events = (self.events.len() - first as usize - 1) as u32;
-		Self::commit(&mut self.caches[mode], e)
+		(Self::commit(&mut self.caches[mode], e), last_i.next_ip())
 	}
 
 	/// A block that only exits to the dispatcher to run `f`'s hook, then continues at the body.
