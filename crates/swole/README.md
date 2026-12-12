@@ -233,12 +233,9 @@ setup instead.
 
 Run by swole, it prints `swole threaded <name>` for a case beside which the process had another
 thread: one there when its call started or ended, or, under swole's preload or its macOS
-interposer, one its call started. On Windows, where the loader adds idle workers of its own under
-load, it names a case only when another thread ran inside its sample or call: one whose cycles grew,
-or that started or ended, as the harness's TLS callback is told (a heap pass, whose allocation
-library counts every thread's, also names one there idle). Windows leaves coverage unknown when it
-names no thread, because a thread created to skip those notifications goes unseen however long it
-lives. With the thread-start interposer a case it names no thread for ran alone, so swole counts a case
+interposer, one its call started. On Windows it names a case beside which the process had a thread
+it did not start with, when a timed sample started or ended, and leaves coverage unknown when it
+names none, since a thread started and joined within a sample, which spans many calls, goes unseen. With the thread-start interposer a case it names no thread for ran alone, so swole counts a case
 again under Valgrind only when it names one, or when the program is a `--program`, whose threads
 swole cannot see.
 
@@ -268,19 +265,7 @@ calls it that many times, counting a deterministic stratified subset of up to 64
 counts cover, or a benchmark that times itself once, for that many iterations. See the
 [reference](https://github.com/kixel-ai/swole/blob/main/docs/reference.md#quick).
 
-On Windows, `SWOLE_COUNTERS` has the harness read no counter: swole's elevated ETW session
-counts every thread of the process at each context switch. The harness marks each counted call's
-edges, a wait on a half-millisecond timer before the call and after it, so its thread switches out
-and back in, and reads the performance counter, the clock ETW stamps its events with, before and
-after each wait. It prints `swole windows-told <thread> <told> <ids>... <reads>... <name>` in
-place of `swole counted`: the ID of the thread that called the benchmark; how many threads its TLS
-callback was told started, or `18446744073709551615` once too many did to keep, then their IDs;
-then each counted call's four reads, from which swole sums the call's count. Only a told thread
-running inside a call marks it threaded. A harness of 0.1.3 or older prints
-`swole windows <thread> <reads>... <name>` instead, for which every thread counts.
-
-With `SWOLE_HEAP=1`, under the allocation interposer swole preloads (or on macOS, inserts, and on
-Windows, injects), it
+With `SWOLE_HEAP=1`, under the allocation interposer swole preloads (or on macOS, inserts), it
 first allocates once through the program's global allocator to see that the interposer counts
 it, then sets the case up and calls it twice, the interposer counting only from just before the
 second call to just after it, and prints `swole allocs <allocations> <bytes> <peak bytes> <name>`

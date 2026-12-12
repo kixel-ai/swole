@@ -18,8 +18,6 @@ mod compare;
 mod cores;
 mod diagnose;
 mod doctor;
-#[cfg(any(windows, test))]
-mod etw;
 /// No host but Linux holds the bench lock or pins a CPU.
 #[cfg(not(target_os = "linux"))]
 mod cores {
@@ -50,8 +48,6 @@ mod cores {
 mod fingerprint;
 mod heap;
 mod hot;
-#[cfg(windows)]
-mod inject;
 mod inputs;
 mod inspect;
 #[cfg(unix)]
@@ -216,11 +212,6 @@ pub fn main() -> ExitCode {
 				ExitCode::FAILURE
 			}
 		};
-	}
-	// An elevated swole runs nothing itself: it serves its own unelevated run's ETW sessions.
-	#[cfg(windows)]
-	if let Some(code) = etw::broker::enter() {
-		return code;
 	}
 	match perf::drop_ambient().and_then(|()| cli(&args)) {
 		Ok(()) => ExitCode::SUCCESS,
