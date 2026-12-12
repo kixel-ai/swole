@@ -101,9 +101,13 @@ pub(crate) const INSPECT_WALL: Duration = Duration::from_secs(10);
 /// when given.
 pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	// Probed before anything builds, so the run says first what it can measure.
-	let mut native = Native::probe(Mode::Bench)?;
-	eprint!("{}", crate::indent(&native.host.describe()));
-	if let Err(why) = &native.host.perf {
+	let mut native = Native::probe()?;
+	if cfg!(target_os = "linux") {
+		eprint!("{}", crate::indent(&native.host.describe()));
+	}
+	if cfg!(target_os = "linux")
+		&& let Err(why) = &native.host.perf
+	{
 		eprintln!("swole: no perf counters, since {why}: timing by wall clock, with rusage");
 	}
 	// Each timed process's arguments and environment are padded, which the stack limit must hold.
@@ -523,7 +527,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
 	let [base_native, head_native] = rustflags.each_ref().map(|flags| native.with_rustflags(flags));
 	let [base_host, head_host] = [&base_native, &head_native].map(Native::label);
-	eprintln!("swole: fingerprint {head_host}");
+	print!("{}", crate::fingerprint_line(&head_host));
 	let paired = checkout.is_some();
 	let environment_changed = base_host != head_host;
 	let (rendered, order) = table(&times, paired, &details, environment_changed);
@@ -1015,15 +1019,7 @@ fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_threa
 				.map_err(|e| format!("cannot create {}: {e}", dir.join(name).display()))
 		};
 		let mut command = job.command();
-		perf::launch(
-			&mut command,
-			cpus,
-			pass,
-			perf::Launch {
-				fixed: false,
-				every_thread,
-			},
-		);
+		perf::launch(&mut command, cpus, pass, every_thread);
 		command.env(perf::ITERATIONS, iterations.to_string());
 		// Bench keeps ASLR and unpadded stacks; preload threads.so without 1 MiB padding.
 		let env = match preload {
