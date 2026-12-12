@@ -2,7 +2,7 @@
 
 ## Goal
 
-Run the `cost` audit: `quest audit cost` prints what it checks, what each finding becomes, and how to plan its next run.
+The merge gate, tests, builds, and shipped binaries each earn their cost, with regressions since the baseline below fixed or added as follow-ups. Compare like with like against that baseline (CI job timings, per-test and per-crate build times, incremental edit-to-signal latency, and artifact sizes), vetting each speedup or regression with `quest context perf`, and record the new baseline and rejected approaches here for the next run.
 
 ## Plan
 
@@ -14,12 +14,12 @@ Baseline: 2026-11-29, main at `8fb0079`.
 - Rejected: caching the dev shell's Nix store on CI, and dropping `target/tmp`'s scratch directories from the cargo cache, which `scratch()` deletes at every run anyway (the shared `*-target` directories are worth keeping). Both only speed up a free post-merge job that nothing waits on (about 31 s, and at most the 6 s restore).
 - Check first:
   - Whether the kixel.quest merge queue is live here (it is once `.githooks/pre-push` has been deleted). Once it is, `check.yml` reruns the queue's `just ci` on the same tree, so delete it.
-  - Whether `just test` runs through `swole test` yet (the [swole test epic](/quest/m0/test/README.md)'s last step). If it does, re-measure how much its parallel binaries and fused clippy saved.
+  - Re-measure how much [ci-clippy-fusion](/quest/m0/ci-clippy-fusion.md)'s fused clippy and [ci-collapse-targets](/quest/m0/ci-collapse-targets.md)'s dropped wrapper test links saved, once they land. `just test` stays on plain `cargo test` rather than `swole test`, since swole's own integration tests spawn `cargo`, `git`, and Valgrind and time the real clock, so would need `--no-sandbox --real-time` (decided 2026-12-12 by the maintainer in `/quest-run`, recorded in [kixel-ai/swole#325](https://github.com/kixel-ai/swole/pull/325)'s `## Decisions`).
   - Whether the dev shell's `cargo` is still mbx's shim (`nix develop --command bash -c 'command -v cargo'`), and whether the fixture builds the tests spawn hit mbx's cache (the `mbx[cache]` line). Local `just ci` builds through mbx while `check.yml` uses plain cargo, so a failure only one of them shows points there.
 
-## Audit
+## Role
 
-- cost
+- advice
 
 ## Scheduled
 

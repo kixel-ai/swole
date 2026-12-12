@@ -10,33 +10,29 @@ mod attribution;
 	allow(dead_code, reason = "elsewhere it neither profiles nor traces")
 )]
 mod bench;
-mod bisect;
 mod callgrind;
 mod cargo;
+mod check;
 mod compare;
 #[cfg(target_os = "linux")]
 mod cores;
 mod diagnose;
 mod doctor;
-/// No host but Linux leases a core.
+/// No host but Linux holds the bench lock or pins a CPU.
 #[cfg(not(target_os = "linux"))]
 mod cores {
 	pub enum Reservation {}
-
-	pub struct Spread {
-		pub cpus: Vec<usize>,
-	}
 
 	impl Reservation {
 		pub fn cpu(&self) -> usize {
 			match *self {}
 		}
 
-		pub fn governor(&self) -> &str {
+		pub fn cpus(&self) -> &[usize] {
 			match *self {}
 		}
 
-		pub fn spread(&self) -> Result<Spread, String> {
+		pub fn governor(&self) -> &str {
 			match *self {}
 		}
 
@@ -58,11 +54,6 @@ mod inspect;
 mod mbx;
 mod metrics;
 mod noise;
-#[cfg_attr(
-	not(target_os = "linux"),
-	allow(dead_code, reason = "elsewhere it only says the host traces nothing")
-)]
-mod offcpu;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod patch;
 #[cfg_attr(
@@ -71,12 +62,11 @@ mod patch;
 )]
 mod perf;
 mod preload;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "elsewhere nothing profiles"))]
-mod profile;
 mod recorded;
 #[cfg_attr(windows, allow(dead_code, reason = "Windows cannot reuse measured counts"))]
 mod reuse;
-mod scaling;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "elsewhere nothing samples"))]
+mod sampling;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod sim_cache;
 mod sites;
@@ -86,7 +76,6 @@ mod swolesim;
 mod task_cache;
 #[cfg(unix)]
 mod test;
-mod timing;
 #[cfg(windows)]
 mod windows;
 
@@ -112,9 +101,9 @@ usage: swole quick [<base>] [options] [-- cargo bench args...]
        swole sim [<base>] [options] [-- cargo bench args...]
        swole bench [<base>] [options] [-- cargo bench args...]
        swole inspect [--native] <benchmark> [<base>] [-- cargo bench args...]
-       swole bisect <good> <bad> [--mode quick|sim] [options] [-- cargo bench args...]
        swole list [-- cargo bench args...]
        swole test [<filter>...] [options] [-- cargo test args...]
+       swole check [options] [-- cargo test args...]
        swole fingerprint quick|sim|bench
        swole doctor [--json]
 
@@ -122,7 +111,8 @@ quick counts each benchmark once, natively, with this host's perf counters, and 
 again to learn its noise; sim counts each under Valgrind, the same on any host that shares its
 fingerprint; bench times each by wall clock, with every perf counter this host allows. With
 <base>, a commit, each measures <base> too, in a worktree of its own under ~/.cache/swole, and
-prints each change. test runs the workspace's tests instead (swole test --help). doctor
+prints each change. test runs the workspace's tests instead (swole test --help), and check
+builds and lints them as test does without running any (swole check --help). doctor
 reports what this host lets swole measure and test, and how to grant what it lacks; a run this
 host limits prints a `hint:` line naming each limit (swole doctor --help).
 
@@ -133,14 +123,8 @@ it instead samples the benchmark's calls on this host, aiming for 20,000 samples
 with precise cycles (Intel PEBS, or AMD IBS op weighted by each op's latency) and prints each
 function's, line's, and instruction's share, which can move with load; it takes no <base>.
 
-bisect finds the first commit on <bad>'s first-parent history after <good> that counts as <bad>
-does, for the headline that rose most between them (or of the benchmarks --benchmarks names), in
-one cached worktree whose build products stay warm between steps, counting as sim unless --mode
-says quick. It assumes the history crosses from good to bad once.
-
-Benchmarks are the Cargo workspace's, written with swole's harness, or for sim, CodSpeed's
-compatibility crates, unless --program names them. list builds them and prints each one's
-name a line, as --benchmarks reads them. CodSpeed targets run their benchmarks to list them.
+Benchmarks are the Cargo workspace's, written with swole's harness, unless --program names
+them. list builds them and prints each one's name a line, as --benchmarks reads them.
 
 options:
   --benchmarks <file>  measure only the benchmarks it names, one a line; any it names that no
@@ -151,8 +135,7 @@ options:
   --out <file>         write the headline measures as Kixel Quest's metrics.json: instructions
                        for quick, instructions and estimated cycles for sim, time for bench,
                        with heap allocations and recorded counts (sim and quick: no <base>)
-  --report <file>      write every measure of every benchmark as JSON, or for bisect, the
-                       steps and culprit attribution
+  --report <file>      write every measure of every benchmark as JSON
   --no-cache           measure every benchmark fresh, and keep nothing (quick and sim reuse a
                        result whose executable, libraries, launch, and everything its processes
                        read are as they were)
@@ -162,7 +145,8 @@ options:
                        of the PMU it counts on; bench runs one at a time)
   --build <command>    a shell command that builds the programs, run first (sim, with --program)
   --program <command>  a shell command that runs a program whose benchmarks run through
-                       swole or CodSpeed's instrument hooks; repeat for each (sim)";
+                       swole or bracket themselves with Callgrind's client requests; repeat
+                       for each (sim)";
 
 /// Runs swole's command line, as either of its binaries.
 pub fn main() -> ExitCode {
@@ -299,7 +283,6 @@ fn cli(args: &[String]) -> Result<(), String> {
 				);
 				print!("{}", metrics::details(None, &counts.shown(), &BTreeMap::new(), &pick));
 				print!("{}", hot::table(&counts, options.all_details));
-				print!("{}", scaling::table(None, &counts.shown()));
 				print!("{}", diagnose::table(&counts.findings(), options.all_details));
 				if let Some(out) = &options.out {
 					metrics::File::counts(&counts, &counter)?.write(out)?;
@@ -314,6 +297,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 		};
 	}
 	match command.as_str() {
+		"check" => check::check(rest),
 		#[cfg(unix)]
 		"test" => test::test(rest),
 		#[cfg(not(unix))]
@@ -324,7 +308,6 @@ fn cli(args: &[String]) -> Result<(), String> {
 			Ok(())
 		}
 		"doctor" => doctor::doctor(rest),
-		"bisect" => bisect::bisect(rest),
 		"list" => {
 			let cargo = match rest.split_first() {
 				None => &[][..],
@@ -514,8 +497,6 @@ pub(crate) struct Job {
 	label: String,
 	command: Command,
 	expect: Option<String>,
-	/// Whether it runs a benchmark of CodSpeed's crates, which only Valgrind counts.
-	codspeed: bool,
 	/// Each variable its build read, as [`inputs::Units::env`] names it.
 	build: BTreeSet<String>,
 	/// Each directory whose paths belong to the checkout or the build, not the host.
@@ -540,9 +521,9 @@ impl Job {
 	}
 
 	/// Whether swole's harness runs it with `SWOLE_BENCH` naming its benchmark, which then says
-	/// whether another thread ran beside it: CodSpeed's crates and a program say nothing.
+	/// whether another thread ran beside it: a program says nothing.
 	pub(crate) fn watched(&self) -> bool {
-		self.expect.is_some() && !self.codspeed
+		self.expect.is_some()
 	}
 
 	/// A new command that launches the job as its own does, so a job can run more than once.
@@ -1025,8 +1006,6 @@ pub(crate) struct Counts {
 	/// Where the allocations of a benchmark's first run came from, from sim's Callgrind profiles,
 	/// of each benchmark with allocation counts.
 	pub sites: BTreeMap<String, sites::Sites>,
-	/// The allocation pass's size buckets and resize counts.
-	pub alloc_profiles: BTreeMap<String, heap::Profile>,
 	/// What each call processes, of each benchmark that declares it.
 	pub throughput: BTreeMap<String, metrics::Throughput>,
 	/// The size of the `.text` of the executable each benchmark runs, which `--report` records.
@@ -1056,7 +1035,6 @@ impl Counts {
 			functions: BTreeMap::new(),
 			callers: BTreeMap::new(),
 			sites: BTreeMap::new(),
-			alloc_profiles: BTreeMap::new(),
 			throughput: BTreeMap::new(),
 			text: BTreeMap::new(),
 			env: BTreeMap::new(),
@@ -1095,11 +1073,9 @@ impl Counts {
 	}
 
 	/// What a standalone run flags of each counted benchmark, the likeliest first: from its
-	/// measures, its allocation pass's profile, its sweep's growth, and sim's profile of where its
-	/// instruction cache misses fall.
+	/// measures and sim's profile of where its instruction cache misses fall.
 	pub(crate) fn findings(&self) -> BTreeMap<String, Vec<diagnose::Finding>> {
 		let shown = self.shown();
-		let quadratic = scaling::quadratic(&shown);
 		shown
 			.iter()
 			.map(|(name, measures)| {
@@ -1110,8 +1086,6 @@ impl Counts {
 				});
 				let single = diagnose::Single {
 					measures,
-					profile: self.alloc_profiles.get(name),
-					quadratic: quadratic.get(name).map_or(&[], Vec::as_slice),
 					hot_code,
 					cold: true,
 					inherited: self.threaded.contains(name),
@@ -1518,15 +1492,15 @@ fn supported(version: &str) -> Result<(), String> {
 
 /// The executable `program` that `PATH` finds, if any: absolute, since what runs it may run in a
 /// directory of its own.
-#[cfg(unix)]
 pub(crate) fn which(program: &str) -> Option<PathBuf> {
-	use std::os::unix::fs::PermissionsExt;
+	#[cfg(unix)]
+	let executable = |m: &std::fs::Metadata| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0;
+	#[cfg(not(unix))]
+	let executable = |_: &std::fs::Metadata| true;
+	let program = format!("{program}{}", std::env::consts::EXE_SUFFIX);
 	std::env::split_paths(&std::env::var_os("PATH")?)
-		.map(|dir| dir.join(program))
-		.find(|file| {
-			file.metadata()
-				.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-		})
+		.map(|dir| dir.join(&program))
+		.find(|file| file.metadata().is_ok_and(|m| m.is_file() && executable(&m)))
 		.and_then(|file| std::path::absolute(file).ok())
 }
 
@@ -1594,7 +1568,6 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 				label: program.clone(),
 				command: shell(program, dir),
 				expect: None,
-				codspeed: false,
 				build: BTreeSet::new(),
 				owned: BTreeMap::new(),
 				scratch: BTreeSet::new(),
@@ -1603,12 +1576,6 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 			})
 			.collect()
 	};
-	if let (CounterKind::Perf { .. }, Some(job)) = (&counter.kind, jobs.iter().find(|job| job.codspeed)) {
-		return Err(format!(
-			"quick counts benchmarks of swole's harness, and {} is of CodSpeed's crates, which only sim counts",
-			job.label
-		));
-	}
 	Ok(Prepared {
 		dir: dir.clone(),
 		jobs,
@@ -1853,8 +1820,8 @@ fn measure_jobs_with(
 	}
 	// A job beside whose benchmarks other threads ran counts again, its samples' spread
 	// standing for what the scheduler moves: natively, with counters every thread inherits.
-	// Under Valgrind, so does one whose threads swole cannot see: CodSpeed's, and a program's,
-	// whose harness no `SWOLE_BENCH` watches.
+	// Under Valgrind, so does one whose threads swole cannot see: a program's, whose harness no
+	// `SWOLE_BENCH` watches.
 	// Each job repeated, with the names its first round measured.
 	let again: Vec<(&Job, Vec<&String>)> = jobs
 		.iter()
@@ -1950,7 +1917,7 @@ fn measure_jobs_with(
 	let mut invalid_heap_inputs = Vec::new();
 	for found in first.into_iter().flatten() {
 		invalid_heap_inputs.extend(found.heap_input_error);
-		if let Some(heap::Allocs::Counted { measures, profile }) = found.allocs {
+		if let Some(heap::Allocs::Counted { measures }) = found.allocs {
 			// Where a call's allocations came from must add up to what the allocation pass counted of
 			// the same call, as a count no other thread moved repeats; sites that do not are left out,
 			// and the counts, measured apart from them, stand.
@@ -1962,9 +1929,6 @@ fn measure_jobs_with(
 					}
 					Err(why) => eprintln!("swole: {}: {why}, so it names no allocation sites", found.name),
 				}
-			}
-			if let Some(profile) = profile {
-				counts.alloc_profiles.insert(found.name.clone(), profile);
 			}
 			allocs.insert(found.name.clone(), measures);
 		}
@@ -2065,7 +2029,6 @@ fn measure_jobs_with(
 		counts.functions.retain(|name, _| wanted.contains(name));
 		counts.callers.retain(|name, _| wanted.contains(name));
 		counts.sites.retain(|name, _| wanted.contains(name));
-		counts.alloc_profiles.retain(|name, _| wanted.contains(name));
 		counts.throughput.retain(|name, _| wanted.contains(name));
 		counts.text.retain(|name, _| wanted.contains(name));
 		counts.env.retain(|name, _| wanted.contains(name));
@@ -2728,7 +2691,7 @@ pub(crate) fn sim_cpu() -> Result<usize, String> {
 /// The sites a Valgrind run of `job` patches, each a file offset and the bytes written there, with
 /// [`patch::PATCHES`] set on `command` to name them to the preload: those of a harness benchmark,
 /// whose harness tells the preload which call it measures, so a site inside one fails the run.
-/// A program and CodSpeed's crates say no such thing, and run as they are built.
+/// A program says no such thing, and runs as it is built.
 pub(crate) fn patches(job: &Job, command: &mut Command) -> Result<Vec<(u64, Vec<u8>)>, String> {
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	if job.watched() {
@@ -2954,7 +2917,6 @@ mod tests {
 			label: "fixture".to_owned(),
 			command,
 			expect: Some("fixture".to_owned()),
-			codspeed: false,
 			build: Default::default(),
 			owned: Default::default(),
 			scratch: Default::default(),

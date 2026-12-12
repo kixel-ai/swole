@@ -28,8 +28,6 @@ const RETAINED: &str = "swole retained ";
 /// just before its counted call, and the benchmark's name.
 const SETUP: &str = "swole setup ";
 
-const PROFILE: &str = "swole heap profile ";
-
 /// The measures, a call's allocations, their bytes, the most bytes the call's own allocations held
 /// at once, the heap it still holds when it returns, and the heap its setup holds as it starts,
 /// each with its unit.
@@ -62,67 +60,13 @@ struct Run {
 	counts: [u64; 3],
 	retained: i64,
 	setup: i64,
-	profile: Option<[u64; 9]>,
-}
-
-/// The size and resize counts from one observed heap window.
-#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Profile {
-	counts: [u64; 9],
-	sampled: bool,
-}
-
-impl Profile {
-	/// The allocation profile on one side of a benchmark report.
-	pub fn report(&self) -> Value {
-		let limits = [Some(16), Some(64), Some(256), Some(1024), Some(4096), Some(65536), None];
-		let buckets: Vec<_> = limits
-			.into_iter()
-			.zip(self.counts)
-			.map(|(max_bytes, count)| serde_json::json!({ "max_bytes": max_bytes, "count": count }))
-			.collect();
-		serde_json::json!({
-			"size_histogram": buckets,
-			"realloc_growth_count": self.counts[7],
-			"realloc_moved_count": self.counts[8],
-			"sampled": self.sampled,
-		})
-	}
-
-	/// Whether the profile is one window of several, its call beside another thread.
-	pub fn sampled(&self) -> bool {
-		self.sampled
-	}
-
-	/// The allocations of 64 bytes or fewer: the histogram's first two buckets.
-	pub fn tiny(&self) -> u64 {
-		self.counts[0] + self.counts[1]
-	}
-
-	/// Every allocation the histogram buckets.
-	pub fn total(&self) -> u64 {
-		self.counts[..7].iter().sum()
-	}
-
-	/// The reallocations that grew their block.
-	pub fn growth(&self) -> u64 {
-		self.counts[7]
-	}
-
-	/// The reallocations that moved their block to grow it.
-	pub fn moved(&self) -> u64 {
-		self.counts[8]
-	}
 }
 
 /// What a benchmark's allocation pass found.
 #[derive(Debug, PartialEq)]
 pub enum Allocs {
 	/// Each of [`MEASURES`], with the least and most of its repeats when other threads ran.
-	Counted {
-		measures: Vec<Measure>,
-		profile: Option<Profile>,
-	},
+	Counted { measures: Vec<Measure> },
 	/// The program's global allocator never reaches the interposer, so it has no counts.
 	Bypassed,
 }
@@ -213,17 +157,9 @@ pub fn measure(
 			break;
 		}
 	}
-	// Keep the histogram and resize counts from one window. Independent medians of its
-	// buckets could add up to a different number of allocations than the reported median.
-	runs.sort_by_key(|run| run.counts[0]);
-	let profile = runs[runs.len() / 2].profile.map(|counts| Profile {
-		counts,
-		sampled: runs.len() > 1,
-	});
 	Ok(Measurement {
 		allocs: Allocs::Counted {
 			measures: measures(&runs),
-			profile,
 		},
 		trace,
 		input_error,
@@ -393,7 +329,6 @@ fn parse(stdout: &str, name: &str) -> Result<Record, String> {
 							counts: counted,
 							retained: 0,
 							setup: 0,
-							profile: None,
 						},
 						false,
 					),
@@ -409,48 +344,17 @@ fn parse(stdout: &str, name: &str) -> Result<Record, String> {
 		}
 	}
 	let mut found = found.ok_or_else(|| format!("counted none of {name}'s allocations"))?;
-	let profile = profile(stdout, name)?;
 	match (&mut found, retained, setup) {
 		(Record::Counted(run, _), Some(retained), Some(setup)) => {
 			run.retained = retained;
 			run.setup = setup;
-			if let Some(counts) = profile {
-				let total = counts[..7]
-					.iter()
-					.try_fold(0u64, |total, &count| total.checked_add(count));
-				if total != Some(run.counts[0]) || counts[7..].iter().any(|&count| count > run.counts[0]) {
-					return Err(format!("{name}'s heap profile disagrees with its allocation count"));
-				}
-				run.profile = Some(counts);
-			}
 		}
 		(Record::Counted(..), None, _) => {
 			return Err(format!("counted {name}'s allocations but not its retained bytes"));
 		}
 		(Record::Counted(..), _, None) => return Err(format!("counted {name}'s allocations but not its setup bytes")),
-		(Record::Bypassed, None, None) if profile.is_none() => {}
+		(Record::Bypassed, None, None) => {}
 		(Record::Bypassed, ..) => return Err(format!("counted {name}'s heap but not its allocations")),
-	}
-	Ok(found)
-}
-
-/// Reads the optional heap profile from harnesses that support it.
-fn profile(stdout: &str, name: &str) -> Result<Option<[u64; 9]>, String> {
-	let mut found = None;
-	for rest in stdout.lines().filter_map(|line| line.strip_prefix(PROFILE)) {
-		let malformed = || format!("a harness target printed {PROFILE}{rest}, which no harness prints");
-		let mut fields = rest.splitn(10, ' ');
-		let mut counts = [0; 9];
-		for count in &mut counts {
-			*count = fields.next().and_then(|word| word.parse().ok()).ok_or_else(malformed)?;
-		}
-		let of = fields.next().ok_or_else(malformed)?;
-		if of != name {
-			return Err(format!("counted the heap profile of {of}, not {name}"));
-		}
-		if found.replace(counts).is_some() {
-			return Err(format!("counted {name}'s heap profile twice"));
-		}
 	}
 	Ok(found)
 }
@@ -588,7 +492,6 @@ mod tests {
 			counts,
 			retained,
 			setup,
-			profile: None,
 		}
 	}
 
@@ -631,25 +534,6 @@ mod tests {
 		] {
 			assert!(parse(bad, "a").is_err(), "{bad}");
 		}
-		assert_eq!(
-			parse(&format!("{out}swole heap profile 0 3 0 0 0 0 0 2 1 a\n"), "a").unwrap(),
-			Record::Counted(
-				Run {
-					profile: Some([0, 3, 0, 0, 0, 0, 0, 2, 1]),
-					..run([3, 96, 64], 0, 8)
-				},
-				false
-			)
-		);
-		for profile in [
-			"swole heap profile 0 2 0 0 0 0 0 2 1 a\n",
-			"swole heap profile 0 3 0 0 0 0 0 4 1 a\n",
-			"swole heap profile 0 3 0 0 0 0 0 2 1 b\n",
-			"swole heap profile 0 3 0 0 0 0 0 2 a\n",
-			"swole heap profile 0 3 0 0 0 0 0 2 1 a\nswole heap profile 0 3 0 0 0 0 0 2 1 a\n",
-		] {
-			assert!(parse(&format!("{out}{profile}"), "a").is_err(), "{profile}");
-		}
 	}
 
 	#[test]
@@ -660,13 +544,7 @@ mod tests {
 			[3.0, 96.0, 64.0, -8.0, 512.0]
 		);
 		assert!(exact.iter().all(|m| m.spread.is_none()));
-		assert!(
-			!Allocs::Counted {
-				measures: exact,
-				profile: None
-			}
-			.sampled()
-		);
+		assert!(!Allocs::Counted { measures: exact }.sampled());
 		let sampled = measures(&[run([5, 10, 8], -4, 1), run([3, 30, 4], 16, 3), run([4, 20, 6], 2, 2)]);
 		assert_eq!(sampled[0].value, 4.0);
 		assert_eq!(sampled[0].spread, Some((3.0, 5.0)));
@@ -676,13 +554,7 @@ mod tests {
 		assert_eq!(sampled[3].spread, Some((-4.0, 16.0)));
 		assert_eq!(sampled[4].value, 2.0);
 		assert_eq!(sampled[4].spread, Some((1.0, 3.0)));
-		assert!(
-			Allocs::Counted {
-				measures: sampled,
-				profile: None
-			}
-			.sampled()
-		);
+		assert!(Allocs::Counted { measures: sampled }.sampled());
 	}
 
 	#[test]

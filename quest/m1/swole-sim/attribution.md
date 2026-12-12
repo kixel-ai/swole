@@ -14,7 +14,7 @@ Implementation guidance:
 
 - **Shadow call stack for callers and inclusive costs:** maintain a shadow call stack in the simulator fed by translated `call`/`ret` (and tail-call/stack-unwind reconciliation via RSP) so every `DUMP_STATS_AT` records both self costs and caller-to-callee inclusive edges matching `callgrind.rs`'s `Detail` and `Hot` model.
 - **Source lines and instruction PCs for `swole inspect`:** when `inspect` requests line/instruction granularity, record per-PC event costs in the simulator and resolve executed PCs lazily at dump time via DWARF (`gimli`/`addr2line`) and ELF symbols so `swole inspect <bench>` and `swole inspect <bench> <base>` produce line and disassembly tables without Valgrind.
-- **Allocation-site call stacks:** capture the shadow call stack on every instrumented allocator entry in SwoleSim's single-pass heap hooks and emit the same allocation-site counts that `sites.rs` / `heap.rs` collect (`alloc_profile` histograms and `realloc` growth counts are dropped by [drop-scaling-bisect-alloc-profile](/quest/m0/prune/drop-scaling-bisect-alloc-profile.md)).
+- **Allocation-site call stacks:** capture the shadow call stack on every instrumented allocator entry in SwoleSim's single-pass heap hooks and emit the same allocation-site counts that `sites.rs` / `heap.rs` collect.
 - Verify:
   - standalone `sim` hot functions, caller edges, and `compare` attribution match Callgrind's top functions and call chains on `swole` fixtures,
   - `swole inspect` resolves source lines and hot instructions on a fixture benchmark under `SWOLE_SIM_BACKEND=swolesim`,

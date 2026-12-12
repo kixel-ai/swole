@@ -15,12 +15,12 @@ pub const USAGE: &str = "\
 usage: swole doctor [--json]
 
 Reports every optional capability this host gives swole, read with the probes the runs use and
-changing nothing: perf counters and their tier, cycles:pp sampling, off-CPU tracing, the cpufreq
-governor, Valgrind and the CPU features it hides, objdump, the stack limit, an executable /tmp,
-and swole test's sandbox and io_uring. Each check is available, denied (a permission or setting
-grants it), unsupported (the hardware, kernel, or a missing tool lacks it), or indeterminate (a
-probe it needs could not run), and each that is not available says what it would unlock and the
-commands that grant it. Exits 0 whatever is missing, and fails only when a probe itself errs.
+changing nothing: perf counters and their tier, inspect --native's sampling, Valgrind and the CPU
+features it hides, objdump, the stack limit, an executable /tmp, and swole test's sandbox and
+io_uring. Each check is available, denied (a permission or setting grants it), unsupported (the
+hardware, kernel, or a missing tool lacks it), or indeterminate (a probe it needs could not run),
+and each that is not available says what it would unlock and the commands that grant it. Exits 0
+whatever is missing, and fails only when a probe itself errs.
 
 options:
   --json  print the checks as JSON, as a run's --report holds them under `capabilities`";
@@ -182,8 +182,7 @@ pub fn doctor(args: &[String]) -> Result<(), String> {
 	let exe = Executable::current(bench.perfmon)?;
 	let mut checks = vec![quick_counters(&quick, &exe)];
 	checks.extend(bench_counters(&bench, &exe));
-	checks.push(tracing(&bench, &exe, crate::offcpu::Tracing::probe().err().as_ref()));
-	checks.push(governor(&bench));
+	checks.push(sampling(&bench, &exe, crate::inspect::native::probe()));
 	checks.extend(valgrind());
 	checks.push(stack());
 	checks.push(tmp());
@@ -208,22 +207,10 @@ pub fn counted(counter: &crate::Counter) -> Result<Vec<Check>, String> {
 	})
 }
 
-/// The checks of a `bench` run, from what it probed: its counters, its trace, and the governor of
-/// the core it leased, or none.
-pub fn timed(
-	host: &perf::Host,
-	tracing: Option<&crate::offcpu::Untraced>,
-	#[cfg_attr(not(target_os = "linux"), expect(unused_variables, reason = "no core to lease"))] reservation: Option<
-		&crate::cores::Reservation,
-	>,
-) -> Result<Vec<Check>, String> {
+/// The checks of a `bench` run, from what it probed: its counters.
+pub fn timed(host: &perf::Host) -> Result<Vec<Check>, String> {
 	let exe = Executable::current(host.perfmon)?;
-	let mut checks = bench_counters(host, &exe).to_vec();
-	checks.push(self::tracing(host, &exe, tracing));
-	#[cfg(target_os = "linux")]
-	checks.push(reservation.map_or_else(ungoverned, |reservation| cpufreq(reservation.cpufreq())));
-	#[cfg(not(target_os = "linux"))]
-	checks.push(ungoverned());
+	let checks = bench_counters(host, &exe).to_vec();
 	Ok(checks)
 }
 
@@ -347,9 +334,9 @@ fn quick_counters(host: &perf::Host, exe: &Executable) -> Check {
 	}
 }
 
-/// `bench`'s counters, the kernel's among them, and `cycles:pp` sampling, each with the setting it
-/// needs: 2 for user space's counters, 1 for the kernel's, and 0 for sampling whole CPUs.
-fn bench_counters(host: &perf::Host, exe: &Executable) -> [Check; 3] {
+/// `bench`'s counters, the kernel's among them, each with the setting it needs: 2 for user space's
+/// counters, and 1 for the kernel's.
+fn bench_counters(host: &perf::Host, exe: &Executable) -> [Check; 2] {
 	let counters = Check::new(
 		"bench_counters",
 		&["bench"],
@@ -360,11 +347,6 @@ fn bench_counters(host: &perf::Host, exe: &Executable) -> [Check; 3] {
 		&["bench"],
 		"tier L1: bench counts the kernel's share of each counter, context switches, and CPU migrations",
 	);
-	let sampling = Check::new(
-		"sampling",
-		&["bench"],
-		"bench's hot functions, and the functions behind a changed time, from cycles:pp samples",
-	);
 	let perf = match &host.perf {
 		Ok(perf) => perf,
 		Err(why) => {
@@ -372,7 +354,6 @@ fn bench_counters(host: &perf::Host, exe: &Executable) -> [Check; 3] {
 			return [
 				uncounted(counters, host, exe, 2, &why),
 				uncounted(kernel, host, exe, 1, &why),
-				uncounted(sampling, host, exe, 0, &why),
 			];
 		}
 	};
@@ -390,130 +371,50 @@ fn bench_counters(host: &perf::Host, exe: &Executable) -> [Check; 3] {
 			)
 			.fix(privilege(host, exe, 1))
 	};
-	let sampling = match &perf.sampling {
-		Ok(found) => sampling.found(
-			State::Available,
-			format!("{} by {}", perf::Sampling::NAME, found.sampler.name()),
-		),
-		Err(why) if grants(host, 0) => sampling.found(State::Unsupported, why.clone()),
-		Err(why) => sampling.found(State::Denied, why.clone()).fix(privilege(host, exe, 0)),
-	};
-	[counters, kernel, sampling]
+	[counters, kernel]
 }
 
-/// Where `bench` traces its benchmarks' threads off the CPU, from why the trace's own probe
-/// refused, if it did.
-fn tracing(host: &perf::Host, exe: &Executable, refused: Option<&crate::offcpu::Untraced>) -> Check {
-	use crate::offcpu::Cause;
+/// `swole inspect --native`'s `cycles:pp` sampling, from its own probe's `found` sampler or why
+/// it refused: it samples whole CPUs, so a denial needs setting 0, and no counter `bench` reads.
+fn sampling(host: &perf::Host, exe: &Executable, found: Result<perf::Sampler, perf::Unsampled>) -> Check {
 	let check = Check::new(
-		"offcpu_tracing",
-		&["bench"],
-		"tier L-1: bench's off-CPU waits, where each benchmark's threads block on futexes and wakeups",
+		"sampling",
+		&["inspect --native"],
+		"inspect --native's source lines and instructions, from cycles:pp samples",
 	);
-	let Some(refused) = refused else {
-		return check.found(State::Available, "context switches, wakeups, and futex calls");
-	};
-	let tracefs = |options: &str| match refused.cause {
-		Cause::Unmounted => vec![format!(
-			"sudo mount -t tracefs -o {options} tracefs /sys/kernel/tracing, and at boot, in /etc/fstab: tracefs \
-			 /sys/kernel/tracing tracefs {options} 0 0"
-		)],
-		_ => vec![format!(
-			"sudo mount -o remount,{options} /sys/kernel/tracing, and at boot, in /etc/fstab: tracefs \
-			 /sys/kernel/tracing tracefs {options} 0 0"
-		)],
-	};
-	let fix = match refused.cause {
-		Cause::Unsupported => return check.found(State::Unsupported, refused.why.clone()),
-		// The privilege comes next once tracefs is readable, so both are named at once.
-		Cause::Unmounted | Cause::Unreadable => {
-			[tracefs(&format!("gid={},mode=0750", gid())), privilege(host, exe, -1)].concat()
-		}
-		Cause::Unprivileged => privilege(host, exe, -1),
-	};
-	check.found(State::Denied, refused.why.clone()).fix(fix)
-}
-
-/// The effective group, which the remediations grant tracefs and cpufreq to, both Linux-only.
-fn gid() -> u32 {
-	#[cfg(target_os = "linux")]
-	// SAFETY: getegid only reads the process's credentials.
-	return unsafe { libc::getegid() };
-	#[cfg(not(target_os = "linux"))]
-	0
-}
-
-const GOVERNOR: &str = "cpufreq_governor";
-const GOVERNOR_UNLOCKS: &str = "bench times under the performance governor, steadier than the host's own";
-
-/// Whether `bench` may set the `performance` governor on the core it leases first, read as a
-/// lease reads it.
-#[cfg(target_os = "linux")]
-fn governor(host: &perf::Host) -> Check {
-	let pmu = host.perf.as_ref().ok().map(|perf| &perf.pmu);
-	match crate::cores::cpufreq(pmu) {
-		Ok(found) => cpufreq(&found),
-		Err(why) => Check::new(GOVERNOR, &["bench"], GOVERNOR_UNLOCKS).found(State::Indeterminate, why),
-	}
-}
-
-#[cfg(not(target_os = "linux"))]
-fn governor(_: &perf::Host) -> Check {
-	ungoverned()
-}
-
-/// The governor where swole sets none.
-fn ungoverned() -> Check {
-	Check::new(GOVERNOR, &["bench"], GOVERNOR_UNLOCKS).found(State::Unsupported, "swole sets a governor on Linux alone")
-}
-
-/// The governor check of what a lease found of its core.
-#[cfg(target_os = "linux")]
-fn cpufreq(found: &crate::cores::Cpufreq) -> Check {
-	use crate::cores::Cpufreq;
-	let check = Check::new(GOVERNOR, &["bench"], GOVERNOR_UNLOCKS);
 	match found {
-		Cpufreq::Writable => check.found(State::Available, "swole may set the performance governor"),
-		Cpufreq::Absent => check.found(State::Unsupported, "the CPU swole times on has no cpufreq policy"),
-		Cpufreq::Shared(other) => check.found(
-			State::Unsupported,
-			format!("the core's cpufreq policy also sets CPU {other}, which another run may time on"),
+		Ok(sampler) => check.found(
+			State::Available,
+			format!("{} by {}", perf::Sampling::NAME, sampler.name()),
 		),
-		Cpufreq::NoPerformance(policy) => check.found(
-			State::Unsupported,
-			format!("{}'s driver offers no performance governor", policy.display()),
-		),
-		Cpufreq::Denied(path) => {
-			// Each file the driver has: a governor, and on some drivers an energy preference.
-			let names: Vec<&str> = ["scaling_governor", "energy_performance_preference"]
-				.into_iter()
-				.filter(|name| path.with_file_name(name).exists())
-				.collect();
-			let mut fix = Vec::new();
-			for name in &names {
-				let files = format!("/sys/devices/system/cpu/cpufreq/policy*/{name}");
-				fix.push(format!("sudo chgrp {} {files}; sudo chmod g+w {files}", gid()));
-			}
-			let rules: Vec<String> = names
-				.iter()
-				.map(|name| format!("z /sys/devices/system/cpu/cpufreq/policy*/{name} 0664 root {} -", gid()))
-				.collect();
-			fix.push(format!(
-				"at boot, in /etc/tmpfiles.d/swole-cpufreq.conf, a line each: {}",
-				rules.join(" | ")
-			));
-			check
-				.found(State::Denied, format!("swole may not write {}", path.display()))
-				.fix(fix)
+		Err(denied @ perf::Unsampled::Denied(_)) if !grants(host, 0) => {
+			check.found(State::Denied, denied.why()).fix(privilege(host, exe, 0))
 		}
+		// No setting left to lower, so whatever refused it, such as a container's seccomp or an LSM,
+		// is the host's to say.
+		Err(perf::Unsampled::Denied(err)) => check.found(
+			State::Indeterminate,
+			format!(
+				"the host already grants sampling {}, yet the kernel refused it ({err}), as a seccomp or LSM policy would",
+				perf::Sampling::NAME
+			),
+		),
+		Err(perf::Unsampled::Unsupported(why)) => check.found(State::Unsupported, why),
 	}
+}
+
+/// The effective group, which io_uring's group gate compares.
+#[cfg(target_os = "linux")]
+fn gid() -> u32 {
+	// SAFETY: getegid only reads the process's credentials.
+	unsafe { libc::getegid() }
 }
 
 /// Valgrind, which `sim` and `inspect` count under, and the CPU features it hides.
 fn valgrind() -> Vec<Check> {
 	let check = Check::new(
 		"valgrind",
-		&["sim", "inspect", "bisect"],
+		&["sim", "inspect"],
 		"sim's deterministic counts, and inspect's annotated hot code",
 	);
 	let version =
@@ -764,9 +665,10 @@ mod tests {
 	fn a_paranoid_kernel_denies_every_counter_and_says_how_to_grant_each() {
 		let host3 = host(Some(3), false, "above 2");
 		let swole = exe("/usr/bin/swole");
-		let [counted, kernel, sampling] = bench_counters(&host3, &swole);
+		let [counted, kernel] = bench_counters(&host3, &swole);
+		let sampled = sampling(&host3, &swole, Err(perf::Unsampled::Denied("denied".to_owned())));
 		// Each needs its own level: user space's counters 2, the kernel's 1, sampling whole CPUs 0.
-		for (check, level) in [(&counted, 2), (&kernel, 1), (&sampling, 0)] {
+		for (check, level) in [(&counted, 2), (&kernel, 1), (&sampled, 0)] {
 			assert_eq!(check.state, State::Denied, "{check:?}");
 			assert_eq!(
 				check.fix,
@@ -781,11 +683,39 @@ mod tests {
 		);
 		// With the capability, or no perf events at all, no setting grants them.
 		for host in [host(Some(3), true, "no PMU"), host(None, false, "no perf events")] {
-			let [counted, kernel, sampling] = bench_counters(&host, &swole);
-			for check in [counted, kernel, sampling, quick_counters(&host, &swole)] {
+			let [counted, kernel] = bench_counters(&host, &swole);
+			for check in [
+				counted,
+				kernel,
+				sampling(&host, &swole, Err(perf::Unsampled::Unsupported("no PMU".to_owned()))),
+				quick_counters(&host, &swole),
+			] {
 				assert_eq!(check.state, State::Unsupported, "{check:?}");
 				assert!(check.fix.is_empty(), "{check:?}");
 			}
+		}
+	}
+
+	// A host that already grants sampling, yet refuses it, as a default Podman container's seccomp
+	// does: no setting is left to suggest, so the check cannot say denied.
+	#[cfg(not(windows))]
+	#[test]
+	fn a_refusal_the_host_already_grants_is_indeterminate() {
+		let swole = exe("/usr/bin/swole");
+		for granted in [host(Some(0), false, "paranoid 0"), host(Some(2), true, "CAP_PERFMON")] {
+			let sampled = sampling(
+				&granted,
+				&swole,
+				Err(perf::Unsampled::Denied(
+					"Operation not permitted (os error 1)".to_owned(),
+				)),
+			);
+			assert_eq!(sampled.state, State::Indeterminate, "{sampled:?}");
+			assert!(sampled.fix.is_empty(), "{sampled:?}");
+			assert!(
+				sampled.detail.contains("(Operation not permitted (os error 1))"),
+				"{sampled:?}"
+			);
 		}
 	}
 
@@ -797,60 +727,6 @@ mod tests {
 			cargo.grant(),
 			["sudo setcap cap_perfmon=ep /usr/bin/swole, then run `swole`, not `cargo swole`"]
 		);
-	}
-
-	#[test]
-	fn tracing_names_the_fix_its_probe_found_wanting() {
-		use crate::offcpu::{Cause, Untraced};
-		let host2 = host(Some(2), false, "");
-		let swole = exe("/usr/bin/swole");
-		let refused = |cause| Untraced {
-			cause,
-			why: "why".to_owned(),
-		};
-		let check = tracing(&host2, &swole, Some(&refused(Cause::Unsupported)));
-		assert_eq!(check.state, State::Unsupported);
-		assert!(check.fix.is_empty());
-		let unmounted = tracing(&host2, &swole, Some(&refused(Cause::Unmounted)));
-		assert!(
-			unmounted.fix[0].starts_with("sudo mount -t tracefs -o gid="),
-			"{unmounted:?}"
-		);
-		let unreadable = tracing(&host2, &swole, Some(&refused(Cause::Unreadable)));
-		assert!(
-			unreadable.fix[0].starts_with("sudo mount -o remount,gid="),
-			"{unreadable:?}"
-		);
-		// tracefs and the privilege at once, since the privilege is checked next.
-		assert_eq!(unreadable.fix[1..], [swole.grant(), vec![paranoid(-1)]].concat());
-		let privileged = tracing(&host(Some(-1), false, ""), &swole, Some(&refused(Cause::Unreadable)));
-		assert_eq!(privileged.fix.len(), 1, "{privileged:?}");
-		let unprivileged = tracing(&host2, &swole, Some(&refused(Cause::Unprivileged)));
-		assert_eq!(unprivileged.state, State::Denied);
-		assert_eq!(unprivileged.fix, [swole.grant(), vec![paranoid(-1)]].concat());
-	}
-
-	#[cfg(target_os = "linux")]
-	#[test]
-	fn the_cpufreq_fix_names_only_the_files_the_driver_has() {
-		let dir = std::env::temp_dir().join(format!("swole-doctor-{}", std::process::id()));
-		let _ = std::fs::remove_dir_all(&dir);
-		std::fs::create_dir_all(&dir).unwrap();
-		std::fs::write(dir.join("scaling_governor"), "powersave\n").unwrap();
-		let check = cpufreq(&crate::cores::Cpufreq::Denied(dir.join("scaling_governor")));
-		assert_eq!(check.state, State::Denied);
-		assert!(
-			check
-				.fix
-				.iter()
-				.all(|fix| !fix.contains("energy_performance_preference")),
-			"{check:?}"
-		);
-		assert!(!check.fix.iter().any(|fix| fix.contains("&&")), "{check:?}");
-		std::fs::write(dir.join("energy_performance_preference"), "balance\n").unwrap();
-		let check = cpufreq(&crate::cores::Cpufreq::Denied(dir.join("scaling_governor")));
-		assert!(check.fix[1].contains("energy_performance_preference"), "{check:?}");
-		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]

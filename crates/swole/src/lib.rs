@@ -399,11 +399,6 @@ fn run() -> Result<(), String> {
 			))?;
 			record(format_args!("{RETAINED}{} {name}", allocs.retained))?;
 			record(format_args!("{SETUP}{} {name}", allocs.setup))?;
-			if let Some([a, b, c, d, e, f, g, grew, moved]) = allocs.profile {
-				record(format_args!(
-					"swole heap profile {a} {b} {c} {d} {e} {f} {g} {grew} {moved} {name}"
-				))?;
-			}
 		}
 		if let Some(values) = watch.counted {
 			let values: Vec<String> = values.iter().map(u64::to_string).collect();
@@ -854,7 +849,7 @@ pub mod __private {
 
 	impl Bench {
 		/// Its name before any argument: the file, the module path within the crate, then
-		/// the function, as CodSpeed's crates name theirs by file, group, and function.
+		/// the function.
 		pub(crate) fn base(&self) -> String {
 			// `file!()` separates with `\` on Windows, and a name is the same on every host.
 			let file = if cfg!(windows) {

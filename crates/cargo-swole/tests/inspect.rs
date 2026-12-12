@@ -234,16 +234,6 @@ fn diagnoses_input_dependent_profiles_and_refuses_invalid_traces() {
 	assert!(banner.contains("input-dependent"), "{banner}");
 	assert!(banner.contains("never said which call it measured"), "{banner}");
 
-	let unwatched = inspect("unwatched");
-	assert!(
-		unwatched.status.success(),
-		"{}",
-		String::from_utf8_lossy(&unwatched.stderr)
-	);
-	let out = String::from_utf8(unwatched.stdout).unwrap();
-	assert!(out.contains("does not say whether another thread ran"), "{out}");
-	assert!(!out.contains("input-dependent"), "{out}");
-
 	for (mode, error) in [
 		("corrupt", "holds a line swole cannot read"),
 		("full", "its trace is partial"),

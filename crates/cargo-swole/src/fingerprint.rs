@@ -35,7 +35,7 @@ pub struct HostFlags {
 /// never share a series or cache key.
 pub const LAUNCH: &str = "hardlink or copy at /tmp/swole-<16 hex>/<name>, owned LD_LIBRARY_PATH entries as links at \
 	.lib/<index> beside it, a harness benchmark's rdtsc, rdtscp, rdrand, and rdseed written as ud2 and emulated, \
-	OPENSSL_ia32cap=~0x4000000000000000";
+	OPENSSL_ia32cap=~0x4000000000000000, no CodSpeed cfg or CODSPEED_CARGO_WORKSPACE_ROOT";
 
 /// The CPUs each counted process may run on, as `available_parallelism` sees them, which a
 /// benchmark can size its work by. Change it whenever that changes, as [`LAUNCH`].
@@ -659,7 +659,7 @@ pub struct Native {
 	pub tunables: Option<String>,
 	/// The preload's hash, for a count that runs with it.
 	pub preload: Option<String>,
-	/// The cpufreq governor of the core a bench times on, once it holds one.
+	/// The cpufreq governor of the CPU a bench times on, read once it holds the bench lock.
 	pub governor: Option<String>,
 	/// The rustflags the host gives the benchmarks' build, known only once they are built.
 	pub rustflags: HostFlags,
