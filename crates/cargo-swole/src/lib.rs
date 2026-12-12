@@ -292,7 +292,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 			(_, None) => {
 				let counter = Counter::new(mode)?;
 				let counts = measure(Path::new("."), &options, &counter, true)?;
-				eprintln!("swole: fingerprint {}", counts.fingerprint);
+				print!("{}", fingerprint_line(&counts.fingerprint));
 				print!("{}", metrics::table(&counts));
 				print!("{}", caveats(&counts));
 				let pick = metrics::Pick::new(
@@ -1334,6 +1334,13 @@ pub(crate) fn printed(path: &Path) -> Result<String, String> {
 }
 
 /// Each line of `text` under swole's prefix.
+/// The run's fingerprint as stdout leads with it, a paragraph above the tables: on the tables'
+/// own stream, since a reader that merges two pipes, as PowerShell's `2>&1` does, orders their
+/// lines however it reads them.
+pub(crate) fn fingerprint_line(fingerprint: &str) -> String {
+	format!("fingerprint: {fingerprint}\n\n")
+}
+
 pub(crate) fn indent(text: &str) -> String {
 	text.lines().map(|line| format!("swole: {line}\n")).collect()
 }

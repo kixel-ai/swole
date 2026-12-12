@@ -358,9 +358,13 @@ impl Host {
 		})
 	}
 
-	/// What the probe found, a line each, as the fingerprint hashes it and the run prints it.
+	/// What the probe found, a line each, as the fingerprint hashes it and the run prints it: nothing
+	/// off Linux, which has no perf settings or counters for swole.
 	pub fn describe(&self) -> String {
 		let mut out = String::new();
+		if !cfg!(target_os = "linux") {
+			return out;
+		}
 		let perfmon = if self.perfmon { "yes" } else { "no" };
 		let paranoid = self.paranoid.map_or("(none)".to_owned(), |level| level.to_string());
 		writeln!(out, "kernel.perf_event_paranoid: {paranoid}").expect("a String takes every write");

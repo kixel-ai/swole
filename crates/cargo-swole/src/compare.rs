@@ -152,8 +152,7 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 		}
 		None => order,
 	};
-	eprintln!("swole: fingerprint {}", after.fingerprint);
-	print!("{rendered}");
+	print!("{}{rendered}", crate::fingerprint_line(&after.fingerprint));
 	let mut caveats = Counts::none(&counter);
 	caveats.threaded = before.threaded.union(&after.threaded).cloned().collect();
 	caveats.self_timed = before.self_timed.union(&after.self_timed).cloned().collect();

@@ -210,10 +210,12 @@ fn fingerprints_the_loader_of_a_measured_process() {
 		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 		let report: serde_json::Value =
 			serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
-		assert!(String::from_utf8_lossy(&out.stderr).contains(&format!(
-			"swole: fingerprint {}\n",
-			report["fingerprint"].as_str().unwrap()
-		)));
+		assert!(
+			String::from_utf8_lossy(&out.stdout)
+				.starts_with(&format!("fingerprint: {}\n\n", report["fingerprint"].as_str().unwrap())),
+			"{}",
+			String::from_utf8_lossy(&out.stdout)
+		);
 		report
 	};
 	let field = |report: &serde_json::Value, field: &str| {
@@ -793,13 +795,12 @@ fn fingerprint_of(rustflags: Option<&str>, config: &[&str]) -> String {
 		command.args(["--config", config]);
 	}
 	let out = command.output().unwrap();
-	let err = String::from_utf8_lossy(&out.stderr);
-	assert!(out.status.success(), "{err}");
-	let line = err
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	String::from_utf8_lossy(&out.stdout)
 		.lines()
-		.find_map(|line| line.strip_prefix("swole: fingerprint "))
-		.unwrap();
-	line.to_owned()
+		.find_map(|line| line.strip_prefix("fingerprint: "))
+		.unwrap()
+		.to_owned()
 }
 
 #[test]
@@ -1006,9 +1007,17 @@ fn sampled(stdout: &[u8]) -> Vec<String> {
 		.collect()
 }
 
+/// What a run prints on stdout after the fingerprint that leads it.
+fn results(stdout: &[u8]) -> String {
+	let stdout = String::from_utf8_lossy(stdout);
+	let (fingerprint, results) = stdout.split_once("\n\n").unwrap_or_else(|| panic!("{stdout}"));
+	assert!(fingerprint.starts_with("fingerprint: "), "{stdout}");
+	results.to_owned()
+}
+
 /// Each row of the table `run` prints: its name, count, and whether the count is sampled.
 fn rows(stdout: &[u8]) -> impl Iterator<Item = (String, u64, bool)> {
-	String::from_utf8_lossy(stdout)
+	results(stdout)
 		.lines()
 		.map_while(|line| {
 			let (count, rest) = line.trim_start().split_once("  ")?;
@@ -1804,7 +1813,7 @@ fn compares_a_selection_only_one_side_has() {
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(out.status.success(), "{err}");
 	assert!(err.contains("HEAD has nothing the cargo args select"), "{err}");
-	let table = String::from_utf8(out.stdout).unwrap();
+	let table = results(&out.stdout);
 	assert_eq!(table.lines().take_while(|line| !line.is_empty()).count(), 3, "{table}");
 	assert!(row(&table, "b").ends_with("| added |"), "{table}");
 
@@ -1813,7 +1822,7 @@ fn compares_a_selection_only_one_side_has() {
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(out.status.success(), "{err}");
 	assert!(err.contains("HEAD has no --manifest-path b/Cargo.toml"), "{err}");
-	let table = String::from_utf8(out.stdout).unwrap();
+	let table = results(&out.stdout);
 	assert_eq!(table.lines().take_while(|line| !line.is_empty()).count(), 3, "{table}");
 	assert!(row(&table, "b").ends_with("| added |"), "{table}");
 
@@ -1823,7 +1832,7 @@ fn compares_a_selection_only_one_side_has() {
 		let out = run(&repo.join("b"), "sim", &["--features", "f"]);
 		let err = String::from_utf8_lossy(&out.stderr);
 		assert!(out.status.success(), "{err}");
-		let table = String::from_utf8(out.stdout).unwrap();
+		let table = results(&out.stdout);
 		assert_eq!(table.lines().take_while(|line| !line.is_empty()).count(), 3, "{table}");
 		assert!(row(&table, "b").ends_with("| added |"), "{table}");
 	}

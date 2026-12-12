@@ -700,19 +700,25 @@ impl Native {
 
 	/// Every input, a line each, as the label hashes them.
 	pub fn describe(&self) -> String {
-		let mut out = format!(
-			"arch: {}
-CPUs: {}
-GLIBC_TUNABLES: {}
-",
-			self.arch,
-			self.cpus,
-			self.tunables.as_deref().unwrap_or("(unset)")
-		);
+		self.describe_on(cfg!(target_os = "linux"))
+	}
+
+	/// [`Self::describe`] as a Linux host or another writes it: only Linux has glibc's tunables
+	/// and perf's settings, and names its CPU in `/proc/cpuinfo`'s lines rather than one brand.
+	fn describe_on(&self, linux: bool) -> String {
+		let mut out = format!("arch: {}\nCPUs: {}\n", self.arch, self.cpus);
+		if linux {
+			out.push_str(&format!(
+				"GLIBC_TUNABLES: {}\n",
+				self.tunables.as_deref().unwrap_or("(unset)")
+			));
+		}
 		if let Some(libc) = &self.libc {
 			out.push_str(&format!("libc: {libc}\n"));
 		}
-		out.push_str(&self.host.describe());
+		if linux {
+			out.push_str(&self.host.describe());
+		}
 		if let Some(governor) = &self.governor {
 			out.push_str(&format!("governor: {governor}\n"));
 		}
@@ -723,7 +729,11 @@ GLIBC_TUNABLES: {}
 			));
 		}
 		out.push_str(&rustflags_line(&self.rustflags));
-		out.push_str(&format!("model:\n{}", self.model));
+		if linux {
+			out.push_str(&format!("model:\n{}", self.model));
+		} else {
+			out.push_str(&format!("model: {}\n", self.model.trim_end()));
+		}
 		out
 	}
 
@@ -1240,6 +1250,39 @@ mod tests {
 			avx512,
 		] {
 			assert_ne!(changed.label(), base);
+		}
+	}
+
+	#[test]
+	fn native_describes_linux_inputs_on_linux_alone() {
+		let native = Native {
+			arch: "x86_64",
+			model: "Intel(R) Core(TM) i9-14900K".to_owned(),
+			cpus: 32,
+			host: crate::perf::Host {
+				paranoid: Some(2),
+				perfmon: false,
+				pmus: vec!["cpu".to_owned()],
+				perf: Err("no PMU".to_owned()),
+			},
+			libc: None,
+			tunables: Some("glibc.malloc.arena_max=1".to_owned()),
+			preload: None,
+			governor: None,
+			rustflags: HostFlags::default(),
+		};
+		let other = native.describe_on(false);
+		assert!(other.ends_with("\nmodel: Intel(R) Core(TM) i9-14900K\n"), "{other}");
+		for linux_only in ["GLIBC_TUNABLES", "perf_event_paranoid", "CAP_PERFMON", "PMUs", "perf:"] {
+			assert!(!other.contains(linux_only), "{other}");
+		}
+		let linux = native.describe_on(true);
+		assert!(linux.ends_with("model:\nIntel(R) Core(TM) i9-14900K"), "{linux}");
+		for linux_only in [
+			"GLIBC_TUNABLES: glibc.malloc.arena_max=1\n",
+			"kernel.perf_event_paranoid: 2\n",
+		] {
+			assert!(linux.contains(linux_only), "{linux}");
 		}
 	}
 

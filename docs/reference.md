@@ -902,7 +902,7 @@ counter some other user of the PMU still crowded out fails the run.
 
 `swole doctor` reports every optional capability this host gives swole, with the probes the runs
 themselves use, and changes nothing: it takes no bench lock, writes no cache, and
-builds or runs no benchmark. It names the executable it probed and whether that holds `CAP_PERFMON`,
+builds or runs no benchmark. It names the executable it probed and, on Linux, whether that holds `CAP_PERFMON`,
 and notes when `cargo swole` runs a `cargo-swole` without the capability a `swole` beside it holds.
 Each check is `available`, `denied` (a permission or setting grants it), `unsupported` (the
 hardware, the kernel, or a missing tool lacks it), or `indeterminate` (a probe it needs could not
@@ -1383,7 +1383,9 @@ in code size shows without inspecting.
 
 ## Output
 
-stdout keeps a large suite's results short: each headline table prints every benchmark, sorted
+stdout leads with the run's [fingerprint](#fingerprints), `fingerprint: <label>`, a paragraph
+above the tables, on their own stream so a reader that merges stdout and stderr through two pipes
+(PowerShell's `2>&1`) never splits it from them. It keeps a large suite's results short: each headline table prints every benchmark, sorted
 by its change. The details table shows benchmarks that moved, were added or removed, or changed
 timer kind. Of each, it prints only the rows that moved, with a note of what it
 left out; a suite of at most ten benchmarks prints every one, and `--all-details` every row of
