@@ -1,0 +1,581 @@
+//! Guest signals: dispositions, masks, and pending signals kept in the translator; a frame
+//! built on the guest's stack at a block boundary, as Linux builds one on return to user space;
+//! and the host's signals turned into the guest's: a fault in translated code, mapped back to the
+//! guest instruction that faulted, and any signal the guest handles, which the next block
+//! boundary delivers.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::dispatch::Dbt;
+use super::jit;
+use super::state::{self, Fault, State, reg};
+
+/// Interrupts a host thread blocked for its guest thread when another sends it a signal.
+pub const WAKE: i32 = 64;
+/// The signals a fault raises, which the host always catches to map back to the guest.
+const FAULTS: [i32; 5] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGFPE, libc::SIGILL, libc::SIGTRAP];
+/// Linux's x86-64 `SA_RESTORER`, through which a handler returns.
+const SA_RESTORER: u64 = 0x0400_0000;
+const SS_AUTODISARM: u64 = 1 << 31;
+const SI_TKILL: i32 = -6;
+const SI_KERNEL: i32 = 0x80;
+const ILL_ILLOPN: i32 = 2;
+/// Linux's `struct ucontext`, `struct siginfo`, and where `uc_stack` and `uc_mcontext` start.
+const UC_SIZE: u64 = 304;
+const UC_STACK: u64 = 16;
+const UC_MCONTEXT: u64 = 40;
+const UC_SIGMASK: u64 = UC_MCONTEXT + 256;
+const INFO_SIZE: u64 = 128;
+/// The red zone below a guest's stack pointer, which a frame skips.
+const RED_ZONE: u64 = 128;
+/// The general registers of a `sigcontext`, and of glibc's `gregs`, in their order.
+const SIGCONTEXT: [usize; 16] = [8, 9, 10, 11, 12, 13, 14, 15, 7, 6, 5, 3, 2, 0, 1, 4];
+/// The flags `rt_sigreturn` restores: CF, PF, AF, ZF, SF, DF, OF and AC.
+const RESTORED_FLAGS: u64 = 0x1 | 0x4 | 0x10 | 0x40 | 0x80 | 0x400 | 0x800 | 0x4_0000;
+/// The flags a handler starts with clear: TF, DF and RF.
+const HANDLER_CLEARS: u64 = 0x100 | 0x400 | 0x1_0000;
+
+/// Signals the host caught for the guest, not yet taken by a guest thread.
+static CAUGHT: AtomicU64 = AtomicU64::new(0);
+
+pub fn bit(signal: i32) -> u64 {
+	1 << (signal - 1)
+}
+
+/// Signals no mask blocks.
+const UNBLOCKABLE: u64 = 1 << (libc::SIGKILL - 1) | 1 << (libc::SIGSTOP - 1);
+
+/// What one delivery tells a handler in its `siginfo`.
+#[derive(Clone, Copy)]
+pub struct Info {
+	pub code: i32,
+	/// The sender, for a signal a process sent.
+	pub pid: u64,
+	/// The faulting address, for a fault.
+	pub addr: u64,
+}
+
+/// In a forked child, which inherits none of its parent's pending signals.
+pub fn forked() {
+	CAUGHT.store(0, Ordering::SeqCst);
+}
+
+/// Installs the host handlers that every guest needs, and an alternate stack for this thread.
+pub fn install() -> AltStack {
+	for signal in FAULTS {
+		host_action(signal, faulted as *const () as usize, libc::SA_NODEFER);
+	}
+	host_action(WAKE, wake as *const () as usize, 0);
+	host_thread()
+}
+
+/// The host stack a fault on a guest's overflowed stack runs its handler on.
+pub struct AltStack {
+	_stack: memmap2::MmapMut,
+}
+
+/// Gives the calling translator thread an alternate stack of its own.
+pub fn host_thread() -> AltStack {
+	let stack = memmap2::MmapMut::map_anon(64 << 10).expect("cannot map a signal stack");
+	let ss = libc::stack_t {
+		ss_sp: stack.as_ptr() as *mut _,
+		ss_flags: 0,
+		ss_size: stack.len(),
+	};
+	// SAFETY: the stack outlives the thread's use of it, as the thread holds it.
+	assert_eq!(unsafe { libc::sigaltstack(&ss, std::ptr::null_mut()) }, 0);
+	AltStack { _stack: stack }
+}
+
+// The host's handlers return through this, as glibc's do through its own.
+std::arch::global_asm!(".globl swolesim_restore", "swolesim_restore:", "mov eax, 15", "syscall");
+
+unsafe extern "C" {
+	fn swolesim_restore();
+}
+
+/// Sets the host's action for `signal` with the kernel's own call, which, unlike glibc's, takes
+/// the signals glibc keeps for itself, that a guest's glibc uses.
+fn host_action(signal: i32, handler: usize, flags: i32) {
+	let flags = flags as u64
+		| SA_RESTORER
+		| if handler > 1 {
+			(libc::SA_SIGINFO | libc::SA_ONSTACK) as u64
+		} else {
+			0
+		};
+	let action = [handler as u64, flags, swolesim_restore as *const () as u64, 0];
+	// SAFETY: a kernel sigaction, with a restorer that returns from the handler.
+	let ret = unsafe {
+		libc::syscall(
+			libc::SYS_rt_sigaction,
+			signal,
+			action.as_ptr(),
+			std::ptr::null_mut::<u64>(),
+			8,
+		)
+	};
+	assert_eq!(ret, 0, "cannot set the host's action for signal {signal}");
+}
+
+/// The signals the host ignores, which a new guest starts out ignoring.
+pub fn host_ignored() -> u64 {
+	(1..WAKE)
+		.filter(|&signal| {
+			let mut action = [0u64; 4];
+			// SAFETY: queries the disposition without changing it.
+			let ret = unsafe {
+				libc::syscall(
+					libc::SYS_rt_sigaction,
+					signal,
+					std::ptr::null::<u64>(),
+					action.as_mut_ptr(),
+					8,
+				)
+			};
+			ret == 0 && action[0] == libc::SIG_IGN as u64
+		})
+		.fold(0, |mask, signal| mask | bit(signal))
+}
+
+/// `rt_sigaction`: the guest's disposition of `signal`, which the host mirrors unless a fault
+/// raises it.
+pub fn action(d: &mut Dbt, signal: u64, new: Option<[u64; 4]>) -> Result<[u64; 4], i64> {
+	let einval = Err(-(libc::EINVAL as i64));
+	let Ok(signal @ 1..=64) = i32::try_from(signal) else {
+		return einval;
+	};
+	assert_ne!(signal, WAKE, "signal {WAKE} is SwoleSim's own");
+	let old = d.sigactions[signal as usize - 1];
+	if let Some(new) = new {
+		if matches!(signal, libc::SIGKILL | libc::SIGSTOP) {
+			return einval;
+		}
+		set(d, signal, new);
+	}
+	Ok(old)
+}
+
+fn set(d: &mut Dbt, signal: i32, action: [u64; 4]) {
+	let [handler, flags, ..] = action;
+	assert!(
+		handler <= 1 || flags & SA_RESTORER != 0,
+		"a guest handler for signal {signal} without a restorer"
+	);
+	d.sigactions[signal as usize - 1] = action;
+	if !FAULTS.contains(&signal) {
+		let keep = if signal == libc::SIGCHLD {
+			flags as i32 & (libc::SA_NOCLDSTOP | libc::SA_NOCLDWAIT)
+		} else {
+			0
+		};
+		host_action(
+			signal,
+			if handler <= 1 { handler as usize } else { caught as *const () as usize },
+			keep,
+		);
+	}
+}
+
+/// Starts ignoring each signal in `ignored`, as a new guest inherits.
+pub fn ignore(d: &mut Dbt, ignored: u64) {
+	for signal in (1..WAKE).filter(|&signal| ignored & bit(signal) != 0) {
+		if !matches!(signal, libc::SIGKILL | libc::SIGSTOP) {
+			set(d, signal, [libc::SIG_IGN as u64, 0, 0, 0]);
+		}
+	}
+}
+
+/// The signals the guest ignores, which an `execve` keeps.
+pub fn ignored(d: &Dbt) -> u64 {
+	(1..WAKE)
+		.filter(|&signal| d.sigactions[signal as usize - 1][0] == libc::SIG_IGN as u64)
+		.fold(0, |mask, signal| mask | bit(signal))
+}
+
+/// Sends `signal` to the guest thread `tid`, or to the process, as `tgkill` and `kill` do.
+pub fn send(d: &mut Dbt, s: &mut State, tid: Option<u64>, signal: u64) -> i64 {
+	let Ok(signal @ 0..=64) = i32::try_from(signal) else {
+		return -(libc::EINVAL as i64);
+	};
+	assert_ne!(signal, WAKE, "signal {WAKE} is SwoleSim's own");
+	let Some(tid) = tid else {
+		if signal != 0 {
+			d.pending |= bit(signal);
+		}
+		return 0;
+	};
+	if tid == s.tid {
+		if signal != 0 {
+			s.pending |= bit(signal);
+		}
+		return 0;
+	}
+	let Some(thread) = d.threads.get(&tid) else {
+		return -(libc::ESRCH as i64);
+	};
+	if signal != 0 {
+		// SAFETY: the thread is parked, as the caller holds the lock.
+		unsafe { (*thread.state).pending |= bit(signal) };
+		// SAFETY: interrupts the host thread if it blocks for its guest thread.
+		unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), thread.host, WAKE) };
+	}
+	0
+}
+
+/// Whether a signal the calling thread would take now restarts a call it interrupted.
+pub fn restarts(d: &mut Dbt, s: &State) -> Option<bool> {
+	d.pending |= CAUGHT.swap(0, Ordering::SeqCst);
+	let ready = (s.pending | d.pending) & !s.sigmask;
+	(ready != 0).then(|| {
+		let signal = ready.trailing_zeros() as usize;
+		d.sigactions[signal][0] > 1 && d.sigactions[signal][1] & libc::SA_RESTART as u64 != 0
+	})
+}
+
+/// Delivers the signals the calling thread takes before it runs the guest at `rip`, as Linux
+/// does on return to user space, returning where the guest continues.
+pub fn deliver(d: &mut Dbt, s: &mut State, rip: u64) -> u64 {
+	d.pending |= CAUGHT.swap(0, Ordering::SeqCst);
+	loop {
+		let ready = (s.pending | d.pending) & !s.sigmask;
+		if ready == 0 {
+			return rip;
+		}
+		let signal = ready.trailing_zeros() as i32 + 1;
+		let directed = s.pending & bit(signal) != 0;
+		if directed {
+			s.pending &= !bit(signal);
+		} else {
+			d.pending &= !bit(signal);
+		}
+		let info = Info {
+			code: if directed { SI_TKILL } else { libc::SI_USER },
+			pid: d.vpid(),
+			addr: 0,
+		};
+		if let Some(handler) = take(d, s, signal, info, rip, None) {
+			return handler;
+		}
+	}
+}
+
+/// A fault in translated code, or a trapping instruction: the guest's handler for it, or the
+/// process dies of it, since Linux forces a fault the guest blocks or ignores to its default.
+pub fn fault(d: &mut Dbt, s: &mut State, fault: &Fault) -> u64 {
+	let signal = fault.signal as i32;
+	let [handler, ..] = d.sigactions[signal as usize - 1];
+	if handler <= 1 || s.sigmask & bit(signal) != 0 {
+		die(signal, fault.rip, Some(fault.addr));
+	}
+	let info = Info {
+		code: fault.code as i32,
+		pid: 0,
+		addr: fault.addr,
+	};
+	take(d, s, signal, info, fault.rip, Some(fault)).expect("a guest handler")
+}
+
+/// A trapping instruction's fault, as Linux describes it.
+pub fn trap(signal: i32, rip: u64) -> Fault {
+	let (code, addr, trapno) = match signal {
+		libc::SIGTRAP => (SI_KERNEL, 0, 3),
+		libc::SIGILL => (ILL_ILLOPN, rip, 6),
+		_ => (SI_KERNEL, 0, 13),
+	};
+	Fault {
+		signal: signal as u64,
+		code: code as u64,
+		addr,
+		rip,
+		trapno,
+		err: 0,
+	}
+}
+
+/// Takes `signal` by its disposition: the handler's address, once its frame is built, or none
+/// for a signal ignored.
+fn take(d: &mut Dbt, s: &mut State, signal: i32, info: Info, rip: u64, fault: Option<&Fault>) -> Option<u64> {
+	let action = d.sigactions[signal as usize - 1];
+	match action[0] {
+		1 => None,
+		0 => match signal {
+			libc::SIGCHLD | libc::SIGURG | libc::SIGWINCH | libc::SIGCONT => None,
+			libc::SIGSTOP | libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU => {
+				panic!("unsupported guest stop by signal {signal}")
+			}
+			_ => die(signal, rip, None),
+		},
+		_ => Some(frame(d, s, signal, info, rip, fault, action)),
+	}
+}
+
+/// Ends the process by `signal`, as its default action does natively.
+fn die(signal: i32, rip: u64, addr: Option<u64>) -> ! {
+	let addr = addr.map_or_else(String::new, |addr| format!(" accessing {addr:#x}"));
+	eprintln!("swole: SwoleSim's guest died of signal {signal} at {rip:#x}{addr}");
+	// SAFETY: restores the default action, which ends this process, and raises it unblocked.
+	unsafe {
+		libc::signal(signal, libc::SIG_DFL);
+		let mut set: libc::sigset_t = std::mem::zeroed();
+		libc::sigemptyset(&mut set);
+		libc::sigaddset(&mut set, signal);
+		libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+		libc::raise(signal);
+		libc::_exit(128 + signal)
+	}
+}
+
+fn write<T: Copy>(at: u64, value: T) {
+	// SAFETY: the frame lies on the guest's stack, writable as Linux requires; a frame that
+	// cannot be written ends the guest, as it would natively.
+	unsafe { (at as *mut T).write_unaligned(value) };
+}
+
+fn read<T: Copy>(at: u64) -> T {
+	// SAFETY: the guest's frame, as the handler returned it.
+	unsafe { (at as *const T).read_unaligned() }
+}
+
+/// Whether `sp` lies on the guest thread's alternate signal stack.
+fn on_altstack(s: &State, sp: u64) -> bool {
+	let [base, flags, size] = s.altstack;
+	flags & libc::SS_DISABLE as u64 == 0 && sp > base && sp - base <= size
+}
+
+/// Builds `signal`'s frame on the guest's stack, as Linux's `setup_rt_frame` does, and starts
+/// its handler, whose address it returns.
+fn frame(
+	d: &mut Dbt,
+	s: &mut State,
+	signal: i32,
+	info: Info,
+	rip: u64,
+	fault: Option<&Fault>,
+	[handler, flags, restorer, mask]: [u64; 4],
+) -> u64 {
+	let sp = s.gpr[reg::RSP];
+	let on = on_altstack(s, sp);
+	let switch = flags & libc::SA_ONSTACK as u64 != 0 && s.altstack[1] & libc::SS_DISABLE as u64 == 0 && !on;
+	let top = if switch {
+		s.altstack[0] + s.altstack[2]
+	} else {
+		sp - RED_ZONE
+	};
+	let fpstate = (top - d.xsave_size) & !63;
+	let frame = ((fpstate - (8 + UC_SIZE + INFO_SIZE)) & !15) - 8;
+	let uc = frame + 8;
+	let info_at = uc + UC_SIZE;
+	assert!(
+		d.mem.covers(frame, top),
+		"signal {signal}'s frame at {frame:#x} lies outside guest memory"
+	);
+	write(frame, restorer);
+	write(uc, 0u64);
+	write(uc + 8, 0u64);
+	let mut stack = s.altstack;
+	if on {
+		stack[1] |= libc::SS_ONSTACK as u64;
+	}
+	write(uc + UC_STACK, stack[0]);
+	write(uc + UC_STACK + 8, stack[1]);
+	write(uc + UC_STACK + 16, stack[2]);
+	let mc = uc + UC_MCONTEXT;
+	for (k, &r) in SIGCONTEXT.iter().enumerate() {
+		write(mc + 8 * k as u64, s.gpr[r]);
+	}
+	let faulted = fault.is_some();
+	let fault = fault.copied().unwrap_or(Fault {
+		signal: signal as u64,
+		code: 0,
+		addr: 0,
+		rip,
+		trapno: 0,
+		err: 0,
+	});
+	// rip, eflags, then cs, gs, fs and ss, err, trapno, oldmask, cr2, and the vector state.
+	for (k, value) in [
+		rip,
+		s.rflags,
+		0x33 | 0x2b << 48,
+		fault.err,
+		fault.trapno,
+		s.sigmask,
+		fault.addr,
+		fpstate,
+	]
+	.into_iter()
+	.enumerate()
+	{
+		write(mc + 8 * (16 + k as u64), value);
+	}
+	for k in 24..32 {
+		write(mc + 8 * k, 0u64);
+	}
+	write(uc + UC_SIGMASK, s.sigmask);
+	// SAFETY: the info is written whole, then its fields.
+	unsafe { std::ptr::write_bytes(info_at as *mut u8, 0, INFO_SIZE as usize) };
+	write(info_at, signal);
+	write(info_at + 8, info.code);
+	if faulted {
+		write(info_at + 16, info.addr);
+	} else {
+		write(info_at + 16, info.pid as u32);
+		write(info_at + 20, 1000u32);
+	}
+	let xsave = s.base() + state::XSAVE;
+	// SAFETY: the frame's vector state lies below its top, and the save area is the thread's.
+	unsafe {
+		std::ptr::copy_nonoverlapping(xsave as *const u8, fpstate as *mut u8, d.xsave_size as usize);
+		// The handler starts with the initial vector state: XSTATE_BV clear, MXCSR its default.
+		std::ptr::write_bytes(xsave as *mut u8, 0, 576);
+		*((xsave + 24) as *mut u32) = 0x1f80;
+	}
+	s.gpr[reg::RDI] = signal as u64;
+	s.gpr[reg::RSI] = info_at;
+	s.gpr[reg::RDX] = uc;
+	s.gpr[reg::RAX] = 0;
+	s.gpr[reg::RSP] = frame;
+	s.rflags &= !HANDLER_CLEARS;
+	s.sigmask |= mask & !UNBLOCKABLE;
+	if flags & libc::SA_NODEFER as u64 == 0 {
+		s.sigmask |= bit(signal);
+	}
+	if flags & libc::SA_RESETHAND as u64 != 0 {
+		set(d, signal, [0; 4]);
+	}
+	if switch && s.altstack[1] & SS_AUTODISARM != 0 {
+		s.altstack = [0, libc::SS_DISABLE as u64, 0];
+	}
+	handler
+}
+
+/// `rt_sigreturn`: the guest state its frame holds, returning where it resumes.
+pub fn sigreturn(d: &mut Dbt, s: &mut State) -> u64 {
+	let uc = s.gpr[reg::RSP];
+	assert!(
+		d.mem.covers(uc, uc + UC_SIZE),
+		"rt_sigreturn's frame at {uc:#x} lies outside guest memory"
+	);
+	let mc = uc + UC_MCONTEXT;
+	for (k, &r) in SIGCONTEXT.iter().enumerate() {
+		s.gpr[r] = read(mc + 8 * k as u64);
+	}
+	let rip: u64 = read(mc + 8 * 16);
+	let flags: u64 = read(mc + 8 * 17);
+	s.rflags = s.rflags & !RESTORED_FLAGS | flags & RESTORED_FLAGS;
+	let fpstate: u64 = read(mc + 8 * 23);
+	let xsave = s.base() + state::XSAVE;
+	if fpstate == 0 {
+		// SAFETY: the thread's own save area.
+		unsafe {
+			std::ptr::write_bytes(xsave as *mut u8, 0, 576);
+			*((xsave + 24) as *mut u32) = 0x1f80;
+		}
+	} else {
+		assert!(
+			d.mem.covers(fpstate, fpstate + d.xsave_size),
+			"rt_sigreturn's vector state lies outside guest memory"
+		);
+		let (features, compacted): (u64, u64) = (read(fpstate + 512), read(fpstate + 520));
+		if features & !super::xcr0() != 0 || compacted != 0 || read::<u32>(fpstate + 24) & !0xffff != 0 {
+			die(libc::SIGSEGV, rip, None);
+		}
+		// SAFETY: copies a checked standard-format save area into the thread's.
+		unsafe { std::ptr::copy_nonoverlapping(fpstate as *const u8, xsave as *mut u8, d.xsave_size as usize) };
+	}
+	s.sigmask = read::<u64>(uc + UC_SIGMASK) & !UNBLOCKABLE;
+	let flags: u64 = read(uc + UC_STACK + 8);
+	s.altstack = [
+		read(uc + UC_STACK),
+		flags & !(libc::SS_ONSTACK as u64),
+		read(uc + UC_STACK + 16),
+	];
+	rip
+}
+
+/// `sigaltstack`, for the calling guest thread.
+pub fn altstack(d: &Dbt, s: &mut State, new: u64, old: u64) -> i64 {
+	let on = on_altstack(s, s.gpr[reg::RSP]);
+	if old != 0 {
+		assert!(d.mem.covers(old, old + 24), "sigaltstack outside guest memory");
+		let mut current = s.altstack;
+		if on {
+			current[1] |= libc::SS_ONSTACK as u64;
+		}
+		write(old, current[0]);
+		write(old + 8, current[1] as u32);
+		write(old + 16, current[2]);
+	}
+	if new != 0 {
+		assert!(d.mem.covers(new, new + 24), "sigaltstack outside guest memory");
+		let (sp, flags, size): (u64, u32, u64) = (read(new), read(new + 8), read(new + 16));
+		if on {
+			return -(libc::EPERM as i64);
+		}
+		let flags = u64::from(flags);
+		if flags & !(libc::SS_DISABLE as u64 | SS_AUTODISARM) != 0 {
+			return -(libc::EINVAL as i64);
+		}
+		s.altstack = if flags & libc::SS_DISABLE as u64 != 0 {
+			[0, libc::SS_DISABLE as u64, 0]
+		} else if size < libc::MINSIGSTKSZ as u64 {
+			return -(libc::ENOMEM as i64);
+		} else {
+			[sp, flags, size]
+		};
+	}
+	0
+}
+
+/// Notes a signal the host caught for the guest, which the next block boundary delivers.
+extern "C" fn caught(signal: i32, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
+	CAUGHT.fetch_or(bit(signal), Ordering::SeqCst);
+}
+
+/// Only interrupts what its thread blocked in.
+extern "C" fn wake(_: i32, _: *mut libc::siginfo_t, _: *mut libc::c_void) {}
+
+/// A fault: in translated code, the guest's, which resumes in the dispatcher with the guest's
+/// registers as they were before the faulting instruction; elsewhere, the translator's own, which
+/// ends it as it did before this handler. This runs with the guest's FS base, so it touches no
+/// thread-local, allocates nothing, and calls nothing that can set `errno`.
+extern "C" fn faulted(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+	// SAFETY: the kernel passes the interrupted context, and the fault's details.
+	let (g, info) = unsafe { (&mut (*context.cast::<libc::ucontext_t>()).uc_mcontext.gregs, &*info) };
+	let pc = g[libc::REG_RIP as usize] as u64;
+	if !(state::CODE..state::CODE + state::CODE_SIZE).contains(&pc) {
+		// SAFETY: restores the default action, which the returning fault raises again.
+		unsafe { libc::signal(signal, libc::SIG_DFL) };
+		return;
+	}
+	// SAFETY: translated code runs on a thread whose scratch is installed, under the lock.
+	let s = unsafe { &mut *state::state() };
+	// SAFETY: the dispatcher is idle while its thread runs guest code.
+	let d = unsafe { &*s.dbt };
+	for (k, &r) in SIGCONTEXT.iter().enumerate() {
+		s.gpr[r] = g[k] as u64;
+	}
+	s.rflags = g[libc::REG_EFL as usize] as u64;
+	let point = d.jit.point(pc);
+	if let Some(point) = point {
+		s.gpr[reg::RSP] += point.undo.rsp;
+		for (r, slot) in point.undo.regs.into_iter().flatten() {
+			// SAFETY: the slot is in this thread's scratch.
+			s.gpr[r] = unsafe { *((s.base() + state::at(slot)) as *const u64) };
+		}
+		// The block's entries so far stand for a whole block: drop them, as the block never ended.
+		s.trace_ptr -= 8 * point.entries;
+	}
+	s.fault = Fault {
+		signal: signal as u64,
+		code: info.si_code as u64,
+		// SAFETY: a fault's siginfo holds its address.
+		addr: unsafe { info.si_addr() } as u64,
+		rip: point.map_or(0, |point: jit::Point| point.rip),
+		trapno: g[libc::REG_TRAPNO as usize] as u64,
+		err: g[libc::REG_ERR as usize] as u64,
+	};
+	s.exit = jit::FAULT as u64;
+	g[libc::REG_RIP as usize] = state::swolesim_fault as *const () as i64;
+}

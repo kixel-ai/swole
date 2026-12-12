@@ -4996,6 +4996,83 @@ fn exec() {
 	let _ = std::process::Command::new("/bin/true").exec();
 }
 
+static HANDLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GUARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+unsafe extern "C" {
+	fn signal(signal: i32, handler: usize) -> usize;
+	fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+	fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+	fn munmap(addr: *mut u8, len: usize) -> i32;
+	fn gettid() -> i32;
+}
+
+/// Counts each signal, and opens the guard page a store faulted on.
+extern "C" fn on_signal(signal: i32, info: *const u64, _: *mut u8) {
+	HANDLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	if signal == 11 {
+		// SAFETY: a SIGSEGV's siginfo holds the faulting address in its third word.
+		let addr = unsafe { *info.add(2) } as usize;
+		assert_eq!(addr, GUARD.load(std::sync::atomic::Ordering::Relaxed));
+		// SAFETY: the guard page is this benchmark's own mapping.
+		assert_eq!(unsafe { mprotect(addr as *mut u8, 4096, 3) }, 0);
+	}
+}
+
+#[swole::bench]
+fn signals() {
+	use std::sync::atomic::Ordering::Relaxed;
+	let (sent, stored): (u64, u64);
+	// SAFETY: the handlers touch only the statics and the guard page, which the call maps and
+	// unmaps; each asm block declares what it clobbers.
+	unsafe {
+		signal(10, on_signal as *const () as usize);
+		signal(11, on_signal as *const () as usize);
+		let guard = mmap(std::ptr::null_mut(), 4096, 0, 0x22, -1, 0);
+		GUARD.store(guard as usize, Relaxed);
+		// A raw tkill's SIGUSR1 runs its handler before the next instruction, which finds the
+		// registers it left.
+		std::arch::asm!(
+			"mov r12, 0x5157", "syscall", "mov {kept}, r12",
+			kept = out(reg) sent, inlateout("rax") 200u64 => _, in("rdi") gettid(), in("rsi") 10,
+			out("rcx") _, out("r11") _, out("r12") _,
+		);
+		// The store faults on the guard page, and runs again once the handler opens it.
+		std::arch::asm!(
+			"mov r13, 0x1234", "mov byte ptr [{guard}], 7", "mov {kept}, r13",
+			guard = in(reg) guard, kept = out(reg) stored, out("r13") _,
+		);
+		assert_eq!(guard.read_volatile(), 7);
+		assert_eq!(munmap(guard, 4096), 0);
+		signal(10, 0);
+		signal(11, 0);
+	}
+	assert_eq!((sent, stored), (0x5157, 0x1234));
+	assert_eq!(HANDLED.swap(0, Relaxed), 2);
+}
+
+struct Worker {
+	send: std::sync::mpsc::Sender<u64>,
+	recv: std::sync::mpsc::Receiver<u64>,
+}
+
+fn worker() -> Worker {
+	let (send, work) = std::sync::mpsc::channel::<u64>();
+	let (done, recv) = std::sync::mpsc::channel();
+	std::thread::spawn(move || {
+		for n in work {
+			done.send((0..n).map(black_box).sum()).unwrap();
+		}
+	});
+	Worker { send, recv }
+}
+
+#[swole::bench(setup = worker)]
+fn handed(worker: &Worker) -> u64 {
+	worker.send.send(10_000).unwrap();
+	worker.recv.recv().unwrap()
+}
+
 #[swole::bench]
 fn file() -> bool {
 	std::path::Path::new("fixture.bin").exists()
@@ -5182,10 +5259,22 @@ fn main() { swole::main(); }
 			"{err}"
 		);
 	}
-	for name in ["low_mappings", "short_loop_branches", "absolute_sleep"] {
+	for name in ["low_mappings", "short_loop_branches", "absolute_sleep", "signals"] {
 		let (err, row) = run(name, true, true, "abc");
-		assert!(row.is_some(), "{err}");
+		let row = row.unwrap_or_else(|| panic!("{err}"));
+		assert_eq!(row["threaded"], false, "{row}");
 	}
+	// Another thread's work counts, as under Valgrind, and labels the count threaded.
+	for name in ["spawn", "handed"] {
+		let (err, row) = run(name, true, true, "abc");
+		let row = row.unwrap_or_else(|| panic!("{err}"));
+		assert_eq!(row["threaded"], true, "{row}");
+	}
+	let (_, handed) = run("handed", true, true, "abc");
+	assert!(
+		handed.unwrap()["head"]["instructions"]["value"].as_f64().unwrap() > 10_000.0,
+		"the worker's loop counts"
+	);
 
 	for (name, expected) in [
 		("getenv", "its measured call read the environment variable SIM_UNPINNED"),
@@ -5193,8 +5282,8 @@ fn main() { swole::main(); }
 		("file", "its measured call called"),
 		("executable_path", "its measured call called readlink on /proc/self/exe"),
 		("writable_code", "mprotect of executable guest code is unsupported"),
-		("spawn", "unsupported thread or process creation"),
-		("exec", "unsupported execve"),
+		// Its first, unmeasured call replaces the harness with /bin/true.
+		("exec", "SwoleSim should measure a/benches/e.rs::exec alone, but measured []"),
 	] {
 		let (err, row) = run(name, true, true, "abc");
 		assert!(row.is_none() && err.contains(expected), "{err}");

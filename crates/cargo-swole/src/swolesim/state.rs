@@ -6,6 +6,8 @@ pub const REGION_SIZE: u64 = 0x0100_0000;
 pub const XSAVE: u64 = 0x1000;
 const MXCSR: u64 = XSAVE + 24;
 const HOST_XSAVE: u64 = 0x1_0000;
+/// The bytes of the guest's save area that a new thread or a signal frame copies.
+pub const XSAVE_SIZE: u64 = HOST_XSAVE - XSAVE;
 /// The guest's next rdtsc values, which translated code reads without leaving the cache.
 pub const TSC: u64 = 0x2_0000;
 pub const TSC_ENTRIES: u64 = 0x4000;
@@ -74,6 +76,36 @@ pub struct State {
 	pub scratch: [u64; 8],
 	pub tsc_left: u64,
 	pub tsc_ptr: u64,
+	/// The guest thread's id, as the guest sees it.
+	pub tid: u64,
+	/// The guest thread's blocked signals, bit `n - 1` for signal `n`.
+	pub sigmask: u64,
+	/// Signals sent to this guest thread alone, not yet delivered.
+	pub pending: u64,
+	/// The guest's alternate signal stack: `ss_sp`, `ss_flags`, `ss_size`.
+	pub altstack: [u64; 3],
+	/// What the last fault in translated code was, for its [`super::jit::Exit::Fault`].
+	pub fault: Fault,
+}
+
+/// A hardware fault in translated code, with the guest's registers already in [`State`].
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Fault {
+	pub signal: u64,
+	pub code: u64,
+	pub addr: u64,
+	/// The guest instruction that faulted, which the signal frame resumes at.
+	pub rip: u64,
+	pub trapno: u64,
+	pub err: u64,
+}
+
+impl State {
+	/// This thread's scratch base, which `State` starts.
+	pub fn base(&self) -> u64 {
+		std::ptr::from_ref(self).addr() as u64
+	}
 }
 
 /// The calling translator thread's scratch base, installed before entering the guest.
@@ -88,7 +120,7 @@ pub fn state() -> *mut State {
 	base() as *mut State
 }
 
-/// Owns the scratch for this child and installs it as the calling thread's GS base.
+/// Owns the scratch for one guest thread and installs it as the calling thread's GS base.
 pub fn install() -> Result<memmap2::MmapMut, String> {
 	// SAFETY: getauxval reads the worker's auxiliary vector.
 	let hwcap2 = unsafe { libc::getauxval(libc::AT_HWCAP2) };
@@ -100,10 +132,14 @@ pub fn install() -> Result<memmap2::MmapMut, String> {
 	}
 	let scratch = memmap2::MmapMut::map_anon(REGION_SIZE as usize)
 		.map_err(|e| format!("cannot allocate translator scratch: {e}"))?;
-	// SAFETY: the child owns GS, and the mapping is held until process exit.
+	// SAFETY: the thread owns GS, and holds the mapping until its guest thread ends.
 	unsafe {
 		std::arch::asm!("wrgsbase {}", in(reg) scratch.as_ptr().addr(), options(nomem, nostack, preserves_flags))
 	};
+	// XRSTOR loads MXCSR from the legacy area even with the SSE state bit clear: the default,
+	// until a parent's state replaces it.
+	// SAFETY: the area lies within the scratch just mapped.
+	unsafe { *((scratch.as_ptr().addr() as u64 + MXCSR) as *mut u32) = 0x1f80 };
 	Ok(scratch)
 }
 
@@ -121,7 +157,10 @@ pub mod reg {
 
 unsafe extern "C" {
 	pub fn swolesim_enter();
-	pub fn swolesim_start() -> !;
+	/// Where a fault in translated code resumes, with the guest's registers saved in [`State`].
+	pub fn swolesim_fault();
+	/// Runs this thread's guest thread from its [`State`] until it ends.
+	pub fn swolesim_run();
 }
 
 macro_rules! gprs {
@@ -177,6 +216,7 @@ std::arch::global_asm!(
 	gprs!("SAVE"),
 	"rdfsbase rax",
 	"mov qword ptr gs:[{fs}], rax",
+	"swolesim_host:",
 	"mov rax, qword ptr gs:[{dbt_fs}]",
 	"wrfsbase rax",
 	"mov eax, -1",
@@ -185,6 +225,8 @@ std::arch::global_asm!(
 	"xrstor64 gs:[{host_xsave}]",
 	"cld",
 	"call {dispatch}",
+	"test al, al",
+	"jnz swolesim_stop",
 	"swolesim_resume:",
 	"mov eax, -1",
 	"mov edx, -1",
@@ -196,20 +238,42 @@ std::arch::global_asm!(
 	gprs!("LOAD"),
 	"mov rsp, qword ptr gs:[32]",
 	"jmp qword ptr gs:[{next}]",
-	".globl swolesim_start",
-	"swolesim_start:",
-	"and rsp, -16",
+	// The fault handler saved the guest's registers and flags; the kernel restored its FS base
+	// and vector state.
+	".globl swolesim_fault",
+	"swolesim_fault:",
+	"mov rsp, qword ptr gs:[{dbt_rsp}]",
+	"rdfsbase rax",
+	"mov qword ptr gs:[{fs}], rax",
+	"jmp swolesim_host",
+	".globl swolesim_run",
+	"swolesim_run:",
+	"push rbx",
+	"push rbp",
+	"push r12",
+	"push r13",
+	"push r14",
+	"push r15",
+	"sub rsp, 8",
 	"mov qword ptr gs:[{dbt_rsp}], rsp",
 	"rdfsbase rax",
 	"mov qword ptr gs:[{dbt_fs}], rax",
 	"mov eax, -1",
 	"mov edx, -1",
 	"xsave64 gs:[{host_xsave}]",
-	// XRSTOR can load MXCSR from the legacy area even with the SSE state bit clear.
-	"mov dword ptr gs:[{mxcsr}], 0x1f80",
 	"jmp swolesim_resume",
+	// The dispatcher ended this guest thread: return from `swolesim_run` with the host's state.
+	"swolesim_stop:",
+	"mov rsp, qword ptr gs:[{dbt_rsp}]",
+	"add rsp, 8",
+	"pop r15",
+	"pop r14",
+	"pop r13",
+	"pop r12",
+	"pop rbp",
+	"pop rbx",
+	"ret",
 	xsave = const XSAVE,
-	mxcsr = const MXCSR,
 	host_xsave = const HOST_XSAVE,
 	dbt_rsp = const slot::DBT_RSP * 8,
 	dbt_fs = const slot::DBT_FS * 8,

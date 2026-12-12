@@ -6,9 +6,12 @@ mod jit;
 mod loader;
 mod mem;
 mod observe;
+mod process;
+mod signal;
 mod sim;
 mod state;
 mod symbols;
+mod thread;
 
 use std::collections::BTreeSet;
 use std::ffi::{CString, OsStr};
@@ -148,11 +151,12 @@ fn xcr0() -> u64 {
 
 #[derive(Serialize, Deserialize)]
 struct Request {
-	/// Full argv, starting with the guest executable.
+	/// The guest executable.
+	program: Vec<u8>,
+	/// Its full argv.
 	args: Vec<Vec<u8>>,
 	env: Vec<Vec<u8>>,
-	result: Option<PathBuf>,
-	cpu: String,
+	launch: process::Launch,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -174,15 +178,18 @@ struct Dump {
 	costs: [u64; 13],
 	heap: heap::Counts,
 	functions: Vec<((String, String), [u64; 13])>,
+	/// Whether another guest thread ran while it counted.
+	threaded: bool,
 }
 
-fn launch(command: &Command, result: Option<&Path>, cpu: &str) -> Result<(Command, Request), String> {
+fn launch(command: &Command, reports: Option<&Path>, cpu: &str) -> Result<(Command, Request), String> {
 	let mut worker = Command::new(crate::perf::helper()?);
 	worker.arg(WORKER).env_clear().stdin(Stdio::piped());
 	if let Some(cwd) = command.get_current_dir() {
 		worker.current_dir(cwd);
 	}
-	let args = std::iter::once(command.get_program())
+	let program = command.get_program();
+	let args = std::iter::once(program)
 		.chain(command.get_args())
 		.map(|arg| arg.as_bytes().to_vec())
 		.collect();
@@ -190,19 +197,21 @@ fn launch(command: &Command, result: Option<&Path>, cpu: &str) -> Result<(Comman
 		.iter()
 		.map(|(key, value)| [key.as_bytes(), b"=", value.as_bytes()].concat())
 		.collect();
+	// The launch's temporary library path aliases, beside the staged executable.
+	let aliases = reports.and_then(|_| Path::new(program).parent()).map(|dir| dir.join(".lib"));
 	Ok((
 		worker,
 		Request {
+			program: program.as_bytes().to_vec(),
 			args,
 			env,
-			result: result.map(Path::to_owned),
-			cpu: cpu.to_owned(),
+			launch: process::Launch::new(reports.map(Path::to_owned), aliases, cpu.to_owned()),
 		},
 	))
 }
 
-fn run(command: &Command, result: Option<&Path>, cpu: usize, policy: &str) -> Result<std::process::Output, String> {
-	let (mut worker, request) = launch(command, result, policy)?;
+fn run(command: &Command, reports: Option<&Path>, cpu: usize, policy: &str) -> Result<std::process::Output, String> {
+	let (mut worker, request) = launch(command, reports, policy)?;
 	crate::perf::pin_command(&mut worker, &[cpu]);
 	let mut child = worker
 		.stdout(Stdio::piped())
@@ -250,12 +259,23 @@ pub(crate) fn worker() -> Result<(), String> {
 		// SAFETY: an error in translated code must never unwind across the context switch.
 		unsafe { libc::_exit(125) };
 	}));
-	let mut packet = Vec::new();
-	std::io::stdin()
-		.read_to_end(&mut packet)
-		.map_err(|e| format!("cannot read guest launch: {e}"))?;
-	let Request { args, env, result, cpu } =
-		serde_json::from_slice(&packet).map_err(|e| format!("cannot decode guest launch: {e}"))?;
+	// The runner's launch comes on stdin, an `execve`'s in the descriptor it names.
+	let packet = match std::env::args_os().nth(2) {
+		Some(fd) => process::passed(&fd)?,
+		None => {
+			let mut packet = Vec::new();
+			std::io::stdin()
+				.read_to_end(&mut packet)
+				.map_err(|e| format!("cannot read guest launch: {e}"))?;
+			packet
+		}
+	};
+	let Request {
+		program,
+		args,
+		env,
+		mut launch,
+	} = serde_json::from_slice(&packet).map_err(|e| format!("cannot decode guest launch: {e}"))?;
 	let strings = |items: Vec<Vec<u8>>| {
 		items
 			.into_iter()
@@ -265,29 +285,33 @@ pub(crate) fn worker() -> Result<(), String> {
 	};
 	let argv = strings(args)?;
 	let envp = strings(env)?;
-	let program = argv
-		.first()
-		.ok_or("SwoleSim requires a guest executable")?
-		.to_str()
-		.map_err(|_| "SwoleSim requires a UTF-8 guest executable path")?;
+	let program = String::from_utf8(program).map_err(|_| "SwoleSim requires a UTF-8 guest executable path")?;
 
-	let _scratch = state::install()?;
+	let scratch = state::install()?;
+	let altstack = signal::install();
 	let code = mem::code()?;
 	let cpuid = cpuid();
-	if cpu_description(&cpuid) != cpu {
+	if cpu_description(&cpuid) != launch.cpu {
 		return Err("SwoleSim worker's pinned CPU differs from the fingerprint".to_owned());
 	}
 	let aux = loader::Auxv {
 		hwcap: cpuid.get(&(1, 0)).map_or(0, |r| r[3] as u64),
 		minsigstksz: cpuid.get(&(0xd, 0)).map_or(2048, |r| r[1] as u64 + 1024),
 	};
-	let aliases = result
-		.as_ref()
-		.and_then(|_| Path::new(program).parent())
-		.map(|dir| dir.join(".lib"));
-	let mut d = Dbt::new(cpuid, result, code.as_ptr() as u64);
-	let loaded = loader::load(program, &argv, &envp, aux, &mut d.mem);
+	launch.ignored |= signal::host_ignored();
+	let exec = launch.image > 0;
+	let aliases = launch.aliases.clone();
+	let sigmask = launch.sigmask;
+	let ignored = launch.ignored;
+	let mut d = Dbt::new(cpuid, launch, code.as_ptr() as u64);
+	signal::ignore(&mut d, ignored);
+	let loaded = loader::load(&program, &argv, &envp, aux, &mut d.mem);
 	d.observe = observe::Observations::new(&envp, &loaded, aliases);
+	if exec {
+		// The runner's own launch is the build's; an image a guest exec'd is the host's.
+		let exe = Path::new(&loaded.exe);
+		d.observe.library(exe, exe);
+	}
 	d.exe = loaded.exe;
 	d.dynamic = loaded.interpreter_path.is_some();
 	if let Some(path) = loaded.interpreter_path {
@@ -307,17 +331,49 @@ pub(crate) fn worker() -> Result<(), String> {
 	s.gpr[state::reg::RSP] = loaded.sp;
 	s.rflags = 0x202;
 	s.enter = state::swolesim_enter as *const () as u64;
-	s.next = d.code_for(loaded.entry, 0);
+	s.tid = d.vpid();
+	s.sigmask = sigmask;
+	s.altstack = [0, libc::SS_DISABLE as u64, 0];
+	d.next_tid = d.vpid() + 1;
+	d.threads.insert(s.tid, thread::Thread::new(s, 0));
 	Dbt::reset_trace(s);
-	s.dbt = Box::into_raw(Box::new(d));
-	// SAFETY: the guest's initial context and code cache are live until the child exits.
-	unsafe { state::swolesim_start() }
+	thread::acquire();
+	d.unpark(s);
+	let dbt = Box::into_raw(Box::new(d));
+	s.dbt = dbt;
+	// SAFETY: the lock is held, and the dispatcher was just installed.
+	let _ = unsafe { &mut *dbt }.go(s, loaded.entry);
+	// SAFETY: the guest's initial context and code cache are live until the process exits, which
+	// its last guest thread's exit does: this thread parks once its own guest thread ends.
+	unsafe { state::swolesim_run() };
+	drop((scratch, altstack, code));
+	unreachable!("the first guest thread's host thread outlives it")
 }
 
-/// Run the guest for one job and parse its single-pass result.
+/// Each report the images of a job's processes wrote to `dir`, in file name order.
+fn reports(dir: &Path) -> Result<Vec<Report>, String> {
+	let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+		.map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+		.map(|entry| entry.map(|entry| entry.path()))
+		.collect::<Result<_, _>>()
+		.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+	paths.sort();
+	paths
+		.iter()
+		.map(|path| {
+			let file = std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+			serde_json::from_reader(std::io::BufReader::new(file))
+				.map_err(|e| format!("cannot read {}: {e}", path.display()))
+		})
+		.collect()
+}
+
+/// Run the guest for one job, following every process it starts, and parse the single-pass
+/// result each image wrote.
 pub(crate) fn count(job: &crate::Job, dir: &Path, cpu: usize, policy: &str) -> crate::Measured {
-	let result = dir.join("counts.jsonl");
-	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+	let label = &job.label;
+	let results = dir.join("swolesim");
+	std::fs::create_dir_all(&results).map_err(|e| format!("cannot create {}: {e}", results.display()))?;
 	let mut command = job.command();
 	let layout = launch_layout(crate::launched(&command).keys().map(|name| name.as_os_str()));
 	command
@@ -329,119 +385,154 @@ pub(crate) fn count(job: &crate::Job, dir: &Path, cpu: usize, policy: &str) -> c
 		.env(crate::ONE_CPU, "1");
 	let launch = crate::Launch::new(&command, &job.owned, &[])?;
 	let command = launch.command(&command);
-	let output = run(&command, Some(&result), cpu, policy).map_err(|e| format!("{}: {e}", job.label))?;
+	let output = run(&command, Some(&results), cpu, policy).map_err(|e| format!("{label}: {e}"))?;
 	std::fs::write(dir.join("stdout"), &output.stdout).map_err(|e| e.to_string())?;
 	std::fs::write(dir.join("stderr"), &output.stderr).map_err(|e| e.to_string())?;
 	let stdout = String::from_utf8_lossy(&output.stdout);
-	let Report {
-		dumps,
-		trace,
-		evidence,
-		libraries,
-		enumerated,
-		mut metadata,
-		cache_partial,
-		allocator_reaches,
-		libc,
-	} = serde_json::from_reader(std::fs::File::open(&result).map_err(|e| e.to_string())?)
-		.map_err(|e| format!("cannot read {}: {e}", result.display()))?;
-	let [dump] = dumps.as_slice() else {
-		return Err(format!(
-			"{}: SwoleSim expected one benchmark dump, got {}",
-			job.label,
-			dumps.len()
-		));
-	};
-	if job.expect.as_deref() != Some(dump.name.as_str()) || dump.costs[0] == 0 {
-		return Err(format!(
-			"{}: SwoleSim measured nothing or measured the wrong benchmark {:?}",
-			job.label, dump.name
-		));
-	}
-	let costs = crate::callgrind::Costs(dump.costs);
-	let mut details = costs.measures();
+	let images = reports(&results).map_err(|e| format!("{label}: {e}"))?;
 	let mut recorded = crate::recorded::parse(&stdout)?;
-	details.extend(recorded.remove(&dump.name).unwrap_or_default());
-	crate::recorded::distinct(&dump.name, &details)?;
-	if let Some(name) = recorded.keys().next() {
-		return Err(format!("{} recorded counts for unmeasured {name}", job.label));
-	}
-	let allocs = if !job.watched() {
-		None
-	} else if !allocator_reaches.ok_or_else(|| format!("{}: harness did not probe its global allocator", job.label))? {
-		eprintln!(
-			"swole: {}'s global allocator never reaches SwoleSim's libc hooks",
-			job.label
-		);
-		Some(crate::heap::Allocs::Bypassed)
-	} else {
-		let setup = dump
-			.heap
-			.setup
-			.ok_or_else(|| format!("{}: harness did not bracket its setup for SwoleSim", job.label))?;
-		let measures = crate::heap::MEASURES
-			.iter()
-			.zip([
-				dump.heap.allocs as f64,
-				dump.heap.bytes as f64,
-				dump.heap.peak as f64,
-				dump.heap.retained as f64,
-				setup as f64,
-			])
-			.map(|(&(name, unit), value)| crate::Measure::new(name, value, unit))
-			.collect();
-		Some(crate::heap::Allocs::Counted { measures })
-	};
-	let functions = dump
-		.functions
-		.iter()
-		.map(|((object, name), costs)| {
-			(
-				crate::callgrind::Function {
-					name: name.clone(),
-					object: object.clone(),
-				},
-				crate::callgrind::Costs(*costs),
-			)
-		})
-		.collect();
-	let libc = Some(crate::fingerprint::validate_libc_record(&libc)?);
-	metadata.insert(layout);
+	let declared = crate::metrics::Throughput::declared(&stdout)?;
 	let mut inputs = crate::inputs::Trace {
-		processes: 1,
-		libraries,
-		metadata,
-		cache_partial,
+		window: true,
 		..Default::default()
 	};
-	inputs.parse(&trace, Some(&evidence))?;
-	inputs.linked_library_path(launch.library_path_read().as_ref());
-	if enumerated {
-		// The ordered set of names and values can affect an array scan even when it
-		// only tests pointers. Use the command before its temporary path aliases.
-		let mut hash = blake3::Hasher::new();
-		for (name, value) in crate::launched(&job.command) {
-			hash.update(name.as_encoded_bytes());
-			hash.update(b"\0");
-			hash.update(value.as_encoded_bytes());
-			hash.update(b"\0");
+	let mut libcs = BTreeSet::new();
+	let mut measured = Vec::new();
+	let processes = images.len();
+	let mut measuring = 0;
+	for image in images {
+		let Report {
+			dumps,
+			trace,
+			evidence,
+			libraries,
+			enumerated,
+			metadata,
+			cache_partial,
+			allocator_reaches,
+			libc,
+		} = image;
+		let mut one = crate::inputs::Trace {
+			processes: 1,
+			libraries,
+			metadata,
+			cache_partial,
+			..Default::default()
+		};
+		one.parse(&trace, Some(&evidence))?;
+		inputs.cache_partial |= one.cache_partial;
+		if enumerated {
+			// The ordered set of names and values can affect an array scan even when it
+			// only tests pointers. Use the command before its temporary path aliases.
+			let mut hash = blake3::Hasher::new();
+			for (name, value) in crate::launched(&job.command) {
+				hash.update(name.as_encoded_bytes());
+				hash.update(b"\0");
+				hash.update(value.as_encoded_bytes());
+				hash.update(b"\0");
+			}
+			one.environment_arrays.insert(hash.finalize().to_hex().to_string());
 		}
-		inputs.environment_arrays.insert(hash.finalize().to_hex().to_string());
+		// Only an image that measured says when it measured, and supplies the values its count
+		// started from.
+		if dumps.is_empty() {
+			one.first.clear();
+			one.window = true;
+		} else {
+			measuring += 1;
+			libcs.insert(libc);
+		}
+		inputs.extend(&one);
+		for dump in dumps {
+			if dump.costs[0] == 0 {
+				return Err(format!("{label}: SwoleSim measured nothing for {:?}", dump.name));
+			}
+			let costs = crate::callgrind::Costs(dump.costs);
+			let mut details = costs.measures();
+			details.extend(recorded.remove(&dump.name).unwrap_or_default());
+			crate::recorded::distinct(&dump.name, &details)?;
+			let allocs = if !job.watched() {
+				None
+			} else if !allocator_reaches.ok_or_else(|| format!("{label}: harness did not probe its global allocator"))? {
+				eprintln!("swole: {label}'s global allocator never reaches SwoleSim's libc hooks");
+				Some(crate::heap::Allocs::Bypassed)
+			} else {
+				let setup = dump
+					.heap
+					.setup
+					.ok_or_else(|| format!("{label}: harness did not bracket its setup for SwoleSim"))?;
+				let measures = crate::heap::MEASURES
+					.iter()
+					.zip([
+						dump.heap.allocs as f64,
+						dump.heap.bytes as f64,
+						dump.heap.peak as f64,
+						dump.heap.retained as f64,
+						setup as f64,
+					])
+					.map(|(&(name, unit), value)| crate::Measure::new(name, value, unit))
+					.collect();
+				Some(crate::heap::Allocs::Counted { measures })
+			};
+			let functions = dump
+				.functions
+				.iter()
+				.map(|((object, name), costs)| {
+					(
+						crate::callgrind::Function {
+							name: name.clone(),
+							object: object.clone(),
+						},
+						crate::callgrind::Costs(*costs),
+					)
+				})
+				.collect();
+			measured.push(crate::Found {
+				throughput: declared.get(&dump.name).copied(),
+				name: dump.name,
+				count: costs.ir(),
+				threaded: dump.threaded,
+				libc: None,
+				details,
+				allocs,
+				heap_input_error: None,
+				functions,
+				callers: Default::default(),
+				stacks: Default::default(),
+				inputs: Default::default(),
+			});
+		}
 	}
-	Ok(vec![crate::Found {
-		name: dump.name.clone(),
-		count: costs.ir(),
-		threaded: false,
-		libc,
-		details,
-		throughput: crate::metrics::Throughput::declared(&stdout)?.get(&dump.name).copied(),
-		allocs,
-		heap_input_error: None,
-		functions,
-		callers: Default::default(),
-		stacks: Default::default(),
-		inputs,
-	}])
+	match &job.expect {
+		Some(name) => match measured.as_slice() {
+			[only] if only.name == *name => {}
+			_ => {
+				let found: Vec<&str> = measured.iter().map(|found| found.name.as_str()).collect();
+				return Err(format!(
+					"{label}: SwoleSim should measure {name} alone, but measured [{}]",
+					found.join(", ")
+				));
+			}
+		},
+		None if measured.is_empty() => return Err(format!("{label} measured no benchmark")),
+		None => {}
+	}
+	if let Some(name) = recorded.keys().next() {
+		return Err(format!("{label} recorded counts for unmeasured {name}"));
+	}
+	let libc = match libcs.into_iter().collect::<Vec<_>>().as_slice() {
+		[libc] => crate::fingerprint::validate_libc_record(libc)?,
+		libcs => return Err(format!("{label} measured processes with different libcs: {libcs:?}")),
+	};
+	inputs.processes = processes;
+	inputs.window &= measuring > 0;
+	inputs.metadata.insert(layout);
+	inputs.linked_library_path(launch.library_path_read().as_ref());
+	for found in &mut measured {
+		found.libc = Some(libc.clone());
+		found.inputs = inputs.clone();
+	}
+	Ok(measured)
 }
 
 pub(crate) fn relist(

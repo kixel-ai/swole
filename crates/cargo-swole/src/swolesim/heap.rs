@@ -27,7 +27,8 @@ const NAMES: [(&str, Fn); 7] = [
 	("memalign", Fn::AlignedAlloc),
 ];
 
-struct Pending {
+/// An allocator call in flight, which one guest thread made.
+pub struct Pending {
 	ret: u64,
 	rsp: u64,
 	f: Fn,
@@ -50,7 +51,8 @@ pub struct Counts {
 pub struct Heap {
 	/// The allocator's entry points, once the guest maps its libc.
 	pub hooks: HashMap<u64, Fn>,
-	pending: Option<Pending>,
+	/// The running guest thread's call in flight.
+	pub pending: Option<Pending>,
 	live_map: HashMap<u64, (u64, Option<u64>)>,
 	generation: u64,
 	total: i64,

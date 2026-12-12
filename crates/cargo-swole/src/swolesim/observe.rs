@@ -17,7 +17,8 @@ pub enum EnvCall {
 	Change,
 }
 
-struct Lookup {
+/// An environment lookup in flight, which one guest thread made.
+pub struct Lookup {
 	target: u64,
 	rsp: u64,
 	call: EnvCall,
@@ -36,7 +37,8 @@ pub struct Observations {
 	launch: Vec<(Vec<u8>, String)>,
 	environ: std::ops::Range<u64>,
 	interpreter: std::ops::Range<u64>,
-	lookup: Option<Lookup>,
+	/// The running guest thread's lookup in flight.
+	pub lookup: Option<Lookup>,
 	lines: Vec<String>,
 	seen: BTreeSet<String>,
 	evidence: BTreeSet<String>,
@@ -305,6 +307,11 @@ impl Observations {
 			field(path.as_os_str().as_bytes()),
 			field(detail)
 		))
+	}
+
+	/// Notes a process start, as swole's preload does, which no reuse replays.
+	pub fn started(&mut self, call: &str) {
+		self.record(format!("setup {call} 0 0 / "));
 	}
 
 	pub fn open(&mut self, measured: bool, call: &str, result: i64, flags: i32, path: &Path) {

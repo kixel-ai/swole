@@ -2,7 +2,7 @@
 //! through linkable exit stubs and an indirect branch lookup, and, in the instrumented cache,
 //! each block, data access and branch outcome appended to the trace buffer, flag-free.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use iced_x86::{
 	Code, ConditionCode, Decoder, DecoderOptions, Encoder, FlowControl, Instruction, InstructionInfoFactory,
@@ -27,8 +27,10 @@ pub enum Special {
 	Rdrand(usize, u32),
 	Rdseed(usize, u32),
 	Client,
-	/// An instruction that faults or traps natively.
-	Trap,
+	/// An instruction that raises `signal` natively, as a fault at `rip` would.
+	Trap { signal: i32, rip: u64 },
+	/// A transactional memory instruction.
+	Transaction,
 	/// An allocator entry point, before its first instruction.
 	Heap(super::heap::Fn),
 	Environment(super::observe::EnvCall),
@@ -39,9 +41,33 @@ pub const BODY: u64 = 1 << 63;
 
 pub enum Exit {
 	IblMiss,
+	/// A fault in translated code, which [`super::state::State::fault`] describes.
+	Fault,
 	Direct { target: u64, stub: u64, mode: usize },
 	Special { kind: Special, next: u64, mode: usize },
-	Flush { resume: u64 },
+	/// The trace is full at the entry of the block translated for `key`, before it ran.
+	Flush { resume: u64, key: u64 },
+}
+
+/// The exit id of [`Exit::Fault`].
+pub const FAULT: u32 = 1;
+
+/// How to recover the guest's registers at a fault in one translated guest instruction: undo
+/// the translation's push, and reload what it spilled.
+#[derive(Clone, Copy, Default)]
+pub struct Undo {
+	pub rsp: u64,
+	/// Each register to reload, with the slot holding its guest value.
+	pub regs: [Option<(usize, u64)>; 2],
+}
+
+/// The guest instruction that translated code from one address on runs.
+#[derive(Clone, Copy)]
+pub struct Point {
+	pub rip: u64,
+	pub undo: Undo,
+	/// The trace entries its block wrote by the time this instruction can fault.
+	pub entries: u64,
 }
 
 /// What a translated block records, in order: an entry naming the block's BLOCK event, then one
@@ -95,6 +121,8 @@ struct Cache {
 pub struct Jit {
 	caches: [Cache; 2],
 	pub blocks: [HashMap<u64, u64>; 2],
+	/// Each translated guest instruction's code address, for mapping a fault back to the guest.
+	points: BTreeMap<u64, Point>,
 	pub exits: Vec<Exit>,
 	pub events: Vec<Event>,
 	pub infos: Vec<BlockInfo>,
@@ -120,16 +148,17 @@ impl Emit {
 		self.buf.extend(e.take_buffer());
 	}
 
-	/// Places a guest memory operand at its original address, even far from this code cache.
-	fn relocated(&mut self, mut i: Instruction, used: &[iced_x86::UsedRegister]) {
+	/// Places a guest memory operand at its original address, even far from this code cache,
+	/// returning the register it borrowed, whose guest value [`Emit::store`] kept in S0 + 4.
+	fn relocated(&mut self, mut i: Instruction, used: &[iced_x86::UsedRegister]) -> Option<usize> {
 		if !i.is_ip_rel_memory_operand() {
 			self.ins(i);
-			return;
+			return None;
 		}
 		let address = i.ip_rel_memory_address();
 		if i.memory_base() == Register::EIP || i32::try_from(address as i64 - (self.ip() as i64 + 15)).is_ok() {
 			self.ins(i);
-			return;
+			return None;
 		}
 		// Keep the original operand's segment and flags. These choices need no extended
 		// register prefix, even for a guest instruction using a high 8-bit register.
@@ -155,6 +184,7 @@ impl Emit {
 		i.set_memory_displ_size(0);
 		self.ins(i);
 		self.load(reg_num(reg), saved);
+		Some(reg_num(reg))
 	}
 
 	fn rex(reg: usize) -> u8 {
@@ -276,7 +306,8 @@ impl Jit {
 		Jit {
 			caches,
 			blocks: [HashMap::new(), HashMap::new()],
-			exits: vec![Exit::IblMiss],
+			points: BTreeMap::new(),
+			exits: vec![Exit::IblMiss, Exit::Fault],
 			events: Vec::new(),
 			infos: Vec::new(),
 			info: InstructionInfoFactory::new(),
@@ -370,17 +401,33 @@ impl Jit {
 		at
 	}
 
-	/// Drops every translation, after the guest unmapped code.
-	pub fn flush(&mut self) {
+	/// Drops every translation, after the guest unmapped code, and the indirect branch tables of
+	/// every guest thread's scratch at `bases`, none of which runs translated code meanwhile.
+	pub fn flush(&mut self, bases: impl Iterator<Item = u64> + Clone) {
 		for (m, c) in self.caches.iter_mut().enumerate() {
 			c.cursor = c.start;
 			Self::emit_ibl(c, m);
-			// SAFETY: the IBL tables are ours.
-			unsafe {
-				std::ptr::write_bytes((state::base() + state::ibl_tags(m)) as *mut u8, 0, 8 << state::IBL_BITS);
+			for base in bases.clone() {
+				// SAFETY: the IBL tables are in each thread's scratch.
+				unsafe { std::ptr::write_bytes((base + state::ibl_tags(m)) as *mut u8, 0, 8 << state::IBL_BITS) };
 			}
 			self.blocks[m].clear();
 		}
+		self.points.clear();
+	}
+
+	/// The guest instruction whose translation runs at `code`, if any. Called from a signal
+	/// handler, so it must not allocate or panic.
+	pub fn point(&self, code: u64) -> Option<Point> {
+		let (_, point) = self.points.range(..=code).next_back()?;
+		Some(*point)
+	}
+
+	/// In a forked child, whose code cache would otherwise share its parent's file: moves the
+	/// translations so far to a file of its own.
+	pub fn unshare(&self) {
+		let used = self.caches.each_ref().map(|c| (c.start - state::CODE, c.cursor - c.start));
+		super::mem::unshare_code(self.caches[0].writable, &used).unwrap_or_else(|err| panic!("{err}"));
 	}
 
 	pub fn link(&mut self, stub: u64, target_code: u64) {
@@ -400,8 +447,9 @@ impl Jit {
 		(self.events.len() - 1) as u32
 	}
 
-	/// Translates the block at `rip` into the `mode` cache, returning its code address.
-	pub fn translate(&mut self, rip: u64, mode: usize, bytes: &[u8]) -> u64 {
+	/// Translates the block at `rip`, which `key` names, into the `mode` cache, returning its
+	/// code address.
+	pub fn translate(&mut self, key: u64, rip: u64, mode: usize, bytes: &[u8]) -> u64 {
 		self.translated += 1;
 		let mut decoder = Decoder::with_ip(64, bytes, rip, DecoderOptions::NONE);
 		let mut instrs: Vec<Instruction> = Vec::new();
@@ -509,23 +557,33 @@ impl Jit {
 			buf: Vec::new(),
 			base: c.cursor,
 		};
-		self.emit_entry(&mut e, block);
+		self.emit_entry(&mut e, block, key);
 		let n = instrs.len();
+		let mut entries = 1;
 		for (k, i) in instrs.iter().enumerate() {
 			let terminal = k == n - 1 && ends_block(i);
+			let at = e.ip();
 			if special(i).is_none() {
-				self.emit_accesses(&mut e, i, block);
+				entries += self.emit_accesses(&mut e, i, block);
 			}
+			let mut point = Point {
+				rip: i.ip(),
+				undo: Undo::default(),
+				entries,
+			};
 			if terminal {
-				self.emit_terminal(&mut e, i, mode, block);
+				self.points.insert(at, point);
+				self.emit_terminal(&mut e, i, mode, block, point);
 			} else {
 				if i.is_ip_rel_memory_operand() {
-					e.relocated(*i, self.info.info(i).used_registers());
+					let saved = e.relocated(*i, self.info.info(i).used_registers());
+					point.undo.regs[0] = saved.map(|reg| (reg, slot::S0 + 4));
 				} else {
 					// SAFETY: the decoder just read these bytes from the mapped guest code.
 					e.buf
 						.extend(unsafe { std::slice::from_raw_parts(i.ip() as *const u8, i.len()) });
 				}
+				self.points.insert(at, point);
 			}
 		}
 		let last_i = instrs.last().unwrap();
@@ -559,7 +617,7 @@ impl Jit {
 
 	/// The instrumented block's prologue: flush the trace when its budget runs out, then record
 	/// the block.
-	fn emit_entry(&mut self, e: &mut Emit, block: u32) {
+	fn emit_entry(&mut self, e: &mut Emit, block: u32, key: u64) {
 		use state::reg::*;
 		e.store(slot::S0, RCX);
 		e.load(RCX, slot::BLOCKS_LEFT);
@@ -582,7 +640,7 @@ impl Jit {
 		e.buf.extend([0xe3, 2, 0xeb, flush.buf.len() as u8]);
 		let flush_at = e.buf.len();
 		let resume = e.ip() + flush.buf.len() as u64;
-		let id = self.new_exit(Exit::Flush { resume });
+		let id = self.new_exit(Exit::Flush { resume, key });
 		e.buf.extend(&flush.buf);
 		// Patch the exit id into the store's imm32.
 		let imm = flush_at + imm;
@@ -596,10 +654,12 @@ impl Jit {
 		e.record(Some(ev), None);
 	}
 
-	fn emit_accesses(&mut self, e: &mut Emit, i: &Instruction, block: u32) {
+	/// Records `i`'s accesses, returning how many trace entries they write.
+	fn emit_accesses(&mut self, e: &mut Emit, i: &Instruction, block: u32) -> u64 {
 		use state::reg::*;
 		let rep = (i.has_rep_prefix() || i.has_repne_prefix()) && is_string(i);
 		let used: Vec<_> = self.info.info(i).used_memory().to_vec();
+		let mut entries = 0;
 		for m in used {
 			let write = match m.access() {
 				OpAccess::Read | OpAccess::CondRead => false,
@@ -663,10 +723,13 @@ impl Jit {
 			}
 			e.record(None, rep.then_some(slot::S0));
 			e.load(RCX, slot::S0);
+			entries += 1 + u64::from(rep);
 		}
+		entries
 	}
 
-	fn emit_terminal(&mut self, e: &mut Emit, i: &Instruction, mode: usize, block: u32) {
+	/// `point` is the guest instruction's, which a push or a load that can fault refines.
+	fn emit_terminal(&mut self, e: &mut Emit, i: &Instruction, mode: usize, block: u32, point: Point) {
 		use state::reg::*;
 		let instrumented = mode == 1;
 		if let Some(kind) = special(i) {
@@ -734,12 +797,26 @@ impl Jit {
 			}
 			FlowControl::Call => {
 				let target = i.near_branch_target();
+				self.points.insert(
+					e.ip(),
+					Point {
+						undo: Undo {
+							rsp: 8,
+							regs: [Some((RAX, slot::S0)), None],
+						},
+						..point
+					},
+				);
 				push_return(e, i.next_ip());
 				let id = self.exits.len() as u32;
 				let stub = e.exit(id, true);
 				self.new_exit(Exit::Direct { target, stub, mode });
 			}
 			FlowControl::IndirectBranch | FlowControl::IndirectCall => {
+				let start = e.ip();
+				let mut load = point;
+				load.undo.regs[0] = Some((RAX, slot::S0));
+				self.points.insert(start, load);
 				e.store(slot::S0, RAX);
 				// mov rax, <operand>, evaluated before any push.
 				let mut m = *i;
@@ -756,11 +833,24 @@ impl Jit {
 						m.set_op0_register(Register::RAX);
 						m.set_op1_kind(OpKind::Memory);
 						m.set_has_repne_prefix(false);
-						e.relocated(m, self.info.info(&m).used_registers());
+						if let Some(reg) = e.relocated(m, self.info.info(&m).used_registers()) {
+							load.undo.regs[1] = Some((reg, slot::S0 + 4));
+							self.points.insert(start, load);
+						}
 					}
 					k => panic!("indirect branch operand {k:?} at {:#x}", i.ip()),
 				}
 				if i.flow_control() == FlowControl::IndirectCall {
+					self.points.insert(
+						e.ip(),
+						Point {
+							undo: Undo {
+								rsp: 8,
+								regs: [Some((RAX, slot::S0)), Some((RCX, slot::S0 + 1))],
+							},
+							..point
+						},
+					);
 					e.ins(
 						Instruction::with2(
 							Code::Lea_r64_m,
@@ -794,6 +884,9 @@ impl Jit {
 				}
 			}
 			FlowControl::Return => {
+				let mut load = point;
+				load.undo.regs[0] = Some((RAX, slot::S0));
+				self.points.insert(e.ip(), load);
 				e.store(slot::S0, RAX);
 				e.ins(
 					Instruction::with2(
@@ -894,13 +987,20 @@ pub fn special(i: &Instruction) -> Option<Special> {
 		{
 			Special::Client
 		}
-		_ if matches!(
-			i.flow_control(),
-			FlowControl::Interrupt | FlowControl::Exception | FlowControl::XbeginXabortXend
-		) =>
-		{
-			Special::Trap
-		}
+		// As Linux reports them: a breakpoint after it, any other trap at the instruction.
+		Mnemonic::Int3 | Mnemonic::Int1 => Special::Trap {
+			signal: libc::SIGTRAP,
+			rip: i.next_ip(),
+		},
+		Mnemonic::Ud0 | Mnemonic::Ud1 | Mnemonic::Ud2 => Special::Trap {
+			signal: libc::SIGILL,
+			rip: i.ip(),
+		},
+		_ if i.flow_control() == FlowControl::XbeginXabortXend => Special::Transaction,
+		_ if matches!(i.flow_control(), FlowControl::Interrupt | FlowControl::Exception) => Special::Trap {
+			signal: libc::SIGSEGV,
+			rip: i.ip(),
+		},
 		_ => return None,
 	})
 }
