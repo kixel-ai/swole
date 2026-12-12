@@ -206,8 +206,6 @@ pub struct Perf {
 	pub passes: Vec<Pass>,
 	/// The events this PMU, or at tier L2 the kernel, does not count.
 	pub absent: Vec<String>,
-	/// The event a `bench` samples with to attribute a change to functions, or why it cannot.
-	pub sampling: Result<Sampling, String>,
 }
 
 /// The event a profile samples instruction pointers with, `cycles:pp`: precise cycles, which the
@@ -222,11 +220,31 @@ pub struct Sampling {
 	pub(crate) attr: Attr,
 }
 
+/// Why this host takes no precise samples.
+#[derive(Debug, PartialEq)]
+pub enum Unsampled {
+	/// A permission or setting the host can grant, with the syscall's error.
+	Denied(String),
+	/// The hardware, the kernel, or the platform lacks it.
+	Unsupported(String),
+}
+
+impl Unsampled {
+	pub fn why(self) -> String {
+		match self {
+			Self::Denied(err) => format!(
+				"sampling {} needs kernel.perf_event_paranoid at most 0 or CAP_PERFMON, since it samples whole CPUs \
+				 ({err})",
+				Sampling::NAME
+			),
+			Self::Unsupported(why) => why,
+		}
+	}
+}
+
 /// The PMU backend for `cycles:pp`, and what each of its samples weighs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sampler {
-	/// AMD IBS op, each sample one tagged dispatch.
-	Ibs,
 	/// AMD IBS op, each sample its op's tag-to-complete latency, from the raw `IbsOpData` it carries.
 	IbsLatency,
 	/// Intel PEBS, each sample its period in cycles.
@@ -237,7 +255,7 @@ impl Sampler {
 	/// The backend's name in the run's output.
 	pub fn name(self) -> &'static str {
 		match self {
-			Self::Ibs | Self::IbsLatency => "AMD IBS op",
+			Self::IbsLatency => "AMD IBS op",
 			Self::Pebs => "PEBS",
 		}
 	}
@@ -245,9 +263,8 @@ impl Sampler {
 
 /// The sampling periods in cycles, in the order a profile tries them while the kernel stops a
 /// CPU's sampling for a while because its interrupts came too fast: the first some 20,000 samples
-/// a second at 5 GHz, 5,000 over the quarter second of calls a profile takes, and each about twice
-/// the last. Fixed periods, since the kernel starts one it adjusts toward a rate at a single cycle,
-/// and throttles as such a burst comes in. Prime, so no loop's length divides one and lands every
+/// a second at 5 GHz, and each about twice the last. Fixed periods, since the kernel starts one it
+/// adjusts toward a rate at a single cycle, and throttles as such a burst comes in. Prime, so no loop's length divides one and lands every
 /// sample on the same instruction.
 pub const PERIODS: [u64; 3] = [250_007, 500_009, 1_000_003];
 
@@ -255,20 +272,15 @@ impl Sampling {
 	/// The event's name, as perf spells it.
 	pub const NAME: &str = "cycles:pp";
 
-	/// Whether this host lets swole sample `pmu`'s precise cycles on its CPUs, and into a ring
-	/// buffer as large as each CPU's in a profile.
-	#[cfg(target_os = "linux")]
-	fn probe(pmu: &Pmu) -> Result<Self, String> {
-		Self::new(pmu).check(pmu)
-	}
-
-	/// `pmu`'s precise cycles, unopened: IBS op's on a host that has it, PEBS's otherwise.
+	/// `pmu`'s precise cycles, unopened: IBS op's on a host that has it, each sample carrying its
+	/// op's raw `IbsOpData` to weigh its tag-to-complete latency, since counting dispatches finds where
+	/// ops dispatch, not where they wait; PEBS's otherwise, which weigh their cycles.
 	#[cfg(target_os = "linux")]
 	fn new(pmu: &Pmu) -> Self {
-		let sampler = if Path::new(PMUS).join("ibs_op").is_dir() {
-			Sampler::Ibs
+		let (sampler, raw) = if Path::new(PMUS).join("ibs_op").is_dir() {
+			(Sampler::IbsLatency, PERF_SAMPLE_RAW)
 		} else {
-			Sampler::Pebs
+			(Sampler::Pebs, 0)
 		};
 		Self {
 			sampler,
@@ -278,7 +290,7 @@ impl Sampling {
 				// Cycles, of this PMU on a host with several.
 				config: u64::from(pmu.extended) << PERF_PMU_TYPE_SHIFT,
 				sample_period: PERIODS[0],
-				sample_type: PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_PERIOD,
+				sample_type: PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_PERIOD | raw,
 				// Read once a profile ends, to check the PMU ran it whole while it was enabled.
 				read_format: PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING,
 				flags: DISABLED | PRECISE | WATERMARK,
@@ -288,61 +300,40 @@ impl Sampling {
 		}
 	}
 
-	/// The same sampling, whose IBS samples each carry their op's raw `IbsOpData` and weigh its
-	/// tag-to-complete latency rather than one dispatch; PEBS's already weigh their cycles.
-	#[cfg(target_os = "linux")]
-	fn latency(mut self) -> Self {
-		if self.sampler == Sampler::Ibs {
-			self.sampler = Sampler::IbsLatency;
-			self.attr.sample_type |= PERF_SAMPLE_RAW;
-		}
-		self
-	}
-
 	/// The sampling, once it opened on `pmu`'s first CPU and mapped a ring buffer there.
 	#[cfg(target_os = "linux")]
-	fn check(self, pmu: &Pmu) -> Result<Self, String> {
+	fn check(self, pmu: &Pmu) -> Result<Self, Unsampled> {
 		let cpu = pmu.cpus[0] as i32;
 		let fd = self.open(cpu).map_err(|err| Self::refused(&err, &pmu.name))?;
 		// SAFETY: the kernel returned a new descriptor, which nothing else owns.
 		let fd = unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) };
-		crate::profile::Ring::map(fd).map(drop)?;
+		crate::sampling::Ring::map(fd).map_err(Unsampled::Unsupported)?;
 		Ok(self)
 	}
 
-	#[cfg(not(target_os = "linux"))]
-	fn probe(_: &Pmu) -> Result<Self, String> {
-		Err("sampling is Linux's".to_owned())
-	}
-
-	/// The PMU a `bench` samples on, and the precise sampling it takes, probed alone: what reads
-	/// samples from ring buffers alone needs none of the counters `rdpmc` reads. IBS samples weigh
-	/// their latency, since counting them finds where ops dispatch, not where they wait.
+	/// The PMU `inspect --native` samples on, and the precise sampling it takes, probed alone: what
+	/// reads samples from ring buffers alone needs none of the counters `rdpmc` reads.
 	#[cfg(target_os = "linux")]
-	pub fn precise() -> Result<(Pmu, Self), String> {
-		let pmu = Pmu::find(false)?;
-		let sampling = Self::new(&pmu).latency().check(&pmu)?;
+	pub fn precise() -> Result<(Pmu, Self), Unsampled> {
+		let pmu = Pmu::find(false).map_err(Unsampled::Unsupported)?;
+		let sampling = Self::new(&pmu).check(&pmu)?;
 		Ok((pmu, sampling))
 	}
 
 	#[cfg(not(target_os = "linux"))]
-	pub fn precise() -> Result<(Pmu, Self), String> {
-		Err("sampling is Linux's".to_owned())
+	pub fn precise() -> Result<(Pmu, Self), Unsampled> {
+		Err(Unsampled::Unsupported("sampling is Linux's".to_owned()))
 	}
 
 	/// Why the PMU `pmu` refused to open the event with `err`.
 	#[cfg(target_os = "linux")]
-	fn refused(err: &std::io::Error, pmu: &str) -> String {
+	fn refused(err: &std::io::Error, pmu: &str) -> Unsampled {
 		match err.raw_os_error() {
-			Some(EACCES | EPERM) => format!(
-				"sampling {} needs kernel.perf_event_paranoid at most 0 or CAP_PERFMON, since it samples whole CPUs \
-				 ({err})",
-				Self::NAME
-			),
-			_ if unsupported(err) => {
-				format!("PMU {pmu} takes no precise samples, as a VM without AMD IBS or Intel PEBS does ({err})")
-			}
-			_ => format!("cannot sample {}: {err}", Self::NAME),
+			Some(EACCES | EPERM) => Unsampled::Denied(err.to_string()),
+			_ if unsupported(err) => Unsampled::Unsupported(format!(
+				"PMU {pmu} takes no precise samples, as a VM without AMD IBS or Intel PEBS does ({err})"
+			)),
+			_ => Unsampled::Unsupported(format!("cannot sample {}: {err}", Self::NAME)),
 		}
 	}
 
@@ -520,7 +511,6 @@ impl Perf {
 					slots: None,
 					passes,
 					absent: probed.absent.iter().map(|name| format!("{name}:uk")).collect(),
-					sampling: Err("sampling is Linux's".to_owned()),
 				};
 				(probed.sources, Ok(perf))
 			}
@@ -718,18 +708,12 @@ impl Perf {
 			passes[0].groups.push(vec![event]);
 		}
 		passes.extend(metrics);
-		let sampling = if quick {
-			Err("quick samples nothing".to_owned())
-		} else {
-			Sampling::probe(&pmu)
-		};
 		Ok(Self {
 			pmu,
 			kernel: kernel && !quick,
 			slots,
 			passes,
 			absent,
-			sampling,
 		})
 	}
 }
@@ -1826,8 +1810,6 @@ mod sys {
 	pub const AT_SECURE: u64 = 23;
 	pub const PR_CAP_AMBIENT: i32 = 47;
 	pub const PR_CAP_AMBIENT_CLEAR_ALL: u64 = 4;
-	/// `PERF_EVENT_IOC_SET_OUTPUT`: write an event's records to another's ring buffer.
-	pub const PERF_EVENT_IOC_SET_OUTPUT: u64 = 0x2405;
 	#[cfg(target_arch = "x86_64")]
 	pub const PROT_READ: i32 = 1;
 	#[cfg(target_arch = "x86_64")]
@@ -1917,20 +1899,6 @@ pub(crate) fn perf_event_open(attr: &Attr, pid: i32, cpu: i32, group: i32, flags
 			"swole opens perf events on x86_64 and aarch64",
 		))
 	}
-}
-
-/// Has the event `fd` write its records to the ring buffer of `output`, an event of the same CPU
-/// whose ring buffer is mapped.
-#[cfg(target_os = "linux")]
-pub(crate) fn redirect(fd: &impl std::os::fd::AsRawFd, output: &impl std::os::fd::AsRawFd) -> Result<(), String> {
-	// SAFETY: both are perf event descriptors; the request takes the other one.
-	if unsafe { ioctl(fd.as_raw_fd(), PERF_EVENT_IOC_SET_OUTPUT, output.as_raw_fd()) } != 0 {
-		return Err(format!(
-			"cannot have a perf event write to another's ring buffer: {}",
-			std::io::Error::last_os_error()
-		));
-	}
-	Ok(())
 }
 
 /// Checks whether the PMU can schedule a group on the calling thread.
@@ -2118,22 +2086,25 @@ mod tests {
 		let refused = |errno| Sampling::refused(&std::io::Error::from_raw_os_error(errno), "cpu_core");
 		// A host that lets a user sample only their own processes, and no CPU whole.
 		for errno in [EACCES, EPERM] {
+			let denied = refused(errno);
+			assert!(matches!(denied, Unsampled::Denied(_)), "{denied:?}");
+			let why = denied.why();
 			assert!(
-				refused(errno)
-					.starts_with("sampling cycles:pp needs kernel.perf_event_paranoid at most 0 or CAP_PERFMON"),
-				"{}",
-				refused(errno)
+				why.starts_with("sampling cycles:pp needs kernel.perf_event_paranoid at most 0 or CAP_PERFMON"),
+				"{why}"
 			);
 		}
 		// A PMU with no precise sampling, as a VM's, refuses it as an event it lacks.
 		for errno in [ENOENT, EOPNOTSUPP, EINVAL] {
-			assert!(
-				refused(errno).starts_with("PMU cpu_core takes no precise samples"),
-				"{}",
-				refused(errno)
-			);
+			let Unsampled::Unsupported(why) = refused(errno) else {
+				panic!("{:?}", refused(errno))
+			};
+			assert!(why.starts_with("PMU cpu_core takes no precise samples"), "{why}");
 		}
-		assert!(refused(16).starts_with("cannot sample cycles:pp: "), "{}", refused(16));
+		let Unsampled::Unsupported(why) = refused(16) else {
+			panic!("{:?}", refused(16))
+		};
+		assert!(why.starts_with("cannot sample cycles:pp: "), "{why}");
 	}
 
 	#[test]

@@ -1,33 +1,18 @@
-//! A pass of its own profiles each side's timed calls with `cycles:pp`, resolving each sample's
-//! instruction pointer against the executable or library mapped there, inlined frames included.
-//! Intel PEBS contributes its period in cycles and AMD IBS counts each tagged dispatch once, or,
-//! for `inspect --native`, its op's tag-to-complete latency, decoded from the raw `IbsOpData`.
+//! `swole inspect --native`'s `cycles:pp` sampling, resolving each sample's instruction pointer
+//! against the executable or library mapped there, inlined frames included. Intel PEBS contributes
+//! its period in cycles and AMD IBS its op's tag-to-complete latency, decoded from the raw
+//! `IbsOpData`.
 //!
-//! swole opens a sampling event for each CPU the pass runs on in the benchmark's process, just
-//! before it `exec`s, as it opens counters, and hands each to itself over a socket, so it reads
-//! their ring buffers while the target holds none. The harness starts and stops every event its
-//! process owns around exactly what its clock brackets, so setup, steps, and inputs built between
-//! calls stay out of a profile as they stay out of a time.
+//! swole opens a sampling event for each CPU the benchmark runs on in its process, just before it
+//! `exec`s, as it opens counters, and hands each to itself over a socket, so it reads their ring
+//! buffers while the target holds none. The harness starts and stops every event its process owns
+//! around exactly what its clock brackets, so setup, steps, and inputs built between calls stay out
+//! of a profile as they stay out of a time.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt::Write as _;
+use std::collections::HashMap;
 
-use crate::attribution::{Row, shifted};
 use crate::callgrind::{Function, object};
-use crate::perf::{Sampler, Sampling};
-
-/// One side's profile of a benchmark.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Profile {
-	/// Each function's sampled self cost per call, its own and what it inlined from Rust's
-	/// standard library.
-	pub functions: BTreeMap<Function, f64>,
-	sampler: Sampler,
-	/// How many samples it holds.
-	pub samples: u64,
-	/// The files sampled that hold neither a symbol table nor debug info, whose samples name no function.
-	pub bare: BTreeSet<String>,
-}
+use crate::perf::Sampler;
 
 /// What a profile's ring buffers held: user and kernel sample totals, and what was missed.
 #[derive(Debug)]
@@ -68,7 +53,6 @@ impl Samples {
 	#[cfg(target_os = "linux")]
 	fn record(&mut self, ip: u64, user: bool, period: u64, raw: Option<&[u8]>) -> Result<(), String> {
 		let weight = match self.sampler {
-			Sampler::Ibs => 1,
 			Sampler::Pebs => period,
 			Sampler::IbsLatency => {
 				let raw = raw.ok_or("an IBS op sample carries no raw data, though asked to")?;
@@ -126,30 +110,11 @@ impl Samples {
 		}
 	}
 
-	/// The functions behind its samples, over `calls` calls, given the process's `/proc/<pid>/maps`.
-	pub fn resolve(&self, maps: &str, calls: u64) -> Result<Profile, String> {
-		let located = self.locate(maps)?;
-		let mut totals: BTreeMap<Function, u64> = BTreeMap::new();
-		for site in located.sites {
-			*totals.entry(site.function).or_default() += site.cycles;
-		}
-		Ok(Profile {
-			functions: totals
-				.into_iter()
-				.map(|(function, total)| (function, total as f64 / calls as f64))
-				.collect(),
-			sampler: self.sampler,
-			samples: self.count,
-			bare: located.bare,
-		})
-	}
-
 	/// Where each of its samples lies, given the process's `/proc/<pid>/maps`: a site for each
 	/// instruction pointer, and one for the kernel's.
-	pub fn locate(&self, maps: &str) -> Result<Located, String> {
+	pub fn locate(&self, maps: &str) -> Result<Vec<Site>, String> {
 		let mappings = mappings(maps)?;
 		let mut objects: HashMap<&str, Option<Object>> = HashMap::new();
-		let mut bare = BTreeSet::new();
 		let mut sites = Vec::new();
 		if self.kernel > 0 {
 			sites.push(Site::bare(function(KERNEL, "kernel"), self.kernel));
@@ -180,9 +145,6 @@ impl Samples {
 				});
 				continue;
 			};
-			if object.bare {
-				bare.insert(mapping.path.clone());
-			}
 			let found = object.locate(ip - mapping.start + mapping.offset);
 			sites.push(Site {
 				function: function(found.function.as_deref().unwrap_or("[unknown]"), &shown),
@@ -193,22 +155,14 @@ impl Samples {
 				cycles: weight,
 			});
 		}
-		Ok(Located { sites, bare })
+		Ok(sites)
 	}
-}
-
-/// Where a profile's samples lie.
-#[derive(Debug)]
-pub struct Located {
-	pub sites: Vec<Site>,
-	/// The files sampled that hold neither a symbol table nor debug info, whose samples name no function.
-	pub bare: BTreeSet<String>,
 }
 
 /// One sampled instruction pointer, or the kernel's samples, and what its samples stand for.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Site {
-	/// The function it counts in, as [`Profile::functions`] names it.
+	/// The function it counts in.
 	pub function: Function,
 	/// The file mapped there, as the kernel names it, such as `[vdso]` for one of no file.
 	pub path: Option<String>,
@@ -310,8 +264,6 @@ pub(crate) struct Object {
 	/// Each function symbol's address, size, and name, by address: the symbol table's, or without
 	/// one, the dynamic symbols'.
 	symbols: Vec<(u64, u64, String)>,
-	/// Whether it holds neither a symbol table nor debug info.
-	bare: bool,
 }
 
 impl Object {
@@ -327,7 +279,6 @@ impl Object {
 				(offset, size, segment.address())
 			})
 			.collect();
-		let bare = file.symbol_table().is_none() && !file.has_debug_symbols();
 		let table = if file.symbol_table().is_some() {
 			file.symbols()
 		} else {
@@ -342,7 +293,6 @@ impl Object {
 			loader: addr2line::Loader::new(path).ok()?,
 			segments,
 			symbols,
-			bare,
 		})
 	}
 
@@ -353,30 +303,6 @@ impl Object {
 			.iter()
 			.find(|&&(start, size, _)| (start..start + size).contains(&offset))?;
 		Some(offset - start + address)
-	}
-
-	/// Every function at `offset` in the file, demangled: each frame inlined there, innermost
-	/// first, then the symbol whose bytes hold it, which a function with neither debug info nor a
-	/// symbol of its own, such as one of a stripped library's internal ones, lacks.
-	pub(crate) fn names(&self, offset: u64) -> Vec<String> {
-		let Some(probe) = self.address(offset) else {
-			return Vec::new();
-		};
-		let mut names = Vec::new();
-		if let Ok(mut frames) = self.loader.find_frames(probe) {
-			while let Ok(Some(frame)) = frames.next() {
-				if let Some(name) = frame.function.as_ref().and_then(|name| name.raw_name().ok()) {
-					names.push(demangle(&name));
-				}
-			}
-		}
-		let i = self.symbols.partition_point(|&(address, _, _)| address <= probe);
-		if let Some((address, size, name)) = i.checked_sub(1).map(|i| &self.symbols[i])
-			&& probe < address + size
-		{
-			names.push(demangle(name));
-		}
-		names
 	}
 
 	/// What is at `offset` in the file: its address, and the innermost frame inlined there that is
@@ -483,160 +409,11 @@ pub(crate) fn demangle(name: &str) -> String {
 	rustc_demangle::try_demangle(name).map_or_else(|_| name.to_owned(), |name| format!("{name:#}"))
 }
 
-impl Sampler {
-	fn measure(self) -> &'static str {
-		match self {
-			Self::Ibs => "dispatch samples",
-			Self::IbsLatency => "sampled latency",
-			Self::Pebs => "cycles",
-		}
-	}
-
-	fn shown(self, value: f64) -> String {
-		match self {
-			Self::Ibs => crate::metrics::number(value).to_string(),
-			Self::IbsLatency | Self::Pebs => format!("{value:.0}"),
-		}
-	}
-}
-
-/// For each benchmark whose time changed, the functions whose sampled self cost moved most.
-pub fn table(profiles: &BTreeMap<String, [Profile; 2]>, names: &[String], sampler: Sampler) -> String {
-	let mut out = String::new();
-	let measure = sampler.measure();
-	let event = Sampling::NAME;
-	let backend = sampler.name();
-	for (name, [base, head]) in names.iter().filter_map(|name| Some((name, profiles.get(name)?))) {
-		let was: f64 = base.functions.values().sum();
-		let shown = name.replace('|', "\\|");
-		for Row {
-			function,
-			before,
-			after,
-		} in shifted(&base.functions, &head.functions)
-		{
-			if out.is_empty() {
-				write!(
-					out,
-					"\nFunctions whose {measure} moved with each time change, each one's own {measure} a call on every \
-					 thread, sampled with {event} ({backend}), up to five for each benchmark:\n\n\
-					 | benchmark | measure | function | base | head | change (of benchmark's {measure}) |\n\
-					 |---|---|---|---:|---:|---:|\n"
-				)
-				.expect("a String takes every write");
-			}
-			let change = after - before;
-			let sampled = crate::metrics::SAMPLED;
-			let sign = if change.is_sign_negative() { '-' } else { '+' };
-			writeln!(
-				out,
-				"| {shown} | {measure} | {function} | {sampled}{} | {sampled}{} | \
-				 {sampled}{sign}{} ({:+.2}%) |",
-				sampler.shown(before),
-				sampler.shown(after),
-				sampler.shown(change.abs()),
-				change / was * 100.0
-			)
-			.expect("a String takes every write");
-		}
-	}
-	out
-}
-
 /// The function a sample in the kernel counts as.
 const KERNEL: &str = "[kernel]";
 
-/// Each standalone benchmark's hottest functions by sampled self cost a call, from its profile
-/// and whether its clock brackets each call alone, in sim's [`crate::hot::triage`] table, `suite`
-/// counting the benchmarks it timed. Sampling names no callers. A profile of each call alone
-/// leaves the kernel out, since the `prctl`s that start and stop its sampling around every call
-/// put samples of their own there.
-pub fn hottest(profiles: &BTreeMap<String, (bool, Profile)>, suite: usize, all: bool, sampler: Sampler) -> String {
-	let sampled = crate::metrics::SAMPLED;
-	let measure = sampler.measure();
-	let mut per_call = false;
-	// Benchmarks timed a call at a time whose samples all fell in the kernel, which no row shows.
-	let mut kernel_only = Vec::new();
-	let mut benchmarks = Vec::new();
-	for (name, (each_call, profile)) in profiles {
-		per_call |= each_call;
-		let total: f64 = profile.functions.values().sum();
-		let mut ranked: Vec<(&Function, f64)> = profile
-			.functions
-			.iter()
-			.map(|(function, &cost)| (function, cost))
-			.filter(|&(function, cost)| cost > 0.0 && !(*each_call && function.name == KERNEL))
-			.collect();
-		ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
-		if ranked.is_empty() && *each_call && total > 0.0 {
-			kernel_only.push(name.as_str());
-		}
-		let lines = ranked
-			.into_iter()
-			.take(crate::hot::SHOWN)
-			.map(|(function, cost)| crate::hot::Line {
-				function: function.name.clone(),
-				object: function.object.clone(),
-				cost: format!("{sampled}{}", sampler.shown(cost)),
-				share: cost / total,
-				caller: None,
-			})
-			.collect();
-		benchmarks.push((name.clone(), lines));
-	}
-	let per_call_note = format!(
-		"\nA benchmark timed a call at a time shows no {KERNEL} row: the syscalls that start and stop its sampling \
-		 around each call put samples of their own there. Those samples still contribute to each share's denominator."
-	);
-	let kernel_note = if kernel_only.is_empty() {
-		String::new()
-	} else {
-		format!("Only {KERNEL} sampled in {}.\n", kernel_only.join(", "))
-	};
-	let mut out = crate::hot::triage(
-		&format!(
-			"Hottest functions by self {measure} a call on every thread, sampled with {} ({}); --report writes \
-			 every one:",
-			Sampling::NAME,
-			sampler.name()
-		),
-		&format!("self {measure}"),
-		&benchmarks,
-		suite,
-		all,
-	);
-	if per_call && !(out.is_empty() && kernel_note.is_empty()) {
-		writeln!(out, "{per_call_note}").expect("a String takes every write");
-		out.push_str(&kernel_note);
-	}
-	out
-}
-
-/// Each side's profile as `--report` writes it: every function's sampled cost a call, most first.
-pub fn report(profile: &Profile) -> serde_json::Value {
-	let mut functions: Vec<(&Function, f64)> = profile.functions.iter().map(|(f, &c)| (f, c)).collect();
-	functions.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
-	serde_json::json!({
-		"event": Sampling::NAME,
-		"samples": profile.samples,
-		"unit": match profile.sampler {
-			Sampler::Ibs => "samples",
-			Sampler::IbsLatency => "latency cycles",
-			Sampler::Pebs => "cycles",
-		},
-		"functions": functions
-			.into_iter()
-			.map(|(function, cost)| serde_json::json!({
-				"function": function.name,
-				"object": function.object,
-				"value": crate::metrics::number(cost),
-			}))
-			.collect::<Vec<_>>(),
-	})
-}
-
 #[cfg(target_os = "linux")]
-pub use linux::{Ring, arm, hand, watch};
+pub use linux::{Ring, arm};
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -674,10 +451,10 @@ pub(crate) mod tests {
 	fn locates_code_with_no_line_table_and_a_shared_objects() {
 		let (bare, library) = bare_and_library();
 		let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-		let located = Samples::of(Sampler::Pebs, &[(bare, 7), (library, 5)], 0)
+		let sites = Samples::of(Sampler::Pebs, &[(bare, 7), (library, 5)], 0)
 			.locate(&maps)
 			.unwrap();
-		let site = |cycles| located.sites.iter().find(|site| site.cycles == cycles).unwrap();
+		let site = |cycles| sites.iter().find(|site| site.cycles == cycles).unwrap();
 		// Named by its symbol, with no line, at its address in the executable's ELF file.
 		let asm = site(7);
 		assert_eq!(asm.function.name, "swole_profile_bare");
@@ -777,7 +554,7 @@ pub(crate) mod tests {
 
 	#[cfg(target_os = "linux")]
 	#[test]
-	fn resolves_its_own_functions_and_the_kernel() {
+	fn locates_its_own_functions_and_the_kernel() {
 		assert_eq!(marker(1), 3);
 		let ip = marker as *const () as u64;
 		let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
@@ -785,213 +562,22 @@ pub(crate) mod tests {
 		samples.record(ip + 1, true, 300, None).unwrap();
 		samples.record(16, true, 20, None).unwrap();
 		samples.record(0xffff_ffff_8100_0000, false, 100, None).unwrap();
-		let profile = samples.resolve(&maps, 10).unwrap();
 		let exe = std::env::current_exe().unwrap();
 		let object = super::object(exe.to_str().unwrap());
-		assert_eq!(
-			profile,
-			Profile {
-				functions: BTreeMap::from([
-					(function("cargo_swole::profile::tests::marker", &object), 30.0),
-					(function("[kernel]", "kernel"), 10.0),
-					(function("[unmapped]", ""), 2.0),
-				]),
-				sampler: Sampler::Pebs,
-				samples: 3,
-				bare: BTreeSet::new(),
-			}
-		);
-	}
-
-	#[cfg(target_os = "linux")]
-	#[test]
-	fn reports_ibs_dispatch_samples_per_call() {
-		let mut samples = Samples::new(Sampler::Ibs);
-		samples.record(0x1000, true, 250_007, None).unwrap();
-		let maps = "1000-2000 r-xp 0 00:00 0 [code]\n";
-		let base = samples.resolve(maps, 4).unwrap();
-		samples.record(0x1000, true, 500_011, None).unwrap();
-		samples.record(0xffff_ffff_8100_0000, false, 750_013, None).unwrap();
-		let head = samples.resolve(maps, 4).unwrap();
-		assert_eq!(
-			report(&head),
-			serde_json::json!({
-				"event": "cycles:pp",
-				"samples": 3,
-				"unit": "samples",
-				"functions": [
-					{ "function": "[code]", "object": "[code]", "value": 0.5 },
-					{ "function": "[kernel]", "object": "kernel", "value": 0.25 },
-				],
-			})
-		);
-		let hot = hottest(
-			&BTreeMap::from([("bench".to_owned(), (true, head.clone()))]),
-			1,
-			false,
-			Sampler::Ibs,
-		);
-		assert!(hot.contains("self dispatch samples (share)"), "{hot}");
-		assert!(hot.contains("| bench | [code] | [code] | ~0.5 (66.67%) | - |"), "{hot}");
-		let paired = super::table(
-			&BTreeMap::from([("bench".to_owned(), [base, head])]),
-			&["bench".to_owned()],
-			Sampler::Ibs,
-		);
-		assert!(paired.contains("change (of benchmark's dispatch samples)"), "{paired}");
-		assert!(
-			paired.contains("| dispatch samples | `[code]` | ~0.25 | ~0.5 | ~+0.25 (+100.00%) |"),
-			"{paired}"
-		);
-	}
-
-	fn profile(functions: &[(&str, f64)]) -> Profile {
-		Profile {
-			functions: functions
-				.iter()
-				.map(|(name, cycles)| {
-					let (name, object) = name.split_once('@').unwrap_or((name, "bin"));
-					(function(name, object), *cycles)
-				})
-				.collect(),
-			sampler: Sampler::Pebs,
-			samples: 1000,
-			bare: BTreeSet::new(),
-		}
-	}
-
-	fn table(base: &[(&str, f64)], head: &[(&str, f64)]) -> String {
-		let profiles = BTreeMap::from([("bench".to_owned(), [profile(base), profile(head)])]);
-		super::table(&profiles, &["bench".to_owned()], Sampler::Pebs)
-	}
-
-	#[test]
-	fn prints_sampled_cycles_in_sims_table_shape() {
-		let table = table(
-			&[("decode", 1000.0), ("alloc", 500.0), ("main", 100.0), ("gone", 40.0)],
-			&[("decode", 1400.0), ("alloc", 560.0), ("main", 100.0), ("new", 30.0)],
-		);
-		assert!(table.starts_with(
-			"\nFunctions whose cycles moved with each time change, each one's own cycles a call on every thread, \
-			 sampled with cycles:pp (PEBS)"
-		));
-		let rows: Vec<&str> = table.lines().filter(|row| row.starts_with("| bench |")).collect();
-		// +400 and +60 and +30 and -40 make +450: decode alone is the majority, past the least three.
-		assert_eq!(rows.len(), 3, "{table}");
-		assert_eq!(
-			rows[0],
-			"| bench | cycles | `decode` | ~1000 | ~1400 | ~+400 (+24.39%) |"
-		);
-		assert!(rows[1].contains("`alloc` | ~500 | ~560 | ~+60"), "{table}");
-		assert!(rows[2].contains("`new` (not in base) | ~0 | ~30 | ~+30"), "{table}");
-		assert!(!table.contains("gone"), "{table}");
-		assert_eq!(super::table(&BTreeMap::new(), &[], Sampler::Pebs), "");
-	}
-
-	#[test]
-	fn tables_each_benchmarks_hottest_in_sims_triage_shape() {
-		let hot = |n: usize, each_call: bool| -> BTreeMap<String, (bool, Profile)> {
-			(0..n)
-				.map(|i| {
-					let profile = profile(&[
-						("[kernel]@kernel", 700.0),
-						("decode", 600.0),
-						("memcpy@libc.so.6", 300.0),
-						("main", 75.0),
-						("x|y", 25.0),
-						("idle", 0.0),
-					]);
-					(format!("n{i:02}"), (each_call, profile))
-				})
-				.collect()
-		};
-		let rows = |table: &str| table.lines().filter(|row| row.starts_with("| n")).count();
-		let small = hottest(&hot(1, false), 1, false, Sampler::Pebs);
-		assert!(
-			small.starts_with(
-				"\nHottest functions by self cycles a call on every thread, sampled with cycles:pp (PEBS)"
-			)
-		);
-		let shown: Vec<&str> = small.lines().filter(|row| row.starts_with("| n00 |")).collect();
-		assert_eq!(
-			shown,
-			[
-				"| n00 | [kernel] | kernel | ~700 (41.18%) | - |",
-				"| n00 | decode | bin | ~600 (35.29%) | - |",
-				"| n00 | memcpy | libc.so.6 | ~300 (17.65%) | - |",
-			],
-			"{small}"
-		);
-		assert!(
-			!small.contains("--all-details prints") && !small.contains("no [kernel] row"),
-			"{small}"
-		);
-		// Timed a call at a time, the kernel's cycles hold the sampling's own toggles.
-		let each_call = hottest(&hot(1, true), 1, false, Sampler::Pebs);
-		let shown: Vec<&str> = each_call.lines().filter(|row| row.starts_with("| n00 |")).collect();
-		assert_eq!(shown[0], "| n00 | decode | bin | ~600 (35.29%) | - |", "{each_call}");
-		assert!(shown.iter().all(|row| !row.contains("[kernel]")), "{each_call}");
-		assert!(each_call.contains("shows no [kernel] row"), "{each_call}");
-		// A suite past the small one's size shows each benchmark's hottest alone, unless asked for
-		// all, by the benchmarks it timed rather than those it profiled.
-		let large = hottest(
-			&hot(crate::metrics::SMALL + 1, false),
-			crate::metrics::SMALL + 1,
-			false,
-			Sampler::Pebs,
-		);
-		assert_eq!(rows(&large), crate::metrics::SMALL + 1);
-		assert!(large.contains("--all-details prints up to 3"), "{large}");
-		let fewer = hottest(
-			&hot(crate::metrics::SMALL, false),
-			crate::metrics::SMALL + 1,
-			false,
-			Sampler::Pebs,
-		);
-		assert_eq!(rows(&fewer), crate::metrics::SMALL);
-		let all = hottest(
-			&hot(crate::metrics::SMALL + 1, false),
-			crate::metrics::SMALL + 1,
-			true,
-			Sampler::Pebs,
-		);
-		assert_eq!(rows(&all), 3 * (crate::metrics::SMALL + 1));
-		assert_eq!(hottest(&BTreeMap::new(), 0, false, Sampler::Pebs), "");
-		// One timed a call at a time whose samples all fell in the kernel is named, even alone.
-		let kernel = BTreeMap::from([("k".to_owned(), (true, profile(&[("[kernel]@kernel", 50.0)])))]);
-		let kernel = hottest(&kernel, 1, false, Sampler::Pebs);
-		assert!(
-			kernel.contains("shows no [kernel] row") && kernel.ends_with("Only [kernel] sampled in k.\n"),
-			"{kernel:?}"
-		);
-		let both = hot(1, true);
-		let both = hottest(
-			&both
-				.into_iter()
-				.chain([("k".to_owned(), (true, profile(&[("[kernel]@kernel", 50.0)])))])
-				.collect(),
-			2,
-			false,
-			Sampler::Pebs,
-		);
-		assert!(both.ends_with("Only [kernel] sampled in k.\n"), "{both:?}");
-	}
-
-	#[test]
-	fn reports_every_function_most_first() {
-		let report = report(&profile(&[("a", 1.5), ("b", 30.0)]));
-		assert_eq!(
-			report,
-			serde_json::json!({
-				"event": "cycles:pp",
-				"samples": 1000,
-				"unit": "cycles",
-				"functions": [
-					{ "function": "b", "object": "bin", "value": 30 },
-					{ "function": "a", "object": "bin", "value": 1.5 },
-				],
-			})
-		);
+		let mut found: Vec<(Function, u64)> = samples
+			.locate(&maps)
+			.unwrap()
+			.into_iter()
+			.map(|site| (site.function, site.cycles))
+			.collect();
+		found.sort();
+		let mut expected = vec![
+			(function("cargo_swole::sampling::tests::marker", &object), 300),
+			(function("[kernel]", "kernel"), 100),
+			(function("[unmapped]", ""), 20),
+		];
+		expected.sort();
+		assert_eq!(found, expected);
 	}
 }
 
@@ -1038,30 +624,11 @@ mod linux {
 	const CHUNK: usize = 64;
 
 	/// Has `command` open a profile's sampling event on each of `cpus` just before it `exec`s, where
-	/// the target holds none of them, and hand each to swole: what receives them once it has run.
+	/// the target holds none of them, and hand each to swole, in the order of `cpus`: what receives
+	/// them once it has run. Each opens between fork and exec, by system calls alone, closed on exec.
 	pub fn arm(command: &mut std::process::Command, sampling: &Sampling, cpus: &[usize]) -> Result<Armed, String> {
-		let sampling = sampling.clone();
-		hand(command, cpus, 1, move |cpu, fds| {
-			fds[0] = sampling.open(cpu)?;
-			Ok(())
-		})
-	}
-
-	/// Has `command` open `per` events on each of `cpus` with `open`, which fills one CPU's
-	/// descriptors, just before it `exec`s, where the target holds none of them, and hand each to
-	/// swole, a CPU's in order: what receives them once it has run. `open` runs between fork and
-	/// exec, so it makes system calls alone, and opens each event closed on exec.
-	pub fn hand(
-		command: &mut std::process::Command,
-		cpus: &[usize],
-		per: usize,
-		open: impl Fn(i32, &mut [i32]) -> std::io::Result<()> + Send + Sync + 'static,
-	) -> Result<Armed, String> {
 		use std::os::unix::process::CommandExt;
-		assert!(
-			(1..=CHUNK).contains(&per),
-			"a message hands over a CPU's events at once"
-		);
+		let sampling = sampling.clone();
 		let mut pair = [0i32; 2];
 		// SAFETY: `pair` holds the two descriptors the call writes.
 		if unsafe { socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair.as_mut_ptr()) } != 0 {
@@ -1074,18 +641,18 @@ mod linux {
 		let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) };
 		let sender = theirs.as_raw_fd();
 		let cpus: Vec<i32> = cpus.iter().map(|&cpu| cpu as i32).collect();
-		let count = cpus.len() * per;
+		let count = cpus.len();
 		// Built before the fork, which the child only writes into.
 		let mut control = vec![0u64; space(CHUNK) / 8];
 		let mut fds = vec![0i32; CHUNK];
 		// SAFETY: between fork and exec it makes only system calls, into buffers built before.
 		unsafe {
 			command.pre_exec(move || {
-				for chunk in cpus.chunks(CHUNK / per) {
-					for (fds, &cpu) in fds.chunks_mut(per).zip(chunk) {
-						open(cpu, fds)?;
+				for chunk in cpus.chunks(CHUNK) {
+					for (fd, &cpu) in fds.iter_mut().zip(chunk) {
+						*fd = sampling.open(cpu)?;
 					}
-					send(sender, &fds[..chunk.len() * per], &mut control)?;
+					send(sender, &fds[..chunk.len()], &mut control)?;
 				}
 				Ok(())
 			});
@@ -1337,7 +904,7 @@ mod linux {
 		fn most(&self) -> usize {
 			match self.sampler {
 				Sampler::IbsLatency => MOST_RAW_RECORD,
-				Sampler::Ibs | Sampler::Pebs => MOST_RECORD,
+				Sampler::Pebs => MOST_RECORD,
 			}
 		}
 
@@ -1373,7 +940,7 @@ mod linux {
 					))?;
 					Some(raw)
 				}
-				Sampler::Ibs | Sampler::Pebs => None,
+				Sampler::Pebs => None,
 			};
 			let user = misc & PERF_RECORD_MISC_CPUMODE_MASK == PERF_RECORD_MISC_USER;
 			self.record(ip, user, period, raw)
