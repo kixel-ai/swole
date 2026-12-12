@@ -109,7 +109,9 @@ swole sim main      # once main has them: each one's change from main
 | `swole bench [<base>]` | paired wall-clock timing with every hardware counter, for releases | Linux, macOS, Windows |
 | `swole inspect <bench> [<base>]` | hot functions, source lines, and annotated disassembly | x86_64 Linux |
 | `swole bisect <good> <bad>` | the first commit that regressed a benchmark | x86_64 Linux |
-| `swole doctor` | what this host lets swole measure, and how to grant the rest | anywhere |
+| `swole test` | the workspace's tests in parallel, sandboxed batches on a deterministic clock, caching passes | Linux, macOS |
+| `swole check` | builds and lints the tests as `swole test` does, running none | Linux, macOS, Windows |
+| `swole doctor` | what this host lets swole measure and test, and how to grant the rest | anywhere |
 
 `quick`, `sim`, and `bench` also count heap allocations, fit complexity classes over argument
 sweeps, and write `--report` JSON and `--out` metrics (with a base, `bench` alone takes `--out`).
