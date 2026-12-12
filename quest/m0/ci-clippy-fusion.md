@@ -8,7 +8,9 @@ Non-goals: moving Valgrind-spawning integration tests out of default `just ci` i
 
 ## Plan
 
-Decided 2026-12-10 (maintainer, `/quest-plan`): ✅ drop the Valgrind nightly-lane split from the retired `fast-ci-valgrind-and-clippy.md` quest and fuse clippy into test builds immediately in `m0` across `justfile`, `macos`, and `windows` rather than waiting for the `m0/test` epic wrap-up, which in turn kept `just test` off `swole test` ([kixel-ai/swole#325](https://github.com/kixel-ai/swole/pull/325)) (rejected: splitting Valgrind tests out of `just ci` into a throwaway `nightly.yml` lane; leaving Unix clippy fusion deferred until `m0/test` finishes).
+Decided 2026-12-10 (maintainer, `/quest-plan`): ✅ drop the Valgrind nightly-lane split from the retired `fast-ci-valgrind-and-clippy.md` quest and fuse clippy into test builds immediately in `m0` across `justfile`, `macos`, and `windows` rather than waiting for the `m0/test` epic wrap-up (rejected: splitting Valgrind tests out of `just ci` into a throwaway `nightly.yml` lane; leaving Unix clippy fusion deferred until `m0/test` finishes).
+
+Decided 2026-12-12 (maintainer, `/quest-run`, recorded in [kixel-ai/swole#325](https://github.com/kixel-ai/swole/pull/325)'s `## Decisions`): ✅ keep `just test` and `check.yml`'s `macos` job on plain `cargo test` rather than `swole test`, since swole's own integration tests spawn `cargo`, `git`, and Valgrind and time the real clock (needing `--no-sandbox --real-time`, losing the sandbox, preload, and cache) and `just test --no-run` / `just test *args` would break, so this quest owns the clippy-fusion speedup (rejected: switching them onto `swole test` as the `m0/test` epic's closeout planned).
 
 Implementation guidance:
 

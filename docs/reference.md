@@ -91,7 +91,7 @@ is for.
 | `--real-time` | off | use the host clock and randomness, allowing sleeps and elapsed waits |
 | `--time-warp` | off | vary virtual clock steps and yield around waits, seeded by `--shuffle` |
 | `--shuffle <seed>` | off | shuffle batch membership and dispatch order |
-| `--ignored` | off | run only the tests marked `#[ignore]`, such as those needing hardware |
+| `--ignored` | off | run only the libtest tests marked `#[ignore]`, such as those needing hardware; a binary whose harness is not libtest's still runs whole |
 | `--no-cache` | off | neither replay nor record passing batches |
 | `--cross` | off | build and run through `cross` (needs `--target`) |
 
@@ -137,7 +137,7 @@ whether it passes alone, so a test before it left state that broke it, or fails 
 failing test whose output a later crash or hang lost takes its output from that run alone. A
 process that crashed or hung after each of its tests passed fails the batch, naming them.
 
-Each failure prints as it happens, as `FAIL [<time>] <test>: <why>` with what the test
+Each failure prints as its batch finishes, as `FAIL [<time>] <test>: <why>` with what the test
 printed, and the run ends with a line counting the tests that passed, failed, and were ignored.
 Libtest's own `RUST_TEST_THREADS`, `RUST_TEST_NOCAPTURE`, `RUST_TEST_SHUFFLE`, and
 `RUST_TEST_SHUFFLE_SEED` are removed from each batch's environment, since each would change what
@@ -162,14 +162,14 @@ results can still populate the test cache. Use `--no-fail-fast` to run every bat
 
 A native Linux batch, one built for the host and run with no configured runner, runs in a
 sandbox unless `--no-sandbox`: new user, mount, network, and IPC namespaces, so it has a
-loopback of its own; a fresh writable `TMPDIR`; Cargo's test environment with every other variable removed
-but `RUST_BACKTRACE` and `RUST_LOG`; and private read-only mounts plus Landlock, which leave
-`TMPDIR` the only place it writes. `swole doctor`'s `test_sandbox` and `test_io_uring` checks
+loopback of its own; a fresh writable `TMPDIR`; Cargo's test environment with every other
+variable removed but `RUST_BACKTRACE` and `RUST_LOG`; and private read-only mounts plus
+Landlock, which leave `TMPDIR` the only place it writes. `swole doctor`'s `test_sandbox` and `test_io_uring` checks
 say whether this host allows it, and how to grant it.
 
 Unless `--real-time`, a dynamically linked GNU x86_64 or aarch64 Linux test, or a native macOS
-test, and each program it launches (on macOS, each SIP does not strip `DYLD_INSERT_LIBRARIES`
-from), loads swole's test preload, which gives it a deterministic virtual clock and random
+test, and each program it launches that inherits the preload's variables and can load it (on
+macOS, one SIP does not strip `DYLD_INSERT_LIBRARIES` from), loads swole's test preload, which gives it a deterministic virtual clock and random
 source. A process that sleeps, arms a timer (on Linux), or waits on a timed wait until the
 timeout expires, including a library's background wait, aborts, so its test fails naming the
 call: a test paced by the host's clock passes or fails with the host's load. A wait that wakes
