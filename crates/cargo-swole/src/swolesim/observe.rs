@@ -255,26 +255,30 @@ impl Observations {
 		if self.lookup.is_some() {
 			return;
 		}
-		struct Spans<'a> {
+		struct Check<'a> {
+			obs: &'a mut Observations,
 			infos: &'a [jit::BlockInfo],
-			interpreter: &'a std::ops::Range<u64>,
+			measured: bool,
 			skip: bool,
-			spans: Vec<(std::ops::Range<u64>, Rw)>,
 		}
-		impl trace::Visit for Spans<'_> {
+		impl Check<'_> {
+			fn span(&mut self, span: std::ops::Range<u64>, rw: Rw) {
+				if !self.skip {
+					self.obs.access(span, rw == Rw::Write, self.measured);
+				}
+			}
+		}
+		impl trace::Visit for Check<'_> {
 			fn block(&mut self, block: u32) {
-				self.skip = self.interpreter.contains(&self.infos[block as usize].addr);
+				self.skip = self.obs.interpreter.contains(&self.infos[block as usize].addr);
 			}
 			fn access(&mut self, a: Access) {
-				if !self.skip {
-					self.spans.push((a.addr..a.addr.saturating_add(a.size), a.rw));
-				}
+				self.span(a.addr..a.addr.saturating_add(a.size), a.rw);
 			}
 			fn cond(&mut self, _: bool) {}
 			fn indirect(&mut self, _: u64) {}
 			fn record(&mut self, record: Record) {
 				match record {
-					_ if self.skip => {}
 					Record::Access(a) => self.access(a),
 					Record::NoAccess => {}
 					Record::Rep {
@@ -282,29 +286,25 @@ impl Observations {
 					} => {
 						if count > 0 {
 							for op in std::iter::once(first).chain(second) {
-								self.spans.push((op.span(count), op.rw));
+								self.span(op.span(count), op.rw);
 							}
 						}
 					}
 					Record::Gather { size, addrs, active } => {
 						for &addr in &addrs[..active] {
-							self.spans.push((addr..addr.saturating_add(size), Rw::Read));
+							self.span(addr..addr.saturating_add(size), Rw::Read);
 						}
 					}
 				}
 			}
 		}
-		let mut v = Spans {
+		let mut v = Check {
+			obs: self,
 			infos,
-			interpreter: &self.interpreter,
+			measured,
 			skip: false,
-			spans: Vec::new(),
 		};
 		trace::walk(trace, events, infos, &mut v);
-		let spans = v.spans;
-		for (span, rw) in spans {
-			self.access(span, rw == Rw::Write, measured);
-		}
 	}
 
 	fn access(&mut self, span: std::ops::Range<u64>, write: bool, measured: bool) {

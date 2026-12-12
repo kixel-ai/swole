@@ -139,8 +139,22 @@ impl Dbt {
 				return code;
 			}
 		}
-		let len = (map.end - rip).min(4096) as usize;
-		// SAFETY: [rip, rip + len) lies in a readable guest mapping.
+		// W^X reprotection splits a code arena into separate mappings, and an instruction may
+		// straddle two of them.
+		let mut end = map.end;
+		while end - rip < 4096 {
+			match self.mem.find(end) {
+				Some((s, m))
+					if s == end
+						&& m.prot & (libc::PROT_EXEC | libc::PROT_READ) == (libc::PROT_EXEC | libc::PROT_READ) =>
+				{
+					end = m.end
+				}
+				_ => break,
+			}
+		}
+		let len = (end - rip).min(4096) as usize;
+		// SAFETY: [rip, rip + len) lies in contiguous readable guest mappings.
 		let bytes = unsafe { std::slice::from_raw_parts(rip as *const u8, len) };
 		let code = self.jit.translate(rip, mode, bytes);
 		self.jit.blocks[mode].insert(key, code);
