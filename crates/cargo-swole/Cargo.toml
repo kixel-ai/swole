@@ -37,6 +37,7 @@ libc = { workspace = true }
 mbx-cache-protocol = "0.5.23"
 memchr = "2.8.3"
 memmap2 = "0.9.12"
+semver = "1.0.28"
 # Plain HTTP only: the cache is reached through mbx-cache's loopback forwarder, and TLS would add a
 # native-code build to every consumer's install.
 ureq = { version = "3.5.2", default-features = false }

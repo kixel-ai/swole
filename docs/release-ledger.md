@@ -168,9 +168,8 @@ win. For release investigations with named rows, use paired native endpoints
 and a targeted local walk, carrying missing or incomparable edges through to
 the report.
 
-Revisit a history-first view in the unified report if a consumer starts
-retaining comparable per-landing samples. Shared sim caching can make exact
-backfills cheaper where candidates exist. The report still needs coverage
-by landed SHA, identities that survive toolchain and harness churn, and
-paired native evidence for the net release result.
-[Unified report quest](/quest/m1/confidence-reports/unified-report.md)
+Revisit a history-first view if a consumer starts retaining comparable
+per-landing samples (`unified-report` was dropped in the 2026-12-10 feature
+pruning plan). Any future ledger still needs coverage by landed SHA, identities
+that survive toolchain and harness churn, and paired native evidence for the
+net release result.

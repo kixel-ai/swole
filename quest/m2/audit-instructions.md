@@ -22,7 +22,7 @@ Out of scope: rust2's history before the move belongs to rust2's own audit. The 
 
 Check first:
 
-- whether m0's modes (`swole quick|sim|bench`) reworded `AGENTS.md`'s count rules and opening line;
+- whether m0's modes (`swole sim|bench`) reworded `AGENTS.md`'s count rules and opening line;
 - the first Codex sessions and review records here;
 - if a `RISK.md` arrives, that no `## Automatic` class covers `AGENTS.md`, `CONTRIBUTING.md`, `.claude/`, or `.agents/`.
 

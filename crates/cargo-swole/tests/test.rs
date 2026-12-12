@@ -233,11 +233,122 @@ fn alive(pid: &str) -> bool {
 }
 
 #[test]
+fn runs_the_relinked_test_first_and_stops_dispatching_after_it_fails() {
+	let dir = fixture("swole-test-fail-fast", "");
+	let run = |flags: &[&str], fail_it: bool| {
+		let mut args = vec!["--no-clippy", "--jobs", "1"];
+		args.extend(flags);
+		args.extend(["--", "--test", "it", "--test", "new"]);
+		let mut command = swole(&dir, &args);
+		if fail_it {
+			command.env("FX_FAIL_OLD", "1");
+		}
+		let out = command.output().unwrap();
+		(out.status.success(), text(&out))
+	};
+	std::fs::write(
+		dir.join("tests/it.rs"),
+		"#[test]\nfn old() { assert!(std::env::var_os(\"FX_FAIL_OLD\").is_none()); }\n",
+	)
+	.unwrap();
+	let new = dir.join("tests/new.rs");
+	std::fs::write(&new, "#[test]\nfn recent() {}\n").unwrap();
+	let (passed, report) = run(&[], false);
+	assert!(passed && report.contains("2 passed"), "{report}");
+
+	std::fs::write(&new, "#[test]\nfn recent() { panic!(\"broken edit\"); }\n").unwrap();
+	for relinked in [true, false] {
+		let (passed, report) = run(&[], true);
+		assert_eq!(report.contains("Compiling fx"), relinked, "{report}");
+		assert!(!passed && report.contains("skipped 1 batch"), "{report}");
+		assert!(
+			report.contains("fx::new recent:") && !report.contains("fx::it old:"),
+			"{report}"
+		);
+	}
+	let (passed, report) = run(&["--no-fail-fast"], true);
+	assert!(
+		!passed && report.contains("2 failed") && !report.contains("skipped 1 batch"),
+		"{report}"
+	);
+	assert!(
+		report.contains("fx::new recent:") && report.contains("fx::it old:"),
+		"{report}"
+	);
+}
+
+#[test]
+fn tests_keep_panic_lines_with_small_debug_info_and_honor_explicit_profiles() {
+	let dir = scratch("swole-test-profiles");
+	let manifest = "[package]\nname = 'fx_profile'\nversion = '0.1.0'\nedition = '2024'\n[workspace]\n";
+	let lib = dir.join("src/lib.rs");
+	std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+	let run = |i, settings, env: &[(&str, &str)], cargo: &[&str], debug: Option<&str>, checks_build_script| {
+		std::fs::write(dir.join("Cargo.toml"), format!("{manifest}{settings}")).unwrap();
+		// Make Cargo print a rustc invocation for this case, even when the profile stays the same.
+		std::fs::write(&lib, format!("#[test]\nfn broken() {{ panic!(\"broken {i}\"); }}\n")).unwrap();
+		if checks_build_script {
+			std::fs::write(dir.join("build.rs"), format!("fn main() {{ /* {i} */ }}\n")).unwrap();
+		}
+		let mut args = vec!["--no-clippy", "--", "-vv"];
+		args.extend(cargo);
+		let out = swole(&dir, &args)
+			.env("RUST_BACKTRACE", "1")
+			.env_remove("CARGO_PROFILE_DEV_DEBUG")
+			.env_remove("CARGO_PROFILE_TEST_DEBUG")
+			.env_remove("CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG")
+			.env_remove("CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG")
+			.envs(env.iter().copied())
+			.output()
+			.unwrap();
+		let report = text(&out);
+		let rustc = |name| {
+			report
+				.lines()
+				.find(|line| line.contains("Running `") && line.contains(name))
+				.unwrap_or_else(|| panic!("no compiler invocation for {name}:\n{report}"))
+		};
+		let flags = rustc("--crate-name fx_profile");
+		assert!(!out.status.success() && report.contains("src/lib.rs:2:"), "{report}");
+		assert_eq!(flags.contains("-C debuginfo="), debug.is_some(), "{flags}");
+		if let Some(debug) = debug {
+			assert!(flags.contains(debug), "{flags}");
+			assert!(
+				report
+					.lines()
+					.any(|line| { line.trim_start().starts_with("at ") && line.contains("src/lib.rs:2:") }),
+				"{report}"
+			);
+		}
+		if checks_build_script {
+			let flags = rustc("--crate-name build_script_build");
+			assert!(!flags.contains("-C debuginfo="), "{flags}");
+		}
+	};
+	let tables = Some("-C debuginfo=line-tables-only");
+	let full = Some("-C debuginfo=2");
+	run(0, "", &[], &[], tables, true);
+	run(
+		1,
+		"[profile.dev]\ndebug = true\n[profile.dev.build-override]\ndebug = true\n",
+		&[],
+		&[],
+		tables,
+		true,
+	);
+	run(2, "", &[("CARGO_PROFILE_DEV_DEBUG", "true")], &[], full, false);
+	run(3, "", &[("CARGO_PROFILE_TEST_DEBUG", "true")], &[], full, false);
+	run(4, "", &[], &["--config", "profile.dev.debug=true"], full, false);
+	run(5, "", &[], &["--release"], None, false);
+	run(6, "", &[], &["--profile=release"], None, false);
+}
+
+#[test]
 fn names_each_broken_test_and_runs_the_rest() {
 	let dir = fixture("swole-test-broken", "");
 	let pids = dir.join("pids");
 	// One batch a binary, so the leaking pair shares a process.
-	let out = swole(&dir, &["--timeout", "2s", "--jobs", "1"])
+	let out = swole(&dir, &["--timeout", "2s", "--jobs", "1", "--no-fail-fast"])
 		.env("FX_PIDS", &pids)
 		.env("FX_ABORT", "1")
 		.env("FX_FAIL", "1")
@@ -448,6 +559,125 @@ fn lints_before_testing() {
 }
 
 #[test]
+fn targets_build_and_lint_benches_and_examples_without_running_benches() {
+	let dir = scratch("swole-test-targets");
+	let write = |path: &str, text: &str| {
+		let path = dir.join(path);
+		std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+		std::fs::write(path, text).unwrap();
+	};
+	write(
+		"Cargo.toml",
+		r#"
+[workspace]
+members = ["app", "extension"]
+resolver = "3"
+"#,
+	);
+	write(
+		"app/Cargo.toml",
+		r#"
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+[features]
+gated = []
+[[bench]]
+name = "custom"
+harness = false
+[[bench]]
+name = "gated"
+required-features = ["gated"]
+[[example]]
+name = "demo"
+harness = false
+[[example]]
+name = "documented"
+test = true
+"#,
+	);
+	write(
+		"extension/Cargo.toml",
+		r#"
+[package]
+name = "extension"
+version = "0.1.0"
+edition = "2024"
+[lib]
+crate-type = ["cdylib"]
+test = false
+[features]
+gated = []
+[[bench]]
+name = "gated"
+required-features = ["gated"]
+"#,
+	);
+	write(
+		"extension/src/lib.rs",
+		"#[cfg(test)] compile_error!(\"linked extension as a test\");",
+	);
+	write("app/src/lib.rs", "#[test] fn library() {}");
+	write("app/tests/integration.rs", "#[test] fn integration() {}");
+	write("app/benches/custom.rs", "fn main() { panic!(\"custom bench ran\"); }");
+	write(
+		"app/benches/libtest.rs",
+		"#[test] fn runnable() { panic!(\"libtest bench ran\"); }",
+	);
+	write("app/benches/gated.rs", "compile_error!(\"gated bench was compiled\");");
+	write("extension/benches/gated.rs", "");
+	write("app/examples/demo.rs", "fn main() { panic!(\"example ran\"); }");
+	write("app/examples/documented.rs", "#[test] fn documented() {}");
+	let run = |args: &[&str]| {
+		let out = swole(&dir, args).output().unwrap();
+		(out.status.success(), text(&out))
+	};
+	let (ok, report) = run(&[]);
+	assert!(ok && report.contains("3 passed"), "{report}");
+	let (ok, report) = run(&["--", "--offline", "--features", "app/gated"]);
+	assert!(ok && report.contains("3 passed"), "{report}");
+	let (ok, report) = run(&["--", "--all-features"]);
+	assert!(!ok && report.contains("gated bench was compiled"), "{report}");
+	let (ok, report) = run(&["--", "-papp", "--features=gated"]);
+	assert!(!ok && report.contains("gated bench was compiled"), "{report}");
+	let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+	write("Cargo.toml", &format!("{manifest}default-members = [\"app\"]\n"));
+	let (ok, report) = run(&["--", "--all"]);
+	assert!(ok && report.contains("3 passed"), "{report}");
+	write("Cargo.toml", &manifest);
+	for (selector, expected) in [
+		(&["--", "--bench", "libtest"][..], "libtest bench ran"),
+		(&["--", "-p", "app", "--benches"][..], "custom bench ran"),
+		(&["--", "--example", "demo"][..], "example ran"),
+	] {
+		let (ok, report) = run(selector);
+		assert!(!ok && report.contains(expected), "{report}");
+	}
+	write(
+		"app/benches/custom.rs",
+		"fn main() {}\npub fn lint() -> i32 { return 1; }",
+	);
+	let (ok, report) = run(&[]);
+	assert!(!ok && report.contains("needless_return"), "{report}");
+	write("app/benches/custom.rs", "fn main() {}");
+	write(
+		"app/examples/demo.rs",
+		"fn main() {}\npub fn lint() -> i32 { return 1; }",
+	);
+	let (ok, report) = run(&[]);
+	assert!(!ok && report.contains("needless_return"), "{report}");
+	for (selector, passed) in [
+		(&["--", "-p", "app", "--lib"][..], "1 passed"),
+		(&["--", "--tests"][..], "3 passed"),
+		(&["--", "--test", "integration"][..], "1 passed"),
+	] {
+		let (ok, report) = run(selector);
+		assert!(ok && report.contains(passed), "{report}");
+	}
+}
+
+#[test]
 fn chains_the_configured_runner_and_signals_through_it() {
 	let dir = fixture("swole-test-runner", "");
 	let logs = dir.join("runner-logs");
@@ -532,7 +762,16 @@ fn runs_each_binary_through_cross_with_init() {
 	// Two batches, so d_dirties and e_needs_clean never share a process.
 	let out = swole(
 		&dir,
-		&["--cross", "--no-clippy", "--jobs", "2", "--", "--target", &host],
+		&[
+			"--cross",
+			"--no-clippy",
+			"--no-fail-fast",
+			"--jobs",
+			"2",
+			"--",
+			"--target",
+			&host,
+		],
 	)
 	.env("PATH", path)
 	.env("FX_LOG", &log)
@@ -1485,7 +1724,7 @@ mod cached {
 		// A Nix shell entered in each checkout links its binaries with that checkout's `$out/lib`.
 		let shell = std::env::var("out").map(|out| format!("{out}/lib"));
 		let run_jobs = |dir: &Path, jobs: &str, args: &[&str]| {
-			let mut flags = vec!["--no-clippy", "--jobs", jobs];
+			let mut flags = vec!["--no-clippy", "--no-fail-fast", "--jobs", jobs];
 			flags.extend(args);
 			flags.push("cached::");
 			let mut linked = vec![format!("-rpath {}/outputs/out/lib", dir.display())];
@@ -1692,6 +1931,140 @@ mod embeds {
 	const SKIPPED: &str = "so Cargo did not run";
 
 	#[test]
+	fn target_sources_invalidate_a_cached_build() {
+		let dir = root_fixture("swole-test-cache-target-sources", false);
+		let bench = dir.join("benches/b.rs");
+		let example = dir.join("examples/e.rs");
+		for (path, source) in [(&bench, ""), (&example, "fn main() {}")] {
+			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+			std::fs::write(path, source).unwrap();
+		}
+		let run = || packages_run(&dir, &dir.join("cache"), &["--no-clippy"], &[]);
+		let (passed, report) = run();
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(passed, "{report}");
+		let (passed, report) = run();
+		assert!(passed && report.contains(SKIPPED), "{report}");
+		for (path, source) in [(&bench, ""), (&example, "fn main() {}")] {
+			std::fs::write(path, "compile_error!(\"edited a lint-only target\");").unwrap();
+			let (passed, report) = run();
+			assert!(!passed && report.contains("edited a lint-only target"), "{report}");
+			std::fs::write(path, source).unwrap();
+		}
+	}
+
+	#[test]
+	fn a_reverted_target_plan_cannot_replay_packages_from_the_other_plan() {
+		let dir = root_fixture("swole-test-cache-reverted-plan", false);
+		let root = dir.join("Cargo.toml");
+		let manifest = std::fs::read_to_string(&root).unwrap();
+		std::fs::write(
+			root,
+			format!("{manifest}members = [\"extension\"]\nresolver = \"3\"\n[features]\ngated = []\n[[bench]]\nname = \"gated\"\nrequired-features = [\"gated\"]\n"),
+		).unwrap();
+		let extension = r#"
+[package]
+name = "extension"
+version = "0.1.0"
+edition = "2024"
+[lib]
+crate-type = ["cdylib"]
+test = false
+[features]
+gated = []
+[[bench]]
+name = "gated"
+"#;
+		for subdir in ["benches", "extension/benches", "extension/src"] {
+			std::fs::create_dir_all(dir.join(subdir)).unwrap();
+		}
+		let extension_manifest = dir.join("extension/Cargo.toml");
+		std::fs::write(&extension_manifest, extension).unwrap();
+		std::fs::write(
+			dir.join("extension/src/lib.rs"),
+			"#[cfg(test)] compile_error!(\"built extension test\");",
+		)
+		.unwrap();
+		std::fs::write(dir.join("extension/benches/gated.rs"), "").unwrap();
+		let bench = dir.join("benches/gated.rs");
+		std::fs::write(&bench, "").unwrap();
+		let run = || {
+			packages_run(
+				&dir,
+				&dir.join("cache"),
+				&["--no-clippy", "--", "--workspace", "--features", "root/gated"],
+				&[],
+			)
+		};
+		let (passed, report) = run();
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(passed && !report.contains("changed while"), "{report}");
+		let (passed, report) = run();
+		assert!(passed && report.contains(SKIPPED), "{report}");
+		std::fs::write(
+			&extension_manifest,
+			format!("{extension}required-features = [\"gated\"]\n"),
+		)
+		.unwrap();
+		let (passed, report) = run();
+		assert!(passed && !report.contains(SKIPPED), "{report}");
+		let (passed, report) = run();
+		assert!(passed && report.contains(SKIPPED), "{report}");
+
+		// The second plan's root package record did not read this source. Once the other
+		// manifest is reverted, only a record from the first plan can cover this benchmark.
+		std::fs::write(bench, "compile_error!(\"bench selected by the reverted plan\");").unwrap();
+		std::fs::write(extension_manifest, extension).unwrap();
+		let (passed, report) = run();
+		assert!(
+			!passed && report.contains("bench selected by the reverted plan"),
+			"{report}"
+		);
+	}
+
+	#[test]
+	fn caches_a_dispatched_pass_beside_a_failed_batch() {
+		let dir = root_fixture("swole-test-fail-fast-cache", false);
+		let cache = dir.join("target/swole-cache");
+		std::fs::create_dir(dir.join("tests")).unwrap();
+		let pass = dir.join("tests/pass.rs");
+		std::fs::write(&pass, "#[test] fn passing_batch() {}\n").unwrap();
+		std::fs::write(
+			dir.join("tests/fail.rs"),
+			"#[test] fn failing_batch() { panic!(\"batch failure\"); }\n",
+		)
+		.unwrap();
+		std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+		let run = |filter: &str| packages_run(&dir, &cache, &["--no-clippy", "--jobs", "2", filter], &[]);
+		let (passed, report) = run("passing_batch");
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(passed, "{report}");
+
+		// The rebuilt pass has the first queue slot, so it is dispatched by the time the
+		// untouched failure returns. The previous pass cannot supply this binary's result.
+		std::fs::write(&pass, "#[test] fn passing_batch() { std::hint::black_box(27); }\n").unwrap();
+		let (passed, report) = run("_batch");
+		assert!(
+			!passed && report.contains("1 passed, 1 failed") && !report.contains("passed before"),
+			"{report}"
+		);
+		let (passed, report) = run("passing_batch");
+		assert!(passed && report.contains(SKIPPED), "{report}");
+	}
+
+	#[test]
 	fn records_and_replays_builds_in_custom_target_directories() {
 		let scratch = scratch("swole-test-custom-target");
 		let outside = scratch.join("outside");
@@ -1819,6 +2192,23 @@ fn reads_schema() {
 		let (passed, report) = run(
 			&other,
 			&["--no-clippy", "--allow-warnings", "--", "--features", "app/extra"],
+		);
+		assert!(passed && !report.contains(SKIPPED), "{report}");
+
+		for name in ["CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG"] {
+			let (passed, report) =
+				packages_run(&other, &cache, &["--no-clippy", "--allow-warnings"], &[(name, "true")]);
+			assert!(passed && !report.contains(SKIPPED), "{report}");
+		}
+		let (passed, report) = run(
+			&other,
+			&[
+				"--no-clippy",
+				"--allow-warnings",
+				"--",
+				"--config",
+				"profile.dev.debug=true",
+			],
 		);
 		assert!(passed && !report.contains(SKIPPED), "{report}");
 	}
@@ -2105,5 +2495,198 @@ fn reads_schema() {
 		}
 		// Only the edits Cargo ignores matched.
 		assert_eq!(matched, 2);
+	}
+
+	#[test]
+	fn caches_loaded_elf_and_validates_self_exe_reads() {
+		let dir = scratch("swole-test-elf-digest");
+		std::fs::create_dir_all(dir.join("src/bin")).unwrap();
+		std::fs::create_dir_all(dir.join("tests")).unwrap();
+		std::fs::write(
+			dir.join("Cargo.toml"),
+			"[package]\nname = \"fx\"\nedition = \"2024\"\n\n[workspace]\n",
+		)
+		.unwrap();
+		std::fs::write(dir.join("src/lib.rs"), "pub fn val() -> i32 { 42 }\n").unwrap();
+		std::fs::write(
+			dir.join("src/bin/helper.rs"),
+			"fn main() {\n\tlet bytes = std::fs::read(\"/proc/self/exe\").unwrap();\n\tassert!(bytes.starts_with(b\"\\x7fELF\"));\n}\n",
+		)
+		.unwrap();
+		let suite = r#"#[test]
+fn plain() {
+	assert_eq!(fx::val(), 42);
+}
+
+#[test]
+fn reads_current_exe_link() {
+	let exe = std::env::current_exe().unwrap();
+	assert!(!exe.as_os_str().is_empty());
+}
+
+#[test]
+fn probes_and_relaunches_own_exe() {
+	let exe = std::env::current_exe().unwrap();
+	assert!(std::fs::metadata(&exe).unwrap().is_file());
+	let listed = std::process::Command::new(exe).arg("--list").output().unwrap();
+	assert!(listed.status.success());
+}
+
+#[test]
+fn opens_proc_self_exe() {
+	let bytes = std::fs::read("/proc/self/exe").unwrap();
+	assert!(bytes.starts_with(b"\x7fELF"));
+}
+
+#[test]
+fn opens_proc_thread_self_exe() {
+	let bytes = std::fs::read("/proc/thread-self/exe").unwrap();
+	assert!(bytes.starts_with(b"\x7fELF"));
+}
+
+#[test]
+fn opens_own_binary_path() {
+	let bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+	assert!(bytes.starts_with(b"\x7fELF"));
+}
+
+#[test]
+fn spawns_child_opening_proc_self_exe() {
+	let helper = std::env::var("CARGO_BIN_EXE_helper").unwrap();
+	let status = std::process::Command::new(helper).status().unwrap();
+	assert!(status.success());
+}
+"#;
+		std::fs::write(dir.join("tests/elf_digest.rs"), suite).unwrap();
+
+		let cache = dir.join("cache");
+		let run = |args: &[&str]| {
+			let mut flags = vec!["--no-clippy"];
+			flags.extend_from_slice(args);
+			flags.extend_from_slice(&["--", "--test", "elf_digest"]);
+			packages_run(&dir, &cache, &flags, &[])
+		};
+
+		let (passed, report) = run(&[]);
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(
+			passed && report.contains("7 passed") && !report.contains("replayed"),
+			"{report}"
+		);
+
+		// A batch that recorded `self:exe` always misses pre-build replay (even with nothing edited),
+		// then hits the post-build batch cache while the binary is unchanged.
+		let (passed, report) = run(&["opens_proc_self_exe"]);
+		assert!(
+			passed && !report.contains(SKIPPED) && report.contains(REPLAYED_ONE),
+			"{report}"
+		);
+
+		// Link probes, stats and relaunches do not record `self:exe`. A child opening
+		// `/proc/self/exe` records its own binary. These batches all replay before Cargo.
+		let (passed, report) = run(&[
+			"plain",
+			"reads_current_exe_link",
+			"probes_and_relaunches_own_exe",
+			"spawns_child",
+		]);
+		assert!(
+			passed && report.contains(SKIPPED) && report.contains("4 of 4 batches passed before"),
+			"{report}"
+		);
+
+		// Strip debuginfo from the built `elf_digest` test binary (keeping an unstripped copy on
+		// disk beside it): `e_shoff`/`e_shnum`/`e_shstrndx` move, yet `PT_LOAD` is unchanged.
+		let deps = dir.join("target/debug/deps");
+		let mut found = Vec::new();
+		for entry in std::fs::read_dir(&deps).unwrap() {
+			let path = entry.unwrap().path();
+			let name = path.file_name().unwrap().to_string_lossy();
+			if name.starts_with("elf_digest-") && !name.contains('.') && path.is_file() {
+				found.push(path);
+			}
+		}
+		assert_eq!(found.len(), 1, "expected one elf_digest test binary: {found:?}");
+		let binary = &found[0];
+		let backup = deps.join("elf_digest-unstripped");
+		std::fs::copy(binary, &backup).unwrap();
+		let stripped = deps.join("elf_digest-stripped");
+		let status = Command::new("objcopy")
+			.args(["--strip-debug"])
+			.arg(binary)
+			.arg(&stripped)
+			.status()
+			.unwrap();
+		assert!(status.success(), "objcopy --strip-debug failed");
+		assert_ne!(std::fs::read(binary).unwrap(), std::fs::read(&stripped).unwrap());
+		std::fs::rename(&stripped, binary).unwrap();
+
+		// The three `self:exe` batches miss after the full-file digest changes, and the stat
+		// and relaunch batch misses because its path observation holds that digest too.
+		let (passed, report) = run(&[]);
+		assert!(
+			passed
+				&& !report.contains(SKIPPED)
+				&& report.contains("3 of 7 batches passed before")
+				&& report.contains("7 passed"),
+			"{report}"
+		);
+
+		// Now that the stripped binary's passes are recorded, all batches hit on post-build
+		// lookup (while pre-build replay still skips Cargo only when no `self:exe` batch runs).
+		let (passed, report) = run(&[]);
+		assert!(
+			passed && !report.contains(SKIPPED) && report.contains("7 of 7 batches passed before"),
+			"{report}"
+		);
+
+		// Modifying the child binary invalidates `spawns_child_opening_proc_self_exe` (proving the
+		// child's `/proc/self/exe` open recorded the child binary, not the parent test binary).
+		// Overwrite `helper` in place so Cargo's hardlink to `deps/helper-<hash>` stays updated
+		// rather than being relinked back to the unstripped copy when Cargo checks freshness.
+		let helper = dir.join("target/debug/helper");
+		let helper_stripped = dir.join("target/debug/helper-stripped");
+		let status = Command::new("objcopy")
+			.args(["--strip-debug"])
+			.arg(&helper)
+			.arg(&helper_stripped)
+			.status()
+			.unwrap();
+		assert!(status.success(), "objcopy --strip-debug on helper failed");
+		let stripped_helper_bytes = std::fs::read(&helper_stripped).unwrap();
+		assert_ne!(std::fs::read(&helper).unwrap(), stripped_helper_bytes);
+		std::fs::remove_file(&helper_stripped).unwrap();
+		std::fs::write(&helper, &stripped_helper_bytes).unwrap();
+		for entry in std::fs::read_dir(&deps).unwrap() {
+			let path = entry.unwrap().path();
+			let name = path.file_name().unwrap().to_string_lossy();
+			if name.starts_with("helper-") && !name.contains('.') && path.is_file() {
+				std::fs::write(&path, &stripped_helper_bytes).unwrap();
+			}
+		}
+		let (passed, report) = run(&["spawns_child_opening_proc_self_exe"]);
+		assert!(
+			passed && !report.contains(SKIPPED) && !report.contains("replayed"),
+			"{report}"
+		);
+
+		// Shifting `line!()` in `.rodata` (prepending a blank line) changes the loaded-ELF digest
+		// and misses the cache for `plain`.
+		std::fs::write(dir.join("tests/elf_digest.rs"), format!("\n{suite}")).unwrap();
+		let (passed, report) = run(&["plain"]);
+		assert!(
+			passed && !report.contains(SKIPPED) && !report.contains("replayed"),
+			"{report}"
+		);
+
+		// Removing the selected binary from disk causes pre-build replay to miss for `self:exe`
+		// batches (falling back to Cargo).
+		std::fs::remove_dir_all(dir.join("target")).unwrap();
+		let (passed, report) = run(&["opens_proc_self_exe"]);
+		assert!(passed && !report.contains(SKIPPED), "{report}");
 	}
 }

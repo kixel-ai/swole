@@ -1190,8 +1190,18 @@ impl ArtifactDirs {
 			.file_name()
 			.and_then(|name| name.to_str())
 			.is_some_and(|name| name.starts_with("build-script-"));
-		if build_profile(first).is_some() || legacy_script {
-			Ok(Artifact::DepInfo(dep_info(first)))
+		let dep = dep_info(first);
+		// In the legacy layout, Cargo leaves a test example's original rustc output
+		// and dep-info together. A normal example's top-level output is a copy.
+		let legacy_test_example = message["target"]["kind"][0] == "example"
+			&& message["profile"]["test"] == true
+			&& first
+				.parent()
+				.and_then(Path::file_name)
+				.is_some_and(|dir| dir == "examples")
+			&& dep.is_file();
+		if build_profile(first).is_some() || legacy_script || legacy_test_example {
+			Ok(Artifact::DepInfo(dep))
 		} else {
 			Ok(Artifact::Copied(first.to_owned()))
 		}

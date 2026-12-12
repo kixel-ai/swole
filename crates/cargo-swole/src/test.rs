@@ -17,6 +17,7 @@ mod process;
 #[cfg(target_os = "linux")]
 pub(crate) mod sandbox;
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
@@ -43,6 +44,15 @@ others reruns alone, to tell a test that broke from one an earlier test's state 
 filters, runs only the tests whose names contain one. Cargo's configured target runner runs
 each binary.
 
+By default builds benches and examples alongside tests, with Cargo's required features
+and library and binary test opt-outs. Benches run only with Cargo --bench or --benches.
+
+Newly built binaries dispatch before untouched ones unless shuffled. Each group starts
+with the newest binaries. A failed batch stops dispatch without interrupting running batches.
+
+Dev and test builds default to line tables for panic backtraces and no debug info for build
+dependencies. Cargo --config and CARGO_PROFILE_* overrides take precedence.
+
 Native Linux batches get private loopback and IPC, a fresh writable TMPDIR and Cargo's test
 environment with ambient variables removed, but for RUST_BACKTRACE and RUST_LOG. Private mounts
 and Landlock restrict file changes to TMPDIR. Dynamically linked GNU x86_64 and aarch64 Linux
@@ -66,6 +76,7 @@ options:
                     is bounded whole; listing a binary's tests gets at least 30s, so a short
                     value does not time out a slow runner before any test runs
   --jobs <n>        how many batches run at once (default: every core)
+  --no-fail-fast    keep starting batches after a failure (running batches always finish)
   --no-clippy       build without clippy-driver's lints
   --allow-warnings  let a build that warns run its tests
   --no-sandbox      use the host network, filesystem and environment on native Linux
@@ -83,6 +94,7 @@ struct Options {
 	filters: Vec<String>,
 	timeout: Duration,
 	jobs: Option<usize>,
+	fail_fast: bool,
 	clippy: bool,
 	allow_warnings: bool,
 	/// Whether to run only the ignored tests, as libtest's `--ignored`.
@@ -97,11 +109,22 @@ struct Options {
 }
 
 impl Options {
+	fn selects_targets(&self) -> bool {
+		self.cargo.iter().any(|arg| cargo::test_target_flag(arg))
+	}
+
+	fn runs_benches(&self) -> bool {
+		self.cargo
+			.iter()
+			.any(|arg| arg == "--bench" || arg.starts_with("--bench=") || arg == "--benches")
+	}
+
 	fn parse(args: &[String]) -> Result<Self, String> {
 		let mut options = Options {
 			filters: Vec::new(),
 			timeout: Duration::from_secs(60),
 			jobs: None,
+			fail_fast: true,
 			clippy: true,
 			allow_warnings: false,
 			ignored: false,
@@ -128,6 +151,7 @@ impl Options {
 					);
 				}
 				"--no-clippy" => options.clippy = false,
+				"--no-fail-fast" => options.fail_fast = false,
 				"--allow-warnings" => options.allow_warnings = true,
 				"--ignored" => options.ignored = true,
 				"--cross" => options.cross = true,
@@ -239,10 +263,28 @@ enum Launch {
 	Cross { args: Vec<String> },
 }
 
+/// Cargo's rebuilt artifacts sort first, then the most recently written in each group.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct BuildPriority {
+	fresh: bool,
+	modified: Reverse<Option<SystemTime>>,
+}
+
+impl BuildPriority {
+	fn new(fresh: bool, executable: &Path) -> Self {
+		let modified = std::fs::metadata(executable).and_then(|stat| stat.modified()).ok();
+		Self {
+			fresh,
+			modified: Reverse(modified),
+		}
+	}
+}
+
 /// A test binary the build made.
 struct Binary {
 	/// The package and target, as a test's name is shown beside.
 	label: String,
+	priority: BuildPriority,
 	/// Whether libtest is its harness, which lists and runs its tests one at a time; one that is
 	/// not runs whole, as one test.
 	libtest: bool,
@@ -411,7 +453,10 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		println!("{USAGE}");
 		return Ok(());
 	}
-	let options = Options::parse(args)?;
+	let mut options = Options::parse(args)?;
+	// Key the injected Cargo flags alongside the caller's flags, including on a pre-build hit.
+	let dir = std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
+	cargo::test_profile_defaults(&dir, &mut options.cargo)?;
 	let started = Instant::now();
 	let jobs = match options.jobs {
 		Some(jobs) => jobs,
@@ -428,20 +473,43 @@ pub fn test(args: &[String]) -> Result<(), String> {
 	{
 		return Ok(());
 	}
+	// Target discovery reads manifests and directories before Cargo starts the build.
+	let mut since = SystemTime::now();
 	let dir = Path::new(".");
-	let layout = options
-		.caches()
-		.then(|| cargo::workspace_layout(dir, &options.cargo))
+	let default_targets = !options.selects_targets();
+	let mut metadata = (options.caches() || default_targets || options.cross)
+		.then(|| cargo::workspace_metadata(dir, &options.cargo))
 		.transpose()?;
-	if let Some((workspace, target)) = &layout {
-		settle(dir, &options.cargo, workspace, target);
+	let mut layout = metadata
+		.as_ref()
+		.filter(|_| options.caches())
+		.map(|metadata| cargo::metadata_layout(dir, &options.cargo, metadata))
+		.transpose()?;
+	if let Some((workspace, target)) = &layout
+		&& settle(dir, &options.cargo, workspace, target)
+	{
+		// First-run writes can move missing target directories' observations. Start
+		// again after those writes so metadata and the build share the same inputs.
+		since = SystemTime::now();
+		let settled = cargo::workspace_metadata(dir, &options.cargo)?;
+		layout = Some(cargo::metadata_layout(dir, &options.cargo, &settled)?);
+		metadata = Some(settled);
 	}
-	// What a build reads must not change after this, for its record to hold what Cargo read.
-	let since = SystemTime::now();
+	let targets = metadata
+		.as_ref()
+		.filter(|_| default_targets)
+		.map(|metadata| cargo::default_test_targets(dir, &options.cargo, metadata))
+		.transpose()?
+		.unwrap_or_default();
 	let mut units = packages::Built::default();
+	if let (Some(_), Some(metadata)) = (&request, &metadata) {
+		units.note_planned(metadata, &targets)?;
+	}
 	let mut binaries = build(
 		dir,
 		&options,
+		metadata.as_ref(),
+		targets,
 		layout.as_ref().map(|(workspace, _)| workspace.as_path()),
 		&mut units,
 	)?;
@@ -451,6 +519,8 @@ pub fn test(args: &[String]) -> Result<(), String> {
 	if options.shuffle.is_some() {
 		// Cargo reports artifacts as their builds finish, which a cached build can reorder.
 		binaries.sort_by(|a, b| a.label.cmp(&b.label));
+	} else {
+		binaries.sort_by_key(|binary| binary.priority);
 	}
 	let preload = (preloaded && options.strict).then(crate::preload::test).transpose()?;
 	let cache = match (&layout, &preload) {
@@ -536,10 +606,18 @@ pub fn test(args: &[String]) -> Result<(), String> {
 			format!("no test's name contains {}", options.filters.join(" or "))
 		});
 	}
-	let mut batches = batches(selected, jobs, |binary| digests[binary].is_some());
-	if let Some(seed) = &mut seed {
+	let cached = |binary: usize| digests[binary].is_some();
+	let batches = if let Some(seed) = &mut seed {
+		let mut batches = batches(selected, jobs, cached);
 		shuffle_order(&mut batches, seed);
-	}
+		batches
+	} else {
+		let first_untouched = selected.partition_point(|(index, _)| !binaries[*index].priority.fresh);
+		let untouched = selected.split_off(first_untouched);
+		let mut scheduled = batches(selected, jobs, cached);
+		scheduled.extend(batches(untouched, jobs, cached));
+		scheduled
+	};
 	eprintln!(
 		"swole: running {total} test{} in {} batch{} from {} binar{}, {jobs} at once, each bounded by {}",
 		plural(total, "", "s"),
@@ -550,6 +628,7 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		seconds(options.timeout)
 	);
 	let mut outcomes = Vec::new();
+	let mut finished = 0;
 	let next = AtomicUsize::new(0);
 	std::thread::scope(|scope| -> Result<(), String> {
 		let (sender, receiver) = std::sync::mpsc::channel();
@@ -563,10 +642,17 @@ pub fn test(args: &[String]) -> Result<(), String> {
 					let binary = &binaries[batch.binary];
 					let digest = digests[batch.binary].as_ref().map(|(digest, _)| digest.as_str());
 					let result = dispatch(run, binary, batch.binary, &batch.tests, digest);
-					let failed = result.is_err();
-					if sender.send(result).is_err() || failed {
+					let stop = result.as_ref().map_or(true, |outcomes| {
+						run.options.fail_fast
+							&& outcomes
+								.iter()
+								.any(|outcome| matches!(outcome.verdict, Verdict::Failed(_)))
+					});
+					if stop {
 						// Stop taking batches: the run already failed.
 						next.store(batches.len(), Ordering::SeqCst);
+					}
+					if sender.send(result).is_err() || stop {
 						break;
 					}
 				}
@@ -575,6 +661,7 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		drop(sender);
 		for result in receiver {
 			process::yield_to_interrupt();
+			finished += 1;
 			for outcome in result? {
 				if let Verdict::Failed(failure) = &outcome.verdict {
 					print!("{}", failure.show(&binaries[outcome.binary].label, &outcome));
@@ -589,16 +676,24 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		let hits = cache.hits.load(Ordering::Relaxed);
 		if hits > 0 {
 			eprintln!(
-				"swole: {hits} of {} batch{} passed before with the same inputs, so their passes replayed from the test cache",
-				batches.len(),
-				plural(batches.len(), "", "es")
+				"swole: {hits} of {finished} batch{} passed before with the same inputs, so their passes replayed from the test cache",
+				plural(finished, "", "es")
 			);
 		}
 	}
 	let count = |want: fn(&Verdict) -> bool| outcomes.iter().filter(|o| want(&o.verdict)).count();
 	let failed = count(|v| matches!(v, Verdict::Failed(_)));
+	let skipped = batches.len() - finished;
+	let skipped = if skipped == 0 {
+		String::new()
+	} else {
+		format!(
+			"; skipped {skipped} batch{} after a failure (--no-fail-fast runs all)",
+			plural(skipped, "", "es")
+		)
+	};
 	println!(
-		"swole: {} passed, {failed} failed, {} ignored in {}",
+		"swole: {} passed, {failed} failed, {} ignored in {}{skipped}",
 		count(|v| matches!(v, Verdict::Passed)),
 		count(|v| matches!(v, Verdict::Ignored)),
 		seconds(started.elapsed())
@@ -691,7 +786,7 @@ fn replay(options: &Options, request: &packages::Request, jobs: usize, started: 
 			dir: &binary.dir,
 			env: &binary.env,
 		};
-		cache.lookup(&cache.key(&launch, &batch.tests))
+		cache.lookup(&cache.key(&launch, &batch.tests), None)
 	});
 	let mut outcomes = Vec::new();
 	for (batch, replayed) in batches.iter().zip(replayed) {
@@ -811,9 +906,21 @@ fn clippy_driver(config: &cargo_config2::Config) -> Result<PathBuf, String> {
 /// A test binary a Cargo message reports built.
 struct Artifact {
 	executable: PathBuf,
+	fresh: bool,
 	kind: String,
 	name: String,
 	manifest: PathBuf,
+	test: bool,
+}
+
+impl Artifact {
+	fn runs(&self, options: &Options) -> bool {
+		match self.kind.as_str() {
+			"bench" => options.runs_benches(),
+			"example" => self.test || options.selects_targets(),
+			_ => true,
+		}
+	}
 }
 
 /// The test binary a cargo message reports built, if it reports one.
@@ -832,9 +939,11 @@ fn artifact(message: &Value) -> Result<Option<Artifact>, String> {
 	};
 	Ok(Some(Artifact {
 		executable: PathBuf::from(executable),
+		fresh: message["fresh"].as_bool().unwrap_or(false),
 		kind: field(&message["target"]["kind"][0], "a kind")?,
 		name: field(&message["target"]["name"], "a name")?,
 		manifest: PathBuf::from(field(&message["manifest_path"], "a manifest")?),
+		test: message["target"]["test"] == true,
 	}))
 }
 
@@ -883,30 +992,8 @@ fn label(package: &str, artifact: &Artifact) -> String {
 	}
 }
 
-/// What swole adds to every cargo test it runs: the targets libtest runs unless the caller
-/// names some, and the lints.
-fn shared_args(options: &Options, config: &cargo_config2::Config) -> Result<Vec<String>, String> {
-	let mut args = Vec::new();
-	let selects = options.cargo.iter().any(|arg| {
-		let flag = arg.split('=').next().unwrap_or(arg);
-		[
-			"--lib",
-			"--bin",
-			"--bins",
-			"--test",
-			"--tests",
-			"--bench",
-			"--benches",
-			"--example",
-			"--examples",
-			"--all-targets",
-		]
-		.contains(&flag)
-	});
-	if !selects {
-		// Every target libtest runs, leaving out benchmarks, examples, and doc tests.
-		args.push("--tests".to_owned());
-	}
+/// What swole adds to every cargo test it runs, besides target selection.
+fn shared_args(options: &Options, config: &cargo_config2::Config, args: &mut Vec<String>) -> Result<(), String> {
 	if options.clippy {
 		if let Some(wrapper) = &config.build.rustc_workspace_wrapper {
 			return Err(format!(
@@ -930,7 +1017,7 @@ fn shared_args(options: &Options, config: &cargo_config2::Config) -> Result<Vec<
 		args.push("--config".to_owned());
 		args.push("build.warnings=\"deny\"".to_owned());
 	}
-	Ok(args)
+	Ok(())
 }
 
 /// Runs `cargo` with `args`, returning each test binary its messages report built, and noting
@@ -971,11 +1058,11 @@ fn artifacts(mut cargo: Command, units: &mut packages::Built) -> Result<Vec<Arti
 /// `Cargo.lock`, before the build the record's window opens on, since those change the workspace
 /// root, which an absent input there, such as `benches`, is keyed by. A failure is left to the build
 /// to report. With `--locked` or `--frozen`, Cargo writes no lockfile, so none is resolved.
-fn settle(dir: &Path, cargo: &[String], workspace: &Path, target: &Path) {
-	let _ = std::fs::create_dir_all(target);
+fn settle(dir: &Path, cargo: &[String], workspace: &Path, target: &Path) -> bool {
+	let created = !target.is_dir() && std::fs::create_dir_all(target).is_ok();
 	let args = || cargo.iter().take_while(|arg| *arg != "--");
 	if workspace.join("Cargo.lock").exists() || args().any(|arg| arg == "--locked" || arg == "--frozen") {
-		return;
+		return created;
 	}
 	// Resolves as the build does, without downloading any crate it may not build.
 	let mut command = Command::new("cargo");
@@ -997,6 +1084,7 @@ fn settle(dir: &Path, cargo: &[String], workspace: &Path, target: &Path) {
 		.stdout(Stdio::null())
 		.stderr(Stdio::null())
 		.status();
+	created || workspace.join("Cargo.lock").exists()
 }
 
 /// Builds the tests of the workspace in `dir`, and returns how to launch each test binary,
@@ -1005,6 +1093,8 @@ fn settle(dir: &Path, cargo: &[String], workspace: &Path, target: &Path) {
 fn build(
 	dir: &Path,
 	options: &Options,
+	metadata: Option<&Value>,
+	mut shared: Vec<String>,
 	remap: Option<&Path>,
 	units: &mut packages::Built,
 ) -> Result<Vec<Binary>, String> {
@@ -1064,11 +1154,12 @@ fn build(
 		runners.insert(triple.clone(), runner);
 	}
 	let launched: Vec<String> = launched.into_iter().map(|(triple, _)| triple).collect();
-	let shared = shared_args(options, &config)?;
+	shared_args(options, &config, &mut shared)?;
 	let mut manifests = BTreeMap::new();
 	eprintln!("swole: building tests in {}", dir.display());
 	if options.cross {
-		return cross(options, &host, &triples, &launched, &runners, &shared, &mut manifests);
+		let metadata = metadata.expect("cross needs host workspace metadata");
+		return cross(options, &host, &triples, &launched, &runners, &shared, metadata);
 	}
 	let captures = cargo::Scratch::create()?;
 	let helper = crate::perf::helper()?;
@@ -1146,6 +1237,10 @@ fn build(
 	let mut launches = cargo::launches(&captures.0)?;
 	let mut binaries = Vec::new();
 	for artifact in built {
+		if !artifact.runs(options) {
+			launches.remove(&artifact.executable);
+			continue;
+		}
 		let (package, libtest) = manifest(&mut manifests, &artifact)?;
 		let mut label = label(&package, &artifact);
 		let launch = launches.remove(&artifact.executable).ok_or(format!(
@@ -1214,8 +1309,13 @@ fn build(
 				launch_env.remove(name);
 			}
 		}
+		let priority = options
+			.shuffle
+			.is_none()
+			.then(|| BuildPriority::new(artifact.fresh, &artifact.executable));
 		binaries.push(Binary {
 			label,
+			priority: priority.unwrap_or_default(),
 			libtest,
 			shuffle: false,
 			launch: Launch::Native {
@@ -1242,7 +1342,7 @@ fn cross(
 	launched: &[String],
 	runners: &BTreeMap<String, Vec<OsString>>,
 	shared: &[String],
-	manifests: &mut BTreeMap<PathBuf, toml::Table>,
+	metadata: &Value,
 ) -> Result<Vec<Binary>, String> {
 	let configured: BTreeSet<String> = runners
 		.iter()
@@ -1250,7 +1350,8 @@ fn cross(
 		.map(|(triple, _)| triple.clone())
 		.collect();
 	unchainable(host, triples, &configured, false)?;
-	let members = members(options)?;
+	let (workspace, target) = cargo::metadata_layout(Path::new("."), &options.cargo, metadata)?;
+	let members = members(metadata, &workspace)?;
 	let mut command = Command::new("cross");
 	command
 		.args(["test", "--no-run", "--message-format=json-render-diagnostics"])
@@ -1264,7 +1365,11 @@ fn cross(
 		built.iter().any(|artifact| artifact.kind == "proc-macro"),
 	)?;
 	let mut binaries = Vec::new();
+	let mut manifests = BTreeMap::new();
 	for mut artifact in built {
+		if !artifact.runs(options) {
+			continue;
+		}
 		// The container's Cargo reports each path under its own mount of the workspace, such as
 		// cross's `/project`. The executable runs there, but swole reads the manifest here.
 		artifact.manifest = on_host(&artifact.manifest, &members)
@@ -1273,7 +1378,7 @@ fn cross(
 				artifact.manifest.display()
 			))?
 			.to_owned();
-		let (package, libtest) = manifest(manifests, &artifact)?;
+		let (package, libtest) = manifest(&mut manifests, &artifact)?;
 		let executable = artifact
 			.executable
 			.to_str()
@@ -1297,8 +1402,13 @@ fn cross(
 			args.push("--config".to_owned());
 			args.push(format!("target.{}.runner={runner}", toml::Value::from(triple.as_str())));
 		}
+		let priority = options.shuffle.is_none().then(|| {
+			let local = cross_artifact_on_host(&artifact.executable, &workspace, &target);
+			BuildPriority::new(artifact.fresh, &local)
+		});
 		binaries.push(Binary {
 			label: label(&package, &artifact),
+			priority: priority.unwrap_or_default(),
 			libtest,
 			shuffle: false,
 			launch: Launch::Cross { args },
@@ -1324,25 +1434,8 @@ fn unchainable(host: &str, triples: &[String], configured: &BTreeSet<String>, pr
 	Ok(())
 }
 
-/// The host's path of each workspace member's manifest, relative to the workspace's root.
-fn members(options: &Options) -> Result<Vec<(PathBuf, PathBuf)>, String> {
-	let mut command = Command::new("cargo");
-	command.args(["metadata", "--no-deps", "--format-version", "1"]);
-	if let Some(path) = cargo::manifest_path(&options.cargo) {
-		command.args(["--manifest-path", path]);
-	}
-	let out = command
-		.stderr(Stdio::inherit())
-		.output()
-		.map_err(|e| format!("cannot run cargo metadata: {e}"))?;
-	if !out.status.success() {
-		return Err(format!("cargo metadata failed ({})", out.status));
-	}
-	let metadata: Value =
-		serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata printed no JSON: {e}"))?;
-	let root = metadata["workspace_root"]
-		.as_str()
-		.ok_or("cargo metadata named no workspace root")?;
+/// The host's path of each workspace member's manifest and its path relative to the workspace.
+fn members(metadata: &Value, root: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
 	metadata["packages"]
 		.as_array()
 		.ok_or("cargo metadata listed no packages")?
@@ -1360,6 +1453,20 @@ fn members(options: &Options) -> Result<Vec<(PathBuf, PathBuf)>, String> {
 			Ok((path, relative))
 		})
 		.collect()
+}
+
+/// Translates cross's build-output mount, or its legacy project mount for an explicit target dir.
+fn cross_artifact_on_host(executable: &Path, workspace: &Path, target: &Path) -> PathBuf {
+	if executable.starts_with(target) || executable.starts_with(workspace) {
+		return executable.to_owned();
+	}
+	if let Ok(relative) = executable.strip_prefix("/target") {
+		target.join(relative)
+	} else if let Ok(relative) = executable.strip_prefix("/project") {
+		workspace.join(relative)
+	} else {
+		executable.to_owned()
+	}
 }
 
 /// The host's path of a member's `manifest`, wherever the workspace was mounted: the member whose
@@ -1932,8 +2039,6 @@ struct Owed {
 /// compiled in, which its build's remap of the workspace's paths cannot reach: its bytes, and so
 /// its passes, are then this checkout's alone.
 fn digest(run: &Run, binary: &Binary) -> Result<Option<(String, bool)>, String> {
-	use object::{Object, ObjectSection};
-	use std::os::unix::ffi::OsStrExt;
 	let (Some(cache), Launch::Native { executable, .. }) = (&run.cache, &binary.launch) else {
 		return Ok(None);
 	};
@@ -1944,23 +2049,205 @@ fn digest(run: &Run, binary: &Binary) -> Result<Option<(String, bool)>, String> 
 	// SAFETY: Cargo is done writing the binary, and nothing of swole's writes it.
 	let bytes =
 		unsafe { memmap2::Mmap::map(&file) }.map_err(|e| format!("cannot map {}: {e}", executable.display()))?;
-	let file = object::File::parse(&*bytes).map_err(|e| format!("cannot parse {}: {e}", executable.display()))?;
-	let pinned = file.sections().any(|section| {
-		// Debug info names the build's own paths, which the run never reads.
-		let loaded = match section.flags() {
-			object::SectionFlags::Elf { sh_flags, .. } => sh_flags.0 & object::elf::SHF_ALLOC.0 != 0,
-			_ => true,
+	Ok(Some(image_digest(&bytes, cache.roots().checkout())))
+}
+
+const ELF64_SHDR_RANGES: [(usize, usize); 2] = {
+	use object::elf::FileHeader64;
+	let shoff = std::mem::offset_of!(FileHeader64<object::Endianness>, e_shoff);
+	let shentsize = std::mem::offset_of!(FileHeader64<object::Endianness>, e_shentsize);
+	let shstrndx = std::mem::offset_of!(FileHeader64<object::Endianness>, e_shstrndx);
+	[(shoff, shoff + 8), (shentsize, shstrndx + 2)]
+};
+
+const ELF32_SHDR_RANGES: [(usize, usize); 2] = {
+	use object::elf::FileHeader32;
+	let shoff = std::mem::offset_of!(FileHeader32<object::Endianness>, e_shoff);
+	let shentsize = std::mem::offset_of!(FileHeader32<object::Endianness>, e_shentsize);
+	let shstrndx = std::mem::offset_of!(FileHeader32<object::Endianness>, e_shstrndx);
+	[(shoff, shoff + 4), (shentsize, shstrndx + 2)]
+};
+
+/// Hashes an executable's loaded ELF image (class, endianness, architecture, entry point,
+/// loader-relevant program headers, and `PT_LOAD` segment bytes with ELF header section-table
+/// fields zeroed and any `.note.gnu.build-id` range excluded) and checks whether its loaded bytes
+/// embed any checkout path. Falls back to hashing the whole file if `bytes` is not an ELF with
+/// `PT_LOAD` segments.
+fn image_digest(bytes: &[u8], checkout: &[PathBuf]) -> (String, bool) {
+	use object::elf;
+	use std::os::unix::ffi::OsStrExt;
+	let has_checkout = |slice: &[u8]| {
+		checkout
+			.iter()
+			.any(|root| memchr::memmem::find(slice, root.as_os_str().as_bytes()).is_some())
+	};
+	if bytes.get(..4) == Some(elf::ELFMAG.as_slice()) {
+		let parsed = match bytes.get(4).copied() {
+			Some(class) if class == elf::ELFCLASS64.0 => {
+				hash_elf::<elf::FileHeader64<object::Endianness>>(bytes, ELF64_SHDR_RANGES, &has_checkout)
+			}
+			Some(class) if class == elf::ELFCLASS32.0 => {
+				hash_elf::<elf::FileHeader32<object::Endianness>>(bytes, ELF32_SHDR_RANGES, &has_checkout)
+			}
+			_ => None,
 		};
-		loaded
-			&& section.data().is_ok_and(|data| {
-				cache
-					.roots()
-					.checkout()
-					.iter()
-					.any(|root| memchr::memmem::find(data, root.as_os_str().as_bytes()).is_some())
-			})
-	});
-	Ok(Some((blake3::hash(&bytes).to_hex().to_string(), pinned)))
+		if let Some(result) = parsed {
+			return result;
+		}
+	}
+	(blake3::hash(bytes).to_hex().to_string(), has_checkout(bytes))
+}
+
+fn hash_elf<Elf: object::read::elf::FileHeader<Endian = object::Endianness>>(
+	bytes: &[u8],
+	zero_ranges: [(usize, usize); 2],
+	has_checkout: &impl Fn(&[u8]) -> bool,
+) -> Option<(String, bool)> {
+	use object::Endian;
+	use object::elf;
+	use object::read::elf::{ProgramHeader, SectionHeader};
+
+	let header = Elf::parse(bytes).ok()?;
+	let endian = header.endian().ok()?;
+	let phdrs = header.program_headers(endian, bytes).ok()?;
+	let mut load_ranges: Vec<(usize, usize)> = Vec::new();
+	for phdr in phdrs {
+		if phdr.p_type(endian) == elf::PT_LOAD {
+			let (offset, filesz) = phdr.file_range(endian);
+			let start = usize::try_from(offset).ok()?;
+			let len = usize::try_from(filesz).ok()?;
+			let end = start.checked_add(len)?;
+			if end > bytes.len() {
+				return None;
+			}
+			load_ranges.push((start, end));
+		}
+	}
+	if load_ranges.is_empty() {
+		return None;
+	}
+
+	// Exclude `.note.gnu.build-id` when section headers are present, since linkers compute build-id
+	// over the full output including non-loaded `.debug_*` sections.
+	let mut excluded: Vec<(usize, usize)> = Vec::new();
+	if let Ok(sections) = header.sections(endian, bytes) {
+		for section in sections.iter() {
+			if section.sh_type(endian) == elf::SHT_NOBITS {
+				continue;
+			}
+			if sections.section_name(endian, section).ok() == Some(b".note.gnu.build-id")
+				&& let Some((offset, size)) = section.file_range(endian)
+				&& size > 0
+			{
+				let start = usize::try_from(offset).ok()?;
+				let len = usize::try_from(size).ok()?;
+				let end = start.checked_add(len)?;
+				if end > bytes.len() {
+					return None;
+				}
+				excluded.push((start, end));
+			}
+		}
+	}
+	excluded.sort_unstable();
+	let mut merged: Vec<(usize, usize)> = Vec::with_capacity(excluded.len());
+	for (start, end) in excluded {
+		if let Some(last) = merged.last_mut()
+			&& start <= last.1
+		{
+			last.1 = last.1.max(end);
+		} else {
+			merged.push((start, end));
+		}
+	}
+
+	let mut hasher = blake3::Hasher::new();
+	hasher.update(b"swole-elf-image-v1\0");
+	hasher.update(&[
+		if header.is_type_64() {
+			elf::ELFCLASS64.0
+		} else {
+			elf::ELFCLASS32.0
+		},
+		if endian.is_little_endian() {
+			elf::ELFDATA2LSB.0
+		} else {
+			elf::ELFDATA2MSB.0
+		},
+	]);
+	hasher.update(&header.e_machine(endian).0.to_le_bytes());
+	hasher.update(&header.e_entry(endian).into().to_le_bytes());
+
+	for phdr in phdrs {
+		let p_type = phdr.p_type(endian);
+		if matches!(
+			p_type,
+			elf::PT_LOAD | elf::PT_INTERP | elf::PT_DYNAMIC | elf::PT_TLS | elf::PT_GNU_STACK | elf::PT_GNU_RELRO
+		) {
+			hasher.update(b"P");
+			hasher.update(&p_type.0.to_le_bytes());
+			hasher.update(&phdr.p_flags(endian).0.to_le_bytes());
+			hasher.update(&phdr.p_vaddr(endian).into().to_le_bytes());
+			hasher.update(&phdr.p_memsz(endian).into().to_le_bytes());
+			hasher.update(&phdr.p_filesz(endian).into().to_le_bytes());
+		}
+	}
+
+	let mut pinned = false;
+	for (seg_start, seg_end) in load_ranges {
+		pinned |= has_checkout(&bytes[seg_start..seg_end]);
+		hasher.update(b"L");
+		hasher.update(&((seg_end - seg_start) as u64).to_le_bytes());
+		let mut cursor = seg_start;
+		for &(ex_start, ex_end) in &merged {
+			if ex_end <= cursor {
+				continue;
+			}
+			if ex_start >= seg_end {
+				break;
+			}
+			let chunk_end = ex_start.min(seg_end);
+			if chunk_end > cursor {
+				hash_chunk(&mut hasher, bytes, seg_start, cursor, chunk_end, zero_ranges);
+			}
+			cursor = ex_end.min(seg_end);
+		}
+		if cursor < seg_end {
+			hash_chunk(&mut hasher, bytes, seg_start, cursor, seg_end, zero_ranges);
+		}
+		hasher.update(b"E");
+	}
+
+	Some((hasher.finalize().to_hex().to_string(), pinned))
+}
+
+fn hash_chunk(
+	hasher: &mut blake3::Hasher,
+	bytes: &[u8],
+	seg_start: usize,
+	start: usize,
+	end: usize,
+	zero_ranges: [(usize, usize); 2],
+) {
+	hasher.update(b"C");
+	hasher.update(&((start - seg_start) as u64).to_le_bytes());
+	hasher.update(&((end - start) as u64).to_le_bytes());
+	let mut pos = start;
+	for (z_start, z_end) in zero_ranges {
+		let zs = z_start.max(pos).min(end);
+		let ze = z_end.max(pos).min(end);
+		if zs > pos {
+			hasher.update(&bytes[pos..zs]);
+		}
+		if ze > zs {
+			let zeros = [0u8; 8];
+			hasher.update(&zeros[..ze - zs]);
+		}
+		pos = pos.max(ze);
+	}
+	if pos < end {
+		hasher.update(&bytes[pos..end]);
+	}
 }
 
 /// Runs a batch, or replays the pass the test cache holds for it, which `digest` keys when the
@@ -1974,15 +2261,29 @@ fn dispatch(
 	digest: Option<&str>,
 ) -> Result<Vec<Outcome>, String> {
 	let cached = match (&run.cache, digest, &binary.launch) {
-		(Some(cache), Some(hash), Launch::Native { triple, dir, env, .. }) => {
+		(
+			Some(cache),
+			Some(hash),
+			Launch::Native {
+				executable,
+				triple,
+				dir,
+				env,
+				..
+			},
+		) => {
 			let dir = &dir.to_string_lossy();
 			let env = &cache.environment(env);
-			Some((cache, cache.key(&cache::Launch { hash, triple, dir, env }, tests)))
+			Some((
+				cache,
+				executable.as_path(),
+				cache.key(&cache::Launch { hash, triple, dir, env }, tests),
+			))
 		}
 		_ => None,
 	};
-	if let Some((cache, key)) = &cached
-		&& let Some(statuses) = cache.lookup(key)?
+	if let Some((cache, executable, key)) = &cached
+		&& let Some(statuses) = cache.lookup(key, Some(executable))?
 	{
 		return Ok(statuses
 			.into_iter()
@@ -2005,7 +2306,7 @@ fn dispatch(
 		traces.extend(attempt.trace.take());
 		Ok(attempt)
 	})?;
-	let Some((cache, key)) = &cached else {
+	let Some((cache, executable, key)) = &cached else {
 		return Ok(outcomes);
 	};
 	let mut statuses: BTreeMap<&str, Status> = BTreeMap::new();
@@ -2038,7 +2339,15 @@ fn dispatch(
 			}
 		}
 	}
-	if let Err(why) = cache.record(key, &traces, &host, &statuses, since, started.elapsed()) {
+	let pass = cache::Pass {
+		executable,
+		traces: &traces,
+		host: &host,
+		statuses: &statuses,
+		since,
+		elapsed: started.elapsed(),
+	};
+	if let Err(why) = cache.record(key, pass) {
 		outcomes.push(Outcome {
 			binary: index,
 			test: String::new(),
@@ -2329,6 +2638,7 @@ mod tests {
 	fn batch(first: Attempt, alone: Solo) -> (Vec<Outcome>, bool) {
 		let binary = Binary {
 			label: "fx".to_owned(),
+			priority: BuildPriority::default(),
 			libtest: true,
 			shuffle: false,
 			launch: Launch::Cross { args: Vec::new() },
@@ -2656,6 +2966,17 @@ mod tests {
 			Some("/home/me/ws/x/a/Cargo.toml".into())
 		);
 		assert_eq!(found("/project/b/Cargo.lock"), None);
+
+		let workspace = Path::new("/home/me/ws");
+		let target = Path::new("/home/me/build");
+		assert_eq!(
+			cross_artifact_on_host(Path::new("/target/triple/debug/deps/test"), workspace, target),
+			target.join("triple/debug/deps/test")
+		);
+		assert_eq!(
+			cross_artifact_on_host(Path::new("/project/custom/debug/deps/test"), workspace, target),
+			workspace.join("custom/debug/deps/test")
+		);
 	}
 
 	#[test]
@@ -2665,10 +2986,12 @@ mod tests {
 			"manifest_path": "/w/a/Cargo.toml",
 			"target": {"name": "run", "kind": ["test"]},
 			"profile": {"test": true},
+			"fresh": true,
 			"executable": "/w/target/debug/deps/run-0123",
 		});
 		let built = artifact(&message).unwrap().unwrap();
 		assert_eq!(built.executable, Path::new("/w/target/debug/deps/run-0123"));
+		assert!(built.fresh);
 		assert_eq!(label("a", &built), "a::run");
 		// A binary built for an integration test to run is no test binary.
 		let bin = serde_json::json!({
@@ -2692,9 +3015,11 @@ mod tests {
 		);
 		let of = |kind: &str, name: &str| Artifact {
 			executable: PathBuf::new(),
+			fresh: false,
 			kind: kind.to_owned(),
 			name: name.to_owned(),
 			manifest: path.clone(),
+			test: true,
 		};
 		assert_eq!(
 			manifest(&mut manifests, &of("test", "custom")).unwrap(),
@@ -2729,6 +3054,7 @@ mod tests {
 	#[cfg(unix)]
 	fn slow_binary(script: &str) -> Binary {
 		Binary {
+			priority: BuildPriority::default(),
 			label: "fx".to_owned(),
 			libtest: true,
 			shuffle: false,
@@ -2777,5 +3103,115 @@ mod tests {
 		let binary = slow_binary("exec sleep 30; echo 'tests::a: test'");
 		let err = list_under("100ms", &binary, |_| Duration::from_millis(300)).unwrap_err();
 		assert!(err.contains("failed listing its tests (ran past 0.3s)"), "{err}");
+	}
+
+	#[test]
+	#[cfg(target_os = "linux")]
+	fn loaded_elf_digest_ignores_debuginfo_and_build_id_and_tracks_loaded_segments() {
+		use object::elf;
+		use object::read::elf::{FileHeader, ProgramHeader, SectionHeader};
+
+		// Non-ELF input falls back to whole-file blake3.
+		let plain = b"#!/bin/sh\necho hi\n";
+		let (plain_hash, plain_pinned) = image_digest(plain, &[PathBuf::from("/bin/sh")]);
+		assert_eq!(plain_hash, blake3::hash(plain).to_hex().to_string());
+		assert!(plain_pinned);
+
+		// A real ELF binary (this test runner executable itself).
+		let exe = std::env::current_exe().unwrap();
+		let original = std::fs::read(&exe).unwrap();
+		let scratch = cargo::Scratch::create().unwrap();
+
+		// 1. Debug-stripping moves e_shoff/e_shnum/e_shstrndx and removes non-loaded sections,
+		//    leaving the loaded-ELF digest identical.
+		let stripped_debug = scratch.0.join("stripped-debug");
+		let status = Command::new("objcopy")
+			.args(["--strip-debug"])
+			.arg(&exe)
+			.arg(&stripped_debug)
+			.status()
+			.unwrap();
+		assert!(status.success(), "objcopy --strip-debug failed");
+		let stripped_bytes = std::fs::read(&stripped_debug).unwrap();
+		assert_ne!(original, stripped_bytes);
+		let orig_hdr = elf::FileHeader64::<object::Endianness>::parse(original.as_slice()).unwrap();
+		let strip_hdr = elf::FileHeader64::<object::Endianness>::parse(stripped_bytes.as_slice()).unwrap();
+		let endian = orig_hdr.endian().unwrap();
+		assert_ne!(orig_hdr.e_shoff(endian), strip_hdr.e_shoff(endian));
+		assert_eq!(image_digest(&original, &[]).0, image_digest(&stripped_bytes, &[]).0);
+
+		// Appending non-loaded bytes after the end of the file (and changing section headers)
+		// leaves the digest unchanged and does not mark checkout-pinned. Build the marker at run
+		// time so the literal does not appear in this test binary's own `.rodata`.
+		let fake_checkout = PathBuf::from(["/unique", "nonloaded", "checkout", "marker"].join("-"));
+		let mut trailing = original.clone();
+		trailing.extend_from_slice(fake_checkout.as_os_str().as_encoded_bytes());
+		let (trailing_hash, trailing_pinned) = image_digest(&trailing, std::slice::from_ref(&fake_checkout));
+		assert_eq!(trailing_hash, image_digest(&original, &[]).0);
+		assert!(!trailing_pinned);
+
+		// 2. Changing `.note.gnu.build-id` bytes inside PT_LOAD leaves the digest unchanged.
+		let sections = orig_hdr.sections(endian, original.as_slice()).unwrap();
+		if let Some(build_id) = sections
+			.iter()
+			.find(|s| sections.section_name(endian, *s).ok() == Some(b".note.gnu.build-id"))
+			&& let Some((off, size)) = build_id.file_range(endian)
+			&& size > 0
+		{
+			let mut edited = original.clone();
+			edited[(off + size - 1) as usize] ^= 0xff;
+			assert_eq!(image_digest(&original, &[]).0, image_digest(&edited, &[]).0);
+		}
+
+		// 3. Changing a `.text` byte (same-size edit) changes the digest.
+		let text = sections
+			.iter()
+			.find(|s| sections.section_name(endian, *s).ok() == Some(b".text"))
+			.expect(".text section");
+		let (text_off, text_size) = text.file_range(endian).expect(".text file range");
+		assert!(text_size > 0);
+		let mut edited_text = original.clone();
+		edited_text[text_off as usize] ^= 0xff;
+		assert_ne!(image_digest(&original, &[]).0, image_digest(&edited_text, &[]).0);
+
+		// 4. Stripping section headers still hashes PT_LOAD bytes and catches same-size `.text`
+		//    edits (and detects checkout paths in PT_LOAD).
+		let stripped_shdrs = scratch.0.join("stripped-shdrs");
+		let status = Command::new("objcopy")
+			.args(["--strip-section-headers"])
+			.arg(&exe)
+			.arg(&stripped_shdrs)
+			.status()
+			.unwrap();
+		assert!(status.success(), "objcopy --strip-section-headers failed");
+		let shdrless = std::fs::read(&stripped_shdrs).unwrap();
+		let shdrless_hdr = elf::FileHeader64::<object::Endianness>::parse(shdrless.as_slice()).unwrap();
+		assert_eq!(shdrless_hdr.e_shnum(endian), 0);
+		let mut shdrless_edited = shdrless.clone();
+		let text_phdr = shdrless_hdr
+			.program_headers(endian, shdrless.as_slice())
+			.unwrap()
+			.iter()
+			.find(|p| p.p_type(endian) == elf::PT_LOAD && p.p_flags(endian).0 & elf::PF_X.0 != 0)
+			.expect("executable PT_LOAD");
+		let (exec_off, exec_size) = text_phdr.file_range(endian);
+		assert!(exec_size > 0);
+		shdrless_edited[exec_off as usize] ^= 0xff;
+		assert_ne!(image_digest(&shdrless, &[]).0, image_digest(&shdrless_edited, &[]).0);
+
+		// 5. Changing e_entry or PT_LOAD p_memsz changes the digest.
+		let mut edited_entry = stripped_bytes.clone();
+		let entry_off = std::mem::offset_of!(elf::FileHeader64<object::Endianness>, e_entry);
+		edited_entry[entry_off] ^= 1;
+		assert_ne!(image_digest(&stripped_bytes, &[]).0, image_digest(&edited_entry, &[]).0);
+
+		// 6. ELF without PT_LOAD falls back to whole-file blake3.
+		let mut no_phdrs = stripped_bytes[..64].to_vec();
+		let phnum_off = std::mem::offset_of!(elf::FileHeader64<object::Endianness>, e_phnum);
+		no_phdrs[phnum_off..phnum_off + 2].copy_from_slice(&0u16.to_le_bytes());
+		assert_eq!(
+			image_digest(&no_phdrs, &[]).0,
+			blake3::hash(&no_phdrs).to_hex().to_string()
+		);
 	}
 }
