@@ -43,7 +43,7 @@ fn one(kind: Kind, reps: u32, entries: &[u64]) -> Costs {
 	let costs: Vec<_> = sim.block_costs(&infos).collect();
 	let [(0, c)] = costs[..] else { panic!() };
 	// The running total, which inclusive call costs grow from, counts the same.
-	assert_eq!(sim.total.0, c.0);
+	assert_eq!(sim.shadow.total.0, c.0);
 	// So does the event's detail with the block's static counts, which `swole inspect` sums.
 	let d = sim.detail.as_ref().unwrap().events.get(&1).copied().unwrap_or_default();
 	let mut fixed = Costs::default();
@@ -229,7 +229,7 @@ fn costs_each_call_inclusively_from_entry_to_return() {
 	];
 	let sim = run(&blocks, &[0, 1, 2, 3, 4]);
 	assert_eq!(calls(&sim), [((MAIN, F), (1, 3)), ((F, G), (1, 1))]);
-	assert!(sim.frames.is_empty());
+	assert!(sim.shadow.frames.is_empty());
 }
 
 #[test]
@@ -243,7 +243,7 @@ fn counts_a_recursion_in_its_outer_call_alone() {
 	];
 	let sim = run(&blocks, &[0, 1, 2, 3, 4]);
 	assert_eq!(calls(&sim), [((MAIN, F), (1, 3))]);
-	assert!(sim.running.iter().all(|&n| n == 0));
+	assert!(sim.shadow.running.iter().all(|&n| n == 0));
 }
 
 #[test]
@@ -258,7 +258,7 @@ fn a_transfer_to_another_functions_entry_is_a_tail_call_that_returns_with_its_ca
 		];
 		let sim = run(&blocks, &[0, 1, 2, 3]);
 		assert_eq!(calls(&sim), [((MAIN, F), (1, 2)), ((F, G), (1, 1))], "{flow:?}");
-		assert!(sim.frames.is_empty(), "{flow:?}");
+		assert!(sim.shadow.frames.is_empty(), "{flow:?}");
 	}
 }
 
@@ -280,7 +280,7 @@ fn a_tail_call_with_no_frame_to_replace_opens_none() {
 	let blocks = [block(MAIN, Flow::Other, 0), block(G, Flow::Return, IN_MAIN)];
 	let sim = run(&blocks, &[0, 1]);
 	assert!(calls(&sim).is_empty());
-	assert!(sim.frames.is_empty() && sim.running.iter().all(|&n| n == 0));
+	assert!(sim.shadow.frames.is_empty() && sim.shadow.running.iter().all(|&n| n == 0));
 }
 
 #[test]
@@ -311,7 +311,7 @@ fn a_longjmp_past_frames_closes_them_as_it_lands() {
 	let sim = run(&blocks, &[0, 1, 2, 3, 4, 5]);
 	// The second call of F is an outer call again, not a recursion of the abandoned one.
 	assert_eq!(calls(&sim), [((MAIN, F), (2, 3)), ((F, G), (1, 1))]);
-	assert!(sim.frames.is_empty());
+	assert!(sim.shadow.frames.is_empty());
 }
 
 #[test]
@@ -338,5 +338,5 @@ fn names_the_stack_innermost_first_and_forgets_it_on_unwind() {
 	assert_eq!(sim.stack(), [G, F, MAIN]);
 	sim.unwind();
 	assert!(sim.stack().is_empty());
-	assert!(sim.running.iter().all(|&n| n == 0));
+	assert!(sim.shadow.running.iter().all(|&n| n == 0));
 }

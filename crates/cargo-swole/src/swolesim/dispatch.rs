@@ -1,5 +1,6 @@
 //! The dispatcher: every exit from translated code lands here, with the guest's registers in
-//! [`State`], to translate and link, run a pinned instruction, a syscall, or a client request.
+//! [`State`], to translate and link, run a pinned instruction, a syscall, or a client request,
+//! and deliver the guest's signals before it resumes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -9,7 +10,8 @@ use super::observe::{self, Observations};
 use super::sim::{Costs, Sim};
 use super::state::{self, State, reg};
 use super::symbols::Symbolizer;
-use super::{Cpuid, Dump, Report};
+use super::thread::{self, Thread};
+use super::{Cpuid, Dump, Report, process, signal};
 
 struct VirtualFile {
 	path: &'static str,
@@ -32,13 +34,25 @@ pub struct Dbt {
 	allocator_reaches: Option<bool>,
 	file_fds: HashSet<i32>,
 	virtual_fds: HashMap<i32, VirtualFile>,
-	out: Option<std::path::PathBuf>,
+	/// The process's launch, which an `execve` passes on with its own image.
+	pub launch: process::Launch,
 	dumps: Vec<Dump>,
 	rng: u64,
-	tsc: u64,
-	clock: u64,
-	sigactions: HashMap<u64, [u64; 4]>,
-	sigmask: u64,
+	pub tsc: u64,
+	pub clock: u64,
+	/// Each signal's kernel `sigaction`: handler, flags, restorer, and mask.
+	pub sigactions: [[u64; 4]; 64],
+	/// Signals sent to the process, not yet taken by a guest thread.
+	pub pending: u64,
+	/// The bytes of a guest signal frame's vector state.
+	pub xsave_size: u64,
+	/// Each live guest thread, by id.
+	pub threads: BTreeMap<u64, Thread>,
+	pub next_tid: u64,
+	/// The guest thread that last ran.
+	running: u64,
+	/// Whether a guest thread other than the measuring one ran since the count was zeroed.
+	threaded: bool,
 	pub stats: Stats,
 	pub started: std::time::Instant,
 }
@@ -54,11 +68,58 @@ pub struct Stats {
 	pub dumps: u64,
 }
 
-/// The guest's pid and tid, the same every run.
-const VPID: u64 = 4242;
+/// What the dispatcher does once it has handled an exit.
+pub enum Step {
+	/// Run the guest from `state().next`.
+	Resume,
+	/// Let other guest threads run until `Blocked` is done, then finish it.
+	Unlocked(Blocked),
+	/// End the calling guest thread.
+	Stop,
+}
+
+/// What a guest thread waits for without the lock.
+pub enum Blocked {
+	/// Only other threads' turns, then continue the guest at `key`.
+	Yield { key: u64 },
+	/// A syscall's turn: the host's call with `args`, which waits until it is done.
+	Syscall {
+		nr: i64,
+		args: [u64; 6],
+		next: u64,
+		/// The host's deadline, for a `futex` wait the guest timed, and the guest clock's.
+		deadline: Option<(libc::timespec, u64)>,
+	},
+}
+
+impl Blocked {
+	fn run(&mut self, before: u64) -> i64 {
+		match self {
+			Self::Yield { .. } => 0,
+			Self::Syscall { nr, args, deadline, .. } => {
+				if let Some((at, _)) = deadline {
+					args[3] = std::ptr::from_ref(at).addr() as u64;
+				}
+				signal::wait(*nr, args, before)
+			}
+		}
+	}
+}
+
+/// What a syscall does.
+pub enum Outcome {
+	/// Returns this in rax and continues after the syscall.
+	Return(i64),
+	/// Continues at this address, with the registers as the syscall left them.
+	Jump(u64),
+	Block(Blocked),
+	/// Ends the calling guest thread with this status.
+	Exit(i32),
+}
 
 impl Dbt {
-	pub fn new(cpuid: Cpuid, out: Option<std::path::PathBuf>, writable: u64) -> Self {
+	pub fn new(cpuid: Cpuid, launch: process::Launch, writable: u64) -> Self {
+		let xsave_size = u64::from(cpuid.get(0xd, 0)[1]).max(512 + 64);
 		Self {
 			jit: Jit::new(writable),
 			mem: Mem::default(),
@@ -74,16 +135,26 @@ impl Dbt {
 			allocator_reaches: None,
 			file_fds: HashSet::new(),
 			virtual_fds: HashMap::new(),
-			out,
 			dumps: Vec::new(),
 			rng: 0x5157_0e51_7e57_0000,
-			tsc: 1 << 32,
-			clock: 1_700_000_000_000_000_000,
-			sigactions: HashMap::new(),
-			sigmask: 0,
+			tsc: launch.tsc,
+			clock: launch.clock,
+			launch,
+			sigactions: [[0; 4]; 64],
+			pending: 0,
+			xsave_size,
+			threads: BTreeMap::new(),
+			next_tid: 0,
+			running: 0,
+			threaded: false,
 			stats: Stats::default(),
 			started: std::time::Instant::now(),
 		}
+	}
+
+	/// The guest's process id, the same every run.
+	pub fn vpid(&self) -> u64 {
+		self.launch.pid
 	}
 
 	fn next_random(&mut self) -> u64 {
@@ -99,14 +170,15 @@ impl Dbt {
 	/// counter that each read advances by 1 to 4096, so jitter entropy's health tests pass, from a
 	/// fixed seed.
 	pub fn next_tsc(&mut self, s: &mut State) -> u64 {
+		let table = s.base() + state::TSC;
 		if s.tsc_left == 0 {
 			for i in 0..state::TSC_ENTRIES {
 				self.tsc += 1 + self.next_random() % 4096;
-				// SAFETY: the table is ours, TSC_ENTRIES long.
-				unsafe { *((state::base() + state::TSC) as *mut u64).add(i as usize) = self.tsc };
+				// SAFETY: the table is the thread's, TSC_ENTRIES long.
+				unsafe { *(table as *mut u64).add(i as usize) = self.tsc };
 			}
 			s.tsc_left = state::TSC_ENTRIES;
-			s.tsc_ptr = state::base() + state::TSC;
+			s.tsc_ptr = table;
 		}
 		s.tsc_left -= 1;
 		// SAFETY: tsc_ptr is within the table while tsc_left was nonzero.
@@ -159,7 +231,7 @@ impl Dbt {
 		let len = (end - rip).min(4096) as usize;
 		// SAFETY: [rip, rip + len) lies in contiguous readable guest mappings.
 		let bytes = unsafe { std::slice::from_raw_parts(rip as *const u8, len) };
-		let code = self.jit.translate(rip, mode, bytes);
+		let code = self.jit.translate(key, rip, mode, bytes);
 		if mode == 1 {
 			let places = &mut self.sim.places;
 			places.resize(self.jit.infos.len(), Default::default());
@@ -169,8 +241,20 @@ impl Dbt {
 		code
 	}
 
+	/// Continues the guest at `key`, first delivering the signals the thread takes there, unless
+	/// it is the body of a hooked call whose hook already ran.
+	pub fn go(&mut self, s: &mut State, key: u64) -> Step {
+		let key = if key & jit::BODY == 0 {
+			signal::deliver(self, s, key)
+		} else {
+			key
+		};
+		s.next = self.code_for(key, self.mode);
+		Step::Resume
+	}
+
 	pub fn reset_trace(s: &mut State) {
-		s.trace_ptr = state::base() + state::TRACE;
+		s.trace_ptr = s.base() + state::TRACE;
 		s.blocks_left = state::TRACE_ENTRIES / jit::MAX_ENTRIES - 1;
 	}
 
@@ -181,13 +265,13 @@ impl Dbt {
 				self.observe.hooks.retain(|addr, _| !range.contains(addr));
 				self.hooked.retain(|addr, _| !range.contains(addr));
 			}
-			self.jit.flush();
+			self.jit.flush(self.threads.values().map(|t| t.state as u64));
 		}
 	}
 
-	/// Simulates what the trace buffer holds.
+	/// Simulates what the thread's trace buffer holds.
 	pub fn drain(&mut self, s: &mut State) {
-		let start = state::base() + state::TRACE;
+		let start = s.base() + state::TRACE;
 		let n = ((s.trace_ptr - start) / 8) as usize;
 		if n > 0 {
 			let t = std::time::Instant::now();
@@ -200,7 +284,65 @@ impl Dbt {
 			}
 			self.stats.sim_ns += t.elapsed().as_nanos() as u64;
 		}
-		Self::reset_trace(s);
+		// Allocation hooks can drain on every iteration of a busy loop. Only a
+		// scheduling check may replenish the thread's remaining block budget.
+		s.trace_ptr = start;
+	}
+
+	/// Replay this thread before any other thread or signal handler runs. Caches and
+	/// predictors are shared, but suspended calls must not accrue the next turn's costs.
+	pub fn park(&mut self, s: &mut State, handler: Option<std::ops::RangeInclusive<u64>>) {
+		self.drain(s);
+		let thread = self.threads.get_mut(&s.tid).expect("a registered guest thread");
+		thread.saved.push(thread::Calls {
+			shadow: std::mem::take(&mut self.sim.shadow),
+			heap: self.heap.pending.take(),
+			lookup: self.observe.lookup.take(),
+			handler,
+		});
+	}
+
+	/// An indirect jump out of a handler (siglongjmp) skips its rt_sigreturn.
+	/// Resume each interrupted chain the jump crossed and unwind the calls it left.
+	fn jump(&mut self, s: &mut State) {
+		let rsp = s.gpr[reg::RSP];
+		while let Some(range) = self.threads[&s.tid].saved.last().and_then(|c| c.handler.as_ref()) {
+			if range.contains(&rsp) {
+				break;
+			}
+			self.drain(s);
+			self.unpark(s);
+			self.sim.jump(rsp);
+			self.heap.pending = self.heap.pending.take().filter(|p| rsp < p.rsp);
+			self.observe.lookup = self.observe.lookup.take().filter(|p| rsp < p.rsp);
+		}
+	}
+
+	/// Resume suspended calls, or start with an empty stack on a thread's first turn.
+	pub fn unpark(&mut self, s: &State) {
+		let thread = self.threads.get_mut(&s.tid).expect("a registered guest thread");
+		let calls = thread.saved.pop().unwrap_or_default();
+		self.sim.shadow = calls.shadow;
+		self.heap.pending = calls.heap;
+		self.observe.lookup = calls.lookup;
+		if self.running != s.tid {
+			self.running = s.tid;
+			self.threaded |= self.mode == 1;
+		}
+	}
+
+	fn zero(&mut self) {
+		self.sim.zero();
+		for calls in self.threads.values_mut().flat_map(|t| &mut t.saved) {
+			calls.shadow.zero();
+		}
+	}
+
+	fn unwind(&mut self) {
+		self.sim.unwind();
+		for calls in self.threads.values_mut().flat_map(|t| &mut t.saved) {
+			calls.shadow = Default::default();
+		}
 	}
 
 	fn dump(&mut self, s: &mut State, name: &str) {
@@ -251,11 +393,12 @@ impl Dbt {
 			costs: total.0,
 			heap: self.heap.counts.clone(),
 			functions,
+			threaded: std::mem::take(&mut self.threaded),
 			calls,
 			stacks,
 			detail,
 		});
-		self.sim.zero();
+		self.zero();
 	}
 
 	/// Each function's cost by instruction, with the source line each came from.
@@ -317,35 +460,55 @@ impl Dbt {
 		functions.into_iter().collect()
 	}
 
-	fn finish(&mut self, s: &mut State, code: i32) -> ! {
-		self.drain(s);
-		if code == 0
-			&& let Some(out) = &self.out
-		{
-			let result = std::fs::File::create(out).expect("cannot create SwoleSim result");
-			let (trace, evidence) = self.observe.output();
-			let dumps = std::mem::take(&mut self.dumps);
-			let libraries = std::mem::take(&mut self.observe.libraries);
-			let metadata = std::mem::take(&mut self.observe.metadata);
-			serde_json::to_writer(
-				result,
-				&Report {
-					dumps,
-					trace,
-					evidence,
-					libraries,
-					enumerated: self.observe.enumerated,
-					metadata,
-					cache_partial: self.observe.cache_partial,
-					allocator_reaches: self.allocator_reaches,
-					libc: self.observe.libc.take().unwrap_or_else(|| {
-						assert!(!self.dynamic, "cannot identify the guest's dynamically linked libc");
-						"static".to_owned()
-					}),
-				},
-			)
-			.expect("cannot write SwoleSim result");
+	/// In a forked child: counts and reports only what the child runs from here, uninstrumented
+	/// until it asks.
+	pub fn forked(&mut self) {
+		// The sole survivor is the child process leader, even for a fork from a worker.
+		let me = self.threads.get_mut(&self.launch.pid).expect("forking thread");
+		me.host = self.launch.pid as i32;
+		self.jit.unshare(me.state as u64);
+		self.dumps.clear();
+		self.zero();
+		self.unwind();
+		if self.mode == 1 {
+			self.heap.stop();
+			self.mode = 0;
 		}
+		self.threaded = false;
+		self.running = self.launch.pid;
+	}
+
+	/// Writes this image's report, as the process ends or replaces it.
+	pub fn report(&mut self) {
+		let Some(dir) = &self.launch.reports else { return };
+		// SAFETY: getpid has no preconditions.
+		let path = dir.join(format!("{}-{}.json", unsafe { libc::getpid() }, self.launch.image));
+		let result = std::fs::File::create(&path).expect("cannot create SwoleSim result");
+		let trace = self.observe.output();
+		let dumps = std::mem::take(&mut self.dumps);
+		let libraries = std::mem::take(&mut self.observe.libraries);
+		let metadata = std::mem::take(&mut self.observe.metadata);
+		serde_json::to_writer(
+			result,
+			&Report {
+				dumps,
+				trace,
+				libraries,
+				enumerated: self.observe.enumerated,
+				metadata,
+				allocator_reaches: self.allocator_reaches,
+				libc: self.observe.libc.take().unwrap_or_else(|| {
+					assert!(!self.dynamic, "cannot identify the guest's dynamically linked libc");
+					"static".to_owned()
+				}),
+			},
+		)
+		.expect("cannot write SwoleSim result");
+	}
+
+	pub fn finish(&mut self, s: &mut State, code: i32) -> ! {
+		self.drain(s);
+		self.report();
 		if std::env::var_os("SWOLESIM_STATS").is_some() {
 			eprintln!(
 				"swole-sim: exit {code}, {:?} elapsed, {} blocks translated, {} events simulated, {:?}",
@@ -358,19 +521,138 @@ impl Dbt {
 		// SAFETY: ends the process, as the guest asked.
 		unsafe { libc::_exit(code) }
 	}
+
+	/// Ends the calling guest thread, and the process with the last.
+	fn exit_thread(&mut self, s: &mut State, code: i32) -> Step {
+		self.park(s, None);
+		let thread = self.threads.remove(&s.tid).expect("a registered guest thread");
+		if self.threads.is_empty() {
+			self.finish(s, code);
+		}
+		signal::retire(self, s);
+		if thread.clear_tid != 0 {
+			assert!(
+				self.mem.covers(thread.clear_tid, thread.clear_tid + 4),
+				"thread id pointer outside guest memory"
+			);
+			// SAFETY: the guest's four-byte thread id, which a joining thread waits on.
+			unsafe {
+				(thread.clear_tid as *mut u32).write_unaligned(0);
+				libc::syscall(libc::SYS_futex, thread.clear_tid, libc::FUTEX_WAKE, 1);
+			}
+		}
+		Step::Stop
+	}
 }
 
-/// Called by `swolesim_enter` with the guest's state saved; leaves the code to resume in
-/// `state().next`.
-pub extern "C" fn dispatch() {
-	// SAFETY: the assembly saved the guest into this thread's context before calling us.
-	let s = unsafe { &mut *state::state() };
-	// SAFETY: the worker installed its owned dispatcher before entering guest code.
-	let d = unsafe { &mut *s.dbt };
+/// Called by `swolesim_enter` with the guest's state saved and the lock held; leaves the code to
+/// resume in `state().next`, or returns true once the guest thread ended and the lock is let go.
+pub extern "C" fn dispatch() -> bool {
+	let at = state::state();
+	// SAFETY: the assembly saved the guest into this thread's context before calling us, and the
+	// worker installed its dispatcher before entering guest code; the lock keeps both this
+	// thread's, until a step lets the lock go, after which both are borrowed again.
+	let mut step = {
+		let s = unsafe { &mut *at };
+		exit(unsafe { &mut *s.dbt }, s)
+	};
+	loop {
+		match step {
+			Step::Resume => return false,
+			Step::Stop => {
+				thread::release();
+				// SAFETY: getpid and gettid have no preconditions.
+				if unsafe { libc::gettid() == libc::getpid() } {
+					// The process's first thread ends with the process: the last guest thread's exit.
+					loop {
+						// SAFETY: waits for a signal, which a later exit_group never needs.
+						unsafe { libc::pause() };
+					}
+				}
+				return true;
+			}
+			Step::Unlocked(mut blocked) => {
+				let before = signal::epoch();
+				{
+					// SAFETY: as above; the lock is still held.
+					let s = unsafe { &mut *at };
+					let d = unsafe { &mut *s.dbt };
+					if matches!(blocked, Blocked::Syscall { .. }) && signal::restarts(d, s).is_some() {
+						step = unblocked(d, s, blocked, -(libc::EINTR as i64));
+						continue;
+					}
+					d.park(s, None);
+				}
+				thread::release();
+				let ret = blocked.run(before);
+				thread::acquire();
+				// SAFETY: as above, with the lock taken again.
+				let s = unsafe { &mut *at };
+				let d = unsafe { &mut *s.dbt };
+				d.unpark(s);
+				step = unblocked(d, s, blocked, ret);
+			}
+		}
+	}
+}
+
+/// Finishes what a thread waited for without the lock.
+fn unblocked(d: &mut Dbt, s: &mut State, blocked: Blocked, ret: i64) -> Step {
+	match blocked {
+		Blocked::Yield { key } => d.go(s, key),
+		Blocked::Syscall {
+			nr,
+			args,
+			next,
+			deadline,
+		} => {
+			if ret == -(libc::EINTR as i64) {
+				match signal::restarts(d, s) {
+					// Woken for a signal this thread does not take now: wait again.
+					None => {
+						return Step::Unlocked(Blocked::Syscall {
+							nr,
+							args,
+							next,
+							deadline,
+						});
+					}
+					Some(true) => {
+						s.gpr[reg::RCX] = next;
+						s.gpr[reg::R11] = s.rflags;
+						return d.go(s, next - 2);
+					}
+					Some(false) => {}
+				}
+			}
+			if ret == -(libc::ETIMEDOUT as i64)
+				&& let Some((_, guest)) = deadline
+			{
+				d.clock = d.clock.max(guest);
+			}
+			returned(d, s, ret, next)
+		}
+	}
+}
+
+/// A syscall's return to the guest, as the `syscall` instruction leaves the registers.
+fn returned(d: &mut Dbt, s: &mut State, ret: i64, next: u64) -> Step {
+	set_result(s, ret, next);
+	d.go(s, next)
+}
+
+fn set_result(s: &mut State, ret: i64, next: u64) {
+	s.gpr[reg::RAX] = ret as u64;
+	s.gpr[reg::RCX] = next;
+	s.gpr[reg::R11] = s.rflags;
+}
+
+fn exit(d: &mut Dbt, s: &mut State) -> Step {
 	let id = s.exit as usize;
 	match d.jit.exits[id] {
 		Exit::IblMiss => {
 			d.stats.ibl_miss += 1;
+			d.jump(s);
 			let target = s.ibl_target;
 			let code = d.code_for(target, d.mode);
 			let idx = (target & 0xffff) as usize;
@@ -379,49 +661,72 @@ pub extern "C" fn dispatch() {
 				d.drain(s);
 				d.observe.returned(&s.gpr);
 			}
-			if d.heap.watching(target) || d.observe.watching(target) {
-				s.next = code;
-				return;
+			if d.threads[&s.tid].saved.is_empty() && !d.heap.watching(target) && !d.observe.watching(target) {
+				// SAFETY: the IBL tables are the thread's, 2^16 entries each.
+				unsafe {
+					*((s.base() + state::ibl_tags(d.mode)) as *mut u64).add(idx) = target.wrapping_neg();
+					*((s.base() + state::ibl_codes(d.mode)) as *mut u64).add(idx) = code;
+				}
 			}
-			// SAFETY: the IBL tables are ours, 2^16 entries each.
-			unsafe {
-				*((state::base() + state::ibl_tags(d.mode)) as *mut u64).add(idx) = target.wrapping_neg();
-				*((state::base() + state::ibl_codes(d.mode)) as *mut u64).add(idx) = code;
-			}
-			s.next = code;
+			d.go(s, target)
+		}
+		Exit::Fault => {
+			let fault = s.fault;
+			assert_ne!(
+				fault.rip, 0,
+				"signal {} in translated code outside any guest instruction",
+				fault.signal
+			);
+			let rip = signal::fault(d, s, &fault);
+			d.go(s, rip)
 		}
 		Exit::Direct { target, stub, mode } => {
 			d.stats.direct += 1;
 			assert_eq!(mode, d.mode);
 			let code = d.code_for(target, mode);
 			d.jit.link(stub, code);
-			s.next = code;
+			d.go(s, target)
 		}
-		Exit::Flush { resume } => {
+		Exit::Flush { resume, key } => {
 			d.stats.flushes += 1;
 			d.drain(s);
+			Dbt::reset_trace(s);
+			if thread::contended() {
+				return Step::Unlocked(Blocked::Yield { key });
+			}
+			if key & jit::BODY == 0 {
+				let rip = signal::deliver(d, s, key);
+				if rip != key {
+					// A handler starts: the block runs once it returns.
+					s.next = d.code_for(rip, d.mode);
+					return Step::Resume;
+				}
+			}
 			s.next = resume;
+			Step::Resume
 		}
 		Exit::Special { kind, next, mode } => {
 			d.stats.special += 1;
 			assert_eq!(mode, d.mode);
-			special(d, s, kind, next);
-			d.drop_translations();
-			s.next = d.code_for(next, d.mode);
+			special(d, s, kind, next)
 		}
 	}
 }
 
-fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) {
+fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) -> Step {
 	let g = &mut s.gpr;
 	match kind {
 		Special::Syscall => {
 			d.stats.syscalls += 1;
-			let ret = syscall(d, s, next);
-			let g = &mut s.gpr;
-			g[reg::RAX] = ret as u64;
-			g[reg::RCX] = next;
-			g[reg::R11] = s.rflags;
+			let outcome = syscall(d, s, next);
+			d.drop_translations();
+			return match outcome {
+				Outcome::Return(ret) => returned(d, s, ret, next),
+				Outcome::Jump(rip) => d.go(s, rip),
+				Outcome::Block(Blocked::Yield { key }) if !thread::contended() => d.go(s, key),
+				Outcome::Block(blocked) => Step::Unlocked(blocked),
+				Outcome::Exit(code) => d.exit_thread(s, code),
+			};
 		}
 		Special::Cpuid => {
 			let (leaf, sub) = (g[reg::RAX] as u32, g[reg::RCX] as u32);
@@ -477,37 +782,37 @@ fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) {
 					.collect()
 			});
 			if let Some(ret) = d.heap.enter(f, &s.gpr, stack) {
-				unlink_return(d.mode, ret);
+				unlink_return(s, ret);
 			}
 		}
 		Special::Environment(call) => {
 			d.drain(s);
 			if let Some(ret) = d.observe.enter(call, &s.gpr, d.mode == 1) {
-				unlink_return(d.mode, ret);
+				unlink_return(s, ret);
 			}
 		}
-		Special::Trap => {
-			let (start, _) = d.mem.find(next).unwrap_or((
-				0,
-				&mem::Map {
-					end: 0,
-					prot: 0,
-					file: None,
-				},
-			));
-			panic!("guest trapped before {next:#x} (mapping at {start:#x})");
+		Special::Trap { signal, rip } => {
+			let rip = signal::fault(d, s, &signal::trap(signal, rip));
+			return d.go(s, rip);
+		}
+		Special::Transaction => {
+			panic!("unsupported transactional memory instruction before {next:#x}")
 		}
 	}
+	d.go(s, next)
 }
 
 // A pending hook needs to see the call's return even if translated code already knows its target.
-fn unlink_return(mode: usize, target: u64) {
+fn unlink_return(s: &State, target: u64) {
 	let idx = (target & 0xffff) as usize;
-	// SAFETY: this slot is in the active mode's indirect branch table.
-	unsafe {
-		let tag = ((state::base() + state::ibl_tags(mode)) as *mut u64).add(idx);
-		if *tag == target.wrapping_neg() {
-			*tag = 0;
+	// A peer can start or stop instrumentation while this call is parked.
+	for mode in 0..2 {
+		// SAFETY: this slot is in the thread's indirect branch table.
+		unsafe {
+			let tag = ((s.base() + state::ibl_tags(mode)) as *mut u64).add(idx);
+			if *tag == target.wrapping_neg() {
+				*tag = 0;
+			}
 		}
 	}
 }
@@ -539,7 +844,8 @@ fn client(d: &mut Dbt, s: &mut State, next: u64) {
 		0x5357_0004 => d.allocator_reaches = Some(d.heap.contains(args[1])),
 		x if x == CT + 1 => {
 			d.drain(s);
-			d.sim.zero();
+			d.zero();
+			d.threaded = false;
 		}
 		x if x == CT + 3 || x == CT => {
 			let name = if x == CT || args[1] == 0 {
@@ -555,13 +861,13 @@ fn client(d: &mut Dbt, s: &mut State, next: u64) {
 		x if x == CT + 4 => {
 			d.drain(s);
 			d.heap.start();
-			d.sim.unwind();
+			d.unwind();
 			d.mode = 1;
 		}
 		x if x == CT + 5 => {
 			d.drain(s);
 			d.heap.stop();
-			d.sim.unwind();
+			d.unwind();
 			d.mode = 0;
 		}
 		_ => {}
@@ -578,7 +884,7 @@ fn raw(nr: u64, a: [u64; 6]) -> i64 {
 	if r == -1 { errno() } else { r }
 }
 
-fn path_bytes(mem: &Mem, p: u64) -> &[u8] {
+pub fn path_bytes(mem: &Mem, p: u64) -> &[u8] {
 	if p == 0 {
 		return b"";
 	}
@@ -592,11 +898,12 @@ fn path_bytes(mem: &Mem, p: u64) -> &[u8] {
 		.to_bytes()
 }
 
-fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
+fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 	let g = &s.gpr;
 	let nr = g[reg::RAX];
 	let a = [g[reg::RDI], g[reg::RSI], g[reg::RDX], g[10], g[8], g[9]];
-	match nr as i64 {
+	let vpid = d.vpid();
+	Outcome::Return(match nr as i64 {
 		libc::SYS_mmap => mmap(d, a),
 		libc::SYS_munmap => {
 			assert!(d.mem.covers(a[0], a[0] + mem::up(a[1])), "munmap outside guest memory");
@@ -633,36 +940,54 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 			_ => -(libc::EINVAL as i64),
 		},
 		libc::SYS_rt_sigaction => {
-			let sig = a[0];
-			if a[2] != 0 {
-				let old = d.sigactions.get(&sig).copied().unwrap_or([0; 4]);
-				// SAFETY: the guest's out pointer to a kernel sigaction.
-				unsafe { *(a[2] as *mut [u64; 4]) = old };
+			if a[3] != 8 {
+				return Outcome::Return(-(libc::EINVAL as i64));
 			}
-			if a[1] != 0 {
-				// SAFETY: the guest's kernel sigaction. Recorded, never installed: a handler the
-				// kernel ran would run untranslated guest code.
-				let new = unsafe { *(a[1] as *const [u64; 4]) };
-				d.sigactions.insert(sig, new);
+			for at in [a[1], a[2]].into_iter().filter(|&at| at != 0) {
+				assert!(d.mem.covers(at, at + 32), "rt_sigaction outside guest memory");
 			}
-			0
+			// SAFETY: the guest's kernel sigaction, checked above.
+			let new = (a[1] != 0).then(|| unsafe { (a[1] as *const [u64; 4]).read_unaligned() });
+			match signal::action(d, a[0], new) {
+				Ok(old) => {
+					if a[2] != 0 {
+						// SAFETY: the guest's out sigaction, checked above.
+						unsafe { (a[2] as *mut [u64; 4]).write_unaligned(old) };
+					}
+					0
+				}
+				Err(err) => err,
+			}
 		}
-		libc::SYS_sigaltstack => {
-			if a[1] != 0 {
-				// SAFETY: the guest's out stack_t: ss_sp, ss_flags, ss_size.
-				unsafe { *(a[1] as *mut [u64; 3]) = [0, libc::SS_DISABLE as u64, 0] };
-			}
-			0
-		}
+		libc::SYS_sigaltstack => signal::altstack(d, s, a[0], a[1]),
+		libc::SYS_rt_sigreturn => return Outcome::Jump(signal::sigreturn(d, s)),
 		libc::SYS_rseq => -(libc::ENOSYS as i64),
-		libc::SYS_getpid | libc::SYS_gettid => VPID as i64,
-		libc::SYS_set_tid_address => VPID as i64,
+		libc::SYS_getpid => vpid as i64,
+		libc::SYS_getppid => d.launch.parent as i64,
+		libc::SYS_gettid => s.tid as i64,
+		libc::SYS_set_tid_address => {
+			d.threads.get_mut(&s.tid).expect("a registered guest thread").clear_tid = a[0];
+			s.tid as i64
+		}
+		libc::SYS_kill if a[0] == vpid => signal::send(d, s, None, a[1]),
+		// A process the guest forked knows its parent's host id; any other is a child's own.
+		libc::SYS_kill if a[0] == d.launch.parent => {
+			let parent = d
+				.launch
+				.parent_host
+				.expect("unsupported signal to the guest's launcher");
+			raw(nr, [parent as u64, a[1], 0, 0, 0, 0])
+		}
+		libc::SYS_kill if (a[0] as i32) > 0 => raw(nr, a),
+		libc::SYS_tgkill if a[0] == vpid => signal::send(d, s, Some(a[1]), a[2]),
+		libc::SYS_tkill => signal::send(d, s, Some(a[0]), a[1]),
 		libc::SYS_tgkill
 		| libc::SYS_kill
-		| libc::SYS_tkill
 		| libc::SYS_rt_sigqueueinfo
 		| libc::SYS_rt_tgsigqueueinfo
-		| libc::SYS_rt_sigreturn => panic!("unsupported signal delivery (syscall {nr})"),
+		| libc::SYS_rt_sigsuspend
+		| libc::SYS_rt_sigtimedwait
+		| libc::SYS_pause => panic!("unsupported signal operation (syscall {nr})"),
 		libc::SYS_getrandom => {
 			for i in 0..a[1] {
 				let v = d.next_random() as u8;
@@ -695,6 +1020,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 			t as i64
 		}
 		libc::SYS_clock_nanosleep | libc::SYS_nanosleep => {
+			// The guest clock moves without waiting, but the other guest threads take their turn.
 			let (ts, absolute) = if nr as i64 == libc::SYS_nanosleep {
 				(a[0], false)
 			} else {
@@ -704,24 +1030,25 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 			// SAFETY: the guest's timespec.
 			let [sec, ns] = unsafe { (ts as *const [u64; 2]).read_unaligned() };
 			let Some(nanos) = sec.checked_mul(1_000_000_000).and_then(|sec| sec.checked_add(ns)) else {
-				return -(libc::EINVAL as i64);
+				return Outcome::Return(-(libc::EINVAL as i64));
 			};
 			if ns >= 1_000_000_000 {
-				return -(libc::EINVAL as i64);
+				return Outcome::Return(-(libc::EINVAL as i64));
 			}
 			d.clock = if absolute {
 				d.clock.max(nanos)
 			} else {
 				d.clock.checked_add(nanos).expect("guest clock overflow")
 			};
-			0
+			return yielded(s, next);
 		}
+		libc::SYS_sched_yield => return yielded(s, next),
 		libc::SYS_sched_getaffinity => {
-			if !matches!(a[0], 0 | VPID) {
-				return -(libc::ESRCH as i64);
+			if a[0] != 0 && a[0] != vpid && !d.threads.contains_key(&a[0]) {
+				return Outcome::Return(-(libc::ESRCH as i64));
 			}
 			if a[1] < 8 || !a[1].is_multiple_of(8) {
-				return -(libc::EINVAL as i64);
+				return Outcome::Return(-(libc::EINVAL as i64));
 			}
 			// SAFETY: the guest's mask of a[1] bytes.
 			unsafe {
@@ -761,11 +1088,11 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 			if name == b"/proc/self/exe" {
 				assert!(d.mode == 0, "its measured call called {call} on /proc/self/exe");
 				if len == 0 {
-					return -(libc::EINVAL as i64);
+					return Outcome::Return(-(libc::EINVAL as i64));
 				}
 				let exe = d.exe.as_bytes();
 				let n = exe.len().min(len as usize);
-				d.observe.unreplayed(blake3::hash(&exe[..n]));
+				d.observe.metadata(blake3::hash(&exe[..n]));
 				// SAFETY: the guest's buffer of len bytes.
 				unsafe { std::ptr::copy_nonoverlapping(exe.as_ptr(), buf as *mut u8, n) };
 				n as i64
@@ -780,7 +1107,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 					b""
 				};
 				if ret > 0 && (path.starts_with("/proc") || ret as u64 == len) {
-					d.observe.unreplayed(blake3::hash(target));
+					d.observe.metadata(blake3::hash(target));
 				}
 				d.observe.file(false, call, ret, 0, &path, target);
 				ret
@@ -793,9 +1120,14 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 				(a[0] as i32, a[1], a[2] as i32, "openat")
 			};
 			let name = path_bytes(&d.mem, ptr);
+			// The guest has no controlling terminal, whatever the runner's.
+			if name == b"/dev/tty" {
+				return Outcome::Return(-(libc::ENXIO as i64));
+			}
 			assert!(
 				flags & (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC | libc::O_TMPFILE & !libc::O_DIRECTORY) == 0,
-				"unsupported writable guest open"
+				"unsupported writable guest open of {} ({flags:#x})",
+				String::from_utf8_lossy(name)
 			);
 			if name == b"/proc/self/maps" {
 				assert!(d.mode == 0, "its measured call read /proc/self/maps");
@@ -832,33 +1164,16 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 					"its measured call statted {}",
 					file.path
 				);
-				return virtual_stat(file, output, call == "statx");
+				return Outcome::Return(virtual_stat(file, output, call == "statx"));
 			}
 			let path = d.observe.path(dir, name);
 			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
 			let ret = raw(nr, a);
 			let mask = (a[3] as i32).to_string();
 			let detail = if call == "statx" { mask.as_bytes() } else { b"" };
-			let line = d.observe.file(false, call, ret, flags, &path, detail);
+			d.observe.file(false, call, ret, flags, &path, detail);
 			if ret == 0 {
-				let extended;
-				let legacy;
-				let snapshot: &[u8] = if call == "statx" {
-					// SAFETY: statx succeeded and wrote to the guest's buffer.
-					extended = unsafe { crate::reuse::stat::extended(output as *const _, a[3] as u32) }
-						.expect("unsupported fields returned by statx");
-					&extended
-				} else {
-					// SAFETY: stat succeeded and wrote to the guest's buffer.
-					legacy = unsafe { crate::reuse::stat::legacy(output as *const _) };
-					&legacy
-				};
 				d.observe.stat_value(next, call == "statx", output);
-				if name.is_empty() && flags & libc::AT_EMPTY_PATH != 0 {
-					d.observe.descriptor(line, dir, &path);
-				} else {
-					d.observe.stat(line, snapshot);
-				}
 			}
 			ret
 		}
@@ -898,18 +1213,26 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 			if ret > 0 {
 				// SAFETY: getdents64 succeeded and returned this much of the guest buffer.
 				let entries = unsafe { std::slice::from_raw_parts(a[1] as *const u8, ret as usize) };
-				d.observe.unreplayed(blake3::hash(entries));
+				d.observe.metadata(blake3::hash(entries));
 			}
 			ret
 		}
 		libc::SYS_prlimit64 => {
+			// Pinned: the stack the loader mapped, and fixed descriptor and process limits.
+			let limit = match a[1] as u32 {
+				libc::RLIMIT_STACK => [state::STACK_SIZE; 2],
+				libc::RLIMIT_NOFILE => [1024, 4096],
+				libc::RLIMIT_NPROC => [4096; 2],
+				resource => panic!("unsupported prlimit64 resource {resource}"),
+			};
 			assert!(
-				matches!(a[0], 0 | VPID) && a[1] == libc::RLIMIT_STACK as u64 && a[2] == 0,
-				"unsupported prlimit64 query or modification"
+				(a[0] == 0 || a[0] == vpid) && a[2] == 0,
+				"unsupported prlimit64 of another process or modification"
 			);
 			if a[3] != 0 {
-				// SAFETY: prlimit64 is querying the stack limit into the guest's rlimit64.
-				unsafe { (a[3] as *mut [u64; 2]).write_unaligned([state::STACK_SIZE, state::STACK_SIZE]) };
+				assert!(d.mem.covers(a[3], a[3] + 16), "prlimit64 outside guest memory");
+				// SAFETY: prlimit64 is querying a limit into the guest's rlimit64, checked above.
+				unsafe { (a[3] as *mut [u64; 2]).write_unaligned(limit) };
 			}
 			0
 		}
@@ -970,12 +1293,89 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 			}
 			raw(nr, a)
 		}
-		libc::SYS_clone | libc::SYS_clone3 | libc::SYS_fork | libc::SYS_vfork => {
-			panic!("unsupported thread or process creation (syscall {nr})")
+		libc::SYS_clone => clone(
+			d,
+			s,
+			&thread::Clone {
+				flags: a[0],
+				stack: a[1],
+				parent_tid: a[2],
+				child_tid: a[3],
+				tls: a[4],
+			},
+			next,
+		),
+		libc::SYS_clone3 => {
+			// flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls,
+			// set_tid, set_tid_size, cgroup.
+			if a[1] < 64 || !a[1].is_multiple_of(8) {
+				return Outcome::Return(-(libc::EINVAL as i64));
+			}
+			let size = a[1].min(88);
+			assert!(d.mem.covers(a[0], a[0] + size), "clone3 arguments outside guest memory");
+			let mut args = [0u64; 11];
+			// SAFETY: the guest's clone_args, as long as it says, checked above.
+			unsafe { std::ptr::copy_nonoverlapping(a[0] as *const u8, args.as_mut_ptr().cast(), size as usize) };
+			// The kernel reads pidfd only for CLONE_PIDFD, which `clone` below rejects.
+			assert!(
+				args[8..].iter().all(|&arg| arg == 0),
+				"unsupported clone3 set_tid or cgroup"
+			);
+			// glibc probes CLONE_CLEAR_SIGHAND with clone3 and resets dispositions
+			// itself on kernels that return EINVAL for the unsupported flag.
+			const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
+			if args[0] & CLONE_CLEAR_SIGHAND != 0 {
+				return Outcome::Return(-(libc::EINVAL as i64));
+			}
+			let stack = if args[5] == 0 { 0 } else { args[5] + args[6] };
+			clone(
+				d,
+				s,
+				&thread::Clone {
+					flags: args[0] | args[4],
+					stack,
+					parent_tid: args[3],
+					child_tid: args[2],
+					tls: args[7],
+				},
+				next,
+			)
 		}
-		libc::SYS_execve | libc::SYS_execveat => panic!("unsupported execve (syscall {nr})"),
-		libc::SYS_exit_group | libc::SYS_exit => d.finish(s, a[0] as i32),
+		libc::SYS_fork | libc::SYS_vfork => process::fork(d, s, 0, None),
+		libc::SYS_execve => process::execve(d, s, a),
+		libc::SYS_execveat => panic!("unsupported execveat"),
+		libc::SYS_wait4 | libc::SYS_waitid => {
+			let (rusage, idtype) = if nr as i64 == libc::SYS_wait4 {
+				(a[3], None)
+			} else {
+				(a[4], Some(a[0] as u32))
+			};
+			assert_eq!(rusage, 0, "unsupported host resource usage of a child");
+			assert!(
+				idtype.is_none_or(|idtype| matches!(idtype, libc::P_ALL | libc::P_PID)),
+				"unsupported waitid id type"
+			);
+			return Outcome::Block(Blocked::Syscall {
+				nr: nr as i64,
+				args: a,
+				next,
+				deadline: None,
+			});
+		}
+		libc::SYS_exit_group => d.finish(s, a[0] as i32),
+		libc::SYS_exit => return Outcome::Exit(a[0] as i32),
 		libc::SYS_getuid | libc::SYS_geteuid | libc::SYS_getgid | libc::SYS_getegid => 1000,
+		libc::SYS_getresuid | libc::SYS_getresgid => {
+			for at in [a[0], a[1], a[2]] {
+				assert!(d.mem.covers(at, at + 4), "{nr} outside guest memory");
+				// SAFETY: the guest's id, checked above.
+				unsafe { (at as *mut u32).write_unaligned(1000) };
+			}
+			0
+		}
+		// The guest leads its own process group and session.
+		libc::SYS_getpgrp => vpid as i64,
+		libc::SYS_getpgid | libc::SYS_getsid if a[0] == 0 || a[0] == vpid => vpid as i64,
 		libc::SYS_write | libc::SYS_writev => {
 			assert!(matches!(a[0], 1 | 2), "unsupported write to guest descriptor {}", a[0]);
 			raw(nr, a)
@@ -986,17 +1386,31 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 			raw(nr, a)
 		}
 		libc::SYS_ioctl => match a[1] {
-			libc::TCGETS | libc::TIOCGWINSZ => -(libc::ENOTTY as i64),
+			// No guest descriptor is a terminal, whatever the runner's are.
+			libc::TCGETS
+			| libc::TCGETS2
+			| libc::TCGETA
+			| libc::TIOCGWINSZ
+			| libc::TIOCGPGRP
+			| libc::TIOCSCTTY
+			| libc::TIOCSPGRP => -(libc::ENOTTY as i64),
 			_ => panic!("unsupported ioctl request {:#x}", a[1]),
 		},
-		libc::SYS_set_robust_list | libc::SYS_sched_yield => 0,
+		libc::SYS_set_robust_list => 0,
+		// A thread's name is for debuggers, which never see the guest's.
+		libc::SYS_prctl if a[0] == libc::PR_SET_NAME as u64 => 0,
+		// Rewriting the argument area needs CAP_SYS_RESOURCE, which the guest is pinned without, as
+		// coreutils' `env` finds when it renames itself.
+		libc::SYS_prctl if a[0] == libc::PR_SET_MM as u64 => -(libc::EPERM as i64),
+		libc::SYS_prctl => panic!("unsupported prctl option {}", a[0]),
 		libc::SYS_madvise => {
 			// Glibc probes MADV_GUARD_INSTALL before falling back to mprotect for guard pages.
 			const MADV_GUARD_INSTALL: i32 = 102;
 			let advice = a[2] as i32;
-			// A guest cannot fork, so the kernel cannot implement this advice for it.
+			// As a kernel without them would: callers fall back to clearing memory a fork copies
+			// themselves, and to mprotect.
 			if advice < 0 || matches!(advice, libc::MADV_WIPEONFORK | MADV_GUARD_INSTALL) {
-				return -(libc::EINVAL as i64);
+				return Outcome::Return(-(libc::EINVAL as i64));
 			}
 			assert!(d.mem.covers(a[0], a[0] + mem::up(a[1])), "madvise outside guest memory");
 			assert_eq!(advice, libc::MADV_DONTNEED, "unsupported madvise advice {advice}");
@@ -1015,21 +1429,21 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 			}
 			r
 		}
-		libc::SYS_futex if a[1] & libc::FUTEX_CMD_MASK as u64 == libc::FUTEX_WAKE as u64 => 0,
+		libc::SYS_futex => return futex(d, a, next),
 		libc::SYS_rt_sigprocmask => {
 			if a[3] != 8 {
-				return -(libc::EINVAL as i64);
+				return Outcome::Return(-(libc::EINVAL as i64));
 			}
-			let old = d.sigmask;
+			let old = s.sigmask;
 			if a[1] != 0 {
 				// SAFETY: the guest passes its kernel sigset_t as an eight-byte word.
 				let mask = unsafe { (a[1] as *const u64).read_unaligned() };
-				d.sigmask = match a[0] as i32 {
+				s.sigmask = match a[0] as i32 {
 					libc::SIG_BLOCK => old | mask,
 					libc::SIG_UNBLOCK => old & !mask,
 					libc::SIG_SETMASK => mask,
-					_ => return -(libc::EINVAL as i64),
-				} & !((1 << (libc::SIGSTOP - 1)) | (1 << (libc::SIGKILL - 1)));
+					_ => return Outcome::Return(-(libc::EINVAL as i64)),
+				} & !(signal::bit(libc::SIGSTOP) | signal::bit(libc::SIGKILL));
 			}
 			if a[2] != 0 {
 				// SAFETY: the guest's output sigset_t is an eight-byte word.
@@ -1038,6 +1452,90 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 			0
 		}
 		_ => panic!("unsupported syscall {nr}"),
+	})
+}
+
+/// The guest's sleep or yield already completed. Any signal after the handoff
+/// must resume after the syscall, even with SA_RESTART.
+fn yielded(s: &mut State, next: u64) -> Outcome {
+	set_result(s, 0, next);
+	Outcome::Block(Blocked::Yield { key: next })
+}
+
+/// A new thread, or a new process when the guest does not share its memory with it.
+fn clone(d: &mut Dbt, s: &mut State, clone: &thread::Clone, next: u64) -> i64 {
+	let flags = clone.flags;
+	if flags & libc::CLONE_THREAD as u64 != 0 {
+		return thread::spawn(d, s, clone, next);
+	}
+	// A vfork child that shares memory until it execs is a fork that copies it: the parent
+	// cannot see what the child writes, as only a failed exec's error would show.
+	let vfork = (libc::CLONE_VM | libc::CLONE_VFORK) as u64;
+	let allowed = vfork | (libc::CLONE_CHILD_SETTID | libc::CLONE_CHILD_CLEARTID) as u64 | 0xff;
+	assert!(
+		flags & !allowed == 0 && matches!(flags & vfork, 0 | 0x4100) && flags & 0xff == libc::SIGCHLD as u64,
+		"unsupported clone flags {flags:#x}"
+	);
+	let settid = flags & libc::CLONE_CHILD_SETTID as u64 != 0;
+	process::fork(d, s, clone.stack, settid.then_some(clone.child_tid))
+}
+
+/// `futex`: wakes pass through; a wait lets the other guest threads run, ending by the guest
+/// clock's deadline when it has one.
+fn futex(d: &mut Dbt, a: [u64; 6], next: u64) -> Outcome {
+	let op = a[1] as i32;
+	let cmd = op & libc::FUTEX_CMD_MASK;
+	match cmd {
+		libc::FUTEX_WAKE
+		| libc::FUTEX_WAKE_BITSET
+		| libc::FUTEX_REQUEUE
+		| libc::FUTEX_CMP_REQUEUE
+		| libc::FUTEX_WAKE_OP => Outcome::Return(raw(libc::SYS_futex as u64, a)),
+		libc::FUTEX_WAIT | libc::FUTEX_WAIT_BITSET => {
+			let mut args = a;
+			let deadline = if a[3] == 0 {
+				None
+			} else {
+				assert!(d.mem.covers(a[3], a[3] + 16), "futex timeout outside guest memory");
+				// SAFETY: the guest's timespec, checked above.
+				let [sec, ns] = unsafe { (a[3] as *const [u64; 2]).read_unaligned() };
+				let Some(span) = sec.checked_mul(1_000_000_000).and_then(|sec| sec.checked_add(ns)) else {
+					return Outcome::Return(-(libc::EINVAL as i64));
+				};
+				if ns >= 1_000_000_000 {
+					return Outcome::Return(-(libc::EINVAL as i64));
+				}
+				// Every guest clock is the one guest clock, which a relative timeout starts from.
+				let guest = if cmd == libc::FUTEX_WAIT {
+					d.clock.saturating_add(span)
+				} else {
+					span
+				};
+				let left = guest.saturating_sub(d.clock);
+				let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+				// SAFETY: writes the host's monotonic time.
+				unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+				let at = (now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64).saturating_add(left);
+				let host = libc::timespec {
+					tv_sec: (at / 1_000_000_000) as i64,
+					tv_nsec: (at % 1_000_000_000) as i64,
+				};
+				// The host waits on its monotonic clock to an absolute deadline, which an
+				// interrupted wait can wait for again.
+				args[1] = (op & !(libc::FUTEX_CMD_MASK | libc::FUTEX_CLOCK_REALTIME) | libc::FUTEX_WAIT_BITSET) as u64;
+				if cmd == libc::FUTEX_WAIT {
+					args[5] = libc::FUTEX_BITSET_MATCH_ANY as u32 as u64;
+				}
+				Some((host, guest))
+			};
+			Outcome::Block(Blocked::Syscall {
+				nr: libc::SYS_futex,
+				args,
+				next,
+				deadline,
+			})
+		}
+		_ => panic!("unsupported futex operation {cmd}"),
 	}
 }
 
@@ -1230,3 +1728,6 @@ fn brk(d: &mut Dbt, want: u64) -> i64 {
 	m.brk = want;
 	want as i64
 }
+
+#[cfg(test)]
+mod test;

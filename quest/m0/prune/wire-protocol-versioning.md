@@ -19,7 +19,3 @@ Implementation guidance:
 - In `crates/cargo-swole/src/cargo.rs` (and `lib.rs`/`bench.rs`/`compare.rs`), pass `SWOLE_PROTOCOL` and validate `swole protocol <n>` during discovery instead of comparing `CARGO_PKG_VERSION`.
 - Update `README.md`, `docs/reference.md`, and `crates/swole/README.md` to document protocol versioning instead of exact release lockstep.
 - Add tests confirming a matching `SWOLE_PROTOCOL` succeeds across differing crate metadata and a mismatched `SWOLE_PROTOCOL` fails loudly before running any benchmark.
-
-## Required
-
-- [Simplify bench perf counters to plain read() over basic hardware events](/quest/m0/prune/simplify-perf-counters.md) - removes `<rdpmc>+<read>` counter-handoff syntax before locking `SWOLE_PROTOCOL=1`

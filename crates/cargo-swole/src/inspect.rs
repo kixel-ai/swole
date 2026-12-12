@@ -228,7 +228,7 @@ fn measure(simulator: Simulator, dir: &Path, cargo: &[String], query: Name) -> R
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
 	// Listed under the simulator, as `sim` lists, so a name its report holds is one this profiles.
-	let mut found = cargo::discover(&dir, &cargo::Build { args: cargo }, |_| Ok(()))?;
+	let mut found = cargo::discover(&dir, &cargo::Build { args: cargo })?;
 	let skipped = match simulator {
 		Simulator::Valgrind => found.under_valgrind()?,
 		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -274,8 +274,10 @@ fn measure(simulator: Simulator, dir: &Path, cargo: &[String], query: Name) -> R
 		}
 		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 		Simulator::SwoleSim => {
-			let (found, costs, detail) =
-				crate::swolesim::measure(&job, &run, crate::sim_cpu()?, &crate::swolesim::cpu(), true)?;
+			let [(found, costs, detail)] =
+				crate::swolesim::measure(&job, &run, crate::sim_cpu()?, &crate::swolesim::cpu(), true)?
+					.try_into()
+					.map_err(|_| "expected one benchmark for inspect")?;
 			Profiled {
 				benchmark: Benchmark {
 					costs,
@@ -1655,7 +1657,6 @@ mod tests {
 					command: Command::new("true"),
 					expect: Some(name.to_owned()),
 					rustflags: Default::default(),
-					valgrind_only: false,
 					build: Default::default(),
 					owned: Default::default(),
 					scratch: Default::default(),

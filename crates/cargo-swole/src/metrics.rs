@@ -672,7 +672,7 @@ pub fn shown(value: f64, unit: &str) -> String {
 		format!("{value:.3}")
 	};
 	match unit {
-		// A measure whose name says what it counts, such as `LLC MPKI:u`.
+		// A measure whose name says what it counts, such as `cache MPKI:u`.
 		"events" | "instructions" | "cycles" | "instructions/cycle" | "ratio" | "MPKI" | "count" => number,
 		"%" => format!("{value:.2}%"),
 		"bytes/s" => rate(value, 1024.0, &["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"]),
@@ -953,7 +953,6 @@ mod tests {
 			spread: Default::default(),
 			threaded: Default::default(),
 			self_timed: Default::default(),
-			reused: Default::default(),
 			details: names
 				.iter()
 				.map(|(name, ir)| ((*name).to_owned(), details(*ir)))
@@ -984,7 +983,7 @@ mod tests {
 			vec![
 				Measure::new("cycles:u", cycles, "events"),
 				Measure::new("user time", 1.5, "ns"),
-				Measure::new("topdown retiring", percent, "%"),
+				Measure::new("kernel time share", percent, "%"),
 			]
 		};
 		let names: Vec<String> = (0..12).map(|i| format!("b{i:02}")).collect();
@@ -1011,7 +1010,7 @@ mod tests {
 				&Pick::new(order("b07"), false, true)
 			),
 			"\n| benchmark | measure | base | head | change |\n|---|---|---:|---:|---:|\n\
-			 | b07 | cycles:u | 100 | 150 | +50.00% |\n| b07 | topdown retiring | 40.00% | 42.50% | +2.50 pp |\n\
+			 | b07 | cycles:u | 100 | 150 | +50.00% |\n| b07 | kernel time share | 40.00% | 42.50% | +2.50 pp |\n\
 			 \nThe other measures of 11 benchmarks whose headline held, and 1 measure that held, are left out: \
 			 --all-details prints them, and --report writes them.\n"
 		);
@@ -1032,7 +1031,7 @@ mod tests {
 		assert_eq!(
 			details(Some(&few), &moved, &BTreeMap::new(), &Pick::new(order, false, true)),
 			"\n| benchmark | measure | base | head | change |\n|---|---|---:|---:|---:|\n\
-			 | b01 | topdown retiring | 40.00% | 41.00% | +1.00 pp |\n\
+			 | b01 | kernel time share | 40.00% | 41.00% | +1.00 pp |\n\
 			 \n8 measures that held are left out: --all-details prints them, and --report writes them.\n"
 		);
 		// Without a base, a large suite prints no details, and says so.

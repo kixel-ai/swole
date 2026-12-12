@@ -19,7 +19,3 @@ Implementation guidance:
 ## Hosts
 
 - linux - x86_64 Linux signal handling
-
-## Required
-
-- [SwoleSim threads, signals, and execve for --program](/quest/m1/swole-sim/runtime.md) - its `SIGSEGV` dispatcher and guest signal delivery

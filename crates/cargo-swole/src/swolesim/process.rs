@@ -1,0 +1,262 @@
+//! Guest processes: a fork copies the translator with the guest, and an `execve` starts a fresh
+//! translator on the new image in the same process, so every process a guest starts is
+//! translated and counted, each image writing a report of its own.
+
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use super::dispatch::Dbt;
+use super::state::{State, reg};
+use super::{signal, thread};
+
+/// The guest's first process id, the same every run.
+const PID: u64 = 4242;
+
+/// What one image of a guest process starts from: the runner's launch, or what an `execve`
+/// carries over.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Launch {
+	/// The directory each image writes its report to, none when only listing.
+	pub reports: Option<PathBuf>,
+	/// The launch's directory of library path aliases.
+	pub aliases: Option<PathBuf>,
+	/// The pinned CPU's description, which the fingerprint holds.
+	pub cpu: String,
+	/// Whether to attribute costs to individual instructions.
+	pub detail: bool,
+	/// How many images the process ran before this one.
+	pub image: u32,
+	pub pid: u64,
+	pub parent: u64,
+	/// The parent's host process id, for a process the guest forked, which a signal to `parent`
+	/// goes to.
+	pub parent_host: Option<i32>,
+	pub clock: u64,
+	pub tsc: u64,
+	pub sigmask: u64,
+	/// The signals the guest ignores, which an `execve` keeps.
+	pub ignored: u64,
+}
+
+impl Launch {
+	/// The runner's launch of a guest.
+	pub fn new(reports: Option<PathBuf>, aliases: Option<PathBuf>, cpu: String, detail: bool) -> Self {
+		Self {
+			reports,
+			aliases,
+			cpu,
+			detail,
+			image: 0,
+			pid: PID,
+			parent: PID - 1,
+			parent_host: None,
+			clock: 1_700_000_000_000_000_000,
+			tsc: 1 << 32,
+			sigmask: 0,
+			ignored: 0,
+		}
+	}
+}
+
+fn errno() -> i64 {
+	-(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL) as i64)
+}
+
+/// Forks the guest with its translator. The child continues on `stack` if the guest gave one,
+/// with its own process id, report, and code cache, and stores its id at `child_tid`.
+pub fn fork(d: &mut Dbt, s: &mut State, stack: u64, child_tid: Option<u64>) -> i64 {
+	// As swole's preload names a process start: no reuse replays one.
+	d.observe.started("fork");
+	d.drain(s);
+	// SAFETY: forks in the dispatcher; the child continues on this thread alone.
+	let pid = unsafe { libc::fork() };
+	if pid != 0 {
+		return if pid < 0 { errno() } else { pid as i64 };
+	}
+	thread::forked();
+	let parent = d.vpid();
+	// SAFETY: getppid has no preconditions.
+	d.launch.parent_host = Some(unsafe { libc::getppid() });
+	// SAFETY: getpid has no preconditions.
+	let pid = unsafe { libc::getpid() } as u64;
+	let mut me = d.threads.remove(&s.tid).expect("a registered guest thread");
+	me.clear_tid = 0;
+	d.threads.clear();
+	d.threads.insert(pid, me);
+	s.tid = pid;
+	d.next_tid = pid + 1;
+	d.launch.pid = pid;
+	d.launch.parent = parent;
+	d.launch.image = 0;
+	d.pending = 0;
+	s.pending = 0;
+	signal::forked();
+	d.forked();
+	if let Some(at) = child_tid {
+		assert!(d.mem.covers(at, at + 4), "thread id pointer outside guest memory");
+		// SAFETY: the guest's four-byte id, in the child's copy of its memory.
+		unsafe { (at as *mut u32).write_unaligned(pid as u32) };
+	}
+	if stack != 0 {
+		s.gpr[reg::RSP] = stack;
+	}
+	0
+}
+
+/// The guest strings an `argv` or `envp` array at `at` points to.
+fn strings(d: &Dbt, mut at: u64) -> Vec<CString> {
+	let mut out = Vec::new();
+	if at == 0 {
+		return out;
+	}
+	loop {
+		assert!(d.mem.covers(at, at + 8), "execve array outside guest memory");
+		// SAFETY: a pointer in the guest's array, checked above.
+		let item = unsafe { (at as *const u64).read_unaligned() };
+		if item == 0 {
+			return out;
+		}
+		assert!(d.mem.covers(item, item + 1), "execve string outside guest memory");
+		// SAFETY: a NUL-terminated string in guest memory.
+		out.push(unsafe { std::ffi::CStr::from_ptr(item as *const libc::c_char) }.to_owned());
+		at += 8;
+	}
+}
+
+/// What `execve` runs for `path`: an ELF executable, or a script's interpreter, which Linux
+/// runs with the script's path after its own arguments, up to four levels deep.
+fn image(mut path: PathBuf, mut argv: Vec<CString>) -> Result<(PathBuf, Vec<CString>, Vec<PathBuf>), i64> {
+	let mut scripts = Vec::new();
+	for _ in 0..5 {
+		let name = CString::new(path.as_os_str().as_bytes()).map_err(|_| -(libc::ENOENT as i64))?;
+		// SAFETY: a NUL-terminated path.
+		if unsafe { libc::access(name.as_ptr(), libc::X_OK) } != 0 {
+			return Err(errno());
+		}
+		let mut head = [0; 256];
+		let read = std::fs::File::open(&path).and_then(|file| {
+			use std::os::unix::fs::FileExt as _;
+			if !file.metadata()?.is_file() {
+				return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+			}
+			file.read_at(&mut head, 0)
+		});
+		let len = read.map_err(|e| -(e.raw_os_error().unwrap_or(libc::EIO) as i64))?;
+		let head = &head[..len];
+		if head.starts_with(b"\x7fELF") {
+			return Ok((path, argv, scripts));
+		}
+		let Some(line) = head.strip_prefix(b"#!") else {
+			return Err(-(libc::ENOEXEC as i64));
+		};
+		let line = line.split(|&b| b == b'\n').next().unwrap_or(line);
+		let line = line.trim_ascii();
+		let (interpreter, arg) = match line.iter().position(|b| b.is_ascii_whitespace()) {
+			Some(at) => (&line[..at], line[at..].trim_ascii()),
+			None => (line, &b""[..]),
+		};
+		if interpreter.is_empty() {
+			return Err(-(libc::ENOEXEC as i64));
+		}
+		let cstring = |bytes: &[u8]| CString::new(bytes).expect("a line holds no NUL");
+		let mut new = vec![cstring(interpreter)];
+		if !arg.is_empty() {
+			new.push(cstring(arg));
+		}
+		new.push(cstring(path.as_os_str().as_bytes()));
+		new.extend(argv.into_iter().skip(1));
+		argv = new;
+		scripts.push(std::mem::replace(
+			&mut path,
+			PathBuf::from(std::ffi::OsStr::from_bytes(interpreter)),
+		));
+	}
+	Err(-(libc::ELOOP as i64))
+}
+
+/// `execve`: on success, ends this image with its report and starts a fresh translator on the
+/// new one in this process.
+pub fn execve(d: &mut Dbt, s: &mut State, a: [u64; 6]) -> i64 {
+	let name = super::dispatch::path_bytes(&d.mem, a[0]);
+	let path = d.observe.path(libc::AT_FDCWD, name);
+	assert!(d.mode == 0, "its measured call called execve on {}", path.display());
+	let argv = strings(d, a[1]);
+	let envp = strings(d, a[2]);
+	let (program, argv, scripts) = match image(path.clone(), argv) {
+		Ok(found) => found,
+		Err(err) => {
+			d.observe.file(false, "execve", err, 0, &path, b"");
+			return err;
+		}
+	};
+	d.observe.file(false, "execve", 0, 0, &path, b"");
+	for script in &scripts {
+		d.observe.library(script, script);
+	}
+	d.drain(s);
+	d.report();
+	let launch = Launch {
+		image: d.launch.image + 1,
+		clock: d.clock,
+		tsc: d.tsc,
+		sigmask: s.sigmask,
+		ignored: signal::ignored(d),
+		..d.launch.clone()
+	};
+	let request = super::Request {
+		program: program.as_os_str().as_bytes().to_vec(),
+		args: argv.into_iter().map(CString::into_bytes).collect(),
+		env: envp.into_iter().map(CString::into_bytes).collect(),
+		launch,
+	};
+	exec(&request)
+}
+
+/// Replaces this process with a fresh translator worker for `request`, passed in a descriptor
+/// the exec keeps open.
+fn exec(request: &super::Request) -> ! {
+	let packet = serde_json::to_vec(request).expect("a launch serializes");
+	// SAFETY: a fresh descriptor this process owns, kept across the exec.
+	let fd = unsafe { libc::memfd_create(c"swolesim-launch".as_ptr(), 0) };
+	assert!(
+		fd >= 0,
+		"cannot pass the SwoleSim launch: {}",
+		std::io::Error::last_os_error()
+	);
+	let mut file = std::mem::ManuallyDrop::new(
+		// SAFETY: memfd_create returned this descriptor.
+		unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) },
+	);
+	use std::io::{Seek as _, Write as _};
+	file.write_all(&packet).expect("cannot write the SwoleSim launch");
+	file.rewind().expect("cannot rewind the SwoleSim launch");
+	let fd = CString::new(fd.to_string()).expect("a number");
+	let exe = c"/proc/self/exe";
+	let worker = CString::new(super::WORKER).expect("no NUL");
+	let argv = [exe.as_ptr(), worker.as_ptr(), fd.as_ptr(), std::ptr::null()];
+	let envp = [std::ptr::null()];
+	// SAFETY: NUL-terminated arrays of NUL-terminated strings.
+	unsafe { libc::execve(exe.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+	panic!(
+		"cannot start SwoleSim on the new image: {}",
+		std::io::Error::last_os_error()
+	)
+}
+
+/// Reads the launch an `execve` passed to this worker in the descriptor `fd`.
+pub fn passed(fd: &std::ffi::OsStr) -> Result<Vec<u8>, String> {
+	use std::io::Read as _;
+	let fd: i32 = fd
+		.to_str()
+		.and_then(|fd| fd.parse().ok())
+		.ok_or("SwoleSim's launch descriptor is not a number")?;
+	// SAFETY: the exec passed this descriptor, which nothing else owns.
+	let mut file = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+	let mut packet = Vec::new();
+	file.read_to_end(&mut packet)
+		.map_err(|e| format!("cannot read the guest launch: {e}"))?;
+	Ok(packet)
+}
