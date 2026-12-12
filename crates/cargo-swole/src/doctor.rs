@@ -422,13 +422,11 @@ fn sampling(host: &perf::Host, exe: &Executable) -> Check {
 	}
 }
 
-/// The effective group, which the remediations grant cpufreq to, on Linux alone.
+/// The effective group, which the remediations grant cpufreq to.
+#[cfg(target_os = "linux")]
 fn gid() -> u32 {
-	#[cfg(target_os = "linux")]
 	// SAFETY: getegid only reads the process's credentials.
-	return unsafe { libc::getegid() };
-	#[cfg(not(target_os = "linux"))]
-	0
+	unsafe { libc::getegid() }
 }
 
 const GOVERNOR: &str = "cpufreq_governor";

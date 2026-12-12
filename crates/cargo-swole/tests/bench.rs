@@ -222,11 +222,7 @@ fn times_each_harness_benchmark() {
 		.collect();
 	assert_eq!(
 		names,
-		[
-			"bench_counters",
-			"perf_kernel",
-			"cpufreq_governor"
-		],
+		["bench_counters", "perf_kernel", "cpufreq_governor"],
 		"{capabilities}"
 	);
 	let stderr = String::from_utf8_lossy(&out.stderr);
@@ -527,7 +523,10 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	// bench samples no functions: `swole inspect --native` does, and `sim` attributes them.
 	let base_table = String::from_utf8(base_out.stdout).unwrap();
 	assert!(!base_table.contains("Hottest functions"), "{base_table}");
-	assert!(base_report["benchmarks"][&work].get("functions").is_none(), "{base_report}");
+	assert!(
+		base_report["benchmarks"][&work].get("functions").is_none(),
+		"{base_report}"
+	);
 	// The working tree spins eight times as long in `work`, and trades `gone` for `new`.
 	std::fs::write(
 		repo.join("benches/spin.rs"),
