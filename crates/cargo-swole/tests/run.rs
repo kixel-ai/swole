@@ -4923,7 +4923,6 @@ fn doctor_reports_each_check_and_changes_nothing() {
 		"bench_counters",
 		"perf_kernel",
 		"sampling",
-		"offcpu_tracing",
 		"cpufreq_governor",
 		"valgrind",
 		"valgrind_cpu_features",

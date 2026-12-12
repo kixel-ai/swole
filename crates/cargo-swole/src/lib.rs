@@ -63,11 +63,6 @@ mod inspect;
 mod mbx;
 mod metrics;
 mod noise;
-#[cfg_attr(
-	not(target_os = "linux"),
-	allow(dead_code, reason = "elsewhere it only says the host traces nothing")
-)]
-mod offcpu;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod patch;
 #[cfg_attr(
@@ -76,11 +71,11 @@ mod patch;
 )]
 mod perf;
 mod preload;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "elsewhere nothing profiles"))]
-mod profile;
 mod recorded;
 #[cfg_attr(windows, allow(dead_code, reason = "Windows cannot reuse measured counts"))]
 mod reuse;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "elsewhere nothing samples"))]
+mod sampling;
 mod scaling;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod sim_cache;
