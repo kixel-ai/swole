@@ -53,6 +53,8 @@ swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>
 swole inspect [--native] <benchmark> [<base>] [-- <cargo bench args>]
 swole list [-- <cargo bench args>]   # each benchmark's name a line, as --benchmarks reads them, none run
 swole fingerprint sim|quick|bench
+swole test [<filter>...] [--timeout <dur>] [--jobs <n>] [--no-fail-fast] [--no-clippy] [--allow-warnings] [--no-sandbox] [--real-time] [--time-warp] [--shuffle <seed>] [--ignored] [--no-cache] [--cross] [-- <cargo test args>]
+swole check [--no-clippy] [--allow-warnings] [--no-cache] [--cross] [-- <cargo test args>]
 swole doctor [--json]   # what this host lets swole measure and test, and how to grant the rest
 ```
 
@@ -60,17 +62,54 @@ With `<base>`, a commit, each mode measures `<base>` as well as the working tree
 each change, as [Compare](#compare) says; `--out` is then `bench`'s alone, and `--allow-missing`
 none's.
 
+`swole test` and `swole check` [build and run the workspace's tests](#test) rather than its
+benchmarks.
+
 `cargo swole <command>` is the same as `swole <command>`.
 
 ## Test
 
+`swole test` runs a Cargo workspace's stock libtest tests with no config file: it builds them in
+one Cargo build linted by Clippy, then runs each test binary's tests in parallel batches, one
+test at a time in each, so each test is bounded and a crash or hang names its test. It needs
+Unix process groups, so it runs on Linux and macOS and fails on Windows; [`swole check`](#check)
+builds the same way, without running anything, on all three. Each argument that is not an
+option is a filter, selecting the tests whose names contain one. Arguments after `--` go to
+Cargo, such as `-p moq-net` or `--target aarch64-linux-android`, never to the test binaries:
+swole refuses a second `--`, `--doc`, `--message-format`, and `--no-run`, which `swole check`
+is for.
+
+| option | default | what it does |
+|---|---|---|
+| `--timeout <dur>` | `60s` | how long each test, and each binary's start-up, may run, as `500ms`, `60s`, or `5m` |
+| `--jobs <n>` | every core | how many batches run at once |
+| `--no-fail-fast` | off | keep starting batches after a failure |
+| `--no-clippy` | off | build without `clippy-driver`'s lints |
+| `--allow-warnings` | off | let a build that warns run its tests |
+| `--no-sandbox` | off | use the host network, filesystem, and environment on native Linux |
+| `--real-time` | off | use the host clock and randomness, allowing sleeps and elapsed waits |
+| `--time-warp` | off | vary virtual clock steps and yield around waits, seeded by `--shuffle` |
+| `--shuffle <seed>` | off | shuffle batch membership and dispatch order |
+| `--ignored` | off | run only the libtest tests marked `#[ignore]`, such as those needing hardware; a binary whose harness is not libtest's still runs whole |
+| `--no-cache` | off | neither replay nor record passing batches |
+| `--cross` | off | build and run through `cross` (needs `--target`) |
+
+`--timeout` bounds each test of a libtest binary, and each test of a libtest harness a test
+runs on the same stdout; a binary whose harness is not libtest's (`harness = false`) runs whole,
+as one test, under one bound. Listing a binary's tests gets at least 30 s, so a short
+`--timeout` does not fail a slow runner before any test runs. Nothing retries a failure into a
+pass, so a flaky test fails the run.
+
+### Build
+
 By default, `swole test` compiles tests, examples and benchmarks in one Cargo build and lints
-them with Clippy. It observes Cargo's `required-features` and preserves library and binary
-`test = false` settings. When selected packages opt out of tests but still opt into benchmarks,
-benchmarks sharing a name are compiled only if every selected package defining that name has
-its required features enabled, including features on selected dependencies under their manifest
-aliases. The pre-build cache validates the workspace's target plan before replaying package
-records from that plan. Explicit target selectors after `--` replace the defaults.
+them with Clippy (`clippy-driver` as Cargo's workspace wrapper), so no separate `cargo clippy`
+compiles the workspace again. It observes Cargo's `required-features` and preserves library and
+binary `test = false` settings. When selected packages opt out of tests but still opt into
+benchmarks, benchmarks sharing a name are compiled only if every selected package defining that
+name has its required features enabled, including features on selected dependencies under their
+manifest aliases. The pre-build cache validates the workspace's target plan before replaying
+package records from that plan. Explicit target selectors after `--` replace the defaults.
 Benchmark targets run only with `--bench <name>` or `--benches`. The default runs an example
 only if it declares `test = true`.
 
@@ -81,6 +120,110 @@ unless it defines its own. Swole's defaults take precedence over `Cargo.toml` an
 files. Explicit Cargo `--config` and `CARGO_PROFILE_*` overrides take precedence over swole's
 defaults, including `profile.dev.debug` inherited by the test profile. Release and custom
 profiles keep their configured settings.
+
+### Batches
+
+Each binary lists its tests, then splits them into a batch for each of `--jobs`, or one a test
+when it has fewer; a binary whose passes the [test cache](#test-cache) keys always splits into
+32, so hosts of any core count key the same batches. Each batch takes every nth test, so a
+module of slow tests spreads across batches rather than filling one, and the batches take turns
+across binaries, so each binary starts early. A batch is one process running its tests by
+exact name with `--test-threads=1`; when a test crashes the process or runs past `--timeout`,
+that test fails and a new process runs the rest of the batch.
+
+A test that fails after other tests in its process reruns alone. It still fails, and says
+whether it passes alone, so a test before it left state that broke it, or fails alone too. A
+failing test whose output a later crash or hang lost takes its output from that run alone. A
+process that crashed or hung after each of its tests passed fails the batch, naming them.
+
+Each failure prints as its batch finishes, as `FAIL [<time>] <test>: <why>` with what the test
+printed, and the run ends with a line counting the tests that passed, failed, and were ignored.
+Libtest's own `RUST_TEST_THREADS`, `RUST_TEST_NOCAPTURE`, `RUST_TEST_SHUFFLE`, and
+`RUST_TEST_SHUFFLE_SEED` are removed from each batch's environment, since each would change what
+libtest prints. `--shuffle <seed>` reshuffles batch membership and dispatch order; nightly
+libtest also shuffles the tests within a batch, while stable libtest runs them by name.
+
+Where mbx's scheduler paces tests (its `scheduler.enabled` and `scheduler.tests` settings are
+both `true`), each batch first waits on `mbx reserve --cpus 1` for a core of its, so tests share
+the host's cores with every other build and test mbx schedules.
+
+### Dispatch
+
+By default, `swole test` starts batches from newly compiled or relinked binaries before
+batches from untouched binaries. Within each group the most recently written binaries go
+first. `--shuffle <seed>` randomizes dispatch order.
+
+After a failed batch, swole stops starting new batches and reports how many it skipped.
+Dispatched batches finish, including resuming after a crash or timeout, and their passing
+results can still populate the test cache. Use `--no-fail-fast` to run every batch.
+
+### Sandbox and clock
+
+A native Linux batch, one built for the host and run with no configured runner, runs in a
+sandbox unless `--no-sandbox`: new user, mount, network, and IPC namespaces, so it has a
+loopback of its own; a fresh writable `TMPDIR`; Cargo's test environment with every other
+variable removed but `RUST_BACKTRACE` and `RUST_LOG`; and private read-only mounts plus
+Landlock, which leave `TMPDIR` the only place it writes. `swole doctor`'s `test_sandbox` and `test_io_uring` checks
+say whether this host allows it, and how to grant it.
+
+Unless `--real-time`, a dynamically linked GNU x86_64 or aarch64 Linux test, or a native macOS
+test, and each program it launches that inherits the preload's variables and can load it (on
+macOS, one SIP does not strip `DYLD_INSERT_LIBRARIES` from), loads swole's test preload, which gives it a deterministic virtual clock and random
+source. A process that sleeps, arms a timer (on Linux), or waits on a timed wait until the
+timeout expires, including a library's background wait, aborts, so its test fails naming the
+call: a test paced by the host's clock passes or fails with the host's load. A wait that wakes
+before its timeout passes, so `#[tokio::test(start_paused = true)]` and loopback I/O under a
+safety `tokio::time::timeout` run cleanly. A native test the preload should load into but that
+never loaded it, such as a statically linked one or a macOS one signed with the hardened
+runtime, fails, naming the fix or `--real-time`.
+`--time-warp` varies how far the virtual clock steps and yields around waits, seeded by
+`--shuffle`, to shake out tests that assume an order; it needs the virtual clock.
+
+A batch on macOS gets the preload alone, and one `cross` or a configured runner launches, or
+one on another host, runs with its own environment, clock, and randomness.
+
+### Target runners
+
+Each binary runs as Cargo would run it: through the runner Cargo's configuration sets for its
+target (`target.<triple>.runner`, a `cfg()` runner, or `CARGO_TARGET_<TRIPLE>_RUNNER`), such as
+`xcrun simctl spawn`, Intel SDE, QEMU, `wasmtime`, or an `adb` wrapper, from its package's
+directory, with the environment Cargo gives it. A runner may run the binary elsewhere or strip
+the loader's variables, as `simctl spawn` does, so a binary a runner launches gets no sandbox or
+preload and is never cached.
+
+`--cross` builds with `cross test` and runs each binary through a `cross test` of the same build
+whose runner runs only that binary, so each launch selects the packages and features the build
+did. swole adds `--init` to `CROSS_CONTAINER_OPTS`, so a signal reaches the test rather than a
+shell that ignores it, and refuses a runner Cargo's configuration sets that it cannot chain
+under `cross`: a target's, which would replace the image's own, and the host's once the build
+made a proc-macro's tests.
+
+### Test cache
+
+A batch whose every test passed natively on Linux, in the sandbox, under the preload's clock and
+randomness, unshuffled and unwarped, with no runner and no `--cross` or `--no-cache`, is
+recorded with the workspace files its processes read, and replays while those files hold what
+they held, and `RUST_LOG` what it held, from any checkout of the workspace. `RUST_BACKTRACE`,
+which prints only on a failure, never misses. A batch is keyed by the test binary's [loaded ELF
+image](#reuse), its exact tests, and how it runs, and its inputs are named relative to the
+workspace and the target directory, so another checkout of the same commit, at another path,
+finds the same passes; a binary that holds the checkout's path where it can read it at run
+time, as one built with `env!("CARGO_MANIFEST_DIR")`, replays only in that checkout, and the run
+names it. A batch whose processes read host files outside the workspace, its `TMPDIR`, and the
+host's immutable system paths, enumerate a directory raw, or launch a program the preload cannot
+follow fails, since the cache cannot key it. A cached build is recorded with the files and
+variables it read, so a run of the same request whose every package still reads the same and
+whose every batch replays skips Cargo too.
+
+The cache lives under `~/.cache/swole/test`, which keeps about 1 GiB, evicting the least
+recently used, and in mbx's remote cache when mbx's settings name one: `remote.url` (plain
+HTTP, as mbx-cache's local forwarder serves it), `remote.namespace`, `remote.token` or
+`remote.token_file`, and `remote.mode`, read through `mbx settings get` or, without mbx, its
+`MBX_REMOTE_*` variables. A host publishes passes to the remote only once `remote.trust_writes`
+is `true`. The remote is an optimization: once a request fails, swole says so once and runs on
+without it. The run says how many batches replayed.
+
+### Check
 
 `swole check [--no-clippy] [--allow-warnings] [--no-cache] [--cross] [-- <cargo test args>...]`
 runs that same build, with `--no-run`, on Linux, macOS, and Windows: the same lints, targets,
@@ -656,16 +799,6 @@ benchmark's groups as `noise`, by measure: the `absolute` spread, the `mean_leas
 `mean_most` of the counts that had it, and their `pairs`.
 `bench` judges its timing by its [interval alone](#verdicts), and a `sim` compare learns no
 floors.
-
-## Test dispatch
-
-By default, `swole test` starts batches from newly compiled or relinked binaries before
-batches from untouched binaries. Within each group the most recently written binaries go
-first. `--shuffle <seed>` randomizes dispatch order.
-
-After a failed batch, swole stops starting new batches and reports how many it skipped.
-Dispatched batches finish, including resuming after a crash or timeout, and their passing
-results can still populate the test cache. Use `--no-fail-fast` to run every batch.
 
 ## Quick
 
