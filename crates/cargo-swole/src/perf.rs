@@ -223,7 +223,7 @@ pub struct Sampling {
 /// Why this host takes no precise samples.
 #[derive(Debug, PartialEq)]
 pub enum Unsampled {
-	/// A permission or setting the host can grant.
+	/// A permission or setting the host can grant, with the syscall's error.
 	Denied(String),
 	/// The hardware, the kernel, or the platform lacks it.
 	Unsupported(String),
@@ -232,7 +232,12 @@ pub enum Unsampled {
 impl Unsampled {
 	pub fn why(self) -> String {
 		match self {
-			Self::Denied(why) | Self::Unsupported(why) => why,
+			Self::Denied(err) => format!(
+				"sampling {} needs kernel.perf_event_paranoid at most 0 or CAP_PERFMON, since it samples whole CPUs \
+				 ({err})",
+				Sampling::NAME
+			),
+			Self::Unsupported(why) => why,
 		}
 	}
 }
@@ -324,11 +329,7 @@ impl Sampling {
 	#[cfg(target_os = "linux")]
 	fn refused(err: &std::io::Error, pmu: &str) -> Unsampled {
 		match err.raw_os_error() {
-			Some(EACCES | EPERM) => Unsampled::Denied(format!(
-				"sampling {} needs kernel.perf_event_paranoid at most 0 or CAP_PERFMON, since it samples whole CPUs \
-				 ({err})",
-				Self::NAME
-			)),
+			Some(EACCES | EPERM) => Unsampled::Denied(err.to_string()),
 			_ if unsupported(err) => Unsampled::Unsupported(format!(
 				"PMU {pmu} takes no precise samples, as a VM without AMD IBS or Intel PEBS does ({err})"
 			)),
@@ -2085,9 +2086,9 @@ mod tests {
 		let refused = |errno| Sampling::refused(&std::io::Error::from_raw_os_error(errno), "cpu_core");
 		// A host that lets a user sample only their own processes, and no CPU whole.
 		for errno in [EACCES, EPERM] {
-			let Unsampled::Denied(why) = refused(errno) else {
-				panic!("{:?}", refused(errno))
-			};
+			let denied = refused(errno);
+			assert!(matches!(denied, Unsampled::Denied(_)), "{denied:?}");
+			let why = denied.why();
 			assert!(
 				why.starts_with("sampling cycles:pp needs kernel.perf_event_paranoid at most 0 or CAP_PERFMON"),
 				"{why}"

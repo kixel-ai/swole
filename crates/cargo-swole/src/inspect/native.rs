@@ -27,7 +27,10 @@ const IBS: &str = "ibs_op";
 
 /// Whether this host lets `swole inspect --native` sample, and with what, as `swole doctor` reports it.
 pub(crate) fn probe() -> Result<Sampler, perf::Unsampled> {
-	supported(Path::new(perf::PMUS), vendor().as_deref()).map_err(perf::Unsampled::Unsupported)?;
+	// Off Linux, the sampler's own probe says sampling is Linux's, which no CPU check should hide.
+	if cfg!(target_os = "linux") {
+		supported(Path::new(perf::PMUS), vendor().as_deref()).map_err(perf::Unsampled::Unsupported)?;
+	}
 	perf::Sampling::precise().map(|(_, sampling)| sampling.sampler)
 }
 
@@ -36,7 +39,9 @@ const KERNEL: &str = "[kernel]";
 
 /// Samples the benchmark `query` names, or holds part of, and prints where its cycles fall.
 pub(super) fn inspect(query: &str, options: &Options) -> Result<(), String> {
-	supported(Path::new(perf::PMUS), vendor().as_deref())?;
+	if cfg!(target_os = "linux") {
+		supported(Path::new(perf::PMUS), vendor().as_deref())?;
+	}
 	disassembler()?;
 	let (pmu, sampling) = precise(perf::Sampling::precise().map_err(perf::Unsampled::why))?;
 	eprintln!(

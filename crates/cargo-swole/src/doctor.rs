@@ -414,7 +414,18 @@ fn sampling(host: &perf::Host, exe: &Executable, found: Result<perf::Sampler, pe
 			State::Available,
 			format!("{} by {}", perf::Sampling::NAME, sampler.name()),
 		),
-		Err(perf::Unsampled::Denied(why)) => check.found(State::Denied, why).fix(privilege(host, exe, 0)),
+		Err(denied @ perf::Unsampled::Denied(_)) if !grants(host, 0) => {
+			check.found(State::Denied, denied.why()).fix(privilege(host, exe, 0))
+		}
+		// No setting left to lower, so whatever refused it, such as a container's seccomp or an LSM,
+		// is the host's to say.
+		Err(perf::Unsampled::Denied(err)) => check.found(
+			State::Indeterminate,
+			format!(
+				"the host already grants sampling {}, yet the kernel refused it ({err}), as a seccomp or LSM policy would",
+				perf::Sampling::NAME
+			),
+		),
 		Err(perf::Unsampled::Unsupported(why)) => check.found(State::Unsupported, why),
 	}
 }
@@ -777,6 +788,29 @@ mod tests {
 				assert_eq!(check.state, State::Unsupported, "{check:?}");
 				assert!(check.fix.is_empty(), "{check:?}");
 			}
+		}
+	}
+
+	// A host that already grants sampling, yet refuses it, as a default Podman container's seccomp
+	// does: no setting is left to suggest, so the check cannot say denied.
+	#[cfg(not(windows))]
+	#[test]
+	fn a_refusal_the_host_already_grants_is_indeterminate() {
+		let swole = exe("/usr/bin/swole");
+		for granted in [host(Some(0), false, "paranoid 0"), host(Some(2), true, "CAP_PERFMON")] {
+			let sampled = sampling(
+				&granted,
+				&swole,
+				Err(perf::Unsampled::Denied(
+					"Operation not permitted (os error 1)".to_owned(),
+				)),
+			);
+			assert_eq!(sampled.state, State::Indeterminate, "{sampled:?}");
+			assert!(sampled.fix.is_empty(), "{sampled:?}");
+			assert!(
+				sampled.detail.contains("(Operation not permitted (os error 1))"),
+				"{sampled:?}"
+			);
 		}
 	}
 

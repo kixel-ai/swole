@@ -814,7 +814,7 @@ test sandbox through the executable batches run through, whose confinement decid
 | `quick_counters` | `quick` | the counters `quick` opens, on its own PMU |
 | `bench_counters` | `bench` | the counters `bench` opens, on its own PMU |
 | `perf_kernel` | `bench` | tier L1, the kernel's counts |
-| `sampling` | `inspect --native` | `cycles:pp`, for [native inspection](#inspect) |
+| `sampling` | `inspect --native` | `cycles:pp`, for [native inspection](#inspect); a refusal on a host that already grants perf access, as a container's seccomp gives, is `indeterminate` |
 | `cpufreq_governor` | `bench` | the `performance` governor, as [Cores](#cores) sets it |
 | `valgrind` | `sim`, `inspect`, `bisect` | Valgrind's version |
 | `valgrind_cpu_features` | `sim` | the [CPU features Valgrind hides](#cpu-features-valgrind-hides) |
