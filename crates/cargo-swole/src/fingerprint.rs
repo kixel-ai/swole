@@ -659,7 +659,7 @@ pub struct Native {
 	pub tunables: Option<String>,
 	/// The preload's hash, for a count that runs with it.
 	pub preload: Option<String>,
-	/// The cpufreq governor of the core a bench times on, once it holds one.
+	/// The cpufreq governor of the CPU a bench times on, read once it holds the bench lock.
 	pub governor: Option<String>,
 	/// The rustflags the host gives the benchmarks' build, known only once they are built.
 	pub rustflags: HostFlags,

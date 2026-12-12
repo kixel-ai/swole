@@ -471,8 +471,8 @@ core PMU and its counters, and the passes the probe packed them into; on Linux, 
 image (by ELF build ID) loaded by the benchmark processes (refusing runs that mix libc builds or
 leave a process's libc unverified) and `GLIBC_TUNABLES`, which pick glibc's string and memory
 routines; for `quick`, the preload; and for `bench`, the cpufreq governor of the
-[core](#cores) it times on. `swole fingerprint quick` and `swole fingerprint bench`
-run a standalone host probe using the runner's own libc and leasing no core, printing that probe's
+[CPU](#cores) it times on, read and never set. `swole fingerprint quick` and `swole fingerprint bench`
+run a standalone host probe using the runner's own libc and taking no bench lock, printing that probe's
 label on stdout and its inputs on stderr; when a workspace's benchmark targets load a different libc (such as a
 Nix-packaged runner running benchmarks built in a project dev shell), `quick` and `bench`
 fingerprint the benchmark's mapped libc instead, and `bench` the governor it found, so look up a measurement series by the fingerprint printed by
@@ -658,7 +658,7 @@ old code's noise ages out. A floor is the largest spread seen among the groups t
 it shrinks only as old groups age out. Delete the file to learn again. `--report` records each
 benchmark's groups as `noise`, by measure: the `absolute` spread, the `mean_least` and
 `mean_most` of the counts that had it, and their `pairs`.
-`bench` judges its timing by [floors of its own](#timing-floors), and a `sim` compare learns no
+`bench` judges its timing by its [interval alone](#verdicts), and a `sim` compare learns no
 floors.
 
 ## Test dispatch
@@ -803,14 +803,14 @@ counter some other user of the PMU still crowded out fails the run.
 ### Doctor
 
 `swole doctor` reports every optional capability this host gives swole, with the probes the runs
-themselves use, and changes nothing: it leases no core, writes no cpufreq policy or cache, and
+themselves use, and changes nothing: it takes no bench lock, writes no cache, and
 builds or runs no benchmark. It names the executable it probed and whether that holds `CAP_PERFMON`
 (on Windows, whether it runs elevated, which counters need there: an unelevated terminal's are
 `denied`, fixed by running swole from an elevated one), and notes when `cargo swole` runs a `cargo-swole` without the capability a `swole` beside it holds.
 Each check is `available`, `denied` (a permission or setting grants it), `unsupported` (the
 hardware, the kernel, or a missing tool lacks it), or `indeterminate` (a probe it needs could not
 run), and each that is not available says what it would unlock and the commands that grant it:
-`sysctl`, `setcap` or a NixOS wrapper, a tracefs mount, a cpufreq `tmpfiles.d` rule, `ulimit -s`,
+`sysctl`, `setcap` or a NixOS wrapper, a tracefs mount, `ulimit -s`,
 or an AppArmor profile that lets swole's test batches alone create user namespaces. It probes the
 test sandbox through the executable batches run through, whose confinement decides it.
 
@@ -821,7 +821,6 @@ test sandbox through the executable batches run through, whose confinement decid
 | `perf_kernel` | `bench` | tier L1, the kernel's counts |
 | `sampling` | `bench` | `cycles:pp`, for [hot functions](#functions) |
 | `offcpu_tracing` | `bench` | tier L-1, [off-CPU waits](#off-cpu-waits) |
-| `cpufreq_governor` | `bench` | the `performance` governor, as [Cores](#cores) sets it |
 | `valgrind` | `sim`, `inspect`, `bisect` | Valgrind's version |
 | `valgrind_cpu_features` | `sim` | the [CPU features Valgrind hides](#cpu-features-valgrind-hides) |
 | `stack_limit` | `quick`, `sim`, `bench` | room for a padded launch |
@@ -948,14 +947,12 @@ side's own file still moved some by a percent or more, the same way in every run
 copied, two processes still differ, by a few tenths of a percent for most benchmarks, and now and
 then a short one's process lands 5–15% off. With four processes a side, such a process moves a
 quarter of the pairs, which the median leaves out, rather than the whole change, and what
-remains is what the [noise floor](#timing-floors) measures. Each side's time is its own samples' median, and the change
+remains is why a [verdict](#verdicts) flags only a change past 2%. Each side's time is its own samples' median, and the change
 is the median of each pair's ratio, head over base, with a 95% confidence interval from the
 order statistics around it, whatever the ratios' distribution, printed as a Markdown
-table. The pairs stop once that interval leaves out no change or is within about 2% either way,
-under the same checks, floor, and cap, but never before there are enough pairs for an interval at
-the share of the significance a [verdict](#timing-floors) leaves each benchmark (14 for a
-suite of 39), and the interval is computed at the significance the
-5% leaves each of nine looks, so that the interval at whichever look stops them still holds the
+table. The pairs stop once that interval's [verdict](#verdicts) flags a change or the interval is
+within about 2% either way, under the same checks, floor, and cap, and the interval is computed at
+the significance the 5% leaves each of nine looks, so that the interval at whichever look stops them still holds the
 change with 95% confidence, as one checked after every pair would not. If one side uses wall-clock
 time and the other times itself, each side calibrates and times independently. The table shows both
 times and `timer changed`. A benchmark only one side has times alone, as added or removed, and a base's benchmarks
@@ -968,37 +965,17 @@ times its benchmarks as added or removed, and a side left with none of them time
 selector neither side has fails before either side builds.
 The base's worktree stays locked until the last benchmark is timed.
 
-### Timing floors
+### Verdicts
 
-A paired change's interval holds the noise of its own processes, not how far two
-processes of the same code differ, so `swole bench <base>` learns that too, for each benchmark
-of this repository on this host's fingerprint. After it times a benchmark's base and head, it
-times the working tree's executable against itself in fresh processes, four as the base and four
-as the head (an A/A pair), launched, padded, pinned, and sampled exactly as the base and the head were: eight pairs for a
-benchmark with fewer kept, and one more for the rest, a self-timed benchmark's apart from its wall
-clock's. Each pair's median ratio is a deviation from
-no change, and a benchmark's floor is their root mean square about none, so a fixed offset
-between two processes counts as the noise it is. The newest 32 deviations of each benchmark, kept apart for each
-number of benchmarks a run compares, which sets how its draws sample, are one file for each repository and fingerprint, with the libc the benchmarks loaded, under `~/.cache/swole/noise`, as
-[quick's floors](#noise-floors) are; a run with an empty cache, as on a fresh CI runner, learns
-its floors from its own eight pairs.
-
-Each change has a verdict, `unchanged`, `slower`, or `faster`, beside its raw interval, which
-keeps its meaning. The verdict holds the chance that a run of byte-identical sides flags any of
-its benchmarks to 5%, which the benchmarks it compares split evenly (Bonferroni): with 39, each
-has 0.13%. A change is `slower` or `faster` only when both its interval at that significance
-leaves out no change and it strays past its floor's threshold, the deviation that a pair of
-identical sides passes with that chance, taking deviations as normal about none, so the change
-over the floor is Student's t with as many degrees of freedom as the floor has pairs. Each
-change's cutoff is the least slowdown its verdict flags with 80% power: the larger of the
-threshold and how far that interval reaches below its median, plus as far again as 80% of such
-pairs fall short of the change. Below, rather than half the interval's width, since ratios that
-cluster by process can leave the median off the interval's middle. A slowdown just past the threshold is flagged only about half the time. The table
-marks each change against its floor, `+3.21% (1.4× noise)` past it, a multiple of its threshold,
-or `(within noise)` inside it, and only a change past its floor ranks as moved. Each change whose
-raw interval leaves out none is profiled, which takes in every one a verdict flags. A profile
-that fails, such as one whose samples the kernel dropped, fails the run only for a change its
-final verdict flags; for any other, swole says why it has none.
+Each paired change has a verdict, `unchanged`, `slower`, or `faster`, read from its reported 95%
+interval, the one the pairs stop on: `slower` where the interval's lower bound is past 1.02, head
+over base, `faster` where its upper bound is under 0.98, and `unchanged` otherwise, whether the
+interval sits within 2% of no change or is too wide to tell. Two processes of byte-identical code
+differ by a few tenths of a percent and now and then more, which no interval of their own pairs
+holds, so a change under 2% is never one to gate on. The table marks each unchanged change
+`(unchanged)`, and only a change its verdict flags ranks as moved and is profiled. A profile that
+fails, such as one whose samples the kernel dropped, fails the run; for a change its verdict holds
+unchanged there is none to take.
 
 The `bench --out` series use the native [fingerprint](#fingerprints), with `time (<host>)` for
 wall-clock time and `own time (<host>)` for self-timed benchmarks, both in `ns` a call. Each
@@ -1150,49 +1127,29 @@ fails the run. A trace needs the host's tier L-1, as
 
 ### Cores
 
-On Linux, `bench` leases one physical core once its builds are done and times every benchmark
-process that runs no other thread on that core's first hardware thread swole may run on, so a sample never migrates and a pair's two sides
-run on one core. The lease is an advisory lock on a file in `/dev/shm/swole`, shared by every
-user, which the run releases and the kernel drops however the run ends: no other `swole bench` uses any hardware
-thread of the core meanwhile, so concurrent runs take disjoint cores and never contend through an
-SMT sibling. A run takes the last free core, leaving the first, where the kernel does most of its
-own work, for last, and when other runs hold them all, waits until any one frees. On a hybrid Intel host it
-takes a performance core, counted by the `cpu_core` PMU, while `quick` counts on the PMU of the
-most CPUs. Each benchmark starts on the run's core and every other core no other run leases, so
-one that checks at setup that it may use the host's CPUs can, and narrows to the one CPU, in a new
-process, once its first call runs no other thread. Where other runs lease every other core and
-the run's own has no SMT sibling, that spread would be one CPU, which a benchmark sized to the
-host fails at setup, so the run waits for another core to free instead; a host swole may use one
-CPU of gets it. Runs that all hold a core while they wait for a second would wait forever, so the
-one on the last core fails, naming why, and frees its core for the rest. One whose first call runs
-another thread would have its
-threads serialized on one CPU, so it keeps those cores until it is counted, and the run says so;
-its counter passes run there too, and count every thread, as above. One whose threads start only
-later is timed and counted again on them.
+On Linux, `bench` takes an exclusive `flock` on `/dev/shm/swole-bench.lock` once its builds are
+done, shared by every user and every checkout, which the kernel drops however the run ends. A run
+that finds it held says so and waits, so concurrent `swole bench` and `swole inspect --native` runs
+time one after another and never beside each other. Holding it, the run times every benchmark
+process that runs no other thread on one CPU, so a sample never migrates and a pair's two sides
+run on one CPU: the last CPU swole may run on, leaving the first, where the kernel does most of
+its own work, alone. On a hybrid Intel host it takes a performance core, counted by the `cpu_core`
+PMU, while `quick` counts on the PMU of the most CPUs. Each benchmark starts on every CPU swole
+may time on, so one that checks at setup that it may use the host's CPUs can, and narrows to the
+one CPU, in a new process, once its first call runs no other thread. One whose first call runs
+another thread would have its threads serialized on one CPU, so it keeps every CPU, and the run
+says so; its counter passes run there too, and count every thread, as above. One whose threads
+start only later is timed and counted again on them.
 
-Windows leases no core: on a hybrid host, every pass, timed, counted, or counting allocations,
+Windows pins no CPU: on a hybrid host, every pass, timed, counted, or counting allocations,
 runs on the performance cores, as its counts do, elevated or not, on whichever of them Windows
 schedules; on a host with one kind of core, anywhere.
 
-The lease keeps other `swole bench` runs off the core, not the host's other processes, which
+The lock keeps other `swole bench` runs off the host, not the host's other processes, which
 the run says unless the kernel excludes the CPU from scheduler load balancing (`isolcpus`, listed in
-`/sys/devices/system/cpu/isolated`); even then a task pinned there may still run on it.
-
-Where swole may write the core's cpufreq policy, and the policy sets no CPU outside the core, a
-run switches the core to the `performance` governor, recording what it changed first in a journal
-beside the lease that only its user may write, and restores the governor and energy preference
-when it exits or a SIGINT, SIGTERM, or SIGHUP ends it; the next run of that user to lease the core
-restores what a run killed outright left. Elsewhere
-it times under the host's governor and says why. Either way the governor it times under enters
-the [fingerprint](#fingerprints), so times under two governors never share a series. sysfs
-attributes take a group and mode, so a host grants its benchmarking group the governors and
-energy preferences at boot:
-
-```bash
-# /etc/tmpfiles.d/swole-cpufreq.conf
-z /sys/devices/system/cpu/cpufreq/policy*/scaling_governor               0664 root wheel -
-z /sys/devices/system/cpu/cpufreq/policy*/energy_performance_preference  0664 root wheel -
-```
+`/sys/devices/system/cpu/isolated`); even then a task pinned there may still run on it. swole
+never changes a cpufreq policy: the run reads the governor its CPU times under, which enters the
+[fingerprint](#fingerprints), so times under two governors never share a series.
 
 ## Allocations
 
@@ -1469,8 +1426,8 @@ a watched harness leaves no measured window. It prints:
 
 Valgrind cannot run code paths that need CPU features it lacks, such as AVX-512, and it models
 a fixed cache and branch predictor, so it cannot show what real hardware does. `swole inspect
---native <benchmark>` does instead: it builds and times the benchmark as `bench` does, on a leased
-core, then samples its timed calls with precise cycles (`cycles:pp`) until it holds 20,000 samples
+--native <benchmark>` does instead: it builds and times the benchmark as `bench` does, on a pinned
+CPU under the bench lock, then samples its timed calls with precise cycles (`cycles:pp`) until it holds 20,000 samples
 (about a second at 5 GHz, longer at the coarser periods it takes while the kernel throttles it), or
 for 10 s at most, saying so when that leaves it short, and
 prints each function's, source line's, and instruction's share, the three hottest symbols
@@ -1590,22 +1547,19 @@ run without `<base>` each benchmark's [hot functions](#hot-functions) as `functi
 compares each measure's learned [noise floors](#noise-floors) as `noise`. In a `bench` report,
 each side's `time` is the duration it measured. The benchmark's `timers` object has `"wall"` or
 `"own"` for each measured side. Use `change` for the timing comparison and its raw 95% interval,
-which are available when both sides use the same kind of timer, and its `verdict` and `cutoff`
-for whether it moved against its [floor](#timing-floors) (the cutoff is `null` for a benchmark
-whose pairs are too few for an interval at the run's significance), whose `deviation`, in logs,
-and `pairs` are its `noise`. A benchmark
+which are available when both sides use the same kind of timer, and its `verdict` for whether
+it moved, read from that interval as [Verdicts](#verdicts) says. A benchmark
 that declares its [throughput](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#throughput) has each count and its
 allocations' per byte or item beside it, such as `estimated cycles/byte` or `instructions:u/byte`,
 and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchmark that times itself, whose returned time is not wall clock:
 
 ```json
-{"schema_version":2,"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"base":"<the base's full commit ID>",
+{"schema_version":3,"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"base":"<the base's full commit ID>",
  "benchmarks":{"benches/varint.rs::encode[300]":{
    "base":{"time":{"value":20.3,"unit":"ns"},"instructions:u":{"value":81.0,"unit":"events"},"user time":{"value":20.1,"unit":"ns"}},
    "head":{"time":{"value":19.2,"unit":"ns"},"instructions:u":{"value":77.0,"unit":"events"},"user time":{"value":19.0,"unit":"ns"}},
    "timers":{"base":"wall","head":"wall"},
-   "change":{"value":0.9458,"lower":0.9412,"upper":0.9501,"unit":"head/base","verdict":"faster","cutoff":1.0118},
-   "noise":{"deviation":0.0021,"pairs":9}}}}
+   "change":{"value":0.9458,"lower":0.9412,"upper":0.9501,"unit":"head/base","verdict":"faster"}}}}
 ```
 
 In a paired `bench` report, `fingerprint` and `host` describe the working tree's build.
@@ -1618,7 +1572,8 @@ A `sim` report also holds `hidden_cpu_features`, the host's CPU features its sim
 `skipped_by_valgrind`, the benchmarks either side lists natively alone, as
 [CPU features Valgrind hides](#cpu-features-valgrind-hides) says.
 
-`schema_version` is 2 for `bench` and 1 for `quick` and `sim`. In `bench` v2, AMD IBS
+`schema_version` is 3 for `bench` and 1 for `quick` and `sim`. In `bench` v3, a change's
+`verdict` reads its interval alone, with no `cutoff` or `noise`. Since `bench` v2, AMD IBS
 function profile values are dispatch samples per call. In `bench` v1, they were scaled
 by the sampling period and labeled cycles. Read the version and the profile's `unit` when
 comparing reports. A version moves when a field its reports still write changes meaning or goes away;

@@ -20,5 +20,4 @@ Implementation guidance:
 
 ## Required
 
-- [Replace core leasing with simple flock + pin and replace A/A timing floors with 95% CI + 2% threshold](/quest/m0/prune/simplify-cores-and-timing.md) - removes `timing.rs`, which imports `crate::noise::{store, lock, save}`
 - [Delete scaling curve fitting, swole bisect, and alloc_profile histograms](/quest/m0/prune/drop-scaling-bisect-alloc-profile.md) - removes `bisect.rs`, which selects `Mode::Quick`

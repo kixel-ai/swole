@@ -4,7 +4,7 @@
 
 Scrub `SWOLE_HEAP` in `crates/cargo-swole/src/cargo.rs` (`Launch::command`) via one shared harness env-var list so a caller's stray `SWOLE_HEAP=1` does not fail counts with the interposer error.
 
-Non-goals: fixing `cores::recover` (superseded by [simplify-cores-and-timing](/quest/m0/prune/simplify-cores-and-timing.md), which deletes `cores::recover`); carrying forward the rest of the retired 2026-11-29 `simplify-runner` refactor list; changing any CLI flag, report field, or `sim` fingerprint.
+Non-goals: carrying forward the rest of the retired 2026-11-29 `simplify-runner` refactor list; changing any CLI flag, report field, or `sim` fingerprint.
 
 ## Plan
 
