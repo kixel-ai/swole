@@ -7,11 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-#[path = "common/callgrind.rs"]
-mod callgrind;
-mod common;
-#[path = "common/mbx.rs"]
-mod mbx;
+use crate::common::{self, callgrind, mbx};
 use callgrind::{DUMP_STATS_AT, START_INSTRUMENTATION, STOP_INSTRUMENTATION, ZERO_STATS, request};
 use common::scratch;
 

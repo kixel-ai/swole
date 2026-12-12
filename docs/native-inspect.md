@@ -342,7 +342,7 @@ code measured what those weights are fit to show and how many samples they need.
 - **Benchmarks:** three synthetic loops through swole's timed protocol: a pointer chase through a
   randomly ordered 128 MiB cycle (`at = chain.next[at]`, with its bounds check), the same chase
   through 2,048 entries that stay in L1, and the dependent `div` loop from
-  `tests/inspect.rs`. The consumer rows were rind
+  `tests/integration/inspect.rs`. The consumer rows were rind
   `79e14423`'s `rsa_priv.rs`
   `rsa2048_pkcs1_sha256_sign::{ring, rind, rustcrypto}` and `sha2.rs` `sha256::rind[16KB]`,
   built against this harness. Each ran three times at a span of 1 s of calls, and the rind rows
@@ -404,7 +404,7 @@ it as this one does, capped at 10 s of wall time.
 On a Ryzen 9 9950X (Zen 5, `ibs_op` with `zen4_ibs_extensions`), Fedora kernel 7.3.3,
 `perf_event_paranoid` 1, with `CAP_PERFMON` granted to the swole binary alone, the shipped code
 read every sample's raw data with the Zen 3 layout: each valid `IbsOpRip` matched its sample's IP,
-and no record overran swole's budget. The end-to-end DRAM-chase test in `tests/inspect.rs` sampled
+and no record overran swole's budget. The end-to-end DRAM-chase test in `tests/integration/inspect.rs` sampled
 and passed. rind `9c945bbb`'s `rsa2048_pkcs1_sha256_sign::ring` took 20,030 samples in 0.89 s of
 calls at the shipped period of 250,007, unthrottled, with 30 (0.15%) weighing nothing. Its latency
 landed 58.2% in `bn_sqrx8x_internal`, 30.0% in `mulx4x_internal`, and 7.5% in the kernel, spread

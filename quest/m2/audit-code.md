@@ -22,7 +22,7 @@ All repository code (scripts, recipes, flags, and workflow steps included; depen
   - Visibility wider than needed inside private modules, which costs nothing.
   - `flake.nix`'s `checks.quest-tree`, `packages.quest`, and `packages.cargo-swole`, which outside tooling may read.
   - The single-use `.github/actions/nix`, a convention shared with moq.
-  - Test helpers repeated across `crates/cargo-swole/tests/*.rs`, which the tests audit owns.
+  - Test helpers repeated across `crates/cargo-swole/tests/integration/*.rs`, which the tests audit owns.
 
 ### Test coverage
 
@@ -34,7 +34,7 @@ Baseline, 2026-11-29 (line coverage, `cargo llvm-cov --workspace --all-targets -
 - Total 83.8% of lines. `cargo-swole`: attribution 99%, callgrind 99%, diagnose 100%, sites 100%, recorded 99%, metrics 98%, compare 94%, inputs 95%, cargo 90%, heap 90%, lib 88%, inspect 88%, fingerprint 88%, preload 88%, cores 85%, perf 82%, bench 76%, offcpu 71%, profile 51%. `swole-macros` 99%. `swole`: lib 76%, perf and heap 3% and 0% (run only inside fixture binaries), recorded 96%, rusage 100%.
 - Blind spots by design: the PMU and `perf_event_open` sampling paths (`bench.rs` counting, `perf.rs`, `sampling.rs`'s rings) run on no hosted CI runner. macOS and Windows code (`macos.rs`, the Windows build) run in no CI at all.
 - Fix window for regression checks: fixes merged since 8fb0079 (2026-11-29).
-- Wall-clock tests: `tests/bench.rs` times real clocks on purpose (the `bench` role), so check its assertions hold when the host is loaded.
+- Wall-clock tests: `crates/cargo-swole/tests/integration/bench.rs` times real clocks on purpose (the `bench` role), so check its assertions hold when the host is loaded.
 
 ## Role
 
