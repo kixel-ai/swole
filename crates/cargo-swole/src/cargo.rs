@@ -1171,12 +1171,7 @@ impl Listed {
 
 	/// The original listing command and the names to match when tracing its inputs.
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-	pub(crate) fn attest(
-		&self,
-		guest: bool,
-		preload: &Path,
-		trace: &Path,
-	) -> Option<crate::inputs::Trace> {
+	pub(crate) fn attest(&self, guest: bool, preload: &Path, trace: &Path) -> Option<crate::inputs::Trace> {
 		let native = self.list_command();
 		let (mut command, names) = if guest {
 			(
@@ -2548,11 +2543,7 @@ fn run_list(target: &Target, command: &mut Command, under: &str) -> Result<Optio
 	listed_output(target, out, under)
 }
 
-fn listed_output(
-	target: &Target,
-	out: std::process::Output,
-	under: &str,
-) -> Result<Option<Vec<String>>, String> {
+fn listed_output(target: &Target, out: std::process::Output, under: &str) -> Result<Option<Vec<String>>, String> {
 	if !out.status.success() {
 		return Err(format!(
 			"benchmark target {} failed listing its benchmarks{under} ({}):\n{}{}",
@@ -2747,14 +2738,14 @@ mod tests {
 		let out = format!(
 			"a benchmark's own line{version}swole ran benches/a.rs::f[1]\nswole ran benches/a.rs::m::g\nlast time swole ran this benchmark\n"
 		);
-		assert_eq!(ran(&out).unwrap().unwrap(), ["benches/a.rs::f[1]", "benches/a.rs::m::g"]);
+		assert_eq!(
+			ran(&out).unwrap().unwrap(),
+			["benches/a.rs::f[1]", "benches/a.rs::m::g"]
+		);
 		// Criterion's output lists nothing through the harness.
 		assert_eq!(ran("Benchmarking a/f: Warming up for 3.0000 s\n").unwrap(), None);
 		let own = format!("Skipping: a warm-up{version}swole ran benches/a.rs::f\n");
-		assert_eq!(
-			ran(&own).unwrap(),
-			Some(vec!["benches/a.rs::f".to_owned()])
-		);
+		assert_eq!(ran(&own).unwrap(), Some(vec!["benches/a.rs::f".to_owned()]));
 		let old = ran("swole ran benches/a.rs::f\n").unwrap_err();
 		assert!(old.contains("predates"), "{old}");
 		let other = ran("swole version 0.0.1\nswole ran benches/a.rs::f\n").unwrap_err();

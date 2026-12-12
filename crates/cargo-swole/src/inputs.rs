@@ -280,11 +280,7 @@ pub(crate) struct LibraryPathRead {
 /// `OUT_DIR` name where the checkout is, which no series may, and `LD_PRELOAD` names swole's own
 /// library, whose hash the fingerprint already holds.
 pub(crate) fn launched(name: &str) -> bool {
-	["SWOLE_", "CARGO_"]
-		.iter()
-		.any(|prefix| name.starts_with(prefix))
-		|| name == "OUT_DIR"
-		|| name == "LD_PRELOAD"
+	["SWOLE_", "CARGO_"].iter().any(|prefix| name.starts_with(prefix)) || name == "OUT_DIR" || name == "LD_PRELOAD"
 }
 
 /// Whether Cargo gives each build script a variable, at a value of its own rather than the
