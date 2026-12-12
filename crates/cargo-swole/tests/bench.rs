@@ -220,11 +220,7 @@ fn times_each_harness_benchmark() {
 		.iter()
 		.map(|check| check["name"].as_str().unwrap())
 		.collect();
-	assert_eq!(
-		names,
-		["bench_counters", "perf_kernel"],
-		"{capabilities}"
-	);
+	assert_eq!(names, ["bench_counters", "perf_kernel"], "{capabilities}");
 	let stderr = String::from_utf8_lossy(&out.stderr);
 	// A hint only for what the host could grant.
 	let grantable = capabilities["checks"]
