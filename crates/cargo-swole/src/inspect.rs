@@ -59,7 +59,7 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 	let checkout = base.map(|base| Checkout::new(base, &options)).transpose()?;
 	let (before, head) = match &checkout {
 		Some(checkout) => {
-			let sides = checkout.select(&options, None)?;
+			let sides = checkout.select(&options)?;
 			(sides.base, sides.head)
 		}
 		None => (None, Some(options.cargo.clone())),
@@ -190,7 +190,7 @@ fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), 
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
 	// Listed under Valgrind, as `sim` lists, so a name its report holds is one this profiles.
-	let mut found = cargo::discover(&dir, &cargo::Build { args: cargo }, None, |_| Ok(()))?;
+	let mut found = cargo::discover(&dir, &cargo::Build { args: cargo }, |_| Ok(()))?;
 	let skipped = found.under_valgrind()?;
 	// A whole name only the host lists, before any that holds it could be picked in its place.
 	let (Name::Part(whole) | Name::Whole(whole)) = query;

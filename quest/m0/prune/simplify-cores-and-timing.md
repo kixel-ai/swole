@@ -22,10 +22,6 @@ Implementation guidance:
 - Update `.github/workflows/check.yml`'s manual kodecs validation summary (which currently reads `change.cutoff`) to report the paired interval and verdict instead.
 - Update `crates/cargo-swole/tests/bench.rs` and `tests/run.rs` (confirming concurrent `swole bench` tests serialize cleanly on the `flock` with no deadlock refusal), and verify `just ci` passes.
 
-## Required
-
-- [Delete bench build export/import and sharding flags](/quest/m0/prune/drop-bench-builds-and-shards.md) - deletes `shard.rs`, whose `--merge` calls `timing::judge` and tests suite-wide Bonferroni splitting
-
 ## Closes
 
 - [#269](https://github.com/kixel-ai/swole/issues/269)
