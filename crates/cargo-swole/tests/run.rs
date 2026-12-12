@@ -5051,6 +5051,19 @@ fn signals() {
 	assert_eq!(HANDLED.swap(0, Relaxed), 2);
 }
 
+#[expect(unconditional_recursion)]
+fn recurse(depth: u64) -> u64 {
+	let frame = black_box([depth; 64]);
+	frame[0] + recurse(depth + 1)
+}
+
+/// Overflows a small thread stack onto its guard page, which std's handler reports on its
+/// alternate stack before it aborts.
+#[swole::bench]
+fn overflow() -> u64 {
+	std::thread::Builder::new().stack_size(64 << 10).spawn(|| recurse(0)).unwrap().join().unwrap()
+}
+
 struct Worker {
 	send: std::sync::mpsc::Sender<u64>,
 	recv: std::sync::mpsc::Receiver<u64>,
@@ -5282,12 +5295,72 @@ fn main() { swole::main(); }
 		("file", "its measured call called"),
 		("executable_path", "its measured call called readlink on /proc/self/exe"),
 		("writable_code", "mprotect of executable guest code is unsupported"),
+		("overflow", "has overflowed its stack"),
+		("overflow", "SwoleSim's guest died of signal 6"),
 		// Its first, unmeasured call replaces the harness with /bin/true.
 		("exec", "SwoleSim should measure a/benches/e.rs::exec alone, but measured []"),
 	] {
 		let (err, row) = run(name, true, true, "abc");
 		assert!(row.is_none() && err.contains(expected), "{err}");
 	}
+}
+
+/// SwoleSim counts what every guest thread runs while a benchmark counts, as Valgrind does, and
+/// labels such a count threaded.
+#[test]
+fn swolesim_counts_other_threads_and_labels_them() {
+	let dir = scratch("swolesim-threads");
+	let file = "crates/swole/benches/fixture.rs::";
+	let list = dir.join("threaded");
+	std::fs::write(&list, THREADED.map(|name| format!("{file}{name}\n")).concat()).unwrap();
+	let report = dir.join("report.json");
+	let out = target(
+		"fixture",
+		&["sim", "--benchmarks", list.to_str().unwrap(), "--report", report.to_str().unwrap()],
+	)
+	.env("SWOLE_SIM_BACKEND", "swolesim")
+	.output()
+	.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+	for name in THREADED {
+		let row = &report["benchmarks"][format!("{file}{name}")];
+		assert_eq!(row["threaded"], true, "{name}: {row}");
+		let count = row["head"]["instructions"]["value"].as_f64().unwrap();
+		// Each spins 100,000 times or 10,000 on its other thread, about four instructions a spin.
+		let spins = if name == "spawned[10000]" { 10_000.0 } else { 100_000.0 };
+		assert!(count > 4.0 * spins, "{name}: {count}");
+	}
+}
+
+/// A program's shell forks and execs one process, then execs a shell in its own place, which
+/// execs another: SwoleSim follows each, counting what every image measured, the same each run.
+#[test]
+fn swolesim_follows_every_process_a_program_starts() {
+	let dir = scratch("swolesim-program");
+	let me = std::env::current_exe().unwrap();
+	let me = me.to_str().unwrap().replace('\'', r"'\''");
+	let program = format!("{FIXTURE}=a=1000 '{me}'; {FIXTURE}=b=2000 exec sh -c 'exec \"$0\"' '{me}'");
+	let run = || {
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(["sim", "--no-cache", "--report", "report.json", "--program", &program])
+			.current_dir(&dir)
+			.env("SWOLE_SIM_BACKEND", "swolesim")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.output()
+			.unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let report: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+		["a", "b"].map(|name| {
+			let row = &report["benchmarks"][name];
+			assert_eq!(row["threaded"], false, "{row}");
+			row["head"]["instructions"]["value"].as_f64().unwrap()
+		})
+	};
+	let [a, b] = run();
+	// The loop dominates each count, so twice the iterations is near twice the count.
+	assert!((1.9..2.1).contains(&(b / a)), "{a} {b}");
+	assert_eq!(run(), [a, b]);
 }
 
 #[test]

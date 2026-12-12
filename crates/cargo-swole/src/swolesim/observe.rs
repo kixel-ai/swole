@@ -276,9 +276,9 @@ impl Observations {
 				if size == 0 || self.interpreter.contains(&block.addr) {
 					continue;
 				}
-				let write = matches!(event.kind, jit::kind::WRITE | jit::kind::RANGE_WRITE);
+				// A write counts as a read: the guest's own value may then stand for the launch's,
+				// which is no less than the count depends on.
 				if addr < self.environ.end && addr.saturating_add(size) > self.environ.start {
-					assert!(!write, "unsupported guest environment mutation");
 					assert!(!measured, "its measured call read the environment array");
 					self.enumerated = true;
 				}
@@ -288,7 +288,6 @@ impl Observations {
 					.saturating_sub(state::ENV)
 					.div_ceil(state::ENV_STRIDE);
 				if start < end && start < self.launch.len() as u64 {
-					assert!(!write, "unsupported guest environment mutation");
 					for i in start as usize..(end as usize).min(self.launch.len()) {
 						let (name, hash) = self.launch[i].clone();
 						self.env(measured, EnvCall::Getenv, &name, Some(&hash));

@@ -1561,9 +1561,6 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 		}
 		found.jobs()
 	} else {
-		if matches!(&counter.kind, CounterKind::Sim(probe) if probe.valgrind_dir().is_none()) {
-			return Err("SwoleSim does not support --program".to_owned());
-		}
 		if let Some(build) = &options.build {
 			eprintln!("swole: {build}");
 			// Its output goes to stderr, so stdout holds only the counts.

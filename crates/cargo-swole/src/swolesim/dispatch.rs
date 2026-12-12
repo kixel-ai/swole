@@ -938,9 +938,14 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				(a[0] as i32, a[1], a[2] as i32, "openat")
 			};
 			let name = path_bytes(&d.mem, ptr);
+			// The guest has no controlling terminal, whatever the runner's.
+			if name == b"/dev/tty" {
+				return Outcome::Return(-(libc::ENXIO as i64));
+			}
 			assert!(
 				flags & (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC | libc::O_TMPFILE & !libc::O_DIRECTORY) == 0,
-				"unsupported writable guest open"
+				"unsupported writable guest open of {} ({flags:#x})",
+				String::from_utf8_lossy(name)
 			);
 			if name == b"/proc/self/maps" {
 				assert!(d.mode == 0, "its measured call read /proc/self/maps");
@@ -1048,13 +1053,21 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			ret
 		}
 		libc::SYS_prlimit64 => {
+			// Pinned: the stack the loader mapped, and fixed descriptor and process limits.
+			let limit = match a[1] as u32 {
+				libc::RLIMIT_STACK => [state::STACK_SIZE; 2],
+				libc::RLIMIT_NOFILE => [1024, 4096],
+				libc::RLIMIT_NPROC => [4096; 2],
+				resource => panic!("unsupported prlimit64 resource {resource}"),
+			};
 			assert!(
-				(a[0] == 0 || a[0] == vpid) && a[1] == libc::RLIMIT_STACK as u64 && a[2] == 0,
-				"unsupported prlimit64 query or modification"
+				(a[0] == 0 || a[0] == vpid) && a[2] == 0,
+				"unsupported prlimit64 of another process or modification"
 			);
 			if a[3] != 0 {
-				// SAFETY: prlimit64 is querying the stack limit into the guest's rlimit64.
-				unsafe { (a[3] as *mut [u64; 2]).write_unaligned([state::STACK_SIZE, state::STACK_SIZE]) };
+				assert!(d.mem.covers(a[3], a[3] + 16), "prlimit64 outside guest memory");
+				// SAFETY: prlimit64 is querying a limit into the guest's rlimit64, checked above.
+				unsafe { (a[3] as *mut [u64; 2]).write_unaligned(limit) };
 			}
 			0
 		}
@@ -1181,6 +1194,17 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		libc::SYS_exit_group => d.finish(s, a[0] as i32),
 		libc::SYS_exit => return Outcome::Exit(a[0] as i32),
 		libc::SYS_getuid | libc::SYS_geteuid | libc::SYS_getgid | libc::SYS_getegid => 1000,
+		libc::SYS_getresuid | libc::SYS_getresgid => {
+			for at in [a[0], a[1], a[2]] {
+				assert!(d.mem.covers(at, at + 4), "{nr} outside guest memory");
+				// SAFETY: the guest's id, checked above.
+				unsafe { (at as *mut u32).write_unaligned(1000) };
+			}
+			0
+		}
+		// The guest leads its own process group and session.
+		libc::SYS_getpgrp => vpid as i64,
+		libc::SYS_getpgid | libc::SYS_getsid if a[0] == 0 || a[0] == vpid => vpid as i64,
 		libc::SYS_write | libc::SYS_writev => {
 			assert!(matches!(a[0], 1 | 2), "unsupported write to guest descriptor {}", a[0]);
 			raw(nr, a)
@@ -1191,10 +1215,14 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			raw(nr, a)
 		}
 		libc::SYS_ioctl => match a[1] {
-			libc::TCGETS | libc::TIOCGWINSZ => -(libc::ENOTTY as i64),
+			// No guest descriptor is a terminal, whatever the runner's are.
+			request if (request >> 8) & 0xff == u64::from(b'T') => -(libc::ENOTTY as i64),
 			_ => panic!("unsupported ioctl request {:#x}", a[1]),
 		},
 		libc::SYS_set_robust_list => 0,
+		// A thread's name is for debuggers, which never see the guest's.
+		libc::SYS_prctl if a[0] == libc::PR_SET_NAME as u64 => 0,
+		libc::SYS_prctl => panic!("unsupported prctl option {}", a[0]),
 		libc::SYS_madvise => {
 			// Glibc probes MADV_GUARD_INSTALL before falling back to mprotect for guard pages.
 			const MADV_GUARD_INSTALL: i32 = 102;

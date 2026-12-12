@@ -149,6 +149,9 @@ fn xcr0() -> u64 {
 	}
 }
 
+/// The executable this worker runs, which a failure names.
+static IMAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 #[derive(Serialize, Deserialize)]
 struct Request {
 	/// The guest executable.
@@ -255,7 +258,11 @@ pub(crate) fn worker() -> Result<(), String> {
 		));
 	}
 	std::panic::set_hook(Box::new(|err| {
-		eprintln!("swole: SwoleSim {err}");
+		// A program's processes can run any image: name the one that failed.
+		match IMAGE.get() {
+			Some(image) => eprintln!("swole: SwoleSim running {image} {err}"),
+			None => eprintln!("swole: SwoleSim {err}"),
+		}
 		// SAFETY: an error in translated code must never unwind across the context switch.
 		unsafe { libc::_exit(125) };
 	}));
@@ -286,6 +293,7 @@ pub(crate) fn worker() -> Result<(), String> {
 	let argv = strings(args)?;
 	let envp = strings(env)?;
 	let program = String::from_utf8(program).map_err(|_| "SwoleSim requires a UTF-8 guest executable path")?;
+	let _ = IMAGE.set(program.clone());
 
 	let scratch = state::install()?;
 	let altstack = signal::install();
