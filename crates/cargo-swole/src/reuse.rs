@@ -178,7 +178,7 @@ impl RustProbe {
 				&& symbol
 					.name()
 					.ok()
-					.is_some_and(|name| matches(&crate::profile::demangle(name)))
+					.is_some_and(|name| matches(&crate::sampling::demangle(name)))
 		})?;
 		Some(Self {
 			entry: elf.entry(),

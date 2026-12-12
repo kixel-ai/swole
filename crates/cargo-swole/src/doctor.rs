@@ -15,8 +15,7 @@ pub const USAGE: &str = "\
 usage: swole doctor [--json]
 
 Reports every optional capability this host gives swole, read with the probes the runs use and
-changing nothing: perf counters and their tier, cycles:pp sampling, off-CPU tracing, the cpufreq
-governor, Valgrind and the CPU features it hides, objdump, the stack limit, an executable /tmp,
+changing nothing: perf counters and their tier, inspect --native's sampling, the cpufreq governor, Valgrind and the CPU features it hides, objdump, the stack limit, an executable /tmp,
 and swole test's sandbox and io_uring. Each check is available, denied (a permission or setting
 grants it), unsupported (the hardware, kernel, or a missing tool lacks it), or indeterminate (a
 probe it needs could not run), and each that is not available says what it would unlock and the
@@ -188,7 +187,7 @@ pub fn doctor(args: &[String]) -> Result<(), String> {
 	let exe = Executable::current(bench.perfmon)?;
 	let mut checks = vec![quick_counters(&quick, &exe)];
 	checks.extend(bench_counters(&bench, &exe));
-	checks.push(tracing(&bench, &exe, crate::offcpu::Tracing::probe().err().as_ref()));
+	checks.push(sampling(&bench, &exe));
 	checks.push(governor(&bench));
 	checks.extend(valgrind());
 	checks.push(stack());
@@ -214,18 +213,16 @@ pub fn counted(counter: &crate::Counter) -> Result<Vec<Check>, String> {
 	})
 }
 
-/// The checks of a `bench` run, from what it probed: its counters, its trace, and the governor of
-/// the core it leased, or none.
+/// The checks of a `bench` run, from what it probed: its counters, and the governor of the core it
+/// leased, or none.
 pub fn timed(
 	host: &perf::Host,
-	tracing: Option<&crate::offcpu::Untraced>,
 	#[cfg_attr(not(target_os = "linux"), expect(unused_variables, reason = "no core to lease"))] reservation: Option<
 		&crate::cores::Reservation,
 	>,
 ) -> Result<Vec<Check>, String> {
 	let exe = Executable::current(host.perfmon)?;
 	let mut checks = bench_counters(host, &exe).to_vec();
-	checks.push(self::tracing(host, &exe, tracing));
 	#[cfg(target_os = "linux")]
 	checks.push(reservation.map_or_else(ungoverned, |reservation| cpufreq(reservation.cpufreq())));
 	#[cfg(not(target_os = "linux"))]
@@ -357,9 +354,9 @@ fn quick_counters(host: &perf::Host, exe: &Executable) -> Check {
 	}
 }
 
-/// `bench`'s counters, the kernel's among them, and `cycles:pp` sampling, each with the setting it
-/// needs: 2 for user space's counters, 1 for the kernel's, and 0 for sampling whole CPUs.
-fn bench_counters(host: &perf::Host, exe: &Executable) -> [Check; 3] {
+/// `bench`'s counters, the kernel's among them, each with the setting it needs: 2 for user space's
+/// counters, and 1 for the kernel's.
+fn bench_counters(host: &perf::Host, exe: &Executable) -> [Check; 2] {
 	let counters = Check::new(
 		"bench_counters",
 		&["bench"],
@@ -370,29 +367,19 @@ fn bench_counters(host: &perf::Host, exe: &Executable) -> [Check; 3] {
 		&["bench"],
 		"tier L1: bench counts the kernel's share of each counter, context switches, and CPU migrations",
 	);
-	let sampling = Check::new(
-		"sampling",
-		&["bench"],
-		"bench's hot functions, and the functions behind a changed time, from cycles:pp samples",
-	);
 	let perf = match &host.perf {
 		Ok(perf) => perf,
 		// Windows counts through an ETW session only an elevated swole may start.
 		Err(why) if cfg!(windows) && !host.perfmon => {
 			let why = format!("no perf counters, since {why}");
 			let elevate = |check: Check| check.found(State::Denied, why.clone()).fix(vec![ELEVATE.to_owned()]);
-			return [
-				elevate(counters),
-				elevate(kernel),
-				sampling.found(State::Unsupported, "sampling is Linux's"),
-			];
+			return [elevate(counters), elevate(kernel)];
 		}
 		Err(why) => {
 			let why = format!("no perf counters, since {why}");
 			return [
 				uncounted(counters, host, exe, 2, &why),
 				uncounted(kernel, host, exe, 1, &why),
-				uncounted(sampling, host, exe, 0, &why),
 			];
 		}
 	};
@@ -410,51 +397,32 @@ fn bench_counters(host: &perf::Host, exe: &Executable) -> [Check; 3] {
 			)
 			.fix(privilege(host, exe, 1))
 	};
-	let sampling = match &perf.sampling {
-		Ok(found) => sampling.found(
+	[counters, kernel]
+}
+
+/// `swole inspect --native`'s `cycles:pp` sampling, which samples whole CPUs, so needs setting 0.
+fn sampling(host: &perf::Host, exe: &Executable) -> Check {
+	let check = Check::new(
+		"sampling",
+		&["inspect --native"],
+		"inspect --native's source lines and instructions, from cycles:pp samples",
+	);
+	let perf = match &host.perf {
+		Ok(perf) => perf,
+		Err(_) if cfg!(windows) => return check.found(State::Unsupported, "sampling is Linux's"),
+		Err(why) => return uncounted(check, host, exe, 0, &format!("no perf counters, since {why}")),
+	};
+	match &perf.sampling {
+		Ok(found) => check.found(
 			State::Available,
 			format!("{} by {}", perf::Sampling::NAME, found.sampler.name()),
 		),
-		Err(why) if grants(host, 0) => sampling.found(State::Unsupported, why.clone()),
-		Err(why) => sampling.found(State::Denied, why.clone()).fix(privilege(host, exe, 0)),
-	};
-	[counters, kernel, sampling]
+		Err(why) if grants(host, 0) => check.found(State::Unsupported, why.clone()),
+		Err(why) => check.found(State::Denied, why.clone()).fix(privilege(host, exe, 0)),
+	}
 }
 
-/// Where `bench` traces its benchmarks' threads off the CPU, from why the trace's own probe
-/// refused, if it did.
-fn tracing(host: &perf::Host, exe: &Executable, refused: Option<&crate::offcpu::Untraced>) -> Check {
-	use crate::offcpu::Cause;
-	let check = Check::new(
-		"offcpu_tracing",
-		&["bench"],
-		"tier L-1: bench's off-CPU waits, where each benchmark's threads block on futexes and wakeups",
-	);
-	let Some(refused) = refused else {
-		return check.found(State::Available, "context switches, wakeups, and futex calls");
-	};
-	let tracefs = |options: &str| match refused.cause {
-		Cause::Unmounted => vec![format!(
-			"sudo mount -t tracefs -o {options} tracefs /sys/kernel/tracing, and at boot, in /etc/fstab: tracefs \
-			 /sys/kernel/tracing tracefs {options} 0 0"
-		)],
-		_ => vec![format!(
-			"sudo mount -o remount,{options} /sys/kernel/tracing, and at boot, in /etc/fstab: tracefs \
-			 /sys/kernel/tracing tracefs {options} 0 0"
-		)],
-	};
-	let fix = match refused.cause {
-		Cause::Unsupported => return check.found(State::Unsupported, refused.why.clone()),
-		// The privilege comes next once tracefs is readable, so both are named at once.
-		Cause::Unmounted | Cause::Unreadable => {
-			[tracefs(&format!("gid={},mode=0750", gid())), privilege(host, exe, -1)].concat()
-		}
-		Cause::Unprivileged => privilege(host, exe, -1),
-	};
-	check.found(State::Denied, refused.why.clone()).fix(fix)
-}
-
-/// The effective group, which the remediations grant tracefs and cpufreq to, both Linux-only.
+/// The effective group, which the remediations grant cpufreq to, on Linux alone.
 fn gid() -> u32 {
 	#[cfg(target_os = "linux")]
 	// SAFETY: getegid only reads the process's credentials.
@@ -786,9 +754,10 @@ mod tests {
 	fn a_paranoid_kernel_denies_every_counter_and_says_how_to_grant_each() {
 		let host3 = host(Some(3), false, "above 2");
 		let swole = exe("/usr/bin/swole");
-		let [counted, kernel, sampling] = bench_counters(&host3, &swole);
+		let [counted, kernel] = bench_counters(&host3, &swole);
+		let sampled = sampling(&host3, &swole);
 		// Each needs its own level: user space's counters 2, the kernel's 1, sampling whole CPUs 0.
-		for (check, level) in [(&counted, 2), (&kernel, 1), (&sampling, 0)] {
+		for (check, level) in [(&counted, 2), (&kernel, 1), (&sampled, 0)] {
 			assert_eq!(check.state, State::Denied, "{check:?}");
 			assert_eq!(
 				check.fix,
@@ -803,8 +772,8 @@ mod tests {
 		);
 		// With the capability, or no perf events at all, no setting grants them.
 		for host in [host(Some(3), true, "no PMU"), host(None, false, "no perf events")] {
-			let [counted, kernel, sampling] = bench_counters(&host, &swole);
-			for check in [counted, kernel, sampling, quick_counters(&host, &swole)] {
+			let [counted, kernel] = bench_counters(&host, &swole);
+			for check in [counted, kernel, sampling(&host, &swole), quick_counters(&host, &swole)] {
 				assert_eq!(check.state, State::Unsupported, "{check:?}");
 				assert!(check.fix.is_empty(), "{check:?}");
 			}
@@ -815,13 +784,15 @@ mod tests {
 	#[test]
 	fn an_unelevated_windows_terminal_is_denied_counters_and_told_to_elevate() {
 		let swole = exe("swole.exe");
-		let [counted, kernel, sampling] = bench_counters(&host(None, false, "not elevated"), &swole);
+		let unelevated = host(None, false, "not elevated");
+		let [counted, kernel] = bench_counters(&unelevated, &swole);
+		let sampled = sampling(&unelevated, &swole);
 		for check in [&counted, &kernel] {
 			assert_eq!(check.state, State::Denied, "{check:?}");
 			assert_eq!(check.fix, [ELEVATE], "{check:?}");
 		}
-		assert_eq!(sampling.state, State::Unsupported, "{sampling:?}");
-		assert!(hint(&[counted, kernel, sampling]).is_some());
+		assert_eq!(sampled.state, State::Unsupported, "{sampled:?}");
+		assert!(hint(&[counted, kernel, sampled]).is_some());
 		// Elevated, a refused probe is the host's, which no elevation grants.
 		for check in bench_counters(&host(None, true, "no PMU"), &swole) {
 			assert_eq!(check.state, State::Unsupported, "{check:?}");
@@ -838,37 +809,6 @@ mod tests {
 			cargo.grant(),
 			["sudo setcap cap_perfmon=ep /usr/bin/swole, then run `swole`, not `cargo swole`"]
 		);
-	}
-
-	#[test]
-	fn tracing_names_the_fix_its_probe_found_wanting() {
-		use crate::offcpu::{Cause, Untraced};
-		let host2 = host(Some(2), false, "");
-		let swole = exe("/usr/bin/swole");
-		let refused = |cause| Untraced {
-			cause,
-			why: "why".to_owned(),
-		};
-		let check = tracing(&host2, &swole, Some(&refused(Cause::Unsupported)));
-		assert_eq!(check.state, State::Unsupported);
-		assert!(check.fix.is_empty());
-		let unmounted = tracing(&host2, &swole, Some(&refused(Cause::Unmounted)));
-		assert!(
-			unmounted.fix[0].starts_with("sudo mount -t tracefs -o gid="),
-			"{unmounted:?}"
-		);
-		let unreadable = tracing(&host2, &swole, Some(&refused(Cause::Unreadable)));
-		assert!(
-			unreadable.fix[0].starts_with("sudo mount -o remount,gid="),
-			"{unreadable:?}"
-		);
-		// tracefs and the privilege at once, since the privilege is checked next.
-		assert_eq!(unreadable.fix[1..], [swole.grant(), vec![paranoid(-1)]].concat());
-		let privileged = tracing(&host(Some(-1), false, ""), &swole, Some(&refused(Cause::Unreadable)));
-		assert_eq!(privileged.fix.len(), 1, "{privileged:?}");
-		let unprivileged = tracing(&host2, &swole, Some(&refused(Cause::Unprivileged)));
-		assert_eq!(unprivileged.state, State::Denied);
-		assert_eq!(unprivileged.fix, [swole.grant(), vec![paranoid(-1)]].concat());
 	}
 
 	#[cfg(target_os = "linux")]

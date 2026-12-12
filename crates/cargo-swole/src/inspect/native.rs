@@ -19,7 +19,7 @@ use std::time::Duration;
 use super::{DISASSEMBLED, FUNCTIONS, Insn, LINES, LISTED, Name, Tree, disassembler, group, objdump, pick};
 use crate::callgrind::Function;
 use crate::perf::Sampler;
-use crate::profile::Site;
+use crate::sampling::Site;
 use crate::{Options, cargo, perf};
 
 /// The PMU of AMD's instruction-based sampling.
@@ -75,8 +75,8 @@ pub(super) fn inspect(query: &str, options: &Options) -> Result<(), String> {
 			crate::bench::INSPECT_WALL.as_secs()
 		);
 		let sampled = crate::bench::inspect(&job, &sampling, cpu, &preload, &work, |taken| {
-			let located = taken.samples.locate(taken.maps)?;
-			Profile::new(located.sites, taken, &tree).map_err(|why| format!("{name}: {why}"))
+			let sites = taken.samples.locate(taken.maps)?;
+			Profile::new(sites, taken, &tree).map_err(|why| format!("{name}: {why}"))
 		})?;
 		(sampled, cpu)
 	};
@@ -124,7 +124,7 @@ fn supported(pmus: &Path, vendor: Option<&str>) -> Result<(), String> {
 fn weighted(sampler: Sampler) -> &'static str {
 	match sampler {
 		Sampler::IbsLatency => ", each weighted by its op's tag-to-complete latency",
-		Sampler::Ibs | Sampler::Pebs => "",
+		Sampler::Pebs => "",
 	}
 }
 
@@ -296,7 +296,7 @@ impl Profile {
 	fn measure(&self) -> &'static str {
 		match self.sampler {
 			Sampler::IbsLatency => "latency",
-			Sampler::Ibs | Sampler::Pebs => "cycles",
+			Sampler::Pebs => "cycles",
 		}
 	}
 
@@ -304,7 +304,7 @@ impl Profile {
 	fn whole(&self) -> &'static str {
 		match self.sampler {
 			Sampler::IbsLatency => "sampled latency",
-			Sampler::Ibs | Sampler::Pebs => "samples",
+			Sampler::Pebs => "samples",
 		}
 	}
 
@@ -332,7 +332,7 @@ impl Profile {
 				 cache. Sampled on this host's hardware, they move with the host's load and with whatever runs on the \
 				 core's other hardware thread, so they are one run's, not exact.\n"
 			}
-			Sampler::Ibs | Sampler::Pebs => {
+			Sampler::Pebs => {
 				"Each share is of every sampled cycle, sampled on this host's hardware: shares move with the host's \
 				 load and with whatever runs on the core's other hardware thread, so they are one run's, not exact.\n"
 			}
@@ -488,11 +488,11 @@ mod tests {
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	#[test]
 	fn disassembles_code_with_no_line_table_and_a_shared_objects() {
-		let (bare, library) = crate::profile::tests::bare_and_library();
+		let (bare, library) = crate::sampling::tests::bare_and_library();
 		let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
 		let period = perf::PERIODS[0];
-		let samples = crate::profile::Samples::of(Sampler::Pebs, &[(bare, 3 * period), (library, period)], period);
-		let located = samples.locate(&maps).unwrap();
+		let samples = crate::sampling::Samples::of(Sampler::Pebs, &[(bare, 3 * period), (library, period)], period);
+		let mut sites = samples.locate(&maps).unwrap();
 		let taken = crate::bench::Taken {
 			samples: &samples,
 			maps: &maps,
@@ -500,7 +500,6 @@ mod tests {
 			calls: 1000,
 			timed: Duration::from_millis(1000),
 			period,
-			executable: None,
 			threaded: false,
 		};
 		let tree = Tree {
@@ -508,13 +507,12 @@ mod tests {
 			repo: "/nowhere".into(),
 		};
 		// The assembly's samples as two mappings of one file take them, at one address apiece.
-		let mut sites = located.sites;
 		let at = sites
 			.iter()
 			.position(|site| site.function.name == "swole_profile_bare")
 			.unwrap();
 		sites[at].cycles = 2 * period;
-		sites.push(crate::profile::Site {
+		sites.push(crate::sampling::Site {
 			cycles: period,
 			..sites[at].clone()
 		});
@@ -563,8 +561,8 @@ mod tests {
 			window: "call",
 			..taken
 		};
-		let located = samples.locate(&maps).unwrap();
-		let out = Profile::new(located.sites, &each_call, &tree)
+		let sites = samples.locate(&maps).unwrap();
+		let out = Profile::new(sites, &each_call, &tree)
 			.unwrap()
 			.render("a.rs::b", &how, &tree);
 		assert!(!out.contains("| [kernel] |"), "{out}");
@@ -575,11 +573,11 @@ mod tests {
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	#[test]
 	fn labels_ibs_shares_as_sampled_latency_and_fails_on_none() {
-		let (bare, library) = crate::profile::tests::bare_and_library();
+		let (bare, library) = crate::sampling::tests::bare_and_library();
 		let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
 		// Each sample its op's latency in cycles, one at no address the hardware recorded, which
 		// weighs nothing.
-		let mut samples = crate::profile::Samples::of(Sampler::IbsLatency, &[(bare, 900), (library, 100)], 0);
+		let mut samples = crate::sampling::Samples::of(Sampler::IbsLatency, &[(bare, 900), (library, 100)], 0);
 		samples.unweighed = 1;
 		let taken = crate::bench::Taken {
 			samples: &samples,
@@ -588,7 +586,6 @@ mod tests {
 			calls: 1000,
 			timed: Duration::from_millis(1000),
 			period: perf::PERIODS[0],
-			executable: None,
 			threaded: true,
 		};
 		let tree = Tree {
@@ -600,8 +597,8 @@ mod tests {
 			pmu: "cpu",
 			cpu: 2,
 		};
-		let located = samples.locate(&maps).unwrap();
-		let out = Profile::new(located.sites, &taken, &tree)
+		let sites = samples.locate(&maps).unwrap();
+		let out = Profile::new(sites, &taken, &tree)
 			.unwrap()
 			.render("a.rs::b", &how, &tree);
 		assert!(
@@ -634,14 +631,14 @@ mod tests {
 		);
 		assert!(out.contains("put latency of their own in the kernel"), "{out}");
 		// Samples that all weigh nothing place nothing, which fails rather than divide by none.
-		let mut none = crate::profile::Samples::of(Sampler::IbsLatency, &[], 0);
+		let mut none = crate::sampling::Samples::of(Sampler::IbsLatency, &[], 0);
 		none.unweighed = 3;
 		let taken = crate::bench::Taken {
 			samples: &none,
 			..taken
 		};
-		let located = none.locate(&maps).unwrap();
-		let failed = Profile::new(located.sites, &taken, &tree).err().unwrap();
+		let sites = none.locate(&maps).unwrap();
+		let failed = Profile::new(sites, &taken, &tree).err().unwrap();
 		assert!(
 			failed.ends_with(" samples weigh nothing in all, so they place nothing"),
 			"{failed}"

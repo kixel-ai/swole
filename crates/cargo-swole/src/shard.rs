@@ -94,9 +94,6 @@ pub struct Entry {
 	/// Its pairs, when both sides timed it by one timer.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	paired: Option<Paired>,
-	/// Why its change has no profile, which fails the merge should it flag the change.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	unprofiled: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -119,7 +116,7 @@ struct Paired {
 
 impl Entry {
 	/// The entry of `times`, whose pairs' log ratios are `ratios` when both sides paired.
-	pub fn of(times: &Times, ratios: Option<&Vec<f64>>, unprofiled: Option<&String>) -> Self {
+	pub fn of(times: &Times, ratios: Option<&Vec<f64>>) -> Self {
 		let side = |time: Option<Time>| {
 			time.map(|time| Side {
 				nanos: time.nanos,
@@ -139,7 +136,6 @@ impl Entry {
 			base: side(times.base()),
 			head: side(times.head()),
 			paired,
-			unprofiled: unprofiled.cloned(),
 		}
 	}
 
@@ -346,10 +342,6 @@ fn merged(mut shards: Vec<Report>) -> Result<Merged, String> {
 	let mut reported = serde_json::Map::new();
 	for (name, (mut value, entry)) in benchmarks {
 		let timed = entry.times(paired).map_err(|err| format!("{name}: {err}"))?;
-		// As one run of the suite fails on a change its last pass flags but could not profile.
-		if let Some(err) = entry.unprofiled.as_ref().filter(|_| timed.flagged()) {
-			return Err(err.clone());
-		}
 		if let Times::Both {
 			judged: Some((_, judged)),
 			..
@@ -452,7 +444,6 @@ mod tests {
 				log_ratios: logs.to_vec(),
 				floor: Some(Floor { deviation, pairs: 8 }),
 			}),
-			unprofiled: None,
 		}
 	}
 
@@ -466,7 +457,6 @@ mod tests {
 			base: if base { side } else { None },
 			head: if base { None } else { side },
 			paired: None,
-			unprofiled: None,
 		}
 	}
 
@@ -606,19 +596,6 @@ mod tests {
 		shards[2].suite.cargo_args_hash = args(&["--features=fast".to_owned()]);
 		let err = merged(shards).err().unwrap();
 		assert!(err.contains("differ in the cargo bench args"), "{err}");
-	}
-
-	#[test]
-	fn fails_on_a_change_it_flags_that_a_shard_could_not_profile() {
-		let flagged = |logs: Vec<f64>| {
-			let mut entry = both(&logs, 0.001);
-			entry.unprofiled = Some("x: no samples".to_owned());
-			vec![("added", one(false)), ("x", entry)]
-		};
-		let err = merged(shards(&flagged(vec![0.03; 21]), 2)).err().unwrap();
-		assert_eq!(err, "x: no samples");
-		// One its verdict leaves unchanged keeps no profile, as one run's does.
-		assert!(merged(shards(&flagged(vec![0.0; 21]), 2)).is_ok());
 	}
 
 	#[test]

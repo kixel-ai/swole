@@ -213,10 +213,10 @@ With `SWOLE_PROFILE=1` beside `SWOLE_TIME`, on Linux, it starts every perf event
 the process with a `prctl` just after its clock starts and stops them just before the clock stops,
 around the calls of a sample or each call its clock brackets alone, so all they record lies within
 the time, or around each call of a benchmark that times itself. Before its first sample it prints
-`swole profiles <window>`, so swole samples or traces what a time holds and nothing else. The
+`swole profiles <window>`, so `swole inspect --native` samples what a time holds and nothing else. The
 window says what its clock brackets: `sample`, a sample's calls at once, `call`, each call alone,
 or `own`, each run of a benchmark that times itself, whose calls may hold work its time leaves
-out, so swole names no functions or waits for it.
+out, so swole samples none of it.
 
 Under Valgrind with `--instr-atstart=no`, as swole runs it, each case's count is
 everything its call executes on every thread, between `ZERO_STATS` and
