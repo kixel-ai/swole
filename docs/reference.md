@@ -109,8 +109,9 @@ Cargo the toolchain pins. It costs a fraction of a second (0.1 to 0.4 s measured
 flags the real build's own would, so a flag Cargo cannot build with fails the probe as it fails
 the build. The probe links its build script with those flags from a scratch directory, so a flag that names a file relative to the workspace (`-C link-arg=./extra.o`) fails it where the build would not; give such a path absolutely. An `@file` of rustflags is refused, since the fingerprint cannot see inside it. A build whose targets get different flags is refused, since one set goes to every target, as is the
 unstable `host` config's rustflags, which swole would not merge. Where nothing sets rustflags, these are the only flags.
-Each target lists its benchmarks first, by evaluating their args without running a setup or a
-call (`SWOLE_LIST=1`).
+Each target lists its benchmarks first: a harness target by evaluating their args without running
+a setup or a call (`SWOLE_LIST=1`); any other target, such as Criterion's, runs as its `main`
+does with no arguments, and lists none.
 swole runs a harness target only when the `swole` it was built with, whose version its listing
 prints, comes from swole's own release, and the harness refuses a swole of any other, which passes
 its version in `SWOLE_VERSION`: either fails before measuring anything, naming both versions and
