@@ -2776,7 +2776,8 @@ fn profile(job: &Job, dir: &Path, preload: &Path, detail: Dump, cpu: usize) -> R
 	command
 		.env_remove(perf::COUNTERS)
 		.env_remove(perf::INHERIT)
-		.env_remove(perf::ITERATIONS);
+		.env_remove(perf::ITERATIONS)
+		.env_remove(cargo::HARNESS_HEAP);
 	let patches = patches(job, &mut command).map_err(|err| format!("{label}: {err}"))?;
 	let launch = Launch::new(&command, &job.owned, &patches).map_err(|err| format!("{label}: {err}"))?;
 	let command = launch.command(&command);

@@ -647,6 +647,27 @@ fn counts_allocations_as_a_global_allocator_does() {
 	);
 }
 
+/// A caller's `SWOLE_HEAP=1` is the allocation pass's variable alone, which the runner sets on that
+/// pass: a count it leaks into would fail at the harness's interposer check instead of counting.
+#[test]
+fn counts_despite_a_stray_heap_variable() {
+	let dir = scratch("stray-heap");
+	let report = |name: &str, stray: bool| {
+		let path = dir.join(name);
+		let mut command = target("bypass", &["sim", "--report", path.to_str().unwrap()]);
+		if stray {
+			command.env("SWOLE_HEAP", "1");
+		}
+		let out = command.output().unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let report: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+		report["benchmarks"]["crates/swole/benches/bypass.rs::bumped"]["head"]["instructions"].clone()
+	};
+	let clean = report("clean.json", false);
+	assert!(clean.is_object(), "{clean}");
+	assert_eq!(report("stray.json", true), clean);
+}
+
 /// A benchmark's recorded counts, through each of a count's outputs: the table, `--report`, and
 /// `--out`, exact for a call alone and sampled for one another thread adds to, under sim, and
 /// under quick on a host that exposes perf counters.

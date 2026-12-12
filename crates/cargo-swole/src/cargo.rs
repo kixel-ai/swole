@@ -42,6 +42,29 @@ const HARNESS_LIST: &str = "SWOLE_LIST";
 /// under unless it is its own.
 const HARNESS_VERSION: &str = "SWOLE_VERSION";
 
+/// The variable that has a timed harness target start and stop every perf event swole opened on
+/// it with its clock, so a profile samples what a time holds alone.
+pub(crate) const HARNESS_PROFILE: &str = "SWOLE_PROFILE";
+
+/// The variable that has a harness target count its benchmark's allocations, which only the
+/// allocation pass sets.
+pub(crate) const HARNESS_HEAP: &str = "SWOLE_HEAP";
+
+/// Every variable swole passes its harness targets, which a caller's environment never sets for a
+/// launch: a launch clears them all, then sets the ones its measurement needs.
+pub(crate) const HARNESS_ENV: [&str; 10] = [
+	HARNESS_ONLY,
+	HARNESS_LIST,
+	HARNESS_VERSION,
+	HARNESS_TIME,
+	HARNESS_PROFILE,
+	HARNESS_HEAP,
+	crate::perf::COUNTERS,
+	crate::perf::INHERIT,
+	crate::perf::ITERATIONS,
+	crate::ONE_CPU,
+];
+
 /// What a harness target's listing prints before the crate version it was built with.
 const HARNESS_LISTED_VERSION: &str = "swole version ";
 
@@ -66,22 +89,14 @@ pub(crate) struct Launch {
 
 impl Launch {
 	/// `executable` as Cargo launches it, counting rather than timing, whatever the environment
-	/// says.
+	/// says: only a launch's own measurement sets a harness variable.
 	fn command(&self, executable: &Path) -> Command {
 		let mut command = Command::new(executable);
-		command
-			.current_dir(&self.dir)
-			.envs(&self.env)
-			.env_remove(HARNESS_TIME)
-			.env_remove(HARNESS_LIST)
-			.env_remove("SWOLE_PROFILE")
-			.env(HARNESS_VERSION, env!("CARGO_PKG_VERSION"))
-			// Only a native count sets them, on a job whose counters swole opened.
-			.env_remove(crate::perf::COUNTERS)
-			.env_remove(crate::perf::INHERIT)
-			.env_remove(crate::perf::ITERATIONS)
-			// Only a `sim` count sets it, on a process it pinned.
-			.env_remove(crate::ONE_CPU);
+		command.current_dir(&self.dir).envs(&self.env);
+		for name in HARNESS_ENV {
+			command.env_remove(name);
+		}
+		command.env(HARNESS_VERSION, env!("CARGO_PKG_VERSION"));
 		command
 	}
 }

@@ -1252,17 +1252,5 @@ fn pseudo(path: &Path) -> bool {
 }
 
 fn harness_var(name: &str) -> bool {
-	matches!(
-		name,
-		"SWOLE_BENCH"
-			| "SWOLE_LIST"
-			| "SWOLE_VERSION"
-			| "SWOLE_TIME"
-			| "SWOLE_PROFILE"
-			| "SWOLE_COUNTERS"
-			| "SWOLE_INHERIT"
-			| "SWOLE_ONE_CPU"
-			| "SWOLE_ITERATIONS"
-			| "SWOLE_HEAP"
-	)
+	crate::cargo::HARNESS_ENV.contains(&name)
 }

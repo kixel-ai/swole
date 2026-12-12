@@ -8,10 +8,8 @@ use std::process::Stdio;
 
 use serde_json::{Map, Value};
 
+use crate::cargo::HARNESS_HEAP;
 use crate::{Job, Measure, SAMPLES, inputs, perf};
-
-/// The variable that has a harness target count its benchmark's allocations.
-const HEAP: &str = "SWOLE_HEAP";
 
 /// What a harness target prints before what the interposer counted, and the benchmark's name.
 const ALLOCS: &str = "swole allocs ";
@@ -213,7 +211,7 @@ fn once(
 		pass.staged.command(job)?
 	};
 	command
-		.env(HEAP, "1")
+		.env(HARNESS_HEAP, "1")
 		.env_remove(perf::COUNTERS)
 		.env_remove(perf::INHERIT)
 		.env_remove(perf::ITERATIONS);
