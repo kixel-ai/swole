@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) const WORKER: &str = "__swolesim";
 pub(crate) const BACKEND: &str = "SwoleSim v1";
 /// Shared result-cache version, bumped when replay records change without moving counts.
-pub(crate) const CACHE: &str = "SwoleSim cache v2";
+pub(crate) const CACHE: &str = "SwoleSim cache v3";
 pub(crate) const EVENTS: &str =
 	"block cache fetch, 32 KiB 8-way I1/D1, 8 MiB 16-way LL, 64-byte lines, gshare and 512-entry BTB v1";
 pub(crate) const POLICY: &str =
@@ -192,17 +192,29 @@ struct Report {
 	libc: String,
 }
 
+/// A function as (object, demangled name).
+type Name = (String, String);
+
+/// An instruction's address in its object, its source file and line, and its costs.
+type Instr = (u64, String, u64, [u64; 13]);
+
 #[derive(Deserialize, Serialize)]
 struct Dump {
 	name: String,
 	costs: [u64; 13],
 	heap: heap::Counts,
-	functions: Vec<((String, String), [u64; 13])>,
 	/// Whether another guest thread ran while it counted.
 	threaded: bool,
+	functions: Vec<(Name, [u64; 13])>,
+	/// Each (callee, caller)'s outermost calls: how many, and their inclusive costs.
+	calls: Vec<(Name, Name, u64, [u64; 13])>,
+	/// Each counted allocation's stack, the allocating function first, and how many it made.
+	stacks: Vec<(Vec<Name>, u64)>,
+	/// Each function's cost by instruction, when the launch asked for detail.
+	detail: Vec<(Name, Vec<Instr>)>,
 }
 
-fn launch(command: &Command, reports: Option<&Path>, cpu: &str) -> Result<(Command, Request), String> {
+fn launch(command: &Command, reports: Option<&Path>, cpu: &str, detail: bool) -> Result<(Command, Request), String> {
 	let mut worker = Command::new(crate::perf::helper()?);
 	worker.arg(WORKER).env_clear().stdin(Stdio::piped());
 	if let Some(cwd) = command.get_current_dir() {
@@ -227,13 +239,19 @@ fn launch(command: &Command, reports: Option<&Path>, cpu: &str) -> Result<(Comma
 			program: program.as_bytes().to_vec(),
 			args,
 			env,
-			launch: process::Launch::new(reports.map(Path::to_owned), aliases, cpu.to_owned()),
+			launch: process::Launch::new(reports.map(Path::to_owned), aliases, cpu.to_owned(), detail),
 		},
 	))
 }
 
-fn run(command: &Command, reports: Option<&Path>, cpu: usize, policy: &str) -> Result<std::process::Output, String> {
-	let (mut worker, request) = launch(command, reports, policy)?;
+fn run(
+	command: &Command,
+	result: Option<&Path>,
+	cpu: usize,
+	policy: &str,
+	detail: bool,
+) -> Result<std::process::Output, String> {
+	let (mut worker, request) = launch(command, result, policy, detail)?;
 	crate::perf::pin_command(&mut worker, &[cpu]);
 	let mut child = worker
 		.stdout(Stdio::piped())
@@ -341,6 +359,9 @@ pub(crate) fn worker() -> Result<(), String> {
 	let sigmask = launch.sigmask;
 	let ignored = launch.ignored;
 	let mut d = Dbt::new(cpuid, launch, code.as_ptr() as u64);
+	if d.launch.detail {
+		d.sim.detail = Some(Default::default());
+	}
 	signal::ignore(&mut d, ignored);
 	let loaded = loader::load(&program, &argv, &envp, aux, &mut d.mem);
 	d.observe = observe::Observations::new(&envp, &loaded, aliases);
@@ -415,27 +436,39 @@ fn reports(dir: &Path) -> Result<Vec<Report>, String> {
 /// Run the guest for one job, following every process it starts, and parse the single-pass
 /// result each image wrote.
 pub(crate) fn count(job: &crate::Job, dir: &Path, cpu: usize, policy: &str) -> crate::Measured {
+	Ok(measure(job, dir, cpu, policy, false)?
+		.into_iter()
+		.map(|(found, ..)| found)
+		.collect())
+}
+
+type Measurement = (crate::Found, crate::callgrind::Costs, crate::callgrind::Detail);
+
+/// Run the guest for one job, costing each instruction when `detail`, and parse its result: what
+/// it found, its costs, and that detail.
+pub(crate) fn measure(
+	job: &crate::Job,
+	dir: &Path,
+	cpu: usize,
+	policy: &str,
+	detail: bool,
+) -> Result<Vec<Measurement>, String> {
 	let label = &job.label;
 	let results = dir.join("swolesim");
 	std::fs::create_dir_all(&results).map_err(|e| format!("cannot create {}: {e}", results.display()))?;
 	let mut command = job.command();
 	let layout = launch_layout(crate::launched(&command).keys().map(|name| name.as_os_str()));
-	command
-		.env_remove("SWOLE_SIM_BACKEND")
-		.env_remove(crate::perf::COUNTERS)
-		.env_remove(crate::perf::INHERIT)
-		.env_remove(crate::perf::ITERATIONS)
-		.env_remove("SWOLE_HEAP")
-		.env(crate::ONE_CPU, "1");
+	command.env_remove("SWOLE_SIM_BACKEND").env(crate::ONE_CPU, "1");
 	let launch = crate::Launch::new(&command, &job.owned, &[])?;
 	let command = launch.command(&command);
-	let output = run(&command, Some(&results), cpu, policy).map_err(|e| format!("{label}: {e}"))?;
+	let output = run(&command, Some(&results), cpu, policy, detail).map_err(|e| format!("{label}: {e}"))?;
 	std::fs::write(dir.join("stdout"), &output.stdout).map_err(|e| e.to_string())?;
 	std::fs::write(dir.join("stderr"), &output.stderr).map_err(|e| e.to_string())?;
 	let stdout = String::from_utf8_lossy(&output.stdout);
 	let images = reports(&results).map_err(|e| format!("{label}: {e}"))?;
 	let mut recorded = crate::recorded::parse(&stdout)?;
 	let declared = crate::metrics::Throughput::declared(&stdout)?;
+	let self_timed = crate::perf::self_timed(&stdout);
 	let mut inputs = crate::inputs::Trace {
 		window: true,
 		..Default::default()
@@ -520,40 +553,63 @@ pub(crate) fn count(job: &crate::Job, dir: &Path, cpu: usize, policy: &str) -> c
 					.collect();
 				Some(crate::heap::Allocs::Counted { measures })
 			};
+			let function = |(object, name): &Name| crate::callgrind::Function {
+				name: name.clone(),
+				object: object.clone(),
+			};
 			let functions = dump
 				.functions
 				.iter()
-				.map(|((object, name), costs)| {
-					(
-						crate::callgrind::Function {
-							name: name.clone(),
-							object: object.clone(),
-						},
-						crate::callgrind::Costs(*costs),
-					)
+				.map(|(name, costs)| (function(name), crate::callgrind::Costs(*costs)))
+				.collect();
+			let mut callers = crate::callgrind::Callers::new();
+			for (callee, caller, count, costs) in &dump.calls {
+				callers.entry(function(callee)).or_default().insert(
+					function(caller),
+					crate::callgrind::Call {
+						count: *count,
+						costs: crate::callgrind::Costs(*costs),
+					},
+				);
+			}
+			let stacks = dump
+				.stacks
+				.iter()
+				.map(|(stack, count)| {
+					let frames = stack
+						.iter()
+						.map(|(object, name)| crate::sites::Frame::new(name, object))
+						.collect();
+					(frames, *count)
 				})
 				.collect();
-			measured.push(crate::Found {
-				throughput: declared.get(&dump.name).copied(),
-				name: dump.name,
-				count: costs.ir(),
-				threaded: dump.threaded,
-				libc: None,
-				details,
-				allocs,
-				heap_input_error: None,
-				functions,
-				callers: Default::default(),
-				stacks: Default::default(),
-				inputs: Default::default(),
-			});
+			let detail = instructions(&dump.detail, &costs).map_err(|e| format!("{}: {e}", job.label))?;
+			measured.push((
+				crate::Found {
+					self_timed: self_timed.contains(&dump.name),
+					throughput: declared.get(&dump.name).copied(),
+					name: dump.name,
+					count: costs.ir(),
+					threaded: dump.threaded,
+					libc: None,
+					details,
+					allocs,
+					heap_input_error: None,
+					functions,
+					callers,
+					stacks,
+					inputs: Default::default(),
+				},
+				costs,
+				detail,
+			));
 		}
 	}
 	match &job.expect {
 		Some(name) => match measured.as_slice() {
-			[only] if only.name == *name => {}
+			[(only, ..)] if only.name == *name => {}
 			_ => {
-				let found: Vec<&str> = measured.iter().map(|found| found.name.as_str()).collect();
+				let found: Vec<&str> = measured.iter().map(|(found, ..)| found.name.as_str()).collect();
 				return Err(format!(
 					"{label}: SwoleSim should measure {name} alone, but measured [{}]",
 					found.join(", ")
@@ -574,11 +630,46 @@ pub(crate) fn count(job: &crate::Job, dir: &Path, cpu: usize, policy: &str) -> c
 	inputs.window &= measuring > 0;
 	inputs.metadata.insert(layout);
 	inputs.linked_library_path(launch.library_path_read().as_ref());
-	for found in &mut measured {
+	for (found, ..) in &mut measured {
 		found.libc = Some(libc.clone());
 		found.inputs = inputs.clone();
 	}
 	Ok(measured)
+}
+
+/// The [`crate::callgrind::Detail`] of a dump's instructions, which must add up to its `total`.
+fn instructions(
+	dumped: &[(Name, Vec<Instr>)],
+	total: &crate::callgrind::Costs,
+) -> Result<crate::callgrind::Detail, String> {
+	use crate::callgrind::{Costs, Function, Hot, Instr};
+	let mut detail = crate::callgrind::Detail::new();
+	if dumped.is_empty() {
+		return Ok(detail);
+	}
+	let mut sum = Costs::default();
+	for ((object, name), instrs) in dumped {
+		let hot: &mut Hot = detail
+			.entry(Function {
+				name: name.clone(),
+				object: object.clone(),
+			})
+			.or_default();
+		for (address, file, line, costs) in instrs {
+			let costs = Costs(*costs);
+			sum.add(&costs);
+			hot.lines.entry((file.clone(), *line)).or_default().add(&costs);
+			let instr = hot.instrs.entry(*address).or_insert_with(|| Instr {
+				costs: Costs::default(),
+				at: (file.clone(), *line),
+			});
+			instr.costs.add(&costs);
+		}
+	}
+	if sum != *total {
+		return Err("SwoleSim's instruction costs do not add up to its totals".to_owned());
+	}
+	Ok(detail)
 }
 
 pub(crate) fn relist(
@@ -586,6 +677,6 @@ pub(crate) fn relist(
 	policy: &str,
 ) -> Result<std::collections::BTreeSet<String>, String> {
 	discovered.relist("SwoleSim", |command, label| {
-		run(command, None, crate::sim_cpu()?, policy).map_err(|e| format!("{label}: {e}"))
+		run(command, None, crate::sim_cpu()?, policy, false).map_err(|e| format!("{label}: {e}"))
 	})
 }

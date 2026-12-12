@@ -51,11 +51,14 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 		return native::inspect(&query, &options);
 	}
 	disassembler()?;
-	crate::valgrind_version()?;
-	crate::fits(
-		&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?,
-		crate::LAUNCH + crate::VALGRIND_ROOM,
-	)?;
+	let simulator = Simulator::select()?;
+	if matches!(simulator, Simulator::Valgrind) {
+		crate::valgrind_version()?;
+		crate::fits(
+			&std::fs::read_to_string("/proc/self/limits").map_err(|e| format!("cannot read /proc/self/limits: {e}"))?,
+			crate::LAUNCH + crate::VALGRIND_ROOM,
+		)?;
+	}
 	let checkout = base.map(|base| Checkout::new(base, &options)).transpose()?;
 	let (before, head) = match &checkout {
 		Some(checkout) => {
@@ -66,7 +69,7 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 	};
 	let head = head.ok_or("the working tree has nothing the cargo args select")?;
 	eprintln!("swole: building the working tree");
-	let (name, after) = measure(Path::new("."), &head, Name::Part(&query))?;
+	let (name, after) = measure(simulator, Path::new("."), &head, Name::Part(&query))?;
 	let before = match (&checkout, before) {
 		(Some(checkout), Some(cargo)) => {
 			eprintln!(
@@ -75,7 +78,7 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 				checkout.short(),
 				checkout.dir.display()
 			);
-			Some(measure(&checkout.dir, &cargo, Name::Whole(&name))?.1)
+			Some(measure(simulator, &checkout.dir, &cargo, Name::Whole(&name))?.1)
 		}
 		(Some(checkout), None) => {
 			return Err(format!(
@@ -85,7 +88,7 @@ pub fn inspect(args: &[String]) -> Result<(), String> {
 		}
 		(None, _) => None,
 	};
-	print!("{}", render(&name, before.as_ref(), &after)?);
+	print!("{}", render(simulator.name(), &name, before.as_ref(), &after)?);
 	Ok(())
 }
 
@@ -113,7 +116,7 @@ fn arguments(args: &[String]) -> Result<Arguments<'_>, String> {
 	if native && let Some(base) = base {
 		return Err(format!(
 			"swole inspect --native samples one tree, so it takes no <base> ({base}): compare natively with swole bench \
-			 {base}, or by line and instruction under Valgrind with swole inspect <benchmark> {base}"
+			 {base}, or by line and instruction, simulated, with swole inspect <benchmark> {base}"
 		));
 	}
 	// The same parser every mode reads `-- cargo args` with: a native sample builds as bench does.
@@ -184,37 +187,112 @@ struct Side {
 	object: String,
 }
 
+/// The simulator `sim` counts under, which `swole inspect` profiles with too.
+#[derive(Clone, Copy)]
+enum Simulator {
+	Valgrind,
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	SwoleSim,
+}
+
+impl Simulator {
+	fn select() -> Result<Self, String> {
+		if !crate::fingerprint::swolesim()? {
+			return Ok(Self::Valgrind);
+		}
+		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		return Ok(Self::SwoleSim);
+		#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+		Err("SwoleSim requires x86-64 Linux".to_owned())
+	}
+
+	fn name(self) -> &'static str {
+		match self {
+			Self::Valgrind => "Valgrind",
+			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+			Self::SwoleSim => "SwoleSim",
+		}
+	}
+}
+
+/// What one profile of a benchmark found, either simulator's.
+struct Profiled {
+	benchmark: Benchmark,
+	threaded: bool,
+	trace: inputs::Trace,
+}
+
 /// Builds the benchmarks in `dir`, and profiles the one `query` names, returning its name.
-fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), String> {
+fn measure(simulator: Simulator, dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), String> {
 	let dir = dir
 		.canonicalize()
 		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-	// Listed under Valgrind, as `sim` lists, so a name its report holds is one this profiles.
+	// Listed under the simulator, as `sim` lists, so a name its report holds is one this profiles.
 	let mut found = cargo::discover(&dir, &cargo::Build { args: cargo }, |_| Ok(()))?;
-	let skipped = found.under_valgrind()?;
+	let skipped = match simulator {
+		Simulator::Valgrind => found.under_valgrind()?,
+		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		Simulator::SwoleSim => crate::swolesim::relist(&mut found, &crate::swolesim::cpu())?,
+	};
 	// A whole name only the host lists, before any that holds it could be picked in its place.
 	let (Name::Part(whole) | Name::Whole(whole)) = query;
 	if skipped.contains(whole) {
-		return Err(crate::vanished("Valgrind", &[whole], &crate::hidden_cpu_features()?));
+		return Err(crate::vanished(
+			simulator.name(),
+			&[whole],
+			&crate::hidden_cpu_features()?,
+		));
 	}
 	let job = pick(found.jobs(), query, &dir)?;
 	let name = job.expect.clone().expect("a picked job names its benchmark");
 	let exe = PathBuf::from(job.command.get_program());
 	let elf = Elf::load(&exe)?;
-	let preload = crate::preload::sim()?;
 	let work = crate::work(&dir)?;
 	let run = work.join("0");
 	eprintln!("swole: profiling {name} by line and instruction");
-	let profiled = crate::profile(&job, &run, &preload, Dump::Instruction, crate::sim_cpu()?)?;
-	let pids: Vec<&str> = profiled.pids.iter().map(String::as_str).collect();
-	let trace = inputs::Trace::read(&run, &pids, &job.label)?;
+	let Profiled {
+		benchmark,
+		threaded,
+		trace,
+	} = match simulator {
+		Simulator::Valgrind => {
+			let preload = crate::preload::sim()?;
+			let profiled = crate::profile(&job, &run, &preload, Dump::Instruction, crate::sim_cpu()?)?;
+			let pids: Vec<&str> = profiled.pids.iter().map(String::as_str).collect();
+			let trace = inputs::Trace::read(&run, &pids, &job.label)?;
+			let benchmark = profiled
+				.benchmarks
+				.into_iter()
+				.find(|benchmark| benchmark.name == name)
+				.ok_or(format!("{name} measured nothing"))?;
+			let threaded = crate::perf::threads(&profiled.stdout).contains(&name);
+			Profiled {
+				benchmark,
+				threaded,
+				trace,
+			}
+		}
+		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		Simulator::SwoleSim => {
+			let [(found, costs, detail)] =
+				crate::swolesim::measure(&job, &run, crate::sim_cpu()?, &crate::swolesim::cpu(), true)?
+					.try_into()
+					.map_err(|_| "expected one benchmark for inspect")?;
+			Profiled {
+				benchmark: Benchmark {
+					costs,
+					name: found.name,
+					functions: found.functions,
+					callers: found.callers,
+					stacks: found.stacks,
+					detail,
+				},
+				threaded: found.threaded,
+				trace: found.inputs,
+			}
+		}
+	};
 	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
-	let benchmark = profiled
-		.benchmarks
-		.into_iter()
-		.find(|benchmark| benchmark.name == name)
-		.ok_or(format!("{name} measured nothing"))?;
-	let threaded = crate::perf::threads(&profiled.stdout).contains(&name);
 	let side = Side {
 		tree: Tree::find(&dir, cargo)?,
 		benchmark,
@@ -556,19 +634,20 @@ fn moved(base: Option<u64>, head: u64) -> String {
 }
 
 /// Everything `swole inspect` prints about the benchmark `name`.
-fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String> {
+fn render(simulator: &str, name: &str, base: Option<&Side>, head: &Side) -> Result<String, String> {
 	let mut out = String::new();
 	let (cycles, instructions) = (head.benchmark.costs.cycles(), head.benchmark.costs.ir());
 	let _ = writeln!(
 		out,
-		"{name}: {} cycles, {} instructions, simulated by one run under Valgrind\n",
+		"{name}: {} cycles, {} instructions, simulated by one run under {simulator}\n",
 		moved(base.map(|base| base.benchmark.costs.cycles()), cycles),
 		moved(base.map(|base| base.benchmark.costs.ir()), instructions)
 	);
 	let sides = std::iter::once(head).chain(base);
 	if sides.clone().any(|side| side.threaded) {
-		out.push_str(
-			"Another thread ran beside the benchmark, whose work Valgrind counts too: these costs can move between runs.\n\n",
+		let _ = write!(
+			out,
+			"Another thread ran beside the benchmark, whose work {simulator} counts too: these costs can move between runs.\n\n",
 		);
 	}
 	for (side, label) in [

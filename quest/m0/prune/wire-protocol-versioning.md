@@ -22,5 +22,4 @@ Implementation guidance:
 
 ## Required
 
-- [Remove Windows ETW broker and DLL injection, keeping wall-clock bench](/quest/m0/prune/windows-etw-and-injection.md) - removes `swole windows-told` / `swole windows` harness records before locking `SWOLE_PROTOCOL=1`
 - [Simplify bench perf counters to plain read() over basic hardware events](/quest/m0/prune/simplify-perf-counters.md) - removes `<rdpmc>+<read>` counter-handoff syntax before locking `SWOLE_PROTOCOL=1`

@@ -46,7 +46,8 @@ const RAN: &str = "swole ran ";
 /// before `bytes` or `items`, how many, and its name.
 const THROUGHPUT: &str = "swole throughput ";
 
-/// What a benchmark that times itself prints before its first sample, with its name.
+/// What a benchmark that times itself prints, with its name, before its first sample, or beside
+/// its count.
 const OWN_TIMER: &str = "swole timer own ";
 
 /// What a timed run prints, alone on a line, before each sample's nanoseconds.
@@ -102,7 +103,6 @@ const ITERATIONS: &str = "SWOLE_ITERATIONS";
 
 /// What a count with perf counters prints before each counter's value, in the order swole opened
 /// them, and the benchmark's name.
-#[cfg(not(windows))]
 const COUNTED: &str = "swole counted ";
 
 /// What a count over [`ITERATIONS`] prints before how many calls its values cover, and the
@@ -119,14 +119,6 @@ const RUSAGE: &str = "swole rusage ";
 /// What a timed run prints before the nanoseconds of wall clock its `swole rusage` line covers.
 #[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 const WALL: &str = "swole wall ";
-
-/// What a count on Windows prints, in place of [`COUNTED`]'s values, before the ID of the thread
-/// that called the benchmark, the threads the harness was told started, each counted call's clock
-/// reads around its edges, and the benchmark's name: swole's ETW session counts between the edges.
-/// Its prefix differs from 0.1.3's `swole windows `, which listed no threads, so the runner tells
-/// an older base's harness apart.
-#[cfg(windows)]
-const WINDOWS: &str = "swole windows-told ";
 
 /// What a run swole measures prints before the name of a benchmark beside which the process had
 /// another thread; a benchmark it names none for ran alone.
@@ -147,13 +139,13 @@ const ALLOCS: &str = "swole allocs ";
 /// What a count of heap allocations prints, beside [`ALLOCS`], before the bytes the call allocated
 /// less every byte it freed, and the benchmark's name: a line of its own, since a name may hold
 /// spaces.
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 const RETAINED: &str = "swole retained ";
 
 /// What a count of heap allocations prints, beside [`ALLOCS`], before the bytes allocated less
 /// every byte freed from just before the case's setup to just before its counted call, and the
 /// benchmark's name.
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 const SETUP: &str = "swole setup ";
 
 #[cfg(target_os = "linux")]
@@ -166,7 +158,7 @@ mod windows;
 #[cfg(all(windows, target_pointer_width = "64"))]
 use windows as rusage;
 
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 mod heap;
 
 #[cfg(target_os = "macos")]
@@ -364,6 +356,7 @@ fn run() -> Result<(), String> {
 		recorded::reset();
 		let calls = sampler.count(&meter, iterations);
 		let values = recorded::values();
+		let self_timed = sampler.self_timed();
 		drop(sampler);
 		recorded::check().map_err(|err| format!("{name}: {err}"))?;
 		let watch = meter.finish().map_err(|err| format!("{name}: {err}"))?;
@@ -389,6 +382,10 @@ fn run() -> Result<(), String> {
 		if watch.threaded == Some(true) {
 			record(format_args!("{THREADED}{name}"))?;
 		}
+		// A count spans the whole call, not only what the benchmark's own clock times.
+		if watched && self_timed {
+			record(format_args!("{OWN_TIMER}{name}"))?;
+		}
 		if let Some(usage) = watch.usage {
 			record(format_args!("{RUSAGE}{usage}"))?;
 		}
@@ -396,11 +393,11 @@ fn run() -> Result<(), String> {
 			record(format_args!("{ALLOCS}bypassed {name}"))?;
 		}
 		// Elsewhere no allocation interposer counts, so its counts are uninhabited.
-		#[cfg(not(any(unix, windows)))]
+		#[cfg(not(unix))]
 		if let Some(never) = watch.allocs {
 			match never {}
 		}
-		#[cfg(any(unix, windows))]
+		#[cfg(unix)]
 		if let Some(allocs) = watch.allocs {
 			record(format_args!(
 				"{ALLOCS}{} {} {} {name}",
@@ -414,9 +411,6 @@ fn run() -> Result<(), String> {
 			if warm.is_some() {
 				record(format_args!("{CALLS}{calls} {name}"))?;
 			}
-			#[cfg(windows)]
-			record(format_args!("{WINDOWS}{} {name}", values.join(" ")))?;
-			#[cfg(not(windows))]
 			record(format_args!("{COUNTED}{} {name}", values.join(" ")))?;
 		}
 		// A count over iterations is bench's counter pass, which reads no recorded counts.
@@ -494,53 +488,44 @@ fn profiling() -> Result<(), String> {
 }
 
 /// The allocation interposer's controls, which swole preloaded.
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 fn hooks() -> Result<Hooks, String> {
 	Hooks::find()
 }
 
 /// Elsewhere swole preloads no interposer.
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(unix))]
 fn hooks() -> Result<Hooks, String> {
-	Err(format!("{HEAP}: swole's allocation interposer is Unix's and Windows'"))
+	Err(format!("{HEAP}: swole's allocation interposer is Unix's"))
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 use heap::Hooks;
 
 /// Elsewhere there is no interposer to count with.
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(unix))]
 #[derive(Clone, Copy)]
 enum Hooks {}
 
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(unix))]
 impl Hooks {
 	fn reaches(&self) -> bool {
 		match *self {}
 	}
 }
 
-/// On Windows swole's ETW session counts every thread, between the edges the harness marks.
-#[cfg(windows)]
-fn open(_: (usize, usize), _: bool) -> Result<Counters, String> {
-	Counters::open()
-}
-
 /// Elsewhere swole opens none.
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(target_os = "linux"))]
 fn open(_: (usize, usize), _: bool) -> Result<Counters, String> {
-	Err(format!("{COUNTERS}: perf counters are Linux's and Windows'"))
+	Err(format!("{COUNTERS}: perf counters are Linux's"))
 }
 
 #[cfg(target_os = "linux")]
 use perf::Counters;
-#[cfg(windows)]
-use windows::Counters;
 
-/// How many threads swole's preload, on macOS its interposer, or on Windows its injected library,
-/// saw the process start, when it loaded: a thread a case starts and joins within its call is gone before the case's end can list
+/// How many threads swole's preload, on macOS its interposer, saw the process start, when it loaded: a thread a case starts and joins within its call is gone before the case's end can list
 /// it.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn started() -> Option<u64> {
 	if swolesim() {
 		return Some(0);
@@ -555,7 +540,7 @@ fn started() -> Option<u64> {
 }
 
 /// Elsewhere swole preloads nothing.
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn started() -> Option<u64> {
 	None
 }
@@ -603,13 +588,11 @@ fn threads() -> Result<usize, String> {
 /// What the harness can tell of the process's other threads at one moment, which another,
 /// later, compares against: whether one was there at either, or, under swole's preload, one
 /// started between.
-#[cfg(not(windows))]
 struct Activity {
 	live: bool,
 	started: Option<u64>,
 }
 
-#[cfg(not(windows))]
 impl Activity {
 	fn now() -> Result<Self, String> {
 		Ok(Self {
@@ -627,10 +610,6 @@ impl Activity {
 	}
 }
 
-/// On Windows, which threads ran cycles, or started or ended, between the two.
-#[cfg(windows)]
-use windows::Activity;
-
 /// The mapped libc identity of this benchmark process on Linux.
 fn libc() -> Result<Option<String>, String> {
 	#[cfg(target_os = "linux")]
@@ -640,7 +619,7 @@ fn libc() -> Result<Option<String>, String> {
 }
 
 /// Elsewhere swole opens no perf counters.
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(target_os = "linux"))]
 enum Counters {}
 
 /// The positive number the variable `key` holds, when set.
@@ -972,11 +951,11 @@ pub mod __private {
 		pub(crate) heap: Option<crate::Hooks>,
 		/// The heap's net change from the case's setup to its first counted call, when the
 		/// interposer counts.
-		#[cfg(any(unix, windows))]
+		#[cfg(unix)]
 		setup: std::cell::Cell<Option<i64>>,
 		/// The threads the process had started as the case's setup began, when the interposer
 		/// counts it.
-		#[cfg(any(unix, windows))]
+		#[cfg(unix)]
 		setup_started: std::cell::Cell<Option<u64>>,
 		/// The bytes of the box the harness holds the case's sampler in, which the setup's
 		/// window counts and [`Meter::start`] takes back out.
@@ -994,9 +973,9 @@ pub mod __private {
 		/// Each perf counter's value, when they count.
 		pub counted: Option<Vec<u64>>,
 		/// What the allocation interposer counted, when it counts.
-		#[cfg(any(unix, windows))]
+		#[cfg(unix)]
 		pub allocs: Option<crate::heap::Counted>,
-		#[cfg(not(any(unix, windows)))]
+		#[cfg(not(unix))]
 		pub allocs: Option<std::convert::Infallible>,
 	}
 
@@ -1004,18 +983,12 @@ pub mod __private {
 	struct Watching {
 		threaded: bool,
 		/// Whether `/proc/self/task` has been scanned at least once.
-		#[cfg(not(windows))]
 		checked: bool,
 		/// Last observed `swole_threads_started()` count, so `/proc/self/task` is rescanned only
 		/// when a new thread was created or when no preload is loaded.
-		#[cfg(not(windows))]
 		last_started: Option<u64>,
 		/// How many threads the preload saw start before the current call.
-		#[cfg(not(windows))]
 		started: Option<u64>,
-		/// What the other threads had run as the current call started.
-		#[cfg(windows)]
-		since: Option<crate::Activity>,
 		#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 		usage: Option<(crate::rusage::Usage, crate::rusage::Usage)>,
 		/// Why a call could not be watched.
@@ -1037,14 +1010,9 @@ pub mod __private {
 			let watch = watched.then(|| {
 				RefCell::new(Watching {
 					threaded: false,
-					#[cfg(not(windows))]
 					checked: false,
-					#[cfg(not(windows))]
 					last_started: None,
-					#[cfg(not(windows))]
 					started: None,
-					#[cfg(windows)]
-					since: None,
 					#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 					usage: record_usage.then(Default::default),
 					error: None,
@@ -1054,9 +1022,9 @@ pub mod __private {
 				name,
 				counters,
 				heap: None,
-				#[cfg(any(unix, windows))]
+				#[cfg(unix)]
 				setup: std::cell::Cell::new(None),
-				#[cfg(any(unix, windows))]
+				#[cfg(unix)]
 				setup_started: std::cell::Cell::new(None),
 				boxed: std::cell::Cell::new(0),
 				watch,
@@ -1067,7 +1035,7 @@ pub mod __private {
 		/// steps, and uncounted call leave, when the interposer counts: every thread's, so another
 		/// one there already, or started before the call, makes it a sample.
 		pub(crate) fn open_setup(&self) {
-			#[cfg(any(unix, windows))]
+			#[cfg(unix)]
 			if let Some(heap) = &self.heap {
 				if let Some(watch) = &self.watch {
 					watch.borrow_mut().look();
@@ -1084,25 +1052,18 @@ pub mod __private {
 			if let Some(watch) = &self.watch {
 				let mut watch = watch.borrow_mut();
 				watch.before();
-				// The interposer counts every thread's allocations, so on Windows, where the check
-				// above sees only threads that ran and told the harness so, a heap pass also looks
-				// for one there at all.
-				#[cfg(windows)]
-				if self.heap.is_some() {
-					watch.look();
-				}
 			}
 			// After the meter's own look at the process's threads, which is no read of the call's.
 			crate::measuring(true);
 			crate::valgrind::request(crate::valgrind::ZERO_STATS, 0);
 			crate::valgrind::request(crate::valgrind::START_INSTRUMENTATION, 0);
-			#[cfg(any(target_os = "linux", windows))]
+			#[cfg(target_os = "linux")]
 			if let Some(counters) = &self.counters {
 				counters.start();
 			}
 			// Last, so nothing the meter does itself, such as listing the process's threads,
 			// counts as the call's.
-			#[cfg(any(unix, windows))]
+			#[cfg(unix)]
 			if let Some(heap) = &self.heap {
 				if self.setup.get().is_none() {
 					self.setup.set(Some(heap.retained() - self.boxed.get()));
@@ -1120,11 +1081,11 @@ pub mod __private {
 		/// Stops counting and dumps the count under the case's name.
 		#[inline(always)]
 		pub fn stop(&self) {
-			#[cfg(any(unix, windows))]
+			#[cfg(unix)]
 			if let Some(heap) = &self.heap {
 				heap.stop();
 			}
-			#[cfg(any(target_os = "linux", windows))]
+			#[cfg(target_os = "linux")]
 			if let Some(counters) = &self.counters {
 				counters.stop();
 			}
@@ -1134,10 +1095,6 @@ pub mod __private {
 			if let Some(watch) = &self.watch {
 				let mut watch = watch.borrow_mut();
 				watch.after();
-				#[cfg(windows)]
-				if self.heap.is_some() {
-					watch.look();
-				}
 			}
 			crate::recorded::close();
 		}
@@ -1166,11 +1123,7 @@ pub mod __private {
 				});
 			};
 			let mut watch = watch.into_inner();
-			// On Windows, a thread there at the end ran inside no call, so only a heap pass, whose
-			// interposer would count its allocations, looks for one.
-			if cfg!(not(windows)) || self.heap.is_some() {
-				watch.look();
-			}
+			watch.look();
 			if let Some(err) = watch.error {
 				return Err(err);
 			}
@@ -1187,12 +1140,9 @@ pub mod __private {
 				.filter(|counters| counters.every_thread() || !watch.threaded)
 				.map(|counters| counters.read())
 				.transpose()?;
-			// swole's session sees every thread, so it says which ran beside a call.
-			#[cfg(windows)]
-			let counted = self.counters.map(crate::Counters::read).transpose()?;
-			#[cfg(not(any(target_os = "linux", windows)))]
+			#[cfg(not(target_os = "linux"))]
 			let counted = self.counters.map(|counters| match counters {});
-			#[cfg(any(unix, windows))]
+			#[cfg(unix)]
 			let allocs = self
 				.heap
 				.map(|heap| {
@@ -1200,7 +1150,7 @@ pub mod __private {
 					Ok::<_, &str>(heap.read(setup))
 				})
 				.transpose()?;
-			#[cfg(not(any(unix, windows)))]
+			#[cfg(not(unix))]
 			let allocs = self.heap.map(|heap| match heap {});
 			Ok(Watched {
 				threaded: Some(watch.threaded),
@@ -1214,7 +1164,6 @@ pub mod __private {
 	impl Watching {
 		/// Checks `/proc/self/task` once initially, and again only when no preload is active or
 		/// when `swole_threads_started()` changed since the last scan.
-		#[cfg(not(windows))]
 		#[inline(always)]
 		fn check_threads(&mut self) -> Option<u64> {
 			let now = crate::started();
@@ -1228,14 +1177,7 @@ pub mod __private {
 
 		/// Before a counted call: whether another thread is there already, and what was used so far.
 		fn before(&mut self) {
-			#[cfg(not(windows))]
-			{
-				self.started = self.check_threads();
-			}
-			#[cfg(windows)]
-			{
-				self.since = self.activity();
-			}
+			self.started = self.check_threads();
 			#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 			if let Some((start, _)) = &mut self.usage {
 				*start = crate::rusage::Usage::now();
@@ -1248,70 +1190,22 @@ pub mod __private {
 			if let Some((start, used)) = &mut self.usage {
 				crate::rusage::Usage::now().add_since(*start, used);
 			}
-			#[cfg(not(windows))]
 			if self.check_threads() != self.started {
 				self.threaded = true;
 			}
-			#[cfg(windows)]
-			{
-				let before = self.since.take();
-				self.ran(before);
-			}
 		}
 
-		#[cfg(not(windows))]
 		#[inline(always)]
 		fn begin_uncounted(&mut self) -> Option<u64> {
 			self.check_threads()
 		}
 
-		#[cfg(not(windows))]
 		#[inline(always)]
 		fn end_uncounted(&mut self, before: Option<u64>) {
 			let now = crate::started();
 			if now != before {
 				self.threaded = true;
 				self.last_started = now;
-			}
-		}
-
-		/// As elsewhere, an uncounted call checks only whether a thread started or ended, with no
-		/// look at the threads: a worker that runs in it runs in the counted calls too.
-		#[cfg(windows)]
-		#[inline(always)]
-		fn begin_uncounted(&mut self) -> u64 {
-			crate::windows::lifetimes()
-		}
-
-		#[cfg(windows)]
-		#[inline(always)]
-		fn end_uncounted(&mut self, before: u64) {
-			if crate::windows::lifetimes() != before {
-				self.threaded = true;
-			}
-		}
-
-		/// What the other threads have run, as a call starts.
-		#[cfg(windows)]
-		fn activity(&mut self) -> Option<crate::Activity> {
-			crate::Activity::now()
-				.map_err(|err| {
-					self.error.get_or_insert(err);
-				})
-				.ok()
-		}
-
-		/// Notes whether another thread ran since `before`, as a call ends.
-		#[cfg(windows)]
-		fn ran(&mut self, before: Option<crate::Activity>) {
-			let Some(before) = before else {
-				return;
-			};
-			match crate::Activity::now() {
-				Ok(now) => self.threaded |= now.ran_since(&before),
-				Err(err) => {
-					self.error.get_or_insert(err);
-				}
 			}
 		}
 

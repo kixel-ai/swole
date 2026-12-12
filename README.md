@@ -106,13 +106,15 @@ swole sim main      # once main has them: each one's change from main
 |---|---|---|
 | `swole quick [<base>]` | native instruction counts, judged against learned noise floors | Linux with perf counters |
 | `swole sim [<base>]` | exact Valgrind instruction and simulated cycle counts, for merge gates | x86_64 Linux |
-| `swole bench [<base>]` | paired wall-clock timing with every hardware counter, for releases | Linux, macOS, Windows |
+| `swole bench [<base>]` | paired wall-clock timing with every hardware counter the host allows (none on Windows), for releases | Linux, macOS, Windows |
 | `swole inspect <bench> [<base>]` | hot functions, source lines, and annotated disassembly | x86_64 Linux |
 | `swole inspect --native <bench>` | the same from Intel PEBS or AMD IBS samples on real hardware, for code Valgrind cannot run, such as AVX-512 | x86_64 Linux, `perf_event_paranoid` ≤ 0 or `CAP_PERFMON` |
-| `swole doctor` | what this host lets swole measure, and how to grant the rest | anywhere |
+| `swole test` | the workspace's tests in parallel, sandboxed batches on a deterministic clock, caching passes | Linux, macOS |
+| `swole check` | builds and lints the tests as `swole test` does, running none | Linux, macOS, Windows |
+| `swole doctor` | what this host lets swole measure and test, and how to grant the rest | anywhere |
 
-`quick`, `sim`, and `bench` also count heap allocations and write `--report` JSON and `--out`
-metrics (with a base, `bench` alone takes `--out`).
+`quick`, `sim`, and `bench` also count heap allocations (where swole has an interposer: not on Windows or aarch64 Linux) and write
+`--report` JSON and `--out` metrics (with a base, `bench` alone takes `--out`).
 
 ## Compared
 

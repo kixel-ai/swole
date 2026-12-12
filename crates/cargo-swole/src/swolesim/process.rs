@@ -25,6 +25,8 @@ pub struct Launch {
 	pub aliases: Option<PathBuf>,
 	/// The pinned CPU's description, which the fingerprint holds.
 	pub cpu: String,
+	/// Whether to attribute costs to individual instructions.
+	pub detail: bool,
 	/// How many images the process ran before this one.
 	pub image: u32,
 	pub pid: u64,
@@ -41,11 +43,12 @@ pub struct Launch {
 
 impl Launch {
 	/// The runner's launch of a guest.
-	pub fn new(reports: Option<PathBuf>, aliases: Option<PathBuf>, cpu: String) -> Self {
+	pub fn new(reports: Option<PathBuf>, aliases: Option<PathBuf>, cpu: String, detail: bool) -> Self {
 		Self {
 			reports,
 			aliases,
 			cpu,
+			detail,
 			image: 0,
 			pid: PID,
 			parent: PID - 1,

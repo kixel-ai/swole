@@ -15,12 +15,12 @@ pub const USAGE: &str = "\
 usage: swole doctor [--json]
 
 Reports every optional capability this host gives swole, read with the probes the runs use and
-changing nothing: perf counters and their tier, inspect --native's sampling, the cpufreq
-governor, Valgrind and the CPU features it hides, objdump, the stack limit, an executable /tmp,
-and swole test's sandbox and io_uring. Each check is available, denied (a permission or setting
-grants it), unsupported (the hardware, kernel, or a missing tool lacks it), or indeterminate (a
-probe it needs could not run), and each that is not available says what it would unlock and the
-commands that grant it. Exits 0 whatever is missing, and fails only when a probe itself errs.
+changing nothing: perf counters and their tier, inspect --native's sampling, Valgrind and the CPU
+features it hides, objdump, the stack limit, an executable /tmp, and swole test's sandbox and
+io_uring. Each check is available, denied (a permission or setting grants it), unsupported (the
+hardware, kernel, or a missing tool lacks it), or indeterminate (a probe it needs could not run),
+and each that is not available says what it would unlock and the commands that grant it. Exits 0
+whatever is missing, and fails only when a probe itself errs.
 
 options:
   --json  print the checks as JSON, as a run's --report holds them under `capabilities`";
@@ -105,7 +105,7 @@ impl Check {
 #[derive(Clone, Debug)]
 pub struct Executable {
 	pub path: PathBuf,
-	/// Whether it holds `CAP_PERFMON` or `CAP_SYS_ADMIN`, or on Windows, runs elevated.
+	/// Whether it holds `CAP_PERFMON` or `CAP_SYS_ADMIN`.
 	pub perfmon: bool,
 	/// The executable to grant `CAP_PERFMON`: this one, or for `cargo-swole` the `swole` beside it.
 	grant: PathBuf,
@@ -162,13 +162,7 @@ impl Executable {
 	}
 
 	fn json(&self) -> Value {
-		// Windows has no capability to hold, only elevation, which the ETW session needs: it reports
-		// `elevated` beside a `cap_perfmon` it never holds, so schema version 1's key stays.
-		let mut value = if cfg!(windows) {
-			json!({ "path": self.path, "cap_perfmon": false, "elevated": self.perfmon })
-		} else {
-			json!({ "path": self.path, "cap_perfmon": self.perfmon })
-		};
+		let mut value = json!({ "path": self.path, "cap_perfmon": self.perfmon });
 		if let Some(note) = &self.note {
 			value["note"] = note.clone().into();
 		}
@@ -189,7 +183,6 @@ pub fn doctor(args: &[String]) -> Result<(), String> {
 	let mut checks = vec![quick_counters(&quick, &exe)];
 	checks.extend(bench_counters(&bench, &exe));
 	checks.push(sampling(&bench, &exe, crate::inspect::native::probe()));
-	checks.push(governor(&bench));
 	checks.extend(valgrind());
 	checks.push(stack());
 	checks.push(tmp());
@@ -214,20 +207,10 @@ pub fn counted(counter: &crate::Counter) -> Result<Vec<Check>, String> {
 	})
 }
 
-/// The checks of a `bench` run, from what it probed: its counters, and the governor of the core it
-/// leased, or none.
-pub fn timed(
-	host: &perf::Host,
-	#[cfg_attr(not(target_os = "linux"), expect(unused_variables, reason = "no core to lease"))] reservation: Option<
-		&crate::cores::Reservation,
-	>,
-) -> Result<Vec<Check>, String> {
+/// The checks of a `bench` run, from what it probed: its counters.
+pub fn timed(host: &perf::Host) -> Result<Vec<Check>, String> {
 	let exe = Executable::current(host.perfmon)?;
-	let mut checks = bench_counters(host, &exe).to_vec();
-	#[cfg(target_os = "linux")]
-	checks.push(reservation.map_or_else(ungoverned, |reservation| cpufreq(reservation.cpufreq())));
-	#[cfg(not(target_os = "linux"))]
-	checks.push(ungoverned());
+	let checks = bench_counters(host, &exe).to_vec();
 	Ok(checks)
 }
 
@@ -282,8 +265,7 @@ pub fn document(exe: Option<&Executable>, checks: &[Check]) -> Value {
 fn text(exe: &Executable, checks: &[Check]) -> String {
 	let mut out = String::new();
 	let perfmon = if exe.perfmon { "yes" } else { "no" };
-	let held = if cfg!(windows) { "elevated" } else { "CAP_PERFMON" };
-	writeln!(out, "executable: {} ({held}: {perfmon})", exe.path.display()).expect("a String takes every write");
+	writeln!(out, "executable: {} (CAP_PERFMON: {perfmon})", exe.path.display()).expect("a String takes every write");
 	if let Some(note) = &exe.note {
 		writeln!(out, "note: {note}").expect("a String takes every write");
 	}
@@ -309,9 +291,6 @@ fn text(exe: &Executable, checks: &[Check]) -> String {
 	writeln!(out, "{degraded} of {} checks not available", checks.len()).expect("a String takes every write");
 	out
 }
-
-/// What grants Windows' counters, whose ETW session only an elevated process may start.
-const ELEVATE: &str = "run swole from an elevated terminal (Run as administrator)";
 
 /// `kernel.perf_event_paranoid` lowered to `level`.
 fn paranoid(level: i32) -> String {
@@ -370,12 +349,6 @@ fn bench_counters(host: &perf::Host, exe: &Executable) -> [Check; 2] {
 	);
 	let perf = match &host.perf {
 		Ok(perf) => perf,
-		// Windows counts through an ETW session only an elevated swole may start.
-		Err(why) if cfg!(windows) && !host.perfmon => {
-			let why = format!("no perf counters, since {why}");
-			let elevate = |check: Check| check.found(State::Denied, why.clone()).fix(vec![ELEVATE.to_owned()]);
-			return [elevate(counters), elevate(kernel)];
-		}
 		Err(why) => {
 			let why = format!("no perf counters, since {why}");
 			return [
@@ -430,77 +403,11 @@ fn sampling(host: &perf::Host, exe: &Executable, found: Result<perf::Sampler, pe
 	}
 }
 
-/// The effective group, which the remediations grant cpufreq to.
+/// The effective group, which io_uring's group gate compares.
 #[cfg(target_os = "linux")]
 fn gid() -> u32 {
 	// SAFETY: getegid only reads the process's credentials.
 	unsafe { libc::getegid() }
-}
-
-const GOVERNOR: &str = "cpufreq_governor";
-const GOVERNOR_UNLOCKS: &str = "bench times under the performance governor, steadier than the host's own";
-
-/// Whether `bench` may set the `performance` governor on the core it leases first, read as a
-/// lease reads it.
-#[cfg(target_os = "linux")]
-fn governor(host: &perf::Host) -> Check {
-	let pmu = host.perf.as_ref().ok().map(|perf| &perf.pmu);
-	match crate::cores::cpufreq(pmu) {
-		Ok(found) => cpufreq(&found),
-		Err(why) => Check::new(GOVERNOR, &["bench"], GOVERNOR_UNLOCKS).found(State::Indeterminate, why),
-	}
-}
-
-#[cfg(not(target_os = "linux"))]
-fn governor(_: &perf::Host) -> Check {
-	ungoverned()
-}
-
-/// The governor where swole sets none.
-fn ungoverned() -> Check {
-	Check::new(GOVERNOR, &["bench"], GOVERNOR_UNLOCKS).found(State::Unsupported, "swole sets a governor on Linux alone")
-}
-
-/// The governor check of what a lease found of its core.
-#[cfg(target_os = "linux")]
-fn cpufreq(found: &crate::cores::Cpufreq) -> Check {
-	use crate::cores::Cpufreq;
-	let check = Check::new(GOVERNOR, &["bench"], GOVERNOR_UNLOCKS);
-	match found {
-		Cpufreq::Writable => check.found(State::Available, "swole may set the performance governor"),
-		Cpufreq::Absent => check.found(State::Unsupported, "the CPU swole times on has no cpufreq policy"),
-		Cpufreq::Shared(other) => check.found(
-			State::Unsupported,
-			format!("the core's cpufreq policy also sets CPU {other}, which another run may time on"),
-		),
-		Cpufreq::NoPerformance(policy) => check.found(
-			State::Unsupported,
-			format!("{}'s driver offers no performance governor", policy.display()),
-		),
-		Cpufreq::Denied(path) => {
-			// Each file the driver has: a governor, and on some drivers an energy preference.
-			let names: Vec<&str> = ["scaling_governor", "energy_performance_preference"]
-				.into_iter()
-				.filter(|name| path.with_file_name(name).exists())
-				.collect();
-			let mut fix = Vec::new();
-			for name in &names {
-				let files = format!("/sys/devices/system/cpu/cpufreq/policy*/{name}");
-				fix.push(format!("sudo chgrp {} {files}; sudo chmod g+w {files}", gid()));
-			}
-			let rules: Vec<String> = names
-				.iter()
-				.map(|name| format!("z /sys/devices/system/cpu/cpufreq/policy*/{name} 0664 root {} -", gid()))
-				.collect();
-			fix.push(format!(
-				"at boot, in /etc/tmpfiles.d/swole-cpufreq.conf, a line each: {}",
-				rules.join(" | ")
-			));
-			check
-				.found(State::Denied, format!("swole may not write {}", path.display()))
-				.fix(fix)
-		}
-	}
 }
 
 /// Valgrind, which `sim` and `inspect` count under, and the CPU features it hides.
@@ -754,8 +661,6 @@ mod tests {
 		}
 	}
 
-	// `perf_event_paranoid` and `CAP_PERFMON` are Linux's; Windows' counters take elevation.
-	#[cfg(not(windows))]
 	#[test]
 	fn a_paranoid_kernel_denies_every_counter_and_says_how_to_grant_each() {
 		let host3 = host(Some(3), false, "above 2");
@@ -814,31 +719,6 @@ mod tests {
 		}
 	}
 
-	#[cfg(windows)]
-	#[test]
-	fn an_unelevated_windows_terminal_is_denied_counters_and_told_to_elevate() {
-		let swole = exe("swole.exe");
-		let unelevated = host(None, false, "not elevated");
-		let [counted, kernel] = bench_counters(&unelevated, &swole);
-		let sampled = sampling(
-			&unelevated,
-			&swole,
-			Err(perf::Unsampled::Unsupported("sampling is Linux's".to_owned())),
-		);
-		for check in [&counted, &kernel] {
-			assert_eq!(check.state, State::Denied, "{check:?}");
-			assert_eq!(check.fix, [ELEVATE], "{check:?}");
-		}
-		assert_eq!(sampled.state, State::Unsupported, "{sampled:?}");
-		assert!(hint(&[counted, kernel, sampled]).is_some());
-		// Elevated, a refused probe is the host's, which no elevation grants.
-		for check in bench_counters(&host(None, true, "no PMU"), &swole) {
-			assert_eq!(check.state, State::Unsupported, "{check:?}");
-		}
-		assert_eq!(swole.json()["elevated"], false);
-		assert_eq!(swole.json()["cap_perfmon"], false);
-	}
-
 	#[test]
 	fn cargo_swole_is_told_to_grant_and_run_swole() {
 		let mut cargo = exe("/usr/bin/cargo-swole");
@@ -847,29 +727,6 @@ mod tests {
 			cargo.grant(),
 			["sudo setcap cap_perfmon=ep /usr/bin/swole, then run `swole`, not `cargo swole`"]
 		);
-	}
-
-	#[cfg(target_os = "linux")]
-	#[test]
-	fn the_cpufreq_fix_names_only_the_files_the_driver_has() {
-		let dir = std::env::temp_dir().join(format!("swole-doctor-{}", std::process::id()));
-		let _ = std::fs::remove_dir_all(&dir);
-		std::fs::create_dir_all(&dir).unwrap();
-		std::fs::write(dir.join("scaling_governor"), "powersave\n").unwrap();
-		let check = cpufreq(&crate::cores::Cpufreq::Denied(dir.join("scaling_governor")));
-		assert_eq!(check.state, State::Denied);
-		assert!(
-			check
-				.fix
-				.iter()
-				.all(|fix| !fix.contains("energy_performance_preference")),
-			"{check:?}"
-		);
-		assert!(!check.fix.iter().any(|fix| fix.contains("&&")), "{check:?}");
-		std::fs::write(dir.join("energy_performance_preference"), "balance\n").unwrap();
-		let check = cpufreq(&crate::cores::Cpufreq::Denied(dir.join("scaling_governor")));
-		assert!(check.fix[1].contains("energy_performance_preference"), "{check:?}");
-		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]
@@ -894,7 +751,7 @@ mod tests {
 		let checks = [available, hidden("Valgrind", &["sha"])];
 		// Nothing a host grants changes what Valgrind hides, so no hint.
 		assert_eq!(hint(&checks), None);
-		// Denied, by `perf_event_paranoid` on Linux, or on Windows for want of elevation.
+		// Denied by `perf_event_paranoid`.
 		let [counted, ..] = bench_counters(&host(Some(3), false, "above 2"), &exe("/usr/bin/swole"));
 		let hint = hint(&[checks[1].clone(), counted]).unwrap();
 		assert!(hint.starts_with("hint: "), "{hint}");
@@ -908,11 +765,7 @@ mod tests {
 		let exe = exe("/usr/bin/swole");
 		assert_eq!(
 			super::document(Some(&exe), &checks)["executable"],
-			if cfg!(windows) {
-				json!({ "path": "/usr/bin/swole", "cap_perfmon": false, "elevated": false })
-			} else {
-				json!({ "path": "/usr/bin/swole", "cap_perfmon": false })
-			}
+			json!({ "path": "/usr/bin/swole", "cap_perfmon": false })
 		);
 	}
 }
