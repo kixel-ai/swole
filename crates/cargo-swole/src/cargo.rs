@@ -706,7 +706,8 @@ const PROBE: &str = r#"fn main() {
 /// the build's `--config`s and `--target`s and its environment, and reads what Cargo hands the
 /// crate's build script, once per target. Cargo resolves its own configuration (the files, their
 /// includes, the environment's keys, each `--config`, `cfg()` keys, `build.target`) so swole
-/// never models it. The crate has no dependencies, so it needs no network, and is built in a
+/// never models it. The crate has no dependencies, so it needs no network beyond the Git `[patch]`
+/// entries `dir`'s configuration names, which an offline build keeps it from, and is built in a
 /// directory of its own, so the script always runs; and each run's own `SWOLE_PROBE` value, which
 /// the script reads back, tells a dump of this run from one a cache of Cargo's (a configured
 /// `build.build-dir`, mbx) kept from another.
@@ -745,7 +746,6 @@ fn probe_with_env(
 		.arg("--target-dir")
 		.arg(root.join("target"));
 	let mut rest = args.iter();
-	let mut offline = false;
 	while let Some(arg) = rest.next() {
 		if arg == "--" {
 			break;
@@ -756,8 +756,6 @@ fn probe_with_env(
 			cargo.arg(arg).args(rest.next());
 		} else if arg.starts_with("--config=") || arg.starts_with("--target=") {
 			cargo.arg(arg);
-		} else if arg == "--offline" || arg == "--frozen" {
-			offline = true;
 		}
 	}
 	// The configuration still reads from `dir`, whose Git `[patch]` entries Cargo fetches even for
@@ -765,7 +763,7 @@ fn probe_with_env(
 	// from it. `--frozen` and `--locked` are not forwarded: the probe's crate has no `Cargo.lock`
 	// for them to check, and Cargo refuses to create one under either, while the build itself
 	// still enforces them.
-	if offline {
+	if reach(args).iter().any(|flag| *flag != "--locked") {
 		cargo.arg("--offline");
 	}
 	let out = cargo
@@ -3326,6 +3324,8 @@ mod tests {
 		assert_eq!(found[0].flags, ["--cfg=m_build"]);
 	}
 
+	// A Git URL in TOML, for a path Windows spells with backslashes, is more than this test needs.
+	#[cfg(unix)]
 	#[test]
 	fn probes_offline_when_the_build_is_offline_or_frozen() {
 		let fixture = Fixture::new(&[(
