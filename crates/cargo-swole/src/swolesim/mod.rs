@@ -26,8 +26,6 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const WORKER: &str = "__swolesim";
 pub(crate) const BACKEND: &str = "SwoleSim v1";
-/// Shared result-cache version, bumped when replay records change without moving counts.
-pub(crate) const CACHE: &str = "SwoleSim cache v3";
 pub(crate) const EVENTS: &str = "block cache fetch, 32 KiB 8-way I1/D1, 8 MiB 16-way LL, 64-byte lines, gshare and \
 	 512-entry BTB, per-iteration REP and per-lane gather v2";
 pub(crate) const POLICY: &str = "host CPUID with pinned topology and random features, AVX-512, AVX10, AMX and APX \
@@ -288,11 +286,9 @@ struct Request {
 struct Report {
 	dumps: Vec<Dump>,
 	trace: String,
-	evidence: String,
 	libraries: std::collections::BTreeMap<PathBuf, String>,
 	enumerated: bool,
 	metadata: BTreeSet<String>,
-	cache_partial: bool,
 	allocator_reaches: Option<bool>,
 	libc: String,
 }
@@ -592,28 +588,22 @@ pub(crate) fn measure(
 	};
 	let libc = measured_libc(&images).map_err(|e| format!("{label}: {e}"))?;
 	let mut measured = Vec::new();
-	let processes = images.len();
 	for image in images {
 		let Report {
 			dumps,
 			trace,
-			evidence,
 			libraries,
 			enumerated,
 			metadata,
-			cache_partial,
 			allocator_reaches,
 			libc: _,
 		} = image;
 		let mut one = crate::inputs::Trace {
-			processes: 1,
 			libraries,
 			metadata,
-			cache_partial,
 			..Default::default()
 		};
-		one.parse(&trace, Some(&evidence))?;
-		inputs.cache_partial |= one.cache_partial;
+		one.parse(&trace)?;
 		if enumerated {
 			// The ordered set of names and values can affect an array scan even when it
 			// only tests pointers. Use the command before its temporary path aliases.
@@ -735,7 +725,6 @@ pub(crate) fn measure(
 	if let Some(name) = recorded.keys().next() {
 		return Err(format!("{label} recorded counts for unmeasured {name}"));
 	}
-	inputs.processes = processes;
 	inputs.metadata.insert(layout);
 	inputs.linked_library_path(launch.library_path_read().as_ref());
 	for (found, ..) in &mut measured {

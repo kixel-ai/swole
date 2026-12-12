@@ -33,7 +33,6 @@ pub struct Observations {
 	pub libc: Option<String>,
 	pub enumerated: bool,
 	pub metadata: BTreeSet<String>,
-	pub cache_partial: bool,
 	aliases: Option<PathBuf>,
 	launch: Vec<(Vec<u8>, String)>,
 	environ: std::ops::Range<u64>,
@@ -42,7 +41,6 @@ pub struct Observations {
 	pub lookup: Option<Lookup>,
 	lines: Vec<String>,
 	seen: BTreeSet<String>,
-	evidence: BTreeSet<String>,
 }
 
 fn field(bytes: &[u8]) -> String {
@@ -90,7 +88,7 @@ impl Observations {
 			..Self::default()
 		};
 		// Resolver choices are observed at the actual paths they visit. The library path
-		// contains per-launch aliases, which the runner binds separately on cache lookup.
+		// contains per-launch aliases, which the runner labels by their series value.
 		for (name, hash) in observed.launch.clone() {
 			if name != b"LD_LIBRARY_PATH" && super::loader_variable(&name) {
 				observed.env(false, EnvCall::Getenv, &name, Some(&hash));
@@ -99,7 +97,7 @@ impl Observations {
 		observed
 	}
 
-	/// Keeps the requested path so replay can verify its current resolution.
+	/// The path as requested, so a link setup reached is named, not only its target.
 	pub fn path(&self, dir: i32, name: &[u8]) -> PathBuf {
 		let name = Path::new(std::ffi::OsStr::from_bytes(name));
 		let base = if name.is_absolute() {
@@ -135,7 +133,7 @@ impl Observations {
 	pub fn library(&mut self, name: &Path, descriptor: &Path) {
 		let mut file = std::fs::File::open(descriptor)
 			.unwrap_or_else(|e| panic!("cannot identify loaded object {}: {e}", name.display()));
-		let digest = crate::reuse::hash_contents(&mut file)
+		let digest = crate::inputs::hash_contents(&mut file)
 			.unwrap_or_else(|e| panic!("cannot hash loaded object {}: {e}", name.display()));
 		if let Some(previous) = self.libraries.insert(name.to_owned(), digest.clone()) {
 			assert_eq!(
@@ -182,11 +180,10 @@ impl Observations {
 		}
 	}
 
-	fn record(&mut self, line: String) -> String {
+	fn record(&mut self, line: String) {
 		if self.seen.insert(line.clone()) {
-			self.lines.push(line.clone());
+			self.lines.push(line);
 		}
-		line
 	}
 
 	fn env(&mut self, measured: bool, call: EnvCall, name: &[u8], hash: Option<&str>) {
@@ -333,7 +330,7 @@ impl Observations {
 	}
 
 	/// Records the result and rejects a host input taken during a measured call.
-	pub fn file(&mut self, measured: bool, call: &str, result: i64, flags: i32, path: &Path, detail: &[u8]) -> String {
+	pub fn file(&mut self, measured: bool, call: &str, result: i64, flags: i32, path: &Path, detail: &[u8]) {
 		assert!(!measured, "its measured call called {call} on {}", path.display());
 		self.record(format!(
 			"setup {call} {} {flags} {} {}",
@@ -363,51 +360,15 @@ impl Observations {
 			Ok(_) => "path".to_owned(),
 			Err(_) => "unknown".to_owned(),
 		};
-		let line = self.record(format!(
+		self.record(format!(
 			"setup {call} 0 {flags} {}  {} {stamp}",
 			field(path.as_os_str().as_bytes()),
 			field(resolved.as_os_str().as_bytes()),
 		));
-		self.descriptor(line, result as i32, &resolved);
-	}
-
-	pub fn descriptor(&mut self, line: String, fd: i32, path: &Path) {
-		let mut st = std::mem::MaybeUninit::<libc::statx>::zeroed();
-		// SAFETY: statx writes to st, and the empty name selects the fd.
-		let ret = unsafe {
-			libc::syscall(
-				libc::SYS_statx,
-				fd,
-				c"".as_ptr(),
-				libc::AT_EMPTY_PATH,
-				libc::STATX_INO | libc::STATX_MNT_ID_UNIQUE,
-				st.as_mut_ptr(),
-			)
-		};
-		if ret == 0 {
-			// SAFETY: statx succeeded and the remaining fields were zeroed.
-			let st = unsafe { st.assume_init() };
-			if st.stx_mask & (libc::STATX_INO | libc::STATX_MNT_ID_UNIQUE)
-				!= libc::STATX_INO | libc::STATX_MNT_ID_UNIQUE
-			{
-				return;
-			}
-			let dev = u64::from(st.stx_dev_major) | (u64::from(st.stx_dev_minor) << 32);
-			self.evidence.insert(format!(
-				"{line}\td {:x} {dev:x} {:x} {}",
-				st.stx_ino,
-				st.stx_mnt_id,
-				field(path.as_os_str().as_bytes()),
-			));
-		}
-	}
-
-	pub fn stat(&mut self, line: String, snapshot: &[u8]) {
-		self.evidence.insert(format!("{line}\ts {}", field(snapshot)));
 	}
 
 	/// The dynamic loader uses stat for file identity and lookup. Other callers can
-	/// inspect every field, including volatile timestamps omitted by cache replay.
+	/// inspect every field, including volatile timestamps, so setup's view enters the series.
 	pub fn stat_value(&mut self, pc: u64, extended: bool, output: u64) {
 		if self.interpreter.contains(&pc) {
 			return;
@@ -424,24 +385,18 @@ impl Observations {
 				hash.update(std::slice::from_raw_parts(ptr.add(40), 80));
 			}
 		}
-		self.unreplayed(hash.finalize());
+		self.metadata(hash.finalize());
 	}
 
-	pub fn unreplayed(&mut self, digest: blake3::Hash) {
+	/// Host state setup saw that no path names, which enters the series by its digest.
+	pub fn metadata(&mut self, digest: blake3::Hash) {
 		self.metadata.insert(digest.to_hex().to_string());
-		self.cache_partial = true;
 	}
 
-	pub fn output(&self) -> (String, String) {
-		(
-			format!(
-				"window\n{}end\n",
-				self.lines.iter().map(|line| format!("{line}\n")).collect::<String>()
-			),
-			format!(
-				"{}end\n",
-				self.evidence.iter().map(|line| format!("{line}\n")).collect::<String>()
-			),
+	pub fn output(&self) -> String {
+		format!(
+			"window\n{}end\n",
+			self.lines.iter().map(|line| format!("{line}\n")).collect::<String>()
 		)
 	}
 }

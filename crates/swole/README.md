@@ -240,29 +240,19 @@ swole cannot see. It prints `swole timer own <name>` beside the count of a case 
 whose count spans the whole call, setup and teardown its own clock leaves out among it.
 
 With `SWOLE_COUNTERS` set to how many Linux perf counters swole opened on the process before it
-ran the target, as `<rdpmc>+<read>` for a pass without inheritance, it starts them all after the
-case's setup and reads the
-first `<rdpmc>` in user space with `rdpmc`, then reads those again after its call and stops them
-all, so a count `rdpmc` reads holds no system call. It reads each of the rest once with `read()`
-after the last call, which holds what it counted from each system call that started it to the one
-that stopped it, a little wider than the calls. swole passes
-its software counters, and every counter of a pass `rdpmc` cannot read, such as Intel's top-down
-metrics, as `read()`'s. It counts only under swole's preload, or its build that counts threads alone, whose thread count
-tells swole whether another thread, whose work the counters cannot see, ran beside a call. For
-such a case, which it reads no counters of, swole counts again with `SWOLE_INHERIT=1` beside
-`SWOLE_COUNTERS`: counters every thread inherits, which the kernel maps no page for. The harness
-uses the sum of both fields as the number of counters to read. It starts and stops them around
-each call with the same `prctl`s and reads each once after the last call with `read()`, every
-thread's count summed. Measured natively on Linux, it prints its `swole libc` line first. It
-then prints a `swole rusage` line of what the process used over the call and
-`swole counted <value>... <name>`, each counter's value in the order swole opened them, before
-`swole ran <name>`. The benchmark itself needs no privilege: swole opens the counters with its
-own. `swole bench` sets
-both `SWOLE_COUNTERS` and `SWOLE_ITERATIONS`: the harness first replays the uncounted calls `bench`
-warms it up with before timing, one call and then batches doubled from one up to that many, then
-calls it that many times, counting a deterministic stratified subset of up to 64 of those calls
-(while watching every call for worker threads), and prints `swole calls <n> <name>`, how many its
-counts cover, or a benchmark that times itself once, for that many iterations. See the
+ran the target, and `SWOLE_ITERATIONS` beside it, as `swole bench` sets both, the harness counts
+one case: it replays the uncounted calls `bench` warms it up with before timing, one call and then
+batches doubled from one up to that many, then times one sample of that many calls with the
+counters started and stopped by `prctl` inside its clock, around the whole sample or each call as
+the clock brackets them, or around the one call of a benchmark that times itself, for that many
+iterations. It reads each counter once with `read()` afterwards, failing on one the kernel
+multiplexed, and prints `swole counted <value>... <name>`, each counter's value in the order swole
+opened them, after its `swole libc` line and before `swole ran <name>`. It counts only under
+swole's preload, or its build that counts threads alone, whose thread count tells swole whether
+another thread, whose work the counters cannot see, ran beside the sample. For such a case, which
+it reads no counters of, swole counts again with `SWOLE_INHERIT=1` beside `SWOLE_COUNTERS`:
+counters every thread inherits, every thread's count summed by `read()`. The benchmark itself
+needs no privilege: swole opens the counters with its own. See the
 [reference](https://github.com/kixel-ai/swole/blob/main/docs/reference.md#bench).
 
 With `SWOLE_HEAP=1`, under the allocation interposer swole preloads (or on macOS, inserts), it
