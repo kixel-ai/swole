@@ -1,6 +1,5 @@
 //! swole end to end, under the Valgrind on PATH: this test binary is also the program it
-//! counts, before libtest starts, which brackets each benchmark with Callgrind's client requests
-//! as CodSpeed's instrument hooks do.
+//! counts, before libtest starts, which brackets each benchmark with Callgrind's client requests.
 
 // Valgrind, and the fingerprint, are x86_64 Linux's here.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -33,7 +32,7 @@ unsafe extern "C" {
 }
 
 /// The fixture: runs each benchmark `FIXTURE` names as a loop of its iterations, between
-/// the requests CodSpeed's hooks make. One whose name starts with `noisy` runs up to 2,000
+/// Callgrind's client requests. One whose name starts with `noisy` runs up to 2,000
 /// more, as many as std's random `HashMap` seed and the clock choose. One whose name starts
 /// with `abstimer` first arms a timer at an absolute time, repeating every 2^64 ns and more,
 /// which the kernel takes though the span overflows a count of nanoseconds. One whose name
@@ -5227,33 +5226,13 @@ fn swolesim_reports_a_bypassed_allocator() {
 }
 
 #[test]
-fn swolesim_identifies_libc_without_a_harness_record() {
-	let dir = scratch("swolesim-codspeed");
+fn swolesim_names_the_cpu_features_it_hides() {
+	let dir = scratch("swolesim-hidden");
 	package(&dir, "fixture", "main", &[]);
 	let repo = dir.join("fixture");
 	let manifest = repo.join("Cargo.toml");
 	let text = std::fs::read_to_string(&manifest).unwrap();
 	std::fs::write(manifest, text + "\n[workspace]\n").unwrap();
-	std::fs::write(repo.join("benches/callgrind.rs"), include_str!("common/callgrind.rs")).unwrap();
-	std::fs::write(
-		repo.join("benches/main.rs"),
-		r#"mod callgrind;
-use callgrind::*;
-
-fn main() {
-	if std::env::var_os("CODSPEED_ISOLATED_BENCHMARK").is_none() {
-		println!("Harness: codspeed-fixture v1.0.0\nChecked: benches/main.rs::fixture");
-		return;
-	}
-	request(ZERO_STATS, 0);
-	request(START_INSTRUMENTATION, 0);
-	std::hint::black_box(3);
-	request(STOP_INSTRUMENTATION, 0);
-	request(DUMP_STATS_AT, c"benches/main.rs::fixture".as_ptr() as u64);
-}
-"#,
-	)
-	.unwrap();
 	let report = dir.join("report.json");
 	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
 		.current_dir(&repo)
@@ -5267,7 +5246,7 @@ fn main() {
 		.unwrap();
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
-	assert!(report["benchmarks"]["benches/main.rs::fixture"]["head"]["instructions"].is_object());
+	assert!(report["benchmarks"]["benches/main.rs::spin"]["head"]["instructions"].is_object());
 	assert_eq!(report["skipped_by_valgrind"], serde_json::json!([]));
 	// SwoleSim names what its pinned CPUID hides: the random sources, and the ISA it can't translate.
 	let hidden: Vec<&str> = report["hidden_cpu_features"]

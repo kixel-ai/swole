@@ -14,7 +14,7 @@ fn reads() -> bool {
 	black_box(value).is_ok() && black_box(found).is_ok()
 }
 
-/// Counts without the harness's signal to the input tracer, as CodSpeed does.
+/// Counts without the harness's signal to the input tracer, as a program may.
 fn no_window() {
 	use callgrind::*;
 	request(ZERO_STATS, 0);

@@ -174,7 +174,7 @@ struct Side {
 	tree: Tree,
 	benchmark: Benchmark,
 	/// Whether another thread ran beside the benchmark, which Valgrind counts too, and whether its
-	/// harness says, as CodSpeed's does not.
+	/// harness says, as a program's need not.
 	threaded: bool,
 	watched: bool,
 	/// The unpinned reads and whether the preload saw a measured call.
@@ -1550,7 +1550,6 @@ mod tests {
 					label: name.to_owned(),
 					command: Command::new("true"),
 					expect: Some(name.to_owned()),
-					codspeed: false,
 					rustflags: Default::default(),
 					valgrind_only: false,
 					build: Default::default(),

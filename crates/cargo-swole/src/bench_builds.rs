@@ -137,7 +137,7 @@ impl Export {
 		if found.rustflags != build.flags {
 			return Err("rustflags changed while building the export".to_owned());
 		}
-		if found.listed.is_empty() || found.listed.iter().any(|target| !target.swole()) {
+		if found.listed.is_empty() {
 			return Err("--save-builds needs benchmark targets written with swole's harness".to_owned());
 		}
 		let mut build_env = BTreeMap::new();
@@ -340,7 +340,6 @@ pub(crate) fn load(path: &Path, base: &Checkout, args: &[String], host: &Native)
 		return Err("manifest lists no benchmark executables".to_owned());
 	}
 	let files = Scratch::create()?;
-	let root = cargo::codspeed_root(&build.workspace)?;
 	let mut names = BTreeSet::new();
 	let mut validated = Vec::new();
 	for (index, entry) in saved.executables.iter().enumerate() {
@@ -381,7 +380,7 @@ pub(crate) fn load(path: &Path, base: &Checkout, args: &[String], host: &Native)
 	}
 	let mut jobs = Vec::new();
 	for (entry, target, launch) in validated {
-		jobs.extend(Listed::saved(target, launch, &root, &entry.names)?.saved_jobs(&root, &build.flags));
+		jobs.extend(Listed::saved(target, launch, &entry.names)?.saved_jobs(&build.flags));
 	}
 	Ok(Loaded {
 		jobs,
