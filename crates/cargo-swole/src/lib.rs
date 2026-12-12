@@ -142,9 +142,8 @@ does, for the headline that rose most between them (or of the benchmarks --bench
 one cached worktree whose build products stay warm between steps, counting as sim unless --mode
 says quick. It assumes the history crosses from good to bad once.
 
-Benchmarks are the Cargo workspace's, written with swole's harness, or for sim, CodSpeed's
-compatibility crates, unless --program names them. list builds them and prints each one's
-name a line, as --benchmarks reads them. CodSpeed targets run their benchmarks to list them.
+Benchmarks are the Cargo workspace's, written with swole's harness, unless --program names
+them. list builds them and prints each one's name a line, as --benchmarks reads them.
 
 options:
   --benchmarks <file>  measure only the benchmarks it names, one a line; any it names that no
@@ -166,7 +165,8 @@ options:
                        of the PMU it counts on; bench runs one at a time)
   --build <command>    a shell command that builds the programs, run first (sim, with --program)
   --program <command>  a shell command that runs a program whose benchmarks run through
-                       swole or CodSpeed's instrument hooks; repeat for each (sim)";
+                       swole or bracket themselves with Callgrind's client requests; repeat
+                       for each (sim)";
 
 /// Runs swole's command line, as either of its binaries.
 pub fn main() -> ExitCode {
@@ -523,8 +523,6 @@ pub(crate) struct Job {
 	label: String,
 	command: Command,
 	expect: Option<String>,
-	/// Whether it runs a benchmark of CodSpeed's crates, which only Valgrind counts.
-	codspeed: bool,
 	/// Each variable its build read, as [`inputs::Units::env`] names it.
 	build: BTreeSet<String>,
 	/// Each directory whose paths belong to the checkout or the build, not the host.
@@ -549,9 +547,9 @@ impl Job {
 	}
 
 	/// Whether swole's harness runs it with `SWOLE_BENCH` naming its benchmark, which then says
-	/// whether another thread ran beside it: CodSpeed's crates and a program say nothing.
+	/// whether another thread ran beside it: a program says nothing.
 	pub(crate) fn watched(&self) -> bool {
-		self.expect.is_some() && !self.codspeed
+		self.expect.is_some()
 	}
 
 	/// A new command that launches the job as its own does, so a job can run more than once.
@@ -1603,7 +1601,6 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 				label: program.clone(),
 				command: shell(program, dir),
 				expect: None,
-				codspeed: false,
 				build: BTreeSet::new(),
 				owned: BTreeMap::new(),
 				scratch: BTreeSet::new(),
@@ -1612,12 +1609,6 @@ pub(crate) fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Resul
 			})
 			.collect()
 	};
-	if let (CounterKind::Perf { .. }, Some(job)) = (&counter.kind, jobs.iter().find(|job| job.codspeed)) {
-		return Err(format!(
-			"quick counts benchmarks of swole's harness, and {} is of CodSpeed's crates, which only sim counts",
-			job.label
-		));
-	}
 	Ok(Prepared {
 		dir: dir.clone(),
 		jobs,
@@ -1862,8 +1853,8 @@ fn measure_jobs_with(
 	}
 	// A job beside whose benchmarks other threads ran counts again, its samples' spread
 	// standing for what the scheduler moves: natively, with counters every thread inherits.
-	// Under Valgrind, so does one whose threads swole cannot see: CodSpeed's, and a program's,
-	// whose harness no `SWOLE_BENCH` watches.
+	// Under Valgrind, so does one whose threads swole cannot see: a program's, whose harness no
+	// `SWOLE_BENCH` watches.
 	// Each job repeated, with the names its first round measured.
 	let again: Vec<(&Job, Vec<&String>)> = jobs
 		.iter()
@@ -2737,7 +2728,7 @@ pub(crate) fn sim_cpu() -> Result<usize, String> {
 /// The sites a Valgrind run of `job` patches, each a file offset and the bytes written there, with
 /// [`patch::PATCHES`] set on `command` to name them to the preload: those of a harness benchmark,
 /// whose harness tells the preload which call it measures, so a site inside one fails the run.
-/// A program and CodSpeed's crates say no such thing, and run as they are built.
+/// A program says no such thing, and runs as it is built.
 pub(crate) fn patches(job: &Job, command: &mut Command) -> Result<Vec<(u64, Vec<u8>)>, String> {
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	if job.watched() {
@@ -2963,7 +2954,6 @@ mod tests {
 			label: "fixture".to_owned(),
 			command,
 			expect: Some("fixture".to_owned()),
-			codspeed: false,
 			build: Default::default(),
 			owned: Default::default(),
 			scratch: Default::default(),

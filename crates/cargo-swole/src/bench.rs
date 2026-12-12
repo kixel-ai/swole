@@ -212,17 +212,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 				checkout.short(),
 				checkout.dir.display()
 			);
-			let jobs = cargo::jobs(&checkout.dir, &cargo::Build { args: &cargo })?;
-			// A base from before a rewrite to swole has only CodSpeed's benchmarks,
-			// which a time leaves out, so every benchmark of the head times alone.
-			let (codspeed, jobs): (Vec<Job>, Vec<Job>) = jobs.into_iter().partition(|job| job.codspeed);
-			if !codspeed.is_empty() {
-				eprintln!(
-					"swole: the base's {} benchmark(s) of CodSpeed's crates time as none",
-					codspeed.len()
-				);
-			}
-			Some(by_name(jobs))
+			Some(by_name(cargo::jobs(&checkout.dir, &cargo::Build { args: &cargo })?))
 		}
 		Some((checkout, None)) => {
 			eprintln!(
@@ -243,13 +233,6 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			BTreeMap::new()
 		}
 	};
-	if let Some(job) = after.values().find(|job| job.codspeed) {
-		return Err(format!(
-			"{} is a benchmark of CodSpeed's crates, which only a count measures: write it with swole, \
-			 or leave its target out with cargo's --bench",
-			job.label
-		));
-	}
 	let empty = BTreeMap::new();
 	let base_jobs = before.as_ref().unwrap_or(&empty);
 	let names = select(
@@ -2990,7 +2973,6 @@ mod tests {
 			label: "bytes".to_owned(),
 			command,
 			expect: None,
-			codspeed: false,
 			build: Default::default(),
 			owned: Default::default(),
 			scratch: Default::default(),
