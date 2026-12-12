@@ -220,6 +220,23 @@ pub struct Sampling {
 	pub(crate) attr: Attr,
 }
 
+/// Why this host takes no precise samples.
+#[derive(Debug, PartialEq)]
+pub enum Unsampled {
+	/// A permission or setting the host can grant.
+	Denied(String),
+	/// The hardware, the kernel, or the platform lacks it.
+	Unsupported(String),
+}
+
+impl Unsampled {
+	pub fn why(self) -> String {
+		match self {
+			Self::Denied(why) | Self::Unsupported(why) => why,
+		}
+	}
+}
+
 /// The PMU backend for `cycles:pp`, and what each of its samples weighs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sampler {
@@ -280,42 +297,42 @@ impl Sampling {
 
 	/// The sampling, once it opened on `pmu`'s first CPU and mapped a ring buffer there.
 	#[cfg(target_os = "linux")]
-	fn check(self, pmu: &Pmu) -> Result<Self, String> {
+	fn check(self, pmu: &Pmu) -> Result<Self, Unsampled> {
 		let cpu = pmu.cpus[0] as i32;
 		let fd = self.open(cpu).map_err(|err| Self::refused(&err, &pmu.name))?;
 		// SAFETY: the kernel returned a new descriptor, which nothing else owns.
 		let fd = unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) };
-		crate::sampling::Ring::map(fd).map(drop)?;
+		crate::sampling::Ring::map(fd).map_err(Unsampled::Unsupported)?;
 		Ok(self)
 	}
 
 	/// The PMU `inspect --native` samples on, and the precise sampling it takes, probed alone: what
 	/// reads samples from ring buffers alone needs none of the counters `rdpmc` reads.
 	#[cfg(target_os = "linux")]
-	pub fn precise() -> Result<(Pmu, Self), String> {
-		let pmu = Pmu::find(false)?;
+	pub fn precise() -> Result<(Pmu, Self), Unsampled> {
+		let pmu = Pmu::find(false).map_err(Unsampled::Unsupported)?;
 		let sampling = Self::new(&pmu).check(&pmu)?;
 		Ok((pmu, sampling))
 	}
 
 	#[cfg(not(target_os = "linux"))]
-	pub fn precise() -> Result<(Pmu, Self), String> {
-		Err("sampling is Linux's".to_owned())
+	pub fn precise() -> Result<(Pmu, Self), Unsampled> {
+		Err(Unsampled::Unsupported("sampling is Linux's".to_owned()))
 	}
 
 	/// Why the PMU `pmu` refused to open the event with `err`.
 	#[cfg(target_os = "linux")]
-	fn refused(err: &std::io::Error, pmu: &str) -> String {
+	fn refused(err: &std::io::Error, pmu: &str) -> Unsampled {
 		match err.raw_os_error() {
-			Some(EACCES | EPERM) => format!(
+			Some(EACCES | EPERM) => Unsampled::Denied(format!(
 				"sampling {} needs kernel.perf_event_paranoid at most 0 or CAP_PERFMON, since it samples whole CPUs \
 				 ({err})",
 				Self::NAME
-			),
-			_ if unsupported(err) => {
-				format!("PMU {pmu} takes no precise samples, as a VM without AMD IBS or Intel PEBS does ({err})")
-			}
-			_ => format!("cannot sample {}: {err}", Self::NAME),
+			)),
+			_ if unsupported(err) => Unsampled::Unsupported(format!(
+				"PMU {pmu} takes no precise samples, as a VM without AMD IBS or Intel PEBS does ({err})"
+			)),
+			_ => Unsampled::Unsupported(format!("cannot sample {}: {err}", Self::NAME)),
 		}
 	}
 
@@ -2068,22 +2085,25 @@ mod tests {
 		let refused = |errno| Sampling::refused(&std::io::Error::from_raw_os_error(errno), "cpu_core");
 		// A host that lets a user sample only their own processes, and no CPU whole.
 		for errno in [EACCES, EPERM] {
+			let Unsampled::Denied(why) = refused(errno) else {
+				panic!("{:?}", refused(errno))
+			};
 			assert!(
-				refused(errno)
-					.starts_with("sampling cycles:pp needs kernel.perf_event_paranoid at most 0 or CAP_PERFMON"),
-				"{}",
-				refused(errno)
+				why.starts_with("sampling cycles:pp needs kernel.perf_event_paranoid at most 0 or CAP_PERFMON"),
+				"{why}"
 			);
 		}
 		// A PMU with no precise sampling, as a VM's, refuses it as an event it lacks.
 		for errno in [ENOENT, EOPNOTSUPP, EINVAL] {
-			assert!(
-				refused(errno).starts_with("PMU cpu_core takes no precise samples"),
-				"{}",
-				refused(errno)
-			);
+			let Unsampled::Unsupported(why) = refused(errno) else {
+				panic!("{:?}", refused(errno))
+			};
+			assert!(why.starts_with("PMU cpu_core takes no precise samples"), "{why}");
 		}
-		assert!(refused(16).starts_with("cannot sample cycles:pp: "), "{}", refused(16));
+		let Unsampled::Unsupported(why) = refused(16) else {
+			panic!("{:?}", refused(16))
+		};
+		assert!(why.starts_with("cannot sample cycles:pp: "), "{why}");
 	}
 
 	#[test]

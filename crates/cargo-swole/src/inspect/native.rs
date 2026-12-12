@@ -25,6 +25,12 @@ use crate::{Options, cargo, perf};
 /// The PMU of AMD's instruction-based sampling.
 const IBS: &str = "ibs_op";
 
+/// Whether this host lets `swole inspect --native` sample, and with what, as `swole doctor` reports it.
+pub(crate) fn probe() -> Result<Sampler, perf::Unsampled> {
+	supported(Path::new(perf::PMUS), vendor().as_deref()).map_err(perf::Unsampled::Unsupported)?;
+	perf::Sampling::precise().map(|(_, sampling)| sampling.sampler)
+}
+
 /// The function a sample in the kernel counts as.
 const KERNEL: &str = "[kernel]";
 
@@ -32,7 +38,7 @@ const KERNEL: &str = "[kernel]";
 pub(super) fn inspect(query: &str, options: &Options) -> Result<(), String> {
 	supported(Path::new(perf::PMUS), vendor().as_deref())?;
 	disassembler()?;
-	let (pmu, sampling) = precise(perf::Sampling::precise())?;
+	let (pmu, sampling) = precise(perf::Sampling::precise().map_err(perf::Unsampled::why))?;
 	eprintln!(
 		"swole: sampling with {} by {} on PMU {}{}, every {} cycles, or {} while the kernel throttles it",
 		perf::Sampling::NAME,
