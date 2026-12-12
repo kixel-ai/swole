@@ -10,7 +10,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::process::{Command, Output};
 
-mod common;
+use crate::common;
 use common::scratch;
 
 use serde_json::Value;

@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-mod common;
+use crate::common;
 use common::scratch;
 
 use serde_json::Value;
@@ -149,7 +149,7 @@ fn counts_a_library_loaded_later() {
 			"-o",
 		])
 		.arg(&library)
-		.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/windows/late.rs.in"))
+		.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/integration/windows/late.rs.in"))
 		// The toolchain the workspace pins.
 		.current_dir(env!("CARGO_MANIFEST_DIR"))
 		.output()
