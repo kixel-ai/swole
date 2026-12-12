@@ -202,11 +202,14 @@ What the prototype leaves out, each failing loud today unless noted.
 - **`execve` and `--program`.** No exec. `sim --program` runs benchmarks inside a program a shell
   command starts, which needs the translator to follow `execve` and every child process, loading
   each image again in place.
-- **Per-call and per-line attribution.** swole reads each function's callers with their inclusive
-  costs (hot functions, attribution), source lines (`inspect`), and allocation-site stacks from
-  Callgrind's output. The prototype has self costs by function only. Callers and inclusive costs
-  need a shadow call stack in the simulator, which the trace's block entries already allow; lines
-  need DWARF lookups (`addr2line`) for the executed PCs at dump time. Neither was measured.
+- **Per-call and per-line attribution.** Closed: SwoleSim follows each translated `call`, `ret`,
+  and tail-call jump on a shadow call stack for callers with inclusive costs (PLT stubs skipped,
+  a recursion counted in its outer call, as Callgrind does), takes each counted allocation's stack
+  from it at the allocator hook, and costs each instruction with its `addr2line` source line for
+  `swole inspect`. On swole's own fixtures its caller edges, allocation sites, and per-line and
+  per-instruction counts match Callgrind's. Returns match frames by return address rather than by
+  stack pointer, so a `longjmp` or unwind closes the frames it skipped only at the next return
+  into an older frame.
 - **Self-modifying and JIT code** is noticed only through `munmap` and `mprotect`.
 - **Pass-through syscalls** (`uname`, file reads) and the libraries the guest loads stay
   host-dependent, as under Valgrind, so they must stay in the fingerprint or be pinned.
@@ -228,7 +231,7 @@ What the prototype leaves out, each failing loud today unless noted.
 | Host ISA | Valgrind's CPUID, without ADX and other host features | the host's, so rind's real kernels |
 | Cache and branch simulation | built in | Cachegrind's caches; its own predictor |
 | Per-function self cost | yes | yes, from ELF symbols |
-| Callers, lines, allocation sites | yes | not built |
+| Callers, lines, allocation sites | yes | yes, matching Callgrind on swole's fixtures |
 | Threads, signals, exec | yes | not built |
 | Maintenance | stock Valgrind, pinned; preload and padding around it, and `ud2` patching planned | about 2,500 lines of Rust in `cargo-swole`; no C, no GPL |
 

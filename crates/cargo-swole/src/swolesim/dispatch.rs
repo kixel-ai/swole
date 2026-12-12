@@ -145,6 +145,11 @@ impl Dbt {
 		// SAFETY: [rip, rip + len) lies in a readable guest mapping.
 		let bytes = unsafe { std::slice::from_raw_parts(rip as *const u8, len) };
 		let code = self.jit.translate(rip, mode, bytes);
+		if mode == 1 {
+			let places = &mut self.sim.places;
+			places.resize(self.jit.infos.len(), Default::default());
+			*places.last_mut().expect("the block just translated") = self.syms.place(&self.mem, rip);
+		}
 		self.jit.blocks[mode].insert(key, code);
 		code
 	}
@@ -186,23 +191,119 @@ impl Dbt {
 		self.drain(s);
 		self.stats.dumps += 1;
 		let mut total = Costs::default();
-		let mut funcs: HashMap<(String, String), Costs> = HashMap::new();
+		let mut funcs: HashMap<u32, Costs> = HashMap::new();
 		let blocks: Vec<(usize, Costs)> = self.sim.block_costs(&self.jit.infos).collect();
-		for (b, c) in blocks {
+		for &(b, c) in &blocks {
 			total.add(&c);
-			let info = &self.jit.infos[b];
-			let key = self.syms.lookup(&self.mem, info.addr);
-			funcs.entry(key).or_default().add(&c);
+			funcs.entry(self.sim.places[b].function).or_default().add(&c);
 		}
-		let mut functions: Vec<_> = funcs.into_iter().map(|(name, costs)| (name, costs.0)).collect();
+		let named = |syms: &Symbolizer, id: u32| syms.name(id).clone();
+		let mut by_name: HashMap<(String, String), Costs> = HashMap::new();
+		for (id, costs) in funcs {
+			by_name.entry(named(&self.syms, id)).or_default().add(&costs);
+		}
+		let mut functions: Vec<_> = by_name.into_iter().map(|(name, costs)| (name, costs.0)).collect();
 		functions.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+		let mut by_edge: HashMap<(super::Name, super::Name), (u64, Costs)> = HashMap::new();
+		for (&edge, call) in &self.sim.calls {
+			let (caller, callee) = ((edge >> 32) as u32, edge as u32);
+			let edge = by_edge
+				.entry((named(&self.syms, callee), named(&self.syms, caller)))
+				.or_default();
+			edge.0 += call.count;
+			edge.1.add(&call.costs);
+		}
+		let mut calls: Vec<_> = by_edge
+			.into_iter()
+			.map(|((callee, caller), (count, costs))| (callee, caller, count, costs.0))
+			.collect();
+		calls.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+		let mut stacks: Vec<_> = self
+			.heap
+			.stacks
+			.iter()
+			.map(|(stack, &count)| (stack.iter().map(|&id| named(&self.syms, id)).collect(), count))
+			.collect();
+		stacks.sort_unstable();
+		let detail = if self.sim.detail.is_some() {
+			self.detail(&blocks)
+		} else {
+			Vec::new()
+		};
 		self.dumps.push(Dump {
 			name: name.to_owned(),
 			costs: total.0,
 			heap: self.heap.counts.clone(),
 			functions,
+			calls,
+			stacks,
+			detail,
 		});
 		self.sim.zero();
+	}
+
+	/// Each function's cost by instruction, with the source line each came from.
+	fn detail(&mut self, blocks: &[(usize, Costs)]) -> Vec<((String, String), Vec<super::Instr>)> {
+		use super::sim::{BC, BCM, BI, BIM, D1MR, D1MW, DLMR, DLMW, DR, DW, I1MR, ILMR, IR};
+		let detail = self.sim.detail.take().expect("a detailed simulation");
+		let mut by_pc: HashMap<u64, (u32, Costs)> = HashMap::new();
+		for &(b, _) in blocks {
+			let info = &self.jit.infos[b];
+			let runs = self.sim.costs[b].0[IR];
+			let function = self.sim.places[b].function;
+			fn cost(by_pc: &mut HashMap<u64, (u32, Costs)>, pc: u64, function: u32) -> &mut [u64; 13] {
+				&mut by_pc.entry(pc).or_insert((function, Costs::default())).1.0
+			}
+			for k in 0..info.pcs.len() {
+				cost(&mut by_pc, info.pcs[k], function)[IR] += runs;
+			}
+			for (n, &(k, _)) in info.lines.iter().enumerate() {
+				if let Some(&[l1, ll]) = detail.lines.get(&(b as u32, n as u16)) {
+					let c = cost(&mut by_pc, info.pcs[k as usize], function);
+					c[I1MR] += l1;
+					c[ILMR] += ll;
+				}
+			}
+			let first = info.first_event as usize + 1;
+			for (e, ev) in (first..).zip(&self.jit.events[first..first + info.events as usize]) {
+				let c = cost(&mut by_pc, info.pcs[ev.instr as usize], function);
+				let [l1, ll] = detail.events.get(&(e as u32)).copied().unwrap_or_default();
+				match ev.kind {
+					jit::kind::READ | jit::kind::RANGE_READ => {
+						c[DR] += runs;
+						c[D1MR] += l1;
+						c[DLMR] += ll;
+					}
+					jit::kind::WRITE | jit::kind::RANGE_WRITE => {
+						c[DW] += runs;
+						c[D1MW] += l1;
+						c[DLMW] += ll;
+					}
+					jit::kind::COND => {
+						c[BC] += runs;
+						c[BCM] += l1;
+					}
+					jit::kind::INDIRECT => {
+						c[BI] += runs;
+						c[BIM] += l1;
+					}
+					_ => unreachable!(),
+				}
+			}
+		}
+		self.sim.detail = Some(detail);
+		let mut functions: BTreeMap<(String, String), Vec<super::Instr>> = BTreeMap::new();
+		for (pc, (function, costs)) in by_pc {
+			let (address, file, line) = self.syms.line(&self.mem, pc);
+			functions
+				.entry(self.syms.name(function).clone())
+				.or_default()
+				.push((address, file, line, costs.0));
+		}
+		for instrs in functions.values_mut() {
+			instrs.sort_unstable_by_key(|instr| instr.0);
+		}
+		functions.into_iter().collect()
 	}
 
 	fn finish(&mut self, s: &mut State, code: i32) -> ! {
@@ -352,7 +453,16 @@ fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) {
 		}
 		Special::Client => client(d, s, next),
 		Special::Heap(f) => {
-			if let Some(ret) = d.heap.enter(f, g) {
+			let stack = d.heap.counting(f).then(|| {
+				d.drain(s);
+				let entry = d.syms.place(&d.mem, next & !jit::BODY).function;
+				// One caller more for realloc, as Callgrind names its callers.
+				let callers = crate::sites::CALLERS + usize::from(f == super::heap::Fn::Realloc);
+				std::iter::once(entry)
+					.chain(d.sim.stack().into_iter().take(callers))
+					.collect()
+			});
+			if let Some(ret) = d.heap.enter(f, &s.gpr, stack) {
 				unlink_return(d.mode, ret);
 			}
 		}
@@ -431,11 +541,13 @@ fn client(d: &mut Dbt, s: &mut State, next: u64) {
 		x if x == CT + 4 => {
 			d.drain(s);
 			d.heap.start();
+			d.sim.unwind();
 			d.mode = 1;
 		}
 		x if x == CT + 5 => {
 			d.drain(s);
 			d.heap.stop();
+			d.sim.unwind();
 			d.mode = 0;
 		}
 		_ => {}

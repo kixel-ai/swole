@@ -5221,6 +5221,85 @@ fn swolesim_reports_a_bypassed_allocator() {
 }
 
 #[test]
+fn swolesim_attributes_callers_and_allocation_sites_as_callgrind_does() {
+	let dir = scratch("swolesim-attribution");
+	let file = "crates/swole/benches/allocs.rs::";
+	let names = ["vec", "boxes", "string", "aligned", "grown", "dropped", "zero_resize"];
+	let list = dir.join("benchmarks");
+	std::fs::write(&list, names.map(|name| format!("{file}{name}")).join("\n")).unwrap();
+	let report = |translated: bool| {
+		let path = dir.join(if translated { "swolesim.json" } else { "valgrind.json" });
+		let mut command = target(
+			"allocs",
+			&[
+				"sim",
+				"--report",
+				path.to_str().unwrap(),
+				"--benchmarks",
+				list.to_str().unwrap(),
+			],
+		);
+		if translated {
+			command.env("SWOLE_SIM_BACKEND", "swolesim");
+		} else {
+			command.env_remove("SWOLE_SIM_BACKEND");
+		}
+		let out = command.output().unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()
+	};
+	let (swolesim, valgrind) = (report(true), report(false));
+	// Each hot function of the benchmark's own code, with the callers that called it and how often.
+	type Callers = std::collections::BTreeMap<String, std::collections::BTreeSet<(String, u64)>>;
+	let callers = |report: &serde_json::Value, label: &str| -> Callers {
+		report["benchmarks"][label]["functions"]
+			.as_array()
+			.unwrap_or_else(|| panic!("{label}: {report}"))
+			.iter()
+			.filter(|hot| hot["object"] == "allocs" && hot["callers"].as_array().unwrap().len() < 3)
+			.map(|hot| {
+				let callers = hot["callers"]
+					.as_array()
+					.unwrap()
+					.iter()
+					.map(|caller| {
+						(
+							caller["function"].as_str().unwrap().to_owned(),
+							caller["calls"].as_u64().unwrap(),
+						)
+					})
+					.collect();
+				(hot["function"].as_str().unwrap().to_owned(), callers)
+			})
+			.collect()
+	};
+	let mut compared = 0;
+	for name in names {
+		let label = format!("{file}{name}");
+		let sites = |report: &serde_json::Value| report["benchmarks"][&label]["alloc_sites"]["head"].clone();
+		// Taken from the same hooks that count, the sites add up to the count exactly.
+		let sited: u64 = sites(&swolesim)
+			.as_array()
+			.unwrap_or_else(|| panic!("{name}: {swolesim}"))
+			.iter()
+			.map(|site| site["allocations"].as_u64().unwrap())
+			.sum();
+		let counted = &swolesim["benchmarks"][&label]["head"]["alloc_count"]["value"];
+		assert_eq!(sited, counted.as_u64().unwrap(), "{name}");
+		assert_eq!(sites(&swolesim), sites(&valgrind), "{name}");
+		// Hot functions both rank, as their self costs inside glibc can differ between simulators.
+		let (ours, theirs) = (callers(&swolesim, &label), callers(&valgrind, &label));
+		for (function, called) in &ours {
+			if let Some(expected) = theirs.get(function) {
+				assert_eq!(called, expected, "{name}: {function}");
+				compared += usize::from(!called.is_empty());
+			}
+		}
+	}
+	assert!(compared >= names.len(), "{compared} caller lists compared");
+}
+
+#[test]
 fn swolesim_names_the_cpu_features_it_hides() {
 	let dir = scratch("swolesim-hidden");
 	package(&dir, "fixture", "main", &[]);

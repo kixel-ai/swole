@@ -3,7 +3,11 @@
 //! What a block counts the same on every execution (instructions, accesses, branches) comes
 //! from its static description times its executions; the trace only drives the misses.
 
-use super::jit::{BlockInfo, Event, kind};
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+use super::jit::{BlockInfo, Event, Flow, kind};
+use super::symbols::Place;
 
 /// A set-associative LRU cache of 64-byte lines, as Cachegrind's `cachesim_setref_is_miss`.
 pub struct Cache {
@@ -54,19 +58,19 @@ impl Cache {
 #[derive(Clone, Copy, Default)]
 pub struct Costs(pub [u64; 13]);
 
-const IR: usize = 0;
-const DR: usize = 1;
-const DW: usize = 2;
-const I1MR: usize = 3;
-const D1MR: usize = 4;
-const D1MW: usize = 5;
-const ILMR: usize = 6;
-const DLMR: usize = 7;
-const DLMW: usize = 8;
-const BC: usize = 9;
-const BCM: usize = 10;
-const BI: usize = 11;
-const BIM: usize = 12;
+pub const IR: usize = 0;
+pub const DR: usize = 1;
+pub const DW: usize = 2;
+pub const I1MR: usize = 3;
+pub const D1MR: usize = 4;
+pub const D1MW: usize = 5;
+pub const ILMR: usize = 6;
+pub const DLMR: usize = 7;
+pub const DLMW: usize = 8;
+pub const BC: usize = 9;
+pub const BCM: usize = 10;
+pub const BI: usize = 11;
+pub const BIM: usize = 12;
 
 impl Costs {
 	pub fn add(&mut self, o: &Costs) {
@@ -79,6 +83,42 @@ impl Costs {
 	}
 }
 
+/// One call on the shadow call stack.
+struct Frame {
+	/// Where its `ret` lands, or for a tail call, where the call it replaced returns.
+	ret: u64,
+	caller: u32,
+	callee: u32,
+	/// The running total when it was entered.
+	enter: Costs,
+	/// Whether it replaced the frame below it, which returns with it.
+	tail: bool,
+}
+
+/// A hasher for the call edge map's packed (caller, callee) keys, which SipHash would make a
+/// measurable share of a call-dense benchmark's simulation.
+#[derive(Default)]
+pub struct Mix(u64);
+
+impl Hasher for Mix {
+	fn finish(&self) -> u64 {
+		self.0
+	}
+	fn write(&mut self, _: &[u8]) {
+		unreachable!("call edges hash as one u64");
+	}
+	fn write_u64(&mut self, key: u64) {
+		self.0 = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+	}
+}
+
+/// What one function's calls of another cost, as Callgrind's call edges.
+#[derive(Clone, Copy, Default)]
+pub struct Call {
+	pub count: u64,
+	pub costs: Costs,
+}
+
 pub struct Sim {
 	i1: Cache,
 	d1: Cache,
@@ -89,6 +129,28 @@ pub struct Sim {
 	history: u64,
 	btb: Vec<u64>,
 	pub events: u64,
+	/// Each instrumented block's function, which the dispatcher names as it translates it.
+	pub places: Vec<Place>,
+	/// Everything counted since the last zero, which a call's inclusive cost is the growth of.
+	total: Costs,
+	/// The shadow call stack of calls made since instrumentation started.
+	frames: Vec<Frame>,
+	/// How many frames of each function are on it, so only a recursion's outer call counts.
+	running: Vec<u32>,
+	/// The last block that belongs to a function, whose exit the next block follows.
+	prev: Option<u32>,
+	/// Each completed call's caller in the high 32 bits and callee in the low, with what its
+	/// calls cost.
+	pub calls: HashMap<u64, Call, BuildHasherDefault<Mix>>,
+	/// For `swole inspect`, the misses of each event, and the instruction-cache misses of each
+	/// (block, line), by first-level and last-level miss.
+	pub detail: Option<Detail>,
+}
+
+#[derive(Default)]
+pub struct Detail {
+	pub events: HashMap<u32, [u64; 2]>,
+	pub lines: HashMap<(u32, u16), [u64; 2]>,
 }
 
 impl Sim {
@@ -102,25 +164,121 @@ impl Sim {
 			history: 0,
 			btb: vec![0; 512],
 			events: 0,
+			places: Vec::new(),
+			total: Costs::default(),
+			frames: Vec::new(),
+			running: Vec::new(),
+			prev: None,
+			calls: HashMap::default(),
+			detail: None,
+		}
+	}
+
+	/// The functions on the shadow call stack, innermost first: the one running, then each caller.
+	pub fn stack(&self) -> Vec<u32> {
+		let current = self.prev.map(|b| self.places[b as usize].function);
+		current
+			.into_iter()
+			.chain(self.frames.iter().rev().map(|frame| frame.caller))
+			.collect()
+	}
+
+	/// Forgets the call stack, as instrumentation starts or stops.
+	pub fn unwind(&mut self) {
+		for frame in self.frames.drain(..) {
+			self.running[frame.callee as usize] -= 1;
+		}
+		self.prev = None;
+	}
+
+	fn push(&mut self, ret: u64, caller: u32, callee: u32, tail: bool) {
+		if self.running.len() <= callee as usize {
+			self.running.resize(callee as usize + 1, 0);
+		}
+		self.running[callee as usize] += 1;
+		self.frames.push(Frame {
+			ret,
+			caller,
+			callee,
+			enter: self.total,
+			tail,
+		});
+	}
+
+	fn pop(&mut self) -> bool {
+		let frame = self.frames.pop().expect("a frame to pop");
+		let running = &mut self.running[frame.callee as usize];
+		*running -= 1;
+		// A call of a function already running further up counts in the outer call's cost.
+		if *running == 0 {
+			let call = self
+				.calls
+				.entry(u64::from(frame.caller) << 32 | u64::from(frame.callee))
+				.or_default();
+			call.count += 1;
+			for i in 0..13 {
+				call.costs.0[i] += self.total.0[i] - frame.enter.0[i];
+			}
+		}
+		frame.tail
+	}
+
+	/// Follows the control transfer into block `b` from the last block that had a function.
+	fn enter(&mut self, b: u32, infos: &[BlockInfo]) {
+		let place = self.places[b as usize];
+		if place.skip {
+			return;
+		}
+		if let Some(prev) = self.prev {
+			let from = self.places[prev as usize].function;
+			match infos[prev as usize].flow {
+				Flow::Call { ret } => self.push(ret, from, place.function, false),
+				Flow::Return => {
+					let addr = infos[b as usize].addr;
+					// Frames above the one returning were left without a return, as by a longjmp.
+					if let Some(i) = self.frames.iter().rposition(|frame| frame.ret == addr) {
+						while self.frames.len() > i + 1 {
+							self.pop();
+						}
+						while self.pop() && !self.frames.is_empty() {}
+					}
+				}
+				Flow::Jump if place.entry && place.function != from => {
+					let ret = self.frames.last().map_or(0, |frame| frame.ret);
+					let tail = !self.frames.is_empty();
+					self.push(ret, from, place.function, tail);
+				}
+				Flow::Jump | Flow::Other => {}
+			}
+		}
+		self.prev = Some(b);
+	}
+
+	#[inline(never)]
+	fn mispredict(&mut self, block: usize, event: u32, which: usize) {
+		self.costs[block].0[which] += 1;
+		self.total.0[which] += 1;
+		if let Some(detail) = &mut self.detail {
+			detail.events.entry(event).or_default()[0] += 1;
 		}
 	}
 
 	#[inline(always)]
-	fn data(&mut self, block: usize, addr: u64, size: u64, write: bool) {
+	fn data(&mut self, block: usize, event: u32, addr: u64, size: u64, write: bool) {
 		let (first, last) = (addr >> 6, (addr + size.max(1) - 1) >> 6);
 		if first == last {
 			if self.d1.miss(first) {
-				self.data_slow(block, first, None, write);
+				self.data_slow(block, event, first, None, write);
 			}
 			return;
 		}
-		self.data_slow(block, first, Some(last), write);
+		self.data_slow(block, event, first, Some(last), write);
 	}
 
 	/// The misses of an access: of `first` alone, which already missed D1, or of every line
 	/// through `last`.
 	#[inline(never)]
-	fn data_slow(&mut self, block: usize, first: u64, last: Option<u64>, write: bool) {
+	fn data_slow(&mut self, block: usize, event: u32, first: u64, last: Option<u64>, write: bool) {
 		let (mut l1, mut ll) = (false, false);
 		if last.is_none() {
 			l1 = true;
@@ -132,13 +290,17 @@ impl Sim {
 				ll |= self.ll.miss(line);
 			}
 		}
-		let c = &mut self.costs[block].0;
-		if write {
-			c[D1MW] += l1 as u64;
-			c[DLMW] += ll as u64;
-		} else {
-			c[D1MR] += l1 as u64;
-			c[DLMR] += ll as u64;
+		let (l1_at, ll_at) = if write { (D1MW, DLMW) } else { (D1MR, DLMR) };
+		for c in [&mut self.costs[block].0, &mut self.total.0] {
+			c[l1_at] += l1 as u64;
+			c[ll_at] += ll as u64;
+		}
+		if let Some(detail) = &mut self.detail
+			&& l1
+		{
+			let d = detail.events.entry(event).or_default();
+			d[0] += 1;
+			d[1] += ll as u64;
 		}
 	}
 
@@ -154,28 +316,43 @@ impl Sim {
 			i += 1;
 			let b = block.block as usize;
 			let info = &infos[b];
+			self.enter(b as u32, infos);
+			let t = &mut self.total.0;
+			t[IR] += info.instrs as u64;
+			t[DR] += info.reads as u64;
+			t[DW] += info.writes as u64;
+			t[BC] += info.conds as u64;
+			t[BI] += info.indirects as u64;
 			let c = &mut self.costs[b].0;
 			c[IR] += 1;
 			// The front end fetches the whole block before it executes.
-			for &(_, line) in &info.lines {
+			for (n, &(_, line)) in info.lines.iter().enumerate() {
 				if self.i1.miss(line) {
+					let ll = self.ll.miss(line);
 					c[I1MR] += 1;
-					c[ILMR] += self.ll.miss(line) as u64;
+					c[ILMR] += ll as u64;
+					self.total.0[I1MR] += 1;
+					self.total.0[ILMR] += ll as u64;
+					if let Some(detail) = &mut self.detail {
+						let d = detail.lines.entry((b as u32, n as u16)).or_default();
+						d[0] += 1;
+						d[1] += ll as u64;
+					}
 				}
 			}
 			let first = info.first_event as usize + 1;
-			for ev in &events[first..first + info.events as usize] {
+			for (e, ev) in (first..).zip(&events[first..first + info.events as usize]) {
 				let v = trace[i];
 				i += 1;
 				if ev.kind <= kind::WRITE {
-					self.data(b, v, ev.size as u64, ev.kind == kind::WRITE);
+					self.data(b, e as u32, v, ev.size as u64, ev.kind == kind::WRITE);
 					continue;
 				}
 				match ev.kind {
 					kind::RANGE_READ | kind::RANGE_WRITE => {
 						let count = trace[i];
 						i += 1;
-						self.data(b, v, ev.size as u64 * count, ev.kind == kind::RANGE_WRITE);
+						self.data(b, e as u32, v, ev.size as u64 * count, ev.kind == kind::RANGE_WRITE);
 					}
 					kind::COND => {
 						let taken = v != 0;
@@ -188,12 +365,17 @@ impl Sim {
 							counter.saturating_sub(1)
 						};
 						self.history = ((self.history << 1) | taken as u64) & 0xfff;
-						self.costs[b].0[BCM] += (predicted != taken) as u64;
+						if predicted != taken {
+							self.mispredict(b, e as u32, BCM);
+						}
 					}
 					kind::INDIRECT => {
 						let slot = &mut self.btb[(info.last as usize >> 2) & 511];
-						self.costs[b].0[BIM] += (*slot != v) as u64;
+						let missed = *slot != v;
 						*slot = v;
+						if missed {
+							self.mispredict(b, e as u32, BIM);
+						}
 					}
 					_ => unreachable!(),
 				}
@@ -219,9 +401,21 @@ impl Sim {
 			})
 	}
 
+	/// Zeroes every count, keeping the call stack, whose open calls count from here.
 	pub fn zero(&mut self) {
 		for c in &mut self.costs {
 			*c = Costs::default();
 		}
+		self.total = Costs::default();
+		for frame in &mut self.frames {
+			frame.enter = Costs::default();
+		}
+		self.calls.clear();
+		if let Some(detail) = &mut self.detail {
+			*detail = Detail::default();
+		}
 	}
 }
+
+#[cfg(test)]
+mod test;
