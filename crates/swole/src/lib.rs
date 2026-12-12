@@ -103,6 +103,7 @@ const ITERATIONS: &str = "SWOLE_ITERATIONS";
 
 /// What a count with perf counters prints before each counter's value, in the order swole opened
 /// them, and the benchmark's name.
+#[cfg(target_os = "linux")]
 const COUNTED: &str = "swole counted ";
 
 /// What a timed run prints before what the process used over each sample's calls, from

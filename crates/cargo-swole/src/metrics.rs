@@ -672,7 +672,7 @@ pub fn shown(value: f64, unit: &str) -> String {
 		format!("{value:.3}")
 	};
 	match unit {
-		// A measure whose name says what it counts, such as `LLC MPKI:u`.
+		// A measure whose name says what it counts, such as `cache MPKI:u`.
 		"events" | "instructions" | "cycles" | "instructions/cycle" | "ratio" | "MPKI" | "count" => number,
 		"%" => format!("{value:.2}%"),
 		"bytes/s" => rate(value, 1024.0, &["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"]),
