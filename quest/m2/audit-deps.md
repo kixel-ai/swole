@@ -2,7 +2,7 @@
 
 ## Goal
 
-Run the `deps` audit: `quest audit deps` prints what it checks, what each finding becomes, and how to plan its next run.
+Direct dependencies across every ecosystem (Cargo manifests, flake inputs, toolchains, CI actions, pins) are current, healthy, and worth their weight. Check releases since the baseline below for useful features, used deprecations, and removable workarounds, flag archived or unmaintained upstreams, and drop dead weight; non-trivial upgrades are follow-ups. Record the cutoff date as the next baseline.
 
 ## Plan
 
@@ -13,9 +13,9 @@ Run the `deps` audit: `quest audit deps` prints what it checks, what each findin
   - taplo: its last release was 0.10.0 (2025-05-23) and it saw three commits in 2026. If it has gone quiet or nixpkgs drops it, replace it with tombi, which is active.
   - `cachix/install-nix-action`, which installs upstream Nix for CI as moq's does.
 
-## Audit
+## Role
 
-- deps
+- advice
 
 ## Scheduled
 

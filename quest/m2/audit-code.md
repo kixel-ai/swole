@@ -2,7 +2,7 @@
 
 ## Goal
 
-Run the `code` audit: `quest audit code` prints what it checks, what each finding becomes, and how to plan its next run.
+All repository code (scripts, recipes, flags, and workflow steps included; dependencies excluded) earns its complexity. Find dead code outside rustc's view, duplicate logic (by body, not name), single-use layers, lint suppressions no longer needed on every target, comments that should be types or tests, and deprecated APIs due for removal. Land deletions and simplifications in the audit PR, file public API changes as follow-ups, and record kept items in the exclusions below.
 
 ## Plan
 
@@ -37,9 +37,9 @@ Baseline, 2026-11-29 (line coverage, `cargo llvm-cov --workspace --all-targets -
 - Fix window for regression checks: fixes merged since 8fb0079 (2026-11-29).
 - Wall-clock tests: `tests/bench.rs` times real clocks on purpose (the `bench` role), so check its assertions hold when the host is loaded.
 
-## Audit
+## Role
 
-- code
+- advice
 
 ## Scheduled
 
