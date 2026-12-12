@@ -2556,7 +2556,6 @@ struct Process {
 	log: std::fs::File,
 	/// Whether any sample (including warmup/calibration) observed another thread alive or started.
 	threaded: bool,
-	stopped: bool,
 	/// The loaded libc identity reported by this benchmark process on Linux.
 	libc: Option<String>,
 	/// What each call processes, as this process declared it.
@@ -2711,7 +2710,6 @@ impl Process {
 			stdout,
 			log: file("stdout")?,
 			threaded: false,
-			stopped: false,
 			libc: None,
 			throughput: None,
 			timer: Timer::Wall,
@@ -2724,7 +2722,6 @@ impl Process {
 
 	/// Why the process stopped answering: how it exited, and where its output is.
 	fn failure(&mut self) -> String {
-		self.stopped = true;
 		let status = match self.child.wait() {
 			Ok(status) if status.success() => "it exited without timing".to_owned(),
 			Ok(status) => status.to_string(),

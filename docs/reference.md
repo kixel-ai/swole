@@ -1621,7 +1621,8 @@ A `sim` report also holds `hidden_cpu_features`, the host's CPU features its sim
 `schema_version` is 2 for `bench` and 1 for `quick` and `sim`. In `bench` v2, AMD IBS
 function profile values are dispatch samples per call. In `bench` v1, they were scaled
 by the sampling period and labeled cycles. Read the version and the profile's `unit` when
-comparing reports. A version moves when an existing field changes meaning or goes away.
+comparing reports. A version moves when a field its reports still write changes meaning or goes away;
+retired options' fields, such as the removed `--shard` reports' `shard` and `head_tree`, move none.
 New fields can be ignored by readers of the same version.
 
 A benchmark's name is the one its hooks dump, which for CodSpeed's crates is the file
