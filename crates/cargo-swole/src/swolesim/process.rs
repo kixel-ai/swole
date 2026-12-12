@@ -219,7 +219,11 @@ fn exec(request: &super::Request) -> ! {
 	let packet = serde_json::to_vec(request).expect("a launch serializes");
 	// SAFETY: a fresh descriptor this process owns, kept across the exec.
 	let fd = unsafe { libc::memfd_create(c"swolesim-launch".as_ptr(), 0) };
-	assert!(fd >= 0, "cannot pass the SwoleSim launch: {}", std::io::Error::last_os_error());
+	assert!(
+		fd >= 0,
+		"cannot pass the SwoleSim launch: {}",
+		std::io::Error::last_os_error()
+	);
 	let mut file = std::mem::ManuallyDrop::new(
 		// SAFETY: memfd_create returned this descriptor.
 		unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) },
@@ -234,7 +238,10 @@ fn exec(request: &super::Request) -> ! {
 	let envp = [std::ptr::null()];
 	// SAFETY: NUL-terminated arrays of NUL-terminated strings.
 	unsafe { libc::execve(exe.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
-	panic!("cannot start SwoleSim on the new image: {}", std::io::Error::last_os_error())
+	panic!(
+		"cannot start SwoleSim on the new image: {}",
+		std::io::Error::last_os_error()
+	)
 }
 
 /// Reads the launch an `execve` passed to this worker in the descriptor `fd`.

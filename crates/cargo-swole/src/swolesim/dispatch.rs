@@ -463,7 +463,14 @@ fn unblocked(d: &mut Dbt, s: &mut State, blocked: Blocked, ret: i64) -> Step {
 			if ret == -(libc::EINTR as i64) {
 				match signal::restarts(d, s) {
 					// Woken for a signal this thread does not take now: wait again.
-					None => return Step::Unlocked(Blocked::Syscall { nr, args, next, deadline }),
+					None => {
+						return Step::Unlocked(Blocked::Syscall {
+							nr,
+							args,
+							next,
+							deadline,
+						});
+					}
 					Some(true) => {
 						s.gpr[reg::RCX] = next;
 						s.gpr[reg::R11] = s.rflags;
@@ -798,7 +805,10 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		libc::SYS_kill if a[0] == vpid => signal::send(d, s, None, a[1]),
 		// A process the guest forked knows its parent's host id; any other is a child's own.
 		libc::SYS_kill if a[0] == d.launch.parent => {
-			let parent = d.launch.parent_host.expect("unsupported signal to the guest's launcher");
+			let parent = d
+				.launch
+				.parent_host
+				.expect("unsupported signal to the guest's launcher");
 			raw(nr, [parent as u64, a[1], 0, 0, 0, 0])
 		}
 		libc::SYS_kill if (a[0] as i32) > 0 => raw(nr, a),
@@ -1315,7 +1325,10 @@ fn futex(d: &mut Dbt, a: [u64; 6], next: u64) -> Outcome {
 	let op = a[1] as i32;
 	let cmd = op & libc::FUTEX_CMD_MASK;
 	match cmd {
-		libc::FUTEX_WAKE | libc::FUTEX_WAKE_BITSET | libc::FUTEX_REQUEUE | libc::FUTEX_CMP_REQUEUE
+		libc::FUTEX_WAKE
+		| libc::FUTEX_WAKE_BITSET
+		| libc::FUTEX_REQUEUE
+		| libc::FUTEX_CMP_REQUEUE
 		| libc::FUTEX_WAKE_OP => Outcome::Return(raw(libc::SYS_futex as u64, a)),
 		libc::FUTEX_WAIT | libc::FUTEX_WAIT_BITSET => {
 			let mut args = a;
@@ -1332,7 +1345,11 @@ fn futex(d: &mut Dbt, a: [u64; 6], next: u64) -> Outcome {
 					return Outcome::Return(-(libc::EINVAL as i64));
 				}
 				// Every guest clock is the one guest clock, which a relative timeout starts from.
-				let guest = if cmd == libc::FUTEX_WAIT { d.clock.saturating_add(span) } else { span };
+				let guest = if cmd == libc::FUTEX_WAIT {
+					d.clock.saturating_add(span)
+				} else {
+					span
+				};
 				let left = guest.saturating_sub(d.clock);
 				let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
 				// SAFETY: writes the host's monotonic time.

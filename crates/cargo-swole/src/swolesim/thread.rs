@@ -126,7 +126,12 @@ pub struct Clone {
 
 /// Starts a guest thread on a host thread of its own, returning its id or an error.
 pub fn spawn(d: &mut Dbt, s: &State, clone: &Clone, next: u64) -> i64 {
-	assert_eq!(clone.flags & !THREAD_OPTIONS, THREAD, "unsupported thread flags {:#x}", clone.flags);
+	assert_eq!(
+		clone.flags & !THREAD_OPTIONS,
+		THREAD,
+		"unsupported thread flags {:#x}",
+		clone.flags
+	);
 	assert_ne!(clone.stack, 0, "a new guest thread needs a stack");
 	let tid = d.next_tid;
 	d.next_tid += 1;
@@ -142,12 +147,18 @@ pub fn spawn(d: &mut Dbt, s: &State, clone: &Clone, next: u64) -> i64 {
 		rflags: s.rflags,
 		fs: if flag(libc::CLONE_SETTLS) { clone.tls } else { s.fs },
 		// SAFETY: the calling thread's save area, which the dispatcher entry just wrote.
-		xsave: unsafe { std::slice::from_raw_parts((s.base() + state::XSAVE) as *const u8, state::XSAVE_SIZE as usize) }
-			.to_vec(),
+		xsave: unsafe {
+			std::slice::from_raw_parts((s.base() + state::XSAVE) as *const u8, state::XSAVE_SIZE as usize)
+		}
+		.to_vec(),
 		rip: next,
 		sigmask: s.sigmask,
 		tid,
-		clear_tid: if flag(libc::CLONE_CHILD_CLEARTID) { clone.child_tid } else { 0 },
+		clear_tid: if flag(libc::CLONE_CHILD_CLEARTID) {
+			clone.child_tid
+		} else {
+			0
+		},
 	};
 	for (set, at) in [
 		(flag(libc::CLONE_PARENT_SETTID), clone.parent_tid),

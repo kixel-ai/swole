@@ -212,7 +212,6 @@ What the prototype leaves out, each failing loud today unless noted.
 - **Self-modifying and JIT code** is noticed only through `munmap` and `mprotect`.
 - **Pass-through syscalls** (`uname`, file reads) and the libraries the guest loads stay
   host-dependent, as under Valgrind, so they must stay in the fingerprint or be pinned.
-- **The code cache is writable and executable**, and translation runs single-threaded.
 - **Guest CPUID hides caches.** With the per-core leaves zeroed, glibc picks its default memcpy
   thresholds instead of the host's. Synthesizing those leaves from the simulated geometry would
   make them match what is simulated.

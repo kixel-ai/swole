@@ -183,7 +183,11 @@ fn set(d: &mut Dbt, signal: i32, action: [u64; 4]) {
 		};
 		host_action(
 			signal,
-			if handler <= 1 { handler as usize } else { caught as *const () as usize },
+			if handler <= 1 {
+				handler as usize
+			} else {
+				caught as *const () as usize
+			},
 			keep,
 		);
 	}

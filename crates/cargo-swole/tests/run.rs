@@ -5300,7 +5300,10 @@ fn main() { swole::main(); }
 		("overflow", "has overflowed its stack"),
 		("overflow", "SwoleSim's guest died of signal 6"),
 		// Its first, unmeasured call replaces the harness with /bin/true.
-		("exec", "SwoleSim should measure a/benches/e.rs::exec alone, but measured []"),
+		(
+			"exec",
+			"SwoleSim should measure a/benches/e.rs::exec alone, but measured []",
+		),
 	] {
 		let (err, row) = run(name, true, true, "abc");
 		assert!(row.is_none() && err.contains(expected), "{err}");
@@ -5318,7 +5321,13 @@ fn swolesim_counts_other_threads_and_labels_them() {
 	let report = dir.join("report.json");
 	let out = target(
 		"fixture",
-		&["sim", "--benchmarks", list.to_str().unwrap(), "--report", report.to_str().unwrap()],
+		&[
+			"sim",
+			"--benchmarks",
+			list.to_str().unwrap(),
+			"--report",
+			report.to_str().unwrap(),
+		],
 	)
 	.env("SWOLE_SIM_BACKEND", "swolesim")
 	.output()
@@ -5356,7 +5365,8 @@ fn swolesim_follows_every_process_a_program_starts() {
 			.output()
 			.unwrap();
 		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-		let report: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+		let report: serde_json::Value =
+			serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
 		["a", "trapped"].map(|name| {
 			let row = &report["benchmarks"][name];
 			assert_eq!(row["threaded"], false, "{row}");

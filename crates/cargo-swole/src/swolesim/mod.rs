@@ -164,7 +164,8 @@ impl Failed {
 	/// The file this image, in the calling process, records its failure in.
 	fn path(&self) -> PathBuf {
 		// SAFETY: getpid has no preconditions.
-		self.reports.join(format!("{}-{}.failed", unsafe { libc::getpid() }, self.image))
+		self.reports
+			.join(format!("{}-{}.failed", unsafe { libc::getpid() }, self.image))
 	}
 }
 
@@ -217,7 +218,9 @@ fn launch(command: &Command, reports: Option<&Path>, cpu: &str) -> Result<(Comma
 		.map(|(key, value)| [key.as_bytes(), b"=", value.as_bytes()].concat())
 		.collect();
 	// The launch's temporary library path aliases, beside the staged executable.
-	let aliases = reports.and_then(|_| Path::new(program).parent()).map(|dir| dir.join(".lib"));
+	let aliases = reports
+		.and_then(|_| Path::new(program).parent())
+		.map(|dir| dir.join(".lib"));
 	Ok((
 		worker,
 		Request {
@@ -393,7 +396,10 @@ fn reports(dir: &Path) -> Result<Vec<Report>, String> {
 		.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
 	paths.sort();
 	// A failed image's own error comes first: what the others measured is incomplete without it.
-	if let Some(failed) = paths.iter().find(|path| path.extension().is_some_and(|ext| ext == "failed")) {
+	if let Some(failed) = paths
+		.iter()
+		.find(|path| path.extension().is_some_and(|ext| ext == "failed"))
+	{
 		return Err(std::fs::read_to_string(failed).map_err(|e| format!("cannot read {}: {e}", failed.display()))?);
 	}
 	paths
@@ -491,7 +497,9 @@ pub(crate) fn count(job: &crate::Job, dir: &Path, cpu: usize, policy: &str) -> c
 			crate::recorded::distinct(&dump.name, &details)?;
 			let allocs = if !job.watched() {
 				None
-			} else if !allocator_reaches.ok_or_else(|| format!("{label}: harness did not probe its global allocator"))? {
+			} else if !allocator_reaches
+				.ok_or_else(|| format!("{label}: harness did not probe its global allocator"))?
+			{
 				eprintln!("swole: {label}'s global allocator never reaches SwoleSim's libc hooks");
 				Some(crate::heap::Allocs::Bypassed)
 			} else {

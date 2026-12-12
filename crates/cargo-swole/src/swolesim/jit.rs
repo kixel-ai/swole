@@ -28,7 +28,10 @@ pub enum Special {
 	Rdseed(usize, u32),
 	Client,
 	/// An instruction that raises `signal` natively, as a fault at `rip` would.
-	Trap { signal: i32, rip: u64 },
+	Trap {
+		signal: i32,
+		rip: u64,
+	},
 	/// A transactional memory instruction.
 	Transaction,
 	/// An allocator entry point, before its first instruction.
@@ -43,10 +46,21 @@ pub enum Exit {
 	IblMiss,
 	/// A fault in translated code, which [`super::state::State::fault`] describes.
 	Fault,
-	Direct { target: u64, stub: u64, mode: usize },
-	Special { kind: Special, next: u64, mode: usize },
+	Direct {
+		target: u64,
+		stub: u64,
+		mode: usize,
+	},
+	Special {
+		kind: Special,
+		next: u64,
+		mode: usize,
+	},
 	/// The trace is full at the entry of the block translated for `key`, before it ran.
-	Flush { resume: u64, key: u64 },
+	Flush {
+		resume: u64,
+		key: u64,
+	},
 }
 
 /// The exit id of [`Exit::Fault`].
@@ -426,7 +440,10 @@ impl Jit {
 	/// In a forked child, whose code cache would otherwise share its parent's file: moves the
 	/// translations so far to a file of its own.
 	pub fn unshare(&self) {
-		let used = self.caches.each_ref().map(|c| (c.start - state::CODE, c.cursor - c.start));
+		let used = self
+			.caches
+			.each_ref()
+			.map(|c| (c.start - state::CODE, c.cursor - c.start));
 		super::mem::unshare_code(self.caches[0].writable, &used).unwrap_or_else(|err| panic!("{err}"));
 	}
 
