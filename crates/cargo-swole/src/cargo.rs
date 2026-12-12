@@ -152,16 +152,6 @@ impl Scratch {
 		Self::in_dir(&parent)
 	}
 
-	/// Creates scratch that only SYSTEM and Administrators may open, under a directory only they may
-	/// replace entries of, as an elevated process's files must be, out of an unelevated run's reach.
-	#[cfg(windows)]
-	pub(crate) fn administrators() -> Result<Self, String> {
-		Self::made(
-			&crate::windows::system_temp()?,
-			crate::windows::administrators_directory,
-		)
-	}
-
 	/// Creates scratch under the given parent.
 	pub(crate) fn in_dir(parent: &Path) -> Result<Self, String> {
 		#[cfg(unix)]

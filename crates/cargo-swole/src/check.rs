@@ -329,14 +329,6 @@ impl Options {
 
 /// Runs `swole check`.
 pub fn check(args: &[String]) -> Result<(), String> {
-	if args
-		.iter()
-		.take_while(|arg| *arg != "--")
-		.any(|arg| arg == "-h" || arg == "--help")
-	{
-		println!("{USAGE}");
-		return Ok(());
-	}
 	let mut options = Options::parse(args)?;
 	let cwd = std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
 	cargo::test_profile_defaults(&cwd, &mut options.build.cargo)?;

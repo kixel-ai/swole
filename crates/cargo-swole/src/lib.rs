@@ -18,8 +18,6 @@ mod compare;
 mod cores;
 mod diagnose;
 mod doctor;
-#[cfg(any(windows, test))]
-mod etw;
 /// No host but Linux holds the bench lock or pins a CPU.
 #[cfg(not(target_os = "linux"))]
 mod cores {
@@ -50,8 +48,6 @@ mod cores {
 mod fingerprint;
 mod heap;
 mod hot;
-#[cfg(windows)]
-mod inject;
 mod inputs;
 mod inspect;
 #[cfg(unix)]
@@ -217,11 +213,6 @@ pub fn main() -> ExitCode {
 			}
 		};
 	}
-	// An elevated swole runs nothing itself: it serves its own unelevated run's ETW sessions.
-	#[cfg(windows)]
-	if let Some(code) = etw::broker::enter() {
-		return code;
-	}
 	match perf::drop_ambient().and_then(|()| cli(&args)) {
 		Ok(()) => ExitCode::SUCCESS,
 		Err(err) => {
@@ -263,6 +254,25 @@ impl Mode {
 
 fn cli(args: &[String]) -> Result<(), String> {
 	let (command, rest) = args.split_first().ok_or(USAGE)?;
+	// Every subcommand answers `--help` or `-h` before `--`, which passes the rest to Cargo.
+	if rest
+		.iter()
+		.take_while(|arg| *arg != "--")
+		.any(|arg| arg == "-h" || arg == "--help")
+	{
+		let usage = match command.as_str() {
+			"check" => check::USAGE,
+			#[cfg(unix)]
+			"test" => test::USAGE,
+			#[cfg(not(unix))]
+			"test" => return Err("swole test needs Unix process groups".to_owned()),
+			"doctor" => doctor::USAGE,
+			"quick" | "sim" | "bench" | "inspect" | "list" | "fingerprint" | "-h" | "--help" | "help" => USAGE,
+			_ => return Err(USAGE.to_owned()),
+		};
+		println!("{usage}");
+		return Ok(());
+	}
 	if let Some(mode) = Mode::parse(command) {
 		#[cfg(windows)]
 		match mode {
@@ -284,7 +294,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 				let counts = measure(Path::new("."), &options, &counter, true)?;
 				eprintln!("swole: fingerprint {}", counts.fingerprint);
 				print!("{}", metrics::table(&counts));
-				print!("{}", threaded(&counts));
+				print!("{}", caveats(&counts));
 				let pick = metrics::Pick::new(
 					counts.counts.keys().map(|name| (name.clone(), false)).collect(),
 					options.all_details,
@@ -312,10 +322,6 @@ fn cli(args: &[String]) -> Result<(), String> {
 		#[cfg(not(unix))]
 		"test" => Err("swole test needs Unix process groups".to_owned()),
 		"inspect" => inspect::inspect(rest),
-		"doctor" if rest.iter().any(|arg| arg == "--help" || arg == "-h") => {
-			println!("{}", doctor::USAGE);
-			Ok(())
-		}
 		"doctor" => doctor::doctor(rest),
 		"list" => {
 			let cargo = match rest.split_first() {
@@ -378,6 +384,54 @@ fn cli(args: &[String]) -> Result<(), String> {
 			Ok(())
 		}
 		_ => Err(USAGE.to_owned()),
+	}
+}
+
+/// Fails on what the first round measured that no count can be trusted with: a count taken once
+/// (its job not `repeated`) whose measured call read the host's environment or files, or whose
+/// harness never said which call it measured, and any job's untrusted allocation pass.
+fn untrusted(jobs: &[&Job], first: &[Vec<Found>], repeated: &[&Job]) -> Result<(), String> {
+	let mut unwatched = Vec::new();
+	let mut unpinned = Vec::new();
+	let mut heap = Vec::new();
+	for (job, found) in jobs.iter().zip(first) {
+		// A sampled count's spread already stands for what moves it.
+		let once = !repeated.iter().any(|again| std::ptr::eq(*again, *job));
+		for found in found {
+			// A count taken once is exact, which a read whose cost moves with the host would belie.
+			if once && !found.inputs.measured.is_empty() {
+				let reads: Vec<&str> = found.inputs.measured.iter().map(String::as_str).collect();
+				unpinned.push(format!("{}: its measured call {}", found.name, reads.join(", and ")));
+			}
+			// swole's harness says when it measures, so the trace can tell a read inside the count;
+			// without that every read would pass as setup's.
+			if once && job.watched() && !found.inputs.window {
+				unwatched.push(found.name.clone());
+			}
+			heap.extend(found.heap_input_error.clone());
+		}
+	}
+	// Every failure at once, so one run names all a suite must fix.
+	let mut errors = Vec::new();
+	if !unwatched.is_empty() {
+		errors.push(format!(
+			"{}\nnever said which call it measured, so swole cannot tell whether its count read the environment or \
+			 files",
+			unwatched.join("\n")
+		));
+	}
+	if !unpinned.is_empty() {
+		errors.push(format!(
+			"{}\nwhose cost moves with the host's environment and files, so an exact count would not repeat: make each \
+			 read in the benchmark's setup, which no count includes",
+			unpinned.join("\n")
+		));
+	}
+	errors.extend(heap);
+	if errors.is_empty() {
+		Ok(())
+	} else {
+		Err(errors.join("\n"))
 	}
 }
 
@@ -1003,6 +1057,9 @@ pub(crate) struct Counts {
 	pub spread: BTreeMap<String, (u64, u64)>,
 	/// The benchmarks beside which the process had other threads.
 	pub threaded: BTreeSet<String>,
+	/// The benchmarks that time themselves, whose count spans setup and teardown their own clock
+	/// leaves out.
+	pub self_timed: BTreeSet<String>,
 	/// The benchmarks whose count is a kept result of an earlier run, not measured by this one.
 	pub reused: BTreeSet<String>,
 	/// Every measure of each benchmark, the headline's among them, each the median of its samples
@@ -1039,6 +1096,7 @@ impl Counts {
 			counts: BTreeMap::new(),
 			spread: BTreeMap::new(),
 			threaded: BTreeSet::new(),
+			self_timed: BTreeSet::new(),
 			reused: BTreeSet::new(),
 			details: BTreeMap::new(),
 			functions: BTreeMap::new(),
@@ -1280,8 +1338,9 @@ pub(crate) fn indent(text: &str) -> String {
 	text.lines().map(|line| format!("swole: {line}\n")).collect()
 }
 
-/// A note naming the benchmarks beside which other threads ran, if any, and what that did.
-pub(crate) fn threaded(counts: &Counts) -> String {
+/// Notes naming the benchmarks beside which other threads ran, or that time themselves, if any,
+/// and what that did to their counts.
+pub(crate) fn caveats(counts: &Counts) -> String {
 	let mut out = String::new();
 	if !counts.threaded.is_empty() {
 		let names: Vec<&str> = counts.threaded.iter().map(String::as_str).collect();
@@ -1307,6 +1366,14 @@ pub(crate) fn threaded(counts: &Counts) -> String {
 			 {SAMPLES}, with their least and most ({}).\n",
 			unwatched.join(", "),
 			metrics::SAMPLED
+		);
+	}
+	if !counts.self_timed.is_empty() {
+		let names: Vec<&str> = counts.self_timed.iter().map(String::as_str).collect();
+		out += &format!(
+			"\n{} time themselves, so each count spans the whole call, with the setup and teardown their own clock \
+			 leaves out.\n",
+			names.join(", ")
 		);
 	}
 	out
@@ -1817,6 +1884,9 @@ fn measure_jobs_with(
 		if found.threaded {
 			counts.threaded.insert(found.name.clone());
 		}
+		if found.self_timed {
+			counts.self_timed.insert(found.name.clone());
+		}
 		if let Some(throughput) = found.throughput {
 			counts.throughput.insert(found.name.clone(), throughput);
 		}
@@ -1843,6 +1913,8 @@ fn measure_jobs_with(
 		})
 		.collect();
 	let repeated: Vec<&Job> = again.iter().map(|(job, _)| *job).collect();
+	// What fails the run is known from the first round, so fail before repeating any job.
+	untrusted(&jobs, &first, &repeated)?;
 	for round in 1..SAMPLES {
 		if repeated.is_empty() {
 			break;
@@ -1918,19 +1990,19 @@ fn measure_jobs_with(
 	}
 	let mut allocs: BTreeMap<String, Vec<Measure>> = BTreeMap::new();
 	// The crates of the workspace's own code, which a site of its allocations names first.
-	let own = if valgrind && options.programs.is_empty() {
+	let own = if (valgrind || translated) && options.programs.is_empty() {
 		cargo::crates(dir, &options.cargo)?
 	} else {
 		BTreeSet::new()
 	};
-	let mut invalid_heap_inputs = Vec::new();
 	for found in first.into_iter().flatten() {
-		invalid_heap_inputs.extend(found.heap_input_error);
 		if let Some(heap::Allocs::Counted { measures }) = found.allocs {
 			// Where a call's allocations came from must add up to what the allocation pass counted of
 			// the same call, as a count no other thread moved repeats; sites that do not are left out,
 			// and the counts, measured apart from them, stand.
-			if valgrind && let Some(count) = measures.iter().find(|measure| measure.name == "alloc_count") {
+			if (valgrind || translated)
+				&& let Some(count) = measures.iter().find(|measure| measure.name == "alloc_count")
+			{
 				let counted = (!found.threaded && count.spread.is_none()).then_some(count.value as u64);
 				match sites::checked(&found.stacks, &own, counted) {
 					Ok(sites) => {
@@ -1946,8 +2018,6 @@ fn measure_jobs_with(
 			counts.functions.insert(found.name, found.functions);
 		}
 	}
-	let mut unpinned = Vec::new();
-	let mut unwatched = Vec::new();
 	let mut digests = inputs::Digests::new();
 	for (name, taken) in samples {
 		let details: Vec<Vec<Measure>> = taken.iter().map(|(_, details)| details.clone()).collect();
@@ -1962,17 +2032,6 @@ fn measure_jobs_with(
 			counts.spread.insert(name.clone(), (taken[0], taken[taken.len() - 1]));
 		}
 		if let Some((trace, job)) = read.remove(&name) {
-			// A count taken once is exact, which a read whose cost moves with the host would belie;
-			// a sampled count's spread already stands for what moves it.
-			if taken.len() == 1 && !trace.measured.is_empty() {
-				let reads: Vec<&str> = trace.measured.iter().map(String::as_str).collect();
-				unpinned.push(format!("{name}: its measured call {}", reads.join(", and ")));
-			}
-			// swole's harness says when it measures, so the trace can tell a read inside the count;
-			// without that every read would pass as setup's.
-			if taken.len() == 1 && job.watched() && !trace.window {
-				unwatched.push(name.clone());
-			}
 			let build = &job.build;
 			let outside = job.input_roots(dir);
 			counts.files.insert(name.clone(), trace.files(dir));
@@ -2002,23 +2061,6 @@ fn measure_jobs_with(
 		}
 	}
 	counts.text = text;
-	if !unwatched.is_empty() {
-		return Err(format!(
-			"{}\nnever said which call it measured, so swole cannot tell whether its count read the environment or \
-			 files",
-			unwatched.join("\n")
-		));
-	}
-	if !unpinned.is_empty() {
-		return Err(format!(
-			"{}\nwhose cost moves with the host's environment and files, so an exact count would not repeat: make each \
-			 read in the benchmark's setup, which no count includes",
-			unpinned.join("\n")
-		));
-	}
-	if !invalid_heap_inputs.is_empty() {
-		return Err(invalid_heap_inputs.join("\n"));
-	}
 	std::fs::remove_dir_all(&work).map_err(|e| format!("cannot remove {}: {e}", work.display()))?;
 	if let Some(wanted) = &options.benchmarks {
 		if strict {
@@ -2034,6 +2076,7 @@ fn measure_jobs_with(
 		counts.counts.retain(|name, _| wanted.contains(name));
 		counts.spread.retain(|name, _| wanted.contains(name));
 		counts.threaded.retain(|name| wanted.contains(name));
+		counts.self_timed.retain(|name| wanted.contains(name));
 		counts.details.retain(|name, _| wanted.contains(name));
 		counts.functions.retain(|name, _| wanted.contains(name));
 		counts.callers.retain(|name, _| wanted.contains(name));
@@ -2397,6 +2440,8 @@ struct Found {
 	count: u64,
 	/// Whether the process had another thread beside it.
 	threaded: bool,
+	/// Whether it times itself, so its count spans more than its own clock does.
+	self_timed: bool,
 	/// The loaded libc identity reported by the benchmark process on Linux.
 	libc: Option<String>,
 	/// Every measure of it, its count's among them.
@@ -2519,7 +2564,7 @@ fn native(
 ) -> Measured {
 	let label = &job.label;
 	let mut every_thread = threaded;
-	let (values, first, libcs, throughput, runs, trace) = 'count: loop {
+	let (values, first, libcs, throughput, runs, trace, own) = 'count: loop {
 		// Each pass's process read what the first did, so their traces join, starting from the first's.
 		let mut trace: Option<inputs::Trace> = None;
 		let mut values = Vec::new();
@@ -2528,6 +2573,8 @@ fn native(
 		let mut libcs: Vec<(String, Option<String>)> = Vec::new();
 		let mut first: Option<perf::Reading> = None;
 		let mut throughput = None;
+		// Each benchmark a pass said times itself.
+		let mut own = BTreeSet::new();
 		for (i, pass) in passes.iter().enumerate() {
 			let dir = dir.join(format!("pass-{}", i + 1));
 			std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -2567,6 +2614,7 @@ fn native(
 				));
 			}
 			let text = printed(&path)?;
+			own.extend(perf::self_timed(&text));
 			let declared = metrics::Throughput::declared(&text).map_err(|err| format!("{label}: {err}"))?;
 			let declared = job.expect.as_ref().and_then(|name| declared.get(name).copied());
 			match &throughput {
@@ -2628,6 +2676,7 @@ fn native(
 			throughput,
 			runs,
 			trace.expect("a host that counts has a pass"),
+			own,
 		);
 	};
 	let libc = fingerprint::require_single_libc(
@@ -2648,6 +2697,7 @@ fn native(
 	// Before any median, which takes a measure by its name, could merge a counter with swole's own.
 	recorded::distinct(label, &details)?;
 	Ok(vec![Found {
+		self_timed: own.contains(&first.name),
 		name: first.name,
 		count,
 		// Counted by every thread once one ran, so sampled however this run went.
@@ -2831,6 +2881,7 @@ fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str, cpu: usize) ->
 		));
 	}
 	let threads = perf::threads(&stdout);
+	let own = perf::self_timed(&stdout);
 	let declared = metrics::Throughput::declared(&stdout).map_err(|err| format!("{label}: {err}"))?;
 	let mut recorded = recorded::parse(&stdout).map_err(|err| format!("{label}: {err}"))?;
 	let mut measured = Vec::new();
@@ -2842,6 +2893,7 @@ fn one(job: &Job, dir: &Path, preload: &Path, valgrind_dir: &str, cpu: usize) ->
 		recorded::distinct(&benchmark.name, &details)?;
 		measured.push(Found {
 			threaded: threads.contains(&benchmark.name),
+			self_timed: own.contains(&benchmark.name),
 			throughput: declared.get(&benchmark.name).copied(),
 			name: benchmark.name,
 			count: benchmark.costs.ir(),

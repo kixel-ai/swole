@@ -4,7 +4,7 @@
 mod bench;
 mod check;
 mod common;
-mod etw;
+mod help;
 mod inspect;
 mod run;
 mod test;
