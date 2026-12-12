@@ -7,4 +7,3 @@
 ## Plan
 
 - Found by `/quest-review` of [kixel-ai/swole#331](https://github.com/kixel-ai/swole/pull/331) (reviewer recommendation): about 80 lines of `Staged`'s `Mutex<BTreeMap>` serve no parallel caller once `quick` is gone.
-- Touches `bench.rs`'s heap pass, so land it after [windows-etw-and-injection](/quest/m0/prune/windows-etw-and-injection.md) or merge carefully.
