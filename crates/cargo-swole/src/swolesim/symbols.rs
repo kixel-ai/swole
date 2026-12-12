@@ -1,16 +1,31 @@
 //! Lazy symbolication of executed blocks: each object's ELF symbols, read the first time one of
-//! its blocks has a cost to report.
+//! its blocks is translated for counting, and its line tables, read only for `swole inspect`.
 
 use std::collections::HashMap;
 
-use object::{Object, ObjectSymbol, SymbolKind};
+use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};
 
 use super::mem::Mem;
 
+/// What Callgrind names the file of code with no line.
+const UNKNOWN: &str = "???";
+
 struct Symbols {
 	absolute: bool,
-	/// (start, end, mangled name), sorted; names demangle only when a cost is reported.
+	/// (start, end, mangled name), sorted; names demangle once per translated block.
 	funcs: Vec<(u64, u64, &'static str)>,
+	/// The PLT stubs' ranges, which Callgrind skips: a call through one is a call of its target.
+	plt: Vec<(u64, u64)>,
+}
+
+/// Where a translated block lies: its function, as [`Symbolizer::function`] names it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Place {
+	pub function: u32,
+	/// Whether the block starts its function, so a jump to it is a tail call.
+	pub entry: bool,
+	/// Whether the block is a PLT stub, which belongs to no function of its own.
+	pub skip: bool,
 }
 
 #[derive(Default)]
@@ -18,6 +33,10 @@ pub struct Symbolizer {
 	objects: HashMap<String, Option<Symbols>>,
 	/// Each object's load base: the start of its mapping at file offset 0.
 	pub bases: HashMap<String, u64>,
+	/// Every function a place named, as (object, demangled name), by id.
+	functions: Vec<(String, String)>,
+	ids: HashMap<(String, String), u32>,
+	lines: HashMap<String, Option<addr2line::Loader>>,
 }
 
 /// `path`'s bytes, mapped rather than read, so only the pages the symbol tables occupy fault in.
@@ -43,20 +62,33 @@ pub fn map(path: &str) -> Option<&'static [u8]> {
 fn read(path: &str) -> Option<Symbols> {
 	let data = map(path)?;
 	let file = object::File::parse(data).ok()?;
-	let mut funcs: Vec<(u64, u64, &'static str)> = file
+	// Of the aliases at one address, the name Valgrind prefers: a global one, then the fewest
+	// leading underscores, then the shortest, so glibc's `malloc` over `__GI___libc_malloc`.
+	let mut named: Vec<(u64, bool, usize, usize, &'static str, u64)> = file
 		.symbols()
 		.chain(file.dynamic_symbols())
 		.filter(|s| s.kind() == SymbolKind::Text && s.size() > 0)
 		.filter_map(|s| {
 			let name = s.name().ok()?;
-			Some((s.address(), s.address() + s.size(), name))
+			let underscores = name.len() - name.trim_start_matches('_').len();
+			Some((s.address(), !s.is_global(), underscores, name.len(), name, s.size()))
 		})
 		.collect();
-	funcs.sort();
-	funcs.dedup_by_key(|f| f.0);
+	named.sort();
+	named.dedup_by_key(|f| f.0);
+	let funcs = named
+		.into_iter()
+		.map(|(address, .., name, size)| (address, address + size, name))
+		.collect();
+	let plt = file
+		.sections()
+		.filter(|s| matches!(s.name(), Ok(".plt" | ".plt.sec" | ".plt.got" | ".iplt")))
+		.map(|s| (s.address(), s.address() + s.size()))
+		.collect();
 	Some(Symbols {
 		absolute: file.kind() == object::ObjectKind::Executable,
 		funcs,
+		plt,
 	})
 }
 
@@ -67,29 +99,66 @@ impl Symbolizer {
 		}
 	}
 
-	/// The object and function `addr` belongs to.
-	pub fn lookup(&mut self, mem: &Mem, addr: u64) -> (String, String) {
-		let Some((_, map)) = mem.find(addr) else {
-			return ("???".into(), format!("{addr:#x}"));
-		};
-		let Some((path, _)) = &map.file else {
-			return ("???".into(), format!("{addr:#x}"));
-		};
-		let short = path.rsplit('/').next().unwrap_or(path).to_owned();
+	/// The object file `addr` belongs to and its address as that file lays it out.
+	fn object<'a>(&mut self, mem: &'a Mem, addr: u64) -> Option<(&'a str, Option<u64>)> {
+		let (_, map) = mem.find(addr)?;
+		let (path, _) = map.file.as_ref()?;
 		let Some(base) = self.bases.get(path).copied() else {
-			return (short, format!("{addr:#x}"));
+			return Some((path, None));
 		};
 		let syms = self.objects.entry(path.clone()).or_insert_with(|| read(path));
-		let vaddr = if syms.as_ref().is_some_and(|syms| syms.absolute) {
-			addr
-		} else {
-			addr - base
+		let absolute = syms.as_ref().is_some_and(|syms| syms.absolute);
+		Some((path, Some(if absolute { addr } else { addr - base })))
+	}
+
+	/// The function the block at `addr` belongs to.
+	pub fn place(&mut self, mem: &Mem, addr: u64) -> Place {
+		let (object, name, entry, skip) = match self.object(mem, addr) {
+			None => ("???".to_owned(), format!("{addr:#x}"), false, false),
+			Some((path, None)) => (crate::callgrind::object(path), format!("{addr:#x}"), false, false),
+			Some((path, Some(vaddr))) => {
+				let syms = self.objects[path].as_ref();
+				let skip = syms.is_some_and(|s| s.plt.iter().any(|&(start, end)| (start..end).contains(&vaddr)));
+				let func = syms.and_then(|s| {
+					let i = s.funcs.partition_point(|f| f.0 <= vaddr).checked_sub(1)?;
+					let f = &s.funcs[i];
+					(vaddr < f.1).then_some(f)
+				});
+				let (name, entry) = match func {
+					Some(f) => (format!("{:#}", rustc_demangle::demangle(f.2)), f.0 == vaddr),
+					None => (format!("{vaddr:#x}"), false),
+				};
+				(crate::callgrind::object(path), name, entry, skip)
+			}
 		};
-		let name = syms.as_ref().and_then(|s| {
-			let i = s.funcs.partition_point(|f| f.0 <= vaddr).checked_sub(1)?;
-			let f = &s.funcs[i];
-			(vaddr < f.1).then(|| format!("{:#}", rustc_demangle::demangle(f.2)))
-		});
-		(short, name.unwrap_or_else(|| format!("{vaddr:#x}")))
+		let next = self.functions.len() as u32;
+		let function = *self.ids.entry((object.clone(), name.clone())).or_insert(next);
+		if function == next {
+			self.functions.push((object, name));
+		}
+		Place { function, entry, skip }
+	}
+
+	/// The (object, name) of a function [`Symbolizer::place`] named.
+	pub fn name(&self, function: u32) -> &(String, String) {
+		&self.functions[function as usize]
+	}
+
+	/// The instruction at `addr`: its address as its file lays it out, and the source file and
+	/// line its innermost inlined frame names, line 0 when it names none, or [`UNKNOWN`] and 0.
+	pub fn line(&mut self, mem: &Mem, addr: u64) -> (u64, String, u64) {
+		let Some((path, Some(vaddr))) = self.object(mem, addr) else {
+			return (addr, UNKNOWN.to_owned(), 0);
+		};
+		let loader = self
+			.lines
+			.entry(path.to_owned())
+			.or_insert_with(|| addr2line::Loader::new(path).ok());
+		let location = loader
+			.as_ref()
+			.and_then(|loader| loader.find_location(vaddr).ok().flatten())
+			.and_then(|location| Some((location.file?.to_owned(), location.line.map_or(0, u64::from))));
+		let (file, line) = location.unwrap_or_else(|| (UNKNOWN.to_owned(), 0));
+		(vaddr, file, line)
 	}
 }
