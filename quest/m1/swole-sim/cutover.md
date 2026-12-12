@@ -40,7 +40,6 @@ Implementation guidance:
 
 - [SwoleSim callers, source lines, and allocation-site stacks](/quest/m1/swole-sim/attribution.md) - attribution parity before cutover
 - [SwoleSim instruction fidelity, synthesized cache CPUID, and SMC handling](/quest/m1/swole-sim/fidelity.md) - closes silent accuracy gaps before cutover
-- [SwoleSim threads, signals, and execve for --program](/quest/m1/swole-sim/runtime.md) - closes runtime lifecycle gaps before cutover
 
 ## Closes
 

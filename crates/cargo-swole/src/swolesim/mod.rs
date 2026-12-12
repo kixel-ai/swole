@@ -151,6 +151,22 @@ fn xcr0() -> u64 {
 
 /// The executable this worker runs, which a failure names.
 static IMAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// Where this image's failure is recorded, so a program's shell that carries on past the failed
+/// process still fails the run.
+static FAILED: std::sync::OnceLock<Failed> = std::sync::OnceLock::new();
+
+struct Failed {
+	reports: PathBuf,
+	image: u32,
+}
+
+impl Failed {
+	/// The file this image, in the calling process, records its failure in.
+	fn path(&self) -> PathBuf {
+		// SAFETY: getpid has no preconditions.
+		self.reports.join(format!("{}-{}.failed", unsafe { libc::getpid() }, self.image))
+	}
+}
 
 #[derive(Serialize, Deserialize)]
 struct Request {
@@ -259,9 +275,13 @@ pub(crate) fn worker() -> Result<(), String> {
 	}
 	std::panic::set_hook(Box::new(|err| {
 		// A program's processes can run any image: name the one that failed.
-		match IMAGE.get() {
-			Some(image) => eprintln!("swole: SwoleSim running {image} {err}"),
-			None => eprintln!("swole: SwoleSim {err}"),
+		let message = match IMAGE.get() {
+			Some(image) => format!("SwoleSim running {image} {err}"),
+			None => format!("SwoleSim {err}"),
+		};
+		eprintln!("swole: {message}");
+		if let Some(failed) = FAILED.get() {
+			let _ = std::fs::write(failed.path(), &message);
 		}
 		// SAFETY: an error in translated code must never unwind across the context switch.
 		unsafe { libc::_exit(125) };
@@ -294,6 +314,12 @@ pub(crate) fn worker() -> Result<(), String> {
 	let envp = strings(env)?;
 	let program = String::from_utf8(program).map_err(|_| "SwoleSim requires a UTF-8 guest executable path")?;
 	let _ = IMAGE.set(program.clone());
+	if let Some(reports) = &launch.reports {
+		let _ = FAILED.set(Failed {
+			reports: reports.clone(),
+			image: launch.image,
+		});
+	}
 
 	let scratch = state::install()?;
 	let altstack = signal::install();
@@ -366,6 +392,10 @@ fn reports(dir: &Path) -> Result<Vec<Report>, String> {
 		.collect::<Result<_, _>>()
 		.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
 	paths.sort();
+	// A failed image's own error comes first: what the others measured is incomplete without it.
+	if let Some(failed) = paths.iter().find(|path| path.extension().is_some_and(|ext| ext == "failed")) {
+		return Err(std::fs::read_to_string(failed).map_err(|e| format!("cannot read {}: {e}", failed.display()))?);
+	}
 	paths
 		.iter()
 		.map(|path| {

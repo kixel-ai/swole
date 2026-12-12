@@ -177,20 +177,20 @@ Each comparison below hashed the full dump of every row: the fixture, moq's `bou
 
 What the prototype leaves out, each failing loud today unless noted.
 
-- **Threads (`clone`).** No guest threads. `sim` runs multithreaded benchmarks today; the fixture's
-  `handed` stops under the prototype, since the guest sees one CPU. A production backend needs one
-  translated context per guest thread. Valgrind runs one thread at a time in an order that can vary,
-  so `sim` resamples threaded benchmarks and labels them; a deterministic scheduler is needed only to
+- **Threads (`clone`).** SwoleSim runs each guest thread on a host thread of its own, its scratch
+  behind its GS base, and, as Valgrind does, lets one run at a time under a ticket lock, handed over
+  at code-cache exits, `sched_yield` and `nanosleep`, and blocking `futex` waits and `wait4`, which
+  run unlocked. Which thread runs next depends on host timing, so `sim` resamples a benchmark
+  another thread ran beside and labels it `threaded`; a deterministic scheduler is needed only to
   report them as exact.
-- **Absolute scratch state.** The translator's state sits at fixed addresses below 2 GiB, which a
-  non-PIE executable, a guest `MAP_FIXED` or `MAP_32BIT` mapping could collide with (the prototype
-  loads PIE only), and which one thread at a time can use. Per-thread state needs a segment base or
-  a per-thread region.
 - **Heap across setup.** Allocation hooks run only inside the bracket, so frees of setup allocations
   are lost; `sim`'s `retained_bytes` and `setup_bytes` need them tracked from the start.
-- **Signals and `rt_sigreturn`.** Handlers are recorded and never delivered, which is enough for
-  the measured benchmarks but not for `SIGSEGV`-driven guard pages, timers, or a benchmark that
-  raises a signal. Delivery needs a signal frame built at a translated block boundary.
+- **Signals and `rt_sigreturn`.** Dispositions, masks, and alternate stacks are the guest's own. A
+  fault or trap a guest instruction raises is delivered at that instruction, its translation's
+  spills undone, and a signal another thread or process sends at the next block boundary, each
+  through a frame laid out as Linux's `setup_rt_frame`, which `rt_sigreturn` restores. A
+  default-action signal kills the guest with it, as the guest's stack-overflow guard does.
+  `sigsuspend`, `sigtimedwait`, `sigqueue`, and `pause` fail loud.
 - **`REP` string instructions** count one Ir and a range of addresses. `cmps` and `scas` that stop
   early still count the whole range, and a backward (`DF=1`) copy is costed as forward. Silent.
 - **AVX-512 and AVX2 gather and scatter** copy through and run correctly, but their addresses
@@ -199,9 +199,11 @@ What the prototype leaves out, each failing loud today unless noted.
   through; SwoleSim now hides AVX-512, AVX10, AMX and APX from the guest's CPUID (`POLICY` v2), as
   their masked and tile accesses fail the translator, so code dispatched at runtime counts its
   fallback and `sim` names the hidden features. Code built with them enabled still fails.
-- **`execve` and `--program`.** No exec. `sim --program` runs benchmarks inside a program a shell
-  command starts, which needs the translator to follow `execve` and every child process, loading
-  each image again in place.
+- **`execve`, `fork`, and `--program`.** A forked guest forks the translator, which unshares its
+  code cache, and `vfork` runs as `fork`. `execve` loads the new image in a fresh translator, which
+  writes a report of its own beside the others, so `sim --program` follows every process its shell
+  starts. A measured call that execs fails, as do `execveat` and `prctl` options but
+  `PR_SET_NAME` and `PR_SET_MM`, which the guest is pinned without the privilege for.
 - **Per-call and per-line attribution.** swole reads each function's callers with their inclusive
   costs (hot functions, attribution), source lines (`inspect`), and allocation-site stacks from
   Callgrind's output. The prototype has self costs by function only. Callers and inclusive costs
@@ -229,7 +231,7 @@ What the prototype leaves out, each failing loud today unless noted.
 | Cache and branch simulation | built in | Cachegrind's caches; its own predictor |
 | Per-function self cost | yes | yes, from ELF symbols |
 | Callers, lines, allocation sites | yes | not built |
-| Threads, signals, exec | yes | not built |
+| Threads, signals, exec | yes; threads resampled and labeled | SwoleSim: the same |
 | Maintenance | stock Valgrind, pinned; preload and padding around it, and `ud2` patching planned | about 2,500 lines of Rust in `cargo-swole`; no C, no GPL |
 
 ### Reproduce

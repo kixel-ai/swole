@@ -196,7 +196,7 @@ impl Observations {
 		let call = match call {
 			EnvCall::Getenv => "getenv",
 			EnvCall::SecureGetenv => "secure_getenv",
-			EnvCall::Change => unreachable!("environment mutation fails on entry"),
+			EnvCall::Change => unreachable!("an environment change looks nothing up"),
 		};
 		self.record(format!(
 			"setup {call} {} 0 {} {}",
@@ -207,10 +207,13 @@ impl Observations {
 	}
 
 	pub fn enter(&mut self, call: EnvCall, gpr: &[u64; 16], measured: bool) -> Option<u64> {
-		assert!(
-			!matches!(call, EnvCall::Change),
-			"unsupported guest environment mutation"
-		);
+		if matches!(call, EnvCall::Change) {
+			assert!(!measured, "its measured call changed the environment");
+			// What the guest then reads of its environment may come from a variable the launch
+			// passed but no lookup named, so every variable becomes an input.
+			self.enumerated = true;
+			return None;
+		}
 		if self.lookup.is_some() {
 			return None;
 		}

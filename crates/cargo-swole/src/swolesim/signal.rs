@@ -278,7 +278,7 @@ pub fn fault(d: &mut Dbt, s: &mut State, fault: &Fault) -> u64 {
 	let signal = fault.signal as i32;
 	let [handler, ..] = d.sigactions[signal as usize - 1];
 	if handler <= 1 || s.sigmask & bit(signal) != 0 {
-		die(signal, fault.rip, Some(fault.addr));
+		die(d, s, signal, fault.rip, Some(fault.addr));
 	}
 	let info = Info {
 		code: fault.code as i32,
@@ -316,16 +316,20 @@ fn take(d: &mut Dbt, s: &mut State, signal: i32, info: Info, rip: u64, fault: Op
 			libc::SIGSTOP | libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU => {
 				panic!("unsupported guest stop by signal {signal}")
 			}
-			_ => die(signal, rip, None),
+			_ => die(d, s, signal, rip, None),
 		},
 		_ => Some(frame(d, s, signal, info, rip, fault, action)),
 	}
 }
 
 /// Ends the process by `signal`, as its default action does natively.
-fn die(signal: i32, rip: u64, addr: Option<u64>) -> ! {
+fn die(d: &mut Dbt, s: &mut State, signal: i32, rip: u64, addr: Option<u64>) -> ! {
 	let addr = addr.map_or_else(String::new, |addr| format!(" accessing {addr:#x}"));
 	eprintln!("swole: SwoleSim's guest died of signal {signal} at {rip:#x}{addr}");
+	// What it measured before still counts, as Callgrind's dumps outlive a process a program
+	// kills.
+	d.drain_all(s);
+	d.report();
 	// SAFETY: restores the default action, which ends this process, and raises it unblocked.
 	unsafe {
 		libc::signal(signal, libc::SIG_DFL);
@@ -491,7 +495,7 @@ pub fn sigreturn(d: &mut Dbt, s: &mut State) -> u64 {
 		);
 		let (features, compacted): (u64, u64) = (read(fpstate + 512), read(fpstate + 520));
 		if features & !super::xcr0() != 0 || compacted != 0 || read::<u32>(fpstate + 24) & !0xffff != 0 {
-			die(libc::SIGSEGV, rip, None);
+			die(d, s, libc::SIGSEGV, rip, None);
 		}
 		// SAFETY: copies a checked standard-format save area into the thread's.
 		unsafe { std::ptr::copy_nonoverlapping(fpstate as *const u8, xsave as *mut u8, d.xsave_size as usize) };

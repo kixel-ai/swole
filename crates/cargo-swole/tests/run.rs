@@ -5335,8 +5335,8 @@ fn swolesim_counts_other_threads_and_labels_them() {
 	}
 }
 
-/// A program's shell forks and execs one process, then execs a shell in its own place, which
-/// execs another: SwoleSim follows each, counting what every image measured, the same each run.
+/// A program's shell forks and execs `env`, which execs one process, then execs a shell in its
+/// own place, which execs another: SwoleSim follows each, counting what every image measured, the same each run.
 /// A child's signal to its parent reaches the parent's handler, which names the last.
 #[test]
 fn swolesim_follows_every_process_a_program_starts() {
@@ -5344,7 +5344,7 @@ fn swolesim_follows_every_process_a_program_starts() {
 	let me = std::env::current_exe().unwrap();
 	let me = me.to_str().unwrap().replace('\'', r"'\''");
 	let program = format!(
-		"b=missed; trap b=trapped USR1; sh -c 'kill -USR1 $PPID'; {FIXTURE}=a=1000 '{me}'; \
+		"b=missed; trap b=trapped USR1; sh -c 'kill -USR1 $PPID'; env {FIXTURE}=a=1000 '{me}'; \
 		 {FIXTURE}=$b=2000 exec sh -c 'exec \"$0\"' '{me}'"
 	);
 	let run = || {
@@ -5367,6 +5367,26 @@ fn swolesim_follows_every_process_a_program_starts() {
 	// The loop dominates each count, so twice the iterations is near twice the count.
 	assert!((1.9..2.1).contains(&(b / a)), "{a} {b}");
 	assert_eq!(run(), [a, b]);
+}
+
+/// A process SwoleSim cannot run fails the run, though the program's shell carries on past it
+/// to one that measures.
+#[test]
+fn swolesim_fails_a_program_whose_process_it_cannot_run() {
+	let dir = scratch("swolesim-program-failed");
+	let me = std::env::current_exe().unwrap();
+	let me = me.to_str().unwrap().replace('\'', r"'\''");
+	let program = format!("sh -c 'kill -STOP $$'; {FIXTURE}=a=1000 '{me}'");
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["sim", "--no-cache", "--program", &program])
+		.current_dir(&dir)
+		.env("SWOLE_SIM_BACKEND", "swolesim")
+		.env_remove("GITHUB_STEP_SUMMARY")
+		.output()
+		.unwrap();
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success(), "{stderr}");
+	assert!(stderr.contains("unsupported guest stop by signal 19"), "{stderr}");
 }
 
 #[test]

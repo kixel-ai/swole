@@ -1227,6 +1227,9 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		libc::SYS_set_robust_list => 0,
 		// A thread's name is for debuggers, which never see the guest's.
 		libc::SYS_prctl if a[0] == libc::PR_SET_NAME as u64 => 0,
+		// Rewriting the argument area needs CAP_SYS_RESOURCE, which the guest is pinned without, as
+		// coreutils' `env` finds when it renames itself.
+		libc::SYS_prctl if a[0] == libc::PR_SET_MM as u64 => -(libc::EPERM as i64),
 		libc::SYS_prctl => panic!("unsupported prctl option {}", a[0]),
 		libc::SYS_madvise => {
 			// Glibc probes MADV_GUARD_INSTALL before falling back to mprotect for guard pages.
