@@ -240,7 +240,8 @@ library counts every thread's, also names one there idle). Windows leaves covera
 names no thread, because a thread created to skip those notifications goes unseen however long it
 lives. With the thread-start interposer a case it names no thread for ran alone, so swole counts a case
 again under Valgrind only when it names one, or when the program is a `--program`, whose threads
-swole cannot see.
+swole cannot see. It prints `swole timer own <name>` beside the count of a case that times itself,
+whose count spans the whole call, setup and teardown its own clock leaves out among it.
 
 With `SWOLE_COUNTERS` set to how many Linux perf counters swole opened on the process before it
 ran the target, as `<rdpmc>+<read>` for a pass without inheritance, it starts them all after the

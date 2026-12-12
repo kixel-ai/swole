@@ -840,6 +840,16 @@ fn counts_each_harness_benchmark_alone_without_its_setup() {
 	// but no rate, since sim measures no native time; one that declares none, neither.
 	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(report).unwrap()).unwrap();
 	assert_eq!(report["schema_version"], 2);
+	// A benchmark that times itself is labeled so, since its count spans what its clock leaves out.
+	let entry = |name: &str| report["benchmarks"][format!("crates/swole/benches/fixture.rs::{name}")].clone();
+	assert_eq!(entry("timed")["self_timed"], true, "{report:#}");
+	assert!(entry("alone").get("self_timed").is_none(), "{report:#}");
+	let stdout = String::from_utf8_lossy(&out.stdout);
+	assert!(
+		stdout.lines().any(|line| line.contains("fixture.rs::timed")
+			&& line.contains("time themselves, so each count spans the whole call")),
+		"{stdout}"
+	);
 	let head = |name: &str| report["benchmarks"][format!("crates/swole/benches/fixture.rs::{name}")]["head"].clone();
 	for (name, per, amount) in [("sized[2000]", "byte", 2000.0), ("alone", "item", 1000.0)] {
 		let head = head(name);
@@ -1064,6 +1074,11 @@ fn counts_with_perf_counters_what_valgrind_does() {
 	let per_byte = head["instructions:u/byte"]["value"].as_f64().unwrap();
 	assert!((per_byte * 2000.0 / instructions - 1.0).abs() < 1e-3, "{head}");
 	assert!(head.get("throughput").is_none(), "{head}");
+	assert_eq!(
+		report["benchmarks"][format!("{file}timed")]["self_timed"],
+		true,
+		"{report:#}"
+	);
 	let all = table(&out.stdout);
 	let sim = harness(&["sim"]);
 	assert!(sim.status.success(), "{}", String::from_utf8_lossy(&sim.stderr));
@@ -2248,6 +2263,23 @@ fn path() -> bool {
 	std::path::Path::new("/envfp-inside").exists()
 }
 
+/// Marks each process that sets it up, so a test can count how many ran.
+fn mark() {
+	if let Some(path) = std::env::var_os("ENVFP_MARKS") {
+		use std::io::Write;
+		let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+		file.write_all(b"ran\n").unwrap();
+	}
+}
+
+/// Reads the variable in its measured call, as `variable` does, but beside another thread, so
+/// its count is sampled and its spread stands for what the read moves.
+#[swole::bench(setup = mark)]
+fn threaded(_: &()) -> bool {
+	let read = std::env::var_os("ENVFP_INSIDE").is_some();
+	std::thread::spawn(move || read).join().unwrap()
+}
+
 fn main() {
 	swole::main();
 }
@@ -2276,7 +2308,14 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 			.env("CARGO_TARGET_DIR", common::tmpdir().join("env-target"))
 			.env("CARGO_NET_OFFLINE", "true")
 			.env_remove("GITHUB_STEP_SUMMARY");
-		for name in ["ENVFP_RUN", "ENVFP_ARGS", "ENVFP_MACRO", "ENVFP_BUILD", "ENVFP_INSIDE"] {
+		for name in [
+			"ENVFP_RUN",
+			"ENVFP_ARGS",
+			"ENVFP_MACRO",
+			"ENVFP_BUILD",
+			"ENVFP_INSIDE",
+			"ENVFP_MARKS",
+		] {
 			command.env_remove(name);
 		}
 		command.envs(vars.iter().copied());
@@ -2455,7 +2494,29 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 			"{mode}: {err}"
 		);
 		assert!(!err.contains("inside.rs::once: its measured call"), "{mode}: {err}");
+		assert!(!err.contains("inside.rs::threaded: its measured call"), "{mode}: {err}");
 	}
+	// The first round alone shows the reads that fail the run, so a sampled benchmark beside them
+	// never counts again, while alone its read passes.
+	let marks = cache.join("marks");
+	let ran = |args: &[&str]| {
+		let _ = std::fs::remove_file(&marks);
+		let (out, _) = run(
+			"sim",
+			&repo,
+			&[("ENVFP_INSIDE", "1"), ("ENVFP_MARKS", marks.to_str().unwrap())],
+			args,
+		);
+		(out, std::fs::read_to_string(&marks).unwrap_or_default().lines().count())
+	};
+	let sampled = cache.join("sampled");
+	std::fs::write(&sampled, "a/benches/inside.rs::threaded\n").unwrap();
+	let (out, alone) = ran(&["--benchmarks", sampled.to_str().unwrap(), "--", "--bench", "inside"]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let (out, beside) = ran(&["--", "--bench", "inside"]);
+	assert!(!out.status.success());
+	// Four repeat rounds, each a process of its own, ran alone and none beside the failures.
+	assert_eq!(beside + 4, alone, "{}", String::from_utf8_lossy(&out.stderr));
 	// Natively, the benchmarks read what they read under Valgrind, and swole's own `LD_PRELOAD`,
 	// which the harness looks up, enters no hash.
 	let (out, report) = run("quick", &repo, &[], &["--", "--bench", "e"]);

@@ -46,7 +46,8 @@ const RAN: &str = "swole ran ";
 /// before `bytes` or `items`, how many, and its name.
 const THROUGHPUT: &str = "swole throughput ";
 
-/// What a benchmark that times itself prints before its first sample, with its name.
+/// What a benchmark that times itself prints, with its name, before its first sample, or beside
+/// its count.
 const OWN_TIMER: &str = "swole timer own ";
 
 /// What a timed run prints, alone on a line, before each sample's nanoseconds.
@@ -364,6 +365,7 @@ fn run() -> Result<(), String> {
 		recorded::reset();
 		let calls = sampler.count(&meter, iterations);
 		let values = recorded::values();
+		let self_timed = sampler.self_timed();
 		drop(sampler);
 		recorded::check().map_err(|err| format!("{name}: {err}"))?;
 		let watch = meter.finish().map_err(|err| format!("{name}: {err}"))?;
@@ -388,6 +390,10 @@ fn run() -> Result<(), String> {
 		}
 		if watch.threaded == Some(true) {
 			record(format_args!("{THREADED}{name}"))?;
+		}
+		// A count spans the whole call, not only what the benchmark's own clock times.
+		if self_timed {
+			record(format_args!("{OWN_TIMER}{name}"))?;
 		}
 		if let Some(usage) = watch.usage {
 			record(format_args!("{RUSAGE}{usage}"))?;

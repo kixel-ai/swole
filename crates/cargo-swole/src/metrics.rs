@@ -440,6 +440,10 @@ pub fn report(
 		if threaded || !(unwatched(counts) || base.is_some_and(unwatched)) {
 			entry.insert("threaded".to_owned(), threaded.into());
 		}
+		// Its count spans setup and teardown its own clock leaves out.
+		if counts.self_timed.contains(name) || base.is_some_and(|base| base.self_timed.contains(name)) {
+			entry.insert("self_timed".to_owned(), true.into());
+		}
 		benchmarks.insert(name.clone(), entry);
 	}
 	let base_sha = sha.map(|commit| ReportBase { commit, host: None });
@@ -997,6 +1001,7 @@ mod tests {
 			counts: names.iter().map(|(name, ir)| ((*name).to_owned(), *ir)).collect(),
 			spread: Default::default(),
 			threaded: Default::default(),
+			self_timed: Default::default(),
 			reused: Default::default(),
 			details: names
 				.iter()

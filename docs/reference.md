@@ -44,7 +44,8 @@ or Nix build of a revision pairs with the harness at that same revision, since t
 sharing a version pass the check. Outside Nix, put Valgrind 3.20 or later on `PATH`
 for `sim` and `inspect` (but not `inspect --native`), and `objdump` for `inspect`.
 
-Run `swole --help` for the installed runner's full command and option list.
+Run `swole --help` for the installed runner's full command and option list; every subcommand
+also takes `--help` or `-h`.
 
 ```text
 swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
@@ -391,7 +392,8 @@ under it; a process's look at itself, under
 host: glibc's `getenv` scans the environment in order, so another variable before it moves the
 count, and a file's contents are the host's. So an exact count whose call reads a variable or a
 path fails the run, naming each read: read it in the benchmark's setup, which no count
-includes. A count's call follows one the harness does not count, so a
+includes. Every such failure, and an untrusted allocation pass, is found from the first round, so
+the run fails before it counts any sampled benchmark again. A count's call follows one the harness does not count, so a
 read a library makes once a process, as aws-lc's first draw of randomness stats
 `/dev/sysgenid`, lands outside it. A harness that never says which call it measures fails an
 exact count, since its reads would all pass as setup's, and so does another library in
@@ -1388,7 +1390,9 @@ fingerprint and its inputs, the base's commit when there is one, and for each be
 side's measures by name, each a `value` and a `unit` (a call's share, for `bench`), and for one
 counted several times, the `lower` and `upper` of its samples, for `sim` every
 [simulated event](#simulated-cycles) and the estimated cycles, whether
-another thread ran beside it, the `text_bytes` of the executable it ran in by side, for a `sim`
+another thread ran beside it, `"self_timed": true` for a benchmark that times itself (whose
+`quick` and `sim` count spans the whole call, setup and teardown its own clock leaves out among
+it, as a note under the table also says), the `text_bytes` of the executable it ran in by side, for a `sim`
 run without `<base>` each benchmark's [hot functions](#hot-functions) as `functions`, for `quick`
 compares each measure's learned [noise floors](#noise-floors) as `noise`. In a `bench` report,
 each side's `time` is the duration it measured. The benchmark's `timers` object has `"wall"` or
