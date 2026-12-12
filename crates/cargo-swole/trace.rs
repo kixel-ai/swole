@@ -17,10 +17,7 @@ use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering::*};
 
 // What `real!` reaches by name.
-use super::{RTLD_NEXT, Syscall, abort, dlsym, dlvsym, errno, set_errno};
-
-#[path = "stat.rs"]
-mod stat;
+use super::{RTLD_NEXT, abort, dlsym, dlvsym, errno, set_errno};
 
 unsafe extern "C" {
 	fn getpid() -> c_int;
@@ -249,17 +246,14 @@ unsafe impl<T> Sync for Shared<T> {}
 /// readable open, with its resolved path and identity, at typical path lengths.
 const TRACE_ARENA: usize = 1 << 22;
 
-/// The cache sidecar's bytes. Its records carry no readable open's stamp, so they need no more room.
-const CACHE_ARENA: usize = 1 << 20;
-
 /// How many distinct records fit, a power of two, three quarters of which are ever filled.
 const SLOTS: usize = 1 << 14;
 
 /// Each distinct read, once: an arena of records and an open-addressed table of where each
 /// starts, so a read repeated in a loop takes no more room. Its own static pages, since the
 /// allocator may be the one the allocation pass counts.
-struct Recorder<const ARENA: usize> {
-	arena: [u8; ARENA],
+struct Recorder {
+	arena: [u8; TRACE_ARENA],
 	used: usize,
 	/// Each record's offset in the arena, plus one; zero for an empty slot.
 	slots: [u32; SLOTS],
@@ -268,9 +262,7 @@ struct Recorder<const ARENA: usize> {
 	full: bool,
 }
 
-static RECORDER: Shared<Recorder<TRACE_ARENA>> = Shared(UnsafeCell::new(Recorder::EMPTY));
-// Cache evidence has its own budget so exhausting it only affects reuse.
-static CACHE: Shared<Recorder<CACHE_ARENA>> = Shared(UnsafeCell::new(Recorder::EMPTY));
+static RECORDER: Shared<Recorder> = Shared(UnsafeCell::new(Recorder::EMPTY));
 static LOCK: AtomicBool = AtomicBool::new(false);
 
 /// The directory `SWOLE_INPUTS` named as the library loaded, NUL-terminated, or empty.
@@ -300,9 +292,9 @@ fn le<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
 	bytes.get(at..at.checked_add(N)?)?.try_into().ok()
 }
 
-impl<const ARENA: usize> Recorder<ARENA> {
+impl Recorder {
 	const EMPTY: Self = Self {
-		arena: [0; ARENA],
+		arena: [0; TRACE_ARENA],
 		used: 0,
 		slots: [0; SLOTS],
 		len: 0,
@@ -373,13 +365,13 @@ impl<const ARENA: usize> Recorder<ARENA> {
 	}
 }
 
-/// Runs `f` on the recorders, under their shared lock.
-fn locked<R>(f: impl FnOnce(&mut Recorder<TRACE_ARENA>, &mut Recorder<CACHE_ARENA>) -> R) -> R {
+/// Runs `f` on the recorder, under its lock.
+fn locked<R>(f: impl FnOnce(&mut Recorder) -> R) -> R {
 	while LOCK.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
 		core::hint::spin_loop();
 	}
-	// SAFETY: the lock gives this thread the recorders alone.
-	let out = unsafe { f(&mut *RECORDER.0.get(), &mut *CACHE.0.get()) };
+	// SAFETY: the lock gives this thread the recorder alone.
+	let out = unsafe { f(&mut *RECORDER.0.get()) };
 	LOCK.store(false, Release);
 	out
 }
@@ -408,12 +400,7 @@ unsafe fn bytes<'a>(s: *const c_char) -> &'a [u8] {
 /// Records the read `call` made of `subject`, with `flags`, the call's own, and what it found:
 /// `result`, and `detail`, such as a value's hash or a link's target.
 fn record(call: Call, result: i32, flags: c_int, subject: &[&[u8]], detail: &[&[u8]]) {
-	record_in(MEASURING.load(Relaxed), call, result, flags, subject, detail, None);
-}
-
-enum Evidence<'a> {
-	Descriptor(c_int, &'a [u8]),
-	Stat(&'a [u8]),
+	record_in(MEASURING.load(Relaxed), call, result, flags, subject, detail);
 }
 
 /// As [`record`], for a call made while the harness has a call measured, or not.
@@ -424,7 +411,6 @@ fn record_in(
 	flags: c_int,
 	subject: &[&[u8]],
 	detail: &[&[u8]],
-	evidence: Option<Evidence<'_>>,
 ) {
 	if TRACING.load(Relaxed) == Tracing::Disabled as u8 {
 		return;
@@ -439,52 +425,7 @@ fn record_in(
 	for (part, piece) in parts[8..].iter_mut().zip(detail) {
 		*part = piece;
 	}
-	// Resolve the live descriptor before taking the recorder lock.
-	let identity = match evidence {
-		Some(Evidence::Descriptor(fd, path)) if path.first() == Some(&b'/') && !path.ends_with(b" (deleted)") => {
-			descriptor_identity(fd)
-		}
-		_ => None,
-	};
-	locked(|recorder, cache| {
-		if let Some(at) = recorder.add(&parts)
-			&& !cache.full
-		{
-			let at = at.to_le_bytes();
-			match evidence {
-				Some(Evidence::Descriptor(_, path)) => {
-					if let Some([inode, device, mount]) = identity {
-						cache.add(&[&at, b"d", &inode, &device, &mount, path]);
-					} else {
-						// A later verifiable observation cannot stand in for this one.
-						cache.add(&[&at, b"d"]);
-					}
-				}
-				Some(Evidence::Stat(bytes)) => {
-					cache.add(&[&at, b"s", bytes]);
-				}
-				None => {}
-			}
-		}
-	});
-}
-
-/// The live descriptor's inode, device, and unique mount ID, from one statx call.
-fn descriptor_identity(fd: c_int) -> Option<[[u8; 8]; 3]> {
-	const SYS_STATX: core::ffi::c_long = 332;
-	const IDENTITY_MASK: c_uint = 0x100 | 0x4000; // STATX_INO | STATX_MNT_ID_UNIQUE
-	#[repr(C, align(8))]
-	struct Statx([u8; 256]);
-	let mut stat = Statx([0; 256]);
-	let syscall = real!("syscall": Syscall);
-	// SAFETY: the x86_64 statx ABI takes an empty C string and a writable 256-byte statx.
-	let rc = unsafe { syscall(SYS_STATX, fd, c"".as_ptr(), AT_EMPTY_PATH, IDENTITY_MASK, &mut stat) };
-	if rc == 0 && u32::from_le_bytes(le(&stat.0, 0)?) & IDENTITY_MASK == IDENTITY_MASK {
-		// stx_ino, stx_dev_major + stx_dev_minor, and stx_mnt_id.
-		Some([le(&stat.0, 32)?, le(&stat.0, 136)?, le(&stat.0, 144)?])
-	} else {
-		None
-	}
+	locked(|recorder| recorder.add(&parts));
 }
 
 /// The path of the descriptor `fd`, into `buf`, or `None` when the kernel names none.
@@ -607,11 +548,6 @@ fn stack_offsets(stack: &mut [u8; QUOTA_FRAMES * 16], immediate: bool) -> Option
 	Some(stack)
 }
 
-enum Extra<'a> {
-	Open(c_int),
-	Stat(&'a [u8]),
-}
-
 /// Records `call`'s read of `path`, relative to `dir` when not absolute: the process's working
 /// directory for [`AT_FDCWD`], or the path open as `dir` for an empty-path or relative lookup.
 ///
@@ -625,7 +561,6 @@ unsafe fn read_at(
 	result: i32,
 	flags: c_int,
 	detail: &[&[u8]],
-	extra: Option<Extra<'_>>,
 ) {
 	let empty_path =
 		matches!(call, Call::Faccessat | Call::Fstat | Call::Fstatat | Call::Statx) && flags & AT_EMPTY_PATH != 0;
@@ -642,12 +577,6 @@ unsafe fn read_at(
 		unsafe { bytes(path) }
 	};
 	let measured = MEASURING.load(Relaxed);
-	let mut opened_path = [0u8; PATH_MAX];
-	let evidence = match extra {
-		Some(Extra::Open(fd)) => Some(Evidence::Descriptor(fd, fd_path(fd, &mut opened_path).unwrap_or_default())),
-		Some(Extra::Stat(bytes)) => Some(Evidence::Stat(bytes)),
-		None => None,
-	};
 	let by_fd = empty_path && path.is_empty();
 	// Linux ignores AT_EMPTY_PATH on a nonempty stat path. Keep it only when it selected an fd.
 	let flags = if !path.is_empty() && matches!(call, Call::Fstatat | Call::Statx) {
@@ -656,15 +585,15 @@ unsafe fn read_at(
 		flags
 	};
 	let mut buf = [0u8; PATH_MAX];
-	let record_named = |call, flags, name, descriptor| {
+	let record_named = |call, flags, name| {
 		let mut stack = [0; QUOTA_FRAMES * 16];
 		if let Some(stack) = quota_stack(name, call, flags, &mut stack) {
 			let query = detail.first().copied().unwrap_or_default();
-			record_in(measured, call, result, flags, &[name], &[query, stack], descriptor);
+			record_in(measured, call, result, flags, &[name], &[query, stack]);
 		} else if !measured && matches!(call, Call::Opendir) && name == b"/proc/self/task"
 			&& let Some(stack) = setup_stack(&mut stack)
 		{
-			record_in(false, call, result, flags, &[name], &[stack], descriptor);
+			record_in(false, call, result, flags, &[name], &[stack]);
 		} else if !measured
 			&& result == 0
 			&& by_fd
@@ -672,13 +601,13 @@ unsafe fn read_at(
 			&& let Some(caller) = stat_caller(&mut stack)
 		{
 			let query = detail.first().copied().unwrap_or_default();
-			record_in(measured, call, result, flags, &[name], &[query, caller], descriptor);
+			record_in(measured, call, result, flags, &[name], &[query, caller]);
 		} else {
-			record_in(measured, call, result, flags, &[name], detail, descriptor);
+			record_in(measured, call, result, flags, &[name], detail);
 		}
 	};
 	if !by_fd && (path.is_empty() || path.first() == Some(&b'/')) {
-		return record_named(call, flags, path, evidence);
+		return record_named(call, flags, path);
 	}
 	let base: &[u8] = if dir == AT_FDCWD && !matches!(call, Call::Fstat) {
 		let getcwd = real_getcwd();
@@ -706,8 +635,6 @@ unsafe fn read_at(
 		} else {
 			flags
 		};
-		let descriptor =
-			(result == 0 && matches!(call, Call::Fstat | Call::Fstatat | Call::Statx)).then_some(Evidence::Descriptor(dir, name));
 		// For this process's procfs descriptor, readlink spells `self` as the numeric PID.
 		let name = if matches!(call, Call::Fstat | Call::Fstatat | Call::Statx)
 			&& own_proc(name, b"/cgroup") {
@@ -715,9 +642,9 @@ unsafe fn read_at(
 		} else {
 			name
 		};
-		record_named(call, flags, name, descriptor);
+		record_named(call, flags, name);
 	} else {
-		record_in(measured, call, result, flags, &[base, b"/", path], detail, evidence);
+		record_in(measured, call, result, flags, &[base, b"/", path], detail);
 	}
 }
 
@@ -973,8 +900,7 @@ macro_rules! by_path {
 				.map(|fd| opened(fd, &mut resolved, &mut identity));
 			let [a, b, c, d] = observation.unwrap_or_default();
 			// SAFETY: the caller hands a C string or null.
-			unsafe { read_at(Call::$call, $dir, $path, result(failed, saved), $flags, &[detail, a, b, c, d],
-				fd.map(Extra::Open)) };
+			unsafe { read_at(Call::$call, $dir, $path, result(failed, saved), $flags, &[detail, a, b, c, d]) };
 			set_errno(saved);
 			out
 		}
@@ -1077,17 +1003,14 @@ pub unsafe extern "C" fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char {
 
 /// Defines the stats on a descriptor or on a path relative to one.
 macro_rules! stat_at {
-	($($name:ident($($arg:ident: $ty:ty),*) = $real:ident, $call:ident, $dir:expr, $path:expr, $flags:expr, $buf:ident;)*) => {$(
+	($($name:ident($($arg:ident: $ty:ty),*) = $real:ident, $call:ident, $dir:expr, $path:expr, $flags:expr;)*) => {$(
 		#[unsafe(no_mangle)]
 		pub unsafe extern "C" fn $name($($arg: $ty),*) -> c_int {
 			// SAFETY: the caller's arguments, as it passed them.
 			let out = unsafe { $real()($($arg),*) };
 			let saved = errno();
-			// SAFETY: successful legacy stats initialize the fields of the caller's stat buffer.
-			let stat = (out == 0).then(|| unsafe { stat::legacy($buf) });
-			let extra = stat.as_ref().map(|bytes| Extra::Stat(bytes));
 			// SAFETY: the path is the caller's C string, or null for descriptor stats.
-			unsafe { read_at(Call::$call, $dir, $path, result(out < 0, saved), $flags, &[], extra) };
+			unsafe { read_at(Call::$call, $dir, $path, result(out < 0, saved), $flags, &[]) };
 			set_errno(saved);
 			out
 		}
@@ -1095,22 +1018,22 @@ macro_rules! stat_at {
 }
 
 stat_at! {
-	stat(path: *const c_char, buf: *mut c_void) = real_stat, Stat, AT_FDCWD, path, 0, buf;
-	stat64(path: *const c_char, buf: *mut c_void) = real_stat64, Stat, AT_FDCWD, path, 0, buf;
-	lstat(path: *const c_char, buf: *mut c_void) = real_lstat, Lstat, AT_FDCWD, path, 0, buf;
-	lstat64(path: *const c_char, buf: *mut c_void) = real_lstat64, Lstat, AT_FDCWD, path, 0, buf;
-	__xstat(ver: c_int, path: *const c_char, buf: *mut c_void) = real_xstat, Stat, AT_FDCWD, path, 0, buf;
-	__xstat64(ver: c_int, path: *const c_char, buf: *mut c_void) = real_xstat64, Stat, AT_FDCWD, path, 0, buf;
-	__lxstat(ver: c_int, path: *const c_char, buf: *mut c_void) = real_lxstat, Lstat, AT_FDCWD, path, 0, buf;
-	__lxstat64(ver: c_int, path: *const c_char, buf: *mut c_void) = real_lxstat64, Lstat, AT_FDCWD, path, 0, buf;
-	fstat(fd: c_int, buf: *mut c_void) = real_fstat, Fstat, fd, core::ptr::null(), AT_EMPTY_PATH, buf;
-	fstat64(fd: c_int, buf: *mut c_void) = real_fstat64, Fstat, fd, core::ptr::null(), AT_EMPTY_PATH, buf;
-	__fxstat(ver: c_int, fd: c_int, buf: *mut c_void) = real_fxstat, Fstat, fd, core::ptr::null(), AT_EMPTY_PATH, buf;
-	__fxstat64(ver: c_int, fd: c_int, buf: *mut c_void) = real_fxstat64, Fstat, fd, core::ptr::null(), AT_EMPTY_PATH, buf;
-	fstatat(dir: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) = real_fstatat, Fstatat, dir, path, flags, buf;
-	fstatat64(dir: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) = real_fstatat64, Fstatat, dir, path, flags, buf;
-	__fxstatat(ver: c_int, dir: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) = real_fxstatat, Fstatat, dir, path, flags, buf;
-	__fxstatat64(ver: c_int, dir: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) = real_fxstatat64, Fstatat, dir, path, flags, buf;
+	stat(path: *const c_char, buf: *mut c_void) = real_stat, Stat, AT_FDCWD, path, 0;
+	stat64(path: *const c_char, buf: *mut c_void) = real_stat64, Stat, AT_FDCWD, path, 0;
+	lstat(path: *const c_char, buf: *mut c_void) = real_lstat, Lstat, AT_FDCWD, path, 0;
+	lstat64(path: *const c_char, buf: *mut c_void) = real_lstat64, Lstat, AT_FDCWD, path, 0;
+	__xstat(ver: c_int, path: *const c_char, buf: *mut c_void) = real_xstat, Stat, AT_FDCWD, path, 0;
+	__xstat64(ver: c_int, path: *const c_char, buf: *mut c_void) = real_xstat64, Stat, AT_FDCWD, path, 0;
+	__lxstat(ver: c_int, path: *const c_char, buf: *mut c_void) = real_lxstat, Lstat, AT_FDCWD, path, 0;
+	__lxstat64(ver: c_int, path: *const c_char, buf: *mut c_void) = real_lxstat64, Lstat, AT_FDCWD, path, 0;
+	fstat(fd: c_int, buf: *mut c_void) = real_fstat, Fstat, fd, core::ptr::null(), AT_EMPTY_PATH;
+	fstat64(fd: c_int, buf: *mut c_void) = real_fstat64, Fstat, fd, core::ptr::null(), AT_EMPTY_PATH;
+	__fxstat(ver: c_int, fd: c_int, buf: *mut c_void) = real_fxstat, Fstat, fd, core::ptr::null(), AT_EMPTY_PATH;
+	__fxstat64(ver: c_int, fd: c_int, buf: *mut c_void) = real_fxstat64, Fstat, fd, core::ptr::null(), AT_EMPTY_PATH;
+	fstatat(dir: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) = real_fstatat, Fstatat, dir, path, flags;
+	fstatat64(dir: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) = real_fstatat64, Fstatat, dir, path, flags;
+	__fxstatat(ver: c_int, dir: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) = real_fxstatat, Fstatat, dir, path, flags;
+	__fxstatat64(ver: c_int, dir: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) = real_fxstatat64, Fstatat, dir, path, flags;
 }
 
 #[unsafe(no_mangle)]
@@ -1118,15 +1041,8 @@ pub unsafe extern "C" fn statx(dir: c_int, path: *const c_char, flags: c_int, ma
 	// SAFETY: the caller's arguments, as it passed them.
 	let out = unsafe { real_statx()(dir, path, flags, mask, buf) };
 	let saved = errno();
-	let snapshot = if out == 0 {
-		// SAFETY: on success, the caller's buffer holds the initialized statx fields.
-		unsafe { stat::extended(buf, mask) }
-	} else {
-		None
-	};
-	let extra = (out == 0).then(|| Extra::Stat(snapshot.as_ref().map_or(&[], |bytes| bytes.as_slice())));
 	// SAFETY: the path is the caller's C string, or null for the empty-path form.
-	unsafe { read_at(Call::Statx, dir, path, result(out < 0, saved), flags, &[&mask.to_le_bytes()], extra) };
+	unsafe { read_at(Call::Statx, dir, path, result(out < 0, saved), flags, &[&mask.to_le_bytes()]) };
 	set_errno(saved);
 	out
 }
@@ -1134,12 +1050,12 @@ pub unsafe extern "C" fn statx(dir: c_int, path: *const c_char, flags: c_int, ma
 // Other processes and connections: what a child prints or a peer sends is no file this trace
 // holds, and a child that loads no preload (a static binary, a cleared environment) leaves no
 // trace of its own, so the parent records that it started one. The subject is `/`, since the
-// call has no path; swole refuses to keep a result that depended on one.
+// call has no path; swole reports it among a benchmark's reads, and no series names it.
 
 /// Records that a process or a connection was started. Never as a measured read: it takes no
-/// input in, so only swole's reuse refuses it, and a benchmark that makes a socket still counts.
+/// input in, so a benchmark that makes a socket still counts.
 fn started(call: Call) {
-	record_in(false, call, 0, 0, &[b"/"], &[], None);
+	record_in(false, call, 0, 0, &[b"/"], &[]);
 }
 
 #[unsafe(no_mangle)]
@@ -1255,7 +1171,6 @@ pub unsafe extern "C" fn readlink(path: *const c_char, buf: *mut c_char, size: u
 			result(len < 0, saved),
 			0,
 			&[target(buf, len)],
-			None,
 		)
 	};
 	set_errno(saved);
@@ -1276,7 +1191,6 @@ pub unsafe extern "C" fn readlinkat(dir: c_int, path: *const c_char, buf: *mut c
 			result(len < 0, saved),
 			0,
 			&[target(buf, len)],
-			None,
 		)
 	};
 	set_errno(saved);
@@ -1287,16 +1201,15 @@ pub unsafe extern "C" fn readlinkat(dir: c_int, path: *const c_char, buf: *mut c
 fn listed(call: Call, fd: c_int, err: i32) {
 	let mut buf = [0u8; PATH_MAX];
 	let path = fd_path(fd, &mut buf).unwrap_or(b"?");
-	let descriptor = (err == 0 && matches!(call, Call::Fdopendir)).then_some(Evidence::Descriptor(fd, path));
 	let path = if own_proc(path, b"/task") { b"/proc/self/task" } else { path };
 	let measured = MEASURING.load(Relaxed);
 	let mut stack = [0; QUOTA_FRAMES * 16];
 	if !measured && matches!(call, Call::Readdir) && path == b"/proc/self/task"
 		&& let Some(stack) = setup_stack(&mut stack)
 	{
-		record_in(false, call, err, 0, &[path], &[stack], descriptor);
+		record_in(false, call, err, 0, &[path], &[stack]);
 	} else {
-		record_in(measured, call, err, 0, &[path], &[], descriptor);
+		record_in(measured, call, err, 0, &[path], &[]);
 	}
 }
 
@@ -1510,8 +1423,7 @@ impl Out {
 /// and either the identity (device, inode, size, mtime and ctime in fixed-width hex), `path` (no
 /// regular file), `unlinked` (a regular file with no name left), `pseudo`, or `unknown`.
 /// A `window` line says the harness measured a call. A partial trace ends in `full`, which
-/// fails a measurement. The bounded `cache.<pid>` sidecar attaches descriptor or stat evidence
-/// to trace lines. It can be incomplete without affecting the count.
+/// fails a measurement.
 extern "C" fn flush() {
 	// SAFETY: written only by the constructor.
 	let out = unsafe { &*OUT.0.get() };
@@ -1520,7 +1432,7 @@ extern "C" fn flush() {
 		return;
 	};
 	let saved = errno();
-	locked(|recorder, cache| {
+	locked(|recorder| {
 		let mut file = Out::open(dir, b"/inputs.");
 		let mut at = 0;
 		while let Some(record) = recorder.at(at) {
@@ -1532,41 +1444,6 @@ extern "C" fn flush() {
 			file.put(b"window\n");
 		}
 		file.finish(recorder.full);
-
-		if cache.used == 0 && !cache.full {
-			return;
-		}
-		let mut file = Out::open(dir, b"/cache.");
-		let mut at = 0;
-		while let Some(observation) = cache.at(at) {
-			at += 4 + observation.len();
-			let Some(offset) = le::<4>(observation, 0) else { break };
-			let Some(record) = recorder.at(u32::from_le_bytes(offset) as usize) else {
-				break;
-			};
-			file.record(record);
-			file.put(b"\t");
-			match observation.get(4..) {
-				Some([b'd', descriptor @ ..]) => {
-					file.put(b"d");
-					if let Some(path) = descriptor.get(24..) {
-						for at in [0, 8, 16] {
-							file.put(b" ");
-							file.hex(u64::from_le_bytes(le(descriptor, at).unwrap_or_default()));
-						}
-						file.put(b" ");
-						file.escaped(path);
-					}
-				}
-				Some([b's', snapshot @ ..]) => {
-					file.put(b"s ");
-					file.escaped(snapshot);
-				}
-				_ => {}
-			}
-			file.put(b"\n");
-		}
-		file.finish(cache.full);
 	});
 	set_errno(saved);
 }

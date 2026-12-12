@@ -953,7 +953,6 @@ mod tests {
 			spread: Default::default(),
 			threaded: Default::default(),
 			self_timed: Default::default(),
-			reused: Default::default(),
 			details: names
 				.iter()
 				.map(|(name, ir)| ((*name).to_owned(), details(*ir)))

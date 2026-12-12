@@ -274,8 +274,8 @@ only `sim` promises.
 What makes `sim` slow is fixed cost per process: Valgrind's start-up (76 ms for `/bin/true`)
 plus the target's own start-up at Valgrind's core speed, paid once for each benchmark. A faster
 simulator does not remove that, but not running Valgrind does:
-[local and cross-host reuse](/docs/reference.md#reuse)
-of exact results skip it for every unchanged benchmark. The CodSpeed targets measured here also
+[local](https://github.com/kixel-ai/swole/pull/65) and
+[cross-host](https://github.com/kixel-ai/swole/pull/206) reuse of exact results skipped it for every unchanged benchmark. The CodSpeed targets measured here also
 took the median of 5 runs each, which a harness benchmark that runs alone does not.
 
 ### Setup

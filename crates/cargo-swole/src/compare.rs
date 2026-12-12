@@ -47,7 +47,7 @@ pub fn compare(base: &str, options: &Options) -> Result<(), String> {
 	);
 	let picked = pick(&dir, &both, &args, base)?;
 	// A wanted benchmark may be new at the head or gone from it, but must be on one side.
-	let mut before = count(&dir, &both, &counter, &picked, base, "base")?;
+	let mut before = count(&dir, &both, &counter, &picked, base)?;
 	checkout(&top, &tree, &head)?;
 	eprintln!(
 		"swole: counting the working tree ({}) in {}",
@@ -56,7 +56,7 @@ pub fn compare(base: &str, options: &Options) -> Result<(), String> {
 	);
 	let head_picked = pick(&dir, &both, &args, "the working tree")?;
 	neither(base, &picked, &head_picked)?;
-	let mut after = count(&dir, &both, &counter, &head_picked, "the working tree", "head")?;
+	let mut after = count(&dir, &both, &counter, &head_picked, "the working tree")?;
 	drop(lock);
 	if let Some(wanted) = &options.benchmarks {
 		// Even where the other side counted it, which would otherwise read as added or removed.
@@ -773,7 +773,6 @@ fn count(
 	counter: &Counter,
 	selection: &Selection,
 	side: &str,
-	slot: &'static str,
 ) -> Result<Counts, String> {
 	let Some(args) = &selection.args else {
 		eprintln!("swole: {side} has nothing the cargo args select, so counts none");
@@ -781,7 +780,6 @@ fn count(
 	};
 	let mut options = options.clone();
 	options.cargo = args.clone();
-	options.slot = slot;
 	measure(dir, &options, counter, false)
 }
 
@@ -1204,7 +1202,6 @@ mod tests {
 			spread: BTreeMap::new(),
 			threaded: BTreeSet::new(),
 			self_timed: BTreeSet::new(),
-			reused: BTreeSet::new(),
 			details: BTreeMap::new(),
 			functions: BTreeMap::new(),
 			callers: BTreeMap::new(),

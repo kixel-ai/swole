@@ -23,8 +23,6 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const WORKER: &str = "__swolesim";
 pub(crate) const BACKEND: &str = "SwoleSim v1";
-/// Shared result-cache version, bumped when replay records change without moving counts.
-pub(crate) const CACHE: &str = "SwoleSim cache v3";
 pub(crate) const EVENTS: &str = "block cache fetch, 32 KiB 8-way I1/D1, 8 MiB 16-way LL, 64-byte lines, gshare and \
 	 512-entry BTB, per-iteration REP and per-lane gather v2";
 pub(crate) const POLICY: &str = "host CPUID with pinned topology and random features, AVX-512, AVX10, AMX and APX \
@@ -265,11 +263,9 @@ struct Request {
 struct Report {
 	dumps: Vec<Dump>,
 	trace: String,
-	evidence: String,
 	libraries: std::collections::BTreeMap<PathBuf, String>,
 	enumerated: bool,
 	metadata: BTreeSet<String>,
-	cache_partial: bool,
 	allocator_reaches: Option<bool>,
 	libc: String,
 }
@@ -475,11 +471,9 @@ pub(crate) fn measure(
 	let Report {
 		dumps,
 		trace,
-		evidence,
 		libraries,
 		enumerated,
 		mut metadata,
-		cache_partial,
 		allocator_reaches,
 		libc,
 	} = serde_json::from_reader(std::fs::File::open(&result).map_err(|e| e.to_string())?)
@@ -568,10 +562,9 @@ pub(crate) fn measure(
 		processes: 1,
 		libraries,
 		metadata,
-		cache_partial,
 		..Default::default()
 	};
-	inputs.parse(&trace, Some(&evidence))?;
+	inputs.parse(&trace)?;
 	inputs.linked_library_path(launch.library_path_read().as_ref());
 	if enumerated {
 		// The ordered set of names and values can affect an array scan even when it

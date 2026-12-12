@@ -323,7 +323,7 @@ impl Dbt {
 			&& let Some(out) = &self.out
 		{
 			let result = std::fs::File::create(out).expect("cannot create SwoleSim result");
-			let (trace, evidence) = self.observe.output();
+			let trace = self.observe.output();
 			let dumps = std::mem::take(&mut self.dumps);
 			let libraries = std::mem::take(&mut self.observe.libraries);
 			let metadata = std::mem::take(&mut self.observe.metadata);
@@ -332,11 +332,9 @@ impl Dbt {
 				&Report {
 					dumps,
 					trace,
-					evidence,
 					libraries,
 					enumerated: self.observe.enumerated,
 					metadata,
-					cache_partial: self.observe.cache_partial,
 					allocator_reaches: self.allocator_reaches,
 					libc: self.observe.libc.take().unwrap_or_else(|| {
 						assert!(!self.dynamic, "cannot identify the guest's dynamically linked libc");
@@ -765,7 +763,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 				}
 				let exe = d.exe.as_bytes();
 				let n = exe.len().min(len as usize);
-				d.observe.unreplayed(blake3::hash(&exe[..n]));
+				d.observe.metadata(blake3::hash(&exe[..n]));
 				// SAFETY: the guest's buffer of len bytes.
 				unsafe { std::ptr::copy_nonoverlapping(exe.as_ptr(), buf as *mut u8, n) };
 				n as i64
@@ -780,7 +778,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 					b""
 				};
 				if ret > 0 && (path.starts_with("/proc") || ret as u64 == len) {
-					d.observe.unreplayed(blake3::hash(target));
+					d.observe.metadata(blake3::hash(target));
 				}
 				d.observe.file(false, call, ret, 0, &path, target);
 				ret
@@ -839,26 +837,9 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 			let ret = raw(nr, a);
 			let mask = (a[3] as i32).to_string();
 			let detail = if call == "statx" { mask.as_bytes() } else { b"" };
-			let line = d.observe.file(false, call, ret, flags, &path, detail);
+			d.observe.file(false, call, ret, flags, &path, detail);
 			if ret == 0 {
-				let extended;
-				let legacy;
-				let snapshot: &[u8] = if call == "statx" {
-					// SAFETY: statx succeeded and wrote to the guest's buffer.
-					extended = unsafe { crate::reuse::stat::extended(output as *const _, a[3] as u32) }
-						.expect("unsupported fields returned by statx");
-					&extended
-				} else {
-					// SAFETY: stat succeeded and wrote to the guest's buffer.
-					legacy = unsafe { crate::reuse::stat::legacy(output as *const _) };
-					&legacy
-				};
 				d.observe.stat_value(next, call == "statx", output);
-				if name.is_empty() && flags & libc::AT_EMPTY_PATH != 0 {
-					d.observe.descriptor(line, dir, &path);
-				} else {
-					d.observe.stat(line, snapshot);
-				}
 			}
 			ret
 		}
@@ -898,7 +879,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> i64 {
 			if ret > 0 {
 				// SAFETY: getdents64 succeeded and returned this much of the guest buffer.
 				let entries = unsafe { std::slice::from_raw_parts(a[1] as *const u8, ret as usize) };
-				d.observe.unreplayed(blake3::hash(entries));
+				d.observe.metadata(blake3::hash(entries));
 			}
 			ret
 		}

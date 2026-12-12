@@ -32,7 +32,7 @@ pub struct HostFlags {
 
 /// How swole launches each counted process, which places its stack and so moves its counts.
 /// Change it, appending to it, whenever the launch changes, so counts from before and after
-/// never share a series or cache key.
+/// never share a series.
 pub const LAUNCH: &str = "hardlink or copy at /tmp/swole-<16 hex>/<name>, owned LD_LIBRARY_PATH entries as links at \
 	.lib/<index> beside it, a harness benchmark's rdtsc, rdtscp, rdrand, and rdseed written as ud2 and emulated, \
 	OPENSSL_ia32cap=~0x4000000000000000, no CodSpeed cfg or CODSPEED_CARGO_WORKSPACE_ROOT";
@@ -332,7 +332,7 @@ impl ProbeKey {
 			return None;
 		}
 		let launcher = Path::new(probe.get_program()).canonicalize().ok()?;
-		let dir = crate::reuse::tool_dir(&launcher, &cwd, &env).ok()?;
+		let dir = tool_dir(&launcher, &cwd, &env).ok()?;
 		let mut hash = blake3::Hasher::new();
 		let mut field = |bytes: &[u8]| {
 			hash.update(&(bytes.len() as u64).to_le_bytes());
@@ -341,7 +341,14 @@ impl ProbeKey {
 		field(b"swole-local-probe-v2");
 		field(probe.get_program().as_encoded_bytes());
 		field(dir.as_os_str().as_encoded_bytes());
-		field(crate::reuse::tools(&dir).ok()?.as_bytes());
+		// A rebuild in place changes Valgrind's tools without changing the launcher or any path.
+		for name in [
+			"callgrind-amd64-linux",
+			"none-amd64-linux",
+			"vgpreload_core-amd64-linux.so",
+		] {
+			field(blake3::hash(&std::fs::read(dir.join(name)).ok()?).as_bytes());
+		}
 		field(cpu().as_bytes());
 		field(&std::fs::read("/proc/sys/kernel/random/boot_id").ok()?);
 		for (name, value) in env.iter().filter(|(name, _)| {
@@ -361,15 +368,10 @@ impl ProbeKey {
 		}
 		let mut files = std::collections::BTreeSet::from([launcher.clone(), helper.to_owned(), preload.to_owned()]);
 		for program in [&launcher, &dir.join("callgrind-amd64-linux")] {
-			if crate::reuse::glibc_loader(program).ok()?.is_some() {
-				let mut list = crate::reuse::library_command(program, &cwd, &env);
+			if glibc_loader(program).ok()?.is_some() {
+				let mut list = library_command(program, &cwd, &env);
 				list.env("LD_TRACE_LOADED_OBJECTS", "1");
-				files.extend(
-					crate::reuse::library_paths(&mut list, &cwd)
-						.ok()?
-						.into_iter()
-						.map(PathBuf::from),
-				);
+				files.extend(library_paths(&mut list, &cwd).ok()?.into_iter().map(PathBuf::from));
 			}
 		}
 		let guest = GuestLibraries::resolve(helper, preload, &dir, &cwd, &env)?;
@@ -486,8 +488,6 @@ pub(crate) fn elf_strings<T>(
 pub(crate) struct GuestLibraries {
 	pub(crate) paths: Vec<String>,
 	pub(crate) libc: String,
-	pub(crate) defaults: Vec<PathBuf>,
-	pub(crate) sysconf: PathBuf,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -500,7 +500,7 @@ impl GuestLibraries {
 		env: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
 	) -> Option<Self> {
 		use object::Object as _;
-		let loader = crate::reuse::glibc_loader(helper).ok()??;
+		let loader = glibc_loader(helper).ok()??;
 		let loader = Path::new(&loader);
 		let diagnostic = Command::new(loader)
 			.env_clear()
@@ -518,16 +518,6 @@ impl GuestLibraries {
 			})
 		};
 		let version = value("version.version")?;
-		let sysconf = PathBuf::from(value("path.sysconfdir")?);
-		let defaults = diagnostic
-			.lines()
-			.filter_map(|line| {
-				let (key, value) = line.split_once('=')?;
-				key.starts_with("path.system_dirs[")
-					.then(|| value.trim_matches('"'))
-					.map(PathBuf::from)
-			})
-			.collect();
 		let mut version_parts = version.split('.').map(|part| part.parse::<u32>().ok());
 		// Older glibc also searches legacy CPU-specific paths that the mask cannot disable.
 		if (version_parts.next()??, version_parts.next()??) < (2, 37)
@@ -550,7 +540,7 @@ impl GuestLibraries {
 		}
 		let preload_arg = preloads.join(":");
 		let list = |hwcaps| {
-			let mut command = crate::reuse::library_command(loader, cwd, env);
+			let mut command = library_command(loader, cwd, env);
 			command
 				.args([
 					"--list",
@@ -562,7 +552,7 @@ impl GuestLibraries {
 					hwcaps,
 				])
 				.arg(helper);
-			crate::reuse::library_paths(&mut command, cwd).ok()
+			library_paths(&mut command, cwd).ok()
 		};
 		let paths = list("")?;
 		// Prepend each possible guest level explicitly. The loader's mask only filters levels
@@ -593,8 +583,6 @@ impl GuestLibraries {
 		Some(Self {
 			paths,
 			libc: format!("glibc {version} (build-id {build_id})"),
-			defaults,
-			sysconf,
 		})
 	}
 }
@@ -947,48 +935,6 @@ pub fn cpu() -> String {
 	unreachable!("probe refuses every other architecture first")
 }
 
-/// The CPUID leaves describing the core a read ran on rather than the instructions it runs:
-/// its caches, TLBs, power and frequency, tracing, branch records, performance monitoring, and
-/// topology, which differ between a hybrid CPU's cores and with the scheduler's pick.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const CORE_LEAVES: &[u32] = &[
-	0x4,
-	0x6,
-	0xb,
-	0x10,
-	0x14,
-	0x16,
-	0x18,
-	0x1a,
-	0x1c,
-	0x1f,
-	0x23,
-	0x8000_0005,
-	0x8000_0006,
-	0x8000_001d,
-	0x8000_001e,
-	0x8000_0026,
-];
-
-/// The host's [`cpu`] without its [`CORE_LEAVES`], the same on every core it may run on.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub fn host_cpu() -> String {
-	host_leaves(&cpu())
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn host_leaves(cpu: &str) -> String {
-	cpu.lines()
-		.filter(|line| {
-			let leaf = line
-				.split_once('.')
-				.and_then(|(leaf, _)| u32::from_str_radix(leaf, 16).ok());
-			leaf.is_none_or(|leaf| !CORE_LEAVES.contains(&leaf))
-		})
-		.flat_map(|line| [line, "\n"])
-		.collect()
-}
-
 /// The x86_64 features a benchmark commonly picks a path by, each as `is_x86_feature_detected!`
 /// names it, with the CPUID leaf, subleaf, register (0 to 3 for eax to edx), and bit reporting it.
 const FEATURES: &[(&str, u32, u32, usize, u32)] = &[
@@ -1101,6 +1047,144 @@ impl Fnv {
 	}
 }
 
+/// The directory a job's Valgrind loads its tool and preloads from: its `VALGRIND_LIB`, or where
+/// the launcher was built to look.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn tool_dir(
+	launcher: &Path,
+	cwd: &Path,
+	env: &BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+) -> Result<PathBuf, String> {
+	Ok(match env.get(std::ffi::OsStr::new("VALGRIND_LIB")) {
+		Some(lib) => cwd.join(lib),
+		None => {
+			let prefix = launcher.parent().and_then(Path::parent);
+			["libexec/valgrind", "lib/valgrind"]
+				.iter()
+				.filter_map(|dir| prefix.map(|prefix| prefix.join(dir)))
+				.find(|dir| dir.join("callgrind-amd64-linux").is_file())
+				.ok_or("cannot find valgrind's tool directory")?
+		}
+	})
+}
+
+/// The glibc loader named by this executable, if dynamic.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn glibc_loader(program: &Path) -> Result<Option<String>, String> {
+	// Only a glibc loader lists instead of running: any other, or none, would run the benchmark.
+	match interpreter(program)? {
+		None => Ok(None),
+		Some(loader)
+			if Path::new(&loader)
+				.file_name()
+				.is_some_and(|name| name.as_encoded_bytes().starts_with(b"ld-linux")) =>
+		{
+			Ok(Some(loader))
+		}
+		Some(loader) => Err(format!(
+			"{} runs under {loader}, whose libraries swole cannot list",
+			program.display()
+		)),
+	}
+}
+
+/// Runs the loader in the directory and environment of the executable it lists.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn library_command(
+	program: &Path,
+	cwd: &Path,
+	env: &BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+) -> Command {
+	// Where the benchmark runs, which a relative library path of the environment or the executable
+	// resolves against.
+	let mut command = Command::new(program);
+	command
+		.current_dir(cwd)
+		.env_clear()
+		.envs(env)
+		.env_remove("LD_TRACE_LOADED_OBJECTS")
+		.stdin(std::process::Stdio::null());
+	command
+}
+
+/// The paths glibc's loader lists without running the executable.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn library_paths(command: &mut Command, cwd: &Path) -> Result<Vec<String>, String> {
+	let program = PathBuf::from(command.get_program());
+	let out = command
+		.output()
+		.map_err(|e| format!("cannot list the libraries of {}: {e}", program.display()))?;
+	if !out.status.success() {
+		return Err(format!(
+			"the loader could not list the libraries of {} ({})",
+			program.display(),
+			out.status
+		));
+	}
+	let mut paths = Vec::new();
+	for line in String::from_utf8_lossy(&out.stdout).lines() {
+		// `name => /path (0x..)`, `/path (0x..)` for the loader, and `name (0x..)` for the vdso,
+		// which the kernel maps.
+		let target = line.split_once(" => ").map_or(line, |(_, target)| target).trim();
+		if target.starts_with("not found") {
+			return Err(format!(
+				"{} loads {}, which the loader cannot find",
+				program.display(),
+				line.trim()
+			));
+		}
+		// A relative one, from a relative `RUNPATH` or `LD_LIBRARY_PATH`, is where the benchmark runs;
+		// the vdso's name has no directory.
+		if let Some(path) = target.split(" (0x").next().filter(|path| path.contains('/')) {
+			paths.push(cwd.join(path).display().to_string());
+		}
+	}
+	Ok(paths)
+}
+
+/// The dynamic loader an ELF64 executable names, or none when it is static.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn interpreter(path: &Path) -> Result<Option<String>, String> {
+	use std::os::unix::fs::FileExt;
+	let bad = || format!("{} is not an x86-64 ELF executable", path.display());
+	let read = |e: std::io::Error| format!("cannot read {}: {e}", path.display());
+	let file = std::fs::File::open(path).map_err(read)?;
+	let mut header = [0u8; 64];
+	file.read_exact_at(&mut header, 0).map_err(|_| bad())?;
+	// ELF, 64-bit, little-endian, and x86-64 (EM_X86_64).
+	if header[..4] != *b"\x7fELF" || header[4] != 2 || header[5] != 1 || header[18..20] != [62, 0] {
+		return Err(bad());
+	}
+	let le = |at: usize, len: usize| {
+		header[at..at + len]
+			.iter()
+			.rev()
+			.fold(0u64, |n, &b| n << 8 | u64::from(b))
+	};
+	let (offset, size, count) = (le(32, 8), le(54, 2), le(56, 2));
+	for i in 0..count {
+		let mut entry = [0u8; 56];
+		if size < 56 {
+			return Err(bad());
+		}
+		file.read_exact_at(&mut entry, offset + i * size).map_err(|_| bad())?;
+		let field = |at: usize, len: usize| {
+			entry[at..at + len]
+				.iter()
+				.rev()
+				.fold(0u64, |n, &b| n << 8 | u64::from(b))
+		};
+		// PT_INTERP
+		if field(0, 4) == 3 {
+			let mut name = vec![0u8; field(32, 8).min(4096) as usize];
+			file.read_exact_at(&mut name, field(8, 8)).map_err(|_| bad())?;
+			name.retain(|&b| b != 0);
+			return Ok(Some(String::from_utf8_lossy(&name).into_owned()));
+		}
+	}
+	Ok(None)
+}
+
 #[cfg(test)]
 impl Fingerprint {
 	pub fn fixture() -> Self {
@@ -1129,41 +1213,21 @@ mod tests {
 
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	#[test]
-	fn host_cpu_drops_the_leaves_describing_a_core() {
-		let cpu = "00000001.0 000b0671 00800800 7ffafbff bfebfbff\n\
-			00000004.0 fc004121 02c0003f 0000003f 00000000\n\
-			00000006.0 00dfcff7 00000002 00000409 00170003\n\
-			00000007.0 00000002 239c27eb 984007ac fc1cc410\n\
-			80000006.0 00000000 00000000 08007040 00000000\n";
-		assert_eq!(
-			host_leaves(cpu),
-			"00000001.0 000b0671 00800800 7ffafbff bfebfbff\n00000007.0 00000002 239c27eb 984007ac fc1cc410\n"
-		);
-	}
-
-	/// A hybrid CPU's cores answer CPUID differently, so a key on one core's answer would miss
-	/// on the next run's.
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-	#[test]
-	fn host_cpu_is_the_same_on_every_core() {
-		let read = |cpu: usize| {
-			std::thread::spawn(move || {
-				crate::perf::pin(&[cpu]).unwrap();
-				host_cpu()
-			})
-			.join()
+	fn lists_the_libraries_a_program_loads() {
+		let exe = std::env::current_exe().unwrap();
+		let env: BTreeMap<_, _> = std::env::vars_os().collect();
+		// The test binary is dynamically linked, with libc at least.
+		let loader = glibc_loader(&exe)
 			.unwrap()
-		};
-		let cpus = crate::perf::allowed().unwrap();
-		let first = read(cpus[0]);
-		for cpu in &cpus[1..] {
-			assert_eq!(
-				read(*cpu),
-				first,
-				"CPU {cpu} answers CPUID differently from CPU {}",
-				cpus[0]
-			);
-		}
+			.expect("a dynamic executable names its loader");
+		assert!(loader.contains("ld-linux"), "{loader}");
+		let mut list = library_command(&exe, Path::new("/"), &env);
+		list.env_remove("LD_PRELOAD").env("LD_TRACE_LOADED_OBJECTS", "1");
+		let paths = library_paths(&mut list, Path::new("/")).unwrap();
+		assert!(paths.iter().any(|path| path.ends_with("/libc.so.6")), "{paths:?}");
+		// A program that is missing, or a file that is no executable, names none.
+		assert!(glibc_loader(Path::new("/nonexistent/program")).is_err());
+		assert!(interpreter(Path::new("/etc/hostname")).is_err());
 	}
 
 	fn given(flags: &[&str], resolved: &[&str]) -> HostFlags {

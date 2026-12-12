@@ -1655,7 +1655,6 @@ mod tests {
 					command: Command::new("true"),
 					expect: Some(name.to_owned()),
 					rustflags: Default::default(),
-					valgrind_only: false,
 					build: Default::default(),
 					owned: Default::default(),
 					scratch: Default::default(),

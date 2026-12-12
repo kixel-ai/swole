@@ -269,26 +269,6 @@ impl Request {
 		}
 		store.package_key(package, vars, self.env.clone())
 	}
-
-	/// The pre-build request of a sim invocation in its own checkout.
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-	pub(crate) fn sim(cwd: &Path, args: &[String], target: &Path) -> Result<Option<Self>, String> {
-		let target_text = target.to_str().ok_or("the sim target directory is not UTF-8")?;
-		// Compare retargets its base to a private directory. Both sides identify the effective
-		// directory by the same placeholder regardless of how it was selected.
-		let args = crate::compare::retarget(args, target_text);
-		Self::at(cwd, &args, false, true, Some(target))
-	}
-
-	/// Keys the build configuration without sending its argument or environment values.
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-	pub(crate) fn sim_key(&self, vars: &mut serde_json::Map<String, Value>) {
-		let request = json!([self.vars, self.env]);
-		vars.insert(
-			"build".to_owned(),
-			blake3::hash(request.to_string().as_bytes()).to_hex().to_string().into(),
-		);
-	}
 }
 
 /// The binaries the build `request` names made, with their tests, when every package it holds
@@ -435,38 +415,6 @@ impl Built {
 			_ => {}
 		}
 		Ok(())
-	}
-
-	/// The source closures Cargo built together, including the workspace selection.
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-	pub(crate) fn sim_inputs(
-		&self,
-		roots: &Roots,
-		request: &Request,
-		environment: impl Fn(&str) -> Option<Input>,
-	) -> Result<Vec<Input>, String> {
-		for out in self.scripts.values().flat_map(BTreeMap::keys) {
-			let (output, text) = build_script_output(out)?;
-			// A static archive selected by the script is invisible to the guest loader and
-			// rustc's dep-info. Cargo's actual executable still qualifies for per-row replay.
-			if text.lines().filter_map(directive).any(|line| {
-				line.starts_with("rustc-link-arg")
-					|| line.starts_with("rustc-link-search=")
-					|| line.starts_with("rustc-flags=")
-			}) {
-				return Err(format!("{} passes opaque arguments to the linker", output.display()));
-			}
-		}
-		// sim's pre-build cache is shared across checkouts, which a umask leaves with different modes.
-		let inputs = inputs(roots, request, self, super::cache::source, |name| {
-			environment(name).ok_or_else(|| Unkeyed(format!("cannot verify build environment variable {name}")))
-		})
-		.map_err(|Unkeyed(why)| why)?;
-		Ok(inputs
-			.workspace
-			.into_iter()
-			.chain(inputs.packages.into_values().flatten())
-			.collect())
 	}
 }
 
@@ -902,35 +850,6 @@ mod tests {
 		);
 		assert!(depinfo_paths("src/lib.rs:").is_empty());
 		assert!(depinfo_paths("").is_empty());
-	}
-
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-	#[test]
-	fn sim_build_replay_refuses_unverified_native_search_paths() {
-		let scratch = Scratch::create().unwrap();
-		let root = scratch.0.clone();
-		std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
-		let roots = Roots::new(&root, Some(&root.join("target"))).unwrap();
-		let request = Request {
-			root: root.clone(),
-			vars: Default::default(),
-			env: BTreeMap::new(),
-
-			log: Some(None),
-		};
-		let output = root.join("output");
-		let mut built = Built::default();
-		built
-			.scripts
-			.insert("sdk".into(), BTreeMap::from([(root.join("out"), BTreeSet::new())]));
-		for directives in [
-			"cargo::rustc-link-search=native=/opt/sdk/lib\ncargo::rustc-link-lib=static=codec\n",
-			"cargo:rustc-flags=-L /opt/sdk/lib -l static=codec\n",
-		] {
-			std::fs::write(&output, directives).unwrap();
-			let why = built.sim_inputs(&roots, &request, |_| None).unwrap_err();
-			assert!(why.contains("opaque arguments to the linker"), "{why}");
-		}
 	}
 
 	#[test]
