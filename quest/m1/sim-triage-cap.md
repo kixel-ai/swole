@@ -2,7 +2,7 @@
 
 ## Goal
 
-A standalone `swole sim` of a large suite prints stdout an agent can read whole: today it prints every benchmark's count and its hottest function, two lines a benchmark, so `rind`'s 572 benchmarks print about 1,150 lines (about 150 KiB) and `moq`'s whole workspace of 3,522 about 7,000, while `--report` already holds every row.
+A standalone `swole sim` of a large suite prints stdout an agent can read whole: today it prints every benchmark's count and its hottest function, two lines a benchmark, as measured, 230 lines (29 KiB) for 112 `rind` benchmarks; by the same shape, an estimated 1,150 for `rind`'s 572 and 7,000 for `moq`'s 3,522 (which Valgrind cannot count whole today), while `--report` already holds every row.
 
 ## Plan
 

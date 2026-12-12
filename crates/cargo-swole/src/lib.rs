@@ -1719,7 +1719,7 @@ fn measure_jobs_with(
 		let mut checked = BTreeSet::new();
 		for job in todo.iter().filter(|job| job.watched()) {
 			let command = job.command();
-			if checked.insert(executable(&command)?) {
+			if checked.insert(executable(&command).map_err(|err| format!("{}: {err}", job.label))?) {
 				patch::prepare(&command).map_err(|err| format!("{}: {err}", job.label))?;
 			}
 		}
