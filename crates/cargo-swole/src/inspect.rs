@@ -326,11 +326,14 @@ impl Tree {
 
 	/// The source text of line `line` of the file a profile names `file`, trimmed, or nothing when
 	/// it cannot be read.
-	fn source(&self, cache: &mut BTreeMap<String, Option<Vec<String>>>, file: &str, line: u64) -> String {
-		let text = cache.entry(file.to_owned()).or_insert_with(|| {
-			let text = std::fs::read_to_string(self.path(file)?).ok()?;
-			Some(text.lines().map(str::to_owned).collect())
-		});
+	fn source(&self, cache: &mut BTreeMap<PathBuf, Option<Vec<String>>>, file: &str, line: u64) -> String {
+		// Keyed by where the file is, since the base's and the head's name theirs alike.
+		let Some(path) = self.path(file) else {
+			return String::new();
+		};
+		let text = cache
+			.entry(path.clone())
+			.or_insert_with(|| Some(std::fs::read_to_string(path).ok()?.lines().map(str::to_owned).collect()));
 		let text = text
 			.as_ref()
 			.and_then(|lines| lines.get((line as usize).checked_sub(1)?))
@@ -600,7 +603,7 @@ fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String
 			out.push('\n');
 		}
 	}
-	let mut cache: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
+	let mut cache: BTreeMap<PathBuf, Option<Vec<String>>> = BTreeMap::new();
 	let spots = head.spots();
 	let base_spots = base.map(Side::spots);
 	let pairs = match (base, &base_spots) {
@@ -872,7 +875,7 @@ fn functions(out: &mut String, base: Option<&Side>, head: &Side, pairs: &Pairs) 
 }
 
 /// Tables the source lines whose cost is greatest, or that moved most from the base.
-fn source(out: &mut String, base: Option<&Side>, head: &Side, cache: &mut BTreeMap<String, Option<Vec<String>>>) {
+fn source(out: &mut String, base: Option<&Side>, head: &Side, cache: &mut BTreeMap<PathBuf, Option<Vec<String>>>) {
 	type Lines<'a> = BTreeMap<(String, u64), Line<'a>>;
 	let now = head.lines();
 	let was = base.map(Side::lines);
@@ -1688,6 +1691,21 @@ mod tests {
 		let other = format!("${{cargo_registry}}/src/{index}/ring-0.17.15/pregenerated/x86_64-mont5-elf.S");
 		assert_eq!(tree.shown(&other), "ring-0.17.15/pregenerated/x86_64-mont5-elf.S");
 		assert_eq!(tree.source(&mut cache, &other, 2), "");
+		// The base's and the head's checkouts name a workspace file alike, yet each reads its own.
+		let checkouts = ["base", "head"].map(|name| {
+			let dir = home.0.join(name);
+			std::fs::create_dir_all(&dir).unwrap();
+			std::fs::write(dir.join("a.rs"), format!("{name}\n")).unwrap();
+			Tree {
+				workspace: dir.clone(),
+				repo: dir,
+				registry: None,
+			}
+		});
+		for tree in &checkouts {
+			let name = tree.workspace.file_name().unwrap().to_str().unwrap();
+			assert_eq!(tree.source(&mut cache, "${workspace}/a.rs", 1), name);
+		}
 		// Without Cargo's home, nothing reads.
 		let homeless = Tree { registry: None, ..tree };
 		assert_eq!(homeless.source(&mut BTreeMap::new(), &single, 2), "");
