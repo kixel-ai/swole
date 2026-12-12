@@ -22,7 +22,7 @@ All repository code (scripts, recipes, flags, and workflow steps included; depen
   - Visibility wider than needed inside private modules, which costs nothing.
   - `flake.nix`'s `checks.quest-tree`, `packages.quest`, and `packages.cargo-swole`, which outside tooling may read.
   - The single-use `.github/actions/nix`, a convention shared with moq.
-  - Test helpers repeated across `crates/cargo-swole/tests/*.rs`, which the tests audit owns.
+  - Test helpers repeated across `crates/cargo-swole/tests/integration/*.rs`, which the tests audit owns.
 
 ### Test coverage
 
