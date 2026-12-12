@@ -1,4 +1,4 @@
-//! Reuse of a benchmark's earlier count, for `quick` and `sim`, when nothing it depended on moved.
+//! Reuse of a benchmark's earlier count, for `sim`, when nothing it depended on moved.
 //!
 //! One record per benchmark, and per side of a compare, under swole's cache, holds its measured
 //! result with everything the result depended on: the runner, the mode's fingerprint, the
@@ -256,12 +256,10 @@ pub(crate) fn tools(lib: &Path) -> Result<String, String> {
 /// What the runner reuses results with: where records are kept, and what is common to every job.
 pub(crate) struct Reuse {
 	dir: PathBuf,
-	/// The mode the records are of.
-	mode: &'static str,
 	/// The side of a compare they are of, which shares its path with the other's.
 	slot: &'static str,
 	/// The other side, whose record a miss checks too: an exact `sim` count is the same on either
-	/// side when everything it depended on is, while `quick`'s native count would show no change.
+	/// side when everything it depended on is.
 	peer: Option<&'static str>,
 	/// What every job's result depends on, whatever the job: the runner, the mode's fingerprint,
 	/// the allocation pass's library, and the CPUs it may use.
@@ -317,7 +315,7 @@ impl Reuse {
 		);
 		common.insert(
 			"fingerprint".to_owned(),
-			format!("{} {}", counter.mode().name(), counter.fingerprint),
+			format!("sim {}", counter.fingerprint),
 		);
 		// STATX_MNT_ID_UNIQUE is unique only until the host reboots.
 		let boot = match std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
@@ -329,7 +327,7 @@ impl Reuse {
 		};
 		common.insert("Linux boot ID".to_owned(), boot.trim_end().to_owned());
 		common.insert("allocation library".to_owned(), crate::preload::heap_hash(true));
-		if matches!(&counter.kind, crate::CounterKind::Sim(probe) if probe.valgrind_dir().is_some()) {
+		if counter.probe().valgrind_dir().is_some() {
 			// The fingerprint holds Valgrind's version; another install of it may load other tools and
 			// preloads, which sit beside the launcher.
 			let valgrind = crate::valgrind_path()?
@@ -347,11 +345,7 @@ impl Reuse {
 		}
 		// sched_getaffinity is no read the trace sees. sim pins each count to one CPU, which its
 		// preload checks, so a host of any count shares its results.
-		let cpus = match counter.mode() {
-			crate::Mode::Sim => 1,
-			_ => std::thread::available_parallelism().map_or(0, usize::from),
-		};
-		common.insert("CPUs".to_owned(), cpus.to_string());
+		common.insert("CPUs".to_owned(), "1".to_owned());
 		// Reuse is an optimization: a directory it cannot keep records in is a run that measures.
 		let dir = crate::cache()?.join("results");
 		if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -366,11 +360,10 @@ impl Reuse {
 		let cgroup = cgroup_membership.as_deref().and_then(cgroup);
 		Ok(Some(Self {
 			dir,
-			mode: counter.mode().name(),
 			slot: options.slot,
-			peer: match (counter.mode(), options.slot) {
-				(crate::Mode::Sim, "base") => Some("head"),
-				(crate::Mode::Sim, "head") => Some("base"),
+			peer: match options.slot {
+				"base" => Some("head"),
+				"head" => Some("base"),
 				_ => None,
 			},
 			common,
@@ -459,9 +452,7 @@ impl Reuse {
 			let relevant = launched(&key.to_string_lossy());
 			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 			let relevant = relevant
-				|| (self.mode == "sim"
-					&& self.launcher.is_none()
-					&& crate::swolesim::loader_variable(key.as_encoded_bytes()));
+				|| (self.launcher.is_none() && crate::swolesim::loader_variable(key.as_encoded_bytes()));
 			if !relevant {
 				continue;
 			}
@@ -469,7 +460,7 @@ impl Reuse {
 			set.field(value.as_encoded_bytes());
 		}
 		parts.insert("harness and Cargo variables".to_owned(), set.finish());
-		let translated = self.mode == "sim" && self.launcher.is_none();
+		let translated = self.launcher.is_none();
 		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 		if translated {
 			parts.insert(
@@ -481,7 +472,7 @@ impl Reuse {
 		let place = self.dir.join(digest(cwd.as_os_str().as_encoded_bytes()));
 		let record = |slot: &str| {
 			let mut which = Digest::new();
-			which.field(self.mode.as_bytes());
+			which.field(b"sim");
 			if translated {
 				which.field(b"swolesim");
 			}

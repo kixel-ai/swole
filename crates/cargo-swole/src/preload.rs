@@ -17,7 +17,7 @@ const SIM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sim.so"));
 /// The library built to count threads alone.
 const THREADS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/threads.so"));
 
-/// The whole library, also counting heap allocations, for `quick`'s and `sim`'s allocation pass.
+/// The whole library, also counting heap allocations, for `sim`'s allocation pass.
 const HEAP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/heap.so"));
 
 /// The library built to count threads alone, also counting heap allocations, for `bench`'s.
@@ -26,11 +26,6 @@ const HEAP_THREADS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/heap-threa
 /// What the library logs to Valgrind once it loads: preload.rs's `MARKER`, which a test keeps the
 /// same.
 const MARKER: &str = "swole preload: deterministic randomness and clock";
-
-/// The library's hash, which the fingerprint holds, since its code runs inside what is counted.
-pub fn hash() -> String {
-	digest(LIBRARY)
-}
 
 /// The hash of the preload used for each Valgrind count.
 pub fn sim_hash() -> String {

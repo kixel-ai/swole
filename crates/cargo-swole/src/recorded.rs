@@ -67,30 +67,6 @@ pub fn parse(stdout: &str) -> Result<BTreeMap<String, Vec<Measure>>, String> {
 	Ok(recorded)
 }
 
-/// One count of a benchmark from each of `runs`, processes counting the same call: each counter's
-/// value, a run that lacks it read as zero, since a counter registers at its first add; exact
-/// when every run agrees, else their median with their least and most.
-pub fn runs(runs: &[Vec<Measure>]) -> Vec<Measure> {
-	let mut names: Vec<&str> = runs.iter().flatten().map(|measure| measure.name.as_str()).collect();
-	names.sort_unstable();
-	names.dedup();
-	names
-		.into_iter()
-		.map(|name| {
-			let mut values: Vec<f64> = runs
-				.iter()
-				.map(|run| run.iter().find(|measure| measure.name == name).map_or(0.0, |m| m.value))
-				.collect();
-			values.sort_by(f64::total_cmp);
-			let (least, most) = (values[0], values[values.len() - 1]);
-			Measure {
-				spread: (least != most).then_some((least, most)),
-				..Measure::new(name, values[values.len() / 2], UNIT)
-			}
-		})
-		.collect()
-}
-
 /// Fails on a counter of `name`'s that takes the name of another of its measures, or of one swole
 /// reports elsewhere, so its series never merges with swole's own.
 pub fn distinct(name: &str, measures: &[Measure]) -> Result<(), String> {
@@ -250,29 +226,6 @@ mod tests {
 			let err = parse(&format!("{RECORDED}{value} turns a\n")).unwrap_err();
 			assert!(err.contains(&format!("swole::Counter turns recorded {value}")), "{err}");
 		}
-	}
-
-	#[test]
-	fn runs_read_a_missing_counter_as_zero_and_disagree_as_a_spread() {
-		let run = |values: &[(&str, f64)]| -> Vec<Measure> {
-			values
-				.iter()
-				.map(|&(name, value)| Measure::new(name, value, UNIT))
-				.collect()
-		};
-		let measures = runs(&[
-			run(&[("a", 2.0), ("b", 5.0)]),
-			run(&[("a", 2.0)]),
-			run(&[("a", 2.0), ("b", 4.0)]),
-		]);
-		assert_eq!(measures[0], Measure::new("a", 2.0, UNIT));
-		assert_eq!(
-			measures[1],
-			Measure {
-				spread: Some((0.0, 5.0)),
-				..Measure::new("b", 4.0, UNIT)
-			}
-		);
 	}
 
 	#[test]

@@ -23,7 +23,3 @@ Implementation guidance:
   - full `Env::hash` series identity (setup `getenv` values, build-script env vars, loaded-library digests, opened regular host-file content digests, and host path/metadata digests, keeping `stat.rs` where `swolesim/dispatch.rs` uses it), and
   - minimal churn in Valgrind's `trace.rs` since `quest/m1/swole-sim/cutover.md` deletes Valgrind's preload at cutover.
 - Update `docs/reference.md` (remove `Reuse`, trim replay wording in `What a benchmark reads`) and historical `Reuse` links in `docs/sim-backends.md` and `docs/release-ledger.md`, and verify `just ci` passes.
-
-## Required
-
-- [Delete swole quick mode and learned noise floors](/quest/m0/prune/drop-quick-and-noise.md) - removes `quick`'s reuse path so no other mode uses `~/.cache/swole/results`

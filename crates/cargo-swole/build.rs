@@ -9,7 +9,7 @@ use std::process::Command;
 
 /// Each library swole embeds, and the cfgs it is built with: the whole library; the one that only
 /// counts threads; and each of them also counting heap allocations, for the allocation pass beside
-/// a count (`quick`'s and `sim`'s) and beside a time (`bench`'s), which macOS builds from
+/// a count (`sim`'s) and beside a time (`bench`'s), which macOS builds from
 /// interpose.rs instead. The sim library also reports the loader of each Valgrind guest.
 const LIBRARIES: [(&str, &[&str]); 5] = [
 	("preload.so", &[]),
@@ -98,8 +98,8 @@ fn main() {
 				],
 			));
 		}
-		// `test` and wall-clock `bench` can run without a preload. `quick` requires
-		// rdpmc and `sim` requires the x86_64 CPU fingerprint.
+		// `test` and wall-clock `bench` can run without a preload. `sim` requires the x86_64
+		// CPU fingerprint.
 		"aarch64-unknown-linux-gnu" => {
 			for (name, _) in LIBRARIES {
 				empty(name);

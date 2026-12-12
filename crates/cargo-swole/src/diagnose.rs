@@ -586,7 +586,7 @@ pub struct Single<'a> {
 	/// The function that holds the most of its first-level instruction misses, by sim's profile,
 	/// with its share of them.
 	pub hot_code: Option<(&'a str, f64)>,
-	/// Whether its counts are of one call, as `sim` and `quick` count, rather than many warm ones.
+	/// Whether its counts are of one call, as `sim` counts, rather than many warm ones.
 	pub cold: bool,
 	/// Whether counters every thread inherits counted it, which hold the kernel's work to start and
 	/// stop them.
