@@ -1516,6 +1516,18 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		.jobs
 		.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
 	let work = work(dir)?;
+	// A library no count could repeat through fails the run before any job runs, not hours into
+	// a suite; each job's launch checks again, from the cache this fills.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	if valgrind {
+		let mut checked = BTreeSet::new();
+		for job in jobs.iter().filter(|job| job.watched()) {
+			let command = job.command();
+			if checked.insert(executable(&command).map_err(|err| format!("{}: {err}", job.label))?) {
+				patch::prepare(&command).map_err(|err| format!("{}: {err}", job.label))?;
+			}
+		}
+	}
 	// The first round also counts each harness benchmark's allocations, in a pass of its own
 	// beside its count, with the same randomness and clock.
 	let heap = if translated { None } else { heap::library(true)? };
