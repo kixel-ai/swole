@@ -8,7 +8,7 @@ Non-goals: keeping Valgrind as a fallback or user-selectable backend; migrating 
 
 ## Plan
 
-Settled in [the epic](/quest/m1/swole-sim/README.md): cut over only after all production risks are closed (except RWX guest code, which fails loudly and is tracked by [smc.md](/quest/m1/swole-sim/smc.md) without blocking cutover) and full parity/repeatability passes, then delete Valgrind plumbing to keep `swole` configless and lean.
+Settled in [the epic](/quest/m1/swole-sim/README.md): cut over only after all production risks are closed (RWX guest code runs since [PR #340](https://github.com/kixel-ai/swole/pull/340), and never blocked cutover) and full parity/repeatability passes, then delete Valgrind plumbing to keep `swole` configless and lean.
 
 Decided 2026-12-08 (maintainer, `/quest-import`, [#282](https://github.com/kixel-ai/swole/issues/282)):
 

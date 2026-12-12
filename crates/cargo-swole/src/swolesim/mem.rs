@@ -1,6 +1,6 @@
 //! The guest's address space: every mapping at an address the DBT chose deterministically.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::state::*;
 
@@ -19,6 +19,9 @@ pub struct Mem {
 	pub brk: u64,
 	/// Executable regions dropped since the dispatcher last flushed translations.
 	pub dropped_code: Vec<std::ops::Range<u64>>,
+	/// Pages the guest may write and execute, with live translations: read-only on the host, so a
+	/// guest write traps and drops the translations instead of running them stale.
+	pub code_pages: BTreeSet<u64>,
 }
 
 pub const PAGE: u64 = 4096;
@@ -41,15 +44,9 @@ impl Mem {
 		}
 		start < end
 	}
-	/// Records [start, end) with `prot`, splitting whatever it overlaps. Fails on memory both
-	/// writable and executable, since a write to its code would not reach the translations made
-	/// from it; write-then-protect (W^X) code is translated afresh after each change of `prot`,
-	/// which drops the translations of what it covers.
+	/// Records [start, end) with `prot`, splitting whatever it overlaps, and drops the
+	/// translations of the code it covers, which is translated afresh after each change of `prot`.
 	pub fn insert(&mut self, start: u64, end: u64, prot: i32, file: Option<(String, u64)>) {
-		assert!(
-			prot & (libc::PROT_WRITE | libc::PROT_EXEC) != libc::PROT_WRITE | libc::PROT_EXEC,
-			"writable and executable guest memory is unsupported"
-		);
 		self.remove(start, end);
 		self.maps.insert(start, Map { end, prot, file });
 	}
@@ -112,6 +109,38 @@ impl Mem {
 		}
 	}
 
+	/// Whether [start, end) overlaps a write-protected code page.
+	pub fn protects(&self, start: u64, end: u64) -> bool {
+		start < end && self.code_pages.range(down(start)..end).next().is_some()
+	}
+
+	/// Write-protects each page of [start, end) the guest may write, after translating code there.
+	pub fn protect_code(&mut self, start: u64, end: u64) {
+		let mut page = down(start);
+		while page < end {
+			let prot = self.find(page).map(|(_, map)| map.prot);
+			if let Some(prot) = prot
+				&& prot & libc::PROT_WRITE != 0
+				&& self.code_pages.insert(page)
+			{
+				host_protect(page, prot & !(libc::PROT_WRITE | libc::PROT_EXEC));
+			}
+			page += PAGE;
+		}
+	}
+
+	/// Makes every write-protected code page writable again, once no translation of it is live.
+	pub fn unprotect_code(&mut self) {
+		for page in std::mem::take(&mut self.code_pages) {
+			// A page unmapped or remapped since keeps the protection that call gave it.
+			if let Some((_, map)) = self.find(page)
+				&& map.prot & libc::PROT_WRITE != 0
+			{
+				host_protect(page, map.prot & !libc::PROT_EXEC);
+			}
+		}
+	}
+
 	pub fn find(&self, addr: u64) -> Option<(u64, &Map)> {
 		self.maps
 			.range(..=addr)
@@ -162,6 +191,18 @@ impl Mem {
 		}
 		out
 	}
+}
+
+/// Sets the host protection of one guest page, which the guest's own mapping covers.
+fn host_protect(page: u64, prot: i32) {
+	// SAFETY: the page is the guest's, whose host protection only the translator chooses.
+	let ret = unsafe { libc::mprotect(page as *mut _, PAGE as usize, prot) };
+	assert_eq!(
+		ret,
+		0,
+		"cannot protect guest code page {page:#x}: {}",
+		std::io::Error::last_os_error()
+	);
 }
 
 /// mmap that must land exactly at `addr`.

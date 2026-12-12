@@ -20,12 +20,10 @@ fn reprotecting_or_discarding_code_drops_its_translations() {
 }
 
 #[test]
-fn writable_code_fails() {
+fn writable_code_is_recorded() {
 	let mut mem = Mem::default();
 	mem.insert(0x10000, 0x11000, RX, None);
-	let err = std::panic::catch_unwind(move || mem.protect(0x10000, 0x11000, RW | libc::PROT_EXEC)).unwrap_err();
-	assert_eq!(
-		err.downcast_ref::<&str>(),
-		Some(&"writable and executable guest memory is unsupported")
-	);
+	mem.protect(0x10000, 0x11000, RW | libc::PROT_EXEC);
+	assert_eq!(mem.dropped_code, vec![0x10000..0x11000_u64]);
+	assert_eq!(mem.find(0x10000).unwrap().1.prot, RW | libc::PROT_EXEC);
 }

@@ -217,12 +217,16 @@ impl Dbt {
 		// W^X reprotection splits a code arena into separate mappings, and an instruction may
 		// straddle two of them.
 		let mut end = map.end;
+		let mut writable = (map.prot & libc::PROT_WRITE != 0).then_some(rip);
 		while end - rip < 4096 {
 			match self.mem.find(end) {
 				Some((s, m))
 					if s == end
 						&& m.prot & (libc::PROT_EXEC | libc::PROT_READ) == (libc::PROT_EXEC | libc::PROT_READ) =>
 				{
+					if m.prot & libc::PROT_WRITE != 0 {
+						writable = writable.or(Some(s));
+					}
 					end = m.end
 				}
 				_ => break,
@@ -231,7 +235,10 @@ impl Dbt {
 		let len = (end - rip).min(4096) as usize;
 		// SAFETY: [rip, rip + len) lies in contiguous readable guest mappings.
 		let bytes = unsafe { std::slice::from_raw_parts(rip as *const u8, len) };
-		let code = self.jit.translate(key, rip, mode, bytes);
+		let (code, end) = self.jit.translate(key, rip, mode, bytes, writable);
+		if writable.is_some_and(|at| at < end) {
+			self.mem.protect_code(rip, end);
+		}
 		if mode == 1 {
 			let places = &mut self.sim.places;
 			places.resize(self.jit.infos.len(), Default::default());
@@ -258,15 +265,34 @@ impl Dbt {
 		s.blocks_left = state::TRACE_ENTRIES / jit::MAX_ENTRIES - 1;
 	}
 
-	fn drop_translations(&mut self) {
-		if !self.mem.dropped_code.is_empty() {
-			for range in self.mem.dropped_code.drain(..) {
-				self.heap.hooks.retain(|addr, _| !range.contains(addr));
-				self.observe.hooks.retain(|addr, _| !range.contains(addr));
-				self.hooked.retain(|addr, _| !range.contains(addr));
-			}
-			self.jit.flush(self.threads.values().map(|t| t.state as u64));
+	/// Drops every translation once code they were made from changed, returning whether it did.
+	fn drop_translations(&mut self) -> bool {
+		if self.mem.dropped_code.is_empty() {
+			return false;
 		}
+		for range in self.mem.dropped_code.drain(..) {
+			self.heap.hooks.retain(|addr, _| !range.contains(addr));
+			self.observe.hooks.retain(|addr, _| !range.contains(addr));
+			self.hooked.retain(|addr, _| !range.contains(addr));
+		}
+		self.jit.flush(self.threads.values().map(|t| t.state as u64));
+		self.mem.unprotect_code();
+		true
+	}
+
+	/// Readies [start, start + len) for the translator or the kernel to write for the guest: a
+	/// write-protected code page there drops its translations and becomes writable again.
+	pub fn output(&mut self, start: u64, len: u64) {
+		if self.mem.protects(start, start.saturating_add(len)) {
+			self.code_written();
+			self.drop_translations();
+		}
+	}
+
+	/// Notes that the guest wrote write-protected code, which drops its translations.
+	fn code_written(&mut self) {
+		let pages = self.mem.code_pages.iter().map(|&page| page..page + mem::PAGE);
+		self.mem.dropped_code.extend(pages);
 	}
 
 	/// Simulates what the thread's trace buffer holds.
@@ -467,6 +493,7 @@ impl Dbt {
 		let me = self.threads.get_mut(&self.launch.pid).expect("forking thread");
 		me.host = self.launch.pid as i32;
 		self.jit.unshare(me.state as u64);
+		self.mem.unprotect_code();
 		self.dumps.clear();
 		self.zero();
 		self.unwind();
@@ -537,6 +564,7 @@ impl Dbt {
 				self.mem.covers(thread.clear_tid, thread.clear_tid + 4),
 				"thread id pointer outside guest memory"
 			);
+			self.output(thread.clear_tid, 4);
 			// SAFETY: the guest's four-byte thread id, which a joining thread waits on.
 			unsafe {
 				(thread.clear_tid as *mut u32).write_unaligned(0);
@@ -651,6 +679,12 @@ fn set_result(s: &mut State, ret: i64, next: u64) {
 
 fn exit(d: &mut Dbt, s: &mut State) -> Step {
 	let id = s.exit as usize;
+	// Translated code wrote write-protected code since it last exited: what it made stale goes
+	// before anything runs again, including the code this exit would link or resume.
+	let stale = std::mem::take(&mut s.written) && {
+		d.code_written();
+		d.drop_translations()
+	};
 	match d.jit.exits[id] {
 		Exit::IblMiss => {
 			d.stats.ibl_miss += 1;
@@ -685,8 +719,10 @@ fn exit(d: &mut Dbt, s: &mut State) -> Step {
 		Exit::Direct { target, stub, mode } => {
 			d.stats.direct += 1;
 			assert_eq!(mode, d.mode);
-			let code = d.code_for(target, mode);
-			d.jit.link(stub, code);
+			if !stale {
+				let code = d.code_for(target, mode);
+				d.jit.link(stub, code);
+			}
 			d.go(s, target)
 		}
 		Exit::Flush { resume, key } => {
@@ -704,7 +740,7 @@ fn exit(d: &mut Dbt, s: &mut State) -> Step {
 					return Step::Resume;
 				}
 			}
-			s.next = resume;
+			s.next = if stale { d.code_for(key, d.mode) } else { resume };
 			Step::Resume
 		}
 		Exit::Special { kind, next, mode } => {
@@ -935,6 +971,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				0
 			}
 			0x1003 => {
+				d.output(a[1], 8);
 				// SAFETY: the guest's out pointer.
 				unsafe { *(a[1] as *mut u64) = s.fs };
 				0
@@ -953,6 +990,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			match signal::action(d, a[0], new) {
 				Ok(old) => {
 					if a[2] != 0 {
+						d.output(a[2], 32);
 						// SAFETY: the guest's out sigaction, checked above.
 						unsafe { (a[2] as *mut [u64; 4]).write_unaligned(old) };
 					}
@@ -991,6 +1029,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		| libc::SYS_rt_sigtimedwait
 		| libc::SYS_pause => panic!("unsupported signal operation (syscall {nr})"),
 		libc::SYS_getrandom => {
+			d.output(a[0], a[1]);
 			for i in 0..a[1] {
 				let v = d.next_random() as u8;
 				// SAFETY: the guest's buffer of a[1] bytes.
@@ -999,6 +1038,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			a[1] as i64
 		}
 		libc::SYS_clock_gettime => {
+			d.output(a[1], 16);
 			d.clock += 1000;
 			// SAFETY: the guest's timespec.
 			unsafe { *(a[1] as *mut [u64; 2]) = [d.clock / 1_000_000_000, d.clock % 1_000_000_000] };
@@ -1007,6 +1047,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		libc::SYS_gettimeofday => {
 			d.clock += 1000;
 			if a[0] != 0 {
+				d.output(a[0], 16);
 				// SAFETY: the guest's timeval.
 				unsafe { *(a[0] as *mut [u64; 2]) = [d.clock / 1_000_000_000, d.clock % 1_000_000_000 / 1000] };
 			}
@@ -1016,6 +1057,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			d.clock += 1000;
 			let t = d.clock / 1_000_000_000;
 			if a[0] != 0 {
+				d.output(a[0], 8);
 				// SAFETY: the guest's time_t.
 				unsafe { *(a[0] as *mut u64) = t };
 			}
@@ -1052,6 +1094,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			if a[1] < 8 || !a[1].is_multiple_of(8) {
 				return Outcome::Return(-(libc::EINVAL as i64));
 			}
+			d.output(a[2], a[1]);
 			// SAFETY: the guest's mask of a[1] bytes.
 			unsafe {
 				std::ptr::write_bytes(a[2] as *mut u8, 0, a[1] as usize);
@@ -1067,6 +1110,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				len == 0 || d.mem.covers(a[0], a[0] + len as u64),
 				"poll outside guest memory"
 			);
+			d.output(a[0], len as u64);
 			for i in 0..a[1] as usize {
 				// SAFETY: pollfd lies in the guest's buffer. poll permits unaligned buffers.
 				let p = unsafe { (a[0] as *mut libc::pollfd).add(i) };
@@ -1092,8 +1136,9 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				if len == 0 {
 					return Outcome::Return(-(libc::EINVAL as i64));
 				}
+				let n = d.exe.len().min(len as usize);
+				d.output(buf, n as u64);
 				let exe = d.exe.as_bytes();
-				let n = exe.len().min(len as usize);
 				d.observe.unreplayed(blake3::hash(&exe[..n]));
 				// SAFETY: the guest's buffer of len bytes.
 				unsafe { std::ptr::copy_nonoverlapping(exe.as_ptr(), buf as *mut u8, n) };
@@ -1101,6 +1146,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			} else {
 				let path = d.observe.path(dir, name);
 				assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
+				d.output(buf, len);
 				let ret = raw(nr, a);
 				// SAFETY: a successful readlink wrote exactly ret bytes to the guest's buffer.
 				let target = if ret > 0 {
@@ -1156,6 +1202,12 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				libc::SYS_stat => (libc::AT_FDCWD, a[0], 0, a[1], "stat"),
 				_ => (libc::AT_FDCWD, a[0], 0, a[1], "lstat"),
 			};
+			let size = if call == "statx" {
+				std::mem::size_of::<libc::statx>()
+			} else {
+				std::mem::size_of::<libc::stat>()
+			};
+			d.output(output, size as u64);
 			let name = path_bytes(&d.mem, ptr);
 			if name.is_empty()
 				&& flags & libc::AT_EMPTY_PATH != 0
@@ -1227,6 +1279,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				d.file_fds.contains(&fd),
 				"getdents64 on an unobserved guest descriptor {fd}"
 			);
+			d.output(a[1], a[2]);
 			let ret = raw(nr, a);
 			d.observe.file(false, "getdents64", ret, 0, &path, b"");
 			if ret > 0 {
@@ -1250,6 +1303,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			);
 			if a[3] != 0 {
 				assert!(d.mem.covers(a[3], a[3] + 16), "prlimit64 outside guest memory");
+				d.output(a[3], 16);
 				// SAFETY: prlimit64 is querying a limit into the guest's rlimit64, checked above.
 				unsafe { (a[3] as *mut [u64; 2]).write_unaligned(limit) };
 			}
@@ -1257,6 +1311,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		}
 		libc::SYS_uname => {
 			assert!(d.mode == 0, "its measured call called uname");
+			d.output(a[0], std::mem::size_of::<libc::utsname>() as u64);
 			let ret = raw(nr, a);
 			let bytes = if ret == 0 {
 				// SAFETY: uname succeeded and wrote a fully initialized utsname.
@@ -1270,6 +1325,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		}
 		libc::SYS_getcwd => {
 			assert!(d.mode == 0, "its measured call called getcwd");
+			d.output(a[0], a[1]);
 			let ret = raw(nr, a);
 			let path = if ret > 0 {
 				// SAFETY: getcwd succeeded and terminated the path.
@@ -1309,6 +1365,9 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 					"read from an unobserved guest descriptor {fd}"
 				);
 				assert!(!observe::pseudo(&path), "unpinned guest read from {}", path.display());
+			}
+			if nr as i64 != libc::SYS_lseek {
+				d.output(a[1], a[2]);
 			}
 			raw(nr, a)
 		}
@@ -1370,6 +1429,11 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				(a[4], Some(a[0] as u32))
 			};
 			assert_eq!(rusage, 0, "unsupported host resource usage of a child");
+			// The status, or the siginfo, which the host writes while the lock is let go.
+			let (out, len) = if idtype.is_none() { (a[1], 4) } else { (a[2], 128) };
+			if out != 0 {
+				d.output(out, len);
+			}
 			assert!(
 				idtype.is_none_or(|idtype| matches!(idtype, libc::P_ALL | libc::P_PID)),
 				"unsupported waitid id type"
@@ -1387,6 +1451,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		libc::SYS_getresuid | libc::SYS_getresgid => {
 			for at in [a[0], a[1], a[2]] {
 				assert!(d.mem.covers(at, at + 4), "{nr} outside guest memory");
+				d.output(at, 4);
 				// SAFETY: the guest's id, checked above.
 				unsafe { (at as *mut u32).write_unaligned(1000) };
 			}
@@ -1465,6 +1530,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				} & !(signal::bit(libc::SIGSTOP) | signal::bit(libc::SIGKILL));
 			}
 			if a[2] != 0 {
+				d.output(a[2], 8);
 				// SAFETY: the guest's output sigset_t is an eight-byte word.
 				unsafe { (a[2] as *mut u64).write_unaligned(old) };
 			}
@@ -1505,11 +1571,14 @@ fn futex(d: &mut Dbt, a: [u64; 6], next: u64) -> Outcome {
 	let op = a[1] as i32;
 	let cmd = op & libc::FUTEX_CMD_MASK;
 	match cmd {
-		libc::FUTEX_WAKE
-		| libc::FUTEX_WAKE_BITSET
-		| libc::FUTEX_REQUEUE
-		| libc::FUTEX_CMP_REQUEUE
-		| libc::FUTEX_WAKE_OP => Outcome::Return(raw(libc::SYS_futex as u64, a)),
+		libc::FUTEX_WAKE | libc::FUTEX_WAKE_BITSET | libc::FUTEX_REQUEUE | libc::FUTEX_CMP_REQUEUE => {
+			Outcome::Return(raw(libc::SYS_futex as u64, a))
+		}
+		libc::FUTEX_WAKE_OP => {
+			// The kernel updates the second word.
+			d.output(a[4], 4);
+			Outcome::Return(raw(libc::SYS_futex as u64, a))
+		}
 		libc::FUTEX_WAIT | libc::FUTEX_WAIT_BITSET => {
 			let mut args = a;
 			let deadline = if a[3] == 0 {
