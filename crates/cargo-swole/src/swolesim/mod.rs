@@ -9,6 +9,7 @@ mod observe;
 mod sim;
 mod state;
 mod symbols;
+mod trace;
 
 use std::collections::BTreeSet;
 use std::ffi::{CString, OsStr};
@@ -17,17 +18,17 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use dispatch::{Cpuid, Dbt};
+use dispatch::Dbt;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const WORKER: &str = "__swolesim";
 pub(crate) const BACKEND: &str = "SwoleSim v1";
 /// Shared result-cache version, bumped when replay records change without moving counts.
 pub(crate) const CACHE: &str = "SwoleSim cache v3";
-pub(crate) const EVENTS: &str =
-	"block cache fetch, 32 KiB 8-way I1/D1, 8 MiB 16-way LL, 64-byte lines, gshare and 512-entry BTB v1";
-pub(crate) const POLICY: &str =
-	"host CPUID with pinned topology and random features, AVX-512, AVX10, AMX and APX hidden v2";
+pub(crate) const EVENTS: &str = "block cache fetch, 32 KiB 8-way I1/D1, 8 MiB 16-way LL, 64-byte lines, gshare and \
+	 512-entry BTB, per-iteration REP and per-lane gather v2";
+pub(crate) const POLICY: &str = "host CPUID with pinned topology and random features, AVX-512, AVX10, AMX and APX \
+	 hidden, cache leaves synthesized from the simulated caches v3";
 
 /// Variables libc and its loader consume directly, including before the first getenv hook.
 pub(crate) fn loader_variable(name: &[u8]) -> bool {
@@ -46,8 +47,10 @@ pub(crate) fn launch_layout<'a>(names: impl IntoIterator<Item = &'a OsStr>) -> S
 	hash.finalize().to_hex().to_string()
 }
 
-// These leaves describe the core, so they can vary within one host.
+// These leaves describe the core, so they can vary within one host. The cache leaves among them
+// describe the simulated caches instead, see [`cache_leaves`].
 const CORE_LEAVES: &[u32] = &[
+	0x2,
 	0x4,
 	0x6,
 	0xb,
@@ -83,12 +86,76 @@ const HIDDEN_7_1_EAX: u32 = 1 << 5 | 1 << 21;
 /// AMX-COMPLEX, AVX10 and APX_F.
 const HIDDEN_7_1_EDX: u32 = 1 << 8 | 1 << 19 | 1 << 21;
 
+/// A CPUID leaf as the guest reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Leaf {
+	/// The same registers for every subleaf.
+	Flat([u32; 4]),
+	/// Registers per subleaf, zero past the last, as an enumeration's terminator.
+	Indexed(Vec<[u32; 4]>),
+}
+
+/// The guest's CPUID, every leaf it does not list reading zero.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cpuid(std::collections::BTreeMap<u32, Leaf>);
+
+impl Cpuid {
+	pub fn get(&self, leaf: u32, sub: u32) -> [u32; 4] {
+		match self.0.get(&leaf) {
+			Some(Leaf::Flat(regs)) => *regs,
+			Some(Leaf::Indexed(subs)) => subs.get(sub as usize).copied().unwrap_or_default(),
+			None => [0; 4],
+		}
+	}
+
+	fn flat(&mut self, leaf: u32) -> &mut [u32; 4] {
+		match self.0.get_mut(&leaf) {
+			Some(Leaf::Flat(regs)) => regs,
+			_ => panic!("CPUID leaf {leaf:#x} is not flat"),
+		}
+	}
+}
+
+/// The simulated caches as `0x4`/`0x8000_001d` describe one: type and level, then the ways, line
+/// and sets, unshared and non-inclusive, so a guest's thresholds follow [`sim::Sim`] alone.
+fn cache_descriptor(kind: u32, level: u32, size: u32, ways: u32) -> [u32; 4] {
+	let sets = size / 64 / ways;
+	[kind | level << 5 | 1 << 8, (ways - 1) << 22 | 63, sets - 1, 0]
+}
+
+/// CPUID's cache leaves synthesized from the simulated I1 and D1 (32 KiB 8-way) and LL (8 MiB
+/// 16-way, presented as an L2 with no L3), with 64-byte lines, the same on every host: leaf `0x2`
+/// defers to `0x4`, which Intel's enumeration reads, AMD's `0x8000_001d` repeats it, and the
+/// legacy AMD `0x8000_0005` and `0x8000_0006` encode the same sizes.
+fn cache_leaves() -> [(u32, Leaf); 5] {
+	let ((l1, l1_ways), (ll, ll_ways)) = (sim::L1, sim::LL);
+	let enumeration = vec![
+		cache_descriptor(1, 1, l1, l1_ways),
+		cache_descriptor(2, 1, l1, l1_ways),
+		cache_descriptor(3, 2, ll, ll_ways),
+	];
+	// KiB, ways, lines per tag and line size, for the L1 data (ecx) and instruction (edx) caches.
+	let l1_legacy = (l1 >> 10) << 24 | l1_ways << 16 | 1 << 8 | 64;
+	// The legacy L2 associativity field encodes 16 ways as 8; an absent L3 (edx) reads zero.
+	assert_eq!(ll_ways, 16, "no legacy encoding for the LL's ways");
+	let ll_legacy = (ll >> 10) << 16 | 8 << 12 | 1 << 8 | 64;
+	[
+		// One round of descriptors, whose 0xff says to read leaf 0x4.
+		(0x2, Leaf::Flat([0xff01, 0, 0, 0])),
+		(0x4, Leaf::Indexed(enumeration.clone())),
+		(0x8000_0005, Leaf::Flat([0, 0, l1_legacy, l1_legacy])),
+		(0x8000_0006, Leaf::Flat([0, 0, ll_legacy, 0])),
+		(0x8000_001d, Leaf::Indexed(enumeration)),
+	]
+}
+
 fn cpuid() -> Cpuid {
 	let read = std::arch::x86_64::__cpuid_count;
-	let mut table = Cpuid::new();
+	let mut table = Cpuid::default();
 	for base in [0, 0x8000_0000u32] {
 		let max = read(base, 0).eax.clamp(base, base + 0xff);
 		for leaf in (base..=max).filter(|leaf| !CORE_LEAVES.contains(leaf)) {
+			let mut subs = Vec::new();
 			for sub in 0..64 {
 				let mut r = read(leaf, sub);
 				match leaf {
@@ -118,11 +185,38 @@ fn cpuid() -> Cpuid {
 					0x8000_0008 => r.ecx &= !0xf0ff, // core count and APIC ID size
 					_ => {}
 				}
-				table.insert((leaf, sub), [r.eax, r.ebx, r.ecx, r.edx]);
+				subs.push([r.eax, r.ebx, r.ecx, r.edx]);
 			}
+			table.0.insert(leaf, leaf_from(subs));
 		}
 	}
+	for (leaf, regs) in cache_leaves() {
+		table.0.insert(leaf, regs);
+	}
+	// AMD's glibc reads `0x8000_001d` when the topology extensions say it exists.
+	let [_, b, c, d] = table.get(0, 0);
+	if [b, d, c] == vendor(b"AuthenticAMD") || [b, d, c] == vendor(b"HygonGenuine") {
+		let max = &mut table.flat(0x8000_0000)[0];
+		*max = (*max).max(0x8000_001d);
+		table.flat(0x8000_0001)[2] |= 1 << 22; // TOPOEXT
+	}
 	table
+}
+
+/// A vendor string as leaf 0's ebx, edx and ecx hold it.
+fn vendor(vendor: &[u8; 12]) -> [u32; 3] {
+	std::array::from_fn(|i| u32::from_le_bytes(vendor[i * 4..i * 4 + 4].try_into().unwrap()))
+}
+
+/// A leaf every subleaf reads the same is flat; an enumeration drops its trailing zeros.
+fn leaf_from(mut subs: Vec<[u32; 4]>) -> Leaf {
+	if subs.iter().all(|r| *r == subs[0]) {
+		return Leaf::Flat(subs[0]);
+	}
+	while subs.last() == Some(&[0; 4]) {
+		subs.pop();
+	}
+	Leaf::Indexed(subs)
 }
 
 pub(crate) fn cpu() -> String {
@@ -130,9 +224,19 @@ pub(crate) fn cpu() -> String {
 }
 
 fn cpu_description(cpu: &Cpuid) -> String {
+	let line =
+		|leaf: u32, sub: usize, [a, b, c, d]: [u32; 4]| format!("{leaf:08x}.{sub:x} {a:08x} {b:08x} {c:08x} {d:08x}\n");
 	let leaves: String = cpu
+		.0
 		.iter()
-		.map(|((leaf, sub), [a, b, c, d])| format!("{leaf:08x}.{sub:x} {a:08x} {b:08x} {c:08x} {d:08x}\n"))
+		.flat_map(|(&leaf, regs)| match regs {
+			Leaf::Flat(regs) => vec![line(leaf, 0, *regs)],
+			Leaf::Indexed(subs) => subs
+				.iter()
+				.enumerate()
+				.map(|(sub, regs)| line(leaf, sub, *regs))
+				.collect(),
+		})
 		.collect();
 	format!("{leaves}xcr0: {:016x}\n", xcr0())
 }
@@ -304,8 +408,8 @@ pub(crate) fn worker() -> Result<(), String> {
 		return Err("SwoleSim worker's pinned CPU differs from the fingerprint".to_owned());
 	}
 	let aux = loader::Auxv {
-		hwcap: cpuid.get(&(1, 0)).map_or(0, |r| r[3] as u64),
-		minsigstksz: cpuid.get(&(0xd, 0)).map_or(2048, |r| r[1] as u64 + 1024),
+		hwcap: u64::from(cpuid.get(1, 0)[3]),
+		minsigstksz: u64::from(cpuid.get(0xd, 0)[1]) + 1024,
 	};
 	let aliases = result
 		.as_ref()
@@ -361,13 +465,7 @@ pub(crate) fn measure(
 	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	let mut command = job.command();
 	let layout = launch_layout(crate::launched(&command).keys().map(|name| name.as_os_str()));
-	command
-		.env_remove("SWOLE_SIM_BACKEND")
-		.env_remove(crate::perf::COUNTERS)
-		.env_remove(crate::perf::INHERIT)
-		.env_remove(crate::perf::ITERATIONS)
-		.env_remove("SWOLE_HEAP")
-		.env(crate::ONE_CPU, "1");
+	command.env_remove("SWOLE_SIM_BACKEND").env(crate::ONE_CPU, "1");
 	let launch = crate::Launch::new(&command, &job.owned, &[])?;
 	let command = launch.command(&command);
 	let output = run(&command, Some(&result), cpu, policy, detail).map_err(|e| format!("{}: {e}", job.label))?;
@@ -551,3 +649,6 @@ pub(crate) fn relist(
 		run(command, None, crate::sim_cpu()?, policy, false).map_err(|e| format!("{label}: {e}"))
 	})
 }
+
+#[cfg(test)]
+mod test;

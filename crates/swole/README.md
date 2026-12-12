@@ -74,7 +74,6 @@ Run the example with the matching runner on `PATH`.
 cargo bench         # each benchmark once, natively
 swole sim           # each one counted under Valgrind
 swole sim main      # each one's change from main
-swole quick         # each one counted with this host's perf counters
 swole bench         # each one timed, with every counter
 swole bench main    # each one timed beside main's
 ```
@@ -111,7 +110,7 @@ integer; with args, a function of the case's argument, such as a closure `|n| n`
 called with a clone of it as `setup` is, so each case scales by its own. A count that is zero,
 negative, or over a `u64` fails the run, since such a call processes nothing to divide by.
 swole then reports each count its mode measured per byte or item, such as `instructions/byte`
-and `estimated cycles/byte` under `sim` and each perf counter's under `quick` and `bench`, the
+and `estimated cycles/byte` under `sim` and each perf counter's under `bench`, the
 allocations, allocated bytes, and retained bytes per byte or item where swole counts them, and under `bench`, which alone
 times natively, a `throughput` in `bytes/s` or `items/s` over its calls' wall clock; a benchmark that times itself
 returns a time that may not be one, so it gets the per-byte or per-item counts and no rate. A benchmark that declares neither
@@ -258,13 +257,13 @@ thread's count summed. Measured natively on Linux, it prints its `swole libc` li
 then prints a `swole rusage` line of what the process used over the call and
 `swole counted <value>... <name>`, each counter's value in the order swole opened them, before
 `swole ran <name>`. The benchmark itself needs no privilege: swole opens the counters with its
-own. `swole quick` sets no `SWOLE_ITERATIONS` (counting one call after a single uncounted one). `swole bench` sets
+own. `swole bench` sets
 both `SWOLE_COUNTERS` and `SWOLE_ITERATIONS`: the harness first replays the uncounted calls `bench`
 warms it up with before timing, one call and then batches doubled from one up to that many, then
 calls it that many times, counting a deterministic stratified subset of up to 64 of those calls
 (while watching every call for worker threads), and prints `swole calls <n> <name>`, how many its
 counts cover, or a benchmark that times itself once, for that many iterations. See the
-[reference](https://github.com/kixel-ai/swole/blob/main/docs/reference.md#quick).
+[reference](https://github.com/kixel-ai/swole/blob/main/docs/reference.md#bench).
 
 With `SWOLE_HEAP=1`, under the allocation interposer swole preloads (or on macOS, inserts), it
 first allocates once through the program's global allocator to see that the interposer counts

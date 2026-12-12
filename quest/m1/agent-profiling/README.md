@@ -1,4 +1,4 @@
-# Agent-first profiling, triage, and host readiness
+# [S] Agent-first profiling, triage, and host readiness
 
 ## Goal
 
