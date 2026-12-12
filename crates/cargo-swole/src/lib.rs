@@ -11,7 +11,6 @@ mod attribution;
 )]
 mod bench;
 mod bench_builds;
-mod bisect;
 mod callgrind;
 mod cargo;
 mod compare;
@@ -81,7 +80,6 @@ mod profile;
 mod recorded;
 #[cfg_attr(windows, allow(dead_code, reason = "Windows cannot reuse measured counts"))]
 mod reuse;
-mod scaling;
 mod shard;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod sim_cache;
@@ -118,7 +116,6 @@ usage: swole quick [<base>] [options] [-- cargo bench args...]
        swole sim [<base>] [options] [-- cargo bench args...]
        swole bench [<base>] [options] [-- cargo bench args...]
        swole inspect [--native] <benchmark> [<base>] [-- cargo bench args...]
-       swole bisect <good> <bad> [--mode quick|sim] [options] [-- cargo bench args...]
        swole list [-- cargo bench args...]
        swole test [<filter>...] [options] [-- cargo test args...]
        swole fingerprint quick|sim|bench
@@ -139,11 +136,6 @@ it instead samples the benchmark's calls on this host, aiming for 20,000 samples
 with precise cycles (Intel PEBS, or AMD IBS op weighted by each op's latency) and prints each
 function's, line's, and instruction's share, which can move with load; it takes no <base>.
 
-bisect finds the first commit on <bad>'s first-parent history after <good> that counts as <bad>
-does, for the headline that rose most between them (or of the benchmarks --benchmarks names), in
-one cached worktree whose build products stay warm between steps, counting as sim unless --mode
-says quick. It assumes the history crosses from good to bad once.
-
 Benchmarks are the Cargo workspace's, written with swole's harness, or for sim, CodSpeed's
 compatibility crates, unless --program names them. list builds them and prints each one's
 name a line, as --benchmarks reads them. CodSpeed targets run their benchmarks to list them.
@@ -157,8 +149,7 @@ options:
   --out <file>         write the headline measures as Kixel Quest's metrics.json: instructions
                        for quick, instructions and estimated cycles for sim, time for bench,
                        with heap allocations and recorded counts (sim and quick: no <base>)
-  --report <file>      write every measure of every benchmark as JSON, or for bisect, the
-                       steps and culprit attribution
+  --report <file>      write every measure of every benchmark as JSON
   --save-builds <dir>  export a clean HEAD's linked executables (bench on Linux and macOS)
   --base-builds <dir>  reuse trusted linked executables (paired bench on Linux and macOS)
   --shard <i>/<n>      time only every nth benchmark of the suite from the ith, judging each at
@@ -317,7 +308,6 @@ fn cli(args: &[String]) -> Result<(), String> {
 				);
 				print!("{}", metrics::details(None, &counts.shown(), &BTreeMap::new(), &pick));
 				print!("{}", hot::table(&counts, options.all_details));
-				print!("{}", scaling::table(None, &counts.shown()));
 				print!("{}", diagnose::table(&counts.findings(), options.all_details));
 				if let Some(out) = &options.out {
 					metrics::File::counts(&counts, &counter)?.write(out)?;
@@ -342,7 +332,6 @@ fn cli(args: &[String]) -> Result<(), String> {
 			Ok(())
 		}
 		"doctor" => doctor::doctor(rest),
-		"bisect" => bisect::bisect(rest),
 		"list" => {
 			let cargo = match rest.split_first() {
 				None => &[][..],
@@ -1096,8 +1085,6 @@ pub(crate) struct Counts {
 	/// Where the allocations of a benchmark's first run came from, from sim's Callgrind profiles,
 	/// of each benchmark with allocation counts.
 	pub sites: BTreeMap<String, sites::Sites>,
-	/// The allocation pass's size buckets and resize counts.
-	pub alloc_profiles: BTreeMap<String, heap::Profile>,
 	/// What each call processes, of each benchmark that declares it.
 	pub throughput: BTreeMap<String, metrics::Throughput>,
 	/// The size of the `.text` of the executable each benchmark runs, which `--report` records.
@@ -1127,7 +1114,6 @@ impl Counts {
 			functions: BTreeMap::new(),
 			callers: BTreeMap::new(),
 			sites: BTreeMap::new(),
-			alloc_profiles: BTreeMap::new(),
 			throughput: BTreeMap::new(),
 			text: BTreeMap::new(),
 			env: BTreeMap::new(),
@@ -1166,11 +1152,9 @@ impl Counts {
 	}
 
 	/// What a standalone run flags of each counted benchmark, the likeliest first: from its
-	/// measures, its allocation pass's profile, its sweep's growth, and sim's profile of where its
-	/// instruction cache misses fall.
+	/// measures and sim's profile of where its instruction cache misses fall.
 	pub(crate) fn findings(&self) -> BTreeMap<String, Vec<diagnose::Finding>> {
 		let shown = self.shown();
-		let quadratic = scaling::quadratic(&shown);
 		shown
 			.iter()
 			.map(|(name, measures)| {
@@ -1181,8 +1165,6 @@ impl Counts {
 				});
 				let single = diagnose::Single {
 					measures,
-					profile: self.alloc_profiles.get(name),
-					quadratic: quadratic.get(name).map_or(&[], Vec::as_slice),
 					hot_code,
 					cold: true,
 					inherited: self.threaded.contains(name),
@@ -2021,7 +2003,7 @@ fn measure_jobs_with(
 	let mut invalid_heap_inputs = Vec::new();
 	for found in first.into_iter().flatten() {
 		invalid_heap_inputs.extend(found.heap_input_error);
-		if let Some(heap::Allocs::Counted { measures, profile }) = found.allocs {
+		if let Some(heap::Allocs::Counted { measures }) = found.allocs {
 			// Where a call's allocations came from must add up to what the allocation pass counted of
 			// the same call, as a count no other thread moved repeats; sites that do not are left out,
 			// and the counts, measured apart from them, stand.
@@ -2033,9 +2015,6 @@ fn measure_jobs_with(
 					}
 					Err(why) => eprintln!("swole: {}: {why}, so it names no allocation sites", found.name),
 				}
-			}
-			if let Some(profile) = profile {
-				counts.alloc_profiles.insert(found.name.clone(), profile);
 			}
 			allocs.insert(found.name.clone(), measures);
 		}
@@ -2136,7 +2115,6 @@ fn measure_jobs_with(
 		counts.functions.retain(|name, _| wanted.contains(name));
 		counts.callers.retain(|name, _| wanted.contains(name));
 		counts.sites.retain(|name, _| wanted.contains(name));
-		counts.alloc_profiles.retain(|name, _| wanted.contains(name));
 		counts.throughput.retain(|name, _| wanted.contains(name));
 		counts.text.retain(|name, _| wanted.contains(name));
 		counts.env.retain(|name, _| wanted.contains(name));

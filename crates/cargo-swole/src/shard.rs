@@ -232,8 +232,6 @@ pub fn merge(paths: &[PathBuf], out: Option<&Path>) -> Result<(), String> {
 	let environment_changed = report.get("base_fingerprint").is_some();
 	let (rendered, _) = crate::bench::table(&times, true, &details, environment_changed);
 	print!("{rendered}");
-	let [base_timed, head_timed] = crate::bench::swept(&times, &details);
-	print!("{}", crate::scaling::table(Some(&base_timed), &head_timed));
 	if let Some(out) = out {
 		crate::metrics::write_report(out, &report)?;
 		eprintln!("swole: wrote {}", out.display());
@@ -373,11 +371,6 @@ fn merged(mut shards: Vec<Report>) -> Result<Merged, String> {
 	let object = report.as_object_mut().expect("a report is an object");
 	object.remove("shard");
 	object.insert("benchmarks".to_owned(), reported.into());
-	let [base_timed, head_timed] = crate::bench::swept(&times, &details);
-	match crate::scaling::report(Some(&base_timed), &head_timed) {
-		Some(scaling) => object.insert("scaling".to_owned(), scaling),
-		None => object.remove("scaling"),
-	};
 	Ok(Merged { report, times, details })
 }
 

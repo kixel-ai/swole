@@ -174,7 +174,6 @@ pub fn compare(base: &str, options: &Options, mode: Mode) -> Result<(), String> 
 			&pick,
 		)
 	);
-	print!("{}", crate::scaling::table(Some(&base_shown), &head_shown));
 	print!("{}", crate::attribution::table(&before, &after, pick.names()));
 	print!("{}", crate::attribution::sites(&before, &after, pick.names()));
 	if let Some(report) = &options.report {
@@ -1399,7 +1398,6 @@ mod tests {
 			functions: BTreeMap::new(),
 			callers: BTreeMap::new(),
 			sites: BTreeMap::new(),
-			alloc_profiles: BTreeMap::new(),
 			throughput: BTreeMap::new(),
 			text: BTreeMap::new(),
 			env: BTreeMap::new(),

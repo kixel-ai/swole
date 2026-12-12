@@ -5,8 +5,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-use serde_json::{Map, Value, json};
-
 use crate::Counts;
 use crate::callgrind::{Costs, Function, Functions};
 use crate::sites::Site;
@@ -121,51 +119,6 @@ pub fn sites(before: &Counts, after: &Counts, names: &[String]) -> String {
 		}
 	}
 	out
-}
-
-/// The same changes as the tables, with their function and site identities as fields.
-pub fn report(before: &Counts, after: &Counts, name: &str) -> Value {
-	let mut report = Map::new();
-	if let (Some(base), Some(head)) = (before.functions.get(name), after.functions.get(name)) {
-		let mut rows = Vec::new();
-		for (index, (measure, _, _)) in Costs::default().counts().into_iter().enumerate() {
-			let (base, head) = (function_costs(base, index), function_costs(head, index));
-			rows.extend(changes(&base, &head, |function, _, _, _| {
-				json!({
-					"measure": measure,
-					"function": function.name,
-					"object": function.object,
-					"base": base.get(function),
-					"head": head.get(function),
-				})
-			}));
-		}
-		report.insert(
-			"functions".to_owned(),
-			json!({
-				"sampled": before.spread.contains_key(name) || after.spread.contains_key(name),
-				"changes": rows,
-			}),
-		);
-	}
-	if let (Some(base), Some(head)) = (before.sites.get(name), after.sites.get(name)) {
-		let rows = changes(base, head, |site, _, _, _| {
-			json!({
-				"function": site.function,
-				"calling": site.calling,
-				"base": base.get(site),
-				"head": head.get(site),
-			})
-		});
-		report.insert(
-			"alloc_sites".to_owned(),
-			json!({
-				"sampled": allocations_sampled(before, name) || allocations_sampled(after, name),
-				"changes": rows,
-			}),
-		);
-	}
-	Value::Object(report)
 }
 
 fn function_costs(functions: &Functions, index: usize) -> BTreeMap<Function, u64> {
@@ -350,7 +303,6 @@ mod tests {
 			functions: BTreeMap::from([("bench".to_owned(), functions(costs))]),
 			callers: BTreeMap::new(),
 			sites: BTreeMap::new(),
-			alloc_profiles: BTreeMap::new(),
 			skipped: Default::default(),
 		};
 		(counter(base), counter(head))

@@ -128,7 +128,7 @@ struct Scan {
 }
 
 /// The scan of the file at `path`, read once a run for each contents it has, so a binary rebuilt
-/// at the same path, as each step of `swole bisect` builds one, is scanned again.
+/// at the same path is scanned again.
 fn scanned(path: &Path) -> Result<(blake3::Hash, Arc<Scan>), String> {
 	static SCANS: Mutex<BTreeMap<[u8; 32], Arc<Scan>>> = Mutex::new(BTreeMap::new());
 	let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;

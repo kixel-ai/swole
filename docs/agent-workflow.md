@@ -16,7 +16,7 @@ Benchmarks are `#[bench]` functions run by `swole`. Measure before and after eve
    reuse that SHA for every comparison below, even after committing the change.
 2. `swole sim --report target/swole-before.json` to see where time goes. Read each benchmark's
    `functions` (hottest by self cost, with callers) and `findings` (ranked hints such as
-   `alloc-churn`, `ll-misses`, `quadratic-scaling`).
+   `alloc-churn`, `ll-misses`, `hot-code-bloat`).
 3. `swole inspect <benchmark>` on the benchmark to improve: its hottest source lines and
    annotated disassembly.
 4. Edit the code.
@@ -30,8 +30,8 @@ Benchmarks are `#[bench]` functions run by `swole`. Measure before and after eve
    benchmark's `change.verdict` (`unchanged`, `slower`, or `faster`) and its interval in the
    report, not the point estimate.
 
-Report the `sim <base>` table in the PR. When a regression's commit is unknown, `swole bisect
-<good> <bad>` finds it.
+Report the `sim <base>` table in the PR. When a regression's commit is unknown, `git bisect run`
+with `swole sim --benchmarks <file> --allow-missing` finds it.
 ````
 
 ## Why this order
@@ -57,4 +57,3 @@ Report the `sim <base>` table in the PR. When a regression's commit is unknown, 
 | sites table | `demo::fields` → `…` | the workspace function whose allocations changed, and what it called |
 | any value | `~` | sampled across runs because other threads ran: compare by spread, not as an exact count |
 | `--report` | `findings` | standalone runs only: where to look first, with `severity` and `evidence` |
-| `--report` | `scaling` | a sweep's complexity class, such as `O(n) → O(n²)` |
