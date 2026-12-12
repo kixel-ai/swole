@@ -36,10 +36,6 @@ Implementation guidance:
 
 - linux - x86_64 Linux verification and cutover
 
-## Required
-
-- [SwoleSim threads, signals, and execve for --program](/quest/m1/swole-sim/runtime.md) - closes runtime lifecycle gaps before cutover
-
 ## Closes
 
 - [#256](https://github.com/kixel-ai/swole/issues/256)

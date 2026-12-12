@@ -425,11 +425,9 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						job,
 						crate::heap::Pass {
 							library: heap,
-							padded: false,
-							valgrind: false,
-							// A copy of its own, made now as each timing process's is, so both
+							// Made as its pass starts, as each timing process's copy is, so both
 							// passes of this side measure the build Cargo's path holds now.
-							staged: &crate::Staged::new(&dir.join(side.name()).join("exe")),
+							mode: crate::heap::Mode::Native,
 							cpus: cpus.as_deref().or(perf.map(|perf| &perf.pmu.cpus[..])),
 						},
 						declared[i],

@@ -583,7 +583,8 @@ fn measuring(on: bool) {
 	let _ = on;
 }
 
-/// Whether the guest runs in the simulator that rejects thread creation.
+/// Whether the guest runs in SwoleSim, which tells the runner itself whether another guest thread
+/// ran beside a measured call.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn swolesim() -> bool {
 	valgrind::request(valgrind::SWOLE_SIM, 0) != 0
@@ -597,7 +598,8 @@ fn swolesim() -> bool {
 /// How many threads the process has, as far as the harness can tell.
 fn threads() -> Result<usize, String> {
 	if swolesim() {
-		// SwoleSim rejects thread creation before a guest thread can start.
+		// SwoleSim's dumps say whether another guest thread ran, and `/proc/self/task` lists the
+		// translator's host threads, not the guest's.
 		return Ok(1);
 	}
 	#[cfg(target_os = "linux")]
