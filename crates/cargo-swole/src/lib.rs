@@ -876,90 +876,6 @@ fn patched(args: &[String]) -> Result<(), String> {
 	file.write_all(&bytes).map_err(|e| format!("cannot write {to}: {e}"))
 }
 
-/// The copies of the executables a run's native processes launch, each made once on first use, so
-/// a build that relinks one in its shared target directory mid-run, as another `cargo` of that
-/// directory can, neither fails an exec inside the linker's rename-to-close window with `ETXTBSY`
-/// nor swaps the binary a later pass measures. Under the run's work directory, which the checkout
-/// owns.
-pub(crate) struct Staged {
-	#[cfg(unix)]
-	dir: PathBuf,
-	/// Each executable's copy, by its original's path.
-	#[cfg(unix)]
-	copies: Mutex<BTreeMap<PathBuf, PathBuf>>,
-}
-
-impl Staged {
-	/// Copies to make under `dir`.
-	pub(crate) fn new(dir: &Path) -> Self {
-		#[cfg(windows)]
-		let _ = dir;
-		Self {
-			#[cfg(unix)]
-			dir: dir.to_owned(),
-			#[cfg(unix)]
-			copies: Mutex::default(),
-		}
-	}
-
-	/// `job`'s command, launching the run's copy of its executable, named as the original is,
-	/// which a profile names its functions' object by.
-	#[cfg(unix)]
-	pub(crate) fn command(&self, job: &Job) -> Result<Command, String> {
-		let staged = self
-			.copy(job)
-			.map_err(|err| format!("cannot run {}: {err}", job.label))?;
-		Ok(job.command_running(&staged))
-	}
-
-	/// The run's copy of `job`'s executable.
-	#[cfg(unix)]
-	fn copy(&self, job: &Job) -> Result<PathBuf, String> {
-		let original = executable(&job.command)?;
-		let mut copies = self.copies.lock().expect("the copies' lock is never poisoned");
-		let n = copies.len();
-		let staged = match copies.entry(original) {
-			std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
-			std::collections::btree_map::Entry::Vacant(entry) => {
-				let name = entry
-					.key()
-					.file_name()
-					.ok_or_else(|| format!("{} names no file", entry.key().display()))?;
-				// A directory each, since two targets' executables can share a name.
-				let dir = self.dir.join(n.to_string());
-				std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-				// Absolute, since the process runs in its package's directory.
-				let staged = std::path::absolute(dir.join(name))
-					.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-				copy(entry.key(), &staged)?;
-				entry.insert(staged).clone()
-			}
-		};
-		Ok(staged)
-	}
-
-	/// The original executable on Windows, which loads a DLL from beside it, where a copy alone in
-	/// its directory would fail to start.
-	#[cfg(windows)]
-	pub(crate) fn command(&self, job: &Job) -> Result<Command, String> {
-		Ok(job.command())
-	}
-}
-
-/// Removes each copy once no process of the run is left to launch it.
-#[cfg(unix)]
-impl Drop for Staged {
-	fn drop(&mut self) {
-		let copies = self.copies.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
-		for copy in copies.values() {
-			let _ = std::fs::remove_file(copy);
-			if let Some(dir) = copy.parent() {
-				let _ = std::fs::remove_dir(dir);
-			}
-		}
-	}
-}
-
 /// Fails when `/tmp` is mounted `noexec`, where no executable [`Launch`] places there can run.
 #[cfg(unix)]
 fn noexec() -> Result<(), String> {
@@ -1667,7 +1583,6 @@ fn measure_jobs_with(
 		.jobs
 		.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
 	let work = work(dir)?;
-	let staged = Staged::new(&work.join("exe"));
 	// A benchmark whose result was kept, and whose every input is as it was, is not measured:
 	// the rest are, and keep their results once the run is whole.
 	let reuse = reuse::Reuse::new(counter, options)?;
@@ -1724,7 +1639,6 @@ fn measure_jobs_with(
 		},
 		parallel,
 		counter,
-		&staged,
 	)?
 	.into_iter();
 	// What each job measured, reused or fresh, in the jobs' order.
@@ -1841,7 +1755,6 @@ fn measure_jobs_with(
 			},
 			parallel,
 			counter,
-			&staged,
 		)?;
 		// Each job counts again exactly what its first round did, so every median is of
 		// SAMPLES of one job's benchmark.
@@ -2138,7 +2051,6 @@ fn run(
 	preloads: Preloads,
 	parallel: usize,
 	counter: &Counter,
-	staged: &Staged,
 ) -> Result<Vec<Vec<Found>>, String> {
 	let preload = preloads.count;
 	let total = jobs.len();
@@ -2184,9 +2096,7 @@ fn run(
 						{
 							let pass = heap::Pass {
 								library: heap,
-								padded: true,
-								valgrind: true,
-								staged,
+								mode: heap::Mode::Guest,
 								cpus: Some(std::slice::from_ref(&cpu)),
 							};
 							match heap::measure(job, pass, found.throughput, &dir) {

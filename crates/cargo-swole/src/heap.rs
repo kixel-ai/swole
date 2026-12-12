@@ -90,16 +90,24 @@ pub fn library(shimmed: bool) -> Result<Option<PathBuf>, String> {
 pub struct Pass<'a> {
 	/// The interposer, from [`library`].
 	pub library: &'a Path,
-	/// Whether the launch is padded, as a count's.
-	pub padded: bool,
-	/// Whether it runs as a Valgrind guest, as `sim`'s count does.
-	pub valgrind: bool,
-	/// The run's copies of its executables, which a native pass launches; a Valgrind guest
-	/// launches its own [`crate::Launch`].
-	pub staged: &'a crate::Staged,
+	/// Whether it launches as `sim`'s count or as `bench`'s timing does.
+	pub mode: Mode,
 	/// The CPUs the pass beside it runs on, if pinned, so a benchmark that sizes its work by the
 	/// CPUs it may use allocates for the same work.
 	pub cpus: Option<&'a [usize]>,
+}
+
+/// How an allocation pass launches its benchmark.
+#[derive(Clone, Copy)]
+pub enum Mode {
+	/// As `sim`'s count does: a padded Valgrind guest of its own [`crate::Launch`], tracing the
+	/// benchmark's inputs.
+	Guest,
+	/// As `bench`'s timing does: native and unpadded, every run from one copy of the executable
+	/// made as the pass starts, so a build that relinks it in its shared target directory mid-pass,
+	/// as another `cargo` of that directory can, neither fails an exec inside the linker's
+	/// rename-to-close window with `ETXTBSY` nor swaps the binary a later run measures.
+	Native,
 }
 
 /// What an allocation pass measured and observed.
@@ -122,12 +130,16 @@ pub fn measure(
 	dir: &Path,
 ) -> Result<Measurement, String> {
 	let name = job.expect.as_deref().expect("a harness job names its benchmark");
+	let staged = match pass.mode {
+		Mode::Guest => None,
+		Mode::Native => Some(Staged::new(job, &dir.join("exe"))?),
+	};
 	let mut runs = Vec::new();
 	let mut trace: Option<inputs::Trace> = None;
 	let mut input_error = None;
 	for run in 1..=SAMPLES {
 		let dir = dir.join(format!("heap-{run}"));
-		let (record, read) = once(job, pass, throughput, &dir, name)?;
+		let (record, read) = once(job, pass, staged.as_ref(), throughput, &dir, name)?;
 		if let Some(read) = read {
 			match &mut trace {
 				Some(trace) => trace.extend(&read),
@@ -193,10 +205,11 @@ enum Record {
 	Bypassed,
 }
 
-/// One run of the pass.
+/// One run of the pass, launching `staged` when native.
 fn once(
 	job: &Job,
 	pass: Pass,
+	staged: Option<&Staged>,
 	throughput: Option<crate::metrics::Throughput>,
 	dir: &Path,
 	name: &str,
@@ -205,24 +218,21 @@ fn once(
 	let file = |name: &str| {
 		std::fs::File::create(dir.join(name)).map_err(|e| format!("cannot create {}: {e}", dir.join(name).display()))
 	};
-	let mut command = if pass.valgrind {
-		job.command()
-	} else {
-		pass.staged.command(job)?
+	let guest = staged.is_none();
+	let mut command = match staged {
+		Some(staged) => staged.command(job),
+		None => job.command(),
 	};
 	command.env(HARNESS_HEAP, "1");
-	if pass.valgrind {
+	if guest {
 		crate::resolve_valgrind_lib(&mut command)?;
 		crate::mask_rdrand(&mut command, &job.label)?;
 		command.env(crate::ONE_CPU, "1");
-	}
-	if pass.padded {
 		command.env(inputs::DIR, dir);
 	} else {
 		command.env_remove(inputs::DIR);
 	}
-	let launch = pass
-		.valgrind
+	let launch = guest
 		.then(|| {
 			let patches = crate::patches(job, &mut command)?;
 			crate::Launch::new(&command, &job.owned, &patches)
@@ -234,12 +244,12 @@ fn once(
 		None => command,
 	};
 	// From the benchmark's own command, since a Valgrind guest launches it with this environment.
-	let env = crate::environment(&command, pass.library, &job.label, pass.padded)?;
-	let mut command = if pass.valgrind {
+	let env = crate::environment(&command, pass.library, &job.label, guest)?;
+	let mut command = if guest {
 		// Nulgrind gives this pass the same guest CPU as Callgrind without profiling it
 		// or replacing the allocator whose calls the interposer measures.
-		let mut guest = std::process::Command::new(crate::valgrind_path()?);
-		guest
+		let mut nulgrind = std::process::Command::new(crate::valgrind_path()?);
+		nulgrind
 			.args([
 				"--tool=none",
 				"--command-line-only=yes",
@@ -250,9 +260,9 @@ fn once(
 			.arg(command.get_program())
 			.args(command.get_args());
 		if let Some(cwd) = command.get_current_dir() {
-			guest.current_dir(cwd);
+			nulgrind.current_dir(cwd);
 		}
-		guest
+		nulgrind
 	} else {
 		command
 	};
@@ -293,14 +303,68 @@ fn once(
 		Record::Counted(counted, _) => Record::Counted(counted, perf::threads(&stdout).contains(name)),
 		Record::Bypassed => Record::Bypassed,
 	};
-	let mut trace = pass
-		.padded
+	let mut trace = guest
 		.then(|| inputs::Trace::read(dir, &[&pid], &job.label))
 		.transpose()?;
 	if let Some(trace) = &mut trace {
 		trace.linked_library_path(launch.as_ref().and_then(crate::Launch::library_path_read).as_ref());
 	}
 	Ok((record, trace))
+}
+
+/// A native pass's copy of its job's executable, named as the original is, which a profile names
+/// its functions' object by; removed with its directory once the pass is done.
+struct Staged {
+	#[cfg(unix)]
+	path: PathBuf,
+}
+
+impl Staged {
+	/// Copies `job`'s executable into `dir`.
+	#[cfg(unix)]
+	fn new(job: &Job, dir: &Path) -> Result<Self, String> {
+		let copy = || {
+			let original = crate::executable(&job.command)?;
+			let name = original
+				.file_name()
+				.ok_or_else(|| format!("{} names no file", original.display()))?;
+			std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+			// Absolute, since the process runs in its package's directory.
+			let path =
+				std::path::absolute(dir.join(name)).map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+			crate::copy(&original, &path)?;
+			Ok(Self { path })
+		};
+		copy().map_err(|err: String| format!("cannot run {}: {err}", job.label))
+	}
+
+	/// The original executable on Windows, which loads a DLL from beside it, where a copy alone in
+	/// its directory would fail to start.
+	#[cfg(windows)]
+	fn new(_: &Job, _: &Path) -> Result<Self, String> {
+		Ok(Self {})
+	}
+
+	/// `job`'s command, launching the copy.
+	#[cfg(unix)]
+	fn command(&self, job: &Job) -> std::process::Command {
+		job.command_running(&self.path)
+	}
+
+	#[cfg(windows)]
+	fn command(&self, job: &Job) -> std::process::Command {
+		job.command()
+	}
+}
+
+#[cfg(unix)]
+impl Drop for Staged {
+	fn drop(&mut self) {
+		let _ = std::fs::remove_file(&self.path);
+		if let Some(dir) = self.path.parent() {
+			let _ = std::fs::remove_dir(dir);
+		}
+	}
 }
 
 /// What a harness target's `stdout` says the interposer counted of `name`; whether another thread
@@ -450,12 +514,9 @@ mod tests {
 	fn allocation_pass_rejects_failed_launch_exit_and_throughput() {
 		let dir = crate::work(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
 		let library = library(false).unwrap().unwrap();
-		let staged = crate::Staged::new(&dir.join("exe"));
 		let pass = Pass {
 			library: &library,
-			padded: false,
-			valgrind: false,
-			staged: &staged,
+			mode: Mode::Native,
 			cpus: None,
 		};
 		let record = "echo 'swole allocs bypassed fixture'";
@@ -475,9 +536,58 @@ mod tests {
 			),
 		] {
 			let job = crate::tests::harness_job(command);
-			let err = once(&job, pass, Some(crate::metrics::Throughput::Bytes(8)), &dir, "fixture").unwrap_err();
+			let Err(err) = measure(&job, pass, Some(crate::metrics::Throughput::Bytes(8)), &dir) else {
+				panic!("{reason}: measured");
+			};
 			assert!(err.contains(reason), "{err}");
 		}
+		std::fs::remove_dir_all(dir).unwrap();
+	}
+
+	/// Every run of a native pass launches the one copy made as the pass starts, so a relink of the
+	/// original mid-pass, as another `cargo` of a shared target directory can make, neither fails a
+	/// later run nor swaps what it measures.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+	#[test]
+	fn native_pass_runs_one_copy_of_an_executable_relinked_mid_pass() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let dir = crate::work(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+		let library = library(false).unwrap().unwrap();
+		let script = |path: &Path, body: &str| {
+			std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+			std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+		};
+		let original = dir.join("target");
+		let relinked = dir.join("relinked");
+		// Threaded, so the pass samples every run; the first replaces the original as a linker
+		// does, with a rename over it.
+		script(
+			&original,
+			&format!(
+				"[ -e '{relinked}' ] && mv '{relinked}' '{original}'\n\
+				 echo 'swole allocs 1 2 3 fixture'\n\
+				 echo 'swole retained 0 fixture'\n\
+				 echo 'swole setup 0 fixture'\n\
+				 echo '{threaded}fixture'",
+				relinked = relinked.display(),
+				original = original.display(),
+				threaded = perf::THREADED,
+			),
+		);
+		script(&relinked, "exit 3");
+		let pass = Pass {
+			library: &library,
+			mode: Mode::Native,
+			cpus: None,
+		};
+		let job = crate::tests::harness_job(std::process::Command::new(&original));
+		let measured = measure(&job, pass, None, &dir.join("pass")).unwrap();
+		assert!(measured.allocs.sampled());
+		assert!(!relinked.exists());
+		assert_eq!(std::fs::read_to_string(&original).unwrap(), "#!/bin/sh\nexit 3\n");
+		// The copy is gone with the pass.
+		assert!(!dir.join("pass/exe").exists());
 		std::fs::remove_dir_all(dir).unwrap();
 	}
 
