@@ -50,8 +50,8 @@ pub(crate) const HARNESS_PROFILE: &str = "SWOLE_PROFILE";
 /// allocation pass sets.
 pub(crate) const HARNESS_HEAP: &str = "SWOLE_HEAP";
 
-/// Every variable swole passes its harness targets, which a caller's environment never sets for a
-/// launch: a launch clears them all, then sets the ones its measurement needs.
+/// Every variable swole's harness reads, which a caller's environment never sets for a launch: a
+/// launch clears them all, then sets the ones its measurement needs.
 pub(crate) const HARNESS_ENV: [&str; 10] = [
 	HARNESS_ONLY,
 	HARNESS_LIST,
@@ -93,11 +93,16 @@ impl Launch {
 	fn command(&self, executable: &Path) -> Command {
 		let mut command = Command::new(executable);
 		command.current_dir(&self.dir).envs(&self.env);
-		for name in HARNESS_ENV {
-			command.env_remove(name);
-		}
+		scrub(&mut command);
 		command.env(HARNESS_VERSION, env!("CARGO_PKG_VERSION"));
 		command
+	}
+}
+
+/// Removes every [`HARNESS_ENV`] variable `command` would inherit from the caller.
+pub(crate) fn scrub(command: &mut Command) {
+	for name in HARNESS_ENV {
+		command.env_remove(name);
 	}
 }
 
@@ -2234,10 +2239,7 @@ fn list(target: &Target, launch: &Launch) -> Result<Option<Vec<String>>, String>
 /// The command that has `target` list its benchmarks.
 fn list_command(target: &Target, launch: &Launch) -> Command {
 	let mut command = launch.command(&target.executable);
-	command
-		.env(HARNESS_LIST, "1")
-		.env_remove(HARNESS_ONLY)
-		.stdin(Stdio::null());
+	command.env(HARNESS_LIST, "1").stdin(Stdio::null());
 	command
 }
 

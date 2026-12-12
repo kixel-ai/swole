@@ -275,7 +275,7 @@ impl Cache {
 	}
 
 	fn before_build(&self, dir: &Path, options: &Options) -> Result<Option<(Prepared, Hits)>, String> {
-		if !self.can_discover || std::env::var_os("SWOLE_HEAP").is_some() {
+		if !self.can_discover {
 			return Ok(None);
 		}
 		let Some(primary) = &self.primary else { return Ok(None) };

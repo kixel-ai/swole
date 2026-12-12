@@ -210,11 +210,7 @@ fn once(
 	} else {
 		pass.staged.command(job)?
 	};
-	command
-		.env(HARNESS_HEAP, "1")
-		.env_remove(perf::COUNTERS)
-		.env_remove(perf::INHERIT)
-		.env_remove(perf::ITERATIONS);
+	command.env(HARNESS_HEAP, "1");
 	if pass.valgrind {
 		crate::resolve_valgrind_lib(&mut command)?;
 		crate::mask_rdrand(&mut command, &job.label)?;
