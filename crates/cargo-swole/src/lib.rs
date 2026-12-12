@@ -1990,7 +1990,7 @@ fn measure_jobs_with(
 	}
 	let mut allocs: BTreeMap<String, Vec<Measure>> = BTreeMap::new();
 	// The crates of the workspace's own code, which a site of its allocations names first.
-	let own = if valgrind && options.programs.is_empty() {
+	let own = if (valgrind || translated) && options.programs.is_empty() {
 		cargo::crates(dir, &options.cargo)?
 	} else {
 		BTreeSet::new()
@@ -2000,7 +2000,9 @@ fn measure_jobs_with(
 			// Where a call's allocations came from must add up to what the allocation pass counted of
 			// the same call, as a count no other thread moved repeats; sites that do not are left out,
 			// and the counts, measured apart from them, stand.
-			if valgrind && let Some(count) = measures.iter().find(|measure| measure.name == "alloc_count") {
+			if (valgrind || translated)
+				&& let Some(count) = measures.iter().find(|measure| measure.name == "alloc_count")
+			{
 				let counted = (!found.threaded && count.spread.is_none()).then_some(count.value as u64);
 				match sites::checked(&found.stacks, &own, counted) {
 					Ok(sites) => {

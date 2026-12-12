@@ -2,14 +2,13 @@
 
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 #[cfg(all(
 	target_os = "linux",
 	target_env = "gnu",
 	any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-#[path = "common/mbx.rs"]
-mod mbx;
+use crate::common::mbx;
 
 use std::path::Path;
 use std::process::{Command, Output};

@@ -32,7 +32,7 @@ pub const ENTRIES: [&str; 18] = [
 
 /// How many callers Callgrind names each allocating call by: deeper than any chain of library
 /// helpers between a benchmark's code and the allocator.
-const CALLERS: usize = 40;
+pub const CALLERS: usize = 40;
 
 const FREE: [&str; 2] = ["free", "__libc_free"];
 

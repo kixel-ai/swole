@@ -34,6 +34,8 @@ struct Pending {
 	size: u64,
 	/// realloc's old pointer, or posix_memalign's out pointer.
 	arg: u64,
+	/// The functions on the call's stack, the allocating one first, when counted.
+	stack: Option<Vec<u32>>,
 }
 
 /// Allocation measurements for a closed benchmark window.
@@ -59,6 +61,8 @@ pub struct Heap {
 	setup_box: i64,
 	measuring: bool,
 	pub counts: Counts,
+	/// How many counted allocations each stack of functions made.
+	pub stacks: HashMap<Vec<u32>, u64>,
 }
 
 impl Heap {
@@ -88,7 +92,12 @@ impl Heap {
 		self.pending.as_ref().is_some_and(|p| p.ret == target)
 	}
 
-	fn alloc(&mut self, ptr: u64, size: u64) {
+	/// Whether a call of `f` now would be a counted allocation, whose stack [`Heap::enter`] takes.
+	pub fn counting(&self, f: Fn) -> bool {
+		self.measuring && self.pending.is_none() && f != Fn::Free
+	}
+
+	fn alloc(&mut self, ptr: u64, size: u64, stack: Option<Vec<u32>>) {
 		if ptr == 0 {
 			return;
 		}
@@ -104,6 +113,7 @@ impl Heap {
 			self.counts.retained += size as i64;
 			self.live += size;
 			self.counts.peak = self.counts.peak.max(self.live);
+			*self.stacks.entry(stack.expect("a counted call's stack")).or_default() += 1;
 		}
 	}
 
@@ -119,8 +129,9 @@ impl Heap {
 		}
 	}
 
-	/// A hooked entry: `gpr` holds the arguments, the return address is at rsp.
-	pub fn enter(&mut self, f: Fn, gpr: &[u64; 16]) -> Option<u64> {
+	/// A hooked entry: `gpr` holds the arguments, the return address is at rsp, and `stack` is
+	/// the call's, which [`Heap::counting`] asks for.
+	pub fn enter(&mut self, f: Fn, gpr: &[u64; 16], stack: Option<Vec<u32>>) -> Option<u64> {
 		// Allocators can call one another or tail-call an alias. Only the outer request
 		// has the allocation semantics of the API the guest called.
 		if self.pending.is_some() {
@@ -147,6 +158,7 @@ impl Heap {
 			f,
 			size,
 			arg,
+			stack,
 		});
 		Some(ret)
 	}
@@ -167,16 +179,16 @@ impl Heap {
 				if p.arg != 0 && (rax != 0 || p.size == 0) {
 					self.free(p.arg);
 				}
-				self.alloc(rax, p.size);
+				self.alloc(rax, p.size, p.stack);
 			}
 			Fn::PosixMemalign => {
 				if rax == 0 {
 					// SAFETY: posix_memalign succeeded and wrote its out pointer.
 					let ptr = unsafe { *(p.arg as *const u64) };
-					self.alloc(ptr, p.size);
+					self.alloc(ptr, p.size, p.stack);
 				}
 			}
-			_ => self.alloc(rax, p.size),
+			_ => self.alloc(rax, p.size, p.stack),
 		}
 	}
 
@@ -209,6 +221,7 @@ impl Heap {
 			..Counts::default()
 		};
 		self.live = 0;
+		self.stacks.clear();
 		self.generation += 1;
 		self.measuring = true;
 	}
