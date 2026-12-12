@@ -6,7 +6,7 @@ The maintainer has tried `swole inspect --native` on real hardware and promoted 
 
 ## Plan
 
-Added by the PR that documented `swole inspect --native` (`quest/m0/native-inspect-docs.md`). The maintainer writes the promotion; agents leave copy as a stub. Notes on what to cover:
+Added by [kixel-ai/swole#321](https://github.com/kixel-ai/swole/pull/321), which documented it. The maintainer writes the promotion; agents leave copy as a stub. Notes on what to cover:
 
 - What it shows: each function's, source line's, and instruction's share of precise cycle samples, the three hottest symbols disassembled, including `global_asm!` code with no line table.
 - Intel PEBS shares are of cycles; AMD IBS shares are of sampled tag-to-complete latency, which find where ops wait rather than partition cycles.
