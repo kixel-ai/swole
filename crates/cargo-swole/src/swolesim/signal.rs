@@ -74,6 +74,18 @@ pub struct AltStack {
 	_stack: memmap2::MmapMut,
 }
 
+impl Drop for AltStack {
+	fn drop(&mut self) {
+		let ss = libc::stack_t {
+			ss_sp: std::ptr::null_mut(),
+			ss_flags: libc::SS_DISABLE,
+			ss_size: 0,
+		};
+		// SAFETY: stops a handler on this thread from running on the stack about to go.
+		unsafe { libc::sigaltstack(&ss, std::ptr::null_mut()) };
+	}
+}
+
 /// Gives the calling translator thread an alternate stack of its own.
 pub fn host_thread() -> AltStack {
 	let stack = memmap2::MmapMut::map_anon(64 << 10).expect("cannot map a signal stack");

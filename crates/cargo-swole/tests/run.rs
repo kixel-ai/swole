@@ -5022,7 +5022,7 @@ extern "C" fn on_signal(signal: i32, info: *const u64, _: *mut u8) {
 #[swole::bench]
 fn signals() {
 	use std::sync::atomic::Ordering::Relaxed;
-	let (sent, stored): (u64, u64);
+	let (mut sent, mut stored) = ([0u64; 2], [0u64; 2]);
 	// SAFETY: the handlers touch only the statics and the guard page, which the call maps and
 	// unmaps; each asm block declares what it clobbers.
 	unsafe {
@@ -5031,23 +5031,25 @@ fn signals() {
 		let guard = mmap(std::ptr::null_mut(), 4096, 0, 0x22, -1, 0);
 		GUARD.store(guard as usize, Relaxed);
 		// A raw tkill's SIGUSR1 runs its handler before the next instruction, which finds the
-		// registers it left.
+		// registers the handler's frame and its call overwrite as they were.
 		std::arch::asm!(
-			"mov r12, 0x5157", "syscall", "mov {kept}, r12",
-			kept = out(reg) sent, inlateout("rax") 200u64 => _, in("rdi") gettid(), in("rsi") 10,
-			out("rcx") _, out("r11") _, out("r12") _,
+			"mov rdx, 0x5157", "movq xmm1, rdx", "syscall", "mov {kept}, rdx", "movq {vector}, xmm1",
+			kept = out(reg) sent[0], vector = out(reg) sent[1],
+			inlateout("rax") 200u64 => _, in("rdi") gettid(), in("rsi") 10,
+			out("rdx") _, out("rcx") _, out("r11") _, out("xmm1") _,
 		);
 		// The store faults on the guard page, and runs again once the handler opens it.
 		std::arch::asm!(
-			"mov r13, 0x1234", "mov byte ptr [{guard}], 7", "mov {kept}, r13",
-			guard = in(reg) guard, kept = out(reg) stored, out("r13") _,
+			"mov rdi, 0x1234", "movq xmm2, rdi", "mov byte ptr [rsi], 7", "mov {kept}, rdi", "movq {vector}, xmm2",
+			in("rsi") guard, kept = out(reg) stored[0], vector = out(reg) stored[1],
+			out("rdi") _, out("xmm2") _,
 		);
 		assert_eq!(guard.read_volatile(), 7);
 		assert_eq!(munmap(guard, 4096), 0);
 		signal(10, 0);
 		signal(11, 0);
 	}
-	assert_eq!((sent, stored), (0x5157, 0x1234));
+	assert_eq!((sent, stored), ([0x5157; 2], [0x1234; 2]));
 	assert_eq!(HANDLED.swap(0, Relaxed), 2);
 }
 
@@ -5335,12 +5337,16 @@ fn swolesim_counts_other_threads_and_labels_them() {
 
 /// A program's shell forks and execs one process, then execs a shell in its own place, which
 /// execs another: SwoleSim follows each, counting what every image measured, the same each run.
+/// A child's signal to its parent reaches the parent's handler, which names the last.
 #[test]
 fn swolesim_follows_every_process_a_program_starts() {
 	let dir = scratch("swolesim-program");
 	let me = std::env::current_exe().unwrap();
 	let me = me.to_str().unwrap().replace('\'', r"'\''");
-	let program = format!("{FIXTURE}=a=1000 '{me}'; {FIXTURE}=b=2000 exec sh -c 'exec \"$0\"' '{me}'");
+	let program = format!(
+		"b=missed; trap b=trapped USR1; sh -c 'kill -USR1 $PPID'; {FIXTURE}=a=1000 '{me}'; \
+		 {FIXTURE}=$b=2000 exec sh -c 'exec \"$0\"' '{me}'"
+	);
 	let run = || {
 		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
 			.args(["sim", "--no-cache", "--report", "report.json", "--program", &program])
@@ -5351,7 +5357,7 @@ fn swolesim_follows_every_process_a_program_starts() {
 			.unwrap();
 		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 		let report: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
-		["a", "b"].map(|name| {
+		["a", "trapped"].map(|name| {
 			let row = &report["benchmarks"][name];
 			assert_eq!(row["threaded"], false, "{row}");
 			row["head"]["instructions"]["value"].as_f64().unwrap()

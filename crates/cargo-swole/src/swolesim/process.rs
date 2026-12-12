@@ -29,6 +29,9 @@ pub struct Launch {
 	pub image: u32,
 	pub pid: u64,
 	pub parent: u64,
+	/// The parent's host process id, for a process the guest forked, which a signal to `parent`
+	/// goes to.
+	pub parent_host: Option<i32>,
 	pub clock: u64,
 	pub tsc: u64,
 	pub sigmask: u64,
@@ -46,6 +49,7 @@ impl Launch {
 			image: 0,
 			pid: PID,
 			parent: PID - 1,
+			parent_host: None,
 			clock: 1_700_000_000_000_000_000,
 			tsc: 1 << 32,
 			sigmask: 0,
@@ -71,6 +75,8 @@ pub fn fork(d: &mut Dbt, s: &mut State, stack: u64, child_tid: Option<u64>) -> i
 	}
 	thread::forked();
 	let parent = d.vpid();
+	// SAFETY: getppid has no preconditions.
+	d.launch.parent_host = Some(unsafe { libc::getppid() });
 	// SAFETY: getpid has no preconditions.
 	let pid = unsafe { libc::getpid() } as u64;
 	let mut me = d.threads.remove(&s.tid).expect("a registered guest thread");

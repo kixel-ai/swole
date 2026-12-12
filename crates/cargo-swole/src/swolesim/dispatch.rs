@@ -796,6 +796,11 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			s.tid as i64
 		}
 		libc::SYS_kill if a[0] == vpid => signal::send(d, s, None, a[1]),
+		// A process the guest forked knows its parent's host id; any other is a child's own.
+		libc::SYS_kill if a[0] == d.launch.parent => {
+			let parent = d.launch.parent_host.expect("unsupported signal to the guest's launcher");
+			raw(nr, [parent as u64, a[1], 0, 0, 0, 0])
+		}
 		libc::SYS_kill if (a[0] as i32) > 0 => raw(nr, a),
 		libc::SYS_tgkill if a[0] == vpid => signal::send(d, s, Some(a[1]), a[2]),
 		libc::SYS_tkill => signal::send(d, s, Some(a[0]), a[1]),
