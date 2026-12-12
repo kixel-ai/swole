@@ -999,8 +999,8 @@ impl Pmu {
 		// The most CPUs, then the first name, so a host always picks the same one.
 		cores.sort_by(|a, b| b.cpus.len().cmp(&a.cpus.len()).then(a.name.cmp(&b.name)));
 		if let Some(i) = cores
-				.iter()
-				.position(|pmu| pmu.name == PERFORMANCE && !pmu.cpus.is_empty())
+			.iter()
+			.position(|pmu| pmu.name == PERFORMANCE && !pmu.cpus.is_empty())
 		{
 			let performance = cores.remove(i);
 			cores.insert(0, performance);

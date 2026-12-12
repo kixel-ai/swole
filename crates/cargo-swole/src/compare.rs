@@ -1024,10 +1024,7 @@ fn output(args: &[&str], out: std::process::Output) -> Result<String, String> {
 /// among them, then each benchmark one side has, then those that held, with the likely cause
 /// beside each regression its measures explain, and a count of several samples their least and
 /// most beside their median. And each benchmark in the table's order, with whether it moved.
-fn table(
-	before: &Counts,
-	after: &Counts,
-) -> Result<(String, Vec<(String, bool)>), String> {
+fn table(before: &Counts, after: &Counts) -> Result<(String, Vec<(String, bool)>), String> {
 	// Both sides' rustflags may differ, as a change to the repository's configuration does, which
 	// is what a comparison measures; the environment may not.
 	if before.environment != after.environment {
@@ -1092,9 +1089,7 @@ fn table(
 					change += ", environment changed";
 				}
 				let cause = regressed
-					.then(|| {
-						crate::diagnose::cause(base.get(name)?, head.get(name)?, None)
-					})
+					.then(|| crate::diagnose::cause(base.get(name)?, head.get(name)?, None))
 					.flatten();
 				(
 					if moved {

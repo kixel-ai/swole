@@ -453,8 +453,7 @@ impl Options {
 		}
 		if mode == Mode::Bench && options.jobs.is_some() {
 			return Err(
-				"bench runs one benchmark at a time, so a time is never another's load: --jobs is sim's"
-					.to_owned(),
+				"bench runs one benchmark at a time, so a time is never another's load: --jobs is sim's".to_owned(),
 			);
 		}
 		if mode == Mode::Bench && options.no_cache {
@@ -469,7 +468,9 @@ impl Options {
 			);
 		}
 		if mode == Mode::Bench && options.allow_missing {
-			return Err("bench fails on any name --benchmarks lists that no benchmark has: --allow-missing is sim's".to_owned());
+			return Err(
+				"bench fails on any name --benchmarks lists that no benchmark has: --allow-missing is sim's".to_owned(),
+			);
 		}
 		Ok(options)
 	}

@@ -313,10 +313,7 @@ impl Reuse {
 			"runner".to_owned(),
 			hash_file(&exe).map_err(|e| format!("cannot read {}: {e}", exe.display()))?,
 		);
-		common.insert(
-			"fingerprint".to_owned(),
-			format!("sim {}", counter.fingerprint),
-		);
+		common.insert("fingerprint".to_owned(), format!("sim {}", counter.fingerprint));
 		// STATX_MNT_ID_UNIQUE is unique only until the host reboots.
 		let boot = match std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
 			Ok(boot) => boot,
@@ -451,8 +448,7 @@ impl Reuse {
 		for (key, value) in &env {
 			let relevant = launched(&key.to_string_lossy());
 			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-			let relevant = relevant
-				|| (self.launcher.is_none() && crate::swolesim::loader_variable(key.as_encoded_bytes()));
+			let relevant = relevant || (self.launcher.is_none() && crate::swolesim::loader_variable(key.as_encoded_bytes()));
 			if !relevant {
 				continue;
 			}

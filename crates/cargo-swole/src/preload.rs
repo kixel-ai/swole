@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 use crate::fingerprint::Fnv;
 
-/// The library, which build.rs built for this target.
+/// The library, which build.rs built for this target, that `sim`'s cache lists benchmarks under.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/preload.so"));
 
 const SIM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sim.so"));
@@ -40,6 +41,7 @@ fn digest(library: &[u8]) -> String {
 
 /// Writes the library where every run on this host finds it at the same path, under the user's
 /// cache, and returns that path. Named by its hash, it is rewritten only when missing or altered.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn install() -> Result<PathBuf, String> {
 	write("preload", LIBRARY)
 }

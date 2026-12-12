@@ -149,14 +149,6 @@ fn receive<T: serde::de::DeserializeOwned>(from: &mut impl BufRead) -> std::io::
 	serde_json::from_slice(&line).map(Some).map_err(std::io::Error::other)
 }
 
-/// Whether the process that would count runs elevated: the broker, where one runs, else this one.
-pub fn elevated() -> Result<bool, String> {
-	if CLIENT.get().is_some() {
-		return Ok(true);
-	}
-	crate::windows::elevated()
-}
-
 /// What this host lets swole count, and whether the process counting runs elevated: the broker's,
 /// where one runs, else this process's own.
 pub fn probe() -> Result<Probe, String> {
