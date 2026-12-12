@@ -17,9 +17,9 @@ usage: swole check [options] [-- cargo test args...]
 
 Builds the Cargo workspace's tests as swole test does, linted by clippy-driver with warnings
 denied, with benches and examples beside them, and the same profile defaults and path remap, but
-runs none, so a swole test after it with the same options compiles nothing. A recorded swole test
-build of the same request whose every package still holds skips Cargo on native Linux, leaving
-target/ as it is (--no-cache warms it).
+runs none, so a swole test after a check that ran Cargo, with the same options, compiles
+nothing. A recorded swole test build of the same request whose every package still holds skips
+Cargo on native Linux, leaving target/ as it is (--no-cache warms it).
 
 options:
   --no-clippy       build without clippy-driver's lints
