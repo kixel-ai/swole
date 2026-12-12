@@ -39,6 +39,11 @@ unsafe extern "C" {
 /// pair runs the same instructions but for its caches' or branch predictor's hits.
 fn fixture() {
 	let Ok(list) = std::env::var(FIXTURE) else { return };
+	// A program counts as swole says, never as a caller's harness variable would have it time.
+	assert!(
+		std::env::var_os("SWOLE_TIME").is_none(),
+		"the program inherited SWOLE_TIME"
+	);
 	for bench in list.split(',').filter(|bench| !bench.is_empty()) {
 		let (name, iterations) = bench.split_once('=').expect("name=iterations");
 		let mut iterations: u64 = iterations.parse().expect("a count");
@@ -641,6 +646,33 @@ fn counts_allocations_as_a_global_allocator_does() {
 		text["head"].as_u64().unwrap() > 10_000 && text.get("base").is_none(),
 		"{text}"
 	);
+}
+
+/// A caller's `SWOLE_HEAP=1` belongs to the allocation pass alone: reaching a listing or a count, it
+/// would fail the run before anything is counted.
+#[test]
+fn counts_despite_a_stray_harness_variable() {
+	let dir = scratch("stray-harness");
+	let path = dir.join("report.json");
+	let out = target("bypass", &["sim", "--report", path.to_str().unwrap()])
+		.env("SWOLE_HEAP", "1")
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let report: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+	let head = &report["benchmarks"]["crates/swole/benches/bypass.rs::bumped"]["head"];
+	assert!(head["instructions"].is_object(), "{head}");
+}
+
+/// A caller's `SWOLE_TIME`, which the fixture refuses, never reaches a `--program`.
+#[test]
+fn a_program_inherits_no_harness_variable() {
+	let dir = scratch("stray-program");
+	let out = command(&dir, "a=1000", "", &["--out", "metrics.json"])
+		.env("SWOLE_TIME", "1")
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 /// A benchmark's recorded counts, through each of a count's outputs: the table, `--report`, and
