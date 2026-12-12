@@ -21,10 +21,9 @@ Implementation guidance:
   - Have `just ci` run the non-Rust lints and the cross-target `cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings` check without running a second host `cargo clippy --all-targets` build before `just test`. Keep a standalone `just clippy` recipe working for callers that only want to lint.
 - In `.github/workflows/check.yml`:
   - In `macos`, run the fused `just test` + `just doc` without a separate preceding `just clippy` step.
-  - In `windows`, pass `--config 'build.rustc-workspace-wrapper="clippy-driver"' --config 'build.warnings="deny"'` to `cargo test --locked --workspace --all-targets` so Windows compiles and lints once without leaking env vars into child test processes.
+  - In `windows`, pass `--config 'build.rustc-workspace-wrapper="clippy-driver"' --config 'build.warnings="deny"'` to `cargo test --locked --workspace --tests --benches --examples` so Windows compiles and lints once without leaking env vars into child test processes.
 - Verify `just ci` passes locally (including all `swole test` `--no-clippy` and `--allow-warnings` integration fixtures), confirm a deliberate clippy warning in a workspace crate or preload source still fails `just test`, and record the local wall/CPU speedup in the PR body.
 
 ## Related
 
 - [#292](https://github.com/kixel-ai/swole/issues/292) - closed by [drop-cargo-config2](/quest/m1/drop-cargo-config2.md) once both halves land
-- [Collapse cargo-swole test and wrapper binary targets](/quest/m0/ci-collapse-targets.md) - companion `m0` CI/build speedup

@@ -19,7 +19,7 @@ Implementation guidance:
   - keep `Artifact`, `ArtifactDirs`, `build_script_output`, and `Units` in `cargo.rs` (or the trimmed `inputs.rs`) so both `sim` series hashing and `src/test/packages.rs` continue to share them, and
   - move `tool_dir`, `glibc_loader`, `library_command`, and `library_paths` (used by `src/fingerprint.rs` and `src/patch.rs`) out of `reuse.rs` into `fingerprint.rs` or `cargo.rs`.
 - Trim `inputs.rs`, `trace.rs`, and `swolesim/observe.rs` to drop cache-replay-only machinery (`statx` field-mask/mount-ID replay evidence, descriptor replay checks, `fork`/`socket` replay-skip flags, and `~/.cache/swole/results` serialization) while keeping:
-  - the measured-read guard failing an exact single-threaded `sim` run when `getenv`/`secure_getenv`, file opens/stats, or `getcwd` occur inside `swole_measuring` (preserving existing measured-read tests in `tests/run.rs`),
+  - the measured-read guard failing an exact single-threaded `sim` run when `getenv`/`secure_getenv`, file opens/stats, or `getcwd` occur inside `swole_measuring` (preserving existing measured-read tests in `crates/cargo-swole/tests/integration/run.rs`),
   - full `Env::hash` series identity (setup `getenv` values, build-script env vars, loaded-library digests, opened regular host-file content digests, and host path/metadata digests, keeping `stat.rs` where `swolesim/dispatch.rs` uses it), and
   - minimal churn in Valgrind's `trace.rs` since `quest/m1/swole-sim/cutover.md` deletes Valgrind's preload at cutover.
 - Update `docs/reference.md` (remove `Reuse`, trim replay wording in `What a benchmark reads`) and historical `Reuse` links in `docs/sim-backends.md` and `docs/release-ledger.md`, and verify `just ci` passes.
