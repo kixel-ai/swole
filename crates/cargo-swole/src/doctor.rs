@@ -15,7 +15,7 @@ pub const USAGE: &str = "\
 usage: swole doctor [--json]
 
 Reports every optional capability this host gives swole, read with the probes the runs use and
-changing nothing: perf counters and their tier, inspect --native's sampling, Valgrind and the CPU
+changing nothing: perf counters, inspect --native's sampling, Valgrind and the CPU
 features it hides, objdump, the stack limit, an executable /tmp, and swole test's sandbox and
 io_uring. Each check is available, denied (a permission or setting grants it), unsupported (the
 hardware, kernel, or a missing tool lacks it), or indeterminate (a probe it needs could not run),
@@ -179,7 +179,7 @@ pub fn doctor(args: &[String]) -> Result<(), String> {
 	};
 	let bench = perf::Host::probe()?;
 	let exe = Executable::current(bench.perfmon)?;
-	let mut checks = Vec::from(bench_counters(&bench, &exe));
+	let mut checks = vec![bench_counters(&bench, &exe)];
 	checks.push(sampling(&bench, &exe, crate::inspect::native::probe()));
 	checks.extend(valgrind(LINUX));
 	checks.push(stack());
@@ -202,8 +202,7 @@ pub fn counted(counter: &crate::Counter) -> Vec<Check> {
 /// The checks of a `bench` run, from what it probed: its counters.
 pub fn timed(host: &perf::Host) -> Result<Vec<Check>, String> {
 	let exe = Executable::current(host.perfmon)?;
-	let checks = bench_counters(host, &exe).to_vec();
-	Ok(checks)
+	Ok(vec![bench_counters(host, &exe)])
 }
 
 /// The `hint:` line a run prints when the host could grant any of `checks` it lacks, naming each:
@@ -308,55 +307,26 @@ fn privilege(host: &perf::Host, exe: &Executable, level: i32) -> Vec<String> {
 	[exe.grant(), vec![paranoid(level)]].concat()
 }
 
-/// A check that needs the counters `host` could not open: denied where the setting refuses every
-/// counter and a grant at `level` would fix it, else unsupported.
-fn uncounted(check: Check, host: &perf::Host, exe: &Executable, level: i32, why: &str) -> Check {
-	// Above 2 the kernel refuses every counter; otherwise the PMU or the kernel lacks one.
+/// `bench`'s counters of user space, which need `kernel.perf_event_paranoid` at most 2.
+fn bench_counters(host: &perf::Host, exe: &Executable) -> Check {
+	let check = Check::new(
+		"bench_counters",
+		&["bench"],
+		"bench's hardware counters beside its times",
+	);
+	let why = match &host.perf {
+		Ok(perf) => {
+			let found = format!("PMU {} on CPUs {}", perf.pmu.name, perf::list(&perf.pmu.cpus));
+			return check.found(State::Available, found);
+		}
+		Err(why) => format!("no perf counters, since {why}"),
+	};
+	// Above 2 the kernel refuses every counter; otherwise the PMU or the kernel lacks them.
 	if host.paranoid.is_some_and(|paranoid| paranoid > 2) && !host.perfmon {
-		check.found(State::Denied, why).fix(privilege(host, exe, level))
+		check.found(State::Denied, why).fix(privilege(host, exe, 2))
 	} else {
 		check.found(State::Unsupported, why)
 	}
-}
-
-/// `bench`'s counters, the kernel's among them, each with the setting it needs: 2 for user space's
-/// counters, and 1 for the kernel's.
-fn bench_counters(host: &perf::Host, exe: &Executable) -> [Check; 2] {
-	let counters = Check::new(
-		"bench_counters",
-		&["bench"],
-		"bench's hardware counters beside its times, and the top-down breakdown",
-	);
-	let kernel = Check::new(
-		"perf_kernel",
-		&["bench"],
-		"tier L1: bench counts the kernel's share of each counter, context switches, and CPU migrations",
-	);
-	let perf = match &host.perf {
-		Ok(perf) => perf,
-		Err(why) => {
-			let why = format!("no perf counters, since {why}");
-			return [
-				uncounted(counters, host, exe, 2, &why),
-				uncounted(kernel, host, exe, 1, &why),
-			];
-		}
-	};
-	let counters = counters.found(
-		State::Available,
-		format!("PMU {} on CPUs {}", perf.pmu.name, perf::list(&perf.pmu.cpus)),
-	);
-	let kernel = if perf.kernel {
-		kernel.found(State::Available, "counting user space and the kernel")
-	} else {
-		kernel
-			.found(
-				State::Denied,
-				"counting user space alone, since kernel.perf_event_paranoid is above 1 and swole lacks CAP_PERFMON",
-			)
-			.fix(privilege(host, exe, 1))
-	};
-	[counters, kernel]
 }
 
 /// `swole inspect --native`'s `cycles:pp` sampling, from its own probe's `found` sampler or why
@@ -660,10 +630,10 @@ mod tests {
 	fn a_paranoid_kernel_denies_every_counter_and_says_how_to_grant_each() {
 		let host3 = host(Some(3), false, "above 2");
 		let swole = exe("/usr/bin/swole");
-		let [counted, kernel] = bench_counters(&host3, &swole);
+		let counted = bench_counters(&host3, &swole);
 		let sampled = sampling(&host3, &swole, Err(perf::Unsampled::Denied("denied".to_owned())));
-		// Each needs its own level: user space's counters 2, the kernel's 1, sampling whole CPUs 0.
-		for (check, level) in [(&counted, 2), (&kernel, 1), (&sampled, 0)] {
+		// Each needs its own level: user space's counters 2, sampling whole CPUs 0.
+		for (check, level) in [(&counted, 2), (&sampled, 0)] {
 			assert_eq!(check.state, State::Denied, "{check:?}");
 			assert_eq!(
 				check.fix,
@@ -674,10 +644,8 @@ mod tests {
 		assert!(counted.detail.contains("above 2"), "{counted:?}");
 		// With the capability, or no perf events at all, no setting grants them.
 		for host in [host(Some(3), true, "no PMU"), host(None, false, "no perf events")] {
-			let [counted, kernel] = bench_counters(&host, &swole);
 			for check in [
-				counted,
-				kernel,
+				bench_counters(&host, &swole),
 				sampling(&host, &swole, Err(perf::Unsampled::Unsupported("no PMU".to_owned()))),
 			] {
 				assert_eq!(check.state, State::Unsupported, "{check:?}");
@@ -753,7 +721,7 @@ mod tests {
 		// Nothing a host grants changes what Valgrind hides, so no hint.
 		assert_eq!(hint(&checks), None);
 		// Denied by `perf_event_paranoid`.
-		let [counted, ..] = bench_counters(&host(Some(3), false, "above 2"), &exe("/usr/bin/swole"));
+		let counted = bench_counters(&host(Some(3), false, "above 2"), &exe("/usr/bin/swole"));
 		let hint = hint(&[checks[1].clone(), counted]).unwrap();
 		assert!(hint.starts_with("hint: "), "{hint}");
 		assert!(hint.contains("(bench_counters denied)"), "{hint}");

@@ -637,7 +637,7 @@ fn simulation() -> String {
 
 /// The environment a native measure, bench's time, is comparable within: the
 /// CPU's model, how many CPUs swole may run on, and what the host lets swole count, the perf
-/// tier, PMU, and counters its probe found, so a series never mixes two kinds of host or two
+/// settings, PMU, and counters its probe found, so a series never mixes two kinds of host or two
 /// sets of counters; the loaded libc and glibc tunables every benchmark inherits, which pick its
 /// string and memory routines; and the cpufreq governor it times under.
 #[derive(Clone)]
