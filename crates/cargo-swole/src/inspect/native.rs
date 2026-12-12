@@ -53,12 +53,6 @@ pub(super) fn inspect(query: &str, options: &Options) -> Result<(), String> {
 		.map_err(|e| format!("cannot resolve the working tree: {e}"))?;
 	let jobs = cargo::jobs(&dir, &cargo::Build { args: &options.cargo })?;
 	let job = pick(jobs, Name::Part(query), &dir)?;
-	if job.codspeed {
-		return Err(format!(
-			"{} is a benchmark of CodSpeed's crates, whose calls swole's clock does not bracket: write it with swole",
-			job.label
-		));
-	}
 	let name = job.expect.clone().expect("a picked job names its benchmark");
 	let tree = Tree::find(&dir, &options.cargo)?;
 	let work = crate::work(&dir)?;
@@ -506,6 +500,7 @@ mod tests {
 		let tree = Tree {
 			workspace: "/nowhere".into(),
 			repo: "/nowhere".into(),
+			registry: None,
 		};
 		// The assembly's samples as two mappings of one file take them, at one address apiece.
 		let mut sites = located.sites;
@@ -594,6 +589,7 @@ mod tests {
 		let tree = Tree {
 			workspace: "/nowhere".into(),
 			repo: "/nowhere".into(),
+			registry: None,
 		};
 		let how = How {
 			by: "AMD IBS op",
