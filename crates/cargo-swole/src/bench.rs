@@ -262,7 +262,6 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let mut times = BTreeMap::new();
 	// Each benchmark's other measures, by side: the base's, then the head's.
 	let mut details: [BTreeMap<String, Vec<Measure>>; 2] = Default::default();
-	let mut alloc_profiles: [BTreeMap<String, crate::heap::Profile>; 2] = Default::default();
 	// The size of the code each benchmark's executable holds, by side, which `--report` records.
 	let mut texts: [BTreeMap<String, u64>; 2] = Default::default();
 	let mut sizes: [crate::inspect::Texts; 2] = Default::default();
@@ -470,10 +469,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					}
 				};
 				if let Some(heap) = &heap
-					&& let crate::heap::Allocs::Counted {
-						measures: allocs,
-						profile,
-					} = crate::heap::measure(
+					&& let crate::heap::Allocs::Counted { measures: allocs } = crate::heap::measure(
 						job,
 						crate::heap::Pass {
 							library: heap,
@@ -490,9 +486,6 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					.allocs
 				{
 					measures.extend(allocs);
-					if let Some(profile) = profile {
-						alloc_profiles[i].insert(name.clone(), profile);
-					}
 				}
 				if let Some(used) = &used[i] {
 					let left_out = perf::Usage::left_out(used);
@@ -527,9 +520,6 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 				threaded.remove(&name);
 				every.remove(&name);
 				for side in &mut details {
-					side.remove(&name);
-				}
-				for side in &mut alloc_profiles {
 					side.remove(&name);
 				}
 				changes.remove(&name);
@@ -711,7 +701,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		metrics::details(paired.then_some(base_details), head_details, &changes, &pick)
 	);
 	// Each benchmark whose Windows counts are mostly the edges' own work, which no diagnosis,
-	// cause, or scaling fit reads, said rather than left silent.
+	// or cause reads, said rather than left silent.
 	for (name, measures) in head_details {
 		let base = base_details
 			.get(name)
@@ -728,13 +718,11 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 			100.0 * crate::diagnose::EDGES
 		);
 	}
-	let [base_timed, head_timed] = swept(&times, &details);
-	print!("{}", crate::scaling::table(paired.then_some(&base_timed), &head_timed));
 	// A standalone run's own findings; a paired run's causes say why it moved instead.
 	let findings = if paired {
 		BTreeMap::new()
 	} else {
-		findings(&times, head_details, &alloc_profiles[1], &head_timed, &every)
+		findings(&times, head_details, &every)
 	};
 	print!("{}", crate::diagnose::table(&findings, options.all_details));
 	let sha = checkout.as_ref().map(|checkout| checkout.sha.as_str());
@@ -743,10 +731,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		eprintln!("swole: wrote {}", out.display());
 	}
 	if let Some(path) = &options.report {
-		let profiles = BenchProfiles {
-			allocations: &alloc_profiles,
-			findings: &findings,
-		};
+		let profiles = BenchProfiles { findings: &findings };
 		let mut report = report(
 			&times,
 			&details,
@@ -1931,21 +1916,14 @@ fn report(
 	for (name, timed) in times {
 		let mut entry = serde_json::Map::new();
 		let mut timers = serde_json::Map::new();
-		let mut allocations = serde_json::Map::new();
 		for (i, (side, time)) in [("base", timed.base()), ("head", timed.head())].into_iter().enumerate() {
 			let Some(time) = time else { continue };
 			let mut measures = vec![Measure::new("time", time.nanos, UNIT)];
 			measures.extend(details[i].get(name).cloned().unwrap_or_default());
-			if let Some(profile) = profiles.allocations[i].get(name) {
-				allocations.insert(side.to_owned(), profile.report());
-			}
 			entry.insert(side.to_owned(), metrics::side(&measures));
 			timers.insert(side.to_owned(), time.timer.name().into());
 		}
 		entry.insert("timers".to_owned(), timers.into());
-		if !allocations.is_empty() {
-			entry.insert("alloc_profile".to_owned(), allocations.into());
-		}
 		if let Some(text) = metrics::text_bytes(texts[0].get(name), texts[1].get(name)) {
 			entry.insert("text_bytes".to_owned(), text);
 		}
@@ -1984,15 +1962,7 @@ fn report(
 		commit,
 		host: base_description.as_deref().map(|description| (base_host, description)),
 	});
-	let [base_timed, head_timed] = swept(times, details);
-	let scaling = crate::scaling::report(base.is_some().then_some(&base_timed), &head_timed);
-	metrics::Report::new(
-		Mode::Bench,
-		(head_host, &head_native.describe()),
-		base,
-		benchmarks,
-		scaling,
-	)
+	metrics::Report::new(Mode::Bench, (head_host, &head_native.describe()), base, benchmarks)
 }
 
 /// Writes `judged`'s verdict and cutoff into a reported `change`.
@@ -2002,30 +1972,22 @@ pub(crate) fn verdict(change: &mut serde_json::Value, judged: &crate::timing::Ju
 }
 
 struct BenchProfiles<'a> {
-	allocations: &'a [BTreeMap<String, crate::heap::Profile>; 2],
 	// Each benchmark's findings, of a standalone run alone.
 	findings: &'a BTreeMap<String, Vec<crate::diagnose::Finding>>,
 }
 
-/// What a standalone run flags of each timed benchmark, the likeliest first: from its time and
-/// `details`, its allocation pass's `profiles`, and the growth of its sweep in `timed`, which
-/// [`swept`] gives.
+/// What a standalone run flags of each timed benchmark, the likeliest first: from its `details`.
 fn findings(
 	times: &BTreeMap<String, Times>,
 	details: &BTreeMap<String, Vec<Measure>>,
-	profiles: &BTreeMap<String, crate::heap::Profile>,
-	timed: &BTreeMap<String, Vec<Measure>>,
 	// The benchmarks counted with counters every thread inherits.
 	inherited: &std::collections::BTreeSet<String>,
 ) -> BTreeMap<String, Vec<crate::diagnose::Finding>> {
-	let quadratic = crate::scaling::quadratic(timed);
 	times
 		.keys()
 		.map(|name| {
 			let single = crate::diagnose::Single {
 				measures: details.get(name).map_or(&[], Vec::as_slice),
-				profile: profiles.get(name),
-				quadratic: quadratic.get(name).map_or(&[], Vec::as_slice),
 				hot_code: None,
 				cold: false,
 				inherited: inherited.contains(name),
@@ -2033,25 +1995,6 @@ fn findings(
 			(name.clone(), crate::diagnose::findings(&single))
 		})
 		.collect()
-}
-
-/// Each side's measures with its wall-clock time, which a sweep's scaling fits beside them.
-pub(crate) fn swept(
-	times: &BTreeMap<String, Times>,
-	details: &[BTreeMap<String, Vec<Measure>>; 2],
-) -> [BTreeMap<String, Vec<Measure>>; 2] {
-	[0, 1].map(|side| {
-		let mut measures = details[side].clone();
-		for (name, times) in times {
-			if let Some(time) = [times.base(), times.head()][side].filter(|time| time.timer == Timer::Wall) {
-				measures
-					.entry(name.clone())
-					.or_default()
-					.push(Measure::new("time", time.nanos, UNIT));
-			}
-		}
-		measures
-	})
 }
 
 /// A time to five significant digits, more than load lets a run resolve.

@@ -51,7 +51,6 @@ swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] 
 swole quick [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
 swole bench [<base>] [--benchmarks <file>] [--out metrics.json] [--report <file>] [-- <cargo bench args>]
 swole inspect [--native] <benchmark> [<base>] [-- <cargo bench args>]
-swole bisect <good> <bad> [--mode quick|sim] [--benchmarks <file>] [--report <file>] [--jobs <n>] [-- <cargo bench args>]
 swole list [-- <cargo bench args>]   # each benchmark's name a line, as --benchmarks reads them, none run
 swole fingerprint sim|quick|bench
 swole doctor [--json]   # what this host lets swole measure and test, and how to grant the rest
@@ -771,7 +770,7 @@ what each job gets; the native [fingerprint](#fingerprints) holds all of it.
   as the probe measured it rather than subtracting it, and which moves with the kernel's work
   there, so each counter is the median of five counts, with their least and most. Each
   benchmark's counts carry that cost beside them (`edge instructions:uk` and `edge cycles:uk`),
-  and no diagnosis, cause, or scaling fit reads a benchmark's counts where it holds more than 5%
+  and no diagnosis or cause reads a benchmark's counts where it holds more than 5%
   of its least instructions or cycles, as on a call of under some 120 thousand instructions
   there: its ratios would say more of the edges' kernel work than of the call. The run names each
   such benchmark and the share. A count fails
@@ -812,7 +811,7 @@ test sandbox through the executable batches run through, whose confinement decid
 | `perf_kernel` | `bench` | tier L1, the kernel's counts |
 | `sampling` | `inspect --native` | `cycles:pp`, for [native inspection](#inspect); a refusal on a host that already grants perf access, as a container's seccomp gives, is `indeterminate` |
 | `cpufreq_governor` | `bench` | the `performance` governor, as [Cores](#cores) sets it |
-| `valgrind` | `sim`, `inspect`, `bisect` | Valgrind's version |
+| `valgrind` | `sim`, `inspect` | Valgrind's version |
 | `valgrind_cpu_features` | `sim` | the [CPU features Valgrind hides](#cpu-features-valgrind-hides) |
 | `stack_limit` | `quick`, `sim`, `bench` | room for a padded launch |
 | `tmp_exec` | `sim` | an executable `/tmp` |
@@ -1144,13 +1143,7 @@ counts can move them, and the hash of [what the benchmark reads](#what-a-benchma
 reads any, beside the headline for each benchmark that has them, a sampled one's with its `lower_value` and `upper_value`.
 `--report` marks each as the allocation pass's (`"pass":"allocation"`) and says whether it is
 `sampled`, and adds `alloc_churn`, the bytes a call allocated for each byte of its peak.
-When the harness supports it, each benchmark's `alloc_profile` reports `size_histogram`,
-`realloc_growth_count`, `realloc_moved_count`, and `sampled` for each side. Each successful allocation or resize
-contributes its requested size to one bucket, with inclusive upper bounds of 16, 64, 256, 1024,
-4096, and 65536 bytes, and a final bucket with `max_bytes: null`. Growth counts successful
-resizes of tracked blocks to a larger requested size. Moves count successful resizes that
-return a different address for a non-null input. Sampled profiles come from one window whose
-allocation count is the median. In `sim` the heap pass runs under Valgrind so it uses
+In `sim` the heap pass runs under Valgrind so it uses
 the same guest CPU features as the instruction count.
 
 ### Sites
@@ -1274,8 +1267,6 @@ is past: its least above a threshold, its most below one.
 |---|---|
 | `alloc-churn` | `alloc_churn`, `alloc_bytes` over `peak_live_bytes`, above 10 |
 | `alloc-count` | above 1 allocation per 1000 instructions |
-| `tiny-allocs` | above 50% of 100 or more allocations at 64 bytes or fewer, from an exact `alloc_profile` |
-| `realloc-moves` | above 16 resizes that moved their block, from an exact `alloc_profile` |
 | `major-faults` | above 0.01 major faults a call, always `high` |
 | `minor-faults` | above 1 minor fault a call, as glibc's `mmap` of each allocation over 128 KiB takes |
 | `dtlb-misses`, `itlb-misses` | `dTLB MPKI:u` or `iTLB MPKI:u` above 1 |
@@ -1285,7 +1276,6 @@ is past: its least above a threshold, its most below one.
 | `kernel` | the kernel's share of a sample's CPU time, or of the instructions unless inherited counters counted them, above 20% |
 | `off-cpu` | `CPUs busy` below 0.9 |
 | `low-ipc` | `IPC:u` below 1, as the dominant top-down share where the PMU counts one: `memory-bound`, `core-bound`, `backend-bound`, `branch-mispredicts`, `machine-clears`, `bad-speculation`, `fetch-latency`, `fetch-bandwidth`, or `frontend-bound` |
-| `quadratic-scaling` | a sweep fit as `O(n²)`, on its largest size, always `high` |
 
 `sim` and `quick` count one call after one warm-up, whose cold caches and predictors put a short
 call past every MPKI threshold, so there an MPKI or branch miss rate flags only once the call took
@@ -1294,40 +1284,6 @@ covers a sample's setup beside its calls, so its finding names either, and `benc
 fault count with the least and most a sample took a call. A call's `retained_bytes` flags nothing: the harness drops a returned value
 after the call, and a dropped input frees memory, so only growth across calls would show a leak.
 A comparison names causes instead, and writes no `findings`.
-
-## Scaling
-
-A benchmark whose `#[bench(args = [..])]` are positive numbers, such as `[100, 1_000, 10_000]`, or
-byte sizes such as `32B` and `16KB`, is a sweep when it has at least three distinct sizes and the
-largest is ten times the least. Every numeric argument reads as a size, so a sweep of thread
-counts or seeds gets a class too, and means little. After the details, swole fits each sweep's
-instructions, estimated cycles (`sim`), allocations (`alloc_count`), and under `bench` wall-clock
-time to its size `n` as a constant beside `O(1)`, `O(log n)`, `O(n)`, `O(n log n)`, or `O(n²)`
-growth. Predictions must be within a factor of 1.5 of every observation in either direction.
-If no class meets that bound, the sweep is `unfitted`. Among accepted classes, BIC scores
-the best squared log error within the bound and the simplest class within 2 of the best wins. A count that varies
-between runs, and every wall-clock time, is sampled (`~`) and fits against 5% noise instead
-of 1%. A measure that is zero at any size has no class, since no ratio of it is defined,
-and neither has a time a benchmark returns itself.
-
-With `<base>`, rows show class changes such as `O(n) → O(n²)` marked `regressed` or `improved`.
-Rows with an `unfitted` side show both results and leave the verdict empty. A note counts the
-measures that held their fitted class and the sweeps whose sizes overlap too little to compare.
-Both sides fit the sizes both ran, against the noise of the noisier side. A class change is
-suppressed when one growth curve, with its own fixed cost on each side, explains both sides
-within the noise. Narrow sweeps or sizes under a hundred can fit a neighboring class.
-
-`--report` records every fitted sweep under a top-level `scaling` object, keyed by benchmark
-(its argument left off) and then measure, and omits it when no sweep fits. Each holds each
-side's `class` (as the table names it, or `unfitted`) and the `sizes` it was fitted over,
-`sampled` when it fit against the 5% noise, and with `<base>`, where both sides fit, a `change`
-of `held`, `regressed`, `improved`, or `apart` (sizes overlap too little to compare, so each side
-fits alone). Unlike the table, it keeps the sweeps that held, and those only one side ran:
-
-```json
-"scaling":{"benches/vec.rs::push":{"instructions":{
-  "base":{"class":"O(n)","sizes":3},"head":{"class":"O(n²)","sizes":3},"sampled":false,"change":"regressed"}}}
-```
 
 ## Inspect
 
@@ -1392,45 +1348,6 @@ Every `--report` of `sim`, `quick`, and `bench` also records `text_bytes`, the s
 `.text` of the executable each benchmark ran in, by side, read after the run, so a regression
 in code size shows without inspecting.
 
-## Bisect
-
-`swole bisect <good> <bad>` finds the first commit that regressed a benchmark, in one command. It
-counts `<good>` and `<bad>` with every benchmark (or those `--benchmarks` lists), picks the headline
-that rose most past the spreads of both sides, a benchmark's instructions or, under `sim`, its
-estimated cycles, and halves the commits between them on `<bad>`'s first-parent history, counting
-only that benchmark at each midpoint. A midpoint within a quarter of the gap between the two sides' samples of either takes
-that side; one in the middle half, or whose samples reach into the other side's, fails the run,
-since a regression spread over several commits, or lost in noise, has no first one. The search
-assumes one good-to-bad transition: a regression, its revert, and its reintroduction can name the
-reintroduction. It prints the first bad commit and a table of every commit it counted, showing
-sampled readings with their ranges. Below the table, it compares the culprit to its first parent,
-showing a likely cause and the functions and allocation sites that moved when available. Function
-and allocation-site profiles come from `sim`.
-
-Each step checks its commit out in [compare](#compare)'s cached worktree under `~/.cache/swole`,
-so the caller's working tree, index, and stash are untouched and the build products of one step
-serve the next: a step recompiles what its commit changed, not the workspace. It counts as `sim`,
-exact across hosts that share a fingerprint, unless `--mode quick` asks for the faster native
-count, which takes each reading once. `quick` counts the culprit and its predecessor a second time,
-shows the range of both counts, and requires each confirmation to match its original verdict and
-benchmark fingerprint. `bench` is refused, since a wall clock is too
-noisy to halve a span by.
-
-It fails, naming the commit, when a midpoint does not build, lacks the benchmark, or counts under
-another host's fingerprint (the rustflags a commit gives its build do not count, as in [compare](#compare)), and when `<good>` and `<bad>` count under two, `<good>` is not on `<bad>`'s
-first-parent history, or `<bad>` counts no more than `<good>`. It reads `--benchmarks` as every
-command does, a file of names, and takes neither `--out` nor `--allow-missing`.
-
-`--report <file>` writes a JSON report on success with `schema_version: 1`, `mode: "bisect"`,
-and `count_mode: "sim"` or `"quick"`. It records the full SHAs of `culprit` and `predecessor`,
-the selected `benchmark` and `measure`, and `steps` in measurement order. Each step records its
-commit, subject, reading, and good or bad verdict. `base` and `head` hold the predecessor's and
-culprit's measures, with series labels in `base_fingerprint` and `fingerprint`, respectively.
-`quick` includes the confirmations in the ranges of the two steps and of the measures observed in
-both counts. `attribution` holds the same function and allocation-site changes as the tables when
-both sides have profiles. A change's `base` or `head` is `null` if that side's profile lacks the
-function or site. For a sampled profile the changes describe the first run.
-
 ## Output
 
 stdout keeps a large suite's results short: each headline table prints every benchmark, sorted
@@ -1485,7 +1402,7 @@ allocations' per byte or item beside it, such as `estimated cycles/byte` or `ins
 and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchmark that times itself, whose returned time is not wall clock:
 
 ```json
-{"schema_version":2,"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"base":"<the base's full commit ID>",
+{"schema_version":3,"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"base":"<the base's full commit ID>",
  "benchmarks":{"benches/varint.rs::encode[300]":{
    "base":{"time":{"value":20.3,"unit":"ns"},"instructions:u":{"value":81.0,"unit":"events"},"user time":{"value":20.1,"unit":"ns"}},
    "head":{"time":{"value":19.2,"unit":"ns"},"instructions:u":{"value":77.0,"unit":"events"},"user time":{"value":19.0,"unit":"ns"}},
@@ -1497,19 +1414,19 @@ and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchma
 In a paired `bench` report, `fingerprint` and `host` describe the working tree's build.
 When the base's build fingerprint differs, the report adds `base_fingerprint` and `base_host`.
 If the working tree builds no selected benchmarks, `fingerprint` and `host` describe the base.
-Each sweep's complexity class is under `scaling`, as [Scaling](#scaling) says.
 A `quick`, `sim`, or `bench` report holds the host checks the run depends on under
 `capabilities`, as [Doctor](#doctor) says.
 A `sim` report also holds `hidden_cpu_features`, the host's CPU features its simulator hides, and
 `skipped_by_valgrind`, the benchmarks either side lists natively alone, as
 [CPU features Valgrind hides](#cpu-features-valgrind-hides) says.
 
-`schema_version` is 2 for `bench` and 1 for `quick` and `sim`. `bench` reports no longer hold
-`functions`, which v2 always left out where the host refused sampling. In `bench` v2, AMD IBS
-function profile values were dispatch samples per call. In `bench` v1, they were scaled by the
-sampling period and labeled cycles. A version moves when a field its reports still write changes
-meaning or goes away; retired options' fields, such as the removed `--shard` reports' `shard` and
-`head_tree`, move none.
+`schema_version` is 3 for `bench` and 2 for `quick` and `sim`. `bench` v3 and `quick` and
+`sim` v2 dropped `alloc_profile` and `scaling`, and `bench` reports no longer hold `functions`,
+which v2 always left out where the host refused sampling. In `bench` v2, AMD IBS function profile
+values were dispatch samples per call. In `bench` v1, they were scaled by the sampling period and
+labeled cycles. A version moves when a field its reports still write changes meaning or goes
+away; retired options' fields, such as the removed `--shard` reports' `shard` and `head_tree`,
+move none.
 New fields can be ignored by readers of the same version.
 
 A benchmark's name is the one its hooks dump. The harness names its own by

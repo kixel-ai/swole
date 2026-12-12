@@ -472,12 +472,6 @@ mod flag {
 	/// Allocations per thousand instructions: an allocation and its free cost some 50 to 100
 	/// instructions, so past one the allocator takes a tenth of the call.
 	pub const ALLOCS: f64 = 1.0;
-	/// The share of allocations of 64 bytes or fewer, and the fewest such allocations, past which
-	/// a `SmallVec`, the stack, or an arena would save most of them.
-	pub const TINY: (f64, u64) = (50.0, 100);
-	/// The reallocations that moved their block, past which a capacity reserved up front saves the
-	/// copies.
-	pub const MOVED: u64 = 16;
 	/// Major page faults per call: one every hundred calls is a steady trip to the disk, where a
 	/// run's one cold page-in, spread over its every call, is not.
 	pub const MAJOR_FAULTS: f64 = 0.01;
@@ -511,8 +505,7 @@ mod flag {
 	pub const COLD_INSTRUCTIONS: f64 = 10_000_000.0;
 	/// The share of a benchmark's first-level instruction misses one function must hold to name it.
 	pub const HOT_CODE: f64 = 0.5;
-	/// The impact of a finding with no threshold to be past: a fault that reads the disk, or growth
-	/// that outruns any constant.
+	/// The impact of a finding with no threshold to be past: a fault that reads the disk.
 	pub const CATEGORICAL: f64 = 4.0;
 	/// The impact at and past which a finding is high, and medium.
 	pub const HIGH: f64 = 4.0;
@@ -590,10 +583,6 @@ fn round(value: f64) -> f64 {
 #[derive(Default)]
 pub struct Single<'a> {
 	pub measures: &'a [Measure],
-	/// Its allocation pass's size buckets and resize counts.
-	pub profile: Option<&'a crate::heap::Profile>,
-	/// The measures whose sweep grows quadratically at this, its largest size.
-	pub quadratic: &'a [&'static str],
 	/// The function that holds the most of its first-level instruction misses, by sim's profile,
 	/// with its share of them.
 	pub hot_code: Option<(&'a str, f64)>,
@@ -722,36 +711,6 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 		per_thousand.as_ref().and_then(|rate| past(rate, flag::ALLOCS, true)),
 		&|shown| format!("the allocator takes a large share of the call ({shown}): allocate less often"),
 	));
-	// A sampled profile is one window of several, whose shares the others may not share.
-	if let Some(profile) = single.profile.filter(|profile| !profile.sampled()) {
-		let (tiny, total) = (profile.tiny(), profile.total());
-		if total > 0 && tiny >= flag::TINY.1 {
-			let share = Measure::new(
-				"allocations of 64 bytes or fewer",
-				100.0 * tiny as f64 / total as f64,
-				"%",
-			);
-			out.extend(flagged("tiny-allocs", past(&share, flag::TINY.0, true), &|shown| {
-				format!(
-					"most allocations are tiny ({shown}, {tiny} of {total}): use a SmallVec, the stack, or an arena"
-				)
-			}));
-		}
-		// The interposer counts a move on any resize that changed address, a shrink's too.
-		let moved = Measure::new("realloc moved", profile.moved() as f64, "events");
-		let growth = profile.growth();
-		out.extend(flagged(
-			"realloc-moves",
-			past(&moved, flag::MOVED as f64, true),
-			&|shown| {
-				format!(
-					"resized blocks move and copy their contents ({shown}, {growth} resizes grew): reserve capacity up front, as \
-				 Vec::with_capacity, and shrink less often"
-				)
-			},
-		));
-	}
-
 	// The OS and memory.
 	// Usage covers a sample's setup beside its calls, so a fault may be either's.
 	if let Some((evidence, _)) =
@@ -879,30 +838,6 @@ pub fn findings(single: &Single<'_>) -> Vec<Finding> {
 			impact,
 			summary,
 			evidence: cited,
-		});
-	}
-	let instructions = at("instructions");
-	let instructions = ["instructions", instructions.as_str()];
-	for measure in single.quadratic {
-		out.push(Finding {
-			kind: "quadratic-scaling",
-			impact: flag::CATEGORICAL,
-			summary: format!("its {measure} fit O(n²) in its argument: look for a nested loop or a repeated scan"),
-			// The measure at this, the sweep's largest size, by the name the sweep fits it under.
-			evidence: named(
-				measures,
-				match *measure {
-					"instructions" => &instructions,
-					"allocations" => &["alloc_count"],
-					_ => std::slice::from_ref(measure),
-				},
-			)
-			.map(|measure| Evidence {
-				measure: measure.clone(),
-				threshold: None,
-			})
-			.into_iter()
-			.collect(),
 		});
 	}
 	// Stable, so equal impacts keep the order above: the heap first, whose fixes are the most local.
@@ -1439,7 +1374,7 @@ mod tests {
 	}
 
 	#[test]
-	fn flags_the_heap_from_its_measures_and_profile() {
+	fn flags_the_heap_from_its_measures() {
 		let heap = |count: f64, bytes: f64, peak: f64, retained: f64| {
 			vec![
 				Measure::new("instructions", 100_000.0, "instructions"),
@@ -1455,40 +1390,6 @@ mod tests {
 		// A net change to the heap, either way, flags nothing.
 		assert!(kinds(&heap(10.0, 4096.0, 4096.0, 4096.0)).is_empty());
 		assert!(kinds(&heap(10.0, 0.0, 0.0, -1_000_000.0)).is_empty());
-		let profile = |counts: [u64; 9]| -> crate::heap::Profile {
-			serde_json::from_value(serde_json::json!({ "counts": counts, "sampled": false })).unwrap()
-		};
-		let found = |counts| {
-			let profile = profile(counts);
-			findings(&Single {
-				profile: Some(&profile),
-				..Single::default()
-			})
-			.into_iter()
-			.map(|finding| (finding.kind, finding.summary))
-			.collect::<Vec<_>>()
-		};
-		// Tiny: 64 bytes or fewer, most of a hundred or more.
-		assert!(found([40, 30, 80, 0, 0, 0, 0, 0, 0]).is_empty());
-		assert!(found([40, 50, 10, 0, 0, 0, 0, 0, 0]).is_empty());
-		let tiny = found([100, 50, 10, 0, 0, 0, 0, 0, 0]);
-		assert_eq!(tiny[0].0, "tiny-allocs");
-		assert!(tiny[0].1.contains("150 of 160"), "{tiny:?}");
-		let moved = found([0, 0, 0, 0, 0, 0, 0, 40, 20]);
-		assert_eq!(moved[0].0, "realloc-moves");
-		assert!(moved[0].1.contains("realloc moved 20, 40 resizes grew"), "{moved:?}");
-		assert!(found([0, 0, 0, 0, 0, 0, 0, 40, 16]).is_empty());
-		// One window of several says nothing of the others' shares.
-		let sampled: crate::heap::Profile =
-			serde_json::from_value(serde_json::json!({ "counts": [100, 50, 10, 0, 0, 0, 0, 40, 20], "sampled": true }))
-				.unwrap();
-		assert!(
-			findings(&Single {
-				profile: Some(&sampled),
-				..Single::default()
-			})
-			.is_empty()
-		);
 	}
 
 	#[test]
@@ -1518,39 +1419,35 @@ mod tests {
 	}
 
 	#[test]
-	fn names_hot_code_and_quadratic_growth_and_ranks_by_impact() {
+	fn names_hot_code_and_ranks_by_impact() {
 		let measures = [
 			Measure::new("L1i MPKI", 10.0, "MPKI"),
 			Measure::new("LL MPKI", 1.5, "MPKI"),
 			Measure::new("L1d MPKI", 60.0, "MPKI"),
 		];
-		let found = |hot_code, quadratic: &[&'static str]| {
+		let found = |hot_code| {
 			findings(&Single {
 				measures: &measures,
-				quadratic,
 				hot_code,
 				..Single::default()
 			})
 		};
 		let kinds = |found: Vec<Finding>| found.into_iter().map(|finding| finding.kind).collect::<Vec<_>>();
 		// L1d 3x, L1i 2x, LL 1.5x past their thresholds.
-		assert_eq!(kinds(found(None, &[])), ["l1d-misses", "l1i-misses", "ll-misses"]);
+		assert_eq!(kinds(found(None)), ["l1d-misses", "l1i-misses", "ll-misses"]);
 		assert_eq!(
-			kinds(found(Some(("codec::decode", 0.3)), &[])),
+			kinds(found(Some(("codec::decode", 0.3)))),
 			["l1d-misses", "l1i-misses", "ll-misses"]
 		);
-		let hot = found(Some(("codec::decode", 0.8)), &["instructions"]);
-		assert_eq!(
-			kinds(hot.clone()),
-			["quadratic-scaling", "l1d-misses", "hot-code-bloat", "ll-misses"]
-		);
+		let hot = found(Some(("codec::decode", 0.8)));
+		assert_eq!(kinds(hot.clone()), ["l1d-misses", "hot-code-bloat", "ll-misses"]);
 		assert!(
-			hot[2].summary.starts_with("codec::decode holds 80%"),
+			hot[1].summary.starts_with("codec::decode holds 80%"),
 			"{}",
-			hot[2].summary
+			hot[1].summary
 		);
-		assert_eq!(hot[0].severity(), "high");
-		assert_eq!(hot[3].severity(), "low");
+		assert_eq!(hot[0].severity(), "medium");
+		assert_eq!(hot[2].severity(), "low");
 	}
 
 	#[test]
@@ -1603,8 +1500,6 @@ mod tests {
 		assert!(edge_share(&short).is_some_and(|share| share > 0.9));
 		let single = Single {
 			measures: &short,
-			profile: None,
-			quadratic: &[],
 			hot_code: None,
 			cold: false,
 			inherited: false,
