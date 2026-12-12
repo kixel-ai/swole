@@ -31,9 +31,9 @@ Benchmarks are `#[bench]` functions run by `swole`. Measure before and after eve
    report, not the point estimate.
 
 Report the `sim <base>` table in the PR. When a regression's commit is unknown, `git bisect run`
-a script that runs `swole sim --benchmarks <file> --allow-missing --out metrics.json` and exits 0
-when the benchmark's count is at the good side, 1 when at the bad side, and 125 when it is
-missing from `metrics.json`; `swole sim` itself exits 0 whatever it counts.
+a script that deletes `metrics.json`, runs `swole sim --benchmarks <file> --allow-missing --out
+metrics.json`, and exits 125 when that fails or the benchmark is missing from `metrics.json`, else
+0 when its count is at the good side and 1 when at the bad side.
 ````
 
 ## Why this order
