@@ -153,7 +153,13 @@ fn times_each_harness_benchmark() {
 	let time = |name: &str| times.iter().find(|(n, _)| n == &format!("{file}{name}")).unwrap().1;
 	// Eight times the spins, which no load makes look like under twice.
 	assert!(time("unstable[8000]") > 2.0 * time("unstable[1000]"), "{times:?}");
-	let table = String::from_utf8(out.stdout).unwrap();
+	let stdout = String::from_utf8(out.stdout).unwrap();
+	// The fingerprint leads stdout on the table's own stream, as a paragraph of its own.
+	let (fingerprint, table) = stdout.split_once("\n\n").unwrap();
+	assert!(
+		fingerprint.starts_with(&format!("fingerprint: {}-", std::env::consts::ARCH)),
+		"{stdout}"
+	);
 	assert!(table.starts_with("| benchmark | time |\n"), "{table}");
 	assert_eq!(
 		table.lines().take_while(|line| !line.is_empty()).count(),
@@ -842,8 +848,8 @@ fn times_a_selection_only_one_side_has() {
 	assert!(err.contains("HEAD has no -p b"), "{err}");
 	assert!(err.contains("HEAD has no --bench y"), "{err}");
 	let stdout = String::from_utf8(out.stdout).unwrap();
-	// The times' table, before what else each benchmark measured.
-	let table = stdout.split("\n\n").next().unwrap();
+	// The times' table, after the fingerprint and before what else each benchmark measured.
+	let table = stdout.split("\n\n").nth(1).unwrap();
 	// Each package's three benchmarks, `b`'s only at the head.
 	assert_eq!(table.lines().count(), 2 + 6, "{table}");
 	for row in table.lines().skip(2) {
@@ -863,7 +869,7 @@ fn times_a_selection_only_one_side_has() {
 		"{err}"
 	);
 	let stdout = String::from_utf8(out.stdout).unwrap();
-	let table = stdout.split("\n\n").next().unwrap();
+	let table = stdout.split("\n\n").nth(1).unwrap();
 	assert_eq!(table.matches("| added |").count(), 3, "{table}");
 	assert_eq!(table.lines().count(), 2 + 3, "{table}");
 
@@ -875,7 +881,7 @@ fn times_a_selection_only_one_side_has() {
 	assert!(err.contains("HEAD has no feature bench"), "{err}");
 	assert!(err.contains("HEAD has no --bench w"), "{err}");
 	let stdout = String::from_utf8(out.stdout).unwrap();
-	let table = stdout.split("\n\n").next().unwrap();
+	let table = stdout.split("\n\n").nth(1).unwrap();
 	assert_eq!(table.matches("| added |").count(), 3, "{table}");
 	assert_eq!(table.lines().count(), 2 + 3, "{table}");
 	// A feature neither side declares fails too.

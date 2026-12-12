@@ -358,7 +358,8 @@ impl Host {
 		})
 	}
 
-	/// What the probe found, a line each, as the fingerprint hashes it and the run prints it.
+	/// What the probe found, a line each, as the fingerprint hashes it and the run prints it on
+	/// Linux, the only host with perf settings and counters for swole.
 	pub fn describe(&self) -> String {
 		let mut out = String::new();
 		let perfmon = if self.perfmon { "yes" } else { "no" };

@@ -181,10 +181,10 @@ pub fn doctor(args: &[String]) -> Result<(), String> {
 	let exe = Executable::current(bench.perfmon)?;
 	let mut checks = Vec::from(bench_counters(&bench, &exe));
 	checks.push(sampling(&bench, &exe, crate::inspect::native::probe()));
-	checks.extend(valgrind());
+	checks.extend(valgrind(LINUX));
 	checks.push(stack());
 	checks.push(tmp());
-	checks.push(objdump());
+	checks.push(objdump(LINUX));
 	checks.extend(test()?);
 	if json {
 		println!("{:#}", document(Some(&exe), &checks));
@@ -256,8 +256,13 @@ pub fn document(exe: Option<&Executable>, checks: &[Check]) -> Value {
 /// what it unlocks and how to grant it.
 fn text(exe: &Executable, checks: &[Check]) -> String {
 	let mut out = String::new();
-	let perfmon = if exe.perfmon { "yes" } else { "no" };
-	writeln!(out, "executable: {} (CAP_PERFMON: {perfmon})", exe.path.display()).expect("a String takes every write");
+	if LINUX {
+		let perfmon = if exe.perfmon { "yes" } else { "no" };
+		writeln!(out, "executable: {} (CAP_PERFMON: {perfmon})", exe.path.display())
+	} else {
+		writeln!(out, "executable: {}", exe.path.display())
+	}
+	.expect("a String takes every write");
 	if let Some(note) = &exe.note {
 		writeln!(out, "note: {note}").expect("a String takes every write");
 	}
@@ -390,13 +395,20 @@ fn gid() -> u32 {
 	unsafe { libc::getegid() }
 }
 
-/// Valgrind, which `sim` and `inspect` count under, and the CPU features it hides.
-fn valgrind() -> Vec<Check> {
+/// Whether this host is Linux, the only one `sim` and `inspect` run on.
+const LINUX: bool = cfg!(target_os = "linux");
+
+/// Valgrind, which `sim` and `inspect` count under on `linux` alone, and the CPU features it hides.
+fn valgrind(linux: bool) -> Vec<Check> {
 	let check = Check::new(
 		"valgrind",
 		&["sim", "inspect"],
 		"sim's deterministic counts, and inspect's annotated hot code",
 	);
+	// No install fixes a host swole counts under Valgrind nowhere on.
+	if !linux {
+		return vec![check.found(State::Unsupported, "swole counts under Valgrind on Linux alone")];
+	}
 	let version =
 		match crate::valgrind_version() {
 			Ok(version) => version,
@@ -465,20 +477,23 @@ fn tmp() -> Check {
 		&["sim"],
 		"sim launches each benchmark from /tmp, so its path is as long on every checkout",
 	);
-	#[cfg(unix)]
+	#[cfg(target_os = "linux")]
 	match crate::noexec() {
 		Ok(()) => check.found(State::Available, "/tmp lets swole execute"),
 		Err(why) => check
 			.found(State::Denied, why)
 			.fix(["sudo mount -o remount,exec /tmp".to_owned()]),
 	}
-	#[cfg(not(unix))]
+	#[cfg(not(target_os = "linux"))]
 	check.found(State::Unsupported, "sim needs Linux")
 }
 
-/// Whether `inspect` can disassemble.
-fn objdump() -> Check {
+/// Whether `inspect` can disassemble, which it does on `linux` alone.
+fn objdump(linux: bool) -> Check {
 	let check = Check::new("objdump", &["inspect"], "inspect's annotated disassembly");
+	if !linux {
+		return check.found(State::Unsupported, "swole inspect runs on Linux alone");
+	}
 	match crate::inspect::disassembler() {
 		Ok(()) => check.found(State::Available, "objdump runs"),
 		Err(why) => check
@@ -709,6 +724,17 @@ mod tests {
 		let fix = exe("/nix/store/abc-swole/bin/swole").grant();
 		assert!(fix[0].contains("security.wrappers.swole"), "{fix:?}");
 		assert!(!fix[0].contains("setcap"), "{fix:?}");
+	}
+
+	#[test]
+	fn off_linux_valgrind_and_objdump_are_unsupported_with_nothing_to_install() {
+		let checks = [valgrind(false), vec![objdump(false)]].concat();
+		assert_eq!(checks.len(), 2, "{checks:?}");
+		for check in checks {
+			assert_eq!(check.state, State::Unsupported, "{check:?}");
+			assert!(check.fix.is_empty(), "{check:?}");
+			assert!(check.detail.contains("Linux alone"), "{check:?}");
+		}
 	}
 
 	#[test]

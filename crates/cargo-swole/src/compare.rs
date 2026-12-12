@@ -86,8 +86,7 @@ pub fn compare(base: &str, options: &Options) -> Result<(), String> {
 		after.host = before.host.clone();
 	}
 	let (rendered, order) = table(&before, &after)?;
-	eprintln!("swole: fingerprint {}", after.fingerprint);
-	print!("{rendered}");
+	print!("{}{rendered}", crate::fingerprint_line(&after.fingerprint));
 	let mut caveats = Counts::none(&counter);
 	caveats.threaded = before.threaded.union(&after.threaded).cloned().collect();
 	caveats.self_timed = before.self_timed.union(&after.self_timed).cloned().collect();
