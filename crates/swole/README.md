@@ -237,7 +237,8 @@ interposer, one its call started. On Windows it names a case beside which the pr
 it did not start with, when a timed sample started or ended, and leaves coverage unknown when it
 names none, since a thread started and joined within a sample, which spans many calls, goes unseen. With the thread-start interposer a case it names no thread for ran alone, so swole counts a case
 again under Valgrind only when it names one, or when the program is a `--program`, whose threads
-swole cannot see.
+swole cannot see. It prints `swole timer own <name>` beside the count of a case that times itself,
+whose count spans the whole call, setup and teardown its own clock leaves out among it.
 
 With `SWOLE_COUNTERS` set to how many Linux perf counters swole opened on the process before it
 ran the target, as `<rdpmc>+<read>` for a pass without inheritance, it starts them all after the

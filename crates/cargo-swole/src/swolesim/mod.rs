@@ -432,6 +432,7 @@ pub(crate) fn count(job: &crate::Job, dir: &Path, cpu: usize, policy: &str) -> c
 		name: dump.name.clone(),
 		count: costs.ir(),
 		threaded: false,
+		self_timed: crate::perf::self_timed(&stdout).contains(&dump.name),
 		libc,
 		details,
 		throughput: crate::metrics::Throughput::declared(&stdout)?.get(&dump.name).copied(),

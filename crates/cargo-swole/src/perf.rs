@@ -31,6 +31,9 @@ pub const RUSAGE: &str = "swole rusage ";
 /// What a harness target prints before the name of a benchmark beside which it had another thread.
 pub const THREADED: &str = "swole threaded ";
 
+/// What a harness target prints before the name of a benchmark that times itself.
+pub const OWN_TIMER: &str = "swole timer own ";
+
 /// What a harness target counting over iterations prints before how many calls its count covers.
 const CALLS: &str = "swole calls ";
 
@@ -1086,9 +1089,19 @@ pub fn readings(stdout: &str, counters: usize) -> Result<Vec<Reading>, String> {
 /// Each benchmark a harness target's output says had another thread beside it, as every other ran
 /// alone.
 pub fn threads(stdout: &str) -> std::collections::BTreeSet<String> {
+	named(stdout, THREADED)
+}
+
+/// Each benchmark a harness target's output says times itself, whose count spans more than its
+/// own clock does.
+pub fn self_timed(stdout: &str) -> std::collections::BTreeSet<String> {
+	named(stdout, OWN_TIMER)
+}
+
+fn named(stdout: &str, prefix: &str) -> std::collections::BTreeSet<String> {
 	stdout
 		.lines()
-		.filter_map(|line| line.strip_prefix(THREADED))
+		.filter_map(|line| line.strip_prefix(prefix))
 		.map(str::to_owned)
 		.collect()
 }

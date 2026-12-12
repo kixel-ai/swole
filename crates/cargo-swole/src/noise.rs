@@ -649,6 +649,7 @@ mod tests {
 			counts: BTreeMap::from([("b".to_owned(), value)]),
 			spread: BTreeMap::new(),
 			threaded: BTreeSet::new(),
+			self_timed: BTreeSet::new(),
 			reused: if reused {
 				BTreeSet::from(["b".to_owned()])
 			} else {

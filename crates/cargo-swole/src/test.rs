@@ -415,14 +415,6 @@ pub fn granted(args: &[String]) -> Result<(), String> {
 
 /// Runs `swole test`.
 pub fn test(args: &[String]) -> Result<(), String> {
-	if args
-		.iter()
-		.take_while(|arg| *arg != "--")
-		.any(|arg| arg == "-h" || arg == "--help")
-	{
-		println!("{USAGE}");
-		return Ok(());
-	}
 	let mut options = Options::parse(args)?;
 	// Key the injected Cargo flags alongside the caller's flags, including on a pre-build hit.
 	let dir = std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;

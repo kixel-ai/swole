@@ -63,10 +63,6 @@ pub(crate) const ALPHA: f64 = 0.05 / (CHECKPOINTS + 1) as f64;
 /// nothing the clock can see.
 const MAX_ITERATIONS: u64 = 1 << 40;
 
-/// What a harness target prints, with its benchmark's name, when the benchmark returns its own
-/// time: a rate over it is not a wall-clock one, so swole derives none.
-const OWN_TIMER: &str = "swole timer own ";
-
 /// What a timed harness target prints, alone on a line, before each sample's nanoseconds.
 const SAMPLE: &str = "swole sample ";
 
@@ -2152,13 +2148,14 @@ impl Side for Process {
 				continue;
 			}
 			if let Some(rest) = line
-				.strip_prefix(OWN_TIMER.as_bytes())
+				.strip_prefix(perf::OWN_TIMER.as_bytes())
 				.and_then(|rest| rest.strip_suffix(b"\n"))
 			{
 				if rest != self.label.as_bytes() {
 					return Err(format!(
-						"{}: declared {OWN_TIMER}{}",
+						"{}: declared {}{}",
 						self.label,
+						perf::OWN_TIMER,
 						String::from_utf8_lossy(rest)
 					));
 				}
