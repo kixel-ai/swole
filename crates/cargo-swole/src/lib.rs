@@ -102,7 +102,7 @@ usage: swole sim [<base>] [options] [-- cargo bench args...]
        swole doctor [--json]
 
 sim counts each benchmark under Valgrind, the same on any host that shares its
-fingerprint; bench times each by wall clock, with every perf counter this host allows. With
+fingerprint; bench times each by wall clock, with basic perf counters on x86_64 Linux. With
 <base>, a commit, each measures <base> too, in a worktree of its own under ~/.cache/swole, and
 prints each change. test runs the workspace's tests instead (swole test --help), and check
 builds and lints them as test does without running any (swole check --help). doctor
@@ -217,7 +217,7 @@ pub fn main() -> ExitCode {
 pub(crate) enum Mode {
 	/// Under Valgrind.
 	Sim,
-	/// By wall clock, with every perf counter the host allows.
+	/// By wall clock, with basic perf counters on x86_64 Linux.
 	Bench,
 }
 

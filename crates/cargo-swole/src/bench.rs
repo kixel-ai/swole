@@ -1,8 +1,8 @@
 //! Times of the working tree's benchmarks, each alone or paired with a base commit's when their
 //! timers match: a sample of one beside a sample of the other, in an order drawn anew for each
 //! pair, so host load that drifts or recurs biases neither side. Load still widens the change's interval.
-//! Beside each time, what the process used over its samples, and every perf counter the host
-//! lets swole open, a call's share of each, counted in processes of their own.
+//! Beside each time, what the process used over its samples, and the basic perf counters the
+//! host lets swole open, a call's share of each, counted in processes of their own.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -97,7 +97,7 @@ pub(crate) const INSPECTED: u64 = 20_000;
 pub(crate) const INSPECT_WALL: Duration = Duration::from_secs(10);
 
 /// Times the working tree's benchmarks, or with `base` each beside the base's, with what each
-/// used and every counter the host allows, prints them, and writes them to `--out` and `--report`
+/// used and the basic counters the host allows, prints them, and writes them to `--out` and `--report`
 /// when given.
 pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	// Probed before anything builds, so the run says first what it can measure.

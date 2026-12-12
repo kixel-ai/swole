@@ -660,7 +660,7 @@ benchmark the details print, in their order, the three to five functions whose o
 marked, and then the [sites](#sites) behind each allocation change. `swole bench <base>` times
 both checkouts [paired](#bench). Both sides' harness targets must speak the runner's wire protocol, as
 [What it counts](#what-it-counts) requires, so a base whose `swole` predates a protocol raise
-fails the run. One directory
+fails the run (a base on an unreleased Git revision between raises is not caught). One directory
 counts both sides, so a path the build compiles in, such as a panic's location, is the same in
 each and moves neither count. The worktree sits outside the repository, so no
 `.cargo/config.toml` but each side's own configures its build, and is kept so its build stays
