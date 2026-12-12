@@ -184,24 +184,63 @@ pub fn map_new(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: u64) ->
 	Ok(())
 }
 
+/// Replace both views of the parent's shared cache without reading any more bytes
+/// from it. The parent may already be patching links to new translations.
+pub fn unshare_code(write: u64) -> Result<(), String> {
+	use std::os::fd::AsRawFd;
+	let file = code_file()?;
+	for (at, prot) in [
+		(write, libc::PROT_READ | libc::PROT_WRITE),
+		(CODE, libc::PROT_READ | libc::PROT_EXEC),
+	] {
+		// SAFETY: replaces the single-threaded child's own views of its code cache.
+		let got = unsafe {
+			libc::mmap(
+				at as *mut _,
+				CODE_SIZE as usize,
+				prot,
+				libc::MAP_SHARED | libc::MAP_FIXED,
+				file.as_raw_fd(),
+				0,
+			)
+		};
+		if got as u64 != at {
+			return Err(format!(
+				"cannot map the translator code cache: {}",
+				std::io::Error::last_os_error()
+			));
+		}
+	}
+	Ok(())
+}
+
+fn code_file() -> Result<std::fs::File, String> {
+	use std::os::fd::FromRawFd;
+	// SAFETY: the name is NUL-terminated and the descriptor is owned by this process.
+	let fd = unsafe { libc::memfd_create(c"swolesim-code".as_ptr(), libc::MFD_CLOEXEC) };
+	if fd < 0 {
+		return Err(format!(
+			"cannot create the translator code cache: {}",
+			std::io::Error::last_os_error()
+		));
+	}
+	// SAFETY: memfd_create returned a fresh descriptor.
+	let file = unsafe { std::fs::File::from_raw_fd(fd) };
+	file.set_len(CODE_SIZE)
+		.map_err(|e| format!("cannot size the translator code cache: {e}"))?;
+	Ok(file)
+}
+
 /// Two views of the same code cache. Only the view at CODE can execute.
 pub fn code() -> Result<memmap2::MmapMut, String> {
-	use std::os::fd::{AsRawFd, FromRawFd};
+	use std::os::fd::AsRawFd;
 	let error = |what| {
 		format!(
 			"cannot {what} the translator code cache: {}",
 			std::io::Error::last_os_error()
 		)
 	};
-	// SAFETY: the name is NUL-terminated and the descriptor is owned by this child.
-	let fd = unsafe { libc::memfd_create(c"swolesim-code".as_ptr(), libc::MFD_CLOEXEC) };
-	if fd < 0 {
-		return Err(error("create"));
-	}
-	// SAFETY: memfd_create returned a fresh descriptor.
-	let file = unsafe { std::fs::File::from_raw_fd(fd) };
-	file.set_len(CODE_SIZE)
-		.map_err(|e| format!("cannot size the translator code cache: {e}"))?;
+	let file = code_file()?;
 	// SAFETY: the child holds the file, and only writes the cache through this mapping.
 	let write = unsafe { memmap2::MmapMut::map_mut(&file) }
 		.map_err(|e| format!("cannot map the translator code cache writable: {e}"))?;

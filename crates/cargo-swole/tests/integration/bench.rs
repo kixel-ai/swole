@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use crate::common;
-use common::scratch;
+use common::{THREADED, scratch};
 
 use serde_json::Value;
 
@@ -98,10 +98,6 @@ fn fixture(args: &[&std::ffi::OsStr]) -> Output {
 		.output()
 		.unwrap()
 }
-
-/// The fixture's benchmarks that run another thread, which counters every thread inherits count,
-/// sampled, rather than ones read in user space.
-const THREADED: [&str; 3] = ["handed", "spawned[100000]", "spawned[10000]"];
 
 #[test]
 fn times_each_harness_benchmark() {
