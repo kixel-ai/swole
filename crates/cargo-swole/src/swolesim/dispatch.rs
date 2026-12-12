@@ -95,14 +95,14 @@ pub enum Blocked {
 }
 
 impl Blocked {
-	fn run(&mut self) -> i64 {
+	fn run(&mut self, before: u64) -> i64 {
 		match self {
 			Self::Yield { .. } => 0,
 			Self::Syscall { nr, args, deadline, .. } => {
 				if let Some((at, _)) = deadline {
 					args[3] = std::ptr::from_ref(at).addr() as u64;
 				}
-				raw(*nr as u64, *args)
+				signal::wait(*nr, args, before)
 			}
 		}
 	}
@@ -275,42 +275,47 @@ impl Dbt {
 		Self::reset_trace(s);
 	}
 
-	/// Simulates every guest thread's trace, which the parked ones wrote under the current mode.
-	pub fn drain_all(&mut self, s: &mut State) {
+	/// Replay this thread before any other thread or signal handler runs. Caches and
+	/// predictors are shared, but suspended calls must not accrue the next turn's costs.
+	pub fn park(&mut self, s: &mut State) {
 		self.drain(s);
-		let others: Vec<*mut State> = self
-			.threads
-			.values()
-			.map(|t| t.state)
-			.filter(|&other| other != std::ptr::from_mut(s))
-			.collect();
-		for other in others {
-			// SAFETY: the other threads are parked, as this one holds the lock.
-			self.drain(unsafe { &mut *other });
-		}
-	}
-
-	/// Before the calling thread lets the lock go: keeps what its calls in flight left.
-	pub fn park(&mut self, s: &State) {
 		let thread = self.threads.get_mut(&s.tid).expect("a registered guest thread");
-		thread.heap = self.heap.pending.take();
-		thread.lookup = self.observe.lookup.take();
+		thread.saved.push(thread::Calls {
+			shadow: std::mem::take(&mut self.sim.shadow),
+			heap: self.heap.pending.take(),
+			lookup: self.observe.lookup.take(),
+		});
 	}
 
-	/// Once the calling thread has the lock again: restores what [`Dbt::park`] kept, noting
-	/// whether a measured count saw another thread run.
+	/// Resume suspended calls, or start with an empty stack on a thread's first turn.
 	pub fn unpark(&mut self, s: &State) {
 		let thread = self.threads.get_mut(&s.tid).expect("a registered guest thread");
-		self.heap.pending = thread.heap.take();
-		self.observe.lookup = thread.lookup.take();
+		let calls = thread.saved.pop().unwrap_or_default();
+		self.sim.shadow = calls.shadow;
+		self.heap.pending = calls.heap;
+		self.observe.lookup = calls.lookup;
 		if self.running != s.tid {
 			self.running = s.tid;
 			self.threaded |= self.mode == 1;
 		}
 	}
 
+	fn zero(&mut self) {
+		self.sim.zero();
+		for calls in self.threads.values_mut().flat_map(|t| &mut t.saved) {
+			calls.shadow.zero();
+		}
+	}
+
+	fn unwind(&mut self) {
+		self.sim.unwind();
+		for calls in self.threads.values_mut().flat_map(|t| &mut t.saved) {
+			calls.shadow = Default::default();
+		}
+	}
+
 	fn dump(&mut self, s: &mut State, name: &str) {
-		self.drain_all(s);
+		self.drain(s);
 		self.stats.dumps += 1;
 		let mut total = Costs::default();
 		let mut funcs: HashMap<u32, Costs> = HashMap::new();
@@ -362,7 +367,7 @@ impl Dbt {
 			stacks,
 			detail,
 		});
-		self.sim.zero();
+		self.zero();
 	}
 
 	/// Each function's cost by instruction, with the source line each came from.
@@ -433,8 +438,13 @@ impl Dbt {
 	/// In a forked child: counts and reports only what the child runs from here, uninstrumented
 	/// until it asks.
 	pub fn forked(&mut self) {
+		// The sole survivor is the child process leader, even for a fork from a worker.
+		let me = self.threads.get_mut(&self.launch.pid).expect("forking thread");
+		me.host = self.launch.pid as i32;
+		self.jit.unshare(me.state as u64);
 		self.dumps.clear();
-		self.sim.zero();
+		self.zero();
+		self.unwind();
 		if self.mode == 1 {
 			self.heap.stop();
 			self.mode = 0;
@@ -474,7 +484,7 @@ impl Dbt {
 	}
 
 	pub fn finish(&mut self, s: &mut State, code: i32) -> ! {
-		self.drain_all(s);
+		self.drain(s);
 		self.report();
 		if std::env::var_os("SWOLESIM_STATS").is_some() {
 			eprintln!(
@@ -491,11 +501,12 @@ impl Dbt {
 
 	/// Ends the calling guest thread, and the process with the last.
 	fn exit_thread(&mut self, s: &mut State, code: i32) -> Step {
-		self.drain(s);
+		self.park(s);
 		let thread = self.threads.remove(&s.tid).expect("a registered guest thread");
 		if self.threads.is_empty() {
 			self.finish(s, code);
 		}
+		signal::retire(self, s);
 		if thread.clear_tid != 0 {
 			assert!(
 				self.mem.covers(thread.clear_tid, thread.clear_tid + 4),
@@ -538,13 +549,19 @@ pub extern "C" fn dispatch() -> bool {
 				return true;
 			}
 			Step::Unlocked(mut blocked) => {
+				let before = signal::epoch();
 				{
 					// SAFETY: as above; the lock is still held.
 					let s = unsafe { &mut *at };
-					unsafe { &mut *s.dbt }.park(s);
+					let d = unsafe { &mut *s.dbt };
+					if matches!(blocked, Blocked::Syscall { .. }) && signal::restarts(d, s).is_some() {
+						step = unblocked(d, s, blocked, -(libc::EINTR as i64));
+						continue;
+					}
+					d.park(s);
 				}
 				thread::release();
-				let ret = blocked.run();
+				let ret = blocked.run(before);
 				thread::acquire();
 				// SAFETY: as above, with the lock taken again.
 				let s = unsafe { &mut *at };
@@ -662,9 +679,7 @@ fn exit(d: &mut Dbt, s: &mut State) -> Step {
 		Exit::Special { kind, next, mode } => {
 			d.stats.special += 1;
 			assert_eq!(mode, d.mode);
-			let step = special(d, s, kind, next);
-			d.drop_translations();
-			step
+			special(d, s, kind, next)
 		}
 	}
 }
@@ -674,7 +689,9 @@ fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) -> Step {
 	match kind {
 		Special::Syscall => {
 			d.stats.syscalls += 1;
-			return match syscall(d, s, next) {
+			let outcome = syscall(d, s, next);
+			d.drop_translations();
+			return match outcome {
 				Outcome::Return(ret) => returned(d, s, ret, next),
 				Outcome::Jump(rip) => d.go(s, rip),
 				Outcome::Block(blocked) => Step::Unlocked(blocked),
@@ -798,8 +815,8 @@ fn client(d: &mut Dbt, s: &mut State, next: u64) {
 		0x5357_0003 => s.gpr[reg::RDX] = 1,
 		0x5357_0004 => d.allocator_reaches = Some(d.heap.contains(args[1])),
 		x if x == CT + 1 => {
-			d.drain_all(s);
-			d.sim.zero();
+			d.drain(s);
+			d.zero();
 			d.threaded = false;
 		}
 		x if x == CT + 3 || x == CT => {
@@ -814,15 +831,15 @@ fn client(d: &mut Dbt, s: &mut State, next: u64) {
 			d.dump(s, &name);
 		}
 		x if x == CT + 4 => {
-			d.drain_all(s);
+			d.drain(s);
 			d.heap.start();
-			d.sim.unwind();
+			d.unwind();
 			d.mode = 1;
 		}
 		x if x == CT + 5 => {
-			d.drain_all(s);
+			d.drain(s);
 			d.heap.stop();
-			d.sim.unwind();
+			d.unwind();
 			d.mode = 0;
 		}
 		_ => {}
@@ -1296,6 +1313,12 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				args[8..].iter().all(|&arg| arg == 0),
 				"unsupported clone3 set_tid or cgroup"
 			);
+			// glibc probes CLONE_CLEAR_SIGHAND with clone3 and resets dispositions
+			// itself on kernels that return EINVAL for the unsupported flag.
+			const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
+			if args[0] & CLONE_CLEAR_SIGHAND != 0 {
+				return Outcome::Return(-(libc::EINVAL as i64));
+			}
 			let stack = if args[5] == 0 { 0 } else { args[5] + args[6] };
 			clone(
 				d,
@@ -1356,7 +1379,13 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		}
 		libc::SYS_ioctl => match a[1] {
 			// No guest descriptor is a terminal, whatever the runner's are.
-			request if (request >> 8) & 0xff == u64::from(b'T') => -(libc::ENOTTY as i64),
+			libc::TCGETS
+			| libc::TCGETS2
+			| libc::TCGETA
+			| libc::TIOCGWINSZ
+			| libc::TIOCGPGRP
+			| libc::TIOCSCTTY
+			| libc::TIOCSPGRP => -(libc::ENOTTY as i64),
 			_ => panic!("unsupported ioctl request {:#x}", a[1]),
 		},
 		libc::SYS_set_robust_list => 0,
@@ -1696,3 +1725,6 @@ fn brk(d: &mut Dbt, want: u64) -> i64 {
 	m.brk = want;
 	want as i64
 }
+
+#[cfg(test)]
+mod test;

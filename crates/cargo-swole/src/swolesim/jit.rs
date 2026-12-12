@@ -457,14 +457,10 @@ impl Jit {
 		Some(*point)
 	}
 
-	/// In a forked child, whose code cache would otherwise share its parent's file: moves the
-	/// translations so far to a file of its own.
-	pub fn unshare(&self) {
-		let used = self
-			.caches
-			.each_ref()
-			.map(|c| (c.start - state::CODE, c.cursor - c.start));
-		super::mem::unshare_code(self.caches[0].writable, &used).unwrap_or_else(|err| panic!("{err}"));
+	/// Start a forked child in a private, empty cache, including its indirect lookups.
+	pub fn unshare(&mut self, base: u64) {
+		super::mem::unshare_code(self.caches[0].writable).unwrap_or_else(|err| panic!("{err}"));
+		self.flush(std::iter::once(base));
 	}
 
 	pub fn link(&mut self, stub: u64, target_code: u64) {

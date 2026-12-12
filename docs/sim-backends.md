@@ -199,8 +199,8 @@ What the prototype leaves out, each failing loud today unless noted.
   through; SwoleSim now hides AVX-512, AVX10, AMX and APX from the guest's CPUID (`POLICY` v2), as
   their masked and tile accesses fail the translator, so code dispatched at runtime counts its
   fallback and `sim` names the hidden features. Code built with them enabled still fails.
-- **`execve`, `fork`, and `--program`.** A forked guest forks the translator, which unshares its
-  code cache, and `vfork` runs as `fork`. `execve` loads the new image in a fresh translator, which
+- **`execve`, `fork`, and `--program`.** A forked guest forks the translator, which starts with
+  an empty private code cache, and `vfork` runs as `fork`. `execve` loads the new image in a fresh translator, which
   writes a report of its own beside the others, so `sim --program` follows every process its shell
   starts. A measured call that execs fails, as do `execveat` and `prctl` options but
   `PR_SET_NAME` and `PR_SET_MM`, which the guest is pinned without the privilege for.

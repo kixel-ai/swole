@@ -132,7 +132,7 @@ fn host_action(signal: i32, handler: usize, flags: i32) {
 
 /// The signals the host ignores, which a new guest starts out ignoring.
 pub fn host_ignored() -> u64 {
-	(1..WAKE)
+	(1..=WAKE)
 		.filter(|&signal| {
 			let mut action = [0u64; 4];
 			// SAFETY: queries the disposition without changing it.
@@ -157,7 +157,6 @@ pub fn action(d: &mut Dbt, signal: u64, new: Option<[u64; 4]>) -> Result<[u64; 4
 	let Ok(signal @ 1..=64) = i32::try_from(signal) else {
 		return einval;
 	};
-	assert_ne!(signal, WAKE, "signal {WAKE} is SwoleSim's own");
 	let old = d.sigactions[signal as usize - 1];
 	if let Some(new) = new {
 		if matches!(signal, libc::SIGKILL | libc::SIGSTOP) {
@@ -175,7 +174,11 @@ fn set(d: &mut Dbt, signal: i32, action: [u64; 4]) {
 		"a guest handler for signal {signal} without a restorer"
 	);
 	d.sigactions[signal as usize - 1] = action;
-	if !FAULTS.contains(&signal) {
+	// glibc queries every disposition before spawning. Keep the guest's default
+	// and ignore actions virtual so the translator can still interrupt host waits.
+	if signal == WAKE {
+		assert!(handler <= 1, "signal {WAKE} is SwoleSim's own");
+	} else if !FAULTS.contains(&signal) {
 		let keep = if signal == libc::SIGCHLD {
 			flags as i32 & (libc::SA_NOCLDSTOP | libc::SA_NOCLDWAIT)
 		} else {
@@ -195,7 +198,7 @@ fn set(d: &mut Dbt, signal: i32, action: [u64; 4]) {
 
 /// Starts ignoring each signal in `ignored`, as a new guest inherits.
 pub fn ignore(d: &mut Dbt, ignored: u64) {
-	for signal in (1..WAKE).filter(|&signal| ignored & bit(signal) != 0) {
+	for signal in (1..=WAKE).filter(|&signal| ignored & bit(signal) != 0) {
 		if !matches!(signal, libc::SIGKILL | libc::SIGSTOP) {
 			set(d, signal, [libc::SIG_IGN as u64, 0, 0, 0]);
 		}
@@ -204,7 +207,7 @@ pub fn ignore(d: &mut Dbt, ignored: u64) {
 
 /// The signals the guest ignores, which an `execve` keeps.
 pub fn ignored(d: &Dbt) -> u64 {
-	(1..WAKE)
+	(1..=WAKE)
 		.filter(|&signal| d.sigactions[signal as usize - 1][0] == libc::SIG_IGN as u64)
 		.fold(0, |mask, signal| mask | bit(signal))
 }
@@ -217,7 +220,7 @@ pub fn send(d: &mut Dbt, s: &mut State, tid: Option<u64>, signal: u64) -> i64 {
 	assert_ne!(signal, WAKE, "signal {WAKE} is SwoleSim's own");
 	let Some(tid) = tid else {
 		if signal != 0 {
-			d.pending |= bit(signal);
+			process(d, s, bit(signal));
 		}
 		return 0;
 	};
@@ -232,33 +235,100 @@ pub fn send(d: &mut Dbt, s: &mut State, tid: Option<u64>, signal: u64) -> i64 {
 	};
 	if signal != 0 {
 		// SAFETY: the thread is parked, as the caller holds the lock.
-		unsafe { (*thread.state).pending |= bit(signal) };
-		// SAFETY: interrupts the host thread if it blocks for its guest thread.
-		unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), thread.host, WAKE) };
+		let target = unsafe { &mut *thread.state };
+		target.pending |= bit(signal);
+		if target.sigmask & bit(signal) == 0 {
+			interrupt(thread.host);
+		}
 	}
 	0
 }
 
+fn interrupt(host: i32) {
+	// SAFETY: this registered host thread stays live while we hold the lock.
+	let result = unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), host, WAKE) };
+	assert_eq!(result, 0, "cannot interrupt guest thread on host tid {host}");
+}
+
+/// Keep process signals pending until delivery. When this thread masks one, another
+/// eligible thread may be asleep in a host wait and never reach a block boundary.
+fn process(d: &mut Dbt, s: &State, signals: u64) {
+	d.pending |= signals;
+	let mut masked = signals & s.sigmask;
+	if masked == 0 {
+		return;
+	}
+	for (&tid, thread) in &d.threads {
+		if tid == s.tid {
+			continue;
+		}
+		// SAFETY: the other thread is parked under the dispatcher lock.
+		let eligible = masked & !unsafe { (*thread.state).sigmask };
+		if eligible != 0 {
+			interrupt(thread.host);
+			masked &= !eligible;
+			if masked == 0 {
+				break;
+			}
+		}
+	}
+}
+
+fn ignores(signal: i32, handler: u64) -> bool {
+	handler == 1 || (handler == 0 && matches!(signal, libc::SIGCHLD | libc::SIGURG | libc::SIGWINCH | libc::SIGCONT))
+}
+
+/// A retired host thread (including the parked process leader) must no longer
+/// catch signals that could leave every surviving thread asleep.
+pub fn retire(d: &mut Dbt, s: &mut State) {
+	let all = u64::MAX;
+	// SAFETY: the kernel reads a single x86-64 signal mask. This host thread will
+	// never run another guest instruction.
+	let ret = unsafe {
+		libc::syscall(
+			libc::SYS_rt_sigprocmask,
+			libc::SIG_BLOCK,
+			&all,
+			std::ptr::null::<u64>(),
+			8,
+		)
+	};
+	assert_eq!(ret, 0);
+	s.sigmask = all;
+	process(d, s, CAUGHT.swap(0, Ordering::SeqCst));
+}
+
+/// Discard ignored signals before choosing which signal interrupts a wait.
+fn ready(d: &mut Dbt, s: &mut State) -> Option<i32> {
+	process(d, s, CAUGHT.swap(0, Ordering::SeqCst));
+	loop {
+		let ready = (s.pending | d.pending) & !s.sigmask;
+		if ready == 0 {
+			return None;
+		}
+		let signal = ready.trailing_zeros() as i32 + 1;
+		if !ignores(signal, d.sigactions[signal as usize - 1][0]) {
+			return Some(signal);
+		}
+		s.pending &= !bit(signal);
+		d.pending &= !bit(signal);
+	}
+}
+
 /// Whether a signal the calling thread would take now restarts a call it interrupted.
-pub fn restarts(d: &mut Dbt, s: &State) -> Option<bool> {
-	d.pending |= CAUGHT.swap(0, Ordering::SeqCst);
-	let ready = (s.pending | d.pending) & !s.sigmask;
-	(ready != 0).then(|| {
-		let signal = ready.trailing_zeros() as usize;
-		d.sigactions[signal][0] > 1 && d.sigactions[signal][1] & libc::SA_RESTART as u64 != 0
-	})
+pub fn restarts(d: &mut Dbt, s: &mut State) -> Option<bool> {
+	let signal = ready(d, s)?;
+	let [handler, flags, ..] = d.sigactions[signal as usize - 1];
+	Some(handler > 1 && flags & libc::SA_RESTART as u64 != 0)
 }
 
 /// Delivers the signals the calling thread takes before it runs the guest at `rip`, as Linux
 /// does on return to user space, returning where the guest continues.
 pub fn deliver(d: &mut Dbt, s: &mut State, rip: u64) -> u64 {
-	d.pending |= CAUGHT.swap(0, Ordering::SeqCst);
-	loop {
-		let ready = (s.pending | d.pending) & !s.sigmask;
-		if ready == 0 {
-			return rip;
-		}
-		let signal = ready.trailing_zeros() as i32 + 1;
+	if s.pending | d.pending | CAUGHT.load(Ordering::Relaxed) == 0 {
+		return rip;
+	}
+	if let Some(signal) = ready(d, s) {
 		let directed = s.pending & bit(signal) != 0;
 		if directed {
 			s.pending &= !bit(signal);
@@ -270,10 +340,9 @@ pub fn deliver(d: &mut Dbt, s: &mut State, rip: u64) -> u64 {
 			pid: d.vpid(),
 			addr: 0,
 		};
-		if let Some(handler) = take(d, s, signal, info, rip, None) {
-			return handler;
-		}
+		return take(d, s, signal, info, rip, None);
 	}
+	rip
 }
 
 /// A fault in translated code, or a trapping instruction: the guest's handler for it, or the
@@ -289,7 +358,7 @@ pub fn fault(d: &mut Dbt, s: &mut State, fault: &Fault) -> u64 {
 		pid: 0,
 		addr: fault.addr,
 	};
-	take(d, s, signal, info, fault.rip, Some(fault)).expect("a guest handler")
+	take(d, s, signal, info, fault.rip, Some(fault))
 }
 
 /// A trapping instruction's fault, as Linux describes it.
@@ -309,21 +378,16 @@ pub fn trap(signal: i32, rip: u64) -> Fault {
 	}
 }
 
-/// Takes `signal` by its disposition: the handler's address, once its frame is built, or none
-/// for a signal ignored.
-fn take(d: &mut Dbt, s: &mut State, signal: i32, info: Info, rip: u64, fault: Option<&Fault>) -> Option<u64> {
+/// Takes a non-ignored signal through its handler or default action.
+fn take(d: &mut Dbt, s: &mut State, signal: i32, info: Info, rip: u64, fault: Option<&Fault>) -> u64 {
 	let action = d.sigactions[signal as usize - 1];
-	match action[0] {
-		1 => None,
-		0 => match signal {
-			libc::SIGCHLD | libc::SIGURG | libc::SIGWINCH | libc::SIGCONT => None,
-			libc::SIGSTOP | libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU => {
-				panic!("unsupported guest stop by signal {signal}")
-			}
-			_ => die(d, s, signal, rip, None),
-		},
-		_ => Some(frame(d, s, signal, info, rip, fault, action)),
+	if action[0] == 0 {
+		if matches!(signal, libc::SIGSTOP | libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU) {
+			panic!("unsupported guest stop by signal {signal}")
+		}
+		die(d, s, signal, rip, None)
 	}
+	frame(d, s, signal, info, rip, fault, action)
 }
 
 /// Ends the process by `signal`, as its default action does natively.
@@ -332,7 +396,7 @@ fn die(d: &mut Dbt, s: &mut State, signal: i32, rip: u64, addr: Option<u64>) -> 
 	eprintln!("swole: SwoleSim's guest died of signal {signal} at {rip:#x}{addr}");
 	// What it measured before still counts, as Callgrind's dumps outlive a process a program
 	// kills.
-	d.drain_all(s);
+	d.drain(s);
 	d.report();
 	// SAFETY: restores the default action, which ends this process, and raises it unblocked.
 	unsafe {
@@ -374,6 +438,7 @@ fn frame(
 	fault: Option<&Fault>,
 	[handler, flags, restorer, mask]: [u64; 4],
 ) -> u64 {
+	d.park(s);
 	let sp = s.gpr[reg::RSP];
 	let on = on_altstack(s, sp);
 	let switch = flags & libc::SA_ONSTACK as u64 != 0 && s.altstack[1] & libc::SS_DISABLE as u64 == 0 && !on;
@@ -472,6 +537,8 @@ fn frame(
 
 /// `rt_sigreturn`: the guest state its frame holds, returning where it resumes.
 pub fn sigreturn(d: &mut Dbt, s: &mut State) -> u64 {
+	d.drain(s);
+	d.unpark(s);
 	let uc = s.gpr[reg::RSP];
 	assert!(
 		d.mem.covers(uc, uc + UC_SIZE),
@@ -548,13 +615,69 @@ pub fn altstack(d: &Dbt, s: &mut State, new: u64, old: u64) -> i64 {
 	0
 }
 
-/// Notes a signal the host caught for the guest, which the next block boundary delivers.
-extern "C" fn caught(signal: i32, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
-	CAUGHT.fetch_or(bit(signal), Ordering::SeqCst);
+/// Snapshot before checking pending signals under the lock. A wake on any thread
+/// since this snapshot is reason to check again before sleeping.
+static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
+
+pub fn epoch() -> u64 {
+	INTERRUPTS.load(Ordering::SeqCst)
 }
 
-/// Only interrupts what its thread blocked in.
-extern "C" fn wake(_: i32, _: *mut libc::siginfo_t, _: *mut libc::c_void) {}
+// Linux x86-64 syscall ABI. Between the last check and entry into the kernel,
+// the signal handler redirects the interrupted PC to the EINTR return. After
+// entry the kernel supplies EINTR or a completed result, which must stand.
+std::arch::global_asm!(
+	".globl swolesim_wait, swolesim_checked, swolesim_entered, swolesim_interrupted",
+	"swolesim_wait:",
+	"mov rax, rdi",
+	"mov r11, rdx",
+	"mov rdi, [rsi]",
+	"mov rdx, [rsi + 16]",
+	"mov r10, [rsi + 24]",
+	"mov r8, [rsi + 32]",
+	"mov r9, [rsi + 40]",
+	"mov rsi, [rsi + 8]",
+	"cmp r11, [rip + {interrupts}]",
+	"swolesim_checked:",
+	"jne swolesim_interrupted",
+	"syscall",
+	"swolesim_entered:",
+	"ret",
+	"swolesim_interrupted:",
+	"mov rax, -{eintr}",
+	"ret",
+	interrupts = sym INTERRUPTS,
+	eintr = const libc::EINTR,
+);
+
+unsafe extern "C" {
+	fn swolesim_wait(nr: i64, args: *const u64, before: u64) -> i64;
+	static swolesim_checked: u8;
+	static swolesim_entered: u8;
+	static swolesim_interrupted: u8;
+}
+
+/// Run the checked host wait, returning a negative errno on failure.
+pub fn wait(nr: i64, args: &[u64; 6], before: u64) -> i64 {
+	// SAFETY: the six arguments are live throughout the syscall the dispatcher selected.
+	unsafe { swolesim_wait(nr, args.as_ptr(), before) }
+}
+
+/// Notes a signal the host caught for the guest, which the next block boundary delivers.
+extern "C" fn caught(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+	CAUGHT.fetch_or(bit(signal), Ordering::SeqCst);
+	wake(signal, info, context);
+}
+
+extern "C" fn wake(_: i32, _: *mut libc::siginfo_t, context: *mut libc::c_void) {
+	INTERRUPTS.fetch_add(1, Ordering::SeqCst);
+	// SAFETY: SA_SIGINFO supplies the interrupted thread's writable kernel context.
+	let pc = unsafe { &mut (*context.cast::<libc::ucontext_t>()).uc_mcontext.gregs[libc::REG_RIP as usize] };
+	let window = (&raw const swolesim_checked).addr()..(&raw const swolesim_entered).addr();
+	if window.contains(&(*pc as usize)) {
+		*pc = (&raw const swolesim_interrupted).addr() as i64;
+	}
+}
 
 /// A fault: in translated code, the guest's, which resumes in the dispatcher with the guest's
 /// registers as they were before the faulting instruction; elsewhere, the translator's own, which
@@ -599,3 +722,6 @@ extern "C" fn faulted(signal: i32, info: *mut libc::siginfo_t, context: *mut lib
 	s.exit = jit::FAULT as u64;
 	g[libc::REG_RIP as usize] = state::swolesim_fault as *const () as i64;
 }
+
+#[cfg(test)]
+mod test;

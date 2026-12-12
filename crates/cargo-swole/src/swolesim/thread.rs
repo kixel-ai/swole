@@ -71,9 +71,20 @@ pub struct Thread {
 	pub host: i32,
 	/// Where its id is cleared and woken when it ends, as `CLONE_CHILD_CLEARTID` asks.
 	pub clear_tid: u64,
+	/// Interrupted calls, innermost last, plus this thread's current calls while parked.
+	pub saved: Vec<Calls>,
+}
+
+#[derive(Default)]
+pub struct Calls {
+	pub shadow: super::sim::Shadow,
 	pub heap: Option<super::heap::Pending>,
 	pub lookup: Option<super::observe::Lookup>,
 }
+
+// SAFETY: only the lock holder accesses the state. Its host thread keeps the scratch
+// mapped from registration until the dispatcher removes it.
+unsafe impl Send for Thread {}
 
 impl Thread {
 	pub fn new(state: *mut State, clear_tid: u64) -> Self {
@@ -82,8 +93,7 @@ impl Thread {
 			// SAFETY: gettid has no preconditions.
 			host: unsafe { libc::gettid() },
 			clear_tid,
-			heap: None,
-			lookup: None,
+			saved: Vec::new(),
 		}
 	}
 }
@@ -160,6 +170,18 @@ pub fn spawn(d: &mut Dbt, s: &State, clone: &Clone, next: u64) -> i64 {
 			0
 		},
 	};
+	// The parent still owns the lock. Publish the child's scratch before clone returns,
+	// so it can receive signals and counts as live even if the parent exits immediately.
+	let (ready, registered) = std::sync::mpsc::sync_channel(0);
+	if std::thread::Builder::new()
+		.name(format!("guest-{tid}"))
+		.stack_size(8 << 20)
+		.spawn(move || run(start, ready))
+		.is_err()
+	{
+		return -(libc::EAGAIN as i64);
+	}
+	d.threads.insert(tid, registered.recv().expect("guest thread setup"));
 	for (set, at) in [
 		(flag(libc::CLONE_PARENT_SETTID), clone.parent_tid),
 		(flag(libc::CLONE_CHILD_SETTID), clone.child_tid),
@@ -170,17 +192,10 @@ pub fn spawn(d: &mut Dbt, s: &State, clone: &Clone, next: u64) -> i64 {
 			unsafe { (at as *mut u32).write_unaligned(tid as u32) };
 		}
 	}
-	match std::thread::Builder::new()
-		.name(format!("guest-{tid}"))
-		.stack_size(8 << 20)
-		.spawn(move || run(start))
-	{
-		Ok(_) => tid as i64,
-		Err(_) => -(libc::EAGAIN as i64),
-	}
+	tid as i64
 }
 
-fn run(start: Start) {
+fn run(start: Start, ready: std::sync::mpsc::SyncSender<Thread>) {
 	let scratch = state::install().unwrap_or_else(|err| panic!("{err}"));
 	let _altstack = super::signal::host_thread();
 	// SAFETY: this thread's scratch, installed above, starts zeroed.
@@ -201,11 +216,15 @@ fn run(start: Start) {
 			start.xsave.len(),
 		)
 	};
+	Dbt::reset_trace(s);
+	ready
+		.send(Thread::new(s, start.clear_tid))
+		.expect("parent waiting for guest thread");
 	acquire();
 	// SAFETY: the lock is held, so no other thread uses the dispatcher.
 	let d = unsafe { &mut *start.dbt };
-	d.threads.insert(start.tid, Thread::new(s, start.clear_tid));
-	Dbt::reset_trace(s);
+	// SAFETY: the parent has finished registering this scratch and released the lock.
+	let s = unsafe { &mut *state::state() };
 	d.unpark(s);
 	d.go(s, start.rip);
 	// SAFETY: the guest's context and the code cache are live; the dispatcher releases the lock

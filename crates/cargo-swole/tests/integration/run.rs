@@ -44,6 +44,29 @@ fn fixture() {
 		std::env::var_os("SWOLE_TIME").is_none(),
 		"the program inherited SWOLE_TIME"
 	);
+	match list.as_str() {
+		"exit-main" => {
+			std::thread::spawn(|| {
+				request(START_INSTRUMENTATION, 0);
+				std::hint::black_box(42);
+				request(STOP_INSTRUMENTATION, 0);
+				request(DUMP_STATS_AT, c"worker".as_ptr() as u64);
+			});
+			// SAFETY: end only this thread, as pthread_exit does after cleanup.
+			unsafe { libc::syscall(libc::SYS_exit, 0) };
+			unreachable!();
+		}
+		"spawn-command" => {
+			assert!(Command::new("true").status().unwrap().success());
+			return;
+		}
+		"nonblocking" => {
+			// SAFETY: FIONBIO reads one int.
+			unsafe { libc::ioctl(1, libc::FIONBIO, &1) };
+			return;
+		}
+		_ => {}
+	}
 	for bench in list.split(',').filter(|bench| !bench.is_empty()) {
 		let (name, iterations) = bench.split_once('=').expect("name=iterations");
 		let mut iterations: u64 = iterations.parse().expect("a count");
@@ -5430,6 +5453,43 @@ fn swolesim_counts_other_threads_and_labels_them() {
 		let spins = if name == "spawned[10000]" { 10_000.0 } else { 100_000.0 };
 		assert!(count > 4.0 * spins, "{name}: {count}");
 	}
+}
+
+#[test]
+fn swolesim_keeps_a_new_thread_alive_when_main_exits() {
+	let dir = scratch("swolesim-main-exit");
+	let out = command(&dir, "exit-main", "", &["--no-cache"])
+		.env("SWOLE_SIM_BACKEND", "swolesim")
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn swolesim_follows_posix_spawn() {
+	let dir = scratch("swolesim-spawn");
+	let program = format!("{} && {}", program("spawn-command", ""), program("done=1", ""));
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["sim", "--no-cache", "--program", &program])
+		.current_dir(&dir)
+		.env("SWOLE_SIM_BACKEND", "swolesim")
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn swolesim_refuses_nonterminal_ioctls() {
+	let dir = scratch("swolesim-nonblocking");
+	let out = command(&dir, "nonblocking", "", &["--no-cache"])
+		.env("SWOLE_SIM_BACKEND", "swolesim")
+		.output()
+		.unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(
+		!out.status.success() && err.contains("unsupported ioctl request 0x5421"),
+		"{err}"
+	);
 }
 
 /// A program's shell forks and execs `env`, which execs one process, then execs a shell in its

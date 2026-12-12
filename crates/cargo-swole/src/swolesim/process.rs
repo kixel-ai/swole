@@ -70,7 +70,7 @@ fn errno() -> i64 {
 pub fn fork(d: &mut Dbt, s: &mut State, stack: u64, child_tid: Option<u64>) -> i64 {
 	// As swole's preload names a process start: no reuse replays one.
 	d.observe.started("fork");
-	d.drain_all(s);
+	d.drain(s);
 	// SAFETY: forks in the dispatcher; the child continues on this thread alone.
 	let pid = unsafe { libc::fork() };
 	if pid != 0 {
@@ -95,7 +95,6 @@ pub fn fork(d: &mut Dbt, s: &mut State, stack: u64, child_tid: Option<u64>) -> i
 	s.pending = 0;
 	signal::forked();
 	d.forked();
-	d.jit.unshare();
 	if let Some(at) = child_tid {
 		assert!(d.mem.covers(at, at + 4), "thread id pointer outside guest memory");
 		// SAFETY: the guest's four-byte id, in the child's copy of its memory.
@@ -197,7 +196,7 @@ pub fn execve(d: &mut Dbt, s: &mut State, a: [u64; 6]) -> i64 {
 	for script in &scripts {
 		d.observe.library(script, script);
 	}
-	d.drain_all(s);
+	d.drain(s);
 	d.report();
 	let launch = Launch {
 		image: d.launch.image + 1,

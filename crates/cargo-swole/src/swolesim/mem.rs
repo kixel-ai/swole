@@ -168,18 +168,11 @@ pub fn map_new(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: u64) ->
 	Ok(())
 }
 
-/// A fresh file for the code cache, mapped at CODE executable and at `write` writable in place of
-/// the old file's views, holding `used`'s (offset, length) ranges of the old.
-pub fn unshare_code(write: u64, used: &[(u64, u64)]) -> Result<(), String> {
+/// Replace both views of the parent's shared cache without reading any more bytes
+/// from it. The parent may already be patching links to new translations.
+pub fn unshare_code(write: u64) -> Result<(), String> {
 	use std::os::fd::AsRawFd;
-	use std::os::unix::fs::FileExt as _;
 	let file = code_file()?;
-	for &(offset, len) in used {
-		// SAFETY: the executable view covers the cache, readable.
-		let bytes = unsafe { std::slice::from_raw_parts((CODE + offset) as *const u8, len as usize) };
-		file.write_all_at(bytes, offset)
-			.map_err(|e| format!("cannot copy the translator code cache: {e}"))?;
-	}
 	for (at, prot) in [
 		(write, libc::PROT_READ | libc::PROT_WRITE),
 		(CODE, libc::PROT_READ | libc::PROT_EXEC),

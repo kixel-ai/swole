@@ -1,0 +1,169 @@
+use super::*;
+use crate::swolesim::sim::{D1MR, IR};
+
+fn dbt(code: &mut [u8]) -> Dbt {
+	Dbt::new(
+		Cpuid::new(),
+		process::Launch::new(None, None, String::new(), false),
+		code.as_mut_ptr() as u64,
+	)
+}
+
+fn scratch(d: &mut Dbt, memory: &mut [u8], tid: u64) -> *mut State {
+	// SAFETY: page-aligned zero-filled translator scratch, held for the duration of the test.
+	let s = unsafe { &mut *memory.as_mut_ptr().cast::<State>() };
+	s.tid = tid;
+	Dbt::reset_trace(s);
+	d.threads.insert(tid, Thread::new(s, 0));
+	s
+}
+
+fn trace(s: &mut State, entries: &[u64]) {
+	// SAFETY: the small fixture trace fits in the thread's scratch.
+	unsafe { std::ptr::copy_nonoverlapping(entries.as_ptr(), s.trace_ptr as *mut u64, entries.len()) };
+	s.trace_ptr += entries.len() as u64 * 8;
+}
+
+#[test]
+fn handoff_orders_cache_accesses_and_keeps_each_call_on_its_thread() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let mut buffers = [(); 2].map(|_| memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap());
+	let a = scratch(&mut d, &mut buffers[0], 1);
+	let b = scratch(&mut d, &mut buffers[1], 2);
+	// SAFETY: disjoint scratch mappings owned by this test.
+	let (a, b) = unsafe { (&mut *a, &mut *b) };
+	d.mode = 1;
+	// call, load, return, resume, and the other thread's load.
+	let blocks: [&[u8]; 5] = [
+		&[0xe8, 0, 0, 0, 0],
+		&[0x8b, 7, 0x0f, 5],
+		&[0xc3],
+		&[0x0f, 5],
+		&[0x8b, 6, 0x0f, 5],
+	];
+	let ids = blocks.map(|bytes| {
+		let rip = bytes.as_ptr() as u64;
+		d.mem
+			.insert(rip, rip + bytes.len() as u64, libc::PROT_READ | libc::PROT_EXEC, None);
+		d.code_for(rip, 1);
+		u64::from(d.jit.infos.last().unwrap().first_event)
+	});
+	let [call, load, ret, resume, worker] = ids;
+	d.unpark(a);
+	trace(a, &[call, 0x8000, 0x8000, load, 0x1000]);
+	d.park(a);
+	d.unpark(b);
+	trace(b, &[worker, 0x1000]);
+	d.drain(b);
+	assert_eq!(d.sim.costs[4].0[D1MR], 0, "the first thread warmed the line");
+	assert_eq!(d.sim.stack(), [4]);
+	d.park(b);
+	d.unpark(a);
+	assert_eq!(d.sim.stack(), [1, 0]);
+	// A signal interrupts the same call. The handler runs on its own call chain,
+	// and sigreturn restores the interrupted chain even after a stack switch.
+	let mut alt = [0u64; 1024];
+	let base = alt.as_mut_ptr() as u64;
+	let size = std::mem::size_of_val(&alt) as u64;
+	d.mem
+		.insert(base, base + size, libc::PROT_READ | libc::PROT_WRITE, None);
+	a.altstack = [base, 0, size];
+	a.gpr[reg::RSP] = 0x8000;
+	a.pending = signal::bit(libc::SIGUSR1);
+	d.sigactions[libc::SIGUSR1 as usize - 1] = [0x4000, libc::SA_ONSTACK as u64, 0x5000, 0];
+	assert_eq!(signal::deliver(&mut d, a, 0x3000), 0x4000);
+	assert!(d.sim.stack().is_empty());
+	trace(a, &[worker, 0x1000]);
+	a.gpr[reg::RSP] += 8;
+	assert_eq!(signal::sigreturn(&mut d, a), 0x3000);
+	assert_eq!(d.sim.stack(), [1, 0]);
+	trace(a, &[ret, 0x8000, 0x8008, resume]);
+	d.drain(a);
+	assert_eq!(d.sim.calls[&1].costs.0[IR], 3, "only the load, syscall and return");
+}
+
+#[test]
+fn executable_invalidation_precedes_resume() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	// SAFETY: this test owns its thread's scratch.
+	let s = unsafe { &mut *scratch(&mut d, &mut memory, 1) };
+	let bytes = [0x0fu8, 5];
+	let rip = bytes.as_ptr() as u64;
+	d.mem.insert(rip, rip + 2, libc::PROT_READ | libc::PROT_EXEC, None);
+	d.code_for(rip, 0);
+	d.mem.dropped_code.push(0x1000..0x2000);
+	s.gpr[reg::RAX] = libc::SYS_getpid as u64;
+	s.exit = d.jit.exits.len() as u64;
+	d.jit.exits.push(Exit::Special {
+		kind: Special::Syscall,
+		next: rip,
+		mode: 0,
+	});
+	assert!(matches!(exit(&mut d, s), Step::Resume));
+	assert_eq!(d.jit.blocks[0].get(&rip), Some(&s.next));
+}
+
+#[test]
+fn ignored_signals_do_not_interrupt_a_wait() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	// SAFETY: zero is a valid initial guest state, no scratch access is needed.
+	let mut s: State = unsafe { std::mem::zeroed() };
+	s.pending = signal::bit(libc::SIGWINCH);
+	assert_eq!(signal::restarts(&mut d, &mut s), None);
+	d.sigactions[libc::SIGUSR1 as usize - 1][0] = 1;
+	s.pending = signal::bit(libc::SIGUSR1);
+	assert_eq!(signal::restarts(&mut d, &mut s), None);
+}
+
+#[test]
+fn fork_detaches_translations_and_registers_the_surviving_host_thread() {
+	let mut code = mem::code().unwrap();
+	let mut d = dbt(&mut code);
+	let mut memory = memmap2::MmapMut::map_anon(state::REGION_SIZE as usize).unwrap();
+	let pid = d.vpid();
+	// SAFETY: this test owns its thread's scratch.
+	let s = unsafe { &mut *scratch(&mut d, &mut memory, pid) };
+	d.threads.get_mut(&pid).unwrap().host = -1;
+	d.jit.blocks[0].insert(0x2000, state::CODE);
+	let tag = (s.base() + state::ibl_tags(0)) as *mut u64;
+	// SAFETY: this is the first tag in the table.
+	unsafe { tag.write(123) };
+	d.forked();
+	// SAFETY: only this test owns the fixed RX mapping from mem::code.
+	unsafe { libc::munmap(state::CODE as *mut _, state::CODE_SIZE as usize) };
+	assert_eq!(d.threads[&pid].host, pid as i32);
+	assert!(d.jit.blocks[0].is_empty());
+	// SAFETY: the tag is still mapped.
+	assert_eq!(unsafe { tag.read() }, 0);
+}
+
+#[test]
+fn process_signal_wakes_an_unmasked_peer() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	// SAFETY: zero is a valid initial guest state. Neither thread runs guest code.
+	let [mut sender, mut peer]: [State; 2] = unsafe { std::mem::zeroed() };
+	sender.tid = 1;
+	sender.sigmask = signal::bit(libc::SIGUSR1);
+	peer.tid = 2;
+	d.threads.insert(2, Thread::new(&mut peer, 0));
+	// SAFETY: block the translator's wake on this test thread alone and consume it
+	// synchronously before restoring the original mask.
+	let received = unsafe {
+		let mut set = std::mem::zeroed();
+		let mut old = std::mem::zeroed();
+		libc::sigemptyset(&mut set);
+		libc::sigaddset(&mut set, signal::WAKE);
+		assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old), 0);
+		signal::send(&mut d, &mut sender, None, libc::SIGUSR1 as u64);
+		let received = libc::sigtimedwait(&set, std::ptr::null_mut(), &libc::timespec { tv_sec: 0, tv_nsec: 0 });
+		libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+		received
+	};
+	assert_eq!(received, signal::WAKE);
+	assert_eq!(signal::restarts(&mut d, &mut peer), Some(false));
+}

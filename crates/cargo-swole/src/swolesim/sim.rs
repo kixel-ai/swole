@@ -120,6 +120,30 @@ pub struct Call {
 	pub costs: Costs,
 }
 
+/// One uninterrupted call chain. Only work on this chain contributes to its inclusive costs.
+#[derive(Default)]
+pub struct Shadow {
+	/// Everything counted since the last zero, which a call's inclusive cost is the growth of.
+	total: Costs,
+	/// The shadow call stack of calls made since instrumentation started.
+	frames: Vec<Frame>,
+	/// How many frames of each function are on it, so only a recursion's outer call counts.
+	running: Vec<u32>,
+	/// The last block that belongs to a function, whose exit the next block follows.
+	prev: Option<u32>,
+	/// The guest's stack pointer at the last call, return, or indirect jump.
+	rsp: u64,
+}
+
+impl Shadow {
+	pub fn zero(&mut self) {
+		self.total = Costs::default();
+		for frame in &mut self.frames {
+			frame.enter = Costs::default();
+		}
+	}
+}
+
 pub struct Sim {
 	i1: Cache,
 	d1: Cache,
@@ -132,16 +156,7 @@ pub struct Sim {
 	pub events: u64,
 	/// Each instrumented block's function, which the dispatcher names as it translates it.
 	pub places: Vec<Place>,
-	/// Everything counted since the last zero, which a call's inclusive cost is the growth of.
-	total: Costs,
-	/// The shadow call stack of calls made since instrumentation started.
-	frames: Vec<Frame>,
-	/// How many frames of each function are on it, so only a recursion's outer call counts.
-	running: Vec<u32>,
-	/// The last block that belongs to a function, whose exit the next block follows.
-	prev: Option<u32>,
-	/// The guest's stack pointer at the last call, return, or indirect jump.
-	rsp: u64,
+	pub shadow: Shadow,
 	/// Each completed call's caller in the high 32 bits and callee in the low, with what its
 	/// calls cost.
 	pub calls: HashMap<u64, Call, BuildHasherDefault<Mix>>,
@@ -168,11 +183,7 @@ impl Sim {
 			btb: vec![0; 512],
 			events: 0,
 			places: Vec::new(),
-			total: Costs::default(),
-			frames: Vec::new(),
-			running: Vec::new(),
-			prev: None,
-			rsp: 0,
+			shadow: Shadow::default(),
 			calls: HashMap::default(),
 			detail: None,
 		}
@@ -180,37 +191,37 @@ impl Sim {
 
 	/// The functions on the shadow call stack, innermost first: the one running, then each caller.
 	pub fn stack(&self) -> Vec<u32> {
-		let current = self.prev.map(|b| self.places[b as usize].function);
+		let current = self.shadow.prev.map(|b| self.places[b as usize].function);
 		current
 			.into_iter()
-			.chain(self.frames.iter().rev().map(|frame| frame.caller))
+			.chain(self.shadow.frames.iter().rev().map(|frame| frame.caller))
 			.collect()
 	}
 
 	/// Forgets the call stack, as instrumentation starts or stops.
 	pub fn unwind(&mut self) {
-		for frame in self.frames.drain(..) {
-			self.running[frame.callee as usize] -= 1;
+		for frame in self.shadow.frames.drain(..) {
+			self.shadow.running[frame.callee as usize] -= 1;
 		}
-		self.prev = None;
+		self.shadow.prev = None;
 	}
 
 	fn push(&mut self, rsp: u64, caller: u32, callee: u32) {
-		if self.running.len() <= callee as usize {
-			self.running.resize(callee as usize + 1, 0);
+		if self.shadow.running.len() <= callee as usize {
+			self.shadow.running.resize(callee as usize + 1, 0);
 		}
-		self.running[callee as usize] += 1;
-		self.frames.push(Frame {
+		self.shadow.running[callee as usize] += 1;
+		self.shadow.frames.push(Frame {
 			rsp,
 			caller,
 			callee,
-			enter: self.total,
+			enter: self.shadow.total,
 		});
 	}
 
 	fn pop(&mut self) {
-		let frame = self.frames.pop().expect("a frame to pop");
-		let running = &mut self.running[frame.callee as usize];
+		let frame = self.shadow.frames.pop().expect("a frame to pop");
+		let running = &mut self.shadow.running[frame.callee as usize];
 		*running -= 1;
 		// A call of a function already running further up counts in the outer call's cost.
 		if *running == 0 {
@@ -220,7 +231,7 @@ impl Sim {
 				.or_default();
 			call.count += 1;
 			for i in 0..13 {
-				call.costs.0[i] += self.total.0[i] - frame.enter.0[i];
+				call.costs.0[i] += self.shadow.total.0[i] - frame.enter.0[i];
 			}
 		}
 	}
@@ -234,12 +245,17 @@ impl Sim {
 		if place.skip {
 			return;
 		}
-		if let Some(prev) = self.prev {
+		if let Some(prev) = self.shadow.prev {
 			let from = self.places[prev as usize].function;
 			match infos[prev as usize].flow {
-				Flow::Call => self.push(self.rsp, from, place.function),
+				Flow::Call => self.push(self.shadow.rsp, from, place.function),
 				Flow::Return | Flow::IndirectJump => {
-					while self.frames.last().is_some_and(|frame| frame.rsp < self.rsp) {
+					while self
+						.shadow
+						.frames
+						.last()
+						.is_some_and(|frame| frame.rsp < self.shadow.rsp)
+					{
 						self.pop();
 					}
 				}
@@ -250,18 +266,18 @@ impl Sim {
 			if tail
 				&& place.entry
 				&& place.function != from
-				&& let Some(&Frame { rsp, .. }) = self.frames.last()
+				&& let Some(&Frame { rsp, .. }) = self.shadow.frames.last()
 			{
 				self.push(rsp, from, place.function);
 			}
 		}
-		self.prev = Some(b);
+		self.shadow.prev = Some(b);
 	}
 
 	#[inline(never)]
 	fn mispredict(&mut self, block: usize, event: u32, which: usize) {
 		self.costs[block].0[which] += 1;
-		self.total.0[which] += 1;
+		self.shadow.total.0[which] += 1;
 		if let Some(detail) = &mut self.detail {
 			detail.events.entry(event).or_default()[0] += 1;
 		}
@@ -295,7 +311,7 @@ impl Sim {
 			}
 		}
 		let (l1_at, ll_at) = if write { (D1MW, DLMW) } else { (D1MR, DLMR) };
-		for c in [&mut self.costs[block].0, &mut self.total.0] {
+		for c in [&mut self.costs[block].0, &mut self.shadow.total.0] {
 			c[l1_at] += l1 as u64;
 			c[ll_at] += ll as u64;
 		}
@@ -321,7 +337,7 @@ impl Sim {
 			let b = block.block as usize;
 			let info = &infos[b];
 			self.enter(b as u32, infos);
-			let t = &mut self.total.0;
+			let t = &mut self.shadow.total.0;
 			t[IR] += info.instrs as u64;
 			t[DR] += info.reads as u64;
 			t[DW] += info.writes as u64;
@@ -335,8 +351,8 @@ impl Sim {
 					let ll = self.ll.miss(line);
 					c[I1MR] += 1;
 					c[ILMR] += ll as u64;
-					self.total.0[I1MR] += 1;
-					self.total.0[ILMR] += ll as u64;
+					self.shadow.total.0[I1MR] += 1;
+					self.shadow.total.0[ILMR] += ll as u64;
 					if let Some(detail) = &mut self.detail {
 						let d = detail.lines.entry((b as u32, n as u16)).or_default();
 						d[0] += 1;
@@ -373,7 +389,7 @@ impl Sim {
 							self.mispredict(b, e as u32, BCM);
 						}
 					}
-					kind::STACK => self.rsp = v,
+					kind::STACK => self.shadow.rsp = v,
 					kind::INDIRECT => {
 						let slot = &mut self.btb[(info.last as usize >> 2) & 511];
 						let missed = *slot != v;
@@ -411,10 +427,7 @@ impl Sim {
 		for c in &mut self.costs {
 			*c = Costs::default();
 		}
-		self.total = Costs::default();
-		for frame in &mut self.frames {
-			frame.enter = Costs::default();
-		}
+		self.shadow.zero();
 		self.calls.clear();
 		if let Some(detail) = &mut self.detail {
 			*detail = Detail::default();

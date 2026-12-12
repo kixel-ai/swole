@@ -180,6 +180,7 @@ struct Request {
 }
 
 #[derive(Deserialize, Serialize)]
+#[cfg_attr(test, derive(Default))]
 struct Report {
 	dumps: Vec<Dump>,
 	trace: String,
@@ -199,6 +200,7 @@ type Name = (String, String);
 type Instr = (u64, String, u64, [u64; 13]);
 
 #[derive(Deserialize, Serialize)]
+#[cfg_attr(test, derive(Default))]
 struct Dump {
 	name: String,
 	costs: [u64; 13],
@@ -433,6 +435,17 @@ fn reports(dir: &Path) -> Result<Vec<Report>, String> {
 		.collect()
 }
 
+/// Only measuring images share the job's fingerprint. A wrapper can use another libc.
+fn measured_libc(images: &[Report]) -> Result<Option<String>, String> {
+	let measured = images
+		.iter()
+		.filter_map(|image| Some((image.dumps.first()?.name.as_str(), Some(image.libc.as_str()))));
+	crate::fingerprint::require_single_libc(measured, true)?
+		.as_deref()
+		.map(crate::fingerprint::validate_libc_record)
+		.transpose()
+}
+
 /// Run the guest for one job, following every process it starts, and parse the single-pass
 /// result each image wrote.
 pub(crate) fn count(job: &crate::Job, dir: &Path, cpu: usize, policy: &str) -> crate::Measured {
@@ -473,10 +486,9 @@ pub(crate) fn measure(
 		window: true,
 		..Default::default()
 	};
-	let mut libcs = BTreeSet::new();
+	let libc = measured_libc(&images).map_err(|e| format!("{label}: {e}"))?;
 	let mut measured = Vec::new();
 	let processes = images.len();
-	let mut measuring = 0;
 	for image in images {
 		let Report {
 			dumps,
@@ -487,7 +499,7 @@ pub(crate) fn measure(
 			metadata,
 			cache_partial,
 			allocator_reaches,
-			libc,
+			libc: _,
 		} = image;
 		let mut one = crate::inputs::Trace {
 			processes: 1,
@@ -515,9 +527,6 @@ pub(crate) fn measure(
 		if dumps.is_empty() {
 			one.first.clear();
 			one.window = true;
-		} else {
-			measuring += 1;
-			libcs.insert(libc);
 		}
 		inputs.extend(&one);
 		for dump in dumps {
@@ -591,7 +600,7 @@ pub(crate) fn measure(
 					name: dump.name,
 					count: costs.ir(),
 					threaded: dump.threaded,
-					libc: None,
+					libc: libc.clone(),
 					details,
 					allocs,
 					heap_input_error: None,
@@ -622,16 +631,10 @@ pub(crate) fn measure(
 	if let Some(name) = recorded.keys().next() {
 		return Err(format!("{label} recorded counts for unmeasured {name}"));
 	}
-	let libc = match libcs.into_iter().collect::<Vec<_>>().as_slice() {
-		[libc] => crate::fingerprint::validate_libc_record(libc)?,
-		libcs => return Err(format!("{label} measured processes with different libcs: {libcs:?}")),
-	};
 	inputs.processes = processes;
-	inputs.window &= measuring > 0;
 	inputs.metadata.insert(layout);
 	inputs.linked_library_path(launch.library_path_read().as_ref());
 	for (found, ..) in &mut measured {
-		found.libc = Some(libc.clone());
 		found.inputs = inputs.clone();
 	}
 	Ok(measured)
@@ -680,3 +683,6 @@ pub(crate) fn relist(
 		run(command, None, crate::sim_cpu()?, policy, false).map_err(|e| format!("{label}: {e}"))
 	})
 }
+
+#[cfg(test)]
+mod test;
