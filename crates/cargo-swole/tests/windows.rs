@@ -36,9 +36,10 @@ fn times_the_harness_fixture_alone() {
 	assert!(head["time"].is_object(), "{head}");
 	// Hardware counters carry a `:u`/`:uk` ring suffix or an `edge ` prefix.
 	assert!(
-		head.as_object().unwrap().keys().all(|key| {
-			!key.contains(':') && !key.starts_with("edge ") && !key.starts_with("alloc")
-		}),
+		head.as_object()
+			.unwrap()
+			.keys()
+			.all(|key| { !key.contains(':') && !key.starts_with("edge ") && !key.starts_with("alloc") }),
 		"{head}"
 	);
 }
