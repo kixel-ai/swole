@@ -2,8 +2,8 @@
 //!
 //! A benchmark's hooks zero Callgrind's counters and start instrumenting before it, then stop
 //! and dump, naming the dump after the benchmark: a part whose `desc: Trigger:` line is
-//! `Client Request: <name>` and whose `totals:` line holds its cost. CodSpeed's instrument
-//! hooks also dump a `Metadata: ...` part, and Valgrind dumps once more as the program ends.
+//! `Client Request: <name>` and whose `totals:` line holds its cost. Valgrind dumps once more as
+//! the program ends.
 //! Each part also lists the cost of every function that ran, which attribute a change to where it
 //! happened, by names Callgrind writes outright (`--compress-strings=no`): with debuginfo, some
 //! orders it dumps functions in leave an abbreviated name's first mention unnamed. Each part also
@@ -22,11 +22,7 @@ const TERMINATION: &str = "Program termination";
 /// The prefix of a dump a client request asked for.
 const REQUEST: &str = "Client Request: ";
 
-/// The prefix of the dump CodSpeed's hooks write to name their integration, so reserved: a
-/// benchmark cannot be told from it by name.
-const METADATA: &str = "Metadata: ";
-
-/// How Callgrind simulates each count's caches and branches: CodSpeed's geometry, a 32 KiB 8-way
+/// How Callgrind simulates each count's caches and branches: a 32 KiB 8-way
 /// L1 for instructions and one for data and an 8 MiB 16-way last level, all of 64-byte lines,
 /// named outright so Valgrind never sizes them by the host's CPUID, and its branch predictor.
 pub const SIMULATION: [&str; 5] = [
@@ -617,9 +613,6 @@ fn read(text: &str, what: &str, detail: bool) -> Result<Vec<Benchmark>, String> 
 		let Some(name) = trigger.strip_prefix(REQUEST) else {
 			return Err(format!("{what} has a dump by an unknown trigger: {trigger}"));
 		};
-		if name.starts_with(METADATA) {
-			continue;
-		}
 		let Some(events) = part.events else {
 			return Err(format!("{what}: {name} names no events"));
 		};
@@ -697,12 +690,11 @@ mod tests {
 	}
 
 	#[test]
-	fn reads_each_benchmark_and_skips_metadata_and_termination() {
+	fn reads_each_benchmark_and_skips_termination() {
 		let text = profile(&[
-			part(1, "Client Request: Metadata: codspeed-rust 6.0.0", "0"),
-			part(2, "Client Request: benches/varint.rs::encode[1]", "12345 3"),
-			part(3, "Client Request: benches/varint.rs::decode", "6789"),
-			part(4, "Program termination", "0"),
+			part(1, "Client Request: benches/varint.rs::encode[1]", "12345 3"),
+			part(2, "Client Request: benches/varint.rs::decode", "6789"),
+			part(3, "Program termination", "0"),
 		]);
 		assert_eq!(
 			ir(parse(&text, "p").unwrap()),

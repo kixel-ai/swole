@@ -226,7 +226,7 @@ pub fn measuring() -> bool {
 	MEASURING.load(Relaxed)
 }
 
-/// Whether the harness ever had a call measured, which CodSpeed's crates never say.
+/// Whether the harness ever had a call measured, which a program need not say.
 static MEASURED: AtomicBool = AtomicBool::new(false);
 
 /// Marks the reads that follow as made inside a measured call, or no longer; the harness calls it

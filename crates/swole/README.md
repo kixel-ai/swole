@@ -3,7 +3,7 @@
 Benchmarks as plain functions marked `#[bench]`, which [swole](https://github.com/kixel-ai/swole/blob/main/README.md) counts in
 instructions under Valgrind or with the host's perf counters, each alone in its own process, in
 parallel, and times by wall clock, alone or paired with a base commit's, for Kixel Quest's `metrics.json` or a local compare. A
-benchmark written for it needs neither Criterion nor CodSpeed's crates.
+benchmark written for it needs no other benchmarking crate.
 
 Add the harness with `cargo add --dev swole`, add this to `Cargo.toml`, and put the Rust code
 below in `benches/example.rs`. Use a runner and harness from the same release: install the
@@ -175,8 +175,7 @@ after it.
 
 A benchmark is named by its file, relative to the workspace root, then its module path within
 the crate, its function, and its argument, such as `rs/net/benches/varint.rs::encode[300]`
-or `ffi/moq/bench/export.rs::rust::call`, as CodSpeed's crates name theirs by file, group, and
-function. Two of one name fail the run, as does a name holding a control character, such as
+or `ffi/moq/bench/export.rs::rust::call`. Two of one name fail the run, as does a name holding a control character, such as
 an argument that shows a line break: swole reads names a line each. Cargo names a member's file relative to the
 workspace root; a file it names by an absolute path, as for a target whose path lies outside
 its package, fails to compile, since a name holding a host's path would never match another
@@ -240,8 +239,8 @@ or that started or ended, as the harness's TLS callback is told (a heap pass, wh
 library counts every thread's, also names one there idle). Windows leaves coverage unknown when it
 names no thread, because a thread created to skip those notifications goes unseen however long it
 lives. With the thread-start interposer a case it names no thread for ran alone, so swole counts a case
-again under Valgrind only when it names one, or when the program is CodSpeed's or a `--program`,
-whose threads swole cannot see.
+again under Valgrind only when it names one, or when the program is a `--program`, whose threads
+swole cannot see.
 
 With `SWOLE_COUNTERS` set to how many Linux perf counters swole opened on the process before it
 ran the target, as `<rdpmc>+<read>` for a pass without inheritance, it starts them all after the
