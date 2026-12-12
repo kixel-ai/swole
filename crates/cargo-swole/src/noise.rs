@@ -554,7 +554,7 @@ impl Floors {
 
 /// Where a store of floors keyed by `keys`, such as its format, fingerprint, and repository, lives:
 /// one file in `~/.cache/swole/noise` for each.
-pub(crate) fn store(keys: &[&str]) -> Result<PathBuf, String> {
+fn store(keys: &[&str]) -> Result<PathBuf, String> {
 	let mut hash = Fnv::default();
 	for key in keys {
 		hash.write(key);
@@ -564,7 +564,7 @@ pub(crate) fn store(keys: &[&str]) -> Result<PathBuf, String> {
 
 /// Holds the lock of the store at `path` until the file it returns drops, so two runs, such as
 /// those of a repository's worktrees, never lose each other's floors.
-pub(crate) fn lock(path: &Path) -> Result<std::fs::File, String> {
+fn lock(path: &Path) -> Result<std::fs::File, String> {
 	let dir = path.parent().expect("a store lives in a directory");
 	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	let path = path.with_extension("lock");
@@ -576,7 +576,7 @@ pub(crate) fn lock(path: &Path) -> Result<std::fs::File, String> {
 
 /// Writes `text` whole at `path`, through a file of its own, so a run reading it never sees half
 /// of one.
-pub(crate) fn save(path: &Path, text: &str) -> Result<(), String> {
+fn save(path: &Path, text: &str) -> Result<(), String> {
 	let dir = path.parent().expect("a store lives in a directory");
 	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	let partial = path.with_extension(format!("{}.partial", std::process::id()));
@@ -649,6 +649,7 @@ mod tests {
 			counts: BTreeMap::from([("b".to_owned(), value)]),
 			spread: BTreeMap::new(),
 			threaded: BTreeSet::new(),
+			self_timed: BTreeSet::new(),
 			reused: if reused {
 				BTreeSet::from(["b".to_owned()])
 			} else {

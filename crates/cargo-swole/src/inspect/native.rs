@@ -1,6 +1,6 @@
 //! `swole inspect --native`: where a benchmark's cycles fall on this host's hardware, by function,
 //! source line, and instruction, from precise cycle samples (`cycles:pp`) that Intel's PEBS or
-//! AMD's IBS op takes of its timed calls on one leased performance core, 20,000 of them.
+//! AMD's IBS op takes of its timed calls on one pinned performance core, 20,000 of them.
 //!
 //! PEBS records the instruction that was retiring when its counter overflowed, so a stall's
 //! samples land on the stalled instruction rather than the next, and each stands for its period's
@@ -67,11 +67,11 @@ pub(super) fn inspect(query: &str, options: &Options) -> Result<(), String> {
 	let name = job.expect.clone().expect("a picked job names its benchmark");
 	let tree = Tree::find(&dir, &options.cargo)?;
 	let work = crate::work(&dir)?;
-	// Leased once the build is done, and released once the samples are read, so the run holds its
-	// core only while it samples.
+	// Locked once the build is done, and released once the samples are read, so the run holds the
+	// host's bench lock only while it samples.
 	let (sampled, cpu) = {
 		let reservation = crate::cores::reserve(Some(&pmu))?
-			.ok_or("swole inspect --native samples on a leased core, which swole leases on Linux alone")?;
+			.ok_or("swole inspect --native samples on a pinned CPU, which swole pins on Linux alone")?;
 		eprintln!("swole: {}", reservation.describe());
 		let cpu = reservation.cpu();
 		eprintln!(

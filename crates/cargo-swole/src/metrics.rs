@@ -20,7 +20,8 @@ pub(crate) const WHOLE_LIMIT: u64 = 9_000_000_000_000_000;
 /// The version of `--report`'s JSON, which changes only when a field changes meaning or goes;
 /// a new field keeps it.
 const SCHEMA_VERSION: u64 = 2;
-/// Bench reports use dispatch samples per call for AMD IBS function profiles.
+/// Bench reports use dispatch samples per call for AMD IBS function profiles (2), and drop
+/// `alloc_profile`, `scaling`, `functions`, and each change's `cutoff` and `noise` (3).
 pub(crate) const BENCH_SCHEMA_VERSION: u64 = 3;
 
 /// What a harness target prints before what each call of a benchmark processes.
@@ -439,6 +440,10 @@ pub fn report(
 		let unwatched = |side: &Counts| side.spread.contains_key(name) && !side.threaded.contains(name);
 		if threaded || !(unwatched(counts) || base.is_some_and(unwatched)) {
 			entry.insert("threaded".to_owned(), threaded.into());
+		}
+		// Its count spans setup and teardown its own clock leaves out.
+		if counts.self_timed.contains(name) || base.is_some_and(|base| base.self_timed.contains(name)) {
+			entry.insert("self_timed".to_owned(), true.into());
 		}
 		benchmarks.insert(name.clone(), entry);
 	}
@@ -997,6 +1002,7 @@ mod tests {
 			counts: names.iter().map(|(name, ir)| ((*name).to_owned(), *ir)).collect(),
 			spread: Default::default(),
 			threaded: Default::default(),
+			self_timed: Default::default(),
 			reused: Default::default(),
 			details: names
 				.iter()

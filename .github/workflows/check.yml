@@ -11,7 +11,7 @@ on:
         type: boolean
         default: false
       inject:
-        description: "`<case> <fraction>` slowing one chunk_interleaving case of the head, such as `ids_1/chunk_128/65536 0.024300`"
+        description: "`<case> <fraction>` slowing one chunk_interleaving case of the head, such as `ids_1/chunk_128/65536 0.050000`"
         type: string
         default: ""
 
@@ -85,7 +85,7 @@ jobs:
           key: ${{ steps.cargo.outputs.cache-primary-key }}
 
   # Lint and exercise the native Windows paths after landing, where Linux's cross-clippy can't see
-  # a broken spawn, injection, or path. No Nix here, so rustup installs rust-toolchain.toml's pin,
+  # a broken spawn, pin, or path. No Nix here, so rustup installs rust-toolchain.toml's pin,
   # and the commands are `just clippy` and `just test`'s.
   windows:
     runs-on: windows-2025
@@ -111,8 +111,8 @@ jobs:
           path: *cargo-paths
           key: ${{ steps.cargo.outputs.cache-primary-key }}
 
-  # Whether `swole bench` holds byte-identical executables unchanged, and flags a slowdown at its
-  # reported cutoff, on a hosted runner, which starts with no floors: kodecs-rtmp's
+  # Whether `swole bench` holds byte-identical executables unchanged, and flags an injected
+  # slowdown past its interval's 2% threshold, on a hosted runner: kodecs-rtmp's
   # chunk_interleaving suite at kodecs's main, read as kodecs's Nightly reads it. Dispatched by hand
   # on a branch; nothing waits on it.
   kodecs:
@@ -170,11 +170,11 @@ jobs:
                 error("invalid change for \(.key)")
               else . end
             | select($change.verdict != "unchanged")
-            | "- `\(.key)` · \($change.verdict) \($change.value)× [\($change.lower), \($change.upper)], cutoff \($change.cutoff)×"
+            | "- `\(.key)` · \($change.verdict) \($change.value)× [\($change.lower), \($change.upper)]"
           ' "$RUNNER_TEMP/bench.json")
-          printf 'Benchmark changes past their noise floors (head/base, 95%% interval)\n\n%s\n\n' "${changes:-none}" |
+          printf 'Benchmark changes past 2%% across their interval (head/base, 95%% interval)\n\n%s\n\n' "${changes:-none}" |
             tee -a "$GITHUB_STEP_SUMMARY"
-          jq -r '"| benchmark | change | interval | cutoff | verdict |", "|---|---:|---:|---:|---|",
+          jq -r '"| benchmark | change | interval | verdict |", "|---|---:|---:|---|",
             (.benchmarks | to_entries[] | .value.change as $c
-              | "| \(.key) | \($c.value) | \($c.lower) to \($c.upper) | \($c.cutoff) | \($c.verdict) |")' \
+              | "| \(.key) | \($c.value) | \($c.lower) to \($c.upper) | \($c.verdict) |")' \
             "$RUNNER_TEMP/bench.json" | tee -a "$GITHUB_STEP_SUMMARY"
