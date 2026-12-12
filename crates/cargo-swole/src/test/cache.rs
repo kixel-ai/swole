@@ -295,10 +295,81 @@ pub(crate) fn io_uring() -> Result<bool, String> {
 	Ok(false)
 }
 
-/// What every key of a run shares.
-pub(crate) struct Cache {
+/// The test cache's store, with the roots its keys name paths by: all a build's package manifests
+/// need, which no test-execution setting keys.
+pub(crate) struct Store {
 	tasks: TaskCache,
 	roots: Roots,
+}
+
+impl Store {
+	/// The test cache's store on this host, naming paths by `roots`.
+	pub(crate) fn open(roots: Roots) -> Result<Self, String> {
+		Ok(Self {
+			tasks: TaskCache::new(crate::cache()?.join("test"), ADAPTER)?,
+			roots,
+		})
+	}
+
+	pub(crate) fn roots(&self) -> &Roots {
+		&self.roots
+	}
+
+	pub(super) fn roots_mut(&mut self) -> &mut Roots {
+		&mut self.roots
+	}
+
+	/// The key of a build's manifest of `package`, built as `vars` and `env` say.
+	pub(super) fn package_key(
+		&self,
+		package: &str,
+		mut vars: serde_json::Map<String, Value>,
+		env: BTreeMap<String, Value>,
+	) -> Key {
+		vars.insert("schema".to_owned(), super::packages::SCHEMA.into());
+		Key::new("swole test build", &[package.to_owned()], vars, env)
+	}
+
+	/// What `accept` makes of the output an earlier run of `key`'s task recorded, from the first
+	/// of its input sets that still holds, here or else on the remote.
+	pub(super) fn find<T>(&self, key: &Key, accept: impl Fn(&[String]) -> Option<T>) -> Result<Option<T>, String> {
+		self.find_with(key, None, accept)
+	}
+
+	fn find_with<T>(
+		&self,
+		key: &Key,
+		executable: Option<&Path>,
+		accept: impl Fn(&[String]) -> Option<T>,
+	) -> Result<Option<T>, String> {
+		self.tasks
+			.find(key, |input| self.current(input, executable), |_, lines| accept(lines))
+	}
+
+	/// What `input` holds now, observed as it was when recorded.
+	fn current(&self, input: &Input, executable: Option<&Path>) -> Option<String> {
+		if input.path == SELF_EXE {
+			return executable.map(|exe| observe(exe, false));
+		}
+		current(&self.roots, input)
+	}
+
+	/// Records that `key`'s task printed `output` in `elapsed`, having observed `inputs`: here, and
+	/// on the remote where this host publishes.
+	pub(super) fn store(
+		&self,
+		key: &Key,
+		inputs: &[Input],
+		output: &[String],
+		elapsed: Duration,
+	) -> Result<(), String> {
+		self.tasks.store(key, inputs, output, elapsed)
+	}
+}
+
+/// What every batch key of a run shares, beside the store.
+pub(crate) struct Cache {
+	store: Store,
 	cpu: String,
 	io_uring: bool,
 	preload: String,
@@ -370,8 +441,7 @@ impl Cache {
 	pub(super) fn new(roots: Roots, preload: &Path, io_uring: bool, options: &super::Options) -> Result<Self, String> {
 		let preload = std::fs::read(preload).map_err(|e| format!("cannot read {}: {e}", preload.display()))?;
 		Ok(Self {
-			tasks: TaskCache::new(crate::cache()?.join("test"), ADAPTER)?,
-			roots,
+			store: Store::open(roots)?,
 			cpu: cpu()?,
 			io_uring,
 			preload: blake3::hash(&preload).to_hex().to_string(),
@@ -384,8 +454,10 @@ impl Cache {
 	#[cfg(test)]
 	pub(super) fn with(store: &Path, remote: Option<Remote>, roots: Roots) -> Self {
 		Self {
-			tasks: TaskCache::with(store.to_owned(), ADAPTER, remote).unwrap(),
-			roots,
+			store: Store {
+				tasks: TaskCache::with(store.to_owned(), ADAPTER, remote).unwrap(),
+				roots,
+			},
 			cpu: "avx2 sse2".to_owned(),
 			io_uring: true,
 			preload: "preload".to_owned(),
@@ -396,34 +468,23 @@ impl Cache {
 	}
 
 	pub(crate) fn roots(&self) -> &Roots {
-		&self.roots
+		&self.store.roots
 	}
 
-	pub(super) fn roots_mut(&mut self) -> &mut Roots {
-		&mut self.roots
+	/// The store, which a build's package manifests are found and recorded in.
+	pub(super) fn store(&self) -> &Store {
+		&self.store
 	}
 
-	/// What every key of this run holds: the scheme, the host's CPU, the preload, and how tests
-	/// run.
-	fn shared(&self, schema: &str) -> serde_json::Map<String, Value> {
-		let Value::Object(vars) = json!({
-			"cpu": self.cpu,
-			"ignored": self.ignored.to_string(),
-			"io_uring": self.io_uring.to_string(),
-			"preload": self.preload,
-			"schema": schema,
-			"timeout_ns": self.timeout.as_nanos().to_string(),
-		}) else {
-			unreachable!()
-		};
-		vars
+	pub(super) fn store_mut(&mut self) -> &mut Store {
+		&mut self.store
 	}
 
 	/// A launch's environment `env` as a key holds it: each value a digest, as [`variable`] takes
 	/// it, so no value, a credential's included, is ever stored or published.
 	pub(super) fn environment(&self, env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
 		env.iter()
-			.map(|(name, value)| (name.clone(), variable(&self.roots, Some(value))))
+			.map(|(name, value)| (name.clone(), variable(&self.store.roots, Some(value))))
 			.collect()
 	}
 
@@ -437,30 +498,28 @@ impl Cache {
 			.filter(|(name, _)| name.as_str() != "RUST_BACKTRACE")
 			.map(|(name, value)| (name.clone(), Value::from(value.as_str())))
 			.collect();
-		let mut vars = self.shared(SCHEMA);
-		vars.insert("binary".to_owned(), Value::from(launch.hash));
-		vars.insert("dir".to_owned(), Value::from(self.roots.portable(launch.dir)));
-		vars.insert("target".to_owned(), Value::from(launch.triple));
+		// The host's CPU, the preload, and how tests run, beside the batch's own launch.
+		let Value::Object(vars) = json!({
+			"binary": launch.hash,
+			"cpu": self.cpu,
+			"dir": self.store.roots.portable(launch.dir),
+			"ignored": self.ignored.to_string(),
+			"io_uring": self.io_uring.to_string(),
+			"preload": self.preload,
+			"schema": SCHEMA,
+			"target": launch.triple,
+			"timeout_ns": self.timeout.as_nanos().to_string(),
+		}) else {
+			unreachable!()
+		};
 		Key::new("swole test", tests, vars, env)
-	}
-
-	/// The key of a build's manifest of `package`, built as `vars` and `env` say.
-	pub(super) fn package_key(
-		&self,
-		package: &str,
-		vars: serde_json::Map<String, Value>,
-		env: BTreeMap<String, Value>,
-	) -> Key {
-		let mut all = self.shared(super::packages::SCHEMA);
-		all.extend(vars);
-		Key::new("swole test build", &[package.to_owned()], all, env)
 	}
 
 	/// Each test of `key`'s batch with the status an earlier pass gave it, when one still holds:
 	/// its inputs hold what they held. `executable` is the selected test binary on disk, or `None`
 	/// during pre-build replay (which treats any `self:exe` observation as a miss).
 	pub(super) fn lookup(&self, key: &Key, executable: Option<&Path>) -> Result<Option<Vec<(String, Status)>>, String> {
-		let found = self.find_with(key, executable, |lines| {
+		let found = self.store.find_with(key, executable, |lines| {
 			let replayed = statuses(lines)?;
 			// A result for any other set of tests is not this batch's.
 			let names: Vec<&String> = replayed.iter().map(|(name, _)| name).collect();
@@ -470,40 +529,6 @@ impl Cache {
 			self.hits.fetch_add(1, Ordering::Relaxed);
 		}
 		Ok(found)
-	}
-
-	/// What `accept` makes of the output an earlier run of `key`'s task recorded, from the first
-	/// of its input sets that still holds, here or else on the remote.
-	pub(super) fn find<T>(&self, key: &Key, accept: impl Fn(&[String]) -> Option<T>) -> Result<Option<T>, String> {
-		self.find_with(key, None, accept)
-	}
-
-	fn find_with<T>(
-		&self,
-		key: &Key,
-		executable: Option<&Path>,
-		accept: impl Fn(&[String]) -> Option<T>,
-	) -> Result<Option<T>, String> {
-		self.tasks
-			.find(key, |input| self.current(input, executable), |_, lines| accept(lines))
-	}
-
-	/// What `input` holds now, observed as it was when recorded.
-	fn current(&self, input: &Input, executable: Option<&Path>) -> Option<String> {
-		if input.path == SELF_EXE {
-			return executable.map(|exe| observe(exe, false));
-		}
-		current(&self.roots, input)
-	}
-
-	pub(super) fn store(
-		&self,
-		key: &Key,
-		inputs: &[Input],
-		output: &[String],
-		elapsed: Duration,
-	) -> Result<(), String> {
-		self.tasks.store(key, inputs, output, elapsed)
 	}
 
 	/// Records that `key`'s batch passed as `pass` describes, in which paths under `pass.host`,
@@ -531,7 +556,7 @@ impl Cache {
 				format!("test {name} ... {status}")
 			})
 			.collect();
-		self.store(key, &inputs, &output, pass.elapsed)
+		self.store.store(key, &inputs, &output, pass.elapsed)
 	}
 
 	/// Records that `key`'s task printed `output` in `elapsed`, having observed `inputs`: here, and
@@ -541,12 +566,12 @@ impl Cache {
 	/// that wrote them finished before. Linux stamps a change by a clock up to a tick behind, so one
 	/// in the first tick after `since`, before the task could start reading, may pass.
 	pub(super) fn unsettled<'a>(&self, inputs: &'a [Input], since: SystemTime) -> Option<&'a Input> {
-		unsettled(&self.roots, inputs, since, true)
+		unsettled(&self.store.roots, inputs, since, true)
 	}
 
 	/// What the batch observed, as inputs, or why the cache cannot key it.
 	fn inputs(&self, traces: &[Trace], host: &[PathBuf], executable: &Path) -> Result<Vec<Input>, String> {
-		let exe = Executable::new(&self.roots, executable);
+		let exe = Executable::new(&self.store.roots, executable);
 		let mut paths: BTreeMap<String, bool> = BTreeMap::new();
 		let mut refused = Vec::new();
 		for trace in traces {
@@ -583,7 +608,7 @@ impl Cache {
 				let seen = if path == SELF_EXE {
 					observe(executable, false)
 				} else {
-					let absolute = self.roots.absolute(&path).expect("an input is under a root");
+					let absolute = self.store.roots.absolute(&path).expect("an input is under a root");
 					observe(&absolute, listing)
 				};
 				Input { seen, path }
@@ -631,6 +656,7 @@ impl Cache {
 		// A shell or `git` looking for the directory it runs in stats each of the checkout's ancestors,
 		// which no two checkouts share and whose existence a test cannot depend on.
 		if self
+			.store
 			.roots
 			.workspace
 			.iter()
@@ -644,7 +670,8 @@ impl Cache {
 				.file_name()
 				.is_some_and(|name| ANCESTOR_SOURCES.iter().any(|source| name == *source))
 			&& path.parent().is_some_and(|parent| {
-				self.roots
+				self.store
+					.roots
 					.workspace
 					.iter()
 					.any(|root| root.starts_with(parent) && root != parent)
@@ -655,7 +682,7 @@ impl Cache {
 			return Ok(None);
 		}
 		let resolved = resolve(&path);
-		if tag == b'O' && (exe.matches(&self.roots, &path) || exe.matches(&self.roots, &resolved)) {
+		if tag == b'O' && (exe.matches(&self.store.roots, &path) || exe.matches(&self.store.roots, &resolved)) {
 			return Ok(Some((SELF_EXE.to_owned(), false)));
 		}
 		let allowed = |path: &Path| {
@@ -663,14 +690,18 @@ impl Cache {
 				|| SYSTEM.iter().any(|allowed| path.starts_with(allowed))
 				|| host.iter().any(|dir| path.starts_with(dir))
 		};
-		let named = self.roots.relative(&path).or_else(|| self.roots.relative(&resolved));
+		let named = self
+			.store
+			.roots
+			.relative(&path)
+			.or_else(|| self.store.roots.relative(&resolved));
 		let Some(named) = named else {
 			return match allowed(&path) || allowed(&resolved) {
 				true => Ok(None),
 				false => Err(format!("read {shown}, a host file outside the workspace")),
 			};
 		};
-		if self.roots.relative(&resolved).is_none() && !allowed(&resolved) {
+		if self.store.roots.relative(&resolved).is_none() && !allowed(&resolved) {
 			return Err(format!(
 				"read {shown}, which leads outside the workspace, to {}",
 				resolved.display()
@@ -1332,7 +1363,7 @@ mod tests {
 			assert_eq!(inputs.len(), 1);
 			assert_eq!(inputs[0].path, SYSGENID);
 			assert_eq!(
-				current(&cache.roots, &inputs[0]).as_deref(),
+				current(cache.roots(), &inputs[0]).as_deref(),
 				Some(inputs[0].seen.as_str())
 			);
 		}

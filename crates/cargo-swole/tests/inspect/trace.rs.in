@@ -14,7 +14,7 @@ fn reads() -> bool {
 	black_box(value).is_ok() && black_box(found).is_ok()
 }
 
-/// Counts without the harness's signal to the input tracer, as CodSpeed does.
+/// Counts without the harness's signal to the input tracer.
 fn no_window() {
 	use callgrind::*;
 	request(ZERO_STATS, 0);
@@ -32,14 +32,10 @@ fn no_window() {
 fn main() {
 	let mode = std::env::var("INSPECT_TRACE").unwrap();
 	if std::env::var_os("SWOLE_LIST").is_some() {
-		if mode == "unwatched" {
-			println!("Checked: benches/loops.rs::reads");
-		} else {
-			swole::main();
-		}
+		swole::main();
 		return;
 	}
-	if matches!(mode.as_str(), "missing-window" | "unwatched") {
+	if mode == "missing-window" {
 		no_window();
 		return;
 	}
