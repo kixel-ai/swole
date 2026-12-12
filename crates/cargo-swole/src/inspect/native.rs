@@ -500,6 +500,7 @@ mod tests {
 		let tree = Tree {
 			workspace: "/nowhere".into(),
 			repo: "/nowhere".into(),
+			registry: None,
 		};
 		// The assembly's samples as two mappings of one file take them, at one address apiece.
 		let mut sites = located.sites;
@@ -588,6 +589,7 @@ mod tests {
 		let tree = Tree {
 			workspace: "/nowhere".into(),
 			repo: "/nowhere".into(),
+			registry: None,
 		};
 		let how = How {
 			by: "AMD IBS op",

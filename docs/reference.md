@@ -1441,7 +1441,10 @@ a watched harness leaves no measured window. It prints:
 - the benchmark's estimated cycles and instructions, and the hottest functions by self cost, each
   with the byte size of its symbol in the benchmark's executable, and that executable's whole
   `.text`;
-- the source lines whose cost is greatest, each with its text;
+- the source lines whose cost is greatest, each with its text, a file named relative to the
+  repository, under Rust's library, or as `<crate>-<version>/<file>` for a registry crate's,
+  including one a build remaps to `${cargo_registry}`, whose text is read from that exact version
+  under Cargo's home (`CARGO_HOME`, else `~/.cargo`) and left blank when absent;
 - the disassembly of the three hottest functions of the benchmark's own executable, each executed
   instruction with the instructions and cycles it cost and its source line, the hottest 120 when
   more ran.

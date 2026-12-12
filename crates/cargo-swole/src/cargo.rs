@@ -262,6 +262,10 @@ pub(crate) fn launches(dir: &Path) -> Result<BTreeMap<PathBuf, Launch>, String> 
 /// build the same bytes.
 pub(crate) const WORKSPACE: &str = "${workspace}";
 
+/// The placeholder a build that remaps Cargo's registry root names it by, which swole reads but
+/// does not set.
+pub(crate) const REGISTRY: &str = "${cargo_registry}";
+
 /// The rustc flags every benchmark of every mode builds with after the environment's, so one
 /// build serves them all: the symbols and debuginfo a profile names inlined functions by (`line-tables-only` drops the function entries that hold an inlined
 /// frame's name), which leave the code it times as it is, kept whatever its Cargo profile strips
@@ -1621,17 +1625,10 @@ fn cli_config(dir: &Path, args: &[String]) -> Result<Vec<Source>, String> {
 	Ok(cli)
 }
 
-/// Reads the configuration Cargo has for a build of `args` in `dir`: every config file it reads
-/// from Cargo's home and from `dir` up, following each file's `include`s, and each `--config`.
-fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result<Config, String> {
-	let dir = dir
-		.canonicalize()
-		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-	let cli = cli_config(&dir, args)?;
-	// As Cargo finds its home: an empty CARGO_HOME is unset, a relative one is from `dir`, since
-	// Cargo runs there, and without HOME it is the account's.
-	let home = env
-		.get("CARGO_HOME")
+/// Cargo's home for a build in `dir` under `env`, as Cargo finds it: an empty CARGO_HOME is unset,
+/// a relative one is from `dir`, since Cargo runs there, and without HOME it is the account's.
+pub(crate) fn home(dir: &Path, env: &BTreeMap<String, String>) -> Option<PathBuf> {
+	env.get("CARGO_HOME")
 		.filter(|home| !home.is_empty())
 		.map(|home| dir.join(home))
 		.or_else(|| {
@@ -1640,7 +1637,23 @@ fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result
 				.map(PathBuf::from)
 				.or_else(std::env::home_dir)
 				.map(|home| home.join(".cargo"))
-		});
+		})
+}
+
+/// The registry root under Cargo's home for a build in `dir`, which a build that remaps it names
+/// [`REGISTRY`].
+pub(crate) fn registry(dir: &Path) -> Option<PathBuf> {
+	home(dir, &variables(std::env::vars_os())).map(|home| home.join("registry"))
+}
+
+/// Reads the configuration Cargo has for a build of `args` in `dir`: every config file it reads
+/// from Cargo's home and from `dir` up, following each file's `include`s, and each `--config`.
+fn config(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result<Config, String> {
+	let dir = dir
+		.canonicalize()
+		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+	let cli = cli_config(&dir, args)?;
+	let home = home(&dir, env);
 	let dirs: Vec<PathBuf> = dir.ancestors().map(|dir| dir.join(".cargo")).collect();
 	// The nearer a directory is to the build's, the higher its precedence; Cargo's home is lowest,
 	// and read once: where it is also one of the directories, as `~/.cargo` is for a workspace
