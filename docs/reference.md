@@ -608,9 +608,9 @@ Each benchmark's series also carries the hash of [what it reads](#what-a-benchma
 A native measure, `quick`'s count or `bench`'s time, follows the host's own CPU, and the
 counters it reads follow what the host lets swole count. So `quick` and `bench` fingerprint the
 architecture, the CPU's model as `/proc/cpuinfo` or macOS's `machdep.cpu.brand_string` names
-it, how many CPUs the run may use, the build's rustflags as above, and everything the [capability probe](#capabilities) finds:
+it, how many CPUs the run may use, and the build's rustflags as above; on Linux, everything the [capability probe](#capabilities) finds:
 `kernel.perf_event_paranoid`, whether swole holds `CAP_PERFMON`, the PMUs the kernel lists, the
-core PMU and its counters, and the passes the probe packed them into; on Linux, the mapped libc
+core PMU and its counters, and the passes the probe packed them into, the mapped libc
 image (by ELF build ID) loaded by the benchmark processes (refusing runs that mix libc builds or
 leave a process's libc unverified) and `GLIBC_TUNABLES`, which pick glibc's string and memory
 routines; for `quick`, the preload; and for `bench`, the cpufreq governor of the

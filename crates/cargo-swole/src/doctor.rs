@@ -497,14 +497,14 @@ fn tmp() -> Check {
 		&["sim"],
 		"sim launches each benchmark from /tmp, so its path is as long on every checkout",
 	);
-	#[cfg(unix)]
+	#[cfg(target_os = "linux")]
 	match crate::noexec() {
 		Ok(()) => check.found(State::Available, "/tmp lets swole execute"),
 		Err(why) => check
 			.found(State::Denied, why)
 			.fix(["sudo mount -o remount,exec /tmp".to_owned()]),
 	}
-	#[cfg(not(unix))]
+	#[cfg(not(target_os = "linux"))]
 	check.found(State::Unsupported, "sim needs Linux")
 }
 

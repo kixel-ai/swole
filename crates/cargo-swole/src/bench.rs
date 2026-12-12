@@ -106,7 +106,9 @@ pub(crate) const INSPECT_WALL: Duration = Duration::from_secs(10);
 pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	// Probed before anything builds, so the run says first what it can measure.
 	let mut native = Native::probe(Mode::Bench)?;
-	eprint!("{}", crate::indent(&native.host.describe()));
+	if cfg!(target_os = "linux") {
+		eprint!("{}", crate::indent(&native.host.describe()));
+	}
 	if cfg!(target_os = "linux")
 		&& let Err(why) = &native.host.perf
 	{
