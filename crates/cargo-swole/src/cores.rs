@@ -74,10 +74,11 @@ pub fn reserve(pmu: Option<&perf::Pmu>) -> Result<Option<Reservation>, String> {
 		Ok(list) => perf::cpus(&list)?.contains(&cpu),
 		Err(_) => false,
 	};
+	// Once the run knows it can time, so one that cannot fails without waiting for another to
+	// finish, and before the governor, which may change while it waits.
+	let lock = Lock::wait(Path::new(LOCK))?;
 	let governor = std::fs::read_to_string(sys.join(format!("cpu{cpu}/cpufreq/scaling_governor")))
 		.map_or_else(|_| "none".to_owned(), |governor| governor.trim().to_owned());
-	// Last, so a run that cannot time fails without waiting for another to finish.
-	let lock = Lock::wait(Path::new(LOCK))?;
 	Ok(Some(Reservation {
 		cpu,
 		cpus,

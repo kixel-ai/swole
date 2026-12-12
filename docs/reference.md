@@ -973,7 +973,8 @@ over base, `faster` where its upper bound is under 0.98, and `unchanged` otherwi
 interval sits within 2% of no change or is too wide to tell. Two processes of byte-identical code
 differ by a few tenths of a percent and now and then more, which no interval of their own pairs
 holds, so a change under 2% is never one to gate on. Paired sampling stops only once the verdict
-is decided, past 2% or wholly within it, or at the cap. The table marks each unflagged change
+is decided, past 2% or wholly within it, at the cap, or after the first ten pairs when those
+took a second, since more would only run to the cap. The table marks each unflagged change
 `(unchanged)` where its interval lies within 2% of no change and `(inconclusive)` where it is too
 wide to tell, and only a change its verdict flags ranks as moved and is profiled. A profile that
 fails, such as one whose samples the kernel dropped, fails the run.
