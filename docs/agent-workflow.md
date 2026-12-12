@@ -43,8 +43,9 @@ alone.
 
 ## Why this order
 
-- **`doctor` first.** `sim` needs Valgrind and `bench`'s counters need perf access; a host
-  missing either fails loudly, and `doctor` says what to grant before a run spends its build.
+- **`doctor` first.** `sim` needs Valgrind, and a host without it fails loudly; `bench` without
+  perf access times by wall clock alone, saying so. `doctor` says what to grant before a run
+  spends its build.
 - **`sim` to find and iterate.** `sim` is exact and attributes cost to functions, so even a
   tiny change after an edit is real, and its table says where it came from.
 - **`sim <base>` to confirm.** Its exact counts repeat bit for bit on any host sharing its

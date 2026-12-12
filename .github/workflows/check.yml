@@ -26,7 +26,8 @@ concurrency:
 jobs:
   check:
     # x86_64, where the tests count under Valgrind; hosted, which costs a public repository
-    # nothing. Its VM exposes no perf counters, which the perf test accepts, saying so.
+    # nothing. Its VM exposes no perf counters, so the bench tests check counters only where the
+    # report's host has a perf tier.
     runs-on: ubuntu-24.04
     if: ${{ !inputs.kodecs }}
     # Backstop a hang instead of holding the runner for the 6-hour default.

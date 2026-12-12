@@ -2479,14 +2479,20 @@ fn main() { swole::main(); }
 			.is_some_and(|line| line.starts_with("libc: ") && line.contains("build-id "))),
 		"{host:?}"
 	);
-	// Seen only by the timed samples, so every counter pass counts every thread, sampled.
+	// Seen only by the timed samples, so every counter pass counts every thread, sampled, where
+	// the host has perf counters; without, bench times by wall clock alone.
 	let entry = &report["benchmarks"]["benches/workers.rs::late_worker"];
 	assert_eq!(entry["threaded"], true, "{entry}");
-	let instructions = &entry["head"]["instructions:u"];
-	assert!(
-		instructions["lower"].is_number() && instructions["upper"].is_number(),
-		"{entry}"
-	);
+	if host
+		.iter()
+		.any(|line| line.as_str().is_some_and(|line| line.starts_with("perf: tier")))
+	{
+		let instructions = &entry["head"]["instructions:u"];
+		assert!(
+			instructions["lower"].is_number() && instructions["upper"].is_number(),
+			"{entry}"
+		);
+	}
 }
 
 /// A workspace at `dir` of one package, `a`, whose benchmark target `x` is built where its
