@@ -3,7 +3,7 @@
 //! One record per benchmark, and per side of a compare, under swole's cache, holds its measured
 //! result with everything the result depended on: the runner, the mode's fingerprint, the
 //! executable and the libraries it loads, its launch (arguments, working directory, the variables
-//! swole's harness, Cargo and CodSpeed set), and each input its processes traced (inputs.rs) as it
+//! swole's harness and Cargo set), and each input its processes traced (inputs.rs) as it
 //! was observed: every variable's value, every file's contents, listing, or metadata, every path's
 //! absence. A lookup recomputes all of it, and any difference, or any input it cannot observe,
 //! measures the benchmark fresh and says why. A `sim` compare's side that misses checks the other
@@ -94,7 +94,7 @@ fn value(env: &BTreeMap<OsString, OsString>, name: &str) -> String {
 
 /// How a lookup ended, when it did not reuse a result.
 pub(crate) enum Lookup {
-	/// The job is not one a result is kept for: a program, or CodSpeed's.
+	/// The job is not one a result is kept for: a program.
 	Skip,
 	/// A result, as its job would measure it.
 	Hit(Box<Found>),
@@ -178,7 +178,7 @@ impl RustProbe {
 				&& symbol
 					.name()
 					.ok()
-					.is_some_and(|name| matches(&crate::profile::demangle(name)))
+					.is_some_and(|name| matches(&crate::sampling::demangle(name)))
 		})?;
 		Some(Self {
 			entry: elf.entry(),
@@ -283,8 +283,8 @@ pub(crate) struct Reuse {
 	started: SystemTime,
 }
 
-/// The variables a launch sets that describe the run, not the host: those swole's harness,
-/// Cargo, and CodSpeed set, which no trace names, so a result is keyed on them instead. What
+/// The variables a launch sets that describe the run, not the host: those swole's harness
+/// and Cargo set, which no trace names, so a result is keyed on them instead. What
 /// differs per run, a trace's directory and the launch's padding, and what the fingerprint holds,
 /// the preload, is left out.
 fn launched(name: &str) -> bool {
@@ -412,7 +412,7 @@ impl Reuse {
 
 	/// The record of `job`'s benchmark if it holds, or the plan for a fresh measure.
 	pub(crate) fn lookup(&self, job: &Job, preload: Option<&Path>, dir: &Path) -> Result<Lookup, String> {
-		let Some(name) = job.expect.as_ref().filter(|_| !job.codspeed) else {
+		let Some(name) = job.expect.as_ref() else {
 			return Ok(Lookup::Skip);
 		};
 		let mut command = job.command();
@@ -468,7 +468,7 @@ impl Reuse {
 			set.field(key.as_encoded_bytes());
 			set.field(value.as_encoded_bytes());
 		}
-		parts.insert("harness, Cargo, and CodSpeed variables".to_owned(), set.finish());
+		parts.insert("harness and Cargo variables".to_owned(), set.finish());
 		let translated = self.mode == "sim" && self.launcher.is_none();
 		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 		if translated {

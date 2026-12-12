@@ -3,7 +3,7 @@
 //! given, from one run of the benchmark under Callgrind dumping every line and instruction; or with
 //! `--native`, where its sampled cycles fall on this host's hardware.
 
-mod native;
+pub(crate) mod native;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -173,10 +173,8 @@ fn pick(jobs: Vec<Job>, name: Name, tree: &Path) -> Result<Job, String> {
 struct Side {
 	tree: Tree,
 	benchmark: Benchmark,
-	/// Whether another thread ran beside the benchmark, which Valgrind counts too, and whether its
-	/// harness says, as CodSpeed's does not.
+	/// Whether another thread ran beside the benchmark, which Valgrind counts too.
 	threaded: bool,
-	watched: bool,
 	/// The unpinned reads and whether the preload saw a measured call.
 	measured: BTreeSet<String>,
 	window: bool,
@@ -217,12 +215,10 @@ fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), 
 		.find(|benchmark| benchmark.name == name)
 		.ok_or(format!("{name} measured nothing"))?;
 	let threaded = crate::perf::threads(&profiled.stdout).contains(&name);
-	let watched = job.watched();
 	let side = Side {
 		tree: Tree::find(&dir, cargo)?,
 		benchmark,
 		threaded,
-		watched,
 		measured: trace.measured,
 		window: trace.window,
 		object: crate::callgrind::object(exe.to_str().ok_or("an executable's path is not UTF-8")?),
@@ -574,10 +570,6 @@ fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String
 		out.push_str(
 			"Another thread ran beside the benchmark, whose work Valgrind counts too: these costs can move between runs.\n\n",
 		);
-	} else if sides.clone().any(|side| !side.watched) {
-		out.push_str(
-			"The benchmark's harness does not say whether another thread ran beside it, so these costs, from one run, may move between runs.\n\n",
-		);
 	}
 	for (side, label) in [
 		(base, " (base)"),
@@ -586,7 +578,7 @@ fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String
 		let Some(side) = side.filter(|side| !side.threaded) else {
 			continue;
 		};
-		if side.watched && !side.window {
+		if !side.window {
 			let _ = writeln!(
 				out,
 				"Warning{label}: these counts may be input-dependent. The harness never said which call it measured, so swole cannot tell whether the call read the host's environment or files.\n",
@@ -1436,7 +1428,6 @@ mod tests {
 				detail: [(function, hot)].into(),
 			},
 			threaded: false,
-			watched: true,
 			measured: BTreeSet::new(),
 			window: true,
 			elf: Elf {
@@ -1545,7 +1536,6 @@ mod tests {
 				detail: [(function, hot)].into(),
 			},
 			threaded: false,
-			watched: true,
 			measured: BTreeSet::new(),
 			window: true,
 			elf: Elf {
@@ -1587,7 +1577,6 @@ mod tests {
 					label: name.to_owned(),
 					command: Command::new("true"),
 					expect: Some(name.to_owned()),
-					codspeed: false,
 					rustflags: Default::default(),
 					valgrind_only: false,
 					build: Default::default(),
@@ -1634,7 +1623,6 @@ mod tests {
 				detail: BTreeMap::new(),
 			},
 			threaded: false,
-			watched: true,
 			measured: BTreeSet::new(),
 			window: true,
 			elf: Elf {

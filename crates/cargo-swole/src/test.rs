@@ -29,6 +29,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::Value;
 
 use crate::cargo;
+use crate::check::{Build, BuildConfig};
 use libtest::{Event, Parser, Status};
 
 /// The hidden argument that prints that mbx granted a batch its core, then runs the batch.
@@ -91,50 +92,42 @@ options:
 
 /// What to test, and how.
 struct Options {
+	/// How the tests compile, as `swole check` compiles them.
+	build: BuildConfig,
 	filters: Vec<String>,
 	timeout: Duration,
 	jobs: Option<usize>,
 	fail_fast: bool,
-	clippy: bool,
-	allow_warnings: bool,
 	/// Whether to run only the ignored tests, as libtest's `--ignored`.
 	ignored: bool,
-	cross: bool,
 	sandbox: bool,
 	strict: bool,
 	warp: bool,
 	shuffle: Option<u64>,
 	cache: bool,
-	cargo: Vec<String>,
 }
 
 impl Options {
-	fn selects_targets(&self) -> bool {
-		self.cargo.iter().any(|arg| cargo::test_target_flag(arg))
-	}
-
 	fn runs_benches(&self) -> bool {
-		self.cargo
+		self.build
+			.cargo
 			.iter()
 			.any(|arg| arg == "--bench" || arg.starts_with("--bench=") || arg == "--benches")
 	}
 
 	fn parse(args: &[String]) -> Result<Self, String> {
 		let mut options = Options {
+			build: BuildConfig::new(),
 			filters: Vec::new(),
 			timeout: Duration::from_secs(60),
 			jobs: None,
 			fail_fast: true,
-			clippy: true,
-			allow_warnings: false,
 			ignored: false,
-			cross: false,
 			sandbox: true,
 			strict: true,
 			warp: false,
 			shuffle: None,
 			cache: true,
-			cargo: Vec::new(),
 		};
 		let mut args = args.iter();
 		while let Some(arg) = args.next() {
@@ -150,11 +143,8 @@ impl Options {
 							.ok_or(format!("--jobs {jobs} is not a count"))?,
 					);
 				}
-				"--no-clippy" => options.clippy = false,
 				"--no-fail-fast" => options.fail_fast = false,
-				"--allow-warnings" => options.allow_warnings = true,
 				"--ignored" => options.ignored = true,
-				"--cross" => options.cross = true,
 				"--no-sandbox" => options.sandbox = false,
 				"--real-time" => options.strict = false,
 				"--time-warp" => options.warp = true,
@@ -166,27 +156,21 @@ impl Options {
 							.map_err(|_| "--shuffle takes an unsigned 64-bit seed")?,
 					)
 				}
-				"--" => options.cargo = args.by_ref().cloned().collect(),
+				"--" => options.build.cargo = args.by_ref().cloned().collect(),
+				_ if options.build.option(arg) => {}
 				_ if arg.starts_with('-') => return Err(format!("unknown argument {arg}\n\n{USAGE}")),
 				_ => options.filters.push(arg.clone()),
 			}
 		}
-		let cargo = options.cargo.iter().take_while(|arg| *arg != "--");
-		for arg in cargo {
-			let refused = match arg.as_str() {
-				"--doc" => "doc tests are no libtest binary swole can run",
-				"--no-run" => "swole runs the tests it builds",
-				_ if arg.starts_with("--message-format") => "swole reads Cargo's messages itself",
-				_ => continue,
-			};
-			return Err(format!("cargo test {arg}: {refused}"));
+		if options.build.cargo.iter().any(|arg| arg == "--no-run") {
+			return Err(
+				"cargo test --no-run: swole runs the tests it builds, and swole check builds them alone".to_owned(),
+			);
 		}
-		if options.cargo.iter().any(|arg| arg == "--") {
+		if options.build.cargo.iter().any(|arg| arg == "--") {
 			return Err("swole passes the test binaries their arguments itself: name tests with filters".to_owned());
 		}
-		if options.cross && targets(&options.cargo).is_empty() {
-			return Err("--cross runs another target's tests: name it with -- --target <triple>".to_owned());
-		}
+		options.build.validate()?;
 		if options.warp && !options.strict {
 			return Err("--time-warp needs the virtual clock: remove --real-time".into());
 		}
@@ -203,7 +187,7 @@ impl Options {
 			&& self.strict
 			&& !self.warp
 			&& self.shuffle.is_none()
-			&& !self.cross
+			&& !self.build.cross
 	}
 }
 
@@ -228,20 +212,6 @@ fn duration(text: &str) -> Result<Duration, String> {
 		return Err(format!("--timeout {text} is longer than this host's clock can count"));
 	}
 	Ok(duration)
-}
-
-/// The triples Cargo's `--target` flags among `args` name.
-fn targets(args: &[String]) -> Vec<String> {
-	let mut targets = Vec::new();
-	let mut args = args.iter().take_while(|arg| *arg != "--");
-	while let Some(arg) = args.next() {
-		if arg == "--target" {
-			targets.extend(args.next().cloned());
-		} else if let Some(target) = arg.strip_prefix("--target=") {
-			targets.push(target.to_owned());
-		}
-	}
-	targets
 }
 
 /// How to launch one test binary.
@@ -456,7 +426,7 @@ pub fn test(args: &[String]) -> Result<(), String> {
 	let mut options = Options::parse(args)?;
 	// Key the injected Cargo flags alongside the caller's flags, including on a pre-build hit.
 	let dir = std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
-	cargo::test_profile_defaults(&dir, &mut options.cargo)?;
+	cargo::test_profile_defaults(&dir, &mut options.build.cargo)?;
 	let started = Instant::now();
 	let jobs = match options.jobs {
 		Some(jobs) => jobs,
@@ -464,8 +434,10 @@ pub fn test(args: &[String]) -> Result<(), String> {
 			.map_err(|e| format!("cannot count this host's cores: {e}"))?
 			.get(),
 	};
-	let request = match options.caches() {
-		true => packages::Request::new(&options.cargo, options.clippy, options.allow_warnings)?,
+	// An `--ignored` run's binaries list other tests than the build's record names, so it neither
+	// replays nor records a build, though its batches still cache.
+	let request = match options.caches() && !options.ignored {
+		true => packages::Request::new(&options.build.cargo, options.build.clippy, options.build.allow_warnings)?,
 		false => None,
 	};
 	if let Some(request) = &request
@@ -476,43 +448,37 @@ pub fn test(args: &[String]) -> Result<(), String> {
 	// Target discovery reads manifests and directories before Cargo starts the build.
 	let mut since = SystemTime::now();
 	let dir = Path::new(".");
-	let default_targets = !options.selects_targets();
-	let mut metadata = (options.caches() || default_targets || options.cross)
-		.then(|| cargo::workspace_metadata(dir, &options.cargo))
+	let default_targets = !options.build.selects_targets();
+	let mut metadata = (options.caches() || default_targets || options.build.cross)
+		.then(|| cargo::workspace_metadata(dir, &options.build.cargo))
 		.transpose()?;
 	let mut layout = metadata
 		.as_ref()
 		.filter(|_| options.caches())
-		.map(|metadata| cargo::metadata_layout(dir, &options.cargo, metadata))
+		.map(|metadata| cargo::metadata_layout(dir, &options.build.cargo, metadata))
 		.transpose()?;
 	if let Some((workspace, target)) = &layout
-		&& settle(dir, &options.cargo, workspace, target)
+		&& settle(dir, &options.build.cargo, workspace, target)
 	{
 		// First-run writes can move missing target directories' observations. Start
 		// again after those writes so metadata and the build share the same inputs.
 		since = SystemTime::now();
-		let settled = cargo::workspace_metadata(dir, &options.cargo)?;
-		layout = Some(cargo::metadata_layout(dir, &options.cargo, &settled)?);
+		let settled = cargo::workspace_metadata(dir, &options.build.cargo)?;
+		layout = Some(cargo::metadata_layout(dir, &options.build.cargo, &settled)?);
 		metadata = Some(settled);
 	}
 	let targets = metadata
 		.as_ref()
 		.filter(|_| default_targets)
-		.map(|metadata| cargo::default_test_targets(dir, &options.cargo, metadata))
+		.map(|metadata| cargo::default_test_targets(dir, &options.build.cargo, metadata))
 		.transpose()?
 		.unwrap_or_default();
 	let mut units = packages::Built::default();
 	if let (Some(_), Some(metadata)) = (&request, &metadata) {
 		units.note_planned(metadata, &targets)?;
 	}
-	let mut binaries = build(
-		dir,
-		&options,
-		metadata.as_ref(),
-		targets,
-		layout.as_ref().map(|(workspace, _)| workspace.as_path()),
-		&mut units,
-	)?;
+	options.build.remap = layout.as_ref().map(|(workspace, _)| workspace.clone());
+	let mut binaries = build(dir, &options, metadata.as_ref(), targets, &mut units)?;
 	let built = started.elapsed();
 	let local = binaries.iter().any(Binary::native_linux);
 	let preloaded = binaries.iter().any(Binary::preloads);
@@ -537,7 +503,7 @@ pub fn test(args: &[String]) -> Result<(), String> {
 		mbx: mbx(),
 		exe: crate::perf::helper()?,
 		workspace: (local && options.sandbox)
-			.then(|| cargo::workspace_root(dir, &options.cargo))
+			.then(|| cargo::workspace_root(dir, &options.build.cargo))
 			.transpose()?,
 		preload,
 		cache,
@@ -596,7 +562,7 @@ pub fn test(args: &[String]) -> Result<(), String> {
 	if let (Some(cache), Some(request)) = (&run.cache, &request)
 		&& recorded.len() == binaries.len()
 	{
-		packages::record(cache, request, &units, &recorded, since, built)?;
+		packages::record(cache.store(), request, &units, &recorded, since, built)?;
 	}
 	let total: usize = selected.iter().map(|(_, tests)| tests.len()).sum();
 	if total == 0 {
@@ -750,7 +716,7 @@ fn replay(options: &Options, request: &packages::Request, jobs: usize, started: 
 	};
 	let roots = cache::Roots::new(&request.root, None)?;
 	let mut cache = cache::Cache::new(roots, &preload, io_uring, options)?;
-	let Some(mut binaries) = packages::lookup(&mut cache, request)? else {
+	let Some(mut binaries) = packages::lookup(cache.store_mut(), request)? else {
 		return Ok(false);
 	};
 	// The build's key holds no `RUST_LOG`, which each test inherits from the caller as Cargo
@@ -882,27 +848,6 @@ fn mbx() -> Option<PathBuf> {
 	(on("scheduler.enabled") && on("scheduler.tests")).then_some(mbx)
 }
 
-/// The clippy-driver beside the toolchain's rustc, or else on `PATH`.
-fn clippy_driver(config: &cargo_config2::Config) -> Result<PathBuf, String> {
-	// Under a wrapper, the path is the wrapper's and the compiler is its first argument.
-	let rustc = config.rustc();
-	let out = Command::new(&rustc.path)
-		.args(&rustc.args)
-		.args(["--print", "sysroot"])
-		.stderr(Stdio::inherit())
-		.output()
-		.map_err(|e| format!("cannot run rustc: {e}"))?;
-	let sysroot = String::from_utf8_lossy(&out.stdout);
-	let beside = Path::new(sysroot.trim()).join("bin/clippy-driver");
-	if out.status.success() && beside.is_file() {
-		return Ok(beside);
-	}
-	crate::which("clippy-driver").ok_or_else(|| {
-		"swole test lints with clippy-driver, which this toolchain lacks: add clippy to it, or pass --no-clippy"
-			.to_owned()
-	})
-}
-
 /// A test binary a Cargo message reports built.
 struct Artifact {
 	executable: PathBuf,
@@ -917,7 +862,7 @@ impl Artifact {
 	fn runs(&self, options: &Options) -> bool {
 		match self.kind.as_str() {
 			"bench" => options.runs_benches(),
-			"example" => self.test || options.selects_targets(),
+			"example" => self.test || options.build.selects_targets(),
 			_ => true,
 		}
 	}
@@ -992,34 +937,6 @@ fn label(package: &str, artifact: &Artifact) -> String {
 	}
 }
 
-/// What swole adds to every cargo test it runs, besides target selection.
-fn shared_args(options: &Options, config: &cargo_config2::Config, args: &mut Vec<String>) -> Result<(), String> {
-	if options.clippy {
-		if let Some(wrapper) = &config.build.rustc_workspace_wrapper {
-			return Err(format!(
-				"Cargo's configuration already wraps rustc in {}, which clippy-driver would replace: pass --no-clippy",
-				wrapper.display()
-			));
-		}
-		// Under cross, the container's toolchain has its own.
-		let driver = if options.cross {
-			PathBuf::from("clippy-driver")
-		} else {
-			clippy_driver(config)?
-		};
-		let driver = driver.to_str().ok_or("clippy-driver's path is not UTF-8")?;
-		args.push("--config".to_owned());
-		args.push(format!("build.rustc-workspace-wrapper={}", toml::Value::from(driver)));
-	}
-	if !options.allow_warnings {
-		// Unlike `-D warnings`, this leaves the compiler's flags, and so every cached artifact, as
-		// they are.
-		args.push("--config".to_owned());
-		args.push("build.warnings=\"deny\"".to_owned());
-	}
-	Ok(())
-}
-
 /// Runs `cargo` with `args`, returning each test binary its messages report built, and noting
 /// every unit they report in `units`.
 fn artifacts(mut cargo: Command, units: &mut packages::Built) -> Result<Vec<Artifact>, String> {
@@ -1087,111 +1004,48 @@ fn settle(dir: &Path, cargo: &[String], workspace: &Path, target: &Path) -> bool
 	created || workspace.join("Cargo.lock").exists()
 }
 
-/// Builds the tests of the workspace in `dir`, and returns how to launch each test binary,
-/// noting each unit the build reports in `units`. With `remap`, the workspace's root, everything
-/// rustc writes names it by a placeholder instead, so another checkout builds the same binaries.
+/// Builds the tests of the workspace in `dir`, with `targets` selecting what it builds where the
+/// caller selects nothing, and returns how to launch each test binary, noting each unit the build
+/// reports in `units`.
 fn build(
 	dir: &Path,
 	options: &Options,
 	metadata: Option<&Value>,
-	mut shared: Vec<String>,
-	remap: Option<&Path>,
+	targets: Vec<String>,
 	units: &mut packages::Built,
 ) -> Result<Vec<Binary>, String> {
-	// From the absolute directory, so the library walks up to every config Cargo reads.
-	let absolute = dir
-		.canonicalize()
-		.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
-	let config = cargo_config2::Config::load_with_cwd(&absolute)
-		.map_err(|e| format!("cannot read Cargo's configuration: {e}"))?;
-	// Cargo's configuration as a library reads it misses `--config`, which would decide the runner.
-	if let Some(source) = cargo::configured_cli(dir, &options.cargo, cargo::Setting::Runner)? {
-		return Err(format!(
-			"{source} sets a runner, which swole would not chain: set it in a config file or CARGO_TARGET_<TRIPLE>_RUNNER"
-		));
-	}
-	// Nor `build.target`, which would decide the triples the capturing runner is set for.
-	if targets(&options.cargo).is_empty()
-		&& let Some(source) = cargo::configured_cli(dir, &options.cargo, cargo::Setting::Target)?
-	{
-		return Err(format!(
-			"{source} sets build.target, which swole cannot read there: pass --target"
-		));
-	}
-	let host = config
-		.host_triple()
-		.map_err(|e| format!("cannot tell the host's target: {e}"))?
-		.to_owned();
-	// Cargo reads `host-tuple`, from `--target` or its configuration, as the host's, which the
-	// library takes literally. Each keeps the target Cargo got, which for a target spec's path is
-	// the spec its runner's `cfg` is probed with, not only its name.
-	let targets: Vec<(String, cargo_config2::TargetTriple)> = config
-		.build_target_for_config(targets(&options.cargo))
-		.map_err(|e| format!("cannot tell which targets the build is for: {e}"))?
-		.into_iter()
-		.map(|target| match target.triple() {
-			"host-tuple" => (host.clone(), cargo_config2::TargetTriple::from(host.clone())),
-			triple => (triple.to_owned(), target),
-		})
-		.collect();
-	let triples: Vec<String> = targets.iter().map(|(triple, _)| triple.clone()).collect();
-	// Cargo builds and runs a proc-macro's tests for the host, through the host's runner.
-	let mut launched = targets;
-	if !triples.contains(&host) {
-		launched.push((host.clone(), cargo_config2::TargetTriple::from(host.clone())));
-	}
-	let mut runners: BTreeMap<String, Vec<OsString>> = BTreeMap::new();
-	for (triple, target) in &launched {
-		let runner = config
-			.runner(target)
-			.map_err(|e| format!("cannot read {triple}'s runner: {e}"))?
-			.map(|runner| {
-				std::iter::once(runner.path.into_os_string())
-					.chain(runner.args)
-					.collect()
-			})
-			.unwrap_or_default();
-		runners.insert(triple.clone(), runner);
-	}
-	let launched: Vec<String> = launched.into_iter().map(|(triple, _)| triple).collect();
-	shared_args(options, &config, &mut shared)?;
-	let mut manifests = BTreeMap::new();
 	eprintln!("swole: building tests in {}", dir.display());
-	if options.cross {
+	// Cross builds alone; natively, Cargo launches each binary through swole's capturing runner.
+	let build = options.build.build(dir, targets, options.build.cross)?;
+	if options.build.cross {
 		let metadata = metadata.expect("cross needs host workspace metadata");
-		return cross(options, &host, &triples, &launched, &runners, &shared, metadata);
+		return cross(options, build, metadata);
 	}
+	let Build {
+		mut command,
+		absolute,
+		env,
+		host,
+		launched,
+		runners,
+		remapped,
+		linked,
+		..
+	} = build;
+	let mut manifests = BTreeMap::new();
 	let captures = cargo::Scratch::create()?;
 	let helper = crate::perf::helper()?;
 	let helper = helper.to_str().ok_or("swole's own path is not UTF-8")?;
-	// Only the variables Cargo's config is found by matter, and none of them may be other than UTF-8.
-	let env: BTreeMap<String, String> = std::env::vars_os()
-		.filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-		.collect();
 	let configured_env = if cfg!(target_os = "linux") && options.sandbox {
-		cargo::launch_env_keys(dir, &options.cargo, &env)?
+		cargo::launch_env_keys(dir, &options.build.cargo, &env)?
 	} else {
 		BTreeSet::new()
 	};
-	let mut command = Command::new("cargo");
-	command.args(["test", "--message-format=json-render-diagnostics"]);
-	// Only a native Linux test without a runner is cached, so a build for no such target leaves
-	// the rustflags to Cargo. A proc-macro's host tests in a build for another target then miss
-	// across checkouts.
-	let cacheable =
-		cfg!(target_os = "linux") && triples.contains(&host) && runners.get(&host).is_some_and(Vec::is_empty);
-	let (remapped, linked) = match remap.filter(|_| cacheable) {
-		Some(root) => (
-			cargo::add_rustflags(&mut command, dir, &options.cargo, &env, &cargo::remap(root)?)?,
-			cargo::unused_rpaths(&env, root)?,
-		),
-		None => (None, BTreeMap::new()),
-	};
-	command.envs(&linked);
 	for triple in &launched {
 		// The triple's own key on the command line wins over the environment's and every config
 		// file's, string, array, or `cfg`, and only this Cargo reads it, not one a build script
-		// runs. It takes the type a config file gives the key, since Cargo merges the two.
+		// runs. It takes the type a config file gives the key, since Cargo merges the two. A runner
+		// moves nothing Cargo compiles, so `swole check`'s build without it shares every artifact.
 		let runner = if cargo::string_runner(&absolute, &env, triple)? {
 			// Cargo splits a string on whitespace, and finding swole by name would depend on the
 			// PATH Cargo's `[env]` may set, so it goes by an absolute path without whitespace.
@@ -1228,11 +1082,7 @@ fn build(
 			&format!("target.{}.runner={runner}", toml::Value::from(triple.as_str())),
 		]);
 	}
-	command
-		.args(&shared)
-		.args(&options.cargo)
-		.env(cargo::CAPTURE_DIR, &captures.0)
-		.current_dir(dir);
+	command.env(cargo::CAPTURE_DIR, &captures.0);
 	let built = artifacts(command, units)?;
 	let mut launches = cargo::launches(&captures.0)?;
 	let mut binaries = Vec::new();
@@ -1334,30 +1184,20 @@ fn build(
 
 /// Builds the tests through `cross`, and returns how to launch each test binary: a `cross test`
 /// of the whole build, whose runner runs only that binary, so each launch selects the packages
-/// and features the build did. `launched` adds the host, whose runner a proc-macro's tests take.
-fn cross(
-	options: &Options,
-	host: &str,
-	triples: &[String],
-	launched: &[String],
-	runners: &BTreeMap<String, Vec<OsString>>,
-	shared: &[String],
-	metadata: &Value,
-) -> Result<Vec<Binary>, String> {
-	let configured: BTreeSet<String> = runners
+/// and features the build did. Its launched targets add the host, whose runner a proc-macro's
+/// tests take.
+fn cross(options: &Options, build: Build, metadata: &Value) -> Result<Vec<Binary>, String> {
+	let (host, triples) = (&build.host, &build.triples);
+	let configured: BTreeSet<String> = build
+		.runners
 		.iter()
 		.filter(|(_, runner)| !runner.is_empty())
 		.map(|(triple, _)| triple.clone())
 		.collect();
 	unchainable(host, triples, &configured, false)?;
-	let (workspace, target) = cargo::metadata_layout(Path::new("."), &options.cargo, metadata)?;
+	let (workspace, target) = cargo::metadata_layout(Path::new("."), &options.build.cargo, metadata)?;
 	let members = members(metadata, &workspace)?;
-	let mut command = Command::new("cross");
-	command
-		.args(["test", "--no-run", "--message-format=json-render-diagnostics"])
-		.args(shared)
-		.args(&options.cargo);
-	let built = artifacts(command, &mut packages::Built::default())?;
+	let built = artifacts(build.command, &mut packages::Built::default())?;
 	unchainable(
 		host,
 		triples,
@@ -1384,10 +1224,10 @@ fn cross(
 			.to_str()
 			.ok_or("cross built a test binary at a path not UTF-8")?;
 		let mut args: Vec<String> = std::iter::once("test".to_owned())
-			.chain(shared.iter().cloned())
-			.chain(options.cargo.iter().cloned())
+			.chain(build.shared.iter().cloned())
+			.chain(options.build.cargo.iter().cloned())
 			.collect();
-		for triple in launched {
+		for triple in &build.launched {
 			// The runner cross's image sets, which the triple's key here replaces, is still in
 			// the environment, so the script chains it, word-split as Cargo splits it.
 			let variable = runner_variable(triple);
@@ -2847,8 +2687,8 @@ mod tests {
 		.unwrap();
 		assert_eq!(options.filters, ["foo", "bar"]);
 		assert_eq!(options.timeout, Duration::from_secs(2));
-		assert!(!options.clippy && !options.allow_warnings);
-		assert_eq!(options.cargo, ["-p", "a"]);
+		assert!(!options.build.clippy && !options.build.allow_warnings);
+		assert_eq!(options.build.cargo, ["-p", "a"]);
 		for refused in [
 			&["--", "--doc"][..],
 			&["--", "--no-run"],
@@ -2860,8 +2700,8 @@ mod tests {
 			assert!(Options::parse(&args(refused)).is_err(), "{refused:?}");
 		}
 		let cross = Options::parse(&args(&["--cross", "--", "--target=aarch64-linux-android"])).unwrap();
-		assert!(cross.cross);
-		assert_eq!(targets(&cross.cargo), ["aarch64-linux-android"]);
+		assert!(cross.build.cross);
+		assert_eq!(crate::check::targets(&cross.build.cargo), ["aarch64-linux-android"]);
 	}
 
 	fn names(n: usize) -> Vec<String> {

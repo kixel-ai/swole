@@ -2,7 +2,7 @@
 
 ## Goal
 
-Run the `cost` audit: `quest audit cost` prints what it checks, what each finding becomes, and how to plan its next run.
+The merge gate, tests, builds, and shipped binaries each earn their cost, with regressions since the baseline below fixed or added as follow-ups. Compare like with like against that baseline (CI job timings, per-test and per-crate build times, incremental edit-to-signal latency, and artifact sizes), vetting each speedup or regression with `quest context perf`, and record the new baseline and rejected approaches here for the next run.
 
 ## Plan
 
@@ -17,9 +17,9 @@ Baseline: 2026-11-29, main at `8fb0079`.
   - Whether `just test` runs through `swole test` yet (the [swole test epic](/quest/m0/test/README.md)'s last step). If it does, re-measure how much its parallel binaries and fused clippy saved.
   - Whether the dev shell's `cargo` is still mbx's shim (`nix develop --command bash -c 'command -v cargo'`), and whether the fixture builds the tests spawn hit mbx's cache (the `mbx[cache]` line). Local `just ci` builds through mbx while `check.yml` uses plain cargo, so a failure only one of them shows points there.
 
-## Audit
+## Role
 
-- cost
+- advice
 
 ## Scheduled
 
