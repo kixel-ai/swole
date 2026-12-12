@@ -1462,23 +1462,42 @@ fn sim_rejects_counts_for_another_benchmark() {
 		repo.join("Cargo.lock"),
 	)
 	.unwrap();
+	std::fs::create_dir_all(repo.join("benches/support")).unwrap();
+	std::fs::write(
+		repo.join("benches/support/callgrind.rs"),
+		include_str!("common/callgrind.rs"),
+	)
+	.unwrap();
 	let source = repo.join("benches/x.rs");
 	std::fs::write(
 		&source,
 		r#"
+#[path = "support/callgrind.rs"]
+mod callgrind;
+
 #[swole::bench]
 fn spin() -> u64 { std::hint::black_box(42) }
 
 fn main() {
-	let list_other = std::env::var_os("SWOLE_TEST_LIST_OTHER").is_some();
-	if list_other && std::env::var_os("SWOLE_LIST").is_some() {
-		println!("Checked: other");
+	if std::env::var_os("SWOLE_TEST_LIST_OTHER").is_some() {
+		// Lists `other`, then dumps its count under `spin`'s name.
+		if std::env::var_os("SWOLE_LIST").is_some() {
+			println!("swole version {}\nswole ran other", std::env::var("SWOLE_VERSION").unwrap());
+		} else {
+			use callgrind::*;
+			request(ZERO_STATS, 0);
+			request(START_INSTRUMENTATION, 0);
+			// Crosses a basic block once Callgrind instruments.
+			for i in 0..std::hint::black_box(100) {
+				std::hint::black_box(i);
+			}
+			request(STOP_INSTRUMENTATION, 0);
+			request(DUMP_STATS_AT, c"benches/x.rs::spin".as_ptr() as u64);
+		}
 		return;
 	}
 	swole::main();
-	if !list_other {
-		println!("swole recorded 1 turns unmeasured");
-	}
+	println!("swole recorded 1 turns unmeasured");
 }
 "#,
 	)
