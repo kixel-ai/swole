@@ -602,7 +602,6 @@ struct Probed {
 }
 
 /// Cargo's workspace metadata without resolving dependencies.
-#[cfg(unix)]
 pub(crate) fn workspace_metadata(dir: &Path, args: &[String]) -> Result<Value, String> {
 	let mut command = vec!["metadata", "--format-version", "1", "--no-deps"];
 	command.extend(reach(args));
