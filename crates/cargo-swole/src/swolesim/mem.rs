@@ -41,8 +41,15 @@ impl Mem {
 		}
 		start < end
 	}
-	/// Records [start, end) with `prot`, splitting whatever it overlaps.
+	/// Records [start, end) with `prot`, splitting whatever it overlaps. Fails on memory both
+	/// writable and executable, since a write to its code would not reach the translations made
+	/// from it; write-then-protect (W^X) code is translated afresh after each change of `prot`,
+	/// which drops the translations of what it covers.
 	pub fn insert(&mut self, start: u64, end: u64, prot: i32, file: Option<(String, u64)>) {
+		assert!(
+			prot & (libc::PROT_WRITE | libc::PROT_EXEC) != libc::PROT_WRITE | libc::PROT_EXEC,
+			"writable and executable guest memory is unsupported"
+		);
 		self.remove(start, end);
 		self.maps.insert(start, Map { end, prot, file });
 	}
@@ -78,6 +85,15 @@ impl Mem {
 						file,
 					},
 				);
+			}
+		}
+	}
+
+	/// Notes the executable parts of [start, end) as dropped, after their contents changed.
+	pub fn discard(&mut self, start: u64, end: u64) {
+		for (s, m) in self.maps.range(..end) {
+			if m.end > start && m.prot & libc::PROT_EXEC != 0 {
+				self.dropped_code.push((*s).max(start)..m.end.min(end));
 			}
 		}
 	}
@@ -244,3 +260,6 @@ pub fn code() -> Result<memmap2::MmapMut, String> {
 	}
 	Ok(write)
 }
+
+#[cfg(test)]
+mod test;

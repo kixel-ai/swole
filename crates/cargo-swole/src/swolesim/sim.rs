@@ -1,13 +1,15 @@
 //! Cachegrind-style cache and branch simulation over the trace buffer, costed per block.
 //!
 //! What a block counts the same on every execution (instructions, accesses, branches) comes
-//! from its static description times its executions; the trace only drives the misses.
+//! from its static description times its executions; the trace drives the misses and what
+//! varies per execution: a `REP` instruction's iterations and a gather's active lanes.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use super::jit::{BlockInfo, Event, Flow, kind};
+use super::jit::{BlockInfo, Flow};
 use super::symbols::Place;
+use super::trace::{self, Event, Record, Rw};
 
 /// A set-associative LRU cache of 64-byte lines, as Cachegrind's `cachesim_setref_is_miss`.
 pub struct Cache {
@@ -54,6 +56,10 @@ impl Cache {
 		true
 	}
 }
+
+/// The simulated caches' bytes and ways, which the guest's CPUID describes too.
+pub const L1: (u32, u32) = (32 << 10, 8);
+pub const LL: (u32, u32) = (8 << 20, 16);
 
 #[derive(Clone, Copy, Default)]
 pub struct Costs(pub [u64; 13]);
@@ -148,8 +154,10 @@ pub struct Sim {
 	i1: Cache,
 	d1: Cache,
 	ll: Cache,
-	/// Per block: executions in [IR], then its misses.
-	pub costs: Vec<Costs>,
+	/// Per block: its executions.
+	pub runs: Vec<u64>,
+	/// Per block: what its executions counted beyond their static description, and its misses.
+	costs: Vec<Costs>,
 	cond: Vec<u8>,
 	history: u64,
 	btb: Vec<u64>,
@@ -160,23 +168,25 @@ pub struct Sim {
 	/// Each completed call's caller in the high 32 bits and callee in the low, with what its
 	/// calls cost.
 	pub calls: HashMap<u64, Call, BuildHasherDefault<Mix>>,
-	/// For `swole inspect`, the misses of each event, and the instruction-cache misses of each
-	/// (block, line), by first-level and last-level miss.
+	/// For `swole inspect`, what each event counted beyond its static description, and the
+	/// instruction-cache misses of each (block, line) by first-level and last-level miss.
 	pub detail: Option<Detail>,
 }
 
 #[derive(Default)]
 pub struct Detail {
-	pub events: HashMap<u32, [u64; 2]>,
+	/// Each event's misses and mispredictions, and a `REP`'s or gather's instructions and accesses.
+	pub events: HashMap<u32, Costs>,
 	pub lines: HashMap<(u32, u16), [u64; 2]>,
 }
 
 impl Sim {
 	pub fn new() -> Sim {
 		Sim {
-			i1: Cache::new(32768, 8),
-			d1: Cache::new(32768, 8),
-			ll: Cache::new(8 << 20, 16),
+			i1: Cache::new(L1.0.into(), L1.1 as usize),
+			d1: Cache::new(L1.0.into(), L1.1 as usize),
+			ll: Cache::new(LL.0.into(), LL.1 as usize),
+			runs: Vec::new(),
 			costs: Vec::new(),
 			cond: vec![1; 1 << 14],
 			history: 0,
@@ -279,26 +289,27 @@ impl Sim {
 		self.costs[block].0[which] += 1;
 		self.shadow.total.0[which] += 1;
 		if let Some(detail) = &mut self.detail {
-			detail.events.entry(event).or_default()[0] += 1;
+			detail.events.entry(event).or_default().0[which] += 1;
 		}
 	}
 
+	/// Simulates one access of `size` (at least 1) bytes at `addr`.
 	#[inline(always)]
-	fn data(&mut self, block: usize, event: u32, addr: u64, size: u64, write: bool) {
-		let (first, last) = (addr >> 6, (addr + size.max(1) - 1) >> 6);
+	fn data(&mut self, block: usize, event: u32, addr: u64, size: u64, rw: Rw) {
+		let (first, last) = (addr >> 6, (addr + size - 1) >> 6);
 		if first == last {
 			if self.d1.miss(first) {
-				self.data_slow(block, event, first, None, write);
+				self.data_slow(block, event, first, None, rw);
 			}
 			return;
 		}
-		self.data_slow(block, event, first, Some(last), write);
+		self.data_slow(block, event, first, Some(last), rw);
 	}
 
 	/// The misses of an access: of `first` alone, which already missed D1, or of every line
 	/// through `last`.
 	#[inline(never)]
-	fn data_slow(&mut self, block: usize, event: u32, first: u64, last: Option<u64>, write: bool) {
+	fn data_slow(&mut self, block: usize, event: u32, first: u64, last: Option<u64>, rw: Rw) {
 		let (mut l1, mut ll) = (false, false);
 		if last.is_none() {
 			l1 = true;
@@ -310,95 +321,65 @@ impl Sim {
 				ll |= self.ll.miss(line);
 			}
 		}
-		let (l1_at, ll_at) = if write { (D1MW, DLMW) } else { (D1MR, DLMR) };
-		for c in [&mut self.costs[block].0, &mut self.shadow.total.0] {
-			c[l1_at] += l1 as u64;
-			c[ll_at] += ll as u64;
+		if !l1 {
+			return;
 		}
-		if let Some(detail) = &mut self.detail
-			&& l1
-		{
-			let d = detail.events.entry(event).or_default();
-			d[0] += 1;
-			d[1] += ll as u64;
+		let (l1_at, ll_at) = match rw {
+			Rw::Write => (D1MW, DLMW),
+			Rw::Read => (D1MR, DLMR),
+		};
+		self.count(block, event, l1_at, 1);
+		self.count(block, event, ll_at, ll as u64);
+	}
+
+	/// Adds `n` to one count of `block` beyond its static description, and to the running total.
+	fn count(&mut self, block: usize, event: u32, at: usize, n: u64) {
+		self.costs[block].0[at] += n;
+		self.shadow.total.0[at] += n;
+		if let Some(detail) = &mut self.detail {
+			detail.events.entry(event).or_default().0[at] += n;
 		}
 	}
 
 	pub fn process(&mut self, trace: &[u64], events: &[Event], infos: &[BlockInfo]) {
 		if self.costs.len() < infos.len() {
 			self.costs.resize(infos.len(), Costs::default());
+			self.runs.resize(infos.len(), 0);
 		}
 		self.events += trace.len() as u64;
-		let mut i = 0;
-		while i < trace.len() {
-			let block = events[trace[i] as usize];
-			debug_assert_eq!(block.kind, kind::BLOCK);
-			i += 1;
-			let b = block.block as usize;
-			let info = &infos[b];
-			self.enter(b as u32, infos);
-			let t = &mut self.shadow.total.0;
-			t[IR] += info.instrs as u64;
-			t[DR] += info.reads as u64;
-			t[DW] += info.writes as u64;
-			t[BC] += info.conds as u64;
-			t[BI] += info.indirects as u64;
-			let c = &mut self.costs[b].0;
-			c[IR] += 1;
-			// The front end fetches the whole block before it executes.
-			for (n, &(_, line)) in info.lines.iter().enumerate() {
-				if self.i1.miss(line) {
-					let ll = self.ll.miss(line);
-					c[I1MR] += 1;
-					c[ILMR] += ll as u64;
-					self.shadow.total.0[I1MR] += 1;
-					self.shadow.total.0[ILMR] += ll as u64;
-					if let Some(detail) = &mut self.detail {
-						let d = detail.lines.entry((b as u32, n as u16)).or_default();
-						d[0] += 1;
-						d[1] += ll as u64;
+		trace::walk(trace, events, infos, &mut Walk { sim: self, infos, b: 0 });
+	}
+
+	/// One iteration per instruction, and one for a REP that runs none; each accesses its
+	/// operands in order, as the hardware's loop would.
+	#[inline(never)]
+	fn record(&mut self, b: usize, event: u32, record: Record) {
+		let at = |rw| if rw == Rw::Write { DW } else { DR };
+		match record {
+			Record::Access(a) => self.data(b, event, a.addr, a.size, a.rw),
+			Record::NoAccess => {}
+			Record::Rep {
+				count,
+				size,
+				first,
+				second,
+			} => {
+				self.count(b, event, IR, count.max(1));
+				self.count(b, event, at(first.rw), count);
+				if let Some(second) = second {
+					self.count(b, event, at(second.rw), count);
+				}
+				for k in 0..count {
+					self.data(b, event, first.element(k), size, first.rw);
+					if let Some(second) = second {
+						self.data(b, event, second.element(k), size, second.rw);
 					}
 				}
 			}
-			let first = info.first_event as usize + 1;
-			for (e, ev) in (first..).zip(&events[first..first + info.events as usize]) {
-				let v = trace[i];
-				i += 1;
-				if ev.kind <= kind::WRITE {
-					self.data(b, e as u32, v, ev.size as u64, ev.kind == kind::WRITE);
-					continue;
-				}
-				match ev.kind {
-					kind::RANGE_READ | kind::RANGE_WRITE => {
-						let count = trace[i];
-						i += 1;
-						self.data(b, e as u32, v, ev.size as u64 * count, ev.kind == kind::RANGE_WRITE);
-					}
-					kind::COND => {
-						let taken = v != 0;
-						let idx = (info.last ^ (self.history << 2)) as usize & (self.cond.len() - 1);
-						let counter = &mut self.cond[idx];
-						let predicted = *counter >= 2;
-						*counter = if taken {
-							(*counter + 1).min(3)
-						} else {
-							counter.saturating_sub(1)
-						};
-						self.history = ((self.history << 1) | taken as u64) & 0xfff;
-						if predicted != taken {
-							self.mispredict(b, e as u32, BCM);
-						}
-					}
-					kind::STACK => self.shadow.rsp = v,
-					kind::INDIRECT => {
-						let slot = &mut self.btb[(info.last as usize >> 2) & 511];
-						let missed = *slot != v;
-						*slot = v;
-						if missed {
-							self.mispredict(b, e as u32, BIM);
-						}
-					}
-					_ => unreachable!(),
+			Record::Gather { size, addrs, active } => {
+				self.count(b, event, DR, active as u64);
+				for &addr in &addrs[..active] {
+					self.data(b, event, addr, size, Rw::Read);
 				}
 			}
 		}
@@ -408,30 +389,111 @@ impl Sim {
 	pub fn block_costs<'a>(&'a self, infos: &'a [BlockInfo]) -> impl Iterator<Item = (usize, Costs)> + 'a {
 		self.costs
 			.iter()
+			.zip(&self.runs)
 			.enumerate()
-			.filter(|(_, c)| !c.is_zero())
-			.map(move |(b, c)| {
+			.filter(|(_, (c, n))| **n != 0 || !c.is_zero())
+			.map(move |(b, (c, &n))| {
 				let mut c = *c;
-				let (i, n) = (&infos[b], c.0[IR]);
-				c.0[IR] = n * i.instrs as u64;
-				c.0[DR] = n * i.reads as u64;
-				c.0[DW] = n * i.writes as u64;
-				c.0[BC] = n * i.conds as u64;
-				c.0[BI] = n * i.indirects as u64;
+				let i = &infos[b];
+				c.0[IR] += n * u64::from(i.instrs - i.reps);
+				c.0[DR] += n * u64::from(i.reads);
+				c.0[DW] += n * u64::from(i.writes);
+				c.0[BC] = n * u64::from(i.conds);
+				c.0[BI] = n * u64::from(i.indirects);
 				(b, c)
 			})
 	}
 
 	/// Zeroes every count, keeping the call stack, whose open calls count from here.
 	pub fn zero(&mut self) {
-		for c in &mut self.costs {
-			*c = Costs::default();
-		}
+		self.costs.fill(Costs::default());
+		self.runs.fill(0);
 		self.shadow.zero();
 		self.calls.clear();
 		if let Some(detail) = &mut self.detail {
 			*detail = Detail::default();
 		}
+	}
+}
+
+/// The simulator walking one trace, the block it is in.
+struct Walk<'a> {
+	sim: &'a mut Sim,
+	infos: &'a [BlockInfo],
+	b: usize,
+}
+
+impl trace::Visit for Walk<'_> {
+	#[inline(always)]
+	fn block(&mut self, block: u32) {
+		let (sim, b) = (&mut *self.sim, block as usize);
+		let info = &self.infos[b];
+		self.b = b;
+		sim.enter(block, self.infos);
+		sim.runs[b] += 1;
+		let t = &mut sim.shadow.total.0;
+		t[IR] += u64::from(info.instrs - info.reps);
+		t[DR] += u64::from(info.reads);
+		t[DW] += u64::from(info.writes);
+		t[BC] += u64::from(info.conds);
+		t[BI] += u64::from(info.indirects);
+		// The front end fetches the whole block before it executes.
+		for (n, &(_, line)) in info.lines.iter().enumerate() {
+			if sim.i1.miss(line) {
+				let ll = sim.ll.miss(line) as u64;
+				for c in [&mut sim.costs[b].0, &mut sim.shadow.total.0] {
+					c[I1MR] += 1;
+					c[ILMR] += ll;
+				}
+				if let Some(detail) = &mut sim.detail {
+					let d = detail.lines.entry((block, n as u16)).or_default();
+					d[0] += 1;
+					d[1] += ll;
+				}
+			}
+		}
+	}
+
+	#[inline(always)]
+	fn access(&mut self, event: u32, a: trace::Access) {
+		self.sim.data(self.b, event, a.addr, a.size, a.rw);
+	}
+
+	#[inline(always)]
+	fn cond(&mut self, event: u32, taken: bool) {
+		let sim = &mut *self.sim;
+		let idx = (self.infos[self.b].last ^ (sim.history << 2)) as usize & (sim.cond.len() - 1);
+		let counter = &mut sim.cond[idx];
+		let predicted = *counter >= 2;
+		*counter = if taken {
+			(*counter + 1).min(3)
+		} else {
+			counter.saturating_sub(1)
+		};
+		sim.history = ((sim.history << 1) | taken as u64) & 0xfff;
+		if predicted != taken {
+			sim.mispredict(self.b, event, BCM);
+		}
+	}
+
+	#[inline(always)]
+	fn indirect(&mut self, event: u32, target: u64) {
+		let sim = &mut *self.sim;
+		let slot = &mut sim.btb[(self.infos[self.b].last as usize >> 2) & 511];
+		let missed = *slot != target;
+		*slot = target;
+		if missed {
+			sim.mispredict(self.b, event, BIM);
+		}
+	}
+
+	#[inline(always)]
+	fn stack(&mut self, rsp: u64) {
+		self.sim.shadow.rsp = rsp;
+	}
+
+	fn record(&mut self, event: u32, record: Record) {
+		self.sim.record(self.b, event, record);
 	}
 }
 

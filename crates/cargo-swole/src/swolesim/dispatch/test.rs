@@ -3,7 +3,7 @@ use crate::swolesim::sim::{D1MR, IR};
 
 fn dbt(code: &mut [u8]) -> Dbt {
 	Dbt::new(
-		Cpuid::new(),
+		Cpuid::default(),
 		process::Launch::new(None, None, String::new(), false),
 		code.as_mut_ptr() as u64,
 	)
@@ -56,7 +56,8 @@ fn handoff_orders_cache_accesses_and_keeps_each_call_on_its_thread() {
 	d.unpark(b);
 	trace(b, &[worker, 0x1000]);
 	d.drain(b);
-	assert_eq!(d.sim.costs[4].0[D1MR], 0, "the first thread warmed the line");
+	let (_, costs) = d.sim.block_costs(&d.jit.infos).find(|&(b, _)| b == 4).unwrap();
+	assert_eq!(costs.0[D1MR], 0, "the first thread warmed the line");
 	assert_eq!(d.sim.stack(), [4]);
 	d.park(b);
 	d.unpark(a);

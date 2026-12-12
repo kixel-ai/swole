@@ -20,9 +20,9 @@ pub const fn ibl_codes(mode: usize) -> u64 {
 	ibl_tags(mode) + 0x10_0000
 }
 pub const TRACE: u64 = 0x80_0000;
-/// Entries of 8 bytes, see [`super::jit::Event`].
 pub const MAP32: u64 = 0x1_0000;
 pub const MAP32_END: u64 = 0x8000_0000;
+/// Entries of 8 bytes, see [`super::trace::Event`].
 pub const TRACE_ENTRIES: u64 = 0x10_0000 / 8;
 
 /// Code caches, one per mode, both within rel32 reach of every guest file mapping.

@@ -5,11 +5,12 @@
 use std::collections::{BTreeMap, HashMap};
 
 use iced_x86::{
-	Code, ConditionCode, Decoder, DecoderOptions, Encoder, FlowControl, Instruction, InstructionInfoFactory,
-	MemoryOperand, Mnemonic, OpAccess, OpKind, Register,
+	Code, CodeSize, ConditionCode, Decoder, DecoderOptions, Encoder, EncodingKind, FlowControl, Instruction,
+	InstructionInfo, InstructionInfoFactory, MemoryOperand, Mnemonic, OpAccess, OpKind, Register, UsedMemory,
 };
 
 use super::state::{self, slot};
+use super::trace::{Event, Kind, Rw};
 
 /// Instructions in a block at most.
 const MAX_INSTRS: usize = 48;
@@ -84,35 +85,8 @@ pub struct Point {
 	pub entries: u64,
 }
 
-/// What a translated block records, in order: an entry naming the block's BLOCK event, then one
-/// for each of its later events (two for a range: address, then element count). The events of a
-/// block are contiguous, so the simulator walks them without ids in the trace.
-#[derive(Clone, Copy)]
-pub struct Event {
-	pub kind: u8,
-	pub size: u32,
-	pub block: u32,
-	/// The instruction of the block it belongs to, by index.
-	pub instr: u16,
-}
-
-pub mod kind {
-	pub const BLOCK: u8 = 0;
-	pub const READ: u8 = 1;
-	pub const WRITE: u8 = 2;
-	/// A REP string operation's whole range, `size` per element.
-	pub const RANGE_READ: u8 = 3;
-	pub const RANGE_WRITE: u8 = 4;
-	/// A conditional branch; its entry is 1 when taken.
-	pub const COND: u8 = 5;
-	/// An indirect jump or call; its entry is the target.
-	pub const INDIRECT: u8 = 6;
-	/// The guest's stack pointer after a call, return, or indirect jump; the entry is its value.
-	pub const STACK: u8 = 7;
-}
-
 /// How a block leaves, which the simulator's shadow call stack follows. Calls, returns, and
-/// indirect jumps end with a [`kind::STACK`] event in the instrumented cache.
+/// indirect jumps end with a [`Kind::Stack`] event in the instrumented cache.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Flow {
 	/// A direct or indirect call.
@@ -127,13 +101,16 @@ pub enum Flow {
 pub struct BlockInfo {
 	pub addr: u64,
 	pub instrs: u32,
+	/// Its `REP` string instructions, whose instructions the trace counts per iteration.
+	pub reps: u32,
 	/// Each instruction's address.
 	pub pcs: Vec<u64>,
 	pub flow: Flow,
 	/// The instruction-cache lines each instruction touches first, in order.
 	pub lines: Vec<(u16, u64)>,
 	pub last: u64,
-	/// What each execution counts in the instrumented cache, the same every time.
+	/// What each execution counts in the instrumented cache, the same every time (a `REP`
+	/// instruction's and a gather's accesses vary, so the trace counts them).
 	pub reads: u32,
 	pub writes: u32,
 	pub conds: u32,
@@ -166,6 +143,8 @@ pub struct Jit {
 
 /// The bytes being emitted into a cache at a known final address.
 struct Emit {
+	/// Trace words already emitted before a possible fault, including vector data.
+	entries: u64,
 	buf: Vec<u8>,
 	base: u64,
 }
@@ -270,50 +249,218 @@ impl Emit {
 		stub
 	}
 
-	/// Appends a trace entry whose id is `id` and whose address is in `addr_reg` (or none).
-	/// Uses rax, spilled to S1.
-	/// Appends one 8-byte trace entry: `imm`, or the address in rcx (then the guest rcx spilled to
-	/// `count_from` as a second entry). Uses rax, spilled to S1; flags untouched.
-	fn record(&mut self, imm: Option<u32>, count_from: Option<u64>) {
+	/// Appends one trace entry for each of `srcs` (or a vector register's bytes, 8 to an entry).
+	/// A slot is copied through rcx, so it follows any rcx source. Uses rax, spilled to S1; flags
+	/// untouched.
+	fn record(&mut self, srcs: &[Src]) {
 		self.store(slot::S0 + 1, state::reg::RAX);
 		self.load(state::reg::RAX, slot::TRACE_PTR);
-		match imm {
-			Some(v) => self.ins(
-				Instruction::with2(Code::Mov_rm64_imm32, MemoryOperand::with_base(Register::RAX), v as i32).unwrap(),
-			),
-			None => self.ins(
-				Instruction::with2(
-					Code::Mov_rm64_r64,
-					MemoryOperand::with_base(Register::RAX),
-					Register::RCX,
-				)
-				.unwrap(),
-			),
-		}
-		let mut len = 8;
-		if let Some(slot) = count_from {
-			self.load(state::reg::RCX, slot);
-			self.ins(
-				Instruction::with2(
-					Code::Mov_rm64_r64,
-					MemoryOperand::with_base_displ(Register::RAX, 8),
-					Register::RCX,
-				)
-				.unwrap(),
-			);
-			len = 16;
+		let mut at = 0;
+		let mut rcx_clobbered = false;
+		for &src in srcs {
+			let to = MemoryOperand::with_base_displ(Register::RAX, at);
+			match src {
+				Src::Imm(v) => self.ins(Instruction::with2(Code::Mov_rm64_imm32, to, v as i32).unwrap()),
+				Src::Rcx => {
+					assert!(!rcx_clobbered, "rcx recorded after a slot");
+					self.ins(Instruction::with2(Code::Mov_rm64_r64, to, Register::RCX).unwrap());
+				}
+				Src::Slot(slot) => {
+					self.load(state::reg::RCX, slot);
+					rcx_clobbered = true;
+					self.ins(Instruction::with2(Code::Mov_rm64_r64, to, Register::RCX).unwrap());
+				}
+				Src::Vector(r) => {
+					let code = if r.is_ymm() {
+						Code::VEX_Vmovdqu_ymmm256_ymm
+					} else {
+						Code::VEX_Vmovdqu_xmmm128_xmm
+					};
+					self.ins(Instruction::with2(code, to, r).unwrap());
+					at += r.size() as i64 - 8;
+				}
+			}
+			at += 8;
 		}
 		self.ins(
 			Instruction::with2(
 				Code::Lea_r64_m,
 				Register::RAX,
-				MemoryOperand::with_base_displ(Register::RAX, len),
+				MemoryOperand::with_base_displ(Register::RAX, at),
 			)
 			.unwrap(),
 		);
+		self.entries += at as u64 / 8;
 		self.store(slot::TRACE_PTR, state::reg::RAX);
 		self.load(state::reg::RAX, slot::S0 + 1);
 	}
+
+	/// Leaves `m`'s effective address in rcx (a gather's vector index left out), with the guest's
+	/// rcx saved in S0 and every other register the guest's. Uses rax, spilled to S1.
+	fn address(&mut self, i: &Instruction, m: &UsedMemory) {
+		use state::reg::*;
+		let index = if m.vsib_size() != 0 { Register::None } else { m.index() };
+		if matches!(m.base(), Register::RIP | Register::EIP) {
+			self.ins(Instruction::with2(Code::Mov_r64_imm64, Register::RCX, i.ip_rel_memory_address()).unwrap());
+		} else if m.base() == Register::None && index == Register::None {
+			self.ins(Instruction::with2(Code::Mov_r64_imm64, Register::RCX, m.displacement()).unwrap());
+		} else {
+			let mut op = MemoryOperand::with_base_index_scale_displ_size(
+				m.base(),
+				index,
+				m.scale(),
+				m.displacement() as i64,
+				if m.base() == Register::None {
+					4
+				} else if m.displacement() == 0 {
+					0
+				} else {
+					1
+				},
+			);
+			if m.displacement() as i64 > i32::MAX as i64 || (m.displacement() as i64) < i32::MIN as i64 {
+				// A 32-bit address size's displacement, already truncated.
+				op.displacement = m.displacement() as u32 as i32 as i64;
+			}
+			self.ins(Instruction::with2(Code::Lea_r64_m, Register::RCX, op).unwrap());
+		}
+		if matches!(m.segment(), Register::FS | Register::GS) {
+			assert_eq!(m.segment(), Register::FS, "gs-relative guest access");
+			self.store(slot::S0 + 1, RAX);
+			self.load(RAX, slot::FS);
+			self.ins(
+				Instruction::with2(
+					Code::Lea_r64_m,
+					Register::RCX,
+					MemoryOperand::with_base_index(Register::RCX, Register::RAX),
+				)
+				.unwrap(),
+			);
+			self.load(RAX, slot::S0 + 1);
+		}
+	}
+}
+
+/// What one trace entry, or a vector register's several, is copied from.
+#[derive(Clone, Copy)]
+enum Src {
+	Imm(u32),
+	Rcx,
+	Slot(u64),
+	Vector(Register),
+}
+
+/// One recorded event of an instruction's memory accesses, with the operands it is computed from
+/// and the vector registers whose bytes it records.
+#[derive(Clone, Debug)]
+pub struct Planned {
+	pub kind: Kind,
+	pub mem: Vec<UsedMemory>,
+	pub regs: Vec<Register>,
+}
+
+fn rw(m: &UsedMemory) -> Option<Rw> {
+	match m.access() {
+		OpAccess::Read | OpAccess::CondRead => Some(Rw::Read),
+		OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite => Some(Rw::Write),
+		_ => None,
+	}
+}
+
+/// What `i` records for its memory accesses, failing on any form whose addresses it cannot
+/// trace exactly.
+pub fn plan(i: &Instruction, info: &InstructionInfo) -> Vec<Planned> {
+	let used: Vec<UsedMemory> = info.used_memory().iter().filter(|m| rw(m).is_some()).copied().collect();
+	let unsupported =
+		|reason: &str| -> ! { panic!("unsupported instruction {:?} at {:#x}: {reason}", i.code(), i.ip()) };
+	let byte = |n: usize| u8::try_from(n).unwrap();
+	if used.iter().any(|m| m.vsib_size() != 0) {
+		if i.encoding() != EncodingKind::VEX {
+			unsupported("AVX-512 gather or scatter");
+		}
+		let [m] = used.as_slice() else {
+			unsupported("gather with several memory operands")
+		};
+		if m.address_size() != CodeSize::Code64 {
+			unsupported("gather with a 32-bit address size");
+		}
+		let size = match i.mnemonic() {
+			Mnemonic::Vgatherdps | Mnemonic::Vgatherqps | Mnemonic::Vpgatherdd | Mnemonic::Vpgatherqd => 4,
+			Mnemonic::Vgatherdpd | Mnemonic::Vgatherqpd | Mnemonic::Vpgatherdq | Mnemonic::Vpgatherqq => 8,
+			_ => unsupported("unknown gather"),
+		};
+		let (index, mask) = (m.index(), i.op2_register());
+		return vec![Planned {
+			kind: Kind::Gather {
+				size,
+				index: byte(m.vsib_size() as usize),
+				scale: byte(m.scale() as usize),
+				index_bytes: byte(index.size()),
+				mask_bytes: byte(mask.size()),
+			},
+			mem: used.clone(),
+			regs: vec![index, mask],
+		}];
+	}
+	if !used.is_empty() && i.has_op_mask() {
+		unsupported("AVX-512 masked memory access");
+	}
+	let masked = match i.mnemonic() {
+		Mnemonic::Maskmovq => unsupported("MMX masked store"),
+		Mnemonic::Maskmovdqu | Mnemonic::Vmaskmovdqu => Some((1, i.op_register(i.op_count() - 1))),
+		Mnemonic::Vmaskmovps | Mnemonic::Vpmaskmovd => Some((4, i.op1_register())),
+		Mnemonic::Vmaskmovpd | Mnemonic::Vpmaskmovq => Some((8, i.op1_register())),
+		_ => None,
+	};
+	if let Some((size, mask)) = masked {
+		let [m] = used.as_slice() else {
+			unsupported("masked access with several memory operands")
+		};
+		return vec![Planned {
+			kind: Kind::Masked {
+				size,
+				rw: rw(m).unwrap(),
+				mask_bytes: byte(mask.size()),
+			},
+			mem: used.clone(),
+			regs: vec![mask],
+		}];
+	}
+	if (i.has_rep_prefix() || i.has_repne_prefix()) && is_string(i) {
+		if used.iter().any(|m| m.address_size() != CodeSize::Code64) {
+			unsupported("REP string operation with a 32-bit address size");
+		}
+		// iced leaves a REP operand's size open, and lists the destination first; each iteration
+		// reads before it writes.
+		let size = byte(i.memory_size().size());
+		assert!(size > 0, "REP string operation of unknown size at {:#x}", i.ip());
+		let mut used = used;
+		used.sort_by_key(|m| rw(m) == Some(Rw::Write));
+		let (first, second) = match used.as_slice() {
+			[a] => (rw(a).unwrap(), None),
+			[a, b] => (rw(a).unwrap(), Some(rw(b).unwrap())),
+			_ => unsupported("REP string operation's operands"),
+		};
+		return vec![Planned {
+			kind: Kind::Rep { size, first, second },
+			mem: used,
+			regs: Vec::new(),
+		}];
+	}
+	used.into_iter()
+		.map(|m| {
+			// An access whose size iced leaves open, such as XSAVEC's, counts its first byte.
+			let size = (m.memory_size().size() as u32).max(1);
+			Planned {
+				kind: match rw(&m).unwrap() {
+					Rw::Read => Kind::Read(size),
+					Rw::Write => Kind::Write(size),
+				},
+				mem: vec![m],
+				regs: Vec::new(),
+			}
+		})
+		.collect()
 }
 
 fn reg_num(r: Register) -> usize {
@@ -355,6 +502,7 @@ impl Jit {
 	fn emit_ibl(c: &mut Cache, mode: usize) {
 		use state::reg::*;
 		let mut e = Emit {
+			entries: 0,
 			buf: Vec::new(),
 			base: c.cursor,
 		};
@@ -401,6 +549,7 @@ impl Jit {
 		);
 		// jrcxz over the miss path to the hit path.
 		let mut miss = Emit {
+			entries: 0,
 			buf: Vec::new(),
 			base: 0,
 		};
@@ -486,7 +635,10 @@ impl Jit {
 		self.translated += 1;
 		let mut decoder = Decoder::with_ip(64, bytes, rip, DecoderOptions::NONE);
 		let mut instrs: Vec<Instruction> = Vec::new();
-		let mut entries = 2u64;
+		let mut plans: Vec<Vec<Planned>> = Vec::new();
+		// The BLOCK entry, and a terminal branch's with the stack pointer a call, return, or
+		// indirect jump records.
+		let mut entries = 3u64;
 		while decoder.can_decode() {
 			let i = decoder.decode();
 			if i.is_invalid() {
@@ -494,65 +646,41 @@ impl Jit {
 			}
 			// Both modes trace accesses, including setup reads of the environment.
 			let info = self.info.info(&i);
-			let reason =
-				if info.used_memory().iter().any(|op| op.vsib_size() != 0) {
-					"gather or scatter"
-				} else if !info.used_memory().is_empty()
-					&& (i.has_op_mask()
-						|| matches!(
-							i.mnemonic(),
-							Mnemonic::Maskmovdqu
-								| Mnemonic::Maskmovq | Mnemonic::Vmaskmovdqu
-								| Mnemonic::Vmaskmovpd | Mnemonic::Vmaskmovps
-								| Mnemonic::Vpmaskmovd | Mnemonic::Vpmaskmovq
-						)) {
-					"masked memory access"
-				} else if i.segment_prefix() == Register::GS
-					|| info.used_registers().iter().any(|r| r.register() == Register::GS)
-					|| matches!(
-						i.mnemonic(),
-						Mnemonic::Rdgsbase
-							| Mnemonic::Wrgsbase | Mnemonic::Swapgs
-							| Mnemonic::Wrfsbase | Mnemonic::Lfs
-							| Mnemonic::Lgs
-					) {
-					"guest segment register access"
-				} else if i.mnemonic() == Mnemonic::Std {
-					"DF=1 string operations"
-				} else if i.has_repne_prefix() && is_string(&i)
-					|| i.has_rep_prefix()
-						&& matches!(
-							i.mnemonic(),
-							Mnemonic::Cmpsb
-								| Mnemonic::Cmpsw | Mnemonic::Cmpsd
-								| Mnemonic::Cmpsq | Mnemonic::Scasb
-								| Mnemonic::Scasw | Mnemonic::Scasd
-								| Mnemonic::Scasq
-						) && is_string(&i)
-				{
-					"early-exit REP string operation"
-				} else if i.is_privileged()
-					|| matches!(
-						i.mnemonic(),
-						Mnemonic::Rdpmc
-							| Mnemonic::Rdpid | Mnemonic::Xsetbv
-							| Mnemonic::Xsave | Mnemonic::Xsave64
-							| Mnemonic::Fxsave | Mnemonic::Fxsave64
-							| Mnemonic::Fnstenv | Mnemonic::Fnsave
-					) {
-					"unvirtualized processor state"
-				} else {
-					""
-				};
+			let reason = if i.segment_prefix() == Register::GS
+				|| info.used_registers().iter().any(|r| r.register() == Register::GS)
+				|| matches!(
+					i.mnemonic(),
+					Mnemonic::Rdgsbase
+						| Mnemonic::Wrgsbase
+						| Mnemonic::Swapgs | Mnemonic::Wrfsbase
+						| Mnemonic::Lfs | Mnemonic::Lgs
+				) {
+				"guest segment register access"
+			} else if i.is_privileged()
+				|| matches!(
+					i.mnemonic(),
+					Mnemonic::Rdpmc
+						| Mnemonic::Rdpid | Mnemonic::Xsetbv
+						| Mnemonic::Xsave | Mnemonic::Xsave64
+						| Mnemonic::Fxsave | Mnemonic::Fxsave64
+						| Mnemonic::Fnstenv
+						| Mnemonic::Fnsave
+				) {
+				"unvirtualized processor state"
+			} else {
+				""
+			};
 			if !reason.is_empty() {
 				panic!("unsupported instruction {:?} at {:#x}: {reason}", i.code(), i.ip());
 			}
-			let accesses = info.used_memory().len() as u64;
-			if !instrs.is_empty() && (instrs.len() >= MAX_INSTRS || entries + 2 * accesses + 3 > MAX_ENTRIES) {
+			let plan = plan(&i, info);
+			let needed: u64 = plan.iter().map(|p| p.kind.entries() as u64).sum();
+			if !instrs.is_empty() && (instrs.len() >= MAX_INSTRS || entries + needed > MAX_ENTRIES) {
 				break;
 			}
-			entries += 2 * accesses;
+			entries += needed;
 			instrs.push(i);
+			plans.push(plan);
 			if ends_block(&i) {
 				break;
 			}
@@ -586,6 +714,7 @@ impl Jit {
 		self.infos.push(BlockInfo {
 			addr: rip,
 			instrs: instrs.len() as u32,
+			reps: 0,
 			pcs: instrs.iter().map(Instruction::ip).collect(),
 			flow,
 			lines,
@@ -600,22 +729,22 @@ impl Jit {
 
 		let c = &self.caches[mode];
 		let mut e = Emit {
+			entries: 0,
 			buf: Vec::new(),
 			base: c.cursor,
 		};
 		self.emit_entry(&mut e, block, key);
 		let n = instrs.len();
-		let mut entries = 1;
-		for (k, i) in instrs.iter().enumerate() {
+		for (k, (i, plan)) in instrs.iter().zip(&plans).enumerate() {
 			let terminal = k == n - 1 && ends_block(i);
 			let at = e.ip();
 			if special(i).is_none() {
-				entries += self.emit_accesses(&mut e, i, block, k as u16);
+				self.emit_accesses(&mut e, i, plan, block, k as u16);
 			}
 			let mut point = Point {
 				rip: i.ip(),
 				undo: Undo::default(),
-				entries,
+				entries: e.entries,
 			};
 			if terminal {
 				self.points.insert(at, point);
@@ -630,6 +759,7 @@ impl Jit {
 						.extend(unsafe { std::slice::from_raw_parts(i.ip() as *const u8, i.len()) });
 				}
 				self.points.insert(at, point);
+				Self::emit_rep_after(&mut e, i, plan);
 			}
 		}
 		if !ends_block(last_i) {
@@ -647,6 +777,7 @@ impl Jit {
 	pub fn translate_hook(&mut self, rip: u64, mode: usize, kind: Special) -> u64 {
 		let c = &self.caches[mode];
 		let mut e = Emit {
+			entries: 0,
 			buf: Vec::new(),
 			base: c.cursor,
 		};
@@ -660,17 +791,16 @@ impl Jit {
 		Self::commit(&mut self.caches[mode], e)
 	}
 
-	/// Records the guest's stack pointer as a [`kind::STACK`] event, leaving registers and flags.
+	/// Records the guest's stack pointer as a [`Kind::Stack`] event, leaving registers and flags.
 	fn stack_event(&mut self, e: &mut Emit, block: u32, instr: u16) {
 		self.new_event(Event {
-			kind: kind::STACK,
-			size: 0,
+			kind: Kind::Stack,
 			block,
 			instr,
 		});
 		e.store(slot::S0 + 2, state::reg::RCX);
 		e.ins(Instruction::with2(Code::Mov_r64_rm64, Register::RCX, Register::RSP).unwrap());
-		e.record(None, None);
+		e.record(&[Src::Rcx]);
 		e.load(state::reg::RCX, slot::S0 + 2);
 	}
 
@@ -690,6 +820,7 @@ impl Jit {
 		);
 		e.store(slot::BLOCKS_LEFT, RCX);
 		let mut flush = Emit {
+			entries: 0,
 			buf: Vec::new(),
 			base: 0,
 		};
@@ -706,91 +837,65 @@ impl Jit {
 		e.buf[imm..imm + 4].copy_from_slice(&id.to_le_bytes());
 		e.load(RCX, slot::S0);
 		let ev = self.new_event(Event {
-			kind: kind::BLOCK,
-			size: 0,
+			kind: Kind::Block,
 			block,
 			instr: 0,
 		});
-		e.record(Some(ev), None);
+		e.record(&[Src::Imm(ev)]);
 	}
 
-	/// Records `i`'s accesses, returning how many trace entries they write.
-	fn emit_accesses(&mut self, e: &mut Emit, i: &Instruction, block: u32, instr: u16) -> u64 {
+	/// Records `i`'s accesses before it runs: each address, or a `REP` operand's starting one,
+	/// which [`Self::emit_rep_after`] completes.
+	fn emit_accesses(&mut self, e: &mut Emit, i: &Instruction, plan: &[Planned], block: u32, instr: u16) {
 		use state::reg::*;
-		let rep = (i.has_rep_prefix() || i.has_repne_prefix()) && is_string(i);
-		let used: Vec<_> = self.info.info(i).used_memory().to_vec();
-		let mut entries = 0;
-		for m in used {
-			let write = match m.access() {
-				OpAccess::Read | OpAccess::CondRead => false,
-				OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite => true,
-				_ => continue,
-			};
-			let size = m.memory_size().size() as u32;
+		for p in plan {
 			let info = &mut self.infos[block as usize];
-			if write {
-				info.writes += 1;
-			} else {
-				info.reads += 1;
+			match p.kind {
+				Kind::Read(_) => info.reads += 1,
+				Kind::Write(_) => info.writes += 1,
+				Kind::Masked { rw: Rw::Read, .. } => info.reads += 1,
+				Kind::Masked { rw: Rw::Write, .. } => info.writes += 1,
+				Kind::Rep { .. } => info.reps += 1,
+				Kind::Gather { .. } => {}
+				Kind::Block | Kind::Cond | Kind::Indirect | Kind::Stack => unreachable!(),
 			}
-			let kind = match (rep, write) {
-				(false, false) => kind::READ,
-				(false, true) => kind::WRITE,
-				(true, false) => kind::RANGE_READ,
-				(true, true) => kind::RANGE_WRITE,
-			};
 			self.new_event(Event {
-				kind,
-				size,
+				kind: p.kind,
 				block,
 				instr,
 			});
-			e.store(slot::S0, RCX);
-			if matches!(m.base(), Register::RIP | Register::EIP) {
-				e.ins(Instruction::with2(Code::Mov_r64_imm64, Register::RCX, i.ip_rel_memory_address()).unwrap());
-			} else if m.base() == Register::None && m.index() == Register::None {
-				e.ins(Instruction::with2(Code::Mov_r64_imm64, Register::RCX, m.displacement()).unwrap());
-			} else {
-				let mut op = MemoryOperand::with_base_index_scale_displ_size(
-					m.base(),
-					m.index(),
-					m.scale(),
-					m.displacement() as i64,
-					if m.base() == Register::None {
-						4
-					} else if m.displacement() == 0 {
-						0
-					} else {
-						1
-					},
-				);
-				if m.displacement() as i64 > i32::MAX as i64 || (m.displacement() as i64) < i32::MIN as i64 {
-					// A 32-bit address size's displacement, already truncated.
-					op.displacement = m.displacement() as u32 as i32 as i64;
+			if let Kind::Rep { .. } = p.kind {
+				for (k, m) in p.mem.iter().enumerate() {
+					e.store(slot::S0, RCX);
+					e.address(i, m);
+					e.store(slot::S0 + 5 + k as u64, RCX);
+					e.load(RCX, slot::S0);
 				}
-				let code = Code::Lea_r64_m;
-				e.ins(Instruction::with2(code, Register::RCX, op).unwrap());
+				continue;
 			}
-			let fs = matches!(m.segment(), Register::FS | Register::GS);
-			if fs {
-				assert_eq!(m.segment(), Register::FS, "gs-relative guest access");
-				e.store(slot::S0 + 1, RAX);
-				e.load(RAX, slot::FS);
-				e.ins(
-					Instruction::with2(
-						Code::Lea_r64_m,
-						Register::RCX,
-						MemoryOperand::with_base_index(Register::RCX, Register::RAX),
-					)
-					.unwrap(),
-				);
-				e.load(RAX, slot::S0 + 1);
-			}
-			e.record(None, rep.then_some(slot::S0));
+			e.store(slot::S0, RCX);
+			e.address(i, &p.mem[0]);
+			let srcs: Vec<Src> = std::iter::once(Src::Rcx)
+				.chain(p.regs.iter().map(|&r| Src::Vector(r)))
+				.collect();
+			e.record(&srcs);
 			e.load(RCX, slot::S0);
-			entries += 1 + u64::from(rep);
 		}
-		entries
+	}
+
+	/// Records each `REP` operand's starting address, saved before the instruction, and the
+	/// address it stopped at.
+	fn emit_rep_after(e: &mut Emit, i: &Instruction, plan: &[Planned]) {
+		use state::reg::*;
+		for p in plan.iter().filter(|p| matches!(p.kind, Kind::Rep { .. })) {
+			for (k, m) in p.mem.iter().enumerate() {
+				e.store(slot::S0, RCX);
+				e.address(i, m);
+				e.store(slot::S0 + 7, RCX);
+				e.record(&[Src::Slot(slot::S0 + 5 + k as u64), Src::Slot(slot::S0 + 7)]);
+				e.load(RCX, slot::S0);
+			}
+		}
 	}
 
 	/// `point` is the guest instruction's, which a push or a load that can fault refines.
@@ -838,8 +943,7 @@ impl Jit {
 				if instrumented {
 					self.infos[block as usize].conds += 1;
 					self.new_event(Event {
-						kind: kind::COND,
-						size: 0,
+						kind: Kind::Cond,
 						block,
 						instr,
 					});
@@ -850,7 +954,7 @@ impl Jit {
 						e.buf[patch..patch + 4].copy_from_slice(&rel.to_le_bytes());
 					}
 					if instrumented {
-						e.record(Some(taken as u32), None);
+						e.record(&[Src::Imm(taken as u32)]);
 					}
 					let id = self.exits.len() as u32;
 					let stub = e.exit(id, true);
@@ -945,8 +1049,7 @@ impl Jit {
 					self.stack_event(e, block, instr);
 					self.infos[block as usize].indirects += 1;
 					self.new_event(Event {
-						kind: kind::INDIRECT,
-						size: 0,
+						kind: Kind::Indirect,
 						block,
 						instr,
 					});
@@ -1083,3 +1186,6 @@ pub fn special(i: &Instruction) -> Option<Special> {
 fn ends_block(i: &Instruction) -> bool {
 	special(i).is_some() || i.flow_control() != FlowControl::Next
 }
+
+#[cfg(test)]
+mod test;

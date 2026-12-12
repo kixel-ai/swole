@@ -11,14 +11,12 @@ use super::sim::{Costs, Sim};
 use super::state::{self, State, reg};
 use super::symbols::Symbolizer;
 use super::thread::{self, Thread};
-use super::{Dump, Report, process, signal};
+use super::{Cpuid, Dump, Report, process, signal};
 
 struct VirtualFile {
 	path: &'static str,
 	len: usize,
 }
-
-pub type Cpuid = BTreeMap<(u32, u32), [u32; 4]>;
 
 pub struct Dbt {
 	pub jit: Jit,
@@ -121,7 +119,7 @@ pub enum Outcome {
 
 impl Dbt {
 	pub fn new(cpuid: Cpuid, launch: process::Launch, writable: u64) -> Self {
-		let xsave_size = cpuid.get(&(0xd, 0)).map_or(512 + 64, |r| u64::from(r[1]));
+		let xsave_size = u64::from(cpuid.get(0xd, 0)[1]).max(512 + 64);
 		Self {
 			jit: Jit::new(writable),
 			mem: Mem::default(),
@@ -216,8 +214,22 @@ impl Dbt {
 				return code;
 			}
 		}
-		let len = (map.end - rip).min(4096) as usize;
-		// SAFETY: [rip, rip + len) lies in a readable guest mapping.
+		// W^X reprotection splits a code arena into separate mappings, and an instruction may
+		// straddle two of them.
+		let mut end = map.end;
+		while end - rip < 4096 {
+			match self.mem.find(end) {
+				Some((s, m))
+					if s == end
+						&& m.prot & (libc::PROT_EXEC | libc::PROT_READ) == (libc::PROT_EXEC | libc::PROT_READ) =>
+				{
+					end = m.end
+				}
+				_ => break,
+			}
+		}
+		let len = (end - rip).min(4096) as usize;
+		// SAFETY: [rip, rip + len) lies in contiguous readable guest mappings.
 		let bytes = unsafe { std::slice::from_raw_parts(rip as *const u8, len) };
 		let code = self.jit.translate(key, rip, mode, bytes);
 		if mode == 1 {
@@ -372,12 +384,13 @@ impl Dbt {
 
 	/// Each function's cost by instruction, with the source line each came from.
 	fn detail(&mut self, blocks: &[(usize, Costs)]) -> Vec<((String, String), Vec<super::Instr>)> {
-		use super::sim::{BC, BCM, BI, BIM, D1MR, D1MW, DLMR, DLMW, DR, DW, I1MR, ILMR, IR};
+		use super::sim::{BC, BI, DR, DW, I1MR, ILMR, IR};
+		use super::trace::{Kind, Rw};
 		let detail = self.sim.detail.take().expect("a detailed simulation");
 		let mut by_pc: HashMap<u64, (u32, Costs)> = HashMap::new();
 		for &(b, _) in blocks {
 			let info = &self.jit.infos[b];
-			let runs = self.sim.costs[b].0[IR];
+			let runs = self.sim.runs[b];
 			let function = self.sim.places[b].function;
 			fn cost(by_pc: &mut HashMap<u64, (u32, Costs)>, pc: u64, function: u32) -> &mut [u64; 13] {
 				&mut by_pc.entry(pc).or_insert((function, Costs::default())).1.0
@@ -395,28 +408,21 @@ impl Dbt {
 			let first = info.first_event as usize + 1;
 			for (e, ev) in (first..).zip(&self.jit.events[first..first + info.events as usize]) {
 				let c = cost(&mut by_pc, info.pcs[ev.instr as usize], function);
-				let [l1, ll] = detail.events.get(&(e as u32)).copied().unwrap_or_default();
+				// What every execution counts; the event's detail adds its misses and what varies.
 				match ev.kind {
-					jit::kind::READ | jit::kind::RANGE_READ => {
-						c[DR] += runs;
-						c[D1MR] += l1;
-						c[DLMR] += ll;
+					Kind::Read(_) | Kind::Masked { rw: Rw::Read, .. } => c[DR] += runs,
+					Kind::Write(_) | Kind::Masked { rw: Rw::Write, .. } => c[DW] += runs,
+					Kind::Cond => c[BC] += runs,
+					Kind::Indirect => c[BI] += runs,
+					// A `REP` counts its instructions per iteration, in its detail.
+					Kind::Rep { .. } => c[IR] -= runs,
+					Kind::Gather { .. } | Kind::Stack => {}
+					Kind::Block => unreachable!("a block event inside a block"),
+				}
+				if let Some(d) = detail.events.get(&(e as u32)) {
+					for (c, d) in c.iter_mut().zip(d.0) {
+						*c += d;
 					}
-					jit::kind::WRITE | jit::kind::RANGE_WRITE => {
-						c[DW] += runs;
-						c[D1MW] += l1;
-						c[DLMW] += ll;
-					}
-					jit::kind::COND => {
-						c[BC] += runs;
-						c[BCM] += l1;
-					}
-					jit::kind::INDIRECT => {
-						c[BI] += runs;
-						c[BIM] += l1;
-					}
-					jit::kind::STACK => {}
-					_ => unreachable!(),
 				}
 			}
 		}
@@ -700,12 +706,7 @@ fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) -> Step {
 		}
 		Special::Cpuid => {
 			let (leaf, sub) = (g[reg::RAX] as u32, g[reg::RCX] as u32);
-			let r = d
-				.cpuid
-				.get(&(leaf, sub))
-				.or_else(|| d.cpuid.get(&(leaf, 0)))
-				.copied()
-				.unwrap_or([0; 4]);
+			let r = d.cpuid.get(leaf, sub);
 			g[reg::RAX] = r[0] as u64;
 			g[reg::RBX] = r[1] as u64;
 			g[reg::RCX] = r[2] as u64;
@@ -890,11 +891,8 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				d.mem.covers(a[0], a[0] + mem::up(a[1])),
 				"mprotect outside guest memory"
 			);
-			assert!(
-				a[2] & libc::PROT_EXEC as u64 == 0,
-				"mprotect of executable guest code is unsupported"
-			);
-			let r = raw(nr, a);
+			// The guest's code runs from translations alone, so its pages never execute.
+			let r = raw(nr, [a[0], a[1], a[2] & !(libc::PROT_EXEC as u64), 0, 0, 0]);
 			if r == 0 {
 				d.mem.protect(a[0], a[0] + mem::up(a[1]), a[2] as i32);
 			}
@@ -1406,14 +1404,20 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			}
 			assert!(d.mem.covers(a[0], a[0] + mem::up(a[1])), "madvise outside guest memory");
 			assert_eq!(advice, libc::MADV_DONTNEED, "unsupported madvise advice {advice}");
+			let end = a[0] + mem::up(a[1]);
 			assert!(
 				d.mem
 					.maps
-					.range(..a[0] + mem::up(a[1]))
+					.range(..end)
 					.all(|(_, map)| map.end <= a[0] || map.file.is_none()),
 				"unsupported madvise on a file mapping"
 			);
-			raw(nr, a)
+			let r = raw(nr, a);
+			if r == 0 {
+				// Discarded code reads back as zeros, so its translations are stale.
+				d.mem.discard(a[0], end);
+			}
+			r
 		}
 		libc::SYS_futex => return futex(d, a, next),
 		libc::SYS_rt_sigprocmask => {
@@ -1622,10 +1626,6 @@ fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 	} else {
 		libc::MAP_FIXED_NOREPLACE
 	};
-	assert!(
-		prot & libc::PROT_EXEC == 0 || (!anon && flags & libc::MAP_PRIVATE != 0 && prot & libc::PROT_WRITE == 0),
-		"untracked executable mapping"
-	);
 	// SAFETY: [at, at + len) is the guest's, free unless the guest asked for MAP_FIXED.
 	let got = unsafe { libc::mmap(at as *mut _, len as usize, prot & !libc::PROT_EXEC, f, fd, off as i64) };
 	if got == libc::MAP_FAILED {
