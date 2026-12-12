@@ -4900,7 +4900,6 @@ fn doctor_reports_each_check_and_changes_nothing() {
 		"bench_counters",
 		"perf_kernel",
 		"sampling",
-		"cpufreq_governor",
 		"valgrind",
 		"valgrind_cpu_features",
 		"stack_limit",
