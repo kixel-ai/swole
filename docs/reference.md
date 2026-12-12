@@ -10,8 +10,7 @@ tree:
   branches under stock Valgrind, one Valgrind process a job, in
   parallel across the host's cores, the same on any x86_64 Linux host that shares its
   [fingerprint](#fingerprints): hosted CI, a self-hosted runner, or an agent's own, with no
-  third-party service in the loop. It replaces CodSpeed's runner over the benchmarks as they are
-  written for it.
+  third-party service in the loop.
 - `swole quick`, an agent's local spot-check, counts them [natively](#quick), once each (and with
   `<base>`, again for each [noise floor](#noise-floors)), with the host's Linux perf counters, 20 to
   50 times faster, and comparable only on hosts like this one.
@@ -22,8 +21,7 @@ tree:
 Each mode also counts each harness benchmark's [heap allocations](#allocations), with no
 privilege, in a pass of its own.
 
-Benchmarks are plain `#[bench]` functions written with [its harness](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md),
-or for `sim`, CodSpeed's compatibility crates.
+Benchmarks are plain `#[bench]` functions written with [its harness](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md).
 
 Three crates:
 
@@ -46,9 +44,7 @@ or Nix build of a revision pairs with the harness at that same revision, since t
 sharing a version pass the check. Outside Nix, put Valgrind 3.20 or later on `PATH`
 for `sim` and `inspect` (but not `inspect --native`), and `objdump` for `inspect`.
 
-The commands below show usage with swole harness targets. CodSpeed targets execute their
-benchmarks during discovery, including `swole list`. Run `swole --help` for the installed
-runner's full command and option list.
+Run `swole --help` for the installed runner's full command and option list.
 
 ```text
 swole sim [<base>] [--benchmarks <file> [--allow-missing]] [--out metrics.json] [--report <file>] [--jobs <n>] [--no-cache] [-- <cargo bench args>]
@@ -89,11 +85,9 @@ profiles keep their configured settings.
 
 ## What it counts
 
-`swole sim` counts, in a Cargo workspace, its benchmark targets, written with [swole](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md)
-or with CodSpeed's compatibility crates (`codspeed-criterion-compat` 6); `quick` and `bench`
-measure only swole's. It builds them once
-with `--cfg codspeed`, which CodSpeed's crates take, as `cargo codspeed build` does, passing any arguments after `--` to Cargo, such as `-p moq-net --bench
-varint`. Every mode builds with the same flags, so switching between them recompiles
+`swole sim` counts, in a Cargo workspace, its benchmark targets, written with [swole](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md),
+as `quick` and `bench` measure them. It builds them once, passing any arguments after `--` to
+Cargo, such as `-p moq-net --bench varint`. Every mode builds with the same flags, so switching between them recompiles
 nothing: `--remap-path-prefix=<workspace>=${workspace}`, so a binary's bytes and debuginfo do not
 move with the checkout's path (a path outside the workspace, such as a registry's under Cargo's
 home, and one a build script bakes in with `env!`, still do), then the environment's rustflags,
@@ -115,16 +109,16 @@ flags the real build's own would, so a flag Cargo cannot build with fails the pr
 the build. The probe links its build script with those flags from a scratch directory, so a flag that names a file relative to the workspace (`-C link-arg=./extra.o`) fails it where the build would not; give such a path absolutely. An `@file` of rustflags is refused, since the fingerprint cannot see inside it. A build whose targets get different flags is refused, since one set goes to every target, as is the
 unstable `host` config's rustflags, which swole would not merge. Where nothing sets rustflags, these are the only flags.
 Each target lists its benchmarks first: a harness target by evaluating their args without running
-a setup or a call (`SWOLE_LIST=1`), one of CodSpeed's crates by running each once natively.
+a setup or a call (`SWOLE_LIST=1`); any other target, such as Criterion's, runs as its `main`
+does with no arguments, and lists none.
 swole runs a harness target only when the `swole` it was built with, whose version its listing
 prints, comes from swole's own release, and the harness refuses a swole of any other, which passes
 its version in `SWOLE_VERSION`: either fails before measuring anything, naming both versions and
 how to align them, since what the two say to each other changes in any release. Then each benchmark runs alone in
-its own Valgrind process, through the harness's `SWOLE_BENCH` or CodSpeed's
-`CODSPEED_ISOLATED_BENCHMARK`. A target that runs no benchmark through either, such as one whose
-`#[bench]`es are all compiled out on the host or have empty args, a plain `main`, or one of CodSpeed's whose every benchmark
-CodSpeed skips, such as one of only `iter_custom`'s, adds none, and swole names it on stderr; a run
-left with no benchmark at all fails. One that runs some through both fails the run: leave it out with `--bench`.
+its own Valgrind process, through the harness's `SWOLE_BENCH`. A target that lists no benchmark
+through the harness, such as one whose `#[bench]`es are all compiled out on the host or have empty
+args, a plain `main`, or one written with Criterion, adds none, and swole names it on stderr; a run
+left with no benchmark at all fails.
 It builds them with `cargo bench`, with itself as the targets' runner, which records how Cargo
 launches each target, its directory and whole environment (`[env]`, `CARGO_MANIFEST_DIR`,
 the library path), instead of running it; every listing and count launches the target the
@@ -132,13 +126,12 @@ same way. Those records live in a directory only the user can read, removed once
 runner a config or the environment sets, for any target, fails the run before anything
 builds, as does, once built, an `[env]` that sets `GLIBC_TUNABLES`, which the fingerprint
 reads from the environment, and an argument for the targets after Cargo's own `--`, which
-neither harness takes: `--benchmarks` chooses benchmarks. Every count, like the
+the harness does not take: `--benchmarks` chooses benchmarks. Every count, like the
 fingerprint, runs the Valgrind on swole's own `PATH`, whatever `PATH` a target gets.
 
 Elsewhere, `sim` counts the programs `--program` names, each a shell command whose program brackets its
-benchmarks itself, with swole's harness or CodSpeed's
-[instrument hooks](https://github.com/CodSpeedHQ/instrument-hooks), after `--build`'s command
-builds them. Each program is one Valgrind process, which
+benchmarks itself, with swole's harness or Callgrind's client requests, after `--build`'s
+command builds them. Each program is one Valgrind process, which
 follows each `exec`, so a command may go through a shell or `just`.
 [`just ffi count`](https://github.com/kixel-ai/rust2/blob/main/ffi/justfile) counts rust2's [binding benchmark](https://github.com/kixel-ai/rust2/blob/main/bench/ffi/README.md)
 this way.
@@ -158,8 +151,6 @@ added, or after a rename, keeps its other suspects' counts, and Kixel Quest read
 passes it with the benchmarks a bisect dispatches it with. A compare fails on such a
 name only when neither side has it, since a change may add or remove a benchmark. A program's benchmarks all
 run even when `--benchmarks` names only some; a Cargo benchmark runs only when named.
-A dump named `Metadata: ...` is the hooks' own description of their integration, never a
-benchmark, so no benchmark may take a name with that prefix: it would go uncounted.
 
 A harness benchmark beside which the process had another thread, one there when its call
 started or ended, or one its call started, which the [preload](#randomness-and-the-clock) sees
@@ -169,23 +160,21 @@ median of the five, with their least and most beside it, marked sampled (`~`): f
 cache misses, branch mispredicts, and estimated cycles alike, in the tables and as `lower` and
 `upper` in `--report`, and for the instructions and estimated cycles, as `lower_value` and
 `upper_value` in `metrics.json`. So does every benchmark whose threads swole cannot see: those of
-CodSpeed's crates and of a `--program`, whose harness runs every benchmark in one process.
+a `--program`, whose harness runs every benchmark in one process.
 A harness benchmark that ran alone counts once: under the preload's
 randomness and clock it repeats exactly, but for an input the host decides, such as the order a
 directory lists its entries in, which no repeat on one host would show.
 
-The instrument hooks' `ADD_DESC` after each benchmark, a request only CodSpeed's Valgrind
-fork knows, leaves an `unknown callgrind client request` warning in the job's Valgrind log,
-under `target/swole/jobs-*`, beside its profiles and output. Each run takes a directory of
-its own there, so runs in one tree never read each other's profiles, and removes it when it
+Each job's Valgrind log sits under `target/swole/jobs-*`, beside its profiles and output. Each
+run takes a directory of its own there, so runs in one tree never read each other's profiles, and removes it when it
 succeeds; a failed run keeps it and names it.
 
 ## Simulated cycles
 
 An instruction count misses what costs a real core most: data laid out so it misses the cache,
 and branches it cannot predict. So every count also runs Callgrind's cache and branch simulation
-(`--cache-sim=yes --branch-sim=yes`), with its caches sized outright, as CodSpeed's runner sizes
-them, rather than from the host's CPUID: a 32 KiB, 8-way first level for instructions
+(`--cache-sim=yes --branch-sim=yes`), with its caches sized outright rather than from the host's
+CPUID: a 32 KiB, 8-way first level for instructions
 (`--I1=32768,8,64`) and one for data (`--D1=32768,8,64`), and an 8 MiB, 16-way last level
 (`--LL=8388608,16,64`), each of 64-byte lines. Valgrind runs with `--command-line-only=yes`, so a
 `.valgrindrc` or `VALGRIND_OPTS`, which could turn on its hardware prefetch model, never changes a
@@ -208,8 +197,7 @@ for each mispredicted branch, whose work the core throws away:
 estimated cycles = Ir + 10 (I1mr + D1mr + D1mw) + 100 (ILmr + DLmr + DLmw) + 20 (Bcm + Bim)
 ```
 
-The weights are KCachegrind's classic cycle estimate's, which CodSpeed's documentation describes
-too, plus a mispredict's typical penalty. They model no real core, so a change of a few percent
+The weights are KCachegrind's classic cycle estimate's, plus a mispredict's typical penalty. They model no real core, so a change of a few percent
 says where to look rather than what a host will time: `bench` times. But the simulation is
 deterministic, so a benchmark that runs alone repeats its every event exactly, as it does its
 instructions, and two layouts or branch patterns that run the same instructions part clearly.
@@ -287,9 +275,8 @@ the executable names, whose startup timer only `LD_DEBUG=statistics` prints, and
 `libc.so.6` inside `pthread_mutex_lock` or `pthread_mutex_cond_lock`, which read it only to back
 off a lock another thread holds, or, in a stripped libc that names only what it exports, outside
 every exported function. Their `rdtscp`, `rdrand`, and `rdseed` fail it as any other library's
-do. A `--program`, and a
-target of CodSpeed's crates, which say nothing of which call they measure, run as built:
-their counts are sampled (`~`) already, never exact.
+do. A `--program`, which says nothing of which call it measures, runs as built: its counts are
+sampled (`~`) already, never exact.
 
 ## Paths and the environment
 
@@ -321,11 +308,7 @@ possible CPUs fails it, where Rust would count every online CPU), fails one that
 the same and reads no host scope, whatever its path's length. A `--program`
 job pads its shell's launch: the program the shell runs keeps that environment but gets its
 own arguments, so a command that expands a checkout's path, such as `"$PWD/target/probe"`,
-still moves with that path's length. And CodSpeed's crates get their workspace relative to its
-Git repository, from which they name each benchmark's file, so they never resolve the
-checkout's path; a benchmark package at the repository's root still does, as does every
-benchmark outside a repository, which CodSpeed names by its absolute path, so their counts
-still move with that path's length. A path a build compiles in, such as a panic's location in a
+still moves with that path's length. A path a build compiles in, such as a panic's location in a
 dependency outside the workspace, is the build's to keep fixed across checkouts; a compare
 counts both its sides from one directory, so it never moves between them.
 
@@ -353,7 +336,7 @@ purpose. So swole hashes what each benchmark reads:
   exists, counts in a series of its own on a host where the path differs.
 
 The variables swole's harness or launch sets, and those Cargo sets for a build or a launch
-(`SWOLE_`, `CODSPEED_`, `CARGO_`, `OUT_DIR`, `LD_PRELOAD`, and the `TARGET`, `PROFILE`, and the
+(`SWOLE_`, `CARGO_`, `OUT_DIR`, `LD_PRELOAD`, and the `TARGET`, `PROFILE`, and the
 like it gives each build script), which name where the checkout is or how Cargo built it, are
 left out. A
 benchmark that read any has its series name the hash beside the fingerprint, such as
@@ -412,8 +395,7 @@ picked, which another host with the same shell would not share: the Nix store, a
 under. A link's target in the Nix store or the build is left off its entry, as `/etc`'s links into
 the store change with each system generation. A count other threads ran beside is already sampled, its spread
 standing for what moves it, so its reads only enter its hash, as `std::thread::spawn`'s first lookup of
-`RUST_MIN_STACK` does. CodSpeed's crates tell the preload nothing of their calls, so only the
-hash covers theirs. Code that walks `environ` itself, or reaches a file through glibc's own
+`RUST_MIN_STACK` does. Code that walks `environ` itself, or reaches a file through glibc's own
 internal calls (`getaddrinfo`'s read of `/etc/hosts`, `realpath`'s lookups) or a raw `syscall`,
 escapes the trace, as it escapes the preload's clock.
 
@@ -496,8 +478,7 @@ changed` or `the variable X changed`. A result depends on:
 - swole itself and the mode's [fingerprint](#fingerprints), Valgrind's launcher, `callgrind`
   tool and preload for `sim`, and how many CPUs it may use (one for `sim`);
 - the benchmark's executable, and the contents of every library the dynamic loader lists for it;
-- its launch: arguments, working directory, and the variables swole's harness, Cargo, and
-  CodSpeed set, which [what a benchmark reads](#what-a-benchmark-reads) leaves out of its trace;
+- its launch: arguments, working directory, and the variables swole's harness and Cargo set, which [what a benchmark reads](#what-a-benchmark-reads) leaves out of its trace;
 - everything its processes read in setup during the counting and allocation passes, traced as
   that section says and observed again: each variable's value, a file's contents, a directory's
   members, a path's metadata, a link's target, a path that was missing, and the success or error
@@ -678,8 +659,7 @@ results can still populate the test cache. Use `--no-fail-fast` to run every bat
 without Valgrind's 20 to 50 times slowdown, with Linux perf counters: its user-space
 instructions (`instructions:u`), the headline, and its cycles, branches, branch mispredicts, and
 L1 data and last-level cache misses, each where the PMU counts it, beside what the process used
-over the call, as [bench](#bench) reports it. A target of CodSpeed's crates, or a `--program`,
-fails the run, as does a host that lets no process count its own instructions, such as a VM
+over the call, as [bench](#bench) reports it. A `--program` fails the run, as does a host that lets no process count its own instructions, such as a VM
 without its PMU passed through, a `kernel.perf_event_paranoid` above 2 without `CAP_PERFMON`, or
 GitHub's hosted runners: swole probes the counters before it builds anything, and names why,
 pointing at `sim` and `bench`. `--out` writes the instructions as
@@ -919,8 +899,7 @@ median per call, which the samples a preemption spoiled cannot move. It stops th
 once the interval around that median is tight, within about 2% either way, checked after 10
 samples and each doubling of them, but not before they have taken 100 ms, nor after they have taken
 3 s, nor with fewer than ten, and a benchmark whose first ten take a second stops there. It reports no interval: load that slows many samples in a row makes them no
-independent evidence of it, so one would look far tighter than a repeat run bears out. A target
-written with CodSpeed's crates fails the run: only a count measures those. The run's timed
+independent evidence of it, so one would look far tighter than a repeat run bears out. The run's timed
 processes are not shimmed for randomness or time, so their randomness, clock, and addresses are
 the host's own, but each one's arguments and environment are padded to 960 KiB with
 `SWOLE_PAD_00` to `_15`, as [a count's are](#paths-and-the-environment) (to less, which macOS's
@@ -958,9 +937,9 @@ suite of 39), and the interval is computed at the significance the
 5% leaves each of nine looks, so that the interval at whichever look stops them still holds the
 change with 95% confidence, as one checked after every pair would not. If one side uses wall-clock
 time and the other times itself, each side calibrates and times independently. The table shows both
-times and `timer changed`. A benchmark only one side has times alone, as added or removed, and a base's benchmarks
-of CodSpeed's crates time as none, as does a target that lists none, as [What it counts](#what-it-counts)
-says, so a base from before a rewrite to the harness still has its head's times reported. A base builds into its worktree's own
+times and `timer changed`. A benchmark only one side has times alone, as added or removed, and a base's target that lists
+none times as none, as [What it counts](#what-it-counts) says, so a base from before a rewrite to
+the harness still has its head's times reported. A base builds into its worktree's own
 `target/`, in place of any target directory the run names. Each side builds only the Cargo
 selectors its own revision has, as [compare](#compare) selects them, the working tree's from its
 files whether committed or not, so a `-p` or `--bench` naming a new or removed package or target
@@ -1628,7 +1607,5 @@ comparing reports. A version moves when a field its reports still write changes 
 retired options' fields, such as the removed `--shard` reports' `shard` and `head_tree`, move none.
 New fields can be ignored by readers of the same version.
 
-A benchmark's name is the one its hooks dump, which for CodSpeed's crates is the file
-relative to the repository, then its group, function, and parameter: the same name CodSpeed
-gave it, so only the measure differs. The harness names its own the same way, by
+A benchmark's name is the one its hooks dump. The harness names its own by
 [file, module, function, and argument](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#names).

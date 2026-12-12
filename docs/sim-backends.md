@@ -263,9 +263,8 @@ What makes `sim` slow is fixed cost per process: Valgrind's start-up (76 ms for 
 plus the target's own start-up at Valgrind's core speed, paid once for each benchmark. A faster
 simulator does not remove that, but not running Valgrind does:
 [local and cross-host reuse](/docs/reference.md#reuse)
-of exact results skip it for every unchanged benchmark, and
-[dropping CodSpeed](/quest/m0/drop-codspeed.md) ends the median of 5 runs that a CodSpeed
-target's benchmarks take today.
+of exact results skip it for every unchanged benchmark. The CodSpeed targets measured here also
+took the median of 5 runs each, which a harness benchmark that runs alone does not.
 
 ### Setup
 
