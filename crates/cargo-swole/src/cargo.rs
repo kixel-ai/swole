@@ -38,9 +38,13 @@ pub const HARNESS_TIME: &str = "SWOLE_TIME";
 /// The variable that has a harness target print its benchmarks' names without running any.
 const HARNESS_LIST: &str = "SWOLE_LIST";
 
-/// The variable passing a harness target the runner's crate version, which it refuses to run
+/// The variable passing a harness target the runner's [`PROTOCOL`], which it refuses to run
 /// under unless it is its own.
-const HARNESS_VERSION: &str = "SWOLE_VERSION";
+const HARNESS_PROTOCOL: &str = "SWOLE_PROTOCOL";
+
+/// The version of the environment and stdout contract between swole's runner and its harness,
+/// raised only when a change to it breaks a release of either: the harness's own copy must equal it.
+const PROTOCOL: u32 = 1;
 
 /// The variable that has a timed harness target start and stop every perf event swole opened on
 /// it with its clock, so a profile samples what a time holds alone.
@@ -55,7 +59,7 @@ pub(crate) const HARNESS_HEAP: &str = "SWOLE_HEAP";
 pub(crate) const HARNESS_ENV: [&str; 10] = [
 	HARNESS_ONLY,
 	HARNESS_LIST,
-	HARNESS_VERSION,
+	HARNESS_PROTOCOL,
 	HARNESS_TIME,
 	HARNESS_PROFILE,
 	HARNESS_HEAP,
@@ -65,8 +69,8 @@ pub(crate) const HARNESS_ENV: [&str; 10] = [
 	crate::ONE_CPU,
 ];
 
-/// What a harness target's listing prints before the crate version it was built with.
-const HARNESS_LISTED_VERSION: &str = "swole version ";
+/// What a harness target's listing prints before the protocol it speaks.
+const HARNESS_LISTED_PROTOCOL: &str = "swole protocol ";
 
 /// A benchmark target cargo built.
 pub(crate) struct Target {
@@ -94,7 +98,7 @@ impl Launch {
 		let mut command = Command::new(executable);
 		command.current_dir(&self.dir).envs(&self.env);
 		scrub(&mut command);
-		command.env(HARNESS_VERSION, env!("CARGO_PKG_VERSION"));
+		command.env(HARNESS_PROTOCOL, PROTOCOL.to_string());
 		command
 	}
 }
@@ -2274,34 +2278,41 @@ fn ran(stdout: &str) -> Result<Option<Vec<String>>, String> {
 		.collect();
 	// The last, which the harness prints right before its names, after any line of a
 	// benchmark's own as its args evaluate.
-	let release = stdout
+	let protocol = stdout
 		.lines()
 		.rev()
-		.find_map(|line| line.strip_prefix(HARNESS_LISTED_VERSION));
-	if names.is_empty() && release.is_none() {
+		.find_map(|line| line.strip_prefix(HARNESS_LISTED_PROTOCOL));
+	if names.is_empty() && protocol.is_none() {
 		return Ok(None);
 	}
-	same_release(release)?;
+	same_protocol(protocol)?;
 	Ok(Some(names))
 }
 
-/// Fails unless `harness`, the version a harness target's listing printed, is this runner's own:
-/// the protocol between them is private, and changes in any release.
-fn same_release(harness: Option<&str>) -> Result<(), String> {
-	let runner = env!("CARGO_PKG_VERSION");
-	let (harness, install) = match harness {
-		Some(harness) if harness == runner => return Ok(()),
-		Some(harness) => (format!("swole's harness {harness}"), harness),
+/// Fails unless `harness`, the protocol a harness target's listing printed, is this runner's own.
+fn same_protocol(harness: Option<&str>) -> Result<(), String> {
+	let version = env!("CARGO_PKG_VERSION");
+	let update_harness = format!(
+		"update the harness with `cargo update -p swole`, raising the workspace's `swole` requirement to \"{version}\" \
+		 if it holds it back"
+	);
+	let (harness, fix) = match harness {
 		None => (
-			"a swole harness that predates the check, which prints no version,".to_owned(),
-			"<the swole version Cargo.lock holds>",
+			"a swole harness that predates protocol versioning".to_owned(),
+			update_harness,
 		),
+		Some(harness) => match harness.parse::<u32>() {
+			Ok(protocol) if protocol == PROTOCOL => return Ok(()),
+			Ok(protocol) if protocol > PROTOCOL => (
+				format!("a swole harness speaking protocol {protocol}"),
+				"install a newer runner with `cargo install cargo-swole`".to_owned(),
+			),
+			_ => (format!("a swole harness speaking protocol {harness}"), update_harness),
+		},
 	};
 	Err(format!(
-		"it was built with {harness} but swole {runner} runs it, and the two must come from the same release. \
-		 For Git builds, use the same revision for both. For registry builds, change the workspace's `swole` \
-		 requirement to \"={runner}\" (`cargo update -p swole` cannot move an exact pin) or install the matching \
-		 runner with `cargo install cargo-swole --version {install}`"
+		"it was built with {harness}, but swole {version} speaks protocol {PROTOCOL}: {fix}. For Git builds, use one \
+		 revision for both"
 	))
 }
 
@@ -2441,8 +2452,9 @@ mod tests {
 
 	#[test]
 	fn lists_each_benchmark_a_target_ran() {
-		let version = format!("\nswole version {}\n", env!("CARGO_PKG_VERSION"));
-		assert_eq!(ran(&version).unwrap(), Some(Vec::new()));
+		assert_eq!(PROTOCOL, 1);
+		let version = "\nswole protocol 1\n";
+		assert_eq!(ran(version).unwrap(), Some(Vec::new()));
 		let out = format!(
 			"a benchmark's own line{version}swole ran benches/a.rs::f[1]\nswole ran benches/a.rs::m::g\nlast time swole ran this benchmark\n"
 		);
@@ -2456,11 +2468,16 @@ mod tests {
 		assert_eq!(ran(&own).unwrap(), Some(vec!["benches/a.rs::f".to_owned()]));
 		let old = ran("swole ran benches/a.rs::f\n").unwrap_err();
 		assert!(old.contains("predates"), "{old}");
-		let other = ran("swole version 0.0.1\nswole ran benches/a.rs::f\n").unwrap_err();
+		assert!(old.contains("cargo update -p swole"), "{old}");
+		let older = ran("swole protocol 0\nswole ran benches/a.rs::f\n").unwrap_err();
+		assert!(older.contains("speaking protocol 0"), "{older}");
+		assert!(older.contains("cargo update -p swole"), "{older}");
+		let newer = ran("swole protocol 2\nswole ran benches/a.rs::f\n").unwrap_err();
+		assert!(newer.contains("speaking protocol 2"), "{newer}");
+		assert!(newer.contains("cargo install cargo-swole"), "{newer}");
 		// A benchmark's own line that looks like the record comes before the harness's.
-		let own = format!("swole version 0.0.1{version}swole ran benches/a.rs::f\n");
+		let own = format!("swole protocol 0{version}swole ran benches/a.rs::f\n");
 		assert!(ran(&own).is_ok());
-		assert!(other.contains("--version 0.0.1"), "{other}");
 	}
 
 	#[test]

@@ -31,13 +31,16 @@ const TIME: &str = "SWOLE_TIME";
 /// does after one, without setting any up or calling it.
 const LIST: &str = "SWOLE_LIST";
 
-/// The variable holding the runner's crate version, which a run it drives must share: the
-/// protocol between them is private, and changes in any release.
-const VERSION: &str = "SWOLE_VERSION";
+/// The variable holding the wire protocol the runner speaks, which a run it drives must share.
+const PROTOCOL_VAR: &str = "SWOLE_PROTOCOL";
 
-/// What a listing prints first, before the harness's crate version, which the runner requires
-/// to equal its own.
-const LISTED_VERSION: &str = "swole version ";
+/// The version of the environment and stdout contract between this harness and swole's runner,
+/// raised only when a change to it breaks a release of either: the runner's own copy must equal it.
+const PROTOCOL: u32 = 1;
+
+/// What a listing prints first, before the harness's [`PROTOCOL`], which the runner requires to
+/// equal its own.
+const LISTED_PROTOCOL: &str = "swole protocol ";
 
 /// What a run prints after each benchmark, before its name, which swole lists them by.
 const RAN: &str = "swole ran ";
@@ -186,7 +189,7 @@ fn run() -> Result<(), String> {
 	// A runner drives a run with `SWOLE_LIST` or `SWOLE_BENCH`, which every release of it sets;
 	// `cargo bench` sets neither, and runs the harness alone.
 	if std::env::var_os(LIST).is_some() || std::env::var_os(ONLY).is_some() {
-		same_release(std::env::var_os(VERSION))?;
+		same_protocol(std::env::var_os(PROTOCOL_VAR))?;
 	}
 	#[cfg(windows)]
 	if std::env::var_os(ONLY).is_some() && std::env::var_os(LIST).is_none() {
@@ -219,8 +222,7 @@ fn run() -> Result<(), String> {
 			// On a fresh line, as a record always starts, since a target's own output may not
 			// have ended one.
 			writeln!(out).map_err(|e| format!("cannot write to stdout: {e}"))?;
-			writeln!(out, "{LISTED_VERSION}{}", env!("CARGO_PKG_VERSION"))
-				.map_err(|e| format!("cannot write to stdout: {e}"))?;
+			writeln!(out, "{LISTED_PROTOCOL}{PROTOCOL}").map_err(|e| format!("cannot write to stdout: {e}"))?;
 			for name in cases.keys() {
 				writeln!(out, "{RAN}{name}").map_err(|e| format!("cannot write to stdout: {e}"))?;
 			}
@@ -397,29 +399,33 @@ fn run() -> Result<(), String> {
 	recorded::check()
 }
 
-/// Fails unless `runner`, the version the runner passed in `SWOLE_VERSION`, is this harness's own.
-fn same_release(runner: Option<std::ffi::OsString>) -> Result<(), String> {
-	let harness = env!("CARGO_PKG_VERSION");
-	let (runner, pin) = match runner {
-		Some(runner) if runner == harness => return Ok(()),
-		Some(runner) => {
-			let runner = runner.to_string_lossy();
-			// A bare version is a compatible range that keeps the locked harness, so only `=` moves it.
-			let pin = format!(
-				" or change the workspace's `swole` requirement to \"={runner}\" (`cargo update -p swole` cannot \
-				 move an exact pin)"
-			);
-			(format!("swole {runner}"), pin)
+/// Fails unless `runner`, the protocol the runner passed in `SWOLE_PROTOCOL`, is this harness's own.
+fn same_protocol(runner: Option<std::ffi::OsString>) -> Result<(), String> {
+	let version = env!("CARGO_PKG_VERSION");
+	let upgrade_runner =
+		format!("install a runner that speaks it with `cargo install cargo-swole --version {version}`");
+	let runner = match runner {
+		None => {
+			return Err(format!(
+				"this benchmark target was built with swole's harness {version}, which speaks protocol {PROTOCOL}, but \
+				 the swole running it predates protocol versioning and sets no {PROTOCOL_VAR}: {upgrade_runner}"
+			));
 		}
-		None => (
-			"a swole that predates the check, which sets no SWOLE_VERSION,".to_owned(),
-			String::new(),
-		),
+		Some(runner) => runner,
+	};
+	let fix = match runner.to_str().and_then(|runner| runner.parse::<u32>().ok()) {
+		Some(runner) if runner == PROTOCOL => return Ok(()),
+		Some(runner) if runner > PROTOCOL => {
+			"update the harness with `cargo update -p swole`, raising the workspace's \
+			 `swole` requirement if it holds it back"
+				.to_owned()
+		}
+		_ => upgrade_runner,
 	};
 	Err(format!(
-		"this benchmark target was built with swole's harness {harness}, but {runner} runs it, and the two \
-		 must come from the same release. For Git builds, use the same revision for both. For registry \
-		 builds, install the matching runner with `cargo install cargo-swole --version {harness}`{pin}"
+		"this benchmark target was built with swole's harness {version}, which speaks protocol {PROTOCOL}, but the \
+		 swole running it speaks protocol {}: {fix}. For Git builds, use one revision for both",
+		runner.to_string_lossy()
 	))
 }
 
@@ -1529,18 +1535,22 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn runs_only_for_a_runner_of_its_own_release() {
-		assert!(same_release(Some(env!("CARGO_PKG_VERSION").into())).is_ok());
-		let other = same_release(Some("0.0.1".into())).unwrap_err();
-		assert!(other.contains("swole 0.0.1 runs it"), "{other}");
-		assert!(other.contains("\"=0.0.1\""), "{other}");
+	fn runs_only_for_a_runner_of_its_own_protocol() {
+		assert_eq!(PROTOCOL, 1);
+		assert!(same_protocol(Some("1".into())).is_ok());
+		let older = same_protocol(Some("0".into())).unwrap_err();
+		assert!(older.contains("speaks protocol 0"), "{older}");
 		assert!(
-			other.contains(&format!("--version {}", env!("CARGO_PKG_VERSION"))),
-			"{other}"
+			older.contains(&format!("--version {}", env!("CARGO_PKG_VERSION"))),
+			"{older}"
 		);
-		let old = same_release(None).unwrap_err();
+		let newer = same_protocol(Some("2".into())).unwrap_err();
+		assert!(newer.contains("speaks protocol 2"), "{newer}");
+		assert!(newer.contains("cargo update -p swole"), "{newer}");
+		let garbled = same_protocol(Some("one".into())).unwrap_err();
+		assert!(garbled.contains("speaks protocol one"), "{garbled}");
+		let old = same_protocol(None).unwrap_err();
 		assert!(old.contains("predates"), "{old}");
-		assert!(!old.contains("requirement"), "{old}");
 	}
 
 	fn nothing() -> Box<dyn Sampler> {
