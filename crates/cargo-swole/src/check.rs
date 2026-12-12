@@ -18,7 +18,8 @@ usage: swole check [options] [-- cargo test args...]
 Builds the Cargo workspace's tests as swole test does, linted by clippy-driver with warnings
 denied, with benches and examples beside them, and the same profile defaults and path remap, but
 runs none, so a swole test after it with the same options compiles nothing. A recorded swole test
-build of the same request whose every package still holds skips Cargo on native Linux.
+build of the same request whose every package still holds skips Cargo on native Linux, leaving
+target/ as it is (--no-cache warms it).
 
 options:
   --no-clippy       build without clippy-driver's lints
@@ -94,6 +95,10 @@ impl BuildConfig {
 		let absolute = dir
 			.canonicalize()
 			.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+		// Without Windows' verbatim `\\?\` prefix, under which a configured relative path's `..`
+		// would not resolve.
+		#[cfg(windows)]
+		let absolute = crate::windows::ordinary(&absolute)?;
 		let config = cargo_config2::Config::load_with_cwd(&absolute)
 			.map_err(|e| format!("cannot read Cargo's configuration: {e}"))?;
 		// Cargo's configuration as a library reads it misses `--config`, which would decide the runner.
