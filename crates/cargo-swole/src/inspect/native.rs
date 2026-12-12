@@ -119,7 +119,7 @@ fn supported(pmus: &Path, vendor: Option<&str>) -> Result<(), String> {
 	Err(format!(
 		"swole inspect --native samples Intel's PEBS or AMD's IBS op alone, and this host's CPU is {}, with no {IBS} \
 		 PMU: another PMU may open {} as imprecise cycles, whose samples land past the instruction that took them. \
-		 Inspect under Valgrind with swole inspect <benchmark>",
+		 Inspect it simulated with swole inspect <benchmark>",
 		vendor.unwrap_or("not x86_64"),
 		perf::Sampling::NAME
 	))

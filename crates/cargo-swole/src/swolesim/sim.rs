@@ -85,14 +85,13 @@ impl Costs {
 
 /// One call on the shadow call stack.
 struct Frame {
-	/// Where its `ret` lands, or for a tail call, where the call it replaced returns.
-	ret: u64,
+	/// The stack pointer just after the call pushed its return address, or for a tail call, that
+	/// of the call it replaced: the frame is live while the guest's stack pointer is at or below.
+	rsp: u64,
 	caller: u32,
 	callee: u32,
 	/// The running total when it was entered.
 	enter: Costs,
-	/// Whether it replaced the frame below it, which returns with it.
-	tail: bool,
 }
 
 /// A hasher for the call edge map's packed (caller, callee) keys, which SipHash would make a
@@ -108,7 +107,9 @@ impl Hasher for Mix {
 		unreachable!("call edges hash as one u64");
 	}
 	fn write_u64(&mut self, key: u64) {
-		self.0 = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+		// The table indexes by the low bits, which alone hold only the callee before folding.
+		let x = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+		self.0 = x ^ (x >> 32);
 	}
 }
 
@@ -139,6 +140,8 @@ pub struct Sim {
 	running: Vec<u32>,
 	/// The last block that belongs to a function, whose exit the next block follows.
 	prev: Option<u32>,
+	/// The guest's stack pointer at the last call, return, or indirect jump.
+	rsp: u64,
 	/// Each completed call's caller in the high 32 bits and callee in the low, with what its
 	/// calls cost.
 	pub calls: HashMap<u64, Call, BuildHasherDefault<Mix>>,
@@ -169,6 +172,7 @@ impl Sim {
 			frames: Vec::new(),
 			running: Vec::new(),
 			prev: None,
+			rsp: 0,
 			calls: HashMap::default(),
 			detail: None,
 		}
@@ -191,21 +195,20 @@ impl Sim {
 		self.prev = None;
 	}
 
-	fn push(&mut self, ret: u64, caller: u32, callee: u32, tail: bool) {
+	fn push(&mut self, rsp: u64, caller: u32, callee: u32) {
 		if self.running.len() <= callee as usize {
 			self.running.resize(callee as usize + 1, 0);
 		}
 		self.running[callee as usize] += 1;
 		self.frames.push(Frame {
-			ret,
+			rsp,
 			caller,
 			callee,
 			enter: self.total,
-			tail,
 		});
 	}
 
-	fn pop(&mut self) -> bool {
+	fn pop(&mut self) {
 		let frame = self.frames.pop().expect("a frame to pop");
 		let running = &mut self.running[frame.callee as usize];
 		*running -= 1;
@@ -220,10 +223,12 @@ impl Sim {
 				call.costs.0[i] += self.total.0[i] - frame.enter.0[i];
 			}
 		}
-		frame.tail
 	}
 
-	/// Follows the control transfer into block `b` from the last block that had a function.
+	/// Follows the control transfer into block `b` from the last block that had a function, as
+	/// Callgrind does: a call pushes a frame, a return or indirect jump pops every frame the stack
+	/// pointer has risen past (a `longjmp` or unwind included), and any other transfer to another
+	/// function's first instruction, a conditional one included, is a tail call.
 	fn enter(&mut self, b: u32, infos: &[BlockInfo]) {
 		let place = self.places[b as usize];
 		if place.skip {
@@ -232,23 +237,22 @@ impl Sim {
 		if let Some(prev) = self.prev {
 			let from = self.places[prev as usize].function;
 			match infos[prev as usize].flow {
-				Flow::Call { ret } => self.push(ret, from, place.function, false),
-				Flow::Return => {
-					let addr = infos[b as usize].addr;
-					// Frames above the one returning were left without a return, as by a longjmp.
-					if let Some(i) = self.frames.iter().rposition(|frame| frame.ret == addr) {
-						while self.frames.len() > i + 1 {
-							self.pop();
-						}
-						while self.pop() && !self.frames.is_empty() {}
+				Flow::Call => self.push(self.rsp, from, place.function),
+				Flow::Return | Flow::IndirectJump => {
+					while self.frames.last().is_some_and(|frame| frame.rsp < self.rsp) {
+						self.pop();
 					}
 				}
-				Flow::Jump if place.entry && place.function != from => {
-					let ret = self.frames.last().map_or(0, |frame| frame.ret);
-					let tail = !self.frames.is_empty();
-					self.push(ret, from, place.function, tail);
-				}
-				Flow::Jump | Flow::Other => {}
+				Flow::Other => {}
+			}
+			let tail = !matches!(infos[prev as usize].flow, Flow::Call | Flow::Return);
+			// With no frame to replace, a tail call's lifetime is unknown, so it opens none.
+			if tail
+				&& place.entry
+				&& place.function != from
+				&& let Some(&Frame { rsp, .. }) = self.frames.last()
+			{
+				self.push(rsp, from, place.function);
 			}
 		}
 		self.prev = Some(b);
@@ -369,6 +373,7 @@ impl Sim {
 							self.mispredict(b, e as u32, BCM);
 						}
 					}
+					kind::STACK => self.rsp = v,
 					kind::INDIRECT => {
 						let slot = &mut self.btb[(info.last as usize >> 2) & 511];
 						let missed = *slot != v;

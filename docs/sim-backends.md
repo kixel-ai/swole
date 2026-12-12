@@ -202,14 +202,15 @@ What the prototype leaves out, each failing loud today unless noted.
 - **`execve` and `--program`.** No exec. `sim --program` runs benchmarks inside a program a shell
   command starts, which needs the translator to follow `execve` and every child process, loading
   each image again in place.
-- **Per-call and per-line attribution.** Closed: SwoleSim follows each translated `call`, `ret`,
-  and tail-call jump on a shadow call stack for callers with inclusive costs (PLT stubs skipped,
-  a recursion counted in its outer call, as Callgrind does), takes each counted allocation's stack
-  from it at the allocator hook, and costs each instruction with its `addr2line` source line for
-  `swole inspect`. On swole's own fixtures its caller edges, allocation sites, and per-line and
-  per-instruction counts match Callgrind's. Returns match frames by return address rather than by
-  stack pointer, so a `longjmp` or unwind closes the frames it skipped only at the next return
-  into an older frame.
+- **Per-call and per-line attribution.** Closed: SwoleSim follows each translated call, return,
+  and indirect jump on a shadow call stack, as Callgrind does: a return or indirect jump pops each
+  frame the guest's stack pointer has risen past (so a `longjmp` or unwind closes what it skipped),
+  any other transfer to another function's first instruction is a tail call, PLT stubs are
+  skipped, and a recursion counts in its outer call. It takes each counted allocation's stack from
+  that stack at the allocator hook, and costs each instruction with its `addr2line` source line for
+  `swole inspect`. Tests check against Callgrind, on swole's fixtures: allocation sites, the call
+  counts of the benchmark's own hot functions' callers, and each line's and instruction's count.
+  Inclusive costs into glibc still differ wherever the two count glibc's own instructions apart.
 - **Self-modifying and JIT code** is noticed only through `munmap` and `mprotect`.
 - **Pass-through syscalls** (`uname`, file reads) and the libraries the guest loads stay
   host-dependent, as under Valgrind, so they must stay in the fingerprint or be pinned.

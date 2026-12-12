@@ -116,7 +116,7 @@ fn arguments(args: &[String]) -> Result<Arguments<'_>, String> {
 	if native && let Some(base) = base {
 		return Err(format!(
 			"swole inspect --native samples one tree, so it takes no <base> ({base}): compare natively with swole bench \
-			 {base}, or by line and instruction under Valgrind with swole inspect <benchmark> {base}"
+			 {base}, or by line and instruction, simulated, with swole inspect <benchmark> {base}"
 		));
 	}
 	// The same parser every mode reads `-- cargo args` with: a native sample builds as bench does.

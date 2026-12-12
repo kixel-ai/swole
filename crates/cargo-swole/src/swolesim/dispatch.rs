@@ -25,6 +25,8 @@ pub struct Dbt {
 	pub syms: Symbolizer,
 	pub heap: super::heap::Heap,
 	pub observe: Observations,
+	/// Each allocator hook's function, named once.
+	hooked: HashMap<u64, u32>,
 	pub mode: usize,
 	pub cpuid: Cpuid,
 	pub exe: String,
@@ -66,6 +68,7 @@ impl Dbt {
 			syms: Symbolizer::default(),
 			heap: Default::default(),
 			observe: Observations::default(),
+			hooked: HashMap::new(),
 			mode: 0,
 			cpuid,
 			exe: String::new(),
@@ -164,6 +167,7 @@ impl Dbt {
 			for range in self.mem.dropped_code.drain(..) {
 				self.heap.hooks.retain(|addr, _| !range.contains(addr));
 				self.observe.hooks.retain(|addr, _| !range.contains(addr));
+				self.hooked.retain(|addr, _| !range.contains(addr));
 			}
 			self.jit.flush();
 		}
@@ -287,6 +291,7 @@ impl Dbt {
 						c[BI] += runs;
 						c[BIM] += l1;
 					}
+					jit::kind::STACK => {}
 					_ => unreachable!(),
 				}
 			}
@@ -455,7 +460,15 @@ fn special(d: &mut Dbt, s: &mut State, kind: Special, next: u64) {
 		Special::Heap(f) => {
 			let stack = d.heap.counting(f).then(|| {
 				d.drain(s);
-				let entry = d.syms.place(&d.mem, next & !jit::BODY).function;
+				let hook = next & !jit::BODY;
+				let entry = match d.hooked.get(&hook) {
+					Some(&entry) => entry,
+					None => {
+						let entry = d.syms.place(&d.mem, hook).function;
+						d.hooked.insert(hook, entry);
+						entry
+					}
+				};
 				// One caller more for realloc, as Callgrind names its callers.
 				let callers = crate::sites::CALLERS + usize::from(f == super::heap::Fn::Realloc);
 				std::iter::once(entry)
