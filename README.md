@@ -6,14 +6,12 @@
 [![docs.rs](https://img.shields.io/docsrs/swole)](https://docs.rs/swole)
 [![license](https://img.shields.io/crates/l/cargo-swole.svg)](#license)
 
-swole measures plain `#[bench]` functions three ways from one build, compares any commit with
+swole measures plain `#[bench]` functions two ways from one build, compares any commit with
 your working tree, and says *why* a benchmark got slower, in output an agent can act on.
 
 - 🎯 **Deterministic.** `sim` counts instructions and simulated cycles under Valgrind: the same
   count on every x86_64 Linux host that shares a fingerprint, so even a tiny change is real.
   A benchmark other threads ran beside is sampled instead, marked `~` with its spread.
-- ⚡ **Fast.** `quick` counts natively with perf counters, 20 to 50 times faster, for the inner
-  edit loop.
 - 🔬 **Real silicon.** `bench` times the working tree paired with a base commit, beside every
   hardware counter the host allows.
 - 🧭 **Explains itself.** A regression names its likely cause and the functions and allocation
@@ -104,7 +102,6 @@ swole sim main      # once main has them: each one's change from main
 
 | command | what it does | where |
 |---|---|---|
-| `swole quick [<base>]` | native instruction counts, judged against learned noise floors | Linux with perf counters |
 | `swole sim [<base>]` | exact Valgrind instruction and simulated cycle counts, for merge gates | x86_64 Linux |
 | `swole bench [<base>]` | paired wall-clock timing with every hardware counter the host allows (none on Windows), for releases | Linux, macOS, Windows |
 | `swole inspect <bench> [<base>]` | hot functions, source lines, and annotated disassembly | x86_64 Linux |
@@ -113,7 +110,7 @@ swole sim main      # once main has them: each one's change from main
 | `swole check` | builds and lints the tests as `swole test` does, running none | Linux, macOS, Windows |
 | `swole doctor` | what this host lets swole measure and test, and how to grant the rest | anywhere |
 
-`quick`, `sim`, and `bench` also count heap allocations (where swole has an interposer: not on Windows or aarch64 Linux) and write
+`sim` and `bench` also count heap allocations (where swole has an interposer: not on Windows or aarch64 Linux) and write
 `--report` JSON and `--out` metrics (with a base, `bench` alone takes `--out`).
 
 ## Compared

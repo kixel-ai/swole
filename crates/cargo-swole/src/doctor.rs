@@ -177,11 +177,9 @@ pub fn doctor(args: &[String]) -> Result<(), String> {
 		[flag] if flag == "--json" => true,
 		_ => return Err(USAGE.to_owned()),
 	};
-	let quick = perf::Host::probe(crate::Mode::Quick)?;
-	let bench = perf::Host::probe(crate::Mode::Bench)?;
+	let bench = perf::Host::probe()?;
 	let exe = Executable::current(bench.perfmon)?;
-	let mut checks = vec![quick_counters(&quick, &exe)];
-	checks.extend(bench_counters(&bench, &exe));
+	let mut checks = Vec::from(bench_counters(&bench, &exe));
 	checks.push(sampling(&bench, &exe, crate::inspect::native::probe()));
 	checks.extend(valgrind(LINUX));
 	checks.push(stack());
@@ -196,15 +194,9 @@ pub fn doctor(args: &[String]) -> Result<(), String> {
 	Ok(())
 }
 
-/// The checks of a `quick` or `sim` run, from what its counter probed.
-pub fn counted(counter: &crate::Counter) -> Result<Vec<Check>, String> {
-	Ok(match counter.host() {
-		Some(host) => vec![quick_counters(host, &Executable::current(host.perfmon)?)],
-		None => vec![hidden(
-			counter.simulator().expect("a counter without a host is sim's"),
-			&counter.hidden_cpu_features(),
-		)],
-	})
+/// The checks of a `sim` run, from what its counter probed.
+pub fn counted(counter: &crate::Counter) -> Vec<Check> {
+	vec![hidden(counter.simulator(), &counter.hidden_cpu_features())]
 }
 
 /// The checks of a `bench` run, from what it probed: its counters.
@@ -324,18 +316,6 @@ fn uncounted(check: Check, host: &perf::Host, exe: &Executable, level: i32, why:
 		check.found(State::Denied, why).fix(privilege(host, exe, level))
 	} else {
 		check.found(State::Unsupported, why)
-	}
-}
-
-/// `quick`'s counters, from the probe of its own PMU, which on a hybrid host may differ from bench's.
-fn quick_counters(host: &perf::Host, exe: &Executable) -> Check {
-	let check = Check::new("quick_counters", &["quick"], "quick's native instruction counts");
-	match &host.perf {
-		Ok(perf) => check.found(
-			State::Available,
-			format!("PMU {} on CPUs {}", perf.pmu.name, perf::list(&perf.pmu.cpus)),
-		),
-		Err(why) => uncounted(check, host, exe, 2, why),
 	}
 }
 
@@ -468,11 +448,11 @@ fn hidden(simulator: &str, features: &[&str]) -> Check {
 	)
 }
 
-/// Whether the stack limit lets `exec` take a padded `sim` or `quick` launch.
+/// Whether the stack limit lets `exec` take a padded `sim` launch.
 fn stack() -> Check {
 	let check = Check::new(
 		"stack_limit",
-		&["quick", "sim", "bench"],
+		&["sim", "bench"],
 		"a padded job's launch, which every run pads so its addresses repeat",
 	);
 	if !cfg!(target_os = "linux") {
@@ -692,10 +672,6 @@ mod tests {
 			);
 		}
 		assert!(counted.detail.contains("above 2"), "{counted:?}");
-		assert_eq!(
-			quick_counters(&host3, &swole).fix,
-			bench_counters(&host3, &swole)[0].fix
-		);
 		// With the capability, or no perf events at all, no setting grants them.
 		for host in [host(Some(3), true, "no PMU"), host(None, false, "no perf events")] {
 			let [counted, kernel] = bench_counters(&host, &swole);
@@ -703,7 +679,6 @@ mod tests {
 				counted,
 				kernel,
 				sampling(&host, &swole, Err(perf::Unsampled::Unsupported("no PMU".to_owned()))),
-				quick_counters(&host, &swole),
 			] {
 				assert_eq!(check.state, State::Unsupported, "{check:?}");
 				assert!(check.fix.is_empty(), "{check:?}");

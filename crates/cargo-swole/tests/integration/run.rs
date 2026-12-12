@@ -678,13 +678,13 @@ fn a_program_inherits_no_harness_variable() {
 }
 
 /// A benchmark's recorded counts, through each of a count's outputs: the table, `--report`, and
-/// `--out`, exact for a call alone and sampled for one another thread adds to, under sim, and
-/// under quick on a host that exposes perf counters.
+/// `--out`, exact for a call alone and sampled for one another thread adds to, under sim.
 #[test]
-fn carries_recorded_counts_through_sim_and_quick() {
+fn carries_recorded_counts_through_sim() {
 	let dir = scratch("recorded");
 	let file = "crates/swole/benches/recorded.rs::";
-	for mode in ["sim", "quick"] {
+	{
+		let mode = "sim";
 		let metrics = dir.join(format!("{mode}.json"));
 		let report = dir.join(format!("{mode}-report.json"));
 		let out = target(
@@ -701,9 +701,6 @@ fn carries_recorded_counts_through_sim_and_quick() {
 		.output()
 		.unwrap();
 		let err = String::from_utf8_lossy(&out.stderr);
-		if mode == "quick" && !out.status.success() && err.contains("quick counts with perf counters, and") {
-			continue;
-		}
 		assert!(out.status.success(), "{mode}: {err}");
 		let table = String::from_utf8(out.stdout).unwrap();
 		assert!(
@@ -766,7 +763,7 @@ fn rejects_recorded_counter_overflow() {
 	let list = dir.join("list");
 	let name = "crates/swole/benches/recorded.rs::overflowing[enabled]";
 	std::fs::write(&list, format!("{name}\n")).unwrap();
-	for mode in ["sim", "quick", "bench"] {
+	for mode in ["sim", "bench"] {
 		let metrics = dir.join(format!("{mode}.json"));
 		let out = target(
 			"recorded",
@@ -782,9 +779,6 @@ fn rejects_recorded_counter_overflow() {
 		.output()
 		.unwrap();
 		let err = String::from_utf8_lossy(&out.stderr);
-		if mode == "quick" && !out.status.success() && err.contains("quick counts with perf counters, and") {
-			continue;
-		}
 		assert!(!out.status.success(), "{mode} reported a wrapped count: {err}");
 		assert!(
 			err.contains(&format!("{name}: the swole::Counter audit_total overflowed")),
@@ -1022,11 +1016,6 @@ fn counts_each_harness_benchmark_alone_without_its_setup() {
 	assert_eq!(some.keys().collect::<Vec<_>>(), [&format!("{file}sized[2000]")]);
 }
 
-/// Each count and name of the table `run` prints.
-fn table(stdout: &[u8]) -> std::collections::BTreeMap<String, u64> {
-	rows(stdout).map(|(name, count, _)| (name, count)).collect()
-}
-
 /// Each name of the table `run` prints whose count is sampled (`~`).
 fn sampled(stdout: &[u8]) -> Vec<String> {
 	rows(stdout)
@@ -1059,131 +1048,6 @@ fn rows(stdout: &[u8]) -> impl Iterator<Item = (String, u64, bool)> {
 		})
 		.collect::<Vec<_>>()
 		.into_iter()
-}
-
-/// The fixture's benchmarks that run another thread.
-const THREADED: [&str; 3] = ["handed", "spawned[100000]", "spawned[10000]"];
-
-/// A file naming each of the fixture's benchmarks that runs no other thread, one a line.
-fn single_threaded(dir: &Path) -> PathBuf {
-	let file = "crates/swole/benches/fixture.rs::";
-	let names = [
-		"alone",
-		"borrowed",
-		"dropped",
-		"generic[4000]",
-		"inner::nested[a]",
-		"inner::nested[bc]",
-		"sized[1000]",
-		"sized[2000]",
-		"sized[4000]",
-		"slept",
-		"stepped",
-		"timed",
-		"unstable[1000]",
-		"unstable[8000]",
-		"word[word]",
-	];
-	let list = dir.join("single-threaded");
-	std::fs::write(&list, names.map(|name| format!("{file}{name}\n")).concat()).unwrap();
-	list
-}
-
-/// On a host that exposes perf counters, they count what Valgrind does: the calling thread's
-/// exactly, read in user space, for a benchmark that runs no other thread, and every thread's,
-/// sampled, with counters each inherits, for one that does. On one that exposes none, as a hosted
-/// CI runner, the run fails, saying so.
-#[test]
-fn counts_with_perf_counters_what_valgrind_does() {
-	let dir = scratch("quick-single");
-	let file = "crates/swole/benches/fixture.rs::";
-	let report = dir.join("report.json");
-	let out = harness(&["quick", "--report", report.to_str().unwrap()]);
-	let err = String::from_utf8_lossy(&out.stderr);
-	if !out.status.success() && err.contains("quick counts with perf counters, and") {
-		return;
-	}
-	assert!(out.status.success(), "{err}");
-	// Each counter's share of a byte, of a benchmark that declares its bytes.
-	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(report).unwrap()).unwrap();
-	let head = &report["benchmarks"][format!("{file}sized[2000]")]["head"];
-	let instructions = head["instructions:u"]["value"].as_f64().unwrap();
-	let per_byte = head["instructions:u/byte"]["value"].as_f64().unwrap();
-	assert!((per_byte * 2000.0 / instructions - 1.0).abs() < 1e-3, "{head}");
-	assert!(head.get("throughput").is_none(), "{head}");
-	assert_eq!(
-		report["benchmarks"][format!("{file}timed")]["self_timed"],
-		true,
-		"{report:#}"
-	);
-	let all = table(&out.stdout);
-	let sim = harness(&["sim"]);
-	assert!(sim.status.success(), "{}", String::from_utf8_lossy(&sim.stderr));
-	let valgrind = table(&sim.stdout);
-	assert_eq!(all.keys().collect::<Vec<_>>(), valgrind.keys().collect::<Vec<_>>());
-	assert_eq!(all.len(), 18);
-	// The threaded ones alone are sampled, each counting the other thread's spins as Valgrind
-	// does, within what the scheduler and the thread's start move.
-	let threaded: Vec<String> = THREADED.iter().map(|name| format!("{file}{name}")).collect();
-	assert_eq!(sampled(&out.stdout), threaded);
-	assert!(
-		out.stdout.windows(b"(~)".len()).any(|window| window == b"(~)"),
-		"{}",
-		String::from_utf8_lossy(&out.stdout)
-	);
-	for name in &threaded {
-		let (count, under) = (all[name], valgrind[name]);
-		let ratio = count as f64 / under as f64;
-		assert!(
-			(0.97..1.03).contains(&ratio),
-			"{name}: {count} natively, {under} under Valgrind"
-		);
-	}
-	assert!(all[&format!("{file}handed")] > 400_000, "{all:?}");
-	assert!(all[&format!("{file}spawned[100000]")] > 400_000, "{all:?}");
-	let list = single_threaded(&dir);
-	let list = list.to_str().unwrap();
-	let perf: std::collections::BTreeMap<String, u64> =
-		all.into_iter().filter(|(name, _)| !threaded.contains(name)).collect();
-	assert_eq!(perf.len(), 15);
-	for (name, &count) in &perf {
-		// The same instructions, but for each bracket's own few dozen.
-		let under = valgrind[name];
-		assert!(
-			count.abs_diff(under) < 100,
-			"{name}: {count} natively, {under} under Valgrind"
-		);
-	}
-	// A count reads the counters in user space, the same few instructions around every call,
-	// whatever follows it, and exactly so on every run.
-	let (alone, dropped) = (perf[&format!("{file}alone")], perf[&format!("{file}dropped")]);
-	assert!(alone.abs_diff(dropped) < 16, "{alone} {dropped}");
-	// A call that sleeps leaves the CPU and its counters move, which moves its count not at all:
-	// it is as far from Valgrind's as `alone`'s.
-	let gap = |name: &str| {
-		let name = format!("{file}{name}");
-		perf[&name] as i64 - valgrind[&name] as i64
-	};
-	assert!(
-		gap("slept").abs_diff(gap("alone")) < 16,
-		"{} {}",
-		gap("slept"),
-		gap("alone")
-	);
-	// Repeat counts stay tight for short calls (at most a few instructions if a hardware interrupt
-	// lands under load) and close for longer ones.
-	let again = table(&harness(&["quick", "--benchmarks", list]).stdout);
-	assert_eq!(perf.keys().collect::<Vec<_>>(), again.keys().collect::<Vec<_>>());
-	let short = perf.values().filter(|&&count| count < 5000).count();
-	assert_eq!(short, 12, "{perf:?}");
-	for (name, &count) in &perf {
-		let other = again[name];
-		if count < 5000 {
-			assert!(count.abs_diff(other) <= 4, "{name}: {count} then {other}");
-		} else {
-			assert!(count.abs_diff(other) < 16, "{name}: {count} then {other}");
-		}
-	}
 }
 
 #[test]
@@ -1559,85 +1423,6 @@ fn main() {
 	}
 }
 
-/// `quick` runs each benchmark target from a copy of its own, made once per run: a build that
-/// relinks the executable Cargo built mid-run, as a concurrent `cargo` of a shared target
-/// directory can, then neither fails a later process's exec with `ETXTBSY` in the linker's
-/// rename-to-close window nor swaps the binary that process measures. Here the first process that
-/// measures replaces Cargo's executable with a script that fails, as the linker renames a new one
-/// over it, before the native heap pass and any later pass launch.
-#[test]
-fn quick_runs_a_copy_of_a_target_relinked_mid_run() {
-	use std::io::Write;
-
-	let dir = scratch("quick-relinked");
-	package(&dir, "relinked", "x", &[]);
-	let repo = dir.join("relinked");
-	// Cargo's default target/tmp places this scratch package inside swole's workspace.
-	std::fs::OpenOptions::new()
-		.append(true)
-		.open(repo.join("Cargo.toml"))
-		.unwrap()
-		.write_all(b"\n[workspace]\n")
-		.unwrap();
-	std::fs::copy(
-		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
-		repo.join("Cargo.lock"),
-	)
-	.unwrap();
-	std::fs::write(
-		repo.join("benches/x.rs"),
-		r##"
-#[swole::bench]
-fn spin() -> u64 { std::hint::black_box(42) }
-
-fn main() {
-	if std::env::var_os("SWOLE_LIST").is_none() {
-		let deps = std::path::PathBuf::from(std::env::var_os("SWOLE_TEST_RELINK").unwrap());
-		let built = std::fs::read_dir(&deps)
-			.unwrap()
-			.map(|entry| entry.unwrap().path())
-			.find(|path| {
-				let name = path.file_name().unwrap().to_str().unwrap();
-				name.starts_with("x-") && !name.contains('.')
-			})
-			.unwrap();
-		let first = std::fs::read(&built).unwrap() != b"#!/bin/sh\nexit 3\n";
-		if first {
-			use std::os::unix::fs::PermissionsExt;
-			let next = deps.join("relinked.tmp");
-			std::fs::write(&next, "#!/bin/sh\nexit 3\n").unwrap();
-			std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755)).unwrap();
-			std::fs::rename(&next, &built).unwrap();
-		}
-	}
-	swole::main();
-}
-"##,
-	)
-	.unwrap();
-	let target = dir.join("target");
-	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
-		.args(["quick", "--no-cache"])
-		.current_dir(&repo)
-		.env("CARGO_TARGET_DIR", &target)
-		.env("CARGO_NET_OFFLINE", "true")
-		.env("SWOLE_TEST_RELINK", target.join("release/deps"))
-		.output()
-		.unwrap();
-	let err = String::from_utf8_lossy(&out.stderr);
-	if !out.status.success() && err.contains("quick counts with perf counters, and") {
-		return;
-	}
-	assert!(out.status.success(), "{err}");
-	// The relink happened, so every process after the first ran swole's copy.
-	let relinked = std::fs::read_dir(target.join("release/deps"))
-		.unwrap()
-		.map(|entry| entry.unwrap().path())
-		.filter(|path| std::fs::read(path).is_ok_and(|bytes| bytes == b"#!/bin/sh\nexit 3\n"))
-		.count();
-	assert_eq!(relinked, 1, "{err}");
-}
-
 /// The library of a package whose benchmark calls `encode` and `decode`, the second spending
 /// `rounds` on each call, neither inlined.
 fn codec(rounds: u64) -> String {
@@ -1805,10 +1590,10 @@ fn compares_a_selection_only_one_side_has() {
 	)
 	.unwrap();
 	package(&repo, "b", "y", &["f"]);
-	// Compare from `dir`, in `mode`, with the `cargo` args.
-	let run = |dir: &Path, mode: &str, cargo: &[&str]| {
+	// Compare from `dir` with the `cargo` args.
+	let run = |dir: &Path, cargo: &[&str]| {
 		Command::new(env!("CARGO_BIN_EXE_swole"))
-			.args([mode, "HEAD"])
+			.args(["sim", "HEAD"])
 			.arg("--")
 			.args(cargo)
 			.current_dir(dir)
@@ -1818,7 +1603,7 @@ fn compares_a_selection_only_one_side_has() {
 			.output()
 			.unwrap()
 	};
-	let compare = |cargo: &[&str]| run(&repo, "sim", cargo);
+	let compare = |cargo: &[&str]| run(&repo, cargo);
 	let out = compare(&["-p", "a", "--package=b", "--bench", "x", "--bench=y", "-F", "b/f"]);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(out.status.success(), "{err}");
@@ -1857,21 +1642,12 @@ fn compares_a_selection_only_one_side_has() {
 	// So does the directory of a package only the head has, even once a run left the head's
 	// build output in it.
 	for _ in 0..2 {
-		let out = run(&repo.join("b"), "sim", &["--features", "f"]);
+		let out = run(&repo.join("b"), &["--features", "f"]);
 		let err = String::from_utf8_lossy(&out.stderr);
 		assert!(out.status.success(), "{err}");
 		let table = results(&out.stdout);
 		assert_eq!(table.lines().take_while(|line| !line.is_empty()).count(), 3, "{table}");
 		assert!(row(&table, "b").ends_with("| added |"), "{table}");
-	}
-
-	// Under perf counters, the empty side carries the counted side's fingerprint.
-	let out = run(&repo, "quick", &["-p", "b", "--features", "b/f"]);
-	let err = String::from_utf8_lossy(&out.stderr);
-	if out.status.success() {
-		assert!(row(&String::from_utf8(out.stdout).unwrap(), "b").ends_with("| added |"));
-	} else {
-		assert!(err.contains("quick counts with perf counters, and"), "{err}");
 	}
 
 	// Without `-p`, the base leaves out the feature of a package it lacks.
@@ -2514,25 +2290,20 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	std::fs::write(repo.join("a/host-path.txt"), probe.to_str().unwrap()).unwrap();
 	assert_eq!(host(&repo).0, missing);
 
-	// A read inside a count fails it, naming each, natively too where perf counters are allowed.
-	for mode in ["sim", "quick"] {
-		let (out, _) = run(mode, &repo, &[("ENVFP_INSIDE", "1")], &["--", "--bench", "inside"]);
-		let err = String::from_utf8_lossy(&out.stderr);
-		assert!(!out.status.success(), "{mode}: {err}");
-		if mode == "quick" && err.contains("quick counts with perf counters, and") {
-			continue;
-		}
-		assert!(
-			err.contains("a/benches/inside.rs::variable: its measured call read the environment variable ENVFP_INSIDE"),
-			"{mode}: {err}"
-		);
-		assert!(
-			err.contains("a/benches/inside.rs::path: its measured call called statx on /envfp-inside"),
-			"{mode}: {err}"
-		);
-		assert!(!err.contains("inside.rs::once: its measured call"), "{mode}: {err}");
-		assert!(!err.contains("inside.rs::threaded: its measured call"), "{mode}: {err}");
-	}
+	// A read inside a count fails it, naming each.
+	let (out, _) = run("sim", &repo, &[("ENVFP_INSIDE", "1")], &["--", "--bench", "inside"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success(), "{err}");
+	assert!(
+		err.contains("a/benches/inside.rs::variable: its measured call read the environment variable ENVFP_INSIDE"),
+		"{err}"
+	);
+	assert!(
+		err.contains("a/benches/inside.rs::path: its measured call called statx on /envfp-inside"),
+		"{err}"
+	);
+	assert!(!err.contains("inside.rs::once: its measured call"), "{err}");
+	assert!(!err.contains("inside.rs::threaded: its measured call"), "{err}");
 	// The first round alone shows the reads that fail the run, so a sampled benchmark beside them
 	// never counts again, while alone its read passes.
 	let marks = cache.join("marks");
@@ -2554,19 +2325,6 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	assert!(!out.status.success());
 	// Four repeat rounds, each a process of its own, ran alone and none beside the failures.
 	assert_eq!(beside + 4, alone, "{}", String::from_utf8_lossy(&out.stderr));
-	// Natively, the benchmarks read what they read under Valgrind, and swole's own `LD_PRELOAD`,
-	// which the harness looks up, enters no hash.
-	let (out, report) = run("quick", &repo, &[], &["--", "--bench", "e"]);
-	let err = String::from_utf8_lossy(&out.stderr);
-	if !err.contains("quick counts with perf counters, and") {
-		let report = report.unwrap_or_else(|| panic!("{err}"));
-		let hash = |name: &str| report["benchmarks"][format!("a/benches/e.rs::{name}")]["env"].clone();
-		assert_eq!(
-			(hash("branch"), hash("file[fixture.bin]"), hash("plain")),
-			(branch, file, plain),
-			"{report:#}"
-		);
-	}
 }
 
 #[test]
@@ -2772,7 +2530,7 @@ fn main() { swole::main(); }
 
 	let run_swole = |args: &[&str]| {
 		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
-		// Bench never reuses a result; quick's are fresh here, as every count a test proves repeats.
+		// Bench never reuses a result; sim's are fresh here, as every count a test proves repeats.
 		command
 			.args(&args[..1])
 			.args((args[0] != "bench").then_some("--no-cache"));
@@ -2788,11 +2546,8 @@ fn main() { swole::main(); }
 
 	let list = dir.join("c11");
 	std::fs::write(&list, "benches/workers.rs::c11_worker\n").unwrap();
-	let out = run_swole(&["quick", "--benchmarks", list.to_str().unwrap()]);
+	let out = run_swole(&["sim", "--benchmarks", list.to_str().unwrap()]);
 	let err = String::from_utf8_lossy(&out.stderr);
-	if !out.status.success() && err.contains("quick counts with perf counters, and") {
-		return;
-	}
 	assert!(out.status.success(), "{err}");
 	// A C11 thread is seen too, so the count is every thread's, sampled.
 	assert_eq!(sampled(&out.stdout), ["benches/workers.rs::c11_worker"]);
@@ -2817,14 +2572,21 @@ fn main() { swole::main(); }
 			.is_some_and(|line| line.starts_with("libc: ") && line.contains("build-id "))),
 		"{host:?}"
 	);
-	// Seen only by the timed samples, so every counter pass counts every thread, sampled.
+	// Seen only by the timed samples, under the preload that counts thread starts, so every
+	// counter pass counts every thread, sampled. Without perf counters, bench loads no such
+	// preload and times by wall clock alone, so it cannot see a worker joined inside a call.
 	let entry = &report["benchmarks"]["benches/workers.rs::late_worker"];
-	assert_eq!(entry["threaded"], true, "{entry}");
-	let instructions = &entry["head"]["instructions:u"];
-	assert!(
-		instructions["lower"].is_number() && instructions["upper"].is_number(),
-		"{entry}"
-	);
+	if host
+		.iter()
+		.any(|line| line.as_str().is_some_and(|line| line.starts_with("perf: tier")))
+	{
+		assert_eq!(entry["threaded"], true, "{entry}");
+		let instructions = &entry["head"]["instructions:u"];
+		assert!(
+			instructions["lower"].is_number() && instructions["upper"].is_number(),
+			"{entry}"
+		);
+	}
 }
 
 /// A workspace at `dir` of one package, `a`, whose benchmark target `x` is built where its
@@ -2848,7 +2610,7 @@ fn swole(dir: &Path, args: &[&str]) -> Output {
 	let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
 	// A count is fresh unless a test says otherwise, since these prove what one repeats.
 	command.arg(args[0]);
-	if matches!(args[0], "quick" | "sim") {
+	if args[0] == "sim" {
 		command.arg("--no-cache");
 	}
 	command
@@ -3196,13 +2958,6 @@ fn main() {
 		"{}",
 		String::from_utf8_lossy(&out.stderr)
 	);
-	let out = swole(&first, &["quick"]);
-	let err = String::from_utf8_lossy(&out.stderr);
-	if out.status.success() {
-		assert!(!err.contains("Compiling "), "{err}");
-	} else {
-		assert!(err.contains("quick counts with perf counters, and"), "{err}");
-	}
 	let out = swole(&first, &["sim"]);
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	assert!(!String::from_utf8_lossy(&out.stderr).contains("Compiling "));
@@ -3210,102 +2965,6 @@ fn main() {
 	let out = swole(&first, &["list"]);
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	assert!(!String::from_utf8_lossy(&out.stderr).contains("Compiling "));
-}
-
-#[test]
-fn judges_a_quick_change_by_the_noise_it_learned_of_the_working_tree() {
-	let repo = scratch("compare-noise");
-	let cache = scratch("compare-noise-cache");
-	git(&repo, &["init", "--quiet"]);
-	std::fs::copy(
-		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
-		repo.join("Cargo.lock"),
-	)
-	.unwrap();
-	std::fs::write(
-		repo.join("Cargo.toml"),
-		"[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n",
-	)
-	.unwrap();
-	package(&repo, "a", "x", &[]);
-	git(&repo, &["add", "."]);
-	git(&repo, &["commit", "--quiet", "-m", "base"]);
-	let run = |extra: &[&str]| {
-		Command::new(env!("CARGO_BIN_EXE_swole"))
-			.args(["quick", "HEAD"])
-			.args(extra)
-			.args(["--", "-p", "a"])
-			.current_dir(&repo)
-			.env("XDG_CACHE_HOME", &cache)
-			.env("CARGO_TARGET_DIR", common::tmpdir().join("compare-noise-target"))
-			.env("CARGO_NET_OFFLINE", "true")
-			.output()
-			.unwrap()
-	};
-	// Twice the work in the working tree, which no two counts of the same code differ by.
-	let bench = repo.join("a/benches/x.rs");
-	let source = std::fs::read_to_string(&bench).unwrap();
-	std::fs::write(&bench, source.replace("1000u64", "2000u64")).unwrap();
-	let report = repo.join("report.json");
-	let out = run(&["--report", report.to_str().unwrap()]);
-	let err = String::from_utf8_lossy(&out.stderr);
-	if !out.status.success() && err.contains("quick counts with perf counters, and") {
-		return;
-	}
-	assert!(out.status.success(), "{err}");
-	assert!(err.contains("counting the working tree again"), "{err}");
-	let table = String::from_utf8(out.stdout).unwrap();
-	let row = table
-		.lines()
-		.find(|row| row.starts_with("| a/benches/x.rs::spin |"))
-		.unwrap_or_else(|| panic!("{table}"));
-	let change = row.split('|').nth(4).unwrap().trim();
-	assert!(
-		change.starts_with("+9") && (change.ends_with("× noise)") || change.ends_with("(no noise observed)")),
-		"{table}"
-	);
-	// The details table judges each measure against its own floor as well.
-	let detail = table
-		.lines()
-		.find(|row| row.starts_with("| a/benches/x.rs::spin | instructions:u |"))
-		.unwrap_or_else(|| panic!("{table}"));
-	assert!(
-		detail.ends_with("× noise) |") || detail.ends_with("(no noise observed) |"),
-		"{table}"
-	);
-	// What it learned is in the cache, and in the report.
-	let stores: Vec<_> = std::fs::read_dir(cache.join("swole/noise"))
-		.unwrap()
-		.filter(|entry| {
-			entry
-				.as_ref()
-				.unwrap()
-				.path()
-				.extension()
-				.is_some_and(|ext| ext == "json")
-		})
-		.collect();
-	assert_eq!(stores.len(), 1);
-	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
-	let floor = &report["benchmarks"]["a/benches/x.rs::spin"]["noise"]["instructions:u"];
-	assert!(floor[0]["absolute"].as_f64().unwrap() < 100.0, "{report}");
-	// A second run reuses both sides' kept counts and still judges the change against the floors the
-	// first learned. Whether it counts the working tree again depends on whether the kept count of
-	// every measure, a timing among them, lands in a scale some floor holds, which the host decides.
-	let out = run(&[]);
-	let err = String::from_utf8_lossy(&out.stderr);
-	assert!(out.status.success(), "{err}");
-	assert_eq!(err.matches("swole: reused 1 of 1").count(), 2, "{err}");
-	let table = String::from_utf8(out.stdout).unwrap();
-	let row = table
-		.lines()
-		.find(|row| row.starts_with("| a/benches/x.rs::spin |"))
-		.unwrap_or_else(|| panic!("{table}"));
-	let change = row.split('|').nth(4).unwrap().trim();
-	assert!(
-		change.starts_with("+9") && (change.ends_with("× noise)") || change.ends_with("(no noise observed)")),
-		"{table}"
-	);
 }
 
 /// swole in `dir` in `mode`, pinned to `cpus` when given, with `args`.
@@ -4838,46 +4497,6 @@ fn main() {
 }
 
 #[test]
-fn reuses_a_native_count_too() {
-	let repo = scratch("reuse-quick");
-	let cache = scratch("reuse-quick-cache");
-	reader(&repo);
-	let manifest = repo.join("a/Cargo.toml");
-	let text = std::fs::read_to_string(&manifest).unwrap();
-	std::fs::write(&manifest, text + "\n[[bench]]\nname = \"more\"\nharness = false\n").unwrap();
-	std::fs::write(repo.join("a/benches/more.rs"), "fn main() {}\n").unwrap();
-	let list = repo.join("names");
-	std::fs::write(&list, "a/benches/e.rs::plain\n").unwrap();
-	let quick = || {
-		Command::new(env!("CARGO_BIN_EXE_swole"))
-			.args(["quick", "--benchmarks"])
-			.arg(&list)
-			.args(["--", "--bench", "e"])
-			.current_dir(&repo)
-			.env("XDG_CACHE_HOME", &cache)
-			.env("CARGO_TARGET_DIR", common::tmpdir().join("reuse-quick-target"))
-			.env("CARGO_NET_OFFLINE", "true")
-			.env_remove("ENVFP_ARGS")
-			.env_remove("GITHUB_STEP_SUMMARY")
-			.output()
-			.unwrap()
-	};
-	let cold = quick();
-	let err = String::from_utf8_lossy(&cold.stderr);
-	if !cold.status.success() && err.contains("quick counts with perf counters, and") {
-		return;
-	}
-	assert!(cold.status.success(), "{err}");
-	assert!(reuse_line(&err).starts_with("0 of 1"), "{err}");
-	let warm = quick();
-	let err = String::from_utf8_lossy(&warm.stderr);
-	assert!(warm.status.success(), "{err}");
-	assert!(reuse_line(&err).starts_with("1 of 1"), "{err}");
-	// The count it prints is the one it measured.
-	assert_eq!(warm.stdout, cold.stdout);
-}
-
-#[test]
 fn a_compare_keeps_each_sides_results_apart() {
 	let repo = scratch("reuse-compare");
 	let cache = scratch("reuse-compare-cache");
@@ -4994,7 +4613,6 @@ fn doctor_reports_each_check_and_changes_nothing() {
 	let checks = doctor["checks"].as_array().unwrap();
 	let names: Vec<&str> = checks.iter().map(|check| check["name"].as_str().unwrap()).collect();
 	for name in [
-		"quick_counters",
 		"bench_counters",
 		"perf_kernel",
 		"sampling",

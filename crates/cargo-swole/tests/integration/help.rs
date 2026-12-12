@@ -5,7 +5,6 @@ use std::process::Command;
 #[test]
 fn every_subcommand_prints_its_usage() {
 	let mut commands = vec![
-		"quick",
 		"sim",
 		"bench",
 		"inspect",

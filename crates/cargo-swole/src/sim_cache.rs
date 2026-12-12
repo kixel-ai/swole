@@ -164,9 +164,7 @@ impl Cache {
 		counter: &Counter,
 		strict: bool,
 	) -> Option<Result<Counts, String>> {
-		let crate::CounterKind::Sim(probe) = &counter.kind else {
-			return None;
-		};
+		let probe = counter.probe();
 		if options.no_cache || !options.programs.is_empty() {
 			return None;
 		}

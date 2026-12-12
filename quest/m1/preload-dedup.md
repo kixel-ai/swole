@@ -8,7 +8,7 @@ The libraries swole still preloads after SwoleSim cutover (`crates/cargo-swole/{
 
 Decided 2026-11-29 (maintainer, `/quest-run`, picking [#78](https://github.com/kixel-ai/swole/pull/78)): ✅ keep it rather than dropping.
 
-Decided 2026-12-10 (maintainer, `/quest-plan`): ✅ retarget from `valgrind-3-28.md` (moved to `m2`) to require [SwoleSim cutover](/quest/m1/swole-sim/cutover.md) in `m1`, so only the surviving `quick`/`bench`/`test` preload code is deduplicated without breaking Valgrind `sim` series (rejected: moving to `m2` behind `valgrind-3-28.md`; deleting).
+Decided 2026-12-10 (maintainer, `/quest-plan`): ✅ retarget from `valgrind-3-28.md` (moved to `m2`) to require [SwoleSim cutover](/quest/m1/swole-sim/cutover.md) in `m1`, so only the surviving `bench`/`test` preload code (and `sim_cache`'s listing preload, `preload.so`) is deduplicated without breaking Valgrind `sim` series (rejected: moving to `m2` behind `valgrind-3-28.md`; deleting).
 
 Found by the 2026-11-29 code audit ([kixel-ai/swole#78](https://github.com/kixel-ai/swole/pull/78)); re-check each item after `swole-sim/cutover.md` deletes Valgrind-only code:
 
