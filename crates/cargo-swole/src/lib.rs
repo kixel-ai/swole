@@ -1210,11 +1210,11 @@ fn standalone(mut counts: Counts, all: bool) -> String {
 	out += &metrics::table(&counts);
 	if left_out > 0 {
 		let (left_out, are) = match left_out {
-			1 => ("1 more benchmark, cheaper".to_owned(), "is"),
-			n => (format!("{n} more benchmarks, each cheaper"), "are"),
+			1 => ("1 more benchmark".to_owned(), "is"),
+			n => (format!("{n} more benchmarks"), "are"),
 		};
 		out += &format!(
-			"\n{left_out} by estimated cycles than these {TRIAGED}, {are} left out of every table here: \
+			"\n{left_out}, ranked below these {TRIAGED} by estimated cycles, {are} left out of every table here: \
 			 --all-details prints them, and --report writes them.\n"
 		);
 	}

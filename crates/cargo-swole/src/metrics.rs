@@ -993,7 +993,7 @@ mod tests {
 		assert!(!out.contains("bench000") && !out.contains("bench001"), "{out}");
 		assert!(
 			out.contains(&format!(
-				"\n2 more benchmarks, each cheaper by estimated cycles than these {}, are left out of every table here: \
+				"\n2 more benchmarks, ranked below these {} by estimated cycles, are left out of every table here: \
 				 --all-details prints them, and --report writes them.\n",
 				crate::TRIAGED
 			)),
