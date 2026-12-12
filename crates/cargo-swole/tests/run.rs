@@ -2479,14 +2479,15 @@ fn main() { swole::main(); }
 			.is_some_and(|line| line.starts_with("libc: ") && line.contains("build-id "))),
 		"{host:?}"
 	);
-	// Seen only by the timed samples, so every counter pass counts every thread, sampled, where
-	// the host has perf counters; without, bench times by wall clock alone.
+	// Seen only by the timed samples, under the preload that counts thread starts, so every
+	// counter pass counts every thread, sampled. Without perf counters, bench loads no such
+	// preload and times by wall clock alone, so it cannot see a worker joined inside a call.
 	let entry = &report["benchmarks"]["benches/workers.rs::late_worker"];
-	assert_eq!(entry["threaded"], true, "{entry}");
 	if host
 		.iter()
 		.any(|line| line.as_str().is_some_and(|line| line.starts_with("perf: tier")))
 	{
+		assert_eq!(entry["threaded"], true, "{entry}");
 		let instructions = &entry["head"]["instructions:u"];
 		assert!(
 			instructions["lower"].is_number() && instructions["upper"].is_number(),

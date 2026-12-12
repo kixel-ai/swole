@@ -26,8 +26,7 @@ concurrency:
 jobs:
   check:
     # x86_64, where the tests count under Valgrind; hosted, which costs a public repository
-    # nothing. Its VM exposes no perf counters, so the bench tests check counters only where the
-    # report's host has a perf tier.
+    # nothing. Its VM exposes no perf counters, which the perf test accepts, saying so.
     runs-on: ubuntu-24.04
     if: ${{ !inputs.kodecs }}
     # Backstop a hang instead of holding the runner for the 6-hour default.
@@ -86,7 +85,7 @@ jobs:
           key: ${{ steps.cargo.outputs.cache-primary-key }}
 
   # Lint and exercise the native Windows paths after landing, where Linux's cross-clippy can't see
-  # a broken spawn, injection, or path. No Nix here, so rustup installs rust-toolchain.toml's pin,
+  # a broken spawn, pin, or path. No Nix here, so rustup installs rust-toolchain.toml's pin,
   # and the commands are `just clippy` and `just test`'s.
   windows:
     runs-on: windows-2025
