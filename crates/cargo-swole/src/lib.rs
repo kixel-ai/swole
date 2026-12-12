@@ -14,6 +14,7 @@ mod bench_builds;
 mod bisect;
 mod callgrind;
 mod cargo;
+mod check;
 mod compare;
 #[cfg(target_os = "linux")]
 mod cores;
@@ -121,6 +122,7 @@ usage: swole quick [<base>] [options] [-- cargo bench args...]
        swole bisect <good> <bad> [--mode quick|sim] [options] [-- cargo bench args...]
        swole list [-- cargo bench args...]
        swole test [<filter>...] [options] [-- cargo test args...]
+       swole check [options] [-- cargo test args...]
        swole fingerprint quick|sim|bench
        swole doctor [--json]
 
@@ -128,7 +130,8 @@ quick counts each benchmark once, natively, with this host's perf counters, and 
 again to learn its noise; sim counts each under Valgrind, the same on any host that shares its
 fingerprint; bench times each by wall clock, with every perf counter this host allows. With
 <base>, a commit, each measures <base> too, in a worktree of its own under ~/.cache/swole, and
-prints each change. test runs the workspace's tests instead (swole test --help). doctor
+prints each change. test runs the workspace's tests instead (swole test --help), and check
+builds and lints them as test does without running any (swole check --help). doctor
 reports what this host lets swole measure and test, and how to grant what it lacks; a run this
 host limits prints a `hint:` line naming each limit (swole doctor --help).
 
@@ -332,6 +335,7 @@ fn cli(args: &[String]) -> Result<(), String> {
 		};
 	}
 	match command.as_str() {
+		"check" => check::check(rest),
 		#[cfg(unix)]
 		"test" => test::test(rest),
 		#[cfg(not(unix))]
@@ -1589,15 +1593,15 @@ fn supported(version: &str) -> Result<(), String> {
 
 /// The executable `program` that `PATH` finds, if any: absolute, since what runs it may run in a
 /// directory of its own.
-#[cfg(unix)]
 pub(crate) fn which(program: &str) -> Option<PathBuf> {
-	use std::os::unix::fs::PermissionsExt;
+	#[cfg(unix)]
+	let executable = |m: &std::fs::Metadata| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0;
+	#[cfg(not(unix))]
+	let executable = |_: &std::fs::Metadata| true;
+	let program = format!("{program}{}", std::env::consts::EXE_SUFFIX);
 	std::env::split_paths(&std::env::var_os("PATH")?)
-		.map(|dir| dir.join(program))
-		.find(|file| {
-			file.metadata()
-				.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-		})
+		.map(|dir| dir.join(&program))
+		.find(|file| file.metadata().is_ok_and(|m| m.is_file() && executable(&m)))
 		.and_then(|file| std::path::absolute(file).ok())
 }
 
