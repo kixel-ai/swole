@@ -662,35 +662,20 @@ pub extern "C" fn dispatch() -> bool {
 				}
 				return true;
 			}
-			Step::Unlocked(mut blocked) => {
+			Step::Unlocked(blocked) => {
 				let before = signal::epoch();
-				{
+				let mut blocked = {
 					// SAFETY: as above; the lock is still held.
 					let s = unsafe { &mut *at };
 					let d = unsafe { &mut *s.dbt };
-					if !matches!(blocked, Blocked::Yield { .. }) && signal::restarts(d, s).is_some() {
-						step = unblocked(d, s, blocked, -(libc::EINTR as i64));
-						continue;
+					match sleep(d, s, blocked) {
+						Ok(blocked) => blocked,
+						Err(next) => {
+							step = next;
+							continue;
+						}
 					}
-					let sleep = match &blocked {
-						Blocked::Io(wait) => Some(reactor::Sleep::Io { timed: wait.timed() }),
-						Blocked::Syscall {
-							nr: libc::SYS_futex,
-							args,
-							deadline: None,
-							..
-						} => Some(reactor::Sleep::Futex {
-							addr: args[0],
-							expected: args[2] as u32,
-						}),
-						_ => None,
-					};
-					if sleep.is_some() {
-						d.threads.get_mut(&s.tid).unwrap().sleep = sleep;
-						reactor::check_deadlock(d, s.tid);
-					}
-					d.park(s, None);
-				}
+				};
 				thread::release();
 				let ret = blocked.run(before);
 				thread::acquire();
@@ -703,6 +688,48 @@ pub extern "C" fn dispatch() -> bool {
 			}
 		}
 	}
+}
+
+/// Parks the calling thread to wait without the lock, or returns the step to take instead when the
+/// wait already ended: for a signal it takes, or a futex word that no longer matches.
+fn sleep(d: &mut Dbt, s: &mut State, blocked: Blocked) -> Result<Blocked, Step> {
+	if !matches!(blocked, Blocked::Yield { .. }) && signal::restarts(d, s).is_some() {
+		return Err(unblocked(d, s, blocked, -(libc::EINTR as i64)));
+	}
+	let sleep = match &blocked {
+		Blocked::Io(wait) => Some(reactor::Sleep::Io { timed: wait.timed() }),
+		Blocked::Syscall {
+			nr: libc::SYS_futex,
+			args,
+			deadline,
+			..
+		} => match futex_word(&d.mem, args[0]) {
+			// The kernel would answer EAGAIN. Answering under the lock keeps a wait that cannot
+			// sleep from counting as asleep when another thread looks for a deadlock.
+			Some(word) if word != args[2] as u32 => {
+				return Err(unblocked(d, s, blocked, -(libc::EAGAIN as i64)));
+			}
+			Some(_) if deadline.is_none() => Some(reactor::Sleep::Futex),
+			// A timed wait ends on its own, and the kernel refuses an unreadable word at once.
+			_ => None,
+		},
+		_ => None,
+	};
+	if sleep.is_some() {
+		d.threads.get_mut(&s.tid).unwrap().sleep = sleep;
+		reactor::check_deadlock(d, s.tid);
+	}
+	d.park(s, None);
+	Ok(blocked)
+}
+
+/// A futex word the kernel can compare: aligned and readable guest memory.
+fn futex_word(mem: &Mem, addr: u64) -> Option<u32> {
+	if !addr.is_multiple_of(4) || !mem.find(addr).is_some_and(|(_, map)| map.prot & libc::PROT_READ != 0) {
+		return None;
+	}
+	// SAFETY: a readable, aligned guest word under the dispatcher lock.
+	Some(unsafe { (addr as *const u32).read() })
 }
 
 /// Finishes what a thread waited for without the lock.
