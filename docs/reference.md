@@ -473,7 +473,8 @@ which glibc's allocator reads, holds Linux's default, `0`. Memory is pinned the 
 `/proc/meminfo` shows 16 GiB total, all of it free and available, and no swap, so a benchmark that
 sizes a pool or cache by it, as the `sysinfo` crate does, counts the same on any host. The size is
 what the guest is told, not a limit: its allocations still come from the host, which may have less.
-The `sysinfo` system call, which glibc's `sysconf(_SC_PHYS_PAGES)` makes, stays unsupported. Being the same
+The `sysinfo` system call, which glibc's `sysconf(_SC_PHYS_PAGES)` makes, stays unsupported, as do
+`/proc/uptime` and the `/proc/<pid>` tree that the `sysinfo` crate's process refresh reads. Being the same
 on every host, these and the `cgroup` files may be opened and read inside a measured call too,
 though a stat or access check by path still reaches the host; and
 `SWOLE_ONE_CPU=1` in its environment tells a benchmark that checks the CPUs it may use that `sim`
