@@ -333,8 +333,8 @@ directory lists its entries in, which no repeat on one host would show.
 
 SwoleSim fails a job loudly rather than count what it cannot run faithfully: a system call it
 does not handle (`unsupported syscall N`), a file a measured call opens for writing, a kernel file
-other than `/dev/null` opened for writing (`unsupported writable guest open`) or read (`unpinned
-guest read`), memory both
+other than `/dev/null` opened for writing (`unsupported writable guest open`) or read, unless
+SwoleSim [writes it itself](#paths-and-the-environment) (`unpinned guest read`), memory both
 writable and executable, and an instruction it cannot trace, such as an AVX-512 masked access.
 
 Each job's output sits under `target/swole/jobs-*`, beside the report each of its processes'
@@ -459,7 +459,8 @@ kernel files SwoleSim writes itself agree: `/sys/devices/system/cpu/online` and
 `/sys/devices/system/cpu/possible` read `0`, so glibc's `get_nprocs` counts one; `/proc/stat`
 names the aggregate `cpu` and `cpu0`, with every count zero; and `/proc/sys/vm/overcommit_memory`,
 which glibc's allocator reads, holds Linux's default, `0`. Being the same on every host, these
-and the `cgroup` files may be read inside a measured call too; and
+and the `cgroup` files may be opened and read inside a measured call too, though a stat or access
+check by path still reaches the host; and
 `SWOLE_ONE_CPU=1` in its environment tells a benchmark that checks the CPUs it may use that `sim`
 pinned it. SwoleSim runs the guest's threads one at a time anyway, and scaling across cores is
 `bench`'s to measure. A path a build compiles in, such as a panic's location in a dependency
