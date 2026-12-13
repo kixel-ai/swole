@@ -32,15 +32,11 @@ Implementation guidance:
 - Remove Valgrind-only code and dependencies: `flake.nix` Valgrind pin, `valgrind_version()` checks, Valgrind-only preload/launch-padding/`ud2` patching/`OPENSSL_ia32cap` workarounds, and `under_valgrind` listing (checking `README.md`, `docs/reference.md`, `docs/agent-workflow.md`, `AGENTS.md`, `docs/sim-backends.md`, and `swole doctor` so docs and diagnostics reflect SwoleSim, `skipped_by_sim`, `sim_cpu_features`, `sim` report `schema_version: 3`, and doctor `schema_version: 2` accurately).
 - Key SwoleSim's allocation series (`heap.rs`) on SwoleSim's own backend/hook identity rather than Valgrind's `preload::heap_hash(true)` (`heap.so`), so later `preload.rs`/`allocs.rs` edits for `bench` never split SwoleSim allocation history.
 - Retire `quest/m2/valgrind-3-28.md` if it is still open when this lands.
+- Two integration assertions keep Valgrind's expectations past what SwoleSim's own inputs reach ([#348](https://github.com/kixel-ai/swole/pull/348)): `compares_a_base_with_every_change_in_the_working_tree_from_one_directory` expects `cwd`'s change sampled (`~+0.00% (within spread)`), which SwoleSim counts exactly since it sees every program thread; and `hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count` rewrites its host probe from `a` to `another`, a new size, which now enters a SwoleSim series by the settled decision that a stat's type, permissions and regular-file size do (write a same-length value to keep testing that contents do not).
 
 ## Hosts
 
 - linux - x86_64 Linux verification and cutover
-
-## Required
-
-- [SwoleSim keeps one series across runs and checkouts whose setup stats files, and runs shell pipes](/quest/m1/swole-sim/program-shells.md) - a series that moves with each checkout, and `--program` parity
-- [SwoleSim lets setup write files and make sockets](/quest/m1/swole-sim/setup-io.md) - swole's own fixtures and `rind`'s threaded rows
 
 ## Closes
 

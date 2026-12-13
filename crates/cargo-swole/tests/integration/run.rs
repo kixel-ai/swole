@@ -3585,6 +3585,78 @@ fn executable_path() -> std::path::PathBuf {
 	std::env::current_exe().unwrap()
 }
 
+/// Writes, renames, truncates, reads back and removes a fixture of its own, and binds and connects
+/// a socket, leaving nothing behind.
+fn wrote() -> [u8; 2] {
+	use std::io::{Seek as _, Write as _};
+	use std::os::unix::net::UnixDatagram;
+	std::fs::create_dir("written").unwrap();
+	std::fs::write("written/a", b"abc").unwrap();
+	std::fs::rename("written/a", "written/b").unwrap();
+	let mut file = std::fs::OpenOptions::new().read(true).write(true).open("written/b").unwrap();
+	file.set_len(2).unwrap();
+	file.write_all(b"x").unwrap();
+	file.rewind().unwrap();
+	let mut back = [0; 2];
+	file.read_exact(&mut back).unwrap();
+	let bound = UnixDatagram::bind("written/socket").unwrap();
+	UnixDatagram::unbound().unwrap().connect("written/socket").unwrap();
+	drop(bound);
+	std::fs::remove_file("written/socket").unwrap();
+	std::fs::remove_file("written/b").unwrap();
+	std::fs::remove_dir("written").unwrap();
+	back
+}
+
+#[swole::bench(setup = wrote)]
+fn setup_writes(back: &[u8; 2]) -> u8 {
+	black_box(back[0])
+}
+
+#[swole::bench]
+fn socketed() -> bool {
+	std::os::unix::net::UnixDatagram::unbound().is_ok()
+}
+
+unsafe extern "C" {
+	fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
+}
+
+#[swole::bench(args = [1, 2, 3])]
+fn pinned(mask: u64) -> i32 {
+	// SAFETY: a one-word mask.
+	unsafe { sched_setaffinity(0, 8, &mask) }
+}
+
+fn opened() -> std::fs::File {
+	std::fs::File::create("written.txt").unwrap()
+}
+
+#[swole::bench(setup = opened)]
+fn measured_write(file: &mut std::fs::File) {
+	std::io::Write::write_all(file, b"x").unwrap();
+}
+
+#[swole::bench]
+fn measured_create() {
+	std::fs::write("written.txt", b"x").unwrap();
+}
+
+#[swole::bench]
+fn measured_mkdir() {
+	std::fs::create_dir("written").unwrap();
+}
+
+#[swole::bench]
+fn measured_bind() -> bool {
+	std::os::unix::net::UnixDatagram::bind("written.socket").is_ok()
+}
+
+#[swole::bench]
+fn inet() -> bool {
+	std::net::UdpSocket::bind("127.0.0.1:0").is_ok()
+}
+
 /// A private anonymous page, readable, writable and executable, holding `code`.
 fn writable_code(code: &[u8]) -> *mut u8 {
 	// SAFETY: maps a fresh page, then writes the code within it.
@@ -3929,10 +4001,25 @@ fn main() { swole::main(); }
 		"read_code",
 		"cache_geometry",
 		"signals",
+		"setup_writes",
+		"socketed",
+		"pinned[1]",
+		"pinned[2]",
 	] {
 		let (err, row) = run(name, true, true, "abc");
 		let row = row.unwrap_or_else(|| panic!("{err}"));
 		assert_eq!(row["threaded"], false, "{row}");
+	}
+	// What setup wrote, and the socket it bound, are its own, so its count repeats, and the paths
+	// it wrote are its inputs.
+	let [wrote, again] = [(); 2].map(|()| {
+		let (err, row) = run("setup_writes", true, true, "abc");
+		row.unwrap_or_else(|| panic!("{err}"))
+	});
+	assert_eq!(wrote["head"], again["head"]);
+	let files = wrote["files"].to_string();
+	for call in ["mkdir", "rename", "rename-to", "rmdir", "unlink", "bind", "connect"] {
+		assert!(files.contains(&format!("{call} 0 ")), "{call}: {files}");
 	}
 	// Another thread's work counts, as under Valgrind, and labels the count threaded.
 	for name in ["spawn", "handed"] {
@@ -3974,6 +4061,12 @@ fn main() { swole::main(); }
 		("direct", "its measured call read the environment array"),
 		("file", "its measured call called"),
 		("executable_path", "its measured call called readlink on /proc/self/exe"),
+		("measured_write", "its measured call wrote "),
+		("measured_create", "its measured call called openat on "),
+		("pinned[3]", "asks for more than the one CPU sim pins every count to"),
+		("measured_mkdir", "its measured call called mkdir on "),
+		("measured_bind", "its measured call called bind on "),
+		("inet", "unsupported socket domain 2"),
 		("overflow", "has overflowed its stack"),
 		("overflow", "SwoleSim's guest died of signal 6"),
 		// Its first, unmeasured call replaces the harness with /bin/true.
@@ -4050,6 +4143,7 @@ mod reactor;
 fn linux_reactor() {
 	reactor::readiness();
 	reactor::counter();
+	reactor::replacement();
 	reactor::current(&reactor::current_runtime());
 	reactor::workers(&reactor::workers_runtime());
 }
@@ -4075,7 +4169,7 @@ fn workers(rt: &mut tokio::runtime::Runtime) { reactor::workers(rt); }
 #[swole::bench(setup = reactor::workers_runtime)]
 fn idle(rt: &mut tokio::runtime::Runtime) { rt.block_on(std::future::ready(())); }
 #[swole::bench]
-fn readiness() { reactor::readiness(); reactor::counter(); }
+fn readiness() { reactor::readiness(); reactor::counter(); reactor::replacement(); }
 #[swole::bench]
 fn masked() {
 	extern "C" fn handled(_: i32) {}
@@ -4217,6 +4311,40 @@ fn swolesim_follows_every_process_a_program_starts() {
 	// The loop dominates each count, so twice the iterations is near twice the count.
 	assert!((1.9..2.1).contains(&(b / a)), "{a} {b}");
 	assert_eq!(run(), [a, b]);
+}
+
+/// A shell passes a benchmark's list through a pipe and a command substitution, and stats its
+/// working directory, whose timestamps, size, and link count each run's output moves.
+#[test]
+fn swolesim_runs_shell_pipes_from_a_directory_each_run_writes() {
+	let dir = scratch("swolesim-pipes");
+	let me = std::env::current_exe().unwrap();
+	let me = me.to_str().unwrap().replace('\'', r"'\''");
+	let program = format!("{FIXTURE}=$(echo a=1000 | cat) '{me}'; echo b=2000 | {FIXTURE}=$(cat) '{me}'");
+	let run = |n: usize| {
+		std::fs::create_dir(dir.join(format!("output-{n}"))).unwrap();
+		let report = format!("report-{n}.json");
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(["sim", "--report", &report, "--program", &program])
+			.current_dir(&dir)
+			.env("SWOLE_SIM_BACKEND", "swolesim")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.output()
+			.unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let report: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(report)).unwrap()).unwrap();
+		["a", "b"].map(|name| {
+			let row = &report["benchmarks"][name];
+			(
+				row["head"]["instructions"]["value"].as_f64().unwrap(),
+				row["env"].clone(),
+			)
+		})
+	};
+	let first = run(0);
+	let [(a, _), (b, _)] = &first;
+	assert!((1.9..2.1).contains(&(b / a)), "{a} {b}");
+	assert_eq!(run(1), first);
 }
 
 /// A process SwoleSim cannot run fails the run, though the program's shell carries on past it
@@ -4409,11 +4537,10 @@ fn swolesim_series_follow_setup_inputs_wherever_the_build_is() {
 	.unwrap();
 	std::fs::write(
 		repo.join("benches/main.rs"),
-		r#"use std::io::Read;
-
-fn setup() -> usize {
-	let mut count = [0];
-	std::fs::File::open("current/fixture.bin").unwrap().read_exact(&mut count).unwrap();
+		r#"fn setup() -> usize {
+	// `fs::read` stats the file it reads, which a checkout's inode and timestamps must not split.
+	let count = std::fs::read("current/fixture.bin").unwrap();
+	std::hint::black_box(std::fs::metadata(std::env::var("SWOLESIM_TEST_HOST").unwrap()).unwrap());
 	usize::from(count[0]) + std::env::var("SWOLESIM_TEST_INPUT").unwrap().len()
 }
 
@@ -4432,6 +4559,10 @@ fn main() { swole::main(); }
 	std::fs::write(&data, [20]).unwrap();
 	std::fs::write(repo.join("second/fixture.bin"), [40]).unwrap();
 	let report = home.join("report.json");
+	let host = std::env::var_os("HOME")
+		.map(|home| Path::new(&home).join(format!(".swole-swolesim-host-{}", std::process::id())))
+		.expect("the test stats a path in HOME");
+	std::fs::write(&host, "a").unwrap();
 	let run = |target: &str, value: &str, extra: bool| {
 		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
 			.args(["sim", "--report"])
@@ -4443,6 +4574,7 @@ fn main() { swole::main(); }
 			.env("XDG_CACHE_HOME", home.join("cache"))
 			.env("SWOLE_SIM_BACKEND", "swolesim")
 			.env("SWOLESIM_TEST_INPUT", value)
+			.env("SWOLESIM_TEST_HOST", &host)
 			.envs(extra.then_some(("A_SWOLESIM_EXTRA", "1")))
 			.env_remove("GITHUB_STEP_SUMMARY")
 			.output()
@@ -4456,6 +4588,42 @@ fn main() { swole::main(); }
 	assert_eq!(cold["head"], moved["head"]);
 	assert_eq!(cold["functions"], moved["functions"]);
 	assert_eq!(cold["env"], moved["env"]);
+	// Neither a fresh copy of the checkout nor a fixture's new timestamps moves its series.
+	let copy = home.join("fixture-copied");
+	let status = Command::new("cp")
+		.args(["-a", "--"])
+		.arg(&repo)
+		.arg(&copy)
+		.status()
+		.unwrap();
+	assert!(status.success());
+	std::fs::remove_dir_all(&repo).unwrap();
+	std::fs::rename(&copy, &repo).unwrap();
+	std::fs::File::options()
+		.write(true)
+		.open(&data)
+		.unwrap()
+		.set_modified(std::time::SystemTime::UNIX_EPOCH)
+		.unwrap();
+	let copied = run("target", "first", false);
+	assert_eq!(cold["head"], copied["head"]);
+	assert_eq!(cold["env"], copied["env"]);
+	// Of a host path setup stats, its type, permissions, and size enter the series; its
+	// timestamps do not.
+	let touch = |at| {
+		let file = std::fs::File::options().write(true).open(&host).unwrap();
+		file.set_modified(at).unwrap();
+	};
+	touch(std::time::SystemTime::UNIX_EPOCH);
+	assert_eq!(run("target", "first", false)["env"], cold["env"]);
+	use std::os::unix::fs::PermissionsExt as _;
+	let mode = std::fs::metadata(&host).unwrap().permissions().mode();
+	std::fs::set_permissions(&host, std::fs::Permissions::from_mode(mode ^ 0o100)).unwrap();
+	assert_ne!(run("target", "first", false)["env"], cold["env"]);
+	std::fs::set_permissions(&host, std::fs::Permissions::from_mode(mode)).unwrap();
+	std::fs::write(&host, "ab").unwrap();
+	assert_ne!(run("target", "first", false)["env"], cold["env"]);
+	std::fs::write(&host, "a").unwrap();
 	let changed_layout = run("target", "first", true);
 	assert_ne!(cold["env"], changed_layout["env"]);
 	let changed_env = run("target", "longer-value", false);
@@ -4467,4 +4635,5 @@ fn main() { swole::main(); }
 	std::os::unix::fs::symlink("second", &current).unwrap();
 	let retargeted = run("target", "first", false);
 	assert_ne!(changed_file["head"], retargeted["head"]);
+	std::fs::remove_file(&host).unwrap();
 }

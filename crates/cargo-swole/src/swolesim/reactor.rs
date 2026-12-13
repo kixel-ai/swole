@@ -3,7 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::IntoRawFd;
 use std::rc::{Rc, Weak};
 
 use super::dispatch::{Blocked, Dbt, Outcome};
@@ -21,11 +21,12 @@ const AGAIN: i64 = -(libc::EAGAIN as i64);
 // A fixed capacity keeps backpressure independent of net.core.wmem_default.
 const CAPACITY: usize = 1 << 16;
 
+/// The guest owns each raw placeholder. Its close or dup2/dup3 releases the
+/// number in the kernel before the dispatcher forgets the old description.
 #[derive(Default)]
 pub struct Reactor(BTreeMap<i32, Descriptor>);
 
 struct Descriptor {
-	_placeholder: OwnedFd,
 	cloexec: bool,
 	file: Rc<File>,
 }
@@ -83,10 +84,8 @@ impl Reactor {
 		);
 	}
 
-	fn insert(&mut self, fd: OwnedFd, flags: i32, file: Rc<File>) -> i32 {
-		let number = fd.as_raw_fd();
+	fn insert(&mut self, number: i32, flags: i32, file: Rc<File>) -> i32 {
 		let descriptor = Descriptor {
-			_placeholder: fd,
 			cloexec: flags & libc::O_CLOEXEC != 0,
 			file,
 		};
@@ -102,10 +101,16 @@ impl Reactor {
 		self.insert(
 			std::fs::File::open("/dev/null")
 				.expect("reserve guest descriptor")
-				.into(),
+				.into_raw_fd(),
 			flags,
 			file,
 		)
+	}
+
+	pub fn duplicate(&mut self, old: i32, new: i32, flags: i32) {
+		if let Some(desc) = self.0.get(&old) {
+			self.insert(new, flags, desc.file.clone());
+		}
 	}
 
 	fn control(&self, [ep, op, fd, ptr, ..]: [u64; 6], d: &Dbt) -> i64 {
@@ -237,11 +242,25 @@ fn fcntl(reactor: &mut Reactor, fd: i32, op: i32, arg: i32) -> i64 {
 			// SAFETY: fd is a live placeholder and the argument is a lower bound.
 			let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, arg) };
 			assert!(copy >= 0, "cannot reserve duplicate reactor descriptor");
-			// SAFETY: fcntl returned a fresh descriptor.
-			let copy = unsafe { OwnedFd::from_raw_fd(copy) };
 			reactor.insert(copy, if op == libc::F_DUPFD { 0 } else { libc::O_CLOEXEC }, file) as i64
 		}
 		_ => panic!("unsupported reactor fcntl {op}"),
+	}
+}
+
+pub fn forget(d: &mut Dbt, fd: i32) {
+	let Some(desc) = d.reactor.0.remove(&fd) else { return };
+	if Rc::strong_count(&desc.file) == 1 {
+		let peer = match &desc.file.kind {
+			Kind::Stream { tx, .. } => tx.upgrade(),
+			_ => None,
+		};
+		drop(desc);
+		// Hangup is delivered regardless of the requested interests.
+		changed(d, HUP, |target| {
+			matches!(&target.kind, Kind::Stream { rx, .. }
+			if peer.as_ref().is_some_and(|peer| Rc::ptr_eq(rx, peer)))
+		});
 	}
 }
 
@@ -612,22 +631,6 @@ pub fn syscall(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> O
 	let fd = a[0] as i32;
 	let file = d.reactor.0[&fd].file.clone();
 	let op = match nr {
-		libc::SYS_close => {
-			d.reactor.0.remove(&fd);
-			if Rc::strong_count(&file) == 1 {
-				let peer = match &file.kind {
-					Kind::Stream { tx, .. } => tx.upgrade(),
-					_ => None,
-				};
-				drop(file);
-				// Hangup is delivered regardless of the requested interests.
-				changed(d, HUP, |target| {
-					matches!(&target.kind, Kind::Stream { rx, .. }
-					if peer.as_ref().is_some_and(|peer| Rc::ptr_eq(rx, peer)))
-				});
-			}
-			return Outcome::Return(0);
-		}
 		libc::SYS_fcntl => return Outcome::Return(fcntl(&mut d.reactor, fd, a[1] as i32, a[2] as i32)),
 		libc::SYS_ioctl if a[1] == libc::FIONBIO => {
 			check(d, a[2], 4);

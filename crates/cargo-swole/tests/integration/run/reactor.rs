@@ -128,3 +128,45 @@ pub(super) fn counter() {
 		}
 	}
 }
+
+pub(super) fn replacement() {
+	// SAFETY: each replacement targets a descriptor owned here. The pair and event
+	// buffers hold the full syscall outputs and we close each number once.
+	unsafe {
+		let ep = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+		let host = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+		let counter = libc::eventfd(5, libc::EFD_CLOEXEC);
+		let mut pair = [-1; 2];
+		assert_eq!(
+			libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()),
+			0
+		);
+		let [a, b] = pair;
+		let mut event = libc::epoll_event {
+			events: libc::EPOLLIN as u32,
+			u64: 17,
+		};
+		assert_eq!(libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, b, &mut event), 0);
+		assert_eq!(libc::dup2(ep, ep), ep);
+		assert_eq!(libc::fcntl(ep, libc::F_GETFD), libc::FD_CLOEXEC);
+		assert_eq!(libc::dup3(host, a, libc::O_CLOEXEC), a);
+		assert_eq!(libc::dup2(ep, host), host);
+		assert_eq!(libc::close(ep), 0);
+		assert_eq!(libc::fcntl(host, libc::F_GETFD), 0);
+		assert_eq!(libc::epoll_wait(host, &mut event, 1, 0), 1);
+		assert_ne!(event.events & libc::EPOLLHUP as u32, 0);
+
+		assert_eq!(libc::dup3(counter, a, libc::O_CLOEXEC), a);
+		assert_eq!(libc::fcntl(a, libc::F_GETFD), libc::FD_CLOEXEC);
+		assert_eq!(libc::dup2(b, counter), counter);
+		assert_eq!(libc::close(b), 0);
+		assert_eq!(libc::dup2(-1, a), -1);
+		let mut count = 0;
+		assert_eq!(libc::eventfd_read(a, &mut count), 0);
+		assert_eq!(count, 5);
+		assert_eq!(libc::read(counter, (&raw mut count).cast(), 8), 0);
+		for fd in [host, counter, a] {
+			assert_eq!(libc::close(fd), 0);
+		}
+	}
+}

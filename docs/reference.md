@@ -519,7 +519,8 @@ compare counts both sides under one environment, so it still ranks such a change
 benchmark's hash (`env`, and `base_env` when the base's differs), the variables it read
 (`variables`, and `build_variables` by name alone, since a value may be a secret), and each
 path it read (`files`), relative to the directory swole runs in when under it. The paths that
-enter the hash are among them: those not under the directory or the build, nor left out below.
+enter the hash are among them, but for SwoleSim's dynamic loader search below: those not under
+the directory or the build, nor left out below.
 
 The path hash has four limits, each a read that can change a count while the hash stays put:
 
@@ -563,6 +564,9 @@ checkout symlink. An exact run fails if it cannot verify the file against its id
 Files under `/proc`, `/sys`, and `/dev` stay path-only, as do procfs and sysfs files mounted elsewhere
 and setup's own unnamed files, such as `O_TMPFILE`'s. The report's `files` lists each path as setup
 requested it, so a checkout symlink appears there while its target's digest moves the series.
+SwoleSim also sees glibc's dynamic loader's library search, each `glibc-hwcaps` directory,
+`ld.so.cache`, and search-path candidate it probes, which enters the hash, since the candidate it
+finds is an input, but not `files`, which name what the program itself read, as under the preload.
 A host that has `/dev/sysgenid` where another has none counts in a
 series of its own, while `/proc/cpuinfo`'s clock speeds, which move run to run, move nothing. Left
 out are the checkout and what the build wrote, which name where the build is, and what the launch

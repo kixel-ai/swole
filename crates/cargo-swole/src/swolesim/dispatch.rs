@@ -3,6 +3,7 @@
 //! and deliver the guest's signals before it resumes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::os::unix::ffi::OsStrExt as _;
 
 use super::jit::{self, Exit, Jit, Special};
 use super::mem::{self, Mem};
@@ -35,6 +36,10 @@ pub struct Dbt {
 	pub dynamic: bool,
 	allocator_reaches: Option<bool>,
 	file_fds: HashSet<i32>,
+	/// Descriptors setup opened to write, which only it writes.
+	written_fds: HashSet<i32>,
+	/// `AF_UNIX` sockets, which only setup binds or connects, and nothing reads or writes.
+	socket_fds: HashSet<i32>,
 	virtual_fds: HashMap<i32, VirtualFile>,
 	/// The process's launch, which an `execve` passes on with its own image.
 	pub launch: process::Launch,
@@ -140,6 +145,8 @@ impl Dbt {
 			dynamic: false,
 			allocator_reaches: None,
 			file_fds: HashSet::new(),
+			written_fds: HashSet::new(),
+			socket_fds: HashSet::new(),
 			virtual_fds: HashMap::new(),
 			dumps: Vec::new(),
 			rng: 0x5157_0e51_7e57_0000,
@@ -373,6 +380,7 @@ impl Dbt {
 	}
 
 	fn zero(&mut self) {
+		self.threaded = self.mode == 1 && self.threads.len() > 1;
 		self.sim.zero();
 		for calls in self.threads.values_mut().flat_map(|t| &mut t.saved) {
 			calls.shadow.zero();
@@ -434,7 +442,7 @@ impl Dbt {
 			costs: total.0,
 			heap: self.heap.counts.clone(),
 			functions,
-			threaded: std::mem::take(&mut self.threaded),
+			threaded: self.threaded,
 			calls,
 			stacks,
 			detail,
@@ -501,6 +509,16 @@ impl Dbt {
 		functions.into_iter().collect()
 	}
 
+	/// Drops what the dispatcher knew of a descriptor the guest closed or replaced.
+	fn forget(&mut self, fd: i32) {
+		reactor::forget(self, fd);
+		self.file_fds.remove(&fd);
+		self.written_fds.remove(&fd);
+		self.socket_fds.remove(&fd);
+		self.virtual_fds.remove(&fd);
+		self.launch.pipes.remove(&fd);
+	}
+
 	/// In a forked child: counts and reports only what the child runs from here, uninstrumented
 	/// until it asks.
 	pub fn forked(&mut self) {
@@ -516,7 +534,6 @@ impl Dbt {
 			self.heap.stop();
 			self.mode = 0;
 		}
-		self.threaded = false;
 	}
 
 	/// Writes this image's report, as the process ends or replaces it.
@@ -927,7 +944,6 @@ fn client(d: &mut Dbt, s: &mut State, next: u64) {
 		x if x == CT + 1 => {
 			d.drain(s);
 			d.zero();
-			d.threaded = d.mode == 1 && d.threads.len() > 1;
 		}
 		x if x == CT + 3 || x == CT => {
 			let name = if x == CT || args[1] == 0 {
@@ -986,13 +1002,13 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 	let nr = g[reg::RAX];
 	let a = [g[reg::RDI], g[reg::RSI], g[reg::RDX], g[10], g[8], g[9]];
 	let vpid = d.vpid();
+	d.observe.syscall(next);
 	Outcome::Return(match nr as i64 {
 		libc::SYS_epoll_create1 | libc::SYS_eventfd2 | libc::SYS_socketpair => reactor::create(d, nr as i64, a),
 		libc::SYS_epoll_ctl
 		| libc::SYS_epoll_wait
 		| libc::SYS_epoll_pwait
 		| libc::SYS_epoll_pwait2
-		| libc::SYS_close
 		| libc::SYS_fcntl
 		| libc::SYS_read
 		| libc::SYS_write
@@ -1206,7 +1222,8 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				let n = d.exe.len().min(len as usize);
 				d.output(buf, n as u64);
 				let exe = d.exe.as_bytes();
-				d.observe.metadata(blake3::hash(&exe[..n]));
+				d.observe
+					.metadata(std::path::Path::new("/proc/self/exe"), blake3::hash(&exe[..n]));
 				// SAFETY: the guest's buffer of len bytes.
 				unsafe { std::ptr::copy_nonoverlapping(exe.as_ptr(), buf as *mut u8, n) };
 				n as i64
@@ -1222,7 +1239,15 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 					b""
 				};
 				if ret > 0 && (path.starts_with("/proc") || ret as u64 == len) {
-					d.observe.metadata(blake3::hash(target));
+					// Keyed by where the link leads, so a target the checkout owns drops as its other
+					// reads do, and one naming no path, such as a pipe's inode, is `?`.
+					let target = std::path::Path::new(std::ffi::OsStr::from_bytes(target));
+					let target = if target.is_absolute() {
+						target
+					} else {
+						std::path::Path::new("?")
+					};
+					d.observe.metadata(target, blake3::hash(target.as_os_str().as_bytes()));
 				}
 				d.observe.file(false, call, ret, 0, &path, target);
 				ret
@@ -1239,11 +1264,36 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			if name == b"/dev/tty" {
 				return Outcome::Return(-(libc::ENXIO as i64));
 			}
-			assert!(
-				flags & (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC | libc::O_TMPFILE & !libc::O_DIRECTORY) == 0,
-				"unsupported writable guest open of {} ({flags:#x})",
-				String::from_utf8_lossy(name)
-			);
+			let tmpfile = flags & libc::O_TMPFILE == libc::O_TMPFILE;
+			let writes = flags & (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC) != 0 || tmpfile;
+			if writes {
+				let path = d.observe.path(dir, name);
+				assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
+				// Writes to the null device go nowhere; any other kernel file's change the host.
+				assert!(
+					path == std::path::Path::new("/dev/null") || !observe::pseudo(&path),
+					"unsupported writable guest open of {}",
+					path.display()
+				);
+				let ret = raw(nr, a);
+				// As swole's preload: an open setup can read names the file it found, and any other
+				// only its path, since what setup writes is no input. Setup reads back its own unnamed file.
+				let reads = flags & libc::O_ACCMODE != libc::O_WRONLY;
+				if reads && !tmpfile {
+					d.observe.open(false, call, ret, flags, &path);
+				} else {
+					d.observe.file(false, call, ret, flags, &path, b"");
+				}
+				if ret >= 0 {
+					if reads {
+						d.file_fds.insert(ret as i32);
+					}
+					if flags & libc::O_ACCMODE != libc::O_RDONLY {
+						d.written_fds.insert(ret as i32);
+					}
+				}
+				return Outcome::Return(ret);
+			}
 			if name == b"/proc/self/maps" {
 				assert!(d.mode == 0, "its measured call read /proc/self/maps");
 				let maps = d.mem.proc_maps();
@@ -1295,7 +1345,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			let detail = if call == "statx" { mask.as_bytes() } else { b"" };
 			d.observe.file(false, call, ret, flags, &path, detail);
 			if ret == 0 {
-				d.observe.stat_value(next, call == "statx", output);
+				d.observe.stat_value(next, &path, call == "statx", output);
 			}
 			ret
 		}
@@ -1336,7 +1386,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			if ret > 0 {
 				// SAFETY: getdents64 succeeded and returned this much of the guest buffer.
 				let entries = unsafe { std::slice::from_raw_parts(a[1] as *const u8, ret as usize) };
-				d.observe.metadata(blake3::hash(entries));
+				d.observe.metadata(&path, blake3::hash(entries));
 			}
 			ret
 		}
@@ -1396,9 +1446,87 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		}
 		libc::SYS_getrusage => panic!("unsupported host resource usage query (getrusage)"),
 		libc::SYS_close => {
-			d.file_fds.remove(&(a[0] as i32));
-			d.virtual_fds.remove(&(a[0] as i32));
+			let ret = raw(nr, a);
+			d.forget(a[0] as i32);
+			ret
+		}
+		libc::SYS_pipe | libc::SYS_pipe2 => {
+			// Pipes between guest processes carry only what they wrote, which is pinned already.
+			// A blocking read waits for the writer, so a read to its end gets the same bytes
+			// whatever the host's timing, though how each read splits them can differ.
+			let flags = if nr as i64 == libc::SYS_pipe2 { a[1] as i32 } else { 0 };
+			assert!(flags & !libc::O_CLOEXEC == 0, "unsupported pipe flags {flags:#x}");
+			d.output(a[0], 8);
+			let ret = raw(nr, a);
+			if ret == 0 {
+				// SAFETY: the kernel wrote the two descriptors to the guest's array.
+				let fds = unsafe { (a[0] as *const [i32; 2]).read_unaligned() };
+				for fd in fds {
+					d.forget(fd);
+					d.launch.pipes.insert(fd);
+				}
+			}
+			ret
+		}
+		libc::SYS_dup2 | libc::SYS_dup3 => {
+			let (old, new) = (a[0] as i32, a[1] as i32);
+			assert!(
+				!d.virtual_fds.contains_key(&old),
+				"unsupported dup of a virtual guest file"
+			);
+			let flags = if nr as i64 == libc::SYS_dup3 { a[2] as i32 } else { 0 };
+			assert!(flags & !libc::O_CLOEXEC == 0, "unsupported dup3 flags {flags:#x}");
+			// The kernel placeholder must never survive exec, even if the guest
+			// sets FD_CLOEXEC later. Leave same-fd semantics to the original syscall.
+			let ret = if old != new && d.reactor.owns(old) {
+				raw(libc::SYS_dup3 as u64, [a[0], a[1], libc::O_CLOEXEC as u64, 0, 0, 0])
+			} else {
+				raw(nr, a)
+			};
+			if ret >= 0 && old != new {
+				d.forget(new);
+				d.reactor.duplicate(old, new, flags);
+				if d.launch.pipes.contains(&old) {
+					d.launch.pipes.insert(new);
+				}
+				for set in [&mut d.file_fds, &mut d.written_fds, &mut d.socket_fds] {
+					if set.contains(&old) {
+						set.insert(new);
+					}
+				}
+			}
+			ret
+		}
+		libc::SYS_fadvise64 => {
+			// A hint, which changes no byte a read returns.
+			let fd = a[0] as i32;
+			assert!(
+				d.file_fds.contains(&fd) || d.launch.pipes.contains(&fd),
+				"fadvise64 on an unobserved guest descriptor {fd}"
+			);
 			raw(nr, a)
+		}
+		// The guest copies through its own reads and writes instead, which carry the same bytes.
+		libc::SYS_splice | libc::SYS_tee | libc::SYS_vmsplice => -(libc::ENOSYS as i64),
+		libc::SYS_lseek | libc::SYS_pread64 if d.launch.pipes.contains(&(a[0] as i32)) => -(libc::ESPIPE as i64),
+		libc::SYS_read if d.launch.pipes.contains(&(a[0] as i32)) => {
+			assert!(d.mode == 0, "its measured call read from a pipe");
+			d.output(a[1], a[2]);
+			return Outcome::Block(Blocked::Syscall {
+				nr: nr as i64,
+				args: a,
+				next,
+				deadline: None,
+			});
+		}
+		libc::SYS_write | libc::SYS_writev if d.launch.pipes.contains(&(a[0] as i32)) => {
+			// A full pipe waits for its reader, which may be another guest thread of this process.
+			return Outcome::Block(Blocked::Syscall {
+				nr: nr as i64,
+				args: a,
+				next,
+				deadline: None,
+			});
 		}
 		libc::SYS_read | libc::SYS_pread64 | libc::SYS_lseek => {
 			let fd = a[0] as i32;
@@ -1511,9 +1639,109 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		// The guest leads its own process group and session.
 		libc::SYS_getpgrp => vpid as i64,
 		libc::SYS_getpgid | libc::SYS_getsid if a[0] == 0 || a[0] == vpid => vpid as i64,
-		libc::SYS_write | libc::SYS_writev => {
-			assert!(matches!(a[0], 1 | 2), "unsupported write to guest descriptor {}", a[0]);
-			raw(nr, a)
+		libc::SYS_write | libc::SYS_writev if matches!(a[0], 1 | 2) => raw(nr, a),
+		libc::SYS_write | libc::SYS_writev | libc::SYS_pwrite64 => written(d, nr, a),
+		libc::SYS_ftruncate => {
+			let fd = a[0] as i32;
+			let path = observe::fd_path(fd);
+			assert!(d.mode == 0, "its measured call truncated {}", path.display());
+			assert!(
+				d.written_fds.contains(&fd),
+				"unsupported ftruncate of guest descriptor {fd}"
+			);
+			let ret = raw(nr, a);
+			assert_eq!(ret, 0, "setup's ftruncate of {} failed", path.display());
+			0
+		}
+		libc::SYS_unlink | libc::SYS_unlinkat | libc::SYS_rmdir | libc::SYS_mkdir | libc::SYS_mkdirat => {
+			let (dir, ptr, flags, call) = match nr as i64 {
+				libc::SYS_unlink => (libc::AT_FDCWD, a[0], 0, "unlink"),
+				libc::SYS_rmdir => (libc::AT_FDCWD, a[0], 0, "rmdir"),
+				libc::SYS_unlinkat => (a[0] as i32, a[1], a[2] as i32, "unlinkat"),
+				libc::SYS_mkdir => (libc::AT_FDCWD, a[0], 0, "mkdir"),
+				_ => (a[0] as i32, a[1], 0, "mkdirat"),
+			};
+			let path = d.observe.path(dir, path_bytes(&d.mem, ptr));
+			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
+			let ret = raw(nr, a);
+			d.observe.file(false, call, ret, flags, &path, b"");
+			ret
+		}
+		libc::SYS_rename | libc::SYS_renameat | libc::SYS_renameat2 => {
+			let (from, to, flags) = match nr as i64 {
+				libc::SYS_rename => ((libc::AT_FDCWD, a[0]), (libc::AT_FDCWD, a[1]), 0),
+				libc::SYS_renameat => ((a[0] as i32, a[1]), (a[2] as i32, a[3]), 0),
+				_ => ((a[0] as i32, a[1]), (a[2] as i32, a[3]), a[4] as i32),
+			};
+			let [from, to] = [from, to].map(|(dir, ptr)| d.observe.path(dir, path_bytes(&d.mem, ptr)));
+			assert!(d.mode == 0, "its measured call renamed {}", from.display());
+			let ret = raw(nr, a);
+			// Both names are inputs: what each held decides the result.
+			d.observe.file(false, "rename", ret, flags, &from, b"");
+			d.observe.file(false, "rename-to", ret, flags, &to, b"");
+			ret
+		}
+		libc::SYS_socket => {
+			assert_eq!(a[0], libc::AF_UNIX as u64, "unsupported socket domain {}", a[0]);
+			let ret = raw(nr, a);
+			assert!(
+				ret >= 0,
+				"cannot make a guest socket: {}",
+				std::io::Error::from_raw_os_error(-ret as i32)
+			);
+			// Making a socket takes nothing in, so a measured call may.
+			d.observe.started("socket");
+			d.socket_fds.insert(ret as i32);
+			ret
+		}
+		libc::SYS_bind | libc::SYS_connect => {
+			let call = if nr as i64 == libc::SYS_bind { "bind" } else { "connect" };
+			let fd = a[0] as i32;
+			assert!(
+				d.socket_fds.contains(&fd),
+				"unsupported {call} on guest descriptor {fd}"
+			);
+			let path = match unix_address(&d.mem, a[1], a[2]) {
+				// An abstract name is in no directory.
+				(true, name) => std::path::PathBuf::from(
+					<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec([b"@", name.as_slice()].concat()),
+				),
+				(false, name) => d.observe.path(libc::AT_FDCWD, &name),
+			};
+			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
+			let ret = raw(nr, a);
+			d.observe.file(false, call, ret, 0, &path, b"");
+			ret
+		}
+		libc::SYS_sched_setaffinity => {
+			if a[0] != 0 && a[0] != vpid && !d.threads.contains_key(&a[0]) {
+				return Outcome::Return(-(libc::ESRCH as i64));
+			}
+			if a[1] == 0 {
+				return Outcome::Return(-(libc::EINVAL as i64));
+			}
+			assert!(
+				d.mem.covers(a[2], a[2].saturating_add(a[1])),
+				"affinity mask outside guest memory"
+			);
+			// SAFETY: the guest's mask of a[1] bytes, checked above.
+			let mask = unsafe { std::slice::from_raw_parts(a[2] as *const u8, a[1] as usize) };
+			// Every guest thread already runs one at a time, as on one CPU, whichever a mask names.
+			match mask.iter().map(|byte| byte.count_ones()).sum::<u32>() {
+				0 => -(libc::EINVAL as i64),
+				1 => 0,
+				_ => panic!("the benchmark asks for more than the one CPU sim pins every count to"),
+			}
+		}
+		libc::SYS_fcntl if a[1] == libc::F_GETPIPE_SZ as u64 && d.launch.pipes.contains(&(a[0] as i32)) => {
+			assert!(d.mode == 0, "its measured call queried pipe {}", a[0]);
+			// Linux's default capacity, which a new pipe has unless its user holds too many.
+			1 << 16
+		}
+		libc::SYS_fcntl if a[1] == libc::F_SETPIPE_SZ as u64 && d.launch.pipes.contains(&(a[0] as i32)) => {
+			assert!(d.mode == 0, "its measured call resized pipe {}", a[0]);
+			// What a resize allows follows the host's `pipe-max-size`, so the guest's never does.
+			-(libc::EPERM as i64)
 		}
 		libc::SYS_fcntl => {
 			assert!(d.mode == 0, "its measured call queried descriptor {}", a[0]);
@@ -1703,6 +1931,61 @@ fn virtual_file(d: &mut Dbt, path: &'static str, contents: &[u8]) -> i64 {
 			},
 		);
 		fd as i64
+	}
+}
+
+/// A write, which only setup makes, to a file it opened to write, whole or failing the run: how
+/// much a write took is no input the series names.
+fn written(d: &mut Dbt, nr: u64, a: [u64; 6]) -> i64 {
+	let fd = a[0] as i32;
+	let path = observe::fd_path(fd);
+	assert!(d.mode == 0, "its measured call wrote {}", path.display());
+	assert!(
+		d.written_fds.contains(&fd),
+		"unsupported write to guest descriptor {fd}"
+	);
+	let len = if nr as i64 == libc::SYS_writev {
+		let bytes = a[2].saturating_mul(std::mem::size_of::<libc::iovec>() as u64);
+		assert!(
+			bytes == 0 || d.mem.covers(a[1], a[1].saturating_add(bytes)),
+			"writev outside guest memory"
+		);
+		(0..a[2] as usize)
+			// SAFETY: the guest's iovec array, checked above, which need not be aligned.
+			.map(|i| unsafe { (a[1] as *const libc::iovec).add(i).read_unaligned() }.iov_len as u64)
+			.sum()
+	} else {
+		a[2]
+	};
+	let ret = raw(nr, a);
+	assert!(
+		ret as u64 == len,
+		"setup's write to {} wrote {ret} of {len} bytes",
+		path.display()
+	);
+	ret
+}
+
+/// The name an `AF_UNIX` address holds, and whether it is abstract.
+fn unix_address(mem: &Mem, addr: u64, len: u64) -> (bool, Vec<u8>) {
+	let family = std::mem::size_of::<libc::sa_family_t>() as u64;
+	assert!(
+		len >= family && len <= std::mem::size_of::<libc::sockaddr_un>() as u64 && mem.covers(addr, addr + len),
+		"unsupported socket address"
+	);
+	// SAFETY: the guest's address of len bytes, checked above.
+	let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, len as usize) };
+	assert_eq!(
+		u16::from_ne_bytes([bytes[0], bytes[1]]),
+		libc::AF_UNIX as u16,
+		"unsupported socket address family"
+	);
+	let path = &bytes[family as usize..];
+	match path.split_first() {
+		// An unnamed address, as an autobind's, names no path either.
+		None => (true, Vec::new()),
+		Some((0, name)) => (true, name.to_vec()),
+		_ => (false, path.split(|&b| b == 0).next().unwrap_or_default().to_vec()),
 	}
 }
 

@@ -182,8 +182,8 @@ What the prototype leaves out, each failing loud today unless noted.
   behind its GS base, and, as Valgrind does, lets one run at a time under a ticket lock, handed over
   at code-cache exits, `sched_yield` and `nanosleep`, and blocking `futex` waits and `wait4`, which
   run unlocked. Which thread runs next depends on host timing, so `sim` resamples a benchmark
-  another thread ran beside and labels it `threaded`; a deterministic scheduler is needed only to
-  report them as exact.
+  and labels it `threaded` if another guest thread was live at the start or created during
+  measurement, even if it never took a turn.
 - **Tokio and mio.** SwoleSim emulates epoll, eventfd and Unix stream socket pairs. The
   counter and the two 64 KiB guest buffers determine readiness. Registering a host descriptor
   fails the run. A lone thread advances the pinned clock immediately on timeout. With peers,
