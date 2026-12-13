@@ -24,12 +24,18 @@ pub struct Trace {
 	/// (`-> <target>`), an open or access mode (`mode=<mode>`), a statx mask (`mask=<mask>`),
 	/// and the call's flags (`flags=<hex>`). A process's look under `/proc/self/` at itself is left out.
 	pub files: BTreeSet<String>,
+	/// The dynamic loader's reads as it searched for libraries, in `files`' form: in the environment
+	/// hash, since which candidate it found is an input, but not in the reported `files`, which name
+	/// what the program itself read.
+	pub(crate) loader: BTreeSet<String>,
 	/// Loaded object bytes, including the ELF interpreter, outside the benchmark itself.
 	pub(crate) libraries: BTreeMap<PathBuf, String>,
 	/// The launch's full environment identity when setup read its pointer array directly.
 	pub(crate) environment_arrays: BTreeSet<String>,
-	/// Digests of the setup file metadata SwoleSim returned to benchmark code.
-	pub(crate) metadata: BTreeSet<String>,
+	/// Digests of the setup file metadata SwoleSim returned to benchmark code, each by its path.
+	pub(crate) metadata: BTreeSet<(PathBuf, String)>,
+	/// The digest of the variable names a SwoleSim launch passed, which lay out its stack.
+	pub(crate) layout: BTreeSet<String>,
 	/// Open-time observations indexed by the entry kept in the human-readable file list.
 	pub(crate) opened: BTreeMap<String, BTreeSet<Opened>>,
 	/// Each read a measured call made, as a run that fails names it.
@@ -526,7 +532,7 @@ impl Trace {
 				.map_err(|_| format!("its trace holds a line swole cannot read: {line}"))?;
 			let fd_stat = descriptor_stat(call, flags);
 			let measured = match phase {
-				"setup" => false,
+				"setup" | "loader" => false,
 				"measured" => true,
 				_ => return Err(format!("its trace holds a line swole cannot read: {line}")),
 			};
@@ -576,7 +582,11 @@ impl Trace {
 				if let Some(opened) = observation.filter(|_| !quota) {
 					self.opened.entry(entry.clone()).or_default().insert(opened);
 				}
-				self.files.insert(entry);
+				if phase == "loader" {
+					self.loader.insert(entry);
+				} else {
+					self.files.insert(entry);
+				}
 			}
 		}
 		if !ended {
@@ -620,10 +630,12 @@ impl Trace {
 				.extend(values.iter().cloned());
 		}
 		self.files.extend(other.files.iter().cloned());
+		self.loader.extend(other.loader.iter().cloned());
 		self.libraries
 			.extend(other.libraries.iter().map(|(path, hash)| (path.clone(), hash.clone())));
 		self.environment_arrays.extend(other.environment_arrays.iter().cloned());
 		self.metadata.extend(other.metadata.iter().cloned());
+		self.layout.extend(other.layout.iter().cloned());
 		for (entry, opens) in &other.opened {
 			self.opened
 				.entry(entry.clone())
@@ -640,6 +652,7 @@ impl Trace {
 		let mut host: BTreeSet<_> = self
 			.files
 			.iter()
+			.chain(&self.loader)
 			.filter_map(|line| {
 				// A line SwoleSim wrote parses; one that does not is the host's.
 				let Some(entry) = Entry::parse(line) else {
@@ -686,8 +699,16 @@ impl Trace {
 		for hash in &self.environment_arrays {
 			host.insert(format!("environment array digest={hash}"));
 		}
-		for hash in &self.metadata {
-			host.insert(format!("metadata digest={hash}"));
+		for hash in &self.layout {
+			host.insert(format!("layout digest={hash}"));
+		}
+		// What setup saw of a path the run or its checkout owns moves with them: its permissions
+		// follow each host's umask, and its entries each checkout's files.
+		for (path, hash) in &self.metadata {
+			let path = landing(path);
+			if !roots.owns(&path) && !roots.scratch_alias(&path) {
+				host.insert(format!("metadata {} digest={hash}", path_text(&path)));
+			}
 		}
 		// Other opens stay path-only in `files`: a descriptor's target, such as stdin's terminal or
 		// pipe, can differ between runs.
@@ -1308,6 +1329,34 @@ mod tests {
 		);
 	}
 
+	#[test]
+	fn hashes_metadata_setup_saw_only_of_paths_the_run_and_its_checkout_do_not_own() {
+		let digest = "0123";
+		let trace = Trace {
+			metadata: [
+				"/etc/hosts",
+				"/my work/a/fixture.bin",
+				"/build/release/out",
+				"/tmp/scratch/x",
+				"/my work/b/../a",
+			]
+			.into_iter()
+			.map(|path| (PathBuf::from(path), digest.to_owned()))
+			.collect(),
+			layout: BTreeSet::from(["4567".to_owned()]),
+			..Default::default()
+		};
+		let dirs = BTreeMap::from([(PathBuf::from("/build/release"), "profile/release".to_owned())]);
+		let roots = Roots::new(&dirs, Path::new("/my work"), [PathBuf::from("/tmp/scratch")]);
+		assert_eq!(
+			trace.host(&roots, true, &mut Digests::new()).unwrap(),
+			BTreeSet::from([
+				"layout digest=4567".to_owned(),
+				format!("metadata /etc/hosts digest={digest}"),
+			])
+		);
+	}
+
 	#[cfg(unix)]
 	#[test]
 	fn names_the_host_paths_by_call_errno_and_target_leaving_out_the_run_and_the_build() {
@@ -1701,6 +1750,31 @@ mod tests {
 		assert_eq!(
 			trace.host(&roots, true, &mut Digests::new()).unwrap(),
 			BTreeSet::from(["open 0 /dev/fd/0".to_owned(), "open 0 /dev/stdin".to_owned()])
+		);
+	}
+
+	#[test]
+	fn keeps_the_loaders_search_in_the_series_but_out_of_its_files() {
+		let mut trace = Trace::default();
+		trace
+			.parse(
+				"loader openat 2 524288 /opt/lib/glibc-hwcaps/x86-64-v3/libc.so.6 \n\
+				 loader fstatat 2 0 /etc/ld.so.cache \n\
+				 setup statx 2 0 /etc/missing\n\
+				 end\n",
+			)
+			.unwrap();
+		assert_eq!(trace.files(Path::new("/checkout")), ["statx 2 /etc/missing"]);
+		let owned = BTreeMap::new();
+		let roots = Roots::new(&owned, Path::new("/checkout"), [std::env::temp_dir()]);
+		// A probe that found another candidate splits the series as any other read does.
+		assert_eq!(
+			trace.host(&roots, true, &mut Digests::new()).unwrap(),
+			BTreeSet::from([
+				"fstatat 2 /etc/ld.so.cache".to_owned(),
+				"openat 2 /opt/lib/glibc-hwcaps/x86-64-v3/libc.so.6".to_owned(),
+				"statx 2 /etc/missing".to_owned(),
+			])
 		);
 	}
 

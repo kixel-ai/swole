@@ -66,6 +66,7 @@ pub fn forked() {
 /// A guest thread the dispatcher knows of, with what its calls in flight left when it last
 /// let another thread run.
 pub struct Thread {
+	pub sleep: Option<super::reactor::Sleep>,
 	pub state: *mut State,
 	/// Its host thread, which a signal sent to the guest thread interrupts.
 	pub host: i32,
@@ -91,6 +92,7 @@ unsafe impl Send for Thread {}
 impl Thread {
 	pub fn new(state: *mut State, clear_tid: u64) -> Self {
 		Self {
+			sleep: None,
 			state,
 			// SAFETY: gettid has no preconditions.
 			host: unsafe { libc::gettid() },

@@ -2,6 +2,7 @@
 //! translator on the new image in the same process, so every process a guest starts is
 //! translated and counted, each image writing a report of its own.
 
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
@@ -39,6 +40,8 @@ pub struct Launch {
 	pub sigmask: u64,
 	/// The signals the guest ignores, which an `execve` keeps.
 	pub ignored: u64,
+	/// The guest's descriptors of pipes it made, which an `execve` keeps unless close-on-exec.
+	pub pipes: BTreeSet<i32>,
 }
 
 impl Launch {
@@ -57,6 +60,7 @@ impl Launch {
 			tsc: 1 << 32,
 			sigmask: 0,
 			ignored: 0,
+			pipes: BTreeSet::new(),
 		}
 	}
 }
@@ -68,6 +72,7 @@ fn errno() -> i64 {
 /// Forks the guest with its translator. The child continues on `stack` if the guest gave one,
 /// with its own process id, report, and code cache, and stores its id at `child_tid`.
 pub fn fork(d: &mut Dbt, s: &mut State, stack: u64, child_tid: Option<u64>) -> i64 {
+	d.reactor.check_fork();
 	// As swole's preload names a process start: no reuse replays one.
 	d.observe.started("fork");
 	d.drain(s);
@@ -180,6 +185,7 @@ fn image(mut path: PathBuf, mut argv: Vec<CString>) -> Result<(PathBuf, Vec<CStr
 /// `execve`: on success, ends this image with its report and starts a fresh translator on the
 /// new one in this process.
 pub fn execve(d: &mut Dbt, s: &mut State, a: [u64; 6]) -> i64 {
+	d.reactor.check_exec();
 	let name = super::dispatch::path_bytes(&d.mem, a[0]);
 	let path = d.observe.path(libc::AT_FDCWD, name);
 	assert!(d.mode == 0, "its measured call called execve on {}", path.display());
@@ -204,6 +210,14 @@ pub fn execve(d: &mut Dbt, s: &mut State, a: [u64; 6]) -> i64 {
 		tsc: d.tsc,
 		sigmask: s.sigmask,
 		ignored: signal::ignored(d),
+		pipes: d
+			.launch
+			.pipes
+			.iter()
+			.copied()
+			// SAFETY: F_GETFD reads a descriptor's flags.
+			.filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC == 0)
+			.collect(),
 		..d.launch.clone()
 	};
 	let request = super::Request {

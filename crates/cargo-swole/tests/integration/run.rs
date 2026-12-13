@@ -60,6 +60,35 @@ fn fixture() {
 			assert!(Command::new("true").status().unwrap().success());
 			return;
 		}
+		"epoll-join" => {
+			std::thread::spawn(|| {
+				// SAFETY: one writable event for the wait.
+				unsafe {
+					let ep = libc::epoll_create1(0);
+					let mut event = std::mem::zeroed();
+					libc::epoll_wait(ep, &mut event, 1, -1);
+				}
+			})
+			.join()
+			.unwrap();
+			return;
+		}
+		"epoll-host" | "epoll-deadlock" => {
+			// SAFETY: one event for either registration or the wait.
+			unsafe {
+				let ep = libc::epoll_create1(0);
+				let mut event = libc::epoll_event {
+					events: libc::EPOLLIN as u32,
+					u64: 0,
+				};
+				if list == "epoll-host" {
+					libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, 0, &mut event);
+				} else {
+					libc::epoll_wait(ep, &mut event, 1, -1);
+				}
+			}
+			return;
+		}
 		"nonblocking" => {
 			// SAFETY: FIONBIO reads one int.
 			unsafe { libc::ioctl(1, libc::FIONBIO, &1) };
@@ -567,21 +596,19 @@ fn counts_allocations_as_a_global_allocator_does() {
 	assert_eq!(matched("zero_resize"), 2);
 	let zero = side("zero_resize");
 	assert_eq!(zero["retained_bytes"]["value"], 0);
-	let failed = row("failed_resize");
-	assert!(failed.get("alloc_sites").is_none(), "{failed}");
-	let stderr = String::from_utf8_lossy(&out.stderr);
-	assert!(
-		stderr.contains(
-			"failed_resize: SwoleSim saw 2 calls into glibc's allocator, but the allocation pass counted 1 \
-			 allocations of the same call, so it names no allocation sites"
-		),
-		"{stderr}"
+	// A resize that fails allocates nothing, so its call's one site is the block it first allocated.
+	assert_eq!(matched("failed_resize"), 1);
+	assert_eq!(
+		row("failed_resize")["alloc_sites"]["head"][0]["function"],
+		"allocs::failed_resize"
 	);
 	// A sampled call's sites are its first run's, unchecked against a count that can move.
-	for name in ["spawned", "beside", "after"] {
+	for name in ["spawned", "beside"] {
 		assert!(allocs(&side(name)).1, "{name}");
 		assert!(row(name)["alloc_sites"]["head"].is_array(), "{name}: {}", row(name));
 	}
+	// A thread setup joined is gone by the call, so nothing beside it moves its count.
+	assert!(!allocs(&side("after")).1);
 	// The CLI marks a sampled measure, and metrics.json holds each, with its spread when sampled.
 	let table = String::from_utf8_lossy(&out.stdout);
 	assert!(
@@ -627,7 +654,7 @@ fn counts_allocations_as_a_global_allocator_does() {
 		.unwrap();
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	let err = String::from_utf8_lossy(&out.stderr);
-	assert!(err.contains("never reaches swole's allocation interposer"), "{err}");
+	assert!(err.contains("never reaches SwoleSim's libc hooks"), "{err}");
 	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
 	let head = &report["benchmarks"]["crates/swole/benches/bypass.rs::bumped"]["head"];
 	assert!(
@@ -1229,11 +1256,11 @@ fn compares_a_base_with_every_change_in_the_working_tree_from_one_directory() {
 		// The change, before any likely cause.
 		row.split('|').nth(4).unwrap().trim().to_owned()
 	};
-	// Both sides count from one working directory, whose path is in the count. A program's
-	// threads swole cannot see, so each count is sampled, and compares by its spread.
-	assert_eq!(change("cwd"), "~+0.00% (within spread)");
+	// Both sides count from one working directory, whose path is in the count, so it counts the
+	// same, exactly.
+	assert_eq!(change("cwd"), "+0.00%");
 	let a = change("a");
-	assert!(a.starts_with('+') && a.ends_with("(beyond spread)"), "{table}");
+	assert!(a.starts_with('+') && !a.contains("spread"), "{table}");
 	assert_eq!(change("b"), "added");
 	assert_eq!(change("c"), "added");
 	assert_eq!(change("d"), "removed");
@@ -1885,9 +1912,9 @@ fn probe() -> bool {
 			use std::io::Write;
 			let mut output = std::fs::File::create(path.with_extension("output")).unwrap();
 			output.write_all(b"write-only").unwrap();
-			std::fs::read("/proc/cpuinfo").unwrap();
 			std::fs::read(path).is_ok()
 		}
+		"proc" => std::fs::read("/proc/cpuinfo").is_ok(),
 		"pair" => {
 			std::fs::read("baseline").unwrap();
 			std::fs::read(path).is_ok()
@@ -2026,8 +2053,8 @@ fn mark() {
 	}
 }
 
-/// Reads the variable in its measured call, as `variable` does, but beside another thread, so
-/// its count is sampled and its spread stands for what the read moves.
+/// Reads the variable in its measured call, as `variable` does, but beside another thread, whose
+/// sampled count fails all the same.
 #[swole::bench(setup = mark)]
 fn threaded(_: &()) -> bool {
 	let read = std::env::var_os("ENVFP_INSIDE").is_some();
@@ -2106,14 +2133,9 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 			.is_some_and(|files| files.contains(&"openat 0 a/fixture.bin flags=0x80000".into())),
 		"{report:#}"
 	);
-	// SwoleSim traces each process from its start, so `plain` lists what the loader read, but none
-	// of the fixture's files.
+	// The loader's library search is no benchmark's input, so `plain` lists no file.
 	assert!(
-		report["benchmarks"]["a/benches/e.rs::plain"]["files"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.all(|file| !file.as_str().unwrap().contains("fixture.bin")),
+		report["benchmarks"]["a/benches/e.rs::plain"]["files"].is_null(),
 		"{report:#}"
 	);
 	assert!(
@@ -2154,7 +2176,7 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	}
 
 	// A path the host owns moves the hash of the benchmark that stats it, by whether it exists and
-	// not by what it holds, wherever the checkout is.
+	// its size and not by what it holds, wherever the checkout is.
 	let probe = host_path();
 	let _ = std::fs::remove_file(&probe);
 	let host = |dir: &Path| {
@@ -2186,7 +2208,7 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	let (present, files) = host(&repo);
 	assert_ne!(present, missing, "{files:#}");
 	assert_eq!(host(&moved).0, present);
-	std::fs::write(&probe, "another").unwrap();
+	std::fs::write(&probe, "b").unwrap();
 	assert_eq!(host(&repo).0, present);
 	std::fs::write(repo.join("a/operation"), "read").unwrap();
 	let direct = host(&repo).0;
@@ -2221,6 +2243,14 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 		!out.status.success() && err.contains(&format!("cannot verify external setup file {}", probe.display())),
 		"{err}"
 	);
+	// A kernel file's contents, such as `/proc/cpuinfo`'s clock speeds, are no pinned input.
+	std::fs::write(repo.join("a/operation"), "proc").unwrap();
+	let (out, _) = run("sim", &repo, &[], &["--", "--bench", "host"]);
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(
+		!out.status.success() && err.contains("unpinned guest read from /proc/cpuinfo"),
+		"{err}"
+	);
 	// A setup's own unnamed file is no external fixture to verify.
 	std::fs::write(repo.join("a/operation"), "tmpfile").unwrap();
 	let (out, _) = run("sim", &repo, &[], &["--", "--bench", "host"]);
@@ -2242,45 +2272,32 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	std::fs::write(repo.join("a/host-path.txt"), probe.to_str().unwrap()).unwrap();
 	assert_eq!(host(&repo).0, missing);
 
-	// A read inside a count fails it, naming each.
-	let (out, _) = run("sim", &repo, &[("ENVFP_INSIDE", "1")], &["--", "--bench", "inside"]);
+	// A read inside a count fails it, naming each, beside another thread too.
+	let marks = cache.join("marks");
+	let (out, _) = run(
+		"sim",
+		&repo,
+		&[("ENVFP_INSIDE", "1"), ("ENVFP_MARKS", marks.to_str().unwrap())],
+		&["--", "--bench", "inside"],
+	);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(!out.status.success(), "{err}");
-	assert!(
-		err.contains("a/benches/inside.rs::variable: its measured call read the environment variable ENVFP_INSIDE"),
-		"{err}"
-	);
-	assert!(
-		err.contains("a/benches/inside.rs::path: its measured call called statx on /envfp-inside"),
-		"{err}"
-	);
-	assert!(
-		err.contains("a/benches/inside.rs::working_directory: its measured call called getcwd on"),
-		"{err}"
-	);
-	assert!(!err.contains("inside.rs::once: its measured call"), "{err}");
-	assert!(!err.contains("inside.rs::threaded: its measured call"), "{err}");
-	// The first round alone shows the reads that fail the run, so a sampled benchmark beside them
-	// never counts again, while alone its read passes.
-	let marks = cache.join("marks");
-	let ran = |args: &[&str]| {
-		let _ = std::fs::remove_file(&marks);
-		let (out, _) = run(
-			"sim",
-			&repo,
-			&[("ENVFP_INSIDE", "1"), ("ENVFP_MARKS", marks.to_str().unwrap())],
-			args,
-		);
-		(out, std::fs::read_to_string(&marks).unwrap_or_default().lines().count())
+	let failure = |name: &str| {
+		err.split("a/benches/inside.rs::")
+			.find(|failure| failure.starts_with(&format!("{name}: ")))
+			.unwrap_or_default()
 	};
-	let sampled = cache.join("sampled");
-	std::fs::write(&sampled, "a/benches/inside.rs::threaded\n").unwrap();
-	let (out, alone) = ran(&["--benchmarks", sampled.to_str().unwrap(), "--", "--bench", "inside"]);
-	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-	let (out, beside) = ran(&["--", "--bench", "inside"]);
-	assert!(!out.status.success());
-	// Four repeat rounds, each a process of its own, ran alone and none beside the failures.
-	assert_eq!(beside + 4, alone, "{}", String::from_utf8_lossy(&out.stderr));
+	for (name, read) in [
+		("variable", "its measured call read the environment variable ENVFP_INSIDE"),
+		("path", "its measured call called statx on /envfp-inside"),
+		("working_directory", "its measured call called getcwd"),
+		("threaded", "its measured call read the environment variable ENVFP_INSIDE"),
+	] {
+		assert!(failure(name).contains(read), "{name}: {err}");
+	}
+	assert!(!failure("once").contains("its measured call"), "{err}");
+	// Every such failure is found from the first round, so no benchmark counts again.
+	assert_eq!(std::fs::read_to_string(&marks).unwrap().lines().count(), 1, "{err}");
 }
 
 #[test]
@@ -3308,6 +3325,78 @@ fn executable_path() -> std::path::PathBuf {
 	std::env::current_exe().unwrap()
 }
 
+/// Writes, renames, truncates, reads back and removes a fixture of its own, and binds and connects
+/// a socket, leaving nothing behind.
+fn wrote() -> [u8; 2] {
+	use std::io::{Seek as _, Write as _};
+	use std::os::unix::net::UnixDatagram;
+	std::fs::create_dir("written").unwrap();
+	std::fs::write("written/a", b"abc").unwrap();
+	std::fs::rename("written/a", "written/b").unwrap();
+	let mut file = std::fs::OpenOptions::new().read(true).write(true).open("written/b").unwrap();
+	file.set_len(2).unwrap();
+	file.write_all(b"x").unwrap();
+	file.rewind().unwrap();
+	let mut back = [0; 2];
+	file.read_exact(&mut back).unwrap();
+	let bound = UnixDatagram::bind("written/socket").unwrap();
+	UnixDatagram::unbound().unwrap().connect("written/socket").unwrap();
+	drop(bound);
+	std::fs::remove_file("written/socket").unwrap();
+	std::fs::remove_file("written/b").unwrap();
+	std::fs::remove_dir("written").unwrap();
+	back
+}
+
+#[swole::bench(setup = wrote)]
+fn setup_writes(back: &[u8; 2]) -> u8 {
+	black_box(back[0])
+}
+
+#[swole::bench]
+fn socketed() -> bool {
+	std::os::unix::net::UnixDatagram::unbound().is_ok()
+}
+
+unsafe extern "C" {
+	fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
+}
+
+#[swole::bench(args = [1, 2, 3])]
+fn pinned(mask: u64) -> i32 {
+	// SAFETY: a one-word mask.
+	unsafe { sched_setaffinity(0, 8, &mask) }
+}
+
+fn opened() -> std::fs::File {
+	std::fs::File::create("written.txt").unwrap()
+}
+
+#[swole::bench(setup = opened)]
+fn measured_write(file: &mut std::fs::File) {
+	std::io::Write::write_all(file, b"x").unwrap();
+}
+
+#[swole::bench]
+fn measured_create() {
+	std::fs::write("written.txt", b"x").unwrap();
+}
+
+#[swole::bench]
+fn measured_mkdir() {
+	std::fs::create_dir("written").unwrap();
+}
+
+#[swole::bench]
+fn measured_bind() -> bool {
+	std::os::unix::net::UnixDatagram::bind("written.socket").is_ok()
+}
+
+#[swole::bench]
+fn inet() -> bool {
+	std::net::UdpSocket::bind("127.0.0.1:0").is_ok()
+}
+
 /// A private anonymous page, readable, writable and executable, holding `code`.
 fn writable_code(code: &[u8]) -> *mut u8 {
 	// SAFETY: maps a fresh page, then writes the code within it.
@@ -3623,10 +3712,25 @@ fn main() { swole::main(); }
 		"read_code",
 		"cache_geometry",
 		"signals",
+		"setup_writes",
+		"socketed",
+		"pinned[1]",
+		"pinned[2]",
 	] {
 		let (err, row) = run(name, true, "abc");
 		let row = row.unwrap_or_else(|| panic!("{err}"));
 		assert_eq!(row["threaded"], false, "{row}");
+	}
+	// What setup wrote, and the socket it bound, are its own, so its count repeats, and the paths
+	// it wrote are its inputs.
+	let [wrote, again] = [(); 2].map(|()| {
+		let (err, row) = run("setup_writes", true, "abc");
+		row.unwrap_or_else(|| panic!("{err}"))
+	});
+	assert_eq!(wrote["head"], again["head"]);
+	let files = wrote["files"].to_string();
+	for call in ["mkdir", "rename", "rename-to", "rmdir", "unlink", "bind", "connect"] {
+		assert!(files.contains(&format!("{call} 0 ")), "{call}: {files}");
 	}
 	// Another thread's work counts, and labels the count threaded.
 	for name in ["spawn", "handed"] {
@@ -3668,6 +3772,12 @@ fn main() { swole::main(); }
 		("direct", "its measured call read the environment array"),
 		("file", "its measured call called"),
 		("executable_path", "its measured call called readlink on /proc/self/exe"),
+		("measured_write", "its measured call wrote "),
+		("measured_create", "its measured call called openat on "),
+		("pinned[3]", "asks for more than the one CPU sim pins every count to"),
+		("measured_mkdir", "its measured call called mkdir on "),
+		("measured_bind", "its measured call called bind on "),
+		("inet", "unsupported socket domain 2"),
 		("overflow", "has overflowed its stack"),
 		("overflow", "SwoleSim's guest died of signal 6"),
 		// Its first, unmeasured call replaces the harness with /bin/true.
@@ -3733,6 +3843,131 @@ fn swolesim_follows_posix_spawn() {
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
+mod reactor;
+
+#[test]
+fn linux_reactor() {
+	reactor::readiness();
+	reactor::counter();
+	reactor::replacement();
+	reactor::current(&reactor::current_runtime());
+	reactor::workers(&reactor::workers_runtime());
+}
+
+#[test]
+fn swolesim_reactor() {
+	let repo = scratch("swolesim-reactor");
+	reader(&repo);
+	let manifest = repo.join("a/Cargo.toml");
+	let mut contents = std::fs::read_to_string(&manifest).unwrap();
+	contents.push_str(
+		"\n[dev-dependencies.tokio]\nversion = \"1\"\nfeatures = [\"full\"]\n[dev-dependencies.libc]\nversion = \"0.2\"\n",
+	);
+	std::fs::write(manifest, contents).unwrap();
+	std::fs::write(repo.join("a/benches/reactor.rs"), include_str!("run/reactor.rs")).unwrap();
+	std::fs::write(
+		repo.join("a/benches/e.rs"),
+		r#"mod reactor;
+#[swole::bench(setup = reactor::current_runtime)]
+fn current(rt: &mut tokio::runtime::Runtime) { reactor::current(rt); }
+#[swole::bench(setup = reactor::workers_runtime)]
+fn workers(rt: &mut tokio::runtime::Runtime) { reactor::workers(rt); }
+#[swole::bench(setup = reactor::workers_runtime)]
+fn idle(rt: &mut tokio::runtime::Runtime) { rt.block_on(std::future::ready(())); }
+#[swole::bench]
+fn readiness() { reactor::readiness(); reactor::counter(); reactor::replacement(); }
+#[swole::bench]
+fn masked() {
+	extern "C" fn handled(_: i32) {}
+	// SAFETY: the handler has the signal ABI, with one kernel mask word and
+	// room for one event. Restore both the original mask and disposition.
+	unsafe {
+		let ep = libc::epoll_create1(0);
+		let mut event: libc::epoll_event = std::mem::zeroed();
+		let mut action: libc::sigaction = std::mem::zeroed();
+		action.sa_sigaction = handled as *const () as usize;
+		action.sa_flags = libc::SA_RESTART;
+		let mut old = std::mem::zeroed();
+		assert_eq!(libc::sigaction(libc::SIGUSR1, &action, &mut old), 0);
+		let block = 1u64 << (libc::SIGUSR1 - 1);
+		let mut original = 0u64;
+		assert_eq!(libc::syscall(libc::SYS_rt_sigprocmask, libc::SIG_BLOCK, &block, &mut original, 8), 0);
+		for nr in [libc::SYS_epoll_pwait, libc::SYS_epoll_pwait2] {
+			assert_eq!(libc::raise(libc::SIGUSR1), 0);
+			let timeout = [1u64, 0];
+			let arg = if nr == libc::SYS_epoll_pwait { 1000 } else { timeout.as_ptr() as usize };
+			assert_eq!(libc::syscall(nr, ep, &mut event, 1, arg, &0u64, 8usize), -1);
+			assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINTR));
+		}
+		let mut restored = 0u64;
+		assert_eq!(libc::syscall(libc::SYS_rt_sigprocmask, libc::SIG_SETMASK, &original, &mut restored, 8), 0);
+		assert_eq!(restored, original | block);
+		assert_eq!(libc::sigaction(libc::SIGUSR1, &old, std::ptr::null_mut()), 0);
+		assert_eq!(libc::close(ep), 0);
+	}
+}
+fn main() { swole::main(); }
+"#,
+	)
+	.unwrap();
+	let run = |names: &[&str]| {
+		let labels = names
+			.iter()
+			.map(|name| format!("a/benches/e.rs::{name}\n"))
+			.collect::<String>();
+		std::fs::write(repo.join("selected"), labels).unwrap();
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args([
+				"sim",
+				"--report",
+				"report.json",
+				"--benchmarks",
+				"selected",
+				"--",
+				"--bench",
+				"e",
+			])
+			.env("CARGO_NET_OFFLINE", "true")
+			.current_dir(&*repo)
+			.output()
+			.unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let report: serde_json::Value =
+			serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
+		report["benchmarks"].clone()
+	};
+	let first = run(&["current", "workers", "idle", "readiness", "masked"]);
+	let exact = &first["a/benches/e.rs::current"];
+	assert_eq!(exact["threaded"], false);
+	assert_eq!(exact["head"], run(&["current"])["a/benches/e.rs::current"]["head"]);
+	for name in ["workers", "idle"] {
+		let row = &first[format!("a/benches/e.rs::{name}")];
+		assert_eq!(row["threaded"], true, "{name}");
+		assert!(row["head"]["instructions"]["lower"].is_number(), "{name}");
+		assert!(row["head"]["instructions"]["upper"].is_number(), "{name}");
+	}
+}
+
+#[test]
+fn swolesim_rejects_host_epoll() {
+	reject_epoll("epoll-host", "host descriptor");
+}
+
+#[test]
+fn swolesim_rejects_epoll_deadlock() {
+	reject_epoll("epoll-deadlock", "guest deadlock");
+	reject_epoll("epoll-join", "guest deadlock");
+}
+
+fn reject_epoll(case: &str, expected: &str) {
+	let dir = scratch(case);
+	let out = command(&dir, case, "", &[])
+		.output()
+		.unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success() && err.contains(expected), "{err}");
+}
+
 #[test]
 fn swolesim_refuses_nonterminal_ioctls() {
 	let dir = scratch("swolesim-nonblocking");
@@ -3776,6 +4011,39 @@ fn swolesim_follows_every_process_a_program_starts() {
 	// The loop dominates each count, so twice the iterations is near twice the count.
 	assert!((1.9..2.1).contains(&(b / a)), "{a} {b}");
 	assert_eq!(run(), [a, b]);
+}
+
+/// A shell passes a benchmark's list through a pipe and a command substitution, and stats its
+/// working directory, whose timestamps, size, and link count each run's output moves.
+#[test]
+fn swolesim_runs_shell_pipes_from_a_directory_each_run_writes() {
+	let dir = scratch("swolesim-pipes");
+	let me = std::env::current_exe().unwrap();
+	let me = me.to_str().unwrap().replace('\'', r"'\''");
+	let program = format!("{FIXTURE}=$(echo a=1000 | cat) '{me}'; echo b=2000 | {FIXTURE}=$(cat) '{me}'");
+	let run = |n: usize| {
+		std::fs::create_dir(dir.join(format!("output-{n}"))).unwrap();
+		let report = format!("report-{n}.json");
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(["sim", "--report", &report, "--program", &program])
+			.current_dir(&dir)
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.output()
+			.unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let report: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(report)).unwrap()).unwrap();
+		["a", "b"].map(|name| {
+			let row = &report["benchmarks"][name];
+			(
+				row["head"]["instructions"]["value"].as_f64().unwrap(),
+				row["env"].clone(),
+			)
+		})
+	};
+	let first = run(0);
+	let [(a, _), (b, _)] = &first;
+	assert!((1.9..2.1).contains(&(b / a)), "{a} {b}");
+	assert_eq!(run(1), first);
 }
 
 /// A process SwoleSim cannot run fails the run, though the program's shell carries on past it
@@ -3930,11 +4198,10 @@ fn swolesim_series_follow_setup_inputs_wherever_the_build_is() {
 	.unwrap();
 	std::fs::write(
 		repo.join("benches/main.rs"),
-		r#"use std::io::Read;
-
-fn setup() -> usize {
-	let mut count = [0];
-	std::fs::File::open("current/fixture.bin").unwrap().read_exact(&mut count).unwrap();
+		r#"fn setup() -> usize {
+	// `fs::read` stats the file it reads, which a checkout's inode and timestamps must not split.
+	let count = std::fs::read("current/fixture.bin").unwrap();
+	std::hint::black_box(std::fs::metadata(std::env::var("SWOLESIM_TEST_HOST").unwrap()).unwrap());
 	usize::from(count[0]) + std::env::var("SWOLESIM_TEST_INPUT").unwrap().len()
 }
 
@@ -3953,6 +4220,10 @@ fn main() { swole::main(); }
 	std::fs::write(&data, [20]).unwrap();
 	std::fs::write(repo.join("second/fixture.bin"), [40]).unwrap();
 	let report = home.join("report.json");
+	let host = std::env::var_os("HOME")
+		.map(|home| Path::new(&home).join(format!(".swole-swolesim-host-{}", std::process::id())))
+		.expect("the test stats a path in HOME");
+	std::fs::write(&host, "a").unwrap();
 	let run = |target: &str, value: &str, extra: bool| {
 		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
 			.args(["sim", "--report"])
@@ -3963,6 +4234,7 @@ fn main() { swole::main(); }
 			.env("CARGO_NET_OFFLINE", "true")
 			.env("XDG_CACHE_HOME", home.join("cache"))
 			.env("SWOLESIM_TEST_INPUT", value)
+			.env("SWOLESIM_TEST_HOST", &host)
 			.envs(extra.then_some(("A_SWOLESIM_EXTRA", "1")))
 			.env_remove("GITHUB_STEP_SUMMARY")
 			.output()
@@ -3976,6 +4248,42 @@ fn main() { swole::main(); }
 	assert_eq!(cold["head"], moved["head"]);
 	assert_eq!(cold["functions"], moved["functions"]);
 	assert_eq!(cold["env"], moved["env"]);
+	// Neither a fresh copy of the checkout nor a fixture's new timestamps moves its series.
+	let copy = home.join("fixture-copied");
+	let status = Command::new("cp")
+		.args(["-a", "--"])
+		.arg(&repo)
+		.arg(&copy)
+		.status()
+		.unwrap();
+	assert!(status.success());
+	std::fs::remove_dir_all(&repo).unwrap();
+	std::fs::rename(&copy, &repo).unwrap();
+	std::fs::File::options()
+		.write(true)
+		.open(&data)
+		.unwrap()
+		.set_modified(std::time::SystemTime::UNIX_EPOCH)
+		.unwrap();
+	let copied = run("target", "first", false);
+	assert_eq!(cold["head"], copied["head"]);
+	assert_eq!(cold["env"], copied["env"]);
+	// Of a host path setup stats, its type, permissions, and size enter the series; its
+	// timestamps do not.
+	let touch = |at| {
+		let file = std::fs::File::options().write(true).open(&host).unwrap();
+		file.set_modified(at).unwrap();
+	};
+	touch(std::time::SystemTime::UNIX_EPOCH);
+	assert_eq!(run("target", "first", false)["env"], cold["env"]);
+	use std::os::unix::fs::PermissionsExt as _;
+	let mode = std::fs::metadata(&host).unwrap().permissions().mode();
+	std::fs::set_permissions(&host, std::fs::Permissions::from_mode(mode ^ 0o100)).unwrap();
+	assert_ne!(run("target", "first", false)["env"], cold["env"]);
+	std::fs::set_permissions(&host, std::fs::Permissions::from_mode(mode)).unwrap();
+	std::fs::write(&host, "ab").unwrap();
+	assert_ne!(run("target", "first", false)["env"], cold["env"]);
+	std::fs::write(&host, "a").unwrap();
 	let changed_layout = run("target", "first", true);
 	assert_ne!(cold["env"], changed_layout["env"]);
 	let changed_env = run("target", "longer-value", false);
@@ -3987,4 +4295,5 @@ fn main() { swole::main(); }
 	std::os::unix::fs::symlink("second", &current).unwrap();
 	let retargeted = run("target", "first", false);
 	assert_ne!(changed_file["head"], retargeted["head"]);
+	std::fs::remove_file(&host).unwrap();
 }
