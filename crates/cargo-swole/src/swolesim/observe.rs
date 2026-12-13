@@ -1,6 +1,6 @@
-//! Host inputs observed by the translated process, in the runner's existing trace format.
+//! Host inputs observed by the translated process.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -10,11 +10,11 @@ use object::{Object, ObjectSymbol};
 
 use super::trace::{self, Access, Event, Record};
 use super::{jit, state};
+use crate::inputs::{Detail, Entry, Stamp, Trace};
 
 #[derive(Clone, Copy, Debug)]
 pub enum EnvCall {
 	Getenv,
-	SecureGetenv,
 	Change,
 }
 
@@ -22,18 +22,15 @@ pub enum EnvCall {
 pub struct Lookup {
 	target: u64,
 	pub rsp: u64,
-	call: EnvCall,
 	name: Vec<u8>,
 }
 
 #[derive(Default)]
 pub struct Observations {
 	pub hooks: BTreeMap<u64, EnvCall>,
-	pub libraries: BTreeMap<PathBuf, String>,
+	pub inputs: Trace,
 	pub libc: Option<String>,
 	pub enumerated: bool,
-	/// Digests of host state setup saw, each by the path it came from.
-	pub metadata: BTreeSet<(PathBuf, String)>,
 	aliases: Option<PathBuf>,
 	launch: Vec<(Vec<u8>, String)>,
 	environ: std::ops::Range<u64>,
@@ -45,21 +42,6 @@ pub struct Observations {
 	loader: bool,
 	/// The running guest thread's lookup in flight.
 	pub lookup: Option<Lookup>,
-	lines: Vec<String>,
-	seen: BTreeSet<String>,
-}
-
-fn field(bytes: &[u8]) -> String {
-	use std::fmt::Write as _;
-	let mut out = String::new();
-	for &b in bytes {
-		if (b'!'..=b'~').contains(&b) && b != b'\\' {
-			out.push(char::from(b));
-		} else {
-			write!(out, "\\x{b:02x}").unwrap();
-		}
-	}
-	out
 }
 
 pub fn fd_path(fd: i32) -> PathBuf {
@@ -103,7 +85,7 @@ impl Observations {
 		// contains per-launch aliases, which the runner labels by their series value.
 		for (name, hash) in observed.launch.clone() {
 			if name != b"LD_LIBRARY_PATH" && super::loader_variable(&name) {
-				observed.env(false, EnvCall::Getenv, &name, Some(&hash));
+				observed.env(false, &name, Some(hash));
 			}
 		}
 		observed
@@ -117,8 +99,7 @@ impl Observations {
 		} else if dir == libc::AT_FDCWD {
 			std::env::current_dir().expect("cannot resolve the guest working directory")
 		} else {
-			// As swole's preload does, a descriptor whose target names no path, such as a pipe's
-			// `pipe:[<inode>]`, is `?`.
+			// A descriptor with no path, such as a pipe, is `?`.
 			Some(fd_path(dir))
 				.filter(|path| path.is_absolute())
 				.unwrap_or_else(|| PathBuf::from("?"))
@@ -151,7 +132,7 @@ impl Observations {
 			.unwrap_or_else(|e| panic!("cannot identify loaded object {}: {e}", name.display()));
 		let digest = crate::inputs::hash_contents(&mut file)
 			.unwrap_or_else(|e| panic!("cannot hash loaded object {}: {e}", name.display()));
-		if let Some(previous) = self.libraries.insert(name.to_owned(), digest.clone()) {
+		if let Some(previous) = self.inputs.libraries.insert(name.to_owned(), digest.clone()) {
 			assert_eq!(
 				previous,
 				digest,
@@ -187,8 +168,7 @@ impl Observations {
 		let Ok(file) = object::File::parse(data) else { return };
 		for s in file.dynamic_symbols().filter(|s| !s.is_undefined()) {
 			let kind = match s.name() {
-				Ok("getenv") => EnvCall::Getenv,
-				Ok("secure_getenv" | "__secure_getenv") => EnvCall::SecureGetenv,
+				Ok("getenv" | "secure_getenv" | "__secure_getenv") => EnvCall::Getenv,
 				Ok("setenv" | "unsetenv" | "putenv" | "clearenv") => EnvCall::Change,
 				_ => continue,
 			};
@@ -196,28 +176,10 @@ impl Observations {
 		}
 	}
 
-	fn record(&mut self, line: String) {
-		if self.seen.insert(line.clone()) {
-			self.lines.push(line);
-		}
-	}
-
-	fn env(&mut self, measured: bool, call: EnvCall, name: &[u8], hash: Option<&str>) {
-		let name_str = std::str::from_utf8(name).expect("non-UTF-8 guest environment name");
-		if measured {
-			panic!("its measured call read the environment variable {name_str}");
-		}
-		let call = match call {
-			EnvCall::Getenv => "getenv",
-			EnvCall::SecureGetenv => "secure_getenv",
-			EnvCall::Change => unreachable!("an environment change looks nothing up"),
-		};
-		self.record(format!(
-			"setup {call} {} 0 {} {}",
-			u8::from(hash.is_some()),
-			field(name),
-			hash.unwrap_or_default()
-		));
+	fn env(&mut self, measured: bool, name: &[u8], hash: Option<String>) {
+		let name = std::str::from_utf8(name).expect("non-UTF-8 guest environment name");
+		assert!(!measured, "its measured call read the environment variable {name}");
+		self.inputs.variable(name, hash);
 	}
 
 	pub fn enter(&mut self, call: EnvCall, gpr: &[u64; 16], measured: bool) -> Option<u64> {
@@ -243,7 +205,6 @@ impl Observations {
 		self.lookup = Some(Lookup {
 			target,
 			rsp: rsp + 8,
-			call,
 			name: name.to_vec(),
 		});
 		Some(target)
@@ -265,7 +226,7 @@ impl Observations {
 		// SAFETY: a non-null getenv result points to a NUL-terminated value.
 		let hash =
 			(value != 0).then(|| crate::inputs::traced_hash(unsafe { CStr::from_ptr(value as *const _) }.to_bytes()));
-		self.env(false, lookup.call, &lookup.name, hash.as_deref());
+		self.env(false, &lookup.name, hash);
 	}
 
 	/// Records direct accesses to the original strings, including pointers saved during setup.
@@ -340,7 +301,7 @@ impl Observations {
 		if start < end && start < self.launch.len() as u64 {
 			for i in start as usize..(end as usize).min(self.launch.len()) {
 				let (name, hash) = self.launch[i].clone();
-				self.env(measured, EnvCall::Getenv, &name, Some(&hash));
+				self.env(measured, &name, Some(hash));
 			}
 		}
 	}
@@ -351,50 +312,56 @@ impl Observations {
 		self.loader = self.search.contains(&pc);
 	}
 
-	fn phase(&self) -> &'static str {
-		if self.loader { "loader" } else { "setup" }
+	/// Records a setup call once the dispatcher has ruled out a measured read.
+	pub fn file(&mut self, call: &str, result: i64, flags: i32, path: &Path, detail: Detail) {
+		self.inputs.file(Entry {
+			call: call.to_owned(),
+			errno: (-result).max(0) as i32,
+			flags,
+			path: path.as_os_str().to_owned(),
+			detail,
+			loader: self.loader,
+		});
 	}
 
-	/// Records the result and rejects a host input taken during a measured call.
-	pub fn file(&mut self, measured: bool, call: &str, result: i64, flags: i32, path: &Path, detail: &[u8]) {
-		assert!(!measured, "its measured call called {call} on {}", path.display());
-		self.record(format!(
-			"{} {call} {} {flags} {} {}",
-			self.phase(),
-			(-result).max(0),
-			field(path.as_os_str().as_bytes()),
-			field(detail)
-		))
-	}
-
-	/// Notes a process start, as swole's preload does, which no reuse replays.
+	/// Process and socket markers appear in the report but name no host input.
 	pub fn started(&mut self, call: &str) {
-		self.record(format!("setup {call} 0 0 / "));
+		self.inputs.file(Entry {
+			call: call.to_owned(),
+			errno: 0,
+			flags: 0,
+			path: "/".into(),
+			detail: Detail::None,
+			loader: false,
+		});
 	}
 
-	pub fn open(&mut self, measured: bool, call: &str, result: i64, flags: i32, path: &Path) {
+	pub fn open(&mut self, call: &str, result: i64, flags: i32, path: &Path) {
 		if result < 0 {
-			self.file(measured, call, result, flags, path, b"");
+			self.file(call, result, flags, path, Detail::None);
 			return;
 		}
-		assert!(!measured, "its measured call called {call} on {}", path.display());
 		let resolved = fd_path(result as i32);
 		// SAFETY: the guest still owns fd. This File borrows it without closing it.
 		let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(result as i32) });
 		let stamp = match file.metadata() {
-			Ok(_) if pseudo(&resolved) => "pseudo".to_owned(),
+			Ok(_) if pseudo(&resolved) => Stamp::Path,
 			// Setup's own unnamed file, or a fixture unlinked since the open found it.
-			Ok(meta) if meta.is_file() && std::os::unix::fs::MetadataExt::nlink(&meta) == 0 => "unlinked".to_owned(),
-			Ok(meta) if meta.is_file() => crate::inputs::stamp(&meta),
-			Ok(_) => "path".to_owned(),
-			Err(_) => "unknown".to_owned(),
+			Ok(meta) if meta.is_file() && std::os::unix::fs::MetadataExt::nlink(&meta) == 0 => Stamp::Unlinked,
+			Ok(meta) if meta.is_file() => Stamp::Regular(crate::inputs::stamp(&meta)),
+			Ok(_) => Stamp::Path,
+			Err(_) => Stamp::Unknown,
 		};
-		self.record(format!(
-			"{} {call} 0 {flags} {}  {} {stamp}",
-			self.phase(),
-			field(path.as_os_str().as_bytes()),
-			field(resolved.as_os_str().as_bytes()),
-		));
+		self.file(
+			call,
+			result,
+			flags,
+			path,
+			Detail::Open {
+				resolved: resolved.into_os_string(),
+				stamp,
+			},
+		);
 	}
 
 	/// The dynamic loader uses stat for file identity and lookup. Of what other callers see,
@@ -428,13 +395,8 @@ impl Observations {
 	/// Host state setup saw at `path`, which enters the series by its digest unless the run or
 	/// its checkout owns the path.
 	pub fn metadata(&mut self, path: &Path, digest: blake3::Hash) {
-		self.metadata.insert((path.to_owned(), digest.to_hex().to_string()));
-	}
-
-	pub fn output(&self) -> String {
-		format!(
-			"window\n{}end\n",
-			self.lines.iter().map(|line| format!("{line}\n")).collect::<String>()
-		)
+		self.inputs
+			.metadata
+			.insert((path.to_owned(), digest.to_hex().to_string()));
 	}
 }

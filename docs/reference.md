@@ -439,8 +439,9 @@ A `sim` job's executable also launches through a hardlink at
 `/tmp/swole-<16 hex digits>/<its file name>`, or a copy where `/tmp` is on another
 filesystem or the file is another user's, so its `argv[0]`, `/proc/self/exe`, and
 `/proc/self/maps`, which glibc reads into the heap as a Rust program starts, are as long
-whatever its checkout's or target directory's path. So `sim` fails where `/tmp` is mounted
-`noexec`, and `$ORIGIN` names `/tmp`'s directory, so a `sim` benchmark finds no library beside
+whatever its checkout's or target directory's path. SwoleSim reads that image and executes
+translated code from memory, so `/tmp` may be mounted `noexec`.
+`$ORIGIN` names the launch directory under `/tmp`, so a `sim` benchmark finds no library beside
 its executable through it; Cargo passes its own library directories on `LD_LIBRARY_PATH`
 instead. The loader copies each of those entries to its heap, so each entry under the build's
 own directories, such as Cargo's `deps` and a build script's `OUT_DIR`, reaches it through a
@@ -737,12 +738,11 @@ test sandbox through the executable batches run through, whose confinement decid
 | `sampling` | `inspect --native` | `cycles:pp`, for [native inspection](#inspect); a refusal on a host that already grants perf access, as a container's seccomp gives, is `indeterminate` |
 | `sim_cpu_features` | `sim`, `inspect` | the [CPU features SwoleSim hides](#cpu-features-swolesim-hides), from the host's CPUID beside the guest's |
 | `stack_limit` | `bench` | room for a padded launch |
-| `tmp_exec` | `sim` | an executable `/tmp` |
 | `objdump` | `inspect` | the disassembler |
 | `test_sandbox` | `test` | `swole test`'s namespaces, read-only mounts, and Landlock |
 | `test_io_uring` | `test` | an io_uring inside the sandbox |
 
-`--json` prints the same as one object: `schema_version` (2), `executable` (`path`, `cap_perfmon`,
+`--json` prints the same as one object: `schema_version` (3), `executable` (`path`, `cap_perfmon`,
 and any `note`), the names of the checks not available under `degraded`, and `checks`, each with
 its `name`, `state`, `affects`, `detail`, `unlocks`, and `fix` commands. It exits 0 whatever is
 missing, and fails only when a probe itself errs.
@@ -1244,8 +1244,8 @@ A `sim` report also holds `hidden_cpu_features`, the host's CPU features SwoleSi
 [CPU features SwoleSim hides](#cpu-features-swolesim-hides) says.
 
 `schema_version` is 3 for both. `sim` v3 renamed `skipped_by_valgrind` to `skipped_by_sim` and
-counts under SwoleSim. Each report's `capabilities` carries doctor's own `schema_version`, 2,
-whose v2 dropped the `valgrind` check and renamed `valgrind_cpu_features` to
+counts under SwoleSim. Each report's `capabilities` carries doctor's own `schema_version`, 3.
+Doctor v3 dropped `tmp_exec`. Doctor v2 dropped the `valgrind` check and renamed `valgrind_cpu_features` to
 `sim_cpu_features`. `bench` v3 and
 `sim` v2 dropped `alloc_profile` and `scaling`, and `bench` reports no longer hold `functions`,
 which v2 always left out where the host refused sampling. In `bench` v3, a change's `verdict`

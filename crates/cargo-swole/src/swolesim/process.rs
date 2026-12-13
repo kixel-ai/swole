@@ -73,7 +73,6 @@ fn errno() -> i64 {
 /// with its own process id, report, and code cache, and stores its id at `child_tid`.
 pub fn fork(d: &mut Dbt, s: &mut State, stack: u64, child_tid: Option<u64>) -> i64 {
 	d.reactor.check_fork();
-	// As swole's preload names a process start: no reuse replays one.
 	d.observe.started("fork");
 	d.drain(s);
 	// SAFETY: forks in the dispatcher; the child continues on this thread alone.
@@ -194,11 +193,11 @@ pub fn execve(d: &mut Dbt, s: &mut State, a: [u64; 6]) -> i64 {
 	let (program, argv, scripts) = match image(path.clone(), argv) {
 		Ok(found) => found,
 		Err(err) => {
-			d.observe.file(false, "execve", err, 0, &path, b"");
+			d.observe.file("execve", err, 0, &path, crate::inputs::Detail::None);
 			return err;
 		}
 	};
-	d.observe.file(false, "execve", 0, 0, &path, b"");
+	d.observe.file("execve", 0, 0, &path, crate::inputs::Detail::None);
 	for script in &scripts {
 		d.observe.library(script, script);
 	}
