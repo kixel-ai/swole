@@ -2961,8 +2961,9 @@ fn allowed() -> Vec<usize> {
 }
 
 /// `sim` pins each count to one CPU, so a benchmark that sizes its work and its setup's heap by
-/// the CPUs it may use, and reads its cgroup membership, counts the same whatever CPUs the run
-/// itself may use.
+/// the CPUs it may use, and reads its cgroup membership, the kernel's CPU files, and, inside its
+/// measured call, the overcommit policy glibc's allocator reads, counts the same whatever CPUs the
+/// run itself may use.
 #[test]
 fn counts_a_benchmark_sized_by_its_cpus_the_same_on_any_of_them() {
 	let dir = scratch("one-cpu");
@@ -2975,12 +2976,22 @@ fn sized() -> Vec<Box<u64>> {
 	assert_eq!(cpus, 1, "sim counts on one CPU");
 	let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
 	assert_eq!(cgroup, "", "sim serves an empty cgroup membership");
+	for file in ["online", "possible"] {
+		let cpus = std::fs::read_to_string(format!("/sys/devices/system/cpu/{file}")).unwrap();
+		assert_eq!(cpus, "0\n", "sim's {file} CPUs are its one");
+	}
+	let stat = std::fs::read_to_string("/proc/stat").unwrap();
+	let named: Vec<_> = stat.lines().filter(|line| line.starts_with("cpu")).collect();
+	assert_eq!(named, ["cpu  0 0 0 0 0 0 0 0 0 0", "cpu0 0 0 0 0 0 0 0 0 0 0"]);
 	(0..64 * cpus as u64).map(Box::new).collect()
 }
 
-/// Folds its boxes' addresses, which move with whatever the setup allocated before them.
+/// Folds its boxes' addresses, which move with whatever the setup allocated before them, and the
+/// overcommit policy, which a measured call may read since sim pins it.
 #[swole::bench(setup = sized)]
 fn sized_by_cpus(boxes: &Vec<Box<u64>>) -> u64 {
+	let overcommit = std::fs::read_to_string("/proc/sys/vm/overcommit_memory").unwrap();
+	assert_eq!(overcommit, "0\n", "sim serves Linux's default overcommit policy");
 	boxes.iter().fold(0, |sum, value| sum.wrapping_mul(31) ^ (&raw const **value as u64 >> 4) ^ **value)
 }
 
@@ -3222,7 +3233,7 @@ fn spawn() -> u64 {
 
 #[swole::bench]
 fn exec() {
-	let _ = std::process::Command::new("/bin/true").exec();
+	panic!("cannot exec true: {}", std::process::Command::new("true").exec());
 }
 
 static HANDLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3404,7 +3415,12 @@ fn measured_bind() -> bool {
 
 #[swole::bench]
 fn inet() -> bool {
-	std::net::UdpSocket::bind("127.0.0.1:0").is_ok()
+	std::net::UdpSocket::bind("0.0.0.0:0").is_ok()
+}
+
+#[swole::bench]
+fn outside() -> bool {
+	std::net::UdpSocket::bind("[::1]:0").unwrap().send_to(b"x", "[2001:db8::1]:80").is_ok()
 }
 
 /// A private anonymous page, readable, writable and executable, holding `code`.
@@ -3787,10 +3803,11 @@ fn main() { swole::main(); }
 		("pinned[3]", "asks for more than the one CPU sim pins every count to"),
 		("measured_mkdir", "its measured call called mkdir on "),
 		("measured_bind", "its measured call called bind on "),
-		("inet", "unsupported socket domain 2"),
+		("inet", "non-loopback socket address"),
+		("outside", "non-loopback socket address"),
 		("overflow", "has overflowed its stack"),
 		("overflow", "SwoleSim's guest died of signal 6"),
-		// Its first, unmeasured call replaces the harness with /bin/true.
+		// Its first, unmeasured call replaces the harness with true.
 		(
 			"exec",
 			"SwoleSim should measure a/benches/e.rs::exec alone, but measured []",
@@ -3861,6 +3878,7 @@ fn linux_reactor() {
 	reactor::counter();
 	reactor::replacement();
 	reactor::current(&reactor::current_runtime());
+	reactor::loopback(&reactor::current_runtime());
 	reactor::workers(&reactor::workers_runtime());
 }
 
@@ -3879,7 +3897,7 @@ fn swolesim_reactor() {
 		repo.join("a/benches/e.rs"),
 		r#"mod reactor;
 #[swole::bench(setup = reactor::current_runtime)]
-fn current(rt: &mut tokio::runtime::Runtime) { reactor::current(rt); }
+fn current(rt: &mut tokio::runtime::Runtime) { reactor::current(rt); reactor::loopback(rt); }
 #[swole::bench(setup = reactor::workers_runtime)]
 fn workers(rt: &mut tokio::runtime::Runtime) { reactor::workers(rt); }
 #[swole::bench(setup = reactor::workers_runtime)]

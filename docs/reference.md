@@ -273,7 +273,9 @@ environment's keys, `build.target`, and each `--config` resolve as Cargo resolve
 Cargo the toolchain pins. It costs a fraction of a second (0.1 to 0.4 s measured), only where rustflags are set. A configured
 `-C link-arg=-fuse-ld=mold` passes through, whole, and the crate's build script links with the
 flags the real build's own would, so a flag Cargo cannot build with fails the probe as it fails
-the build. The probe links its build script with those flags from a scratch directory, so a flag that names a file relative to the workspace (`-C link-arg=./extra.o`) fails it where the build would not; give such a path absolutely. An `@file` of rustflags is refused, since the fingerprint cannot see inside it. A build whose targets get different flags is refused, since one set goes to every target, as is the
+the build. The probe runs its build script from temporary storage in both modes. Set `TMPDIR` to
+an executable filesystem if the system temporary directory is mounted `noexec`.
+The probe links its build script with those flags from a scratch directory, so a flag that names a file relative to the workspace (`-C link-arg=./extra.o`) fails it where the build would not; give such a path absolutely. An `@file` of rustflags is refused, since the fingerprint cannot see inside it. A build whose targets get different flags is refused, since one set goes to every target, as is the
 unstable `host` config's rustflags, which swole would not merge. Where nothing sets rustflags, these are the only flags.
 Each target lists its benchmarks first: a harness target by evaluating their args without running
 a setup or a call (`SWOLE_LIST=1`); any other target, such as Criterion's, runs as its `main`
@@ -333,9 +335,16 @@ directory lists its entries in, which no repeat on one host would show.
 
 SwoleSim fails a job loudly rather than count what it cannot run faithfully: a system call it
 does not handle (`unsupported syscall N`), a file a measured call opens for writing, a kernel file
-other than `/dev/null` opened for writing (`unsupported writable guest open`) or read (`unpinned
-guest read`), memory both
+other than `/dev/null` opened for writing (`unsupported writable guest open`) or read, unless
+SwoleSim [writes it itself](#paths-and-the-environment) (`unpinned guest read`), memory both
 writable and executable, and an instruction it cannot trace, such as an AVX-512 masked access.
+
+TCP and UDP sockets on `127.0.0.1` and `::1` communicate within one simulated process.
+SwoleSim assigns ephemeral ports deterministically and handles connections, datagrams,
+UDP segmentation and coalescing, and `epoll` readiness in memory. It never opens a host
+Internet socket. Binding a wildcard address or naming a destination outside these two
+addresses fails the run. Counts cover the guest code that uses the sockets. Use `bench`
+to measure the host network stack.
 
 Each job's output sits under `target/swole/jobs-*`, beside the report each of its processes'
 images writes. Each
@@ -439,8 +448,10 @@ A `sim` job's executable also launches through a hardlink at
 `/tmp/swole-<16 hex digits>/<its file name>`, or a copy where `/tmp` is on another
 filesystem or the file is another user's, so its `argv[0]`, `/proc/self/exe`, and
 `/proc/self/maps`, which glibc reads into the heap as a Rust program starts, are as long
-whatever its checkout's or target directory's path. So `sim` fails where `/tmp` is mounted
-`noexec`, and `$ORIGIN` names `/tmp`'s directory, so a `sim` benchmark finds no library beside
+whatever its checkout's or target directory's path. SwoleSim reads the image, but when a
+benchmark runs its own executable again, the guest's `execve` checks execute permission on
+the staged path. So `sim` fails where `/tmp` is mounted `noexec`.
+`$ORIGIN` names the launch directory under `/tmp`, so a `sim` benchmark finds no library beside
 its executable through it; Cargo passes its own library directories on `LD_LIBRARY_PATH`
 instead. The loader copies each of those entries to its heap, so each entry under the build's
 own directories, such as Cargo's `deps` and a build script's `OUT_DIR`, reaches it through a
@@ -454,7 +465,13 @@ Each `sim` job also runs pinned to one CPU swole may run on, the one its worker 
 it starts, so counts spread as the scheduler spreads them, and the guest sees one CPU on every
 host, whatever its cores, affinity, or cgroup quota: `sched_getaffinity` names one CPU, and opens
 of `/proc/self/cgroup` and `/proc/thread-self/cgroup` read an empty file, so
-`std::thread::available_parallelism` counts one and Rust's quota probe reads no host scope; and
+`std::thread::available_parallelism` counts one and Rust's quota probe reads no host scope. The
+kernel files SwoleSim writes itself agree: `/sys/devices/system/cpu/online` and
+`/sys/devices/system/cpu/possible` read `0`, so glibc's `get_nprocs` counts one; `/proc/stat`
+names the aggregate `cpu` and `cpu0`, with every count zero; and `/proc/sys/vm/overcommit_memory`,
+which glibc's allocator reads, holds Linux's default, `0`. Being the same on every host, these
+and the `cgroup` files may be opened and read inside a measured call too, though a stat or access
+check by path still reaches the host; and
 `SWOLE_ONE_CPU=1` in its environment tells a benchmark that checks the CPUs it may use that `sim`
 pinned it. SwoleSim runs the guest's threads one at a time anyway, and scaling across cores is
 `bench`'s to measure. A path a build compiles in, such as a panic's location in a dependency
@@ -535,8 +552,9 @@ environment in order, so another variable before it moves the count, and a file'
 the host's. So a measured call that reads a variable, the environment array, a path, the working
 directory, `uname`, or `/proc/self/exe` or `/proc/self/maps` fails the run, naming the read,
 whether or not another thread ran beside it: read it in the benchmark's setup, which no count
-includes. The clock and randomness are [pinned](#randomness-and-the-clock), so a measured call may
-read those. Every such failure is found from the first round, so the run fails before it counts
+includes. The clock and randomness are [pinned](#randomness-and-the-clock), as are the kernel
+files SwoleSim writes for its [one CPU](#paths-and-the-environment), so a measured call may read
+those. Every such failure is found from the first round, so the run fails before it counts
 any sampled benchmark again. A count's call follows one the harness does not count, so a
 read a library makes once a process, as aws-lc's first draw of randomness stats
 `/dev/sysgenid`, lands outside it. A harness that never says which call it measures fails an
@@ -546,7 +564,8 @@ target. Opening a regular file for reading also includes a digest of its content
 checkout symlink. An exact run fails if it cannot verify the file against its identity at open time.
 Files under `/proc`, `/sys`, and `/dev` stay path-only, as do setup's own unnamed files, such as
 `O_TMPFILE`'s, and a read of a kernel file's contents fails the run, since they are no pinned
-input, but for `/proc/self/maps` and the `cgroup` file, which SwoleSim writes itself. The report's `files` lists each path as setup
+input, but for `/proc/self/maps` and the kernel files its [one CPU](#paths-and-the-environment)
+shows, which SwoleSim writes itself. The report's `files` lists each path as setup
 requested it, so a checkout symlink appears there while its target's digest moves the series.
 SwoleSim also sees glibc's dynamic loader's library search, each `glibc-hwcaps` directory,
 `ld.so.cache`, and search-path candidate it probes, which enters the hash, since the candidate it
