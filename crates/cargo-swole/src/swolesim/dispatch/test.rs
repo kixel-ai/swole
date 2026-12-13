@@ -273,6 +273,37 @@ fn process_signal_wakes_an_unmasked_peer() {
 	assert_eq!(signal::restarts(&mut d, &mut peer), Some(false));
 }
 
+/// The handoff that stalled a Tokio worker: a peer moved a futex word and woke it before its
+/// thread entered the kernel, then the deadlock check's interrupt ended that wait with EINTR. The
+/// retried wait must answer EAGAIN at once, so the driver's untimed epoll that follows finds a
+/// thread still running instead of the deadlock the check had set out to verify.
+#[test]
+fn a_futex_wait_whose_word_moved_never_sleeps() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	// SAFETY: zero is a valid initial guest state. Neither thread runs guest code.
+	let [mut main, mut driver]: [State; 2] = unsafe { std::mem::zeroed() };
+	main.tid = 1;
+	driver.tid = 2;
+	d.threads.insert(1, Thread::new(&mut main, 0));
+	d.threads.insert(2, Thread::new(&mut driver, 0));
+	d.threads.get_mut(&2).unwrap().sleep = Some(reactor::Sleep::Io { timed: false });
+	let word = 0u32;
+	let addr = (&raw const word).addr() as u64;
+	d.mem.insert(addr, addr + 4, libc::PROT_READ | libc::PROT_WRITE, None);
+	d.jit.blocks[0].insert(0x3000, state::CODE);
+	// The check already interrupted every futex sleeper, and no guest code ran since.
+	d.checking_waits = true;
+	let wait = [addr, (libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG) as u64, 1, 0, 0, 0];
+	let Outcome::Block(blocked) = futex(&mut d, wait, 0x3000) else {
+		panic!("an untimed futex wait blocks")
+	};
+	assert!(matches!(sleep(&mut d, &mut main, blocked), Err(Step::Resume)));
+	assert_eq!(main.gpr[reg::RAX] as i64, -(libc::EAGAIN as i64));
+	assert!(d.threads[&1].sleep.is_none());
+	reactor::check_deadlock(&mut d, driver.tid);
+}
+
 #[test]
 #[should_panic(expected = "hooked Malloc")]
 fn writing_code_beside_a_hook_fails() {

@@ -115,10 +115,13 @@ only if it declares `test = true`.
 
 The default build denies warnings. It sets
 `profile.dev.debug` and `profile.test.debug` to line tables for panic backtraces and sets
-`profile.dev.build-override.debug` to false. The test profile inherits that build override
+`profile.dev.build-override.debug` to false. On macOS, building for macOS, it also sets `profile.dev.split-debuginfo`
+and `profile.test.split-debuginfo` to `packed`: the default `unpacked` leaves the line tables in
+object files the binary names by path, which a build cache such as mbx remaps and does not
+restore, so backtraces lose their lines. The test profile inherits that build override
 unless it defines its own. Swole's defaults take precedence over `Cargo.toml` and Cargo config
 files. Explicit Cargo `--config` and `CARGO_PROFILE_*` overrides take precedence over swole's
-defaults, including `profile.dev.debug` inherited by the test profile. Release and custom
+defaults, including `profile.dev.debug` and `profile.dev.split-debuginfo` inherited by the test profile. Release and custom
 profiles keep their configured settings.
 
 ### Batches
@@ -469,9 +472,15 @@ of `/proc/self/cgroup` and `/proc/thread-self/cgroup` read an empty file, so
 kernel files SwoleSim writes itself agree: `/sys/devices/system/cpu/online` and
 `/sys/devices/system/cpu/possible` read `0`, so glibc's `get_nprocs` counts one; `/proc/stat`
 names the aggregate `cpu` and `cpu0`, with every count zero; and `/proc/sys/vm/overcommit_memory`,
-which glibc's allocator reads, holds Linux's default, `0`. Being the same on every host, these
-and the `cgroup` files may be opened and read inside a measured call too, though a stat or access
-check by path still reaches the host; and
+which glibc's allocator reads, holds Linux's default, `0`. Memory is pinned the same way:
+`/proc/meminfo` shows 16 GiB total, all of it free and available, and no swap, so a benchmark that
+sizes a pool or cache by it, as the `sysinfo` crate does, counts the same on any host. The size is
+what the guest is told, not a limit: its allocations still come from the host, which may have less.
+The `sysinfo` system call, which glibc's `sysconf(_SC_PHYS_PAGES)` makes, stays unsupported, as do
+`/proc/uptime` and the `/proc/<pid>` tree that the `sysinfo` crate's process refresh reads.
+`/proc/filesystems` lists a fixed set of filesystems from a stock x86-64 Linux kernel.
+The synthesized files, including the `cgroup` files, may be opened and read inside a measured call too,
+though a stat or access check by path still reaches the host; and
 `SWOLE_ONE_CPU=1` in its environment tells a benchmark that checks the CPUs it may use that `sim`
 pinned it. SwoleSim runs the guest's threads one at a time anyway, and scaling across cores is
 `bench`'s to measure. A path a build compiles in, such as a panic's location in a dependency
@@ -505,7 +514,8 @@ purpose. So swole hashes what each benchmark reads:
 - and at run time, each object its processes map as code outside the checkout and its build (whose
   own code the count already follows, so a rebuilt `--program` keeps its series), by a digest of
   its contents, what
-  `uname` and each `stat` outside the loader returned, by a digest, and the names of the
+  `uname` and each `stat` outside the loader returned, and the type of each filesystem a `statfs`
+  outside it found (not its free space or inode counts, which move run to run), by a digest, and the names of the
   launch's variables, which [place](#paths-and-the-environment) each value.
 
 The variables swole's harness or launch sets, and those Cargo sets for a build or a launch
@@ -541,7 +551,7 @@ The path hash has four limits, each a read that can change a count while the has
   directory links keeps its series when the two links swap targets
   ([#169](https://github.com/kixel-ai/swole/issues/169)).
 
-SwoleSim records each path a process opens, stats, lists, reads as a link, or checks access to,
+SwoleSim records each path a process opens, stats, lists, reads as a link, watches with inotify, or checks access to,
 at the system call, so glibc's own internal calls and a raw `syscall` are seen too, and
 `getcwd`, with the error it found, if any, and a link's target, relative to the directory swole
 runs in when under it; a process's look at itself, under
@@ -553,7 +563,7 @@ the host's. So a measured call that reads a variable, the environment array, a p
 directory, `uname`, or `/proc/self/exe` or `/proc/self/maps` fails the run, naming the read,
 whether or not another thread ran beside it: read it in the benchmark's setup, which no count
 includes. The clock and randomness are [pinned](#randomness-and-the-clock), as are the kernel
-files SwoleSim writes for its [one CPU](#paths-and-the-environment), so a measured call may read
+files SwoleSim writes for its [one CPU and memory](#paths-and-the-environment), so a measured call may read
 those. Every such failure is found from the first round, so the run fails before it counts
 any sampled benchmark again. A count's call follows one the harness does not count, so a
 read a library makes once a process, as aws-lc's first draw of randomness stats
@@ -564,8 +574,8 @@ target. Opening a regular file for reading also includes a digest of its content
 checkout symlink. An exact run fails if it cannot verify the file against its identity at open time.
 Files under `/proc`, `/sys`, and `/dev` stay path-only, as do setup's own unnamed files, such as
 `O_TMPFILE`'s, and a read of a kernel file's contents fails the run, since they are no pinned
-input, but for `/proc/self/maps` and the kernel files its [one CPU](#paths-and-the-environment)
-shows, which SwoleSim writes itself. The report's `files` lists each path as setup
+input, but for `/proc/self/maps` and the [kernel files SwoleSim synthesizes](#paths-and-the-environment).
+The report's `files` lists each path as setup
 requested it, so a checkout symlink appears there while its target's digest moves the series.
 SwoleSim also sees glibc's dynamic loader's library search, each `glibc-hwcaps` directory,
 `ld.so.cache`, and search-path candidate it probes, which enters the hash, since the candidate it
@@ -608,7 +618,8 @@ the architecture, SwoleSim's version (`backend`) and its guest CPUID policy, eve
 CPUID leaf the guest reads, `GLIBC_TUNABLES` as the benchmarks inherit it, the libc SwoleSim
 mapped for the benchmark processes (by ELF build ID), the
 [simulation](#simulated-cycles)'s caches, predictor, and cycle model, how SwoleSim launches a
-counted process (fixed guest mappings and stack, no vDSO) and the CPUs it may run on, and the rustflags the environment or
+counted process (fixed guest mappings and stack, no vDSO), the CPUs it may run on and the memory it
+is shown, and the rustflags the environment or
 Cargo's configuration gave the build, as above and not swole's own (nor mbx's remap of
 a checkout's path to `${workspace}`, which builds the bytes swole's does), and where they set a
 `target-cpu` or `target-feature`, what `rustc` resolves them to (the CPU `native` names and the
@@ -621,7 +632,7 @@ since swole never sees its flags), hashed into a label such as
 a hardware change starts a new series instead of reading as a regression. `swole
 fingerprint sim` prints the host's label for swole's own libc on stdout and its inputs on stderr,
 a line each: `arch`, `backend`, `guest CPUID policy`, `libc: build-id <hex>`, `GLIBC_TUNABLES`,
-`simulation`, `launch`, `cpus`, the rustflags, and the guest's CPUID leaves. A measurement checks
+`simulation`, `launch`, `cpus`, `memory`, the rustflags, and the guest's CPUID leaves. A measurement checks
 that its measuring processes loaded a single libc build, and prints the fingerprint for that
 build, which adds the build's rustflags, after counting.
 Each benchmark's series also carries the hash of [what it reads](#what-a-benchmark-reads).
@@ -647,7 +658,8 @@ SwoleSim presents the host's own CPU, not a fixed one: its guest CPUID is the ho
 APIC ID, topology, and core counts) zeroed and the cache leaves describing the simulated caches.
 So two hosts share a fingerprint only when their CPUs present the same remaining leaves and the
 other inputs match. A change to SwoleSim that can move a count moves its version, its CPUID
-policy's, or the launch's line, so counts from before and after never share a series.
+policy's, or the launch's, `cpus`, or `memory` line, so counts from before and after never share a
+series.
 
 ## Compare
 

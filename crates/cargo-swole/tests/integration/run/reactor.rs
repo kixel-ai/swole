@@ -171,6 +171,83 @@ pub(super) fn replacement() {
 	}
 }
 
+/// Setup's host descriptor flags and filesystem, and an inotify watch on the running binary,
+/// returning an epoll instance waiting on the inotify descriptor, and that descriptor.
+pub(super) fn descriptors() -> [i32; 2] {
+	use std::os::unix::ffi::OsStrExt as _;
+	let exe = std::env::current_exe().unwrap();
+	let path = std::ffi::CString::new(exe.as_os_str().as_bytes()).unwrap();
+	let file = std::fs::File::open(&exe).unwrap();
+	let fd = file.as_raw_fd();
+	// SAFETY: every descriptor is live, and each statfs output is a full structure.
+	unsafe {
+		assert_eq!(libc::fcntl(fd, libc::F_GETFL) & libc::O_ACCMODE, libc::O_RDONLY);
+		assert_eq!(libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK), 0);
+		assert_ne!(libc::fcntl(fd, libc::F_GETFL) & libc::O_NONBLOCK, 0);
+		let mut named: libc::statfs = std::mem::zeroed();
+		let mut held: libc::statfs = std::mem::zeroed();
+		assert_eq!(libc::statfs(path.as_ptr(), &mut named), 0);
+		assert_eq!(libc::fstatfs(fd, &mut held), 0);
+		assert_ne!(named.f_type, 0);
+		assert_eq!(named.f_type, held.f_type);
+		let filesystems = std::fs::read_to_string("/proc/filesystems").unwrap();
+		assert!(filesystems.lines().any(|line| line == "nodev\tproc"), "{filesystems}");
+
+		let inotify = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
+		assert!(inotify >= 0);
+		assert_eq!(libc::fcntl(inotify, libc::F_GETFD), libc::FD_CLOEXEC);
+		assert_eq!(libc::fcntl(inotify, libc::F_GETFL), libc::O_RDONLY | libc::O_NONBLOCK);
+		let first = libc::inotify_add_watch(inotify, path.as_ptr(), libc::IN_MODIFY);
+		assert!(first > 0);
+		// One file shares one watch, however it is named.
+		assert_eq!(libc::inotify_add_watch(inotify, path.as_ptr(), libc::IN_ATTRIB), first);
+		for missing in [c"/nonexistent/swolesim-inotify", c""] {
+			assert_eq!(libc::inotify_add_watch(inotify, missing.as_ptr(), libc::IN_MODIFY), -1);
+			assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ENOENT));
+		}
+		assert_eq!(
+			libc::inotify_add_watch(inotify, path.as_ptr(), libc::IN_MODIFY | libc::IN_ONLYDIR),
+			-1
+		);
+		assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ENOTDIR));
+		assert_eq!(libc::inotify_rm_watch(inotify, first), 0);
+		assert_eq!(libc::inotify_rm_watch(inotify, first), -1);
+		assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINVAL));
+		// A removed watch's number is never reused.
+		let second = libc::inotify_add_watch(inotify, path.as_ptr(), libc::IN_MODIFY);
+		assert!(second > first);
+
+		let ep = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+		let mut event = libc::epoll_event {
+			events: libc::EPOLLIN as u32,
+			u64: 5,
+		};
+		assert_eq!(libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, inotify, &mut event), 0);
+		// The removal's own event, which a buffer too short for it cannot take.
+		assert_eq!(libc::epoll_wait(ep, &mut event, 1, 0), 1);
+		assert_eq!({ event.u64 }, 5);
+		let mut removal: libc::inotify_event = std::mem::zeroed();
+		assert_eq!(libc::read(inotify, (&raw mut removal).cast(), 8), -1);
+		assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINVAL));
+		let size = size_of::<libc::inotify_event>();
+		assert_eq!(libc::read(inotify, (&raw mut removal).cast(), size), size as isize);
+		assert_eq!((removal.wd, removal.mask, removal.len), (first, libc::IN_IGNORED, 0));
+		[ep, inotify]
+	}
+}
+
+/// No watch fires: the inotify descriptor never polls ready and has no event to read.
+pub(super) fn quiet([ep, inotify]: [i32; 2]) {
+	let mut buffer = [0u8; 4096];
+	// SAFETY: both descriptors are live, with room for one event and the read's buffer.
+	unsafe {
+		let mut event: libc::epoll_event = std::mem::zeroed();
+		assert_eq!(libc::epoll_wait(ep, &mut event, 1, 0), 0);
+		assert_eq!(libc::read(inotify, buffer.as_mut_ptr().cast(), buffer.len()), -1);
+		assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EAGAIN));
+	}
+}
+
 pub(super) fn loopback(rt: &Runtime) {
 	use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
