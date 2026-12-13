@@ -35,8 +35,10 @@ pub struct Trace {
 	pub(crate) libraries: BTreeMap<PathBuf, String>,
 	/// The launch's full environment identity when setup read its pointer array directly.
 	pub(crate) environment_arrays: BTreeSet<String>,
-	/// Digests of the setup file metadata SwoleSim returned to benchmark code.
-	pub(crate) metadata: BTreeSet<String>,
+	/// Digests of the setup file metadata SwoleSim returned to benchmark code, each by its path.
+	pub(crate) metadata: BTreeSet<(PathBuf, String)>,
+	/// The digest of the variable names a SwoleSim launch passed, which lay out its stack.
+	pub(crate) layout: BTreeSet<String>,
 	/// Open-time observations indexed by the entry kept in the human-readable file list.
 	pub(crate) opened: BTreeMap<String, BTreeSet<Opened>>,
 	/// Each read a measured call made, as a run that fails names it.
@@ -681,6 +683,7 @@ impl Trace {
 			.extend(other.libraries.iter().map(|(path, hash)| (path.clone(), hash.clone())));
 		self.environment_arrays.extend(other.environment_arrays.iter().cloned());
 		self.metadata.extend(other.metadata.iter().cloned());
+		self.layout.extend(other.layout.iter().cloned());
 		for (entry, opens) in &other.opened {
 			self.opened
 				.entry(entry.clone())
@@ -744,8 +747,16 @@ impl Trace {
 		for hash in &self.environment_arrays {
 			host.insert(format!("environment array digest={hash}"));
 		}
-		for hash in &self.metadata {
-			host.insert(format!("metadata digest={hash}"));
+		for hash in &self.layout {
+			host.insert(format!("layout digest={hash}"));
+		}
+		// What setup saw of a path the run or its checkout owns moves with them: its permissions
+		// follow each host's umask, and its entries each checkout's files.
+		for (path, hash) in &self.metadata {
+			let path = landing(path);
+			if !roots.owns(&path) && !roots.scratch_alias(&path) {
+				host.insert(format!("metadata {} digest={hash}", path_text(&path)));
+			}
 		}
 		// Other opens stay path-only in `files`: a descriptor's target, such as stdin's terminal or
 		// pipe, can differ between runs.
@@ -1362,6 +1373,34 @@ mod tests {
 			BTreeSet::from([
 				"called stat on /etc/hosts".to_owned(),
 				"read the environment variable HOME".to_owned()
+			])
+		);
+	}
+
+	#[test]
+	fn hashes_metadata_setup_saw_only_of_paths_the_run_and_its_checkout_do_not_own() {
+		let digest = "0123";
+		let trace = Trace {
+			metadata: [
+				"/etc/hosts",
+				"/my work/a/fixture.bin",
+				"/build/release/out",
+				"/tmp/scratch/x",
+				"/my work/b/../a",
+			]
+			.into_iter()
+			.map(|path| (PathBuf::from(path), digest.to_owned()))
+			.collect(),
+			layout: BTreeSet::from(["4567".to_owned()]),
+			..Default::default()
+		};
+		let dirs = BTreeMap::from([(PathBuf::from("/build/release"), "profile/release".to_owned())]);
+		let roots = Roots::new(&dirs, Path::new("/my work"), [PathBuf::from("/tmp/scratch")]);
+		assert_eq!(
+			trace.host(&roots, true, &mut Digests::new()).unwrap(),
+			BTreeSet::from([
+				"layout digest=4567".to_owned(),
+				format!("metadata /etc/hosts digest={digest}"),
 			])
 		);
 	}
