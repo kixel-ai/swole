@@ -37,6 +37,9 @@ pub struct Observations {
 	launch: Vec<(Vec<u8>, String)>,
 	environ: std::ops::Range<u64>,
 	interpreter: std::ops::Range<u64>,
+	/// The code whose syscalls are the dynamic loader's library search: glibc's interpreter, but
+	/// none under musl, whose interpreter is libc itself and so makes the program's own calls.
+	search: std::ops::Range<u64>,
 	/// Whether the dynamic loader made the syscall in flight.
 	loader: bool,
 	/// The running guest thread's lookup in flight.
@@ -86,6 +89,12 @@ impl Observations {
 			launch,
 			environ: loaded.environ.clone(),
 			interpreter: loaded.interpreter.clone(),
+			search: match &loaded.interpreter_path {
+				Some(path) if !path.rsplit('/').next().unwrap_or(path).starts_with("ld-musl-") => {
+					loaded.interpreter.clone()
+				}
+				_ => 0..0,
+			},
 			aliases,
 			..Self::default()
 		};
@@ -334,7 +343,7 @@ impl Observations {
 	/// Notes where the syscall about to be observed was made. The dynamic loader's library search
 	/// is tagged `loader`: an input like setup's, which the runner keeps out of the reported `files`.
 	pub fn syscall(&mut self, pc: u64) {
-		self.loader = self.interpreter.contains(&pc);
+		self.loader = self.search.contains(&pc);
 	}
 
 	fn phase(&self) -> &'static str {
