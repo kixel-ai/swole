@@ -4221,9 +4221,11 @@ fn swolesim_names_the_cpu_features_it_hides() {
 		.map(|feature| feature.as_str().unwrap())
 		.collect();
 	assert!(
-		hidden
-			.iter()
-			.all(|feature| ["rdrand", "rdseed"].contains(feature) || feature.starts_with("avx512")),
+		hidden.iter().all(|feature| {
+			matches!(*feature, "rdrand" | "rdseed" | "avx10.1" | "apxf")
+				|| feature.starts_with("avx512")
+				|| feature.starts_with("amx-")
+		}),
 		"{hidden:?}"
 	);
 	assert_eq!(
