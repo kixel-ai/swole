@@ -38,10 +38,6 @@ Implementation guidance:
 
 - linux - x86_64 Linux verification and cutover
 
-## Required
-
-- [SwoleSim runs tokio runtimes with epoll and eventfd](/quest/m1/swole-sim/epoll.md) - three of `moq`'s counted targets build one
-
 ## Closes
 
 - [#256](https://github.com/kixel-ai/swole/issues/256)

@@ -45,11 +45,12 @@ pub fn bit(signal: i32) -> u64 {
 }
 
 /// Signals no mask blocks.
-const UNBLOCKABLE: u64 = 1 << (libc::SIGKILL - 1) | 1 << (libc::SIGSTOP - 1);
+pub const UNBLOCKABLE: u64 = 1 << (libc::SIGKILL - 1) | 1 << (libc::SIGSTOP - 1);
 
 /// What one delivery tells a handler in its `siginfo`.
 #[derive(Clone, Copy)]
 pub struct Info {
+	restore: u64,
 	pub code: i32,
 	/// The sender, for a signal a process sent.
 	pub pid: u64,
@@ -232,7 +233,7 @@ pub fn send(d: &mut Dbt, s: &mut State, tid: Option<u64>, signal: u64) -> i64 {
 		}
 		return 0;
 	}
-	let Some(thread) = d.threads.get(&tid) else {
+	let Some(thread) = d.threads.get_mut(&tid) else {
 		return -(libc::ESRCH as i64);
 	};
 	if signal != 0 {
@@ -240,13 +241,14 @@ pub fn send(d: &mut Dbt, s: &mut State, tid: Option<u64>, signal: u64) -> i64 {
 		let target = unsafe { &mut *thread.state };
 		target.pending |= bit(signal);
 		if target.sigmask & bit(signal) == 0 {
+			thread.sleep = None;
 			interrupt(thread.host);
 		}
 	}
 	0
 }
 
-fn interrupt(host: i32) {
+pub fn interrupt(host: i32) {
 	// SAFETY: this registered host thread stays live while we hold the lock.
 	let result = unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), host, WAKE) };
 	assert_eq!(result, 0, "cannot interrupt guest thread on host tid {host}");
@@ -260,13 +262,14 @@ fn process(d: &mut Dbt, s: &State, signals: u64) {
 	if masked == 0 {
 		return;
 	}
-	for (&tid, thread) in &d.threads {
+	for (&tid, thread) in &mut d.threads {
 		if tid == s.tid {
 			continue;
 		}
 		// SAFETY: the other thread is parked under the dispatcher lock.
 		let eligible = masked & !unsafe { (*thread.state).sigmask };
 		if eligible != 0 {
+			thread.sleep = None;
 			interrupt(thread.host);
 			masked &= !eligible;
 			if masked == 0 {
@@ -327,6 +330,11 @@ pub fn restarts(d: &mut Dbt, s: &mut State) -> Option<bool> {
 /// Delivers the signals the calling thread takes before it runs the guest at `rip`, as Linux
 /// does on return to user space, returning where the guest continues.
 pub fn deliver(d: &mut Dbt, s: &mut State, rip: u64) -> u64 {
+	deliver_masked(d, s, rip, s.sigmask)
+}
+
+/// A pwait selects under its temporary mask but sigreturn restores the old mask.
+pub fn deliver_masked(d: &mut Dbt, s: &mut State, rip: u64, restore: u64) -> u64 {
 	if s.pending | d.pending | CAUGHT.load(Ordering::Relaxed) == 0 {
 		return rip;
 	}
@@ -338,6 +346,7 @@ pub fn deliver(d: &mut Dbt, s: &mut State, rip: u64) -> u64 {
 			d.pending &= !bit(signal);
 		}
 		let info = Info {
+			restore,
 			code: if directed { SI_TKILL } else { libc::SI_USER },
 			pid: d.vpid(),
 			addr: 0,
@@ -356,6 +365,7 @@ pub fn fault(d: &mut Dbt, s: &mut State, fault: &Fault) -> u64 {
 		die(d, s, signal, fault.rip, Some(fault.addr));
 	}
 	let info = Info {
+		restore: s.sigmask,
 		code: fault.code as i32,
 		pid: 0,
 		addr: fault.addr,
@@ -492,7 +502,7 @@ fn frame(
 		0x33 | 0x2b << 48,
 		fault.err,
 		fault.trapno,
-		s.sigmask,
+		info.restore,
 		fault.addr,
 		fpstate,
 	]
@@ -504,7 +514,7 @@ fn frame(
 	for k in 24..32 {
 		write(mc + 8 * k, 0u64);
 	}
-	write(uc + UC_SIGMASK, s.sigmask);
+	write(uc + UC_SIGMASK, info.restore);
 	// SAFETY: the info is written whole, then its fields.
 	unsafe { std::ptr::write_bytes(info_at as *mut u8, 0, INFO_SIZE as usize) };
 	write(info_at, signal);

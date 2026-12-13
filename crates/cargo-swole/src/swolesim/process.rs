@@ -72,6 +72,7 @@ fn errno() -> i64 {
 /// Forks the guest with its translator. The child continues on `stack` if the guest gave one,
 /// with its own process id, report, and code cache, and stores its id at `child_tid`.
 pub fn fork(d: &mut Dbt, s: &mut State, stack: u64, child_tid: Option<u64>) -> i64 {
+	d.reactor.check_fork();
 	// As swole's preload names a process start: no reuse replays one.
 	d.observe.started("fork");
 	d.drain(s);
@@ -184,6 +185,7 @@ fn image(mut path: PathBuf, mut argv: Vec<CString>) -> Result<(PathBuf, Vec<CStr
 /// `execve`: on success, ends this image with its report and starts a fresh translator on the
 /// new one in this process.
 pub fn execve(d: &mut Dbt, s: &mut State, a: [u64; 6]) -> i64 {
+	d.reactor.check_exec();
 	let name = super::dispatch::path_bytes(&d.mem, a[0]);
 	let path = d.observe.path(libc::AT_FDCWD, name);
 	assert!(d.mode == 0, "its measured call called execve on {}", path.display());

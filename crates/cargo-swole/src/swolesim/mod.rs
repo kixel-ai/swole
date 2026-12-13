@@ -7,6 +7,7 @@ mod loader;
 mod mem;
 mod observe;
 mod process;
+mod reactor;
 mod signal;
 mod sim;
 mod state;
@@ -25,7 +26,7 @@ use dispatch::Dbt;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const WORKER: &str = "__swolesim";
-pub(crate) const BACKEND: &str = "SwoleSim v2";
+pub(crate) const BACKEND: &str = "SwoleSim v3";
 pub(crate) const EVENTS: &str = "block cache fetch, 32 KiB 8-way I1/D1, 8 MiB 16-way LL, 64-byte lines, gshare and \
 	 512-entry BTB, per-iteration REP and per-lane gather v2";
 pub(crate) const POLICY: &str = "host CPUID with pinned topology and random features, AVX-512, AVX10, AMX and APX \

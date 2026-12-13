@@ -60,6 +60,35 @@ fn fixture() {
 			assert!(Command::new("true").status().unwrap().success());
 			return;
 		}
+		"epoll-join" => {
+			std::thread::spawn(|| {
+				// SAFETY: one writable event for the wait.
+				unsafe {
+					let ep = libc::epoll_create1(0);
+					let mut event = std::mem::zeroed();
+					libc::epoll_wait(ep, &mut event, 1, -1);
+				}
+			})
+			.join()
+			.unwrap();
+			return;
+		}
+		"epoll-host" | "epoll-deadlock" => {
+			// SAFETY: one event for either registration or the wait.
+			unsafe {
+				let ep = libc::epoll_create1(0);
+				let mut event = libc::epoll_event {
+					events: libc::EPOLLIN as u32,
+					u64: 0,
+				};
+				if list == "epoll-host" {
+					libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, 0, &mut event);
+				} else {
+					libc::epoll_wait(ep, &mut event, 1, -1);
+				}
+			}
+			return;
+		}
 		"nonblocking" => {
 			// SAFETY: FIONBIO reads one int.
 			unsafe { libc::ioctl(1, libc::FIONBIO, &1) };
@@ -4106,6 +4135,133 @@ fn swolesim_follows_posix_spawn() {
 		.output()
 		.unwrap();
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+mod reactor;
+
+#[test]
+fn linux_reactor() {
+	reactor::readiness();
+	reactor::counter();
+	reactor::replacement();
+	reactor::current(&reactor::current_runtime());
+	reactor::workers(&reactor::workers_runtime());
+}
+
+#[test]
+fn swolesim_reactor() {
+	let repo = scratch("swolesim-reactor");
+	reader(&repo);
+	let manifest = repo.join("a/Cargo.toml");
+	let mut contents = std::fs::read_to_string(&manifest).unwrap();
+	contents.push_str(
+		"\n[dev-dependencies.tokio]\nversion = \"1\"\nfeatures = [\"full\"]\n[dev-dependencies.libc]\nversion = \"0.2\"\n",
+	);
+	std::fs::write(manifest, contents).unwrap();
+	std::fs::write(repo.join("a/benches/reactor.rs"), include_str!("run/reactor.rs")).unwrap();
+	std::fs::write(
+		repo.join("a/benches/e.rs"),
+		r#"mod reactor;
+#[swole::bench(setup = reactor::current_runtime)]
+fn current(rt: &mut tokio::runtime::Runtime) { reactor::current(rt); }
+#[swole::bench(setup = reactor::workers_runtime)]
+fn workers(rt: &mut tokio::runtime::Runtime) { reactor::workers(rt); }
+#[swole::bench(setup = reactor::workers_runtime)]
+fn idle(rt: &mut tokio::runtime::Runtime) { rt.block_on(std::future::ready(())); }
+#[swole::bench]
+fn readiness() { reactor::readiness(); reactor::counter(); reactor::replacement(); }
+#[swole::bench]
+fn masked() {
+	extern "C" fn handled(_: i32) {}
+	// SAFETY: the handler has the signal ABI, with one kernel mask word and
+	// room for one event. Restore both the original mask and disposition.
+	unsafe {
+		let ep = libc::epoll_create1(0);
+		let mut event: libc::epoll_event = std::mem::zeroed();
+		let mut action: libc::sigaction = std::mem::zeroed();
+		action.sa_sigaction = handled as *const () as usize;
+		action.sa_flags = libc::SA_RESTART;
+		let mut old = std::mem::zeroed();
+		assert_eq!(libc::sigaction(libc::SIGUSR1, &action, &mut old), 0);
+		let block = 1u64 << (libc::SIGUSR1 - 1);
+		let mut original = 0u64;
+		assert_eq!(libc::syscall(libc::SYS_rt_sigprocmask, libc::SIG_BLOCK, &block, &mut original, 8), 0);
+		for nr in [libc::SYS_epoll_pwait, libc::SYS_epoll_pwait2] {
+			assert_eq!(libc::raise(libc::SIGUSR1), 0);
+			let timeout = [1u64, 0];
+			let arg = if nr == libc::SYS_epoll_pwait { 1000 } else { timeout.as_ptr() as usize };
+			assert_eq!(libc::syscall(nr, ep, &mut event, 1, arg, &0u64, 8usize), -1);
+			assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINTR));
+		}
+		let mut restored = 0u64;
+		assert_eq!(libc::syscall(libc::SYS_rt_sigprocmask, libc::SIG_SETMASK, &original, &mut restored, 8), 0);
+		assert_eq!(restored, original | block);
+		assert_eq!(libc::sigaction(libc::SIGUSR1, &old, std::ptr::null_mut()), 0);
+		assert_eq!(libc::close(ep), 0);
+	}
+}
+fn main() { swole::main(); }
+"#,
+	)
+	.unwrap();
+	let run = |names: &[&str]| {
+		let labels = names
+			.iter()
+			.map(|name| format!("a/benches/e.rs::{name}\n"))
+			.collect::<String>();
+		std::fs::write(repo.join("selected"), labels).unwrap();
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args([
+				"sim",
+				"--report",
+				"report.json",
+				"--benchmarks",
+				"selected",
+				"--",
+				"--bench",
+				"e",
+			])
+			.env("SWOLE_SIM_BACKEND", "swolesim")
+			.env("CARGO_NET_OFFLINE", "true")
+			.current_dir(&*repo)
+			.output()
+			.unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let report: serde_json::Value =
+			serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
+		report["benchmarks"].clone()
+	};
+	let first = run(&["current", "workers", "idle", "readiness", "masked"]);
+	let exact = &first["a/benches/e.rs::current"];
+	assert_eq!(exact["threaded"], false);
+	assert_eq!(exact["head"], run(&["current"])["a/benches/e.rs::current"]["head"]);
+	for name in ["workers", "idle"] {
+		let row = &first[format!("a/benches/e.rs::{name}")];
+		assert_eq!(row["threaded"], true, "{name}");
+		assert!(row["head"]["instructions"]["lower"].is_number(), "{name}");
+		assert!(row["head"]["instructions"]["upper"].is_number(), "{name}");
+	}
+}
+
+#[test]
+fn swolesim_rejects_host_epoll() {
+	reject_epoll("epoll-host", "host descriptor");
+}
+
+#[test]
+fn swolesim_rejects_epoll_deadlock() {
+	reject_epoll("epoll-deadlock", "guest deadlock");
+	reject_epoll("epoll-join", "guest deadlock");
+}
+
+fn reject_epoll(case: &str, expected: &str) {
+	let dir = scratch(case);
+	let out = command(&dir, case, "", &[])
+		.env("SWOLE_SIM_BACKEND", "swolesim")
+		.output()
+		.unwrap();
+	let err = String::from_utf8_lossy(&out.stderr);
+	assert!(!out.status.success() && err.contains(expected), "{err}");
 }
 
 #[test]
