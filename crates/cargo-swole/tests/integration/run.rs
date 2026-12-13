@@ -2288,10 +2288,16 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 			.unwrap_or_default()
 	};
 	for (name, read) in [
-		("variable", "its measured call read the environment variable ENVFP_INSIDE"),
+		(
+			"variable",
+			"its measured call read the environment variable ENVFP_INSIDE",
+		),
 		("path", "its measured call called statx on /envfp-inside"),
 		("working_directory", "its measured call called getcwd"),
-		("threaded", "its measured call read the environment variable ENVFP_INSIDE"),
+		(
+			"threaded",
+			"its measured call read the environment variable ENVFP_INSIDE",
+		),
 	] {
 		assert!(failure(name).contains(read), "{name}: {err}");
 	}
@@ -3961,9 +3967,7 @@ fn swolesim_rejects_epoll_deadlock() {
 
 fn reject_epoll(case: &str, expected: &str) {
 	let dir = scratch(case);
-	let out = command(&dir, case, "", &[])
-		.output()
-		.unwrap();
+	let out = command(&dir, case, "", &[]).output().unwrap();
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(!out.status.success() && err.contains(expected), "{err}");
 }
