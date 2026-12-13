@@ -33,6 +33,10 @@ pub struct Dbt {
 	pub dynamic: bool,
 	allocator_reaches: Option<bool>,
 	file_fds: HashSet<i32>,
+	/// Descriptors setup opened to write, which only it writes.
+	written_fds: HashSet<i32>,
+	/// `AF_UNIX` sockets, which only setup binds or connects, and nothing reads or writes.
+	socket_fds: HashSet<i32>,
 	virtual_fds: HashMap<i32, VirtualFile>,
 	/// The process's launch, which an `execve` passes on with its own image.
 	pub launch: process::Launch,
@@ -134,6 +138,8 @@ impl Dbt {
 			dynamic: false,
 			allocator_reaches: None,
 			file_fds: HashSet::new(),
+			written_fds: HashSet::new(),
+			socket_fds: HashSet::new(),
 			virtual_fds: HashMap::new(),
 			dumps: Vec::new(),
 			rng: 0x5157_0e51_7e57_0000,
@@ -1183,11 +1189,36 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			if name == b"/dev/tty" {
 				return Outcome::Return(-(libc::ENXIO as i64));
 			}
-			assert!(
-				flags & (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC | libc::O_TMPFILE & !libc::O_DIRECTORY) == 0,
-				"unsupported writable guest open of {} ({flags:#x})",
-				String::from_utf8_lossy(name)
-			);
+			let tmpfile = flags & libc::O_TMPFILE == libc::O_TMPFILE;
+			let writes = flags & (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC) != 0 || tmpfile;
+			if writes {
+				let path = d.observe.path(dir, name);
+				assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
+				// Writes to the null device go nowhere; any other kernel file's change the host.
+				assert!(
+					path == std::path::Path::new("/dev/null") || !observe::pseudo(&path),
+					"unsupported writable guest open of {}",
+					path.display()
+				);
+				let ret = raw(nr, a);
+				// As swole's preload: an open setup can read names the file it found, and any other
+				// only its path, since what setup writes is no input. Setup reads back its own unnamed file.
+				let reads = flags & libc::O_ACCMODE != libc::O_WRONLY;
+				if reads && !tmpfile {
+					d.observe.open(false, call, ret, flags, &path);
+				} else {
+					d.observe.file(false, call, ret, flags, &path, b"");
+				}
+				if ret >= 0 {
+					if reads {
+						d.file_fds.insert(ret as i32);
+					}
+					if flags & libc::O_ACCMODE != libc::O_RDONLY {
+						d.written_fds.insert(ret as i32);
+					}
+				}
+				return Outcome::Return(ret);
+			}
 			if name == b"/proc/self/maps" {
 				assert!(d.mode == 0, "its measured call read /proc/self/maps");
 				let maps = d.mem.proc_maps();
@@ -1340,6 +1371,8 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		libc::SYS_getrusage => panic!("unsupported host resource usage query (getrusage)"),
 		libc::SYS_close => {
 			d.file_fds.remove(&(a[0] as i32));
+			d.written_fds.remove(&(a[0] as i32));
+			d.socket_fds.remove(&(a[0] as i32));
 			d.virtual_fds.remove(&(a[0] as i32));
 			raw(nr, a)
 		}
@@ -1454,9 +1487,104 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		// The guest leads its own process group and session.
 		libc::SYS_getpgrp => vpid as i64,
 		libc::SYS_getpgid | libc::SYS_getsid if a[0] == 0 || a[0] == vpid => vpid as i64,
-		libc::SYS_write | libc::SYS_writev => {
-			assert!(matches!(a[0], 1 | 2), "unsupported write to guest descriptor {}", a[0]);
-			raw(nr, a)
+		libc::SYS_write | libc::SYS_writev if matches!(a[0], 1 | 2) => raw(nr, a),
+		libc::SYS_write | libc::SYS_writev | libc::SYS_pwrite64 => written(d, nr, a),
+		libc::SYS_ftruncate => {
+			let fd = a[0] as i32;
+			let path = observe::fd_path(fd);
+			assert!(d.mode == 0, "its measured call truncated {}", path.display());
+			assert!(
+				d.written_fds.contains(&fd),
+				"unsupported ftruncate of guest descriptor {fd}"
+			);
+			let ret = raw(nr, a);
+			assert_eq!(ret, 0, "setup's ftruncate of {} failed", path.display());
+			0
+		}
+		libc::SYS_unlink | libc::SYS_unlinkat | libc::SYS_rmdir | libc::SYS_mkdir | libc::SYS_mkdirat => {
+			let (dir, ptr, flags, call) = match nr as i64 {
+				libc::SYS_unlink => (libc::AT_FDCWD, a[0], 0, "unlink"),
+				libc::SYS_rmdir => (libc::AT_FDCWD, a[0], 0, "rmdir"),
+				libc::SYS_unlinkat => (a[0] as i32, a[1], a[2] as i32, "unlinkat"),
+				libc::SYS_mkdir => (libc::AT_FDCWD, a[0], 0, "mkdir"),
+				_ => (a[0] as i32, a[1], 0, "mkdirat"),
+			};
+			let path = d.observe.path(dir, path_bytes(&d.mem, ptr));
+			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
+			let ret = raw(nr, a);
+			d.observe.file(false, call, ret, flags, &path, b"");
+			ret
+		}
+		libc::SYS_rename | libc::SYS_renameat | libc::SYS_renameat2 => {
+			let (from, to, flags) = match nr as i64 {
+				libc::SYS_rename => ((libc::AT_FDCWD, a[0]), (libc::AT_FDCWD, a[1]), 0),
+				libc::SYS_renameat => ((a[0] as i32, a[1]), (a[2] as i32, a[3]), 0),
+				_ => ((a[0] as i32, a[1]), (a[2] as i32, a[3]), a[4] as i32),
+			};
+			let [from, to] = [from, to].map(|(dir, ptr)| d.observe.path(dir, path_bytes(&d.mem, ptr)));
+			assert!(d.mode == 0, "its measured call renamed {}", from.display());
+			let ret = raw(nr, a);
+			// Both names are inputs: what each held decides the result.
+			d.observe.file(false, "rename", ret, flags, &from, b"");
+			d.observe.file(false, "rename-to", ret, flags, &to, b"");
+			ret
+		}
+		libc::SYS_socket => {
+			assert_eq!(a[0], libc::AF_UNIX as u64, "unsupported socket domain {}", a[0]);
+			let ret = raw(nr, a);
+			assert!(
+				ret >= 0,
+				"cannot make a guest socket: {}",
+				std::io::Error::from_raw_os_error(-ret as i32)
+			);
+			// Making a socket takes nothing in, so a measured call may.
+			d.observe.started("socket");
+			d.socket_fds.insert(ret as i32);
+			ret
+		}
+		libc::SYS_bind | libc::SYS_connect => {
+			let call = if nr as i64 == libc::SYS_bind { "bind" } else { "connect" };
+			let fd = a[0] as i32;
+			assert!(
+				d.socket_fds.contains(&fd),
+				"unsupported {call} on guest descriptor {fd}"
+			);
+			let path = match unix_address(&d.mem, a[1], a[2]) {
+				// An abstract name is in no directory.
+				(true, name) => std::path::PathBuf::from(
+					<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec([b"@", name.as_slice()].concat()),
+				),
+				(false, name) => d.observe.path(libc::AT_FDCWD, &name),
+			};
+			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
+			let ret = raw(nr, a);
+			d.observe.file(false, call, ret, 0, &path, b"");
+			ret
+		}
+		libc::SYS_sched_setaffinity => {
+			if a[0] != 0 && a[0] != vpid && !d.threads.contains_key(&a[0]) {
+				return Outcome::Return(-(libc::ESRCH as i64));
+			}
+			if a[1] == 0 {
+				return Outcome::Return(-(libc::EINVAL as i64));
+			}
+			assert!(
+				d.mem.covers(a[2], a[2].saturating_add(a[1])),
+				"affinity mask outside guest memory"
+			);
+			// SAFETY: the guest's mask of a[1] bytes, checked above.
+			let mask = unsafe { std::slice::from_raw_parts(a[2] as *const u8, a[1] as usize) };
+			assert!(
+				mask.iter().map(|byte| byte.count_ones()).sum::<u32>() <= 1,
+				"the benchmark asks for more than the one CPU sim pins every count to"
+			);
+			// Every guest thread already runs on the one CPU SwoleSim presents, CPU 0, which a
+			// mask that names no CPU, or another, leaves none of.
+			if mask.first().is_some_and(|byte| byte & 1 != 0) {
+				0
+			} else {
+				-(libc::EINVAL as i64)
+			}
 		}
 		libc::SYS_fcntl => {
 			assert!(d.mode == 0, "its measured call queried descriptor {}", a[0]);
@@ -1639,6 +1767,59 @@ fn virtual_file(d: &mut Dbt, path: &'static str, contents: &[u8]) -> i64 {
 			},
 		);
 		fd as i64
+	}
+}
+
+/// A write, which only setup makes, to a file it opened to write, whole or failing the run: how
+/// much a write took is no input the series names.
+fn written(d: &mut Dbt, nr: u64, a: [u64; 6]) -> i64 {
+	let fd = a[0] as i32;
+	let path = observe::fd_path(fd);
+	assert!(d.mode == 0, "its measured call wrote {}", path.display());
+	assert!(
+		d.written_fds.contains(&fd),
+		"unsupported write to guest descriptor {fd}"
+	);
+	let len = if nr as i64 == libc::SYS_writev {
+		let bytes = a[2].saturating_mul(std::mem::size_of::<libc::iovec>() as u64);
+		assert!(
+			bytes == 0 || d.mem.covers(a[1], a[1].saturating_add(bytes)),
+			"writev outside guest memory"
+		);
+		(0..a[2] as usize)
+			// SAFETY: the guest's iovec array, checked above, which need not be aligned.
+			.map(|i| unsafe { (a[1] as *const libc::iovec).add(i).read_unaligned() }.iov_len as u64)
+			.sum()
+	} else {
+		a[2]
+	};
+	let ret = raw(nr, a);
+	assert!(
+		ret as u64 == len,
+		"setup's write to {} wrote {ret} of {len} bytes",
+		path.display()
+	);
+	ret
+}
+
+/// The name an `AF_UNIX` address holds, and whether it is abstract.
+fn unix_address(mem: &Mem, addr: u64, len: u64) -> (bool, Vec<u8>) {
+	let family = std::mem::size_of::<libc::sa_family_t>() as u64;
+	assert!(
+		len >= family && len <= std::mem::size_of::<libc::sockaddr_un>() as u64 && mem.covers(addr, addr + len),
+		"unsupported socket address"
+	);
+	// SAFETY: the guest's address of len bytes, checked above.
+	let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, len as usize) };
+	assert_eq!(
+		u16::from_ne_bytes([bytes[0], bytes[1]]),
+		libc::AF_UNIX as u16,
+		"unsupported socket address family"
+	);
+	let path = &bytes[family as usize..];
+	match path.split_first() {
+		Some((0, name)) => (true, name.to_vec()),
+		_ => (false, path.split(|&b| b == 0).next().unwrap_or_default().to_vec()),
 	}
 }
 

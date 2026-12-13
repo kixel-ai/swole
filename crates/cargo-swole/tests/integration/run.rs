@@ -3556,6 +3556,63 @@ fn executable_path() -> std::path::PathBuf {
 	std::env::current_exe().unwrap()
 }
 
+/// Writes, renames, truncates, reads back and removes a fixture of its own, and binds and connects
+/// a socket, leaving nothing behind.
+fn wrote() -> [u8; 2] {
+	use std::io::{Seek as _, Write as _};
+	use std::os::unix::net::UnixDatagram;
+	std::fs::create_dir("written").unwrap();
+	std::fs::write("written/a", b"abc").unwrap();
+	std::fs::rename("written/a", "written/b").unwrap();
+	let mut file = std::fs::OpenOptions::new().read(true).write(true).open("written/b").unwrap();
+	file.set_len(2).unwrap();
+	file.write_all(b"x").unwrap();
+	file.rewind().unwrap();
+	let mut back = [0; 2];
+	file.read_exact(&mut back).unwrap();
+	let bound = UnixDatagram::bind("written/socket").unwrap();
+	UnixDatagram::unbound().unwrap().connect("written/socket").unwrap();
+	drop(bound);
+	std::fs::remove_file("written/socket").unwrap();
+	std::fs::remove_file("written/b").unwrap();
+	std::fs::remove_dir("written").unwrap();
+	back
+}
+
+#[swole::bench(setup = wrote)]
+fn setup_writes(back: &[u8; 2]) -> u8 {
+	black_box(back[0])
+}
+
+#[swole::bench]
+fn socketed() -> bool {
+	std::os::unix::net::UnixDatagram::unbound().is_ok()
+}
+
+unsafe extern "C" {
+	fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
+}
+
+#[swole::bench(args = [1, 3])]
+fn pinned(mask: u64) -> i32 {
+	// SAFETY: a one-word mask.
+	unsafe { sched_setaffinity(0, 8, &mask) }
+}
+
+fn opened() -> std::fs::File {
+	std::fs::File::create("written.txt").unwrap()
+}
+
+#[swole::bench(setup = opened)]
+fn measured_write(file: &mut std::fs::File) {
+	std::io::Write::write_all(file, b"x").unwrap();
+}
+
+#[swole::bench]
+fn measured_create() {
+	std::fs::write("written.txt", b"x").unwrap();
+}
+
 /// A private anonymous page, readable, writable and executable, holding `code`.
 fn writable_code(code: &[u8]) -> *mut u8 {
 	// SAFETY: maps a fresh page, then writes the code within it.
@@ -3900,10 +3957,24 @@ fn main() { swole::main(); }
 		"read_code",
 		"cache_geometry",
 		"signals",
+		"setup_writes",
+		"socketed",
+		"pinned[1]",
 	] {
 		let (err, row) = run(name, true, true, "abc");
 		let row = row.unwrap_or_else(|| panic!("{err}"));
 		assert_eq!(row["threaded"], false, "{row}");
+	}
+	// What setup wrote, and the socket it bound, are its own, so its count repeats, and the paths
+	// it wrote are its inputs.
+	let [wrote, again] = [(); 2].map(|()| {
+		let (err, row) = run("setup_writes", true, true, "abc");
+		row.unwrap_or_else(|| panic!("{err}"))
+	});
+	assert_eq!(wrote["head"], again["head"]);
+	let files = wrote["files"].to_string();
+	for call in ["mkdir", "rename", "rename-to", "rmdir", "unlink", "bind", "connect"] {
+		assert!(files.contains(&format!("{call} 0 ")), "{call}: {files}");
 	}
 	// Another thread's work counts, as under Valgrind, and labels the count threaded.
 	for name in ["spawn", "handed"] {
@@ -3945,6 +4016,9 @@ fn main() { swole::main(); }
 		("direct", "its measured call read the environment array"),
 		("file", "its measured call called"),
 		("executable_path", "its measured call called readlink on /proc/self/exe"),
+		("measured_write", "its measured call wrote "),
+		("measured_create", "its measured call called openat on "),
+		("pinned[3]", "asks for more than the one CPU sim pins every count to"),
 		("overflow", "has overflowed its stack"),
 		("overflow", "SwoleSim's guest died of signal 6"),
 		// Its first, unmeasured call replaces the harness with /bin/true.
