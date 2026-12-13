@@ -501,6 +501,13 @@ impl Dbt {
 
 	/// In a forked child: counts and reports only what the child runs from here, uninstrumented
 	/// until it asks.
+	/// Drops what the dispatcher knew of a descriptor the guest closed or replaced.
+	fn forget(&mut self, fd: i32) {
+		self.file_fds.remove(&fd);
+		self.virtual_fds.remove(&fd);
+		self.launch.pipes.remove(&fd);
+	}
+
 	pub fn forked(&mut self) {
 		// The sole survivor is the child process leader, even for a fork from a worker.
 		let me = self.threads.get_mut(&self.launch.pid).expect("forking thread");
@@ -1150,7 +1157,8 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				let n = d.exe.len().min(len as usize);
 				d.output(buf, n as u64);
 				let exe = d.exe.as_bytes();
-				d.observe.metadata(blake3::hash(&exe[..n]));
+				d.observe
+					.metadata(std::path::Path::new("/proc/self/exe"), blake3::hash(&exe[..n]));
 				// SAFETY: the guest's buffer of len bytes.
 				unsafe { std::ptr::copy_nonoverlapping(exe.as_ptr(), buf as *mut u8, n) };
 				n as i64
@@ -1166,7 +1174,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 					b""
 				};
 				if ret > 0 && (path.starts_with("/proc") || ret as u64 == len) {
-					d.observe.metadata(blake3::hash(target));
+					d.observe.metadata(&path, blake3::hash(target));
 				}
 				d.observe.file(false, call, ret, 0, &path, target);
 				ret
@@ -1238,7 +1246,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			let detail = if call == "statx" { mask.as_bytes() } else { b"" };
 			d.observe.file(false, call, ret, flags, &path, detail);
 			if ret == 0 {
-				d.observe.stat_value(next, call == "statx", output);
+				d.observe.stat_value(next, &path, call == "statx", output);
 			}
 			ret
 		}
@@ -1279,7 +1287,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			if ret > 0 {
 				// SAFETY: getdents64 succeeded and returned this much of the guest buffer.
 				let entries = unsafe { std::slice::from_raw_parts(a[1] as *const u8, ret as usize) };
-				d.observe.metadata(blake3::hash(entries));
+				d.observe.metadata(&path, blake3::hash(entries));
 			}
 			ret
 		}
@@ -1339,9 +1347,81 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		}
 		libc::SYS_getrusage => panic!("unsupported host resource usage query (getrusage)"),
 		libc::SYS_close => {
-			d.file_fds.remove(&(a[0] as i32));
-			d.virtual_fds.remove(&(a[0] as i32));
+			d.forget(a[0] as i32);
 			raw(nr, a)
+		}
+		libc::SYS_pipe | libc::SYS_pipe2 => {
+			// Pipes between guest processes carry only what they wrote, which is pinned already.
+			// A blocking read waits for the writer, so whatever the host's timing, the bytes match.
+			let flags = if nr as i64 == libc::SYS_pipe2 { a[1] as i32 } else { 0 };
+			assert!(flags & !libc::O_CLOEXEC == 0, "unsupported pipe flags {flags:#x}");
+			d.output(a[0], 8);
+			let ret = raw(nr, a);
+			if ret == 0 {
+				// SAFETY: the kernel wrote the two descriptors to the guest's array.
+				let fds = unsafe { (a[0] as *const [i32; 2]).read_unaligned() };
+				for fd in fds {
+					d.forget(fd);
+					d.launch.pipes.insert(fd);
+				}
+			}
+			ret
+		}
+		libc::SYS_dup2 | libc::SYS_dup3 => {
+			let (old, new) = (a[0] as i32, a[1] as i32);
+			assert!(
+				!d.virtual_fds.contains_key(&old),
+				"unsupported dup of a virtual guest file"
+			);
+			if nr as i64 == libc::SYS_dup3 {
+				assert!(
+					a[2] as i32 & !libc::O_CLOEXEC == 0,
+					"unsupported dup3 flags {:#x}",
+					a[2]
+				);
+			}
+			let ret = raw(nr, a);
+			if ret >= 0 && old != new {
+				let (pipe, file) = (d.launch.pipes.contains(&old), d.file_fds.contains(&old));
+				d.forget(new);
+				if pipe {
+					d.launch.pipes.insert(new);
+				}
+				if file {
+					d.file_fds.insert(new);
+				}
+			}
+			ret
+		}
+		libc::SYS_fadvise64 => {
+			// A hint, which changes no byte a read returns.
+			let fd = a[0] as i32;
+			assert!(
+				d.file_fds.contains(&fd) || d.launch.pipes.contains(&fd),
+				"fadvise64 on an unobserved guest descriptor {fd}"
+			);
+			raw(nr, a)
+		}
+		// The guest copies through its own reads and writes instead, which carry the same bytes.
+		libc::SYS_splice | libc::SYS_tee | libc::SYS_vmsplice => -(libc::ENOSYS as i64),
+		libc::SYS_read if d.launch.pipes.contains(&(a[0] as i32)) => {
+			assert!(d.mode == 0, "its measured call read from a pipe");
+			d.output(a[1], a[2]);
+			return Outcome::Block(Blocked::Syscall {
+				nr: nr as i64,
+				args: a,
+				next,
+				deadline: None,
+			});
+		}
+		libc::SYS_write | libc::SYS_writev if d.launch.pipes.contains(&(a[0] as i32)) => {
+			// A full pipe waits for its reader, which may be another guest thread of this process.
+			return Outcome::Block(Blocked::Syscall {
+				nr: nr as i64,
+				args: a,
+				next,
+				deadline: None,
+			});
 		}
 		libc::SYS_read | libc::SYS_pread64 | libc::SYS_lseek => {
 			let fd = a[0] as i32;
@@ -1457,6 +1537,16 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		libc::SYS_write | libc::SYS_writev => {
 			assert!(matches!(a[0], 1 | 2), "unsupported write to guest descriptor {}", a[0]);
 			raw(nr, a)
+		}
+		libc::SYS_fcntl if a[1] == libc::F_GETPIPE_SZ as u64 && d.launch.pipes.contains(&(a[0] as i32)) => {
+			assert!(d.mode == 0, "its measured call queried pipe {}", a[0]);
+			// Linux's default capacity, which a new pipe has unless its user holds too many.
+			1 << 16
+		}
+		libc::SYS_fcntl if a[1] == libc::F_SETPIPE_SZ as u64 && d.launch.pipes.contains(&(a[0] as i32)) => {
+			assert!(d.mode == 0, "its measured call resized pipe {}", a[0]);
+			// What a resize allows follows the host's `pipe-max-size`, so the guest's never does.
+			-(libc::EPERM as i64)
 		}
 		libc::SYS_fcntl => {
 			assert!(d.mode == 0, "its measured call queried descriptor {}", a[0]);
