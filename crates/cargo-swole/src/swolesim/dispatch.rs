@@ -118,6 +118,15 @@ fn pinned_file(name: &[u8]) -> Option<(&'static str, &'static [u8])> {
 	})
 }
 
+/// Whether `name` is the guest's own command line, by `self`, `thread-self`, or its process id
+/// `pid`. Another process's stays the host's, which fails loudly as any other `/proc` read.
+fn own_cmdline(name: &[u8], pid: u64) -> bool {
+	let Some(rest) = name.strip_prefix(b"/proc/").and_then(|rest| rest.strip_suffix(b"/cmdline")) else {
+		return false;
+	};
+	rest == b"self" || rest == b"thread-self" || rest == pid.to_string().as_bytes()
+}
+
 pub struct Dbt {
 	pub reactor: reactor::Reactor,
 	pub checking_waits: bool,
@@ -132,6 +141,8 @@ pub struct Dbt {
 	pub mode: usize,
 	pub cpuid: Cpuid,
 	pub exe: String,
+	/// What `/proc/self/cmdline` holds: the image's `argv` as launched, each NUL-terminated.
+	pub cmdline: Vec<u8>,
 	pub dynamic: bool,
 	allocator_reaches: Option<bool>,
 	file_fds: HashSet<i32>,
@@ -244,6 +255,7 @@ impl Dbt {
 			mode: 0,
 			cpuid,
 			exe: String::new(),
+			cmdline: Vec::new(),
 			dynamic: false,
 			allocator_reaches: None,
 			file_fds: HashSet::new(),
@@ -1487,6 +1499,12 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				assert!(d.mode == 0, "its measured call read /proc/self/maps");
 				let maps = d.mem.proc_maps();
 				virtual_file(d, "/proc/self/maps", maps.as_bytes(), false)
+			} else if own_cmdline(name, d.vpid()) {
+				// The image's own argv, which its stack already holds, so a measured call may read it.
+				let cmdline = std::mem::take(&mut d.cmdline);
+				let fd = virtual_file(d, "/proc/self/cmdline", &cmdline, true);
+				d.cmdline = cmdline;
+				fd
 			} else if let Some((path, contents)) = pinned_file(name) {
 				virtual_file(d, path, contents, true)
 			} else {
