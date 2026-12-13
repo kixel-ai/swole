@@ -3222,7 +3222,7 @@ fn spawn() -> u64 {
 
 #[swole::bench]
 fn exec() {
-	let _ = std::process::Command::new("/bin/true").exec();
+	panic!("cannot exec true: {}", std::process::Command::new("true").exec());
 }
 
 static HANDLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3790,7 +3790,7 @@ fn main() { swole::main(); }
 		("inet", "unsupported socket domain 2"),
 		("overflow", "has overflowed its stack"),
 		("overflow", "SwoleSim's guest died of signal 6"),
-		// Its first, unmeasured call replaces the harness with /bin/true.
+		// Its first, unmeasured call replaces the harness with true.
 		(
 			"exec",
 			"SwoleSim should measure a/benches/e.rs::exec alone, but measured []",
