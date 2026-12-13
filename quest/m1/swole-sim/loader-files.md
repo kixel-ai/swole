@@ -6,13 +6,9 @@ Under SwoleSim, a benchmark whose process reads nothing but the libraries it loa
 
 ## Plan
 
+Decided 2026-12-12 (maintainer, `/quest-run`, approving the coordinator's recommendation): ✅ keep the dynamic loader's library search in the SwoleSim series and leave it out of the reported `files` only, so a probe's result (which candidate was missing) stays an input and only the report matches Valgrind's (rejected: dropping it from the series as Valgrind's preload did, relying on the loaded libraries' digests).
+
 - The calls come from the interpreter, whose code range `Observations::interpreter` already holds (`stat_value` skips its stats). Each library it loads enters the series by its digest (`Observations::library`), and the launch's `LD_LIBRARY_PATH` by its series hash.
-
-## Waiting
-
-- Maintainer: should the dynamic loader's own library search stay in a SwoleSim series once it leaves the reported `files`?
-  - Keep it in the series, out of `files` (Recommended) - a probe's result (which candidate was missing) stays an input, as SwoleSim records it today, and only the report matches Valgrind's
-  - Drop it, as Valgrind's preload did - the loaded libraries' digests already name what the search found, and nothing else records the loader
 
 ## Hosts
 
