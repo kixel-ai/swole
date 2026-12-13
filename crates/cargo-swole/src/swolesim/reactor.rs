@@ -2,6 +2,9 @@
 //! counter, socket buffers, ready list, inotify watches and deadlines all belong to the guest.
 
 mod inet;
+mod uring;
+
+pub use uring::{futex_wake, futex_watched, syscall as uring};
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
@@ -26,7 +29,20 @@ const CAPACITY: usize = 1 << 16;
 /// The guest owns each raw placeholder. Its close or dup2/dup3 releases the
 /// number in the kernel before the dispatcher forgets the old description.
 #[derive(Default)]
-pub struct Reactor(BTreeMap<i32, Descriptor>);
+pub struct Reactor {
+	files: BTreeMap<i32, Descriptor>,
+	driving: Drive,
+}
+
+/// Whether io_uring requests are being retried, so a change they cause retries again
+/// instead of recursing into requests already taken out of their ring.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Drive {
+	#[default]
+	Idle,
+	Running,
+	Again,
+}
 
 struct Descriptor {
 	cloexec: bool,
@@ -87,6 +103,7 @@ enum Kind {
 	Event { count: Cell<u64>, semaphore: bool },
 	Stream(Stream),
 	Inet(inet::Socket),
+	Uring(uring::Ring),
 	Inotify(Inotify),
 }
 
@@ -115,22 +132,26 @@ impl File {
 			Kind::Inet(socket) => socket.ready(),
 			Kind::Inotify(inotify) => INPUT * u32::from(!inotify.ignored.borrow().is_empty()),
 			Kind::Poll(_) => panic!("unsupported nested epoll"),
+			Kind::Uring(_) => panic!("unsupported readiness of an io_uring descriptor"),
 		}
 	}
 }
 
 impl Reactor {
 	pub fn owns(&self, fd: i32) -> bool {
-		self.0.contains_key(&fd)
+		self.files.contains_key(&fd)
 	}
 
 	pub fn check_fork(&self) {
-		assert!(self.0.is_empty(), "unsupported fork sharing guest reactor descriptors");
+		assert!(
+			self.files.is_empty(),
+			"unsupported fork sharing guest reactor descriptors"
+		);
 	}
 
 	pub fn check_exec(&self) {
 		assert!(
-			self.0.values().all(|fd| fd.cloexec),
+			self.files.values().all(|fd| fd.cloexec),
 			"unsupported exec inheriting guest reactor descriptors"
 		);
 	}
@@ -140,7 +161,7 @@ impl Reactor {
 			cloexec: flags & libc::O_CLOEXEC != 0,
 			file,
 		};
-		assert!(self.0.insert(number, descriptor).is_none());
+		assert!(self.files.insert(number, descriptor).is_none());
 		number
 	}
 
@@ -159,17 +180,17 @@ impl Reactor {
 	}
 
 	pub fn duplicate(&mut self, old: i32, new: i32, flags: i32) {
-		if let Some(desc) = self.0.get(&old) {
+		if let Some(desc) = self.files.get(&old) {
 			self.insert(new, flags, desc.file.clone());
 		}
 	}
 
 	fn control(&self, [ep, op, fd, ptr, ..]: [u64; 6], d: &Dbt) -> i64 {
 		let fd = fd as i32;
-		let Some(target) = self.0.get(&fd) else {
+		let Some(target) = self.files.get(&fd) else {
 			panic!("epoll_ctl on host descriptor {fd}")
 		};
-		let Kind::Poll(watches) = &self.0[&(ep as i32)].file.kind else {
+		let Kind::Poll(watches) = &self.files[&(ep as i32)].file.kind else {
 			return INVALID;
 		};
 		assert!(!matches!(target.file.kind, Kind::Poll(_)), "unsupported nested epoll");
@@ -267,7 +288,7 @@ pub fn create(d: &mut Dbt, nr: i64, a: [u64; 6]) -> i64 {
 }
 
 fn inotify(d: &Dbt, fd: i32) -> Option<Rc<File>> {
-	let file = &d.reactor.0.get(&fd)?.file;
+	let file = &d.reactor.files.get(&fd)?.file;
 	matches!(file.kind, Kind::Inotify(_)).then(|| file.clone())
 }
 
@@ -315,7 +336,7 @@ pub fn rm_watch(d: &mut Dbt, fd: i32, wd: i32) -> i64 {
 }
 
 fn fcntl(reactor: &mut Reactor, fd: i32, op: i32, arg: i32) -> i64 {
-	let desc = reactor.0.get_mut(&fd).unwrap();
+	let desc = reactor.files.get_mut(&fd).unwrap();
 	match op {
 		libc::F_GETFD => i64::from(desc.cloexec),
 		libc::F_SETFD => {
@@ -354,27 +375,32 @@ fn fcntl(reactor: &mut Reactor, fd: i32, op: i32, arg: i32) -> i64 {
 }
 
 pub fn forget(d: &mut Dbt, fd: i32) {
-	let Some(desc) = d.reactor.0.remove(&fd) else { return };
-	if Rc::strong_count(&desc.file) == 1 {
-		let peers = match &desc.file.kind {
-			Kind::Inet(socket) => socket.peers(),
-			Kind::Stream(stream) => vec![stream.tx.clone()],
-			_ => Vec::new(),
-		};
-		drop(desc);
-		// A listener can still own the far ends of unaccepted connections.
-		changed(d, HUP, |target| {
-			target
-				.stream()
-				.is_some_and(|stream| peers.iter().any(|peer| peer.ptr_eq(&Rc::downgrade(&stream.rx))))
-		});
+	if let Some(desc) = d.reactor.files.remove(&fd) {
+		release(d, desc.file);
 	}
+}
+
+/// A blocked syscall or ring request can outlive the last descriptor for its socket.
+fn release(d: &mut Dbt, file: Rc<File>) {
+	let Some(file) = Rc::into_inner(file) else { return };
+	let peers = match file.kind {
+		Kind::Inet(socket) => socket.peers(),
+		Kind::Stream(stream) => vec![stream.tx],
+		Kind::Uring(ring) => return ring.release(d),
+		_ => return,
+	};
+	// A listener can still own the far ends of unaccepted connections.
+	changed(d, HUP, |target| {
+		target
+			.stream()
+			.is_some_and(|stream| peers.iter().any(|peer| peer.ptr_eq(&Rc::downgrade(&stream.rx))))
+	});
 }
 
 // Each eventfd write can wake an edge-triggered reader, even if the previous
 // count was never drained. mio relies on this when waking its selector.
 fn changed(d: &mut Dbt, interest: u32, affected: impl Fn(&File) -> bool) {
-	for descriptor in d.reactor.0.values() {
+	for descriptor in d.reactor.files.values() {
 		let Kind::Poll(watches) = &descriptor.file.kind else {
 			continue;
 		};
@@ -386,6 +412,7 @@ fn changed(d: &mut Dbt, interest: u32, affected: impl Fn(&File) -> bool) {
 			true
 		});
 	}
+	uring::drive(d);
 	wake(d);
 }
 
@@ -440,7 +467,7 @@ struct Transfer {
 	write: bool,
 	flags: i32,
 	vectors: Vec<(u64, usize)>,
-	message: Option<u64>,
+	message: Option<Report>,
 	// For sends the second argument is the address length, for receives its pointer.
 	name: Option<(u64, u64)>,
 	control: (u64, usize),
@@ -452,7 +479,7 @@ impl Transfer {
 			nr,
 			libc::SYS_write | libc::SYS_writev | libc::SYS_sendto | libc::SYS_sendmsg
 		);
-		let message = matches!(nr, libc::SYS_sendmsg | libc::SYS_recvmsg).then_some(a[1]);
+		let message = matches!(nr, libc::SYS_sendmsg | libc::SYS_recvmsg).then_some(Report::Msghdr(a[1]));
 		let mut name = None;
 		let mut control = (0, 0);
 		let (iov, flags) = match nr {
@@ -515,11 +542,12 @@ impl Transfer {
 		}
 	}
 
-	fn run(&self, d: &mut Dbt, s: &mut State, file: &File) -> i64 {
+	/// `pending` takes the SIGPIPE a broken stream raises without MSG_NOSIGNAL.
+	fn run(&self, d: &mut Dbt, pending: &mut u64, file: &File) -> i64 {
 		let len = self.vectors.iter().fold(0usize, |n, &(_, size)| n.saturating_add(size));
 		let direction = if self.write { INPUT } else { OUTPUT };
 		match &file.kind {
-			Kind::Poll(_) => INVALID,
+			Kind::Poll(_) | Kind::Uring(_) => INVALID,
 			Kind::Inotify(_) if self.write => INVALID,
 			Kind::Inotify(inotify) => {
 				const EVENT: usize = size_of::<libc::inotify_event>();
@@ -583,7 +611,7 @@ impl Transfer {
 				let queue = if self.write {
 					let Some(peer) = peer.as_ref().filter(|p| !p.eof.get()) else {
 						if self.flags & libc::MSG_NOSIGNAL == 0 {
-							s.pending |= signal::bit(libc::SIGPIPE);
+							*pending |= signal::bit(libc::SIGPIPE);
 						}
 						return -(libc::EPIPE as i64);
 					};
@@ -619,13 +647,16 @@ impl Transfer {
 					self.received(d, 0, 0);
 				}
 				drop(bytes);
+				// A receive completed by this write can release the peer's last file.
+				// Let its buffer disappear then, so the next request can observe EOF.
+				drop(peer);
 				if n > 0 && self.flags & libc::MSG_PEEK == 0 {
 					changed(d, direction, |target| {
 						target.stream().is_some_and(|stream| {
 							if self.write {
-								Rc::ptr_eq(&stream.rx, queue)
+								tx.ptr_eq(&Rc::downgrade(&stream.rx))
 							} else {
-								stream.tx.ptr_eq(&Rc::downgrade(queue))
+								stream.tx.ptr_eq(&Rc::downgrade(&rx))
 							}
 						})
 					});
@@ -636,17 +667,21 @@ impl Transfer {
 	}
 
 	fn received(&self, d: &mut Dbt, flags: i32, control: usize) {
-		if let Some(msg) = self.message {
-			inet::store(
-				d,
-				msg + std::mem::offset_of!(libc::msghdr, msg_flags) as u64,
-				&flags.to_ne_bytes(),
-			);
-			inet::store(
-				d,
-				msg + std::mem::offset_of!(libc::msghdr, msg_controllen) as u64,
-				&control.to_ne_bytes(),
-			);
+		match self.message {
+			Some(Report::Msghdr(msg)) => {
+				inet::store(
+					d,
+					msg + std::mem::offset_of!(libc::msghdr, msg_flags) as u64,
+					&flags.to_ne_bytes(),
+				);
+				inet::store(
+					d,
+					msg + std::mem::offset_of!(libc::msghdr, msg_controllen) as u64,
+					&control.to_ne_bytes(),
+				);
+			}
+			Some(Report::Uring(out)) => uring::received(d, out, flags, control),
+			None => {}
 		}
 	}
 
@@ -668,6 +703,15 @@ impl Transfer {
 			bytes = &mut bytes[n..];
 		}
 	}
+}
+
+/// Where a receive reports its message flags and control length.
+#[derive(Clone, Copy)]
+enum Report {
+	/// The guest's `msghdr`, as recvmsg updates it.
+	Msghdr(u64),
+	/// An `io_uring_recvmsg_out` at the head of a provided buffer.
+	Uring(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -726,24 +770,32 @@ enum Operation {
 		nr: i64,
 		args: [u64; 6],
 	},
+	/// An io_uring_enter waiting for `min` completions, after submitting `submitted`.
+	Enter {
+		submitted: i64,
+		min: u32,
+		original: u64,
+		deadline: Option<(libc::timespec, u64)>,
+	},
 }
 
 impl Wait {
+	fn deadline(&self) -> Option<&(libc::timespec, u64)> {
+		match &self.op {
+			Operation::Poll { deadline, .. } | Operation::Enter { deadline, .. } => deadline.as_ref(),
+			_ => None,
+		}
+	}
+
 	pub fn timed(&self) -> bool {
-		matches!(self.op, Operation::Poll { deadline: Some(_), .. })
+		self.deadline().is_some()
 	}
 
 	pub fn run(&self, before: u64) -> i64 {
 		// Only the dispatcher's WAKE or an absolute timeout ends this sleep.
 		// signal::wait closes the gap between releasing the lock and sleeping.
 		static IDLE: u32 = 0;
-		let timeout = match &self.op {
-			Operation::Poll {
-				deadline: Some((at, _)),
-				..
-			} => std::ptr::from_ref(at) as u64,
-			_ => 0,
-		};
+		let timeout = self.deadline().map_or(0, |(at, _)| std::ptr::from_ref(at) as u64);
 		signal::wait(
 			libc::SYS_futex,
 			&[
@@ -758,47 +810,91 @@ impl Wait {
 		)
 	}
 
+	fn finish(self, d: &mut Dbt, result: i64) -> Outcome {
+		release(d, self.file);
+		Outcome::Return(result)
+	}
+
 	pub fn resume(mut self, d: &mut Dbt, s: &mut State, expired: bool) -> Outcome {
-		let (ret, flags) = match &mut self.op {
+		match self.op {
 			Operation::Poll {
-				addr,
-				max,
-				original,
-				deadline,
+				addr, max, original, ..
 			} => {
-				let ready = poll(d, &self.file, *addr, *max);
-				if ready == 0 {
-					if let Some((_, limit)) = deadline
-						&& (expired || (d.threads.len() == 1 && signal::restarts(d, s).is_none()))
-					{
-						d.clock = d.clock.max(*limit);
-						s.sigmask = *original;
-						return Outcome::Return(0);
-					}
-					return Outcome::Block(Blocked::Io(self));
+				let ready = poll(d, &self.file, addr, max);
+				if ready != 0 {
+					s.sigmask = original;
+					return self.finish(d, ready);
 				}
-				s.sigmask = *original;
-				return Outcome::Return(ready);
+				return self.idle(d, s, expired, 0);
 			}
+			Operation::Enter {
+				submitted,
+				min,
+				original,
+				..
+			} => {
+				if uring::completions(&self.file) >= min {
+					s.sigmask = original;
+					return self.finish(d, submitted);
+				}
+				// Linux reports what it submitted over the wait's own failure.
+				let timeout = if submitted > 0 {
+					submitted
+				} else {
+					-(libc::ETIME as i64)
+				};
+				return self.idle(d, s, expired, timeout);
+			}
+			_ => {}
+		}
+		let (ret, flags) = match &mut self.op {
+			Operation::Poll { .. } | Operation::Enter { .. } => unreachable!(),
 			Operation::Socket { nr, args } => (inet::syscall(d, &self.file, *nr, *args), 0),
 			Operation::Batch(batch) => (batch.run(d, s, &self.file), batch.flags),
-			Operation::Transfer(io) => (io.run(d, s, &self.file), io.flags),
+			Operation::Transfer(io) => (io.run(d, &mut s.pending, &self.file), io.flags),
 		};
 		if ret == AGAIN && !self.file.nonblock.get() && flags & libc::MSG_DONTWAIT == 0 {
 			Outcome::Block(Blocked::Io(self))
 		} else {
-			Outcome::Return(ret)
+			self.finish(d, ret)
 		}
 	}
 
-	pub fn interrupted(&self, d: &mut Dbt, s: &mut State, restart: bool) -> super::dispatch::Step {
+	/// A wait nothing ended yet: it times out at its deadline, and at once on the only guest
+	/// thread, whose clock nothing else would advance. Otherwise it waits again.
+	fn idle(self, d: &mut Dbt, s: &mut State, expired: bool, timeout: i64) -> Outcome {
+		let (Operation::Poll { original, deadline, .. } | Operation::Enter { original, deadline, .. }) = &self.op
+		else {
+			unreachable!()
+		};
+		if let Some((_, limit)) = deadline
+			&& (expired || (d.threads.len() == 1 && signal::restarts(d, s).is_none()))
+		{
+			d.clock = d.clock.max(*limit);
+			s.sigmask = *original;
+			return self.finish(d, timeout);
+		}
+		Outcome::Block(Blocked::Io(self))
+	}
+
+	pub fn interrupted(self, d: &mut Dbt, s: &mut State, restart: bool) -> super::dispatch::Step {
 		let next = self.next;
-		if let Operation::Poll { original, .. } = self.op {
-			// epoll never restarts. Select the signal under the temporary mask,
-			// saving the original one in the signal frame for sigreturn.
-			super::dispatch::set_result(s, -(libc::EINTR as i64), next);
-			let handler = signal::deliver_masked(d, s, next, original);
-			return d.go(s, handler);
+		release(d, self.file);
+		match self.op {
+			Operation::Enter {
+				submitted, original, ..
+			} if submitted > 0 => {
+				s.sigmask = original;
+				return super::dispatch::returned(d, s, submitted, next);
+			}
+			Operation::Poll { original, .. } | Operation::Enter { original, .. } => {
+				// Neither restarts. Select the signal under the temporary mask,
+				// saving the original one in the signal frame for sigreturn.
+				super::dispatch::set_result(s, -(libc::EINTR as i64), next);
+				let handler = signal::deliver_masked(d, s, next, original);
+				return d.go(s, handler);
+			}
+			_ => {}
 		}
 		if let Operation::Batch(batch) = &self.op
 			&& batch.done > 0
@@ -817,7 +913,7 @@ impl Wait {
 
 pub fn syscall(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> Outcome {
 	let fd = a[0] as i32;
-	let file = d.reactor.0[&fd].file.clone();
+	let file = d.reactor.files[&fd].file.clone();
 	let op = match nr {
 		libc::SYS_fcntl => return Outcome::Return(fcntl(&mut d.reactor, fd, a[1] as i32, a[2] as i32)),
 		libc::SYS_ioctl if a[1] == libc::FIONBIO => {
