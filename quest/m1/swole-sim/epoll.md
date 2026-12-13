@@ -6,9 +6,9 @@ SwoleSim counts benchmarks that build a tokio runtime (`Builder::new_current_thr
 
 ## Plan
 
-- Emulate an epoll instance and an eventfd in the dispatcher rather than passing them to the host kernel, so readiness depends only on guest state: an eventfd's counter, a pipe's buffered bytes, and the pinned clock.
+- Emulate an epoll instance and an eventfd in the dispatcher rather than passing them to the host kernel, so readiness depends only on guest state: an eventfd's counter and the pinned clock.
 - A wait with nothing ready and a timeout advances the pinned clock to the timeout, as `nanosleep` does; one with nothing ready, no timeout, and no other guest thread runnable fails loudly as a deadlock.
-- A descriptor backed by the host (a socket or a file), registered with an epoll instance, fails loudly until a benchmark needs it.
+- A descriptor backed by the host (a socket or a file), registered with an epoll instance, fails loudly, since its readiness is the host's, not the guest's.
 - Test with a fixture that builds a current-thread runtime, spawns a task that wakes another through a channel and a `tokio::time::sleep`, and counts the same twice, and with `moq`'s three targets above.
 
 ## Hosts

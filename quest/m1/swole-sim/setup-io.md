@@ -5,7 +5,7 @@
 SwoleSim counts a benchmark whose setup, or whose code after the meter stops, writes a file or creates a socket, and one whose measured call creates a socket it reads nothing from, as Valgrind did, instead of failing the run:
 
 - `unsupported writable guest open of ... (0x80241)`: swole's own `allocs` fixture writes each body's counts once the meter stops (`counts_allocations_as_a_global_allocator_does`), as a setup writing a temporary fixture would.
-- `unsupported syscall 41` (`socket`): `counts_setup_allocations_from_a_file_setup_reads`'s `socketed` benchmark makes a `UnixDatagram` in its measured call.
+- `unsupported syscall 41` (`socket`): `counts_setup_allocations_and_fails_an_untrusted_allocation_pass`'s `socketed` benchmark makes a `UnixDatagram` in its measured call.
 - `unsupported syscall 203` (`sched_setaffinity`): `rind`'s `rustls` threaded handshake rows pin their threads (rind's bench workflow does not count them today).
 
 All found by cutover parity ([kixel-ai/swole#343](https://github.com/kixel-ai/swole/pull/343)).
