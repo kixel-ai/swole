@@ -31,13 +31,16 @@ const TIME: &str = "SWOLE_TIME";
 /// does after one, without setting any up or calling it.
 const LIST: &str = "SWOLE_LIST";
 
-/// The variable holding the runner's crate version, which a run it drives must share: the
-/// protocol between them is private, and changes in any release.
-const VERSION: &str = "SWOLE_VERSION";
+/// The variable holding the wire protocol the runner speaks, which a run it drives must share.
+const PROTOCOL_VAR: &str = "SWOLE_PROTOCOL";
 
-/// What a listing prints first, before the harness's crate version, which the runner requires
-/// to equal its own.
-const LISTED_VERSION: &str = "swole version ";
+/// The version of the environment and stdout contract between this harness and swole's runner,
+/// raised only when a change to it breaks a release of either: the runner's own copy must equal it.
+const PROTOCOL: u32 = 1;
+
+/// What a listing prints first, before the harness's [`PROTOCOL`], which the runner requires to
+/// equal its own.
+const LISTED_PROTOCOL: &str = "swole protocol ";
 
 /// What a run prints after each benchmark, before its name, which swole lists them by.
 const RAN: &str = "swole ran ";
@@ -89,31 +92,25 @@ impl IntoIterator for Iterations {
 	}
 }
 
-/// The counter counts for `SWOLE_BENCH`, in `<rdpmc>+<read>` order for a pass without inheritance.
-/// Inherited passes read the sum of both groups with `read()`.
+/// How many perf counters swole opened for `SWOLE_BENCH`, which the harness starts and stops
+/// around one sample of `SWOLE_ITERATIONS` calls and reads with `read()`.
 const COUNTERS: &str = "SWOLE_COUNTERS";
 
 /// The variable that, set to `1` beside `SWOLE_COUNTERS`, says every thread of the process
-/// inherits the counters swole opened, which `read()` alone then reads: a threaded benchmark's.
+/// inherits the counters swole opened: a threaded benchmark's.
 const INHERIT: &str = "SWOLE_INHERIT";
 
-/// How many calls follow the warm-up when set alongside `SWOLE_COUNTERS`. For a benchmark that
-/// times itself, this is the iteration count for its one measured call.
+/// How many calls the counted sample takes, which `SWOLE_COUNTERS` requires: warmed up as `bench`
+/// times it first. For a benchmark that times itself, the iteration count of its one counted call.
 const ITERATIONS: &str = "SWOLE_ITERATIONS";
 
 /// What a count with perf counters prints before each counter's value, in the order swole opened
 /// them, and the benchmark's name.
+#[cfg(target_os = "linux")]
 const COUNTED: &str = "swole counted ";
 
-/// What a count over [`ITERATIONS`] prints before how many calls its values cover, and the
-/// benchmark's name.
-const CALLS: &str = "swole calls ";
-
-/// About how many of a count's [`ITERATIONS`] calls it brackets, spread evenly over them.
-const COUNTED_CALLS: u64 = 64;
-
-/// What a run swole measures natively prints before what the process used over the benchmark's
-/// calls, or over each sample's, from `getrusage`.
+/// What a timed run prints before what the process used over each sample's calls, from
+/// `getrusage`.
 const RUSAGE: &str = "swole rusage ";
 
 /// What a timed run prints before the nanoseconds of wall clock its `swole rusage` line covers.
@@ -192,7 +189,7 @@ fn run() -> Result<(), String> {
 	// A runner drives a run with `SWOLE_LIST` or `SWOLE_BENCH`, which every release of it sets;
 	// `cargo bench` sets neither, and runs the harness alone.
 	if std::env::var_os(LIST).is_some() || std::env::var_os(ONLY).is_some() {
-		same_release(std::env::var_os(VERSION))?;
+		same_protocol(std::env::var_os(PROTOCOL_VAR))?;
 	}
 	#[cfg(windows)]
 	if std::env::var_os(ONLY).is_some() && std::env::var_os(LIST).is_none() {
@@ -225,8 +222,7 @@ fn run() -> Result<(), String> {
 			// On a fresh line, as a record always starts, since a target's own output may not
 			// have ended one.
 			writeln!(out).map_err(|e| format!("cannot write to stdout: {e}"))?;
-			writeln!(out, "{LISTED_VERSION}{}", env!("CARGO_PKG_VERSION"))
-				.map_err(|e| format!("cannot write to stdout: {e}"))?;
+			writeln!(out, "{LISTED_PROTOCOL}{PROTOCOL}").map_err(|e| format!("cannot write to stdout: {e}"))?;
 			for name in cases.keys() {
 				writeln!(out, "{RAN}{name}").map_err(|e| format!("cannot write to stdout: {e}"))?;
 			}
@@ -275,16 +271,20 @@ fn run() -> Result<(), String> {
 		}
 		return serve(&name, sampler, first, std::io::stdin().lock(), std::io::stdout(), true);
 	}
-	let counters = split(COUNTERS)?;
+	let counters = number(COUNTERS)?;
 	let every_thread = match std::env::var_os(INHERIT) {
 		None => false,
 		Some(value) if value == "1" => true,
 		Some(value) => return Err(format!("{INHERIT} is {}, not 1", value.to_string_lossy())),
 	};
-	let warm = number(ITERATIONS)?;
-	let iterations = warm.unwrap_or(1);
+	let iterations = number(ITERATIONS)?;
 	if counters.is_some() && !watched {
 		return Err(format!("{COUNTERS} counts one benchmark, which {ONLY} names"));
+	}
+	if counters.is_some() != iterations.is_some() {
+		return Err(format!(
+			"{COUNTERS} counts one sample of {ITERATIONS} calls, so each needs the other"
+		));
 	}
 	if every_thread && counters.is_none() {
 		return Err(format!(
@@ -309,18 +309,13 @@ fn run() -> Result<(), String> {
 		let probe = std::hint::black_box(Box::new(0u8));
 		valgrind::request(valgrind::SWOLE_HEAP_PROBE, std::ptr::from_ref(&*probe).addr());
 	}
-	if warm.is_some() && counters.is_none() {
-		return Err(format!(
-			"{ITERATIONS} counts with perf counters, which {COUNTERS} has swole open"
-		));
+	if let (Some(counters), Some(iterations)) = (counters, iterations) {
+		let counters = open(counters, every_thread)?;
+		let (name, case) = cases.pop_first().expect("one case is left");
+		return count(&name, case, counters, iterations, quiet);
 	}
-	let mut counters = counters.map(|counters| open(counters, every_thread)).transpose()?;
 	for (name, case) in cases {
-		// `bench` collects rusage from its timed samples and discards counter-pass rusage, so skip
-		// per-call getrusage syscalls when `SWOLE_ITERATIONS` is set.
-		let counting = counters.is_some();
-		let record_usage = counting && warm.is_none();
-		let mut meter = __private::Meter::new(&name, counters.take(), watched, record_usage)?;
+		let mut meter = __private::Meter::new(&name, watched)?;
 		if reaches == Some(true) {
 			meter.heap = heap;
 		}
@@ -341,20 +336,8 @@ fn run() -> Result<(), String> {
 		if watched {
 			time_sample(sampler.as_mut(), 1);
 		}
-		if warm.is_some() {
-			// Counted as bench times it: after the samples that warm it up, uncounted, one call
-			// above that waits out its setup, then batches doubled from one up to the iterations.
-			let mut batch = 1;
-			loop {
-				time_sample(sampler.as_mut(), batch);
-				if batch >= iterations {
-					break;
-				}
-				batch *= 2;
-			}
-		}
 		recorded::reset();
-		let calls = sampler.count(&meter, iterations);
+		sampler.count(&meter);
 		let values = recorded::values();
 		let self_timed = sampler.self_timed();
 		drop(sampler);
@@ -376,18 +359,12 @@ fn run() -> Result<(), String> {
 			};
 			writeln!(out, "{line}").map_err(|e| format!("cannot write to stdout: {e}"))
 		};
-		if counting && let Some(libc) = libc()? {
-			record(format_args!("{LIBC}{libc}"))?;
-		}
 		if watch.threaded == Some(true) {
 			record(format_args!("{THREADED}{name}"))?;
 		}
 		// A count spans the whole call, not only what the benchmark's own clock times.
 		if watched && self_timed {
 			record(format_args!("{OWN_TIMER}{name}"))?;
-		}
-		if let Some(usage) = watch.usage {
-			record(format_args!("{RUSAGE}{usage}"))?;
 		}
 		if reaches == Some(false) {
 			record(format_args!("{ALLOCS}bypassed {name}"))?;
@@ -406,18 +383,8 @@ fn run() -> Result<(), String> {
 			record(format_args!("{RETAINED}{} {name}", allocs.retained))?;
 			record(format_args!("{SETUP}{} {name}", allocs.setup))?;
 		}
-		if let Some(values) = watch.counted {
-			let values: Vec<String> = values.iter().map(u64::to_string).collect();
-			if warm.is_some() {
-				record(format_args!("{CALLS}{calls} {name}"))?;
-			}
-			record(format_args!("{COUNTED}{} {name}", values.join(" ")))?;
-		}
-		// A count over iterations is bench's counter pass, which reads no recorded counts.
-		if warm.is_none() {
-			for (counter, value) in values {
-				record(format_args!("{RECORDED}{value} {counter} {name}"))?;
-			}
+		for (counter, value) in values {
+			record(format_args!("{RECORDED}{value} {counter} {name}"))?;
 		}
 		// What each call processes is a measurement's input, not listing noise, so `--quiet` keeps
 		// it. `cases` refused any amount but a positive one.
@@ -432,35 +399,39 @@ fn run() -> Result<(), String> {
 	recorded::check()
 }
 
-/// Fails unless `runner`, the version the runner passed in `SWOLE_VERSION`, is this harness's own.
-fn same_release(runner: Option<std::ffi::OsString>) -> Result<(), String> {
-	let harness = env!("CARGO_PKG_VERSION");
-	let (runner, pin) = match runner {
-		Some(runner) if runner == harness => return Ok(()),
-		Some(runner) => {
-			let runner = runner.to_string_lossy();
-			// A bare version is a compatible range that keeps the locked harness, so only `=` moves it.
-			let pin = format!(
-				" or change the workspace's `swole` requirement to \"={runner}\" (`cargo update -p swole` cannot \
-				 move an exact pin)"
-			);
-			(format!("swole {runner}"), pin)
+/// Fails unless `runner`, the protocol the runner passed in `SWOLE_PROTOCOL`, is this harness's own.
+fn same_protocol(runner: Option<std::ffi::OsString>) -> Result<(), String> {
+	let version = env!("CARGO_PKG_VERSION");
+	let upgrade_runner =
+		format!("install a runner that speaks it with `cargo install --locked cargo-swole --version {version}`");
+	let runner = match runner {
+		None => {
+			return Err(format!(
+				"this benchmark target was built with swole's harness {version}, which speaks protocol {PROTOCOL}, but \
+				 the swole running it predates protocol versioning and sets no {PROTOCOL_VAR}: {upgrade_runner}"
+			));
 		}
-		None => (
-			"a swole that predates the check, which sets no SWOLE_VERSION,".to_owned(),
-			String::new(),
-		),
+		Some(runner) => runner,
+	};
+	let fix = match runner.to_str().and_then(|runner| runner.parse::<u32>().ok()) {
+		Some(runner) if runner == PROTOCOL => return Ok(()),
+		Some(runner) if runner > PROTOCOL => {
+			"update the harness with `cargo update -p swole`, raising the workspace's \
+			 `swole` requirement if it holds it back"
+				.to_owned()
+		}
+		_ => upgrade_runner,
 	};
 	Err(format!(
-		"this benchmark target was built with swole's harness {harness}, but {runner} runs it, and the two \
-		 must come from the same release. For Git builds, use the same revision for both. For registry \
-		 builds, install the matching runner with `cargo install cargo-swole --version {harness}`{pin}"
+		"this benchmark target was built with swole's harness {version}, which speaks protocol {PROTOCOL}, but the \
+		 swole running it speaks protocol {}: {fix}. For Git builds, use one revision for both",
+		runner.to_string_lossy()
 	))
 }
 
-/// Opens the harness's readers for the counters swole passed, in `rdpmc` and `read` groups.
+/// Opens the harness's readers for the `count` counters swole passed.
 #[cfg(target_os = "linux")]
-fn open((hardware, software): (usize, usize), every_thread: bool) -> Result<Counters, String> {
+fn open(count: u64, every_thread: bool) -> Result<Counters, String> {
 	perf::preloaded()?;
 	// Counters of the calling thread alone miss another thread, so swole must learn of every
 	// other thread a call starts, even one gone by its end, which only the preload's count tells;
@@ -471,7 +442,63 @@ fn open((hardware, software): (usize, usize), every_thread: bool) -> Result<Coun
 			 a call"
 		));
 	}
-	Counters::inherited(hardware, software, every_thread)
+	let count = usize::try_from(count).map_err(|_| format!("{COUNTERS} is {count}, more than this host holds"))?;
+	Counters::inherited(count, every_thread)
+}
+
+/// Counts the case `name` with `counters` as `bench` times it: warmed up, uncounted, by one call
+/// that waits out its setup and batches doubled from one up to `iterations`, then one sample of
+/// `iterations` calls whose timed parts start and stop the counters, as a profile's do, so calls
+/// timed at once count at once. Counters of the calling thread alone missed another thread's work,
+/// so beside one the count says only that it ran, which has swole count every thread instead.
+#[cfg(target_os = "linux")]
+fn count(name: &str, case: __private::Case, counters: Counters, iterations: u64, quiet: bool) -> Result<(), String> {
+	use std::sync::atomic::Ordering::Relaxed;
+	let mut sampler = (case.build)();
+	time_sample(sampler.as_mut(), 1);
+	let mut batch = 1;
+	loop {
+		time_sample(sampler.as_mut(), batch);
+		if batch >= iterations {
+			break;
+		}
+		batch *= 2;
+	}
+	let before = Activity::now()?;
+	__private::PROFILING.store(true, Relaxed);
+	time_sample(sampler.as_mut(), iterations);
+	__private::PROFILING.store(false, Relaxed);
+	let threaded = Activity::now()?.ran_since(&before);
+	let self_timed = sampler.self_timed();
+	drop(sampler);
+	recorded::check().map_err(|err| format!("{name}: {err}"))?;
+	// On a fresh line, as a benchmark's own output may not have ended one, and in one write, so a
+	// thread the benchmark left printing cannot write between the records.
+	let mut records = String::new();
+	if let Some(libc) = libc()? {
+		records.push_str(&format!("\n{LIBC}{libc}"));
+	}
+	if threaded {
+		records.push_str(&format!("\n{THREADED}{name}"));
+	}
+	// A count spans the whole call, not only what the benchmark's own clock times.
+	if self_timed {
+		records.push_str(&format!("\n{OWN_TIMER}{name}"));
+	}
+	if counters.every_thread() || !threaded {
+		let values: Vec<String> = counters.read()?.iter().map(u64::to_string).collect();
+		records.push_str(&format!("\n{COUNTED}{} {name}", values.join(" ")));
+	}
+	if let Some(__private::Throughput { unit, amount: Some(n) }) = &case.throughput {
+		records.push_str(&format!("\n{THROUGHPUT}{unit} {n} {name}"));
+	}
+	if !quiet {
+		records.push_str(&format!("\n{RAN}{name}"));
+	}
+	let mut out = std::io::stdout().lock();
+	writeln!(out, "{records}")
+		.and_then(|()| out.flush())
+		.map_err(|e| format!("cannot write to stdout: {e}"))
 }
 
 /// Has the timed parts start and stop the perf events swole opened, where there are any.
@@ -516,8 +543,14 @@ impl Hooks {
 
 /// Elsewhere swole opens none.
 #[cfg(not(target_os = "linux"))]
-fn open(_: (usize, usize), _: bool) -> Result<Counters, String> {
+fn open(_: u64, _: bool) -> Result<Counters, String> {
 	Err(format!("{COUNTERS}: perf counters are Linux's"))
+}
+
+/// Elsewhere there are no counters to count with.
+#[cfg(not(target_os = "linux"))]
+fn count(_: &str, _: __private::Case, counters: Counters, _: u64, _: bool) -> Result<(), String> {
+	match counters {}
 }
 
 #[cfg(target_os = "linux")]
@@ -556,7 +589,8 @@ fn measuring(on: bool) {
 	let _ = on;
 }
 
-/// Whether the guest runs in the simulator that rejects thread creation.
+/// Whether the guest runs in SwoleSim, which tells the runner itself whether another guest thread
+/// ran beside a measured call.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn swolesim() -> bool {
 	valgrind::request(valgrind::SWOLE_SIM, 0) != 0
@@ -570,7 +604,8 @@ fn swolesim() -> bool {
 /// How many threads the process has, as far as the harness can tell.
 fn threads() -> Result<usize, String> {
 	if swolesim() {
-		// SwoleSim rejects thread creation before a guest thread can start.
+		// SwoleSim's dumps say whether another guest thread ran, and `/proc/self/task` lists the
+		// translator's host threads, not the guest's.
 		return Ok(1);
 	}
 	#[cfg(target_os = "linux")]
@@ -722,21 +757,6 @@ fn serve(
 	recorded::check().map_err(|err| format!("{name}: {err}"))
 }
 
-/// The counts of `rdpmc` and `read` counters in `key` as `<rdpmc>+<read>`, with at least one in all.
-fn split(key: &str) -> Result<Option<(usize, usize)>, String> {
-	let value = match std::env::var(key) {
-		Ok(value) => value,
-		Err(std::env::VarError::NotPresent) => return Ok(None),
-		Err(std::env::VarError::NotUnicode(_)) => return Err(format!("{key} is not UTF-8")),
-	};
-	value
-		.split_once('+')
-		.and_then(|(hardware, software)| Some((hardware.parse().ok()?, software.parse().ok()?)))
-		.filter(|&(hardware, software): &(usize, usize)| hardware + software > 0)
-		.map(Some)
-		.ok_or(format!("{key} is {value}, expected <rdpmc>+<read> counters"))
-}
-
 /// Each case by its name, expanding only the functions that can produce `only` when set.
 /// Each argument moves into its case, so the case always runs the argument it names.
 fn cases<'a>(
@@ -872,10 +892,8 @@ pub mod __private {
 
 	/// A case set up, which runs its benchmark once counted or many times timed.
 	pub trait Sampler {
-		/// Calls the benchmark `iterations` times, counting a deterministic stratified subset of
-		/// at most `COUNTED_CALLS` calls between the meter's requests while watching every call
-		/// for worker threads, and returns how many calls the count covers.
-		fn count(&mut self, meter: &Meter, iterations: u64) -> u64;
+		/// Calls the benchmark once between the meter's requests.
+		fn count(&mut self, meter: &Meter);
 		/// Calls the benchmark `iterations` times, returning the nanoseconds its timed part took.
 		fn time(&mut self, iterations: u64) -> u64;
 		/// Whether the benchmark returns its own time, rather than its calls' wall clock.
@@ -886,65 +904,11 @@ pub mod __private {
 		fn window(&self) -> &'static str;
 	}
 
-	/// A deterministic, phase-free subset of `iterations` calls: every call when `iterations <=
-	/// COUNTED_CALLS`, else one call per equal stratum at a deterministic SplitMix64-jittered
-	/// offset, so every pass and both sides of a comparison count the same calls without locking
-	/// onto periodic work (power-of-two, even/odd, etc.).
-	pub(crate) struct Pick {
-		iterations: u64,
-		count: u64,
-		stratum: u64,
-		next: u64,
-	}
-
-	impl Pick {
-		pub(crate) fn new(iterations: u64) -> Self {
-			let count = iterations.min(crate::COUNTED_CALLS);
-			let mut pick = Self {
-				iterations,
-				count,
-				stratum: 0,
-				next: 0,
-			};
-			pick.next = pick.at(0);
-			pick
-		}
-
-		fn at(&self, s: u64) -> u64 {
-			if self.count == 0 || s >= self.count {
-				return u64::MAX;
-			}
-			if self.iterations <= crate::COUNTED_CALLS {
-				return s;
-			}
-			let lo = (u128::from(s) * u128::from(self.iterations) / u128::from(self.count)) as u64;
-			let hi = (u128::from(s + 1) * u128::from(self.iterations) / u128::from(self.count)) as u64;
-			let mut z = s.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ self.iterations;
-			z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-			z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-			z ^= z >> 31;
-			lo + z % (hi - lo)
-		}
-
-		#[inline(always)]
-		pub(crate) fn take(&mut self, i: u64) -> bool {
-			if i == self.next {
-				self.stratum += 1;
-				self.next = self.at(self.stratum);
-				true
-			} else {
-				false
-			}
-		}
-	}
-
 	/// Brackets one case with Callgrind's client requests, so Valgrind run with
 	/// `--instr-atstart=no` counts it alone and dumps it under its name. Natively each
-	/// request is an instruction sequence that does nothing, and the perf counters swole opened,
-	/// when it did, count instead.
+	/// request is an instruction sequence that does nothing.
 	pub struct Meter {
 		name: CString,
-		counters: Option<crate::Counters>,
 		/// The allocation interposer, when the meter has it count over each call.
 		pub(crate) heap: Option<crate::Hooks>,
 		/// The heap's net change from the case's setup to its first counted call, when the
@@ -966,10 +930,6 @@ pub mod __private {
 	pub(crate) struct Watched {
 		/// Whether the process had another thread during them, when swole runs it.
 		pub threaded: Option<bool>,
-		/// What the process used over them, as the harness prints it, when perf counters count.
-		pub usage: Option<String>,
-		/// Each perf counter's value, when they count.
-		pub counted: Option<Vec<u64>>,
 		/// What the allocation interposer counted, when it counts.
 		#[cfg(unix)]
 		pub allocs: Option<crate::heap::Counted>,
@@ -987,38 +947,25 @@ pub mod __private {
 		last_started: Option<u64>,
 		/// How many threads the preload saw start before the current call.
 		started: Option<u64>,
-		#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
-		usage: Option<(crate::rusage::Usage, crate::rusage::Usage)>,
 		/// Why a call could not be watched.
 		error: Option<String>,
 	}
 
 	impl Meter {
-		/// A meter of the case `name`, which also starts and stops `counters`, when given, and
-		/// when `watched`, sees whether other threads ran (recording `rusage` when `record_usage`).
-		pub(crate) fn new(
-			name: &str,
-			counters: Option<crate::Counters>,
-			watched: bool,
-			record_usage: bool,
-		) -> Result<Self, String> {
+		/// A meter of the case `name`, which when `watched` sees whether other threads ran.
+		pub(crate) fn new(name: &str, watched: bool) -> Result<Self, String> {
 			let name = CString::new(name).map_err(|_| format!("{name:?} holds a NUL"))?;
-			#[cfg(not(all(any(unix, windows), target_pointer_width = "64")))]
-			let _ = record_usage;
 			let watch = watched.then(|| {
 				RefCell::new(Watching {
 					threaded: false,
 					checked: false,
 					last_started: None,
 					started: None,
-					#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
-					usage: record_usage.then(Default::default),
 					error: None,
 				})
 			});
 			Ok(Self {
 				name,
-				counters,
 				heap: None,
 				#[cfg(unix)]
 				setup: std::cell::Cell::new(None),
@@ -1055,10 +1002,6 @@ pub mod __private {
 			crate::measuring(true);
 			crate::valgrind::request(crate::valgrind::ZERO_STATS, 0);
 			crate::valgrind::request(crate::valgrind::START_INSTRUMENTATION, 0);
-			#[cfg(target_os = "linux")]
-			if let Some(counters) = &self.counters {
-				counters.start();
-			}
 			// Last, so nothing the meter does itself, such as listing the process's threads,
 			// counts as the call's.
 			#[cfg(unix)]
@@ -1083,10 +1026,6 @@ pub mod __private {
 			if let Some(heap) = &self.heap {
 				heap.stop();
 			}
-			#[cfg(target_os = "linux")]
-			if let Some(counters) = &self.counters {
-				counters.stop();
-			}
 			crate::valgrind::request(crate::valgrind::STOP_INSTRUMENTATION, 0);
 			crate::valgrind::request(crate::valgrind::DUMP_STATS_AT, self.name.as_ptr() as usize);
 			crate::measuring(false);
@@ -1097,26 +1036,11 @@ pub mod __private {
 			crate::recorded::close();
 		}
 
-		/// Watches an uncounted call (skipped by stratified sampling) for worker threads without
-		/// opening counters or scanning `/proc/self/task` unless a new thread was started.
-		#[inline(always)]
-		pub(crate) fn uncounted<R>(&self, f: impl FnOnce() -> R) -> R {
-			let Some(watch) = &self.watch else {
-				return measured(f);
-			};
-			let before = watch.borrow_mut().begin_uncounted();
-			let out = measured(f);
-			watch.borrow_mut().end_uncounted(before);
-			out
-		}
-
 		/// What the meter saw over every call, once they have run.
 		pub(crate) fn finish(self) -> Result<Watched, String> {
 			let Some(watch) = self.watch else {
 				return Ok(Watched {
 					threaded: None,
-					usage: None,
-					counted: None,
 					allocs: None,
 				});
 			};
@@ -1125,21 +1049,6 @@ pub mod __private {
 			if let Some(err) = watch.error {
 				return Err(err);
 			}
-			#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
-			let usage = watch.usage.map(|(_, used)| used.fields());
-			#[cfg(not(all(any(unix, windows), target_pointer_width = "64")))]
-			let usage = None;
-			// A threaded case's counters of the calling thread alone missed the other threads, so
-			// swole discards them, and a failed read of them must not cost the case its times;
-			// counters every thread inherited counted them.
-			#[cfg(target_os = "linux")]
-			let counted = self
-				.counters
-				.filter(|counters| counters.every_thread() || !watch.threaded)
-				.map(|counters| counters.read())
-				.transpose()?;
-			#[cfg(not(target_os = "linux"))]
-			let counted = self.counters.map(|counters| match counters {});
 			#[cfg(unix)]
 			let allocs = self
 				.heap
@@ -1152,8 +1061,6 @@ pub mod __private {
 			let allocs = self.heap.map(|heap| match heap {});
 			Ok(Watched {
 				threaded: Some(watch.threaded),
-				usage,
-				counted,
 				allocs,
 			})
 		}
@@ -1173,37 +1080,15 @@ pub mod __private {
 			now
 		}
 
-		/// Before a counted call: whether another thread is there already, and what was used so far.
+		/// Before a counted call: whether another thread is there already.
 		fn before(&mut self) {
 			self.started = self.check_threads();
-			#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
-			if let Some((start, _)) = &mut self.usage {
-				*start = crate::rusage::Usage::now();
-			}
 		}
 
-		/// After a counted call: what it used, and whether another thread is there, or was started and is gone.
+		/// After a counted call: whether another thread is there, or was started and is gone.
 		fn after(&mut self) {
-			#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
-			if let Some((start, used)) = &mut self.usage {
-				crate::rusage::Usage::now().add_since(*start, used);
-			}
 			if self.check_threads() != self.started {
 				self.threaded = true;
-			}
-		}
-
-		#[inline(always)]
-		fn begin_uncounted(&mut self) -> Option<u64> {
-			self.check_threads()
-		}
-
-		#[inline(always)]
-		fn end_uncounted(&mut self, before: Option<u64>) {
-			let now = crate::started();
-			if now != before {
-				self.threaded = true;
-				self.last_started = now;
 			}
 		}
 
@@ -1277,15 +1162,6 @@ pub mod __private {
 		nanos(elapsed)
 	}
 
-	/// Calls `f` as a measured call, whose [`crate::Counter`] adds count, outside any clock or count.
-	#[inline(always)]
-	fn measured<R>(f: impl FnOnce() -> R) -> R {
-		crate::recorded::open();
-		let out = f();
-		crate::recorded::close();
-		out
-	}
-
 	/// The nanoseconds in `elapsed`, as a sample reports them.
 	fn nanos(elapsed: Duration) -> u64 {
 		u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
@@ -1310,40 +1186,12 @@ pub mod __private {
 	}
 
 	impl<I, O, M: FnMut() -> I, F: FnMut(I) -> O> Sampler for Fresh<M, F> {
-		fn count(&mut self, meter: &Meter, iterations: u64) -> u64 {
-			// A count around each counted call, whatever the case's shape, so each carries the
-			// same fixed start and stop cost on every side of a comparison.
-			let mut pick = Pick::new(iterations);
-			let mut calls = 0;
-			if self.batched::<I, O>() {
-				// Clones prepared as `time` prepares them: all of them before the first call.
-				let inputs: Vec<I> = (0..iterations).map(|_| (self.make)()).collect();
-				for (i, input) in (0..).zip(inputs) {
-					if !pick.take(i) {
-						meter.uncounted(|| black_box((self.call)(input)));
-						continue;
-					}
-					meter.start();
-					black_box((self.call)(input));
-					meter.stop();
-					calls += 1;
-				}
-				return calls;
-			}
-			for i in 0..iterations {
-				let input = (self.make)();
-				if !pick.take(i) {
-					let output = meter.uncounted(|| black_box((self.call)(input)));
-					drop(output);
-					continue;
-				}
-				meter.start();
-				let output = black_box((self.call)(input));
-				meter.stop();
-				drop(output);
-				calls += 1;
-			}
-			calls
+		fn count(&mut self, meter: &Meter) {
+			let input = (self.make)();
+			meter.start();
+			let output = black_box((self.call)(input));
+			meter.stop();
+			drop(output);
 		}
 
 		fn window(&self) -> &'static str {
@@ -1402,29 +1250,17 @@ pub mod __private {
 	type Step<I> = Box<dyn FnMut(&mut I)>;
 
 	impl<I, O, F: FnMut(&mut I) -> O> Sampler for Kept<I, F> {
-		fn count(&mut self, meter: &Meter, iterations: u64) -> u64 {
-			// A count around each counted call, as `Fresh` counts.
-			let mut pick = Pick::new(iterations);
-			let mut calls = 0;
-			for i in 0..iterations {
-				if let Some(before) = &mut self.before {
-					before(&mut self.input);
-				}
-				let output = if pick.take(i) {
-					meter.start();
-					let output = black_box((self.call)(&mut self.input));
-					meter.stop();
-					calls += 1;
-					output
-				} else {
-					meter.uncounted(|| black_box((self.call)(&mut self.input)))
-				};
-				drop(output);
-				if let Some(after) = &mut self.after {
-					after(&mut self.input);
-				}
+		fn count(&mut self, meter: &Meter) {
+			if let Some(before) = &mut self.before {
+				before(&mut self.input);
 			}
-			calls
+			meter.start();
+			let output = black_box((self.call)(&mut self.input));
+			meter.stop();
+			drop(output);
+			if let Some(after) = &mut self.after {
+				after(&mut self.input);
+			}
 		}
 
 		fn window(&self) -> &'static str {
@@ -1482,13 +1318,11 @@ pub mod __private {
 	}
 
 	impl<I, M: FnMut() -> I, F: FnMut(I, Iterations) -> Duration> Sampler for FreshTimed<M, F> {
-		fn count(&mut self, meter: &Meter, iterations: u64) -> u64 {
-			// It runs its iterations itself, so one count covers them all.
+		fn count(&mut self, meter: &Meter) {
 			let input = (self.make)();
 			meter.start();
-			black_box((self.call)(input, Iterations(iterations)));
+			black_box((self.call)(input, Iterations(1)));
 			meter.stop();
-			iterations
 		}
 
 		fn time(&mut self, iterations: u64) -> u64 {
@@ -1513,12 +1347,10 @@ pub mod __private {
 	}
 
 	impl<I, F: FnMut(&mut I, Iterations) -> Duration> Sampler for KeptTimed<I, F> {
-		fn count(&mut self, meter: &Meter, iterations: u64) -> u64 {
-			// It runs its iterations itself, so one count covers them all.
+		fn count(&mut self, meter: &Meter) {
 			meter.start();
-			black_box((self.call)(&mut self.input, Iterations(iterations)));
+			black_box((self.call)(&mut self.input, Iterations(1)));
 			meter.stop();
-			iterations
 		}
 
 		fn time(&mut self, iterations: u64) -> u64 {
@@ -1703,18 +1535,22 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn runs_only_for_a_runner_of_its_own_release() {
-		assert!(same_release(Some(env!("CARGO_PKG_VERSION").into())).is_ok());
-		let other = same_release(Some("0.0.1".into())).unwrap_err();
-		assert!(other.contains("swole 0.0.1 runs it"), "{other}");
-		assert!(other.contains("\"=0.0.1\""), "{other}");
+	fn runs_only_for_a_runner_of_its_own_protocol() {
+		assert_eq!(PROTOCOL, 1);
+		assert!(same_protocol(Some("1".into())).is_ok());
+		let older = same_protocol(Some("0".into())).unwrap_err();
+		assert!(older.contains("speaks protocol 0"), "{older}");
 		assert!(
-			other.contains(&format!("--version {}", env!("CARGO_PKG_VERSION"))),
-			"{other}"
+			older.contains(&format!("--version {}", env!("CARGO_PKG_VERSION"))),
+			"{older}"
 		);
-		let old = same_release(None).unwrap_err();
+		let newer = same_protocol(Some("2".into())).unwrap_err();
+		assert!(newer.contains("speaks protocol 2"), "{newer}");
+		assert!(newer.contains("cargo update -p swole"), "{newer}");
+		let garbled = same_protocol(Some("one".into())).unwrap_err();
+		assert!(garbled.contains("speaks protocol one"), "{garbled}");
+		let old = same_protocol(None).unwrap_err();
 		assert!(old.contains("predates"), "{old}");
-		assert!(!old.contains("requirement"), "{old}");
 	}
 
 	fn nothing() -> Box<dyn Sampler> {
@@ -1821,7 +1657,7 @@ mod tests {
 
 	#[test]
 	fn a_name_with_a_nul_is_refused() {
-		assert!(Meter::new("a\0b", None, false, false).is_err());
+		assert!(Meter::new("a\0b", false).is_err());
 	}
 
 	#[test]
@@ -1861,7 +1697,7 @@ mod tests {
 		sampler.time(2);
 		assert_eq!(*log.borrow(), ["make", "call", "drop", "make", "call", "drop"]);
 		log.borrow_mut().clear();
-		sampler.count(&Meter::new("a", None, false, false).unwrap(), 1);
+		sampler.count(&Meter::new("a", false).unwrap());
 		assert_eq!(*log.borrow(), ["make", "call", "drop"]);
 
 		// With nothing to drop, setup still runs just before each call, since it may reset what
@@ -1884,39 +1720,6 @@ mod tests {
 			);
 			sampler.time(2);
 			assert_eq!(*log.borrow(), order);
-			// A count prepares them in the same order.
-			log.borrow_mut().clear();
-			sampler.count(&Meter::new("a", None, false, false).unwrap(), 2);
-			assert_eq!(*log.borrow(), order);
-		}
-	}
-
-	#[test]
-	fn a_count_over_iterations_runs_them_all_with_stratified_phase_free_picks() {
-		let _serial = serial();
-		let calls = Rc::new(RefCell::new(0u64));
-		let made = calls.clone();
-		let mut sampler = fresh(|| 1u64, move |n: u64| *made.borrow_mut() += n);
-		let meter = Meter::new("a", None, false, false).unwrap();
-		assert_eq!(sampler.count(&meter, 5), 5);
-		assert_eq!(*calls.borrow(), 5);
-		let kept_calls = Rc::new(RefCell::new(0u64));
-		let made = kept_calls.clone();
-		let mut sampler = kept(0u64, move |_: &mut u64| *made.borrow_mut() += 1, None, None);
-		assert_eq!(sampler.count(&meter, 1024), COUNTED_CALLS);
-		assert_eq!(*kept_calls.borrow(), 1024);
-
-		// Stratified jittered picks stay deterministic and avoid locking onto periodic phases.
-		let sample = |iterations: u64| -> Vec<u64> {
-			let mut pick = __private::Pick::new(iterations);
-			(0..iterations).filter(|&i| pick.take(i)).collect()
-		};
-		let picked = sample(1024);
-		assert_eq!(picked.len(), COUNTED_CALLS as usize);
-		assert_eq!(picked, sample(1024));
-		for period in [2u64, 4, 8, 16] {
-			let residues: std::collections::BTreeSet<u64> = picked.iter().map(|&i| i % period).collect();
-			assert!(residues.len() > 1, "period {period} locked to {residues:?}");
 		}
 	}
 
@@ -1939,11 +1742,8 @@ mod tests {
 		let each = ["before", "call", "drop", "after"];
 		assert_eq!(*log.borrow(), [each, each].concat());
 		log.borrow_mut().clear();
-		sampler.count(&Meter::new("a", None, false, false).unwrap(), 1);
+		sampler.count(&Meter::new("a", false).unwrap());
 		assert_eq!(*log.borrow(), each);
-		log.borrow_mut().clear();
-		sampler.count(&Meter::new("a", None, false, false).unwrap(), 2);
-		assert_eq!(*log.borrow(), [each, each].concat());
 
 		// Without steps, every output still drops before the next call, so a guard it holds never
 		// blocks the next.
@@ -2057,16 +1857,12 @@ mod tests {
 		recorded::forgive();
 		let mut sampler = kept(0u64, |_: &mut u64| TURNS.add(3), step(|_: &mut u64| {}), None);
 		recorded::reset();
-		sampler.count(&Meter::new("a", None, false, false).unwrap(), 1);
+		sampler.count(&Meter::new("a", false).unwrap());
 		assert!(recorded::values().contains(&("test_turns", 3)));
 		// A counter registered before, but added to by no call since, is no later benchmark's.
 		recorded::reset();
-		nothing().count(&Meter::new("b", None, false, false).unwrap(), 1);
+		nothing().count(&Meter::new("b", false).unwrap());
 		assert!(!recorded::values().iter().any(|(name, _)| *name == "test_turns"));
-		// Counted over every call, measured or not, as a count over iterations runs them.
-		recorded::reset();
-		sampler.count(&Meter::new("a", None, false, false).unwrap(), 100);
-		assert!(recorded::values().contains(&("test_turns", 300)));
 		recorded::check().unwrap();
 
 		// A sample's line holds its calls' total, before the sample's own.
@@ -2172,7 +1968,7 @@ mod tests {
 			None,
 			None,
 		);
-		sampler.count(&Meter::new("a", None, false, false).unwrap(), 1);
+		sampler.count(&Meter::new("a", false).unwrap());
 		recorded::check().unwrap();
 		go.send(()).unwrap();
 		worker.borrow_mut().take().unwrap().join().unwrap();
@@ -2202,7 +1998,7 @@ mod tests {
 				SECOND.add(1);
 			},
 		);
-		sampler.count(&Meter::new("a", None, false, false).unwrap(), 1);
+		sampler.count(&Meter::new("a", false).unwrap());
 		assert_eq!(
 			recorded::check().unwrap_err(),
 			"two swole::Counters are named test_twice"

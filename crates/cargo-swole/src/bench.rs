@@ -1,8 +1,8 @@
 //! Times of the working tree's benchmarks, each alone or paired with a base commit's when their
 //! timers match: a sample of one beside a sample of the other, in an order drawn anew for each
 //! pair, so host load that drifts or recurs biases neither side. Load still widens the change's interval.
-//! Beside each time, what the process used over its samples, and every perf counter the host
-//! lets swole open, a call's share of each, counted in processes of their own.
+//! Beside each time, what the process used over its samples, and the basic perf counters the
+//! host lets swole open, a call's share of each, counted in processes of their own.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -97,7 +97,7 @@ pub(crate) const INSPECTED: u64 = 20_000;
 pub(crate) const INSPECT_WALL: Duration = Duration::from_secs(10);
 
 /// Times the working tree's benchmarks, or with `base` each beside the base's, with what each
-/// used and every counter the host allows, prints them, and writes them to `--out` and `--report`
+/// used and the basic counters the host allows, prints them, and writes them to `--out` and `--report`
 /// when given.
 pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	// Probed before anything builds, so the run says first what it can measure.
@@ -117,8 +117,6 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 		LAUNCH,
 	)?;
 	let perf = native.host.perf.as_ref().ok();
-	// Whether the counters count the kernel too, when there are counters, for the note on threads.
-	let kernel = perf.map(|perf| perf.kernel);
 	// Both timed and counting passes run under the preload built to count threads alone when perf
 	// is available, which detects even short-lived workers spawned and joined inside a timed sample
 	// or counter pass while keeping the host's clock and randomness untouched.
@@ -460,7 +458,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 					all.extend(measures.iter().cloned());
 					measures.extend(throughput.measures(&all));
 				}
-				let derived = crate::diagnose::derive(&measures, true);
+				let derived = crate::diagnose::derive(&measures);
 				measures.extend(derived);
 				crate::recorded::distinct(&name, &measures)?;
 				if !measures.is_empty() {
@@ -530,19 +528,11 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let environment_changed = base_host != head_host;
 	let (rendered, order) = table(&times, paired, &details, environment_changed);
 	print!("{rendered}");
-	if let Some(kernel) = kernel.filter(|_| !every.is_empty()) {
+	if !every.is_empty() {
 		let names: Vec<&str> = every.iter().map(String::as_str).collect();
-		// The kernel's work to start and stop counting stays in an inherited count, which no
-		// read in user space keeps out, and a floor would take other threads' work with it.
-		let kernel = if kernel {
-			" Each :k count of theirs also holds the kernel's own work to start and stop counting, some 10,000 to \
-			 20,000 instructions a call, and more with each thread alive."
-		} else {
-			""
-		};
 		println!(
 			"\nOther threads ran beside {}, so bench counted every thread with counters each inherits, each counter the median of \
-			 {SAMPLES} counts, with their least and most ({}), which the scheduler moves.{kernel}",
+			 {SAMPLES} counts, with their least and most ({}), which the scheduler moves.",
 			names.join(", "),
 			metrics::SAMPLED
 		);
@@ -557,7 +547,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	let findings = if paired {
 		BTreeMap::new()
 	} else {
-		findings(&times, head_details, &every)
+		findings(&times, head_details)
 	};
 	print!("{}", crate::diagnose::table(&findings, options.all_details));
 	let sha = checkout.as_ref().map(|checkout| checkout.sha.as_str());
@@ -609,8 +599,7 @@ fn narrow(
 /// What the process used over `samples`, each a call's share of its sample's, user and system
 /// time sampled within the least and most one sample used, since the tick splits a sample's CPU
 /// time between them, a sample charged none of one included, so a short run's side overlaps the
-/// ones it reads the same as and a clock estimated over user time is left out where that spans
-/// zero, the kernel's share of it, and how busy it kept the CPUs, when its harness says what it
+/// ones it reads the same as, the kernel's share of it, and how busy it kept the CPUs, when its harness says what it
 /// used, and says over how long.
 fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Option<Vec<Measure>> {
 	let mut total = perf::Usage::default();
@@ -633,8 +622,7 @@ fn usage<'a>(samples: impl Iterator<Item = &'a Sample>, iterations: u64) -> Opti
 			cycles = (cycles.0.min(c), cycles.1.max(c));
 		}
 		count += 1;
-		// Ticks are whole, so a sample charged none used less than one, a reading the range keeps;
-		// a ratio over it leaves itself out where the range reaches zero.
+		// Ticks are whole, so a sample charged none used less than one, a reading the range keeps.
 		user = (user.0.min(used.user_ns), user.1.max(used.user_ns));
 		system = (system.0.min(used.system_ns), system.1.max(used.system_ns));
 		pairs.push((used.user_ns, used.system_ns));
@@ -710,31 +698,26 @@ struct Counting<'a> {
 	threaded: bool,
 }
 
-/// Counts `job`'s benchmark with each of `perf`'s passes as `how` says, its output under `dir`:
-/// with counters every thread inherits when its samples saw another thread run, or once a pass of
-/// the calling thread's counters sees one, whose work they miss. Counted by every thread, what the
-/// scheduler runs beside a call moves the count, so each pass counts [`SAMPLES`] times.
+/// Counts `job`'s benchmark with `perf`'s counters as `how` says, its output under `dir`: with
+/// counters every thread inherits when its samples saw another thread run, or once a count of the
+/// calling thread's counters sees one, whose work they miss. Counted by every thread, what the
+/// scheduler runs beside a call moves the count, so it counts [`SAMPLES`] times.
 fn count(job: &Job, perf: &perf::Perf, how: Counting, dir: &Path) -> Result<(Counted, Option<String>), String> {
-	if !how.threaded {
-		match passes(job, &perf.passes, how, dir, false)? {
-			Passes::Measures(measures, libc) => {
-				let every_thread = false;
-				return Ok((Counted { measures, every_thread }, libc));
-			}
-			Passes::Threaded => {}
-		}
+	if !how.threaded
+		&& let Some((values, libc)) = counted(job, &perf.events, how, &dir.join("count"), false)?
+	{
+		let measures = perf::measures(&perf.events, &values, how.iterations);
+		let every_thread = false;
+		return Ok((Counted { measures, every_thread }, libc));
 	}
 	let mut rounds = Vec::new();
 	let mut libcs: Vec<(String, Option<String>)> = Vec::new();
 	for round in 1..=SAMPLES {
 		let label = format!("{} (every thread, count {round})", job.label);
-		match passes(job, &perf.passes, how, &dir.join(format!("threads-{round}")), true)? {
-			Passes::Measures(measures, libc) => {
-				rounds.push(measures);
-				libcs.push((label, libc));
-			}
-			Passes::Threaded => unreachable!("counters every thread inherits count a threaded call"),
-		}
+		let (values, libc) = counted(job, &perf.events, how, &dir.join(format!("threads-{round}")), true)?
+			.expect("counters every thread inherits count a threaded call");
+		rounds.push(perf::measures(&perf.events, &values, how.iterations));
+		libcs.push((label, libc));
 	}
 	let libc = crate::fingerprint::require_single_libc(
 		libcs.iter().map(|(label, libc)| (label.as_str(), libc.as_deref())),
@@ -975,17 +958,19 @@ fn profiled_nothing(label: &str, dir: &Path) -> String {
 	)
 }
 
-/// What one round of passes, with extra samples for top-down counters, found.
-enum Passes {
-	/// Each counter's share of a call, and the benchmark's libc.
-	Measures(Vec<Measure>, Option<String>),
-	/// Another thread ran beside a call, whose work counters of the calling thread miss.
-	Threaded,
-}
+/// What one count read: each counter's value, and the benchmark's libc.
+type Count = (Vec<u64>, Option<String>);
 
-/// Counts each pass in its own process under `dir`. A single-threaded count repeats only the
-/// passes needed for the top-down spread. The caller repeats inherited counts as whole rounds.
-fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_thread: bool) -> Result<Passes, String> {
+/// Counts `job`'s benchmark once with `events`, in a process of its own under `dir`: each counter's
+/// value over the harness's counted sample of `how`'s iterations, and the benchmark's libc, or
+/// none when another thread ran beside counters of the calling thread alone, which miss its work.
+fn counted(
+	job: &Job,
+	events: &[perf::Event],
+	how: Counting,
+	dir: &Path,
+	every_thread: bool,
+) -> Result<Option<Count>, String> {
 	let Counting {
 		cpus,
 		preload,
@@ -993,107 +978,73 @@ fn passes(job: &Job, plan: &[perf::Pass], how: Counting, dir: &Path, every_threa
 		throughput,
 		..
 	} = how;
-	let mut values: Vec<Vec<_>> = Vec::with_capacity(plan.len());
-	let mut libcs: Vec<(String, Option<String>)> = Vec::new();
-	let passes = plan.iter().enumerate().flat_map(|(i, pass)| {
-		let samples = if !every_thread && pass.has_topdown() {
-			SAMPLES
-		} else {
-			1
-		};
-		(0..samples).map(move |round| (i, pass, round))
-	});
-	for (i, pass, round) in passes {
-		let dir = dir.join(format!("pass-{}", i + 1));
-		let dir = if round == 0 {
-			values.push(Vec::new());
-			dir
-		} else {
-			dir.join(format!("sample-{}", round + 1))
-		};
-		std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-		let file = |name: &str| {
-			std::fs::File::create(dir.join(name))
-				.map_err(|e| format!("cannot create {}: {e}", dir.join(name).display()))
-		};
-		let mut command = job.command();
-		perf::launch(&mut command, cpus, pass, every_thread);
-		command.env(perf::ITERATIONS, iterations.to_string());
-		// Bench keeps ASLR and unpadded stacks; preload threads.so without 1 MiB padding.
-		let env = match preload {
-			Some(preload) => crate::environment(&command, preload, &job.label, false)?,
-			None => crate::launched(&command),
-		};
-		command
-			.env_clear()
-			.envs(env)
-			.stdin(Stdio::null())
-			.stdout(file("stdout")?)
-			.stderr(file("stderr")?);
-		let status = command.status().map_err(|e| format!("cannot run {}: {e}", job.label))?;
-		if !status.success() {
-			return Err(format!(
-				"{} failed counting ({status}){}; its output is in {}",
-				job.label,
-				crate::reason(&dir.join("stderr")),
-				dir.display()
-			));
-		}
-		let path = dir.join("stdout");
-		let text = crate::printed(&path)?;
-		let declared = metrics::Throughput::declared(&text).map_err(|err| format!("{}: {err}", job.label))?;
-		let declared = job.expect.as_ref().and_then(|name| declared.get(name).copied());
-		if declared != throughput {
-			return Err(format!(
-				"{} declared another throughput (or none) counting than timing; its output is in {}",
-				job.label,
-				dir.display()
-			));
-		}
-		let readings = perf::readings(&text, pass.len()).map_err(|err| format!("{}: {err}", job.label))?;
-		match readings.as_slice() {
-			[] => {
-				return Err(format!(
-					"{} printed no count; its output is in {}",
-					job.label,
-					dir.display()
-				));
-			}
-			[reading] => {
-				let verified = reading
-					.libc
-					.as_deref()
-					.map(crate::fingerprint::validate_libc_record)
-					.transpose()?;
-				libcs.push((job.label.clone(), verified));
-				if reading.threaded && !every_thread {
-					return Ok(Passes::Threaded);
-				}
-				// Over the calls the harness counted, stratified over the sample's iterations.
-				let calls = reading.calls.ok_or_else(|| {
-					format!(
-						"{} counted over {iterations} iterations but never said how many calls; its output is in {}",
-						job.label,
-						dir.display()
-					)
-				})?;
-				values[i].push((reading.values.clone(), calls));
-			}
-			_ => {
-				return Err(format!(
-					"{} counted more than one benchmark; its output is in {}",
-					job.label,
-					dir.display()
-				));
-			}
-		}
+	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+	let file = |name: &str| {
+		std::fs::File::create(dir.join(name)).map_err(|e| format!("cannot create {}: {e}", dir.join(name).display()))
+	};
+	let mut command = job.command();
+	perf::launch(&mut command, cpus, events, every_thread);
+	command.env(perf::ITERATIONS, iterations.to_string());
+	// Bench keeps ASLR and unpadded stacks; preload threads.so without 1 MiB padding.
+	let env = match preload {
+		Some(preload) => crate::environment(&command, preload, &job.label, false)?,
+		None => crate::launched(&command),
+	};
+	command
+		.env_clear()
+		.envs(env)
+		.stdin(Stdio::null())
+		.stdout(file("stdout")?)
+		.stderr(file("stderr")?);
+	let status = command.status().map_err(|e| format!("cannot run {}: {e}", job.label))?;
+	if !status.success() {
+		return Err(format!(
+			"{} failed counting ({status}){}; its output is in {}",
+			job.label,
+			crate::reason(&dir.join("stderr")),
+			dir.display()
+		));
 	}
-	let libc = crate::fingerprint::require_single_libc(
-		libcs.iter().map(|(label, libc)| (label.as_str(), libc.as_deref())),
-		cfg!(target_os = "linux"),
-	)?;
-	let measures = perf::sampled_measures(plan, &values).map_err(|err| format!("{}: {err}", job.label))?;
-	Ok(Passes::Measures(measures, libc))
+	let path = dir.join("stdout");
+	let text = crate::printed(&path)?;
+	let declared = metrics::Throughput::declared(&text).map_err(|err| format!("{}: {err}", job.label))?;
+	let declared = job.expect.as_ref().and_then(|name| declared.get(name).copied());
+	if declared != throughput {
+		return Err(format!(
+			"{} declared another throughput (or none) counting than timing; its output is in {}",
+			job.label,
+			dir.display()
+		));
+	}
+	let readings = perf::readings(&text, events.len()).map_err(|err| format!("{}: {err}", job.label))?;
+	let reading = match readings.as_slice() {
+		[] => {
+			return Err(format!(
+				"{} printed no count; its output is in {}",
+				job.label,
+				dir.display()
+			));
+		}
+		[reading] => reading,
+		_ => {
+			return Err(format!(
+				"{} counted more than one benchmark; its output is in {}",
+				job.label,
+				dir.display()
+			));
+		}
+	};
+	let libc = reading
+		.libc
+		.as_deref()
+		.map(crate::fingerprint::validate_libc_record)
+		.transpose()?;
+	if reading.threaded && !every_thread {
+		return Ok(None);
+	}
+	let libc =
+		crate::fingerprint::require_single_libc([(job.label.as_str(), libc.as_deref())], cfg!(target_os = "linux"))?;
+	Ok(Some((reading.values.clone(), libc)))
 }
 
 /// Jobs by the [`cargo::key`] of the benchmark each runs, which [`cargo::jobs`] keeps unique. The
@@ -1767,8 +1718,6 @@ struct BenchProfiles<'a> {
 fn findings(
 	times: &BTreeMap<String, Times>,
 	details: &BTreeMap<String, Vec<Measure>>,
-	// The benchmarks counted with counters every thread inherits.
-	inherited: &std::collections::BTreeSet<String>,
 ) -> BTreeMap<String, Vec<crate::diagnose::Finding>> {
 	times
 		.keys()
@@ -1777,7 +1726,6 @@ fn findings(
 				measures: details.get(name).map_or(&[], Vec::as_slice),
 				hot_code: None,
 				cold: false,
-				inherited: inherited.contains(name),
 			};
 			(name.clone(), crate::diagnose::findings(&single))
 		})
@@ -2186,13 +2134,9 @@ mod tests {
 			threaded: false,
 		};
 		// The fake harness needs no PMU descriptors to print its declaration.
-		let plan = [perf::Pass {
-			groups: vec![],
-			read: false,
-		}];
 		for script in [":", "echo 'swole throughput bytes 9 fixture'"] {
 			let job = crate::tests::harness_job(crate::shell(script, &dir));
-			let err = passes(&job, &plan, how, &dir, false).err().unwrap();
+			let err = counted(&job, &[], how, &dir, false).err().unwrap();
 			assert!(
 				err.contains("fixture declared another throughput (or none) counting than timing"),
 				"{err}"
@@ -2251,7 +2195,6 @@ mod tests {
 			owned: Default::default(),
 			scratch: Default::default(),
 			rustflags: Default::default(),
-			valgrind_only: false,
 		};
 		let mut process = Process::spawn(&job, None, None, &dir).unwrap();
 		assert_eq!(process.sample(7).unwrap().nanos, 7);
@@ -2844,14 +2787,14 @@ mod tests {
 			),
 		]);
 		sorted.extend(times.keys().map(|name| (name.clone(), Times::Head(wall(1.0)))).take(1));
-		let mpki = |value: f64| vec![Measure::new("LLC MPKI:u", value, "MPKI")];
+		let mpki = |value: f64| vec![Measure::new("cache MPKI:u", value, "MPKI")];
 		details[0].insert("slow".to_owned(), mpki(1.0));
 		details[1].insert("slow".to_owned(), mpki(3.0));
 		let (rendered, order) = table(&sorted, true, &details, false);
 		assert_eq!(
 			rendered,
 			"| benchmark | base | head | change | 95% interval | likely cause |\n|---|---:|---:|---:|---:|---|\n\
-			 | slow | 10.00 ns | 12.00 ns | +20.00% | +8.00% to +32.00% | memory-bound (LLC MPKI:u 1.000 → 3.000) |\n\
+			 | slow | 10.00 ns | 12.00 ns | +20.00% | +8.00% to +32.00% | memory-bound (cache MPKI:u 1.000 → 3.000) |\n\
 			 | a | - | 1.000 ns | added |  |  |\n\
 			 | unlike | 10.00 ns | 1.000 µs | timer changed |  |  |\n\
 			 | held | 10.00 ns | 10.10 ns | +1.00% (inconclusive) | -9.10% to +11.10% |  |\n\

@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use crate::common;
-use common::scratch;
+use common::{THREADED, scratch};
 
 use serde_json::Value;
 
@@ -98,10 +98,6 @@ fn fixture(args: &[&std::ffi::OsStr]) -> Output {
 		.output()
 		.unwrap()
 }
-
-/// The fixture's benchmarks that run another thread, which counters every thread inherits count,
-/// sampled, rather than ones read in user space.
-const THREADED: [&str; 3] = ["handed", "spawned[100000]", "spawned[10000]"];
 
 #[test]
 fn times_each_harness_benchmark() {
@@ -226,7 +222,7 @@ fn times_each_harness_benchmark() {
 		.iter()
 		.map(|check| check["name"].as_str().unwrap())
 		.collect();
-	assert_eq!(names, ["bench_counters", "perf_kernel"], "{capabilities}");
+	assert_eq!(names, ["bench_counters"], "{capabilities}");
 	let stderr = String::from_utf8_lossy(&out.stderr);
 	// A hint only for what the host could grant.
 	let grantable = capabilities["checks"]
@@ -274,7 +270,13 @@ fn times_each_harness_benchmark() {
 		.iter()
 		.map(|line| line.as_str().unwrap())
 		.collect();
-	if host.iter().any(|line| line.starts_with("perf: tier")) {
+	// The events the host counts, as the probe lists them.
+	let counted: Vec<&str> = host
+		.iter()
+		.find_map(|line| line.strip_prefix("perf: "))
+		.filter(|events| !events.starts_with("none"))
+		.map_or(Vec::new(), |events| events.split(' ').collect());
+	if !counted.is_empty() {
 		// A benchmark beside which another thread ran counts every thread, the other's spins among
 		// them, each counter the median of several counts with their least and most, and the note
 		// under the table names it.
@@ -307,82 +309,17 @@ fn times_each_harness_benchmark() {
 			"{unstable} {instructions}"
 		);
 		assert!(head("alone")["IPC:u"]["value"].as_f64().unwrap() > 0.0);
-		// What derives from the counters: misses a thousand instructions, the clock against its
-		// reference where the PMU counts one, else an estimate from user time, and the top-down
-		// breakdown's first level, which divides every slot, where the PMU breaks it down.
+		// What derives from the counters: misses a thousand instructions where the PMU counts them.
 		let alone = head("alone");
-		// Whether one pass, one group, counts every one of `events`.
-		let pass = |events: &[&str]| {
-			host.iter().any(|line| {
-				line.strip_prefix("pass ")
-					.and_then(|line| line.split_once(": "))
-					.is_some_and(|(_, names)| events.iter().all(|event| names.split(' ').any(|name| name == *event)))
-			})
-		};
-		if pass(&["branch-misses:u"]) {
+		if counted.contains(&"branch-misses:u") {
 			assert_eq!(alone["branch MPKI:u"]["unit"], "MPKI", "{alone}");
-		}
-		if pass(&["branch-misses:u"]) && pass(&["branches:u"]) {
 			assert!(
 				alone["branch miss rate:u"]["value"].as_f64().unwrap() < 100.0,
 				"{alone}"
 			);
 		}
-		if pass(&["cycles:u", "ref-cycles:u"]) {
-			let clock = alone["cycles/ref-cycles:u"]["value"].as_f64().unwrap();
-			assert!((0.1..10.0).contains(&clock), "{alone}");
-			assert!(alone.get("estimated clock:u").is_none(), "{alone}");
-		} else if pass(&["cycles:u"]) {
-			// User time is counted in scheduler ticks, so on a loaded host a sample can see none,
-			// and a clock over a user time that may be zero is unbounded, so none is estimated.
-			let user = &alone["user time"];
-			if user.get("lower").unwrap_or(&user["value"]).as_f64().unwrap() > 0.0 {
-				assert_eq!(alone["estimated clock:u"]["unit"], "GHz", "{alone}");
-			} else {
-				assert!(alone.get("estimated clock:u").is_none(), "{alone}");
-			}
-		}
-		if pass(&["slots:u"]) || pass(&["topdown-retiring:u"]) {
-			// A long call makes the breakdown's window edges a small part of what it measures.
-			let long = head("unstable[8000]");
-			let raw = if pass(&["slots:u"]) {
-				"slots:u"
-			} else {
-				"topdown-retiring:u"
-			};
-			assert!(long.get(raw).is_some(), "{long}");
-			let first = [
-				"retiring",
-				"bad speculation",
-				"frontend bound",
-				"backend bound",
-				"SMT contention",
-			];
-			let total: f64 = first
-				.iter()
-				.filter_map(|share| long[format!("topdown {share}")]["value"].as_f64())
-				.sum();
-			// The SMT sibling's share, which a PMU a counter short leaves out, is all that may be
-			// missing, and with it as much as the sibling took.
-			assert!(
-				first[..4]
-					.iter()
-					.all(|share| long.get(format!("topdown {share}")).is_some()),
-				"{long}"
-			);
-			// AMD's sibling share, which no pass counts on a PMU a counter short.
-			let smt = "de_no_dispatch_per_slot.smt_contention:u";
-			let amd = host.iter().any(|line| line.contains("de_no_dispatch_per_slot"));
-			let least = if amd && !pass(&[smt]) { 0.0 } else { 90.0 };
-			assert!((least..=100.5).contains(&total), "{total}: {long}");
-			for name in std::iter::once(raw.to_owned()).chain(first.map(|share| format!("topdown {share}"))) {
-				if let Some(measure) = long.get(name) {
-					let value = measure["value"].as_f64().unwrap();
-					let lower = measure["lower"].as_f64().unwrap();
-					let upper = measure["upper"].as_f64().unwrap();
-					assert!(lower <= value && value <= upper, "{measure}");
-				}
-			}
+		if counted.contains(&"cache-misses:u") {
+			assert_eq!(alone["cache MPKI:u"]["unit"], "MPKI", "{alone}");
 		}
 		// And each counter per byte, cycles among them where the host counts them.
 		let sized = head("sized[2000]");
@@ -393,20 +330,16 @@ fn times_each_harness_benchmark() {
 			let per_byte = sized["cycles:u/byte"]["value"].as_f64().unwrap();
 			assert!((per_byte * 2000.0 / cycles - 1.0).abs() < 1e-3, "{sized}");
 		}
-		// A drop to run after each call changes nothing counted: each count, of each side,
-		// starts and stops around every call alike.
+		// A drop to run after each call has the counters start and stop around each call, as its
+		// clock does, which adds the few dozen user-space instructions either side of the system
+		// calls that do, some 24 a call; the kernel's own work in them, user space alone never counts.
 		let alone = head("alone")["instructions:u"]["value"].as_f64().unwrap();
 		let dropped = head("dropped")["instructions:u"]["value"].as_f64().unwrap();
-		assert!((dropped - alone).abs() < 16.0, "{dropped} {alone}");
-		// The counters are read in user space, so a count holds none of the kernel's work to
-		// start and stop them, some 18,000 instructions a call: only interrupts', a few a call.
-		// A benchmark that times itself counts as one called each time does, but for the
-		// reads' own fixed few dozen instructions a call.
-		if let Some(kernel) = head("alone")["instructions:k"]["value"].as_f64() {
-			assert!(kernel < 1000.0, "{kernel}");
-			let timed = head("timed")["instructions:u"]["value"].as_f64().unwrap();
-			assert!((alone - timed).abs() < 300.0, "{alone} {timed}");
-		}
+		assert!((0.0..64.0).contains(&(dropped - alone)), "{dropped} {alone}");
+		// A benchmark that times itself counts as one called each time does, but for its own
+		// clock's reads, spread over its iterations.
+		let timed = head("timed")["instructions:u"]["value"].as_f64().unwrap();
+		assert!((alone - timed).abs() < 300.0, "{alone} {timed}");
 	} else {
 		assert!(head("alone").get("instructions:u").is_none());
 	}

@@ -27,15 +27,16 @@ const NAMES: [(&str, Fn); 7] = [
 	("memalign", Fn::AlignedAlloc),
 ];
 
-struct Pending {
+/// An allocator call in flight, which one guest thread made.
+pub struct Pending {
 	ret: u64,
-	rsp: u64,
+	pub rsp: u64,
 	f: Fn,
 	size: u64,
 	/// realloc's old pointer, or posix_memalign's out pointer.
 	arg: u64,
-	/// The functions on the call's stack, the allocating one first, when counted.
-	stack: Option<Vec<u32>>,
+	/// Measurement generation at entry and the allocating function's stack.
+	stack: Option<(u64, Vec<u32>)>,
 }
 
 /// Allocation measurements for a closed benchmark window.
@@ -52,7 +53,8 @@ pub struct Counts {
 pub struct Heap {
 	/// The allocator's entry points, once the guest maps its libc.
 	pub hooks: HashMap<u64, Fn>,
-	pending: Option<Pending>,
+	/// The running guest thread's call in flight.
+	pub pending: Option<Pending>,
 	live_map: HashMap<u64, (u64, Option<u64>)>,
 	generation: u64,
 	total: i64,
@@ -101,26 +103,26 @@ impl Heap {
 		if ptr == 0 {
 			return;
 		}
-		let generation = self.measuring.then_some(self.generation);
+		let generation = stack.as_ref().map(|_| self.generation);
 		assert!(
 			self.live_map.insert(ptr, (size, generation)).is_none(),
 			"allocator returned an already live block"
 		);
 		self.total += size as i64;
-		if self.measuring {
+		if let Some(stack) = stack {
 			self.counts.allocs += 1;
 			self.counts.bytes += size;
 			self.counts.retained += size as i64;
 			self.live += size;
 			self.counts.peak = self.counts.peak.max(self.live);
-			*self.stacks.entry(stack.expect("a counted call's stack")).or_default() += 1;
+			*self.stacks.entry(stack).or_default() += 1;
 		}
 	}
 
-	fn free(&mut self, ptr: u64) {
+	fn free(&mut self, ptr: u64, charge: bool) {
 		if let Some((size, generation)) = self.live_map.remove(&ptr) {
 			self.total -= size as i64;
-			if self.measuring {
+			if charge {
 				self.counts.retained -= size as i64;
 				if generation == Some(self.generation) {
 					self.live -= size;
@@ -139,7 +141,7 @@ impl Heap {
 		}
 		let (rdi, rsi, rdx, rsp) = (gpr[7], gpr[6], gpr[2], gpr[4]);
 		if f == Fn::Free {
-			self.free(rdi);
+			self.free(rdi, self.measuring);
 			return None;
 		}
 		// SAFETY: a call just pushed its return address at rsp.
@@ -158,7 +160,7 @@ impl Heap {
 			f,
 			size,
 			arg,
-			stack,
+			stack: stack.map(|stack| (self.generation, stack)),
 		});
 		Some(ret)
 	}
@@ -173,22 +175,28 @@ impl Heap {
 			return;
 		}
 		let p = self.pending.take().expect("matched pending allocation");
+		// A peer can change windows while the allocator is parked. Keep the live
+		// map current but charge neither side of a realloc from another window.
+		let stack = p
+			.stack
+			.filter(|(generation, _)| self.measuring && *generation == self.generation)
+			.map(|(_, stack)| stack);
 		let rax = gpr[0];
 		match p.f {
 			Fn::Realloc => {
 				if p.arg != 0 && (rax != 0 || p.size == 0) {
-					self.free(p.arg);
+					self.free(p.arg, stack.is_some());
 				}
-				self.alloc(rax, p.size, p.stack);
+				self.alloc(rax, p.size, stack);
 			}
 			Fn::PosixMemalign => {
 				if rax == 0 {
 					// SAFETY: posix_memalign succeeded and wrote its out pointer.
 					let ptr = unsafe { *(p.arg as *const u64) };
-					self.alloc(ptr, p.size, p.stack);
+					self.alloc(ptr, p.size, stack);
 				}
 			}
-			_ => self.alloc(rax, p.size, p.stack),
+			_ => self.alloc(rax, p.size, stack),
 		}
 	}
 

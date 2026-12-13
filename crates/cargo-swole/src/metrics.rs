@@ -658,7 +658,7 @@ fn signed(value: f64) -> String {
 /// A measure's value as a table shows it, in its unit.
 pub fn shown(value: f64, unit: &str) -> String {
 	// A ratio reads alike whole or not.
-	let ratio = matches!(unit, "ratio" | "MPKI" | "CPUs" | "GHz" | "instructions/cycle");
+	let ratio = matches!(unit, "ratio" | "MPKI" | "CPUs" | "instructions/cycle");
 	let number = if ratio && value.abs() < 100.0 {
 		format!("{value:.3}")
 	} else if value.fract() == 0.0 {
@@ -672,7 +672,7 @@ pub fn shown(value: f64, unit: &str) -> String {
 		format!("{value:.3}")
 	};
 	match unit {
-		// A measure whose name says what it counts, such as `LLC MPKI:u`.
+		// A measure whose name says what it counts, such as `cache MPKI:u`.
 		"events" | "instructions" | "cycles" | "instructions/cycle" | "ratio" | "MPKI" | "count" => number,
 		"%" => format!("{value:.2}%"),
 		"bytes/s" => rate(value, 1024.0, &["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"]),
@@ -953,7 +953,6 @@ mod tests {
 			spread: Default::default(),
 			threaded: Default::default(),
 			self_timed: Default::default(),
-			reused: Default::default(),
 			details: names
 				.iter()
 				.map(|(name, ir)| ((*name).to_owned(), details(*ir)))
@@ -967,6 +966,67 @@ mod tests {
 			files: Default::default(),
 			skipped: Default::default(),
 		}
+	}
+
+	#[test]
+	fn standalone_prints_the_costliest_alone() {
+		let names: Vec<String> = (0..=crate::TRIAGED + 1).map(|n| format!("bench{n:03}")).collect();
+		let suite = || {
+			let mut counts = counts(&names.iter().map(|name| (name.as_str(), 100)).collect::<Vec<_>>());
+			// The cheapest two, and one threaded, whose caveat goes with it.
+			counts.counts.insert("bench000".to_owned(), 1);
+			counts.details.insert(
+				"bench000".to_owned(),
+				vec![Measure::new(crate::callgrind::ESTIMATED, 3.0, "cycles")],
+			);
+			counts.counts.insert("bench001".to_owned(), 2);
+			counts.details.insert(
+				"bench001".to_owned(),
+				vec![Measure::new(crate::callgrind::ESTIMATED, 6.0, "cycles")],
+			);
+			counts.threaded.insert("bench001".to_owned());
+			counts
+		};
+		let out = crate::standalone(suite(), false);
+		let rows = |out: &str| names.iter().filter(|name| out.contains(&format!("  {name}\n"))).count();
+		assert_eq!(rows(&out), crate::TRIAGED, "{out}");
+		assert!(!out.contains("bench000") && !out.contains("bench001"), "{out}");
+		assert!(
+			out.contains(&format!(
+				"\n2 more benchmarks, ranked below these {} by estimated cycles, are left out of every table here: \
+				 --all-details prints them, and --report writes them.\n",
+				crate::TRIAGED
+			)),
+			"{out}"
+		);
+		let all = crate::standalone(suite(), true);
+		assert_eq!(rows(&all), names.len(), "{all}");
+		assert!(
+			all.contains("Other threads ran beside bench001") && !all.contains("more benchmark"),
+			"{all}"
+		);
+	}
+
+	#[test]
+	fn costliest_keeps_the_most_estimated_cycles() {
+		let mut counts = counts(&[("a", 10), ("b", 40), ("c", 20), ("d", 30), ("e", 30)]);
+		// Fewer instructions but more cycles: cycles rank, not instructions.
+		counts.details.insert(
+			"a".to_owned(),
+			vec![Measure::new(crate::callgrind::ESTIMATED, 1000.0, "cycles")],
+		);
+		// Cycles tie with d's: more instructions first.
+		counts.counts.insert("e".to_owned(), 31);
+		counts.spread.insert("c".to_owned(), (19, 21));
+		counts.threaded.insert("c".to_owned());
+		counts.self_timed.insert("b".to_owned());
+		assert_eq!(counts.costliest(3), 2);
+		assert_eq!(counts.counts.keys().collect::<Vec<_>>(), ["a", "b", "e"]);
+		assert_eq!(counts.details.keys().collect::<Vec<_>>(), ["a", "b", "e"]);
+		// A left-out benchmark's caveats go with it.
+		assert!(counts.spread.is_empty() && counts.threaded.is_empty());
+		assert_eq!(counts.self_timed.iter().collect::<Vec<_>>(), ["b"]);
+		assert_eq!(counts.costliest(3), 0);
 	}
 
 	/// Every row of each of `names`, in their order.
@@ -984,7 +1044,7 @@ mod tests {
 			vec![
 				Measure::new("cycles:u", cycles, "events"),
 				Measure::new("user time", 1.5, "ns"),
-				Measure::new("topdown retiring", percent, "%"),
+				Measure::new("kernel time share", percent, "%"),
 			]
 		};
 		let names: Vec<String> = (0..12).map(|i| format!("b{i:02}")).collect();
@@ -1011,7 +1071,7 @@ mod tests {
 				&Pick::new(order("b07"), false, true)
 			),
 			"\n| benchmark | measure | base | head | change |\n|---|---|---:|---:|---:|\n\
-			 | b07 | cycles:u | 100 | 150 | +50.00% |\n| b07 | topdown retiring | 40.00% | 42.50% | +2.50 pp |\n\
+			 | b07 | cycles:u | 100 | 150 | +50.00% |\n| b07 | kernel time share | 40.00% | 42.50% | +2.50 pp |\n\
 			 \nThe other measures of 11 benchmarks whose headline held, and 1 measure that held, are left out: \
 			 --all-details prints them, and --report writes them.\n"
 		);
@@ -1032,7 +1092,7 @@ mod tests {
 		assert_eq!(
 			details(Some(&few), &moved, &BTreeMap::new(), &Pick::new(order, false, true)),
 			"\n| benchmark | measure | base | head | change |\n|---|---|---:|---:|---:|\n\
-			 | b01 | topdown retiring | 40.00% | 41.00% | +1.00 pp |\n\
+			 | b01 | kernel time share | 40.00% | 41.00% | +1.00 pp |\n\
 			 \n8 measures that held are left out: --all-details prints them, and --report writes them.\n"
 		);
 		// Without a base, a large suite prints no details, and says so.

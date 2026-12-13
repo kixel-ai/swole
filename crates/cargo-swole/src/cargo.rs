@@ -38,9 +38,13 @@ pub const HARNESS_TIME: &str = "SWOLE_TIME";
 /// The variable that has a harness target print its benchmarks' names without running any.
 const HARNESS_LIST: &str = "SWOLE_LIST";
 
-/// The variable passing a harness target the runner's crate version, which it refuses to run
+/// The variable passing a harness target the runner's [`PROTOCOL`], which it refuses to run
 /// under unless it is its own.
-const HARNESS_VERSION: &str = "SWOLE_VERSION";
+const HARNESS_PROTOCOL: &str = "SWOLE_PROTOCOL";
+
+/// The version of the environment and stdout contract between swole's runner and its harness,
+/// raised only when a change to it breaks a release of either: the harness's own copy must equal it.
+const PROTOCOL: u32 = 1;
 
 /// The variable that has a timed harness target start and stop every perf event swole opened on
 /// it with its clock, so a profile samples what a time holds alone.
@@ -55,7 +59,7 @@ pub(crate) const HARNESS_HEAP: &str = "SWOLE_HEAP";
 pub(crate) const HARNESS_ENV: [&str; 10] = [
 	HARNESS_ONLY,
 	HARNESS_LIST,
-	HARNESS_VERSION,
+	HARNESS_PROTOCOL,
 	HARNESS_TIME,
 	HARNESS_PROFILE,
 	HARNESS_HEAP,
@@ -65,8 +69,8 @@ pub(crate) const HARNESS_ENV: [&str; 10] = [
 	crate::ONE_CPU,
 ];
 
-/// What a harness target's listing prints before the crate version it was built with.
-const HARNESS_LISTED_VERSION: &str = "swole version ";
+/// What a harness target's listing prints before the protocol it speaks.
+const HARNESS_LISTED_PROTOCOL: &str = "swole protocol ";
 
 /// A benchmark target cargo built.
 pub(crate) struct Target {
@@ -94,7 +98,7 @@ impl Launch {
 		let mut command = Command::new(executable);
 		command.current_dir(&self.dir).envs(&self.env);
 		scrub(&mut command);
-		command.env(HARNESS_VERSION, env!("CARGO_PKG_VERSION"));
+		command.env(HARNESS_PROTOCOL, PROTOCOL.to_string());
 		command
 	}
 }
@@ -579,12 +583,6 @@ pub(crate) fn workspace_metadata(dir: &Path, args: &[String]) -> Result<Value, S
 	serde_json::from_slice(&out).map_err(|e| format!("cargo metadata printed something not JSON: {e}"))
 }
 
-/// The workspace and target directory selected by the Cargo build request.
-#[cfg(all(unix, any(test, all(target_os = "linux", target_arch = "x86_64"))))]
-pub(crate) fn workspace_layout(dir: &Path, args: &[String]) -> Result<(PathBuf, PathBuf), String> {
-	metadata_layout(dir, args, &workspace_metadata(dir, args)?)
-}
-
 pub(crate) fn metadata_layout(dir: &Path, args: &[String], metadata: &Value) -> Result<(PathBuf, PathBuf), String> {
 	let path = |name: &str| {
 		metadata[name]
@@ -615,40 +613,6 @@ pub(crate) fn test_target_flag(arg: &str) -> bool {
 			| "--example"
 			| "--examples"
 			| "--all-targets"
-	)
-}
-
-/// Whether the default linker can be attested by the shared sim index.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn sim_default_linker(dir: &Path, args: &[String]) -> Result<bool, String> {
-	let env = variables(std::env::vars_os());
-	if env
-		.keys()
-		.any(|name| name.starts_with("CARGO_TARGET_") && name.ends_with("_LINKER"))
-	{
-		return Ok(false);
-	}
-	let config = config(dir, args, &env)?;
-	Ok(!config.files.iter().chain(&config.cli).any(|source| {
-		sets_per(&source.table, "target", "linker")
-			|| sets_per(&source.table, "host", "linker")
-			|| source
-				.table
-				.get("env")
-				.and_then(toml::Value::as_table)
-				.is_some_and(|env| env.keys().any(|name| crate::sim_cache::native_override(name)))
-	}))
-}
-
-/// The flags of a sim build, without building its benchmarks.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn sim_flags(dir: &Path, args: &[String], workspace: &Path) -> Result<HostFlags, String> {
-	rustflags(
-		&mut Command::new("cargo"),
-		dir,
-		args,
-		&variables(std::env::vars_os()),
-		&bench_flags(workspace)?,
 	)
 }
 
@@ -926,9 +890,6 @@ pub(crate) struct Listed {
 	pub(crate) target: Target,
 	pub(crate) launch: Launch,
 	pub(crate) names: Vec<String>,
-	valgrind_only: BTreeSet<String>,
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-	native_names: Option<Vec<String>>,
 }
 
 /// What [`discover`] found.
@@ -938,18 +899,9 @@ pub(crate) struct Discovered {
 	read: Read,
 	/// The rustflags the host gave the build, which the benchmarks' counts depend on.
 	pub(crate) rustflags: HostFlags,
-	/// Whether one of Cargo's targets failed to identify its harness.
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-	pub(crate) unlisted: bool,
 }
 
 impl Discovered {
-	/// The environment Cargo's compilation units report reading.
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-	pub(crate) fn build_env(&self) -> &BTreeSet<String> {
-		&self.read.env
-	}
-
 	/// One runnable job per listed benchmark.
 	pub(crate) fn jobs(&self) -> Vec<Job> {
 		let mut jobs = Vec::new();
@@ -1021,15 +973,6 @@ impl Discovered {
 		for (listed, relisted) in self.listed.iter_mut().zip(relisted) {
 			let names = relisted?;
 			skipped.extend(listed.names.iter().filter(|name| !names.contains(name)).cloned());
-			listed.valgrind_only = names
-				.iter()
-				.filter(|name| !listed.names.contains(name))
-				.cloned()
-				.collect();
-			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-			if listed.names != names {
-				listed.native_names = Some(listed.names.clone());
-			}
 			listed.names = names;
 			for name in &listed.names {
 				claim(&mut seen, name, key)?;
@@ -1040,36 +983,6 @@ impl Discovered {
 }
 
 impl Listed {
-	/// How Cargo runs this target to list it, before swole wraps it in Valgrind.
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-	pub(crate) fn list_command(&self) -> Command {
-		list_command(&self.target, &self.launch)
-	}
-
-	/// The original listing command and the names to match when tracing its inputs.
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-	pub(crate) fn attest(&self, guest: bool, preload: &Path, trace: &Path) -> Option<crate::inputs::Trace> {
-		let native = self.list_command();
-		let (mut command, names) = if guest {
-			(
-				crate::under_valgrind(&native, &self.target.name, preload).ok()?,
-				&self.names,
-			)
-		} else {
-			let mut command = native;
-			command.env("LD_PRELOAD", preload);
-			(command, self.native_names.as_ref().unwrap_or(&self.names))
-		};
-		command.env(crate::inputs::DIR, trace);
-		let out = command.output().ok()?;
-		let ran = ran(std::str::from_utf8(&out.stdout).ok()?).ok()??;
-		if !out.status.success() || &ran != names {
-			return None;
-		}
-		let trace = crate::inputs::Trace::read(trace, &[], &self.target.name).ok()?;
-		(trace.processes == 1).then_some(trace)
-	}
-
 	fn jobs(&self, read: &Read, rustflags: &HostFlags) -> impl Iterator<Item = Job> {
 		self.names.iter().cloned().map(move |name| {
 			let mut command = self.launch.command(&self.target.executable);
@@ -1077,7 +990,6 @@ impl Listed {
 			Job {
 				label: name.clone(),
 				command,
-				valgrind_only: self.valgrind_only.contains(&name),
 				expect: Some(name),
 				// Cargo's messages carry no unit's dependencies, so every variable the build read
 				// is each benchmark's.
@@ -1094,14 +1006,10 @@ impl Listed {
 /// benchmarks each has, with the workspace's root. A target that lists none, such as one whose
 /// benchmarks are all compiled out on this host, is left out, and named on stderr: whoever
 /// measures the jobs fails a run left with no benchmark.
-pub(crate) fn discover(
-	dir: &Path,
-	how: &Build,
-	note: impl FnMut(&Value) -> Result<(), String>,
-) -> Result<Discovered, String> {
+pub(crate) fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 	let args = how.args;
 	let workspace = workspace_root(dir, args)?;
-	let (targets, mut read, rustflags) = build(dir, args, &workspace, note)?;
+	let (targets, mut read, rustflags) = build(dir, args, &workspace)?;
 	let canonical = workspace.canonicalize().unwrap_or_else(|_| workspace.clone());
 	// The whole checkout, not only the workspace: a nested one reads its repository's fixtures.
 	read.owned.insert(canonical.clone(), "workspace".to_owned());
@@ -1112,8 +1020,6 @@ pub(crate) fn discover(
 		eprintln!("swole: cargo built no benchmark target");
 		return Ok(Discovered {
 			listed: Vec::new(),
-			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-			unlisted: false,
 			read,
 			rustflags,
 		});
@@ -1131,18 +1037,12 @@ pub(crate) fn discover(
 	});
 	let mut seen = BTreeMap::new();
 	let mut found = Vec::new();
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-	let mut unlisted = false;
 	for ((target, launch), listed) in targets.into_iter().zip(listed) {
 		let Some(names) = listed? else {
 			eprintln!(
 				"swole: benchmark target {} lists no benchmark through swole's harness, so adds none",
 				target.name
 			);
-			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-			{
-				unlisted = true;
-			}
 			continue;
 		};
 		if names.is_empty() {
@@ -1153,19 +1053,10 @@ pub(crate) fn discover(
 		for name in &names {
 			claim(&mut seen, name, key)?;
 		}
-		found.push(Listed {
-			target,
-			launch,
-			names,
-			valgrind_only: BTreeSet::new(),
-			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-			native_names: None,
-		});
+		found.push(Listed { target, launch, names });
 	}
 	Ok(Discovered {
 		listed: found,
-		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-		unlisted,
 		read,
 		rustflags,
 	})
@@ -1200,13 +1091,13 @@ fn portable(name: &str) -> String {
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and lists the
 /// benchmarks each has as a job, one benchmark a process.
 pub fn jobs(dir: &Path, how: &Build) -> Result<Vec<Job>, String> {
-	Ok(discover(dir, how, |_| Ok(()))?.jobs())
+	Ok(discover(dir, how)?.jobs())
 }
 
 /// Builds the benchmark targets of the workspace in `dir` as `how` says, and names the
 /// benchmarks they have, sorted, without running any.
 pub fn names(dir: &Path, how: &Build) -> Result<Vec<String>, String> {
-	let mut names: Vec<String> = discover(dir, how, |_| Ok(()))?
+	let mut names: Vec<String> = discover(dir, how)?
 		.listed
 		.into_iter()
 		.flat_map(|listed| listed.names)
@@ -2017,12 +1908,7 @@ fn arg_value<'a>(args: &'a [String], option: &str) -> Option<&'a str> {
 /// Builds every benchmark target and returns each with how Cargo launches it: `cargo bench` runs each through this executable as
 /// its runner, which records the launch rather than running it. And each variable the build read,
 /// as [`inputs::Units::env`] names it, and the rustflags the host gave it.
-fn build(
-	dir: &Path,
-	args: &[String],
-	workspace: &Path,
-	mut note: impl FnMut(&Value) -> Result<(), String>,
-) -> Result<Built, String> {
+fn build(dir: &Path, args: &[String], workspace: &Path) -> Result<Built, String> {
 	let exe = crate::perf::helper()?;
 	let exe = exe.to_str().ok_or("swole's own path is not UTF-8")?;
 	// A launch's environment holds whatever secrets the caller exported, so it goes to a
@@ -2087,7 +1973,6 @@ fn build(
 			let line = line.map_err(|e| format!("cannot read cargo's output: {e}"))?;
 			let message: Value =
 				serde_json::from_str(&line).map_err(|e| format!("cargo printed a line not JSON ({e}): {line}"))?;
-			note(&message)?;
 			units.note(&message)?;
 			if let Some(target) = bench(&message)? {
 				targets.push(target);
@@ -2274,34 +2159,41 @@ fn ran(stdout: &str) -> Result<Option<Vec<String>>, String> {
 		.collect();
 	// The last, which the harness prints right before its names, after any line of a
 	// benchmark's own as its args evaluate.
-	let release = stdout
+	let protocol = stdout
 		.lines()
 		.rev()
-		.find_map(|line| line.strip_prefix(HARNESS_LISTED_VERSION));
-	if names.is_empty() && release.is_none() {
+		.find_map(|line| line.strip_prefix(HARNESS_LISTED_PROTOCOL));
+	if names.is_empty() && protocol.is_none() {
 		return Ok(None);
 	}
-	same_release(release)?;
+	same_protocol(protocol)?;
 	Ok(Some(names))
 }
 
-/// Fails unless `harness`, the version a harness target's listing printed, is this runner's own:
-/// the protocol between them is private, and changes in any release.
-fn same_release(harness: Option<&str>) -> Result<(), String> {
-	let runner = env!("CARGO_PKG_VERSION");
-	let (harness, install) = match harness {
-		Some(harness) if harness == runner => return Ok(()),
-		Some(harness) => (format!("swole's harness {harness}"), harness),
+/// Fails unless `harness`, the protocol a harness target's listing printed, is this runner's own.
+fn same_protocol(harness: Option<&str>) -> Result<(), String> {
+	let version = env!("CARGO_PKG_VERSION");
+	let update_harness = format!(
+		"update the harness with `cargo update -p swole`, raising the workspace's `swole` requirement to \"{version}\" \
+		 if it holds it back"
+	);
+	let (harness, fix) = match harness {
 		None => (
-			"a swole harness that predates the check, which prints no version,".to_owned(),
-			"<the swole version Cargo.lock holds>",
+			"a swole harness that predates protocol versioning".to_owned(),
+			update_harness,
 		),
+		Some(harness) => match harness.parse::<u32>() {
+			Ok(protocol) if protocol == PROTOCOL => return Ok(()),
+			Ok(protocol) if protocol > PROTOCOL => (
+				format!("a swole harness speaking protocol {protocol}"),
+				"install a newer runner with `cargo install --locked cargo-swole`".to_owned(),
+			),
+			_ => (format!("a swole harness speaking protocol {harness}"), update_harness),
+		},
 	};
 	Err(format!(
-		"it was built with {harness} but swole {runner} runs it, and the two must come from the same release. \
-		 For Git builds, use the same revision for both. For registry builds, change the workspace's `swole` \
-		 requirement to \"={runner}\" (`cargo update -p swole` cannot move an exact pin) or install the matching \
-		 runner with `cargo install cargo-swole --version {install}`"
+		"it was built with {harness}, but swole {version} speaks protocol {PROTOCOL}: {fix}. For Git builds, use one \
+		 revision for both"
 	))
 }
 
@@ -2381,7 +2273,7 @@ mod tests {
 		let fixture = Fixture::new(&[]);
 		let dir = fixture.dir();
 		let args = ["--target-dir".to_owned(), "./custom".to_owned()];
-		let (_, target) = workspace_layout(&dir, &args).unwrap();
+		let (_, target) = metadata_layout(&dir, &args, &workspace_metadata(&dir, &args).unwrap()).unwrap();
 		assert_eq!(target.as_os_str(), dir.join("./custom").as_os_str());
 	}
 
@@ -2441,8 +2333,9 @@ mod tests {
 
 	#[test]
 	fn lists_each_benchmark_a_target_ran() {
-		let version = format!("\nswole version {}\n", env!("CARGO_PKG_VERSION"));
-		assert_eq!(ran(&version).unwrap(), Some(Vec::new()));
+		assert_eq!(PROTOCOL, 1);
+		let version = "\nswole protocol 1\n";
+		assert_eq!(ran(version).unwrap(), Some(Vec::new()));
 		let out = format!(
 			"a benchmark's own line{version}swole ran benches/a.rs::f[1]\nswole ran benches/a.rs::m::g\nlast time swole ran this benchmark\n"
 		);
@@ -2456,11 +2349,16 @@ mod tests {
 		assert_eq!(ran(&own).unwrap(), Some(vec!["benches/a.rs::f".to_owned()]));
 		let old = ran("swole ran benches/a.rs::f\n").unwrap_err();
 		assert!(old.contains("predates"), "{old}");
-		let other = ran("swole version 0.0.1\nswole ran benches/a.rs::f\n").unwrap_err();
+		assert!(old.contains("cargo update -p swole"), "{old}");
+		let older = ran("swole protocol 0\nswole ran benches/a.rs::f\n").unwrap_err();
+		assert!(older.contains("speaking protocol 0"), "{older}");
+		assert!(older.contains("cargo update -p swole"), "{older}");
+		let newer = ran("swole protocol 2\nswole ran benches/a.rs::f\n").unwrap_err();
+		assert!(newer.contains("speaking protocol 2"), "{newer}");
+		assert!(newer.contains("cargo install --locked cargo-swole"), "{newer}");
 		// A benchmark's own line that looks like the record comes before the harness's.
-		let own = format!("swole version 0.0.1{version}swole ran benches/a.rs::f\n");
+		let own = format!("swole protocol 0{version}swole ran benches/a.rs::f\n");
 		assert!(ran(&own).is_ok());
-		assert!(other.contains("--version 0.0.1"), "{other}");
 	}
 
 	#[test]

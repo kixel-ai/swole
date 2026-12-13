@@ -6,12 +6,11 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Each library swole embeds, and the cfgs it is built with: the whole library; the one that only
-/// counts threads; and each of them also counting heap allocations, for the allocation pass beside
-/// a count (`sim`'s) and beside a time (`bench`'s), which macOS builds from
-/// interpose.rs instead. The sim library also reports the loader of each Valgrind guest.
-const LIBRARIES: [(&str, &[&str]); 5] = [
-	("preload.so", &[]),
+/// Each library swole embeds, and the cfgs it is built with: the one that only counts threads; the
+/// whole library and that one each also counting heap allocations, for the allocation pass beside
+/// a count (`sim`'s) and beside a time (`bench`'s), which macOS builds from interpose.rs instead;
+/// and the sim library, which also reports the loader of each Valgrind guest.
+const LIBRARIES: [(&str, &[&str]); 4] = [
 	("threads.so", &["--cfg=threads"]),
 	("heap.so", &["--cfg=heap"]),
 	("heap-threads.so", &["--cfg=heap", "--cfg=threads"]),
@@ -24,7 +23,6 @@ fn main() {
 		"preload.rs",
 		"allocs.rs",
 		"trace.rs",
-		"stat.rs",
 		"test_shim.rs",
 		"interpose.rs",
 		"test_interpose.rs",
@@ -64,12 +62,13 @@ fn main() {
 		// macOS's `bench` inserts the interposer into its allocation pass, which counts threads
 		// too, and `test` inserts its own, apart, so the allocation series keep their names.
 		target if target.ends_with("-apple-darwin") => {
+			const INTERPOSED: &str = "heap-threads.so";
 			for (name, _) in LIBRARIES {
-				if name != "heap-threads.so" {
+				if name != INTERPOSED {
 					empty(name);
 				}
 			}
-			builds.push((LIBRARIES[3].0, "interpose.rs", Vec::new()));
+			builds.push((INTERPOSED, "interpose.rs", Vec::new()));
 			builds.push(("test-interpose.dylib", "test_interpose.rs", Vec::new()));
 		}
 		// `test` and wall-clock `bench` can run without a preload. `sim` requires the x86_64 CPU

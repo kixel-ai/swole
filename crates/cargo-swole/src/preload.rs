@@ -9,10 +9,6 @@ use std::path::{Path, PathBuf};
 
 use crate::fingerprint::Fnv;
 
-/// The library, which build.rs built for this target, that `sim`'s cache lists benchmarks under.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/preload.so"));
-
 const SIM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sim.so"));
 
 /// The library built to count threads alone.
@@ -37,13 +33,6 @@ fn digest(library: &[u8]) -> String {
 	let mut hash = Fnv::default();
 	hash.bytes(library);
 	format!("{:012x}", hash.0 >> 16)
-}
-
-/// Writes the library where every run on this host finds it at the same path, under the user's
-/// cache, and returns that path. Named by its hash, it is rewritten only when missing or altered.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub fn install() -> Result<PathBuf, String> {
-	write("preload", LIBRARY)
 }
 
 /// Installs the deterministic test preload for this host: on macOS, test_interpose.rs, which
@@ -208,7 +197,7 @@ mod tests {
 		let out = Command::new("true")
 			.env(
 				"LD_PRELOAD",
-				format!("{}:{}", install().unwrap().display(), library.display()),
+				format!("{}:{}", sim().unwrap().display(), library.display()),
 			)
 			.env(crate::inputs::DIR, &dir.0)
 			.env("SIM_STARTUP_READ", "from constructor")
