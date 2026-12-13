@@ -35,12 +35,74 @@ procs_blocked 0
 softirq 0 0 0 0 0 0 0 0 0 0 0
 ";
 
+/// `/proc/meminfo` as a fresh x86_64 16 GiB host with no swap would show it, all of it free, with
+/// every field a current kernel writes so a parser that wants one finds it: what
+/// [`crate::fingerprint::MEMORY`] names. `CommitLimit` is half of it, as no swap and Linux's
+/// default `overcommit_ratio` make it.
+const PROC_MEMINFO: &[u8] = b"MemTotal:       16777216 kB
+MemFree:        16777216 kB
+MemAvailable:   16777216 kB
+Buffers:               0 kB
+Cached:                0 kB
+SwapCached:            0 kB
+Active:                0 kB
+Inactive:              0 kB
+Active(anon):          0 kB
+Inactive(anon):        0 kB
+Active(file):          0 kB
+Inactive(file):        0 kB
+Unevictable:           0 kB
+Mlocked:               0 kB
+SwapTotal:             0 kB
+SwapFree:              0 kB
+Zswap:                 0 kB
+Zswapped:              0 kB
+Dirty:                 0 kB
+Writeback:             0 kB
+AnonPages:             0 kB
+Mapped:                0 kB
+Shmem:                 0 kB
+KReclaimable:          0 kB
+Slab:                  0 kB
+SReclaimable:          0 kB
+SUnreclaim:            0 kB
+KernelStack:           0 kB
+PageTables:            0 kB
+SecPageTables:         0 kB
+NFS_Unstable:          0 kB
+Bounce:                0 kB
+WritebackTmp:          0 kB
+CommitLimit:     8388608 kB
+Committed_AS:          0 kB
+VmallocTotal:   34359738367 kB
+VmallocUsed:           0 kB
+VmallocChunk:          0 kB
+Percpu:                0 kB
+HardwareCorrupted:       0 kB
+AnonHugePages:         0 kB
+ShmemHugePages:        0 kB
+ShmemPmdMapped:        0 kB
+FileHugePages:         0 kB
+FilePmdMapped:         0 kB
+HugePages_Total:       0
+HugePages_Free:        0
+HugePages_Rsvd:        0
+HugePages_Surp:        0
+Hugepagesize:       2048 kB
+Hugetlb:               0 kB
+DirectMap4k:           0 kB
+DirectMap2M:           0 kB
+DirectMap1G:           0 kB
+";
+
 /// The kernel file a path names, with contents SwoleSim writes itself from what it shows the
 /// guest rather than the host's: the path it reports and its contents. Each agrees with the one
-/// CPU `sched_getaffinity` names, and the allocator reads Linux's default overcommit policy.
+/// CPU `sched_getaffinity` names or the memory [`PROC_MEMINFO`] pins, and the allocator reads
+/// Linux's default overcommit policy.
 fn pinned_file(name: &[u8]) -> Option<(&'static str, &'static [u8])> {
 	Some(match name {
 		b"/proc/self/cgroup" | b"/proc/thread-self/cgroup" => ("/proc/self/cgroup", b""),
+		b"/proc/meminfo" => ("/proc/meminfo", PROC_MEMINFO),
 		b"/proc/stat" => ("/proc/stat", PROC_STAT),
 		b"/proc/sys/vm/overcommit_memory" => ("/proc/sys/vm/overcommit_memory", b"0\n"),
 		b"/sys/devices/system/cpu/online" => ("/sys/devices/system/cpu/online", b"0\n"),
