@@ -335,8 +335,8 @@ directory lists its entries in, which no repeat on one host would show.
 
 SwoleSim fails a job loudly rather than count what it cannot run faithfully: a system call it
 does not handle (`unsupported syscall N`), a file a measured call opens for writing, a kernel file
-other than `/dev/null` opened for writing (`unsupported writable guest open`) or read (`unpinned
-guest read`), memory both
+other than `/dev/null` opened for writing (`unsupported writable guest open`) or read, unless
+SwoleSim [writes it itself](#paths-and-the-environment) (`unpinned guest read`), memory both
 writable and executable, and an instruction it cannot trace, such as an AVX-512 masked access.
 
 TCP and UDP sockets on `127.0.0.1` and `::1` communicate within one simulated process.
@@ -465,7 +465,13 @@ Each `sim` job also runs pinned to one CPU swole may run on, the one its worker 
 it starts, so counts spread as the scheduler spreads them, and the guest sees one CPU on every
 host, whatever its cores, affinity, or cgroup quota: `sched_getaffinity` names one CPU, and opens
 of `/proc/self/cgroup` and `/proc/thread-self/cgroup` read an empty file, so
-`std::thread::available_parallelism` counts one and Rust's quota probe reads no host scope; and
+`std::thread::available_parallelism` counts one and Rust's quota probe reads no host scope. The
+kernel files SwoleSim writes itself agree: `/sys/devices/system/cpu/online` and
+`/sys/devices/system/cpu/possible` read `0`, so glibc's `get_nprocs` counts one; `/proc/stat`
+names the aggregate `cpu` and `cpu0`, with every count zero; and `/proc/sys/vm/overcommit_memory`,
+which glibc's allocator reads, holds Linux's default, `0`. Being the same on every host, these
+and the `cgroup` files may be opened and read inside a measured call too, though a stat or access
+check by path still reaches the host; and
 `SWOLE_ONE_CPU=1` in its environment tells a benchmark that checks the CPUs it may use that `sim`
 pinned it. SwoleSim runs the guest's threads one at a time anyway, and scaling across cores is
 `bench`'s to measure. A path a build compiles in, such as a panic's location in a dependency
@@ -546,8 +552,9 @@ environment in order, so another variable before it moves the count, and a file'
 the host's. So a measured call that reads a variable, the environment array, a path, the working
 directory, `uname`, or `/proc/self/exe` or `/proc/self/maps` fails the run, naming the read,
 whether or not another thread ran beside it: read it in the benchmark's setup, which no count
-includes. The clock and randomness are [pinned](#randomness-and-the-clock), so a measured call may
-read those. Every such failure is found from the first round, so the run fails before it counts
+includes. The clock and randomness are [pinned](#randomness-and-the-clock), as are the kernel
+files SwoleSim writes for its [one CPU](#paths-and-the-environment), so a measured call may read
+those. Every such failure is found from the first round, so the run fails before it counts
 any sampled benchmark again. A count's call follows one the harness does not count, so a
 read a library makes once a process, as aws-lc's first draw of randomness stats
 `/dev/sysgenid`, lands outside it. A harness that never says which call it measures fails an
@@ -557,7 +564,8 @@ target. Opening a regular file for reading also includes a digest of its content
 checkout symlink. An exact run fails if it cannot verify the file against its identity at open time.
 Files under `/proc`, `/sys`, and `/dev` stay path-only, as do setup's own unnamed files, such as
 `O_TMPFILE`'s, and a read of a kernel file's contents fails the run, since they are no pinned
-input, but for `/proc/self/maps` and the `cgroup` file, which SwoleSim writes itself. The report's `files` lists each path as setup
+input, but for `/proc/self/maps` and the kernel files its [one CPU](#paths-and-the-environment)
+shows, which SwoleSim writes itself. The report's `files` lists each path as setup
 requested it, so a checkout symlink appears there while its target's digest moves the series.
 SwoleSim also sees glibc's dynamic loader's library search, each `glibc-hwcaps` directory,
 `ld.so.cache`, and search-path candidate it probes, which enters the hash, since the candidate it
