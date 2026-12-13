@@ -7,6 +7,7 @@ mod loader;
 mod mem;
 mod observe;
 mod process;
+mod reactor;
 mod signal;
 mod sim;
 mod state;

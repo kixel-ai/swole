@@ -11,7 +11,7 @@ use super::sim::{Costs, Sim};
 use super::state::{self, State, reg};
 use super::symbols::Symbolizer;
 use super::thread::{self, Thread};
-use super::{Cpuid, Dump, Report, process, signal};
+use super::{Cpuid, Dump, Report, process, reactor, signal};
 
 struct VirtualFile {
 	path: &'static str,
@@ -19,6 +19,8 @@ struct VirtualFile {
 }
 
 pub struct Dbt {
+	pub reactor: reactor::Reactor,
+	pub checking_waits: bool,
 	pub jit: Jit,
 	pub mem: Mem,
 	pub sim: Sim,
@@ -80,8 +82,11 @@ pub enum Step {
 
 /// What a guest thread waits for without the lock.
 pub enum Blocked {
+	Io(reactor::Wait),
 	/// Only other threads' turns, then continue the guest at `key`.
-	Yield { key: u64 },
+	Yield {
+		key: u64,
+	},
 	/// A syscall's turn: the host's call with `args`, which waits until it is done.
 	Syscall {
 		nr: i64,
@@ -96,6 +101,7 @@ impl Blocked {
 	fn run(&mut self, before: u64) -> i64 {
 		match self {
 			Self::Yield { .. } => 0,
+			Self::Io(wait) => wait.run(before),
 			Self::Syscall { nr, args, deadline, .. } => {
 				if let Some((at, _)) = deadline {
 					args[3] = std::ptr::from_ref(at).addr() as u64;
@@ -121,6 +127,8 @@ impl Dbt {
 	pub fn new(cpuid: Cpuid, launch: process::Launch, writable: u64) -> Self {
 		let xsave_size = u64::from(cpuid.get(0xd, 0)[1]).max(512 + 64);
 		Self {
+			reactor: Default::default(),
+			checking_waits: false,
 			jit: Jit::new(writable),
 			mem: Mem::default(),
 			sim: Sim::new(),
@@ -251,6 +259,7 @@ impl Dbt {
 	/// Continues the guest at `key`, first delivering the signals the thread takes there, unless
 	/// it is the body of a hooked call whose hook already ran.
 	pub fn go(&mut self, s: &mut State, key: u64) -> Step {
+		self.checking_waits = false;
 		let key = if key & jit::BODY == 0 {
 			signal::deliver(self, s, key)
 		} else {
@@ -582,6 +591,7 @@ impl Dbt {
 				libc::syscall(libc::SYS_futex, thread.clear_tid, libc::FUTEX_WAKE, 1);
 			}
 		}
+		reactor::check_deadlock(self, s.tid);
 		Step::Stop
 	}
 }
@@ -618,9 +628,26 @@ pub extern "C" fn dispatch() -> bool {
 					// SAFETY: as above; the lock is still held.
 					let s = unsafe { &mut *at };
 					let d = unsafe { &mut *s.dbt };
-					if matches!(blocked, Blocked::Syscall { .. }) && signal::restarts(d, s).is_some() {
+					if !matches!(blocked, Blocked::Yield { .. }) && signal::restarts(d, s).is_some() {
 						step = unblocked(d, s, blocked, -(libc::EINTR as i64));
 						continue;
+					}
+					let sleep = match &blocked {
+						Blocked::Io(wait) => Some(reactor::Sleep::Io { timed: wait.timed() }),
+						Blocked::Syscall {
+							nr: libc::SYS_futex,
+							args,
+							deadline: None,
+							..
+						} => Some(reactor::Sleep::Futex {
+							addr: args[0],
+							expected: args[2] as u32,
+						}),
+						_ => None,
+					};
+					if sleep.is_some() {
+						d.threads.get_mut(&s.tid).unwrap().sleep = sleep;
+						reactor::check_deadlock(d, s.tid);
 					}
 					d.park(s, None);
 				}
@@ -630,6 +657,7 @@ pub extern "C" fn dispatch() -> bool {
 				// SAFETY: as above, with the lock taken again.
 				let s = unsafe { &mut *at };
 				let d = unsafe { &mut *s.dbt };
+				d.threads.get_mut(&s.tid).unwrap().sleep = None;
 				d.unpark(s);
 				step = unblocked(d, s, blocked, ret);
 			}
@@ -641,6 +669,19 @@ pub extern "C" fn dispatch() -> bool {
 fn unblocked(d: &mut Dbt, s: &mut State, blocked: Blocked, ret: i64) -> Step {
 	match blocked {
 		Blocked::Yield { key } => d.go(s, key),
+		Blocked::Io(wait) => {
+			let expired = ret == -(libc::ETIMEDOUT as i64);
+			assert!(expired || ret == -(libc::EINTR as i64), "unexpected reactor wake {ret}");
+			if !expired && let Some(restart) = signal::restarts(d, s) {
+				return wait.interrupted(d, s, restart);
+			}
+			let next = wait.next;
+			match wait.resume(d, s, expired) {
+				Outcome::Return(ret) => returned(d, s, ret, next),
+				Outcome::Block(blocked) => Step::Unlocked(blocked),
+				_ => unreachable!(),
+			}
+		}
 		Blocked::Syscall {
 			nr,
 			args,
@@ -677,12 +718,12 @@ fn unblocked(d: &mut Dbt, s: &mut State, blocked: Blocked, ret: i64) -> Step {
 }
 
 /// A syscall's return to the guest, as the `syscall` instruction leaves the registers.
-fn returned(d: &mut Dbt, s: &mut State, ret: i64, next: u64) -> Step {
+pub fn returned(d: &mut Dbt, s: &mut State, ret: i64, next: u64) -> Step {
 	set_result(s, ret, next);
 	d.go(s, next)
 }
 
-fn set_result(s: &mut State, ret: i64, next: u64) {
+pub fn set_result(s: &mut State, ret: i64, next: u64) {
 	s.gpr[reg::RAX] = ret as u64;
 	s.gpr[reg::RCX] = next;
 	s.gpr[reg::R11] = s.rflags;
@@ -953,6 +994,28 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 	let a = [g[reg::RDI], g[reg::RSI], g[reg::RDX], g[10], g[8], g[9]];
 	let vpid = d.vpid();
 	Outcome::Return(match nr as i64 {
+		libc::SYS_epoll_create1 | libc::SYS_eventfd2 | libc::SYS_socketpair => reactor::create(d, nr as i64, a),
+		libc::SYS_epoll_ctl
+		| libc::SYS_epoll_wait
+		| libc::SYS_epoll_pwait
+		| libc::SYS_epoll_pwait2
+		| libc::SYS_close
+		| libc::SYS_fcntl
+		| libc::SYS_read
+		| libc::SYS_write
+		| libc::SYS_readv
+		| libc::SYS_writev
+		| libc::SYS_recvfrom
+		| libc::SYS_sendto
+		| libc::SYS_recvmsg
+		| libc::SYS_sendmsg
+			if d.reactor.owns(a[0] as i32) =>
+		{
+			return reactor::syscall(d, s, nr as i64, a, next);
+		}
+		libc::SYS_ioctl if a[1] == libc::FIONBIO && d.reactor.owns(a[0] as i32) => {
+			return reactor::syscall(d, s, nr as i64, a, next);
+		}
 		libc::SYS_mmap => mmap(d, a),
 		libc::SYS_munmap => {
 			assert!(d.mem.covers(a[0], a[0] + mem::up(a[1])), "munmap outside guest memory");
@@ -1213,6 +1276,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				libc::SYS_stat => (libc::AT_FDCWD, a[0], 0, a[1], "stat"),
 				_ => (libc::AT_FDCWD, a[0], 0, a[1], "lstat"),
 			};
+			assert!(!d.reactor.owns(dir), "unsupported stat on guest reactor descriptor");
 			let size = if call == "statx" {
 				std::mem::size_of::<libc::statx>()
 			} else {
@@ -1559,6 +1623,20 @@ fn clone(d: &mut Dbt, s: &mut State, clone: &thread::Clone, next: u64) -> i64 {
 	process::fork(d, s, clone.stack, settid.then_some(clone.child_tid))
 }
 
+/// A guest deadline paired with the absolute host time to use across interrupted waits.
+pub fn deadline(clock: u64, guest: u64) -> (libc::timespec, u64) {
+	let left = guest.saturating_sub(clock);
+	let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+	// SAFETY: writes the host's monotonic time.
+	unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+	let at = (now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64).saturating_add(left);
+	let host = libc::timespec {
+		tv_sec: (at / 1_000_000_000) as i64,
+		tv_nsec: (at % 1_000_000_000) as i64,
+	};
+	(host, guest)
+}
+
 /// `futex`: wakes pass through; a wait lets the other guest threads run, ending by the guest
 /// clock's deadline when it has one.
 fn futex(d: &mut Dbt, a: [u64; 6], next: u64) -> Outcome {
@@ -1593,22 +1671,13 @@ fn futex(d: &mut Dbt, a: [u64; 6], next: u64) -> Outcome {
 				} else {
 					span
 				};
-				let left = guest.saturating_sub(d.clock);
-				let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-				// SAFETY: writes the host's monotonic time.
-				unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
-				let at = (now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64).saturating_add(left);
-				let host = libc::timespec {
-					tv_sec: (at / 1_000_000_000) as i64,
-					tv_nsec: (at % 1_000_000_000) as i64,
-				};
 				// The host waits on its monotonic clock to an absolute deadline, which an
 				// interrupted wait can wait for again.
 				args[1] = (op & !(libc::FUTEX_CMD_MASK | libc::FUTEX_CLOCK_REALTIME) | libc::FUTEX_WAIT_BITSET) as u64;
 				if cmd == libc::FUTEX_WAIT {
 					args[5] = libc::FUTEX_BITSET_MATCH_ANY as u32 as u64;
 				}
-				Some((host, guest))
+				Some(deadline(d.clock, guest))
 			};
 			Outcome::Block(Blocked::Syscall {
 				nr: libc::SYS_futex,

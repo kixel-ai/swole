@@ -184,6 +184,12 @@ What the prototype leaves out, each failing loud today unless noted.
   run unlocked. Which thread runs next depends on host timing, so `sim` resamples a benchmark
   another thread ran beside and labels it `threaded`; a deterministic scheduler is needed only to
   report them as exact.
+- **Tokio and mio.** SwoleSim emulates epoll, eventfd and Unix stream socket pairs. The
+  counter and the two 64 KiB guest buffers determine readiness. Registering a host descriptor
+  fails the run. A lone thread advances the pinned clock immediately on timeout. With peers,
+  a timed wait releases the lock and advances the clock only on expiry. An unbounded reactor
+  wait with every guest thread blocked indefinitely fails as a deadlock. These descriptors
+  cannot be shared across a fork or inherited across exec.
 - **Heap across setup** (closed). Allocation hooks track live allocations across the measurement
   bracket so `retained_bytes` includes frees of setup allocations and `setup_bytes` excludes the sampler.
 - **Signals and `rt_sigreturn`.** Dispositions, masks, and alternate stacks are the guest's own. A

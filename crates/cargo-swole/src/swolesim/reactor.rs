@@ -1,0 +1,682 @@
+//! Process-local readiness for mio. The kernel reserves descriptor numbers only. The
+//! counter, socket buffers, ready list and deadlines all belong to the guest.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, VecDeque};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::rc::{Rc, Weak};
+
+use super::dispatch::{Blocked, Dbt, Outcome};
+use super::signal;
+use super::state::State;
+
+const INPUT: u32 = libc::EPOLLIN as u32;
+const OUTPUT: u32 = libc::EPOLLOUT as u32;
+const HUP: u32 = libc::EPOLLHUP as u32;
+const RDHUP: u32 = libc::EPOLLRDHUP as u32;
+const EDGE: u32 = libc::EPOLLET as u32;
+const ONCE: u32 = libc::EPOLLONESHOT as u32;
+const INVALID: i64 = -(libc::EINVAL as i64);
+const AGAIN: i64 = -(libc::EAGAIN as i64);
+// A fixed capacity keeps backpressure independent of net.core.wmem_default.
+const CAPACITY: usize = 1 << 16;
+
+#[derive(Default)]
+pub struct Reactor(BTreeMap<i32, Descriptor>);
+
+struct Descriptor {
+	_placeholder: OwnedFd,
+	cloexec: bool,
+	file: Rc<File>,
+}
+
+struct File {
+	nonblock: Cell<bool>,
+	kind: Kind,
+}
+
+type Buffer = RefCell<VecDeque<u8>>;
+
+enum Kind {
+	Poll(RefCell<VecDeque<Watch>>),
+	Event { count: Cell<u64>, semaphore: bool },
+	Stream { rx: Rc<Buffer>, tx: Weak<Buffer> },
+}
+
+struct Watch {
+	fd: i32,
+	file: Weak<File>,
+	event: libc::epoll_event,
+	armed: bool,
+}
+
+impl File {
+	fn ready(&self) -> u32 {
+		match &self.kind {
+			Kind::Event { count, .. } => {
+				(INPUT * u32::from(count.get() != 0)) | (OUTPUT * u32::from(count.get() < u64::MAX - 1))
+			}
+			Kind::Stream { rx, tx } => {
+				let Some(tx) = tx.upgrade() else {
+					return INPUT | OUTPUT | HUP | RDHUP;
+				};
+				(INPUT * u32::from(!rx.borrow().is_empty())) | (OUTPUT * u32::from(tx.borrow().len() < CAPACITY))
+			}
+			Kind::Poll(_) => panic!("unsupported nested epoll"),
+		}
+	}
+}
+
+impl Reactor {
+	pub fn owns(&self, fd: i32) -> bool {
+		self.0.contains_key(&fd)
+	}
+
+	pub fn check_fork(&self) {
+		assert!(self.0.is_empty(), "unsupported fork sharing guest reactor descriptors");
+	}
+
+	pub fn check_exec(&self) {
+		assert!(
+			self.0.values().all(|fd| fd.cloexec),
+			"unsupported exec inheriting guest reactor descriptors"
+		);
+	}
+
+	fn insert(&mut self, fd: OwnedFd, flags: i32, file: Rc<File>) -> i32 {
+		let number = fd.as_raw_fd();
+		let descriptor = Descriptor {
+			_placeholder: fd,
+			cloexec: flags & libc::O_CLOEXEC != 0,
+			file,
+		};
+		assert!(self.0.insert(number, descriptor).is_none());
+		number
+	}
+
+	fn open(&mut self, kind: Kind, flags: i32) -> i32 {
+		let file = Rc::new(File {
+			kind,
+			nonblock: Cell::new(flags & libc::O_NONBLOCK != 0),
+		});
+		self.insert(
+			std::fs::File::open("/dev/null")
+				.expect("reserve guest descriptor")
+				.into(),
+			flags,
+			file,
+		)
+	}
+
+	fn control(&self, [ep, op, fd, ptr, ..]: [u64; 6], d: &Dbt) -> i64 {
+		let fd = fd as i32;
+		let Some(target) = self.0.get(&fd) else {
+			panic!("epoll_ctl on host descriptor {fd}")
+		};
+		let Kind::Poll(watches) = &self.0[&(ep as i32)].file.kind else {
+			return INVALID;
+		};
+		assert!(!matches!(target.file.kind, Kind::Poll(_)), "unsupported nested epoll");
+		let mut watches = watches.borrow_mut();
+		let file = Rc::downgrade(&target.file);
+		let index = watches.iter().position(|w| w.fd == fd && w.file.ptr_eq(&file));
+		match (op as i32, index) {
+			(libc::EPOLL_CTL_ADD, Some(_)) => return -(libc::EEXIST as i64),
+			(libc::EPOLL_CTL_DEL | libc::EPOLL_CTL_MOD, None) => return -(libc::ENOENT as i64),
+			(libc::EPOLL_CTL_DEL, Some(i)) => {
+				watches.remove(i);
+			}
+			(libc::EPOLL_CTL_ADD | libc::EPOLL_CTL_MOD, _) => {
+				check(d, ptr, size_of::<libc::epoll_event>());
+				// SAFETY: a packed epoll_event in the guest mapping.
+				let event = unsafe { (ptr as *const libc::epoll_event).read_unaligned() };
+				let supported = INPUT | OUTPUT | HUP | RDHUP | EDGE | ONCE | (libc::EPOLLERR | libc::EPOLLPRI) as u32;
+				assert_eq!(event.events & !supported, 0, "unsupported epoll interests");
+				let watch = Watch {
+					fd,
+					file,
+					event,
+					armed: true,
+				};
+				if let Some(i) = index {
+					watches[i] = watch;
+				} else {
+					watches.push_back(watch);
+				}
+			}
+			_ => return INVALID,
+		}
+		0
+	}
+}
+
+fn check(d: &Dbt, addr: u64, len: usize) {
+	assert!(
+		len == 0 || addr.checked_add(len as u64).is_some_and(|end| d.mem.covers(addr, end)),
+		"reactor buffer outside guest memory"
+	);
+}
+
+fn read_word(d: &Dbt, addr: u64) -> u64 {
+	check(d, addr, 8);
+	// SAFETY: one possibly unaligned word in guest memory.
+	unsafe { (addr as *const u64).read_unaligned() }
+}
+
+pub fn create(d: &mut Dbt, nr: i64, a: [u64; 6]) -> i64 {
+	let flags = a[1] as i32;
+	match nr {
+		libc::SYS_epoll_create1 => {
+			if a[0] as i32 & !libc::EPOLL_CLOEXEC != 0 {
+				return INVALID;
+			}
+			d.reactor.open(Kind::Poll(RefCell::default()), a[0] as i32) as i64
+		}
+		libc::SYS_eventfd2 => {
+			if flags & !(libc::EFD_CLOEXEC | libc::EFD_NONBLOCK | libc::EFD_SEMAPHORE) != 0 {
+				return INVALID;
+			}
+			d.reactor.open(
+				Kind::Event {
+					count: Cell::new(a[0] as u32 as u64),
+					semaphore: flags & libc::EFD_SEMAPHORE != 0,
+				},
+				flags,
+			) as i64
+		}
+		libc::SYS_socketpair => {
+			assert!(
+				a[0] as i32 == libc::AF_UNIX
+					&& flags & !(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) == libc::SOCK_STREAM
+					&& a[2] == 0,
+				"unsupported socketpair"
+			);
+			check(d, a[3], 8);
+			let [left, right] = [(); 2].map(|_| Rc::new(Buffer::default()));
+			let pair = [(&left, &right), (&right, &left)].map(|(rx, tx)| {
+				d.reactor.open(
+					Kind::Stream {
+						rx: rx.clone(),
+						tx: Rc::downgrade(tx),
+					},
+					flags,
+				)
+			});
+			d.output(a[3], 8);
+			// SAFETY: two guest ints in the checked output buffer.
+			unsafe { (a[3] as *mut [i32; 2]).write_unaligned(pair) };
+			0
+		}
+		_ => unreachable!(),
+	}
+}
+
+fn fcntl(reactor: &mut Reactor, fd: i32, op: i32, arg: i32) -> i64 {
+	let desc = reactor.0.get_mut(&fd).unwrap();
+	match op {
+		libc::F_GETFD => i64::from(desc.cloexec),
+		libc::F_SETFD => {
+			desc.cloexec = arg & libc::FD_CLOEXEC != 0;
+			0
+		}
+		libc::F_GETFL => (libc::O_RDWR | (libc::O_NONBLOCK * i32::from(desc.file.nonblock.get()))) as i64,
+		libc::F_SETFL => {
+			assert_eq!(
+				arg & !(libc::O_ACCMODE | libc::O_NONBLOCK),
+				0,
+				"unsupported reactor status flags"
+			);
+			desc.file.nonblock.set(arg & libc::O_NONBLOCK != 0);
+			0
+		}
+		libc::F_DUPFD | libc::F_DUPFD_CLOEXEC => {
+			if arg < 0 {
+				return INVALID;
+			}
+			let file = desc.file.clone();
+			// SAFETY: fd is a live placeholder and the argument is a lower bound.
+			let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, arg) };
+			assert!(copy >= 0, "cannot reserve duplicate reactor descriptor");
+			// SAFETY: fcntl returned a fresh descriptor.
+			let copy = unsafe { OwnedFd::from_raw_fd(copy) };
+			reactor.insert(copy, if op == libc::F_DUPFD { 0 } else { libc::O_CLOEXEC }, file) as i64
+		}
+		_ => panic!("unsupported reactor fcntl {op}"),
+	}
+}
+
+// Each eventfd write can wake an edge-triggered reader, even if the previous
+// count was never drained. mio relies on this when waking its selector.
+fn changed(d: &mut Dbt, interest: u32, affected: impl Fn(&File) -> bool) {
+	for descriptor in d.reactor.0.values() {
+		let Kind::Poll(watches) = &descriptor.file.kind else {
+			continue;
+		};
+		watches.borrow_mut().retain_mut(|watch| {
+			let Some(file) = watch.file.upgrade() else { return false };
+			if watch.event.events & ONCE == 0 && (watch.event.events | HUP) & interest != 0 && affected(&file) {
+				watch.armed = true;
+			}
+			true
+		});
+	}
+	wake(d);
+}
+
+fn wake(d: &mut Dbt) {
+	for t in d.threads.values_mut() {
+		if matches!(t.sleep, Some(Sleep::Io { .. })) {
+			t.sleep = None;
+			signal::interrupt(t.host);
+		}
+	}
+}
+
+fn poll(d: &mut Dbt, file: &File, addr: u64, max: i32) -> i64 {
+	let Kind::Poll(watches) = &file.kind else {
+		return INVALID;
+	};
+	if max <= 0 || max > i32::MAX / size_of::<libc::epoll_event>() as i32 {
+		return INVALID;
+	}
+	let mut watches = watches.borrow_mut();
+	let mut count = 0;
+	// Rotate after delivery so a level-triggered source can't starve another.
+	for _ in 0..watches.len() {
+		let mut w = watches.pop_front().unwrap();
+		let Some(source) = w.file.upgrade() else { continue };
+		let events = source.ready() & (w.event.events | HUP);
+		if w.armed && events != 0 {
+			let ptr = addr
+				.checked_add(count as u64 * size_of::<libc::epoll_event>() as u64)
+				.unwrap();
+			check(d, ptr, size_of::<libc::epoll_event>());
+			d.output(ptr, size_of::<libc::epoll_event>() as u64);
+			// SAFETY: one packed event in the guest output checked above.
+			unsafe {
+				(ptr as *mut libc::epoll_event).write_unaligned(libc::epoll_event {
+					events,
+					u64: w.event.u64,
+				})
+			};
+			count += 1;
+			w.armed = w.event.events & (EDGE | ONCE) == 0;
+		}
+		watches.push_back(w);
+		if count == max {
+			break;
+		}
+	}
+	count as i64
+}
+
+struct Transfer {
+	write: bool,
+	flags: i32,
+	vectors: Vec<(u64, usize)>,
+	message: Option<u64>,
+}
+
+impl Transfer {
+	fn new(d: &Dbt, nr: i64, a: [u64; 6]) -> Self {
+		let write = matches!(
+			nr,
+			libc::SYS_write | libc::SYS_writev | libc::SYS_sendto | libc::SYS_sendmsg
+		);
+		let message = matches!(nr, libc::SYS_sendmsg | libc::SYS_recvmsg).then_some(a[1]);
+		let (iov, flags) = match nr {
+			libc::SYS_read | libc::SYS_write => (None, 0),
+			libc::SYS_readv | libc::SYS_writev => (Some((a[1], a[2])), 0),
+			libc::SYS_recvfrom | libc::SYS_sendto => {
+				assert_eq!(a[4], 0, "unsupported socketpair address");
+				(None, a[3] as i32)
+			}
+			libc::SYS_recvmsg | libc::SYS_sendmsg => {
+				let hdr = a[1];
+				check(d, hdr, size_of::<libc::msghdr>());
+				// SAFETY: guest msghdr checked above, with native x86-64 layout.
+				let msg = unsafe { (hdr as *const libc::msghdr).read_unaligned() };
+				assert!(
+					msg.msg_name.is_null() && msg.msg_controllen == 0,
+					"unsupported socketpair address or control data"
+				);
+				(Some((msg.msg_iov as u64, msg.msg_iovlen as u64)), a[2] as i32)
+			}
+			_ => panic!("unsupported reactor syscall {nr}"),
+		};
+		assert_eq!(
+			flags & !(libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT),
+			0,
+			"unsupported socketpair flags"
+		);
+		let vectors = if let Some((ptr, len)) = iov {
+			assert!(len <= libc::UIO_MAXIOV as u64, "too many guest iovecs");
+			check(d, ptr, len as usize * 16);
+			(0..len)
+				.map(|i| (read_word(d, ptr + i * 16), read_word(d, ptr + i * 16 + 8) as usize))
+				.collect()
+		} else {
+			vec![(a[1], a[2] as usize)]
+		};
+		Self {
+			write,
+			flags,
+			vectors,
+			message,
+		}
+	}
+
+	fn run(&self, d: &mut Dbt, file: &File) -> i64 {
+		let len = self.vectors.iter().fold(0usize, |n, &(_, size)| n.saturating_add(size));
+		let direction = if self.write { INPUT } else { OUTPUT };
+		match &file.kind {
+			Kind::Poll(_) => INVALID,
+			Kind::Event { count, semaphore } => {
+				if len < 8 || self.write && len != 8 {
+					return INVALID;
+				}
+				let mut bytes = [0; 8];
+				if self.write {
+					self.copy(d, &mut bytes);
+					let n = u64::from_ne_bytes(bytes);
+					if n == u64::MAX {
+						return INVALID;
+					}
+					if n >= u64::MAX - count.get() {
+						return AGAIN;
+					}
+					count.set(count.get() + n);
+				} else {
+					if count.get() == 0 {
+						return AGAIN;
+					}
+					let n = if *semaphore { 1 } else { count.get() };
+					self.copy(d, &mut n.to_ne_bytes());
+					count.set(count.get() - n);
+				}
+				changed(d, direction, |target| std::ptr::eq(target, file));
+				8
+			}
+			Kind::Stream { rx, tx } => {
+				let peer = tx.upgrade();
+				let queue = if self.write {
+					let Some(peer) = &peer else {
+						assert!(self.flags & libc::MSG_NOSIGNAL != 0, "unsupported socketpair SIGPIPE");
+						return -(libc::EPIPE as i64);
+					};
+					peer
+				} else {
+					rx
+				};
+				let mut bytes = queue.borrow_mut();
+				let available = if self.write {
+					CAPACITY - bytes.len()
+				} else {
+					bytes.len()
+				};
+				if available == 0 && len > 0 && peer.is_some() {
+					return AGAIN;
+				}
+				let n = available.min(len);
+				if self.write {
+					let offset = bytes.len();
+					bytes.resize(offset + n, 0);
+					self.copy(d, &mut bytes.make_contiguous()[offset..]);
+				} else {
+					self.copy(d, &mut bytes.make_contiguous()[..n]);
+					bytes.drain(..n);
+					if let Some(msg) = self.message {
+						let flags = msg + std::mem::offset_of!(libc::msghdr, msg_flags) as u64;
+						check(d, flags, 4);
+						d.output(flags, 4);
+						// SAFETY: the checked receive header's output flags.
+						unsafe { (flags as *mut i32).write_unaligned(0) };
+					}
+				}
+				drop(bytes);
+				if n > 0 {
+					changed(d, direction, |target| match &target.kind {
+						Kind::Stream { rx, .. } if self.write => Rc::ptr_eq(rx, queue),
+						Kind::Stream { tx, .. } => tx.ptr_eq(&Rc::downgrade(queue)),
+						_ => false,
+					});
+				}
+				n as i64
+			}
+		}
+	}
+
+	fn copy(&self, d: &mut Dbt, mut bytes: &mut [u8]) {
+		for &(addr, len) in &self.vectors {
+			let n = len.min(bytes.len());
+			if n == 0 {
+				continue;
+			}
+			check(d, addr, n);
+			if self.write {
+				// SAFETY: checked guest input and disjoint simulator storage.
+				unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, bytes.as_mut_ptr(), n) };
+			} else {
+				d.output(addr, n as u64);
+				// SAFETY: checked guest output and disjoint simulator storage.
+				unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, n) };
+			}
+			bytes = &mut bytes[n..];
+		}
+	}
+}
+
+#[derive(Clone, Copy)]
+pub enum Sleep {
+	Io { timed: bool },
+	Futex { addr: u64, expected: u32 },
+}
+
+// A futex wake may already have completed in the kernel while its thread queues
+// for the dispatcher lock. Interrupt those calls once to establish that none
+// can return before diagnosing the cycle. Running guest code invalidates the proof.
+pub fn check_deadlock(d: &mut Dbt, current: u64) {
+	if !d
+		.threads
+		.values()
+		.any(|t| matches!(t.sleep, Some(Sleep::Io { timed: false })))
+		|| d.threads
+			.values()
+			.any(|t| matches!(t.sleep, None | Some(Sleep::Io { timed: true })))
+	{
+		return;
+	}
+	// An about-to-enter futex may still return EAGAIN without a wake.
+	if let Some(Sleep::Futex { addr, expected }) = d.threads.get(&current).and_then(|t| t.sleep) {
+		if !addr.is_multiple_of(4) || !d.mem.find(addr).is_some_and(|(_, map)| map.prot & libc::PROT_READ != 0) {
+			return;
+		}
+		// SAFETY: a readable, aligned guest word under the dispatcher lock.
+		if unsafe { (addr as *const u32).read() } != expected {
+			return;
+		}
+	}
+	let mut verifying = false;
+	if !d.checking_waits {
+		for (&tid, thread) in &mut d.threads {
+			if tid != current && matches!(thread.sleep, Some(Sleep::Futex { .. })) {
+				thread.sleep = None;
+				signal::interrupt(thread.host);
+				verifying = true;
+			}
+		}
+	}
+	assert!(verifying, "guest deadlock: all threads in unbounded waits");
+	d.checking_waits = true;
+}
+
+pub struct Wait {
+	file: Rc<File>,
+	pub next: u64,
+	op: Operation,
+}
+
+enum Operation {
+	Poll {
+		addr: u64,
+		max: i32,
+		original: u64,
+		deadline: Option<(libc::timespec, u64)>,
+	},
+	Transfer(Transfer),
+}
+
+impl Wait {
+	pub fn timed(&self) -> bool {
+		matches!(self.op, Operation::Poll { deadline: Some(_), .. })
+	}
+
+	pub fn run(&self, before: u64) -> i64 {
+		// Only the dispatcher's WAKE or an absolute timeout ends this sleep.
+		// signal::wait closes the gap between releasing the lock and sleeping.
+		static IDLE: u32 = 0;
+		let timeout = match &self.op {
+			Operation::Poll {
+				deadline: Some((at, _)),
+				..
+			} => std::ptr::from_ref(at) as u64,
+			_ => 0,
+		};
+		signal::wait(
+			libc::SYS_futex,
+			&[
+				&raw const IDLE as u64,
+				(libc::FUTEX_WAIT_BITSET | libc::FUTEX_PRIVATE_FLAG) as u64,
+				0,
+				timeout,
+				0,
+				libc::FUTEX_BITSET_MATCH_ANY as u32 as u64,
+			],
+			before,
+		)
+	}
+
+	pub fn resume(self, d: &mut Dbt, s: &mut State, expired: bool) -> Outcome {
+		match &self.op {
+			Operation::Poll {
+				addr,
+				max,
+				original,
+				deadline,
+			} => {
+				let ready = poll(d, &self.file, *addr, *max);
+				if ready == 0 {
+					if let Some((_, limit)) = deadline
+						&& (expired || (d.threads.len() == 1 && signal::restarts(d, s).is_none()))
+					{
+						d.clock = d.clock.max(*limit);
+						s.sigmask = *original;
+						return Outcome::Return(0);
+					}
+					return Outcome::Block(Blocked::Io(self));
+				}
+				s.sigmask = *original;
+				Outcome::Return(ready)
+			}
+			Operation::Transfer(io) => {
+				let ret = io.run(d, &self.file);
+				if ret == AGAIN && !self.file.nonblock.get() && io.flags & libc::MSG_DONTWAIT == 0 {
+					Outcome::Block(Blocked::Io(self))
+				} else {
+					Outcome::Return(ret)
+				}
+			}
+		}
+	}
+
+	pub fn interrupted(&self, d: &mut Dbt, s: &mut State, restart: bool) -> super::dispatch::Step {
+		let next = self.next;
+		if let Operation::Poll { original, .. } = self.op {
+			// epoll never restarts. Select the signal under the temporary mask,
+			// saving the original one in the signal frame for sigreturn.
+			super::dispatch::set_result(s, -(libc::EINTR as i64), next);
+			let handler = signal::deliver_masked(d, s, next, original);
+			return d.go(s, handler);
+		}
+		if restart {
+			s.gpr[super::state::reg::RCX] = next;
+			s.gpr[super::state::reg::R11] = s.rflags;
+			d.go(s, next - 2)
+		} else {
+			super::dispatch::returned(d, s, -(libc::EINTR as i64), next)
+		}
+	}
+}
+
+pub fn syscall(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> Outcome {
+	let fd = a[0] as i32;
+	let file = d.reactor.0[&fd].file.clone();
+	let op = match nr {
+		libc::SYS_close => {
+			d.reactor.0.remove(&fd);
+			if Rc::strong_count(&file) == 1 {
+				let peer = match &file.kind {
+					Kind::Stream { tx, .. } => tx.upgrade(),
+					_ => None,
+				};
+				drop(file);
+				// Hangup is delivered regardless of the requested interests.
+				changed(d, HUP, |target| {
+					matches!(&target.kind, Kind::Stream { rx, .. }
+					if peer.as_ref().is_some_and(|peer| Rc::ptr_eq(rx, peer)))
+				});
+			}
+			return Outcome::Return(0);
+		}
+		libc::SYS_fcntl => return Outcome::Return(fcntl(&mut d.reactor, fd, a[1] as i32, a[2] as i32)),
+		libc::SYS_ioctl if a[1] == libc::FIONBIO => {
+			check(d, a[2], 4);
+			// SAFETY: FIONBIO takes one guest int, checked above.
+			file.nonblock.set(unsafe { (a[2] as *const i32).read_unaligned() } != 0);
+			return Outcome::Return(0);
+		}
+		libc::SYS_epoll_ctl => {
+			let ret = d.reactor.control(a, d);
+			if ret == 0 {
+				wake(d);
+			}
+			return Outcome::Return(ret);
+		}
+		libc::SYS_epoll_wait | libc::SYS_epoll_pwait | libc::SYS_epoll_pwait2 => {
+			let span = if nr == libc::SYS_epoll_pwait2 {
+				if a[3] == 0 {
+					None
+				} else {
+					let sec = read_word(d, a[3]);
+					let ns = read_word(d, a[3] + 8);
+					if sec > i64::MAX as u64 || ns >= 1_000_000_000 {
+						return Outcome::Return(INVALID);
+					}
+					Some(sec.saturating_mul(1_000_000_000).saturating_add(ns))
+				}
+			} else {
+				u64::try_from(a[3] as i32).ok().map(|ms| ms * 1_000_000)
+			};
+			let original = s.sigmask;
+			if nr != libc::SYS_epoll_wait && a[4] != 0 {
+				if a[5] != 8 {
+					return Outcome::Return(INVALID);
+				}
+				s.sigmask = read_word(d, a[4]) & !signal::UNBLOCKABLE;
+			}
+			if span == Some(0) {
+				s.sigmask = original;
+				return Outcome::Return(poll(d, &file, a[1], a[2] as i32));
+			}
+			let deadline = span.map(|ns| super::dispatch::deadline(d.clock, d.clock.saturating_add(ns)));
+			Operation::Poll {
+				addr: a[1],
+				max: a[2] as i32,
+				original,
+				deadline,
+			}
+		}
+		_ => Operation::Transfer(Transfer::new(d, nr, a)),
+	};
+	Wait { file, next, op }.resume(d, s, false)
+}
