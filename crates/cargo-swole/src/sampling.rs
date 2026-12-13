@@ -100,7 +100,7 @@ impl Samples {
 
 	/// `sampler`'s samples of `user`'s instruction pointers and their weights, a sample each, and the
 	/// kernel's.
-	#[cfg(test)]
+	#[cfg(all(test, target_arch = "x86_64"))]
 	pub(crate) fn of(sampler: Sampler, user: &[(u64, u64)], kernel: u64) -> Self {
 		Self {
 			user: user.iter().copied().collect(),

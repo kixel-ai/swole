@@ -425,6 +425,17 @@ impl Observations {
 		self.metadata(path, hash.finalize());
 	}
 
+	/// Of a filesystem setup statted, only its type enters the series: its free space and inode
+	/// counts move run to run.
+	pub fn statfs_value(&mut self, pc: u64, path: &Path, output: u64) {
+		if self.interpreter.contains(&pc) {
+			return;
+		}
+		// SAFETY: the kernel succeeded, so `output` holds the whole structure.
+		let kind = unsafe { (output as *const libc::statfs).read_unaligned() }.f_type;
+		self.metadata(path, blake3::hash(&kind.to_le_bytes()));
+	}
+
 	/// Host state setup saw at `path`, which enters the series by its digest unless the run or
 	/// its checkout owns the path.
 	pub fn metadata(&mut self, path: &Path, digest: blake3::Hash) {

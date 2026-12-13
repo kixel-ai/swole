@@ -1,5 +1,5 @@
 //! Process-local readiness for mio. The kernel reserves descriptor numbers only. The
-//! counter, socket buffers, ready list and deadlines all belong to the guest.
+//! counter, socket buffers, ready list, inotify watches and deadlines all belong to the guest.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
@@ -40,8 +40,17 @@ type Buffer = RefCell<VecDeque<u8>>;
 
 enum Kind {
 	Poll(RefCell<VecDeque<Watch>>),
-	Event { count: Cell<u64>, semaphore: bool },
-	Stream { rx: Rc<Buffer>, tx: Weak<Buffer> },
+	Event {
+		count: Cell<u64>,
+		semaphore: bool,
+	},
+	Stream {
+		rx: Rc<Buffer>,
+		tx: Weak<Buffer>,
+	},
+	/// Nothing outside the guest changes its files while it runs, so no watch ever fires. Each
+	/// watch descriptor is its file's, numbered from one in the order setup first watched it.
+	Inotify(RefCell<Vec<Option<(u64, u64)>>>),
 }
 
 struct Watch {
@@ -63,6 +72,7 @@ impl File {
 				};
 				(INPUT * u32::from(!rx.borrow().is_empty())) | (OUTPUT * u32::from(tx.borrow().len() < CAPACITY))
 			}
+			Kind::Inotify(_) => 0,
 			Kind::Poll(_) => panic!("unsupported nested epoll"),
 		}
 	}
@@ -171,6 +181,13 @@ fn read_word(d: &Dbt, addr: u64) -> u64 {
 pub fn create(d: &mut Dbt, nr: i64, a: [u64; 6]) -> i64 {
 	let flags = a[1] as i32;
 	match nr {
+		libc::SYS_inotify_init1 => {
+			let flags = a[0] as i32;
+			if flags & !(libc::IN_CLOEXEC | libc::IN_NONBLOCK) != 0 {
+				return INVALID;
+			}
+			d.reactor.open(Kind::Inotify(RefCell::default()), flags) as i64
+		}
 		libc::SYS_epoll_create1 => {
 			if a[0] as i32 & !libc::EPOLL_CLOEXEC != 0 {
 				return INVALID;
@@ -214,6 +231,40 @@ pub fn create(d: &mut Dbt, nr: i64, a: [u64; 6]) -> i64 {
 		}
 		_ => unreachable!(),
 	}
+}
+
+fn watches(d: &Dbt, fd: i32) -> Option<std::cell::RefMut<'_, Vec<Option<(u64, u64)>>>> {
+	match &d.reactor.0.get(&fd)?.file.kind {
+		Kind::Inotify(watches) => Some(watches.borrow_mut()),
+		_ => None,
+	}
+}
+
+/// `inotify_add_watch` on the guest's inotify descriptor `fd` of the file `found` names by its
+/// device and inode, or the error finding it.
+pub fn add_watch(d: &Dbt, fd: i32, found: Result<(u64, u64), i64>) -> i64 {
+	let Some(mut watches) = watches(d, fd) else {
+		return INVALID;
+	};
+	let file = match found {
+		Ok(file) => Some(file),
+		Err(err) => return err,
+	};
+	let index = watches.iter().position(|&watched| watched == file).unwrap_or_else(|| {
+		watches.push(file);
+		watches.len() - 1
+	});
+	index as i64 + 1
+}
+
+/// `inotify_rm_watch` of watch `wd`, which keeps its number so a later watch never reuses it, as
+/// in the kernel.
+pub fn rm_watch(d: &Dbt, fd: i32, wd: i32) -> i64 {
+	let removed = watches(d, fd).and_then(|mut watches| {
+		let i = usize::try_from(wd).ok()?.checked_sub(1)?;
+		watches.get_mut(i)?.take()
+	});
+	if removed.is_some() { 0 } else { INVALID }
 }
 
 fn fcntl(reactor: &mut Reactor, fd: i32, op: i32, arg: i32) -> i64 {
@@ -390,6 +441,9 @@ impl Transfer {
 		let direction = if self.write { INPUT } else { OUTPUT };
 		match &file.kind {
 			Kind::Poll(_) => INVALID,
+			Kind::Inotify(_) if self.write => INVALID,
+			// No event ever arrives to read.
+			Kind::Inotify(_) => AGAIN,
 			Kind::Event { count, semaphore } => {
 				if len < 8 || self.write && len != 8 {
 					return INVALID;

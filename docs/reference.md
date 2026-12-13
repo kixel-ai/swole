@@ -488,7 +488,8 @@ purpose. So swole hashes what each benchmark reads:
 - and at run time, each object its processes map as code outside the checkout and its build (whose
   own code the count already follows, so a rebuilt `--program` keeps its series), by a digest of
   its contents, what
-  `uname` and each `stat` outside the loader returned, by a digest, and the names of the
+  `uname` and each `stat` outside the loader returned, and the type of each filesystem a `statfs`
+  outside it found (not its free space or inode counts, which move run to run), by a digest, and the names of the
   launch's variables, which [place](#paths-and-the-environment) each value.
 
 The variables swole's harness or launch sets, and those Cargo sets for a build or a launch
@@ -524,7 +525,7 @@ The path hash has four limits, each a read that can change a count while the has
   directory links keeps its series when the two links swap targets
   ([#169](https://github.com/kixel-ai/swole/issues/169)).
 
-SwoleSim records each path a process opens, stats, lists, reads as a link, or checks access to,
+SwoleSim records each path a process opens, stats, lists, reads as a link, watches with inotify, or checks access to,
 at the system call, so glibc's own internal calls and a raw `syscall` are seen too, and
 `getcwd`, with the error it found, if any, and a link's target, relative to the directory swole
 runs in when under it; a process's look at itself, under

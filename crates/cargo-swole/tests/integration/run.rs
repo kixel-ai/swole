@@ -3862,6 +3862,12 @@ fn linux_reactor() {
 	reactor::replacement();
 	reactor::current(&reactor::current_runtime());
 	reactor::workers(&reactor::workers_runtime());
+	let fds = reactor::descriptors();
+	reactor::quiet(fds);
+	for fd in fds {
+		// SAFETY: each descriptor is open and closed once.
+		assert_eq!(unsafe { libc::close(fd) }, 0);
+	}
 }
 
 #[test]
@@ -3886,6 +3892,8 @@ fn workers(rt: &mut tokio::runtime::Runtime) { reactor::workers(rt); }
 fn idle(rt: &mut tokio::runtime::Runtime) { rt.block_on(std::future::ready(())); }
 #[swole::bench]
 fn readiness() { reactor::readiness(); reactor::counter(); reactor::replacement(); }
+#[swole::bench(setup = reactor::descriptors)]
+fn descriptors(fds: &mut [i32; 2]) { reactor::quiet(*fds); }
 #[swole::bench]
 fn masked() {
 	extern "C" fn handled(_: i32) {}
@@ -3946,7 +3954,7 @@ fn main() { swole::main(); }
 			serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
 		report["benchmarks"].clone()
 	};
-	let first = run(&["current", "workers", "idle", "readiness", "masked"]);
+	let first = run(&["current", "workers", "idle", "readiness", "descriptors", "masked"]);
 	let exact = &first["a/benches/e.rs::current"];
 	assert_eq!(exact["threaded"], false);
 	assert_eq!(exact["head"], run(&["current"])["a/benches/e.rs::current"]["head"]);

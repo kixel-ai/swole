@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::MetadataExt as _;
 
 use super::jit::{self, Exit, Jit, Special};
 use super::mem::{self, Mem};
@@ -1009,7 +1010,45 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 	let vpid = d.vpid();
 	d.observe.syscall(next);
 	Outcome::Return(match nr as i64 {
-		libc::SYS_epoll_create1 | libc::SYS_eventfd2 | libc::SYS_socketpair => reactor::create(d, nr as i64, a),
+		libc::SYS_epoll_create1 | libc::SYS_eventfd2 | libc::SYS_socketpair | libc::SYS_inotify_init1 => {
+			reactor::create(d, nr as i64, a)
+		}
+		libc::SYS_inotify_init => reactor::create(d, libc::SYS_inotify_init1, [0; 6]),
+		libc::SYS_inotify_add_watch => {
+			let mask = a[2] as u32;
+			let path = d.observe.path(libc::AT_FDCWD, path_bytes(&d.mem, a[1]));
+			assert!(
+				d.mode == 0,
+				"its measured call called inotify_add_watch on {}",
+				path.display()
+			);
+			assert_eq!(
+				mask & libc::IN_MASK_CREATE,
+				0,
+				"unsupported inotify_add_watch IN_MASK_CREATE"
+			);
+			// Whether the path is there, and which file it names, decide the result: the error, or
+			// the watch descriptor a file already watched shares.
+			let found = if mask & libc::IN_ALL_EVENTS == 0 {
+				Err(-(libc::EINVAL as i64))
+			} else {
+				let meta = if mask & libc::IN_DONT_FOLLOW != 0 {
+					std::fs::symlink_metadata(&path)
+				} else {
+					std::fs::metadata(&path)
+				};
+				match meta {
+					Ok(meta) if mask & libc::IN_ONLYDIR != 0 && !meta.is_dir() => Err(-(libc::ENOTDIR as i64)),
+					Ok(meta) => Ok((meta.dev(), meta.ino())),
+					Err(err) => Err(-i64::from(err.raw_os_error().expect("an OS error"))),
+				}
+			};
+			let ret = reactor::add_watch(d, a[0] as i32, found);
+			d.observe
+				.file(false, "inotify_add_watch", ret, 0, &path, mask.to_string().as_bytes());
+			ret
+		}
+		libc::SYS_inotify_rm_watch => reactor::rm_watch(d, a[0] as i32, a[1] as i32),
 		libc::SYS_epoll_ctl
 		| libc::SYS_epoll_wait
 		| libc::SYS_epoll_pwait
@@ -1351,6 +1390,26 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			d.observe.file(false, call, ret, flags, &path, detail);
 			if ret == 0 {
 				d.observe.stat_value(next, &path, call == "statx", output);
+			}
+			ret
+		}
+		libc::SYS_statfs | libc::SYS_fstatfs => {
+			let (path, call) = if nr as i64 == libc::SYS_statfs {
+				(d.observe.path(libc::AT_FDCWD, path_bytes(&d.mem, a[0])), "statfs")
+			} else {
+				let fd = a[0] as i32;
+				assert!(
+					!d.reactor.owns(fd) && !d.virtual_fds.contains_key(&fd),
+					"unsupported fstatfs on guest descriptor {fd}"
+				);
+				(observe::fd_path(fd), "fstatfs")
+			};
+			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
+			d.output(a[1], std::mem::size_of::<libc::statfs>() as u64);
+			let ret = raw(nr, a);
+			d.observe.file(false, call, ret, 0, &path, b"");
+			if ret == 0 {
+				d.observe.statfs_value(next, &path, a[1]);
 			}
 			ret
 		}
@@ -1750,7 +1809,11 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		}
 		libc::SYS_fcntl => {
 			assert!(d.mode == 0, "its measured call queried descriptor {}", a[0]);
-			assert_eq!(a[1], libc::F_GETFD as u64, "unsupported fcntl operation {}", a[1]);
+			assert!(
+				matches!(a[1] as i32, libc::F_GETFD | libc::F_GETFL | libc::F_SETFL),
+				"unsupported fcntl operation {}",
+				a[1]
+			);
 			raw(nr, a)
 		}
 		libc::SYS_ioctl => match a[1] {
