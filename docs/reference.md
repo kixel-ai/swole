@@ -13,7 +13,7 @@ tree:
   third-party service in the loop.
 - `swole bench`, what gates a release, [times](#bench) them by wall clock on x86_64 or aarch64 Linux
   with glibc, macOS, or x86_64 Windows, alone or paired with a base commit's, beside what each process
-  used and every perf counter the host's [capabilities](#capabilities) allow (none on Windows).
+  used and the basic perf counters the host's [capabilities](#capabilities) allow (only on x86_64 Linux).
 
 Each mode also counts each harness benchmark's [heap allocations](#allocations), with no
 privilege: `sim` in the same SwoleSim pass as its counts, and `bench` in a pass of its own, where
@@ -36,12 +36,13 @@ cargo binstall cargo-swole
 nix run github:kixel-ai/swole -- sim --out metrics.json
 ```
 
-Use a runner and harness from the same release: the runner refuses a harness whose crate
-version differs from its own, and `cargo install --locked cargo-swole@<version>` pins one. A Git
-or Nix build of a revision pairs with the harness at that same revision, since two revisions
-sharing a version pass the check. `sim` and `inspect` (but not `inspect --native`) run on
-x86_64 Linux alone, where SwoleSim runs, and need nothing else installed; outside Nix, put
-`objdump` on `PATH` for `inspect`.
+The runner and harness share a wire protocol version rather than a release: the runner refuses a
+harness speaking another protocol, which only changes when their contract breaks, and the error
+names the side to upgrade. Between releases the protocol may change without a raise, so a Git or
+Nix build of a revision pairs with the harness at that same revision. An exact `swole = "=<version>"`
+requirement is no longer needed: a caret requirement lets `cargo update -p swole` and Dependabot
+move the harness. `sim` and `inspect` (but not `inspect --native`) run on x86_64 Linux alone, where
+SwoleSim runs, and need nothing else installed; outside Nix, put `objdump` on `PATH` for `inspect`.
 
 Run `swole --help` for the installed runner's full command and option list; every subcommand
 also takes `--help` or `-h`.
@@ -277,10 +278,11 @@ unstable `host` config's rustflags, which swole would not merge. Where nothing s
 Each target lists its benchmarks first: a harness target by evaluating their args without running
 a setup or a call (`SWOLE_LIST=1`); any other target, such as Criterion's, runs as its `main`
 does with no arguments, and lists none.
-swole runs a harness target only when the `swole` it was built with, whose version its listing
-prints, comes from swole's own release, and the harness refuses a swole of any other, which passes
-its version in `SWOLE_VERSION`: either fails before measuring anything, naming both versions and
-how to align them, since what the two say to each other changes in any release. Then each benchmark runs alone in
+swole runs a harness target only when the `swole` it was built with, whose wire protocol its
+listing prints (`swole protocol <n>`), speaks swole's own, and the harness refuses a swole of any
+other, which passes its protocol in `SWOLE_PROTOCOL`: either fails before measuring anything,
+naming both protocols and which side to upgrade. The protocol is an integer raised only when the
+environment and stdout contract between the two breaks, so releases that keep it pair freely. Then each benchmark runs alone in
 its own SwoleSim process, through the harness's `SWOLE_BENCH`. A target that lists no benchmark
 through the harness, such as one whose `#[bench]`es are all compiled out on the host or have empty
 args, a plain `main`, or one written with Criterion, adds none, and swole names it on stderr; a run
@@ -385,7 +387,8 @@ estimated cycles, from the profile SwoleSim already writes (the first run's, mar
 benchmark counts more than once), each with its share of the benchmark's estimated cycles and the
 direct caller whose calls cost most, so a suite triages without a `swole inspect` of each
 benchmark. A suite of more than 10 benchmarks prints each one's hottest alone, a line each, and
-`--all-details` all three. `--report` writes each benchmark's ten hottest as `functions`, hottest
+`--all-details` all three. Above 50 benchmarks, stdout's tables hold only the 50 costliest by
+estimated cycles (see [Output](#output)). `--report` writes each benchmark's ten hottest as `functions`, hottest
 first: each one's `function` and `object`, its `share`, its `self` count of every measure, and up
 to three `callers`, the costliest first, each with how many `calls` it made and their `inclusive`
 instructions and estimated cycles, what the callee and all it called in turn ran, leaving out a
@@ -635,9 +638,9 @@ one side's spread alone, it is marked `~` and gives no verdict. `sim` then names
 benchmark the details print, in their order, the three to five functions whose own cost moved it most, from the profiles SwoleSim already writes
 (the first run's, marked when the benchmark counts more than once), with a function one side's profile lacks
 marked, and then the [sites](#sites) behind each allocation change. `swole bench <base>` times
-both checkouts [paired](#bench). Both sides' harness targets must resolve `swole` to the runner's own
-release, as [What it counts](#what-it-counts) requires, so a base from before a `swole` upgrade
-fails the run. One directory
+both checkouts [paired](#bench). Both sides' harness targets must speak the runner's wire protocol, as
+[What it counts](#what-it-counts) requires, so a base whose `swole` predates a protocol raise
+fails the run (a base on an unreleased Git revision between raises is not caught). One directory
 counts both sides, so a path the build compiles in, such as a panic's location, is the same in
 each and moves neither count. The worktree sits outside the repository, so no
 `.cargo/config.toml` but each side's own configures its build, and is kept so its build stays
@@ -722,7 +725,7 @@ test sandbox through the executable batches run through, whose confinement decid
 
 | check | for | probes |
 | --- | --- | --- |
-| `bench_counters` | `bench` | the counters `bench` opens, on its own PMU |
+| `bench_counters` | `bench` | the counters `bench` opens, on its own PMU; `unsupported`, with nothing to grant, off x86_64 Linux |
 | `sampling` | `inspect --native` | `cycles:pp`, for [native inspection](#inspect); a refusal on a host that already grants perf access, as a container's seccomp gives, is `indeterminate` |
 | `sim_cpu_features` | `sim`, `inspect` | the [CPU features SwoleSim hides](#cpu-features-swolesim-hides), from the host's CPUID beside the guest's |
 | `stack_limit` | `bench` | room for a padded launch |
@@ -805,7 +808,7 @@ Windows, each runs its original executable, so a DLL beside it still loads.
 `swole bench <base>` builds `<base>` in the worktree a compare keeps, then the working tree,
 and times each benchmark both have in four processes of each side, the base's and the head's, alive together,
 so a benchmark whose setup holds much memory holds it eight times over while it is timed.
-Both sides' harnesses must match the runner's release or Git revision.
+Both sides' harnesses must speak the runner's wire protocol, as for `sim`.
 It pairs samples when both sides use the same kind of timer, taking one sample of each side in
 an order drawn anew for each pair, from a process of each side that takes turns so every base
 process pairs with every head process as often as any other, so load
@@ -913,7 +916,7 @@ PMU. Each benchmark starts on every CPU swole
 may time on, so one that checks at setup that it may use the host's CPUs can, and narrows to the
 one CPU, in a new process, once its first call runs no other thread. One whose first call runs
 another thread would have its threads serialized on one CPU, so it keeps every CPU, and the run
-says so; its counter passes run there too, and count every thread, as above. One whose threads
+says so; its counting processes run there too, and count every thread, as above. One whose threads
 start only later is timed and counted again on them.
 
 Windows pins no CPU: on a hybrid host, every timed pass runs on the performance cores, on
@@ -1047,10 +1050,7 @@ does, each where the run took what it divides, into the details table and `--rep
   measures both, sampled between the least
   and most one sample was, since the scheduler moves it. Under one, the process was off the CPU,
   as on a lock or I/O, or when the host ran something else; over one, it ran threads in parallel,
-  any of the process's beside the benchmark's own included;
-- under `bench`, an `estimated clock:u` in GHz, the counted cycles over the timed process's user
-  time, which also holds what a sample ran between calls. The estimate requires the user-time
-  range to stay above zero.
+  any of the process's beside the benchmark's own included.
 
 A ratio of a sampled measure is sampled, its spread the widest its inputs' allow. A percentage's
 change shows in points (`pp`).
@@ -1071,7 +1071,8 @@ A sampled measure counts only past its spread, a side counted once past its one 
 
 A standalone `sim` or `bench` run flags where each benchmark is worth investigating,
 after its other tables: a `Findings to investigate` table, every finding of a suite of at most ten
-benchmarks or with `--all-details`, else each one's likeliest, and in `--report` each benchmark's
+benchmarks or with `--all-details`, else each one's likeliest, of only a standalone `sim`'s 50
+costliest benchmarks above 50 (see [Output](#output)), and in `--report` each benchmark's
 `findings`, the likeliest first. Each holds its `kind`, its `impact` (how far past its threshold its
 evidence is, the bound nearest the threshold over it, or the reverse for a measure that must stay
 over one), its `severity` (`high` from 4, `medium` from 2, else `low`), a `summary` saying where to
@@ -1095,7 +1096,7 @@ is past: its least above a threshold, its most below one.
 
 `sim` counts one call after one warm-up, whose cold caches and predictors put a short
 call past every MPKI threshold, so there an MPKI or branch miss rate flags only once the call took
-10,000 misses or more in every sample, and a low IPC only once it ran 10,000,000 instructions. A fault's count
+10,000 misses or more in every sample. A fault's count
 covers a sample's setup beside its calls, so its finding names either, and `bench` reports each
 fault count with the least and most a sample took a call. A call's `retained_bytes` flags nothing: the harness drops a returned value
 after the call, and a dropped input frees memory, so only growth across calls would show a leak.
@@ -1173,7 +1174,10 @@ by its change. The details table shows benchmarks that moved, were added or remo
 timer kind. Of each, it prints only the rows that moved, with a note of what it
 left out; a suite of at most ten benchmarks prints every one, and `--all-details` every row of
 every one. A run without a base moves nothing, so a suite of more than ten prints no details,
-and says so. `--report` holds them all. A change from an exact zero shows the absolute change, as
+and says so. A standalone `sim` of more than 50 benchmarks prints only the 50 costliest by
+estimated cycles, ties by instructions then name, in every table, the counts, caveats, hot
+functions, and findings alike, so stdout stays a size an agent reads whole; one line under the
+counts says how many it left out. `--all-details` prints every benchmark. `--report` holds them all. A change from an exact zero shows the absolute change, as
 `+3`, rather than a percentage of none.
 
 `--out` writes each benchmark's headline measures, available heap allocation measures, and

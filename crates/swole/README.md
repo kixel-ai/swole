@@ -6,9 +6,9 @@ parallel, and times by wall clock, alone or paired with a base commit's, for Kix
 benchmark written for it needs no other benchmarking crate.
 
 Add the harness with `cargo add --dev swole`, add this to `Cargo.toml`, and put the Rust code
-below in `benches/example.rs`. Use a runner and harness from the same release: install the
-[runner](https://github.com/kixel-ai/swole/blob/main/README.md) with `cargo install --locked cargo-swole`, and upgrade both together.
-It refuses a harness whose version differs from its own.
+below in `benches/example.rs`. Install the
+[runner](https://github.com/kixel-ai/swole/blob/main/README.md) with `cargo install --locked cargo-swole`.
+It refuses a harness speaking another wire protocol, which changes only when their contract breaks, naming which to upgrade.
 
 ```toml
 [[bench]]
@@ -74,7 +74,7 @@ Run the example with the matching runner on `PATH`.
 cargo bench         # each benchmark once, natively
 swole sim           # each one counted under SwoleSim
 swole sim main      # each one's change from main
-swole bench         # each one timed, with every counter
+swole bench         # each one timed, with basic counters
 swole bench main    # each one timed beside main's
 ```
 
@@ -190,9 +190,9 @@ and before that `swole throughput <bytes|items> <n> <name>` for one that declare
 `swole recorded <value> <counter> <name>` for each [counter](#recorded-counts) the call added to. Natively the requests are instructions that do nothing, so `cargo bench` and
 `cargo test --benches` run each case once as a check. With `SWOLE_BENCH` set to a name, it
 runs that benchmark alone, which swole sets on each job. With `SWOLE_LIST=1` it prints
-`swole version <version>`, its crate's, then each
+`swole protocol <n>`, the wire protocol it speaks, then each
 `swole ran <name>` without setting up or calling any, as `swole list` reads them. Under either,
-it runs only when `SWOLE_VERSION` names its own version, as swole of the same release sets it. It takes no arguments but
+it runs only when `SWOLE_PROTOCOL` names its own protocol, as a swole speaking it sets it. It takes no arguments but
 Cargo's own `--bench` and `--quiet`; swole's `--benchmarks` chooses benchmarks.
 
 With `SWOLE_TIME=1` as well, it sets that benchmark up and then times it, a sample for

@@ -309,8 +309,7 @@ fn times_each_harness_benchmark() {
 			"{unstable} {instructions}"
 		);
 		assert!(head("alone")["IPC:u"]["value"].as_f64().unwrap() > 0.0);
-		// What derives from the counters: misses a thousand instructions where the PMU counts them,
-		// and an estimate of the clock from user time.
+		// What derives from the counters: misses a thousand instructions where the PMU counts them.
 		let alone = head("alone");
 		if counted.contains(&"branch-misses:u") {
 			assert_eq!(alone["branch MPKI:u"]["unit"], "MPKI", "{alone}");
@@ -321,14 +320,6 @@ fn times_each_harness_benchmark() {
 		}
 		if counted.contains(&"cache-misses:u") {
 			assert_eq!(alone["cache MPKI:u"]["unit"], "MPKI", "{alone}");
-		}
-		// User time is counted in scheduler ticks, so on a loaded host a sample can see none, and a
-		// clock over a user time that may be zero is unbounded, so none is estimated.
-		let user = &alone["user time"];
-		if user.get("lower").unwrap_or(&user["value"]).as_f64().unwrap() > 0.0 {
-			assert_eq!(alone["estimated clock:u"]["unit"], "GHz", "{alone}");
-		} else {
-			assert!(alone.get("estimated clock:u").is_none(), "{alone}");
 		}
 		// And each counter per byte, cycles among them where the host counts them.
 		let sized = head("sized[2000]");

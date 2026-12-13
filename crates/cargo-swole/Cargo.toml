@@ -1,6 +1,6 @@
 [package]
 name = "cargo-swole"
-description = "Count each benchmark's instructions under its own x86_64 simulator or with perf counters, in parallel, and time them with every counter, paired with a base commit's"
+description = "Count each benchmark's instructions under its own x86_64 simulator, in parallel, and time them with basic perf counters, paired with a base commit's"
 readme = "../../README.md"
 version.workspace = true
 edition.workspace = true

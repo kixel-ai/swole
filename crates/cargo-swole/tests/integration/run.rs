@@ -1307,7 +1307,7 @@ fn main() {
 	if std::env::var_os("SWOLE_TEST_LIST_OTHER").is_some() {
 		// Lists `other`, then dumps its count under `spin`'s name.
 		if std::env::var_os("SWOLE_LIST").is_some() {
-			println!("swole version {}\nswole ran other", std::env::var("SWOLE_VERSION").unwrap());
+			println!("swole protocol {}\nswole ran other", std::env::var("SWOLE_PROTOCOL").unwrap());
 		} else {
 			use callgrind::*;
 			request(ZERO_STATS, 0);
@@ -2844,6 +2844,32 @@ fn main() {
 	assert!(file.section_by_name(".debug_line").is_some());
 	assert!(file.symbols().next().is_some());
 
+	// A runner of another protocol, or one that predates them, fails a listing or a run before
+	// it lists or runs anything.
+	for (only, protocol) in [
+		("SWOLE_BENCH", Some("2")),
+		("SWOLE_LIST", Some("0")),
+		("SWOLE_LIST", None),
+	] {
+		let mut command = Command::new(executable(&first));
+		command.env(
+			only,
+			if only == "SWOLE_LIST" {
+				"1"
+			} else {
+				"a/benches/x.rs::spin"
+			},
+		);
+		if let Some(protocol) = protocol {
+			command.env("SWOLE_PROTOCOL", protocol);
+		}
+		let out = command.output().unwrap();
+		let stderr = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success(), "{stderr}");
+		assert!(stderr.contains("protocol 1"), "{stderr}");
+		assert!(!String::from_utf8_lossy(&out.stdout).contains("swole "), "{stderr}");
+	}
+
 	// Timing builds the same flags, and so does counting natively where the host can.
 	let out = swole(&first, &["bench"]);
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -3121,6 +3147,8 @@ fn doctor_reports_each_check_and_changes_nothing() {
 fn swolesim_repeats_and_measures_heap_in_one_pass() {
 	let repo = scratch("swolesim");
 	reader(&repo);
+	// mov eax, 43; ret, which a benchmark reads over its own translated code.
+	std::fs::write(repo.join("a/code.bin"), [0xb8, 43, 0, 0, 0, 0xc3]).unwrap();
 	std::fs::write(
 		repo.join("a/benches/e.rs"),
 		r#"use std::hint::black_box;
@@ -3280,23 +3308,60 @@ fn executable_path() -> std::path::PathBuf {
 	std::env::current_exe().unwrap()
 }
 
-#[swole::bench]
-fn writable_code() {
-	unsafe extern "C" {
-		fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+/// A private anonymous page, readable, writable and executable, holding `code`.
+fn writable_code(code: &[u8]) -> *mut u8 {
+	// SAFETY: maps a fresh page, then writes the code within it.
+	unsafe {
+		let page = mmap(std::ptr::null_mut(), 4096, 7, 0x22, -1, 0);
+		assert_ne!(page as isize, -1);
+		page.copy_from_nonoverlapping(code.as_ptr(), code.len());
+		page
 	}
-	// SAFETY: a private anonymous page, readable, writable and executable.
-	unsafe { assert_ne!(mmap(std::ptr::null_mut(), 4096, 7, 0x22, -1, 0) as isize, -1) };
+}
+
+// Writable code patched as it runs, by itself and from outside: each call runs the latest bytes.
+#[swole::bench]
+fn patched_code() -> i32 {
+	// mov byte ptr [rip + 1], 43; mov eax, 42; ret: the first instruction rewrites the second's
+	// immediate before it runs.
+	let page = writable_code(&[0xc6, 0x05, 1, 0, 0, 0, 43, 0xb8, 42, 0, 0, 0, 0xc3]);
+	// SAFETY: the page holds a function returning its patched immediate.
+	unsafe {
+		let f: extern "C" fn() -> i32 = std::mem::transmute(page);
+		assert_eq!(f(), 43);
+		// What the first instruction stores, rewritten once both were translated.
+		*page.add(6) = 44;
+		assert_eq!(f(), 44);
+		let sum = f() + black_box(f());
+		assert_eq!(munmap(page, 4096), 0);
+		sum
+	}
+}
+
+// The kernel's read over translated writable code, which the next call runs.
+fn read_code_setup() -> usize {
+	let page = writable_code(&[0xb8, 42, 0, 0, 0, 0xc3]);
+	// SAFETY: the page holds `mov eax, imm32; ret`, before and after the read.
+	unsafe {
+		let f: extern "C" fn() -> i32 = std::mem::transmute(page);
+		assert_eq!(f(), 42);
+		let code = std::slice::from_raw_parts_mut(page, 6);
+		std::fs::File::open("code.bin").unwrap().read_exact(code).unwrap();
+		assert_eq!(f(), 43);
+	}
+	page as usize
+}
+
+#[swole::bench(setup = read_code_setup)]
+fn read_code(page: &mut usize) -> i32 {
+	// SAFETY: the setup's page holds `mov eax, 43; ret`.
+	let f: extern "C" fn() -> i32 = unsafe { std::mem::transmute(*page) };
+	f()
 }
 
 // Write-then-protect JIT code: each rewrite must run, never a stale translation of the last.
 #[swole::bench]
 fn jit_code() -> i32 {
-	unsafe extern "C" {
-		fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
-		fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
-		fn munmap(addr: *mut u8, len: usize) -> i32;
-	}
 	// SAFETY: the page holds `mov eax, imm32; ret` whenever it is executable.
 	unsafe {
 		let page = mmap(std::ptr::null_mut(), 4096, 3, 0x22, -1, 0);
@@ -3554,6 +3619,8 @@ fn main() { swole::main(); }
 		"short_loop_branches",
 		"absolute_sleep",
 		"jit_code",
+		"patched_code",
+		"read_code",
 		"cache_geometry",
 		"signals",
 	] {
@@ -3572,6 +3639,13 @@ fn main() { swole::main(); }
 		handed.unwrap()["head"]["instructions"]["value"].as_f64().unwrap() > 10_000.0,
 		"the worker's loop counts"
 	);
+	// Writable code's traps and retranslations repeat exactly, as each call is attributed.
+	let [patched, again] = [(); 2].map(|()| {
+		let (err, row) = run("patched_code", true, "abc");
+		row.unwrap_or_else(|| panic!("{err}"))
+	});
+	assert_eq!(patched["head"], again["head"]);
+	assert_eq!(patched["functions"], again["functions"]);
 	// A REP instruction counts an instruction and its accesses per iteration it ran (an empty one
 	// counts its instruction alone), backward as forward, and an early exit stops the count.
 	let counts = |name: &str| {
@@ -3594,7 +3668,6 @@ fn main() { swole::main(); }
 		("direct", "its measured call read the environment array"),
 		("file", "its measured call called"),
 		("executable_path", "its measured call called readlink on /proc/self/exe"),
-		("writable_code", "writable and executable guest memory is unsupported"),
 		("overflow", "has overflowed its stack"),
 		("overflow", "SwoleSim's guest died of signal 6"),
 		// Its first, unmeasured call replaces the harness with /bin/true.

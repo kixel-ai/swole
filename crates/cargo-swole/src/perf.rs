@@ -323,12 +323,15 @@ impl Host {
 	}
 }
 
+/// Whether `bench` counts hardware events on this target: a count runs under the thread-counting
+/// preload, which swole builds for x86_64 Linux alone.
+pub const COUNTS: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+
 impl Perf {
 	/// The counters this host lets swole open, or why none.
 	#[cfg(target_os = "linux")]
 	fn probe(paranoid: Option<i32>, perfmon: bool) -> Result<Self, String> {
-		// A count runs under the thread-counting preload, which swole builds for x86_64 alone.
-		if !cfg!(target_arch = "x86_64") {
+		if !COUNTS {
 			return Err("perf counters are x86_64 Linux's, where swole's preload counts threads".to_owned());
 		}
 		match paranoid {
