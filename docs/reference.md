@@ -481,8 +481,8 @@ The `sysinfo` system call, which glibc's `sysconf(_SC_PHYS_PAGES)` makes, stays 
 `/proc/filesystems` lists a fixed set of filesystems from a stock x86-64 Linux kernel.
 A process's own command line, at `/proc/self/cmdline`, `/proc/thread-self/cmdline`, or
 `/proc/<its pid>/cmdline`, reads the `argv` it was launched or `execve`d with, the bytes its stack
-already holds, whose first, the launch's `/tmp/swole-<16 hex digits>/<name>`, is as long on every
-run though its digits differ; any other process's `/proc/<pid>` stays the host's, and reading it
+already holds. The runner's own launch's first is `/tmp/swole-<16 hex digits>/<name>`, as long on
+every run though its digits differ, and an `execve`d image's is what its caller passed; any other process's `/proc/<pid>` stays the host's, and reading it
 fails the run.
 The synthesized files, including the `cgroup` files, may be opened and read inside a measured call too,
 though a stat or access check by path still reaches the host; and
