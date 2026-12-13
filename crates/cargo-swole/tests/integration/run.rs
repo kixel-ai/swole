@@ -4157,6 +4157,40 @@ fn swolesim_follows_every_process_a_program_starts() {
 	assert_eq!(run(), [a, b]);
 }
 
+/// A shell passes a benchmark's list through a pipe and a command substitution, and stats its
+/// working directory, whose timestamps, size, and link count each run's output moves.
+#[test]
+fn swolesim_runs_shell_pipes_from_a_directory_each_run_writes() {
+	let dir = scratch("swolesim-pipes");
+	let me = std::env::current_exe().unwrap();
+	let me = me.to_str().unwrap().replace('\'', r"'\''");
+	let program = format!("{FIXTURE}=$(echo a=1000 | cat) '{me}'; echo b=2000 | {FIXTURE}=$(cat) '{me}'");
+	let run = |n: usize| {
+		std::fs::create_dir(dir.join(format!("output-{n}"))).unwrap();
+		let report = format!("report-{n}.json");
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.args(["sim", "--report", &report, "--program", &program])
+			.current_dir(&dir)
+			.env("SWOLE_SIM_BACKEND", "swolesim")
+			.env_remove("GITHUB_STEP_SUMMARY")
+			.output()
+			.unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let report: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(report)).unwrap()).unwrap();
+		["a", "b"].map(|name| {
+			let row = &report["benchmarks"][name];
+			(
+				row["head"]["instructions"]["value"].as_f64().unwrap(),
+				row["env"].clone(),
+			)
+		})
+	};
+	let first = run(0);
+	let [(a, _), (b, _)] = &first;
+	assert!((1.9..2.1).contains(&(b / a)), "{a} {b}");
+	assert_eq!(run(1), first);
+}
+
 /// A process SwoleSim cannot run fails the run, though the program's shell carries on past it
 /// to one that measures.
 #[test]
@@ -4347,11 +4381,10 @@ fn swolesim_series_follow_setup_inputs_wherever_the_build_is() {
 	.unwrap();
 	std::fs::write(
 		repo.join("benches/main.rs"),
-		r#"use std::io::Read;
-
-fn setup() -> usize {
-	let mut count = [0];
-	std::fs::File::open("current/fixture.bin").unwrap().read_exact(&mut count).unwrap();
+		r#"fn setup() -> usize {
+	// `fs::read` stats the file it reads, which a checkout's inode and timestamps must not split.
+	let count = std::fs::read("current/fixture.bin").unwrap();
+	std::hint::black_box(std::fs::metadata(std::env::var("SWOLESIM_TEST_HOST").unwrap()).unwrap());
 	usize::from(count[0]) + std::env::var("SWOLESIM_TEST_INPUT").unwrap().len()
 }
 
@@ -4370,6 +4403,10 @@ fn main() { swole::main(); }
 	std::fs::write(&data, [20]).unwrap();
 	std::fs::write(repo.join("second/fixture.bin"), [40]).unwrap();
 	let report = home.join("report.json");
+	let host = std::env::var_os("HOME")
+		.map(|home| Path::new(&home).join(format!(".swole-swolesim-host-{}", std::process::id())))
+		.expect("the test stats a path in HOME");
+	std::fs::write(&host, "a").unwrap();
 	let run = |target: &str, value: &str, extra: bool| {
 		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
 			.args(["sim", "--report"])
@@ -4381,6 +4418,7 @@ fn main() { swole::main(); }
 			.env("XDG_CACHE_HOME", home.join("cache"))
 			.env("SWOLE_SIM_BACKEND", "swolesim")
 			.env("SWOLESIM_TEST_INPUT", value)
+			.env("SWOLESIM_TEST_HOST", &host)
 			.envs(extra.then_some(("A_SWOLESIM_EXTRA", "1")))
 			.env_remove("GITHUB_STEP_SUMMARY")
 			.output()
@@ -4394,6 +4432,42 @@ fn main() { swole::main(); }
 	assert_eq!(cold["head"], moved["head"]);
 	assert_eq!(cold["functions"], moved["functions"]);
 	assert_eq!(cold["env"], moved["env"]);
+	// Neither a fresh copy of the checkout nor a fixture's new timestamps moves its series.
+	let copy = home.join("fixture-copied");
+	let status = Command::new("cp")
+		.args(["-a", "--"])
+		.arg(&repo)
+		.arg(&copy)
+		.status()
+		.unwrap();
+	assert!(status.success());
+	std::fs::remove_dir_all(&repo).unwrap();
+	std::fs::rename(&copy, &repo).unwrap();
+	std::fs::File::options()
+		.write(true)
+		.open(&data)
+		.unwrap()
+		.set_modified(std::time::SystemTime::UNIX_EPOCH)
+		.unwrap();
+	let copied = run("target", "first", false);
+	assert_eq!(cold["head"], copied["head"]);
+	assert_eq!(cold["env"], copied["env"]);
+	// Of a host path setup stats, its type, permissions, and size enter the series; its
+	// timestamps do not.
+	let touch = |at| {
+		let file = std::fs::File::options().write(true).open(&host).unwrap();
+		file.set_modified(at).unwrap();
+	};
+	touch(std::time::SystemTime::UNIX_EPOCH);
+	assert_eq!(run("target", "first", false)["env"], cold["env"]);
+	use std::os::unix::fs::PermissionsExt as _;
+	let mode = std::fs::metadata(&host).unwrap().permissions().mode();
+	std::fs::set_permissions(&host, std::fs::Permissions::from_mode(mode ^ 0o100)).unwrap();
+	assert_ne!(run("target", "first", false)["env"], cold["env"]);
+	std::fs::set_permissions(&host, std::fs::Permissions::from_mode(mode)).unwrap();
+	std::fs::write(&host, "ab").unwrap();
+	assert_ne!(run("target", "first", false)["env"], cold["env"]);
+	std::fs::write(&host, "a").unwrap();
 	let changed_layout = run("target", "first", true);
 	assert_ne!(cold["env"], changed_layout["env"]);
 	let changed_env = run("target", "longer-value", false);
@@ -4405,4 +4479,5 @@ fn main() { swole::main(); }
 	std::os::unix::fs::symlink("second", &current).unwrap();
 	let retargeted = run("target", "first", false);
 	assert_ne!(changed_file["head"], retargeted["head"]);
+	std::fs::remove_file(&host).unwrap();
 }

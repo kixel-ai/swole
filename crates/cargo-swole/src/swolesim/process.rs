@@ -2,6 +2,7 @@
 //! translator on the new image in the same process, so every process a guest starts is
 //! translated and counted, each image writing a report of its own.
 
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
@@ -39,6 +40,8 @@ pub struct Launch {
 	pub sigmask: u64,
 	/// The signals the guest ignores, which an `execve` keeps.
 	pub ignored: u64,
+	/// The guest's descriptors of pipes it made, which an `execve` keeps unless close-on-exec.
+	pub pipes: BTreeSet<i32>,
 }
 
 impl Launch {
@@ -57,6 +60,7 @@ impl Launch {
 			tsc: 1 << 32,
 			sigmask: 0,
 			ignored: 0,
+			pipes: BTreeSet::new(),
 		}
 	}
 }
@@ -204,6 +208,14 @@ pub fn execve(d: &mut Dbt, s: &mut State, a: [u64; 6]) -> i64 {
 		tsc: d.tsc,
 		sigmask: s.sigmask,
 		ignored: signal::ignored(d),
+		pipes: d
+			.launch
+			.pipes
+			.iter()
+			.copied()
+			// SAFETY: F_GETFD reads a descriptor's flags.
+			.filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC == 0)
+			.collect(),
 		..d.launch.clone()
 	};
 	let request = super::Request {
