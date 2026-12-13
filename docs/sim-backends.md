@@ -1,12 +1,13 @@
 # `sim` backends
 
-`sim` counts under stock Valgrind Callgrind. Two measured spikes asked whether something else
-could count faster while keeping exact repeatability, the cache and branch simulation, and
+`sim` counted under stock Valgrind Callgrind until SwoleSim, the production successor of the
+first spike below, replaced it. Two measured spikes asked whether something else could count
+faster while keeping exact repeatability, the cache and branch simulation, and
 per-function attribution:
 
 - **SwoleSim, a built-in x86_64 translator (2026-12-06): go.** A 2.5K-line prototype counted every
   measured benchmark process 5 to 14 times faster than Callgrind, and 10 to 29 times faster than
-  the Callgrind and Valgrind heap passes `sim` runs today (for the heap totals it tracked). The 8
+  the Callgrind and Valgrind heap passes `sim` ran then (for the heap totals it tracked). The 8
   benchmarks compared for repeatability gave byte-identical results across fresh runs, ASLR, and an
   Intel and an AMD host presented the same CPUID and libc. What it does not do yet is listed under
   [production risks](#production-risks).
@@ -33,8 +34,8 @@ below before it does.
   instruments only between `START_INSTRUMENTATION` and `STOP_INSTRUMENTATION`, places every guest
   mapping itself, and answers every input that varies (`cpuid`, `rdtsc`, `rdrand`, clocks,
   `getrandom`) in the translator instead of in a preload.
-- **What it costs.** About 2,500 lines of Rust on `iced-x86` and `object`, against today's Valgrind
-  pin, its preload, launch padding, and the `ud2` patching planned in
+- **What it costs.** About 2,500 lines of Rust on `iced-x86` and `object`, against the Valgrind
+  pin of the time, its preload, launch padding, and the `ud2` patching planned in
   [#232](https://github.com/kixel-ai/swole/pull/232). A production backend still needs threads,
   signals, per-call and per-line attribution, allocation sites, and heap tracking across setup,
   which the prototype does not have.
@@ -93,8 +94,8 @@ the call's allocations, and each function's self costs.
 
 ### Speed
 
-Milliseconds. "Callgrind + Nulgrind" adds the two passes' minimums, which is what `sim` pays per
-uncached benchmark today. SwoleSim counts and tracks the heap in one pass. The ratios come from
+Milliseconds. "Callgrind + Nulgrind" adds the two passes' minimums, which is what `sim` paid per
+uncached benchmark then. SwoleSim counts and tracks the heap in one pass. The ratios come from
 the unrounded minimums, so a few differ from the rounded columns in the last digit.
 
 | process | native | Nulgrind | Callgrind | Callgrind + Nulgrind | SwoleSim | vs Callgrind | vs both passes |
@@ -146,7 +147,7 @@ natively. Only those totals were compared: the hooks start at the bracket, so a 
 that frees an allocation from setup (the fixture's `dropped`) would lose `sim`'s `retained_bytes`
 and `setup_bytes`. Tracking every allocation from the process's start is a production
 requirement. Loading that interposer under the translator instead raised the benchmark's Ir to
-2.32M, which is why `sim` runs its heap pass separately under Valgrind and SwoleSim need not.
+2.32M, which is why `sim` ran its heap pass separately under Valgrind and SwoleSim need not.
 
 ### Repeatability
 
@@ -230,7 +231,7 @@ What the prototype leaves out, each failing loud today unless noted.
 
 ### Against the criteria
 
-| criterion | Callgrind (today) | SwoleSim prototype |
+| criterion | Callgrind (then) | SwoleSim prototype |
 |---|---|---|
 | Speed on benchmark processes, counting | 1 | 5.1 to 13.6× measured |
 | Speed, counting and heap totals | 1 (two Valgrind passes) | 9.9 to 29.2× measured |
@@ -272,7 +273,7 @@ only `sim` promises.
 - **Both** run the program at the addresses the host kernel picks, so their simulated misses move
   with ASLR and the kernel's mmap layout. Valgrind places the program itself.
 
-What makes `sim` slow is fixed cost per process: Valgrind's start-up (76 ms for `/bin/true`)
+What made `sim` slow under Valgrind was fixed cost per process: Valgrind's start-up (76 ms for `/bin/true`)
 plus the target's own start-up at Valgrind's core speed, paid once for each benchmark. A faster
 simulator does not remove that, but not running Valgrind does:
 [local](https://github.com/kixel-ai/swole/pull/65) and
@@ -373,7 +374,7 @@ ceiling before dispatch, symbols, and output, and it sits at the bottom of the t
 
 ### Against the criteria
 
-| criterion | Callgrind (today) | QEMU TCG plugin | DynamoRIO client |
+| criterion | Callgrind (then) | QEMU TCG plugin | DynamoRIO client |
 |---|---|---|---|
 | Speed on moq's benchmark processes | 1 | 0.6 to 0.8× measured; at most about 1× | at most about 2.8 to 3.1× (estimated) |
 | Speed, instrumented throughout | 1 | 1.38× measured | at most about 2.1× (estimated) |

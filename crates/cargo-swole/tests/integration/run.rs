@@ -1,7 +1,7 @@
-//! swole end to end, under the Valgrind on PATH: this test binary is also the program it
-//! counts, before libtest starts, which brackets each benchmark with Callgrind's client requests.
+//! swole end to end, under SwoleSim: this test binary is also the program it counts, before
+//! libtest starts, which brackets each benchmark with Callgrind's client requests.
 
-// Valgrind, and the fingerprint, are x86_64 Linux's here.
+// SwoleSim, and the fingerprint, are x86_64 Linux's here.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::path::{Path, PathBuf};
@@ -222,55 +222,29 @@ fn counts_each_benchmark_a_program_brackets() {
 
 #[test]
 fn fingerprints_the_loader_of_a_measured_process() {
-	// getcwd resolves the target directory's symlinks when the runner makes a path absolute.
-	let scratch = scratch("sim-loader");
-	let dir = scratch.canonicalize().unwrap();
-	let report = |library: Option<&Path>| {
-		let mut sim = command(&dir, "a=1000", "", &["--report", "report.json"]);
-		if let Some(library) = library {
-			sim.env("VALGRIND_LIB", library);
-		}
-		let out = sim.output().unwrap();
-		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-		let report: serde_json::Value =
-			serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
-		assert!(
-			String::from_utf8_lossy(&out.stdout)
-				.starts_with(&format!("fingerprint: {}\n\n", report["fingerprint"].as_str().unwrap())),
-			"{}",
-			String::from_utf8_lossy(&out.stdout)
-		);
-		report
-	};
-	let field = |report: &serde_json::Value, field: &str| {
-		report["host"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.find_map(|line| line.as_str().unwrap().strip_prefix(field))
-			.unwrap()
-			.to_owned()
-	};
-	let ordinary = report(None);
-	let libc = field(&ordinary, "libc: ");
-	assert!(libc.starts_with("glibc ") && libc.contains(" (build-id "), "{libc}");
-	let original = field(&ordinary, "valgrind library directory: ");
-	let relocated = dir.join("relocated%valgrind");
-	std::os::unix::fs::symlink(original, &relocated).unwrap();
-	let moved = report(Some(&relocated));
-	assert_eq!(field(&moved, "libc: "), libc);
-	assert_eq!(
-		field(&moved, "valgrind library directory: "),
-		relocated.to_str().unwrap()
+	let dir = scratch("sim-loader");
+	let out = command(&dir, "a=1000", "", &["--report", "report.json"])
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let report: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+	assert!(
+		String::from_utf8_lossy(&out.stdout)
+			.starts_with(&format!("fingerprint: {}\n\n", report["fingerprint"].as_str().unwrap())),
+		"{}",
+		String::from_utf8_lossy(&out.stdout)
 	);
-	assert_ne!(ordinary["fingerprint"], moved["fingerprint"]);
-	assert_eq!(
-		report(Some(Path::new("relocated%valgrind")))["fingerprint"],
-		moved["fingerprint"]
-	);
+	let libc = report["host"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find_map(|line| line.as_str().unwrap().strip_prefix("libc: "))
+		.unwrap();
+	// SwoleSim names the libc it mapped by its build ID.
+	assert!(libc.starts_with("build-id "), "{libc}");
 }
 
-/// Callgrind's cache and branch simulation tells apart what its instructions alone cannot: a pair
+/// SwoleSim's cache and branch simulation tells apart what its instructions alone cannot: a pair
 /// of benchmarks that run the same instructions, but miss the cache or mispredict a branch on
 /// every iteration in one and seldom in the other, and estimates the cycles each takes, the same
 /// in every sample and every run.
@@ -291,10 +265,11 @@ fn simulates_caches_and_branches_exactly() {
 	assert_eq!(text, again, "a second run counts otherwise");
 	let report: serde_json::Value = serde_json::from_str(&text).unwrap();
 	assert!(
-		report["host"].as_array().unwrap().iter().any(|line| line
-			.as_str()
+		report["host"]
+			.as_array()
 			.unwrap()
-			.starts_with("simulation: --cache-sim=yes --branch-sim=yes --I1=")),
+			.iter()
+			.any(|line| line.as_str().unwrap().starts_with("simulation: ")),
 		"{}",
 		report["host"]
 	);
@@ -321,10 +296,8 @@ fn simulates_caches_and_branches_exactly() {
 	}
 }
 
-/// Fails unless every sample of every benchmark in the sim report `text` counted the same, each
-/// measure's least and most its value: the fixture runs no other thread, but swole cannot watch a
-/// program's threads, so it samples each benchmark, and one divergent sample fails here within a
-/// run rather than only when two runs disagree.
+/// Fails unless every benchmark in the sim report `text` counted exactly: SwoleSim watches each
+/// guest thread, so a benchmark no other thread ran beside counts once, with no spread to report.
 fn exact(text: &str) {
 	let report: serde_json::Value = serde_json::from_str(text).unwrap();
 	assert_eq!(report["mode"], "sim", "{text}");
@@ -334,8 +307,8 @@ fn exact(text: &str) {
 		let head = entry["head"].as_object().unwrap_or_else(|| panic!("{bench}: {entry}"));
 		for (measure, measured) in head {
 			assert!(measured["value"].is_number(), "{bench} {measure}: {measured}");
-			assert_eq!(measured["lower"], measured["value"], "{bench} {measure}: {measured}");
-			assert_eq!(measured["upper"], measured["value"], "{bench} {measure}: {measured}");
+			assert!(measured.get("lower").is_none(), "{bench} {measure}: {measured}");
+			assert!(measured.get("upper").is_none(), "{bench} {measure}: {measured}");
 		}
 	}
 }
@@ -599,7 +572,7 @@ fn counts_allocations_as_a_global_allocator_does() {
 	let stderr = String::from_utf8_lossy(&out.stderr);
 	assert!(
 		stderr.contains(
-			"failed_resize: Callgrind saw 2 calls into glibc's allocator, but the allocation pass counted 1 \
+			"failed_resize: SwoleSim saw 2 calls into glibc's allocator, but the allocation pass counted 1 \
 			 allocations of the same call, so it names no allocation sites"
 		),
 		"{stderr}"
@@ -881,7 +854,7 @@ fn counts_each_harness_benchmark_alone_without_its_setup() {
 	// A benchmark that declares what each call processes reports its instructions per byte or item,
 	// but no rate, since sim measures no native time; one that declares none, neither.
 	let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(report).unwrap()).unwrap();
-	assert_eq!(report["schema_version"], 2);
+	assert_eq!(report["schema_version"], 3);
 	// A benchmark that times itself is labeled so, since its count spans what its clock leaves out.
 	let entry = |name: &str| report["benchmarks"][format!("crates/swole/benches/fixture.rs::{name}")].clone();
 	assert_eq!(entry("timed")["self_timed"], true, "{report:#}");
@@ -1082,15 +1055,6 @@ fn repeats_a_count_that_reads_randomness_and_the_clock() {
 }
 
 #[test]
-fn fails_on_a_process_that_never_loaded_the_preload() {
-	let dir = scratch("bypass");
-	let out = bench(&dir, "a=10", "env -u LD_PRELOAD", &[]);
-	assert!(!out.status.success());
-	let err = String::from_utf8_lossy(&out.stderr);
-	assert!(err.contains("never loaded swole's preload"), "{err}");
-}
-
-#[test]
 fn fails_on_a_timer_armed_at_an_absolute_time() {
 	let dir = scratch("abstimer");
 	let out = bench(&dir, "abstimer=10", "", &[]);
@@ -1120,9 +1084,8 @@ fn counted(report: &Path) -> Vec<(String, f64, f64)> {
 
 /// The harness's `hardware` target spins as many times as its setup's `rdtsc`, `rdtscp`, `rdrand`,
 /// and `rdseed` say, and fails unless its own `SIGILL` handler gets the `ud2` it runs, so its counts
-/// repeat only when sim patches those instructions, emulates them, and forwards every other `SIGILL`;
-/// its jobs patch at once on the second run, where a staged binary held open for writing would fail
-/// with `ETXTBSY`. Its `mask` benchmark spins only when its process sees sim's RDRAND mask.
+/// repeat only when SwoleSim pins those instructions and delivers the process's own `SIGILL`,
+/// whatever the jobs run beside them.
 #[test]
 fn repeats_counts_whose_setup_reads_the_cpus_clock_and_randomness() {
 	let dir = scratch("hardware");
@@ -1138,57 +1101,14 @@ fn repeats_counts_whose_setup_reads_the_cpus_clock_and_randomness() {
 		counted(&report)
 	};
 	let first = run("1");
-	assert_eq!(first.len(), 5, "{first:?}");
+	assert_eq!(first.len(), 4, "{first:?}");
 	assert_eq!(first, run("4"));
-	// The process saw the RDRAND mask, so its setup made the call spin a thousand times.
-	let (_, masked, _) = first.iter().find(|(name, _, _)| name.ends_with("::mask")).unwrap();
-	assert!(*masked > 1000.0, "{first:?}");
-	// The patches went into a copy: the executable Cargo built still reads the CPU itself.
-	let deps = common::tmpdir().join("harness-target/release/deps");
-	let built: Vec<_> = std::fs::read_dir(&deps)
-		.unwrap()
-		.map(|entry| entry.unwrap().path())
-		.filter(|path| {
-			let name = path.file_name().unwrap().to_str().unwrap();
-			name.starts_with("hardware-") && path.extension().is_none()
-		})
-		.collect();
-	assert!(!built.is_empty(), "no hardware executable in {}", deps.display());
-	for exe in built {
-		let out = Command::new("objdump").arg("-d").arg(&exe).output().unwrap();
-		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-		let text = String::from_utf8_lossy(&out.stdout);
-		for instruction in ["rdtsc", "rdtscp", "rdrand", "rdseed"] {
-			assert!(
-				text.lines()
-					.any(|line| line.split_whitespace().any(|word| word == instruction)),
-				"{} lost its {instruction}",
-				exe.display()
-			);
-		}
-	}
 }
 
-/// A target that sets the variable sim masks RDRAND with would pick its own code under the count.
+/// SwoleSim pins the clock and randomness instructions a measured call runs, so their counts
+/// repeat. A scratch package of its own, which reads them in the call itself.
 #[test]
-fn fails_on_a_target_that_sets_the_rdrand_mask_itself() {
-	let out = target("hardware", &["sim", "--jobs", "1"])
-		.env("OPENSSL_ia32cap", "~0x200000000000000")
-		.output()
-		.unwrap();
-	let err = String::from_utf8_lossy(&out.stderr);
-	assert!(!out.status.success(), "{err}");
-	assert!(
-		err.contains("OPENSSL_ia32cap is set to ~0x200000000000000, but sim sets it to ~0x4000000000000000"),
-		"{err}"
-	);
-}
-
-/// An emulated read inside a measured call would count the handler's instructions, so it fails.
-/// A scratch package of its own, since a target that always fails would fail any `sim` of
-/// swole's workspace.
-#[test]
-fn fails_on_a_cpu_clock_or_randomness_read_inside_a_measured_call() {
+fn repeats_a_cpu_clock_or_randomness_read_inside_a_measured_call() {
 	use std::io::Write;
 
 	let dir = scratch("hardware-measured");
@@ -1213,7 +1133,8 @@ fn clock() -> u64 {
 	let (lo, hi): (u32, u32);
 	// SAFETY: rdtsc only writes edx:eax.
 	unsafe { std::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack)) };
-	u64::from(hi) << 32 | u64::from(lo)
+	// Spins as many times as the clock's low bits say, so a host value moves the count.
+	(0..u64::from(lo) % 1000 + u64::from(hi) % 2).map(std::hint::black_box).sum()
 }
 
 #[swole::bench]
@@ -1221,7 +1142,7 @@ fn random() -> u64 {
 	let value: u64;
 	// SAFETY: rdrand writes its register and the flags alone; a failed read returns zero.
 	unsafe { std::arch::asm!("rdrand {v}", v = out(reg) value, options(nomem, nostack)) };
-	value
+	(0..value % 1000).map(std::hint::black_box).sum()
 }
 
 fn main() {
@@ -1230,23 +1151,22 @@ fn main() {
 "#,
 	)
 	.unwrap();
-	for (bench, instruction) in [("clock", "rdtsc"), ("random", "rdrand")] {
-		let list = dir.join(bench);
-		std::fs::write(&list, format!("benches/x.rs::{bench}\n")).unwrap();
+	let report = dir.join("report.json");
+	let run = || {
 		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
-			.args(["sim", "--jobs", "1", "--benchmarks", list.to_str().unwrap()])
+			.args(["sim", "--jobs", "1", "--report", report.to_str().unwrap()])
 			.current_dir(&repo)
 			.env("CARGO_TARGET_DIR", common::tmpdir().join("hardware-measured-target"))
 			.env("CARGO_NET_OFFLINE", "true")
+			.env_remove("GITHUB_STEP_SUMMARY")
 			.output()
 			.unwrap();
-		let err = String::from_utf8_lossy(&out.stderr);
-		assert!(!out.status.success(), "{err}");
-		assert!(
-			err.contains(&format!("{instruction} at 0x")) && err.contains("ran inside a measured call"),
-			"{err}"
-		);
-	}
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		counted(&report)
+	};
+	let first = run();
+	assert_eq!(first.len(), 2, "{first:?}");
+	assert_eq!(first, run());
 }
 
 /// Runs git in `dir` under a fixed identity, returning its stdout.
@@ -1410,12 +1330,9 @@ fn main() {
 	for (list_other, reason) in [
 		(
 			true,
-			"other should measure itself alone, but measured [benches/x.rs::spin]",
+			"SwoleSim should measure other alone, but measured [benches/x.rs::spin]",
 		),
-		(
-			false,
-			"recorded counts of unmeasured, which Valgrind counted nothing of",
-		),
+		(false, "recorded counts for unmeasured"),
 	] {
 		let mut command = Command::new(env!("CARGO_BIN_EXE_swole"));
 		if list_other {
@@ -1765,13 +1682,18 @@ fn counts_a_target_that_lists_no_benchmark_as_none() {
 	}
 }
 
-/// A benchmark whose args check what the CPU has, as one gated on a feature Valgrind hides does,
-/// lists natively and not under Valgrind: `sim` counts the rest, saying which it skipped and why,
-/// and fails where `--benchmarks` names it, unless `--allow-missing`.
+/// A benchmark whose args check for a CPU feature SwoleSim hides lists natively and not under
+/// SwoleSim: `sim` counts the rest, saying which it skipped and why, and fails where `--benchmarks`
+/// names it, unless `--allow-missing`.
 #[test]
 fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
-	let repo = scratch("valgrind-hides");
-	let cache = scratch("valgrind-hides-cache");
+	// SwoleSim hides `rdrand` on every host, which every x86-64 CPU of the last decade has.
+	assert!(
+		std::arch::is_x86_feature_detected!("rdrand"),
+		"this test gates a benchmark on rdrand, which this host lacks"
+	);
+	let repo = scratch("sim-hides");
+	let cache = scratch("sim-hides-cache");
 	git(&repo, &["init", "--quiet"]);
 	std::fs::copy(
 		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
@@ -1796,16 +1718,15 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	std::fs::write(repo.join("a/benches/x.rs"), source("vec![1]")).unwrap();
 	git(&repo, &["add", "."]);
 	git(&repo, &["commit", "--quiet", "-m", "base"]);
-	// Valgrind's launcher preloads its own library into each process it runs, which stands in for
-	// a CPU feature it hides on every host. `y` lists only its fallback, and only under Valgrind.
+	// `y` lists only its fallback, and only under SwoleSim.
 	let manifest = repo.join("a/Cargo.toml");
 	let toml = std::fs::read_to_string(&manifest).unwrap();
 	std::fs::write(&manifest, toml + "\n[[bench]]\nname = \"y\"\nharness = false\n").unwrap();
-	let valgrind = "std::env::var(\"LD_PRELOAD\").is_ok_and(|preload| preload.contains(\"vgpreload\"))";
+	let hidden = "!std::is_x86_feature_detected!(\"rdrand\")";
 	std::fs::write(
 		repo.join("a/benches/y.rs"),
 		format!(
-			"fn fallback() -> Vec<u32> {{\n\tif {valgrind} {{ vec![2] }} else {{ Vec::new() }}\n}}\n\n\
+			"fn fallback() -> Vec<u32> {{\n\tif {hidden} {{ vec![2] }} else {{ Vec::new() }}\n}}\n\n\
 			 #[swole::bench(args = fallback())]\nfn slow(n: u32) -> u32 {{\n\tstd::hint::black_box(n)\n}}\n\n\
 			 fn main() {{\n\tswole::main();\n}}\n"
 		),
@@ -1813,7 +1734,7 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	.unwrap();
 	std::fs::write(
 		repo.join("a/benches/x.rs"),
-		source(&format!("if {valgrind} {{ Vec::new() }} else {{ vec![1] }}")),
+		source(&format!("if {hidden} {{ Vec::new() }} else {{ vec![1] }}")),
 	)
 	.unwrap();
 	let run = |args: &[&str]| {
@@ -1821,14 +1742,14 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 			.args(args)
 			.current_dir(&repo)
 			.env("XDG_CACHE_HOME", &cache)
-			.env("CARGO_TARGET_DIR", common::tmpdir().join("valgrind-hides-target"))
+			.env("CARGO_TARGET_DIR", common::tmpdir().join("sim-hides-target"))
 			.env("CARGO_NET_OFFLINE", "true")
 			.env_remove("GITHUB_STEP_SUMMARY")
 			.output()
 			.unwrap()
 	};
 	let gated = "a/benches/x.rs::gated[1]";
-	let skipped = format!("skipped {gated} listed natively, absent under Valgrind; ");
+	let skipped = format!("skipped {gated} listed natively, absent under SwoleSim; ");
 
 	let out = run(&["list"]);
 	assert!(String::from_utf8_lossy(&out.stdout).contains(gated));
@@ -1846,23 +1767,26 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	);
 	let report: serde_json::Value =
 		serde_json::from_str(&std::fs::read_to_string(repo.join("report.json")).unwrap()).unwrap();
-	assert_eq!(report["schema_version"], 2);
-	assert_eq!(report["skipped_by_valgrind"], serde_json::json!([gated]));
-	assert!(report["hidden_cpu_features"].is_array(), "{report}");
-	// The run's capabilities name the features Valgrind hides, as swole doctor does.
+	assert_eq!(report["schema_version"], 3);
+	assert_eq!(report["skipped_by_sim"], serde_json::json!([gated]));
+	assert!(
+		report["hidden_cpu_features"]
+			.as_array()
+			.unwrap()
+			.contains(&"rdrand".into()),
+		"{report}"
+	);
+	// The run's capabilities name the features SwoleSim hides, as swole doctor does.
 	let capabilities = &report["capabilities"];
-	assert_eq!(capabilities["schema_version"], 1, "{capabilities}");
+	assert_eq!(capabilities["schema_version"], 2, "{capabilities}");
+	assert_eq!(capabilities["checks"][0]["name"], "sim_cpu_features", "{capabilities}");
+	assert_eq!(capabilities["checks"][0]["state"], "unsupported", "{capabilities}");
 	assert_eq!(
-		capabilities["checks"][0]["name"], "valgrind_cpu_features",
+		capabilities["degraded"],
+		serde_json::json!(["sim_cpu_features"]),
 		"{capabilities}"
 	);
-	let hidden = report["hidden_cpu_features"].as_array().unwrap();
-	assert_eq!(
-		capabilities["degraded"].as_array().unwrap().is_empty(),
-		hidden.is_empty(),
-		"{capabilities}"
-	);
-	// The allocation pass runs under Valgrind too, so it counts the fallback only Valgrind lists.
+	// SwoleSim counts allocations in the same pass, so it counts the fallback only it lists.
 	let slow = &report["benchmarks"]["a/benches/y.rs::slow[2]"]["head"];
 	assert_eq!(slow["alloc_count"]["value"], 0, "{slow}");
 
@@ -1871,7 +1795,7 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(!out.status.success());
 	assert!(
-		err.contains(&format!("{gated} listed natively, absent under Valgrind")) && !err.contains("skipped"),
+		err.contains(&format!("{gated} listed natively, absent under SwoleSim")) && !err.contains("skipped"),
 		"{err}"
 	);
 
@@ -1884,12 +1808,12 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	);
 	assert!(String::from_utf8_lossy(&out.stdout).contains("| a/benches/x.rs::spin |"));
 
-	// The base counts it, and the working tree's Valgrind does not: still not a removal.
+	// The base lists it natively, and SwoleSim does not: still not a removal.
 	let out = run(&["sim", "HEAD", "--benchmarks", "list"]);
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(!out.status.success());
 	assert!(
-		err.contains(&format!("{gated} listed natively, absent under Valgrind")) && !err.contains("skipped"),
+		err.contains(&format!("{gated} listed natively, absent under SwoleSim")) && !err.contains("skipped"),
 		"{err}"
 	);
 
@@ -1900,7 +1824,7 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(!out.status.success());
 	assert!(
-		err.contains(&format!("{gated} listed natively, absent under Valgrind")),
+		err.contains(&format!("{gated} listed natively, absent under SwoleSim")),
 		"{err}"
 	);
 }
@@ -2179,11 +2103,17 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	assert!(
 		files
 			.as_array()
-			.is_some_and(|files| files.contains(&"open 0 a/fixture.bin flags=0x80000".into())),
+			.is_some_and(|files| files.contains(&"openat 0 a/fixture.bin flags=0x80000".into())),
 		"{report:#}"
 	);
+	// SwoleSim traces each process from its start, so `plain` lists what the loader read, but none
+	// of the fixture's files.
 	assert!(
-		report["benchmarks"]["a/benches/e.rs::plain"]["files"].is_null(),
+		report["benchmarks"]["a/benches/e.rs::plain"]["files"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|file| !file.as_str().unwrap().contains("fixture.bin")),
 		"{report:#}"
 	);
 	assert!(
@@ -2200,10 +2130,15 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 		"{err}"
 	);
 
-	// A value the setup reads moves only its benchmark's hash; a variable none reads moves none.
-	let (b, f, p, report) = hashes(&repo, &[("ENVFP_RUN", "abc"), ("USER", "envfp"), ("ENVFP_UNREAD", "1")]);
-	assert_ne!(b, branch, "{report:#}");
-	assert_eq!((&f, &p), (&file, &plain), "{report:#}");
+	// A value the setup reads moves only its benchmark's hash; a value none reads moves none. The
+	// names stay the same, since the names a launch passes lay out its stack and enter every hash.
+	let named = |run: &str, user: &str, unread: &str| {
+		hashes(&repo, &[("ENVFP_RUN", run), ("USER", user), ("ENVFP_UNREAD", unread)])
+	};
+	let (b0, f0, p0, _) = named("xyz", "swole", "0");
+	let (b, f, p, report) = named("abc", "envfp", "1");
+	assert_ne!(b, b0, "{report:#}");
+	assert_eq!((&f, &p), (&f0, &p0), "{report:#}");
 	// What the build reads moves every benchmark it built.
 	for vars in [[("ENVFP_BUILD", "1")], [("ENVFP_MACRO", "1")]] {
 		let (b, f, p, report) = hashes(&repo, &vars);
@@ -2482,7 +2417,7 @@ fn lists_benchmarks_without_running_a_setup_or_a_call() {
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(!out.status.success(), "{err}");
 	assert!(
-		err.contains("failed under Valgrind") && !err.contains("failed listing"),
+		err.contains("SwoleSim failed") && !err.contains("failed listing"),
 		"{err}"
 	);
 }
@@ -2909,30 +2844,6 @@ fn main() {
 	assert!(file.section_by_name(".debug_line").is_some());
 	assert!(file.symbols().next().is_some());
 
-	// Callgrind names the benchmark's source file in what it dumps.
-	let profile = first.join("callgrind");
-	let status = Command::new("valgrind")
-		.args([
-			"--tool=callgrind",
-			"--instr-atstart=no",
-			"--dump-line=no",
-			"--compress-strings=no",
-		])
-		.arg(format!("--callgrind-out-file={}.%p", profile.display()))
-		.arg(executable(&first))
-		.env("SWOLE_BENCH", "a/benches/x.rs::spin")
-		.env("SWOLE_VERSION", env!("CARGO_PKG_VERSION"))
-		.output()
-		.unwrap();
-	assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
-	let dumped: String = std::fs::read_dir(&first)
-		.unwrap()
-		.map(|entry| entry.unwrap().path())
-		.filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("callgrind."))
-		.map(|path| std::fs::read_to_string(path).unwrap())
-		.collect();
-	assert!(dumped.contains("fl=${workspace}/a/benches/x.rs"), "{dumped}");
-
 	// Timing builds the same flags, and so does counting natively where the host can.
 	let out = swole(&first, &["bench"]);
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -3098,25 +3009,10 @@ fn selected(repo: &Path, cache: &Path, names: &[&str]) -> (String, String, Strin
 	)
 }
 
-/// The allocation pass counts what setup allocates from a file it reads, sampled beside another
-/// thread, and fails a pass that reads the host in its measured call or leaves no trace of what
-/// it read; a socket a measured call makes reads nothing in, so its benchmark counts.
+/// SwoleSim counts what setup allocates from a file it reads in the same pass as the count; a
+/// socket a measured call makes reads nothing in, so its benchmark counts.
 #[test]
-fn counts_setup_allocations_and_fails_an_untrusted_allocation_pass() {
-	use std::os::unix::fs::PermissionsExt;
-
-	// Resolve true outside the traced fixture, which execs it by absolute path.
-	let path = std::env::var_os("PATH").expect("the test driver needs PATH");
-	let true_path = std::env::split_paths(&path)
-		.map(|dir| dir.join("true"))
-		.find(|file| {
-			file.metadata()
-				.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-		})
-		.expect("the test driver needs an executable true on PATH");
-	let true_path = std::path::absolute(true_path).expect("resolve true to an absolute path");
-	let true_path = true_path.to_str().expect("true's path must be UTF-8");
-
+fn counts_setup_allocations_from_a_file_setup_reads() {
 	let repo = scratch("heap-pass");
 	let cache = scratch("heap-pass-cache");
 	reader(&repo);
@@ -3125,41 +3021,13 @@ fn counts_setup_allocations_and_fails_an_untrusted_allocation_pass() {
 	std::fs::write(&manifest, text + "\n[[bench]]\nname = \"more\"\nharness = false\n").unwrap();
 	std::fs::write(
 		repo.join("a/benches/more.rs"),
-		r#"use std::ffi::{CStr, c_char};
-use std::ptr::null;
-
-const TRUE: &CStr = TRUE_PATH;
-
-unsafe extern "C" {
-	fn execv(path: *const c_char, argv: *const *const c_char) -> i32;
-	fn _exit(status: i32) -> !;
-}
-
-fn heap_fixture() -> Vec<u8> {
-	let size = if std::env::var_os("SWOLE_HEAP").is_some() {
-		std::fs::read_to_string("heap-size.txt").unwrap().parse().unwrap()
-	} else {
-		0
-	};
-	vec![0; size]
+		r#"fn heap_fixture() -> Vec<u8> {
+	vec![0; std::fs::read_to_string("heap-size.txt").unwrap().parse().unwrap()]
 }
 
 #[swole::bench(setup = heap_fixture)]
 fn heap_only(input: &[u8]) -> usize {
 	std::hint::black_box(input).len()
-}
-
-fn heap_read_setup(sampled: bool) -> bool {
-	let heap = std::env::var_os("SWOLE_HEAP").is_some();
-	if heap && sampled {
-		std::thread::spawn(|| {}).join().unwrap();
-	}
-	heap
-}
-
-#[swole::bench(args = [false, true], setup = heap_read_setup)]
-fn heap_read(read: &bool) -> bool {
-	*read && std::path::Path::new("heap-size.txt").exists()
 }
 
 #[swole::bench]
@@ -3169,26 +3037,8 @@ fn socketed() -> bool {
 
 fn main() {
 	swole::main();
-	if std::env::var_os("SWOLE_HEAP").is_some() {
-		match std::env::var("SWOLE_TEST_HEAP_EXIT").as_deref() {
-			Ok("without-trace") => {
-				std::io::Write::flush(&mut std::io::stdout()).unwrap();
-				// SAFETY: stops the process after printing, bypassing the preload's destructor.
-				unsafe { _exit(0) };
-			}
-			Ok("without-window") => {
-				std::io::Write::flush(&mut std::io::stdout()).unwrap();
-				let argv = [TRUE.as_ptr(), null()];
-				// SAFETY: TRUE and argv are properly terminated, and execv leaves the environment intact.
-				unsafe { execv(TRUE.as_ptr(), argv.as_ptr()) };
-				panic!("{}", std::io::Error::last_os_error());
-			}
-			_ => {}
-		}
-	}
 }
-"#
-		.replace("TRUE_PATH", &format!("c{true_path:?}")),
+"#,
 	)
 	.unwrap();
 	let size = repo.join("a/heap-size.txt");
@@ -3202,35 +3052,7 @@ fn main() {
 	assert_eq!(setup_bytes(heap_name)["value"], 128);
 	std::fs::write(&size, "512").unwrap();
 	assert_eq!(setup_bytes(heap_name)["value"], 512);
-
-	let sampled_heap = "a/benches/more.rs::heap_read[true]";
-	let (_, _, report) = selected(&repo, &cache, &[sampled_heap]);
-	let report: serde_json::Value = serde_json::from_str(&report).unwrap();
-	let sampled = &report["benchmarks"][sampled_heap];
-	assert_eq!(sampled["threaded"], false, "{sampled}");
-	assert_eq!(sampled["head"]["setup_bytes"]["sampled"], true, "{sampled}");
-
 	selected(&repo, &cache, &["a/benches/more.rs::socketed"]);
-
-	let fails_heap = |name: &str, vars: &[(&str, &str)], reason: &str| {
-		let out = selected_command(&repo, &cache, &[name])
-			.envs(vars.iter().copied())
-			.output()
-			.unwrap();
-		let err = String::from_utf8_lossy(&out.stderr);
-		assert!(!out.status.success() && err.contains(reason), "{err}");
-	};
-	fails_heap(
-		"a/benches/more.rs::heap_read[false]",
-		&[],
-		"its allocation pass's measured call called",
-	);
-	fails_heap(heap_name, &[("SWOLE_TEST_HEAP_EXIT", "without-trace")], "left no trace");
-	fails_heap(
-		heap_name,
-		&[("SWOLE_TEST_HEAP_EXIT", "without-window")],
-		"its allocation pass never said which call it measured",
-	);
 }
 
 #[test]
@@ -3249,15 +3071,14 @@ fn doctor_reports_each_check_and_changes_nothing() {
 	let out = run(&["--json"]);
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	let doctor: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-	assert_eq!(doctor["schema_version"], 1, "{doctor}");
+	assert_eq!(doctor["schema_version"], 2, "{doctor}");
 	assert!(doctor["executable"]["path"].is_string(), "{doctor}");
 	let checks = doctor["checks"].as_array().unwrap();
 	let names: Vec<&str> = checks.iter().map(|check| check["name"].as_str().unwrap()).collect();
 	for name in [
 		"bench_counters",
 		"sampling",
-		"valgrind",
-		"valgrind_cpu_features",
+		"sim_cpu_features",
 		"stack_limit",
 		"tmp_exec",
 		"objdump",
@@ -3283,12 +3104,10 @@ fn doctor_reports_each_check_and_changes_nothing() {
 		}
 	}
 	assert_eq!(doctor["degraded"], serde_json::Value::from(degraded), "{doctor}");
-	// The dev shell's Valgrind presents its CPU without the cache any count writes.
-	let features = checks
-		.iter()
-		.find(|check| check["name"] == "valgrind_cpu_features")
-		.unwrap();
+	// SwoleSim's guest CPUID needs nothing of the host's beyond its own.
+	let features = checks.iter().find(|check| check["name"] == "sim_cpu_features").unwrap();
 	assert_ne!(features["state"], "indeterminate", "{features}");
+	assert!(!features["affects"].as_array().unwrap().is_empty(), "{features}");
 	// The text form names every check too.
 	let text = run(&[]);
 	assert!(text.status.success(), "{}", String::from_utf8_lossy(&text.stderr));
@@ -3655,19 +3474,12 @@ fn absolute_sleep() {
 	assert_eq!(clock() - later, Duration::from_micros(1));
 }
 
-fn native_only_args() -> Vec<u32> {
-	if std::is_x86_feature_detected!("rdrand") { vec![1] } else { vec![] }
-}
-
-#[swole::bench(args = native_only_args())]
-fn native_only(arg: u32) -> u32 { black_box(arg) }
-
 fn main() { swole::main(); }
 "#,
 	)
 	.unwrap();
 	let exe = env!("CARGO_BIN_EXE_swole");
-	let run = |name: &str, translated: bool, aslr: bool, value: &str| {
+	let run = |name: &str, aslr: bool, value: &str| {
 		let label = format!("a/benches/e.rs::{name}");
 		std::fs::write(repo.join("selected"), &label).unwrap();
 		let mut command = if aslr {
@@ -3677,11 +3489,6 @@ fn main() { swole::main(); }
 			command.args(["x86_64", "--addr-no-randomize", exe]);
 			command
 		};
-		if translated {
-			command.env("SWOLE_SIM_BACKEND", "swolesim");
-		} else {
-			command.env_remove("SWOLE_SIM_BACKEND");
-		}
 		if name == "low_mappings" {
 			command
 				.env_remove("CARGO_ENCODED_RUSTFLAGS")
@@ -3712,13 +3519,13 @@ fn main() { swole::main(); }
 		};
 		(String::from_utf8_lossy(&output.stderr).into_owned(), row)
 	};
-	let success = |translated, aslr, value| {
-		let (err, row) = run("dropped", translated, aslr, value);
+	let success = |aslr, value| {
+		let (err, row) = run("dropped", aslr, value);
 		row.unwrap_or_else(|| panic!("{err}"))
 	};
 
-	let first = success(true, true, "abc");
-	let repeat = success(true, true, "abc");
+	let first = success(true, "abc");
+	let repeat = success(true, "abc");
 	assert_eq!(first["head"], repeat["head"]);
 	assert_eq!(first["functions"], repeat["functions"]);
 	if Command::new("setarch")
@@ -3727,7 +3534,7 @@ fn main() { swole::main(); }
 		.unwrap()
 		.success()
 	{
-		let fixed = success(true, false, "abc");
+		let fixed = success(false, "abc");
 		assert_eq!(first["head"], fixed["head"]);
 		assert_eq!(first["functions"], fixed["functions"]);
 	}
@@ -3740,25 +3547,8 @@ fn main() { swole::main(); }
 			.any(|file| file.as_str().unwrap().contains("a/fixture.bin"))
 	);
 
-	let native = success(false, true, "abc");
-	for name in [
-		"alloc_count",
-		"alloc_bytes",
-		"peak_live_bytes",
-		"retained_bytes",
-		"setup_bytes",
-	] {
-		assert_eq!(first["head"][name], native["head"][name], "{name}");
-	}
 	assert_eq!(first["head"]["retained_bytes"]["value"], -10);
-	assert_ne!(first["env"], success(true, true, "longer")["env"]);
-	if std::is_x86_feature_detected!("rdrand") {
-		let (err, row) = run("", true, true, "abc");
-		assert!(
-			row.is_none() && err.contains("native_only[1] listed natively, absent under SwoleSim"),
-			"{err}"
-		);
-	}
+	assert_ne!(first["env"], success(true, "longer")["env"]);
 	for name in [
 		"low_mappings",
 		"short_loop_branches",
@@ -3767,17 +3557,17 @@ fn main() { swole::main(); }
 		"cache_geometry",
 		"signals",
 	] {
-		let (err, row) = run(name, true, true, "abc");
+		let (err, row) = run(name, true, "abc");
 		let row = row.unwrap_or_else(|| panic!("{err}"));
 		assert_eq!(row["threaded"], false, "{row}");
 	}
-	// Another thread's work counts, as under Valgrind, and labels the count threaded.
+	// Another thread's work counts, and labels the count threaded.
 	for name in ["spawn", "handed"] {
-		let (err, row) = run(name, true, true, "abc");
+		let (err, row) = run(name, true, "abc");
 		let row = row.unwrap_or_else(|| panic!("{err}"));
 		assert_eq!(row["threaded"], true, "{row}");
 	}
-	let (_, handed) = run("handed", true, true, "abc");
+	let (_, handed) = run("handed", true, "abc");
 	assert!(
 		handed.unwrap()["head"]["instructions"]["value"].as_f64().unwrap() > 10_000.0,
 		"the worker's loop counts"
@@ -3785,7 +3575,7 @@ fn main() { swole::main(); }
 	// A REP instruction counts an instruction and its accesses per iteration it ran (an empty one
 	// counts its instruction alone), backward as forward, and an early exit stops the count.
 	let counts = |name: &str| {
-		let (err, row) = run(name, true, true, "abc");
+		let (err, row) = run(name, true, "abc");
 		let head = &row.unwrap_or_else(|| panic!("{err}"))["head"];
 		["instructions", "data reads", "data writes"].map(|measure| head[measure]["value"].as_f64().unwrap() as i64)
 	};
@@ -3813,13 +3603,13 @@ fn main() { swole::main(); }
 			"SwoleSim should measure a/benches/e.rs::exec alone, but measured []",
 		),
 	] {
-		let (err, row) = run(name, true, true, "abc");
+		let (err, row) = run(name, true, "abc");
 		assert!(row.is_none() && err.contains(expected), "{err}");
 	}
 }
 
-/// SwoleSim counts what every guest thread runs while a benchmark counts, as Valgrind does, and
-/// labels such a count threaded.
+/// SwoleSim counts what every guest thread runs while a benchmark counts, and labels such a count
+/// threaded.
 #[test]
 fn swolesim_counts_other_threads_and_labels_them() {
 	let dir = scratch("swolesim-threads");
@@ -3837,7 +3627,6 @@ fn swolesim_counts_other_threads_and_labels_them() {
 			report.to_str().unwrap(),
 		],
 	)
-	.env("SWOLE_SIM_BACKEND", "swolesim")
 	.output()
 	.unwrap();
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -3855,10 +3644,7 @@ fn swolesim_counts_other_threads_and_labels_them() {
 #[test]
 fn swolesim_keeps_a_new_thread_alive_when_main_exits() {
 	let dir = scratch("swolesim-main-exit");
-	let out = command(&dir, "exit-main", "", &[])
-		.env("SWOLE_SIM_BACKEND", "swolesim")
-		.output()
-		.unwrap();
+	let out = command(&dir, "exit-main", "", &[]).output().unwrap();
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
@@ -3869,7 +3655,6 @@ fn swolesim_follows_posix_spawn() {
 	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
 		.args(["sim", "--program", &program])
 		.current_dir(&dir)
-		.env("SWOLE_SIM_BACKEND", "swolesim")
 		.output()
 		.unwrap();
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -3878,10 +3663,7 @@ fn swolesim_follows_posix_spawn() {
 #[test]
 fn swolesim_refuses_nonterminal_ioctls() {
 	let dir = scratch("swolesim-nonblocking");
-	let out = command(&dir, "nonblocking", "", &[])
-		.env("SWOLE_SIM_BACKEND", "swolesim")
-		.output()
-		.unwrap();
+	let out = command(&dir, "nonblocking", "", &[]).output().unwrap();
 	let err = String::from_utf8_lossy(&out.stderr);
 	assert!(
 		!out.status.success() && err.contains("unsupported ioctl request 0x5421"),
@@ -3905,7 +3687,6 @@ fn swolesim_follows_every_process_a_program_starts() {
 		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
 			.args(["sim", "--report", "report.json", "--program", &program])
 			.current_dir(&dir)
-			.env("SWOLE_SIM_BACKEND", "swolesim")
 			.env_remove("GITHUB_STEP_SUMMARY")
 			.output()
 			.unwrap();
@@ -3935,7 +3716,6 @@ fn swolesim_fails_a_program_whose_process_it_cannot_run() {
 	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
 		.args(["sim", "--program", &program])
 		.current_dir(&dir)
-		.env("SWOLE_SIM_BACKEND", "swolesim")
 		.env_remove("GITHUB_STEP_SUMMARY")
 		.output()
 		.unwrap();
@@ -3949,7 +3729,6 @@ fn swolesim_reports_a_bypassed_allocator() {
 	let dir = scratch("swolesim-bypass");
 	let path = dir.join("report.json");
 	let out = target("bypass", &["sim", "--report", path.to_str().unwrap()])
-		.env("SWOLE_SIM_BACKEND", "swolesim")
 		.output()
 		.unwrap();
 	let err = String::from_utf8_lossy(&out.stderr);
@@ -3963,83 +3742,48 @@ fn swolesim_reports_a_bypassed_allocator() {
 	);
 }
 
+/// SwoleSim names each allocation's site from the same hooks that count it, so the sites add up to
+/// the count, and names each hot function of the benchmark's own code by the callers that called it.
 #[test]
-fn swolesim_attributes_callers_and_allocation_sites_as_callgrind_does() {
+fn swolesim_attributes_callers_and_allocation_sites() {
 	let dir = scratch("swolesim-attribution");
 	let file = "crates/swole/benches/allocs.rs::";
 	let names = ["vec", "boxes", "string", "aligned", "grown", "dropped", "zero_resize"];
 	let list = dir.join("benchmarks");
 	std::fs::write(&list, names.map(|name| format!("{file}{name}")).join("\n")).unwrap();
-	let report = |translated: bool| {
-		let path = dir.join(if translated { "swolesim.json" } else { "valgrind.json" });
-		let mut command = target(
-			"allocs",
-			&[
-				"sim",
-				"--report",
-				path.to_str().unwrap(),
-				"--benchmarks",
-				list.to_str().unwrap(),
-			],
-		);
-		if translated {
-			command.env("SWOLE_SIM_BACKEND", "swolesim");
-		} else {
-			command.env_remove("SWOLE_SIM_BACKEND");
-		}
-		let out = command.output().unwrap();
-		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-		serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()
-	};
-	let (swolesim, valgrind) = (report(true), report(false));
-	// Each hot function of the benchmark's own code, with the callers that called it and how often.
-	type Callers = std::collections::BTreeMap<String, std::collections::BTreeSet<(String, u64)>>;
-	let callers = |report: &serde_json::Value, label: &str| -> Callers {
-		report["benchmarks"][label]["functions"]
-			.as_array()
-			.unwrap_or_else(|| panic!("{label}: {report}"))
-			.iter()
-			.filter(|hot| hot["object"] == "allocs" && hot["callers"].as_array().unwrap().len() < 3)
-			.map(|hot| {
-				let callers = hot["callers"]
-					.as_array()
-					.unwrap()
-					.iter()
-					.map(|caller| {
-						(
-							caller["function"].as_str().unwrap().to_owned(),
-							caller["calls"].as_u64().unwrap(),
-						)
-					})
-					.collect();
-				(hot["function"].as_str().unwrap().to_owned(), callers)
-			})
-			.collect()
-	};
-	let mut compared = 0;
+	let path = dir.join("report.json");
+	let out = target(
+		"allocs",
+		&[
+			"sim",
+			"--report",
+			path.to_str().unwrap(),
+			"--benchmarks",
+			list.to_str().unwrap(),
+		],
+	)
+	.output()
+	.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let report: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+	let mut called = 0;
 	for name in names {
-		let label = format!("{file}{name}");
-		let sites = |report: &serde_json::Value| report["benchmarks"][&label]["alloc_sites"]["head"].clone();
-		// Taken from the same hooks that count, the sites add up to the count exactly.
-		let sited: u64 = sites(&swolesim)
+		let row = &report["benchmarks"][format!("{file}{name}")];
+		let sited: u64 = row["alloc_sites"]["head"]
 			.as_array()
-			.unwrap_or_else(|| panic!("{name}: {swolesim}"))
+			.unwrap_or_else(|| panic!("{name}: {report}"))
 			.iter()
 			.map(|site| site["allocations"].as_u64().unwrap())
 			.sum();
-		let counted = &swolesim["benchmarks"][&label]["head"]["alloc_count"]["value"];
-		assert_eq!(sited, counted.as_u64().unwrap(), "{name}");
-		assert_eq!(sites(&swolesim), sites(&valgrind), "{name}");
-		// Hot functions both rank, as their self costs inside glibc can differ between simulators.
-		let (ours, theirs) = (callers(&swolesim, &label), callers(&valgrind, &label));
-		for (function, called) in &ours {
-			if let Some(expected) = theirs.get(function) {
-				assert_eq!(called, expected, "{name}: {function}");
-				compared += usize::from(!called.is_empty());
-			}
-		}
+		assert_eq!(sited, row["head"]["alloc_count"]["value"].as_u64().unwrap(), "{name}");
+		called += row["functions"]
+			.as_array()
+			.unwrap_or_else(|| panic!("{name}: {row}"))
+			.iter()
+			.filter(|hot| hot["object"] == "allocs" && !hot["callers"].as_array().unwrap().is_empty())
+			.count();
 	}
-	assert!(compared >= names.len(), "{compared} caller lists compared");
+	assert!(called >= names.len(), "{called} hot functions named their callers");
 }
 
 #[test]
@@ -4056,7 +3800,6 @@ fn swolesim_names_the_cpu_features_it_hides() {
 		.args(["sim", "--report"])
 		.arg(&report)
 		.args(["--", "--bench", "main"])
-		.env("SWOLE_SIM_BACKEND", "swolesim")
 		.env("CARGO_NET_OFFLINE", "true")
 		.env_remove("GITHUB_STEP_SUMMARY")
 		.output()
@@ -4064,7 +3807,7 @@ fn swolesim_names_the_cpu_features_it_hides() {
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
 	assert!(report["benchmarks"]["benches/main.rs::spin"]["head"]["instructions"].is_object());
-	assert_eq!(report["skipped_by_valgrind"], serde_json::json!([]));
+	assert_eq!(report["skipped_by_sim"], serde_json::json!([]));
 	// SwoleSim names what its pinned CPUID hides: the random sources, and the ISA it can't translate.
 	let hidden: Vec<&str> = report["hidden_cpu_features"]
 		.as_array()
@@ -4146,7 +3889,6 @@ fn main() { swole::main(); }
 			.env("CARGO_TARGET_DIR", repo.join(target))
 			.env("CARGO_NET_OFFLINE", "true")
 			.env("XDG_CACHE_HOME", home.join("cache"))
-			.env("SWOLE_SIM_BACKEND", "swolesim")
 			.env("SWOLESIM_TEST_INPUT", value)
 			.envs(extra.then_some(("A_SWOLESIM_EXTRA", "1")))
 			.env_remove("GITHUB_STEP_SUMMARY")

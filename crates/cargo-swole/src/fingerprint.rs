@@ -1,20 +1,15 @@
 //! The environment a count is comparable within.
 //!
-//! Valgrind presents a CPU derived from the host's, and code that picks a path by CPU
-//! feature, such as glibc's string functions or Rust's runtime detection, counts
-//! differently on another. So does another Valgrind, and glibc's tunables, which can mask
-//! features under the same CPU, and the preload every count runs with, whose code runs inside
-//! what is counted, and the cache and branch simulation and the cycle model its estimated
-//! cycles come from. So do the rustflags a benchmark was built with, whichever file or variable
+//! SwoleSim presents a CPU derived from the host's, and code that picks a path by CPU feature,
+//! such as glibc's string functions or Rust's runtime detection, counts differently on another.
+//! So does another SwoleSim, or another policy for the CPUID it presents, and glibc's tunables,
+//! which can mask features under the same CPU, and the libc every count loads, and the cache and
+//! branch simulation and the cycle model its estimated cycles come from. So do the rustflags a benchmark was built with, whichever file or variable
 //! on this host they came from, which can pick instructions (`-C target-cpu=native`), and the
 //! CPU and target features `rustc` resolves them to from the real CPU. Each count
 //! names the fingerprint of all of them, so counts from two environments never share a series.
 
 use std::collections::BTreeMap;
-use std::process::Command;
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
 #[path = "../mapped_libc.rs"]
@@ -25,17 +20,15 @@ mod mapped_libc;
 pub struct HostFlags {
 	pub flags: Vec<String>,
 	/// The CPU `-C target-cpu=native` names and the target features `rustc` enables for the
-	/// flags, which `rustc` reads from the real CPU, where a count sees only what Valgrind
+	/// flags, which `rustc` reads from the real CPU, where a count sees only what SwoleSim
 	/// presents of it. Empty unless the flags set a `target-cpu` or `target-feature`.
 	pub resolved: Vec<String>,
 }
 
-/// How swole launches each counted process, which places its stack and so moves its counts.
-/// Change it, appending to it, whenever the launch changes, so counts from before and after
-/// never share a series.
-pub const LAUNCH: &str = "hardlink or copy at /tmp/swole-<16 hex>/<name>, owned LD_LIBRARY_PATH entries as links at \
-	.lib/<index> beside it, a harness benchmark's rdtsc, rdtscp, rdrand, and rdseed written as ud2 and emulated, \
-	OPENSSL_ia32cap=~0x4000000000000000, no CodSpeed cfg or CODSPEED_CARGO_WORKSPACE_ROOT";
+/// How SwoleSim launches each counted process, which places its stack and mappings and so moves
+/// its counts. Change it whenever the launch changes, so counts from before and after never share
+/// a series.
+pub const LAUNCH: &str = "fixed guest mappings and stack, no vDSO";
 
 /// The CPUs each counted process may run on, as `available_parallelism` sees them, which a
 /// benchmark can size its work by. Change it whenever that changes, as [`LAUNCH`].
@@ -45,15 +38,18 @@ pub const CPUS: &str = "one allowed CPU, cgroup membership empty";
 #[derive(Clone)]
 pub struct Fingerprint {
 	pub arch: &'static str,
-	backend: Backend,
+	/// The SwoleSim that counts, by name and version.
+	backend: &'static str,
+	/// How SwoleSim derives the CPUID it presents from the host's.
+	policy: &'static str,
 	/// The libc build mapped in the benchmark processes.
 	pub libc: String,
 	/// `GLIBC_TUNABLES` as the benchmarks inherit it, when set.
 	pub tunables: Option<String>,
-	/// What the CPU identifies as under Valgrind, one line a leaf.
+	/// What the CPU identifies as under SwoleSim, one line a leaf.
 	pub cpu: String,
-	/// What the CPU identifies as natively, read where this was probed, for the features Valgrind hides.
-	/// Not an input: no count depends on it.
+	/// What the CPU identifies as natively, read where this was probed, for the features SwoleSim
+	/// hides. Not an input: no count depends on it.
 	pub host_cpu: String,
 	/// The simulated caches and branch predictor, and the cycles estimated from them.
 	pub simulation: String,
@@ -66,158 +62,34 @@ pub struct Fingerprint {
 	pub rustflags: HostFlags,
 }
 
-/// Whether `SWOLE_SIM_BACKEND` selects SwoleSim over Valgrind.
-pub(crate) fn swolesim() -> Result<bool, String> {
-	match std::env::var_os("SWOLE_SIM_BACKEND") {
-		None => Ok(false),
-		Some(value) if value == "swolesim" => Ok(true),
-		Some(value) => Err(format!("unsupported SWOLE_SIM_BACKEND={value:?}; expected swolesim")),
-	}
-}
-
-#[derive(Clone)]
-enum Backend {
-	Valgrind {
-		version: String,
-		dir: String,
-		preload: String,
-	},
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-	SwoleSim,
-}
-
 impl Fingerprint {
-	/// Probes this environment: runs this executable's [`cpu`] under the same Valgrind tool
-	/// and options the benchmarks run under.
+	/// Probes this environment: the CPU SwoleSim presents, beside the host's, and swole's own
+	/// libc, which [`Self::with_libc`] replaces with the benchmarks' once they report it.
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	pub fn probe() -> Result<Self, String> {
-		match swolesim()? {
-			false => Self::probe_valgrind(),
-			true => {
-				#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-				{
-					let libc = libc()?.ok_or("cannot identify the worker's libc")?;
-					let libc = libc
-						.split_once(" (build-id ")
-						.and_then(|(_, id)| id.strip_suffix(')'))
-						.map_or_else(|| libc.clone(), |id| format!("build-id {id}"));
-					Ok(Self {
-						arch: std::env::consts::ARCH,
-						backend: Backend::SwoleSim,
-						libc,
-						tunables: std::env::var("GLIBC_TUNABLES").ok(),
-						cpu: crate::swolesim::cpu(),
-						host_cpu: cpu(),
-						simulation: format!("{}; {}", crate::swolesim::EVENTS, crate::callgrind::CYCLES),
-						launch: "fixed guest mappings and stack, no vDSO",
-						cpus: CPUS,
-						rustflags: HostFlags::default(),
-					})
-				}
-				#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-				Err("SwoleSim requires x86-64 Linux".to_owned())
-			}
-		}
-	}
-
-	/// The simulator `sim` counts under, as messages name it.
-	pub(crate) fn simulator(&self) -> &'static str {
-		match &self.backend {
-			Backend::Valgrind { .. } => "Valgrind",
-			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-			Backend::SwoleSim => "SwoleSim",
-		}
-	}
-
-	pub(crate) fn valgrind_dir(&self) -> Option<&str> {
-		match &self.backend {
-			Backend::Valgrind { dir, .. } => Some(dir),
-			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-			Backend::SwoleSim => None,
-		}
-	}
-
-	fn probe_valgrind() -> Result<Self, String> {
-		let arch = std::env::consts::ARCH;
-		if arch != "x86_64" {
-			return Err(format!(
-				"{arch} is not supported: only x86_64's CPU, as Valgrind presents it, is fingerprinted"
-			));
-		}
-		let exe = crate::perf::helper()?;
-		let preload = crate::preload::sim()?;
-		let mut probe = crate::valgrind(crate::Dump::Function)?;
-		crate::resolve_valgrind_lib(&mut probe)?;
-		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-		let cached = ProbeKey::read(&probe, &exe, &preload);
-		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-		if let Some(record) = cached.as_ref().and_then(ProbeKey::record) {
-			return Ok(Self::from_probe(record));
-		}
-		let version = crate::valgrind_version()?;
-		let probe = probe
-			.arg("--callgrind-out-file=/dev/null")
-			.arg(&exe)
-			.arg(crate::PROBE)
-			.env("LD_PRELOAD", &preload);
-		let out = run(probe, "the CPU probe under Valgrind")?;
-		let log = std::str::from_utf8(&out.stderr).map_err(|_| "the CPU probe's Valgrind log is not UTF-8")?;
-		let loader =
-			crate::preload::Loader::parse(log).map_err(|why| format!("the CPU probe under Valgrind: {why}"))?;
-		let cpu =
-			String::from_utf8(out.stdout).map_err(|_| "the CPU probe under Valgrind printed something not UTF-8")?;
-		let record = ProbeRecord {
-			valgrind: version.to_owned(),
-			valgrind_dir: loader.valgrind,
-			libc: loader.libc,
-			cpu,
-		};
-		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-		if let Some(key) = cached
-			&& key.matches(&record)
-			&& ProbeKey::read(probe, &exe, &preload).as_ref() == Some(&key)
-		{
-			record.write(&key.path);
-		}
-		Ok(Self::from_probe(record))
-	}
-
-	/// The host's CPU features the CPU Valgrind presents lacks, from [`cpu`] run under the Valgrind
-	/// options every count runs under but without the preload or the probe's cache, so it writes
-	/// nothing: Valgrind presents one CPU whatever the guest loads.
-	pub fn probe_hidden_cpu_features() -> Result<Vec<&'static str>, String> {
-		let arch = std::env::consts::ARCH;
-		if arch != "x86_64" {
-			return Err(format!("{arch} is not supported: only x86_64's CPU is compared"));
-		}
-		let mut probe = crate::valgrind(crate::Dump::Function)?;
-		crate::resolve_valgrind_lib(&mut probe)?;
-		let probe = probe
-			.arg("--callgrind-out-file=/dev/null")
-			.arg(crate::perf::helper()?)
-			.arg(crate::PROBE);
-		let out = run(probe, "the CPU probe under Valgrind")?;
-		let guest =
-			String::from_utf8(out.stdout).map_err(|_| "the CPU probe under Valgrind printed something not UTF-8")?;
-		Ok(hidden_cpu_features(&cpu(), &guest))
-	}
-
-	fn from_probe(record: ProbeRecord) -> Self {
-		Self {
+		let libc = libc()?.ok_or("cannot identify the worker's libc")?;
+		let libc = libc
+			.split_once(" (build-id ")
+			.and_then(|(_, id)| id.strip_suffix(')'))
+			.map_or_else(|| libc.clone(), |id| format!("build-id {id}"));
+		Ok(Self {
 			arch: std::env::consts::ARCH,
-			backend: Backend::Valgrind {
-				version: record.valgrind,
-				dir: record.valgrind_dir,
-				preload: crate::preload::sim_hash(),
-			},
-			libc: record.libc,
+			backend: crate::swolesim::BACKEND,
+			policy: crate::swolesim::POLICY,
+			libc,
 			tunables: std::env::var("GLIBC_TUNABLES").ok(),
-			cpu: record.cpu,
+			cpu: crate::swolesim::cpu(),
 			host_cpu: cpu(),
-			simulation: simulation(),
+			simulation: format!("{}; {}", crate::swolesim::EVENTS, crate::callgrind::CYCLES),
 			launch: LAUNCH,
 			cpus: CPUS,
 			rustflags: HostFlags::default(),
-		}
+		})
+	}
+
+	#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+	pub fn probe() -> Result<Self, String> {
+		Err(crate::SIM_HOST.to_owned())
 	}
 
 	/// This fingerprint with the rustflags a build was given.
@@ -237,24 +109,11 @@ impl Fingerprint {
 
 	/// Every input, a line each, but the CPU's, a line a leaf.
 	pub fn describe(&self) -> String {
-		let (backend, preload) = match &self.backend {
-			Backend::Valgrind { version, dir, preload } => (
-				format!("valgrind: {version}\nvalgrind library directory: {dir}\n"),
-				format!("preload: {preload}\n"),
-			),
-			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-			Backend::SwoleSim => (
-				format!(
-					"backend: {}\nguest CPUID policy: {}\n",
-					crate::swolesim::BACKEND,
-					crate::swolesim::POLICY
-				),
-				String::new(),
-			),
-		};
 		format!(
-			"arch: {}\n{backend}libc: {}\nGLIBC_TUNABLES: {}\n{preload}simulation: {}\nlaunch: {}\ncpus: {}\n{}cpu:\n{}",
+			"arch: {}\nbackend: {}\nguest CPUID policy: {}\nlibc: {}\nGLIBC_TUNABLES: {}\nsimulation: {}\nlaunch: {}\ncpus: {}\n{}cpu:\n{}",
 			self.arch,
+			self.backend,
+			self.policy,
 			self.libc,
 			self.tunables.as_deref().unwrap_or("(unset)"),
 			self.simulation,
@@ -269,28 +128,14 @@ impl Fingerprint {
 	pub fn label(&self) -> String {
 		let mut hash = Fnv::default();
 		hash.write(self.arch);
-		match &self.backend {
-			Backend::Valgrind { version, dir, .. } => {
-				hash.write(version);
-				hash.write(dir);
-			}
-			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-			Backend::SwoleSim => {
-				hash.write(crate::swolesim::BACKEND);
-				hash.write(crate::swolesim::POLICY);
-			}
-		}
+		hash.write(self.backend);
+		hash.write(self.policy);
 		hash.write(&self.libc);
 		match &self.tunables {
 			Some(tunables) => hash.write(&format!("GLIBC_TUNABLES={tunables}")),
 			None => hash.write("GLIBC_TUNABLES unset"),
 		}
 		hash.write(&self.cpu);
-		match &self.backend {
-			Backend::Valgrind { preload, .. } => hash.write(preload),
-			#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-			Backend::SwoleSim => {}
-		}
 		hash.write(&self.simulation);
 		hash.write(self.launch);
 		hash.write(self.cpus);
@@ -299,305 +144,6 @@ impl Fingerprint {
 			hash.write(&rustflags_line(&self.rustflags));
 		}
 		format!("{}-{:012x}", self.arch, hash.0 >> 16)
-	}
-}
-
-#[derive(serde::Deserialize, serde::Serialize)]
-struct ProbeRecord {
-	valgrind: String,
-	valgrind_dir: String,
-	libc: String,
-	cpu: String,
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[derive(PartialEq, Eq)]
-struct ProbeKey {
-	path: PathBuf,
-	dir: PathBuf,
-	libc: String,
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-impl ProbeKey {
-	/// Local proof of the executable, tools, loader and CPU used by the guest probe.
-	fn read(probe: &Command, helper: &Path, preload: &Path) -> Option<Self> {
-		let cwd = std::env::current_dir().ok()?;
-		let mut env = crate::launched(probe);
-		env.remove(std::ffi::OsStr::new("LD_PRELOAD"));
-		if env
-			.get(std::ffi::OsStr::new("LD_LIBRARY_PATH"))
-			.is_some_and(|paths| platform_token(paths.as_encoded_bytes()))
-		{
-			return None;
-		}
-		let launcher = Path::new(probe.get_program()).canonicalize().ok()?;
-		let dir = tool_dir(&launcher, &cwd, &env).ok()?;
-		let mut hash = blake3::Hasher::new();
-		let mut field = |bytes: &[u8]| {
-			hash.update(&(bytes.len() as u64).to_le_bytes());
-			hash.update(bytes);
-		};
-		field(b"swole-local-probe-v2");
-		field(probe.get_program().as_encoded_bytes());
-		field(dir.as_os_str().as_encoded_bytes());
-		// A rebuild in place changes Valgrind's tools without changing the launcher or any path.
-		for name in [
-			"callgrind-amd64-linux",
-			"none-amd64-linux",
-			"vgpreload_core-amd64-linux.so",
-		] {
-			field(blake3::hash(&std::fs::read(dir.join(name)).ok()?).as_bytes());
-		}
-		field(cpu().as_bytes());
-		field(&std::fs::read("/proc/sys/kernel/random/boot_id").ok()?);
-		for (name, value) in env.iter().filter(|(name, _)| {
-			let name = name.as_encoded_bytes();
-			name.starts_with(b"LD_") || name.starts_with(b"VALGRIND_") || name == b"GLIBC_TUNABLES"
-		}) {
-			field(name.as_encoded_bytes());
-			field(value.as_encoded_bytes());
-		}
-		// A custom preload or audit object can change the loader itself.
-		if ["LD_AUDIT", "LD_PRELOAD"]
-			.iter()
-			.any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-			|| Path::new("/etc/ld.so.preload").exists()
-		{
-			return None;
-		}
-		let mut files = std::collections::BTreeSet::from([launcher.clone(), helper.to_owned(), preload.to_owned()]);
-		for program in [&launcher, &dir.join("callgrind-amd64-linux")] {
-			if glibc_loader(program).ok()?.is_some() {
-				let mut list = library_command(program, &cwd, &env);
-				list.env("LD_TRACE_LOADED_OBJECTS", "1");
-				files.extend(library_paths(&mut list, &cwd).ok()?.into_iter().map(PathBuf::from));
-			}
-		}
-		let guest = GuestLibraries::resolve(helper, preload, &dir, &cwd, &env)?;
-		files.extend(guest.paths.into_iter().map(PathBuf::from));
-		for path in files {
-			if elf_platform_token(&path)? {
-				return None;
-			}
-			field(path.as_os_str().as_encoded_bytes());
-			let digest = blake3::Hasher::new()
-				.update_reader(std::fs::File::open(path).ok()?)
-				.ok()?
-				.finalize();
-			field(digest.as_bytes());
-		}
-		let path = crate::cache()
-			.ok()?
-			.join(format!("probe-{}.json", hash.finalize().to_hex()));
-		Some(Self {
-			path,
-			dir,
-			libc: guest.libc,
-		})
-	}
-
-	fn matches(&self, record: &ProbeRecord) -> bool {
-		self.dir == Path::new(&record.valgrind_dir) && self.libc == record.libc
-	}
-
-	fn record(&self) -> Option<ProbeRecord> {
-		let record: ProbeRecord = serde_json::from_slice(&std::fs::read(&self.path).ok()?).ok()?;
-		crate::supported(&record.valgrind).ok()?;
-		self.matches(&record).then_some(record)
-	}
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn platform_token(bytes: &[u8]) -> bool {
-	[b"$PLATFORM".as_slice(), b"${PLATFORM}"]
-		.iter()
-		.any(|token| memchr::memmem::find(bytes, token).is_some())
-}
-
-/// The guest's AT_PLATFORM can expand differently in an ELF dependency or search path.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn elf_platform_token(path: &Path) -> Option<bool> {
-	elf_strings(path, |_, value| Some(platform_token(value))).map(|entries| entries.into_iter().any(|found| found))
-}
-
-/// Visits the strings in an ELF's dynamic segment, including for binaries without sections.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn elf_strings<T>(
-	path: &Path,
-	mut read: impl FnMut(object::elf::DynamicTag, &[u8]) -> Option<T>,
-) -> Option<Vec<T>> {
-	use object::elf;
-	use object::read::elf::{Dyn as _, FileHeader as _, ProgramHeader as _};
-	use object::read::{ReadCache, ReadRef as _};
-	let file = ReadCache::new(std::fs::File::open(path).ok()?);
-	let header = elf::FileHeader64::<object::Endianness>::parse(&file).ok()?;
-	let endian = header.endian().ok()?;
-	let segments = header.program_headers(endian, &file).ok()?;
-	let Some(dynamic) = segments
-		.iter()
-		.find(|segment| segment.p_type(endian) == elf::PT_DYNAMIC)
-	else {
-		return Some(Vec::new());
-	};
-	let dynamic = dynamic.dynamic(endian, &file).ok()??;
-	let value = |tag| {
-		dynamic
-			.iter()
-			.take_while(|entry| entry.tag(endian) != elf::DT_NULL)
-			.find(|entry| entry.tag(endian) == tag)
-			.map(|entry| entry.val(endian))
-	};
-	let address = value(elf::DT_STRTAB)?;
-	let size = value(elf::DT_STRSZ)?;
-	let offset = segments
-		.iter()
-		.filter(|segment| segment.p_type(endian) == elf::PT_LOAD)
-		.find_map(|segment| {
-			let (start, len) = segment.file_range(endian);
-			let displacement = address.checked_sub(segment.p_vaddr(endian))?;
-			if displacement.checked_add(size)? > len {
-				return None;
-			}
-			start.checked_add(displacement)
-		})?;
-	let strings = (&file).read_bytes_at(offset, size).ok()?;
-	dynamic
-		.iter()
-		.take_while(|entry| entry.tag(endian) != elf::DT_NULL)
-		.map(|entry| (entry.tag(endian), entry.val(endian)))
-		.filter(|(tag, _)| {
-			matches!(
-				*tag,
-				elf::DT_NEEDED
-					| elf::DT_RPATH | elf::DT_RUNPATH
-					| elf::DT_AUDIT | elf::DT_DEPAUDIT
-					| elf::DT_AUXILIARY
-					| elf::DT_FILTER
-					| elf::DT_SONAME
-			)
-		})
-		.map(|(tag, offset)| {
-			let string = strings.get(usize::try_from(offset).ok()?..)?;
-			read(tag, string.get(..memchr::memchr(0, string)?)?)
-		})
-		.collect()
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) struct GuestLibraries {
-	pub(crate) paths: Vec<String>,
-	pub(crate) libc: String,
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-impl GuestLibraries {
-	pub(crate) fn resolve(
-		helper: &Path,
-		preload: &Path,
-		dir: &Path,
-		cwd: &Path,
-		env: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
-	) -> Option<Self> {
-		use object::Object as _;
-		let loader = glibc_loader(helper).ok()??;
-		let loader = Path::new(&loader);
-		let diagnostic = Command::new(loader)
-			.env_clear()
-			.arg("--list-diagnostics")
-			.output()
-			.ok()?;
-		if !diagnostic.status.success() {
-			return None;
-		}
-		let diagnostic = std::str::from_utf8(&diagnostic.stdout).ok()?;
-		let value = |key| {
-			diagnostic.lines().find_map(|line| {
-				let (name, value) = line.split_once('=')?;
-				(name == key).then_some(value)?.strip_prefix('"')?.strip_suffix('"')
-			})
-		};
-		let version = value("version.version")?;
-		let mut version_parts = version.split('.').map(|part| part.parse::<u32>().ok());
-		// Older glibc also searches legacy CPU-specific paths that the mask cannot disable.
-		if (version_parts.next()??, version_parts.next()??) < (2, 37)
-			|| value("dl_hwcaps_subdirs")? != "x86-64-v4:x86-64-v3:x86-64-v2"
-		{
-			return None;
-		}
-		let mut preloads = vec![dir.join("vgpreload_core-amd64-linux.so")];
-		let tool_preload = dir.join("vgpreload_callgrind-amd64-linux.so");
-		if tool_preload.try_exists().ok()? {
-			preloads.push(tool_preload);
-		}
-		preloads.push(preload.to_owned());
-		let preloads = preloads.iter().map(|path| path.to_str()).collect::<Option<Vec<_>>>()?;
-		if preloads
-			.iter()
-			.any(|path| path.contains([' ', ':']) || platform_token(path.as_bytes()))
-		{
-			return None;
-		}
-		let preload_arg = preloads.join(":");
-		let list = |hwcaps| {
-			let mut command = library_command(loader, cwd, env);
-			command
-				.args([
-					"--list",
-					"--preload",
-					&preload_arg,
-					"--glibc-hwcaps-mask",
-					"",
-					"--glibc-hwcaps-prepend",
-					hwcaps,
-				])
-				.arg(helper);
-			library_paths(&mut command, cwd).ok()
-		};
-		let paths = list("")?;
-		// Prepend each possible guest level explicitly. The loader's mask only filters levels
-		// already enabled on the native CPU, which can differ from the guest's.
-		for hwcaps in ["x86-64-v2", "x86-64-v3:x86-64-v2", "x86-64-v4:x86-64-v3:x86-64-v2"] {
-			if list(hwcaps)? != paths {
-				return None;
-			}
-		}
-		if !preloads.iter().all(|need| paths.iter().any(|path| path == need)) {
-			return None;
-		}
-		let mut libcs = paths
-			.iter()
-			.filter(|path| Path::new(path).file_name().is_some_and(|name| name == "libc.so.6"));
-		let libc = libcs.next()?;
-		if libcs.next().is_some() {
-			return None;
-		}
-		let cache = object::read::ReadCache::new(std::fs::File::open(libc).ok()?);
-		let elf = object::File::parse(&cache).ok()?;
-		let build_id = elf
-			.build_id()
-			.ok()??
-			.iter()
-			.map(|byte| format!("{byte:02x}"))
-			.collect::<String>();
-		Some(Self {
-			paths,
-			libc: format!("glibc {version} (build-id {build_id})"),
-		})
-	}
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-impl ProbeRecord {
-	fn write(&self, path: &Path) {
-		let bytes = serde_json::to_vec(self).expect("a probe record serializes");
-		let partial = path.with_extension(format!("tmp-{}", std::process::id()));
-		if std::fs::write(&partial, bytes)
-			.and_then(|()| std::fs::rename(&partial, path))
-			.is_err()
-		{
-			let _ = std::fs::remove_file(&partial);
-		}
 	}
 }
 
@@ -623,16 +169,6 @@ fn rustflags_line(rustflags: &HostFlags) -> String {
 			quoted(&rustflags.resolved)
 		)
 	}
-}
-
-/// The simulation every count runs under, as one line: Callgrind's options for it, then the
-/// estimated cycles' model.
-fn simulation() -> String {
-	format!(
-		"{}; cycles = {}",
-		crate::callgrind::SIMULATION.join(" "),
-		crate::callgrind::CYCLES
-	)
 }
 
 /// The environment a native measure, bench's time, is comparable within: the
@@ -840,7 +376,7 @@ fn model() -> Result<String, String> {
 /// The CPU's model as macOS names it.
 #[cfg(target_os = "macos")]
 fn model() -> Result<String, String> {
-	let out = Command::new("sysctl")
+	let out = std::process::Command::new("sysctl")
 		.args(["-n", "machdep.cpu.brand_string"])
 		.output()
 		.map_err(|e| format!("cannot run sysctl: {e}"))?;
@@ -876,18 +412,6 @@ fn model() -> Result<String, String> {
 #[cfg(not(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64"))))]
 fn model() -> Result<String, String> {
 	Err("swole names CPUs on Linux and macOS alone".to_owned())
-}
-
-fn run(command: &mut Command, what: &str) -> Result<std::process::Output, String> {
-	let out = command.output().map_err(|e| format!("cannot run {what}: {e}"))?;
-	if !out.status.success() {
-		return Err(format!(
-			"{what} failed ({}): {}",
-			out.status,
-			String::from_utf8_lossy(&out.stderr)
-		));
-	}
-	Ok(out)
 }
 
 /// The CPU's identification, every CPUID leaf and its first 16 subleaves, one line each,
@@ -935,9 +459,10 @@ pub fn cpu() -> String {
 	unreachable!("probe refuses every other architecture first")
 }
 
-/// The x86_64 features a benchmark commonly picks a path by, each as `is_x86_feature_detected!`
-/// names it, with the CPUID leaf, subleaf, register (0 to 3 for eax to edx), and bit reporting it.
-const FEATURES: &[(&str, u32, u32, usize, u32)] = &[
+/// The x86_64 features a benchmark commonly picks a path by, and every one SwoleSim hides, each as
+/// `is_x86_feature_detected!` names it (or Linux's `/proc/cpuinfo` where Rust detects none), with
+/// the CPUID leaf, subleaf, register (0 to 3 for eax to edx), and bit reporting it.
+pub(crate) const FEATURES: &[(&str, u32, u32, usize, u32)] = &[
 	("pclmulqdq", 1, 0, 2, 1),
 	("ssse3", 1, 0, 2, 9),
 	("fma", 1, 0, 2, 12),
@@ -957,6 +482,8 @@ const FEATURES: &[(&str, u32, u32, usize, u32)] = &[
 	("rdseed", 7, 0, 1, 18),
 	("adx", 7, 0, 1, 19),
 	("avx512ifma", 7, 0, 1, 21),
+	("avx512pf", 7, 0, 1, 26),
+	("avx512er", 7, 0, 1, 27),
 	("avx512cd", 7, 0, 1, 28),
 	("sha", 7, 0, 1, 29),
 	("avx512bw", 7, 0, 1, 30),
@@ -969,14 +496,25 @@ const FEATURES: &[(&str, u32, u32, usize, u32)] = &[
 	("avx512vnni", 7, 0, 2, 11),
 	("avx512bitalg", 7, 0, 2, 12),
 	("avx512vpopcntdq", 7, 0, 2, 14),
+	("avx512_4vnniw", 7, 0, 3, 2),
+	("avx512_4fmaps", 7, 0, 3, 3),
+	("avx512vp2intersect", 7, 0, 3, 8),
+	("amx-bf16", 7, 0, 3, 22),
+	("avx512fp16", 7, 0, 3, 23),
+	("amx-tile", 7, 0, 3, 24),
+	("amx-int8", 7, 0, 3, 25),
 	("avxvnni", 7, 1, 0, 4),
 	("avx512bf16", 7, 1, 0, 5),
+	("amx-fp16", 7, 1, 0, 21),
 	("sha512", 7, 1, 0, 0),
+	("amx-complex", 7, 1, 3, 8),
+	("avx10.1", 7, 1, 3, 19),
+	("apxf", 7, 1, 3, 21),
 	("lzcnt", 0x8000_0001, 0, 2, 5),
 ];
 
 /// The features of [`FEATURES`] the CPU [`cpu`] described as `host` has and the one it described
-/// as `guest` lacks, such as the host's beside Valgrind's, which presents fewer: code that picks a
+/// as `guest` lacks, such as the host's beside SwoleSim's, which presents fewer: code that picks a
 /// path by them takes another under `sim`. A leaf a description lacks reports no feature. These are
 /// CPUID's bits alone: unlike `is_x86_feature_detected!`, they ignore whether the OS enabled AVX's
 /// state, which only a host whose OS disables it, and so whose native code never takes the path
@@ -1047,159 +585,18 @@ impl Fnv {
 	}
 }
 
-/// The directory a job's Valgrind loads its tool and preloads from: its `VALGRIND_LIB`, or where
-/// the launcher was built to look.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn tool_dir(
-	launcher: &Path,
-	cwd: &Path,
-	env: &BTreeMap<std::ffi::OsString, std::ffi::OsString>,
-) -> Result<PathBuf, String> {
-	Ok(match env.get(std::ffi::OsStr::new("VALGRIND_LIB")) {
-		Some(lib) => cwd.join(lib),
-		None => {
-			let prefix = launcher.parent().and_then(Path::parent);
-			["libexec/valgrind", "lib/valgrind"]
-				.iter()
-				.filter_map(|dir| prefix.map(|prefix| prefix.join(dir)))
-				.find(|dir| dir.join("callgrind-amd64-linux").is_file())
-				.ok_or("cannot find valgrind's tool directory")?
-		}
-	})
-}
-
-/// The glibc loader named by this executable, if dynamic.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn glibc_loader(program: &Path) -> Result<Option<String>, String> {
-	// Only a glibc loader lists instead of running: any other, or none, would run the benchmark.
-	match interpreter(program)? {
-		None => Ok(None),
-		Some(loader)
-			if Path::new(&loader)
-				.file_name()
-				.is_some_and(|name| name.as_encoded_bytes().starts_with(b"ld-linux")) =>
-		{
-			Ok(Some(loader))
-		}
-		Some(loader) => Err(format!(
-			"{} runs under {loader}, whose libraries swole cannot list",
-			program.display()
-		)),
-	}
-}
-
-/// Runs the loader in the directory and environment of the executable it lists.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn library_command(
-	program: &Path,
-	cwd: &Path,
-	env: &BTreeMap<std::ffi::OsString, std::ffi::OsString>,
-) -> Command {
-	// Where the benchmark runs, which a relative library path of the environment or the executable
-	// resolves against.
-	let mut command = Command::new(program);
-	command
-		.current_dir(cwd)
-		.env_clear()
-		.envs(env)
-		.env_remove("LD_TRACE_LOADED_OBJECTS")
-		.stdin(std::process::Stdio::null());
-	command
-}
-
-/// The paths glibc's loader lists without running the executable.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn library_paths(command: &mut Command, cwd: &Path) -> Result<Vec<String>, String> {
-	let program = PathBuf::from(command.get_program());
-	let out = command
-		.output()
-		.map_err(|e| format!("cannot list the libraries of {}: {e}", program.display()))?;
-	if !out.status.success() {
-		return Err(format!(
-			"the loader could not list the libraries of {} ({})",
-			program.display(),
-			out.status
-		));
-	}
-	let mut paths = Vec::new();
-	for line in String::from_utf8_lossy(&out.stdout).lines() {
-		// `name => /path (0x..)`, `/path (0x..)` for the loader, and `name (0x..)` for the vdso,
-		// which the kernel maps.
-		let target = line.split_once(" => ").map_or(line, |(_, target)| target).trim();
-		if target.starts_with("not found") {
-			return Err(format!(
-				"{} loads {}, which the loader cannot find",
-				program.display(),
-				line.trim()
-			));
-		}
-		// A relative one, from a relative `RUNPATH` or `LD_LIBRARY_PATH`, is where the benchmark runs;
-		// the vdso's name has no directory.
-		if let Some(path) = target.split(" (0x").next().filter(|path| path.contains('/')) {
-			paths.push(cwd.join(path).display().to_string());
-		}
-	}
-	Ok(paths)
-}
-
-/// The dynamic loader an ELF64 executable names, or none when it is static.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn interpreter(path: &Path) -> Result<Option<String>, String> {
-	use std::os::unix::fs::FileExt;
-	let bad = || format!("{} is not an x86-64 ELF executable", path.display());
-	let read = |e: std::io::Error| format!("cannot read {}: {e}", path.display());
-	let file = std::fs::File::open(path).map_err(read)?;
-	let mut header = [0u8; 64];
-	file.read_exact_at(&mut header, 0).map_err(|_| bad())?;
-	// ELF, 64-bit, little-endian, and x86-64 (EM_X86_64).
-	if header[..4] != *b"\x7fELF" || header[4] != 2 || header[5] != 1 || header[18..20] != [62, 0] {
-		return Err(bad());
-	}
-	let le = |at: usize, len: usize| {
-		header[at..at + len]
-			.iter()
-			.rev()
-			.fold(0u64, |n, &b| n << 8 | u64::from(b))
-	};
-	let (offset, size, count) = (le(32, 8), le(54, 2), le(56, 2));
-	for i in 0..count {
-		let mut entry = [0u8; 56];
-		if size < 56 {
-			return Err(bad());
-		}
-		file.read_exact_at(&mut entry, offset + i * size).map_err(|_| bad())?;
-		let field = |at: usize, len: usize| {
-			entry[at..at + len]
-				.iter()
-				.rev()
-				.fold(0u64, |n, &b| n << 8 | u64::from(b))
-		};
-		// PT_INTERP
-		if field(0, 4) == 3 {
-			let mut name = vec![0u8; field(32, 8).min(4096) as usize];
-			file.read_exact_at(&mut name, field(8, 8)).map_err(|_| bad())?;
-			name.retain(|&b| b != 0);
-			return Ok(Some(String::from_utf8_lossy(&name).into_owned()));
-		}
-	}
-	Ok(None)
-}
-
 #[cfg(test)]
 impl Fingerprint {
 	pub fn fixture() -> Self {
 		Fingerprint {
 			arch: "x86_64",
-			backend: Backend::Valgrind {
-				version: "valgrind-3.27.1".to_owned(),
-				dir: "/usr/libexec/valgrind".to_owned(),
-				preload: "0123456789ab".to_owned(),
-			},
+			backend: "SwoleSim v1",
+			policy: "host CPUID v1",
 			libc: "glibc 2.44 (build-id ab01)".to_owned(),
 			tunables: None,
 			cpu: "00000000.0 0000000d 756e6547 6c65746e 49656e69\n".to_owned(),
 			host_cpu: "00000000.0 0000000d 756e6547 6c65746e 49656e69\n".to_owned(),
-			simulation: simulation(),
+			simulation: "caches and branches; cycles".to_owned(),
 			launch: LAUNCH,
 			cpus: CPUS,
 			rustflags: HostFlags::default(),
@@ -1210,25 +607,6 @@ impl Fingerprint {
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-	#[test]
-	fn lists_the_libraries_a_program_loads() {
-		let exe = std::env::current_exe().unwrap();
-		let env: BTreeMap<_, _> = std::env::vars_os().collect();
-		// The test binary is dynamically linked, with libc at least.
-		let loader = glibc_loader(&exe)
-			.unwrap()
-			.expect("a dynamic executable names its loader");
-		assert!(loader.contains("ld-linux"), "{loader}");
-		let mut list = library_command(&exe, Path::new("/"), &env);
-		list.env_remove("LD_PRELOAD").env("LD_TRACE_LOADED_OBJECTS", "1");
-		let paths = library_paths(&mut list, Path::new("/")).unwrap();
-		assert!(paths.iter().any(|path| path.ends_with("/libc.so.6")), "{paths:?}");
-		// A program that is missing, or a file that is no executable, names none.
-		assert!(glibc_loader(Path::new("/nonexistent/program")).is_err());
-		assert!(interpreter(Path::new("/etc/hostname")).is_err());
-	}
 
 	fn given(flags: &[&str], resolved: &[&str]) -> HostFlags {
 		let owned = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
@@ -1253,24 +631,16 @@ mod tests {
 		let base = Fingerprint::fixture().label();
 		let mut tuned = Fingerprint::fixture();
 		tuned.tunables = Some(String::new());
-		let valgrind = |edit: fn(&mut String, &mut String, &mut String)| {
-			let mut fingerprint = Fingerprint::fixture();
-			match &mut fingerprint.backend {
-				Backend::Valgrind { version, dir, preload } => edit(version, dir, preload),
-				#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-				Backend::SwoleSim => unreachable!("fixture uses Valgrind"),
-			}
-			fingerprint
-		};
-		let other = valgrind(|version, _, _| *version = "valgrind-3.28.0".to_owned());
-		let relocated = valgrind(|_, dir, _| *dir = "/opt/libexec/valgrind".to_owned());
+		let mut other = Fingerprint::fixture();
+		other.backend = "SwoleSim v2";
+		let mut policy = Fingerprint::fixture();
+		policy.policy = "host CPUID v2";
 		let mut libc = Fingerprint::fixture();
 		libc.libc = "glibc 2.44 (build-id ab02)".to_owned();
 		let mut cpu = Fingerprint::fixture();
 		cpu.cpu.push('\n');
-		let preload = valgrind(|_, _, preload| *preload = "ba9876543210".to_owned());
 		let mut simulated = Fingerprint::fixture();
-		simulated.simulation = simulation().replace("--LL=8388608", "--LL=16777216");
+		simulated.simulation = "caches, branches and prefetches; cycles".to_owned();
 		let mut launched = Fingerprint::fixture();
 		launched.launch = "argv[0] as built";
 		let mut pinned = Fingerprint::fixture();
@@ -1282,7 +652,7 @@ mod tests {
 		let spaced = flags(&["-Ctarget-cpu=native -Cdebuginfo=0"]);
 		let unspaced = flags(&["-Ctarget-cpu=native", "-Cdebuginfo=0"]);
 		// The same flags resolve differently on a host whose real CPU has other features, which
-		// Valgrind's CPUID can hide.
+		// SwoleSim's CPUID can hide.
 		let resolved =
 			|features: &[&str]| Fingerprint::fixture().with_rustflags(&given(&["-Ctarget-cpu=native"], features));
 		let avx512 = resolved(&["target-cpu=icelake-server", "target_feature=\"avx512f\""]);
@@ -1298,10 +668,9 @@ mod tests {
 		for changed in [
 			tuned,
 			other,
-			relocated,
+			policy,
 			libc,
 			cpu,
-			preload,
 			simulated,
 			launched,
 			pinned,
@@ -1388,7 +757,7 @@ mod tests {
 
 	#[test]
 	fn a_fingerprint_names_hidden_features_from_the_cpu_it_probed() {
-		// Not the live host's: on a host with features Valgrind hides, or off x86_64 where the live
+		// Not the live host's: on a host with features SwoleSim hides, or off x86_64 where the live
 		// CPUID has none to read, this still reads the fixture's.
 		let mut fixture = Fingerprint::fixture();
 		assert_eq!(fixture.hidden_cpu_features(), Vec::<&str>::new());

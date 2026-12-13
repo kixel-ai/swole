@@ -14,7 +14,7 @@ Implementation guidance:
 - Handle the write fault in the one `SIGSEGV` dispatcher that runtime's guest signal delivery installs, distinguishing a write to a protected code page from a guest fault it delivers. The handler runs on an `SA_ONSTACK` translator sigaltstack and swaps FS to `State::dbt_fs` before touching translator state.
 - Never abort a block mid-trace: a fault inside translated code must leave the trace buffer whole. For example, translate code on a logically `PROT_WRITE|PROT_EXEC` page as single-instruction blocks, so a faulting store ends its block with its trace complete.
 - Unprotect and invalidate write-protected code pages before a syscall the dispatcher runs writes into a guest buffer on them (`read`, `getrandom`, and the rest), as the kernel would otherwise fail it with `EFAULT`.
-- Test with `SWOLE_SIM_BACKEND=swolesim` fixtures that patch a running RWX function and that `read` into an RWX page, then call the result.
+- Test with fixtures that patch a running RWX function and that `read` into an RWX page, then call the result.
 
 ## Hosts
 

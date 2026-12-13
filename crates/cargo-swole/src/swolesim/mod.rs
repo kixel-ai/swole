@@ -1,4 +1,4 @@
-//! The opt-in x86-64 Linux simulator, run in a fresh worker for each guest.
+//! SwoleSim, `sim`'s x86-64 Linux simulator, run in a fresh worker for each guest.
 
 mod dispatch;
 mod heap;
@@ -150,6 +150,32 @@ fn cache_leaves() -> [(u32, Leaf); 5] {
 	]
 }
 
+/// The host's registers `regs` of CPUID `leaf` and `sub` as the guest reads them: without what
+/// names the core, and without the features [`POLICY`] hides.
+fn pinned(leaf: u32, sub: u32, [mut eax, mut ebx, mut ecx, mut edx]: [u32; 4]) -> [u32; 4] {
+	match leaf {
+		1 => {
+			ebx &= 0x0000_ffff; // APIC ID and maximum addressable logical IDs
+			ecx &= !(1 << 30); // RDRAND
+		}
+		7 if sub == 0 => {
+			ebx &= !(1 << 18); // RDSEED
+			ebx &= !AVX512_7_0_EBX;
+			ecx &= !AVX512_7_0_ECX;
+			edx &= !(AVX512_7_0_EDX | AMX_7_0_EDX);
+		}
+		7 if sub == 1 => {
+			eax &= !HIDDEN_7_1_EAX;
+			edx &= !HIDDEN_7_1_EDX;
+		}
+		// AMX tile and TMUL parameters, and AVX10's version and vector lengths.
+		0x1d | 0x1e | 0x24 => return [0; 4],
+		0x8000_0008 => ecx &= !0xf0ff, // core count and APIC ID size
+		_ => {}
+	}
+	[eax, ebx, ecx, edx]
+}
+
 fn cpuid() -> Cpuid {
 	let read = std::arch::x86_64::__cpuid_count;
 	let mut table = Cpuid::default();
@@ -158,35 +184,8 @@ fn cpuid() -> Cpuid {
 		for leaf in (base..=max).filter(|leaf| !CORE_LEAVES.contains(leaf)) {
 			let mut subs = Vec::new();
 			for sub in 0..64 {
-				let mut r = read(leaf, sub);
-				match leaf {
-					1 => {
-						r.ebx &= 0x0000_ffff; // APIC ID and maximum addressable logical IDs
-						r.ecx &= !(1 << 30); // RDRAND
-					}
-					7 if sub == 0 => {
-						r.ebx &= !(1 << 18); // RDSEED
-						r.ebx &= !AVX512_7_0_EBX;
-						r.ecx &= !AVX512_7_0_ECX;
-						r.edx &= !(AVX512_7_0_EDX | AMX_7_0_EDX);
-					}
-					7 if sub == 1 => {
-						r.eax &= !HIDDEN_7_1_EAX;
-						r.edx &= !HIDDEN_7_1_EDX;
-					}
-					// AMX tile and TMUL parameters, and AVX10's version and vector lengths.
-					0x1d | 0x1e | 0x24 => {
-						r = std::arch::x86_64::CpuidResult {
-							eax: 0,
-							ebx: 0,
-							ecx: 0,
-							edx: 0,
-						}
-					}
-					0x8000_0008 => r.ecx &= !0xf0ff, // core count and APIC ID size
-					_ => {}
-				}
-				subs.push([r.eax, r.ebx, r.ecx, r.edx]);
+				let r = read(leaf, sub);
+				subs.push(pinned(leaf, sub, [r.eax, r.ebx, r.ecx, r.edx]));
 			}
 			table.0.insert(leaf, leaf_from(subs));
 		}
@@ -571,8 +570,8 @@ pub(crate) fn measure(
 	std::fs::create_dir_all(&results).map_err(|e| format!("cannot create {}: {e}", results.display()))?;
 	let mut command = job.command();
 	let layout = launch_layout(crate::launched(&command).keys().map(|name| name.as_os_str()));
-	command.env_remove("SWOLE_SIM_BACKEND").env(crate::ONE_CPU, "1");
-	let launch = crate::Launch::new(&command, &job.owned, &[])?;
+	command.env(crate::ONE_CPU, "1");
+	let launch = crate::Launch::new(&command, &job.owned)?;
 	let command = launch.command(&command);
 	let output = run(&command, Some(&results), cpu, policy, detail).map_err(|e| format!("{label}: {e}"))?;
 	std::fs::write(dir.join("stdout"), &output.stdout).map_err(|e| e.to_string())?;
@@ -587,6 +586,22 @@ pub(crate) fn measure(
 		..Default::default()
 	};
 	let libc = measured_libc(&images).map_err(|e| format!("{label}: {e}"))?;
+	// A job that measured another benchmark fails as such, before anything it measured is read.
+	let names: Vec<&str> = images
+		.iter()
+		.flat_map(|image| image.dumps.iter().map(|dump| dump.name.as_str()))
+		.collect();
+	match (&job.expect, names.as_slice()) {
+		(Some(name), [only]) if only == name => {}
+		(Some(name), _) => {
+			return Err(format!(
+				"{label}: SwoleSim should measure {name} alone, but measured [{}]",
+				names.join(", ")
+			));
+		}
+		(None, []) => return Err(format!("{label} measured no benchmark")),
+		(None, _) => {}
+	}
 	let mut measured = Vec::new();
 	for image in images {
 		let Report {
@@ -708,20 +723,6 @@ pub(crate) fn measure(
 			));
 		}
 	}
-	match &job.expect {
-		Some(name) => match measured.as_slice() {
-			[(only, ..)] if only.name == *name => {}
-			_ => {
-				let found: Vec<&str> = measured.iter().map(|(found, ..)| found.name.as_str()).collect();
-				return Err(format!(
-					"{label}: SwoleSim should measure {name} alone, but measured [{}]",
-					found.join(", ")
-				));
-			}
-		},
-		None if measured.is_empty() => return Err(format!("{label} measured no benchmark")),
-		None => {}
-	}
 	if let Some(name) = recorded.keys().next() {
 		return Err(format!("{label} recorded counts for unmeasured {name}"));
 	}
@@ -772,7 +773,7 @@ pub(crate) fn relist(
 	discovered: &mut crate::cargo::Discovered,
 	policy: &str,
 ) -> Result<std::collections::BTreeSet<String>, String> {
-	discovered.relist("SwoleSim", |command, label| {
+	discovered.relist(|command, label| {
 		run(command, None, crate::sim_cpu()?, policy, false).map_err(|e| format!("{label}: {e}"))
 	})
 }

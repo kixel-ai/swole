@@ -215,7 +215,7 @@ fn times_each_harness_benchmark() {
 	assert_eq!(report["schema_version"], 3);
 	// What the host let the run do, each check bench depends on, and the hint naming any it lacked.
 	let capabilities = &report["capabilities"];
-	assert_eq!(capabilities["schema_version"], 1, "{capabilities}");
+	assert_eq!(capabilities["schema_version"], 2, "{capabilities}");
 	let names: Vec<&str> = capabilities["checks"]
 		.as_array()
 		.unwrap()
@@ -299,7 +299,7 @@ fn times_each_harness_benchmark() {
 			"\nOther threads ran beside {}, so bench counted every thread",
 			THREADED.map(|name| format!("{file}{name}")).join(", ")
 		)));
-		// A call of `alone` spins a thousand times, some four thousand instructions, as Valgrind
+		// A call of `alone` spins a thousand times, some four thousand instructions, as `sim`
 		// counts it, and as many calls of a counter pass share them.
 		let instructions = head("alone")["instructions:u"]["value"].as_f64().unwrap();
 		assert!((3600.0..4400.0).contains(&instructions), "{instructions}");

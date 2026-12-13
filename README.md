@@ -9,7 +9,7 @@
 swole measures plain `#[bench]` functions two ways from one build, compares any commit with
 your working tree, and says *why* a benchmark got slower, in output an agent can act on.
 
-- 🎯 **Deterministic.** `sim` counts instructions and simulated cycles under Valgrind: the same
+- 🎯 **Deterministic.** `sim` counts instructions and simulated cycles under SwoleSim, swole's own x86_64 translator: the same
   count on every x86_64 Linux host that shares a fingerprint, so even a tiny change is real.
   A benchmark other threads ran beside is sampled instead, marked `~` with its spread.
 - 🔬 **Real silicon.** `bench` times the working tree paired with a base commit, beside every
@@ -44,7 +44,7 @@ Then down to the line and the instruction:
 
 ```console
 $ swole inspect checksum main
-benches/parse.rs::checksum: 192,725 → 989,138 (+413.2%) cycles, 77,865 → 86,058 (+10.5%) instructions, simulated by one run under Valgrind
+benches/parse.rs::checksum: 192,725 → 989,138 (+413.2%) cycles, 77,865 → 86,058 (+10.5%) instructions, simulated by one run under SwoleSim
 
 | function | cycles | instructions | code bytes |
 |---|---:|---:|---:|
@@ -70,7 +70,7 @@ cargo add --dev swole                # the harness, in the crate with benchmarks
 ```
 
 Or `cargo binstall cargo-swole`, or skip installing the runner and replace `swole` below with
-`nix run github:kixel-ai/swole --`. Keep the runner and harness on one release; outside Nix, `sim` and `inspect` need Valgrind 3.20+ and `objdump` on `PATH` (`inspect --native` needs only `objdump`).
+`nix run github:kixel-ai/swole --`. Keep the runner and harness on one release; outside Nix, `inspect` needs `objdump` on `PATH`.
 
 ```toml
 # Cargo.toml
@@ -102,10 +102,10 @@ swole sim main      # once main has them: each one's change from main
 
 | command | what it does | where |
 |---|---|---|
-| `swole sim [<base>]` | exact Valgrind instruction and simulated cycle counts, for merge gates | x86_64 Linux |
+| `swole sim [<base>]` | exact simulated instruction and cycle counts, for merge gates | x86_64 Linux |
 | `swole bench [<base>]` | paired wall-clock timing with every hardware counter the host allows (none on Windows), for releases | Linux, macOS, Windows |
 | `swole inspect <bench> [<base>]` | hot functions, source lines, and annotated disassembly | x86_64 Linux |
-| `swole inspect --native <bench>` | the same from Intel PEBS or AMD IBS samples on real hardware, for code Valgrind cannot run, such as AVX-512 | x86_64 Linux, `perf_event_paranoid` ≤ 0 or `CAP_PERFMON` |
+| `swole inspect --native <bench>` | the same from Intel PEBS or AMD IBS samples on real hardware, for code `sim` cannot run, such as AVX-512 | x86_64 Linux, `perf_event_paranoid` ≤ 0 or `CAP_PERFMON` |
 | `swole test` | the workspace's tests in parallel, sandboxed batches on a deterministic clock, caching passes | Linux, macOS |
 | `swole check` | builds and lints the tests as `swole test` does, running none | Linux, macOS, Windows |
 | `swole doctor` | what this host lets swole measure and test, and how to grant the rest | anywhere |

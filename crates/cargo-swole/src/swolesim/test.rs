@@ -103,3 +103,22 @@ fn guest_cpuid_is_described_with_synthesized_cache_leaves() {
 		assert_ne!(cpu.get(0x8000_0001, 0)[2] & 1 << 22, 0);
 	}
 }
+
+/// Every feature bit the guest's CPUID clears is one `sim` names when the host has it, so a
+/// benchmark gated on it is skipped with its reason rather than vanishing unexplained.
+#[test]
+fn every_hidden_feature_is_named() {
+	for (leaf, sub, regs) in [(1, 0, &[2][..]), (7, 0, &[1, 2, 3]), (7, 1, &[0, 3])] {
+		let kept = pinned(leaf, sub, [u32::MAX; 4]);
+		for &reg in regs {
+			for bit in (0..32).filter(|bit| kept[reg] >> bit & 1 == 0) {
+				assert!(
+					crate::fingerprint::FEATURES
+						.iter()
+						.any(|&(_, l, s, r, b)| (l, s, r, b) == (leaf, sub, reg, bit)),
+					"CPUID {leaf:#x}.{sub} register {reg} bit {bit} is hidden but unnamed"
+				);
+			}
+		}
+	}
+}

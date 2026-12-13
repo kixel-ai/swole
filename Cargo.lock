@@ -84,7 +84,6 @@ dependencies = [
  "addr2line",
  "blake3",
  "cargo-config2",
- "gimli",
  "iced-x86",
  "landlock",
  "libc",

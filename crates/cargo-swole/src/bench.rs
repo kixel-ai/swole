@@ -71,7 +71,7 @@ const WINDOW: &str = "swole wall ";
 
 /// How many bytes each timed process's arguments and environment are padded to: room for a dev
 /// shell's several hundred KiB, under the 1 MiB macOS takes in all, its own strings among them.
-const LAUNCH: usize = 960 * 1024;
+pub(crate) const LAUNCH: usize = 960 * 1024;
 
 /// How many processes of each side a paired benchmark times, each from its own copy of its
 /// executable: where a process lands, such as its executable's pages, its stack, and its heap,
@@ -215,7 +215,7 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 	};
 	// Each side's allocations, counted in a pass of their own under the interposer alone, which
 	// needs no privilege, so they keep the host's clock and randomness as its times do.
-	let heap = crate::heap::library(false)?;
+	let heap = crate::heap::library()?;
 	if heap.is_none() {
 		eprintln!(
 			"swole: no allocation counts, since swole's allocation interposer runs on x86_64 Linux and macOS alone"
@@ -425,16 +425,11 @@ pub fn bench(base: Option<&str>, options: &Options) -> Result<(), String> {
 						job,
 						crate::heap::Pass {
 							library: heap,
-							// Made as its pass starts, as each timing process's copy is, so both
-							// passes of this side measure the build Cargo's path holds now.
-							mode: crate::heap::Mode::Native,
 							cpus: cpus.as_deref().or(perf.map(|perf| &perf.pmu.cpus[..])),
 						},
 						declared[i],
 						&dir.join(side.name()),
-					)?
-					.allocs
-				{
+					)? {
 					measures.extend(allocs);
 				}
 				if let Some(used) = &used[i] {
@@ -989,7 +984,7 @@ fn counted(
 	command.env(perf::ITERATIONS, iterations.to_string());
 	// Bench keeps ASLR and unpadded stacks; preload threads.so without 1 MiB padding.
 	let env = match preload {
-		Some(preload) => crate::environment(&command, preload, &job.label, false)?,
+		Some(preload) => crate::environment(&command, preload),
 		None => crate::launched(&command),
 	};
 	command
@@ -1612,7 +1607,7 @@ fn file(
 	let mut units = BTreeMap::new();
 	let mut values = |side: usize| -> Result<BTreeMap<String, BTreeMap<String, metrics::Point>>, String> {
 		let host = hosts[side];
-		let allocs_label = crate::heap::fingerprint(host, false);
+		let allocs_label = crate::heap::fingerprint(host, crate::Mode::Bench);
 		let mut values = BTreeMap::new();
 		for (name, times) in times {
 			let Some(time) = [times.base(), times.head()][side] else {
@@ -1839,7 +1834,7 @@ impl Process {
 			command.env(cargo::HARNESS_PROFILE, "1");
 		}
 		let env = match preload {
-			Some(preload) => crate::environment(&command, preload, &job.label, false)?,
+			Some(preload) => crate::environment(&command, preload),
 			None => crate::launched(&command),
 		};
 		// Padded, so the base's process and the head's start their stacks at the same alignment
@@ -2839,7 +2834,7 @@ mod tests {
 		// Each side's allocations beside its time, and no other measure.
 		let allocs = &format!(
 			"alloc_count ({})",
-			crate::heap::fingerprint("x86_64-0123456789ab", false)
+			crate::heap::fingerprint("x86_64-0123456789ab", crate::Mode::Bench)
 		);
 		assert_eq!(json["units"][allocs], "allocations");
 		assert_eq!(json["units"].as_object().unwrap().len(), 2);

@@ -1,4 +1,4 @@
-//! Builds preload.rs, the library swole preloads into every counted process, on macOS
+//! Builds preload.rs, the libraries swole preloads into a timed process, on macOS
 //! interpose.rs, the one it inserts into an allocation pass, and test_interpose.rs, the one
 //! `swole test` inserts into a test, which swole embeds: each is a cdylib, which Cargo cannot build
 //! as a dependency of a binary.
@@ -6,15 +6,12 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Each library swole embeds, and the cfgs it is built with: the one that only counts threads; the
-/// whole library and that one each also counting heap allocations, for the allocation pass beside
-/// a count (`sim`'s) and beside a time (`bench`'s), which macOS builds from interpose.rs instead;
-/// and the sim library, which also reports the loader of each Valgrind guest.
-const LIBRARIES: [(&str, &[&str]); 4] = [
+/// Each library swole embeds, and the cfgs it is built with: the one that only counts threads, and
+/// that one also counting heap allocations, for `bench`'s allocation pass, which macOS builds from
+/// interpose.rs instead.
+const LIBRARIES: [(&str, &[&str]); 2] = [
 	("threads.so", &["--cfg=threads"]),
-	("heap.so", &["--cfg=heap"]),
 	("heap-threads.so", &["--cfg=heap", "--cfg=threads"]),
-	("sim.so", &["--cfg=sim"]),
 ];
 
 fn main() {
@@ -22,12 +19,10 @@ fn main() {
 	for source in [
 		"preload.rs",
 		"allocs.rs",
-		"trace.rs",
 		"test_shim.rs",
 		"interpose.rs",
 		"test_interpose.rs",
 		"mapped_libc.rs",
-		"emulate.rs",
 	] {
 		println!("cargo::rerun-if-changed={source}");
 	}

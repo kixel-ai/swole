@@ -15,9 +15,8 @@ pub const USAGE: &str = "\
 usage: swole doctor [--json]
 
 Reports every optional capability this host gives swole, read with the probes the runs use and
-changing nothing: perf counters, inspect --native's sampling, Valgrind and the CPU
-features it hides, objdump, the stack limit, an executable /tmp, and swole test's sandbox and
-io_uring. Each check is available, denied (a permission or setting grants it), unsupported (the
+changing nothing: perf counters, inspect --native's sampling, the CPU features SwoleSim
+hides, objdump, the stack limit, an executable /tmp, and swole test's sandbox and io_uring. Each check is available, denied (a permission or setting grants it), unsupported (the
 hardware, kernel, or a missing tool lacks it), or indeterminate (a probe it needs could not run),
 and each that is not available says what it would unlock and the commands that grant it. Exits 0
 whatever is missing, and fails only when a probe itself errs.
@@ -26,7 +25,7 @@ options:
   --json  print the checks as JSON, as a run's --report holds them under `capabilities`";
 
 /// The version of the JSON [`document`] writes, raised on any change a reader must handle.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// What a check found.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -117,8 +116,8 @@ impl Executable {
 	/// This process's executable, holding `perfmon` or not.
 	pub fn current(perfmon: bool) -> Result<Self, String> {
 		let path = std::env::current_exe().map_err(|e| format!("cannot locate swole itself: {e}"))?;
-		// `cargo swole` runs `cargo-swole`, which never holds the capability: a granted helper
-		// would be refused by Valgrind, so grant and run the `swole` beside it.
+		// `cargo swole` runs `cargo-swole`, which never holds the capability, since swole runs its
+		// helpers through it, so grant and run the `swole` beside it.
 		let cargo = path.file_name().is_some_and(|name| name == "cargo-swole");
 		let grant = if cargo {
 			path.with_file_name("swole")
@@ -181,7 +180,7 @@ pub fn doctor(args: &[String]) -> Result<(), String> {
 	let exe = Executable::current(bench.perfmon)?;
 	let mut checks = vec![bench_counters(&bench, &exe)];
 	checks.push(sampling(&bench, &exe, crate::inspect::native::probe()));
-	checks.extend(valgrind(LINUX));
+	checks.push(sim_cpu_features());
 	checks.push(stack());
 	checks.push(tmp());
 	checks.push(objdump(LINUX));
@@ -196,7 +195,7 @@ pub fn doctor(args: &[String]) -> Result<(), String> {
 
 /// The checks of a `sim` run, from what its counter probed.
 pub fn counted(counter: &crate::Counter) -> Vec<Check> {
-	vec![hidden(counter.simulator(), &counter.hidden_cpu_features())]
+	vec![hidden(&counter.hidden_cpu_features())]
 }
 
 /// The checks of a `bench` run, from what it probed: its counters.
@@ -368,67 +367,48 @@ fn gid() -> u32 {
 /// Whether this host is Linux, the only one `sim` and `inspect` run on.
 const LINUX: bool = cfg!(target_os = "linux");
 
-/// Valgrind, which `sim` and `inspect` count under on `linux` alone, and the CPU features it hides.
-fn valgrind(linux: bool) -> Vec<Check> {
-	let check = Check::new(
-		"valgrind",
-		&["sim", "inspect"],
-		"sim's deterministic counts, and inspect's annotated hot code",
-	);
-	// No install fixes a host swole counts under Valgrind nowhere on.
-	if !linux {
-		return vec![check.found(State::Unsupported, "swole counts under Valgrind on Linux alone")];
-	}
-	let version =
-		match crate::valgrind_version() {
-			Ok(version) => version,
-			Err(why) => {
-				return vec![check.found(State::Unsupported, why).fix([
-					"install Valgrind 3.20 or newer (a swole checkout's `nix develop` provides it)".to_owned(),
-				])];
-			}
-		};
-	let features = match crate::fingerprint::Fingerprint::probe_hidden_cpu_features() {
-		Ok(features) => hidden("Valgrind", &features),
-		Err(why) => Check::new(FEATURES, &["sim"], FEATURES_UNLOCK).found(State::Indeterminate, why),
-	};
-	vec![check.found(State::Available, version), features]
+/// The host's CPU features SwoleSim's guest CPUID hides, where SwoleSim runs.
+fn sim_cpu_features() -> Check {
+	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+	return hidden(&crate::fingerprint::hidden_cpu_features(
+		&crate::fingerprint::cpu(),
+		&crate::swolesim::cpu(),
+	));
+	#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+	Check::new(FEATURES, &["sim", "inspect"], FEATURES_UNLOCK).found(State::Unsupported, crate::SIM_HOST)
 }
 
-const FEATURES: &str = "valgrind_cpu_features";
+const FEATURES: &str = "sim_cpu_features";
 const FEATURES_UNLOCK: &str =
 	"sim counts the paths code picks by every CPU feature this host has, and lists every benchmark the host does";
 
-/// The host's CPU features the CPU `simulator` presents lacks.
-fn hidden(simulator: &str, features: &[&str]) -> Check {
-	let check = Check::new(FEATURES, &["sim"], FEATURES_UNLOCK);
+/// The host's CPU features the CPU SwoleSim presents lacks.
+fn hidden(features: &[&str]) -> Check {
+	let check = Check::new(FEATURES, &["sim", "inspect"], FEATURES_UNLOCK);
 	if features.is_empty() {
-		return check.found(
-			State::Available,
-			format!("{simulator}'s CPU shows every feature this host has"),
-		);
+		return check.found(State::Available, "SwoleSim's CPU shows every feature this host has");
 	}
-	// The simulator's CPU, which no host setting changes.
+	// SwoleSim's CPU, which no host setting changes.
 	check.found(
 		State::Unsupported,
 		format!(
-			"{simulator} hides {}, so sim counts code's fallback paths and lists no benchmark gated on them",
+			"SwoleSim hides {}, so sim counts code's fallback paths and lists no benchmark gated on them",
 			features.join(", ")
 		),
 	)
 }
 
-/// Whether the stack limit lets `exec` take a padded `sim` launch.
+/// Whether the stack limit lets `exec` take a padded `bench` launch.
 fn stack() -> Check {
 	let check = Check::new(
 		"stack_limit",
-		&["sim", "bench"],
-		"a padded job's launch, which every run pads so its addresses repeat",
+		&["bench"],
+		"a padded job's launch, which bench pads so its addresses repeat",
 	);
 	if !cfg!(target_os = "linux") {
 		return check.found(State::Unsupported, "swole pads launches on Linux alone");
 	}
-	let launch = crate::LAUNCH + crate::VALGRIND_ROOM;
+	let launch = crate::bench::LAUNCH;
 	match std::fs::read_to_string("/proc/self/limits")
 		.map_err(|e| format!("cannot read /proc/self/limits: {e}"))
 		.and_then(|limits| crate::fits(&limits, launch))
@@ -695,20 +675,17 @@ mod tests {
 	}
 
 	#[test]
-	fn off_linux_valgrind_and_objdump_are_unsupported_with_nothing_to_install() {
-		let checks = [valgrind(false), vec![objdump(false)]].concat();
-		assert_eq!(checks.len(), 2, "{checks:?}");
-		for check in checks {
-			assert_eq!(check.state, State::Unsupported, "{check:?}");
-			assert!(check.fix.is_empty(), "{check:?}");
-			assert!(check.detail.contains("Linux alone"), "{check:?}");
-		}
+	fn off_linux_objdump_is_unsupported_with_nothing_to_install() {
+		let check = objdump(false);
+		assert_eq!(check.state, State::Unsupported, "{check:?}");
+		assert!(check.fix.is_empty(), "{check:?}");
+		assert!(check.detail.contains("Linux alone"), "{check:?}");
 	}
 
 	#[test]
 	fn hidden_cpu_features_degrade_sim_with_nothing_to_grant() {
-		assert_eq!(hidden("Valgrind", &[]).state, State::Available);
-		let check = hidden("Valgrind", &["sha", "gfni"]);
+		assert_eq!(hidden(&[]).state, State::Available);
+		let check = hidden(&["sha", "gfni"]);
 		assert_eq!(check.state, State::Unsupported);
 		assert!(check.detail.contains("sha, gfni"), "{check:?}");
 		assert!(check.fix.is_empty());
@@ -716,9 +693,9 @@ mod tests {
 
 	#[test]
 	fn hints_and_documents_only_what_is_not_available() {
-		let available = hidden("Valgrind", &[]);
-		let checks = [available, hidden("Valgrind", &["sha"])];
-		// Nothing a host grants changes what Valgrind hides, so no hint.
+		let available = hidden(&[]);
+		let checks = [available, hidden(&["sha"])];
+		// Nothing a host grants changes what SwoleSim hides, so no hint.
 		assert_eq!(hint(&checks), None);
 		// Denied by `perf_event_paranoid`.
 		let counted = bench_counters(&host(Some(3), false, "above 2"), &exe("/usr/bin/swole"));
@@ -727,8 +704,8 @@ mod tests {
 		assert!(hint.contains("(bench_counters denied)"), "{hint}");
 		assert!(hint.contains("`swole doctor`"), "{hint}");
 		let document = document(None, &checks);
-		assert_eq!(document["schema_version"], 1);
-		assert_eq!(document["degraded"], json!(["valgrind_cpu_features"]));
+		assert_eq!(document["schema_version"], 2);
+		assert_eq!(document["degraded"], json!(["sim_cpu_features"]));
 		assert_eq!(document["checks"][1]["state"], "unsupported");
 		assert!(document.get("executable").is_none(), "{document}");
 		let exe = exe("/usr/bin/swole");

@@ -807,9 +807,9 @@ pub fn drop_ambient() -> Result<(), String> {
 	Ok(())
 }
 
-/// The executable swole runs its own helpers through: itself, or, when it holds file
-/// capabilities, the `cargo-swole` beside it, since Valgrind refuses to run a capability-bearing
-/// executable and glibc strips a launch's `LD_LIBRARY_PATH` before such a runner can record it.
+/// The executable swole runs its own helpers through, SwoleSim's worker among them: itself, or,
+/// when it holds file capabilities, the `cargo-swole` beside it, since glibc strips a launch's
+/// `LD_LIBRARY_PATH` before such a runner can record it, and no guest should inherit them.
 pub fn helper() -> Result<std::path::PathBuf, String> {
 	let exe = std::env::current_exe().map_err(|e| format!("cannot locate swole itself: {e}"))?;
 	#[cfg(target_os = "linux")]
@@ -827,7 +827,7 @@ pub fn helper() -> Result<std::path::PathBuf, String> {
 	Ok(exe)
 }
 
-/// Whether Valgrind would refuse `exe` and glibc strip what a runner records: it ran in secure
+/// Whether glibc would strip what a runner `exe` records: it ran in secure
 /// mode, or carries file capabilities the kernel ignored, as on a `nosuid` mount.
 #[cfg(target_os = "linux")]
 fn secure(exe: &std::path::Path) -> bool {

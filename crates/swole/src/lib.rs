@@ -1,5 +1,5 @@
 //! Benchmarks as plain functions marked `#[bench]`, which [swole] counts in
-//! instructions under Valgrind or with perf counters and times by wall clock. See the README.
+//! instructions under SwoleSim or with perf counters and times by wall clock. See the README.
 //!
 //! [swole]: https://github.com/kixel-ai/swole
 
@@ -159,7 +159,7 @@ mod heap;
 mod macos;
 
 /// Runs every benchmark the program's `#[bench]` functions declare, or only the one
-/// `SWOLE_BENCH` names, each counted alone under Valgrind and once natively, or timed when
+/// `SWOLE_BENCH` names, each counted alone under SwoleSim and once natively, or timed when
 /// `SWOLE_TIME` is set; with `SWOLE_LIST=1`, only lists them. Call it from a benchmark target's `main`.
 pub fn main() {
 	if let Err(err) = run() {
@@ -572,17 +572,6 @@ fn started() -> Option<u64> {
 	None
 }
 
-/// Tells swole's preload whether a measured call runs, where there is one.
-#[inline(always)]
-fn measuring(on: bool) {
-	#[cfg(target_os = "linux")]
-	if !swolesim() {
-		perf::measuring(on);
-	}
-	#[cfg(not(target_os = "linux"))]
-	let _ = on;
-}
-
 /// Whether the guest runs in SwoleSim, which tells the runner itself whether another guest thread
 /// ran beside a measured call.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -898,9 +887,9 @@ pub mod __private {
 		fn window(&self) -> &'static str;
 	}
 
-	/// Brackets one case with Callgrind's client requests, so Valgrind run with
-	/// `--instr-atstart=no` counts it alone and dumps it under its name. Natively each
-	/// request is an instruction sequence that does nothing.
+	/// Brackets one case with Callgrind's client requests, so SwoleSim, which serves them, counts
+	/// it alone and dumps it under its name. Natively each request is an instruction sequence that
+	/// does nothing.
 	pub struct Meter {
 		name: CString,
 		/// The allocation interposer, when the meter has it count over each call.
@@ -992,8 +981,6 @@ pub mod __private {
 				let mut watch = watch.borrow_mut();
 				watch.before();
 			}
-			// After the meter's own look at the process's threads, which is no read of the call's.
-			crate::measuring(true);
 			crate::valgrind::request(crate::valgrind::ZERO_STATS, 0);
 			crate::valgrind::request(crate::valgrind::START_INSTRUMENTATION, 0);
 			// Last, so nothing the meter does itself, such as listing the process's threads,
@@ -1022,7 +1009,6 @@ pub mod __private {
 			}
 			crate::valgrind::request(crate::valgrind::STOP_INSTRUMENTATION, 0);
 			crate::valgrind::request(crate::valgrind::DUMP_STATS_AT, self.name.as_ptr() as usize);
-			crate::measuring(false);
 			if let Some(watch) = &self.watch {
 				let mut watch = watch.borrow_mut();
 				watch.after();
@@ -1461,7 +1447,7 @@ pub mod __private {
 	}
 }
 
-/// Callgrind's client requests, from valgrind/callgrind.h.
+/// Callgrind's client requests, from valgrind/callgrind.h, which SwoleSim serves, and swole's own.
 mod valgrind {
 	const BASE: usize = ((b'C' as usize) << 24) | ((b'T' as usize) << 16);
 	pub const ZERO_STATS: usize = BASE + 1;
@@ -1477,8 +1463,8 @@ mod valgrind {
 	#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 	pub const SWOLE_HEAP_PROBE: usize = 0x5357_0004;
 
-	/// A client request: Valgrind's magic preamble, a no-op on the CPU, then the request,
-	/// which Valgrind reads from `args`.
+	/// A client request: Valgrind's magic preamble, a no-op on the CPU, then the request, which
+	/// SwoleSim reads from `args`.
 	#[inline(always)]
 	pub fn request(code: usize, arg: usize) -> usize {
 		let args = [code, arg, 0, 0, 0, 0];
@@ -1486,7 +1472,7 @@ mod valgrind {
 		let result;
 		#[cfg(target_arch = "x86_64")]
 		// SAFETY: the rotations sum to 128, leaving rdi as it was, and `xchg rbx, rbx` changes
-		// nothing; under Valgrind, the request reads `args` and writes rdx.
+		// nothing; under SwoleSim, the request reads `args` and writes rdx.
 		unsafe {
 			std::arch::asm!(
 				"rol rdi, 3", "rol rdi, 13", "rol rdi, 61", "rol rdi, 51", "xchg rbx, rbx",
@@ -1497,7 +1483,7 @@ mod valgrind {
 		}
 		#[cfg(target_arch = "aarch64")]
 		// SAFETY: the rotations sum to 128, leaving x12 as it was, and `orr x10, x10, x10`
-		// changes nothing; under Valgrind, the request reads `args` and writes x3.
+		// changes nothing; a simulator serving the request reads `args` and writes x3.
 		unsafe {
 			std::arch::asm!(
 				"ror x12, x12, #3", "ror x12, x12, #13", "ror x12, x12, #51", "ror x12, x12, #61",
@@ -1507,7 +1493,7 @@ mod valgrind {
 				options(nostack),
 			);
 		}
-		// Elsewhere Valgrind cannot run, so there is nothing to request.
+		// Elsewhere no simulator serves the requests, so there is nothing to request.
 		#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 		let result = {
 			let _ = args;

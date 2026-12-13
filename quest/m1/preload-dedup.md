@@ -16,7 +16,7 @@ Found by the 2026-11-29 code audit ([kixel-ai/swole#78](https://github.com/kixel
 - `pthread_cond_timedwait` is `until()` apart from its versioned lookup and inferred clock.
 - `syscall`'s `FUTEX_WAIT_BITSET` branch is `until(clock, at, .., set_timeout)`.
 - `Shared<T>` is defined in `preload.rs` and `allocs.rs`; define it once in `preload.rs`, keeping `interpose.rs`'s own copy, since it builds alone.
-- Deduplicate any remaining spin locks and helpers shared across surviving preload sources (`trace.rs` goes with Valgrind's preload at [SwoleSim cutover](/quest/m1/swole-sim/cutover.md)).
+- Deduplicate any remaining spin locks and helpers shared across surviving preload sources (Valgrind's `trace.rs` and `emulate.rs` went with [SwoleSim cutover](/quest/m1/swole-sim/cutover.md)).
 
 Prove with the tests that `bench`/`test` preload tests stay green and that `just clippy` stays clean.
 

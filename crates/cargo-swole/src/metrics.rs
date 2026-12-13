@@ -17,9 +17,10 @@ const MEASURE_LIMIT: usize = 64;
 /// The exclusive magnitude limit for exact whole numbers in Kixel Quest's metrics and reports.
 pub(crate) const WHOLE_LIMIT: u64 = 9_000_000_000_000_000;
 
-/// The version of `--report`'s JSON, which changes only when a field changes meaning or goes;
-/// a new field keeps it.
-const SCHEMA_VERSION: u64 = 2;
+/// The version of `sim`'s `--report` JSON, which changes only when a field changes meaning or
+/// goes; a new field keeps it. 3 renamed `skipped_by_valgrind` to `skipped_by_sim` and counts
+/// under SwoleSim.
+const SCHEMA_VERSION: u64 = 3;
 /// Bench reports use dispatch samples per call for AMD IBS function profiles (2), and drop
 /// `alloc_profile`, `scaling`, `functions`, and each change's `cutoff` and `noise` (3).
 pub(crate) const BENCH_SCHEMA_VERSION: u64 = 3;
@@ -190,7 +191,7 @@ impl File {
 	/// benchmark, and its allocations, when it has them.
 	pub fn counts(counts: &Counts, counter: &Counter) -> Result<Self, String> {
 		let mut units = BTreeMap::new();
-		let allocs = crate::heap::fingerprint(&counts.fingerprint, true);
+		let allocs = crate::heap::fingerprint(&counts.fingerprint, crate::Mode::Sim);
 		let mut values = BTreeMap::new();
 		for (name, details) in &counts.details {
 			// Each benchmark's series carry the hash of the variables it read beside the host's.
@@ -445,21 +446,21 @@ pub fn report(counts: &Counts, base: Option<&Counts>, counter: &Counter, sha: Op
 		base_sha,
 		benchmarks,
 	);
-	valgrind_hid(&mut report, counter, counts, base);
+	sim_hid(&mut report, counter, counts, base);
 	report.capabilities(Ok(crate::doctor::counted(counter)));
 	report
 }
 
-/// What Valgrind hid from a `sim` run into its `report`: the host's CPU features its CPU lacks,
+/// What SwoleSim hid from a `sim` run into its `report`: the host's CPU features its CPU lacks,
 /// and the benchmarks either side lists natively alone, which no count has.
-fn valgrind_hid(report: &mut Report, counter: &Counter, head: &Counts, base: Option<&Counts>) {
+fn sim_hid(report: &mut Report, counter: &Counter, head: &Counts, base: Option<&Counts>) {
 	let skipped: BTreeSet<&String> = head
 		.skipped
 		.iter()
 		.chain(base.into_iter().flat_map(|base| &base.skipped))
 		.collect();
 	report.0["hidden_cpu_features"] = json!(counter.hidden_cpu_features());
-	report.0["skipped_by_valgrind"] = json!(skipped);
+	report.0["skipped_by_sim"] = json!(skipped);
 }
 
 /// The size in bytes of the `.text` of the executable a benchmark ran on each side, as a report
@@ -1252,7 +1253,7 @@ mod tests {
 		counts.throughput.insert("a".to_owned(), Throughput::Bytes(3));
 		let counter = sim();
 		let Report(report) = report(&counts, None, &counter, None);
-		assert_eq!(report["schema_version"], 2);
+		assert_eq!(report["schema_version"], 3);
 		assert_eq!(
 			report["benchmarks"]["a"]["head"]["instructions/byte"],
 			json!({ "value": 100, "unit": "instructions/byte" })
@@ -1273,7 +1274,7 @@ mod tests {
 			.unwrap()
 			.extend([Measure::new("alloc_count", 2.0, "allocations"), peak]);
 		let json: Value = serde_json::from_str(&File::counts(&counts, &sim()).unwrap().json().unwrap()).unwrap();
-		let fp = crate::heap::fingerprint("x86_64-0123456789ab", true);
+		let fp = crate::heap::fingerprint("x86_64-0123456789ab", crate::Mode::Sim);
 		assert_eq!(json["units"][format!("alloc_count ({fp})")], "allocations");
 		assert_eq!(json["units"][format!("peak_live_bytes ({fp})")], "bytes");
 		assert!(json["units"].get(format!("alloc_bytes ({fp})")).is_none());
