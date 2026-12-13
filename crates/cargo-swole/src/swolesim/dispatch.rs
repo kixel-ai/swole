@@ -118,6 +118,18 @@ fn pinned_file(name: &[u8]) -> Option<(&'static str, &'static [u8])> {
 	})
 }
 
+/// Whether `name` is the guest's own command line, by `self`, `thread-self`, or its process id
+/// `pid`. Another process's stays the host's, which fails loudly as any other `/proc` read.
+fn own_cmdline(name: &[u8], pid: u64) -> bool {
+	let Some(rest) = name
+		.strip_prefix(b"/proc/")
+		.and_then(|rest| rest.strip_suffix(b"/cmdline"))
+	else {
+		return false;
+	};
+	rest == b"self" || rest == b"thread-self" || rest == pid.to_string().as_bytes()
+}
+
 pub struct Dbt {
 	pub reactor: reactor::Reactor,
 	pub checking_waits: bool,
@@ -132,6 +144,8 @@ pub struct Dbt {
 	pub mode: usize,
 	pub cpuid: Cpuid,
 	pub exe: String,
+	/// What `/proc/self/cmdline` holds: the image's `argv` as launched, each NUL-terminated.
+	pub cmdline: Vec<u8>,
 	pub dynamic: bool,
 	allocator_reaches: Option<bool>,
 	file_fds: HashSet<i32>,
@@ -244,6 +258,7 @@ impl Dbt {
 			mode: 0,
 			cpuid,
 			exe: String::new(),
+			cmdline: Vec::new(),
 			dynamic: false,
 			allocator_reaches: None,
 			file_fds: HashSet::new(),
@@ -1486,9 +1501,12 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			if name == b"/proc/self/maps" {
 				assert!(d.mode == 0, "its measured call read /proc/self/maps");
 				let maps = d.mem.proc_maps();
-				virtual_file(d, "/proc/self/maps", maps.as_bytes(), false)
+				virtual_file(&mut d.virtual_fds, "/proc/self/maps", maps.as_bytes(), false)
+			} else if own_cmdline(name, d.vpid()) {
+				// The image's own argv, which its stack already holds, so a measured call may read it.
+				virtual_file(&mut d.virtual_fds, "/proc/self/cmdline", &d.cmdline, true)
 			} else if let Some((path, contents)) = pinned_file(name) {
-				virtual_file(d, path, contents, true)
+				virtual_file(&mut d.virtual_fds, path, contents, true)
 			} else {
 				let path = d.observe.path(dir, name);
 				assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
@@ -2127,7 +2145,7 @@ fn futex(d: &mut Dbt, a: [u64; 6], next: u64) -> Outcome {
 	}
 }
 
-fn virtual_file(d: &mut Dbt, path: &'static str, contents: &[u8], pinned: bool) -> i64 {
+fn virtual_file(fds: &mut HashMap<i32, VirtualFile>, path: &'static str, contents: &[u8], pinned: bool) -> i64 {
 	// SAFETY: the memfd belongs to the guest. The byte slice is live for write.
 	unsafe {
 		let fd = libc::memfd_create(c"swolesim-guest-file".as_ptr(), libc::MFD_CLOEXEC);
@@ -2137,7 +2155,7 @@ fn virtual_file(d: &mut Dbt, path: &'static str, contents: &[u8], pinned: bool) 
 			contents.len() as isize
 		);
 		assert_eq!(libc::lseek(fd, 0, libc::SEEK_SET), 0);
-		d.virtual_fds.insert(
+		fds.insert(
 			fd,
 			VirtualFile {
 				path,
