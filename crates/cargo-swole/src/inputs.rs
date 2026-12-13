@@ -282,7 +282,11 @@ impl Entry {
 /// Where `path` lands, with each `..` taken from the directory the path reached so far, as the
 /// host resolves it through any link, so a path is judged and named where it lands. A directory
 /// that is gone is taken as spelled.
-pub(crate) fn landing(path: &Path) -> PathBuf {
+fn landing(path: &Path) -> PathBuf {
+	// Keep the observed spelling, including separators, unless a parent needs resolving.
+	if !path.components().any(|part| part == Component::ParentDir) {
+		return path.to_owned();
+	}
 	let mut clean = PathBuf::new();
 	for part in path.components() {
 		if part == Component::ParentDir {
@@ -501,11 +505,7 @@ impl Trace {
 				}
 			}
 			// Sibling checkouts reading ../x read the same path, named where it lands.
-			let path = if requested.components().any(|part| part == Component::ParentDir) {
-				landing(requested)
-			} else {
-				requested.to_owned()
-			};
+			let path = landing(requested);
 			if roots.owns(&path)
 				|| (opened.is_some() && roots.scratch_alias(&path))
 				|| path == Path::new("/proc/self")

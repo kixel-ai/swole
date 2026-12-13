@@ -179,6 +179,7 @@ fn swolesim_costs_each_line_and_instruction_the_same_each_run() {
 	let repo = dir.join("repo");
 	workspace(&repo);
 	std::fs::write(repo.join("benches/loops.rs"), target(true)).unwrap();
+	commit_base(&repo);
 	let inspect = || {
 		let out = swole(&dir).args(["inspect", "sum"]).output().unwrap();
 		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

@@ -2,8 +2,14 @@ use super::*;
 use crate::swolesim::sim::{D1MR, IR};
 
 fn dbt(code: &mut [u8]) -> Dbt {
+	// Exercise signal delivery and return on 8 KiB stacks even on hosts without AMX.
+	let mut leaves = vec![[0; 4]; 19];
+	leaves[0] = [0x600e7, 11008, 11008, 0];
+	leaves[18] = [8192, 2816, 0, 0]; // XTILEDATA size and offset
+	let mut cpu = Cpuid::default();
+	cpu.0.insert(0xd, crate::swolesim::Leaf::Indexed(leaves));
 	Dbt::new(
-		Cpuid::default(),
+		cpu,
 		process::Launch::new(None, None, String::new(), false),
 		code.as_mut_ptr() as u64,
 	)
@@ -64,7 +70,7 @@ fn handoff_orders_cache_accesses_and_keeps_each_call_on_its_thread() {
 	assert_eq!(d.sim.stack(), [1, 0]);
 	// A signal interrupts the same call. The handler runs on its own call chain,
 	// and sigreturn restores the interrupted chain even after a stack switch.
-	let mut alt = [0u64; 1024];
+	let mut alt = [0u8; libc::SIGSTKSZ];
 	let base = alt.as_mut_ptr() as u64;
 	let size = std::mem::size_of_val(&alt) as u64;
 	d.mem
