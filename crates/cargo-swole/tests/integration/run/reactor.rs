@@ -219,6 +219,15 @@ pub(super) fn descriptors() -> [i32; 2] {
 			u64: 5,
 		};
 		assert_eq!(libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, inotify, &mut event), 0);
+		// The removal's own event, which a buffer too short for it cannot take.
+		assert_eq!(libc::epoll_wait(ep, &mut event, 1, 0), 1);
+		assert_eq!({ event.u64 }, 5);
+		let mut removal: libc::inotify_event = std::mem::zeroed();
+		assert_eq!(libc::read(inotify, (&raw mut removal).cast(), 8), -1);
+		assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINVAL));
+		let size = size_of::<libc::inotify_event>();
+		assert_eq!(libc::read(inotify, (&raw mut removal).cast(), size), size as isize);
+		assert_eq!((removal.wd, removal.mask, removal.len), (first, libc::IN_IGNORED, 0));
 		[ep, inotify]
 	}
 }

@@ -38,19 +38,21 @@ struct File {
 
 type Buffer = RefCell<VecDeque<u8>>;
 
+/// Nothing outside the guest changes its files while it runs, so no watch ever fires: the only
+/// events are the `IN_IGNORED` each removal queues, as the kernel's.
+#[derive(Default)]
+struct Inotify {
+	/// Each watch's file, by device and inode, at its watch descriptor less one: none once removed.
+	watches: RefCell<Vec<Option<(u64, u64)>>>,
+	/// The watch descriptor of each removal the guest has yet to read.
+	ignored: RefCell<VecDeque<i32>>,
+}
+
 enum Kind {
 	Poll(RefCell<VecDeque<Watch>>),
-	Event {
-		count: Cell<u64>,
-		semaphore: bool,
-	},
-	Stream {
-		rx: Rc<Buffer>,
-		tx: Weak<Buffer>,
-	},
-	/// Nothing outside the guest changes its files while it runs, so no watch ever fires. Each
-	/// watch descriptor is its file's, numbered from one in the order setup first watched it.
-	Inotify(RefCell<Vec<Option<(u64, u64)>>>),
+	Event { count: Cell<u64>, semaphore: bool },
+	Stream { rx: Rc<Buffer>, tx: Weak<Buffer> },
+	Inotify(Inotify),
 }
 
 struct Watch {
@@ -72,7 +74,7 @@ impl File {
 				};
 				(INPUT * u32::from(!rx.borrow().is_empty())) | (OUTPUT * u32::from(tx.borrow().len() < CAPACITY))
 			}
-			Kind::Inotify(_) => 0,
+			Kind::Inotify(inotify) => INPUT * u32::from(!inotify.ignored.borrow().is_empty()),
 			Kind::Poll(_) => panic!("unsupported nested epoll"),
 		}
 	}
@@ -186,7 +188,7 @@ pub fn create(d: &mut Dbt, nr: i64, a: [u64; 6]) -> i64 {
 			if flags & !(libc::IN_CLOEXEC | libc::IN_NONBLOCK) != 0 {
 				return INVALID;
 			}
-			d.reactor.open(Kind::Inotify(RefCell::default()), flags) as i64
+			d.reactor.open(Kind::Inotify(Inotify::default()), flags) as i64
 		}
 		libc::SYS_epoll_create1 => {
 			if a[0] as i32 & !libc::EPOLL_CLOEXEC != 0 {
@@ -233,23 +235,26 @@ pub fn create(d: &mut Dbt, nr: i64, a: [u64; 6]) -> i64 {
 	}
 }
 
-fn watches(d: &Dbt, fd: i32) -> Option<std::cell::RefMut<'_, Vec<Option<(u64, u64)>>>> {
-	match &d.reactor.0.get(&fd)?.file.kind {
-		Kind::Inotify(watches) => Some(watches.borrow_mut()),
-		_ => None,
-	}
+fn inotify(d: &Dbt, fd: i32) -> Option<Rc<File>> {
+	let file = &d.reactor.0.get(&fd)?.file;
+	matches!(file.kind, Kind::Inotify(_)).then(|| file.clone())
 }
 
 /// `inotify_add_watch` on the guest's inotify descriptor `fd` of the file `found` names by its
-/// device and inode, or the error finding it.
+/// device and inode, or the error finding it. A file watched again keeps its watch descriptor,
+/// numbered from one in the order the guest first watched it.
 pub fn add_watch(d: &Dbt, fd: i32, found: Result<(u64, u64), i64>) -> i64 {
-	let Some(mut watches) = watches(d, fd) else {
+	let Some(file) = inotify(d, fd) else {
 		return INVALID;
+	};
+	let Kind::Inotify(inotify) = &file.kind else {
+		unreachable!()
 	};
 	let file = match found {
 		Ok(file) => Some(file),
 		Err(err) => return err,
 	};
+	let mut watches = inotify.watches.borrow_mut();
 	let index = watches.iter().position(|&watched| watched == file).unwrap_or_else(|| {
 		watches.push(file);
 		watches.len() - 1
@@ -257,14 +262,25 @@ pub fn add_watch(d: &Dbt, fd: i32, found: Result<(u64, u64), i64>) -> i64 {
 	index as i64 + 1
 }
 
-/// `inotify_rm_watch` of watch `wd`, which keeps its number so a later watch never reuses it, as
-/// in the kernel.
-pub fn rm_watch(d: &Dbt, fd: i32, wd: i32) -> i64 {
-	let removed = watches(d, fd).and_then(|mut watches| {
-		let i = usize::try_from(wd).ok()?.checked_sub(1)?;
-		watches.get_mut(i)?.take()
-	});
-	if removed.is_some() { 0 } else { INVALID }
+/// `inotify_rm_watch` of watch `wd`, which queues its `IN_IGNORED` event and keeps its number,
+/// so a later watch never reuses it, as in the kernel.
+pub fn rm_watch(d: &mut Dbt, fd: i32, wd: i32) -> i64 {
+	let Some(file) = inotify(d, fd) else {
+		return INVALID;
+	};
+	let Kind::Inotify(inotify) = &file.kind else {
+		unreachable!()
+	};
+	let removed = usize::try_from(wd)
+		.ok()
+		.and_then(|wd| wd.checked_sub(1))
+		.and_then(|i| inotify.watches.borrow_mut().get_mut(i)?.take());
+	if removed.is_none() {
+		return INVALID;
+	}
+	inotify.ignored.borrow_mut().push_back(wd);
+	changed(d, INPUT, |target| std::ptr::eq(target, &*file));
+	0
 }
 
 fn fcntl(reactor: &mut Reactor, fd: i32, op: i32, arg: i32) -> i64 {
@@ -442,8 +458,25 @@ impl Transfer {
 		match &file.kind {
 			Kind::Poll(_) => INVALID,
 			Kind::Inotify(_) if self.write => INVALID,
-			// No event ever arrives to read.
-			Kind::Inotify(_) => AGAIN,
+			Kind::Inotify(inotify) => {
+				const EVENT: usize = size_of::<libc::inotify_event>();
+				let mut ignored = inotify.ignored.borrow_mut();
+				if ignored.is_empty() {
+					return AGAIN;
+				}
+				let n = ignored.len().min(len / EVENT);
+				if n == 0 {
+					return INVALID;
+				}
+				let mut bytes = Vec::with_capacity(n * EVENT);
+				for wd in ignored.drain(..n) {
+					for field in [wd as u32, libc::IN_IGNORED, 0, 0] {
+						bytes.extend_from_slice(&field.to_ne_bytes());
+					}
+				}
+				self.copy(d, &mut bytes);
+				bytes.len() as i64
+			}
 			Kind::Event { count, semaphore } => {
 				if len < 8 || self.write && len != 8 {
 					return INVALID;
