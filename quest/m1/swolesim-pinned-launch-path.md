@@ -8,11 +8,7 @@ A `sim` guest sees the same bytes for its own path on every run: today `argv[0]`
 
 Show the guest one fixed path, such as `/tmp/swole-0000000000000000/<name>`, wherever SwoleSim reports its own image (the initial stack, auxv, `readlink` of `/proc/self/exe`, its maps, its command line), and resolve that path back to the launch's real one where the guest uses it (`execve`, `open`, `access`), failing loudly on any other use. A `--program` shell's own arguments stay the caller's.
 
-## Waiting
-
-- Maintainer: Should `sim` show every guest one fixed launch path in place of the per-run `/tmp/swole-<16 hex digits>/<name>` it sees today (same length, differing digits)?
-  - Pin it (Recommended) - AGENTS.md has `sim` pin whatever can move a count; costs translating that path back wherever the guest uses it
-  - Keep the per-run path - simpler; a count moves only for code that reads its own path's digits, which the reference documents
+Decided 2026-12-13 (maintainer, /quest-run): ✅ pin one fixed launch path (rejected: keep the per-run path), since `sim` pins whatever can move a count.
 
 ## Hosts
 
