@@ -13,8 +13,8 @@ All found by cutover parity ([kixel-ai/swole#343](https://github.com/kixel-ai/sw
 ## Plan
 
 - Outside a measured call, pass a writable `open`/`openat`, `write`/`pwrite64`/`writev` to its descriptor, `ftruncate`, `unlink`, `mkdir`, and `rename` to the host, recording each as a setup input as a read is; inside one, fail loudly as a read of the host does.
-- `socket`, `socketpair`, `bind`, and `connect` on `AF_UNIX` pass to the host outside a measured call and, inside one, only `socket` and `close` do, so `socketed` counts; a read or write on a host socket inside a measured call fails loudly.
-- `sched_setaffinity` on a guest thread succeeds and changes nothing, since SwoleSim runs one guest thread at a time on one presented CPU.
+- `socket`, `bind`, and `connect` on `AF_UNIX` pass to the host outside a measured call and, inside one, only `socket` and `close` do, so `socketed` counts; a read or write on a host socket inside a measured call fails loudly.
+- `sched_setaffinity` on a guest thread naming one CPU succeeds and changes nothing, since SwoleSim runs one guest thread at a time on one presented CPU; a mask naming more fails the run, as the preload refuses it under Valgrind ([docs/reference.md](/docs/reference.md)).
 
 ## Hosts
 

@@ -17,6 +17,7 @@ Decided 2026-12-12 (maintainer, `/quest-run`, approving the coordinator's recomm
 
 - Pass pipes between guest processes to the host kernel: `pipe2`, `dup2`/`dup3`, and `read`/`write`/`close` on pipe descriptors. Their bytes are what the guest processes wrote, which is pinned already.
 - Hash only type, permissions and size from each `stat`-family result setup makes, so a series holds across runs and checkouts, including `--program` shells that stat their working directory.
+- Drop the digest of a path the checkout, the invocation directory or scratch owns, as [inputs.rs](/crates/cargo-swole/src/inputs.rs) drops those paths' other calls under Valgrind, which needs the digest to carry its path. A fixture's permissions follow each host's umask, so hashing them would split a CI series from a local one.
 
 ## Hosts
 
