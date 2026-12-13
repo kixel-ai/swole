@@ -58,6 +58,9 @@ pub struct Dbt {
 	pub next_tid: u64,
 	/// Whether another guest thread was live during the count, even if it never took a turn.
 	threaded: bool,
+	/// Whether the process started a thread since the last dump: one a setup started and joined
+	/// moved the setup's heap though none is live by the call.
+	spawned: bool,
 	pub stats: Stats,
 	pub started: std::time::Instant,
 }
@@ -159,6 +162,7 @@ impl Dbt {
 			threads: BTreeMap::new(),
 			next_tid: 0,
 			threaded: false,
+			spawned: false,
 			stats: Stats::default(),
 			started: std::time::Instant::now(),
 		}
@@ -447,6 +451,7 @@ impl Dbt {
 			stacks,
 			detail,
 		});
+		self.spawned = false;
 		self.zero();
 	}
 
@@ -961,7 +966,7 @@ fn client(d: &mut Dbt, s: &mut State, next: u64) {
 			d.heap.start();
 			d.unwind();
 			d.mode = 1;
-			d.threaded |= d.threads.len() > 1;
+			d.threaded |= d.threads.len() > 1 || d.spawned;
 		}
 		x if x == CT + 5 => {
 			d.drain(s);
@@ -1831,6 +1836,7 @@ fn clone(d: &mut Dbt, s: &mut State, clone: &thread::Clone, next: u64) -> i64 {
 	let flags = clone.flags;
 	if flags & libc::CLONE_THREAD as u64 != 0 {
 		let tid = thread::spawn(d, s, clone, next);
+		d.spawned |= tid > 0;
 		d.threaded |= d.mode == 1 && tid > 0;
 		return tid;
 	}

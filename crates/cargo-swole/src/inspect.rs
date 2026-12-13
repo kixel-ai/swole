@@ -170,9 +170,6 @@ struct Side {
 	benchmark: Benchmark,
 	/// Whether another thread ran beside the benchmark, which SwoleSim counts too.
 	threaded: bool,
-	/// The unpinned reads and whether SwoleSim saw a measured call.
-	measured: BTreeSet<String>,
-	window: bool,
 	/// The benchmark's own executable, which holds the code that disassembles.
 	elf: Elf,
 	/// What functions of that executable are called in the profile.
@@ -226,7 +223,7 @@ fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), 
 	let run = work.join("0");
 	eprintln!("swole: profiling {name} by line and instruction");
 	let (found, costs, detail) = profile(&job, &run)?;
-	let (threaded, trace) = (found.threaded, found.inputs);
+	let threaded = found.threaded;
 	let benchmark = Benchmark {
 		costs,
 		name: found.name,
@@ -240,8 +237,6 @@ fn measure(dir: &Path, cargo: &[String], query: Name) -> Result<(String, Side), 
 		tree: Tree::find(&dir, cargo)?,
 		benchmark,
 		threaded,
-		measured: trace.measured,
-		window: trace.window,
 		object: crate::callgrind::object(exe.to_str().ok_or("an executable's path is not UTF-8")?),
 		elf,
 	};
@@ -592,30 +587,6 @@ fn render(name: &str, base: Option<&Side>, head: &Side) -> Result<String, String
 			out,
 			"Another thread ran beside the benchmark, whose work SwoleSim counts too: these costs can move between runs.\n\n",
 		);
-	}
-	for (side, label) in [
-		(base, " (base)"),
-		(Some(head), if base.is_some() { " (working tree)" } else { "" }),
-	] {
-		let Some(side) = side.filter(|side| !side.threaded) else {
-			continue;
-		};
-		if !side.window {
-			let _ = writeln!(
-				out,
-				"Warning{label}: these counts may be input-dependent. The harness never said which call it measured, so swole cannot tell whether the call read the host's environment or files.\n",
-			);
-		}
-		if !side.measured.is_empty() {
-			let _ = writeln!(
-				out,
-				"Warning{label}: these counts are input-dependent and can move between runs. The measured call made these reads of the host's environment or files:",
-			);
-			for read in &side.measured {
-				let _ = writeln!(out, "- {read}");
-			}
-			out.push('\n');
-		}
 	}
 	let mut cache: BTreeMap<PathBuf, Option<Vec<String>>> = BTreeMap::new();
 	let spots = head.spots();
@@ -1450,8 +1421,6 @@ mod tests {
 				detail: [(function, hot)].into(),
 			},
 			threaded: false,
-			measured: BTreeSet::new(),
-			window: true,
 			elf: Elf {
 				path: PathBuf::new(),
 				symbols: vec![(0x100, 0x20), (0x200, 0x20)],
@@ -1558,8 +1527,6 @@ mod tests {
 				detail: [(function, hot)].into(),
 			},
 			threaded: false,
-			measured: BTreeSet::new(),
-			window: true,
 			elf: Elf {
 				path: PathBuf::new(),
 				symbols: vec![(0x100, 0x40), (0x120, 0x10)],
@@ -1644,8 +1611,6 @@ mod tests {
 				detail: BTreeMap::new(),
 			},
 			threaded: false,
-			measured: BTreeSet::new(),
-			window: true,
 			elf: Elf {
 				path: PathBuf::new(),
 				symbols: Vec::new(),

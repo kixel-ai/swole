@@ -485,12 +485,14 @@ purpose. So swole hashes what each benchmark reads:
   call, the error it found, and a link's target, so a library that checks for a path before it
   picks a code path, such as aws-lc enabling its snapshot-safety check when `/dev/sysgenid`
   exists, counts in a series of its own on a host where the path differs;
-- and at run time, each object its processes map as code, by a digest of its contents, what
+- and at run time, each object its processes map as code outside the checkout and its build (whose
+  own code the count already follows, so a rebuilt `--program` keeps its series), by a digest of
+  its contents, what
   `uname` and each `stat` outside the loader returned, by a digest, and the names of the
   launch's variables, which [place](#paths-and-the-environment) each value.
 
 The variables swole's harness or launch sets, and those Cargo sets for a build or a launch
-(`SWOLE_`, `CARGO_`, `OUT_DIR`, `LD_PRELOAD`, and the `TARGET`, `PROFILE`, and the
+(`SWOLE_`, `CARGO_`, `OUT_DIR`, `LD_PRELOAD`, whose libraries' digests the series holds as code it maps, and the `TARGET`, `PROFILE`, and the
 like it gives each build script), which name where the checkout is or how Cargo built it, are
 left out. A
 benchmark that read any has its series name the hash beside the fingerprint, such as
@@ -548,7 +550,7 @@ input, but for `/proc/self/maps` and the `cgroup` file, which SwoleSim writes it
 requested it, so a checkout symlink appears there while its target's digest moves the series.
 SwoleSim also sees glibc's dynamic loader's library search, each `glibc-hwcaps` directory,
 `ld.so.cache`, and search-path candidate it probes, which enters the hash, since the candidate it
-finds is an input, but not `files`, which name what the program itself read, as under the preload.
+finds is an input, but not `files`, which name what the program itself read.
 A host that has `/dev/sysgenid` where another has none counts in a
 series of its own. Left
 out are the checkout and what the build wrote, which name where the build is, and what the launch
@@ -1005,12 +1007,9 @@ glibc, and Rust's standard library, whose generic helpers count as the code that
 the function it called toward the allocator: `` `a::fill` → `<alloc::raw_vec::RawVec<u64>>::grow_one` ``.
 A `#[global_allocator]`'s own code, under Rust's allocation shim, counts as the allocator's. A call
 one allocating function makes to another, as `realloc` of no block makes to `malloc`, is the outer
-call's allocation, so the sites partition the allocations as SwoleSim's hooks count them. A
-direct call from glibc's `realloc` to its `free` identifies a resize to zero, which only releases
-the old block. For a call no other thread ran beside, a benchmark whose sites do not add up to its
-`alloc_count`, as one whose allocation failed, which SwoleSim sees as a call but counts as no
-allocation, names no sites, and swole says so on stderr with both counts; its counts stand. A sampled
-benchmark's sites are its first run's. `--report` writes every site of each side under the
+call's allocation, so the sites partition the allocations as SwoleSim's hooks count them: each
+takes a call's stack as it counts its allocation, and an allocation that fails is neither. A
+sampled benchmark's sites are its first run's. `--report` writes every site of each side under the
 benchmark's `alloc_sites`, the most allocations first (`function`, `calling`, `allocations`), and a
 `<base>` compare prints, below the functions behind each change, the three to five sites whose
 allocations moved a benchmark's most its way, as it picks [functions](#compare). Sites count calls,
@@ -1117,9 +1116,7 @@ tables, like `bench`, and runs the one named, a whole name or any part that name
 under SwoleSim, as `sim` counts it, costing every source line and instruction, which `sim` itself
 leaves off, so bulk counts stay fast. It lists the benchmarks under SwoleSim as `sim` does, so it
 fails on a name only the host lists. It is x86_64 Linux's, like `sim`, and disassembles with
-`objdump`, which the flake's wrapper and dev shell carry. It fails if the input trace is missing, corrupt, or incomplete. For a single-threaded
-run, the report warns above the profile if a measured call reads the environment or files, or if
-a watched harness leaves no measured window. It prints:
+`objdump`, which the flake's wrapper and dev shell carry. It fails, as `sim` does, if a measured call reads the environment or files. It prints:
 
 - the benchmark's estimated cycles and instructions, and the hottest functions by self cost, each
   with the byte size of its symbol in the benchmark's executable, and that executable's whole

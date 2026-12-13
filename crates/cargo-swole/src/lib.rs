@@ -381,54 +381,6 @@ fn cli(args: &[String]) -> Result<(), String> {
 	}
 }
 
-/// Fails on what the first round measured that no count can be trusted with: a count taken once
-/// (its job not `repeated`) whose measured call read the host's environment or files, or whose
-/// harness never said which call it measured, and any job's untrusted allocation pass.
-fn untrusted(jobs: &[&Job], first: &[Vec<Found>], repeated: &[&Job]) -> Result<(), String> {
-	let mut unwatched = Vec::new();
-	let mut unpinned = Vec::new();
-	let mut heap = Vec::new();
-	for (job, found) in jobs.iter().zip(first) {
-		// A sampled count's spread already stands for what moves it.
-		let once = !repeated.iter().any(|again| std::ptr::eq(*again, *job));
-		for found in found {
-			// A count taken once is exact, which a read whose cost moves with the host would belie.
-			if once && !found.inputs.measured.is_empty() {
-				let reads: Vec<&str> = found.inputs.measured.iter().map(String::as_str).collect();
-				unpinned.push(format!("{}: its measured call {}", found.name, reads.join(", and ")));
-			}
-			// swole's harness says when it measures, so the trace can tell a read inside the count;
-			// without that every read would pass as setup's.
-			if once && job.watched() && !found.inputs.window {
-				unwatched.push(found.name.clone());
-			}
-			heap.extend(found.heap_input_error.clone());
-		}
-	}
-	// Every failure at once, so one run names all a suite must fix.
-	let mut errors = Vec::new();
-	if !unwatched.is_empty() {
-		errors.push(format!(
-			"{}\nnever said which call it measured, so swole cannot tell whether its count read the environment or \
-			 files",
-			unwatched.join("\n")
-		));
-	}
-	if !unpinned.is_empty() {
-		errors.push(format!(
-			"{}\nwhose cost moves with the host's environment and files, so an exact count would not repeat: make each \
-			 read in the benchmark's setup, which no count includes",
-			unpinned.join("\n")
-		));
-	}
-	errors.extend(heap);
-	if errors.is_empty() {
-		Ok(())
-	} else {
-		Err(errors.join("\n"))
-	}
-}
-
 /// What to measure, and how.
 #[derive(Clone)]
 pub(crate) struct Options {
@@ -1438,8 +1390,6 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		})
 		.collect();
 	let repeated: Vec<&Job> = again.iter().map(|(job, _)| *job).collect();
-	// What fails the run is known from the first round, so fail before repeating any job.
-	untrusted(&jobs, &first, &repeated)?;
 	// Each benchmark's allocation counts, one for each round that counted it: another thread can
 	// move them as it moves the instructions, so a repeated job's are sampled too.
 	let mut allocs: BTreeMap<String, Vec<Vec<Measure>>> = BTreeMap::new();
@@ -1506,18 +1456,11 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	};
 	for found in first.into_iter().flatten() {
 		if let Some(heap::Allocs::Counted { measures }) = found.allocs {
-			// Where a call's allocations came from must add up to what SwoleSim's allocator hooks
-			// counted of the same call, as a count no other thread moved does; sites that do not are
-			// left out, and the counts stand.
-			if let Some(count) = measures.iter().find(|measure| measure.name == "alloc_count") {
-				let counted = (!found.threaded && count.spread.is_none()).then_some(count.value as u64);
-				match sites::checked(&found.stacks, &own, counted) {
-					Ok(sites) => {
-						counts.sites.insert(found.name.clone(), sites);
-					}
-					Err(why) => eprintln!("swole: {}: {why}, so it names no allocation sites", found.name),
-				}
-			}
+			// SwoleSim's hooks take a call's stack as they count its allocation, so the sites add up
+			// to `alloc_count`.
+			counts
+				.sites
+				.insert(found.name.clone(), sites::sites(&found.stacks, &own));
 			allocs.entry(found.name.clone()).or_default().insert(0, measures);
 		}
 		if !found.functions.is_empty() {
@@ -1772,25 +1715,16 @@ fn run(jobs: &[&Job], work: &Path, parallel: usize, counter: &Counter) -> Result
 	Ok(found)
 }
 
-#[cfg_attr(
-	not(all(target_os = "linux", target_arch = "x86_64")),
-	allow(dead_code, reason = "only sim on x86-64 Linux and bench on Unix pad a launch")
-)]
+#[cfg_attr(not(unix), allow(dead_code, reason = "only bench pads a launch, on Unix"))]
 /// The prefix of the variables [`pad`] fills.
 const PAD: &str = "SWOLE_PAD_";
 
-#[cfg_attr(
-	not(all(target_os = "linux", target_arch = "x86_64")),
-	allow(dead_code, reason = "only sim on x86-64 Linux and bench on Unix pad a launch")
-)]
+#[cfg_attr(not(unix), allow(dead_code, reason = "only bench pads a launch, on Unix"))]
 /// How many variables [`pad`] fills: a fixed number, so the count of pointers is fixed too, and
 /// enough that none passes the 128 KiB Linux takes in one.
 const PADS: usize = 16;
 
-#[cfg_attr(
-	not(all(target_os = "linux", target_arch = "x86_64")),
-	allow(dead_code, reason = "only sim on x86-64 Linux and bench on Unix pad a launch")
-)]
+#[cfg_attr(not(unix), allow(dead_code, reason = "only bench pads a launch, on Unix"))]
 /// How far a program's initial stack pointer sits below its strings, as the kernel lays them out:
 /// each argument and variable with its NUL, the program's path once more for `AT_EXECFN`, and a
 /// pointer for each argument and variable. The rest it adds is the same for every job.
@@ -1804,10 +1738,7 @@ fn launch(env: &BTreeMap<OsString, OsString>, args: &[&OsStr]) -> usize {
 	strings + 8 * (args.len() + env.len())
 }
 
-#[cfg_attr(
-	not(all(target_os = "linux", target_arch = "x86_64")),
-	allow(dead_code, reason = "only sim on x86-64 Linux and bench on Unix pad a launch")
-)]
+#[cfg_attr(not(unix), allow(dead_code, reason = "only bench pads a launch, on Unix"))]
 /// Adds [`PADS`] variables to `env`, sized so the job's arguments and environment take `size`
 /// bytes, so its initial stack, and every address its time could depend on, sits at the same
 /// place however long the checkout's path is or however large the host's environment.
@@ -1871,8 +1802,6 @@ struct Found {
 	throughput: Option<metrics::Throughput>,
 	/// What its allocation pass found, when the round ran one.
 	allocs: Option<heap::Allocs>,
-	/// Why its exact allocation counts cannot be trusted.
-	heap_input_error: Option<String>,
 	/// The self cost of each function that ran.
 	functions: callgrind::Functions,
 	/// Each function's callers.

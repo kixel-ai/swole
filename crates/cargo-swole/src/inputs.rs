@@ -219,8 +219,8 @@ pub(crate) struct LibraryPathRead {
 
 /// Whether a variable is one swole's harness, its launch, or Cargo's sets for the process or its
 /// build, describing the run or the checkout rather than the host: `CARGO_MANIFEST_DIR` and
-/// `OUT_DIR` name where the checkout is, which no series may, and `LD_PRELOAD` names swole's own
-/// library, whose hash the fingerprint already holds.
+/// `OUT_DIR` name where the checkout is, which no series may, and `LD_PRELOAD` names libraries
+/// whose digests the series already holds as code a process maps.
 pub(crate) fn launched(name: &str) -> bool {
 	["SWOLE_", "CARGO_"].iter().any(|prefix| name.starts_with(prefix)) || name == "OUT_DIR" || name == "LD_PRELOAD"
 }
@@ -692,7 +692,13 @@ impl Trace {
 				Some(host)
 			})
 			.collect();
-		for (path, hash) in &self.libraries {
+		// An object the checkout or its build holds, such as a `--program`'s own executable or a
+		// workspace `cdylib`, is code the count already follows, so a rebuild keeps its series.
+		for (path, hash) in self
+			.libraries
+			.iter()
+			.filter(|(path, _)| roots.alias_root(path).is_none())
+		{
 			let name = path.file_name().unwrap_or(path.as_os_str());
 			host.insert(format!("library {} digest={hash}", name.to_string_lossy()));
 		}
@@ -1775,6 +1781,24 @@ mod tests {
 				"openat 2 /opt/lib/glibc-hwcaps/x86-64-v3/libc.so.6".to_owned(),
 				"statx 2 /etc/missing".to_owned(),
 			])
+		);
+	}
+
+	#[test]
+	fn hashes_only_the_code_objects_the_checkout_and_its_build_do_not_hold() {
+		let trace = Trace {
+			libraries: BTreeMap::from([
+				(PathBuf::from("/usr/lib/libc.so.6"), "c".to_owned()),
+				(PathBuf::from("/checkout/target/probe"), "p".to_owned()),
+				(PathBuf::from("/build/release/libplugin.so"), "b".to_owned()),
+			]),
+			..Default::default()
+		};
+		let owned = BTreeMap::from([(PathBuf::from("/build"), "build".to_owned())]);
+		let roots = Roots::new(&owned, Path::new("/checkout"), [std::env::temp_dir()]);
+		assert_eq!(
+			trace.host(&roots, true, &mut Digests::new()).unwrap(),
+			BTreeSet::from(["library libc.so.6 digest=c".to_owned()])
 		);
 	}
 

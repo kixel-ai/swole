@@ -95,20 +95,6 @@ fn libc(object: &str) -> bool {
 	object.starts_with("libc.so") || object.starts_with("libc-") && object.ends_with(".so")
 }
 
-/// The sites of `stacks`, given the crates the workspace's own code is in, when they add up to
-/// `counted`, the allocation pass's count of the same call, or with no exact count to check them
-/// by, as a sampled call's; else why not.
-pub fn checked(stacks: &Stacks, own: &BTreeSet<String>, counted: Option<u64>) -> Result<Sites, String> {
-	let sited: u64 = stacks.values().sum();
-	match counted {
-		Some(counted) if counted != sited => Err(format!(
-			"SwoleSim saw {sited} calls into glibc's allocator, but the allocation pass counted {counted} allocations \
-			 of the same call"
-		)),
-		_ => Ok(sites(stacks, own)),
-	}
-}
-
 /// The sites of `stacks`, given the crates the workspace's own code is in, as rustc names them.
 pub fn sites(stacks: &Stacks, own: &BTreeSet<String>) -> Sites {
 	let mut sites = Sites::new();
@@ -237,16 +223,6 @@ fn crates(name: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	#[test]
-	fn checks_sites_against_the_allocation_pass() {
-		let stacks = Stacks::from([(vec![Frame::new("malloc", "libc.so.6"), Frame::new("a::f", "bench")], 2)]);
-		let own = BTreeSet::new();
-		assert_eq!(checked(&stacks, &own, Some(2)).unwrap().values().sum::<u64>(), 2);
-		assert_eq!(checked(&stacks, &own, None).unwrap().len(), 1);
-		let err = checked(&stacks, &own, Some(1)).unwrap_err();
-		assert!(err.contains("saw 2 calls") && err.contains("counted 1"), "{err}");
-	}
 
 	#[test]
 	fn tells_the_standard_library_from_other_crates() {

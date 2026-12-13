@@ -603,12 +603,10 @@ fn counts_allocations_as_a_global_allocator_does() {
 		"allocs::failed_resize"
 	);
 	// A sampled call's sites are its first run's, unchecked against a count that can move.
-	for name in ["spawned", "beside"] {
+	for name in ["spawned", "beside", "after"] {
 		assert!(allocs(&side(name)).1, "{name}");
 		assert!(row(name)["alloc_sites"]["head"].is_array(), "{name}: {}", row(name));
 	}
-	// A thread setup joined is gone by the call, so nothing beside it moves its count.
-	assert!(!allocs(&side("after")).1);
 	// The CLI marks a sampled measure, and metrics.json holds each, with its spread when sampled.
 	let table = String::from_utf8_lossy(&out.stdout);
 	assert!(
@@ -2272,20 +2270,19 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 	std::fs::write(repo.join("a/host-path.txt"), probe.to_str().unwrap()).unwrap();
 	assert_eq!(host(&repo).0, missing);
 
-	// A read inside a count fails it, naming each, beside another thread too.
+	// A read inside a count fails it, naming each, beside another thread too. Each counts alone, since
+	// a run stops starting jobs once one fails.
 	let marks = cache.join("marks");
-	let (out, _) = run(
-		"sim",
-		&repo,
-		&[("ENVFP_INSIDE", "1"), ("ENVFP_MARKS", marks.to_str().unwrap())],
-		&["--", "--bench", "inside"],
-	);
-	let err = String::from_utf8_lossy(&out.stderr);
-	assert!(!out.status.success(), "{err}");
-	let failure = |name: &str| {
-		err.split("a/benches/inside.rs::")
-			.find(|failure| failure.starts_with(&format!("{name}: ")))
-			.unwrap_or_default()
+	let count = |name: &str| {
+		let list = cache.join("inside.list");
+		std::fs::write(&list, format!("a/benches/inside.rs::{name}\n")).unwrap();
+		let (out, _) = run(
+			"sim",
+			&repo,
+			&[("ENVFP_INSIDE", "1"), ("ENVFP_MARKS", marks.to_str().unwrap())],
+			&["--benchmarks", list.to_str().unwrap(), "--", "--bench", "inside"],
+		);
+		out
 	};
 	for (name, read) in [
 		(
@@ -2299,11 +2296,18 @@ fn hashes_the_variables_each_benchmark_reads_and_refuses_reads_inside_a_count() 
 			"its measured call read the environment variable ENVFP_INSIDE",
 		),
 	] {
-		assert!(failure(name).contains(read), "{name}: {err}");
+		let out = count(name);
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success(), "{name}: {err}");
+		assert!(
+			err.contains(&format!("a/benches/inside.rs::{name}: ")) && err.contains(read),
+			"{name}: {err}"
+		);
 	}
-	assert!(!failure("once").contains("its measured call"), "{err}");
+	let out = count("once");
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	// Every such failure is found from the first round, so no benchmark counts again.
-	assert_eq!(std::fs::read_to_string(&marks).unwrap().lines().count(), 1, "{err}");
+	assert_eq!(std::fs::read_to_string(&marks).unwrap().lines().count(), 1);
 }
 
 #[test]

@@ -18,7 +18,7 @@ All repository code (scripts, recipes, flags, and workflow steps included; depen
   - `trait Side` (one implementor plus the test `Fake`), and the `Counting`/`Profiling` argument structs.
   - The three medians in `lib.rs`, `recorded.rs`, and `heap.rs`, which mean different things.
   - `Fingerprint::label` beside `Native::label`; sharing them would move every sim fingerprint.
-  - The preload's copies across the crate boundary (`MARKER`, `SWOLE_INPUTS`), its `fd_path`/`decimal` (no core formatting there), `interpose.rs`'s own thread counting through dyld, and `#![cfg_attr(threads, allow(dead_code))]`.
+  - The test preload's `decimal` (no core formatting there), `interpose.rs`'s own thread counting through dyld, and `#![cfg_attr(threads, allow(dead_code))]`.
   - Visibility wider than needed inside private modules, which costs nothing.
   - `flake.nix`'s `checks.quest-tree`, `packages.quest`, and `packages.cargo-swole`, which outside tooling may read.
   - The single-use `.github/actions/nix`, a convention shared with moq.

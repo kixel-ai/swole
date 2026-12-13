@@ -47,9 +47,9 @@ fn main() {
 	match target.as_str() {
 		"x86_64-unknown-linux-gnu" => {
 			for (name, cfgs) in LIBRARIES {
-				// Its bytes enter the fingerprint, so nothing of where it was built may: no debug
-				// info, and the toolchain's own lld rather than the host's C compiler, which may add
-				// a search path of the build's, as Nix's does.
+				// Nothing of where it was built may enter its bytes: no debug info, and the
+				// toolchain's own lld rather than the host's C compiler, which may add a search path
+				// of the build's, as Nix's does.
 				let args = [&["-Clinker=rust-lld", "-Clinker-flavor=ld.lld"], cfgs].concat();
 				builds.push((name, "preload.rs", args));
 			}

@@ -105,8 +105,7 @@
                 taplo
                 nixfmt
               ]
-              # `swole inspect` disassembles with objdump, and a preload test widens its affinity with
-              # taskset.
+              # `swole inspect` disassembles with objdump, and a test turns off ASLR with setarch.
               ++ lib.optionals linux [
                 binutils
                 util-linux

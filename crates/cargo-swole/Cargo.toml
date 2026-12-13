@@ -27,7 +27,7 @@ path = "src/bin/cargo-swole.rs"
 test = false
 bench = false
 
-# What `sim` decodes a benchmark's code and unwind entries with, to find the instructions it patches.
+# What SwoleSim decodes and re-encodes a benchmark's code with as it translates it.
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 iced-x86 = { version = "1.22.0", default-features = false, features = ["decoder", "encoder", "instr_info", "std"] }
 

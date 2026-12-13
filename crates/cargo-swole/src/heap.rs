@@ -70,7 +70,7 @@ pub enum Allocs {
 	Bypassed,
 }
 
-/// The interposer for `bench`'s pass, or `None` where swole has none to load: Windows.
+/// The interposer for `bench`'s pass, or `None` where swole has none to load: Windows and aarch64 Linux.
 pub fn library() -> Result<Option<PathBuf>, String> {
 	let built = cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")) || cfg!(target_os = "macos");
 	built.then(crate::preload::heap).transpose()

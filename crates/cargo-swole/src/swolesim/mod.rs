@@ -366,14 +366,9 @@ fn run(
 	let output = child
 		.wait_with_output()
 		.map_err(|e| format!("cannot wait for SwoleSim: {e}"))?;
-	if !output.status.success() {
-		return Err(format!(
-			"SwoleSim failed ({})\n{}",
-			output.status,
-			String::from_utf8_lossy(&output.stderr).trim_end()
-		));
+	if output.status.success() {
+		sent.map_err(|e| format!("cannot send the SwoleSim launch: {e}"))?;
 	}
-	sent.map_err(|e| format!("cannot send the SwoleSim launch: {e}"))?;
 	Ok(output)
 }
 
@@ -577,6 +572,14 @@ pub(crate) fn measure(
 	let output = run(&command, Some(&results), cpu, policy, detail).map_err(|e| format!("{label}: {e}"))?;
 	std::fs::write(dir.join("stdout"), &output.stdout).map_err(|e| e.to_string())?;
 	std::fs::write(dir.join("stderr"), &output.stderr).map_err(|e| e.to_string())?;
+	if !output.status.success() {
+		return Err(format!(
+			"{label}: SwoleSim failed ({}), its output kept in {}\n{}",
+			output.status,
+			dir.display(),
+			String::from_utf8_lossy(&output.stderr).trim_end()
+		));
+	}
 	let stdout = String::from_utf8_lossy(&output.stdout);
 	let images = reports(&results).map_err(|e| format!("{label}: {e}"))?;
 	let mut recorded = crate::recorded::parse(&stdout)?;
@@ -713,7 +716,6 @@ pub(crate) fn measure(
 					libc: libc.clone(),
 					details,
 					allocs,
-					heap_input_error: None,
 					functions,
 					callers,
 					stacks,
