@@ -1744,7 +1744,8 @@ pub(crate) fn configured_cli(dir: &Path, args: &[String], setting: Setting) -> R
 		.map(|source| source.name.clone()))
 }
 
-/// Supplies line tables for test backtraces while keeping build dependencies debugless.
+/// Supplies line tables for test backtraces, packed beside each binary on macOS, while keeping
+/// build dependencies debugless.
 pub(crate) fn test_profile_defaults(dir: &Path, args: &mut Vec<String>) -> Result<(), String> {
 	let mut cargo_args = args.iter().take_while(|arg| *arg != "--");
 	while let Some(arg) = cargo_args.next() {
@@ -1781,9 +1782,25 @@ pub(crate) fn test_profile_defaults(dir: &Path, args: &mut Vec<String>) -> Resul
 		&["profile", "test", "build-override", "debug"],
 		"CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG",
 	);
+	// macOS's default `unpacked` leaves the line tables in object files the binary names by path,
+	// which a build cache such as mbx remaps and does not restore, so a backtrace loses its lines;
+	// `packed` gathers them into a `.dSYM` beside the binary, which the symbolizer finds wherever
+	// the test runs.
+	let macos = cfg!(target_os = "macos");
+	let split = sets(
+		&["profile", "dev", "split-debuginfo"],
+		"CARGO_PROFILE_DEV_SPLIT_DEBUGINFO",
+	);
+	let split_test = split
+		|| sets(
+			&["profile", "test", "split-debuginfo"],
+			"CARGO_PROFILE_TEST_SPLIT_DEBUGINFO",
+		);
 	for (explicit, default) in [
 		(dev, r#"profile.dev.debug="line-tables-only""#),
 		(dev || test, r#"profile.test.debug="line-tables-only""#),
+		(!macos || split, r#"profile.dev.split-debuginfo="packed""#),
+		(!macos || split_test, r#"profile.test.split-debuginfo="packed""#),
 		(build, "profile.dev.build-override.debug=false"),
 	] {
 		if !explicit {

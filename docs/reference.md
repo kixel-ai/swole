@@ -115,10 +115,13 @@ only if it declares `test = true`.
 
 The default build denies warnings. It sets
 `profile.dev.debug` and `profile.test.debug` to line tables for panic backtraces and sets
-`profile.dev.build-override.debug` to false. The test profile inherits that build override
+`profile.dev.build-override.debug` to false. On macOS it also sets `profile.dev.split-debuginfo`
+and `profile.test.split-debuginfo` to `packed`: the default `unpacked` leaves the line tables in
+object files the binary names by path, which a build cache such as mbx remaps and does not
+restore, so backtraces lose their lines. The test profile inherits that build override
 unless it defines its own. Swole's defaults take precedence over `Cargo.toml` and Cargo config
 files. Explicit Cargo `--config` and `CARGO_PROFILE_*` overrides take precedence over swole's
-defaults, including `profile.dev.debug` inherited by the test profile. Release and custom
+defaults, including `profile.dev.debug` and `profile.dev.split-debuginfo` inherited by the test profile. Release and custom
 profiles keep their configured settings.
 
 ### Batches

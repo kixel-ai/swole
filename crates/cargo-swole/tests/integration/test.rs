@@ -310,6 +310,12 @@ fn tests_keep_panic_lines_with_small_debug_info_and_honor_explicit_profiles() {
 		let flags = rustc("--crate-name fx_profile");
 		assert!(!out.status.success() && report.contains("src/lib.rs:2:"), "{report}");
 		assert_eq!(flags.contains("-C debuginfo="), debug.is_some(), "{flags}");
+		// macOS packs the line tables beside the binary, where a build cache's remap cannot lose them.
+		assert_eq!(
+			flags.contains("-C split-debuginfo=packed"),
+			cfg!(target_os = "macos") && debug.is_some(),
+			"{flags}"
+		);
 		if let Some(debug) = debug {
 			assert!(flags.contains(debug), "{flags}");
 			assert!(
