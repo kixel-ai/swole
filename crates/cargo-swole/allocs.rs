@@ -3,16 +3,10 @@
 //! at once, and the call's net change to the heap, frees of blocks from before it included. Each
 //! library's own glue forwards each call to the allocator and reports it here.
 
-use core::cell::UnsafeCell;
 use core::ffi::{c_int, c_void};
-use core::sync::atomic::{AtomicBool, Ordering::*};
 
+use super::lock::Locked;
 use super::refuse;
-
-struct Shared<T>(UnsafeCell<T>);
-
-// SAFETY: TABLE, the one user, is reached only under LOCK.
-unsafe impl<T> Sync for Shared<T> {}
 
 /// Each block allocated since the library loaded and not yet freed, by address, with its size and
 /// the window it was allocated in, so a free during a window subtracts its size from the call's
@@ -53,8 +47,7 @@ struct Slot {
 const EMPTY: usize = 0;
 const REMOVED: usize = 1;
 
-static TABLE: Shared<Table> = Shared(UnsafeCell::new(Table::new()));
-static LOCK: AtomicBool = AtomicBool::new(false);
+static TABLE: Locked<Table> = Locked::new(Table::new());
 
 #[cfg(unix)]
 unsafe extern "C" {
@@ -103,17 +96,6 @@ unsafe fn unmap(pages: *mut c_void, len: usize) {
 	unsafe {
 		munmap(pages, len);
 	}
-}
-
-/// Runs `f` on the table, under its lock.
-fn locked<R>(f: impl FnOnce(&mut Table) -> R) -> R {
-	while LOCK.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
-		core::hint::spin_loop();
-	}
-	// SAFETY: the lock gives this thread the table alone.
-	let out = f(unsafe { &mut *TABLE.0.get() });
-	LOCK.store(false, Release);
-	out
 }
 
 impl Table {
@@ -255,7 +237,7 @@ pub fn allocated(ptr: *mut c_void, size: usize) {
 	if ptr.is_null() {
 		return;
 	}
-	locked(|table| table.track(ptr, size));
+	TABLE.with(|table| table.track(ptr, size));
 }
 
 /// Untracks the block at `ptr`, counting its free while counting, before the allocator frees it:
@@ -265,7 +247,7 @@ pub fn freed(ptr: *mut c_void) {
 	if ptr.is_null() {
 		return;
 	}
-	locked(|table| {
+	TABLE.with(|table| {
 		if let Some(block) = table.remove(ptr as usize) {
 			table.release(&block);
 		}
@@ -282,7 +264,7 @@ pub fn resizing(ptr: *mut c_void) -> Option<Resizing> {
 	if ptr.is_null() {
 		return None;
 	}
-	locked(|table| table.remove(ptr as usize).map(Resizing))
+	TABLE.with(|table| table.remove(ptr as usize).map(Resizing))
 }
 
 /// Settles a `realloc` under one lock, so a window never opens or closes between its halves: the
@@ -290,7 +272,7 @@ pub fn resizing(ptr: *mut c_void) -> Option<Resizing> {
 /// succeeded did, else back in the table as it was; and the block of `size` bytes it returned at
 /// `result`, if any.
 pub fn resized(resizing: Option<Resizing>, released: bool, result: *mut c_void, size: usize) {
-	locked(|table| {
+	TABLE.with(|table| {
 		if let Some(Resizing(block)) = resizing {
 			if released {
 				table.release(&block);
@@ -305,7 +287,7 @@ pub fn resized(resizing: Option<Resizing>, released: bool, result: *mut c_void, 
 /// Zeroes the counts and starts counting, which the harness's meter calls as its window opens.
 #[unsafe(no_mangle)]
 pub extern "C" fn swole_heap_start() {
-	locked(|table| {
+	TABLE.with(|table| {
 		table.generation += 1;
 		table.counting = true;
 		table.count = 0;
@@ -319,7 +301,7 @@ pub extern "C" fn swole_heap_start() {
 /// Stops counting, which the meter calls as its window closes.
 #[unsafe(no_mangle)]
 pub extern "C" fn swole_heap_stop() {
-	locked(|table| table.counting = false);
+	TABLE.with(|table| table.counting = false);
 }
 
 /// Writes the allocations counted, their bytes, and the most bytes live at once to `out`.
@@ -329,7 +311,7 @@ pub extern "C" fn swole_heap_stop() {
 /// `out` holds three writable `u64`s.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn swole_heap_read(out: *mut u64) {
-	let counts = locked(|table| [table.count, table.bytes, table.peak]);
+	let counts = TABLE.with(|table| [table.count, table.bytes, table.peak]);
 	for (i, count) in counts.into_iter().enumerate() {
 		// SAFETY: the caller hands three.
 		unsafe { out.add(i).write(count) };
@@ -341,5 +323,5 @@ pub unsafe extern "C" fn swole_heap_read(out: *mut u64) {
 /// [`swole_heap_read`] fills, which the harness owns, holds three counts.
 #[unsafe(no_mangle)]
 pub extern "C" fn swole_heap_retained() -> i64 {
-	locked(|table| table.retained)
+	TABLE.with(|table| table.retained)
 }
