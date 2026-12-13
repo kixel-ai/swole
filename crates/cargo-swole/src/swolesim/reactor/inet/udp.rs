@@ -60,11 +60,10 @@ impl Socket {
 
 	fn send(&self, d: &mut Dbt, io: &Transfer, len: usize) -> i64 {
 		let port = if let Some((ptr, size)) = io.name {
-			let dest = address(d, ptr, size);
-			if dest.ip() != self.ip {
-				return -(libc::EAFNOSUPPORT as i64);
+			match self.destination(address(d, ptr, size), -(libc::ENETUNREACH as i64)) {
+				Ok(port) => port,
+				Err(e) => return e,
 			}
-			dest.port()
 		} else if let Some(port) = self.peer() {
 			port
 		} else {

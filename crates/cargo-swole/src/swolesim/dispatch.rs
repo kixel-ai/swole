@@ -1191,6 +1191,10 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		}
 		libc::SYS_inotify_rm_watch => reactor::rm_watch(d, a[0] as i32, a[1] as i32),
 		libc::SYS_socket if matches!(a[0] as i32, libc::AF_INET | libc::AF_INET6) => reactor::create(d, nr as i64, a),
+		// A registered ring passes a slot index, not a descriptor, so these route on the call alone.
+		libc::SYS_io_uring_setup | libc::SYS_io_uring_enter | libc::SYS_io_uring_register => {
+			return reactor::uring(d, s, nr as i64, a, next);
+		}
 		libc::SYS_epoll_ctl
 		| libc::SYS_bind
 		| libc::SYS_listen
@@ -1968,7 +1972,9 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			assert!(d.mode == 0, "its measured call queried descriptor {}", a[0]);
 			let fd = a[0] as i32;
 			match a[1] as i32 {
-				libc::F_GETFD | libc::F_GETFL => {}
+				// Close-on-exec decides only what an exec passes on, which the host applies as
+				// Linux would.
+				libc::F_GETFD | libc::F_SETFD | libc::F_GETFL => {}
 				// A non-blocking pipe or socket would return what the host's timing left in it; a
 				// file's reads return the same bytes either way.
 				libc::F_SETFL => assert!(
@@ -2007,8 +2013,19 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				return Outcome::Return(-(libc::EINVAL as i64));
 			}
 			assert!(d.mem.covers(a[0], a[0] + mem::up(a[1])), "madvise outside guest memory");
-			assert_eq!(advice, libc::MADV_DONTNEED, "unsupported madvise advice {advice}");
 			let end = a[0] + mem::up(a[1]);
+			// io_uring's rings ask for this. A forked child loses those pages, as Linux's would.
+			if matches!(advice, libc::MADV_DONTFORK | libc::MADV_DOFORK) {
+				assert!(
+					d.mem
+						.maps
+						.range(..end)
+						.all(|(_, map)| map.end <= a[0] || map.prot & libc::PROT_EXEC == 0),
+					"unsupported madvise fork advice on guest code"
+				);
+				return Outcome::Return(raw(nr, a));
+			}
+			assert_eq!(advice, libc::MADV_DONTNEED, "unsupported madvise advice {advice}");
 			assert!(
 				d.mem
 					.maps
@@ -2098,10 +2115,33 @@ fn futex(d: &mut Dbt, a: [u64; 6], next: u64) -> Outcome {
 	let op = a[1] as i32;
 	let cmd = op & libc::FUTEX_CMD_MASK;
 	match cmd {
-		libc::FUTEX_WAKE | libc::FUTEX_WAKE_BITSET | libc::FUTEX_REQUEUE | libc::FUTEX_CMP_REQUEUE => {
+		libc::FUTEX_WAKE | libc::FUTEX_WAKE_BITSET => {
+			let bitset = if cmd == libc::FUTEX_WAKE { u32::MAX } else { a[5] as u32 };
+			// Linux wakes one waiter even when asked for none.
+			let limit = (a[2] as i32).max(1);
+			let woken = if bitset == 0 {
+				0
+			} else {
+				reactor::futex_wake(d, a[0], limit, bitset)
+			};
+			if woken == limit {
+				return Outcome::Return(i64::from(woken));
+			}
+			let mut rest = a;
+			rest[2] = (limit - woken) as u64;
+			let host = raw(libc::SYS_futex as u64, rest);
+			Outcome::Return(if host < 0 && woken > 0 {
+				i64::from(woken)
+			} else {
+				host + i64::from(woken)
+			})
+		}
+		libc::FUTEX_REQUEUE | libc::FUTEX_CMP_REQUEUE => {
+			futex_unwatched(d, a);
 			Outcome::Return(raw(libc::SYS_futex as u64, a))
 		}
 		libc::FUTEX_WAKE_OP => {
+			futex_unwatched(d, a);
 			// The kernel updates the second word.
 			d.output(a[4], 4);
 			Outcome::Return(raw(libc::SYS_futex as u64, a))
@@ -2143,6 +2183,15 @@ fn futex(d: &mut Dbt, a: [u64; 6], next: u64) -> Outcome {
 		}
 		_ => panic!("unsupported futex operation {cmd}"),
 	}
+}
+
+/// Fails a requeue or wake-op of a word an io_uring futex wait watches, which only the host
+/// kernel's waiters would see.
+fn futex_unwatched(d: &Dbt, a: [u64; 6]) {
+	assert!(
+		![a[0], a[4]].into_iter().any(|addr| reactor::futex_watched(d, addr)),
+		"unsupported futex requeue or wake-op of an io_uring futex wait"
+	);
 }
 
 fn virtual_file(fds: &mut HashMap<i32, VirtualFile>, path: &'static str, contents: &[u8], pinned: bool) -> i64 {
@@ -2253,7 +2302,21 @@ fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 		return -(libc::EINVAL as i64);
 	}
 	let len = mem::up(len);
-	let anon = flags & libc::MAP_ANONYMOUS != 0;
+	// An io_uring's rings map like anonymous memory: the reactor's memfd, at an address that
+	// depends only on the guest's other mappings.
+	let ring = (flags & libc::MAP_ANONYMOUS == 0)
+		.then(|| d.reactor.region(fd, off, len))
+		.flatten();
+	let off = match ring {
+		None => off,
+		Some(Ok(offset)) => offset,
+		Some(Err(e)) => return e,
+	};
+	assert!(
+		ring.is_none() || flags & libc::MAP_TYPE == libc::MAP_SHARED,
+		"unsupported private io_uring mapping"
+	);
+	let anon = flags & libc::MAP_ANONYMOUS != 0 || ring.is_some();
 	assert!(
 		anon || flags & libc::MAP_TYPE == libc::MAP_PRIVATE,
 		"unsupported shared file mapping"

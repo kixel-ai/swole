@@ -94,6 +94,25 @@ fn fixture() {
 			unsafe { libc::ioctl(1, libc::FIONBIO, &1) };
 			return;
 		}
+		"uring" | "uring-parked" => {
+			if list == "uring-parked" {
+				// std reads RUST_MIN_STACK on its first spawn, which a measured call must not.
+				std::thread::spawn(|| {}).join().unwrap();
+			}
+			request(ZERO_STATS, 0);
+			request(START_INSTRUMENTATION, 0);
+			if list == "uring" {
+				uring::descriptors();
+				uring::exchange();
+			} else {
+				uring::parked();
+			}
+			request(STOP_INSTRUMENTATION, 0);
+			let name = std::ffi::CString::new(list).expect("no NUL");
+			request(DUMP_STATS_AT, name.as_ptr() as u64);
+			return;
+		}
+		case if case.starts_with("uring-") => return uring::refuse(case),
 		_ => {}
 	}
 	for bench in list.split(',').filter(|bench| !bench.is_empty()) {
@@ -3906,6 +3925,48 @@ fn swolesim_follows_posix_spawn() {
 }
 
 mod reactor;
+mod uring;
+
+#[test]
+fn linux_uring() {
+	uring::exchange();
+	uring::parked();
+}
+
+/// SwoleSim runs io_uring as Linux does, the same count each run, inside a measured call.
+#[test]
+fn swolesim_runs_io_uring() {
+	let dir = scratch("swolesim-uring");
+	let run = |name: &str| {
+		let out = bench(&dir, name, "", &["--report", "report.json"]);
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let report: serde_json::Value =
+			serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+		report["benchmarks"][name].clone()
+	};
+	let first = run("uring");
+	assert_eq!(first["threaded"], false, "{first}");
+	assert_eq!(first["head"], run("uring")["head"]);
+	assert_eq!(run("uring-parked")["threaded"], true);
+}
+
+/// Each io_uring feature SwoleSim does not emulate fails the run, naming it.
+#[test]
+fn swolesim_refuses_unemulated_io_uring() {
+	let dir = scratch("swolesim-uring-refusals");
+	for (case, expected) in [
+		("uring-setup", "unsupported io_uring setup flags 0x2"),
+		("uring-opcode", "unsupported io_uring opcode 11"),
+		("uring-sqe", "unsupported io_uring SQE flags 0x4"),
+		("uring-host", "io_uring request on host descriptor 1"),
+		("uring-enter", "unsupported io_uring_enter flags 0x2"),
+		("uring-register", "unsupported io_uring_register opcode 13"),
+	] {
+		let out = bench(&dir, case, "", &[]);
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success() && err.contains(expected), "{case}: {err}");
+	}
+}
 
 #[test]
 fn linux_reactor() {

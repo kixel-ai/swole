@@ -57,7 +57,7 @@ pub(super) fn socket(d: &mut Dbt, [domain, flags, protocol, ..]: [u64; 6]) -> i6
 	) as i64
 }
 
-fn load<const N: usize>(d: &Dbt, addr: u64) -> [u8; N] {
+pub(super) fn load<const N: usize>(d: &Dbt, addr: u64) -> [u8; N] {
 	check(d, addr, N);
 	// SAFETY: a checked guest range. Every byte pattern is valid and alignment is one.
 	unsafe { (addr as *const [u8; N]).read() }
@@ -82,10 +82,15 @@ pub(super) fn address(d: &Dbt, addr: u64, size: u64) -> SocketAddr {
 		_ => panic!("unsupported socket address family {family} or size {size}"),
 	};
 	assert!(
-		ip == Ipv4Addr::LOCALHOST || ip == Ipv6Addr::LOCALHOST,
+		ip == Ipv4Addr::LOCALHOST || ip == Ipv6Addr::LOCALHOST || mapped(ip),
 		"non-loopback socket address {ip}"
 	);
 	SocketAddr::new(ip, u16::from_be_bytes(load(d, addr + 2)))
+}
+
+/// Whether `ip` is IPv4's loopback address as an IPv6 socket names it.
+fn mapped(ip: IpAddr) -> bool {
+	matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped() == Some(Ipv4Addr::LOCALHOST))
 }
 
 fn sized(d: &mut Dbt, addr: u64, len: u64, bytes: &[u8]) {
@@ -127,6 +132,23 @@ impl Socket {
 		}
 	}
 
+	/// The port of `dest`, on this socket's one address. An IPv6-only socket takes no IPv4 peer,
+	/// failing with `unreachable`, and a dual-stack one's IPv4 peers are not emulated.
+	pub(super) fn destination(&self, dest: SocketAddr, unreachable: i64) -> Result<u16, i64> {
+		if mapped(dest.ip()) && self.ip.is_ipv6() {
+			assert_ne!(
+				self.option(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY),
+				0,
+				"unsupported v4-mapped socket address on a dual-stack socket"
+			);
+			return Err(unreachable);
+		}
+		if dest.ip() != self.ip {
+			return Err(-(libc::EAFNOSUPPORT as i64));
+		}
+		Ok(dest.port())
+	}
+
 	pub(super) fn ready(&self) -> u32 {
 		match &*self.state.borrow() {
 			State::Tcp => OUTPUT | super::HUP,
@@ -150,7 +172,7 @@ impl Socket {
 
 	fn lookup(&self, d: &Dbt, port: u16) -> Option<Rc<File>> {
 		let udp = self.datagram();
-		d.reactor.0.values().find_map(|desc| {
+		d.reactor.files.values().find_map(|desc| {
 			let Kind::Inet(other) = &desc.file.kind else {
 				return None;
 			};
@@ -169,7 +191,7 @@ impl Socket {
 		let udp = self.datagram();
 		let occupied: BTreeSet<_> = d
 			.reactor
-			.0
+			.files
 			.values()
 			.filter_map(|desc| {
 				let Kind::Inet(other) = &desc.file.kind else {
@@ -369,14 +391,16 @@ pub(super) fn syscall(d: &mut Dbt, file: &File, nr: i64, a: [u64; 6]) -> i64 {
 	};
 	match nr {
 		libc::SYS_bind | libc::SYS_connect => {
-			let addr = address(d, a[1], a[2]);
-			if addr.ip() != socket.ip {
-				return -(libc::EAFNOSUPPORT as i64);
-			}
-			if nr == libc::SYS_bind {
-				socket.bind(d, addr.port()).map_or_else(|e| e, |_| 0)
+			let bind = nr == libc::SYS_bind;
+			let unreachable = if bind { INVALID } else { -(libc::ENETUNREACH as i64) };
+			let port = match socket.destination(address(d, a[1], a[2]), unreachable) {
+				Ok(port) => port,
+				Err(e) => return e,
+			};
+			if bind {
+				socket.bind(d, port).map_or_else(|e| e, |_| 0)
 			} else {
-				socket.connect(d, file, addr.port())
+				socket.connect(d, file, port)
 			}
 		}
 		libc::SYS_listen => {
@@ -433,8 +457,9 @@ pub(super) fn syscall(d: &mut Dbt, file: &File, nr: i64, a: [u64; 6]) -> i64 {
 				&& let Some(peer) = stream.tx.upgrade()
 			{
 				peer.eof.set(true);
+				drop(peer);
 				changed(d, INPUT | RDHUP, |f| {
-					f.stream().is_some_and(|s| Rc::ptr_eq(&s.rx, &peer))
+					f.stream().is_some_and(|s| stream.tx.ptr_eq(&Rc::downgrade(&s.rx)))
 				});
 			}
 			0
@@ -476,7 +501,7 @@ impl Batch {
 				.unwrap();
 			check(d, ptr, size_of::<libc::mmsghdr>());
 			let io = Transfer::new(d, self.call, [0, ptr, flags as u64, 0, 0, 0], true);
-			let ret = io.run(d, s, file);
+			let ret = io.run(d, &mut s.pending, file);
 			if ret < 0 {
 				let block = !file.nonblock.get() && self.flags & (libc::MSG_DONTWAIT | libc::MSG_WAITFORONE) == 0;
 				if self.done == 0 || (ret == AGAIN && block) {
