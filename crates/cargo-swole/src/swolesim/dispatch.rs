@@ -3,6 +3,7 @@
 //! and deliver the guest's signals before it resumes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufWriter, Write};
 use std::os::unix::ffi::OsStrExt as _;
 
 use super::jit::{self, Exit, Jit, Special};
@@ -548,8 +549,9 @@ impl Dbt {
 		// SAFETY: getpid has no preconditions.
 		let path = dir.join(format!("{}-{}.json", unsafe { libc::getpid() }, self.launch.image));
 		let result = std::fs::File::create(&path).expect("cannot create SwoleSim result");
+		let mut result = BufWriter::new(result);
 		serde_json::to_writer(
-			result,
+			&mut result,
 			&Report {
 				dumps: std::mem::take(&mut self.dumps),
 				inputs: std::mem::take(&mut self.observe.inputs),
@@ -562,6 +564,7 @@ impl Dbt {
 			},
 		)
 		.expect("cannot write SwoleSim result");
+		result.flush().expect("cannot flush SwoleSim result");
 	}
 
 	pub fn finish(&mut self, s: &mut State, code: i32) -> ! {

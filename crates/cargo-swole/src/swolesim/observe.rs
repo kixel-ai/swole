@@ -397,6 +397,6 @@ impl Observations {
 	pub fn metadata(&mut self, path: &Path, digest: blake3::Hash) {
 		self.inputs
 			.metadata
-			.insert((path.to_owned(), digest.to_hex().to_string()));
+			.insert((path.as_os_str().to_owned(), digest.to_hex().to_string()));
 	}
 }

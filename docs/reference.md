@@ -273,7 +273,9 @@ environment's keys, `build.target`, and each `--config` resolve as Cargo resolve
 Cargo the toolchain pins. It costs a fraction of a second (0.1 to 0.4 s measured), only where rustflags are set. A configured
 `-C link-arg=-fuse-ld=mold` passes through, whole, and the crate's build script links with the
 flags the real build's own would, so a flag Cargo cannot build with fails the probe as it fails
-the build. The probe links its build script with those flags from a scratch directory, so a flag that names a file relative to the workspace (`-C link-arg=./extra.o`) fails it where the build would not; give such a path absolutely. An `@file` of rustflags is refused, since the fingerprint cannot see inside it. A build whose targets get different flags is refused, since one set goes to every target, as is the
+the build. The probe runs its build script from temporary storage in both modes. Set `TMPDIR` to
+an executable filesystem if the system temporary directory is mounted `noexec`.
+The probe links its build script with those flags from a scratch directory, so a flag that names a file relative to the workspace (`-C link-arg=./extra.o`) fails it where the build would not; give such a path absolutely. An `@file` of rustflags is refused, since the fingerprint cannot see inside it. A build whose targets get different flags is refused, since one set goes to every target, as is the
 unstable `host` config's rustflags, which swole would not merge. Where nothing sets rustflags, these are the only flags.
 Each target lists its benchmarks first: a harness target by evaluating their args without running
 a setup or a call (`SWOLE_LIST=1`); any other target, such as Criterion's, runs as its `main`
@@ -439,8 +441,9 @@ A `sim` job's executable also launches through a hardlink at
 `/tmp/swole-<16 hex digits>/<its file name>`, or a copy where `/tmp` is on another
 filesystem or the file is another user's, so its `argv[0]`, `/proc/self/exe`, and
 `/proc/self/maps`, which glibc reads into the heap as a Rust program starts, are as long
-whatever its checkout's or target directory's path. SwoleSim reads that image and executes
-translated code from memory, so `/tmp` may be mounted `noexec`.
+whatever its checkout's or target directory's path. SwoleSim reads the image, but when a
+benchmark runs its own executable again, the guest's `execve` checks execute permission on
+the staged path. So `sim` fails where `/tmp` is mounted `noexec`.
 `$ORIGIN` names the launch directory under `/tmp`, so a `sim` benchmark finds no library beside
 its executable through it; Cargo passes its own library directories on `LD_LIBRARY_PATH`
 instead. The loader copies each of those entries to its heap, so each entry under the build's
@@ -738,11 +741,12 @@ test sandbox through the executable batches run through, whose confinement decid
 | `sampling` | `inspect --native` | `cycles:pp`, for [native inspection](#inspect); a refusal on a host that already grants perf access, as a container's seccomp gives, is `indeterminate` |
 | `sim_cpu_features` | `sim`, `inspect` | the [CPU features SwoleSim hides](#cpu-features-swolesim-hides), from the host's CPUID beside the guest's |
 | `stack_limit` | `bench` | room for a padded launch |
+| `tmp_exec` | `sim` | an executable `/tmp` |
 | `objdump` | `inspect` | the disassembler |
 | `test_sandbox` | `test` | `swole test`'s namespaces, read-only mounts, and Landlock |
 | `test_io_uring` | `test` | an io_uring inside the sandbox |
 
-`--json` prints the same as one object: `schema_version` (3), `executable` (`path`, `cap_perfmon`,
+`--json` prints the same as one object: `schema_version` (2), `executable` (`path`, `cap_perfmon`,
 and any `note`), the names of the checks not available under `degraded`, and `checks`, each with
 its `name`, `state`, `affects`, `detail`, `unlocks`, and `fix` commands. It exits 0 whatever is
 missing, and fails only when a probe itself errs.
@@ -1244,8 +1248,8 @@ A `sim` report also holds `hidden_cpu_features`, the host's CPU features SwoleSi
 [CPU features SwoleSim hides](#cpu-features-swolesim-hides) says.
 
 `schema_version` is 3 for both. `sim` v3 renamed `skipped_by_valgrind` to `skipped_by_sim` and
-counts under SwoleSim. Each report's `capabilities` carries doctor's own `schema_version`, 3.
-Doctor v3 dropped `tmp_exec`. Doctor v2 dropped the `valgrind` check and renamed `valgrind_cpu_features` to
+counts under SwoleSim. Each report's `capabilities` carries doctor's own `schema_version`, 2,
+whose v2 dropped the `valgrind` check and renamed `valgrind_cpu_features` to
 `sim_cpu_features`. `bench` v3 and
 `sim` v2 dropped `alloc_profile` and `scaling`, and `bench` reports no longer hold `functions`,
 which v2 always left out where the host refused sampling. In `bench` v3, a change's `verdict`

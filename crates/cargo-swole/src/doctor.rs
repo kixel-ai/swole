@@ -16,7 +16,7 @@ usage: swole doctor [--json]
 
 Reports every optional capability this host gives swole, read with the probes the runs use and
 changing nothing: perf counters, inspect --native's sampling, the CPU features SwoleSim
-hides, objdump, the stack limit, and swole test's sandbox and io_uring. Each check is available, denied (a permission or setting grants it), unsupported (the
+hides, objdump, the stack limit, an executable /tmp, and swole test's sandbox and io_uring. Each check is available, denied (a permission or setting grants it), unsupported (the
 hardware, kernel, or a missing tool lacks it), or indeterminate (a probe it needs could not run),
 and each that is not available says what it would unlock and the commands that grant it. Exits 0
 whatever is missing, and fails only when a probe itself errs.
@@ -25,7 +25,7 @@ options:
   --json  print the checks as JSON, as a run's --report holds them under `capabilities`";
 
 /// The version of the JSON [`document`] writes, raised on any change a reader must handle.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// What a check found.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -178,13 +178,12 @@ pub fn doctor(args: &[String]) -> Result<(), String> {
 	};
 	let bench = perf::Host::probe()?;
 	let exe = Executable::current(bench.perfmon)?;
-	let mut checks = vec![
-		bench_counters(&bench, &exe, perf::COUNTS),
-		sampling(&bench, &exe, crate::inspect::native::probe()),
-		sim_cpu_features(),
-		stack(),
-		objdump(LINUX),
-	];
+	let mut checks = vec![bench_counters(&bench, &exe, perf::COUNTS)];
+	checks.push(sampling(&bench, &exe, crate::inspect::native::probe()));
+	checks.push(sim_cpu_features());
+	checks.push(stack());
+	checks.push(tmp());
+	checks.push(objdump(LINUX));
 	checks.extend(test()?);
 	if json {
 		println!("{:#}", document(Some(&exe), &checks));
@@ -423,6 +422,24 @@ fn stack() -> Check {
 	}
 }
 
+/// Whether `/tmp` lets `sim` launch each benchmark from it.
+fn tmp() -> Check {
+	let check = Check::new(
+		"tmp_exec",
+		&["sim"],
+		"sim launches each benchmark from /tmp, so its path is as long on every checkout",
+	);
+	#[cfg(target_os = "linux")]
+	match crate::noexec() {
+		Ok(()) => check.found(State::Available, "/tmp lets swole execute"),
+		Err(why) => check
+			.found(State::Denied, why)
+			.fix(["sudo mount -o remount,exec /tmp".to_owned()]),
+	}
+	#[cfg(not(target_os = "linux"))]
+	check.found(State::Unsupported, "sim needs Linux")
+}
+
 /// Whether `inspect` can disassemble, which it does on `linux` alone.
 fn objdump(linux: bool) -> Check {
 	let check = Check::new("objdump", &["inspect"], "inspect's annotated disassembly");
@@ -570,4 +587,137 @@ fn userns(helper: &Path) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod test;
+mod tests {
+	use super::*;
+
+	fn host(paranoid: Option<i32>, perfmon: bool, why: &str) -> perf::Host {
+		perf::Host {
+			paranoid,
+			perfmon,
+			pmus: Vec::new(),
+			perf: Err(why.to_owned()),
+		}
+	}
+
+	fn exe(grant: &str) -> Executable {
+		Executable {
+			path: PathBuf::from(grant),
+			perfmon: false,
+			grant: PathBuf::from(grant),
+			note: None,
+		}
+	}
+
+	#[test]
+	fn a_paranoid_kernel_denies_every_counter_and_says_how_to_grant_each() {
+		let host3 = host(Some(3), false, "above 2");
+		let swole = exe("/usr/bin/swole");
+		let counted = bench_counters(&host3, &swole, true);
+		let sampled = sampling(&host3, &swole, Err(perf::Unsampled::Denied("denied".to_owned())));
+		// Each needs its own level: user space's counters 2, sampling whole CPUs 0.
+		for (check, level) in [(&counted, 2), (&sampled, 0)] {
+			assert_eq!(check.state, State::Denied, "{check:?}");
+			assert_eq!(
+				check.fix,
+				["sudo setcap cap_perfmon=ep /usr/bin/swole".to_owned(), paranoid(level)],
+				"{check:?}"
+			);
+		}
+		assert!(counted.detail.contains("above 2"), "{counted:?}");
+		// With the capability, or no perf events at all, no setting grants them.
+		for host in [host(Some(3), true, "no PMU"), host(None, false, "no perf events")] {
+			for check in [
+				bench_counters(&host, &swole, true),
+				sampling(&host, &swole, Err(perf::Unsampled::Unsupported("no PMU".to_owned()))),
+			] {
+				assert_eq!(check.state, State::Unsupported, "{check:?}");
+				assert!(check.fix.is_empty(), "{check:?}");
+			}
+		}
+		// A target swole counts nothing on, as aarch64 Linux, is unsupported however paranoid.
+		let elsewhere = bench_counters(&host3, &swole, false);
+		assert_eq!(elsewhere.state, State::Unsupported, "{elsewhere:?}");
+		assert!(elsewhere.fix.is_empty(), "{elsewhere:?}");
+	}
+
+	// A host that already grants sampling, yet refuses it, as a default Podman container's seccomp
+	// does: no setting is left to suggest, so the check cannot say denied.
+	#[cfg(not(windows))]
+	#[test]
+	fn a_refusal_the_host_already_grants_is_indeterminate() {
+		let swole = exe("/usr/bin/swole");
+		for granted in [host(Some(0), false, "paranoid 0"), host(Some(2), true, "CAP_PERFMON")] {
+			let sampled = sampling(
+				&granted,
+				&swole,
+				Err(perf::Unsampled::Denied(
+					"Operation not permitted (os error 1)".to_owned(),
+				)),
+			);
+			assert_eq!(sampled.state, State::Indeterminate, "{sampled:?}");
+			assert!(sampled.fix.is_empty(), "{sampled:?}");
+			assert!(
+				sampled.detail.contains("(Operation not permitted (os error 1))"),
+				"{sampled:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn cargo_swole_is_told_to_grant_and_run_swole() {
+		let mut cargo = exe("/usr/bin/cargo-swole");
+		cargo.grant = PathBuf::from("/usr/bin/swole");
+		assert_eq!(
+			cargo.grant(),
+			["sudo setcap cap_perfmon=ep /usr/bin/swole, then run `swole`, not `cargo swole`"]
+		);
+	}
+
+	#[test]
+	fn a_nix_store_executable_is_granted_through_a_wrapper() {
+		let fix = exe("/nix/store/abc-swole/bin/swole").grant();
+		assert!(fix[0].contains("security.wrappers.swole"), "{fix:?}");
+		assert!(!fix[0].contains("setcap"), "{fix:?}");
+	}
+
+	#[test]
+	fn off_linux_objdump_is_unsupported_with_nothing_to_install() {
+		let check = objdump(false);
+		assert_eq!(check.state, State::Unsupported, "{check:?}");
+		assert!(check.fix.is_empty(), "{check:?}");
+		assert!(check.detail.contains("Linux alone"), "{check:?}");
+	}
+
+	#[test]
+	fn hidden_cpu_features_degrade_sim_with_nothing_to_grant() {
+		assert_eq!(hidden(&[]).state, State::Available);
+		let check = hidden(&["sha", "gfni"]);
+		assert_eq!(check.state, State::Unsupported);
+		assert!(check.detail.contains("sha, gfni"), "{check:?}");
+		assert!(check.fix.is_empty());
+	}
+
+	#[test]
+	fn hints_and_documents_only_what_is_not_available() {
+		let available = hidden(&[]);
+		let checks = [available, hidden(&["sha"])];
+		// Nothing a host grants changes what SwoleSim hides, so no hint.
+		assert_eq!(hint(&checks), None);
+		// Denied by `perf_event_paranoid`.
+		let counted = bench_counters(&host(Some(3), false, "above 2"), &exe("/usr/bin/swole"), true);
+		let hint = hint(&[checks[1].clone(), counted]).unwrap();
+		assert!(hint.starts_with("hint: "), "{hint}");
+		assert!(hint.contains("(bench_counters denied)"), "{hint}");
+		assert!(hint.contains("`swole doctor`"), "{hint}");
+		let document = document(None, &checks);
+		assert_eq!(document["schema_version"], 2);
+		assert_eq!(document["degraded"], json!(["sim_cpu_features"]));
+		assert_eq!(document["checks"][1]["state"], "unsupported");
+		assert!(document.get("executable").is_none(), "{document}");
+		let exe = exe("/usr/bin/swole");
+		assert_eq!(
+			super::document(Some(&exe), &checks)["executable"],
+			json!({ "path": "/usr/bin/swole", "cap_perfmon": false })
+		);
+	}
+}

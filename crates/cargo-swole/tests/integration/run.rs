@@ -1803,7 +1803,7 @@ fn skips_a_benchmark_only_the_host_lists_and_fails_on_naming_it() {
 	);
 	// The run's capabilities name the features SwoleSim hides, as swole doctor does.
 	let capabilities = &report["capabilities"];
-	assert_eq!(capabilities["schema_version"], 3, "{capabilities}");
+	assert_eq!(capabilities["schema_version"], 2, "{capabilities}");
 	assert_eq!(capabilities["checks"][0]["name"], "sim_cpu_features", "{capabilities}");
 	assert_eq!(capabilities["checks"][0]["state"], "unsupported", "{capabilities}");
 	assert_eq!(
@@ -3124,16 +3124,16 @@ fn doctor_reports_each_check_and_changes_nothing() {
 	let out = run(&["--json"]);
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	let doctor: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-	assert_eq!(doctor["schema_version"], 3, "{doctor}");
+	assert_eq!(doctor["schema_version"], 2, "{doctor}");
 	assert!(doctor["executable"]["path"].is_string(), "{doctor}");
 	let checks = doctor["checks"].as_array().unwrap();
 	let names: Vec<&str> = checks.iter().map(|check| check["name"].as_str().unwrap()).collect();
-	assert!(!names.contains(&"tmp_exec"), "{doctor}");
 	for name in [
 		"bench_counters",
 		"sampling",
 		"sim_cpu_features",
 		"stack_limit",
+		"tmp_exec",
 		"objdump",
 		"test_sandbox",
 		"test_io_uring",

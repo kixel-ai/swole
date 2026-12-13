@@ -4,8 +4,7 @@
 //! its call, errno, link target, and any regular setup file's digest, enter the benchmark's environment
 //! hash, which its series carry beside the host's fingerprint, so a benchmark that reads another
 //! value, or finds a path where another host has none, counts in a series of its own while every
-//! other keeps its own. A read a measured call made fails an exact count, whose cost then moves
-//! with the host.
+//! other keeps its own. SwoleSim rejects host reads inside a measured call, even in a sampled job.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -27,7 +26,7 @@ pub struct Trace {
 	/// Loaded object bytes, including the ELF interpreter, outside the benchmark itself.
 	pub(crate) libraries: BTreeMap<PathBuf, String>,
 	/// Digests of the setup file metadata SwoleSim returned to benchmark code, each by its path.
-	pub(crate) metadata: BTreeSet<(PathBuf, String)>,
+	pub(crate) metadata: BTreeSet<(OsString, String)>,
 	/// The runner computes these from the original launch, before temporary path aliases.
 	#[serde(skip)]
 	pub(crate) environment_arrays: BTreeSet<String>,
@@ -545,7 +544,7 @@ impl Trace {
 		// What setup saw of a path the run or its checkout owns moves with them: its permissions
 		// follow each host's umask, and its entries each checkout's files.
 		for (path, hash) in &self.metadata {
-			let path = landing(path);
+			let path = landing(Path::new(path));
 			if !roots.owns(&path) && !roots.scratch_alias(&path) {
 				host.insert(format!("metadata {} digest={hash}", path_text(&path)));
 			}

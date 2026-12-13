@@ -149,7 +149,7 @@ fn hashes_metadata_setup_saw_only_of_paths_the_run_and_its_checkout_do_not_own()
 			"/my work/b/../a",
 		]
 		.into_iter()
-		.map(|path| (PathBuf::from(path), digest.to_owned()))
+		.map(|path| (OsString::from(path), digest.to_owned()))
 		.collect(),
 		layout: BTreeSet::from(["4567".to_owned()]),
 		..Default::default()
@@ -580,7 +580,8 @@ fn keeps_hashed_paths_that_differ_only_in_non_utf8_bytes_apart() {
 			let path = Path::new(std::ffi::OsStr::from_bytes(name));
 			let mut read = open("/alias", path, Stamp::Unknown);
 			read.path = path.as_os_str().to_owned();
-			let trace = trace_of([read]);
+			let mut trace = trace_of([read]);
+			trace.metadata.insert((path.into(), "digest".into()));
 			let decoded: Trace = serde_json::from_slice(&serde_json::to_vec(&trace).unwrap()).unwrap();
 			assert_eq!(trace, decoded);
 			path_text(path)
