@@ -297,6 +297,8 @@ fn tests_keep_panic_lines_with_small_debug_info_and_honor_explicit_profiles() {
 			.env_remove("CARGO_PROFILE_TEST_DEBUG")
 			.env_remove("CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG")
 			.env_remove("CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG")
+			.env_remove("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO")
+			.env_remove("CARGO_PROFILE_TEST_SPLIT_DEBUGINFO")
 			.envs(env.iter().copied())
 			.output()
 			.unwrap();

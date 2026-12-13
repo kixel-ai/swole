@@ -115,7 +115,7 @@ only if it declares `test = true`.
 
 The default build denies warnings. It sets
 `profile.dev.debug` and `profile.test.debug` to line tables for panic backtraces and sets
-`profile.dev.build-override.debug` to false. On macOS it also sets `profile.dev.split-debuginfo`
+`profile.dev.build-override.debug` to false. On macOS, building for macOS, it also sets `profile.dev.split-debuginfo`
 and `profile.test.split-debuginfo` to `packed`: the default `unpacked` leaves the line tables in
 object files the binary names by path, which a build cache such as mbx remaps and does not
 restore, so backtraces lose their lines. The test profile inherits that build override

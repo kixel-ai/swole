@@ -1785,8 +1785,11 @@ pub(crate) fn test_profile_defaults(dir: &Path, args: &mut Vec<String>) -> Resul
 	// macOS's default `unpacked` leaves the line tables in object files the binary names by path,
 	// which a build cache such as mbx remaps and does not restore, so a backtrace loses its lines;
 	// `packed` gathers them into a `.dSYM` beside the binary, which the symbolizer finds wherever
-	// the test runs.
-	let macos = cfg!(target_os = "macos");
+	// the test runs. A build for another target, such as through `--cross`, keeps its default.
+	let macos = cfg!(target_os = "macos")
+		&& crate::check::targets(args)
+			.iter()
+			.all(|target| target.contains("-apple-darwin"));
 	let split = sets(
 		&["profile", "dev", "split-debuginfo"],
 		"CARGO_PROFILE_DEV_SPLIT_DEBUGINFO",
