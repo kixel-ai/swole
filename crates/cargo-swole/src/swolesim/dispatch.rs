@@ -958,6 +958,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 	let nr = g[reg::RAX];
 	let a = [g[reg::RDI], g[reg::RSI], g[reg::RDX], g[10], g[8], g[9]];
 	let vpid = d.vpid();
+	d.observe.syscall(next);
 	Outcome::Return(match nr as i64 {
 		libc::SYS_mmap => mmap(d, a),
 		libc::SYS_munmap => {

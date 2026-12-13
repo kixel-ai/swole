@@ -563,6 +563,9 @@ checkout symlink. An exact run fails if it cannot verify the file against its id
 Files under `/proc`, `/sys`, and `/dev` stay path-only, as do procfs and sysfs files mounted elsewhere
 and setup's own unnamed files, such as `O_TMPFILE`'s. The report's `files` lists each path as setup
 requested it, so a checkout symlink appears there while its target's digest moves the series.
+SwoleSim also sees the dynamic loader's library search, each `glibc-hwcaps` directory,
+`ld.so.cache`, and search-path candidate it probes, which enters the hash, since the candidate it
+finds is an input, but not `files`, which name what the program itself read, as under the preload.
 A host that has `/dev/sysgenid` where another has none counts in a
 series of its own, while `/proc/cpuinfo`'s clock speeds, which move run to run, move nothing. Left
 out are the checkout and what the build wrote, which name where the build is, and what the launch
