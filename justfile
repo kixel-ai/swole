@@ -26,7 +26,7 @@ clippy:
     # Cargo prints, without failing on them, the warnings of the libraries build.rs compiles.
     cargo clippy --color=never --locked --workspace --all-targets -- -D warnings 2>&1 | awk '{ print > "/dev/stderr" } /^warning: cargo-swole@/ { found = 1 } END { exit found }'
 
-# Run the tests, which count under the dev shell's Valgrind, and the harness's fixture once natively.
+# Run the tests, which count under SwoleSim, and the harness's fixture once natively.
 # Named target kinds, unlike `--all-targets`, honor a target's `test = false`.
 test *args:
     cargo test --locked --workspace --tests --benches --examples {{ args }}

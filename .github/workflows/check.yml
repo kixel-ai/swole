@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   check:
-    # x86_64, where the tests count under Valgrind; hosted, which costs a public repository
+    # x86_64, where the tests count under SwoleSim; hosted, which costs a public repository
     # nothing. Its VM exposes no perf counters, which the perf test accepts, saying so.
     runs-on: ubuntu-24.04
     if: ${{ !inputs.kodecs }}

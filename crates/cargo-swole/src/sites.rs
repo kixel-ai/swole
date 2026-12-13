@@ -1,12 +1,12 @@
-//! Where a benchmark's allocations come from, from the Callgrind profiles sim already reads:
-//! Callgrind names each call into one of glibc's allocating functions by the callers on its stack
-//! (`--separate-callers`), and the site an allocation comes from is the first of them in the
-//! workspace's own crates, else the first outside the allocator, glibc, and Rust's standard
-//! library, whose generic helpers count as the code that called them.
+//! Where a benchmark's allocations come from, from the profile SwoleSim already writes: it names
+//! each call into one of glibc's allocating functions by the callers on its shadow stack, and the
+//! site an allocation comes from is the first of them in the workspace's own crates, else the
+//! first outside the allocator, glibc, and Rust's standard library, whose generic helpers count as
+//! the code that called them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// glibc's allocating functions, each as Callgrind may name it, whose calls count as the
+/// glibc's allocating functions, each as its symbols name it, whose calls count as the
 /// allocation interposer counts them: one each, but for a call one of them makes to another, as
 /// `realloc` of no block makes to `malloc`.
 pub const ENTRIES: [&str; 18] = [
@@ -30,72 +30,27 @@ pub const ENTRIES: [&str; 18] = [
 	"__libc_pvalloc",
 ];
 
-/// How many callers Callgrind names each allocating call by: deeper than any chain of library
+/// How many callers SwoleSim names each allocating call by: deeper than any chain of library
 /// helpers between a benchmark's code and the allocator.
 pub const CALLERS: usize = 40;
-
-const FREE: [&str; 2] = ["free", "__libc_free"];
-
-/// The options that have Callgrind name each allocating call by its callers. They move no count,
-/// only how a function's cost is split among its callers, so the fingerprint leaves them out.
-pub fn options() -> impl Iterator<Item = String> {
-	ENTRIES.iter().map(|entry| {
-		// One more for `realloc`, whose first caller may be `reallocarray`, so a resize to zero
-		// through it still names the 40 callers `reallocarray`'s own stack does.
-		let callers = if realloc(entry) { CALLERS + 1 } else { CALLERS };
-		format!("--separate-callers{callers}={entry}")
-	})
-}
-
-/// Whether an edge from glibc's realloc to free is worth checking as a zero-size resize.
-pub fn resize_free(callee: &str, caller: &str, object: &str) -> bool {
-	FREE.contains(&callee) && realloc(caller) && libc(object)
-}
-
-fn realloc(name: &str) -> bool {
-	matches!(name, "realloc" | "__libc_realloc")
-}
-
-/// The stack of the allocating entry whose direct call to glibc free releases a block to size zero.
-pub fn zero_resize(stack: &[Frame]) -> Option<&[Frame]> {
-	let [free, resize, callers @ ..] = stack else {
-		return None;
-	};
-	if !free.system || !FREE.contains(&free.name.as_str()) || !resize.system || !realloc(&resize.name) {
-		return None;
-	}
-	// glibc's reallocarray passes a checked product to realloc. Attribute the free to
-	// that outer call just as we would attribute a successful reallocation; either way the
-	// stack is as deep as that call's own, since `realloc` names one caller more.
-	let start = if callers
-		.first()
-		.is_some_and(|frame| frame.system && matches!(frame.name.as_str(), "reallocarray" | "__libc_reallocarray"))
-	{
-		2
-	} else {
-		1
-	};
-	Some(&stack[start..])
-}
 
 /// A function on an allocating call's stack.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Frame {
-	/// Its name, as Callgrind demangles it.
+	/// Its name, as SwoleSim demangles it.
 	pub name: String,
-	/// Whether glibc, its dynamic loader, or swole's preload holds it, whose functions allocate
-	/// for their callers or pass a call on, or no object Valgrind can name does, as the stubs that
+	/// Whether glibc or its dynamic loader holds it, whose functions allocate for their callers or
+	/// pass a call on, or no object SwoleSim can name does, as the stubs that
 	/// jump from one library's function to another's.
 	pub system: bool,
 }
 
 impl Frame {
-	/// The function `name` in the object Callgrind calls `object`, its file name.
+	/// The function `name` in the object SwoleSim calls `object`, its file name.
 	pub fn new(name: &str, object: &str) -> Self {
 		let system = libc(object)
 			|| object.starts_with("ld-linux")
 			|| object.starts_with("ld-") && object.ends_with(".so")
-			|| object.starts_with("preload-")
 			|| object == "???";
 		Self {
 			name: name.to_owned(),
@@ -135,29 +90,9 @@ pub fn report(sites: &Sites) -> serde_json::Value {
 		.collect()
 }
 
-/// Whether `name` is one of glibc's allocating functions in `object`, glibc's.
-pub fn entry(name: &str, object: &str) -> bool {
-	ENTRIES.contains(&name) && libc(object)
-}
-
 /// Whether `object` is glibc: `libc.so.6`, or before 2.34, `libc-2.31.so`.
 fn libc(object: &str) -> bool {
 	object.starts_with("libc.so") || object.starts_with("libc-") && object.ends_with(".so")
-}
-
-/// The sites of `stacks`, given the crates the workspace's own code is in, when they add up to
-/// `counted`, the allocation pass's count of the same call, or with no exact count to check them
-/// by, as a sampled call's; else why not, such as a call that failed to allocate, which Callgrind
-/// sees and the allocation pass does not count.
-pub fn checked(stacks: &Stacks, own: &BTreeSet<String>, counted: Option<u64>) -> Result<Sites, String> {
-	let sited: u64 = stacks.values().sum();
-	match counted {
-		Some(counted) if counted != sited => Err(format!(
-			"Callgrind saw {sited} calls into glibc's allocator, but the allocation pass counted {counted} allocations \
-			 of the same call"
-		)),
-		_ => Ok(sites(stacks, own)),
-	}
 }
 
 /// The sites of `stacks`, given the crates the workspace's own code is in, as rustc names them.
@@ -220,7 +155,7 @@ fn standard(crates: &[&str]) -> bool {
 	!crates.is_empty() && crates.iter().all(|name| STANDARD.contains(name))
 }
 
-/// The crates the function `name`, as Callgrind demangles it, belongs to: its path's first, or for
+/// The crates the function `name`, as SwoleSim demangles it, belongs to: its path's first, or for
 /// a method `<Type as Trait>::method`, the type's and the trait's, a type the language defines
 /// counting as `core`'s; none for a function of no crate, as C's.
 fn crates(name: &str) -> Vec<&str> {
@@ -288,41 +223,6 @@ fn crates(name: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	#[test]
-	fn names_a_resize_to_zero_by_its_outer_calls_whole_stack() {
-		let callers = |n: usize| (0..n).map(|i| Frame::new(&format!("a::f{i}"), "bench"));
-		let libc = |name: &str| Frame::new(name, "libc.so.6");
-		let option = |entry: &str| options().find(|option| option.ends_with(&format!("={entry}"))).unwrap();
-		// At the depth limit, `realloc` names every caller of its own call as deep as `malloc` does,
-		// and every caller of `reallocarray`'s beside it.
-		assert_eq!(option("realloc"), format!("--separate-callers{}=realloc", CALLERS + 1));
-		assert_eq!(
-			option("reallocarray"),
-			format!("--separate-callers{CALLERS}=reallocarray")
-		);
-		let direct: Vec<Frame> = [libc("free"), libc("realloc")]
-			.into_iter()
-			.chain(callers(CALLERS + 1))
-			.collect();
-		assert_eq!(zero_resize(&direct).unwrap(), &direct[1..]);
-		let outer: Vec<Frame> = [libc("free"), libc("realloc"), libc("reallocarray")]
-			.into_iter()
-			.chain(callers(CALLERS))
-			.collect();
-		assert_eq!(zero_resize(&outer).unwrap().len(), CALLERS + 1);
-		assert_eq!(zero_resize(&outer).unwrap()[0], libc("reallocarray"));
-	}
-
-	#[test]
-	fn checks_sites_against_the_allocation_pass() {
-		let stacks = Stacks::from([(vec![Frame::new("malloc", "libc.so.6"), Frame::new("a::f", "bench")], 2)]);
-		let own = BTreeSet::new();
-		assert_eq!(checked(&stacks, &own, Some(2)).unwrap().values().sum::<u64>(), 2);
-		assert_eq!(checked(&stacks, &own, None).unwrap().len(), 1);
-		let err = checked(&stacks, &own, Some(1)).unwrap_err();
-		assert!(err.contains("saw 2 calls") && err.contains("counted 1"), "{err}");
-	}
 
 	#[test]
 	fn tells_the_standard_library_from_other_crates() {
@@ -460,14 +360,14 @@ mod tests {
 				"pthread_getattr_np"
 			)
 		);
-		// A shim as the outermost caller Callgrind kept names it.
+		// A shim as the outermost caller SwoleSim kept names it.
 		assert_eq!(
 			site_of(&["malloc", "__rustc::__rust_alloc"]),
 			pair("__rustc::__rust_alloc", "malloc")
 		);
 		// A loader before glibc 2.34 is the system's too.
 		assert!(Frame::new("_dl_allocate_tls", "ld-2.31.so").system);
-		assert!(entry("malloc", "libc-2.31.so") && !entry("malloc", "bench"));
+		assert!(Frame::new("malloc", "libc-2.31.so").system && !Frame::new("malloc", "bench").system);
 		// The same site's stacks add up.
 		let stacks = Stacks::from([
 			(vec![Frame::new("malloc", "libc.so.6"), Frame::new("a::f", "bench")], 2),

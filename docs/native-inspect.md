@@ -1,8 +1,8 @@
 # Native hardware inspection: spike results
 
-`swole inspect` profiles a benchmark under the `sim` Valgrind. Valgrind 3.27 has no AVX-512 and
-models a fixed cache and branch predictor, so it cannot show code that only runs on real
-hardware. On the Zen 5 host, 93% of rind's RSA-2048 signing time is in its AVX-512 IFMA kernel
+At the time of this spike, `swole inspect` profiled a benchmark under the `sim` Valgrind, since
+replaced by SwoleSim. Valgrind 3.27 has no AVX-512 and models a fixed cache and branch
+predictor, so it cannot show code that only runs on real hardware; SwoleSim hides AVX-512 too. On the Zen 5 host, 93% of rind's RSA-2048 signing time is in its AVX-512 IFMA kernel
 (`vg_rsa_private_crt_precomputed_ifma`), and Valgrind can never run that path. A measured spike
 (2026-12-04) asked whether `swole inspect --native` could map precise hardware samples (AMD IBS
 op, Intel PEBS) to source lines and `objdump` instructions well enough to ship.
@@ -202,7 +202,7 @@ second is what `inspect --native` takes.
 - **Add:**
   - roll samples up by line as well as by function;
   - an annotated `objdump` of the hottest functions with sample shares, like `inspect`'s
-    Callgrind view;
+    simulated view;
   - on AMD, `PERF_SAMPLE_RAW` decoding, weighting by tag-to-complete;
   - a label that native instruction shares move with SMT siblings and load.
 - **Fail** when there is no precise PMU, and never fall back to non-precise `cycles`.

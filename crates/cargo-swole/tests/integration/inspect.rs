@@ -1,6 +1,6 @@
-//! `swole inspect` end to end under the Valgrind on PATH: comparing hot code and diagnosing inputs.
+//! `swole inspect` end to end under SwoleSim: comparing hot code and diagnosing inputs.
 
-// Valgrind, and the fingerprint, are x86_64 Linux's here.
+// SwoleSim, and the fingerprint, are x86_64 Linux's here.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::path::Path;
@@ -174,27 +174,19 @@ fn names_the_lines_instructions_and_code_a_change_moved() {
 }
 
 #[test]
-fn swolesim_costs_each_line_and_instruction_as_valgrind_does() {
+fn swolesim_costs_each_line_and_instruction_the_same_each_run() {
 	let dir = scratch("inspect-swolesim");
 	let repo = dir.join("repo");
 	workspace(&repo);
 	std::fs::write(repo.join("benches/loops.rs"), target(true)).unwrap();
-	let inspect = |translated: bool| {
-		let mut command = swole(&dir);
-		command.args(["inspect", "sum"]);
-		if translated {
-			command.env("SWOLE_SIM_BACKEND", "swolesim");
-		} else {
-			command.env_remove("SWOLE_SIM_BACKEND");
-		}
-		let out = command.output().unwrap();
+	let inspect = || {
+		let out = swole(&dir).args(["inspect", "sum"]).output().unwrap();
 		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 		String::from_utf8(out.stdout).unwrap()
 	};
-	let (swolesim, valgrind) = (inspect(true), inspect(false));
+	let (swolesim, again) = (inspect(), inspect());
 	assert!(swolesim.contains("simulated by one run under SwoleSim"), "{swolesim}");
-	// The benchmark's own lines, by instructions, which both simulators count alike; cycles
-	// estimate from cache and branch models that differ.
+	// The benchmark's own lines, by instructions.
 	let lines = |out: &str| -> Vec<(String, String)> {
 		out.lines()
 			.filter(|line| line.starts_with("| benches/loops.rs:"))
@@ -208,7 +200,7 @@ fn swolesim_costs_each_line_and_instruction_as_valgrind_does() {
 			.collect()
 	};
 	assert!(!lines(&swolesim).is_empty(), "{swolesim}");
-	assert_eq!(lines(&swolesim), lines(&valgrind));
+	assert_eq!(lines(&swolesim), lines(&again));
 	// And the function's listing executes each instruction as often.
 	let listing = |out: &str| -> Vec<String> {
 		let body = out.split("loops::sum (").nth(1).unwrap_or_else(|| panic!("{out}"));
@@ -224,80 +216,31 @@ fn swolesim_costs_each_line_and_instruction_as_valgrind_does() {
 			.collect()
 	};
 	assert!(!listing(&swolesim).is_empty(), "{swolesim}");
-	assert_eq!(listing(&swolesim), listing(&valgrind));
+	assert_eq!(listing(&swolesim), listing(&again));
 }
 
 #[test]
-fn diagnoses_input_dependent_profiles_and_refuses_invalid_traces() {
+fn fails_on_a_read_of_the_host_inside_the_measured_call() {
 	let dir = scratch("inspect-inputs");
 	let repo = dir.join("repo");
 	workspace(&repo);
-	std::fs::create_dir(repo.join("benches/support")).unwrap();
 	let source = include_str!("inspect/trace.rs.in");
 	let target = repo.join("benches/loops.rs");
 	std::fs::write(&target, source).unwrap();
-	std::fs::write(
-		repo.join("benches/support/callgrind.rs"),
-		include_str!("common/callgrind.rs"),
-	)
-	.unwrap();
 	commit_base(&repo);
 	std::fs::write(&target, source.replace("INSPECT_VAR", "INSPECT_HEAD_VAR")).unwrap();
-	let inspect = |mode: &str| {
-		swole(&dir)
-			.args(["inspect", "reads"])
-			.env("INSPECT_TRACE", mode)
-			.output()
-			.unwrap()
-	};
-
-	let reads = swole(&dir)
-		.args(["inspect", "reads", "HEAD"])
-		.env("INSPECT_TRACE", "complete")
-		.output()
-		.unwrap();
-	assert!(reads.status.success(), "{}", String::from_utf8_lossy(&reads.stderr));
-	let out = String::from_utf8(reads.stdout).unwrap();
-	let (banner, profile) = out.split_once("\nHottest functions").unwrap();
-	let (base, head) = banner.split_once("Warning (working tree): ").unwrap();
-	assert!(
-		base.contains("Warning (base): these counts are input-dependent"),
-		"{base}"
-	);
-	assert!(head.starts_with("these counts are input-dependent"), "{head}");
-	for (side, variable) in [(base, "INSPECT_VAR"), (head, "INSPECT_HEAD_VAR")] {
+	// SwoleSim fails a count whose measured call reads the host, as `sim` does, naming the read.
+	// Comparing with the base fails on whichever side profiles first.
+	for args in [&["inspect", "reads"][..], &["inspect", "reads", "HEAD"]] {
+		let out = swole(&dir).args(args).output().unwrap();
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success(), "{args:?}: {err}");
 		assert!(
-			side.contains(&format!("read the environment variable {variable}")),
-			"{side}"
+			err.contains("its measured call read the environment variable INSPECT_HEAD_VAR")
+				|| args.len() == 3 && err.contains("its measured call read the environment variable INSPECT_VAR"),
+			"{args:?}: {err}"
 		);
-		assert!(side.contains("on /swole-inspect-fixture"), "{side}");
-		assert!(!side.contains("INSPECT_TRACE"), "{side}");
-	}
-	assert!(!base.contains("INSPECT_HEAD_VAR"), "{base}");
-	assert!(!head.contains("INSPECT_VAR"), "{head}");
-	assert!(profile.contains("Whole executable `.text`:"), "{profile}");
-
-	let no_window = inspect("missing-window");
-	assert!(
-		no_window.status.success(),
-		"{}",
-		String::from_utf8_lossy(&no_window.stderr)
-	);
-	let out = String::from_utf8(no_window.stdout).unwrap();
-	let (banner, _) = out.split_once("\nHottest functions").unwrap();
-	assert!(banner.contains("input-dependent"), "{banner}");
-	assert!(banner.contains("never said which call it measured"), "{banner}");
-
-	for (mode, error) in [
-		("corrupt", "holds a line swole cannot read"),
-		("full", "its trace is partial"),
-		("exit", "left no trace of what it read"),
-	] {
-		let invalid = inspect(mode);
-		let stderr = String::from_utf8_lossy(&invalid.stderr);
-		assert!(!invalid.status.success(), "{mode}: {stderr}");
-		assert!(stderr.contains(error), "{mode}: {stderr}");
-		assert!(invalid.stdout.is_empty(), "{mode} printed a profile");
+		assert!(out.stdout.is_empty(), "{args:?} printed a profile");
 	}
 }
 

@@ -32,11 +32,17 @@ pub struct Observations {
 	pub libraries: BTreeMap<PathBuf, String>,
 	pub libc: Option<String>,
 	pub enumerated: bool,
-	pub metadata: BTreeSet<String>,
+	/// Digests of host state setup saw, each by the path it came from.
+	pub metadata: BTreeSet<(PathBuf, String)>,
 	aliases: Option<PathBuf>,
 	launch: Vec<(Vec<u8>, String)>,
 	environ: std::ops::Range<u64>,
 	interpreter: std::ops::Range<u64>,
+	/// The code whose syscalls are the dynamic loader's library search: glibc's interpreter, but
+	/// none under musl, whose interpreter is libc itself and so makes the program's own calls.
+	search: std::ops::Range<u64>,
+	/// Whether the dynamic loader made the syscall in flight.
+	loader: bool,
 	/// The running guest thread's lookup in flight.
 	pub lookup: Option<Lookup>,
 	lines: Vec<String>,
@@ -84,6 +90,12 @@ impl Observations {
 			launch,
 			environ: loaded.environ.clone(),
 			interpreter: loaded.interpreter.clone(),
+			search: match &loaded.interpreter_path {
+				Some(path) if !path.rsplit('/').next().unwrap_or(path).starts_with("ld-musl-") => {
+					loaded.interpreter.clone()
+				}
+				_ => 0..0,
+			},
 			aliases,
 			..Self::default()
 		};
@@ -105,7 +117,11 @@ impl Observations {
 		} else if dir == libc::AT_FDCWD {
 			std::env::current_dir().expect("cannot resolve the guest working directory")
 		} else {
-			fd_path(dir)
+			// As swole's preload does, a descriptor whose target names no path, such as a pipe's
+			// `pipe:[<inode>]`, is `?`.
+			Some(fd_path(dir))
+				.filter(|path| path.is_absolute())
+				.unwrap_or_else(|| PathBuf::from("?"))
 		};
 		if name.as_os_str().is_empty() {
 			return base;
@@ -329,11 +345,22 @@ impl Observations {
 		}
 	}
 
+	/// Notes where the syscall about to be observed was made. The dynamic loader's library search
+	/// is tagged `loader`: an input like setup's, which the runner keeps out of the reported `files`.
+	pub fn syscall(&mut self, pc: u64) {
+		self.loader = self.search.contains(&pc);
+	}
+
+	fn phase(&self) -> &'static str {
+		if self.loader { "loader" } else { "setup" }
+	}
+
 	/// Records the result and rejects a host input taken during a measured call.
 	pub fn file(&mut self, measured: bool, call: &str, result: i64, flags: i32, path: &Path, detail: &[u8]) {
 		assert!(!measured, "its measured call called {call} on {}", path.display());
 		self.record(format!(
-			"setup {call} {} {flags} {} {}",
+			"{} {call} {} {flags} {} {}",
+			self.phase(),
 			(-result).max(0),
 			field(path.as_os_str().as_bytes()),
 			field(detail)
@@ -356,41 +383,52 @@ impl Observations {
 		let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(result as i32) });
 		let stamp = match file.metadata() {
 			Ok(_) if pseudo(&resolved) => "pseudo".to_owned(),
+			// Setup's own unnamed file, or a fixture unlinked since the open found it.
+			Ok(meta) if meta.is_file() && std::os::unix::fs::MetadataExt::nlink(&meta) == 0 => "unlinked".to_owned(),
 			Ok(meta) if meta.is_file() => crate::inputs::stamp(&meta),
 			Ok(_) => "path".to_owned(),
 			Err(_) => "unknown".to_owned(),
 		};
 		self.record(format!(
-			"setup {call} 0 {flags} {}  {} {stamp}",
+			"{} {call} 0 {flags} {}  {} {stamp}",
+			self.phase(),
 			field(path.as_os_str().as_bytes()),
 			field(resolved.as_os_str().as_bytes()),
 		));
 	}
 
-	/// The dynamic loader uses stat for file identity and lookup. Other callers can
-	/// inspect every field, including volatile timestamps, so setup's view enters the series.
-	pub fn stat_value(&mut self, pc: u64, extended: bool, output: u64) {
+	/// The dynamic loader uses stat for file identity and lookup. Of what other callers see,
+	/// only the file's type, permissions and a regular file's size enter the series: its device,
+	/// inode, owner, link count and timestamps move with each checkout and run, as a directory's
+	/// size does with its entries, which `getdents64` observes instead, and a pipe's with what
+	/// its writer wrote so far.
+	pub fn stat_value(&mut self, pc: u64, path: &Path, extended: bool, output: u64) {
 		if self.interpreter.contains(&pc) {
 			return;
 		}
-		let mut hash = blake3::Hasher::new();
-		let ptr = output as *const u8;
-		// SAFETY: the kernel succeeded. For stat, skip the padding and reserved words.
-		// The statx ABI zeroes its full 256-byte output before filling the fields.
-		unsafe {
+		// SAFETY: the kernel succeeded, so `output` holds the call's whole structure.
+		let (mask, mode, size) = unsafe {
 			if extended {
-				hash.update(std::slice::from_raw_parts(ptr, 256));
+				let stat = (output as *const libc::statx).read_unaligned();
+				let mask = stat.stx_mask & (libc::STATX_TYPE | libc::STATX_MODE | libc::STATX_SIZE);
+				(mask, u32::from(stat.stx_mode), stat.stx_size)
 			} else {
-				hash.update(std::slice::from_raw_parts(ptr, 36));
-				hash.update(std::slice::from_raw_parts(ptr.add(40), 80));
+				let stat = (output as *const libc::stat).read_unaligned();
+				(0, stat.st_mode, stat.st_size as u64)
 			}
-		}
-		self.metadata(hash.finalize());
+		};
+		let size = if mode & libc::S_IFMT == libc::S_IFREG { size } else { 0 };
+		let mut hash = blake3::Hasher::new();
+		hash.update(&mask.to_le_bytes());
+		hash.update(&mode.to_le_bytes());
+		hash.update(&size.to_le_bytes());
+		self.metadata(path, hash.finalize());
 	}
 
-	/// Host state setup saw that no path names, which enters the series by its digest.
-	pub fn metadata(&mut self, digest: blake3::Hash) {
-		self.metadata.insert(digest.to_hex().to_string());
+	/// Host state setup saw at `path`, which enters the series by its digest unless the run or
+	/// its checkout owns the path.
+	pub fn metadata(&mut self, path: &Path, digest: blake3::Hash) {
+		self.metadata.insert((path.to_owned(), digest.to_hex().to_string()));
 	}
 
 	pub fn output(&self) -> String {
