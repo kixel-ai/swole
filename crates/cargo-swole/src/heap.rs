@@ -1,7 +1,8 @@
-//! Each benchmark's heap allocations, counted in a pass of its own: one call, after its setup,
-//! under swole's allocation interposer, which only this pass loads, so its hooks' instructions
-//! stay out of every other measure. A call beside which another thread ran is sampled: the pass
-//! repeats, and each measure is the median of its repeats, with their least and most.
+//! Each benchmark's heap allocations. `bench` counts them in a pass of its own: one call, after its
+//! setup, under swole's allocation interposer, which only this pass loads, so its hooks'
+//! instructions stay out of every other measure. A call beside which another thread ran is
+//! sampled: the pass repeats, and each measure is the median of its repeats, with their least and
+//! most. `sim` counts them in its one SwoleSim pass, through the translator's libc hooks.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -9,7 +10,7 @@ use std::process::Stdio;
 use serde_json::{Map, Value};
 
 use crate::cargo::HARNESS_HEAP;
-use crate::{Job, Measure, SAMPLES, inputs, perf};
+use crate::{Job, Measure, SAMPLES, perf};
 
 /// What a harness target prints before what the interposer counted, and the benchmark's name.
 const ALLOCS: &str = "swole allocs ";
@@ -69,131 +70,59 @@ pub enum Allocs {
 	Bypassed,
 }
 
-impl Allocs {
-	/// Whether other threads ran beside the call or its setup, so its counts are samples.
-	pub fn sampled(&self) -> bool {
-		matches!(self, Self::Counted { measures, .. } if measures.iter().any(|measure| measure.spread.is_some()))
-	}
+/// The interposer for `bench`'s pass, or `None` where swole has none to load: Windows and aarch64 Linux.
+pub fn library() -> Result<Option<PathBuf>, String> {
+	let built = cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")) || cfg!(target_os = "macos");
+	built.then(crate::preload::heap).transpose()
 }
 
-/// The interposer for a pass beside a count, with its randomness and clock when `shimmed`, or
-/// beside a time, without them; `None` where swole has none to load: macOS has only a time's,
-/// which build.rs builds, and Windows none.
-pub fn library(shimmed: bool) -> Result<Option<PathBuf>, String> {
-	let built = cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))
-		|| cfg!(target_os = "macos") && !shimmed;
-	built.then(|| crate::preload::heap(shimmed)).transpose()
-}
-
-/// How an allocation pass launches, as the pass beside it does.
+/// How an allocation pass launches: native and unpadded, as `bench`'s timing does, every run from
+/// one copy of the executable made as the pass starts, so a build that relinks it in its shared
+/// target directory mid-pass, as another `cargo` of that directory can, neither fails an exec
+/// inside the linker's rename-to-close window with `ETXTBSY` nor swaps the binary a later run
+/// measures.
 #[derive(Clone, Copy)]
 pub struct Pass<'a> {
 	/// The interposer, from [`library`].
 	pub library: &'a Path,
-	/// Whether it launches as `sim`'s count or as `bench`'s timing does.
-	pub mode: Mode,
 	/// The CPUs the pass beside it runs on, if pinned, so a benchmark that sizes its work by the
 	/// CPUs it may use allocates for the same work.
 	pub cpus: Option<&'a [usize]>,
 }
 
-/// How an allocation pass launches its benchmark.
-#[derive(Clone, Copy)]
-pub enum Mode {
-	/// As `sim`'s count does: a padded Valgrind guest of its own [`crate::Launch`], tracing the
-	/// benchmark's inputs.
-	Guest,
-	/// As `bench`'s timing does: native and unpadded, every run from one copy of the executable
-	/// made as the pass starts, so a build that relinks it in its shared target directory mid-pass,
-	/// as another `cargo` of that directory can, neither fails an exec inside the linker's
-	/// rename-to-close window with `ETXTBSY` nor swaps the binary a later run measures.
-	Native,
-}
-
-/// What an allocation pass measured and observed.
-pub struct Measurement {
-	/// The allocation counts, if the allocator reaches the interposer.
-	pub allocs: Allocs,
-	/// The allocation pass's inputs when it ran shimmed.
-	pub trace: Option<inputs::Trace>,
-	/// Why an exact allocation count cannot be trusted, reported with the counting pass's errors.
-	pub input_error: Option<String>,
-}
-
-/// Counts `job`'s benchmark's allocations and traces its inputs when shimmed, with each run's
-/// output under `dir`. Each run must declare the same `throughput` as the process that timed or
-/// counted the benchmark, since the allocations are divided by what that one declared.
+/// Counts `job`'s benchmark's allocations, with each run's output under `dir`. Each run must
+/// declare the same `throughput` as the process that timed the benchmark, since the allocations
+/// are divided by what that one declared.
 pub fn measure(
 	job: &Job,
 	pass: Pass,
 	throughput: Option<crate::metrics::Throughput>,
 	dir: &Path,
-) -> Result<Measurement, String> {
+) -> Result<Allocs, String> {
 	let name = job.expect.as_deref().expect("a harness job names its benchmark");
-	let staged = match pass.mode {
-		Mode::Guest => None,
-		Mode::Native => Some(Staged::new(job, &dir.join("exe"))?),
-	};
+	let staged = Staged::new(job, &dir.join("exe"))?;
 	let mut runs = Vec::new();
-	let mut trace: Option<inputs::Trace> = None;
-	let mut input_error = None;
 	for run in 1..=SAMPLES {
 		let dir = dir.join(format!("heap-{run}"));
-		let (record, read) = once(job, pass, staged.as_ref(), throughput, &dir, name)?;
-		if let Some(read) = read {
-			match &mut trace {
-				Some(trace) => trace.extend(&read),
-				None => trace = Some(read),
-			}
-		}
-		let (counted, threaded) = match record {
+		let (counted, threaded) = match once(job, pass, &staged, throughput, &dir, name)? {
 			Record::Counted(counted, threaded) => (counted, threaded),
 			Record::Bypassed => {
 				eprintln!(
 					"swole: {name}'s global allocator never reaches swole's allocation interposer, as one that maps \
 					 memory of its own or a static malloc does, so it has no allocation counts"
 				);
-				return Ok(Measurement {
-					allocs: Allocs::Bypassed,
-					trace,
-					input_error: None,
-				});
+				return Ok(Allocs::Bypassed);
 			}
 		};
 		runs.push(counted);
 		// A call alone repeats exactly; one beside another thread is sampled.
 		if !threaded && run == 1 {
-			input_error = trace.as_ref().and_then(|trace| exact_input_error(trace, name, &dir));
 			break;
 		}
 	}
-	Ok(Measurement {
-		allocs: Allocs::Counted {
-			measures: measures(&runs),
-		},
-		trace,
-		input_error,
+	Ok(Allocs::Counted {
+		measures: measures(&runs),
 	})
-}
-
-/// Why a shimmed pass that counted once cannot report its counts as exact.
-fn exact_input_error(trace: &inputs::Trace, name: &str, dir: &Path) -> Option<String> {
-	if !trace.window {
-		return Some(format!(
-			"{name}: its allocation pass never said which call it measured. Its output is in {}",
-			dir.display()
-		));
-	}
-	if trace.measured.is_empty() {
-		return None;
-	}
-	let reads: Vec<&str> = trace.measured.iter().map(String::as_str).collect();
-	Some(format!(
-		"{name}: its allocation pass's measured call {}, so its exact counts would not repeat. \
-		 Move each read into setup. Its output is in {}",
-		reads.join(", and "),
-		dir.display()
-	))
 }
 
 /// What a harness target said of a benchmark's allocations.
@@ -205,68 +134,22 @@ enum Record {
 	Bypassed,
 }
 
-/// One run of the pass, launching `staged` when native.
+/// One run of the pass, launching `staged`.
 fn once(
 	job: &Job,
 	pass: Pass,
-	staged: Option<&Staged>,
+	staged: &Staged,
 	throughput: Option<crate::metrics::Throughput>,
 	dir: &Path,
 	name: &str,
-) -> Result<(Record, Option<inputs::Trace>), String> {
+) -> Result<Record, String> {
 	std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
 	let file = |name: &str| {
 		std::fs::File::create(dir.join(name)).map_err(|e| format!("cannot create {}: {e}", dir.join(name).display()))
 	};
-	let guest = staged.is_none();
-	let mut command = match staged {
-		Some(staged) => staged.command(job),
-		None => job.command(),
-	};
+	let mut command = staged.command(job);
 	command.env(HARNESS_HEAP, "1");
-	if guest {
-		crate::resolve_valgrind_lib(&mut command)?;
-		crate::mask_rdrand(&mut command, &job.label)?;
-		command.env(crate::ONE_CPU, "1");
-		command.env(inputs::DIR, dir);
-	} else {
-		command.env_remove(inputs::DIR);
-	}
-	let launch = guest
-		.then(|| {
-			let patches = crate::patches(job, &mut command)?;
-			crate::Launch::new(&command, &job.owned, &patches)
-		})
-		.transpose()
-		.map_err(|err| format!("{}: {err}", job.label))?;
-	let command = match &launch {
-		Some(launch) => launch.command(&command),
-		None => command,
-	};
-	// From the benchmark's own command, since a Valgrind guest launches it with this environment.
-	let env = crate::environment(&command, pass.library, &job.label, guest)?;
-	let mut command = if guest {
-		// Nulgrind gives this pass the same guest CPU as Callgrind without profiling it
-		// or replacing the allocator whose calls the interposer measures.
-		let mut nulgrind = std::process::Command::new(crate::valgrind_path()?);
-		nulgrind
-			.args([
-				"--tool=none",
-				"--command-line-only=yes",
-				"--enable-debuginfod=no",
-				"--trace-children=yes",
-				"--quiet",
-			])
-			.arg(command.get_program())
-			.args(command.get_args());
-		if let Some(cwd) = command.get_current_dir() {
-			nulgrind.current_dir(cwd);
-		}
-		nulgrind
-	} else {
-		command
-	};
-	// Pin the process we spawn, which may be the Valgrind launcher.
+	let env = crate::environment(&command, pass.library);
 	if let Some(cpus) = pass.cpus {
 		perf::pin_command(&mut command, cpus);
 	}
@@ -278,7 +161,6 @@ fn once(
 		.stderr(file("stderr")?)
 		.spawn()
 		.map_err(|e| format!("cannot run {}: {e}", job.label))?;
-	let pid = child.id().to_string();
 	let status = child.wait().map_err(|e| format!("cannot run {}: {e}", job.label))?;
 	if !status.success() {
 		return Err(format!(
@@ -299,17 +181,10 @@ fn once(
 	}
 	let record =
 		parse(&stdout, name).map_err(|err| format!("{}: {err}; its output is in {}", job.label, dir.display()))?;
-	let record = match record {
+	Ok(match record {
 		Record::Counted(counted, _) => Record::Counted(counted, perf::threads(&stdout).contains(name)),
 		Record::Bypassed => Record::Bypassed,
-	};
-	let mut trace = guest
-		.then(|| inputs::Trace::read(dir, &[&pid], &job.label))
-		.transpose()?;
-	if let Some(trace) = &mut trace {
-		trace.linked_library_path(launch.as_ref().and_then(crate::Launch::library_path_read).as_ref());
-	}
-	Ok((record, trace))
+	})
 }
 
 /// A native pass's copy of its job's executable, named as the original is, which a profile names
@@ -486,11 +361,24 @@ pub fn label(measures: &[Measure], side: &mut Map<String, Value>) {
 	}
 }
 
-/// The label of allocation counts taken beside a measure of `fingerprint`, with the interposer's
-/// hash after it, since how the interposer counts can move them as the mode's environment does
-/// its own: the shimmed one's beside a count, else the one beside a time.
-pub fn fingerprint(fingerprint: &str, shimmed: bool) -> String {
-	format!("{fingerprint}+{}", crate::preload::heap_hash(shimmed))
+/// What counts `sim`'s allocations, SwoleSim's libc allocator hooks, which a `sim` allocation
+/// series names beside its fingerprint: change it whenever how they count changes, so counts from
+/// before and after never share a series, whatever else changes in `bench`'s interposer.
+pub const SIM_HOOKS: &str = "SwoleSim libc allocator hooks, from process start v1";
+
+/// The label of allocation counts taken beside a measure of `fingerprint` in `mode`, with what
+/// counted them after it, since how they count can move them as the mode's environment does its
+/// own: SwoleSim's hooks beside a count, else the interposer beside a time.
+pub fn fingerprint(fingerprint: &str, mode: crate::Mode) -> String {
+	let hooks = match mode {
+		crate::Mode::Sim => {
+			let mut hash = crate::fingerprint::Fnv::default();
+			hash.write(SIM_HOOKS);
+			format!("{:012x}", hash.0 >> 16)
+		}
+		crate::Mode::Bench => crate::preload::heap_hash(),
+	};
+	format!("{fingerprint}+{hooks}")
 }
 
 /// The allocation measures among a benchmark's `measures`, each by the name `metrics.json` gives
@@ -513,10 +401,9 @@ mod tests {
 	#[test]
 	fn allocation_pass_rejects_failed_launch_exit_and_throughput() {
 		let dir = crate::work(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
-		let library = library(false).unwrap().unwrap();
+		let library = library().unwrap().unwrap();
 		let pass = Pass {
 			library: &library,
-			mode: Mode::Native,
 			cpus: None,
 		};
 		let record = "echo 'swole allocs bypassed fixture'";
@@ -553,7 +440,7 @@ mod tests {
 		use std::os::unix::fs::PermissionsExt;
 
 		let dir = crate::work(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
-		let library = library(false).unwrap().unwrap();
+		let library = library().unwrap().unwrap();
 		let script = |path: &Path, body: &str| {
 			std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
 			std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -578,12 +465,11 @@ mod tests {
 		script(&relinked, "exit 3");
 		let pass = Pass {
 			library: &library,
-			mode: Mode::Native,
 			cpus: None,
 		};
 		let job = crate::tests::harness_job(std::process::Command::new(&original));
 		let measured = measure(&job, pass, None, &dir.join("pass")).unwrap();
-		assert!(measured.allocs.sampled());
+		assert!(matches!(measured, Allocs::Counted { measures } if measures.iter().any(|m| m.spread.is_some())));
 		assert!(!relinked.exists());
 		assert_eq!(std::fs::read_to_string(&original).unwrap(), "#!/bin/sh\nexit 3\n");
 		// The copy is gone with the pass.
@@ -648,7 +534,6 @@ mod tests {
 			[3.0, 96.0, 64.0, -8.0, 512.0]
 		);
 		assert!(exact.iter().all(|m| m.spread.is_none()));
-		assert!(!Allocs::Counted { measures: exact }.sampled());
 		let sampled = measures(&[run([5, 10, 8], -4, 1), run([3, 30, 4], 16, 3), run([4, 20, 6], 2, 2)]);
 		assert_eq!(sampled[0].value, 4.0);
 		assert_eq!(sampled[0].spread, Some((3.0, 5.0)));
@@ -658,7 +543,6 @@ mod tests {
 		assert_eq!(sampled[3].spread, Some((-4.0, 16.0)));
 		assert_eq!(sampled[4].value, 2.0);
 		assert_eq!(sampled[4].spread, Some((1.0, 3.0)));
-		assert!(Allocs::Counted { measures: sampled }.sampled());
 	}
 
 	#[test]

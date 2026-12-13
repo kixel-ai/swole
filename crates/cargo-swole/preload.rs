@@ -1,7 +1,7 @@
-//! The library swole preloads into every process a counted job runs, so a benchmark's
-//! instruction count repeats: randomness comes from a fixed-seed stream, and time from a clock
-//! that starts at the same instant in every process and advances only as the process reads it,
-//! 1 µs a read, and as its timed waits expire, by their timeout.
+//! The libraries swole preloads. Built with `--cfg test_shim`, the one `swole test` inserts into a
+//! test, so it repeats: randomness comes from a fixed-seed stream, and time from a clock that
+//! starts at the same instant in every process and advances only as the process reads it, 1 µs a
+//! read, and as its timed waits expire, by their timeout.
 //!
 //! A real wait still takes real time: a deadline the process computed on this clock is moved
 //! onto the host's before the kernel sees it, so a timed wait blocks as long as it asked to.
@@ -13,8 +13,9 @@
 //! six fixed ones.
 
 #![no_std]
-// Built with `--cfg threads`, it counts the threads the process starts and nothing else, for a
-// process whose clock and randomness must stay the host's.
+// Built with `--cfg threads`, the one `bench` inserts counts the threads the process starts and,
+// with `--cfg heap`, its allocations, and nothing else: a timed process's clock and randomness
+// stay the host's.
 #![cfg_attr(threads, allow(dead_code, reason = "only the thread count is live"))]
 
 use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
@@ -38,14 +39,6 @@ const TAI: u64 = REALTIME + 37 * NS;
 /// The stream's seed; any constant does, but it must not be a constant stream, which hangs
 /// code that draws until two values differ, such as QUIC's connection IDs.
 const SEED: u64 = 0x7275_7374_3262_656e;
-
-/// What a process logs to Valgrind once this library loads, which swole requires of every
-/// process that measured a benchmark.
-#[cfg(not(test_shim))]
-const MARKER: &[u8] = b"swole preload: deterministic randomness and clock\n\0";
-
-#[cfg(sim)]
-mod mapped_libc;
 
 const CLOCK_REALTIME: c_int = 0;
 const CLOCK_MONOTONIC: c_int = 1;
@@ -142,13 +135,6 @@ unsafe extern "C" {
 	fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 	fn dlvsym(handle: *mut c_void, symbol: *const c_char, version: *const c_char) -> *mut c_void;
 	fn __errno_location() -> *mut c_int;
-	#[cfg(not(test_shim))]
-	fn __register_atfork(
-		prepare: Option<extern "C" fn()>,
-		parent: Option<extern "C" fn()>,
-		child: Option<extern "C" fn()>,
-		dso: *mut c_void,
-	) -> c_int;
 }
 
 #[panic_handler]
@@ -213,107 +199,9 @@ fn errno() -> c_int {
 	unsafe { *__errno_location() }
 }
 
-/// Logs `line`, NUL-terminated and without a `%`, to Valgrind's log through a client request, a
-/// no-op on the CPU.
-#[cfg(not(test_shim))]
-fn log(line: &[u8]) {
-	// VG_USERREQ__PRINTF_VALIST_BY_REF: the format holds no conversion, so the va_list it is
-	// handed is never read.
-	let va_list = [0u64; 3];
-	let args: [u64; 6] = [0x1403, line.as_ptr() as u64, va_list.as_ptr() as u64, 0, 0, 0];
-	// SAFETY: the rotations sum to 128, leaving rdi as it was, and `xchg rbx, rbx` changes
-	// nothing; under Valgrind, the request reads `args` and writes rdx.
-	unsafe {
-		core::arch::asm!(
-			"rol rdi, 3", "rol rdi, 13", "rol rdi, 61", "rol rdi, 51", "xchg rbx, rbx",
-			in("rax") args.as_ptr(),
-			inout("rdx") 0u64 => _,
-			options(nostack),
-		);
-	}
-}
-
-/// Logs [`MARKER`].
-#[cfg(not(test_shim))]
-extern "C" fn loaded() {
-	log(MARKER);
-	#[cfg(sim)]
-	loader::record();
-}
-
-#[cfg(sim)]
-mod loader {
-	use core::cell::UnsafeCell;
-	use core::ffi::CStr;
-
-	struct Line {
-		buf: [u8; 8192],
-		len: usize,
-	}
-
-	impl Line {
-		fn write(&mut self, bytes: &[u8]) -> bool {
-			bytes.iter().copied().all(|byte| {
-				// The Valgrind client request treats this line as a printf format.
-				(byte != b'%' || self.push(byte)) && self.push(byte)
-			})
-		}
-
-		fn push(&mut self, byte: u8) -> bool {
-			let Some(slot) = self.buf.get_mut(self.len) else {
-				return false;
-			};
-			*slot = byte;
-			self.len += 1;
-			true
-		}
-	}
-
-	struct Loader(UnsafeCell<Line>);
-	// SAFETY: the constructor writes once before installing the fork handler.
-	unsafe impl Sync for Loader {}
-	static LOADER: Loader = Loader(UnsafeCell::new(Line { buf: [0; 8192], len: 0 }));
-
-	pub fn init(paths: &CStr) {
-		let core = paths
-			.to_bytes()
-			.split(|byte| matches!(byte, b':' | b' '))
-			.next()
-			.unwrap_or_default();
-		// Valgrind prepends this path to the guest's LD_PRELOAD. Keep the spelling
-		// that occupies the guest stack, including any symlinks.
-		let Some(dir) = core.strip_suffix(b"/vgpreload_core-amd64-linux.so") else {
-			return;
-		};
-		if !dir.starts_with(b"/") || dir.iter().any(|byte| matches!(byte, b'\n' | b'\r')) {
-			return;
-		}
-		// SAFETY: only the constructor writes this before any fork can read it.
-		let line = unsafe { &mut *LOADER.0.get() };
-		if !(line.write(b"swole loader: ")
-			&& super::mapped_libc::read(&mut |part| line.write(part)).is_ok()
-			&& line.push(b'\t')
-			&& line.write(dir)
-			&& line.write(b"\n\0"))
-		{
-			line.len = 0;
-		}
-	}
-
-	pub fn record() {
-		// SAFETY: immutable after initialization, including in a forked child.
-		let line = unsafe { &*LOADER.0.get() };
-		if let Some(record) = line.buf.get(..line.len).filter(|record| !record.is_empty()) {
-			super::log(record);
-		}
-	}
-}
-
-/// Logs why the process cannot go on under this library, to Valgrind's log and to its standard
-/// error, which a native pass has alone, then aborts it, so the job fails rather than count what
-/// would not repeat.
+/// Writes why the process cannot go on under this library to its standard error, then aborts it,
+/// so the job fails rather than measure what would not repeat.
 fn refuse(line: &[u8]) -> ! {
-	log(line);
 	let text = line.strip_suffix(b"\0").unwrap_or(line);
 	// SAFETY: the bytes are as long as they say.
 	unsafe { write(2, text.as_ptr().cast(), text.len()) };
@@ -321,34 +209,12 @@ fn refuse(line: &[u8]) -> ! {
 	unsafe { abort() }
 }
 
-/// Logs [`MARKER`] now and in every child a `fork` makes without an `exec`, which Valgrind logs
-/// apart but which runs no constructor of its own.
+/// Finds the thread entry points before the process starts a thread, whose lookup would
+/// otherwise allocate inside it.
 #[cfg(not(test_shim))]
 extern "C" fn init() {
-	#[cfg(sim)]
-	{
-		let getenv = real!(fn getenv: unsafe extern "C" fn(*const c_char) -> *mut c_char);
-		// SAFETY: the name is a C string and any result is readable during this constructor.
-		let paths = unsafe { getenv(c"LD_PRELOAD".as_ptr()) };
-		if !paths.is_null() {
-			loader::init(unsafe { core::ffi::CStr::from_ptr(paths) });
-		}
-	}
-	loaded();
 	create();
 	let _ = thrd_create_real();
-	// SAFETY: glibc's own registration, which pthread_atfork wraps; this library is never
-	// unloaded, so it names no DSO.
-	unsafe { __register_atfork(None, None, Some(loaded), core::ptr::null_mut()) };
-	#[cfg(not(threads))]
-	{
-		#[cfg(target_arch = "x86_64")]
-		emulate::init();
-		trace::init();
-		trace::prime();
-		// SAFETY: as above.
-		unsafe { __register_atfork(None, None, Some(trace::forked), core::ptr::null_mut()) };
-	}
 }
 
 #[used]
@@ -358,8 +224,6 @@ static INIT: extern "C" fn() = init;
 
 #[cfg(test_shim)]
 mod test_shim;
-#[cfg(test_shim)]
-use test_shim::log;
 
 // Randomness: word n of the stream is SplitMix64's nth output from SEED, so threads drawing at
 // once each take words of their own.
@@ -372,8 +236,6 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 ///
 /// `buf` holds `len` writable bytes.
 unsafe fn fill(buf: *mut u8, len: usize) {
-	#[cfg(not(any(threads, test_shim)))]
-	trace::native_input(b"randomness");
 	let words = len.div_ceil(8) as u64;
 	let first = DRAWN.fetch_add(words, Relaxed);
 	for i in 0..words {
@@ -439,8 +301,6 @@ fn base(clock: c_int) -> Option<u64> {
 
 /// Reads the clock that starts at `base`, moving it forward a tick.
 fn read(base: u64) -> u64 {
-	#[cfg(not(any(threads, test_shim)))]
-	trace::native_input(b"clock");
 	#[cfg(test_shim)]
 	let tick = test_shim::tick();
 	#[cfg(not(test_shim))]
@@ -1055,14 +915,6 @@ pub unsafe extern "C" fn thrd_create(
 	}
 	made
 }
-
-// What the process reads of its host, for every library that pins its clock and randomness.
-#[cfg(not(any(threads, test_shim)))]
-mod trace;
-
-// The clock and randomness instructions swole patches out of an executable it runs under Valgrind.
-#[cfg(all(target_arch = "x86_64", not(any(threads, test_shim))))]
-mod emulate;
 
 // Heap allocations: built with `--cfg heap`, the library also counts the allocations the process
 // makes while the harness's meter has it count, for swole's allocation pass alone, so no other

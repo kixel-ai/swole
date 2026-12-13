@@ -1,8 +1,7 @@
 //! Benchmarks whose setup reads the CPU's clock and randomness through its own instructions,
-//! which `sim` patches out and answers with fixed values, and whose spins follow what it read, so
-//! a host value would move their counts; the setup also raises a `SIGILL` of its own, which its
-//! own handler must still get, through glibc's `sigaction`, so they build on x86_64 Linux alone.
-//! One spins only when it sees the RDRAND mask `sim` sets.
+//! which `sim` answers with pinned values, and whose spins follow what it read, so a host value
+//! would move their counts; the setup also raises a `SIGILL` of its own, which its own handler
+//! must still get, through glibc's `sigaction`, so they build on x86_64 Linux alone.
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod read {
@@ -124,13 +123,11 @@ mod read {
 	}
 }
 
-/// How many times a case spins: what the reads returned, as a number under a thousand.
+/// How many times a case spins: what the reads returned, as a number under a thousand. It reads
+/// `rdrand` and `rdseed` without checking CPUID, which `sim`'s hides while it still answers them,
+/// so natively it needs a CPU that has both.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn drawn(case: u64) -> u64 {
-	assert!(
-		std::arch::is_x86_feature_detected!("rdrand") && std::arch::is_x86_feature_detected!("rdseed"),
-		"this fixture needs a CPU with rdrand and rdseed"
-	);
 	read::raise();
 	let (first, second) = (read::rdtsc(), read::rdtscp());
 	assert!(second > first, "the time-stamp counter went back");
@@ -142,16 +139,6 @@ fn drawn(case: u64) -> u64 {
 #[swole::bench(args = [1, 2, 3, 4], setup = drawn)]
 fn spun(n: &u64) -> u64 {
 	(0..*n).map(std::hint::black_box).sum()
-}
-
-/// One spin when the process sees the OpenSSL-family RDRAND mask sim sets, none otherwise.
-fn masked() -> u64 {
-	u64::from(std::env::var_os("OPENSSL_ia32cap").is_some_and(|value| value == "~0x4000000000000000"))
-}
-
-#[swole::bench(setup = masked)]
-fn mask(n: &u64) -> u64 {
-	(0..*n * 1000).map(std::hint::black_box).sum()
 }
 
 fn main() {

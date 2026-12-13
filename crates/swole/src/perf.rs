@@ -99,21 +99,6 @@ pub fn preloaded() -> Result<(), String> {
 	Ok(())
 }
 
-/// Tells swole's preload whether a measured call runs, so it marks the environment and filesystem
-/// reads it sees meanwhile as the call's; without the preload, or with the one that only counts
-/// threads, there is none to tell.
-pub fn measuring(on: bool) {
-	static MEASURING: std::sync::OnceLock<Option<extern "C" fn(bool)>> = std::sync::OnceLock::new();
-	let measuring = *MEASURING.get_or_init(|| {
-		// SAFETY: the preload defines the symbol as a function of this signature.
-		crate::heap::find(c"swole_measuring")
-			.map(|symbol| unsafe { std::mem::transmute::<*mut std::ffi::c_void, extern "C" fn(bool)>(symbol) })
-	});
-	if let Some(measuring) = measuring {
-		measuring(on);
-	}
-}
-
 /// How many threads the process has now.
 pub fn threads() -> Result<usize, String> {
 	let tasks = std::fs::read_dir("/proc/self/task").map_err(|e| format!("cannot list /proc/self/task: {e}"))?;

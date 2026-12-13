@@ -2,7 +2,7 @@
 
 ## Goal
 
-`swole` (`kixel-ai/swole`) is a configless Rust benchmark tool (`swole` harness + `cargo-swole` CLI) whose single compiled binary serves two core roles: `swole sim` for deterministic cross-host merge gating with simulated cycles and per-function attribution (replacing CodSpeed, moving onto [SwoleSim](/quest/m1/swole-sim/README.md) for 5-29x faster counting), and `swole bench` for paired hardware validation with basic hardware counters, alongside `swole inspect` (Callgrind and `--native` PEBS/IBS line/assembly attribution), published on crates.io.
+`swole` (`kixel-ai/swole`) is a configless Rust benchmark tool (`swole` harness + `cargo-swole` CLI) whose single compiled binary serves two core roles: `swole sim` for deterministic cross-host merge gating with simulated cycles and per-function attribution (replacing CodSpeed, counted under SwoleSim, swole's own x86_64 translator), and `swole bench` for paired hardware validation with basic hardware counters, alongside `swole inspect` (SwoleSim and `--native` PEBS/IBS line/assembly attribution), published on crates.io.
 
 Non-goals: per-benchmark configuration knobs; delaying `moq`'s and `rind`'s CodSpeed removal; chasing cross-host bit-exactness in `bench` (`sim` alone owns cross-host exact repeatability); full randomized stack/env layout across paired samples (Mytkowicz/Stabilizer); a macOS `kpc` privileged helper; Windows ETW counters or DLL heap injection; privileged `tracefs` off-CPU/syscall tracing or whole-socket uncore/RAPL energy; or keeping `swole quick` as a separate third mode.
 

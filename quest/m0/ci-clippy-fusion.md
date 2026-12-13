@@ -4,7 +4,7 @@
 
 Fuse `--config 'build.rustc-workspace-wrapper="clippy-driver"'` and `--config 'build.warnings="deny"'` into `justfile`'s host `just test` / `just doc` / `just ci` path and into `.github/workflows/check.yml`'s `macos` and `windows` jobs, eliminating the redundant separate host `cargo clippy` compilation pass while keeping `build.rs` preload warning enforcement, the cross-target `x86_64-pc-windows-msvc` clippy check, and child `swole test` integration fixtures intact.
 
-Non-goals: moving Valgrind-spawning integration tests out of default `just ci` into a nightly lane (rejected in favor of keeping unconditional pre-merge `sim` repeatability until [SwoleSim](/quest/m1/swole-sim/README.md) deletes Valgrind); dropping `cargo-config2` (owned by [drop-cargo-config2](/quest/m1/drop-cargo-config2.md)).
+Non-goals: moving `sim`-counting integration tests out of default `just ci` into a nightly lane (rejected in favor of keeping unconditional pre-merge `sim` repeatability); dropping `cargo-config2` (owned by [drop-cargo-config2](/quest/m1/drop-cargo-config2.md)).
 
 ## Plan
 

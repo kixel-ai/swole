@@ -835,9 +835,9 @@ fn names_cpu_or_features(flags: &[String]) -> bool {
 
 /// What `rustc` makes of host-given `flags` that a count can depend on but the flags' text does
 /// not say: the target features it enables, which Cargo reports as it probed them, and, for
-/// `-C target-cpu=native`, the CPU it names. Both are read from the real CPU, which Valgrind's CPUID
+/// `-C target-cpu=native`, the CPU it names. Both are read from the real CPU, which SwoleSim's CPUID
 /// (the fingerprint's `cpu`) only partly presents (no AVX-512, for one); `rustc` runs outside
-/// Valgrind, as the build does. With several targets, an entry says whose it is.
+/// SwoleSim, as the build does. With several targets, an entry says whose it is.
 fn resolved(
 	probed: &[Probed],
 	flags: &[String],
@@ -913,37 +913,30 @@ impl Discovered {
 }
 
 impl Discovered {
-	/// Lists each harness target again under the Valgrind `sim` counts under, whose CPU lacks
-	/// features the host's has, so a benchmark whose args check one lists differently. `sim`
-	/// counts what Valgrind lists; this returns the benchmarks only the host lists, which it skips.
-	pub(crate) fn under_valgrind(&mut self) -> Result<BTreeSet<String>, String> {
-		let preload = crate::preload::sim()?;
-		self.relist("Valgrind", |native, label| {
-			crate::under_valgrind(native, label, &preload)?
-				.output()
-				.map_err(|e| format!("cannot run benchmark target {label} under Valgrind: {e}"))
-		})
-	}
-
-	/// Uses the names each harness target lists on the selected guest CPU.
+	#[cfg_attr(
+		not(all(target_os = "linux", target_arch = "x86_64")),
+		allow(dead_code, reason = "only SwoleSim relists")
+	)]
+	/// Lists each harness target again with `run`, under SwoleSim, whose CPU lacks features the
+	/// host's has, so a benchmark whose args check one lists differently. `sim` counts what SwoleSim
+	/// lists; this returns the benchmarks only the host lists, which it skips.
 	pub(crate) fn relist(
 		&mut self,
-		backend: &str,
 		run: impl Fn(&Command, &str) -> Result<std::process::Output, String> + Sync,
 	) -> Result<BTreeSet<String>, String> {
 		let listed = &self.listed;
 		let relist = |listed: &Listed| -> Result<Vec<String>, String> {
 			let native = list_command(&listed.target, &listed.launch);
 			let out = run(&native, &listed.target.name)?;
-			match listed_output(&listed.target, out, &format!(" under {backend}"))? {
+			match listed_output(&listed.target, out, " under SwoleSim")? {
 				Some(names) => Ok(names),
 				None => Err(format!(
-					"benchmark target {} lists through swole's harness natively, and not under {backend}",
+					"benchmark target {} lists through swole's harness natively, and not under SwoleSim",
 					listed.target.name
 				)),
 			}
 		};
-		// As many at once as counts run, each Valgrind loading a whole target's debug info.
+		// As many at once as counts run.
 		let workers = std::thread::available_parallelism()
 			.map_or(1, usize::from)
 			.min(listed.len());
@@ -1046,7 +1039,7 @@ pub(crate) fn discover(dir: &Path, how: &Build) -> Result<Discovered, String> {
 			continue;
 		};
 		if names.is_empty() {
-			// It is kept, and may list some under `sim`'s Valgrind, as one whose benchmarks need
+			// It is kept, and may list some under `sim`'s SwoleSim, as one whose benchmarks need
 			// a CPU feature the host lacks and a fallback has.
 			eprintln!("swole: benchmark target {} lists no benchmarks", target.name);
 		}

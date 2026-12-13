@@ -2,7 +2,7 @@
 
 ## Goal
 
-The maintainer has tried `swole inspect --native` on real hardware and promoted it, now that it profiles benchmarks Valgrind cannot run (AVX-512, IFMA, SHA-NI) at the source-line and annotated `objdump` instruction level on Intel PEBS and AMD IBS, as [docs/reference.md](/docs/reference.md#inspect) documents.
+The maintainer has tried `swole inspect --native` on real hardware and promoted it, now that it profiles benchmarks SwoleSim cannot run (AVX-512) at the source-line and annotated `objdump` instruction level on Intel PEBS and AMD IBS, as [docs/reference.md](/docs/reference.md#inspect) documents.
 
 ## Plan
 

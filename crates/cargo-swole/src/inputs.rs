@@ -1,5 +1,5 @@
 //! What a counted benchmark read of its host: the environment variables its process looked up
-//! and the paths it read, as swole's preload traced them (trace.rs), and the variables its build
+//! and the paths it read, as SwoleSim traced them, and the variables its build
 //! read, as Cargo reported the units it compiled. The variables, and each path the host owns, as
 //! its call, errno, link target, and any regular setup file's digest, enter the benchmark's environment
 //! hash, which its series carry beside the host's fingerprint, so a benchmark that reads another
@@ -13,9 +13,6 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::Value;
 
 use crate::fingerprint::Fnv;
-
-/// The variable naming the directory the preload writes each process's trace to.
-pub const DIR: &str = "SWOLE_INPUTS";
 
 /// What one benchmark's processes read.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -65,7 +62,7 @@ pub(crate) struct Opened {
 /// Each external file's digest a run has verified, by resolved path and open-time identity.
 pub type Digests = BTreeMap<(PathBuf, String), String>;
 
-/// A file's open-time identity, as swole's preload writes it; only Linux produces these.
+/// A file's open-time identity, as SwoleSim writes it; only Linux produces these.
 #[cfg(unix)]
 pub(crate) fn stamp(meta: &std::fs::Metadata) -> String {
 	use std::os::unix::fs::MetadataExt;
@@ -130,7 +127,7 @@ impl Opened {
 	/// Only `sim` records opens, which needs Linux.
 	#[cfg(not(unix))]
 	fn digest(&self, _: &mut Digests) -> Result<String, String> {
-		Err("swole sim needs Linux with Valgrind Callgrind".to_owned())
+		Err(crate::SIM_HOST.to_owned())
 	}
 
 	/// The file's digest, streamed once a run for each identity, checked against the open each time.
@@ -147,7 +144,7 @@ impl Opened {
 				}
 				"unknown" => {
 					return Err(std::io::Error::other(
-						"swole's preload could not identify the file setup opened",
+						"SwoleSim could not identify the file setup opened",
 					));
 				}
 				_ => {}
@@ -204,7 +201,7 @@ pub(crate) fn hash_contents(file: &mut std::fs::File) -> std::io::Result<String>
 		.to_string())
 }
 
-/// How the preload hashes a variable's value in a trace: 64-bit FNV-1a, as 16 hex digits.
+/// How SwoleSim hashes a variable's value in a trace: 64-bit FNV-1a, as 16 hex digits.
 pub(crate) fn traced_hash(value: &[u8]) -> String {
 	let hash = value.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
 		(hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
@@ -222,8 +219,8 @@ pub(crate) struct LibraryPathRead {
 
 /// Whether a variable is one swole's harness, its launch, or Cargo's sets for the process or its
 /// build, describing the run or the checkout rather than the host: `CARGO_MANIFEST_DIR` and
-/// `OUT_DIR` name where the checkout is, which no series may, and `LD_PRELOAD` names swole's own
-/// library, whose hash the fingerprint already holds.
+/// `OUT_DIR` name where the checkout is, which no series may, and `LD_PRELOAD` names libraries
+/// whose digests the series already holds as code a process maps.
 pub(crate) fn launched(name: &str) -> bool {
 	["SWOLE_", "CARGO_"].iter().any(|prefix| name.starts_with(prefix)) || name == "OUT_DIR" || name == "LD_PRELOAD"
 }
@@ -437,7 +434,7 @@ fn path_text(path: &Path) -> String {
 	out
 }
 
-/// A path the preload wrote as raw bytes.
+/// A path SwoleSim wrote as raw bytes.
 #[cfg(unix)]
 fn os_path(bytes: Vec<u8>) -> Result<PathBuf, String> {
 	use std::os::unix::ffi::OsStringExt;
@@ -447,7 +444,7 @@ fn os_path(bytes: Vec<u8>) -> Result<PathBuf, String> {
 /// Only `sim` traces opens, which needs Linux.
 #[cfg(not(unix))]
 fn os_path(_: Vec<u8>) -> Result<PathBuf, String> {
-	Err("swole sim needs Linux with Valgrind Callgrind".to_owned())
+	Err(crate::SIM_HOST.to_owned())
 }
 
 fn unescape(field: &str) -> Result<Vec<u8>, String> {
@@ -485,7 +482,7 @@ impl Trace {
 				}
 				"full" => {
 					return Err(
-						"it read more distinct variables and paths than swole's preload records, so its trace is partial"
+						"it read more distinct variables and paths than SwoleSim records, so its trace is partial"
 							.to_owned(),
 					);
 				}
@@ -564,7 +561,7 @@ impl Trace {
 				let quota = subject.starts_with("/sys/fs/cgroup/")
 					&& ((matches!(call, "open" | "openat") || fd_stat) && subject.ends_with("/cpu.max")
 						|| matches!(call, "stat" | "statx") && subject.ends_with("/cgroup.controllers"));
-				// The preload appends a quota probe's or a setup descriptor stat's callers in place of
+				// SwoleSim appends a quota probe's or a setup descriptor stat's callers in place of
 				// the detail, or after a statx's mask; neither names an input.
 				if (quota || fd_stat) && !statx {
 					detail = None;
@@ -598,8 +595,6 @@ impl Trace {
 		Ok(())
 	}
 
-	/// What the processes of a job whose output is in `dir` read, each process's trace an
-	/// `inputs.<pid>` file, requiring one from each process of `pids`, which measured.
 	/// Labels a read of the loader's search path a `sim` launch set, which names links in a
 	/// directory of the launch's own, by `read`'s series hash, so each run's directory never
 	/// splits a series while the entries the caller gave still do. A read of any other value
@@ -614,49 +609,6 @@ impl Trace {
 				values.insert(Some(read.series.clone()));
 			}
 		}
-	}
-
-	pub fn read(dir: &Path, pids: &[&str], label: &str) -> Result<Self, String> {
-		let mut trace = Self::default();
-		let mut found = BTreeSet::new();
-		let mut windowed = BTreeSet::new();
-		let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-		for entry in entries {
-			let path = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?.path();
-			let Some(pid) = path
-				.file_name()
-				.and_then(|name| name.to_str())
-				.and_then(|name| name.strip_prefix("inputs."))
-			else {
-				continue;
-			};
-			let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-			let mut one = Self::default();
-			one.parse(&text)
-				.map_err(|err| format!("{label}: process {pid}: {err}; its output is in {}", dir.display()))?;
-			if one.window {
-				windowed.insert(pid.to_owned());
-			}
-			// Only a process that measured supplies the values its count started from.
-			let first = std::mem::take(&mut one.first);
-			if pids.contains(&pid) {
-				for (name, values) in first {
-					trace.first.entry(name).or_default().extend(values);
-				}
-			}
-			trace.extend(&one);
-			found.insert(pid.to_owned());
-		}
-		// Only the processes that measured say so, not another the job ran beside them.
-		trace.window = !pids.is_empty() && pids.iter().all(|pid| windowed.contains(*pid));
-		if let Some(pid) = pids.iter().find(|pid| !found.contains(**pid)) {
-			return Err(format!(
-				"{label} measured a benchmark in process {pid}, which left no trace of what it read: it exited \
-				 without running its library destructors, as `_exit` or a crash does; its output is in {}",
-				dir.display()
-			));
-		}
-		Ok(trace)
 	}
 
 	/// Adds what `other`, another count of the same benchmark, read.
@@ -702,7 +654,7 @@ impl Trace {
 			.iter()
 			.chain(&self.loader)
 			.filter_map(|line| {
-				// A line the preload wrote parses; one that does not is the host's.
+				// A line SwoleSim wrote parses; one that does not is the host's.
 				let Some(entry) = Entry::parse(line) else {
 					return Some(line.clone());
 				};
@@ -740,7 +692,13 @@ impl Trace {
 				Some(host)
 			})
 			.collect();
-		for (path, hash) in &self.libraries {
+		// An object the checkout or its build holds, such as a `--program`'s own executable or a
+		// workspace `cdylib`, is code the count already follows, so a rebuild keeps its series.
+		for (path, hash) in self
+			.libraries
+			.iter()
+			.filter(|(path, _)| roots.alias_root(path).is_none())
+		{
 			let name = path.file_name().unwrap_or(path.as_os_str());
 			host.insert(format!("library {} digest={hash}", name.to_string_lossy()));
 		}
@@ -1725,30 +1683,6 @@ mod tests {
 	}
 
 	#[test]
-	fn takes_the_window_only_from_the_processes_that_measured() {
-		let exe = std::env::current_exe().unwrap();
-		let dir = exe.with_file_name(format!("swole-window-{}", std::process::id()));
-		let _ = std::fs::remove_dir_all(&dir);
-		std::fs::create_dir_all(&dir).unwrap();
-		std::fs::write(dir.join("inputs.1"), "window\nend\n").unwrap();
-		std::fs::write(dir.join("inputs.2"), "end\n").unwrap();
-		assert!(Trace::read(&dir, &["1"], "a").unwrap().window);
-		assert!(!Trace::read(&dir, &["2"], "a").unwrap().window);
-		assert!(!Trace::read(&dir, &["1", "2"], "a").unwrap().window);
-		// The value a measuring process started from, not a helper's.
-		std::fs::write(
-			dir.join("inputs.1"),
-			"setup getenv 1 0 L 0000000000000001\nsetup getenv 1 0 L 0000000000000002\nwindow\nend\n",
-		)
-		.unwrap();
-		std::fs::write(dir.join("inputs.2"), "setup getenv 1 0 L 0000000000000002\nend\n").unwrap();
-		let trace = Trace::read(&dir, &["1"], "a").unwrap();
-		assert_eq!(trace.first["L"], BTreeSet::from([Some("0000000000000001".to_owned())]));
-		assert_eq!(trace.env["L"].len(), 2);
-		std::fs::remove_dir_all(&dir).unwrap();
-	}
-
-	#[test]
 	fn makes_paths_relative_under_a_root_with_spaces() {
 		let mut trace = Trace::default();
 		trace
@@ -1850,10 +1784,28 @@ mod tests {
 		);
 	}
 
+	#[test]
+	fn hashes_only_the_code_objects_the_checkout_and_its_build_do_not_hold() {
+		let trace = Trace {
+			libraries: BTreeMap::from([
+				(PathBuf::from("/usr/lib/libc.so.6"), "c".to_owned()),
+				(PathBuf::from("/checkout/target/probe"), "p".to_owned()),
+				(PathBuf::from("/build/release/libplugin.so"), "b".to_owned()),
+			]),
+			..Default::default()
+		};
+		let owned = BTreeMap::from([(PathBuf::from("/build"), "build".to_owned())]);
+		let roots = Roots::new(&owned, Path::new("/checkout"), [std::env::temp_dir()]);
+		assert_eq!(
+			trace.host(&roots, true, &mut Digests::new()).unwrap(),
+			BTreeSet::from(["library libc.so.6 digest=c".to_owned()])
+		);
+	}
+
 	#[cfg(unix)]
 	#[test]
 	fn fails_an_exact_count_on_an_unresolved_open_even_under_the_checkout() {
-		// The preload could not resolve the descriptor, as for a path of PATH_MAX or more, so a
+		// SwoleSim could not resolve the descriptor, as for a path of PATH_MAX or more, so a
 		// checkout link may still have reached an outside file.
 		let mut trace = Trace::default();
 		trace

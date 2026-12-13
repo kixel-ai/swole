@@ -383,6 +383,8 @@ impl Observations {
 		let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(result as i32) });
 		let stamp = match file.metadata() {
 			Ok(_) if pseudo(&resolved) => "pseudo".to_owned(),
+			// Setup's own unnamed file, or a fixture unlinked since the open found it.
+			Ok(meta) if meta.is_file() && std::os::unix::fs::MetadataExt::nlink(&meta) == 0 => "unlinked".to_owned(),
 			Ok(meta) if meta.is_file() => crate::inputs::stamp(&meta),
 			Ok(_) => "path".to_owned(),
 			Err(_) => "unknown".to_owned(),

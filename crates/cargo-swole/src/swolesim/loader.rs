@@ -191,8 +191,8 @@ pub fn load(exe: &str, argv: &[CString], envp: &[CString], aux: Auxv, mem: &mut 
 	.unwrap();
 	mem.insert(lo, STACK_TOP, libc::PROT_READ | libc::PROT_WRITE, None);
 
-	// Strings go at the top; the pointer block starts at a fixed address 1 MiB below, as
-	// swole's padded launch arranges for Valgrind, so every stack address is invariant.
+	// Strings go at the top; the pointer block starts at a fixed address 1 MiB below, so every
+	// stack address is invariant however long the arguments and environment are.
 	let mut top = STACK_TOP;
 	let random = {
 		top -= 16;

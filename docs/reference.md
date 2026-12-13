@@ -7,7 +7,7 @@ writes the measures as Kixel Quest's `metrics.json`, or compares a base commit w
 tree:
 
 - `swole sim`, what gates a merge, counts its instructions and [simulates](#simulated-cycles) its caches and
-  branches under stock Valgrind, one Valgrind process a job, in
+  branches under SwoleSim, swole's own x86_64 Linux binary translator, one SwoleSim process a job, in
   parallel across the host's cores, the same on any x86_64 Linux host that shares its
   [fingerprint](#fingerprints): hosted CI, a self-hosted runner, or an agent's own, with no
   third-party service in the loop.
@@ -16,8 +16,8 @@ tree:
   used and the basic perf counters the host's [capabilities](#capabilities) allow (only on x86_64 Linux).
 
 Each mode also counts each harness benchmark's [heap allocations](#allocations), with no
-privilege, in a pass of its own, where swole has an allocation interposer (not on Windows or
-aarch64 Linux).
+privilege: `sim` in the same SwoleSim pass as its counts, and `bench` in a pass of its own, where
+swole has an allocation interposer (not on Windows or aarch64 Linux).
 
 Benchmarks are plain `#[bench]` functions written with [its harness](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md).
 
@@ -41,8 +41,8 @@ harness speaking another protocol, which only changes when their contract breaks
 names the side to upgrade. Between releases the protocol may change without a raise, so a Git or
 Nix build of a revision pairs with the harness at that same revision. An exact `swole = "=<version>"`
 requirement is no longer needed: a caret requirement lets `cargo update -p swole` and Dependabot
-move the harness. Outside Nix, put Valgrind 3.20 or later on `PATH`
-for `sim` and `inspect` (but not `inspect --native`), and `objdump` for `inspect`.
+move the harness. `sim` and `inspect` (but not `inspect --native`) run on x86_64 Linux alone, where
+SwoleSim runs, and need nothing else installed; outside Nix, put `objdump` on `PATH` for `inspect`.
 
 Run `swole --help` for the installed runner's full command and option list; every subcommand
 also takes `--help` or `-h`.
@@ -283,7 +283,7 @@ listing prints (`swole protocol <n>`), speaks swole's own, and the harness refus
 other, which passes its protocol in `SWOLE_PROTOCOL`: either fails before measuring anything,
 naming both protocols and which side to upgrade. The protocol is an integer raised only when the
 environment and stdout contract between the two breaks, so releases that keep it pair freely. Then each benchmark runs alone in
-its own Valgrind process, through the harness's `SWOLE_BENCH`. A target that lists no benchmark
+its own SwoleSim process, through the harness's `SWOLE_BENCH`. A target that lists no benchmark
 through the harness, such as one whose `#[bench]`es are all compiled out on the host or have empty
 args, a plain `main`, or one written with Criterion, adds none, and swole names it on stderr; a run
 left with no benchmark at all fails.
@@ -294,59 +294,65 @@ same way. Those records live in a directory only the user can read, removed once
 runner a config or the environment sets, for any target, fails the run before anything
 builds, as does, once built, an `[env]` that sets `GLIBC_TUNABLES`, which the fingerprint
 reads from the environment, and an argument for the targets after Cargo's own `--`, which
-the harness does not take: `--benchmarks` chooses benchmarks. Every count, like the
-fingerprint, runs the Valgrind on swole's own `PATH`, whatever `PATH` a target gets.
+the harness does not take: `--benchmarks` chooses benchmarks.
 
 Elsewhere, `sim` counts the programs `--program` names, each a shell command whose program brackets its
 benchmarks itself, with swole's harness or Callgrind's client requests, after `--build`'s
-command builds them. Each program is one Valgrind process, which
-follows each `exec`, so a command may go through a shell or `just`.
+command builds them. Each program runs under SwoleSim, which follows every thread, `fork`, and
+`execve` its processes make, so a command may go through a shell or `just`.
 [`just ffi count`](https://github.com/kixel-ai/rust2/blob/main/ffi/justfile) counts rust2's [binding benchmark](https://github.com/kixel-ai/rust2/blob/main/bench/ffi/README.md)
 this way.
 
-Each benchmark is the Callgrind dump its hooks name after it, between `ZERO_STATS` and
-`START_INSTRUMENTATION` before it and `STOP_INSTRUMENTATION` and `DUMP_STATS_AT` after it,
-with Valgrind's `--instr-atstart=no`, so nothing outside a benchmark counts. Its count is the
-dump's `totals` in `Ir`, instructions executed, on every thread, beside its
-[simulated cycles](#simulated-cycles). The run fails on a dump with
-an unknown trigger, a benchmark without `totals` or with zero instructions, two benchmarks of
-one name, a job that fails, and a name `--benchmarks` lists that no benchmark has, so a
+Each benchmark is what SwoleSim counts between the Callgrind client requests its hooks make,
+which SwoleSim serves: `ZERO_STATS` and `START_INSTRUMENTATION` before it, and
+`STOP_INSTRUMENTATION` and `DUMP_STATS_AT`, naming it, after it. SwoleSim instruments nothing
+outside them, so nothing outside a benchmark counts. Its count is `Ir`, the instructions
+executed, on every guest thread, beside its [simulated cycles](#simulated-cycles). The run fails
+on a benchmark with zero instructions, two benchmarks of one name, a job that measured a
+benchmark other than the one it names, a job that fails, and a name `--benchmarks` lists that no benchmark has, so a
 bisect step never reads a suspect it could not count as clean. With `--allow-missing`, `sim`
 instead names each such name on stderr, and in the job summary under GitHub Actions, counts
 the rest, and fails only when none is there: a bisect step at a commit before a suspect was
 added, or after a rename, keeps its other suspects' counts, and Kixel Quest reads one
-`metrics.json` lacks as unmeasured. rust2's [Valgrind workflow](https://github.com/kixel-ai/rust2/blob/main/.github/workflows/valgrind.yml)
+`metrics.json` lacks as unmeasured. rust2's [`sim` workflow](https://github.com/kixel-ai/rust2/blob/main/.github/workflows/valgrind.yml)
 passes it with the benchmarks a bisect dispatches it with. A compare fails on such a
 name only when neither side has it, since a change may add or remove a benchmark. A program's benchmarks all
 run even when `--benchmarks` names only some; a Cargo benchmark runs only when named.
 
-A harness benchmark beside which the process had another thread, one there when its call
-started or ended, or one its call started, which the [preload](#randomness-and-the-clock) sees
-even when it is gone by the call's end, counts what that thread ran meanwhile, which the
-scheduler decides. So `sim` counts each such benchmark's job five times in all, and records the
+SwoleSim runs a process's guest threads one at a time, and which runs next depends on host
+timing. So a benchmark beside which another guest thread ran while it counted, which SwoleSim
+sees even when the thread is gone by the call's end, counts what that thread ran meanwhile, which
+the host decides, and is labeled `threaded`. `sim` counts each such benchmark's job five times in all, and records the
 median of the five, with their least and most beside it, marked sampled (`~`): for every measure, its instructions,
 cache misses, branch mispredicts, and estimated cycles alike, in the tables and as `lower` and
 `upper` in `--report`, and for the instructions and estimated cycles, as `lower_value` and
-`upper_value` in `metrics.json`. So does every benchmark whose threads swole cannot see: those of
-a `--program`, whose harness runs every benchmark in one process.
-A harness benchmark that ran alone counts once: under the preload's
-randomness and clock it repeats exactly, but for an input the host decides, such as the order a
+`upper_value` in `metrics.json`.
+A benchmark that ran alone counts once: under SwoleSim's [pinned inputs](#randomness-and-the-clock)
+it repeats exactly, but for an input the host decides, such as the order a
 directory lists its entries in, which no repeat on one host would show.
 
-Each job's Valgrind log sits under `target/swole/jobs-*`, beside its profiles and output. Each
-run takes a directory of its own there, so runs in one tree never read each other's profiles, and removes it when it
+SwoleSim fails a job loudly rather than count what it cannot run faithfully: a system call it
+does not handle (`unsupported syscall N`), a file a measured call opens for writing, a kernel file
+other than `/dev/null` opened for writing (`unsupported writable guest open`) or read (`unpinned
+guest read`), memory both
+writable and executable, and an instruction it cannot trace, such as an AVX-512 masked access.
+
+Each job's output sits under `target/swole/jobs-*`, beside the report each of its processes'
+images writes. Each
+run takes a directory of its own there, so runs in one tree never read each other's reports, and removes it when it
 succeeds; a failed run keeps it and names it.
 
 ## Simulated cycles
 
 An instruction count misses what costs a real core most: data laid out so it misses the cache,
-and branches it cannot predict. So every count also runs Callgrind's cache and branch simulation
-(`--cache-sim=yes --branch-sim=yes`), with its caches sized outright rather than from the host's
-CPUID: a 32 KiB, 8-way first level for instructions
-(`--I1=32768,8,64`) and one for data (`--D1=32768,8,64`), and an 8 MiB, 16-way last level
-(`--LL=8388608,16,64`), each of 64-byte lines. Valgrind runs with `--command-line-only=yes`, so a
-`.valgrindrc` or `VALGRIND_OPTS`, which could turn on its hardware prefetch model, never changes a
-count behind the fingerprint's back. Each benchmark reports Callgrind's every event:
+and branches it cannot predict. So every count also simulates caches, as Cachegrind's model
+does, sized outright rather than from the host's: a 32 KiB, 8-way first level for instructions
+(I1) and one for data (D1), and an 8 MiB, 16-way last level (LL), each of 64-byte lines replaced
+least recently used first; and branches, with a gshare predictor for conditional ones and a
+512-entry branch target buffer for indirect ones. The guest's CPUID
+cache leaves describe these caches, so code that sizes its work by the cache follows the
+simulation rather than the host. Each benchmark reports every event Callgrind defines, by
+Callgrind's names:
 
 | event | measure |
 |---|---|
@@ -369,23 +375,16 @@ The weights are KCachegrind's classic cycle estimate's, plus a mispredict's typi
 says where to look rather than what a host will time: `bench` times. But the simulation is
 deterministic, so a benchmark that runs alone repeats its every event exactly, as it does its
 instructions, and two layouts or branch patterns that run the same instructions part clearly.
-Simulating takes Callgrind two to three times as long as counting alone: 2.2 times, 5.5 s to 12.3 s,
-on a debug build's loop of 20 million loads and stores.
 
-Callgrind is the simulator today. A QEMU TCG plugin and a DynamoRIO client do not beat it by
-enough, and both would count at addresses the host kernel picks, so their misses would stop
-repeating across hosts. A prototype built-in x86_64 translator counted moq's, rind's, and swole's
-benchmarks 5 to 14 times faster, basic heap totals included in the same pass, and the 8 it
-compared repeated exactly across runs and across two hosts presented the same CPUID and libc. Its
-production successor, SwoleSim, runs guest threads one at a time, as Valgrind does, so it resamples
-a threaded benchmark and labels it `threaded`; it delivers signals and follows every process a
-`--program` starts. It attributes costs to callers, source lines, and allocation sites. [docs/sim-backends.md](https://github.com/kixel-ai/swole/blob/main/docs/sim-backends.md)
-records the numbers.
+SwoleSim places every guest mapping itself, so its misses repeat across hosts, where a QEMU TCG
+plugin or a DynamoRIO client would count at addresses the host kernel picks.
+[docs/sim-backends.md](https://github.com/kixel-ai/swole/blob/main/docs/sim-backends.md) records
+the spikes that chose it over Callgrind and those two.
 
 ### Hot functions
 
 A `sim` run without `<base>` also prints each benchmark's three hottest functions by self
-estimated cycles, from the Callgrind profiles it already reads (the first run's, marked when the
+estimated cycles, from the profile SwoleSim already writes (the first run's, marked when the
 benchmark counts more than once), each with its share of the benchmark's estimated cycles and the
 direct caller whose calls cost most, so a suite triages without a `swole inspect` of each
 benchmark. A suite of more than 10 benchmarks prints each one's hottest alone, a line each, and
@@ -395,72 +394,49 @@ first: each one's `function` and `object`, its `share`, its `self` count of ever
 to three `callers`, the costliest first, each with how many `calls` it made and their `inclusive`
 instructions and estimated cycles, what the callee and all it called in turn ran, leaving out a
 recursive call of a function already running further up the stack, which the outer call counts. A caller is the
-direct one Callgrind records, such as Rust's allocation shim for `malloc`: the [sites](#sites)
+direct one SwoleSim's shadow call stack records, such as Rust's allocation shim for `malloc`: the [sites](#sites)
 name where allocations come from in the workspace's own code. Reading them moves no count and no
 fingerprint.
 
 ## Randomness and the clock
 
 A count follows everything before it in the process, down to the allocator's state, so a seed
-or a clock read that differs from run to run moves it. So every process a job runs preloads a
-library, [preload.rs](https://github.com/kixel-ai/swole/blob/main/crates/cargo-swole/preload.rs), built with swole and kept under
-`~/.cache/swole` (or `$XDG_CACHE_HOME`), which replaces glibc's:
+or a clock read that differs from run to run moves it. So SwoleSim answers each such input
+itself, in every process it runs, with no preload and no change to the executable:
 
-- randomness (`getrandom`, `getentropy`, and `syscall(SYS_getrandom)`) with one fixed-seed
-  stream, the same in every process, so std's `HashMap` seeds and the `getrandom` crate's
-  bytes repeat;
-- every clock (`clock_gettime`, `gettimeofday`, `time`) with one that starts at the same
-  instant in every process, a day of uptime and 2026-01-01 on the wall, and advances 1 µs a
-  read;
-- `pthread_create` with one that also counts the threads the process started, which the
-  harness reads around each call;
-- and timed waits (`epoll_wait`, `poll`, `nanosleep`, `clock_nanosleep`, a timed condition
-  variable, futex, semaphore, mutex or rwlock lock, thread join, or message queue call) with
-  ones that still wait as long as they ask, on the host's clock, and move this clock by what
-  they waited when they expire. A timer armed at an absolute time (`timerfd_settime` or
-  `timer_settime` with its `ABSTIME` flag) aborts the process, naming the call in its Valgrind
-  log, since the kernel would read the deadline on the host's clock.
+- randomness: the `getrandom` system call, `rdrand`, and `rdseed` draw from one fixed-seed
+  stream, and the auxiliary vector's `AT_RANDOM` bytes are fixed, so std's `HashMap` seeds and
+  the `getrandom` crate's bytes repeat;
+- the clock: `clock_gettime`, `gettimeofday`, and `time` read one guest clock, whichever clock
+  they name, that starts at the same instant in every run and advances 1 µs a read, and a sleep
+  (`nanosleep` or `clock_nanosleep`) moves it by what it asked without waiting, while the
+  process's other threads take their turn; the guest has no vDSO, so every clock read reaches
+  SwoleSim;
+- `rdtsc` and `rdtscp` read a counter that steps 1 to 4,096 ticks a read, from a fixed seed, so
+  the health tests of a jitter entropy source, such as aws-lc's, pass;
+- the process: `getpid` in the process swole starts returns the same id every run;
+- the CPU: the guest's `CPUID` hides RDRAND and RDSEED, so OpenSSL, BoringSSL, and aws-lc, which
+  mix `rdrand` into each draw where the CPU has it, draw from `getrandom` instead, and it
+  [hides more](#cpu-features-swolesim-hides) besides.
 
-Each process logs that it loaded the library to its Valgrind log, and a process that measured
-a benchmark without it fails the run: a static executable never loads it, nor does one whose
-environment drops `LD_PRELOAD`. A process that reaches the kernel without glibc, as Go's
-runtime does, reads the host's randomness and clock for what it does so. Load still decides
-whether a real timeout or I/O comes first, so a benchmark that races them can still move.
-
-Code can also read the CPU's own clock and randomness, with `rdtsc`, `rdtscp`, `rdrand`, and
-`rdseed`, which Valgrind runs on the host, as aws-lc's entropy sources do in a setup that builds
-a TLS config. So before `sim` runs a harness benchmark under Valgrind, it finds each of those
-instructions in the executable, decoding each function from its symbol or unwind entry, and
-runs a copy, never the one Cargo built, with `ud2` over each. The preload answers the `SIGILL`
-each raises as setup reads it, from a counter that steps 1 to 4096 ticks a read and a fixed-seed
-stream, and hands every other `SIGILL` to the process's own handler. One that a measured call
-reaches fails the run, naming the instruction and its address, since the handler's own
-instructions would enter the count. OpenSSL, BoringSSL, and aws-lc mix `rdrand` into each draw
-of randomness, inside a measured call too, so every process Valgrind runs gets
-`OPENSSL_ia32cap=~0x4000000000000000`, which hides RDRAND from them alone, and they draw from
-the preload's `getrandom` instead; a target that sets `OPENSSL_ia32cap` itself fails the run.
-
-A library the executable loads runs as installed, so one that holds any of those instructions
-fails the run before any benchmark of its side runs, but for two kinds of `rdtsc` that move no count:
-anywhere in the dynamic loader the executable names, whose startup timer only
-`LD_DEBUG=statistics` prints, and in glibc's
-`libc.so.6` inside `pthread_mutex_lock` or `pthread_mutex_cond_lock`, which read it only to back
-off a lock another thread holds, or, in a stripped libc that names only what it exports, outside
-every exported function. Their `rdtscp`, `rdrand`, and `rdseed` fail it as any other library's
-do. A `--program`, which says nothing of which call it measures, runs as built: its counts are
-sampled (`~`) already, never exact.
+These hold whether setup or a measured call reads them, so a measured call may read the clock or
+draw randomness. Host timing still decides which guest thread runs next, so a benchmark another
+thread ran beside can still move, as [What it counts](#what-it-counts) says.
 
 ## Paths and the environment
 
 The same binary counts differently when its process starts with a longer path or a larger
 environment, since both sit on the initial stack and in the heap, and move the addresses, and
-so the copy loop glibc picks, after them. So every job's arguments and environment are padded
-to 1 MiB with `SWOLE_PAD_00` to `_15`, which puts its initial stack at the same place
-however long its checkout's path or however large the host's environment, such as CI's
-`GITHUB_REF` on another branch. A job whose own arguments and environment take more fails the
-run, as does a stack limit under 4.25 MiB (`ulimit -s 4352`), since Linux takes a quarter of it
-for them. A `sim` job's executable, and its allocation pass's, also launches through a hardlink
-at `/tmp/swole-<16 hex digits>/<its file name>`, or a copy where `/tmp` is on another
+so the copy loop glibc picks, after them. So SwoleSim loads each process itself, at fixed
+addresses whatever the host kernel's layout or ASLR: the executable, its loader, the heap's
+start, every mapping the process makes, and the initial stack, whose pointer sits 1 MiB below its
+top however long the arguments, with each environment variable in a slot of its own at a fixed
+address, so no variable's length moves another's. A process whose arguments and the pointers to
+them take more than that 1 MiB fails. Since the names of the launch's variables decide which slot
+each value takes, they enter the hash of [what a benchmark reads](#what-a-benchmark-reads).
+
+A `sim` job's executable also launches through a hardlink at
+`/tmp/swole-<16 hex digits>/<its file name>`, or a copy where `/tmp` is on another
 filesystem or the file is another user's, so its `argv[0]`, `/proc/self/exe`, and
 `/proc/self/maps`, which glibc reads into the heap as a Rust program starts, are as long
 whatever its checkout's or target directory's path. So `sim` fails where `/tmp` is mounted
@@ -469,20 +445,21 @@ its executable through it; Cargo passes its own library directories on `LD_LIBRA
 instead. The loader copies each of those entries to its heap, so each entry under the build's
 own directories, such as Cargo's `deps` and a build script's `OUT_DIR`, reaches it through a
 symlink at `/tmp/swole-<16 hex digits>/.lib/<index>`, in its place, and finds the same
-libraries, by `DT_NEEDED` or `dlopen`, as long whatever the target directory's path. Each `sim` job, and its allocation pass, also runs pinned to one CPU swole may run on,
-the one its worker thread is on as it starts, so counts spread as the scheduler spreads them, and `std::thread::available_parallelism` counts one CPU on every host,
-whatever its cores, affinity, or cgroup quota; Valgrind runs the guest's threads one at a time
-anyway, and scaling across cores is `bench`'s to measure. The preload fails a process unless the
-`sched_getaffinity` query Rust makes succeeds and names one CPU (a kernel with more than 1,024
-possible CPUs fails it, where Rust would count every online CPU), fails one that asks
-`sched_setaffinity` or `pthread_setaffinity_np` for more than one CPU, and serves its opens of
-`/proc/self/cgroup` and `/proc/thread-self/cgroup` an empty file, so Rust's quota probe allocates
-the same and reads no host scope, whatever its path's length. A `--program`
-job pads its shell's launch: the program the shell runs keeps that environment but gets its
-own arguments, so a command that expands a checkout's path, such as `"$PWD/target/probe"`,
-still moves with that path's length. A path a build compiles in, such as a panic's location in a
-dependency outside the workspace, is the build's to keep fixed across checkouts; a compare
-counts both its sides from one directory, so it never moves between them.
+libraries, by `DT_NEEDED` or `dlopen`, as long whatever the target directory's path. A
+`--program`'s shell launches so, but the program it runs gets its own arguments, so a command
+that expands a checkout's path, such as `"$PWD/target/probe"`, can still move with that path's
+length.
+
+Each `sim` job also runs pinned to one CPU swole may run on, the one its worker thread is on as
+it starts, so counts spread as the scheduler spreads them, and the guest sees one CPU on every
+host, whatever its cores, affinity, or cgroup quota: `sched_getaffinity` names one CPU, and opens
+of `/proc/self/cgroup` and `/proc/thread-self/cgroup` read an empty file, so
+`std::thread::available_parallelism` counts one and Rust's quota probe reads no host scope; and
+`SWOLE_ONE_CPU=1` in its environment tells a benchmark that checks the CPUs it may use that `sim`
+pinned it. SwoleSim runs the guest's threads one at a time anyway, and scaling across cores is
+`bench`'s to measure. A path a build compiles in, such as a panic's location in a dependency
+outside the workspace, is the build's to keep fixed across checkouts; a compare counts both its
+sides from one directory, so it never moves between them.
 
 ## What a benchmark reads
 
@@ -493,8 +470,10 @@ library. Hashing the host's whole environment would give every host its own seri
 purpose. So swole hashes what each benchmark reads:
 
 - at run time, each variable its processes look up through glibc's `getenv` or
-  `secure_getenv`, set or not, by the hash of each value it had, which the [preload](#randomness-and-the-clock)
-  records as the lookup returns and writes out as the process exits;
+  `secure_getenv`, set or not, by the hash of each value it had, which SwoleSim records as the
+  lookup returns, and those glibc and its loader read before any lookup (`GLIBC_TUNABLES`,
+  `MALLOC_`, and `LD_` variables) by their values; a process that reads its environment array
+  itself, or changes its environment, takes the whole environment as its input;
 - and at build time, each variable `env!` or `option_env!` read in any unit the build compiled,
   as rustc's dep-info records it, and each a build script reruns on
   (`cargo::rerun-if-env-changed`, or `cargo:`), set or not, found from the units Cargo's JSON
@@ -505,10 +484,15 @@ purpose. So swole hashes what each benchmark reads:
 - and at run time, each path the host owns that its processes open, stat, list, or resolve, by the
   call, the error it found, and a link's target, so a library that checks for a path before it
   picks a code path, such as aws-lc enabling its snapshot-safety check when `/dev/sysgenid`
-  exists, counts in a series of its own on a host where the path differs.
+  exists, counts in a series of its own on a host where the path differs;
+- and at run time, each object its processes map as code outside the checkout and its build (whose
+  own code the count already follows, so a rebuilt `--program` keeps its series), by a digest of
+  its contents, what
+  `uname` and each `stat` outside the loader returned, by a digest, and the names of the
+  launch's variables, which [place](#paths-and-the-environment) each value.
 
 The variables swole's harness or launch sets, and those Cargo sets for a build or a launch
-(`SWOLE_`, `CARGO_`, `OUT_DIR`, `LD_PRELOAD`, and the `TARGET`, `PROFILE`, and the
+(`SWOLE_`, `CARGO_`, `OUT_DIR`, `LD_PRELOAD`, whose libraries' digests the series holds as code it maps, and the `TARGET`, `PROFILE`, and the
 like it gives each build script), which name where the checkout is or how Cargo built it, are
 left out. A
 benchmark that read any has its series name the hash beside the fingerprint, such as
@@ -526,7 +510,7 @@ The path hash has four limits, each a read that can change a count while the has
 
 - the temporary directories (`/tmp`, `/var/tmp`, `/dev/shm`, `$TMPDIR`, and Cargo's
   `CARGO_TARGET_TMPDIR`) are left out whole, since a setup names its scratch files afresh each run
-  and the preload cannot tell those from a host marker there, so a setup that picks its workload
+  and swole cannot tell those from a host marker there, so a setup that picks its workload
   by a host-made file such as `/dev/shm/feed-ready` is not told apart;
 - a path with a `..` is named where it lands, so a host-managed link that redirects a probe into the
   checkout, as `/opt/bench/current/../feature.toml` through a `current` link that switches
@@ -540,88 +524,87 @@ The path hash has four limits, each a read that can change a count while the has
   directory links keeps its series when the two links swap targets
   ([#169](https://github.com/kixel-ai/swole/issues/169)).
 
-The preload records each path a process opens, stats, lists, or resolves (`open`, `openat`,
-`fopen`, `opendir`, `fdopendir`, `stat`, `lstat`, `fstat`, `fstatat`, `statx`, `readlink`,
-`readlinkat`, `access`, `faccessat`, and `realpath`, with their `64` and fortified forms), and
+SwoleSim records each path a process opens, stats, lists, reads as a link, or checks access to,
+at the system call, so glibc's own internal calls and a raw `syscall` are seen too, and
 `getcwd`, with the error it found, if any, and a link's target, relative to the directory swole
 runs in when under it; a process's look at itself, under
-`/proc/self`, is left out. It also marks, once per kind and without a path or result, that the
-benchmark tried to start a process or socket (`fork`, `posix_spawn`, `system`, `popen`, and
-`socket`), which enters no hash; a child that loads
-the preload traces its own reads. A read inside a measured call costs instructions that move with
-the host: glibc's `getenv` scans the environment in order, so another variable before it moves
-the count, and a file's contents are the host's. So an exact count whose call reads a variable, a
-path, or the working directory fails the run, naming each read: read it in the benchmark's setup, which no count
-includes. Every such failure, and an untrusted allocation pass, is found from the first round, so
-the run fails before it counts any sampled benchmark again. A count's call follows one the harness does not count, so a
+`/proc/self`, is left out. It also marks, without a path or result, that the benchmark forked a
+process, which enters no hash; SwoleSim follows the child, which traces its own reads. A read
+inside a measured call costs instructions that move with the host: glibc's `getenv` scans the
+environment in order, so another variable before it moves the count, and a file's contents are
+the host's. So a measured call that reads a variable, the environment array, a path, the working
+directory, `uname`, or `/proc/self/exe` or `/proc/self/maps` fails the run, naming the read,
+whether or not another thread ran beside it: read it in the benchmark's setup, which no count
+includes. The clock and randomness are [pinned](#randomness-and-the-clock), so a measured call may
+read those. Every such failure is found from the first round, so the run fails before it counts
+any sampled benchmark again. A count's call follows one the harness does not count, so a
 read a library makes once a process, as aws-lc's first draw of randomness stats
 `/dev/sysgenid`, lands outside it. A harness that never says which call it measures fails an
-exact count, since its reads would all pass as setup's, and so does another library in
-`LD_PRELOAD`, which could replace a function a count runs. A path
+exact count, since its reads would all pass as setup's. A path
 the host owns, read outside a count, enters the hash by its call, the error it found, and a link's
 target. Opening a regular file for reading also includes a digest of its contents, even through a
 checkout symlink. An exact run fails if it cannot verify the file against its identity at open time.
-Files under `/proc`, `/sys`, and `/dev` stay path-only, as do procfs and sysfs files mounted elsewhere
-and setup's own unnamed files, such as `O_TMPFILE`'s. The report's `files` lists each path as setup
+Files under `/proc`, `/sys`, and `/dev` stay path-only, as do setup's own unnamed files, such as
+`O_TMPFILE`'s, and a read of a kernel file's contents fails the run, since they are no pinned
+input, but for `/proc/self/maps` and the `cgroup` file, which SwoleSim writes itself. The report's `files` lists each path as setup
 requested it, so a checkout symlink appears there while its target's digest moves the series.
 SwoleSim also sees glibc's dynamic loader's library search, each `glibc-hwcaps` directory,
 `ld.so.cache`, and search-path candidate it probes, which enters the hash, since the candidate it
-finds is an input, but not `files`, which name what the program itself read, as under the preload.
+finds is an input, but not `files`, which name what the program itself read.
 A host that has `/dev/sysgenid` where another has none counts in a
-series of its own, while `/proc/cpuinfo`'s clock speeds, which move run to run, move nothing. Left
+series of its own. Left
 out are the checkout and what the build wrote, which name where the build is, and what the launch
 picked, which another host with the same shell would not share: the Nix store, another process's
 `/proc/<pid>`, and the cgroup hierarchy `std::thread::available_parallelism` reads `cpu.max`
 under. A link's target in the Nix store or the build is left off its entry, as `/etc`'s links into
-the store change with each system generation. A count other threads ran beside is already sampled, its spread
-standing for what moves it, so its reads only enter its hash, as `std::thread::spawn`'s first lookup of
-`RUST_MIN_STACK` does. Code that walks `environ` itself, or reaches a file through glibc's own
-internal calls (`getaddrinfo`'s read of `/etc/hosts`, `realpath`'s lookups) or a raw `syscall`,
-escapes the trace, as it escapes the preload's clock.
+the store change with each system generation.
 
-## CPU features Valgrind hides
+## CPU features SwoleSim hides
 
-Valgrind's CPU lacks features the host's may have: on a recent x86_64 host, ADX, SHA, VAES,
-VPCLMULQDQ, GFNI, and AVX-512. A `sim` run names the ones it hides on stderr as it starts, and
-code that picks a path by one, such as an RSA library's ADX multiply, counts its fallback. A
-harness benchmark whose args check one lists natively and not under Valgrind, so `sim` lists
-each harness target under the Valgrind it counts under too, and counts what that lists. A
-benchmark only the host lists is skipped, named on stderr with the features Valgrind hides; one
-`--benchmarks` names fails the run, unless `--allow-missing`, which skips it with the same
-warning. A `sim` report holds both as `hidden_cpu_features` and `skipped_by_valgrind`. A
-benchmark only Valgrind lists, such as such a feature's fallback, is counted, its
-[allocations](#allocations) too, since `sim`'s allocation pass runs under the same Valgrind.
-`swole inspect` lists the same way.
+SwoleSim's guest CPUID is the host's with features hidden: RDRAND and RDSEED, whose randomness
+it [pins](#randomness-and-the-clock) through `getrandom` instead, and AVX-512, AVX10, AMX, and
+APX, whose masked, scatter, and tile memory accesses it cannot trace exactly. A `sim` run names
+the host's features it hides on stderr as it starts, as `swole doctor`'s `sim_cpu_features`
+check does, and code that picks a path by one, such as glibc's string functions or an RSA
+library's AVX-512 IFMA kernel, counts its fallback; code built to require one fails the run where
+it reaches an instruction SwoleSim cannot trace. A harness benchmark whose args check one lists
+natively and not under SwoleSim, so `sim` lists each harness target under SwoleSim too, and
+counts what that lists. A whole-workspace `sim` skips a benchmark only the host lists, naming it
+on stderr with the features SwoleSim hides; one `--benchmarks` names fails the run, a compare's
+once both sides are counted, unless `--allow-missing`, which skips it with the same warning. A
+`sim` report holds both as `hidden_cpu_features` and `skipped_by_sim`. A benchmark only SwoleSim
+lists, such as such a feature's fallback, is counted, its [allocations](#allocations) too.
+`swole inspect` lists the same way, and fails on a name only the host lists.
 
 ## Fingerprints
 
-Counts compare only within one environment. Valgrind presents a CPU derived from the host's,
+Counts compare only within one environment. SwoleSim presents a CPU derived from the host's,
 and a binary that picks a path by CPU feature, such as glibc's string functions or Rust's
-runtime detection, counts differently on another; so can another Valgrind, and glibc's
-tunables, which mask features under the same CPU; so can another preload, whose code runs
-inside a count and whose seed and clock steer it; so can another simulated cache, and another
-cycle model moves the estimated cycles; so can the rustflags the host gives the build, such as
+runtime detection, counts differently on another; so can another SwoleSim, or another policy for
+the CPUID it presents, and glibc's tunables, which mask features under the same CPU, and another
+libc; so can another simulated cache or branch predictor, and another cycle model moves the
+estimated cycles; so can the rustflags the host gives the build, such as
 `-C target-cpu=native` in `~/.cargo/config.toml`. So each run fingerprints its environment:
-the architecture, every CPUID leaf a probe reads under the same Valgrind, `GLIBC_TUNABLES` as
-the benchmarks inherit it, the benchmark processes' mapped libc (by ELF build ID),
-`valgrind --version`, the library directory Valgrind adds to the guest's
-`LD_PRELOAD`, the preload's bytes, the
-[simulation](#simulated-cycles)'s options and cycle model, how swole launches a counted
-process and the CPUs it may run on, and the rustflags the environment or
+the architecture, SwoleSim's version (`backend: SwoleSim v1`) and its guest CPUID policy, every
+CPUID leaf the guest reads, `GLIBC_TUNABLES` as the benchmarks inherit it, the libc SwoleSim
+mapped for the benchmark processes (by ELF build ID), the
+[simulation](#simulated-cycles)'s caches, predictor, and cycle model, how SwoleSim launches a
+counted process (fixed guest mappings and stack, no vDSO) and the CPUs it may run on, and the rustflags the environment or
 Cargo's configuration gave the build, as above and not swole's own (nor mbx's remap of
 a checkout's path to `${workspace}`, which builds the bytes swole's does), and where they set a
 `target-cpu` or `target-feature`, what `rustc` resolves them to (the CPU `native` names and the
-target features enabled), since `rustc` reads the real CPU where Valgrind's CPUID hides some of
+target features enabled), since `rustc` reads the real CPU where SwoleSim's CPUID hides some of
 it, AVX-512 for one (a build given no rustflags
 has the label of the host alone; a program built outside swole with `--build` is given none,
 since swole never sees its flags), hashed into a label such as
 `x86_64-3059cd1d9e65`. The measure every count records names it, `instructions
 (x86_64-3059cd1d9e65)` and `estimated cycles (x86_64-3059cd1d9e65)`, so counts from two environments never share a Kixel Quest series, and
 a hardware change starts a new series instead of reading as a regression. `swole
-fingerprint sim` prints the host's label for the probe's libc on stdout and its inputs on stderr.
-A measurement checks that its processes used the probed Valgrind library directory and
-loaded a single libc build, and prints the fingerprint for that build, which adds the build's
-rustflags, after counting.
+fingerprint sim` prints the host's label for swole's own libc on stdout and its inputs on stderr,
+a line each: `arch`, `backend`, `guest CPUID policy`, `libc: build-id <hex>`, `GLIBC_TUNABLES`,
+`simulation`, `launch`, `cpus`, the rustflags, and the guest's CPUID leaves. A measurement checks
+that its measuring processes loaded a single libc build, and prints the fingerprint for that
+build, which adds the build's rustflags, after counting.
 Each benchmark's series also carries the hash of [what it reads](#what-a-benchmark-reads).
 
 A native measure, `bench`'s time, follows the host's own CPU, and the
@@ -640,12 +623,12 @@ Nix-packaged runner running benchmarks built in a project dev shell), `bench`
 fingerprints the benchmark's mapped libc instead, and the governor it found, so look up a measurement series by the fingerprint printed by
 the run or recorded in `--out` / `--report`.
 
-Valgrind 3.27.1 on x86_64 presents one fixed Intel CPU, not the host's: an AMD Ryzen 9 9950X
-reads `GenuineIntel` family 6 model 0x3c, Haswell, through it. Hosts that support the
-same features share a fingerprint when the other inputs match.
-
-The flake pins Valgrind: a nixpkgs bump that moves it fails evaluation until `flake.nix`'s
-version moves too, since a new Valgrind can count differently and starts new series.
+SwoleSim presents the host's own CPU, not a fixed one: its guest CPUID is the host's, less the
+[features it hides](#cpu-features-swolesim-hides), with the leaves that describe one core (its
+APIC ID, topology, and core counts) zeroed and the cache leaves describing the simulated caches.
+So two hosts share a fingerprint only when their CPUs present the same remaining leaves and the
+other inputs match. A change to SwoleSim that can move a count moves its version, its CPUID
+policy's, or the launch's line, so counts from before and after never share a series.
 
 ## Compare
 
@@ -660,7 +643,7 @@ whenever it moved. A
 sampled (`~`) value compares by its spread, never as one exact count: between two sampled values,
 the change says whether their spreads overlap (`within spread`) or not (`beyond spread`), and with
 one side's spread alone, it is marked `~` and gives no verdict. `sim` then names, for each measure of each
-benchmark the details print, in their order, the three to five functions whose own cost moved it most, from the Callgrind profiles it already reads
+benchmark the details print, in their order, the three to five functions whose own cost moved it most, from the profiles SwoleSim already writes
 (the first run's, marked when the benchmark counts more than once), with a function one side's profile lacks
 marked, and then the [sites](#sites) behind each allocation change. `swole bench <base>` times
 both checkouts [paired](#bench). Both sides' harness targets must speak the runner's wire protocol, as
@@ -752,15 +735,14 @@ test sandbox through the executable batches run through, whose confinement decid
 | --- | --- | --- |
 | `bench_counters` | `bench` | the counters `bench` opens, on its own PMU; `unsupported`, with nothing to grant, off x86_64 Linux |
 | `sampling` | `inspect --native` | `cycles:pp`, for [native inspection](#inspect); a refusal on a host that already grants perf access, as a container's seccomp gives, is `indeterminate` |
-| `valgrind` | `sim`, `inspect` | Valgrind's version |
-| `valgrind_cpu_features` | `sim` | the [CPU features Valgrind hides](#cpu-features-valgrind-hides) |
-| `stack_limit` | `sim`, `bench` | room for a padded launch |
+| `sim_cpu_features` | `sim`, `inspect` | the [CPU features SwoleSim hides](#cpu-features-swolesim-hides), from the host's CPUID beside the guest's |
+| `stack_limit` | `bench` | room for a padded launch |
 | `tmp_exec` | `sim` | an executable `/tmp` |
 | `objdump` | `inspect` | the disassembler |
 | `test_sandbox` | `test` | `swole test`'s namespaces, read-only mounts, and Landlock |
 | `test_io_uring` | `test` | an io_uring inside the sandbox |
 
-`--json` prints the same as one object: `schema_version`, `executable` (`path`, `cap_perfmon`,
+`--json` prints the same as one object: `schema_version` (2), `executable` (`path`, `cap_perfmon`,
 and any `note`), the names of the checks not available under `degraded`, and `checks`, each with
 its `name`, `state`, `affects`, `detail`, `unlocks`, and `fix` commands. It exits 0 whatever is
 missing, and fails only when a probe itself errs.
@@ -768,7 +750,7 @@ missing, and fails only when a probe itself errs.
 A `sim` or `bench` run that a capability the host could grant limits (one `denied` or
 `indeterminate`) prints one line on stderr naming each, `hint: this host limits the run
 (bench_counters denied, ...): ...`, and its `--report` holds the checks that run depends on as `capabilities`,
-the same object without `executable`, whose `degraded` lists every check not available.
+the same object without `executable`, with doctor's `schema_version`, whose `degraded` lists every check not available.
 
 ### Privileges
 
@@ -798,7 +780,8 @@ security.wrappers.swole = {
 
 `cargo swole` runs `cargo-swole` from `PATH`, which holds no capability: run `swole` instead.
 A `swole` given the capability itself runs its helpers through the `cargo-swole` installed beside
-it, since Valgrind refuses an executable that holds capabilities.
+it, since glibc strips the launch's `LD_LIBRARY_PATH` from a program that holds capabilities,
+and no benchmark should inherit them.
 
 On Windows, swole needs no privilege and counts no hardware counter, so it never asks for
 elevation. It drops none either: an elevated swole builds and runs both revisions' build scripts
@@ -823,9 +806,9 @@ samples and each doubling of them, but not before they have taken 100 ms, nor af
 independent evidence of it, so one would look far tighter than a repeat run bears out. The run's timed
 processes are not shimmed for randomness or time, so their randomness, clock, and addresses are
 the host's own, but each one's arguments and environment are padded to 960 KiB with
-`SWOLE_PAD_00` to `_15`, as [a count's are](#paths-and-the-environment) (to less, which macOS's
-limit leaves room for), so a process starts its stack at the same alignment whatever path it
-runs from, and each runs a fresh copy of its executable in the run's own directory, so where the
+`SWOLE_PAD_00` to `_15`, so a process starts its stack at the same alignment whatever path it
+runs from (on Linux, a stack limit under 3.75 MiB, `ulimit -s 3840`, fails the run, since Linux
+takes a quarter of it for them), and each runs a fresh copy of its executable in the run's own directory, so where the
 host lays the file's pages in memory is drawn anew for each process rather than fixed for each
 side's file as long as the host caches it. Each copy is removed once its process exits. On
 Windows, each runs its original executable, so a DLL beside it still loads.
@@ -966,29 +949,34 @@ starts with that the process did not hold before the case's setup: the same net 
 before the setup to just before the call, so it holds the input the call reads, whatever steps
 and the uncounted call before it left, and whatever else the process keeps from then, such as a
 thread's, but not an arg's own heap, which swole builds as it lists the cases. A benchmark that defers its frees, as an epoch-based collector does, flushes them
-inside the call for them to count. They count in a
-pass of their own, one process that sets the benchmark up and calls it twice, as a count does,
-under an interposer of glibc's allocator (`malloc`, `calloc`, `realloc`, `reallocarray`, `free`,
-`posix_memalign`, `aligned_alloc`, `memalign`, `valloc`, `pvalloc`), which the harness has count
-only between the same requests that bracket a count, so neither setup, the first call, nor the
-call's output's drop counts toward the call's own measures: a structure kept across calls that
-the first call grows to fit reads no growth in the second, but in `setup_bytes`, which counts from
-just before setup to the first request. The interposer tracks every block it hands out from the start of
-the process, so a free during the counted call knows the size of a block from before it, though
-not of one the loader allocated before the interposer found the allocator. A `realloc` counts as
-an allocation of its new size and a free of the old block. No other pass loads the interposer, so
-its hooks' instructions are in no count, cycle, or time. Beside `sim`, the pass runs
-under the [preload](#randomness-and-the-clock)'s randomness and clock and a padded launch, as
-its counts do; beside `bench`, under the host's, as its times do. On macOS, `bench` inserts an
-interposer of libSystem's allocator with `DYLD_INSERT_LIBRARIES`. On aarch64 Linux and Windows,
-`bench` reports that allocation counts are unavailable.
+inside the call for them to count. Each process that counts them sets the benchmark up and
+calls it twice, and counts only between the same requests that bracket a count, so neither
+setup, the first call, nor the call's output's drop counts toward the call's own measures: a
+structure kept across calls that the first call grows to fit reads no growth in the second, but
+in `setup_bytes`, which counts from just before setup to the first request. A `realloc` counts as
+an allocation of its new size and a free of the old block.
+
+- `sim` counts them in the same SwoleSim pass as its instructions: SwoleSim traps glibc's
+  allocator entry points (`malloc`, `calloc`, `realloc`, `free`, `posix_memalign`,
+  `aligned_alloc`, and `memalign`) as the guest calls them, reading each call's arguments and
+  result without running code of its own in the guest, so they add nothing to any count. It
+  tracks every block from the start of the process, so a free during the counted call knows the
+  size of a block from before it.
+- `bench` counts them in a pass of its own, under an interposer of glibc's allocator (`malloc`,
+  `calloc`, `realloc`, `reallocarray`, `free`, `posix_memalign`, `aligned_alloc`, `memalign`,
+  `valloc`, `pvalloc`) that swole preloads with its thread count, under the host's randomness and
+  clock, as its times are. The interposer tracks every block it hands out from the start of the
+  process, though not one the loader allocated before the interposer found the allocator. No
+  other pass loads it, so its hooks' instructions are in no time or counter. On macOS, `bench`
+  inserts an interposer of libSystem's allocator with `DYLD_INSERT_LIBRARIES`. On aarch64 Linux
+  and Windows, `bench` reports that allocation counts are unavailable.
 
 A call no other thread ran beside, as the harness [watches](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#how-it-runs),
 counts exactly, the same on every run, but for one whose allocations follow an input the host
 decides. One beside which another thread ran, even one that never allocates, or whose setup
-did, even one it started and joined, is sampled: the
-interposer counts every thread's allocations and cannot tell whose each was, so the pass runs
-five times and each measure is the median of the five, with their least and most, marked `~` in
+did, even one it started and joined, is sampled: SwoleSim's hooks and the
+interposer count every thread's allocations and cannot tell whose each was, so the count, or the
+pass, runs five times and each measure is the median of the five, with their least and most, marked `~` in
 the tables. A compare's change of a sampled measure says whether it is within the spread of the
 two sides' samples or beyond it, and with one side's spread alone, nothing more than its `~`.
 A change of `retained_bytes` or `setup_bytes` is its signed difference in bytes, never a
@@ -998,38 +986,34 @@ percentage, which from a base at or below zero would read backwards. No throughp
 A benchmark whose global allocator never reaches glibc's `malloc`, as a `#[global_allocator]`
 that maps memory of its own or a static allocator that defines `malloc` in the executable does,
 has no allocation counts rather than counts of none: the harness first allocates through the
-global allocator under the interposer and, when it sees nothing, says so, and swole names the
-benchmark on stderr. A static executable, which loads no interposer, fails the pass.
+global allocator and, when SwoleSim's hooks or the interposer see nothing, says so, and swole
+names the benchmark on stderr. Under `bench`, a static executable, which loads no interposer,
+fails the pass.
 
-`--out` holds the five as `alloc_count (<fingerprint>+<interposer>)` and the rest, the mode's
-fingerprint followed by a hash of the interposer that counted them, since a change to how it
-counts can move them, and the hash of [what the benchmark reads](#what-a-benchmark-reads) when it
+`--out` holds the five as `alloc_count (<fingerprint>+<counter>)` and the rest, the mode's
+fingerprint followed by a hash of what counted them, SwoleSim's hooks under `sim` and the
+interposer under `bench`, since a change to how it counts can move them, and the hash of [what the benchmark reads](#what-a-benchmark-reads) when it
 reads any, beside the headline for each benchmark that has them, a sampled one's with its `lower_value` and `upper_value`.
-`--report` marks each as the allocation pass's (`"pass":"allocation"`) and says whether it is
+`--report` marks each as an allocation measure (`"pass":"allocation"`) and says whether it is
 `sampled`, and adds `alloc_churn`, the bytes a call allocated for each byte of its peak.
-In `sim` the heap pass runs under Valgrind so it uses
-the same guest CPU features as the instruction count.
 
 ### Sites
 
-`sim` also names where each benchmark's allocations come from, from the Callgrind profiles it
-already reads: Callgrind names each call into glibc's allocating functions by up to 40 callers on
-its stack (`--separate-callers`, which moves no count, so no fingerprint), and an allocation's
+`sim` also names where each benchmark's allocations come from, from the profile SwoleSim
+already writes: SwoleSim names each call into glibc's allocating functions by up to 40 callers on
+its shadow call stack, and an allocation's
 site is the first of them in the workspace's own crates, else the first outside the allocator,
 glibc, and Rust's standard library, whose generic helpers count as the code that called them, with
 the function it called toward the allocator: `` `a::fill` → `<alloc::raw_vec::RawVec<u64>>::grow_one` ``.
 A `#[global_allocator]`'s own code, under Rust's allocation shim, counts as the allocator's. A call
 one allocating function makes to another, as `realloc` of no block makes to `malloc`, is the outer
-call's allocation, so the sites partition the allocations as the allocation pass counts them. A
-direct call from glibc's `realloc` to its `free` identifies a resize to zero, which only releases
-the old block. For a call no other thread ran beside, a benchmark whose sites do not add up to its
-`alloc_count`, as one whose allocation failed, which Callgrind sees as a call and the pass does not
-count, names no sites, and swole says so on stderr with both counts; its counts stand. A sampled
-benchmark's sites are its first run's. `--report` writes every site of each side under the
+call's allocation, so the sites partition the allocations as SwoleSim's hooks count them: each
+takes a call's stack as it counts its allocation, and an allocation that fails is neither. A
+sampled benchmark's sites are its first run's. `--report` writes every site of each side under the
 benchmark's `alloc_sites`, the most allocations first (`function`, `calling`, `allocations`), and a
 `<base>` compare prints, below the functions behind each change, the three to five sites whose
 allocations moved a benchmark's most its way, as it picks [functions](#compare). Sites count calls,
-not bytes, since Callgrind sees no call's arguments.
+not bytes.
 
 ## Recorded counts
 
@@ -1038,7 +1022,7 @@ beside swole's measures in every mode, unit `count`, and divide by a declared
 [throughput](../crates/swole/README.md#throughput) as other counts do, such as `turns/item`. They
 enter no fingerprint: they are the benchmark's output, as its instructions are.
 
-- `sim` reads them from the Callgrind run. A call alone repeats exactly under the preload, so its
+- `sim` reads them from the SwoleSim run. A call alone repeats exactly under its pinned inputs, so its
   counts are exact; one beside which another thread ran counts five times, each the median of the
   five with their least and most (`~`), as its instructions are.
 - `bench` reads each timed sample's total over its calls, a call's share each, and reports each
@@ -1129,12 +1113,10 @@ A comparison names causes instead, and writes no `findings`.
 cost falls inside its hot functions, so a missed vectorization, an inlining change, a bounds
 check, or bloated code reads off one command. It builds the benchmarks with symbols and line
 tables, like `bench`, and runs the one named, a whole name or any part that names only one,
-under the `sim` Valgrind with Callgrind dumping every source line and instruction
-(`--dump-line=yes --dump-instr=yes`); `sim` itself leaves both off, so bulk counts stay fast.
-It is Linux's, like `sim`, and disassembles with `objdump`, which the flake's wrapper and dev
-shell carry. It fails if the input trace is missing, corrupt, or incomplete. For a single-threaded
-run, the report warns above the profile if a measured call reads the environment or files, or if
-a watched harness leaves no measured window. It prints:
+under SwoleSim, as `sim` counts it, costing every source line and instruction, which `sim` itself
+leaves off, so bulk counts stay fast. It lists the benchmarks under SwoleSim as `sim` does, so it
+fails on a name only the host lists. It is x86_64 Linux's, like `sim`, and disassembles with
+`objdump`, which the flake's wrapper and dev shell carry. It fails, as `sim` does, if a measured call reads the environment or files. It prints:
 
 - the benchmark's estimated cycles and instructions, and the hottest functions by self cost, each
   with the byte size of its symbol in the benchmark's executable, and that executable's whole
@@ -1147,8 +1129,8 @@ a watched harness leaves no measured window. It prints:
   instruction with the instructions and cycles it cost and its source line, the hottest 120 when
   more ran.
 
-Valgrind cannot run code paths that need CPU features it lacks, such as AVX-512, and it models
-a fixed cache and branch predictor, so it cannot show what real hardware does. `swole inspect
+SwoleSim never runs code paths that need the CPU features it hides, such as AVX-512, and it
+models a fixed cache and branch predictor, so it cannot show what real hardware does. `swole inspect
 --native <benchmark>` does instead: it builds and times the benchmark as `bench` does, on a pinned
 CPU under the bench lock, then samples its timed calls with precise cycles (`cycles:pp`) until it holds 20,000 samples
 (about a second at 5 GHz, longer at the coarser periods it takes while the kernel throttles it), or
@@ -1257,11 +1239,14 @@ When the base's build fingerprint differs, the report adds `base_fingerprint` an
 If the working tree builds no selected benchmarks, `fingerprint` and `host` describe the base.
 A `sim` or `bench` report holds the host checks the run depends on under
 `capabilities`, as [Doctor](#doctor) says.
-A `sim` report also holds `hidden_cpu_features`, the host's CPU features its simulator hides, and
-`skipped_by_valgrind`, the benchmarks either side lists natively alone, as
-[CPU features Valgrind hides](#cpu-features-valgrind-hides) says.
+A `sim` report also holds `hidden_cpu_features`, the host's CPU features SwoleSim hides, and
+`skipped_by_sim`, the benchmarks either side lists natively alone, as
+[CPU features SwoleSim hides](#cpu-features-swolesim-hides) says.
 
-`schema_version` is 3 for `bench` and 2 for `sim`. `bench` v3 and
+`schema_version` is 3 for both. `sim` v3 renamed `skipped_by_valgrind` to `skipped_by_sim` and
+counts under SwoleSim. Each report's `capabilities` carries doctor's own `schema_version`, 2,
+whose v2 dropped the `valgrind` check and renamed `valgrind_cpu_features` to
+`sim_cpu_features`. `bench` v3 and
 `sim` v2 dropped `alloc_profile` and `scaling`, and `bench` reports no longer hold `functions`,
 which v2 always left out where the host refused sampling. In `bench` v3, a change's `verdict`
 also reads its interval alone, with no `cutoff` or `noise`. In `bench` v2, AMD IBS function

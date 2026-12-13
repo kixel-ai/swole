@@ -1,7 +1,7 @@
 # swole
 
 Benchmarks as plain functions marked `#[bench]`, which [swole](https://github.com/kixel-ai/swole/blob/main/README.md) counts in
-instructions under Valgrind or with the host's perf counters, each alone in its own process, in
+instructions under SwoleSim, its own x86_64 simulator, or with the host's perf counters, each alone in its own process, in
 parallel, and times by wall clock, alone or paired with a base commit's, for Kixel Quest's `metrics.json` or a local compare. A
 benchmark written for it needs no other benchmarking crate.
 
@@ -72,7 +72,7 @@ Run the example with the matching runner on `PATH`.
 
 ```bash
 cargo bench         # each benchmark once, natively
-swole sim           # each one counted under Valgrind
+swole sim           # each one counted under SwoleSim
 swole sim main      # each one's change from main
 swole bench         # each one timed, with basic counters
 swole bench main    # each one timed beside main's
@@ -216,8 +216,8 @@ window says what its clock brackets: `sample`, a sample's calls at once, `call`,
 or `own`, each run of a benchmark that times itself, whose calls may hold work its time leaves
 out, so swole samples none of it.
 
-Under Valgrind with `--instr-atstart=no`, as swole runs it, each case's count is
-everything its call executes on every thread, between `ZERO_STATS` and
+Under SwoleSim, which serves Callgrind's client requests and instruments nothing outside them,
+each case's count is everything its call executes on every guest thread, between `ZERO_STATS` and
 `START_INSTRUMENTATION` before it and `STOP_INSTRUMENTATION` and `DUMP_STATS_AT <name>` after:
 the body, its call, and the requests' own few dozen instructions at most. A program whose benchmarks swole runs as a
 `--program` runs every case in one process, each dumped under its own name.
@@ -225,18 +225,17 @@ the body, its call, and the requests' own few dozen instructions at most. A prog
 The requests are x86_64's and aarch64's; elsewhere the harness requests nothing, and
 swole fails a job that measured no benchmark.
 
-Under swole's preload, it tells the preload when each counted call starts and ends, through
-the preload's `swole_measuring`, so swole fails an exact count whose call
+SwoleSim sees the same requests, so swole fails a count whose call
 [reads a variable or a file](https://github.com/kixel-ai/swole/blob/main/docs/reference.md#what-a-benchmark-reads): read it in the benchmark's
 setup instead.
 
-Run by swole, it prints `swole threaded <name>` for a case beside which the process had another
-thread: one there when its call started or ended, or, under swole's preload or its macOS
+Run by swole natively, it prints `swole threaded <name>` for a case beside which the process had
+another thread: one there when its call started or ended, or, under swole's preload or its macOS
 interposer, one its call started. On Windows it names a case beside which the process had a thread
 it did not start with, when a timed sample started or ended, and leaves coverage unknown when it
-names none, since a thread started and joined within a sample, which spans many calls, goes unseen. With the thread-start interposer a case it names no thread for ran alone, so swole counts a case
-again under Valgrind only when it names one, or when the program is a `--program`, whose threads
-swole cannot see. It prints `swole timer own <name>` beside the count of a case that times itself,
+names none, since a thread started and joined within a sample, which spans many calls, goes unseen. With the thread-start interposer a case it names no thread for ran alone. Under SwoleSim it
+leaves threads to SwoleSim, which sees every guest thread, so swole counts a case again only when
+another guest thread ran beside it, a `--program`'s included. It prints `swole timer own <name>` beside the count of a case that times itself,
 whose count spans the whole call, setup and teardown its own clock leaves out among it.
 
 With `SWOLE_COUNTERS` set to how many Linux perf counters swole opened on the process before it
@@ -248,14 +247,15 @@ the clock brackets them, or around the one call of a benchmark that times itself
 iterations. It reads each counter once with `read()` afterwards, failing on one the kernel
 multiplexed, and prints `swole counted <value>... <name>`, each counter's value in the order swole
 opened them, after its `swole libc` line and before `swole ran <name>`. It counts only under
-swole's preload, or its build that counts threads alone, whose thread count tells swole whether
+swole's preload that counts threads, whose thread count tells swole whether
 another thread, whose work the counters cannot see, ran beside the sample. For such a case, which
 it reads no counters of, swole counts again with `SWOLE_INHERIT=1` beside `SWOLE_COUNTERS`:
 counters every thread inherits, every thread's count summed by `read()`. The benchmark itself
 needs no privilege: swole opens the counters with its own. See the
 [reference](https://github.com/kixel-ai/swole/blob/main/docs/reference.md#bench).
 
-With `SWOLE_HEAP=1`, under the allocation interposer swole preloads (or on macOS, inserts), it
+With `SWOLE_HEAP=1`, as `swole bench` sets it, under the allocation interposer swole preloads (or
+on macOS, inserts), it
 first allocates once through the program's global allocator to see that the interposer counts
 it, then sets the case up and calls it twice, the interposer counting only from just before the
 second call to just after it, and prints `swole allocs <allocations> <bytes> <peak bytes> <name>`
@@ -264,5 +264,6 @@ allocated less every byte it freed, which may be negative, and `swole setup <byt
 bytes allocated less every byte freed from just before the case's setup to just before the second
 call, its setup, steps, and first call included; or `swole allocs bypassed <name>` when
 that first allocation never reached the interposer. Without
-the interposer, as in a static executable, it fails. See the
+the interposer, as in a static executable, it fails. `sim` needs no such pass: SwoleSim counts the
+same allocations from its own hooks on glibc's allocator, in the run that counts instructions. See the
 [reference](https://github.com/kixel-ai/swole/blob/main/docs/reference.md#allocations).

@@ -1,5 +1,5 @@
 {
-  description = "swole: Rust benchmarks counted under stock Valgrind and timed in pairs";
+  description = "swole: Rust benchmarks counted under its own simulator and timed in pairs";
 
   inputs = {
     # quest's nixpkgs, so every repository's dev shell gets the same C compiler and mbx
@@ -45,15 +45,8 @@
           linux = pkgs.stdenv.hostPlatform.isLinux;
           toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
           quest-cli = quest.packages.${system}.default;
-          # The Valgrind swole counts under. Another can count differently, so a nixpkgs bump
-          # that moves it fails here, and moves only by editing the version, a visible change;
-          # its version also starts new series through each count's fingerprint.
-          valgrind =
-            lib.throwIfNot (pkgs.valgrind.version == "3.27.1")
-              "nixpkgs moved Valgrind to ${pkgs.valgrind.version}: bump the version flake.nix pins for swole"
-              pkgs.valgrind;
-          # The runner, both of its binaries, with its Valgrind on Linux, the one place it
-          # counts, and the binutils `swole inspect` disassembles with; it times anywhere.
+          # The runner, both of its binaries, with the binutils `swole inspect` disassembles with on
+          # Linux; it counts on x86_64 Linux and times anywhere.
           cargo-swole =
             (pkgs.makeRustPlatform {
               cargo = toolchain;
@@ -79,10 +72,10 @@
                 nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
                 postInstall = lib.optionalString linux ''
                   for bin in swole cargo-swole; do
-                    wrapProgram $out/bin/$bin --prefix PATH : ${valgrind}/bin:${pkgs.binutils}/bin
+                    wrapProgram $out/bin/$bin --prefix PATH : ${pkgs.binutils}/bin
                   done
                 '';
-                # The tests run Valgrind: `just test` runs them.
+                # The tests run swole end to end: `just test` runs them.
                 doCheck = false;
                 meta.mainProgram = "swole";
               };
@@ -93,10 +86,7 @@
             default = cargo-swole;
             inherit cargo-swole;
             quest = quest-cli;
-          }
-          # For a program bracketing its benchmarks itself, whose hooks build against the
-          # header of the Valgrind swole counts under, so a bump moves both.
-          // lib.optionalAttrs linux { inherit valgrind; };
+          };
           devShells.default = pkgs.mkShell {
             packages =
               with pkgs;
@@ -115,10 +105,8 @@
                 taplo
                 nixfmt
               ]
-              # The tests count under its Valgrind, `swole inspect` disassembles with objdump, and a
-              # preload test widens its affinity with taskset.
+              # `swole inspect` disassembles with objdump, and a test turns off ASLR with setarch.
               ++ lib.optionals linux [
-                valgrind
                 binutils
                 util-linux
               ];
