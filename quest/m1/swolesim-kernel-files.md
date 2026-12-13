@@ -12,11 +12,7 @@ SwoleSim counts a benchmark whose code reads a kernel file's contents, instead o
 
 Synthesize each file's contents as a virtual descriptor, as SwoleSim already does for `/proc/self/maps` and `/proc/self/cgroup`, from what the guest is shown rather than the host: one online and possible CPU, matching the one CPU `sched_getaffinity` presents; a `/proc/stat` naming that CPU with zero times; and `overcommit_memory` as Linux's default, `0`. Being pinned, a measured call may read them too. Any other kernel file keeps failing loudly, and [docs/reference.md](/docs/reference.md) lists the files SwoleSim synthesizes.
 
-## Waiting
-
-- Maintainer: should SwoleSim pin these kernel files' contents, or pass setup's reads of them to the host as Valgrind's preload did?
-  - Synthesize pinned contents (Recommended) - counts stay host-independent, and a measured call may read them too, as glibc's allocator does
-  - Pass setup reads through, path-only - matches the preload, but the host's CPU count and clock ticks reach the guest, and `openh264`'s measured read still fails
+Decided 2026-12-12 (maintainer, /quest-run): ✅ synthesize pinned contents, so counts stay host-independent and the allocator's measured-call read of `overcommit_memory` counts too (rejected: passing setup's reads through to the host, path-only, as Valgrind's preload did, which lets the host's CPU count and clock ticks reach the guest and still fails `openh264`'s measured read).
 
 ## Hosts
 
