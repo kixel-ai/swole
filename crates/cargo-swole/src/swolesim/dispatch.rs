@@ -121,7 +121,10 @@ fn pinned_file(name: &[u8]) -> Option<(&'static str, &'static [u8])> {
 /// Whether `name` is the guest's own command line, by `self`, `thread-self`, or its process id
 /// `pid`. Another process's stays the host's, which fails loudly as any other `/proc` read.
 fn own_cmdline(name: &[u8], pid: u64) -> bool {
-	let Some(rest) = name.strip_prefix(b"/proc/").and_then(|rest| rest.strip_suffix(b"/cmdline")) else {
+	let Some(rest) = name
+		.strip_prefix(b"/proc/")
+		.and_then(|rest| rest.strip_suffix(b"/cmdline"))
+	else {
 		return false;
 	};
 	rest == b"self" || rest == b"thread-self" || rest == pid.to_string().as_bytes()

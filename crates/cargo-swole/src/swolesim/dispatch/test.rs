@@ -334,10 +334,19 @@ fn growing_the_heap_keeps_a_reprotected_top() {
 
 #[test]
 fn serves_only_its_own_command_line() {
-	for own in [&b"/proc/self/cmdline"[..], b"/proc/thread-self/cmdline", b"/proc/42/cmdline"] {
+	for own in [
+		&b"/proc/self/cmdline"[..],
+		b"/proc/thread-self/cmdline",
+		b"/proc/42/cmdline",
+	] {
 		assert!(own_cmdline(own, 42), "{}", String::from_utf8_lossy(own));
 	}
-	for other in [&b"/proc/1/cmdline"[..], b"/proc/420/cmdline", b"/proc/self/environ", b"/proc/42/task/42/cmdline"] {
+	for other in [
+		&b"/proc/1/cmdline"[..],
+		b"/proc/420/cmdline",
+		b"/proc/self/environ",
+		b"/proc/42/task/42/cmdline",
+	] {
 		assert!(!own_cmdline(other, 42), "{}", String::from_utf8_lossy(other));
 	}
 }
