@@ -184,6 +184,10 @@ pub(super) fn descriptors() -> [i32; 2] {
 		assert_eq!(libc::fcntl(fd, libc::F_GETFL) & libc::O_ACCMODE, libc::O_RDONLY);
 		assert_eq!(libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK), 0);
 		assert_ne!(libc::fcntl(fd, libc::F_GETFL) & libc::O_NONBLOCK, 0);
+		for flags in [0, libc::FD_CLOEXEC] {
+			assert_eq!(libc::fcntl(fd, libc::F_SETFD, flags), 0);
+			assert_eq!(libc::fcntl(fd, libc::F_GETFD), flags);
+		}
 		let mut named: libc::statfs = std::mem::zeroed();
 		let mut held: libc::statfs = std::mem::zeroed();
 		assert_eq!(libc::statfs(path.as_ptr(), &mut named), 0);

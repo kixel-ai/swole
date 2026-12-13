@@ -1954,7 +1954,9 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			assert!(d.mode == 0, "its measured call queried descriptor {}", a[0]);
 			let fd = a[0] as i32;
 			match a[1] as i32 {
-				libc::F_GETFD | libc::F_GETFL => {}
+				// Close-on-exec decides only what an exec passes on, which the host applies as
+				// Linux would.
+				libc::F_GETFD | libc::F_SETFD | libc::F_GETFL => {}
 				// A non-blocking pipe or socket would return what the host's timing left in it; a
 				// file's reads return the same bytes either way.
 				libc::F_SETFL => assert!(
