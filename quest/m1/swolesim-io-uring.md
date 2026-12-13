@@ -2,7 +2,7 @@
 
 ## Goal
 
-SwoleSim counts a benchmark that drives `io_uring`, instead of failing with `unsupported syscall 425` (`io_uring_setup`). Found by cutover parity on `moq` ([kixel-ai/swole#343](https://github.com/kixel-ai/swole/pull/343)): `moq-uring` `echo_quic`, `session_lite`, `timers`, `unreachable_dials`, `web_headers`, and `udp_uring` (behind its loopback sockets).
+SwoleSim counts a benchmark that drives `io_uring`, instead of failing with `unsupported syscall 425` (`io_uring_setup`). Found by cutover parity on `moq` ([kixel-ai/swole#343](https://github.com/kixel-ai/swole/pull/343)): `moq-uring` `echo_quic`, `session_lite`, `timers`, `unreachable_dials`, `web_headers`, and `udp_uring` (behind its loopback sockets). [The descriptor work](https://github.com/kixel-ai/swole/pull/357) also brings `worker_turns` to `io_uring_setup` after `inotify_init1`.
 
 ## Plan
 

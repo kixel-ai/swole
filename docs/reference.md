@@ -477,8 +477,9 @@ which glibc's allocator reads, holds Linux's default, `0`. Memory is pinned the 
 sizes a pool or cache by it, as the `sysinfo` crate does, counts the same on any host. The size is
 what the guest is told, not a limit: its allocations still come from the host, which may have less.
 The `sysinfo` system call, which glibc's `sysconf(_SC_PHYS_PAGES)` makes, stays unsupported, as do
-`/proc/uptime` and the `/proc/<pid>` tree that the `sysinfo` crate's process refresh reads. Being the same
-on every host, these and the `cgroup` files may be opened and read inside a measured call too,
+`/proc/uptime` and the `/proc/<pid>` tree that the `sysinfo` crate's process refresh reads.
+`/proc/filesystems` lists a fixed set of filesystems from a stock x86-64 Linux kernel.
+The synthesized files, including the `cgroup` files, may be opened and read inside a measured call too,
 though a stat or access check by path still reaches the host; and
 `SWOLE_ONE_CPU=1` in its environment tells a benchmark that checks the CPUs it may use that `sim`
 pinned it. SwoleSim runs the guest's threads one at a time anyway, and scaling across cores is
@@ -513,7 +514,8 @@ purpose. So swole hashes what each benchmark reads:
 - and at run time, each object its processes map as code outside the checkout and its build (whose
   own code the count already follows, so a rebuilt `--program` keeps its series), by a digest of
   its contents, what
-  `uname` and each `stat` outside the loader returned, by a digest, and the names of the
+  `uname` and each `stat` outside the loader returned, and the type of each filesystem a `statfs`
+  outside it found (not its free space or inode counts, which move run to run), by a digest, and the names of the
   launch's variables, which [place](#paths-and-the-environment) each value.
 
 The variables swole's harness or launch sets, and those Cargo sets for a build or a launch
@@ -549,7 +551,7 @@ The path hash has four limits, each a read that can change a count while the has
   directory links keeps its series when the two links swap targets
   ([#169](https://github.com/kixel-ai/swole/issues/169)).
 
-SwoleSim records each path a process opens, stats, lists, reads as a link, or checks access to,
+SwoleSim records each path a process opens, stats, lists, reads as a link, watches with inotify, or checks access to,
 at the system call, so glibc's own internal calls and a raw `syscall` are seen too, and
 `getcwd`, with the error it found, if any, and a link's target, relative to the directory swole
 runs in when under it; a process's look at itself, under
@@ -572,8 +574,8 @@ target. Opening a regular file for reading also includes a digest of its content
 checkout symlink. An exact run fails if it cannot verify the file against its identity at open time.
 Files under `/proc`, `/sys`, and `/dev` stay path-only, as do setup's own unnamed files, such as
 `O_TMPFILE`'s, and a read of a kernel file's contents fails the run, since they are no pinned
-input, but for `/proc/self/maps` and the kernel files its [one CPU and memory](#paths-and-the-environment)
-show, which SwoleSim writes itself. The report's `files` lists each path as setup
+input, but for `/proc/self/maps` and the [kernel files SwoleSim synthesizes](#paths-and-the-environment).
+The report's `files` lists each path as setup
 requested it, so a checkout symlink appears there while its target's digest moves the series.
 SwoleSim also sees glibc's dynamic loader's library search, each `glibc-hwcaps` directory,
 `ld.so.cache`, and search-path candidate it probes, which enters the hash, since the candidate it

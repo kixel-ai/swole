@@ -2992,6 +2992,9 @@ fn sized() -> Vec<Box<u64>> {
 fn sized_by_cpus(boxes: &Vec<Box<u64>>) -> u64 {
 	let overcommit = std::fs::read_to_string("/proc/sys/vm/overcommit_memory").unwrap();
 	assert_eq!(overcommit, "0\n", "sim serves Linux's default overcommit policy");
+	let filesystems = std::fs::read_to_string("/proc/filesystems").unwrap();
+	assert!(filesystems.lines().any(|line| line == "\text4"));
+	assert!(filesystems.ends_with("\txfs\n\tbtrfs\n\tvfat\n"));
 	let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap();
 	let kib = |key: &str| -> u64 {
 		let line = meminfo.lines().find_map(|line| line.strip_prefix(key)).unwrap();
@@ -3429,6 +3432,26 @@ fn outside() -> bool {
 	std::net::UdpSocket::bind("[::1]:0").unwrap().send_to(b"x", "[2001:db8::1]:80").is_ok()
 }
 
+unsafe extern "C" {
+	fn pipe(fds: *mut i32) -> i32;
+	fn fcntl(fd: i32, op: i32, ...) -> i32;
+}
+
+/// A pipe setup makes non-blocking, whose reads would return what the host's timing left in it.
+fn nonblocking_pipe() -> i32 {
+	let mut fds = [0; 2];
+	// SAFETY: room for both descriptors; F_SETFL (4) takes O_NONBLOCK (0o4000).
+	unsafe {
+		assert_eq!(pipe(fds.as_mut_ptr()), 0);
+		fcntl(fds[0], 4, 0o4000)
+	}
+}
+
+#[swole::bench(setup = nonblocking_pipe)]
+fn nonblocking(set: &i32) -> i32 {
+	*set
+}
+
 /// A private anonymous page, readable, writable and executable, holding `code`.
 fn writable_code(code: &[u8]) -> *mut u8 {
 	// SAFETY: maps a fresh page, then writes the code within it.
@@ -3811,6 +3834,7 @@ fn main() { swole::main(); }
 		("measured_bind", "its measured call called bind on "),
 		("inet", "non-loopback socket address"),
 		("outside", "non-loopback socket address"),
+		("nonblocking", "unsupported F_SETFL on guest descriptor"),
 		("overflow", "has overflowed its stack"),
 		("overflow", "SwoleSim's guest died of signal 6"),
 		// Its first, unmeasured call replaces the harness with true.
@@ -3886,6 +3910,12 @@ fn linux_reactor() {
 	reactor::current(&reactor::current_runtime());
 	reactor::loopback(&reactor::current_runtime());
 	reactor::workers(&reactor::workers_runtime());
+	let fds = reactor::descriptors();
+	reactor::quiet(fds);
+	for fd in fds {
+		// SAFETY: each descriptor is open and closed once.
+		assert_eq!(unsafe { libc::close(fd) }, 0);
+	}
 }
 
 #[test]
@@ -3910,6 +3940,8 @@ fn workers(rt: &mut tokio::runtime::Runtime) { reactor::workers(rt); }
 fn idle(rt: &mut tokio::runtime::Runtime) { rt.block_on(std::future::ready(())); }
 #[swole::bench]
 fn readiness() { reactor::readiness(); reactor::counter(); reactor::replacement(); }
+#[swole::bench(setup = reactor::descriptors)]
+fn descriptors(fds: &mut [i32; 2]) { reactor::quiet(*fds); }
 #[swole::bench]
 fn masked() {
 	extern "C" fn handled(_: i32) {}
@@ -3970,7 +4002,7 @@ fn main() { swole::main(); }
 			serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
 		report["benchmarks"].clone()
 	};
-	let first = run(&["current", "workers", "idle", "readiness", "masked"]);
+	let first = run(&["current", "workers", "idle", "readiness", "descriptors", "masked"]);
 	let exact = &first["a/benches/e.rs::current"];
 	assert_eq!(exact["threaded"], false);
 	assert_eq!(exact["head"], run(&["current"])["a/benches/e.rs::current"]["head"]);
