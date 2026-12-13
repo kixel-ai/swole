@@ -465,6 +465,7 @@ pub(crate) fn worker() -> Result<(), String> {
 		d.observe.library(exe, exe);
 	}
 	d.exe = loaded.exe;
+	d.cmdline = argv.iter().flat_map(|arg| arg.as_bytes_with_nul()).copied().collect();
 	d.dynamic = loaded.interpreter_path.is_some();
 	if let Some(path) = loaded.interpreter_path {
 		d.observe.library(Path::new(&path), Path::new(&path));

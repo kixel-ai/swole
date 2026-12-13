@@ -2980,8 +2980,8 @@ fn allowed() -> Vec<usize> {
 
 /// `sim` pins each count to one CPU, so a benchmark that sizes its work and its setup's heap by
 /// the CPUs it may use, and reads its cgroup membership, the kernel's CPU files, and, inside its
-/// measured call, the overcommit policy glibc's allocator reads and the memory it may size a pool
-/// by, counts the same whatever CPUs the run itself may use.
+/// measured call, the overcommit policy glibc's allocator reads, the memory it may size a pool
+/// by, and its own command line, counts the same whatever CPUs the run itself may use.
 #[test]
 fn counts_a_benchmark_sized_by_its_cpus_the_same_on_any_of_them() {
 	let dir = scratch("one-cpu");
@@ -3005,7 +3005,8 @@ fn sized() -> Vec<Box<u64>> {
 }
 
 /// Folds its boxes' addresses, which move with whatever the setup allocated before them, and the
-/// overcommit policy and memory size, which a measured call may read since sim pins them.
+/// overcommit policy, memory size, and command line, which a measured call may read since sim
+/// serves them.
 #[swole::bench(setup = sized)]
 fn sized_by_cpus(boxes: &Vec<Box<u64>>) -> u64 {
 	let overcommit = std::fs::read_to_string("/proc/sys/vm/overcommit_memory").unwrap();
@@ -3019,6 +3020,10 @@ fn sized_by_cpus(boxes: &Vec<Box<u64>>) -> u64 {
 		line.trim_start_matches(':').trim().strip_suffix(" kB").unwrap().parse().unwrap()
 	};
 	assert_eq!([kib("MemTotal"), kib("MemAvailable"), kib("SwapTotal")], [16 << 20, 16 << 20, 0]);
+	let args: Vec<u8> = std::env::args_os().flat_map(|arg| [arg.as_encoded_bytes(), b"\0"].concat()).collect();
+	for own in ["self".to_owned(), "thread-self".to_owned(), std::process::id().to_string()] {
+		assert_eq!(std::fs::read(format!("/proc/{own}/cmdline")).unwrap(), args, "sim serves {own}'s argv");
+	}
 	boxes.iter().fold(kib("MemTotal"), |sum, value| sum.wrapping_mul(31) ^ (&raw const **value as u64 >> 4) ^ **value)
 }
 
