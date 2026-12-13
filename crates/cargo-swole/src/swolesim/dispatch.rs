@@ -51,9 +51,7 @@ pub struct Dbt {
 	/// Each live guest thread, by id.
 	pub threads: BTreeMap<u64, Thread>,
 	pub next_tid: u64,
-	/// The guest thread that last ran.
-	running: u64,
-	/// Whether a guest thread other than the measuring one ran since the count was zeroed.
+	/// Whether another guest thread was live during the count, even if it never took a turn.
 	threaded: bool,
 	pub stats: Stats,
 	pub started: std::time::Instant,
@@ -153,7 +151,6 @@ impl Dbt {
 			xsave_size,
 			threads: BTreeMap::new(),
 			next_tid: 0,
-			running: 0,
 			threaded: false,
 			stats: Stats::default(),
 			started: std::time::Instant::now(),
@@ -373,10 +370,6 @@ impl Dbt {
 		self.sim.shadow = calls.shadow;
 		self.heap.pending = calls.heap;
 		self.observe.lookup = calls.lookup;
-		if self.running != s.tid {
-			self.running = s.tid;
-			self.threaded |= self.mode == 1;
-		}
 	}
 
 	fn zero(&mut self) {
@@ -524,7 +517,6 @@ impl Dbt {
 			self.mode = 0;
 		}
 		self.threaded = false;
-		self.running = self.launch.pid;
 	}
 
 	/// Writes this image's report, as the process ends or replaces it.
@@ -935,7 +927,7 @@ fn client(d: &mut Dbt, s: &mut State, next: u64) {
 		x if x == CT + 1 => {
 			d.drain(s);
 			d.zero();
-			d.threaded = false;
+			d.threaded = d.mode == 1 && d.threads.len() > 1;
 		}
 		x if x == CT + 3 || x == CT => {
 			let name = if x == CT || args[1] == 0 {
@@ -953,6 +945,7 @@ fn client(d: &mut Dbt, s: &mut State, next: u64) {
 			d.heap.start();
 			d.unwind();
 			d.mode = 1;
+			d.threaded |= d.threads.len() > 1;
 		}
 		x if x == CT + 5 => {
 			d.drain(s);
@@ -1609,7 +1602,9 @@ fn yielded(s: &mut State, next: u64) -> Outcome {
 fn clone(d: &mut Dbt, s: &mut State, clone: &thread::Clone, next: u64) -> i64 {
 	let flags = clone.flags;
 	if flags & libc::CLONE_THREAD as u64 != 0 {
-		return thread::spawn(d, s, clone, next);
+		let tid = thread::spawn(d, s, clone, next);
+		d.threaded |= d.mode == 1 && tid > 0;
+		return tid;
 	}
 	// A vfork child that shares memory until it execs is a fork that copies it: the parent
 	// cannot see what the child writes, as only a failed exec's error would show.

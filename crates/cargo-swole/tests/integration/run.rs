@@ -4072,6 +4072,8 @@ fn swolesim_reactor() {
 fn current(rt: &mut tokio::runtime::Runtime) { reactor::current(rt); }
 #[swole::bench(setup = reactor::workers_runtime)]
 fn workers(rt: &mut tokio::runtime::Runtime) { reactor::workers(rt); }
+#[swole::bench(setup = reactor::workers_runtime)]
+fn idle(rt: &mut tokio::runtime::Runtime) { rt.block_on(std::future::ready(())); }
 #[swole::bench]
 fn readiness() { reactor::readiness(); reactor::counter(); }
 #[swole::bench]
@@ -4135,13 +4137,16 @@ fn main() { swole::main(); }
 			serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
 		report["benchmarks"].clone()
 	};
-	let first = run(&["current", "workers", "readiness", "masked"]);
+	let first = run(&["current", "workers", "idle", "readiness", "masked"]);
 	let exact = &first["a/benches/e.rs::current"];
 	assert_eq!(exact["threaded"], false);
 	assert_eq!(exact["head"], run(&["current"])["a/benches/e.rs::current"]["head"]);
-	let workers = &first["a/benches/e.rs::workers"];
-	assert_eq!(workers["threaded"], true);
-	assert!(workers["head"]["instructions"]["lower"].is_number(), "{workers}");
+	for name in ["workers", "idle"] {
+		let row = &first[format!("a/benches/e.rs::{name}")];
+		assert_eq!(row["threaded"], true, "{name}");
+		assert!(row["head"]["instructions"]["lower"].is_number(), "{name}");
+		assert!(row["head"]["instructions"]["upper"].is_number(), "{name}");
+	}
 }
 
 #[test]
