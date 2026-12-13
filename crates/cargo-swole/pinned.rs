@@ -55,8 +55,8 @@ impl Timespec {
 		}
 	}
 
-	/// Nanoseconds, or `None` for a time before the epoch or out of range, which the real call
-	/// then refuses as it would without this library.
+	/// Nanoseconds, or `None` for a malformed time, which the real call refuses as it would without
+	/// this library, or one too far out to count, which it takes as it is.
 	pub fn ns(&self) -> Option<u64> {
 		if self.sec < 0 || !(0..NS as i64).contains(&self.nsec) {
 			return None;
@@ -64,8 +64,10 @@ impl Timespec {
 		(self.sec as u64).checked_mul(NS)?.checked_add(self.nsec as u64)
 	}
 
+	/// Whether a well-formed span is above zero, however far out: a sleep of `Duration::MAX`
+	/// overflows [`Self::ns`] but still waits on real time.
 	pub fn positive(&self) -> bool {
-		self.ns().is_some_and(|ns| ns > 0)
+		self.sec >= 0 && (0..NS as i64).contains(&self.nsec) && (self.sec > 0 || self.nsec > 0)
 	}
 }
 
@@ -100,7 +102,7 @@ pub unsafe fn fill(buf: *mut u8, len: usize) {
 
 // Time: one count of nanoseconds since the process started, shared by every clock.
 
-pub static ELAPSED: AtomicU64 = AtomicU64::new(0);
+static ELAPSED: AtomicU64 = AtomicU64::new(0);
 
 /// Reads the clock that starts at `base`, moving it forward a tick, or a seeded step in a
 /// time-warp run.

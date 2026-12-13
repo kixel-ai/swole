@@ -1218,6 +1218,10 @@ mod clock {
 	#[test]
 	fn native_sleep() { std::thread::sleep(MS); }
 
+	/// A span past u64 nanoseconds, which still waits on real time.
+	#[test]
+	fn endless_sleep() { std::thread::sleep(Duration::MAX); }
+
 	#[tokio::test]
 	async fn async_sleep() { tokio::time::sleep(MS).await; }
 
@@ -1404,6 +1408,7 @@ fn main() {
 		assert!(!out.status.success(), "{report}");
 		for (name, call) in [
 			("native_sleep", "nanosleep"),
+			("endless_sleep", "nanosleep"),
 			("async_sleep", "epoll_"),
 			("expired_poll", "poll"),
 			("expired_futex", "SYS_FUTEX"),
@@ -1419,7 +1424,7 @@ fn main() {
 			let result = failure(&report, &format!("clock::{name}"));
 			assert!(result.contains(call) && result.contains("--real-time"), "{result}");
 		}
-		assert!(report.contains("6 passed, 12 failed"), "{report}");
+		assert!(report.contains("6 passed, 13 failed"), "{report}");
 		let out = strict(
 			&dir,
 			&[
