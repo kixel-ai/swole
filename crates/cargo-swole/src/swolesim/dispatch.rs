@@ -1574,16 +1574,11 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			);
 			// SAFETY: the guest's mask of a[1] bytes, checked above.
 			let mask = unsafe { std::slice::from_raw_parts(a[2] as *const u8, a[1] as usize) };
-			assert!(
-				mask.iter().map(|byte| byte.count_ones()).sum::<u32>() <= 1,
-				"the benchmark asks for more than the one CPU sim pins every count to"
-			);
-			// Every guest thread already runs on the one CPU SwoleSim presents, CPU 0, which a
-			// mask that names no CPU, or another, leaves none of.
-			if mask.first().is_some_and(|byte| byte & 1 != 0) {
-				0
-			} else {
-				-(libc::EINVAL as i64)
+			// Every guest thread already runs one at a time, as on one CPU, whichever a mask names.
+			match mask.iter().map(|byte| byte.count_ones()).sum::<u32>() {
+				0 => -(libc::EINVAL as i64),
+				1 => 0,
+				_ => panic!("the benchmark asks for more than the one CPU sim pins every count to"),
 			}
 		}
 		libc::SYS_fcntl => {
@@ -1818,6 +1813,8 @@ fn unix_address(mem: &Mem, addr: u64, len: u64) -> (bool, Vec<u8>) {
 	);
 	let path = &bytes[family as usize..];
 	match path.split_first() {
+		// An unnamed address, as an autobind's, names no path either.
+		None => (true, Vec::new()),
 		Some((0, name)) => (true, name.to_vec()),
 		_ => (false, path.split(|&b| b == 0).next().unwrap_or_default().to_vec()),
 	}

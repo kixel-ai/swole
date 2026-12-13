@@ -3593,7 +3593,7 @@ unsafe extern "C" {
 	fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
 }
 
-#[swole::bench(args = [1, 3])]
+#[swole::bench(args = [1, 2, 3])]
 fn pinned(mask: u64) -> i32 {
 	// SAFETY: a one-word mask.
 	unsafe { sched_setaffinity(0, 8, &mask) }
@@ -3611,6 +3611,21 @@ fn measured_write(file: &mut std::fs::File) {
 #[swole::bench]
 fn measured_create() {
 	std::fs::write("written.txt", b"x").unwrap();
+}
+
+#[swole::bench]
+fn measured_mkdir() {
+	std::fs::create_dir("written").unwrap();
+}
+
+#[swole::bench]
+fn measured_bind() -> bool {
+	std::os::unix::net::UnixDatagram::bind("written.socket").is_ok()
+}
+
+#[swole::bench]
+fn inet() -> bool {
+	std::net::UdpSocket::bind("127.0.0.1:0").is_ok()
 }
 
 /// A private anonymous page, readable, writable and executable, holding `code`.
@@ -3960,6 +3975,7 @@ fn main() { swole::main(); }
 		"setup_writes",
 		"socketed",
 		"pinned[1]",
+		"pinned[2]",
 	] {
 		let (err, row) = run(name, true, true, "abc");
 		let row = row.unwrap_or_else(|| panic!("{err}"));
@@ -4019,6 +4035,9 @@ fn main() { swole::main(); }
 		("measured_write", "its measured call wrote "),
 		("measured_create", "its measured call called openat on "),
 		("pinned[3]", "asks for more than the one CPU sim pins every count to"),
+		("measured_mkdir", "its measured call called mkdir on "),
+		("measured_bind", "its measured call called bind on "),
+		("inet", "unsupported socket domain 2"),
 		("overflow", "has overflowed its stack"),
 		("overflow", "SwoleSim's guest died of signal 6"),
 		// Its first, unmeasured call replaces the harness with /bin/true.
