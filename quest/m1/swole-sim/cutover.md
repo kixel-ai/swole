@@ -41,7 +41,6 @@ Implementation guidance:
 ## Required
 
 - [SwoleSim runs tokio runtimes with epoll and eventfd](/quest/m1/swole-sim/epoll.md) - three of `moq`'s counted targets build one
-- [SwoleSim reports no files for a benchmark that reads none](/quest/m1/swole-sim/loader-files.md) - `counts_allocations_as_a_global_allocator_does`'s clean row
 
 ## Closes
 

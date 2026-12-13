@@ -27,6 +27,10 @@ pub struct Trace {
 	/// (`-> <target>`), an open or access mode (`mode=<mode>`), a statx mask (`mask=<mask>`),
 	/// and the call's flags (`flags=<hex>`). A process's look under `/proc/self/` at itself is left out.
 	pub files: BTreeSet<String>,
+	/// The dynamic loader's reads as it searched for libraries, in `files`' form: in the environment
+	/// hash, since which candidate it found is an input, but not in the reported `files`, which name
+	/// what the program itself read.
+	pub(crate) loader: BTreeSet<String>,
 	/// Loaded object bytes, including the ELF interpreter, outside the benchmark itself.
 	pub(crate) libraries: BTreeMap<PathBuf, String>,
 	/// The launch's full environment identity when setup read its pointer array directly.
@@ -531,7 +535,7 @@ impl Trace {
 				.map_err(|_| format!("its trace holds a line swole cannot read: {line}"))?;
 			let fd_stat = descriptor_stat(call, flags);
 			let measured = match phase {
-				"setup" => false,
+				"setup" | "loader" => false,
 				"measured" => true,
 				_ => return Err(format!("its trace holds a line swole cannot read: {line}")),
 			};
@@ -581,7 +585,11 @@ impl Trace {
 				if let Some(opened) = observation.filter(|_| !quota) {
 					self.opened.entry(entry.clone()).or_default().insert(opened);
 				}
-				self.files.insert(entry);
+				if phase == "loader" {
+					self.loader.insert(entry);
+				} else {
+					self.files.insert(entry);
+				}
 			}
 		}
 		if !ended {
@@ -670,6 +678,7 @@ impl Trace {
 				.extend(values.iter().cloned());
 		}
 		self.files.extend(other.files.iter().cloned());
+		self.loader.extend(other.loader.iter().cloned());
 		self.libraries
 			.extend(other.libraries.iter().map(|(path, hash)| (path.clone(), hash.clone())));
 		self.environment_arrays.extend(other.environment_arrays.iter().cloned());
@@ -691,6 +700,7 @@ impl Trace {
 		let mut host: BTreeSet<_> = self
 			.files
 			.iter()
+			.chain(&self.loader)
 			.filter_map(|line| {
 				// A line the preload wrote parses; one that does not is the host's.
 				let Some(entry) = Entry::parse(line) else {
@@ -1812,6 +1822,31 @@ mod tests {
 		assert_eq!(
 			trace.host(&roots, true, &mut Digests::new()).unwrap(),
 			BTreeSet::from(["open 0 /dev/fd/0".to_owned(), "open 0 /dev/stdin".to_owned()])
+		);
+	}
+
+	#[test]
+	fn keeps_the_loaders_search_in_the_series_but_out_of_its_files() {
+		let mut trace = Trace::default();
+		trace
+			.parse(
+				"loader openat 2 524288 /opt/lib/glibc-hwcaps/x86-64-v3/libc.so.6 \n\
+				 loader fstatat 2 0 /etc/ld.so.cache \n\
+				 setup statx 2 0 /etc/missing\n\
+				 end\n",
+			)
+			.unwrap();
+		assert_eq!(trace.files(Path::new("/checkout")), ["statx 2 /etc/missing"]);
+		let owned = BTreeMap::new();
+		let roots = Roots::new(&owned, Path::new("/checkout"), [std::env::temp_dir()]);
+		// A probe that found another candidate splits the series as any other read does.
+		assert_eq!(
+			trace.host(&roots, true, &mut Digests::new()).unwrap(),
+			BTreeSet::from([
+				"fstatat 2 /etc/ld.so.cache".to_owned(),
+				"openat 2 /opt/lib/glibc-hwcaps/x86-64-v3/libc.so.6".to_owned(),
+				"statx 2 /etc/missing".to_owned(),
+			])
 		);
 	}
 

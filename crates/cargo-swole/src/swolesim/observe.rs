@@ -38,6 +38,11 @@ pub struct Observations {
 	launch: Vec<(Vec<u8>, String)>,
 	environ: std::ops::Range<u64>,
 	interpreter: std::ops::Range<u64>,
+	/// The code whose syscalls are the dynamic loader's library search: glibc's interpreter, but
+	/// none under musl, whose interpreter is libc itself and so makes the program's own calls.
+	search: std::ops::Range<u64>,
+	/// Whether the dynamic loader made the syscall in flight.
+	loader: bool,
 	/// The running guest thread's lookup in flight.
 	pub lookup: Option<Lookup>,
 	lines: Vec<String>,
@@ -85,6 +90,12 @@ impl Observations {
 			launch,
 			environ: loaded.environ.clone(),
 			interpreter: loaded.interpreter.clone(),
+			search: match &loaded.interpreter_path {
+				Some(path) if !path.rsplit('/').next().unwrap_or(path).starts_with("ld-musl-") => {
+					loaded.interpreter.clone()
+				}
+				_ => 0..0,
+			},
 			aliases,
 			..Self::default()
 		};
@@ -334,11 +345,22 @@ impl Observations {
 		}
 	}
 
+	/// Notes where the syscall about to be observed was made. The dynamic loader's library search
+	/// is tagged `loader`: an input like setup's, which the runner keeps out of the reported `files`.
+	pub fn syscall(&mut self, pc: u64) {
+		self.loader = self.search.contains(&pc);
+	}
+
+	fn phase(&self) -> &'static str {
+		if self.loader { "loader" } else { "setup" }
+	}
+
 	/// Records the result and rejects a host input taken during a measured call.
 	pub fn file(&mut self, measured: bool, call: &str, result: i64, flags: i32, path: &Path, detail: &[u8]) {
 		assert!(!measured, "its measured call called {call} on {}", path.display());
 		self.record(format!(
-			"setup {call} {} {flags} {} {}",
+			"{} {call} {} {flags} {} {}",
+			self.phase(),
 			(-result).max(0),
 			field(path.as_os_str().as_bytes()),
 			field(detail)
@@ -366,7 +388,8 @@ impl Observations {
 			Err(_) => "unknown".to_owned(),
 		};
 		self.record(format!(
-			"setup {call} 0 {flags} {}  {} {stamp}",
+			"{} {call} 0 {flags} {}  {} {stamp}",
+			self.phase(),
 			field(path.as_os_str().as_bytes()),
 			field(resolved.as_os_str().as_bytes()),
 		));
