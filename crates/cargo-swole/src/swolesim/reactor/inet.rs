@@ -57,7 +57,7 @@ pub(super) fn socket(d: &mut Dbt, [domain, flags, protocol, ..]: [u64; 6]) -> i6
 	) as i64
 }
 
-fn load<const N: usize>(d: &Dbt, addr: u64) -> [u8; N] {
+pub(super) fn load<const N: usize>(d: &Dbt, addr: u64) -> [u8; N] {
 	check(d, addr, N);
 	// SAFETY: a checked guest range. Every byte pattern is valid and alignment is one.
 	unsafe { (addr as *const [u8; N]).read() }
@@ -150,7 +150,7 @@ impl Socket {
 
 	fn lookup(&self, d: &Dbt, port: u16) -> Option<Rc<File>> {
 		let udp = self.datagram();
-		d.reactor.0.values().find_map(|desc| {
+		d.reactor.files.values().find_map(|desc| {
 			let Kind::Inet(other) = &desc.file.kind else {
 				return None;
 			};
@@ -169,7 +169,7 @@ impl Socket {
 		let udp = self.datagram();
 		let occupied: BTreeSet<_> = d
 			.reactor
-			.0
+			.files
 			.values()
 			.filter_map(|desc| {
 				let Kind::Inet(other) = &desc.file.kind else {
@@ -476,7 +476,7 @@ impl Batch {
 				.unwrap();
 			check(d, ptr, size_of::<libc::mmsghdr>());
 			let io = Transfer::new(d, self.call, [0, ptr, flags as u64, 0, 0, 0], true);
-			let ret = io.run(d, s, file);
+			let ret = io.run(d, &mut s.pending, file);
 			if ret < 0 {
 				let block = !file.nonblock.get() && self.flags & (libc::MSG_DONTWAIT | libc::MSG_WAITFORONE) == 0;
 				if self.done == 0 || (ret == AGAIN && block) {

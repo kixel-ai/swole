@@ -346,6 +346,19 @@ Internet socket. Binding a wildcard address or naming a destination outside thes
 addresses fails the run. Counts cover the guest code that uses the sockets. Use `bench`
 to measure the host network stack.
 
+`io_uring` drives those sockets too, as `moq-uring` does. SwoleSim keeps the submission and
+completion rings in memory it maps at the guest's next free anonymous address, and runs each
+request as the matching nonblocking call: one that would block completes once its socket can,
+even if the guest only reads the completion queue without entering. It handles the NOP,
+SENDMSG, RECVMSG (multishot too, into a registered provided-buffer ring), FUTEX_WAIT (which a
+plain `FUTEX_WAKE` completes) and ASYNC_CANCEL requests; the CQSIZE, CLAMP, SUBMIT_ALL,
+COOP_TASKRUN, TASKRUN_FLAG, SINGLE_ISSUER, DEFER_TASKRUN and NO_SQARRAY setup flags; waits
+with a signal mask and a relative or absolute timeout on the guest clock; and completions past
+a full queue, held until the guest makes room. It reports only the features it honors:
+SINGLE_MMAP, NODROP, SUBMIT_STABLE, EXT_ARG and MIN_TIMEOUT, without a minimum wait. Any other
+opcode, setup, enter, SQE or register flag, or a request on a host descriptor, fails the run
+naming it, as does a fork while a ring is open.
+
 Each job's output sits under `target/swole/jobs-*`, beside the report each of its processes'
 images writes. Each
 run takes a directory of its own there, so runs in one tree never read each other's reports, and removes it when it
