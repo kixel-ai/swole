@@ -2962,8 +2962,8 @@ fn allowed() -> Vec<usize> {
 
 /// `sim` pins each count to one CPU, so a benchmark that sizes its work and its setup's heap by
 /// the CPUs it may use, and reads its cgroup membership, the kernel's CPU files, and, inside its
-/// measured call, the overcommit policy glibc's allocator reads, counts the same whatever CPUs the
-/// run itself may use.
+/// measured call, the overcommit policy glibc's allocator reads and the memory it may size a pool
+/// by, counts the same whatever CPUs the run itself may use.
 #[test]
 fn counts_a_benchmark_sized_by_its_cpus_the_same_on_any_of_them() {
 	let dir = scratch("one-cpu");
@@ -2987,12 +2987,18 @@ fn sized() -> Vec<Box<u64>> {
 }
 
 /// Folds its boxes' addresses, which move with whatever the setup allocated before them, and the
-/// overcommit policy, which a measured call may read since sim pins it.
+/// overcommit policy and memory size, which a measured call may read since sim pins them.
 #[swole::bench(setup = sized)]
 fn sized_by_cpus(boxes: &Vec<Box<u64>>) -> u64 {
 	let overcommit = std::fs::read_to_string("/proc/sys/vm/overcommit_memory").unwrap();
 	assert_eq!(overcommit, "0\n", "sim serves Linux's default overcommit policy");
-	boxes.iter().fold(0, |sum, value| sum.wrapping_mul(31) ^ (&raw const **value as u64 >> 4) ^ **value)
+	let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap();
+	let kib = |key: &str| -> u64 {
+		let line = meminfo.lines().find_map(|line| line.strip_prefix(key)).unwrap();
+		line.trim_start_matches(':').trim().strip_suffix(" kB").unwrap().parse().unwrap()
+	};
+	assert_eq!([kib("MemTotal"), kib("MemAvailable"), kib("SwapTotal")], [16 << 20, 16 << 20, 0]);
+	boxes.iter().fold(kib("MemTotal"), |sum, value| sum.wrapping_mul(31) ^ (&raw const **value as u64 >> 4) ^ **value)
 }
 
 fn main() {

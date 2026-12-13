@@ -578,8 +578,11 @@ impl Transfer {
 
 #[derive(Clone, Copy)]
 pub enum Sleep {
-	Io { timed: bool },
-	Futex { addr: u64, expected: u32 },
+	Io {
+		timed: bool,
+	},
+	/// An untimed futex wait, whose word matched when it slept.
+	Futex,
 }
 
 // A futex wake may already have completed in the kernel while its thread queues
@@ -596,20 +599,10 @@ pub fn check_deadlock(d: &mut Dbt, current: u64) {
 	{
 		return;
 	}
-	// An about-to-enter futex may still return EAGAIN without a wake.
-	if let Some(Sleep::Futex { addr, expected }) = d.threads.get(&current).and_then(|t| t.sleep) {
-		if !addr.is_multiple_of(4) || !d.mem.find(addr).is_some_and(|(_, map)| map.prot & libc::PROT_READ != 0) {
-			return;
-		}
-		// SAFETY: a readable, aligned guest word under the dispatcher lock.
-		if unsafe { (addr as *const u32).read() } != expected {
-			return;
-		}
-	}
 	let mut verifying = false;
 	if !d.checking_waits {
 		for (&tid, thread) in &mut d.threads {
-			if tid != current && matches!(thread.sleep, Some(Sleep::Futex { .. })) {
+			if tid != current && matches!(thread.sleep, Some(Sleep::Futex)) {
 				thread.sleep = None;
 				signal::interrupt(thread.host);
 				verifying = true;
