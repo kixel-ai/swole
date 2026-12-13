@@ -102,6 +102,7 @@ fn fixture() {
 			request(ZERO_STATS, 0);
 			request(START_INSTRUMENTATION, 0);
 			if list == "uring" {
+				uring::descriptors();
 				uring::exchange();
 			} else {
 				uring::parked();

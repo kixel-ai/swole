@@ -1,6 +1,8 @@
 //! io_uring as moq-uring drives it, exercised both on Linux directly and under SwoleSim.
+use std::io::Write;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::AtomicU32;
 use std::time::{Duration, Instant};
 
@@ -66,6 +68,13 @@ impl Message {
 		msg
 	}
 
+	fn stream(bytes: &mut [u8]) -> Box<Self> {
+		let mut msg = Self::new(bytes);
+		msg.hdr.msg_name = std::ptr::null_mut();
+		msg.hdr.msg_namelen = 0;
+		msg
+	}
+
 	fn to(bytes: &mut [u8], to: &UdpSocket) -> Box<Self> {
 		let mut msg = Self::new(bytes);
 		let addr = to.local_addr().unwrap();
@@ -115,6 +124,76 @@ pub(super) fn exchange() {
 	futex(&mut ring);
 	timeouts(&mut ring);
 	overflow();
+	hangup();
+	eof();
+}
+
+/// Finishing a receive on a closed socket must also complete a pending read of the peer's EOF.
+fn eof() {
+	let (a, mut b) = UnixStream::pair().unwrap();
+	let mut ring = IoUring::new(2).unwrap();
+	let mut bytes = [[0]; 2];
+	let mut messages = bytes.each_mut().map(|byte| Message::stream(byte));
+	for (fd, msg) in [a.as_raw_fd(), b.as_raw_fd()].into_iter().zip(&mut messages) {
+		push(
+			&mut ring,
+			&opcode::RecvMsg::new(types::Fd(fd), &raw mut msg.hdr)
+				.build()
+				.user_data(fd as u64),
+		);
+	}
+	assert_eq!(ring.submit().unwrap(), 2);
+	drop(a);
+	b.write_all(b"x").unwrap();
+	ring.submit_and_wait(2).unwrap();
+	let done = reap(&mut ring);
+	assert!(done.contains(&(b.as_raw_fd() as u64, 0, 0)), "{done:?}");
+	assert_eq!(bytes[0], *b"x");
+}
+
+/// Only in the isolated guest, where no other test can take either descriptor.
+pub(super) fn descriptors() {
+	let (a, b) = pair();
+	let expected = (a.as_raw_fd(), b.as_raw_fd());
+	drop((a, b));
+	let ring = ring();
+	let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+	assert_eq!((ring.as_raw_fd(), socket.as_raw_fd()), expected);
+}
+
+/// Cancelling the last receive releases the closed socket and raises a new edge on its peer.
+fn hangup() {
+	let (a, b) = UnixStream::pair().unwrap();
+	let mut ring = IoUring::new(2).unwrap();
+	let mut byte = [0];
+	let mut into = Message::stream(&mut byte);
+	push(
+		&mut ring,
+		&opcode::RecvMsg::new(types::Fd(a.as_raw_fd()), &raw mut into.hdr)
+			.build()
+			.user_data(1),
+	);
+	assert_eq!(ring.submit().unwrap(), 1);
+	// SAFETY: ep and b stay open for both waits, with room for one event.
+	unsafe {
+		let ep = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+		let mut event = libc::epoll_event {
+			events: (libc::EPOLLOUT | libc::EPOLLET) as u32,
+			u64: 0,
+		};
+		assert_eq!(libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, b.as_raw_fd(), &mut event), 0);
+		assert_eq!(libc::epoll_wait(ep, &mut event, 1, 0), 1);
+		drop(a);
+		assert_eq!(libc::epoll_wait(ep, &mut event, 1, 0), 0);
+		push(&mut ring, &opcode::AsyncCancel::new(1).build().user_data(2));
+		ring.submit_and_wait(2).unwrap();
+		let mut done = reap(&mut ring);
+		done.sort_unstable();
+		assert_eq!(done, [(1, -libc::ECANCELED, 0), (2, 0, 0)]);
+		assert_eq!(libc::epoll_wait(ep, &mut event, 1, 60_000), 1);
+		assert_ne!(event.events & libc::EPOLLHUP as u32, 0);
+		assert_eq!(libc::close(ep), 0);
+	}
 }
 
 /// Each datagram lands in the next provided buffer behind its header, name and control
@@ -287,6 +366,7 @@ fn overflow() {
 /// A ring's owner parks in io_uring_enter until another thread's datagram and futex wake
 /// complete its requests.
 pub(super) fn parked() {
+	shared();
 	let mut ring = ring();
 	let (a, b) = pair();
 	let word = std::sync::Arc::new(AtomicU32::new(0));
@@ -325,6 +405,27 @@ pub(super) fn parked() {
 	assert_eq!(done, [(1, 4, 0), (2, 0, 0)]);
 	assert_eq!(&bytes, b"ping");
 	waker.join().unwrap();
+}
+
+/// The first completion proves the waiter entered before the second thread submits its NOP.
+fn shared() {
+	let mut ring = IoUring::new(2).unwrap();
+	push(&mut ring, &opcode::Nop::new().build().user_data(1));
+	std::thread::scope(|scope| {
+		let waiter = scope.spawn(|| ring.submit_and_wait(2).unwrap());
+		// SAFETY: the waiter only enters the ring. This thread alone accesses both queues.
+		unsafe {
+			while ring.completion_shared().is_empty() {
+				std::thread::yield_now();
+			}
+			ring.submission_shared()
+				.push(&opcode::Nop::new().build().user_data(2))
+				.unwrap();
+		}
+		assert_eq!(ring.submit().unwrap(), 1);
+		assert_eq!(waiter.join().unwrap(), 1);
+	});
+	assert_eq!(reap(&mut ring), [(1, 0, 0), (2, 0, 0)]);
 }
 
 /// What SwoleSim refuses, by the fixture case that submits it.

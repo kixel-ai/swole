@@ -2307,9 +2307,9 @@ fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 	let ring = (flags & libc::MAP_ANONYMOUS == 0)
 		.then(|| d.reactor.region(fd, off, len))
 		.flatten();
-	let (fd, off) = match ring {
-		None => (fd, off),
-		Some(Ok((fd, off))) => (fd, off),
+	let off = match ring {
+		None => off,
+		Some(Ok(offset)) => offset,
 		Some(Err(e)) => return e,
 	};
 	assert!(

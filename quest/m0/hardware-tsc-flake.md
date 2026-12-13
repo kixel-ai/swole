@@ -6,7 +6,7 @@
 
 ## Plan
 
-The assertion `rdtscp() > rdtsc()` reads two instructions back to back. Natively the thread can migrate between them, and per-vCPU TSC offsets in a VM can then make the second read smaller. First reproduce it without loading the host: pin the bench to two cores with `taskset` and inject a yield between the reads. Then keep the ordering check only where it is a real invariant. Under `sim`, SwoleSim's pinned clock must advance between the two reads, and that is the property the fixture guards. Natively, either drop the check or read both on one pinned core.
+The fixture compares a raw RDTSC timestamp with `timestamp ^ TSC_AUX` from its RDTSCP helper. A nonzero CPU identifier can reverse that comparison even on one core. Reproduce it with fixed inputs, for example, timestamps 64 and 96 with AUX 64 yield 64 and 32. Return the timestamp and AUX separately, compare the raw counters, then mix AUX into the spin count so the benchmark still exercises both outputs. Verify the native fixture and the repeatability of its counts under `sim`.
 
 ## Hosts
 

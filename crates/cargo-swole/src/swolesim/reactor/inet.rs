@@ -457,8 +457,9 @@ pub(super) fn syscall(d: &mut Dbt, file: &File, nr: i64, a: [u64; 6]) -> i64 {
 				&& let Some(peer) = stream.tx.upgrade()
 			{
 				peer.eof.set(true);
+				drop(peer);
 				changed(d, INPUT | RDHUP, |f| {
-					f.stream().is_some_and(|s| Rc::ptr_eq(&s.rx, &peer))
+					f.stream().is_some_and(|s| stream.tx.ptr_eq(&Rc::downgrade(&s.rx)))
 				});
 			}
 			0

@@ -375,23 +375,26 @@ fn fcntl(reactor: &mut Reactor, fd: i32, op: i32, arg: i32) -> i64 {
 }
 
 pub fn forget(d: &mut Dbt, fd: i32) {
-	let Some(desc) = d.reactor.files.remove(&fd) else {
-		return;
-	};
-	if Rc::strong_count(&desc.file) == 1 {
-		let peers = match &desc.file.kind {
-			Kind::Inet(socket) => socket.peers(),
-			Kind::Stream(stream) => vec![stream.tx.clone()],
-			_ => Vec::new(),
-		};
-		drop(desc);
-		// A listener can still own the far ends of unaccepted connections.
-		changed(d, HUP, |target| {
-			target
-				.stream()
-				.is_some_and(|stream| peers.iter().any(|peer| peer.ptr_eq(&Rc::downgrade(&stream.rx))))
-		});
+	if let Some(desc) = d.reactor.files.remove(&fd) {
+		release(d, desc.file);
 	}
+}
+
+/// A blocked syscall or ring request can outlive the last descriptor for its socket.
+fn release(d: &mut Dbt, file: Rc<File>) {
+	let Some(file) = Rc::into_inner(file) else { return };
+	let peers = match file.kind {
+		Kind::Inet(socket) => socket.peers(),
+		Kind::Stream(stream) => vec![stream.tx],
+		Kind::Uring(ring) => return ring.release(d),
+		_ => return,
+	};
+	// A listener can still own the far ends of unaccepted connections.
+	changed(d, HUP, |target| {
+		target
+			.stream()
+			.is_some_and(|stream| peers.iter().any(|peer| peer.ptr_eq(&Rc::downgrade(&stream.rx))))
+	});
 }
 
 // Each eventfd write can wake an edge-triggered reader, even if the previous
@@ -644,13 +647,16 @@ impl Transfer {
 					self.received(d, 0, 0);
 				}
 				drop(bytes);
+				// A receive completed by this write can release the peer's last file.
+				// Let its buffer disappear then, so the next request can observe EOF.
+				drop(peer);
 				if n > 0 && self.flags & libc::MSG_PEEK == 0 {
 					changed(d, direction, |target| {
 						target.stream().is_some_and(|stream| {
 							if self.write {
-								Rc::ptr_eq(&stream.rx, queue)
+								tx.ptr_eq(&Rc::downgrade(&stream.rx))
 							} else {
-								stream.tx.ptr_eq(&Rc::downgrade(queue))
+								stream.tx.ptr_eq(&Rc::downgrade(&rx))
 							}
 						})
 					});
@@ -804,6 +810,11 @@ impl Wait {
 		)
 	}
 
+	fn finish(self, d: &mut Dbt, result: i64) -> Outcome {
+		release(d, self.file);
+		Outcome::Return(result)
+	}
+
 	pub fn resume(mut self, d: &mut Dbt, s: &mut State, expired: bool) -> Outcome {
 		match self.op {
 			Operation::Poll {
@@ -812,7 +823,7 @@ impl Wait {
 				let ready = poll(d, &self.file, addr, max);
 				if ready != 0 {
 					s.sigmask = original;
-					return Outcome::Return(ready);
+					return self.finish(d, ready);
 				}
 				return self.idle(d, s, expired, 0);
 			}
@@ -824,7 +835,7 @@ impl Wait {
 			} => {
 				if uring::completions(&self.file) >= min {
 					s.sigmask = original;
-					return Outcome::Return(submitted);
+					return self.finish(d, submitted);
 				}
 				// Linux reports what it submitted over the wait's own failure.
 				let timeout = if submitted > 0 {
@@ -845,7 +856,7 @@ impl Wait {
 		if ret == AGAIN && !self.file.nonblock.get() && flags & libc::MSG_DONTWAIT == 0 {
 			Outcome::Block(Blocked::Io(self))
 		} else {
-			Outcome::Return(ret)
+			self.finish(d, ret)
 		}
 	}
 
@@ -861,13 +872,14 @@ impl Wait {
 		{
 			d.clock = d.clock.max(*limit);
 			s.sigmask = *original;
-			return Outcome::Return(timeout);
+			return self.finish(d, timeout);
 		}
 		Outcome::Block(Blocked::Io(self))
 	}
 
-	pub fn interrupted(&self, d: &mut Dbt, s: &mut State, restart: bool) -> super::dispatch::Step {
+	pub fn interrupted(self, d: &mut Dbt, s: &mut State, restart: bool) -> super::dispatch::Step {
 		let next = self.next;
+		release(d, self.file);
 		match self.op {
 			Operation::Enter {
 				submitted, original, ..

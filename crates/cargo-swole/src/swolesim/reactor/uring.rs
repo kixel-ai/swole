@@ -4,7 +4,7 @@
 //! again whenever a reactor file changes, so a guest can reap its completion without entering.
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -12,7 +12,7 @@ use super::super::dispatch::{self, Outcome};
 use super::super::mem;
 use super::{
 	AGAIN, Dbt, Drive, File, INPUT, INVALID, Kind, Operation, Reactor, Report, State, Transfer, Wait, check, inet,
-	read_word, wake,
+	read_word, release, wake,
 };
 
 const OFF_SQ_RING: u64 = 0;
@@ -27,8 +27,8 @@ const SETUP_TASKRUN_FLAG: u32 = 1 << 9;
 const SETUP_SINGLE_ISSUER: u32 = 1 << 12;
 const SETUP_DEFER_TASKRUN: u32 = 1 << 13;
 const SETUP_NO_SQARRAY: u32 = 1 << 16;
-// Requests complete as soon as they can, so the task-running flags change only when the
-// kernel would run work nobody can observe the timing of.
+// Completion is eager even with DEFER_TASKRUN. A guest polling the CQ can see a result
+// before Linux would run the task work, so it may make fewer enter calls.
 const SETUP: u32 = SETUP_CQSIZE
 	| SETUP_CLAMP
 	| SETUP_SUBMIT_ALL
@@ -106,7 +106,6 @@ pub(super) struct Ring {
 
 /// The rings, then the SQEs, in one memfd, and the reactor's view of it.
 struct Memory {
-	fd: OwnedFd,
 	view: *mut u8,
 	len: usize,
 	/// The bytes of the rings region, where the SQEs start.
@@ -121,7 +120,7 @@ impl Drop for Memory {
 }
 
 impl Memory {
-	fn new(rings: u64, sqes: u64) -> Self {
+	fn new(rings: u64, sqes: u64) -> (Self, OwnedFd) {
 		let len = rings + sqes;
 		// SAFETY: a fresh descriptor this process owns, sized and mapped once.
 		unsafe {
@@ -142,12 +141,14 @@ impl Memory {
 				0,
 			);
 			assert_ne!(view, libc::MAP_FAILED, "cannot map io_uring rings");
-			Self {
+			(
+				Self {
+					view: view.cast(),
+					len: len as usize,
+					rings,
+				},
 				fd,
-				view: view.cast(),
-				len: len as usize,
-				rings,
-			}
+			)
 		}
 	}
 
@@ -211,6 +212,12 @@ enum Op {
 }
 
 impl Request {
+	fn release(self, d: &mut Dbt) {
+		if let Op::Transfer { file, .. } | Op::Multishot { file, .. } = self.op {
+			release(d, file);
+		}
+	}
+
 	/// Posts what can complete now, returning whether it still waits.
 	fn run(&self, d: &mut Dbt, ring: &Ring) -> bool {
 		// io_uring sends with MSG_NOSIGNAL, so no transfer raises SIGPIPE.
@@ -277,11 +284,17 @@ pub(super) fn received(d: &mut Dbt, out: u64, flags: i32, control: usize) {
 }
 
 impl Ring {
-	fn new(sq_entries: u32, cq_entries: u32, sqarray: bool) -> Self {
+	pub(super) fn release(self, d: &mut Dbt) {
+		for request in self.requests.into_inner() {
+			request.release(d);
+		}
+	}
+
+	fn new(sq_entries: u32, cq_entries: u32, sqarray: bool) -> (Self, OwnedFd) {
 		let cqes_end = at::CQES + cq_entries * CQE;
 		let array = sqarray.then_some(cqes_end);
 		let rings = mem::up(u64::from(cqes_end) + array.map_or(0, |_| 4 * u64::from(sq_entries)));
-		let memory = Memory::new(rings, mem::up(SQE * u64::from(sq_entries)));
+		let (memory, fd) = Memory::new(rings, mem::up(SQE * u64::from(sq_entries)));
 		for (offset, value) in [
 			(at::SQ_MASK, sq_entries - 1),
 			(at::CQ_MASK, cq_entries - 1),
@@ -290,15 +303,18 @@ impl Ring {
 		] {
 			memory.word(offset).store(value, Ordering::Relaxed);
 		}
-		Self {
-			memory,
-			sq_entries,
-			cq_entries,
-			array,
-			requests: RefCell::default(),
-			backlog: RefCell::default(),
-			groups: RefCell::default(),
-		}
+		(
+			Self {
+				memory,
+				sq_entries,
+				cq_entries,
+				array,
+				requests: RefCell::default(),
+				backlog: RefCell::default(),
+				groups: RefCell::default(),
+			},
+			fd,
+		)
 	}
 
 	fn word(&self, offset: u32) -> &AtomicU32 {
@@ -518,15 +534,18 @@ impl Ring {
 					"unsupported io_uring cancel flags {op_flags:#x}"
 				);
 				let all = op_flags & CANCEL_ALL != 0;
-				let mut found = 0;
-				self.requests.borrow_mut().retain(|request| {
-					let hit = request.user_data == addr && (all || found == 0);
-					if hit {
-						found += 1;
-						self.post(addr, -(libc::ECANCELED as i64), 0);
-					}
-					!hit
-				});
+				// Releasing a socket can drive this ring again. Remove every match first.
+				let cancelled: Vec<_> = self
+					.requests
+					.borrow_mut()
+					.extract_if(.., |request| request.user_data == addr)
+					.take(if all { usize::MAX } else { 1 })
+					.collect();
+				let found = cancelled.len() as i64;
+				for request in cancelled {
+					self.post(addr, -(libc::ECANCELED as i64), 0);
+					request.release(d);
+				}
 				let res = match found {
 					0 => -(libc::ENOENT as i64),
 					n if all => n,
@@ -544,16 +563,15 @@ impl Ring {
 }
 
 impl Reactor {
-	/// Where a guest mapping of an io_uring descriptor at `offset` lands: the ring's memfd and its
-	/// offset there. None for any other descriptor.
-	pub fn region(&self, fd: i32, offset: u64, len: u64) -> Option<Result<(i32, u64), i64>> {
+	/// The backing offset of a guest ring mapping, or None for any other descriptor.
+	pub fn region(&self, fd: i32, offset: u64, len: u64) -> Option<Result<u64, i64>> {
 		let Kind::Uring(ring) = &self.files.get(&fd)?.file.kind else {
 			return None;
 		};
 		let memory = &ring.memory;
 		Some(match offset {
-			OFF_SQ_RING | OFF_CQ_RING if len <= memory.rings => Ok((memory.fd.as_raw_fd(), 0)),
-			OFF_SQES if len <= memory.len as u64 - memory.rings => Ok((memory.fd.as_raw_fd(), memory.rings)),
+			OFF_SQ_RING | OFF_CQ_RING if len <= memory.rings => Ok(0),
+			OFF_SQES if len <= memory.len as u64 - memory.rings => Ok(memory.rings),
 			_ => Err(INVALID),
 		})
 	}
@@ -582,10 +600,15 @@ pub(super) fn drive(d: &mut Dbt) {
 		for file in rings(d) {
 			let Kind::Uring(ring) = &file.kind else { unreachable!() };
 			let requests = ring.requests.take();
-			let mut waiting: Vec<_> = requests.into_iter().filter(|request| request.run(d, ring)).collect();
-			let mut list = ring.requests.borrow_mut();
-			waiting.append(&mut list);
-			*list = waiting;
+			let waiting = requests.into_iter().filter_map(|request| {
+				if request.run(d, ring) {
+					Some(request)
+				} else {
+					request.release(d);
+					None
+				}
+			});
+			ring.requests.replace(waiting.collect());
 		}
 		if d.reactor.driving == Drive::Running {
 			break;
@@ -677,7 +700,7 @@ fn setup(d: &mut Dbt, entries: u32, params: u64) -> i64 {
 	} else {
 		2 * sq
 	};
-	let ring = Ring::new(sq, cq, flags & SETUP_NO_SQARRAY == 0);
+	let (ring, fd) = Ring::new(sq, cq, flags & SETUP_NO_SQARRAY == 0);
 	let mut put = |offset: usize, value: u32| p[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
 	put(0, sq);
 	put(4, cq);
@@ -710,8 +733,12 @@ fn setup(d: &mut Dbt, entries: u32, params: u64) -> i64 {
 		put(40 + 4 * i, offset);
 	}
 	inet::store(d, params, &p);
-	// Linux opens every ring close-on-exec.
-	d.reactor.open(Kind::Uring(ring), libc::O_CLOEXEC) as i64
+	// The guest owns the memfd itself, so a ring takes one descriptor even across dup and close.
+	let file = Rc::new(File {
+		kind: Kind::Uring(ring),
+		nonblock: Cell::new(false),
+	});
+	d.reactor.insert(fd.into_raw_fd(), libc::O_CLOEXEC, file) as i64
 }
 
 /// The ring `fd` names, or Linux's error for another reactor descriptor.
@@ -771,7 +798,12 @@ fn enter(d: &mut Dbt, s: &mut State, [fd, count, min, flags, arg, size]: [u64; 6
 		mask = Some(read_word(d, arg));
 	}
 	let Kind::Uring(ring) = &file.kind else { unreachable!() };
+	let tail = ring.word(at::CQ_TAIL).load(Ordering::Relaxed);
 	let submitted = ring.submit(d, count as u32);
+	// A NOP or cancel can complete without changing any socket a waiter would wake on.
+	if ring.word(at::CQ_TAIL).load(Ordering::Relaxed) != tail {
+		wake(d);
+	}
 	if flags & ENTER_GETEVENTS == 0 {
 		return Outcome::Return(submitted);
 	}
@@ -781,7 +813,7 @@ fn enter(d: &mut Dbt, s: &mut State, [fd, count, min, flags, arg, size]: [u64; 6
 	}
 	let min = (min as u32).min(ring.cq_entries);
 	Wait {
-		file: file.clone(),
+		file,
 		next,
 		op: Operation::Enter {
 			submitted,
