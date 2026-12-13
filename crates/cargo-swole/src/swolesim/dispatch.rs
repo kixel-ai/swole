@@ -3,6 +3,7 @@
 //! and deliver the guest's signals before it resumes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufWriter, Write};
 use std::os::unix::ffi::OsStrExt as _;
 
 use super::jit::{self, Exit, Jit, Special};
@@ -13,6 +14,7 @@ use super::state::{self, State, reg};
 use super::symbols::Symbolizer;
 use super::thread::{self, Thread};
 use super::{Cpuid, Dump, Report, process, reactor, signal};
+use crate::inputs::Detail;
 
 struct VirtualFile {
 	path: &'static str,
@@ -547,18 +549,13 @@ impl Dbt {
 		// SAFETY: getpid has no preconditions.
 		let path = dir.join(format!("{}-{}.json", unsafe { libc::getpid() }, self.launch.image));
 		let result = std::fs::File::create(&path).expect("cannot create SwoleSim result");
-		let trace = self.observe.output();
-		let dumps = std::mem::take(&mut self.dumps);
-		let libraries = std::mem::take(&mut self.observe.libraries);
-		let metadata = std::mem::take(&mut self.observe.metadata);
+		let mut result = BufWriter::new(result);
 		serde_json::to_writer(
-			result,
+			&mut result,
 			&Report {
-				dumps,
-				trace,
-				libraries,
+				dumps: std::mem::take(&mut self.dumps),
+				inputs: std::mem::take(&mut self.observe.inputs),
 				enumerated: self.observe.enumerated,
-				metadata,
 				allocator_reaches: self.allocator_reaches,
 				libc: self.observe.libc.take().unwrap_or_else(|| {
 					assert!(!self.dynamic, "cannot identify the guest's dynamically linked libc");
@@ -567,6 +564,7 @@ impl Dbt {
 			},
 		)
 		.expect("cannot write SwoleSim result");
+		result.flush().expect("cannot flush SwoleSim result");
 	}
 
 	pub fn finish(&mut self, s: &mut State, code: i32) -> ! {
@@ -1267,7 +1265,13 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 					};
 					d.observe.metadata(target, blake3::hash(target.as_os_str().as_bytes()));
 				}
-				d.observe.file(false, call, ret, 0, &path, target);
+				d.observe.file(
+					call,
+					ret,
+					0,
+					&path,
+					Detail::Target(String::from_utf8_lossy(target).into_owned()),
+				);
 				ret
 			}
 		}
@@ -1294,13 +1298,13 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 					path.display()
 				);
 				let ret = raw(nr, a);
-				// As swole's preload: an open setup can read names the file it found, and any other
+				// An open setup can read names the file it found, and any other
 				// only its path, since what setup writes is no input. Setup reads back its own unnamed file.
 				let reads = flags & libc::O_ACCMODE != libc::O_WRONLY;
 				if reads && !tmpfile {
-					d.observe.open(false, call, ret, flags, &path);
+					d.observe.open(call, ret, flags, &path);
 				} else {
-					d.observe.file(false, call, ret, flags, &path, b"");
+					d.observe.file(call, ret, flags, &path, Detail::None);
 				}
 				if ret >= 0 {
 					if reads {
@@ -1322,7 +1326,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				let path = d.observe.path(dir, name);
 				assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
 				let ret = raw(nr, a);
-				d.observe.open(false, call, ret, flags, &path);
+				d.observe.open(call, ret, flags, &path);
 				if ret >= 0 {
 					d.file_fds.insert(ret as i32);
 				}
@@ -1359,9 +1363,12 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			let path = d.observe.path(dir, name);
 			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
 			let ret = raw(nr, a);
-			let mask = (a[3] as i32).to_string();
-			let detail = if call == "statx" { mask.as_bytes() } else { b"" };
-			d.observe.file(false, call, ret, flags, &path, detail);
+			let detail = if call == "statx" {
+				Detail::Mask(a[3] as i32)
+			} else {
+				Detail::None
+			};
+			d.observe.file(call, ret, flags, &path, detail);
 			if ret == 0 {
 				d.observe.stat_value(next, &path, call == "statx", output);
 			}
@@ -1386,8 +1393,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			let path = d.observe.path(dir, path_bytes(&d.mem, ptr));
 			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
 			let ret = raw(nr, a);
-			d.observe
-				.file(false, call, ret, flags, &path, mode.to_string().as_bytes());
+			d.observe.file(call, ret, flags, &path, Detail::Mode(mode));
 			ret
 		}
 		libc::SYS_getdents64 => {
@@ -1400,7 +1406,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			);
 			d.output(a[1], a[2]);
 			let ret = raw(nr, a);
-			d.observe.file(false, "getdents64", ret, 0, &path, b"");
+			d.observe.file("getdents64", ret, 0, &path, Detail::None);
 			if ret > 0 {
 				// SAFETY: getdents64 succeeded and returned this much of the guest buffer.
 				let entries = unsafe { std::slice::from_raw_parts(a[1] as *const u8, ret as usize) };
@@ -1439,7 +1445,8 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				b""
 			};
 			let hash = crate::inputs::traced_hash(bytes);
-			d.observe.file(false, "uname", ret, 0, std::path::Path::new(&hash), b"");
+			d.observe
+				.file("uname", ret, 0, std::path::Path::new(&hash), Detail::None);
 			ret
 		}
 		libc::SYS_getcwd => {
@@ -1453,12 +1460,11 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				b"?"
 			};
 			d.observe.file(
-				false,
 				"getcwd",
 				ret,
 				0,
 				std::path::Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path)),
-				b"",
+				Detail::None,
 			);
 			ret
 		}
@@ -1682,7 +1688,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			let path = d.observe.path(dir, path_bytes(&d.mem, ptr));
 			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
 			let ret = raw(nr, a);
-			d.observe.file(false, call, ret, flags, &path, b"");
+			d.observe.file(call, ret, flags, &path, Detail::None);
 			ret
 		}
 		libc::SYS_rename | libc::SYS_renameat | libc::SYS_renameat2 => {
@@ -1695,8 +1701,8 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			assert!(d.mode == 0, "its measured call renamed {}", from.display());
 			let ret = raw(nr, a);
 			// Both names are inputs: what each held decides the result.
-			d.observe.file(false, "rename", ret, flags, &from, b"");
-			d.observe.file(false, "rename-to", ret, flags, &to, b"");
+			d.observe.file("rename", ret, flags, &from, Detail::None);
+			d.observe.file("rename-to", ret, flags, &to, Detail::None);
 			ret
 		}
 		libc::SYS_socket => {
@@ -1728,7 +1734,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			};
 			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
 			let ret = raw(nr, a);
-			d.observe.file(false, call, ret, 0, &path, b"");
+			d.observe.file(call, ret, 0, &path, Detail::None);
 			ret
 		}
 		libc::SYS_sched_setaffinity => {

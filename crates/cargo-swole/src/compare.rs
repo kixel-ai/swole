@@ -90,7 +90,6 @@ pub fn compare(base: &str, options: &Options) -> Result<(), String> {
 	let mut caveats = Counts::none(&counter);
 	caveats.threaded = before.threaded.union(&after.threaded).cloned().collect();
 	caveats.self_timed = before.self_timed.union(&after.self_timed).cloned().collect();
-	caveats.spread = before.spread.clone().into_iter().chain(after.spread.clone()).collect();
 	print!("{}", crate::caveats(&caveats));
 	// The functions behind each change follow the details, of the same benchmarks in their order.
 	let pick = metrics::Pick::new(order, options.all_details, true);
