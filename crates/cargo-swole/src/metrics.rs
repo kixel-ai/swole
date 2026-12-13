@@ -426,13 +426,9 @@ pub fn report(counts: &Counts, base: Option<&Counts>, counter: &Counter, sha: Op
 		if let Some(hot) = crate::hot::report(counts, name).filter(|_| base.is_none()) {
 			entry.insert("functions".to_owned(), hot);
 		}
-		// Known only where a side saw another thread, or every side watched: a count sampled but
-		// never seen threaded is one swole could not watch.
+		// A job repeats as a whole, even for a serial benchmark beside a threaded one.
 		let threaded = counts.threaded.contains(name) || base.is_some_and(|base| base.threaded.contains(name));
-		let unwatched = |side: &Counts| side.spread.contains_key(name) && !side.threaded.contains(name);
-		if threaded || !(unwatched(counts) || base.is_some_and(unwatched)) {
-			entry.insert("threaded".to_owned(), threaded.into());
-		}
+		entry.insert("threaded".to_owned(), threaded.into());
 		// Its count spans setup and teardown its own clock leaves out.
 		if counts.self_timed.contains(name) || base.is_some_and(|base| base.self_timed.contains(name)) {
 			entry.insert("self_timed".to_owned(), true.into());

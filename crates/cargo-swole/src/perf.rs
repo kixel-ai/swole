@@ -585,7 +585,7 @@ pub fn threads(stdout: &str) -> std::collections::BTreeSet<String> {
 
 /// Each benchmark a harness target's output says times itself, whose count spans more than its
 /// own clock does.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn self_timed(stdout: &str) -> std::collections::BTreeSet<String> {
 	named(stdout, OWN_TIMER)
 }

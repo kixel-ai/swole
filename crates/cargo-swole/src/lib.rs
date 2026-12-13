@@ -759,7 +759,8 @@ pub(crate) fn copy(from: &Path, to: &Path) -> Result<(), String> {
 	Ok(())
 }
 
-/// Fails when `/tmp` is mounted `noexec`, where no executable [`Launch`] places there can run.
+/// SwoleSim reads the staged image, but a guest that executes itself through its
+/// `/proc/self/exe` target still needs `access(X_OK)` on that [`Launch`] path.
 #[cfg(unix)]
 fn noexec() -> Result<(), String> {
 	#[cfg(target_os = "linux")]
@@ -1140,21 +1141,6 @@ pub(crate) fn caveats(counts: &Counts) -> String {
 			"\nOther threads ran beside {}, so each count and measure, of every thread, is the median of {SAMPLES}, with \
 			 their least and most ({}), which the scheduler moves.\n",
 			names.join(", "),
-			metrics::SAMPLED
-		);
-	}
-	// Sampled without having been seen to run other threads: swole could not watch them.
-	let unwatched: Vec<&str> = counts
-		.spread
-		.keys()
-		.filter(|name| !counts.threaded.contains(*name))
-		.map(String::as_str)
-		.collect();
-	if !unwatched.is_empty() {
-		out += &format!(
-			"\nswole cannot see whether other threads ran beside {}, so each count and measure is the median of \
-			 {SAMPLES}, with their least and most ({}).\n",
-			unwatched.join(", "),
 			metrics::SAMPLED
 		);
 	}
