@@ -8,10 +8,6 @@ SwoleSim counts a benchmark that drives `io_uring`, instead of failing with `uns
 
 Emulate `io_uring_setup`, `io_uring_enter` and `io_uring_register` for the opcodes `moq-uring` submits, with the submission and completion rings in guest memory and completions delivered through SwoleSim's reactor, so the guest's I/O stays inside the simulation as its `epoll` does. An opcode or setup flag it does not emulate fails loudly, naming it.
 
-## Required
-
-- [Loopback sockets](/quest/m1/swolesim-inet-sockets.md) - the rings' socket operations run on them
-
 ## Hosts
 
 - linux - x86_64 Linux syscalls
