@@ -1,7 +1,6 @@
-//! Strict waits and repeatable scheduling perturbations for native test processes.
+//! Strict waits, and the cache trace of the files a native test process reads.
 
-use super::{Relaxed, TICK, Timespec, c_char, c_int, c_long, c_void};
-use core::sync::atomic::{AtomicBool, AtomicU64};
+use super::{Timespec, c_char, c_int, c_long, c_void};
 
 unsafe extern "C" {
 	fn write(fd: c_int, buffer: *const c_void, len: usize) -> isize;
@@ -16,9 +15,7 @@ unsafe extern "C" {
 		src_len: usize,
 		flags: usize,
 	) -> isize;
-	fn unsetenv(name: *const c_char) -> c_int;
 	fn prctl(option: c_int, ...) -> c_int;
-	fn sched_yield() -> c_int;
 }
 
 pub(super) fn log(line: &[u8]) {
@@ -40,63 +37,8 @@ fn fatal(line: &[u8]) -> ! {
 	super::refuse(line);
 }
 
-static WARP: AtomicBool = AtomicBool::new(false);
-/// The clock's and the scheduler's draws advance separate counters, so how often threads contend
-/// on a lock never changes the steps the clock takes.
-static TICK_STEP: AtomicU64 = AtomicU64::new(0);
-static PERTURB_STEP: AtomicU64 = AtomicU64::new(0);
-/// Keeps the scheduler's draws from repeating the clock's under one seed.
-const PERTURB_SALT: u64 = 0xd1b5_4a32_d192_ed03;
-
-fn decimal(bytes: &[u8]) -> Option<u64> {
-	if bytes.is_empty() {
-		return None;
-	}
-	bytes.iter().try_fold(0u64, |n, &byte| {
-		if !byte.is_ascii_digit() {
-			return None;
-		}
-		n.checked_mul(10)?.checked_add((byte - b'0') as u64)
-	})
-}
-
-/// Read a seed while the loader is still running the constructor.
-fn seed(name: &core::ffi::CStr) -> Option<u64> {
-	// SAFETY: the name is NUL-terminated and the environment is stable during initialization.
-	let value = unsafe { getenv(name.as_ptr()) };
-	if value.is_null() {
-		return None;
-	}
-	let bytes = unsafe { core::ffi::CStr::from_ptr(value) }.to_bytes();
-	Some(decimal(bytes).unwrap_or_else(|| super::refuse(b"swole test: invalid preload seed")))
-}
-
 extern "C" fn init() {
-	// Only the initial exec inherits the witness. Child execs inherit the preload, while the
-	// descriptor number can then belong to something else.
-	let witness = unsafe { getenv(c"SWOLE_TEST_LOADED_FD".as_ptr()) };
-	if !witness.is_null() {
-		let bytes = unsafe { core::ffi::CStr::from_ptr(witness) }.to_bytes();
-		let Some(fd) = decimal(bytes).and_then(|n| c_int::try_from(n).ok()) else {
-			super::refuse(b"swole test: invalid preload witness\n");
-		};
-		unsafe {
-			if unsetenv(c"SWOLE_TEST_LOADED_FD".as_ptr()) != 0
-				|| write(fd, b"1".as_ptr().cast(), 1) != 1
-				|| close(fd) != 0
-			{
-				super::refuse(b"swole test: cannot confirm preload loaded\n");
-			}
-		}
-	}
-	if let Some(seed) = seed(c"SWOLE_TEST_SEED") {
-		super::DRAWN.store(seed, Relaxed);
-	}
-	if let Some(seed) = seed(c"SWOLE_TEST_WARP") {
-		TICK_STEP.store(seed, Relaxed);
-		PERTURB_STEP.store(seed ^ PERTURB_SALT, Relaxed);
-		WARP.store(true, Relaxed);
-	}
+	super::pinned::init();
 	// Checked now, so a process that lost the trace fails even if it never reads a path.
 	cache::trace();
 }
@@ -104,27 +46,6 @@ extern "C" fn init() {
 #[used]
 #[unsafe(link_section = ".init_array")]
 static INIT: extern "C" fn() = init;
-
-fn draw(step: &AtomicU64) -> u64 {
-	let mut z = step.fetch_add(0x9e37_79b9_7f4a_7c15, Relaxed);
-	z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-	z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-	z ^ (z >> 31)
-}
-
-pub(super) fn tick() -> u64 {
-	if WARP.load(Relaxed) {
-		1 + draw(&TICK_STEP) % (2 * TICK)
-	} else {
-		TICK
-	}
-}
-
-pub(super) fn perturb() {
-	if WARP.load(Relaxed) && draw(&PERTURB_STEP) & 3 == 0 {
-		unsafe { sched_yield() };
-	}
-}
 
 /// Whether glibc's `syscall` hands the call `n` to [`syscall`].
 pub(super) fn intercepts(n: c_long) -> bool {
@@ -353,10 +274,11 @@ unsafe fn unregister(real: super::Syscall, ring: c_long, index: u32) {
 /// - `X`: an exec ran a program this library will not load into.
 mod cache {
 	use super::super::{RTLD_NEXT, Syscall, abort, dlsym, dlvsym, errno, set_errno};
-	use super::{c_char, c_int, c_long, c_void, close, decimal, fatal, getenv, write};
-	use core::cell::UnsafeCell;
+	use super::super::lock::Locked;
+	use super::super::pinned::decimal;
+	use super::{c_char, c_int, c_long, c_void, close, fatal, getenv, write};
 	use core::ffi::{CStr, c_uint};
-	use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering::*};
+	use core::sync::atomic::{AtomicI32, AtomicPtr, Ordering::*};
 
 	unsafe extern "C" {
 		static environ: *const *const c_char;
@@ -1309,28 +1231,11 @@ mod cache {
 		}
 	}
 
-	struct Shared(UnsafeCell<Table>);
+	static TABLE: Locked<Table> = Locked::new(Table { slots: [Listing::EMPTY; SLOTS], high: 0 });
 
-	// SAFETY: the table is reached only under LOCK.
-	unsafe impl Sync for Shared {}
-
-	static TABLE: Shared = Shared(UnsafeCell::new(Table { slots: [Listing::EMPTY; SLOTS], high: 0 }));
-	static LOCK: AtomicBool = AtomicBool::new(false);
-
-	fn locked<R>(f: impl FnOnce(&mut Table) -> R) -> R {
-		while LOCK.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
-			core::hint::spin_loop();
-		}
-		// SAFETY: the lock gives this thread the table alone.
-		let out = f(unsafe { &mut *TABLE.0.get() });
-		LOCK.store(false, Release);
-		out
-	}
-
-	/// Frees the lock in a child `fork` made, whose only thread holds nothing, though the thread
-	/// that held it in the parent may have.
+	/// Frees the table's lock in a child `fork` made.
 	extern "C" fn forked() {
-		LOCK.store(false, Release);
+		TABLE.forked();
 	}
 
 	/// Runs `f` on the sorted listing of `dir`, or returns `None` for a stream this library did
@@ -1339,7 +1244,7 @@ mod cache {
 		if dir.is_null() || trace().is_none() {
 			return None;
 		}
-		locked(|table| table.find(dir).map(f))
+		TABLE.with(|table| table.find(dir).map(f))
 	}
 
 	#[unsafe(no_mangle)]
@@ -1354,7 +1259,7 @@ mod cache {
 			unsafe { note(trace, AT_FDCWD, path, 0, ok, if ok { Some(b'D') } else { seen(ok, err) }, false) };
 			if ok {
 				let listing = list(dir);
-				locked(|table| table.insert(listing));
+				TABLE.with(|table| table.insert(listing));
 			}
 			set_errno(err);
 		}
@@ -1372,7 +1277,7 @@ mod cache {
 		{
 			described(trace, b'D', fd);
 			let listing = list(dir);
-			locked(|table| table.insert(listing));
+			TABLE.with(|table| table.insert(listing));
 			set_errno(err);
 		}
 		dir
@@ -1458,7 +1363,7 @@ mod cache {
 	pub unsafe extern "C" fn closedir(dir: Dir) -> c_int {
 		if !dir.is_null()
 			&& trace().is_some()
-			&& let Some(listing) = locked(|table| table.take(dir))
+			&& let Some(listing) = TABLE.with(|table| table.take(dir))
 		{
 			listing.release();
 		}

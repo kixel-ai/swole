@@ -1323,6 +1323,19 @@ mod clock {
 		unsafe { libc::syscall(libc::SYS_futex, &value, libc::FUTEX_WAIT, 0, &span, 0, 0); }
 	}
 
+	/// The absolute wait std's `Condvar` and `park_timeout` make, its deadline on this clock.
+	#[test]
+	fn expired_futex_bitset() {
+		let value = 0_i32;
+		let mut at = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+		unsafe {
+			assert_eq!(libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut at), 0);
+			at.tv_nsec += 1_000_000;
+			let op = libc::FUTEX_WAIT_BITSET | libc::FUTEX_PRIVATE_FLAG;
+			libc::syscall(libc::SYS_futex, &value, op, 0, &at, 0, libc::FUTEX_BITSET_MATCH_ANY);
+		}
+	}
+
 	#[test]
 	fn armed_timerfd() {
 		unsafe {
@@ -1394,6 +1407,7 @@ fn main() {
 			("async_sleep", "epoll_"),
 			("expired_poll", "poll"),
 			("expired_futex", "SYS_FUTEX"),
+			("expired_futex_bitset", "SYS_FUTEX"),
 			("armed_timerfd", "timerfd_settime"),
 			("armed_timer", "timer_settime"),
 			("expired_cond", "pthread_cond_timedwait"),
@@ -1405,7 +1419,7 @@ fn main() {
 			let result = failure(&report, &format!("clock::{name}"));
 			assert!(result.contains(call) && result.contains("--real-time"), "{result}");
 		}
-		assert!(report.contains("6 passed, 11 failed"), "{report}");
+		assert!(report.contains("6 passed, 12 failed"), "{report}");
 		let out = strict(
 			&dir,
 			&[

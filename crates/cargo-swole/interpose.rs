@@ -13,6 +13,7 @@ use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 mod allocs;
+mod lock;
 
 use allocs::{allocated, freed, resized, resizing};
 
