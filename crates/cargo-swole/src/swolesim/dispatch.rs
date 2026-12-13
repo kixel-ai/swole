@@ -3,7 +3,9 @@
 //! and deliver the guest's signals before it resumes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufWriter, Write};
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::MetadataExt as _;
 
 use super::jit::{self, Exit, Jit, Special};
 use super::mem::{self, Mem};
@@ -13,10 +15,119 @@ use super::state::{self, State, reg};
 use super::symbols::Symbolizer;
 use super::thread::{self, Thread};
 use super::{Cpuid, Dump, Report, process, reactor, signal};
+use crate::inputs::Detail;
 
 struct VirtualFile {
 	path: &'static str,
 	len: usize,
+	/// Whether its contents are the same on every host, so a measured call may read it too.
+	pinned: bool,
+}
+
+/// The filesystems the guest's kernel registers, a stock x86-64 Linux's, in place of the host's,
+/// whose modules and configuration differ.
+const PROC_FILESYSTEMS: &[u8] =
+	b"nodev\tsysfs\nnodev\ttmpfs\nnodev\tbdev\nnodev\tproc\nnodev\tcgroup\nnodev\tcgroup2\n\
+nodev\tdevtmpfs\nnodev\tdebugfs\nnodev\ttracefs\nnodev\tsecurityfs\nnodev\tsockfs\nnodev\tbpf\n\
+nodev\tpipefs\nnodev\tramfs\nnodev\thugetlbfs\nnodev\tdevpts\n\text3\n\text2\n\text4\n\
+nodev\tautofs\nnodev\tmqueue\nnodev\toverlay\n\txfs\n\tbtrfs\n\tvfat\n";
+
+/// `/proc/stat` as the guest's one CPU would show it, having spent no time.
+const PROC_STAT: &[u8] = b"cpu  0 0 0 0 0 0 0 0 0 0
+cpu0 0 0 0 0 0 0 0 0 0 0
+intr 0
+ctxt 0
+btime 0
+processes 1
+procs_running 1
+procs_blocked 0
+softirq 0 0 0 0 0 0 0 0 0 0 0
+";
+
+/// `/proc/meminfo` as a fresh x86_64 16 GiB host with no swap would show it, all of it free, with
+/// every field a current kernel writes so a parser that wants one finds it: what
+/// [`crate::fingerprint::MEMORY`] names. `CommitLimit` is half of it, as no swap and Linux's
+/// default `overcommit_ratio` make it.
+const PROC_MEMINFO: &[u8] = b"MemTotal:       16777216 kB
+MemFree:        16777216 kB
+MemAvailable:   16777216 kB
+Buffers:               0 kB
+Cached:                0 kB
+SwapCached:            0 kB
+Active:                0 kB
+Inactive:              0 kB
+Active(anon):          0 kB
+Inactive(anon):        0 kB
+Active(file):          0 kB
+Inactive(file):        0 kB
+Unevictable:           0 kB
+Mlocked:               0 kB
+SwapTotal:             0 kB
+SwapFree:              0 kB
+Zswap:                 0 kB
+Zswapped:              0 kB
+Dirty:                 0 kB
+Writeback:             0 kB
+AnonPages:             0 kB
+Mapped:                0 kB
+Shmem:                 0 kB
+KReclaimable:          0 kB
+Slab:                  0 kB
+SReclaimable:          0 kB
+SUnreclaim:            0 kB
+KernelStack:           0 kB
+PageTables:            0 kB
+SecPageTables:         0 kB
+NFS_Unstable:          0 kB
+Bounce:                0 kB
+WritebackTmp:          0 kB
+CommitLimit:     8388608 kB
+Committed_AS:          0 kB
+VmallocTotal:   34359738367 kB
+VmallocUsed:           0 kB
+VmallocChunk:          0 kB
+Percpu:                0 kB
+HardwareCorrupted:       0 kB
+AnonHugePages:         0 kB
+ShmemHugePages:        0 kB
+ShmemPmdMapped:        0 kB
+FileHugePages:         0 kB
+FilePmdMapped:         0 kB
+HugePages_Total:       0
+HugePages_Free:        0
+HugePages_Rsvd:        0
+HugePages_Surp:        0
+Hugepagesize:       2048 kB
+Hugetlb:               0 kB
+DirectMap4k:           0 kB
+DirectMap2M:           0 kB
+DirectMap1G:           0 kB
+";
+
+/// The reported path and fixed contents of a kernel file SwoleSim supplies to the guest.
+fn pinned_file(name: &[u8]) -> Option<(&'static str, &'static [u8])> {
+	Some(match name {
+		b"/proc/self/cgroup" | b"/proc/thread-self/cgroup" => ("/proc/self/cgroup", b""),
+		b"/proc/filesystems" => ("/proc/filesystems", PROC_FILESYSTEMS),
+		b"/proc/meminfo" => ("/proc/meminfo", PROC_MEMINFO),
+		b"/proc/stat" => ("/proc/stat", PROC_STAT),
+		b"/proc/sys/vm/overcommit_memory" => ("/proc/sys/vm/overcommit_memory", b"0\n"),
+		b"/sys/devices/system/cpu/online" => ("/sys/devices/system/cpu/online", b"0\n"),
+		b"/sys/devices/system/cpu/possible" => ("/sys/devices/system/cpu/possible", b"0\n"),
+		_ => return None,
+	})
+}
+
+/// Whether `name` is the guest's own command line, by `self`, `thread-self`, or its process id
+/// `pid`. Another process's stays the host's, which fails loudly as any other `/proc` read.
+fn own_cmdline(name: &[u8], pid: u64) -> bool {
+	let Some(rest) = name
+		.strip_prefix(b"/proc/")
+		.and_then(|rest| rest.strip_suffix(b"/cmdline"))
+	else {
+		return false;
+	};
+	rest == b"self" || rest == b"thread-self" || rest == pid.to_string().as_bytes()
 }
 
 pub struct Dbt {
@@ -33,6 +144,8 @@ pub struct Dbt {
 	pub mode: usize,
 	pub cpuid: Cpuid,
 	pub exe: String,
+	/// What `/proc/self/cmdline` holds: the image's `argv` as launched, each NUL-terminated.
+	pub cmdline: Vec<u8>,
 	pub dynamic: bool,
 	allocator_reaches: Option<bool>,
 	file_fds: HashSet<i32>,
@@ -131,7 +244,7 @@ pub enum Outcome {
 
 impl Dbt {
 	pub fn new(cpuid: Cpuid, launch: process::Launch, writable: u64) -> Self {
-		let xsave_size = u64::from(cpuid.get(0xd, 0)[1]).max(512 + 64);
+		let xsave_size = signal::xsave_size(&cpuid);
 		Self {
 			reactor: Default::default(),
 			checking_waits: false,
@@ -145,6 +258,7 @@ impl Dbt {
 			mode: 0,
 			cpuid,
 			exe: String::new(),
+			cmdline: Vec::new(),
 			dynamic: false,
 			allocator_reaches: None,
 			file_fds: HashSet::new(),
@@ -547,18 +661,13 @@ impl Dbt {
 		// SAFETY: getpid has no preconditions.
 		let path = dir.join(format!("{}-{}.json", unsafe { libc::getpid() }, self.launch.image));
 		let result = std::fs::File::create(&path).expect("cannot create SwoleSim result");
-		let trace = self.observe.output();
-		let dumps = std::mem::take(&mut self.dumps);
-		let libraries = std::mem::take(&mut self.observe.libraries);
-		let metadata = std::mem::take(&mut self.observe.metadata);
+		let mut result = BufWriter::new(result);
 		serde_json::to_writer(
-			result,
+			&mut result,
 			&Report {
-				dumps,
-				trace,
-				libraries,
+				dumps: std::mem::take(&mut self.dumps),
+				inputs: std::mem::take(&mut self.observe.inputs),
 				enumerated: self.observe.enumerated,
-				metadata,
 				allocator_reaches: self.allocator_reaches,
 				libc: self.observe.libc.take().unwrap_or_else(|| {
 					assert!(!self.dynamic, "cannot identify the guest's dynamically linked libc");
@@ -567,6 +676,7 @@ impl Dbt {
 			},
 		)
 		.expect("cannot write SwoleSim result");
+		result.flush().expect("cannot flush SwoleSim result");
 	}
 
 	pub fn finish(&mut self, s: &mut State, code: i32) -> ! {
@@ -636,35 +746,20 @@ pub extern "C" fn dispatch() -> bool {
 				}
 				return true;
 			}
-			Step::Unlocked(mut blocked) => {
+			Step::Unlocked(blocked) => {
 				let before = signal::epoch();
-				{
+				let mut blocked = {
 					// SAFETY: as above; the lock is still held.
 					let s = unsafe { &mut *at };
 					let d = unsafe { &mut *s.dbt };
-					if !matches!(blocked, Blocked::Yield { .. }) && signal::restarts(d, s).is_some() {
-						step = unblocked(d, s, blocked, -(libc::EINTR as i64));
-						continue;
+					match sleep(d, s, blocked) {
+						Ok(blocked) => blocked,
+						Err(next) => {
+							step = next;
+							continue;
+						}
 					}
-					let sleep = match &blocked {
-						Blocked::Io(wait) => Some(reactor::Sleep::Io { timed: wait.timed() }),
-						Blocked::Syscall {
-							nr: libc::SYS_futex,
-							args,
-							deadline: None,
-							..
-						} => Some(reactor::Sleep::Futex {
-							addr: args[0],
-							expected: args[2] as u32,
-						}),
-						_ => None,
-					};
-					if sleep.is_some() {
-						d.threads.get_mut(&s.tid).unwrap().sleep = sleep;
-						reactor::check_deadlock(d, s.tid);
-					}
-					d.park(s, None);
-				}
+				};
 				thread::release();
 				let ret = blocked.run(before);
 				thread::acquire();
@@ -677,6 +772,48 @@ pub extern "C" fn dispatch() -> bool {
 			}
 		}
 	}
+}
+
+/// Parks the calling thread to wait without the lock, or returns the step to take instead when the
+/// wait already ended: for a signal it takes, or a futex word that no longer matches.
+fn sleep(d: &mut Dbt, s: &mut State, blocked: Blocked) -> Result<Blocked, Step> {
+	if !matches!(blocked, Blocked::Yield { .. }) && signal::restarts(d, s).is_some() {
+		return Err(unblocked(d, s, blocked, -(libc::EINTR as i64)));
+	}
+	let sleep = match &blocked {
+		Blocked::Io(wait) => Some(reactor::Sleep::Io { timed: wait.timed() }),
+		Blocked::Syscall {
+			nr: libc::SYS_futex,
+			args,
+			deadline,
+			..
+		} => match futex_word(&d.mem, args[0]) {
+			// The kernel would answer EAGAIN. Answering under the lock keeps a wait that cannot
+			// sleep from counting as asleep when another thread looks for a deadlock.
+			Some(word) if word != args[2] as u32 => {
+				return Err(unblocked(d, s, blocked, -(libc::EAGAIN as i64)));
+			}
+			Some(_) if deadline.is_none() => Some(reactor::Sleep::Futex),
+			// A timed wait ends on its own, and the kernel refuses an unreadable word at once.
+			_ => None,
+		},
+		_ => None,
+	};
+	if sleep.is_some() {
+		d.threads.get_mut(&s.tid).unwrap().sleep = sleep;
+		reactor::check_deadlock(d, s.tid);
+	}
+	d.park(s, None);
+	Ok(blocked)
+}
+
+/// A futex word the kernel can compare: aligned and readable guest memory.
+fn futex_word(mem: &Mem, addr: u64) -> Option<u32> {
+	if !addr.is_multiple_of(4) || !mem.find(addr).is_some_and(|(_, map)| map.prot & libc::PROT_READ != 0) {
+		return None;
+	}
+	// SAFETY: a readable, aligned guest word under the dispatcher lock.
+	Some(unsafe { (addr as *const u32).read() })
 }
 
 /// Finishes what a thread waited for without the lock.
@@ -1009,8 +1146,64 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 	let vpid = d.vpid();
 	d.observe.syscall(next);
 	Outcome::Return(match nr as i64 {
-		libc::SYS_epoll_create1 | libc::SYS_eventfd2 | libc::SYS_socketpair => reactor::create(d, nr as i64, a),
+		libc::SYS_epoll_create1 | libc::SYS_eventfd2 | libc::SYS_socketpair | libc::SYS_inotify_init1 => {
+			reactor::create(d, nr as i64, a)
+		}
+		libc::SYS_inotify_init => reactor::create(d, libc::SYS_inotify_init1, [0; 6]),
+		libc::SYS_inotify_add_watch => {
+			let mask = a[2] as u32;
+			let name = path_bytes(&d.mem, a[1]);
+			let path = d.observe.path(libc::AT_FDCWD, name);
+			assert!(
+				d.mode == 0,
+				"its measured call called inotify_add_watch on {}",
+				path.display()
+			);
+			assert_eq!(
+				mask & libc::IN_MASK_CREATE,
+				0,
+				"unsupported inotify_add_watch IN_MASK_CREATE"
+			);
+			// Whether the path is there, and which file it names, decide the result: the error, or
+			// the watch descriptor a file already watched shares.
+			let found = if mask & libc::IN_ALL_EVENTS == 0 {
+				Err(-(libc::EINVAL as i64))
+			} else if name.is_empty() {
+				Err(-(libc::ENOENT as i64))
+			} else {
+				let meta = if mask & libc::IN_DONT_FOLLOW != 0 {
+					std::fs::symlink_metadata(&path)
+				} else {
+					std::fs::metadata(&path)
+				};
+				match meta {
+					Ok(meta) if mask & libc::IN_ONLYDIR != 0 && !meta.is_dir() => Err(-(libc::ENOTDIR as i64)),
+					Ok(meta) => Ok((meta.dev(), meta.ino())),
+					Err(err) => Err(-i64::from(err.raw_os_error().expect("an OS error"))),
+				}
+			};
+			let ret = reactor::add_watch(d, a[0] as i32, found);
+			// Report the mask bits that decide how the path is found.
+			let finding = mask & (libc::IN_ONLYDIR | libc::IN_DONT_FOLLOW);
+			d.observe
+				.file("inotify_add_watch", ret, finding as i32, &path, Detail::None);
+			ret
+		}
+		libc::SYS_inotify_rm_watch => reactor::rm_watch(d, a[0] as i32, a[1] as i32),
+		libc::SYS_socket if matches!(a[0] as i32, libc::AF_INET | libc::AF_INET6) => reactor::create(d, nr as i64, a),
 		libc::SYS_epoll_ctl
+		| libc::SYS_bind
+		| libc::SYS_listen
+		| libc::SYS_connect
+		| libc::SYS_accept
+		| libc::SYS_accept4
+		| libc::SYS_getsockname
+		| libc::SYS_getpeername
+		| libc::SYS_setsockopt
+		| libc::SYS_getsockopt
+		| libc::SYS_shutdown
+		| libc::SYS_sendmmsg
+		| libc::SYS_recvmmsg
 		| libc::SYS_epoll_wait
 		| libc::SYS_epoll_pwait
 		| libc::SYS_epoll_pwait2
@@ -1254,7 +1447,13 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 					};
 					d.observe.metadata(target, blake3::hash(target.as_os_str().as_bytes()));
 				}
-				d.observe.file(false, call, ret, 0, &path, target);
+				d.observe.file(
+					call,
+					ret,
+					0,
+					&path,
+					Detail::Target(String::from_utf8_lossy(target).into_owned()),
+				);
 				ret
 			}
 		}
@@ -1281,13 +1480,13 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 					path.display()
 				);
 				let ret = raw(nr, a);
-				// As swole's preload: an open setup can read names the file it found, and any other
+				// An open setup can read names the file it found, and any other
 				// only its path, since what setup writes is no input. Setup reads back its own unnamed file.
 				let reads = flags & libc::O_ACCMODE != libc::O_WRONLY;
 				if reads && !tmpfile {
-					d.observe.open(false, call, ret, flags, &path);
+					d.observe.open(call, ret, flags, &path);
 				} else {
-					d.observe.file(false, call, ret, flags, &path, b"");
+					d.observe.file(call, ret, flags, &path, Detail::None);
 				}
 				if ret >= 0 {
 					if reads {
@@ -1302,14 +1501,17 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			if name == b"/proc/self/maps" {
 				assert!(d.mode == 0, "its measured call read /proc/self/maps");
 				let maps = d.mem.proc_maps();
-				virtual_file(d, "/proc/self/maps", maps.as_bytes())
-			} else if matches!(name, b"/proc/self/cgroup" | b"/proc/thread-self/cgroup") {
-				virtual_file(d, "/proc/self/cgroup", b"")
+				virtual_file(&mut d.virtual_fds, "/proc/self/maps", maps.as_bytes(), false)
+			} else if own_cmdline(name, d.vpid()) {
+				// The image's own argv, which its stack already holds, so a measured call may read it.
+				virtual_file(&mut d.virtual_fds, "/proc/self/cmdline", &d.cmdline, true)
+			} else if let Some((path, contents)) = pinned_file(name) {
+				virtual_file(&mut d.virtual_fds, path, contents, true)
 			} else {
 				let path = d.observe.path(dir, name);
 				assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
 				let ret = raw(nr, a);
-				d.observe.open(false, call, ret, flags, &path);
+				d.observe.open(call, ret, flags, &path);
 				if ret >= 0 {
 					d.file_fds.insert(ret as i32);
 				}
@@ -1336,21 +1538,40 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				&& flags & libc::AT_EMPTY_PATH != 0
 				&& let Some(file) = d.virtual_fds.get(&dir)
 			{
-				assert!(
-					d.mode == 0 || file.path == "/proc/self/cgroup",
-					"its measured call statted {}",
-					file.path
-				);
+				assert!(d.mode == 0 || file.pinned, "its measured call statted {}", file.path);
 				return Outcome::Return(virtual_stat(file, output, call == "statx"));
 			}
 			let path = d.observe.path(dir, name);
 			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
 			let ret = raw(nr, a);
-			let mask = (a[3] as i32).to_string();
-			let detail = if call == "statx" { mask.as_bytes() } else { b"" };
-			d.observe.file(false, call, ret, flags, &path, detail);
+			let detail = if call == "statx" {
+				Detail::Mask(a[3] as i32)
+			} else {
+				Detail::None
+			};
+			d.observe.file(call, ret, flags, &path, detail);
 			if ret == 0 {
 				d.observe.stat_value(next, &path, call == "statx", output);
+			}
+			ret
+		}
+		libc::SYS_statfs | libc::SYS_fstatfs => {
+			let (path, call) = if nr as i64 == libc::SYS_statfs {
+				(d.observe.path(libc::AT_FDCWD, path_bytes(&d.mem, a[0])), "statfs")
+			} else {
+				let fd = a[0] as i32;
+				assert!(
+					!d.reactor.owns(fd) && !d.virtual_fds.contains_key(&fd),
+					"unsupported fstatfs on guest descriptor {fd}"
+				);
+				(d.observe.path(fd, b""), "fstatfs")
+			};
+			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
+			d.output(a[1], std::mem::size_of::<libc::statfs>() as u64);
+			let ret = raw(nr, a);
+			d.observe.file(call, ret, 0, &path, Detail::None);
+			if ret == 0 {
+				d.observe.statfs_value(next, &path, a[1]);
 			}
 			ret
 		}
@@ -1373,8 +1594,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			let path = d.observe.path(dir, path_bytes(&d.mem, ptr));
 			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
 			let ret = raw(nr, a);
-			d.observe
-				.file(false, call, ret, flags, &path, mode.to_string().as_bytes());
+			d.observe.file(call, ret, flags, &path, Detail::Mode(mode));
 			ret
 		}
 		libc::SYS_getdents64 => {
@@ -1387,7 +1607,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			);
 			d.output(a[1], a[2]);
 			let ret = raw(nr, a);
-			d.observe.file(false, "getdents64", ret, 0, &path, b"");
+			d.observe.file("getdents64", ret, 0, &path, Detail::None);
 			if ret > 0 {
 				// SAFETY: getdents64 succeeded and returned this much of the guest buffer.
 				let entries = unsafe { std::slice::from_raw_parts(a[1] as *const u8, ret as usize) };
@@ -1426,7 +1646,8 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				b""
 			};
 			let hash = crate::inputs::traced_hash(bytes);
-			d.observe.file(false, "uname", ret, 0, std::path::Path::new(&hash), b"");
+			d.observe
+				.file("uname", ret, 0, std::path::Path::new(&hash), Detail::None);
 			ret
 		}
 		libc::SYS_getcwd => {
@@ -1440,12 +1661,11 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				b"?"
 			};
 			d.observe.file(
-				false,
 				"getcwd",
 				ret,
 				0,
 				std::path::Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path)),
-				b"",
+				Detail::None,
 			);
 			ret
 		}
@@ -1536,11 +1756,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		libc::SYS_read | libc::SYS_pread64 | libc::SYS_lseek => {
 			let fd = a[0] as i32;
 			if let Some(file) = d.virtual_fds.get(&fd) {
-				assert!(
-					d.mode == 0 || file.path == "/proc/self/cgroup",
-					"its measured call read {}",
-					file.path
-				);
+				assert!(d.mode == 0 || file.pinned, "its measured call read {}", file.path);
 			} else {
 				let path = observe::fd_path(fd);
 				assert!(d.mode == 0, "its measured call read {}", path.display());
@@ -1669,7 +1885,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			let path = d.observe.path(dir, path_bytes(&d.mem, ptr));
 			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
 			let ret = raw(nr, a);
-			d.observe.file(false, call, ret, flags, &path, b"");
+			d.observe.file(call, ret, flags, &path, Detail::None);
 			ret
 		}
 		libc::SYS_rename | libc::SYS_renameat | libc::SYS_renameat2 => {
@@ -1682,8 +1898,8 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			assert!(d.mode == 0, "its measured call renamed {}", from.display());
 			let ret = raw(nr, a);
 			// Both names are inputs: what each held decides the result.
-			d.observe.file(false, "rename", ret, flags, &from, b"");
-			d.observe.file(false, "rename-to", ret, flags, &to, b"");
+			d.observe.file("rename", ret, flags, &from, Detail::None);
+			d.observe.file("rename-to", ret, flags, &to, Detail::None);
 			ret
 		}
 		libc::SYS_socket => {
@@ -1715,7 +1931,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			};
 			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
 			let ret = raw(nr, a);
-			d.observe.file(false, call, ret, 0, &path, b"");
+			d.observe.file(call, ret, 0, &path, Detail::None);
 			ret
 		}
 		libc::SYS_sched_setaffinity => {
@@ -1750,7 +1966,17 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		}
 		libc::SYS_fcntl => {
 			assert!(d.mode == 0, "its measured call queried descriptor {}", a[0]);
-			assert_eq!(a[1], libc::F_GETFD as u64, "unsupported fcntl operation {}", a[1]);
+			let fd = a[0] as i32;
+			match a[1] as i32 {
+				libc::F_GETFD | libc::F_GETFL => {}
+				// A non-blocking pipe or socket would return what the host's timing left in it; a
+				// file's reads return the same bytes either way.
+				libc::F_SETFL => assert!(
+					d.file_fds.contains(&fd) || d.written_fds.contains(&fd),
+					"unsupported F_SETFL on guest descriptor {fd}, which is not a file"
+				),
+				op => panic!("unsupported fcntl operation {op}"),
+			}
 			raw(nr, a)
 		}
 		libc::SYS_ioctl => match a[1] {
@@ -1919,7 +2145,7 @@ fn futex(d: &mut Dbt, a: [u64; 6], next: u64) -> Outcome {
 	}
 }
 
-fn virtual_file(d: &mut Dbt, path: &'static str, contents: &[u8]) -> i64 {
+fn virtual_file(fds: &mut HashMap<i32, VirtualFile>, path: &'static str, contents: &[u8], pinned: bool) -> i64 {
 	// SAFETY: the memfd belongs to the guest. The byte slice is live for write.
 	unsafe {
 		let fd = libc::memfd_create(c"swolesim-guest-file".as_ptr(), libc::MFD_CLOEXEC);
@@ -1929,11 +2155,12 @@ fn virtual_file(d: &mut Dbt, path: &'static str, contents: &[u8]) -> i64 {
 			contents.len() as isize
 		);
 		assert_eq!(libc::lseek(fd, 0, libc::SEEK_SET), 0);
-		d.virtual_fds.insert(
+		fds.insert(
 			fd,
 			VirtualFile {
 				path,
 				len: contents.len(),
+				pinned,
 			},
 		);
 		fd as i64

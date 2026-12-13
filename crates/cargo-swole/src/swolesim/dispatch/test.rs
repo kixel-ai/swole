@@ -2,8 +2,14 @@ use super::*;
 use crate::swolesim::sim::{D1MR, IR};
 
 fn dbt(code: &mut [u8]) -> Dbt {
+	// Exercise signal delivery and return on 8 KiB stacks even on hosts without AMX.
+	let mut leaves = vec![[0; 4]; 19];
+	leaves[0] = [0x600e7, 11008, 11008, 0];
+	leaves[18] = [8192, 2816, 0, 0]; // XTILEDATA size and offset
+	let mut cpu = Cpuid::default();
+	cpu.0.insert(0xd, crate::swolesim::Leaf::Indexed(leaves));
 	Dbt::new(
-		Cpuid::default(),
+		cpu,
 		process::Launch::new(None, None, String::new(), false),
 		code.as_mut_ptr() as u64,
 	)
@@ -64,7 +70,7 @@ fn handoff_orders_cache_accesses_and_keeps_each_call_on_its_thread() {
 	assert_eq!(d.sim.stack(), [1, 0]);
 	// A signal interrupts the same call. The handler runs on its own call chain,
 	// and sigreturn restores the interrupted chain even after a stack switch.
-	let mut alt = [0u64; 1024];
+	let mut alt = [0u8; libc::SIGSTKSZ];
 	let base = alt.as_mut_ptr() as u64;
 	let size = std::mem::size_of_val(&alt) as u64;
 	d.mem
@@ -267,6 +273,37 @@ fn process_signal_wakes_an_unmasked_peer() {
 	assert_eq!(signal::restarts(&mut d, &mut peer), Some(false));
 }
 
+/// The handoff that stalled a Tokio worker: a peer moved a futex word and woke it before its
+/// thread entered the kernel, then the deadlock check's interrupt ended that wait with EINTR. The
+/// retried wait must answer EAGAIN at once, so the driver's untimed epoll that follows finds a
+/// thread still running instead of the deadlock the check had set out to verify.
+#[test]
+fn a_futex_wait_whose_word_moved_never_sleeps() {
+	let mut code = memmap2::MmapMut::map_anon(state::CODE_SIZE as usize).unwrap();
+	let mut d = dbt(&mut code);
+	// SAFETY: zero is a valid initial guest state. Neither thread runs guest code.
+	let [mut main, mut driver]: [State; 2] = unsafe { std::mem::zeroed() };
+	main.tid = 1;
+	driver.tid = 2;
+	d.threads.insert(1, Thread::new(&mut main, 0));
+	d.threads.insert(2, Thread::new(&mut driver, 0));
+	d.threads.get_mut(&2).unwrap().sleep = Some(reactor::Sleep::Io { timed: false });
+	let word = 0u32;
+	let addr = (&raw const word).addr() as u64;
+	d.mem.insert(addr, addr + 4, libc::PROT_READ | libc::PROT_WRITE, None);
+	d.jit.blocks[0].insert(0x3000, state::CODE);
+	// The check already interrupted every futex sleeper, and no guest code ran since.
+	d.checking_waits = true;
+	let wait = [addr, (libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG) as u64, 1, 0, 0, 0];
+	let Outcome::Block(blocked) = futex(&mut d, wait, 0x3000) else {
+		panic!("an untimed futex wait blocks")
+	};
+	assert!(matches!(sleep(&mut d, &mut main, blocked), Err(Step::Resume)));
+	assert_eq!(main.gpr[reg::RAX] as i64, -(libc::EAGAIN as i64));
+	assert!(d.threads[&1].sleep.is_none());
+	reactor::check_deadlock(&mut d, driver.tid);
+}
+
 #[test]
 #[should_panic(expected = "hooked Malloc")]
 fn writing_code_beside_a_hook_fails() {
@@ -299,4 +336,23 @@ fn growing_the_heap_keeps_a_reprotected_top() {
 		d.mem.find(start + mem::PAGE).unwrap().1.prot,
 		libc::PROT_READ | libc::PROT_WRITE
 	);
+}
+
+#[test]
+fn serves_only_its_own_command_line() {
+	for own in [
+		&b"/proc/self/cmdline"[..],
+		b"/proc/thread-self/cmdline",
+		b"/proc/42/cmdline",
+	] {
+		assert!(own_cmdline(own, 42), "{}", String::from_utf8_lossy(own));
+	}
+	for other in [
+		&b"/proc/1/cmdline"[..],
+		b"/proc/420/cmdline",
+		b"/proc/self/environ",
+		b"/proc/42/task/42/cmdline",
+	] {
+		assert!(!own_cmdline(other, 42), "{}", String::from_utf8_lossy(other));
+	}
 }

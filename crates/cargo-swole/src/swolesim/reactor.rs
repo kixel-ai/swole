@@ -1,5 +1,7 @@
 //! Process-local readiness for mio. The kernel reserves descriptor numbers only. The
-//! counter, socket buffers, ready list and deadlines all belong to the guest.
+//! counter, socket buffers, ready list, inotify watches and deadlines all belong to the guest.
+
+mod inet;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
@@ -36,12 +38,56 @@ struct File {
 	kind: Kind,
 }
 
-type Buffer = RefCell<VecDeque<u8>>;
+#[derive(Default)]
+struct Buffer {
+	bytes: RefCell<VecDeque<u8>>,
+	// Local read shutdown makes a read return immediately. Only the
+	// sender's write shutdown (FIN) prevents further sends.
+	read_closed: Cell<bool>,
+	eof: Cell<bool>,
+}
+
+#[derive(Clone)]
+struct Stream {
+	rx: Rc<Buffer>,
+	tx: Weak<Buffer>,
+}
+
+impl Stream {
+	fn pair() -> [Self; 2] {
+		let [left, right] = [(); 2].map(|_| Rc::new(Buffer::default()));
+		[(&left, &right), (&right, &left)].map(|(rx, tx)| Self {
+			rx: rx.clone(),
+			tx: Rc::downgrade(tx),
+		})
+	}
+
+	fn ready(&self) -> u32 {
+		let Some(tx) = self.tx.upgrade() else {
+			return INPUT | OUTPUT | HUP | RDHUP;
+		};
+		(INPUT * u32::from(!self.rx.bytes.borrow().is_empty()))
+			| (OUTPUT * u32::from(tx.bytes.borrow().len() < CAPACITY || tx.eof.get()))
+			| ((INPUT | RDHUP) * u32::from(self.rx.eof.get() || self.rx.read_closed.get()))
+	}
+}
+
+/// Nothing outside the guest changes its files while it runs, so no watch ever fires: the only
+/// events are the `IN_IGNORED` each removal queues, as the kernel's.
+#[derive(Default)]
+struct Inotify {
+	/// Each watch's file, by device and inode, at its watch descriptor less one: none once removed.
+	watches: RefCell<Vec<Option<(u64, u64)>>>,
+	/// The watch descriptor of each removal the guest has yet to read.
+	ignored: RefCell<VecDeque<i32>>,
+}
 
 enum Kind {
 	Poll(RefCell<VecDeque<Watch>>),
 	Event { count: Cell<u64>, semaphore: bool },
-	Stream { rx: Rc<Buffer>, tx: Weak<Buffer> },
+	Stream(Stream),
+	Inet(inet::Socket),
+	Inotify(Inotify),
 }
 
 struct Watch {
@@ -52,17 +98,22 @@ struct Watch {
 }
 
 impl File {
+	fn stream(&self) -> Option<Stream> {
+		match &self.kind {
+			Kind::Stream(stream) => Some(stream.clone()),
+			Kind::Inet(socket) => socket.stream(),
+			_ => None,
+		}
+	}
+
 	fn ready(&self) -> u32 {
 		match &self.kind {
 			Kind::Event { count, .. } => {
 				(INPUT * u32::from(count.get() != 0)) | (OUTPUT * u32::from(count.get() < u64::MAX - 1))
 			}
-			Kind::Stream { rx, tx } => {
-				let Some(tx) = tx.upgrade() else {
-					return INPUT | OUTPUT | HUP | RDHUP;
-				};
-				(INPUT * u32::from(!rx.borrow().is_empty())) | (OUTPUT * u32::from(tx.borrow().len() < CAPACITY))
-			}
+			Kind::Stream(stream) => stream.ready(),
+			Kind::Inet(socket) => socket.ready(),
+			Kind::Inotify(inotify) => INPUT * u32::from(!inotify.ignored.borrow().is_empty()),
 			Kind::Poll(_) => panic!("unsupported nested epoll"),
 		}
 	}
@@ -171,6 +222,13 @@ fn read_word(d: &Dbt, addr: u64) -> u64 {
 pub fn create(d: &mut Dbt, nr: i64, a: [u64; 6]) -> i64 {
 	let flags = a[1] as i32;
 	match nr {
+		libc::SYS_inotify_init1 => {
+			let flags = a[0] as i32;
+			if flags & !(libc::IN_CLOEXEC | libc::IN_NONBLOCK) != 0 {
+				return INVALID;
+			}
+			d.reactor.open(Kind::Inotify(Inotify::default()), flags) as i64
+		}
 		libc::SYS_epoll_create1 => {
 			if a[0] as i32 & !libc::EPOLL_CLOEXEC != 0 {
 				return INVALID;
@@ -189,6 +247,7 @@ pub fn create(d: &mut Dbt, nr: i64, a: [u64; 6]) -> i64 {
 				flags,
 			) as i64
 		}
+		libc::SYS_socket => inet::socket(d, a),
 		libc::SYS_socketpair => {
 			assert!(
 				a[0] as i32 == libc::AF_UNIX
@@ -197,16 +256,7 @@ pub fn create(d: &mut Dbt, nr: i64, a: [u64; 6]) -> i64 {
 				"unsupported socketpair"
 			);
 			check(d, a[3], 8);
-			let [left, right] = [(); 2].map(|_| Rc::new(Buffer::default()));
-			let pair = [(&left, &right), (&right, &left)].map(|(rx, tx)| {
-				d.reactor.open(
-					Kind::Stream {
-						rx: rx.clone(),
-						tx: Rc::downgrade(tx),
-					},
-					flags,
-				)
-			});
+			let pair = Stream::pair().map(|stream| d.reactor.open(Kind::Stream(stream), flags));
 			d.output(a[3], 8);
 			// SAFETY: two guest ints in the checked output buffer.
 			unsafe { (a[3] as *mut [i32; 2]).write_unaligned(pair) };
@@ -214,6 +264,54 @@ pub fn create(d: &mut Dbt, nr: i64, a: [u64; 6]) -> i64 {
 		}
 		_ => unreachable!(),
 	}
+}
+
+fn inotify(d: &Dbt, fd: i32) -> Option<Rc<File>> {
+	let file = &d.reactor.0.get(&fd)?.file;
+	matches!(file.kind, Kind::Inotify(_)).then(|| file.clone())
+}
+
+/// `inotify_add_watch` on the guest's inotify descriptor `fd` of the file `found` names by its
+/// device and inode, or the error finding it. A file watched again keeps its watch descriptor,
+/// numbered from one in the order the guest first watched it.
+pub fn add_watch(d: &Dbt, fd: i32, found: Result<(u64, u64), i64>) -> i64 {
+	let Some(file) = inotify(d, fd) else {
+		return INVALID;
+	};
+	let Kind::Inotify(inotify) = &file.kind else {
+		unreachable!()
+	};
+	let file = match found {
+		Ok(file) => Some(file),
+		Err(err) => return err,
+	};
+	let mut watches = inotify.watches.borrow_mut();
+	let index = watches.iter().position(|&watched| watched == file).unwrap_or_else(|| {
+		watches.push(file);
+		watches.len() - 1
+	});
+	index as i64 + 1
+}
+
+/// `inotify_rm_watch` of watch `wd`, which queues its `IN_IGNORED` event and keeps its number,
+/// so a later watch never reuses it, as in the kernel.
+pub fn rm_watch(d: &mut Dbt, fd: i32, wd: i32) -> i64 {
+	let Some(file) = inotify(d, fd) else {
+		return INVALID;
+	};
+	let Kind::Inotify(inotify) = &file.kind else {
+		unreachable!()
+	};
+	let removed = usize::try_from(wd)
+		.ok()
+		.and_then(|wd| wd.checked_sub(1))
+		.and_then(|i| inotify.watches.borrow_mut().get_mut(i)?.take());
+	if removed.is_none() {
+		return INVALID;
+	}
+	inotify.ignored.borrow_mut().push_back(wd);
+	changed(d, INPUT, |target| std::ptr::eq(target, &*file));
+	0
 }
 
 fn fcntl(reactor: &mut Reactor, fd: i32, op: i32, arg: i32) -> i64 {
@@ -224,7 +322,14 @@ fn fcntl(reactor: &mut Reactor, fd: i32, op: i32, arg: i32) -> i64 {
 			desc.cloexec = arg & libc::FD_CLOEXEC != 0;
 			0
 		}
-		libc::F_GETFL => (libc::O_RDWR | (libc::O_NONBLOCK * i32::from(desc.file.nonblock.get()))) as i64,
+		libc::F_GETFL => {
+			let access = if matches!(desc.file.kind, Kind::Inotify(_)) {
+				libc::O_RDONLY
+			} else {
+				libc::O_RDWR
+			};
+			(access | (libc::O_NONBLOCK * i32::from(desc.file.nonblock.get()))) as i64
+		}
 		libc::F_SETFL => {
 			assert_eq!(
 				arg & !(libc::O_ACCMODE | libc::O_NONBLOCK),
@@ -251,15 +356,17 @@ fn fcntl(reactor: &mut Reactor, fd: i32, op: i32, arg: i32) -> i64 {
 pub fn forget(d: &mut Dbt, fd: i32) {
 	let Some(desc) = d.reactor.0.remove(&fd) else { return };
 	if Rc::strong_count(&desc.file) == 1 {
-		let peer = match &desc.file.kind {
-			Kind::Stream { tx, .. } => tx.upgrade(),
-			_ => None,
+		let peers = match &desc.file.kind {
+			Kind::Inet(socket) => socket.peers(),
+			Kind::Stream(stream) => vec![stream.tx.clone()],
+			_ => Vec::new(),
 		};
 		drop(desc);
-		// Hangup is delivered regardless of the requested interests.
+		// A listener can still own the far ends of unaccepted connections.
 		changed(d, HUP, |target| {
-			matches!(&target.kind, Kind::Stream { rx, .. }
-			if peer.as_ref().is_some_and(|peer| Rc::ptr_eq(rx, peer)))
+			target
+				.stream()
+				.is_some_and(|stream| peers.iter().any(|peer| peer.ptr_eq(&Rc::downgrade(&stream.rx))))
 		});
 	}
 }
@@ -334,20 +441,25 @@ struct Transfer {
 	flags: i32,
 	vectors: Vec<(u64, usize)>,
 	message: Option<u64>,
+	// For sends the second argument is the address length, for receives its pointer.
+	name: Option<(u64, u64)>,
+	control: (u64, usize),
 }
 
 impl Transfer {
-	fn new(d: &Dbt, nr: i64, a: [u64; 6]) -> Self {
+	fn new(d: &Dbt, nr: i64, a: [u64; 6], inet: bool) -> Self {
 		let write = matches!(
 			nr,
 			libc::SYS_write | libc::SYS_writev | libc::SYS_sendto | libc::SYS_sendmsg
 		);
 		let message = matches!(nr, libc::SYS_sendmsg | libc::SYS_recvmsg).then_some(a[1]);
+		let mut name = None;
+		let mut control = (0, 0);
 		let (iov, flags) = match nr {
 			libc::SYS_read | libc::SYS_write => (None, 0),
 			libc::SYS_readv | libc::SYS_writev => (Some((a[1], a[2])), 0),
 			libc::SYS_recvfrom | libc::SYS_sendto => {
-				assert_eq!(a[4], 0, "unsupported socketpair address");
+				name = (a[4] != 0).then_some((a[4], a[5]));
 				(None, a[3] as i32)
 			}
 			libc::SYS_recvmsg | libc::SYS_sendmsg => {
@@ -355,18 +467,34 @@ impl Transfer {
 				check(d, hdr, size_of::<libc::msghdr>());
 				// SAFETY: guest msghdr checked above, with native x86-64 layout.
 				let msg = unsafe { (hdr as *const libc::msghdr).read_unaligned() };
-				assert!(
-					msg.msg_name.is_null() && msg.msg_controllen == 0,
-					"unsupported socketpair address or control data"
-				);
+				if !msg.msg_name.is_null() {
+					name = Some((
+						msg.msg_name as u64,
+						if write {
+							msg.msg_namelen as u64
+						} else {
+							hdr + std::mem::offset_of!(libc::msghdr, msg_namelen) as u64
+						},
+					));
+				}
+				control = (msg.msg_control as u64, msg.msg_controllen);
 				(Some((msg.msg_iov as u64, msg.msg_iovlen as u64)), a[2] as i32)
 			}
 			_ => panic!("unsupported reactor syscall {nr}"),
 		};
+		assert!(
+			inet || (name.is_none() && control.1 == 0),
+			"unsupported socketpair address or control data"
+		);
+		let allowed = if inet && !write {
+			libc::MSG_PEEK | libc::MSG_TRUNC
+		} else {
+			0
+		};
 		assert_eq!(
-			flags & !(libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT),
+			flags & !(libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT | allowed),
 			0,
-			"unsupported socketpair flags"
+			"unsupported socket flags"
 		);
 		let vectors = if let Some((ptr, len)) = iov {
 			assert!(len <= libc::UIO_MAXIOV as u64, "too many guest iovecs");
@@ -382,14 +510,36 @@ impl Transfer {
 			flags,
 			vectors,
 			message,
+			name,
+			control,
 		}
 	}
 
-	fn run(&self, d: &mut Dbt, file: &File) -> i64 {
+	fn run(&self, d: &mut Dbt, s: &mut State, file: &File) -> i64 {
 		let len = self.vectors.iter().fold(0usize, |n, &(_, size)| n.saturating_add(size));
 		let direction = if self.write { INPUT } else { OUTPUT };
 		match &file.kind {
 			Kind::Poll(_) => INVALID,
+			Kind::Inotify(_) if self.write => INVALID,
+			Kind::Inotify(inotify) => {
+				const EVENT: usize = size_of::<libc::inotify_event>();
+				let mut ignored = inotify.ignored.borrow_mut();
+				if ignored.is_empty() {
+					return AGAIN;
+				}
+				let n = ignored.len().min(len / EVENT);
+				if n == 0 {
+					return INVALID;
+				}
+				let mut bytes = Vec::with_capacity(n * EVENT);
+				for wd in ignored.drain(..n) {
+					for field in [wd as u32, libc::IN_IGNORED, 0, 0] {
+						bytes.extend_from_slice(&field.to_ne_bytes());
+					}
+				}
+				self.copy(d, &mut bytes);
+				bytes.len() as i64
+			}
 			Kind::Event { count, semaphore } => {
 				if len < 8 || self.write && len != 8 {
 					return INVALID;
@@ -416,24 +566,41 @@ impl Transfer {
 				changed(d, direction, |target| std::ptr::eq(target, file));
 				8
 			}
-			Kind::Stream { rx, tx } => {
+			Kind::Inet(socket) if socket.datagram() => socket.transfer(d, self, len),
+			Kind::Stream(_) | Kind::Inet(_) => {
+				if let Some((addr, size)) = self.name
+					&& self.write
+				{
+					inet::address(d, addr, size);
+					panic!("unsupported stream destination");
+				}
+				assert!(self.control.1 == 0 || !self.write, "unsupported stream control data");
+				assert_eq!(self.flags & libc::MSG_TRUNC, 0, "unsupported stream MSG_TRUNC");
+				let Some(Stream { rx, tx }) = file.stream() else {
+					return -(libc::ENOTCONN as i64);
+				};
 				let peer = tx.upgrade();
 				let queue = if self.write {
-					let Some(peer) = &peer else {
-						assert!(self.flags & libc::MSG_NOSIGNAL != 0, "unsupported socketpair SIGPIPE");
+					let Some(peer) = peer.as_ref().filter(|p| !p.eof.get()) else {
+						if self.flags & libc::MSG_NOSIGNAL == 0 {
+							s.pending |= signal::bit(libc::SIGPIPE);
+						}
 						return -(libc::EPIPE as i64);
 					};
 					peer
 				} else {
-					rx
+					&rx
 				};
-				let mut bytes = queue.borrow_mut();
+				let mut bytes = queue.bytes.borrow_mut();
 				let available = if self.write {
 					CAPACITY - bytes.len()
 				} else {
 					bytes.len()
 				};
-				if available == 0 && len > 0 && peer.is_some() {
+				if available == 0
+					&& len > 0 && peer.is_some()
+					&& (self.write || !(rx.read_closed.get() || rx.eof.get()))
+				{
 					return AGAIN;
 				}
 				let n = available.min(len);
@@ -443,25 +610,43 @@ impl Transfer {
 					self.copy(d, &mut bytes.make_contiguous()[offset..]);
 				} else {
 					self.copy(d, &mut bytes.make_contiguous()[..n]);
-					bytes.drain(..n);
-					if let Some(msg) = self.message {
-						let flags = msg + std::mem::offset_of!(libc::msghdr, msg_flags) as u64;
-						check(d, flags, 4);
-						d.output(flags, 4);
-						// SAFETY: the checked receive header's output flags.
-						unsafe { (flags as *mut i32).write_unaligned(0) };
+					if self.flags & libc::MSG_PEEK == 0 {
+						bytes.drain(..n);
 					}
+					if let Some((_, len)) = self.name {
+						inet::store(d, len, &0u32.to_ne_bytes());
+					}
+					self.received(d, 0, 0);
 				}
 				drop(bytes);
-				if n > 0 {
-					changed(d, direction, |target| match &target.kind {
-						Kind::Stream { rx, .. } if self.write => Rc::ptr_eq(rx, queue),
-						Kind::Stream { tx, .. } => tx.ptr_eq(&Rc::downgrade(queue)),
-						_ => false,
+				if n > 0 && self.flags & libc::MSG_PEEK == 0 {
+					changed(d, direction, |target| {
+						target.stream().is_some_and(|stream| {
+							if self.write {
+								Rc::ptr_eq(&stream.rx, queue)
+							} else {
+								stream.tx.ptr_eq(&Rc::downgrade(queue))
+							}
+						})
 					});
 				}
 				n as i64
 			}
+		}
+	}
+
+	fn received(&self, d: &mut Dbt, flags: i32, control: usize) {
+		if let Some(msg) = self.message {
+			inet::store(
+				d,
+				msg + std::mem::offset_of!(libc::msghdr, msg_flags) as u64,
+				&flags.to_ne_bytes(),
+			);
+			inet::store(
+				d,
+				msg + std::mem::offset_of!(libc::msghdr, msg_controllen) as u64,
+				&control.to_ne_bytes(),
+			);
 		}
 	}
 
@@ -487,8 +672,11 @@ impl Transfer {
 
 #[derive(Clone, Copy)]
 pub enum Sleep {
-	Io { timed: bool },
-	Futex { addr: u64, expected: u32 },
+	Io {
+		timed: bool,
+	},
+	/// An untimed futex wait, whose word matched when it slept.
+	Futex,
 }
 
 // A futex wake may already have completed in the kernel while its thread queues
@@ -505,20 +693,10 @@ pub fn check_deadlock(d: &mut Dbt, current: u64) {
 	{
 		return;
 	}
-	// An about-to-enter futex may still return EAGAIN without a wake.
-	if let Some(Sleep::Futex { addr, expected }) = d.threads.get(&current).and_then(|t| t.sleep) {
-		if !addr.is_multiple_of(4) || !d.mem.find(addr).is_some_and(|(_, map)| map.prot & libc::PROT_READ != 0) {
-			return;
-		}
-		// SAFETY: a readable, aligned guest word under the dispatcher lock.
-		if unsafe { (addr as *const u32).read() } != expected {
-			return;
-		}
-	}
 	let mut verifying = false;
 	if !d.checking_waits {
 		for (&tid, thread) in &mut d.threads {
-			if tid != current && matches!(thread.sleep, Some(Sleep::Futex { .. })) {
+			if tid != current && matches!(thread.sleep, Some(Sleep::Futex)) {
 				thread.sleep = None;
 				signal::interrupt(thread.host);
 				verifying = true;
@@ -543,6 +721,11 @@ enum Operation {
 		deadline: Option<(libc::timespec, u64)>,
 	},
 	Transfer(Transfer),
+	Batch(inet::Batch),
+	Socket {
+		nr: i64,
+		args: [u64; 6],
+	},
 }
 
 impl Wait {
@@ -575,8 +758,8 @@ impl Wait {
 		)
 	}
 
-	pub fn resume(self, d: &mut Dbt, s: &mut State, expired: bool) -> Outcome {
-		match &self.op {
+	pub fn resume(mut self, d: &mut Dbt, s: &mut State, expired: bool) -> Outcome {
+		let (ret, flags) = match &mut self.op {
 			Operation::Poll {
 				addr,
 				max,
@@ -595,16 +778,16 @@ impl Wait {
 					return Outcome::Block(Blocked::Io(self));
 				}
 				s.sigmask = *original;
-				Outcome::Return(ready)
+				return Outcome::Return(ready);
 			}
-			Operation::Transfer(io) => {
-				let ret = io.run(d, &self.file);
-				if ret == AGAIN && !self.file.nonblock.get() && io.flags & libc::MSG_DONTWAIT == 0 {
-					Outcome::Block(Blocked::Io(self))
-				} else {
-					Outcome::Return(ret)
-				}
-			}
+			Operation::Socket { nr, args } => (inet::syscall(d, &self.file, *nr, *args), 0),
+			Operation::Batch(batch) => (batch.run(d, s, &self.file), batch.flags),
+			Operation::Transfer(io) => (io.run(d, s, &self.file), io.flags),
+		};
+		if ret == AGAIN && !self.file.nonblock.get() && flags & libc::MSG_DONTWAIT == 0 {
+			Outcome::Block(Blocked::Io(self))
+		} else {
+			Outcome::Return(ret)
 		}
 	}
 
@@ -616,6 +799,11 @@ impl Wait {
 			super::dispatch::set_result(s, -(libc::EINTR as i64), next);
 			let handler = signal::deliver_masked(d, s, next, original);
 			return d.go(s, handler);
+		}
+		if let Operation::Batch(batch) = &self.op
+			&& batch.done > 0
+		{
+			return super::dispatch::returned(d, s, batch.done as i64, next);
 		}
 		if restart {
 			s.gpr[super::state::reg::RCX] = next;
@@ -679,7 +867,18 @@ pub fn syscall(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> O
 				deadline,
 			}
 		}
-		_ => Operation::Transfer(Transfer::new(d, nr, a)),
+		libc::SYS_bind
+		| libc::SYS_listen
+		| libc::SYS_connect
+		| libc::SYS_accept
+		| libc::SYS_accept4
+		| libc::SYS_getsockname
+		| libc::SYS_getpeername
+		| libc::SYS_setsockopt
+		| libc::SYS_getsockopt
+		| libc::SYS_shutdown => Operation::Socket { nr, args: a },
+		libc::SYS_sendmmsg | libc::SYS_recvmmsg => Operation::Batch(inet::Batch::new(nr, a)),
+		_ => Operation::Transfer(Transfer::new(d, nr, a, matches!(file.kind, Kind::Inet(_)))),
 	};
 	Wait { file, next, op }.resume(d, s, false)
 }

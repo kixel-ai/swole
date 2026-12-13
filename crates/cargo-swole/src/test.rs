@@ -51,8 +51,8 @@ and library and binary test opt-outs. Benches run only with Cargo --bench or --b
 Newly built binaries dispatch before untouched ones unless shuffled. Each group starts
 with the newest binaries. A failed batch stops dispatch without interrupting running batches.
 
-Dev and test builds default to line tables for panic backtraces and no debug info for build
-dependencies. Cargo --config and CARGO_PROFILE_* overrides take precedence.
+Dev and test builds default to line tables for panic backtraces (packed into a .dSYM on macOS)
+and no debug info for build dependencies. Cargo --config and CARGO_PROFILE_* overrides take precedence.
 
 Native Linux batches get private loopback and IPC, a fresh writable TMPDIR and Cargo's test
 environment with ambient variables removed, but for RUST_BACKTRACE and RUST_LOG. Private mounts

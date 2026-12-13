@@ -2961,8 +2961,9 @@ fn allowed() -> Vec<usize> {
 }
 
 /// `sim` pins each count to one CPU, so a benchmark that sizes its work and its setup's heap by
-/// the CPUs it may use, and reads its cgroup membership, counts the same whatever CPUs the run
-/// itself may use.
+/// the CPUs it may use, and reads its cgroup membership, the kernel's CPU files, and, inside its
+/// measured call, the overcommit policy glibc's allocator reads, the memory it may size a pool
+/// by, and its own command line, counts the same whatever CPUs the run itself may use.
 #[test]
 fn counts_a_benchmark_sized_by_its_cpus_the_same_on_any_of_them() {
 	let dir = scratch("one-cpu");
@@ -2975,13 +2976,37 @@ fn sized() -> Vec<Box<u64>> {
 	assert_eq!(cpus, 1, "sim counts on one CPU");
 	let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
 	assert_eq!(cgroup, "", "sim serves an empty cgroup membership");
+	for file in ["online", "possible"] {
+		let cpus = std::fs::read_to_string(format!("/sys/devices/system/cpu/{file}")).unwrap();
+		assert_eq!(cpus, "0\n", "sim's {file} CPUs are its one");
+	}
+	let stat = std::fs::read_to_string("/proc/stat").unwrap();
+	let named: Vec<_> = stat.lines().filter(|line| line.starts_with("cpu")).collect();
+	assert_eq!(named, ["cpu  0 0 0 0 0 0 0 0 0 0", "cpu0 0 0 0 0 0 0 0 0 0 0"]);
 	(0..64 * cpus as u64).map(Box::new).collect()
 }
 
-/// Folds its boxes' addresses, which move with whatever the setup allocated before them.
+/// Folds its boxes' addresses, which move with whatever the setup allocated before them, and the
+/// overcommit policy, memory size, and command line, which a measured call may read since sim
+/// serves them.
 #[swole::bench(setup = sized)]
 fn sized_by_cpus(boxes: &Vec<Box<u64>>) -> u64 {
-	boxes.iter().fold(0, |sum, value| sum.wrapping_mul(31) ^ (&raw const **value as u64 >> 4) ^ **value)
+	let overcommit = std::fs::read_to_string("/proc/sys/vm/overcommit_memory").unwrap();
+	assert_eq!(overcommit, "0\n", "sim serves Linux's default overcommit policy");
+	let filesystems = std::fs::read_to_string("/proc/filesystems").unwrap();
+	assert!(filesystems.lines().any(|line| line == "\text4"));
+	assert!(filesystems.ends_with("\txfs\n\tbtrfs\n\tvfat\n"));
+	let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap();
+	let kib = |key: &str| -> u64 {
+		let line = meminfo.lines().find_map(|line| line.strip_prefix(key)).unwrap();
+		line.trim_start_matches(':').trim().strip_suffix(" kB").unwrap().parse().unwrap()
+	};
+	assert_eq!([kib("MemTotal"), kib("MemAvailable"), kib("SwapTotal")], [16 << 20, 16 << 20, 0]);
+	let args: Vec<u8> = std::env::args_os().flat_map(|arg| [arg.as_encoded_bytes(), b"\0"].concat()).collect();
+	for own in ["self".to_owned(), "thread-self".to_owned(), std::process::id().to_string()] {
+		assert_eq!(std::fs::read(format!("/proc/{own}/cmdline")).unwrap(), args, "sim serves {own}'s argv");
+	}
+	boxes.iter().fold(kib("MemTotal"), |sum, value| sum.wrapping_mul(31) ^ (&raw const **value as u64 >> 4) ^ **value)
 }
 
 fn main() {
@@ -3222,7 +3247,7 @@ fn spawn() -> u64 {
 
 #[swole::bench]
 fn exec() {
-	let _ = std::process::Command::new("/bin/true").exec();
+	panic!("cannot exec true: {}", std::process::Command::new("true").exec());
 }
 
 static HANDLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3404,7 +3429,32 @@ fn measured_bind() -> bool {
 
 #[swole::bench]
 fn inet() -> bool {
-	std::net::UdpSocket::bind("127.0.0.1:0").is_ok()
+	std::net::UdpSocket::bind("0.0.0.0:0").is_ok()
+}
+
+#[swole::bench]
+fn outside() -> bool {
+	std::net::UdpSocket::bind("[::1]:0").unwrap().send_to(b"x", "[2001:db8::1]:80").is_ok()
+}
+
+unsafe extern "C" {
+	fn pipe(fds: *mut i32) -> i32;
+	fn fcntl(fd: i32, op: i32, ...) -> i32;
+}
+
+/// A pipe setup makes non-blocking, whose reads would return what the host's timing left in it.
+fn nonblocking_pipe() -> i32 {
+	let mut fds = [0; 2];
+	// SAFETY: room for both descriptors; F_SETFL (4) takes O_NONBLOCK (0o4000).
+	unsafe {
+		assert_eq!(pipe(fds.as_mut_ptr()), 0);
+		fcntl(fds[0], 4, 0o4000)
+	}
+}
+
+#[swole::bench(setup = nonblocking_pipe)]
+fn nonblocking(set: &i32) -> i32 {
+	*set
 }
 
 /// A private anonymous page, readable, writable and executable, holding `code`.
@@ -3787,10 +3837,12 @@ fn main() { swole::main(); }
 		("pinned[3]", "asks for more than the one CPU sim pins every count to"),
 		("measured_mkdir", "its measured call called mkdir on "),
 		("measured_bind", "its measured call called bind on "),
-		("inet", "unsupported socket domain 2"),
+		("inet", "non-loopback socket address"),
+		("outside", "non-loopback socket address"),
+		("nonblocking", "unsupported F_SETFL on guest descriptor"),
 		("overflow", "has overflowed its stack"),
 		("overflow", "SwoleSim's guest died of signal 6"),
-		// Its first, unmeasured call replaces the harness with /bin/true.
+		// Its first, unmeasured call replaces the harness with true.
 		(
 			"exec",
 			"SwoleSim should measure a/benches/e.rs::exec alone, but measured []",
@@ -3861,7 +3913,14 @@ fn linux_reactor() {
 	reactor::counter();
 	reactor::replacement();
 	reactor::current(&reactor::current_runtime());
+	reactor::loopback(&reactor::current_runtime());
 	reactor::workers(&reactor::workers_runtime());
+	let fds = reactor::descriptors();
+	reactor::quiet(fds);
+	for fd in fds {
+		// SAFETY: each descriptor is open and closed once.
+		assert_eq!(unsafe { libc::close(fd) }, 0);
+	}
 }
 
 #[test]
@@ -3879,13 +3938,15 @@ fn swolesim_reactor() {
 		repo.join("a/benches/e.rs"),
 		r#"mod reactor;
 #[swole::bench(setup = reactor::current_runtime)]
-fn current(rt: &mut tokio::runtime::Runtime) { reactor::current(rt); }
+fn current(rt: &mut tokio::runtime::Runtime) { reactor::current(rt); reactor::loopback(rt); }
 #[swole::bench(setup = reactor::workers_runtime)]
 fn workers(rt: &mut tokio::runtime::Runtime) { reactor::workers(rt); }
 #[swole::bench(setup = reactor::workers_runtime)]
 fn idle(rt: &mut tokio::runtime::Runtime) { rt.block_on(std::future::ready(())); }
 #[swole::bench]
 fn readiness() { reactor::readiness(); reactor::counter(); reactor::replacement(); }
+#[swole::bench(setup = reactor::descriptors)]
+fn descriptors(fds: &mut [i32; 2]) { reactor::quiet(*fds); }
 #[swole::bench]
 fn masked() {
 	extern "C" fn handled(_: i32) {}
@@ -3946,7 +4007,7 @@ fn main() { swole::main(); }
 			serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
 		report["benchmarks"].clone()
 	};
-	let first = run(&["current", "workers", "idle", "readiness", "masked"]);
+	let first = run(&["current", "workers", "idle", "readiness", "descriptors", "masked"]);
 	let exact = &first["a/benches/e.rs::current"];
 	assert_eq!(exact["threaded"], false);
 	assert_eq!(exact["head"], run(&["current"])["a/benches/e.rs::current"]["head"]);
@@ -4165,9 +4226,11 @@ fn swolesim_names_the_cpu_features_it_hides() {
 		.map(|feature| feature.as_str().unwrap())
 		.collect();
 	assert!(
-		hidden
-			.iter()
-			.all(|feature| ["rdrand", "rdseed"].contains(feature) || feature.starts_with("avx512")),
+		hidden.iter().all(|feature| {
+			matches!(*feature, "rdrand" | "rdseed" | "avx10.1" | "apxf")
+				|| feature.starts_with("avx512")
+				|| feature.starts_with("amx-")
+		}),
 		"{hidden:?}"
 	);
 	assert_eq!(
