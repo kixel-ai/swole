@@ -19,6 +19,34 @@ use crate::inputs::Detail;
 struct VirtualFile {
 	path: &'static str,
 	len: usize,
+	/// Whether its contents are the same on every host, so a measured call may read it too.
+	pinned: bool,
+}
+
+/// `/proc/stat` as the guest's one CPU would show it, having spent no time.
+const PROC_STAT: &[u8] = b"cpu  0 0 0 0 0 0 0 0 0 0
+cpu0 0 0 0 0 0 0 0 0 0 0
+intr 0
+ctxt 0
+btime 0
+processes 1
+procs_running 1
+procs_blocked 0
+softirq 0 0 0 0 0 0 0 0 0 0 0
+";
+
+/// The kernel file a path names, with contents SwoleSim writes itself from what it shows the
+/// guest rather than the host's: the path it reports and its contents. Each agrees with the one
+/// CPU `sched_getaffinity` names, and the allocator reads Linux's default overcommit policy.
+fn pinned_file(name: &[u8]) -> Option<(&'static str, &'static [u8])> {
+	Some(match name {
+		b"/proc/self/cgroup" | b"/proc/thread-self/cgroup" => ("/proc/self/cgroup", b""),
+		b"/proc/stat" => ("/proc/stat", PROC_STAT),
+		b"/proc/sys/vm/overcommit_memory" => ("/proc/sys/vm/overcommit_memory", b"0\n"),
+		b"/sys/devices/system/cpu/online" => ("/sys/devices/system/cpu/online", b"0\n"),
+		b"/sys/devices/system/cpu/possible" => ("/sys/devices/system/cpu/possible", b"0\n"),
+		_ => return None,
+	})
 }
 
 pub struct Dbt {
@@ -1346,9 +1374,9 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			if name == b"/proc/self/maps" {
 				assert!(d.mode == 0, "its measured call read /proc/self/maps");
 				let maps = d.mem.proc_maps();
-				virtual_file(d, "/proc/self/maps", maps.as_bytes())
-			} else if matches!(name, b"/proc/self/cgroup" | b"/proc/thread-self/cgroup") {
-				virtual_file(d, "/proc/self/cgroup", b"")
+				virtual_file(d, "/proc/self/maps", maps.as_bytes(), false)
+			} else if let Some((path, contents)) = pinned_file(name) {
+				virtual_file(d, path, contents, true)
 			} else {
 				let path = d.observe.path(dir, name);
 				assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
@@ -1380,11 +1408,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				&& flags & libc::AT_EMPTY_PATH != 0
 				&& let Some(file) = d.virtual_fds.get(&dir)
 			{
-				assert!(
-					d.mode == 0 || file.path == "/proc/self/cgroup",
-					"its measured call statted {}",
-					file.path
-				);
+				assert!(d.mode == 0 || file.pinned, "its measured call statted {}", file.path);
 				return Outcome::Return(virtual_stat(file, output, call == "statx"));
 			}
 			let path = d.observe.path(dir, name);
@@ -1582,11 +1606,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		libc::SYS_read | libc::SYS_pread64 | libc::SYS_lseek => {
 			let fd = a[0] as i32;
 			if let Some(file) = d.virtual_fds.get(&fd) {
-				assert!(
-					d.mode == 0 || file.path == "/proc/self/cgroup",
-					"its measured call read {}",
-					file.path
-				);
+				assert!(d.mode == 0 || file.pinned, "its measured call read {}", file.path);
 			} else {
 				let path = observe::fd_path(fd);
 				assert!(d.mode == 0, "its measured call read {}", path.display());
@@ -1965,7 +1985,7 @@ fn futex(d: &mut Dbt, a: [u64; 6], next: u64) -> Outcome {
 	}
 }
 
-fn virtual_file(d: &mut Dbt, path: &'static str, contents: &[u8]) -> i64 {
+fn virtual_file(d: &mut Dbt, path: &'static str, contents: &[u8], pinned: bool) -> i64 {
 	// SAFETY: the memfd belongs to the guest. The byte slice is live for write.
 	unsafe {
 		let fd = libc::memfd_create(c"swolesim-guest-file".as_ptr(), libc::MFD_CLOEXEC);
@@ -1980,6 +2000,7 @@ fn virtual_file(d: &mut Dbt, path: &'static str, contents: &[u8]) -> i64 {
 			VirtualFile {
 				path,
 				len: contents.len(),
+				pinned,
 			},
 		);
 		fd as i64

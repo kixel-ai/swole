@@ -1,16 +1,18 @@
 //! The libraries swole preloads. Built with `--cfg test_shim`, the one `swole test` inserts into a
 //! test, so it repeats: randomness comes from a fixed-seed stream, and time from a clock that
 //! starts at the same instant in every process and advances only as the process reads it, 1 µs a
-//! read, and as its timed waits expire, by their timeout.
+//! read; a sleep, or a timed wait that expires, aborts the process, naming the call, since its
+//! outcome would follow the host's clock.
 //!
 //! A real wait still takes real time: a deadline the process computed on this clock is moved
 //! onto the host's before the kernel sees it, so a timed wait blocks as long as it asked to.
 //! It interposes glibc's entry points, so a process that reaches the kernel another way, such as
 //! Go's runtime or a raw `syscall` instruction, bypasses it; a static executable never loads it.
 //!
-//! Built by build.rs as a `no_std` cdylib for x86_64 Linux, the only target swole
-//! fingerprints, whose calling convention passes `syscall`'s variadic arguments as it passes
-//! six fixed ones.
+//! Built by build.rs as a `no_std` cdylib for GNU Linux on x86_64 and aarch64, whose calling
+//! conventions pass `syscall`'s variadic arguments as they pass six fixed ones; `bench`'s are built
+//! for x86_64 alone. The clock and the stream are pinned.rs's, which macOS's test_interpose.rs
+//! shares.
 
 #![no_std]
 // Built with `--cfg threads`, the one `bench` inserts counts the threads the process starts and,
@@ -21,24 +23,17 @@
 use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
 
-const NS: u64 = 1_000_000_000;
+mod pinned;
 
-/// How far each read moves the clock: forward, so a loop waiting for time to pass ends.
-const TICK: u64 = 1_000;
+use pinned::{MONOTONIC, NS, REALTIME, Timespec, ahead};
+#[cfg(test_shim)]
+use pinned::{fill, read};
 
-/// Where the monotonic clocks start: a day, as a host's uptime, so code subtracting a span from
-/// the first instant it reads does not underflow.
-const MONOTONIC: u64 = 86_400 * NS;
+#[cfg(any(heap, test_shim))]
+mod lock;
 
-/// Where the wall clock starts: 2026-01-01T00:00:00Z.
-const REALTIME: u64 = 1_767_225_600 * NS;
-
-/// TAI ran 37 seconds ahead of UTC on that date.
+/// TAI ran 37 seconds ahead of UTC on 2026-01-01, where the wall clock starts.
 const TAI: u64 = REALTIME + 37 * NS;
-
-/// The stream's seed; any constant does, but it must not be a constant stream, which hangs
-/// code that draws until two values differ, such as QUIC's connection IDs.
-const SEED: u64 = 0x7275_7374_3262_656e;
 
 const CLOCK_REALTIME: c_int = 0;
 const CLOCK_MONOTONIC: c_int = 1;
@@ -67,7 +62,6 @@ const SYS_GETRANDOM: c_long = 278;
 const SYS_GETRANDOM: c_long = 318;
 const FUTEX_WAIT: c_long = 0;
 const FUTEX_WAIT_BITSET: c_long = 9;
-#[cfg(test_shim)]
 const FUTEX_WAIT_REQUEUE_PI: c_long = 11;
 const FUTEX_PRIVATE_FLAG: c_long = 128;
 const FUTEX_CLOCK_REALTIME: c_long = 256;
@@ -84,13 +78,6 @@ const ETIMEDOUT: c_int = 110;
 /// `dlsym`'s handle for the next definition of a symbol after this library's.
 const RTLD_NEXT: *mut c_void = -1isize as *mut c_void;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Timespec {
-	sec: i64,
-	nsec: i64,
-}
-
 /// A timer's setting, as `timerfd_settime` and `timer_settime` take it.
 #[repr(C)]
 pub struct Itimerspec {
@@ -102,29 +89,6 @@ pub struct Itimerspec {
 pub struct Timeval {
 	sec: i64,
 	usec: i64,
-}
-
-impl Timespec {
-	#[cfg(test_shim)]
-	fn positive(&self) -> bool {
-		self.sec >= 0 && (0..NS as i64).contains(&self.nsec) && (self.sec > 0 || self.nsec > 0)
-	}
-
-	fn from_ns(ns: u64) -> Self {
-		Self {
-			sec: (ns / NS) as i64,
-			nsec: (ns % NS) as i64,
-		}
-	}
-
-	/// Nanoseconds, or `None` for a time before the epoch or out of range, which the real
-	/// call then refuses as the kernel would.
-	fn ns(&self) -> Option<u64> {
-		if self.sec < 0 || !(0..NS as i64).contains(&self.nsec) {
-			return None;
-		}
-		(self.sec as u64).checked_mul(NS)?.checked_add(self.nsec as u64)
-	}
 }
 
 // glibc's, which the process has loaded before this library's symbols bind: the library links
@@ -225,33 +189,8 @@ static INIT: extern "C" fn() = init;
 #[cfg(test_shim)]
 mod test_shim;
 
-// Randomness: word n of the stream is SplitMix64's nth output from SEED, so threads drawing at
-// once each take words of their own.
-
-static DRAWN: AtomicU64 = AtomicU64::new(0);
-
-/// Writes the stream's next `len` bytes to `buf`.
-///
-/// # Safety
-///
-/// `buf` holds `len` writable bytes.
-unsafe fn fill(buf: *mut u8, len: usize) {
-	let words = len.div_ceil(8) as u64;
-	let first = DRAWN.fetch_add(words, Relaxed);
-	for i in 0..words {
-		let mut z = SEED.wrapping_add((first + i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-		z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-		z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-		let bytes = (z ^ (z >> 31)).to_le_bytes();
-		let at = i as usize * 8;
-		let n = (len - at).min(8);
-		// SAFETY: the caller hands `len` writable bytes at `buf`, and `at + n <= len`.
-		unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.add(at), n) };
-	}
-}
-
 /// glibc's `getrandom`, which std's `HashMap` seeds and the `getrandom` crate read.
-#[cfg(not(threads))]
+#[cfg(test_shim)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn getrandom(buf: *mut c_void, len: usize, flags: c_uint) -> isize {
 	if flags & !(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE) != 0
@@ -269,7 +208,7 @@ pub unsafe extern "C" fn getrandom(buf: *mut c_void, len: usize, flags: c_uint) 
 	len as isize
 }
 
-#[cfg(not(threads))]
+#[cfg(test_shim)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn getentropy(buf: *mut c_void, len: usize) -> c_int {
 	if len > 256 {
@@ -280,10 +219,6 @@ pub unsafe extern "C" fn getentropy(buf: *mut c_void, len: usize) -> c_int {
 	unsafe { fill(buf.cast(), len) };
 	0
 }
-
-// Time: one count of nanoseconds since the process started, shared by every clock.
-
-static ELAPSED: AtomicU64 = AtomicU64::new(0);
 
 /// Where `clock` starts, or `None` for one this library leaves the host's, such as another
 /// process's CPU clock.
@@ -299,39 +234,6 @@ fn base(clock: c_int) -> Option<u64> {
 	}
 }
 
-/// Reads the clock that starts at `base`, moving it forward a tick.
-fn read(base: u64) -> u64 {
-	#[cfg(test_shim)]
-	let tick = test_shim::tick();
-	#[cfg(not(test_shim))]
-	let tick = TICK;
-	base + ELAPSED.fetch_add(tick, Relaxed) + tick
-}
-
-/// How far ahead of this clock, starting at `base`, `deadline` is, without moving it.
-fn ahead(base: u64, deadline: &Timespec) -> Option<u64> {
-	Some(deadline.ns()?.saturating_sub(base + ELAPSED.load(Relaxed)))
-}
-
-/// Moves the clock to at least `deadline`, on the clock starting at `base`, once a wait for it
-/// expired.
-fn reach(base: u64, deadline: &Timespec) {
-	if let Some(ns) = deadline.ns() {
-		ELAPSED.fetch_max(ns.saturating_sub(base), Relaxed);
-	}
-}
-
-/// Where the clock stands as a relative wait starts, for [`expired`].
-fn start() -> u64 {
-	ELAPSED.load(Relaxed)
-}
-
-/// Moves the clock to at least where a wait of `ns` from `start` ends, once it expired: to a
-/// deadline, so two threads waiting at once move the clock by the longer wait, not the sum.
-fn expired(start: u64, ns: u64) {
-	ELAPSED.fetch_max(start.saturating_add(ns), Relaxed);
-}
-
 /// The host's reading of `clock` `ahead` from now, for a deadline the kernel compares with it.
 fn host_deadline(clock: c_int, ahead: u64) -> Timespec {
 	let get = real!("clock_gettime": unsafe extern "C" fn(c_int, *mut Timespec) -> c_int);
@@ -344,7 +246,7 @@ fn host_deadline(clock: c_int, ahead: u64) -> Timespec {
 	Timespec::from_ns(now.ns().unwrap_or(0).saturating_add(ahead))
 }
 
-#[cfg(not(threads))]
+#[cfg(test_shim)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn clock_gettime(clock: c_int, out: *mut Timespec) -> c_int {
 	match base(clock) {
@@ -365,7 +267,7 @@ pub unsafe extern "C" fn clock_gettime(clock: c_int, out: *mut Timespec) -> c_in
 	}
 }
 
-#[cfg(not(threads))]
+#[cfg(test_shim)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gettimeofday(out: *mut Timeval, _zone: *mut c_void) -> c_int {
 	if !out.is_null() {
@@ -381,7 +283,7 @@ pub unsafe extern "C" fn gettimeofday(out: *mut Timeval, _zone: *mut c_void) -> 
 	0
 }
 
-#[cfg(not(threads))]
+#[cfg(test_shim)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn time(out: *mut i64) -> i64 {
 	let sec = (read(REALTIME) / NS) as i64;
@@ -392,34 +294,23 @@ pub unsafe extern "C" fn time(out: *mut i64) -> i64 {
 	sec
 }
 
-// Waits: each one that expires moves the clock by what it waited for.
+// Waits: a sleep aborts at once, and a timed wait aborts once it expires, so a wait that a
+// ready event or another thread ends in time passes.
 
-/// Moves the clock when a wait of `timeout` milliseconds from `start` that returned `ready`
-/// expired.
-fn waited_ms(timeout: c_int, start: u64, ready: c_int) {
-	if timeout > 0 && ready == 0 {
-		expired(start, timeout as u64 * 1_000_000);
-	}
-}
-
-#[cfg(not(threads))]
+#[cfg(test_shim)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn epoll_wait(epfd: c_int, events: *mut c_void, max: c_int, timeout: c_int) -> c_int {
 	let real = real!("epoll_wait": unsafe extern "C" fn(c_int, *mut c_void, c_int, c_int) -> c_int);
-	#[cfg(test_shim)]
-	test_shim::perturb();
-	let start = start();
+	pinned::perturb();
 	// SAFETY: the caller's arguments, as it passed them.
 	let ready = unsafe { real(epfd, events, max, timeout) };
-	#[cfg(test_shim)]
 	if timeout > 0 && ready == 0 {
 		test_shim::denied(b"epoll_wait");
 	}
-	waited_ms(timeout, start, ready);
 	ready
 }
 
-#[cfg(not(threads))]
+#[cfg(test_shim)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn epoll_pwait(
 	epfd: c_int,
@@ -429,56 +320,40 @@ pub unsafe extern "C" fn epoll_pwait(
 	mask: *const c_void,
 ) -> c_int {
 	let real = real!("epoll_pwait": unsafe extern "C" fn(c_int, *mut c_void, c_int, c_int, *const c_void) -> c_int);
-	#[cfg(test_shim)]
-	test_shim::perturb();
-	let start = start();
+	pinned::perturb();
 	// SAFETY: the caller's arguments, as it passed them.
 	let ready = unsafe { real(epfd, events, max, timeout, mask) };
-	#[cfg(test_shim)]
 	if timeout > 0 && ready == 0 {
 		test_shim::denied(b"epoll_pwait");
 	}
-	waited_ms(timeout, start, ready);
 	ready
 }
 
-#[cfg(not(threads))]
+#[cfg(test_shim)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn poll(fds: *mut c_void, n: u64, timeout: c_int) -> c_int {
 	let real = real!("poll": unsafe extern "C" fn(*mut c_void, u64, c_int) -> c_int);
-	#[cfg(test_shim)]
-	test_shim::perturb();
-	let start = start();
+	pinned::perturb();
 	// SAFETY: the caller's arguments, as it passed them.
 	let ready = unsafe { real(fds, n, timeout) };
-	#[cfg(test_shim)]
 	if timeout > 0 && ready == 0 {
 		test_shim::denied(b"poll");
 	}
-	waited_ms(timeout, start, ready);
 	ready
 }
 
-#[cfg(not(threads))]
+#[cfg(test_shim)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nanosleep(span: *const Timespec, rest: *mut Timespec) -> c_int {
-	#[cfg(test_shim)]
 	if unsafe { span.as_ref() }.is_some_and(Timespec::positive) {
 		test_shim::denied(b"nanosleep");
 	}
 	let real = real!("nanosleep": unsafe extern "C" fn(*const Timespec, *mut Timespec) -> c_int);
-	let start = start();
 	// SAFETY: the caller's arguments, as it passed them.
-	let slept = unsafe { real(span, rest) };
-	if slept == 0 {
-		// SAFETY: the kernel read it, so it is a timespec; read only now, so an unreadable one
-		// fails the call with EFAULT as it would without this library.
-		expired(start, unsafe { (*span).ns() }.unwrap_or(0));
-	}
-	slept
+	unsafe { real(span, rest) }
 }
 
-#[cfg(not(threads))]
+#[cfg(test_shim)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn clock_nanosleep(
 	clock: c_int,
@@ -486,7 +361,6 @@ pub unsafe extern "C" fn clock_nanosleep(
 	at: *const Timespec,
 	rest: *mut Timespec,
 ) -> c_int {
-	#[cfg(test_shim)]
 	if unsafe { at.as_ref() }.is_some_and(|at| {
 		if flags & TIMER_ABSTIME != 0 && let Some(base) = base(clock) {
 			return ahead(base, at).is_some_and(|ns| ns > 0);
@@ -496,20 +370,10 @@ pub unsafe extern "C" fn clock_nanosleep(
 		test_shim::denied(b"clock_nanosleep");
 	}
 	let real = real!("clock_nanosleep": unsafe extern "C" fn(c_int, c_int, *const Timespec, *mut Timespec) -> c_int);
-	let Some(base) = base(clock).filter(|_| !at.is_null()) else {
+	let Some(base) = base(clock).filter(|_| flags & TIMER_ABSTIME != 0 && !at.is_null()) else {
 		// SAFETY: the caller's arguments, as it passed them.
 		return unsafe { real(clock, flags, at, rest) };
 	};
-	if flags & TIMER_ABSTIME == 0 {
-		let start = start();
-		// SAFETY: the caller's arguments, as it passed them.
-		let slept = unsafe { real(clock, flags, at, rest) };
-		if slept == 0 {
-			// SAFETY: the kernel read it, so it is a timespec.
-			expired(start, unsafe { (*at).ns() }.unwrap_or(0));
-		}
-		return slept;
-	}
 	// SAFETY: the caller hands a timespec to read.
 	let at = unsafe { *at };
 	let Some(ahead) = ahead(base, &at) else {
@@ -519,41 +383,31 @@ pub unsafe extern "C" fn clock_nanosleep(
 	// A span to sleep on the host's monotonic clock, which any clock's sleep can stand on.
 	let span = Timespec::from_ns(ahead);
 	// SAFETY: a timespec to read; an absolute sleep writes no remainder.
-	let slept = unsafe { real(CLOCK_MONOTONIC, 0, &span, core::ptr::null_mut()) };
-	if slept == 0 {
-		reach(base, &at);
-	}
-	slept
+	unsafe { real(CLOCK_MONOTONIC, 0, &span, core::ptr::null_mut()) }
 }
 
-/// An absolute deadline on `clock` moved onto the host's, with where `clock` starts here, or
-/// `None` for a clock this library leaves the host's or a malformed deadline, which the real
-/// call should take as it is.
-fn deadline(clock: c_int, at: *const Timespec) -> Option<(u64, Timespec)> {
-	let base = base(clock)?;
-	if at.is_null() {
-		return None;
-	}
-	// SAFETY: the caller hands a timespec to read.
-	let ahead = ahead(base, unsafe { &*at })?;
-	Some((base, host_deadline(clock, ahead)))
+/// An absolute deadline on `clock` moved onto the host's, or `None` for a clock this library
+/// leaves the host's or a malformed deadline, which the real call should take as it is.
+fn deadline(clock: c_int, at: *const Timespec) -> Option<Timespec> {
+	// SAFETY: when not null, the caller hands a timespec to read.
+	let ahead = ahead(base(clock)?, unsafe { at.as_ref() }?)?;
+	Some(host_deadline(clock, ahead))
 }
 
 /// Perturbs contended and uncontended pthread locks in time-warp runs.
 #[cfg(test_shim)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pthread_mutex_lock(mutex: *mut c_void) -> c_int {
-	test_shim::perturb();
+	pinned::perturb();
 	let lock = real!("pthread_mutex_lock": unsafe extern "C" fn(*mut c_void) -> c_int);
 	// SAFETY: the caller's mutex goes directly to glibc.
 	unsafe { lock(mutex) }
 }
 
-#[cfg(not(threads))]
+#[cfg(test_shim)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pthread_cond_timedwait(cond: *mut c_void, mutex: *mut c_void, at: *const Timespec) -> c_int {
-	#[cfg(test_shim)]
-	test_shim::perturb();
+	pinned::perturb();
 	let real = real!("pthread_cond_timedwait" @ "GLIBC_2.3.2": unsafe extern "C" fn(*mut c_void, *mut c_void, *const Timespec) -> c_int);
 	// A condition variable's clock is its attribute's, which the call does not say: tell them
 	// apart by where this library starts each, decades apart.
@@ -562,29 +416,12 @@ pub unsafe extern "C" fn pthread_cond_timedwait(cond: *mut c_void, mutex: *mut c
 		Some(ns) if ns >= REALTIME / 2 => CLOCK_REALTIME,
 		_ => CLOCK_MONOTONIC,
 	};
-	let Some((base, host)) = deadline(clock, at) else {
-		// SAFETY: the caller's arguments, as it passed them.
-		let woke = unsafe { real(cond, mutex, at) };
-		#[cfg(test_shim)]
-		if woke == ETIMEDOUT {
-			test_shim::denied(b"pthread_cond_timedwait");
-		}
-		return woke;
-	};
-	// SAFETY: the caller's condition and mutex, with a deadline on the same clock.
-	let woke = unsafe { real(cond, mutex, &host) };
-	#[cfg(test_shim)]
-	if woke == ETIMEDOUT {
-		test_shim::denied(b"pthread_cond_timedwait");
-	}
-	if woke == ETIMEDOUT {
-		// SAFETY: `at` was read above.
-		reach(base, unsafe { &*at });
-	}
-	woke
+	// SAFETY: the caller's condition and mutex, with the deadline on the same clock.
+	until(b"pthread_cond_timedwait", clock, at, |at| unsafe { real(cond, mutex, at) }, returned_timeout)
 }
 
-#[cfg(not(threads))]
+/// Waits as `until!`'s do, but perturbs first, as std's `Condvar` waits are where threads meet.
+#[cfg(test_shim)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pthread_cond_clockwait(
 	cond: *mut c_void,
@@ -592,41 +429,26 @@ pub unsafe extern "C" fn pthread_cond_clockwait(
 	clock: c_int,
 	at: *const Timespec,
 ) -> c_int {
-	#[cfg(test_shim)]
-	test_shim::perturb();
+	pinned::perturb();
 	let real = real!("pthread_cond_clockwait": unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, *const Timespec) -> c_int);
-	let Some((base, host)) = deadline(clock, at) else {
-		// SAFETY: the caller's arguments, as it passed them.
-		let woke = unsafe { real(cond, mutex, clock, at) };
-		#[cfg(test_shim)]
-		if woke == ETIMEDOUT {
-			test_shim::denied(b"pthread_cond_clockwait");
-		}
-		return woke;
-	};
-	// SAFETY: the caller's condition and mutex, with a deadline on the same clock.
-	let woke = unsafe { real(cond, mutex, clock, &host) };
-	#[cfg(test_shim)]
-	if woke == ETIMEDOUT {
-		test_shim::denied(b"pthread_cond_clockwait");
-	}
-	if woke == ETIMEDOUT {
-		// SAFETY: `at` was read above.
-		reach(base, unsafe { &*at });
-	}
-	woke
+	// SAFETY: the caller's condition and mutex, with the deadline on the same clock.
+	until(b"pthread_cond_clockwait", clock, at, |at| unsafe { real(cond, mutex, clock, at) }, returned_timeout)
 }
 
-/// Runs `wait` with its absolute deadline `at`, on `clock`, moved onto the host's, and moves
-/// this clock to `at` once `expired` says the wait timed out.
-fn until<R>(clock: c_int, at: *const Timespec, wait: impl FnOnce(*const Timespec) -> R, expired: fn(&R) -> bool) -> R {
-	let Some((base, host)) = deadline(clock, at) else {
-		return wait(at);
-	};
-	let done = wait(&host);
+/// Runs `wait`, the call `name`, with its absolute deadline `at`, on `clock`, moved onto the
+/// host's, and refuses the test once `expired` says the wait timed out.
+#[cfg(test_shim)]
+fn until<R>(
+	name: &[u8],
+	clock: c_int,
+	at: *const Timespec,
+	wait: impl FnOnce(*const Timespec) -> R,
+	expired: fn(&R) -> bool,
+) -> R {
+	let host = deadline(clock, at);
+	let done = wait(host.as_ref().map_or(at, |host| host));
 	if expired(&done) {
-		// SAFETY: `deadline` read `at`.
-		reach(base, unsafe { &*at });
+		test_shim::denied(name);
 	}
 	done
 }
@@ -643,26 +465,19 @@ fn set_timeout<R: PartialEq + From<i8>>(done: &R) -> bool {
 
 /// Defines glibc's waits whose deadline is absolute: `$clock` is the deadline's clock, a
 /// parameter's or a fixed one's, and `$expired` how the call says it timed out.
-#[cfg(not(threads))]
+#[cfg(test_shim)]
 macro_rules! until {
 	($(fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty, $clock:expr, $expired:expr;)*) => {$(
 		#[unsafe(no_mangle)]
 		pub unsafe extern "C" fn $name($($arg: $ty,)* at: *const Timespec) -> $ret {
 			let real = real!(fn $name: unsafe extern "C" fn($($ty,)* *const Timespec) -> $ret);
 			// SAFETY: the caller's arguments, with the deadline on the same clock.
-			until($clock, at, |at| {
-				let done = unsafe { real($($arg,)* at) };
-				#[cfg(test_shim)]
-				if $expired(&done) {
-					test_shim::denied(stringify!($name).as_bytes());
-				}
-				done
-			}, $expired)
+			until(stringify!($name).as_bytes(), $clock, at, |at| unsafe { real($($arg,)* at) }, $expired)
 		}
 	)*};
 }
 
-#[cfg(not(threads))]
+#[cfg(test_shim)]
 until! {
 	fn sem_timedwait(sem: *mut c_void) -> c_int, CLOCK_REALTIME, set_timeout;
 	fn sem_clockwait(sem: *mut c_void, clock: c_int) -> c_int, clock, set_timeout;
@@ -692,7 +507,7 @@ fn absolute(flags: c_int, new: *const Itimerspec) -> bool {
 			.is_some_and(|new| valid(&new.interval) && valid(&new.value) && (new.value.sec != 0 || new.value.nsec != 0))
 }
 
-#[cfg(not(threads))]
+#[cfg(test_shim)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn timerfd_settime(
 	fd: c_int,
@@ -700,7 +515,6 @@ pub unsafe extern "C" fn timerfd_settime(
 	new: *const Itimerspec,
 	old: *mut Itimerspec,
 ) -> c_int {
-	#[cfg(test_shim)]
 	if unsafe { new.as_ref() }.is_some_and(|timer| timer.value.positive()) {
 		test_shim::denied(b"timerfd_settime");
 	}
@@ -715,7 +529,7 @@ pub unsafe extern "C" fn timerfd_settime(
 	unsafe { real(fd, flags, new, old) }
 }
 
-#[cfg(not(threads))]
+#[cfg(test_shim)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn timer_settime(
 	timer: *mut c_void,
@@ -723,7 +537,6 @@ pub unsafe extern "C" fn timer_settime(
 	new: *const Itimerspec,
 	old: *mut Itimerspec,
 ) -> c_int {
-	#[cfg(test_shim)]
 	if unsafe { new.as_ref() }.is_some_and(|timer| timer.value.positive()) {
 		test_shim::denied(b"timer_settime");
 	}
@@ -740,7 +553,7 @@ type Syscall = unsafe extern "C" fn(c_long, ...) -> c_long;
 /// glibc's `syscall`, through which the `getrandom` crate's 0.2 releases read randomness and
 /// std waits on a futex. On x86_64 a variadic call passes its first six arguments as a call with
 /// six fixed ones does, so this reads them all, as glibc's own does.
-#[cfg(not(threads))]
+#[cfg(test_shim)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn syscall(
 	n: c_long,
@@ -752,37 +565,25 @@ pub unsafe extern "C" fn syscall(
 	f: c_long,
 ) -> c_long {
 	let real = real!("syscall": Syscall);
-	#[cfg(test_shim)]
 	if n == SYS_FUTEX {
-		test_shim::perturb();
+		pinned::perturb();
 	}
 	match n {
-		#[cfg(test_shim)]
 		n if test_shim::intercepts(n) => unsafe { test_shim::syscall(real, n, a, b, c, d, e, f) },
 		// SAFETY: the caller's arguments, as getrandom takes them.
 		SYS_GETRANDOM => (unsafe { getrandom(a as *mut c_void, b as usize, c as c_uint) }) as c_long,
 		// SAFETY: the caller's arguments, as clock_gettime takes them.
 		SYS_CLOCK_GETTIME => (unsafe { clock_gettime(a as c_int, b as *mut Timespec) }) as c_long,
-		SYS_FUTEX if d != 0 => {
-			// SAFETY: the caller's arguments, as the futex call takes them.
-			let result = unsafe { futex(real, a, b, c, d as *const Timespec, e, f) };
-			#[cfg(test_shim)]
-			if matches!(
-				b & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME),
-				FUTEX_WAIT | FUTEX_WAIT_BITSET | FUTEX_WAIT_REQUEUE_PI
-			) && set_timeout(&result)
-			{
-				test_shim::denied(b"SYS_FUTEX");
-			}
-			result
-		}
+		// SAFETY: the caller's arguments, as the futex call takes them.
+		SYS_FUTEX if d != 0 => unsafe { futex(real, a, b, c, d as *const Timespec, e, f) },
 		// SAFETY: the caller's arguments, as it passed them.
 		_ => unsafe { real(n, a, b, c, d, e, f) },
 	}
 }
 
-/// A futex call with a timeout: a wait's deadline moves onto the host's clock, and a wait that
-/// expires moves this one.
+/// A futex call with a timeout, which refuses the test once it expires: a wait's absolute
+/// deadline moves onto the host's clock.
+#[cfg(test_shim)]
 unsafe fn futex(
 	real: Syscall,
 	addr: c_long,
@@ -792,47 +593,27 @@ unsafe fn futex(
 	e: c_long,
 	f: c_long,
 ) -> c_long {
-	let cmd = op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
-	// SAFETY: the caller's arguments, as it passed them.
-	let pass_through = || unsafe { real(SYS_FUTEX, addr, op, val, at as c_long, e, f) };
-	// Both commands take an absolute deadline; pass the original operation to the kernel.
-	#[cfg(test_shim)]
-	let cmd = if cmd == FUTEX_WAIT_REQUEUE_PI {
-		FUTEX_WAIT_BITSET
-	} else {
-		cmd
-	};
-	match cmd {
+	// SAFETY: the caller's arguments, with the deadline on the host's clock once moved.
+	let wait = |at: *const Timespec| unsafe { real(SYS_FUTEX, addr, op, val, at as c_long, e, f) };
+	match op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME) {
+		// A relative timeout, which no clock moves.
 		FUTEX_WAIT => {
-			let start = start();
-			let woke = pass_through();
-			if woke == -1 && errno() == ETIMEDOUT {
-				// SAFETY: the kernel read the timeout, so it is a timespec; read only now, so an
-				// unreadable one fails the call with EFAULT as it would without this library.
-				expired(start, unsafe { (*at).ns() }.unwrap_or(0));
+			let woke = wait(at);
+			if set_timeout(&woke) {
+				test_shim::denied(b"SYS_FUTEX");
 			}
 			woke
 		}
-		FUTEX_WAIT_BITSET => {
-			let (clock, base) = if op & FUTEX_CLOCK_REALTIME != 0 {
-				(CLOCK_REALTIME, REALTIME)
+		// Absolute deadlines, under the original operation.
+		FUTEX_WAIT_BITSET | FUTEX_WAIT_REQUEUE_PI => {
+			let clock = if op & FUTEX_CLOCK_REALTIME != 0 {
+				CLOCK_REALTIME
 			} else {
-				(CLOCK_MONOTONIC, MONOTONIC)
+				CLOCK_MONOTONIC
 			};
-			// SAFETY: a wait's timeout is a timespec to read.
-			let at = unsafe { &*at };
-			let Some(ahead) = ahead(base, at) else {
-				return pass_through();
-			};
-			let host = host_deadline(clock, ahead);
-			// SAFETY: the caller's arguments, with the deadline on the host's clock.
-			let woke = unsafe { real(SYS_FUTEX, addr, op, val, &host as *const Timespec as c_long, e, f) };
-			if woke == -1 && errno() == ETIMEDOUT {
-				reach(base, at);
-			}
-			woke
+			until(b"SYS_FUTEX", clock, at, wait, set_timeout)
 		}
-		_ => pass_through(),
+		_ => wait(at),
 	}
 }
 
