@@ -40,7 +40,7 @@ Implementation guidance:
 ## Required
 
 - [SwoleSim runs tokio runtimes with epoll and eventfd](/quest/m1/swole-sim/epoll.md) - three of `moq`'s counted targets build one
-- [SwoleSim runs program shells with pipes, repeatably](/quest/m1/swole-sim/program-shells.md) - `--program` parity and repeatability
+- [SwoleSim keeps one series across runs and checkouts whose setup stats files, and runs shell pipes](/quest/m1/swole-sim/program-shells.md) - a series that moves with each checkout, and `--program` parity
 - [SwoleSim lets setup write files and make sockets](/quest/m1/swole-sim/setup-io.md) - swole's own fixtures and `rind`'s threaded rows
 
 ## Closes
