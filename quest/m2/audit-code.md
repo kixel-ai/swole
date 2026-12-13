@@ -6,12 +6,12 @@ All repository code (scripts, recipes, flags, and workflow steps included; depen
 
 ## Plan
 
-- Baseline: 2026-11-29 ([kixel-ai/swole#78](https://github.com/kixel-ai/swole/pull/78)). Its remaining leftover is [preload-dedup](/quest/m1/preload-dedup.md) (the broader `simplify-runner` grab-bag was retired 2026-12-10); don't re-report it.
+- Baseline: 2026-11-29 ([kixel-ai/swole#78](https://github.com/kixel-ai/swole/pull/78)). Its preload leftovers landed with the preload dedup (the broader `simplify-runner` grab-bag was retired 2026-12-10); don't re-report them.
 - Check first:
-  - Every module is private, and clippy `-D warnings` already fails on dead items, so dead code hides only outside rustc's view. Look in the four preload sources `build.rs` compiles with rustc (`just clippy` fails on their warnings, which it forwards), in protocol strings between harness and runner, in `flake.nix` outputs, and in workflow steps.
+  - Every module is private, and clippy `-D warnings` already fails on dead items, so dead code hides only outside rustc's view. Look in the preload sources `build.rs` compiles with rustc (`just clippy` fails on their warnings, which it forwards), in protocol strings between harness and runner, in `flake.nix` outputs, and in workflow steps.
   - Lint on macOS too (`nix develop --command just clippy` on mini, or the `macos` job in `check.yml`), and drop each module's `cfg_attr(not(target_os = "linux"), allow(dead_code))` in `cargo-swole/src/lib.rs` one at a time to check it is still needed.
   - Before editing a file, check whether open PRs edit it. Fold simplifications in contended files into a follow-up that requires those PRs' quests.
-  - Prove that no preload library's bytes changed (compare the four `.so` files in `target/*/build/cargo-swole-*/out`) unless a change means to move sim fingerprints.
+  - Prove that no preload library's bytes changed (compare the `.so` and `.dylib` files in `target/*/build/cargo-swole-*/out`) unless a change means to move sim fingerprints.
 - Exclusions, kept on purpose:
   - Protocol constants defined in both the harness and the runner, and the harness's own `rusage::Usage`, `heap::Counted`, and hand-written ELF walk in `perf::libc`. The harness stays small and never depends on the runner.
   - The non-Linux `cores` stub and `#[cfg(not(target_os = "linux"))]` bodies.
