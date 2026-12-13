@@ -180,6 +180,31 @@ pub(super) fn loopback(rt: &Runtime) {
 			let listener = TcpListener::bind((ip, 0)).await.unwrap();
 			let addr = listener.local_addr().unwrap();
 			assert_ne!(addr.port(), 0);
+			// SAFETY: the live TCP listener accepts a new backlog.
+			assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), -1) }, 0);
+			let (first, second) = tokio::join!(TcpStream::connect(addr), TcpStream::connect(addr));
+			let (first, second) = (first.unwrap(), second.unwrap());
+			let (mut peer, _) = listener.accept().await.unwrap();
+			let (other, _) = listener.accept().await.unwrap();
+			let client = if first.local_addr().unwrap() == peer.peer_addr().unwrap() {
+				first
+			} else {
+				second
+			};
+			drop(other);
+			// SAFETY: client is a live TCP stream.
+			assert_eq!(unsafe { libc::shutdown(client.as_raw_fd(), libc::SHUT_RD) }, 0);
+			peer.write_all(b"after shutdown").await.unwrap();
+			// SAFETY: peer is a live TCP stream and the iovec borrows a live input.
+			unsafe {
+				assert_eq!(libc::shutdown(peer.as_raw_fd(), libc::SHUT_WR), 0);
+				let v = libc::iovec {
+					iov_base: b"x".as_ptr().cast_mut().cast(),
+					iov_len: 1,
+				};
+				assert_eq!(libc::writev(peer.as_raw_fd(), &v, 1), -1);
+				assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::BrokenPipe);
+			}
 			let (accepted, client) = tokio::join!(listener.accept(), TcpStream::connect(addr));
 			let (mut server, remote) = accepted.unwrap();
 			let mut client = client.unwrap();
@@ -189,6 +214,37 @@ pub(super) fn loopback(rt: &Runtime) {
 			assert_eq!(server.local_addr().unwrap(), addr);
 			client.set_nodelay(true).unwrap();
 			assert!(client.nodelay().unwrap());
+			// QMux sizes its unsent queue from the TCP window on a duplicate.
+			let copy = std::os::fd::AsFd::as_fd(&client).try_clone_to_owned().unwrap();
+			// SAFETY: both options use live descriptors and full-sized, aligned buffers.
+			unsafe {
+				let mut info: libc::tcp_info = std::mem::zeroed();
+				let mut len = size_of_val(&info) as u32;
+				assert_eq!(
+					libc::getsockopt(
+						copy.as_raw_fd(),
+						libc::IPPROTO_TCP,
+						libc::TCP_INFO,
+						(&raw mut info).cast(),
+						&mut len
+					),
+					0
+				);
+				assert!(len as usize >= std::mem::offset_of!(libc::tcp_info, tcpi_snd_cwnd) + 4);
+				let window = info.tcpi_snd_cwnd * info.tcpi_snd_mss;
+				assert_ne!(window, 0);
+				assert_eq!(
+					libc::setsockopt(
+						copy.as_raw_fd(),
+						libc::IPPROTO_TCP,
+						libc::TCP_NOTSENT_LOWAT,
+						(&raw const window).cast(),
+						4
+					),
+					0
+				);
+			}
+			drop(copy);
 			let mut data = [0; 2];
 			assert_eq!(
 				server.try_read(&mut data).unwrap_err().kind(),

@@ -221,9 +221,15 @@ impl Socket {
 			let State::Listening { pending, backlog } = &mut *state else {
 				return -(libc::ECONNREFUSED as i64);
 			};
-			if pending.len() >= *backlog {
+			// Linux admits one past the requested backlog. Keep nonblocking
+			// handshakes in the same bounded queue instead of simulating SYN retries.
+			if pending.len() > *backlog && !file.nonblock.get() {
 				return AGAIN;
 			}
+			assert!(
+				pending.len() <= libc::SOMAXCONN as usize,
+				"unsupported TCP listen queue overflow"
+			);
 			let [client, accepted] = Stream::pair();
 			pending.push_back(Connection {
 				peer: local,
@@ -281,6 +287,25 @@ impl Socket {
 	fn sockopt(&self, d: &mut Dbt, set: bool, [_, level, option, addr, len, ..]: [u64; 6]) -> i64 {
 		let key = (level as i32, option as i32);
 		let value = match key {
+			(libc::IPPROTO_TCP, libc::TCP_INFO) if !set && !self.datagram() => {
+				// Return Linux's original tcp_info prefix. Delivery is immediate, so
+				// RTT and unacked bytes are zero. The send window is the pipe capacity.
+				use std::mem::offset_of;
+				let mut info = [0; offset_of!(libc::tcp_info, tcpi_total_retrans) + 4];
+				info[0] = match &*self.state.borrow() {
+					State::Tcp => 7,                                                                      // TCP_CLOSE
+					State::Listening { .. } => 10,                                                        // TCP_LISTEN
+					State::Connected(c) if c.stream.rx.eof.get() || c.stream.tx.upgrade().is_none() => 8, // TCP_CLOSE_WAIT
+					State::Connected(_) => 1,                                                             // TCP_ESTABLISHED
+					State::Udp(_) => unreachable!(),
+				};
+				let mss = offset_of!(libc::tcp_info, tcpi_snd_mss);
+				let window = offset_of!(libc::tcp_info, tcpi_snd_cwnd);
+				info[mss..mss + 4].copy_from_slice(&(super::CAPACITY as u32 / 2).to_ne_bytes());
+				info[window..window + 4].copy_from_slice(&2u32.to_ne_bytes());
+				sized(d, addr, len, &info);
+				return 0;
+			}
 			(libc::SOL_SOCKET, libc::SO_ERROR) if !set => 0,
 			(libc::SOL_SOCKET, libc::SO_TYPE) if !set => {
 				if self.datagram() {
@@ -311,6 +336,7 @@ impl Socket {
 			| (
 				libc::IPPROTO_TCP,
 				libc::TCP_NODELAY
+				| libc::TCP_NOTSENT_LOWAT
 				| libc::TCP_KEEPIDLE
 				| libc::TCP_KEEPINTVL
 				| libc::TCP_KEEPCNT
@@ -355,9 +381,9 @@ pub(super) fn syscall(d: &mut Dbt, file: &File, nr: i64, a: [u64; 6]) -> i64 {
 		}
 		libc::SYS_listen => {
 			if socket.port.get().is_none() {
-				panic!("non-loopback socket address: unbound listener");
+				panic!("unsupported listen without a loopback bind");
 			}
-			let backlog = (a[1] as i32).max(1) as usize;
+			let backlog = (a[1] as u32).min(libc::SOMAXCONN as u32) as usize;
 			let mut state = socket.state.borrow_mut();
 			match &mut *state {
 				State::Tcp => {
@@ -400,7 +426,7 @@ pub(super) fn syscall(d: &mut Dbt, file: &File, nr: i64, a: [u64; 6]) -> i64 {
 				return INVALID;
 			}
 			if how != libc::SHUT_WR {
-				stream.rx.eof.set(true);
+				stream.rx.read_closed.set(true);
 				changed(d, INPUT | RDHUP, |f| std::ptr::eq(f, file));
 			}
 			if how != libc::SHUT_RD
@@ -440,7 +466,7 @@ impl Batch {
 		}
 	}
 
-	pub(super) fn run(&mut self, d: &mut Dbt, file: &File) -> i64 {
+	pub(super) fn run(&mut self, d: &mut Dbt, s: &mut super::State, file: &File) -> i64 {
 		assert!(matches!(file.kind, Kind::Inet(_)), "unsupported batch descriptor");
 		let flags = self.flags & !libc::MSG_WAITFORONE;
 		while self.done < self.count {
@@ -450,7 +476,7 @@ impl Batch {
 				.unwrap();
 			check(d, ptr, size_of::<libc::mmsghdr>());
 			let io = Transfer::new(d, self.call, [0, ptr, flags as u64, 0, 0, 0], true);
-			let ret = io.run(d, file);
+			let ret = io.run(d, s, file);
 			if ret < 0 {
 				let block = !file.nonblock.get() && self.flags & (libc::MSG_DONTWAIT | libc::MSG_WAITFORONE) == 0;
 				if self.done == 0 || (ret == AGAIN && block) {

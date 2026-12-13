@@ -41,6 +41,9 @@ struct File {
 #[derive(Default)]
 struct Buffer {
 	bytes: RefCell<VecDeque<u8>>,
+	// Local read shutdown makes a read return immediately. Only the
+	// sender's write shutdown (FIN) prevents further sends.
+	read_closed: Cell<bool>,
 	eof: Cell<bool>,
 }
 
@@ -65,7 +68,7 @@ impl Stream {
 		};
 		(INPUT * u32::from(!self.rx.bytes.borrow().is_empty()))
 			| (OUTPUT * u32::from(tx.bytes.borrow().len() < CAPACITY || tx.eof.get()))
-			| ((INPUT | RDHUP) * u32::from(self.rx.eof.get()))
+			| ((INPUT | RDHUP) * u32::from(self.rx.eof.get() || self.rx.read_closed.get()))
 	}
 }
 
@@ -438,7 +441,7 @@ impl Transfer {
 		}
 	}
 
-	fn run(&self, d: &mut Dbt, file: &File) -> i64 {
+	fn run(&self, d: &mut Dbt, s: &mut State, file: &File) -> i64 {
 		let len = self.vectors.iter().fold(0usize, |n, &(_, size)| n.saturating_add(size));
 		let direction = if self.write { INPUT } else { OUTPUT };
 		match &file.kind {
@@ -485,7 +488,9 @@ impl Transfer {
 				let peer = tx.upgrade();
 				let queue = if self.write {
 					let Some(peer) = peer.as_ref().filter(|p| !p.eof.get()) else {
-						assert!(self.flags & libc::MSG_NOSIGNAL != 0, "unsupported stream SIGPIPE");
+						if self.flags & libc::MSG_NOSIGNAL == 0 {
+							s.pending |= signal::bit(libc::SIGPIPE);
+						}
 						return -(libc::EPIPE as i64);
 					};
 					peer
@@ -498,7 +503,10 @@ impl Transfer {
 				} else {
 					bytes.len()
 				};
-				if available == 0 && len > 0 && peer.is_some() && !queue.eof.get() {
+				if available == 0
+					&& len > 0 && peer.is_some()
+					&& (self.write || !(rx.read_closed.get() || rx.eof.get()))
+				{
 					return AGAIN;
 				}
 				let n = available.min(len);
@@ -510,6 +518,9 @@ impl Transfer {
 					self.copy(d, &mut bytes.make_contiguous()[..n]);
 					if self.flags & libc::MSG_PEEK == 0 {
 						bytes.drain(..n);
+					}
+					if let Some((_, len)) = self.name {
+						inet::store(d, len, &0u32.to_ne_bytes());
 					}
 					self.received(d, 0, 0);
 				}
@@ -683,8 +694,8 @@ impl Wait {
 				return Outcome::Return(ready);
 			}
 			Operation::Socket { nr, args } => (inet::syscall(d, &self.file, *nr, *args), 0),
-			Operation::Batch(batch) => (batch.run(d, &self.file), batch.flags),
-			Operation::Transfer(io) => (io.run(d, &self.file), io.flags),
+			Operation::Batch(batch) => (batch.run(d, s, &self.file), batch.flags),
+			Operation::Transfer(io) => (io.run(d, s, &self.file), io.flags),
 		};
 		if ret == AGAIN && !self.file.nonblock.get() && flags & libc::MSG_DONTWAIT == 0 {
 			Outcome::Block(Blocked::Io(self))
