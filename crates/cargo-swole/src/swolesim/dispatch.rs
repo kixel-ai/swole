@@ -1044,8 +1044,10 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				}
 			};
 			let ret = reactor::add_watch(d, a[0] as i32, found);
+			// Of the mask, only what decides how the path is found enters the series.
+			let finding = mask & (libc::IN_ONLYDIR | libc::IN_DONT_FOLLOW);
 			d.observe
-				.file(false, "inotify_add_watch", ret, 0, &path, mask.to_string().as_bytes());
+				.file(false, "inotify_add_watch", ret, finding as i32, &path, b"");
 			ret
 		}
 		libc::SYS_inotify_rm_watch => reactor::rm_watch(d, a[0] as i32, a[1] as i32),
@@ -1344,6 +1346,9 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				virtual_file(d, "/proc/self/maps", maps.as_bytes())
 			} else if matches!(name, b"/proc/self/cgroup" | b"/proc/thread-self/cgroup") {
 				virtual_file(d, "/proc/self/cgroup", b"")
+			} else if name == b"/proc/filesystems" {
+				assert!(d.mode == 0, "its measured call read /proc/filesystems");
+				virtual_file(d, "/proc/filesystems", FILESYSTEMS)
 			} else {
 				let path = d.observe.path(dir, name);
 				assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
@@ -1402,7 +1407,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 					!d.reactor.owns(fd) && !d.virtual_fds.contains_key(&fd),
 					"unsupported fstatfs on guest descriptor {fd}"
 				);
-				(observe::fd_path(fd), "fstatfs")
+				(d.observe.path(fd, b""), "fstatfs")
 			};
 			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
 			d.output(a[1], std::mem::size_of::<libc::statfs>() as u64);
@@ -1809,11 +1814,17 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		}
 		libc::SYS_fcntl => {
 			assert!(d.mode == 0, "its measured call queried descriptor {}", a[0]);
-			assert!(
-				matches!(a[1] as i32, libc::F_GETFD | libc::F_GETFL | libc::F_SETFL),
-				"unsupported fcntl operation {}",
-				a[1]
-			);
+			let fd = a[0] as i32;
+			match a[1] as i32 {
+				libc::F_GETFD | libc::F_GETFL => {}
+				// A non-blocking pipe or socket would return what the host's timing left in it; a
+				// file's reads return the same bytes either way.
+				libc::F_SETFL => assert!(
+					d.file_fds.contains(&fd) || d.written_fds.contains(&fd),
+					"unsupported F_SETFL on guest descriptor {fd}, which is not a file"
+				),
+				op => panic!("unsupported fcntl operation {op}"),
+			}
 			raw(nr, a)
 		}
 		libc::SYS_ioctl => match a[1] {
@@ -1981,6 +1992,13 @@ fn futex(d: &mut Dbt, a: [u64; 6], next: u64) -> Outcome {
 		_ => panic!("unsupported futex operation {cmd}"),
 	}
 }
+
+/// The filesystems the guest's kernel registers, a stock x86-64 Linux's, in place of the host's,
+/// whose modules and configuration differ.
+const FILESYSTEMS: &[u8] = b"nodev\tsysfs\nnodev\ttmpfs\nnodev\tbdev\nnodev\tproc\nnodev\tcgroup\nnodev\tcgroup2\n\
+nodev\tdevtmpfs\nnodev\tdebugfs\nnodev\ttracefs\nnodev\tsecurityfs\nnodev\tsockfs\nnodev\tbpf\n\
+nodev\tpipefs\nnodev\tramfs\nnodev\thugetlbfs\nnodev\tdevpts\n\text3\n\text2\n\text4\n\
+nodev\tautofs\nnodev\tmqueue\nnodev\toverlay\n\txfs\n\tbtrfs\n\tvfat\n";
 
 fn virtual_file(d: &mut Dbt, path: &'static str, contents: &[u8]) -> i64 {
 	// SAFETY: the memfd belongs to the guest. The byte slice is live for write.

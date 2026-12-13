@@ -547,7 +547,8 @@ target. Opening a regular file for reading also includes a digest of its content
 checkout symlink. An exact run fails if it cannot verify the file against its identity at open time.
 Files under `/proc`, `/sys`, and `/dev` stay path-only, as do setup's own unnamed files, such as
 `O_TMPFILE`'s, and a read of a kernel file's contents fails the run, since they are no pinned
-input, but for `/proc/self/maps` and the `cgroup` file, which SwoleSim writes itself. The report's `files` lists each path as setup
+input, but for `/proc/self/maps`, the `cgroup` file, and setup's read of `/proc/filesystems`, which
+SwoleSim writes itself, the last as a stock x86-64 kernel's list. The report's `files` lists each path as setup
 requested it, so a checkout symlink appears there while its target's digest moves the series.
 SwoleSim also sees glibc's dynamic loader's library search, each `glibc-hwcaps` directory,
 `ld.so.cache`, and search-path candidate it probes, which enters the hash, since the candidate it

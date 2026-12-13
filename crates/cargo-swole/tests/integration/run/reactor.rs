@@ -190,10 +190,13 @@ pub(super) fn descriptors() -> [i32; 2] {
 		assert_eq!(libc::fstatfs(fd, &mut held), 0);
 		assert_ne!(named.f_type, 0);
 		assert_eq!(named.f_type, held.f_type);
+		let filesystems = std::fs::read_to_string("/proc/filesystems").unwrap();
+		assert!(filesystems.lines().any(|line| line == "nodev\tproc"), "{filesystems}");
 
 		let inotify = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
 		assert!(inotify >= 0);
 		assert_eq!(libc::fcntl(inotify, libc::F_GETFD), libc::FD_CLOEXEC);
+		assert_eq!(libc::fcntl(inotify, libc::F_GETFL), libc::O_RDONLY | libc::O_NONBLOCK);
 		let first = libc::inotify_add_watch(inotify, path.as_ptr(), libc::IN_MODIFY);
 		assert!(first > 0);
 		// One file shares one watch, however it is named.

@@ -291,7 +291,14 @@ fn fcntl(reactor: &mut Reactor, fd: i32, op: i32, arg: i32) -> i64 {
 			desc.cloexec = arg & libc::FD_CLOEXEC != 0;
 			0
 		}
-		libc::F_GETFL => (libc::O_RDWR | (libc::O_NONBLOCK * i32::from(desc.file.nonblock.get()))) as i64,
+		libc::F_GETFL => {
+			let access = if matches!(desc.file.kind, Kind::Inotify(_)) {
+				libc::O_RDONLY
+			} else {
+				libc::O_RDWR
+			};
+			(access | (libc::O_NONBLOCK * i32::from(desc.file.nonblock.get()))) as i64
+		}
 		libc::F_SETFL => {
 			assert_eq!(
 				arg & !(libc::O_ACCMODE | libc::O_NONBLOCK),
