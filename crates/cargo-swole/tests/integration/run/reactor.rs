@@ -87,7 +87,9 @@ pub(super) fn readiness() {
 		reader.read_exact(&mut bytes[..2]).unwrap();
 		assert_eq!(&bytes[..2], b"ok");
 		drop(a);
-		assert_eq!(libc::epoll_wait(ep, &mut event, 1, 0), 1);
+		// Natively, a test spawning a process beside this one holds a copy of `a` until its
+		// child execs, so the hang-up is an event to wait for, not one already raised.
+		assert_eq!(libc::epoll_wait(ep, &mut event, 1, 60_000), 1);
 		assert_ne!(event.events & libc::EPOLLHUP as u32, 0);
 		assert_eq!(reader.read(&mut bytes).unwrap(), 0);
 		assert_eq!(libc::close(ep), 0);
