@@ -35,12 +35,31 @@ procs_blocked 0
 softirq 0 0 0 0 0 0 0 0 0 0 0
 ";
 
+/// `/proc/meminfo` as a fresh 16 GiB host with no swap would show it, all of it free: what
+/// [`crate::fingerprint::MEMORY`] names.
+const PROC_MEMINFO: &[u8] = b"MemTotal:       16777216 kB
+MemFree:        16777216 kB
+MemAvailable:   16777216 kB
+Buffers:               0 kB
+Cached:                0 kB
+SwapCached:            0 kB
+Active:                0 kB
+Inactive:              0 kB
+Shmem:                 0 kB
+SReclaimable:          0 kB
+SUnreclaim:            0 kB
+SwapTotal:             0 kB
+SwapFree:              0 kB
+";
+
 /// The kernel file a path names, with contents SwoleSim writes itself from what it shows the
 /// guest rather than the host's: the path it reports and its contents. Each agrees with the one
-/// CPU `sched_getaffinity` names, and the allocator reads Linux's default overcommit policy.
+/// CPU `sched_getaffinity` names or the memory [`PROC_MEMINFO`] pins, and the allocator reads
+/// Linux's default overcommit policy.
 fn pinned_file(name: &[u8]) -> Option<(&'static str, &'static [u8])> {
 	Some(match name {
 		b"/proc/self/cgroup" | b"/proc/thread-self/cgroup" => ("/proc/self/cgroup", b""),
+		b"/proc/meminfo" => ("/proc/meminfo", PROC_MEMINFO),
 		b"/proc/stat" => ("/proc/stat", PROC_STAT),
 		b"/proc/sys/vm/overcommit_memory" => ("/proc/sys/vm/overcommit_memory", b"0\n"),
 		b"/sys/devices/system/cpu/online" => ("/sys/devices/system/cpu/online", b"0\n"),
