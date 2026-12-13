@@ -471,7 +471,9 @@ kernel files SwoleSim writes itself agree: `/sys/devices/system/cpu/online` and
 names the aggregate `cpu` and `cpu0`, with every count zero; and `/proc/sys/vm/overcommit_memory`,
 which glibc's allocator reads, holds Linux's default, `0`. Memory is pinned the same way:
 `/proc/meminfo` shows 16 GiB total, all of it free and available, and no swap, so a benchmark that
-sizes a pool or cache by memory, as `sysinfo` reads it, counts the same on any host. Being the same
+sizes a pool or cache by it, as the `sysinfo` crate does, counts the same on any host. The size is
+what the guest is told, not a limit: its allocations still come from the host, which may have less.
+The `sysinfo` system call, which glibc's `sysconf(_SC_PHYS_PAGES)` makes, stays unsupported. Being the same
 on every host, these and the `cgroup` files may be opened and read inside a measured call too,
 though a stat or access check by path still reaches the host; and
 `SWOLE_ONE_CPU=1` in its environment tells a benchmark that checks the CPUs it may use that `sim`
@@ -610,7 +612,8 @@ the architecture, SwoleSim's version (`backend: SwoleSim v1`) and its guest CPUI
 CPUID leaf the guest reads, `GLIBC_TUNABLES` as the benchmarks inherit it, the libc SwoleSim
 mapped for the benchmark processes (by ELF build ID), the
 [simulation](#simulated-cycles)'s caches, predictor, and cycle model, how SwoleSim launches a
-counted process (fixed guest mappings and stack, no vDSO) and the CPUs it may run on, and the rustflags the environment or
+counted process (fixed guest mappings and stack, no vDSO), the CPUs it may run on and the memory it
+is shown, and the rustflags the environment or
 Cargo's configuration gave the build, as above and not swole's own (nor mbx's remap of
 a checkout's path to `${workspace}`, which builds the bytes swole's does), and where they set a
 `target-cpu` or `target-feature`, what `rustc` resolves them to (the CPU `native` names and the
@@ -649,7 +652,8 @@ SwoleSim presents the host's own CPU, not a fixed one: its guest CPUID is the ho
 APIC ID, topology, and core counts) zeroed and the cache leaves describing the simulated caches.
 So two hosts share a fingerprint only when their CPUs present the same remaining leaves and the
 other inputs match. A change to SwoleSim that can move a count moves its version, its CPUID
-policy's, or the launch's line, so counts from before and after never share a series.
+policy's, or the launch's, `cpus`, or `memory` line, so counts from before and after never share a
+series.
 
 ## Compare
 
