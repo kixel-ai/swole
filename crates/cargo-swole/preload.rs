@@ -25,7 +25,9 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
 
 mod pinned;
 
-use pinned::{MONOTONIC, NS, REALTIME, Timespec, ahead, fill, read};
+use pinned::{MONOTONIC, NS, REALTIME, Timespec, ahead};
+#[cfg(test_shim)]
+use pinned::{fill, read};
 
 #[cfg(any(heap, test_shim))]
 mod lock;
@@ -435,6 +437,7 @@ pub unsafe extern "C" fn pthread_cond_clockwait(
 
 /// Runs `wait`, the call `name`, with its absolute deadline `at`, on `clock`, moved onto the
 /// host's, and refuses the test once `expired` says the wait timed out.
+#[cfg(test_shim)]
 fn until<R>(
 	name: &[u8],
 	clock: c_int,
