@@ -3,6 +3,7 @@
 //! and deliver the guest's signals before it resumes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::os::unix::ffi::OsStrExt as _;
 
 use super::jit::{self, Exit, Jit, Special};
 use super::mem::{self, Mem};
@@ -499,8 +500,6 @@ impl Dbt {
 		functions.into_iter().collect()
 	}
 
-	/// In a forked child: counts and reports only what the child runs from here, uninstrumented
-	/// until it asks.
 	/// Drops what the dispatcher knew of a descriptor the guest closed or replaced.
 	fn forget(&mut self, fd: i32) {
 		self.file_fds.remove(&fd);
@@ -508,6 +507,8 @@ impl Dbt {
 		self.launch.pipes.remove(&fd);
 	}
 
+	/// In a forked child: counts and reports only what the child runs from here, uninstrumented
+	/// until it asks.
 	pub fn forked(&mut self) {
 		// The sole survivor is the child process leader, even for a fork from a worker.
 		let me = self.threads.get_mut(&self.launch.pid).expect("forking thread");
@@ -1174,7 +1175,15 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 					b""
 				};
 				if ret > 0 && (path.starts_with("/proc") || ret as u64 == len) {
-					d.observe.metadata(&path, blake3::hash(target));
+					// Keyed by where the link leads, so a target the checkout owns drops as its other
+					// reads do, and one naming no path, such as a pipe's inode, is `?`.
+					let target = std::path::Path::new(std::ffi::OsStr::from_bytes(target));
+					let target = if target.is_absolute() {
+						target
+					} else {
+						std::path::Path::new("?")
+					};
+					d.observe.metadata(target, blake3::hash(target.as_os_str().as_bytes()));
 				}
 				d.observe.file(false, call, ret, 0, &path, target);
 				ret
@@ -1352,7 +1361,8 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		}
 		libc::SYS_pipe | libc::SYS_pipe2 => {
 			// Pipes between guest processes carry only what they wrote, which is pinned already.
-			// A blocking read waits for the writer, so whatever the host's timing, the bytes match.
+			// A blocking read waits for the writer, so a read to its end gets the same bytes
+			// whatever the host's timing, though how each read splits them can differ.
 			let flags = if nr as i64 == libc::SYS_pipe2 { a[1] as i32 } else { 0 };
 			assert!(flags & !libc::O_CLOEXEC == 0, "unsupported pipe flags {flags:#x}");
 			d.output(a[0], 8);
@@ -1404,6 +1414,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		}
 		// The guest copies through its own reads and writes instead, which carry the same bytes.
 		libc::SYS_splice | libc::SYS_tee | libc::SYS_vmsplice => -(libc::ENOSYS as i64),
+		libc::SYS_lseek | libc::SYS_pread64 if d.launch.pipes.contains(&(a[0] as i32)) => -(libc::ESPIPE as i64),
 		libc::SYS_read if d.launch.pipes.contains(&(a[0] as i32)) => {
 			assert!(d.mode == 0, "its measured call read from a pipe");
 			d.output(a[1], a[2]);
