@@ -13,15 +13,10 @@ All of this reproduces on `main` with `SWOLE_SIM_BACKEND=swolesim` ([kixel-ai/sw
 
 ## Plan
 
+Decided 2026-12-12 (maintainer, `/quest-run`, approving the coordinator's recommendation): ✅ only a `stat`'s file type, permissions and file size enter a SwoleSim series; device, inode, owner, link count, timestamps and a directory's size leave it, while an opened file's contents and a listed directory's entries (`getdents64`) keep entering by digest (rejected: directory identity only, which still splits every `std::fs::read` fixture series per checkout; keeping every field and documenting the split).
+
 - Pass pipes between guest processes to the host kernel: `pipe2`, `dup2`/`dup3`, and `read`/`write`/`close` on pipe descriptors. Their bytes are what the guest processes wrote, which is pinned already.
-- The decision below settles which `stat` fields enter a series.
-
-## Waiting
-
-- Maintainer: Which fields of a `stat` that setup makes should enter a SwoleSim series? `std::fs::read` stats every fixture a setup reads, and dash stats the working directory. Inode and timestamps differ per checkout, and a directory's timestamps move whenever a run writes into it.
-  - Type, permissions and file size only (Recommended) - device, inode, owner, link count, timestamps and a directory's size leave the series. An opened file's contents and a listed directory's entries (`getdents64`) already enter by digest. A setup that branches on a file's age or inode would count two ways in one series, which no benchmark setup plausibly does.
-  - Directory identity only - a directory's device, inode, mode, owner and group enter, but its timestamps, size and link count do not, while a regular file keeps every field. This fixes `--program` shells, but every benchmark whose setup reads a fixture with `std::fs::read` still gets a new series per checkout.
-  - Keep every field - document that a series splits per checkout for any setup that reads a file, and whenever a `--program` run writes into its working directory, and have the tests write elsewhere.
+- Hash only type, permissions and size from each `stat`-family result setup makes, so a series holds across runs and checkouts, including `--program` shells that stat their working directory.
 
 ## Hosts
 
