@@ -332,9 +332,10 @@ it repeats exactly, but for an input the host decides, such as the order a
 directory lists its entries in, which no repeat on one host would show.
 
 SwoleSim fails a job loudly rather than count what it cannot run faithfully: a system call it
-does not handle (`unsupported syscall N`), a file opened for writing (`unsupported writable guest
-open`), memory both writable and executable, and an instruction it cannot trace, such as an
-AVX-512 masked access.
+does not handle (`unsupported syscall N`), a file a measured call opens for writing, a kernel file
+other than `/dev/null` opened for writing (`unsupported writable guest open`) or read (`unpinned
+guest read`), memory both
+writable and executable, and an instruction it cannot trace, such as an AVX-512 masked access.
 
 Each job's output sits under `target/swole/jobs-*`, beside the report each of its processes'
 images writes. Each
@@ -541,14 +542,15 @@ exact count, since its reads would all pass as setup's. A path
 the host owns, read outside a count, enters the hash by its call, the error it found, and a link's
 target. Opening a regular file for reading also includes a digest of its contents, even through a
 checkout symlink. An exact run fails if it cannot verify the file against its identity at open time.
-Files under `/proc`, `/sys`, and `/dev` stay path-only, as do procfs and sysfs files mounted elsewhere
-and setup's own unnamed files, such as `O_TMPFILE`'s. The report's `files` lists each path as setup
+Files under `/proc`, `/sys`, and `/dev` stay path-only, as do setup's own unnamed files, such as
+`O_TMPFILE`'s, and a read of a kernel file's contents fails the run, since they are no pinned
+input, but for `/proc/self/maps` and the `cgroup` file, which SwoleSim writes itself. The report's `files` lists each path as setup
 requested it, so a checkout symlink appears there while its target's digest moves the series.
 SwoleSim also sees glibc's dynamic loader's library search, each `glibc-hwcaps` directory,
 `ld.so.cache`, and search-path candidate it probes, which enters the hash, since the candidate it
 finds is an input, but not `files`, which name what the program itself read, as under the preload.
 A host that has `/dev/sysgenid` where another has none counts in a
-series of its own, while `/proc/cpuinfo`'s clock speeds, which move run to run, move nothing. Left
+series of its own. Left
 out are the checkout and what the build wrote, which name where the build is, and what the launch
 picked, which another host with the same shell would not share: the Nix store, another process's
 `/proc/<pid>`, and the cgroup hierarchy `std::thread::available_parallelism` reads `cpu.max`

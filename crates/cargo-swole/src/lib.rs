@@ -1440,6 +1440,9 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	let repeated: Vec<&Job> = again.iter().map(|(job, _)| *job).collect();
 	// What fails the run is known from the first round, so fail before repeating any job.
 	untrusted(&jobs, &first, &repeated)?;
+	// Each benchmark's allocation counts, one for each round that counted it: another thread can
+	// move them as it moves the instructions, so a repeated job's are sampled too.
+	let mut allocs: BTreeMap<String, Vec<Vec<Measure>>> = BTreeMap::new();
 	for round in 1..SAMPLES {
 		if repeated.is_empty() {
 			break;
@@ -1478,6 +1481,9 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 			if let Some((trace, _)) = read.get_mut(&found.name) {
 				trace.extend(&found.inputs);
 			}
+			if let Some(heap::Allocs::Counted { measures }) = &found.allocs {
+				allocs.entry(found.name.clone()).or_default().push(measures.clone());
+			}
 			samples
 				.entry(found.name.clone())
 				.or_default()
@@ -1492,7 +1498,6 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 		counts.environment = environment.label();
 		(counts.fingerprint, counts.host) = (resolved.label(), resolved.describe());
 	}
-	let mut allocs: BTreeMap<String, Vec<Measure>> = BTreeMap::new();
 	// The crates of the workspace's own code, which a site of its allocations names first.
 	let own = if options.programs.is_empty() {
 		cargo::crates(dir, &options.cargo)?
@@ -1513,7 +1518,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 					Err(why) => eprintln!("swole: {}: {why}, so it names no allocation sites", found.name),
 				}
 			}
-			allocs.insert(found.name.clone(), measures);
+			allocs.entry(found.name.clone()).or_default().insert(0, measures);
 		}
 		if !found.functions.is_empty() {
 			counts.callers.insert(found.name.clone(), found.callers);
@@ -1524,7 +1529,7 @@ pub(crate) fn measure(dir: &Path, options: &Options, counter: &Counter, strict: 
 	for (name, taken) in samples {
 		let details: Vec<Vec<Measure>> = taken.iter().map(|(_, details)| details.clone()).collect();
 		let mut details = summarize(&details).map_err(|err| format!("{name}: {err}"))?;
-		details.extend(allocs.remove(&name).unwrap_or_default());
+		details.extend(summarize(&allocs.remove(&name).unwrap_or_default()).map_err(|err| format!("{name}: {err}"))?);
 		if !details.is_empty() {
 			counts.details.insert(name.clone(), details);
 		}

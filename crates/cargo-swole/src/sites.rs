@@ -97,8 +97,7 @@ fn libc(object: &str) -> bool {
 
 /// The sites of `stacks`, given the crates the workspace's own code is in, when they add up to
 /// `counted`, the allocation pass's count of the same call, or with no exact count to check them
-/// by, as a sampled call's; else why not, such as a call that failed to allocate, which SwoleSim
-/// sees and the allocation pass does not count.
+/// by, as a sampled call's; else why not.
 pub fn checked(stacks: &Stacks, own: &BTreeSet<String>, counted: Option<u64>) -> Result<Sites, String> {
 	let sited: u64 = stacks.values().sum();
 	match counted {
