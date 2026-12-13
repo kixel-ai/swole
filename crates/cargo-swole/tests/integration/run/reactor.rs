@@ -201,9 +201,10 @@ pub(super) fn descriptors() -> [i32; 2] {
 		assert!(first > 0);
 		// One file shares one watch, however it is named.
 		assert_eq!(libc::inotify_add_watch(inotify, path.as_ptr(), libc::IN_ATTRIB), first);
-		let missing = c"/nonexistent/swolesim-inotify";
-		assert_eq!(libc::inotify_add_watch(inotify, missing.as_ptr(), libc::IN_MODIFY), -1);
-		assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ENOENT));
+		for missing in [c"/nonexistent/swolesim-inotify", c""] {
+			assert_eq!(libc::inotify_add_watch(inotify, missing.as_ptr(), libc::IN_MODIFY), -1);
+			assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ENOENT));
+		}
 		assert_eq!(
 			libc::inotify_add_watch(inotify, path.as_ptr(), libc::IN_MODIFY | libc::IN_ONLYDIR),
 			-1

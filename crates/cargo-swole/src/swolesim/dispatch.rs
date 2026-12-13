@@ -1031,6 +1031,8 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			// the watch descriptor a file already watched shares.
 			let found = if mask & libc::IN_ALL_EVENTS == 0 {
 				Err(-(libc::EINVAL as i64))
+			} else if path_bytes(&d.mem, a[1]).is_empty() {
+				Err(-(libc::ENOENT as i64))
 			} else {
 				let meta = if mask & libc::IN_DONT_FOLLOW != 0 {
 					std::fs::symlink_metadata(&path)

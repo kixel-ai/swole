@@ -3407,6 +3407,26 @@ fn inet() -> bool {
 	std::net::UdpSocket::bind("127.0.0.1:0").is_ok()
 }
 
+unsafe extern "C" {
+	fn pipe(fds: *mut i32) -> i32;
+	fn fcntl(fd: i32, op: i32, ...) -> i32;
+}
+
+/// A pipe setup makes non-blocking, whose reads would return what the host's timing left in it.
+fn nonblocking_pipe() -> i32 {
+	let mut fds = [0; 2];
+	// SAFETY: room for both descriptors; F_SETFL (4) takes O_NONBLOCK (0o4000).
+	unsafe {
+		assert_eq!(pipe(fds.as_mut_ptr()), 0);
+		fcntl(fds[0], 4, 0o4000)
+	}
+}
+
+#[swole::bench(setup = nonblocking_pipe)]
+fn nonblocking(set: &i32) -> i32 {
+	*set
+}
+
 /// A private anonymous page, readable, writable and executable, holding `code`.
 fn writable_code(code: &[u8]) -> *mut u8 {
 	// SAFETY: maps a fresh page, then writes the code within it.
@@ -3788,6 +3808,7 @@ fn main() { swole::main(); }
 		("measured_mkdir", "its measured call called mkdir on "),
 		("measured_bind", "its measured call called bind on "),
 		("inet", "unsupported socket domain 2"),
+		("nonblocking", "unsupported F_SETFL on guest descriptor"),
 		("overflow", "has overflowed its stack"),
 		("overflow", "SwoleSim's guest died of signal 6"),
 		// Its first, unmeasured call replaces the harness with /bin/true.
