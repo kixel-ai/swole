@@ -30,6 +30,8 @@ const UC_SIGMASK: u64 = UC_MCONTEXT + 256;
 const INFO_SIZE: u64 = 128;
 /// The red zone below a guest's stack pointer, which a frame skips.
 const RED_ZONE: u64 = 128;
+/// XSAVE component for the tile registers, which require ARCH_REQ_XCOMP_PERM.
+const XTILEDATA: u32 = 18;
 /// The general registers of a `sigcontext`, and of glibc's `gregs`, in their order.
 const SIGCONTEXT: [usize; 16] = [8, 9, 10, 11, 12, 13, 14, 15, 7, 6, 5, 3, 2, 0, 1, 4];
 /// The flags `rt_sigreturn` restores: CF, PF, AF, ZF, SF, DF, OF and AC.
@@ -439,6 +441,17 @@ fn on_altstack(s: &State, sp: u64) -> bool {
 	flags & libc::SS_DISABLE as u64 == 0 && sp > base && sp - base <= size
 }
 
+/// How much of the standard XSAVE area Linux puts on the guest's signal stack.
+pub fn xsave_size(cpu: &super::Cpuid) -> u64 {
+	// CPUID and AT_MINSIGSTKSZ account for all of XCR0. Linux omits dynamic tile data
+	// until the process requests it, which guests cannot do. Keep any later components
+	// at their standard offsets, truncating only when tile data occupies the tail.
+	let full = cpu.get(0xd, 0)[1];
+	let [size, offset, ..] = cpu.get(0xd, XTILEDATA);
+	let end = if offset + size == full { offset } else { full };
+	u64::from(end.max(512 + 64))
+}
+
 /// Builds `signal`'s frame on the guest's stack, as Linux's `setup_rt_frame` does, and starts
 /// its handler, whose address it returns.
 fn frame(
@@ -582,7 +595,8 @@ pub fn sigreturn(d: &mut Dbt, s: &mut State) -> u64 {
 			"rt_sigreturn's vector state lies outside guest memory"
 		);
 		let (features, compacted): (u64, u64) = (read(fpstate + 512), read(fpstate + 520));
-		if features & !super::xcr0() != 0 || compacted != 0 || read::<u32>(fpstate + 24) & !0xffff != 0 {
+		let permitted = super::xcr0() & !(1 << XTILEDATA);
+		if features & !permitted != 0 || compacted != 0 || read::<u32>(fpstate + 24) & !0xffff != 0 {
 			die(d, s, libc::SIGSEGV, rip, None);
 		}
 		// SAFETY: copies a checked standard-format save area into the thread's.

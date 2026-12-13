@@ -244,7 +244,7 @@ pub enum Outcome {
 
 impl Dbt {
 	pub fn new(cpuid: Cpuid, launch: process::Launch, writable: u64) -> Self {
-		let xsave_size = u64::from(cpuid.get(0xd, 0)[1]).max(512 + 64);
+		let xsave_size = signal::xsave_size(&cpuid);
 		Self {
 			reactor: Default::default(),
 			checking_waits: false,

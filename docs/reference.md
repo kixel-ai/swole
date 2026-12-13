@@ -619,7 +619,7 @@ the CPUID it presents, and glibc's tunables, which mask features under the same 
 libc; so can another simulated cache or branch predictor, and another cycle model moves the
 estimated cycles; so can the rustflags the host gives the build, such as
 `-C target-cpu=native` in `~/.cargo/config.toml`. So each run fingerprints its environment:
-the architecture, SwoleSim's version (`backend: SwoleSim v1`) and its guest CPUID policy, every
+the architecture, SwoleSim's version (`backend`) and its guest CPUID policy, every
 CPUID leaf the guest reads, `GLIBC_TUNABLES` as the benchmarks inherit it, the libc SwoleSim
 mapped for the benchmark processes (by ELF build ID), the
 [simulation](#simulated-cycles)'s caches, predictor, and cycle model, how SwoleSim launches a
