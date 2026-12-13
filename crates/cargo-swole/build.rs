@@ -23,6 +23,8 @@ fn main() {
 		"interpose.rs",
 		"test_interpose.rs",
 		"mapped_libc.rs",
+		"pinned.rs",
+		"lock.rs",
 	] {
 		println!("cargo::rerun-if-changed={source}");
 	}

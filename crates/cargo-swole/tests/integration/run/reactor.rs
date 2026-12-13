@@ -247,3 +247,207 @@ pub(super) fn quiet([ep, inotify]: [i32; 2]) {
 		assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EAGAIN));
 	}
 }
+
+pub(super) fn loopback(rt: &Runtime) {
+	use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	use tokio::net::{TcpListener, TcpStream};
+	for ip in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
+		rt.block_on(async {
+			let listener = TcpListener::bind((ip, 0)).await.unwrap();
+			let addr = listener.local_addr().unwrap();
+			assert_ne!(addr.port(), 0);
+			// SAFETY: the live TCP listener accepts a new backlog.
+			assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), -1) }, 0);
+			let (first, second) = tokio::join!(TcpStream::connect(addr), TcpStream::connect(addr));
+			let (first, second) = (first.unwrap(), second.unwrap());
+			let (mut peer, _) = listener.accept().await.unwrap();
+			let (other, _) = listener.accept().await.unwrap();
+			let client = if first.local_addr().unwrap() == peer.peer_addr().unwrap() {
+				first
+			} else {
+				second
+			};
+			drop(other);
+			// SAFETY: client is a live TCP stream.
+			assert_eq!(unsafe { libc::shutdown(client.as_raw_fd(), libc::SHUT_RD) }, 0);
+			peer.write_all(b"after shutdown").await.unwrap();
+			// SAFETY: peer is a live TCP stream and the iovec borrows a live input.
+			unsafe {
+				assert_eq!(libc::shutdown(peer.as_raw_fd(), libc::SHUT_WR), 0);
+				let v = libc::iovec {
+					iov_base: b"x".as_ptr().cast_mut().cast(),
+					iov_len: 1,
+				};
+				assert_eq!(libc::writev(peer.as_raw_fd(), &v, 1), -1);
+				assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::BrokenPipe);
+			}
+			let (accepted, client) = tokio::join!(listener.accept(), TcpStream::connect(addr));
+			let (mut server, remote) = accepted.unwrap();
+			let mut client = client.unwrap();
+			assert_eq!(remote, client.local_addr().unwrap());
+			assert_eq!(server.peer_addr().unwrap(), remote);
+			assert_eq!(client.peer_addr().unwrap(), addr);
+			assert_eq!(server.local_addr().unwrap(), addr);
+			client.set_nodelay(true).unwrap();
+			assert!(client.nodelay().unwrap());
+			// QMux sizes its unsent queue from the TCP window on a duplicate.
+			let copy = std::os::fd::AsFd::as_fd(&client).try_clone_to_owned().unwrap();
+			// SAFETY: both options use live descriptors and full-sized, aligned buffers.
+			unsafe {
+				let mut info: libc::tcp_info = std::mem::zeroed();
+				let mut len = size_of_val(&info) as u32;
+				assert_eq!(
+					libc::getsockopt(
+						copy.as_raw_fd(),
+						libc::IPPROTO_TCP,
+						libc::TCP_INFO,
+						(&raw mut info).cast(),
+						&mut len
+					),
+					0
+				);
+				assert!(len as usize >= std::mem::offset_of!(libc::tcp_info, tcpi_snd_cwnd) + 4);
+				let window = info.tcpi_snd_cwnd * info.tcpi_snd_mss;
+				assert_ne!(window, 0);
+				assert_eq!(
+					libc::setsockopt(
+						copy.as_raw_fd(),
+						libc::IPPROTO_TCP,
+						libc::TCP_NOTSENT_LOWAT,
+						(&raw const window).cast(),
+						4
+					),
+					0
+				);
+			}
+			drop(copy);
+			let mut data = [0; 2];
+			assert_eq!(
+				server.try_read(&mut data).unwrap_err().kind(),
+				std::io::ErrorKind::WouldBlock
+			);
+			client.write_all(b"ok").await.unwrap();
+			client.shutdown().await.unwrap();
+			server.read_exact(&mut data).await.unwrap();
+			assert_eq!(&data, b"ok");
+			assert_eq!(server.read(&mut data).await.unwrap(), 0);
+			server.write_all(b"hi").await.unwrap();
+			client.read_exact(&mut data).await.unwrap();
+			assert_eq!(&data, b"hi");
+			drop(server);
+			assert_eq!(client.read(&mut data).await.unwrap(), 0);
+		});
+		let a = UdpSocket::bind((ip, 0)).unwrap();
+		let b = UdpSocket::bind((ip, 0)).unwrap();
+		let addr = a.local_addr().unwrap();
+		let peer = b.local_addr().unwrap();
+		assert_ne!(addr, peer);
+		assert_eq!(a.send_to(b"hello", peer).unwrap(), 5);
+		let mut bytes = [0; 4];
+		assert_eq!(b.peek_from(&mut bytes).unwrap(), (4, addr));
+		assert_eq!(b.recv_from(&mut bytes).unwrap(), (4, addr));
+		assert_eq!(&bytes, b"hell");
+		a.connect(peer).unwrap();
+		b.connect(addr).unwrap();
+		assert_eq!(b.peer_addr().unwrap(), addr);
+		b.set_nonblocking(true).unwrap();
+		a.send(&[]).unwrap();
+		assert_eq!(b.recv(&mut bytes).unwrap(), 0);
+		assert_eq!(b.recv(&mut bytes).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+		batch(a.as_raw_fd(), b.as_raw_fd());
+		rt.block_on(async {
+			let receiver = tokio::net::UdpSocket::from_std(b).unwrap();
+			let other = UdpSocket::bind((ip, 0)).unwrap();
+			for byte in [1, 2] {
+				other.send_to(b"ignored", peer).unwrap();
+				let (received, sent) = tokio::join!(receiver.recv_from(&mut bytes), async { a.send(&[byte]) });
+				assert_eq!(sent.unwrap(), 1);
+				assert_eq!(received.unwrap(), (1, addr));
+				assert_eq!(bytes[0], byte);
+				assert_eq!(
+					receiver.try_recv(&mut bytes).unwrap_err().kind(),
+					std::io::ErrorKind::WouldBlock
+				);
+			}
+		});
+	}
+}
+
+fn batch(sender: i32, receiver: i32) {
+	// SAFETY: each header points into its own live buffer, both arrays outlive the syscalls.
+	// The aligned control buffers have room for one CMSG_SPACE(int) each.
+	unsafe {
+		let mut input = *b"abcd";
+		let mut output = [0u8; 4];
+		let mut iov = [input.as_mut_ptr(), output.as_mut_ptr()].map(|ptr| {
+			[0, 2].map(|offset| libc::iovec {
+				iov_base: ptr.add(offset).cast(),
+				iov_len: 2,
+			})
+		});
+		let [mut send, mut recv] = iov.each_mut().map(|iov| {
+			let ptr = iov.as_mut_ptr();
+			[0, 1].map(|index| {
+				let mut msg: libc::mmsghdr = std::mem::zeroed();
+				msg.msg_hdr.msg_iov = ptr.add(index);
+				msg.msg_hdr.msg_iovlen = 1;
+				msg
+			})
+		});
+		assert_eq!(libc::sendmmsg(sender, send.as_mut_ptr(), 2, libc::MSG_DONTWAIT), 2);
+		assert_eq!(send.map(|msg| msg.msg_len), [2, 2]);
+		assert_eq!(
+			libc::recvmmsg(receiver, recv.as_mut_ptr(), 2, 0, std::ptr::null_mut()),
+			2
+		);
+		assert_eq!(recv.map(|msg| msg.msg_len), [2, 2]);
+		assert_eq!(output, input);
+		output.fill(0);
+		let mut control = [0u64; 3];
+		let header = &mut send[0].msg_hdr;
+		header.msg_iovlen = 2;
+		header.msg_control = control.as_mut_ptr().cast();
+		header.msg_controllen = size_of_val(&control);
+		let cmsg = libc::CMSG_FIRSTHDR(header);
+		(*cmsg).cmsg_len = libc::CMSG_LEN(2) as usize;
+		(*cmsg).cmsg_level = libc::SOL_UDP;
+		(*cmsg).cmsg_type = libc::UDP_SEGMENT;
+		libc::CMSG_DATA(cmsg).cast::<u16>().write(2);
+		assert_eq!(libc::sendmsg(sender, header, 0), 4);
+		assert_eq!(
+			libc::recvmmsg(receiver, recv.as_mut_ptr(), 2, 0, std::ptr::null_mut()),
+			2
+		);
+		assert_eq!(output, input);
+		assert_eq!(
+			libc::setsockopt(
+				receiver,
+				libc::SOL_UDP,
+				libc::UDP_GRO,
+				std::ptr::from_ref(&1i32).cast(),
+				4
+			),
+			0
+		);
+		assert_eq!(libc::sendmsg(sender, header, 0), 4);
+		output.fill(0);
+		let mut response = [0u64; 3];
+		let header = &mut recv[0].msg_hdr;
+		header.msg_iovlen = 2;
+		header.msg_control = response.as_mut_ptr().cast();
+		header.msg_controllen = size_of_val(&response);
+		assert_eq!(libc::recvmsg(receiver, header, 0), 4);
+		assert_eq!(header.msg_flags, 0);
+		let cmsg = libc::CMSG_FIRSTHDR(header);
+		assert!(!cmsg.is_null());
+		assert_eq!(((*cmsg).cmsg_level, (*cmsg).cmsg_type), (libc::SOL_UDP, libc::UDP_GRO));
+		assert_eq!(libc::CMSG_DATA(cmsg).cast::<i32>().read(), 2);
+		assert_eq!(output, input);
+		assert_eq!(libc::sendmsg(sender, &send[0].msg_hdr, 0), 4);
+		header.msg_iovlen = 1;
+		header.msg_controllen = 0;
+		assert_eq!(libc::recvmsg(receiver, header, libc::MSG_TRUNC), 4);
+		assert_eq!(header.msg_flags, libc::MSG_CTRUNC | libc::MSG_TRUNC);
+	}
+}

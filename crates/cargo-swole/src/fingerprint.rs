@@ -34,6 +34,10 @@ pub const LAUNCH: &str = "fixed guest mappings and stack, no vDSO";
 /// benchmark can size its work by. Change it whenever that changes, as [`LAUNCH`].
 pub const CPUS: &str = "one allowed CPU, cgroup membership empty";
 
+/// The memory each counted process sees in `/proc/meminfo`, which a benchmark can size its work
+/// by. Change it whenever that changes, as [`LAUNCH`].
+pub const MEMORY: &str = "16 GiB total and available, no swap";
+
 /// The inputs of a fingerprint, and its label.
 #[derive(Clone)]
 pub struct Fingerprint {
@@ -57,6 +61,8 @@ pub struct Fingerprint {
 	pub launch: &'static str,
 	/// The CPUs a counted process may run on, [`CPUS`] when probed.
 	pub cpus: &'static str,
+	/// The memory a counted process sees, [`MEMORY`] when probed.
+	pub memory: &'static str,
 	/// The rustflags the host gives the benchmarks' build, the environment's or Cargo's
 	/// configuration's: known only once they are built, so empty when probed.
 	pub rustflags: HostFlags,
@@ -83,6 +89,7 @@ impl Fingerprint {
 			simulation: format!("{}; {}", crate::swolesim::EVENTS, crate::callgrind::CYCLES),
 			launch: LAUNCH,
 			cpus: CPUS,
+			memory: MEMORY,
 			rustflags: HostFlags::default(),
 		})
 	}
@@ -110,7 +117,7 @@ impl Fingerprint {
 	/// Every input, a line each, but the CPU's, a line a leaf.
 	pub fn describe(&self) -> String {
 		format!(
-			"arch: {}\nbackend: {}\nguest CPUID policy: {}\nlibc: {}\nGLIBC_TUNABLES: {}\nsimulation: {}\nlaunch: {}\ncpus: {}\n{}cpu:\n{}",
+			"arch: {}\nbackend: {}\nguest CPUID policy: {}\nlibc: {}\nGLIBC_TUNABLES: {}\nsimulation: {}\nlaunch: {}\ncpus: {}\nmemory: {}\n{}cpu:\n{}",
 			self.arch,
 			self.backend,
 			self.policy,
@@ -119,6 +126,7 @@ impl Fingerprint {
 			self.simulation,
 			self.launch,
 			self.cpus,
+			self.memory,
 			rustflags_line(&self.rustflags),
 			self.cpu
 		)
@@ -139,6 +147,7 @@ impl Fingerprint {
 		hash.write(&self.simulation);
 		hash.write(self.launch);
 		hash.write(self.cpus);
+		hash.write(self.memory);
 		// Only when set, so the label of a build with none is the host's alone.
 		if !self.rustflags.flags.is_empty() {
 			hash.write(&rustflags_line(&self.rustflags));
@@ -599,6 +608,7 @@ impl Fingerprint {
 			simulation: "caches and branches; cycles".to_owned(),
 			launch: LAUNCH,
 			cpus: CPUS,
+			memory: MEMORY,
 			rustflags: HostFlags::default(),
 		}
 	}
@@ -645,6 +655,8 @@ mod tests {
 		launched.launch = "argv[0] as built";
 		let mut pinned = Fingerprint::fixture();
 		pinned.cpus = "every allowed CPU";
+		let mut sized = Fingerprint::fixture();
+		sized.memory = "8 GiB total and available, no swap";
 		let flags = |flags: &[&str]| Fingerprint::fixture().with_rustflags(&given(flags, &[]));
 		let native = flags(&["-Ctarget-cpu=native"]);
 		let other_flags = flags(&["-Ctarget-cpu=skylake"]);
@@ -674,6 +686,7 @@ mod tests {
 			simulated,
 			launched,
 			pinned,
+			sized,
 			native,
 			other_flags,
 			split,

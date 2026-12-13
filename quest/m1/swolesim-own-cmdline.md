@@ -11,7 +11,3 @@ Answer `/proc/self/cmdline`, `/proc/thread-self/cmdline`, and `/proc/<the guest'
 ## Hosts
 
 - linux - x86_64 Linux syscalls
-
-## Related
-
-- [Kernel files](/quest/m1/swolesim-kernel-files.md) - the same virtual-file mechanism

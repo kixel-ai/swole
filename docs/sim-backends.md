@@ -185,9 +185,9 @@ What the prototype leaves out, each failing loud today unless noted.
   run unlocked. Which thread runs next depends on host timing, so `sim` resamples a benchmark
   and labels it `threaded` if another guest thread was live at the start or created during
   measurement, even if it never took a turn.
-- **Tokio and mio.** SwoleSim emulates epoll, eventfd, inotify and Unix stream socket pairs. An
-  inotify watch never fires, since nothing outside the guest changes its files while it runs. The
-  counter and the two 64 KiB guest buffers determine readiness. Registering a host descriptor
+- **Tokio and mio.** SwoleSim emulates epoll, eventfd, inotify, Unix stream socket pairs and
+  loopback TCP and UDP. Inotify reports only `IN_IGNORED` when the guest removes a watch.
+  The eventfd counter, queued events and socket buffers determine readiness. Registering a host descriptor
   fails the run. A lone thread advances the pinned clock immediately on timeout. With peers,
   a timed wait releases the lock and advances the clock only on expiry. An unbounded reactor
   wait with every guest thread blocked indefinitely fails as a deadlock. These descriptors

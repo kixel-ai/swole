@@ -15,7 +15,6 @@ mod symbols;
 mod thread;
 mod trace;
 
-use std::collections::BTreeSet;
 use std::ffi::{CString, OsStr};
 use std::io::Read as _;
 use std::os::unix::ffi::OsStrExt as _;
@@ -285,10 +284,8 @@ struct Request {
 #[cfg_attr(test, derive(Default))]
 struct Report {
 	dumps: Vec<Dump>,
-	trace: String,
-	libraries: std::collections::BTreeMap<PathBuf, String>,
+	inputs: crate::inputs::Trace,
 	enumerated: bool,
-	metadata: BTreeSet<(PathBuf, String)>,
 	allocator_reaches: Option<bool>,
 	libc: String,
 }
@@ -585,10 +582,7 @@ pub(crate) fn measure(
 	let mut recorded = crate::recorded::parse(&stdout)?;
 	let declared = crate::metrics::Throughput::declared(&stdout)?;
 	let self_timed = crate::perf::self_timed(&stdout);
-	let mut inputs = crate::inputs::Trace {
-		window: true,
-		..Default::default()
-	};
+	let mut inputs = crate::inputs::Trace::default();
 	let libc = measured_libc(&images).map_err(|e| format!("{label}: {e}"))?;
 	// A job that measured another benchmark fails as such, before anything it measured is read.
 	let names: Vec<&str> = images
@@ -610,19 +604,11 @@ pub(crate) fn measure(
 	for image in images {
 		let Report {
 			dumps,
-			trace,
-			libraries,
+			inputs: mut one,
 			enumerated,
-			metadata,
 			allocator_reaches,
 			libc: _,
 		} = image;
-		let mut one = crate::inputs::Trace {
-			libraries,
-			metadata,
-			..Default::default()
-		};
-		one.parse(&trace)?;
 		if enumerated {
 			// The ordered set of names and values can affect an array scan even when it
 			// only tests pointers. Use the command before its temporary path aliases.
@@ -635,11 +621,9 @@ pub(crate) fn measure(
 			}
 			one.environment_arrays.insert(hash.finalize().to_hex().to_string());
 		}
-		// Only an image that measured says when it measured, and supplies the values its count
-		// started from.
+		// Helpers contribute their reads, but only a measuring image supplies first values.
 		if dumps.is_empty() {
 			one.first.clear();
-			one.window = true;
 		}
 		inputs.extend(&one);
 		for dump in dumps {
