@@ -74,7 +74,7 @@ Run the example with the matching runner on `PATH`.
 cargo bench         # each benchmark once, natively
 swole sim           # each one counted under Valgrind
 swole sim main      # each one's change from main
-swole bench         # each one timed, with every counter
+swole bench         # each one timed, with basic counters
 swole bench main    # each one timed beside main's
 ```
 

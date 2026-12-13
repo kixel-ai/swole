@@ -12,8 +12,8 @@ your working tree, and says *why* a benchmark got slower, in output an agent can
 - 🎯 **Deterministic.** `sim` counts instructions and simulated cycles under Valgrind: the same
   count on every x86_64 Linux host that shares a fingerprint, so even a tiny change is real.
   A benchmark other threads ran beside is sampled instead, marked `~` with its spread.
-- 🔬 **Real silicon.** `bench` times the working tree paired with a base commit, beside every
-  hardware counter the host allows.
+- 🔬 **Real silicon.** `bench` times the working tree paired with a base commit, beside the
+  basic hardware counters the host allows.
 - 🧭 **Explains itself.** A regression names its likely cause and the functions and allocation
   sites behind it, and `inspect` diffs the hot assembly, or samples it on real hardware with `--native`.
 - 🧩 **Zero config, zero SaaS.** No config file, no account, no service: one binary, local or
@@ -103,7 +103,7 @@ swole sim main      # once main has them: each one's change from main
 | command | what it does | where |
 |---|---|---|
 | `swole sim [<base>]` | exact Valgrind instruction and simulated cycle counts, for merge gates | x86_64 Linux |
-| `swole bench [<base>]` | paired wall-clock timing with every hardware counter the host allows (none on Windows), for releases | Linux, macOS, Windows |
+| `swole bench [<base>]` | paired wall-clock timing, with basic hardware counters on x86_64 Linux, for releases | Linux, macOS, Windows |
 | `swole inspect <bench> [<base>]` | hot functions, source lines, and annotated disassembly | x86_64 Linux |
 | `swole inspect --native <bench>` | the same from Intel PEBS or AMD IBS samples on real hardware, for code Valgrind cannot run, such as AVX-512 | x86_64 Linux, `perf_event_paranoid` ≤ 0 or `CAP_PERFMON` |
 | `swole test` | the workspace's tests in parallel, sandboxed batches on a deterministic clock, caching passes | Linux, macOS |
