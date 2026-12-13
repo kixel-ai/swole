@@ -1010,7 +1010,20 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 	d.observe.syscall(next);
 	Outcome::Return(match nr as i64 {
 		libc::SYS_epoll_create1 | libc::SYS_eventfd2 | libc::SYS_socketpair => reactor::create(d, nr as i64, a),
+		libc::SYS_socket if matches!(a[0] as i32, libc::AF_INET | libc::AF_INET6) => reactor::create(d, nr as i64, a),
 		libc::SYS_epoll_ctl
+		| libc::SYS_bind
+		| libc::SYS_listen
+		| libc::SYS_connect
+		| libc::SYS_accept
+		| libc::SYS_accept4
+		| libc::SYS_getsockname
+		| libc::SYS_getpeername
+		| libc::SYS_setsockopt
+		| libc::SYS_getsockopt
+		| libc::SYS_shutdown
+		| libc::SYS_sendmmsg
+		| libc::SYS_recvmmsg
 		| libc::SYS_epoll_wait
 		| libc::SYS_epoll_pwait
 		| libc::SYS_epoll_pwait2

@@ -3404,7 +3404,12 @@ fn measured_bind() -> bool {
 
 #[swole::bench]
 fn inet() -> bool {
-	std::net::UdpSocket::bind("127.0.0.1:0").is_ok()
+	std::net::UdpSocket::bind("0.0.0.0:0").is_ok()
+}
+
+#[swole::bench]
+fn outside() -> bool {
+	std::net::UdpSocket::bind("[::1]:0").unwrap().send_to(b"x", "[2001:db8::1]:80").is_ok()
 }
 
 /// A private anonymous page, readable, writable and executable, holding `code`.
@@ -3787,7 +3792,8 @@ fn main() { swole::main(); }
 		("pinned[3]", "asks for more than the one CPU sim pins every count to"),
 		("measured_mkdir", "its measured call called mkdir on "),
 		("measured_bind", "its measured call called bind on "),
-		("inet", "unsupported socket domain 2"),
+		("inet", "non-loopback socket address"),
+		("outside", "non-loopback socket address"),
 		("overflow", "has overflowed its stack"),
 		("overflow", "SwoleSim's guest died of signal 6"),
 		// Its first, unmeasured call replaces the harness with /bin/true.
@@ -3861,6 +3867,7 @@ fn linux_reactor() {
 	reactor::counter();
 	reactor::replacement();
 	reactor::current(&reactor::current_runtime());
+	reactor::loopback(&reactor::current_runtime());
 	reactor::workers(&reactor::workers_runtime());
 }
 
@@ -3879,7 +3886,7 @@ fn swolesim_reactor() {
 		repo.join("a/benches/e.rs"),
 		r#"mod reactor;
 #[swole::bench(setup = reactor::current_runtime)]
-fn current(rt: &mut tokio::runtime::Runtime) { reactor::current(rt); }
+fn current(rt: &mut tokio::runtime::Runtime) { reactor::current(rt); reactor::loopback(rt); }
 #[swole::bench(setup = reactor::workers_runtime)]
 fn workers(rt: &mut tokio::runtime::Runtime) { reactor::workers(rt); }
 #[swole::bench(setup = reactor::workers_runtime)]

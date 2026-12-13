@@ -337,6 +337,13 @@ other than `/dev/null` opened for writing (`unsupported writable guest open`) or
 guest read`), memory both
 writable and executable, and an instruction it cannot trace, such as an AVX-512 masked access.
 
+TCP and UDP sockets on `127.0.0.1` and `::1` communicate within one simulated process.
+SwoleSim assigns ephemeral ports deterministically and handles connections, datagrams,
+UDP segmentation and coalescing, and `epoll` readiness in memory. It never opens a host
+Internet socket. Binding a wildcard address or naming a destination outside these two
+addresses fails the run. Counts cover the guest code that uses the sockets. Use `bench`
+to measure the host network stack.
+
 Each job's output sits under `target/swole/jobs-*`, beside the report each of its processes'
 images writes. Each
 run takes a directory of its own there, so runs in one tree never read each other's reports, and removes it when it
