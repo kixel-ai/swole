@@ -28,8 +28,12 @@ clippy:
 
 # Run the tests, which count under SwoleSim, and the harness's fixture once natively.
 # Named target kinds, unlike `--all-targets`, honor a target's `test = false`.
+# Any argument beyond `--no-run`, such as a test filter, narrows the run to the test harnesses:
+# Cargo hands a filter to every target, and the harness-free benchmarks reject it.
+[positional-arguments]
 test *args:
-    cargo test --locked --workspace --tests --benches --examples {{ args }}
+    if [[ $# -eq 0 || "$*" == --no-run ]]; then targets=(--tests --benches --examples); else targets=(--tests); fi; \
+    cargo test --locked --workspace "${targets[@]}" "$@"
 
 # Run the doc tests, whose `compile_fail` proves a counter's name is checked as it compiles.
 doc:
