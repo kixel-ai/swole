@@ -185,12 +185,14 @@ fn cancel(ring: &mut IoUring, b: &UdpSocket) {
 			.user_data(5),
 	);
 	push(ring, &opcode::AsyncCancel::new(5).build().user_data(6));
-	push(ring, &opcode::AsyncCancel::new(5).build().user_data(7));
-	ring.submit_and_wait(3).unwrap();
+	ring.submit_and_wait(2).unwrap();
 	// Linux may post the cancel's own completion before its target's.
 	let mut done = reap(ring);
 	done.sort_unstable();
-	assert_eq!(done, [(5, -libc::ECANCELED, 0), (6, 0, 0), (7, -libc::ENOENT, 0)]);
+	assert_eq!(done, [(5, -libc::ECANCELED, 0), (6, 0, 0)]);
+	push(ring, &opcode::AsyncCancel::new(5).build().user_data(7));
+	ring.submit_and_wait(1).unwrap();
+	assert_eq!(reap(ring), [(7, -libc::ENOENT, 0)]);
 }
 
 /// A futex wait fails on a changed word, and a plain FUTEX_WAKE completes one that matched.
@@ -330,7 +332,7 @@ pub(super) fn refuse(case: &str) {
 	let mut ring = IoUring::new(4).unwrap();
 	match case {
 		"uring-setup" => {
-			IoUring::builder().setup_sqpoll(10).build(4).unwrap();
+			let _: IoUring = IoUring::builder().setup_sqpoll(10).build(4).unwrap();
 		}
 		"uring-opcode" => {
 			let ts = types::Timespec::new();

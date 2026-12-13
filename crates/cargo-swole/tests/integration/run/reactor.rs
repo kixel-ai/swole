@@ -172,6 +172,7 @@ pub(super) fn replacement() {
 }
 
 pub(super) fn loopback(rt: &Runtime) {
+	v6_only();
 	use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 	use tokio::net::{TcpListener, TcpStream};
@@ -294,6 +295,31 @@ pub(super) fn loopback(rt: &Runtime) {
 				);
 			}
 		});
+	}
+}
+
+/// An IPv6-only socket takes no IPv4 peer: it neither binds to nor sends to a v4-mapped address.
+fn v6_only() {
+	let v4 = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+	// SAFETY: a fresh socket, closed below, given full-size option and address inputs.
+	unsafe {
+		let fd = libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0);
+		assert!(fd >= 0);
+		let on = 1i32;
+		assert_eq!(
+			libc::setsockopt(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, (&raw const on).cast(), 4),
+			0
+		);
+		let mut addr: libc::sockaddr_in6 = std::mem::zeroed();
+		addr.sin6_family = libc::AF_INET6 as u16;
+		addr.sin6_port = v4.local_addr().unwrap().port().to_be();
+		addr.sin6_addr.s6_addr = std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets();
+		let (name, len) = ((&raw const addr).cast(), size_of_val(&addr) as u32);
+		assert_eq!(libc::bind(fd, name, len), -1);
+		assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINVAL));
+		assert_eq!(libc::sendto(fd, b"x".as_ptr().cast(), 1, 0, name, len), -1);
+		assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ENETUNREACH));
+		assert_eq!(libc::close(fd), 0);
 	}
 }
 

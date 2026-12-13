@@ -95,6 +95,10 @@ fn fixture() {
 			return;
 		}
 		"uring" | "uring-parked" => {
+			if list == "uring-parked" {
+				// std reads RUST_MIN_STACK on its first spawn, which a measured call must not.
+				std::thread::spawn(|| {}).join().unwrap();
+			}
 			request(ZERO_STATS, 0);
 			request(START_INSTRUMENTATION, 0);
 			if list == "uring" {

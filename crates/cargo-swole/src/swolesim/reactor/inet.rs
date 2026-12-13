@@ -82,10 +82,15 @@ pub(super) fn address(d: &Dbt, addr: u64, size: u64) -> SocketAddr {
 		_ => panic!("unsupported socket address family {family} or size {size}"),
 	};
 	assert!(
-		ip == Ipv4Addr::LOCALHOST || ip == Ipv6Addr::LOCALHOST,
+		ip == Ipv4Addr::LOCALHOST || ip == Ipv6Addr::LOCALHOST || mapped(ip),
 		"non-loopback socket address {ip}"
 	);
 	SocketAddr::new(ip, u16::from_be_bytes(load(d, addr + 2)))
+}
+
+/// Whether `ip` is IPv4's loopback address as an IPv6 socket names it.
+fn mapped(ip: IpAddr) -> bool {
+	matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped() == Some(Ipv4Addr::LOCALHOST))
 }
 
 fn sized(d: &mut Dbt, addr: u64, len: u64, bytes: &[u8]) {
@@ -125,6 +130,23 @@ impl Socket {
 			State::Listening { pending, .. } => pending.iter().map(|c| c.stream.tx.clone()).collect(),
 			_ => Vec::new(),
 		}
+	}
+
+	/// The port of `dest`, on this socket's one address. An IPv6-only socket takes no IPv4 peer,
+	/// failing with `unreachable`, and a dual-stack one's IPv4 peers are not emulated.
+	pub(super) fn destination(&self, dest: SocketAddr, unreachable: i64) -> Result<u16, i64> {
+		if mapped(dest.ip()) && self.ip.is_ipv6() {
+			assert_ne!(
+				self.option(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY),
+				0,
+				"unsupported v4-mapped socket address on a dual-stack socket"
+			);
+			return Err(unreachable);
+		}
+		if dest.ip() != self.ip {
+			return Err(-(libc::EAFNOSUPPORT as i64));
+		}
+		Ok(dest.port())
 	}
 
 	pub(super) fn ready(&self) -> u32 {
@@ -369,14 +391,16 @@ pub(super) fn syscall(d: &mut Dbt, file: &File, nr: i64, a: [u64; 6]) -> i64 {
 	};
 	match nr {
 		libc::SYS_bind | libc::SYS_connect => {
-			let addr = address(d, a[1], a[2]);
-			if addr.ip() != socket.ip {
-				return -(libc::EAFNOSUPPORT as i64);
-			}
-			if nr == libc::SYS_bind {
-				socket.bind(d, addr.port()).map_or_else(|e| e, |_| 0)
+			let bind = nr == libc::SYS_bind;
+			let unreachable = if bind { INVALID } else { -(libc::ENETUNREACH as i64) };
+			let port = match socket.destination(address(d, a[1], a[2]), unreachable) {
+				Ok(port) => port,
+				Err(e) => return e,
+			};
+			if bind {
+				socket.bind(d, port).map_or_else(|e| e, |_| 0)
 			} else {
-				socket.connect(d, file, addr.port())
+				socket.connect(d, file, port)
 			}
 		}
 		libc::SYS_listen => {

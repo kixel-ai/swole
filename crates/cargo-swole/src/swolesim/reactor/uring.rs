@@ -42,7 +42,7 @@ const MAX_CQ_ENTRIES: u32 = 2 * MAX_ENTRIES;
 
 // SINGLE_MMAP, NODROP, SUBMIT_STABLE, EXT_ARG and MIN_TIMEOUT: only what the reactor honors,
 // so a guest probing for anything else takes its fallback.
-const FEATURES: u32 = 1 | 2 | 4 | 1 << 8 | 1 << 15;
+const FEATURES: u32 = 1 | 2 | 4 | (1 << 8) | (1 << 15);
 
 const ENTER_GETEVENTS: u32 = 1;
 const ENTER_EXT_ARG: u32 = 1 << 3;
@@ -262,7 +262,7 @@ impl Request {
 				inet::store(d, buffer.addr + 8, &(ret as u32).to_ne_bytes());
 				ring.consume(group);
 				let res = head + (ret as u64).min(room);
-				if !ring.post_more(self.user_data, res as i64, CQE_F_BUFFER | u32::from(buffer.bid) << 16) {
+				if !ring.post_more(self.user_data, res as i64, CQE_F_BUFFER | (u32::from(buffer.bid) << 16)) {
 					return false;
 				}
 			},
@@ -364,7 +364,7 @@ impl Ring {
 	fn post_more(&self, user_data: u64, res: i64, flags: u32) -> bool {
 		self.flush();
 		let more = self.backlog.borrow().is_empty() && self.room();
-		self.post(user_data, res, flags | CQE_F_MORE * u32::from(more));
+		self.post(user_data, res, flags | (CQE_F_MORE * u32::from(more)));
 		more
 	}
 
