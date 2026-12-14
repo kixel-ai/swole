@@ -3000,7 +3000,8 @@ fn sized() -> (Vec<Box<u64>>, Vec<u8>) {
 	// SAFETY: AT_EXECFN (31) points to a NUL-terminated string on the initial stack.
 	let execfn = unsafe { std::ffi::CStr::from_ptr(getauxval(31) as *const std::ffi::c_char) };
 	assert_eq!(execfn.to_bytes(), exe.as_os_str().as_encoded_bytes(), "AT_EXECFN is the shown path");
-	// Reads and runs of the shown path reach the image itself.
+	// Reads and runs of the shown path reach the image itself, and resolving it keeps it.
+	assert_eq!(std::fs::canonicalize(&exe).unwrap(), exe);
 	assert!(std::fs::read(&exe).unwrap().starts_with(b"\x7fELF"));
 	let status = std::process::Command::new(&exe).env("SWOLE_PINNED_CHILD", "1").status().unwrap();
 	assert!(status.success());

@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
 use std::io::{BufWriter, Write};
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
 
 use super::jit::{self, Exit, Jit, Special};
 use super::mem::{self, Mem};
@@ -283,11 +285,19 @@ impl Dbt {
 		}
 	}
 
-	/// The runner's staged executable when `name` is the path SwoleSim shows the guest for it,
-	/// which the guest's reads of that path reach instead.
+	/// Where `name` leads when under the directory SwoleSim shows the guest for the runner's
+	/// staged executable: the same path in the launch's real directory, which the guest's reads
+	/// of it, such as `realpath`'s or the loader's `$ORIGIN` probes, reach instead.
 	pub fn launched(&self, name: &[u8]) -> Option<CString> {
 		let pin = self.launch.pin.as_ref()?;
-		(name == pin.shown.as_bytes()).then(|| CString::new(pin.real.as_str()).expect("a path has no NUL"))
+		let [shown, real] = [&pin.shown, &pin.real].map(|path| Path::new(path).parent().expect("a file's directory"));
+		let rest = Path::new(std::ffi::OsStr::from_bytes(name)).strip_prefix(shown).ok()?;
+		let real = if rest.as_os_str().is_empty() {
+			real.to_owned()
+		} else {
+			real.join(rest)
+		};
+		Some(CString::new(real.into_os_string().into_vec()).expect("a guest path has no NUL"))
 	}
 
 	/// The guest's process id, the same every run.

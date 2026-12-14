@@ -116,11 +116,11 @@ impl Observations {
 			return base;
 		}
 		let joined = base.join(name);
-		// The guest's uses of its shown image reach the real one before they get here.
+		// The guest's reads under its shown image's directory reach the real one before they get here.
 		if let Some(shown) = &self.shown {
 			assert!(
 				!joined.starts_with(shown),
-				"unsupported guest use of {}, SwoleSim's pinned path for its own executable",
+				"unsupported guest use of {}, under SwoleSim's pinned directory for its own executable",
 				joined.display()
 			);
 		}

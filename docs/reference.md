@@ -467,12 +467,13 @@ filesystem or the file is another user's. SwoleSim shows the guest one fixed pat
 and command line, so a benchmark that compares, hashes, or parses its own path counts the same
 on every run whatever its checkout's or target directory's path; `/proc/self/maps`, which glibc
 reads into the heap as a Rust program starts, names each mapped file by its file name alone.
-The guest's reads of that fixed path (`open` to read, `access`, the `stat` and `statfs` calls,
-`readlink`, and `inotify_add_watch`) and its `execve` of it reach the staged executable, and any
-other use of it, such as a write, fails the run. SwoleSim reads the image, but when a
+The guest's reads of a path under that fixed directory (`open` to read, `access`, the `stat` and
+`statfs` calls, `readlink`, and `inotify_add_watch`) and its `execve` of one reach the same path
+in the launch's own directory, so `realpath` of its own path returns the fixed one, and any other
+use, such as a write, fails the run. SwoleSim reads the image, but when a
 benchmark runs its own executable again, the guest's `execve` checks execute permission on
 the staged path. So `sim` fails where `/tmp` is mounted `noexec`.
-`$ORIGIN` names the launch directory under `/tmp`, so a `sim` benchmark finds no library beside
+`$ORIGIN` names that fixed directory, whose lookups reach the launch directory under `/tmp`, so a `sim` benchmark finds no library beside
 its executable through it; Cargo passes its own library directories on `LD_LIBRARY_PATH`
 instead. The loader copies each of those entries to its heap, so each entry under the build's
 own directories, such as Cargo's `deps` and a build script's `OUT_DIR`, reaches it through a
