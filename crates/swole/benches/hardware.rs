@@ -16,11 +16,12 @@ mod read {
 		u64::from(hi) << 32 | u64::from(lo)
 	}
 
-	pub fn rdtscp() -> u64 {
+	/// The counter and `IA32_TSC_AUX`, the CPU identifier, which is not part of the counter.
+	pub fn rdtscp() -> (u64, u64) {
 		let (lo, hi, aux): (u32, u32, u32);
 		// SAFETY: rdtscp only writes edx:eax and ecx.
 		unsafe { asm!("rdtscp", out("eax") lo, out("edx") hi, out("ecx") aux, options(nomem, nostack)) };
-		(u64::from(hi) << 32 | u64::from(lo)) ^ u64::from(aux)
+		(u64::from(hi) << 32 | u64::from(lo), u64::from(aux))
 	}
 
 	/// `rdrand` into a 64-bit register, retried until it reports success through the carry flag.
@@ -129,9 +130,9 @@ mod read {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn drawn(case: u64) -> u64 {
 	read::raise();
-	let (first, second) = (read::rdtsc(), read::rdtscp());
+	let (first, (second, aux)) = (read::rdtsc(), read::rdtscp());
 	assert!(second > first, "the time-stamp counter went back");
-	let n = first ^ second ^ read::rdrand() ^ read::rdrand_word() ^ read::rdseed();
+	let n = first ^ second ^ aux ^ read::rdrand() ^ read::rdrand_word() ^ read::rdseed();
 	(n ^ case) % 1000
 }
 
