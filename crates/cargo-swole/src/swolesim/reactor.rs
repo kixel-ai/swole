@@ -189,9 +189,29 @@ impl Reactor {
 		}));
 	}
 
+	/// Every reactor descriptor this process holds.
+	pub fn fds(&self) -> impl Iterator<Item = i32> + '_ {
+		self.files.keys().chain(self.forked.keys()).copied()
+	}
+
+	/// Marks each reactor descriptor `which` selects close-on-exec, as `close_range` does.
+	pub fn close_on_exec(&mut self, which: impl Fn(i32) -> bool) {
+		let files = self.files.iter_mut().map(|(&fd, desc)| (fd, &mut desc.cloexec));
+		let forked = self.forked.iter_mut().map(|(&fd, forked)| (fd, &mut forked.cloexec));
+		for (_, cloexec) in files.chain(forked).filter(|&(fd, _)| which(fd)) {
+			*cloexec = true;
+		}
+	}
+
 	pub fn check_exec(&self) {
-		let kept = self.files.iter().map(|(&fd, desc)| (fd, desc.cloexec, desc.file.kind.name()));
-		let forked = self.forked.iter().map(|(&fd, forked)| (fd, forked.cloexec, forked.kind));
+		let kept = self
+			.files
+			.iter()
+			.map(|(&fd, desc)| (fd, desc.cloexec, desc.file.kind.name()));
+		let forked = self
+			.forked
+			.iter()
+			.map(|(&fd, forked)| (fd, forked.cloexec, forked.kind));
 		if let Some((fd, _, kind)) = kept.chain(forked).find(|&(_, cloexec, _)| !cloexec) {
 			panic!("unsupported exec inheriting guest reactor {kind} descriptor {fd}");
 		}

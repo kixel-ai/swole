@@ -363,8 +363,9 @@ opcode, setup, enter, SQE or register flag, or a request on a host descriptor, f
 naming it.
 
 These sockets, rings, and their `epoll`, `eventfd`, `socketpair`, and `inotify` files stay with
-the process that opened them. A forked child may close its copy of each descriptor, read or set
-its close-on-exec flag, and exec once every copy is close-on-exec, as a spawn does. Any other use
+the process that opened them. A forked child may close its copy of each descriptor (one by one
+or with `close_range`), read or set its close-on-exec flag, and exec once every copy is
+close-on-exec, as a spawn does. Any other use
 of one in the child, and an exec that would keep one open, fails the run naming it.
 
 Each job's output sits under `target/swole/jobs-*`, beside the report each of its processes'

@@ -193,9 +193,10 @@ fn fixture() {
 	}
 }
 
-/// Spawns processes while holding reactor descriptors, as GLib's wakeup `eventfd` is held when
-/// GStreamer spawns its plugin scanner: a forked child may close them, replace them, mark them
-/// close-on-exec, and exec, and its parent keeps using them. `fork-reactor-use` writes to one in
+/// Spawns processes while holding reactor descriptors, as GStreamer holds its `GstPoll`'s
+/// `socketpair` when it spawns its plugin scanner: a forked child may close them, one by one or
+/// by `close_range`, replace them, mark them close-on-exec, and exec, and its parent keeps using
+/// them. `fork-reactor-use` writes to one in
 /// the child, and `fork-reactor-exec` execs with one open, each of which SwoleSim refuses.
 fn fork_reactor(case: &str) {
 	/// Forks a child that runs `before`, then execs `true`, and waits for it to succeed.
@@ -222,7 +223,12 @@ fn fork_reactor(case: &str) {
 		let kept = libc::eventfd(0, 0);
 		let mut pair = [0; 2];
 		assert_eq!(
-			libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()),
+			libc::socketpair(
+				libc::AF_UNIX,
+				libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+				0,
+				pair.as_mut_ptr()
+			),
 			0
 		);
 		assert!(event >= 0 && poll >= 0 && kept >= 0);
@@ -236,14 +242,22 @@ fn fork_reactor(case: &str) {
 				libc::write(event, [1u64].as_ptr().cast(), 8);
 			}),
 			"fork-reactor-exec" => {}
-			_ => spawn(|| {
-				// What the child does to its copies leaves its parent's alone.
-				libc::close(pair[1]);
-				libc::dup2(2, poll);
-				if libc::fcntl(kept, libc::F_GETFD) == 0 {
-					libc::fcntl(kept, libc::F_SETFD, libc::FD_CLOEXEC);
+			_ => {
+				spawn(|| {
+					// What the child does to its copies leaves its parent's alone.
+					libc::close(pair[1]);
+					libc::dup2(2, poll);
+					if libc::fcntl(kept, libc::F_GETFD) == 0 {
+						libc::fcntl(kept, libc::F_SETFD, libc::FD_CLOEXEC);
+					}
+				});
+				// As GLib's spawn does, closing or marking every descriptor past those it passes.
+				for flags in [0, libc::CLOSE_RANGE_CLOEXEC] {
+					spawn(|| {
+						libc::syscall(libc::SYS_close_range, 3, u32::MAX, flags);
+					});
 				}
-			}),
+			}
 		}
 		assert_eq!(libc::fcntl(kept, libc::F_GETFD), 0);
 		// A Command takes posix_spawn's vfork, once every reactor descriptor is close-on-exec.
