@@ -2,9 +2,9 @@
 //! stack whose pointer does not depend on the length of the arguments or environment.
 
 use std::ffi::CString;
-use std::os::unix::ffi::OsStrExt;
 
 use super::mem::{self, Mem, PAGE};
+use super::process::Pin;
 use super::state::*;
 
 pub struct Loaded {
@@ -139,8 +139,8 @@ pub struct Auxv {
 	pub minsigstksz: u64,
 }
 
-/// Loads `exe`, its interpreter, and the initial stack.
-pub fn load(exe: &str, argv: &[CString], envp: &[CString], aux: Auxv, mem: &mut Mem) -> Loaded {
+/// Loads `exe`, its interpreter, and the initial stack, naming the image as `pin` shows it.
+pub fn load(exe: &str, argv: &[CString], envp: &[CString], aux: Auxv, pin: Option<&Pin>, mem: &mut Mem) -> Loaded {
 	let exe = std::fs::canonicalize(exe)
 		.unwrap_or_else(|e| panic!("cannot find {exe}: {e}"))
 		.to_string_lossy()
@@ -211,7 +211,7 @@ pub fn load(exe: &str, argv: &[CString], envp: &[CString], aux: Auxv, mem: &mut 
 		top
 	};
 	let platform = push_str(b"x86_64");
-	let execfn = push_str(std::path::Path::new(&exe).as_os_str().as_bytes());
+	let execfn = push_str(Pin::show(pin, &exe).as_bytes());
 	let args: Vec<u64> = argv.iter().map(|a| push_str(a.as_bytes())).collect();
 	let env_len = ENV_STRIDE * envp.len() as u64;
 	if env_len != 0 {

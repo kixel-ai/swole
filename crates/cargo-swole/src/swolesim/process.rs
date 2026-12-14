@@ -42,12 +42,34 @@ pub struct Launch {
 	pub ignored: u64,
 	/// The guest's descriptors of pipes it made, which an `execve` keeps unless close-on-exec.
 	pub pipes: BTreeSet<i32>,
+	/// The runner's launch's own path and the one the guest sees, when it staged one.
+	pub pin: Option<Pin>,
+}
+
+/// The fixed path SwoleSim shows a guest for the runner's staged executable, whose own path
+/// differs each run, and that real path, which the guest's own uses of the fixed one reach.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Pin {
+	pub shown: String,
+	/// Canonical, as the loader resolves an image.
+	pub real: String,
+}
+
+impl Pin {
+	/// The path the guest sees for the image the loader resolved at `exe`.
+	pub fn show<'a>(pin: Option<&'a Self>, exe: &'a str) -> &'a str {
+		match pin {
+			Some(pin) if pin.real == exe => &pin.shown,
+			_ => exe,
+		}
+	}
 }
 
 impl Launch {
 	/// The runner's launch of a guest.
 	pub fn new(reports: Option<PathBuf>, aliases: Option<PathBuf>, cpu: String, detail: bool) -> Self {
 		Self {
+			pin: None,
 			reports,
 			aliases,
 			cpu,
@@ -186,6 +208,8 @@ fn image(mut path: PathBuf, mut argv: Vec<CString>) -> Result<(PathBuf, Vec<CStr
 pub fn execve(d: &mut Dbt, s: &mut State, a: [u64; 6]) -> i64 {
 	d.reactor.check_exec();
 	let name = super::dispatch::path_bytes(&d.mem, a[0]);
+	let real = d.launched(name);
+	let name = real.as_ref().map_or(name, |real| real.to_bytes());
 	let path = d.observe.path(libc::AT_FDCWD, name);
 	assert!(d.mode == 0, "its measured call called execve on {}", path.display());
 	let argv = strings(d, a[1]);

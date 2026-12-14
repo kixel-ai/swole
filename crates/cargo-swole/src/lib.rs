@@ -563,7 +563,8 @@ fn relaunch(command: &Command, program: &OsStr) -> Command {
 /// beside it, since the loader copies every entry to its heap, moving the addresses, and so the
 /// simulated cache misses, of what comes after with the target directory's length. Each entry
 /// stays in its place, a link resolving as the directory it stands for, so the loader finds the
-/// same libraries, and `dlopen` too. Removed when dropped.
+/// same libraries, and `dlopen` too. SwoleSim shows the guest [`Launch::shown`] for its own
+/// path, whose digits, unlike the launch's, are the same every run. Removed when dropped.
 pub(crate) struct Launch {
 	dir: PathBuf,
 	path: PathBuf,
@@ -647,7 +648,7 @@ impl Launch {
 	fn link_libraries(&self, paths: &OsStr, owned: &BTreeMap<PathBuf, String>) -> Result<OsString, String> {
 		use std::os::unix::ffi::{OsStrExt, OsStringExt};
 		use std::os::unix::fs::DirBuilderExt;
-		let links = self.dir.join(".lib");
+		let links = self.aliases();
 		let bytes = paths.as_bytes();
 		let entries: Vec<&[u8]> = bytes.split(|byte| matches!(byte, b':' | b';')).collect();
 		let width = entries.len().saturating_sub(1).to_string().len();
@@ -708,6 +709,23 @@ impl Launch {
 			traced: inputs::traced_hash(linked),
 			series: inputs::traced_hash(&normalized),
 		})
+	}
+
+	/// The link or copy the launch runs.
+	pub(crate) fn path(&self) -> &Path {
+		&self.path
+	}
+
+	/// The path SwoleSim shows the guest for [`Self::path`], the same on every run: a directory
+	/// no launch creates, since no process's id is 0, as long as each launch's.
+	pub(crate) fn shown(&self) -> PathBuf {
+		let name = self.path.file_name().expect("a launch names its executable");
+		Path::new("/tmp/swole-0000000000000000").join(name)
+	}
+
+	/// The directory of the launch's library path links.
+	pub(crate) fn aliases(&self) -> PathBuf {
+		self.dir.join(".lib")
 	}
 
 	/// `command`, launched through the link or copy, and the loader's search path through its
@@ -2009,6 +2027,9 @@ mod tests {
 				assert!(!std::fs::symlink_metadata(&launch.path).unwrap().is_symlink());
 				assert_eq!(std::fs::read(&launch.path).unwrap(), std::fs::read(&exe).unwrap());
 				assert_eq!(launch.path.file_name().unwrap(), "bench");
+				// SwoleSim shows the guest one path as long as every launch's, which no launch is at.
+				assert_eq!(launch.shown(), Path::new("/tmp/swole-0000000000000000/bench"));
+				assert_eq!(launch.shown().as_os_str().len(), launch.path.as_os_str().len());
 				let out = launch.command(&command).output().unwrap();
 				assert_eq!(out.stdout, launch.path.as_os_str().as_encoded_bytes());
 				paths.push(launch.path.clone());

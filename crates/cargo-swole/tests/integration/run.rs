@@ -2982,7 +2982,9 @@ fn allowed() -> Vec<usize> {
 /// `sim` pins each count to one CPU, so a benchmark that sizes its work and its setup's heap by
 /// the CPUs it may use, and reads its cgroup membership, the kernel's CPU files, and, inside its
 /// measured call, the overcommit policy glibc's allocator reads, the memory it may size a pool
-/// by, and its own command line, counts the same whatever CPUs the run itself may use.
+/// by, and its own command line, counts the same whatever CPUs the run itself may use. So does one
+/// that branches on its own path's bytes, which sim shows the same on every run, though each runs
+/// from a launch directory of its own.
 #[test]
 fn counts_a_benchmark_sized_by_its_cpus_the_same_on_any_of_them() {
 	let dir = scratch("one-cpu");
@@ -2990,7 +2992,19 @@ fn counts_a_benchmark_sized_by_its_cpus_the_same_on_any_of_them() {
 	std::fs::write(
 		dir.join("a/benches/x.rs"),
 		r#"
-fn sized() -> Vec<Box<u64>> {
+fn sized() -> (Vec<Box<u64>>, Vec<u8>) {
+	let exe = std::env::current_exe().unwrap();
+	assert_eq!(exe.parent().unwrap(), std::path::Path::new("/tmp/swole-0000000000000000"));
+	assert_eq!(std::env::args_os().next().unwrap(), exe.as_os_str(), "argv[0] is the shown path");
+	unsafe extern "C" { fn getauxval(kind: u64) -> u64; }
+	// SAFETY: AT_EXECFN (31) points to a NUL-terminated string on the initial stack.
+	let execfn = unsafe { std::ffi::CStr::from_ptr(getauxval(31) as *const std::ffi::c_char) };
+	assert_eq!(execfn.to_bytes(), exe.as_os_str().as_encoded_bytes(), "AT_EXECFN is the shown path");
+	// Reads and runs of the shown path reach the image itself, and resolving it keeps it.
+	assert_eq!(std::fs::canonicalize(&exe).unwrap(), exe);
+	assert!(std::fs::read(&exe).unwrap().starts_with(b"\x7fELF"));
+	let status = std::process::Command::new(&exe).env("SWOLE_PINNED_CHILD", "1").status().unwrap();
+	assert!(status.success());
 	let cpus = std::thread::available_parallelism().unwrap().get();
 	assert_eq!(cpus, 1, "sim counts on one CPU");
 	let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
@@ -3002,14 +3016,16 @@ fn sized() -> Vec<Box<u64>> {
 	let stat = std::fs::read_to_string("/proc/stat").unwrap();
 	let named: Vec<_> = stat.lines().filter(|line| line.starts_with("cpu")).collect();
 	assert_eq!(named, ["cpu  0 0 0 0 0 0 0 0 0 0", "cpu0 0 0 0 0 0 0 0 0 0 0"]);
-	(0..64 * cpus as u64).map(Box::new).collect()
+	((0..64 * cpus as u64).map(Box::new).collect(), exe.into_os_string().into_encoded_bytes())
 }
 
 /// Folds its boxes' addresses, which move with whatever the setup allocated before them, and the
 /// overcommit policy, memory size, and command line, which a measured call may read since sim
 /// serves them.
 #[swole::bench(setup = sized)]
-fn sized_by_cpus(boxes: &Vec<Box<u64>>) -> u64 {
+fn sized_by_cpus((boxes, exe): &(Vec<Box<u64>>, Vec<u8>)) -> u64 {
+	// Work that moves with the path's digits.
+	let digits: u64 = exe.iter().filter(|&&b| b == b'0').map(|&b| (0..u64::from(b)).map(std::hint::black_box).sum::<u64>()).sum();
 	let overcommit = std::fs::read_to_string("/proc/sys/vm/overcommit_memory").unwrap();
 	assert_eq!(overcommit, "0\n", "sim serves Linux's default overcommit policy");
 	let filesystems = std::fs::read_to_string("/proc/filesystems").unwrap();
@@ -3025,10 +3041,14 @@ fn sized_by_cpus(boxes: &Vec<Box<u64>>) -> u64 {
 	for own in ["self".to_owned(), "thread-self".to_owned(), std::process::id().to_string()] {
 		assert_eq!(std::fs::read(format!("/proc/{own}/cmdline")).unwrap(), args, "sim serves {own}'s argv");
 	}
-	boxes.iter().fold(kib("MemTotal"), |sum, value| sum.wrapping_mul(31) ^ (&raw const **value as u64 >> 4) ^ **value)
+	boxes.iter().fold(kib("MemTotal") ^ digits, |sum, value| sum.wrapping_mul(31) ^ (&raw const **value as u64 >> 4) ^ **value)
 }
 
 fn main() {
+	// The setup's run of its own executable.
+	if std::env::var_os("SWOLE_PINNED_CHILD").is_some() {
+		return;
+	}
 	swole::main();
 }
 "#,
