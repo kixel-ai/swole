@@ -468,12 +468,18 @@ each value takes, they enter the hash of [what a benchmark reads](#what-a-benchm
 
 A `sim` job's executable also launches through a hardlink at
 `/tmp/swole-<16 hex digits>/<its file name>`, or a copy where `/tmp` is on another
-filesystem or the file is another user's, so its `argv[0]`, `/proc/self/exe`, and
-`/proc/self/maps`, which glibc reads into the heap as a Rust program starts, are as long
-whatever its checkout's or target directory's path. SwoleSim reads the image, but when a
+filesystem or the file is another user's. SwoleSim shows the guest one fixed path for it,
+`/tmp/swole-0000000000000000/<its file name>`, as its `argv[0]`, `AT_EXECFN`, `/proc/self/exe`,
+and command line, so a benchmark that compares, hashes, or parses its own path counts the same
+on every run whatever its checkout's or target directory's path; `/proc/self/maps`, which glibc
+reads into the heap as a Rust program starts, names each mapped file by its file name alone.
+The guest's reads of a path under that fixed directory (`open` to read, `access`, the `stat` and
+`statfs` calls, `readlink`, and `inotify_add_watch`) and its `execve` of one reach the same path
+in the launch's own directory, so `realpath` of its own path returns the fixed one, and any other
+use, such as a write, fails the run. SwoleSim reads the image, but when a
 benchmark runs its own executable again, the guest's `execve` checks execute permission on
 the staged path. So `sim` fails where `/tmp` is mounted `noexec`.
-`$ORIGIN` names the launch directory under `/tmp`, so a `sim` benchmark finds no library beside
+`$ORIGIN` names that fixed directory, whose lookups reach the launch directory under `/tmp`, so a `sim` benchmark finds no library beside
 its executable through it; Cargo passes its own library directories on `LD_LIBRARY_PATH`
 instead. The loader copies each of those entries to its heap, so each entry under the build's
 own directories, such as Cargo's `deps` and a build script's `OUT_DIR`, reaches it through a
@@ -500,8 +506,8 @@ The `sysinfo` system call, which glibc's `sysconf(_SC_PHYS_PAGES)` makes, stays 
 `/proc/filesystems` lists a fixed set of filesystems from a stock x86-64 Linux kernel.
 A process's own command line, at `/proc/self/cmdline`, `/proc/thread-self/cmdline`, or
 `/proc/<its pid>/cmdline`, reads the `argv` it was launched or `execve`d with, the bytes its stack
-already holds. The runner's own launch's first is `/tmp/swole-<16 hex digits>/<name>`, as long on
-every run though its digits differ, and an `execve`d image's is what its caller passed; any other process's `/proc/<pid>` stays the host's, and reading it
+already holds. The runner's own launch's first is `/tmp/swole-0000000000000000/<name>` on every run, and an
+`execve`d image's is what its caller passed; any other process's `/proc/<pid>` stays the host's, and reading it
 fails the run.
 The synthesized files, including the `cgroup` files, may be opened and read inside a measured call too,
 though a stat or access check by path still reaches the host; and

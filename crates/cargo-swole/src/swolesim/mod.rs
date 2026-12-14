@@ -313,14 +313,21 @@ struct Dump {
 	detail: Vec<(Name, Vec<Instr>)>,
 }
 
-fn launch(command: &Command, reports: Option<&Path>, cpu: &str, detail: bool) -> Result<(Command, Request), String> {
+/// The worker's command and the launch it reads: the runner's own `staged` launch with the
+/// directory its images report to, or none when only listing.
+fn launch(
+	command: &Command,
+	staged: Option<(&Path, &crate::Launch)>,
+	cpu: &str,
+	detail: bool,
+) -> Result<(Command, Request), String> {
 	let mut worker = Command::new(crate::perf::helper()?);
 	worker.arg(WORKER).env_clear().stdin(Stdio::piped());
 	if let Some(cwd) = command.get_current_dir() {
 		worker.current_dir(cwd);
 	}
 	let program = command.get_program();
-	let args = std::iter::once(program)
+	let mut args: Vec<Vec<u8>> = std::iter::once(program)
 		.chain(command.get_args())
 		.map(|arg| arg.as_bytes().to_vec())
 		.collect();
@@ -328,29 +335,51 @@ fn launch(command: &Command, reports: Option<&Path>, cpu: &str, detail: bool) ->
 		.iter()
 		.map(|(key, value)| [key.as_bytes(), b"=", value.as_bytes()].concat())
 		.collect();
-	// The launch's temporary library path aliases, beside the staged executable.
-	let aliases = reports
-		.and_then(|_| Path::new(program).parent())
-		.map(|dir| dir.join(".lib"));
+	let mut launch = process::Launch::new(
+		staged.map(|(reports, _)| reports.to_owned()),
+		staged.map(|(_, staged)| staged.aliases()),
+		cpu.to_owned(),
+		detail,
+	);
+	if let Some((_, staged)) = staged {
+		let real = staged
+			.path()
+			.canonicalize()
+			.map_err(|e| format!("cannot resolve {}: {e}", staged.path().display()))?;
+		let utf8 = |path: PathBuf| {
+			path.into_os_string().into_string().map_err(|path| {
+				format!(
+					"SwoleSim requires a UTF-8 guest executable path, not {}",
+					path.display()
+				)
+			})
+		};
+		let shown = utf8(staged.shown())?;
+		args[0] = shown.clone().into_bytes();
+		launch.pin = Some(process::Pin {
+			shown,
+			real: utf8(real)?,
+		});
+	}
 	Ok((
 		worker,
 		Request {
 			program: program.as_bytes().to_vec(),
 			args,
 			env,
-			launch: process::Launch::new(reports.map(Path::to_owned), aliases, cpu.to_owned(), detail),
+			launch,
 		},
 	))
 }
 
 fn run(
 	command: &Command,
-	result: Option<&Path>,
+	staged: Option<(&Path, &crate::Launch)>,
 	cpu: usize,
 	policy: &str,
 	detail: bool,
 ) -> Result<std::process::Output, String> {
-	let (mut worker, request) = launch(command, result, policy, detail)?;
+	let (mut worker, request) = launch(command, staged, policy, detail)?;
 	crate::perf::pin_command(&mut worker, &[cpu]);
 	let mut child = worker
 		.stdout(Stdio::piped())
@@ -449,7 +478,6 @@ pub(crate) fn worker() -> Result<(), String> {
 	};
 	launch.ignored |= signal::host_ignored();
 	let exec = launch.image > 0;
-	let aliases = launch.aliases.clone();
 	let sigmask = launch.sigmask;
 	let ignored = launch.ignored;
 	let mut d = Dbt::new(cpuid, launch, code.as_ptr() as u64);
@@ -457,14 +485,14 @@ pub(crate) fn worker() -> Result<(), String> {
 		d.sim.detail = Some(Default::default());
 	}
 	signal::ignore(&mut d, ignored);
-	let loaded = loader::load(&program, &argv, &envp, aux, &mut d.mem);
-	d.observe = observe::Observations::new(&envp, &loaded, aliases);
+	let loaded = loader::load(&program, &argv, &envp, aux, d.launch.pin.as_ref(), &mut d.mem);
+	d.observe = observe::Observations::new(&envp, &loaded, &d.launch);
 	if exec {
 		// The runner's own launch is the build's; an image a guest exec'd is the host's.
 		let exe = Path::new(&loaded.exe);
 		d.observe.library(exe, exe);
 	}
-	d.exe = loaded.exe;
+	d.exe = process::Pin::show(d.launch.pin.as_ref(), &loaded.exe).to_owned();
 	d.cmdline = argv.iter().flat_map(|arg| arg.as_bytes_with_nul()).copied().collect();
 	d.dynamic = loaded.interpreter_path.is_some();
 	if let Some(path) = loaded.interpreter_path {
@@ -567,7 +595,7 @@ pub(crate) fn measure(
 	command.env(crate::ONE_CPU, "1");
 	let launch = crate::Launch::new(&command, &job.owned)?;
 	let command = launch.command(&command);
-	let output = run(&command, Some(&results), cpu, policy, detail).map_err(|e| format!("{label}: {e}"))?;
+	let output = run(&command, Some((&results, &launch)), cpu, policy, detail).map_err(|e| format!("{label}: {e}"))?;
 	std::fs::write(dir.join("stdout"), &output.stdout).map_err(|e| e.to_string())?;
 	std::fs::write(dir.join("stderr"), &output.stderr).map_err(|e| e.to_string())?;
 	if !output.status.success() {

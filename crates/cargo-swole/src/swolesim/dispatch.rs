@@ -3,9 +3,12 @@
 //! and deliver the guest's signals before it resumes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::CString;
 use std::io::{BufWriter, Write};
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
 
 use super::jit::{self, Exit, Jit, Special};
 use super::mem::{self, Mem};
@@ -280,6 +283,21 @@ impl Dbt {
 			stats: Stats::default(),
 			started: std::time::Instant::now(),
 		}
+	}
+
+	/// Where `name` leads when under the directory SwoleSim shows the guest for the runner's
+	/// staged executable: the same path in the launch's real directory, which the guest's reads
+	/// of it, such as `realpath`'s or the loader's `$ORIGIN` probes, reach instead.
+	pub fn launched(&self, name: &[u8]) -> Option<CString> {
+		let pin = self.launch.pin.as_ref()?;
+		let [shown, real] = [&pin.shown, &pin.real].map(|path| Path::new(path).parent().expect("a file's directory"));
+		let rest = Path::new(std::ffi::OsStr::from_bytes(name)).strip_prefix(shown).ok()?;
+		let real = if rest.as_os_str().is_empty() {
+			real.to_owned()
+		} else {
+			real.join(rest)
+		};
+		Some(CString::new(real.into_os_string().into_vec()).expect("a guest path has no NUL"))
 	}
 
 	/// The guest's process id, the same every run.
@@ -1125,6 +1143,15 @@ fn raw(nr: u64, a: [u64; 6]) -> i64 {
 	if r == -1 { errno() } else { r }
 }
 
+/// `a` with its path argument `at` pointing to `real`, the staged executable a guest's path to its
+/// own image reaches, when it names it.
+fn reaching(mut a: [u64; 6], at: usize, real: Option<&CString>) -> [u64; 6] {
+	if let Some(real) = real {
+		a[at] = real.as_ptr() as u64;
+	}
+	a
+}
+
 pub fn path_bytes(mem: &Mem, p: u64) -> &[u8] {
 	if p == 0 {
 		return b"";
@@ -1153,6 +1180,8 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		libc::SYS_inotify_add_watch => {
 			let mask = a[2] as u32;
 			let name = path_bytes(&d.mem, a[1]);
+			let real = d.launched(name);
+			let name = real.as_ref().map_or(name, |real| real.to_bytes());
 			let path = d.observe.path(libc::AT_FDCWD, name);
 			assert!(
 				d.mode == 0,
@@ -1416,6 +1445,9 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				(a[0] as i32, a[1], a[2], a[3], "readlinkat")
 			};
 			let name = path_bytes(&d.mem, ptr);
+			let real = d.launched(name);
+			let a = reaching(a, usize::from(nr as i64 == libc::SYS_readlinkat), real.as_ref());
+			let name = real.as_ref().map_or(name, |real| real.to_bytes());
 			if name == b"/proc/self/exe" {
 				assert!(d.mode == 0, "its measured call called {call} on /proc/self/exe");
 				if len == 0 {
@@ -1502,6 +1534,9 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				}
 				return Outcome::Return(ret);
 			}
+			let real = d.launched(name);
+			let a = reaching(a, usize::from(nr as i64 == libc::SYS_openat), real.as_ref());
+			let name = real.as_ref().map_or(name, |real| real.to_bytes());
 			if name == b"/proc/self/maps" {
 				assert!(d.mode == 0, "its measured call read /proc/self/maps");
 				let maps = d.mem.proc_maps();
@@ -1545,6 +1580,10 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				assert!(d.mode == 0 || file.pinned, "its measured call statted {}", file.path);
 				return Outcome::Return(virtual_stat(file, output, call == "statx"));
 			}
+			let real = d.launched(name);
+			let at = usize::from(matches!(nr as i64, libc::SYS_newfstatat | libc::SYS_statx));
+			let a = reaching(a, at, real.as_ref());
+			let name = real.as_ref().map_or(name, |real| real.to_bytes());
 			let path = d.observe.path(dir, name);
 			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
 			let ret = raw(nr, a);
@@ -1560,8 +1599,12 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			ret
 		}
 		libc::SYS_statfs | libc::SYS_fstatfs => {
+			let real = (nr as i64 == libc::SYS_statfs)
+				.then(|| d.launched(path_bytes(&d.mem, a[0])))
+				.flatten();
 			let (path, call) = if nr as i64 == libc::SYS_statfs {
-				(d.observe.path(libc::AT_FDCWD, path_bytes(&d.mem, a[0])), "statfs")
+				let name = real.as_ref().map_or(path_bytes(&d.mem, a[0]), |real| real.to_bytes());
+				(d.observe.path(libc::AT_FDCWD, name), "statfs")
 			} else {
 				let fd = a[0] as i32;
 				assert!(
@@ -1572,7 +1615,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			};
 			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
 			d.output(a[1], std::mem::size_of::<libc::statfs>() as u64);
-			let ret = raw(nr, a);
+			let ret = raw(nr, reaching(a, 0, real.as_ref()));
 			d.observe.file(call, ret, 0, &path, Detail::None);
 			if ret == 0 {
 				d.observe.statfs_value(next, &path, a[1]);
@@ -1595,7 +1638,11 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 					"faccessat",
 				)
 			};
-			let path = d.observe.path(dir, path_bytes(&d.mem, ptr));
+			let name = path_bytes(&d.mem, ptr);
+			let real = d.launched(name);
+			let a = reaching(a, usize::from(nr as i64 != libc::SYS_access), real.as_ref());
+			let name = real.as_ref().map_or(name, |real| real.to_bytes());
+			let path = d.observe.path(dir, name);
 			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
 			let ret = raw(nr, a);
 			d.observe.file(call, ret, flags, &path, Detail::Mode(mode));
