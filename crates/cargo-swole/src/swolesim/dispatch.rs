@@ -2,7 +2,7 @@
 //! [`State`], to translate and link, run a pinned instruction, a syscall, or a client request,
 //! and deliver the guest's signals before it resumes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::CString;
 use std::io::{BufWriter, Write};
 use std::os::unix::ffi::OsStrExt as _;
@@ -1724,6 +1724,35 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		libc::SYS_close => {
 			let ret = raw(nr, a);
 			d.forget(a[0] as i32);
+			ret
+		}
+		// GLib closes, or marks close-on-exec, every descriptor but the ones it passes before a
+		// spawn's exec. SwoleSim holds none of its own past setup, so the guest's are all it hits.
+		libc::SYS_close_range => {
+			let (first, last, flags) = (a[0] as u32, a[1] as u32, a[2] as u32);
+			assert!(
+				flags & !libc::CLOSE_RANGE_CLOEXEC == 0,
+				"unsupported close_range flags {flags:#x}"
+			);
+			let ret = raw(nr, a);
+			let within = |fd: i32| u32::try_from(fd).is_ok_and(|fd| (first..=last).contains(&fd));
+			if ret == 0 && flags == 0 {
+				let closed: BTreeSet<i32> = d
+					.reactor
+					.fds()
+					.chain(d.file_fds.iter().copied())
+					.chain(d.written_fds.iter().copied())
+					.chain(d.socket_fds.iter().copied())
+					.chain(d.virtual_fds.keys().copied())
+					.chain(d.launch.pipes.iter().copied())
+					.filter(|&fd| within(fd))
+					.collect();
+				for fd in closed {
+					d.forget(fd);
+				}
+			} else if ret == 0 {
+				d.reactor.close_on_exec(within);
+			}
 			ret
 		}
 		libc::SYS_pipe | libc::SYS_pipe2 => {

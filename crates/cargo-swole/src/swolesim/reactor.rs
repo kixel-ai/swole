@@ -31,7 +31,17 @@ const CAPACITY: usize = 1 << 16;
 #[derive(Default)]
 pub struct Reactor {
 	files: BTreeMap<i32, Descriptor>,
+	/// The descriptors a fork left this child process, whose files stayed with its parent.
+	forked: BTreeMap<i32, Forked>,
 	driving: Drive,
+}
+
+/// A reactor descriptor a forked child holds, closed to it: its file's state stays in its
+/// parent, which the child could neither see nor change through it. The child may only close
+/// or replace it, or set whether an exec closes it, as a spawn does before its exec.
+struct Forked {
+	cloexec: bool,
+	kind: &'static str,
 }
 
 /// Whether io_uring requests are being retried, so a change they cause retries again
@@ -114,6 +124,19 @@ struct Watch {
 	armed: bool,
 }
 
+impl Kind {
+	fn name(&self) -> &'static str {
+		match self {
+			Kind::Poll(_) => "epoll",
+			Kind::Event { .. } => "eventfd",
+			Kind::Stream(_) => "socketpair",
+			Kind::Inet(_) => "socket",
+			Kind::Uring(_) => "io_uring",
+			Kind::Inotify(_) => "inotify",
+		}
+	}
+}
+
 impl File {
 	fn stream(&self) -> Option<Stream> {
 		match &self.kind {
@@ -139,21 +162,59 @@ impl File {
 
 impl Reactor {
 	pub fn owns(&self, fd: i32) -> bool {
-		self.files.contains_key(&fd)
+		self.files.contains_key(&fd) || self.forked.contains_key(&fd)
 	}
 
-	pub fn check_fork(&self) {
-		assert!(
-			self.files.is_empty(),
-			"unsupported fork sharing guest reactor descriptors"
-		);
+	/// The descriptor `fd`, which fails the run if a fork left it closed to this process.
+	fn get(&self, fd: i32) -> Option<&Descriptor> {
+		if let Some(forked) = self.forked.get(&fd) {
+			panic!(
+				"unsupported use of {} descriptor {fd} in a forked child, which shares it with its parent",
+				forked.kind
+			);
+		}
+		self.files.get(&fd)
+	}
+
+	/// In a forked child: closes every reactor descriptor to it, leaving each only to close or
+	/// to pass to an exec that closes it.
+	pub fn forked(&mut self) {
+		let files = std::mem::take(&mut self.files);
+		self.forked.extend(files.into_iter().map(|(fd, desc)| {
+			let forked = Forked {
+				cloexec: desc.cloexec,
+				kind: desc.file.kind.name(),
+			};
+			(fd, forked)
+		}));
+	}
+
+	/// Every reactor descriptor this process holds.
+	pub fn fds(&self) -> impl Iterator<Item = i32> + '_ {
+		self.files.keys().chain(self.forked.keys()).copied()
+	}
+
+	/// Marks each reactor descriptor `which` selects close-on-exec, as `close_range` does.
+	pub fn close_on_exec(&mut self, which: impl Fn(i32) -> bool) {
+		let files = self.files.iter_mut().map(|(&fd, desc)| (fd, &mut desc.cloexec));
+		let forked = self.forked.iter_mut().map(|(&fd, forked)| (fd, &mut forked.cloexec));
+		for (_, cloexec) in files.chain(forked).filter(|&(fd, _)| which(fd)) {
+			*cloexec = true;
+		}
 	}
 
 	pub fn check_exec(&self) {
-		assert!(
-			self.files.values().all(|fd| fd.cloexec),
-			"unsupported exec inheriting guest reactor descriptors"
-		);
+		let kept = self
+			.files
+			.iter()
+			.map(|(&fd, desc)| (fd, desc.cloexec, desc.file.kind.name()));
+		let forked = self
+			.forked
+			.iter()
+			.map(|(&fd, forked)| (fd, forked.cloexec, forked.kind));
+		if let Some((fd, _, kind)) = kept.chain(forked).find(|&(_, cloexec, _)| !cloexec) {
+			panic!("unsupported exec inheriting guest reactor {kind} descriptor {fd}");
+		}
 	}
 
 	fn insert(&mut self, number: i32, flags: i32, file: Rc<File>) -> i32 {
@@ -180,14 +241,14 @@ impl Reactor {
 	}
 
 	pub fn duplicate(&mut self, old: i32, new: i32, flags: i32) {
-		if let Some(desc) = self.files.get(&old) {
+		if let Some(desc) = self.get(old) {
 			self.insert(new, flags, desc.file.clone());
 		}
 	}
 
 	fn control(&self, [ep, op, fd, ptr, ..]: [u64; 6], d: &Dbt) -> i64 {
 		let fd = fd as i32;
-		let Some(target) = self.files.get(&fd) else {
+		let Some(target) = self.get(fd) else {
 			panic!("epoll_ctl on host descriptor {fd}")
 		};
 		let Kind::Poll(watches) = &self.files[&(ep as i32)].file.kind else {
@@ -288,7 +349,7 @@ pub fn create(d: &mut Dbt, nr: i64, a: [u64; 6]) -> i64 {
 }
 
 fn inotify(d: &Dbt, fd: i32) -> Option<Rc<File>> {
-	let file = &d.reactor.files.get(&fd)?.file;
+	let file = &d.reactor.get(fd)?.file;
 	matches!(file.kind, Kind::Inotify(_)).then(|| file.clone())
 }
 
@@ -375,6 +436,7 @@ fn fcntl(reactor: &mut Reactor, fd: i32, op: i32, arg: i32) -> i64 {
 }
 
 pub fn forget(d: &mut Dbt, fd: i32) {
+	d.reactor.forked.remove(&fd);
 	if let Some(desc) = d.reactor.files.remove(&fd) {
 		release(d, desc.file);
 	}
@@ -913,7 +975,19 @@ impl Wait {
 
 pub fn syscall(d: &mut Dbt, s: &mut State, nr: i64, a: [u64; 6], next: u64) -> Outcome {
 	let fd = a[0] as i32;
-	let file = d.reactor.files[&fd].file.clone();
+	if nr == libc::SYS_fcntl
+		&& let Some(forked) = d.reactor.forked.get_mut(&fd)
+	{
+		match a[1] as i32 {
+			libc::F_GETFD => return Outcome::Return(i64::from(forked.cloexec)),
+			libc::F_SETFD => {
+				forked.cloexec = a[2] as i32 & libc::FD_CLOEXEC != 0;
+				return Outcome::Return(0);
+			}
+			_ => {}
+		}
+	}
+	let file = d.reactor.get(fd).expect("a reactor descriptor").file.clone();
 	let op = match nr {
 		libc::SYS_fcntl => return Outcome::Return(fcntl(&mut d.reactor, fd, a[1] as i32, a[2] as i32)),
 		libc::SYS_ioctl if a[1] == libc::FIONBIO => {

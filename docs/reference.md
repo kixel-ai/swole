@@ -360,7 +360,13 @@ with a signal mask and a relative or absolute timeout on the guest clock; and co
 a full queue, held until the guest makes room. It reports only the features it honors:
 SINGLE_MMAP, NODROP, SUBMIT_STABLE, EXT_ARG and MIN_TIMEOUT, without a minimum wait. Any other
 opcode, setup, enter, SQE or register flag, or a request on a host descriptor, fails the run
-naming it, as does a fork while a ring is open.
+naming it.
+
+These sockets, rings, and their `epoll`, `eventfd`, `socketpair`, and `inotify` files stay with
+the process that opened them. A forked child may close its copy of each descriptor (one by one
+or with `close_range`), read or set its close-on-exec flag, and exec once every copy is
+close-on-exec, as a spawn does. Any other use
+of one in the child, and an exec that would keep one open, fails the run naming it.
 
 Each job's output sits under `target/swole/jobs-*`, beside the report each of its processes'
 images writes. Each
