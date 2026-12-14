@@ -467,7 +467,7 @@ impl Ring {
 					0,
 					"unsupported io_uring send or receive flags {ioprio:#x}"
 				);
-				let Some(desc) = d.reactor.files.get(&fd) else {
+				let Some(desc) = d.reactor.get(fd) else {
 					panic!("io_uring request on host descriptor {fd}")
 				};
 				let file = desc.file.clone();
@@ -565,7 +565,7 @@ impl Ring {
 impl Reactor {
 	/// The backing offset of a guest ring mapping, or None for any other descriptor.
 	pub fn region(&self, fd: i32, offset: u64, len: u64) -> Option<Result<u64, i64>> {
-		let Kind::Uring(ring) = &self.files.get(&fd)?.file.kind else {
+		let Kind::Uring(ring) = &self.get(fd)?.file.kind else {
 			return None;
 		};
 		let memory = &ring.memory;
@@ -743,7 +743,7 @@ fn setup(d: &mut Dbt, entries: u32, params: u64) -> i64 {
 
 /// The ring `fd` names, or Linux's error for another reactor descriptor.
 fn ring(d: &Dbt, fd: i32, call: &str) -> Result<Rc<File>, i64> {
-	let Some(desc) = d.reactor.files.get(&fd) else {
+	let Some(desc) = d.reactor.get(fd) else {
 		panic!("{call} on host descriptor {fd}")
 	};
 	match desc.file.kind {

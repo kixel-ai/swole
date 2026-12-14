@@ -113,6 +113,7 @@ fn fixture() {
 			return;
 		}
 		case if case.starts_with("uring-") => return uring::refuse(case),
+		case if case.starts_with("fork-reactor") => return fork_reactor(case),
 		_ => {}
 	}
 	for bench in list.split(',').filter(|bench| !bench.is_empty()) {
@@ -189,6 +190,76 @@ fn fixture() {
 		request(STOP_INSTRUMENTATION, 0);
 		let name = std::ffi::CString::new(name).expect("no NUL");
 		request(DUMP_STATS_AT, name.as_ptr() as u64);
+	}
+}
+
+/// Spawns processes while holding reactor descriptors, as GLib's wakeup `eventfd` is held when
+/// GStreamer spawns its plugin scanner: a forked child may close them, replace them, mark them
+/// close-on-exec, and exec, and its parent keeps using them. `fork-reactor-use` writes to one in
+/// the child, and `fork-reactor-exec` execs with one open, each of which SwoleSim refuses.
+fn fork_reactor(case: &str) {
+	/// Forks a child that runs `before`, then execs `true`, and waits for it to succeed.
+	///
+	/// SAFETY: `before` makes only system calls on descriptors it names.
+	unsafe fn spawn(before: impl FnOnce()) {
+		// SAFETY: the child makes only system calls until it execs or exits.
+		unsafe {
+			let pid = libc::fork();
+			if pid == 0 {
+				before();
+				libc::execvp(c"true".as_ptr(), [c"true".as_ptr(), std::ptr::null()].as_ptr());
+				libc::_exit(127);
+			}
+			let mut status = 0;
+			assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+			assert_eq!(status, 0, "the child failed");
+		}
+	}
+	// SAFETY: fresh descriptors this function owns, and buffers as large as each call says.
+	unsafe {
+		let event = libc::eventfd(0, libc::EFD_CLOEXEC);
+		let poll = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+		let kept = libc::eventfd(0, 0);
+		let mut pair = [0; 2];
+		assert_eq!(
+			libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()),
+			0
+		);
+		assert!(event >= 0 && poll >= 0 && kept >= 0);
+		let mut watch = libc::epoll_event {
+			events: libc::EPOLLIN as u32,
+			u64: 7,
+		};
+		assert_eq!(libc::epoll_ctl(poll, libc::EPOLL_CTL_ADD, event, &mut watch), 0);
+		match case {
+			"fork-reactor-use" => spawn(|| {
+				libc::write(event, [1u64].as_ptr().cast(), 8);
+			}),
+			"fork-reactor-exec" => {}
+			_ => spawn(|| {
+				// What the child does to its copies leaves its parent's alone.
+				libc::close(pair[1]);
+				libc::dup2(2, poll);
+				if libc::fcntl(kept, libc::F_GETFD) == 0 {
+					libc::fcntl(kept, libc::F_SETFD, libc::FD_CLOEXEC);
+				}
+			}),
+		}
+		assert_eq!(libc::fcntl(kept, libc::F_GETFD), 0);
+		// A Command takes posix_spawn's vfork, once every reactor descriptor is close-on-exec.
+		if case != "fork-reactor-exec" {
+			libc::fcntl(kept, libc::F_SETFD, libc::FD_CLOEXEC);
+		}
+		assert!(Command::new("true").status().unwrap().success());
+		assert_eq!(libc::write(event, [1u64].as_ptr().cast(), 8), 8);
+		assert_eq!(libc::epoll_wait(poll, &mut watch, 1, 0), 1);
+		assert_eq!({ watch.u64 }, 7);
+		assert_eq!(libc::write(pair[0], b"x".as_ptr().cast(), 1), 1);
+		let mut byte = 0u8;
+		assert_eq!(libc::read(pair[1], (&raw mut byte).cast(), 1), 1);
+		for fd in [event, poll, kept, pair[0], pair[1]] {
+			assert_eq!(libc::close(fd), 0);
+		}
 	}
 }
 
@@ -3922,6 +3993,41 @@ fn swolesim_follows_posix_spawn() {
 		.output()
 		.unwrap();
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A guest spawns processes while it holds reactor descriptors, which each child may close, mark
+/// close-on-exec, and exec past, as its parent keeps using them.
+#[test]
+fn swolesim_forks_beside_reactor_descriptors() {
+	let dir = scratch("swolesim-fork-reactor");
+	let program = format!("{} && {}", program("fork-reactor", ""), program("done=1", ""));
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["sim", "--program", &program])
+		.current_dir(&dir)
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A forked child's use of a reactor descriptor it shares with its parent, or an exec that would
+/// keep one open, fails the run, naming it.
+#[test]
+fn swolesim_refuses_a_forked_child_using_reactor_descriptors() {
+	let dir = scratch("swolesim-fork-reactor-refusals");
+	for (case, expected) in [
+		(
+			"fork-reactor-use",
+			"unsupported use of eventfd descriptor 3 in a forked child",
+		),
+		(
+			"fork-reactor-exec",
+			"unsupported exec inheriting guest reactor eventfd descriptor 5",
+		),
+	] {
+		let out = bench(&dir, case, "", &[]);
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success() && err.contains(expected), "{case}: {err}");
+	}
 }
 
 mod reactor;
