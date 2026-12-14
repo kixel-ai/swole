@@ -32,6 +32,9 @@ pub struct Observations {
 	pub libc: Option<String>,
 	pub enumerated: bool,
 	aliases: Option<PathBuf>,
+	/// The directory of the path SwoleSim shows the guest for the runner's staged executable,
+	/// which exists nowhere.
+	shown: Option<PathBuf>,
 	launch: Vec<(Vec<u8>, String)>,
 	environ: std::ops::Range<u64>,
 	interpreter: std::ops::Range<u64>,
@@ -59,7 +62,7 @@ pub fn is_glibc<'data>(elf: &impl Object<'data>) -> bool {
 }
 
 impl Observations {
-	pub fn new(env: &[CString], loaded: &super::loader::Loaded, aliases: Option<PathBuf>) -> Self {
+	pub fn new(env: &[CString], loaded: &super::loader::Loaded, started: &super::process::Launch) -> Self {
 		let launch = env
 			.iter()
 			.map(|var| {
@@ -78,7 +81,12 @@ impl Observations {
 				}
 				_ => 0..0,
 			},
-			aliases,
+			aliases: started.aliases.clone(),
+			shown: started
+				.pin
+				.as_ref()
+				.and_then(|pin| Path::new(&pin.shown).parent())
+				.map(Path::to_owned),
 			..Self::default()
 		};
 		// Resolver choices are observed at the actual paths they visit. The library path
@@ -108,6 +116,14 @@ impl Observations {
 			return base;
 		}
 		let joined = base.join(name);
+		// The guest's uses of its shown image reach the real one before they get here.
+		if let Some(shown) = &self.shown {
+			assert!(
+				!joined.starts_with(shown),
+				"unsupported guest use of {}, SwoleSim's pinned path for its own executable",
+				joined.display()
+			);
+		}
 		// Expand only the launch's temporary link. Leave subsequent components as
 		// the caller passed them, including symlinks that can be retargeted.
 		if let Some(aliases) = &self.aliases
