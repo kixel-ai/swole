@@ -113,6 +113,7 @@ fn fixture() {
 			return;
 		}
 		case if case.starts_with("uring-") => return uring::refuse(case),
+		case if case.starts_with("fork-reactor") => return fork_reactor(case),
 		_ => {}
 	}
 	for bench in list.split(',').filter(|bench| !bench.is_empty()) {
@@ -189,6 +190,90 @@ fn fixture() {
 		request(STOP_INSTRUMENTATION, 0);
 		let name = std::ffi::CString::new(name).expect("no NUL");
 		request(DUMP_STATS_AT, name.as_ptr() as u64);
+	}
+}
+
+/// Spawns processes while holding reactor descriptors, as GStreamer holds its `GstPoll`'s
+/// `socketpair` when it spawns its plugin scanner: a forked child may close them, one by one or
+/// by `close_range`, replace them, mark them close-on-exec, and exec, and its parent keeps using
+/// them. `fork-reactor-use` writes to one in
+/// the child, and `fork-reactor-exec` execs with one open, each of which SwoleSim refuses.
+fn fork_reactor(case: &str) {
+	/// Forks a child that runs `before`, then execs `true`, and waits for it to succeed.
+	///
+	/// SAFETY: `before` makes only system calls on descriptors it names.
+	unsafe fn spawn(before: impl FnOnce()) {
+		// SAFETY: the child makes only system calls until it execs or exits.
+		unsafe {
+			let pid = libc::fork();
+			if pid == 0 {
+				before();
+				libc::execvp(c"true".as_ptr(), [c"true".as_ptr(), std::ptr::null()].as_ptr());
+				libc::_exit(127);
+			}
+			let mut status = 0;
+			assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+			assert_eq!(status, 0, "the child failed");
+		}
+	}
+	// SAFETY: fresh descriptors this function owns, and buffers as large as each call says.
+	unsafe {
+		let event = libc::eventfd(0, libc::EFD_CLOEXEC);
+		let poll = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+		let kept = libc::eventfd(0, 0);
+		let mut pair = [0; 2];
+		assert_eq!(
+			libc::socketpair(
+				libc::AF_UNIX,
+				libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+				0,
+				pair.as_mut_ptr()
+			),
+			0
+		);
+		assert!(event >= 0 && poll >= 0 && kept >= 0);
+		let mut watch = libc::epoll_event {
+			events: libc::EPOLLIN as u32,
+			u64: 7,
+		};
+		assert_eq!(libc::epoll_ctl(poll, libc::EPOLL_CTL_ADD, event, &mut watch), 0);
+		match case {
+			"fork-reactor-use" => spawn(|| {
+				libc::write(event, [1u64].as_ptr().cast(), 8);
+			}),
+			"fork-reactor-exec" => {}
+			_ => {
+				spawn(|| {
+					// What the child does to its copies leaves its parent's alone.
+					libc::close(pair[1]);
+					libc::dup2(2, poll);
+					if libc::fcntl(kept, libc::F_GETFD) == 0 {
+						libc::fcntl(kept, libc::F_SETFD, libc::FD_CLOEXEC);
+					}
+				});
+				// As GLib's spawn does, closing or marking every descriptor past those it passes.
+				for flags in [0, libc::CLOSE_RANGE_CLOEXEC] {
+					spawn(|| {
+						libc::syscall(libc::SYS_close_range, 3, u32::MAX, flags);
+					});
+				}
+			}
+		}
+		assert_eq!(libc::fcntl(kept, libc::F_GETFD), 0);
+		// A Command takes posix_spawn's vfork, once every reactor descriptor is close-on-exec.
+		if case != "fork-reactor-exec" {
+			libc::fcntl(kept, libc::F_SETFD, libc::FD_CLOEXEC);
+		}
+		assert!(Command::new("true").status().unwrap().success());
+		assert_eq!(libc::write(event, [1u64].as_ptr().cast(), 8), 8);
+		assert_eq!(libc::epoll_wait(poll, &mut watch, 1, 0), 1);
+		assert_eq!({ watch.u64 }, 7);
+		assert_eq!(libc::write(pair[0], b"x".as_ptr().cast(), 1), 1);
+		let mut byte = 0u8;
+		assert_eq!(libc::read(pair[1], (&raw mut byte).cast(), 1), 1);
+		for fd in [event, poll, kept, pair[0], pair[1]] {
+			assert_eq!(libc::close(fd), 0);
+		}
 	}
 }
 
@@ -2982,7 +3067,9 @@ fn allowed() -> Vec<usize> {
 /// `sim` pins each count to one CPU, so a benchmark that sizes its work and its setup's heap by
 /// the CPUs it may use, and reads its cgroup membership, the kernel's CPU files, and, inside its
 /// measured call, the overcommit policy glibc's allocator reads, the memory it may size a pool
-/// by, and its own command line, counts the same whatever CPUs the run itself may use.
+/// by, and its own command line, counts the same whatever CPUs the run itself may use. So does one
+/// that branches on its own path's bytes, which sim shows the same on every run, though each runs
+/// from a launch directory of its own.
 #[test]
 fn counts_a_benchmark_sized_by_its_cpus_the_same_on_any_of_them() {
 	let dir = scratch("one-cpu");
@@ -2990,7 +3077,19 @@ fn counts_a_benchmark_sized_by_its_cpus_the_same_on_any_of_them() {
 	std::fs::write(
 		dir.join("a/benches/x.rs"),
 		r#"
-fn sized() -> Vec<Box<u64>> {
+fn sized() -> (Vec<Box<u64>>, Vec<u8>) {
+	let exe = std::env::current_exe().unwrap();
+	assert_eq!(exe.parent().unwrap(), std::path::Path::new("/tmp/swole-0000000000000000"));
+	assert_eq!(std::env::args_os().next().unwrap(), exe.as_os_str(), "argv[0] is the shown path");
+	unsafe extern "C" { fn getauxval(kind: u64) -> u64; }
+	// SAFETY: AT_EXECFN (31) points to a NUL-terminated string on the initial stack.
+	let execfn = unsafe { std::ffi::CStr::from_ptr(getauxval(31) as *const std::ffi::c_char) };
+	assert_eq!(execfn.to_bytes(), exe.as_os_str().as_encoded_bytes(), "AT_EXECFN is the shown path");
+	// Reads and runs of the shown path reach the image itself, and resolving it keeps it.
+	assert_eq!(std::fs::canonicalize(&exe).unwrap(), exe);
+	assert!(std::fs::read(&exe).unwrap().starts_with(b"\x7fELF"));
+	let status = std::process::Command::new(&exe).env("SWOLE_PINNED_CHILD", "1").status().unwrap();
+	assert!(status.success());
 	let cpus = std::thread::available_parallelism().unwrap().get();
 	assert_eq!(cpus, 1, "sim counts on one CPU");
 	let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
@@ -3002,14 +3101,16 @@ fn sized() -> Vec<Box<u64>> {
 	let stat = std::fs::read_to_string("/proc/stat").unwrap();
 	let named: Vec<_> = stat.lines().filter(|line| line.starts_with("cpu")).collect();
 	assert_eq!(named, ["cpu  0 0 0 0 0 0 0 0 0 0", "cpu0 0 0 0 0 0 0 0 0 0 0"]);
-	(0..64 * cpus as u64).map(Box::new).collect()
+	((0..64 * cpus as u64).map(Box::new).collect(), exe.into_os_string().into_encoded_bytes())
 }
 
 /// Folds its boxes' addresses, which move with whatever the setup allocated before them, and the
 /// overcommit policy, memory size, and command line, which a measured call may read since sim
 /// serves them.
 #[swole::bench(setup = sized)]
-fn sized_by_cpus(boxes: &Vec<Box<u64>>) -> u64 {
+fn sized_by_cpus((boxes, exe): &(Vec<Box<u64>>, Vec<u8>)) -> u64 {
+	// Work that moves with the path's digits.
+	let digits: u64 = exe.iter().filter(|&&b| b == b'0').map(|&b| (0..u64::from(b)).map(std::hint::black_box).sum::<u64>()).sum();
 	let overcommit = std::fs::read_to_string("/proc/sys/vm/overcommit_memory").unwrap();
 	assert_eq!(overcommit, "0\n", "sim serves Linux's default overcommit policy");
 	let filesystems = std::fs::read_to_string("/proc/filesystems").unwrap();
@@ -3025,10 +3126,14 @@ fn sized_by_cpus(boxes: &Vec<Box<u64>>) -> u64 {
 	for own in ["self".to_owned(), "thread-self".to_owned(), std::process::id().to_string()] {
 		assert_eq!(std::fs::read(format!("/proc/{own}/cmdline")).unwrap(), args, "sim serves {own}'s argv");
 	}
-	boxes.iter().fold(kib("MemTotal"), |sum, value| sum.wrapping_mul(31) ^ (&raw const **value as u64 >> 4) ^ **value)
+	boxes.iter().fold(kib("MemTotal") ^ digits, |sum, value| sum.wrapping_mul(31) ^ (&raw const **value as u64 >> 4) ^ **value)
 }
 
 fn main() {
+	// The setup's run of its own executable.
+	if std::env::var_os("SWOLE_PINNED_CHILD").is_some() {
+		return;
+	}
 	swole::main();
 }
 "#,
@@ -3922,6 +4027,41 @@ fn swolesim_follows_posix_spawn() {
 		.output()
 		.unwrap();
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A guest spawns processes while it holds reactor descriptors, which each child may close, mark
+/// close-on-exec, and exec past, as its parent keeps using them.
+#[test]
+fn swolesim_forks_beside_reactor_descriptors() {
+	let dir = scratch("swolesim-fork-reactor");
+	let program = format!("{} && {}", program("fork-reactor", ""), program("done=1", ""));
+	let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+		.args(["sim", "--program", &program])
+		.current_dir(&dir)
+		.output()
+		.unwrap();
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A forked child's use of a reactor descriptor it shares with its parent, or an exec that would
+/// keep one open, fails the run, naming it.
+#[test]
+fn swolesim_refuses_a_forked_child_using_reactor_descriptors() {
+	let dir = scratch("swolesim-fork-reactor-refusals");
+	for (case, expected) in [
+		(
+			"fork-reactor-use",
+			"unsupported use of eventfd descriptor 3 in a forked child",
+		),
+		(
+			"fork-reactor-exec",
+			"unsupported exec inheriting guest reactor eventfd descriptor 5",
+		),
+	] {
+		let out = bench(&dir, case, "", &[]);
+		let err = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success() && err.contains(expected), "{case}: {err}");
+	}
 }
 
 mod reactor;
