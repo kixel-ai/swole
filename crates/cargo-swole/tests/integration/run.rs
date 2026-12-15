@@ -238,10 +238,13 @@ fn fork_reactor(case: &str) {
 		};
 		assert_eq!(libc::epoll_ctl(poll, libc::EPOLL_CTL_ADD, event, &mut watch), 0);
 		match case {
-			"fork-reactor-use" => spawn(|| {
-				libc::write(event, [1u64].as_ptr().cast(), 8);
-			}),
-			"fork-reactor-exec" => {}
+			"fork-reactor-use" => {
+				eprintln!("fixture eventfd {event}");
+				spawn(|| {
+					libc::write(event, [1u64].as_ptr().cast(), 8);
+				});
+			}
+			"fork-reactor-exec" => eprintln!("fixture eventfd {kept}"),
 			_ => {
 				spawn(|| {
 					// What the child does to its copies leaves its parent's alone.
@@ -4048,19 +4051,25 @@ fn swolesim_forks_beside_reactor_descriptors() {
 #[test]
 fn swolesim_refuses_a_forked_child_using_reactor_descriptors() {
 	let dir = scratch("swolesim-fork-reactor-refusals");
-	for (case, expected) in [
-		(
-			"fork-reactor-use",
-			"unsupported use of eventfd descriptor 3 in a forked child",
-		),
-		(
-			"fork-reactor-exec",
-			"unsupported exec inheriting guest reactor eventfd descriptor 5",
-		),
-	] {
+	for case in ["fork-reactor-use", "fork-reactor-exec"] {
 		let out = bench(&dir, case, "", &[]);
 		let err = String::from_utf8_lossy(&out.stderr);
-		assert!(!out.status.success() && err.contains(expected), "{case}: {err}");
+		// A launcher such as Git's pre-push hook can leave low descriptors open.
+		let fd: i32 = err
+			.lines()
+			.find_map(|line| line.strip_prefix("fixture eventfd "))
+			.unwrap_or_else(|| panic!("{case}: {err}"))
+			.parse()
+			.unwrap();
+		let expected = if case == "fork-reactor-use" {
+			format!("unsupported use of eventfd descriptor {fd} in a forked child, which shares it with its parent")
+		} else {
+			format!("unsupported exec inheriting guest reactor eventfd descriptor {fd}")
+		};
+		assert!(
+			!out.status.success() && err.lines().any(|line| line == expected),
+			"{case}: {err}"
+		);
 	}
 }
 
