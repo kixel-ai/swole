@@ -1,0 +1,56 @@
+name: nix-cache
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: nix-cache-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  push:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nix
+      - name: Publish cargo-swole
+        id: push
+        shell: bash
+        run: |
+          PACKAGE=$(nix build .#default --out-link "$RUNNER_TEMP/package" --print-out-paths)
+          echo "PACKAGE=$PACKAGE" >> "$GITHUB_ENV"
+          out=$(nix run .#quest -- cache push "$PACKAGE" 2>&1 | tee /dev/stderr)
+          grep -Eq '^quest: pushed [0-9]+ paths to public-ci$' <<< "$out"
+          if grep -qx 'quest: pushed 0 paths to public-ci' <<< "$out"; then
+            echo 'uploaded=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'uploaded=true' >> "$GITHUB_OUTPUT"
+          fi
+      # Exercise warm paths daily and on demand even when the package hasn't changed.
+      - name: Verify a second push and signed substitution
+        if: steps.push.outputs.uploaded == 'true' || github.event_name != 'push'
+        shell: bash
+        run: |
+          out=$(nix run .#quest -- cache push "$PACKAGE" 2>&1 | tee /dev/stderr)
+          grep -q ' 0 for public-ci to upload$' <<< "$out"
+          nix copy --from https://nix.kixel.quest --to "$RUNNER_TEMP/fresh" \
+            --option trusted-public-keys "nix.kixel.quest-2:VxG5pPqlpBKsAoH+pudaBvTehL5DRBbkMtblKZnK8qY=" \
+            "$PACKAGE"
