@@ -1245,7 +1245,9 @@ counts says how many it left out. `--all-details` prints every benchmark. `--rep
 `+3`, rather than a percentage of none.
 
 `--out` writes each benchmark's headline measures, available heap allocation measures, and
-recorded counts. It fails if the file would exceed the 1 MiB Kixel Quest reads. `sim --out`
+recorded counts. It fails if the file would exceed Kixel Quest's 8 MiB inflated limit (which a
+run attempt shares across all `metrics.json` and `junit.xml` files, beside its 1 MiB compressed
+archive limit). `sim --out`
 writes one sample of the run's commit: its instructions and estimated cycles, and for a
 benchmark counted several times, each measure's median
 with the least and most of its samples:
