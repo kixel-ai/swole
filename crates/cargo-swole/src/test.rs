@@ -1316,6 +1316,8 @@ fn on_host<'a>(manifest: &Path, members: &'a [(PathBuf, PathBuf)]) -> Option<&'a
 /// (`application_environment` in mbx's `cli/launch.rs`), restoring each value it overwrote,
 /// keeping Cargo's own `CARGO`, and putting the caller's PATH back behind what Cargo added.
 fn without_mbx_session(mut env: BTreeMap<String, String>) -> Result<BTreeMap<String, String>, String> {
+	// mbx's Cargo shim sets a per-launch note even when no session restore payload is present.
+	env.remove("MBX_CARGO_SHIM_NOTE");
 	let Some(restore) = env.remove("MBX_SESSION_RESTORE") else {
 		return Ok(env);
 	};
@@ -1339,6 +1341,7 @@ fn without_mbx_session(mut env: BTreeMap<String, String>) -> Result<BTreeMap<Str
 			None => env.remove(&name),
 		};
 	}
+	env.remove("MBX_CARGO_SHIM_NOTE");
 	env.remove("MBX_LAUNCH_CAPTURE");
 	env.remove("MBX_LAUNCH_FORWARD");
 	if let Some(cargo) = cargo {
@@ -2600,6 +2603,7 @@ mod tests {
 		let os = |text: &str| serde_json::json!({ "Unix": text.as_bytes() });
 		let restore = serde_json::json!([
 			[os("MBX_SOCKET"), null],
+			[os("MBX_CARGO_SHIM_NOTE"), os("outer-launch-note")],
 			[os("RUSTC_WRAPPER"), os("/caller/wrapper")],
 			[os("PATH"), os("/caller/bin")],
 			[os("CARGO"), null],
@@ -2613,6 +2617,7 @@ mod tests {
 				&serde_json::json!(os("/shim:/build/bin")).to_string(),
 			),
 			("MBX_SOCKET", "/tmp/session.sock"),
+			("MBX_CARGO_SHIM_NOTE", "inner-launch-note"),
 			("RUSTC_WRAPPER", "/session/mbx-rustc"),
 			("CARGO", "/toolchain/cargo"),
 			("PATH", "/cargo/added:/shim:/build/bin"),
@@ -2640,9 +2645,17 @@ mod tests {
 		]))
 		.unwrap();
 		assert_eq!(forced["PATH"], "/project/tools");
-		// Without mbx's overlay, the environment stands.
-		let plain = env(&[("MBX_SOCKET", "/mine"), ("PATH", "/bin")]);
+		// Without mbx's overlay, unrelated variables (including other MBX_* vars) stand, while the
+		// shim's per-launch note is still stripped.
+		let plain = env(&[("MBX_SOCKET", "/mine"), ("PATH", "/bin"), ("CUSTOM_VAR", "keep")]);
 		assert_eq!(without_mbx_session(plain.clone()).unwrap(), plain);
+		let with_note = env(&[
+			("MBX_CARGO_SHIM_NOTE", "per-launch-note"),
+			("MBX_SOCKET", "/mine"),
+			("PATH", "/bin"),
+			("CUSTOM_VAR", "keep"),
+		]);
+		assert_eq!(without_mbx_session(with_note).unwrap(), plain);
 	}
 
 	#[test]

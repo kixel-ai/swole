@@ -2715,4 +2715,110 @@ fn spawns_child_opening_proc_self_exe() {
 		let (passed, report) = run(&["opens_proc_self_exe"]);
 		assert!(passed && !report.contains(SKIPPED), "{report}");
 	}
+
+	/// A per-launch `MBX_CARGO_SHIM_NOTE` injected by Cargo's shim neither reaches the sandboxed
+	/// test nor splits its cached batch key when Cargo runs again, while an ordinary launch
+	/// variable injected the same way still splits the key.
+	#[test]
+	fn strips_mbx_cargo_shim_note_from_cached_batch_keys() {
+		let dir = root_fixture("swole-test-mbx-shim-note", false);
+		std::fs::write(
+			dir.join("src/lib.rs"),
+			"#[test]\nfn root() {\n\tassert!(std::env::var_os(\"MBX_CARGO_SHIM_NOTE\").is_none());\n}\n",
+		)
+		.unwrap();
+		let cache = scratch("swole-test-mbx-shim-note-cache");
+		let shim_dir = scratch("swole-test-mbx-shim-bin");
+		let shim = shim_dir.join("cargo");
+		// Resolve the toolchain's own cargo binary directly so a host `mbx` shim cannot overwrite
+		// or strip the synthetic `MBX_CARGO_SHIM_NOTE` this test injects.
+		let sysroot = Command::new("rustc").args(["--print", "sysroot"]).output().unwrap();
+		assert!(sysroot.status.success());
+		let real_cargo = std::path::PathBuf::from(String::from_utf8(sysroot.stdout).unwrap().trim()).join("bin/cargo");
+		let real_cargo = if real_cargo.is_file() {
+			real_cargo.into_os_string()
+		} else {
+			std::env::var_os("CARGO").expect("cargo sets CARGO for tests")
+		};
+		let script = "#!/bin/sh\n\
+			if [ -n \"${SWOLE_TEST_SHIM_NOTE+x}\" ]; then export MBX_CARGO_SHIM_NOTE=\"$SWOLE_TEST_SHIM_NOTE\"; fi\n\
+			if [ -n \"${SWOLE_TEST_EXTRA_VAR+x}\" ]; then export SWOLE_TEST_LAUNCH_EXTRA=\"$SWOLE_TEST_EXTRA_VAR\"; fi\n\
+			exec \"$SWOLE_TEST_REAL_CARGO\" \"$@\"\n";
+		let status = Command::new("sh")
+			.args(["-c", "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh", script])
+			.arg(&shim)
+			.status()
+			.unwrap();
+		assert!(status.success());
+		let mut paths = vec![shim_dir.to_path_buf()];
+		if let Some(existing) = std::env::var_os("PATH") {
+			paths.extend(std::env::split_paths(&existing));
+		}
+		let path = std::env::join_paths(paths).unwrap();
+		let run = |note: &str, extra: Option<&str>| {
+			let mut command = strict(&dir, &["--no-clippy"]);
+			command
+				.env("PATH", &path)
+				.env("XDG_CACHE_HOME", &*cache)
+				.env("SWOLE_TEST_REAL_CARGO", &real_cargo)
+				.env("SWOLE_TEST_SHIM_NOTE", note)
+				.env_remove("MBX_CARGO_SHIM_NOTE")
+				.env_remove("MBX_SESSION_RESTORE")
+				.env_remove("MBX_SESSION_PATH")
+				.env_remove("SWOLE_TEST_LAUNCH_EXTRA")
+				.env_remove("SWOLE_TEST_EXTRA_VAR");
+			if let Some(extra) = extra {
+				command.env("SWOLE_TEST_EXTRA_VAR", extra);
+			}
+			let out = command.output().unwrap();
+			(out.status.success(), text(&out))
+		};
+		let manifest = dir.join("Cargo.toml");
+		let bump_manifest = |tag: &str| {
+			let mut text = std::fs::read_to_string(&manifest).unwrap();
+			text.push_str(&format!("# {tag}\n"));
+			std::fs::write(&manifest, text).unwrap();
+		};
+
+		let (passed, report) = run("note-1", None);
+		if report.contains("cannot set up the test namespaces")
+			|| report.contains("cannot restrict the test filesystem")
+		{
+			return;
+		}
+		assert!(
+			passed && report.contains("1 passed") && !report.contains("passed before"),
+			"{report}"
+		);
+
+		// A manifest comment forces Cargo to run again without changing the test binary; a new
+		// `MBX_CARGO_SHIM_NOTE` must still hit the cached batch.
+		bump_manifest("run-2");
+		let (passed, report) = run("note-2", None);
+		assert!(
+			passed && !report.contains(SKIPPED) && report.contains(REPLAYED_ONE),
+			"{report}"
+		);
+
+		// Negative control: an ordinary variable injected by the launcher is kept and splits the
+		// batch cache key, while a new `MBX_CARGO_SHIM_NOTE` with that same variable replays.
+		bump_manifest("run-3");
+		let (passed, report) = run("note-3", Some("v1"));
+		assert!(
+			passed && !report.contains(SKIPPED) && !report.contains("passed before"),
+			"{report}"
+		);
+		bump_manifest("run-4");
+		let (passed, report) = run("note-4", Some("v1"));
+		assert!(
+			passed && !report.contains(SKIPPED) && report.contains(REPLAYED_ONE),
+			"{report}"
+		);
+		bump_manifest("run-5");
+		let (passed, report) = run("note-5", Some("v2"));
+		assert!(
+			passed && !report.contains(SKIPPED) && !report.contains("passed before"),
+			"{report}"
+		);
+	}
 }
