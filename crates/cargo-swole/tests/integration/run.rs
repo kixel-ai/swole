@@ -49,6 +49,41 @@ fn fixture() {
 		"the program inherited SWOLE_TIME"
 	);
 	match list.as_str() {
+		"chdir-parent" | "fchdir-parent" => {
+			use std::os::fd::AsRawFd;
+			use std::os::unix::process::CommandExt;
+			let missing = std::env::set_current_dir("missing").unwrap_err();
+			assert_eq!(missing.raw_os_error(), Some(libc::ENOENT));
+			if list == "chdir-parent" {
+				std::env::set_current_dir("..").unwrap();
+			} else {
+				let parent = std::fs::File::open("..").unwrap();
+				// SAFETY: the directory remains open through the call.
+				assert_eq!(unsafe { libc::fchdir(parent.as_raw_fd()) }, 0);
+			}
+			assert_eq!(std::fs::read("input").unwrap(), b"parent");
+			panic!("{}", Command::new("./payload").env(FIXTURE, "cwd=10").exec());
+		}
+		"chdir-measured" | "fchdir-measured" | "chdir-pinned" | "fchdir-pinned" | "fchdir-virtual" => {
+			use std::os::fd::AsRawFd;
+			let pinned = "/tmp/swole-0000000000000000";
+			let path = match list.as_str() {
+				"fchdir-virtual" => "/proc/self/maps",
+				"chdir-pinned" | "fchdir-pinned" => pinned,
+				_ => ".",
+			};
+			let file = list.starts_with('f').then(|| std::fs::File::open(path).unwrap());
+			if list.ends_with("-measured") {
+				request(START_INSTRUMENTATION, 0);
+			}
+			if let Some(file) = file {
+				// SAFETY: the descriptor is live.
+				unsafe { libc::fchdir(file.as_raw_fd()) };
+			} else {
+				std::env::set_current_dir(path).unwrap();
+			}
+			panic!("unexpected directory change");
+		}
 		"exit-main" => {
 			std::thread::spawn(|| {
 				request(START_INSTRUMENTATION, 0);
@@ -324,6 +359,40 @@ fn command(dir: &Path, benches: &str, wrap: &str, args: &[&str]) -> Command {
 		.current_dir(dir)
 		.env_remove("GITHUB_STEP_SUMMARY");
 	command
+}
+
+#[test]
+fn swolesim_chdir_before_exec() {
+	let dir = scratch("chdir");
+	let child = dir.join("child");
+	std::fs::create_dir(&child).unwrap();
+	std::fs::write(dir.join("input"), "parent").unwrap();
+	std::os::unix::fs::symlink(std::env::current_exe().unwrap(), dir.join("payload")).unwrap();
+	let count = |cwd: &Path, case| {
+		let out = bench(cwd, case, "", &["--report", "report.json"]);
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		counted(&cwd.join("report.json"))[0].1
+	};
+	let direct = count(&dir, "cwd=10");
+	assert_eq!(count(&child, "chdir-parent"), direct);
+	assert_eq!(count(&child, "fchdir-parent"), direct);
+	assert_ne!(count(&child, "cwd=10"), direct);
+}
+
+#[test]
+fn swolesim_chdir_refusals() {
+	let dir = scratch("chdir-refusals");
+	for (case, reason) in [
+		("chdir-measured", "its measured call called chdir"),
+		("fchdir-measured", "its measured call called fchdir"),
+		("chdir-pinned", "under SwoleSim's pinned directory"),
+		("fchdir-pinned", "under SwoleSim's pinned directory"),
+		("fchdir-virtual", "unsupported fchdir on guest descriptor"),
+	] {
+		let out = bench(&dir, case, "", &[]);
+		let stderr = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success() && stderr.contains(reason), "{case}: {stderr}");
+	}
 }
 
 #[test]

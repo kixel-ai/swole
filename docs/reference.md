@@ -582,10 +582,12 @@ The path hash has four limits, each a read that can change a count while the has
   directory links keeps its series when the two links swap targets
   ([#169](https://github.com/kixel-ai/swole/issues/169)).
 
-SwoleSim records each path a process opens, stats, lists, reads as a link, watches with inotify, or checks access to,
-at the system call, so glibc's own internal calls and a raw `syscall` are seen too, and
-`getcwd`, with the error it found, if any, and a link's target, relative to the directory swole
-runs in when under it; a process's look at itself, under
+SwoleSim records each path a process opens, stats, lists, reads as a link, watches with inotify,
+checks access to, or changes directory to with `chdir` or `fchdir`. Directory changes affect only
+the guest process and fail the run inside a measured call or into the pinned launch directory.
+SwoleSim observes system calls directly, including glibc's internal calls and raw `syscall`.
+It records `getcwd`, any errors, and link targets, naming paths relative to the directory swole
+runs in when under it. A process's look at itself, under
 `/proc/self`, is left out. It also marks, without a path or result, that the benchmark forked a
 process, which enters no hash; SwoleSim follows the child, which traces its own reads. A read
 inside a measured call costs instructions that move with the host: glibc's `getenv` scans the

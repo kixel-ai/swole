@@ -1701,6 +1701,36 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				.file("uname", ret, 0, std::path::Path::new(&hash), Detail::None);
 			ret
 		}
+		libc::SYS_chdir | libc::SYS_fchdir => {
+			let (path, call) = if nr as i64 == libc::SYS_chdir {
+				let name = path_bytes(&d.mem, a[0]);
+				(d.observe.path(libc::AT_FDCWD, name), "chdir")
+			} else {
+				let fd = a[0] as i32;
+				assert!(
+					!d.reactor.owns(fd) && !d.virtual_fds.contains_key(&fd),
+					"unsupported fchdir on guest descriptor {fd}"
+				);
+				(d.observe.path(fd, b""), "fchdir")
+			};
+			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
+			let ret = raw(nr, a);
+			// An open of the shown directory reaches the real staging directory. Check
+			// where the kernel landed, including through symlinks and /proc/self/fd.
+			if ret == 0
+				&& let Some(pin) = &d.launch.pin
+			{
+				let cwd = std::env::current_dir().expect("cannot resolve the guest working directory");
+				for image in [&pin.shown, &pin.real] {
+					assert!(
+						!cwd.starts_with(Path::new(image).parent().expect("a file's directory")),
+						"unsupported {call} under SwoleSim's pinned directory"
+					);
+				}
+			}
+			d.observe.file(call, ret, 0, &path, Detail::None);
+			ret
+		}
 		libc::SYS_getcwd => {
 			assert!(d.mode == 0, "its measured call called getcwd");
 			d.output(a[0], a[1]);

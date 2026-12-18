@@ -35,10 +35,6 @@ Implementation guidance:
 
 - linux - x86_64 Linux SwoleSim syscalls, CPython 3.14, and Node 24 validation
 
-## Related
-
-- [Support chdir and fchdir outside measured calls in SwoleSim](/quest/m1/swolesim-chdir.md) - launcher support for [kixel-ai/rust2#1872](https://github.com/kixel-ai/rust2/pull/1872)
-
 ## Closes
 
 - [#385](https://github.com/kixel-ai/swole/issues/385)
