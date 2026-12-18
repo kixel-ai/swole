@@ -24,9 +24,11 @@ pub(crate) const WHOLE_LIMIT: u64 = 9_000_000_000_000_000;
 /// goes; a new field keeps it. 3 renamed `skipped_by_valgrind` to `skipped_by_sim` and counts
 /// under SwoleSim.
 const SCHEMA_VERSION: u64 = 3;
-/// Bench reports use dispatch samples per call for AMD IBS function profiles (2), and drop
-/// `alloc_profile`, `scaling`, `functions`, and each change's `cutoff` and `noise` (3).
-pub(crate) const BENCH_SCHEMA_VERSION: u64 = 3;
+/// Bench reports use dispatch samples per call for AMD IBS function profiles (2), drop
+/// `alloc_profile`, `scaling`, `functions`, and each change's `cutoff` and `noise` (3), and add
+/// top-level `clock_resolution_ns`, per-row `windows` with call reasons, and
+/// `"verdict": "unresolved"` with structured `reason` on `change` (4).
+pub(crate) const BENCH_SCHEMA_VERSION: u64 = 4;
 
 /// What a harness target prints before what each call of a benchmark processes.
 pub const THROUGHPUT: &str = "swole throughput ";
@@ -334,6 +336,11 @@ impl Report {
 			}
 		}
 		Self(report)
+	}
+
+	/// Records the host monotonic clock's tick resolution in nanoseconds.
+	pub fn clock_resolution_ns(&mut self, ns: f64) {
+		self.0["clock_resolution_ns"] = number(ns);
 	}
 
 	/// Records what the host let the run do, as `swole doctor --json` prints it, or why that is unknown.
@@ -695,8 +702,8 @@ fn rate(mut value: f64, step: f64, units: &[&str]) -> String {
 	format!("{value:.2} {}", units[unit])
 }
 
-/// Where a headline table's row sorts: the moved first, then each benchmark one side has, then
-/// those that held.
+/// Where a headline table's row sorts: the moved first, then benchmarks that are one-sided,
+/// timer-changed, or unresolved, then those that held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Rank {
 	Moved,
@@ -716,7 +723,7 @@ pub struct Row<'a> {
 
 /// A headline table of `rows` under the cells `header` names and `align`s, the largest changes
 /// first within each rank, with a `likely cause` column when any row has one; and each benchmark
-/// in that order, with whether it moved or one side has it.
+/// in that order, with whether it did not hold.
 pub fn headline(header: &str, align: &str, mut rows: Vec<Row>) -> (String, Vec<(String, bool)>) {
 	rows.sort_by(|a, b| {
 		a.rank

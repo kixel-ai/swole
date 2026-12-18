@@ -44,7 +44,7 @@ const HARNESS_PROTOCOL: &str = "SWOLE_PROTOCOL";
 
 /// The version of the environment and stdout contract between swole's runner and its harness,
 /// raised only when a change to it breaks a release of either: the harness's own copy must equal it.
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 
 /// The variable that has a timed harness target start and stop every perf event swole opened on
 /// it with its clock, so a profile samples what a time holds alone.
@@ -2545,8 +2545,8 @@ mod tests {
 
 	#[test]
 	fn lists_each_benchmark_a_target_ran() {
-		assert_eq!(PROTOCOL, 1);
-		let version = "\nswole protocol 1\n";
+		assert_eq!(PROTOCOL, 2);
+		let version = "\nswole protocol 2\n";
 		assert_eq!(ran(version).unwrap(), Some(Vec::new()));
 		let out = format!(
 			"a benchmark's own line{version}swole ran benches/a.rs::f[1]\nswole ran benches/a.rs::m::g\nlast time swole ran this benchmark\n"
@@ -2562,14 +2562,14 @@ mod tests {
 		let old = ran("swole ran benches/a.rs::f\n").unwrap_err();
 		assert!(old.contains("predates"), "{old}");
 		assert!(old.contains("cargo update -p swole"), "{old}");
-		let older = ran("swole protocol 0\nswole ran benches/a.rs::f\n").unwrap_err();
-		assert!(older.contains("speaking protocol 0"), "{older}");
+		let older = ran("swole protocol 1\nswole ran benches/a.rs::f\n").unwrap_err();
+		assert!(older.contains("speaking protocol 1"), "{older}");
 		assert!(older.contains("cargo update -p swole"), "{older}");
-		let newer = ran("swole protocol 2\nswole ran benches/a.rs::f\n").unwrap_err();
-		assert!(newer.contains("speaking protocol 2"), "{newer}");
+		let newer = ran("swole protocol 3\nswole ran benches/a.rs::f\n").unwrap_err();
+		assert!(newer.contains("speaking protocol 3"), "{newer}");
 		assert!(newer.contains("cargo install --locked cargo-swole"), "{newer}");
 		// A benchmark's own line that looks like the record comes before the harness's.
-		let own = format!("swole protocol 0{version}swole ran benches/a.rs::f\n");
+		let own = format!("swole protocol 1{version}swole ran benches/a.rs::f\n");
 		assert!(ran(&own).is_ok());
 	}
 

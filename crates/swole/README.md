@@ -197,7 +197,11 @@ Cargo's own `--bench` and `--quiet`; swole's `--benchmarks` chooses benchmarks.
 
 With `SWOLE_TIME=1` as well, it sets that benchmark up and then times it, a sample for
 each iteration count a line of stdin holds. Before the first sample, it prints `swole throughput`
-if throughput is declared and `swole timer own <name>` if the benchmark times itself. It prints
+if throughput is declared, `swole timer own <name>` if the benchmark times itself, and
+`swole window <window>` naming what its clock brackets: `sample`, a sample's calls at once;
+`call <reasons>`, each call alone with the comma-separated reasons it runs per-call (`setup`,
+`before`, `after`, `input_drop`, `output_drop`); or `own`, each run of a benchmark that times
+itself. It prints
 `swole sample <nanoseconds>` on a
 line of its own after each, until stdin ends; on 64-bit Unix, after a `swole rusage` line of what the process
 used over the sample: user and system CPU nanoseconds, peak resident bytes, minor (`-` where
@@ -210,11 +214,9 @@ benchmark's own output on stdout around its samples.
 With `SWOLE_PROFILE=1` beside `SWOLE_TIME`, on Linux, it starts every perf event swole opened on
 the process with a `prctl` just after its clock starts and stops them just before the clock stops,
 around the calls of a sample or each call its clock brackets alone, so all they record lies within
-the time, or around each call of a benchmark that times itself. Before its first sample it prints
-`swole profiles <window>`, so `swole inspect --native` samples what a time holds and nothing else. The
-window says what its clock brackets: `sample`, a sample's calls at once, `call`, each call alone,
-or `own`, each run of a benchmark that times itself, whose calls may hold work its time leaves
-out, so swole samples none of it.
+the time, or around each call of a benchmark that times itself. `swole inspect --native` reads the
+same `swole window` record so it samples what a time holds and refuses `own` benchmarks whose calls
+may hold work their time leaves out.
 
 Under SwoleSim, which serves Callgrind's client requests and instruments nothing outside them,
 each case's count is everything its call executes on every guest thread, between `ZERO_STATS` and

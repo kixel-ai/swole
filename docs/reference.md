@@ -915,16 +915,38 @@ The base's worktree stays locked until the last benchmark is timed.
 
 ### Verdicts
 
-Each paired change has a verdict, `unchanged`, `slower`, or `faster`, read from its reported 95%
-interval, the one the pairs stop on: `slower` where the interval's lower bound is past 1.02, head
-over base, `faster` where its upper bound is under 0.98, and `unchanged` otherwise, whether the
-interval sits within 2% of no change or is too wide to tell. Two processes of byte-identical code
-differ by a few tenths of a percent and now and then more, which no interval of their own pairs
-holds, so a change under 2% is never one to gate on. Paired sampling stops only once the verdict
-is decided, past 2% or wholly within it, at the cap, or after the first ten pairs when those
-took a second, since more would only run to the cap. The table marks each unflagged change
-`(unchanged)` where its interval lies within 2% of no change and `(inconclusive)` where it is too
-wide to tell, and only a change its verdict flags ranks as moved.
+Each paired change has a verdict, `unchanged`, `slower`, `faster`, or `unresolved`. Normally it is
+read from its reported 95% interval, the one the pairs stop on: `slower` where the interval's lower
+bound is past 1.02, head over base, `faster` where its upper bound is under 0.98, and `unchanged`
+otherwise, whether the interval sits within 2% of no change or is too wide to tell. Two processes
+of byte-identical code differ by a few tenths of a percent and now and then more, which no interval
+of their own pairs holds, so a change under 2% is never one to gate on.
+
+A paired comparison withholds a directional verdict and marks the change `unresolved` in two cases:
+
+- **Mixed timing windows**: one side timed per-`sample` (one clock bracket around `iterations`
+  calls) and the other timed per-`call` (one clock bracket per individual call, for example due to
+  returning a `Drop` type, `before`/`after` hooks, or a by-value `setup`/dropped input). Per-call
+  timing adds clock-read overhead that per-sample timing does not, so mixed windows never emit a
+  directional verdict even well above clock resolution.
+- **Short per-call window near clock resolution**: both sides timed per-`call` and either side's
+  per-call median duration is below `clock_resolution_ns / 0.02` (where a single monotonic clock
+  tick exceeds the 2% verdict threshold, about 2.08 µs on Apple Silicon's 41.67 ns Mach tick).
+  Matched `sample`/`sample` pairs target 1 ms per bracket during calibration and are unaffected, as
+  are matched `call`/`call` pairs above the threshold and self-timed (`own`) benchmarks.
+
+`bench` probes the host monotonic clock's tick resolution without confusing read latency for
+quantization: `mach_timebase_info` on macOS, `QueryPerformanceFrequency` on Windows, and
+`clock_getres(CLOCK_MONOTONIC)` on Linux combined with `CNTFRQ_EL0` on Linux aarch64 and observed
+quantized steps where repeated back-to-back reads return identical timestamps.
+
+Paired sampling stops once the verdict is decided, past 2% or wholly within it, at the first
+checkpoint after the floor when the pair is already `unresolved`, at the cap, or after the first
+ten pairs when those took a second, since more would only run to the cap. The table marks each
+unflagged change `(unchanged)` where its interval lies within 2% of no change, `(inconclusive)`
+where it is too wide to tell, and `(unresolved)` where its verdict was withheld (with a note below
+the table explaining why), and only a change its verdict flags (`faster` or `slower`) ranks as
+moved.
 
 The `bench --out` series use the native [fingerprint](#fingerprints), with `time (<host>)` for
 wall-clock time and `own time (<host>)` for self-timed benchmarks, both in `ns` a call. Each
@@ -1237,8 +1259,8 @@ in code size shows without inspecting.
 stdout leads with the run's [fingerprint](#fingerprints), `fingerprint: <label>`, a paragraph
 above the tables, on their own stream so a reader that merges stdout and stderr through two pipes
 (PowerShell's `2>&1`) never splits it from them. It keeps a large suite's results short: each headline table prints every benchmark, sorted
-by its change. The details table shows benchmarks that moved, were added or removed, or changed
-timer kind. Of each, it prints only the rows that moved, with a note of what it
+by its change. The details table shows benchmarks that moved, were added or removed, changed
+timer kind, or were unresolved. Of each, it prints only the rows that moved, with a note of what it
 left out; a suite of at most ten benchmarks prints every one, and `--all-details` every row of
 every one. A run without a base moves nothing, so a suite of more than ten prints no details,
 and says so. A standalone `sim` of more than 50 benchmarks prints only the 50 costliest by
@@ -1283,20 +1305,27 @@ another thread ran beside it, `"self_timed": true` for a benchmark that times it
 `sim` count spans the whole call, setup and teardown its own clock leaves out among
 it, as a note under the table also says), the `text_bytes` of the executable it ran in by side, for a `sim`
 run without `<base>` each benchmark's [hot functions](#hot-functions) as `functions`. In a `bench` report,
-each side's `time` is the duration it measured. The benchmark's `timers` object has `"wall"` or
-`"own"` for each measured side. Use `change` for the timing comparison and its raw 95% interval,
+the top-level `clock_resolution_ns` records the host monotonic clock's probed tick resolution in
+nanoseconds, and each side's `time` is the duration it measured. The benchmark's `timers` object
+has `"wall"` or `"own"` for each measured side, and its `windows` object records each measured
+side's timing window (`{"window":"sample"}`, `{"window":"call","reasons":[...]}` with reasons from
+`setup`, `before`, `after`, `input_drop`, and `output_drop`, or `{"window":"own"}`) on every
+standalone and paired row. Use `change` for the timing comparison and its raw 95% interval,
 which are available when both sides use the same kind of timer, and its `verdict` for whether
-it moved, read from that interval as [Verdicts](#verdicts) says. A benchmark
+it moved, read from that interval as [Verdicts](#verdicts) says. When `verdict` is `"unresolved"`,
+`change` keeps its diagnostic `value`, `lower`, `upper`, and `unit`, and adds `"reason"`
+(`"mixed_window"` or `"short_per_call_window"`). A benchmark
 that declares its [throughput](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#throughput) has each count and its
 allocations' per byte or item beside it, such as `estimated cycles/byte` or `instructions:u/byte`,
 and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchmark that times itself, whose returned time is not wall clock:
 
 ```json
-{"schema_version":3,"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"base":"<the base's full commit ID>",
+{"schema_version":4,"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"clock_resolution_ns":1,"base":"<the base's full commit ID>",
  "benchmarks":{"benches/varint.rs::encode[300]":{
    "base":{"time":{"value":20.3,"unit":"ns"},"instructions:u":{"value":81.0,"unit":"events"},"user time":{"value":20.1,"unit":"ns"}},
    "head":{"time":{"value":19.2,"unit":"ns"},"instructions:u":{"value":77.0,"unit":"events"},"user time":{"value":19.0,"unit":"ns"}},
    "timers":{"base":"wall","head":"wall"},
+   "windows":{"base":{"window":"sample"},"head":{"window":"sample"}},
    "change":{"value":0.9458,"lower":0.9412,"upper":0.9501,"unit":"head/base","verdict":"faster"}}}}
 ```
 
@@ -1309,7 +1338,10 @@ A `sim` report also holds `hidden_cpu_features`, the host's CPU features SwoleSi
 `skipped_by_sim`, the benchmarks either side lists natively alone, as
 [CPU features SwoleSim hides](#cpu-features-swolesim-hides) says.
 
-`schema_version` is 3 for both. `sim` v3 renamed `skipped_by_valgrind` to `skipped_by_sim` and
+`schema_version` is 3 for `sim` and 4 for `bench`. `bench` v4 adds top-level `clock_resolution_ns`,
+per-row `windows` with per-call fallback reasons, and `"verdict": "unresolved"` with structured
+`reason` on `change` (and pairs with harness wire protocol 2). `sim` v3
+renamed `skipped_by_valgrind` to `skipped_by_sim` and
 counts under SwoleSim. Each report's `capabilities` carries doctor's own `schema_version`, 2,
 whose v2 dropped the `valgrind` check and renamed `valgrind_cpu_features` to
 `sim_cpu_features`. `bench` v3 and

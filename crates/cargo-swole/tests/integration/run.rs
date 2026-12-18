@@ -3086,8 +3086,8 @@ fn main() {
 	// A runner of another protocol, or one that predates them, fails a listing or a run before
 	// it lists or runs anything.
 	for (only, protocol) in [
-		("SWOLE_BENCH", Some("2")),
-		("SWOLE_LIST", Some("0")),
+		("SWOLE_BENCH", Some("3")),
+		("SWOLE_LIST", Some("1")),
 		("SWOLE_LIST", None),
 	] {
 		let mut command = Command::new(executable(&first));
@@ -3105,7 +3105,7 @@ fn main() {
 		let out = command.output().unwrap();
 		let stderr = String::from_utf8_lossy(&out.stderr);
 		assert!(!out.status.success(), "{stderr}");
-		assert!(stderr.contains("protocol 1"), "{stderr}");
+		assert!(stderr.contains("protocol 2"), "{stderr}");
 		assert!(!String::from_utf8_lossy(&out.stdout).contains("swole "), "{stderr}");
 	}
 

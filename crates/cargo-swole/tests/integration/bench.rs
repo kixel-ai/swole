@@ -212,7 +212,29 @@ fn times_each_harness_benchmark() {
 		"{findings:?}"
 	);
 	assert!(table.contains("\nFindings to investigate"), "{table}");
-	assert_eq!(report["schema_version"], 3);
+	assert_eq!(report["schema_version"], 4);
+	assert!(report["clock_resolution_ns"].as_f64().unwrap() > 0.0, "{report}");
+	assert_eq!(
+		row("alone")["windows"],
+		serde_json::json!({"head": {"window": "sample"}})
+	);
+	assert_eq!(
+		row("borrowed")["windows"],
+		serde_json::json!({"head": {"window": "sample"}})
+	);
+	assert_eq!(
+		row("dropped")["windows"],
+		serde_json::json!({"head": {"window": "call", "reasons": ["output_drop"]}})
+	);
+	assert_eq!(
+		row("generic[4000]")["windows"],
+		serde_json::json!({"head": {"window": "call", "reasons": ["setup"]}})
+	);
+	assert_eq!(
+		row("stepped")["windows"],
+		serde_json::json!({"head": {"window": "call", "reasons": ["before", "after"]}})
+	);
+	assert_eq!(row("timed")["windows"], serde_json::json!({"head": {"window": "own"}}));
 	// What the host let the run do, each check bench depends on, and the hint naming any it lacked.
 	let capabilities = &report["capabilities"];
 	assert_eq!(capabilities["schema_version"], 2, "{capabilities}");
@@ -478,7 +500,7 @@ fn pairs_a_base_commit_with_the_working_tree() {
 			.find(|line| line.starts_with(&format!("| {} |", benchmark(name))))
 			.unwrap_or_else(|| panic!("{table}"))
 	};
-	assert_eq!(report["schema_version"], 3);
+	assert_eq!(report["schema_version"], 4);
 	for (name, base, head) in [("wall_to_own", "wall", "own"), ("own_to_wall", "own", "wall")] {
 		let cells: Vec<_> = row(name).split('|').map(str::trim).collect();
 		assert!(
@@ -616,7 +638,7 @@ fn pairs_a_base_commit_with_the_working_tree() {
 	assert_ne!(base_report["fingerprint"], head_report["fingerprint"]);
 	let (paired, report, out) = run(&["HEAD", selected[0], selected[1]]);
 	let table = String::from_utf8(out.stdout).unwrap();
-	assert_eq!(report["schema_version"], 3);
+	assert_eq!(report["schema_version"], 4);
 	assert_eq!(report["base"], base);
 	let paired_stderr = String::from_utf8_lossy(&out.stderr);
 	assert_eq!(
@@ -833,4 +855,169 @@ fn times_a_selection_only_one_side_has() {
 	assert!(!out.status.success());
 	assert!(err.contains("neither HEAD nor the working tree has -p c"), "{err}");
 	assert!(!err.contains("building"), "{err}");
+}
+
+#[test]
+fn reports_windows_and_unresolved_verdicts_end_to_end() {
+	let dir = scratch("time-windows");
+	let repo = dir.join("repo");
+	std::fs::create_dir_all(repo.join("benches")).unwrap();
+	let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../swole");
+	std::fs::write(
+		repo.join("Cargo.toml"),
+		format!(
+			"[package]\nname = \"windows\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n\n\
+			 [dev-dependencies]\nswole = {{ path = {:?} }}\n\n[[bench]]\nname = \"win\"\nharness = false\n",
+			harness.to_str().unwrap()
+		),
+	)
+	.unwrap();
+	std::fs::copy(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+		repo.join("Cargo.lock"),
+	)
+	.unwrap();
+	std::fs::write(repo.join(".gitignore"), "/target\n").unwrap();
+
+	let common = "\
+		use std::hint::black_box;\n\
+		use swole::bench;\n\
+		fn spin(n: u64) -> u64 { let mut s = 0u64; for i in 0..n { s = black_box(s.wrapping_add(i)); } s }\n\
+		struct Dropped(u64);\n\
+		impl Drop for Dropped { fn drop(&mut self) { black_box(self.0); } }\n\
+		fn make_u64() -> u64 { 1 }\n\
+		fn touch(v: &mut u64) { *v = v.wrapping_add(1); }\n\
+		#[bench(args = [String::from(\"x\")])] fn input_drop(s: String) -> usize { s.len() }\n\
+		#[bench(setup = make_u64)] fn by_value_setup(v: u64) -> u64 { v + spin(10) }\n\
+		#[bench] fn short_call() -> Dropped { Dropped(spin(5)) }\n";
+
+	let base_src = format!(
+		"{common}\
+		 #[bench(bytes = 1024)] fn sample_to_drop() -> u64 {{ spin(50_000) }}\n\
+		 #[bench(setup = make_u64)] fn sample_to_hook(v: &mut u64) -> u64 {{ *v + spin(50_000) }}\n\
+		 #[bench(setup = make_u64, before = touch)] fn long_call(v: &mut u64) -> u64 {{ *v + spin(20_000) }}\n\
+		 fn main() {{ swole::main(); }}\n"
+	);
+	let head_src = format!(
+		"{common}\
+		 #[bench(bytes = 1024)] fn sample_to_drop() -> Dropped {{ Dropped(spin(50_000)) }}\n\
+		 #[bench(setup = make_u64, after = touch)] fn sample_to_hook(v: &mut u64) -> u64 {{ *v + spin(50_000) }}\n\
+		 #[bench(setup = make_u64, before = touch)] fn long_call(v: &mut u64) -> u64 {{ *v + spin(160_000) }}\n\
+		 fn main() {{ swole::main(); }}\n"
+	);
+
+	std::fs::write(repo.join("benches/win.rs"), &base_src).unwrap();
+	git(&repo, &["init", "--quiet"]);
+	git(&repo, &["add", "."]);
+	git(
+		&repo,
+		&[
+			"-c",
+			"user.name=t",
+			"-c",
+			"user.email=t@t",
+			"-c",
+			"commit.gpgsign=false",
+			"commit",
+			"--quiet",
+			"-m",
+			"base",
+		],
+	);
+
+	// Standalone run records windows and call reasons with no Drop stderr warning.
+	let run = |args: &[&str]| {
+		let out = Command::new(env!("CARGO_BIN_EXE_swole"))
+			.arg("bench")
+			.args(args)
+			.args(["--report", "report.json"])
+			.current_dir(&repo)
+			.env("XDG_CACHE_HOME", dir.join("cache"))
+			.env("CARGO_TARGET_DIR", dir.join("target"))
+			.env("CARGO_NET_OFFLINE", "true")
+			.output()
+			.unwrap();
+		succeeded(&out);
+		let report: Value = serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
+		(report, out)
+	};
+
+	let (alone_report, alone_out) = run(&[]);
+	assert_eq!(alone_report["schema_version"], 4);
+	let alone_stderr = String::from_utf8_lossy(&alone_out.stderr);
+	assert!(!alone_stderr.to_lowercase().contains("warning"), "{alone_stderr}");
+	let bench = |name: &str| format!("benches/win.rs::{name}");
+	assert_eq!(
+		alone_report["benchmarks"][bench("input_drop[x]")]["windows"],
+		serde_json::json!({"head": {"window": "call", "reasons": ["input_drop"]}})
+	);
+	assert_eq!(
+		alone_report["benchmarks"][bench("by_value_setup")]["windows"],
+		serde_json::json!({"head": {"window": "call", "reasons": ["setup"]}})
+	);
+	assert_eq!(
+		alone_report["benchmarks"][bench("short_call")]["windows"],
+		serde_json::json!({"head": {"window": "call", "reasons": ["output_drop"]}})
+	);
+
+	// Paired run against base.
+	std::fs::write(repo.join("benches/win.rs"), &head_src).unwrap();
+	let (report, out) = run(&["HEAD"]);
+	assert_eq!(report["schema_version"], 4);
+	let tick_ns = report["clock_resolution_ns"].as_f64().unwrap();
+	assert!(tick_ns > 0.0, "{report}");
+	let stdout = String::from_utf8(out.stdout).unwrap();
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	assert!(!stderr.to_lowercase().contains("warning"), "{stderr}");
+
+	// Mixed sample/call pairs are always unresolved even well above clock resolution.
+	for (name, reason) in [("sample_to_drop", "output_drop"), ("sample_to_hook", "after")] {
+		let row = &report["benchmarks"][bench(name)];
+		assert_eq!(
+			row["windows"],
+			serde_json::json!({
+				"base": {"window": "sample"},
+				"head": {"window": "call", "reasons": [reason]},
+			}),
+			"{name}: {row}"
+		);
+		assert_eq!(row["change"]["verdict"], "unresolved", "{name}: {row}");
+		assert_eq!(row["change"]["reason"], "mixed_window", "{name}: {row}");
+		assert!(row["change"]["value"].as_f64().unwrap() > 0.0, "{name}: {row}");
+		assert!(
+			stdout.contains(&format!("| {} |", bench(name))) && stdout.contains("(unresolved)"),
+			"{stdout}"
+		);
+	}
+	assert!(stdout.contains("Unresolved (mixed timing window:"), "{stdout}");
+	// Unresolved pairs with declared throughput must label the details throughput row `unresolved`
+	// rather than falling back to an unlabelled side-median shift.
+	let throughput_row = stdout
+		.lines()
+		.find(|line| line.starts_with(&format!("| {} | throughput |", bench("sample_to_drop"))))
+		.unwrap_or_else(|| panic!("missing throughput details row:\n{stdout}"));
+	assert!(throughput_row.ends_with("| unresolved |"), "{throughput_row}\n{stdout}");
+
+	// Comfortably long matched call/call compares normally.
+	let long = &report["benchmarks"][bench("long_call")];
+	assert_eq!(
+		long["windows"],
+		serde_json::json!({
+			"base": {"window": "call", "reasons": ["before"]},
+			"head": {"window": "call", "reasons": ["before"]},
+		})
+	);
+	assert_eq!(long["change"]["verdict"], "slower", "{long}");
+
+	// Short matched call/call triggers short_per_call_window when below tick_ns / 0.02
+	// (guaranteed on macOS Apple Silicon's 41.67 ns tick, where the threshold is 2.083 µs).
+	let short = &report["benchmarks"][bench("short_call")];
+	let base_ns = short["base"]["time"]["value"].as_f64().unwrap();
+	let head_ns = short["head"]["time"]["value"].as_f64().unwrap();
+	if cfg!(all(target_os = "macos", target_arch = "aarch64")) || base_ns.min(head_ns) < tick_ns / 0.02 {
+		assert_eq!(short["change"]["verdict"], "unresolved", "{short}");
+		assert_eq!(short["change"]["reason"], "short_per_call_window", "{short}");
+		assert!(short["change"].get("clock_resolution_ns").is_none(), "{short}");
+		assert!(stdout.contains("Unresolved (per-call timing window below"), "{stdout}");
+	}
 }

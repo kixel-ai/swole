@@ -158,21 +158,22 @@ jobs:
       - name: Report benchmark changes
         run: |
           changes=$(jq -r '
-            if .schema_version != 3 or .mode != "bench" or (.benchmarks | length) == 0 then
-              error("expected a nonempty swole bench report (schema 3)")
+            if .schema_version != 4 or .mode != "bench" or (.benchmarks | length) == 0 then
+              error("expected a nonempty swole bench report (schema 4)")
             else .benchmarks | to_entries[] end
             | select(.value.base and .value.head)
             | .value.change as $change
             | if $change.unit != "head/base" or ([$change.value, $change.lower, $change.upper] | any(type != "number"))
-                or ($change.verdict | IN("unchanged", "slower", "faster") | not) then
+                or ($change.verdict | IN("unchanged", "slower", "faster", "unresolved") | not)
+                or ($change.verdict == "unresolved" and ($change.reason | type != "string")) then
                 error("invalid change for \(.key)")
               else . end
-            | select($change.verdict != "unchanged")
+            | select($change.verdict == "slower" or $change.verdict == "faster")
             | "- `\(.key)` · \($change.verdict) \($change.value)× [\($change.lower), \($change.upper)]"
           ' "$RUNNER_TEMP/bench.json")
           printf 'Benchmark changes past 2%% across their interval (head/base, 95%% interval)\n\n%s\n\n' "${changes:-none}" |
             tee -a "$GITHUB_STEP_SUMMARY"
           jq -r '"| benchmark | change | interval | verdict |", "|---|---:|---:|---|",
             (.benchmarks | to_entries[] | .value.change as $c
-              | "| \(.key) | \($c.value) | \($c.lower) to \($c.upper) | \($c.verdict) |")' \
+              | "| \(.key) | \($c.value) | \($c.lower) to \($c.upper) | \($c.verdict)\(if $c.verdict == "unresolved" then " (\($c.reason))" else "" end) |")' \
             "$RUNNER_TEMP/bench.json" | tee -a "$GITHUB_STEP_SUMMARY"
