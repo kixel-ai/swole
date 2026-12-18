@@ -342,11 +342,16 @@ other than `/dev/null` opened for writing (`unsupported writable guest open`) or
 SwoleSim [writes it itself](#paths-and-the-environment) (`unpinned guest read`), memory both
 writable and executable, and an instruction it cannot trace, such as an AVX-512 masked access.
 
-TCP and UDP sockets on `127.0.0.1` and `::1` communicate within one simulated process.
+Limit-set requests through `prlimit64` update only the guest's virtual soft file-descriptor limit,
+which starts at 1024 and can rise to 4096. The raised limit survives both `fork` and `exec`.
+Inherited standard streams are reported non-seekable.
+
+TCP and UDP sockets on `127.0.0.1` and `::1` communicate within one simulated process. The IPv4
+and IPv6 wildcard addresses, `0.0.0.0` and `::`, are emulated as their family loopback address.
 SwoleSim assigns ephemeral ports deterministically and handles connections, datagrams,
 UDP segmentation and coalescing, and `epoll` readiness in memory. It never opens a host
-Internet socket. Binding a wildcard address or naming a destination outside these two
-addresses fails the run. Counts cover the guest code that uses the sockets. Use `bench`
+Internet socket. Naming a destination outside these two addresses fails the run. Counts cover
+the guest code that uses the sockets. Use `bench`
 to measure the host network stack.
 
 `io_uring` drives those sockets too, as `moq-uring` does. SwoleSim keeps the submission and
@@ -367,6 +372,15 @@ the process that opened them. A forked child may close its copy of each descript
 or with `close_range`), read or set its close-on-exec flag, and exec once every copy is
 close-on-exec, as a spawn does. Any other use
 of one in the child, and an exec that would keep one open, fails the run naming it.
+
+`poll` and `ppoll` answer for these sockets, `eventfd`s, and `inotify` files from their readiness
+in memory (a closed one reads as invalid, as Linux reports it), and for pipes the guest made from
+the host, in one wait that a change to either, a timeout, or a signal ends, as
+GStreamer's `GstPoll` waits on its plugin scanner. A timeout ends a wait on these files alone on
+the guest clock, and one that watches a pipe on the host's. A pipe in a measured call's `poll`,
+an `epoll` or `io_uring` descriptor, or a descriptor of any other kind, fails the run, except Rust's startup probe of the standard
+streams, which asks for no events and waits for none. `fsync` and `fdatasync` refuse a pipe, as
+Linux does, and pass a file setup wrote to the host.
 
 Each job's output sits under `target/swole/jobs-*`, beside the report each of its processes'
 images writes. Each
@@ -485,7 +499,7 @@ instead. The loader copies each of those entries to its heap, so each entry unde
 own directories, such as Cargo's `deps` and a build script's `OUT_DIR`, reaches it through a
 symlink at `/tmp/swole-<16 hex digits>/.lib/<index>`, in its place, and finds the same
 libraries, by `DT_NEEDED` or `dlopen`, as long whatever the target directory's path. A
-`--program`'s shell launches so, but the program it runs gets its own arguments, so a command
+`--program`'s shell launches without systemd's per-run `INVOCATION_ID` and with the same fixed path, but the program it runs gets its own arguments, so a command
 that expands a checkout's path, such as `"$PWD/target/probe"`, can still move with that path's
 length.
 
@@ -501,8 +515,11 @@ which glibc's allocator reads, holds Linux's default, `0`. Memory is pinned the 
 `/proc/meminfo` shows 16 GiB total, all of it free and available, and no swap, so a benchmark that
 sizes a pool or cache by it, as the `sysinfo` crate does, counts the same on any host. The size is
 what the guest is told, not a limit: its allocations still come from the host, which may have less.
-The `sysinfo` system call, which glibc's `sysconf(_SC_PHYS_PAGES)` makes, stays unsupported, as do
-`/proc/uptime` and the `/proc/<pid>` tree that the `sysinfo` crate's process refresh reads.
+The `sysinfo` system call, which glibc's `sysconf(_SC_PHYS_PAGES)` makes, reports the same pinned
+16 GiB total and free memory, no swap, and uptime from the guest clock. `capget` reports an empty
+capability set for the guest process and its threads. Unknown positive IDs return `ESRCH`.
+`/proc/uptime` and the `/proc/<pid>` tree that the `sysinfo`
+crate's process refresh reads remain unsupported.
 `/proc/filesystems` lists a fixed set of filesystems from a stock x86-64 Linux kernel.
 A process's own command line, at `/proc/self/cmdline`, `/proc/thread-self/cmdline`, or
 `/proc/<its pid>/cmdline`, reads the `argv` it was launched or `execve`d with, the bytes its stack
@@ -581,10 +598,12 @@ The path hash has four limits, each a read that can change a count while the has
   directory links keeps its series when the two links swap targets
   ([#169](https://github.com/kixel-ai/swole/issues/169)).
 
-SwoleSim records each path a process opens, stats, lists, reads as a link, watches with inotify, or checks access to,
-at the system call, so glibc's own internal calls and a raw `syscall` are seen too, and
-`getcwd`, with the error it found, if any, and a link's target, relative to the directory swole
-runs in when under it; a process's look at itself, under
+SwoleSim records each path a process opens, stats, lists, reads as a link, watches with inotify,
+checks access to, or changes directory to with `chdir` or `fchdir`. Directory changes affect only
+the guest process and fail the run inside a measured call or into the pinned launch directory.
+SwoleSim observes system calls directly, including glibc's internal calls and raw `syscall`.
+It records `getcwd`, any errors, and link targets, naming paths relative to the directory swole
+runs in when under it. A process's look at itself, under
 `/proc/self`, is left out. It also marks, without a path or result, that the benchmark forked a
 process, which enters no hash; SwoleSim follows the child, which traces its own reads. A read
 inside a measured call costs instructions that move with the host: glibc's `getenv` scans the
@@ -912,16 +931,38 @@ The base's worktree stays locked until the last benchmark is timed.
 
 ### Verdicts
 
-Each paired change has a verdict, `unchanged`, `slower`, or `faster`, read from its reported 95%
-interval, the one the pairs stop on: `slower` where the interval's lower bound is past 1.02, head
-over base, `faster` where its upper bound is under 0.98, and `unchanged` otherwise, whether the
-interval sits within 2% of no change or is too wide to tell. Two processes of byte-identical code
-differ by a few tenths of a percent and now and then more, which no interval of their own pairs
-holds, so a change under 2% is never one to gate on. Paired sampling stops only once the verdict
-is decided, past 2% or wholly within it, at the cap, or after the first ten pairs when those
-took a second, since more would only run to the cap. The table marks each unflagged change
-`(unchanged)` where its interval lies within 2% of no change and `(inconclusive)` where it is too
-wide to tell, and only a change its verdict flags ranks as moved.
+Each paired change has a verdict, `unchanged`, `slower`, `faster`, or `unresolved`. Normally it is
+read from its reported 95% interval, the one the pairs stop on: `slower` where the interval's lower
+bound is past 1.02, head over base, `faster` where its upper bound is under 0.98, and `unchanged`
+otherwise, whether the interval sits within 2% of no change or is too wide to tell. Two processes
+of byte-identical code differ by a few tenths of a percent and now and then more, which no interval
+of their own pairs holds, so a change under 2% is never one to gate on.
+
+A paired comparison withholds a directional verdict and marks the change `unresolved` in two cases:
+
+- **Mixed timing windows**: one side timed per-`sample` (one clock bracket around `iterations`
+  calls) and the other timed per-`call` (one clock bracket per individual call, for example due to
+  returning a `Drop` type, `before`/`after` hooks, or a by-value `setup`/dropped input). Per-call
+  timing adds clock-read overhead that per-sample timing does not, so mixed windows never emit a
+  directional verdict even well above clock resolution.
+- **Short per-call window near clock resolution**: both sides timed per-`call` and either side's
+  per-call median duration is below `clock_resolution_ns / 0.02` (where a single monotonic clock
+  tick exceeds the 2% verdict threshold, about 2.08 µs on Apple Silicon's 41.67 ns Mach tick).
+  Matched `sample`/`sample` pairs target 1 ms per bracket during calibration and are unaffected, as
+  are matched `call`/`call` pairs above the threshold and self-timed (`own`) benchmarks.
+
+`bench` probes the host monotonic clock's tick resolution without confusing read latency for
+quantization: `mach_timebase_info` on macOS, `QueryPerformanceFrequency` on Windows, and
+`clock_getres(CLOCK_MONOTONIC)` on Linux combined with `CNTFRQ_EL0` on Linux aarch64 and observed
+quantized steps where repeated back-to-back reads return identical timestamps.
+
+Paired sampling stops once the verdict is decided, past 2% or wholly within it, at the first
+checkpoint after the floor when the pair is already `unresolved`, at the cap, or after the first
+ten pairs when those took a second, since more would only run to the cap. The table marks each
+unflagged change `(unchanged)` where its interval lies within 2% of no change, `(inconclusive)`
+where it is too wide to tell, and `(unresolved)` where its verdict was withheld (with a note below
+the table explaining why), and only a change its verdict flags (`faster` or `slower`) ranks as
+moved.
 
 The `bench --out` series use the native [fingerprint](#fingerprints), with `time (<host>)` for
 wall-clock time and `own time (<host>)` for self-timed benchmarks, both in `ns` a call. Each
@@ -1234,8 +1275,8 @@ in code size shows without inspecting.
 stdout leads with the run's [fingerprint](#fingerprints), `fingerprint: <label>`, a paragraph
 above the tables, on their own stream so a reader that merges stdout and stderr through two pipes
 (PowerShell's `2>&1`) never splits it from them. It keeps a large suite's results short: each headline table prints every benchmark, sorted
-by its change. The details table shows benchmarks that moved, were added or removed, or changed
-timer kind. Of each, it prints only the rows that moved, with a note of what it
+by its change. The details table shows benchmarks that moved, were added or removed, changed
+timer kind, or were unresolved. Of each, it prints only the rows that moved, with a note of what it
 left out; a suite of at most ten benchmarks prints every one, and `--all-details` every row of
 every one. A run without a base moves nothing, so a suite of more than ten prints no details,
 and says so. A standalone `sim` of more than 50 benchmarks prints only the 50 costliest by
@@ -1245,7 +1286,9 @@ counts says how many it left out. `--all-details` prints every benchmark. `--rep
 `+3`, rather than a percentage of none.
 
 `--out` writes each benchmark's headline measures, available heap allocation measures, and
-recorded counts. It fails if the file would exceed the 1 MiB Kixel Quest reads. `sim --out`
+recorded counts. It fails if the file would exceed Kixel Quest's 8 MiB inflated limit (which a
+run attempt shares across all `metrics.json` and `junit.xml` files, beside its 1 MiB compressed
+archive limit). `sim --out`
 writes one sample of the run's commit: its instructions and estimated cycles, and for a
 benchmark counted several times, each measure's median
 with the least and most of its samples:
@@ -1278,20 +1321,27 @@ another thread ran beside it, `"self_timed": true` for a benchmark that times it
 `sim` count spans the whole call, setup and teardown its own clock leaves out among
 it, as a note under the table also says), the `text_bytes` of the executable it ran in by side, for a `sim`
 run without `<base>` each benchmark's [hot functions](#hot-functions) as `functions`. In a `bench` report,
-each side's `time` is the duration it measured. The benchmark's `timers` object has `"wall"` or
-`"own"` for each measured side. Use `change` for the timing comparison and its raw 95% interval,
+the top-level `clock_resolution_ns` records the host monotonic clock's probed tick resolution in
+nanoseconds, and each side's `time` is the duration it measured. The benchmark's `timers` object
+has `"wall"` or `"own"` for each measured side, and its `windows` object records each measured
+side's timing window (`{"window":"sample"}`, `{"window":"call","reasons":[...]}` with reasons from
+`setup`, `before`, `after`, `input_drop`, and `output_drop`, or `{"window":"own"}`) on every
+standalone and paired row. Use `change` for the timing comparison and its raw 95% interval,
 which are available when both sides use the same kind of timer, and its `verdict` for whether
-it moved, read from that interval as [Verdicts](#verdicts) says. A benchmark
+it moved, read from that interval as [Verdicts](#verdicts) says. When `verdict` is `"unresolved"`,
+`change` keeps its diagnostic `value`, `lower`, `upper`, and `unit`, and adds `"reason"`
+(`"mixed_window"` or `"short_per_call_window"`). A benchmark
 that declares its [throughput](https://github.com/kixel-ai/swole/blob/main/crates/swole/README.md#throughput) has each count and its
 allocations' per byte or item beside it, such as `estimated cycles/byte` or `instructions:u/byte`,
 and under `bench` a `throughput` in `bytes/s` or `items/s`, except for a benchmark that times itself, whose returned time is not wall clock:
 
 ```json
-{"schema_version":3,"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"base":"<the base's full commit ID>",
+{"schema_version":4,"mode":"bench","fingerprint":"x86_64-1a2b3c4d5e6f","host":["arch: x86_64","..."],"clock_resolution_ns":1,"base":"<the base's full commit ID>",
  "benchmarks":{"benches/varint.rs::encode[300]":{
    "base":{"time":{"value":20.3,"unit":"ns"},"instructions:u":{"value":81.0,"unit":"events"},"user time":{"value":20.1,"unit":"ns"}},
    "head":{"time":{"value":19.2,"unit":"ns"},"instructions:u":{"value":77.0,"unit":"events"},"user time":{"value":19.0,"unit":"ns"}},
    "timers":{"base":"wall","head":"wall"},
+   "windows":{"base":{"window":"sample"},"head":{"window":"sample"}},
    "change":{"value":0.9458,"lower":0.9412,"upper":0.9501,"unit":"head/base","verdict":"faster"}}}}
 ```
 
@@ -1304,7 +1354,10 @@ A `sim` report also holds `hidden_cpu_features`, the host's CPU features SwoleSi
 `skipped_by_sim`, the benchmarks either side lists natively alone, as
 [CPU features SwoleSim hides](#cpu-features-swolesim-hides) says.
 
-`schema_version` is 3 for both. `sim` v3 renamed `skipped_by_valgrind` to `skipped_by_sim` and
+`schema_version` is 3 for `sim` and 4 for `bench`. `bench` v4 adds top-level `clock_resolution_ns`,
+per-row `windows` with per-call fallback reasons, and `"verdict": "unresolved"` with structured
+`reason` on `change` (and pairs with harness wire protocol 2). `sim` v3
+renamed `skipped_by_valgrind` to `skipped_by_sim` and
 counts under SwoleSim. Each report's `capabilities` carries doctor's own `schema_version`, 2,
 whose v2 dropped the `valgrind` check and renamed `valgrind_cpu_features` to
 `sim_cpu_features`. `bench` v3 and

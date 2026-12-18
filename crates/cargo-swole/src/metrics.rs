@@ -8,8 +8,11 @@ use serde_json::{Map, Number, Value, json};
 
 use crate::{Counter, Counts, Measure};
 
-/// The most bytes of `metrics.json` Kixel Quest reads from one run attempt.
-const LIMIT: usize = 1 << 20;
+/// The most uncompressed bytes of `metrics.json` Kixel Quest can read from one run attempt
+/// (`FILES = 8 << 20` in `kixel-ai/quest`'s `packages/web/src/metrics.ts`, shared across a run
+/// attempt's `metrics.json` and `junit.xml` files; uploaded zip archives also share `ARCHIVES = 1 << 20`
+/// compressed).
+const LIMIT: usize = 8 << 20;
 /// The longest benchmark name Kixel Quest takes, in characters.
 const NAME_LIMIT: usize = 1024;
 /// The longest measure name Kixel Quest takes, in characters.
@@ -21,9 +24,11 @@ pub(crate) const WHOLE_LIMIT: u64 = 9_000_000_000_000_000;
 /// goes; a new field keeps it. 3 renamed `skipped_by_valgrind` to `skipped_by_sim` and counts
 /// under SwoleSim.
 const SCHEMA_VERSION: u64 = 3;
-/// Bench reports use dispatch samples per call for AMD IBS function profiles (2), and drop
-/// `alloc_profile`, `scaling`, `functions`, and each change's `cutoff` and `noise` (3).
-pub(crate) const BENCH_SCHEMA_VERSION: u64 = 3;
+/// Bench reports use dispatch samples per call for AMD IBS function profiles (2), drop
+/// `alloc_profile`, `scaling`, `functions`, and each change's `cutoff` and `noise` (3), and add
+/// top-level `clock_resolution_ns`, per-row `windows` with call reasons, and
+/// `"verdict": "unresolved"` with structured `reason` on `change` (4).
+pub(crate) const BENCH_SCHEMA_VERSION: u64 = 4;
 
 /// What a harness target prints before what each call of a benchmark processes.
 pub const THROUGHPUT: &str = "swole throughput ";
@@ -268,7 +273,7 @@ impl File {
 		let text = format!("{file}\n");
 		if text.len() > LIMIT {
 			return Err(format!(
-				"metrics.json is {} bytes, over the {LIMIT} Kixel Quest reads",
+				"metrics.json is {} bytes, over the {LIMIT} inflated bytes Kixel Quest reads",
 				text.len()
 			));
 		}
@@ -331,6 +336,11 @@ impl Report {
 			}
 		}
 		Self(report)
+	}
+
+	/// Records the host monotonic clock's tick resolution in nanoseconds.
+	pub fn clock_resolution_ns(&mut self, ns: f64) {
+		self.0["clock_resolution_ns"] = number(ns);
 	}
 
 	/// Records what the host let the run do, as `swole doctor --json` prints it, or why that is unknown.
@@ -692,8 +702,8 @@ fn rate(mut value: f64, step: f64, units: &[&str]) -> String {
 	format!("{value:.2} {}", units[unit])
 }
 
-/// Where a headline table's row sorts: the moved first, then each benchmark one side has, then
-/// those that held.
+/// Where a headline table's row sorts: the moved first, then benchmarks that are one-sided,
+/// timer-changed, or unresolved, then those that held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Rank {
 	Moved,
@@ -713,7 +723,7 @@ pub struct Row<'a> {
 
 /// A headline table of `rows` under the cells `header` names and `align`s, the largest changes
 /// first within each rank, with a `likely cause` column when any row has one; and each benchmark
-/// in that order, with whether it moved or one side has it.
+/// in that order, with whether it did not hold.
 pub fn headline(header: &str, align: &str, mut rows: Vec<Row>) -> (String, Vec<(String, bool)>) {
 	rows.sort_by(|a, b| {
 		a.rank
@@ -1426,11 +1436,52 @@ mod tests {
 		assert!(json(&counts(&[("", 1)])).is_err());
 		let long = "x".repeat(NAME_LIMIT + 1);
 		assert!(json(&counts(&[(&long, 1)])).is_err());
-		let names: Vec<String> = (0..20_000)
-			.map(|i| format!("benches/a/very/long/path.rs::group::case[{i}]"))
-			.collect();
-		let many: Vec<(&str, u64)> = names.iter().map(|name| (name.as_str(), 1 << 50)).collect();
-		assert!(json(&counts(&many)).unwrap_err().contains("over the"));
+		// Payloads over 1 MiB (Kixel Quest's compressed archive limit) succeed up to its 8 MiB
+		// inflated limit, and fail past it.
+		let entry_name = |i: usize| format!("{}:{i:05}", "b".repeat(894));
+		let over_1mib_names: Vec<String> = (0..1_200).map(entry_name).collect();
+		let over_1mib: Vec<(&str, u64)> = over_1mib_names.iter().map(|name| (name.as_str(), 1 << 50)).collect();
+		let over_1mib_text = json(&counts(&over_1mib)).unwrap();
+		assert!(over_1mib_text.len() > (1 << 20) && over_1mib_text.len() <= LIMIT);
+
+		let prefix = "b".repeat(994);
+		let mut file = File {
+			units: BTreeMap::from([("m".to_owned(), "ns")]),
+			samples: vec![Sample {
+				commit: None,
+				values: (0..8_216)
+					.map(|i| {
+						(
+							format!("{prefix}:{i:05}"),
+							BTreeMap::from([("m".to_owned(), Point::from(Number::from(1u64)))]),
+						)
+					})
+					.collect(),
+			}],
+		};
+		let base_len = file.json().unwrap().len();
+		// Adding one entry adds `,"<name>":{"m":{"value":1}}` = 21 + name.len() bytes.
+		let pad = LIMIT - base_len - 21;
+		assert!((1..NAME_LIMIT).contains(&pad), "unexpected pad {pad}");
+		file.samples[0].values.insert(
+			"z".repeat(pad),
+			BTreeMap::from([("m".to_owned(), Point::from(Number::from(1u64)))]),
+		);
+		let at_limit = file.json().unwrap();
+		assert_eq!(at_limit.len(), LIMIT);
+
+		file.samples[0].values.remove(&"z".repeat(pad));
+		file.samples[0].values.insert(
+			"z".repeat(pad + 1),
+			BTreeMap::from([("m".to_owned(), Point::from(Number::from(1u64)))]),
+		);
+		assert_eq!(
+			file.json().unwrap_err(),
+			format!(
+				"metrics.json is {} bytes, over the {LIMIT} inflated bytes Kixel Quest reads",
+				LIMIT + 1
+			)
+		);
 	}
 
 	#[test]

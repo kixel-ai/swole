@@ -107,6 +107,8 @@ DirectMap2M:           0 kB
 DirectMap1G:           0 kB
 ";
 
+const GUEST_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
 /// The reported path and fixed contents of a kernel file SwoleSim supplies to the guest.
 fn pinned_file(name: &[u8]) -> Option<(&'static str, &'static [u8])> {
 	Some(match name {
@@ -205,6 +207,7 @@ pub enum Step {
 /// What a guest thread waits for without the lock.
 pub enum Blocked {
 	Io(reactor::Wait),
+	Poll(reactor::Poll),
 	/// Only other threads' turns, then continue the guest at `key`.
 	Yield {
 		key: u64,
@@ -224,6 +227,7 @@ impl Blocked {
 		match self {
 			Self::Yield { .. } => 0,
 			Self::Io(wait) => wait.run(before),
+			Self::Poll(poll) => poll.run(before),
 			Self::Syscall { nr, args, deadline, .. } => {
 				if let Some((at, _)) = deadline {
 					args[3] = std::ptr::from_ref(at).addr() as u64;
@@ -799,6 +803,9 @@ fn sleep(d: &mut Dbt, s: &mut State, blocked: Blocked) -> Result<Blocked, Step> 
 		return Err(unblocked(d, s, blocked, -(libc::EINTR as i64)));
 	}
 	let sleep = match &blocked {
+		Blocked::Poll(poll) => Some(reactor::Sleep::Io {
+			timed: poll.can_finish(),
+		}),
 		Blocked::Io(wait) => Some(reactor::Sleep::Io { timed: wait.timed() }),
 		Blocked::Syscall {
 			nr: libc::SYS_futex,
@@ -838,6 +845,19 @@ fn futex_word(mem: &Mem, addr: u64) -> Option<u32> {
 fn unblocked(d: &mut Dbt, s: &mut State, blocked: Blocked, ret: i64) -> Step {
 	match blocked {
 		Blocked::Yield { key } => d.go(s, key),
+		Blocked::Poll(poll) => {
+			let next = poll.next;
+			if ret == -(libc::EINTR as i64) && signal::restarts(d, s).is_some() {
+				set_result(s, ret, next);
+				let handler = signal::deliver_masked(d, s, next, poll.original);
+				return d.go(s, handler);
+			}
+			match poll.resume(d, s, ret == 0) {
+				Outcome::Return(ret) => returned(d, s, ret, next),
+				Outcome::Block(blocked) => Step::Unlocked(blocked),
+				_ => unreachable!(),
+			}
+		}
 		Blocked::Io(wait) => {
 			let expired = ret == -(libc::ETIMEDOUT as i64);
 			assert!(expired || ret == -(libc::EINTR as i64), "unexpected reactor wake {ret}");
@@ -1166,6 +1186,38 @@ pub fn path_bytes(mem: &Mem, p: u64) -> &[u8] {
 		.to_bytes()
 }
 
+fn capget(d: &mut Dbt, a: [u64; 6], vpid: u64) -> i64 {
+	const V1: u32 = 0x1998_0330;
+	const V2: u32 = 0x2007_1026;
+	const V3: u32 = 0x2008_0522;
+	let hdr = a[0];
+	assert!(d.mem.covers(hdr, hdr + 8), "capget header outside guest memory");
+	// SAFETY: the header range was checked above.
+	let version = unsafe { (hdr as *const u32).read_unaligned() };
+	let pid = unsafe { (hdr as *const i32).add(1).read_unaligned() };
+	if !matches!(version, V1 | V2 | V3) {
+		d.output(hdr, 4);
+		unsafe { (hdr as *mut u32).write_unaligned(V3) };
+		return if a[1] == 0 { 0 } else { -(libc::EINVAL as i64) };
+	}
+	if a[1] == 0 {
+		return 0;
+	}
+	if pid < 0 {
+		return -(libc::EINVAL as i64);
+	}
+	if pid != 0 && pid as u64 != vpid && !d.threads.contains_key(&(pid as u64)) {
+		return -(libc::ESRCH as i64);
+	}
+	let words = if version == V1 { 1 } else { 2 };
+	let len = words * 12;
+	assert!(d.mem.covers(a[1], a[1] + len), "capget data outside guest memory");
+	d.output(a[1], len);
+	// SAFETY: the data range was checked above and all fields are zero.
+	unsafe { std::ptr::write_bytes(a[1] as *mut u8, 0, len as usize) };
+	0
+}
+
 fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 	let g = &s.gpr;
 	let nr = g[reg::RAX];
@@ -1317,6 +1369,22 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 		libc::SYS_rt_sigreturn => return Outcome::Jump(signal::sigreturn(d, s)),
 		libc::SYS_rseq => -(libc::ENOSYS as i64),
 		libc::SYS_getpid => vpid as i64,
+		libc::SYS_sysinfo => {
+			let out = a[0];
+			let len = std::mem::size_of::<libc::sysinfo>() as u64;
+			assert!(d.mem.covers(out, out + len), "sysinfo outside guest memory");
+			d.output(out, len);
+			let mut info: libc::sysinfo = unsafe { std::mem::zeroed() };
+			info.uptime = (d.clock / 1_000_000_000) as libc::c_long;
+			info.totalram = GUEST_MEMORY_BYTES;
+			info.freeram = info.totalram;
+			info.procs = 1;
+			info.mem_unit = 1;
+			// SAFETY: the guest output range was checked above.
+			unsafe { (out as *mut libc::sysinfo).write_unaligned(info) };
+			0
+		}
+		libc::SYS_capget => capget(d, a, vpid),
 		libc::SYS_getppid => d.launch.parent as i64,
 		libc::SYS_gettid => s.tid as i64,
 		libc::SYS_set_tid_address => {
@@ -1416,28 +1484,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			}
 			8
 		}
-		libc::SYS_poll => {
-			assert_eq!(a[2], 0, "unsupported blocking poll");
-			assert!(a[1] <= 3, "unsupported poll descriptor count");
-			let len = a[1] as usize * std::mem::size_of::<libc::pollfd>();
-			assert!(
-				len == 0 || d.mem.covers(a[0], a[0] + len as u64),
-				"poll outside guest memory"
-			);
-			d.output(a[0], len as u64);
-			for i in 0..a[1] as usize {
-				// SAFETY: pollfd lies in the guest's buffer. poll permits unaligned buffers.
-				let p = unsafe { (a[0] as *mut libc::pollfd).add(i) };
-				let mut fd = unsafe { p.read_unaligned() };
-				assert!(
-					fd.fd >= 0 && fd.fd <= 2 && fd.events == 0,
-					"unsupported poll event or descriptor"
-				);
-				fd.revents = 0;
-				unsafe { p.write_unaligned(fd) };
-			}
-			0
-		}
+		libc::SYS_poll | libc::SYS_ppoll => return reactor::poll_fds(d, s, nr as i64, a, next),
 		libc::SYS_readlink | libc::SYS_readlinkat => {
 			let (dir, ptr, buf, len, call) = if nr as i64 == libc::SYS_readlink {
 				(libc::AT_FDCWD, a[0], a[1], a[2], "readlink")
@@ -1667,17 +1714,40 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			ret
 		}
 		libc::SYS_prlimit64 => {
+			assert!(a[0] == 0 || a[0] == vpid, "prlimit64 of another process");
 			// Pinned: the stack the loader mapped, and fixed descriptor and process limits.
-			let limit = match a[1] as u32 {
+			let resource = a[1] as u32;
+			let limit = match resource {
 				libc::RLIMIT_STACK => [state::STACK_SIZE; 2],
-				libc::RLIMIT_NOFILE => [1024, 4096],
+				libc::RLIMIT_NOFILE => [d.launch.nofile_soft, 4096],
 				libc::RLIMIT_NPROC => [4096; 2],
 				resource => panic!("unsupported prlimit64 resource {resource}"),
 			};
-			assert!(
-				(a[0] == 0 || a[0] == vpid) && a[2] == 0,
-				"unsupported prlimit64 of another process or modification"
-			);
+			if a[2] != 0 {
+				assert!(
+					d.mem.covers(a[2], a[2] + 16),
+					"prlimit64 new limit outside guest memory"
+				);
+				// SAFETY: the new limit is a fully covered guest rlimit64.
+				let new_limit = unsafe { (a[2] as *const [u64; 2]).read_unaligned() };
+				if new_limit[0] > new_limit[1] {
+					return Outcome::Return(-(libc::EINVAL as i64));
+				}
+				match resource {
+					libc::RLIMIT_NOFILE => {
+						if new_limit[1] > 4096 {
+							return Outcome::Return(-(libc::EPERM as i64));
+						}
+						assert!(new_limit[1] == 4096, "lowering RLIMIT_NOFILE hard limit");
+						assert!(
+							new_limit[0] >= d.launch.nofile_soft,
+							"lowering RLIMIT_NOFILE soft limit"
+						);
+						d.launch.nofile_soft = new_limit[0];
+					}
+					_ => assert!(new_limit == limit, "modifying pinned resource limit"),
+				}
+			}
 			if a[3] != 0 {
 				assert!(d.mem.covers(a[3], a[3] + 16), "prlimit64 outside guest memory");
 				d.output(a[3], 16);
@@ -1699,6 +1769,36 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			let hash = crate::inputs::traced_hash(bytes);
 			d.observe
 				.file("uname", ret, 0, std::path::Path::new(&hash), Detail::None);
+			ret
+		}
+		libc::SYS_chdir | libc::SYS_fchdir => {
+			let (path, call) = if nr as i64 == libc::SYS_chdir {
+				let name = path_bytes(&d.mem, a[0]);
+				(d.observe.path(libc::AT_FDCWD, name), "chdir")
+			} else {
+				let fd = a[0] as i32;
+				assert!(
+					!d.reactor.owns(fd) && !d.virtual_fds.contains_key(&fd),
+					"unsupported fchdir on guest descriptor {fd}"
+				);
+				(d.observe.path(fd, b""), "fchdir")
+			};
+			assert!(d.mode == 0, "its measured call called {call} on {}", path.display());
+			let ret = raw(nr, a);
+			// An open of the shown directory reaches the real staging directory. Check
+			// where the kernel landed, including through symlinks and /proc/self/fd.
+			if ret == 0
+				&& let Some(pin) = &d.launch.pin
+			{
+				let cwd = std::env::current_dir().expect("cannot resolve the guest working directory");
+				for image in [&pin.shown, &pin.real] {
+					assert!(
+						!cwd.starts_with(Path::new(image).parent().expect("a file's directory")),
+						"unsupported {call} under SwoleSim's pinned directory"
+					);
+				}
+			}
+			d.observe.file(call, ret, 0, &path, Detail::None);
 			ret
 		}
 		libc::SYS_getcwd => {
@@ -1773,7 +1873,7 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			}
 			ret
 		}
-		libc::SYS_dup2 | libc::SYS_dup3 => {
+		libc::SYS_dup | libc::SYS_dup2 | libc::SYS_dup3 => {
 			let (old, new) = (a[0] as i32, a[1] as i32);
 			assert!(
 				!d.virtual_fds.contains_key(&old),
@@ -1783,11 +1883,14 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			assert!(flags & !libc::O_CLOEXEC == 0, "unsupported dup3 flags {flags:#x}");
 			// The kernel placeholder must never survive exec, even if the guest
 			// sets FD_CLOEXEC later. Leave same-fd semantics to the original syscall.
-			let ret = if old != new && d.reactor.owns(old) {
+			let ret = if nr as i64 == libc::SYS_dup && d.reactor.owns(old) {
+				raw(libc::SYS_fcntl as u64, [a[0], libc::F_DUPFD_CLOEXEC as u64, 0, 0, 0, 0])
+			} else if old != new && d.reactor.owns(old) {
 				raw(libc::SYS_dup3 as u64, [a[0], a[1], libc::O_CLOEXEC as u64, 0, 0, 0])
 			} else {
 				raw(nr, a)
 			};
+			let new = ret as i32;
 			if ret >= 0 && old != new {
 				d.forget(new);
 				d.reactor.duplicate(old, new, flags);
@@ -1823,6 +1926,16 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 				next,
 				deadline: None,
 			});
+		}
+		// The runner gives the worker pipes for all three standard streams. Treat
+		// untracked standard descriptors as those pipes when CPython probes seekability.
+		libc::SYS_lseek
+			if a[0] <= 2
+				&& !d.file_fds.contains(&(a[0] as i32))
+				&& !d.written_fds.contains(&(a[0] as i32))
+				&& !d.virtual_fds.contains_key(&(a[0] as i32)) =>
+		{
+			-(libc::ESPIPE as i64)
 		}
 		libc::SYS_write | libc::SYS_writev if d.launch.pipes.contains(&(a[0] as i32)) => {
 			// A full pipe waits for its reader, which may be another guest thread of this process.
@@ -1953,6 +2066,20 @@ fn syscall(d: &mut Dbt, s: &mut State, next: u64) -> Outcome {
 			let ret = raw(nr, a);
 			assert_eq!(ret, 0, "setup's ftruncate of {} failed", path.display());
 			0
+		}
+		// GStreamer's plugin loader flushes its pipe with fsync, which Linux refuses, and syncs the
+		// registry it wrote. Neither changes a byte the guest reads back.
+		libc::SYS_fsync | libc::SYS_fdatasync => {
+			let fd = a[0] as i32;
+			assert!(d.mode == 0, "its measured call synced descriptor {fd}");
+			if d.launch.pipes.contains(&fd) {
+				-(libc::EINVAL as i64)
+			} else {
+				assert!(d.written_fds.contains(&fd), "unsupported sync of guest descriptor {fd}");
+				let ret = raw(nr, a);
+				assert_eq!(ret, 0, "setup's sync of {} failed", observe::fd_path(fd).display());
+				0
+			}
 		}
 		libc::SYS_unlink | libc::SYS_unlinkat | libc::SYS_rmdir | libc::SYS_mkdir | libc::SYS_mkdirat => {
 			let (dir, ptr, flags, call) = match nr as i64 {
@@ -2393,8 +2520,11 @@ fn mmap(d: &mut Dbt, a: [u64; 6]) -> i64 {
 		"unsupported private io_uring mapping"
 	);
 	let anon = flags & libc::MAP_ANONYMOUS != 0 || ring.is_some();
+	// A writable descriptor would let mprotect upgrade a shared mapping later.
+	let readonly_shared =
+		flags & libc::MAP_TYPE == libc::MAP_SHARED && prot == libc::PROT_READ && !d.written_fds.contains(&fd);
 	assert!(
-		anon || flags & libc::MAP_TYPE == libc::MAP_PRIVATE,
+		anon || flags & libc::MAP_TYPE == libc::MAP_PRIVATE || readonly_shared,
 		"unsupported shared file mapping"
 	);
 	assert!(

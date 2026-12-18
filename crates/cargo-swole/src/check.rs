@@ -99,8 +99,6 @@ impl BuildConfig {
 		// would not resolve.
 		#[cfg(windows)]
 		let absolute = crate::windows::ordinary(&absolute)?;
-		let config = cargo_config2::Config::load_with_cwd(&absolute)
-			.map_err(|e| format!("cannot read Cargo's configuration: {e}"))?;
 		// Cargo's configuration as a library reads it misses `--config`, which would decide the runner.
 		if let Some(source) = cargo::configured_cli(dir, &self.cargo, cargo::Setting::Runner)? {
 			return Err(format!(
@@ -115,48 +113,42 @@ impl BuildConfig {
 				"{source} sets build.target, which swole cannot read there: pass --target"
 			));
 		}
-		let host = config
-			.host_triple()
-			.map_err(|e| format!("cannot tell the host's target: {e}"))?
-			.to_owned();
-		// Cargo reads `host-tuple`, from `--target` or its configuration, as the host's, which the
-		// library takes literally. Each keeps the target Cargo got, which for a target spec's path is
-		// the spec its runner's `cfg` is probed with, not only its name.
-		let built: Vec<(String, cargo_config2::TargetTriple)> = config
-			.build_target_for_config(self::targets(&self.cargo))
-			.map_err(|e| format!("cannot tell which targets the build is for: {e}"))?
-			.into_iter()
-			.map(|target| match target.triple() {
-				"host-tuple" => (host.clone(), cargo_config2::TargetTriple::from(host.clone())),
-				triple => (triple.to_owned(), target),
-			})
-			.collect();
-		let triples: Vec<String> = built.iter().map(|(triple, _)| triple.clone()).collect();
-		// Cargo builds and runs a proc-macro's tests for the host, through the host's runner.
-		let mut launched = built;
-		if !triples.contains(&host) {
-			launched.push((host.clone(), cargo_config2::TargetTriple::from(host.clone())));
-		}
-		let mut runners: BTreeMap<String, Vec<OsString>> = BTreeMap::new();
-		for (triple, target) in &launched {
-			let runner = config
-				.runner(target)
-				.map_err(|e| format!("cannot read {triple}'s runner: {e}"))?
-				.map(|runner| {
-					std::iter::once(runner.path.into_os_string())
-						.chain(runner.args)
-						.collect()
-				})
-				.unwrap_or_default();
-			runners.insert(triple.clone(), runner);
-		}
-		let launched: Vec<String> = launched.into_iter().map(|(triple, _)| triple).collect();
-		let mut shared = targets;
-		self.lints(&config, &mut shared)?;
-		// Only the variables Cargo's config is found by matter, and none of them may be other than UTF-8.
 		let env: BTreeMap<String, String> = std::env::vars_os()
 			.filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
 			.collect();
+		if self.clippy
+			&& let Some(wrapper) = cargo::workspace_wrapper(dir, &self.cargo, &env)?
+		{
+			return Err(format!(
+				"Cargo's configuration already wraps rustc in {wrapper}, which clippy-driver would replace: pass --no-clippy"
+			));
+		}
+		let (rustc, triples) = if self.cross {
+			let rustc = PathBuf::from(env.get("RUSTC").map(String::as_str).unwrap_or("rustc"));
+			(rustc, self::targets(&self.cargo))
+		} else {
+			let probed = cargo::probe(dir, &self.cargo, &env)
+				.map_err(|e| format!("cannot tell which targets the build is for: {e}"))?;
+			(
+				probed[0].rustc.clone(),
+				probed.iter().map(|target| target.target.clone()).collect(),
+			)
+		};
+		let host = cargo::host_triple(&rustc).map_err(|e| format!("cannot tell the host's target: {e}"))?;
+		// Cargo builds and runs a proc-macro's tests for the host, through the host's runner.
+		let mut launched = triples.clone();
+		if !triples.contains(&host) {
+			launched.push(host.clone());
+		}
+		let mut runners: BTreeMap<String, Vec<OsString>> = BTreeMap::new();
+		for triple in &launched {
+			let runner = cargo::runner(dir, &self.cargo, &env, triple, &rustc)
+				.map_err(|e| format!("cannot read {triple}'s runner: {e}"))?;
+			runners.insert(triple.to_owned(), runner);
+		}
+		let mut shared = targets;
+		self.lints(&rustc, &mut shared)?;
+		// Only the variables Cargo's config is found by matter, and none of them may be other than UTF-8.
 		let mut command = Command::new(if self.cross { "cross" } else { "cargo" });
 		command.arg("test");
 		if no_run {
@@ -198,19 +190,13 @@ impl BuildConfig {
 
 	/// Adds what swole lints every build with to `args`: clippy-driver as the workspace's rustc,
 	/// unless `--no-clippy`, and warnings denied, unless `--allow-warnings`.
-	fn lints(&self, config: &cargo_config2::Config, args: &mut Vec<String>) -> Result<(), String> {
+	fn lints(&self, rustc: &Path, args: &mut Vec<String>) -> Result<(), String> {
 		if self.clippy {
-			if let Some(wrapper) = &config.build.rustc_workspace_wrapper {
-				return Err(format!(
-					"Cargo's configuration already wraps rustc in {}, which clippy-driver would replace: pass --no-clippy",
-					wrapper.display()
-				));
-			}
 			// Under cross, the container's toolchain has its own.
 			let driver = if self.cross {
 				PathBuf::from("clippy-driver")
 			} else {
-				clippy_driver(config)?
+				clippy_driver(rustc)?
 			};
 			let driver = driver.to_str().ok_or("clippy-driver's path is not UTF-8")?;
 			args.push("--config".to_owned());
@@ -269,11 +255,8 @@ pub(crate) fn targets(args: &[String]) -> Vec<String> {
 }
 
 /// The clippy-driver beside the toolchain's rustc, or else on `PATH`.
-fn clippy_driver(config: &cargo_config2::Config) -> Result<PathBuf, String> {
-	// Under a wrapper, the path is the wrapper's and the compiler is its first argument.
-	let rustc = config.rustc();
-	let out = Command::new(&rustc.path)
-		.args(&rustc.args)
+fn clippy_driver(rustc: &Path) -> Result<PathBuf, String> {
+	let out = Command::new(rustc)
 		.args(["--print", "sysroot"])
 		.stderr(Stdio::inherit())
 		.output()

@@ -32,7 +32,11 @@ fn times_the_harness_fixture_alone() {
 		String::from_utf8_lossy(&out.stderr)
 	);
 	let report: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-	let head = &report["benchmarks"]["crates/swole/benches/fixture.rs::alone"]["head"];
+	assert_eq!(report["schema_version"], 4);
+	assert!(report["clock_resolution_ns"].as_f64().unwrap() > 0.0, "{report}");
+	let alone = &report["benchmarks"]["crates/swole/benches/fixture.rs::alone"];
+	assert_eq!(alone["windows"], serde_json::json!({"head": {"window": "sample"}}));
+	let head = &alone["head"];
 	assert!(head["time"].is_object(), "{head}");
 	// Hardware counters carry a `:u`/`:uk` ring suffix or an `edge ` prefix.
 	assert!(

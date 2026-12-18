@@ -5,7 +5,9 @@ default:
     @just --list
 
 # Lint the crates, the workflows, the flake, and the quest tree.
-check: clippy
+check: clippy _lint
+
+_lint:
     cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
     cargo fmt --all --check
     cargo shear
@@ -15,16 +17,22 @@ check: clippy
     cmp LICENSE-MIT crates/cargo-swole/LICENSE-MIT && cmp LICENSE-APACHE crates/cargo-swole/LICENSE-APACHE
     ! git ls-files -s crates/cargo-swole/LICENSE-MIT crates/cargo-swole/LICENSE-APACHE | grep -v '^100644 '
     # Every action pins a release's commit and names its tag, which Dependabot moves; it cannot move a branch's.
+    # The public runners admit our reusable queue build only from main.
     # yq parses every form of a job's, step's, or composite step's `uses`, such as a quoted key or an inline mapping.
-    find .github \( -name '*.yml' -o -name '*.yaml' \) -exec yq e --no-doc '((.jobs[]? | (.uses, .steps[]?.uses)), .runs.steps[]?.uses) | select(. != null) | filename + ":" + (line | tostring) + ": " + . + " #" + line_comment' {} + | { ! grep -vE '^[^:]+:[0-9]+: (\./\S+ #.*|[^ #]+@[0-9a-f]{40} #([a-z-]+-)?v[0-9]\S*)$'; }
+    find .github \( -name '*.yml' -o -name '*.yaml' \) -exec yq e --no-doc '((.jobs[]? | (.uses, .steps[]?.uses)), .runs.steps[]?.uses) | select(. != null) | filename + ":" + (line | tostring) + ": " + . + " #" + line_comment' {} + | { ! grep -vE -e '^\.github/workflows/queue\.yml:[0-9]+: kixel-ai/swole/\.github/workflows/queue-build\.yml@main #$' -e '^[^:]+:[0-9]+: (\./\S+ #.*|[^ #]+@[0-9a-f]{40} #([a-z-]+-)?v[0-9]\S*)$'; }
     taplo format --check
     nixfmt --check flake.nix
     quest check
 
-# Lint the Rust code, the one lint that differs on each host, as CI's macOS job runs it.
+# Cargo prints preload warnings from build.rs even when build.warnings cannot deny them.
+warnings := """awk '{ print > "/dev/stderr" } /^warning: cargo-swole@/ { found = 1 } END { exit found }'"""
+
+# Keep the wrapper local to Cargo so child workspaces choose their own lint policy.
+lint_flags := "--config 'build.rustc-workspace-wrapper=\"clippy-driver\"' --config 'build.warnings=\"deny\"'"
+
+# Lint the host Rust targets without building test binaries.
 clippy:
-    # Cargo prints, without failing on them, the warnings of the libraries build.rs compiles.
-    cargo clippy --color=never --locked --workspace --all-targets -- -D warnings 2>&1 | awk '{ print > "/dev/stderr" } /^warning: cargo-swole@/ { found = 1 } END { exit found }'
+    cargo clippy --color=never --locked --workspace --all-targets -- -D warnings 2>&1 | {{warnings}}
 
 # Run the tests, which count under SwoleSim, and the harness's fixture once natively.
 # Named target kinds, unlike `--all-targets`, honor a target's `test = false`.
@@ -33,14 +41,14 @@ clippy:
 [positional-arguments]
 test *args:
     if [[ $# -eq 0 || "$*" == --no-run ]]; then targets=(--tests --benches --examples); else targets=(--tests); fi; \
-    cargo test --locked --workspace "${targets[@]}" "$@"
+    cargo test --color=never --locked --workspace {{lint_flags}} "${targets[@]}" "$@" 2>&1 | {{warnings}}
 
 # Run the doc tests, whose `compile_fail` proves a counter's name is checked as it compiles.
 doc:
-    cargo test --locked --workspace --doc
+    cargo test --color=never --locked --workspace {{lint_flags}} --doc 2>&1 | {{warnings}}
 
 # Run what CI runs: lint, then test.
-ci: check test doc
+ci: _lint test doc
 
 # Run swole from the development checkout: `just run sim --out metrics.json`.
 run *args:

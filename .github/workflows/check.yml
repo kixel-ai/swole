@@ -81,7 +81,6 @@ jobs:
         with:
           path: *cargo-paths
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
-      - run: nix develop --command just clippy
       - run: nix develop --command just test
       - run: nix develop --command just doc
       - if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
@@ -92,7 +91,7 @@ jobs:
 
   # Lint and exercise the native Windows paths after landing, where Linux's cross-clippy can't see
   # a broken spawn, pin, or path. No Nix here, so rustup installs rust-toolchain.toml's pin,
-  # and the commands are `just clippy` and `just test`'s.
+  # and we run the Cargo command from `just test`.
   windows:
     runs-on: windows-2025
     if: ${{ !inputs.kodecs }}
@@ -109,8 +108,7 @@ jobs:
           path: *cargo-paths
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
       - run: rustup toolchain install
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace --tests --benches --examples
+      - run: cargo test --locked --workspace --config 'build.rustc-workspace-wrapper="clippy-driver"' --config 'build.warnings="deny"' --tests --benches --examples
       - if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -166,21 +164,22 @@ jobs:
       - name: Report benchmark changes
         run: |
           changes=$(jq -r '
-            if .schema_version != 3 or .mode != "bench" or (.benchmarks | length) == 0 then
-              error("expected a nonempty swole bench report (schema 3)")
+            if .schema_version != 4 or .mode != "bench" or (.benchmarks | length) == 0 then
+              error("expected a nonempty swole bench report (schema 4)")
             else .benchmarks | to_entries[] end
             | select(.value.base and .value.head)
             | .value.change as $change
             | if $change.unit != "head/base" or ([$change.value, $change.lower, $change.upper] | any(type != "number"))
-                or ($change.verdict | IN("unchanged", "slower", "faster") | not) then
+                or ($change.verdict | IN("unchanged", "slower", "faster", "unresolved") | not)
+                or ($change.verdict == "unresolved" and ($change.reason | type != "string")) then
                 error("invalid change for \(.key)")
               else . end
-            | select($change.verdict != "unchanged")
+            | select($change.verdict == "slower" or $change.verdict == "faster")
             | "- `\(.key)` · \($change.verdict) \($change.value)× [\($change.lower), \($change.upper)]"
           ' "$RUNNER_TEMP/bench.json")
           printf 'Benchmark changes past 2%% across their interval (head/base, 95%% interval)\n\n%s\n\n' "${changes:-none}" |
             tee -a "$GITHUB_STEP_SUMMARY"
           jq -r '"| benchmark | change | interval | verdict |", "|---|---:|---:|---|",
             (.benchmarks | to_entries[] | .value.change as $c
-              | "| \(.key) | \($c.value) | \($c.lower) to \($c.upper) | \($c.verdict) |")' \
+              | "| \(.key) | \($c.value) | \($c.lower) to \($c.upper) | \($c.verdict)\(if $c.verdict == "unresolved" then " (\($c.reason))" else "" end) |")' \
             "$RUNNER_TEMP/bench.json" | tee -a "$GITHUB_STEP_SUMMARY"

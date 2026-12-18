@@ -22,6 +22,7 @@ use windows_sys::Win32::{
 		CreateDirectoryW, DELETE, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, WRITE_DAC, WRITE_OWNER,
 	},
 	System::{
+		Performance::QueryPerformanceFrequency,
 		SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION},
 		SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
 		Threading::{
@@ -485,6 +486,22 @@ fn set_affinity(process: HANDLE, cpus: &[usize]) -> Result<(), String> {
 		));
 	}
 	Ok(())
+}
+
+/// The host monotonic clock's tick resolution in nanoseconds, from `QueryPerformanceFrequency`.
+pub(crate) fn clock_resolution_ns() -> Result<f64, String> {
+	let mut freq = 0i64;
+	// SAFETY: `freq` is a valid writable `i64`.
+	if unsafe { QueryPerformanceFrequency(&mut freq) } == 0 {
+		return Err(format!(
+			"cannot read QueryPerformanceFrequency: {}",
+			std::io::Error::last_os_error()
+		));
+	}
+	if freq <= 0 {
+		return Err(format!("QueryPerformanceFrequency reported invalid frequency: {freq}"));
+	}
+	Ok(1e9 / freq as f64)
 }
 
 #[cfg(test)]

@@ -36,7 +36,7 @@ const PROTOCOL_VAR: &str = "SWOLE_PROTOCOL";
 
 /// The version of the environment and stdout contract between this harness and swole's runner,
 /// raised only when a change to it breaks a release of either: the runner's own copy must equal it.
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 
 /// What a listing prints first, before the harness's [`PROTOCOL`], which the runner requires to
 /// equal its own.
@@ -61,11 +61,12 @@ const SAMPLE: &str = "swole sample ";
 /// what the time holds alone.
 const PROFILE: &str = "SWOLE_PROFILE";
 
-/// What a timed run prints before its first sample, when it profiles as `SWOLE_PROFILE` asks,
-/// with what its clock brackets: `sample`, a sample's calls at once, `call`, each call alone, or
-/// `own`, each run of a benchmark that times itself. Every window but `own` starts the events
-/// inside the harness's clock and stops them there, so what they record lies within its time.
-const PROFILES: &str = "swole profiles ";
+/// What a timed run prints before its first sample, with what its clock brackets: `sample`, a
+/// sample's calls at once, `call <reasons>`, each call alone with the comma-separated reasons it
+/// runs per-call (`setup`, `before`, `after`, `input_drop`, `output_drop`), or `own`, each run of
+/// a benchmark that times itself. Every window but `own` starts any profile events inside the
+/// harness's clock and stops them there, so what they record lies within its time.
+const WINDOW: &str = "swole window ";
 
 /// What a run prints before a value a benchmark's [`Counter`] recorded over a call, or over a
 /// sample's calls, the counter's name, and the benchmark's name, a line for each counter added to.
@@ -266,9 +267,7 @@ fn run() -> Result<(), String> {
 		if sampler.self_timed() {
 			first.push_str(&format!("\n{OWN_TIMER}{name}"));
 		}
-		if profiled {
-			first.push_str(&format!("\n{PROFILES}{}", sampler.window()));
-		}
+		first.push_str(&format!("\n{WINDOW}{}", sampler.window()));
 		return serve(&name, sampler, first, std::io::stdin().lock(), std::io::stdout(), true);
 	}
 	let counters = number(COUNTERS)?;
@@ -702,7 +701,7 @@ fn serve(
 			// The wall clock only where one clock times the whole sample: a step, setup, or drop
 			// between calls, or a benchmark's own timer, leaves the sample wider than its time, so
 			// how busy the sample kept the CPUs would not explain that time.
-			if sampler.window() == "sample" {
+			if sampler.window() == __private::Window::Sample {
 				format!("\n{RUSAGE}{}\n{WALL}{}", used.fields(), wall.as_nanos())
 			} else {
 				format!("\n{RUSAGE}{}", used.fields())
@@ -879,6 +878,70 @@ pub mod __private {
 		}
 	}
 
+	/// Why a benchmark's wall-clock timing brackets each call alone instead of a whole sample.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	pub struct CallReasons(u8);
+
+	impl CallReasons {
+		pub const EMPTY: Self = Self(0);
+		pub const SETUP: Self = Self(1 << 0);
+		pub const BEFORE: Self = Self(1 << 1);
+		pub const AFTER: Self = Self(1 << 2);
+		pub const INPUT_DROP: Self = Self(1 << 3);
+		pub const OUTPUT_DROP: Self = Self(1 << 4);
+
+		const ALL: [(Self, &'static str); 5] = [
+			(Self::SETUP, "setup"),
+			(Self::BEFORE, "before"),
+			(Self::AFTER, "after"),
+			(Self::INPUT_DROP, "input_drop"),
+			(Self::OUTPUT_DROP, "output_drop"),
+		];
+
+		pub const fn is_empty(self) -> bool {
+			self.0 == 0
+		}
+
+		pub const fn with(self, other: Self, enabled: bool) -> Self {
+			if enabled { Self(self.0 | other.0) } else { self }
+		}
+	}
+
+	impl Display for CallReasons {
+		fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+			let mut first = true;
+			for (bit, name) in Self::ALL {
+				if self.0 & bit.0 != 0 {
+					if !first {
+						f.write_str(",")?;
+					}
+					f.write_str(name)?;
+					first = false;
+				}
+			}
+			Ok(())
+		}
+	}
+
+	/// What a timed sampler's clock brackets: a whole `sample`, each `call` with why, or its `own`
+	/// timer.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	pub enum Window {
+		Sample,
+		Call(CallReasons),
+		Own,
+	}
+
+	impl Display for Window {
+		fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+			match self {
+				Self::Sample => f.write_str("sample"),
+				Self::Call(reasons) => write!(f, "call {reasons}"),
+				Self::Own => f.write_str("own"),
+			}
+		}
+	}
+
 	/// A case set up, which runs its benchmark once counted or many times timed.
 	pub trait Sampler {
 		/// Calls the benchmark once between the meter's requests.
@@ -887,10 +950,10 @@ pub mod __private {
 		fn time(&mut self, iterations: u64) -> u64;
 		/// Whether the benchmark returns its own time, rather than its calls' wall clock.
 		fn self_timed(&self) -> bool {
-			false
+			self.window() == Window::Own
 		}
-		/// What its clock brackets, as a profile says: `sample`, `call`, or `own`.
-		fn window(&self) -> &'static str;
+		/// What its clock brackets: `sample`, `call` with why, or `own`.
+		fn window(&self) -> Window;
 	}
 
 	/// Brackets one case with Callgrind's client requests, so SwoleSim, which serves them, counts
@@ -1163,14 +1226,6 @@ pub mod __private {
 		setup: bool,
 	}
 
-	impl<M, F> Fresh<M, F> {
-		/// Whether a sample builds every call's input before the first call: clones of the
-		/// argument, with nothing to drop.
-		fn batched<I, O>(&self) -> bool {
-			!self.setup && !std::mem::needs_drop::<I>() && !std::mem::needs_drop::<O>()
-		}
-	}
-
 	impl<I, O, M: FnMut() -> I, F: FnMut(I) -> O> Sampler for Fresh<M, F> {
 		fn count(&mut self, meter: &Meter) {
 			let input = (self.make)();
@@ -1180,8 +1235,16 @@ pub mod __private {
 			drop(output);
 		}
 
-		fn window(&self) -> &'static str {
-			if self.batched::<I, O>() { "sample" } else { "call" }
+		fn window(&self) -> Window {
+			let reasons = CallReasons::EMPTY
+				.with(CallReasons::SETUP, self.setup)
+				.with(CallReasons::INPUT_DROP, std::mem::needs_drop::<I>())
+				.with(CallReasons::OUTPUT_DROP, std::mem::needs_drop::<O>());
+			if reasons.is_empty() {
+				Window::Sample
+			} else {
+				Window::Call(reasons)
+			}
 		}
 
 		fn time(&mut self, iterations: u64) -> u64 {
@@ -1196,7 +1259,7 @@ pub mod __private {
 	impl<I, O, M: FnMut() -> I, F: FnMut(I) -> O> Fresh<M, F> {
 		/// Times `iterations` calls, starting and stopping a profile's events when `PROFILED`.
 		fn timed<const PROFILED: bool>(&mut self, iterations: u64) -> u64 {
-			if self.batched::<I, O>() {
+			if self.window() == Window::Sample {
 				// Clones with nothing to drop, so one clock around every call, the clones built
 				// before it and their vector freed after it.
 				let mut inputs: Vec<I> = (0..iterations).map(|_| (self.make)()).collect();
@@ -1249,11 +1312,15 @@ pub mod __private {
 			}
 		}
 
-		fn window(&self) -> &'static str {
-			if self.before.is_none() && self.after.is_none() && !std::mem::needs_drop::<O>() {
-				"sample"
+		fn window(&self) -> Window {
+			let reasons = CallReasons::EMPTY
+				.with(CallReasons::BEFORE, self.before.is_some())
+				.with(CallReasons::AFTER, self.after.is_some())
+				.with(CallReasons::OUTPUT_DROP, std::mem::needs_drop::<O>());
+			if reasons.is_empty() {
+				Window::Sample
 			} else {
-				"call"
+				Window::Call(reasons)
 			}
 		}
 
@@ -1269,7 +1336,7 @@ pub mod __private {
 	impl<I, O, F: FnMut(&mut I) -> O> Kept<I, F> {
 		/// Times `iterations` calls, starting and stopping a profile's events when `PROFILED`.
 		fn timed<const PROFILED: bool>(&mut self, iterations: u64) -> u64 {
-			if self.before.is_none() && self.after.is_none() && !std::mem::needs_drop::<O>() {
+			if self.window() == Window::Sample {
 				// No step and nothing to drop, so one clock around every call.
 				let start = clock::<PROFILED>();
 				for _ in 0..iterations {
@@ -1316,12 +1383,8 @@ pub mod __private {
 			own(|| (self.call)(input, Iterations(iterations)))
 		}
 
-		fn self_timed(&self) -> bool {
-			true
-		}
-
-		fn window(&self) -> &'static str {
-			"own"
+		fn window(&self) -> Window {
+			Window::Own
 		}
 	}
 
@@ -1343,12 +1406,8 @@ pub mod __private {
 			own(|| (self.call)(&mut self.input, Iterations(iterations)))
 		}
 
-		fn self_timed(&self) -> bool {
-			true
-		}
-
-		fn window(&self) -> &'static str {
-			"own"
+		fn window(&self) -> Window {
+			Window::Own
 		}
 	}
 
@@ -1522,21 +1581,83 @@ mod tests {
 
 	#[test]
 	fn runs_only_for_a_runner_of_its_own_protocol() {
-		assert_eq!(PROTOCOL, 1);
-		assert!(same_protocol(Some("1".into())).is_ok());
-		let older = same_protocol(Some("0".into())).unwrap_err();
-		assert!(older.contains("speaks protocol 0"), "{older}");
+		assert_eq!(PROTOCOL, 2);
+		assert!(same_protocol(Some("2".into())).is_ok());
+		let older = same_protocol(Some("1".into())).unwrap_err();
+		assert!(older.contains("speaks protocol 1"), "{older}");
 		assert!(
 			older.contains(&format!("--version {}", env!("CARGO_PKG_VERSION"))),
 			"{older}"
 		);
-		let newer = same_protocol(Some("2".into())).unwrap_err();
-		assert!(newer.contains("speaks protocol 2"), "{newer}");
+		let newer = same_protocol(Some("3".into())).unwrap_err();
+		assert!(newer.contains("speaks protocol 3"), "{newer}");
 		assert!(newer.contains("cargo update -p swole"), "{newer}");
-		let garbled = same_protocol(Some("one".into())).unwrap_err();
-		assert!(garbled.contains("speaks protocol one"), "{garbled}");
+		let garbled = same_protocol(Some("two".into())).unwrap_err();
+		assert!(garbled.contains("speaks protocol two"), "{garbled}");
 		let old = same_protocol(None).unwrap_err();
 		assert!(old.contains("predates"), "{old}");
+	}
+
+	#[test]
+	fn declares_each_samplers_timing_window_and_call_reasons() {
+		assert_eq!(cloned(|| (), |()| 1u64).window().to_string(), "sample");
+		assert_eq!(kept(0u64, |n: &mut u64| *n, None, None).window().to_string(), "sample");
+		assert_eq!(
+			cloned(|| (), |()| String::new()).window().to_string(),
+			"call output_drop"
+		);
+		assert_eq!(
+			cloned(String::new, |s: String| s.len()).window().to_string(),
+			"call input_drop"
+		);
+		assert_eq!(
+			cloned(String::new, |s: String| s).window().to_string(),
+			"call input_drop,output_drop"
+		);
+		assert_eq!(fresh(|| 0u64, |n: u64| n).window().to_string(), "call setup");
+		assert_eq!(
+			fresh(String::new, |s: String| s).window().to_string(),
+			"call setup,input_drop,output_drop"
+		);
+		assert_eq!(
+			kept(0u64, |_: &mut u64| String::new(), None, None).window().to_string(),
+			"call output_drop"
+		);
+		assert_eq!(
+			kept(0u64, |n: &mut u64| *n, step(|_: &mut u64| {}), None)
+				.window()
+				.to_string(),
+			"call before"
+		);
+		assert_eq!(
+			kept(0u64, |n: &mut u64| *n, None, step(|_: &mut u64| {}))
+				.window()
+				.to_string(),
+			"call after"
+		);
+		assert_eq!(
+			kept(
+				0u64,
+				|_: &mut u64| String::new(),
+				step(|_: &mut u64| {}),
+				step(|_: &mut u64| {}),
+			)
+			.window()
+			.to_string(),
+			"call before,after,output_drop"
+		);
+		assert_eq!(
+			fresh_timed(|| (), |(), _: Iterations| Duration::ZERO)
+				.window()
+				.to_string(),
+			"own"
+		);
+		assert_eq!(
+			kept_timed((), |_: &mut (), _: Iterations| Duration::ZERO)
+				.window()
+				.to_string(),
+			"own"
+		);
 	}
 
 	fn nothing() -> Box<dyn Sampler> {

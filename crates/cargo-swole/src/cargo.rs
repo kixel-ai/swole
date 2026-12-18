@@ -44,7 +44,7 @@ const HARNESS_PROTOCOL: &str = "SWOLE_PROTOCOL";
 
 /// The version of the environment and stdout contract between swole's runner and its harness,
 /// raised only when a change to it breaks a release of either: the harness's own copy must equal it.
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 
 /// The variable that has a timed harness target start and stop every perf event swole opened on
 /// it with its clock, so a profile samples what a time holds alone.
@@ -564,14 +564,14 @@ pub(crate) fn add_rustflags(
 
 /// What Cargo gave the probe's build script for one target of a build.
 #[derive(Clone, Debug, PartialEq)]
-struct Probed {
-	target: String,
+pub(crate) struct Probed {
+	pub(crate) target: String,
 	/// `CARGO_ENCODED_RUSTFLAGS`: the rustflags Cargo gives rustc for the target.
 	flags: Vec<String>,
 	/// `CARGO_CFG_TARGET_FEATURE`: the target features rustc enables for them.
 	features: Vec<String>,
 	/// `RUSTC`: the compiler Cargo builds with.
-	rustc: PathBuf,
+	pub(crate) rustc: PathBuf,
 	launch: BTreeMap<String, String>,
 }
 
@@ -640,8 +640,208 @@ const PROBE: &str = r#"fn main() {
 /// directory of its own, so the script always runs; and each run's own `SWOLE_PROBE` value, which
 /// the script reads back, tells a dump of this run from one a cache of Cargo's (a configured
 /// `build.build-dir`, mbx) kept from another.
-fn probe(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result<Vec<Probed>, String> {
+pub(crate) fn probe(dir: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result<Vec<Probed>, String> {
 	probe_with_env(dir, args, env, &[])
+}
+
+pub(crate) fn host_triple(rustc: &Path) -> Result<String, String> {
+	let out = Command::new(rustc)
+		.args(["-vV"])
+		.output()
+		.map_err(|e| format!("cannot run rustc: {e}"))?;
+	if !out.status.success() {
+		return Err(format!("rustc -vV failed ({})", out.status));
+	}
+	String::from_utf8_lossy(&out.stdout)
+		.lines()
+		.find_map(|line| line.strip_prefix("host: "))
+		.map(str::to_owned)
+		.ok_or("rustc -vV printed no host target".to_owned())
+}
+
+pub(crate) fn workspace_wrapper(
+	dir: &Path,
+	args: &[String],
+	env: &BTreeMap<String, String>,
+) -> Result<Option<String>, String> {
+	if let Some(value) = env
+		.get("RUSTC_WORKSPACE_WRAPPER")
+		.or_else(|| env.get("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"))
+	{
+		return Ok((!value.is_empty()).then(|| value.clone()));
+	}
+	let config = config(dir, args, env)?;
+	Ok(config
+		.files
+		.iter()
+		.chain(&config.cli)
+		.rev()
+		.find(|source| {
+			source
+				.table
+				.get("build")
+				.and_then(|v| v.get("rustc-workspace-wrapper"))
+				.is_some()
+		})
+		.and_then(|source| {
+			source
+				.table
+				.get("build")
+				.and_then(|build| build.get("rustc-workspace-wrapper"))
+				.and_then(toml::Value::as_str)
+				.filter(|value| !value.is_empty())
+				.map(str::to_owned)
+		}))
+}
+
+/// Resolves Cargo's target runner, including environment, exact-target, and cfg keys.
+pub(crate) fn runner(
+	dir: &Path,
+	args: &[String],
+	env: &BTreeMap<String, String>,
+	triple: &str,
+	rustc: &Path,
+) -> Result<Vec<OsString>, String> {
+	let key = format!("CARGO_TARGET_{}_RUNNER", triple.replace('-', "_").to_uppercase());
+	if let Some(value) = env.get(&key) {
+		return Ok(parse_runner(value, dir));
+	}
+	let config = config(dir, args, env)?;
+	let mut exact = None;
+	let mut cfg = None;
+	let has_cfg = config.files.iter().chain(&config.cli).any(|source| {
+		source
+			.table
+			.get("target")
+			.and_then(toml::Value::as_table)
+			.is_some_and(|targets| targets.keys().any(|name| name.starts_with("cfg(")))
+	});
+	let features = has_cfg.then(|| rustc_cfg(rustc, triple, dir)).transpose()?;
+	for source in config.files.iter().chain(&config.cli) {
+		let Some(targets) = source.table.get("target").and_then(toml::Value::as_table) else {
+			continue;
+		};
+		if let Some(value) = targets.get(triple).and_then(|v| v.get("runner")) {
+			exact = Some((
+				value.clone(),
+				source.path.as_deref().and_then(Path::parent).and_then(Path::parent),
+			));
+		}
+		for (name, table) in targets {
+			if name.starts_with("cfg(")
+				&& let Some(features) = features.as_ref()
+				&& cfg_matches(name, features)?
+				&& let Some(value) = table.get("runner")
+			{
+				if cfg.is_some() {
+					return Err("several matching target cfg runners".to_owned());
+				}
+				cfg = Some((
+					value.clone(),
+					source.path.as_deref().and_then(Path::parent).and_then(Path::parent),
+				));
+			}
+		}
+	}
+	let value = exact.or(cfg);
+	match value {
+		None => Ok(Vec::new()),
+		Some((toml::Value::String(value), base)) => Ok(parse_runner(&value, base.unwrap_or(dir))),
+		Some((toml::Value::Array(values), base)) => values
+			.iter()
+			.enumerate()
+			.map(|(index, value)| {
+				value
+					.as_str()
+					.map(|value| {
+						if index == 0 {
+							resolve_runner(value, base.unwrap_or(dir))
+						} else {
+							OsString::from(value)
+						}
+					})
+					.ok_or("target runner array contains a non-string".to_owned())
+			})
+			.collect(),
+		Some(_) => Err(format!("target.{triple}.runner is not a string or array")),
+	}
+}
+
+fn parse_runner(value: &str, base: &Path) -> Vec<OsString> {
+	let mut values = value.split_whitespace();
+	let Some(program) = values.next() else {
+		return Vec::new();
+	};
+	std::iter::once(resolve_runner(program, base))
+		.chain(values.map(OsString::from))
+		.collect()
+}
+
+fn resolve_runner(value: &str, base: &Path) -> OsString {
+	if value.contains(std::path::MAIN_SEPARATOR) {
+		base.join(value).into_os_string()
+	} else {
+		OsString::from(value)
+	}
+}
+
+fn rustc_cfg(rustc: &Path, triple: &str, dir: &Path) -> Result<BTreeSet<String>, String> {
+	let out = Command::new(rustc)
+		.args(["--print", "cfg", "--target", triple])
+		.current_dir(dir)
+		.output()
+		.map_err(|e| format!("cannot run rustc: {e}"))?;
+	if !out.status.success() {
+		return Err(format!("rustc --print cfg failed ({})", out.status));
+	}
+	Ok(String::from_utf8_lossy(&out.stdout)
+		.lines()
+		.map(str::to_owned)
+		.collect())
+}
+
+fn cfg_matches(name: &str, features: &BTreeSet<String>) -> Result<bool, String> {
+	let expr = name
+		.strip_prefix("cfg(")
+		.and_then(|s| s.strip_suffix(')'))
+		.ok_or(format!("invalid target cfg {name}"))?;
+	fn eval(expr: &str, f: &BTreeSet<String>) -> bool {
+		let expr = expr.trim();
+		if let Some(inner) = expr.strip_prefix("all(").and_then(|s| s.strip_suffix(')')) {
+			return split_cfg(inner).iter().all(|x| eval(x, f));
+		}
+		if let Some(inner) = expr.strip_prefix("any(").and_then(|s| s.strip_suffix(')')) {
+			return split_cfg(inner).iter().any(|x| eval(x, f));
+		}
+		if let Some(inner) = expr.strip_prefix("not(").and_then(|s| s.strip_suffix(')')) {
+			return !eval(inner, f);
+		}
+		f.contains(expr) || f.contains(&expr.replace(' ', ""))
+	}
+	Ok(eval(expr, features))
+}
+
+fn split_cfg(text: &str) -> Vec<&str> {
+	let mut out = Vec::new();
+	let mut start = 0;
+	let mut depth = 0;
+	let mut quote = false;
+	for (i, c) in text.char_indices() {
+		match c {
+			'"' => quote = !quote,
+			'(' if !quote => depth += 1,
+			')' if !quote => depth -= 1,
+			',' if !quote && depth == 0 => {
+				out.push(text[start..i].trim());
+				start = i + 1;
+			}
+			_ => {}
+		}
+	}
+	if start < text.len() {
+		out.push(text[start..].trim());
+	}
+	out
 }
 
 fn probe_with_env(
@@ -1726,8 +1926,7 @@ pub(crate) enum Setting {
 	Target,
 }
 
-/// Which `--config` among Cargo's `args`, run from `dir`, sets `setting`, if any: what
-/// cargo-config2, reading the files and the environment, cannot see.
+/// Which `--config` among Cargo's `args`, run from `dir`, sets `setting`, if any.
 pub(crate) fn configured_cli(dir: &Path, args: &[String], setting: Setting) -> Result<Option<String>, String> {
 	let config = config(dir, args, &BTreeMap::new())?;
 	Ok(config
@@ -2346,8 +2545,8 @@ mod tests {
 
 	#[test]
 	fn lists_each_benchmark_a_target_ran() {
-		assert_eq!(PROTOCOL, 1);
-		let version = "\nswole protocol 1\n";
+		assert_eq!(PROTOCOL, 2);
+		let version = "\nswole protocol 2\n";
 		assert_eq!(ran(version).unwrap(), Some(Vec::new()));
 		let out = format!(
 			"a benchmark's own line{version}swole ran benches/a.rs::f[1]\nswole ran benches/a.rs::m::g\nlast time swole ran this benchmark\n"
@@ -2363,14 +2562,14 @@ mod tests {
 		let old = ran("swole ran benches/a.rs::f\n").unwrap_err();
 		assert!(old.contains("predates"), "{old}");
 		assert!(old.contains("cargo update -p swole"), "{old}");
-		let older = ran("swole protocol 0\nswole ran benches/a.rs::f\n").unwrap_err();
-		assert!(older.contains("speaking protocol 0"), "{older}");
+		let older = ran("swole protocol 1\nswole ran benches/a.rs::f\n").unwrap_err();
+		assert!(older.contains("speaking protocol 1"), "{older}");
 		assert!(older.contains("cargo update -p swole"), "{older}");
-		let newer = ran("swole protocol 2\nswole ran benches/a.rs::f\n").unwrap_err();
-		assert!(newer.contains("speaking protocol 2"), "{newer}");
+		let newer = ran("swole protocol 3\nswole ran benches/a.rs::f\n").unwrap_err();
+		assert!(newer.contains("speaking protocol 3"), "{newer}");
 		assert!(newer.contains("cargo install --locked cargo-swole"), "{newer}");
 		// A benchmark's own line that looks like the record comes before the harness's.
-		let own = format!("swole protocol 0{version}swole ran benches/a.rs::f\n");
+		let own = format!("swole protocol 1{version}swole ran benches/a.rs::f\n");
 		assert!(ran(&own).is_ok());
 	}
 
@@ -2595,7 +2794,7 @@ mod tests {
 		assert!(!string_runner(&inner, &env, "x86_64-unknown-linux-gnu").unwrap());
 		std::fs::remove_file(&config).unwrap();
 
-		// Only a `--config` is what cargo-config2 cannot see.
+		// The probe cannot account for a runner injected by a command-line config.
 		std::fs::write(&config, "[build]\ntarget = \"x\"\n").unwrap();
 		assert_eq!(configured_cli(&inner, &[], Setting::Target).unwrap(), None);
 		let found = configured_cli(&inner, &args(&["--config", "build.target='x'"]), Setting::Target).unwrap();

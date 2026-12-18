@@ -121,6 +121,24 @@ fn refuses_what_it_cannot_build() {
 	}
 }
 
+#[cfg(unix)]
+#[test]
+fn refuses_a_configured_workspace_wrapper_before_running_it() {
+	let dir = fixture("swole-check-wrapper", ABORTS);
+	std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+	let wrapper = dir.join("wrapper");
+	std::fs::write(&wrapper, "#!/bin/sh\nshift\nexec rustc \"$@\"\n").unwrap();
+	use std::os::unix::fs::PermissionsExt;
+	std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+	std::fs::write(
+		dir.join(".cargo/config.toml"),
+		format!("[build]\nrustc-workspace-wrapper = {:?}\n", wrapper),
+	)
+	.unwrap();
+	let (ok, report) = run(&dir, "check", &[]);
+	assert!(!ok && report.contains("already wraps rustc in"), "{report}");
+}
+
 /// What Cargo prints for each crate it compiles.
 #[cfg(unix)]
 const COMPILING: &str = "Compiling ";

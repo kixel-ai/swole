@@ -122,7 +122,7 @@ fn main() {
 			output.status
 		);
 		// Cargo hides a build script's output, and shows its warnings only in swole's own
-		// workspace, where `just clippy` fails on them.
+		// workspace, where `just test` and `just clippy` fail on them.
 		for line in stderr.lines().filter(|line| !line.ends_with("emitted")) {
 			println!("cargo::warning={name}: {line}");
 		}

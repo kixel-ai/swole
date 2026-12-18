@@ -335,12 +335,19 @@ fn launch(
 		.iter()
 		.map(|(key, value)| [key.as_bytes(), b"=", value.as_bytes()].concat())
 		.collect();
-	let mut launch = process::Launch::new(
-		staged.map(|(reports, _)| reports.to_owned()),
-		staged.map(|(_, staged)| staged.aliases()),
-		cpu.to_owned(),
-		detail,
-	);
+	// The guest may change directory before reporting or starting another image.
+	let reports = staged
+		.map(|(dir, _)| {
+			dir.canonicalize()
+				.map_err(|e| format!("cannot resolve {}: {e}", dir.display()))
+		})
+		.transpose()?;
+	let aliases = staged.map(|(_, staged)| {
+		let aliases = staged.aliases();
+		assert!(aliases.is_absolute());
+		aliases
+	});
+	let mut launch = process::Launch::new(reports, aliases, cpu.to_owned(), detail);
 	if let Some((_, staged)) = staged {
 		let real = staged
 			.path()

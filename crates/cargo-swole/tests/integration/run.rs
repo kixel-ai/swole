@@ -39,12 +39,51 @@ unsafe extern "C" {
 /// pair runs the same instructions but for its caches' or branch predictor's hits.
 fn fixture() {
 	let Ok(list) = std::env::var(FIXTURE) else { return };
+	if list == "series=1000" {
+		assert!(std::env::var_os("INVOCATION_ID").is_none());
+		std::hint::black_box(std::env::var("SIM_SETUP_INPUT").unwrap());
+	}
 	// A program counts as swole says, never as a caller's harness variable would have it time.
 	assert!(
 		std::env::var_os("SWOLE_TIME").is_none(),
 		"the program inherited SWOLE_TIME"
 	);
 	match list.as_str() {
+		"chdir-parent" | "fchdir-parent" => {
+			use std::os::fd::AsRawFd;
+			use std::os::unix::process::CommandExt;
+			let missing = std::env::set_current_dir("missing").unwrap_err();
+			assert_eq!(missing.raw_os_error(), Some(libc::ENOENT));
+			if list == "chdir-parent" {
+				std::env::set_current_dir("..").unwrap();
+			} else {
+				let parent = std::fs::File::open("..").unwrap();
+				// SAFETY: the directory remains open through the call.
+				assert_eq!(unsafe { libc::fchdir(parent.as_raw_fd()) }, 0);
+			}
+			assert_eq!(std::fs::read("input").unwrap(), b"parent");
+			panic!("{}", Command::new("./payload").env(FIXTURE, "cwd=10").exec());
+		}
+		"chdir-measured" | "fchdir-measured" | "chdir-pinned" | "fchdir-pinned" | "fchdir-virtual" => {
+			use std::os::fd::AsRawFd;
+			let pinned = "/tmp/swole-0000000000000000";
+			let path = match list.as_str() {
+				"fchdir-virtual" => "/proc/self/maps",
+				"chdir-pinned" | "fchdir-pinned" => pinned,
+				_ => ".",
+			};
+			let file = list.starts_with('f').then(|| std::fs::File::open(path).unwrap());
+			if list.ends_with("-measured") {
+				request(START_INSTRUMENTATION, 0);
+			}
+			if let Some(file) = file {
+				// SAFETY: the descriptor is live.
+				unsafe { libc::fchdir(file.as_raw_fd()) };
+			} else {
+				std::env::set_current_dir(path).unwrap();
+			}
+			panic!("unexpected directory change");
+		}
 		"exit-main" => {
 			std::thread::spawn(|| {
 				request(START_INSTRUMENTATION, 0);
@@ -55,6 +94,93 @@ fn fixture() {
 			// SAFETY: end only this thread, as pthread_exit does after cleanup.
 			unsafe { libc::syscall(libc::SYS_exit, 0) };
 			unreachable!();
+		}
+		"poll-host" | "poll-measured" | "poll-mixed" => {
+			// SAFETY: the arrays and byte buffers cover each call and stay live through the joins.
+			unsafe {
+				let mut pipe = [-1; 2];
+				assert_eq!(libc::pipe(pipe.as_mut_ptr()), 0);
+				let read = libc::dup(pipe[0]);
+				assert!(read >= 0);
+				libc::close(pipe[0]);
+				let mut pair = [-1; 2];
+				assert_eq!(
+					libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()),
+					0
+				);
+				let entry = |fd| libc::pollfd {
+					fd,
+					events: libc::POLLIN,
+					revents: -1,
+				};
+				let mut fds = [entry(read), entry(-2), entry(libc::dup(pair[0]))];
+				if list == "poll-host" {
+					fds[0] = entry(0);
+				} else if list == "poll-measured" {
+					request(START_INSTRUMENTATION, 0);
+				}
+				assert_eq!(libc::poll(fds.as_mut_ptr(), 3, 0), 0);
+				assert!(fds.iter().all(|p| p.revents == 0));
+				// A timeout ends a wait on the guest clock alone, and one with a pipe on the host's.
+				assert_eq!(libc::poll(&raw mut fds[2], 1, 10), 0);
+				assert_eq!(libc::poll(fds.as_mut_ptr(), 3, 1), 0);
+				for (index, writer) in [(2, pair[1]), (0, pipe[1])] {
+					let worker =
+						std::thread::spawn(move || assert_eq!(libc::write(writer, b"x".as_ptr().cast(), 1), 1));
+					assert_eq!(libc::ppoll(fds.as_mut_ptr(), 3, std::ptr::null(), std::ptr::null()), 1);
+					assert_eq!(fds[index].revents, libc::POLLIN);
+					let mut byte = 0u8;
+					assert_eq!(libc::read(fds[index].fd, (&raw mut byte).cast(), 1), 1);
+					worker.join().unwrap();
+				}
+				// A socket reports the normal-data bits Linux's do.
+				let mut out = libc::pollfd {
+					fd: pair[0],
+					events: libc::POLLOUT | libc::POLLWRNORM,
+					revents: 0,
+				};
+				assert_eq!(libc::poll(&raw mut out, 1, 0), 1);
+				assert_eq!(out.revents, libc::POLLOUT | libc::POLLWRNORM);
+				// A number closed before or during the wait reads as invalid.
+				let mut wake = [-1; 2];
+				assert_eq!(libc::pipe(wake.as_mut_ptr()), 0);
+				let copy = libc::dup(pair[0]);
+				let mut closing = [entry(wake[0]), entry(copy)];
+				let worker = std::thread::spawn(move || {
+					libc::close(copy);
+					assert_eq!(libc::write(wake[1], b"x".as_ptr().cast(), 1), 1);
+				});
+				assert!(libc::ppoll(closing.as_mut_ptr(), 2, std::ptr::null(), std::ptr::null()) >= 1);
+				assert_eq!(closing[1].revents, libc::POLLNVAL);
+				worker.join().unwrap();
+				// GStreamer's plugin loader flushes its pipe with fsync, which Linux refuses.
+				for sync in [libc::fsync, libc::fdatasync] {
+					assert_eq!(sync(pipe[1]), -1);
+					assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINVAL));
+				}
+				let file = std::fs::File::create("synced").unwrap();
+				assert_eq!(libc::fsync(std::os::fd::AsRawFd::as_raw_fd(&file)), 0);
+				libc::close(pair[1]);
+				libc::close(pipe[1]);
+				fds[2].events = 0;
+				assert_eq!(libc::poll(fds.as_mut_ptr(), 3, 0), 2);
+				assert_eq!(fds[2].revents, libc::POLLHUP);
+				assert_eq!(fds[0].revents, libc::POLLHUP);
+				request(START_INSTRUMENTATION, 0);
+				std::hint::black_box(42);
+				request(STOP_INSTRUMENTATION, 0);
+				request(DUMP_STATS_AT, c"mixed".as_ptr() as u64);
+			}
+			return;
+		}
+		"sync-measured" => {
+			let mut pipe = [-1; 2];
+			// SAFETY: the array holds both descriptors.
+			assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+			request(START_INSTRUMENTATION, 0);
+			// SAFETY: fsync takes any descriptor.
+			unsafe { libc::fsync(pipe[1]) };
+			panic!("unexpected sync");
 		}
 		"spawn-command" => {
 			assert!(Command::new("true").status().unwrap().success());
@@ -238,10 +364,13 @@ fn fork_reactor(case: &str) {
 		};
 		assert_eq!(libc::epoll_ctl(poll, libc::EPOLL_CTL_ADD, event, &mut watch), 0);
 		match case {
-			"fork-reactor-use" => spawn(|| {
-				libc::write(event, [1u64].as_ptr().cast(), 8);
-			}),
-			"fork-reactor-exec" => {}
+			"fork-reactor-use" => {
+				eprintln!("fixture eventfd {event}");
+				spawn(|| {
+					libc::write(event, [1u64].as_ptr().cast(), 8);
+				});
+			}
+			"fork-reactor-exec" => eprintln!("fixture eventfd {kept}"),
 			_ => {
 				spawn(|| {
 					// What the child does to its copies leaves its parent's alone.
@@ -317,6 +446,72 @@ fn command(dir: &Path, benches: &str, wrap: &str, args: &[&str]) -> Command {
 		.current_dir(dir)
 		.env_remove("GITHUB_STEP_SUMMARY");
 	command
+}
+
+#[test]
+fn swolesim_chdir_before_exec() {
+	let dir = scratch("chdir");
+	let child = dir.join("child");
+	std::fs::create_dir(&child).unwrap();
+	std::fs::write(dir.join("input"), "parent").unwrap();
+	std::os::unix::fs::symlink(std::env::current_exe().unwrap(), dir.join("payload")).unwrap();
+	let count = |cwd: &Path, case| {
+		let out = bench(cwd, case, "", &["--report", "report.json"]);
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		counted(&cwd.join("report.json"))[0].1
+	};
+	let direct = count(&dir, "cwd=10");
+	assert_eq!(count(&child, "chdir-parent"), direct);
+	assert_eq!(count(&child, "fchdir-parent"), direct);
+	assert_ne!(count(&child, "cwd=10"), direct);
+}
+
+#[test]
+fn swolesim_chdir_refusals() {
+	let dir = scratch("chdir-refusals");
+	for (case, reason) in [
+		("chdir-measured", "its measured call called chdir"),
+		("fchdir-measured", "its measured call called fchdir"),
+		("chdir-pinned", "under SwoleSim's pinned directory"),
+		("fchdir-pinned", "under SwoleSim's pinned directory"),
+		("fchdir-virtual", "unsupported fchdir on guest descriptor"),
+	] {
+		let out = bench(&dir, case, "", &[]);
+		let stderr = String::from_utf8_lossy(&out.stderr);
+		assert!(!out.status.success() && stderr.contains(reason), "{case}: {stderr}");
+	}
+}
+
+#[test]
+fn swolesim_program_series_ignore_the_launch_id() {
+	let dir = scratch("program-series");
+	let run = |id: &str, value: &str| {
+		let out = command(
+			&dir,
+			"series=1000",
+			"",
+			&["--report", "report.json", "--out", "metrics.json"],
+		)
+		.env("INVOCATION_ID", id)
+		.env("SIM_SETUP_INPUT", value)
+		.output()
+		.unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let read =
+			|file: &str| serde_json::from_slice::<serde_json::Value>(&std::fs::read(dir.join(file)).unwrap()).unwrap();
+		let report = read("report.json");
+		let row = &report["benchmarks"]["series"];
+		let env = row["env"].as_str().unwrap().to_owned();
+		let units = read("metrics.json")["units"].clone();
+		assert!(units.as_object().unwrap().keys().any(|key| key.contains(&env)));
+		(row["head"]["instructions"]["value"].as_u64().unwrap(), env, units)
+	};
+	let first = run("11111111111111111111111111111111", "one");
+	assert_eq!(first, run("22222222222222222222222222222222", "one"));
+	let changed = run("11111111111111111111111111111111", "two");
+	assert_eq!(first.0, changed.0);
+	assert_ne!(first.1, changed.1);
+	assert_ne!(first.2, changed.2);
 }
 
 #[test]
@@ -2978,8 +3173,8 @@ fn main() {
 	// A runner of another protocol, or one that predates them, fails a listing or a run before
 	// it lists or runs anything.
 	for (only, protocol) in [
-		("SWOLE_BENCH", Some("2")),
-		("SWOLE_LIST", Some("0")),
+		("SWOLE_BENCH", Some("3")),
+		("SWOLE_LIST", Some("1")),
 		("SWOLE_LIST", None),
 	] {
 		let mut command = Command::new(executable(&first));
@@ -2997,7 +3192,7 @@ fn main() {
 		let out = command.output().unwrap();
 		let stderr = String::from_utf8_lossy(&out.stderr);
 		assert!(!out.status.success(), "{stderr}");
-		assert!(stderr.contains("protocol 1"), "{stderr}");
+		assert!(stderr.contains("protocol 2"), "{stderr}");
 		assert!(!String::from_utf8_lossy(&out.stdout).contains("swole "), "{stderr}");
 	}
 
@@ -3898,6 +4093,7 @@ fn main() { swole::main(); }
 		"signals",
 		"setup_writes",
 		"socketed",
+		"inet",
 		"pinned[1]",
 		"pinned[2]",
 	] {
@@ -3961,7 +4157,6 @@ fn main() { swole::main(); }
 		("pinned[3]", "asks for more than the one CPU sim pins every count to"),
 		("measured_mkdir", "its measured call called mkdir on "),
 		("measured_bind", "its measured call called bind on "),
-		("inet", "non-loopback socket address"),
 		("outside", "non-loopback socket address"),
 		("nonblocking", "unsupported F_SETFL on guest descriptor"),
 		("overflow", "has overflowed its stack"),
@@ -4048,19 +4243,25 @@ fn swolesim_forks_beside_reactor_descriptors() {
 #[test]
 fn swolesim_refuses_a_forked_child_using_reactor_descriptors() {
 	let dir = scratch("swolesim-fork-reactor-refusals");
-	for (case, expected) in [
-		(
-			"fork-reactor-use",
-			"unsupported use of eventfd descriptor 3 in a forked child",
-		),
-		(
-			"fork-reactor-exec",
-			"unsupported exec inheriting guest reactor eventfd descriptor 5",
-		),
-	] {
+	for case in ["fork-reactor-use", "fork-reactor-exec"] {
 		let out = bench(&dir, case, "", &[]);
 		let err = String::from_utf8_lossy(&out.stderr);
-		assert!(!out.status.success() && err.contains(expected), "{case}: {err}");
+		// A launcher such as Git's pre-push hook can leave low descriptors open.
+		let fd: i32 = err
+			.lines()
+			.find_map(|line| line.strip_prefix("fixture eventfd "))
+			.unwrap_or_else(|| panic!("{case}: {err}"))
+			.parse()
+			.unwrap();
+		let expected = if case == "fork-reactor-use" {
+			format!("unsupported use of eventfd descriptor {fd} in a forked child, which shares it with its parent")
+		} else {
+			format!("unsupported exec inheriting guest reactor eventfd descriptor {fd}")
+		};
+		assert!(
+			!out.status.success() && err.lines().any(|line| line == expected),
+			"{case}: {err}"
+		);
 	}
 }
 
@@ -4140,6 +4341,8 @@ fn swolesim_reactor() {
 		r#"mod reactor;
 #[swole::bench(setup = reactor::current_runtime)]
 fn current(rt: &mut tokio::runtime::Runtime) { reactor::current(rt); reactor::loopback(rt); }
+#[swole::bench(setup = reactor::current_runtime)]
+fn wildcard(rt: &mut tokio::runtime::Runtime) { reactor::wildcard(rt); }
 #[swole::bench(setup = reactor::workers_runtime)]
 fn workers(rt: &mut tokio::runtime::Runtime) { reactor::workers(rt); }
 #[swole::bench(setup = reactor::workers_runtime)]
@@ -4171,6 +4374,9 @@ fn masked() {
 			assert_eq!(libc::syscall(nr, ep, &mut event, 1, arg, &0u64, 8usize), -1);
 			assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINTR));
 		}
+		assert_eq!(libc::raise(libc::SIGUSR1), 0);
+		assert_eq!(libc::syscall(libc::SYS_ppoll, 0usize, 0usize, 0usize, &0u64, 8usize), -1);
+		assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINTR));
 		let mut restored = 0u64;
 		assert_eq!(libc::syscall(libc::SYS_rt_sigprocmask, libc::SIG_SETMASK, &original, &mut restored, 8), 0);
 		assert_eq!(restored, original | block);
@@ -4208,7 +4414,15 @@ fn main() { swole::main(); }
 			serde_json::from_slice(&std::fs::read(repo.join("report.json")).unwrap()).unwrap();
 		report["benchmarks"].clone()
 	};
-	let first = run(&["current", "workers", "idle", "readiness", "descriptors", "masked"]);
+	let first = run(&[
+		"current",
+		"workers",
+		"idle",
+		"readiness",
+		"descriptors",
+		"masked",
+		"wildcard",
+	]);
 	let exact = &first["a/benches/e.rs::current"];
 	assert_eq!(exact["threaded"], false);
 	assert_eq!(exact["head"], run(&["current"])["a/benches/e.rs::current"]["head"]);
@@ -4218,6 +4432,16 @@ fn main() { swole::main(); }
 		assert!(row["head"]["instructions"]["lower"].is_number(), "{name}");
 		assert!(row["head"]["instructions"]["upper"].is_number(), "{name}");
 	}
+}
+
+#[test]
+fn swolesim_poll() {
+	let dir = scratch("mixed-poll");
+	let out = bench(&dir, "poll-mixed", "", &[]);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	reject_epoll("poll-host", "unsupported poll descriptor");
+	reject_epoll("poll-measured", "measured call polled a pipe");
+	reject_epoll("sync-measured", "measured call synced descriptor");
 }
 
 #[test]

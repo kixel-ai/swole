@@ -140,7 +140,12 @@ pub(super) fn replacement() {
 		let counter = libc::eventfd(5, libc::EFD_CLOEXEC);
 		let mut pair = [-1; 2];
 		assert_eq!(
-			libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()),
+			libc::socketpair(
+				libc::AF_UNIX,
+				libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+				0,
+				pair.as_mut_ptr()
+			),
 			0
 		);
 		let [a, b] = pair;
@@ -155,7 +160,8 @@ pub(super) fn replacement() {
 		assert_eq!(libc::dup2(ep, host), host);
 		assert_eq!(libc::close(ep), 0);
 		assert_eq!(libc::fcntl(host, libc::F_GETFD), 0);
-		assert_eq!(libc::epoll_wait(host, &mut event, 1, 0), 1);
+		// As in readiness(), a concurrent fork can hold the replaced endpoint until exec.
+		assert_eq!(libc::epoll_wait(host, &mut event, 1, 60_000), 1);
 		assert_ne!(event.events & libc::EPOLLHUP as u32, 0);
 
 		assert_eq!(libc::dup3(counter, a, libc::O_CLOEXEC), a);
@@ -378,6 +384,29 @@ pub(super) fn loopback(rt: &Runtime) {
 				);
 			}
 		});
+	}
+}
+
+/// Wildcard addresses are emulated as loopback addresses in SwoleSim.
+#[expect(dead_code, reason = "called by the generated SwoleSim fixture")]
+pub(super) fn wildcard(rt: &Runtime) {
+	use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
+	use tokio::io::AsyncWriteExt;
+	use tokio::net::{TcpListener, TcpStream};
+	for (wildcard, loopback) in [
+		(IpAddr::V4(Ipv4Addr::UNSPECIFIED), IpAddr::V4(Ipv4Addr::LOCALHOST)),
+		(IpAddr::V6(Ipv6Addr::UNSPECIFIED), IpAddr::V6(Ipv6Addr::LOCALHOST)),
+	] {
+		rt.block_on(async {
+			let listener = TcpListener::bind((wildcard, 0)).await.unwrap();
+			let addr = listener.local_addr().unwrap();
+			assert_eq!(addr.ip(), loopback);
+			let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+			client.unwrap().write_all(b"ok").await.unwrap();
+			accepted.unwrap();
+		});
+		let socket = UdpSocket::bind((wildcard, 0)).unwrap();
+		assert_eq!(socket.local_addr().unwrap().ip(), loopback);
 	}
 }
 

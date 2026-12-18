@@ -42,6 +42,8 @@ pub struct Launch {
 	pub ignored: u64,
 	/// The guest's descriptors of pipes it made, which an `execve` keeps unless close-on-exec.
 	pub pipes: BTreeSet<i32>,
+	/// The guest's virtual soft `RLIMIT_NOFILE`, whose hard limit is pinned at 4096.
+	pub nofile_soft: u64,
 	/// The runner's launch's own path and the one the guest sees, when it staged one.
 	pub pin: Option<Pin>,
 }
@@ -83,6 +85,7 @@ impl Launch {
 			sigmask: 0,
 			ignored: 0,
 			pipes: BTreeSet::new(),
+			nofile_soft: 1024,
 		}
 	}
 }
