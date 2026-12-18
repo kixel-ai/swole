@@ -1737,10 +1737,64 @@ fn number(time: f64) -> Number {
 /// process exits and anything that reads its symbols is done.
 struct Copied(PathBuf);
 
+#[cfg(unix)]
+fn equalize_library_path(
+	command: &std::process::Command,
+	dir: &Path,
+	owned: &BTreeMap<PathBuf, String>,
+) -> Result<Option<std::ffi::OsString>, String> {
+	use std::os::unix::ffi::{OsStrExt, OsStringExt};
+	use std::os::unix::fs::DirBuilderExt;
+	let Some(value) = command
+		.get_envs()
+		.find_map(|(key, value)| (key == std::ffi::OsStr::new(crate::LIBRARY_PATH)).then_some(value))
+		.flatten()
+	else {
+		return Ok(None);
+	};
+	let entries: Vec<&[u8]> = value.as_bytes().split(|byte| matches!(byte, b':' | b';')).collect();
+	let width = entries.len().saturating_sub(1).to_string().len();
+	let aliases =
+		std::path::absolute(dir.join(".lib")).map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+	let mut linked = Vec::with_capacity(value.len());
+	let mut separators = value.as_bytes().iter().filter(|byte| matches!(byte, b':' | b';'));
+	let mut made = false;
+	for (index, raw) in entries.into_iter().enumerate() {
+		let entry = Path::new(std::ffi::OsStr::from_bytes(raw));
+		let real = entry.canonicalize().ok();
+		let owned = entry.is_absolute()
+			&& owned
+				.keys()
+				.any(|root| entry.starts_with(root) || real.as_ref().is_some_and(|real| real.starts_with(root)));
+		if owned {
+			if !made {
+				std::fs::DirBuilder::new()
+					.mode(0o700)
+					.create(&aliases)
+					.map_err(|e| format!("cannot create {}: {e}", aliases.display()))?;
+				made = true;
+			}
+			let link = aliases.join(format!("{index:0width$}"));
+			std::os::unix::fs::symlink(entry, &link)
+				.map_err(|e| format!("cannot link {} to {}: {e}", link.display(), entry.display()))?;
+			linked.extend_from_slice(link.as_os_str().as_bytes());
+		} else {
+			linked.extend_from_slice(raw);
+		}
+		if let Some(separator) = separators.next() {
+			linked.push(*separator);
+		}
+	}
+	Ok(Some(std::ffi::OsString::from_vec(linked)))
+}
+
 impl Drop for Copied {
 	fn drop(&mut self) {
-		// What is left is in the run's own directory, which a run that succeeds removes.
+		// Remove the executable and any loader aliases left in its launch directory.
 		let _ = std::fs::remove_file(&self.0);
+		if let Some(parent) = self.0.parent() {
+			let _ = std::fs::remove_dir_all(parent.join(".lib"));
+		}
 	}
 }
 
@@ -1863,7 +1917,11 @@ impl Process {
 		let program =
 			std::path::absolute(dir.join(name)).map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
 		crate::copy(original, &program)?;
-		Ok((job.command_running(&program), Some(Copied(program))))
+		let mut command = job.command_running(&program);
+		if let Some(path) = equalize_library_path(&command, dir, &job.owned)? {
+			command.env(crate::LIBRARY_PATH, path);
+		}
+		Ok((command, Some(Copied(program))))
 	}
 
 	/// The original executable on Windows, which loads a DLL from beside it, where a copy alone in
@@ -2116,6 +2174,29 @@ impl Side for Process {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(unix)]
+	#[test]
+	fn equalizes_owned_library_paths_for_paired_launches() {
+		let root = std::env::temp_dir().join(format!("swole-library-path-{}", std::process::id()));
+		let owned = root.join("build");
+		let first = root.join("aaaaa");
+		let second = root.join("bbbbb");
+		std::fs::create_dir_all(&owned).unwrap();
+		std::fs::create_dir_all(&first).unwrap();
+		std::fs::create_dir_all(&second).unwrap();
+		let mut command = std::process::Command::new("/bin/sh");
+		command.env(crate::LIBRARY_PATH, &owned);
+		let paths = BTreeMap::from([(owned.clone(), "build".to_owned())]);
+		let one = equalize_library_path(&command, &first, &paths).unwrap().unwrap();
+		let two = equalize_library_path(&command, &second, &paths).unwrap().unwrap();
+		assert_eq!(one.len(), two.len());
+		assert!(
+			one.as_encoded_bytes()
+				.starts_with(first.join(".lib").as_os_str().as_encoded_bytes())
+		);
+		std::fs::remove_dir_all(root).unwrap();
+	}
 
 	#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 	#[test]
