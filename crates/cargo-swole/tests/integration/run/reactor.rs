@@ -140,7 +140,12 @@ pub(super) fn replacement() {
 		let counter = libc::eventfd(5, libc::EFD_CLOEXEC);
 		let mut pair = [-1; 2];
 		assert_eq!(
-			libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()),
+			libc::socketpair(
+				libc::AF_UNIX,
+				libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+				0,
+				pair.as_mut_ptr()
+			),
 			0
 		);
 		let [a, b] = pair;
@@ -155,7 +160,8 @@ pub(super) fn replacement() {
 		assert_eq!(libc::dup2(ep, host), host);
 		assert_eq!(libc::close(ep), 0);
 		assert_eq!(libc::fcntl(host, libc::F_GETFD), 0);
-		assert_eq!(libc::epoll_wait(host, &mut event, 1, 0), 1);
+		// As in readiness(), a concurrent fork can hold the replaced endpoint until exec.
+		assert_eq!(libc::epoll_wait(host, &mut event, 1, 60_000), 1);
 		assert_ne!(event.events & libc::EPOLLHUP as u32, 0);
 
 		assert_eq!(libc::dup3(counter, a, libc::O_CLOEXEC), a);

@@ -485,7 +485,7 @@ instead. The loader copies each of those entries to its heap, so each entry unde
 own directories, such as Cargo's `deps` and a build script's `OUT_DIR`, reaches it through a
 symlink at `/tmp/swole-<16 hex digits>/.lib/<index>`, in its place, and finds the same
 libraries, by `DT_NEEDED` or `dlopen`, as long whatever the target directory's path. A
-`--program`'s shell launches so, but the program it runs gets its own arguments, so a command
+`--program`'s shell launches without systemd's per-run `INVOCATION_ID` and with the same fixed path, but the program it runs gets its own arguments, so a command
 that expands a checkout's path, such as `"$PWD/target/probe"`, can still move with that path's
 length.
 

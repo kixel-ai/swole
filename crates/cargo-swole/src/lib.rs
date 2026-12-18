@@ -1274,7 +1274,13 @@ fn prepare(dir: &Path, options: &Options, counter: &Counter) -> Result<Prepared,
 			.iter()
 			.map(|program| Job {
 				label: program.clone(),
-				command: shell(program, dir),
+				command: {
+					let mut command = shell(program, dir);
+					// A fresh systemd scope gives each run a different ID. The shell can
+					// read every variable, so pin its absence before observing the launch.
+					command.env_remove("INVOCATION_ID");
+					command
+				},
 				expect: None,
 				build: BTreeSet::new(),
 				owned: BTreeMap::new(),

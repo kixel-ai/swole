@@ -35,7 +35,6 @@ Implementation guidance:
 
 ## Related
 
-- [Stabilize SwoleSim --program env hash across identical runs](/quest/m1/swolesim-program-env-hash.md) - also unblocks [kixel-ai/rust2#1872](https://github.com/kixel-ai/rust2/pull/1872)
 - [Synthesize deterministic sysinfo, capget, and startup queries for CPython and Node in SwoleSim](/quest/m1/swolesim-cpython-node-startup.md) - also unblocks [kixel-ai/rust2#1872](https://github.com/kixel-ai/rust2/pull/1872)
 
 ## Closes

@@ -38,7 +38,6 @@ Implementation guidance:
 ## Related
 
 - [Support chdir and fchdir outside measured calls in SwoleSim](/quest/m1/swolesim-chdir.md) - launcher support for [kixel-ai/rust2#1872](https://github.com/kixel-ai/rust2/pull/1872)
-- [Stabilize SwoleSim --program env hash across identical runs](/quest/m1/swolesim-program-env-hash.md) - series stability for [kixel-ai/rust2#1872](https://github.com/kixel-ai/rust2/pull/1872)
 
 ## Closes
 

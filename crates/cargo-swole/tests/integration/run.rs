@@ -39,6 +39,10 @@ unsafe extern "C" {
 /// pair runs the same instructions but for its caches' or branch predictor's hits.
 fn fixture() {
 	let Ok(list) = std::env::var(FIXTURE) else { return };
+	if list == "series=1000" {
+		assert!(std::env::var_os("INVOCATION_ID").is_none());
+		std::hint::black_box(std::env::var("SIM_SETUP_INPUT").unwrap());
+	}
 	// A program counts as swole says, never as a caller's harness variable would have it time.
 	assert!(
 		std::env::var_os("SWOLE_TIME").is_none(),
@@ -320,6 +324,38 @@ fn command(dir: &Path, benches: &str, wrap: &str, args: &[&str]) -> Command {
 		.current_dir(dir)
 		.env_remove("GITHUB_STEP_SUMMARY");
 	command
+}
+
+#[test]
+fn swolesim_program_series_ignore_the_launch_id() {
+	let dir = scratch("program-series");
+	let run = |id: &str, value: &str| {
+		let out = command(
+			&dir,
+			"series=1000",
+			"",
+			&["--report", "report.json", "--out", "metrics.json"],
+		)
+		.env("INVOCATION_ID", id)
+		.env("SIM_SETUP_INPUT", value)
+		.output()
+		.unwrap();
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let read =
+			|file: &str| serde_json::from_slice::<serde_json::Value>(&std::fs::read(dir.join(file)).unwrap()).unwrap();
+		let report = read("report.json");
+		let row = &report["benchmarks"]["series"];
+		let env = row["env"].as_str().unwrap().to_owned();
+		let units = read("metrics.json")["units"].clone();
+		assert!(units.as_object().unwrap().keys().any(|key| key.contains(&env)));
+		(row["head"]["instructions"]["value"].as_u64().unwrap(), env, units)
+	};
+	let first = run("11111111111111111111111111111111", "one");
+	assert_eq!(first, run("22222222222222222222222222222222", "one"));
+	let changed = run("11111111111111111111111111111111", "two");
+	assert_eq!(first.0, changed.0);
+	assert_ne!(first.1, changed.1);
+	assert_ne!(first.2, changed.2);
 }
 
 #[test]
